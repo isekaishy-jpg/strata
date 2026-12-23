@@ -1,0 +1,675 @@
+//! Outlines put together: joined, cut out of each other, what they have in common, and grown or shrunk.
+//!
+//!     var both = boolean.join(alloc, &a, &b, boolean.Way {})
+//!     defer both.free()
+//!     var rest = boolean.minus(alloc, &land, &lake, boolean.Way {})
+//!     var kerb = boolean.grow(alloc, &road, 0.3, boolean.Corner.Round(0.01), boolean.Way {})
+//!
+//! What goes in may cross itself, touch and overlap in any way. What comes out does not cross: outer rings to the left,
+//! holes to the right, no corner twice in a ring, and none in the middle of a side.
+//!
+//! It is worked in whole numbers, and so always ends with a sound answer: every corner is moved to a grid, whose step
+//! is the size of all over 2^29 or the one given in `Way`. Corners move by up to half a step, and where lines cross by
+//! a step or two. The grid of itself is of a power of 2, on which whole numbers of up to 2^29 stay what they are.
+//! In `n log n` for outlines that cross here and there.
+
+use std.math
+use std.mem
+use std.sort
+use std.vec
+use crossing
+use kit.math.shape
+use polygon
+
+/// What counts as in an outline that goes round a place more than once, or to the right.
+up type Rule: u8 =
+    /// What it goes round, more often one way than the other.
+    | Turns
+    /// What it goes round an odd number of times.
+    | Odd
+    /// What it goes round more often to the left.
+    | Left
+
+/// How it is worked: the rule for what goes in, and the grid's step, or 0 to have it chosen by size.
+up type Way = { rule: Rule = Rule.Turns, step: f64 = 0.0 }
+
+/// What stands at a corner that is grown round.
+up type Corner =
+    /// An arc in even sides, none further than so much from the true one.
+    | Round(f64)
+    /// Cut off square, at the distance grown.
+    | Square
+    /// The sides drawn on until they meet, unless that is more than so many times the distance grown from the corner,
+    /// where it is cut straight across.
+    | Sharp(f64)
+
+
+// A side from the lower end to the higher, in x and then y, how many more rings of each of the two shapes go round what is
+// above it than what is below, and how many go round that below.
+type Line = { a: [2]i64, b: [2]i64, more: [2]i32, below: [2]i32 }
+type Cut = { line: i64, at: [2]i64 }
+
+fn before(a: [2]i64, b: [2]i64) -> bool { return a.x < b.x || a.x == b.x && a.y < b.y }
+fn compare(a: [2]i64, b: [2]i64) -> i64 { return if a.x != b.x { a.x - b.x } else { a.y - b.y } }
+fn across(a: [2]i64, b: [2]i64) -> i64 { return a.x * b.y - a.y * b.x }
+// Where `c` is from the line a to b: more than 0 to the left.
+fn beside(a: [2]i64, b: [2]i64, c: [2]i64) -> i64 { return across(b - a, c - a) }
+fn by_ends(a: Line, b: Line) -> i64 {
+    let c = compare(a.a, b.a)
+    return if c != 0 { c } else { compare(a.b, b.b) }
+}
+
+fn line_of(p: [2]i64, q: [2]i64, more: [2]i32) -> Line {
+    return if before(p, q) { Line { a: p, b: q, more, below: [0; 2] } } else { Line { a: q, b: p, more: -more, below: [0; 2] } }
+}
+// Like ones made one, and those that are nothing any more left out.
+fn merged(lines: *vec.Vec[Line]) {
+    sort.quicksort(lines.slice(), by_ends)
+    var kept = 0
+    var i = 0
+    loop i < lines.len {
+        var one = lines.ptr[i]
+        i += 1
+        loop i < lines.len && by_ends(lines.ptr[i], one) == 0 {
+            one.more = one.more + lines.ptr[i].more
+            i += 1
+        }
+        if one.more[0] != 0 || one.more[1] != 0 {
+            lines.ptr[kept] = one
+            kept += 1
+        }
+    }
+    lines.truncate(kept)
+}
+
+// A side of what comes out, which has it on the left.
+type Side = { a: [2]i64, b: [2]i64, used: bool }
+
+// Whether a place that is on the line is between its ends.
+fn inside(l: *Line, p: [2]i64) -> bool { return p != l.a && p != l.b && before(l.a, p) && before(p, l.b) }
+// Cuts lines where they meet, at places on the grid, until they only meet at their ends. Each round puts a place on some
+// line where there was none, and there are only so many: it ends, mostly after two or three.
+fn cut_all(alloc: mem.Allocator, lines: *vec.Vec[Line]) {
+    var held = vec.Vec.new[shape.Box[f64, 2]](alloc)
+    defer held.free()
+    var cuts = vec.Vec.new[Cut](alloc)
+    defer cuts.free()
+    loop {
+        merged(lines)
+        held.clear()
+        loop l in lines.slice() {
+            let (a, b) = (l.a as [2]f64, l.b as [2]f64)
+            held.push(shape.Box[f64, 2] { lo: math.min(a, b), hi: math.max(a, b) })
+        }
+        var pairs = crossing.boxes(alloc, held.slice())
+        defer pairs.free()
+        cuts.clear()
+        loop p in pairs.slice() {
+            let (i, k) = (p[0] as i64, p[1] as i64)
+            let (l, m) = (&lines.ptr[i], &lines.ptr[k])
+            let (la, lb) = (beside(m.a, m.b, l.a), beside(m.a, m.b, l.b))
+            if la > 0 && lb > 0 || la < 0 && lb < 0 { continue }
+            let (ma, mb) = (beside(l.a, l.b, m.a), beside(l.a, l.b, m.b))
+            if ma > 0 && mb > 0 || ma < 0 && mb < 0 { continue }
+            // Ends that lie on the other one.
+            if la == 0 && inside(m, l.a) { cuts.push(Cut { line: k, at: l.a }) }
+            if lb == 0 && inside(m, l.b) { cuts.push(Cut { line: k, at: l.b }) }
+            if ma == 0 && inside(l, m.a) { cuts.push(Cut { line: i, at: m.a }) }
+            if mb == 0 && inside(l, m.b) { cuts.push(Cut { line: i, at: m.b }) }
+            if la == 0 || lb == 0 || ma == 0 || mb == 0 { continue }
+            let (from, way) = (l.a as [2]f64, (l.b - l.a) as [2]f64)
+            let place = math.round(from + way * (la as f64 / (la as f64 - lb as f64)))
+            // In the box of both, as the true place is.
+            let (lo, hi) = (math.max(math.min(l.a, l.b), math.min(m.a, m.b)), math.min(math.max(l.a, l.b), math.max(m.a, m.b)))
+            let at = math.min(math.max(place as [2]i64, lo), hi)
+            if at != l.a && at != l.b { cuts.push(Cut { line: i, at }) }
+            if at != m.a && at != m.b { cuts.push(Cut { line: k, at }) }
+        }
+        if cuts.len == 0 { return }
+        // Along each line in turn.
+        sort.quicksort(cuts.slice(), fn(a: Cut, b: Cut) -> i64 { return if a.line != b.line { a.line - b.line } else { compare(a.at, b.at) } })
+        var c = 0
+        loop c < cuts.len {
+            let i = cuts.ptr[c].line
+            let l = lines.ptr[i]
+            var end = c
+            loop end < cuts.len && cuts.ptr[end].line == i { end += 1 }
+            // Those at one x go down where the line does.
+            if l.b.y < l.a.y {
+                var from = c
+                loop k in c..end {
+                    if k + 1 < end && cuts.ptr[k + 1].at.x == cuts.ptr[k].at.x { continue }
+                    var (u, w) = (from, k)
+                    loop u < w {
+                        let keep = cuts.ptr[u]
+                        cuts.ptr[u] = cuts.ptr[w]
+                        cuts.ptr[w] = keep
+                        u += 1
+                        w -= 1
+                    }
+                    from = k + 1
+                }
+            }
+            var last = l.a
+            loop k in c..end {
+                let at = cuts.ptr[k].at
+                if at != last { lines.push(line_of(last, at, l.more)) }
+                last = at
+            }
+            lines.ptr[i] = if last != l.b { line_of(last, l.b, l.more) } else { Line { a: last, b: last, more: [0; 2], below: [0; 2] } }
+            c = end
+        }
+    }
+}
+
+// How often the rings go round what is below each line, from the left to the right, by a row of the lines over the place
+// that has been come to, the lowest first.
+fn count(alloc: mem.Allocator, lines: *vec.Vec[Line]) {
+    let n = lines.len
+    var ends = vec.Vec.with_capacity[[2]i64](alloc, n)
+    defer ends.free()
+    loop l in lines.slice() { ends.push(l.b) }
+    sort.quicksort(ends.slice(), compare)
+    var row = vec.Vec.new[u32](alloc)
+    defer row.free()
+    var (s, e) = (0, 0)
+    loop s < n {
+        let at = if e < n && before(ends.ptr[e], lines.ptr[s].a) { ends.ptr[e] } else { lines.ptr[s].a }
+        // Below it, and then those that end here.
+        var (lo, hi) = (0, row.len)
+        loop lo < hi {
+            let k = (lo + hi) / 2
+            let l = &lines.ptr[row.ptr[k] as i64]
+            if beside(l.a, l.b, at) > 0 { lo = k + 1 } else { hi = k }
+        }
+        var gone = 0
+        loop e < n && ends.ptr[e] == at {
+            e += 1
+            gone += 1
+        }
+        let first = s
+        loop s < n && lines.ptr[s].a == at { s += 1 }
+        let new = s - first
+        // Those that start here, the lowest first: they are few, and stand by their other ends.
+        loop i in first + 1..s {
+            let l = lines.ptr[i]
+            var k = i
+            loop k > first && beside(at, lines.ptr[k - 1].b, l.b) < 0 {
+                lines.ptr[k] = lines.ptr[k - 1]
+                k -= 1
+            }
+            lines.ptr[k] = l
+        }
+        // Room made or taken in the row.
+        let had = row.len
+        if new > gone {
+            row.resize(had + new - gone, 0)
+            var k = had - 1
+            loop k >= lo + gone {
+                row.ptr[k + new - gone] = row.ptr[k]
+                k -= 1
+            }
+        } else if new < gone {
+            loop k in lo + gone..had { row.ptr[k + new - gone] = row.ptr[k] }
+            row.truncate(had + new - gone)
+        }
+        var turns: [2]i32 = [0; 2]
+        if lo > 0 {
+            let under = &lines.ptr[row.ptr[lo - 1] as i64]
+            turns = under.below + under.more
+        }
+        loop i in first..s {
+            row.ptr[lo + i - first] = i as u32
+            lines.ptr[i].below = turns
+            turns = turns + lines.ptr[i].more
+        }
+    }
+}
+
+fn counts(w: i32, rule: Rule) -> bool {
+    return match rule {
+        Turns => w != 0
+        Odd => (w & 1) == 1
+        Left => w > 0
+    }
+}
+type Work: u8 = | Join | Common | Minus | Either
+fn within(w: [2]i32, rule: Rule, work: Work) -> bool {
+    let (a, b) = (counts(w[0], rule), counts(w[1], rule))
+    return match work {
+        Join => a || b
+        Common => a && b
+        Minus => a && !b
+        Either => a != b
+    }
+}
+
+// The origin and the step of the grid.
+type Net = { from: [2]f64, step: f64 }
+fn net_for(lo: [2]f64, hi: [2]f64, step: f64) -> Net {
+    let half = math.max(hi.x - lo.x, hi.y - lo.y) * 0.5
+    var by = step
+    if !(step > 0.0) {
+        // The least power of 2 that is no less than half the size, over 2^29.
+        let (part, power) = math.frexp(half)
+        by = if half > 0.0 { math.ldexp(1.0, power - (if part == 0.5 { 30 } else { 29 })) } else { 1.0 }
+    }
+    let from = math.round((lo + (hi - lo) * 0.5) / by) * by
+    // All must be less than 2^29 steps from the middle, or the sums do not fit.
+    let fits = half / by < 536870913.0
+    assert(fits)
+    return Net { from, step: by }
+}
+fn Net.on[T](n: Net, p: [2]T) -> [2]i64 { return math.round((p as [2]f64 - n.from) / n.step) as [2]i64 }
+
+fn put_in[T](lines: *vec.Vec[Line], n: Net, o: *polygon.Outlines[T], more: [2]i32) {
+    loop i in 0..o.len() {
+        let ring = o.ring(i)
+        if ring.len == 0 { continue }
+        var last = n.on(ring[ring.len - 1])
+        loop p in ring {
+            let at = n.on(p)
+            if at != last { lines.push(line_of(last, at, more)) }
+            last = at
+        }
+    }
+}
+
+// A ring without corners in the middle of a side.
+fn give[T](out: *polygon.Outlines[T], ring: [][2]i64, n: Net) {
+    let start = out.points.len
+    loop i in 0..ring.len {
+        let (a, b, c) = (ring[if i > 0 { i - 1 } else { ring.len - 1 }], ring[i], ring[if i + 1 < ring.len { i + 1 } else { 0 }])
+        if beside(a, b, c) != 0 { out.points.push((b as [2]f64 * n.step + n.from) as [2]T) }
+    }
+    if out.points.len - start < 3 { out.points.truncate(start) } else { out.ends.push(out.points.len) }
+}
+// Whether, turning to the right from `from`, one comes to `a` before `b`.
+fn sooner(from: [2]i64, a: [2]i64, b: [2]i64) -> bool {
+    // Less than half round is on the right of `from`.
+    let (a_far, b_far) = (across(from, a) > 0, across(from, b) > 0)
+    return if a_far != b_far { b_far } else { across(a, b) < 0 }
+}
+// The first of the sides that start at a corner.
+fn starting(sides: []Side, p: [2]i64) -> i64 {
+    var (lo, hi) = (0, sides.len)
+    loop lo < hi {
+        let k = (lo + hi) / 2
+        if before(sides[k].a, p) { lo = k + 1 } else { hi = k }
+    }
+    return lo
+}
+fn after(sides: []Side, from: i64, s: Side) -> i64 {
+    let back = s.a - s.b
+    var best = -1
+    var i = from
+    loop i < sides.len && sides[i].a == s.b {
+        if !sides[i].used && (best < 0 || sooner(back, sides[i].b - s.b, sides[best].b - s.b)) { best = i }
+        i += 1
+    }
+    return best
+}
+// The outlines of what the lines hold: each side that has it on one side only, one after the other.
+fn traced[T](alloc: mem.Allocator, lines: *vec.Vec[Line], n: Net, rule: Rule, work: Work) -> polygon.Outlines[T] {
+    cut_all(alloc, lines)
+    count(alloc, lines)
+    var out = polygon.Outlines.new[T](alloc)
+    // Each such side with it on the left, by where it starts.
+    var sides = vec.Vec.new[Side](alloc)
+    defer sides.free()
+    loop l in lines.slice() {
+        let below = within(l.below, rule, work)
+        if within(l.below + l.more, rule, work) == below { continue }
+        sides.push(if below { Side { a: l.b, b: l.a, used: false } } else { Side { a: l.a, b: l.b, used: false } })
+    }
+    sort.quicksort(sides.slice(), fn(x: Side, y: Side) -> i64 { return compare(x.a, y.a) })
+    var ring = vec.Vec.new[[2]i64](alloc)
+    defer ring.free()
+    // The corners of the ring by the first side that starts at each, and for each such side where in the ring it is.
+    var corners = vec.Vec.new[i64](alloc)
+    defer corners.free()
+    var place = vec.Vec.new[i64](alloc)
+    defer place.free()
+    place.resize(sides.len, -1)
+    loop first in 0..sides.len {
+        if sides.ptr[first].used { continue }
+        var at = starting(sides.slice(), sides.ptr[first].a)
+        var i = first
+        loop {
+            let s = sides.ptr[i]
+            sides.ptr[i].used = true
+            place.ptr[at] = ring.len
+            ring.push(s.a)
+            corners.push(at)
+            at = starting(sides.slice(), s.b)
+            // A corner come to a second time ends a ring of its own.
+            let k = place.ptr[at]
+            if k >= 0 {
+                give(&out, ring.slice()[k..], n)
+                loop c in corners.slice()[k..] { place.ptr[c] = -1 }
+                ring.truncate(k)
+                corners.truncate(k)
+                if k == 0 { break }
+            }
+            // Of those that start where this one ends the first to the right of the way back: so all that is held at the
+            // corner stays on the left.
+            i = after(sides.slice(), at, s)
+            if i < 0 { unreachable() }
+        }
+    }
+    return out
+}
+
+fn worked[T](alloc: mem.Allocator, a: *polygon.Outlines[T], b: *polygon.Outlines[T], work: Work, way: Way) -> polygon.Outlines[T] {
+    var (lo, hi) = ([math.INF; 2], [-math.INF; 2])
+    loop p in a.points.slice() {
+        lo = math.min(lo, p as [2]f64)
+        hi = math.max(hi, p as [2]f64)
+    }
+    loop p in b.points.slice() {
+        lo = math.min(lo, p as [2]f64)
+        hi = math.max(hi, p as [2]f64)
+    }
+    if !(lo.x <= hi.x) { return polygon.Outlines.new[T](alloc) }
+    let n = net_for(lo, hi, way.step)
+    var lines = vec.Vec.with_capacity[Line](alloc, a.points.len + b.points.len)
+    defer lines.free()
+    put_in(&lines, n, a, [1, 0])
+    put_in(&lines, n, b, [0, 1])
+    return traced[T](alloc, &lines, n, way.rule, work)
+}
+
+/// What is in `a` or in `b`.
+up fn join[T](alloc: mem.Allocator, a: *polygon.Outlines[T], b: *polygon.Outlines[T], way: Way) -> polygon.Outlines[T] { return worked(alloc, a, b, Work.Join, way) }
+/// What is in both.
+up fn common[T](alloc: mem.Allocator, a: *polygon.Outlines[T], b: *polygon.Outlines[T], way: Way) -> polygon.Outlines[T] { return worked(alloc, a, b, Work.Common, way) }
+/// What is in `a` and not in `b`.
+up fn minus[T](alloc: mem.Allocator, a: *polygon.Outlines[T], b: *polygon.Outlines[T], way: Way) -> polygon.Outlines[T] { return worked(alloc, a, b, Work.Minus, way) }
+/// What is in one of them and not in the other.
+up fn either[T](alloc: mem.Allocator, a: *polygon.Outlines[T], b: *polygon.Outlines[T], way: Way) -> polygon.Outlines[T] { return worked(alloc, a, b, Work.Either, way) }
+/// The same shape as an outline that does not cross itself.
+up fn sound[T](alloc: mem.Allocator, o: *polygon.Outlines[T], way: Way) -> polygon.Outlines[T] {
+    var none = polygon.Outlines.new[T](alloc)
+    defer none.free()
+    return worked(alloc, o, &none, Work.Join, way)
+}
+
+// ---------------------------------------------------------------------------
+// Grown, along a line, and swept
+// ---------------------------------------------------------------------------
+
+// From p + u round to p + v, a turn of `angle` the way it is grown, in even steps.
+fn arc(out: *polygon.Outlines[f64], p: [2]f64, u: [2]f64, v: [2]f64, angle: f64, by: f64, off: f64) {
+    let fine = off > 0.0
+    assert(fine)
+    let radius = math.abs(by)
+    let step = 2.0 * math.acos(math.max(1.0 - off / radius, 0.0))
+    let n = math.max(math.ceil(angle / step) as i64, 1)
+    let (s, c) = math.sin_cos(math.copysign(angle / n as f64, by))
+    var w = u
+    out.points.push(p + w)
+    loop _ in 1..n {
+        w = [w.x * c - w.y * s, w.x * s + w.y * c]
+        out.points.push(p + w)
+    }
+    if u != v { out.points.push(p + v) }
+}
+// Each corner of a ring moved out by `by` with its two sides, and what stands between where they part. Where they come
+// together the way goes by the corner itself, and what that makes too much goes round to the right.
+fn grown_ring(out: *polygon.Outlines[f64], ring: [][2]f64, by: f64, corner: Corner) {
+    let n = ring.len
+    let start = out.points.len
+    if n == 1 {
+        let p = ring[0]
+        match corner {
+            Round(off) => arc(out, p, [by, 0.0], [by, 0.0], math.TAU, by, off)
+            _ => { loop s in [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]][..] { out.points.push(p + s * math.abs(by)) } }
+        }
+        out.ends.push(out.points.len)
+        return
+    }
+    loop i in 0..n {
+        let p = ring[i]
+        let (last, next) = (p - ring[if i > 0 { i - 1 } else { n - 1 }], ring[if i + 1 < n { i + 1 } else { 0 }] - p)
+        let (d, e) = (math.normalize(last), math.normalize(next))
+        let u: [2]f64 = [d.y * by, -d.x * by]
+        let v: [2]f64 = [e.y * by, -e.x * by]
+        let bend = d.x * e.y - d.y * e.x
+        let along = math.dot(d, e)
+        let back = along < 0.0 && math.abs(bend) < 1e-12
+        if !back && bend * by <= 0.0 {
+            // Where the sides are long enough for it, they meet after the move.
+            let short = math.abs(bend / (1.0 + along) * by)
+            if 2.0 * short < math.min(math.norm(last), math.norm(next)) {
+                out.points.push(p + (u + v) / (1.0 + along))
+                continue
+            }
+            out.points.push(p + u)
+            if bend != 0.0 {
+                out.points.push(p)
+                out.points.push(p + v)
+            }
+            continue
+        }
+        match corner {
+            Round(off) => arc(out, p, u, v, if back { math.PI } else { math.atan2(math.abs(bend), along) }, by, off)
+            Square => {
+                // Across the middle of the turn: the side of the distance grown along each way.
+                let t = if back { 1.0 } else { math.tan(math.atan2(math.abs(bend), along) * 0.25) }
+                out.points.push(p + u + d * (t * math.abs(by)))
+                out.points.push(p + v - e * (t * math.abs(by)))
+            }
+            Sharp(most) => {
+                // One over the cosine of half the turn.
+                let far = math.sqrt(2.0 / math.max(1.0 + along, 1e-300))
+                if !back && far <= most { out.points.push(p + (u + v) / (1.0 + along)) } else {
+                    out.points.push(p + u)
+                    out.points.push(p + v)
+                }
+            }
+        }
+    }
+    if out.points.len > start { out.ends.push(out.points.len) }
+}
+
+// Without corners twice in a row.
+fn plain[T](ring: [][2]T, out: *vec.Vec[[2]f64]) {
+    out.clear()
+    loop p in ring { if out.len == 0 || out.ptr[out.len - 1] != p as [2]f64 { out.push(p as [2]f64) } }
+    loop out.len > 1 && out.ptr[0] == out.ptr[out.len - 1] { out.truncate(out.len - 1) }
+}
+fn settled[T](alloc: mem.Allocator, o: *polygon.Outlines[f64], rule: Rule, step: f64) -> polygon.Outlines[T] {
+    var (lo, hi) = ([math.INF; 2], [-math.INF; 2])
+    loop p in o.points.slice() {
+        lo = math.min(lo, p)
+        hi = math.max(hi, p)
+    }
+    if !(lo.x <= hi.x) { return polygon.Outlines.new[T](alloc) }
+    let n = net_for(lo, hi, step)
+    var lines = vec.Vec.with_capacity[Line](alloc, o.points.len)
+    defer lines.free()
+    put_in(&lines, n, o, [1, 0])
+    return traced[T](alloc, &lines, n, rule, Work.Join)
+}
+
+/// A shape with every side moved out by `by`, or in where that is less than 0; what grows together is joined, and what is
+/// too narrow to be moved in goes. Its outer rings must go to the left and its holes to the right, as all that this
+/// module gives do: `sound` makes any so.
+up fn grow[T](alloc: mem.Allocator, o: *polygon.Outlines[T], by: T, corner: Corner, way: Way) -> polygon.Outlines[T] {
+    if by == 0.0 { return sound(alloc, o, way) }
+    var raw = polygon.Outlines.new[f64](alloc)
+    defer raw.free()
+    var ring = vec.Vec.new[[2]f64](alloc)
+    defer ring.free()
+    loop i in 0..o.len() {
+        plain(o.ring(i), &ring)
+        if ring.len >= 3 { grown_ring(&raw, ring.slice(), by as f64, corner) }
+    }
+    return settled[T](alloc, &raw, Rule.Left, way.step)
+}
+/// All that is no further than `by` from a line through points: a road, or a pen's stroke. Its ends are as its corners: round,
+/// square, or cut off where it ends for `Sharp`.
+up fn along[T](alloc: mem.Allocator, points: [][2]T, by: T, corner: Corner, way: Way) -> polygon.Outlines[T] {
+    let wide = by > 0.0
+    assert(wide)
+    var raw = polygon.Outlines.new[f64](alloc)
+    defer raw.free()
+    var ring = vec.Vec.new[[2]f64](alloc)
+    defer ring.free()
+    loop p in points { if ring.len == 0 || ring.ptr[ring.len - 1] != p as [2]f64 { ring.push(p as [2]f64) } }
+    // There and back again.
+    var i = ring.len - 2
+    loop i > 0 {
+        ring.push(ring.ptr[i])
+        i -= 1
+    }
+    if ring.len > 0 { grown_ring(&raw, ring.slice(), by as f64, corner) }
+    return settled[T](alloc, &raw, Rule.Left, way.step)
+}
+fn shifted[T](out: *polygon.Outlines[f64], o: *polygon.Outlines[T], by: [][2]T) {
+    if by.len == 0 { return }
+    loop i in 0..o.len() {
+        loop p in o.ring(i) { out.points.push(p as [2]f64 + by[0] as [2]f64) }
+        out.ends.push(out.points.len)
+    }
+}
+/// Where `b` comes when it is moved so that the origin goes everywhere in `a`: all sums of a place in one and a place in the
+/// other (*Minkowski's sum*). With `b` turned half round, what `b` cannot be moved to without touching `a`.
+up fn swept[T](alloc: mem.Allocator, a: *polygon.Outlines[T], b: *polygon.Outlines[T], way: Way) -> polygon.Outlines[T] {
+    var raw = polygon.Outlines.new[f64](alloc)
+    defer raw.free()
+    if a.points.len == 0 || b.points.len == 0 { return polygon.Outlines.new[T](alloc) }
+    // Every side of the one along every side of the other, and each where a corner of the other stands.
+    loop i in 0..a.len() { loop k in 0..b.len() {
+        let (p, q) = (a.ring(i), b.ring(k))
+        if p.len == 0 || q.len == 0 { continue }
+        loop x in 0..p.len { loop y in 0..q.len {
+            let (u, v) = (p[x] as [2]f64, p[(x + 1) % p.len] as [2]f64)
+            let (s, t) = (q[y] as [2]f64, q[(y + 1) % q.len] as [2]f64)
+            let (d, e) = (v - u, t - s)
+            let quad = [u + s, v + s, v + t, u + t]
+            let left = d.x * e.y - d.y * e.x >= 0.0
+            loop c in 0..4 { raw.points.push(quad[if left { c } else { 3 - c }]) }
+            raw.ends.push(raw.points.len)
+        } }
+    } }
+    loop k in 0..b.len() { shifted(&raw, a, b.ring(k)) }
+    loop i in 0..a.len() { shifted(&raw, b, a.ring(i)) }
+    return settled[T](alloc, &raw, Rule.Turns, way.step)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+test use std.testing
+test use side
+
+test fn no_crossing(o: *polygon.Outlines[f64]) {
+    loop i in 0..o.len() { loop k in i..o.len() {
+        let (p, q) = (o.ring(i), o.ring(k))
+        loop x in 0..p.len { loop y in 0..q.len {
+            let (a, b, c, d) = (p[x], p[(x + 1) % p.len], q[y], q[(y + 1) % q.len])
+            assert(!(side.side2(a, b, c) * side.side2(a, b, d) < 0 && side.side2(c, d, a) * side.side2(c, d, b) < 0))
+            if i == k && x != y { assert(a != c) }
+        } }
+    } }
+}
+test fn ring_of(r: *rand.Rng, n: i64, whole: bool) -> polygon.Outlines[f64] {
+    var o = polygon.Outlines.new[f64](&testing.alloc)
+    loop _ in 0..n { o.points.push(if whole { [r.next_range(0, 8) as f64, r.next_range(0, 8) as f64] } else { [r.next_f64() * 8.0, r.next_f64() * 8.0] }) }
+    o.ends.push(n)
+    return o
+}
+
+test "whatever goes in, what comes out is right" {
+    let alloc = &testing.alloc
+    var r = rand.Rng.new(450)
+    loop turn in 0..120 {
+        var a = ring_of(&r, r.next_range(3, 12), turn % 2 == 0)
+        defer a.free()
+        var b = ring_of(&r, r.next_range(3, 12), turn % 2 == 0)
+        defer b.free()
+        let rule = if turn % 3 == 0 { Rule.Odd } else if turn % 3 == 1 { Rule.Turns } else { Rule.Left }
+        let way = Way { rule }
+        var all = [join(alloc, &a, &b, way), common(alloc, &a, &b, way), minus(alloc, &a, &b, way), either(alloc, &a, &b, way)]
+        defer { loop i in 0..4 { all[i].free() } }
+        loop i in 0..4 { no_crossing(&all[i]) }
+        assert(math.abs(all[0].area() - all[1].area() - all[3].area()) < 1e-6)
+        loop _ in 0..60 {
+            let p = [r.next_f64() * 8.0, r.next_f64() * 8.0]
+            let w = [a.turns(p) as i32, b.turns(p) as i32]
+            let (x, y) = (counts(w[0], rule), counts(w[1], rule))
+            // Outer rings once to the left, holes once to the right: 1 within and 0 without.
+            assert(all[0].turns(p) == (if x || y { 1 } else { 0 }))
+            assert(all[1].turns(p) == (if x && y { 1 } else { 0 }))
+            assert(all[2].turns(p) == (if x && !y { 1 } else { 0 }))
+            assert(all[3].turns(p) == (if x != y { 1 } else { 0 }))
+        }
+    }
+}
+
+test "squares, whole numbers and holes" {
+    let alloc = &testing.alloc
+    var (a, b) = (polygon.Outlines.new[f64](alloc), polygon.Outlines.new[f64](alloc))
+    defer a.free()
+    defer b.free()
+    a.add([[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]][..])
+    b.add([[1.0, 1.0], [3.0, 1.0], [3.0, 4.0], [1.0, 4.0]][..])
+    var bay = minus(alloc, &a, &b, Way {})
+    defer bay.free()
+    assert(bay.len() == 1 && bay.points.len == 8 && bay.area() == 10.0)
+    b.points.ptr[2] = [3.0, 3.0]
+    b.points.ptr[3] = [1.0, 3.0]
+    var ring = minus(alloc, &a, &b, Way {})
+    defer ring.free()
+    assert(ring.len() == 2 && ring.area() == 12.0)
+    // Beside each other: one, without the side between, and no corner in the middle of a side.
+    loop i in 0..4 { b.points.ptr[i] = a.points.ptr[i] + [4.0, 0.0] }
+    var long = join(alloc, &a, &b, Way {})
+    defer long.free()
+    assert(long.len() == 1 && long.points.len == 4 && long.area() == 32.0)
+    var none = common(alloc, &a, &b, Way {})
+    defer none.free()
+    assert(none.len() == 0)
+}
+
+test "grown, shrunk, along and swept" {
+    let alloc = &testing.alloc
+    var o = polygon.Outlines.new[f64](alloc)
+    defer o.free()
+    o.add([[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]][..])
+    o.add([[3.0, 3.0], [3.0, 7.0], [7.0, 7.0], [7.0, 3.0]][..])
+    var sharp = grow(alloc, &o, 1.0, Corner.Sharp(2.0), Way {})
+    defer sharp.free()
+    assert(sharp.len() == 2 && math.abs(sharp.area() - (144.0 - 4.0)) < 1e-6)
+    var round = grow(alloc, &o, 1.0, Corner.Round(0.0001), Way {})
+    defer round.free()
+    assert(math.abs(round.area() - (136.0 + math.PI)) < 0.01)
+    var less = grow(alloc, &o, -1.0, Corner.Sharp(2.0), Way {})
+    defer less.free()
+    assert(math.abs(less.area() - (64.0 - 36.0)) < 1e-6)
+    var gone = grow(alloc, &o, -1.6, Corner.Sharp(2.0), Way {})
+    defer gone.free()
+    assert(gone.len() == 0)
+    var full = grow(alloc, &o, 2.5, Corner.Square, Way {})
+    defer full.free()
+    assert(full.len() == 1)
+    var road = along(alloc, [[0.0, 0.0], [10.0, 0.0], [10.0, 5.0]][..], 0.5, Corner.Round(0.0001), Way {})
+    defer road.free()
+    assert(road.len() == 1 && math.abs(road.area() - (15.0 - 0.25 + math.PI * 0.25 * 1.25)) < 0.002)
+    var cut = along(alloc, [[0.0, 0.0], [10.0, 0.0]][..], 0.5, Corner.Sharp(2.0), Way {})
+    defer cut.free()
+    assert(math.abs(cut.area() - 10.0) < 1e-6)
+    var dot = along(alloc, [[1.0, 1.0]][..], 0.5, Corner.Round(0.0001), Way {})
+    defer dot.free()
+    assert(math.abs(dot.area() - math.PI * 0.25) < 0.001)
+    var box = polygon.Outlines.new[f64](alloc)
+    defer box.free()
+    box.add([[-1.0, -0.5], [1.0, -0.5], [1.0, 0.5], [-1.0, 0.5]][..])
+    var sum = swept(alloc, &o, &box, Way {})
+    defer sum.free()
+    // 12 by 11, and of the hole 2 by 3 are left.
+    assert(sum.len() == 2 && math.abs(sum.area() - (132.0 - 6.0)) < 1e-6)
+}

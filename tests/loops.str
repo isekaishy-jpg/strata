@@ -172,3 +172,228 @@ test "arguments found in the frame with and without a register for it" {
     assert(f_six(6, 5, 4, 3, 2, 1) == x)
     assert(f_framed(1, 2, 3, 4, 5, 6) == x * 2 + (1 - 4 + 9 - 16 + 25 - x * 6) + 5)
 }
+
+// A loop that copies or clears is done 32 bytes at a time (`tests/codegen`), and what else it works
+// out as it goes is there after it (BUG 482: a count beside a copy stood still for those turns).
+type Left = { last: i64, count: i64, by_three: i64, before: i64, at: i64 }
+fn copied_and[T](to: ^T, from: ^T, n: i64) -> Left {
+    var out = Left { last: -1, count: 5, by_three: 0, before: -1, at: -1 }
+    var last = -1
+    loop i in 0..n {
+        let x = from[i]
+        to[i] = x
+        out.before = last
+        last = x as i64
+        out.count += 1
+        out.by_three += 3
+        out.at = i
+    }
+    out.last = last
+    return out
+}
+fn copy_counted(to: ^u8, from: ^u8, n: i64) -> i64 {
+    var count = 5
+    loop i in 0..n {
+        to[i] = from[i]
+        count += 1
+    }
+    return count
+}
+fn copy_last(to: ^i64, from: ^i64, n: i64) -> i64 {
+    var last = -1
+    loop i in 0..n {
+        last = from[i]
+        to[i] = last
+    }
+    return last
+}
+fn clear_counted(to: ^i32, n: i64) -> i64 {
+    var count = 0
+    loop i in 0..n {
+        to[i] = 0
+        count += 3
+    }
+    return count
+}
+fn copy_address(to: ^i64, from: ^i64, n: i64) -> i64 {
+    var p = to
+    loop i in 0..n {
+        p = ^to[i]
+        to[i] = from[i]
+    }
+    return p[0]
+}
+var f_counted: fn(^u8, ^u8, i64) -> i64 = copy_counted
+var f_last: fn(^i64, ^i64, i64) -> i64 = copy_last
+var f_cleared: fn(^i32, i64) -> i64 = clear_counted
+var f_address: fn(^i64, ^i64, i64) -> i64 = copy_address
+
+test "what a loop that copies works out beside it" {
+    var small = [0 as u8; 100]
+    var to_small = [0 as u8; 100]
+    var large = [0; 100]
+    var to_large = [0; 100]
+    loop i in 0..100 {
+        small[i] = (i + 1) as u8
+        large[i] = i * 10
+    }
+    loop n in 1..100 {
+        assert(f_counted(^to_small[0], ^small[0], n) == n + 5)
+        assert(f_last(^to_large[0], ^large[0], n) == (n - 1) * 10)
+        assert(f_address(^to_large[0], ^large[0], n) == (n - 1) * 10)
+        let a = copied_and[u8](^to_small[0], ^small[0], n)
+        let b = copied_and[i64](^to_large[0], ^large[0], n)
+        assert(a.last == n && a.count == n + 5 && a.by_three == n * 3 && a.before == (if n == 1 { -1 } else { n - 1 }) && a.at == n - 1)
+        assert(b.last == (n - 1) * 10 && b.count == n + 5 && b.by_three == n * 3 && b.before == (if n == 1 { -1 } else { (n - 2) * 10 }) && b.at == n - 1)
+        assert(to_small[n - 1] == small[n - 1] && to_large[n - 1] == large[n - 1])
+        var cleared = [7 as i32; 100]
+        assert(f_cleared(^cleared[0], n) == n * 3 && cleared[n - 1] == 0 && (n == 100 || cleared[n] == 7))
+    }
+}
+
+// Loops of a few turns are written out with no loop, by how many turns they take.
+var some: [8]i64 = [1, 0, 3, 0, 5, 0, 7, 0]
+var turns: i64 = 0
+fn turned() -> i64 { turns += 1; return turns }
+var f_turned: fn() -> i64 = turned
+fn past_the_end() -> i64 {
+    let from: u64 = 0xFFFFFFFFFFFFFFFD
+    let end: u64 = 5
+    var i = from
+    var s = 0
+    loop i < end {
+        if some[(i & 7) as i64] > 0 {
+            f_turned()
+            s += 1
+        }
+        i +%= 1
+    }
+    return s
+}
+var f_past_the_end: fn() -> i64 = past_the_end
+fn two_steps(k: i64) -> i64 {
+    var i = 0
+    var s = 0
+    var d = 1
+    loop i < 8 {
+        d = 1
+        s ^= some[d + 1]
+        d = k
+        i += d
+    }
+    return s * 100 + i
+}
+fn from_the_last(k: i64) -> i64 {
+    var x = 1
+    some[x] = 0
+    x = k
+    var i = x
+    var s = 0
+    loop i < 8 { s = s * 10 + i; i += 1 }
+    return s
+}
+var f_two_steps: fn(i64) -> i64 = two_steps
+var f_from_the_last: fn(i64) -> i64 = from_the_last
+
+test "a loop of a few turns takes the turns it says" {
+    // BUG 483: counted as if `from` were -3.
+    assert(f_past_the_end() == 0 && turns == 0)
+    // BUG 484: counted with the step, and from the start, that the variable had held first.
+    assert(f_two_steps(3) == 309)
+    assert(f_two_steps(1) == 8)
+    assert(f_from_the_last(5) == 567)
+    assert(f_from_the_last(9) == 0)
+}
+
+// BUG 485: tests of what the first turn kept were made of what the current turn has.
+fn kept_and_current(n: i64) -> i64 {
+    var kept: ?i64 = null
+    var s = 0
+    loop i in 0..n {
+        let cur = f_turned() - 1
+        if kept == null { kept = cur }
+        match kept {
+            k => {
+                s *= 10
+                if k == 5 {
+                    s += 1
+                } else if cur == 1 {
+                    s += 2
+                } else if cur == 2 {
+                    s += 3
+                } else if k == 3 {
+                    s += 4
+                } else if cur == 0 {
+                    s += 5
+                } else if k == 0 {
+                    s += 6
+                } else {
+                    s += 7
+                }
+            }
+            null => {}
+        }
+    }
+    return s
+}
+
+test "what an earlier turn kept is tested as it was kept" {
+    turns = 0
+    assert(kept_and_current(5) == 52366)
+}
+
+// BUG 486: a loop that steps its count before it finds a record by it read the record before.
+type Three = { x: i64, y: i64, z: i64 }
+fn step_first(a: ^Three, n: i64) -> i64 {
+    var i = 0
+    var s = 0
+    loop i < n {
+        i += 1
+        s = s * 10 + a[i].x
+    }
+    return s
+}
+fn step_between(a: ^Three, n: i64) -> i64 {
+    var i = 0
+    var s = 0
+    loop i < n {
+        s = s * 10 + a[i].x
+        i += 1
+        s = s * 10 + a[i].x
+    }
+    return s
+}
+fn step_last(a: ^Three, n: i64) -> i64 {
+    var i = 0
+    var s = 0
+    loop i < n {
+        s = s * 10 + a[i].x
+        i += 1
+    }
+    return s
+}
+fn turn_before(a: ^Three, n: i64) -> i64 {
+    var last: ?*Three = null
+    var s = 0
+    loop i in 0..n {
+        match last {
+            p => { s = s * 10 + p.x }
+            null => {}
+        }
+        last = &a[i]
+    }
+    return s
+}
+var f_first: fn(^Three, i64) -> i64 = step_first
+var f_between: fn(^Three, i64) -> i64 = step_between
+var f_step_last: fn(^Three, i64) -> i64 = step_last
+var f_turn_before: fn(^Three, i64) -> i64 = turn_before
+
+test "records found by a count stepped before, between and after" {
+    var a = [Three { x: 0, y: 0, z: 0 }; 12]
+    loop i in 0..12 { a[i].x = i }
+    assert(f_first(^a[0], 5) == 12345 && f_first(^a[0], 0) == 0)
+    assert(f_between(^a[0], 4) == 1122334)
+    assert(f_step_last(^a[0], 6) == 12345)
+    assert(f_turn_before(^a[0], 7) == 12345)
+}

@@ -1,21 +1,27 @@
 //! The functions `std` leaves out: the error function and its complement and inverse, the gamma
-//! function and its logarithm, the beta function, and the normal distribution's area and its
-//! inverse. For statistics, for a filter's window, and for anything that asks how likely.
+//! function, its logarithm, slope and ratios, the beta function, and the normal distribution's area and its
+//! inverse. For statistics, for a filter's window, and for anything that asks how likely. And small
+//! ones that lose their digits or run out of range when written down as they stand: `logistic`,
+//! `log1p_exp`, `log_sum_exp`, `sin_pi`, `sinc`.
 //!
-//! Each takes `f32` or `f64` (worked in `f64` and rounded once), gives the same bits on every
+//! Those that take any `T` take `f32` or `f64` (worked in `f64` and rounded once), gives the same bits on every
 //! machine, in every build and when compiling, as `std.math`'s functions do, and is within the
 //! number of ulps its comment gives, measured against exact arithmetic (and in the tests below with
-//! `kit.math.ulp`).
+//! `kit.math.number.ulp`).
 //!
 //! ```
 //! let p = special.normal_cdf(1.96)          // 0.9750021048517795
 //! let z = special.normal_quantile(0.975)    // 1.959963984540054
 //! let g = special.gamma(5.0)                // 24.0
 //! ```
+//!
+//! In the folder: `partial` (gamma and beta as far as a point), `exponential`, `zeta`, `bessel`, `elliptic`,
+//! `hypergeometric` and `harmonic`.
 
 use std.math
+use kit.math.solve.integral
 use std.reflect
-test use kit.math.ulp
+test use kit.math.number.ulp
 test use std.fmt
 
 // ---------------------------------------------------------------- the error function
@@ -265,12 +271,16 @@ let GAMMA_CORE: [22]f64 = [
 ]
 let SQRT_2PI: f64 = 2.5066282746310007
 
-// sin(pi x), x reduced exactly to [-1/2, 1/2] first, so that it is 0 at every whole number.
-fn sin_pi(x: f64) -> f64 {
+/// `sin(pi x)`: exactly 0 at every whole number and 1 or -1 midway, which `math.sin(math.PI * x)` is not. To an ulp or two.
+up fn sin_pi(x: f64) -> f64 {
+    // From -1 to 1 without rounding, then to the near half of it.
     let r = x - 2.0 * math.round(0.5 * x)
-    // r in [-1, 1]: sin(pi r) = sin(pi (1 - r)) beyond a half either way.
-    let s = if r > 0.5 { 1.0 - r } else { if r < -0.5 { -1.0 - r } else { r } }
-    return math.sin(math.PI * s)
+    return math.sin(math.PI * (if r > 0.5 { 1.0 - r } else if r < -0.5 { -1.0 - r } else { r }))
+}
+/// `cos(pi x)`: exactly 0 midway between whole numbers, 1 or -1 at them.
+up fn cos_pi(x: f64) -> f64 {
+    let r = math.abs(x - 2.0 * math.round(0.5 * x))
+    return if r < 0.25 { math.cos(math.PI * r) } else if r > 0.75 { -math.cos(math.PI * (1.0 - r)) } else { math.sin(math.PI * (0.5 - r)) }
 }
 
 // The digamma function, Gamma'/Gamma, to about three digits: what a gamma moves by for a small step.
@@ -411,6 +421,84 @@ up fn beta[T](a: T, b: T) -> T {
     return beta_64(a as f64, b as f64) as T
 }
 
+// digamma(1.5 + u) / (1.5 + u - DIGAMMA_ZERO) for |u| up to 1/2.
+let DIGAMMA_CORE: [22]f64 = [
+    0.951055876031833, -0.4236274212814606, 0.2405424842407739, -0.14840492305388006,
+    0.09498872445498366, -0.06192213327556183, 0.04076083381023946, -0.02697579665686472,
+    0.017907252496345213, -0.011908220169786002, 0.007926943794456376, -0.0052799364178857415,
+    0.0035190141649363805, -0.0023455016279107115, 0.0015565879761797945, -0.0010364227247828023,
+    0.0007234757252061551, -0.00048606417050412354, 0.00022695205071257896, -0.00014460384609240088,
+    0.0002599100450715037, -0.00017837342400462423,
+]
+// Where digamma is 0, in two doubles.
+let DIGAMMA_ZERO: f64 = 1.4616321449683622
+let DIGAMMA_ZERO_LO: f64 = 9.549995429965697e-17
+
+/// The *digamma function*, the slope of `ln gamma`: within 2 ulp for `x` above 0, by where it is 0
+/// too; below, of the larger of it and `pi / tan(pi x)`. NaN at 0 and the negative whole numbers.
+/// The slopes after it are `kit.math.special.zeta`'s `polygamma`.
+up fn digamma(x: f64) -> f64 {
+    if x == math.INF { return x }
+    if x < 0.5 {
+        // From the other side of 1/2, or from one further.
+        if x > 0.0 { return digamma(x + 1.0) - 1.0 / x }
+        return if math.floor(x) == x || x != x { math.NAN } else { digamma(1.0 - x) - math.PI * cos_pi(x) / sin_pi(x) }
+    }
+    if x >= 10.0 {
+        let w = 1.0 / (x * x)
+        var (sum, k) = (0.0, 8)
+        loop k >= 0 {
+            sum = sum * w + (2 * k + 1) as f64 * STIRLING[k]
+            k -= 1
+        }
+        return math.ln(x) - (0.5 / x + w * sum)
+    }
+    var (v, more) = (x, 0.0)
+    loop v > 2.0 {
+        v -= 1.0
+        more += 1.0 / v
+    }
+    if v < 1.0 { return digamma(v + 1.0) - 1.0 / v }
+    return ((v - DIGAMMA_ZERO) - DIGAMMA_ZERO_LO) * horner(&DIGAMMA_CORE as ^f64, 22, v - 1.5) + more
+}
+
+/// `gamma(a + d) / gamma(a)`: for a whole `d` the product of `a`, `a + 1` and so on, `d` of them
+/// (*Pochhammer's symbol*, a rising factorial), and between them its smooth path. It has its digits
+/// also where the two gammas are out of range: within some 1e-15 of it, or 1e-16 times its logarithm
+/// where that is more; `lgamma` of the two alone would lose as many as those are long.
+up fn gamma_ratio(a: f64, d: f64) -> f64 {
+    if a != a || d != d { return math.NAN }
+    if math.floor(d) == d && math.abs(d) <= 32.0 {
+        var (p, k) = (1.0, 0.0)
+        loop k < d {
+            p *= a + k
+            k += 1.0
+        }
+        k = -1.0
+        loop k >= d {
+            p *= a + k
+            k -= 1.0
+        }
+        return if d < 0.0 { 1.0 / p } else { p }
+    }
+    let b = a + d
+    if a >= 10.0 && b >= 10.0 {
+        // Stirling's of both, less each other before anything is large.
+        let (u, w) = (1.0 / a, 1.0 / b)
+        let small = w * horner(&STIRLING as ^f64, 9, w * w) - u * horner(&STIRLING as ^f64, 9, u * u)
+        let part = (b - 0.5) * math.log1p(d / a) - d + small
+        // a^d by itself, which keeps its digits.
+        return if math.abs(d) < 1e8 && math.abs(part) < 600.0 { math.pow(a, d) * math.exp(part) } else { math.exp(d * math.ln(a) + part) }
+    }
+    let at_pole = fn(z: f64) -> bool { return z <= 0.0 && math.floor(z) == z }
+    if at_pole(a) { return if at_pole(b) { math.NAN } else { 0.0 } }
+    if at_pole(b) { return math.INF }
+    let lost = (a - (b - (b - a))) + (d - (b - a))
+    if math.abs(a) < 170.0 && math.abs(b) < 170.0 { return gamma_64(b) / gamma_64(a) * (1.0 + lost * digamma_rough(b)) }
+    let sign = fn(z: f64) -> f64 { return if z > 0.0 || math.fmod(math.floor(z), 2.0) == 0.0 { 1.0 } else { -1.0 } }
+    return sign(a) * sign(b) * math.exp(lgamma_64(b) - lgamma_64(a) + lost * digamma_rough(b))
+}
+
 // ---------------------------------------------------------------- the normal distribution
 
 // 1/sqrt(2) in two doubles.
@@ -450,6 +538,57 @@ fn normal_quantile_64(p: f64) -> f64 {
 up fn normal_quantile[T](p: T) -> T {
     if width[T]() == 4 { return normal_quantile_64(p as f64) as T }
     return normal_quantile_64(p as f64) as T
+}
+
+/// From 0 to 1 as `x` rises, steepest at 0: `1 / (1 + e^-x)`, a chance from its log odds.
+up fn logistic(x: f64) -> f64 { return 1.0 / (1.0 + math.exp(-x)) }
+/// The other way round: the log odds of a chance, `ln(p / (1 - p))`. For one near 1 give what is left as `-logit(1 - p)`, which keeps its digits.
+up fn logit(p: f64) -> f64 { return if p > 0.25 && p < 0.75 { math.log1p((2.0 * p - 1.0) / (1.0 - p)) } else { math.ln(p / (1.0 - p)) } }
+/// `ln(1 + e^x)`, which goes from 0 to `x` in a bend, for any `x`; its slope is `logistic`.
+up fn log1p_exp(x: f64) -> f64 { return if x > 0.0 { x + math.log1p(math.exp(-x)) } else { math.log1p(math.exp(x)) } }
+/// The logarithm of the sum of `e^x` over a list, though each of them were too large or small for a float. Of none it is -infinity.
+up fn log_sum_exp(xs: []f64) -> f64 {
+    var most = -math.INF
+    loop x in xs { most = math.max(most, x) }
+    if !math.is_finite(most) { return most }
+    var sum = 0.0
+    loop x in xs { sum += math.exp(x - most) }
+    return most + math.ln(sum)
+}
+/// `sin(pi x) / (pi x)`, and 1 at 0: what a sample's neighbours make of it.
+up fn sinc(x: f64) -> f64 { return if x == 0.0 { 1.0 } else if math.abs(x) == math.INF { 0.0 } else { sin_pi(x) / (math.PI * x) } }
+
+/// The logarithm of `normal_cdf(x)`, which goes on where that itself is below 1e-308: to about 1e-15 of itself.
+up fn normal_ln_cdf(x: f64) -> f64 {
+    if x > -20.0 { return if x > 0.0 { math.log1p(-normal_cdf_64(-x)) } else { math.ln(normal_cdf_64(x)) } }
+    // The density over x, and a series in 1 / x^2 that by then settles before it turns.
+    let w = 1.0 / (x * x)
+    return -0.5 * x * x - HALF_LN_2PI - math.ln(-x) + math.log1p(-w * (1.0 - w * (3.0 - w * (15.0 - w * (105.0 - w * (945.0 - w * 10395.0))))))
+}
+
+let OWEN: [24][2]f64 = integral.places[24]()
+/// Owen's T: the chance that of two standard normal numbers the first is above `h` and the second between 0 and `a` times it. For a normal
+/// distribution that leans, and for two that hang together. To about 1e-16 in all.
+up fn owen_t(h: f64, a: f64) -> f64 {
+    let (g, b) = (math.abs(h), math.abs(a))
+    if g != g || b != b { return math.NAN }
+    var t = 0.0
+    if b > 1.0 {
+        // The other way round, from the axis.
+        let (p, q) = (normal_cdf_64(-g), if b == math.INF { if g == 0.0 { 0.5 } else { 0.0 } } else { normal_cdf_64(-b * g) })
+        t = 0.5 * (p + q) - p * q - (if b == math.INF { 0.0 } else { owen_t(b * g, 1.0 / b) })
+    } else if b > 0.0 && g < 40.0 {
+        // Beyond nine spreads nothing is left. In two parts.
+        let end = math.min(b, 9.0 / math.max(g, 1e-9))
+        loop side in 0..2 {
+            loop p in OWEN[..] {
+                let x = 0.25 * end * (1.0 + 2.0 * side as f64 + p[0])
+                t += p[1] * math.exp(-0.5 * g * g * (1.0 + x * x)) / (1.0 + x * x)
+            }
+        }
+        t *= 0.25 * end / math.TAU
+    }
+    return if a < 0.0 { -t } else { t }
 }
 
 // ---------------------------------------------------------------- tests
@@ -587,4 +726,54 @@ test "the f32 forms are the f64 ones rounded once" {
     let h: f32 = 0.75
     assert(erf(h) == erf(0.75) as f32 && gamma(h) == gamma(0.75) as f32 && normal_quantile(h) == normal_quantile(0.75) as f32)
     assert(lgamma(h) == lgamma(0.75) as f32 && erfc_inv(h) == erfc_inv(0.75) as f32 && beta(h, h) == beta(0.75, 0.75) as f32)
+}
+
+test fn close(got: f64, want: f64, off: f64) -> bool { return got == want || math.abs(got - want) <= off * math.abs(want) }
+
+test "digamma and ratios of gammas" {
+    // By 60 digits.
+    loop v in [
+        [1.7951935655656968, 0.28144315089625455],
+        [0.021298346430415727, -47.49471812103361],
+        [1.3060642591174334, -0.16233443014923724],
+        [4.257518460694946, 1.3266745682216878],
+        [11.840389305411207, 2.4286941798253094],
+        [64277.73398673906, 11.070960788237787],
+        [432.27148900435037, 6.067896711158493],
+        [321.14092575090694, 5.770322290924744],
+        [-10.439049097375946, 3.0017095408986747],
+        [-1.1961869934750133, 4.976894837155956],
+        [-20.52620682460668, 2.786626817796929],
+        [-12.307098862141807, 4.727397015312992],
+        [-7.783245162525727, -1.76250676817092],
+    ][..] { assert(close(digamma(v[0]), v[1], 2e-14)) }
+    assert(close(digamma(1.0), -0.5772156649015329, 4e-16) && math.is_nan(digamma(-3.0)) && math.is_nan(digamma(0.0)) && digamma(math.INF) == math.INF)
+    loop v in [
+        [-2.1463574931942278, -14.0, 7.284320174261364e-14],
+        [13577897.714556748, 2.263143522188299, 1.3887490887329176e+16],
+        [13.795235575525183, -19.277298584858794, 3.0838265599890386e-12],
+        [-6.332478581970399, -3.0, -0.0017537916135941802],
+        [17981.759882610728, 20.667531079746368, 8.745475126633939e+87],
+        [-1.0278461733487596, 10.948680713979087, 8549.113718493496],
+        [-5.9071184165623185, 17.0, 250398617.59182525],
+        [-7.9678918432278945, -9.957268710287895, 3.1614416403206787e-12],
+        [40.15327674587888, -1.9046868798946925, 0.000946124486690178],
+        [8.327248678585239, 5.289413824339043, 235167.86134656362],
+        [133.303504248353, 14.458436866214424, 1.0674465998178926e+31],
+        [91.59179089809142, 3.2787249687396596, 2817893.782976983],
+        [72732.26183745236, -4.424575366177092, 3.0831433988739094e-22],
+        [-18.515911688457255, -12.546330332038549, -1.465207145597274e-17],
+    ][..] { assert(close(gamma_ratio(v[0], v[1]), v[2], 3e-14)) }
+    assert(gamma_ratio(3.0, 4.0) == 360.0 && gamma_ratio(-3.0, 2.0) == 6.0 && gamma_ratio(7.0, -2.0) == 1.0 / 30.0 && gamma_ratio(-2.0, 0.5) == 0.0)
+}
+test "small ones that keep their digits" {
+    assert(sin_pi(3.0) == 0.0 && sin_pi(0.5) == 1.0 && sin_pi(1e15) == 0.0 && cos_pi(2.5) == 0.0 && cos_pi(7.0) == -1.0 && sinc(0.0) == 1.0 && sinc(4.0) == 0.0)
+    assert(close(cos_pi(0.3), 0.5877852522924731, 4e-16) && close(sin_pi(-1.3), 0.8090169943749475, 4e-16) && close(sinc(0.5), 2.0 / math.PI, 4e-16))
+    loop x in [-30.0, -2.0, -0.1, 0.4, 9.0][..] { assert(close(logit(logistic(x)), x, 1e-12 + math.exp(x) * 1e-15) && close(log1p_exp(x) - log1p_exp(-x), x, 1e-14)) }
+    assert(close(log1p_exp(-800.0) + 1.0, 1.0, 0.0) && log1p_exp(800.0) == 800.0 && logistic(-1000.0) == 0.0)
+    let none: [1]f64 = [0.0]
+    assert(close(log_sum_exp([1000.0, 1000.0][..]), 1000.0 + math.LN2, 1e-15) && log_sum_exp(none[0..0]) == -math.INF)
+    // By SciPy.
+    assert(close(normal_ln_cdf(-3.0), -6.60772622151035, 1e-15) && close(normal_ln_cdf(-50.0), -1254.8313611394199, 1e-15) && close(normal_ln_cdf(6.0), -9.865876455243723e-10, 1e-14))
+    assert(close(owen_t(0.7, 0.4), 0.04681204288714046, 1e-14) && close(owen_t(2.0, 3.0), 0.011375065971545044, 1e-13) && close(owen_t(0.0, 1.0), 0.125, 1e-15) && owen_t(1.0, -0.5) == -owen_t(1.0, 0.5))
 }

@@ -9,6 +9,8 @@ use std.str
 use std.sync
 use std.utf8
 use std.vec
+test use std.fs
+test use std.path
 test use std.str as s
 test use std.time
 test use std.testing
@@ -98,7 +100,8 @@ up type ProcErr =
     | WaitFailed
     | PipeFailed
     // No program, a program name holding a quote, or text Windows cannot be given: a NUL in an
-    // argument, the directory or an environment entry, or bytes that are not UTF-8.
+    // argument, the directory or an environment entry, or bytes that are not UTF-8. For a batch file
+    // also an argument its interpreter would read as more than text: see `command_line`.
     | BadCommand
     | KillFailed
 
@@ -187,6 +190,37 @@ fn put_backslashes(dst: ?^u8, n: i64, count: i64) -> i64 {
     return k
 }
 
+// Whether `name` is a batch file's, which Windows starts through `cmd.exe`: by its ending, in any
+// case, the spaces and dots Windows drops from a name's end left out.
+fn is_batch(name: str) -> bool {
+    var n = name.len
+    loop n > 0 && (name[n - 1] == ' ' || name[n - 1] == '.') {
+        n -= 1
+    }
+    if n < 4 {
+        return false
+    }
+    let end = name[n - 4..n]
+    return str.compare_ignore_case(end, ".bat") == 0 || str.compare_ignore_case(end, ".cmd") == 0
+}
+
+// The command line for a batch file, as `quote_into`. `cmd.exe` knows no escapes: a quote opens or
+// closes, and between two nothing but `%` means anything, so each argument stands between two.
+fn quote_for_batch(args: []str, dst: ?^u8) -> i64 {
+    var n: i64 = 0
+    loop k in 0..args.len {
+        if k > 0 {
+            n = put(dst, n, ' ')
+        }
+        n = put(dst, n, '"')
+        loop i in 0..args[k].len {
+            n = put(dst, n, args[k][i])
+        }
+        n = put(dst, n, '"')
+    }
+    return n
+}
+
 // The command line for `args`, written to `dst` unless that is null; its length. The inverse of
 // `env.args`' rules: backslashes are doubled before a quote and before the closing quote, and a
 // quote in an argument is escaped; the program's name has no escapes, only quotes around it.
@@ -247,7 +281,10 @@ fn has_nul(t: str) -> bool {
 /// `args` as one Windows command line, from `alloc`, each quoted so that the program's
 /// `env.args` (or a C program's `argv`) reads it back whole, a space, tab, quote or backslash
 /// in it kept, and an empty one kept as empty. Null when there is no program, when its name
-/// holds a quote (a name has no escapes), or when any argument holds a NUL.
+/// holds a quote (a name has no escapes), or when any argument holds a NUL. A batch file, `.bat` or
+/// `.cmd`, is run by `cmd.exe`, which reads a line by rules of its own: every argument is quoted for
+/// it, and one that holds a quote, a `%` or a line's end, which it cannot be kept from acting on,
+/// gives null.
 up fn command_line(args: []str, alloc: mem.Allocator) -> ?str {
     if args.len == 0 {
         return null
@@ -262,9 +299,20 @@ up fn command_line(args: []str, alloc: mem.Allocator) -> ?str {
             return null
         }
     }
-    let n = quote_into(args, null)
+    let batch = is_batch(args[0])
+    if batch {
+        loop k in 1..args.len {
+            loop i in 0..args[k].len {
+                match args[k][i] {
+                    '"' | '%' | '\n' | '\r' => return null
+                    _ => {}
+                }
+            }
+        }
+    }
+    let n = if batch { quote_for_batch(args, null) } else { quote_into(args, null) }
     let buf = mem.alloc_bytes(alloc, n + 1)
-    let _ = quote_into(args, buf)
+    let _ = if batch { quote_for_batch(args, buf) } else { quote_into(args, buf) }
     buf[n] = 0
     return buf[0..n] as str
 }
@@ -939,13 +987,15 @@ test "a child past its limit is killed, with what it started" {
     // cmd starts ping, which would hold the output open for 30 seconds if it were left running.
     var a: [3]str = ["cmd.exe", "/c", "echo started& ping -n 30 127.0.0.1 >nul"]
     var c = Command { args: a[0..3] }
-    let o = capture_of(&c, "", 300, &arena)
+    var o = capture_of(&c, "", 300, &arena)
+    // On a busy computer cmd may not have begun by then.
+    if o.stdout.len == 0 { o = capture_of(&c, "", 10000, &arena) }
     assert(o.timed_out && o.exit_code == 1 && s.trim(o.stdout as str) == "started")
     c.stdout = Stdio.Discard
     var child = c.spawn() catch { return }
     let early = child.wait_for(50) catch { -2 }
     assert(early == null)
-    child.kill() catch { assert(false) }
+    try child.kill()
     let code = child.wait() catch { -1 }
     assert(code == 1)
 }
@@ -969,6 +1019,26 @@ test "a command that cannot be given to Windows is refused" {
     assert(refused)
 }
 
+test "bug434 a batch file's arguments are text and nothing else" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    let bat = path.join(testing.temp_dir(), "show it.bat", &arena)
+    let _ = try fs.write_file(bat, "@echo [%1] [%2]\r\n")
+    // What `cmd.exe` would act on whatever stands around it.
+    loop bad in ["\"&echo INJECTED", "%USERNAME%", "a\r\necho INJECTED", "a\nb"][..] {
+        var args: [2]str = [bat, bad]
+        assert(command_line(args[..], &arena) == null)
+        args[0] = "x.CMD. "
+        assert(command_line(args[..], &arena) == null)
+        args[0] = "x.cmd.exe"
+        assert(command_line(args[..], &arena) != null)
+    }
+    var args: [3]str = [bat, "a & echo INJECTED|b>c<d^e(f)!g!", "end\\"]
+    var c = Command { args: args[..] }
+    let o = capture_of(&c, "", 10_000, &arena)
+    assert(o.exit_code == 0 && o.stdout as str == "[\"a & echo INJECTED|b>c<d^e(f)!g!\"] [\"end\\\"]\r\n")
+}
+
 test "bug316 a child is given its streams and no other handle" {
     // An inheritable pipe end, as a thread starting a child of its own holds one for a moment.
     var sa: [3]u64 = [24, 0, 1]
@@ -989,7 +1059,7 @@ test "bug316 a child is given its streams and no other handle" {
     let _ = ReadFile(r, ^byte[0], 1, &got, null)
     let waited_ms = (time.now_ns() - from) / 1000000
     let _ = shut(r)
-    child.kill() catch { assert(false) }
+    try child.kill()
     let _ = child.wait() catch { -1 }
     assert(got == 0)
     assert(waited_ms < 1000)

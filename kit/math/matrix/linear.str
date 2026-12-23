@@ -1,0 +1,753 @@
+//! Solving equations: `a x = b` for square `a`, by taking `a` apart once and then solving for as many `b` as there are.
+//!
+//!     let lu = linear.Lu.of(alloc, a)
+//!     if lu == null { return }                 // no one answer
+//!     var f = lu
+//!     defer f.free(alloc)
+//!     f.solve(b[..])                           // b is x now; or many, one after the other
+//!     if f.doubt(alloc, a) > 1e8 { }              // half the digits of an f64 are gone
+//!
+//! `Lu` takes any square matrix. `Cholesky` is twice as quick and takes one that is its own mirror and makes nothing shorter
+//! than 0 (*symmetric positive definite*): sums of squares, springs, covariances. `Ldl` takes its own mirror with any signs.
+//! There is no inverse here: `solve` is quicker and nearer, also with the columns of the identity.
+//!
+//! What `solve` gives is exact for a matrix that differs from `a` by some `n` last digits (Higham, *Accuracy and Stability of
+//! Numerical Algorithms*, 9 and 10); how far that can move the answer is what `doubt` says.
+
+use std.math
+use std.mem
+use kit.math.matrix
+
+// ---------------------------------------------------------------------------
+// Triangles
+// ---------------------------------------------------------------------------
+
+/// Solves `l x = b` in place, reading only the lower triangle of `l`, and with `ones` as if its diagonal were all 1.
+up fn lower[T](l: matrix.Matrix[T], b: matrix.Matrix[T], ones: bool) {
+    let n = l.rows
+    assert(l.cols == n && b.rows == n)
+    if n > 8 {
+        // By halves: the lower part less what the upper part has settled.
+        let h = n / 2
+        lower(l.block(0, 0, h, h), b.block(0, 0, h, b.cols), ones)
+        matrix.add_mul(b.block(h, 0, n - h, b.cols), -1.0, l.block(h, 0, n - h, h), b.block(0, 0, h, b.cols))
+        lower(l.block(h, h, n - h, n - h), b.block(h, 0, n - h, b.cols), ones)
+        return
+    }
+    if b.across == 1 {
+        // The numbers of one row lie side by side: whole rows at once.
+        loop i in 0..n {
+            let row = ^b.at[i * b.down]
+            loop k in 0..i { matrix.add_row(row, -l.at[i * l.down + k * l.across], ^b.at[k * b.down], b.cols) }
+            if !ones {
+                let x = l.at[i * l.down + i * l.across]
+                loop j in 0..b.cols { row[j] /= x }
+            }
+        }
+        return
+    }
+    loop j in 0..b.cols {
+        let at = ^b.at[j * b.across]
+        loop i in 0..n {
+            let row = ^l.at[i * l.down]
+            var x = at[i * b.down]
+            loop k in 0..i { x = math.fma(-row[k * l.across], at[k * b.down], x) }
+            at[i * b.down] = if ones { x } else { x / row[i * l.across] }
+        }
+    }
+}
+/// The same with rows in reverse.
+fn upside_down[T](m: matrix.Matrix[T]) -> matrix.Matrix[T] { return matrix.Matrix[T] { at: ^m.at[(m.rows - 1) * m.down], rows: m.rows, cols: m.cols, down: -m.down, across: m.across } }
+/// Solves `u x = b` in place, reading only the upper triangle of `u`.
+up fn upper[T](u: matrix.Matrix[T], b: matrix.Matrix[T], ones: bool) {
+    if b.rows == 0 { return }
+    lower(u.turned(), upside_down(b), ones)
+}
+
+// ---------------------------------------------------------------------------
+// Any square matrix
+// ---------------------------------------------------------------------------
+
+/// A lower and an upper triangle whose product is `a` with its rows exchanged. In `m`: the lower one's diagonal is all 1 and
+/// not kept. `rows[i]` is the row that was exchanged with row `i` at step `i`.
+up type Lu[T] = { m: matrix.Matrix[T], rows: ^i32 }
+
+fn exchange[T](m: matrix.Matrix[T], a: i64, b: i64) {
+    if a == b { return }
+    loop j in 0..m.cols {
+        let at = ^m.at[j * m.across]
+        let x = at[a * m.down]
+        at[a * m.down] = at[b * m.down]
+        at[b * m.down] = x
+    }
+}
+
+// Takes `m`, no wider than high, apart by halves of its columns (Toledo's way): the greatest of what is left of a column goes
+// to the diagonal. False if a column is all 0, or has a NaN.
+fn apart[T](m: matrix.Matrix[T], rows: ^i32) -> bool {
+    if m.cols > 8 {
+        let h = m.cols / 2
+        let left = m.block(0, 0, m.rows, h)
+        if !apart(left, rows) { return false }
+        let right = m.block(0, h, m.rows, m.cols - h)
+        loop i in 0..h { exchange(right, i, rows[i] as i64) }
+        let top = right.block(0, 0, h, right.cols)
+        lower(m.block(0, 0, h, h), top, true)
+        let below = right.block(h, 0, m.rows - h, right.cols)
+        matrix.add_mul(below, -1.0, m.block(h, 0, m.rows - h, h), top)
+        if !apart(below, ^rows[h]) { return false }
+        let left_below = left.block(h, 0, m.rows - h, h)
+        loop i in h..m.cols {
+            exchange(left_below, i - h, rows[i] as i64)
+            rows[i] += h as i32
+        }
+        return true
+    }
+    loop k in 0..m.cols {
+        let col = ^m.at[k * m.across]
+        var most = k
+        loop i in k + 1..m.rows { if math.abs(col[i]) > math.abs(col[most]) { most = i } }
+        rows[k] = most as i32
+        exchange(m, k, most)
+        let x = col[k]
+        if !(math.abs(x) > 0.0) || !math.is_finite(x) { return false }
+        // By dividing once, where that does not overflow.
+        if math.abs(x) >= math.min_positive[T]() {
+            let by = 1.0 / x
+            loop i in k + 1..m.rows { col[i] *= by }
+        } else { loop i in k + 1..m.rows { col[i] /= x } }
+        loop j in k + 1..m.cols {
+            let to = ^m.at[j * m.across]
+            matrix.add_row(^to[k + 1], -to[k], ^col[k + 1], m.rows - k - 1)
+        }
+    }
+    return true
+}
+
+up fn Lu.free[T](l: *Lu[T], alloc: mem.Allocator) {
+    mem.free_array[i32](alloc, l.rows, l.m.rows)
+    l.m.free(alloc)
+}
+/// Takes a square matrix apart. Null where there is no one answer: a column is a sum of others, exactly. One that is nearly so
+/// is taken, and `doubt` tells.
+up fn Lu.of[T](alloc: mem.Allocator, a: matrix.Matrix[T]) -> ?Lu[T] {
+    assert(a.rows == a.cols)
+    var out = Lu[T] { m: a.copy(alloc), rows: mem.alloc_array[i32](alloc, a.rows) }
+    if a.rows > 0 && !apart(out.m, out.rows) {
+        out.free(alloc)
+        return null
+    }
+    return out
+}
+/// Solves `a x = b` in place: `b` holds one right side, or many, one after the other.
+up fn Lu.solve[T](l: *Lu[T], b: []T) {
+    if b.len == 0 { return }
+    let x = matrix.columns(b, l.m.rows)
+    loop i in 0..l.m.rows { exchange(x, i, l.rows[i] as i64) }
+    lower(l.m, x, true)
+    upper(l.m, x, false)
+}
+/// Solves with the mirror image of `a`, so for `x a = b` with `x` and `b` rows.
+up fn Lu.solve_mirror[T](l: *Lu[T], b: []T) {
+    if b.len == 0 { return }
+    let x = matrix.columns(b, l.m.rows)
+    lower(l.m.mirror(), x, false)
+    upper(l.m.mirror(), x, true)
+    var i = l.m.rows - 1
+    loop i >= 0 {
+        exchange(x, i, l.rows[i] as i64)
+        i -= 1
+    }
+}
+/// The determinant. It over- or underflows easily where `a` is large: `ln_det` does not.
+up fn Lu.det[T](l: *Lu[T]) -> T {
+    var out: T = 1.0
+    loop i in 0..l.m.rows { out *= if l.rows[i] as i64 == i { l.m.get(i, i) } else { -l.m.get(i, i) } }
+    return out
+}
+/// The logarithm of the determinant without its sign, and the sign, 1 or -1.
+up fn Lu.ln_det[T](l: *Lu[T]) -> (T, T) {
+    var (sum, sign) = (0.0 as T, 1.0 as T)
+    loop i in 0..l.m.rows {
+        let x = l.m.get(i, i)
+        sum += math.ln(math.abs(x))
+        if (x < 0.0) != (l.rows[i] as i64 != i) { sign = -sign }
+    }
+    return (sum, sign)
+}
+
+// ---------------------------------------------------------------------------
+// Its own mirror, and positive
+// ---------------------------------------------------------------------------
+
+/// A lower triangle, in `m`, whose product with its mirror is `a`. What lies above the diagonal in `m` means nothing.
+up type Cholesky[T] = { m: matrix.Matrix[T] }
+
+// c -= a b' for the lower triangle of `c` alone, where that is its own mirror, by halves.
+fn less_product[T](c: matrix.Matrix[T], a: matrix.Matrix[T], b: matrix.Matrix[T]) {
+    if c.rows <= 16 {
+        matrix.add_mul(c, -1.0, a, b.mirror())
+        return
+    }
+    let h = c.rows / 2
+    let low = a.block(h, 0, a.rows - h, a.cols)
+    less_product(c.block(0, 0, h, h), a.block(0, 0, h, a.cols), b.block(0, 0, h, a.cols))
+    matrix.add_mul(c.block(h, 0, c.rows - h, h), -1.0, low, b.block(0, 0, h, a.cols).mirror())
+    less_product(c.block(h, h, c.rows - h, c.rows - h), low, b.block(h, 0, a.rows - h, a.cols))
+}
+fn root[T](m: matrix.Matrix[T]) -> bool {
+    let n = m.rows
+    if n > 8 {
+        let h = n / 2
+        let first = m.block(0, 0, h, h)
+        if !root(first) { return false }
+        let below = m.block(h, 0, n - h, h)
+        lower(first, below.mirror(), false)
+        less_product(m.block(h, h, n - h, n - h), below, below)
+        return root(m.block(h, h, n - h, n - h))
+    }
+    loop j in 0..n {
+        let col = ^m.at[j * m.across]
+        let x = col[j]
+        if !(x > 0.0) || !math.is_finite(x) { return false }
+        let d = math.sqrt(x)
+        col[j] = d
+        loop i in j + 1..n { col[i] /= d }
+        loop k in j + 1..n { matrix.add_row(^m.at[k * m.across + k], -col[k], ^col[k], n - k) }
+    }
+    return true
+}
+
+// The 1-norm of what is its own mirror, from the lower triangle.
+fn own_mirror_norm[T](a: matrix.Matrix[T]) -> T {
+    var most: T = 0.0
+    loop j in 0..a.cols {
+        var sum: T = 0.0
+        loop i in 0..a.rows { sum += math.abs(if i >= j { a.get(i, j) } else { a.get(j, i) }) }
+        most = math.max(most, sum)
+    }
+    return most
+}
+up fn Cholesky.free[T](c: *Cholesky[T], alloc: mem.Allocator) { c.m.free(alloc) }
+/// Takes `a` apart, reading only its lower triangle. Null if it is not positive: which is also the quickest way to ask that.
+up fn Cholesky.of[T](alloc: mem.Allocator, a: matrix.Matrix[T]) -> ?Cholesky[T] {
+    assert(a.rows == a.cols)
+    var out = Cholesky[T] { m: a.copy(alloc) }
+    if !root(out.m) {
+        out.free(alloc)
+        return null
+    }
+    return out
+}
+/// Solves `a x = b` in place, for one right side or many, one after the other.
+up fn Cholesky.solve[T](c: *Cholesky[T], b: []T) {
+    if b.len == 0 { return }
+    let x = matrix.columns(b, c.m.rows)
+    lower(c.m, x, false)
+    upper(c.m.mirror(), x, false)
+}
+/// The same: `a` is its own mirror.
+up fn Cholesky.solve_mirror[T](c: *Cholesky[T], b: []T) { c.solve(b) }
+/// The logarithm of the determinant, which is above 0.
+up fn Cholesky.ln_det[T](c: *Cholesky[T]) -> T {
+    var sum: T = 0.0
+    loop i in 0..c.m.rows { sum += math.ln(c.m.get(i, i)) }
+    return 2.0 * sum
+}
+/// Makes it that of `a + v v'`, in `n²` and not `n³`: one more measurement. `v` is written over.
+up fn Cholesky.take[T](c: *Cholesky[T], v: []T) {
+    let n = c.m.rows
+    assert(v.len == n)
+    loop j in 0..n {
+        let col = ^c.m.at[j * n]
+        let r = math.hypot(col[j], v[j])
+        let (cos, sin) = (col[j] / r, v[j] / r)
+        col[j] = r
+        loop i in j + 1..n {
+            let (x, y) = (col[i], v[i])
+            col[i] = cos * x + sin * y
+            v[i] = cos * y - sin * x
+        }
+    }
+}
+/// Makes it that of `a - v v'`: one measurement fewer. False, and `c` unfit for more, if that is not positive. `v` is
+/// written over.
+up fn Cholesky.give[T](c: *Cholesky[T], v: []T) -> bool {
+    let n = c.m.rows
+    assert(v.len == n)
+    loop j in 0..n {
+        let col = ^c.m.at[j * n]
+        let sin = v[j] / col[j]
+        let square = (1.0 - sin) * (1.0 + sin)
+        if !(square > 0.0) { return false }
+        let cos = math.sqrt(square)
+        col[j] *= cos
+        loop i in j + 1..n {
+            // The new one of the column first, then of `v` by it: the steadier order.
+            let x = (col[i] - sin * v[i]) / cos
+            col[i] = x
+            v[i] = cos * v[i] - sin * x
+        }
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Its own mirror, of any signs
+// ---------------------------------------------------------------------------
+
+/// `a`, its own mirror, as `l d l'` with rows and columns exchanged: `l` a lower triangle with 1 on its diagonal, `d` single
+/// numbers and pairs on the diagonal (Bunch and Kaufman's way). `rows[i]` is what row `i` was exchanged with, or
+/// `-1 - r` for the second of a pair and what it was exchanged with, `r`.
+up type Ldl[T] = { m: matrix.Matrix[T], rows: ^i32 }
+
+// Exchanges rows and columns `a < b` of the lower triangle.
+fn exchange_both[T](m: matrix.Matrix[T], a: i64, b: i64) {
+    if a == b { return }
+    let (n, at) = (m.rows, m.at)
+    let swap = fn(p: ^T, q: ^T) {
+        let x = p[0]
+        p[0] = q[0]
+        q[0] = x
+    }
+    loop k in 0..a { swap(^at[k * n + a], ^at[k * n + b]) }
+    swap(^at[a * n + a], ^at[b * n + b])
+    loop k in a + 1..b { swap(^at[a * n + k], ^at[k * n + b]) }
+    loop k in b + 1..n { swap(^at[a * n + k], ^at[b * n + k]) }
+}
+
+up fn Ldl.free[T](l: *Ldl[T], alloc: mem.Allocator) {
+    mem.free_array[i32](alloc, l.rows, l.m.rows)
+    l.m.free(alloc)
+}
+// (1 + sqrt 17) / 8, by which numbers grow least at worst.
+let PART: f64 = 0.6403882032022076
+let WIDE: i64 = 32
+// Some `WIDE` columns from `s` on, and what they do to all behind them at once. Gives the first column left, or -1 where there is no one answer. A column is brought up to date only when it is looked at, by those of the
+// block before it: `w` keeps them as they were before they were divided, so that a product of two gives what they take from the rest.
+fn block_of[T](l: *Ldl[T], w: matrix.Matrix[T], s: i64) -> i64 {
+    let (n, at, part) = (l.m.rows, l.m.at, PART as T)
+    // Column `c` of `w` from row `k` on, less what the block's columns so far take from it; `row` is which one it is of the whole.
+    let up_to_date = fn(at: ^T, n: i64, w: matrix.Matrix[T], s: i64, k: i64, row: i64, c: i64) { loop j in s..k { matrix.add_row(^w.at[c * n + k], -w.at[(j - s) * n + row], ^at[j * n + k], n - k) } }
+    var k = s
+    loop k < s + WIDE - 1 {
+        let one = ^w.at[(k - s) * n]
+        let two = ^w.at[(k - s + 1) * n]
+        loop i in k..n { one[i] = at[k * n + i] }
+        up_to_date(at, n, w, s, k, k, k - s)
+        let own = math.abs(one[k])
+        var (far, most) = (k, 0.0 as T)
+        loop i in k + 1..n { if math.abs(one[i]) > most {
+            most = math.abs(one[i])
+            far = i
+        } }
+        if !(math.max(own, most) > 0.0) || !math.is_finite(own + most) { return -1 }
+        var (pair, with) = (false, k)
+        if own < part * most {
+            loop i in k..far { two[i] = at[i * n + far] }
+            loop i in far..n { two[i] = at[far * n + i] }
+            up_to_date(at, n, w, s, k, far, k - s + 1)
+            var beside: T = 0.0
+            loop i in k..n { if i != far { beside = math.max(beside, math.abs(two[i])) } }
+            if own * beside < part * most * most {
+                with = far
+                if math.abs(two[far]) >= part * beside { loop i in k..n { one[i] = two[i] } } else { pair = true }
+            }
+        }
+        let here = if pair { k + 1 } else { k }
+        if with != here {
+            exchange_both(l.m, here, with)
+            loop j in 0..here - s + 1 {
+                let col = ^w.at[j * n]
+                let x = col[here]
+                col[here] = col[with]
+                col[with] = x
+            }
+        }
+        let col = ^at[k * n]
+        if !pair {
+            l.rows[k] = with as i32
+            let d = one[k]
+            col[k] = d
+            loop i in k + 1..n { col[i] = one[i] / d }
+            k += 1
+            continue
+        }
+        l.rows[k] = k as i32
+        l.rows[k + 1] = (-1 - with) as i32
+        let next = ^at[(k + 1) * n]
+        let b = one[k + 1]
+        let (p, q) = (two[k + 1] / b, one[k] / b)
+        let t = 1.0 / (p * q - 1.0) / b
+        col[k] = one[k]
+        col[k + 1] = b
+        next[k + 1] = two[k + 1]
+        loop j in k + 2..n {
+            col[j] = t * (p * one[j] - two[j])
+            next[j] = t * (q * two[j] - one[j])
+        }
+        k += 2
+    }
+    less_product(l.m.block(k, k, n - k, n - k), l.m.block(k, s, n - k, k - s), w.block(k, 0, n - k, k - s))
+    return k
+}
+/// Takes `a` apart, reading only its lower triangle. Null where there is no one answer.
+up fn Ldl.of[T](alloc: mem.Allocator, a: matrix.Matrix[T]) -> ?Ldl[T] {
+    assert(a.rows == a.cols)
+    let n = a.rows
+    var out = Ldl[T] { m: a.copy(alloc), rows: mem.alloc_array[i32](alloc, n) }
+    let m = out.m
+    let at = m.at
+    let part = PART as T
+    var k = 0
+    if n > 2 * WIDE {
+        var w = matrix.Matrix.new[T](alloc, n, WIDE + 1)
+        defer w.free(alloc)
+        loop n - k > 2 * WIDE {
+            k = block_of(&out, w, k)
+            if k < 0 {
+                out.free(alloc)
+                return null
+            }
+        }
+    }
+    // The last ones, or few, one by one.
+    loop k < n {
+        let own = math.abs(at[k * n + k])
+        var far = k
+        var most: T = 0.0
+        loop i in k + 1..n { if math.abs(at[k * n + i]) > most {
+            most = math.abs(at[k * n + i])
+            far = i
+        } }
+        var pair = false
+        var with = k
+        if !(math.max(own, most) > 0.0) || !math.is_finite(own + most) {
+            out.free(alloc)
+            return null
+        }
+        if own < part * most {
+            // The greatest beside the diagonal in row `far`.
+            var beside: T = 0.0
+            loop i in k..far { beside = math.max(beside, math.abs(at[i * n + far])) }
+            loop i in far + 1..n { beside = math.max(beside, math.abs(at[far * n + i])) }
+            if own * beside >= part * most * most {
+                with = k
+            } else if math.abs(at[far * n + far]) >= part * beside {
+                with = far
+            } else {
+                with = far
+                pair = true
+            }
+        }
+        if !pair {
+            exchange_both(m, k, with)
+            out.rows[k] = with as i32
+            let col = ^at[k * n]
+            let d = col[k]
+            let rest = n - k - 1
+            loop j in k + 1..n {
+                let x = col[j] / d
+                let to = ^at[j * n]
+                matrix.add_row(^to[j], -x, ^col[j], n - j)
+            }
+            loop i in 0..rest { col[k + 1 + i] /= d }
+            k += 1
+            continue
+        }
+        exchange_both(m, k + 1, with)
+        out.rows[k] = k as i32
+        out.rows[k + 1] = (-1 - with) as i32
+        let (one, two) = (^at[k * n], ^at[(k + 1) * n])
+        // The inverse of the pair, its middle taken out first so that nothing overflows.
+        let b = one[k + 1]
+        let (p, q) = (two[k + 1] / b, one[k] / b)
+        let t = 1.0 / (p * q - 1.0) / b
+        loop j in k + 2..n {
+            let x = t * (p * one[j] - two[j])
+            let y = t * (q * two[j] - one[j])
+            let to = ^at[j * n]
+            loop i in j..n { to[i] = math.fma(-two[i], y, math.fma(-one[i], x, to[i])) }
+            one[j] = x
+            two[j] = y
+        }
+        k += 2
+    }
+    return out
+}
+/// Solves `a x = b` in place, for one right side or many, one after the other.
+up fn Ldl.solve[T](l: *Ldl[T], b: []T) {
+    if b.len == 0 { return }
+    let n = l.m.rows
+    let x = matrix.columns(b, n)
+    let at = l.m.at
+    let with = fn(l: *Ldl[T], i: i64) -> i64 { return if l.rows[i] < 0 { -1 - l.rows[i] as i64 } else { l.rows[i] as i64 } }
+    loop j in 0..x.cols {
+        let y = ^x.at[j * n]
+        loop i in 0..n { exchange(x.col(j), i, with(l, i)) }
+        var k = 0
+        loop k < n {
+            let pair = k + 1 < n && l.rows[k + 1] < 0
+            if pair {
+                let (one, two) = (^at[k * n], ^at[(k + 1) * n])
+                loop i in k + 2..n { y[i] = math.fma(-one[i], y[k], math.fma(-two[i], y[k + 1], y[i])) }
+                let c = one[k + 1]
+                let (p, q, r, s) = (two[k + 1] / c, one[k] / c, y[k] / c, y[k + 1] / c)
+                let t = 1.0 / (p * q - 1.0)
+                y[k] = t * (p * r - s)
+                y[k + 1] = t * (q * s - r)
+                k += 2
+            } else {
+                let one = ^at[k * n]
+                loop i in k + 1..n { y[i] = math.fma(-one[i], y[k], y[i]) }
+                y[k] /= one[k]
+                k += 1
+            }
+        }
+        k = n - 1
+        loop k >= 0 {
+            let first = if l.rows[k] < 0 { k - 1 } else { k }
+            loop c in first..k + 1 {
+                let col = ^at[c * n]
+                var sum = y[c]
+                loop i in k + 1..n { sum = math.fma(-col[i], y[i], sum) }
+                y[c] = sum
+            }
+            k = first - 1
+        }
+        loop i in 0..n { exchange(x.col(j), n - 1 - i, with(l, n - 1 - i)) }
+    }
+}
+up fn Ldl.solve_mirror[T](l: *Ldl[T], b: []T) { l.solve(b) }
+/// How many of `a`'s eigenvalues are above 0 and how many below (Sylvester's law): a least place has none below.
+up fn Ldl.signs[T](l: *Ldl[T]) -> (i64, i64) {
+    var (above, below) = (0, 0)
+    var k = 0
+    loop k < l.m.rows {
+        if k + 1 < l.m.rows && l.rows[k + 1] < 0 {
+            // A pair is taken only where it has one of each.
+            above += 1
+            below += 1
+            k += 2
+        } else {
+            if l.m.get(k, k) > 0.0 { above += 1 } else { below += 1 }
+            k += 1
+        }
+    }
+    return (above, below)
+}
+
+// ---------------------------------------------------------------------------
+// How far an answer can be off
+// ---------------------------------------------------------------------------
+
+// How much the inverse of something can lengthen a vector, by the 1-norm: at least a third of it and nearly always all
+// (Hager's and Higham's way), from solving a few times with it and with its mirror.
+fn inverse_norm[T, F](alloc: mem.Allocator, f: *F, n: i64) -> T {
+    let x = mem.alloc_array[T](alloc, n)
+    defer mem.free_array[T](alloc, x, n)
+    loop i in 0..n { x[i] = 1.0 / n as T }
+    var best: T = 0.0
+    var last = -1
+    loop _ in 0..5 {
+        f.solve(x[0..n])
+        var sum: T = 0.0
+        loop i in 0..n { sum += math.abs(x[i]) }
+        if !(sum > best) { break }
+        best = sum
+        loop i in 0..n { x[i] = if x[i] < 0.0 { -1.0 } else { 1.0 } }
+        f.solve_mirror(x[0..n])
+        var most = 0
+        loop i in 1..n { if math.abs(x[i]) > math.abs(x[most]) { most = i } }
+        if most == last { break }
+        last = most
+        loop i in 0..n { x[i] = 0.0 }
+        x[most] = 1.0
+    }
+    // A vector that finds what the steps above can miss.
+    loop i in 0..n { x[i] = (if (i & 1) == 0 { 1.0 } else { -1.0 }) * (1.0 + i as T / math.max(n - 1, 1) as T) }
+    f.solve(x[0..n])
+    var sum: T = 0.0
+    loop i in 0..n { sum += math.abs(x[i]) }
+    return math.max(best, 2.0 * sum / (3 * n) as T)
+}
+
+/// By how much a small change of `a` or `b` can grow in the answer (*the condition number*, by the 1-norm): of an answer's
+/// digits, as many are lost as this has. `a` is what was taken apart. Nearly always right, and never above.
+up fn Lu.doubt[T](l: *Lu[T], alloc: mem.Allocator, a: matrix.Matrix[T]) -> T { return if l.m.rows == 0 { 1.0 } else { a.norm_one() * inverse_norm[T, Lu[T]](alloc, l, l.m.rows) } }
+/// As `Lu.doubt`.
+up fn Cholesky.doubt[T](c: *Cholesky[T], alloc: mem.Allocator, a: matrix.Matrix[T]) -> T { return if c.m.rows == 0 { 1.0 } else { own_mirror_norm(a) * inverse_norm[T, Cholesky[T]](alloc, c, c.m.rows) } }
+/// As `Lu.doubt`.
+up fn Ldl.doubt[T](l: *Ldl[T], alloc: mem.Allocator, a: matrix.Matrix[T]) -> T { return if l.m.rows == 0 { 1.0 } else { own_mirror_norm(a) * inverse_norm[T, Ldl[T]](alloc, l, l.m.rows) } }
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+test use std.testing
+
+test fn chance[T](r: *rand.Rng, rows: i64, cols: i64) -> matrix.Matrix[T] {
+    let m = matrix.Matrix.new[T](&testing.alloc, rows, cols)
+    loop j in 0..cols { loop i in 0..rows { m.set(i, j, (r.next_f64() * 2.0 - 1.0) as T) } }
+    return m
+}
+// How far a x is from b, against what may be: some n last digits of a and x.
+test fn wrong[T](a: matrix.Matrix[T], x: matrix.Matrix[T], b: matrix.Matrix[T]) -> f64 {
+    var left = b.copy(&testing.alloc)
+    defer left.free(&testing.alloc)
+    matrix.add_mul(left, -1.0, a, x)
+    return left.norm() as f64 / (a.norm() as f64 * x.norm() as f64 * a.rows as f64 * math.epsilon[T]() as f64)
+}
+
+test fn all_ways[T]() {
+    let alloc = &testing.alloc
+    var r = rand.Rng.new(610)
+    loop n in [1, 2, 3, 4, 7, 8, 9, 20, 33, 70, 130][..] {
+        var a = chance[T](&r, n, n)
+        defer a.free(alloc)
+        var b = chance[T](&r, n, 3)
+        defer b.free(alloc)
+        var x = b.copy(alloc)
+        defer x.free(alloc)
+        let made = Lu.of(alloc, a)
+        assert(made != null)
+        var lu = made
+        defer lu.free(alloc)
+        lu.solve(x.at[0..3 * n])
+        assert(wrong(a, x, b) < 2.0)
+        x.put(b)
+        lu.solve_mirror(x.at[0..3 * n])
+        assert(wrong(a.mirror(), x, b) < 2.0)
+        // Its own mirror, of both signs.
+        var s = a.copy(alloc)
+        defer s.free(alloc)
+        matrix.add(s, 1.0, a.mirror())
+        let taken = Ldl.of(alloc, s)
+        assert(taken != null)
+        var ldl = taken
+        defer ldl.free(alloc)
+        x.put(b)
+        ldl.solve(x.at[0..3 * n])
+        assert(wrong(s, x, b) < 3.0)
+        let (above, below) = ldl.signs()
+        assert(above + below == n)
+        // Positive.
+        matrix.mul(s, a, a.mirror())
+        loop i in 0..n { s.set(i, i, s.get(i, i) + 0.1) }
+        let rooted = Cholesky.of(alloc, s)
+        assert(rooted != null)
+        var c = rooted
+        defer c.free(alloc)
+        x.put(b)
+        c.solve(x.at[0..3 * n])
+        assert(wrong(s, x, b) < 2.0)
+        let again = Lu.of(alloc, s)
+        assert(again != null)
+        var whole = again
+        defer whole.free(alloc)
+        let (ln, sign) = whole.ln_det()
+        assert(sign == 1.0 && math.abs(ln - c.ln_det()) < 1e-2)
+        // One more and one fewer.
+        var v = chance[T](&r, n, 1)
+        defer v.free(alloc)
+        var kept = v.copy(alloc)
+        defer kept.free(alloc)
+        c.take(v.at[0..n])
+        matrix.add_mul(s, 1.0, kept, kept.mirror())
+        x.put(b)
+        c.solve(x.at[0..3 * n])
+        assert(wrong(s, x, b) < 3.0)
+        v.put(kept)
+        assert(c.give(v.at[0..n]))
+        matrix.add_mul(s, -1.0, kept, kept.mirror())
+        x.put(b)
+        c.solve(x.at[0..3 * n])
+        assert(wrong(s, x, b) < 20.0)
+    }
+}
+test "answers as near as digits allow" {
+    all_ways[f64]()
+    all_ways[f32]()
+}
+
+test "what has no answer, determinants and doubt" {
+    let alloc = &testing.alloc
+    var three = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 10.0]
+    let a = matrix.columns(three[..], 3)
+    let made = Lu.of(alloc, a)
+    assert(made != null)
+    var lu = made
+    defer lu.free(alloc)
+    assert(math.abs(lu.det() + 3.0) < 1e-13)
+    let (ln, sign) = lu.ln_det()
+    assert(math.abs(ln - math.ln(3.0)) < 1e-13 && sign == -1.0)
+    // Rows alike, so exactly none; and all 0.
+    var flat = [1.0, 1.0, 2.0, 2.0]
+    assert(Lu.of(alloc, matrix.columns(flat[..], 2)) == null)
+    flat = [1.0, 1.0, 1.0, 1.0]
+    assert(Cholesky.of(alloc, matrix.columns(flat[..], 2)) == null)
+    flat = [0.0, 0.0, 0.0, 0.0]
+    assert(Lu.of(alloc, matrix.columns(flat[..], 2)) == null && Ldl.of(alloc, matrix.columns(flat[..], 2)) == null)
+    // [0 1; 1 0] needs a pair.
+    var turned = [0.0, 1.0, 1.0, 0.0]
+    let paired = Ldl.of(alloc, matrix.columns(turned[..], 2))
+    assert(paired != null)
+    var l = paired
+    defer l.free(alloc)
+    var b = [3.0, 5.0]
+    l.solve(b[..])
+    assert(b[0] == 5.0 && b[1] == 3.0)
+    // Hilbert's matrix of 8: its condition by the 1-norm is 3.387e10.
+    var h = matrix.Matrix.new[f64](alloc, 8, 8)
+    defer h.free(alloc)
+    loop i in 0..8 { loop j in 0..8 { h.set(i, j, 1.0 / (i + j + 1) as f64) } }
+    let (one, two, six) = (Lu.of(alloc, h), Cholesky.of(alloc, h), Ldl.of(alloc, h))
+    assert(one != null && two != null && six != null)
+    var (f, g, k) = (one, two, six)
+    defer f.free(alloc)
+    defer g.free(alloc)
+    defer k.free(alloc)
+    assert(math.abs(f.doubt(alloc, h) / 3.387e10 - 1.0) < 1e-2 && math.abs(g.doubt(alloc, h) / 3.387e10 - 1.0) < 1e-2 && math.abs(k.doubt(alloc, h) / 3.387e10 - 1.0) < 1e-2)
+}
+test "its own mirror, across the blocks" {
+    var r = rand.Rng.new(17)
+    loop n in [1, 2, 3, 31, 63, 64, 65, 66, 97, 130, 200][..] { loop kind in 0..4 {
+        var (a, x) = (matrix.Matrix.new[f64](&mem.heap, n, n), mem.alloc_array[f64](&mem.heap, 2 * n)[0..2 * n])
+        defer {
+            a.free(&mem.heap)
+            mem.free_array[f64](&mem.heap, x.ptr, 2 * n)
+        }
+        loop j in 0..n { loop i in j..n {
+            // Anything; nothing on the diagonal, which takes pairs; mostly nothing at all; of sizes far apart.
+            var v = r.next_f64() - 0.5
+            if kind == 1 && i == j && n > 1 { v = 0.0 }
+            if kind == 2 && r.next_f64() < 0.9 && (i + j != n - 1) { v = 0.0 }
+            if kind == 3 { v *= math.ldexp(1.0, (i % 7 + j % 7) * 4 - 24) }
+            a.set(i, j, v)
+            a.set(j, i, v)
+        } }
+        let got = Ldl.of(&mem.heap, a)
+        assert(got != null)
+        var l = got
+        defer l.free(&mem.heap)
+        loop i in 0..2 * n { x[i] = r.next_f64() }
+        let was = mem.alloc_array[f64](&mem.heap, 2 * n)[0..2 * n]
+        defer mem.free_array[f64](&mem.heap, was.ptr, 2 * n)
+        loop i in 0..2 * n { was[i] = x[i] }
+        l.solve(x)
+        // Each row put in again, by what its parts are large.
+        loop c in 0..2 { loop i in 0..n {
+            var (sum, size) = (-was[c * n + i], math.abs(was[c * n + i]))
+            loop j in 0..n {
+                sum += a.get(i, j) * x[c * n + j]
+                size += math.abs(a.get(i, j) * x[c * n + j])
+            }
+            var most = size
+            loop j in 0..n { most = math.max(most, math.abs(x[c * n + j])) }
+            assert(math.abs(sum) <= 1e-12 * most)
+        } }
+        let (above, below) = l.signs()
+        assert(above + below == n)
+    } }
+}

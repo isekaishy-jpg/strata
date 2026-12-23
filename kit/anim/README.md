@@ -1,6 +1,6 @@
 # `kit.anim`: 3D animation
 
-Reference for Strata `v1.9.7`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/anim/bake.str`).
+Reference for Strata `v1.10.0`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/anim/bake.str`).
 
 Clips, rigs, blending, skinning and inverse kinematics on the CPU, with no window, GPU or file access.
 
@@ -28,7 +28,7 @@ Clips, rigs, blending, skinning and inverse kinematics on the CPU, with no windo
 | **Rotation** | Right-hand rule about each axis |
 | **Quaternions** | `Quat { x, y, z, w }`, unit length, identity `(0, 0, 0, 1)`, glTF's order |
 | **Matrices** | Column vectors, `p' = M * p`; `global = parent * local`; `M = T * R * S` |
-| **`Mat4` storage** | Row-major `m[row * 4 + col]`, the translation in column 3. `mat4_to_col_f32` gives the column-major `[16]f32` of glTF, Vulkan and GLSL; `mat4_to_row_f32` the row-major one |
+| **Matrices** | `[4][4]f64` held by columns, `m[column][row]`, the translation in `m[3]`. `mat4_to_col_f32` gives the column-major `[16]f32` of glTF, Vulkan and GLSL; `mat4_to_row_f32` the row-major one |
 | **Normals** | Transformed by the cofactor of the upper-left 3×3 (`mat4_transform_normal`), never by the 4×4 |
 | **Degenerate input** | `normalize` gives the identity for a zero or nonfinite quaternion; `slerp` and `nlerp` take the shorter way round; a singular matrix has no inverse (`null`) |
 

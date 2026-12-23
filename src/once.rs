@@ -418,6 +418,40 @@ impl Walk<'_> {
         }
     }
 
+    /// Number `i` of the row `v`, where it is known what was put there and that is still what it was;
+    /// not looked for past the last `steps` changes of the row.
+    fn number(&self, v: VReg, i: u8, steps: usize) -> Option<VReg> {
+        let steps = steps.checked_sub(1)?;
+        let (made, versions) = self.answers.get(&v)?;
+        let still = |v: VReg, k: usize| (self.version[v] == versions[k]).then_some(v);
+        match *made {
+            Instr::Splat { src, .. } => still(src, 0),
+            Instr::Math { op: MathOp::Put(at), args, .. } if at == i => still(args[1], 1),
+            Instr::Math { op: MathOp::Put(_), args, .. } => self.number(still(args[0], 0)?, i, steps),
+            Instr::Math { op: MathOp::Join, args, ty: IrTy::Wide { n, .. }, .. } => {
+                let half = n / 2;
+                let (k, i) = if i < half { (0, i) } else { (1, i - half) };
+                let side = still(args[k], k)?;
+                if half == 1 { Some(side) } else { self.number(side, i, steps) }
+            }
+            _ => None,
+        }
+    }
+
+    /// Half `k` of the row `v`, and the row that `lo` and `hi` are the halves of.
+    fn half(&self, v: VReg, k: usize) -> Option<VReg> {
+        let (Instr::Math { op: MathOp::Join, args, .. }, versions) = self.answers.get(&v)? else { return None };
+        (self.version[args[k]] == versions[k]).then_some(args[k])
+    }
+
+    fn whole(&self, lo: VReg, hi: VReg) -> Option<VReg> {
+        let of = |v: VReg, k: u8| match self.answers.get(&v)? {
+            (Instr::Math { op: MathOp::Half(at), args, .. }, versions) if *at == k && self.version[args[0]] == versions[0] => Some(args[0]),
+            _ => None,
+        };
+        of(lo, 0).filter(|&row| of(hi, 1) == Some(row))
+    }
+
     fn one(&mut self, f: &IrFn, b: BlockId, ins: &mut Instr, undo: &mut Undo) {
         let dst = instr_def_any(ins);
         let lasting = dst.filter(|&d| self.defs[d] == 1);
@@ -438,6 +472,36 @@ impl Walk<'_> {
             self.answers.insert(dst, (ins.clone(), [self.version[lhs], self.version[rhs]]));
             undo.answers.push(dst);
         }
+        if let Instr::Math { dst, op: MathOp::Item(i), args, .. } = *ins
+            && let Some(src) = self.number(args[0], i, 16)
+            && f.vreg_types[src] == f.vreg_types[dst]
+        {
+            *ins = Instr::Copy { dst, src };
+            self.changed = true;
+        }
+        let known = match *ins {
+            Instr::Math { op: MathOp::Half(k), args, .. } => self.half(args[0], k as usize),
+            Instr::Math { op: MathOp::Join, args, .. } => self.whole(args[0], args[1]),
+            _ => None,
+        };
+        if let (Some(src), Some(dst)) = (known, dst)
+            && f.vreg_types[src] == f.vreg_types[dst]
+        {
+            *ins = Instr::Copy { dst, src };
+            self.changed = true;
+        }
+        if let Instr::Math { dst, op: MathOp::Join | MathOp::Put(_) | MathOp::Half(_), args, .. } = *ins
+            && lasting.is_some()
+        {
+            self.answers.insert(dst, (ins.clone(), [self.version[args[0]], self.version[args[1]]]));
+            undo.answers.push(dst);
+        }
+        if let Instr::Splat { dst, src, .. } = *ins
+            && lasting.is_some()
+        {
+            self.answers.insert(dst, (ins.clone(), [self.version[src]; 2]));
+            undo.answers.push(dst);
+        }
         match *ins {
             Instr::Copy { dst, src } => {
                 if lasting.is_some() && dst != src {
@@ -454,7 +518,7 @@ impl Walk<'_> {
                     && f.vreg_types[val] == f.vreg_types[dst]
                 {
                     *ins = match size {
-                        MemSize::B8 | MemSize::F32 | MemSize::F64 => Instr::Copy { dst, src: val },
+                        MemSize::B8 | MemSize::F32 | MemSize::F64 | MemSize::Row { .. } => Instr::Copy { dst, src: val },
                         _ => Instr::Trunc { dst, src: val, size, signed },
                     };
                     self.changed = true;

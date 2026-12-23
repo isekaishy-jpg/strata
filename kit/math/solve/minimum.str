@@ -1,0 +1,643 @@
+//! Where a function is least, near where one begins.
+//!
+//!     let (x, y) = minimum.between(f, 0.0, 3.0)                          // of one number
+//!     var x = [1.0, 2.0]
+//!     let a = minimum.simplex(f, &x, [0.5, 0.5], 1e-9, 5000)             // of a few, from values alone; x is there now
+//!     let b = minimum.few(alloc, g, &x, null, null, 1e-9, 1000)          // g of Duals: far quicker
+//!     let c = minimum.downhill(alloc, h, xs, null, null, 1e-9, 1000)     // of thousands; h gives its slopes too
+//!     let d = minimum.fit(misses, ys.len, &x, null, null, 1e-12, 100)    // the least sum of squares: a curve through points
+//!
+//! What all but `between` give says why it ended. `off` is in the function's own units: they end when no more than that seems left to
+//! gain, and with 0 when rounding allows no more. Most functions have many a hollow, and these find the one they begin in;
+//! `kit.math.solve.global` looks for the deepest. For the greatest, give the function's negative.
+//!
+//! A function is given as `kit.math.solve.root` says; the method's name stands at each.
+
+use std.math
+use std.mem
+use kit.math.number.dual
+use kit.math.matrix.small
+
+/// Why it ended.
+up type End =
+    /// No more than `off` seems left to gain.
+    | Found
+    /// No step gains anything, though the slope says one should: a corner, a wrong slope, or `off` is finer than rounding allows.
+    | Stuck
+    /// It has asked as often as it may.
+    | Spent
+    /// The function is no number where it was to begin.
+    | Broken
+
+/// `miss` is by how much the worst broken rule of `within` is broken; for the others 0.
+up type Low = { value: f64, asked: i64, end: End, miss: f64 = 0.0 }
+
+fn at[X, Y](f: fn(X) -> Y, x: X) -> Y { return f(x) }
+fn slope_at(f: fn([]f64, []f64) -> f64, x: []f64, slope: []f64) -> f64 { return f(x, slope) }
+fn rule(f: fn(i64, []f64, []f64) -> f64, k: i64, x: []f64, slope: []f64) -> f64 { return f(k, x, slope) }
+fn miss_at[N: i64](f: fn(i64, [N]dual.Dual[N]) -> dual.Dual[N], i: i64, x: [N]dual.Dual[N]) -> dual.Dual[N] { return f(i, x) }
+
+/// Of one number, from `lo` to `hi`: the place and the value there (Brent's). Some 10 to 40 questions; the place comes out to half the
+/// digits, as a function hardly changes near its least. With several hollows it finds one of them.
+up fn between[F](f: F, lo: f64, hi: f64) -> (f64, f64) {
+    let golden = 0.3819660112501051
+    var (a, b) = (math.min(lo, hi), math.max(lo, hi))
+    // The best place, the second, and the one before that.
+    var x = a + golden * (b - a)
+    var y = f.at(x)
+    var (w, v, yw, yv) = (x, x, y, y)
+    var (step, before) = (0.0, 0.0)
+    loop _ in 0..200 {
+        let middle = 0.5 * (a + b)
+        let near = 1.0e-8 * math.abs(x) + 1.0e-12 * (hi - lo) * (if hi > lo { 1.0 } else { -1.0 }) + 1.0e-300
+        if math.abs(x - middle) <= 2.0 * near - 0.5 * (b - a) { break }
+        var cut = true
+        if math.abs(before) > near {
+            // To the bottom of the parabola through the three, if that lies within and the steps shrink.
+            let r = (x - w) * (y - yv)
+            var q = (x - v) * (y - yw)
+            var p = (x - v) * q - (x - w) * r
+            q = 2.0 * (q - r)
+            if q > 0.0 { p = -p } else { q = -q }
+            if math.abs(p) < math.abs(0.5 * q * before) && p > q * (a - x) && p < q * (b - x) {
+                before = step
+                step = p / q
+                if x + step - a < 2.0 * near || b - x - step < 2.0 * near { step = math.copysign(near, middle - x) }
+                cut = false
+            }
+        }
+        if cut {
+            before = if x < middle { b - x } else { a - x }
+            step = golden * before
+        }
+        let u = x + (if math.abs(step) >= near { step } else { math.copysign(near, step) })
+        let yu = f.at(u)
+        if yu <= y {
+            if u < x { b = x } else { a = x }
+            v = w
+            yv = yw
+            w = x
+            yw = y
+            x = u
+            y = yu
+        } else {
+            if u < x { a = u } else { b = u }
+            if yu <= yw || w == x {
+                v = w
+                yv = yw
+                w = u
+                yw = yu
+            } else if yu <= yv || v == x || v == w {
+                v = u
+                yv = yu
+            }
+        }
+    }
+    return (x, y)
+}
+
+// ---------------------------------------------------------------------------
+// From values alone
+// ---------------------------------------------------------------------------
+
+/// Of up to some 20 numbers, from values alone (Nelder and Mead's): a corner more than there are directions tumbles downhill and shrinks.
+/// It minds neither noise nor corners in the function, but is slow and may end too early on long narrow slopes, so it begins once
+/// more from what it found. `step` is how far to look at first, for each number. `f.at(x) -> f64`.
+up fn simplex[F, N: i64](f: F, x: *[N]f64, step: [N]f64, off: f64, most: i64) -> Low {
+    let n = N as f64
+    // More careful the more directions there are (Gao and Han's).
+    let (wide, inward, shrink) = (1.0 + 2.0 / n, 0.75 - 0.5 / n, if N == 1 { 0.5 } else { 1.0 - 1.0 / n })
+    var asked = 1
+    var best = f.at(x.*)
+    if math.is_nan(best) { return Low { value: best, asked, end: End.Broken } }
+    loop round in 0..20 {
+        let was = best
+        var p: [N + 1][N]f64 = [x.*; N + 1]
+        var y: [N + 1]f64 = [best; N + 1]
+        loop i in 0..N {
+            // The other way each time, and closer.
+            p[i + 1][i] += step[i] * (if (round & 1) == 0 { 1.0 } else { -0.1 })
+            y[i + 1] = f.at(p[i + 1])
+        }
+        asked += N
+        loop {
+            // The least, the greatest, and the one before it.
+            var (l, g, s) = (0, 0, 0)
+            loop i in 1..N + 1 {
+                if y[i] < y[l] { l = i }
+                if !(y[i] <= y[g]) { g = i }
+            }
+            s = l
+            loop i in 0..N + 1 { if i != g && y[i] > y[s] { s = i } }
+            if y[g] - y[l] <= math.max(off, 4.0 * math.EPSILON * math.abs(y[l])) || asked >= most {
+                x.* = p[l]
+                best = y[l]
+                break
+            }
+            var middle: [N]f64 = [0.0; N]
+            loop i in 0..N + 1 { if i != g { middle += p[i] } }
+            middle /= [n; N]
+            let away = middle - p[g]
+            let r = middle + away
+            let yr = f.at(r)
+            asked += 1
+            if yr < y[l] {
+                let e = middle + [wide; N] * away
+                let ye = f.at(e)
+                asked += 1
+                p[g] = if ye < yr { e } else { r }
+                y[g] = if ye < yr { ye } else { yr }
+                continue
+            }
+            if yr < y[s] {
+                p[g] = r
+                y[g] = yr
+                continue
+            }
+            let c = middle + [if yr < y[g] { inward } else { -inward }; N] * away
+            let yc = f.at(c)
+            asked += 1
+            if yc < math.min(yr, y[g]) || yc <= yr && yr < y[g] {
+                p[g] = c
+                y[g] = yc
+                continue
+            }
+            loop i in 0..N + 1 {
+                if i == l { continue }
+                p[i] = p[l] + [shrink; N] * (p[i] - p[l])
+                y[i] = f.at(p[i])
+            }
+            asked += N
+        }
+        if asked >= most { return Low { value: best, asked, end: End.Spent } }
+        if round > 0 && was - best <= math.max(off, 4.0 * math.EPSILON * math.abs(best)) { return Low { value: best, asked, end: End.Found } }
+    }
+    return Low { value: best, asked, end: End.Stuck }
+}
+
+// ---------------------------------------------------------------------------
+// With slopes
+// ---------------------------------------------------------------------------
+
+// For `few`: a function of Duals as one that fills in its slopes.
+up type Dualed[F, N: i64] = { f: F }
+up fn Dualed.slope_at[F, N: i64](d: *Dualed[F, N], x: []f64, slope: []f64) -> f64 {
+    var v: [N]dual.Dual[N] = [dual.constant[N](0.0); N]
+    loop i in 0..N { v[i] = dual.variable[N](x[i], i) }
+    let y = d.f.at(v)
+    loop i in 0..N { slope[i] = y.d[i] }
+    return y.x
+}
+
+// For `within`: the function, and what its broken rules cost.
+up type Held[F, G] = { f: F, g: G, equal: i64, count: i64, by: ^f64, stiff: f64, one: []f64 }
+up fn Held.slope_at[F, G](h: *Held[F, G], x: []f64, slope: []f64) -> f64 {
+    var y = h.f.slope_at(x, slope)
+    loop k in 0..h.count {
+        mem.zero_bytes(h.one.ptr as ^u8, h.one.len * 8)
+        let c = h.g.rule(k, x, h.one)
+        let pull = h.by[k] + h.stiff * c
+        if k >= h.equal && !(pull > 0.0) {
+            y -= 0.5 * h.by[k] * h.by[k] / h.stiff
+            continue
+        }
+        y += c * (h.by[k] + 0.5 * h.stiff * c)
+        loop i in 0..x.len { slope[i] += pull * h.one[i] }
+    }
+    return y
+}
+
+fn dot(a: ^f64, b: ^f64, n: i64) -> f64 {
+    var sum: [4]f64 = [0.0; 4]
+    var i = 0
+    loop i + 4 <= n {
+        let (x, y) = ((^a[i] as ^[4]f64)[0], (^b[i] as ^[4]f64)[0])
+        sum += x * y
+        i += 4
+    }
+    var rest = 0.0
+    loop i < n {
+        rest += a[i] * b[i]
+        i += 1
+    }
+    return sum[0] + sum[1] + (sum[2] + sum[3]) + rest
+}
+fn add(out: ^f64, by: f64, a: ^f64, n: i64) { loop i in 0..n { out[i] = math.fma(by, a[i], out[i]) } }
+
+let KEPT: i64 = 8
+
+/// Of any count of numbers, by the function's slopes: `f.slope_at(x: []f64, slope: []f64) -> f64` gives its value and fills in how fast it
+/// changes with each. What the last eight steps have shown of its bends gives the next (*L-BFGS*). `x` is where to begin, and
+/// at the end the best place. `lo` and `hi` hold each number within, where given; it is never asked outside. `most` is how often
+/// it may be asked. It takes 18 times the room of `x`.
+up fn downhill[F](alloc: mem.Allocator, f: F, x: []f64, lo: ?[]f64, hi: ?[]f64, off: f64, most: i64) -> Low {
+    let n = x.len
+    let room = mem.alloc_array[f64](alloc, n * (2 * KEPT + 4))
+    defer mem.free_array[f64](alloc, room, n * (2 * KEPT + 4))
+    let (steps, turns) = (room, ^room[KEPT * n])
+    let (way, next) = (^room[2 * KEPT * n], ^room[(2 * KEPT + 1) * n])
+    var (slope, later) = (^room[(2 * KEPT + 2) * n], ^room[(2 * KEPT + 3) * n])
+    if lo != null { loop i in 0..n { x[i] = math.max(x[i], lo[i]) } }
+    if hi != null { loop i in 0..n { x[i] = math.min(x[i], hi[i]) } }
+    var y = f.slope_at(x, slope[0..n])
+    var asked = 1
+    if !math.is_finite(y) { return Low { value: y, asked, end: End.Broken } }
+    // How many steps are kept, and which was the last.
+    var (kept, last, small_gains, fresh) = (0, 0, 0, true)
+    // Of each step kept, how much the slope rose along it.
+    var rose: [KEPT]f64 = [0.0; KEPT]
+    loop {
+        // Those at a limit that would go beyond it stay.
+        loop i in 0..n {
+            let stays = lo != null && x[i] <= lo[i] && slope[i] > 0.0 || hi != null && x[i] >= hi[i] && slope[i] < 0.0
+            way[i] = if stays { 0.0 } else { -slope[i] }
+        }
+        let steep = dot(way, way, n)
+        if steep == 0.0 { return Low { value: y, asked, end: End.Found } }
+        var scale = 1.0
+        if kept > 0 {
+            // The slope, turned by what the steps say of the bends.
+            var by: [KEPT]f64 = [0.0; KEPT]
+            loop k in 0..kept {
+                let j = (last - k + KEPT) % KEPT
+                let (s, t) = (^steps[j * n], ^turns[j * n])
+                by[j] = dot(s, way, n) / rose[j]
+                add(way, -by[j], t, n)
+            }
+            let t = ^turns[last * n]
+            scale = rose[last] / dot(t, t, n)
+            loop i in 0..n { way[i] *= scale }
+            loop k in 0..kept {
+                let j = (last - (kept - 1 - k) + KEPT) % KEPT
+                let c = dot(^turns[j * n], way, n) / rose[j]
+                add(way, by[j] - c, ^steps[j * n], n)
+            }
+            loop i in 0..n { if lo != null && x[i] <= lo[i] && slope[i] > 0.0 || hi != null && x[i] >= hi[i] && slope[i] < 0.0 { way[i] = 0.0 } }
+        }
+        let fall = dot(way, slope, n)
+        if !(fall < 0.0) {
+            if kept == 0 { return Low { value: y, asked, end: End.Stuck } }
+            kept = 0
+            continue
+        }
+        // Half of `fall` is what a bowl would still give.
+        small_gains = if kept > 0 && -0.5 * fall <= math.max(off, 0.5 * math.EPSILON * math.abs(y)) { small_gains + 1 } else { 0 }
+        if small_gains >= 2 { return Low { value: y, asked, end: End.Found } }
+
+        // How far: to where it is lower by a fair part of what the slope promises, and the slope itself is less.
+        var t = if kept > 0 { 1.0 } else { math.min(1.0, 1.0 / math.sqrt(steep)) }
+        var (near, far) = (0.0, math.INF)
+        var (y_new, better) = (y, false)
+        loop _ in 0..60 {
+            if asked >= most { break }
+            loop i in 0..n {
+                var z = x[i] + t * way[i]
+                if lo != null { z = math.max(z, lo[i]) }
+                if hi != null { z = math.min(z, hi[i]) }
+                next[i] = z
+            }
+            y_new = f.slope_at(next[0..n], later[0..n])
+            asked += 1
+            // Along the way as it went, bent by the limits.
+            var (went, now) = (0.0, 0.0)
+            loop i in 0..n {
+                went += slope[i] * (next[i] - x[i])
+                if next[i] != x[i] { now += later[i] * way[i] }
+            }
+            let close = 4.0 * math.EPSILON * math.abs(y)
+            if !(y_new <= y + 1e-4 * went) && !(y_new <= y + close && now <= -0.9998 * fall && now >= 0.9 * fall) {
+                far = t
+                // Where the parabola through both and the slope is least.
+                let guess = -0.5 * fall * t * t / (y_new - y - fall * t)
+                t = if math.is_finite(guess) && near == 0.0 { math.clamp(guess, 0.1 * t, 0.5 * t) } else { 0.5 * (near + far) }
+                if !(t > near) { break }
+            } else if now < 0.9 * fall {
+                better = true
+                near = t
+                t = if math.is_finite(far) { 0.5 * (near + far) } else { t * 3.0 }
+                // All that move are at their limits.
+                if went == 0.0 || !math.is_finite(t) { break }
+                var moves = false
+                loop i in 0..n { if way[i] != 0.0 && !(lo != null && next[i] <= lo[i] || hi != null && next[i] >= hi[i]) { moves = true } }
+                if !moves { break }
+            } else {
+                better = true
+                near = t
+                break
+            }
+        }
+        if !better || !(y_new <= y + 4.0 * math.EPSILON * math.abs(y)) {
+            if asked >= most { return Low { value: y, asked, end: End.Spent } }
+            // Once more straight down the slope, forgetting what was learnt.
+            if kept == 0 || fresh { return Low { value: y, asked, end: if kept > 0 && -0.5 * fall <= 1e-14 * math.abs(y) { End.Found } else { End.Stuck } } }
+            kept = 0
+            fresh = true
+            continue
+        }
+        fresh = false
+        let to = (last + 1) % KEPT
+        let (s, u) = (^steps[to * n], ^turns[to * n])
+        loop i in 0..n {
+            s[i] = next[i] - x[i]
+            u[i] = later[i] - slope[i]
+            x[i] = next[i]
+        }
+        y = y_new
+        let old = slope
+        slope = later
+        later = old
+        // Only a step along which the slope rose says something of a hollow.
+        let up_ = dot(s, u, n)
+        if up_ > 1e-12 * math.sqrt(dot(s, s, n) * dot(u, u, n)) {
+            rose[to] = up_
+            last = to
+            kept = math.min(kept + 1, KEPT)
+        }
+        if asked >= most { return Low { value: y, asked, end: End.Spent } }
+    }
+}
+
+/// `downhill` for a few numbers, up to some 20, with a function of `Dual`s, which gives its slopes by itself: `f.at(x: [N]Dual[N]) ->
+/// Dual[N]`.
+up fn few[F, N: i64](alloc: mem.Allocator, f: F, x: *[N]f64, lo: ?[]f64, hi: ?[]f64, off: f64, most: i64) -> Low {
+    var d = Dualed[F, N] { f }
+    return downhill(alloc, &d, x[..], lo, hi, off, most)
+}
+
+/// `downhill` under rules: of `count`, the first `equal` must come to 0 and the others to no more than 0. `g.rule(k, x, slope) -> f64` gives the
+/// `k`-th and adds nothing to `slope`, which comes zeroed, but its own slopes. They are held within `near`, by weights that are
+/// learnt (*augmented Lagrangian*), so both functions are asked outside as well. If it ends as `Stuck` with a `miss` above `near`,
+/// the rules may leave no place at all. Straight rules go better by `kit.math.solve.program`.
+up fn within[F, G](alloc: mem.Allocator, f: F, g: G, equal: i64, count: i64, x: []f64, lo: ?[]f64, hi: ?[]f64, near: f64, off: f64, most: i64) -> Low {
+    let n = x.len
+    let by = mem.alloc_array[f64](alloc, count + n)
+    defer mem.free_array[f64](alloc, by, count + n)
+    mem.zero_bytes(by as ^u8, (count + n) * 8)
+    let ones = ^by[count]
+    let one = ones[0..n]
+    var (asked, miss_was) = (0, math.INF)
+    var h = Held[F, G] { f, g, equal, count, by, stiff: 10.0, one }
+    loop round in 0..60 {
+        let part = downhill(alloc, &h, x, lo, hi, math.max(off, math.pow(0.1, (round + 2) as f64)), most - asked)
+        asked += part.asked
+        if part.end == End.Broken { return Low { value: part.value, asked, end: End.Broken } }
+        var (miss, settled) = (0.0, true)
+        loop k in 0..count {
+            let c = g.rule(k, x, one)
+            let next = if k < equal { by[k] + h.stiff * c } else { math.max(0.0, by[k] + h.stiff * c) }
+            miss = math.max(miss, if k < equal { math.abs(c) } else { c })
+            // What the rule still weighs beyond what it did.
+            if math.abs((next - by[k]) * c) > math.max(off, 1e-15 * math.abs(part.value)) { settled = false }
+            by[k] = math.clamp(next, -1e20, 1e20)
+        }
+        let done = miss <= near && settled && round >= 2
+        if done || asked >= most || h.stiff > 1e12 {
+            return Low { value: f.slope_at(x, one), asked: asked + 1, end: if done { End.Found } else if asked >= most { End.Spent } else { End.Stuck }, miss }
+        }
+        if miss > 0.25 * miss_was && miss > near { h.stiff *= 10.0 }
+        miss_was = miss
+    }
+    return Low { value: f.slope_at(x, one), asked: asked + 1, end: End.Stuck, miss: miss_was }
+}
+
+// ---------------------------------------------------------------------------
+// The least sum of squares
+// ---------------------------------------------------------------------------
+
+/// What `fit` came to. `value` is the sum of the squares; `sure` how far each number may be off (one standard deviation), by how much the
+/// points stray: infinite if they do not fix it.
+up type Fit[N: i64] = { value: f64, asked: i64, end: End, sure: [N]f64 }
+
+type Sum[N: i64] = { value: f64, slope: [N]f64, bend: [N][N]f64 }
+fn summed[F, N: i64](f: F, count: i64, x: *[N]f64) -> Sum[N] {
+    var v: [N]dual.Dual[N] = [dual.constant[N](0.0); N]
+    loop i in 0..N { v[i] = dual.variable[N](x[i], i) }
+    var s = Sum[N] { value: 0.0, slope: [0.0; N], bend: [[0.0; N]; N] }
+    loop k in 0..count {
+        let r = f.miss_at(k, v)
+        s.value += r.x * r.x
+        loop j in 0..N {
+            s.slope[j] += r.x * r.d[j]
+            s.bend[j] += [r.d[j]; N] * r.d
+        }
+    }
+    return s
+}
+/// The numbers `x` for which the squares of `count` misses add up to the least: `f.miss_at(i, x: [N]Dual[N]) -> Dual[N]` gives how far the
+/// `i`-th point lies from the curve that `x` makes, over how sure that point is if they differ (Levenberg and Marquardt's). `lo` and
+/// `hi` hold each number within, where given. `most` is how often it may go over all the points.
+up fn fit[F, N: i64](f: F, count: i64, x: *[N]f64, lo: ?[N]f64, hi: ?[N]f64, off: f64, most: i64) -> Fit[N] {
+    loop i in 0..N {
+        if lo != null { x[i] = math.max(x[i], lo[i]) }
+        if hi != null { x[i] = math.min(x[i], hi[i]) }
+    }
+    var s = summed(f, count, x)
+    var (asked, damp, more, end) = (1, 1e-3, 2.0, End.Spent)
+    var size: [N]f64 = [0.0; N]
+    if !math.is_finite(s.value) { return Fit[N] { value: s.value, asked, end: End.Broken, sure: [math.INF; N] } }
+    loop asked < most {
+        var m = s.bend
+        var b = s.slope
+        loop i in 0..N {
+            size[i] = math.max(size[i], s.bend[i][i])
+            m[i][i] += damp * (if size[i] > 0.0 { size[i] } else { 1.0 })
+        }
+        // Those at a limit that would go beyond it stay.
+        loop i in 0..N {
+            if lo != null && x[i] <= lo[i] && s.slope[i] > 0.0 || hi != null && x[i] >= hi[i] && s.slope[i] < 0.0 || size[i] == 0.0 {
+                loop j in 0..N {
+                    m[i][j] = 0.0
+                    m[j][i] = 0.0
+                }
+                m[i][i] = 1.0
+                b[i] = 0.0
+            }
+        }
+        let l = small.Lu.of(m)
+        var next = x.*
+        var (gain, moved) = (0.0, false)
+        if l != null {
+            var solver = l
+            let step = solver.solve(b)
+            loop i in 0..N {
+                next[i] = x[i] - step[i]
+                if lo != null { next[i] = math.max(next[i], lo[i]) }
+                if hi != null { next[i] = math.min(next[i], hi[i]) }
+                if next[i] != x[i] { moved = true }
+            }
+            // By how much less the straightened misses would make it.
+            let d = x.* - next
+            loop i in 0..N { gain += d[i] * (2.0 * s.slope[i] - math.dot(s.bend[i], d)) }
+            if !moved || gain <= math.max(off, 2.0 * math.EPSILON * s.value) && damp <= 1e-2 {
+                // That last step costs nothing and is good for half the digits.
+                end = End.Found
+                let t = summed(f, count, &next)
+                asked += 1
+                if t.value <= s.value {
+                    x.* = next
+                    s = t
+                }
+                break
+            }
+        }
+        let t = summed(f, count, &next)
+        asked += 1
+        if l != null && t.value < s.value {
+            let q = 2.0 * (s.value - t.value) / gain - 1.0
+            damp = math.max(damp * math.clamp(1.0 - q * q * q, 0.1, 1.0), 1e-15)
+            more = 2.0
+            x.* = next
+            s = t
+        } else {
+            if damp > 1e15 {
+                end = if gain <= 1e-14 * s.value { End.Found } else { End.Stuck }
+                break
+            }
+            damp = math.max(damp * more, 1e-9)
+            more *= 2.0
+        }
+    }
+    var sure: [N]f64 = [math.INF; N]
+    let l = small.Lu.of(s.bend)
+    if l != null && count > N {
+        var solver = l
+        loop i in 0..N {
+            var e: [N]f64 = [0.0; N]
+            e[i] = 1.0
+            let v = solver.solve(e)[i]
+            if v > 0.0 { sure[i] = math.sqrt(v * s.value / (count - N) as f64) }
+        }
+    }
+    return Fit[N] { value: s.value, asked, end, sure }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.testing
+
+// A long bent valley, least at (1, 1).
+test fn valley(x: [2]f64) -> f64 { return 100.0 * (x[1] - x[0] * x[0]) * (x[1] - x[0] * x[0]) + (1.0 - x[0]) * (1.0 - x[0]) }
+test fn valley_dual(x: [2]dual.Dual[2]) -> dual.Dual[2] {
+    let (a, b) = (x[1].sub(x[0].mul(x[0])), x[0].neg().plus(1.0))
+    return a.mul(a).times(100.0).add(b.mul(b))
+}
+test var questions: i64 = 0
+// The same in every pair of many.
+test fn valleys(x: []f64, slope: []f64) -> f64 {
+    questions += 1
+    var sum = 0.0
+    loop k in 0..x.len / 2 {
+        let (a, b) = (x[2 * k + 1] - x[2 * k] * x[2 * k], 1.0 - x[2 * k])
+        sum += 100.0 * a * a + b * b
+        slope[2 * k] = -400.0 * a * x[2 * k] - 2.0 * b
+        slope[2 * k + 1] = 200.0 * a
+    }
+    return sum
+}
+
+test "one number" {
+    let (x, y) = between(fn(x: f64) -> f64 { return (x - 2.0) * (x - 2.0) + 1.0 }, 0.0, 5.0)
+    assert(math.abs(x - 2.0) < 1e-7 && y == 1.0)
+    let (u, _) = between(fn(x: f64) -> f64 { return math.cos(x) }, 6.0, 0.0)
+    assert(math.abs(u - math.PI) < 1e-7)
+    // At an end, and with a corner.
+    let (v, _) = between(fn(x: f64) -> f64 { return x }, 1.0, 2.0)
+    assert(v < 1.0 + 1e-7)
+    let (w, _) = between(fn(x: f64) -> f64 { return math.abs(x - 0.3) }, 0.0, 1.0)
+    assert(math.abs(w - 0.3) < 1e-7)
+}
+test "from values alone" {
+    var x = [-1.2, 1.0]
+    let a = simplex(valley, &x, [0.1, 0.1], 1e-18, 5000)
+    assert(a.end == End.Found && math.abs(x[0] - 1.0) < 1e-6 && math.abs(x[1] - 1.0) < 1e-6 && a.asked < 600)
+    var z: [6]f64 = [3.0; 6]
+    let b = simplex(fn(x: [6]f64) -> f64 {
+        var sum = 0.0
+        loop i in 0..6 { sum += math.abs(x[i] - i as f64) * (i + 1) as f64 }
+        return sum
+    }, &z, [1.0; 6], 1e-9, 20000)
+    assert(b.value < 1e-6)
+}
+test "downhill, free and within limits" {
+    let alloc = &testing.alloc
+    var x = [-1.2, 1.0]
+    let a = few(alloc, valley_dual, &x, null, null, 1e-20, 200)
+    assert(a.end == End.Found && math.abs(x[0] - 1.0) < 1e-9 && a.asked < 70)
+    var many: [1000]f64 = [-1.0; 1000]
+    questions = 0
+    let b = downhill(alloc, valleys, many[..], null, null, 1e-15, 500)
+    assert(b.end == End.Found && b.value < 1e-14 && math.abs(many[999] - 1.0) < 1e-6 && questions == b.asked)
+    // Held to x <= 0.5, the least is at (0.5, 0.25).
+    x = [-1.2, 1.0]
+    var (lo, hi) = ([-5.0, -5.0], [0.5, 5.0])
+    let c = few(alloc, valley_dual, &x, lo[..], hi[..], 1e-16, 300)
+    assert(c.end == End.Found && x[0] == 0.5 && math.abs(x[1] - 0.25) < 1e-8 && math.abs(c.value - 0.25) < 1e-15)
+    // In a corner of both.
+    hi = [0.5, 0.1]
+    lo = [0.4, -5.0]
+    x = [0.45, -2.0]
+    let d = few(alloc, valley_dual, &x, lo[..], hi[..], 1e-16, 300)
+    assert(d.end == End.Found && x[0] == 0.4 && x[1] == 0.1)
+    x = [math.NAN, 0.0]
+    assert(few(alloc, valley_dual, &x, null, null, 1e-9, 100).end == End.Broken)
+}
+test "under rules" {
+    let alloc = &testing.alloc
+    // The nearest to (2, 1) on the circle, and under the line x + y = 1.
+    let far = fn(x: []f64, s: []f64) -> f64 {
+        s[0] = 2.0 * (x[0] - 2.0)
+        s[1] = 2.0 * (x[1] - 1.0)
+        return (x[0] - 2.0) * (x[0] - 2.0) + (x[1] - 1.0) * (x[1] - 1.0)
+    }
+    let circle = fn(_: i64, x: []f64, s: []f64) -> f64 {
+        s[0] = 2.0 * x[0]
+        s[1] = 2.0 * x[1]
+        return x[0] * x[0] + x[1] * x[1] - 1.0
+    }
+    let line = fn(_: i64, x: []f64, s: []f64) -> f64 {
+        s[0] = 1.0
+        s[1] = 1.0
+        return x[0] + x[1] - 1.0
+    }
+    var x = [0.5, 0.5]
+    let a = within(alloc, far, circle, 1, 1, x[..], null, null, 1e-9, 1e-12, 2000)
+    assert(a.end == End.Found && a.miss <= 1e-9 && math.abs(x[0] - 2.0 / math.sqrt(5.0)) < 1e-6)
+    x = [0.0, 0.0]
+    let b = within(alloc, far, line, 0, 1, x[..], null, null, 1e-9, 1e-12, 2000)
+    assert(b.end == End.Found && math.abs(x[0] - 1.0) < 1e-6 && math.abs(x[1]) < 1e-6 && math.abs(b.value - 2.0) < 1e-6)
+    // A rule that does not matter costs nothing, and one that cannot be held is told.
+    let loose = fn(_: i64, x: []f64, s: []f64) -> f64 {
+        s[0] = 1.0
+        return x[0] - 50.0
+    }
+    assert(within(alloc, far, loose, 0, 1, x[..], null, null, 1e-9, 1e-12, 2000).value < 1e-12)
+    let never = fn(_: i64, x: []f64, s: []f64) -> f64 {
+        s[0] = 2.0 * x[0]
+        return x[0] * x[0] + 1.0
+    }
+    let c = within(alloc, far, never, 0, 1, x[..], null, null, 1e-9, 1e-12, 20000)
+    assert(c.end != End.Found && c.miss > 0.9)
+}
+// 2 e^(-0.5 t) + 1, with a stray of a hundredth.
+test fn decay(i: i64, p: [3]dual.Dual[3]) -> dual.Dual[3] {
+    let t = i as f64 * 0.1
+    let y = 2.0 * math.exp(-0.5 * t) + 1.0 + (if (i & 1) == 0 { 0.01 } else { -0.01 })
+    return p[1].times(-t).exp().mul(p[0]).add(p[2]).plus(-y)
+}
+test "a curve through points" {
+    var p = [1.0, 1.0, 0.0]
+    let a = fit(decay, 100, &p, null, null, 0.0, 100)
+    assert(a.end == End.Found && a.asked < 30)
+    assert(math.abs(p[0] - 2.0) < 0.01 && math.abs(p[1] - 0.5) < 0.01 && math.abs(p[2] - 1.0) < 0.01)
+    assert(math.abs(a.value - 0.01) < 2e-4 && a.sure[1] > 1e-4 && a.sure[1] < 1e-2)
+    // With the end held at 1.1 or more.
+    p = [1.0, 1.0, 2.0]
+    let b = fit(decay, 100, &p, [0.0, 0.0, 1.1], null, 0.0, 100)
+    assert(b.end == End.Found && p[2] == 1.1 && b.value > a.value)
+    // The valley as two misses, down to the last digit.
+    var q = [-1.2, 1.0]
+    let c = fit(fn(i: i64, x: [2]dual.Dual[2]) -> dual.Dual[2] { return if i == 0 { x[1].sub(x[0].mul(x[0])).times(10.0) } else { x[0].neg().plus(1.0) } }, 2, &q, null, null, 0.0, 200)
+    assert(c.end == End.Found && math.abs(q[0] - 1.0) < 1e-14 && math.abs(q[1] - 1.0) < 1e-14)
+}

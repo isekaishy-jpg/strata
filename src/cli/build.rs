@@ -23,10 +23,11 @@ use super::{Failure, Invocation, Outcome};
 use crate::diag::Diagnostic;
 use crate::driver::{self, BuildRequest, BuildResult, Output, Product};
 use crate::locate;
+use crate::project::profile::Group;
 use crate::project::{self, Built, MANIFEST_NAME, Mode, Project, ProjectError, TargetKind};
 
 /// What a compiling command was pointed at.
-enum Target {
+pub(super) enum Target {
     File(PathBuf),
     Projects(Vec<Project>),
 }
@@ -36,7 +37,7 @@ fn target(inv: &Invocation) -> Result<Target, Failure> {
 }
 
 /// What `place`, a file, a folder or a manifest, or nothing for the project here, points at.
-fn target_at(inv: &Invocation, place: Option<&str>) -> Result<Target, Failure> {
+pub(super) fn target_at(inv: &Invocation, place: Option<&str>) -> Result<Target, Failure> {
     let found = match place {
         None => {
             let here = env::current_dir().map_err(|e| Failure::failed(format!("failed to read the current directory: {e}")))?;
@@ -130,7 +131,7 @@ pub(super) fn file_request(inv: &Invocation, input: &Path, product: Product) -> 
 }
 
 /// A project's stack is its manifest's to say, like what it builds.
-fn refuse_stack_flag(inv: &Invocation) -> Outcome {
+pub(super) fn refuse_stack_flag(inv: &Invocation) -> Outcome {
     if inv.value("--stack").is_some() {
         return Err(Failure::misuse(format!(
             "'--stack' is for building one file; a project's {MANIFEST_NAME} sets it with `stack = \"8MiB\"` under [package]"
@@ -195,7 +196,13 @@ fn build_file(inv: &Invocation, input: &Path) -> Outcome {
         Product::Program
     };
 
-    let request = file_request(inv, input, product)?;
+    let mut request = file_request(inv, input, product)?;
+    // Every program and library gets its `.pdb`, by its own name: it turns a place that a crash names
+    // into a file and line.
+    if request.product != Product::Object {
+        request.lines = true;
+        request.debug_info = target.with_extension("pdb").file_name().map(|name| name.to_string_lossy().into_owned());
+    }
     inv.report.status("Building", shown(input));
     let started = Instant::now();
     let result = compile(&request)?;
@@ -211,6 +218,9 @@ fn build_file(inv: &Invocation, input: &Path) -> Outcome {
     {
         let pdb_path = target.with_file_name(name);
         fs::write(&pdb_path, pdb).map_err(|e| Failure::failed(format!("failed to write {}: {e}", pdb_path.display())))?;
+    }
+    if let Output::Linked { link, .. } = &result.output {
+        crate::project::write_import_library(&target, &link.exports).map_err(Failure::failed)?;
     }
 
     let mut made = format!("{} ({} bytes", target.display(), grouped(bytes.len()));
@@ -238,10 +248,12 @@ fn build_project(inv: &Invocation, project: &Project, announce: bool) -> Result<
     };
     let built = project.build(mode, None, &mut on_compile).map_err(Failure::failed)?;
     let took = started.elapsed().as_secs_f64();
+    let placed = if announce { project.place_files(mode, None).map_err(Failure::failed)? } else { Default::default() };
     match built {
         Built::UpToDate { output } => {
             if announce {
                 inv.report.status("Up to date", locate::display(&output));
+                say_placed(inv, placed);
             }
             Ok(Some(output))
         }
@@ -252,6 +264,7 @@ fn build_project(inv: &Invocation, project: &Project, announce: bool) -> Result<
             if announce {
                 let shown = locate::display(&output);
                 inv.report.status("Finished", format!("{shown} ({} bytes) in {took:.2}s", grouped(bytes)));
+                say_placed(inv, placed);
             }
             Ok(Some(output))
         }
@@ -269,6 +282,17 @@ fn build_project(inv: &Invocation, project: &Project, announce: bool) -> Result<
     }
 }
 
+/// What became of the files that go with the program, where any changed.
+fn say_placed(inv: &Invocation, placed: project::files::Placed) {
+    let files = |n: usize| if n == 1 { "1 file".to_string() } else { format!("{} files", grouped(n)) };
+    if placed.copied > 0 {
+        inv.report.status("Copied", format!("{} beside it", files(placed.copied)));
+    }
+    if placed.removed > 0 {
+        inv.report.status("Removed", format!("{} no longer listed", files(placed.removed)));
+    }
+}
+
 fn modules(count: usize) -> String {
     if count == 1 { "1 module".to_string() } else { format!("{count} modules") }
 }
@@ -276,8 +300,9 @@ fn modules(count: usize) -> String {
 pub(super) fn run(inv: &Invocation) -> Outcome {
     match target(inv)? {
         Target::File(input) => {
-            let result = compile(&file_request(inv, &input, Product::Program)?)?;
-            let status = run_built(&input, &result, &inv.passed)?;
+            let request = file_request(inv, &input, Product::Program)?;
+            let result = compile(&request)?;
+            let status = run_built(&input, &request, &result, &inv.passed)?;
             pass_on(status)
         }
         Target::Projects(projects) => {
@@ -306,8 +331,11 @@ pub(super) fn run(inv: &Invocation) -> Outcome {
             };
             // A program is run from where it was built, so it can be found again afterwards.
             let output = build_project(inv, project, false)?.expect("a program has an output");
+            let request = project.request(&project.entry().expect("a program has an entry"), Product::Program, mode(inv), None).map_err(Failure::failed)?;
+            let told = project::files::told(&output, &request, &project::files::read_for(&output)).map_err(Failure::failed)?;
             let status = Command::new(&output)
                 .args(&inv.passed)
+                .env(project::files::TOLD, told)
                 .status()
                 .map_err(|e| Failure::failed(format!("failed to execute {}: {e}", locate::display(&output))))?;
             pass_on(status.code().unwrap_or(1))
@@ -322,9 +350,11 @@ pub(super) fn test(inv: &Invocation) -> Outcome {
     }
     let mut runs = Vec::new();
     let mut broken = 0;
+    let mut left_out = LeftOut::default();
     for &debug in &options.builds {
         let build = TestBuild { debug, named: options.builds.len() > 1 };
         match &target {
+            Target::File(input) if !options.takes(input) => left_out.add(project::tests_in(input, false)),
             Target::File(input) => {
                 let request = test_request(file_request(inv, input, Product::Tests)?, debug);
                 let result = match testcache::test_program(input, &request, options.cache) {
@@ -337,8 +367,11 @@ pub(super) fn test(inv: &Invocation) -> Outcome {
                     Err(failure) => return Err(failure),
                 };
                 if options.list {
-                    print!("{}", listed(input, false, &result.tests, &options));
+                    let (text, left) = listed(input, build, false, &result.tests, &options);
+                    print!("{text}");
                     result.done();
+                    left_out.tests += left;
+                    left_out.say(&options);
                     return Ok(());
                 }
                 // Printed as it comes, but written out at most every tenth of a second, and
@@ -375,13 +408,18 @@ pub(super) fn test(inv: &Invocation) -> Outcome {
                 let mode = if debug { Mode::Debug } else { Mode::Release };
                 let mut jobs = VecDeque::new();
                 for project in projects {
-                    for file in project.test_files().map_err(Failure::failed)? {
+                    for (file, count) in project.counted_files(false).map_err(Failure::failed)? {
+                        if !options.takes(&file) {
+                            left_out.add(count);
+                            continue;
+                        }
                         let request = project.request(&file, Product::Tests, mode, None).map_err(Failure::failed)?;
                         jobs.push_back((jobs.len(), file, request));
                     }
                 }
                 if jobs.is_empty() {
                     inv.report.status("No tests", "in any source file here");
+                    left_out.say(&options);
                     return Ok(());
                 }
                 let total = jobs.len();
@@ -399,9 +437,10 @@ pub(super) fn test(inv: &Invocation) -> Outcome {
                                 let mut text = String::new();
                                 let outcome = testcache::test_program(&file, &request, options.cache).and_then(|result| {
                                     if options.list {
-                                        text = listed(&file, true, &result.tests, options);
+                                        let left;
+                                        (text, left) = listed(&file, build, true, &result.tests, options);
                                         result.done();
-                                        return Ok(FileTests::default());
+                                        return Ok(FileTests { left_out: left, ..FileTests::default() });
                                     }
                                     run_test_file(&file, &result, options, build, true, &mut |part| text.push_str(part), &mut || {})
                                 });
@@ -438,26 +477,66 @@ pub(super) fn test(inv: &Invocation) -> Outcome {
                     }
                 });
                 if options.list {
+                    left_out.tests += runs.iter().map(|run| run.left_out).sum::<usize>();
+                    left_out.say(options);
                     return if broken == 0 { Ok(()) } else { Err(Failure::Reported) };
                 }
             }
         }
     }
+    left_out.tests += runs.iter().map(|run| run.left_out).sum::<usize>();
     if options.json {
+        left_out.say(&options);
         let failed = runs.iter().any(|run| !run.failures.is_empty());
         return if failed || broken > 0 { Err(Failure::Reported) } else { Ok(()) };
     }
     // A name that picked no test in any file of a project, which then printed nothing, is said.
     let filtered: usize = runs.iter().map(|run| run.filtered).sum();
-    let ran = runs.iter().any(|run| run.passed > 0 || !run.failures.is_empty());
-    if let Target::Projects(_) = &target
-        && !ran
-        && filtered > 0
-        && broken == 0
-    {
-        println!("0 test(s) passed, {filtered} filtered out.");
+    let ran = runs.iter().any(|run| run.passed + run.skipped > 0 || !run.failures.is_empty());
+    let quiet = matches!(&target, Target::Projects(_)) || runs.is_empty();
+    if quiet && !ran && filtered + left_out.tests > 0 && broken == 0 {
+        println!("0 test(s) passed{}.", if filtered > 0 { format!(", {filtered} filtered out") } else { String::new() });
     }
-    end_test_run(&runs, broken)
+    let ended = end_test_run(&runs, broken);
+    left_out.say(&options);
+    ended
+}
+
+/// What a profile left out of a run, which is always said at its end.
+#[derive(Default)]
+pub(super) struct LeftOut {
+    pub tests: usize,
+    /// Files left out whole that do not parse, so that nobody knows how many tests they hold.
+    pub unread: usize,
+}
+
+impl LeftOut {
+    /// Count a file left out whole, holding `tests` (`project::tests_in`).
+    pub fn add(&mut self, tests: Option<usize>) {
+        match tests {
+            Some(n) => self.tests += n,
+            None => self.unread += 1,
+        }
+    }
+
+    /// What was left out, of `what` ("test" or "bench"), by the profile `name`.
+    pub fn text(&self, what: &str, name: &str) -> String {
+        let unread = if self.unread > 0 { format!(", and {} file(s) that do not parse", self.unread) } else { String::new() };
+        format!("{} {what} left out by the profile '{name}'{unread}.", self.tests)
+    }
+
+    /// The last line of `strata test`; with `--list`, whose output is names alone, an error line.
+    fn say(&self, options: &TestOptions) {
+        let Some(group) = &options.group else { return };
+        let name = &group.profile.name;
+        if options.json {
+            println!("{{\"profile\":\"{name}\",\"left_out\":{},\"unread_files\":{}}}", self.tests, self.unread);
+        } else if options.list {
+            eprintln!("{}", self.text("test(s)", name));
+        } else {
+            println!("{}", self.text("test(s)", name));
+        }
+    }
 }
 
 /// What `strata test` was asked for besides where: which tests, which builds, how long each may
@@ -465,19 +544,30 @@ pub(super) fn test(inv: &Invocation) -> Outcome {
 struct TestOptions {
     /// Only the tests whose name contains this.
     name: Option<String>,
+    /// `--profile`: only the tests of this group.
+    group: Option<Group>,
     /// The builds to run, one after the other: `false` release, `true` `--debug`.
     builds: Vec<bool>,
     limit: std::time::Duration,
     list: bool,
     json: bool,
-    /// `--update`: `testing.expect_output` writes what it is given instead of comparing.
-    update: bool,
-    /// Whether the caches are used: not with `--no-cache`, and for results not with `--update`
-    /// either, whose tests must run to write their output.
+    /// Whether the caches are used: not with `--no-cache`.
     cache: bool,
     /// `--mutant n`: the mutant the test programs are told to be (`std.testrun.mutant`), or 0 for
     /// the programs as written; passes are kept for each apart (REFERENCE.md §11).
     mutant: u64,
+}
+
+impl TestOptions {
+    /// Whether the profile asked for, if any, has the tests of `file`.
+    fn takes(&self, file: &Path) -> bool {
+        self.group.as_ref().is_none_or(|group| group.takes(file))
+    }
+
+    /// The time a test must have stayed under, when a profile says.
+    fn under(&self) -> Option<std::time::Duration> {
+        self.group.as_ref()?.profile.under
+    }
 }
 
 /// One build of a run: whether it is `--debug`, and whether the run has more than one, so that
@@ -494,31 +584,68 @@ impl TestBuild {
     }
 }
 
-/// `strata test [file] [name]` and its options. A single argument is the file when it ends in
-/// `.str`, is `-`, a folder or a manifest; otherwise it is a name, and the tests are the
-/// project's here.
-fn test_options(inv: &Invocation) -> Result<(Target, TestOptions), Failure> {
+/// The `[file] [name]` given. A single argument is the file when it ends in `.str`, is `-`, a folder
+/// or a manifest; otherwise it is a name, and the tests are the project's here.
+pub(super) fn place_and_name(inv: &Invocation) -> (Option<String>, Option<String>) {
     let is_target = |arg: &str| {
         let path = Path::new(arg);
         arg == "-" || arg.ends_with(".str") || path.is_dir() || path.file_name().is_some_and(|n| n == MANIFEST_NAME)
     };
-    let (place, name) = match inv.args.as_slice() {
+    match inv.args.as_slice() {
         [] => (None, None),
-        [one] if is_target(one) => (Some(one.as_str()), None),
+        [one] if is_target(one) => (Some(one.clone()), None),
         [one] => (None, Some(one.clone())),
-        [place, name, ..] => (Some(place.as_str()), Some(name.clone())),
+        [place, name, ..] => (Some(place.clone()), Some(name.clone())),
+    }
+}
+
+/// The group of tests `--profile` names, in the manifest of what `place` points at: a project's or a
+/// workspace's own, or for one file the nearest above it.
+pub(super) fn group(inv: &Invocation, place: Option<&str>) -> Result<Option<Group>, Failure> {
+    let Some(name) = inv.value("--profile") else { return Ok(None) };
+    let place = Path::new(place.filter(|place| *place != "-").unwrap_or("."));
+    let found = if place.is_dir() {
+        // Named or found from here: a folder without a manifest is refused by `target_at`.
+        Group::near(name, place)
+    } else if place.file_name().is_some_and(|name| name == MANIFEST_NAME) {
+        Group::of(name, place)
+    } else {
+        Group::near(name, place.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new(".")))
     };
+    found.map(Some).map_err(Failure::failed)
+}
+
+/// How long one test may run: `--timeout`, or what the profile says, or the time that is usual.
+pub(super) fn time_limit(inv: &Invocation, group: Option<&Group>) -> Result<std::time::Duration, Failure> {
+    let Some(text) = inv.value("--timeout") else {
+        return Ok(group.and_then(|group| group.profile.timeout).unwrap_or(testrun::DEFAULT_LIMIT));
+    };
+    match text.parse::<u64>() {
+        Ok(seconds) if seconds > 0 => Ok(std::time::Duration::from_secs(seconds)),
+        _ => Err(Failure::misuse(format!("--timeout takes a whole number of seconds above 0, not '{text}'"))),
+    }
+}
+
+/// The root of the project `input` is in, where its tests run.
+pub(super) fn project_root(input: &Path) -> Option<PathBuf> {
+    let file = locate::identity(input).ok()?;
+    Some(Project::find(file.parent()?).ok()??.root)
+}
+
+/// `strata test [file] [name]` and its options.
+fn test_options(inv: &Invocation) -> Result<(Target, TestOptions), Failure> {
+    let (place, name) = place_and_name(inv);
     if inv.flag("--both") && inv.flag("--debug") {
         return Err(Failure::misuse("'--both' runs the release build and then the '--debug' one; give one of them"));
     }
-    let builds = if inv.flag("--both") { vec![false, true] } else { vec![inv.flag("--debug")] };
-    let limit = match inv.value("--timeout") {
-        None => testrun::DEFAULT_LIMIT,
-        Some(text) => match text.parse::<u64>() {
-            Ok(seconds) if seconds > 0 => std::time::Duration::from_secs(seconds),
-            _ => return Err(Failure::misuse(format!("--timeout takes a whole number of seconds above 0, not '{text}'"))),
-        },
+    let target = target_at(inv, place.as_deref())?;
+    let group = group(inv, place.as_deref())?;
+    let builds = match (inv.flag("--both"), inv.flag("--debug")) {
+        (true, _) => vec![false, true],
+        (_, true) => vec![true],
+        _ => group.as_ref().and_then(|group| group.profile.builds.clone()).unwrap_or_else(|| vec![false]),
     };
+    let limit = time_limit(inv, group.as_ref())?;
     let mutant = match inv.value("--mutant") {
         None => 0,
         // The program keeps it in an `i64` (`std.testrun.mutant`), BUG 242.
@@ -529,20 +656,20 @@ fn test_options(inv: &Invocation) -> Result<(Target, TestOptions), Failure> {
     };
     let options = TestOptions {
         name,
+        group,
         builds,
         limit,
         list: inv.flag("--list"),
         json: inv.flag("--json"),
-        update: inv.flag("--update"),
         cache: !inv.flag("--no-cache"),
         mutant,
     };
-    Ok((target_at(inv, place)?, options))
+    Ok((target, options))
 }
 
 /// A test program's request in the build asked for: `--debug` turns on the checks and records
 /// where the debug information goes.
-fn test_request(mut request: BuildRequest, debug: bool) -> BuildRequest {
+pub(super) fn test_request(mut request: BuildRequest, debug: bool) -> BuildRequest {
     request.checks = debug;
     request.debug_info = debug.then(|| {
         request.entry.file_stem().map(|stem| format!("{}.pdb", stem.to_string_lossy())).unwrap_or_else(|| "strata.pdb".to_string())
@@ -550,17 +677,33 @@ fn test_request(mut request: BuildRequest, debug: bool) -> BuildRequest {
     request
 }
 
-/// The tests that the name chosen picks, by number.
-fn chosen_tests(tests: &[driver::TestInfo], options: &TestOptions) -> Vec<usize> {
+/// Of `chosen`, tests of `input` by number, those that took less than `under` when they last ran in this
+/// build. One with no time kept is among them: it has to run once to have one.
+pub(super) fn quick_enough(chosen: Vec<usize>, input: &Path, debug: bool, tests: &[driver::TestInfo], under: Option<std::time::Duration>) -> Vec<usize> {
+    let Some(under) = under else { return chosen };
+    let took = testcache::read_took(input, debug);
+    let nth = testcache::same_name_before(tests);
+    let slow = |i: usize| took.get(&(tests[i].name.clone(), nth[i])).is_some_and(|us| u128::from(*us) >= under.as_micros());
+    chosen.into_iter().filter(|i| !slow(*i)).collect()
+}
+
+/// The tests that the name and the profile chosen pick, by number, and how many of that name the
+/// profile left out.
+fn chosen_tests(input: &Path, build: TestBuild, tests: &[driver::TestInfo], options: &TestOptions) -> (Vec<usize>, usize) {
     let wanted = options.name.as_deref().unwrap_or("");
-    tests.iter().enumerate().filter(|(_, t)| t.name.contains(wanted)).map(|(i, _)| i).collect()
+    let named: Vec<usize> = (0..tests.len()).filter(|&i| tests[i].name.contains(wanted)).collect();
+    let count = named.len();
+    let chosen = quick_enough(named, input, build.debug, tests, options.under());
+    let left = count - chosen.len();
+    (chosen, left)
 }
 
 /// `--list`: the tests chosen, one a line, each with its file in a run of `many` files; with
-/// `--json`, a line of JSON each, which always names the file.
-fn listed(file: &Path, many: bool, tests: &[driver::TestInfo], options: &TestOptions) -> String {
+/// `--json`, a line of JSON each, which always names the file. Also how many the profile left out.
+fn listed(file: &Path, build: TestBuild, many: bool, tests: &[driver::TestInfo], options: &TestOptions) -> (String, usize) {
     let mut text = String::new();
-    for i in chosen_tests(tests, options) {
+    let (chosen, left) = chosen_tests(file, build, tests, options);
+    for i in chosen {
         let test = &tests[i];
         if options.json {
             let shown = locate::display(file).to_string();
@@ -576,7 +719,7 @@ fn listed(file: &Path, many: bool, tests: &[driver::TestInfo], options: &TestOpt
             text.push_str(&format!("{}\n", test.name));
         }
     }
-    text
+    (text, left)
 }
 
 /// `--json`'s line for a file whose test program did not build.
@@ -604,8 +747,19 @@ struct FileTests {
     failures: Vec<String>,
     /// How many tests the name chosen left out.
     filtered: usize,
+    /// How many of that name the profile chosen left out.
+    left_out: usize,
     /// How many of those that passed did not run, their pass still holding (REFERENCE.md §11).
     cached: usize,
+    /// How many skipped themselves (`testing.skip`): neither passed nor failed.
+    skipped: usize,
+}
+
+/// What a count of tests that passed adds in brackets: how many of them did not run, and how many
+/// others were skipped.
+fn count_notes(cached: usize, skipped: usize) -> String {
+    let notes: Vec<String> = [(cached, "cached"), (skipped, "skipped")].iter().filter(|(n, _)| *n > 0).map(|(n, what)| format!("{n} {what}")).collect();
+    if notes.is_empty() { String::new() } else { format!(" ({})", notes.join(", ")) }
 }
 
 /// Run the chosen tests of one built test program, giving `emit` each line to print as it comes
@@ -621,8 +775,8 @@ fn run_test_file(
     on_quiet: &mut dyn FnMut(),
 ) -> Result<FileTests, Failure> {
     let tests = &program.tests;
-    let chosen = chosen_tests(tests, options);
-    let mut run = FileTests { filtered: tests.len() - chosen.len(), ..FileTests::default() };
+    let (chosen, left_out) = chosen_tests(input, build, tests, options);
+    let mut run = FileTests { filtered: tests.len() - chosen.len() - left_out, left_out, ..FileTests::default() };
     // A run of many files says nothing of one the name leaves empty.
     if chosen.is_empty() && count_failures {
         program.done();
@@ -634,32 +788,24 @@ fn run_test_file(
         let seconds = testrun::SLOW.as_secs();
         eprintln!("test {} ({shown}) has run for more than {seconds} s", tests[index].name);
     };
-    // What `std.testing` is told: a folder of this run's for the tests' own folders, the file's
-    // name for its expected output, and `--update`. A test runs in its project's root.
+    // What `std.testing` is told: a folder of this run's for the tests' own folders. A test runs
+    // in its project's root.
     let temp = temp_tests_dir();
-    let stem = input.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let mut env = vec![("STRATA_TEST_TEMP", temp.display().to_string()), ("STRATA_TEST_FILE", stem)];
-    if options.update {
-        env.push(("STRATA_TEST_UPDATE", "1".to_string()));
-    }
+    let mut env = vec![("STRATA_TEST_TEMP", temp.display().to_string()), (project::files::TOLD, program.files.clone())];
     if options.mutant != 0 {
         env.push(("STRATA_TEST_MUTANT", options.mutant.to_string()));
     }
-    let dir = locate::identity(input)
-        .ok()
-        .and_then(|file| file.parent().map(Path::to_path_buf))
-        .and_then(|folder| Project::find(&folder).ok().flatten())
-        .map(|project| project.root);
+    let dir = project_root(input);
     // A test that passed is not run again while the program and the fixtures it read are as
     // they were; its pass is reported first.
     let from = dir.clone().or_else(|| env::current_dir().ok()).unwrap_or_default();
-    let use_passes = options.cache && !options.update;
-    let mut passes = if use_passes { Passes::read(program, options.mutant) } else { Passes::read_none() };
+    let mut passes = if options.cache { Passes::read(program, options.mutant) } else { Passes::read_none() };
     let mode = if build.named { format!(" [{}]", build.label()) } else { String::new() };
     let nth = testcache::same_name_before(tests);
+    let kind = |i: usize| if tests[i].bench { "bench" } else { "test" };
     let mut to_run = Vec::with_capacity(chosen.len());
     for &i in &chosen {
-        if !use_passes || !passes.holds(&tests[i].name, nth[i], &from) {
+        if !options.cache || !passes.holds(&tests[i].name, nth[i], &from) {
             to_run.push(i);
             continue;
         }
@@ -674,12 +820,17 @@ fn run_test_file(
                 build.label()
             ));
         } else {
-            emit(&format!("test {name}{mode} ... ok (cached)\n"));
+            emit(&format!("{} {name}{mode} ... ok (cached)\n", kind(i)));
         }
     }
+    // A mutant's time is not the program's, and text given in memory has no file to know it by.
+    let mut took = (options.mutant == 0 && !to_run.is_empty() && !is_stdin(input)).then(|| testcache::read_took(input, build.debug));
     let mut watch = testrun::Watch { env, dir, limit: options.limit, on_slow: &mut on_slow, on_quiet };
     let outcome = testrun::run_all(&exe, tests, &to_run, &mut watch, &mut |r| {
         let name = &tests[r.index].name;
+        if let Some(took) = &mut took {
+            took.insert((name.clone(), nth[r.index]), r.time.as_micros() as u64);
+        }
         // A test declared `expects panic("text")` passes only if the program stopped while it ran,
         // saying the text; running to its end is its failure.
         let failure = match (&tests[r.index].expects, r.ended) {
@@ -690,12 +841,19 @@ fn run_test_file(
                 r.failure.as_deref().unwrap_or("it stopped")
             )),
             (Some(text), testrun::Ended::Passed) => Some(format!("it ran to its end, but it expects the program to stop saying \"{text}\"")),
+            (Some(text), testrun::Ended::Errored) => {
+                Some(format!("an error reached it, but it expects the program to stop saying \"{text}\" ({})", r.failure.as_deref().unwrap_or("it stopped")))
+            }
             (Some(_), _) => r.failure.clone(),
         };
         // A failed test's own folder is kept, and named.
         let kept = temp.join(r.index.to_string());
         let failure = failure.map(|why| if kept.is_dir() { format!("{why}\nits folder is kept: {}", kept.display()) } else { why });
-        if failure.is_none() {
+        if r.skipped.is_some() {
+            // Not kept, and a pass kept of it before is forgotten: it is tried again next time.
+            run.skipped += 1;
+            passes.failed(name, nth[r.index]);
+        } else if failure.is_none() {
             run.passed += 1;
             passes.passed(name, nth[r.index], &r.fixtures, &from);
         } else {
@@ -705,17 +863,23 @@ fn run_test_file(
             let why = failure.as_deref().map_or("null".to_string(), |w| format!("\"{}\"", crate::ide::escape_json(w)));
             let fixtures: Vec<String> = r.fixtures.iter().map(|f| format!("\"{}\"", crate::ide::escape_json(f))).collect();
             let fixtures = fixtures.join(",");
+            let reason = r.skipped.as_deref().map_or(String::new(), |why| format!(",\"reason\":\"{}\"", crate::ide::escape_json(why)));
+            let result = match (&failure, &r.skipped) {
+                (Some(_), _) => "failed",
+                (None, Some(_)) => "skipped",
+                (None, None) => "passed",
+            };
             // The points of the code it reached, when the program records them.
             let reached = match &r.reached {
                 Some(points) => format!(",\"reached\":[{}]", points.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(",")),
                 None => String::new(),
             };
             emit(&format!(
-                "{{\"name\":\"{}\",\"file\":\"{}\",\"mode\":\"{}\",\"result\":\"{}\",\"cached\":false,\"time_ms\":{},\"output\":\"{}\",\"failure\":{why},\"fixtures\":[{fixtures}]{reached}}}\n",
+                "{{\"name\":\"{}\",\"file\":\"{}\",\"mode\":\"{}\",\"result\":\"{}\",\"cached\":false,\"time_ms\":{},\"output\":\"{}\",\"failure\":{why}{reason},\"fixtures\":[{fixtures}]{reached}}}\n",
                 crate::ide::escape_json(name),
                 crate::ide::escape_json(&locate::display(input).to_string()),
                 build.label(),
-                if failure.is_none() { "passed" } else { "failed" },
+                result,
                 r.time.as_millis(),
                 crate::ide::escape_json(&r.output)
             ));
@@ -730,10 +894,11 @@ fn run_test_file(
         if !r.output.is_empty() && !expected_stop {
             emit(&r.output);
         }
-        match &failure {
-            None => emit(&format!("test {name}{mode} ... ok\n")),
-            Some(why) => {
-                emit(&format!("test {name}{mode} ... FAILED\n"));
+        match (&failure, &r.skipped) {
+            (None, Some(why)) => emit(&format!("{} {name}{mode} ... skipped: {why}\n", kind(r.index))),
+            (None, None) => emit(&format!("{} {name}{mode} ... ok\n", kind(r.index))),
+            (Some(why), _) => {
+                emit(&format!("{} {name}{mode} ... FAILED\n", kind(r.index)));
                 let mut block = format!("---- {name}{mode} ({}) ----\n{}", locate::display(input), r.output);
                 if !block.ends_with('\n') {
                     block.push('\n');
@@ -744,8 +909,11 @@ fn run_test_file(
         }
     });
     program.done();
-    if use_passes {
+    if options.cache {
         passes.write(program, options.mutant);
+    }
+    if let Some(took) = &took {
+        testcache::write_took(input, build.debug, took);
     }
     // Gone if every folder in it was removed; kept, with the failed tests' folders, otherwise.
     let _ = fs::remove_dir(&temp);
@@ -754,11 +922,11 @@ fn run_test_file(
         return Ok(run);
     }
     let filtered = if run.filtered > 0 { format!(", {} filtered out", run.filtered) } else { String::new() };
-    let cached = if run.cached > 0 { format!(" ({} cached)", run.cached) } else { String::new() };
+    let notes = count_notes(run.cached, run.skipped);
     if run.failures.is_empty() {
-        emit(&format!("{} test(s) passed{cached}{filtered}.\n", run.passed));
+        emit(&format!("{} test(s) passed{notes}{filtered}.\n", run.passed));
     } else if count_failures {
-        emit(&format!("{} passed{cached}, {} failed{filtered}.\n", run.passed, run.failures.len()));
+        emit(&format!("{} passed{notes}, {} failed{filtered}.\n", run.passed, run.failures.len()));
     }
     Ok(run)
 }
@@ -777,9 +945,8 @@ fn end_test_run(runs: &[FileTests], broken: usize) -> Outcome {
     }
     let passed: usize = runs.iter().map(|run| run.passed).sum();
     let filtered: usize = runs.iter().map(|run| run.filtered).sum();
-    let cached: usize = runs.iter().map(|run| run.cached).sum();
-    let cached = if cached > 0 { format!(" ({cached} cached)") } else { String::new() };
-    let mut summary = format!("{passed} passed{cached}, {} failed", failures.len());
+    let notes = count_notes(runs.iter().map(|run| run.cached).sum(), runs.iter().map(|run| run.skipped).sum());
+    let mut summary = format!("{passed} passed{notes}, {} failed", failures.len());
     if filtered > 0 {
         summary.push_str(&format!(", {filtered} filtered out"));
     }
@@ -792,11 +959,13 @@ fn end_test_run(runs: &[FileTests], broken: usize) -> Outcome {
 
 /// Write a built program to a temporary file, run it, and return how it ended. These commands
 /// print nothing of their own: what appears is what the program printed.
-fn run_built(input: &Path, result: &BuildResult, args: &[String]) -> Result<i32, Failure> {
+fn run_built(input: &Path, request: &BuildRequest, result: &BuildResult, args: &[String]) -> Result<i32, Failure> {
     let exe_path = temp_exe_path(input);
     let bytes = result.bytes().expect("a program was built");
+    let read: Vec<PathBuf> = result.inputs.files.iter().map(|f| f.0.clone()).collect();
+    let told = project::files::told(&exe_path, request, &read).map_err(Failure::failed)?;
     fs::write(&exe_path, bytes).map_err(|e| Failure::failed(format!("failed to write {}: {e}", exe_path.display())))?;
-    let status = Command::new(&exe_path).args(args).status();
+    let status = Command::new(&exe_path).args(args).env(project::files::TOLD, told).status();
     let _ = fs::remove_file(&exe_path);
     match status {
         Ok(status) => Ok(status.code().unwrap_or(1)),
@@ -818,7 +987,7 @@ fn pass_on(raw: i32) -> Outcome {
 
 /// A fresh folder name for one run of a file's tests, where `std.testing` makes each test's own
 /// folder; made only when a test asks.
-fn temp_tests_dir() -> PathBuf {
+pub(super) fn temp_tests_dir() -> PathBuf {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     env::temp_dir().join(format!("strata_tests_{}_{n}", std::process::id()))
@@ -835,7 +1004,7 @@ fn temp_exe_path(input: &Path) -> PathBuf {
 
 pub(super) fn check(inv: &Invocation) -> Outcome {
     let as_json = inv.flag("--json");
-    // Each thing checked, with what it warned about; or the first error in the source.
+    // Each thing checked, with what it warned about; or the errors in the source.
     let mut checked: Vec<(String, Vec<Diagnostic>)> = Vec::new();
     // Asked for JSON, a caller gets JSON whatever went wrong, including a manifest that
     // cannot be read before anything is checked. A usage mistake is still told as one.
@@ -843,7 +1012,7 @@ pub(super) fn check(inv: &Invocation) -> Outcome {
         Ok(target) => target,
         Err(Failure::Failed(message)) if as_json => {
             let e = Diagnostic::new(crate::diag::Span::default(), "", message);
-            println!("{}", diagnostics_json(Some(&e), &[]));
+            println!("{}", diagnostics_json(Some(&e.into()), &[]));
             return Err(Failure::Reported);
         }
         Err(failure) => return Err(failure),
@@ -860,7 +1029,7 @@ pub(super) fn check(inv: &Invocation) -> Outcome {
                         source,
                         libraries,
                         root: project::import_root_for(&entry),
-                        ..BuildRequest::new(&entry, Product::Check { needs_main })
+                        ..BuildRequest::new(&entry, Product::Check { needs_main, tests: true })
                     };
                     driver::build(&request)
                         .map(|result| checked.push((shown(&input), result.warnings)))
@@ -888,7 +1057,7 @@ pub(super) fn check(inv: &Invocation) -> Outcome {
             println!("OK: {what} passed typecheck and bottom-up visibility checks");
         }
     }
-    // As JSON the warnings are part of the one object printed, with the error if there is one.
+    // As JSON the warnings are part of the one object printed, with the errors if there are any.
     let warnings: Vec<&Diagnostic> = checked.iter().flat_map(|(_, warnings)| warnings).collect();
     match outcome {
         Ok(()) => {
@@ -905,7 +1074,7 @@ pub(super) fn check(inv: &Invocation) -> Outcome {
         // no line of source (a manifest, a missing file) is reported with no position.
         Err(e) if as_json => {
             let e = Diagnostic::new(crate::diag::Span::default(), "", e.to_string());
-            println!("{}", diagnostics_json(Some(&e), &warnings));
+            println!("{}", diagnostics_json(Some(&e.into()), &warnings));
             Err(Failure::Reported)
         }
         Err(e) => Err(Failure::failed(e)),

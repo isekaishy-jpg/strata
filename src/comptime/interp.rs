@@ -41,8 +41,11 @@ const TAG_MASK: u64 = 0xFFFF_0000_0000_0000;
 /// `SEALED`, where its text is kept once the memory it was made in is gone.
 const STR_TAG: u64 = 0xFFFD_0000_0000_0000;
 
+/// Texts in the order they were met, and the number of each.
+type Sealed = (Vec<std::sync::Arc<[u8]>>, Option<HashMap<std::sync::Arc<[u8]>, usize>>);
+
 /// The texts of the strings constants hold inside arrays and records (BUG 370), each once.
-static SEALED: std::sync::Mutex<(Vec<std::sync::Arc<[u8]>>, Option<HashMap<std::sync::Arc<[u8]>, usize>>)> = std::sync::Mutex::new((Vec::new(), None));
+static SEALED: std::sync::Mutex<Sealed> = std::sync::Mutex::new((Vec::new(), None));
 
 pub(super) fn seal(text: &[u8]) -> u64 {
     let mut held = SEALED.lock().unwrap_or_else(|e| e.into_inner());
@@ -73,10 +76,11 @@ pub fn str_words(ty: &Ty, bytes: &[u8], at: usize, types: &crate::types::TypeTab
     let word = |o: usize| bytes.get(o..o + 8).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()));
     match ty.base() {
         Ty::Slice(elem) if *elem.base() == Ty::U8 => out.extend(str_of(word(at)).map(|text| (at, text))),
-        Ty::Optional(inner) if !matches!(inner.base(), Ty::Ptr(_) | Ty::Row(_) | Ty::Fn { .. }) => {
-            if bytes.get(at + types.opt_flag_offset(ty.base())).copied().unwrap_or(0) != 0 {
-                str_words(inner, bytes, at, types, out);
-            }
+        Ty::Optional(inner)
+            if !matches!(inner.base(), Ty::Ptr(_) | Ty::Row(_) | Ty::Fn { .. })
+                && bytes.get(at + types.opt_flag_offset(ty.base())).copied().unwrap_or(0) != 0 =>
+        {
+            str_words(inner, bytes, at, types, out);
         }
         Ty::Array { elem, len } => {
             let size = types.size_of(elem);
@@ -129,6 +133,8 @@ pub struct Machine<'a> {
     used_before: usize,
     /// How many types the descriptions held when last copied in.
     described: usize,
+    /// Where what the headers of the descriptions point at is.
+    described_rest: u64,
     steps: u64,
     /// The step at which to look for a kept result, or to give up.
     stop_at: u64,
@@ -165,6 +171,7 @@ impl<'a> Machine<'a> {
             found: None,
             used_before: 0,
             described: 0,
+            described_rest: 0,
             steps: 0,
             stop_at: STEP_LIMIT,
             frames: Vec::new(),
@@ -321,10 +328,11 @@ impl<'a> Machine<'a> {
                     to.copy_from_slice(&seal(&text).to_le_bytes());
                 }
             }
-            Ty::Optional(inner) if !matches!(inner.base(), Ty::Ptr(_) | Ty::Row(_) | Ty::Fn { .. }) => {
-                if bytes.get(at + types.opt_flag_offset(ty.base())).copied().unwrap_or(0) != 0 {
-                    self.seal_strings(inner, bytes, at);
-                }
+            Ty::Optional(inner)
+                if !matches!(inner.base(), Ty::Ptr(_) | Ty::Row(_) | Ty::Fn { .. })
+                    && bytes.get(at + types.opt_flag_offset(ty.base())).copied().unwrap_or(0) != 0 =>
+            {
+                self.seal_strings(inner, bytes, at);
             }
             Ty::Array { elem, len } => {
                 let size = types.size_of(elem);
@@ -481,8 +489,9 @@ impl<'a> Machine<'a> {
     }
 
     /// The descriptions `type_info` gives, read-only. Code lowered while running may ask for a
-    /// type not yet described: the descriptions are then written again, into memory of their
-    /// own, and what was read before stays as it was, so a description read then stays good.
+    /// type not yet described: more is then added to the end of them. The headers, one for each
+    /// type, and what they point at are each a region that grows, so a description stays where it
+    /// is and a type has one address, by which types are compared (BUG 475).
     fn descriptions(&mut self, gid: GlobalId) -> Result<u64, EvalError> {
         if let Some(&a) = self.globals.get(&gid)
             && self.lowerer.type_info_count() == self.described
@@ -491,16 +500,28 @@ impl<'a> Machine<'a> {
         }
         self.lowerer.finish_type_infos();
         let g = self.lowerer.globals()[gid].clone();
-        let a = self.alloc(g.size, false)?;
-        let n = (a >> 32) as usize;
-        self.regions[n].bytes.copy_from_slice(&g.init_bytes);
-        // The words that point into the descriptions point into this copy of them.
+        let headers = self.lowerer.type_info_headers();
+        let (first, rest) = match self.globals.get(&gid) {
+            Some(&a) => (a, self.described_rest),
+            None => (self.alloc(0, false)?, self.alloc(0, false)?),
+        };
+        let place = |at: usize| if at < headers { (first, at) } else { (rest, at - headers) };
+        let mut bytes = g.init_bytes;
+        // The words that point into the descriptions point to where each part of them is.
         for &(at, target) in &g.init_self {
-            self.regions[n].bytes[at..at + 8].copy_from_slice(&(a + target as u64).to_le_bytes());
+            let (region, off) = place(target);
+            bytes[at..at + 8].copy_from_slice(&(region + off as u64).to_le_bytes());
         }
-        self.globals.insert(gid, a);
+        let tail = bytes.split_off(headers);
+        for (region, now) in [(first, bytes), (rest, tail)] {
+            let r = &mut self.regions[(region >> 32) as usize];
+            self.used += now.len() - r.bytes.len();
+            r.bytes = now;
+        }
+        self.globals.insert(gid, first);
+        self.described_rest = rest;
         self.described = self.lowerer.type_info_count();
-        Ok(a)
+        Ok(first)
     }
 
     // ------------------------------------------------------------------ running
@@ -777,6 +798,12 @@ impl<'a> Machine<'a> {
                 let text: String = msg.iter().map(|&b| b as char).collect();
                 return Err(self.stop(EvalError::Fault(text.trim_end().to_string())));
             }
+            Instr::Intrinsic { op: Intrinsic::Keep, .. } => {}
+            Instr::Intrinsic { op: Intrinsic::Same, dst, args } => {
+                if let Some(d) = dst {
+                    regs[*d] = regs[args[0]];
+                }
+            }
             Instr::Intrinsic { op, .. } => {
                 let what = match op {
                     Intrinsic::AtomicLoad { .. }
@@ -827,6 +854,7 @@ fn mem_len(size: MemSize) -> usize {
         MemSize::B2 => 2,
         MemSize::B4 | MemSize::F32 => 4,
         MemSize::B8 | MemSize::F64 => 8,
+        MemSize::Row { .. } => unreachable!("a program run when compiling is lowered without rows"),
     }
 }
 

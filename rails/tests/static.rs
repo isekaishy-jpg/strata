@@ -87,3 +87,24 @@ fn a_generic_collection_is_must_free_though_the_program_frees_none() {
     assert!(err.contains("rails static: finding: g.str:5: the program makes `v`, a Vec[i64], and never frees it or hands it on"), "{err}");
     assert!(err.contains("rails static: 1 finding, 0 hints"), "{err}");
 }
+
+#[test]
+fn a_bench_is_a_test_with_its_rounds_worked_once() {
+    let dir = std::env::temp_dir().join(format!("rails_bench_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    // `s` and `p` are read from outside the rounds, which hides nothing; `t` within them does.
+    let src = "use std.testing\n\ntype P = { x: i64, y: i64 }\n\nbench \"b\" {\n    let s = \"text\"\n    let p = P { x: 1, y: 2 }\n    let n = 3\n    let t = 4\n    loop i in testing.rounds() {\n        let t = s.len + p.x * p.y + n\n        assert(t == 9)\n    }\n    assert(t == 4)\n}\n";
+    fs::write(dir.join("b.str"), src).unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new(RAILS).args(args).arg("b.str").current_dir(&dir).env("STRATA_HOME", home()).env("STRATA_RAILS_COMPILER_BUILD", strata::BUILD).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr)
+    };
+    let said = run(&["--static", "--test"]);
+    assert!(said.contains("b.str:11: `t` hides a variable of the same name outside this block") && said.contains("0 findings, 1 hint"), "{said}");
+    for how in ["--memory", "--native"] {
+        let said = run(&[how, "--test"]);
+        assert!(said.contains("1 test: 1 clean"), "{said}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

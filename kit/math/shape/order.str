@@ -1,0 +1,230 @@
+//! Points along one line on which what is near stays near: *Hilbert's* curve and *Morton's*. For putting things in memory
+//! so that neighbours are read together, for a tree of boxes, or for a key in a store that knows only one direction.
+//!
+//!     let key = order.hilbert([x, y], 16)         // of the 2^32 squares, and order.from_hilbert back
+//!     let places = order.sorted(alloc, points[..])     // which point comes first, second and so on
+//!
+//! Morton's number is made in 1 ns by weaving the bits, but jumps; Hilbert's never does: two numbers that follow each other
+//! are squares beside each other.
+
+use std.bits
+use std.math
+use std.mem
+use std.vec
+
+// Every bit of `x` with room for one other after it, and back.
+fn spread2(x: u64) -> u64 {
+    var v = x & 0xFFFF_FFFF
+    v = (v | v << 16) & 0x0000_FFFF_0000_FFFF
+    v = (v | v << 8) & 0x00FF_00FF_00FF_00FF
+    v = (v | v << 4) & 0x0F0F_0F0F_0F0F_0F0F
+    v = (v | v << 2) & 0x3333_3333_3333_3333
+    return (v | v << 1) & 0x5555_5555_5555_5555
+}
+fn gather2(x: u64) -> u32 {
+    var v = x & 0x5555_5555_5555_5555
+    v = (v | v >> 1) & 0x3333_3333_3333_3333
+    v = (v | v >> 2) & 0x0F0F_0F0F_0F0F_0F0F
+    v = (v | v >> 4) & 0x00FF_00FF_00FF_00FF
+    v = (v | v >> 8) & 0x0000_FFFF_0000_FFFF
+    return ((v | v >> 16) & 0xFFFF_FFFF) as u32
+}
+// The same with room for two.
+fn spread3(x: u64) -> u64 {
+    var v = x & 0x1F_FFFF
+    v = (v | v << 32) & 0x001F_0000_0000_FFFF
+    v = (v | v << 16) & 0x001F_0000_FF00_00FF
+    v = (v | v << 8) & 0x100F_00F0_0F00_F00F
+    v = (v | v << 4) & 0x10C3_0C30_C30C_30C3
+    return (v | v << 2) & 0x1249_2492_4924_9249
+}
+fn gather3(x: u64) -> u32 {
+    var v = x & 0x1249_2492_4924_9249
+    v = (v | v >> 2) & 0x10C3_0C30_C30C_30C3
+    v = (v | v >> 4) & 0x100F_00F0_0F00_F00F
+    v = (v | v >> 8) & 0x001F_0000_FF00_00FF
+    v = (v | v >> 16) & 0x001F_0000_0000_FFFF
+    return ((v | v >> 32) & 0x1F_FFFF) as u32
+}
+
+/// Morton's number: the bits of 2 numbers of 32, or of 3 of 21, by turns, those of the last highest.
+up fn morton[N: i64](p: [N]u32) -> u64 {
+    if N == 2 { return spread2(p[0] as u64) | spread2(p[N - 1] as u64) << 1 }
+    assert(N == 3 && (p[0] | p[1] | p[N - 1]) < 0x20_0000)
+    return spread3(p[0] as u64) | spread3(p[1] as u64) << 1 | spread3(p[N - 1] as u64) << 2
+}
+up fn from_morton[N: i64](key: u64) -> [N]u32 {
+    var out = [0 as u32; N]
+    loop i in 0..N { out[i] = if N == 2 { gather2(key >> i) } else { gather3(key >> i) } }
+    return out
+}
+
+/// Where a square, or a cube, is along Hilbert's curve, for coordinates of `bits` bits: at most 32 for 2 directions and 21
+/// for 3. (Skilling's way.)
+up fn hilbert[N: i64](p: [N]u32, bits: i64) -> u64 {
+    assert(bits > 0 && bits <= (if N == 2 { 32 } else { 21 }))
+    // Each by its name, since a row of them would go through memory at every step.
+    var (x, y, z) = (p[0], p[1], if N == 3 { p[N - 1] } else { 0 })
+    var q = bits - 1
+    // From the coarsest turn to the finest: those of the squares it is in undone.
+    loop q > 0 {
+        let low = ((1 as u64 << q) - 1) as u32
+        // Where the bit is set the first is turned round, else the two change places: without a branch, since which is as
+        // good as chance.
+        x ^= low & (0 -% (x >> q as u32 & 1))
+        let by_y = low & (0 -% (y >> q as u32 & 1))
+        let s = (x ^ y) & (low ^ by_y)
+        x ^= s ^ by_y
+        y ^= s
+        if N == 3 {
+            let by_z = low & (0 -% (z >> q as u32 & 1))
+            let t = (x ^ z) & (low ^ by_z)
+            x ^= t ^ by_z
+            z ^= t
+        }
+        q -= 1
+    }
+    y ^= x
+    z ^= y
+    let end = if N == 3 { z } else { y }
+    var t: u32 = 0
+    q = bits - 1
+    loop q > 0 {
+        t ^= ((1 as u64 << q) - 1) as u32 & (0 -% (end >> q as u32 & 1))
+        q -= 1
+    }
+    // The first direction has the highest bit of each.
+    var turned = p
+    turned[N - 1] = x ^ t
+    turned[N - 2] = y ^ t
+    if N == 3 { turned[0] = z ^ t }
+    return morton(turned)
+}
+up fn from_hilbert[N: i64](key: u64, bits: i64) -> [N]u32 {
+    assert(bits > 0 && bits <= (if N == 2 { 32 } else { 21 }))
+    let turned = from_morton[N](key)
+    var x = turned
+    loop i in 0..N { x[i] = turned[N - 1 - i] }
+    let t = x[N - 1] >> 1
+    var i = N - 1
+    loop i > 0 {
+        x[i] ^= x[i - 1]
+        i -= 1
+    }
+    x[0] ^= t
+    loop q in 1..bits {
+        let low = ((1 as u64 << q) - 1) as u32
+        var k = N - 1
+        loop k >= 0 {
+            let set = low & (0 -% (x[k] >> q as u32 & 1))
+            let s = (x[0] ^ x[k]) & (low ^ set)
+            x[0] ^= s ^ set
+            x[k] ^= s
+            k -= 1
+        }
+    }
+    return x
+}
+
+/// The places of `points` in the order of Hilbert's curve over the box they lie in, for points of 2 or 3 directions. In
+/// time by their number.
+up fn sorted[T, N: i64](alloc: mem.Allocator, points: [][N]T) -> vec.Vec[u32] {
+    let n = points.len
+    var out = vec.Vec.with_capacity[u32](alloc, n)
+    if n == 0 { return out }
+    var (lo, hi) = (points[0], points[0])
+    loop p in points {
+        lo = math.min(lo, p)
+        hi = math.max(hi, p)
+    }
+    var most = 0.0
+    loop i in 0..N { most = math.max(most, hi[i] as f64 - lo[i] as f64) }
+    // Fine enough that few points share a square, and coarse enough for a key of 32 bits.
+    let bits = if N == 2 { 16 } else { 10 }
+    let by = if most > 0.0 { ((1 << bits) - 1) as f64 / most } else { 0.0 }
+    let rows = mem.alloc_array[u64](alloc, 2 * n)
+    defer mem.free_array[u64](alloc, rows, 2 * n)
+    var count: [3][2048]u32 = [[0; 2048]; 3]
+    loop i in 0..n {
+        var at = [0 as u32; N]
+        loop k in 0..N { at[k] = ((points[i][k] as f64 - lo[k] as f64) * by) as u32 }
+        let key = hilbert(at, bits)
+        rows[i] = key << 32 | i as u64
+        count[0][(key & 2047) as i64] += 1
+        count[1][(key >> 11 & 2047) as i64] += 1
+        count[2][(key >> 22) as i64] += 1
+    }
+    // Eleven bits at a time, the lowest first, each time keeping the order there is.
+    var (from, to) = (rows, ^rows[n])
+    loop turn in 0..3 {
+        var sum: u32 = 0
+        loop k in 0..2048 {
+            let c = count[turn][k]
+            count[turn][k] = sum
+            sum += c
+        }
+        let shift = (32 + 11 * turn) as u64
+        loop i in 0..n {
+            let row = from[i]
+            let k = (row >> shift & 2047) as i64
+            to[count[turn][k] as i64] = row
+            count[turn][k] += 1
+        }
+        let next = to
+        to = from
+        from = next
+    }
+    loop i in 0..n { out.push((from[i] & 0xFFFF_FFFF) as u32) }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+test use std.testing
+
+test "there and back, and one step at a time" {
+    var r = rand.Rng.new(400)
+    loop _ in 0..2000 {
+        let p = [r.next_u64() as u32, r.next_u64() as u32]
+        let q = [p.x >> 11, p.y >> 11, r.next_u64() as u32 >> 11]
+        assert(from_morton[2](morton(p)) == p && from_morton[3](morton(q)) == q)
+        assert(from_hilbert[2](hilbert(p, 32), 32) == p && from_hilbert[3](hilbert(q, 21), 21) == q)
+    }
+    assert(morton([3 as u32, 0]) == 5 && morton([0 as u32, 0, 1]) == 4)
+    var (last, last3) = (from_hilbert[2](0, 5), from_hilbert[3](0, 4))
+    loop key in 1..1024 {
+        let at = from_hilbert[2](key as u64, 5)
+        assert(math.abs(at.x as i64 - last.x as i64) + math.abs(at.y as i64 - last.y as i64) == 1)
+        last = at
+    }
+    loop key in 1..4096 {
+        let at = from_hilbert[3](key as u64, 4)
+        assert(math.abs(at.x as i64 - last3.x as i64) + math.abs(at.y as i64 - last3.y as i64) + math.abs(at.z as i64 - last3.z as i64) == 1)
+        last3 = at
+    }
+}
+
+test "points in order lie near each other" {
+    var r = rand.Rng.new(401)
+    var p: [1000][2]f64 = [[0.0; 2]; 1000]
+    loop i in 0..1000 { p[i] = [r.next_f64() * 7.0 - 3.0, r.next_f64() * 5.0] }
+    var places = sorted(&testing.alloc, p[..])
+    defer places.free()
+    var seen = [false; 1000]
+    var far = 0.0
+    loop i in 0..1000 {
+        let k = places.ptr[i] as i64
+        assert(!seen[k])
+        seen[k] = true
+        if i > 0 { far += math.distance(p[k], p[places.ptr[i - 1] as i64]) }
+    }
+    // By chance it would be about 3.2 each; the shortest way through them all is some 0.13.
+    assert(far / 1000.0 < 0.25)
+    let same = [[1.0, 1.0]; 5]
+    var again = sorted(&testing.alloc, same[..])
+    defer again.free()
+    assert(again.len == 5 && again.ptr[4] == 4)
+}

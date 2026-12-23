@@ -2,7 +2,7 @@
 cover the Rust suites and every Strata `test` block:
 
     python tools/check/check.py fuzz <strata.exe>
-        the nine differential fuzzers (integer arithmetic, statements, `match` lowering, floating
+        the ten differential fuzzers (integer arithmetic, statements, `match` lowering, floating
         point, loops over memory, many values at once, small arrays, values of any type compared and
         hashed), each checked against Python, in parallel, when the program runs and, through `$`,
         when it is compiled
@@ -19,12 +19,12 @@ import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-FUZZERS = ['fuzz_int', 'fuzz_stmt', 'fuzz_match', 'fuzz_float', 'fuzz_loop', 'fuzz_many', 'fuzz_arrays', 'fuzz_same', 'fuzz_pattern']
+FUZZERS = ['fuzz_int', 'fuzz_stmt', 'fuzz_match', 'fuzz_float', 'fuzz_loop', 'fuzz_many', 'fuzz_arrays', 'fuzz_rows', 'fuzz_same', 'fuzz_pattern']
 
 
 def fuzz(strata, out):
-    procs = [(name, subprocess.Popen([sys.executable, '-I', os.path.join(HERE, name + '.py'), strata, '--out', out],
-                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)) for name in FUZZERS]
+    procs = [(name, subprocess.Popen([sys.executable, '-I', '-X', 'utf8', os.path.join(HERE, name + '.py'), strata, '--out', out],
+                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding='utf-8', errors='replace')) for name in FUZZERS]
     failed = False
     for name, p in procs:
         out_text, _ = p.communicate()

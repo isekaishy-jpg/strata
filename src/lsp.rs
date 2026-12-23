@@ -275,7 +275,7 @@ fn serve_messages<R: BufRead, W: Write>(reader: &mut R, shared: &Shared<'_, W>, 
                 let character = json_get_usize(&body, "character").unwrap_or(0);
                 let sig = docs
                     .get(&uri)
-                    .and_then(|src| build_signature_help(&uri, src, line, character, &docs))
+                    .and_then(|src| build_signature_help(&uri, src, line, character, &docs, shared.facts_of(&uri).as_deref()))
                     .unwrap_or_else(|| "null".to_string());
                 let resp = format!(
                     "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}",
@@ -397,7 +397,7 @@ fn current_hints<W: Write>(shared: &Shared<'_, W>, docs: &HashMap<String, String
 /// one before, then check the documents as the last left them; until the input ends.
 fn check_documents<W: Write>(queue: mpsc::Receiver<Job>, shared: &Shared<'_, W>, lints: bool) {
     // For each document, the file its last check showed an error in when that file is not open.
-    let mut elsewhere: HashMap<String, String> = HashMap::default();
+    let mut elsewhere: HashMap<String, Vec<String>> = HashMap::default();
     // For each document whose last check found no error, the files of its program as they
     // then stood: with none of them changed, it is not checked again (BUG 353).
     let mut seen: HashMap<String, crate::module::Inputs> = HashMap::default();
@@ -447,7 +447,7 @@ fn check_job<W: Write>(
     job: &Job,
     shared: &Shared<'_, W>,
     lints: bool,
-    elsewhere: &mut HashMap<String, String>,
+    elsewhere: &mut HashMap<String, Vec<String>>,
     seen: &mut HashMap<String, crate::module::Inputs>,
 ) {
     let path_of = |uri: &str| buffer_path(uri).map(|p| identity_or_self(&p));
@@ -465,12 +465,13 @@ fn check_job<W: Write>(
     if let Some(first) = job.first.as_ref().filter(|u| job.docs.contains_key(*u)) {
         order.insert(0, first);
     }
-    // A closed document's error shown in another file goes with it.
+    // A closed document's errors shown in other files go with it.
     let closed: Vec<String> = elsewhere.keys().filter(|u| !job.docs.contains_key(*u)).cloned().collect();
     for uri in closed {
-        let file = elsewhere.remove(&uri).unwrap_or_default();
-        if !elsewhere.values().any(|v| *v == file) && shared.current(job.edit) {
-            let _ = shared.send(&publish(&file, &[]));
+        for file in elsewhere.remove(&uri).unwrap_or_default() {
+            if !elsewhere.values().any(|v| v.contains(&file)) && shared.current(job.edit) {
+                let _ = shared.send(&publish(&file, &[]));
+            }
         }
     }
     for uri in order {
@@ -507,7 +508,7 @@ fn check_job<W: Write>(
         let here = identity_or_self(&path);
         let mut entries = Vec::new();
         let mut hints = Vec::new();
-        let mut other = None;
+        let mut others: std::collections::BTreeMap<std::path::PathBuf, Vec<String>> = Default::default();
         seen.remove(uri);
         // What this check read, kept only once its result has been shown: a check an edit
         // overtakes shows nothing, and the document must be checked again, not passed over.
@@ -532,14 +533,16 @@ fn check_job<W: Write>(
                     hints = found.hints;
                 }
             }
-            Err(error) => {
-                let file = identity_or_self(std::path::Path::new(&error.file_name));
-                if file == here || error.file_name.is_empty() {
-                    entries.push(diagnostic_entry(src, &error, 1));
-                } else if !open.contains_key(&file) {
-                    // An open document shows its own errors; another file's is shown in it.
-                    let text = std::fs::read_to_string(&file).unwrap_or_default();
-                    other = Some((path_uri(&file), diagnostic_entry(&text, &error, 1)));
+            Err(errors) => {
+                for error in errors.iter() {
+                    let file = identity_or_self(std::path::Path::new(&error.file_name));
+                    if file == here || error.file_name.is_empty() {
+                        entries.push(diagnostic_entry(src, error, 1));
+                    } else if !open.contains_key(&file) {
+                        // An open document shows its own errors; another file's are shown in it.
+                        let text = std::fs::read_to_string(&file).unwrap_or_default();
+                        others.entry(file).or_default().push(diagnostic_entry(&text, error, 1));
+                    }
                 }
             }
         }
@@ -548,17 +551,13 @@ fn check_job<W: Write>(
             return;
         }
         let mut messages = vec![publish(uri, &entries)];
-        let before = match other {
-            Some((file, entry)) => {
-                messages.push(publish(&file, &[entry]));
-                elsewhere.insert(uri.clone(), file)
-            }
-            None => elsewhere.remove(uri),
-        };
-        if let Some(old) = before
-            && !elsewhere.values().any(|v| *v == old)
-        {
-            messages.push(publish(&old, &[]));
+        let before = elsewhere.remove(uri).unwrap_or_default();
+        if !others.is_empty() {
+            messages.extend(others.iter().map(|(file, entries)| publish(&path_uri(file), entries)));
+            elsewhere.insert(uri.clone(), others.keys().map(|file| path_uri(file)).collect());
+        }
+        for old in before.iter().filter(|old| !elsewhere.values().any(|v| v.contains(old))) {
+            messages.push(publish(old, &[]));
         }
         if lints {
             shared.hints.lock().unwrap_or_else(|e| e.into_inner()).insert(uri.clone(), (job.edit, hints));
@@ -669,7 +668,9 @@ fn name_start(src: &str, span: crate::diag::Span, name: &str) -> (usize, usize) 
         let before_ok = at == 0 || !is_ident(decl.as_bytes()[at - 1]);
         let after = at + name.len();
         let after_ok = after >= decl.len() || !is_ident(decl.as_bytes()[after]);
-        if before_ok && after_ok && !name.is_empty() {
+        // In `extern "gfx.dll" fn gfx()` the name is not the DLL's.
+        let in_text = decl[..at].bytes().filter(|&b| b == b'"').count() % 2 == 1;
+        if before_ok && after_ok && !in_text && !name.is_empty() {
             return byte_position(src, span.start() + at);
         }
         from = at + name.len().max(1);
@@ -785,7 +786,7 @@ fn build_document_symbols(uri: &str, src: &str) -> String {
             ItemKind::ExternFn { name, .. } => (12, name.clone()),
             ItemKind::ExternVar { name, .. } => (13, name.clone()),
             ItemKind::Global { mutable, name, .. } => (if *mutable { 13 } else { 14 }, name.clone()),
-            ItemKind::TestDef { name, .. } => (12, format!("test \"{}\"", literal_text(name))),
+            ItemKind::TestDef { name, bench, .. } => (12, format!("{} \"{}\"", if *bench { "bench" } else { "test" }, literal_text(name))),
             ItemKind::Use { path, .. } => (2, path.join(".")),
             ItemKind::TypeDef { name, body, .. } => {
                 let k = match body {
@@ -1176,6 +1177,17 @@ fn kind_of<'f>(facts: &'f crate::lint::Facts, src: &str, start: usize, end: usiz
     found.map(|e| &facts.kinds[e.2])
 }
 
+/// Where the chain of names that comes before `end` begins: `a.b.` in `a.b.name`. A range's
+/// `..` is no part of one: `p.` in `i..p.len`.
+fn chain_start(bytes: &[u8], end: usize) -> usize {
+    let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut chain = end;
+    while chain > 0 && (is_id(bytes[chain - 1]) || (bytes[chain - 1] == b'.' && !(chain > 1 && bytes[chain - 2] == b'.'))) {
+        chain -= 1;
+    }
+    chain
+}
+
 /// The name at the cursor and the chain of names it ends (`a.b.name`), as byte offsets of
 /// `src`: where the chain starts, where the name starts and where it ends.
 fn chain_at(src: &str, line: usize, character: usize) -> Option<(usize, usize, usize)> {
@@ -1196,10 +1208,7 @@ fn chain_at(src: &str, line: usize, character: usize) -> Option<(usize, usize, u
     while end < bytes.len() && is_id(bytes[end]) {
         end += 1;
     }
-    let mut chain = start;
-    while chain > 0 && (is_id(bytes[chain - 1]) || bytes[chain - 1] == b'.') {
-        chain -= 1;
-    }
+    let mut chain = chain_start(bytes, start);
     // `f().x` and `.5`: a chain starts with a name.
     while chain < start && (bytes[chain] == b'.' || bytes[chain].is_ascii_digit()) {
         chain += 1;
@@ -1221,12 +1230,11 @@ struct Answer {
 /// receiver's type, or its receiver's module; any other name by its declaration in this
 /// document, an open one, or a file of the program.
 fn answer_at(uri: &str, src: &str, line: usize, character: usize, docs: &HashMap<String, String>, facts: Option<&crate::lint::Facts>) -> Option<Answer> {
-    use crate::lexer::TokenKind as K;
     use crate::names::Name;
     let (chain, start, end) = chain_at(src, line, character)?;
     let name = &src[start..end];
     let tokens = Lexer::new(src, 0, uri).tokenize().ok()?;
-    let index = tokens.iter().position(|t| t.span.start() == start && matches!(t.kind, K::Ident(_)))?;
+    let index = tokens.iter().position(|t| crate::names::word(t).is_some_and(|(_, from)| t.span.start() + from == start))?;
     let names = crate::names::resolve(&tokens);
     let typed = |from: usize, to: usize| facts.and_then(|f| kind_of(f, src, from, to));
     let files: &[std::path::PathBuf] = facts.map(|f| f.files.as_slice()).unwrap_or(&[]);
@@ -1464,10 +1472,7 @@ fn member_completions(
     if bytes.get(dot) != Some(&b'.') {
         return None;
     }
-    let mut chain = dot;
-    while chain > 0 && (is_id(bytes[chain - 1]) || bytes[chain - 1] == b'.') {
-        chain -= 1;
-    }
+    let chain = chain_start(bytes, dot);
     let receiver = src.get(chain..dot).filter(|r| !r.is_empty() && !r.starts_with('.') && !r.as_bytes()[0].is_ascii_digit())?;
     let mut seen = crate::quick::HashSet::default();
     let mut items = Vec::new();
@@ -1565,7 +1570,7 @@ fn build_completions(
         const KEYWORDS: &[&str] = &[
             "fn", "type", "let", "var", "up", "use", "extern", "if", "else", "loop",
             "match", "return", "defer", "errdefer", "threadlocal", "break", "continue", "try", "catch", "as",
-            "interface", "packed", "union", "test", "true", "false", "null", "snode", "ok", "err",
+            "interface", "packed", "union", "test", "bench", "true", "false", "null", "snode", "ok", "err",
         ];
         for kw in KEYWORDS {
             if kw.starts_with(&prefix) && seen.insert((*kw).to_string()) {
@@ -1590,19 +1595,46 @@ struct Found {
     /// Whether the name is declared in the cursor's own document, as an item of its module.
     declared_here: bool,
     places: Vec<(String, Vec<Place>)>,
+    /// Where a pattern binds a name by naming a field alone (`P { x, &y }`): what of the text a
+    /// new name takes the place of, and what goes before it (`x: `, `y: &`).
+    short: Vec<(Place, Place, String)>,
 }
 
 fn place_of(src: &str, tok: &crate::lexer::Token, len: usize) -> Place {
     let (line0, col0) = span_start(src, tok.span);
+    let col0 = col0 + crate::names::word(tok).map_or(0, |(_, from)| from);
     (line0, col0, col0 + len)
 }
 
+/// Where each folder's files take library code from, asked once for one answer.
+#[derive(Default)]
+struct Kits(std::cell::RefCell<HashMap<std::path::PathBuf, Option<crate::locate::Libraries>>>);
+
+impl Kits {
+    /// The file a build reads for `use parts` in the file at `importer`, where it names library code.
+    fn file_of(&self, importer: Option<&std::path::Path>, parts: &[&str]) -> Option<std::path::PathBuf> {
+        if parts.len() < 2 || !matches!(parts[0], "std" | "kit") {
+            return None;
+        }
+        let folder = importer.and_then(|path| path.parent()).unwrap_or(std::path::Path::new(""));
+        let mut known = self.0.borrow_mut();
+        let libraries = known.entry(folder.to_path_buf()).or_insert_with(|| {
+            let own = importer.and_then(|path| crate::project::libraries_for(path).ok().flatten());
+            own.or_else(crate::locate::Libraries::find)
+        });
+        libraries.as_ref()?.file_of(parts)
+    }
+}
+
 /// Whether `use a.b.c`, written in the file at `importer`, names the module in the file at
-/// `target`: the file beside the importer first, as a build looks, and otherwise (a library's
-/// module, or a document with no file) by the end of the target's path.
-fn use_names(importer: Option<&std::path::Path>, parts: &[&str], target: &std::path::Path) -> bool {
+/// `target`: a library's module or the file beside the importer first, as a build looks, and
+/// otherwise (a document with no file, say) by the end of the target's path.
+fn use_names(importer: Option<&std::path::Path>, parts: &[&str], target: &std::path::Path, kits: &Kits) -> bool {
     if parts.is_empty() {
         return false;
+    }
+    if let Some(file) = kits.file_of(importer, parts).filter(|file| file.is_file()) {
+        return identity_or_self(&file) == target;
     }
     if let Some(dir) = importer.and_then(|p| p.parent()) {
         let mut beside = dir.to_path_buf();
@@ -1652,28 +1684,22 @@ fn use_of_alias(tokens: &[crate::lexer::Token], alias: &str) -> Option<Vec<Strin
 /// it stands, or the file a build would read.
 fn module_document(importer: Option<&std::path::Path>, parts: &[String], docs: &HashMap<String, String>) -> Option<(String, String)> {
     let parts: Vec<&str> = parts.iter().map(|p| p.as_str()).collect();
+    let kits = Kits::default();
     let mut uris: Vec<&String> = docs.keys().collect();
     uris.sort();
     for doc_uri in uris {
         if let Some(path) = buffer_path(doc_uri)
-            && use_names(importer, &parts, &identity_or_self(&path))
+            && use_names(importer, &parts, &identity_or_self(&path), &kits)
         {
             return Some((doc_uri.clone(), docs[doc_uri].clone()));
         }
     }
-    let mut tried: Vec<std::path::PathBuf> = Vec::new();
-    if let Some(dir) = importer.and_then(|p| p.parent()) {
-        tried.push(parts.iter().fold(dir.to_path_buf(), |at, part| at.join(part)));
-    }
-    if let Some(libraries) = crate::locate::Libraries::find() {
-        match parts.split_first() {
-            Some((&"std", rest)) if !rest.is_empty() => tried.push(rest.iter().fold(libraries.std.clone(), |at, part| at.join(part))),
-            Some((&"kit", rest)) if rest.len() >= 2 => tried.push(rest.iter().fold(libraries.kit.clone(), |at, part| at.join(part))),
-            _ => {}
-        }
-    }
-    tried.into_iter().find_map(|mut path| {
+    let beside = importer.and_then(|p| p.parent()).map(|dir| {
+        let mut path = parts.iter().fold(dir.to_path_buf(), |at, part| at.join(part));
         path.set_extension("str");
+        path
+    });
+    kits.file_of(importer, &parts).into_iter().chain(beside).find_map(|path| {
         let text = std::fs::read_to_string(&path).ok()?;
         Some((path_uri(&identity_or_self(&path)), text))
     })
@@ -1682,18 +1708,21 @@ fn module_document(importer: Option<&std::path::Path>, parts: &[String], docs: &
 /// The names a module's tokens give to the module at `target`: for each `use` of it, the name
 /// it goes by there (its last part, or what follows `as`). And for each `use` of the item
 /// `name` of it by itself (`use dir.module.name`), the token of that last part and whether the
-/// item keeps its own name there.
-fn uses_of(tokens: &[crate::lexer::Token], importer: Option<&std::path::Path>, target: &std::path::Path, name: &str) -> (Vec<String>, Vec<(usize, bool)>) {
+/// item keeps its own name there. Then whether an `up use` hands the item on under its name, so
+/// that this module's users reach it here.
+fn uses_of(tokens: &[crate::lexer::Token], importer: Option<&std::path::Path>, target: &std::path::Path, name: &str, kits: &Kits) -> (Vec<String>, Vec<(usize, bool)>, bool) {
     use crate::lexer::TokenKind as K;
-    let names_target = |parts: &[&str]| use_names(importer, parts, target);
+    let names_target = |parts: &[&str]| use_names(importer, parts, target, kits);
     let mut aliases = Vec::new();
     let mut items = Vec::new();
+    let mut lifted = false;
     let mut i = 0;
     while i < tokens.len() {
         if !matches!(tokens[i].kind, K::Use) {
             i += 1;
             continue;
         }
+        let up = i > 0 && matches!(tokens[i - 1].kind, K::Up);
         let mut parts: Vec<(&str, usize)> = Vec::new();
         let mut k = i + 1;
         while let Some(K::Ident(part)) = tokens.get(k).map(|t| &t.kind) {
@@ -1711,12 +1740,14 @@ fn uses_of(tokens: &[crate::lexer::Token], importer: Option<&std::path::Path>, t
         let path: Vec<&str> = parts.iter().map(|(part, _)| *part).collect();
         if names_target(&path) {
             aliases.push(alias.or(path.last().copied()).unwrap_or_default().to_string());
+            lifted |= up;
         } else if path.len() >= 2 && path[path.len() - 1] == name && names_target(&path[..path.len() - 1]) {
             items.push((parts[parts.len() - 1].1, alias.is_none()));
+            lifted |= up && alias.is_none();
         }
         i = k;
     }
-    (aliases, items)
+    (aliases, items, lifted)
 }
 
 /// The `.str` files of the project that holds `path`: those under the outermost folder with a
@@ -1790,12 +1821,12 @@ fn find_name(uri: &str, src: &str, line: usize, character: usize, docs: &HashMap
     use crate::lexer::TokenKind as K;
     use crate::names::Name;
     let tokens = Lexer::new(src, 0, uri).tokenize().ok()?;
-    let names = crate::names::resolve(&tokens);
+    let (names, short) = crate::names::resolve_with_short(&tokens);
     let at = offset_at_position(src, line, character);
-    let cursor = (0..tokens.len()).find(|&i| matches!(tokens[i].kind, K::Ident(_)) && tokens[i].span.start() <= at && at <= tokens[i].span.end())?;
-    let K::Ident(name) = &tokens[cursor].kind else { return None };
+    let cursor = (0..tokens.len()).find(|&i| crate::names::word(&tokens[i]).is_some() && tokens[i].span.start() <= at && at <= tokens[i].span.end())?;
+    let name = &crate::names::word(&tokens[cursor])?.0.to_string();
     let what = names[cursor]?;
-    let spelled = |toks: &[crate::lexer::Token], i: usize| matches!(&toks[i].kind, K::Ident(n) if n == name);
+    let spelled = |toks: &[crate::lexer::Token], i: usize| crate::names::word(&toks[i]).is_some_and(|(n, _)| n == name);
     // `module.item`, the module one this file imports: the item is found from where it is
     // declared, as if the cursor were there.
     if what == Name::Member
@@ -1826,11 +1857,17 @@ fn find_name(uri: &str, src: &str, line: usize, character: usize, docs: &HashMap
         }
         return find_name(&module_uri, &module_src, decl_line, decl_col, &with_this, disk);
     }
-    let mut found = Found { name: name.clone(), what, declared_here: false, places: Vec::new() };
+    let mut found = Found { name: name.clone(), what, declared_here: false, places: Vec::new(), short: Vec::new() };
     match what {
         Name::Local(_) => {
             let here = (0..tokens.len()).filter(|&i| names[i] == Some(what)).map(|i| place_of(src, &tokens[i], name.len())).collect();
             found.places.push((uri.to_string(), here));
+            for &i in short.iter().filter(|&&i| names[i] == Some(what)) {
+                let place = place_of(src, &tokens[i], name.len());
+                let view = i > 0 && matches!(tokens[i - 1].kind, K::Amp);
+                let from = if view { place_of(src, &tokens[i - 1], 1) } else { place };
+                found.short.push((place, (from.0, from.1, place.2), format!("{name}: {}", if view { "&" } else { "" })));
+            }
         }
         Name::Member => {
             let mut uris: Vec<&String> = docs.keys().collect();
@@ -1871,23 +1908,32 @@ fn find_name(uri: &str, src: &str, line: usize, character: usize, docs: &HashMap
                         if open.contains(&path) {
                             continue;
                         }
-                        // A file that does not hold the name is not read further.
+                        // A file that neither holds the name nor hands a module's on is not read further.
                         let Ok(text) = std::fs::read_to_string(&path) else { continue };
-                        if text.contains(name.as_str()) {
+                        if text.contains(name.as_str()) || text.contains("up use") {
                             others.push((path_uri(&path), Some(path), text));
                         }
                     }
                 }
-                for (doc_uri, path, doc_src) in others {
-                    let Ok(toks) = Lexer::new(&doc_src, 0, &doc_uri).tokenize() else { continue };
-                    let (aliases, items) = uses_of(&toks, path.as_deref(), &target, name);
-                    if aliases.is_empty() && items.is_empty() {
-                        continue;
-                    }
-                    let doc_names = crate::names::resolve(&toks);
-                    let bare = items.iter().any(|(_, keeps)| *keeps);
-                    let here: Vec<Place> = (0..toks.len())
-                        .filter(|&i| {
+                // The module, and those that hand its item on with `up use`, whose users name it there.
+                let kits = Kits::default();
+                let mut reached = vec![target];
+                let mut written: Vec<std::collections::BTreeSet<Place>> = vec![Default::default(); others.len()];
+                let mut next = 0;
+                while let Some(target) = reached.get(next).cloned() {
+                    next += 1;
+                    for ((doc_uri, path, doc_src), written) in others.iter().zip(&mut written) {
+                        let Ok(toks) = Lexer::new(doc_src, 0, doc_uri).tokenize() else { continue };
+                        let (aliases, items, lifted) = uses_of(&toks, path.as_deref(), &target, name, &kits);
+                        if aliases.is_empty() && items.is_empty() {
+                            continue;
+                        }
+                        if let Some(path) = path.as_ref().filter(|path| lifted && !reached.contains(path)) {
+                            reached.push(path.clone());
+                        }
+                        let doc_names = crate::names::resolve(&toks);
+                        let bare = items.iter().any(|(_, keeps)| *keeps);
+                        let here = (0..toks.len()).filter(|&i| {
                             spelled(&toks, i)
                                 && (items.iter().any(|(token, _)| *token == i)
                                     || (bare && doc_names[i] == Some(Name::Global))
@@ -1897,11 +1943,13 @@ fn find_name(uri: &str, src: &str, line: usize, character: usize, docs: &HashMap
                                         && doc_names[i - 2] == Some(Name::Global)
                                         && matches!(&toks[i - 2].kind, K::Ident(alias) if aliases.contains(alias))
                                         && !(i >= 3 && matches!(toks[i - 3].kind, K::Dot))))
-                        })
-                        .map(|i| place_of(&doc_src, &toks[i], name.len()))
-                        .collect();
-                    if !here.is_empty() {
-                        found.places.push((doc_uri, here));
+                        });
+                        written.extend(here.map(|i| place_of(doc_src, &toks[i], name.len())));
+                    }
+                }
+                for ((doc_uri, ..), written) in others.into_iter().zip(written) {
+                    if !written.is_empty() {
+                        found.places.push((doc_uri, written.into_iter().collect()));
                     }
                 }
             }
@@ -1936,6 +1984,47 @@ fn build_references(
     format!("[{}]", locs.join(","))
 }
 
+/// Why `places` of `src`, where `found` is written, cannot take `new_name`: one of them would then be
+/// another name, or another name would be this one. The names are read again as they would be written.
+fn rename_clash(uri: &str, src: &str, places: &[Place], found: &Found, new_name: &str) -> Option<String> {
+    use crate::lexer::TokenKind as K;
+    use crate::names::Name;
+    let tokens = Lexer::new(src, 0, uri).tokenize().ok()?;
+    let names = crate::names::resolve(&tokens);
+    let renamed: Vec<bool> = tokens.iter().map(|t| crate::names::word(t).is_some_and(|(n, _)| n == found.name) && places.contains(&place_of(src, t, found.name.len()))).collect();
+    // The text as it would be, and where in it each token of this one is.
+    let mut after: Vec<crate::lexer::Token> = Vec::with_capacity(tokens.len());
+    let mut at: Vec<usize> = Vec::with_capacity(tokens.len());
+    for (i, token) in tokens.iter().enumerate() {
+        let mut token = token.clone();
+        if renamed[i] {
+            let place = place_of(src, &tokens[i], found.name.len());
+            if found.short.iter().any(|(short, ..)| *short == place) {
+                // `P { x }` becomes `P { x: new }`, and `&x` becomes `x: &new`.
+                let view = after.pop_if(|before| matches!(before.kind, K::Amp));
+                let span = token.span;
+                after.extend([K::Ident(found.name.clone()), K::Colon].map(|kind| crate::lexer::Token { kind, span }));
+                if let Some(view) = view {
+                    at[i - 1] = after.len();
+                    after.push(view);
+                }
+            }
+            token.kind = if matches!(token.kind, K::Quoted(_)) { K::Quoted(new_name.to_string()) } else { K::Ident(new_name.to_string()) };
+        }
+        at.push(after.len());
+        after.push(token);
+    }
+    let then = crate::names::resolve(&after);
+    let bare = (0..tokens.len()).any(|i| renamed[i] && names[i] == Some(Name::Global));
+    let clash = (0..tokens.len()).find(|&i| {
+        let was = names[i].map(|name| if let Name::Local(by) = name { Name::Local(at[by]) } else { name });
+        let taken = bare && !renamed[i] && was == Some(Name::Global) && crate::names::word(&tokens[i]).is_some_and(|(n, _)| n == new_name);
+        taken || then[at[i]] != was
+    })?;
+    let file = uri.rsplit('/').next().unwrap_or(uri);
+    Some(format!("with '{}' renamed to '{new_name}', the code at {file}:{} would mean something else", found.name, tokens[clash].span.line()))
+}
+
 /// The edit that renames the name at the cursor, or why it cannot be renamed here. A rename
 /// that could change another name, or miss a use, is refused and says so (BUG 351).
 fn build_rename(
@@ -1957,6 +2046,11 @@ fn build_rename(
     let Some(found) = find_name(uri, src, line, character, docs, true) else {
         return Err("there is no name here to rename".to_string());
     };
+    let text_of = |doc_uri: &str| match docs.get(doc_uri) {
+        Some(text) => text.clone(),
+        None if doc_uri == uri => src.to_string(),
+        None => buffer_path(doc_uri).and_then(|path| std::fs::read_to_string(path).ok()).unwrap_or_default(),
+    };
     match found.what {
         Name::Local(_) => {}
         Name::Member => {
@@ -1968,19 +2062,45 @@ fn build_rename(
         Name::Global if !found.declared_here => {
             return Err(format!("'{}' is not declared in this file: rename it in the file that declares it", found.name));
         }
-        Name::Global => {}
+        Name::Global => {
+            // A foreign function goes by the name its DLL or object file gives it.
+            let declared_in = found.places.first().map_or(uri, |(declared_in, _)| declared_in);
+            let ast = Lexer::new(&text_of(declared_in), 0, uri).tokenize().and_then(|tokens| Parser::new(tokens, uri).parse_module());
+            let foreign = |item: &crate::ast::Item| matches!(&item.kind, ItemKind::ExternFn { name, .. } | ItemKind::ExternVar { name, .. } if *name == found.name);
+            if ast.is_ok_and(|ast| ast.items.iter().any(foreign)) {
+                return Err(format!("'{}' is the name it has in the library it comes from, so it cannot be renamed here", found.name));
+            }
+            // `std`'s own, or an installed kit's: others use it too.
+            let here = |uri: &str| buffer_path(uri).map(|path| identity_or_self(&path)).filter(|path| path.is_file());
+            if declared_in != uri
+                && let (Some(own), Some(theirs)) = (here(uri), here(declared_in))
+                && !project_sources(&own).iter().any(|file| identity_or_self(file) == theirs)
+            {
+                return Err(format!("'{}' is declared in {}, which is not one of this project's files", found.name, crate::locate::plain(&theirs).display()));
+            }
+        }
+    }
+    if new_name != found.name {
+        for (doc_uri, places) in &found.places {
+            if let Some(why) = rename_clash(doc_uri, &text_of(doc_uri), places, &found, new_name) {
+                return Err(why);
+            }
+        }
     }
     let mut file_entries = Vec::new();
     for (doc_uri, places) in &found.places {
         let edits: Vec<String> = places
             .iter()
-            .map(|(l, s, e)| {
+            .map(|place| {
+                // The field keeps its name where the pattern names it alone.
+                let (&(l, s, e), before) = found.short.iter().find(|(at, ..)| at == place).map_or((place, ""), |(_, whole, before)| (whole, before.as_str()));
                 format!(
-                    "{{\"range\":{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}},\"newText\":\"{}\"}}",
+                    "{{\"range\":{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}},\"newText\":\"{}{}\"}}",
                     l,
                     s,
                     l,
                     e,
+                    before,
                     escape_json(new_name)
                 )
             })
@@ -2018,8 +2138,18 @@ fn offset_at_position(src: &str, line: usize, character: usize) -> usize {
     src.len()
 }
 
-/// Find the enclosing function call `(callee_name, active_param_index)` at `(line, character)`.
-fn find_call_context(src: &str, line: usize, character: usize) -> Option<(String, usize)> {
+/// The call the cursor is in the brackets of.
+struct Call {
+    name: String,
+    /// What comes before the name's `.`, where it has one, and where: `lib` in `lib.f(`, `Set` in
+    /// `Set.make(`; nothing for what is not a chain of names, as in `f().g(`.
+    receiver: Option<(usize, usize)>,
+    /// How many arguments come before the cursor's.
+    at: usize,
+}
+
+/// The call around `(line, character)`, read backwards from there: the text need not be whole.
+fn find_call_context(src: &str, line: usize, character: usize) -> Option<Call> {
     let bytes = src.as_bytes();
     let cursor = offset_at_position(src, line, character).min(bytes.len());
     let mut i = cursor;
@@ -2047,6 +2177,12 @@ fn find_call_context(src: &str, line: usize, character: usize) -> Option<(String
             b')' => paren_depth += 1,
             b'(' => {
                 if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 {
+                    // Brackets round part of an argument, or a tuple's: the call is further out.
+                    let before = src[..i].trim_end().bytes().next_back();
+                    if before.is_none_or(|b| !(b.is_ascii_alphanumeric() || b"_)]}".contains(&b))) {
+                        commas = 0;
+                        continue;
+                    }
                     open_paren = Some(i);
                     break;
                 }
@@ -2056,6 +2192,8 @@ fn find_call_context(src: &str, line: usize, character: usize) -> Option<(String
             b'[' if bracket_depth > 0 => {
                 bracket_depth -= 1;
             }
+            // In a list that is an argument: the commas so far are the list's.
+            b'[' => commas = 0,
             b'}' => brace_depth += 1,
             b'{' => {
                 if brace_depth > 0 {
@@ -2102,13 +2240,15 @@ fn find_call_context(src: &str, line: usize, character: usize) -> Option<(String
     if matches!(callee, "if" | "loop" | "match" | "fn" | "return") {
         return None;
     }
-    Some((callee.to_string(), commas))
+    let receiver = (pos > 0 && bytes[pos - 1] == b'.').then(|| (chain_start(bytes, pos - 1), pos - 1));
+    Some(Call { name: callee.to_string(), receiver, at: commas })
 }
 
+/// The signature and the parameters of the first function in `src` whose name is one `wanted`.
 fn find_fn_signature_in_src(
     uri: &str,
     src: &str,
-    callee: &str,
+    wanted: &dyn Fn(&str) -> bool,
     require_up: bool,
 ) -> Option<(String, Vec<String>)> {
     if let Ok(tokens) = Lexer::new(src, 0, uri).tokenize()
@@ -2129,7 +2269,7 @@ fn find_fn_signature_in_src(
                         params,
                         ret,
                         ..
-                    } if name == callee || name.ends_with(&format!(".{callee}")) => {
+                    } if wanted(name) => {
                         let tps = if type_params.is_empty() {
                             String::new()
                         } else {
@@ -2165,7 +2305,7 @@ fn find_fn_signature_in_src(
                         variadic,
                         ret,
                         ..
-                    } if name == callee => {
+                    } if wanted(name) => {
                         let mut param_labels: Vec<String> = params
                             .iter()
                             .map(|p| format!("{}: {}", p.name, format_type_expr(&p.ty)))
@@ -2192,16 +2332,19 @@ fn find_fn_signature_in_src(
 
     // Fallback when the active buffer has an incomplete call (syntax error mid-typing):
     // scan top-level `fn <callee>(...)` / `up fn <callee>(...)` header lines directly.
-    let needle = format!("fn {callee}");
     for raw_line in src.lines() {
         let trimmed = raw_line.trim();
         if require_up && !trimmed.starts_with("up ") {
             continue;
         }
-        let Some(fn_pos) = trimmed.find(&needle) else {
+        let Some(fn_pos) = trimmed.find("fn ") else {
             continue;
         };
-        let after_name = &trimmed[fn_pos + needle.len()..];
+        let named = &trimmed[fn_pos + "fn ".len()..];
+        let (name, after_name) = named.split_at(named.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.')).unwrap_or(named.len()));
+        if !wanted(name) {
+            continue;
+        }
         let after_gen = if after_name.starts_with('[') {
             match after_name.find(']') {
                 Some(close_b) => &after_name[close_b + 1..],
@@ -2238,22 +2381,48 @@ fn build_signature_help(
     line: usize,
     character: usize,
     docs: &HashMap<String, String>,
+    facts: Option<&crate::lint::Facts>,
 ) -> Option<String> {
-    let (callee, active_param) = find_call_context(src, line, character)?;
-
-    let found = find_fn_signature_in_src(uri, src, &callee, false).or_else(|| {
-        let mut other_uris: Vec<&String> = docs.keys().filter(|u| u.as_str() != uri).collect();
-        other_uris.sort();
-        for other_uri in other_uris {
-            if let Some(other_src) = docs.get(other_uri)
-                && let Some(sig) = find_fn_signature_in_src(other_uri, other_src, &callee, true) {
-                    return Some(sig);
+    let Call { name: callee, receiver, at } = find_call_context(src, line, character)?;
+    // In this document, then the open ones, then the program's files.
+    let find = |wanted: &dyn Fn(&str) -> bool, files: &[std::path::PathBuf]| {
+        find_fn_signature_in_src(uri, src, wanted, false).or_else(|| {
+            let mut other_uris: Vec<&String> = docs.keys().filter(|u| u.as_str() != uri).collect();
+            other_uris.sort();
+            let open = other_uris.into_iter().find_map(|other| find_fn_signature_in_src(other, &docs[other], wanted, true));
+            open.or_else(|| files.iter().find_map(|file| find_fn_signature_in_src(&path_uri(file), &std::fs::read_to_string(file).ok()?, wanted, true)))
+        })
+    };
+    let written = receiver.map(|(from, to)| (&src[from..to], from, to));
+    let module = written.filter(|(text, ..)| !text.contains('.')).and_then(|(text, from, to)| {
+        // A local of a module's name hides it.
+        let hidden = facts.is_some_and(|f| kind_of(f, src, from, to).is_some());
+        let parts = use_of_alias(&Lexer::new(src, 0, uri).tokenize().ok()?, text).filter(|_| !hidden)?;
+        module_document(buffer_path(uri).as_deref(), &parts, docs)
+    });
+    // `v.push(x)`: `v` is the first parameter's, and `x` the second's.
+    let mut passed = 0;
+    let (label, params) = match (written, module) {
+        (_, Some((module_uri, text))) => find_fn_signature_in_src(&module_uri, &text, &|name| name == callee, true)?,
+        (None, None) => find(&|name| name == callee, &[])?,
+        (Some((text, from, to)), None) => {
+            let files = facts.map(|f| f.files.as_slice()).unwrap_or(&[]);
+            // `Set.make(`, `lib.Set.make(`: a function of the type.
+            let of_type = format!("{}.{callee}", text.rsplit('.').next().unwrap_or(text));
+            match find(&|name| name == of_type, files) {
+                Some(found) => found,
+                None => {
+                    passed = 1;
+                    let record = facts.and_then(|f| kind_of(f, src, from, to)).and_then(|kind| kind.record.clone());
+                    match record.map(|record| format!("{record}.{callee}")) {
+                        Some(method) => find(&|name| name == method, files)?,
+                        None => find(&|name| name.rsplit_once('.').is_some_and(|(_, last)| last == callee), &[])?,
+                    }
                 }
+            }
         }
-        None
-    })?;
-
-    let (label, params) = found;
+    };
+    let active_param = at + passed;
     let params_json: Vec<String> = params
         .iter()
         .map(|p| format!("{{\"label\":\"{}\"}}", escape_json(p)))

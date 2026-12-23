@@ -1,0 +1,440 @@
+//! Where a function is least of all, not only near where one begins.
+//!
+//!     var x = [0.0, 0.0]
+//!     let a = global.crowd(alloc, f, &x, lo, hi, 1e-9, 50000, seed)       // many hollows: a crowd that learns from each other
+//!     let b = global.cloud(alloc, f, &x, lo, hi, 1e-9, 50000, seed)       // long slanting valleys: a cloud that learns their shape
+//!     let c = global.cool(&route, 10.0, 0.01, 1000000, seed)              // what is no list of numbers: a route, an order, a layout
+//!     let d = global.proved(alloc, g, lo, hi, 1e-6, 100000)               // up to some four numbers, with proof; g of Intervals
+//!
+//! All look within the box from `lo` to `hi`. Only `proved` can say that nothing is lower; the others have looked well, and more with a
+//! greater `most`. For a place found, `kit.math.solve.minimum` brings the last digits far quicker. The same `seed` gives the same.
+
+use std.heap
+use std.math
+use std.mem
+use std.rand
+use kit.math.number.interval
+use minimum
+
+fn at[X, Y](f: fn(X) -> Y, x: X) -> Y { return f(x) }
+
+// Cities on a ring, met in a wrong order: turning about part of the way must bring them in line. It is
+// no `test type`, whose methods `cool` would not see.
+type Route = { order: [40]i64, best: [40]i64, i: i64, j: i64 }
+fn Route.gap(p: *Route, a: i64, b: i64) -> f64 { return 2.0 * math.abs(math.sin(math.PI * (p.order[(a + 40) % 40] - p.order[(b + 40) % 40]) as f64 / 40.0)) }
+fn Route.turn(p: *Route) {
+    var (i, j) = (p.i, p.j)
+    loop i < j {
+        let k = p.order[i]
+        p.order[i] = p.order[j]
+        p.order[j] = k
+        i += 1
+        j -= 1
+    }
+}
+fn Route.change(p: *Route, r: *rand.Rng) -> f64 {
+    p.i = r.next_range(0, 38)
+    p.j = r.next_range(p.i + 1, 39)
+    if p.i == 0 && p.j == 39 { p.j = 38 }
+    let was = p.gap(p.i - 1, p.i) + p.gap(p.j, p.j + 1)
+    p.turn()
+    return p.gap(p.i - 1, p.i) + p.gap(p.j, p.j + 1) - was
+}
+fn Route.undo(p: *Route) { p.turn() }
+fn Route.keep(p: *Route) { p.best = p.order }
+
+// Two numbers that stray evenly around 0 (Marsaglia's).
+fn strays(r: *rand.Rng) -> [2]f64 {
+    loop {
+        let (x, y) = (2.0 * r.next_f64() - 1.0, 2.0 * r.next_f64() - 1.0)
+        let s = x * x + y * y
+        if s > 0.0 && s < 1.0 {
+            let by = math.sqrt(-2.0 * math.ln(s) / s)
+            return [x * by, y * by]
+        }
+    }
+}
+
+/// Of up to some 50 numbers with many hollows (*differential evolution*, as Tanabe and Fukunaga's L-SHADE has it): each of a crowd tries where the
+/// differences of others point, stays if that is lower, and the crowd dwindles to the best few. `x` is one of the first, and at the
+/// end the best. `Found` when the whole crowd has come within `off` of its best value; `Spent` after `most` questions, which it spends evenly, so give no more than you
+/// would wait for. `f.at(x: [N]f64) -> f64`.
+up fn crowd[F, N: i64](alloc: mem.Allocator, f: F, x: *[N]f64, lo: [N]f64, hi: [N]f64, off: f64, most: i64, seed: u64) -> minimum.Low {
+    var r = rand.Rng.new(seed)
+    let first = math.clamp(most / 40, 8, 18 * N + 8)
+    // The crowd, those they replaced, and how each fares.
+    let places = mem.alloc_array[[N]f64](alloc, 3 * first)
+    defer mem.free_array[[N]f64](alloc, places, 3 * first)
+    let values = mem.alloc_array[f64](alloc, 2 * first)
+    defer mem.free_array[f64](alloc, values, 2 * first)
+    let order = mem.alloc_array[i64](alloc, first)
+    defer mem.free_array[i64](alloc, order, first)
+    let (next, old, tried) = (^places[first], ^places[2 * first], ^values[first])
+    var (count, olds, asked) = (first, 0, first)
+    loop i in 0..first {
+        loop j in 0..N { places[i][j] = lo[j] + (hi[j] - lo[j]) * r.next_f64() }
+        if i == 0 { loop j in 0..N { places[0][j] = math.clamp(x[j], lo[j], hi[j]) } }
+        let y = f.at(places[i])
+        values[i] = if math.is_nan(y) { math.INF } else { y }
+    }
+    // What has worked: how far along a difference, and how many numbers to take from it.
+    var far: [6]f64 = [0.5; 6]
+    var many: [6]f64 = [0.5; 6]
+    var turn = 0
+    loop {
+        // In order of value; it was nearly so before.
+        loop i in 0..count { order[i] = i }
+        loop i in 1..count {
+            let me = order[i]
+            var j = i
+            loop j > 0 && values[order[j - 1]] > values[me] {
+                order[j] = order[j - 1]
+                j -= 1
+            }
+            order[j] = me
+        }
+        let (best, worst) = (values[order[0]], values[order[count - 1]])
+        let done = worst - best <= math.max(off, 4.0 * math.EPSILON * math.abs(best))
+        if done || asked + count > most {
+            x.* = places[order[0]]
+            return minimum.Low { value: best, asked, end: if done { minimum.End.Found } else if best == math.INF { minimum.End.Broken } else { minimum.End.Spent } }
+        }
+        var (sum, far_up, far_down, many_up) = (0.0, 0.0, 0.0, 0.0)
+        let top = math.max(count / 9, 2)
+        loop i in 0..count {
+            let k = r.next_range(0, 5)
+            // Around what has worked, with a wide tail for the one, a narrow for the other.
+            var by = 0.0
+            loop by <= 0.0 { by = far[k] + 0.1 * math.tan(math.PI * (r.next_f64() - 0.5)) }
+            by = math.min(by, 1.0)
+            let share = math.clamp(many[k] + 0.1 * strays(&r)[0], 0.0, 1.0)
+            let guide = order[r.next_range(0, top - 1)]
+            var a = i
+            loop a == i { a = r.next_range(0, count - 1) }
+            var b = i
+            loop b == i || b == a { b = r.next_range(0, count + olds - 1) }
+            let other = if b < count { places[b] } else { old[b - count] }
+            let me = places[i]
+            var z = me
+            let sure = r.next_range(0, N - 1)
+            loop j in 0..N {
+                if j != sure && r.next_f64() >= share { continue }
+                z[j] = me[j] + by * (places[guide][j] - me[j]) + by * (places[a][j] - other[j])
+                // Beyond the limit: halfway there.
+                if z[j] < lo[j] { z[j] = 0.5 * (lo[j] + me[j]) }
+                if z[j] > hi[j] { z[j] = 0.5 * (hi[j] + me[j]) }
+            }
+            let y = f.at(z)
+            next[i] = z
+            tried[i] = if math.is_nan(y) { math.INF } else { y }
+            if y < values[i] {
+                // Learn in proportion to what was gained.
+                let gain = math.min(values[i] - y, 1e300)
+                sum += gain
+                far_up += gain * by * by
+                far_down += gain * by
+                many_up += gain * share
+            }
+        }
+        asked += count
+        loop i in 0..count {
+            if !(tried[i] <= values[i]) { continue }
+            if tried[i] < values[i] {
+                if olds < count {
+                    old[olds] = places[i]
+                    olds += 1
+                } else { old[r.next_range(0, olds - 1)] = places[i] }
+            }
+            places[i] = next[i]
+            values[i] = tried[i]
+        }
+        if sum > 0.0 && math.is_finite(sum) {
+            far[turn] = far_up / far_down
+            many[turn] = many_up / sum
+            turn = (turn + 1) % 6
+        }
+        // Fewer and fewer, down to four.
+        let want = math.max(4, math.round(first as f64 + (4 - first) as f64 * asked as f64 / most as f64) as i64)
+        loop count > want {
+            var w = 0
+            loop i in 1..count { if values[i] > values[w] { w = i } }
+            count -= 1
+            places[w] = places[count]
+            values[w] = values[count]
+        }
+        olds = math.min(olds, count)
+    }
+}
+
+/// Of up to some 100 numbers that hang together, also where the function is rough or noisy (*CMA-ES*, with Beyer and Sendhoff's matrix): places are drawn from a cloud
+/// around a middle that moves to the better ones and stretches along what has worked. It begins around `x`, and again with twice as many each time,
+/// anywhere in the box, until two rounds end within `off` of the best (`Found`) or `most` is asked (`Spent`). `f.at(x: [N]f64) -> f64`.
+up fn cloud[F, N: i64](alloc: mem.Allocator, f: F, x: *[N]f64, lo: [N]f64, hi: [N]f64, off: f64, most: i64, seed: u64) -> minimum.Low {
+    let n = N as f64
+    var r = rand.Rng.new(seed)
+    // All in parts of the box, from 0 to 1, and back from beyond as in a mirror.
+    let real = fn(p: [N]f64, lo: [N]f64, hi: [N]f64) -> [N]f64 {
+        var out = lo
+        loop j in 0..N {
+            let t = math.abs(p[j] - 2.0 * math.floor(0.5 * p[j]))
+            out[j] = lo[j] + (hi[j] - lo[j]) * (if t > 1.0 { 2.0 - t } else { t })
+        }
+        return out
+    }
+    var middle: [N]f64 = [0.5; N]
+    loop j in 0..N { if hi[j] > lo[j] { middle[j] = math.clamp((x[j] - lo[j]) / (hi[j] - lo[j]), 0.0, 1.0) } }
+    var best = f.at(real(middle, lo, hi))
+    if math.is_nan(best) { best = math.INF }
+    x.* = real(middle, lo, hi)
+    var (asked, again) = (1, 0)
+    var next = 4 + (3.0 * math.ln(n)) as i64
+    loop {
+        let many = next
+        let zs = mem.alloc_array[[N]f64](alloc, 2 * many)
+        defer mem.free_array[[N]f64](alloc, zs, 2 * many)
+        let ys = mem.alloc_array[f64](alloc, 2 * many)
+        defer mem.free_array[f64](alloc, ys, 2 * many)
+        let order = mem.alloc_array[i64](alloc, many)
+        defer mem.free_array[i64](alloc, order, many)
+        let (ds, weights) = (^zs[many], ^ys[many])
+        // The better half counts, the best most.
+        let half = many / 2
+        var (sum, squares) = (0.0, 0.0)
+        loop i in 0..half {
+            weights[i] = math.ln(many as f64 * 0.5 + 0.5) - math.ln((i + 1) as f64)
+            sum += weights[i]
+        }
+        loop i in 0..half {
+            weights[i] /= sum
+            squares += weights[i] * weights[i]
+        }
+        let worth = 1.0 / squares
+        let keep = (worth + 2.0) / (n + worth + 5.0)
+        let one = 2.0 / ((n + 1.3) * (n + 1.3) + worth)
+        let all = math.min(1.0 - one, 2.0 * (worth - 2.0 + 1.0 / worth) / ((n + 2.0) * (n + 2.0) + worth))
+        let calm = 1.0 + keep + 2.0 * math.max(0.0, math.sqrt((worth - 1.0) / (n + 1.0)) - 1.0)
+        var (wide, path) = (0.3, [0.0; N])
+        var shape: [N][N]f64 = [[0.0; N]; N]
+        loop j in 0..N { shape[j][j] = 1.0 }
+        var (here, still) = (math.INF, 0)
+        loop asked + many <= most {
+            loop i in 0..many {
+                var z: [N]f64 = [0.0; N]
+                var j = 0
+                loop j < N {
+                    let two = strays(&r)
+                    z[j] = two[0]
+                    if j + 1 < N { z[j + 1] = two[1] }
+                    j += 2
+                }
+                var d: [N]f64 = [0.0; N]
+                loop k in 0..N { d = math.fma([z[k]; N], shape[k], d) }
+                zs[i] = z
+                ds[i] = d
+                let place = real(middle + [wide; N] * d, lo, hi)
+                let y = f.at(place)
+                ys[i] = if math.is_nan(y) { math.INF } else { y }
+                if y < best {
+                    best = y
+                    x.* = place
+                }
+                j = i
+                loop j > 0 && ys[order[j - 1]] > ys[i] {
+                    order[j] = order[j - 1]
+                    j -= 1
+                }
+                order[j] = i
+            }
+            asked += many
+            var (z, d) = ([0.0; N], [0.0; N])
+            loop i in 0..half {
+                z = math.fma([weights[i]; N], zs[order[i]], z)
+                d = math.fma([weights[i]; N], ds[order[i]], d)
+            }
+            middle += [wide; N] * d
+            path = [1.0 - keep; N] * path + [math.sqrt(worth * keep * (2.0 - keep)); N] * z
+            // The shape takes up the way it went, and what the better ones have in common.
+            var along: [N]f64 = [0.0; N]
+            loop k in 0..N { along = math.fma([path[k]; N], shape[k], along) }
+            loop k in 0..N {
+                var c = [1.0 - 0.5 * (one + all); N] * shape[k] + [0.5 * one * path[k]; N] * along
+                loop i in 0..half { c = math.fma([0.5 * all * weights[i] * zs[order[i]][k]; N], ds[order[i]], c) }
+                shape[k] = c
+            }
+            let long = math.dot(path, path) / n
+            wide *= math.exp(math.min(1.0, keep / calm * 0.5 * (long - 1.0)))
+            // This round is over when all are alike, or nothing has come of it for long.
+            let (low, high) = (ys[order[0]], ys[order[many - 1]])
+            still = if low < here - math.max(off, 1e-14 * math.abs(here)) || here == math.INF && low < here { 0 } else { still + 1 }
+            here = math.min(here, low)
+            if high - low <= math.max(off, 4.0 * math.EPSILON * math.abs(low)) || still > 20 + 30 * N / many + 10 || wide < 1e-15 || !math.is_finite(wide) || wide > 1e8 { break }
+        }
+        if asked + many > most { return minimum.Low { value: best, asked, end: if best == math.INF { minimum.End.Broken } else { minimum.End.Spent } } }
+        again = if here <= best + math.max(off, 1e-12 * math.abs(best)) { again + 1 } else { 0 }
+        if again >= 2 { return minimum.Low { value: best, asked, end: minimum.End.Found } }
+        next *= 2
+        loop j in 0..N { middle[j] = r.next_f64() }
+    }
+}
+
+/// Of anything that can be changed a little at a time and back: a route, a plan, a layout (*simulated annealing*). `p` is the address of one's own
+/// type with three methods: `change(r: *rand.Rng) -> f64` changes it at random and gives by how much its cost went up; `undo()` takes
+/// the last change back; `keep()` notes how it is now as the best so far. Changes for the worse are taken too, the less the worse they
+/// are and the cooler it is: `hot` is about how much worse is often taken at first, `cold` what hardly is at the end. Gives by how
+/// much the best is lower than the beginning, at most 0; that itself is what `keep` last noted, or the beginning.
+up fn cool[P](p: P, hot: f64, cold: f64, count: i64, seed: u64) -> f64 {
+    var r = rand.Rng.new(seed)
+    let fine = hot >= cold && cold > 0.0
+    assert(fine)
+    let by = math.pow(cold / hot, 1.0 / math.max(count - 1, 1) as f64)
+    // `noted` once the best has been kept.
+    var (heat, now, best, noted) = (hot, 0.0, 0.0, true)
+    loop _ in 0..count {
+        let up_ = p.change(&r)
+        if up_ <= 0.0 || r.next_f64() < math.exp(-up_ / heat) {
+            if up_ > 0.0 && !noted {
+                // About to leave the best: note it first, and stay for now.
+                p.undo()
+                p.keep()
+                noted = true
+            } else {
+                now += up_
+                if now < best {
+                    best = now
+                    noted = false
+                }
+            }
+        } else { p.undo() }
+        heat *= by
+    }
+    if !noted { p.keep() }
+    return best
+}
+
+/// What `proved` found: at `x` the function is `value`, and nowhere in the box below `floor`.
+up type Proof[N: i64] = { x: [N]f64, value: f64, floor: f64, asked: i64, end: minimum.End }
+type Part[N: i64] = { box: [N]interval.Interval, floor: f64 }
+
+/// Of up to some four numbers, with proof: `f.at(x: [N]Interval) -> Interval` says for a whole box between what the function lies, so that boxes that
+/// cannot hold the least are thrown away, and the others halved until `value - floor` is no more than `off`. The fewer times each number stands in `f`, the closer
+/// its intervals and the quicker this goes. It remembers up to `most` boxes.
+up fn proved[F, N: i64](alloc: mem.Allocator, f: F, lo: [N]f64, hi: [N]f64, off: f64, most: i64) -> Proof[N] {
+    var parts = heap.Heap.new[Part[N]](alloc, fn(a: Part[N], b: Part[N]) -> i64 { return if a.floor < b.floor { -1 } else if a.floor > b.floor { 1 } else { 0 } })
+    defer parts.free()
+    var whole: [N]interval.Interval = [interval.of(0.0); N]
+    loop j in 0..N { whole[j] = interval.between(lo[j], hi[j]) }
+    var out = Proof[N] { x: lo, value: math.INF, floor: -math.INF, asked: 1, end: minimum.End.Spent }
+    parts.push(Part[N] { box: whole, floor: f.at(whole).lo })
+    loop {
+        let least = parts.pop()
+        // None left: all others are above the best.
+        if least == null {
+            out.floor = out.value
+            out.end = if out.value < math.INF { minimum.End.Found } else { minimum.End.Broken }
+            return out
+        }
+        var p = least
+        out.floor = math.min(p.floor, out.value)
+        if out.value - out.floor <= off {
+            out.end = minimum.End.Found
+            return out
+        }
+        if parts.len() >= most { return out }
+        // Across where it is widest, beside the whole.
+        var (which, width) = (-1, 0.0)
+        loop j in 0..N {
+            let w = p.box[j].width() / whole[j].width()
+            if w > width && p.box[j].middle() > p.box[j].lo && p.box[j].middle() < p.box[j].hi {
+                which = j
+                width = w
+            }
+        }
+        // As small as floats go.
+        if which < 0 {
+            out.end = minimum.End.Stuck
+            return out
+        }
+        let (a, b) = p.box[which].halves()
+        loop side in 0..2 {
+            p.box[which] = if side == 0 { a } else { b }
+            var middle = p.box
+            loop j in 0..N { middle[j] = interval.of(p.box[j].middle()) }
+            let y = f.at(middle)
+            if y.hi < out.value {
+                out.value = y.hi
+                loop j in 0..N { out.x[j] = middle[j].lo }
+            }
+            let z = f.at(p.box)
+            // Never less is known than of the box it came from. One without any value holds nothing.
+            let floor = math.max(z.lo, out.floor)
+            if !z.is_empty() && floor < out.value { parts.push(Part[N] { box: p.box, floor }) }
+            out.asked += 2
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.testing
+
+// Ten thousand hollows or more, the deepest at (1, 1, ...).
+test fn bumps[N: i64](x: [N]f64) -> f64 {
+    var sum = 10.0 * N as f64
+    loop i in 0..N { sum += (x[i] - 1.0) * (x[i] - 1.0) - 10.0 * math.cos(math.TAU * (x[i] - 1.0)) }
+    return sum
+}
+// A valley a thousand times longer than wide, slanting through all directions.
+test fn slant(x: [8]f64) -> f64 {
+    var (sum, all) = (0.0, 0.0)
+    loop i in 0..8 { all += x[i] - 0.5 }
+    loop i in 0..8 {
+        let y = x[i] - 0.5 - all / 8.0
+        sum += 1e6 * y * y
+    }
+    return sum + all * all
+}
+test "a crowd and a cloud" {
+    let alloc = &testing.alloc
+    var hits = 0
+    loop seed in 0..5 {
+        var x: [6]f64 = [4.0; 6]
+        let a = crowd(alloc, bumps[6], &x, [-5.0; 6], [5.0; 6], 1e-10, 60000, seed as u64)
+        if a.value < 1e-8 && math.abs(x[3] - 1.0) < 1e-4 { hits += 1 }
+    }
+    assert(hits >= 4)
+    var x: [8]f64 = [-3.0; 8]
+    let b = cloud(alloc, slant, &x, [-5.0; 8], [5.0; 8], 1e-12, 60000, 1)
+    assert(b.end == minimum.End.Found && b.value < 1e-10 && math.abs(x[7] - 0.5) < 1e-4)
+    // The least at a limit.
+    x = [2.0; 8]
+    let c = crowd(alloc, fn(x: [8]f64) -> f64 { return x[0] + 10.0 * math.dot(x - [1.0; 8], x - [1.0; 8]) - 10.0 * (x[0] - 1.0) * (x[0] - 1.0) }, &x, [-5.0; 8], [5.0; 8], 1e-9, 60000, 1)
+    assert(math.abs(c.value + 5.0) < 1e-6 && x[0] < -4.999999)
+    var y = [0.0, 0.0]
+    assert(cloud(alloc, fn(_: [2]f64) -> f64 { return math.NAN }, &y, [0.0; 2], [1.0; 2], 1e-9, 500, 1).end == minimum.End.Broken)
+}
+test "cooling" {
+    var p = Route { order: [0; 40], best: [0; 40], i: 0, j: 0 }
+    loop i in 0..40 { p.order[i] = i * 17 % 40 }
+    var first = 0.0
+    loop i in 0..40 { first += p.gap(i, i + 1) }
+    let gain = cool(&p, 2.0, 0.01, 200000, 9)
+    p.order = p.best
+    var long = 0.0
+    loop i in 0..40 { long += p.gap(i, i + 1) }
+    assert(math.abs(first + gain - long) < 1e-9 && math.abs(long - 80.0 * math.sin(math.PI / 40.0)) < 1e-9)
+}
+test "with proof" {
+    // Himmelblau's, 0 at four places, and one lifted by a slope.
+    let f = fn(x: [2]interval.Interval) -> interval.Interval {
+        let (a, b) = (x[0].square().add(x[1]).sub(interval.of(11.0)), x[0].add(x[1].square()).sub(interval.of(7.0)))
+        return a.square().add(b.square())
+    }
+    let a = proved(&testing.alloc, f, [-5.0, -5.0], [5.0, 5.0], 1e-6, 100000)
+    assert(a.end == minimum.End.Found && a.value <= 1e-6 && a.floor <= 0.0 && a.value - a.floor <= 1e-6)
+    let b = proved(&testing.alloc, fn(x: [1]interval.Interval) -> interval.Interval { return x[0].sin().add(x[0].mul(interval.of(0.1))) }, [-19.0], [19.0], 1e-9, 100000)
+    // sin x + x / 10 where cos x = -1 / 10, the lowest such.
+    let want = -math.acos(-0.1) - 4.0 * math.PI
+    assert(b.end == minimum.End.Found && math.abs(b.x[0] - want) < 1e-4 && b.floor <= math.sin(want) + 0.1 * want + 1e-15 && b.value >= math.sin(want) + 0.1 * want - 1e-15)
+}

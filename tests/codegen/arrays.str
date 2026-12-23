@@ -1,4 +1,4 @@
-// What the compiler writes for arithmetic on small arrays of floats (M393):
+// What the compiler writes for arithmetic on arrays that fill registers (M393, M439):
 // each operation one instruction on a register's lanes, an array read and written by its own bytes.
 // How to read the comments: `whole_numbers.str`.
 
@@ -29,6 +29,21 @@ fn blend(a: *[8]f32, b: *[8]f32, t: f32) {
     a.* = a.* + (b.* - a.*) * t
 }
 var f_blend = blend
+
+// Twenty-four fill three (BUGS.md 424), and go straight to where they are written though that may lie
+// over what is read: every one is worked out before the first is written.
+// asm: vsubps=3, vmulps=3, vaddps=3, vmovups=9, !vmulss*, !vmovss*, !*rsp*, !*rbp*
+fn blend_rows(o: *[24]f32, a: *[24]f32, b: *[24]f32, t: f32) {
+    o.* = a.* + (b.* - a.*) * t
+}
+var f_blend_rows = blend_rows
+
+// Forty are a loop of eight at a time, its five turns written out.
+// asm: vmulps=5, vaddps=5, !vmulss*, !vaddss*, !vmovss*
+fn add_rows(a: *[40]f32, b: *[40]f32, t: f32) {
+    a.* += b.* * t
+}
+var f_add_rows = add_rows
 
 // asm: vmulpd=1, vaddpd=1, !vmulsd*
 fn mix(a: *[4]f64, b: *[4]f64) {
@@ -82,9 +97,108 @@ fn slab(lo: *[4]f64, near: *[4]f64, far: *[4]f64, origin: f64, dir: f64) {
 }
 var f_slab = slab
 
+// A name for what is stored, in a loop whose pointers step along, is as good as the thing itself.
+// asm: vmulps=1, vmovups=2, !vmulss*, !vmovss*
+fn named(a: ^[8]f32, o: ^[8]f32, n: i64) {
+    loop i in 0..n {
+        let d = a[i] * a[i]
+        o[i] = d
+    }
+}
+
+var f_named = named
+
+type Two = {
+    x: [8]f32,
+    y: [8]f32,
+}
+
+// Several arrays worked out from the same ones, stored one after another; every byte of the record is
+// written, so that none is cleared first.
+// asm: vmulps=4, vaddps=1, vsubps=1, vmovups=6, !vmulss*, !vmovss*, !vxorps*
+fn shared(p: *Two, q: *Two) -> Two {
+    return Two { x: p.x * q.x - p.y * q.y, y: p.x * q.y + p.y * q.x }
+}
+
+var f_shared = shared
+
+// One constant in every element is no array.
+// asm: vdivps=1, vbroadcastss=1, vmovups=1, !vdivss*
+fn over_each(a: *[8]f32) {
+    a.* = [1.0; 8] / a.*
+}
+
+var f_over_each = over_each
+
+// asm: vandnps=1, vandps=1, vorps=1, vmovups=3, !vmovss*
+fn signed(a: *[8]f32, b: *[8]f32) {
+    a.* = math.copysign(a.*, b.*)
+}
+
+var f_signed = signed
+
+// Whole numbers are read, spread to four bytes each, and then made floats. (Read and spread by one
+// instruction is slower.)
+// asm: vpmovsxwd=1, vcvtdq2ps=1, vmovups=2, !vcvtsi2ss*, !movsx*
+fn floats(a: *[8]i16, o: *[8]f32) {
+    o.* = a.* as [8]f32
+}
+
+var f_floats = floats
+
 fn twice(w: [4]f32) -> [8]f32 {
     return [w[0], w[1], w[2], w[3], w[0], w[1], w[2], w[3]]
 }
+
+// Whole numbers fill a register as floats do (M439): thirty-two bytes, eight of 32 bits.
+// asm: vpaddb=1, vpmaxub=1, vmovups=2, vzeroupper=1, !movzx*
+fn bytes_added(a: *[32]u8, b: *[32]u8) {
+    a.* = math.max(a.* +% b.*, 9)
+}
+var f_bytes_added = bytes_added
+
+// A bit for each answer, at once: no `bool` is written on the way.
+// asm: vpcmpeqb=1, vpmovmskb=1, popcnt=1, !movzx*, !*rsp*, !*rbp*
+fn counted(a: *[32]u8, c: u8) -> i64 {
+    return bits.popcnt(bits.mask(math.eq(a.*, c)))
+}
+var f_counted = counted
+
+// asm: vpsrlvd=1, vpmulld=1, !shr*, !imul*
+fn moved_down(a: *[8]u32, by: *[8]u32) {
+    a.* = (a.* >> (by.* & 31)) *% 3
+}
+var f_moved_down = moved_down
+
+// asm: vpmovzxbd=1, vcvtdq2ps=1, vmulps=1, !movzx*, !vcvtsi2ss*
+fn made_wider(a: *[8]u8, o: *[8]f32) {
+    o.* = a.* as [8]f32 * 0.5
+}
+var f_made_wider = made_wider
+
+// Eight points one after another, made three rows of eight: five shuffles, each within the halves of a
+// register, the second halves read from where they lie (M440).
+// asm: vinsertf128=3, vshufps=5, vmovups=6, !vmovss*, !*rsp*, !*rbp*
+fn turned_points(p: *[8][3]f32, o: *[3][8]f32) {
+    o.* = math.transpose(p.*)
+}
+var f_turned_points = turned_points
+
+// asm: vshufps=6, vextractf128=3, !vmovss*, !*rsp*, !*rbp*
+fn turned_back(q: *[3][8]f32, o: *[8][3]f32) {
+    o.* = math.transpose(q.*)
+}
+var f_turned_back = turned_back
+
+// A product added to a sum kept in a register is made where the sum is, one of the two read from memory
+// by the instruction (PERFORMANCE 135).
+// asm: vfmadd231pd=1, vmovups=2, !vmovaps*, !*rsp*
+fn kept_sum(a: ^[4]f64, b: ^[4]f64, n: i64, o: *[4]f64) {
+    var sum: [4]f64 = [0.0; 4]
+    loop i in 0..n { sum = math.fma(a[i], b[i], sum) }
+    o.* = sum
+}
+var f_kept_sum = kept_sum
 
 up fn main() -> i64 {
     var q = P3 { p: [0.0, 1.0, 2.0], v: [0.5, 0.25, 0.125] }
@@ -93,6 +207,10 @@ up fn main() -> i64 {
     var a: [8]f32 = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
     var b: [8]f32 = [8.0, 7.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0]
     f_blend(&a, &b, 0.5)
+    var r: [3][40]f32 = [[1.0; 40], [2.0; 40], [3.0; 40]]
+    f_blend_rows((^r[0]) as *[24]f32, (^r[1]) as *[24]f32, (^r[2]) as *[24]f32, 0.5)
+    f_add_rows(&r[0], &r[1], 2.0)
+    io.println_i64((r[0][23] + r[0][39]) as i64)
     var c: [4]f64 = [1.0, 2.0, 3.0, 4.0]
     var d: [4]f64 = [2.0, 2.0, 2.0, 2.0]
     f_mix(&c, &d)
@@ -108,9 +226,36 @@ up fn main() -> i64 {
     var x: [8]f32 = [0.0; 8]
     var y = twice(w)
     f_chosen(&x, &a, &b, &y)
+    var rows = [x, y]
+    f_named(^rows[0], ^rows[1], 1)
+    var two = Two { x, y: rows[1] }
+    two = f_shared(&two, &two)
+    f_over_each(&two.x)
+    f_signed(&two.x, &two.y)
+    var i: [8]i16 = [-3; 8]
+    f_floats(&i, &y)
+    io.println_i64((two.x[1] + y[7]) as i64)
     var e: [8]f64 = [1.0; 8]
     var g: [8]f64 = [2.0; 8]
     io.println_i64((f_over(&a, 2.0) + f_apart(&e, &g)) as i64)
+    var small: [32]u8 = [3; 32]
+    var more: [32]u8 = [4; 32]
+    f_bytes_added(&small, &more)
+    var words: [8]u32 = [f_counted(&small, 9) as u32; 8]
+    var by: [8]u32 = [1; 8]
+    f_moved_down(&words, &by)
+    var eight: [8]u8 = [words[7] as u8; 8]
+    f_made_wider(&eight, &x)
+    io.println_i64(x[7] as i64)
+    var points: [8][3]f32 = [[x[0], 2.0, 3.0]; 8]
+    var side: [3][8]f32 = [[0.0; 8]; 3]
+    f_turned_points(&points, &side)
+    f_turned_back(&side, &points)
+    io.println_i64(points[7][2] as i64)
+    var sums: [2][4]f64 = [[1.0, 2.0, 3.0, 4.0]; 2]
+    var total: [4]f64 = [0.0; 4]
+    f_kept_sum(^sums[0], ^sums[0], 2, &total)
+    io.println_i64(total[3] as i64)
     io.println_i64((q.p[2] + a[0] + (c[3] as f32) + o[0][7] + w[0] + x[0]) as i64)
     return 0
 }

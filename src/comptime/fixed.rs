@@ -169,8 +169,8 @@ pub fn all(program: &mut TypedProgram) -> Result<(), Diagnostic> {
 }
 
 /// Work out the values the code of `ir`, just lowered from `program`, can reach, and write them
-/// into its data. `whole` where another linker decides what is reached, so everything is kept.
-pub fn work_out(program: &TypedProgram, ir: &mut IrProgram, whole: bool) -> Result<(), Diagnostic> {
+/// into its data.
+pub fn work_out(program: &TypedProgram, ir: &mut IrProgram) -> Result<(), Diagnostic> {
     if ir.unworked.is_empty() {
         return Ok(());
     }
@@ -178,7 +178,7 @@ pub fn work_out(program: &TypedProgram, ir: &mut IrProgram, whole: bool) -> Resu
     let mut shop = Workshop { program, worked: &worked, machine: None };
     let mut strings: HashMap<Vec<u8>, StringId> = ir.strings.iter().cloned().zip(0..).collect();
     let (mut seen, mut read) = (vec![false; ir.functions.len()], vec![false; ir.globals.len()]);
-    let mut ways: Vec<FnId> = if whole { (0..ir.functions.len()).collect() } else { ir.entry_fn.into_iter().chain(ir.dll_exports.iter().map(|e| e.1)).collect() };
+    let mut ways: Vec<FnId> = ir.entry_fn.into_iter().chain(ir.crashed).chain(ir.show).chain(ir.load).chain(ir.dll_exports.iter().map(|e| e.1)).collect();
     while let Some(f) = ways.pop() {
         if std::mem::replace(&mut seen[f], true) {
             continue;

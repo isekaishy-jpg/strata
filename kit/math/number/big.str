@@ -1,0 +1,1537 @@
+//! Whole numbers of any size, and fractions of two of them.
+//!
+//! A `Big` keeps its digits in memory from the allocator it was made with; a result is in memory from the
+//! first operand's. In an arena nothing need be freed. `add_in`, `sub_in` and `mul_in` work on the number itself, which in a
+//! loop saves a new one each time round.
+//!
+//! **Not for keys**: how long an operation takes shows what the numbers are. `kit.crypto` has its own.
+
+use std.bits
+use std.math
+use std.mem
+use std.vec
+
+/// 64 bits at a time, the least first and the last not 0; none at all for 0, which is never `neg`.
+up type Big = { limbs: vec.Vec[u64], neg: bool }
+
+// ---------------------------------------------------------------------------
+// Rows of 64 bits, without sign
+// ---------------------------------------------------------------------------
+
+fn less(a: []u64, b: []u64) -> bool {
+    var i = a.len - 1
+    loop i >= 0 {
+        if a[i] != b[i] { return a[i] < b[i] }
+        i -= 1
+    }
+    return false
+}
+
+// `out = a + b` and `out = a - b`, `a` the longer or as long, and what is carried out. `out` may be `a` or `b`.
+fn add_rows(out: ^u64, a: ^u64, n: i64, b: ^u64, m: i64) -> u64 {
+    var carry: u64 = 0
+    loop i in 0..m {
+        let x = a[i]
+        let s = x +% b[i]
+        let t = s +% carry
+        carry = (s < x) as u64 | (t < s) as u64
+        out[i] = t
+    }
+    loop i in m..n {
+        let t = a[i] +% carry
+        carry = (t < carry) as u64
+        out[i] = t
+    }
+    return carry
+}
+fn sub_rows(out: ^u64, a: ^u64, n: i64, b: ^u64, m: i64) -> u64 {
+    var carry: u64 = 0
+    loop i in 0..m {
+        let x = a[i]
+        let s = x -% b[i]
+        let t = s -% carry
+        carry = (s > x) as u64 | (t > s) as u64
+        out[i] = t
+    }
+    loop i in m..n {
+        let x = a[i]
+        out[i] = x -% carry
+        carry = (x < carry) as u64
+    }
+    return carry
+}
+
+// `out = a * by`, `out += a * by`, `out -= a * by`: what is carried out.
+fn mul_row(out: ^u64, a: ^u64, n: i64, by: u64, first: u64) -> u64 {
+    var carry = first
+    loop i in 0..n {
+        let x = a[i]
+        let low = x *% by
+        let s = low +% carry
+        carry = bits.mul_high(x, by) +% (s < low) as u64
+        out[i] = s
+    }
+    return carry
+}
+fn add_row(out: ^u64, a: ^u64, n: i64, by: u64) -> u64 {
+    var carry: u64 = 0
+    loop i in 0..n {
+        let x = a[i]
+        let low = x *% by
+        let s = low +% carry
+        let t = s +% out[i]
+        carry = bits.mul_high(x, by) +% (s < low) as u64 +% (t < s) as u64
+        out[i] = t
+    }
+    return carry
+}
+fn sub_row(out: ^u64, a: ^u64, n: i64, by: u64) -> u64 {
+    var carry: u64 = 0
+    loop i in 0..n {
+        let x = a[i]
+        let low = x *% by
+        let s = low +% carry
+        let o = out[i]
+        carry = bits.mul_high(x, by) +% (s < low) as u64 +% (o < s) as u64
+        out[i] = o -% s
+    }
+    return carry
+}
+
+fn mul_plain(out: ^u64, a: ^u64, n: i64, b: ^u64, m: i64) {
+    out[n] = mul_row(out, a, n, b[0], 0)
+    loop j in 1..m { out[n + j] = add_row(^out[j], a, n, b[j]) }
+}
+
+// From how many limbs three products of half the size are quicker than four, by timing.
+let HALVES: i64 = 32
+
+// Two of one length. `room` has 4 `n` limbs. (Karatsuba's way.)
+fn mul_even(out: ^u64, a: ^u64, b: ^u64, n: i64, room: ^u64) {
+    if n < HALVES {
+        mul_plain(out, a, n, b, n)
+        return
+    }
+    let low = n / 2
+    let high = n - low
+    // (a1 + a0)(b1 + b0) - a1 b1 - a0 b0 is the middle; the sums' carries are kept apart.
+    let (sa, sb, mid, rest) = (room, ^room[high], ^room[2 * high], ^room[4 * high])
+    let ca = add_rows(sa, ^a[low], high, a, low)
+    let cb = add_rows(sb, ^b[low], high, b, low)
+    mul_even(mid, sa, sb, high, rest)
+    var top = ca & cb
+    if ca != 0 { top += add_rows(^mid[high], ^mid[high], high, sb, high) }
+    if cb != 0 { top += add_rows(^mid[high], ^mid[high], high, sa, high) }
+    mul_even(out, a, b, low, rest)
+    mul_even(^out[2 * low], ^a[low], ^b[low], high, rest)
+    top -%= sub_rows(mid, mid, 2 * high, out, 2 * low)
+    top -%= sub_rows(mid, mid, 2 * high, ^out[2 * low], 2 * high)
+    let carry = add_rows(^out[low], ^out[low], 2 * n - low, mid, 2 * high)
+    var at = low + 2 * high
+    var more = top
+    loop more != 0 && at < 2 * n {
+        let s = out[at] +% more
+        more = (s < more) as u64
+        out[at] = s
+        at += 1
+    }
+    assert(carry == 0)
+}
+
+fn room_for(n: i64) -> i64 { return 8 * n + 512 }
+
+// Of any two, `n >= m >= 1`. `out` has `n + m`.
+fn mul_rows(out: ^u64, a: ^u64, n: i64, b: ^u64, m: i64, alloc: mem.Allocator) {
+    if m < HALVES {
+        mul_plain(out, a, n, b, m)
+        return
+    }
+    let space = room_for(m) + 2 * m
+    let room = mem.alloc_array[u64](alloc, space)
+    defer mem.free_array[u64](alloc, room, space)
+    let piece = ^room[room_for(m)]
+    // The longer in lengths of the shorter.
+    loop i in 0..n + m { out[i] = 0 }
+    var at = 0
+    loop at + m <= n {
+        mul_even(piece, ^a[at], b, m, room)
+        let _ = add_rows(^out[at], ^out[at], n + m - at, piece, 2 * m)
+        at += m
+    }
+    if at < n {
+        let rest = n - at
+        mul_rows(piece, b, m, ^a[at], rest, alloc)
+        let _ = add_rows(^out[at], ^out[at], n + m - at, piece, m + rest)
+    }
+}
+
+// `a` by one limb in place: what is left. By one product with 1 / `by`, worked out once, and one to put it right,
+// which is a third of the time of dividing (Möller and Granlund's way).
+fn div_row(a: ^u64, n: i64, by: u64) -> u64 {
+    if n <= 2 {
+        var left: u64 = 0
+        var i = n - 1
+        loop i >= 0 {
+            let (q, r) = math.div_wide(left, a[i], by)
+            a[i] = q
+            left = r
+            i -= 1
+        }
+        return left
+    }
+    let shift = bits.clz(by) as u64
+    let d = by << shift
+    let (inverse, _) = math.div_wide(~d, 0xFFFF_FFFF_FFFF_FFFF, d)
+    // All of it is moved up by as much as the divisor was, a limb with the bits of the next.
+    var left = if shift > 0 { a[n - 1] >> (64 - shift) } else { 0 }
+    var i = n - 1
+    loop i >= 0 {
+        let u = if shift > 0 && i > 0 { a[i] << shift | a[i - 1] >> (64 - shift) } else { a[i] << shift }
+        let (h, l) = math.mul_wide(inverse, left)
+        let low = l +% u
+        var q = h +% left +% (low < l) as u64 +% 1
+        var r = u -% q *% d
+        if r > low {
+            q -%= 1
+            r = r +% d
+        }
+        if r >= d {
+            q +%= 1
+            r -= d
+        }
+        a[i] = q
+        left = r
+        i -= 1
+    }
+    return left >> shift
+}
+
+// `a`, of `n + k` limbs, by `b`, of `n` with its highest bit set; the first `n` of `a` from the top less than `b`.
+// `q` has `k`, and what is left stays in the lowest `n` of `a`. (Knuth's way.)
+fn div_plain(q: ^u64, a: ^u64, b: ^u64, n: i64, k: i64) {
+    let (top, next) = (b[n - 1], if n > 1 { b[n - 2] } else { 0 })
+    var j = k - 1
+    loop j >= 0 {
+        let (u2, u1, u0) = (a[j + n], a[j + n - 1], if n > 1 { a[j + n - 2] } else { 0 })
+        var guess: u64 = 0xFFFF_FFFF_FFFF_FFFF
+        if u2 < top {
+            let (g, r) = math.div_wide(u2, u1, top)
+            guess = g
+            var left = r
+            // By the next limb too, it is right or one too large.
+            loop _ in 0..2 {
+                let (hi, lo) = math.mul_wide(guess, next)
+                if hi < left || hi == left && lo <= u0 { break }
+                guess -= 1
+                left = left +% top
+                if left < top { break }
+            }
+        }
+        let carry = sub_row(^a[j], b, n, guess)
+        a[j + n] = u2 -% carry
+        if u2 < carry {
+            guess -= 1
+            a[j + n] = a[j + n] +% add_rows(^a[j], ^a[j], n, b, n)
+        }
+        q[j] = guess
+        j -= 1
+    }
+}
+
+let DIVIDE_HALVES: i64 = 90
+
+// As `div_plain`, `k <= n`: the quotient by its upper half and its lower, so that most of the work is products.
+// (Burnikel and Ziegler's way.) `room` has `n + k`.
+fn div_even(q: ^u64, a: ^u64, b: ^u64, n: i64, k: i64, room: ^u64, alloc: mem.Allocator) {
+    if k < DIVIDE_HALVES {
+        div_plain(q, a, b, n, k)
+        return
+    }
+    if k < n {
+        // By as many of the highest limbs of `b` as the quotient has, and then put right by the rest.
+        let low = n - k
+        let (above, top) = (^a[n], ^b[low])
+        if !less(above[0..k], top[0..k]) {
+            // The largest that `k` limbs hold: `a` less so many `b` is `a` less one `b` further up, and one more.
+            loop i in 0..k { q[i] = 0xFFFF_FFFF_FFFF_FFFF }
+            let _ = sub_rows(^a[k], ^a[k], n, b, n)
+            a[n] = a[n] +% add_rows(a, a, n, b, n)
+        } else {
+            div_even(q, ^a[low], ^b[low], k, k, room, alloc)
+            if low >= k { mul_rows(room, b, low, q, k, alloc) } else { mul_rows(room, q, k, b, low, alloc) }
+            let c = sub_rows(a, a, n, room, n)
+            a[n] = 0 -% c
+        }
+        // It was too large by one or two: what is left is below 0, which shows in the limb above.
+        loop a[n] != 0 {
+            var i = 0
+            loop q[i] == 0 {
+                q[i] = 0xFFFF_FFFF_FFFF_FFFF
+                i += 1
+            }
+            q[i] -= 1
+            a[n] = a[n] +% add_rows(a, a, n, b, n)
+        }
+        return
+    }
+    let low = k / 2
+    let high = k - low
+    // Each half is a quotient of `n` limbs too few, and the case above.
+    div_even(^q[low], ^a[low], b, n, high, room, alloc)
+    div_even(q, a, b, n, low, room, alloc)
+}
+
+// `a` of `n + k` by `b` of `n`, both as `div_plain` wants them.
+fn div_rows(q: ^u64, a: ^u64, b: ^u64, n: i64, k: i64, alloc: mem.Allocator) {
+    if n < DIVIDE_HALVES || k < DIVIDE_HALVES {
+        div_plain(q, a, b, n, k)
+        return
+    }
+    let room = mem.alloc_array[u64](alloc, 2 * n)
+    defer mem.free_array[u64](alloc, room, 2 * n)
+    var at = k
+    loop at > 0 {
+        let part = if at % n == 0 { n } else { at % n }
+        at -= part
+        div_even(^q[at], ^a[at], b, n, part, room, alloc)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Made and asked
+// ---------------------------------------------------------------------------
+
+fn trim(a: *Big) {
+    var n = a.limbs.len
+    loop n > 0 && a.limbs.ptr[n - 1] == 0 { n -= 1 }
+    a.limbs.truncate(n)
+    if n == 0 { a.neg = false }
+}
+
+fn sized(alloc: mem.Allocator, n: i64) -> Big {
+    var limbs = vec.Vec.with_capacity[u64](alloc, n)
+    limbs.len = n
+    return Big { limbs, neg: false }
+}
+
+/// From a whole number of any kind.
+up fn Big.of[T](alloc: mem.Allocator, x: T) -> Big {
+    var out = Big { limbs: vec.Vec.new[u64](alloc), neg: x < 0 as T }
+    if x != 0 as T { out.limbs.push(if x < 0 as T { 0 -% (x as i64) as u64 } else { x as u64 }) }
+    return out
+}
+up fn Big.clone(a: *Big) -> Big {
+    var out = sized(a.limbs.alloc, a.limbs.len)
+    loop i in 0..a.limbs.len { out.limbs.ptr[i] = a.limbs.ptr[i] }
+    out.neg = a.neg
+    return out
+}
+up fn Big.free(a: *Big) {
+    a.limbs.free()
+    a.neg = false
+}
+
+up fn Big.is_zero(a: *Big) -> bool { return a.limbs.len == 0 }
+up fn Big.is_odd(a: *Big) -> bool { return a.limbs.len > 0 && (a.limbs.ptr[0] & 1) == 1 }
+/// How many bits its size takes: 0 for 0, 3 for 5 and -5.
+up fn Big.bits(a: *Big) -> i64 {
+    let n = a.limbs.len
+    return if n == 0 { 0 } else { n * 64 - bits.clz(a.limbs.ptr[n - 1]) }
+}
+/// Bit `i` of its size.
+up fn Big.bit(a: *Big, i: i64) -> bool {
+    return i / 64 < a.limbs.len && (a.limbs.ptr[i / 64] >> (i % 64) as u64 & 1) == 1
+}
+
+fn compare_sizes(a: *Big, b: *Big) -> i64 {
+    if a.limbs.len != b.limbs.len { return if a.limbs.len < b.limbs.len { -1 } else { 1 } }
+    if less(a.limbs.slice(), b.limbs.slice()) { return -1 }
+    return if less(b.limbs.slice(), a.limbs.slice()) { 1 } else { 0 }
+}
+/// -1, 0 or 1.
+up fn Big.compare(a: *Big, b: *Big) -> i64 {
+    if a.neg != b.neg { return if a.neg { -1 } else { 1 } }
+    let c = compare_sizes(a, b)
+    return if a.neg { -c } else { c }
+}
+
+/// As a whole number of type `T`, or null where it does not fit.
+up fn Big.to_int[T](a: *Big) -> ?T {
+    if a.limbs.len == 0 { return 0 as T }
+    if a.limbs.len > 1 { return null }
+    let x = a.limbs.ptr[0]
+    if a.neg {
+        if x > 0x8000_0000_0000_0000 { return null }
+        let y = 0 -% x as i64
+        return if y as T as i64 == y && (y as T) < 0 as T { y as T } else { null }
+    }
+    return if x as T as u64 == x && x as T > 0 as T { x as T } else { null }
+}
+
+/// The nearest float, a tie to the even one; an infinity past the largest.
+up fn Big.to_f64(a: *Big) -> f64 {
+    let n = a.bits()
+    if n == 0 { return 0.0 }
+    if n > 1024 { return if a.neg { -math.INF } else { math.INF } }
+    // The highest 64 bits, the last of them told whether anything is under it.
+    var top: u64 = 0
+    let from = n - 64
+    if from <= 0 { top = a.limbs.ptr[0] } else {
+        let (limb, shift) = (from / 64, (from % 64) as u64)
+        top = a.limbs.ptr[limb] >> shift
+        if shift > 0 { top = top | a.limbs.ptr[limb + 1] << (64 - shift) }
+        var under = shift > 0 && a.limbs.ptr[limb] << (64 - shift) != 0
+        loop i in 0..limb { under = under || a.limbs.ptr[i] != 0 }
+        if under { top = top | 1 }
+    }
+    let x = math.ldexp(top as f64, math.max(from, 0))
+    return if a.neg { -x } else { x }
+}
+
+/// The whole part of a float, exactly; null for an infinity or a NaN.
+up fn Big.from_f64(alloc: mem.Allocator, x: f64) -> ?Big {
+    if !math.is_finite(x) { return null }
+    let (part, power) = math.frexp(math.abs(math.trunc(x)))
+    if power <= 64 {
+        var small = Big.of(alloc, math.abs(math.trunc(x)) as u64)
+        small.neg = x < 0.0 && !small.is_zero()
+        return small
+    }
+    var out = sized(alloc, (power + 63) / 64)
+    loop i in 0..out.limbs.len { out.limbs.ptr[i] = 0 }
+    let (digits, from) = (math.ldexp(part, 53) as u64, power - 53)
+    out.limbs.ptr[from / 64] = digits << (from % 64) as u64
+    if from % 64 > 11 { out.limbs.ptr[from / 64 + 1] = digits >> (64 - from % 64) as u64 }
+    out.neg = x < 0.0
+    trim(&out)
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Sums and products
+// ---------------------------------------------------------------------------
+
+// `a + b`, or less `b` where `take` says so.
+fn sum(a: *Big, b: *Big, take: bool) -> Big {
+    let neg = b.neg != take
+    let (big, small, sign) = if compare_sizes(a, b) >= 0 { (a, b, a.neg) } else { (b, a, neg) }
+    let n = big.limbs.len
+    var out = sized(a.limbs.alloc, n + 1)
+    out.limbs.ptr[n] = 0
+    if a.neg == neg { out.limbs.ptr[n] = add_rows(out.limbs.ptr, big.limbs.ptr, n, small.limbs.ptr, small.limbs.len) } else {
+        let _ = sub_rows(out.limbs.ptr, big.limbs.ptr, n, small.limbs.ptr, small.limbs.len)
+    }
+    out.neg = sign
+    trim(&out)
+    return out
+}
+
+up fn Big.add(a: *Big, b: *Big) -> Big { return sum(a, b, false) }
+up fn Big.sub(a: *Big, b: *Big) -> Big { return sum(a, b, true) }
+up fn Big.neg(a: *Big) -> Big {
+    var out = a.clone()
+    out.neg = !a.neg && !a.is_zero()
+    return out
+}
+
+fn sum_in(a: *Big, b: *Big, take: bool) {
+    let neg = b.neg != take
+    // Only where the size grows from its own or falls and stays on its side is there nothing to move.
+    if a.neg == neg && a.limbs.len >= b.limbs.len {
+        let carry = add_rows(a.limbs.ptr, a.limbs.ptr, a.limbs.len, b.limbs.ptr, b.limbs.len)
+        if carry != 0 { a.limbs.push(carry) }
+        return
+    }
+    if a.neg != neg && compare_sizes(a, b) >= 0 {
+        let _ = sub_rows(a.limbs.ptr, a.limbs.ptr, a.limbs.len, b.limbs.ptr, b.limbs.len)
+        trim(a)
+        return
+    }
+    let out = sum(a, b, take)
+    a.free()
+    a.* = out
+}
+/// `a = a + b`, in `a`'s own memory where it has room.
+up fn Big.add_in(a: *Big, b: *Big) { sum_in(a, b, false) }
+/// `a = a - b`.
+up fn Big.sub_in(a: *Big, b: *Big) { sum_in(a, b, true) }
+/// `a = a * by + more`, both added to its size.
+up fn Big.mul_in(a: *Big, by: u64, more: u64) {
+    let carry = mul_row(a.limbs.ptr, a.limbs.ptr, a.limbs.len, by, more)
+    if carry != 0 { a.limbs.push(carry) }
+    trim(a)
+}
+
+up fn Big.mul(a: *Big, b: *Big) -> Big {
+    let (p, q) = if a.limbs.len >= b.limbs.len { (a, b) } else { (b, a) }
+    if q.limbs.len == 0 { return Big { limbs: vec.Vec.new[u64](a.limbs.alloc), neg: false } }
+    var out = sized(a.limbs.alloc, p.limbs.len + q.limbs.len)
+    mul_rows(out.limbs.ptr, p.limbs.ptr, p.limbs.len, q.limbs.ptr, q.limbs.len, a.limbs.alloc)
+    out.neg = a.neg != b.neg
+    trim(&out)
+    return out
+}
+
+/// Times 2 to the `n`; below 0, divided by it and rounded down, as `>>` of an `i64` is.
+up fn Big.shift(a: *Big, n: i64) -> Big {
+    if a.is_zero() || n == 0 { return a.clone() }
+    if n > 0 {
+        let (limbs, by) = (n / 64, (n % 64) as u64)
+        var out = sized(a.limbs.alloc, a.limbs.len + limbs + 1)
+        loop i in 0..out.limbs.len { out.limbs.ptr[i] = 0 }
+        loop i in 0..a.limbs.len {
+            out.limbs.ptr[i + limbs] = out.limbs.ptr[i + limbs] | a.limbs.ptr[i] << by
+            if by > 0 { out.limbs.ptr[i + limbs + 1] = a.limbs.ptr[i] >> (64 - by) }
+        }
+        out.neg = a.neg
+        trim(&out)
+        return out
+    }
+    let (limbs, by) = (-n / 64, (-n % 64) as u64)
+    let len = math.max(a.limbs.len - limbs, 0)
+    var out = sized(a.limbs.alloc, len)
+    var lost = false
+    loop i in 0..math.min(limbs, a.limbs.len) { lost = lost || a.limbs.ptr[i] != 0 }
+    if len > 0 && by > 0 { lost = lost || a.limbs.ptr[limbs] << (64 - by) != 0 }
+    loop i in 0..len {
+        let above = if by > 0 && i + limbs + 1 < a.limbs.len { a.limbs.ptr[i + limbs + 1] << (64 - by) } else { 0 }
+        out.limbs.ptr[i] = a.limbs.ptr[i + limbs] >> by | above
+    }
+    out.neg = a.neg
+    trim(&out)
+    if a.neg && lost {
+        var one = Big.of(a.limbs.alloc, 1)
+        out.sub_in(&one)
+        one.free()
+    }
+    return out
+}
+
+// Limb `i` as if written with a sign that goes on for ever: `carry` is 1 until a limb that is not 0.
+fn signed_limb(a: *Big, i: i64, carry: *u64) -> u64 {
+    let x = if i < a.limbs.len { a.limbs.ptr[i] } else { 0 }
+    if !a.neg { return x }
+    let y = ~x +% carry.*
+    carry.* = (y < carry.*) as u64
+    return y
+}
+fn joined(a: *Big, b: *Big, which: i64) -> Big {
+    let n = math.max(a.limbs.len, b.limbs.len) + 1
+    var out = sized(a.limbs.alloc, n)
+    var ca: u64 = 1
+    var cb: u64 = 1
+    loop i in 0..n {
+        let (x, y) = (signed_limb(a, i, &ca), signed_limb(b, i, &cb))
+        out.limbs.ptr[i] = if which == 0 { x & y } else if which == 1 { x | y } else { x ^ y }
+    }
+    if out.limbs.ptr[n - 1] >> 63 == 1 {
+        var carry: u64 = 1
+        loop i in 0..n {
+            out.limbs.ptr[i] = ~out.limbs.ptr[i] +% carry
+            carry = (out.limbs.ptr[i] < carry) as u64
+        }
+        out.neg = true
+    }
+    trim(&out)
+    return out
+}
+/// Bit by bit, one below 0 as if its sign went on for ever, as an `i64`'s does.
+up fn Big.and(a: *Big, b: *Big) -> Big { return joined(a, b, 0) }
+up fn Big.or(a: *Big, b: *Big) -> Big { return joined(a, b, 1) }
+up fn Big.xor(a: *Big, b: *Big) -> Big { return joined(a, b, 2) }
+
+// ---------------------------------------------------------------------------
+// Division
+// ---------------------------------------------------------------------------
+
+/// The quotient, rounded toward 0, and what is left, which has the sign of `a`, as `/` and `%` give them.
+/// Dividing by 0 stops the program.
+up fn Big.div_rem(a: *Big, b: *Big) -> (Big, Big) {
+    let alloc = a.limbs.alloc
+    let n = b.limbs.len
+    assert(n > 0)
+    if a.limbs.len < n { return (Big { limbs: vec.Vec.new[u64](alloc), neg: false }, a.clone()) }
+    if n == 1 {
+        var q = a.clone()
+        let left = div_row(q.limbs.ptr, q.limbs.len, b.limbs.ptr[0])
+        q.neg = a.neg != b.neg
+        trim(&q)
+        var r = Big.of(alloc, left)
+        r.neg = a.neg && left != 0
+        return (q, r)
+    }
+    // So that the highest bit of `b` is set.
+    let by = bits.clz(b.limbs.ptr[n - 1])
+    var low = b.shift(by)
+    defer low.free()
+    var left = a.shift(by)
+    let k = a.limbs.len + 1 - n
+    loop left.limbs.len < n + k { left.limbs.push(0) }
+    var q = sized(alloc, k)
+    div_rows(q.limbs.ptr, left.limbs.ptr, low.limbs.ptr, n, k, alloc)
+    q.neg = a.neg != b.neg
+    trim(&q)
+    left.neg = false
+    trim(&left)
+    let r = left.shift(-by)
+    left.free()
+    var out = r
+    out.neg = a.neg && !out.is_zero()
+    return (q, out)
+}
+/// `a = a / by`, rounded toward 0, and what is left of its size.
+up fn Big.div_in(a: *Big, by: u64) -> u64 {
+    assert(by > 0)
+    let left = div_row(a.limbs.ptr, a.limbs.len, by)
+    trim(a)
+    return left
+}
+up fn Big.div(a: *Big, b: *Big) -> Big {
+    let both = a.div_rem(b)
+    var left = both.1
+    left.free()
+    return both.0
+}
+up fn Big.rem(a: *Big, b: *Big) -> Big {
+    let both = a.div_rem(b)
+    var q = both.0
+    q.free()
+    return both.1
+}
+/// What is left of `a`, from 0 on and below `m`, which is above 0.
+up fn Big.mod(a: *Big, m: *Big) -> Big {
+    assert(!m.neg)
+    var r = a.rem(m)
+    if r.neg { r.add_in(m) }
+    return r
+}
+
+// ---------------------------------------------------------------------------
+// Powers and roots
+// ---------------------------------------------------------------------------
+
+up fn Big.pow(a: *Big, n: i64) -> Big {
+    assert(n >= 0)
+    var out = Big.of(a.limbs.alloc, 1)
+    var i = 63 - bits.clz(n)
+    loop i >= 0 {
+        let twice = out.mul(&out)
+        out.free()
+        out = twice
+        if (n >> i & 1) == 1 {
+            let more = out.mul(a)
+            out.free()
+            out = more
+        }
+        i -= 1
+    }
+    return out
+}
+
+/// The `k`th root, rounded toward 0, of a number that is not below 0 unless `k` is odd.
+up fn Big.root(a: *Big, k: i64) -> Big {
+    assert(k > 0 && (!a.neg || k % 2 == 1))
+    let alloc = a.limbs.alloc
+    if k == 1 || a.is_zero() { return a.clone() }
+    var size = a.clone()
+    size.neg = false
+    defer size.free()
+    // Down from above by Newton's steps, which stop falling at the root. The first is good to some 40 bits
+    // where it comes from a float.
+    var one = Big.of(alloc, 1)
+    defer one.free()
+    var x = one.shift((a.bits() + k - 1) / k)
+    if a.bits() < 1000 {
+        let near = Big.from_f64(alloc, math.pow(size.to_f64(), 1.0 / k as f64) * (1.0 + 1e-12) + 2.0)
+        if near != null && k < 60 {
+            x.free()
+            x = near
+        }
+    }
+    loop {
+        // ((k - 1) x + a / x^(k-1)) / k
+        var power = x.pow(k - 1)
+        var part = size.div(&power)
+        power.free()
+        var next = x.clone()
+        next.mul_in((k - 1) as u64, 0)
+        next.add_in(&part)
+        part.free()
+        let _ = div_row(next.limbs.ptr, next.limbs.len, k as u64)
+        trim(&next)
+        if next.compare(&x) >= 0 {
+            next.free()
+            break
+        }
+        x.free()
+        x = next
+    }
+    x.neg = a.neg
+    return x
+}
+/// The square root, rounded down, of a number not below 0.
+up fn Big.sqrt(a: *Big) -> Big {
+    assert(!a.neg)
+    let alloc = a.limbs.alloc
+    if a.is_zero() { return a.clone() }
+    // Each step has twice the digits of the one before, and divides numbers no longer than those (Dickinson's): the first ones in one limb.
+    let c = (a.bits() - 1) / 2
+    var s = 63 - bits.clz(c as u64 | 1)
+    var (d, small) = (0, 1 as u64)
+    loop s >= 0 && c >> s as u64 < 31 {
+        let e = d
+        d = c >> s as u64
+        if d == 0 {
+            s -= 1
+            continue
+        }
+        var top = a.shift(e + d - 1 - 2 * c)
+        small = (small << (d - e - 1) as u64) + top.limbs.ptr[0] / small
+        top.free()
+        s -= 1
+    }
+    var out = Big.of(alloc, small)
+    loop s >= 0 {
+        let e = d
+        d = c >> s as u64
+        var (top, high) = (a.shift(e + d - 1 - 2 * c), out.shift(d - e - 1))
+        let more = top.div(&out)
+        out.free()
+        top.free()
+        high.add_in(&more)
+        var left = more
+        left.free()
+        out = high
+        s -= 1
+    }
+    var square = out.mul(&out)
+    if square.compare(a) > 0 {
+        var one = Big.of(alloc, 1)
+        out.sub_in(&one)
+        one.free()
+    }
+    square.free()
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Common divisors, and to a modulus
+// ---------------------------------------------------------------------------
+
+// `a * by + b * times`, which is not below 0; the two are not, and one of `by` and `times` is.
+fn combined(a: *Big, by: i64, b: *Big, times: i64) -> Big {
+    var (x, y) = (a.clone(), b.clone())
+    x.mul_in(math.abs(by) as u64, 0)
+    y.mul_in(math.abs(times) as u64, 0)
+    if by < 0 { x.neg = !x.is_zero() }
+    if times < 0 { y.neg = !y.is_zero() }
+    x.add_in(&y)
+    y.free()
+    return x
+}
+
+/// The largest that divides both, 0 for two zeros.
+up fn Big.gcd(a: *Big, b: *Big) -> Big {
+    var (x, y) = (a.clone(), b.clone())
+    x.neg = false
+    y.neg = false
+    if x.compare(&y) < 0 {
+        let z = x
+        x = y
+        y = z
+    }
+    loop !y.is_zero() {
+        if x.limbs.len == 1 {
+            let g = Big.of(a.limbs.alloc, math.gcd(x.limbs.ptr[0], y.limbs.ptr[0]))
+            x.free()
+            y.free()
+            return g
+        }
+        // The steps that the highest 62 bits of both decide, done at once on two rows. (Lehmer's way.)
+        let from = x.bits() - 62
+        var (hx, hy) = (x.shift(-from), y.shift(-from))
+        var (p, q) = (hx.limbs.ptr[0] as i64, if hy.is_zero() { 0 as i64 } else { hy.limbs.ptr[0] as i64 })
+        hx.free()
+        hy.free()
+        var (a0, b0, a1, b1) = (1, 0, 0, 1)
+        loop q + a1 != 0 && q + b1 != 0 {
+            let t = (p + a0) / (q + a1)
+            if t != (p + b0) / (q + b1) || t >= 1 << 31 { break }
+            let (a2, b2, r) = (a0 - t * a1, b0 - t * b1, p - t * q)
+            if math.abs(a2) >= 1 << 31 || math.abs(b2) >= 1 << 31 { break }
+            a0 = a1
+            a1 = a2
+            b0 = b1
+            b1 = b2
+            p = q
+            q = r
+        }
+        if b0 == 0 {
+            let r = x.rem(&y)
+            x.free()
+            x = y
+            y = r
+            continue
+        }
+        // x = a0 x + b0 y and y = a1 x + b1 y, of each pair one below 0.
+        let (u, v) = (combined(&x, a0, &y, b0), combined(&x, a1, &y, b1))
+        x.free()
+        y.free()
+        x = u
+        y = v
+    }
+    y.free()
+    return x
+}
+
+/// `(g, x, y)`: the largest that divides both, not below 0, and `a * x + b * y == g`.
+up fn Big.bezout(a: *Big, b: *Big) -> (Big, Big, Big) {
+    let alloc = a.limbs.alloc
+    var (r0, r1) = (a.clone(), b.clone())
+    var (x0, x1) = (Big.of(alloc, 1), Big.of(alloc, 0))
+    loop !r1.is_zero() {
+        let both = r0.div_rem(&r1)
+        var q = both.0
+        r0.free()
+        r0 = r1
+        r1 = both.1
+        var part = q.mul(&x1)
+        q.free()
+        let x2 = x0.sub(&part)
+        part.free()
+        x0.free()
+        x0 = x1
+        x1 = x2
+    }
+    r1.free()
+    x1.free()
+    if r0.neg {
+        r0.neg = false
+        x0.neg = !x0.neg && !x0.is_zero()
+    }
+    // y = (g - a x) / b
+    var y = Big.of(alloc, 0)
+    if !b.is_zero() {
+        var part = a.mul(&x0)
+        var rest = r0.sub(&part)
+        y = rest.div(b)
+        part.free()
+        rest.free()
+    }
+    return (r0, x0, y)
+}
+
+/// The number that `a` times it is 1 to the modulus `m`, or null where none is.
+up fn Big.inverse(a: *Big, m: *Big) -> ?Big {
+    var (g, x, y) = a.bezout(m)
+    defer {
+        g.free()
+        x.free()
+        y.free()
+    }
+    if g.limbs.len != 1 || g.limbs.ptr[0] != 1 { return null }
+    return x.mod(m)
+}
+
+// `out = a b / 2^(64 n)` to the odd modulus `m`, of `n` limbs each, below it. `room` has 2 n + 2. (Montgomery's way:
+// a limb at a time is made 0 from below by adding the modulus, so nothing is divided.)
+fn mul_reduced(out: ^u64, a: ^u64, b: ^u64, m: ^u64, n: i64, turn: u64, room: ^u64) {
+    loop i in 0..n + 2 { room[i] = 0 }
+    var at = 0
+    // The window over `room` moves up by one limb for each limb of `a`.
+    loop i in 0..n {
+        room[at + n + 1] = 0
+        let c = add_row(^room[at], b, n, a[i])
+        let s = room[at + n] +% c
+        room[at + n + 1] = (s < c) as u64
+        room[at + n] = s
+        let d = add_row(^room[at], m, n, room[at] *% turn)
+        let t = room[at + n] +% d
+        room[at + n + 1] += (t < d) as u64
+        room[at + n] = t
+        at += 1
+    }
+    let top = ^room[at]
+    if top[n] != 0 || !less(top[0..n], m[0..n]) { let _ = sub_rows(out, top, n, m, n) } else { loop i in 0..n { out[i] = top[i] } }
+}
+
+/// `a` to the power `n`, not below 0, to the modulus `m`, above 0: from 0 on and below `m`.
+up fn Big.pow_mod(a: *Big, n: *Big, m: *Big) -> Big {
+    assert(!n.neg && !m.neg && !m.is_zero())
+    let alloc = a.limbs.alloc
+    var base = a.mod(m)
+    let len = m.limbs.len
+    if !m.is_odd() {
+        var one = Big.of(alloc, 1)
+        var out = one.mod(m)
+        one.free()
+        var i = n.bits() - 1
+        loop i >= 0 {
+            var twice = out.mul(&out)
+            out.free()
+            out = twice.mod(m)
+            twice.free()
+            if n.bit(i) {
+                var more = out.mul(&base)
+                out.free()
+                out = more.mod(m)
+                more.free()
+            }
+            i -= 1
+        }
+        base.free()
+        return out
+    }
+    // -1 / m to 2^64, by Newton's steps: 5 bits are right, then 10, and so on.
+    let m0 = m.limbs.ptr[0]
+    var turn = (m0 *% 3) ^ 2
+    loop _ in 0..4 { turn = turn *% (2 -% m0 *% turn) }
+    turn = 0 -% turn
+    // Sixteen powers, each times 2^(64 len) as all are kept while at it.
+    let space = 18 * len + 2 * len + 4
+    let room = mem.alloc_array[u64](alloc, space)
+    defer mem.free_array[u64](alloc, room, space)
+    let (acc, rest) = (^room[16 * len], ^room[18 * len])
+    var lifted = base.shift(64 * len)
+    base.free()
+    var one = Big.of(alloc, 1)
+    var unit = one.shift(64 * len)
+    one.free()
+    loop which in 0..2 {
+        let from = if which == 0 { &unit } else { &lifted }
+        var r = from.mod(m)
+        loop i in 0..len { room[which * len + i] = if i < r.limbs.len { r.limbs.ptr[i] } else { 0 } }
+        r.free()
+    }
+    unit.free()
+    lifted.free()
+    loop k in 2..16 { mul_reduced(^room[k * len], ^room[(k - 1) * len], ^room[len], m.limbs.ptr, len, turn, rest) }
+    loop i in 0..len { acc[i] = room[i] }
+    var at = (n.bits() + 3) / 4 - 1
+    loop at >= 0 {
+        loop _ in 0..4 { mul_reduced(acc, acc, acc, m.limbs.ptr, len, turn, rest) }
+        let four = (n.limbs.ptr[at / 16] >> (at % 16 * 4) as u64 & 15) as i64
+        if four > 0 { mul_reduced(acc, acc, ^room[four * len], m.limbs.ptr, len, turn, rest) }
+        at -= 1
+    }
+    // Times 1, which takes the 2^(64 len) away.
+    let plain = ^room[17 * len]
+    loop i in 0..len { plain[i] = if i == 0 { 1 } else { 0 } }
+    var out = sized(alloc, len)
+    mul_reduced(out.limbs.ptr, acc, plain, m.limbs.ptr, len, turn, rest)
+    trim(&out)
+    return out
+}
+
+let SMALL: [30]u64 = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97, 101, 103, 107, 109, 113]
+
+// Whether `a / n` is a square's place: 1, -1 or 0, for a small `a` and an odd `n` above 0. (Jacobi's symbol.)
+fn jacobi(a: i64, n: *Big) -> i64 {
+    let low = n.limbs.ptr[0]
+    var sign = 1
+    var x = math.abs(a) as u64
+    if a < 0 && low % 4 == 3 { sign = -sign }
+    if x == 0 { return if n.limbs.len == 1 && low == 1 { 1 } else { 0 } }
+    let twos = bits.ctz(x)
+    x >>= twos as u64
+    if twos % 2 == 1 && (low % 8 == 3 || low % 8 == 5) { sign = -sign }
+    if x == 1 { return sign }
+    if x % 4 == 3 && low % 4 == 3 { sign = -sign }
+    // Now n over x, both of one limb.
+    var copy = n.clone()
+    var y = x
+    x = div_row(copy.limbs.ptr, copy.limbs.len, y)
+    copy.free()
+    loop x != 0 {
+        let more = bits.ctz(x)
+        x >>= more as u64
+        if more % 2 == 1 && (y % 8 == 3 || y % 8 == 5) { sign = -sign }
+        if x % 4 == 3 && y % 4 == 3 { sign = -sign }
+        let z = y % x
+        y = x
+        x = z
+    }
+    return if y == 1 { sign } else { 0 }
+}
+
+// Half of `a`, or of `a + n` where it is odd.
+fn halved(a: Big, n: *Big) -> Big {
+    var x = a
+    if x.is_odd() { x.add_in(n) }
+    let out = x.shift(-1)
+    x.free()
+    return out
+}
+fn mul_to(a: *Big, b: *Big, n: *Big) -> Big {
+    var p = a.mul(b)
+    let out = p.mod(n)
+    p.free()
+    return out
+}
+
+/// Whether it is a prime. By Fermat's test to base 2 and Lucas' (Baillie and PSW's): no number that is not a prime
+/// is known to pass both, nor is it proved that none does; below 2^64 it is certain.
+up fn Big.is_prime(n: *Big) -> bool {
+    if n.neg || n.limbs.len == 0 { return false }
+    loop p in SMALL[..] {
+        var copy = n.clone()
+        let left = div_row(copy.limbs.ptr, copy.limbs.len, p)
+        copy.free()
+        if left == 0 { return n.limbs.len == 1 && n.limbs.ptr[0] == p }
+    }
+    if n.limbs.len == 1 && n.limbs.ptr[0] < 113 * 113 { return n.limbs.ptr[0] > 1 }
+    let alloc = n.limbs.alloc
+    var one = Big.of(alloc, 1)
+    var two = Big.of(alloc, 2)
+    var less_one = n.sub(&one)
+    defer {
+        one.free()
+        two.free()
+        less_one.free()
+    }
+    // n - 1 = d 2^s: 2^d is 1, or one of its squares -1.
+    var s = 0
+    loop !less_one.bit(s) { s += 1 }
+    var d = less_one.shift(-s)
+    var x = two.pow_mod(&d, n)
+    d.free()
+    var good = x.compare(&one) == 0 || x.compare(&less_one) == 0
+    loop i in 1..s { if !good {
+        let y = mul_to(&x, &x, n)
+        x.free()
+        x = y
+        good = x.compare(&less_one) == 0
+    } }
+    x.free()
+    if !good { return false }
+    // Lucas' own, with the first of 5, -7, 9, -11... that is no square to n. A square has none.
+    var root = n.sqrt()
+    var square = root.mul(&root)
+    let same = square.compare(n) == 0
+    root.free()
+    square.free()
+    if same { return false }
+    var big_d = 5
+    loop {
+        let j = jacobi(big_d, n)
+        if j == -1 { break }
+        if j == 0 { return false }
+        big_d = if big_d > 0 { -big_d - 2 } else { -big_d + 2 }
+    }
+    // P = 1, Q = (1 - D) / 4. n + 1 = d 2^s: U of d is 0, or V of d 2^r is.
+    var q_start = Big.of(alloc, (1 - big_d) / 4)
+    let start = q_start.mod(n)
+    q_start.free()
+    var step = Big.of(alloc, big_d)
+    let dd = step.mod(n)
+    step.free()
+    var (qk, dn) = (start.clone(), dd)
+    var first_q = start
+    var more_one = n.add(&one)
+    s = 0
+    loop !more_one.bit(s) { s += 1 }
+    d = more_one.shift(-s)
+    more_one.free()
+    var (u, v) = (Big.of(alloc, 1), Big.of(alloc, 1))
+    var i = d.bits() - 2
+    loop i >= 0 {
+        let u2 = mul_to(&u, &v, n)
+        var vv = v.mul(&v)
+        vv.sub_in(&qk)
+        vv.sub_in(&qk)
+        let v2 = vv.mod(n)
+        vv.free()
+        let q2 = mul_to(&qk, &qk, n)
+        u.free()
+        v.free()
+        qk.free()
+        u = u2
+        v = v2
+        qk = q2
+        if d.bit(i) {
+            // U of one more is (U + V) / 2, V of one more (D U + V) / 2.
+            var du = dn.mul(&u)
+            du.add_in(&v)
+            u.add_in(&v)
+            let (un, vn) = (halved(u, n), halved(du, n))
+            var (up_to, vp_to) = (un, vn)
+            u = up_to.mod(n)
+            v = vp_to.mod(n)
+            up_to.free()
+            vp_to.free()
+            let q3 = mul_to(&qk, &first_q, n)
+            qk.free()
+            qk = q3
+        }
+        i -= 1
+    }
+    good = u.is_zero() || v.is_zero()
+    loop r in 1..s { if !good {
+        var vv = v.mul(&v)
+        vv.sub_in(&qk)
+        vv.sub_in(&qk)
+        v.free()
+        v = vv.mod(n)
+        vv.free()
+        let q2 = mul_to(&qk, &qk, n)
+        qk.free()
+        qk = q2
+        good = v.is_zero()
+    } }
+    u.free()
+    v.free()
+    qk.free()
+    dn.free()
+    first_q.free()
+    d.free()
+    return good
+}
+
+// ---------------------------------------------------------------------------
+// Text
+// ---------------------------------------------------------------------------
+
+let DIGITS: str = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+// How many digits of a base fit in 64 bits, and the base to that power.
+fn chunk(base: i64) -> (i64, u64) {
+    var (n, p) = (1, base as u64)
+    loop p <= 0xFFFF_FFFF_FFFF_FFFF / base as u64 {
+        p *= base as u64
+        n += 1
+    }
+    return (n, p)
+}
+
+// base^(chunk 2^i), each the square of the last, up to the one of about half of `limbs`.
+fn powers(alloc: mem.Allocator, base: i64, limbs: i64) -> vec.Vec[Big] {
+    var out = vec.Vec.new[Big](alloc)
+    out.push(Big.of(alloc, chunk(base).1))
+    loop out.ptr[out.len - 1].limbs.len * 2 <= limbs + 1 {
+        let last = &out.ptr[out.len - 1]
+        out.push(last.mul(last))
+    }
+    return out
+}
+fn free_powers(p: *vec.Vec[Big]) {
+    loop i in 0..p.len { p.ptr[i].free() }
+    p.free()
+}
+
+let TEXT_HALVES: i64 = 30
+
+// Writes the size of `a`, which is lost, in exactly `out.len` places, with zeros in front.
+fn write_digits(a: *Big, out: []u8, base: i64, tens: []Big, level: i64) {
+    let (n, p) = chunk(base)
+    var k = level
+    loop k >= 0 && (n << k as i64) >= out.len { k -= 1 }
+    if a.limbs.len <= TEXT_HALVES || k < 0 {
+        var at = out.len
+        loop at > 0 {
+            var part = if a.limbs.len > 0 { div_row(a.limbs.ptr, a.limbs.len, p) } else { 0 }
+            trim(a)
+            loop _ in 0..math.min(n, at) {
+                out[at - 1] = DIGITS[(part % base as u64) as i64]
+                part /= base as u64
+                at -= 1
+            }
+        }
+        return
+    }
+    let low = n << k as i64
+    let both = a.div_rem(&tens[k])
+    var (high, rest) = (both.0, both.1)
+    write_digits(&high, out[0..out.len - low], base, tens, k - 1)
+    write_digits(&rest, out[out.len - low..out.len], base, tens, k - 1)
+    high.free()
+    rest.free()
+}
+
+/// In any base from 2 to 36, small letters, a minus in front of what is below 0. The text is followed by a NUL.
+up fn Big.to_text(a: *Big, base: i64, alloc: mem.Allocator) -> str {
+    assert(base >= 2 && base <= 36)
+    // A digit too many at most, and those in front are taken off.
+    let room = math.max((a.bits() as f64 / math.log2(base as f64)) as i64 + 2, 2)
+    let out = mem.alloc_bytes(alloc, room + 2)
+    var tens = powers(a.limbs.alloc, base, a.limbs.len)
+    var copy = a.clone()
+    copy.neg = false
+    write_digits(&copy, out[1..room + 1], base, tens.slice(), tens.len - 1)
+    copy.free()
+    free_powers(&tens)
+    out[room + 1] = 0
+    var from = 1
+    loop from < room && out[from] == '0' { from += 1 }
+    if a.neg {
+        from -= 1
+        out[from] = '-'
+    }
+    // To the front, so that the block is the text's.
+    loop i in 0..room + 2 - from { out[i] = out[i + from] }
+    return out[0..room + 1 - from] as str
+}
+
+fn read_digits(alloc: mem.Allocator, text: str, base: i64, tens: []Big, level: i64) -> ?Big {
+    let (n, _) = chunk(base)
+    var k = level
+    loop k >= 0 && (n << k as i64) >= text.len { k -= 1 }
+    if text.len <= 20 * TEXT_HALVES || k < 0 {
+        var out = Big.of(alloc, 0)
+        var at = 0
+        loop at < text.len {
+            var (part, scale) = (0 as u64, 1 as u64)
+            loop _ in 0..math.min(n, text.len - at) {
+                let c = text[at]
+                let d = if c >= '0' && c <= '9' { (c - '0') as i64 } else if c >= 'a' && c <= 'z' { (c - 'a') as i64 + 10 } else if c >= 'A' && c <= 'Z' { (c - 'A') as i64 + 10 } else { 99 }
+                if d >= base {
+                    out.free()
+                    return null
+                }
+                part = part * base as u64 + d as u64
+                scale *= base as u64
+                at += 1
+            }
+            out.mul_in(scale, part)
+        }
+        return out
+    }
+    let cut = text.len - (n << k as i64)
+    let high = read_digits(alloc, text[0..cut], base, tens, k - 1)
+    if high == null { return null }
+    let rest = read_digits(alloc, text[cut..text.len], base, tens, k - 1)
+    var up_to = high
+    defer up_to.free()
+    if rest == null { return null }
+    var out = up_to.mul(&tens[k])
+    var low = rest
+    out.add_in(&low)
+    low.free()
+    return out
+}
+
+/// From what `to_text` gives: a minus or a plus and digits of the base, letters of either size. Null for
+/// anything else.
+up fn Big.parse(alloc: mem.Allocator, text: str, base: i64) -> ?Big {
+    assert(base >= 2 && base <= 36)
+    let sign = if text.len > 0 && (text[0] == '-' || text[0] == '+') { 1 } else { 0 }
+    let digits = text[sign..text.len]
+    if digits.len == 0 { return null }
+    var tens = powers(alloc, base, digits.len / 12 + 1)
+    defer free_powers(&tens)
+    let got = read_digits(alloc, digits, base, tens.slice(), tens.len - 1)
+    if got == null { return null }
+    var out = got
+    out.neg = sign == 1 && text[0] == '-' && !out.is_zero()
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Fractions
+// ---------------------------------------------------------------------------
+
+/// One whole number over another above 0, always in lowest terms.
+up type Rational = { over: Big, under: Big }
+
+/// `over / under`, or null for one over 0. It takes the two for its own.
+up fn Rational.of(over: Big, under: Big) -> ?Rational {
+    var (a, b) = (over, under)
+    if b.is_zero() { return null }
+    var g = a.gcd(&b)
+    if g.limbs.len > 1 || g.limbs.ptr[0] > 1 {
+        let (p, q) = (a.div(&g), b.div(&g))
+        a.free()
+        b.free()
+        a = p
+        b = q
+    }
+    g.free()
+    if b.neg {
+        b.neg = false
+        a.neg = !a.neg && !a.is_zero()
+    }
+    return Rational { over: a, under: b }
+}
+up fn Rational.free(a: *Rational) {
+    a.over.free()
+    a.under.free()
+}
+/// Exactly a float; null for an infinity or a NaN.
+up fn Rational.from_f64(alloc: mem.Allocator, x: f64) -> ?Rational {
+    if !math.is_finite(x) { return null }
+    let (part, power) = math.frexp(x)
+    var over = Big.of(alloc, math.ldexp(part, 53) as i64)
+    var one = Big.of(alloc, 1)
+    defer {
+        over.free()
+        one.free()
+    }
+    return Rational.of(over.shift(math.max(power - 53, 0)), one.shift(math.max(53 - power, 0)))
+}
+/// The nearest float, a tie to the even one.
+up fn Rational.to_f64(a: *Rational) -> f64 {
+    if a.over.is_zero() { return 0.0 }
+    // A quotient of 62 or 63 bits, its last telling whether anything was left, is rounded once on its way to a
+    // float; below the least normal one there are fewer places, and 1 / 2^1074 is the last.
+    let most = 62 - (a.over.bits() - a.under.bits())
+    let by = if most > 1083 { 1076 } else { most }
+    var (over, under) = (a.over.shift(math.max(by, 0)), a.under.shift(math.max(-by, 0)))
+    over.neg = false
+    let both = over.div_rem(&under)
+    var (q, left) = (both.0, both.1)
+    var x: u64 = if q.is_zero() { 0 } else { q.limbs.ptr[0] }
+    if !left.is_zero() { x = x | 1 }
+    if most > 1083 { x = (x >> 2) + ((x & 3) == 3 || (x & 7) == 6) as u64 }
+    let out = math.ldexp(x as f64, if most > 1083 { -1074 } else { -by })
+    let neg = a.over.neg
+    over.free()
+    under.free()
+    q.free()
+    left.free()
+    return if neg { -out } else { out }
+}
+
+// a.over b.under (+ or -) b.over a.under, over both unders.
+fn sum_of(a: *Rational, b: *Rational, take: bool) -> Rational {
+    var (p, q) = (a.over.mul(&b.under), b.over.mul(&a.under))
+    let top = if take { p.sub(&q) } else { p.add(&q) }
+    p.free()
+    q.free()
+    let out = Rational.of(top, a.under.mul(&b.under))
+    assert(out != null)
+    return out
+}
+up fn Rational.add(a: *Rational, b: *Rational) -> Rational { return sum_of(a, b, false) }
+up fn Rational.sub(a: *Rational, b: *Rational) -> Rational { return sum_of(a, b, true) }
+up fn Rational.mul(a: *Rational, b: *Rational) -> Rational {
+    let out = Rational.of(a.over.mul(&b.over), a.under.mul(&b.under))
+    assert(out != null)
+    return out
+}
+/// Null where `b` is 0.
+up fn Rational.div(a: *Rational, b: *Rational) -> ?Rational {
+    return Rational.of(a.over.mul(&b.under), a.under.mul(&b.over))
+}
+/// -1, 0 or 1.
+up fn Rational.compare(a: *Rational, b: *Rational) -> i64 {
+    var (p, q) = (a.over.mul(&b.under), b.over.mul(&a.under))
+    let c = p.compare(&q)
+    p.free()
+    q.free()
+    return c
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+
+test fn any(alloc: mem.Allocator, r: *rand.Rng, limbs: i64) -> Big {
+    var out = Big.of(alloc, 0)
+    loop _ in 0..limbs {
+        // Rows of ones and of zeros too, where carries go far.
+        let kind = r.next_u64() % 4
+        out.limbs.push(if kind == 0 { 0 } else if kind == 1 { 0xFFFF_FFFF_FFFF_FFFF } else { r.next_u64() })
+    }
+    out.neg = r.next_bool()
+    trim(&out)
+    return out
+}
+test fn is[T](a: Big, want: T) -> bool {
+    var x = a
+    let got = x.to_int[T]()
+    return got != null && got == want
+}
+test fn same(a: Big, b: Big) -> bool {
+    var (x, y) = (a, b)
+    loop i in 0..x.limbs.len { if x.limbs.ptr[i] == 0 && i == x.limbs.len - 1 { return false } }
+    return x.compare(&y) == 0
+}
+
+test "sums, products and quotients agree with each other" {
+    var arena = mem.Arena.pages(8192)
+    defer arena.destroy()
+    let m: mem.Allocator = &arena
+    var r = rand.Rng.new(121)
+    loop round in 0..600 {
+        let most = if round % 20 == 0 { 400 } else { 12 }
+        var (a, b, c) = (any(m, &r, r.next_range(0, most)), any(m, &r, r.next_range(0, most)), any(m, &r, r.next_range(0, most)))
+        // (a + b) c == a c + b c
+        var (left, right) = (a.add(&b), a.mul(&c))
+        right.add_in(&b.mul(&c))
+        assert(same(left.mul(&c), right))
+        assert(same(a.sub(&b), b.sub(&a).neg()))
+        var d = a.clone()
+        d.sub_in(&b)
+        d.add_in(&b)
+        assert(same(d, a))
+        if b.is_zero() { continue }
+        let (q, rest) = a.div_rem(&b)
+        var (qq, rr) = (q, rest)
+        var again = qq.mul(&b)
+        again.add_in(&rr)
+        assert(same(again, a) && compare_sizes(&rr, &b) < 0 && (rr.is_zero() || rr.neg == a.neg))
+        // One that goes in evenly, and one that all but does.
+        var whole = a.mul(&b)
+        assert(same(whole.div(&b), a) && whole.rem(&b).is_zero())
+        whole.neg = false
+        whole.sub_in(&Big.of(m, 1))
+        b.neg = false
+        if !whole.neg { assert(same(whole.mod(&b), b.sub(&Big.of(m, 1)))) }
+    }
+}
+
+test "shifts and bits are an i64's, and go on beyond" {
+    var arena = mem.Arena.pages(8192)
+    defer arena.destroy()
+    let m: mem.Allocator = &arena
+    var r = rand.Rng.new(122)
+    loop i in 0..2000 {
+        let (x, y, n) = (r.next_i64() >> (i % 60), r.next_i64() >> (i % 47), r.next_range(0, 62))
+        var (a, b) = (Big.of(m, x), Big.of(m, y))
+        assert(is(a.and(&b), x & y) && is(a.or(&b), x | y) && is(a.xor(&b), x ^ y))
+        assert(is(a.shift(-n), x >> n))
+        assert(same(a.shift(n + 100).shift(-n - 100), a))
+        assert(a.to_f64() == x as f64)
+    }
+    assert(is(Big.of(m, 200), 200 as u8) && Big.of(m, 256).to_int[u8]() == null && Big.of(m, -1).to_int[u64]() == null)
+    assert(is(Big.of(m, math.min_of[i64]()), math.min_of[i64]()) && Big.of(m, (1 as u64) << 63).to_int[i64]() == null)
+    assert(is(Big.of(m, ~(0 as u64)), ~(0 as u64)))
+    // Halfway between two floats, and a hair more.
+    var half = Big.of(m, (1 << 53) + 1).shift(300)
+    assert(half.to_f64() == math.ldexp(1.0, 353))
+    half.add_in(&Big.of(m, 1))
+    assert(half.to_f64() == math.ldexp(1.0, 353) * (1.0 + math.EPSILON))
+    loop _ in 0..500 {
+        let x = math.ldexp(r.next_f64() - 0.5, r.next_range(-3, 1000))
+        let a = Big.from_f64(m, x)
+        assert(a != null)
+        var b = a
+        assert(b.to_f64() == math.trunc(x))
+    }
+    assert(Big.from_f64(m, math.NAN) == null)
+}
+
+test "text in every base, there and back" {
+    var arena = mem.Arena.pages(8192)
+    defer arena.destroy()
+    let m: mem.Allocator = &arena
+    var r = rand.Rng.new(123)
+    loop round in 0..400 {
+        var a = any(m, &r, if round % 40 == 0 { 700 } else { r.next_range(0, 9) })
+        let base = r.next_range(2, 37)
+        let text = a.to_text(base, m)
+        let back = Big.parse(m, text, base)
+        assert(back != null && same(back, a) && (text.len == 1 || text[0] != '0'))
+    }
+    // 2^4096's first and last digits, by Python.
+    let text = Big.of(m, 1).shift(4096).to_text(10, m)
+    assert(text.len == 1234 && text[0..20] == "10443888814131525066" && text[1214..1234] == "04708340403154190336")
+    assert(Big.of(m, -255).to_text(16, m) == "-ff" && Big.of(m, 0).to_text(10, m) == "0")
+    loop bad in ["", "-", "12a", "1 2", "+-3"][..] { assert(Big.parse(m, bad, 10) == null) }
+    let plus = Big.parse(m, "+0012", 10)
+    assert(plus != null && same(plus, Big.of(m, 12)))
+}
+
+test "roots, powers, divisors and primes" {
+    var arena = mem.Arena.pages(8192)
+    defer arena.destroy()
+    let m: mem.Allocator = &arena
+    var r = rand.Rng.new(124)
+    let one = Big.of(m, 1)
+    loop round in 0..150 {
+        var a = any(m, &r, r.next_range(1, 20))
+        a.neg = false
+        let k = r.next_range(2, 7)
+        var root = a.root(k)
+        assert(root.pow(k).compare(&a) <= 0)
+        root.add_in(&one)
+        assert(root.pow(k).compare(&a) > 0)
+        var (b, c) = (any(m, &r, r.next_range(1, 9)), any(m, &r, r.next_range(1, 9)))
+        let (g, x, y) = a.bezout(&b)
+        var (gg, xx, yy) = (g, x, y)
+        var left = a.mul(&xx)
+        left.add_in(&b.mul(&yy))
+        assert(same(left, gg) && same(a.gcd(&b), gg))
+        var both = a.mul(&c)
+        c.neg = false
+        if !c.is_zero() { assert(both.gcd(&b.mul(&c)).rem(&c).is_zero()) }
+        // Powers to an odd modulus and an even one, against powers first.
+        b.neg = false
+        if b.is_zero() { continue }
+        var few = Big.of(m, r.next_range(0, 40))
+        let n = few.to_int[i64]()
+        assert(n != null && same(a.pow_mod(&few, &b), a.pow(n).mod(&b)))
+        let inv = a.inverse(&b)
+        if inv != null {
+            var i = inv
+            assert(same(a.mul(&i).mod(&b), one.mod(&b)))
+        } else { assert(!same(a.gcd(&b), one)) }
+    }
+    // Fermat's little theorem for 2^521 - 1, a prime, and its neighbours by exponent, which are not.
+    loop e in 2..700 {
+        var p = Big.of(m, 1).shift(e)
+        p.sub_in(&one)
+        let is = p.is_prime()
+        var known = false
+        loop k in [2, 3, 5, 7, 13, 17, 19, 31, 61, 89, 107, 127, 521, 607][..] { known = known || k == e }
+        assert(is == known)
+    }
+    var count = 0
+    loop n in 0..20000 { if Big.of(m, n).is_prime() { count += 1 } }
+    assert(count == 2262)
+    // Those that pass for primes to base 2, and to Lucas alone.
+    loop n in [2047, 3277, 4033, 4681, 8321, 5459, 5777, 10877, 16109, 18971, 3215031751, 341550071728321][..] { assert(!Big.of(m, n).is_prime()) }
+}
+
+test "fractions" {
+    var arena = mem.Arena.pages(8192)
+    defer arena.destroy()
+    let m: mem.Allocator = &arena
+    var r = rand.Rng.new(125)
+    loop _ in 0..500 {
+        let x = math.ldexp(r.next_f64() - 0.5, r.next_range(-1080, 900))
+        let y = math.ldexp(r.next_f64() - 0.5, r.next_range(-30, 30))
+        let (p, q) = (Rational.from_f64(m, x), Rational.from_f64(m, y))
+        assert(p != null && q != null)
+        var (a, b) = (p, q)
+        assert(a.to_f64() == x && b.to_f64() == y)
+        var s = a.add(&b)
+        assert(s.sub(&b).compare(&a) == 0 && s.to_f64() == x + y)
+        if y != 0.0 {
+            let d = a.div(&b)
+            assert(d != null)
+            var one = d
+            assert(one.mul(&b).compare(&a) == 0 && one.to_f64() == x / y)
+        }
+    }
+    // One harmonic sum exactly.
+    var h = Rational { over: Big.of(m, 0), under: Big.of(m, 1) }
+    loop n in 1..21 {
+        let part = Rational.of(Big.of(m, 1), Big.of(m, n))
+        assert(part != null)
+        var p = part
+        h = h.add(&p)
+    }
+    assert(is(h.over, 55835135) && is(h.under, 15519504))
+    assert(Rational.of(Big.of(m, 1), Big.of(m, 0)) == null)
+}
+
+test "square roots" {
+    var room = mem.Arena.new(&mem.heap)
+    defer room.destroy()
+    var rng = rand.Rng.new(5)
+    loop n in 0..3000 {
+        // All small ones, and larger ones round about a square, up to 2000 bits.
+        var a = Big.of(&room, n)
+        if n >= 1000 {
+            a = Big.of(&room, rng.next_u64())
+            loop _ in 0..n % 16 { a.mul_in(0xFFFF_FFFF_FFFF_FFC5, rng.next_u64()) }
+            a = a.mul(&a)
+            a.add_in(&Big.of(&room, n % 3 - 1))
+        }
+        var r = a.sqrt()
+        var next = r.add(&Big.of(&room, 1))
+        assert(r.mul(&r).compare(&a) <= 0 && next.mul(&next).compare(&a) > 0)
+    }
+}

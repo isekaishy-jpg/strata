@@ -202,14 +202,16 @@ class Prog:
             return [f'{pad}t = {x}'], keep
         return self.loop(depth, ind)
 
-    def tight(self, i, ind):
-        """A body that uses its count in one or two ways, as most do."""
+    def tight(self, i, ind, plain=False):
+        """A body that uses its count in one or two ways, as most do: `plain`, only to find a record."""
         r = self.rng
         pad = '    ' * ind
         c = r.choice([1, 2, 5])
         outer = r.choice(self.counts[:-1]) if len(self.counts) > 1 else 'k'
         ways = r.sample([(i, lambda e: e[i]), (i, lambda e: e[i]), (f'{i} + k', lambda e: e[i] + e['k']), (f'{i} + {c}', lambda e: e[i] + c),
                          (f'{outer} * w + {i}', lambda e: e[outer] * e['w'] + e[i]), (f'{i} * w + {outer}', lambda e: e[i] * e['w'] + e[outer])], r.randint(1, 2))
+        if plain:
+            ways = [(i, lambda e: e[i])]
         lines, runs = [], []
         for _ in range(r.randint(1, 3)):
             x, t, at = self.place(r.choice(ways))
@@ -220,7 +222,7 @@ class Prog:
                 lines.append(f'{pad}{x} = {x} +% ({v} as {t})')
                 runs.append(put)
                 continue
-            num, fnum = r.choice(ways + [('0', lambda e: 0)] * 4)
+            num, fnum = r.choice(([] if plain else ways) + [('0', lambda e: 0)] * 4)
 
             def add(e, at=at, v=v, fnum=fnum):
                 e[v] = wrap(e[v] * 3 + self.get(at(e)) + fnum(e))
@@ -242,28 +244,60 @@ class Prog:
         (lo, flo), (hi, fhi) = r.choice(starts), r.choice(ends)
         kind = r.random()
         if kind < 0.2:
-            # Nothing but a copy, or a clearing, of one array.
+            # A copy, or a clearing, of one array, and half the time a count or an item kept beside it.
             array, t = r.choice([('a', self.word), ('b', 'u8')])
-            to, frm = r.choice(['', ' + 1', ' + 2', ' + k', ' + 24']), r.choice(['', ' + 1', ' + 3', ' + k', ' + 20'])
+            to, frm = r.choice(['', '', ' + 1', ' + 2', ' + k', ' + 24']), r.choice(['', ' + 1', ' + 3', ' + k', ' + 20'])
+            if r.random() < 0.5:
+                # Far enough to be done 32 bytes at a time.
+                hi, fhi = '40', lambda e: 40
             off = {'': lambda e: 0, ' + k': lambda e: e['k']}
             fto, ffrom = (off.get(x) or (lambda e, c=int(x[3:] if x[3:].isdigit() else 0): c) for x in (to, frm))
             clears = r.random() < 0.3
+            x = f'({array}[{i}{frm}] as i64)'
+            beside = r.sample([
+                ('t = t +% 1', lambda e, at, item: e.update(t=wrap(e['t'] + 1))),
+                ('s = s +% 3', lambda e, at, item: e.update(s=wrap(e['s'] + 3))),
+                (f't = {i}', lambda e, at, item: e.update(t=at)),
+                (f's = {x}', lambda e, at, item: e.update(s=wrap(item()))),
+                (f's = s +% {x}', lambda e, at, item: e.update(s=wrap(e['s'] + item()))),
+                ('s = t', lambda e, at, item: e.update(s=e['t'])),
+            ], r.choice([0, 1, 1, 2]))
+            first = r.random() < 0.5
 
             def copy(e):
+                def others(at, frm):
+                    for _, f in beside:
+                        f(e, at, lambda: e[array][frm])
                 for x in range(flo(e), fhi(e)):
                     d, s = x + fto(e), x + ffrom(e)
                     if not (0 <= d < ITEMS and 0 <= s < ITEMS):
                         raise Outside()
+                    if first:
+                        others(x, s)
                     e[array][d] = 0 if clears else e[array][s]
+                    if not first:
+                        others(x, s)
                 self.turns += max(0, fhi(e) - flo(e))
             value = '0' if clears else f'{array}[{i}{frm}]'
-            return [f'{pad}loop {i} in {lo}..{hi} {{ {array}[{i}{to}] = {value} }}'], copy
+            parts = [text for text, _ in beside]
+            parts.insert(0 if not first else len(parts), f'{array}[{i}{to}] = {value}')
+            return [f'{pad}loop {i} in {lo}..{hi} {{ {"; ".join(parts)} }}'], copy
         self.counts.append(i)
         body, fbody = self.tight(i, ind + 1) if r.random() < 0.4 else self.stmts(depth - 1, r.randint(1, 4), ind + 1)
+        # What is done after the step of a loop that counts by hand, which may be all of it.
+        late, flate = [], lambda e: None
+        plain = r.random() < 0.6
+        if r.random() < 0.6:
+            late, flate = self.tight(i, ind + 1, plain) if plain or r.random() < 0.5 else self.stmts(depth - 1, r.randint(1, 2), ind + 1)
         self.counts.pop()
-        by_hand = kind > 0.75 and not any('continue' in line for line in body)
+        by_hand = kind > 0.7 and not any('continue' in line for line in body + late)
         if by_hand:
-            lines = [f'{pad}var {i}: i64 = {lo}', f'{pad}loop {i} < {hi} {{'] + body + [f'{pad}    {i} += 1', f'{pad}}}', f'{pad}s = s ^ {i}']
+            if plain:
+                body, fbody = self.tight(i, ind + 1, plain) if r.random() < 0.5 else ([], lambda e: None)
+            lines = [f'{pad}var {i}: i64 = {lo}', f'{pad}loop {i} < {hi} {{'] + body + [f'{pad}    {i} += 1'] + late + [f'{pad}}}']
+            # What is read after a loop is worked out in it.
+            told = r.random() < (0.2 if plain else 0.6)
+            lines += [f'{pad}s = s ^ {i}'] if told else []
         else:
             lines = [f'{pad}loop {i} in {lo}..{hi} {{'] + body + [f'{pad}}}']
 
@@ -281,7 +315,12 @@ class Prog:
                     if o.what == 'break':
                         break
                 e[i] += 1
-            if by_hand:
+                if by_hand:
+                    try:
+                        flate(e)
+                    except Out:
+                        break
+            if by_hand and told:
                 e['s'] ^= e[i]
         return lines, run
 

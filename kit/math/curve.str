@@ -1,0 +1,508 @@
+//! One smooth piece of curve, in any number of dimensions: a road's, a letter's, a camera's.
+//!
+//! A point is a `[N]f64`. Every `Curve[N]` is held as a Bezier curve of degree three, and made as one
+//! (`cubic`), as one of degree two (`quadratic`), or from its ends and how it leaves and arrives (`hermite`).
+//! Pieces one after another through many points are `kit.math.curve.spline`.
+//!
+//!     let c = curve.quadratic([0.0, 0.0], [1.0, 2.0], [2.0, 0.0])
+//!     c.at(0.5)                                  // [1.0, 1.0]
+//!     c.tangent(0.5)                             // [2.0, 0.0]
+//!     c.length()                                 // 2.957885715089195
+//!     c.at(c.place(1.0))                         // the point 1.0 along it
+//!     c.at(c.nearest([1.0, 5.0]))                // the point of it nearest to that one
+//!
+//! A place along a curve is a number from 0, its start, to 1, its end. Equal steps of it are not equal
+//! distances: `place` gives the one a distance from the start. A place outside is taken for the nearer end. A
+//! curve's ends are its points to the last bit.
+
+use std.math
+use kit.math.shape
+test use std.rand
+
+/// A smooth piece of curve from `from` to `to`: a Bezier curve of degree three, `leave` and `arrive`
+/// the two points it is drawn toward.
+up type Curve[N: i64] = {
+    from: [N]f64,
+    leave: [N]f64,
+    arrive: [N]f64,
+    to: [N]f64,
+}
+
+/// The Bezier curve from `from` to `to` drawn toward `toward`.
+up fn quadratic[N: i64](from: [N]f64, toward: [N]f64, to: [N]f64) -> Curve[N] {
+    return Curve[N] { from: from, leave: from + (toward - from) * 2.0 / 3.0, arrive: to + (toward - to) * 2.0 / 3.0, to: to }
+}
+
+/// The Bezier curve from `from` to `to` that leaves toward `leave` and arrives from `arrive`.
+up fn cubic[N: i64](from: [N]f64, leave: [N]f64, arrive: [N]f64, to: [N]f64) -> Curve[N] {
+    return Curve[N] { from: from, leave: leave, arrive: arrive, to: to }
+}
+
+/// The curve from `from`, where its tangent is `leaving`, to `to`, where it is `arriving`.
+up fn hermite[N: i64](from: [N]f64, leaving: [N]f64, to: [N]f64, arriving: [N]f64) -> Curve[N] {
+    return Curve[N] { from: from, leave: from + leaving / 3.0, arrive: to - arriving / 3.0, to: to }
+}
+
+// How long `v` is, also where its squares are no floats.
+fn norm[N: i64](v: [N]f64) -> f64 {
+    var plain = 0.0
+    loop i in 0..N { plain += v[i] * v[i] }
+    if plain > 1e-280 && plain < 1e300 { return math.sqrt(plain) }
+    // A square is too large or too small for a float: the largest is taken out first.
+    var most = 0.0
+    loop i in 0..N { most = math.max(most, math.abs(v[i])) }
+    if most == 0.0 || !math.is_finite(most) { return most }
+    let u = v / most
+    var sum = 0.0
+    loop i in 0..N { sum += u[i] * u[i] }
+    return most * math.sqrt(sum)
+}
+
+fn inside(t: f64) -> f64 { return math.clamp(t, 0.0, 1.0) }
+
+/// The point at place `t`.
+up fn Curve.at[N: i64](self: *Curve[N], t: f64) -> [N]f64 {
+    let t = inside(t)
+    let s = 1.0 - t
+    return self.from * (s * s * s) + self.leave * (3.0 * s * s * t) + self.arrive * (3.0 * s * t * t) + self.to * (t * t * t)
+}
+
+/// The tangent at place `t`: which way the curve goes there, and how far for each 1 of `t`.
+up fn Curve.tangent[N: i64](self: *Curve[N], t: f64) -> [N]f64 {
+    let t = inside(t)
+    let s = 1.0 - t
+    return (self.leave - self.from) * (3.0 * s * s) + (self.arrive - self.leave) * (6.0 * s * t) + (self.to - self.arrive) * (3.0 * t * t)
+}
+
+// Where the speed is asked in a stretch, from its middle in halves of it, and what each answer counts
+// for (Gauss and Legendre, ten places).
+let PLACES: [5]f64 = [0.9739065285171717, 0.8650633666889845, 0.6794095682990244, 0.4333953941292472, 0.14887433898163122]
+let COUNTS: [5]f64 = [0.06667134430868814, 0.1494513491505806, 0.21908636251598204, 0.26926671930999635, 0.29552422471475287]
+
+fn Curve.estimate[N: i64](self: *Curve[N], a: f64, b: f64) -> f64 {
+    let (middle, half) = ((a + b) / 2.0, (b - a) / 2.0)
+    var sum = 0.0
+    loop i in 0..5 {
+        sum += COUNTS[i] * (norm(self.tangent(middle - half * PLACES[i])) + norm(self.tangent(middle + half * PLACES[i])))
+    }
+    return sum * half
+}
+
+// The length from `a` to `b`, guessed `whole`: in halves until both together say the same. `enough` is
+// what may be missed.
+fn Curve.stretch[N: i64](self: *Curve[N], a: f64, b: f64, whole: f64, enough: f64, deep: i64) -> f64 {
+    let middle = (a + b) / 2.0
+    let (first, last) = (self.estimate(a, middle), self.estimate(middle, b))
+    if deep == 0 || !(math.abs(first + last - whole) > enough) { return first + last }
+    return self.stretch(a, middle, first, enough / 2.0, deep - 1) + self.stretch(middle, b, last, enough / 2.0, deep - 1)
+}
+
+fn Curve.between[N: i64](self: *Curve[N], a: f64, b: f64) -> f64 {
+    let around = norm(self.leave - self.from) + norm(self.arrive - self.leave) + norm(self.to - self.arrive)
+    return self.stretch(a, b, self.estimate(a, b), around * 1e-12, 24)
+}
+
+/// How far it is along the curve from its start to place `t`, to about eleven digits of the whole.
+up fn Curve.distance[N: i64](self: *Curve[N], t: f64) -> f64 {
+    let t = inside(t)
+    return if t == 0.0 { 0.0 } else { self.between(0.0, t) }
+}
+
+/// How long the curve is.
+up fn Curve.length[N: i64](self: *Curve[N]) -> f64 {
+    return self.distance(1.0)
+}
+
+/// `place`, where the whole length is known already.
+up fn Curve.place_of[N: i64](self: *Curve[N], distance: f64, whole: f64) -> f64 {
+    if !(distance > 0.0) { return 0.0 }
+    if distance >= whole { return 1.0 }
+    // Newton's steps, kept between a place too near and one too far. Only the piece between one place
+    // and the next is measured.
+    var (near, far) = (0.0, 1.0)
+    var t = distance / whole
+    var off = self.between(0.0, t) - distance
+    loop _ in 0..60 {
+        if off > 0.0 { far = t } else { near = t }
+        if math.abs(off) <= whole * 1e-12 { break }
+        let speed = norm(self.tangent(t))
+        let next = t - off / speed
+        let kept = if next > near && next < far { next } else { (near + far) / 2.0 }
+        if kept == t { break }
+        off += self.between(t, kept)
+        t = kept
+    }
+    return t
+}
+
+/// The place `distance` along the curve from its start: 0 for none or less, 1 for its length or more.
+up fn Curve.place[N: i64](self: *Curve[N], distance: f64) -> f64 {
+    return if distance > 0.0 { self.place_of(distance, self.length()) } else { 0.0 }
+}
+
+/// The tangent's own change at place `t`: the second slope.
+up fn Curve.second[N: i64](self: *Curve[N], t: f64) -> [N]f64 {
+    let t = inside(t)
+    return (self.from - self.leave * 2.0 + self.arrive) * (6.0 * (1.0 - t)) + (self.leave - self.arrive * 2.0 + self.to) * (6.0 * t)
+}
+
+/// How sharply it bends at place `t`: one over the radius of the circle that fits it there. In two dimensions it is
+/// above 0 where the curve turns from the first axis toward the second, and below 0 the other way. Where the curve
+/// stops for a moment it is NaN or infinite.
+up fn Curve.bend[N: i64](self: *Curve[N], t: f64) -> f64 {
+    let (v, a) = (self.tangent(t), self.second(t))
+    let square = math.dot(v, v)
+    if N == 2 { return (v[0] * a[1] - v[1] * a[0]) / (square * math.sqrt(square)) }
+    return norm(a - v * (math.dot(v, a) / square)) / square
+}
+
+fn mix[N: i64](a: [N]f64, b: [N]f64, t: f64) -> [N]f64 { return a * (1.0 - t) + b * t }
+/// The two curves it is before and after place `t`.
+up fn Curve.split[N: i64](self: *Curve[N], t: f64) -> (Curve[N], Curve[N]) {
+    let t = inside(t)
+    let (a, b, c) = (mix(self.from, self.leave, t), mix(self.leave, self.arrive, t), mix(self.arrive, self.to, t))
+    let (d, e) = (mix(a, b, t), mix(b, c, t))
+    // As `at` works it out, so that the two and the whole agree to the last bit.
+    let m = self.at(t)
+    return (Curve[N] { from: self.from, leave: a, arrive: d, to: m }, Curve[N] { from: m, leave: e, arrive: c, to: self.to })
+}
+
+/// The curve it is from place `a` to place `b`; the other way round where `b` is less.
+up fn Curve.part[N: i64](self: *Curve[N], a: f64, b: f64) -> Curve[N] {
+    let (a, b) = (inside(a), inside(b))
+    let by = (b - a) / 3.0
+    let (from, to) = (self.at(a), self.at(b))
+    return Curve[N] { from: from, leave: from + self.tangent(a) * by, arrive: to - self.tangent(b) * by, to: to }
+}
+/// The same curve from its other end.
+up fn Curve.back[N: i64](self: *Curve[N]) -> Curve[N] {
+    return Curve[N] { from: self.to, leave: self.arrive, arrive: self.leave, to: self.from }
+}
+
+/// The least box that holds it.
+up fn Curve.box[N: i64](self: *Curve[N]) -> shape.Box[f64, N] {
+    var out = shape.Box[f64, N] { lo: math.min(self.from, self.to), hi: math.max(self.from, self.to) }
+    loop i in 0..N {
+        // Where the slope in this direction is 0: (1-t)^2 p + 2 (1-t) t q + t^2 r.
+        let (p, q, r) = (self.leave[i] - self.from[i], self.arrive[i] - self.leave[i], self.to[i] - self.arrive[i])
+        if p >= 0.0 && q >= 0.0 && r >= 0.0 || p <= 0.0 && q <= 0.0 && r <= 0.0 { continue }
+        let root = math.sqrt(math.max(q * q - p * r, 0.0))
+        // Both roots by the sum that loses nothing: t = p / (p - q +- root).
+        let m = p - q
+        let far = if m >= 0.0 { m + root } else { m - root }
+        loop t in [far / (p - 2.0 * q + r), p / far][..] {
+            if t > 0.0 && t < 1.0 {
+                let x = self.at(t)[i]
+                out.lo[i] = math.min(out.lo[i], x)
+                out.hi[i] = math.max(out.hi[i], x)
+            }
+        }
+    }
+    return out
+}
+
+// Such a sum and its slope.
+fn value[M: i64](c: [M]f64, t: f64) -> (f64, f64) {
+    var row = c
+    loop k in 1..M - 1 { loop i in 0..M - k { row[i] = row[i] * (1.0 - t) + row[i + 1] * t } }
+    return (row[0] * (1.0 - t) + row[1] * t, (row[1] - row[0]) * (M - 1) as f64)
+}
+/// Where a sum of Bernstein's is 0 between 0 and 1: `c[0] (1-t)^n + n c[1] (1-t)^(n-1) t + ...`, the numbers a curve
+/// has for its points. How many there are, and they themselves in `out`, rising. None is left out: the number of
+/// times that `c` changes its sign is never less than how many there are, and what has more than one is cut in two.
+/// Two nearer to each other than 1e-9 may be given as one, and one where the sum only touches 0 may be missed or
+/// given to 1e-8.
+up fn zeros[M: i64](c: [M]f64, out: *[M]f64) -> i64 {
+    var held: [48]([M]f64, f64, f64) = [([0.0; M], 0.0, 0.0); 48]
+    var (count, n) = (1, 0)
+    held[0] = (c, 0.0, 1.0)
+    if c[0] == 0.0 {
+        out[0] = 0.0
+        n = 1
+    }
+    loop count > 0 {
+        count -= 1
+        let (row, a, b) = held[count]
+        var (changes, last) = (0, 0.0)
+        loop i in 0..M { if row[i] != 0.0 {
+            if last != 0.0 && (last < 0.0) != (row[i] < 0.0) { changes += 1 }
+            last = row[i]
+        } }
+        if changes == 0 { continue }
+        if n == M { break }
+        if changes == 1 && row[0] != 0.0 && row[M - 1] != 0.0 {
+            // One, between two ends of either sign: by Newton's steps, and halves where they would leave.
+            var (lo, hi, t) = (0.0, 1.0, row[0] / (row[0] - row[M - 1]))
+            loop _ in 0..80 {
+                let (x, slope) = value(row, t)
+                if x == 0.0 { break }
+                if (x < 0.0) == (row[0] < 0.0) { lo = t } else { hi = t }
+                let next = t - x / slope
+                let kept = if next > lo && next < hi { next } else { (lo + hi) * 0.5 }
+                if math.abs(kept - t) <= 1e-16 || kept == t { break }
+                t = kept
+            }
+            out[n] = a + (b - a) * t
+            n += 1
+            continue
+        }
+        if b - a < 1e-9 {
+            // They cannot be told apart.
+            if n == 0 || out[n - 1] < a - 1e-8 {
+                out[n] = (a + b) * 0.5
+                n += 1
+            }
+            continue
+        }
+        // In two, the later half held first, so that they come out in order.
+        var (left, right) = (row, row)
+        loop k in 1..M {
+            loop i in 0..M - k { right[i] = (right[i] + right[i + 1]) * 0.5 }
+            left[k] = right[0]
+        }
+        let middle = (a + b) * 0.5
+        held[count] = (right, middle, b)
+        held[count + 1] = (left, a, middle)
+        count += 2
+        if right[0] == 0.0 {
+            // Exactly on the cut: given once, when the left half is done, by a row that has it alone.
+            var here: [M]f64 = [1.0; M]
+            here[0] = -1.0
+            held[count] = held[count - 1]
+            held[count - 1] = (here, middle, middle)
+            count += 1
+        }
+    }
+    if c[M - 1] == 0.0 && n < M {
+        out[n] = 1.0
+        n += 1
+    }
+    return n
+}
+
+/// The place whose point is nearest to `p`; of several as near, one of them.
+up fn Curve.nearest[N: i64](self: *Curve[N], p: [N]f64) -> f64 {
+    // There the way to `p` stands across the tangent, or it is an end: a sum of degree five.
+    let (a, b) = ([self.from - p, self.leave - p, self.arrive - p, self.to - p], [self.leave - self.from, self.arrive - self.leave, self.to - self.arrive])
+    var c: [6]f64 = [0.0; 6]
+    let share = [1.0, 0.4, 0.1, 0.6, 0.6, 0.3, 0.3, 0.6, 0.6, 0.1, 0.4, 1.0]
+    loop i in 0..4 { loop k in 0..3 { c[i + k] += math.dot(a[i], b[k]) * share[i * 3 + k] } }
+    var at: [6]f64 = [0.0; 6]
+    let n = zeros(c, &at)
+    var (best, least) = (0.0, math.dot(a[0], a[0]))
+    let last = math.dot(a[3], a[3])
+    if last < least {
+        best = 1.0
+        least = last
+    }
+    loop t in at[0..n] {
+        let d = self.at(t) - p
+        let far = math.dot(d, d)
+        if far < least {
+            best = t
+            least = far
+        }
+    }
+    return best
+}
+
+/// `up` carried along from the point `a`, where the curve goes along `at_a`, to `b`, where it goes along `at_b`, without
+/// turning about the curve; both ways one long and `up` across the first. (Wang's two mirrors.)
+up fn carry(up_way: [3]f64, a: [3]f64, at_a: [3]f64, b: [3]f64, at_b: [3]f64) -> [3]f64 {
+    let across = b - a
+    let c = math.dot(across, across)
+    if c == 0.0 { return up_way }
+    let (u, t) = (up_way - across * (2.0 / c * math.dot(across, up_way)), at_a - across * (2.0 / c * math.dot(across, at_a)))
+    let w = at_b - t
+    let d = math.dot(w, w)
+    let r = if d == 0.0 { u } else { u - w * (2.0 / d * math.dot(w, u)) }
+    // What rounding did to it is taken away.
+    return math.normalize(r - at_b * math.dot(r, at_b))
+}
+
+/// Which way the curve goes at place `t`, one long, and which way is up there where `up` is up at its start: carried
+/// along without turning about the curve, so that nothing that follows it rolls. `up` need not stand across.
+/// Within 1e-4 for a curve that turns by a right angle.
+up fn Curve.frame(self: *Curve[3], up_way: [3]f64, t: f64) -> ([3]f64, [3]f64) {
+    var way = math.normalize(self.tangent(0.0))
+    var (at, u) = (self.from, math.normalize(up_way - way * math.dot(up_way, way)))
+    if t <= 0.0 { return (way, u) }
+    let steps = 1 + math.ceil(inside(t) * 16.0) as i64
+    loop i in 1..steps + 1 {
+        let s = inside(t) * i as f64 / steps as f64
+        let (next, on) = (self.at(s), math.normalize(self.tangent(s)))
+        u = carry(u, at, way, next, on)
+        at = next
+        way = on
+    }
+    return (way, u)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test fn near[N: i64](a: [N]f64, b: [N]f64, by: f64) -> bool { return norm(a - b) <= by }
+
+test "a curve is at its ends at its ends, and passes where its arithmetic says" {
+    let q = quadratic([0.0, 0.0], [1.0, 2.0], [2.0, 0.0])
+    assert(q.at(0.0) == [0.0, 0.0] && q.at(1.0) == [2.0, 0.0] && near(q.at(0.5), [1.0, 1.0], 1e-15))
+    assert(near(q.tangent(0.5), [2.0, 0.0], 1e-14) && near(q.tangent(0.0), [2.0, 4.0], 1e-14))
+    let c = cubic([0.1, 0.2, 0.3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.7, 0.8, 0.9])
+    assert(c.at(0.0) == [0.1, 0.2, 0.3] && c.at(1.0) == [0.7, 0.8, 0.9] && c.at(-3.0) == c.from && c.at(9.0) == c.to)
+    assert(near(c.at(0.5), [0.475, 0.5, 0.15], 1e-15))
+    let h = hermite([1.0, 1.0], [3.0, 0.0], [4.0, 5.0], [0.0, -6.0])
+    assert(near(h.tangent(0.0), [3.0, 0.0], 1e-14) && near(h.tangent(1.0), [0.0, -6.0], 1e-14))
+}
+
+test "a tangent is how the point moves" {
+    let c = cubic([0.0, 1.0, 2.0, 3.0], [4.0, -1.0, 0.5, 2.0], [1.0, 1.0, 8.0, -3.0], [2.0, 2.0, 2.0, 2.0])
+    loop i in 1..10 {
+        let (t, d) = (i as f64 / 10.0, 1e-5)
+        assert(near(c.tangent(t), (c.at(t + d) - c.at(t - d)) / (2.0 * d), 1e-8))
+    }
+}
+
+test "how long a curve is" {
+    // A straight line; a parabola, whose length has a formula; and a quarter of a circle, nearly.
+    let line = cubic([1.0, 2.0], [2.0, 3.0], [3.0, 4.0], [4.0, 5.0])
+    assert(math.abs(line.length() - 3.0 * math.sqrt(2.0)) < 1e-14)
+    let q = quadratic([0.0, 0.0], [1.0, 2.0], [2.0, 0.0])
+    let exact = math.sqrt(5.0) + math.ln(2.0 + math.sqrt(5.0)) / 2.0
+    assert(math.abs(q.length() - exact) < 1e-12)
+    let k = 0.5522847498307936
+    let quarter = cubic([1.0, 0.0], [1.0, k], [k, 1.0], [0.0, 1.0])
+    assert(math.abs(quarter.length() - math.PI / 2.0) < 3e-4)
+    // One that stops and turns back, where the speed has a corner.
+    let back = cubic([0.0], [3.0], [-2.0], [1.0])
+    var walked = 0.0
+    loop i in 0..100000 { walked += norm(back.at((i + 1) as f64 / 100000.0) - back.at(i as f64 / 100000.0)) }
+    assert(math.abs(back.length() - walked) < 1e-8)
+    let nowhere = cubic([2.0, 2.0], [2.0, 2.0], [2.0, 2.0], [2.0, 2.0])
+    assert(nowhere.length() == 0.0 && nowhere.place(1.0) == 1.0 && nowhere.place(0.0) == 0.0)
+}
+
+test "the place a distance along" {
+    let c = cubic([0.0, 0.0], [10.0, 0.0], [0.0, 1.0], [1.0, 1.0])
+    let whole = c.length()
+    loop i in 0..21 {
+        let far = whole * i as f64 / 20.0
+        assert(math.abs(c.distance(c.place(far)) - far) < whole * 1e-10)
+    }
+    assert(c.place(-1.0) == 0.0 && c.place(whole * 2.0) == 1.0 && c.place(math.NAN) == 0.0)
+}
+
+test fn any[N: i64](r: *rand.Rng) -> Curve[N] {
+    var c = Curve[N] { from: [0.0; N], leave: [0.0; N], arrive: [0.0; N], to: [0.0; N] }
+    loop i in 0..N {
+        c.from[i] = r.next_f64()
+        c.leave[i] = r.next_f64() * 2.0 - 0.5
+        c.arrive[i] = r.next_f64() * 2.0 - 0.5
+        c.to[i] = r.next_f64()
+    }
+    return c
+}
+
+test "parts, boxes and bends" {
+    var r = rand.Rng.new(191)
+    loop _ in 0..300 {
+        let c = any[3](&r)
+        let (cut, d) = (r.next_f64(), r.next_f64())
+        let (a, b) = c.split(cut)
+        let (m, back) = (c.part(cut, d), c.back())
+        let box = c.box()
+        var (lo, hi) = (c.from, c.from)
+        loop i in 0..201 {
+            let t = i as f64 / 200.0
+            assert(near(a.at(t), c.at(cut * t), 1e-15 * 8.0) && near(b.at(t), c.at(cut + (1.0 - cut) * t), 1e-15 * 8.0))
+            assert(near(m.at(t), c.at(cut + (d - cut) * t), 1e-14) && near(back.at(t), c.at(1.0 - t), 1e-15 * 4.0))
+            lo = math.min(lo, c.at(t))
+            hi = math.max(hi, c.at(t))
+        }
+        assert(near(box.lo, lo, 1e-3) && near(box.hi, hi, 1e-3))
+        loop k in 0..3 { assert(box.lo[k] <= lo[k] + 1e-15 && box.hi[k] >= hi[k] - 1e-15) }
+        // One over the radius of the circle through three near points.
+        let t = 0.1 + 0.8 * r.next_f64()
+        let (p, q, s) = (c.at(t - 1e-4), c.at(t), c.at(t + 1e-4))
+        let round = 2.0 * norm(math.cross(q - p, s - p)) / (norm(q - p) * norm(s - q) * norm(s - p))
+        if norm(c.tangent(t)) > 0.5 { assert(math.abs(c.bend(t) - round) < 1e-4 * (1.0 + round)) }
+    }
+    let k = 0.5522847498307936
+    let quarter = cubic([2.0, 0.0], [2.0, 2.0 * k], [2.0 * k, 2.0], [0.0, 2.0])
+    assert(math.abs(quarter.bend(0.5) - 0.5) < 5e-3)
+    let other = quarter.back()
+    assert(math.abs(other.bend(0.5) + 0.5) < 5e-3)
+}
+
+test "zeros, none left out" {
+    var r = rand.Rng.new(192)
+    var at: [6]f64 = [0.0; 6]
+    loop _ in 0..2000 {
+        // A sum with these for its zeros, some of them outside.
+        var roots: [5]f64 = [0.0; 5]
+        var c: [6]f64 = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        var inside_them = 0
+        loop i in 0..5 {
+            roots[i] = if r.next_bool() { r.next_f64() } else { 1.05 + r.next_f64() }
+            if r.next_range(0, 30) == 0 { roots[i] = r.next_range(0, 2) as f64 * 0.5 }
+            // Times (t - root), a degree higher.
+            var more: [6]f64 = [0.0; 6]
+            let n = (i + 1) as f64
+            loop k in 0..i + 2 {
+                let low = if k <= i { c[k] * (n - k as f64) / n * -roots[i] } else { 0.0 }
+                let high = if k > 0 { c[k - 1] * k as f64 / n * (1.0 - roots[i]) } else { 0.0 }
+                more[k] = low + high
+            }
+            c = more
+        }
+        let n = zeros(c, &at)
+        var close = false
+        loop i in 0..5 { loop k in 0..i { close = close || math.abs(roots[i] - roots[k]) < 1e-3 } }
+        if close { continue }
+        loop x in roots[..] { if x <= 1.0 {
+            inside_them += 1
+            var found = false
+            loop t in at[0..n] { found = found || math.abs(t - x) < 1e-9 }
+            assert(found)
+        } }
+        assert(n == inside_them)
+        loop i in 1..n { assert(at[i - 1] < at[i]) }
+    }
+    var none = [0.0; 3]
+    assert(zeros([1.0, 2.0, 3.0], &none) == 0)
+}
+
+test "the nearest place" {
+    var r = rand.Rng.new(193)
+    loop _ in 0..400 {
+        let c = any[2](&r)
+        let p = [r.next_f64() * 3.0 - 1.0, r.next_f64() * 3.0 - 1.0]
+        let best = norm(c.at(c.nearest(p)) - p)
+        loop i in 0..401 { assert(norm(c.at(i as f64 / 400.0) - p) >= best - 1e-12) }
+    }
+}
+
+test "up goes along without rolling" {
+    // Round a flat ring, up stays up; and a quarter of a circle takes the outward way with it.
+    let k = 0.5522847498307936
+    let quarter = cubic([1.0, 0.0, 0.0], [1.0, k, 0.0], [k, 1.0, 0.0], [0.0, 1.0, 0.0])
+    let (way, u) = quarter.frame([0.0, 0.3, 1.0], 1.0)
+    assert(near(way, [-1.0, 0.0, 0.0], 1e-14) && near(u, [0.0, 0.0, 1.0], 1e-12))
+    let (_, side) = quarter.frame([1.0, 0.0, 0.0], 1.0)
+    assert(near(side, [0.0, 1.0, 0.0], 1e-12))
+    // Against many small steps.
+    var r = rand.Rng.new(194)
+    loop _ in 0..50 {
+        let c = cubic([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, r.next_f64(), 0.0], [3.0, r.next_f64(), r.next_f64()])
+        let (_, got) = c.frame([0.0, 0.0, 1.0], 1.0)
+        var (at, on, exact) = (c.from, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0])
+        loop i in 1..2001 {
+            let t = i as f64 / 2000.0
+            let (next, next_on) = (c.at(t), math.normalize(c.tangent(t)))
+            exact = carry(exact, at, on, next, next_on)
+            at = next
+            on = next_on
+        }
+        assert(near(got, exact, 1e-4) && math.abs(math.dot(got, on)) < 1e-14)
+    }
+}

@@ -1,0 +1,296 @@
+//! The nearest place of a shape to a point, and how far that is; and the nearest places of two shapes.
+//!
+//! `on_...` gives a place of the shape itself, which for a solid one is the point where it is inside.
+//! `from_...` gives how far the point is outside its skin, and below 0 how deep inside. Lines without length
+//! and triangles without area are taken as the points and lines they are. Of `f32` or `f64`.
+
+use std.math
+use kit.math.shape
+
+/// The nearest places of two things, and how far apart: 0 where they meet.
+up type Apart[T, N: i64] = { a: [N]T, b: [N]T, far: T }
+
+fn apart[T, N: i64](a: [N]T, b: [N]T) -> Apart[T, N] {
+    return Apart[T, N] { a, b, far: math.distance(a, b) }
+}
+
+/// How far along a line, from 0 to 1, the nearest place is.
+up fn along_line[T, N: i64](l: shape.Line[T, N], p: [N]T) -> T {
+    let d = l.to - l.from
+    let long = math.dot(d, d)
+    return if long > 0.0 { math.clamp(math.dot(p - l.from, d) / long, 0.0, 1.0) } else { 0.0 }
+}
+up fn on_line[T, N: i64](l: shape.Line[T, N], p: [N]T) -> [N]T { return l.at(along_line(l, p)) }
+
+/// How far along a ray, in its `along`, 0 or more.
+up fn along_ray[T, N: i64](r: shape.Ray[T, N], p: [N]T) -> T {
+    let long = math.dot(r.along, r.along)
+    return if long > 0.0 { math.max(math.dot(p - r.from, r.along) / long, 0.0) } else { 0.0 }
+}
+
+up fn on_plane[T](a: shape.Plane[T], p: [3]T) -> [3]T { return p - a.normal * a.distance(p) }
+
+up fn on_box[T, N: i64](b: shape.Box[T, N], p: [N]T) -> [N]T { return math.min(math.max(p, b.lo), b.hi) }
+up fn from_box[T, N: i64](b: shape.Box[T, N], p: [N]T) -> T {
+    // How far past the nearer side in each direction, below 0 within.
+    let past = math.max(b.lo - p, p - b.hi)
+    let deep = math.max_element(past)
+    return if deep <= 0.0 { deep } else { math.norm(math.max(past, 0.0)) }
+}
+
+up fn on_ball[T, N: i64](b: shape.Ball[T, N], p: [N]T) -> [N]T {
+    let d = p - b.middle
+    let long = math.norm(d)
+    return if long <= b.radius { p } else { b.middle + d * (b.radius / long) }
+}
+up fn from_ball[T, N: i64](b: shape.Ball[T, N], p: [N]T) -> T { return math.distance(p, b.middle) - b.radius }
+
+up fn on_capsule[T, N: i64](c: shape.Capsule[T, N], p: [N]T) -> [N]T {
+    let l = shape.Line[T, N] { from: c.from, to: c.to }
+    return on_ball(shape.Ball[T, N] { middle: on_line(l, p), radius: c.radius }, p)
+}
+up fn from_capsule[T, N: i64](c: shape.Capsule[T, N], p: [N]T) -> T {
+    return math.distance(p, on_line(shape.Line[T, N] { from: c.from, to: c.to }, p)) - c.radius
+}
+
+up fn on_turned[T](b: shape.Turned[T], p: [3]T) -> [3]T {
+    return b.middle + b.turn.rotate(math.clamp(b.within(p), -b.half, b.half))
+}
+up fn from_turned[T](b: shape.Turned[T], p: [3]T) -> T {
+    return from_box(shape.Box[T, 3] { lo: -b.half, hi: b.half }, b.within(p))
+}
+
+// Where `p` is beside an axis: how far along, how far out, and which way out.
+fn beside[T](from: [3]T, axis: [3]T, p: [3]T) -> (T, T, [3]T) {
+    let d = p - from
+    let far = math.dot(d, axis)
+    let across = d - axis * far
+    let out = math.norm(across)
+    return (far, out, if out > 0.0 { across / out } else { [0.0; 3] })
+}
+
+up fn on_cylinder[T](c: shape.Cylinder[T], p: [3]T) -> [3]T {
+    let (far, out, way) = beside(c.from, c.axis(), p)
+    return c.from + c.axis() * math.clamp(far, 0.0, math.distance(c.from, c.to)) + way * math.min(out, c.radius)
+}
+up fn from_cylinder[T](c: shape.Cylinder[T], p: [3]T) -> T {
+    let (far, out, _) = beside(c.from, c.axis(), p)
+    return from_box(shape.Box[T, 2] { lo: [0.0, -c.radius], hi: [math.distance(c.from, c.to), c.radius] }, [far, out])
+}
+
+up fn on_cone[T](c: shape.Cone[T], p: [3]T) -> [3]T {
+    let (far, out, way) = beside(c.tip, c.along, p)
+    if far >= 0.0 && far <= c.long && out * c.long <= c.radius * far { return p }
+    // Beside its middle line a cone is a flat triangle: the nearest is on its slant or its round.
+    let slant = on_line(shape.Line[T, 2] { from: [0.0, 0.0], to: [c.long, c.radius] }, [far, out])
+    let end = on_line(shape.Line[T, 2] { from: [c.long, 0.0], to: [c.long, c.radius] }, [far, out])
+    let best = if math.distance(slant, [far, out]) <= math.distance(end, [far, out]) { slant } else { end }
+    return c.tip + c.along * best.x + way * best.y
+}
+up fn from_cone[T](c: shape.Cone[T], p: [3]T) -> T {
+    let (far, out, _) = beside(c.tip, c.along, p)
+    let slant = math.distance(on_line(shape.Line[T, 2] { from: [0.0, 0.0], to: [c.long, c.radius] }, [far, out]), [far, out])
+    let end = math.distance(on_line(shape.Line[T, 2] { from: [c.long, 0.0], to: [c.long, c.radius] }, [far, out]), [far, out])
+    let skin = math.min(slant, end)
+    return if far >= 0.0 && far <= c.long && out * c.long <= c.radius * far { -skin } else { skin }
+}
+
+// The same for one that is nothing but a line or a point: the nearest of its three sides.
+fn parts_of_flat[T, N: i64](t: shape.Triangle[T, N], p: [N]T) -> [3]T {
+    let sides = [along_line(shape.Line[T, N] { from: t.a, to: t.b }, p), along_line(shape.Line[T, N] { from: t.b, to: t.c }, p), along_line(shape.Line[T, N] { from: t.c, to: t.a }, p)]
+    let of: [3][3]T = [[1.0 - sides[0], sides[0], 0.0], [0.0, 1.0 - sides[1], sides[1]], [sides[2], 0.0, 1.0 - sides[2]]]
+    var best = of[0]
+    loop i in 1..3 { if math.distance(t.at(of[i]), p) < math.distance(t.at(best), p) { best = of[i] } }
+    return best
+}
+
+fn in_space[T, N: i64](v: [N]T) -> [3]T {
+    var out: [3]T = [0.0; 3]
+    loop i in 0..N { out[i] = v[i] }
+    return out
+}
+
+/// How much of each corner the nearest place of the triangle has.
+up fn parts_of_triangle[T, N: i64](t: shape.Triangle[T, N], p: [N]T) -> [3]T {
+    let (ab, ac, ap) = (t.b - t.a, t.c - t.a, p - t.a)
+    // So flat that what is square to it is lost in rounding.
+    let (uu, uv, vv) = (math.dot(ab, ab), math.dot(ab, ac), math.dot(ac, ac))
+    if !(uu * vv - uv * uv > uu * vv * math.epsilon[T]() * 8.0) { return parts_of_flat(t, p) }
+    // Which corner, side or inside `p` is over, each asked by where the corners see it (Ericson's way).
+    let (d1, d2) = (math.dot(ab, ap), math.dot(ac, ap))
+    if d1 <= 0.0 && d2 <= 0.0 { return [1.0, 0.0, 0.0] }
+    let bp = p - t.b
+    let (d3, d4) = (math.dot(ab, bp), math.dot(ac, bp))
+    if d3 >= 0.0 && d4 <= d3 { return [0.0, 1.0, 0.0] }
+    let cp = p - t.c
+    let (d5, d6) = (math.dot(ab, cp), math.dot(ac, cp))
+    if d6 >= 0.0 && d5 <= d6 { return [0.0, 0.0, 1.0] }
+    // By areas and not by products of the `d`, which for a thin triangle are all rounding.
+    let (pa, pb, pc) = (in_space(-ap), in_space(-bp), in_space(-cp))
+    let n = math.cross(in_space(ab), in_space(ac))
+    let vc = math.dot(n, math.cross(pa, pb))
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 && d1 > d3 {
+        let v = d1 / (d1 - d3)
+        return [1.0 - v, v, 0.0]
+    }
+    let vb = math.dot(n, math.cross(pc, pa))
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 && d2 > d6 {
+        let w = d2 / (d2 - d6)
+        return [1.0 - w, 0.0, w]
+    }
+    let va = math.dot(n, math.cross(pb, pc))
+    if va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0 && d4 - d3 + (d5 - d6) > 0.0 {
+        let w = (d4 - d3) / (d4 - d3 + (d5 - d6))
+        return [0.0, 1.0 - w, w]
+    }
+    let k = 1.0 / (va + vb + vc)
+    return [1.0 - vb * k - vc * k, vb * k, vc * k]
+}
+up fn on_triangle[T, N: i64](t: shape.Triangle[T, N], p: [N]T) -> [N]T { return t.at(parts_of_triangle(t, p)) }
+
+/// Of two lines, how far along each from 0 to 1. For lines side by side it is one of the many.
+up fn along_lines[T, N: i64](a: shape.Line[T, N], b: shape.Line[T, N]) -> (T, T) {
+    let (u, v, w) = (a.to - a.from, b.to - b.from, a.from - b.from)
+    let (uu, vv, uv) = (math.dot(u, u), math.dot(v, v), math.dot(u, v))
+    if !(uu > 0.0) { return (0.0, along_line(b, a.from)) }
+    if !(vv > 0.0) { return (along_line(a, b.from), 0.0) }
+    let (uw, vw) = (math.dot(u, w), math.dot(v, w))
+    let square = uu * vv - uv * uv
+    // Where the angle between them is lost in rounding they are side by side, and any place will do to
+    // begin with.
+    var s: T = if square > uu * vv * math.epsilon[T]() { math.clamp((uv * vw - uw * vv) / square, 0.0, 1.0) } else { 0.0 }
+    var t = (uv * s + vw) / vv
+    // The nearest on `b` may be past its end: then the end, and the nearest on `a` to that.
+    if t < 0.0 || t > 1.0 {
+        t = math.clamp(t, 0.0, 1.0)
+        s = math.clamp((uv * t - uw) / uu, 0.0, 1.0)
+    }
+    return (s, t)
+}
+up fn lines[T, N: i64](a: shape.Line[T, N], b: shape.Line[T, N]) -> Apart[T, N] {
+    let (s, t) = along_lines(a, b)
+    return apart(a.at(s), b.at(t))
+}
+
+// Where a line goes through a triangle, if it does.
+fn pierces[T](l: shape.Line[T, 3], t: shape.Triangle[T, 3]) -> ?[3]T {
+    let n = t.across()
+    let (a, b) = (math.dot(n, l.from - t.a), math.dot(n, l.to - t.a))
+    if a * b > 0.0 || a == b { return null }
+    let p = l.at(a / (a - b))
+    // Within, if each corner is on the same side of the opposite side as `p` is.
+    let inside = math.dot(math.cross(t.b - t.a, p - t.a), n) >= 0.0 && math.dot(math.cross(t.c - t.b, p - t.b), n) >= 0.0 && math.dot(math.cross(t.a - t.c, p - t.c), n) >= 0.0
+    return if inside { p } else { null }
+}
+
+up fn line_triangle[T](l: shape.Line[T, 3], t: shape.Triangle[T, 3]) -> Apart[T, 3] {
+    let p = pierces(l, t)
+    if p != null { return Apart[T, 3] { a: p, b: p, far: 0.0 } }
+    var best = apart(l.from, on_triangle(t, l.from))
+    let other = apart(l.to, on_triangle(t, l.to))
+    if other.far < best.far { best = other }
+    loop side in [shape.Line[T, 3] { from: t.a, to: t.b }, shape.Line[T, 3] { from: t.b, to: t.c }, shape.Line[T, 3] { from: t.c, to: t.a }][..] {
+        let one = lines(l, side)
+        if one.far < best.far { best = one }
+    }
+    return best
+}
+
+/// The nearest places of two triangles. Where they cross, one of the places both have.
+up fn triangles[T](a: shape.Triangle[T, 3], b: shape.Triangle[T, 3]) -> Apart[T, 3] {
+    var best = line_triangle(shape.Line[T, 3] { from: a.a, to: a.b }, b)
+    loop side in [shape.Line[T, 3] { from: a.b, to: a.c }, shape.Line[T, 3] { from: a.c, to: a.a }][..] {
+        let one = line_triangle(side, b)
+        if one.far < best.far { best = one }
+    }
+    loop side in [shape.Line[T, 3] { from: b.a, to: b.b }, shape.Line[T, 3] { from: b.b, to: b.c }, shape.Line[T, 3] { from: b.c, to: b.a }][..] {
+        let one = line_triangle(side, a)
+        if one.far < best.far { best = Apart[T, 3] { a: one.b, b: one.a, far: one.far } }
+    }
+    return best
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+test use kit.math.quat
+
+test fn any(r: *rand.Rng) -> [3]f64 {
+    return [r.next_f64() * 2.0 - 1.0, r.next_f64() * 2.0 - 1.0, r.next_f64() * 2.0 - 1.0]
+}
+
+// Of a convex shape: from the nearest place, nothing of it is further toward `p`; and no other place of it is
+// nearer to `p`.
+test fn right[S](s: S, on: [3]f64, far: f64, p: [3]f64) {
+    let d = p - on
+    let long = math.norm(d)
+    if long > 1e-6 {
+        assert(math.abs(far - long) < 1e-13)
+        assert(math.dot(s.furthest(d) - on, d) < 1e-13)
+    } else { assert(far < 1e-13) }
+}
+
+test "nearest places of each shape, by what makes them nearest" {
+    var r = rand.Rng.new(61)
+    loop i in 0..3000 {
+        let (p, q, s, at) = (any(&r), any(&r), any(&r), any(&r) * 1.7)
+        let k = r.next_f64()
+        let box = shape.Box.around([p, q][..])
+        right(box, on_box(box, at), from_box(box, at), at)
+        let ball = shape.Ball[f64, 3] { middle: p, radius: k }
+        right(ball, on_ball(ball, at), from_ball(ball, at), at)
+        let rod = shape.Capsule[f64, 3] { from: p, to: if i % 9 == 0 { p } else { q }, radius: k }
+        right(rod, on_capsule(rod, at), from_capsule(rod, at), at)
+        let turned = shape.Turned[f64] { middle: p, half: math.abs(q), turn: quat.Quat.exp(s) }
+        right(turned, on_turned(turned, at), from_turned(turned, at), at)
+        let can = shape.Cylinder[f64] { from: p, to: q, radius: k }
+        right(can, on_cylinder(can, at), from_cylinder(can, at), at)
+        let cone = shape.Cone[f64] { tip: p, along: math.normalize(q), long: k, radius: math.abs(s.x) }
+        right(cone, on_cone(cone, at), from_cone(cone, at), at)
+        // Triangles, some of them flat to a line or a point.
+        let t = shape.Triangle[f64, 3] { a: p, b: if i % 7 == 0 { p } else { q }, c: if i % 5 == 0 { p * 0.25 + q * 0.75 } else if i % 7 == 0 { p } else { s } }
+        let on = on_triangle(t, at)
+        right(t, on, math.distance(on, at), at)
+        let l = shape.Line[f64, 3] { from: p, to: q }
+        right(l, on_line(l, at), math.distance(on_line(l, at), at), at)
+    }
+    let ray = shape.Ray[f64, 2] { from: [1.0, 0.0], along: [2.0, 0.0] }
+    assert(along_ray(ray, [4.0, 9.0]) == 1.5 && along_ray(ray, [-4.0, 9.0]) == 0.0)
+    assert(on_plane(shape.Plane[f64] { normal: [0.0, 1.0, 0.0], offset: 2.0 }, [1.0, 7.0, 3.0]) == [1.0, 2.0, 3.0])
+}
+
+test "how deep a point is" {
+    let box = shape.Box[f64, 3] { lo: [0.0; 3], hi: [4.0, 2.0, 6.0] }
+    assert(from_box(box, [1.0, 1.5, 3.0]) == -0.5 && from_box(box, [7.0, 6.0, 3.0]) == 5.0)
+    assert(from_ball(shape.Ball[f64, 3] { middle: [0.0; 3], radius: 2.0 }, [0.5, 0.0, 0.0]) == -1.5)
+    let can = shape.Cylinder[f64] { from: [0.0; 3], to: [0.0, 0.0, 4.0], radius: 1.0 }
+    assert(from_cylinder(can, [0.25, 0.0, 2.0]) == -0.75 && from_cylinder(can, [0.0, 0.25, 3.5]) == -0.5)
+    let cone = shape.Cone[f64] { tip: [0.0; 3], along: [0.0, 0.0, 1.0], long: 4.0, radius: 3.0 }
+    assert(from_cone(cone, [0.0, 0.0, 3.75]) == -0.25 && math.abs(from_cone(cone, [0.0, 0.0, 1.0]) - -0.6) < 1e-15)
+}
+
+test "pairs of lines and triangles, against the least of many" {
+    var r = rand.Rng.new(62)
+    loop i in 0..1500 {
+        var a = shape.Triangle[f64, 3] { a: any(&r), b: any(&r), c: any(&r) }
+        let move = any(&r)
+        var b = shape.Triangle[f64, 3] { a: any(&r) + move, b: any(&r) + move, c: any(&r) + move }
+        if i % 6 == 0 { b.a = a.a + move
+            b.b = a.b + move }
+        let near = triangles(a, b)
+        assert(math.abs(math.distance(near.a, near.b) - near.far) < 1e-15 || near.far == 0.0)
+        // Each place is of its own triangle, and the nearest of it to the other.
+        assert(math.distance(on_triangle(a, near.a), near.a) < 1e-13 && math.distance(on_triangle(b, near.b), near.b) < 1e-13)
+        if near.far > 1e-6 {
+            let d = near.b - near.a
+            assert(math.dot(a.furthest(d) - near.a, d) < 1e-13 && math.dot(b.furthest(-d) - near.b, -d) < 1e-13)
+        }
+        let (l, m) = (shape.Line[f64, 3] { from: a.a, to: a.b }, shape.Line[f64, 3] { from: b.a, to: b.b })
+        let two = lines(l, m)
+        assert(math.abs(math.distance(on_line(l, two.b), two.b) - two.far) < 1e-13 && math.abs(math.distance(on_line(m, two.a), two.a) - two.far) < 1e-13)
+        let one = line_triangle(l, b)
+        assert(one.far >= near.far - 1e-13 && one.far <= two.far + 1e-13)
+    }
+}

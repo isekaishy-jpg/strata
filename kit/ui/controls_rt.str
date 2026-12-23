@@ -12,6 +12,7 @@
 //! - `ToastQueue`: stacked timed notifications with reduced-motion & dismissal
 //! - Reusable `DrawList` painters for buttons, checkboxes, toggles, sliders, tabs, dropdowns,
 //!   text fields, focus rings, and validation-error borders.
+use kit.ds.history
 use kit.text.atlas
 use kit.text.font
 use kit.text.grapheme
@@ -112,31 +113,26 @@ up type TextField = {
     focused: bool = false,
     disabled: bool = false,
     invalid: bool = false,
-    undo_stack: vec.Vec[EditSnap],
-    redo_stack: vec.Vec[EditSnap],
+    /// The text as it was before each of the last 200 edits, and after each undone.
+    past: history.History[EditSnap],
     alloc: mem.Allocator,
 }
 
+fn free_snap(snap: *EditSnap, alloc: mem.Allocator) { snap.text.free() }
+
 up fn TextField.new(alloc: mem.Allocator, placeholder: str) -> TextField {
+    var past = history.History.new[EditSnap](alloc, 200)
+    past.on_drop = free_snap
     return TextField {
         buf: vec.Vec.new[u8](alloc),
         placeholder: placeholder,
-        undo_stack: vec.Vec.new[EditSnap](alloc),
-        redo_stack: vec.Vec.new[EditSnap](alloc),
+        past: past,
         alloc: alloc,
     }
 }
 
-fn free_snaps(st: *vec.Vec[EditSnap]) {
-    loop i in 0..st.len { st.ptr[i].text.free() }
-    st.len = 0
-}
-
 up fn TextField.free(tf: *TextField) {
-    free_snaps(&tf.undo_stack)
-    free_snaps(&tf.redo_stack)
-    tf.undo_stack.free()
-    tf.redo_stack.free()
+    tf.past.free()
     tf.buf.free()
 }
 
@@ -147,10 +143,8 @@ up fn TextField.text(tf: *TextField) -> str {
 
 fn push_undo_snap(tf: *TextField) {
     var copy = vec.Vec.new[u8](tf.alloc)
-    copy.reserve(tf.buf.len)
-    loop i in 0..tf.buf.len { copy.push(tf.buf.ptr[i]) }
-    tf.undo_stack.push(EditSnap { text: copy, caret: tf.caret, anchor: tf.anchor })
-    free_snaps(&tf.redo_stack)
+    copy.extend(tf.buf.slice())
+    tf.past.add(EditSnap { text: copy, caret: tf.caret, anchor: tf.anchor })
 }
 
 up fn TextField.set_text(tf: *TextField, s: str) {
@@ -244,33 +238,20 @@ up fn TextField.paste(tf: *TextField, cb: *Clipboard) {
     tf.insert(cb.get())
 }
 
-up fn TextField.undo(tf: *TextField) -> bool {
-    if tf.undo_stack.len == 0 { return false }
-    var cur = vec.Vec.new[u8](tf.alloc)
-    loop i in 0..tf.buf.len { cur.push(tf.buf.ptr[i]) }
-    tf.redo_stack.push(EditSnap { text: cur, caret: tf.caret, anchor: tf.anchor })
-    let snap = tf.undo_stack.ptr[tf.undo_stack.len - 1]
-    tf.undo_stack.len -= 1
-    tf.buf.free()
-    tf.buf = snap.text
-    tf.caret = snap.caret
-    tf.anchor = snap.anchor
+// The text kept changes places with the one there is.
+fn swap_snap(tf: *TextField, step: ?[]EditSnap) -> bool {
+    if step == null { return false }
+    let kept = step[0]
+    step[0] = EditSnap { text: tf.buf, caret: tf.caret, anchor: tf.anchor }
+    tf.buf = kept.text
+    tf.caret = kept.caret
+    tf.anchor = kept.anchor
     return true
 }
 
-up fn TextField.redo(tf: *TextField) -> bool {
-    if tf.redo_stack.len == 0 { return false }
-    var cur = vec.Vec.new[u8](tf.alloc)
-    loop i in 0..tf.buf.len { cur.push(tf.buf.ptr[i]) }
-    tf.undo_stack.push(EditSnap { text: cur, caret: tf.caret, anchor: tf.anchor })
-    let snap = tf.redo_stack.ptr[tf.redo_stack.len - 1]
-    tf.redo_stack.len -= 1
-    tf.buf.free()
-    tf.buf = snap.text
-    tf.caret = snap.caret
-    tf.anchor = snap.anchor
-    return true
-}
+up fn TextField.undo(tf: *TextField) -> bool { return swap_snap(tf, tf.past.undo()) }
+
+up fn TextField.redo(tf: *TextField) -> bool { return swap_snap(tf, tf.past.redo()) }
 
 // ===========================================================================
 // NumericPropertyField (temporary incomplete text, validation, coalesced scrub)

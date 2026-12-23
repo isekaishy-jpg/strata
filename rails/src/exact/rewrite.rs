@@ -75,6 +75,7 @@ pub fn rewrite(program: &mut TypedProgram, strict: bool) -> Sites {
             ret,
             conv: CallConv::C,
             data: false,
+            own: None,
         });
         id
     };

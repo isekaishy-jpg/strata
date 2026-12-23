@@ -1,22 +1,15 @@
-//! Easing curves, tweens and smoothed parameters for game audio. NOT part of the miniaudio
+//! Tweens and smoothed parameters for game audio. NOT part of the miniaudio
 //! port (miniaudio has linear fades only); this is one of the few "basics every game audio
 //! layer wants" built on top of it. Pure arithmetic and atomics: nothing here knows about the
 //! engine. `mixer.str` is the glue that applies a `Param` to sounds and groups.
-//!
-//! # Curves
-//!
-//! `ease(kind, t)` maps `t` in 0..1 to 0..1: linear, and in / out / in-out for quad, cubic,
-//! quart, sine and expo (the formulas of easings.net), plus `Hold` (stays at 0 until `t`
-//! reaches 1). It is computed in `f64`; `t` outside 0..1 (or NaN) is clamped, the endpoints are
-//! exactly 0 and 1 for every curve, and the result is always inside 0..1.
 //!
 //! # Tween
 //!
 //! A `Tween` is a value type: start value, end value, start frame, duration in frames,
 //! easing. `value_at(frame)` is the start value up to `start_frame`, the end value from
-//! `start_frame + duration` on, and `start + (end - start) * ease(t)` in between, computed in
-//! `f64` and rounded once to `f32` (kept between start and end). A duration of 0 or less is a
-//! jump to the end value at `start_frame`.
+//! `start_frame + duration` on, and `start + (end - start) * easing.at(t)` in between, computed
+//! in `f64` and rounded once to `f32`. The curves are `kit.math.ease`'s; `Back` and `Elastic` go past
+//! either end. A duration of 0 or less is a jump to the end value at `start_frame`.
 //!
 //! # Param
 //!
@@ -53,150 +46,9 @@ use std.mem
 use std.math
 use core
 use std.atomic
+use kit.math.ease
 
 extern "kernel32.dll" fn SwitchToThread() -> i32
-
-// ---------------------------------------------------------------------------------
-// Easing
-
-/// The curves. `In` accelerates away from the start, `Out` decelerates into the end.
-up type Easing =
-    | Linear
-    | InQuad
-    | OutQuad
-    | InOutQuad
-    | InCubic
-    | OutCubic
-    | InOutCubic
-    | InQuart
-    | OutQuart
-    | InOutQuart
-    | InSine
-    | OutSine
-    | InOutSine
-    | InExpo
-    | OutExpo
-    | InOutExpo
-    /// Stays at the start value until the very end, then jumps (a step).
-    | Hold
-
-up fn easing_id(e: Easing) -> i64 {
-    return match e {
-        Easing.Linear => 0,
-        Easing.InQuad => 1,
-        Easing.OutQuad => 2,
-        Easing.InOutQuad => 3,
-        Easing.InCubic => 4,
-        Easing.OutCubic => 5,
-        Easing.InOutCubic => 6,
-        Easing.InQuart => 7,
-        Easing.OutQuart => 8,
-        Easing.InOutQuart => 9,
-        Easing.InSine => 10,
-        Easing.OutSine => 11,
-        Easing.InOutSine => 12,
-        Easing.InExpo => 13,
-        Easing.OutExpo => 14,
-        Easing.InOutExpo => 15,
-        Easing.Hold => 16,
-    }
-}
-
-/// The inverse of `easing_id`; an unknown id is `Linear`.
-up fn easing_of(id: i64) -> Easing {
-    if id == 1 { return Easing.InQuad }
-    if id == 2 { return Easing.OutQuad }
-    if id == 3 { return Easing.InOutQuad }
-    if id == 4 { return Easing.InCubic }
-    if id == 5 { return Easing.OutCubic }
-    if id == 6 { return Easing.InOutCubic }
-    if id == 7 { return Easing.InQuart }
-    if id == 8 { return Easing.OutQuart }
-    if id == 9 { return Easing.InOutQuart }
-    if id == 10 { return Easing.InSine }
-    if id == 11 { return Easing.OutSine }
-    if id == 12 { return Easing.InOutSine }
-    if id == 13 { return Easing.InExpo }
-    if id == 14 { return Easing.OutExpo }
-    if id == 15 { return Easing.InOutExpo }
-    if id == 16 { return Easing.Hold }
-    return Easing.Linear
-}
-
-// The formulas are written with plain multiplications (no `pow`), so a model that does the
-// same operations in the same order gets the same bits.
-
-fn out_quad(t: f64) -> f64 {
-    let u = 1.0 - t
-    return 1.0 - u * u
-}
-
-fn in_out_quad(t: f64) -> f64 {
-    if t < 0.5 { return 2.0 * t * t }
-    let u = 2.0 - 2.0 * t
-    return 1.0 - u * u / 2.0
-}
-
-fn out_cubic(t: f64) -> f64 {
-    let u = 1.0 - t
-    return 1.0 - u * u * u
-}
-
-fn in_out_cubic(t: f64) -> f64 {
-    if t < 0.5 { return 4.0 * t * t * t }
-    let u = 2.0 - 2.0 * t
-    return 1.0 - u * u * u / 2.0
-}
-
-fn out_quart(t: f64) -> f64 {
-    let u = 1.0 - t
-    return 1.0 - u * u * u * u
-}
-
-fn in_out_quart(t: f64) -> f64 {
-    if t < 0.5 { return 8.0 * t * t * t * t }
-    let u = 2.0 - 2.0 * t
-    return 1.0 - u * u * u * u / 2.0
-}
-
-fn pow2(x: f64) -> f64 {
-    return math.pow(2.0, x)
-}
-
-fn in_out_expo(t: f64) -> f64 {
-    if t < 0.5 { return pow2(20.0 * t - 10.0) / 2.0 }
-    return (2.0 - pow2(10.0 - 20.0 * t)) / 2.0
-}
-
-/// The curve `kind` at `t`. `t` below or at 0 (or NaN) gives 0, at or above 1 gives 1.
-up fn ease(kind: Easing, t: f64) -> f64 {
-    if !(t > 0.0) { return 0.0 }
-    if t >= 1.0 { return 1.0 }
-    let half_pi = math.PI * 0.5
-    var r: f64 = match kind {
-        Easing.Linear => t,
-        Easing.InQuad => t * t,
-        Easing.OutQuad => out_quad(t),
-        Easing.InOutQuad => in_out_quad(t),
-        Easing.InCubic => t * t * t,
-        Easing.OutCubic => out_cubic(t),
-        Easing.InOutCubic => in_out_cubic(t),
-        Easing.InQuart => t * t * t * t,
-        Easing.OutQuart => out_quart(t),
-        Easing.InOutQuart => in_out_quart(t),
-        Easing.InSine => 1.0 - math.cos(t * half_pi),
-        Easing.OutSine => math.sin(t * half_pi),
-        Easing.InOutSine => (1.0 - math.cos(math.PI * t)) * 0.5,
-        Easing.InExpo => pow2(10.0 * t - 10.0),
-        Easing.OutExpo => 1.0 - pow2(-10.0 * t),
-        Easing.InOutExpo => in_out_expo(t),
-        Easing.Hold => 0.0,
-    }
-    // The series behind sin, cos and exp are not exactly monotone at the last digit.
-    if r < 0.0 { r = 0.0 }
-    if r > 1.0 { r = 1.0 }
-    return r
-}
 
 // ---------------------------------------------------------------------------------
 // Tween
@@ -207,10 +59,10 @@ up type Tween = {
     start_frame: i64,
     /// In frames. 0 or less: the end value from `start_frame` on.
     duration: i64,
-    easing: Easing,
+    easing: ease.Ease,
 }
 
-up fn Tween.new(start_value: f32, end_value: f32, start_frame: i64, duration: i64, easing: Easing) -> Tween {
+up fn Tween.new(start_value: f32, end_value: f32, start_frame: i64, duration: i64, easing: ease.Ease) -> Tween {
     return Tween { start_value: start_value, end_value: end_value, start_frame: start_frame, duration: duration, easing: easing }
 }
 
@@ -222,7 +74,7 @@ up fn Tween.value_at(self: *Tween, frame: i64) -> f32 {
     if k >= self.duration { return self.end_value }
     if k <= 0 { return self.start_value }
     let t = (k as f64) / (self.duration as f64)
-    return math.lerp(self.start_value as f64, self.end_value as f64, ease(self.easing, t)) as f32
+    return math.lerp(self.start_value as f64, self.end_value as f64, self.easing.at(t)) as f32
 }
 
 /// True once `frame` is at or past the end of the tween.
@@ -360,7 +212,7 @@ up fn Param.new(alloc: mem.Allocator, initial: f32) -> Param ! core.AudioErr {
     let m = try Mail.new(alloc, 3)
     return ok(Param {
         mail: m,
-        seg: Tween.new(initial, initial, 0, 0, Easing.Linear),
+        seg: Tween.new(initial, initial, 0, 0, ease.Ease.Linear),
         pos: 0,
         cur: initial,
         active: 0,
@@ -375,17 +227,17 @@ up fn Param.free(self: *Param) {
 /// value the parameter has when the audio thread picks this up. 0 frames: the next frame is
 /// `value`. `InvalidArgs` for a NaN or infinite value or negative frames. Never blocks on
 /// the audio thread, never allocates.
-up fn Param.set_target(self: *Param, value: f32, frames: i64, easing: Easing) -> void ! core.AudioErr {
+up fn Param.set_target(self: *Param, value: f32, frames: i64, easing: ease.Ease) -> void ! core.AudioErr {
     if (value - value) != 0.0 { return err(core.AudioErr.InvalidArgs) }
     if frames < 0 { return err(core.AudioErr.InvalidArgs) }
-    var w: [3]i64 = [f32_to_word(value), frames, easing_id(easing)]
+    var w: [3]i64 = [f32_to_word(value), frames, easing as i64]
     self.mail.post(^w[0])
     return ok()
 }
 
 /// CONTROL THREAD. Jump to `value` on the next frame.
 up fn Param.set_now(self: *Param, value: f32) -> void ! core.AudioErr {
-    return self.set_target(value, 0, Easing.Linear)
+    return self.set_target(value, 0, ease.Ease.Linear)
 }
 
 /// AUDIO THREAD. Take a pending target, if any. True if one was applied.
@@ -394,7 +246,8 @@ up fn Param.poll(self: *Param) -> bool {
     if !self.mail.take(^w[0]) { return false }
     let v = word_to_f32(w[0])
     let frames = w[1]
-    let e = easing_of(w[2])
+    let e = ease.Ease.from(w[2])
+    if e == null { panic("a curve that `set_target` cannot have posted") }
     self.pos = 0
     if frames <= 0 {
         self.cur = v

@@ -1,0 +1,126 @@
+//! Outlines of what is in a picture: the lines along which a grid of numbers has one value, as the land of a height
+//! map or the leaf in the opacity of a texture.
+//!
+//!     var land = trace.rings(heights, w, h, 0.5, alloc)       // round what is 0.5 or more
+//!     defer land.free()
+//!     var plain = land.simpler(alloc, 0.5)
+//!
+//! A number is that of the middle of its pixel, so the outlines go from 0 to `w` and from 0 to `h`. Between two pixels a
+//! line is where a straight change would have the value. What reaches the edge of the picture ends there.
+use kit.math.shape.polygon
+use std.math
+use std.mem
+
+type Grid = { from: ^f32, w: i64, h: i64, level: f64 }
+
+// The number at a corner of the cells, which are one more each way than the pixels. Outside is nothing.
+fn Grid.at(g: *Grid, x: i64, y: i64) -> f64 {
+    if x < 1 || y < 1 || x > g.w || y > g.h { return -math.INF }
+    return g.from[(y - 1) * g.w + x - 1] as f64
+}
+
+// Where the line crosses the side that begins at corner (x, y) and goes across, or down.
+fn Grid.crossing(g: *Grid, x: i64, y: i64, down: bool) -> [2]f64 {
+    let a = g.at(x, y)
+    let b = if down { g.at(x, y + 1) } else { g.at(x + 1, y) }
+    var t = if a == -math.INF { 0.5 } else if b == -math.INF { 0.5 } else { (g.level - a) / (b - a) }
+    t = math.clamp(t, 0.001, 0.999)
+    let px = x as f64 - 0.5 + (if down { 0.0 } else { t })
+    let py = y as f64 - 0.5 + (if down { t } else { 0.0 })
+    return [math.clamp(px, 0.0, g.w as f64), math.clamp(py, 0.0, g.h as f64)]
+}
+
+/// The outlines of what is at least `level` in `w` times `h` numbers, row by row. Those round it have an area of more than
+/// 0, and those round a hole less. What touches at a corner only is joined where the mean of the four is enough.
+up fn rings(from: []f32, w: i64, h: i64, level: f64, alloc: mem.Allocator) -> polygon.Outlines[f64] {
+    var out = polygon.Outlines.new[f64](alloc)
+    if w < 1 || h < 1 || from.len < w * h { return out }
+    var g = Grid { from: from.ptr, w, h, level }
+    let wide = w + 2
+    let sides = wide * (h + 2) * 2
+    // The side where the line goes on after each side. Every side that is crossed begins one piece and ends one.
+    let next = mem.alloc_array[i32](alloc, sides)
+    defer mem.free_array[i32](alloc, next, sides)
+    loop i in 0..sides { next[i] = -1 }
+    loop y in 0..h + 1 {
+        loop x in 0..w + 1 {
+            let v = [g.at(x, y), g.at(x + 1, y), g.at(x + 1, y + 1), g.at(x, y + 1)]
+            var in_: [4]bool = [false; 4]
+            var count = 0
+            loop i in 0..4 {
+                in_[i] = v[i] >= level
+                if in_[i] { count += 1 }
+            }
+            if count == 0 || count == 4 { continue }
+            // The sides in the order of the corners: across the top, down the right, the bottom, the left.
+            let top = (y * wide + x) * 2
+            let ids = [top, top + 3, top + wide * 2, top + 1]
+            let both = count == 2 && in_[0] == in_[2]
+            let joined = !both || (v[0] + v[1] + v[2] + v[3]) * 0.25 >= level
+            loop i in 0..4 {
+                if !in_[i] || in_[(i + 1) % 4] { continue }
+                // It leaves here. Round the outside to where it comes back, or round the inside if that is apart.
+                var j = i
+                loop {
+                    j = if joined { (j + 1) % 4 } else { (j + 3) % 4 }
+                    if !in_[j] && in_[(j + 1) % 4] { break }
+                }
+                next[ids[i]] = ids[j] as i32
+            }
+        }
+    }
+    loop i in 0..sides {
+        if next[i] < 0 { continue }
+        var at = i
+        loop next[at] >= 0 {
+            let to = next[at] as i64
+            next[at] = -1
+            out.points.push(g.crossing((at / 2) % wide, at / 2 / wide, at % 2 == 1))
+            at = to
+        }
+        out.ends.push(out.points.len)
+    }
+    return out
+}
+
+test "a disc with a hole, and what reaches the edge" {
+    var a = mem.Arena.new(&mem.heap)
+    defer a.destroy()
+    let n = 64
+    let f = mem.alloc_array[f32](&a, n * n)[0..n * n]
+    loop i in 0..n * n {
+        let r = math.distance([(i % n) as f64 + 0.5, (i / n) as f64 + 0.5], [30.0, 34.0])
+        f[i] = (10.0 - math.abs(r - 15.0)) as f32
+    }
+    var o = rings(f, n, n, 0.0, &a)
+    assert(o.len() == 2)
+    let (big, hole) = if polygon.area(o.ring(0)) > 0.0 { (0, 1) } else { (1, 0) }
+    assert(math.abs(polygon.area(o.ring(big)) - math.PI * 625.0) < 3.0)
+    assert(math.abs(polygon.area(o.ring(hole)) + math.PI * 25.0) < 1.0)
+    loop p in o.ring(big) { assert(math.abs(math.distance(p, [30.0, 34.0]) - 25.0) < 0.05) }
+    // All of it: the whole picture but for its corners.
+    var all = rings(f, n, n, -1000.0, &a)
+    assert(all.len() == 1 && math.abs(all.area() - 4096.0) < 0.51)
+    assert(rings(f, n, n, 1000.0, &a).len() == 0)
+}
+
+test "corners that touch are joined by the middle, and every line is closed once" {
+    var a = mem.Arena.new(&mem.heap)
+    defer a.destroy()
+    var f: [4]f32 = [1.0, 0.0, 0.0, 1.0]
+    assert(rings(f[..], 2, 2, 0.4, &a).len() == 1 && rings(f[..], 2, 2, 0.6, &a).len() == 2)
+    // Noise: the areas of the rings are what the turns say of any point.
+    let n = 32
+    let g = mem.alloc_array[f32](&a, n * n)[0..n * n]
+    var x: u32 = 7
+    loop i in 0..n * n {
+        x = x *% 1664525 +% 1013904223
+        g[i] = (x >> 24) as f32 / 255.0
+    }
+    var o = rings(g, n, n, 0.5, &a)
+    loop i in 0..n * n {
+        let p = [(i % n) as f64 + 0.5, (i / n) as f64 + 0.5]
+        let want = if g[i] as f64 >= 0.5 { 1 } else { 0 }
+        assert(o.turns(p) == want)
+    }
+}

@@ -9,6 +9,12 @@
 //! and their loads and arithmetic, which nothing else may want, are left for the pass that drops
 //! what is not used. A group that is no longer whole, because the optimizer forwarded a value, folded
 //! a constant or moved a store, stays as it is. Every note is taken out.
+//!
+//! An array that is a row (`crate::ir::row_type`) is one value from the start and needs none of this,
+//! but where a program writes one out by its items (`[v.w, v.z, v.y, v.x]`): then the items joined
+//! (`MathOp::Join`) are the group, and the register is the row.
+
+use std::collections::BTreeMap;
 
 use crate::quick::HashMap;
 
@@ -43,8 +49,13 @@ enum Tree {
     Splat(VReg),
     /// The neighbouring elements from `base + offset`.
     Load { base: Sum, offset: i64 },
+    /// The neighbouring whole numbers from `base + offset`, of a size and with a sign or without, each
+    /// made a float.
+    Whole { base: Sum, offset: i64, of: (MemSize, bool) },
     /// Elements of the `window` from `base + offset`, in another order: lane `i` is `picks[i]`.
     Pick { base: Sum, offset: i64, window: usize, picks: [u8; 4] },
+    /// Items of a row, in another order: lane `i` is `picks[i]`.
+    Turn { row: VReg, picks: [u8; 4] },
     Op(BinaryOp, Box<Node>, Box<Node>),
     /// One of the processor's operations of `std.math`, on its operands' lanes.
     Math(MathOp, Vec<Node>),
@@ -54,23 +65,39 @@ enum Tree {
 
 /// The operations of `std.math` worked on lanes, and how many operands each has.
 fn on_lanes(op: MathOp) -> bool {
-    matches!(op, MathOp::Min | MathOp::Max | MathOp::Sqrt | MathOp::Abs | MathOp::Floor | MathOp::Ceil | MathOp::Trunc | MathOp::Even | MathOp::Fma)
+    matches!(op, MathOp::Min | MathOp::Max | MathOp::Sqrt | MathOp::Abs | MathOp::CopySign | MathOp::Floor | MathOp::Ceil | MathOp::Trunc | MathOp::Even | MathOp::Fma)
+}
+
+/// Whether an instruction may write memory.
+pub(crate) fn writes(ins: &Instr) -> bool {
+    matches!(
+        ins,
+        Instr::Store { .. }
+            | Instr::MemCopy { .. }
+            | Instr::MemZero { .. }
+            | Instr::Call { .. }
+            | Instr::CallExtern { .. }
+            | Instr::CallIndirect { .. }
+            | Instr::Intrinsic { .. }
+            | Instr::WideStore { .. }
+    )
 }
 
 /// Work the groups of `f` in registers where they are still whole, and take out every note. Whether
 /// any was.
 pub(crate) fn widen(f: &mut IrFn) -> bool {
-    if !f.blocks.iter().any(|b| b.instrs.iter().any(|i| matches!(i, Instr::Lanes { .. }))) {
+    if !f.blocks.iter().any(|b| b.instrs.iter().any(|i| matches!(i, Instr::Lanes { .. } | Instr::Math { op: MathOp::Join, .. }))) {
         return false;
     }
     let mut any = false;
     let mut all = All::of(f);
     for bi in 0..f.blocks.len() {
+        any |= widen_joined(f, bi, &mut all);
         let mut made = Made::default();
         while let Some(at) = f.blocks[bi].instrs.iter().position(|i| matches!(i, Instr::Lanes { .. })) {
             let Instr::Lanes { vals } = f.blocks[bi].instrs.remove(at) else { unreachable!() };
             let before: Vec<VReg> = f.blocks[bi].instrs.iter().filter_map(crate::codegen::emit::instr_def).collect();
-            if widen_group(f, bi, at, &vals, &all, &mut made) || widen_mask(f, bi, at, &vals, &all, &mut made) {
+            if widen_group(f, bi, Group::Noted(at), &vals, &all, &mut made) || widen_mask(f, bi, at, &vals, &all, &mut made) {
                 any = true;
                 all.block_changed(f, bi, &before);
                 debug_assert!(all.is_as_made_again(f));
@@ -80,8 +107,54 @@ pub(crate) fn widen(f: &mut IrFn) -> bool {
     any
 }
 
+/// Work the rows of block `bi` that were joined from items in one register, or a half of eight where the
+/// whole is not the same work throughout. (Two by two it gains nothing over the items.)
+fn widen_joined(f: &mut IrFn, bi: usize, all: &mut All) -> bool {
+    let joins = |f: &IrFn, all: &All| -> HashMap<VReg, [VReg; 2]> {
+        let of = |i: &Instr| match *i {
+            Instr::Math { dst, op: MathOp::Join, args, .. } if all.defs[dst] == 1 => Some((dst, [args[0], args[1]])),
+            _ => None,
+        };
+        f.blocks[bi].instrs.iter().filter_map(of).collect()
+    };
+    let halves = joins(f, all);
+    if halves.is_empty() {
+        return false;
+    }
+    let parts: crate::quick::HashSet<VReg> = halves.values().flatten().copied().collect();
+    let mut left: Vec<VReg> = f.blocks[bi].instrs.iter().rev().filter_map(crate::codegen::emit::instr_def).filter(|d| halves.contains_key(d) && !parts.contains(d)).collect();
+    let mut made = Made::default();
+    let mut any = false;
+    while let Some(row) = left.pop() {
+        let mut items = vec![row];
+        while let Some(at) = items.iter().position(|v| halves.contains_key(v)) {
+            // (Of no use once the whole is made another way.)
+            made.parts.push(items[at]);
+            items.splice(at..=at, halves[&items[at]]);
+        }
+        let Some(at) = f.blocks[bi].instrs.iter().position(|i| matches!(i, Instr::Math { dst, op: MathOp::Join, .. } if *dst == row)) else { continue };
+        let before: Vec<VReg> = f.blocks[bi].instrs.iter().filter_map(crate::codegen::emit::instr_def).collect();
+        if widen_group(f, bi, Group::Joined(at, row), &items, all, &mut made) {
+            any = true;
+            all.block_changed(f, bi, &before);
+            debug_assert!(all.is_as_made_again(f));
+        } else {
+            left.extend(halves[&row].iter().rev().filter(|v| items.len() == 8 && halves.contains_key(v)));
+        }
+    }
+    any
+}
+
+/// How a group's lanes are said to belong together: by a note, at this place in the block, and they go
+/// to memory side by side; or joined to a row there, which they are.
+#[derive(Clone, Copy)]
+enum Group {
+    Noted(usize),
+    Joined(usize, VReg),
+}
+
 /// The values an address is the sum of, in order; with a constant it is where an element is.
-type Sum = Vec<VReg>;
+pub(crate) type Sum = Vec<VReg>;
 
 /// The sums and constant additions of whole numbers in `f` that are each a value's one definition:
 /// such a value is the same wherever it is read, so that two addresses made of the same ones and
@@ -253,7 +326,8 @@ fn base_of(sums: &Sums, addr: VReg) -> (Sum, i64) {
     (terms, offset)
 }
 
-fn widen_group(f: &mut IrFn, bi: usize, end: usize, vals: &[VReg], all: &All, made: &mut Made) -> bool {
+/// `note` is where the group's note stood.
+fn widen_group(f: &mut IrFn, bi: usize, group: Group, vals: &[VReg], all: &All, made: &mut Made) -> bool {
     let defs = &all.defs[..];
     let n_v = f.vreg_types.len();
     if vals.len() < 2 || vals.iter().any(|&v| v >= n_v || defs[v] != 1) {
@@ -265,6 +339,12 @@ fn widen_group(f: &mut IrFn, bi: usize, end: usize, vals: &[VReg], all: &All, ma
         _ => return false,
     };
     let size = if single { 4 } else { 8 };
+    let (Group::Noted(note) | Group::Joined(note, _)) = group;
+    let row = if let Group::Joined(_, row) = group { Some(row) } else { None };
+    // The group ends with its last store: what is given a name first (`let d = a * b`) is stored where
+    // the name goes, after the note.
+    let stored = f.blocks[bi].instrs.iter().rposition(|i| matches!(i, Instr::Store { val, .. } if vals.contains(val)));
+    let end = stored.filter(|_| row.is_none()).map_or(note, |k| note.max(k + 1));
     let sums = sums(f, all, bi, end);
     let instrs = &f.blocks[bi].instrs;
     let mut def_at: HashMap<VReg, usize> = HashMap::default();
@@ -277,16 +357,20 @@ fn widen_group(f: &mut IrFn, bi: usize, end: usize, vals: &[VReg], all: &All, ma
     }
     // Each lane's store, the elements' places side by side.
     let mut stores = Vec::with_capacity(vals.len());
-    for &v in vals {
+    for &v in vals.iter().filter(|_| row.is_none()) {
+        // (A value that is several lanes is stored as often as it is one, in their order.)
         let found: Vec<usize> = (0..instrs.len()).filter(|&k| matches!(instrs[k], Instr::Store { val, .. } if val == v)).collect();
-        let [k] = found[..] else { return false };
+        if found.len() != vals.iter().filter(|&&o| o == v).count() {
+            return false;
+        }
+        let k = found[vals[..stores.len()].iter().filter(|&&o| o == v).count()];
         let Instr::Store { addr, size: s, .. } = instrs[k] else { unreachable!() };
         if s != if single { MemSize::F32 } else { MemSize::F64 } {
             return false;
         }
         stores.push((k, base_of(&sums, addr)));
     }
-    let (base, first) = stores[0].1.clone();
+    let (base, first) = stores.first().map(|s| s.1.clone()).unwrap_or_default();
     if stores.iter().enumerate().any(|(i, (_, (b, o)))| *b != base || *o != first + (i * size) as i64) {
         return false;
     }
@@ -294,22 +378,16 @@ fn widen_group(f: &mut IrFn, bi: usize, end: usize, vals: &[VReg], all: &All, ma
     // out every element of a short array before it writes any (`each_element`): what is read may lie
     // over what is written, a few elements along. A longer array is read element for element where it
     // is written or somewhere else (`elements_stay_put`), so that the same order does for it.
-    let theirs: Vec<usize> = stores.iter().map(|s| s.0).collect();
+    let theirs: Vec<usize> = if row.is_some() { vec![note] } else { stores.iter().map(|s| s.0).collect() };
     let before = *theirs.iter().min().unwrap();
-    let writes = |k: usize| match instrs[k] {
-        Instr::Store { .. } => !theirs.contains(&k),
-        Instr::MemCopy { .. }
-        | Instr::MemZero { .. }
-        | Instr::Call { .. }
-        | Instr::CallExtern { .. }
-        | Instr::CallIndirect { .. }
-        | Instr::Intrinsic { .. }
-        | Instr::WideStore { .. } => true,
-        _ => false,
-    };
+    let writes = |k: usize| writes(&instrs[k]) && !theirs.contains(&k);
+    // A named value is worked out where it was given its name, which the note marks, so that what else
+    // uses it finds it; one stored as it is made, before its store.
+    let spot = if note < before && vals.iter().all(|v| def_at.get(v).is_some_and(|&k| k < note)) { note } else { before };
     let per = REGISTER / size;
     let mut edits: Vec<Register> = Vec::new();
     let mut from = before;
+    let mut ahead = Code::default();
     let mut made_of: Vec<VReg> = vals.to_vec();
     for c in (0..vals.len()).step_by(per) {
         let lanes = &vals[c..(c + per).min(vals.len())];
@@ -317,26 +395,47 @@ fn widen_group(f: &mut IrFn, bi: usize, end: usize, vals: &[VReg], all: &All, ma
             continue;
         }
         let Some(tree) = shape(instrs, &def_at, &sums, lanes, single, made) else { continue };
-        let ks: Vec<usize> = theirs[c..c + lanes.len()].to_vec();
+        let ks: Vec<usize> = if row.is_some() { theirs.clone() } else { theirs[c..c + lanes.len()].to_vec() };
         let last = *ks.iter().max().unwrap();
-        // From the first thing the lanes do to their last store nothing but the group writes memory.
         let mut own = lanes.to_vec();
         parts(&tree, instrs, &def_at, &mut own);
         let start = own.iter().filter_map(|v| def_at.get(v).copied()).min().unwrap_or(before).min(before);
-        if (start..last).any(writes) {
-            continue;
-        }
-        // What the register is made from is there before the first store, and is what each lane read:
-        // a value defined more than once is not defined again among them.
-        let mut leaves = base.clone();
-        leaves_of(&tree, &mut leaves);
-        let ready = |v: VReg| {
-            let mut at = (0..end.min(instrs.len())).filter(|&k| crate::codegen::emit::instr_def(&instrs[k]) == Some(v));
-            if defs[v] <= 1 { at.all(|k| k < before) } else { at.all(|k| k < start) }
+        // What the register is made from is there before it is wanted, and is what each lane read:
+        // a value defined more than once is not defined again among them. (One defined once may be the
+        // register of a group stored further on.)
+        let ready = |v: VReg, by: usize| {
+            if defs[v] <= 1 {
+                return def_at.get(&v).is_none_or(|&k| k < by);
+            }
+            !(start..end).any(|k| crate::codegen::emit::instr_def(&instrs[k]) == Some(v))
         };
-        if !leaves.into_iter().all(ready) {
+        // Each array it reads is read at once where its elements were, before anything else that writes
+        // after the first of them. The arithmetic is done at `spot`, so that another group's store may
+        // stand between the two, as it does where several share what they read.
+        let mut when = Vec::new();
+        let together = reads_of(&tree, &mut |lanes, base| {
+            let ks = lanes.iter().map(|v| match instrs[def_at[v]] {
+                Instr::IntToFloat { src, .. } => def_at[&src],
+                _ => def_at[v],
+            });
+            let (first, last) = ks.fold((usize::MAX, 0), |(a, b), k| (a.min(k), b.max(k)));
+            let other = (first..spot).find(|&k| writes(k));
+            let at = other.unwrap_or(spot);
+            when.push((lanes.to_vec(), at));
+            // (A long array's elements are read between its own stores.)
+            let whole = last < at || other.is_none() && spot == before && !(before..last).any(writes);
+            whole && base.iter().all(|&v| ready(v, at))
+        });
+        // From its first store to its last nothing but the group writes.
+        if !together || (before..last).any(writes) {
             continue;
         }
+        let mut leaves = Vec::new();
+        leaves_of(&tree, &mut leaves);
+        if !base.iter().all(|&v| ready(v, before)) || !leaves.into_iter().all(|v| ready(v, spot)) {
+            continue;
+        }
+        ahead.when.extend(when);
         made_of.extend(own);
         from = from.min(start);
         edits.push(Register { ks, last, tree, offset: first + (c * size) as i64, lanes: lanes.len() });
@@ -351,25 +450,31 @@ fn widen_group(f: &mut IrFn, bi: usize, end: usize, vals: &[VReg], all: &All, ma
         }
     }
     let near = touched(instrs, &sums, from, edits.iter().map(|e| e.last).max().unwrap());
-    let mut ahead = Vec::new();
     let mut loaded = HashMap::default();
     let mut put: HashMap<usize, Vec<Instr>> = HashMap::default();
     let mut gone: Vec<usize> = Vec::new();
     for e in &edits {
-        let ty = IrTy::Wide { single, n: e.lanes as u8 };
+        let ty = IrTy::floats(single, e.lanes as u8);
         let bytes = e.lanes * size;
         let val = write(f, &e.tree, ty, bytes, &mut ahead, &mut loaded, &near, made);
         let mut code = Vec::new();
-        let addr = place(f, &base, e.offset, &mut code);
-        code.push(Instr::WideStore { addr, val, bytes: bytes as u8 });
+        if let Some(dst) = row {
+            code.push(Instr::Copy { dst, src: val });
+        } else {
+            let addr = place(f, &base, e.offset, &mut code);
+            code.push(Instr::WideStore { addr, val, bytes: bytes as u8 });
+        }
         put.insert(e.last, code);
         gone.extend(&e.ks);
     }
     let old = std::mem::take(&mut f.blocks[bi].instrs);
     let mut out = Vec::with_capacity(old.len());
     for (k, ins) in old.into_iter().enumerate() {
-        if k == before {
-            out.append(&mut ahead);
+        if let Some(loads) = ahead.loads.remove(&k) {
+            out.extend(loads);
+        }
+        if k == spot {
+            out.append(&mut ahead.work);
         }
         if let Some(code) = put.remove(&k) {
             out.extend(code);
@@ -466,6 +571,10 @@ fn widen_mask(f: &mut IrFn, bi: usize, end: usize, vals: &[VReg], all: &All, mad
         for side in [&a, &b] {
             parts(side, instrs, &def_at, &mut made_of);
             leaves_of(side, &mut leaves);
+            reads_of(side, &mut |_, base| {
+                leaves.extend(base);
+                true
+            });
         }
         registers.push((lanes, Some((a, b))));
     }
@@ -499,10 +608,13 @@ fn widen_mask(f: &mut IrFn, bi: usize, end: usize, vals: &[VReg], all: &All, mad
     for (lanes, sides) in registers {
         let mut bits = match sides {
             Some((a, b)) => {
-                let ty = IrTy::Wide { single, n: lanes.len() as u8 };
+                let ty = IrTy::floats(single, lanes.len() as u8);
                 let bytes = lanes.len() * size;
-                let lhs = write(f, &a, ty, bytes, &mut code, &mut loaded, &near, made);
-                let rhs = write(f, &b, ty, bytes, &mut code, &mut loaded, &near, made);
+                let mut sides = Code::default();
+                let lhs = write(f, &a, ty, bytes, &mut sides, &mut loaded, &near, made);
+                let rhs = write(f, &b, ty, bytes, &mut sides, &mut loaded, &near, made);
+                code.extend(sides.loads.into_values().flatten());
+                code.append(&mut sides.work);
                 let dst = new_value(f, IrTy::I64);
                 code.push(Instr::WideMask { dst, op, lhs, rhs, ty });
                 if bytes == 16 || bytes == 32 {
@@ -590,18 +702,40 @@ fn has_room(touched: &Touched, base: &Sum, at: i64, size: i64) -> bool {
         && !touched.iter().any(|(b, f, t, earlier)| *earlier && b == base && *f < to && *t > at)
 }
 
-/// The values `node` is worked out from: those standing for every lane, registers made before, and
-/// what its loads' places are sums of.
+/// The values `node` is worked out from but for what it reads: those standing for every lane, and the
+/// registers made before.
 fn leaves_of(node: &Node, out: &mut Vec<VReg>) {
     match &node.tree {
-        Tree::Splat(v) | Tree::Made(v) => out.push(*v),
-        Tree::Load { base, .. } | Tree::Pick { base, .. } => out.extend(base),
+        Tree::Splat(v) | Tree::Made(v) | Tree::Turn { row: v, .. } => out.push(*v),
+        Tree::Load { .. } | Tree::Whole { .. } | Tree::Pick { .. } => {}
         Tree::Op(_, l, r) => {
             leaves_of(l, out);
             leaves_of(r, out);
         }
         Tree::Math(_, sides) | Tree::Choose(_, sides) => sides.iter().for_each(|n| leaves_of(n, out)),
     }
+}
+
+/// Whether `holds` of every array `node` reads: the lanes it is, and the values its place is a sum of.
+fn reads_of(node: &Node, holds: &mut dyn FnMut(&[VReg], &Sum) -> bool) -> bool {
+    match &node.tree {
+        Tree::Splat(_) | Tree::Made(_) | Tree::Turn { .. } => true,
+        Tree::Load { base, .. } | Tree::Whole { base, .. } | Tree::Pick { base, .. } => holds(&node.lanes, base),
+        Tree::Op(_, l, r) => reads_of(l, holds) && reads_of(r, holds),
+        Tree::Math(_, sides) | Tree::Choose(_, sides) => sides.iter().all(|n| reads_of(n, holds)),
+    }
+}
+
+/// What works a group out.
+#[derive(Default)]
+struct Code {
+    /// Before which instruction of the block the array some lanes are is read; the first, where all is
+    /// put in one place.
+    when: HashMap<Vec<VReg>, usize>,
+    /// What it reads, by where.
+    loads: BTreeMap<usize, Vec<Instr>>,
+    /// All that is done with it.
+    work: Vec<Instr>,
 }
 
 /// Every value the lanes of `node` are made of: their arithmetic, their loads and where those read.
@@ -614,6 +748,12 @@ fn parts(node: &Node, instrs: &[Instr], def_at: &HashMap<VReg, usize>, out: &mut
         match instrs[def_at[v]] {
             Instr::Load { addr, .. } => out.push(addr),
             Instr::Select { cond, .. } => out.push(cond),
+            Instr::IntToFloat { src, .. } => {
+                out.push(src);
+                if let Instr::Load { addr, .. } = instrs[def_at[&src]] {
+                    out.push(addr);
+                }
+            }
             _ => {}
         }
     }
@@ -641,7 +781,7 @@ fn drop_unused(f: &mut IrFn, bi: usize, made_of: &[VReg]) {
         }
         let before = f.blocks[bi].instrs.len();
         f.blocks[bi].instrs.retain(|ins| match *ins {
-            Instr::Load { dst, .. } | Instr::BinOp { dst, .. } | Instr::Math { dst, .. } | Instr::Select { dst, .. } | Instr::ShlImm { dst, .. } | Instr::AddImm { dst, .. } => {
+            Instr::Load { dst, .. } | Instr::IntToFloat { dst, .. } | Instr::BinOp { dst, .. } | Instr::Math { dst, .. } | Instr::Select { dst, .. } | Instr::ShlImm { dst, .. } | Instr::AddImm { dst, .. } => {
                 !ours.contains(&dst) || uses[dst] > 0
             }
             _ => true,
@@ -669,6 +809,23 @@ fn tree_of(instrs: &[Instr], def_at: &HashMap<VReg, usize>, sums: &Sums, lanes: 
     let float = if single { IrTy::F32 } else { IrTy::F64 };
     let size = if single { 4 } else { 8 };
     match *ins[0] {
+        Instr::Math { op: MathOp::Item(_), args: [row, ..], ty: IrTy::Wide { n, .. }, .. } => {
+            let mut picks = Vec::with_capacity(lanes.len());
+            for i in &ins {
+                match **i {
+                    Instr::Math { op: MathOp::Item(at), args, .. } if args[0] == row => picks.push(at),
+                    _ => return None,
+                }
+            }
+            if lanes.len() == n as usize && picks.iter().enumerate().all(|(i, &p)| i == p as usize) {
+                return Some(Tree::Made(row));
+            }
+            if n > 4 || lanes.len() > 4 {
+                return None;
+            }
+            picks.resize(4, 0);
+            Some(Tree::Turn { row, picks: [picks[0], picks[1], picks[2], picks[3]] })
+        }
         Instr::BinOp { op: op @ (BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div), ty, .. } if ty == float => {
             let mut l = Vec::with_capacity(lanes.len());
             let mut r = Vec::with_capacity(lanes.len());
@@ -695,6 +852,33 @@ fn tree_of(instrs: &[Instr], def_at: &HashMap<VReg, usize>, sums: &Sums, lanes: 
             }
             let trees = sides.iter().map(|side| shape(instrs, def_at, sums, side, single, made)).collect::<Option<Vec<_>>>()?;
             Some(Tree::Math(op, trees))
+        }
+        // The same constant, made for each lane.
+        Instr::ConstFloat { val, .. } => {
+            let same = |i: &&Instr| matches!(i, Instr::ConstFloat { val: v, .. } if v.to_bits() == val.to_bits());
+            ins.iter().all(same).then_some(Tree::Splat(lanes[0]))
+        }
+        // Whole numbers read and made floats, of a size that four bytes hold with their sign.
+        Instr::IntToFloat { .. } => {
+            let mut of = None;
+            let mut at = Vec::with_capacity(lanes.len());
+            for i in &ins {
+                // (Read with no sign, one read with its sign is another number.)
+                let Instr::IntToFloat { src, signed: true, .. } = **i else { return None };
+                let Instr::Load { addr, size: s, signed, .. } = instrs[*def_at.get(&src)?] else { return None };
+                if of.is_some_and(|o| o != (s, signed)) {
+                    return None;
+                }
+                of = Some((s, signed));
+                at.push(base_of(sums, addr));
+            }
+            let of = of.filter(|o| matches!(o, (MemSize::B1 | MemSize::B2, _) | (MemSize::B4, true)))?;
+            let each = mem_size_bytes(of.0);
+            let bytes = each * lanes.len() as i64;
+            let (base, offset) = at[0].clone();
+            // (Of six bytes, say, no one load reads all and no more.)
+            let whole = matches!(bytes, 4 | 8 | 12 | 16 | 32) && at.iter().enumerate().all(|(i, (b, o))| *b == base && *o == offset + i as i64 * each);
+            whole.then_some(Tree::Whole { base, offset, of })
         }
         // A float chosen by a comparison of floats: `Select`'s condition is the comparison.
         Instr::Select { .. } => {
@@ -746,7 +930,7 @@ fn tree_of(instrs: &[Instr], def_at: &HashMap<VReg, usize>, sums: &Sums, lanes: 
     }
 }
 
-fn new_value(f: &mut IrFn, ty: IrTy) -> VReg {
+pub(crate) fn new_value(f: &mut IrFn, ty: IrTy) -> VReg {
     f.vreg_types.push(ty);
     f.vreg_types.len() - 1
 }
@@ -770,7 +954,7 @@ fn place(f: &mut IrFn, base: &Sum, offset: i64, code: &mut Vec<Instr>) -> VReg {
 /// How many bytes a load of `bytes` of an array takes: its own, or for three elements four where the
 /// fourth is there (`has_room`).
 fn read_as(ty: IrTy, bytes: usize, near: &Touched, base: &Sum, at: i64) -> u8 {
-    let IrTy::Wide { single, n } = ty else { unreachable!("lanes are of floats") };
+    let (IrTy::Wide { n, .. }, Some(single)) = (ty, ty.single()) else { unreachable!("lanes are of floats") };
     let size = if single { 4 } else { 8 };
     (if n == 3 && has_room(near, base, at, size) { 4 * size as usize } else { bytes }) as u8
 }
@@ -778,45 +962,61 @@ fn read_as(ty: IrTy, bytes: usize, near: &Touched, base: &Sum, at: i64) -> u8 {
 /// The instructions that work `node` out in one register, `bytes` of each array read; `made` is told
 /// which register holds its lanes.
 #[allow(clippy::too_many_arguments)]
-fn write(f: &mut IrFn, node: &Node, ty: IrTy, bytes: usize, code: &mut Vec<Instr>, loaded: &mut HashMap<(Sum, i64, usize), VReg>, near: &Touched, made: &mut Made) -> VReg {
+fn write(f: &mut IrFn, node: &Node, ty: IrTy, bytes: usize, code: &mut Code, loaded: &mut HashMap<(Sum, i64, usize, usize), VReg>, near: &Touched, made: &mut Made) -> VReg {
     // Lanes read twice in one expression, `v * k - v` say, are worked out once.
     if let Some(&held) = made.registers.get(&node.lanes) {
         return held;
     }
+    let when = code.when.get(&node.lanes).copied().unwrap_or(0);
     let dst = match &node.tree {
         Tree::Made(held) => return *held,
         Tree::Splat(src) => {
             let dst = new_value(f, ty);
-            code.push(Instr::Splat { dst, src: *src, ty });
+            code.work.push(Instr::Splat { dst, src: *src, ty });
             // (Not told: one value may be every lane of registers of different sizes.)
             return dst;
         }
-        // An array read twice in one expression is read once.
-        Tree::Load { base, offset } => *loaded.entry((base.clone(), *offset, bytes)).or_insert_with(|| {
-            let addr = place(f, base, *offset, code);
+        // An array read twice in one place is read once.
+        Tree::Load { base, offset } => *loaded.entry((base.clone(), *offset, bytes, when)).or_insert_with(|| {
+            let loads = code.loads.entry(when).or_default();
+            let addr = place(f, base, *offset, loads);
             let dst = new_value(f, ty);
-            code.push(Instr::WideLoad { dst, addr, bytes: read_as(ty, bytes, near, base, *offset) });
+            loads.push(Instr::WideLoad { dst, addr, bytes: read_as(ty, bytes, near, base, *offset), whole: None });
             dst
         }),
+        Tree::Whole { base, offset, of } => {
+            let loads = code.loads.entry(when).or_default();
+            let addr = place(f, base, *offset, loads);
+            let dst = new_value(f, ty);
+            let bytes = mem_size_bytes(of.0) as usize * node.lanes.len();
+            loads.push(Instr::WideLoad { dst, addr, bytes: bytes as u8, whole: Some(*of) });
+            dst
+        }
         Tree::Pick { base, offset, window, picks } => {
-            let IrTy::Wide { single, .. } = ty else { unreachable!("lanes are of floats") };
+            let Some(single) = ty.single() else { unreachable!("lanes are of floats") };
             let size = if single { 4 } else { 8 };
-            let from_ty = IrTy::Wide { single, n: *window as u8 };
-            let src = *loaded.entry((base.clone(), *offset, window * size)).or_insert_with(|| {
-                let addr = place(f, base, *offset, code);
+            let from_ty = IrTy::floats(single, *window as u8);
+            let src = *loaded.entry((base.clone(), *offset, window * size, when)).or_insert_with(|| {
+                let loads = code.loads.entry(when).or_default();
+                let addr = place(f, base, *offset, loads);
                 let dst = new_value(f, from_ty);
-                code.push(Instr::WideLoad { dst, addr, bytes: read_as(from_ty, window * size, near, base, *offset) });
+                loads.push(Instr::WideLoad { dst, addr, bytes: read_as(from_ty, window * size, near, base, *offset), whole: None });
                 dst
             });
             let dst = new_value(f, ty);
-            code.push(Instr::Shuffle { dst, src, picks: *picks, ty });
+            code.work.push(Instr::Shuffle { dst, src, picks: *picks, ty });
+            dst
+        }
+        Tree::Turn { row, picks } => {
+            let dst = new_value(f, ty);
+            code.work.push(Instr::Shuffle { dst, src: *row, picks: *picks, ty });
             dst
         }
         Tree::Op(op, l, r) => {
             let lhs = write(f, l, ty, bytes, code, loaded, near, made);
             let rhs = write(f, r, ty, bytes, code, loaded, near, made);
             let dst = new_value(f, ty);
-            code.push(Instr::WideOp { dst, op: *op, lhs, rhs, ty });
+            code.work.push(Instr::WideOp { dst, op: *op, lhs, rhs, ty });
             dst
         }
         Tree::Choose(op, sides) => {
@@ -825,7 +1025,7 @@ fn write(f: &mut IrFn, node: &Node, ty: IrTy, bytes: usize, code: &mut Vec<Instr
                 args[j] = write(f, n, ty, bytes, code, loaded, near, made);
             }
             let dst = new_value(f, ty);
-            code.push(Instr::WideSelect { dst, op: *op, args, ty });
+            code.work.push(Instr::WideSelect { dst, op: *op, args, ty });
             dst
         }
         Tree::Math(op, sides) => {
@@ -837,7 +1037,7 @@ fn write(f: &mut IrFn, node: &Node, ty: IrTy, bytes: usize, code: &mut Vec<Instr
                 args[j] = args[0];
             }
             let dst = new_value(f, ty);
-            code.push(Instr::WideMath { dst, op: *op, args, ty });
+            code.work.push(Instr::WideMath { dst, op: *op, args, ty });
             dst
         }
     };

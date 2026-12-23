@@ -1,0 +1,70 @@
+//! Milestone 02 tests: conservative triangle/sliver rasterization, multi-layer tunnel under
+//! overpass (zero vertical leaks), reversed winding/underside policy, shuffled input invariance,
+//! invalid mesh index rejection, and span-limit enforcement.
+use std.math
+use kit.nav.types as nt
+use kit.nav.raster as nr
+use std.mem
+
+test "multi-layer tunnel under overpass, conservative sliver, reversed winding, and shuffle invariance" {
+    let alloc = &mem.heap
+    var cfg = nt.BuildConfig.pedestrian()
+    cfg.agent_radius = 0.0 // test raw rasterization & headroom first
+
+    // Build two floors sharing XZ=[0..8, 0..8]: tunnel floor at y=0, overpass deck at y=3.0 (headroom 2.8m > 1.75m)
+    var sc1 = nr.InputScene.new(alloc); defer sc1.destroy()
+    assert(sc1.add_box([0.0, -0.2, 0.0], [8.0, 0.0, 8.0], nt.AreaId.Tunnel) == nt.NavStatus.Ok)
+    assert(sc1.add_box([0.0, 2.8, 0.0], [8.0, 3.0, 8.0], nt.AreaId.Bridge) == nt.NavStatus.Ok)
+
+    // Add a thin blocker wall along seam x=4.0 on the lower floor only (does NOT touch overpass)
+    assert(sc1.add_box([3.98, 0.0, 1.0], [4.02, 2.6, 7.0], nt.AreaId.Blocked) == nt.NavStatus.Ok)
+
+    // Add a reversed-winding (upside-down) triangle floating at y=5.0 -> must NOT be walkable!
+    assert(sc1.add_tri([1.0, 5.0, 1.0], [3.0, 5.0, 1.0], [2.0, 5.0, 3.0], nt.AreaId.Walkable, false) == nt.NavStatus.Ok)
+
+    var tf1 = try nr.build_tile_field(alloc, &sc1, cfg, 0, 0)
+    defer tf1.destroy()
+
+    let lower_cnt = tf1.count_walkable_in_y(-0.2, 0.3)
+    let upper_cnt = tf1.count_walkable_in_y(2.7, 3.3)
+    let upside_cnt = tf1.count_walkable_in_y(4.5, 5.5)
+    assert(lower_cnt > 500)
+    assert(upper_cnt > 900)
+    assert(upside_cnt == 0) // reversed winding rejected!
+
+    // Verify zero accidental vertical neighbor links between lower floor and upper floor
+    loop i in 0..tf1.spans.len {
+        let sp = tf1.spans.ptr[i]
+        if !sp.walkable { continue }
+        loop d in 0..4 {
+            let nb = sp.nbr[d]
+            if nb >= 0 {
+                let dy = tf1.spans.ptr[nb as i64].y_max - sp.y_max
+                assert(dy <= 6 && dy >= -8)
+            }
+        }
+    }
+
+    // Shuffle input order (add overpass BEFORE tunnel) -> must produce identical walkable counts!
+    var sc2 = nr.InputScene.new(alloc); defer sc2.destroy()
+    _ = sc2.add_box([0.0, 2.8, 0.0], [8.0, 3.0, 8.0], nt.AreaId.Bridge)
+    _ = sc2.add_box([3.98, 0.0, 1.0], [4.02, 2.6, 7.0], nt.AreaId.Blocked)
+    _ = sc2.add_box([0.0, -0.2, 0.0], [8.0, 0.0, 8.0], nt.AreaId.Tunnel)
+    var tf2 = try nr.build_tile_field(alloc, &sc2, cfg, 0, 0)
+    defer tf2.destroy()
+    assert(tf2.count_walkable_in_y(-0.2, 0.3) == lower_cnt)
+    assert(tf2.count_walkable_in_y(2.7, 3.3) == upper_cnt)
+
+    // Invalid indexed mesh rejected before reading memory
+    let vs = [[0.0, 0.0, 0.0]]
+    let bad_idx = [0 as i32, 1, 2]
+    assert(sc1.add_indexed_mesh(vs[0..1], bad_idx[0..3], nt.AreaId.Walkable, false) == nt.NavStatus.InvalidInput)
+
+    // Explicit span limit fails cleanly
+    var tiny = cfg
+    tiny.max_spans_per_tile = 50
+    var hit_limit = false
+    var tf_lim = nr.build_tile_field(alloc, &sc1, tiny, 0, 0) catch { hit_limit = true; return }
+    tf_lim.destroy()
+    assert(hit_limit)
+}

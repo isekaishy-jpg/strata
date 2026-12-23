@@ -1,0 +1,192 @@
+//! Curves that follow a line drawn by hand or taken from a picture, never further from any of its points than is
+//! asked, with corners kept as corners. (Schneider's way.)
+//!
+//!     var curves = fit.through(&mem.heap, points, 1.5, 0.5)       // within 1.5, a turn past 0.5 radians is a corner
+//!     defer curves.free()
+
+use std.math
+use std.mem
+use std.vec
+use kit.math.curve
+
+fn unit[N: i64](v: [N]f64) -> [N]f64 {
+    let n = math.sqrt(math.dot(v, v))
+    return if n > 0.0 { v / n } else { v }
+}
+
+// Which way the line goes at an end: toward the middle of the next few points, so that one that shakes does not say.
+fn leaving[N: i64](points: [][N]f64, from: i64, step: i64, last: i64) -> [N]f64 {
+    var (way, k) = ([0.0; N], from + step)
+    loop i in 0..3 {
+        way = way + unit(points[k] - points[from])
+        if k == last { break }
+        k += step
+    }
+    let u = unit(way)
+    return if u == [0.0; N] { unit(points[last] - points[from]) } else { u }
+}
+
+// The curve with these ends and these ways out of them that is least far from the points at their places `at`.
+fn least[N: i64](points: [][N]f64, at: []f64, leave: [N]f64, arrive: [N]f64) -> curve.Curve[N] {
+    let (from, to) = (points[0], points[points.len - 1])
+    var (aa, ab, bb, x, y) = (0.0, 0.0, 0.0, 0.0, 0.0)
+    loop i in 0..points.len {
+        let t = at[i]
+        let s = 1.0 - t
+        let (p, q) = (leave * (3.0 * s * s * t), arrive * (3.0 * s * t * t))
+        let rest = points[i] - from * (s * s * s + 3.0 * s * s * t) - to * (t * t * t + 3.0 * s * t * t)
+        aa += math.dot(p, p)
+        ab += math.dot(p, q)
+        bb += math.dot(q, q)
+        x += math.dot(p, rest)
+        y += math.dot(q, rest)
+    }
+    let d = aa * bb - ab * ab
+    let far = math.distance(from, to)
+    var (a, b) = ((x * bb - y * ab) / d, (aa * y - ab * x) / d)
+    if !(d > 1e-12 * aa * bb) || !(a > far * 1e-3) || !(b > far * 1e-3) {
+        // Nothing says how far: a third, as for a line.
+        a = far / 3.0
+        b = far / 3.0
+    }
+    return curve.cubic(from, from + leave * a, to + arrive * b, to)
+}
+
+// The furthest of the points, squared, and which.
+fn worst[N: i64](c: *curve.Curve[N], points: [][N]f64, at: []f64) -> (f64, i64) {
+    var (most, which) = (0.0, points.len / 2)
+    loop i in 1..points.len - 1 {
+        let d = c.at(at[i]) - points[i]
+        let far = math.dot(d, d)
+        if far > most {
+            most = far
+            which = i
+        }
+    }
+    return (most, which)
+}
+
+type Part[N: i64] = { from: i64, to: i64, leave: [N]f64, arrive: [N]f64 }
+
+/// Curves one after another from the first of `points`, two or more, to the last, none of the points further than `off`
+/// from them. Where the line turns by more than `corner` radians from one point to the next, two curves meet in a
+/// corner, and everywhere else they go on into each other. A point twice in a row counts once.
+up fn through[N: i64](alloc: mem.Allocator, given: [][N]f64, off: f64, corner: f64) -> vec.Vec[curve.Curve[N]] {
+    let some = off > 0.0
+    assert(given.len >= 2 && some)
+    var out = vec.Vec.new[curve.Curve[N]](alloc)
+    var kept = vec.Vec.with_capacity[[N]f64](alloc, given.len)
+    defer kept.free()
+    loop p in given { if kept.len == 0 || p != kept.ptr[kept.len - 1] { kept.push(p) } }
+    let points = kept.slice()
+    if points.len < 2 {
+        out.push(curve.cubic(given[0], given[0], given[0], given[0]))
+        return out
+    }
+    let at = mem.alloc_array[f64](alloc, points.len)
+    defer mem.free_array[f64](alloc, at, points.len)
+    var parts = vec.Vec.new[Part[N]](alloc)
+    defer parts.free()
+    // From corner to corner, the last first, so that they come off in order.
+    let sharp = math.cos(corner)
+    var end = points.len - 1
+    var i = end - 1
+    loop i >= 0 {
+        if i == 0 || math.dot(unit(points[i] - points[i - 1]), unit(points[i + 1] - points[i])) < sharp {
+            parts.push(Part[N] { from: i, to: end, leave: leaving(points, i, 1, end), arrive: leaving(points, end, -1, i) })
+            end = i
+        }
+        i -= 1
+    }
+    loop parts.len > 0 {
+        let part = parts.ptr[parts.len - 1]
+        parts.truncate(parts.len - 1)
+        let own = points[part.from..part.to + 1]
+        if own.len == 2 {
+            let far = math.distance(own[0], own[1]) / 3.0
+            out.push(curve.cubic(own[0], own[0] + part.leave * far, own[1] + part.arrive * far, own[1]))
+            continue
+        }
+        // Each at its share of the way, and then where the curve comes nearest to it.
+        at[0] = 0.0
+        loop k in 1..own.len { at[k] = at[k - 1] + math.distance(own[k - 1], own[k]) }
+        let whole = at[own.len - 1]
+        loop k in 1..own.len { at[k] /= whole }
+        var c = least(own, at[0..own.len], part.leave, part.arrive)
+        var (far, which) = worst(&c, own, at[0..own.len])
+        var tries = 0
+        loop far > off * off && tries < 6 && far < off * off * 64.0 {
+            loop k in 1..own.len - 1 {
+                let (d, v) = (c.at(at[k]) - own[k], c.tangent(at[k]))
+                let under = math.dot(v, v) + math.dot(d, c.second(at[k]))
+                if under > 0.0 { at[k] = math.clamp(at[k] - math.dot(d, v) / under, 0.0, 1.0) }
+            }
+            let next = least(own, at[0..own.len], part.leave, part.arrive)
+            let (now, there) = worst(&next, own, at[0..own.len])
+            if now < far {
+                c = next
+                far = now
+                which = there
+            } else { break }
+            tries += 1
+        }
+        if far <= off * off {
+            out.push(c)
+            continue
+        }
+        // In two at the worst point, both going the same way there.
+        let mid = part.from + which
+        let way = unit(unit(points[mid + 1] - points[mid]) + unit(points[mid] - points[mid - 1]))
+        let along = if way == [0.0; N] { unit(points[mid + 1] - points[mid]) } else { way }
+        parts.push(Part[N] { from: mid, to: part.to, leave: along, arrive: part.arrive })
+        parts.push(Part[N] { from: part.from, to: mid, leave: part.leave, arrive: -along })
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+test use std.testing
+
+test "no point further off, and few curves" {
+    var r = rand.Rng.new(231)
+    var points: [200][2]f64 = [[0.0; 2]; 200]
+    loop round in 0..20 {
+        loop i in 0..200 {
+            let x = i as f64 * 0.05
+            points[i] = [x + (r.next_f64() - 0.5) * 0.02, math.sin(x) * 2.0 + (r.next_f64() - 0.5) * 0.02]
+        }
+        var out = through(&testing.alloc, points[..], 0.05, 2.0)
+        defer out.free()
+        assert(out.len < 12 && out.ptr[0].from == points[0] && out.ptr[out.len - 1].to == points[199])
+        loop i in 1..out.len {
+            let (a, b) = (out.ptr[i - 1], out.ptr[i])
+            assert(a.to == b.from && math.distance(math.normalize(a.tangent(1.0)), math.normalize(b.tangent(0.0))) < 1e-9)
+        }
+        loop p in points[..] {
+            var best = math.INF
+            loop c in out.slice() { best = math.min(best, math.distance(c.at(c.nearest(p)), p)) }
+            assert(best <= 0.05 + 1e-12)
+        }
+    }
+}
+
+test "corners stay, and one curve is one curve" {
+    var points: [61][2]f64 = [[0.0; 2]; 61]
+    loop i in 0..61 { points[i] = if i <= 30 { [i as f64, 0.0] } else { [30.0, (i - 30) as f64] } }
+    var out = through(&testing.alloc, points[..], 0.1, 0.5)
+    defer out.free()
+    assert(out.len == 2 && out.ptr[0].to == [30.0, 0.0])
+    let c = curve.cubic([0.0, 0.0, 1.0], [1.0, 2.0, 1.0], [3.0, 2.0, 0.0], [4.0, 0.0, 0.0])
+    var row: [50][3]f64 = [[0.0; 3]; 50]
+    loop i in 0..50 { row[i] = c.at(i as f64 / 49.0) }
+    var one = through(&testing.alloc, row[..], 0.02, 1.0)
+    defer one.free()
+    assert(one.len == 1)
+    var same = through(&testing.alloc, [[1.0, 1.0], [1.0, 1.0]][..], 0.02, 1.0)
+    defer same.free()
+    assert(same.len == 1)
+}

@@ -32,12 +32,12 @@ To ship a font with an app, supply its internal family name and a UTF-8 path. Fo
 var face = font.Face.new(&mem.heap)
 defer face.free()
 let spec = font.Spec { family: "Strata Fixture TT", size: 18.0 }
-if !face.load_file(dc, "tests/fixtures/strata-fixture.ttf", spec, scale) { return false }
+if !face.load_file(dc, "kit/tests/fixtures/strata-fixture.ttf", spec, scale) { return false }
 ```
 
 For bytes from an asset pack, call `face.load_bytes(dc, bytes, spec, scale)` with a `[]u8`. Both loaders verify the selected family and font data before replacing the face. A failed load leaves the previous face usable. For a TTC, use the internal family name of the member you want. The registration is private to the process and owned by the face. You can release the input bytes after loading and destroy the face after its shaped lines and layouts. `face.family_name()` returns the actual selected family as a borrowed UTF-8 string for bundled and system fonts.
 
-Run `strata test tests/font.str` from the repository root for bundled TrueType, OpenType and collection fixtures, font metrics, Unicode caret placement, bidirectional layout, and clipped glyph rendering.
+Run `strata test kit/tests/font.str` from the repository root for bundled TrueType, OpenType and collection fixtures, font metrics, Unicode caret placement, bidirectional layout, and clipped glyph rendering.
 
 ## Grapheme boundaries and input
 
@@ -46,7 +46,7 @@ grapheme boundaries, keeping combining marks, flags and joined emoji together.
 Native shaping can further restrict caret positions. Single-line paste stops
 at the first hard line break, including NEL, U+2028 and U+2029.
 
-Run `strata test tests/grapheme.str` for the Unicode conformance cases.
+Run `strata test kit/tests/grapheme.str` for the Unicode conformance cases.
 `python tools/gen_graphemes.py` regenerates the tables and tests from
 checksum-pinned Unicode data. See `tools/unicode-LICENSE.txt`.
 
@@ -247,7 +247,7 @@ let spans: [2]font.PaintSpan = [
 return area.draw_spans(0xEEEEEE, spans[0..2])
 ```
 
-The layout owns the shaped rows and borrows the drawing context and face. Destroy it before replacing either. Reflow on changes to width, font, DPI, text, or base direction. The workbench source preview supports drag selection, Shift+arrows, Ctrl+A/C, and wheel scrolling when focused. Run `strata test tests/paragraph.str` to exercise wrapping, selection and caret placement.
+The layout owns the shaped rows and borrows the drawing context and face. Destroy it before replacing either. Reflow on changes to width, font, DPI, text, or base direction. The workbench source preview supports drag selection, Shift+arrows, Ctrl+A/C, and wheel scrolling when focused. Run `strata test kit/tests/paragraph.str` to exercise wrapping, selection and caret placement.
 
 ## Editable multiline text
 
@@ -261,7 +261,7 @@ Use `value.length()`, `value.read(first, last)`, `value.selection()` and `value.
 
 Call `area.prepare(dc, &face, clip, row_gap, direction)` and `area.draw(rgb)` in the paint handler. Supply the viewport and gap in physical pixels. Route window events through `area.handle(ev, hwnd)`, repaint on `handled`, and use `changed` for committed edits. Use `focus()` and `blur()` as focus changes. Enable window IME while focused and pass `area.caret_rect()` to the window kit when positioning the candidate list. Call `invalidate()` before replacing the drawing surface or font and `free()` at shutdown.
 
-The workbench's `preview.str` is editable session text. Its gutter and highlighting update as you type. Double-click a word to select it across soft wraps. Keep the button down and drag to extend the selection by whole words, including across hard line breaks. Ctrl+Left/Right moves by word across soft wraps, and Ctrl+Backspace/Delete erases to the same word boundaries. A hard line break takes one step. Page Up/Down moves the caret and scrolls the viewport, keeping one visual row of overlap when space allows. Hold Shift with the navigation keys to extend the selection. Tab leaves the editor. Run `strata test tests/textarea.str` for multiline paste, wrap and resize, undo, line joins, and IME composition.
+The workbench's `preview.str` is editable session text. Its gutter and highlighting update as you type. Double-click a word to select it across soft wraps. Keep the button down and drag to extend the selection by whole words, including across hard line breaks. Ctrl+Left/Right moves by word across soft wraps, and Ctrl+Backspace/Delete erases to the same word boundaries. A hard line break takes one step. Page Up/Down moves the caret and scrolls the viewport, keeping one visual row of overlap when space allows. Hold Shift with the navigation keys to extend the selection. Tab leaves the editor. Run `strata test kit/tests/textarea.str` for multiline paste, wrap and resize, undo, line joins, and IME composition.
 
 At 8 KiB of displayed text, `TextArea` starts shaping a moving window of complete logical lines. It keeps extra rows above and below the viewport and shares overlapping rows as you scroll. Contiguous loading validates the UTF-8 and records sparse line starts about every 4 KiB. Edits update the affected blocks and shift later checkpoints. Long jumps use these checkpoints to recover document line numbers.
 
@@ -277,4 +277,4 @@ Run `strata run examples/text_layout_bench.str` to measure repeated, mixed, numb
 
 `kit.ui.textfield.TextField` supplies drawing and input. Route focused window events to `field.handle`, request a repaint when handled, and use `response.changed` to refilter results or validate committed text. Use the same logical bounds for `handle`, `draw`, and `caret_rect`. The latter returns physical coordinates for `App.set_ime_caret`. Enable inline IME while the field is focused and cancel composition on blur. The workbench search demonstrates the focus lifecycle.
 
-Click or drag to position or select text. Double-click selects a word or a run of whitespace. Drag from that double-click to extend by whole words. Shift extends a selection, Ctrl+Left/Right moves by logical word, and Home/End moves to either end. Ctrl+A/C/X/V and Ctrl+Z/Y perform the usual selection, clipboard, and history operations. Pasting takes the first line and converts tabs to spaces. Long values scroll horizontally to keep the caret visible. Run `strata test tests/text_edit.str` for the editing and clipboard-format tests.
+Click or drag to position or select text. Double-click selects a word or a run of whitespace. Drag from that double-click to extend by whole words. Shift extends a selection, Ctrl+Left/Right moves by logical word, and Home/End moves to either end. Ctrl+A/C/X/V and Ctrl+Z/Y perform the usual selection, clipboard, and history operations. Pasting takes the first line and converts tabs to spaces. Long values scroll horizontally to keep the caret visible. Run `strata test kit/tests/text_edit.str` for the editing and clipboard-format tests.

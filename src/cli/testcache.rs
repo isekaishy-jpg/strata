@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use super::Failure;
 use crate::driver::{self, BuildRequest, TestInfo};
 use crate::module::content_hash;
-use crate::project::fresh;
+use crate::project::{files, fresh};
 
 /// A test program ready to run.
 pub(super) struct TestProgram {
@@ -28,6 +28,8 @@ pub(super) struct TestProgram {
     pub program: u64,
     /// Whether it is kept in the cache; a program that is not is removed once it has run.
     pub cached: bool,
+    /// Where the files that go with it are, as it is told (`project::files::told`).
+    pub files: String,
 }
 
 impl TestProgram {
@@ -77,6 +79,11 @@ fn temporary_path(input: &Path) -> PathBuf {
     std::env::temp_dir().join(format!("{stem}_{}_{n}.exe", std::process::id()))
 }
 
+fn told(exe: &Path, request: &BuildRequest, inputs: &crate::module::Inputs) -> Result<String, Failure> {
+    let read: Vec<PathBuf> = inputs.files.iter().map(|f| f.0.clone()).collect();
+    files::told(exe, request, &read).map_err(Failure::failed)
+}
+
 /// The test program for `request`, from the cache when it is still what a build would make, or
 /// built (and with `cache`, kept). Source given in memory (`strata test -`) is kept under its
 /// text's hash, which stands for the file it stands for.
@@ -87,7 +94,8 @@ pub(super) fn test_program(input: &Path, request: &BuildRequest, cache: bool) ->
         let exe = temporary_path(input);
         fs::write(&exe, bytes).map_err(|e| Failure::failed(format!("failed to write {}: {e}", exe.display())))?;
         let program = content_hash(bytes);
-        return Ok(TestProgram { exe, tests: result.tests, program, cached: false });
+        let files = told(&exe, request, &result.inputs)?;
+        return Ok(TestProgram { exe, tests: result.tests, program, cached: false, files });
     }
     // One place for each file and build, so that a new compiler replaces the program the old
     // one made rather than adding another; the record's key says which compiler made it.
@@ -116,7 +124,8 @@ pub(super) fn test_program(input: &Path, request: &BuildRequest, cache: bool) ->
     {
         // Used now: `prune` goes by the newest of a program's files.
         let _ = fs::File::options().append(true).open(&tests_path).and_then(|file| file.set_modified(std::time::SystemTime::now()));
-        return Ok(TestProgram { exe, tests, program: content_hash(&bytes), cached: true });
+        let files = files::told(&exe, request, &fresh::files_read(&exe)).map_err(Failure::failed)?;
+        return Ok(TestProgram { exe, tests, program: content_hash(&bytes), cached: true, files });
     }
     let result = driver::build(request).map_err(Failure::failed)?;
     let bytes = result.bytes().expect("a test program was built");
@@ -130,7 +139,8 @@ pub(super) fn test_program(input: &Path, request: &BuildRequest, cache: bool) ->
         if !part.exists() {
             fs::write(&part, bytes).map_err(|e| Failure::failed(format!("failed to write {}: {e}", part.display())))?;
         }
-        return Ok(TestProgram { exe: part, tests: result.tests, program, cached: false });
+        let files = told(&part, request, &result.inputs)?;
+        return Ok(TestProgram { exe: part, tests: result.tests, program, cached: false, files });
     }
     let _ = fs::write(&tests_path, write_tests(&result.tests));
     if let (Some(pdb_path), driver::Output::Linked { link, .. }) = (&pdb_path, &result.output)
@@ -146,7 +156,8 @@ pub(super) fn test_program(input: &Path, request: &BuildRequest, cache: bool) ->
     let _ = fresh::write(&exe, key, bytes, &inputs);
     // Passes recorded for the program this one replaces, and for its mutants, are for that one.
     forget_passes(&exe);
-    Ok(TestProgram { exe, tests: result.tests, program, cached: true })
+    let files = told(&exe, request, &inputs)?;
+    Ok(TestProgram { exe, tests: result.tests, program, cached: true, files })
 }
 
 /// Text with a tab, a line end or a backslash written as `\t`, `\n` or `\\`, so that it fits
@@ -173,33 +184,122 @@ fn unescape(text: &str) -> String {
     out
 }
 
-/// A test program's tests, a line each: whether it runs alone, then `-` or the text it
+/// A test program's tests, a line each: whether it runs alone, whether it is a `bench`, then `-` or the text it
 /// expects the program to stop with, then its name.
 fn write_tests(tests: &[TestInfo]) -> String {
-    let mut text = String::from("strata-tests 1\n");
+    let mut text = String::from("strata-tests 2\n");
     for t in tests {
         let expects = t.expects.as_deref().map_or("-".to_string(), |e| format!("+{}", escape(e)));
-        text.push_str(&format!("{}\t{expects}\t{}\n", u8::from(t.isolated), escape(&t.name)));
+        text.push_str(&format!("{}\t{}\t{expects}\t{}\n", u8::from(t.isolated), u8::from(t.bench), escape(&t.name)));
     }
     text
 }
 
 fn read_tests(text: &str) -> Option<Vec<TestInfo>> {
     let mut lines = text.lines();
-    if lines.next() != Some("strata-tests 1") {
+    if lines.next() != Some("strata-tests 2") {
         return None;
     }
     let mut tests = Vec::new();
     for line in lines {
-        let mut fields = line.splitn(3, '\t');
+        let mut fields = line.splitn(4, '\t');
         let isolated = fields.next()? == "1";
+        let bench = fields.next()? == "1";
         let expects = match fields.next()? {
             "-" => None,
             e => Some(unescape(e.strip_prefix('+')?)),
         };
-        tests.push(TestInfo { isolated, expects, name: unescape(fields.next()?) });
+        tests.push(TestInfo { isolated, bench, expects, name: unescape(fields.next()?) });
     }
     Some(tests)
+}
+
+/// What the timed runs of a bench took, in nanoseconds a round: the fastest, and the ones a quarter,
+/// half and three quarters of the way from it to the slowest.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Times {
+    pub fastest: f64,
+    pub quarter: f64,
+    pub middle: f64,
+    pub three_quarters: f64,
+}
+
+/// What each bench of a file took the last time, by its name and how many before it have that name.
+pub(super) type LastTimes = HashMap<(String, usize), Times>;
+
+/// Where the times of the benches of `input` are kept, or with another `what` other times: in a folder
+/// of the cache's own that is not looked through for what nobody uses, for a time a year old is still
+/// one to compare with.
+fn times_path(input: &Path, what: &str) -> PathBuf {
+    let entry = crate::locate::identity(input).unwrap_or_else(|_| input.to_path_buf());
+    let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("bench");
+    cache_dir().join("times").join(format!("{stem}-{:016x}.{what}", content_hash(entry.display().to_string().as_bytes())))
+}
+
+const TIMES: &str = "strata-times 1";
+
+/// The last times of the benches of `input`, none when there are none that can be read.
+pub(super) fn read_times(input: &Path) -> LastTimes {
+    let text = fs::read_to_string(times_path(input, "times")).unwrap_or_default();
+    let mut lines = text.lines();
+    if lines.next() != Some(TIMES) {
+        return HashMap::default();
+    }
+    let one = |line: &str| {
+        let fields: Vec<&str> = line.split('\t').collect();
+        let &[name, nth, fastest, quarter, middle, three_quarters] = fields.as_slice() else { return None };
+        let ns = |text: &str| text.parse::<f64>().ok();
+        let times = Times { fastest: ns(fastest)?, quarter: ns(quarter)?, middle: ns(middle)?, three_quarters: ns(three_quarters)? };
+        Some(((unescape(name), nth.parse().ok()?), times))
+    };
+    lines.filter_map(one).collect()
+}
+
+/// Keep `times` as the last of the benches of `input`.
+pub(super) fn write_times(input: &Path, times: &LastTimes) {
+    let mut lines: Vec<String> = times
+        .iter()
+        .map(|((name, nth), t)| format!("{}\t{nth}\t{}\t{}\t{}\t{}\n", escape(name), t.fastest, t.quarter, t.middle, t.three_quarters))
+        .collect();
+    lines.sort();
+    let path = times_path(input, "times");
+    let _ = path.parent().map(fs::create_dir_all);
+    let _ = fs::write(path, format!("{TIMES}\n{}", lines.concat()));
+}
+
+/// How long each test of a file took when it last ran, in microseconds, by its name and how many
+/// before it have that name. They outlive the program they were taken with, unlike its passes, so that
+/// a profile's `under` still knows them after an edit.
+pub(super) type Took = HashMap<(String, usize), u64>;
+
+const TOOK: &str = "strata-took 1";
+
+fn took_path(input: &Path, debug: bool) -> PathBuf {
+    times_path(input, if debug { "debug.took" } else { "took" })
+}
+
+/// What is known of the times of the tests of `input` in one of its builds.
+pub(super) fn read_took(input: &Path, debug: bool) -> Took {
+    let text = fs::read_to_string(took_path(input, debug)).unwrap_or_default();
+    let mut lines = text.lines();
+    if lines.next() != Some(TOOK) {
+        return Took::default();
+    }
+    let one = |line: &str| {
+        let mut fields = line.split('\t');
+        let (us, nth, name) = (fields.next()?.parse().ok()?, fields.next()?.parse().ok()?, unescape(fields.next()?));
+        Some(((name, nth), us))
+    };
+    lines.filter_map(one).collect()
+}
+
+/// Keep `took` for the tests of `input` in that build.
+pub(super) fn write_took(input: &Path, debug: bool, took: &Took) {
+    let mut lines: Vec<String> = took.iter().map(|((name, nth), us)| format!("{us}\t{nth}\t{}\n", escape(name))).collect();
+    lines.sort();
+    let path = took_path(input, debug);
+    let _ = path.parent().map(fs::create_dir_all);
+    let _ = fs::write(path, format!("{TOOK}\n{}", lines.concat()));
 }
 
 /// The tests of a program that passed, each with the fixtures it read and their contents'
@@ -352,13 +452,39 @@ mod tests {
     }
 
     #[test]
+    fn the_times_of_benches_read_back_as_written() {
+        let input = std::env::temp_dir().join(format!("strata_times_{}.str", std::process::id()));
+        assert!(read_times(&input).is_empty());
+        let mut times = LastTimes::default();
+        times.insert(("a\tb".to_string(), 0), Times { fastest: 0.23, quarter: 0.24, middle: 1.0 / 3.0, three_quarters: 5e9 });
+        times.insert(("a\tb".to_string(), 1), Times { fastest: 1.0, quarter: 2.0, middle: 3.0, three_quarters: 4.0 });
+        write_times(&input, &times);
+        assert_eq!(read_times(&input), times);
+        fs::write(times_path(&input, "times"), "something else\n").unwrap();
+        assert!(read_times(&input).is_empty());
+        let _ = fs::remove_file(times_path(&input, "times"));
+    }
+
+    #[test]
+    fn the_times_of_tests_read_back_as_written_for_each_build() {
+        let input = std::env::temp_dir().join(format!("strata_took_{}.str", std::process::id()));
+        let mut took = Took::default();
+        took.insert(("a\tb\nc".to_string(), 0), 0);
+        took.insert(("a\tb\nc".to_string(), 1), u64::MAX);
+        write_took(&input, false, &took);
+        assert_eq!(read_took(&input, false), took);
+        assert!(read_took(&input, true).is_empty());
+        let _ = fs::remove_file(took_path(&input, false));
+    }
+
+    #[test]
     fn a_test_list_reads_back_as_written() {
         let tests = vec![
-            TestInfo { name: "plain".to_string(), isolated: false, expects: None },
-            TestInfo { name: "tab\there\nand a line\\".to_string(), isolated: true, expects: Some("stop -".to_string()) },
-            TestInfo { name: "-".to_string(), isolated: false, expects: Some(String::new()) },
+            TestInfo { name: "plain".to_string(), isolated: false, bench: true, expects: None },
+            TestInfo { name: "tab\there\nand a line\\".to_string(), isolated: true, bench: false, expects: Some("stop -".to_string()) },
+            TestInfo { name: "-".to_string(), isolated: false, bench: false, expects: Some(String::new()) },
         ];
         assert_eq!(read_tests(&write_tests(&tests)), Some(tests));
-        assert_eq!(read_tests("strata-tests 2\n"), None);
+        assert_eq!(read_tests("strata-tests 3\n"), None);
     }
 }

@@ -1,0 +1,288 @@
+//! Any matrix as a turn, a stretch along the axes, and another turn (*singular value decomposition*): `a = u sizes v'`. It says
+//! how many directions a matrix really has, answers equations that have no one answer, and makes a matrix from less.
+//!
+//!     var s = svd.Svd.of(alloc, a)
+//!     defer s.free(alloc)
+//!     s.sizes[0] / s.sizes[s.sizes.len - 1]       // how much a mistake can grow
+//!     s.solve(x, b, s.off())                      // the shortest nearest answer
+//!     let half = s.only(alloc, 10)                // the nearest matrix of ten directions
+//!
+//! `matrix.least` is five to ten times as quick for equations alone; for 2 and 3 a side `kit.math.matrix.small`.
+
+use std.math
+use std.mem
+use std.vmath
+use kit.math.matrix
+use least
+use eigen
+
+/// The sizes from the greatest down, as many as `a` has rows or columns, whichever are fewer, and beside each its direction as a
+/// column of `u` and of `v`. The columns are one long and square to each other to the last digits, and each size is right to its
+/// own last digits where `a` is an exact matrix with its columns scaled. With NaN or an infinity in `a` all is NaN.
+up type Svd[T] = { u: matrix.Matrix[T], sizes: []T, v: matrix.Matrix[T] }
+
+up fn Svd.free[T](s: *Svd[T], alloc: mem.Allocator) {
+    s.u.free(alloc)
+    mem.free_array[T](alloc, s.sizes.ptr, s.sizes.len)
+    s.v.free(alloc)
+}
+
+/// Directions one long and square to each other and to the columns of `u`, which must be that too: as many as are missing. Beside
+/// `u` they make a whole turn; beside the directions of `v` whose size is nothing, all that `a` sends to 0.
+up fn others[T](alloc: mem.Allocator, u: matrix.Matrix[T]) -> matrix.Matrix[T] {
+    assert(u.rows >= u.cols)
+    let out = matrix.Matrix.new[T](alloc, u.rows, u.rows - u.cols)
+    loop j in 0..out.cols { out.set(u.cols + j, j, 1.0) }
+    var q = least.Qr.of(alloc, u)
+    defer q.free(alloc)
+    q.back(out)
+    return out
+}
+
+// Turns the columns of `x`, and those of `w` with them, until all are square to each other (Jacobi's, from one side).
+fn square_up[T](x: matrix.Matrix[T], w: matrix.Matrix[T], squares: ^T) {
+    let n = x.cols
+    let near = math.epsilon[T]() * math.sqrt(x.rows as T)
+    let nothing = math.min_positive[T]() / math.epsilon[T]()
+    loop _ in 0..60 {
+        loop j in 0..n {
+            let c = ^x.at[j * x.across]
+            squares[j] = vmath.dot(c[0..x.rows], c[0..x.rows])
+        }
+        var done = true
+        loop i in 0..n { loop j in i + 1..n {
+            let (p, q) = (squares[i], squares[j])
+            if p < nothing || q < nothing { continue }
+            let (c, d) = (^x.at[i * x.across], ^x.at[j * x.across])
+            let g = vmath.dot(c[0..x.rows], d[0..x.rows])
+            if !(math.abs(g) > near * math.sqrt(p) * math.sqrt(q)) { continue }
+            done = false
+            let z = (q - p) / (2.0 * g)
+            let t = math.copysign(1.0 as T, z) / (math.abs(z) + math.hypot(1.0, z))
+            let co = 1.0 / math.sqrt(1.0 + t * t)
+            eigen.turn_pair(c, d, co, co * t, x.rows)
+            if w.rows > 0 { eigen.turn_pair(^w.at[i * w.across], ^w.at[j * w.across], co, co * t, w.rows) }
+            squares[i] = p - t * g
+            squares[j] = q + t * g
+        } }
+        if done { break }
+    }
+}
+
+fn of_any[T](alloc: mem.Allocator, a: matrix.Matrix[T], ways: bool) -> Svd[T] {
+    if a.rows < a.cols {
+        let s = of_any(alloc, a.mirror(), ways)
+        return Svd[T] { u: s.v, sizes: s.sizes, v: s.u }
+    }
+    let n = a.cols
+    let sizes = mem.alloc_array[T](alloc, n)[0..n]
+    let most = a.greatest()
+    if !(most > 0.0) || !math.is_finite(most) {
+        let (u, v) = (matrix.Matrix.new[T](alloc, if ways { a.rows } else { 0 }, n), matrix.Matrix.new[T](alloc, if ways { n } else { 0 }, n))
+        loop i in 0..n { sizes[i] = if most == 0.0 { 0.0 } else { math.NAN } }
+        if most == 0.0 && ways {
+            u.identity()
+            v.identity()
+        } else if most != 0.0 {
+            u.fill(math.NAN)
+            v.fill(math.NAN)
+        }
+        return Svd[T] { u, sizes, v }
+    }
+    // a = q r with the columns in order of size; then r' is turned square: r' w = x sizes, so a = (q w) sizes x'.
+    let scaled = a.copy(alloc)
+    let scale = math.ldexp(1.0 as T, -math.frexp(most).1)
+    scaled.scale(scale)
+    var q = least.Qr.of(alloc, scaled)
+    defer q.free(alloc)
+    var spent = scaled
+    spent.free(alloc)
+    var x = matrix.Matrix.new[T](alloc, n, n)
+    defer x.free(alloc)
+    loop j in 0..n { loop i in j..n { x.set(i, j, q.m.get(j, i)) } }
+    var w = matrix.Matrix.new[T](alloc, if ways { n } else { 0 }, n)
+    defer w.free(alloc)
+    if ways { w.identity() }
+    if n >= 24 {
+        // Nearly square already with the directions of x'x, which come quicker: the turns after it, seven rounds without, only bring
+        // back the digits lost by squaring.
+        let square = matrix.Matrix.new[T](alloc, n, n)
+        matrix.mul(square, x.mirror(), x)
+        var e = eigen.Symmetric.of(alloc, square)
+        loop j in 0..n { square.col(j).put(e.vectors.col(n - 1 - j)) }
+        e.free(alloc)
+        let turned = matrix.Matrix.new[T](alloc, n, n)
+        matrix.mul(turned, x, square)
+        x.put(turned)
+        if ways { w.put(square) }
+        var (s, t) = (square, turned)
+        s.free(alloc)
+        t.free(alloc)
+    }
+    let room = mem.alloc_array[T](alloc, n)
+    defer mem.free_array[T](alloc, room, n)
+    let order = mem.alloc_array[i64](alloc, n)
+    defer mem.free_array[i64](alloc, order, n)
+    square_up(x, w, room)
+    let nothing = math.min_positive[T]() / math.epsilon[T]()
+    var rank = 0
+    loop j in 0..n {
+        room[j] = x.col(j).norm()
+        if room[j] * room[j] < nothing { room[j] = 0.0 } else { rank += 1 }
+        order[j] = j
+    }
+    loop i in 1..n {
+        let k = order[i]
+        var j = i
+        loop j > 0 && room[order[j - 1]] < room[k] {
+            order[j] = order[j - 1]
+            j -= 1
+        }
+        order[j] = k
+    }
+    loop j in 0..n { sizes[j] = room[order[j]] / scale }
+    let (u, v) = (matrix.Matrix.new[T](alloc, if ways { a.rows } else { 0 }, n), matrix.Matrix.new[T](alloc, if ways { n } else { 0 }, n))
+    if !ways { return Svd[T] { u, sizes, v } }
+    // The columns come to their places in `x`, those of no size made up.
+    let own = matrix.Matrix.new[T](alloc, n, n)
+    loop j in 0..rank { matrix.add(own.col(j), 1.0 / room[order[j]], x.col(order[j])) }
+    if rank < n {
+        var more = others(alloc, own.block(0, 0, n, rank))
+        own.block(0, rank, n, n - rank).put(more)
+        more.free(alloc)
+    }
+    loop i in 0..n { v.row(q.cols[i] as i64).put(own.row(i)) }
+    var gone = own
+    gone.free(alloc)
+    loop j in 0..n { u.block(0, j, n, 1).put(w.col(order[j])) }
+    q.back(u)
+    return Svd[T] { u, sizes, v }
+}
+
+up fn Svd.of[T](alloc: mem.Allocator, a: matrix.Matrix[T]) -> Svd[T] { return of_any(alloc, a, true) }
+/// The sizes alone, in half the time; `u` and `v` are empty.
+up fn Svd.sizes_of[T](alloc: mem.Allocator, a: matrix.Matrix[T]) -> Svd[T] { return of_any(alloc, a, false) }
+
+/// What to count as nothing where `a` is known to its last digits: as many last digits of the greatest as `a` has rows or columns.
+up fn Svd.off[T](s: *Svd[T]) -> T { return if s.sizes.len == 0 { 0.0 } else { math.epsilon[T]() * math.max(s.u.rows, s.v.rows) as T * s.sizes[0] } }
+/// How many directions there are, sizes up to `off` counting as nothing.
+up fn Svd.rank[T](s: *Svd[T], off: T) -> i64 {
+    var k = 0
+    loop k < s.sizes.len && s.sizes[k] > off { k += 1 }
+    return k
+}
+/// The `x` with `a x` nearest to `b`, a column for each of `b`'s, the shortest if there are many. Directions with sizes up to `off`
+/// are left out: a greater `off` than `s.off()` gives a calmer answer where `b` is known badly.
+up fn Svd.solve[T](s: *Svd[T], x: matrix.Matrix[T], b: matrix.Matrix[T], off: T) {
+    assert(b.rows == s.u.rows && x.rows == s.v.rows && x.cols == b.cols)
+    x.fill(0.0)
+    loop j in 0..b.cols { loop k in 0..s.rank(off) {
+        var along: T = 0.0
+        loop i in 0..b.rows { along = math.fma(s.u.get(i, k), b.get(i, j), along) }
+        matrix.add(x.col(j), along / s.sizes[k], s.v.col(k))
+    } }
+}
+/// The matrix that does what `solve` does (*pseudo-inverse*, Moore and Penrose's).
+up fn Svd.inverse[T](s: *Svd[T], alloc: mem.Allocator, off: T) -> matrix.Matrix[T] {
+    let out = matrix.Matrix.new[T](alloc, s.v.rows, s.u.rows)
+    let k = s.rank(off)
+    var scaled = s.v.block(0, 0, s.v.rows, k).copy(alloc)
+    defer scaled.free(alloc)
+    loop j in 0..k { scaled.col(j).scale(1.0 / s.sizes[j]) }
+    matrix.mul(out, scaled, s.u.block(0, 0, s.u.rows, k).mirror())
+    return out
+}
+/// `a` from its first `count` directions: of all matrices with so many the nearest to it.
+up fn Svd.only[T](s: *Svd[T], alloc: mem.Allocator, count: i64) -> matrix.Matrix[T] {
+    let out = matrix.Matrix.new[T](alloc, s.u.rows, s.v.rows)
+    let k = math.min(count, s.sizes.len)
+    var scaled = s.u.block(0, 0, s.u.rows, k).copy(alloc)
+    defer scaled.free(alloc)
+    loop j in 0..k { scaled.col(j).scale(s.sizes[j]) }
+    matrix.mul(out, scaled, s.v.block(0, 0, s.v.rows, k).mirror())
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+test use std.testing
+
+test fn chance[T](r: *rand.Rng, rows: i64, cols: i64) -> matrix.Matrix[T] {
+    let m = matrix.Matrix.new[T](&testing.alloc, rows, cols)
+    loop j in 0..cols { loop i in 0..rows { m.set(i, j, (r.next_f64() * 2.0 - 1.0) as T) } }
+    return m
+}
+test fn slant[T](z: matrix.Matrix[T]) -> f64 {
+    var p = matrix.Matrix.new[T](&testing.alloc, z.cols, z.cols)
+    defer p.free(&testing.alloc)
+    matrix.mul(p, z.mirror(), z)
+    loop i in 0..z.cols { p.set(i, i, p.get(i, i) - 1.0) }
+    return p.greatest() as f64
+}
+
+test fn whole[T](near: f64) {
+    let alloc = &testing.alloc
+    var r = rand.Rng.new(650)
+    loop n in [[1, 1, 1], [4, 4, 4], [9, 5, 5], [5, 9, 5], [12, 12, 4], [30, 20, 7], [60, 60, 60], [6, 6, 0]][..] { loop size in 0..3 {
+        var (p, q) = (chance[T](&r, n[0], n[2]), chance[T](&r, n[2], n[1]))
+        defer p.free(alloc)
+        defer q.free(alloc)
+        var a = matrix.Matrix.new[T](alloc, n[0], n[1])
+        defer a.free(alloc)
+        matrix.mul(a, p, q)
+        a.scale(if size == 0 { 1.0 } else if sizeof(T) == 4 { if size == 1 { 1e30 } else { 1e-30 } } else { if size == 1 { 1e300 } else { 1e-290 } })
+        var s = Svd.of(alloc, a)
+        defer s.free(alloc)
+        assert(s.rank(s.off()) == n[2] && slant(s.u) < near && slant(s.v) < near)
+        var back = s.only(alloc, 1000)
+        defer back.free(alloc)
+        matrix.add(back, -1.0, a)
+        assert(back.greatest() as f64 <= near * a.greatest() as f64)
+        loop i in 1..s.sizes.len { assert(s.sizes[i - 1] >= s.sizes[i] && s.sizes[i] >= 0.0) }
+        var only = Svd.sizes_of(alloc, a)
+        defer only.free(alloc)
+        loop i in 0..s.sizes.len { assert(math.abs(only.sizes[i] - s.sizes[i]) as f64 <= near * a.greatest() as f64) }
+        if size > 0 { continue }
+        // a i a = a, for the inverse that is none; and it and `least` say the same.
+        var i = s.inverse(alloc, s.off())
+        defer i.free(alloc)
+        var (t, u) = (matrix.Matrix.new[T](alloc, n[0], n[0]), matrix.Matrix.new[T](alloc, n[0], n[1]))
+        defer t.free(alloc)
+        defer u.free(alloc)
+        matrix.mul(t, a, i)
+        matrix.mul(u, t, a)
+        matrix.add(u, -1.0, a)
+        assert(u.greatest() as f64 < near * 100.0)
+        var (b, x, y) = (chance[T](&r, n[0], 2), matrix.Matrix.new[T](alloc, n[1], 2), matrix.Matrix.new[T](alloc, n[1], 2))
+        defer b.free(alloc)
+        defer x.free(alloc)
+        defer y.free(alloc)
+        s.solve(x, b, s.off())
+        _ = least.solve(alloc, y, a, b)
+        matrix.add(y, -1.0, x)
+        assert(y.greatest() as f64 < near * 1000.0 * (1.0 + x.greatest() as f64))
+        // What is missing makes it whole.
+        if n[0] > n[1] {
+            var more = others(alloc, s.u)
+            defer more.free(alloc)
+            var both = matrix.Matrix.new[T](alloc, n[0], n[0])
+            defer both.free(alloc)
+            both.block(0, 0, n[0], n[1]).put(s.u)
+            both.block(0, n[1], n[0], n[0] - n[1]).put(more)
+            assert(slant(both) < near)
+        }
+    } }
+}
+test "a turn, a stretch and a turn" {
+    whole[f64](1e-13)
+    whole[f32](5e-5)
+    // Small sizes to their own digits: columns 1e-12 apart in scale.
+    let alloc = &testing.alloc
+    var graded = [1.0, 1.0, 1e-12, -1e-12]
+    var s = Svd.of(alloc, matrix.columns(graded[..], 2))
+    defer s.free(alloc)
+    assert(math.abs(s.sizes[1] / (math.sqrt(2.0) * 1e-12) - 1.0) < 1e-15)
+}

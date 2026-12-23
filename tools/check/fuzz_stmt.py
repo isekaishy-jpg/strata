@@ -1,6 +1,8 @@
 """Differential fuzzer for statements: locals, an array, a record, loops with break/continue,
 ifs (with `&&`, `||`, `!` and stored `bool`s, and with arms short enough to become a choice with no
-branch), calls, and `x op= e` where `e` changes `x`, run by a Python interpreter as the oracle."""
+branch), calls, `x op= e` where `e` changes `x`, loops that count for themselves by a step that changes,
+and tests of what an earlier turn kept beside what this one has, run by a Python interpreter as the
+oracle."""
 import argparse
 import os
 import sys
@@ -36,6 +38,7 @@ class Prog:
         self.fa, self.fb = rng.choice(list(TYPES)), rng.choice(list(TYPES))
         self.loops = []  # loop variable names in scope
         self.bools = ['q0', 'q1']
+        self.made = 0
 
     # --- expressions: (text, type, eval(env)) ---
     def expr(self, t, d):
@@ -140,9 +143,79 @@ class Prog:
             held[at] = wrap(f(before, x), t)
         return [f'{pad}{text} {op}= ' + (f'stir(&{text}, {e})' if stirs else e)], run
 
+    def counted(self, depth, ind):
+        """A loop of a few turns or none that adds to its own count, by a step written on the way."""
+        r = self.rng
+        pad = '    ' * ind
+        self.made += 1
+        j, d = f'j{self.made}', f'd{self.made}'
+        t = r.choice(['i64', 'i64', 'u64', 'i32'])
+        first, end = r.choice([0, 0, 1, 2, -2, -3]), r.choice([1, 3, 5, 8])
+        first = wrap(first, t)
+        op = r.choice(['<', '<', '<', '<='])
+        starts, steps = r.choice([1, 2]), r.random() < 0.5
+        v = r.choice(list(self.vars))
+        early, fearly = self.stmts(depth - 1, r.randint(0, 2), ind + 1)
+        late, flate = self.stmts(depth - 1, r.randint(0, 1), ind + 1)
+        at = r.randrange(3)
+        by = f'({v} & 1) as {t} + 1' if at else str(r.choice([1, 2, 3]))
+        told = r.choice(list(self.vars))
+        lines = [f'{pad}var {j}: {t} = {first}', f'{pad}var {d}: {t} = {starts}', f'{pad}loop {j} {op} {end} {{']
+        if steps:
+            lines += [f'{pad}    {d} = {starts}', f'{pad}    {told} = {told} +% ({d} as {self.vars[told]})']
+        lines += early
+        if steps:
+            lines += [f'{pad}    {d} = {by}']
+        lines += late + [f'{pad}    {j} = {j} +% {d}', f'{pad}}}', f'{pad}{v} = {v} ^ ({j} as {self.vars[v]})']
+
+        def run(env):
+            count, step = first, starts
+            while count < end or op == '<=' and count == end:
+                if steps:
+                    step = starts
+                    env[told] = wrap(env[told] + step, self.vars[told])
+                fearly(env)
+                if steps:
+                    step = (env[v] & 1) + 1 if at else int(by)
+                flate(env)
+                count = wrap(count + step, t)
+            env[v] = wrap(env[v] ^ count, self.vars[v])
+        return lines, run
+
+    def kept(self, ind):
+        """A loop that keeps what one of its turns had, and tests that beside what each turn has."""
+        r = self.rng
+        pad = '    ' * ind
+        self.made += 1
+        k = f'kept{self.made}'
+        v, n, at, most = r.choice(list(self.vars)), r.choice([3, 5, 9, 12]), r.choice([0, 0, 1, 2]), r.choice([3, 7])
+        t = self.vars[v]
+        lines = [f'{pad}var {k}: ?i64 = null', f'{pad}loop i in 0..{n} {{', f'{pad}    let cur = h(i) & {most}']
+        lines += [f'{pad}    if {k} == null && i >= {at} {{ {k} = cur }}', f'{pad}    match {k} {{', f'{pad}        old => {{']
+        tests = [(r.choice(['old', 'old', 'cur']), r.randint(0, most)) for _ in range(r.randint(3, 7))]
+        for x, (of, c) in enumerate(tests):
+            lines.append(f'{pad}            {"} else " if x else ""}if {of} == {c} {{')
+            lines.append(f'{pad}                {v} = {v} *% 3 +% {x + 1}')
+        lines += [f'{pad}            }} else {{', f'{pad}                {v} = {v} *% 5', f'{pad}            }}']
+        lines += [f'{pad}        }}', f'{pad}        null => {{}}', f'{pad}    }}', f'{pad}}}']
+
+        def run(env):
+            old = None
+            for i in range(n):
+                cur = h(i) & most
+                if old is None and i >= at:
+                    old = cur
+                if old is None:
+                    continue
+                found = [x for x, (of, c) in enumerate(tests) if (old if of == 'old' else cur) == c]
+                env[v] = wrap(env[v] * 3 + found[0] + 1 if found else env[v] * 5, t)
+        return lines, run
+
     def stmt(self, depth, ind):
         r = self.rng
         pad = '    ' * ind
+        if depth > 0 and r.random() < 0.1:
+            return self.counted(depth, ind) if r.random() < 0.6 else self.kept(ind)
         if r.random() < 0.08:
             return self.compound(pad)
         k = r.random()

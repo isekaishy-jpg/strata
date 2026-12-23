@@ -1,8 +1,8 @@
 # `kit.texture`: procedural textures
 
-Reference for Strata `v1.9.7`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/texture/bake.str`).
+Reference for Strata `v1.10.0`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/texture/bake.str`).
 
-`kit.texture` creates tileable surface data without a graphics device. The CPU tools depend on `kit.procgen`, `kit.math`, `kit.jobs` and `kit.openpbr`. Run `strata test tests/texture_bake.str --both --no-cache` from the Strata checkout.
+`kit.texture` creates tileable surface data without a graphics device. The CPU tools depend on `kit.procgen`, `kit.math`, `kit.jobs` and `kit.openpbr`. Run `strata test kit/tests/texture_bake.str --both --no-cache` from the Strata checkout.
 
 ```strata
 use std.mem
@@ -65,7 +65,7 @@ queued work. Cancellation rejects late publication. Polling happens per
 row, including mip generation. Scratch and output accounting stay charged
 until `release`. Destroy the queue on the owner before destroying the
 runtime. Low can be disabled, aliased or served by one shared worker.
-Existing pool tickets are unchanged. See `tests/texture_pages.str`.
+Existing pool tickets are unchanged. See `kit/tests/texture_pages.str`.
 
 `bake.cutout_mip` builds one smaller straight-alpha sRGB level. Pass
 the same base-level coverage fraction and byte threshold for each level.

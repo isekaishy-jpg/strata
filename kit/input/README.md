@@ -1,6 +1,6 @@
 # `kit.input`: actions, axes and bindings
 
-Reference for Strata `v1.9.7`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/input/gamepad.str`).
+Reference for Strata `v1.10.0`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/input/gamepad.str`).
 
 High-level action/axis mapping, priority input context stacks, chords, input buffering, gamepad deadzones, Win32 XInput, interactive rebinding, and binding persistence — built cleanly above `kit.window`'s raw OS event stream.
 
@@ -15,5 +15,5 @@ High-level action/axis mapping, priority input context stacks, chords, input buf
 ## Verification
 
 ```powershell
-.\target\release\strata.exe test tests\input.str --both --no-cache
+.\target\release\strata.exe test kit\tests\input.str --both --no-cache
 ```

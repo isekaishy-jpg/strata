@@ -1,0 +1,238 @@
+//! The families of polynomials that are square to each other: sums of them keep their digits where sums of powers lose them, and
+//! where one of them is 0 lie the best places to take a function's area from (Gauss').
+//!
+//!     let p5 = orthogonal.Kind.Legendre.at(5, x)
+//!     let y = orthogonal.Kind.Chebyshev.sum(c[..], x)             // c[0] T0(x) + c[1] T1(x) ...
+//!     let r = orthogonal.Kind.Hermite.rule(alloc, 20)             // the area under f(x) exp(-x^2) by 20 values of f
+//!
+//! Every kind is given by three numbers a degree, so one's own is a line in `step` away.
+
+use std.math
+use std.mem
+use kit.math.matrix
+use kit.math.matrix.eigen
+use kit.math.special
+
+/// Each with the range it is meant for and the weight by which two of a kind are square to each other.
+up type Kind =
+    /// -1 to 1, all alike.
+    | Legendre
+    /// -1 to 1, `1 / sqrt(1 - x^2)`. The first kind: `cos(n acos x)`.
+    | Chebyshev
+    /// -1 to 1, `sqrt(1 - x^2)`. The second kind.
+    | Chebyshev2
+    /// Without end, `exp(-x^2)`: as physicists have them, `2 x` for degree 1.
+    | Hermite
+    /// Without end, `exp(-x^2 / 2)`: as statisticians have them, `x` for degree 1.
+    | Normal
+    /// From 0 on, `x^a exp(-x)`, with `a` above -1.
+    | Laguerre(f64)
+    /// -1 to 1, `(1 - x)^a (1 + x)^b`, both above -1.
+    | Jacobi([2]f64)
+    /// -1 to 1, `(1 - x^2)^(a - 1/2)`, with `a` above -1/2 and not 0.
+    | Gegenbauer(f64)
+
+// a, b and c of p[n + 1] = (a x + b) p[n] - c p[n - 1]. p[0] is 1.
+fn step(k: Kind, i: i64) -> [3]f64 {
+    let n = i as f64
+    return match k {
+        Legendre => [(2.0 * n + 1.0) / (n + 1.0), 0.0, n / (n + 1.0)],
+        Chebyshev => [if i == 0 { 1.0 } else { 2.0 }, 0.0, 1.0],
+        Chebyshev2 => [2.0, 0.0, 1.0],
+        Hermite => [2.0, 0.0, 2.0 * n],
+        Normal => [1.0, 0.0, n],
+        Laguerre(a) => [-1.0 / (n + 1.0), (2.0 * n + 1.0 + a) / (n + 1.0), (n + a) / (n + 1.0)],
+        Jacobi(p) => {
+            let (a, b) = (p[0], p[1])
+            if i == 0 { [0.5 * (a + b + 2.0), 0.5 * (a - b), 0.0] } else {
+                let s = 2.0 * n + a + b
+                let under = 2.0 * (n + 1.0) * (n + a + b + 1.0)
+                [(s + 1.0) * (s + 2.0) / under, (s + 1.0) * (a * a - b * b) / (under * s), 2.0 * (n + a) * (n + b) * (s + 2.0) / (under * s)]
+            }
+        },
+        Gegenbauer(a) => [2.0 * (n + a) / (n + 1.0), 0.0, (n + 2.0 * a - 1.0) / (n + 1.0)],
+    }
+}
+/// The whole area under the weight.
+up fn Kind.area(k: Kind) -> f64 {
+    return match k {
+        Legendre => 2.0,
+        Chebyshev => math.PI,
+        Chebyshev2 => 0.5 * math.PI,
+        Hermite => math.sqrt(math.PI),
+        Normal => math.sqrt(math.TAU),
+        Laguerre(a) => special.gamma(a + 1.0),
+        Jacobi(p) => math.exp2(p[0] + p[1] + 1.0) * special.beta(p[0] + 1.0, p[1] + 1.0),
+        Gegenbauer(a) => math.sqrt(math.PI) * math.exp(special.lgamma(a + 0.5) - special.lgamma(a + 1.0)),
+    }
+}
+
+/// That of degree `n`, and its slope.
+up fn Kind.at_both(k: Kind, n: i64, x: f64) -> (f64, f64) {
+    var (y, was) = (1.0, 0.0)
+    var (d, d_was) = (0.0, 0.0)
+    loop i in 0..n {
+        let s = step(k, i)
+        let by = math.fma(s[0], x, s[1])
+        let (next, d_next) = (by * y - s[2] * was, by * d + s[0] * y - s[2] * d_was)
+        was = y
+        d_was = d
+        y = next
+        d = d_next
+    }
+    return (y, d)
+}
+/// That of degree `n`.
+up fn Kind.at(k: Kind, n: i64, x: f64) -> f64 { return k.at_both(n, x).0 }
+/// Those of degree 0, 1, 2 ..., as many as `out` holds.
+up fn Kind.all_at(k: Kind, out: []f64, x: f64) {
+    loop i in 0..out.len {
+        out[i] = if i == 0 { 1.0 } else {
+            let s = step(k, i - 1)
+            math.fma(s[0], x, s[1]) * out[i - 1] - (if i > 1 { s[2] * out[i - 2] } else { 0.0 })
+        }
+    }
+}
+/// `c[0]` times that of degree 0, and so on, all added up from the far end (Clenshaw's), which keeps the digits.
+up fn Kind.sum(k: Kind, c: []f64, x: f64) -> f64 {
+    var (y, was) = (0.0, 0.0)
+    var i = c.len - 1
+    loop i >= 0 {
+        let next = c[i] + math.fma(step(k, i)[0], x, step(k, i)[1]) * y - step(k, i + 1)[2] * was
+        was = y
+        y = next
+        i -= 1
+    }
+    return y
+}
+
+/// Places from the left and what each value counts: `sum(weights[i] f(at[i]))` is the area under `f` times the weight, exactly so
+/// for every polynomial of a degree up to `2 n - 1`.
+up type Rule = { at: []f64, weights: []f64 }
+up fn Rule.free(r: *Rule, alloc: mem.Allocator) {
+    mem.free_array[f64](alloc, r.at.ptr, r.at.len)
+    mem.free_array[f64](alloc, r.weights.ptr, r.weights.len)
+}
+/// Gauss' rule of `n` places, to the last digits, in time by `n^2`. Of Hermite's and Laguerre's the outermost weights fall below what a
+/// float holds from some hundreds on, and are 0.
+up fn Kind.rule(k: Kind, alloc: mem.Allocator, n: i64) -> Rule {
+    let out = Rule { at: mem.alloc_array[f64](alloc, n)[0..n], weights: mem.alloc_array[f64](alloc, n)[0..n] }
+    // The places are what a matrix of three diagonals only stretches (Golub and Welsch's); beside the diagonal, `beside`.
+    let beside = mem.alloc_array[f64](alloc, 2 * n)
+    defer mem.free_array[f64](alloc, beside, 2 * n)
+    let spare = ^beside[n]
+    loop i in 0..n {
+        let s = step(k, i)
+        out.at[i] = -s[1] / s[0]
+        beside[i] = if i == 0 { 0.0 } else { math.sqrt(s[2] / (s[0] * step(k, i - 1)[0])) }
+    }
+    loop i in 1..n { spare[i - 1] = beside[i] }
+    let middle = mem.alloc_array[f64](alloc, n)
+    defer mem.free_array[f64](alloc, middle, n)
+    loop i in 0..n { middle[i] = out.at[i] }
+    _ = eigen.three(out.at, spare[0..n], matrix.columns[f64](out.at[0..0], 0))
+    loop i in 1..n {
+        let x = out.at[i]
+        var j = i
+        loop j > 0 && out.at[j - 1] > x {
+            out.at[j] = out.at[j - 1]
+            j -= 1
+        }
+        out.at[j] = x
+    }
+    // Each weight is 1 over the sum of squares of those below degree n, each of size 1: all above 0, so no digit is lost. One step
+    // of Newton's first brings the place to its last digit.
+    let all = k.area()
+    loop i in 0..n {
+        var x = out.at[i]
+        loop turn in 0..2 {
+            var (p, was) = (1.0, 0.0)
+            var (d, d_was) = (0.0, 0.0)
+            var (squares, scale) = (0.0, 0.0)
+            loop j in 0..n {
+                squares += p * p
+                // Of the last only where it is 0 matters.
+                let by = if j + 1 < n { beside[j + 1] } else { 1.0 }
+                let (next, d_next) = (((x - middle[j]) * p - beside[j] * was) / by, ((x - middle[j]) * d + p - beside[j] * d_was) / by)
+                was = p
+                d_was = d
+                p = next
+                d = d_next
+                if squares > 1e200 {
+                    was *= 1e-100
+                    d_was *= 1e-100
+                    p *= 1e-100
+                    d *= 1e-100
+                    squares *= 1e-200
+                    scale += 460.51701859880916
+                }
+            }
+            if turn == 0 {
+                let far = p / d
+                if math.is_finite(far) { x -= far }
+            } else { out.weights[i] = all / squares * math.exp(-scale) }
+        }
+        out.at[i] = x
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.testing
+
+test let KINDS = [Kind.Legendre, Kind.Chebyshev, Kind.Chebyshev2, Kind.Hermite, Kind.Normal, Kind.Laguerre(0.5), Kind.Jacobi([0.5, -0.25]), Kind.Gegenbauer(1.25)]
+
+test "by hand" {
+    let x = 0.3
+    let near = fn(a: f64, b: f64) -> bool { return math.abs(a - b) < 1e-14 * (1.0 + math.abs(b)) }
+    assert(near(Kind.Legendre.at(3, x), 0.5 * (5.0 * x * x * x - 3.0 * x)) && near(Kind.Chebyshev.at(7, x), math.cos(7.0 * math.acos(x))))
+    assert(near(Kind.Chebyshev2.at(6, x), math.sin(7.0 * math.acos(x)) / math.sin(math.acos(x))) && near(Kind.Hermite.at(3, x), 8.0 * x * x * x - 12.0 * x))
+    assert(near(Kind.Normal.at(4, x), x * x * x * x - 6.0 * x * x + 3.0) && near(Kind.Laguerre(0.0).at(2, x), 0.5 * (x * x - 4.0 * x + 2.0)))
+    // Those that are others by another name.
+    assert(near(Kind.Jacobi([0.0, 0.0]).at(9, x), Kind.Legendre.at(9, x)) && near(Kind.Gegenbauer(1.0).at(9, x), Kind.Chebyshev2.at(9, x)))
+    loop k in KINDS[..] {
+        var all: [12]f64 = [0.0; 12]
+        k.all_at(all[..], x)
+        var sum = 0.0
+        loop i in 0..12 { sum += all[i] / (1 + i * i) as f64 }
+        var c: [12]f64 = [0.0; 12]
+        loop i in 0..12 { c[i] = 1.0 / (1 + i * i) as f64 }
+        assert(math.abs(k.sum(c[..], x) - sum) < 1e-13 * (1.0 + math.abs(sum) + math.abs(all[11])))
+        let (y, d) = k.at_both(11, x)
+        let h = 1e-5
+        assert(near(y, all[11]) && math.abs((k.at(11, x + h) - k.at(11, x - h)) / (2.0 * h) - d) < 1e-7 * (1.0 + math.abs(d)))
+    }
+}
+
+test "Gauss' rules" {
+    let alloc = &testing.alloc
+    loop k in KINDS[..] { loop n in [1, 2, 3, 8, 31, 100][..] {
+        var r = k.rule(alloc, n)
+        defer r.free(alloc)
+        // The whole area, and those of two different degrees square to each other: products of degrees below n.
+        var sum = 0.0
+        loop w in r.weights { sum += w }
+        assert(math.abs(sum / k.area() - 1.0) < 1e-13)
+        loop i in 1..n { assert(r.at[i] > r.at[i - 1]) }
+        loop i in 1..math.min(n, 6) {
+            var (cross, square) = (0.0, 0.0)
+            loop j, x in r.at {
+                cross += r.weights[j] * k.at(i, x) * k.at(i - 1, x)
+                square += r.weights[j] * k.at(i, x) * k.at(i, x)
+            }
+            assert(math.abs(cross) < 1e-12 * (square + 1.0))
+        }
+    } }
+    var g = Kind.Legendre.rule(alloc, 3)
+    defer g.free(alloc)
+    assert(math.abs(g.at[2] - math.sqrt(0.6)) < 2.3e-16 && math.abs(g.weights[1] - 8.0 / 9.0) < 1e-15 && math.abs(g.at[1]) < 1e-16)
+    // The area under exp(-x^2) cos(x) is sqrt(pi) exp(-1/4).
+    var h = Kind.Hermite.rule(alloc, 400)
+    defer h.free(alloc)
+    var sum = 0.0
+    loop i, x in h.at { sum += h.weights[i] * math.cos(x) }
+    assert(math.abs(sum - math.sqrt(math.PI) * math.exp(-0.25)) < 1e-14)
+}

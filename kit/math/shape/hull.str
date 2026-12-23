@@ -1,0 +1,410 @@
+//! The outline that goes round points, and the solid of flat faces round points in space (*convex hulls*).
+//!
+//!     var ring = hull.outline(alloc, points[..])      // its corners, to the left, none in the middle of a side
+//!     var skin = hull.solid(alloc, points[..])        // triangles, whose normals point out
+//!
+//! Every test is `kit.math.shape.side`'s, which is exact: no point is left outside by rounding, points in a row or in one
+//! plane included, and what is given never bends the wrong way.
+
+use std.math
+use std.mem
+use std.sort
+use std.vec
+use side
+
+fn before[T](a: [2]T, b: [2]T) -> i64 {
+    if a.x != b.x { return if a.x < b.x { -1 } else { 1 } }
+    return if a.y < b.y { -1 } else if a.y > b.y { 1 } else { 0 }
+}
+
+/// The corners round `points`, to the left (x to y), the first being the one furthest back in x. Of points all in a row
+/// the two ends, and of points all alike one. (Andrew's way, by sorting.)
+up fn outline[T](alloc: mem.Allocator, points: [][2]T) -> vec.Vec[[2]T] {
+    let n = points.len
+    var out = vec.Vec.with_capacity[[2]T](alloc, 2 * n + 1)
+    if n == 0 { return out }
+    let row = mem.alloc_array[[2]T](alloc, n)
+    defer mem.free_array[[2]T](alloc, row, n)
+    loop i in 0..n { row[i] = points[i] }
+    sort.quicksort(row[0..n], before[T])
+    // Along below and back above: a corner that does not turn to the left goes.
+    loop back in [false, true][..] {
+        let least = out.len
+        loop k in 0..n {
+            let p = row[if back { n - 1 - k } else { k }]
+            loop out.len > least && p == out.ptr[out.len - 1] || out.len - least >= 2 && side.side2(out.ptr[out.len - 2] as [2]f64, out.ptr[out.len - 1] as [2]f64, p as [2]f64) <= 0 {
+                out.truncate(out.len - 1)
+            }
+            out.push(p)
+        }
+        // The last is the first of the way back.
+        out.truncate(out.len - 1)
+    }
+    if out.len == 0 { out.push(row[0]) }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// In space
+// ---------------------------------------------------------------------------
+
+let NONE: u32 = 0xFFFF_FFFF
+
+// A triangle, those beside it over the side from each corner to the next, and the points that lie in front of it, as a
+// chain through `next`. How far a point is in front, by the normal, is sure of its sign if it is more than `safe`.
+type Face = { v: [3]u32, beside: [3]u32, first: u32, at: [3]f64, normal: [3]f64, safe: f64, gone: bool, seen: bool }
+type Build = { points: ^[3]f64, faces: vec.Vec[Face], next: []u32, size: f64 }
+
+fn Build.at(b: *Build, i: u32) -> [3]f64 { return b.points[i as i64] }
+fn Build.front(b: *Build, f: *Face, p: [3]f64) -> i64 {
+    let far = math.dot(f.normal, p - f.at)
+    if math.abs(far) > f.safe { return if far > 0.0 { 1 } else { -1 } }
+    return side.side3(b.at(f.v[0]), b.at(f.v[1]), b.at(f.v[2]), p)
+}
+fn Build.add(b: *Build, v: [3]u32) -> u32 {
+    let (p, q, r) = (b.at(v[0]), b.at(v[1]), b.at(v[2]))
+    let (u, w) = (math.abs(q - p), math.abs(r - p))
+    // Each difference is off by half an ulp, each product and sum by as much again: in all less than 16 of them.
+    let safe = 1.8e-15 * (u.x + u.y + u.z) * (w.x + w.y + w.z) * b.size
+    b.faces.push(Face { v, beside: [NONE; 3], first: NONE, at: p, normal: math.cross(q - p, r - p), safe, gone: false, seen: false })
+    return (b.faces.len - 1) as u32
+}
+fn in_row(a: [3]f64, b: [3]f64, c: [3]f64) -> bool {
+    return side.side2([a.x, a.y], [b.x, b.y], [c.x, c.y]) == 0 && side.side2([a.y, a.z], [b.y, b.z], [c.y, c.z]) == 0 && side.side2([a.z, a.x], [b.z, b.x], [c.z, c.x]) == 0
+}
+
+/// Four of the points that span a solid, far from each other, the last in front of the other three (`side3` is 1); null
+/// where all lie in one plane.
+up fn spread(p: [][3]f64) -> ?[4]u32 {
+    if p.len < 4 { return null }
+    var (a, b, c, d) = (0, 0, -1, -1)
+    loop i in 0..p.len {
+        if p[i].x < p[a].x { a = i }
+    }
+    loop i in 0..p.len { if math.distance(p[i], p[a]) > math.distance(p[b], p[a]) { b = i } }
+    var far = -1.0
+    loop i in 0..p.len {
+        let off = math.norm(math.cross(p[b] - p[a], p[i] - p[a]))
+        if off > far && !in_row(p[a], p[b], p[i]) {
+            far = off
+            c = i
+        }
+    }
+    if c < 0 { return null }
+    let normal = math.cross(p[b] - p[a], p[c] - p[a])
+    far = -1.0
+    loop i in 0..p.len {
+        let off = math.abs(math.dot(normal, p[i] - p[a]))
+        if off > far && side.side3(p[a], p[b], p[c], p[i]) != 0 {
+            far = off
+            d = i
+        }
+    }
+    if d < 0 { return null }
+    return if side.side3(p[a], p[b], p[c], p[d]) > 0 { [a as u32, b as u32, c as u32, d as u32] } else { [a as u32, c as u32, b as u32, d as u32] }
+}
+
+// Gives each point of a chain to the first of the faces from `from` on that it lies in front of.
+fn Build.share(b: *Build, chain: u32, eye: u32, from: i64) {
+    var at = chain
+    loop at != NONE {
+        let next = b.next[at as i64]
+        // The new corner is in the plane of each new face, which takes longest to be certain of.
+        if at == eye {
+            at = next
+            continue
+        }
+        let p = b.at(at)
+        loop f in from..b.faces.len {
+            let face = &b.faces.ptr[f]
+            if b.front(face, p) > 0 {
+                b.next[at as i64] = face.first
+                face.first = at
+                break
+            }
+        }
+        at = next
+    }
+}
+
+// Quickhull: the point furthest in front of a face is a corner. What it sees goes, and new faces go from it to the edge
+// of what it does not see. A face in whose plane it lies is not seen, by which nothing flat is ever made.
+fn build(b: *Build, alloc: mem.Allocator, n: i64, four: [4]u32) {
+    // The faces look away from the point that is not in them.
+    let (p, q, r, s) = (four[0], four[2], four[1], four[3])
+    b.add([p, q, r])
+    b.add([p, s, q])
+    b.add([q, s, r])
+    b.add([r, s, p])
+    let sides: [4][3]u32 = [[1, 2, 3], [3, 2, 0], [1, 3, 0], [2, 1, 0]]
+    loop i in 0..4 { b.faces.ptr[i].beside = sides[i] }
+    loop i in 0..n { b.next[i] = if i + 1 < n { (i + 1) as u32 } else { NONE } }
+    b.share(0, NONE, 0)
+    // At each corner of the edge the new face that starts there.
+    let starts = mem.alloc_array[u32](alloc, n)
+    defer mem.free_array[u32](alloc, starts, n)
+    var seen = vec.Vec.new[u32](alloc)
+    defer seen.free()
+    var at = 0
+    loop at < b.faces.len {
+        let face = b.faces.ptr[at]
+        if face.gone || face.first == NONE {
+            at += 1
+            continue
+        }
+        var eye = face.first
+        var most = -math.INF
+        var i = face.first
+        loop i != NONE {
+            let far = math.dot(face.normal, b.at(i) - b.at(face.v[0]))
+            if far > most {
+                most = far
+                eye = i
+            }
+            i = b.next[i as i64]
+        }
+        let place = b.at(eye)
+        seen.clear()
+        seen.push(at as u32)
+        b.faces.ptr[at].seen = true
+        let from = b.faces.len
+        var k = 0
+        loop k < seen.len {
+            let f = seen.ptr[k] as i64
+            k += 1
+            loop e in 0..3 {
+                let other = b.faces.ptr[f].beside[e]
+                let o = &b.faces.ptr[other as i64]
+                if o.seen { continue }
+                if b.front(o, place) > 0 {
+                    o.seen = true
+                    seen.push(other)
+                    continue
+                }
+                let (u, v) = (b.faces.ptr[f].v[e], b.faces.ptr[f].v[(e + 1) % 3])
+                let new = b.add([u, v, eye])
+                b.faces.ptr[new as i64].beside[0] = other
+                let over = &b.faces.ptr[other as i64]
+                loop j in 0..3 { if over.v[j] == v && over.v[(j + 1) % 3] == u { over.beside[j] = new } }
+                starts[u as i64] = new
+            }
+        }
+        loop f in from..b.faces.len {
+            let next = starts[b.faces.ptr[f].v[1] as i64]
+            b.faces.ptr[f].beside[1] = next
+            b.faces.ptr[next as i64].beside[2] = f as u32
+        }
+        loop s in seen.slice() {
+            let old = &b.faces.ptr[s as i64]
+            old.gone = true
+            b.share(old.first, eye, from)
+            old.first = NONE
+        }
+        at += 1
+    }
+}
+
+fn started[T](alloc: mem.Allocator, points: [][3]T) -> ?Build {
+    let n = points.len
+    assert(n < NONE as i64)
+    let own = mem.alloc_array[[3]f64](alloc, math.max(n, 1))
+    loop i in 0..n { own[i] = points[i] as [3]f64 }
+    let four = spread(own[0..n])
+    if four == null {
+        mem.free_array[[3]f64](alloc, own, math.max(n, 1))
+        return null
+    }
+    let next = mem.alloc_array[u32](alloc, n)
+    var (lo, hi) = (own[0], own[0])
+    loop i in 0..n {
+        lo = math.min(lo, own[i])
+        hi = math.max(hi, own[i])
+    }
+    let size = hi - lo
+    var b = Build { points: own, faces: vec.Vec.new[Face](alloc), next: next[0..n], size: size.x + size.y + size.z }
+    build(&b, alloc, n, four)
+    return b
+}
+fn Build.free(b: *Build, alloc: mem.Allocator) {
+    mem.free_array[[3]f64](alloc, b.points, b.next.len)
+    mem.free_array[u32](alloc, b.next.ptr, b.next.len)
+    b.faces.free()
+}
+
+/// The skin round `points` as triangles, by the places of their corners, to the left as seen from outside. Where all lie in
+/// one plane there is none, and `outline` is to be asked. (Quickhull, in `n log n` for most.)
+up fn solid[T](alloc: mem.Allocator, points: [][3]T) -> vec.Vec[[3]u32] {
+    var out = vec.Vec.new[[3]u32](alloc)
+    var b = started(alloc, points)
+    if b == null { return out }
+    var own = b
+    defer own.free(alloc)
+    loop f in own.faces.slice() { if !f.gone { out.push(f.v) } }
+    return out
+}
+
+/// Faces of any number of corners: those of face `i` are `corners` from `ends[i - 1]`, or 0, to `ends[i]`.
+up type Faces = { corners: vec.Vec[u32], ends: vec.Vec[i64] }
+
+up fn Faces.free(f: *Faces) {
+    f.corners.free()
+    f.ends.free()
+}
+up fn Faces.len(f: *Faces) -> i64 { return f.ends.len }
+up fn Faces.face(f: *Faces, i: i64) -> []u32 {
+    return f.corners.slice()[if i == 0 { 0 } else { f.ends.ptr[i - 1] }..f.ends.ptr[i]]
+}
+
+fn flat(b: *Build, f: *Face, g: *Face) -> bool {
+    return b.front(f, b.at(g.v[0])) == 0 && b.front(f, b.at(g.v[1])) == 0 && b.front(f, b.at(g.v[2])) == 0
+}
+/// The same with triangles in one plane as one face, and no corner in the middle of a side: a box has 6 faces of 4.
+up fn faces[T](alloc: mem.Allocator, points: [][3]T) -> Faces {
+    var out = Faces { corners: vec.Vec.new[u32](alloc), ends: vec.Vec.new[i64](alloc) }
+    var b = started(alloc, points)
+    if b == null { return out }
+    var own = b
+    defer own.free(alloc)
+    let all = own.faces.ptr
+    loop i in 0..own.faces.len { all[i].seen = false }
+    var group = vec.Vec.new[u32](alloc)
+    defer group.free()
+    loop first in 0..own.faces.len {
+        if all[first].gone || all[first].seen { continue }
+        // Every triangle in the plane of the first one, by way of each other.
+        group.clear()
+        group.push(first as u32)
+        all[first].seen = true
+        var (from, edge) = (0, 0)
+        var k = 0
+        loop k < group.len {
+            let f = group.ptr[k] as i64
+            k += 1
+            loop e in 0..3 {
+                let o = all[f].beside[e] as i64
+                if flat(&own, &all[first], &all[o]) {
+                    if !all[o].seen {
+                        all[o].seen = true
+                        group.push(o as u32)
+                    }
+                } else {
+                    from = f
+                    edge = e
+                }
+            }
+        }
+        // Along its edge, from side to side, turning round each corner within the plane.
+        let start = out.corners.len
+        var (f, e) = (from, edge)
+        loop {
+            out.corners.push(all[f].v[e])
+            e = (e + 1) % 3
+            loop {
+                let o = all[f].beside[e] as i64
+                if !flat(&own, &all[first], &all[o]) { break }
+                let corner = all[f].v[e]
+                f = o
+                e = if all[o].v[0] == corner { 0 } else if all[o].v[1] == corner { 1 } else { 2 }
+            }
+            if f == from && e == edge { break }
+        }
+        let ring = out.corners.slice()[start..]
+        var kept = 0
+        loop i in 0..ring.len {
+            let last = if kept > 0 { ring[kept - 1] } else { ring[ring.len - 1] }
+            let next = if i + 1 < ring.len { ring[i + 1] } else { ring[0] }
+            if in_row(own.at(last), own.at(ring[i]), own.at(next)) { continue }
+            ring[kept] = ring[i]
+            kept += 1
+        }
+        out.corners.truncate(start + kept)
+        out.ends.push(out.corners.len)
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+test use std.testing
+
+test "round points in a plane" {
+    let alloc = &testing.alloc
+    var r = rand.Rng.new(410)
+    loop turn in 0..60 {
+        var p: [200][2]f32 = [[0.0; 2]; 200]
+        // Whole numbers for half of them, so that many are in a row and some are the same.
+        loop i in 0..200 { p[i] = if turn % 2 == 0 { [r.next_range(0, 9) as f32, r.next_range(0, 9) as f32] } else { [r.next_f64() as f32, r.next_f64() as f32] } }
+        let n = r.next_range(1, 200)
+        var ring = outline(alloc, p[0..n])
+        defer ring.free()
+        let m = ring.len
+        if m < 3 { continue }
+        loop i in 0..m {
+            let (a, b, c) = (ring.ptr[i] as [2]f64, ring.ptr[(i + 1) % m] as [2]f64, ring.ptr[(i + 2) % m] as [2]f64)
+            assert(side.side2(a, b, c) == 1)
+            loop q in p[0..n] { assert(side.side2(a, b, q as [2]f64) >= 0) }
+        }
+    }
+    let row = [[0.0, 0.0], [2.0, 2.0], [1.0, 1.0], [2.0, 2.0]]
+    var ends = outline(alloc, row[..])
+    defer ends.free()
+    assert(ends.len == 2 && ends.ptr[1] == [2.0, 2.0])
+    var one = outline(alloc, row[1..2])
+    defer one.free()
+    assert(one.len == 1)
+}
+
+test fn holds_all(p: [][3]f64, skin: [][3]u32) {
+    // Each side is there once each way, nothing is in front, and it is one closed skin.
+    loop t in skin {
+        loop q in p { assert(side.side3(p[t[0] as i64], p[t[1] as i64], p[t[2] as i64], q) <= 0) }
+        loop e in 0..3 {
+            var back = 0
+            loop o in skin { loop k in 0..3 { if o[k] == t[(e + 1) % 3] && o[(k + 1) % 3] == t[e] { back += 1 } } }
+            assert(back == 1)
+        }
+    }
+}
+
+test "round points in space" {
+    let alloc = &testing.alloc
+    var r = rand.Rng.new(411)
+    var p: [80][3]f64 = [[0.0; 3]; 80]
+    loop turn in 0..40 {
+        loop i in 0..80 {
+            p[i] = match turn % 4 {
+                0 => [r.next_f64(), r.next_f64(), r.next_f64()]
+                1 => [r.next_range(0, 3) as f64, r.next_range(0, 3) as f64, r.next_range(0, 3) as f64]
+                2 => math.normalize([r.next_f64() - 0.5, r.next_f64() - 0.5, r.next_f64() - 0.5])
+                _ => [r.next_range(0, 5) as f64 * 0.1, r.next_range(0, 1) as f64 * 0.1, r.next_f64() * 1e-9]
+            }
+        }
+        let n = r.next_range(8, 80)
+        var skin = solid(alloc, p[0..n])
+        defer skin.free()
+        if skin.len == 0 { continue }
+        holds_all(p[0..n], skin.slice())
+    }
+    let sheet = [[0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [0.0, 1.0, 1.0], [1.0, 1.0, 1.0]]
+    var none = solid(alloc, sheet[..])
+    defer none.free()
+    assert(none.len == 0)
+}
+
+test "a box has six faces of four" {
+    var p: [125][3]f32 = [[0.0; 3]; 125]
+    loop i in 0..125 { p[i] = [(i % 5) as f32, (i / 5 % 5) as f32, (i / 25) as f32] }
+    var box = faces(&testing.alloc, p[..])
+    defer box.free()
+    assert(box.len() == 6)
+    loop i in 0..6 {
+        let f = box.face(i)
+        assert(f.len == 4)
+        var far = 0.0
+        loop k in 0..4 { far += math.distance(p[f[k] as i64], p[f[(k + 1) % 4] as i64]) as f64 }
+        assert(far == 16.0)
+    }
+}

@@ -582,9 +582,18 @@ impl Hashing {
                 out
             }
             Step::Choice { at, width, arms } => {
-                let mut out = self.number(*at, *width, false);
+                let read_tag = || read("p#", *at, number_ty(*width, false));
+                // A tag of 0 taken into a quick hash that is still 0 would leave it so, and what that
+                // variant carries would land where another's tag does: the tag is counted from 1.
+                let mut out = match self.into {
+                    Into::Quick => {
+                        let tag = ex(Ty::U64, TypedExprKind::Cast { expr: Box::new(read_tag()), target_ty: Ty::U64 });
+                        self.word(binary(BinaryOp::Add, Ty::U64, tag, word(1)))
+                    }
+                    _ => self.number(*at, *width, false),
+                };
                 if !arms.is_empty() {
-                    let tag = read("p#", *at, number_ty(*width, false));
+                    let tag = read_tag();
                     let tag = ex(Ty::I64, TypedExprKind::Cast { expr: Box::new(tag), target_ty: Ty::I64 });
                     out.push(TypedStmt::Match { scrutinee: tag, arms: arms_of(arms, |s| self.steps(s)) });
                 }

@@ -12,30 +12,9 @@ try {
     Write-Host "=== Compiler Version ==="
     & $compiler --version
 
-    $suites = @(
-        'tests/nav_m01_types.str',
-        'tests/nav_m02_raster.str',
-        'tests/nav_m03_clearance.str',
-        'tests/nav_m04_mesh.str',
-        'tests/nav_m05_query.str',
-        'tests/nav_m06_plan.str',
-        'tests/nav_m07_dynamic.str',
-        'tests/nav_m08_links.str',
-        'tests/nav_m09_follow.str',
-        'tests/nav_m10_crowd.str',
-        'tests/nav_m11_field.str',
-        'tests/nav_m12_bake.str'
-    )
-
-    Write-Host "`n=== Running $($suites.Count) Navigation Test Suites (Release & Debug) ==="
-    foreach ($s in $suites) {
-        Write-Host "--- $s (release) ---"
-        & $compiler test $s
-        if ($LASTEXITCODE -ne 0) { throw "Failed release: $s" }
-        Write-Host "--- $s (--debug) ---"
-        & $compiler test $s --debug
-        if ($LASTEXITCODE -ne 0) { throw "Failed debug: $s" }
-    }
+    Write-Host "`n=== The tests, release and debug ==="
+    & $compiler test kit/strata.toml --profile nav
+    if ($LASTEXITCODE -ne 0) { throw "Failed: the nav tests" }
 
     $outDir = Join-Path $root 'examples/out/nav'
     New-Item -ItemType Directory -Force -Path $outDir | Out-Null

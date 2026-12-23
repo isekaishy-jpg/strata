@@ -1,0 +1,344 @@
+//! A smooth curve through many points, in any number of dimensions: for a camera's path, a road, and a tween
+//! that is not a straight line.
+//!
+//!     var road = spline.Spline.through(&mem.heap, points, false)
+//!     defer road.free()
+//!     road.at(road.place(metres))                // at a steady speed, whatever the points' spacing
+//!
+//! `through` keeps close to its points and never makes a loop or a point between two of them; what is moved of it
+//! moves only its neighbours. `natural` bends as little as it can, and its bend never jumps, as a camera in flight
+//! wants it; there every point has a say everywhere.
+//!
+//! A place along it is a number whose whole part says after which point, 2.5 being halfway along the piece from the
+//! third to the fourth. `place` gives the one a distance from the start. A place outside is taken for the nearer
+//! end, except on a closed spline, which goes round. From piece to piece it goes on in the same direction; its
+//! tangent may change its length there, since a place counts pieces and not distance.
+
+use std.math
+use std.mem
+use kit.math.curve
+test use std.testing
+test use std.rand
+
+/// Curves one after another, each starting where the last ended.
+up type Spline[N: i64] = {
+    curves: []curve.Curve[N],
+    // How far it is to the end of each.
+    ends: []f64,
+    closed: bool,
+    alloc: mem.Allocator,
+}
+
+fn strung[N: i64](alloc: mem.Allocator, curves: []curve.Curve[N], closed: bool) -> Spline[N] {
+    let ends = mem.alloc_array[f64](alloc, curves.len)
+    var far = 0.0
+    loop i in 0..curves.len {
+        far += curves[i].length()
+        ends[i] = far
+    }
+    return Spline[N] { curves: curves, ends: ends[0..curves.len], closed: closed, alloc: alloc }
+}
+
+// The points `i` of a list and beyond its ends: going round, or as far before the first as the second is after.
+fn pick[N: i64](points: [][N]f64, i: i64, closed: bool) -> [N]f64 {
+    let n = points.len
+    if closed { return points[(i + n) % n] }
+    if i < 0 { return points[0] * 2.0 - points[1] }
+    return if i >= n { points[n - 1] * 2.0 - points[n - 2] } else { points[i] }
+}
+
+/// The same with its tangents shorter by `tension`: 1 is straight lines, and below 0 it swings out.
+up fn Spline.tight[N: i64](alloc: mem.Allocator, points: [][N]f64, closed: bool, tension: f64) -> Spline[N] {
+    assert(points.len >= 2)
+    let count = if closed { points.len } else { points.len - 1 }
+    let curves = mem.alloc_array[curve.Curve[N]](alloc, count)
+    loop i in 0..count {
+        let (before, from, to, after) = (pick(points, i - 1, closed), pick(points, i, closed), pick(points, i + 1, closed), pick(points, i + 2, closed))
+        let own = math.sqrt(math.distance(from, to))
+        // A point twice in the list has no time of its own: that beside it is taken.
+        let (a, b) = (math.sqrt(math.distance(before, from)), math.sqrt(math.distance(to, after)))
+        let (first, last) = (if a > 0.0 { a } else { own }, if b > 0.0 { b } else { own })
+        var (leave, arrive) = ([0.0; N], [0.0; N])
+        if own > 0.0 {
+            // Each tangent is the slope of the parabola through three, for one piece's time.
+            leave = ((from - before) / first * own + (to - from) / own * first) * (own / (first + own))
+            arrive = ((to - from) / own * last + (after - to) / last * own) * (own / (last + own))
+        }
+        curves[i] = curve.hermite(from, leave * (1.0 - tension), to, arrive * (1.0 - tension))
+    }
+    return strung(alloc, curves[0..count], closed)
+}
+
+/// The spline through every point of `points`, two or more, in order; and back to the first, when `closed`. Its points
+/// are timed by the root of their distance, the one way that never makes a loop or a sharp point between two of
+/// them (Catmull and Rom's, *centripetal*). At an open end it leaves as if it had come from as far before.
+up fn Spline.through[N: i64](alloc: mem.Allocator, points: [][N]f64, closed: bool) -> Spline[N] { return Spline.tight(alloc, points, closed, 0.0) }
+
+/// The spline through every point whose bend never jumps, timed as `through` is; at an open end it is straight. No two
+/// points one after the other may be the same.
+up fn Spline.natural[N: i64](alloc: mem.Allocator, points: [][N]f64, closed: bool) -> Spline[N] {
+    assert(points.len >= 2)
+    let n = points.len
+    let count = if closed { n } else { n - 1 }
+    // For the slope s at each point: s[i-1] / h[i-1] + 2 s[i] (1 / h[i-1] + 1 / h[i]) + s[i+1] / h[i] = 3 (e[i-1] / h[i-1]
+    // + e[i] / h[i]), e being the slope of a line from point to point, h its time.
+    let room = mem.alloc_array[f64](alloc, 4 * n)
+    let slopes = mem.alloc_array[[N]f64](alloc, n)
+    defer {
+        mem.free_array[f64](alloc, room, 4 * n)
+        mem.free_array[[N]f64](alloc, slopes, n)
+    }
+    let (over, main, off, round) = (room[0..n], room[n..2 * n], room[2 * n..3 * n], room[3 * n..4 * n])
+    loop i in 0..n { over[i] = if i < count { 1.0 / math.sqrt(math.distance(points[i], points[(i + 1) % n])) } else { 0.0 } }
+    loop i in 0..n {
+        let k = if i > 0 { i - 1 } else { n - 1 }
+        let before = if i > 0 || closed { over[k] } else { 0.0 }
+        main[i] = 2.0 * (before + over[i])
+        round[i] = 0.0
+        slopes[i] = (points[i] - points[k]) * (3.0 * before * before) + (points[(i + 1) % n] - points[i]) * (3.0 * over[i] * over[i])
+    }
+    // Down and up again. Closed, the first and the last touch too: that corner is taken as a product and mended after
+    // (Sherman and Morrison), `round` being the same solved for it.
+    let corner = if closed && n > 2 { over[n - 1] } else { 0.0 }
+    if closed && n == 2 {
+        // Both neighbours are the same point.
+        over[0] += over[1]
+    }
+    let g = -main[0]
+    if corner != 0.0 {
+        main[0] -= g
+        main[n - 1] -= corner * corner / g
+        round[0] = g
+        round[n - 1] = corner
+    }
+    off[0] = over[0] / main[0]
+    slopes[0] = slopes[0] / main[0]
+    round[0] /= main[0]
+    loop i in 1..n {
+        let m = 1.0 / (main[i] - over[i - 1] * off[i - 1])
+        off[i] = over[i] * m
+        slopes[i] = (slopes[i] - slopes[i - 1] * over[i - 1]) * m
+        round[i] = (round[i] - round[i - 1] * over[i - 1]) * m
+    }
+    var i = n - 2
+    loop i >= 0 {
+        slopes[i] = slopes[i] - slopes[i + 1] * off[i]
+        round[i] -= round[i + 1] * off[i]
+        i -= 1
+    }
+    if corner != 0.0 {
+        let part = (slopes[0] + slopes[n - 1] * (corner / g)) / (1.0 + round[0] + round[n - 1] * corner / g)
+        loop k in 0..n { slopes[k] = slopes[k] - part * round[k] }
+    }
+    let curves = mem.alloc_array[curve.Curve[N]](alloc, count)
+    loop k in 0..count {
+        let h = math.sqrt(math.distance(points[k], points[(k + 1) % n]))
+        curves[k] = curve.hermite(points[k], slopes[k] * h, points[(k + 1) % n], slopes[(k + 1) % n] * h)
+    }
+    return strung(alloc, curves[0..count], closed)
+}
+
+/// The spline through every point of `points`, its tangent at each the one in `tangents`.
+up fn Spline.hermite[N: i64](alloc: mem.Allocator, points: [][N]f64, tangents: [][N]f64) -> Spline[N] {
+    assert(points.len >= 2 && tangents.len == points.len)
+    let count = points.len - 1
+    let curves = mem.alloc_array[curve.Curve[N]](alloc, count)
+    loop i in 0..count { curves[i] = curve.hermite(points[i], tangents[i], points[i + 1], tangents[i + 1]) }
+    return strung(alloc, curves[0..count], false)
+}
+
+/// Give its memory back.
+up fn Spline.free[N: i64](self: *Spline[N]) {
+    mem.free_array[curve.Curve[N]](self.alloc, self.curves.ptr, self.curves.len)
+    mem.free_array[f64](self.alloc, self.ends.ptr, self.ends.len)
+}
+
+// The curve a place is on, and where on it.
+fn Spline.on[N: i64](self: *Spline[N], place: f64) -> (i64, f64) {
+    let count = self.curves.len as f64
+    let at = if self.closed { place - count * math.floor(place / count) } else { math.clamp(place, 0.0, count) }
+    // The last place is the end of the last curve, and what is not a number is the start.
+    let i = math.clamp(math.floor(at) as i64, 0, self.curves.len - 1)
+    return (i, at - i as f64)
+}
+
+/// The point at `place`: 2.5 is halfway from the third point to the fourth.
+up fn Spline.at[N: i64](self: *Spline[N], place: f64) -> [N]f64 {
+    let (i, t) = self.on(place)
+    return self.curves[i].at(t)
+}
+
+/// The tangent at `place`.
+up fn Spline.tangent[N: i64](self: *Spline[N], place: f64) -> [N]f64 {
+    let (i, t) = self.on(place)
+    return self.curves[i].tangent(t)
+}
+
+/// How long it is, all the way round when closed.
+up fn Spline.length[N: i64](self: *Spline[N]) -> f64 {
+    return self.ends[self.ends.len - 1]
+}
+
+/// The place `distance` along it from its start, going round when it is closed.
+up fn Spline.place[N: i64](self: *Spline[N], distance: f64) -> f64 {
+    let whole = self.length()
+    let far = if self.closed && whole > 0.0 { distance - whole * math.floor(distance / whole) } else { math.clamp(distance, 0.0, whole) }
+    // The first curve that ends there or beyond.
+    var (lo, hi) = (0 as i64, self.curves.len - 1)
+    loop lo < hi {
+        let middle = (lo + hi) / 2
+        if self.ends[middle] < far { lo = middle + 1 } else { hi = middle }
+    }
+    let before = if lo == 0 { 0.0 } else { self.ends[lo - 1] }
+    return lo as f64 + self.curves[lo].place_of(far - before, self.ends[lo] - before)
+}
+
+/// The place whose point is nearest to `p`.
+up fn Spline.nearest[N: i64](self: *Spline[N], p: [N]f64) -> f64 {
+    var (best, least) = (0.0, math.INF)
+    loop i in 0..self.curves.len {
+        let c = &self.curves[i]
+        // No point of it is nearer than its box, which its four points are in.
+        let (lo, hi) = (math.min(math.min(c.from, c.leave), math.min(c.arrive, c.to)), math.max(math.max(c.from, c.leave), math.max(c.arrive, c.to)))
+        if math.distance(math.min(math.max(p, lo), hi), p) >= least { continue }
+        let t = c.nearest(p)
+        let far = math.distance(c.at(t), p)
+        if far < least {
+            best = i as f64 + t
+            least = far
+        }
+    }
+    return best
+}
+
+/// Which way is up at the start of each piece and at the end of the last, one more than there are pieces, where
+/// `first` is up at the start: carried along without turning about the curve. Closed, what is left over when it has
+/// gone round is spread evenly over the pieces, so that the last is the first again.
+up fn Spline.ups(self: *Spline[3], first: [3]f64, out: [][3]f64) {
+    let n = self.curves.len
+    assert(out.len > n)
+    let way = math.normalize(self.curves[0].tangent(0.0))
+    out[0] = math.normalize(first - way * math.dot(first, way))
+    loop i in 0..n { out[i + 1] = self.curves[i].frame(out[i], 1.0).1 }
+    if !self.closed { return }
+    let left = math.atan2(math.dot(math.cross(out[n], out[0]), way), math.dot(out[n], out[0]))
+    loop i in 1..n + 1 {
+        let on = math.normalize(self.curves[i - 1].tangent(1.0))
+        let (s, c) = math.sin_cos(left * i as f64 / n as f64)
+        out[i] = out[i] * c + math.cross(on, out[i]) * s
+    }
+}
+/// Which way it goes at `place`, one long, and which way is up there, by what `ups` gave.
+up fn Spline.frame(self: *Spline[3], place: f64, ups: [][3]f64) -> ([3]f64, [3]f64) {
+    let (i, t) = self.on(place)
+    let c = &self.curves[i]
+    let (way, u) = c.frame(ups[i], t)
+    // What `ups` spread over this piece, for as much of it as is behind.
+    let end = c.frame(ups[i], 1.0)
+    let more = math.atan2(math.dot(math.cross(end.1, ups[i + 1]), end.0), math.dot(end.1, ups[i + 1])) * t
+    let (s, k) = math.sin_cos(more)
+    return (way, u * k + math.cross(way, u) * s)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test fn near[N: i64](a: [N]f64, b: [N]f64, by: f64) -> bool { return math.distance(a, b) <= by }
+
+test "a spline goes through its points, and smoothly" {
+    let points: [5][3]f64 = [[0.0, 0.0, 0.0], [1.0, 2.0, 0.0], [4.0, 2.0, 1.0], [5.0, -1.0, 1.0], [7.0, 0.0, 0.0]]
+    var open = Spline.through(&testing.alloc, points[0..5], false)
+    defer open.free()
+    loop i in 0..5 { assert(open.at(i as f64) == points[i]) }
+    loop i in 1..4 {
+        assert(near(math.normalize(open.tangent(i as f64 - 1e-9)), math.normalize(open.tangent(i as f64)), 1e-6))
+    }
+    assert(open.at(-1.0) == points[0] && open.at(100.0) == points[4])
+    var ring = Spline.through(&testing.alloc, points[0..5], true)
+    defer ring.free()
+    assert(ring.at(5.0) == points[0] && ring.at(-1.0) == points[4] && near(ring.at(7.25), ring.at(2.25), 1e-12))
+    assert(near(math.normalize(ring.tangent(4.999999999)), math.normalize(ring.tangent(0.0)), 1e-6) && ring.length() > open.length())
+}
+
+test "a spline walked at a steady speed" {
+    let points: [4][2]f64 = [[0.0, 0.0], [1.0, 0.0], [1.0, 10.0], [30.0, 10.0]]
+    var road = Spline.through(&testing.alloc, points[0..4], false)
+    defer road.free()
+    let (whole, steps) = (road.length(), 200)
+    var last = road.at(road.place(0.0))
+    loop i in 1..steps + 1 {
+        let at = road.at(road.place(whole * i as f64 / steps as f64))
+        let went = math.distance(at, last)
+        // A straight line is the shorter, where the road bends.
+        assert(went <= whole / steps as f64 + 1e-9 && went > whole / steps as f64 * 0.6)
+        last = at
+    }
+    assert(near(last, points[3], 1e-9) && road.place(whole * 3.0) == 3.0)
+    var ease = Spline.hermite(&testing.alloc, points[0..3], points[0..3])
+    defer ease.free()
+    assert(ease.at(1.0) == points[1] && near(ease.tangent(1.0), points[1], 1e-14))
+}
+
+test "points evenly apart are passed along the line between their neighbours" {
+    let even: [4][2]f64 = [[0.0, 0.0], [3.0, 4.0], [8.0, 4.0], [11.0, 0.0]]
+    var s = Spline.through(&testing.alloc, even[..], false)
+    defer s.free()
+    loop i in 1..3 { assert(near(s.tangent(i as f64), (even[i + 1] - even[i - 1]) / 2.0, 1e-13)) }
+    var line = Spline.tight(&testing.alloc, even[..], false, 1.0)
+    defer line.free()
+    assert(near(line.at(1.5), [5.5, 4.0], 1e-14) && math.abs(line.length() - 15.0) < 1e-12)
+    // Twice the same point does no harm.
+    let twice: [4][2]f64 = [[0.0, 0.0], [1.0, 1.0], [1.0, 1.0], [2.0, 0.0]]
+    var d = Spline.through(&testing.alloc, twice[..], false)
+    defer d.free()
+    assert(near(d.at(1.5), [1.0, 1.0], 0.0) && math.is_finite(d.length()))
+}
+
+test "a natural spline's bend never jumps" {
+    var r = rand.Rng.new(201)
+    loop n in 2..12 {
+        var points: [12][3]f64 = [[0.0; 3]; 12]
+        loop i in 0..n { points[i] = [r.next_f64() * 5.0, r.next_f64() * 5.0, i as f64] }
+        loop closed in [false, true][..] {
+            if closed && n < 3 { continue }
+            var s = Spline.natural(&testing.alloc, points[0..n], closed)
+            defer s.free()
+            loop i in 0..s.curves.len {
+                assert(near(s.curves[i].from, points[i], 0.0) && near(s.curves[i].to, points[(i + 1) % n], 0.0))
+                if i + 1 == s.curves.len && !closed { break }
+                let (a, b) = (&s.curves[i], &s.curves[(i + 1) % n])
+                assert(near(math.normalize(a.tangent(1.0)), math.normalize(b.tangent(0.0)), 1e-12) && math.abs(a.bend(1.0) - b.bend(0.0)) < 1e-10 * (1.0 + a.bend(1.0)))
+            }
+            if !closed { assert(near(s.curves[0].second(0.0), [0.0; 3], 1e-12) && near(s.curves[n - 2].second(1.0), [0.0; 3], 1e-12)) }
+        }
+    }
+}
+
+test "the nearest place, and up all along" {
+    var r = rand.Rng.new(202)
+    var points: [9][3]f64 = [[0.0; 3]; 9]
+    loop i in 0..9 {
+        let (s, c) = math.sin_cos(i as f64 * 0.7)
+        points[i] = [c * 5.0, s * 5.0, r.next_f64() * 3.0]
+    }
+    loop closed in [false, true][..] {
+        var s = Spline.through(&testing.alloc, points[..], closed)
+        defer s.free()
+        loop _ in 0..60 {
+            let p = [r.next_f64() * 10.0 - 5.0, r.next_f64() * 10.0 - 5.0, r.next_f64() * 3.0]
+            let best = math.distance(s.at(s.nearest(p)), p)
+            loop i in 0..300 { assert(math.distance(s.at(i as f64 * 0.03), p) >= best - 1e-12) }
+        }
+        var ups: [10][3]f64 = [[0.0; 3]; 10]
+        s.ups([0.0, 0.0, 1.0], ups[..])
+        if closed { assert(near(ups[9], ups[0], 1e-12)) }
+        var last = s.frame(0.0, ups[..])
+        let pieces = s.curves.len
+        loop i in 1..pieces * 100 + 1 {
+            let f = s.frame(i as f64 * 0.01, ups[..])
+            assert(math.abs(math.dot(f.0, f.1)) < 1e-12 && near(f.1, last.1, 0.06))
+            last = f
+        }
+    }
+}

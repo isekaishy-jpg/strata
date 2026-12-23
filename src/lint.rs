@@ -1,12 +1,15 @@
 //! `strata lint`'s hints: an `snode` wrapper declaration order does not need, a cast to the type a
-//! value already has, and a `catch` that only returns the error, which is `try`.
+//! value already has, a `catch` that only returns the error, which is `try`, and what a `match` says
+//! more plainly than what was written, or less (`patterns`). A hint has a fix, or there is none.
+mod patterns;
+
 use std::cell::{Cell, RefCell};
 use crate::quick::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use crate::ast::{ItemKind, TypeDefBody};
-use crate::diag::{Diagnostic, Span};
+use crate::diag::{Diagnostic, Errors, Span};
 use crate::lexer::{Lexer, Token, TokenKind};
 use crate::module::{ModuleId, ModuleLoader};
 use crate::sema::Sema;
@@ -17,11 +20,20 @@ pub const CAST_CODE: &str = "redundant_cast";
 pub const CAST_MESSAGE: &str = "The value already has the type it is cast to.";
 pub const TRY_CODE: &str = "catch_is_try";
 pub const TRY_MESSAGE: &str = "A catch that only returns the error is `try`.";
+pub const EQ_CODE: &str = "match_is_eq";
+pub const EQ_MESSAGE: &str = "A match on one value that carries nothing is a test with `==`.";
+pub const CHAIN_CODE: &str = "chain_is_match";
+pub const CHAIN_MESSAGE: &str = "Three or more tests of one thing with `==` are a `match`.";
+pub const ARMS_CODE: &str = "same_arms";
+pub const ARMS_MESSAGE: &str = "Arms that do the same are one arm, joined with `|`.";
+pub const TEST_CODE: &str = "test_in_pattern";
+pub const TEST_MESSAGE: &str = "A test of a name just bound can stand in the pattern.";
 
 #[derive(Clone)]
 pub struct Hint {
     pub code: &'static str,
-    /// What the hint is about: the group's name, the type cast to, or `catch`.
+    /// What the hint is about: the group's name, the type cast to, `catch`, or the value, the pattern
+    /// or the name a `match` or a test is about.
     pub name: String,
     pub message: &'static str,
     /// The quick fix's title in an editor.
@@ -38,16 +50,87 @@ pub(crate) enum Found {
     Cast { span: Span, operand_end: usize, ty: String },
     /// `operand catch |e| { return err(e) }`, in a function whose error type is `e`'s.
     Catch { span: Span, operand: Span },
+    /// `match on { value => ...  _ => ... }`, the two arms `one` and `rest`; `loose` where `on` is to
+    /// stand in parentheses before `==`.
+    IsEq { span: Span, on: Span, loose: bool, value: Word, one: Span, rest: Span },
+    /// `if on == A { } else if on == B || on == C { } else { }`: what each condition compares with, and
+    /// whether the last block is one statement or value, if there is a last.
+    Chain { span: Span, on: Span, links: Vec<Link>, last: Option<bool> },
+    /// The arms of a `match`.
+    Arms(Vec<ArmFacts>),
+    /// An arm whose `test`, `parts` joined by `&&`, has some that say what a name it binds is equal to:
+    /// its guard, or the condition of the `if` that is all it does, whose block is `inner`.
+    Tested { arm: Span, test: Span, parts: usize, tests: Vec<Tested>, inner: Option<Span> },
+}
+
+/// A value as a fix writes it.
+pub(crate) enum Word {
+    /// As it is written here.
+    As(Span),
+    Text(String),
+}
+
+pub(crate) struct Link {
+    pub words: Vec<Word>,
+    /// Its block is one statement, or one value.
+    pub one: bool,
+}
+
+/// What a test of a bound name says.
+pub(crate) struct Tested {
+    /// Which of the parts of the whole test it is.
+    pub part: usize,
+    pub name: String,
+    /// Where the pattern binds the name, and whether that is a record's field by its name alone.
+    pub at: Span,
+    pub short: bool,
+    pub value: Word,
+}
+
+pub(crate) struct ArmFacts {
+    pub span: Span,
+    pub guarded: bool,
+    /// It takes whatever comes.
+    pub any: bool,
+    pub heads: Vec<Head>,
+    /// The names it binds, each with its type.
+    pub binds: Vec<(String, String)>,
+}
+
+/// What a pattern asks of the whole value.
+pub(crate) enum Head {
+    Null,
+    Tag(i64),
+    /// A number from the first to the last.
+    Values(i128, i128),
+    /// Something not told apart here.
+    Any,
+}
+
+impl Head {
+    /// Whether no value is both.
+    pub fn apart(&self, other: &Head) -> bool {
+        match (self, other) {
+            (Head::Tag(a), Head::Tag(b)) => a != b,
+            (Head::Values(a, b), Head::Values(x, y)) => b < x || y < a,
+            (Head::Null, Head::Tag(_) | Head::Values(..)) | (Head::Tag(_) | Head::Values(..), Head::Null) => true,
+            _ => false,
+        }
+    }
 }
 
 pub(crate) struct GroupUses {
-    module: ModuleId,
+    /// The file being linted, and its tests, which are a module of their own.
+    file: ModuleId,
+    tests: ModuleId,
     // Each member is visible early only from its own group's start to its declaration.
     early: HashMap<String, Vec<(Range<usize>, usize)>>,
     needed: Vec<Cell<bool>>,
     found: RefCell<Vec<Found>>,
     /// Each expression of the module as it was checked: where it is and its type.
     typed: RefCell<Vec<(Span, crate::types::Ty)>>,
+    /// Where the module's text has the word `match` or `if`: the checker makes some of its own.
+    written: HashSet<usize>,
 }
 
 /// What a check without an error learned of a document, kept by the language server to
@@ -142,8 +225,13 @@ impl Facts {
 }
 
 impl GroupUses {
+    /// Whether `module` is of the file being linted.
+    fn is_of(&self, module: ModuleId) -> bool {
+        module == self.file || module == self.tests
+    }
+
     pub(crate) fn reference(&self, module: ModuleId, span: Span, name: &str) {
-        if module == self.module
+        if self.is_of(module)
             && let Some(entries) = self.early.get(name) {
                 for (early, group) in entries {
                     if early.contains(&span.start()) {
@@ -153,27 +241,37 @@ impl GroupUses {
             }
     }
 
-    /// Note the type of an expression of `module`, kept only for the module being linted.
+    /// Note the type of an expression of `module`, kept only for the file being linted.
     pub(crate) fn typed(&self, module: ModuleId, span: Span, ty: &crate::types::Ty) {
-        if module == self.module {
+        if self.is_of(module) {
             self.typed.borrow_mut().push((span, ty.clone()));
         }
     }
 
-    /// Note a hint found in `module`, kept only for the module being linted.
+    /// Whether the `match` or `if` at `span` of `module` is one written in the file being linted.
+    pub(crate) fn reads(&self, module: ModuleId, span: Span) -> bool {
+        self.is_of(module) && self.written.contains(&span.start())
+    }
+
+    /// The type of the expression at `span`, checked not long ago.
+    pub(crate) fn type_at(&self, span: Span) -> Option<crate::types::Ty> {
+        self.typed.borrow().iter().rev().find(|t| t.0 == span).map(|t| t.1.clone())
+    }
+
+    /// Note a hint found in `module`, kept only for the file being linted.
     pub(crate) fn note(&self, module: ModuleId, found: Found) {
-        if module == self.module {
+        if self.is_of(module) {
             self.found.borrow_mut().push(found);
         }
     }
 }
 
-pub fn lint_source(path: &Path, src: &str) -> Result<Vec<Hint>, Diagnostic> {
+pub fn lint_source(path: &Path, src: &str) -> Result<Vec<Hint>, Errors> {
     // Parsing recurses once per level of nesting; it gets the stack a build gets.
     crate::stack::with_room(|| lint_source_here(path, src))
 }
 
-fn lint_source_here(path: &Path, src: &str) -> Result<Vec<Hint>, Diagnostic> {
+fn lint_source_here(path: &Path, src: &str) -> Result<Vec<Hint>, Errors> {
     lint_buffer(path, src, HashMap::default())
 }
 
@@ -181,7 +279,7 @@ pub(crate) fn lint_buffer(
     path: &Path,
     src: &str,
     buffers: HashMap<PathBuf, &str>,
-) -> Result<Vec<Hint>, Diagnostic> {
+) -> Result<Vec<Hint>, Errors> {
     check_buffer(path, src, buffers).map(|checked| checked.hints)
 }
 
@@ -193,19 +291,19 @@ pub(crate) struct Checked {
 }
 
 /// Check the file at `path`, whose text is `src`, with its imports and `buffers` (an editor's
-/// unsaved files, read in place of the files at their paths): the first error, or its hints and
+/// unsaved files, read in place of the files at their paths): the errors, or its hints and
 /// warnings. Its tests are checked too.
 pub(crate) fn check_buffer(
     path: &Path,
     src: &str,
     buffers: HashMap<PathBuf, &str>,
-) -> Result<Checked, Diagnostic> {
+) -> Result<Checked, Errors> {
     let file = path.display().to_string();
     // The tokens are for the hints below; the loader parses the text, once.
     let tokens = Lexer::new(src, 0, &file).tokenize()?;
     let path = crate::locate::identity(path).unwrap_or_else(|_| path.to_owned());
     let libraries = crate::project::libraries_for(&path).map_err(|message| Diagnostic::new(crate::diag::Span::default(), file.clone(), message))?;
-    let loader = ModuleLoader::with_libraries(&path, libraries);
+    let loader = ModuleLoader::with_libraries(&path, libraries).with_tests();
     let loader = match crate::project::import_root_for(&path) {
         Some(root) => loader.with_root(root),
         None => loader,
@@ -215,13 +313,17 @@ pub(crate) fn check_buffer(
     let mut buffers = buffers;
     buffers.insert(path.clone(), src);
     let program = loader.with_buffers(buffers).load_entry(&path, None)?;
-    let ast = &program.modules[program.entry_id].ast;
+    let tests = program.entry_id;
+    let file = program.modules[tests].tests_of.expect("the tests are of the file");
+    let ast = &program.modules[file].ast;
     let mut uses = GroupUses {
-        module: program.entry_id,
+        file,
+        tests,
         early: HashMap::default(),
         needed: vec![Cell::new(false); ast.snodes.len()],
         found: RefCell::new(Vec::new()),
         typed: RefCell::new(Vec::new()),
+        written: tokens.iter().filter(|t| matches!(t.kind, TokenKind::Match | TokenKind::If)).map(|t| t.span.start()).collect(),
     };
     let files: Vec<PathBuf> = program.modules.iter().map(|m| m.path.clone()).collect();
     let inputs = program.inputs.clone();
@@ -328,6 +430,10 @@ pub(crate) fn check_buffer(
                         edits,
                     });
                 }
+            }
+            found => {
+                let source = patterns::Source { src, tokens: &tokens };
+                hints.extend(patterns::hints(&source, &found).into_iter().filter(|h| seen.insert((h.code, h.span.start()))));
             }
         }
     }

@@ -1,0 +1,333 @@
+//! The questions of `stats/compare`, asked of the order of the numbers alone: of any shape, and not put out by a few wild ones.
+//!
+//!     let a = rank.two(&mem.heap, before, after)      // null if either is empty
+//!     a.chance                                        // chance alone shows such an order 3 times in 1,000
+//!     a.share                                         // 0.71: so often one of `after` is greater than one of `before`
+//!     rank.kendall(&mem.heap, xs, ys)                 // do both rise together, however crooked the way?
+//!
+//! Where the numbers are nearly normal, `stats/compare` sees a little more with as many (about 5 in 100); where they are not, these see far more.
+//! For few numbers without equal ones among them the chances are counted out exactly, else by the bell or its kin, which from some 10 on is near enough.
+
+use std.math
+use std.mem
+use std.sort
+use kit.math.special
+use kit.math.stats
+use distribution
+
+/// `chance`: how often chance alone would show an order at least so uneven, to either side. `share`: how often one of the second is greater than one of the first, equal ones
+/// counting half; 0.5 is no difference. `statistic` is each test's own.
+up type Answer = { share: f64, chance: f64, statistic: f64 }
+
+fn less(a: f64, b: f64) -> i64 { return if a < b { -1 } else if a > b { 1 } else { 0 } }
+
+// Of the ways to deal n and m, the share with a count of `u` or less; `u` from 0 to half of n * m.
+fn dealt(alloc: mem.Allocator, n: i64, m: i64, u: i64) -> f64 {
+    // How many ways give each count: the product of (1 - x^(m + i)) / (1 - x^i), kept as shares.
+    let ways = mem.alloc_array[f64](alloc, u + 1)
+    defer mem.free_array[f64](alloc, ways, u + 1)
+    loop i in 0..u + 1 { ways[i] = 0.0 }
+    ways[0] = 1.0
+    loop i in 1..n + 1 {
+        var k = u
+        loop k >= m + i {
+            ways[k] -= ways[k - m - i]
+            k -= 1
+        }
+        loop j in i..u + 1 { ways[j] += ways[j - i] }
+        let by = i as f64 / (m + i) as f64
+        loop j in 0..u + 1 { ways[j] *= by }
+    }
+    var sum = 0.0
+    loop i in 0..u + 1 { sum += ways[i] }
+    return sum
+}
+/// Whether of two groups one is mostly the greater (Mann and Whitney's, Wilcoxon's *rank sum*). `statistic` is how many pairs have the second's greater.
+up fn two(alloc: mem.Allocator, xs: []f64, ys: []f64) -> ?Answer {
+    let (n, m) = (xs.len, ys.len)
+    if n == 0 || m == 0 { return null }
+    let count = n + m
+    let room = mem.alloc_array[f64](alloc, 2 * count)
+    defer mem.free_array[f64](alloc, room, 2 * count)
+    loop i, x in xs { room[i] = x }
+    loop i, y in ys { room[n + i] = y }
+    let places = ^room[count]
+    let ties = stats.ranks(alloc, room[0..count], places[0..count])
+    var sum = 0.0
+    loop i in n..count { sum += places[i] }
+    let (a, b, all) = (n as f64, m as f64, count as f64)
+    let u = sum - b * (b + 1.0) / 2.0
+    let least = math.min(u, a * b - u)
+    let share = u / (a * b)
+    if ties == 0.0 && math.min(n, m) <= 50 && n * m <= 2500 { return Answer { share, chance: math.min(2.0 * dealt(alloc, math.min(n, m), math.max(n, m), least as i64), 1.0), statistic: u } }
+    let wide = math.sqrt(a * b / 12.0 * (all + 1.0 - ties / (all * (all - 1.0))))
+    let z = if wide > 0.0 { math.min(least + 0.5 - 0.5 * a * b, 0.0) / wide } else { 0.0 }
+    return Answer { share, chance: 2.0 * special.normal_cdf(z), statistic: u }
+}
+/// Whether of pairs, one thing measured twice, the second is mostly the greater (Wilcoxon's *signed rank*). Pairs that are equal are left out. `statistic` is the sum of the
+/// ranks where it is greater, and `share` that over the sum of all. Null if no pair differs.
+up fn pairs(alloc: mem.Allocator, xs: []f64, ys: []f64) -> ?Answer {
+    assert(xs.len == ys.len)
+    let most = xs.len
+    let room = mem.alloc_array[f64](alloc, 3 * most + 1)
+    defer mem.free_array[f64](alloc, room, 3 * most + 1)
+    let (far, places) = (^room[most], ^room[2 * most])
+    var n = 0
+    loop i, x in xs {
+        let d = ys[i] - x
+        if d == 0.0 { continue }
+        room[n] = d
+        far[n] = math.abs(d)
+        n += 1
+    }
+    if n == 0 { return null }
+    let ties = stats.ranks(alloc, far[0..n], places[0..n])
+    var up_ = 0.0
+    loop i in 0..n { if room[i] > 0.0 { up_ += places[i] } }
+    let c = n as f64
+    let all = c * (c + 1.0) / 2.0
+    let least = math.min(up_, all - up_)
+    if ties == 0.0 && n == most && n <= 50 {
+        // How often each sum comes when every sign is as likely as the other.
+        let end = least as i64
+        let ways = mem.alloc_array[f64](alloc, end + 1)
+        defer mem.free_array[f64](alloc, ways, end + 1)
+        loop i in 0..end + 1 { ways[i] = 0.0 }
+        ways[0] = 1.0
+        loop i in 1..n + 1 {
+            var k = end
+            loop k >= 0 {
+                ways[k] = 0.5 * (ways[k] + (if k >= i { ways[k - i] } else { 0.0 }))
+                k -= 1
+            }
+        }
+        var sum = 0.0
+        loop i in 0..end + 1 { sum += ways[i] }
+        return Answer { share: up_ / all, chance: math.min(2.0 * sum, 1.0), statistic: up_ }
+    }
+    let wide = math.sqrt(c * (c + 1.0) * (2.0 * c + 1.0) / 24.0 - ties / 48.0)
+    return Answer { share: up_ / all, chance: 2.0 * special.normal_cdf((least - 0.5 * all) / wide), statistic: up_ }
+}
+
+/// Whether any of several groups is mostly greater or less than the others (Kruskal and Wallis'). `share` is how much of all the unevenness of the ranks lies between the groups, from 0 to 1. Null for
+/// fewer than 2 groups, an empty one, or if all numbers are equal. Which of them: `two` on each pair, and `compare.holm`.
+up fn groups(alloc: mem.Allocator, all: [][]f64) -> ?Answer {
+    var count = 0
+    loop xs in all {
+        if xs.len == 0 { return null }
+        count += xs.len
+    }
+    if all.len < 2 { return null }
+    let room = mem.alloc_array[f64](alloc, 2 * count)
+    defer mem.free_array[f64](alloc, room, 2 * count)
+    var at = 0
+    loop xs in all { loop x in xs {
+        room[at] = x
+        at += 1
+    } }
+    let places = ^room[count]
+    let ties = stats.ranks(alloc, room[0..count], places[0..count])
+    let n = count as f64
+    var sum = 0.0
+    at = 0
+    loop xs in all {
+        var mine = 0.0
+        loop i in 0..xs.len { mine += places[at + i] - 0.5 * (n + 1.0) }
+        sum += mine * mine / xs.len as f64
+        at += xs.len
+    }
+    let even = 1.0 - ties / (n * n * n - n)
+    if !(even > 0.0) { return null }
+    let h = 12.0 * sum / (n * (n + 1.0)) / even
+    return Answer { share: h / (n - 1.0), chance: distribution.chi_squared((all.len - 1) as f64).above(h), statistic: h }
+}
+/// Whether several ways differ that were each tried on the same things (Friedman's): `all[way][thing]`. `share` is how far the things agree, from 0 to 1 (Kendall's W). Null for fewer
+/// than 2 ways or things, or if no thing tells them apart.
+up fn same_things(alloc: mem.Allocator, all: [][]f64) -> ?Answer {
+    let k = all.len
+    if k < 2 || all[0].len < 2 { return null }
+    let n = all[0].len
+    let room = mem.alloc_array[f64](alloc, 3 * k)
+    defer mem.free_array[f64](alloc, room, 3 * k)
+    let (places, sums) = (^room[k], ^room[2 * k])
+    loop i in 0..k {
+        assert(all[i].len == n)
+        sums[i] = 0.0
+    }
+    var ties = 0.0
+    loop thing in 0..n {
+        loop i in 0..k { room[i] = all[i][thing] }
+        ties += stats.ranks(alloc, room[0..k], places[0..k])
+        loop i in 0..k { sums[i] += places[i] }
+    }
+    let (a, b) = (n as f64, k as f64)
+    var squares = 0.0
+    loop i in 0..k {
+        let d = sums[i] - 0.5 * a * (b + 1.0)
+        squares += d * d
+    }
+    let even = 1.0 - ties / (a * b * (b * b - 1.0))
+    if !(even > 0.0) { return null }
+    let q = 12.0 * squares / (a * b * (b + 1.0)) / even
+    return Answer { share: q / (a * (b - 1.0)), chance: distribution.chi_squared(b - 1.0).above(q), statistic: q }
+}
+
+/// How two lists go together, from -1 to 1, and how often chance alone would show as much.
+up type Together = { value: f64, chance: f64 }
+
+/// How far two lists rise together, however crooked the way: the correlation of their ranks (Spearman's). Null for fewer than 3, or if all of one are equal.
+up fn spearman(alloc: mem.Allocator, xs: []f64, ys: []f64) -> ?Together {
+    assert(xs.len == ys.len)
+    let n = xs.len
+    if n < 3 { return null }
+    let room = mem.alloc_array[f64](alloc, 2 * n)
+    defer mem.free_array[f64](alloc, room, 2 * n)
+    let too = ^room[n]
+    _ = stats.ranks(alloc, xs, room[0..n])
+    _ = stats.ranks(alloc, ys, too[0..n])
+    let r = stats.correlation(room[0..n], too[0..n])
+    if r == null { return null }
+    let free = (n - 2) as f64
+    let left = (1.0 - r) * (1.0 + r)
+    let chance = if left <= 0.0 { 0.0 } else { 2.0 * distribution.Student { free }.above(math.abs(r) * math.sqrt(free / left)) }
+    return Together { value: r, chance }
+}
+
+// Sorts by halves, and counts the pairs that stood the wrong way round.
+fn turned(xs: ^f64, spare: ^f64, n: i64) -> i64 {
+    if n < 2 { return 0 }
+    let half = n / 2
+    let right = ^xs[half]
+    var count = turned(xs, spare, half) + turned(right, spare, n - half)
+    var (i, j) = (0, 0)
+    loop k in 0..n {
+        if j == n - half || i < half && xs[i] <= right[j] {
+            spare[k] = xs[i]
+            i += 1
+        } else {
+            spare[k] = right[j]
+            j += 1
+            count += half - i
+        }
+    }
+    loop k in 0..n { xs[k] = spare[k] }
+    return count
+}
+// Of equal ones in a row: the pairs, and two sums more for how far chance strays.
+type Same = { pairs: f64 = 0.0, two: f64 = 0.0, three: f64 = 0.0 }
+fn Same.add(s: *Same, t: f64) {
+    s.pairs += 0.5 * t * (t - 1.0)
+    s.two += t * (t - 1.0) * (2.0 * t + 5.0)
+    s.three += t * (t - 1.0) * (t - 2.0)
+}
+/// Of all pairs, how many more rise together than against each other (Kendall's *tau-b*): 0.5 means three with for each one against. It says more plainly than `spearman` what it is,
+/// and its chance is sounder for few. In n log n. Null for fewer than 2, or if all of one are equal.
+up fn kendall(alloc: mem.Allocator, xs: []f64, ys: []f64) -> ?Together {
+    assert(xs.len == ys.len)
+    let n = xs.len
+    if n < 2 { return null }
+    let both = mem.alloc_array[(f64, f64)](alloc, n)
+    defer mem.free_array[(f64, f64)](alloc, both, n)
+    let room = mem.alloc_array[f64](alloc, 2 * n)
+    defer mem.free_array[f64](alloc, room, 2 * n)
+    loop i, x in xs { both[i] = (x, ys[i]) }
+    sort.quicksort(both[0..n], fn(a: (f64, f64), b: (f64, f64)) -> i64 {
+        let first = less(a.0, b.0)
+        return if first != 0 { first } else { less(a.1, b.1) }
+    })
+    var (a, b, c) = (Same {}, Same {}, Same {})
+    var (row, twin) = (1, 1)
+    loop i in 1..n + 1 {
+        let same = i < n && both[i].0 == both[i - 1].0
+        if same && both[i].1 == both[i - 1].1 { twin += 1 } else {
+            c.add(twin as f64)
+            twin = 1
+        }
+        if same { row += 1 } else {
+            a.add(row as f64)
+            row = 1
+        }
+    }
+    loop i in 0..n { room[i] = both[i].1 }
+    let against = turned(room, ^room[n], n)
+    row = 1
+    loop i in 1..n + 1 {
+        if i < n && room[i] == room[i - 1] { row += 1 } else {
+            b.add(row as f64)
+            row = 1
+        }
+    }
+    let m = n as f64
+    let all = 0.5 * m * (m - 1.0)
+    if a.pairs == all || b.pairs == all { return null }
+    let more = all - a.pairs - b.pairs + c.pairs - 2.0 * against as f64
+    let value = math.clamp(more / math.sqrt(all - a.pairs) / math.sqrt(all - b.pairs), -1.0, 1.0)
+    if a.pairs == 0.0 && b.pairs == 0.0 && n <= 50 {
+        // Every order is as likely as another: how many have at most so many turned, one number put in after the other.
+        let least = math.min(against, all as i64 - against)
+        let ways = mem.alloc_array[f64](alloc, 2 * (least + 1))
+        defer mem.free_array[f64](alloc, ways, 2 * (least + 1))
+        let next = ^ways[least + 1]
+        loop i in 0..least + 1 { ways[i] = 0.0 }
+        ways[0] = 1.0
+        loop k in 2..n + 1 {
+            var sum = 0.0
+            loop i in 0..least + 1 {
+                sum += ways[i] - (if i >= k { ways[i - k] } else { 0.0 })
+                next[i] = math.max(sum, 0.0) / k as f64
+            }
+            loop i in 0..least + 1 { ways[i] = next[i] }
+        }
+        var sum = 0.0
+        loop i in 0..least + 1 { sum += ways[i] }
+        return Together { value, chance: math.min(2.0 * sum, 1.0) }
+    }
+    let wide = (m * (m - 1.0) * (2.0 * m + 5.0) - a.two - b.two) / 18.0 + 2.0 * a.pairs * b.pairs / (m * (m - 1.0)) + (if n > 2 { a.three * b.three / (9.0 * m * (m - 1.0) * (m - 2.0)) } else { 0.0 })
+    return Together { value, chance: 2.0 * special.normal_cdf(-math.abs(more) / math.sqrt(wide)) }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.testing
+
+test fn near(got: f64, want: f64) -> bool { return math.abs(got - want) <= 1e-10 * math.abs(want) }
+test fn same(a: ?Answer, statistic: f64, chance: f64) { assert(a != null && near(a.statistic, statistic) && near(a.chance, chance) && a.share >= 0.0 && a.share <= 1.0) }
+test fn go(a: ?Together, value: f64, chance: f64) { assert(a != null && near(a.value, value) && near(a.chance, chance)) }
+test "few, none equal" {
+    let xs = [-0.652, -0.175, 1.664, 0.659, -1.641, -0.005, -0.623, 0.149, -1.608, 0.242, 0.235]
+    let ys = [2.476, 1.217, 1.411, -0.593, 3.153, -1.016, 2.002, 0.57, 0.019, 0.244, 0.228]
+    let zs = [-0.228, -0.189, 2.054, -0.636, -1.151, -0.539, 0.029, -1.167, -1.332, 0.296, -0.726]
+    // By SciPy.
+    same(two(&testing.alloc, xs[..], ys[..]), 90.0, 0.05566801619433198)
+    same(pairs(&testing.alloc, xs[..], ys[..]), 50.0, 0.1474609375)
+    let all = [xs[..], ys[..], zs[..]]
+    same(groups(&testing.alloc, all[..]), 6.570734078755464, 0.0374268454460028)
+    same(same_things(&testing.alloc, all[..]), 2.181818181818187, 0.3359109812391617)
+    go(spearman(&testing.alloc, xs[..], zs[..]), 0.44545454545454555, 0.16973260492681186)
+    go(kendall(&testing.alloc, xs[..], zs[..]), 0.3090909090909091, 0.21834651074234407)
+}
+test "many equal" {
+    let xs = [4.0, 4.0, 0.0, 2.0, 7.0, 7.0, 0.0, 3.0, 3.0, 5.0, 0.0, 3.0, 2.0, 1.0]
+    let ys = [8.0, 7.0, 2.0, 7.0, 5.0, 2.0, 6.0, 5.0, 5.0, 4.0, 9.0, 2.0, 9.0, 2.0]
+    let zs = [6.0, 6.0, 0.0, 4.0, 5.0, 6.0, 0.0, 4.0, 1.0, 3.0, 0.0, 5.0, 1.0, 1.0]
+    // By SciPy.
+    same(two(&testing.alloc, xs[..], ys[..]), 144.5, 0.03288055080304532)
+    same(pairs(&testing.alloc, xs[..], ys[..]), 85.0, 0.040578079443587975)
+    let all = [xs[..], ys[..], zs[..]]
+    same(groups(&testing.alloc, all[..]), 6.253071281900841, 0.04386951404827866)
+    same(same_things(&testing.alloc, all[..]), 6.705882352941181, 0.03498131642435005)
+    go(spearman(&testing.alloc, xs[..], zs[..]), 0.8361629962581539, 0.00019426640092998435)
+    go(kendall(&testing.alloc, xs[..], zs[..]), 0.7284505775290723, 0.0008280010139472982)
+}
+test "nothing to tell" {
+    let (one, two_) = ([1.0, 1.0, 1.0], [3.0, 1.0, 2.0])
+    let all = [one[..], one[..]]
+    assert(two(&testing.alloc, one[0..0], two_[..]) == null && pairs(&testing.alloc, one[..], one[..]) == null && groups(&testing.alloc, all[..]) == null)
+    assert(spearman(&testing.alloc, one[..], two_[..]) == null && kendall(&testing.alloc, one[..], two_[..]) == null && same_things(&testing.alloc, all[..]) == null)
+    let a = two(&testing.alloc, one[..], one[..])
+    assert(a != null && a.share == 0.5 && a.chance == 1.0)
+    let b = kendall(&testing.alloc, two_[..], two_[..])
+    assert(b != null && b.value == 1.0)
+}

@@ -1,0 +1,359 @@
+//! The row that most others are cases of: each term is the last one times `x` and a quotient of numbers that go up by 1. What has no name of its own often
+//! comes out as one of these, and a table of integrals gives it so.
+//!
+//!     hypergeometric.f21(1.0, 1.0, 2.0, 0.5)      // -ln(1 - x) / x at 1/2: value 1.3863, off by less than 1e-15 of it
+//!     hypergeometric.f11(0.5, 1.5, -2.0).value    // erf's shape
+//!     hypergeometric.u(1.0, 1.0, 2.0)             // e^x e1(x)
+//!     hypergeometric.f01(1.0, -0.25 * x * x)      // Bessel's of order 0
+//!
+//! No one way is good for all numbers, and where large terms cancel digits go. So each answer says how far `off` it may be.
+//!
+//! Where one of `a` or `b` is a whole number of 0 or less the row ends, and is a polynomial. `c` (or the lower number of the others) may not be one: NaN.
+
+use std.math
+use kit.math.special
+use kit.math.special.bessel
+use kit.math.solve.integral
+
+/// `off` is how far the value may be from the true one, by the terms that cancelled: a guess on the safe side, not a proof.
+up type Sum = { value: f64, off: f64 }
+
+let NONE: Sum = Sum { value: math.NAN, off: math.INF }
+fn ends(a: f64) -> bool { return a <= 0.0 && math.floor(a) == a }
+
+// A sum in two doubles.
+type Two = { h: f64, l: f64 }
+fn Two.add(s: *Two, x: Two) {
+    let h = s.h + x.h
+    let t = h - s.h
+    let l = (s.h - (h - t)) + (x.h - t) + s.l + x.l
+    s.h = h + l
+    s.l = l - (s.h - h)
+}
+fn Two.mul(s: *Two, x: f64) {
+    let h = s.h * x
+    let l = math.fma(s.h, x, -h) + s.l * x
+    s.h = h + l
+    s.l = l - (s.h - h)
+}
+fn Two.div(s: *Two, x: f64) {
+    let q = s.h / x
+    let l = (math.fma(-q, x, s.h) + s.l) / x
+    s.h = q + l
+    s.l = l - (s.h - q)
+}
+
+// What a + k lost in rounding.
+fn lost(a: f64, k: f64) -> f64 {
+    let h = a + k
+    let t = h - a
+    return (a - (h - t)) + (k - t)
+}
+// Times a + k, and over it.
+fn Two.mul_sum(s: *Two, a: f64, k: f64) {
+    let more = s.h * lost(a, k)
+    s.mul(a + k)
+    s.l += more
+}
+fn Two.div_sum(s: *Two, a: f64, k: f64) {
+    s.div(a + k)
+    s.l -= s.h * (lost(a, k) / (a + k))
+}
+// The row itself, in two doubles, the numbers above and below going up by one: `above` and `below` hold 1 where there is none.
+fn row(a: f64, b: f64, c: f64, x: f64, uppers: i64) -> Sum {
+    var (sum, next) = (Two { h: 1.0, l: 0.0 }, Two { h: 1.0, l: 0.0 })
+    var (most, k) = (1.0, 0.0)
+    loop k < 20000.0 {
+        if uppers > 0 { next.mul_sum(a, k) }
+        if uppers > 1 { next.mul_sum(b, k) }
+        next.div_sum(c, k)
+        next.mul(x)
+        next.div(k + 1.0)
+        if next.h == 0.0 { break }
+        sum.add(next)
+        most = math.max(most, math.abs(next.h))
+        k += 1.0
+        if !math.is_finite(next.h) { return NONE }
+        if math.abs(next.h) < 1e-17 * math.abs(sum.h) && k > math.abs(a) && k > math.abs(b) && k > math.abs(c) { break }
+    }
+    if k >= 20000.0 { return NONE }
+    return Sum { value: sum.h, off: 4e-16 * math.abs(sum.h) + 1e-31 * (k + 1.0) * most }
+}
+
+fn better(a: Sum, b: Sum) -> Sum { return if b.off < a.off || !(a.off < math.INF) { b } else { a } }
+fn scaled(s: Sum, by: f64) -> Sum { return Sum { value: s.value * by, off: math.abs(by) * (s.off + 4e-15 * math.abs(s.value)) } }
+
+// Gamma(a) / Gamma(b) with its sign, from the logarithms where it must be; 0 where b ends.
+fn over(a: f64, b: f64) -> f64 {
+    if ends(b) { return 0.0 }
+    if math.abs(a) < 100.0 && math.abs(b) < 100.0 { return special.gamma(a) / special.gamma(b) }
+    let sign = fn(z: f64) -> f64 { return if z > 0.0 || math.floor(z) as i64 % 2 == 0 { 1.0 } else { -1.0 } }
+    return sign(a) * sign(b) * math.exp(special.lgamma(a) - special.lgamma(b))
+}
+
+// ---------------------------------------------------------------------------
+// 0F1
+// ---------------------------------------------------------------------------
+
+/// The sum of `x^k / (c (c + 1) ... (c + k - 1) k!)`: Bessel's functions without their power in front.
+up fn f01(c: f64, x: f64) -> Sum {
+    if ends(c) || c != c || x != x { return NONE }
+    let plain = if x > -400.0 { row(1.0, 1.0, c, x, 0) } else { NONE }
+    if x > -40.0 || plain.off < 1e-13 * math.abs(plain.value) { return plain }
+    let z = 2.0 * math.sqrt(-x)
+    let of_waves = fn(c: f64, z: f64) -> Sum {
+        let v = c - 1.0
+        let w = bessel.waves(v, z)
+        let l = special.lgamma(c)
+        let by = math.exp(l - v * math.ln(0.5 * z))
+        return Sum { value: by * w.j, off: by * (math.abs(w.j) + (if z > v { math.sqrt(0.7 / z) } else { 0.0 })) * (3e-15 * (1.0 + math.abs(l)) + 1e-16 * z) }
+    }
+    // Below 1 down from the first two that are not.
+    let steps = math.max(math.ceil(1.0 - c), 0.0)
+    if !(steps < 1000.0) { return plain }
+    var (above, here, k) = (if steps > 0.0 { of_waves(c + steps + 1.0, z) } else { NONE }, of_waves(c + steps, z), steps)
+    loop k > 0.0 {
+        k -= 1.0
+        let by = x / ((c + k) * (c + k + 1.0))
+        let next = Sum { value: here.value + by * above.value, off: here.off + math.abs(by) * above.off + 4e-16 * (math.abs(here.value) + math.abs(by * above.value)) }
+        above = here
+        here = next
+    }
+    return better(plain, here)
+}
+
+// ---------------------------------------------------------------------------
+// 1F1 and U
+// ---------------------------------------------------------------------------
+
+// By falling powers of 1 / x, as far as they fall.
+fn far(a: f64, b: f64, x: f64) -> Sum {
+    var (sum, next, k, off) = (1.0, 1.0, 0.0, math.INF)
+    loop k < 200.0 {
+        let by = (a + k) * (b + k) / ((k + 1.0) * x)
+        let then = next * by
+        if math.abs(then) > math.abs(next) && k > math.abs(a) + math.abs(b) { break }
+        sum += then
+        next = then
+        k += 1.0
+        off = math.abs(next)
+        if off < 1e-17 * math.abs(sum) { break }
+    }
+    return Sum { value: sum, off: off + 4e-16 * (1.0 + math.abs(sum)) }
+}
+/// The sum of `a (a + 1) ... x^k / (b (b + 1) ... k!)` (Kummer's *M*): `e^x` where `a` is `b`.
+up fn f11(a: f64, b: f64, x: f64) -> Sum {
+    if ends(b) && !(ends(a) && a > b) || a != a || b != b || x != x { return NONE }
+    if x < 0.0 && !ends(a) {
+        // Turned about, so that its terms do not change sign.
+        let s = f11(b - a, b, -x)
+        let e = math.exp(0.5 * x)
+        let t = scaled(scaled(s, e), e)
+        return if x > -30.0 || t.off < 3e-14 * math.abs(t.value) { t } else { better(t, row(a, 1.0, b, x, 1)) }
+    }
+    let plain = row(a, 1.0, b, x, 1)
+    if plain.off < 1e-14 * math.abs(plain.value) || x < 20.0 { return plain }
+    let g = over(b, a)
+    if g == 0.0 { return plain }
+    // In two steps, as e^x alone runs out first.
+    let e = math.exp(0.5 * x)
+    return better(plain, scaled(scaled(scaled(far(b - a, 1.0 - a, x), g * math.pow(x, a - b)), e), e))
+}
+
+// The numbers under U's integral.
+up type Tail = { a: f64, b: f64, x: f64 }
+up fn Tail.at(t: *Tail, s: f64) -> f64 { return math.exp(-t.x * s + (t.a - 1.0) * math.ln(s) + (t.b - t.a - 1.0) * math.log1p(s)) }
+// For an `a` of 1 and more, by its integral, all of which is above 0.
+fn by_area(a: f64, b: f64, x: f64) -> Sum {
+    var t = Tail { a, b, x }
+    let got = integral.to_ends(&t, 0.0, math.INF, 1e-14)
+    return scaled(Sum { value: got.value, off: got.off }, math.exp(-special.lgamma(a)))
+}
+/// The other solution of what `f11` solves, for `x` above 0 (Tricomi's): the one that far out goes as `x^-a`. NaN for `x` of 0 and less.
+up fn u(a: f64, b: f64, x: f64) -> Sum {
+    if !(x > 0.0) || a != a || b != b { return NONE }
+    let out = scaled(far(a, a - b + 1.0, -x), math.pow(x, -a))
+    if out.off < 1e-14 * math.abs(out.value) { return out }
+    // Where the row ends it is the whole of it.
+    if ends(a) || ends(a - b + 1.0) {
+        let n = if ends(a) { -a } else { b - a - 1.0 }
+        var (sum, next, k) = (Two { h: 1.0, l: 0.0 }, Two { h: 1.0, l: 0.0 }, 0.0)
+        var most = 1.0
+        loop k < n {
+            next.mul(a + k)
+            next.mul(a - b + 1.0 + k)
+            next.div(-(k + 1.0))
+            next.div(x)
+            sum.add(next)
+            most = math.max(most, math.abs(next.h))
+            k += 1.0
+        }
+        return better(out, scaled(Sum { value: sum.h, off: 1e-16 * most }, math.pow(x, -a)))
+    }
+    if a >= 1.0 { return better(out, by_area(a, b, x)) }
+    // From two above down to `a`, which is the way in which nothing cancels.
+    let steps = math.ceil(1.0 - a)
+    var v = a + steps
+    var (above, here) = (by_area(v + 1.0, b, x), by_area(v, b, x))
+    loop _ in 0..steps as i64 {
+        let next = (x - b + 2.0 * v) * here.value - v * (1.0 + v - b) * above.value
+        let off = math.abs(x - b + 2.0 * v) * (here.off + 2e-16 * math.abs(here.value)) + math.abs(v * (1.0 + v - b)) * (above.off + 2e-16 * math.abs(above.value))
+        above = here
+        here = Sum { value: next, off }
+        v -= 1.0
+    }
+    return better(out, here)
+}
+
+// ---------------------------------------------------------------------------
+// 2F1
+// ---------------------------------------------------------------------------
+
+// From the row at `at` along what it solves, by the powers around one place after the other, each time half the way to 1.
+fn onward(a: f64, b: f64, c: f64, x: f64) -> Sum {
+    var at = 0.5
+    let start = row(a, b, c, at, 2)
+    let first = row(a + 1.0, b + 1.0, c + 1.0, at, 2)
+    var (w, s) = (start.value, first.value * (a * b / c))
+    var off = start.off + first.off * math.abs(a * b / c)
+    loop _ in 0..200 {
+        if at == x { break }
+        let to = if 1.0 - x >= 0.45 * (1.0 - at) { x } else { 1.0 - 0.45 * (1.0 - at) }
+        let h = to - at
+        // The powers' numbers, each times h to its power.
+        var (u0, u1) = (w, s * h)
+        var (sum, slope, k, most) = (u0 + u1, u1, 0.0, math.max(math.abs(u0), math.abs(u1)))
+        let p = at * (1.0 - at)
+        loop k < 400.0 {
+            let u2 = ((k + a) * (k + b) * u0 * h * h - (k + 1.0) * ((1.0 - 2.0 * at) * k + c - (a + b + 1.0) * at) * u1 * h) / (p * (k + 1.0) * (k + 2.0))
+            sum += u2
+            slope += (k + 2.0) * u2
+            most = math.max(most, math.abs(u2))
+            u0 = u1
+            u1 = u2
+            k += 1.0
+            if math.abs(u0) + math.abs(u1) < 1e-17 * math.abs(sum) && k > 4.0 { break }
+        }
+        // What was off grows as the value does, or stays.
+        off = off * math.max(1.0, math.abs(sum) / math.max(math.abs(w), 1e-300)) + 6e-16 * most
+        w = sum
+        s = slope / h
+        at = to
+    }
+    return Sum { value: w, off }
+}
+/// The sum of `a (a + 1) ... b (b + 1) ... x^k / (c (c + 1) ... k!)` (Gauss'), and what goes on from it for every `x` up to 1. NaN beyond, where it is no real number; at 1 infinite unless `c` is more than `a + b`.
+up fn f21(a: f64, b: f64, c: f64, x: f64) -> Sum {
+    let polynomial = ends(a) || ends(b)
+    let last = if ends(a) && ends(b) { math.max(a, b) } else if ends(a) { a } else { b }
+    if a != a || b != b || c != c || x != x || ends(c) && !(polynomial && last > c) { return NONE }
+    if x == 0.0 || a == 0.0 || b == 0.0 { return Sum { value: 1.0, off: 0.0 } }
+    if polynomial {
+        let plain = row(a, b, c, x, 2)
+        if plain.off < 1e-13 * math.abs(plain.value) || !(x < 0.0) { return plain }
+    } else if x > 1.0 { return NONE }
+    let less = c - a - b
+    if x == 1.0 {
+        if polynomial { return row(a, b, c, x, 2) }
+        if less <= 0.0 { return Sum { value: math.INF, off: 0.0 } }
+        let v = over(c, c - a) * over(less, c - b)
+        return Sum { value: v, off: 1e-14 * math.abs(v) }
+    }
+    // Below 0 by x / (x - 1), which lies between 0 and 1, with the terms that cancel less.
+    if x < 0.0 {
+        if x > -0.4 {
+            let plain = row(a, b, c, x, 2)
+            if plain.off < 2e-15 * math.abs(plain.value) { return plain }
+        }
+        let y = x / (x - 1.0)
+        let (one, two) = (scaled(f21(a, c - b, c, y), math.exp(-a * math.log1p(-x))), scaled(f21(b, c - a, c, y), math.exp(-b * math.log1p(-x))))
+        return better(one, two)
+    }
+    let plain = if x < 0.75 { row(a, b, c, x, 2) } else { NONE }
+    if plain.off < 1e-14 * math.abs(plain.value) { return plain }
+    // Taking (1 - x)^less out in front leaves another row.
+    if ends(c - a) || ends(c - b) { return better(plain, scaled(row(c - a, c - b, c, x, 2), math.exp(less * math.log1p(-x)))) }
+    var best = plain
+    let near = less - math.round(less)
+    if math.abs(near) > 0.05 && math.abs(less) < 60.0 {
+        // By two rows in 1 - x.
+        let y = 1.0 - x
+        let p = scaled(row(a, b, 1.0 - less, y, 2), over(c, c - a) * over(less, c - b))
+        let q = scaled(row(c - a, c - b, 1.0 + less, y, 2), over(c, a) * over(-less, b) * math.exp(less * math.ln(y)))
+        best = better(best, Sum { value: p.value + q.value, off: p.off + q.off + 4e-15 * (math.abs(p.value) + math.abs(q.value)) })
+        if best.off < 1e-13 * math.abs(best.value) { return best }
+    }
+    return better(best, onward(a, b, c, x))
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+// As far from it as it says itself, and that is not far.
+test fn near(got: Sum, want: f64) -> bool { return math.abs(got.value - want) <= 2.0 * got.off + 1e-15 * math.abs(want) && got.off < 1e-10 * math.abs(want) }
+
+test "0F1" {
+    // By sums of 60 digits: c, x and the value.
+    loop v in [
+        [2.9, 0.07313349684005829, 1.02545607760999],
+        [4.964409824245701, 262.25726467442934, 2340598197.4631586],
+        [1.635291146069092, -86.31971886205824, -0.01849332026572065],
+        [1.1294373840573606, 1.2746157182265287, 2.515871510557265],
+        [1.6399184840732546, -524.275819175318, 0.014284373695878271],
+        [-5.3, -0.011549192637166772, 1.0021820227364964],
+        [7.706851003675734, -0.5713990874316539, 0.9282440131947428],
+    ][..] { assert(near(f01(v[0], v[1]), v[2])) }
+    assert(math.is_nan(f01(-2.0, 1.0).value) && f01(3.0, 0.0).value == 1.0)
+}
+test "1F1" {
+    loop v in [
+        [1.0, 2.281302877646788, 3.390567543455147, 6.760095516136813],
+        [-2.1, 2.743672421678973, -0.03988671016195849, 1.0307081372930658],
+        [-1.8576626526348345, 7.0, -0.29487535443366564, 1.0794891484003581],
+        [8.0, -3.2, -55.00095756312507, 1.028828416925492e-06],
+        [1.9847410854992413, 0.5863703548441466, -3.0784757860068774, -0.11387426629762097],
+        [-2.467611678417421, 4.0, 1.151404777881521, 0.4060509192264099],
+        [1.579998165829072, 6.0, -1.9142023293527233, 0.6331233252169283],
+        [10.848853155906355, 0.8125983201362, 0.17865732096895653, 5.225802028594866],
+        [1.937254789186178, 0.16410282810488086, 0.12476469975076906, 2.723121956778404],
+    ][..] { assert(near(f11(v[0], v[1], v[2]), v[3])) }
+    // What it is where it has a name.
+    assert(near(f11(2.5, 2.5, 1.0), math.E) && near(f11(0.5, 1.5, -4.0), math.sqrt(math.PI) / 4.0 * special.erf(2.0)))
+}
+test "2F1" {
+    loop v in [
+        [6.0, -1.9619842161309773, 3.0, -0.07073971049705619, 1.294085607444308],
+        [2.0416667229515855, 1.435872568493461, 2.0, 0.12085110076093097, 1.2078500242589143],
+        [1.0, 1.0, 2.3, 0.9883963513808068, 3.0599777879596117],
+        [5.0, -1.7, 1.5488409523520112, 0.36022583863498325, -0.3365619730982809],
+        [3.996281328366077, 4.2, 1.8, -32.41226229791471, 1.2153959475785793e-07],
+        [1.4751173425158435, 8.0, 3.9, 0.9717693711354992, 32398987.76589939],
+        [8.0, 4.1, 1.1776039997332275, -0.008122819737758746, 0.7921524382134199],
+        [-1.8, -0.0, 6.418183050715879, -0.053818536234231606, 1.0],
+        [-4.613959278420698, 8.582695377510762, 2.7385600215272246, 0.9382932688187158, 0.06279276708474478],
+        [1.6631282350236516, -2.9, 8.700919271651031, 0.9401556330317489, 0.594169151981507],
+        [8.0, 2.4503037288506446, 3.6938408239203717, 0.5696927746315574, 138.25921181857302],
+        [2.1, -3.7, 5.5, -1.2909012074492023, 5.024249247277669],
+    ][..] { assert(near(f21(v[0], v[1], v[2], v[3]), v[4])) }
+    // At 1, near it, and where two rows would run off and cancel.
+    assert(near(f21(1.0, 1.0, 2.0, 0.999999), -math.ln(1.0 - 0.999999) / 0.999999) && near(f21(0.5, 0.5, 1.5, 1.0), 0.5 * math.PI))
+    assert(f21(1.0, 1.0, 2.0, 1.0).value == math.INF && math.is_nan(f21(0.5, 0.5, 1.0, 1.5).value) && math.is_nan(f21(0.5, 0.5, -1.0, 0.5).value))
+}
+test "Tricomi's" {
+    // By the sum of its integral in even steps.
+    loop v in [
+        [1.0, 1.0, 4.1764239719696095, 0.1989263412014125],
+        [6.57925538041337, -1.0, 44.026766244002445, 5.103332681858803e-12],
+        [4.0, 2.9909432471843713, 3.6141158668724076, 0.0015790279499034365],
+        [1.0, -2.0, 0.07492942722337069, 0.32162307716646515],
+        [1.9343071149645643, 1.1030961537754598, 0.5366758788830105, 0.4246134781108097],
+        [5.0, -1.86572862239013, 0.16556954895823472, 0.00031819527370923324],
+    ][..] { assert(near(u(v[0], v[1], v[2]), v[3])) }
+    // For a below 0 too, by two ways that must agree.
+    loop a in [-3.7, -1.6, -0.5, 0.3][..] { loop b in [-1.5, 0.4, 1.9][..] { loop x in [0.05, 1.0, 7.0, 30.0][..] {
+        let (p, q) = (u(a, b, x), scaled(u(a - b + 1.0, 2.0 - b, x), math.pow(x, 1.0 - b)))
+        assert(math.abs(p.value - q.value) <= 2.0 * (p.off + q.off) && p.off < 1e-9 * math.abs(p.value) + 1e-9)
+    } } }
+    assert(near(u(-2.0, 0.5, 3.0), 0.75) && math.is_nan(u(1.0, 1.0, -1.0).value))
+}

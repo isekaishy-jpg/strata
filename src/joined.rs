@@ -83,6 +83,26 @@ fn copy_loop_at(f: &IrFn, h: BlockId) -> Option<CopyLoop> {
     if !steps || turn[next + 1..].iter().any(|i| instr_def_any(i).is_none() || reads(i, index)) {
         return None;
     }
+    // What a turn leaves behind is the index and what it stored: a count kept beside it, or the last item,
+    // is not kept by a turn of 32 bytes (BUG 482).
+    let mut made: HashSet<VReg> = HashSet::default();
+    for i in &turn {
+        let mut kept = false;
+        for_each_use(i, |u| kept |= u != index && written.contains(&u) && !made.contains(&u));
+        if kept {
+            return None;
+        }
+        made.extend(instr_def_any(i));
+    }
+    let mut read_after = false;
+    for b in f.blocks.iter().filter(|b| b.id != body) {
+        let mut note = |u: VReg| read_after |= u != index && written.contains(&u);
+        b.instrs.iter().for_each(|i| for_each_use(i, &mut note));
+        crate::codegen::emit::for_each_term_use(&b.term, &mut note);
+    }
+    if read_after {
+        return None;
+    }
     let (mut load, mut store) = (None, None);
     for (k, i) in turn.iter().enumerate() {
         match **i {
@@ -230,7 +250,7 @@ fn widen(f: &mut IrFn, c: CopyLoop) -> BlockId {
     match from_turn {
         Some((from_turn, from)) => {
             instrs.extend(from_turn);
-            instrs.push(Instr::MemCopy { dst: to, src: from, size: WIDE, over: false });
+            instrs.push(Instr::MemCopy { dst: to, src: from, size: WIDE, over: false, by_32: false });
         }
         None => instrs.push(Instr::MemZero { dst: to, size: WIDE }),
     }
@@ -324,7 +344,7 @@ fn whole(bytes: usize) -> Option<MemSize> {
 }
 
 /// `p[0] | p[1] << 8 | p[2] << 16 | p[3] << 24`, joined by `|`, `+` or `^`, as one load; with the
-/// highest byte first, as one and its bytes turned round.
+/// highest byte first, as one and its bytes turned round. In any order, two and two or one after another.
 fn join_loads(instrs: &mut Vec<Instr>, defs: &[usize], uses: &[usize], made: &HashMap<VReg, (VReg, i64)>, types: &mut Vec<IrTy>) {
     if instrs.iter().filter(|i| matches!(i, Instr::Load { size: MemSize::B1 | MemSize::B2 | MemSize::B4, signed: false, .. })).count() < 2 {
         return;
@@ -352,9 +372,10 @@ fn join_loads(instrs: &mut Vec<Instr>, defs: &[usize], uses: &[usize], made: &Ha
                 break;
             };
             match instrs[p] {
-                Instr::ShlImm { src, shift, .. } if up == 0 => {
+                // (What is joined and then moved up is each of it moved up.)
+                Instr::ShlImm { src, shift, .. } => {
                     on_the_way.push(p);
-                    left.push((src, shift as u32));
+                    left.push((src, up + shift as u32));
                 }
                 Instr::Load { size: MemSize::B1 | MemSize::B2 | MemSize::B4, signed: false, .. } => parts.push((p, up)),
                 // A load cut to the width it already has.
@@ -364,9 +385,9 @@ fn join_loads(instrs: &mut Vec<Instr>, defs: &[usize], uses: &[usize], made: &Ha
                     on_the_way.push(p);
                     left.push((src, up));
                 }
-                _ if up == 0 && joins(&instrs[p]) => {
+                _ if joins(&instrs[p]) => {
                     on_the_way.push(p);
-                    for_each_use(&instrs[p], |u| left.push((u, 0)));
+                    for_each_use(&instrs[p], |u| left.push((u, up)));
                 }
                 _ => {
                     fine = false;
@@ -476,7 +497,7 @@ pub(crate) fn low_half(instrs: &[Instr], k: usize) -> Option<VReg> {
 }
 
 /// Take out what cuts a number to a width it has already, and what cuts one just to be stored in as
-/// many bytes or fewer, or cut again.
+/// many bytes or fewer, put in the items of a row that have as many, or cut again.
 pub(crate) fn drop_cuts(f: &mut IrFn) {
     let defs = count_defs(f);
     // How many of its low bits a value with one definition may have set; the rest are 0.
@@ -490,6 +511,15 @@ pub(crate) fn drop_cuts(f: &mut IrFn) {
                     && mem_size_bytes(*size) as u32 * 8 <= bits
                 {
                     *val = src;
+                    any = true;
+                }
+            }
+            // Of a number put in every item of a row only the item's own bits are read.
+            Instr::Splat { src, ty: IrTy::Wide { of, .. }, .. } if !of.is_float() => {
+                while let Some(&(from, bits)) = cut.get(src)
+                    && of.bytes() as u32 * 8 <= bits
+                {
+                    *src = from;
                     any = true;
                 }
             }
@@ -523,6 +553,9 @@ pub(crate) fn drop_cuts(f: &mut IrFn) {
             Instr::UnOp { op: UnaryOp::Not, .. } => 1,
             Instr::Math { op: MathOp::Popcnt | MathOp::Ctz | MathOp::Clz, .. } => 7,
             Instr::Math { op: MathOp::Bits, ty: IrTy::F32, .. } => 32,
+            // A bit for each item.
+            Instr::Math { op: MathOp::Mask, ty: IrTy::Wide { n, .. }, .. } | Instr::WideMask { ty: IrTy::Wide { n, .. }, .. } => n as u32,
+            Instr::Math { op: MathOp::Mask, .. } => 8,
             Instr::Math { op, .. } if op.asks() => 1,
             Instr::Select { yes, no, .. } => of(yes).max(of(no)),
             Instr::BinOp { op, .. } if crate::choices::is_comparison(op) => 1,

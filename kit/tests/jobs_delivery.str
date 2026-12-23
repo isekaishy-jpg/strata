@@ -1,0 +1,644 @@
+//! kit.jobs.runtime, gate 5: owner delivery (affinity, reentrancy, backpressure, stale
+//! suppression, owner-only cleanup) and phased shutdown (close, drain, shutdown, producers,
+//! deadline diagnostics, submit racing close).
+use kit.jobs.runtime as rtm
+use std.atomic
+use std.mem
+use std.sync
+use std.testing
+use std.time
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn rt_with(alloc: mem.Allocator, cfg: rtm.Config) -> *rtm.Runtime {
+    return rtm.Runtime.create(alloc, cfg) catch { panic("runtime did not start") }
+}
+
+fn small() -> rtm.Config {
+    return rtm.Config {
+        budget: 3,
+        high: rtm.ClassConfig { workers: 1, max_tasks: 64 },
+        mid: rtm.ClassConfig { workers: 1, max_tasks: 64 },
+        low: rtm.ClassConfig { workers: 1, max_tasks: 64 },
+    }
+}
+
+fn must(r: rtm.Task ! rtm.Reject) -> rtm.Task {
+    let t = r catch { panic("admission refused unexpectedly") }
+    return t
+}
+
+fn reason(r: rtm.Task ! rtm.Reject) -> rtm.Reject {
+    _ = r catch |e| { return e }
+    panic("admitted where a rejection was expected")
+    return rtm.Reject.Full
+}
+
+fn st(r: rtm.Status ! rtm.HandleError) -> rtm.Status {
+    let v = r catch { return rtm.Status.Pending }
+    return v
+}
+
+fn pumped(r: rtm.PumpReport ! rtm.PumpError) -> rtm.PumpReport {
+    let v = r catch { panic("pump refused on the owner thread") }
+    return v
+}
+
+fn pump_err(r: rtm.PumpReport ! rtm.PumpError) -> rtm.PumpError {
+    _ = r catch |e| { return e }
+    panic("pump allowed where it must be refused")
+    return rtm.PumpError.WrongThread
+}
+
+fn drained(r: rtm.DrainReport ! rtm.DrainError) -> rtm.DrainReport {
+    let v = r catch { panic("drain/shutdown refused") }
+    return v
+}
+
+fn drain_err(r: rtm.DrainReport ! rtm.DrainError) -> rtm.DrainError {
+    _ = r catch |e| { return e }
+    panic("drain/shutdown allowed where it must be refused")
+    return rtm.DrainError.WrongThread
+}
+
+type Gate = { entered: sync.Event = sync.Event {}, open: sync.Event = sync.Event {} }
+
+fn gate_body(ctx: *u8, x: *rtm.Exec) -> i64 {
+    let g = ctx as *Gate
+    g.entered.set()
+    g.open.wait()
+    return 0
+}
+
+type Track = {
+    runs: i64 = 0,
+    cleanups: i64 = 0,
+    delivered: i64 = 0,
+    cleanup_thread: u32 = 0,
+    deliver_thread: u32 = 0,
+    run_thread: u32 = 0,
+    last_value: u64 = 0,
+}
+
+fn body(ctx: *u8, x: *rtm.Exec) -> i64 {
+    let t = ctx as *Track
+    _ = atomic.fetch_add[i64](&t.runs, 1, atomic.Order.AcqRel)
+    t.run_thread = sync.thread_id()
+    x.set_value(41)
+    return 0
+}
+
+fn clean(ctx: *u8) {
+    let t = ctx as *Track
+    _ = atomic.fetch_add[i64](&t.cleanups, 1, atomic.Order.AcqRel)
+    t.cleanup_thread = sync.thread_id()
+}
+
+fn on_deliver(ctx: *u8, d: *rtm.Delivery) {
+    let t = ctx as *Track
+    t.delivered += 1
+    t.deliver_thread = sync.thread_id()
+    t.last_value = d.value
+}
+
+fn owner_desc(t: *Track) -> rtm.Desc {
+    return rtm.Desc { run: body, ctx: t as *u8, cleanup: clean, deliver: on_deliver, deliver_ctx: t as *u8, owner_cleanup: true }
+}
+
+// Bounded wait for a task to publish without the owner pumping
+fn published(r: *rtm.Runtime, t: rtm.Task) {
+    assert(st(r.wait(t)) != rtm.Status.Pending)
+}
+
+// ---------------------------------------------------------------------------
+// Owner affinity
+// ---------------------------------------------------------------------------
+
+type Foreign = { rt: *rtm.Runtime, got: rtm.PumpError = rtm.PumpError.Reentrant, drain_got: rtm.DrainError = rtm.DrainError.Reentrant, destroy_ok: bool = true }
+
+fn foreign_pump(arg: *u8) -> u32 {
+    let f = arg as *Foreign
+    f.got = pump_err(f.rt.pump(100, 0))
+    return 0
+}
+
+fn foreign_destroy(arg: *u8) -> u32 {
+    let f = arg as *Foreign
+    f.destroy_ok = f.rt.destroy()
+    return 0
+}
+
+test "owner affinity: delivery and owner cleanup only on the owner, never implicit, another thread's pump refused" {
+    let owner = sync.thread_id()
+    let r = rt_with(&testing.alloc, small())
+    var t = Track {}
+    let task = must(r.try_spawn(rtm.Class.Mid, owner_desc(&t)))
+    published(r, task)                      // wait returns at publication, without pumping
+    var n = r.counts()
+    assert(n.owner_backlog == 1 && n.owner_reserved == 1 && t.delivered == 0 && t.cleanups == 0)
+    assert(t.runs == 1 && t.run_thread != owner)
+    var f = Foreign { rt: r }
+    let th = sync.spawn(foreign_pump, (&f) as *u8)
+    th.join()
+    assert(f.got == rtm.PumpError.WrongThread)
+    assert(r.counts().owner_backlog == 1 && t.delivered == 0) // nothing dispatched by the refusal
+    // a non-owner destroy is refused while owner delivery is outstanding, and changes nothing else
+    let th2 = sync.spawn(foreign_destroy, (&f) as *u8)
+    th2.join()
+    assert(!f.destroy_ok)
+    let p = pumped(r.pump(100, 0))
+    assert(p.served == 1 && p.delivered == 1 && p.cleanups == 1 && p.remaining == 0)
+    assert(t.delivered == 1 && t.deliver_thread == owner && t.last_value == 41)
+    assert(t.cleanups == 1 && t.cleanup_thread == owner)
+    // suppressed before claim: the owner still runs the cleanup, the body never runs
+    var g = Gate {}
+    let park = must(r.try_spawn(rtm.Class.Mid, rtm.Desc { run: gate_body, ctx: (&g) as *u8 }))
+    assert(g.entered.wait_ms(3000))
+    var t2 = Track {}
+    let task2 = must(r.try_spawn(rtm.Class.Mid, owner_desc(&t2)))
+    assert(r.cancel(task2) == rtm.CancelResult.Suppressed)
+    g.open.set()
+    published(r, task2)
+    assert(t2.cleanups == 0)
+    let p2 = pumped(r.pump(100, 0))
+    assert(p2.served == 1 && p2.cleanups == 1 && t2.runs == 0 && t2.cleanup_thread == owner)
+    assert(t2.delivered == 1) // a cancelled result is still delivered (status Cancelled)
+    n = r.counts()
+    assert(n.owner_backlog == 0 && n.owner_reserved == 0 && n.delivered == 2 && n.owner_cleanups == 2)
+    _ = r.release(task)
+    _ = r.release(task2)
+    _ = r.release(park)
+    assert(r.destroy())
+}
+
+// ---------------------------------------------------------------------------
+// Reentrancy and bounded pumps
+// ---------------------------------------------------------------------------
+
+type Chain = {
+    rt: *rtm.Runtime,
+    remaining: i64,
+    delivered: i64 = 0,
+    pump_err: rtm.PumpError = rtm.PumpError.WrongThread,
+    drain_err: rtm.DrainError = rtm.DrainError.WrongThread,
+    shutdown_err: rtm.DrainError = rtm.DrainError.WrongThread,
+    destroy_ok: bool = true,
+    track: Track = Track {},
+}
+
+fn chain_deliver(ctx: *u8, d: *rtm.Delivery) {
+    let c = ctx as *Chain
+    c.delivered += 1
+    if c.delivered == 1 {
+        c.pump_err = pump_err(c.rt.pump(10, 0))
+        c.drain_err = drain_err(c.rt.drain(10))
+        c.shutdown_err = drain_err(c.rt.shutdown(10, rtm.ShutdownMode.Finish))
+        c.destroy_ok = c.rt.destroy()
+    }
+    if c.remaining > 0 {
+        c.remaining -= 1
+        // the callback may submit new owner-bound work; wait until it is queued for the owner,
+        // so the current pump could see it if it were not bounded
+        let next = must(c.rt.try_spawn(rtm.Class.High, rtm.Desc { run: body, ctx: (&c.track) as *u8, deliver: chain_deliver, deliver_ctx: c as *u8 }))
+        published(c.rt, next)
+        _ = c.rt.release(next)
+    }
+}
+
+test "reentrant callbacks: nested pump/drain/shutdown/destroy refused; a pump never serves work queued during it" {
+    let r = rt_with(&testing.alloc, small())
+    var c = Chain { rt: r, remaining: 50 }
+    let first = must(r.try_spawn(rtm.Class.High, rtm.Desc { run: body, ctx: (&c.track) as *u8, deliver: chain_deliver, deliver_ctx: (&c) as *u8 }))
+    published(r, first)
+    _ = r.release(first)
+    var pumps: i64 = 0
+    loop c.delivered < 51 {
+        let p = pumped(r.pump(1000, 0))
+        assert(p.served == 1)                // exactly what was queued at the start
+        assert(p.remaining == (if c.delivered < 51 { 1 as i64 } else { 0 as i64 }))
+        pumps += 1
+        assert(pumps <= 51)
+    }
+    assert(pumps == 51)
+    assert(c.pump_err == rtm.PumpError.Reentrant && c.drain_err == rtm.DrainError.Reentrant)
+    assert(c.shutdown_err == rtm.DrainError.Reentrant && !c.destroy_ok)
+    assert(!r.is_closed())                   // the refused shutdown/destroy did not close it...
+    assert(r.destroy())
+}
+
+// ---------------------------------------------------------------------------
+// Backpressure
+// ---------------------------------------------------------------------------
+
+type Payload = { drops: *i64, bytes: i64 }
+
+fn drop_payload(p: ^u8, n: i64) {
+    let pl = p as *Payload
+    _ = atomic.fetch_add[i64](pl.drops, 1, atomic.Order.AcqRel)
+    mem.destroy[Payload](&testing.alloc, pl)
+}
+
+type Producer = { drops: *i64, track: Track = Track {} }
+
+fn make_payload(ctx: *u8, x: *rtm.Exec) -> i64 {
+    let pr = ctx as *Producer
+    let pl = mem.create[Payload](&testing.alloc)
+    pl.* = Payload { drops: pr.drops, bytes: 64 }
+    x.set_payload(pl as ^u8, 64, drop_payload)
+    return 0
+}
+
+fn deliver_count(ctx: *u8, d: *rtm.Delivery) {
+    let t = ctx as *Track
+    t.delivered += 1
+    t.deliver_thread = sync.thread_id()
+}
+
+test "pressure on delivery: a full owner queue rejects with ownership kept; pumping frees slots; item and time budgets hold" {
+    let owner = sync.thread_id()
+    let r = rt_with(&testing.alloc, rtm.Config { budget: 3, max_owner_backlog: 4 })
+    var drops: i64 = 0
+    var pr = Producer { drops: &drops }
+    var ts = [rtm.Task {}; 6]
+    loop k in 0..4 {
+        ts[k] = must(r.try_spawn(rtm.Class.Mid, rtm.Desc { run: make_payload, ctx: (&pr) as *u8, deliver: deliver_count, deliver_ctx: (&pr.track) as *u8 }))
+    }
+    loop k in 0..4 { published(r, ts[k]) }
+    var t5 = Track {}
+    assert(reason(r.try_spawn(rtm.Class.High, owner_desc(&t5))) == rtm.Reject.Full)
+    assert(t5.runs == 0 && t5.cleanups == 0)            // the caller still owns its context
+    // non-owner work is unaffected by owner backpressure
+    var plain = Track {}
+    let pt = must(r.try_spawn(rtm.Class.High, rtm.Desc { run: body, ctx: (&plain) as *u8 }))
+    published(r, pt)
+    assert(pr.track.delivered == 0)                      // no worker ran a callback
+    let p = pumped(r.pump(2, 0))
+    assert(p.served == 2 && p.remaining == 2 && pr.track.delivered == 2 && pr.track.deliver_thread == owner)
+    ts[4] = must(r.try_spawn(rtm.Class.High, owner_desc(&t5)))
+    ts[5] = must(r.try_spawn(rtm.Class.High, owner_desc(&t5)))
+    assert(reason(r.try_spawn(rtm.Class.High, owner_desc(&t5))) == rtm.Reject.Full)
+    published(r, ts[4])
+    published(r, ts[5])
+    // a time budget of 1 ns still serves one entry, then stops between entries
+    let q = pumped(r.pump(100, 1))
+    assert(q.served == 1 && q.remaining == 3)
+    let rest = pumped(r.pump(100, 0))
+    assert(rest.served == 3 && rest.remaining == 0)
+    assert(t5.cleanups == 2 && t5.cleanup_thread == owner)
+    // released handles: untaken payloads dropped exactly once
+    loop k in 0..6 { _ = r.release(ts[k]) }
+    _ = r.release(pt)
+    assert(drops == 4)
+    assert(r.destroy())
+    assert(drops == 4)
+}
+
+// ---------------------------------------------------------------------------
+// Stale suppression by revision
+// ---------------------------------------------------------------------------
+
+type Latest = { delivered: i64 = 0, taken: i64 = 0, value_rev: u64 = 0, drops: *i64 }
+
+fn rev_body(ctx: *u8, x: *rtm.Exec) -> i64 {
+    let l = ctx as *Latest
+    let pl = mem.create[Payload](&testing.alloc)
+    pl.* = Payload { drops: l.drops, bytes: 8 }
+    x.set_payload(pl as ^u8, 8, drop_payload)
+    return 0
+}
+
+fn take_latest(ctx: *u8, d: *rtm.Delivery) {
+    let l = ctx as *Latest
+    l.delivered += 1
+    let o = d.take() catch { panic("delivery take refused") }
+    let p = o.payload
+    if p != null { mem.destroy[Payload](&testing.alloc, p as *Payload); l.taken += 1 }
+    _ = d.take() catch |e| { assert(e == rtm.HandleError.Taken); return }
+    panic("a second take succeeded")
+}
+
+test "revision churn: only the newest revision is delivered; stale payloads are dropped exactly once, by the owner" {
+    let r = rt_with(&testing.alloc, small())
+    loop round in 0..20 {
+        var drops: i64 = 0
+        var l = Latest { drops: &drops }
+        var cell: u64 = 0
+        var kept = [rtm.Task {}; 8]
+        // reverse completion order: later revisions are not held, earlier ones wait on a gate
+        var g = Gate {}
+        let park = must(r.try_spawn(rtm.Class.Low, rtm.Desc { run: gate_body, ctx: (&g) as *u8 }))
+        assert(g.entered.wait_ms(3000))
+        loop k in 0..8 {
+            cell += 1
+            let cls = if k < 4 { rtm.Class.Low } else { rtm.Class.High }
+            let t = must(r.try_spawn(cls, rtm.Desc { run: rev_body, ctx: (&l) as *u8, deliver: take_latest, deliver_ctx: (&l) as *u8, rev_cell: &cell, revision: cell }))
+            if k % 2 == 0 { kept[k] = t } else { _ = r.release(t) }
+        }
+        g.open.set()
+        loop k in 0..8 { if k % 2 == 0 { published(r, kept[k]) } }
+        _ = r.drain(5000)                      // owner thread: serves every delivery
+        assert(l.delivered == 1 && l.taken == 1)
+        assert(drops == 3)                      // released stale ones: dropped at settlement
+        loop k in 0..8 { if k % 2 == 0 { _ = r.release(kept[k]) } }
+        assert(drops == 7)                      // held stale ones: dropped at release
+        _ = r.release(park)
+    }
+    let n = r.counts()
+    assert(n.delivered == 20 && n.stale_suppressed == 140)
+    assert(r.destroy())
+}
+
+// ---------------------------------------------------------------------------
+// Shutdown
+// ---------------------------------------------------------------------------
+
+test "shutdown with a blocked input: deadline returns unresolved ids and keeps everything alive; a repeated shutdown completes" {
+    let r = rt_with(&testing.alloc, small())
+    var g = Gate {}
+    let blocker = must(r.try_spawn(rtm.Class.Mid, rtm.Desc { run: gate_body, ctx: (&g) as *u8 }))
+    assert(g.entered.wait_ms(3000))
+    var t = Track {}
+    let dep = [rtm.Dep.OnTask(blocker)]
+    var waiters = [rtm.Task {}; 3]
+    loop k in 0..3 { waiters[k] = must(r.after(rtm.Class.High, owner_desc(&t), dep[0..1], rtm.Policy.AllSuccess)) }
+    let rep = drained(r.shutdown(100, rtm.ShutdownMode.Finish))
+    assert(!rep.complete && !rep.joined)
+    assert(rep.running == 1 && rep.waiting == 3 && rep.unresolved_count == 4)
+    var seen_blocker = false
+    loop k in 0..rep.unresolved_count { if rep.unresolved[k].index == blocker.index && rep.unresolved[k].gen == blocker.gen { seen_blocker = true } }
+    assert(seen_blocker)
+    assert(st(r.status(waiters[0])) == rtm.Status.Pending)   // handles still valid
+    var late = Track {}
+    assert(reason(r.try_spawn(rtm.Class.High, owner_desc(&late))) == rtm.Reject.Closed)
+    assert(late.runs == 0 && late.cleanups == 0)
+    let d1 = drained(r.drain(20))
+    assert(!d1.complete)                                       // repeated drain requests are fine
+    g.open.set()
+    let rep2 = drained(r.shutdown(5000, rtm.ShutdownMode.Finish))
+    assert(rep2.complete && rep2.joined && rep2.unresolved_count == 0)
+    assert(t.runs == 3 && t.delivered == 3 && t.cleanups == 3)
+    let rep3 = drained(r.shutdown(10, rtm.ShutdownMode.Finish))
+    assert(rep3.complete && rep3.joined)
+    assert(drained(r.drain(10)).complete)
+    _ = r.release(blocker)
+    loop k in 0..3 { _ = r.release(waiters[k]) }
+    assert(r.destroy())
+}
+
+fn poll_cancel(ctx: *u8, x: *rtm.Exec) -> i64 {
+    let g = ctx as *Gate
+    g.entered.set()
+    loop !x.cancelled() { atomic.spin_hint() }
+    return rtm.CANCELLED
+}
+
+test "shutdown(CancelPending): queued work is suppressed with one cleanup each, a running body sees cancellation" {
+    let r = rt_with(&testing.alloc, small())
+    var g = Gate {}
+    let poller = must(r.try_spawn(rtm.Class.Low, rtm.Desc { run: poll_cancel, ctx: (&g) as *u8 }))
+    assert(g.entered.wait_ms(3000))
+    var t = Track {}
+    var q = [rtm.Task {}; 10]
+    loop k in 0..10 { q[k] = must(r.try_spawn(rtm.Class.Low, rtm.Desc { run: body, ctx: (&t) as *u8, cleanup: clean })) }
+    var o = Track {}
+    let ob = must(r.try_spawn(rtm.Class.Low, owner_desc(&o)))
+    let rep = drained(r.shutdown(5000, rtm.ShutdownMode.CancelPending))
+    assert(rep.complete && rep.joined)
+    assert(st(r.status(poller)) == rtm.Status.Cancelled)
+    assert(t.runs == 0 && t.cleanups == 10)
+    assert(o.runs == 0 && o.cleanups == 1 && o.delivered == 1)   // owner cleanup still on the owner
+    _ = r.release(poller)
+    _ = r.release(ob)
+    loop k in 0..10 { assert(st(r.status(q[k])) == rtm.Status.Cancelled); _ = r.release(q[k]) }
+    assert(r.destroy())
+}
+
+type Racer = {
+    rt: *rtm.Runtime,
+    go: *sync.Event,
+    track: *Track,
+    accepted: i64 = 0,
+    closed_kept: i64 = 0,  // rejected Closed: this thread still owns the context
+    attached: bool = false,
+}
+
+fn race_submit(arg: *u8) -> u32 {
+    let rc = arg as *Racer
+    rc.attached = rc.rt.attach_producer()
+    if !rc.attached { return 0 }
+    rc.go.wait()
+    loop {
+        let t = rc.rt.try_spawn(rtm.Class.Mid, rtm.Desc { run: body, ctx: rc.track as *u8, cleanup: clean }) catch |e| {
+            if e == rtm.Reject.Closed { rc.closed_kept += 1; break }
+            continue // Full: try again
+        }
+        rc.accepted += 1
+        _ = rc.rt.release(t)
+    }
+    rc.rt.detach_producer()
+    return 0
+}
+
+test "submit racing close: every accepted task runs once, every refused one keeps ownership; producers gate shutdown" {
+    loop round in 0..10 {
+        let r = rt_with(&testing.alloc, rtm.Config { budget: 3, mid: rtm.ClassConfig { max_tasks: 32 } })
+        var t = Track {}
+        var go = sync.Event {}
+        var racers = [Racer { rt: r, go: &go, track: &t }; 4]
+        var th = [sync.Thread { handle: null }; 4]
+        loop k in 0..4 { racers[k] = Racer { rt: r, go: &go, track: &t }; th[k] = sync.spawn(race_submit, (&racers[k]) as *u8) }
+        // every producer attached before the race begins
+        var spins: i64 = 0
+        loop r.counts().producers < 4 { time.sleep_ms(1); spins += 1; assert(spins < 5000) }
+        go.set()
+        loop r.counts().admitted < 200 { atomic.spin_hint() }
+        r.close()
+        let rep = drained(r.shutdown(10000, rtm.ShutdownMode.Finish))
+        loop k in 0..4 { th[k].join() }
+        assert(rep.complete && rep.producers == 0)
+        var accepted: i64 = 0
+        loop k in 0..4 { accepted += racers[k].accepted; assert(racers[k].closed_kept == 1) }
+        assert(t.runs == accepted && t.cleanups == accepted)
+        assert(!r.attach_producer())                 // attaching after close is refused
+        assert(r.destroy())
+    }
+}
+
+test "a producer still attached holds shutdown open until it detaches" {
+    let r = rt_with(&testing.alloc, small())
+    assert(r.attach_producer())
+    let rep = drained(r.shutdown(50, rtm.ShutdownMode.Finish))
+    assert(!rep.complete && rep.producers == 1 && !rep.joined)
+    r.detach_producer()
+    let rep2 = drained(r.shutdown(1000, rtm.ShutdownMode.Finish))
+    assert(rep2.complete && rep2.joined)
+    assert(r.destroy())
+}
+
+type InWorker = { rt: *rtm.Runtime, got: rtm.DrainError = rtm.DrainError.Reentrant, drain_got: rtm.DrainError = rtm.DrainError.Reentrant, destroy_ok: bool = true }
+
+fn shutdown_inside(ctx: *u8, x: *rtm.Exec) -> i64 {
+    let w = ctx as *InWorker
+    w.got = drain_err(w.rt.shutdown(10, rtm.ShutdownMode.Finish))
+    w.drain_got = drain_err(w.rt.drain(10))
+    w.destroy_ok = w.rt.destroy()
+    return 0
+}
+
+type Resubmit = { rt: *rtm.Runtime, refused: i64 = 0, track: Track = Track {} }
+
+fn resubmit_deliver(ctx: *u8, d: *rtm.Delivery) {
+    let rs = ctx as *Resubmit
+    _ = rs.rt.try_spawn(rtm.Class.High, rtm.Desc { run: body, ctx: (&rs.track) as *u8, cleanup: clean }) catch |e| {
+        assert(e == rtm.Reject.Closed)
+        rs.refused += 1
+        return
+    }
+    panic("admitted after close")
+}
+
+test "shutdown is refused on a worker; callbacks that submit during shutdown are refused Closed and keep ownership" {
+    let r = rt_with(&testing.alloc, small())
+    var w = InWorker { rt: r }
+    let t = must(r.try_spawn(rtm.Class.Mid, rtm.Desc { run: shutdown_inside, ctx: (&w) as *u8 }))
+    published(r, t)
+    assert(w.got == rtm.DrainError.WrongThread && w.drain_got == rtm.DrainError.WrongThread && !w.destroy_ok)
+    var rs = Resubmit { rt: r }
+    var ds = [rtm.Task {}; 5]
+    loop k in 0..5 { ds[k] = must(r.try_spawn(rtm.Class.Mid, rtm.Desc { run: body, ctx: (&rs.track) as *u8, deliver: resubmit_deliver, deliver_ctx: (&rs) as *u8 })) }
+    loop k in 0..5 { published(r, ds[k]) }
+    let rep = drained(r.shutdown(5000, rtm.ShutdownMode.Finish))
+    assert(rep.complete && rs.refused == 5 && rs.track.cleanups == 0 && rs.track.runs == 5)
+    _ = r.release(t)
+    loop k in 0..5 { _ = r.release(ds[k]) }
+    assert(r.destroy())
+}
+
+test "wait_owner_work blocks until a result is published for the owner, and times out when none is" {
+    let r = rt_with(&testing.alloc, small())
+    let t0 = time.now_ns()
+    assert(r.wait_owner_work(30) == 0)
+    assert(time.now_ns() - t0 >= 25 * 1000000)
+    assert(r.wait_owner_work(0) == 0)
+    var g = Gate {}
+    var t = Track {}
+    let park = must(r.try_spawn(rtm.Class.Mid, rtm.Desc { run: gate_body, ctx: (&g) as *u8 }))
+    assert(g.entered.wait_ms(3000))
+    let task = must(r.try_spawn(rtm.Class.Mid, owner_desc(&t)))
+    g.open.set()
+    assert(r.wait_owner_work(5000) == 1)       // woken by the publication, not the timeout
+    let p = pumped(r.pump(10, 0))
+    assert(p.served == 1)
+    _ = r.release(task)
+    _ = r.release(park)
+    assert(r.destroy())
+}
+
+test "bug442 wait_owner_work waits under the longest limit there is" {
+    let r = rt_with(&testing.alloc, small())
+    var g = Gate {}
+    var t = Track {}
+    let park = must(r.try_spawn(rtm.Class.Mid, rtm.Desc { run: gate_body, ctx: (&g) as *u8 }))
+    assert(g.entered.wait_ms(3000))
+    let task = must(r.try_spawn(rtm.Class.Mid, owner_desc(&t)))
+    g.open.set()
+    assert(r.wait_owner_work(0x7FFFFFFFFFFFFFFF) == 1)
+    let p = pumped(r.pump(10, 0))
+    assert(p.served == 1 && r.release(task) && r.release(park))
+    assert(r.destroy())
+}
+
+// ---------------------------------------------------------------------------
+// Resource accounting
+// ---------------------------------------------------------------------------
+
+test "50 create/run/drain/destroy cycles with owner delivery, graphs, groups and retained payloads stay balanced" {
+    loop cycle in 0..50 {
+        let r = rt_with(&testing.alloc, rtm.Config { budget: 3, max_owner_backlog: 16 })
+        var drops: i64 = 0
+        var pr = Producer { drops: &drops }
+        let g = try r.group_open()
+        var held = [rtm.Task {}; 8]
+        loop k in 0..8 {
+            var d = rtm.Desc { run: make_payload, ctx: (&pr) as *u8, group: g }
+            if k < 4 { d.deliver = deliver_count; d.deliver_ctx = (&pr.track) as *u8 }
+            held[k] = must(r.try_spawn(if k % 2 == 0 { rtm.Class.Mid } else { rtm.Class.Low }, d))
+        }
+        assert(r.group_seal(g))
+        let dg = [rtm.Dep.OnGroup(g)]
+        var t = Track {}
+        let fin = must(r.after(rtm.Class.High, owner_desc(&t), dg[0..1], rtm.Policy.AllSuccess))
+        let rep = drained(r.drain(5000))
+        assert(rep.complete && t.delivered == 1 && pr.track.delivered == 4)
+        // keep the handles: destroy must drop the 8 untaken payloads exactly once
+        _ = r.group_release(g)
+        _ = fin
+        assert(r.destroy())
+        assert(drops == 8)
+    }
+}
+
+// Two bytes a body hands over, one after the other, and what dropping one adds up.
+var DROPPED: i64 = 0
+
+fn note_drop(p: ^u8, bytes: i64) {
+    DROPPED += bytes
+    mem.heap_free(p)
+}
+
+fn hands_two(ctx: *u8, x: *rtm.Exec) -> i64 {
+    x.set_payload(mem.heap_alloc(8), 8, note_drop)
+    let kept = mem.heap_alloc(16)
+    x.set_payload(kept, 16, note_drop)
+    // The same one again, of another size: nothing to drop.
+    x.set_payload(kept, 1, note_drop)
+    return 0
+}
+
+test "bug453 a payload another takes the place of is dropped" {
+    DROPPED = 0
+    let r = rt_with(&testing.alloc, small())
+    let t = must(r.try_spawn(rtm.Class.High, rtm.Desc { run: hands_two, ctx: (&DROPPED) as *u8 }))
+    assert(st(r.wait(t)) == rtm.Status.Succeeded)
+    assert(DROPPED == 8)
+    assert(r.release(t) && DROPPED == 9)
+    assert(r.destroy())
+}
+
+fn takes_it(ctx: *u8, d: *rtm.Delivery) {
+    let o = d.take() catch { return }
+    let p = o.payload
+    if p != null { mem.heap_free(p) }
+}
+
+test "bug454 a payload taken in its delivery is no longer counted against the budget" {
+    var cfg = small()
+    cfg.max_retained_bytes = 100
+    let r = rt_with(&testing.alloc, cfg)
+    let t = must(r.try_spawn(rtm.Class.High, rtm.Desc { run: hands_two, ctx: (&DROPPED) as *u8, deliver: takes_it, result_bytes: 80 }))
+    assert(st(r.wait(t)) == rtm.Status.Succeeded)
+    assert(reason(r.try_spawn(rtm.Class.High, rtm.Desc { run: hands_two, ctx: (&DROPPED) as *u8, result_bytes: 80 })) == rtm.Reject.BudgetExceeded)
+    assert(pumped(r.pump(8, 0)).delivered == 1)
+    // The handle is still held; the bytes are not.
+    let next = must(r.try_spawn(rtm.Class.High, rtm.Desc { run: hands_two, ctx: (&DROPPED) as *u8, result_bytes: 80 }))
+    _ = r.wait(next)
+    assert(r.release(next) && r.release(t))
+    assert(r.destroy())
+}
+
+fn shuts_down(r: *rtm.Runtime) -> u32 {
+    return if drained(r.shutdown(-1, rtm.ShutdownMode.Finish)).joined { 1 } else { 2 }
+}
+
+test "bug455 two threads shut a runtime down at once" {
+    loop _ in 0..40 {
+        let r = rt_with(&testing.alloc, small())
+        let other = sync.spawn(shuts_down, r)
+        let mine = drained(r.shutdown(-1, rtm.ShutdownMode.Finish))
+        assert(mine.complete && mine.joined)
+        other.join()
+        assert(r.destroy())
+    }
+}

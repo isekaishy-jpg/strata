@@ -63,6 +63,43 @@ impl Libraries {
             kits: Vec::new(),
         }
     }
+
+    /// Where the import `segments` is looked for, if it names library code (`std.name`,
+    /// `kit.name.module`): a folder, and how many leading segments it stands for. A lone `std` or
+    /// `kit` is an ordinary module name.
+    pub fn root_of<S: AsRef<str>>(&self, segments: &[S]) -> Option<(&Path, usize)> {
+        if segments.len() < 2 {
+            return None;
+        }
+        match segments[0].as_ref() {
+            "std" => Some((&self.std, 1)),
+            // A kit of the workspace or the store is a folder of its own; a shipped kit is a
+            // folder inside the toolchain's.
+            // A megakit's member is a kit named `<megakit>.<member>` (SPEC.md), its modules
+            // `kit.<megakit>.<member>.<module>`.
+            "kit" => {
+                let named = |wanted: &str| self.kits.iter().find(|(name, _)| name == wanted).map(|(_, modules)| modules.as_path());
+                let member = (segments.len() >= 4).then(|| format!("{}.{}", segments[1].as_ref(), segments[2].as_ref()));
+                if let Some(modules) = member.and_then(|member| named(&member)) {
+                    return Some((modules, 3));
+                }
+                match named(segments[1].as_ref()) {
+                    Some(modules) if segments.len() >= 3 => Some((modules, 2)),
+                    _ => Some((&self.kit, 1)),
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// The file of the module the import `segments` names, if it names library code.
+    pub fn file_of<S: AsRef<str>>(&self, segments: &[S]) -> Option<PathBuf> {
+        let (root, named) = self.root_of(segments)?;
+        let mut path = root.to_path_buf();
+        path.extend(segments[named..].iter().map(|segment| segment.as_ref()));
+        path.set_extension("str");
+        Some(path)
+    }
 }
 
 /// How far above the compiler program's own folder the toolchain's folder may be. Three covers

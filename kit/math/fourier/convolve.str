@@ -1,0 +1,235 @@
+//! Long filters: each number the sum of those before it by a row of weights, as a room's echo, a blur, or a search for
+//! a shape in a signal. By Fourier's transform, in time that grows with the logarithm of the filter's length.
+//!
+//!     convolve.whole(alloc, a[..], b[..], out[..])        // at once: a.len + b.len - 1 numbers
+//!     var room = convolve.Filter.new[f32](alloc, echo[..], 256)
+//!     defer room.free()
+//!     room.run(block[..], block[..])                      // as the sound comes, without delay
+
+use std.math
+use std.mem
+use kit.math.fourier
+
+/// A filter over a signal that comes in pieces, any number at a time; what comes out is not late. It works in blocks
+/// of the length it was made with, and is quickest where that is how many are given at once: fewer cost as much as a
+/// whole block. The filter is cut in parts as long, and each number costs a product for every part.
+///
+/// Two of them can share the work of a very long one: the start in short blocks, and the rest, fed later, in long ones.
+up type Filter[T] = {
+    block: i64, parts: i64, plan: fourier.Real[T],
+    // Which of the past blocks is the newest, and how much of this one has come.
+    newest: i64, filled: i64,
+    room: []T,
+}
+
+fn eight[T](p: ^T, i: i64) -> *[8]T { return ^p[i] as *[8]T }
+
+fn copy[T](from: ^T, to: ^T, n: i64) {
+    var i = 0
+    loop i + 8 <= n {
+        eight(to, i).* = eight(from, i).*
+        i += 8
+    }
+    loop i < n {
+        to[i] = from[i]
+        i += 1
+    }
+}
+
+// Below this many weights the sums themselves are quicker.
+let SHORT: i64 = 90
+
+fn add_times[T](a: ^T, by: T, to: ^T, n: i64) {
+    var i = 0
+    loop i + 8 <= n {
+        eight(to, i).* = eight(to, i).* + eight(a, i).* * by
+        i += 8
+    }
+    loop i < n {
+        to[i] += a[i] * by
+        i += 1
+    }
+}
+
+// Adds the products of two rows of complex numbers, a first part and a second each `far` apart.
+fn add_products[T](a: ^T, b: ^T, to: ^T, far: i64, n: i64) {
+    let (a_im, b_im, to_im) = (^a[far], ^b[far], ^to[far])
+    var i = 0
+    loop i + 8 <= n {
+        let x = eight(a, i).*
+        let y = eight(a_im, i).*
+        let c = eight(b, i).*
+        let s = eight(b_im, i).*
+        let re = eight(to, i).* + x * c - y * s
+        let im = eight(to_im, i).* + x * s + y * c
+        eight(to, i).* = re
+        eight(to_im, i).* = im
+        i += 8
+    }
+    loop i < n {
+        let (x, y, c, s) = (a[i], a_im[i], b[i], b_im[i])
+        to[i] += x * c - y * s
+        to_im[i] += x * s + y * c
+        i += 1
+    }
+}
+
+// The room holds the last block and this one, then a row as long to work in, then spectra: what the older parts give, two
+// to work in, those of the filter's parts, and those of the past blocks.
+fn Filter.spectrum[T](f: *Filter[T], i: i64) -> []T {
+    let size = 2 * (f.block + 1)
+    let at = 4 * f.block + i * size
+    return f.room[at..at + size]
+}
+
+/// Forgets what has come.
+up fn Filter.clear[T](f: *Filter[T]) {
+    f.newest = 0
+    f.filled = 0
+    loop i in 0..2 * f.block { f.room[i] = 0.0 }
+    let none = f.spectrum(0)
+    loop i in 0..none.len { none[i] = 0.0 }
+    let past = f.spectrum(3 + f.parts)
+    loop i in 0..past.len * f.parts { past.ptr[i] = 0.0 }
+}
+up fn Filter.new[T](alloc: mem.Allocator, weights: []T, block: i64) -> Filter[T] {
+    assert(weights.len > 0 && block > 0)
+    let parts = (weights.len + block - 1) / block
+    let size = 4 * block + (3 + 2 * parts) * 2 * (block + 1)
+    let room = mem.alloc_array[T](alloc, size)
+    var f = Filter[T] { block, parts, plan: fourier.Real.new[T](alloc, 2 * block), newest: 0, filled: 0, room: room[0..size] }
+    loop i in 0..size { room[i] = 0.0 }
+    loop part in 0..parts {
+        let from = part * block
+        let n = math.min(block, weights.len - from)
+        loop i in 0..n { room[i] = weights[from + i] }
+        loop i in n..2 * block { room[i] = 0.0 }
+        let s = f.spectrum(3 + part)
+        f.plan.forward(room[0..2 * block], s[0..block + 1], s[block + 1..])
+    }
+    f.clear()
+    return f
+}
+up fn Filter.free[T](f: *Filter[T]) {
+    mem.free_array[T](f.plan.alloc, f.room.ptr, f.room.len)
+    f.plan.free()
+}
+
+/// Filters what comes next. `to` may be `from`.
+up fn Filter.run[T](f: *Filter[T], from: []T, to: []T) {
+    assert(to.len >= from.len)
+    let (block, bins) = (f.block, f.block + 1)
+    let (signal, work) = (f.room[0..2 * block], f.room[2 * block..4 * block])
+    let (older, now, sum) = (f.spectrum(0), f.spectrum(1), f.spectrum(2))
+    var done = 0
+    loop done < from.len {
+        let n = math.min(block - f.filled, from.len - done)
+        let at = block + f.filled
+        copy(^from[done], ^signal[at], n)
+        // The last block and this one, as much of it as has come and noughts after.
+        f.plan.forward(signal, now[0..bins], now[bins..])
+        copy(older.ptr, sum.ptr, 2 * bins)
+        add_products(now.ptr, f.spectrum(3).ptr, sum.ptr, bins, bins)
+        f.plan.back(sum[0..bins], sum[bins..], work)
+        copy(^work[at], ^to[done], n)
+        f.filled += n
+        done += n
+        if f.filled < block { continue }
+        f.filled = 0
+        copy(^signal[block], signal.ptr, block)
+        loop i in block..2 * block { signal[i] = 0.0 }
+        copy(now.ptr, f.spectrum(3 + f.parts + f.newest).ptr, 2 * bins)
+        // What the parts but the first will give to the next block: all of it has come.
+        loop i in 0..2 * bins { older[i] = 0.0 }
+        loop k in 1..f.parts {
+            let past = f.spectrum(3 + f.parts + (f.newest - k + 1 + f.parts) % f.parts)
+            add_products(past.ptr, f.spectrum(3 + k).ptr, older.ptr, bins, bins)
+        }
+        f.newest = (f.newest + 1) % f.parts
+    }
+}
+
+/// Every place of one row over the other: `out[i]` is the sum of all `a[j] b[i - j]`, `a.len + b.len - 1` numbers.
+/// `out` may be neither of them.
+up fn whole[T](alloc: mem.Allocator, a: []T, b: []T, out: []T) {
+    let (long, short) = if a.len >= b.len { (a, b) } else { (b, a) }
+    let n = a.len + b.len - 1
+    assert(short.len > 0 && out.len >= n)
+    if short.len <= SHORT {
+        loop i in 0..n { out[i] = 0.0 }
+        loop j in 0..short.len { add_times(long.ptr, short[j], ^out[j], long.len) }
+        return
+    }
+    let block = fourier.good(math.max(short.len, 512))
+    var f = Filter.new[T](alloc, short, block)
+    defer f.free()
+    f.run(long, out)
+    // And as many noughts as there is still to come, at most twice.
+    loop i in long.len..n { out[i] = 0.0 }
+    f.run(out[long.len..n], out[long.len..n])
+}
+/// How much `b` is like what lies in `a` from each place on: `out[i]` is the sum of all `a[i + j] b[j]`, for the
+/// `a.len - b.len + 1` places where it fits. The largest is where `b` is, if it is there. (*Correlation*.)
+up fn likeness[T](alloc: mem.Allocator, a: []T, b: []T, out: []T) {
+    let n = a.len - b.len + 1
+    assert(n > 0 && b.len > 0 && out.len >= n)
+    let row = mem.alloc_array[T](alloc, b.len + a.len + b.len - 1)
+    defer mem.free_array[T](alloc, row, b.len + a.len + b.len - 1)
+    loop i in 0..b.len { row[i] = b[b.len - 1 - i] }
+    let all = row[b.len..b.len + a.len + b.len - 1]
+    whole(alloc, a, row[0..b.len], all)
+    copy(^all[b.len - 1], out.ptr, n)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+test use std.testing
+
+test "one row over another, as the sums say" {
+    let alloc = &testing.alloc
+    var r = rand.Rng.new(330)
+    var (a, b, out) = ([0.0; 700], [0.0; 200], [0.0; 900])
+    loop i in 0..700 { a[i] = r.next_f64() - 0.5 }
+    loop i in 0..200 { b[i] = r.next_f64() - 0.5 }
+    loop size in [[1, 1], [700, 3], [5, 90], [700, 40], [300, 100], [100, 200], [700, 200], [199, 199]][..] {
+        let (n, m) = (size[0], size[1])
+        whole(alloc, a[0..n], b[0..m], out[..])
+        loop i in 0..n + m - 1 {
+            var sum = 0.0
+            loop j in math.max(0, i - m + 1)..math.min(n, i + 1) { sum += a[j] * b[i - j] }
+            assert(math.abs(out[i] - sum) < 1e-14)
+        }
+    }
+    copy(^a[333], ^b[0], 90)
+    likeness(alloc, a[..], b[0..90], out[..])
+    var most = 0
+    loop i in 0..611 { if out[i] > out[most] { most = i } }
+    assert(most == 333)
+}
+
+test "the same in pieces of any length, and nothing late" {
+    let alloc = &testing.alloc
+    var r = rand.Rng.new(331)
+    var (a, b, out, all) = ([0.0; 600], [0.0; 170], [0.0; 600], [0.0; 769])
+    loop i in 0..600 { a[i] = r.next_f64() - 0.5 }
+    loop i in 0..170 { b[i] = r.next_f64() - 0.5 }
+    whole(alloc, a[..], b[..], all[..])
+    loop block in [1, 7, 16, 32, 64, 170, 256][..] {
+        var f = Filter.new[f64](alloc, b[..], block)
+        defer f.free()
+        loop _ in 0..2 {
+            out = a
+            var at = 0
+            loop at < 600 {
+                let n = math.min(r.next_range(1, 40), 600 - at)
+                f.run(out[at..at + n], out[at..at + n])
+                at += n
+            }
+            loop i in 0..600 { assert(math.abs(out[i] - all[i]) < 1e-14) }
+            f.clear()
+        }
+    }
+}

@@ -1,0 +1,671 @@
+//! What a thing depends on, and by how much, from cases that stray: a line, a curve or several numbers at once.
+//!
+//!     let l = regress.line(xs, ys)                         // null with fewer than 3, or all xs equal
+//!     l.slope  l.at(10.0)                                  // 2.1 more for each 1, and what to expect at 10
+//!     l.slope_range(0.95)  l.next(10.0, 0.95)              // between what the slope lies, and a next case at 10
+//!     let s = regress.steady(alloc, xs, ys, 0.95)          // the same line where a quarter of the cases may be wild
+//!     var m = regress.many(alloc, table, ys)               // from a row of numbers for each case
+//!     m.by[0]  m.by[1]  m.range(1, 0.95)  m.at(row)        // the height, and how much the first number adds
+//!
+//! A range says between what the number lies if the shape is right and the cases stray alike and by themselves; look at what is left over. That one goes with the other
+//! does not say that it comes of it.
+//!
+//! `many_steady` for wild cases, `yes_no` for whether, `counts` for how often; `polynomial` for a bend, `rising` for what only goes up. For a curve
+//! of any other formula: `solve/minimum`'s `fit`.
+
+use std.math
+use std.mem
+use std.sort
+use kit.math.matrix
+use kit.math.matrix.least
+use kit.math.matrix.linear
+use kit.math.special
+use kit.math.stats
+use distribution
+
+// ---------------------------------------------------------------------------
+// A line
+// ---------------------------------------------------------------------------
+
+/// `height + slope x`. `slope_off` and `height_off` are how far each strays (their standard errors), `left` how far the cases do from the line, `share` how much of their
+/// unevenness it explains, from 0 to 1 (R squared).
+up type Line = { slope: f64, height: f64, slope_off: f64, height_off: f64, left: f64, share: f64, count: f64, middle: f64, squares: f64 }
+/// The line with the least squares of what is left over. Null for fewer than 3 or if all of `xs` are equal.
+up fn line(xs: []f64, ys: []f64) -> ?Line {
+    assert(xs.len == ys.len)
+    let n = xs.len as f64
+    let (a, b) = (stats.mean(xs), stats.mean(ys))
+    if a == null || b == null || xs.len < 3 { return null }
+    var (xx, xy, yy) = (0.0, 0.0, 0.0)
+    loop i, x in xs {
+        let (p, q) = (x - a, ys[i] - b)
+        xx += p * p
+        xy += p * q
+        yy += q * q
+    }
+    if !(xx > 0.0) { return null }
+    let slope = xy / xx
+    var rest = 0.0
+    loop i, x in xs {
+        let d = ys[i] - b - slope * (x - a)
+        rest += d * d
+    }
+    let left = math.sqrt(rest / (n - 2.0))
+    return Line { slope, height: b - slope * a, slope_off: left / math.sqrt(xx), height_off: left * math.sqrt(1.0 / n + a * a / xx), left, share: if yy > 0.0 { 1.0 - rest / yy } else { 1.0 }, count: n, middle: a, squares: xx }
+}
+up fn Line.at(l: *Line, x: f64) -> f64 { return l.height + l.slope * x }
+fn Line.reach(l: *Line, level: f64) -> f64 { return distribution.Student { free: l.count - 2.0 }.inverse_above(0.5 * (1.0 - level)) }
+fn around(x: f64, by: f64) -> (f64, f64) { return (x - by, x + by) }
+/// Between what the true slope lies, with a sureness of `level`.
+up fn Line.slope_range(l: *Line, level: f64) -> (f64, f64) { return around(l.slope, l.reach(level) * l.slope_off) }
+/// Between what the true line lies at `x`.
+up fn Line.range(l: *Line, x: f64, level: f64) -> (f64, f64) { return around(l.at(x), l.reach(level) * l.left * math.sqrt(1.0 / l.count + (x - l.middle) * (x - l.middle) / l.squares)) }
+/// Between what a next case at `x` lies, which strays from the line as the others do.
+up fn Line.next(l: *Line, x: f64, level: f64) -> (f64, f64) { return around(l.at(x), l.reach(level) * l.left * math.sqrt(1.0 + 1.0 / l.count + (x - l.middle) * (x - l.middle) / l.squares)) }
+/// How often chance alone would show a slope as steep, were there none.
+up fn Line.chance(l: *Line) -> f64 { return if l.slope_off > 0.0 { 2.0 * distribution.Student { free: l.count - 2.0 }.above(math.abs(l.slope / l.slope_off)) } else { 0.0 } }
+
+// Sorts, and counts the pairs that stood the wrong way round.
+fn turned(xs: ^f64, spare: ^f64, n: i64) -> i64 {
+    if n < 12 {
+        var count = 0
+        loop i in 1..n {
+            let x = xs[i]
+            var j = i
+            loop j > 0 && xs[j - 1] > x {
+                xs[j] = xs[j - 1]
+                j -= 1
+            }
+            xs[j] = x
+            count += i - j
+        }
+        return count
+    }
+    let half = n / 2
+    let right = ^xs[half]
+    var count = turned(xs, spare, half) + turned(right, spare, n - half)
+    if xs[half - 1] <= right[0] { return count }
+    mem.copy_bytes(spare as ^u8, xs as ^u8, half * 8)
+    var (i, j, k) = (0, 0, 0)
+    loop i < half {
+        if j == n - half || spare[i] <= right[j] {
+            xs[k] = spare[i]
+            i += 1
+        } else {
+            xs[k] = right[j]
+            j += 1
+            count += half - i
+        }
+        k += 1
+    }
+    return count
+}
+
+/// `height + slope x`, and between what the slope lies.
+up type Steady = { slope: f64, height: f64, lo: f64, hi: f64 }
+up fn Steady.at(s: *Steady, x: f64) -> f64 { return s.height + s.slope * x }
+/// The line whose slope is the median of the slopes between all pairs, with half the cases above it (Theil and Sen's): it stays though 29 in 100 of them are wild. The slope is within
+/// `lo` and `hi` with a sureness of `level`. To rounding, in n log n times some 50. Null for fewer than 2 or if all of `xs` are equal.
+up fn steady(alloc: mem.Allocator, xs: []f64, ys: []f64, level: f64) -> ?Steady {
+    assert(xs.len == ys.len)
+    let n = xs.len
+    if n < 2 { return null }
+    let at = mem.alloc_array[(f64, f64)](alloc, n)
+    defer mem.free_array[(f64, f64)](alloc, at, n)
+    let room = mem.alloc_array[f64](alloc, 2 * n)
+    defer mem.free_array[f64](alloc, room, 2 * n)
+    loop i, x in xs { at[i] = (x, ys[i]) }
+    sort.quicksort(at[0..n], fn(a: (f64, f64), b: (f64, f64)) -> i64 { return if a.0 < b.0 { -1 } else if a.0 > b.0 { 1 } else if a.1 < b.1 { -1 } else if a.1 > b.1 { 1 } else { 0 } })
+    // From the middle, so that no digits are lost to where they lie.
+    let middle = at[n / 2].0
+    loop i in 0..n { at[i].0 -= middle }
+    // The steepest up and down between neighbours, beyond which no pair is, and how many pairs are upright.
+    var (lo, hi, upright, wrong) = (math.INF, -math.INF, 0, 0.0)
+    var (start, before, m) = (0, -1, n as f64)
+    var ties = 0.0
+    loop i in 1..n + 1 {
+        if i < n && at[i].0 == at[start].0 { continue }
+        let t = i - start
+        upright += t * (t - 1) / 2
+        ties += (t * (t - 1) * (2 * t + 5)) as f64
+        if before >= 0 {
+            let step = at[start].0 - at[start - 1].0
+            lo = math.min(lo, (at[start].1 - at[start - 1].1) / step)
+            hi = math.max(hi, (at[i - 1].1 - at[before].1) / step)
+        }
+        before = start
+        start = i
+    }
+    let pairs = n * (n - 1) / 2 - upright
+    if pairs == 0 { return null }
+    // The slope that `k` others are less than.
+    let slope_at = fn(at: ^(f64, f64), room: ^f64, n: i64, k: i64, lo: f64, hi: f64) -> f64 {
+        var (a, b) = (lo, hi)
+        loop _ in 0..200 {
+            let s = 0.5 * a + 0.5 * b
+            if s <= a || s >= b { break }
+            loop i in 0..n { room[i] = at[i].1 - s * at[i].0 }
+            // Those with one x are not a pair, so they are put in order.
+            var start = 0
+            loop i in 1..n + 1 {
+                if i < n && at[i].0 == at[start].0 { continue }
+                if i - start > 1 { _ = turned(^room[start], ^room[n], i - start) }
+                start = i
+            }
+            if turned(room, ^room[n], n) > k { b = s } else { a = s }
+        }
+        return b
+    }
+    let half = pairs / 2
+    let above = slope_at(at, room, n, half, lo, hi)
+    let slope = if pairs % 2 == 1 { above } else { 0.5 * above + 0.5 * slope_at(at, room, n, half - 1, lo, hi) }
+    // How far the count of pairs that rise strays, as in Kendall's.
+    loop i in 0..n { room[i] = at[i].1 }
+    _ = turned(room, ^room[n], n)
+    var row = 1
+    loop i in 1..n + 1 {
+        if i < n && room[i] == room[i - 1] { row += 1 } else {
+            ties += (row * (row - 1) * (2 * row + 5)) as f64
+            row = 1
+        }
+    }
+    let wide = -special.normal_quantile(0.5 * (1.0 - level)) * math.sqrt(math.max(m * (m - 1.0) * (2.0 * m + 5.0) - ties, 0.0) / 18.0)
+    let first = math.max(math.round(0.5 * (pairs as f64 - wide)) as i64 - 1, 0)
+    let last = math.min(math.round(0.5 * (pairs as f64 + wide)) as i64, pairs - 1)
+    loop i in 0..n { room[i] = at[i].1 - slope * at[i].0 }
+    let height = stats.median(alloc, room[0..n])
+    if height == null { return null }
+    return Steady { slope, height: height - slope * middle, lo: slope_at(at, room, n, first, lo, hi), hi: slope_at(at, room, n, last, lo, hi) }
+}
+
+// ---------------------------------------------------------------------------
+// From many numbers
+// ---------------------------------------------------------------------------
+
+/// What a model gives is the sum of `by` times the numbers: the mean itself, its log odds, or its logarithm.
+up type Kind: u8 =
+    | Plain
+    | YesNo
+    | Counts
+
+/// `by[0]` is the height, `by[1 + j]` what 1 more of the number in column `j` adds; `off` how far each strays, and `spread` how they stray together. `left` is how far cases stray from it, for `YesNo` and
+/// `Counts` the deviance, and `share` how much of all unevenness it explains. `freedom` is how many cases there are more than numbers. `settled` is false if it did not come to rest:
+/// then some of `by` is without end, as where a number tells every yes from every no.
+up type Model = { kind: Kind, by: []f64, off: []f64, spread: matrix.Matrix[f64], left: f64, share: f64, freedom: f64, settled: bool }
+up fn Model.free(m: *Model, alloc: mem.Allocator) {
+    mem.free_array[f64](alloc, m.by.ptr, m.by.len)
+    mem.free_array[f64](alloc, m.off.ptr, m.off.len)
+    m.spread.free(alloc)
+}
+fn Model.sum(m: *Model, row: []f64) -> f64 {
+    assert(row.len == m.by.len - 1)
+    var sum = m.by[0]
+    loop j, x in row { sum += m.by[j + 1] * x }
+    return sum
+}
+fn mean_of(kind: Kind, sum: f64) -> f64 {
+    return match kind {
+        Plain => sum,
+        YesNo => 1.0 / (1.0 + math.exp(-sum)),
+        Counts => math.exp(sum),
+    }
+}
+/// What to expect of a case with these numbers: for `YesNo` the chance of a yes.
+up fn Model.at(m: *Model, row: []f64) -> f64 { return mean_of(m.kind, m.sum(row)) }
+fn Model.reach(m: *Model, level: f64) -> f64 { return if m.kind == Kind.Plain { distribution.Student { free: m.freedom }.inverse_above(0.5 * (1.0 - level)) } else { -special.normal_quantile(0.5 * (1.0 - level)) } }
+/// Between what the true `by[i]` lies, with a sureness of `level`.
+up fn Model.range(m: *Model, i: i64, level: f64) -> (f64, f64) { return around(m.by[i], m.reach(level) * m.off[i]) }
+/// How often chance alone would show `by[i]` as large, were it 0.
+up fn Model.chance(m: *Model, i: i64) -> f64 {
+    let z = math.abs(m.by[i] / m.off[i])
+    return 2.0 * (if m.kind == Kind.Plain { distribution.Student { free: m.freedom }.above(z) } else { special.normal_cdf(-z) })
+}
+fn Model.doubt(m: *Model, row: []f64) -> f64 {
+    var sum = 0.0
+    loop i in 0..m.by.len { loop j in 0..m.by.len { sum += m.spread.get(i, j) * (if i == 0 { 1.0 } else { row[i - 1] }) * (if j == 0 { 1.0 } else { row[j - 1] }) } }
+    return sum
+}
+/// Between what the mean of all such cases lies.
+up fn Model.mean_range(m: *Model, row: []f64, level: f64) -> (f64, f64) {
+    let (a, b) = around(m.sum(row), m.reach(level) * math.sqrt(m.doubt(row)))
+    return (mean_of(m.kind, a), mean_of(m.kind, b))
+}
+/// Between what a next such case lies, for `many`.
+up fn Model.next(m: *Model, row: []f64, level: f64) -> (f64, f64) { return around(m.sum(row), m.reach(level) * math.sqrt(m.doubt(row) + m.left * m.left)) }
+
+// The room one step after another works in: the cases as they are weighed, and what is wanted of each.
+type Work = { rows: matrix.Matrix[f64], want: matrix.Matrix[f64], alloc: mem.Allocator }
+fn Work.new(alloc: mem.Allocator, rows: i64, cols: i64) -> Work { return Work { rows: matrix.Matrix.new[f64](alloc, rows, cols), want: matrix.Matrix.new[f64](alloc, rows, 1), alloc } }
+fn Work.free(w: *Work) {
+    w.rows.free(w.alloc)
+    w.want.free(w.alloc)
+}
+// Case `i` with its weight's root.
+fn Work.put(w: *Work, x: matrix.Matrix[f64], i: i64, root: f64, want: f64) {
+    w.rows.set(i, 0, root)
+    loop j in 0..x.cols { w.rows.set(i, j + 1, root * x.get(i, j)) }
+    w.want.set(i, 0, root * want)
+}
+// The nearest answer to `by`, and how it strays for a spread of 1 to `spread` if that is wanted. False where a column says nothing new.
+fn Work.solve(w: *Work, by: []f64, spread: ?matrix.Matrix[f64]) -> bool {
+    let k = by.len
+    var q = least.Qr.of[f64](w.alloc, w.rows)
+    defer q.free(w.alloc)
+    if q.rank < k { return false }
+    let r = q.m.block(0, 0, k, k)
+    q.turn(w.want)
+    linear.upper(r, w.want.block(0, 0, k, 1), false)
+    loop i in 0..k { by[q.cols[i] as i64] = w.want.get(i, 0) }
+    if spread != null {
+        var (one, in_order) = (matrix.Matrix.new[f64](w.alloc, k, k), matrix.Matrix.new[f64](w.alloc, k, k))
+        defer one.free(w.alloc)
+        defer in_order.free(w.alloc)
+        one.identity()
+        linear.upper(r, one, false)
+        loop i in 0..k { in_order.row(q.cols[i] as i64).put(one.row(i)) }
+        matrix.mul(spread, in_order, in_order.mirror())
+    }
+    return true
+}
+fn empty(alloc: mem.Allocator, kind: Kind, k: i64, freedom: f64) -> Model {
+    return Model { kind, by: mem.alloc_array[f64](alloc, k)[0..k], off: mem.alloc_array[f64](alloc, k)[0..k], spread: matrix.Matrix.new[f64](alloc, k, k), left: 0.0, share: 0.0, freedom, settled: true }
+}
+// From a spread for 1 to the true one.
+fn Model.scale(m: *Model, by: f64) {
+    m.spread.scale(by)
+    loop i in 0..m.by.len { m.off[i] = math.sqrt(m.spread.get(i, i)) }
+}
+fn unevenness(ys: []f64) -> f64 {
+    let v = stats.variance(ys)
+    return if v == null { 0.0 } else { v * ys.len as f64 }
+}
+
+/// What `ys` depend on: `x` has a row for each case and a column for each number, and a height is always added. The least squares of what is left over. Null if there are no more
+/// cases than numbers, or a column says nothing that the others do not.
+up fn many(alloc: mem.Allocator, x: matrix.Matrix[f64], ys: []f64) -> ?Model {
+    let (n, k) = (x.rows, x.cols + 1)
+    assert(ys.len == n)
+    if n <= k { return null }
+    var w = Work.new(alloc, n, k)
+    defer w.free()
+    loop i in 0..n { w.put(x, i, 1.0, ys[i]) }
+    var m = empty(alloc, Kind.Plain, k, (n - k) as f64)
+    if !w.solve(m.by, m.spread) {
+        m.free(alloc)
+        return null
+    }
+    // What the turn left below is what no answer reaches.
+    var rest = 0.0
+    loop i in k..n { rest += w.want.get(i, 0) * w.want.get(i, 0) }
+    let all = unevenness(ys)
+    m.left = math.sqrt(rest / m.freedom)
+    m.share = if all > 0.0 { math.max(1.0 - rest / all, 0.0) } else { 1.0 }
+    m.scale(m.left * m.left)
+    return m
+}
+
+/// `many` where some of `ys` are wild: what strays by more than 1.345 spreads counts by its distance and not by its square (Huber's). `left` is the spread by the median, so that the wild ones do not
+/// show in it. A case whose numbers in `x` are wild still pulls; for one number `steady` stands that too.
+up fn many_steady(alloc: mem.Allocator, x: matrix.Matrix[f64], ys: []f64) -> ?Model {
+    let start = many(alloc, x, ys)
+    if start == null { return null }
+    var m = start
+    let (n, k) = (x.rows, x.cols + 1)
+    var w = Work.new(alloc, n, k)
+    defer w.free()
+    let room = mem.alloc_array[f64](alloc, 2 * n + k)
+    defer mem.free_array[f64](alloc, room, 2 * n + k)
+    let (rest, far, by) = (room[0..n], ^room[n], ^room[2 * n])
+    let limit = 1.345
+    var last = math.INF
+    m.settled = false
+    loop round in 0..200 {
+        loop i in 0..n {
+            var sum = m.by[0]
+            loop j in 0..x.cols { sum += m.by[j + 1] * x.get(i, j) }
+            rest[i] = ys[i] - sum
+            far[i] = math.abs(rest[i])
+        }
+        let middle = stats.median(alloc, far[0..n])
+        if middle == null { break }
+        // A normal spread's median distance is 0.6745 of it.
+        m.left = middle / 0.6744897501960817
+        if !(m.left > 0.0) || m.settled { break }
+        loop i in 0..n { w.put(x, i, math.sqrt(math.min(limit * m.left / math.max(far[i], 1e-300), 1.0)), ys[i]) }
+        if !w.solve(by[0..k], null) { break }
+        // At rest when no case moves by a millionth of a millionth of the spread.
+        var moved = 0.0
+        loop i in 0..n {
+            var d = by[0] - m.by[0]
+            loop j in 0..x.cols { d += (by[j + 1] - m.by[j + 1]) * x.get(i, j) }
+            moved = math.max(moved, math.abs(d))
+        }
+        loop i in 0..k { m.by[i] = by[i] }
+        m.settled = moved <= 1e-10 * m.left
+    }
+    // How they stray, by what of each counts (Huber's first way).
+    var (inside, squares, all) = (0.0, 0.0, 0.0)
+    let c = n as f64
+    loop i in 0..n {
+        if far[i] <= limit * m.left { inside += 1.0 / c }
+        let d = math.min(far[i], limit * m.left)
+        squares += d * d
+        w.put(x, i, 1.0, 0.0)
+    }
+    _ = w.solve(by[0..k], m.spread)
+    let more = 1.0 + k as f64 / c * (1.0 - inside) / inside
+    m.scale(squares / m.freedom / (inside * inside) * more * more)
+    // Of all unevenness, by what counts too.
+    let y = stats.median(alloc, ys)
+    if y != null {
+        loop i in 0..n {
+            let d = math.min(math.abs(ys[i] - y), limit * m.left)
+            all += (2.0 * math.abs(ys[i] - y) - d) * d
+            let e = math.min(far[i], limit * m.left)
+            rest[i] = (2.0 * far[i] - e) * e
+        }
+    }
+    m.share = if all > 0.0 { math.clamp(1.0 - stats.total(rest) / all, 0.0, 1.0) } else { 1.0 }
+    return m
+}
+
+// How unlikely `y` is where `mean` is to be expected, twice its logarithm, over that of what fits best.
+fn deviance(kind: Kind, y: f64, sum: f64) -> f64 {
+    if kind == Kind.YesNo { return 2.0 * ((if y > 0.0 { y * (math.ln(y) + special.log1p_exp(-sum)) } else { 0.0 }) + (if y < 1.0 { (1.0 - y) * (math.log1p(-y) + special.log1p_exp(sum)) } else { 0.0 })) }
+    return 2.0 * ((if y > 0.0 { y * (math.ln(y) - sum) } else { 0.0 }) - y + math.exp(sum))
+}
+fn general(alloc: mem.Allocator, kind: Kind, x: matrix.Matrix[f64], ys: []f64, hold: f64) -> ?Model {
+    let (n, k) = (x.rows, x.cols + 1)
+    let fine = ys.len == n && hold >= 0.0
+    assert(fine)
+    if n <= k { return null }
+    // What holds `by` small are so many cases more.
+    var w = Work.new(alloc, n + x.cols, k)
+    defer w.free()
+    let room = mem.alloc_array[f64](alloc, k)
+    defer mem.free_array[f64](alloc, room, k)
+    let by = room[0..k]
+    var m = empty(alloc, kind, k, (n - k) as f64)
+    let y = stats.mean(ys)
+    if y == null { return null }
+    let start = if kind == Kind.YesNo { math.ln(y / (1.0 - y)) } else { math.ln(y) }
+    if !math.is_finite(start) {
+        m.free(alloc)
+        return null
+    }
+    var none = 0.0
+    loop i in 0..n { none += deviance(kind, ys[i], start) }
+    loop i in 0..k { m.by[i] = if i == 0 { start } else { 0.0 } }
+    m.left = none
+    m.settled = false
+    var cost = none
+    loop round in 0..100 {
+        loop i in 0..n {
+            var sum = m.by[0]
+            loop j in 0..x.cols { sum += m.by[j + 1] * x.get(i, j) }
+            let mean = mean_of(kind, sum)
+            let wide = math.max(if kind == Kind.YesNo { mean * (1.0 - mean) } else { mean }, 1e-300)
+            w.put(x, i, math.sqrt(wide), sum + (ys[i] - mean) / wide)
+        }
+        loop i in 0..x.cols {
+            loop j in 0..k { w.rows.set(n + i, j, if j == i + 1 { math.sqrt(hold) } else { 0.0 }) }
+            w.want.set(n + i, 0, 0.0)
+        }
+        if !w.solve(by, m.spread) {
+            // Nothing new in a column: from the start, or because every case is as good as sure.
+            if round > 0 { break }
+            m.free(alloc)
+            return null
+        }
+        // Half the step while it makes it worse.
+        var (left, now) = (0.0, math.INF)
+        loop halving in 0..40 {
+            left = 0.0
+            now = 0.0
+            loop i in 0..n {
+                var sum = by[0]
+                loop j in 0..x.cols { sum += by[j + 1] * x.get(i, j) }
+                left += deviance(kind, ys[i], sum)
+            }
+            loop j in 1..k { now += hold * by[j] * by[j] }
+            now += left
+            if now <= cost * (1.0 + 1e-12) + 1e-12 { break }
+            loop j in 0..k { by[j] = 0.5 * (by[j] + m.by[j]) }
+        }
+        loop j in 0..k { m.by[j] = by[j] }
+        let less = cost - now
+        cost = now
+        m.left = left
+        if math.abs(less) <= 1e-13 * (now + 0.1) {
+            m.settled = left > 1e-9 * none || hold > 0.0
+            break
+        }
+    }
+    m.share = if none > 0.0 { 1.0 - m.left / none } else { 1.0 }
+    m.scale(1.0)
+    return m
+}
+/// Whether: each of `ys` is 1 for yes or 0 for no, or a share between (*logistic regression*). `exp(by[1 + j])` is by what 1 more of a number multiplies the odds. `hold` keeps the numbers small, at that cost for
+/// each one's square: 0 for none, or a little where few cases or a number that tells all apart would send them off without end. Null as for `many`, or if all are yes or all no.
+up fn yes_no(alloc: mem.Allocator, x: matrix.Matrix[f64], ys: []f64, hold: f64) -> ?Model { return general(alloc, Kind.YesNo, x, ys, hold) }
+/// How often: each of `ys` is a count, 0 and up (*Poisson regression*). `exp(by[1 + j])` is by what 1 more of a number multiplies it. `hold` as for `yes_no`. If `left` is far above `freedom`, the counts stray more than
+/// chance has them, and the ranges are too narrow by the root of how much.
+up fn counts(alloc: mem.Allocator, x: matrix.Matrix[f64], ys: []f64, hold: f64) -> ?Model { return general(alloc, Kind.Counts, x, ys, hold) }
+
+// ---------------------------------------------------------------------------
+// Curves
+// ---------------------------------------------------------------------------
+
+/// `model.by[i]` is for `((x - middle) / wide)^i`, by which it is found to nearly every digit even of high degree.
+up type Polynomial = { model: Model, middle: f64, wide: f64 }
+up fn Polynomial.free(p: *Polynomial, alloc: mem.Allocator) { p.model.free(alloc) }
+/// The curve of that degree with the least squares of what is left over. Null for as few points as `degree + 1` or fewer. A high degree swings between the points: more than some 5 is seldom wise.
+up fn polynomial(alloc: mem.Allocator, xs: []f64, ys: []f64, degree: i64) -> ?Polynomial {
+    assert(xs.len == ys.len && degree >= 0)
+    var (lo, hi) = (math.INF, -math.INF)
+    loop x in xs {
+        lo = math.min(lo, x)
+        hi = math.max(hi, x)
+    }
+    if !(hi > lo) || !math.is_finite(hi - lo) { return null }
+    let (middle, wide) = (0.5 * lo + 0.5 * hi, 0.5 * (hi - lo))
+    var t = matrix.Matrix.new[f64](alloc, xs.len, degree)
+    defer t.free(alloc)
+    loop i, x in xs {
+        var y = 1.0
+        loop j in 0..degree {
+            y *= (x - middle) / wide
+            t.set(i, j, y)
+        }
+    }
+    let m = many(alloc, t, ys)
+    return if m == null { null } else { Polynomial { model: m, middle, wide } }
+}
+up fn Polynomial.at(p: *Polynomial, x: f64) -> f64 {
+    let t = (x - p.middle) / p.wide
+    var sum = 0.0
+    var i = p.model.by.len
+    loop i > 0 {
+        i -= 1
+        sum = sum * t + p.model.by[i]
+    }
+    return sum
+}
+fn Polynomial.doubt(p: *Polynomial, x: f64) -> f64 {
+    let (t, n) = ((x - p.middle) / p.wide, p.model.by.len)
+    // The powers of t are a row, and its products with itself powers again.
+    var (sum, a) = (0.0, 1.0)
+    loop i in 0..n {
+        var b = a
+        loop j in 0..n {
+            sum += p.model.spread.get(i, j) * b
+            b *= t
+        }
+        a *= t
+    }
+    return sum
+}
+/// Between what the true curve lies at `x`, with a sureness of `level`.
+up fn Polynomial.range(p: *Polynomial, x: f64, level: f64) -> (f64, f64) { return around(p.at(x), p.model.reach(level) * math.sqrt(p.doubt(x))) }
+/// Between what a next case at `x` lies.
+up fn Polynomial.next(p: *Polynomial, x: f64, level: f64) -> (f64, f64) { return around(p.at(x), p.model.reach(level) * math.sqrt(p.doubt(x) + p.model.left * p.model.left)) }
+
+/// The nearest list to `ys` that never falls, by least squares: stretches that do are levelled to their mean (*isotonic*). `weights` for each, or empty for all alike. For one that never rises give both the other
+/// way round. `out` may be `ys`.
+up fn rising(alloc: mem.Allocator, ys: []f64, weights: []f64, out: []f64) {
+    let n = ys.len
+    assert(out.len == n && (weights.len == n || weights.len == 0))
+    // Level stretches so far: each one's mean, weight and end.
+    let flat = mem.alloc_array[(f64, f64, i64)](alloc, n)
+    defer mem.free_array[(f64, f64, i64)](alloc, flat, n)
+    var count = 0
+    loop i, y in ys {
+        var (mean, weight) = (y, if weights.len == 0 { 1.0 } else { weights[i] })
+        loop count > 0 && flat[count - 1].0 >= mean {
+            count -= 1
+            let all = weight + flat[count].1
+            mean += (flat[count].0 - mean) * (if all > 0.0 { flat[count].1 / all } else { 0.5 })
+            weight = all
+        }
+        flat[count] = (mean, weight, i + 1)
+        count += 1
+    }
+    var i = 0
+    loop k in 0..count { loop i < flat[k].2 {
+        out[i] = flat[k].0
+        i += 1
+    } }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use std.rand
+
+test let A: [24]f64 = [5.38, 3.43, 3.69, 3.74, 9.87, 6.33, 6.74, 3.3, 6.8, 1.23, 0.52, 8.5, 0.09, 9.79, 8.27, 7.85, 0.48, 2.07, 8.5, 4.32, 6.27, 1.22, 1.86, 4.97]
+test let B: [24]f64 = [0.08, 0.28, -1.6, -1.73, 0.36, -0.86, 1.21, 0.39, 0.31, 0.21, 0.9, -0.15, 1.09, -0.53, -0.22, -0.68, 0.6, 0.04, -0.86, 2.0, -0.36, -0.12, 0.39, 1.75]
+test let Y: [24]f64 = [5.6, 4.4, 6.44, 5.54, 9.52, 8.31, 5.27, 3.66, 5.52, 1.17, 0.56, 8.92, -0.06, 10.17, 9.06, 8.66, 1.57, 4.12, 8.46, 3.08, 5.63, 2.92, 2.66, 3.0]
+test let WILD: [24]f64 = [5.6, 4.4, 6.44, 45.54, 9.52, 8.31, 5.27, 3.66, 5.52, 1.17, 0.56, -16.08, -0.06, 10.17, 9.06, 8.66, 1.57, 4.12, 8.46, 3.08, 5.63, 2.92, 2.66, 3.0]
+test let YES: [24]f64 = [0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+test let COUNTS: [24]f64 = [3.0, 2.0, 3.0, 5.0, 14.0, 5.0, 6.0, 0.0, 8.0, 1.0, 0.0, 11.0, 1.0, 11.0, 9.0, 6.0, 1.0, 1.0, 9.0, 2.0, 6.0, 2.0, 4.0, 4.0]
+test fn near(got: f64, want: f64, off: f64) -> bool { return math.abs(got - want) <= off * math.max(math.abs(want), 1e-3) }
+test fn both(got: (f64, f64), lo: f64, hi: f64, off: f64) -> bool { return near(got.0, lo, off) && near(got.1, hi, off) }
+test fn table() -> matrix.Matrix[f64] {
+    let t = matrix.Matrix.new[f64](&testing.alloc, 24, 2)
+    loop i in 0..24 {
+        t.set(i, 0, A[i])
+        t.set(i, 1, B[i])
+    }
+    return t
+}
+
+test "a line" {
+    let got = line(A[..], Y[..])
+    assert(got != null)
+    var l = got
+    // By SciPy.
+    assert(near(l.slope, 0.9042051644811302, 1e-12) && near(l.height, 0.8332283728535081, 1e-12) && near(l.slope_off, 0.07984251173059563, 1e-12) && near(l.height_off, 0.4530217725834626, 1e-12))
+    assert(near(l.share, 0.8535797340660471, 1e-12) && near(l.chance(), 1.1987569957356733e-10, 1e-10))
+    assert(both(l.range(4.0, 0.95), 3.9320367602735127, 4.968061301282545, 1e-11) && both(l.next(4.0, 0.95), 1.942779109566351, 6.957318951989707, 1e-11) && both(l.slope_range(0.95), 0.7386219297292367, 1.0697883992330237, 1e-11))
+    assert(line(A[0..2], Y[0..2]) == null && line([1.0; 5][..], A[0..5]) == null)
+}
+test "a steady line" {
+    let s = steady(&testing.alloc, A[..], WILD[..], 0.95)
+    // By SciPy; the two wild ones hardly move it.
+    assert(s != null && near(s.slope, 0.8657616892911011, 1e-12) && near(s.height, 1.0123076923076928, 1e-12) && near(s.lo, 0.6153846153846151, 1e-12) && near(s.hi, 1.0789473684210527, 1e-12))
+    // Many of one x and of one y.
+    var (a, b) = ([0.0; 24], [0.0; 24])
+    loop i in 0..24 {
+        a[i] = [5.0, 3.0, 4.0, 4.0, 10.0, 6.0, 7.0, 3.0, 7.0, 1.0, 1.0, 8.0, 0.0, 10.0, 8.0, 8.0, 0.0, 2.0, 8.0, 4.0, 6.0, 1.0, 2.0, 5.0][i]
+        b[i] = [6.0, 4.0, 6.0, 46.0, 10.0, 8.0, 5.0, 4.0, 6.0, 1.0, 1.0, -16.0, -0.0, 10.0, 9.0, 9.0, 2.0, 4.0, 8.0, 3.0, 6.0, 3.0, 3.0, 3.0][i]
+    }
+    let t = steady(&testing.alloc, a[..], b[..], 0.9)
+    assert(t != null && near(t.slope, 0.8571428571428571, 1e-12) && near(t.height, 1.4285714285714288, 1e-12) && near(t.lo, 0.6666666666666666, 1e-12) && near(t.hi, 1.0, 1e-12))
+    assert(steady(&testing.alloc, [2.0; 24][..], b[..], 0.9) == null)
+}
+test "from several numbers" {
+    var t = table()
+    defer t.free(&testing.alloc)
+    let got = many(&testing.alloc, t, Y[..])
+    assert(got != null)
+    var m = got
+    defer m.free(&testing.alloc)
+    // By the normal equations in NumPy.
+    assert(near(m.by[0], 1.3652024145055677, 1e-11) && near(m.by[1], 0.8172057627424816, 1e-11) && near(m.by[2], -1.0973223725289467, 1e-11))
+    assert(near(m.off[0], 0.265100826442191, 1e-11) && near(m.off[1], 0.04645494947918027, 1e-11) && near(m.off[2], 0.15676427128267892, 1e-11))
+    assert(near(m.left, 0.6631568172474201, 1e-11) && near(m.share, 0.9560723775770701, 1e-11) && near(m.chance(1), 4.800168478449244e-14, 1e-8))
+    let row = [4.0, -0.5]
+    assert(both(m.mean_range(row[..], 0.9), 4.881857673438063, 5.483515630041872, 1e-10) && both(m.next(row[..], 0.9), 4.002577175597135, 6.3627961278828, 1e-10))
+    // The same column twice, or no more cases than numbers.
+    loop i in 0..24 { t.set(i, 1, 2.0 * A[i]) }
+    assert(many(&testing.alloc, t, Y[..]) == null && many(&testing.alloc, t.block(0, 0, 3, 2), Y[0..3]) == null)
+}
+test "steady from several numbers" {
+    var t = table()
+    defer t.free(&testing.alloc)
+    let got = many_steady(&testing.alloc, t, WILD[..])
+    assert(got != null)
+    var m = got
+    defer m.free(&testing.alloc)
+    // By the same formulas in NumPy.
+    assert(m.settled && near(m.by[0], 1.7225761672076834, 1e-7) && near(m.by[1], 0.7674256172232016, 1e-7) && near(m.by[2], -1.3508302356394497, 1e-7))
+    assert(near(m.left, 0.5949875052758183, 1e-7) && near(m.off[0], 0.34405470897422974, 1e-7) && near(m.off[1], 0.06029043491856954, 1e-7) && near(m.off[2], 0.20345272573294182, 1e-7) && m.share > 0.3)
+}
+test fn go(got: ?Model, by: [3]f64, off: [3]f64, left: f64, share: f64) {
+    assert(got != null)
+    var m = got
+    loop i in 0..3 { assert(near(m.by[i], by[i], 1e-8) && near(m.off[i], off[i], 1e-6)) }
+    assert(m.settled && near(m.left, left, 1e-10) && near(m.share, share, 1e-10))
+    m.free(&testing.alloc)
+}
+test "whether, and how often" {
+    var t = table()
+    defer t.free(&testing.alloc)
+    // By Newton's steps in NumPy.
+    go(yes_no(&testing.alloc, t, YES[..], 0.0), [-3.971134404901038, 0.7623846977984741, -0.8390680912797175], [1.7333687161690368, 0.3130895564026879, 0.6103522611665892], 16.38990684828013, 0.5048995417482081)
+    go(yes_no(&testing.alloc, t, YES[..], 2.0), [-3.370444349506256, 0.6474695470648224, -0.49584144153688414], [1.3643457743657037, 0.2433036524321974, 0.43368027343037985], 16.849217471644774, 0.491024850316901)
+    go(counts(&testing.alloc, t, COUNTS[..], 0.0), [0.020604420297969515, 0.25830313983969944, -0.06762675153453916], [0.27253682189717027, 0.03695159009178612, 0.12231278202251912], 14.410402066487498, 0.8125819816266548)
+    // A number that tells every yes from every no.
+    var told = [0.0; 24]
+    loop i in 0..24 { told[i] = if A[i] > 5.0 { 1.0 } else { 0.0 } }
+    let far = yes_no(&testing.alloc, t, told[..], 0.0)
+    let held = yes_no(&testing.alloc, t, told[..], 1.0)
+    assert(far != null && held != null && !far.settled && held.settled)
+    var (a, b) = (far, held)
+    assert(b.at([9.0, 0.0][..]) > 0.9 && b.at([1.0, 0.0][..]) < 0.1)
+    a.free(&testing.alloc)
+    b.free(&testing.alloc)
+    assert(yes_no(&testing.alloc, t, [1.0; 24][..], 0.0) == null)
+}
+test "a bent line" {
+    let got = polynomial(&testing.alloc, A[..], Y[..], 3)
+    assert(got != null)
+    var p = got
+    // By NumPy.
+    assert(near(p.at(6.0), 5.993465312372004, 1e-10) && both(p.range(6.0, 0.95), 5.171630395255524, 6.815300229488485, 1e-9))
+    p.free(&testing.alloc)
+    // Far from 0 and of high degree it finds what made the points.
+    var (xs, ys) = ([0.0; 40], [0.0; 40])
+    loop i in 0..40 {
+        xs[i] = 2000.0 + i as f64
+        let t = (i as f64 - 20.0) / 20.0
+        ys[i] = t * t * t * t * t * t * t - 3.0 * t
+    }
+    let high = polynomial(&testing.alloc, xs[..], ys[..], 9)
+    assert(high != null)
+    var q = high
+    loop i in 0..40 { assert(math.abs(q.at(xs[i]) - ys[i]) < 1e-13) }
+    q.free(&testing.alloc)
+}
+test "only rising" {
+    var out = [0.0; 12]
+    let y = [-0.38, 0.1, -0.51, 2.33, 1.48, 0.13, 2.43, 2.13, 1.45, 2.49, 2.3, 1.07]
+    let w = [0.7, 0.9, 0.9, 1.5, 1.3, 1.9, 1.1, 2.2, 2.9, 2.5, 1.9, 1.1]
+    // By SciPy.
+    rising(&testing.alloc, y[..], y[0..0], out[..])
+    loop i, x in [-0.38, -0.20500000000000002, -0.20500000000000002, 1.3133333333333332, 1.3133333333333332, 1.3133333333333332, 1.9783333333333335, 1.9783333333333335, 1.9783333333333335, 1.9783333333333335, 1.9783333333333335, 1.9783333333333335][..] { assert(near(out[i], x, 1e-12)) }
+    rising(&testing.alloc, y[..], w[..], out[..])
+    loop i, x in [-0.38, -0.205, -0.205, 1.2055319148936172, 1.2055319148936172, 1.2055319148936172, 1.8651612903225807, 1.8651612903225807, 1.8651612903225807, 2.1403636363636362, 2.1403636363636362, 2.1403636363636362][..] { assert(near(out[i], x, 1e-12)) }
+}

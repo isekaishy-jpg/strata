@@ -126,7 +126,7 @@ impl Maker {
                 };
                 Instr::Store { addr, val, size }
             }
-            9 => Instr::MemCopy { dst: self.int(out), src: self.int(out), size: self.r.of(&[0, 1, 8, 15, 16, 24, 40, 63, 64, 65, 128, 129, 400]), over: self.r.of(&[false, true]) },
+            9 => Instr::MemCopy { dst: self.int(out), src: self.int(out), size: self.r.of(&[0, 1, 8, 15, 16, 24, 40, 63, 64, 65, 128, 129, 400]), over: self.r.of(&[false, true]), by_32: self.r.of(&[false, true]) },
             10 => Instr::MemZero { dst: self.int(out), size: self.r.of(&[0, 1, 8, 15, 16, 24, 40, 128, 129, 400]) },
             11 | 12 => Instr::AddImm { src: self.int(out), imm: self.r.of(&[0, 1, -8, 100_000]), dst: self.result(IrTy::I64) },
             13 => Instr::MulImm { src: self.int(out), imm: self.r.of(&[3, -7, 1000]), dst: self.result(IrTy::I64) },
@@ -171,7 +171,7 @@ impl Maker {
                 Instr::FloatCast { src: self.read(&[from], out), to_f32, dst: self.result(to) }
             }
             40..=44 => {
-                let whole = self.r.of(&[MathOp::MulHighSigned, MathOp::DivWide, MathOp::Swap, MathOp::AndNot, MathOp::AddOver, MathOp::SubOver, MathOp::MulOver, MathOp::MulOverUnsigned, MathOp::Sum, MathOp::Low, MathOp::Carry, MathOp::Borrow]);
+                let whole = self.r.of(&[MathOp::MulHighSigned, MathOp::DivWide, MathOp::Swap, MathOp::Bools, MathOp::Mask, MathOp::AndNot, MathOp::AddOver, MathOp::SubOver, MathOp::MulOver, MathOp::MulOverUnsigned, MathOp::Sum, MathOp::Low, MathOp::Carry, MathOp::Borrow]);
                 let of = |ty: IrTy| (ty, if ty == IrTy::I64 { [MathOp::Popcnt, MathOp::Clz, MathOp::MulHigh, whole] } else { [MathOp::Fma; 4] });
                 let (ty, ops) = match self.r.below(8) {
                     0 => of(IrTy::I64),
@@ -260,7 +260,8 @@ impl Maker {
                 }
                 Instr::Select { dst: self.result(IrTy::I64), cond, yes, no }
             }
-            // A number read from memory by what it is for, its address worked out on the way there.
+            // A number read from memory by what it is for, or one written there, its address worked out on
+            // the way there.
             38 | 39 => {
                 let (base, index) = (self.int(out), self.int(out));
                 let mut addr = base;
@@ -292,6 +293,9 @@ impl Maker {
                     IrTy::F64 => MemSize::F64,
                     IrTy::Wide { .. } => unreachable!("a made-up program has no lanes"),
                 };
+                if self.r.below(3) == 0 {
+                    return out.push(Instr::Store { addr, val: other, size });
+                }
                 out.push(Instr::Load { dst: loaded, addr, size, signed });
                 let (lhs, rhs) = if self.r.yes() { (loaded, other) } else { (other, loaded) };
                 let op = self.r.of(&[BinaryOp::Eq, BinaryOp::Lt, BinaryOp::Add, BinaryOp::Sub, BinaryOp::Mul]);
@@ -388,7 +392,8 @@ fn the_allocator_passes_its_checks_on_functions_made_up_at_random() {
         let program = IrProgram {
             unworked: Default::default(),
             strings: Vec::new(),
-            externs: vec![IrExtern { id: 0, dll: "kernel32.dll".to_string(), name: "Sleep".to_string() }],
+            embedded: Default::default(),
+            externs: vec![IrExtern { id: 0, dll: "kernel32.dll".to_string(), name: "Sleep".to_string(), own: None }],
             globals: Vec::new(),
             functions: vec![f.clone()],
             entry_fn: None,
@@ -398,6 +403,12 @@ fn the_allocator_passes_its_checks_on_functions_made_up_at_random() {
             trace_stop: None,
             trace_stop_from: None,
             stops: Vec::new(),
+            crashed: None,
+            panicked: None,
+            show: None,
+            dlls: Vec::new(),
+            load: None,
+            load_for_objects: false,
         };
         // Either check stops the compiler, naming the function: `made_up(seed)` makes it again.
         let written = super::codegen_dll(&program);

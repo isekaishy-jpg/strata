@@ -203,19 +203,12 @@ fn report_run(test: Option<(&str, usize, Option<&str>)>, ran: &Ran, replay: Stri
     if !run.leaks.is_empty() && !run.replay.contains(" --exact") {
         run.replay = run.replay.replacen(" --memory", " --memory --exact", 1).replacen(" --threads", " --threads --exact", 1);
     }
-    // What the test said when it stopped: its last line before the stack `--debug` writes after
-    // it (BUG 263), not the last frame of that stack.
-    let said = || {
-        let all = format!("{}{}", ran.out, ran.err);
-        let before = all.split("the stack, innermost first:").next().unwrap_or(&all).to_string();
-        // An assert's explanation follows it indented (`  1 + 1: 2`): the line that says what stopped is the last one written at the start of a line.
-        let said = |l: &&str| !l.starts_with('\u{2}') && !l.trim().is_empty();
-        before.lines().filter(said).rfind(|l| !l.starts_with(' ')).or_else(|| before.lines().rfind(said)).unwrap_or("it stopped the program").trim().to_string()
-    };
+    let said = || crate::report::last_said(&ran.out, &ran.err);
     run.status = match (ran.code, test) {
         (None, _) => Status::Failed("it ran out of time".to_string()),
         (Some(0), None) => Status::Ok,
         (Some(c), None) => Status::Exited(c as i64),
+        (Some(_), Some(_)) if let Some(ended) = crate::report::ended_itself(&ran.out, said) => ended,
         (Some(_), Some((_, i, expects))) => {
             let passed = ran.out.contains(&format!("\u{2}T={i}\n"));
             match (passed, expects) {
@@ -270,25 +263,26 @@ pub fn check(file: &Path, tests: Option<Option<String>>, args: &[String], shown:
     std::fs::create_dir_all(&temp).map_err(|e| e.to_string())?;
     let exe = temp.join(file.file_stem().map_or("program".into(), |s| s.to_string_lossy().into_owned()) + ".exe");
     std::fs::write(&exe, built.bytes().ok_or("the program was not made")?).map_err(|e| e.to_string())?;
+    let read: Vec<PathBuf> = built.inputs.files.iter().map(|f| f.0.clone()).collect();
+    let files = (strata::project::files::TOLD, strata::project::files::told(&exe, &request, &read)?);
     let here = std::env::current_dir().unwrap_or_default();
     let folder = file.parent().map(Path::to_path_buf).unwrap_or_else(|| here.clone());
     let root = strata::project::Project::find(&folder).ok().flatten().map(|p| p.root).unwrap_or(here);
     let mut runs = Vec::new();
     match tests {
         None => {
-            let ran = run_exe(&exe, &root, args, &[], None, Duration::from_secs(600));
+            let ran = run_exe(&exe, &root, args, std::slice::from_ref(&files), None, Duration::from_secs(600));
             print!("{}", ran.out);
             let quoted: String = args.iter().map(|a| format!(" {a}")).collect();
             let tail = if args.is_empty() { String::new() } else { format!(" --{quoted}") };
             runs.push(report_run(None, &ran, format!("strata rails {flag} {shown}{tail}")));
         }
         Some(wanted) => {
-            let stem = file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
             for (i, t) in built.tests.iter().enumerate() {
                 if wanted.as_ref().is_some_and(|w| !t.name.contains(w.as_str())) {
                     continue;
                 }
-                let env = [("STRATA_TEST_RUNNER", "1".to_string()), ("STRATA_TEST_TEMP", temp.join("t").display().to_string()), ("STRATA_TEST_FILE", stem.clone())];
+                let env = [("STRATA_TEST_RUNNER", "1".to_string()), ("STRATA_TEST_TEMP", temp.join("t").display().to_string()), files.clone()];
                 let ran = run_exe(&exe, &root, &[], &env, Some(format!("{i}\n")), Duration::from_secs(600));
                 let name = if t.name.contains(' ') { format!("\"{}\"", t.name) } else { t.name.clone() };
                 runs.push(report_run(Some((&t.name, i, t.expects.as_deref())), &ran, format!("strata rails {flag} --test {name} {shown}")));

@@ -1,0 +1,320 @@
+//! What is done to numbers done to square matrices: the exponential, the logarithm, the square root, and powers. `exp(t a)` is
+//! where a system that changes by `x' = a x` is after `t`.
+//!
+//!     function.exp(alloc, out, a)
+//!     if !function.sqrt(alloc, out, a) { ... }        // there is none, or no one
+//!
+//! `out` and `a` are the same size and may not overlap. For turns and motions of 3 directions `kit.math.quat` and `kit.math.trs`
+//! have their own, a hundred times as quick.
+
+use std.math
+use std.mem
+use kit.math.matrix
+use linear
+use eigen
+
+/// `e` to the `a`. Off by some last digits of the greatest number in `e` to the size of `a`: where `a` is large and its answer
+/// small, by more than that answer's own.
+up fn exp[T](alloc: mem.Allocator, out: matrix.Matrix[T], a: matrix.Matrix[T]) {
+    let n = a.rows
+    assert(a.cols == n && out.rows == n && out.cols == n)
+    if n == 0 { return }
+    let size = a.norm_one()
+    if !math.is_finite(size) {
+        out.fill(math.NAN)
+        return
+    }
+    // A quotient of two polynomials that agrees with e^x for 14 or 26 terms, near 0; elsewhere of a halved so often, then squared as
+    // often (Higham's bounds).
+    let seven = [17297280.0, 8648640.0, 1995840.0, 277200.0, 25200.0, 1512.0, 56.0, 1.0]
+    let thirteen = [64764752532480000.0, 32382376266240000.0, 7771770303897600.0, 1187353796428800.0, 129060195264000.0, 10559470521600.0, 670442572800.0, 33522128640.0, 1323241920.0, 40840800.0, 960960.0, 16380.0, 182.0, 1.0]
+    let long = sizeof(T) == 8 && size > 0.95
+    let most: T = if sizeof(T) == 4 { 3.92 } else { 5.37 }
+    let halved = if (long || sizeof(T) == 4) && size > most { math.max(math.frexp(size / most).1, 0) } else { 0 }
+    let room = matrix.Matrix.new[T](alloc, n, 6 * n)
+    var spent = room
+    defer spent.free(alloc)
+    let (x, x2, x4) = (room.block(0, 0, n, n), room.block(0, n, n, n), room.block(0, 2 * n, n, n))
+    let (x6, odd, even) = (room.block(0, 3 * n, n, n), room.block(0, 4 * n, n, n), room.block(0, 5 * n, n, n))
+    x.put(a)
+    x.scale(math.ldexp(1.0 as T, -halved))
+    matrix.mul(x2, x, x)
+    matrix.mul(x4, x2, x2)
+    matrix.mul(x6, x4, x2)
+    let powers = [x2, x4, x6]
+    loop part in 0..2 {
+        let to = if part == 0 { out } else { even }
+        let b = if long { thirteen[..] } else { seven[..] }
+        to.fill(0.0)
+        if long {
+            odd.fill(0.0)
+            loop i, p in powers[..] { matrix.add(odd, b[9 + 2 * i - part] as T, p) }
+            matrix.mul(to, x6, odd)
+        }
+        loop i, p in powers[..] { matrix.add(to, b[3 + 2 * i - part] as T, p) }
+        loop i in 0..n { to.set(i, i, to.get(i, i) + b[1 - part] as T) }
+    }
+    // out holds what x is still to be multiplied into for the odd part.
+    matrix.mul(odd, x, out)
+    out.put(even)
+    matrix.add(out, 1.0, odd)
+    matrix.add(even, -1.0, odd)
+    // Its size is far from 0 by the bounds above.
+    let found = linear.Lu.of(alloc, even)
+    if found == null {
+        out.fill(math.NAN)
+        return
+    }
+    var l = found
+    defer l.free(alloc)
+    if out.down == 1 && out.across == n { l.solve(out.at[0..n * n]) } else {
+        odd.put(out)
+        l.solve(odd.at[0..n * n])
+        out.put(odd)
+    }
+    loop _ in 0..halved {
+        x.put(out)
+        matrix.mul(out, x, x)
+    }
+}
+
+// Solves for the `x` of up to 2 by 2 with a x + x b = c, `a` and `b` as large, all kept row by row in twos.
+fn between[T](a: [4]T, b: [4]T, c: *[4]T, p: i64, q: i64) -> bool {
+    let n = p * q
+    var m: [4][5]T = [[0.0; 5]; 4]
+    loop i in 0..p { loop j in 0..q {
+        let row = i * q + j
+        loop k in 0..p { m[row][k * q + j] += a[i * 2 + k] }
+        loop k in 0..q { m[row][i * q + k] += b[k * 2 + j] }
+        m[row][n] = c[i * 2 + j]
+    } }
+    loop k in 0..n {
+        var most = k
+        loop i in k + 1..n { if math.abs(m[i][k]) > math.abs(m[most][k]) { most = i } }
+        if !(math.abs(m[most][k]) > 0.0) { return false }
+        let r = m[most]
+        m[most] = m[k]
+        m[k] = r
+        loop i in 0..n { if i != k {
+            let f = m[i][k] / m[k][k]
+            loop j in k..n + 1 { m[i][j] -= f * m[k][j] }
+        } }
+    }
+    loop i in 0..p { loop j in 0..q { c[i * 2 + j] = m[i * q + j][n] / m[i * q + j][i * q + j] } }
+    return true
+}
+
+// The square root of Schur's form, where it lies (Björck, Hammarling and Higham's way).
+fn halve[T](t: matrix.Matrix[T]) -> bool {
+    let n = t.rows
+    var j = 0
+    loop j < n {
+        let q = if j + 1 < n && t.get(j + 1, j) != 0.0 { 2 } else { 1 }
+        // The block on the diagonal.
+        var own: [4]T = [0.0; 4]
+        if q == 1 {
+            let x = t.get(j, j)
+            if !(x > 0.0) { return false }
+            own[0] = math.sqrt(x)
+        } else {
+            let (a, b, c, d) = (t.get(j, j), t.get(j, j + 1), t.get(j + 1, j), t.get(j + 1, j + 1))
+            let (mid, half) = (0.5 * (a + d), 0.5 * (a - d))
+            // mid +- im i are its values: sqrt((mid + |value|) / 2) is the root's real part.
+            let im = math.sqrt(math.max(-(half * half + b * c), 0.0))
+            let size = math.hypot(mid, im)
+            let re = if mid >= 0.0 { math.sqrt(0.5 * (mid + size)) } else { im / math.sqrt(2.0 * (size - mid)) }
+            if !(re > 0.0) { return false }
+            own = [re + half / (2.0 * re), b / (2.0 * re), c / (2.0 * re), re - half / (2.0 * re)]
+        }
+        // The blocks over it, from the nearest up; what each gives is taken off those over it.
+        var i = j
+        loop i > 0 {
+            let p = if i > 1 && t.get(i - 1, i - 2) != 0.0 { 2 } else { 1 }
+            i -= p
+            var a: [4]T = [0.0; 4]
+            var c: [4]T = [0.0; 4]
+            loop k in 0..p {
+                loop l in 0..p { a[k * 2 + l] = t.get(i + k, i + l) }
+                loop l in 0..q { c[k * 2 + l] = t.get(i + k, j + l) }
+            }
+            if !between(a, own, &c, p, q) { return false }
+            loop k in 0..p { loop l in 0..q {
+                t.set(i + k, j + l, c[k * 2 + l])
+                matrix.add(t.block(0, j + l, i, 1), -c[k * 2 + l], t.block(0, i + k, i, 1))
+            } }
+        }
+        loop k in 0..q { loop l in 0..q { t.set(j + k, j + l, own[k * 2 + l]) } }
+        j += q
+    }
+    return true
+}
+
+// out = z t z'
+fn turned_back[T](alloc: mem.Allocator, out: matrix.Matrix[T], z: matrix.Matrix[T], t: matrix.Matrix[T]) {
+    var half = matrix.Matrix.new[T](alloc, t.rows, t.rows)
+    defer half.free(alloc)
+    matrix.mul(half, z, t)
+    matrix.mul(out, half, z.mirror())
+}
+
+/// The square root all of whose values lie right of 0. False, and `out` untouched, where `a` has a value that is 0 or a real one
+/// below: there is none then, or none of real numbers, or no one.
+up fn sqrt[T](alloc: mem.Allocator, out: matrix.Matrix[T], a: matrix.Matrix[T]) -> bool {
+    assert(a.rows == a.cols && out.rows == a.rows && out.cols == a.rows)
+    var s = eigen.Schur.of(alloc, a)
+    defer s.free(alloc)
+    if !halve(s.t) { return false }
+    turned_back(alloc, out, s.z, s.t)
+    return true
+}
+
+/// The logarithm whose values have their imaginary part within half a turn. False, and `out` untouched, as with `sqrt`. Where `a`
+/// has values far apart, or its directions lie close together, some digits are lost.
+up fn ln[T](alloc: mem.Allocator, out: matrix.Matrix[T], a: matrix.Matrix[T]) -> bool {
+    let n = a.rows
+    assert(a.cols == n && out.rows == n && out.cols == n)
+    var s = eigen.Schur.of(alloc, a)
+    defer s.free(alloc)
+    var x = matrix.Matrix.new[T](alloc, n, n)
+    defer x.free(alloc)
+    // Roots until it is near 1; then the sum of x / (1 + p x) at Gauss' seven places, which agrees for 14 terms.
+    let near: T = if sizeof(T) == 4 { 0.6 } else { 0.26 }
+    var halved = 0
+    loop {
+        x.put(s.t)
+        loop i in 0..n { x.set(i, i, x.get(i, i) - 1.0) }
+        let size = x.norm_one()
+        if size <= near { break }
+        if halved == 100 || !math.is_finite(size) || !halve(s.t) { return false }
+        halved += 1
+    }
+    let at = [0.0, 0.4058451513773972, 0.7415311855993945, 0.9491079123427585]
+    let weight = [0.4179591836734694, 0.3818300505051189, 0.2797053914892766, 0.1294849661688697]
+    var (sum, m, y) = (matrix.Matrix.new[T](alloc, n, n), matrix.Matrix.new[T](alloc, n, n), matrix.Matrix.new[T](alloc, n, n))
+    defer sum.free(alloc)
+    defer m.free(alloc)
+    defer y.free(alloc)
+    loop k in 0..7 {
+        let p = if k < 4 { at[k] } else { -at[k - 3] }
+        m.fill(0.0)
+        matrix.add(m, (0.5 + 0.5 * p) as T, x)
+        loop i in 0..n { m.set(i, i, m.get(i, i) + 1.0) }
+        let found = linear.Lu.of(alloc, m)
+        if found == null { return false }
+        var l = found
+        defer l.free(alloc)
+        y.put(x)
+        l.solve(y.at[0..n * n])
+        matrix.add(sum, (0.5 * weight[if k < 4 { k } else { k - 3 }]) as T, y)
+    }
+    sum.scale(math.ldexp(1.0 as T, halved))
+    turned_back(alloc, out, s.z, sum)
+    return true
+}
+
+/// `a` times itself `n` times, by squaring; 1 for 0. Below 0 the inverse's: false where `a` has none.
+up fn powi[T](alloc: mem.Allocator, out: matrix.Matrix[T], a: matrix.Matrix[T], n: i64) -> bool {
+    assert(a.rows == a.cols && out.rows == a.rows && out.cols == a.rows)
+    var (x, y) = (a.copy(alloc), matrix.Matrix.new[T](alloc, a.rows, a.rows))
+    defer x.free(alloc)
+    defer y.free(alloc)
+    if n < 0 {
+        let found = linear.Lu.of(alloc, a)
+        if found == null { return false }
+        var l = found
+        defer l.free(alloc)
+        x.identity()
+        l.solve(x.at[0..a.rows * a.rows])
+    }
+    out.identity()
+    var left = math.abs(n)
+    loop left > 0 {
+        if (left & 1) == 1 {
+            matrix.mul(y, out, x)
+            out.put(y)
+        }
+        left >>= 1
+        if left > 0 {
+            matrix.mul(y, x, x)
+            x.put(y)
+        }
+    }
+    return true
+}
+/// `a` to any power: `exp(y ln a)`, and false where `ln` is.
+up fn pow[T](alloc: mem.Allocator, out: matrix.Matrix[T], a: matrix.Matrix[T], y: T) -> bool {
+    var l = matrix.Matrix.new[T](alloc, a.rows, a.rows)
+    defer l.free(alloc)
+    if !ln(alloc, l, a) { return false }
+    l.scale(y)
+    exp(alloc, out, l)
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+test use std.testing
+
+test fn off(a: matrix.Matrix[f64], b: matrix.Matrix[f64]) -> f64 {
+    var d = a.copy(&testing.alloc)
+    defer d.free(&testing.alloc)
+    matrix.add(d, -1.0, b)
+    return d.greatest() / math.max(a.greatest(), b.greatest())
+}
+
+test "there and back" {
+    let alloc = &testing.alloc
+    var r = rand.Rng.new(660)
+    loop turn in 0..60 {
+        let n = [1, 2, 3, 5, 12, 30][turn % 6]
+        let mk = fn(n: i64) -> matrix.Matrix[f64] { return matrix.Matrix.new[f64](&testing.alloc, n, n) }
+        var (a, b, c, d) = (mk(n), mk(n), mk(n), mk(n))
+        defer a.free(alloc)
+        defer b.free(alloc)
+        defer c.free(alloc)
+        defer d.free(alloc)
+        loop i in 0..n { loop j in 0..n { a.set(i, j, (r.next_f64() - 0.5) * 2.0 / math.sqrt(n as f64)) } }
+        // ln exp a = a, for values within half a turn.
+        exp(alloc, b, a)
+        assert(ln(alloc, c, b) && off(c, a) < 1e-12)
+        // exp(a) exp(-a) = 1, and exp(2a) = exp(a)^2 where a is large.
+        a.scale(4.0)
+        exp(alloc, b, a)
+        a.scale(2.0)
+        exp(alloc, c, a)
+        assert(powi(alloc, d, b, 2) && off(c, d) < 1e-11)
+        // A root squared; 1 more on the diagonal keeps the values off the line below 0, for these.
+        a.scale(0.25)
+        loop i in 0..n { a.set(i, i, a.get(i, i) + 3.0) }
+        assert(sqrt(alloc, b, a))
+        assert(powi(alloc, c, b, 2) && off(c, a) < 1e-13)
+        assert(pow(alloc, c, a, 0.5) && off(c, b) < 1e-12)
+        assert(powi(alloc, c, a, -3) && powi(alloc, d, a, 3))
+        matrix.mul(b, c, d)
+        d.identity()
+        assert(off(b, d) < 1e-11)
+    }
+}
+test "by hand, and none" {
+    let alloc = &testing.alloc
+    let s = fn(at: *[4]f64) -> matrix.Matrix[f64] { return matrix.columns(at[..], 2) }
+    var (a, out) = ([0.0, 1.0, -1.0, 0.0], [0.0; 4])
+    exp(alloc, s(&out), s(&a))
+    assert(math.abs(out[0] - math.cos(1.0)) < 1e-15 && math.abs(out[1] - math.sin(1.0)) < 1e-15 && math.abs(out[2] + math.sin(1.0)) < 1e-15)
+    // Moler and Van Loan's, where the plain sum fails: values -1 and -17.
+    a = [-49.0, -64.0, 24.0, 31.0]
+    exp(alloc, s(&out), s(&a))
+    let (p, q) = (math.exp(-1.0), math.exp(-17.0))
+    assert(math.abs(out[0] - (3.0 * q - 2.0 * p)) < 1e-14 && math.abs(out[1] - (4.0 * q - 4.0 * p)) < 1e-14 && math.abs(out[2] - (1.5 * p - 1.5 * q)) < 1e-14 && math.abs(out[3] - (3.0 * p - 2.0 * q)) < 1e-14)
+    a = [-1.0, 0.0, 0.0, 1.0]
+    assert(!sqrt(alloc, s(&out), s(&a)) && !ln(alloc, s(&out), s(&a)))
+    a = [0.0, 0.0, 1.0, 0.0]
+    assert(!sqrt(alloc, s(&out), s(&a)) && !powi(alloc, s(&out), s(&a), -1))
+    var b: [4]f32 = [0.0, 9.0, -9.0, 0.0]
+    var small: [4]f32 = [0.0; 4]
+    exp(alloc, matrix.columns(small[..], 2), matrix.columns(b[..], 2))
+    assert(math.abs(small[0] - math.cos(9.0 as f32)) < 3e-6 && math.abs(small[1] - math.sin(9.0 as f32)) < 3e-6)
+}

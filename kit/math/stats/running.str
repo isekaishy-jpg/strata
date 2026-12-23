@@ -1,0 +1,210 @@
+//! What a stream of numbers says so far, without keeping them.
+//!
+//!     var r = running.Running.new()
+//!     r.add(x)                                    // as often as they come
+//!     r.mean  r.variance()  r.least  r.greatest
+//!     r.join(&other)                              // what another thread saw
+//!
+//!     var s = running.Shares.new()                // for quantiles: 12 KB, whatever comes
+//!     s.add(x)
+//!     let slow = s.at(0.99)
+//!
+//!     var f = running.Fading.new(100.0)           // the last hundred or so count, older ones less and less
+//!
+//! For whole numbers with a promised error, times above all, `stats/histogram`.
+
+use std.math
+use std.sort
+
+/// How many, their mean, the least and the greatest. Of none, `mean` is 0 and `least` above `greatest`.
+up type Running = {
+    count: i64 = 0,
+    mean: f64 = 0.0,
+    least: f64 = math.INF,
+    greatest: f64 = -math.INF,
+    // The sum of squared distances from the mean.
+    squares: f64 = 0.0,
+}
+up fn Running.new() -> Running { return Running {} }
+up fn Running.add(r: *Running, x: f64) {
+    r.count += 1
+    let d = x - r.mean
+    r.mean += d / r.count as f64
+    r.squares = math.fma(d, x - r.mean, r.squares)
+    r.least = math.min(r.least, x)
+    r.greatest = math.max(r.greatest, x)
+}
+/// Now `r` is what it were had it seen `from`'s too, but for rounding.
+up fn Running.join(r: *Running, from: *Running) {
+    if from.count == 0 { return }
+    let n = (r.count + from.count) as f64
+    let d = from.mean - r.mean
+    r.squares += from.squares + d * d * (r.count as f64 / n * from.count as f64)
+    r.mean += d * (from.count as f64 / n)
+    r.count += from.count
+    r.least = math.min(r.least, from.least)
+    r.greatest = math.max(r.greatest, from.greatest)
+}
+/// Of those seen alone. Null for none.
+up fn Running.variance(r: *Running) -> ?f64 { return if r.count == 0 { null } else { r.squares / r.count as f64 } }
+/// Of what they are a sample of. Null for fewer than 2.
+up fn Running.sample_variance(r: *Running) -> ?f64 { return if r.count < 2 { null } else { r.squares / (r.count - 1) as f64 } }
+
+/// A mean that forgets: what came `over` steps ago counts 0.37 of what comes now, twice as long ago 0.14. The first ones count in full, so that it is a true
+/// mean from the start.
+up type Fading = { mean: f64 = 0.0, variance: f64 = 0.0, keep: f64, weight: f64 = 0.0 }
+up fn Fading.new(over: f64) -> Fading { return Fading { keep: math.exp(-1.0 / over) } }
+up fn Fading.add(f: *Fading, x: f64) {
+    f.weight = f.weight * f.keep + 1.0
+    let part = 1.0 / f.weight
+    let d = x - f.mean
+    f.mean += part * d
+    f.variance = (1.0 - part) * (f.variance + part * d * d)
+}
+
+let MIDDLES: i64 = 256
+let WAITING: i64 = 512
+/// The quantiles of a stream in 12 KB, whatever comes (Dunning's *t-digest*): some 150 middles of neighbours, few numbers to each at both ends and many
+/// between, so that it is best at the ends: the share of numbers below what `at(q)` gives is within about `0.02 q (1 - q)` of `q`, usually far closer.
+up type Shares = {
+    count: i64 = 0,
+    least: f64 = math.INF,
+    greatest: f64 = -math.INF,
+    // Middles in order, how many each stands for, and those not yet taken in, one each.
+    middles: i64 = 0,
+    waiting: i64 = 0,
+    at_: [MIDDLES + WAITING](f64, f64),
+}
+up fn Shares.new() -> Shares { return Shares { at_: [(0.0, 0.0); MIDDLES + WAITING] } }
+fn Shares.settle(s: *Shares) {
+    let n = s.middles + s.waiting
+    if s.waiting == 0 { return }
+    // The middles are in order already: the new ones are put in order and both joined.
+    var new: [WAITING](f64, f64) = [(0.0, 0.0); WAITING]
+    let k = s.waiting
+    loop i in 0..k { new[i] = s.at_[s.middles + i] }
+    sort.quicksort(new[0..k], fn(a: (f64, f64), b: (f64, f64)) -> i64 { return if a.0 < b.0 { -1 } else if a.0 > b.0 { 1 } else { 0 } })
+    var (i, j) = (s.middles, k)
+    loop j > 0 {
+        if i > 0 && s.at_[i - 1].0 > new[j - 1].0 {
+            i -= 1
+            s.at_[i + j] = s.at_[i]
+        } else {
+            j -= 1
+            s.at_[i + j] = new[j]
+        }
+    }
+    var all = 0.0
+    loop i in 0..n { all += s.at_[i].1 }
+    // Each may stand for a share of what lies beyond it on the nearer side, single ones at both ends.
+    let part = (4.0 * math.ln(math.max(all / 200.0, 1.0)) + 24.0) / 200.0 / all
+    var (out, before) = (0, 0.0)
+    var now = s.at_[0]
+    loop i in 1..n {
+        let next = s.at_[i]
+        let (weight, end) = (now.1 + next.1, before + now.1 + next.1)
+        if weight <= part * math.min(before * (all - before), end * (all - end)) || out + 1 == MIDDLES {
+            now = (now.0 + (next.0 - now.0) * (next.1 / weight), weight)
+        } else {
+            s.at_[out] = now
+            out += 1
+            before += now.1
+            now = next
+        }
+    }
+    s.at_[out] = now
+    s.middles = out + 1
+    s.waiting = 0
+}
+up fn Shares.add(s: *Shares, x: f64) {
+    if x != x { return }
+    if s.waiting == WAITING { s.settle() }
+    s.at_[s.middles + s.waiting] = (x, 1.0)
+    s.waiting += 1
+    s.count += 1
+    s.least = math.min(s.least, x)
+    s.greatest = math.max(s.greatest, x)
+}
+/// As if `s` had seen `from`'s too, as nearly as each knows them.
+up fn Shares.join(s: *Shares, from: *Shares) {
+    loop i in 0..from.middles + from.waiting {
+        if s.waiting == WAITING { s.settle() }
+        s.at_[s.middles + s.waiting] = from.at_[i]
+        s.waiting += 1
+    }
+    s.count += from.count
+    s.least = math.min(s.least, from.least)
+    s.greatest = math.max(s.greatest, from.greatest)
+}
+/// The number that a share `q`, 0 to 1, of those seen lies below. Null for none seen. A NaN given to `add` is not counted.
+up fn Shares.at(s: *Shares, q: f64) -> ?f64 {
+    if s.count == 0 || !(q >= 0.0 && q <= 1.0) { return null }
+    s.settle()
+    let want = q * s.count as f64
+    // Half of each lies to either side of its middle; the ends are known.
+    var (before, x_was, at_was) = (0.0, s.least, 0.0)
+    loop i in 0..s.middles {
+        let (x, n) = s.at_[i]
+        let at = before + 0.5 * n
+        if want < at { return math.lerp(x_was, x, (want - at_was) / (at - at_was)) }
+        before += n
+        x_was = x
+        at_was = at
+    }
+    let left = s.count as f64 - at_was
+    return if left > 0.0 { math.lerp(x_was, s.greatest, (want - at_was) / left) } else { s.greatest }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+
+test "as they come, and joined" {
+    var r = rand.Rng.new(3)
+    var (all, a, b) = (Running.new(), Running.new(), Running.new())
+    loop i in 0..1000 {
+        let x = 1e6 + r.next_f64()
+        all.add(x)
+        if i < 300 { a.add(x) } else { b.add(x) }
+    }
+    a.join(&b)
+    let (u, v) = (all.variance(), a.variance())
+    assert(u != null && v != null && math.abs(u - 1.0 / 12.0) < 0.01 && math.abs(u - v) < 1e-10)
+    assert(a.count == 1000 && math.abs(a.mean - all.mean) < 1e-9 && a.least == all.least && a.greatest == all.greatest)
+    var none = Running.new()
+    none.join(&a)
+    assert(none.mean == a.mean && none.squares == a.squares && Running.new().variance() == null)
+}
+test "forgetting" {
+    var f = Fading.new(10.0)
+    f.add(5.0)
+    assert(f.mean == 5.0 && f.variance == 0.0)
+    loop _ in 0..200 { f.add(7.0) }
+    assert(math.abs(f.mean - 7.0) < 1e-8)
+    loop _ in 0..10 { f.add(0.0) }
+    assert(math.abs(f.mean - 7.0 * math.exp(-1.0)) < 1e-6)
+}
+test "quantiles of a stream" {
+    var r = rand.Rng.new(4)
+    var (all, one, other) = (Shares.new(), Shares.new(), Shares.new())
+    loop i in 0..100000 {
+        // Evenly from 0 to 1, but squared: the q-th is q^2.
+        let u = r.next_f64()
+        all.add(u * u)
+        if (i & 1) == 0 { one.add(u * u) } else { other.add(u * u) }
+    }
+    one.join(&other)
+    loop q in [0.0001, 0.01, 0.3, 0.5, 0.9, 0.99, 0.9999][..] {
+        let (x, y) = (all.at(q), one.at(q))
+        assert(x != null && y != null)
+        let near = 0.02 * q * (1.0 - q) + 4.0 * math.sqrt(q * (1.0 - q) / 100000.0)
+        assert(math.abs(math.sqrt(x) - q) < near && math.abs(math.sqrt(y) - q) < near)
+    }
+    // Few are kept as they are.
+    var few = Shares.new()
+    loop i in 0..5 { few.add(i as f64) }
+    let (m, l, g) = (few.at(0.5), few.at(0.0), few.at(1.0))
+    assert(m != null && m == 2.0 && l != null && l == 0.0 && g != null && g == 4.0 && Shares.new().at(0.5) == null)
+}

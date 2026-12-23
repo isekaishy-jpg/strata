@@ -2,7 +2,7 @@
 
 [Strata](../README.md) · [Language reference](../REFERENCE.md) · [Specification](../SPEC.md) · [Benchmarks](benchmarks.md)
 
-What Strata's numbers, vectors and matrices do, and every function there is for them, as built in Strata `v1.9.4`. The functions are in `std.math`, those for a number's bits in `std.bits`, and those over slices in `std.vmath`. Each function's own comment has its details; `strata doc` shows them.
+What Strata's numbers, vectors and matrices do, and every function there is for them, as built in Strata `v1.10.0`. The functions are in `std.math`, those for a number's bits in `std.bits`, and those over slices in `std.vmath`. Each function's own comment has its details; `strata doc` shows them.
 
 ~~~strata
 use std.fmt
@@ -136,15 +136,22 @@ up fn main() -> i64 {
 - `math.any(c)` and `math.all(c)`.
 - `bits.mask(c)`, a number with bit `i` set where element `i` holds, for up to 64. Join masks with `&` and `|`, count one with `bits.popcnt`, and walk it with `bits.ctz`.
 
-**A vector with a name and methods of its own** is a distinct array: `type Vec3 = distinct [3]f64`, as `kit.math.linalg` has it. Something whose `*` is not element by element, a quaternion say, is better a record.
+**A vector with a name and methods of its own** is a distinct array: `type Vec3 = distinct [3]f64`. Something whose `*` is not element by element, a quaternion say, is better a record.
 
 ### Written for speed
 
-The compiler works a small array of floats in one register: eight `f32` or four `f64` at once, longer arrays in several. No array is padded for it, and nothing beside one is written. To make use of it:
+The compiler works a small array of numbers in one register: eight `f32`, four `f64`, eight `i32` or thirty-two `u8` at once, longer arrays in several. No array is padded for it, and nothing beside one is written.
+
+Arrays that fill whole registers are best: those of four items or more whose bytes are 16, or a multiple of 32, as `[4]f32`, `[8]f32`, `[4]f64`, `[8]i32` and `[32]u8` are. Such an array is one value to the compiler. It stays in its register across an `if`, from one turn of a loop to the next, and to a function that takes one of 16 bytes and back from one that returns one of 16 or 32. One of another length is joined where the work on it stands together, if it is of floats, and worked an item at a time if not. To make use of it:
 
 - Say the work on whole arrays, `a.* + b.* * t`, and not as a loop over the elements.
-- Where many things are worked alike, keep eight side by side: a record of `[8]f32` for each coordinate (`x`, `y`, `z`), not eight records. `kit.ds.bvh` tests eight boxes at once this way, and `kit.math.cull` eight spheres or boxes against what a camera can see.
+- Where many things are worked alike, keep eight side by side: a record of `[8]f32` for each coordinate (`x`, `y`, `z`), not eight records. `kit.ds.bvh` tests eight boxes at once this way, and `kit.math.shape.cull` eight balls or boxes against what a camera can see.
+- Give parts of the work names where that reads better (`let d = a[i] * b[i]`): a name costs nothing, and what several use is worked out once.
+- Keep whole numbers small where they are to be made floats: `a[i] as [8]f32` is one step for 8 and 16 bits and for `i32`, and an element at a time for `u32`, `i64` and `u64`.
 - Compare and join with `bits.mask` rather than looking at each `bool`.
+- Whole numbers have one step for the wrapping and bitwise operators, comparisons, `min`, `max` and shifts at every width. `/` and `%`, and `*%` of 64 bits, go an item at a time. So do `+`, `-`, `*` and shifts in a `--debug` program, which checks each.
+- Things kept one after another (`[8][3]f32`, eight points) are turned by `math.transpose` into three `[8]f32`, worked side by side and turned back: about half of what working them one at a time takes. Quick are 3 or 4 by 8 of `f32`, 3 or 4 by 4 of `f64`, each way round, and `f32` 4 by 4 and 8 by 8; other sizes move each number by itself.
+- Reading single items out of an array, or writing one out by its items, is what costs: it goes between registers one number at a time.
 
 ## Matrices
 

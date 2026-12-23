@@ -10,6 +10,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use super::testcache::Times;
 use crate::driver::TestInfo;
 
 /// How long one test may run before it has failed, unless `--timeout` says.
@@ -45,8 +46,12 @@ pub(super) struct TestResult {
     /// The points of the program's code it reached, when the program records them
     /// (`std.testrun.reached`); `None` when it does not.
     pub reached: Option<Vec<u64>>,
-    /// Why it failed, the way the program ended; `None` when it passed.
+    /// What the runs of a `bench` took, when they are timed.
+    pub times: Option<Times>,
+    /// Why it failed, the way the program ended; `None` when it passed or was skipped.
     pub failure: Option<String>,
+    /// Why it was skipped (`testing.skip`).
+    pub skipped: Option<String>,
 }
 
 /// How a test ended.
@@ -56,6 +61,10 @@ pub(super) enum Ended {
     Passed,
     /// The program stopped while it ran: a failed `assert`, a `panic`, a crash.
     Stopped,
+    /// An error reached it (`try` in a test), which is no stop that a test may expect.
+    Errored,
+    /// It ended itself, neither passed nor failed.
+    Skipped,
     /// It ran past the time limit and was stopped.
     TimedOut,
     /// The program stopped before it began.
@@ -103,7 +112,9 @@ fn run_batch(exe: &Path, indices: &[usize], watch: &mut Watch, results: &mut Vec
                 time: Duration::ZERO,
                 fixtures: Vec::new(),
                 reached: None,
+                times: None,
                 failure: Some(format!("the program stopped before the test began ({})", run.status)),
+                skipped: None,
             };
             report(&result);
             results.push(result);
@@ -125,7 +136,9 @@ struct ProcessRun {
 /// The marks `std/testrun.str` writes: `\x02T+n\n` as test `n` starts, `\x02T=n\n` as it passes,
 /// `\x02T.\n` at the end, and `\x02R<p>,<p>...\n` with the points of the code the test reached when
 /// the program records them; `\x02F<path>\n`, written for each file a test reads (by `std.fs`,
-/// `std.mmap` and `testing.fixture`); and `\x02V<name>\n` for each environment variable it reads.
+/// `std.mmap` and `testing.fixture`); `\x02V<name>\n` for each environment variable it reads;
+/// `\x02S<why>\n` when the test skips itself; `\x02B<fastest> <quarter> <middle> <three quarters>
+/// <rounds>\n`, what a timed bench's runs took, in nanoseconds for all their rounds; and `\x02T!\n` when an error has reached it.
 enum Mark {
     Start(usize),
     Pass(usize),
@@ -133,6 +146,9 @@ enum Mark {
     Fixture(String),
     Variable(String),
     Reached(Vec<u64>),
+    Skip(String),
+    Times(Times),
+    Error,
 }
 
 fn mark(line: &[u8]) -> Option<Mark> {
@@ -141,6 +157,16 @@ fn mark(line: &[u8]) -> Option<Mark> {
     }
     if let Some(name) = line.strip_prefix(&[2, b'V']) {
         return Some(Mark::Variable(String::from_utf8_lossy(name).into_owned()));
+    }
+    if let Some(why) = line.strip_prefix(&[2, b'S']) {
+        return Some(Mark::Skip(String::from_utf8_lossy(why).into_owned()));
+    }
+    if let Some(list) = line.strip_prefix(&[2, b'B']) {
+        let took = std::str::from_utf8(list).ok()?.split(' ').map(|n| n.parse::<f64>().ok()).collect::<Option<Vec<f64>>>()?;
+        let &[fastest, quarter, middle, three_quarters, rounds] = took.as_slice() else { return None };
+        return (rounds > 0.0).then(|| {
+            Mark::Times(Times { fastest: fastest / rounds, quarter: quarter / rounds, middle: middle / rounds, three_quarters: three_quarters / rounds })
+        });
     }
     if let Some(list) = line.strip_prefix(&[2, b'R']) {
         let text = std::str::from_utf8(list).ok()?;
@@ -156,6 +182,7 @@ fn mark(line: &[u8]) -> Option<Mark> {
         b'+' => number().map(Mark::Start),
         b'=' => number().map(Mark::Pass),
         b'.' if digits.is_empty() => Some(Mark::End),
+        b'!' if digits.is_empty() => Some(Mark::Error),
         _ => None,
     }
 }
@@ -254,7 +281,9 @@ fn one_process(exe: &Path, indices: &[usize], watch: &mut Watch, deliver: &mut d
     let feeder = std::thread::spawn(move || {
         let _ = input.write_all(list.as_bytes());
     });
-    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    // Each piece of output with when it came: this thread may be held up printing results, as by a pager
+    // somebody is reading, and what happens in time is judged by the program's own.
+    let (tx, rx) = mpsc::channel::<(Instant, Vec<u8>)>();
     let pump = std::thread::spawn(move || {
         let mut reader = reader;
         let mut buf = vec![0u8; 64 * 1024];
@@ -262,7 +291,7 @@ fn one_process(exe: &Path, indices: &[usize], watch: &mut Watch, deliver: &mut d
             match reader.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if tx.send(buf[..n].to_vec()).is_err() {
+                    if tx.send((Instant::now(), buf[..n].to_vec())).is_err() {
                         break;
                     }
                 }
@@ -276,14 +305,19 @@ fn one_process(exe: &Path, indices: &[usize], watch: &mut Watch, deliver: &mut d
     // The fixtures the test running now has read, and the points it reached.
     let mut fixtures: Vec<String> = Vec::new();
     let mut reached: Option<Vec<u64>> = None;
+    let mut times: Option<Times> = None;
     let mut pending: Vec<u8> = Vec::new();
     let mut timed_out = false;
+    // Whether an error has reached the test running now.
+    let mut errored = false;
     // Whether the test running now has been reported as slow.
     let mut told_slow = false;
     let output_to = |current: &mut Option<(usize, Vec<u8>, Instant)>, bytes: &[u8], before: &mut Vec<u8>| match current {
         Some((_, out, _)) => out.extend_from_slice(bytes),
         None => before.extend_from_slice(bytes),
     };
+    // Up to when what the program did is known: all it wrote before that has been read.
+    let mut now = Instant::now();
     loop {
         // The program's end and the time limit are looked at whether or not anything is being
         // written: a process the program started may write for as long as it likes.
@@ -297,12 +331,12 @@ fn one_process(exe: &Path, indices: &[usize], watch: &mut Watch, deliver: &mut d
                     gone = Some(Instant::now());
                 }
             }
-            Some(since) if since.elapsed() >= LEFT_OPEN => break,
+            Some(since) if now.saturating_duration_since(since) >= LEFT_OPEN => break,
             Some(_) => {}
         }
         if gone.is_none()
             && let Some((_, _, started)) = &current
-            && started.elapsed() >= limit
+            && now.saturating_duration_since(*started) >= limit
         {
             let _ = child.kill();
             if let Some(job) = &job {
@@ -316,8 +350,12 @@ fn one_process(exe: &Path, indices: &[usize], watch: &mut Watch, deliver: &mut d
             None => Duration::from_millis(250),
         };
         match rx.recv_timeout(wait) {
-            Ok(chunk) => pending.extend_from_slice(&chunk),
+            Ok((came, chunk)) => {
+                now = came;
+                pending.extend_from_slice(&chunk);
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {
+                now = Instant::now();
                 (watch.on_quiet)();
                 if let Some((index, _, started)) = &current
                     && !told_slow
@@ -343,9 +381,9 @@ fn one_process(exe: &Path, indices: &[usize], watch: &mut Watch, deliver: &mut d
             output_to(&mut current, &pending[at..start], &mut before);
             at = start;
             let Some(len) = pending[at..].iter().position(|&b| b == b'\n') else {
-                // A fixture's path and a list of points may be long, and arrive in pieces: they
-                // are waited for whole. Any other mark is short.
-                let long = matches!(pending.get(at + 1), Some(b'F' | b'R' | b'V'));
+                // A fixture's path, a list of points, a bench's times and why a test was skipped may be long, and
+                // arrive in pieces: they are waited for whole. Any other mark is short.
+                let long = matches!(pending.get(at + 1), Some(b'F' | b'R' | b'V' | b'S' | b'B'));
                 if !long && pending.len() - at > 32 {
                     // Too long for a mark: it was the program's own byte.
                     output_to(&mut current, &pending[at..at + 1], &mut before);
@@ -357,11 +395,14 @@ fn one_process(exe: &Path, indices: &[usize], watch: &mut Watch, deliver: &mut d
             let end = at + len;
             match mark(&pending[at..end]) {
                 Some(Mark::Start(index)) => {
-                    current = Some((index, Vec::new(), Instant::now()));
+                    current = Some((index, Vec::new(), now));
                     told_slow = false;
+                    errored = false;
                     fixtures.clear();
                     reached = None;
+                    times = None;
                 }
+                Some(Mark::Times(took)) => times = Some(took),
                 Some(Mark::Reached(points)) => reached.get_or_insert_with(Vec::new).extend(points),
                 Some(Mark::Fixture(path)) => {
                     if !fixtures.contains(&path) {
@@ -378,13 +419,31 @@ fn one_process(exe: &Path, indices: &[usize], watch: &mut Watch, deliver: &mut d
                 }
                 Some(Mark::Pass(index)) => {
                     if let Some((_, out, started)) = current.take() {
-                        let time = started.elapsed();
+                        let time = now.saturating_duration_since(started);
                         began += 1;
                         let fixtures = std::mem::take(&mut fixtures);
                         let reached = reached.take();
-                        deliver(TestResult { index, output: String::from_utf8_lossy(&out).into_owned(), ended: Ended::Passed, time, fixtures, reached, failure: None });
+                        deliver(TestResult { index, output: String::from_utf8_lossy(&out).into_owned(), ended: Ended::Passed, time, fixtures, reached, times: times.take(), failure: None, skipped: None });
                     }
                 }
+                // The program ends with the test it skips, and is started again for the next.
+                Some(Mark::Skip(why)) => {
+                    if let Some((index, out, started)) = current.take() {
+                        began += 1;
+                        deliver(TestResult {
+                            index,
+                            output: String::from_utf8_lossy(&out).into_owned(),
+                            ended: Ended::Skipped,
+                            time: now.saturating_duration_since(started),
+                            fixtures: std::mem::take(&mut fixtures),
+                            reached: reached.take(),
+                            times: None,
+                            failure: None,
+                            skipped: Some(why),
+                        });
+                    }
+                }
+                Some(Mark::Error) => errored = true,
                 Some(Mark::End) => {}
                 None => output_to(&mut current, &pending[at..=end], &mut before),
             }
@@ -409,15 +468,21 @@ fn one_process(exe: &Path, indices: &[usize], watch: &mut Watch, deliver: &mut d
     }
     output_to(&mut current, &pending, &mut before);
     let status = if timed_out {
-        format!("it did not finish within {} s", limit.as_secs())
+        // A profile may give a limit that is no whole number of seconds.
+        let shown = if limit.subsec_millis() == 0 { format!("{} s", limit.as_secs()) } else { format!("{} ms", limit.as_millis()) };
+        format!("it did not finish within {shown}")
     } else {
         describe(status.code())
     };
     if let Some((index, out, started)) = current {
-        let ended = if timed_out { Ended::TimedOut } else { Ended::Stopped };
+        let ended = match (timed_out, errored) {
+            (true, _) => Ended::TimedOut,
+            (_, true) => Ended::Errored,
+            _ => Ended::Stopped,
+        };
         let time = started.elapsed();
         began += 1;
-        deliver(TestResult { index, output: String::from_utf8_lossy(&out).into_owned(), ended, time, fixtures, reached, failure: Some(status.clone()) });
+        deliver(TestResult { index, output: String::from_utf8_lossy(&out).into_owned(), ended, time, fixtures, reached, times: None, failure: Some(status.clone()), skipped: None });
     }
     Ok(ProcessRun { began, before: String::from_utf8_lossy(&before).into_owned(), status })
 }

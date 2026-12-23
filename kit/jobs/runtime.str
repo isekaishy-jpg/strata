@@ -279,6 +279,7 @@ type Rec = {
     elig: u8 = 0,
     suppressed: bool = false, // body must not run (cancelled or prerequisite failed)
     has_handle: bool = false,
+    scope: bool = false,      // a scoped call's helper: the call waits for what it does, so it is never suppressed
     taken: bool = false,
     next: i32 = -1,           // ready-band link or free-list link
     prev: i32 = -1,           // ready-band back link (O(1) unlink)
@@ -339,8 +340,6 @@ type Grp = {
     refs: i64 = 0,            // successor edges still reading this group
     next: i32 = -1,           // free list
 }
-
-type DropItem = { p: ?^u8 = null, n: i64 = 0, f: ?fn(^u8, i64) = null }
 
 type Queue = {
     cv: sync.Cond = sync.Cond {},
@@ -466,8 +465,11 @@ up fn Exec.set_value(x: *Exec, v: u64) {
 }
 
 /// Hands a payload to the result. Whoever takes the result owns it; if nobody does, `drop`
-/// runs once when the task is released (or the runtime is destroyed).
+/// runs once when the task is released (or the runtime is destroyed). Another payload handed
+/// over later takes its place, and the first is dropped there.
 up fn Exec.set_payload(x: *Exec, p: ^u8, bytes: i64, drop: fn(^u8, i64)) {
+    let (before, drop_it) = (x.out.payload, x.out.payload_drop)
+    if before != null && before != p && drop_it != null { drop_it(before, x.out.payload_bytes) }
     x.out.payload = p
     x.out.payload_bytes = bytes
     x.out.payload_drop = drop
@@ -509,15 +511,14 @@ up type Runtime = {
     scope_helpers: i64 = 0,
     scope_helpers_reclaimed: i64 = 0,
     edges: ^Edge,
-    edge_cap: i64 = 0,
+    edge_cap: i64 = 0,             // at least one, whatever `cfg.max_edges` lets be used
     edge_free: i32 = -1,
     edges_used: i64 = 0,
     groups: ^Grp,
     group_cap: i64 = 0,
     group_free: i32 = -1,
     groups_live: i64 = 0,
-    drops: ^DropItem,              // payloads to drop once the lock is released
-    drop_len: i64 = 0,
+    drop_head: i32 = -1,           // records whose payload is to be dropped once the lock is released, by `next`
     free_stack: ^i32,              // worklist for freeing chains without recursion
     // owner delivery
     owner_ring: ^i32,
@@ -530,6 +531,7 @@ up type Runtime = {
     stale_suppressed: i64 = 0,
     owner_cleanups: i64 = 0,
     producers: i64 = 0,            // attached external producers (see attach_producer)
+    joining: bool = false,         // a thread in `shutdown` is ending the workers
     joined: bool = false,
     pub_epoch: u64 = 0,            // atomic: bumped at every publication, for spinning waiters
     // metrics and trace
@@ -550,6 +552,14 @@ threadlocal var WORKER_QUEUE: i64 = -1
 type Start = { rt: *Runtime, queue: i64 }
 
 fn now() -> i64 { return time.now_ns() }
+
+// The time `ms` from now; 0 where there is none.
+fn deadline_after(ms: i64) -> i64 {
+    if ms < 0 { return 0 }
+    let start = now()
+    if ms > (0x7FFFFFFFFFFFFFFF - start) / 1000000 { return 0x7FFFFFFFFFFFFFFF }
+    return start + ms * 1000000
+}
 
 fn rec_at(rt: *Runtime, i: i32) -> *Rec { return &rt.recs[i as i64] }
 
@@ -818,14 +828,11 @@ fn on_published(rt: *Runtime, i: i32) {
     if r.group >= 0 {
         let g = grp_at(rt, r.group)
         g.pending -= 1
-        if r.status == Status.Succeeded {
-            g.succeeded += 1
-        } else if r.status == Status.Failed {
-            g.failed += 1
-        } else if r.status == Status.Cancelled {
-            g.cancelled += 1
-        } else {
-            g.prereq_failed += 1
+        match r.status {
+            Status.Succeeded => g.succeeded += 1
+            Status.Failed => g.failed += 1
+            Status.Cancelled => g.cancelled += 1
+            _ => g.prereq_failed += 1
         }
         if g.state == G_SEALED && g.pending == 0 { group_settle(rt, r.group) }
     }
@@ -840,16 +847,6 @@ fn settle(rt: *Runtime, i: i32) {
     rt.state_cv.broadcast()
 }
 
-fn queue_drop(rt: *Runtime, r: *Rec) {
-    let p = r.out.payload
-    let f = r.out.payload_drop
-    if p != null && f != null && !r.taken {
-        rt.drops[rt.drop_len] = DropItem { p: p, n: r.out.payload_bytes, f: f }
-        rt.drop_len += 1
-    }
-    r.out.payload = null
-}
-
 // Frees `start` if nothing refers to it any more, then every prerequisite that becomes free as a
 // result: an explicit worklist, so a long chain cannot overflow the stack (caller holds mu).
 fn maybe_free(rt: *Runtime, start: i32) {
@@ -861,7 +858,6 @@ fn maybe_free(rt: *Runtime, start: i32) {
         let i = rt.free_stack[top]
         let r = rec_at(rt, i)
         if r.state != ST_SETTLED || r.has_handle || r.refs != 0 { continue }
-        queue_drop(rt, r)
         rt.retained_bytes -= r.declared_bytes
         var e = r.in_head
         loop e >= 0 {
@@ -883,22 +879,40 @@ fn maybe_free(rt: *Runtime, start: i32) {
             e = nx
         }
         r.in_head = -1
-        free_rec(rt, i)
+        if r.out.payload != null && r.out.payload_drop != null && !r.taken {
+            // Not free to be used again before `flush_drops` has read what to drop.
+            r.next = rt.drop_head
+            rt.drop_head = i
+        } else {
+            free_rec(rt, i)
+        }
     }
 }
 
-// Runs queued payload drops with the lock released. Any thread that freed records calls it.
+type Drop = { p: ^u8, n: i64, f: fn(^u8, i64) }
+
+// Lets the lock go (caller holds mu) and drops the payloads of the records freed under it. Their records
+// are free to be used again first, up to 32 of them before the lock is let go at all.
 fn flush_drops(rt: *Runtime) {
-    loop {
-        lk(rt)
-        if rt.drop_len == 0 { rt.mu.unlock(); return }
-        rt.drop_len -= 1
-        let d = rt.drops[rt.drop_len]
+    loop rt.drop_head >= 0 {
+        var batch: [32]?Drop = [null; 32]
+        loop k in 0..32 {
+            let i = rt.drop_head
+            if i < 0 { break }
+            let r = rec_at(rt, i)
+            rt.drop_head = r.next
+            let p = r.out.payload
+            let f = r.out.payload_drop
+            if p != null && f != null { batch[k] = Drop { p: p, n: r.out.payload_bytes, f: f } }
+            free_rec(rt, i)
+        }
         rt.mu.unlock()
-        let p = d.p
-        let f = d.f
-        if p != null && f != null { f(^p[0], d.n) }
+        loop d in batch[..] {
+            if d != null { d.f(d.p, d.n) }
+        }
+        lk(rt)
     }
+    rt.mu.unlock()
 }
 
 // ---- running a claimed record (mu NOT held) ----
@@ -938,14 +952,11 @@ fn execute(rt: *Runtime, i: i32, on_worker_thread: bool) {
     _ = atomic.fetch_add[u64](&rt.pub_epoch, 1, atomic.Order.AcqRel)
     let cm = &rt.cm[r.class as i64]
     cm.completed += 1
-    if status == Status.Succeeded {
-        cm.succeeded += 1
-    } else if status == Status.Failed {
-        cm.failed += 1
-    } else if status == Status.Cancelled {
-        cm.cancelled += 1
-    } else {
-        cm.prereq_failed += 1
+    match status {
+        Status.Succeeded => cm.succeeded += 1
+        Status.Failed => cm.failed += 1
+        Status.Cancelled => cm.cancelled += 1
+        _ => cm.prereq_failed += 1
     }
     if r.t_start > 0 {
         let rn = now() - r.t_start
@@ -964,7 +975,6 @@ fn execute(rt: *Runtime, i: i32, on_worker_thread: bool) {
     }
     settle(rt, i)
     maybe_free(rt, i)
-    rt.mu.unlock()
     flush_drops(rt)
 }
 
@@ -1029,7 +1039,6 @@ fn release_storage(rt: *Runtime) {
     let alloc = rt.alloc
     if rt.rec_total > 0 {
         mem.free_array[Rec](alloc, rt.recs, rt.rec_total)
-        mem.free_array[DropItem](alloc, rt.drops, rt.rec_total)
         mem.free_array[i32](alloc, rt.free_stack, rt.rec_total)
     }
     if rt.edge_cap > 0 { mem.free_array[Edge](alloc, rt.edges, rt.edge_cap) }
@@ -1071,8 +1080,6 @@ fn storage(alloc: mem.Allocator, cfg: Config, e: Effective) -> *Runtime ! StartE
     errdefer mem.free_array[Edge](alloc, edges, ne)
     let groups = try reserve_array[Grp](alloc, ng)
     errdefer mem.free_array[Grp](alloc, groups, ng)
-    let drops = try reserve_array[DropItem](alloc, total)
-    errdefer mem.free_array[DropItem](alloc, drops, total)
     let stack = try reserve_array[i32](alloc, total)
     errdefer mem.free_array[i32](alloc, stack, total)
     let ring = try reserve_array[i32](alloc, no)
@@ -1089,7 +1096,7 @@ fn storage(alloc: mem.Allocator, cfg: Config, e: Effective) -> *Runtime ! StartE
         threads: [sync.Thread { handle: null }; 64],
         edges: edges, edge_cap: ne,
         groups: groups, group_cap: ng,
-        drops: drops, free_stack: stack,
+        free_stack: stack,
         owner_ring: ring, owner_cap: no,
         trace: trace, trace_cap: cfg.trace_capacity,
     }
@@ -1179,6 +1186,8 @@ up fn Delivery.take(d: *Delivery) -> Outcome ! HandleError {
         status: r.status, code: r.code, value: r.out.value,
         payload: r.out.payload, payload_bytes: r.out.payload_bytes, payload_drop: r.out.payload_drop,
     }
+    rt.retained_bytes -= r.declared_bytes
+    r.declared_bytes = 0
     r.out.payload = null
     return ok(o)
 }
@@ -1228,7 +1237,6 @@ fn serve_owner(rt: *Runtime, i: i32, rep: *PumpReport) {
     if r.owner_cleanup { rt.owner_cleanups += 1 }
     settle(rt, i)
     maybe_free(rt, i)
-    rt.mu.unlock()
     flush_drops(rt)
 }
 
@@ -1266,7 +1274,7 @@ up fn Runtime.pump(rt: *Runtime, max_items: i64, max_ns: i64) -> PumpReport ! Pu
 /// `timeout_ms` passes (`0`: just look). Returns the backlog. For an owner event loop:
 /// `loop { rt.wait_owner_work(16); rt.pump(64, budget) ... }`. Any thread may call it.
 up fn Runtime.wait_owner_work(rt: *Runtime, timeout_ms: i64) -> i64 {
-    let deadline = now() + timeout_ms * 1000000
+    let deadline = deadline_after(timeout_ms)
     lk(rt)
     loop rt.owner_len == 0 && timeout_ms > 0 {
         let left = deadline - now()
@@ -1348,14 +1356,11 @@ fn report(rt: *Runtime, rep: *DrainReport) {
     loop k in 0..rt.rec_total {
         let r = &rt.recs[k]
         if r.state == ST_FREE || r.state == ST_SETTLED { continue }
-        if r.state == ST_WAITING {
-            rep.waiting += 1
-        } else if r.state == ST_READY {
-            rep.ready += 1
-        } else if r.state == ST_RUNNING {
-            rep.running += 1
-        } else {
-            rep.awaiting_owner += 1
+        match r.state {
+            ST_WAITING => rep.waiting += 1
+            ST_READY => rep.ready += 1
+            ST_RUNNING => rep.running += 1
+            _ => rep.awaiting_owner += 1
         }
         if rep.unresolved_count < 16 { rep.unresolved[rep.unresolved_count] = Task { rt_id: rt.id, index: k as i32, gen: r.gen } }
         rep.unresolved_count += 1
@@ -1392,13 +1397,6 @@ fn settle_all(rt: *Runtime, deadline: i64, producers: bool) -> bool {
     return false
 }
 
-fn deadline_after(ms: i64) -> i64 {
-    if ms < 0 { return 0 }
-    let start = now()
-    if ms > (0x7FFFFFFFFFFFFFFF - start) / 1000000 { return 0x7FFFFFFFFFFFFFFF }
-    return start + ms * 1000000
-}
-
 /// Waits until everything admitted so far has settled, serving owner delivery when called on the
 /// owner thread. Does not close: a drain is a barrier, and may be repeated. `timeout_ms < 0`
 /// waits without a deadline; on timeout the report lists what is unresolved.
@@ -1418,7 +1416,8 @@ up fn Runtime.drain(rt: *Runtime, timeout_ms: i64) -> DrainReport ! DrainError {
 /// Phased shutdown: close; in `CancelPending` mode suppress every task that has not started; drain
 /// (serving owner delivery); wait for producers to detach; join the workers. On the deadline it
 /// returns an incomplete report and keeps everything alive (workers too), so it can be called
-/// again. Only `destroy` frees storage. Refused on a worker and inside an owner callback.
+/// again; so can two threads at once. Only `destroy` frees storage. Refused on a worker and inside
+/// an owner callback.
 up fn Runtime.shutdown(rt: *Runtime, timeout_ms: i64, mode: ShutdownMode) -> DrainReport ! DrainError {
     if on_worker(rt) { return err(DrainError.WrongThread) }
     if is_owner(rt) && rt.pumping { return err(DrainError.Reentrant) }
@@ -1428,7 +1427,7 @@ up fn Runtime.shutdown(rt: *Runtime, timeout_ms: i64, mode: ShutdownMode) -> Dra
     if mode == ShutdownMode.CancelPending {
         loop k in 0..rt.rec_total {
             let r = &rt.recs[k]
-            if r.state == ST_WAITING || r.state == ST_READY || r.state == ST_RUNNING {
+            if !r.scope && (r.state == ST_WAITING || r.state == ST_READY || r.state == ST_RUNNING) {
                 atomic.store[u32](&r.cancel, 1, atomic.Order.Release)
                 if r.state != ST_RUNNING { r.suppressed = true }
             }
@@ -1436,12 +1435,16 @@ up fn Runtime.shutdown(rt: *Runtime, timeout_ms: i64, mode: ShutdownMode) -> Dra
     }
     var rep = DrainReport {}
     let done = settle_all(rt, deadline_after(timeout_ms), true)
-    rt.mu.unlock()
-    if done && !rt.joined {
+    if done && !rt.joining {
+        rt.joining = true
+        rt.mu.unlock()
         stop_and_join(rt)
+        lk(rt)
         rt.joined = true
+        rt.state_cv.broadcast()
     }
-    lk(rt)
+    // (Another thread may be at it.)
+    loop done && !rt.joined { rt.state_cv.wait(&rt.mu) }
     rep.complete = done
     report(rt, &rep)
     rt.mu.unlock()
@@ -1462,6 +1465,7 @@ up fn Runtime.destroy(rt: *Runtime) -> bool {
     rt.mu.unlock()
     let rep = rt.shutdown(-1, ShutdownMode.Finish) catch { return false }
     if !rep.complete { return false }
+    lk(rt)
     flush_drops(rt)
     loop i in 0..rt.rec_total {
         let r = &rt.recs[i]
@@ -1688,7 +1692,6 @@ up fn Runtime.release(rt: *Runtime, t: Task) -> bool {
     let r = rec_at(rt, t.index)
     r.has_handle = false
     maybe_free(rt, t.index)
-    rt.mu.unlock()
     flush_drops(rt)
     return true
 }
@@ -1754,7 +1757,7 @@ fn reject_in(rt: *Runtime, class: Class, why: Reject) -> Reject {
 /// owns `d.ctx`. Prerequisites that already completed count at once, so no activation is lost.
 up fn Runtime.after(rt: *Runtime, class: Class, d: Desc, deps: []Dep, policy: Policy) -> Task ! Reject {
     lk(rt)
-    if (deps.len as i64) > rt.edge_cap { let w = reject_in(rt, class, Reject.TooLarge); rt.mu.unlock(); return err(w) }
+    if (deps.len as i64) > rt.cfg.max_edges { let w = reject_in(rt, class, Reject.TooLarge); rt.mu.unlock(); return err(w) }
     loop k in 0..deps.len {
         var good = true
         match deps[k] {
@@ -1767,7 +1770,7 @@ up fn Runtime.after(rt: *Runtime, class: Class, d: Desc, deps: []Dep, policy: Po
         loop j in 0..k { if same_dep(deps[j], deps[k]) { good = false } }
         if !good { let w = reject_in(rt, class, Reject.InvalidDependency); rt.mu.unlock(); return err(w) }
     }
-    if rt.edge_cap - rt.edges_used < (deps.len as i64) { let w = reject_in(rt, class, Reject.Full); rt.mu.unlock(); return err(w) }
+    if rt.cfg.max_edges - rt.edges_used < (deps.len as i64) { let w = reject_in(rt, class, Reject.Full); rt.mu.unlock(); return err(w) }
     let i = admit(rt, class, d, false) catch |why| { rt.mu.unlock(); return err(why) }
     let r = rec_at(rt, i)
     r.policy = policy as u8
@@ -1876,7 +1879,10 @@ up fn Runtime.group_wait(rt: *Runtime, g: Group) -> GroupCounts ! HandleError {
     if !valid_group(rt, g) { return err(HandleError.Stale) }
     let gr = grp_at(rt, g.index)
     if gr.state == G_OPEN { return err(HandleError.NotReady) }
-    loop gr.state != G_SETTLED { rt.state_cv.wait(&rt.mu) }
+    loop gr.state != G_SETTLED {
+        rt.state_cv.wait(&rt.mu)
+        if !valid_group(rt, g) { return err(HandleError.Stale) } // released by another thread meanwhile
+    }
     return ok(counts_of(gr))
 }
 
@@ -2132,7 +2138,7 @@ fn offer_helpers(rt: *Runtime, class: i64, s: *ScopeState, want: i64, urgency: U
         let g = r.gen
         r.* = Rec {
             gen: g, state: ST_WAITING, class: class as u8, queue: qi as u8, urgency: urgency as u8,
-            has_handle: false, run: scope_helper, ctx: s as *u8, t_admit: now(),
+            has_handle: false, scope: true, run: scope_helper, ctx: s as *u8, t_admit: now(),
         }
         _ = atomic.fetch_add[i64](&s.refs, 1, atomic.Order.AcqRel)
         rt.live += 1
@@ -2304,7 +2310,7 @@ test fn Limited.free(a: *Limited, p: ^u8, size: u64, align: u64) {
 }
 
 test "every startup allocation unwinds before and after spawning a worker" {
-    loop i in 0..10 {
+    loop i in 0..9 {
         var a = Limited { left: i }
         let _ = Runtime.create(&a, Config { budget: 2 }) catch |e| {
             assert(e == StartError.StartupFailed)
@@ -2319,18 +2325,18 @@ test fn empty_job(ctx: *u8, x: *Exec) -> i64 { return 0 }
 test "explicit shared worker, representable quotas and retained byte limits" {
     let huge: i64 = 0x7FFFFFFFFFFFFFFF
     let cfg = Config { shared_single_worker: true, mid: ClassConfig { workers: 1 }, max_retained_bytes: huge }
-    let rt = Runtime.create(&testing.alloc, cfg) catch { panic("start") }
+    let rt = try Runtime.create(&testing.alloc, cfg)
     defer assert(rt.destroy())
     let e = rt.effective()
     assert(e.route[0] == 1 && e.route[1] == 1 && e.route[2] == 1)
-    let t = rt.try_spawn(Class.High, Desc { run: empty_job, result_bytes: huge }) catch { panic("spawn") }
+    let t = try rt.try_spawn(Class.High, Desc { run: empty_job, result_bytes: huge })
     var rejected = false
     let _ = rt.try_spawn(Class.Low, Desc { run: empty_job, result_bytes: 1 }) catch |why| {
         rejected = why == Reject.BudgetExceeded
         t
     }
     assert(rejected)
-    assert((rt.wait(t) catch { panic("wait") }) == Status.Succeeded && rt.release(t))
+    assert((try rt.wait(t)) == Status.Succeeded && rt.release(t))
     let invalid = [Config { high: ClassConfig { workers: huge }, mid: ClassConfig { workers: 1 } },
                    Config { low: ClassConfig { max_tasks: 0x7FFFFFFF } }, Config { trace_capacity: -1 }]
     loop c in invalid[..] {

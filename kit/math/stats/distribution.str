@@ -1,0 +1,976 @@
+//! The known shapes of chance: how likely a value is, how likely one below or above it, and which value a given share lies below.
+//!
+//!     let n = distribution.Normal { middle: 100.0, spread: 15.0 }
+//!     n.density(110.0)                    // how thick chance lies there
+//!     n.below(130.0)  n.above(130.0)      // 0.977, 0.0228: each to its own last digits, however small
+//!     n.inverse(0.99)                     // 134.9: a share of 0.99 lies below
+//!     n.mean()  n.variance()
+//!     let p = distribution.Poisson { rate: 3.0 }
+//!     p.density(2.0)  p.below(2.0)        // of whole numbers: exactly 2, and 2 or less
+//!     let w = distribution.fit(distribution.weibull(1.0, 5.0), list, [0.0, 1.0, 0.5])         // which one the list most likely came from
+//!     let c = distribution.Cut { of: n, lo: 90.0, hi: math.INF }                               // only from 90 on
+//!
+//! All have these, and `above`, `inverse_above`, `ln_density` (which does not run out where the density is below 1e-308) and `deviation`. A mean or
+//! variance there is none of is NaN or infinite. Wrong numbers, a spread of 0 or a chance of 2, give NaN, and a density of 0. To have
+//! them on a type of one's own it needs `ln_density` and `share`, `mean` and `variance`, and `whole` if of whole numbers.
+//!
+//! Several are one shape by other names, and have a function for each: `exponential`, `chi_squared`, `weibull`, `rayleigh`, `maxwell`, `half_normal`,
+//! `inverse_gamma` are a `Gamma`, `cauchy` a `Student`, `gumbel` an `Extreme`, `bernoulli` a `Binomial`, `geometric` a `NegativeBinomial`.
+//! To draw from one, take `inverse` of a number drawn evenly between 0 and 1.
+
+use std.math
+use kit.math.special
+use kit.math.special.partial
+use kit.math.solve.integral
+use kit.math.solve.minimum
+
+let HALF_LN_TAU: f64 = 0.9189385332046728
+let NONE: (f64, f64) = (math.NAN, math.NAN)
+
+// ln x, better by way of `slope` unless that ran out.
+fn ln_or(slope: f64, other: f64) -> f64 { return if slope > 1e-290 { math.ln(slope) } else { other } }
+fn ln_beta(a: f64, b: f64) -> f64 { return special.lgamma(a) + special.lgamma(b) - special.lgamma(a + b) }
+
+// ---------------------------------------------------------------------------
+// Of any number
+// ---------------------------------------------------------------------------
+
+/// The bell, which sums of many small things come to.
+up type Normal = { middle: f64 = 0.0, spread: f64 = 1.0 }
+up fn Normal.ln_density(d: Normal, x: f64) -> f64 {
+    let z = (x - d.middle) / d.spread
+    return -0.5 * z * z - HALF_LN_TAU - math.ln(d.spread)
+}
+up fn Normal.share(d: Normal, x: f64) -> (f64, f64) {
+    if !(d.spread > 0.0) { return NONE }
+    let z = (x - d.middle) / d.spread
+    return (special.normal_cdf(z), special.normal_cdf(-z))
+}
+up fn Normal.place(d: Normal, below: f64, above: f64) -> f64 { return d.middle + d.spread * (if below < above { special.normal_quantile(below) } else { -special.normal_quantile(above) }) }
+up fn Normal.mean(d: Normal) -> f64 { return d.middle }
+up fn Normal.variance(d: Normal) -> f64 { return d.spread * d.spread }
+
+/// All from `lo` to `hi` alike.
+up type Uniform = { lo: f64 = 0.0, hi: f64 = 1.0 }
+up fn Uniform.ln_density(d: Uniform, x: f64) -> f64 { return if x >= d.lo && x <= d.hi { -math.ln(d.hi - d.lo) } else { -math.INF } }
+up fn Uniform.share(d: Uniform, x: f64) -> (f64, f64) {
+    if !(d.lo < d.hi) || x != x { return NONE }
+    return (math.clamp((x - d.lo) / (d.hi - d.lo), 0.0, 1.0), math.clamp((d.hi - x) / (d.hi - d.lo), 0.0, 1.0))
+}
+up fn Uniform.place(d: Uniform, below: f64, above: f64) -> f64 { return if below < above { d.lo + below * (d.hi - d.lo) } else { d.hi - above * (d.hi - d.lo) } }
+up fn Uniform.mean(d: Uniform) -> f64 { return 0.5 * (d.lo + d.hi) }
+up fn Uniform.variance(d: Uniform) -> f64 { return (d.hi - d.lo) * (d.hi - d.lo) / 12.0 }
+
+/// From 0 on: `(x / size)^power` lies as `t^(shape - 1) e^-t`. With a `power` of 1 the plain gamma distribution, a sum of `shape` waits of
+/// `size` each; the others by the functions below. Below 0 `power` turns it about: the smallest become the greatest.
+up type Gamma = { shape: f64, size: f64 = 1.0, power: f64 = 1.0 }
+/// Waiting for what comes `rate` times in each 1 of time, at any moment as likely as at any other.
+up fn exponential(rate: f64) -> Gamma { return Gamma { shape: 1.0, size: 1.0 / rate } }
+/// The sum of the squares of `free` standard normal numbers.
+up fn chi_squared(free: f64) -> Gamma { return Gamma { shape: 0.5 * free, size: 2.0 } }
+/// How long things last: with a `power` below 1 the old fail less, above 1 more.
+up fn weibull(size: f64, power: f64) -> Gamma { return Gamma { shape: 1.0, size, power } }
+/// How far from the middle one of two directions gets, normal in each with `spread`.
+up fn rayleigh(spread: f64) -> Gamma { return Gamma { shape: 1.0, size: math.SQRT2 * spread, power: 2.0 } }
+/// The same in three directions: the speed of a gas's parts.
+up fn maxwell(spread: f64) -> Gamma { return Gamma { shape: 1.5, size: math.SQRT2 * spread, power: 2.0 } }
+/// How far a normal number lies from its middle.
+up fn half_normal(spread: f64) -> Gamma { return Gamma { shape: 0.5, size: math.SQRT2 * spread, power: 2.0 } }
+/// What 1 over a gamma's is.
+up fn inverse_gamma(shape: f64, size: f64) -> Gamma { return Gamma { shape, size, power: -1.0 } }
+fn Gamma.fine(d: Gamma) -> bool { return d.shape > 0.0 && d.size > 0.0 && d.power != 0.0 && d.power == d.power }
+fn Gamma.inner(d: Gamma, x: f64) -> f64 { return if d.power == 1.0 { x / d.size } else { math.pow(x / d.size, d.power) } }
+up fn Gamma.ln_density(d: Gamma, x: f64) -> f64 {
+    if !d.fine() { return math.NAN }
+    if !(x >= 0.0) || x == math.INF { return if x == x { -math.INF } else { x } }
+    if x == 0.0 {
+        let grows = d.shape * d.power
+        return if grows == 1.0 { math.ln(d.power / d.size) - special.lgamma(d.shape) } else if grows > 0.0 && grows < 1.0 { math.INF } else { -math.INF }
+    }
+    let y = d.inner(x)
+    if d.shape == 1.0 && d.power == 1.0 { return -y - math.ln(d.size) }
+    return ln_or(partial.gamma_slope(d.shape, y), d.shape * d.power * math.ln(x / d.size) - y - special.lgamma(d.shape)) + math.ln(math.abs(d.power)) - math.ln(x)
+}
+up fn Gamma.share(d: Gamma, x: f64) -> (f64, f64) {
+    if !d.fine() || x != x { return NONE }
+    if x <= 0.0 { return (0.0, 1.0) }
+    let y = d.inner(x)
+    let (l, r) = if d.shape == 1.0 { (-math.expm1(-y), math.exp(-y)) } else { partial.gamma_shares(d.shape, y) }
+    return if d.power > 0.0 { (l, r) } else { (r, l) }
+}
+up fn Gamma.place(d: Gamma, below: f64, above: f64) -> f64 {
+    if !d.fine() { return math.NAN }
+    let (l, r) = if d.power > 0.0 { (below, above) } else { (above, below) }
+    let y = if d.shape == 1.0 { if l < r { -math.log1p(-l) } else { -math.ln(r) } } else { partial.gamma_place(d.shape, l, r) }
+    return d.size * (if d.power == 1.0 { y } else { math.pow(y, 1.0 / d.power) })
+}
+// The mean of the `n`-th power, for a size of 1.
+fn Gamma.moment(d: Gamma, n: f64) -> f64 {
+    let a = d.shape + n / d.power
+    return if a > 0.0 { math.exp(special.lgamma(a) - special.lgamma(d.shape)) } else { math.INF }
+}
+up fn Gamma.mean(d: Gamma) -> f64 { return d.size * (if d.power == 1.0 { d.shape } else { d.moment(1.0) }) }
+up fn Gamma.variance(d: Gamma) -> f64 {
+    if d.power == 1.0 { return d.size * d.size * d.shape }
+    let m = d.moment(1.0)
+    return if m == math.INF { math.NAN } else { d.size * d.size * (d.moment(2.0) - m * m) }
+}
+
+/// From 0 to 1: how large a share is, after `a - 1` have counted for it and `b - 1` against.
+up type Beta = { a: f64, b: f64 }
+up fn Beta.ln_density(d: Beta, x: f64) -> f64 {
+    if !(d.a > 0.0 && d.b > 0.0) { return math.NAN }
+    if !(x >= 0.0 && x <= 1.0) { return if x == x { -math.INF } else { x } }
+    if x == 0.0 || x == 1.0 {
+        let (mine, other) = if x == 0.0 { (d.a, d.b) } else { (d.b, d.a) }
+        return if mine == 1.0 { math.ln(other) } else if mine < 1.0 { math.INF } else { -math.INF }
+    }
+    return ln_or(partial.beta_slope(d.a, d.b, x, 1.0 - x), d.a * math.ln(x) + d.b * math.log1p(-x) - ln_beta(d.a, d.b)) - math.ln(x) - math.log1p(-x)
+}
+up fn Beta.share(d: Beta, x: f64) -> (f64, f64) { return partial.beta_shares(d.a, d.b, x, 1.0 - x) }
+up fn Beta.place(d: Beta, below: f64, above: f64) -> f64 { return partial.beta_place(d.a, d.b, below, above).0 }
+up fn Beta.mean(d: Beta) -> f64 { return d.a / (d.a + d.b) }
+up fn Beta.variance(d: Beta) -> f64 {
+    let s = d.a + d.b
+    return d.a / s * (d.b / s) / (s + 1.0)
+}
+
+/// The bell with heavier tails: a mean of few, over the spread they show themselves. The fewer `free`, the heavier; with 30 it is nearly normal.
+up type Student = { free: f64, middle: f64 = 0.0, spread: f64 = 1.0 }
+/// So heavy that it has no mean.
+up fn cauchy(middle: f64, spread: f64) -> Student { return Student { free: 1.0, middle, spread } }
+up fn Student.ln_density(d: Student, x: f64) -> f64 {
+    if !(d.free > 0.0 && d.spread > 0.0) { return math.NAN }
+    let z = (x - d.middle) / d.spread
+    if d.free > 1e10 { return -0.5 * z * z - HALF_LN_TAU - math.ln(d.spread) }
+    return special.lgamma(0.5 * d.free + 0.5) - special.lgamma(0.5 * d.free) - 0.5 * math.ln(d.free * math.PI) - (0.5 * d.free + 0.5) * math.log1p(z * z / d.free) - math.ln(d.spread)
+}
+up fn Student.share(d: Student, x: f64) -> (f64, f64) {
+    if !(d.free > 0.0 && d.spread > 0.0) || x != x { return NONE }
+    let z = (x - d.middle) / d.spread
+    if d.free > 1e10 { return (special.normal_cdf(z), special.normal_cdf(-z)) }
+    let u = z * z / d.free
+    let beyond = if u == math.INF { 0.0 } else { 0.5 * partial.beta_shares(0.5 * d.free, 0.5, 1.0 / (1.0 + u), u / (1.0 + u)).0 }
+    return if z < 0.0 { (beyond, 1.0 - beyond) } else { (1.0 - beyond, beyond) }
+}
+up fn Student.place(d: Student, below: f64, above: f64) -> f64 {
+    let beyond = math.min(below, above)
+    if d.free > 1e10 { return Normal { middle: d.middle, spread: d.spread }.place(below, above) }
+    let (x, y) = partial.beta_place(0.5 * d.free, 0.5, 2.0 * beyond, 1.0 - 2.0 * beyond)
+    let z = math.sqrt(d.free * y / x)
+    return d.middle + d.spread * (if below < above { -z } else { z })
+}
+up fn Student.mean(d: Student) -> f64 { return if d.free > 1.0 { d.middle } else { math.NAN } }
+up fn Student.variance(d: Student) -> f64 { return if d.free > 2.0 { d.spread * d.spread * (d.free / (d.free - 2.0)) } else if d.free > 1.0 { math.INF } else { math.NAN } }
+
+/// How two spreads compare: one chi-squared over another, each over its own freedom.
+up type F = { a: f64, b: f64 }
+up fn F.ln_density(d: F, x: f64) -> f64 {
+    if !(d.a > 0.0 && d.b > 0.0) { return math.NAN }
+    if !(x > 0.0) { return if x == 0.0 && d.a <= 2.0 { if d.a == 2.0 { 0.0 } else { math.INF } } else if x == x { -math.INF } else { x } }
+    let s = d.a * x + d.b
+    let (u, v) = (d.a * x / s, d.b / s)
+    return ln_or(partial.beta_slope(0.5 * d.a, 0.5 * d.b, u, v), 0.5 * d.a * math.ln(u) + 0.5 * d.b * math.ln(v) - ln_beta(0.5 * d.a, 0.5 * d.b)) - math.ln(x)
+}
+up fn F.share(d: F, x: f64) -> (f64, f64) {
+    if x == math.INF { return (1.0, 0.0) }
+    let s = d.a * x + d.b
+    return partial.beta_shares(0.5 * d.a, 0.5 * d.b, d.a * x / s, d.b / s)
+}
+up fn F.place(d: F, below: f64, above: f64) -> f64 {
+    let (x, y) = partial.beta_place(0.5 * d.a, 0.5 * d.b, below, above)
+    return x / y * (d.b / d.a)
+}
+up fn F.mean(d: F) -> f64 { return if d.b > 2.0 { d.b / (d.b - 2.0) } else { math.INF } }
+up fn F.variance(d: F) -> f64 { return if d.b > 4.0 { 2.0 * d.b * d.b * (d.a + d.b - 2.0) / (d.a * (d.b - 2.0) * (d.b - 2.0) * (d.b - 4.0)) } else { math.INF } }
+
+/// What many small factors come to: its logarithm is normal, with this `middle` and `spread`.
+up type LogNormal = { middle: f64 = 0.0, spread: f64 = 1.0 }
+up fn LogNormal.ln_density(d: LogNormal, x: f64) -> f64 { return if x > 0.0 { Normal { middle: d.middle, spread: d.spread }.ln_density(math.ln(x)) - math.ln(x) } else if x == x { -math.INF } else { x } }
+up fn LogNormal.share(d: LogNormal, x: f64) -> (f64, f64) { return if x <= 0.0 { (0.0, 1.0) } else { Normal { middle: d.middle, spread: d.spread }.share(math.ln(x)) } }
+up fn LogNormal.place(d: LogNormal, below: f64, above: f64) -> f64 { return math.exp(Normal { middle: d.middle, spread: d.spread }.place(below, above)) }
+up fn LogNormal.mean(d: LogNormal) -> f64 { return math.exp(d.middle + 0.5 * d.spread * d.spread) }
+up fn LogNormal.variance(d: LogNormal) -> f64 { return math.expm1(d.spread * d.spread) * math.exp(2.0 * d.middle + d.spread * d.spread) }
+
+/// Falling off alike to both sides of a sharp peak.
+up type Laplace = { middle: f64 = 0.0, spread: f64 = 1.0 }
+up fn Laplace.ln_density(d: Laplace, x: f64) -> f64 { return -math.abs(x - d.middle) / d.spread - math.ln(2.0 * d.spread) }
+up fn Laplace.share(d: Laplace, x: f64) -> (f64, f64) {
+    if !(d.spread > 0.0) { return NONE }
+    let beyond = 0.5 * math.exp(-math.abs(x - d.middle) / d.spread)
+    return if x < d.middle { (beyond, 1.0 - beyond) } else { (1.0 - beyond, beyond) }
+}
+up fn Laplace.place(d: Laplace, below: f64, above: f64) -> f64 { return d.middle + d.spread * (if below < above { math.ln(2.0 * below) } else { -math.ln(2.0 * above) }) }
+up fn Laplace.mean(d: Laplace) -> f64 { return d.middle }
+up fn Laplace.variance(d: Laplace) -> f64 { return 2.0 * d.spread * d.spread }
+
+/// Where a growth that saturates stands: like the normal, with heavier tails.
+up type Logistic = { middle: f64 = 0.0, spread: f64 = 1.0 }
+up fn Logistic.ln_density(d: Logistic, x: f64) -> f64 {
+    let z = math.abs(x - d.middle) / d.spread
+    return -z - 2.0 * math.log1p(math.exp(-z)) - math.ln(d.spread)
+}
+up fn Logistic.share(d: Logistic, x: f64) -> (f64, f64) {
+    if !(d.spread > 0.0) { return NONE }
+    let z = (x - d.middle) / d.spread
+    return (1.0 / (1.0 + math.exp(-z)), 1.0 / (1.0 + math.exp(z)))
+}
+up fn Logistic.place(d: Logistic, below: f64, above: f64) -> f64 { return d.middle + d.spread * math.ln(below / above) }
+up fn Logistic.mean(d: Logistic) -> f64 { return d.middle }
+up fn Logistic.variance(d: Logistic) -> f64 { return math.PI * math.PI / 3.0 * d.spread * d.spread }
+
+/// From `least` on, where twice as large is always as much less likely: wealth, towns, files.
+up type Pareto = { least: f64, shape: f64 }
+up fn Pareto.ln_density(d: Pareto, x: f64) -> f64 { return if x >= d.least { math.ln(d.shape / d.least) - (d.shape + 1.0) * math.ln(x / d.least) } else if x == x { -math.INF } else { x } }
+up fn Pareto.share(d: Pareto, x: f64) -> (f64, f64) {
+    if !(d.least > 0.0 && d.shape > 0.0) || x != x { return NONE }
+    if x <= d.least { return (0.0, 1.0) }
+    let y = d.shape * math.ln(x / d.least)
+    return (-math.expm1(-y), math.exp(-y))
+}
+up fn Pareto.place(d: Pareto, below: f64, above: f64) -> f64 { return d.least * math.exp((if below < above { -math.log1p(-below) } else { -math.ln(above) }) / d.shape) }
+up fn Pareto.mean(d: Pareto) -> f64 { return if d.shape > 1.0 { d.least * d.shape / (d.shape - 1.0) } else { math.INF } }
+up fn Pareto.variance(d: Pareto) -> f64 { return if d.shape > 2.0 { d.least * d.least * d.shape / ((d.shape - 1.0) * (d.shape - 1.0) * (d.shape - 2.0)) } else { math.INF } }
+
+/// The greatest of many: the year's highest flood. A `shape` above 0 has a heavy tail (Frechet's), below 0 an end (Weibull's turned about), 0
+/// neither (Gumbel's). For the least of many take all negative.
+up type Extreme = { middle: f64 = 0.0, spread: f64 = 1.0, shape: f64 = 0.0 }
+up fn gumbel(middle: f64, spread: f64) -> Extreme { return Extreme { middle, spread } }
+// How many as great are to be expected, by its logarithm.
+fn Extreme.ln_count(d: Extreme, x: f64) -> f64 {
+    let z = (x - d.middle) / d.spread
+    if d.shape == 0.0 { return -z }
+    let y = d.shape * z
+    return if y > -1.0 { -math.log1p(y) / d.shape } else if d.shape > 0.0 { math.INF } else { -math.INF }
+}
+up fn Extreme.ln_density(d: Extreme, x: f64) -> f64 {
+    let t = d.ln_count(x)
+    return if math.is_finite(t) { (d.shape + 1.0) * t - math.exp(t) - math.ln(d.spread) } else if x == x { -math.INF } else { x }
+}
+up fn Extreme.share(d: Extreme, x: f64) -> (f64, f64) {
+    if !(d.spread > 0.0) || x != x { return NONE }
+    let t = math.exp(d.ln_count(x))
+    return (math.exp(-t), -math.expm1(-t))
+}
+up fn Extreme.place(d: Extreme, below: f64, above: f64) -> f64 {
+    let t = math.ln(if below < above { -math.ln(below) } else { -math.log1p(-above) })
+    return d.middle + d.spread * (if d.shape == 0.0 { -t } else { math.expm1(-d.shape * t) / d.shape })
+}
+up fn Extreme.mean(d: Extreme) -> f64 {
+    if d.shape == 0.0 { return d.middle + d.spread * 0.5772156649015329 }
+    return if d.shape < 1.0 { d.middle + d.spread * (special.gamma(1.0 - d.shape) - 1.0) / d.shape } else { math.INF }
+}
+up fn Extreme.variance(d: Extreme) -> f64 {
+    if d.shape == 0.0 { return d.spread * d.spread * math.PI * math.PI / 6.0 }
+    let g = special.gamma(1.0 - d.shape)
+    return if d.shape < 0.5 { d.spread * d.spread * (special.gamma(1.0 - 2.0 * d.shape) - g * g) / (d.shape * d.shape) } else { math.INF }
+}
+
+/// Straight up from `lo` to `peak` and down to `hi`: for a guess of least, likeliest and most.
+up type Triangular = { lo: f64, peak: f64, hi: f64 }
+up fn Triangular.ln_density(d: Triangular, x: f64) -> f64 {
+    if !(x >= d.lo && x <= d.hi) { return if x == x { -math.INF } else { x } }
+    let y = if x < d.peak { (x - d.lo) / (d.peak - d.lo) } else if x > d.peak { (d.hi - x) / (d.hi - d.peak) } else { 1.0 }
+    return math.ln(2.0 * y / (d.hi - d.lo))
+}
+up fn Triangular.share(d: Triangular, x: f64) -> (f64, f64) {
+    if !(d.lo <= d.peak && d.peak <= d.hi && d.lo < d.hi) || x != x { return NONE }
+    if x <= d.lo { return (0.0, 1.0) }
+    if x >= d.hi { return (1.0, 0.0) }
+    if x <= d.peak {
+        let l = (x - d.lo) * (x - d.lo) / ((d.hi - d.lo) * (d.peak - d.lo))
+        return (l, 1.0 - l)
+    }
+    let r = (d.hi - x) * (d.hi - x) / ((d.hi - d.lo) * (d.hi - d.peak))
+    return (1.0 - r, r)
+}
+up fn Triangular.place(d: Triangular, below: f64, above: f64) -> f64 {
+    let left = (d.peak - d.lo) / (d.hi - d.lo)
+    return if below < left { d.lo + math.sqrt(below * (d.hi - d.lo) * (d.peak - d.lo)) } else { d.hi - math.sqrt(above * (d.hi - d.lo) * (d.hi - d.peak)) }
+}
+up fn Triangular.mean(d: Triangular) -> f64 { return (d.lo + d.peak + d.hi) / 3.0 }
+up fn Triangular.variance(d: Triangular) -> f64 {
+    let (a, b, c) = (d.peak - d.lo, d.hi - d.peak, d.hi - d.lo)
+    return (a * a + b * b + c * c) / 36.0
+}
+
+/// The bell leaning to one side: up with a `lean` above 0. The shares are right to 1e-15 in all, not of themselves.
+up type SkewNormal = { middle: f64 = 0.0, spread: f64 = 1.0, lean: f64 = 0.0 }
+up fn SkewNormal.ln_density(d: SkewNormal, x: f64) -> f64 {
+    let z = (x - d.middle) / d.spread
+    return math.LN2 - 0.5 * z * z - HALF_LN_TAU - math.ln(d.spread) + special.normal_ln_cdf(d.lean * z)
+}
+up fn SkewNormal.share(d: SkewNormal, x: f64) -> (f64, f64) {
+    if !(d.spread > 0.0) { return NONE }
+    let z = (x - d.middle) / d.spread
+    let t = 2.0 * special.owen_t(z, d.lean)
+    return (math.clamp(special.normal_cdf(z) - t, 0.0, 1.0), math.clamp(special.normal_cdf(-z) + t, 0.0, 1.0))
+}
+up fn SkewNormal.mean(d: SkewNormal) -> f64 { return d.middle + d.spread * math.sqrt(2.0 / math.PI) * d.lean / math.sqrt(1.0 + d.lean * d.lean) }
+up fn SkewNormal.variance(d: SkewNormal) -> f64 { return d.spread * d.spread * (1.0 - 2.0 / math.PI * d.lean * d.lean / (1.0 + d.lean * d.lean)) }
+
+/// When something that drifts at an even pace, but wavers, first arrives: `middle` is the mean, and the greater `shape` the less it wavers. The
+/// shares are right to about 1e-14 in all, not of themselves.
+up type InverseGaussian = { middle: f64, shape: f64 }
+up fn InverseGaussian.ln_density(d: InverseGaussian, x: f64) -> f64 {
+    if !(x > 0.0) { return if x == x { -math.INF } else { x } }
+    let u = (x - d.middle) / d.middle
+    return 0.5 * math.ln(d.shape / x) - HALF_LN_TAU - math.ln(x) - 0.5 * d.shape * u * u / x
+}
+up fn InverseGaussian.share(d: InverseGaussian, x: f64) -> (f64, f64) {
+    if !(d.middle > 0.0 && d.shape > 0.0) || x != x { return NONE }
+    if x <= 0.0 { return (0.0, 1.0) }
+    if x == math.INF { return (1.0, 0.0) }
+    let r = math.sqrt(d.shape / x)
+    let z = r * (x / d.middle - 1.0)
+    let e = math.exp(2.0 * d.shape / d.middle + special.normal_ln_cdf(-r * (x / d.middle + 1.0)))
+    return (math.min(special.normal_cdf(z) + e, 1.0), math.max(special.normal_cdf(-z) - e, 0.0))
+}
+up fn InverseGaussian.range(d: InverseGaussian) -> (f64, f64) { return (0.0, math.INF) }
+up fn InverseGaussian.mean(d: InverseGaussian) -> f64 { return d.middle }
+up fn InverseGaussian.variance(d: InverseGaussian) -> f64 { return d.middle * d.middle * d.middle / d.shape }
+
+/// Directions round a circle, in radians, from `middle - pi` to `middle + pi`: the closer to `middle` the greater `hold` is, 0 for all alike (von Mises'). `variance`
+/// is of the angle, not `1 - cos`.
+up type Circular = { middle: f64 = 0.0, hold: f64 = 1.0 }
+// The mean of e^(hold (cos t - 1)) round the circle.
+fn Circular.whole_(d: Circular) -> f64 {
+    let k = d.hold
+    if k > 2000.0 { return (1.0 + (0.125 + (0.0703125 + 0.0732421875 / k) / k) / k) / math.sqrt(math.TAU * k) }
+    let n = 24 + (8.0 * math.sqrt(k)) as i64
+    var sum = 0.0
+    loop i in 0..n { sum += math.exp(k * (math.cos(math.TAU * i as f64 / n as f64) - 1.0)) }
+    return sum / n as f64
+}
+up fn Circular.at(d: *Circular, t: f64) -> f64 {
+    let s = math.sin(0.5 * t)
+    return math.exp(-2.0 * d.hold * s * s)
+}
+up fn Circular.ln_density(d: Circular, x: f64) -> f64 {
+    if !(d.hold >= 0.0) { return math.NAN }
+    let s = math.sin(0.5 * (x - d.middle))
+    return if math.abs(x - d.middle) <= math.PI { -2.0 * d.hold * s * s - math.ln(math.TAU * d.whole_()) } else if x == x { -math.INF } else { x }
+}
+up fn Circular.share(d: Circular, x: f64) -> (f64, f64) {
+    if !(d.hold >= 0.0) || x != x { return NONE }
+    let z = math.abs(x - d.middle)
+    var me = d
+    // Beyond some 40 spreads there is nothing.
+    let end = math.min(math.PI, z + 40.0 / math.sqrt(math.max(d.hold, 1e-9)))
+    let beyond = if z >= math.PI { 0.0 } else { integral.over(&me, z, end, 1e-14).value / (math.TAU * d.whole_()) }
+    return if x < d.middle { (beyond, 1.0 - beyond) } else { (1.0 - beyond, beyond) }
+}
+up fn Circular.range(d: Circular) -> (f64, f64) { return (d.middle - math.PI, d.middle + math.PI) }
+up fn Circular.mean(d: Circular) -> f64 { return d.middle }
+up type Squares = { d: Circular }
+up fn Squares.at(s: *Squares, t: f64) -> f64 { return t * t * s.d.at(t) }
+
+// ---------------------------------------------------------------------------
+// Off their centre
+// ---------------------------------------------------------------------------
+
+// The chance of `j` where `rate` are to be expected.
+fn poisson(j: f64, rate: f64) -> f64 { return if rate == 0.0 { if j == 0.0 { 1.0 } else { 0.0 } } else { partial.gamma_slope(j + 1.0, rate) / rate } }
+
+/// The sum of the squares of `free` normal numbers whose middles are not 0; `off` is the sum of the middles' squares. For how well a test sees a difference.
+up type ChiSquaredOff = { free: f64, off: f64 }
+// Of each count `j`, weighed by its chance around `off / 2`, `part` gives what to add.
+fn ChiSquaredOff.shares(d: ChiSquaredOff, x: f64, thick: bool) -> (f64, f64) {
+    if !(d.free > 0.0 && d.off >= 0.0) || x != x { return NONE }
+    let half = 0.5 * d.off
+    let start = math.floor(half)
+    var (below, above) = (0.0, 0.0)
+    loop way in 0..2 {
+        var j = if way == 0 { start } else { start + 1.0 }
+        loop j >= 0.0 {
+            let w = poisson(j, half)
+            let (l, r) = if thick { (partial.gamma_slope(0.5 * d.free + j, 0.5 * x), 0.0) } else { partial.gamma_shares(0.5 * d.free + j, 0.5 * x) }
+            below += w * l
+            above += w * r
+            if w < 1e-17 && w * l <= 1e-17 * below && w * r <= 1e-17 * above { break }
+            j += if way == 0 { -1.0 } else { 1.0 }
+        }
+    }
+    return (below, above)
+}
+up fn ChiSquaredOff.ln_density(d: ChiSquaredOff, x: f64) -> f64 { return if x > 0.0 { math.ln(d.shares(x, true).0 / x) } else if x == x { -math.INF } else { x } }
+up fn ChiSquaredOff.share(d: ChiSquaredOff, x: f64) -> (f64, f64) { return if x <= 0.0 { (0.0, 1.0) } else { d.shares(x, false) } }
+up fn ChiSquaredOff.range(d: ChiSquaredOff) -> (f64, f64) { return (0.0, math.INF) }
+up fn ChiSquaredOff.mean(d: ChiSquaredOff) -> f64 { return d.free + d.off }
+up fn ChiSquaredOff.variance(d: ChiSquaredOff) -> f64 { return 2.0 * (d.free + 2.0 * d.off) }
+
+/// How far from 0 a point lies that is normal in two directions around one `middle` away: a signal's strength in noise.
+up type Rice = { middle: f64, spread: f64 }
+fn Rice.square(d: Rice) -> ChiSquaredOff { return ChiSquaredOff { free: 2.0, off: d.middle * d.middle / (d.spread * d.spread) } }
+up fn Rice.ln_density(d: Rice, x: f64) -> f64 {
+    let y = x / d.spread
+    return if x > 0.0 { d.square().ln_density(y * y) + math.ln(2.0 * y / d.spread) } else if x == x { -math.INF } else { x }
+}
+up fn Rice.share(d: Rice, x: f64) -> (f64, f64) {
+    let y = x / d.spread
+    return if x <= 0.0 { (0.0, 1.0) } else { d.square().share(y * y) }
+}
+up fn Rice.range(d: Rice) -> (f64, f64) { return (0.0, math.INF) }
+// The mean of the root of a gamma, over all counts.
+up fn Rice.mean(d: Rice) -> f64 {
+    let half = 0.5 * d.middle * d.middle / (d.spread * d.spread)
+    var (sum, all, j) = (0.0, 0.0, math.max(math.floor(half - 9.0 * math.sqrt(half) - 40.0), 0.0))
+    loop {
+        let w = poisson(j, half)
+        all += w
+        sum += w * math.exp(special.lgamma(j + 1.5) - special.lgamma(j + 1.0))
+        j += 1.0
+        if j > half && w < 1e-18 { break }
+    }
+    return math.SQRT2 * d.spread * sum / all
+}
+up fn Rice.variance(d: Rice) -> f64 {
+    let m = d.mean()
+    return 2.0 * d.spread * d.spread + d.middle * d.middle - m * m
+}
+
+/// A normal number `off` its middle by that many spreads, over a spread shown by few: for how many are needed to see a difference.
+up type StudentOff = { free: f64, off: f64 }
+up fn StudentOff.share(d: StudentOff, x: f64) -> (f64, f64) {
+    if !(d.free > 0.0) || x != x { return NONE }
+    if x < 0.0 {
+        let other = StudentOff { free: d.free, off: -d.off }.share(-x)
+        return (other.1, other.0)
+    }
+    let half = 0.5 * d.off * d.off
+    let u = x * x / d.free
+    let (y, z) = if x == math.INF { (1.0, 0.0) } else { (u / (1.0 + u), 1.0 / (1.0 + u)) }
+    // Both the whole and the half counts, weighed by their chances.
+    let start = math.floor(half)
+    var (below, above) = (special.normal_cdf(-d.off), 0.0)
+    loop way in 0..2 {
+        var j = if way == 0 { start } else { start + 1.0 }
+        loop j >= 0.0 {
+            let w = 0.5 * poisson(j, half)
+            let v = if half == 0.0 { 0.0 } else { math.copysign(0.5, d.off) * partial.gamma_slope(j + 1.5, half) / half }
+            let (a, b) = (partial.beta_shares(j + 0.5, 0.5 * d.free, y, z), partial.beta_shares(j + 1.0, 0.5 * d.free, y, z))
+            below += w * a.0 + v * b.0
+            above += w * a.1 + v * b.1
+            if w + math.abs(v) < 1e-18 { break }
+            j += if way == 0 { -1.0 } else { 1.0 }
+        }
+    }
+    return (math.clamp(below, 0.0, 1.0), math.clamp(above, 0.0, 1.0))
+}
+up fn StudentOff.ln_density(d: StudentOff, x: f64) -> f64 {
+    // By two shares, of which it is the difference.
+    let n = d.free
+    if x == 0.0 { return special.lgamma(0.5 * n + 0.5) - special.lgamma(0.5 * n) - 0.5 * math.ln(math.PI * n) - 0.5 * d.off * d.off }
+    let (a, b) = (StudentOff { free: n + 2.0, off: d.off }.share(x * math.sqrt(1.0 + 2.0 / n)), d.share(x))
+    return math.ln(n / x * (if x > 0.0 && b.0 > 0.5 || x < 0.0 && b.1 < 0.5 { b.1 - a.1 } else { a.0 - b.0 }))
+}
+up fn StudentOff.mean(d: StudentOff) -> f64 { return if d.free > 1.0 { d.off * math.sqrt(0.5 * d.free) * math.exp(special.lgamma(0.5 * d.free - 0.5) - special.lgamma(0.5 * d.free)) } else { math.NAN } }
+up fn StudentOff.variance(d: StudentOff) -> f64 {
+    let m = d.mean()
+    return if d.free > 2.0 { d.free * (1.0 + d.off * d.off) / (d.free - 2.0) - m * m } else { math.INF }
+}
+
+/// `F` with a `ChiSquaredOff` above: for how well a comparison of several groups sees a difference.
+up type FOff = { a: f64, b: f64, off: f64 }
+fn FOff.shares(d: FOff, x: f64, thick: bool) -> (f64, f64) {
+    if !(d.a > 0.0 && d.b > 0.0 && d.off >= 0.0) || x != x { return NONE }
+    let half = 0.5 * d.off
+    let s = d.a * x + d.b
+    let (u, v) = (d.a * x / s, d.b / s)
+    let start = math.floor(half)
+    var (below, above) = (0.0, 0.0)
+    loop way in 0..2 {
+        var j = if way == 0 { start } else { start + 1.0 }
+        loop j >= 0.0 {
+            let w = poisson(j, half)
+            let (l, r) = if thick { (partial.beta_slope(0.5 * d.a + j, 0.5 * d.b, u, v), 0.0) } else { partial.beta_shares(0.5 * d.a + j, 0.5 * d.b, u, v) }
+            below += w * l
+            above += w * r
+            if w < 1e-17 && w * l <= 1e-17 * below && w * r <= 1e-17 * above { break }
+            j += if way == 0 { -1.0 } else { 1.0 }
+        }
+    }
+    return (below, above)
+}
+up fn FOff.ln_density(d: FOff, x: f64) -> f64 { return if x > 0.0 { math.ln(d.shares(x, true).0 / x) } else if x == x { -math.INF } else { x } }
+up fn FOff.share(d: FOff, x: f64) -> (f64, f64) { return if x <= 0.0 { (0.0, 1.0) } else if x == math.INF { (1.0, 0.0) } else { d.shares(x, false) } }
+up fn FOff.range(d: FOff) -> (f64, f64) { return (0.0, math.INF) }
+up fn FOff.mean(d: FOff) -> f64 { return if d.b > 2.0 { d.b * (d.a + d.off) / (d.a * (d.b - 2.0)) } else { math.INF } }
+up fn FOff.variance(d: FOff) -> f64 {
+    let s = d.a + d.off
+    return if d.b > 4.0 { 2.0 * (d.b / d.a) * (d.b / d.a) * (s * s + (s + d.off) * (d.b - 2.0)) / ((d.b - 2.0) * (d.b - 2.0) * (d.b - 4.0)) } else { math.INF }
+}
+
+/// How far the steps of a long list stray from the shape it was drawn from, times the root of its length (Kolmogorov's). For short ones `stats/goodness` knows better.
+up type Kolmogorov = { _: f64 = 0.0 }
+up fn Kolmogorov.share(d: Kolmogorov, x: f64) -> (f64, f64) {
+    if x <= 0.0 { return (0.0, 1.0) }
+    if x < 1.0 {
+        let w = math.PI * math.PI / (8.0 * x * x)
+        let below = math.sqrt(math.TAU) / x * (math.exp(-w) + math.exp(-9.0 * w) + math.exp(-25.0 * w) + math.exp(-49.0 * w))
+        return (below, 1.0 - below)
+    }
+    let y = 2.0 * x * x
+    let above = 2.0 * (math.exp(-y) - math.exp(-4.0 * y) + math.exp(-9.0 * y) - math.exp(-16.0 * y))
+    return (1.0 - above, above)
+}
+up fn Kolmogorov.ln_density(d: Kolmogorov, x: f64) -> f64 {
+    if x <= 0.0 { return -math.INF }
+    if x < 1.0 {
+        let w = math.PI * math.PI / (8.0 * x * x)
+        var sum = 0.0
+        loop k in [1.0, 9.0, 25.0, 49.0][..] { sum += (2.0 * k * w - 1.0) * math.exp((1.0 - k) * w) }
+        return 0.5 * math.ln(math.TAU) - 2.0 * math.ln(x) - w + math.ln(sum)
+    }
+    let y = 2.0 * x * x
+    return math.ln(8.0 * x) - y + math.ln(1.0 - 4.0 * math.exp(-3.0 * y) + 9.0 * math.exp(-8.0 * y) - 16.0 * math.exp(-15.0 * y))
+}
+up fn Kolmogorov.range(d: Kolmogorov) -> (f64, f64) { return (0.0, math.INF) }
+up fn Kolmogorov.mean(d: Kolmogorov) -> f64 { return math.sqrt(0.5 * math.PI) * math.LN2 }
+up fn Kolmogorov.variance(d: Kolmogorov) -> f64 { return math.PI * math.PI / 12.0 - 0.5 * math.PI * math.LN2 * math.LN2 }
+
+// ---------------------------------------------------------------------------
+// Of whole numbers
+// ---------------------------------------------------------------------------
+
+fn is_count(k: f64) -> bool { return k >= 0.0 && math.floor(k) == k && k < math.INF }
+
+/// How many of `count` tries come off, each with the same `chance`.
+up type Binomial = { count: f64, chance: f64 }
+/// One try: 1 if it comes off, else 0.
+up fn bernoulli(chance: f64) -> Binomial { return Binomial { count: 1.0, chance } }
+fn choose(n: f64, k: f64, p: f64, q: f64) -> f64 {
+    if p == 0.0 || q == 0.0 { return if k == (if p == 0.0 { 0.0 } else { n }) { 0.0 } else { -math.INF } }
+    let slope = partial.beta_slope(k + 1.0, n - k + 1.0, p, q) / ((n + 1.0) * p * q)
+    return ln_or(slope, k * math.ln(p) + (n - k) * math.log1p(-p) - ln_beta(k + 1.0, n - k + 1.0) - math.ln(n + 1.0))
+}
+up fn Binomial.whole(d: Binomial) -> bool { return true }
+up fn Binomial.ln_density(d: Binomial, k: f64) -> f64 {
+    if !(is_count(d.count) && d.chance >= 0.0 && d.chance <= 1.0) { return math.NAN }
+    return if is_count(k) && k <= d.count { choose(d.count, k, d.chance, 1.0 - d.chance) } else { -math.INF }
+}
+up fn Binomial.share(d: Binomial, x: f64) -> (f64, f64) {
+    if !(is_count(d.count) && d.chance >= 0.0 && d.chance <= 1.0) || x != x { return NONE }
+    let k = math.floor(x)
+    if k < 0.0 { return (0.0, 1.0) }
+    if k >= d.count { return (1.0, 0.0) }
+    return partial.beta_shares(d.count - k, k + 1.0, 1.0 - d.chance, d.chance)
+}
+up fn Binomial.range(d: Binomial) -> (f64, f64) { return (0.0, d.count) }
+up fn Binomial.mean(d: Binomial) -> f64 { return d.count * d.chance }
+up fn Binomial.variance(d: Binomial) -> f64 { return d.count * d.chance * (1.0 - d.chance) }
+
+/// How many come in a time in which `rate` are to be expected, none knowing of another.
+up type Poisson = { rate: f64 }
+up fn Poisson.whole(d: Poisson) -> bool { return true }
+up fn Poisson.ln_density(d: Poisson, k: f64) -> f64 {
+    if !(d.rate >= 0.0) { return math.NAN }
+    if !is_count(k) { return -math.INF }
+    return if d.rate == 0.0 { if k == 0.0 { 0.0 } else { -math.INF } } else { ln_or(poisson(k, d.rate), k * math.ln(d.rate) - d.rate - special.lgamma(k + 1.0)) }
+}
+up fn Poisson.share(d: Poisson, x: f64) -> (f64, f64) {
+    if !(d.rate >= 0.0) || x != x { return NONE }
+    if x < 0.0 { return (0.0, 1.0) }
+    if x == math.INF { return (1.0, 0.0) }
+    let (l, r) = partial.gamma_shares(math.floor(x) + 1.0, d.rate)
+    return (r, l)
+}
+up fn Poisson.range(d: Poisson) -> (f64, f64) { return (0.0, math.INF) }
+up fn Poisson.mean(d: Poisson) -> f64 { return d.rate }
+up fn Poisson.variance(d: Poisson) -> f64 { return d.rate }
+
+/// How many tries fail before `count` have come off, each with the same `chance`. `count` need not be whole: counts that stray more than Poisson's.
+up type NegativeBinomial = { count: f64, chance: f64 }
+/// How many tries fail before the first that comes off.
+up fn geometric(chance: f64) -> NegativeBinomial { return NegativeBinomial { count: 1.0, chance } }
+up fn NegativeBinomial.whole(d: NegativeBinomial) -> bool { return true }
+up fn NegativeBinomial.ln_density(d: NegativeBinomial, k: f64) -> f64 {
+    if !(d.count > 0.0 && d.chance > 0.0 && d.chance <= 1.0) { return math.NAN }
+    if !is_count(k) { return -math.INF }
+    if d.chance == 1.0 { return if k == 0.0 { 0.0 } else { -math.INF } }
+    let q = 1.0 - d.chance
+    return ln_or(partial.beta_slope(d.count, k + 1.0, d.chance, q) / (q * (d.count + k)), d.count * math.ln(d.chance) + k * math.log1p(-d.chance) - ln_beta(d.count, k + 1.0) - math.ln(d.count + k))
+}
+up fn NegativeBinomial.share(d: NegativeBinomial, x: f64) -> (f64, f64) {
+    if !(d.count > 0.0 && d.chance > 0.0 && d.chance <= 1.0) || x != x { return NONE }
+    if x < 0.0 { return (0.0, 1.0) }
+    if x == math.INF { return (1.0, 0.0) }
+    return partial.beta_shares(d.count, math.floor(x) + 1.0, d.chance, 1.0 - d.chance)
+}
+up fn NegativeBinomial.range(d: NegativeBinomial) -> (f64, f64) { return (0.0, math.INF) }
+up fn NegativeBinomial.mean(d: NegativeBinomial) -> f64 { return d.count * (1.0 - d.chance) / d.chance }
+up fn NegativeBinomial.variance(d: NegativeBinomial) -> f64 { return d.count * (1.0 - d.chance) / (d.chance * d.chance) }
+
+/// How many marked ones are among `drawn` from `all`, of which `marked` are, none put back.
+up type Hypergeometric = { all: f64, marked: f64, drawn: f64 }
+up fn Hypergeometric.whole(d: Hypergeometric) -> bool { return true }
+up fn Hypergeometric.range(d: Hypergeometric) -> (f64, f64) { return (math.max(0.0, d.drawn + d.marked - d.all), math.min(d.drawn, d.marked)) }
+up fn Hypergeometric.ln_density(d: Hypergeometric, k: f64) -> f64 {
+    if !(is_count(d.all) && is_count(d.marked) && is_count(d.drawn) && d.marked <= d.all && d.drawn <= d.all) { return math.NAN }
+    let (lo, hi) = d.range()
+    if !(is_count(k) && k >= lo && k <= hi) { return -math.INF }
+    if lo == hi { return 0.0 }
+    // As three of tries, all with the chance that suits best.
+    let (p, q) = (d.drawn / d.all, (d.all - d.drawn) / d.all)
+    return choose(d.marked, k, p, q) + choose(d.all - d.marked, d.drawn - k, p, q) - choose(d.all, d.drawn, p, q)
+}
+up fn Hypergeometric.mean(d: Hypergeometric) -> f64 { return d.drawn * (d.marked / d.all) }
+up fn Hypergeometric.variance(d: Hypergeometric) -> f64 { return if d.all > 1.0 { d.drawn * (d.marked / d.all) * ((d.all - d.marked) / d.all) * ((d.all - d.drawn) / (d.all - 1.0)) } else { 0.0 } }
+
+/// How many of `count` tries come off, where the chance itself is one from `Beta { a, b }`.
+up type BetaBinomial = { count: f64, a: f64, b: f64 }
+up fn BetaBinomial.whole(d: BetaBinomial) -> bool { return true }
+up fn BetaBinomial.range(d: BetaBinomial) -> (f64, f64) { return (0.0, d.count) }
+up fn BetaBinomial.ln_density(d: BetaBinomial, k: f64) -> f64 {
+    if !(is_count(d.count) && d.a > 0.0 && d.b > 0.0) { return math.NAN }
+    if !(is_count(k) && k <= d.count) { return -math.INF }
+    return ln_beta(k + d.a, d.count - k + d.b) - ln_beta(d.a, d.b) - ln_beta(k + 1.0, d.count - k + 1.0) - math.ln(d.count + 1.0)
+}
+up fn BetaBinomial.mean(d: BetaBinomial) -> f64 { return d.count * d.a / (d.a + d.b) }
+up fn BetaBinomial.variance(d: BetaBinomial) -> f64 {
+    let s = d.a + d.b
+    return d.count * (d.a / s) * (d.b / s) * (s + d.count) / (s + 1.0)
+}
+
+/// How often the `k`-th most common of `count` words comes, from 1: as `1 / k^power`. `count` may be infinite if `power` is above 1.
+up type Zipf = { count: f64, power: f64 }
+// The sum of k^-s from `a` to `b`: some by hand, the rest by the area and what the ends add to it (Euler and Maclaurin's).
+fn powers(a: f64, b: f64, s: f64) -> f64 {
+    var (sum, k) = (0.0, a)
+    loop k < a + 12.0 && k <= b {
+        sum += math.pow(k, -s)
+        k += 1.0
+    }
+    if k > b { return sum }
+    let end = fn(x: f64, s: f64) -> f64 {
+        if x == math.INF { return 0.0 }
+        let y = math.pow(x, -s)
+        let w = 1.0 / (x * x)
+        return y * s / x * (1.0 / 12.0 - (s + 1.0) * (s + 2.0) * w * (1.0 / 720.0 - (s + 3.0) * (s + 4.0) * w * (1.0 / 30240.0 - (s + 5.0) * (s + 6.0) * w / 1209600.0)))
+    }
+    let last = if b == math.INF { 0.0 } else { math.pow(b, -s) }
+    let area = if s == 1.0 { math.ln(b / k) } else if b == math.INF { math.pow(k, 1.0 - s) / (s - 1.0) } else { math.pow(k, 1.0 - s) * math.expm1((1.0 - s) * math.ln(b / k)) / (1.0 - s) }
+    return sum + area + 0.5 * (math.pow(k, -s) + last) + end(k, s) - end(b, s)
+}
+fn Zipf.fine(d: Zipf) -> bool { return d.count >= 1.0 && math.floor(d.count) == d.count && d.power >= 0.0 && (d.count < math.INF || d.power > 1.0) }
+up fn Zipf.whole(d: Zipf) -> bool { return true }
+up fn Zipf.range(d: Zipf) -> (f64, f64) { return (1.0, d.count) }
+up fn Zipf.ln_density(d: Zipf, k: f64) -> f64 {
+    if !d.fine() { return math.NAN }
+    return if is_count(k) && k >= 1.0 && k <= d.count { -d.power * math.ln(k) - math.ln(powers(1.0, d.count, d.power)) } else { -math.INF }
+}
+up fn Zipf.share(d: Zipf, x: f64) -> (f64, f64) {
+    if !d.fine() || x != x { return NONE }
+    let k = math.floor(x)
+    if k < 1.0 { return (0.0, 1.0) }
+    if k >= d.count { return (1.0, 0.0) }
+    let (l, r) = (powers(1.0, k, d.power), powers(k + 1.0, d.count, d.power))
+    return (l / (l + r), r / (l + r))
+}
+up fn Zipf.mean(d: Zipf) -> f64 { return if d.count == math.INF && d.power <= 2.0 { math.INF } else { powers(1.0, d.count, d.power - 1.0) / powers(1.0, d.count, d.power) } }
+up fn Zipf.variance(d: Zipf) -> f64 {
+    if d.count == math.INF && d.power <= 3.0 { return math.INF }
+    let m = d.mean()
+    return powers(1.0, d.count, d.power - 2.0) / powers(1.0, d.count, d.power) - m * m
+}
+
+/// From 1 on, as `chance^k / k`: how many of a kind are found, where most kinds are rare.
+up type Logarithmic = { chance: f64 }
+up fn Logarithmic.whole(d: Logarithmic) -> bool { return true }
+up fn Logarithmic.range(d: Logarithmic) -> (f64, f64) { return (1.0, math.INF) }
+up fn Logarithmic.ln_density(d: Logarithmic, k: f64) -> f64 {
+    if !(d.chance > 0.0 && d.chance < 1.0) { return math.NAN }
+    return if is_count(k) && k >= 1.0 { k * math.ln(d.chance) - math.ln(k) - math.ln(-math.log1p(-d.chance)) } else { -math.INF }
+}
+up fn Logarithmic.mean(d: Logarithmic) -> f64 { return d.chance / (-math.log1p(-d.chance) * (1.0 - d.chance)) }
+up fn Logarithmic.variance(d: Logarithmic) -> f64 {
+    let l = -math.log1p(-d.chance)
+    return d.chance * (l - d.chance) / (l * l * (1.0 - d.chance) * (1.0 - d.chance))
+}
+
+// ---------------------------------------------------------------------------
+// What all have
+// ---------------------------------------------------------------------------
+
+/// Whether it is of whole numbers.
+up fn whole[D](d: D) -> bool { return false }
+/// The least and the greatest value there can be.
+up fn range[D](d: D) -> (f64, f64) { return (-math.INF, math.INF) }
+// Of whole numbers, added up from `x` down and from the next on up, as far as they matter.
+fn added[D](d: D, x: f64) -> (f64, f64) {
+    let (lo, hi) = d.range()
+    let k = math.floor(x)
+    if k < lo { return (0.0, 1.0) }
+    if k >= hi { return (1.0, 0.0) }
+    var out: [2]f64 = [0.0; 2]
+    let middle = d.mean()
+    loop side in 0..2 {
+        var j = if side == 0 { k } else { k + 1.0 }
+        loop j >= lo && j <= hi {
+            let y = math.exp(d.ln_density(j))
+            out[side] += y
+            // Past the middle they only get less, unless it is a trough, which ends soon enough.
+            if y < 1e-18 * out[side] && (if side == 0 { j < middle } else { j > middle }) { break }
+            j += if side == 0 { -1.0 } else { 1.0 }
+        }
+    }
+    let all = out[0] + out[1]
+    return (out[0] / all, out[1] / all)
+}
+up fn Hypergeometric.share(d: Hypergeometric, x: f64) -> (f64, f64) { return added(d, x) }
+up fn BetaBinomial.share(d: BetaBinomial, x: f64) -> (f64, f64) { return added(d, x) }
+up fn Logarithmic.share(d: Logarithmic, x: f64) -> (f64, f64) { return added(d, x) }
+up fn Circular.variance(d: Circular) -> f64 {
+    var s = Squares { d }
+    return integral.over(&s, 0.0, math.min(math.PI, 40.0 / math.sqrt(math.max(d.hold, 1e-9))), 1e-13).value / (math.PI * d.whole_())
+}
+
+/// Another one, but only what lies from `lo` to `hi`, either of which may be infinite.
+up type Cut[D] = { of: D, lo: f64, hi: f64 }
+// How much lies below, within and above.
+fn Cut.parts[D](c: Cut[D]) -> (f64, f64, f64) {
+    let (l, r) = (if c.of.whole() { c.of.share(math.ceil(c.lo) - 1.0) } else { c.of.share(c.lo) }, c.of.share(c.hi))
+    return (l.0, if l.0 > 0.5 { l.1 - r.1 } else { r.0 - l.0 }, r.1)
+}
+up fn Cut.whole[D](c: Cut[D]) -> bool { return c.of.whole() }
+up fn Cut.range[D](c: Cut[D]) -> (f64, f64) {
+    let (lo, hi) = c.of.range()
+    return if c.of.whole() { (math.max(lo, math.ceil(c.lo)), math.min(hi, math.floor(c.hi))) } else { (math.max(lo, c.lo), math.min(hi, c.hi)) }
+}
+up fn Cut.ln_density[D](c: Cut[D], x: f64) -> f64 { return if x >= c.lo && x <= c.hi { c.of.ln_density(x) - math.ln(c.parts().1) } else if x == x { -math.INF } else { x } }
+up fn Cut.share[D](c: Cut[D], x: f64) -> (f64, f64) {
+    if x < c.lo { return (0.0, 1.0) }
+    if x >= c.hi { return (1.0, 0.0) }
+    let (left, within, right) = c.parts()
+    let (l, r) = c.of.share(x)
+    let below = if left > 0.5 { ((1.0 - left) - r) / within } else { (l - left) / within }
+    let above = if right > 0.5 { ((1.0 - right) - l) / within } else { (r - right) / within }
+    return (math.clamp(below, 0.0, 1.0), math.clamp(above, 0.0, 1.0))
+}
+
+/// The chance of `x` for whole numbers; for others how thick it lies there, per 1 of `x`.
+up fn density[D](d: D, x: f64) -> f64 {
+    let y = math.exp(d.ln_density(x))
+    return if y == y { y } else { 0.0 }
+}
+
+// Where these shares lie to both sides, for those that know no better way.
+up fn place[D](d: D, below: f64, above: f64) -> f64 {
+    let (lo, hi) = d.range()
+    if !(below >= 0.0 && above >= 0.0) { return math.NAN }
+    if below == 0.0 && !d.whole() { return lo }
+    if above == 0.0 { return hi }
+    var (middle, wide) = (d.mean(), math.sqrt(d.variance()))
+    if !math.is_finite(middle) { middle = if math.is_finite(lo) { lo + 1.0 } else { 0.0 } }
+    if !(wide > 0.0 && wide < math.INF) { wide = 1.0 }
+    if d.whole() {
+        // The least whole number with as much below it. A hair less is enough, so that `inverse(below(k))` is `k`.
+        let enough = fn(s: (f64, f64), below: f64, above: f64) -> bool { return if below <= above { s.0 >= below * (1.0 - 1e-13) } else { s.1 <= above * (1.0 + 1e-13) } }
+        let z = if below < above { special.normal_quantile(below) } else { -special.normal_quantile(above) }
+        var k = math.clamp(math.round(middle + math.clamp(z, -40.0, 40.0) * wide), lo, math.min(hi, 1e18))
+        var step = 1.0
+        var (too_low, fine) = (lo - 1.0, math.INF)
+        if enough(d.share(k), below, above) {
+            fine = k
+            loop fine > lo {
+                k = math.max(lo, fine - step)
+                if !enough(d.share(k), below, above) {
+                    too_low = k
+                    break
+                }
+                fine = k
+                step *= 2.0
+            }
+        } else {
+            too_low = k
+            loop {
+                k = math.min(hi, too_low + step)
+                if k == math.INF || k == too_low { return k }
+                if k == hi || enough(d.share(k), below, above) {
+                    fine = k
+                    break
+                }
+                too_low = k
+                step *= 2.0
+            }
+        }
+        loop fine - too_low > 1.0 {
+            k = math.floor(0.5 * (too_low + fine))
+            if k <= too_low || k >= fine { break }
+            if enough(d.share(k), below, above) { fine = k } else { too_low = k }
+        }
+        return fine
+    }
+    var h = partial.Hunt { t: math.clamp(middle, lo, hi), lo, hi, below, above, reach: wide }
+    if h.t == lo || h.t == hi { h.t = if math.is_finite(lo) && math.is_finite(hi) { 0.5 * (lo + hi) } else if math.is_finite(lo) { lo + wide } else { hi - wide } }
+    loop _ in 0..300 { if h.step(d.share(h.t), d.density(h.t)) { break } }
+    return h.t
+}
+up fn Cut.place[D](c: Cut[D], below: f64, above: f64) -> f64 {
+    let (left, within, right) = c.parts()
+    return math.clamp(if left < right { c.of.place(left + below * within, right + above * within) } else { c.of.place(1.0 - (right + above * within), right + above * within) }, c.lo, c.hi)
+}
+
+/// The value that a share `p` lies below, from 0 to 1. For whole numbers the least with at least so much at or below it.
+up fn inverse[D](d: D, p: f64) -> f64 { return if p >= 0.0 && p <= 1.0 { d.place(p, 1.0 - p) } else { math.NAN } }
+/// The value that a share `q` lies above: `inverse(1 - q)`, but with all digits of a small `q`.
+up fn inverse_above[D](d: D, q: f64) -> f64 { return if q >= 0.0 && q <= 1.0 { d.place(1.0 - q, q) } else { math.NAN } }
+
+// A cut one's values, evenly by share, and their squares.
+up type Values[D] = { d: Cut[D], middle: f64, square: bool }
+up fn Values.at[D](v: *Values[D], x: f64) -> f64 {
+    let y = v.d.of.density(x)
+    return if y == 0.0 { 0.0 } else if v.square { (x - v.middle) * (x - v.middle) * y } else { (x - v.middle) * y }
+}
+fn Cut.mean_of[D](c: Cut[D], middle: f64, square: bool) -> f64 {
+    let (lo, hi) = c.range()
+    let within = c.parts().1
+    if c.whole() {
+        var (sum, all, k) = (0.0, 0.0, lo)
+        loop k <= hi {
+            let y = c.of.density(k) / within
+            sum += y * (if square { (k - middle) * (k - middle) } else { k - middle })
+            all += y
+            if all > 1.0 - 1e-16 || all > 0.5 && y < 1e-18 { break }
+            k += 1.0
+        }
+        return sum
+    }
+    var v = Values[D] { d: c, middle, square }
+    // In two parts, so that neither end nor the middle is missed.
+    let m = c.place(0.5, 0.5)
+    let (a, b) = (math.max(lo, c.place(1e-18, 1.0)), math.min(hi, c.place(1.0, 1e-18)))
+    return (integral.over(&v, a, m, 1e-12).value + integral.over(&v, m, b, 1e-12).value) / within
+}
+up fn Cut.mean[D](c: Cut[D]) -> f64 {
+    let m = c.place(0.5, 0.5)
+    return m + c.mean_of(m, false)
+}
+up fn Cut.variance[D](c: Cut[D]) -> f64 { return c.mean_of(c.mean(), true) }
+
+/// The chance of `x` or less.
+up fn below[D](d: D, x: f64) -> f64 { return d.share(x).0 }
+/// The chance of more than `x`.
+up fn above[D](d: D, x: f64) -> f64 { return d.share(x).1 }
+up fn deviation[D](d: D) -> f64 { return math.sqrt(d.variance()) }
+
+// How unlikely a list is, by the numbers of the distribution.
+up type Unlikely[D] = { d: D, xs: []f64 }
+up fn Unlikely.at[D, N: i64](u: *Unlikely[D], by: [N]f64) -> f64 {
+    var d = u.d
+    let to = &d as ^f64
+    loop i in 0..N { to[i] = by[i] }
+    var sum = 0.0
+    loop x in u.xs { sum -= d.ln_density(x) }
+    return if sum == sum && sum > -math.INF { sum } else { math.INF }
+}
+/// The one of `d`'s kind that `xs` most likely came from (*maximum likelihood*): from `d` on, which must make every one of them possible, its numbers are moved, each by
+/// `step` at first, in the order the type has them; one with a step of 0 stays. To some 6 digits, which is far more than a list can tell. For `Uniform` it is the
+/// least and the greatest. Each question goes over the whole list, and there are some hundreds. Its type must hold `f64`s only.
+up fn fit[D, N: i64](d: D, xs: []f64, step: [N]f64) -> D {
+    assert(sizeof(D) == N * 8)
+    var out = d
+    let to = &out as ^f64
+    var p: [N]f64 = [0.0; N]
+    loop i in 0..N { p[i] = to[i] }
+    var u = Unlikely[D] { d, xs }
+    _ = minimum.simplex(&u, &p, step, 1e-11 * xs.len as f64, 4000)
+    loop i in 0..N { to[i] = p[i] }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use std.rand
+
+test fn near(got: f64, want: f64, off: f64) -> bool { return got == want || math.abs(got - want) <= off * math.abs(want) }
+
+// What must hold for each, whatever its shape: the density is how fast the share rises, both shares make 1, and from a share one comes back.
+test fn holds[D](d: D) {
+    loop p in [1e-9, 0.003, 0.2, 0.5, 0.77, 0.999][..] {
+        let x = d.inverse(p)
+        let (l, r) = d.share(x)
+        assert(near(l + r, 1.0, 1e-13))
+        if d.whole() {
+            assert(l >= p * (1.0 - 1e-12) && (d.below(x - 1.0) < p || d.density(x) == 0.0) && d.inverse(l) <= x)
+            assert(math.abs(l - d.below(x - 1.0) - d.density(x)) < 1e-12)
+            continue
+        }
+        let y = d.inverse_above(p)
+        assert(math.abs(l - p) < 1e-8 * p + 1e-14 && math.abs(d.above(y) - p) < 1e-8 * p + 1e-14)
+        // Not across an end.
+        if p < 1e-3 { continue }
+        let h = 1e-5 * math.max(math.abs(x), 1e-3)
+        let slope = (d.below(x + h) - d.below(x - h)) / (2.0 * h)
+        assert(math.abs(slope - d.density(x)) < 1e-4 * slope + 1e-9 / h * 1e-3)
+    }
+}
+test "each holds together" {
+    holds(Normal { middle: 1.0, spread: 2.0 })
+    holds(Uniform { lo: -1.0, hi: 3.0 })
+    holds(Gamma { shape: 3.5, size: 2.0 })
+    holds(weibull(2.0, 1.7))
+    holds(inverse_gamma(5.0, 2.0))
+    holds(Beta { a: 2.5, b: 1.7 })
+    holds(Student { free: 4.5 })
+    holds(F { a: 3.0, b: 9.0 })
+    holds(LogNormal { middle: 0.5, spread: 0.8 })
+    holds(Laplace {})
+    holds(Logistic {})
+    holds(Pareto { least: 2.0, shape: 5.0 })
+    holds(gumbel(1.0, 2.0))
+    holds(Extreme { shape: -0.3 })
+    holds(Triangular { lo: 1.0, peak: 2.0, hi: 5.0 })
+    holds(Cut[Normal] { of: Normal {}, lo: 1.0, hi: 3.0 })
+}
+test "those that take longer hold together too" {
+    holds(SkewNormal { lean: -3.0 })
+    holds(InverseGaussian { middle: 2.0, shape: 3.0 })
+    holds(Circular { middle: 0.5, hold: 2.0 })
+    holds(ChiSquaredOff { free: 3.0, off: 7.0 })
+    holds(Rice { middle: 3.0, spread: 1.5 })
+    holds(StudentOff { free: 8.0, off: 1.5 })
+    holds(FOff { a: 3.0, b: 20.0, off: 6.0 })
+    holds(Kolmogorov {})
+}
+test "whole numbers hold together" {
+    holds(Binomial { count: 40.0, chance: 0.3 })
+    holds(bernoulli(0.3))
+    holds(Poisson { rate: 12.5 })
+    holds(NegativeBinomial { count: 3.5, chance: 0.2 })
+    holds(Hypergeometric { all: 100.0, marked: 30.0, drawn: 20.0 })
+    holds(BetaBinomial { count: 20.0, a: 0.6, b: 0.8 })
+    holds(Zipf { count: 1000.0, power: 1.2 })
+    holds(Logarithmic { chance: 0.9 })
+    holds(Cut[Poisson] { of: Poisson { rate: 5.0 }, lo: 1.0, hi: math.INF })
+}
+test "known values" {
+    // By SciPy, but for the first by hand.
+    assert(near(Binomial { count: 4.0, chance: 0.5 }.density(2.0), 0.375, 1e-15) && near(Binomial { count: 4.0, chance: 0.5 }.below(1.0), 0.3125, 1e-15))
+    assert(near(Student { free: 4.5 }.inverse(0.975), 2.658912347204403, 1e-13) && near(chi_squared(5.0).inverse(0.95), 11.070497693516351, 1e-14))
+    assert(near(Normal {}.above(40.0), 0.0, 0.0) || Normal {}.above(40.0) < 1e-300)
+    assert(near(Normal {}.ln_density(100.0), -5000.9189385332047, 1e-15) && near(Poisson { rate: 1e6 }.density(1e6), math.exp(-1.0 / 12e6) / math.sqrt(math.TAU * 1e6), 1e-13))
+    assert(near(Kolmogorov {}.inverse(0.95), 1.3580986393225505, 1e-14))
+    // Turned about, far out, and with wrong numbers.
+    assert(near(cauchy(0.0, 1.0).above(1e20), 1e-20 / math.PI, 1e-14) && near(exponential(2.0).mean(), 0.5, 1e-15))
+    assert(math.is_nan(Beta { a: -1.0, b: 2.0 }.below(0.5)) && Poisson { rate: 2.0 }.density(1.5) == 0.0 && math.is_nan(Normal {}.inverse(1.5)))
+    // Above 1, a normal number is on average the density over the share there.
+    let c = Cut[Normal] { of: Normal {}, lo: 1.0, hi: math.INF }
+    let m = Normal {}.density(1.0) / Normal {}.above(1.0)
+    assert(near(c.mean(), m, 1e-11) && near(c.variance(), 1.0 + m - m * m, 1e-10))
+}
+test "the likeliest" {
+    var r = rand.Rng.new(5)
+    var xs: [2000]f64 = [0.0; 2000]
+    let w = weibull(3.0, 1.5)
+    loop i in 0..2000 { xs[i] = w.inverse(r.next_f64()) }
+    let a = fit(weibull(1.0, 1.0), xs[..], [0.0, 0.5, 0.2])
+    assert(a.shape == 1.0 && math.abs(a.size - 3.0) < 0.2 && math.abs(a.power - 1.5) < 0.1)
+    // For a normal one it is the mean and the deviation.
+    let few = [1.0, 2.0, 4.0, 5.0]
+    let b = fit(Normal {}, few[..], [1.0, 1.0])
+    assert(math.abs(b.middle - 3.0) < 1e-4 && math.abs(b.spread - math.sqrt(2.5)) < 1e-4)
+}

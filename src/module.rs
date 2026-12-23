@@ -1,22 +1,26 @@
 use crate::quick::{HashMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use crate::ast::{Item, ItemKind, ModuleAst, Visibility};
 use crate::diag::{Diagnostic, Span};
 use crate::lexer::Lexer;
+use crate::linker::Pool;
 use crate::locate::{self, Libraries};
 use crate::parser::Parser;
+use crate::project::dlls::{Finder, OwnDll};
 
 /// The name a test program's entry module gives `std.testrun`: not one a source file can write.
 pub const TEST_RUNNER_ALIAS: &str = "$testrun";
-/// The name under which a `--debug` program's entry module imports `std.trace`, which writes
-/// the stack when the program stops.
-pub const TRACE_ALIAS: &str = "$trace";
 
 /// The name a module outside `std` gives `std.assertion`, which a failed `assert` there calls to
 /// say what it compared.
 pub const ASSERT_ALIAS: &str = "$assert";
+
+/// The name under which a module of a test program, and that program's tests, see `std.testreport`,
+/// which says what a failed `assert` compared, or the error that reached the test.
+pub const TEST_REPORT_ALIAS: &str = "$testreport";
 
 /// The name under which a module that needs `std.reflect` without importing it sees it: for
 /// `type_info`'s descriptions, and for the `eq` a `==` on records, tuples, arrays and choices
@@ -42,9 +46,12 @@ pub struct LoadedModule {
     pub file_id: usize,
     pub name: String,
     pub path: PathBuf,
-    /// [`content_hash`] of the text it was read from, when it was read here.
+    /// [`content_hash`] of the text it was read from and of the files it embeds, when it was read
+    /// here.
     pub contents: Option<u64>,
     pub ast: ModuleAst,
+    /// The files it embeds, by the paths it writes: the text whose characters are their bytes.
+    pub embeds: HashMap<String, Arc<String>>,
     /// Direct imports available in this module: local_alias -> ModuleId
     pub imports: HashMap<String, ModuleId>,
     /// Direct symbol imports (from `use mod.Sym` or `up use mod.Sym`): local_name -> (ModuleId, orig_name)
@@ -57,6 +64,12 @@ pub struct LoadedModule {
     /// In a file's own test build, the module of its tests (REFERENCE.md §11) names the module of
     /// the rest of the file, whose items it sees, private ones too.
     pub tests_of: Option<ModuleId>,
+    /// The file's text, kept for a test program's tests: a `try` whose error reaches a test is
+    /// told as it was written.
+    pub source: Option<String>,
+    /// The DLLs it names that its package brings, as it names them: their places in
+    /// `ProgramModules::dlls`.
+    pub dlls: HashMap<String, usize>,
     /// Whether the module is the program's own code and not a library's: the entry file, a
     /// file checked beside it, or a file in the program's folder that is no library's module.
     /// A variable never read is reported in these (BUG 330).
@@ -75,13 +88,24 @@ pub struct ProgramModules {
     pub used_only: bool,
     /// `std.reflect`, when it is loaded: known by its place in `std`, not by its file's name.
     pub reflect: Option<ModuleId>,
+    /// `std.trace`, in a program: what says why it ends.
+    pub trace: Option<ModuleId>,
+    /// The DLLs the program's packages bring, of those its modules name; and in a program with any
+    /// `std.dlls`, which loads them.
+    pub dlls: Vec<OwnDll>,
+    pub loads: Option<ModuleId>,
+    /// The object files that the packages of modules with an `extern "obj"` list; and where there are
+    /// any, the DLLs that the program's modules name and none of its packages brings.
+    pub objects: Pool,
+    pub named_dlls: Vec<String>,
 }
 
 /// What a program was loaded from: enough to tell later whether loading it again would give the
 /// same program.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Inputs {
-    /// Every source file read, with [`content_hash`] of its contents, in the order first read.
+    /// Every file read, source or embedded, with [`content_hash`] of its contents, in the order
+    /// first read.
     pub files: Vec<(PathBuf, u64)>,
     /// Every place an import was looked for and not found, sorted. A file appearing at one of
     /// these would change what an import means without changing any file in `files`.
@@ -99,6 +123,16 @@ pub fn content_hash(bytes: &[u8]) -> u64 {
     hash
 }
 
+/// The tests of a test program's file, while the rest of it loads: its module's id, the test
+/// items, whether the file has an `assert` or a `try`, and its text.
+struct SetAside {
+    file_id: ModuleId,
+    ast: ModuleAst,
+    asserts: bool,
+    tries: bool,
+    source: Option<String>,
+}
+
 pub struct ModuleLoader<'a> {
     buffers: HashMap<PathBuf, &'a str>,
     root_dir: PathBuf,
@@ -111,27 +145,40 @@ pub struct ModuleLoader<'a> {
     visited: HashSet<PathBuf>,
     next_id: ModuleId,
     read: Vec<(PathBuf, u64)>,
+    /// Each embedded file read: its contents, and their hash.
+    embedded: HashMap<PathBuf, (Arc<String>, u64)>,
     missed: Vec<PathBuf>,
-    /// A test program: the entry module imports `std.testrun`, which runs its tests.
+    /// The entry file's tests are loaded too, in a module of their own, which is the entry.
+    tests: bool,
+    /// The tests of the entry file and of those loaded with it are loaded too, each file's in a module
+    /// of their own, and the entry is the file's.
+    all_tests: bool,
+    /// A test program: that module imports `std.testrun`, which runs them.
     test_runner: bool,
     trace: bool,
+    /// What is made is an object file: which others it is joined with is another linker's to know.
+    apart: bool,
     /// `std.reflect`'s module, once loaded.
     reflect: Option<ModuleId>,
-    /// The test entry's tests, set aside while the rest of its file loads: its module's id, the
-    /// test items, and whether the file has an `assert`.
-    set_aside: Option<(ModuleId, ModuleAst, bool)>,
+    /// The tests of the files in `tested`, set aside while the rest of each file loads.
+    set_aside: HashMap<PathBuf, SetAside>,
     /// Files to load with the entry file, and those of them loaded.
     more: Vec<PathBuf>,
     beside: Vec<PathBuf>,
-    /// The test entry's file: its tests are set aside when it loads.
-    test_entry: Option<PathBuf>,
+    /// The files whose tests are loaded.
+    tested: HashSet<PathBuf>,
 }
 
 impl<'a> ModuleLoader<'a> {
-    /// Load a `--debug` program: its entry module imports `std.trace` (under a name no source
-    /// can write), through which the program stops.
+    /// Load a program with `std.trace`, by which it says why it ends.
     pub fn with_trace(mut self) -> Self {
         self.trace = true;
+        self
+    }
+
+    /// Load what an object file is made of: the object files it calls are left alone.
+    pub fn apart(mut self) -> Self {
+        self.apart = true;
         self
     }
 
@@ -139,6 +186,18 @@ impl<'a> ModuleLoader<'a> {
     /// name no source can write), whose `run` the compiler's test `main` calls.
     pub fn with_test_runner(mut self) -> Self {
         self.test_runner = true;
+        self.with_tests()
+    }
+
+    /// Load the entry file's tests to be checked and not run.
+    pub(crate) fn with_tests(mut self) -> Self {
+        self.tests = true;
+        self
+    }
+
+    /// Load the tests of the entry file, and of the files loaded with it, to be checked and not run.
+    pub fn with_all_tests(mut self) -> Self {
+        self.all_tests = true;
         self
     }
 
@@ -174,12 +233,16 @@ impl<'a> ModuleLoader<'a> {
             visited: HashSet::default(),
             next_id: 0,
             read: Vec::new(),
+            embedded: HashMap::default(),
             missed: Vec::new(),
+            tests: false,
+            all_tests: false,
             test_runner: false,
             trace: false,
+            apart: false,
             reflect: None,
-            set_aside: None,
-            test_entry: None,
+            set_aside: HashMap::default(),
+            tested: HashSet::default(),
             more: Vec::new(),
             beside: Vec::new(),
         }
@@ -213,27 +276,45 @@ impl<'a> ModuleLoader<'a> {
 
     /// Check a parsed editor buffer using the same import resolver as a disk build.
     pub(crate) fn load_entry(mut self, path: &Path, ast: Option<ModuleAst>) -> Result<ProgramModules, Diagnostic> {
-        let entry_id = if self.test_runner {
+        let entry_id = if self.tests {
             // The rest of the file is named as an import would name it, so that a library
             // module's tests reach what the compiler knows by that name (`fmt.write`).
-            self.test_entry = Some(path.to_path_buf());
+            self.tested.insert(path.to_path_buf());
             let name = self.library_name(path).unwrap_or_else(|| "main".to_string());
             let file_id = self.load_file(path, &name, Span::default(), "", ast)?;
-            self.load_reflect()?;
+            self.load_std("reflect")?;
             self.load_tests(path, file_id)?
         } else {
-            let id = self.load_file(path, "main", Span::default(), "", ast)?;
             for file in std::mem::take(&mut self.more) {
-                let canon = locate::identity(&file).map_err(|e| {
+                self.beside.push(locate::identity(&file).map_err(|e| {
                     Diagnostic::new(Span::default(), file.display().to_string(), format!("failed to open source file: {e}"))
-                })?;
-                let name = canon.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "main".to_string());
-                self.load_file(&canon, &name, Span::default(), "", None)?;
-                self.beside.push(canon);
+                })?);
             }
-            self.load_reflect()?;
+            let beside = self.beside.clone();
+            // Named as an import would name it, for its tests, as above.
+            let known_as = |loader: &Self, file: &Path| if loader.all_tests { loader.library_name(file) } else { None };
+            if self.all_tests {
+                self.tested.extend(beside.iter().cloned().chain([path.to_path_buf()]));
+            }
+            let name = known_as(&self, path).unwrap_or_else(|| "main".to_string());
+            let id = self.load_file(path, &name, Span::default(), "", ast)?;
+            let mut files = vec![(path, id)];
+            for file in &beside {
+                let stem = || file.file_stem().map(|s| s.to_string_lossy().into_owned());
+                let name = known_as(&self, file).or_else(stem).unwrap_or_else(|| "main".to_string());
+                files.push((file, self.load_file(file, &name, Span::default(), "", None)?));
+            }
+            self.load_std("reflect")?;
+            for (file, id) in files {
+                if self.set_aside.contains_key(file) {
+                    self.load_tests(file, id)?;
+                }
+            }
             id
         };
+        let trace = if self.trace { self.load_std("trace")? } else { None };
+        let (dlls, objects, named_dlls) = self.brought(path)?;
+        let loads = if self.trace && !dlls.is_empty() { self.load_std("dlls")? } else { None };
         // The program's own modules: the entry, the files loaded beside it, and those in the
         // program's folder that no library names.
         let root = locate::identity(&self.root_dir).unwrap_or_else(|_| self.root_dir.clone());
@@ -290,21 +371,84 @@ impl<'a> ModuleLoader<'a> {
             debug_build: false,
             used_only: false,
             reflect: self.reflect.map(|id| old_to_new[&id]),
+            trace: trace.map(|id| old_to_new[&id]),
+            dlls,
+            loads: loads.map(|id| old_to_new[&id]),
+            objects,
+            named_dlls,
         })
     }
 
-    /// `std.reflect`, read after the program's own modules when none imports it, so that their
-    /// numbers, which their functions' names carry, are what they would be without it. The
-    /// checker checks it only when the program needs it (`type_info`, `==` on a record), from
-    /// wherever it is needed; it imports nothing, so nothing in the program comes after it.
-    fn load_reflect(&mut self) -> Result<(), Diagnostic> {
-        if let Some(libs) = &self.libs
-            && let Ok(reflect) = locate::identity(&libs.std.join("reflect.str"))
-            && !self.path_to_id.contains_key(&reflect)
-        {
-            self.load_file(&reflect, "reflect", Span::default(), "", None)?;
+    /// What the packages of the modules loaded bring of what the modules' `extern`s name: the DLLs, and
+    /// the object files, each function and variable declared looked for there; and with any object files,
+    /// the DLLs named that no package brings. `entry` is the file the program starts from.
+    fn brought(&mut self, entry: &Path) -> Result<(Vec<OwnDll>, Pool, Vec<String>), Diagnostic> {
+        let std_dir = self.libs.as_ref().and_then(|libs| locate::identity(&libs.std).ok());
+        let mut ids: Vec<ModuleId> = self.loaded.values().filter(|m| !std_dir.as_ref().is_some_and(|dir| m.path.starts_with(dir))).map(|m| m.id).collect();
+        ids.sort();
+        let mut finder = Finder::new(entry, self.libs.as_ref());
+        // What is declared to be in the object files of a package that lists some.
+        let mut in_objects: Vec<(ModuleId, String, &str, Span)> = Vec::new();
+        for id in ids {
+            let module = self.loaded.get_mut(&id).expect("its number was just read");
+            for item in &module.ast.items {
+                let (dll, name, what) = match &item.kind {
+                    ItemKind::ExternFn { dll, name, .. } => (dll, name, "function"),
+                    ItemKind::ExternVar { dll, name, .. } => (dll, name, "variable"),
+                    _ => continue,
+                };
+                let refuse = |message: String| Diagnostic::new(item.span, module.path.display().to_string(), message);
+                if dll == "obj" {
+                    if !self.apart && finder.find_objects(&module.path).map_err(refuse)? {
+                        in_objects.push((id, name.clone(), what, item.span));
+                    }
+                    continue;
+                }
+                let found = match module.dlls.get(dll) {
+                    Some(&found) => Some(found),
+                    None => finder.find(&module.path, dll).map_err(refuse)?,
+                };
+                let Some(found) = found else { continue };
+                module.dlls.insert(dll.clone(), found);
+                if !finder.dlls[found].names.contains(name) {
+                    let at = locate::display(&finder.dlls[found].path);
+                    return Err(refuse(format!("there is no {what} `{name}` in {at}, which this package brings")));
+                }
+            }
         }
-        Ok(())
+        if let Some((id, name, what, span)) = in_objects.into_iter().find(|(_, name, ..)| !finder.objects.defines(name)) {
+            return Err(Diagnostic::new(span, self.loaded[&id].path.display().to_string(), format!("there is no {what} `{name}` in the object files this package lists in `objects`")));
+        }
+        let mut named: Vec<String> = Vec::new();
+        if !finder.objects.is_empty() {
+            let mut modules: Vec<&LoadedModule> = self.loaded.values().collect();
+            modules.sort_by_key(|m| m.id);
+            for module in modules {
+                for item in &module.ast.items {
+                    if let ItemKind::ExternFn { dll, .. } | ItemKind::ExternVar { dll, .. } = &item.kind
+                        && dll != "obj" && !module.dlls.contains_key(dll) && !named.iter().any(|n| n.eq_ignore_ascii_case(dll))
+                    {
+                        named.push(dll.clone());
+                    }
+                }
+            }
+        }
+        self.read.append(&mut finder.read);
+        self.missed.append(&mut finder.missed);
+        Ok((finder.dlls, finder.objects, named))
+    }
+
+    /// A module of `std` that no source has to import, read after the program's own modules when none
+    /// does, so that their numbers, which their functions' names carry, are what they would be without
+    /// it; none where the library has no such module. The checker checks `std.reflect` only when the
+    /// program needs it (`type_info`, `==` on a record), from wherever it is needed; it imports
+    /// nothing, so nothing in the program comes after it. Nor does anything name `std.trace`.
+    fn load_std(&mut self, name: &str) -> Result<Option<ModuleId>, Diagnostic> {
+        let Some(path) = self.libs.as_ref().and_then(|libs| locate::identity(&libs.std.join(name).with_extension("str")).ok()) else { return Ok(None) };
+        match self.path_to_id.get(&path) {
+            Some(&id) => Ok(Some(id)),
+            None => self.load_file(&path, name, Span::default(), "", None).map(Some),
+        }
     }
 
     /// The name an import gives a file of `std` or a kit (`std.fmt`, `kit.crypto.jwt`), if it is one.
@@ -358,28 +502,10 @@ impl<'a> ModuleLoader<'a> {
     /// `Some(None)` means the name is library code, but this toolchain's libraries were not
     /// found. A lone `std` or `kit` is an ordinary module name.
     fn library_root(&self, segments: &[String]) -> Option<Option<(&Path, usize)>> {
-        if segments.len() < 2 {
+        if segments.len() < 2 || !matches!(segments[0].as_str(), "std" | "kit") {
             return None;
         }
-        let libs = self.libs.as_ref();
-        match segments[0].as_str() {
-            "std" => Some(libs.map(|l| (l.std.as_path(), 1))),
-            // A kit of the workspace or the store is a folder of its own; a shipped kit is a
-            // folder inside the toolchain's.
-            // A megakit's member is a kit named `<megakit>.<member>` (SPEC.md), its modules
-            // `kit.<megakit>.<member>.<module>`.
-            "kit" => Some(libs.map(|l| {
-                let member = (segments.len() >= 4).then(|| format!("{}.{}", segments[1], segments[2]));
-                match member.and_then(|m| l.kits.iter().find(|(name, _)| *name == m)) {
-                    Some((_, modules)) => (modules.as_path(), 3),
-                    None => match l.kits.iter().find(|(name, _)| *name == segments[1]) {
-                        Some((_, modules)) if segments.len() >= 3 => (modules.as_path(), 2),
-                        _ => (l.kit.as_path(), 1),
-                    },
-                }
-            })),
-            _ => None,
-        }
+        Some(self.libs.as_ref().and_then(|libs| libs.root_of(segments)))
     }
 
     /// [`Self::available_path`], remembering the place when nothing is there.
@@ -463,7 +589,12 @@ impl<'a> ModuleLoader<'a> {
         let file_name = canon_path.display().to_string();
         // Whether the module has an `assert(...)` statement, which may need `std.assertion`.
         let mut asserts = false;
+        let mut tries = false;
         let mut contents = None;
+        let mut source = None;
+        let tested = self.tested.contains(canon_path);
+        // The file a test program is of: what fails in its tests is told as it is written.
+        let test_entry = tested && self.tests;
         let mut ast = match input {
             Some(ast) => ast,
             None => {
@@ -483,20 +614,32 @@ impl<'a> ModuleLoader<'a> {
                     matches!(&pair[0].kind, crate::lexer::TokenKind::Ident(name) if name == "assert")
                         && matches!(pair[1].kind, crate::lexer::TokenKind::LParen)
                 });
+                if test_entry {
+                    tries = tokens.iter().any(|t| matches!(t.kind, crate::lexer::TokenKind::Try));
+                    source = Some(src.to_string());
+                }
                 Parser::new(tokens, &file_name).with_source(src).parse_module()?
             }
         };
+        let mut embeds = HashMap::default();
+        for (written, span) in std::mem::take(&mut ast.embeds) {
+            let (text, hash) = self.embed(canon_path, &written).map_err(|m| Diagnostic::new(span, &file_name, m))?;
+            // What compile time makes of the module depends on the file too.
+            contents = contents.map(|c| content_hash(format!("{c:016x} {hash:016x}").as_bytes()));
+            embeds.insert(written, text);
+        }
         // A file's tests are built only in its own test build (REFERENCE.md §11), in a module of
         // their own that comes after everything else: set aside here, made by `load_tests`.
-        let test_entry = self.test_entry.as_deref() == Some(canon_path);
         if ast.items.iter().any(ModuleAst::is_test_item) {
-            if test_entry {
+            if tested {
                 let tests = ast.clone().keep_items(ModuleAst::is_test_item);
-                self.set_aside = Some((id, ModuleAst { snodes: Vec::new(), extern_blocks: Vec::new(), ..tests }, asserts));
+                let ast = ModuleAst { snodes: Vec::new(), extern_blocks: Vec::new(), ..tests };
+                self.set_aside.insert(canon_path.to_path_buf(), SetAside { file_id: id, ast, asserts, tries, source });
             }
             ast = ast.keep_items(|item| !ModuleAst::is_test_item(item));
         } else if test_entry {
-            self.set_aside = Some((id, ModuleAst { items: Vec::new(), snodes: Vec::new(), extern_blocks: Vec::new() }, asserts));
+            let ast = ModuleAst { items: Vec::new(), snodes: Vec::new(), extern_blocks: Vec::new(), embeds: Vec::new() };
+            self.set_aside.insert(canon_path.to_path_buf(), SetAside { file_id: id, ast, asserts, tries, source });
         }
         // A module of the program's own, not `std`'s, that has an `assert` imports what its asserts
         // call when they fail; `std` keeps to the plain message, so that nothing in it depends on
@@ -519,9 +662,9 @@ impl<'a> ModuleLoader<'a> {
         // Added at the end: an `snode` names its members by their place among the items.
         if needs_helper {
             ast.items.push(hidden_use("assertion", ASSERT_ALIAS));
-        }
-        if self.trace && mod_name == "main" && !test_entry {
-            ast.items.push(hidden_use("trace", TRACE_ALIAS));
+            if self.tests {
+                ast.items.push(hidden_use("testreport", TEST_REPORT_ALIAS));
+            }
         }
 
         let resolved = self.resolve_uses(canon_path, &file_name, &ast)?;
@@ -538,12 +681,15 @@ impl<'a> ModuleLoader<'a> {
                 name: mod_name.to_string(),
                 path: canon_path.to_path_buf(),
                 contents,
+                embeds,
                 ast,
                 imports: resolved.imports,
                 imported_symbols: resolved.imported_symbols,
                 replaced_symbol_imports: resolved.replaced_symbol_imports,
                 relifts: resolved.relifts,
+                source: None,
                 tests_of: None,
+                dlls: HashMap::default(),
                 own: false,
             },
         );
@@ -551,21 +697,66 @@ impl<'a> ModuleLoader<'a> {
         Ok(id)
     }
 
-    /// The module of the test entry's tests (REFERENCE.md §11): the items `load_file` set aside,
+    /// The contents of the file `embed(written)` names in `source`, and their hash.
+    fn embed(&mut self, source: &Path, written: &str) -> Result<(Arc<String>, u64), String> {
+        let path = embed_path(source, &self.package_of(source), written)?;
+        if let Some((text, hash)) = self.embedded.get(&path) {
+            return Ok((text.clone(), *hash));
+        }
+        let bytes = fs::read(&path).map_err(|e| format!("failed to read {}: {e}", locate::plain(&path).display()))?;
+        let hash = content_hash(&bytes);
+        self.read.push((path.clone(), hash));
+        let text = Arc::new(bytes.iter().map(|&b| b as char).collect::<String>());
+        self.embedded.insert(path, (text.clone(), hash));
+        Ok((text, hash))
+    }
+
+    /// The folder of the package `source` belongs to: a shipped kit's or `std`'s own, else that of
+    /// the nearest `strata.toml`, else the program's folder where `source` is in it, else its own.
+    fn package_of(&self, source: &Path) -> PathBuf {
+        if let Some(libs) = &self.libs {
+            if let Ok(std_dir) = locate::identity(&libs.std)
+                && source.starts_with(&std_dir)
+            {
+                return std_dir;
+            }
+            if let Ok(kits) = locate::identity(&libs.kit)
+                && let Ok(within) = source.strip_prefix(&kits)
+                && let Some(kit) = within.components().next()
+                && kits.join(kit).is_dir()
+            {
+                return kits.join(kit);
+            }
+        }
+        let own = source.parent().unwrap_or(Path::new("."));
+        if let Ok(Some(manifest)) = crate::project::nearest_manifest(own)
+            && let Some(root) = manifest.parent()
+        {
+            return root.to_path_buf();
+        }
+        match locate::identity(&self.root_dir) {
+            Ok(root) if source.starts_with(&root) => root,
+            _ => own.to_path_buf(),
+        }
+    }
+
+    /// The module of a file's tests (REFERENCE.md §11): the items `load_file` set aside,
     /// after every other module, so that they may import modules that import their file. It
     /// carries the file's imports, and sema gives it the file's items, private ones too.
     fn load_tests(&mut self, canon_path: &Path, file_module: ModuleId) -> Result<ModuleId, Diagnostic> {
-        let (file_id, mut ast, asserts) = self.set_aside.take().expect("the test entry's tests were set aside");
+        let SetAside { file_id, mut ast, asserts, tries, source } = self.set_aside.remove(canon_path).expect("the file's tests were set aside");
         let file_name = canon_path.display().to_string();
         // Its asserts explain themselves even in a file of `std`: nothing imports this module, so
         // the helper's own imports make no cycle.
         if asserts {
             ast.items.push(hidden_use("assertion", ASSERT_ALIAS));
         }
-        if self.trace {
-            ast.items.push(hidden_use("trace", TRACE_ALIAS));
+        if self.test_runner {
+            if asserts || tries {
+                ast.items.push(hidden_use("testreport", TEST_REPORT_ALIAS));
+            }
+            ast.items.push(hidden_use("testrun", TEST_RUNNER_ALIAS));
         }
-        ast.items.push(hidden_use("testrun", TEST_RUNNER_ALIAS));
         let mut resolved = self.resolve_uses(canon_path, &file_name, &ast)?;
         let file = &self.loaded[&file_module];
         for (name, &target) in &file.imports {
@@ -596,12 +787,15 @@ impl<'a> ModuleLoader<'a> {
                 name: "main".to_string(),
                 path: canon_path.to_path_buf(),
                 contents: self.loaded[&file_module].contents,
+                embeds: self.loaded[&file_module].embeds.clone(),
                 ast,
                 imports: resolved.imports,
                 imported_symbols: resolved.imported_symbols,
                 replaced_symbol_imports: resolved.replaced_symbol_imports,
                 relifts: resolved.relifts,
+                source,
                 tests_of: Some(file_module),
+                dlls: HashMap::default(),
                 own: true,
             },
         );
@@ -689,6 +883,34 @@ impl<'a> ModuleLoader<'a> {
 
         Ok(Resolved { imports, imported_symbols, replaced_symbol_imports, relifts })
     }
+}
+
+/// The file `embed(written)` in `source` names, which must be inside the folder `package`.
+pub(crate) fn embed_path(source: &Path, package: &Path, written: &str) -> Result<PathBuf, String> {
+    let package = locate::plain(&locate::identity(package).unwrap_or_else(|_| package.to_path_buf()));
+    let written = Path::new(written);
+    if written.components().any(|c| matches!(c, Component::Prefix(_) | Component::RootDir)) {
+        return Err(format!("the path of an embedded file is from the source file's folder, and {} is a full path", written.display()));
+    }
+    let joined = locate::plain(source.parent().unwrap_or(Path::new("."))).join(written);
+    // `..` taken out by the names alone, so that a file that is not there can be named in full.
+    let full = std::path::absolute(&joined).unwrap_or(joined);
+    let outside = |at: &Path| format!("{} is outside the package, which is {}: a file is embedded from inside it", at.display(), package.display());
+    if !full.starts_with(&package) {
+        return Err(outside(&full));
+    }
+    let Ok(found) = locate::identity(&full) else {
+        return Err(format!("there is no file {} to embed", full.display()));
+    };
+    if found.is_dir() {
+        return Err(format!("{} is a folder: `embed` takes one file", full.display()));
+    }
+    // A link inside the package may lead out of it.
+    let there = locate::plain(&found);
+    if !there.starts_with(&package) {
+        return Err(outside(&there));
+    }
+    Ok(found)
 }
 
 /// What a module's `use` items make available.

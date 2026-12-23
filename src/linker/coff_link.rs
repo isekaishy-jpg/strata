@@ -1,26 +1,46 @@
-//! Multi-object AMD64 COFF `.obj` parser and PE32+ linker.
-//! Links multiple COFF `.obj` files directly into a standalone Windows PE32+ `.exe`.
+//! Object files joined into a program or a DLL (SPEC.md, *Object files*): Strata's own, as `coff.rs`
+//! writes them, and a C compiler's. What one of them wants is looked for in the others, among the few
+//! helpers a C compiler counts on (`helpers`), in the DLLs the program names, and in Windows' C runtime
+//! and kernel, whose own lists of functions are read (`names`): no import library is needed.
 
+use std::sync::Arc;
+
+use super::image::{self, IMAGE_BASE, Image, Imports, TEXT_RVA, pad, write_u32, write_u64};
+use super::{LinkOptions, LinkReport, helpers};
+use crate::codegen::CompiledObject;
 use crate::quick::{HashMap, HashSet};
-
-use crate::types::align_up;
 
 const ARCHIVE_MAGIC: &[u8; 8] = b"!<arch>\n";
 
 const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
+const IMAGE_REL_AMD64_ABSOLUTE: u16 = 0x0000;
 const IMAGE_REL_AMD64_ADDR64: u16 = 0x0001;
 const IMAGE_REL_AMD64_ADDR32NB: u16 = 0x0003;
+/// Relative to the byte after the field; the five that follow it, to one to five bytes further on.
 const IMAGE_REL_AMD64_REL32: u16 = 0x0004;
+const IMAGE_REL_AMD64_REL32_5: u16 = 0x0009;
 const IMAGE_REL_AMD64_SECREL: u16 = 0x000B;
+const IMAGE_SCN_CNT_CODE: u32 = 0x0000_0020;
+const IMAGE_SCN_CNT_INITIALIZED_DATA: u32 = 0x0000_0040;
+const IMAGE_SCN_CNT_UNINITIALIZED_DATA: u32 = 0x0000_0080;
+/// Section flags: for the linker to read (its options), and no part of the program.
+const IMAGE_SCN_LNK_INFO: u32 = 0x0000_0200;
+const IMAGE_SCN_LNK_REMOVE: u32 = 0x0000_0800;
 /// Section flag: one of several copies of the same thing, of which a linker keeps one.
 const IMAGE_SCN_LNK_COMDAT: u32 = 0x0000_1000;
-const IMAGE_SCN_CNT_UNINITIALIZED_DATA: u32 = 0x0000_0080;
 /// Section flag: the section has more relocations than its header's 16-bit count can say.
 const IMAGE_SCN_LNK_NRELOC_OVFL: u32 = 0x0100_0000;
-const IMAGE_BASE: u64 = 0x0000_0001_4000_0000;
-const SECTION_ALIGN: u32 = 0x1000;
-const FILE_ALIGN: u32 = 0x0200;
-const HEADERS_SIZE: u32 = 0x0400;
+/// Section flag: a compiler's debug information, which stays in the object file.
+const IMAGE_SCN_MEM_DISCARDABLE: u32 = 0x0200_0000;
+const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
+const IMAGE_SYM_CLASS_EXTERNAL: u8 = 2;
+const IMAGE_SYM_CLASS_STATIC: u8 = 3;
+/// How a section with copies is chosen: as the section it names is.
+const IMAGE_COMDAT_SELECT_ASSOCIATIVE: u8 = 5;
+/// A name with another to fall back on, where no object file defines it.
+const IMAGE_SYM_CLASS_WEAK_EXTERNAL: u8 = 105;
+const IMAGE_SYM_DTYPE_FUNCTION: u16 = 0x20;
 
 #[derive(Debug, Clone)]
 pub struct CoffReloc {
@@ -34,8 +54,12 @@ pub struct CoffSection {
     pub name: String,
     pub data: Vec<u8>,
     pub relocs: Vec<CoffReloc>,
-    /// Whether the section is a COMDAT: a symbol it defines may be defined by other objects too.
-    pub comdat: bool,
+    /// What the section is (`IMAGE_SCN_*`).
+    pub flags: u32,
+    /// Where it is one of several copies: what they are copies of, or the number of the section it goes
+    /// with, kept or left out as that one is.
+    pub copy_of: Option<String>,
+    pub goes_with: Option<usize>,
     /// The alignment its contents need where the linker places it (`IMAGE_SCN_ALIGN_*`; 16
     /// when the object does not say).
     pub align: usize,
@@ -47,8 +71,25 @@ pub struct CoffSection {
 pub struct CoffSymbol {
     pub name: String,
     pub value: u32,
-    pub section_num: i16, // 1-based section index; 0 = undefined
+    /// The section it is in, counted from 1. 0 where it is in none: another object file's, or with a
+    /// `value`, a variable of that size that any of them may hold (C's `int shared;`). -1 where `value`
+    /// is a number and no place.
+    pub section_num: i16,
     pub storage_class: u8,
+    pub function: bool,
+    /// The symbol a weak one falls back on.
+    pub weak: Option<u32>,
+}
+
+impl CoffSymbol {
+    fn defined(&self) -> bool {
+        self.storage_class == IMAGE_SYM_CLASS_EXTERNAL && self.section_num > 0
+    }
+
+    /// The size of a variable any of the object files may hold.
+    fn common(&self) -> Option<usize> {
+        (self.storage_class == IMAGE_SYM_CLASS_EXTERNAL && self.section_num == 0 && self.value > 0).then_some(self.value as usize)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -63,6 +104,9 @@ impl CoffObject {
             return Err("COFF object too small".to_string());
         }
         let machine = read_u16(bytes, 0);
+        if machine == 0 && read_u16(bytes, 2) == 0xFFFF {
+            return Err("not an object file with machine code in the ordinary form: MSVC's /GL and /bigobj make others".to_string());
+        }
         if machine != IMAGE_FILE_MACHINE_AMD64 {
             return Err(format!("unsupported COFF machine 0x{machine:04X} (expected AMD64)"));
         }
@@ -106,9 +150,10 @@ impl CoffObject {
         for i in 0..num_sections {
             let off = sec_table + i * 40;
             let raw_name = &bytes[off..off + 8];
-            let name = String::from_utf8_lossy(raw_name)
-                .trim_end_matches('\0')
-                .to_string();
+            let name = String::from_utf8_lossy(raw_name).trim_end_matches('\0').to_string();
+            // A name of more than 8 bytes is in the string table, `/` and where.
+            let long = name.strip_prefix('/').and_then(|at| at.parse().ok()).and_then(|at| read_strtab_name(strtab, at));
+            let name = long.unwrap_or(name);
             let raw_size = read_u32(bytes, off + 16) as usize;
             let raw_ptr = read_u32(bytes, off + 20) as usize;
             let reloc_ptr = read_u32(bytes, off + 24) as usize;
@@ -161,7 +206,9 @@ impl CoffObject {
                 name,
                 data,
                 relocs,
-                comdat: characteristics & IMAGE_SCN_LNK_COMDAT != 0,
+                flags: characteristics,
+                copy_of: None,
+                goes_with: None,
                 align: match (characteristics >> 20) & 0xF {
                     0 => 16,
                     n => 1usize << (n - 1),
@@ -176,6 +223,7 @@ impl CoffObject {
 
         // Parse symbol table
         let mut symbols = vec![None; num_symbols];
+        let mut seen_sections: HashSet<i16> = HashSet::default();
         let mut idx = 0usize;
         while idx < num_symbols {
             let off = symtab_ptr + idx * 18;
@@ -196,12 +244,27 @@ impl CoffObject {
             let section_num = i16::from_le_bytes([bytes[off + 12], bytes[off + 13]]);
             let storage_class = bytes[off + 16];
             let num_aux = bytes[off + 17] as usize;
-            symbols[idx] = Some(CoffSymbol {
-                name,
-                value,
-                section_num,
-                storage_class,
-            });
+            let function = read_u16(bytes, off + 14) == IMAGE_SYM_DTYPE_FUNCTION;
+            let weak = (storage_class == IMAGE_SYM_CLASS_WEAK_EXTERNAL && num_aux > 0 && idx + 1 < num_symbols).then(|| read_u32(bytes, off + 18));
+            // The first symbol of a section with copies is the section's own, and says how one is chosen; the
+            // next is what they are copies of, if other files can name it. Where there is no other, the
+            // section's own name says it.
+            if let Some(sec) = usize::try_from(section_num).ok().and_then(|n| sections.get_mut(n.checked_sub(1)?))
+                && sec.flags & IMAGE_SCN_LNK_COMDAT != 0
+            {
+                let said = seen_sections.contains(&section_num);
+                if !said && storage_class == IMAGE_SYM_CLASS_STATIC && num_aux > 0 && idx + 1 < num_symbols {
+                    seen_sections.insert(section_num);
+                    if bytes[off + 18 + 14] == IMAGE_COMDAT_SELECT_ASSOCIATIVE {
+                        sec.goes_with = (read_u16(bytes, off + 18 + 12) as usize).checked_sub(1);
+                    } else {
+                        sec.copy_of = Some(sec.name.clone());
+                    }
+                } else if said && sec.copy_of.as_ref() == Some(&sec.name) {
+                    sec.copy_of = (storage_class == IMAGE_SYM_CLASS_EXTERNAL).then(|| name.clone());
+                }
+            }
+            symbols[idx] = Some(CoffSymbol { name, value, section_num, storage_class, function, weak });
             idx += 1 + num_aux;
         }
 
@@ -213,23 +276,57 @@ impl CoffObject {
         self.symbols
             .iter()
             .flatten()
-            .filter(|s| s.storage_class == 2 && s.section_num > 0)
+            .filter(|s| s.defined())
             .map(|s| s.name.clone())
             .collect()
     }
 
-    /// Return all referenced undefined symbol names (`section_num == 0`, excluding `dll!Fn` imports).
+    /// The names its program needs and it does not define, but for `dll!Fn`, which says where it is.
     pub fn referenced_undefined_symbols(&self) -> Vec<String> {
+        let mut seen = vec![false; self.symbols.len()];
         let mut out = Vec::new();
-        for sec in &self.sections {
-            for rel in &sec.relocs {
-                if let Some(Some(sym)) = self.symbols.get(rel.sym_idx as usize)
-                    && sym.section_num == 0 && !sym.name.contains('!') {
-                        out.push(sym.name.clone());
-                    }
+        for rel in self.sections.iter().filter(|sec| kind_of(sec).is_some()).flat_map(|sec| &sec.relocs) {
+            let at = rel.sym_idx as usize;
+            if let Some(Some(sym)) = self.symbols.get(at)
+                && sym.section_num == 0 && sym.value == 0 && sym.weak.is_none() && !seen[at] && !sym.name.contains('!')
+            {
+                seen[at] = true;
+                out.push(sym.name.clone());
             }
         }
         out
+    }
+
+    /// The symbol that stands for the weak `sym` where no object file has one of its own by that name, if
+    /// it is a place in this one: C's `__attribute__((weak)) int f(...) { ... }`.
+    fn fallback(&self, sym: &CoffSymbol) -> Option<&CoffSymbol> {
+        self.symbols.get(sym.weak? as usize)?.as_ref().filter(|other| other.section_num > 0)
+    }
+
+    /// The name of each function Windows' table is given for this file, in the order it will have them:
+    /// a part of one that a compiler set apart goes by the name before it. `kept` is which of its sections
+    /// are in the program.
+    fn functions(&self, kept: &[bool]) -> Vec<String> {
+        // Where the functions with a name are, by section.
+        let mut named: HashMap<i16, Vec<(u32, &str)>> = HashMap::default();
+        for sym in self.symbols.iter().flatten().filter(|sym| sym.function && sym.section_num > 0) {
+            named.entry(sym.section_num).or_default().push((sym.value, &sym.name));
+        }
+        named.values_mut().for_each(|at| at.sort());
+        let mut found: Vec<(i16, u32)> = Vec::new();
+        for sec in self.sections.iter().zip(kept).filter(|(sec, kept)| **kept && kind_of(sec) == Some(SecKind::Pdata)).map(|(sec, _)| sec) {
+            for rel in sec.relocs.iter().filter(|rel| rel.offset % 12 == 0) {
+                if let (Some(Some(sym)), Some(held)) = (self.symbols.get(rel.sym_idx as usize), file_range(&sec.data, rel.offset as usize, 4)) {
+                    found.push((sym.section_num, sym.value.wrapping_add(read_u32(held, 0))));
+                }
+            }
+        }
+        found.sort_unstable();
+        let name = |&(section, at): &(i16, u32)| {
+            let names = named.get(&section)?;
+            names[..names.partition_point(|n| n.0 <= at)].last().map(|n| n.1.to_string())
+        };
+        found.iter().map(|f| name(f).unwrap_or_default()).collect()
     }
 }
 
@@ -242,6 +339,8 @@ pub struct CoffArchiveMember {
 #[derive(Debug, Clone)]
 pub struct CoffArchive {
     pub members: Vec<CoffArchiveMember>,
+    /// The DLL whose functions it names, where it does no more for one than that.
+    pub names_dll: Option<String>,
 }
 
 impl CoffArchive {
@@ -259,6 +358,7 @@ impl CoffArchive {
         let mut pos = 8usize;
         let mut longnames: &[u8] = &[];
         let mut members = Vec::new();
+        let mut names_dll = None;
 
         while pos + 60 <= bytes.len() {
             // Archive member headers are 2-byte aligned
@@ -312,15 +412,29 @@ impl CoffArchive {
                 raw_name.trim_end_matches('/').to_string()
             };
 
-            // Parse standard AMD64 COFF object members (skip short import headers where sig1=0, sig2=0xFFFF)
+            // One function of a DLL: no code, but its name and then the DLL's after a header of 20 bytes.
+            if payload.len() >= 20 && read_u16(payload, 0) == 0 && read_u16(payload, 2) == 0xFFFF && read_u16(payload, 4) == 0 {
+                let dll = payload[20..].split(|&b| b == 0).nth(1).filter(|dll| !dll.is_empty());
+                names_dll = names_dll.or(dll.map(|dll| String::from_utf8_lossy(dll).into_owned()));
+                continue;
+            }
             if payload.len() >= 20 && read_u16(payload, 0) == IMAGE_FILE_MACHINE_AMD64 {
                 let object = CoffObject::parse(payload)
                     .map_err(|e| format!("archive member '{name}': {e}"))?;
+                // The same in the older form: the member for the DLL itself has its name in `.idata$7`, or
+                // `.idata$6`.
+                if object.sections.iter().any(|sec| sec.name.starts_with(".idata$")) {
+                    for sec in object.sections.iter().filter(|sec| matches!(sec.name.as_str(), ".idata$6" | ".idata$7")) {
+                        let text = String::from_utf8_lossy(sec.data.split(|&b| b == 0).next().unwrap_or_default()).into_owned();
+                        names_dll = names_dll.or(Some(text).filter(|text| text.to_lowercase().ends_with(".dll")));
+                    }
+                    continue;
+                }
                 members.push(CoffArchiveMember { name, object });
             }
         }
 
-        Ok(CoffArchive { members })
+        Ok(CoffArchive { members, names_dll })
     }
 }
 
@@ -368,74 +482,61 @@ fn push_archive_member(out: &mut Vec<u8>, name: &str, payload: &[u8]) {
 
 /// Create a standard `!<arch>\n` COFF `.lib` static archive with a 1st linker symbol directory (`/`).
 pub fn create_coff_archive(members: &[(&str, &[u8])]) -> Result<Vec<u8>, String> {
-    let mut parsed_syms: Vec<Vec<String>> = Vec::with_capacity(members.len());
-    let mut total_syms = 0usize;
-    let mut sym_names_len = 0usize;
-    for (name, raw) in members {
-        let obj = CoffObject::parse(raw).map_err(|e| format!("archive member '{name}': {e}"))?;
-        let syms = obj.defined_external_symbols();
-        for s in &syms {
-            sym_names_len += s.len() + 1;
-        }
-        total_syms += syms.len();
-        parsed_syms.push(syms);
-    }
+    let defining = members.iter().map(|&(name, raw)| {
+        let object = CoffObject::parse(raw).map_err(|e| format!("archive member '{name}': {e}"))?;
+        Ok((name, raw, object.defined_external_symbols()))
+    });
+    Ok(write_archive(&defining.collect::<Result<Vec<_>, String>>()?))
+}
 
+/// An archive of `members`: each one's name, its bytes, and the names it is found by.
+pub(super) fn write_archive<B: AsRef<[u8]>>(members: &[(&str, B, Vec<String>)]) -> Vec<u8> {
     // A member's header has 16 bytes for its name. A longer name goes in the longnames member
     // (`//`), each ended by `/` and a line feed, and the header holds `/` and the name's offset
     // there. An archive with one symbol directory, as this is, is read that way by other tools.
     let mut longnames: Vec<u8> = Vec::new();
+    let mut long_at: HashMap<&str, usize> = HashMap::default();
     let mut header_names: Vec<String> = Vec::with_capacity(members.len());
-    for (name, _) in members {
+    for (name, ..) in members {
         let name = name.strip_suffix('/').unwrap_or(name);
         if name.len() <= ARCHIVE_SHORT_NAME {
             header_names.push(format!("{name}/"));
-        } else {
-            header_names.push(format!("/{}", longnames.len()));
+            continue;
+        }
+        let at = *long_at.entry(name).or_insert(longnames.len());
+        if at == longnames.len() {
             longnames.extend_from_slice(name.as_bytes());
             longnames.extend_from_slice(b"/\n");
         }
+        header_names.push(format!("/{at}"));
     }
-    let longnames_len = if longnames.is_empty() { 0 } else { 60 + longnames.len() + (longnames.len() % 2) };
+    let longnames_len = if longnames.is_empty() { 0 } else { 60 + longnames.len().next_multiple_of(2) };
 
-    // 1st linker member payload size: 4-byte count + 4*total_syms offsets + NUL-terminated names
-    let dir_payload_len = 4 + 4 * total_syms + sym_names_len;
-    let dir_padded_len = dir_payload_len + (dir_payload_len % 2);
-    let first_member_off = 8 + 60 + dir_padded_len + longnames_len;
-
-    // Precompute exact byte offset of each member header in the archive
-    let mut member_offsets = Vec::with_capacity(members.len());
-    let mut cur_off = first_member_off;
-    for (_, raw) in members {
-        member_offsets.push(cur_off as u32);
-        let padded = raw.len() + (raw.len() % 2);
-        cur_off += 60 + padded;
-    }
-
-    let mut dir_payload = Vec::with_capacity(dir_payload_len);
-    dir_payload.extend_from_slice(&(total_syms as u32).to_be_bytes());
-    for (mi, syms) in parsed_syms.iter().enumerate() {
-        for _ in syms {
-            dir_payload.extend_from_slice(&member_offsets[mi].to_be_bytes());
+    // 1st linker member: how many names, where each one's member is, and the names, each ended by a 0.
+    let count: usize = members.iter().map(|m| m.2.len()).sum();
+    let names_len: usize = members.iter().flat_map(|m| &m.2).map(|name| name.len() + 1).sum();
+    let mut at = 8 + 60 + (4 + 4 * count + names_len).next_multiple_of(2) + longnames_len;
+    let mut directory = (count as u32).to_be_bytes().to_vec();
+    for (_, raw, names) in members {
+        for _ in names {
+            directory.extend_from_slice(&(at as u32).to_be_bytes());
         }
+        at += 60 + raw.as_ref().len().next_multiple_of(2);
     }
-    for syms in &parsed_syms {
-        for s in syms {
-            dir_payload.extend_from_slice(s.as_bytes());
-            dir_payload.push(0);
-        }
+    for name in members.iter().flat_map(|m| &m.2) {
+        directory.extend(name.bytes().chain([0]));
     }
 
-    let mut out = Vec::with_capacity(cur_off);
+    let mut out = Vec::with_capacity(at);
     out.extend_from_slice(ARCHIVE_MAGIC);
-    push_archive_member(&mut out, "/", &dir_payload);
+    push_archive_member(&mut out, "/", &directory);
     if !longnames.is_empty() {
         push_archive_member(&mut out, "//", &longnames);
     }
-    for (header_name, (_, raw)) in header_names.iter().zip(members) {
-        push_archive_member(&mut out, header_name, raw);
+    for (header_name, (_, raw, _)) in header_names.iter().zip(members) {
+        push_archive_member(&mut out, header_name, raw.as_ref());
     }
-    Ok(out)
+    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -445,7 +546,193 @@ enum SecKind {
     Data,
     /// `.pdata`: the `RUNTIME_FUNCTION` entries that tell Windows how to unwind each function.
     Pdata,
+    /// What starts as zeros, after `.data`, of which the file holds nothing.
+    Zeros,
 }
+
+/// Thread-locals: `.tls`, and `.tls$...` in the order of their names, as grouped sections are.
+fn is_tls(sec: &CoffSection) -> bool {
+    sec.name == ".tls" || sec.name.starts_with(".tls$")
+}
+
+/// Where a section goes, by what it is; nowhere where it is for a linker or a debugger to read, or one of
+/// the lists of a protection this linker does not set up (Control Flow Guard's).
+fn kind_of(sec: &CoffSection) -> Option<SecKind> {
+    const LISTS: [&str; 6] = [".gfids", ".giats", ".gljmp", ".gehcont", ".gxfg", ".voltbl"];
+    if sec.flags & (IMAGE_SCN_LNK_INFO | IMAGE_SCN_LNK_REMOVE | IMAGE_SCN_MEM_DISCARDABLE) != 0 || LISTS.iter().any(|list| sec.name.starts_with(list)) {
+        return None;
+    }
+    if is_tls(sec) {
+        return Some(SecKind::Data);
+    }
+    if sec.name.starts_with(".pdata") {
+        return Some(SecKind::Pdata);
+    }
+    if sec.flags & (IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE) != 0 {
+        return Some(SecKind::Text);
+    }
+    if sec.flags & IMAGE_SCN_CNT_UNINITIALIZED_DATA != 0 {
+        return Some(SecKind::Zeros);
+    }
+    if sec.flags & IMAGE_SCN_CNT_INITIALIZED_DATA == 0 {
+        return None;
+    }
+    Some(if sec.flags & IMAGE_SCN_MEM_WRITE != 0 { SecKind::Data } else { SecKind::Rdata })
+}
+
+/// The section's list of functions C's start-up code would call before `main`, as it does to make a C++
+/// file's global objects, if it is one.
+fn runs_before_main(sec: &CoffSection) -> bool {
+    let listed = sec.name.starts_with(".CRT$XC") || sec.name.starts_with(".CRT$XI") || sec.name.starts_with(".ctors") || sec.name.starts_with(".init_array");
+    listed && sec.data.iter().any(|&b| b != 0) | !sec.relocs.is_empty()
+}
+
+/// Which sections of each of `files` go in the program: of several copies of one thing, the first.
+fn kept(files: &[(String, Arc<CoffObject>)]) -> Vec<Vec<bool>> {
+    let mut have: HashSet<&str> = HashSet::default();
+    let each = files.iter().map(|(_, object)| {
+        let first: Vec<bool> = object.sections.iter().map(|sec| sec.copy_of.as_ref().is_none_or(|of| have.insert(of))).collect();
+        let kept = |at: usize| {
+            // A section may go with one that itself goes with another; no chain is as long as the list.
+            let end = (0..object.sections.len()).try_fold(at, |at, _| object.sections.get(at).and_then(|sec| sec.goes_with).ok_or(at));
+            let (Ok(end) | Err(end)) = end;
+            first.get(end).copied().unwrap_or(true)
+        };
+        (0..object.sections.len()).map(kept).collect()
+    });
+    each.collect()
+}
+
+/// The object files a program may be joined with, each called by the name its file was given. One goes in
+/// where something in the program wants it.
+#[derive(Debug, Default, Clone)]
+pub struct Pool {
+    files: Vec<(String, Arc<CoffObject>)>,
+    /// Which of them has each name, and how: the first of those that have it best.
+    has: HashMap<String, (Has, usize)>,
+}
+
+/// How an object file has a name, the best first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Has {
+    /// It defines it.
+    Own,
+    /// It has a variable that any of them may hold.
+    Shared,
+    /// It has one to use where no other does.
+    Weak,
+}
+
+impl Pool {
+    /// Add the object file, or the `.lib` of them, `name`, which holds `bytes`.
+    pub fn add(&mut self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        if !CoffArchive::is_archive(bytes) {
+            self.push(name.to_string(), CoffObject::parse(bytes).map_err(|e| format!("{name}: {e}"))?);
+            return Ok(());
+        }
+        let archive = CoffArchive::parse(bytes).map_err(|e| format!("{name}: {e}"))?;
+        if let (true, Some(dll)) = (archive.members.is_empty(), &archive.names_dll) {
+            return Err(format!(
+                "{name} has no code in it, only the names of what {dll} has: call that by `extern \"{dll}\"`, and list {dll} in `files` in strata.toml if the program brings it"
+            ));
+        }
+        for member in archive.members {
+            self.push(format!("{name}({})", member.name), member.object);
+        }
+        Ok(())
+    }
+
+    fn push(&mut self, name: String, object: CoffObject) {
+        for sym in object.symbols.iter().flatten() {
+            let how = if sym.defined() {
+                Has::Own
+            } else if sym.common().is_some() {
+                Has::Shared
+            } else if object.fallback(sym).is_some() {
+                Has::Weak
+            } else {
+                continue;
+            };
+            let new = (how, self.files.len());
+            let has = self.has.entry(sym.name.clone()).or_insert(new);
+            if new.0 < has.0 {
+                *has = new;
+            }
+        }
+        self.files.push((name, Arc::new(object)));
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    /// Whether one of them has `name`.
+    pub fn defines(&self, name: &str) -> bool {
+        self.has.contains_key(name)
+    }
+
+    /// The object files that have the names `wanted`, and what those want in turn, in the order they were
+    /// added, but for the names in `have`; then the helpers they want.
+    pub fn pull(&self, wanted: Vec<String>, have: &HashSet<String>) -> Pulled {
+        let mut left = wanted;
+        let mut seen: HashSet<String> = HashSet::default();
+        let mut taken = vec![false; self.files.len()];
+        let mut helpers: Vec<(String, Arc<CoffObject>)> = Vec::new();
+        let mut missing = Vec::new();
+        while let Some(name) = left.pop() {
+            if have.contains(&name) || !seen.insert(name.clone()) {
+                continue;
+            }
+            if let Some(&(_, at)) = self.has.get(&name) {
+                if !taken[at] {
+                    taken[at] = true;
+                    let object = &self.files[at].1;
+                    left.extend(object.referenced_undefined_symbols());
+                    // Another's own goes before a weak one of this file, which goes by it too.
+                    let weak = object.symbols.iter().flatten().filter(|sym| sym.weak.is_some());
+                    left.extend(weak.filter(|sym| self.has.get(&sym.name).is_some_and(|has| has.0 != Has::Weak)).map(|sym| sym.name.clone()));
+                }
+            } else if let Some(helper) = helpers::object(&name) {
+                left.extend(helper.referenced_undefined_symbols());
+                helpers.push((name, Arc::new(helper)));
+            } else {
+                missing.push(name);
+            }
+        }
+        helpers.sort_by(|a, b| a.0.cmp(&b.0));
+        missing.sort();
+        let files = self.files.iter().zip(&taken).filter(|(_, taken)| **taken).map(|(file, _)| file.clone()).chain(helpers).collect();
+        Pulled { files, missing }
+    }
+}
+
+/// The object files a program is joined with.
+#[derive(Debug, Default, Clone)]
+pub struct Pulled {
+    files: Vec<(String, Arc<CoffObject>)>,
+    /// What they want that none of them has.
+    pub missing: Vec<String>,
+}
+
+impl Pulled {
+    /// The names of their functions in the order Windows' table of them will have, after the program's.
+    pub fn functions(&self) -> Vec<String> {
+        self.files.iter().zip(kept(&self.files)).flat_map(|((_, object), kept)| object.functions(&kept)).collect()
+    }
+}
+
+/// The DLLs a program brings with it and loads itself: a function of one is called through the program's
+/// own table of them.
+#[derive(Debug, Default, Clone)]
+pub struct OwnCalls {
+    /// The table's name.
+    pub table: String,
+    /// Where in it the address of each function that an object file wants is, by its name.
+    pub places: HashMap<String, u32>,
+}
+
+/// A DLL a program names, and what it exports, where that is known: Windows' own is read where it is.
+pub type NamedDll = (String, Option<HashSet<String>>);
 
 /// Link multiple AMD64 COFF `.obj` binaries and/or `.lib` static archives into a standalone native Windows PE32+ `.exe`.
 /// Archive members are pulled in on demand to satisfy undefined symbols; unused archive members are omitted.
@@ -461,192 +748,225 @@ pub fn link_coff_objects(objects: &[&[u8]]) -> Result<Vec<u8>, String> {
 
 /// [`link_coff_objects`], with a name for each input: the one an error calls it by.
 pub fn link_named_coff_objects(objects: &[(&str, &[u8])]) -> Result<Vec<u8>, String> {
-    link_named_coff_objects_as(objects, &ObjectLink::default())
-}
-
-/// What a program linked from object files is, beyond its code: what a direct build takes
-/// from its request.
-#[derive(Debug, Clone, Copy)]
-pub struct ObjectLink {
-    /// A windowed program, which gets no console, and not a console program.
-    pub windowed: bool,
-    /// The stack the main thread gets, and every thread started without a size of its own.
-    pub stack_reserve: u64,
-}
-
-impl Default for ObjectLink {
-    fn default() -> Self {
-        Self { windowed: false, stack_reserve: super::DEFAULT_STACK_BYTES }
-    }
+    link_named_coff_objects_as(objects, &LinkOptions::default())
 }
 
 /// [`link_named_coff_objects`], as `options` say.
-pub fn link_named_coff_objects_as(objects: &[(&str, &[u8])], options: &ObjectLink) -> Result<Vec<u8>, String> {
-    let mut parsed: Vec<CoffObject> = Vec::new();
-    // What each object in `parsed` is called in an error; an archive's member is `lib(member)`.
-    let mut names: Vec<String> = Vec::new();
-    let mut archive_pool: Vec<(String, CoffObject)> = Vec::new();
+pub fn link_named_coff_objects_as(objects: &[(&str, &[u8])], options: &LinkOptions) -> Result<Vec<u8>, String> {
+    let mut files: Vec<(String, Arc<CoffObject>)> = Vec::new();
+    let mut pool = Pool::default();
     for (name, raw) in objects {
         if CoffArchive::is_archive(raw) {
-            let arch = CoffArchive::parse(raw).map_err(|e| format!("{name}: {e}"))?;
-            archive_pool.extend(arch.members.into_iter().map(|member| (format!("{name}({})", member.name), member.object)));
+            pool.add(name, raw)?;
         } else {
-            let obj = CoffObject::parse(raw).map_err(|e| format!("{name}: {e}"))?;
-            parsed.push(obj);
-            names.push(name.to_string());
+            files.push((name.to_string(), Arc::new(CoffObject::parse(raw).map_err(|e| format!("{name}: {e}"))?)));
         }
     }
-
-    // Demand-driven archive extraction: iteratively pull archive members defining any unresolved symbol
-    if !archive_pool.is_empty() {
-        let mut defined: HashSet<String> = HashSet::default();
-        let mut referenced: HashSet<String> = HashSet::default();
-        for obj in &parsed {
-            for s in obj.defined_external_symbols() {
-                defined.insert(s);
-            }
-            for s in obj.referenced_undefined_symbols() {
-                referenced.insert(s);
-            }
-        }
-        let mut pulled = vec![false; archive_pool.len()];
-        loop {
-            let mut added = false;
-            for (mi, (member_name, member)) in archive_pool.iter().enumerate() {
-                if pulled[mi] {
-                    continue;
-                }
-                let defines_needed = member
-                    .defined_external_symbols()
-                    .iter()
-                    .any(|s| !defined.contains(s) && referenced.contains(s));
-                if defines_needed {
-                    pulled[mi] = true;
-                    for s in member.defined_external_symbols() {
-                        defined.insert(s);
-                    }
-                    for s in member.referenced_undefined_symbols() {
-                        referenced.insert(s);
-                    }
-                    parsed.push(member.clone());
-                    names.push(member_name.clone());
-                    added = true;
-                }
-            }
-            if !added {
-                break;
-            }
+    let have: HashSet<String> = files.iter().flat_map(|(_, object)| object.defined_external_symbols()).collect();
+    let wanted = files.iter().flat_map(|(_, object)| object.referenced_undefined_symbols()).collect();
+    files.extend(pool.pull(wanted, &have).files);
+    // The DLLs they name themselves, as Strata's do.
+    let mut dlls: Vec<NamedDll> = Vec::new();
+    for sym in files.iter().flat_map(|(_, object)| object.symbols.iter().flatten()).filter(|sym| sym.section_num == 0) {
+        if let Some((dll, _)) = sym.name.split_once('!')
+            && !dlls.iter().any(|d| d.0.eq_ignore_ascii_case(dll))
+        {
+            dlls.push((dll.to_string(), None));
         }
     }
+    join(&files, options, &OwnCalls::default(), dlls, None).map(|joined| joined.report.exe_bytes)
+}
 
-    let mut merged_text: Vec<u8> = Vec::new();
-    let mut merged_rdata_user: Vec<u8> = Vec::new();
-    let mut merged_data: Vec<u8> = Vec::new();
-    let mut merged_pdata: Vec<u8> = Vec::new();
-    // The strictest alignment among the read-only sections: where their merged bytes start.
-    let mut rdata_align = 16usize;
-
-    // Per-object section placement: (obj_idx, sec_num_1based) -> (SecKind, base_offset)
-    let mut sec_map: HashMap<(usize, i16), (SecKind, usize)> = HashMap::default();
-    // Global defined symbols: name -> (SecKind, offset_in_section, index of the defining object)
-    let mut global_syms: HashMap<String, (SecKind, usize, usize)> = HashMap::default();
-    // Names defined by two objects, with the two: (name, first object, second object)
-    let mut duplicates: Vec<(String, usize, usize)> = Vec::new();
-
-    // Thread-locals (`.tls`, and `.tls$...` in the order of their names, as grouped sections
-    // are) form the TLS template: placed first in `.data`, where their symbols and pointers
-    // resolve as any data's do. The loader copies the template for each thread.
-    let is_tls = |name: &str| name == ".tls" || name.starts_with(".tls$");
-    let mut tls_parts: Vec<(&str, usize, i16)> = Vec::new();
-    for (obj_idx, obj) in parsed.iter().enumerate() {
-        for (sidx, sec) in obj.sections.iter().enumerate() {
-            if is_tls(&sec.name) {
-                tls_parts.push((&sec.name, obj_idx, (sidx + 1) as i16));
+/// A program or DLL of `obj`, Strata's part of it, joined with `pulled`: what they call is looked for in
+/// `own` and in the DLLs `dlls` as well.
+pub fn link_joined(obj: &CompiledObject, pulled: &Pulled, options: &LinkOptions, own: &OwnCalls, dlls: Vec<NamedDll>) -> Result<LinkReport, String> {
+    let part = CoffObject::parse(&super::emit_coff_obj(obj)).expect("what this compiler writes it can read");
+    let mut files = vec![("the program".to_string(), Arc::new(part))];
+    files.extend(pulled.files.iter().cloned());
+    // A debugger tells the `.pdb` of one build from another's by what went into it.
+    let guid = options.debug_pdb_path.as_ref().map(|path| {
+        let mut guid = super::pe::pdb_guid(path, obj);
+        for (_, object) in &pulled.files {
+            for sec in &object.sections {
+                let mixed = u64::from_le_bytes(guid[..8].try_into().expect("8 bytes")).rotate_left(7) ^ crate::module::content_hash(&sec.data);
+                guid[..8].copy_from_slice(&mixed.to_le_bytes());
             }
         }
+        guid
+    });
+    let Joined { mut report, section_headers, functions } = join(&files, options, own, dlls, guid)?;
+    if let (Some(path), Some(guid)) = (&options.debug_pdb_path, guid) {
+        let module_name = path.strip_suffix(".pdb").map_or(path.clone(), |stem| format!("{stem}.exe"));
+        report.pdb_bytes = Some(super::pdb::write_pdb(&super::pdb::PdbInput {
+            obj,
+            guid,
+            age: 1,
+            section_headers: &section_headers,
+            module_name: &module_name,
+            types: &obj.debug_types,
+            joined: &functions,
+        }));
+    }
+    Ok(report)
+}
+
+/// The object files' sections, put together by what they are.
+#[derive(Default)]
+struct Merged {
+    text: Vec<u8>,
+    rdata: Vec<u8>,
+    data: Vec<u8>,
+    pdata: Vec<u8>,
+    /// How much starts as zeros, after `data`.
+    zeros: usize,
+    /// The strictest alignment among the read-only sections and among the zeros: where they start.
+    rdata_align: usize,
+    zeros_align: usize,
+}
+
+impl Merged {
+    /// Room for `sec` where it is aligned as it asks, and what it holds put there. An `align(16)` global, or
+    /// a C compiler's vector constants, stay aligned in the program.
+    fn add(&mut self, kind: SecKind, sec: &CoffSection) -> usize {
+        let align = sec.align.max(1);
+        let (bytes, align) = match kind {
+            SecKind::Zeros => {
+                self.zeros_align = self.zeros_align.max(align);
+                let at = self.zeros.next_multiple_of(align);
+                self.zeros = at + sec.zero_size.max(sec.data.len());
+                return at;
+            }
+            SecKind::Text => (&mut self.text, align.max(16)),
+            SecKind::Rdata => {
+                self.rdata_align = self.rdata_align.max(align);
+                (&mut self.rdata, align)
+            }
+            SecKind::Data => (&mut self.data, align),
+            // Its entries are of 12 bytes and gathered into one table.
+            SecKind::Pdata => (&mut self.pdata, 4),
+        };
+        let at = bytes.len().next_multiple_of(align);
+        bytes.resize(at, if kind == SecKind::Text { 0x90 } else { 0 });
+        bytes.extend_from_slice(&sec.data);
+        bytes.resize(bytes.len() + sec.zero_size, 0);
+        at
+    }
+}
+
+/// Where a name that no object file defines is found.
+#[derive(Clone, Copy)]
+enum Found {
+    /// The word its address is in: Windows fills it in (by the DLL's number and the function's),
+    Slot(usize, usize),
+    /// the program does as it loads its own DLLs,
+    Own(u32),
+    /// or it is written when linking (by its place among `cells`).
+    Cell(usize),
+    /// A jump through one of the first two, in the code.
+    Jump(usize),
+    /// Where the program starts in memory (`__ImageBase`).
+    Start,
+}
+
+/// What `dll` exports, where it is one of Windows' own.
+fn exported(dll: &str) -> Option<HashSet<String>> {
+    let file = if std::path::Path::new(dll).extension().is_some() { dll.to_string() } else { format!("{dll}.dll") };
+    // No more than a name: one with a folder in it is not Windows'.
+    if file.contains(['/', '\\', ':']) {
+        return None;
+    }
+    let bytes = std::fs::read(std::path::Path::new(&std::env::var_os("SystemRoot")?).join("System32").join(file)).ok()?;
+    let report = crate::inspect::inspect_pe64(&bytes).ok()?;
+    Some(report.exports.into_iter().map(|(name, _)| name).collect())
+}
+
+/// Looks for a function in the DLLs `named`, then in Windows' C runtime and kernel, each read once it is
+/// needed.
+struct Dlls(Vec<NamedDll>);
+
+impl Dlls {
+    fn new(mut named: Vec<NamedDll>) -> Self {
+        named.extend(["ucrtbase.dll", "kernel32.dll"].map(|dll| (dll.to_string(), None)));
+        Self(named)
+    }
+
+    /// The first of them that has `name`.
+    fn with(&mut self, name: &str) -> Option<&str> {
+        let has = |(dll, names): &mut NamedDll| names.get_or_insert_with(|| exported(dll).unwrap_or_default()).contains(name);
+        let at = self.0.iter_mut().position(has)?;
+        Some(&self.0[at].0)
+    }
+}
+
+/// What [`join`] makes.
+struct Joined {
+    report: LinkReport,
+    section_headers: Vec<u8>,
+    /// Each function of a file but the first, and where it is in the code.
+    functions: Vec<(String, u32)>,
+}
+
+/// Join `files` as `options` say. `guid` is the `.pdb`'s.
+fn join(files: &[(String, Arc<CoffObject>)], options: &LinkOptions, own: &OwnCalls, dlls: Vec<NamedDll>, guid: Option<[u8; 16]>) -> Result<Joined, String> {
+    for (name, object) in files {
+        if object.sections.iter().any(runs_before_main) {
+            return Err(format!(
+                "{name} has code that runs before `main`, as C++'s global objects do, and only C's own start-up code runs it: build it as a DLL and call that"
+            ));
+        }
+    }
+    let kept = kept(files);
+    let mut merged = Merged { rdata_align: 16, zeros_align: 16, ..Merged::default() };
+    // Where each file's sections are.
+    let mut places: Vec<Vec<Option<(SecKind, usize)>>> = files.iter().map(|(_, object)| vec![None; object.sections.len()]).collect();
+
+    // Thread-locals form the TLS template: first in `.data`, where their symbols and pointers resolve as
+    // any data's do. The loader copies the template for each thread.
+    let mut tls_parts: Vec<(&str, usize, usize)> = Vec::new();
+    for (f, (_, object)) in files.iter().enumerate() {
+        tls_parts.extend(object.sections.iter().enumerate().filter(|(s, sec)| kept[f][*s] && is_tls(sec)).map(|(s, sec)| (sec.name.as_str(), f, s)));
     }
     tls_parts.sort_by(|a, b| a.0.cmp(b.0));
     let mut tls_align = 8usize;
-    for &(_, obj_idx, sec_num) in &tls_parts {
-        let sec = &parsed[obj_idx].sections[(sec_num - 1) as usize];
-        let align = sec.align.max(1);
-        tls_align = tls_align.max(align);
-        while !merged_data.len().is_multiple_of(align) {
-            merged_data.push(0);
-        }
-        sec_map.insert((obj_idx, sec_num), (SecKind::Data, merged_data.len()));
-        merged_data.extend_from_slice(&sec.data);
-        merged_data.resize(merged_data.len() + sec.zero_size, 0);
+    for &(_, f, s) in &tls_parts {
+        let sec = &files[f].1.sections[s];
+        tls_align = tls_align.max(sec.align);
+        places[f][s] = Some((SecKind::Data, merged.add(SecKind::Data, sec)));
     }
     let has_tls = !tls_parts.is_empty();
-    while !merged_data.len().is_multiple_of(16) {
-        merged_data.push(0);
-    }
-    let tls_end_off = merged_data.len();
+    pad(&mut merged.data, 16);
+    let tls_end = merged.data.len();
 
-    for (obj_idx, obj) in parsed.iter().enumerate() {
-        for (sidx, sec) in obj.sections.iter().enumerate() {
-            let sec_num = (sidx + 1) as i16;
-            if is_tls(&sec.name) {
-                continue;
-            }
-            // Each section is placed at the alignment it asks for: an `align(16)` global, or
-            // a C compiler's vector constants, must stay aligned in the program.
-            let align = sec.align.max(1);
-            if sec.name.starts_with(".text") {
-                while !merged_text.len().is_multiple_of(align.max(16)) {
-                    merged_text.push(0x90);
-                }
-                let base = merged_text.len();
-                merged_text.extend_from_slice(&sec.data);
-                sec_map.insert((obj_idx, sec_num), (SecKind::Text, base));
-            } else if sec.name.starts_with(".pdata") {
-                // 12-byte entries, gathered from every object into one table.
-                while !merged_pdata.len().is_multiple_of(4) {
-                    merged_pdata.push(0);
-                }
-                let base = merged_pdata.len();
-                merged_pdata.extend_from_slice(&sec.data);
-                sec_map.insert((obj_idx, sec_num), (SecKind::Pdata, base));
-            } else if sec.name.starts_with(".rdata") || sec.name.starts_with(".xdata") {
-                // `.xdata` holds the unwind records `.pdata` points at: read-only data.
-                while !merged_rdata_user.len().is_multiple_of(align) {
-                    merged_rdata_user.push(0);
-                }
-                rdata_align = rdata_align.max(align);
-                let base = merged_rdata_user.len();
-                merged_rdata_user.extend_from_slice(&sec.data);
-                sec_map.insert((obj_idx, sec_num), (SecKind::Rdata, base));
-            } else if sec.name.starts_with(".data") || sec.name.starts_with(".bss") {
-                // Uninitialized data (`.bss`, a C global with no initializer) is zeroes here.
-                while !merged_data.len().is_multiple_of(align) {
-                    merged_data.push(0);
-                }
-                let base = merged_data.len();
-                merged_data.extend_from_slice(&sec.data);
-                merged_data.resize(merged_data.len() + sec.zero_size, 0);
-                sec_map.insert((obj_idx, sec_num), (SecKind::Data, base));
+    // Each name defined: where, and by which file.
+    let mut names: HashMap<&str, (SecKind, usize, usize)> = HashMap::default();
+    // Those defined by two files, with the two.
+    let mut duplicates: Vec<(&str, usize, usize)> = Vec::new();
+    let mut commons: Vec<(&str, usize, usize)> = Vec::new();
+    for (f, (file, object)) in files.iter().enumerate() {
+        for (s, sec) in object.sections.iter().enumerate() {
+            if let (None, Some(kind), true) = (places[f][s], kind_of(sec), kept[f][s]) {
+                places[f][s] = Some((kind, merged.add(kind, sec)));
             }
         }
-
-        // Register external defined symbols (`storage_class == 2`, `section_num > 0`)
-        for sym in obj.symbols.iter().flatten() {
-            if sym.storage_class == 2 && sym.section_num > 0
-                && let Some(&(kind, base)) = sec_map.get(&(obj_idx, sym.section_num)) {
-                    let sec = &obj.sections[(sym.section_num - 1) as usize];
-                    check_symbol_in_section(sym, sec, &names[obj_idx])?;
-                    match global_syms.get(&sym.name) {
-                        None => {
-                            global_syms.insert(sym.name.clone(), (kind, base + sym.value as usize, obj_idx));
-                        }
-                        // A COMDAT section is one of several copies of the same thing: the
-                        // first is kept, and the others are not a second definition.
-                        Some(&(_, _, first)) if first != obj_idx && !sec.comdat => {
-                            duplicates.push((sym.name.clone(), first, obj_idx));
-                        }
-                        Some(_) => {}
-                    }
+        for sym in object.symbols.iter().flatten() {
+            if let Some(size) = sym.common() {
+                commons.push((&sym.name, size, f));
+            }
+            if !sym.defined() {
+                continue;
+            }
+            let Some(sec) = object.sections.get(sym.section_num as usize - 1) else { continue };
+            let Some((kind, base)) = places[f][sym.section_num as usize - 1] else { continue };
+            check_symbol_in_section(sym, sec, file)?;
+            match names.get(sym.name.as_str()) {
+                None => {
+                    names.insert(&sym.name, (kind, base + sym.value as usize, f));
                 }
+                // A COMDAT section is one of several copies of the same thing: the first is kept, and the
+                // others are not a second definition.
+                Some(&(_, _, first)) if first != f && sec.flags & IMAGE_SCN_LNK_COMDAT == 0 => duplicates.push((&sym.name, first, f)),
+                Some(_) => {}
+            }
         }
     }
 
@@ -654,325 +974,285 @@ pub fn link_named_coff_objects_as(objects: &[(&str, &[u8])], options: &ObjectLin
     // it is the program's entry. Which definition was meant cannot be known. Every object made
     // by `--obj` also defines names nothing outside it refers to (`DllMain`, and each function
     // and global under its `m0_` name); two objects sharing such a name is no mistake.
-    let mut used: HashSet<String> = HashSet::default();
-    used.insert("_start".to_string());
-    for obj in &parsed {
-        used.extend(obj.referenced_undefined_symbols());
+    if !duplicates.is_empty() {
+        let mut used: HashSet<String> = files.iter().flat_map(|(_, object)| object.referenced_undefined_symbols()).collect();
+        used.insert("_start".to_string());
+        if let Some((name, first, second)) = duplicates.iter().find(|(name, ..)| used.contains(*name)) {
+            let what = if *name == "_start" { " (the program's entry: each of these objects has a `main`)" } else { "" };
+            return Err(format!("duplicate symbol '{name}'{what}: defined in {} and in {}", files[*first].0, files[*second].0));
+        }
     }
-    if let Some((name, first, second)) = duplicates.iter().find(|(name, ..)| used.contains(name)) {
-        let what = if name == "_start" { " (the program's entry: each of these objects has a `main`)" } else { "" };
-        return Err(format!(
-            "duplicate symbol '{name}'{what}: defined in {} and in {}",
-            names[*first], names[*second]
-        ));
+
+    // A variable any of the files may hold, where none has one of its own: as large as the largest asks.
+    commons.sort_by(|a, b| a.0.cmp(b.0).then(b.1.cmp(&a.1)));
+    commons.dedup_by(|a, b| a.0 == b.0);
+    for (name, size, f) in commons {
+        if !names.contains_key(name) {
+            let at = merged.zeros.next_multiple_of(size.next_power_of_two().min(16));
+            merged.zeros = at + size;
+            names.insert(name, (SecKind::Zeros, at, f));
+        }
+    }
+
+    // One to use where no file has another: the first.
+    for (f, (file, object)) in files.iter().enumerate() {
+        for sym in object.symbols.iter().flatten() {
+            if let Some(other) = object.fallback(sym)
+                && let Some(&Some((kind, base))) = places[f].get(other.section_num as usize - 1)
+            {
+                check_symbol_in_section(other, &object.sections[other.section_num as usize - 1], file)?;
+                names.entry(&sym.name).or_insert((kind, base + other.value as usize, f));
+            }
+        }
     }
 
     // The module's TLS index, unless an input (such as a C runtime's `tlssup`) defines it.
-    if has_tls && !global_syms.contains_key("_tls_index") {
-        while !merged_data.len().is_multiple_of(8) {
-            merged_data.push(0);
-        }
-        global_syms.insert("_tls_index".to_string(), (SecKind::Data, merged_data.len(), usize::MAX));
-        merged_data.extend_from_slice(&[0u8; 8]);
+    if has_tls && !names.contains_key("_tls_index") {
+        pad(&mut merged.data, 8);
+        names.insert("_tls_index", (SecKind::Data, merged.data.len(), usize::MAX));
+        merged.data.extend_from_slice(&[0u8; 8]);
     }
 
-    let entry_offset = match global_syms.get("_start") {
-        Some(&(SecKind::Text, off, _)) => off,
-        _ => return Err("linker error: entry symbol '_start' not found in any input .obj".to_string()),
+    let entry_name = if options.is_dll { "DllMain" } else { "_start" };
+    let Some(&(SecKind::Text, entry, _)) = names.get(entry_name) else {
+        return Err(format!("linker error: entry symbol '{entry_name}' not found in any input .obj"));
     };
 
-    // Collect all DLL imports (`dll!Fn`) referenced by relocations
-    let mut dll_order: Vec<String> = Vec::new();
-    let mut dll_funcs: HashMap<String, Vec<String>> = HashMap::default();
-    for obj in &parsed {
-        for sec in &obj.sections {
-            for rel in &sec.relocs {
-                if let Some(Some(sym)) = obj.symbols.get(rel.sym_idx as usize)
-                    && sym.section_num == 0
-                        && let Some((dll, fname)) = sym.name.split_once('!') {
-                            if dll.is_empty() || fname.is_empty() {
-                                return Err(format!("malformed import symbol '{}' (an import is written dll!function)", sym.name));
-                            }
-                            let dll_idx = if let Some(p) =
-                                dll_order.iter().position(|d| d.eq_ignore_ascii_case(dll))
-                            {
-                                p
-                            } else {
-                                let p = dll_order.len();
-                                dll_order.push(dll.to_string());
-                                dll_funcs.insert(dll.to_string(), Vec::new());
-                                p
-                            };
-                            let funcs = dll_funcs.get_mut(&dll_order[dll_idx]).unwrap();
-                            if !funcs.iter().any(|f| f == fname) {
-                                funcs.push(fname.to_string());
-                            }
-                        }
-            }
-        }
-    }
-
-    // Windows sets up a module's thread-locals while it processes its imports: an image with
-    // thread-locals and no imports would never get its TLS slot, so it imports one function.
-    if has_tls && dll_order.is_empty() {
-        dll_order.push("kernel32.dll".to_string());
-        dll_funcs.insert("kernel32.dll".to_string(), vec!["GetCurrentThreadId".to_string()]);
-    }
-
-    // Section RVAs
-    let text_rva: u32 = 0x1000;
-    if merged_text.is_empty() {
-        merged_text.push(0xC3);
-    }
-    let text_vsize = merged_text.len() as u32;
-    let rdata_rva = text_rva + align_up(text_vsize as usize, SECTION_ALIGN as usize) as u32;
-
-    // Build `.rdata` = [IAT][IDT][ILT][Hint/Name][DLL names][merged_rdata_user]
-    let mut rdata: Vec<u8> = Vec::new();
-    let iat_rva = rdata_rva;
-    let mut dll_iat_offsets = Vec::new();
-    let mut import_iat_rva: HashMap<(String, String), u32> = HashMap::default();
-
-    for dll_name in &dll_order {
-        dll_iat_offsets.push(rdata.len());
-        let funcs = &dll_funcs[dll_name];
-        for fname in funcs {
-            let entry_rva = rdata_rva + rdata.len() as u32;
-            import_iat_rva.insert((dll_name.to_ascii_lowercase(), fname.clone()), entry_rva);
-            rdata.extend_from_slice(&0u64.to_le_bytes());
-        }
-        rdata.extend_from_slice(&0u64.to_le_bytes());
-    }
-    let iat_size = rdata.len() as u32;
-
-    while !rdata.len().is_multiple_of(4) {
-        rdata.push(0);
-    }
-    let idt_offset = rdata.len();
-    let idt_rva = rdata_rva + idt_offset as u32;
-    let idt_size = ((dll_order.len() + 1) * 20) as u32;
-    rdata.resize(idt_offset + idt_size as usize, 0);
-
-    while !rdata.len().is_multiple_of(8) {
-        rdata.push(0);
-    }
-    let mut dll_ilt_offsets = Vec::new();
-    for dll_name in &dll_order {
-        dll_ilt_offsets.push(rdata.len());
-        let funcs = &dll_funcs[dll_name];
-        for _ in 0..=funcs.len() {
-            rdata.extend_from_slice(&0u64.to_le_bytes());
-        }
-    }
-
-    for (dll_idx, dll_name) in dll_order.iter().enumerate() {
-        let funcs = &dll_funcs[dll_name];
-        for (fn_idx, fn_name) in funcs.iter().enumerate() {
-            while !rdata.len().is_multiple_of(2) {
-                rdata.push(0);
-            }
-            let hn_rva = (rdata_rva + rdata.len() as u32) as u64;
-            rdata.extend_from_slice(&0u16.to_le_bytes());
-            rdata.extend_from_slice(fn_name.as_bytes());
-            rdata.push(0);
-            let iat_off = dll_iat_offsets[dll_idx] + fn_idx * 8;
-            let ilt_off = dll_ilt_offsets[dll_idx] + fn_idx * 8;
-            rdata[iat_off..iat_off + 8].copy_from_slice(&hn_rva.to_le_bytes());
-            rdata[ilt_off..ilt_off + 8].copy_from_slice(&hn_rva.to_le_bytes());
-        }
-    }
-
-    for (dll_idx, dll_name) in dll_order.iter().enumerate() {
-        let name_rva = rdata_rva + rdata.len() as u32;
-        rdata.extend_from_slice(dll_name.as_bytes());
-        rdata.push(0);
-        let entry_off = idt_offset + dll_idx * 20;
-        let ilt_rva = rdata_rva + dll_ilt_offsets[dll_idx] as u32;
-        let this_iat_rva = rdata_rva + dll_iat_offsets[dll_idx] as u32;
-        rdata[entry_off..entry_off + 4].copy_from_slice(&ilt_rva.to_le_bytes());
-        rdata[entry_off + 12..entry_off + 16].copy_from_slice(&name_rva.to_le_bytes());
-        rdata[entry_off + 16..entry_off + 20].copy_from_slice(&this_iat_rva.to_le_bytes());
-    }
-
-    // The section starts on a page, so an offset aligned to the strictest section is enough.
-    while !rdata.len().is_multiple_of(rdata_align) {
-        rdata.push(0);
-    }
-    let user_rdata_rva = rdata_rva + rdata.len() as u32;
-    rdata.extend_from_slice(&merged_rdata_user);
-    while !rdata.len().is_multiple_of(4) {
-        rdata.push(0);
-    }
-    let pdata_off = rdata.len();
-    let pdata_rva = rdata_rva + pdata_off as u32;
-    rdata.extend_from_slice(&merged_pdata);
-    // The TLS directory and its empty list of callbacks, unless an input brings its own
-    // (`_tls_used`, the C runtime's); filled in once `.data` has its place.
-    let own_tls_dir = has_tls && !global_syms.contains_key("_tls_used");
-    let mut tls_dir_off = 0usize;
-    if own_tls_dir {
-        while !rdata.len().is_multiple_of(8) {
-            rdata.push(0);
-        }
-        tls_dir_off = rdata.len();
-        rdata.resize(tls_dir_off + 40 + 8, 0);
-    }
-    if rdata.is_empty() {
-        rdata.push(0);
-    }
-    let rdata_vsize = rdata.len() as u32;
-
-    let data_rva = rdata_rva + align_up(rdata_vsize as usize, SECTION_ALIGN as usize) as u32;
-    if merged_data.is_empty() {
-        merged_data.resize(8, 0);
-    }
-    let data_vsize = merged_data.len() as u32;
-
-    let section_rva = |kind: SecKind, off: usize| -> u32 {
-        match kind {
-            SecKind::Text => text_rva + off as u32,
-            SecKind::Rdata => user_rdata_rva + off as u32,
-            SecKind::Data => data_rva + off as u32,
-            SecKind::Pdata => pdata_rva + off as u32,
-        }
-    };
-
-    // Patch relocations across all input COFF objects: RIP-relative REL32 in `.text`, and
-    // absolute ADDR64 in `.rdata`/`.data` (pointers stored in globals, such as a `str`'s data).
-    // Each absolute address is written for the preferred base and noted: Windows adds to it
-    // how far it moved the image (`.reloc`), as it does in a program built directly.
-    let mut absolute: Vec<u32> = Vec::new();
-    let user_rdata_off = (user_rdata_rva - rdata_rva) as usize;
-    for (obj_idx, obj) in parsed.iter().enumerate() {
-        let obj_name = &names[obj_idx];
-        for (sidx, sec) in obj.sections.iter().enumerate() {
-            let sec_num = (sidx + 1) as i16;
-            let Some(&(sec_kind, sec_base)) = sec_map.get(&(obj_idx, sec_num)) else {
+    // Where each other name the files refer to is.
+    let mut imports = Imports::default();
+    let mut found: HashMap<&str, Found> = HashMap::default();
+    let mut cells: Vec<(SecKind, usize)> = Vec::new();
+    let mut jumps: Vec<(usize, Found)> = Vec::new();
+    let mut missing: Vec<(&str, usize)> = Vec::new();
+    let mut dlls = Dlls::new(dlls);
+    for (f, (_, object)) in files.iter().enumerate() {
+        let mut seen = vec![false; object.symbols.len()];
+        for rel in object.sections.iter().zip(&places[f]).filter(|(_, place)| place.is_some()).flat_map(|(sec, _)| &sec.relocs) {
+            let at = rel.sym_idx as usize;
+            let Some(Some(sym)) = object.symbols.get(at) else { continue };
+            let name = sym.name.as_str();
+            if std::mem::replace(&mut seen[at], true) || sym.section_num != 0 || names.contains_key(name) || sym.weak.is_some() || found.contains_key(name) {
                 continue;
+            }
+            if name == "__ImageBase" {
+                found.insert(name, Found::Start);
+                continue;
+            }
+            if let Some((dll, function)) = name.split_once('!') {
+                if dll.is_empty() || function.is_empty() {
+                    return Err(format!("malformed import symbol '{name}' (an import is written dll!function)"));
+                }
+                let (dll, function) = imports.add(dll, function);
+                found.insert(name, Found::Slot(dll, function));
+                continue;
+            }
+            // `__imp_x` is the word `x`'s address is in.
+            let (function, itself) = name.strip_prefix("__imp_").map_or((name, true), |function| (function, false));
+            if !itself && let Some(&(kind, off, _)) = names.get(function) {
+                found.insert(name, Found::Cell(cells.len()));
+                cells.push((kind, off));
+                continue;
+            }
+            let word = match own.places.get(function) {
+                Some(&place) => Found::Own(place),
+                None => match dlls.with(function) {
+                    Some(dll) => {
+                        let (dll, function) = imports.add(dll, function);
+                        Found::Slot(dll, function)
+                    }
+                    None => {
+                        missing.push((name, f));
+                        continue;
+                    }
+                },
             };
+            found.insert(name, if itself { Found::Jump(jumps.len()) } else { word });
+            if itself {
+                // `jmp [word]`, the word's place filled in below.
+                pad(&mut merged.text, 2);
+                jumps.push((merged.text.len(), word));
+                merged.text.extend_from_slice(&[0xFF, 0x25, 0, 0, 0, 0]);
+            }
+        }
+    }
+    if !missing.is_empty() {
+        return Err(not_found(&missing, files));
+    }
+    if has_tls {
+        imports.for_thread_locals();
+    }
+
+    // The sections' places
+    if merged.text.is_empty() {
+        merged.text.push(0xC3);
+    }
+    let rdata_rva = image::after(TEXT_RVA, merged.text.len());
+    let mut rdata: Vec<u8> = Vec::new();
+    let tables = image::import_tables(&mut rdata, rdata_rva, &imports);
+    let mut exports: Vec<(String, u32)> = Vec::new();
+    let mut export_table = None;
+    if options.is_dll && !options.exports.is_empty() {
+        // Each is in the first file, which begins the code.
+        exports.extend(options.exports.iter().map(|(name, off)| (name.clone(), TEXT_RVA + *off as u32)));
+        exports.sort();
+        export_table = Some(image::export_table(&mut rdata, rdata_rva, &options.dll_name, &exports));
+    }
+    // The section starts on a page, so an offset aligned to the strictest section is enough.
+    pad(&mut rdata, merged.rdata_align);
+    let user_rdata = rdata.len();
+    rdata.append(&mut merged.rdata);
+    pad(&mut rdata, 4);
+    let pdata = rdata.len();
+    rdata.append(&mut merged.pdata);
+    let pdata_size = (rdata.len() - pdata) / 12 * 12;
+    let debug = options.debug_pdb_path.as_ref().zip(guid).map(|(path, guid)| image::debug_directory(&mut rdata, rdata_rva, path, &guid));
+    pad(&mut rdata, 8);
+    let cells_at = rdata.len();
+    rdata.resize(cells_at + 8 * cells.len(), 0);
+    // The TLS directory, unless an input brings its own (`_tls_used`, the C runtime's).
+    let own_tls = has_tls && !names.contains_key("_tls_used");
+    let tls_at = rdata.len();
+    if own_tls {
+        rdata.resize(tls_at + 40 + 8, 0);
+    }
+    // What gives the cookie by which a C function checks its stack a value of its own at each start.
+    let cookie = names.get(helpers::COOKIE_NAME).copied();
+    let load_config_at = rdata.len();
+    if cookie.is_some() {
+        rdata.resize(load_config_at + LOAD_CONFIG_BYTES as usize, 0);
+        write_u32(&mut rdata, load_config_at, LOAD_CONFIG_BYTES);
+    }
+    let data_rva = image::after(rdata_rva, rdata.len());
+    let zeros_at = merged.data.len().next_multiple_of(merged.zeros_align);
+    // The code reaches everything by an offset of 32 bits, one of them the sign.
+    let total = data_rva as usize + zeros_at + merged.zeros;
+    if total > i32::MAX as usize {
+        return Err(format!("the program would take {total} bytes of memory; it can take at most 2 GiB (variables of an object file count, though they start as zeros)"));
+    }
+    let data_size = (zeros_at + merged.zeros).max(8);
+    let place = |kind: SecKind, off: usize| -> u32 {
+        off as u32
+            + match kind {
+                SecKind::Text => TEXT_RVA,
+                SecKind::Rdata => rdata_rva + user_rdata as u32,
+                SecKind::Pdata => rdata_rva + pdata as u32,
+                SecKind::Data => data_rva,
+                SecKind::Zeros => data_rva + zeros_at as u32,
+            }
+    };
+    let own_table = match names.get(own.table.as_str()) {
+        Some(&(kind, off, _)) => place(kind, off),
+        None => 0,
+    };
+    let place_of = |found: Found| -> u32 {
+        match found {
+            Found::Slot(dll, function) => tables.slots[dll][function],
+            Found::Own(at) => own_table + at,
+            Found::Cell(n) => rdata_rva + (cells_at + 8 * n) as u32,
+            Found::Jump(n) => TEXT_RVA + jumps[n].0 as u32,
+            Found::Start => 0,
+        }
+    };
+
+    // Each absolute address is written for the base the image asks for and noted: Windows adds to it how
+    // far it moved the image.
+    let mut absolute: Vec<u32> = Vec::new();
+    for (n, &(kind, off)) in cells.iter().enumerate() {
+        write_u64(&mut rdata, cells_at + 8 * n, IMAGE_BASE + place(kind, off) as u64);
+        absolute.push(rdata_rva + (cells_at + 8 * n) as u32);
+    }
+    for &(at, word) in &jumps {
+        let from = TEXT_RVA + at as u32 + 6;
+        write_u32(&mut merged.text, at + 2, place_of(word).wrapping_sub(from));
+    }
+    if own_tls {
+        let index = names.get("_tls_index").map_or(0, |&(kind, off, _)| place(kind, off));
+        image::tls_directory(&mut rdata, rdata_rva, tls_at, (data_rva, data_rva + tls_end as u32), index, tls_align, &mut absolute);
+    }
+    if let Some((kind, off, _)) = cookie {
+        write_u64(&mut rdata, load_config_at + LOAD_CONFIG_COOKIE, IMAGE_BASE + place(kind, off) as u64);
+        absolute.push(rdata_rva + (load_config_at + LOAD_CONFIG_COOKIE) as u32);
+    }
+
+    for (f, (file, object)) in files.iter().enumerate() {
+        // Where the symbol numbered `at` is.
+        let target = |at: u32| -> Result<u32, String> {
+            let mut at = at;
+            loop {
+                let sym = object.symbols.get(at as usize).and_then(|s| s.as_ref()).ok_or_else(|| format!("{file}: there is no symbol #{at}"))?;
+                let first_copy = || names.get(sym.name.as_str()).map(|&(kind, off, _)| place(kind, off));
+                if sym.section_num > 0 {
+                    let sec = object.sections.get(sym.section_num as usize - 1).ok_or_else(|| format!("{file}: unknown section {}", sym.section_num))?;
+                    // Every file goes by the one copy kept of what several have.
+                    if sym.defined() && sec.flags & IMAGE_SCN_LNK_COMDAT != 0 && let Some(kept) = first_copy() {
+                        return Ok(kept);
+                    }
+                    let (kind, base) = places[f][sym.section_num as usize - 1].ok_or_else(|| format!("{file}: '{}' is in section {}, which is no part of a program", sym.name, sec.name))?;
+                    check_symbol_in_section(sym, sec, file)?;
+                    return Ok(place(kind, base + sym.value as usize));
+                }
+                if let Some(at) = first_copy().or_else(|| found.get(sym.name.as_str()).map(|&found| place_of(found))) {
+                    return Ok(at);
+                }
+                match sym.weak {
+                    // It falls back on a symbol that does not itself fall back on another.
+                    Some(other) if object.symbols.get(other as usize).is_some_and(|s| s.as_ref().is_some_and(|s| s.weak.is_none())) => at = other,
+                    _ => return Err(not_found(&[(&sym.name, f)], files)),
+                }
+            }
+        };
+        for (sec, at) in object.sections.iter().zip(&places[f]) {
+            let Some((kind, base)) = *at else { continue };
             for rel in &sec.relocs {
-                // Code refers to things by RIP-relative REL32; data by absolute ADDR64, or by
-                // image-relative ADDR32NB as unwind data does.
-                let width = match (sec_kind, rel.reloc_type) {
-                    (SecKind::Text, IMAGE_REL_AMD64_REL32) => Some(4),
-                    (SecKind::Text, IMAGE_REL_AMD64_SECREL) => Some(4),
-                    (SecKind::Rdata | SecKind::Data, IMAGE_REL_AMD64_ADDR64) => Some(8),
-                    (SecKind::Rdata | SecKind::Data | SecKind::Pdata, IMAGE_REL_AMD64_ADDR32NB) => Some(4),
-                    _ => None,
-                };
-                let Some(width) = width else {
-                    return Err(format!(
-                        "unsupported COFF relocation type {} in {}",
-                        rel.reloc_type, sec.name
-                    ));
+                let width = match rel.reloc_type {
+                    IMAGE_REL_AMD64_ABSOLUTE => continue,
+                    IMAGE_REL_AMD64_ADDR64 => 8,
+                    IMAGE_REL_AMD64_ADDR32NB | IMAGE_REL_AMD64_SECREL | IMAGE_REL_AMD64_REL32..=IMAGE_REL_AMD64_REL32_5 => 4,
+                    other => return Err(format!("{file}: unsupported COFF relocation type {other} in {}", sec.name)),
                 };
                 // The field a relocation patches lies inside the section it belongs to. One
                 // outside it would patch another object's bytes, or none at all.
-                if rel.offset as usize + width > sec.data.len() {
-                    return Err(format!(
-                        "{obj_name}: relocation at offset {} is outside section {} ({} bytes)",
-                        rel.offset,
-                        sec.name,
-                        sec.data.len()
-                    ));
+                let offset = rel.offset as usize;
+                if offset + width > sec.data.len() {
+                    return Err(format!("{file}: relocation at offset {offset} is outside section {} ({} bytes)", sec.name, sec.data.len()));
                 }
-                let sym = obj
-                    .symbols
-                    .get(rel.sym_idx as usize)
-                    .and_then(|s| s.as_ref())
-                    .ok_or_else(|| format!("invalid symbol index {}", rel.sym_idx))?;
-
-                let target_rva = if sym.section_num > 0 {
-                    // Local or defined symbol within this object
-                    let &(kind, base) = sec_map
-                        .get(&(obj_idx, sym.section_num))
-                        .ok_or_else(|| format!("unknown section {}", sym.section_num))?;
-                    check_symbol_in_section(sym, &obj.sections[(sym.section_num - 1) as usize], obj_name)?;
-                    section_rva(kind, base + sym.value as usize)
-                } else if let Some((dll, fname)) = sym.name.split_once('!') {
-                    // Every import of an undefined symbol was given a slot above.
-                    *import_iat_rva
-                        .get(&(dll.to_ascii_lowercase(), fname.to_string()))
-                        .ok_or_else(|| format!("{obj_name}: import symbol '{}' is not an undefined symbol", sym.name))?
-                } else if let Some(&(kind, off, _)) = global_syms.get(&sym.name) {
-                    section_rva(kind, off)
-                } else {
-                    return Err(format!("unresolved external symbol '{}'", sym.name));
+                let target = target(rel.sym_idx)?;
+                let here = place(kind, base + offset);
+                let bytes: &mut [u8] = match kind {
+                    SecKind::Text => &mut merged.text,
+                    SecKind::Rdata => &mut rdata[user_rdata..],
+                    SecKind::Pdata => &mut rdata[pdata..],
+                    SecKind::Data => &mut merged.data,
+                    SecKind::Zeros => return Err(format!("{file}: an address in section {}, which starts as zeros", sec.name)),
                 };
-
-                match sec_kind {
-                    // A thread-local's offset within the TLS template.
-                    SecKind::Text if rel.reloc_type == IMAGE_REL_AMD64_SECREL => {
-                        let tls_start = data_rva;
-                        let tls_end = data_rva + tls_end_off as u32;
-                        if !(tls_start..tls_end).contains(&target_rva) {
-                            return Err(format!(
-                                "{obj_name}: SECREL relocation to '{}', which is not thread-local",
-                                sym.name
-                            ));
-                        }
-                        let patch_off = sec_base + rel.offset as usize;
-                        let existing = u32::from_le_bytes(merged_text[patch_off..patch_off + 4].try_into().unwrap());
-                        let off = (target_rva - tls_start).wrapping_add(existing);
-                        merged_text[patch_off..patch_off + 4].copy_from_slice(&off.to_le_bytes());
-                    }
-                    SecKind::Text => {
-                        let patch_off = sec_base + rel.offset as usize;
-                        let next_ip_rva = text_rva + (patch_off as u32) + 4;
-                        let existing = i32::from_le_bytes(
-                            merged_text[patch_off..patch_off + 4].try_into().unwrap(),
-                        );
-                        let disp = ((target_rva as i64 - next_ip_rva as i64) as i32).wrapping_add(existing);
-                        merged_text[patch_off..patch_off + 4].copy_from_slice(&disp.to_le_bytes());
-                    }
-                    SecKind::Rdata | SecKind::Data | SecKind::Pdata => {
-                        let buf: &mut [u8] = match sec_kind {
-                            SecKind::Rdata => &mut rdata[user_rdata_off..],
-                            SecKind::Pdata => &mut rdata[pdata_off..],
-                            _ => &mut merged_data,
-                        };
-                        let patch_off = sec_base + rel.offset as usize;
-                        if rel.reloc_type == IMAGE_REL_AMD64_ADDR32NB {
-                            let field = buf
-                                .get_mut(patch_off..patch_off + 4)
-                                .ok_or_else(|| format!("ADDR32NB relocation out of range in {}", sec.name))?;
-                            let addend = u32::from_le_bytes(field[..].try_into().unwrap());
-                            field.copy_from_slice(&target_rva.wrapping_add(addend).to_le_bytes());
-                            continue;
-                        }
-                        let field = buf
-                            .get_mut(patch_off..patch_off + 8)
-                            .ok_or_else(|| format!("ADDR64 relocation out of range in {}", sec.name))?;
-                        let addend = u64::from_le_bytes(field[..].try_into().unwrap());
-                        let va = (IMAGE_BASE + target_rva as u64).wrapping_add(addend);
-                        field.copy_from_slice(&va.to_le_bytes());
-                        absolute.push(section_rva(sec_kind, patch_off));
-                    }
+                // What the field holds already is added to what it is given.
+                let field = &mut bytes[base + offset..base + offset + width];
+                if width == 8 {
+                    let held = u64::from_le_bytes(field[..].try_into().expect("8 bytes"));
+                    field.copy_from_slice(&(IMAGE_BASE + target as u64).wrapping_add(held).to_le_bytes());
+                    absolute.push(here);
+                    continue;
                 }
+                let value = match rel.reloc_type {
+                    IMAGE_REL_AMD64_ADDR32NB => target,
+                    IMAGE_REL_AMD64_SECREL => {
+                        // A thread-local's offset within the TLS template.
+                        if !(data_rva..data_rva + tls_end as u32).contains(&target) {
+                            return Err(format!("{file}: SECREL relocation in {}, to what is not thread-local", sec.name));
+                        }
+                        target - data_rva
+                    }
+                    further => target.wrapping_sub(here + 4 + (further - IMAGE_REL_AMD64_REL32) as u32),
+                };
+                let held = u32::from_le_bytes(field[..].try_into().expect("4 bytes"));
+                field.copy_from_slice(&value.wrapping_add(held).to_le_bytes());
             }
         }
     }
 
-    // The TLS directory's four addresses move with the image too.
-    if own_tls_dir {
-        let va = |rva: u32| IMAGE_BASE + rva as u64;
-        let index_rva = match global_syms.get("_tls_index") {
-            Some(&(kind, off, _)) => section_rva(kind, off),
-            None => 0,
-        };
-        let dir_rva = rdata_rva + tls_dir_off as u32;
-        write_u64(&mut rdata, tls_dir_off, va(data_rva)); // StartAddressOfRawData
-        write_u64(&mut rdata, tls_dir_off + 8, va(data_rva + tls_end_off as u32)); // EndAddressOfRawData
-        write_u64(&mut rdata, tls_dir_off + 16, va(index_rva)); // AddressOfIndex
-        write_u64(&mut rdata, tls_dir_off + 24, va(dir_rva + 40)); // AddressOfCallBacks (empty)
-        absolute.extend((0..4).map(|k| dir_rva + 8 * k));
-        write_u32(&mut rdata, tls_dir_off + 36, super::pe::tls_alignment_flag(tls_align));
-    }
-
     // Windows finds a function's unwind entry by binary search, so the table is sorted by start.
-    let pdata_size = merged_pdata.len() as u32 / 12 * 12;
     {
-        let table = &mut rdata[pdata_off..pdata_off + pdata_size as usize];
+        let table = &mut rdata[pdata..pdata + pdata_size];
         let mut entries: Vec<[u8; 12]> = table.chunks_exact(12).map(|c| c.try_into().unwrap()).collect();
         entries.sort_by_key(|e| u32::from_le_bytes(e[0..4].try_into().unwrap()));
         for (dst, e) in table.chunks_exact_mut(12).zip(&entries) {
@@ -980,95 +1260,80 @@ pub fn link_named_coff_objects_as(objects: &[(&str, &[u8])], options: &ObjectLin
         }
     }
 
-    // Emit PE32+ executable
-    let text_raw_size = align_up(merged_text.len(), FILE_ALIGN as usize) as u32;
-    let rdata_raw_size = align_up(rdata.len(), FILE_ALIGN as usize) as u32;
-    let data_raw_size = align_up(merged_data.len(), FILE_ALIGN as usize) as u32;
-
-    let text_raw_ptr = HEADERS_SIZE;
-    let rdata_raw_ptr = text_raw_ptr + text_raw_size;
-    let data_raw_ptr = rdata_raw_ptr + rdata_raw_size;
-    // `.reloc`: where each absolute address is, a page at a time.
-    absolute.sort_unstable();
-    let reloc = super::pe::build_base_reloc_section(&absolute, data_rva);
-    let reloc_rva = data_rva + align_up(data_vsize as usize, SECTION_ALIGN as usize) as u32;
-    let reloc_vsize = reloc.len() as u32;
-    let reloc_raw_size = align_up(reloc.len(), FILE_ALIGN as usize) as u32;
-    let reloc_raw_ptr = data_raw_ptr + data_raw_size;
-    let size_of_image = reloc_rva + align_up(reloc_vsize as usize, SECTION_ALIGN as usize) as u32;
-    let entry_rva = text_rva + entry_offset as u32;
-
-    let mut exe = vec![0u8; (reloc_raw_ptr + reloc_raw_size) as usize];
-    exe[0..2].copy_from_slice(b"MZ");
-    write_u32(&mut exe, 0x3C, 0x80);
-    exe[0x80..0x84].copy_from_slice(b"PE\0\0");
-
-    let coff_off = 0x84;
-    write_u16(&mut exe, coff_off, IMAGE_FILE_MACHINE_AMD64);
-    write_u16(&mut exe, coff_off + 2, 4);
-    write_u16(&mut exe, coff_off + 16, 240);
-    write_u16(&mut exe, coff_off + 18, 0x0022);
-
-    let opt = coff_off + 20;
-    write_u16(&mut exe, opt, 0x020B);
-    exe[opt + 2] = 1;
-    write_u32(&mut exe, opt + 4, text_raw_size);
-    write_u32(&mut exe, opt + 8, rdata_raw_size + data_raw_size + reloc_raw_size);
-    write_u32(&mut exe, opt + 16, entry_rva);
-    write_u32(&mut exe, opt + 20, text_rva);
-    write_u64(&mut exe, opt + 24, IMAGE_BASE);
-    write_u32(&mut exe, opt + 32, SECTION_ALIGN);
-    write_u32(&mut exe, opt + 36, FILE_ALIGN);
-    write_u16(&mut exe, opt + 40, 6);
-    write_u16(&mut exe, opt + 48, 6);
-    write_u32(&mut exe, opt + 56, size_of_image);
-    write_u32(&mut exe, opt + 60, HEADERS_SIZE);
-    write_u16(&mut exe, opt + 68, if options.windowed { 2 } else { 3 }); // Subsystem: GUI or console
-    // NX_COMPAT, TERMINAL_SERVER_AWARE, and DYNAMIC_BASE with HIGH_ENTROPY_VA: the image moves.
-    write_u16(&mut exe, opt + 70, 0x8160);
-    write_u64(&mut exe, opt + 72, options.stack_reserve);
-    write_u64(&mut exe, opt + 80, 0x1_0000);
-    write_u64(&mut exe, opt + 88, 0x10_0000);
-    write_u64(&mut exe, opt + 96, 0x1000);
-    write_u32(&mut exe, opt + 108, 16);
-
-    let dd = opt + 112;
-    if !dll_order.is_empty() {
-        write_u32(&mut exe, dd + 8, idt_rva);
-        write_u32(&mut exe, dd + 12, idt_size);
-        write_u32(&mut exe, dd + 12 * 8, iat_rva);
-        write_u32(&mut exe, dd + 12 * 8 + 4, iat_size);
+    let in_file = merged.data.iter().rposition(|&b| b != 0).map_or(0, |last| last + 1).max(1);
+    merged.data.resize(in_file, 0);
+    let entry_rva = TEXT_RVA + entry as u32;
+    let rdata_size = rdata.len() as u32;
+    let (exe_bytes, section_headers) = image::write(Image {
+        is_dll: options.is_dll,
+        subsystem: options.subsystem,
+        stack_reserve: options.stack_reserve,
+        entry_rva,
+        text: &merged.text,
+        rdata: &mut rdata,
+        rdata_rva,
+        data: &merged.data,
+        data_rva,
+        data_size: data_size as u32,
+        shown: options.shown.as_ref(),
+        absolute: &absolute,
+        imports: Some(&tables),
+        exports: export_table,
+        unwind: (pdata_size > 0).then_some((rdata_rva + pdata as u32, pdata_size as u32)),
+        debug: debug.as_ref(),
+        tls: match names.get("_tls_used") {
+            _ if own_tls => Some(rdata_rva + tls_at as u32),
+            Some(&(kind, off, _)) if has_tls => Some(place(kind, off)),
+            _ => None,
+        },
+        load_config: cookie.map(|_| (rdata_rva + load_config_at as u32, LOAD_CONFIG_BYTES)),
+    });
+    let mut functions = Vec::new();
+    for ((_, object), places) in files.iter().zip(&places).skip(1) {
+        for sym in object.symbols.iter().flatten().filter(|sym| sym.function && sym.section_num > 0) {
+            if let Some(&Some((SecKind::Text, base))) = places.get(sym.section_num as usize - 1) {
+                functions.push((sym.name.clone(), (base as u32).wrapping_add(sym.value)));
+            }
+        }
     }
-    // IMAGE_DIRECTORY_ENTRY_TLS: ours, or the one an input defines as `_tls_used`.
-    if own_tls_dir {
-        write_u32(&mut exe, dd + 9 * 8, rdata_rva + tls_dir_off as u32);
-        write_u32(&mut exe, dd + 9 * 8 + 4, 40);
-    } else if has_tls && let Some(&(kind, off, _)) = global_syms.get("_tls_used") {
-        write_u32(&mut exe, dd + 9 * 8, section_rva(kind, off));
-        write_u32(&mut exe, dd + 9 * 8 + 4, 40);
+    let report = LinkReport {
+        exe_bytes,
+        text_rva: TEXT_RVA,
+        text_size: merged.text.len() as u32,
+        rdata_rva,
+        rdata_size,
+        data_rva,
+        data_size: data_size as u32,
+        entry_rva,
+        imports: imports.0,
+        exports: exports.into_iter().map(|(name, _)| name).collect(),
+        pdb_bytes: None,
+    };
+    Ok(Joined { report, section_headers, functions })
+}
+
+/// An `IMAGE_LOAD_CONFIG_DIRECTORY64` as far as it is used here: its size, and where in it the address of
+/// the cookie is.
+const LOAD_CONFIG_BYTES: u32 = 0x70;
+const LOAD_CONFIG_COOKIE: usize = 0x58;
+
+/// What is said of names found nowhere, each with the file, by its number, that wants it.
+fn not_found(missing: &[(&str, usize)], files: &[(String, Arc<CoffObject>)]) -> String {
+    const MOST: usize = 5;
+    let mut said: Vec<String> = Vec::new();
+    for wants in missing[..missing.len().min(MOST)].chunk_by(|a, b| a.1 == b.1) {
+        let names: Vec<String> = wants.iter().map(|(name, _)| format!("`{name}`")).collect();
+        said.push(format!("{}, which {} wants", names.join(", "), files[wants[0].1].0));
     }
-    if pdata_size > 0 {
-        // IMAGE_DIRECTORY_ENTRY_EXCEPTION
-        write_u32(&mut exe, dd + 3 * 8, pdata_rva);
-        write_u32(&mut exe, dd + 3 * 8 + 4, pdata_size);
+    if missing.len() > MOST {
+        said.push(format!("and {} more", missing.len() - MOST));
     }
-    // IMAGE_DIRECTORY_ENTRY_BASERELOC
-    write_u32(&mut exe, dd + 5 * 8, reloc_rva);
-    write_u32(&mut exe, dd + 5 * 8 + 4, reloc_vsize);
-
-    let sec_off = opt + 240;
-    write_sec(&mut exe, sec_off, b".text\0\0\0", text_vsize, text_rva, text_raw_size, text_raw_ptr, 0x6000_0020);
-    write_sec(&mut exe, sec_off + 40, b".rdata\0\0", rdata_vsize, rdata_rva, rdata_raw_size, rdata_raw_ptr, 0x4000_0040);
-    write_sec(&mut exe, sec_off + 80, b".data\0\0\0", data_vsize, data_rva, data_raw_size, data_raw_ptr, 0xC000_0040);
-
-    exe[text_raw_ptr as usize..text_raw_ptr as usize + merged_text.len()].copy_from_slice(&merged_text);
-    exe[rdata_raw_ptr as usize..rdata_raw_ptr as usize + rdata.len()].copy_from_slice(&rdata);
-    // Read-only, and given back once Windows has applied it (DISCARDABLE).
-    write_sec(&mut exe, sec_off + 120, b".reloc\0\0", reloc_vsize, reloc_rva, reloc_raw_size, reloc_raw_ptr, 0x4200_0040);
-    exe[data_raw_ptr as usize..data_raw_ptr as usize + merged_data.len()].copy_from_slice(&merged_data);
-    exe[reloc_raw_ptr as usize..reloc_raw_ptr as usize + reloc.len()].copy_from_slice(&reloc);
-
-    Ok(exe)
+    let cpp = missing.iter().any(|(name, _)| name.starts_with('?') || name.starts_with("_Z") || name.starts_with("__CxxFrameHandler"));
+    let more = if cpp { ". C++ needs a library that is no part of Windows: build it as a DLL and call that" } else { "" };
+    format!(
+        "not found: {}; it is in no object file of the program, in no DLL an `extern` names, and not in ucrtbase.dll or kernel32.dll{more}",
+        said.join(", ")
+    )
 }
 
 /// A symbol's place is inside the section it is defined in, or just past its end.
@@ -1102,35 +1367,4 @@ fn read_strtab_name(strtab: &[u8], off: usize) -> Option<String> {
     let rest = strtab.get(off..).filter(|_| off >= 4)?;
     let end = rest.iter().position(|&c| c == 0)?;
     Some(String::from_utf8_lossy(&rest[..end]).to_string())
-}
-
-fn write_u16(buf: &mut [u8], off: usize, val: u16) {
-    buf[off..off + 2].copy_from_slice(&val.to_le_bytes());
-}
-
-fn write_u32(buf: &mut [u8], off: usize, val: u32) {
-    buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
-}
-
-fn write_u64(buf: &mut [u8], off: usize, val: u64) {
-    buf[off..off + 8].copy_from_slice(&val.to_le_bytes());
-}
-
-#[allow(clippy::too_many_arguments)]
-fn write_sec(
-    buf: &mut [u8],
-    off: usize,
-    name: &[u8; 8],
-    vsize: u32,
-    vaddr: u32,
-    raw_size: u32,
-    raw_ptr: u32,
-    chars: u32,
-) {
-    buf[off..off + 8].copy_from_slice(name);
-    write_u32(buf, off + 8, vsize);
-    write_u32(buf, off + 12, vaddr);
-    write_u32(buf, off + 16, raw_size);
-    write_u32(buf, off + 20, raw_ptr);
-    write_u32(buf, off + 36, chars);
 }

@@ -1,5 +1,5 @@
 //! Windows x86_64 COFF `.obj` emitter.
-//! Produces standard AMD64 COFF object files with `.text`, `.rdata`, `.data`, the unwind
+//! Produces standard AMD64 COFF object files with `.text`, `.rdata`, `.data`, `.bss`, the unwind
 //! data `.xdata` and `.pdata`, a symbol table and string table, `IMAGE_REL_AMD64_REL32` code
 //! relocations, `IMAGE_REL_AMD64_ADDR64` data relocations for pointers stored in globals, and
 //! `IMAGE_REL_AMD64_ADDR32NB` relocations for the unwind tables.
@@ -53,7 +53,16 @@ pub fn emit_coff_obj(obj: &CompiledObject) -> Vec<u8> {
     // Build .rdata from string literals
     let mut rdata = Vec::new();
     let mut str_offsets = Vec::with_capacity(obj.strings.len());
-    for s in &obj.strings {
+    let named = obj.named_strings();
+    for (sid, s) in obj.strings.iter().enumerate() {
+        // Only removed code used it.
+        if !named[sid] {
+            str_offsets.push(0);
+            continue;
+        }
+        if obj.embedded.contains(&sid) {
+            rdata.resize(rdata.len().next_multiple_of(16), 0);
+        }
         str_offsets.push(rdata.len() as u32);
         rdata.extend_from_slice(s);
         rdata.push(0);
@@ -85,9 +94,18 @@ pub fn emit_coff_obj(obj: &CompiledObject) -> Vec<u8> {
     }
     let has_tls = !tls.is_empty();
 
+    // Those that start as zeros go in `.bss`, of which the file holds only the size.
+    let bss_section = if has_tls { 7 } else { 6 };
+    let mut bss = 0usize;
     // Build .data from the remaining globals
     let mut data = Vec::new();
     for (gi, g) in obj.globals.iter().enumerate().filter(|(_, g)| !g.read_only && !g.thread_local) {
+        if g.starts_zero() && !obj.fn_words.iter().any(|w| w.0 == g.id) {
+            bss = bss.next_multiple_of(g.align);
+            global_sections[gi] = (bss_section, bss as u32);
+            bss += g.size.max(g.init_bytes.len());
+            continue;
+        }
         while data.len() % g.align != 0 {
             data.push(0);
         }
@@ -163,6 +181,9 @@ pub fn emit_coff_obj(obj: &CompiledObject) -> Vec<u8> {
     for (i, &off) in str_offsets.iter().enumerate() {
         let idx = symbols.len() as u32;
         str_sym_idx.push(idx);
+        if !named[i] {
+            continue;
+        }
         symbols.push(make_sym(
             &format!(".Lstr{i}"),
             off,
@@ -203,6 +224,7 @@ pub fn emit_coff_obj(obj: &CompiledObject) -> Vec<u8> {
     let mut text_relocs: Vec<[u8; 10]> = Vec::with_capacity(obj.relocs.len());
     for r in &obj.relocs {
         let (sym_idx, kind) = match r.kind {
+            RelocKind::CallExtern(eid) if let Some(&gid) = obj.own_calls.get(&eid) => (glob_sym_idx[gid], IMAGE_REL_AMD64_REL32),
             RelocKind::CallExtern(eid) => (ext_sym_idx[eid], IMAGE_REL_AMD64_REL32),
             RelocKind::StringAddr(sid) => (str_sym_idx[sid], IMAGE_REL_AMD64_REL32),
             RelocKind::GlobalAddr(gid) => (glob_sym_idx[gid], IMAGE_REL_AMD64_REL32),
@@ -261,7 +283,7 @@ pub fn emit_coff_obj(obj: &CompiledObject) -> Vec<u8> {
             2 => 1,
             3 => 2,
             _ => {
-                assert!(g.init_self.is_empty(), "a thread-local holds no address into itself");
+                assert!(g.init_self.is_empty(), "neither a thread-local nor what starts as zeros holds an address into itself");
                 continue;
             }
         };
@@ -316,7 +338,7 @@ pub fn emit_coff_obj(obj: &CompiledObject) -> Vec<u8> {
     let data_relocs = reloc_table(&data_relocs);
     let pdata_relocs = reloc_table(&pdata_relocs);
     let tls_relocs = reloc_table(&tls_relocs);
-    let sections: u16 = if has_tls { 6 } else { 5 };
+    let sections: u16 = 5 + has_tls as u16 + (bss > 0) as u16;
 
     // Layout: COFF Header (20) + 5 Section Headers (200) + .text + .text relocs
     //         + .rdata + .rdata relocs + .data + .data relocs + .xdata + .pdata + .pdata relocs
@@ -394,6 +416,9 @@ pub fn emit_coff_obj(obj: &CompiledObject) -> Vec<u8> {
             tls_relocs.count,
             0xC050_0040 | tls_relocs.flags, // CNT_INITIALIZED_DATA | ALIGN_16 | MEM_READ | MEM_WRITE
         );
+    }
+    if bss > 0 {
+        push_coff_sec(&mut out, b".bss\0\0\0\0", bss as u32, 0, 0, 0, 0xC050_0080); // CNT_UNINITIALIZED_DATA | ALIGN_16 | MEM_READ | MEM_WRITE
     }
 
     // Payloads

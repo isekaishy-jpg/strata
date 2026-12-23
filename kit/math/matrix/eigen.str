@@ -1,0 +1,770 @@
+//! The directions a matrix only stretches, and by how much (*eigenvectors, eigenvalues*): how a thing swings, which way a
+//! cloud of points lies, whether something grows or dies out.
+//!
+//!     var e = eigen.Symmetric.of(alloc, a)                // of its own mirror: values from the least up
+//!     defer e.free(alloc)
+//!     let first = e.vectors.col(e.values.len - 1)
+//!     var g = eigen.General.of(alloc, a)                  // of any: values are complex, in pairs
+//!
+//! For 2, 3 and 4 a side `kit.math.matrix.small` is quicker and allocates nothing; for a few out of many thousands
+//! `kit.math.matrix.sparse` has `few`. A matrix with a NaN or an infinity gives NaNs.
+
+use std.math
+use std.mem
+use std.vmath
+use kit.math.matrix
+use linear
+
+// ---------------------------------------------------------------------------
+// Its own mirror
+// ---------------------------------------------------------------------------
+
+/// The values from the least up, and beside each its direction as a column of `vectors`: one long, and square to the others to
+/// the last digits. `vectors` is empty where they were not asked for.
+up type Symmetric[T] = { values: []T, vectors: matrix.Matrix[T] }
+
+up fn Symmetric.free[T](s: *Symmetric[T], alloc: mem.Allocator) {
+    mem.free_array[T](alloc, s.values.ptr, s.values.len)
+    s.vectors.free(alloc)
+}
+
+// Turns `m`, its own mirror, into three diagonals, `d` and beside it `e`, by mirrors whose directions stay in `m`'s lower
+// part, under the diagonal but one; `by` their sizes (Householder's way).
+fn to_three[T](m: matrix.Matrix[T], d: ^T, e: ^T, by: ^T, room: ^T) {
+    let (n, at) = (m.rows, m.at)
+    loop k in 0..n - 1 {
+        let v = ^at[k * n + k + 1]
+        let len = n - k - 1
+        d[k] = at[k * n + k]
+        let rest = if len > 1 { matrix.columns(v[1..len], len - 1).norm() } else { 0.0 }
+        if rest == 0.0 {
+            by[k] = 0.0
+            e[k] = v[0]
+            continue
+        }
+        let size = -math.copysign(math.hypot(v[0], rest), v[0])
+        let t = (size - v[0]) / size
+        let less = v[0] - size
+        loop i in 1..len { v[i] /= less }
+        v[0] = 1.0
+        e[k] = size
+        by[k] = t
+        // w = t a v - (t^2 v'a v / 2) v; a -= v w' + w v'. Of `a` only the lower triangle is there.
+        loop i in 0..len { room[i] = 0.0 }
+        loop j in 0..len {
+            let col = ^at[(k + 1 + j) * n + k + 1 + j]
+            let below = len - j - 1
+            room[j] += col[0] * v[j] + vmath.dot(col[1..below + 1], v[j + 1..len])
+            matrix.add_row(^room[j + 1], v[j], ^col[1], below)
+        }
+        let half = 0.5 * t * t * vmath.dot(room[0..len], v[0..len])
+        loop i in 0..len { room[i] = t * room[i] - half * v[i] }
+        loop j in 0..len {
+            let col = ^at[(k + 1 + j) * n + k + 1 + j]
+            matrix.add_row(col, -room[j], ^v[j], len - j)
+            matrix.add_row(col, -v[j], ^room[j], len - j)
+        }
+    }
+    if n > 0 { d[n - 1] = at[n * n - 1] }
+}
+// The mirrors of `to_three` one after the other, as a matrix, where they lie.
+fn all_mirrors[T](m: matrix.Matrix[T], by: ^T) {
+    let (n, at) = (m.rows, m.at)
+    var k = n - 1
+    loop k >= 0 {
+        // Column k + 1 holds what direction k is moved to: from the last on, each acts on those after it.
+        if k == n - 1 { k -= 1 }
+        if k < 0 { break }
+        let v = ^at[k * n + k + 1]
+        let len = n - k - 1
+        loop j in k + 1..n {
+            let col = ^at[j * n + k + 1]
+            if j == k + 1 { loop i in 0..len { col[i] = if i == 0 { 1.0 } else { 0.0 } } }
+            if by[k] != 0.0 { matrix.add_row(col, -by[k] * vmath.dot(v[0..len], col[0..len]), v, len) }
+            col[-1] = 0.0
+        }
+        k -= 1
+    }
+    loop i in 0..n { at[i] = if i == 0 { 1.0 } else { 0.0 } }
+}
+
+// Turns two columns into each other.
+fn turn[T, W: i64](x: ^T, y: ^T, c: T, s: T, n: i64) {
+    let cs: [W]T = [c; W]
+    let ss: [W]T = [s; W]
+    var i = 0
+    loop i + W <= n {
+        let a = (^x[i] as *[W]T).*
+        let b = (^y[i] as *[W]T).*
+        let p = a * cs - b * ss
+        let q = a * ss + b * cs
+        (^x[i] as *[W]T).* = p
+        (^y[i] as *[W]T).* = q
+        i += W
+    }
+    loop i < n {
+        let (a, b) = (x[i], y[i])
+        x[i] = a * c - b * s
+        y[i] = a * s + b * c
+        i += 1
+    }
+}
+/// `x, y = c x - s y, s x + c y` for two rows of `n` numbers that lie side by side.
+up fn turn_pair[T](x: ^T, y: ^T, c: T, s: T, n: i64) { if sizeof(T) == 4 { turn[T, 8](x, y, c, s, n) } else { turn[T, 4](x, y, c, s, n) } }
+
+/// The values and directions of three diagonals, `d` and beside it `e` (one less, but room for as many): `d` becomes the values,
+/// in no order, and the columns of `z` are turned with them. For the directions themselves give the identity, for only the
+/// values one with no rows. False if it did not settle, which only a NaN brings about.
+up fn three[T](d: []T, e: []T, z: matrix.Matrix[T]) -> bool {
+    let n = d.len
+    if n == 0 { return true }
+    e[n - 1] = 0.0
+    // Less than this is lost beside the greatest anyhow, and steps among such remnants need not lead anywhere.
+    let nothing = math.epsilon[T]() * math.epsilon[T]() * math.max(matrix.columns(d, n).greatest(), matrix.columns(e, n).greatest())
+    loop l in 0..n {
+        loop tries in 0..61 {
+            // The first of what is beside that is nothing: what is before it stands alone.
+            var m = l
+            loop m < n - 1 {
+                if math.abs(e[m]) <= math.epsilon[T]() * math.sqrt(math.abs(d[m])) * math.sqrt(math.abs(d[m + 1])) || math.abs(e[m]) <= nothing { break }
+                m += 1
+            }
+            if m == l { break }
+            if tries == 60 { return false }
+            // Toward the value of the first two that is nearer (Wilkinson's), from the far end up.
+            let g0 = (d[l + 1] - d[l]) / (2.0 * e[l])
+            let r0 = math.hypot(g0, 1.0)
+            var g = d[m] - d[l] + e[l] / (g0 + math.copysign(r0, g0))
+            var (s, c, p) = (1.0 as T, 1.0 as T, 0.0 as T)
+            var i = m - 1
+            var early = false
+            loop i >= l {
+                let f = s * e[i]
+                let b = c * e[i]
+                let r = math.hypot(f, g)
+                e[i + 1] = r
+                if r == 0.0 {
+                    d[i + 1] -= p
+                    e[m] = 0.0
+                    early = true
+                    break
+                }
+                s = f / r
+                c = g / r
+                g = d[i + 1] - p
+                let q = (d[i] - g) * s + 2.0 * c * b
+                p = s * q
+                d[i + 1] = g + p
+                g = c * q - b
+                if z.rows > 0 { turn_pair(^z.at[i * z.across], ^z.at[(i + 1) * z.across], c, s, z.rows) }
+                i -= 1
+            }
+            if early { continue }
+            d[l] -= p
+            e[l] = g
+            e[m] = 0.0
+        }
+    }
+    return true
+}
+
+fn of_mirror[T](alloc: mem.Allocator, a: matrix.Matrix[T], ways: bool) -> Symmetric[T] {
+    assert(a.rows == a.cols)
+    let n = a.rows
+    let values = mem.alloc_array[T](alloc, n)
+    let m = a.copy(alloc)
+    let room = mem.alloc_array[T](alloc, 3 * n)
+    defer mem.free_array[T](alloc, room, 3 * n)
+    let (e, by) = (room, ^room[n])
+    // To a size where squares neither over- nor underflow, by a power of 2.
+    let most = m.greatest()
+    let scale = if most > 0.0 && math.is_finite(most) { math.ldexp(1.0 as T, -math.frexp(most).1) } else { 1.0 }
+    m.scale(scale)
+    to_three(m, values, e, by, ^room[2 * n])
+    if ways && n > 0 { all_mirrors(m, by) }
+    let settled = three(values[0..n], e[0..n], if ways { m } else { m.block(0, 0, 0, n) })
+    loop i in 0..n { values[i] = if settled { values[i] / scale } else { math.NAN } }
+    // In order, by picking the least each time: n^2 is little beside the rest.
+    loop i in 0..n {
+        var least = i
+        loop j in i + 1..n { if values[j] < values[least] { least = j } }
+        if least != i {
+            let x = values[i]
+            values[i] = values[least]
+            values[least] = x
+            if ways { loop k in 0..n {
+                let y = m.at[i * n + k]
+                m.at[i * n + k] = m.at[least * n + k]
+                m.at[least * n + k] = y
+            } }
+        }
+    }
+    if ways { return Symmetric[T] { values: values[0..n], vectors: m } }
+    var spent = m
+    spent.free(alloc)
+    return Symmetric[T] { values: values[0..n], vectors: matrix.Matrix.new[T](alloc, 0, 0) }
+}
+/// Of a matrix that is its own mirror; only its lower triangle is read. Each value is off by at most some last digits of the
+/// greatest.
+up fn Symmetric.of[T](alloc: mem.Allocator, a: matrix.Matrix[T]) -> Symmetric[T] { return of_mirror(alloc, a, true) }
+/// The values alone, in about a third of the time.
+up fn Symmetric.values_of[T](alloc: mem.Allocator, a: matrix.Matrix[T]) -> Symmetric[T] { return of_mirror(alloc, a, false) }
+/// Of two matrices, each its own mirror, `b` positive as well: `a x = value b x`, for springs `a` and masses `b`. The directions
+/// are of such length that `x' b x` is 1, and `x' b y` is 0 for two of them. Null if `b` is not positive.
+up fn Symmetric.of_pair[T](alloc: mem.Allocator, a: matrix.Matrix[T], b: matrix.Matrix[T]) -> ?Symmetric[T] {
+    assert(a.rows == b.rows)
+    let taken = linear.Cholesky.of(alloc, b)
+    if taken == null { return null }
+    var c = taken
+    defer c.free(alloc)
+    // l^-1 a l'^-1, whole: both triangles from the lower one first.
+    var m = a.copy(alloc)
+    defer m.free(alloc)
+    loop j in 0..m.cols { loop i in 0..j { m.at[j * m.across + i] = m.at[i * m.across + j] } }
+    linear.lower(c.m, m, false)
+    linear.lower(c.m, m.mirror(), false)
+    let out = Symmetric.of(alloc, m)
+    linear.upper(c.m.mirror(), out.vectors, false)
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Any square matrix
+// ---------------------------------------------------------------------------
+
+/// `a = z t z'` with `z` a turn and `t` 0 below its diagonal but for pairs of rows, each a pair of complex values: Schur's form,
+/// from which functions of a matrix are worked. The values are `re[i] + im[i] i`; of a pair the one with `im` above 0 is first.
+up type Schur[T] = { t: matrix.Matrix[T], z: matrix.Matrix[T], re: []T, im: []T }
+
+up fn Schur.free[T](s: *Schur[T], alloc: mem.Allocator) {
+    s.t.free(alloc)
+    s.z.free(alloc)
+    mem.free_array[T](alloc, s.re.ptr, s.re.len)
+    mem.free_array[T](alloc, s.im.ptr, s.im.len)
+}
+
+// Makes 0 what is more than one under the diagonal, by mirrors, which `z` takes up.
+fn to_steps[T](h: matrix.Matrix[T], z: matrix.Matrix[T], v: ^T, room: ^T) {
+    let (n, at) = (h.rows, h.at)
+    loop k in 0..math.max(n - 2, 0) {
+        let col = ^at[k * n + k + 1]
+        let len = n - k - 1
+        let rest = matrix.columns(col[1..len], len - 1).norm()
+        if rest == 0.0 { continue }
+        let size = -math.copysign(math.hypot(col[0], rest), col[0])
+        let by = (size - col[0]) / size
+        v[0] = 1.0
+        loop i in 1..len {
+            v[i] = col[i] / (col[0] - size)
+            col[i] = 0.0
+        }
+        col[0] = size
+        loop j in k + 1..n {
+            let to = ^at[j * n + k + 1]
+            matrix.add_row(to, -by * vmath.dot(v[0..len], to[0..len]), v, len)
+        }
+        // And from the right: a -= (a v) by v'.
+        loop m in [h, z][..] {
+            loop i in 0..n { room[i] = 0.0 }
+            loop j in 0..len { matrix.add_row(room, v[j], ^m.at[(k + 1 + j) * n], n) }
+            loop j in 0..len { matrix.add_row(^m.at[(k + 1 + j) * n], -by * v[j], room, n) }
+        }
+    }
+}
+
+// A mirror on three columns side by side, `n` apart: t = f x + g y + e z, taken off as t, q t and r t.
+// `wide` is `by` spread out, by the caller: made here, the loop would not become wide.
+fn mirror_three[T, W: i64](c: ^T, n: i64, by: *[5]T, wide: *[5][W]T, count: i64) {
+    var i = 0
+    loop i + W <= count {
+        let x = (^c[i] as *[W]T).*
+        let y = (^c[n + i] as *[W]T).*
+        let z = (^c[2 * n + i] as *[W]T).*
+        let t = wide[0] * x + wide[1] * y + wide[2] * z
+        let u = x - t
+        let v = y - t * wide[3]
+        let w = z - t * wide[4]
+        (^c[i] as *[W]T).* = u
+        (^c[n + i] as *[W]T).* = v
+        (^c[2 * n + i] as *[W]T).* = w
+        i += W
+    }
+    loop i < count {
+        let t = by[0] * c[i] + by[1] * c[n + i] + by[2] * c[2 * n + i]
+        c[i] -= t
+        c[n + i] -= t * by[3]
+        c[2 * n + i] -= t * by[4]
+        i += 1
+    }
+}
+
+// Francis' steps, two at a time, until every value or pair stands alone. By EISPACK's hqr2, as far as the form.
+fn settle[T](h: matrix.Matrix[T], z: matrix.Matrix[T], re: ^T, im: ^T) -> bool {
+    let (n, a, eps) = (h.rows, h.at, math.epsilon[T]())
+    let size = h.norm_one()
+    if !math.is_finite(size) { return false }
+    var end = n - 1
+    var moved: T = 0.0
+    var tries = 0
+    loop end >= 0 {
+        // The last row above which there is nothing beside the diagonal.
+        var l = end
+        loop l > 0 {
+            let near = math.abs(a[(l - 1) * n + l - 1]) + math.abs(a[l * n + l])
+            if math.abs(a[(l - 1) * n + l]) < eps * (if near == 0.0 { size } else { near }) {
+                a[(l - 1) * n + l] = 0.0
+                break
+            }
+            l -= 1
+        }
+        if l == end {
+            a[end * n + end] += moved
+            re[end] = a[end * n + end]
+            im[end] = 0.0
+            end -= 1
+            tries = 0
+            continue
+        }
+        let x0 = a[end * n + end]
+        if l == end - 1 {
+            // Two stand alone: apart if they are real.
+            let (y0, low) = (a[(end - 1) * n + end - 1], a[(end - 1) * n + end])
+            let p = (y0 - x0) * 0.5
+            let q = p * p + low * a[end * n + end - 1]
+            a[end * n + end] += moved
+            a[(end - 1) * n + end - 1] += moved
+            if q >= 0.0 {
+                let w = p + math.copysign(math.sqrt(q), p)
+                // The direction of the first is (w, low): turned to lie along the first row.
+                let r = math.hypot(w, low)
+                if r > 0.0 {
+                    let (c, s) = (w / r, low / r)
+                    loop j in end - 1..n {
+                        let (u, v) = (a[j * n + end - 1], a[j * n + end])
+                        a[j * n + end - 1] = c * u + s * v
+                        a[j * n + end] = c * v - s * u
+                    }
+                    turn_pair(^a[(end - 1) * n], ^a[end * n], c, -s, end + 1)
+                    turn_pair(^z.at[(end - 1) * n], ^z.at[end * n], c, -s, n)
+                }
+                a[(end - 1) * n + end] = 0.0
+                re[end - 1] = a[(end - 1) * n + end - 1]
+                re[end] = a[end * n + end]
+                im[end - 1] = 0.0
+                im[end] = 0.0
+            } else {
+                re[end - 1] = x0 + moved + p
+                re[end] = re[end - 1]
+                im[end - 1] = math.sqrt(-q)
+                im[end] = -im[end - 1]
+            }
+            end -= 2
+            tries = 0
+            continue
+        }
+        // What to step toward: both values of the last two rows, or something else where that led nowhere.
+        var (x, y) = (x0, a[(end - 1) * n + end - 1])
+        var w = a[(end - 1) * n + end] * a[end * n + end - 1]
+        if tries == 10 || tries == 20 {
+            moved += x
+            loop i in 0..end + 1 { a[i * n + i] -= x }
+            let s = math.abs(a[(end - 1) * n + end]) + math.abs(a[(end - 2) * n + end - 1])
+            x = 0.75 * s
+            y = x
+            w = -0.4375 * s * s
+        }
+        tries += 1
+        if tries > 100 { return false }
+        // Where to begin: two small ones after each other are as good as one that is nothing.
+        var m = end - 2
+        var (p, q, r) = (0.0 as T, 0.0 as T, 0.0 as T)
+        loop {
+            let d = a[m * n + m]
+            let (u, v) = (x - d, y - d)
+            p = (u * v - w) / a[m * n + m + 1] + a[(m + 1) * n + m]
+            q = a[(m + 1) * n + m + 1] - d - u - v
+            r = a[(m + 1) * n + m + 2]
+            let s = math.abs(p) + math.abs(q) + math.abs(r)
+            p /= s
+            q /= s
+            r /= s
+            if m == l { break }
+            let under = math.abs(a[(m - 1) * n + m]) * (math.abs(q) + math.abs(r))
+            if under < eps * math.abs(p) * (math.abs(a[(m - 1) * n + m - 1]) + math.abs(d) + math.abs(a[(m + 1) * n + m + 1])) { break }
+            m -= 1
+        }
+        loop k in m..end {
+            let last = k == end - 1
+            var scale: T = 1.0
+            if k != m {
+                p = a[(k - 1) * n + k]
+                q = a[(k - 1) * n + k + 1]
+                r = if last { 0.0 } else { a[(k - 1) * n + k + 2] }
+                a[(k - 1) * n + k + 1] = 0.0
+                if !last { a[(k - 1) * n + k + 2] = 0.0 }
+                scale = math.abs(p) + math.abs(q) + math.abs(r)
+                if scale == 0.0 { continue }
+                p /= scale
+                q /= scale
+                r /= scale
+            }
+            let s = math.copysign(math.sqrt(p * p + q * q + r * r), p)
+            if s == 0.0 { continue }
+            if k != m { a[(k - 1) * n + k] = -s * scale } else if l != m { a[(k - 1) * n + k] = -a[(k - 1) * n + k] }
+            p += s
+            let (f, g, e) = (p / s, q / s, r / s)
+            q /= p
+            r /= p
+            loop j in k..n {
+                let at = ^a[j * n + k]
+                let t = at[0] + q * at[1] + (if last { 0.0 } else { r * at[2] })
+                at[0] -= t * f
+                at[1] -= t * g
+                if !last { at[2] -= t * e }
+            }
+            let rows = math.min(end, k + 3) + 1
+            let all = [f, g, e, q, r]
+            let wide = [[f; 4], [g; 4], [e; 4], [q; 4], [r; 4]]
+            loop i in 0..2 {
+                let (at, count) = if i == 0 { (a, rows) } else { (z.at, n) }
+                let c = ^at[k * n]
+                if last {
+                    loop j in 0..count {
+                        let t = f * c[j] + g * c[n + j]
+                        c[j] -= t
+                        c[n + j] -= t * q
+                    }
+                } else { mirror_three(c, n, &all, &wide, count) }
+            }
+        }
+    }
+    return true
+}
+
+up fn Schur.of[T](alloc: mem.Allocator, a: matrix.Matrix[T]) -> Schur[T] {
+    assert(a.rows == a.cols)
+    let n = a.rows
+    let out = Schur[T] { t: a.copy(alloc), z: matrix.Matrix.new[T](alloc, n, n), re: mem.alloc_array[T](alloc, n)[0..n], im: mem.alloc_array[T](alloc, n)[0..n] }
+    out.z.identity()
+    let room = mem.alloc_array[T](alloc, 2 * n)
+    defer mem.free_array[T](alloc, room, 2 * n)
+    to_steps(out.t, out.z, room, ^room[n])
+    if !settle(out.t, out.z, out.re.ptr, out.im.ptr) {
+        loop i in 0..n {
+            out.re[i] = math.NAN
+            out.im[i] = math.NAN
+        }
+    }
+    return out
+}
+
+/// The values of any square matrix, `re[i] + im[i] i`, and their directions, each one long: of a real value column `i` of
+/// `vectors`; of a pair at `i` and `i + 1` columns `i` and `i + 1` hold the real and the imaginary part of the first's, and the
+/// second's is the same with the imaginary part turned round. In no order. Values that lie close together, and more so where
+/// directions do, are known to fewer digits than the matrix.
+up type General[T] = { re: []T, im: []T, vectors: matrix.Matrix[T] }
+
+up fn General.free[T](g: *General[T], alloc: mem.Allocator) {
+    mem.free_array[T](alloc, g.re.ptr, g.re.len)
+    mem.free_array[T](alloc, g.im.ptr, g.im.len)
+    g.vectors.free(alloc)
+}
+
+// (a + bi) / (c + di), without over- or underflow on the way (Smith's).
+fn over[T](a: T, b: T, c: T, d: T) -> [2]T {
+    if math.abs(c) >= math.abs(d) {
+        let r = d / c
+        let s = c + d * r
+        return [(a + b * r) / s, (b - a * r) / s]
+    }
+    let r = c / d
+    let s = c * r + d
+    return [(a * r + b) / s, (b * r - a) / s]
+}
+
+// Keeps a direction that grows from overflowing.
+fn tame[T](x: ^T, y: ^T, n: i64) {
+    let most = math.max(matrix.columns(x[0..n], n).greatest(), matrix.columns(y[0..n], n).greatest())
+    if most > 1e15 {
+        loop i in 0..n {
+            x[i] /= most
+            if x != y { y[i] /= most }
+        }
+    }
+}
+
+// The directions of `t` itself, from the last row up: column `j` of a real value, `j` and `j + 1` of a pair.
+fn directions[T](t: matrix.Matrix[T], re: []T, im: []T, out: matrix.Matrix[T]) {
+    let n = t.rows
+    let small = math.max(math.epsilon[T]() * t.norm_one(), math.min_positive[T]())
+    var j = n - 1
+    loop j >= 0 {
+        if im[j] == 0.0 {
+            let x = ^out.at[j * n]
+            x[j] = 1.0
+            loop i in 0..j { x[i] = -t.get(i, j) }
+            var i = j - 1
+            loop i >= 0 {
+                if i > 0 && t.get(i, i - 1) != 0.0 {
+                    // Two rows that go together.
+                    let (a, b, c, d) = (t.get(i - 1, i - 1) - re[j], t.get(i - 1, i), t.get(i, i - 1), t.get(i, i) - re[j])
+                    let det = a * d - b * c
+                    let under = if math.abs(det) < small * small { small * small } else { det }
+                    let (u, v) = (x[i - 1], x[i])
+                    x[i - 1] = (d * u - b * v) / under
+                    x[i] = (a * v - c * u) / under
+                    loop k in 0..i - 1 { x[k] -= t.get(k, i - 1) * x[i - 1] + t.get(k, i) * x[i] }
+                    i -= 2
+                } else {
+                    let d = t.get(i, i) - re[j]
+                    x[i] /= if math.abs(d) < small { small } else { d }
+                    loop k in 0..i { x[k] -= t.get(k, i) * x[i] }
+                    i -= 1
+                }
+                tame(x, x, j + 1)
+            }
+            j -= 1
+            continue
+        }
+        // A pair: at j - 1 and j, the first with `im` above 0.
+        let (p, q) = (^out.at[(j - 1) * n], ^out.at[j * n])
+        let (lr, li) = (re[j], im[j - 1])
+        let (b, c) = (t.get(j - 1, j), t.get(j, j - 1))
+        // (t - l) x = 0 for the last two rows, by the one whose number beside the diagonal is greater.
+        if math.abs(b) >= math.abs(c) {
+            p[j - 1] = 1.0
+            q[j - 1] = 0.0
+            p[j] = (lr - t.get(j - 1, j - 1)) / b
+            q[j] = li / b
+        } else {
+            p[j] = 1.0
+            q[j] = 0.0
+            p[j - 1] = (lr - t.get(j, j)) / c
+            q[j - 1] = li / c
+        }
+        loop i in 0..j - 1 {
+            p[i] = -(t.get(i, j - 1) * p[j - 1] + t.get(i, j) * p[j])
+            q[i] = -(t.get(i, j - 1) * q[j - 1] + t.get(i, j) * q[j])
+        }
+        var i = j - 2
+        loop i >= 0 {
+            if i > 0 && t.get(i, i - 1) != 0.0 {
+                let (e, f, g, h) = (t.get(i - 1, i - 1) - lr, t.get(i - 1, i), t.get(i, i - 1), t.get(i, i) - lr)
+                // [e - li i, f; g, h - li i]
+                let (dr, di) = (e * h - li * li - f * g, -li * (e + h))
+                let low = math.abs(dr) + math.abs(di) < small * small
+                let (ur, ui, vr, vi) = (p[i - 1], q[i - 1], p[i], q[i])
+                let one = over(h * ur + li * ui - f * vr, h * ui - li * ur - f * vi, if low { small * small } else { dr }, di)
+                let two = over(e * vr + li * vi - g * ur, e * vi - li * vr - g * ui, if low { small * small } else { dr }, di)
+                p[i - 1] = one[0]
+                q[i - 1] = one[1]
+                p[i] = two[0]
+                q[i] = two[1]
+                loop k in 0..i - 1 {
+                    p[k] -= t.get(k, i - 1) * p[i - 1] + t.get(k, i) * p[i]
+                    q[k] -= t.get(k, i - 1) * q[i - 1] + t.get(k, i) * q[i]
+                }
+                i -= 2
+            } else {
+                let d = over(p[i], q[i], t.get(i, i) - lr, -li)
+                p[i] = d[0]
+                q[i] = d[1]
+                loop k in 0..i {
+                    p[k] -= t.get(k, i) * p[i]
+                    q[k] -= t.get(k, i) * q[i]
+                }
+                i -= 1
+            }
+            tame(p, q, j + 1)
+        }
+        j -= 2
+    }
+}
+
+fn general[T](alloc: mem.Allocator, a: matrix.Matrix[T], ways: bool) -> General[T] {
+    assert(a.rows == a.cols)
+    let n = a.rows
+    // Rows and columns first scaled against each other by powers of 2 so that both are as long (Parlett and Reinsch's way): the
+    // values stay the same and come out nearer.
+    var m = a.copy(alloc)
+    defer m.free(alloc)
+    let by = mem.alloc_array[T](alloc, n)
+    defer mem.free_array[T](alloc, by, n)
+    loop i in 0..n { by[i] = 1.0 }
+    loop _ in 0..20 {
+        var done = true
+        loop i in 0..n {
+            var (row, col) = (0.0 as T, 0.0 as T)
+            loop j in 0..n { if j != i {
+                row += math.abs(m.at[j * n + i])
+                col += math.abs(m.at[i * n + j])
+            } }
+            if !(row > 0.0) || !(col > 0.0) || !math.is_finite(row + col) { continue }
+            var (f, c) = (1.0 as T, col)
+            loop c < row * 0.5 {
+                f *= 2.0
+                c *= 4.0
+            }
+            loop c >= row * 2.0 {
+                f *= 0.5
+                c *= 0.25
+            }
+            if f != 1.0 && c + row < 0.95 * f * (col + row) {
+                done = false
+                by[i] *= f
+                loop j in 0..n { m.at[j * n + i] /= f }
+                loop j in 0..n { m.at[i * n + j] *= f }
+            }
+        }
+        if done { break }
+    }
+    var s = Schur.of(alloc, m)
+    if !ways || n > 0 && !math.is_finite(s.re[0]) {
+        let out = General[T] { re: s.re, im: s.im, vectors: matrix.Matrix.new[T](alloc, if ways { n } else { 0 }, if ways { n } else { 0 }) }
+        out.vectors.fill(math.NAN)
+        s.t.free(alloc)
+        s.z.free(alloc)
+        return out
+    }
+    let own = matrix.Matrix.new[T](alloc, n, n)
+    directions(s.t, s.re, s.im, own)
+    let out = General[T] { re: s.re, im: s.im, vectors: s.t }
+    matrix.mul(out.vectors, s.z, own)
+    var spent = own
+    spent.free(alloc)
+    s.z.free(alloc)
+    loop i in 0..n { out.vectors.row(i).scale(by[i]) }
+    var j = 0
+    loop j < n {
+        let pair = out.im[j] != 0.0
+        let both = out.vectors.block(0, j, n, if pair { 2 } else { 1 })
+        both.scale(1.0 / both.greatest())
+        both.scale(1.0 / both.norm())
+        j += both.cols
+    }
+    return out
+}
+up fn General.of[T](alloc: mem.Allocator, a: matrix.Matrix[T]) -> General[T] { return general(alloc, a, true) }
+/// The values alone.
+up fn General.values_of[T](alloc: mem.Allocator, a: matrix.Matrix[T]) -> General[T] { return general(alloc, a, false) }
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+test use std.testing
+
+test fn chance[T](r: *rand.Rng, n: i64) -> matrix.Matrix[T] {
+    let m = matrix.Matrix.new[T](&testing.alloc, n, n)
+    loop j in 0..n { loop i in 0..n { m.set(i, j, (r.next_f64() * 2.0 - 1.0) as T) } }
+    return m
+}
+// How far z'z is from the identity.
+test fn slant[T](z: matrix.Matrix[T]) -> f64 {
+    var p = matrix.Matrix.new[T](&testing.alloc, z.cols, z.cols)
+    defer p.free(&testing.alloc)
+    matrix.mul(p, z.mirror(), z)
+    loop i in 0..z.cols { p.set(i, i, p.get(i, i) - 1.0) }
+    return p.greatest() as f64
+}
+
+test fn mirrors[T](near: f64) {
+    let alloc = &testing.alloc
+    var r = rand.Rng.new(640)
+    loop n in [1, 2, 3, 4, 10, 33, 80][..] { loop kind in 0..4 {
+        var a = chance[T](&r, n)
+        defer a.free(alloc)
+        loop j in 0..n { loop i in 0..j { a.set(i, j, a.get(j, i)) } }
+        // Also values that are the same many times over, and nothing at all.
+        if kind == 1 { a.identity() }
+        if kind == 2 { a.fill(1.0) }
+        if kind == 3 { a.scale(if sizeof(T) == 4 { 1e30 } else { 1e200 }) }
+        var e = Symmetric.of(alloc, a)
+        defer e.free(alloc)
+        var left = matrix.Matrix.new[T](alloc, n, n)
+        defer left.free(alloc)
+        matrix.mul(left, a, e.vectors)
+        loop j in 0..n { matrix.add(left.col(j), -e.values[j], e.vectors.col(j)) }
+        let size = math.max(math.abs(e.values[0]), math.abs(e.values[n - 1]))
+        assert((left.greatest() / size) as f64 < near * n as f64 && slant(e.vectors) < near * n as f64)
+        loop j in 1..n { assert(e.values[j - 1] <= e.values[j]) }
+        var v = Symmetric.values_of(alloc, a)
+        defer v.free(alloc)
+        loop j in 0..n { assert((math.abs(v.values[j] - e.values[j]) / size) as f64 < near * n as f64) }
+    } }
+}
+test "of its own mirror" {
+    mirrors[f64](1e-15)
+    mirrors[f32](6e-7)
+    let alloc = &testing.alloc
+    var r = rand.Rng.new(641)
+    var (a, p) = (chance[f64](&r, 9), chance[f64](&r, 9))
+    defer a.free(alloc)
+    defer p.free(alloc)
+    loop j in 0..9 { loop i in 0..j { a.set(i, j, a.get(j, i)) } }
+    var b = matrix.Matrix.new[f64](alloc, 9, 9)
+    defer b.free(alloc)
+    matrix.mul(b, p, p.mirror())
+    let made = Symmetric.of_pair(alloc, a, b)
+    assert(made != null)
+    var e = made
+    defer e.free(alloc)
+    var (left, right) = (matrix.Matrix.new[f64](alloc, 9, 9), matrix.Matrix.new[f64](alloc, 9, 9))
+    defer left.free(alloc)
+    defer right.free(alloc)
+    matrix.mul(left, a, e.vectors)
+    matrix.mul(right, b, e.vectors)
+    loop j in 0..9 { matrix.add(left.col(j), -e.values[j], right.col(j)) }
+    assert(left.greatest() < 1e-11)
+    matrix.mul(left, e.vectors.mirror(), right)
+    loop i in 0..9 { left.set(i, i, left.get(i, i) - 1.0) }
+    assert(left.greatest() < 1e-11)
+    assert(Symmetric.of_pair(alloc, b, a) == null)
+}
+
+test fn any_of[T](near: f64) {
+    let alloc = &testing.alloc
+    var r = rand.Rng.new(642)
+    loop n in [1, 2, 3, 4, 5, 10, 30, 70][..] { loop kind in 0..5 {
+        var a = chance[T](&r, n)
+        defer a.free(alloc)
+        if kind == 1 { loop j in 0..n { loop i in 0..n { a.set(i, j, if i == (j + 1) % n { 1.0 } else { 0.0 }) } } }
+        if kind == 2 { loop j in 0..n { loop i in j + 1..n { a.set(i, j, 0.0) } } }
+        if kind == 3 { loop j in 0..n { loop i in 0..n { a.set(i, j, math.round(a.get(i, j) * 2.0)) } } }
+        var s = Schur.of(alloc, a)
+        defer s.free(alloc)
+        var (left, right) = (matrix.Matrix.new[T](alloc, n, n), matrix.Matrix.new[T](alloc, n, n))
+        defer left.free(alloc)
+        defer right.free(alloc)
+        matrix.mul(left, a, s.z)
+        matrix.add_mul(left, -1.0, s.z, s.t)
+        assert(left.greatest() as f64 < near * n as f64 && slant(s.z) < near * n as f64)
+        loop j in 0..n { loop i in j + 1..n { assert(s.t.get(i, j) == 0.0 || i == j + 1 && s.im[j] > 0.0 && s.im[i] == -s.im[j]) } }
+        if kind == 2 || kind == 3 { continue }
+        var g = General.of(alloc, a)
+        defer g.free(alloc)
+        // a (p + qi) = (re + im i)(p + qi)
+        matrix.mul(left, a, g.vectors)
+        loop j in 0..n {
+            let from = if g.im[j] < 0.0 { j - 1 } else { j }
+            if g.im[j] == 0.0 { matrix.add(left.col(j), -g.re[j], g.vectors.col(j)) } else {
+                let part = if g.im[j] > 0.0 { g.im[j] } else { g.im[j] }
+                matrix.add(left.col(j), -g.re[j], g.vectors.col(j))
+                matrix.add(left.col(j), part, g.vectors.col(if g.im[j] > 0.0 { j + 1 } else { from }))
+            }
+        }
+        assert(left.greatest() as f64 < near * 10.0 * n as f64)
+    } }
+}
+test "of any" {
+    any_of[f64](2e-15)
+    any_of[f32](1e-6)
+    // Two apart, one scaled badly: found to its own digits.
+    let alloc = &testing.alloc
+    var bad = [1.0, 1e10, 1e-10, 2.0]
+    var g = General.values_of(alloc, matrix.columns(bad[..], 2))
+    defer g.free(alloc)
+    let (lo, hi) = (math.min(g.re[0], g.re[1]), math.max(g.re[0], g.re[1]))
+    assert(math.abs(lo - (1.5 - math.sqrt(1.25))) < 1e-15 && math.abs(hi - (1.5 + math.sqrt(1.25))) < 1e-15)
+}

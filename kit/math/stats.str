@@ -1,110 +1,158 @@
-//! Pure-Strata descriptive statistics over `[]f64` slices backed by hardware SSE2 `std.math.sqrt`.
-//! Uses Welford's numerically stable single-pass algorithm for variance and linear interpolation for percentiles.
+//! What a list of numbers says: where its middle is, how far it strays, how two lists go together.
+//!
+//!     let m = stats.mean(xs)                              // null for an empty list, as all here
+//!     let s = stats.sample_deviation(xs)                  // of a sample, for what it was drawn from
+//!     let q = stats.quantile(alloc, xs, 0.99)
+//!     let r = stats.correlation(xs, ys)
+//!
+//! Of `f32` or `f64`, and worked in `f64`, which is given back. A NaN in the list makes the answer NaN. The plain sum, the least and the greatest are
+//! `std.vmath`'s (`sum`, `min_element`, `max_element`). As values come one by one: `stats/running`, `stats/moving`. Whether a
+//! difference is real: `stats/compare`.
 
 use std.math
 use std.mem
-test use std.testing
+use std.sort
 
-up type StatsErr =
-    | Empty
-    | LengthMismatch
-    | InvalidPercentile
-
-/// Return the arithmetic sum of `xs` (`0.0` for an empty slice).
-up fn sum(xs: []f64) -> f64 {
-    var total: f64 = 0.0
-    loop x in xs { total += x }
-    return total
+// The sum, eight running ones side by side.
+fn sum[T](xs: []T) -> f64 {
+    var t: [8]f64 = [0.0; 8]
+    let n = xs.len
+    let at = xs.ptr
+    var i = 0
+    loop i + 8 <= n {
+        t += [at[i] as f64, at[i + 1] as f64, at[i + 2] as f64, at[i + 3] as f64, at[i + 4] as f64, at[i + 5] as f64, at[i + 6] as f64, at[i + 7] as f64]
+        i += 8
+    }
+    loop i < n {
+        t[i & 7] += at[i] as f64
+        i += 1
+    }
+    return math.sum(t)
+}
+// The sums of the distances to `m`, which are nearly 0, and of their squares, each distance taken `by` times.
+fn strays[T](xs: []T, m: f64, by: f64) -> (f64, f64) {
+    var (t, s) = ([0.0; 8], [0.0; 8])
+    let n = xs.len
+    let at = xs.ptr
+    var i = 0
+    loop i + 8 <= n {
+        let d = ([at[i] as f64, at[i + 1] as f64, at[i + 2] as f64, at[i + 3] as f64, at[i + 4] as f64, at[i + 5] as f64, at[i + 6] as f64, at[i + 7] as f64] - [m; 8]) * [by; 8]
+        t += d
+        s = math.fma(d, d, s)
+        i += 8
+    }
+    loop i < n {
+        let d = (at[i] as f64 - m) * by
+        t[i & 7] += d
+        s[i & 7] = math.fma(d, d, s[i & 7])
+        i += 1
+    }
+    return (math.sum(t), math.sum(s))
 }
 
-/// Return the minimum value in `xs`, or `StatsErr.Empty`.
-up fn min_f64(xs: []f64) -> f64 ! StatsErr {
-    if xs.len == 0 {
-        return err(StatsErr.Empty)
+/// The sum with nothing lost on the way: right to the last digit or so whatever cancels, unless the terms are 1e16 times the sum and more
+/// (Neumaier's). Three times the work of `std.vmath`'s, which is right to some 14 digits of the greatest it passes through.
+up fn total[T](xs: []T) -> f64 {
+    var (sum, lost) = (0.0, 0.0)
+    loop y in xs {
+        let x = y as f64
+        let next = sum + x
+        lost += if math.abs(sum) >= math.abs(x) { (sum - next) + x } else { (x - next) + sum }
+        sum = next
     }
-    var best = xs[0]
+    return if math.is_finite(lost) { sum + lost } else { sum }
+}
+
+up fn mean[T](xs: []T) -> ?f64 {
+    if xs.len == 0 { return null }
+    let n = xs.len as f64
+    let s = sum(xs)
+    if math.is_finite(s) { return s / n }
+    // The sum did not fit, though the mean may.
+    var m = 0.0
+    loop x in xs { m += x as f64 / n }
+    return m
+}
+
+// The mean, and the sum of the squared distances to it times `by * by`.
+type Spread = { mean: f64, squares: f64, by: f64 }
+fn spread_of[T](xs: []T) -> Spread {
+    let first = mean(xs)
+    let m = if first == null { 0.0 } else { first }
+    let n = xs.len as f64
+    var (off, squares) = strays(xs, m, 1.0)
+    var by = 1.0
+    if squares < 1e-280 || !math.is_finite(squares) {
+        // Squares of these do not fit: all brought to about 1 first.
+        var most = 0.0
+        loop x in xs { most = math.max(most, math.abs(x as f64 - m)) }
+        if most > 0.0 && math.is_finite(most) {
+            by = 1.0 / most
+            if !math.is_finite(by) { by = 1e300 }
+            let again = strays(xs, m, by)
+            off = again.0
+            squares = again.1
+        }
+    }
+    // The mean was rounded; what that did is taken off.
+    return Spread { mean: m + off / by / n, squares: math.max(squares - off * off / n, 0.0), by }
+}
+/// The mean squared distance from the mean, of these numbers and no others.
+up fn variance[T](xs: []T) -> ?f64 {
+    if xs.len == 0 { return null }
+    let s = spread_of(xs)
+    return s.squares / xs.len as f64 / s.by / s.by
+}
+/// The variance of what the list was drawn from, as well as it can be told: over one less than there are. Null for fewer than 2.
+up fn sample_variance[T](xs: []T) -> ?f64 {
+    if xs.len < 2 { return null }
+    let s = spread_of(xs)
+    return s.squares / (xs.len - 1) as f64 / s.by / s.by
+}
+/// The root of `variance`: how far a number typically strays from the mean.
+up fn deviation[T](xs: []T) -> ?f64 {
+    if xs.len == 0 { return null }
+    let s = spread_of(xs)
+    return math.sqrt(s.squares / xs.len as f64) / s.by
+}
+/// The root of `sample_variance`.
+up fn sample_deviation[T](xs: []T) -> ?f64 {
+    if xs.len < 2 { return null }
+    let s = spread_of(xs)
+    return math.sqrt(s.squares / (xs.len - 1) as f64) / s.by
+}
+// The mean of the `k`-th powers of the distances, in deviations.
+fn shape[T](xs: []T, k: i64) -> ?f64 {
+    if xs.len == 0 { return null }
+    let s = spread_of(xs)
+    let by = s.by / math.sqrt(s.squares / xs.len as f64)
+    if !math.is_finite(by) { return null }
+    var out = 0.0
     loop x in xs {
-        if x < best { best = x }
+        let d = (x as f64 - s.mean) * by
+        out += if k == 3 { d * d * d } else { d * d * d * d }
     }
-    return ok(best)
+    return out / xs.len as f64
+}
+/// How far it leans: above 0 with a longer tail upward, 0 where both sides are alike. Null if all are equal.
+up fn skew[T](xs: []T) -> ?f64 { return shape(xs, 3) }
+/// How heavy its tails are beside a normal distribution's, which has 0. Null if all are equal.
+up fn kurtosis[T](xs: []T) -> ?f64 {
+    let k = shape(xs, 4)
+    return if k == null { null } else { k - 3.0 }
 }
 
-/// Return the maximum value in `xs`, or `StatsErr.Empty`.
-up fn max_f64(xs: []f64) -> f64 ! StatsErr {
-    if xs.len == 0 {
-        return err(StatsErr.Empty)
-    }
-    var best = xs[0]
-    loop x in xs {
-        if x > best { best = x }
-    }
-    return ok(best)
-}
+// ---------------------------------------------------------------------------
+// By order
+// ---------------------------------------------------------------------------
 
-/// Return the arithmetic mean of `xs`, or `StatsErr.Empty`.
-up fn mean(xs: []f64) -> f64 ! StatsErr {
-    if xs.len == 0 {
-        return err(StatsErr.Empty)
-    }
-    return ok(sum(xs) / (xs.len as f64))
-}
-
-fn welford_m2(xs: []f64) -> f64 {
-    var m: f64 = 0.0
-    var m2: f64 = 0.0
-    loop i, x in xs {
-        let delta = x - m
-        m += delta / (i + 1) as f64
-        m2 += delta * (x - m)
-    }
-    return m2
-}
-
-/// Return the population variance (`M2 / N`) using Welford's algorithm.
-up fn variance(xs: []f64) -> f64 ! StatsErr {
-    if xs.len == 0 {
-        return err(StatsErr.Empty)
-    }
-    return ok(welford_m2(xs) / (xs.len as f64))
-}
-
-/// Return the Bessel-corrected sample variance (`M2 / (N - 1)`, or `0.0` when `N == 1`).
-up fn sample_variance(xs: []f64) -> f64 ! StatsErr {
-    if xs.len == 0 {
-        return err(StatsErr.Empty)
-    }
-    if xs.len == 1 {
-        return ok(0.0)
-    }
-    return ok(welford_m2(xs) / ((xs.len - 1) as f64))
-}
-
-/// Return the population standard deviation backed by hardware SSE2 `sqrtsd`.
-up fn stddev(xs: []f64) -> f64 ! StatsErr {
-    let v = try variance(xs)
-    return ok(math.sqrt(v))
-}
-
-/// Return the Bessel-corrected sample standard deviation backed by hardware SSE2 `sqrtsd`.
-up fn sample_stddev(xs: []f64) -> f64 ! StatsErr {
-    let v = try sample_variance(xs)
-    return ok(math.sqrt(v))
-}
-
-/// Rearrange `a` so that `a[k]` is the value that sorting would put there, every value before
-/// it no larger and every one after no smaller (Hoare's selection, linear time on average).
+// Moves things so that `a[k]` is what sorting would put there, with none greater before and none less after (Hoare's).
 fn select(a: []f64, k: i64) -> f64 {
-    var lo: i64 = 0
-    var hi = a.len - 1
+    var (lo, hi) = (0, a.len - 1)
     loop lo < hi {
-        let mid = lo + (hi - lo) / 2
-        // The median of three, against sorted runs.
-        let x = a[lo]
-        let y = a[mid]
-        let z = a[hi]
-        let pivot = if (x < y) == (y < z) { y } else if (y < x) == (x < z) { x } else { z }
-        var i = lo
-        var j = hi
+        let (x, y, z) = (a[lo], a[lo + (hi - lo) / 2], a[hi])
+        let pivot = math.max(math.min(x, y), math.min(math.max(x, y), z))
+        var (i, j) = (lo, hi)
         loop i <= j {
             loop a[i] < pivot { i += 1 }
             loop a[j] > pivot { j -= 1 }
@@ -116,180 +164,274 @@ fn select(a: []f64, k: i64) -> f64 {
                 j -= 1
             }
         }
-        if k <= j {
-            hi = j
-        } else if k >= i {
-            lo = i
-        } else {
-            break
-        }
+        if k <= j { hi = j } else if k >= i { lo = i } else { break }
     }
     return a[k]
 }
-
-/// Return the `p`-th percentile (`0.0 <= p <= 100.0`) using linear interpolation without mutating
-/// `xs`. Works on a copy: up to 32 values on the stack, more from `alloc`, given back before it
-/// returns.
-up fn percentile(xs: []f64, p: f64, alloc: mem.Allocator) -> f64 ! StatsErr {
-    if xs.len == 0 {
-        return err(StatsErr.Empty)
-    }
-    if p < 0.0 || p > 100.0 {
-        return err(StatsErr.InvalidPercentile)
-    }
-    if xs.len == 1 {
-        return ok(xs[0])
-    }
-    // BUG 201: fresh pages from the system and a whole sort for each call took 4.4 µs for
-    // nine values.
-    var small: [32]f64 = [0.0; 32]
-    let heap = xs.len > 32
-    let buf = if heap { mem.alloc_bytes(alloc, xs.len * sizeof(f64)) as ^f64 } else { ^small[0] }
-    defer if heap { alloc.free(buf as ^u8, (xs.len * sizeof(f64)) as u64, 8) }
-    let tmp = buf[0..xs.len]
-    loop i, x in xs { tmp[i] = x }
-
-    let rank = (p / 100.0) * ((xs.len - 1) as f64)
-    let lo = math.floor(rank) as i64
-    let low = select(tmp, lo)
-    let frac = rank - (lo as f64)
-    if frac == 0.0 || lo + 1 >= xs.len {
-        return ok(low)
-    }
-    // Everything after `lo` is no smaller: the next value up is the least of them.
-    var high = tmp[lo + 1]
-    loop x in tmp[lo + 1..tmp.len] {
-        if x < high { high = x }
-    }
-    return ok(low + (high - low) * frac)
+// The quantile, moving things about in `a`, in which there is no NaN.
+fn quantile_in(a: []f64, q: f64) -> f64 {
+    let rank = q * (a.len - 1) as f64
+    let k = math.floor(rank) as i64
+    let low = select(a, k)
+    let part = rank - k as f64
+    if part == 0.0 || k + 1 >= a.len { return low }
+    // None after it is less: the next is the least of them.
+    var high = a[k + 1]
+    loop x in a[k + 1..a.len] { high = math.min(high, x) }
+    return math.lerp(low, high, part)
 }
-
-/// Return the median (50th percentile) of `xs` without mutating `xs`, as `percentile` does.
-up fn median(xs: []f64, alloc: mem.Allocator) -> f64 ! StatsErr {
-    return percentile(xs, 50.0, alloc)
-}
-
-/// Compute the Pearson correlation coefficient `r in [-1.0, 1.0]` between `xs` and `ys`.
-up fn pearson_corr(xs: []f64, ys: []f64) -> f64 ! StatsErr {
-    if xs.len == 0 || ys.len == 0 {
-        return err(StatsErr.Empty)
-    }
-    if xs.len != ys.len {
-        return err(StatsErr.LengthMismatch)
-    }
-    let mx = try mean(xs)
-    let my = try mean(ys)
-    var num: f64 = 0.0
-    var dx2: f64 = 0.0
-    var dy2: f64 = 0.0
+// `xs` in `to`, and whether there is a NaN among them.
+fn copied[T](to: ^f64, xs: []T) -> bool {
+    var bad = false
     loop i, x in xs {
-        let dx = x - mx
-        let dy = ys[i] - my
-        num += dx * dy
-        dx2 += dx * dx
-        dy2 += dy * dy
+        to[i] = x as f64
+        if x != x { bad = true }
     }
-    let denom = math.sqrt(dx2 * dy2)
-    if denom == 0.0 {
-        return ok(0.0)
-    }
-    return ok(num / denom)
+    return bad
 }
 
-// =================================================================================
+/// The value that a share `q`, from 0 to 1, of the numbers lies below, on the line between the two nearest (the rule of NumPy, R and Excel). Works on a
+/// copy, in time that grows with the count and not as sorting. Null for an empty list or a `q` beyond 0 and 1.
+up fn quantile[T](alloc: mem.Allocator, xs: []T, q: f64) -> ?f64 {
+    if xs.len == 0 || !(q >= 0.0 && q <= 1.0) { return null }
+    var few: [64]f64 = [0.0; 64]
+    let more = xs.len > 64
+    let at = if more { mem.alloc_array[f64](alloc, xs.len) } else { ^few[0] }
+    defer { if more { mem.free_array[f64](alloc, at, xs.len) } }
+    if copied(at, xs) { return math.NAN }
+    return quantile_in(at[0..xs.len], q)
+}
+/// The number in the middle: half are no greater, half no less.
+up fn median[T](alloc: mem.Allocator, xs: []T) -> ?f64 { return quantile(alloc, xs, 0.5) }
+/// `quantile` of a list that is in order already, at once: for several, sort once.
+up fn quantile_sorted[T](xs: []T, q: f64) -> ?f64 {
+    if xs.len == 0 || !(q >= 0.0 && q <= 1.0) { return null }
+    let rank = q * (xs.len - 1) as f64
+    let k = math.min(math.floor(rank) as i64, xs.len - 1)
+    let low = xs[k] as f64
+    return if k + 1 < xs.len { math.lerp(low, xs[k + 1] as f64, rank - k as f64) } else { low }
+}
+/// The median distance from the median, times 1.4826, which makes it the deviation of a normal distribution: the spread that a few wild numbers do not
+/// change.
+up fn median_deviation[T](alloc: mem.Allocator, xs: []T) -> ?f64 {
+    if xs.len == 0 { return null }
+    let at = mem.alloc_array[f64](alloc, xs.len)
+    defer mem.free_array[f64](alloc, at, xs.len)
+    if copied(at, xs) { return math.NAN }
+    let m = quantile_in(at[0..xs.len], 0.5)
+    loop i in 0..xs.len { at[i] = math.abs(at[i] - m) }
+    return 1.482602218505602 * quantile_in(at[0..xs.len], 0.5)
+}
+/// The mean without the `share` of the list at each end, 0 to 0.5: some wild numbers do not pull it. A part of a number counts in part not at all: the
+/// count left out is rounded down.
+up fn trimmed_mean[T](alloc: mem.Allocator, xs: []T, share: f64) -> ?f64 {
+    if xs.len == 0 || !(share >= 0.0 && share <= 0.5) { return null }
+    let n = xs.len
+    let at = mem.alloc_array[f64](alloc, n)
+    defer mem.free_array[f64](alloc, at, n)
+    if copied(at, xs) { return math.NAN }
+    let cut = math.min(math.floor(share * n as f64) as i64, (n - 1) / 2)
+    if cut > 0 {
+        _ = select(at[0..n], cut)
+        let rest = ^at[cut]
+        _ = select(rest[0..n - cut], n - 2 * cut - 1)
+    }
+    return mean(at[cut..n - cut])
+}
+
+/// The place of each number in order, from 1; equal ones share the mean of theirs. `out` is as long as `xs`. A NaN comes last. Gives the sum of `t^3 - t` over
+/// all groups of `t` equal ones, which the tests by rank correct for.
+up fn ranks[T](alloc: mem.Allocator, xs: []T, out: []f64) -> f64 {
+    let n = xs.len
+    assert(out.len == n)
+    let at = mem.alloc_array[(f64, i64)](alloc, n)
+    defer mem.free_array[(f64, i64)](alloc, at, n)
+    loop i, x in xs { at[i] = (if x == x { x as f64 } else { math.INF }, i) }
+    sort.quicksort(at[0..n], fn(a: (f64, i64), b: (f64, i64)) -> i64 { return if a.0 < b.0 { -1 } else if a.0 > b.0 { 1 } else { 0 } })
+    var (i, ties) = (0, 0.0)
+    loop i < n {
+        var j = i + 1
+        loop j < n && at[j].0 == at[i].0 { j += 1 }
+        loop k in i..j { out[at[k].1] = 0.5 * (i + j + 1) as f64 }
+        let t = (j - i) as f64
+        ties += t * t * t - t
+        i = j
+    }
+    return ties
+}
+
+// ---------------------------------------------------------------------------
+// Weighed
+// ---------------------------------------------------------------------------
+
+/// The mean where each counts by its weight, none below 0. Null if they add up to 0.
+up fn mean_by[T](xs: []T, weights: []f64) -> ?f64 {
+    assert(weights.len == xs.len)
+    var (m, all) = (0.0, 0.0)
+    loop i, x in xs {
+        if weights[i] == 0.0 { continue }
+        all += weights[i]
+        m += (x as f64 - m) * (weights[i] / all)
+    }
+    return if all > 0.0 { m } else { null }
+}
+/// The variance of these numbers, each counting by its weight.
+up fn variance_by[T](xs: []T, weights: []f64) -> ?f64 {
+    let m = mean_by(xs, weights)
+    if m == null { return null }
+    var (sum, all) = (0.0, 0.0)
+    loop i, x in xs {
+        let d = x as f64 - m
+        sum += weights[i] * d * d
+        all += weights[i]
+    }
+    return sum / all
+}
+/// The least number with a share `q` of all weight at or below it. Null if they add up to 0.
+up fn quantile_by[T](alloc: mem.Allocator, xs: []T, weights: []f64, q: f64) -> ?f64 {
+    assert(weights.len == xs.len)
+    let n = xs.len
+    if !(q >= 0.0 && q <= 1.0) { return null }
+    let at = mem.alloc_array[(f64, f64)](alloc, n)
+    defer mem.free_array[(f64, f64)](alloc, at, n)
+    var all = 0.0
+    loop i, x in xs {
+        at[i] = (x as f64, weights[i])
+        all += weights[i]
+    }
+    if !(all > 0.0) { return null }
+    sort.quicksort(at[0..n], fn(a: (f64, f64), b: (f64, f64)) -> i64 { return if a.0 < b.0 { -1 } else if a.0 > b.0 { 1 } else { 0 } })
+    var (sum, last) = (0.0, 0.0)
+    loop i in 0..n {
+        if at[i].1 == 0.0 { continue }
+        sum += at[i].1
+        last = at[i].0
+        if sum >= q * all { return last }
+    }
+    return last
+}
+
+/// The mean of ratios and growths: 1.1 and 0.9 come to 0.995. Null for an empty list or one with a number below 0.
+up fn geometric_mean[T](xs: []T) -> ?f64 {
+    var sum = 0.0
+    loop x in xs {
+        if x < (0 as T) { return null }
+        sum += math.ln(x as f64)
+    }
+    return if xs.len == 0 { null } else { math.exp(sum / xs.len as f64) }
+}
+/// The mean of speeds over equal ways: 30 and 60 come to 40. Null for an empty list or one with a number not above 0.
+up fn harmonic_mean[T](xs: []T) -> ?f64 {
+    var sum = 0.0
+    loop x in xs {
+        if !(x > (0 as T)) { return null }
+        sum += 1.0 / x as f64
+    }
+    return if xs.len == 0 { null } else { xs.len as f64 / sum }
+}
+
+// ---------------------------------------------------------------------------
+// Two lists
+// ---------------------------------------------------------------------------
+
+// The sum of the products of both's distances, times both's `by`.
+fn together[T](xs: []T, ys: []T, a: Spread, b: Spread) -> f64 {
+    var (sum, dx, dy) = (0.0, 0.0, 0.0)
+    loop i, x in xs {
+        let (u, v) = ((x as f64 - a.mean) * a.by, (ys[i] as f64 - b.mean) * b.by)
+        sum = math.fma(u, v, sum)
+        dx += u
+        dy += v
+    }
+    return sum - dx * dy / xs.len as f64
+}
+/// How the two go together, in both's units: the mean product of their distances from their means, of a sample (over one less than there are). Null for
+/// fewer than 2. The lists are equally long.
+up fn covariance[T](xs: []T, ys: []T) -> ?f64 {
+    assert(xs.len == ys.len)
+    if xs.len < 2 { return null }
+    let (a, b) = (spread_of(xs), spread_of(ys))
+    return together(xs, ys, a, b) / (xs.len - 1) as f64 / a.by / b.by
+}
+/// How near the pairs lie to a straight line, from -1, falling, through 0 to 1 (Pearson's), however large or small the numbers are. Null if one list
+/// has no spread, as then there is no such thing. By rank, for what only rises: `stats/rank`.
+up fn correlation[T](xs: []T, ys: []T) -> ?f64 {
+    assert(xs.len == ys.len)
+    if xs.len < 2 { return null }
+    let (a, b) = (spread_of(xs), spread_of(ys))
+    let size = math.sqrt(a.squares) * math.sqrt(b.squares)
+    if size == 0.0 { return null }
+    return math.clamp(together(xs, ys, a, b) / size, -1.0, 1.0)
+}
+/// How like itself the list is `later` places on, from -1 to 1; 1 for 0. A wave shows by its length. Null if it has no spread.
+up fn autocorrelation[T](xs: []T, later: i64) -> ?f64 {
+    let a = spread_of(xs)
+    if a.squares == 0.0 || later < 0 { return null }
+    var sum = 0.0
+    loop i in 0..math.max(xs.len - later, 0) { sum = math.fma((xs[i] as f64 - a.mean) * a.by, (xs[i + later] as f64 - a.mean) * a.by, sum) }
+    return sum / a.squares
+}
+
+// ---------------------------------------------------------------------------
 // Tests
-// =================================================================================
+// ---------------------------------------------------------------------------
 
-test fn close(a: f64, b: f64) -> bool {
-    let d = a - b
-    return (if d < 0.0 { -d } else { d }) < 0.000000001
+test use std.testing
+test use std.rand
+
+test fn is(got: ?f64, want: f64) -> bool { return got != null && math.abs(got - want) <= 1e-14 * math.abs(want) }
+
+test "a list" {
+    let xs = [9.0, 2.0, 5.0, 4.0, 7.0, 4.0, 5.0, 4.0]
+    let a = &testing.alloc
+    assert(is(mean(xs[..]), 5.0) && is(variance(xs[..]), 4.0) && is(deviation(xs[..]), 2.0) && is(sample_variance(xs[..]), 32.0 / 7.0))
+    assert(is(median(a, xs[..]), 4.5) && is(quantile(a, xs[..], 0.0), 2.0) && is(quantile(a, xs[..], 1.0), 9.0) && is(quantile(a, xs[..], 0.9), 7.6))
+    assert(is(median_deviation(a, xs[..]), 0.5 * 1.482602218505602) && is(trimmed_mean(a, xs[..], 0.125), 29.0 / 6.0) && is(trimmed_mean(a, xs[..], 0.5), 4.5))
+    assert(is(skew(xs[..]), 5.25 / 8.0) && is(kurtosis(xs[..]), 44.5 / 16.0 - 3.0))
+    var none = xs[0..0]
+    assert(mean(none) == null && median(a, none) == null && variance(none) == null && sample_variance(xs[0..1]) == null && quantile(a, xs[..], 1.5) == null)
+    let single = [1.5 as f32, 2.5 as f32]
+    assert(is(mean(single[..]), 2.0) && is(median(a, single[..]), 2.0))
+    let bad = [1.0, math.NAN, 2.0]
+    let (m, n) = (median(a, bad[..]), mean(bad[..]))
+    assert(m != null && m != m && n != null && n != n)
+    assert(is(geometric_mean([1.0, 4.0, 16.0][..]), 4.0) && is(harmonic_mean([30.0, 60.0][..]), 40.0) && geometric_mean([-1.0][..]) == null)
 }
-
-test "stats" {
-    // Classic dataset (shuffled): mean=5, pop var=4, pop stddev=2, median=4.5
-    var xs: [8]f64 = [9.0, 2.0, 5.0, 4.0, 7.0, 4.0, 5.0, 4.0]
-    let s = xs[0..8]
-
-    assert(close(sum(s), 40.0))
-    assert(close(min_f64(s) catch { assert(false)
-    return }, 2.0))
-    assert(close(max_f64(s) catch { assert(false)
-    return }, 9.0))
-    assert(close(mean(s) catch { assert(false)
-    return }, 5.0))
-    assert(close(variance(s) catch { assert(false)
-    return }, 4.0))
-    assert(close(stddev(s) catch { assert(false)
-    return }, 2.0))
-    assert(close(sample_variance(s) catch { assert(false)
-    return }, 32.0 / 7.0))
-    assert(close(median(s, &testing.alloc) catch { assert(false)
-    return }, 4.5))
-    assert(close(percentile(s, 0.0, &testing.alloc) catch { assert(false)
-    return }, 2.0))
-    assert(close(percentile(s, 100.0, &testing.alloc) catch { assert(false)
-    return }, 9.0))
-    // Original slice was not mutated by median/percentile
-    assert(xs[0] == 9.0)
-
-    // Pearson correlation (+1.0 and -1.0)
-    var a: [5]f64 = [1.0, 2.0, 3.0, 4.0, 5.0]
-    var b: [5]f64 = [5.0, 7.0, 9.0, 11.0, 13.0]
-    var c: [5]f64 = [-1.0, -2.0, -3.0, -4.0, -5.0]
-    assert(close(pearson_corr(a[0..5], b[0..5]) catch { assert(false)
-    return }, 1.0))
-    assert(close(pearson_corr(a[0..5], c[0..5]) catch { assert(false)
-    return }, -1.0))
-
-    // Error paths
-    var errs: i64 = 0
-    let _ = mean(s[0..0]) catch |e| {
-        if e == StatsErr.Empty { errs += 1 }
-        0.0
+test "nothing lost, nothing too large" {
+    assert(total([1e16, 1.0, -1e16, 1.0][..]) == 2.0 && total([1.0, 1e100, 1.0, -1e100][..]) == 2.0 && total([1.0, math.INF][..]) == math.INF)
+    // A spread of 1 about a billion.
+    var xs: [1000]f64 = [0.0; 1000]
+    loop i in 0..1000 { xs[i] = 1e9 + (i & 1) as f64 }
+    assert(is(variance(xs[..]), 0.25) && is(mean(xs[..]), 1e9 + 0.5))
+    assert(is(mean([1.5e308, 1.5e308][..]), 1.5e308) && is(deviation([-1e200, 1e200][..]), 1e200) && is(deviation([-1e-200, 1e-200][..]), 1e-200))
+    // On a line, at any size (BUGS 420).
+    loop by in [1.0, 1e-90, 1e90, 1e-300, 1e300][..] {
+        let (a, b) = ([1.0 * by, 2.0 * by, 3.0 * by, 4.0 * by], [5.0 * by, 7.0 * by, 9.0 * by, 11.0 * by])
+        assert(is(correlation(a[..], b[..]), 1.0) && is(correlation(b[..], [-a[0], -a[1], -a[2], -a[3]][..]), -1.0))
     }
-    let _ = pearson_corr(a[0..5], s) catch |e| {
-        if e == StatsErr.LengthMismatch { errs += 1 }
-        0.0
-    }
-    let _ = percentile(s, 105.0, &testing.alloc) catch |e| {
-        if e == StatsErr.InvalidPercentile { errs += 1 }
-        0.0
-    }
-    assert(errs == 3)
+    assert(correlation([1.0, 1.0][..], [1.0, 2.0][..]) == null && is(covariance([1.0, 2.0, 3.0][..], [2.0, 4.0, 9.0][..]), 3.5))
 }
-
-test fn naive(xs: []f64, p: f64) -> f64 {
-    var a: [200]f64 = [0.0; 200]
-    loop i, x in xs {
-        var j = i
-        loop j > 0 && a[j - 1] > x {
-            a[j] = a[j - 1]
-            j -= 1
-        }
-        a[j] = x
+test "order, weights and waves" {
+    let a = &testing.alloc
+    var out: [6]f64 = [0.0; 6]
+    let ties = ranks(a, [3.0, 1.0, 4.0, 1.0, 5.0, 1.0][..], out[..])
+    assert(ties == 24.0 && out[0] == 4.0 && out[1] == 2.0 && out[2] == 5.0 && out[5] == 2.0)
+    assert(is(mean_by([1.0, 2.0, 3.0][..], [1.0, 0.0, 3.0][..]), 2.5) && is(variance_by([1.0, 3.0][..], [1.0, 3.0][..]), 0.75))
+    assert(is(quantile_by(a, [30.0, 10.0, 20.0][..], [1.0, 1.0, 2.0][..], 0.5), 20.0) && is(quantile_by(a, [30.0, 10.0][..], [1.0, 0.0][..], 0.0), 30.0))
+    var wave: [400]f64 = [0.0; 400]
+    loop i in 0..400 { wave[i] = math.sin(math.TAU * i as f64 / 40.0) }
+    let (same, half) = (autocorrelation(wave[..], 40), autocorrelation(wave[..], 20))
+    assert(same != null && same > 0.89 && half != null && half < -0.94)
+    // Against sorting.
+    var r = rand.Rng.new(1)
+    loop round in 0..300 {
+        var xs: [100]f64 = [0.0; 100]
+        let n = r.next_range(1, 100)
+        loop i in 0..n { xs[i] = r.next_range(0, 40) as f64 }
+        var s = xs
+        sort.quicksort(s[0..n], fn(a: f64, b: f64) -> i64 { return if a < b { -1 } else if a > b { 1 } else { 0 } })
+        let q = r.next_f64()
+        let (x, y) = (quantile(a, xs[0..n], q), quantile_sorted(s[0..n], q))
+        assert(x != null && y != null && math.abs(x - y) < 1e-12)
     }
-    let rank = (p / 100.0) * ((xs.len - 1) as f64)
-    let lo = math.floor(rank) as i64
-    let hi = if lo + 1 >= xs.len { lo } else { lo + 1 }
-    return a[lo] + (a[hi] - a[lo]) * (rank - lo as f64)
-}
-
-test "bug201 percentiles select without sorting or new pages" {
-    var xs: [200]f64 = [0.0; 200]
-    var seed: u64 = 12345
-    loop round in 0..400 {
-        let n = 1 + (round * 7) % 200
-        loop i in 0..n {
-            seed = seed *% 6364136223846793005 +% 1442695040888963407
-            // Few distinct values, so that runs of equal ones are common.
-            xs[i] = ((seed >> 40) % 23) as f64 - 11.0
-        }
-        loop p in [0.0, 12.5, 25.0, 50.0, 73.3, 99.9, 100.0][0..7] {
-            let got = percentile(xs[0..n], p, &testing.alloc) catch { assert(false)
-            return }
-            assert(math.abs(got - naive(xs[0..n], p)) <= 1e-9)
-        }
-    }
-    let m = median(xs[0..4], &testing.alloc) catch { assert(false)
-    return }
 }

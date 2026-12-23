@@ -87,11 +87,8 @@ fn report_run(test: Option<&(String, Option<String>)>, index: usize, outcome: &e
         replay,
         orders: None,
     };
-    // A test's own words when it fails: the last line it wrote that is not a runner's mark.
-    let said = || {
-        let all = format!("{out}{err}");
-        all.lines().rfind(|l| !l.starts_with('\u{2}') && !l.trim().is_empty()).unwrap_or("it stopped the program").trim().to_string()
-    };
+    let said = || report::last_said(out, err);
+    let ended = test.and_then(|_| report::ended_itself(out, said));
     run.status = match (&outcome.end, test) {
         (exact::End::Finding(f), _) => {
             run.finding = Some(f.message.clone());
@@ -106,6 +103,7 @@ fn report_run(test: Option<&(String, Option<String>)>, index: usize, outcome: &e
             run.stack = stack.clone();
             report::Status::Limit(why.clone())
         }
+        (exact::End::Exit(_) | exact::End::Stopped(_), Some(_)) if let Some(ended) = ended => ended,
         (exact::End::Exit(code), None) => report::Status::Exited(*code),
         (exact::End::Stopped(code), None) => report::Status::Stopped(*code),
         // A test passes as the runner says: its pass mark written; one that expects a stop, a stop
@@ -239,7 +237,6 @@ fn exact_check(file: &Path, request: &Request, threads: bool) -> Result<(), Stri
         let folder = file.parent().map(Path::to_path_buf).unwrap_or_else(|| here.clone());
         let root = strata::project::Project::find(&folder).ok().flatten().map(|p| p.root).unwrap_or(here);
         let temp = std::env::temp_dir().join(format!("strata_rails_tests_{}", std::process::id()));
-        let stem = file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         for (i, t) in prepared.tests.iter().enumerate() {
             if wanted.as_ref().is_some_and(|w| !t.0.contains(w.as_str())) {
                 continue;
@@ -248,7 +245,6 @@ fn exact_check(file: &Path, request: &Request, threads: bool) -> Result<(), Stri
                 env: vec![
                     ("STRATA_TEST_RUNNER".into(), "1".into()),
                     ("STRATA_TEST_TEMP".into(), temp.display().to_string()),
-                    ("STRATA_TEST_FILE".into(), stem.clone()),
                 ],
                 stdin: Some(format!("{i}\n").into_bytes()),
                 cwd: Some(root.display().to_string()),

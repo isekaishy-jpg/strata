@@ -198,6 +198,7 @@ fn generate_markdown_here(
                 type_params,
                 params,
                 ret,
+                conv,
                 ..
             } = &it.kind
             {
@@ -213,7 +214,8 @@ fn generate_markdown_here(
                     .unwrap_or_default();
                 out.push_str(&format!("### `{name}`\n\n"));
                 out.push_str(&format!(
-                    "```strata\n{vis_kw}fn {name}{tparams}({}){ret_s}\n```\n\n",
+                    "```strata\n{vis_kw}{}fn {name}{tparams}({}){ret_s}\n```\n\n",
+                    conv.prefix(),
                     ps.join(", ")
                 ));
                 if let Some(group) = it.snode {
@@ -239,8 +241,7 @@ fn generate_markdown_here(
             if let ItemKind::ExternVar { dll, name, ty } = &it.kind {
                 let vis_kw = if it.vis == Visibility::Up { "up " } else { "" };
                 let dll = crate::fmt::string_literal(dll);
-                out.push_str(&format!("- `{vis_kw}extern {dll} var {name}: {}`
-", format_type_expr(ty)));
+                out.push_str(&format!("- `{vis_kw}extern {dll} var {name}: {}`{}\n", format_type_expr(ty), doc_beside(&lines, it)));
             }
             if let ItemKind::ExternFn {
                 dll,
@@ -267,8 +268,9 @@ fn generate_markdown_here(
                 let dll = crate::fmt::string_literal(dll);
                 let conv_s = if conv.name().is_empty() { String::new() } else { format!("{} ", conv.name()) };
                 out.push_str(&format!(
-                    "- `{vis_kw}extern {dll} {conv_s}fn {name}({}){ret_s}`\n",
-                    ps.join(", ")
+                    "- `{vis_kw}extern {dll} {conv_s}fn {name}({}){ret_s}`{}\n",
+                    ps.join(", "),
+                    doc_beside(&lines, it)
                 ));
             }
         }
@@ -291,6 +293,12 @@ fn extract_module_docs(lines: &[&str]) -> String {
         }
     }
     doc_lines.join("\n")
+}
+
+/// An item's doc comment after it in a list, its lines under the list's mark.
+fn doc_beside(lines: &[&str], it: &Item) -> String {
+    let doc = extract_item_docs(lines, it.span.line());
+    if doc.is_empty() { doc } else { format!(": {}", doc.replace('\n', "\n  ")) }
 }
 
 fn extract_item_docs(lines: &[&str], item_line_1based: usize) -> String {

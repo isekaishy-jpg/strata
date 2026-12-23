@@ -1,0 +1,267 @@
+//! What a function holds over a box, a triangle or a ball's face: the volume under it, in as many directions as `f` takes.
+//!
+//!     let v = cubature.over(alloc, f, [0.0, 0.0], [1.0, 2.0], 1e-8, 100000)       // 2 to 7 directions, smooth
+//!     let w = cubature.by_chance(f, lo, hi, 1000000, seed)                        // many, or rough
+//!     let t = cubature.triangle(f, a, b, c)                                       // one of a mesh: seven questions
+//!     let s = cubature.ball(f, 8)                                                 // all directions, f of a direction
+//!
+//! A function is given as `kit.math.solve.root` says, by `at`, and takes a `[N]f64`. A box within which a border runs, inside and
+//! outside of a shape, is rough: by chance.
+
+use std.heap
+use std.math
+use std.mem
+use std.rand
+use integral
+
+fn at[X, Y](f: fn(X) -> Y, x: X) -> Y { return f(x) }
+
+type Box[N: i64] = { middle: [N]f64, half: [N]f64, value: f64, off: f64, along: i64 }
+
+// Genz and Malik's rule, exact to degree 7, watched by one of degree 5 on the same places, 2^N + 2N^2 + 2N + 1 of them. And along which
+// direction it bends most.
+fn Box.fill[F, N: i64](b: *Box[N], f: F) {
+    let n = N as f64
+    let corners = 1 << N
+    var volume = 1.0
+    loop h in b.half[..] { volume *= 2.0 * h }
+    let first = f.at(b.middle)
+    var (near, far, pairs, ends) = (0.0, 0.0, 0.0, 0.0)
+    var most = -1.0
+    loop i in 0..N {
+        var x = b.middle
+        var sums: [2]f64 = [0.0; 2]
+        loop k in 0..2 {
+            let by = b.half[i] * [0.3585685828003181, 0.9486832980505138][k]
+            x[i] = b.middle[i] - by
+            sums[k] = f.at(x)
+            x[i] = b.middle[i] + by
+            sums[k] += f.at(x)
+        }
+        near += sums[0]
+        far += sums[1]
+        let bend = math.abs(sums[0] - 2.0 * first - (sums[1] - 2.0 * first) / 7.0)
+        // Of those that bend alike the longest.
+        if bend > most * 1.0000001 || bend >= most * 0.9999999 && b.half[i] > b.half[b.along] {
+            most = bend
+            b.along = i
+        }
+        loop j in 0..i { loop s in 0..4 {
+            var y = b.middle
+            y[i] += b.half[i] * (if (s & 1) == 0 { 0.9486832980505138 } else { -0.9486832980505138 })
+            y[j] += b.half[j] * (if s < 2 { 0.9486832980505138 } else { -0.9486832980505138 })
+            pairs += f.at(y)
+        } }
+    }
+    loop c in 0..corners {
+        var y = b.middle
+        loop i in 0..N { y[i] += b.half[i] * (if ((c >> i) & 1) == 0 { 0.6882472016116853 } else { -0.6882472016116853 }) }
+        ends += f.at(y)
+    }
+    let seven = ((12824.0 - 9120.0 * n + 400.0 * n * n) * first + 2940.0 * near + (1820.0 - 400.0 * n) * far + 200.0 * pairs + 6859.0 / corners as f64 * ends) / 19683.0
+    let five = ((729.0 - 950.0 * n + 50.0 * n * n) * first / 729.0 + 245.0 / 486.0 * near + (265.0 - 100.0 * n) / 1458.0 * far + 25.0 / 729.0 * pairs)
+    b.value = volume * seven
+    b.off = volume * math.abs(seven - five)
+}
+
+/// Over the box from `lo` to `hi`: whichever part is furthest off is halved, until all together come within `off` of their own size, or
+/// the next would ask more than `most` times in all. For 2 to 7 directions; each more doubles the questions.
+up fn over[F, N: i64](alloc: mem.Allocator, f: F, lo: [N]f64, hi: [N]f64, off: f64, most: i64) -> integral.Area {
+    assert(N >= 2)
+    let each = (1 << N) + 2 * N * N + 2 * N + 1
+    // The one furthest off first.
+    var boxes = heap.Heap.new[Box[N]](alloc, fn(p: Box[N], q: Box[N]) -> i64 { return if p.off > q.off { -1 } else if p.off < q.off { 1 } else { 0 } })
+    defer boxes.free()
+    var b = Box[N] { middle: 0.5 * (lo + hi), half: 0.5 * (hi - lo), value: 0.0, off: 0.0, along: 0 }
+    b.fill(f)
+    boxes.push(b)
+    var (value, miss, asked) = (b.value, b.off, each)
+    loop miss > off * math.abs(value) && asked + 2 * each <= most {
+        let worst = boxes.peek()
+        if worst == null || !(worst.off > 4.0 * math.EPSILON * math.abs(worst.value)) { break }
+        var p = worst
+        _ = boxes.pop()
+        value -= p.value
+        miss -= p.off
+        p.half[p.along] *= 0.5
+        let along = p.along
+        var q = p
+        p.middle[along] -= p.half[along]
+        q.middle[along] += q.half[along]
+        p.fill(f)
+        q.fill(f)
+        asked += 2 * each
+        value += p.value + q.value
+        miss += p.off + q.off
+        boxes.push(p)
+        boxes.push(q)
+    }
+    // Added up anew: taking away and adding has left some digits behind.
+    value = 0.0
+    miss = 0.0
+    loop i in 0..boxes.len() {
+        value += boxes.data.ptr[i].value
+        miss += boxes.data.ptr[i].off
+    }
+    return integral.Area { value, off: if math.is_nan(value) { math.INF } else { miss }, asked }
+}
+
+let BINS: i64 = 48
+/// Over the box from `lo` to `hi` by places drawn at random, `count` of them, closer where the function is great (Lepage's *VEGAS*): the only way
+/// in many directions, and sound for rough functions. `off` falls with the square root of `count`; the truth lies within it two times of three,
+/// within twice as much nineteen of twenty. The same `seed` gives the same.
+up fn by_chance[F, N: i64](f: F, lo: [N]f64, hi: [N]f64, count: i64, seed: u64) -> integral.Area {
+    var r = rand.Rng.new(seed)
+    // For every direction the borders of bins, each drawn from as often.
+    var grid: [N][BINS + 1]f64 = [[0.0; BINS + 1]; N]
+    loop i in 0..N { loop k in 0..BINS + 1 { grid[i][k] = k as f64 / BINS as f64 } }
+    var volume = 1.0
+    loop i in 0..N { volume *= hi[i] - lo[i] }
+    let rounds = if count < 1000 { 1 } else { 12 }
+    let each = math.max(count / rounds, 2)
+    var (above, below, chi) = (0.0, 0.0, 0.0)
+    var asked = 0
+    loop round in 0..rounds {
+        var heavy: [N][BINS]f64 = [[0.0; BINS]; N]
+        var (sum, squares) = (0.0, 0.0)
+        loop _ in 0..each {
+            var x: [N]f64 = [0.0; N]
+            var bins: [N]i64 = [0; N]
+            var weight = volume
+            loop i in 0..N {
+                let u = r.next_f64() * BINS as f64
+                let k = math.min(u as i64, BINS - 1)
+                let wide = grid[i][k + 1] - grid[i][k]
+                bins[i] = k
+                weight *= wide * BINS as f64
+                x[i] = lo[i] + (hi[i] - lo[i]) * (grid[i][k] + (u - k as f64) * wide)
+            }
+            let y = f.at(x) * weight
+            sum += y
+            squares += y * y
+            loop i in 0..N { heavy[i][bins[i]] += y * y }
+        }
+        asked += each
+        let mean = sum / each as f64
+        let spread = math.max(squares / each as f64 - mean * mean, 0.0) / (each - 1) as f64
+        // The first two only find where to look. Each other counts by how sure it is.
+        if round >= 2 || rounds == 1 {
+            let sure = 1.0 / math.max(spread, mean * mean * 1e-30 + 1e-300)
+            above += sure * mean
+            below += sure
+            chi += sure * mean * mean
+        }
+        loop i in 0..N {
+            // Smoothed over neighbours, and dampened, so that one lucky place does not draw all.
+            var part: [BINS]f64 = [0.0; BINS]
+            var all = 0.0
+            loop k in 0..BINS {
+                let (l, m) = (math.max(k - 1, 0), math.min(k + 1, BINS - 1))
+                part[k] = (heavy[i][l] + 6.0 * heavy[i][k] + heavy[i][m]) / 8.0
+                all += part[k]
+            }
+            if !(all > 0.0) || !math.is_finite(all) { continue }
+            var whole = 0.0
+            loop k in 0..BINS {
+                let p = part[k] / all
+                part[k] = if p <= 0.0 { 1e-30 } else if p >= 1.0 { 1.0 } else { math.pow((1.0 - p) / -math.ln(p), 1.5) }
+                whole += part[k]
+            }
+            // New borders with as much in each bin.
+            var next: [BINS + 1]f64 = [0.0; BINS + 1]
+            next[BINS] = 1.0
+            var (k, have) = (0, 0.0)
+            loop j in 1..BINS {
+                let want = whole * j as f64 / BINS as f64
+                loop have + part[k] < want && k < BINS - 1 {
+                    have += part[k]
+                    k += 1
+                }
+                next[j] = math.lerp(grid[i][k], grid[i][k + 1], math.clamp((want - have) / part[k], 0.0, 1.0))
+            }
+            grid[i] = next
+        }
+    }
+    let value = above / below
+    // Rounds that disagree more than they should make it less sure.
+    let free = math.max(rounds - 3, 1) as f64
+    let more = if rounds == 1 { 1.0 } else { math.max(1.0, (chi - above * value) / free) }
+    return integral.Area { value, off: math.sqrt(more / below), asked }
+}
+
+/// Over one triangle, or a flat piece in as many directions as wanted, by seven places: exact for polynomials up to degree 5 (Radon's).
+up fn triangle[F, N: i64](f: F, a: [N]f64, b: [N]f64, c: [N]f64) -> f64 {
+    let (u, v) = (b - a, c - a)
+    // Half the area of the piece the two sides span, in any number of directions.
+    let area = 0.5 * math.sqrt(math.max(math.dot(u, u) * math.dot(v, v) - math.dot(u, v) * math.dot(u, v), 0.0))
+    var sum = 0.225 * f.at((a + b + c) / [3.0; N])
+    loop k in 0..2 {
+        // One corner's part of the place, the other two's, and what it counts.
+        let (p, q) = ([0.7974269853530873, 0.05971587178976982][k], [0.1012865073234563, 0.4701420641051151][k])
+        let w = [0.1259391805448271, 0.1323941527885062][k]
+        sum += w * (f.at([p; N] * a + [q; N] * (b + c)) + f.at([p; N] * b + [q; N] * (a + c)) + f.at([p; N] * c + [q; N] * (a + b)))
+    }
+    return area * sum
+}
+
+/// Over all directions, `f` of one, a `[3]f64` of length 1: exact for polynomials up to `degree`, by about `degree^2 / 2` places. Of 1 it
+/// gives 4 pi.
+up fn ball[F](f: F, degree: i64) -> f64 {
+    let (rings, around) = (degree / 2 + 1, degree + 1)
+    var sum = 0.0
+    loop i in 0..rings {
+        let p = integral.place(rings, i)
+        let wide = math.sqrt((1.0 - p[0]) * (1.0 + p[0]))
+        var ring = 0.0
+        loop j in 0..around {
+            // Each ring begins elsewhere, which spreads them.
+            let turn = math.TAU * (j as f64 + 0.5 * (i & 1) as f64) / around as f64
+            ring += f.at([wide * math.cos(turn), wide * math.sin(turn), p[0]])
+        }
+        sum += p[1] * ring
+    }
+    return sum * math.TAU / around as f64
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.testing
+
+test fn bell[N: i64](x: [N]f64) -> f64 { return math.exp(-math.dot(x, x)) }
+test fn corner(x: [2]f64) -> f64 { return if x[0] + x[1] < 1.0 { 1.0 } else { 0.0 } }
+
+test "boxes" {
+    let alloc = &testing.alloc
+    let one = math.sqrt(math.PI) * 0.8427007929497149 * 0.5
+    let two = over(alloc, bell[2], [0.0, 0.0], [1.0, 1.0], 1e-10, 1000000)
+    assert(math.abs(two.value - one * one) < 1e-10 && two.off < 1e-10)
+    let four = over(alloc, bell[4], [0.0; 4], [1.0; 4], 1e-7, 1000000)
+    assert(math.abs(four.value / (one * one * one * one) - 1.0) < 1e-7)
+    // Exact to degree 7 at once.
+    let seven = over(alloc, fn(x: [3]f64) -> f64 { return x[0] * x[0] * x[0] * x[0] * x[1] * x[1] * x[2] + 1.0 }, [0.0; 3], [2.0, 1.0, 1.0], 1e-3, 1000)
+    assert(math.abs(seven.value - (6.4 / 6.0 + 2.0)) < 1e-14)
+    let rough = over(alloc, corner, [0.0; 2], [1.0; 2], 1e-3, 100000)
+    assert(math.abs(rough.value - 0.5) < 1e-3)
+}
+test "by chance" {
+    // A peak in eight directions, a ten thousandth of the box.
+    let peak = fn(x: [8]f64) -> f64 {
+        var sum = 0.0
+        loop t in x[..] { sum += (t - 0.3) * (t - 0.3) }
+        return math.exp(-50.0 * sum)
+    }
+    let a = by_chance(peak, [0.0; 8], [1.0; 8], 400000, 7)
+    let want = math.pow(math.sqrt(math.PI / 50.0) * 0.5 * (1.0 + 0.9973002039367398), 8.0)
+    assert(math.abs(a.value / want - 1.0) < 0.02 && math.abs(a.value - want) < 4.0 * a.off)
+    let b = by_chance(peak, [0.0; 8], [1.0; 8], 400000, 7)
+    assert(a.value == b.value)
+}
+test "a triangle and a ball" {
+    assert(math.abs(triangle(fn(x: [2]f64) -> f64 { return x[0] * x[0] * x[0] * x[1] * x[1] }, [0.0, 0.0], [1.0, 0.0], [0.0, 1.0]) - 1.0 / 420.0) < 1e-17)
+    assert(math.abs(triangle(fn(x: [3]f64) -> f64 { return 1.0 }, [0.0, 0.0, 0.0], [0.0, 3.0, 0.0], [0.0, 0.0, 4.0]) - 6.0) < 1e-14)
+    assert(math.abs(ball(fn(_: [3]f64) -> f64 { return 1.0 }, 0) - 4.0 * math.PI) < 1e-14)
+    // x^4 y^2 is 4 pi 3 / 105.
+    assert(math.abs(ball(fn(x: [3]f64) -> f64 { return x[0] * x[0] * x[0] * x[0] * x[1] * x[1] }, 6) - 12.0 * math.PI / 105.0) < 1e-15)
+}

@@ -1,0 +1,427 @@
+//! kit.jobs.runtime, gate 3: borrowed work (parallel_for, parallel_ranges, join_with_owner),
+//! helping only one's own scope, eligibility, nesting under tiny quotas, scratch safety, late
+//! helpers and allocation per call.
+use kit.jobs.pool as jp
+use kit.jobs.runtime as rtm
+use std.atomic
+use std.mem
+use std.sync
+use std.testing
+use std.time
+
+fn rt_with(alloc: mem.Allocator, cfg: rtm.Config) -> *rtm.Runtime {
+    return rtm.Runtime.create(alloc, cfg) catch { panic("runtime did not start") }
+}
+
+fn exact(h: i64, m: i64, l: i64, quota: i64) -> rtm.Config {
+    return rtm.Config {
+        high: rtm.ClassConfig { workers: h, max_tasks: quota },
+        mid: rtm.ClassConfig { workers: m, max_tasks: quota },
+        low: rtm.ClassConfig { workers: l, max_tasks: quota },
+    }
+}
+
+type Hits = { hits: ^i64 }
+
+fn hit(i: i64, ctx: *u8) {
+    _ = atomic.fetch_add[i64](&(ctx as *Hits).hits[i], 1, atomic.Order.Relaxed)
+}
+
+fn hit_range(lo: i64, hi: i64, ctx: *u8) {
+    loop i in lo..hi { _ = atomic.fetch_add[i64](&(ctx as *Hits).hits[i], 1, atomic.Order.Relaxed) }
+}
+
+type RangeLog = { lo: ^i64, hi: ^i64, count: i64 = 0, mu: sync.Mutex = sync.Mutex {} }
+
+fn log_range(lo: i64, hi: i64, ctx: *u8) {
+    let l = ctx as *RangeLog
+    l.mu.lock()
+    l.lo[l.count] = lo
+    l.hi[l.count] = hi
+    l.count += 1
+    l.mu.unlock()
+}
+
+test "parallel_for and parallel_ranges cover every index exactly once, for budgets 0/1/3/5 and many sizes" {
+    let budgets = [0 as i64, 1, 3, 5]
+    let sizes = [1 as i64, 2, 7, 64, 1000, 100000]
+    loop bi in 0..4 {
+        let r = rt_with(&testing.alloc, rtm.Config { budget: budgets[bi] })
+        loop si in 0..6 {
+            let n = sizes[si]
+            let hits = mem.alloc_array[i64](&testing.alloc, n)
+            loop i in 0..n { hits[i] = 0 }
+            var h = Hits { hits: hits }
+            assert(r.parallel_for(rtm.Class.High, n, hit, (&h) as *u8, rtm.ScopeOpts {}) == rtm.ScopeStatus.Done)
+            loop i in 0..n { assert(hits[i] == 1) }
+            assert(r.parallel_ranges(rtm.Class.Mid, n, hit_range, (&h) as *u8, rtm.ScopeOpts { grain: 3 }) == rtm.ScopeStatus.Done)
+            assert(r.parallel_ranges(rtm.Class.Mid, n, hit_range, (&h) as *u8, rtm.ScopeOpts {}) == rtm.ScopeStatus.Done)
+            loop i in 0..n { assert(hits[i] == 3) }
+            mem.free_array[i64](&testing.alloc, hits, n)
+        }
+        assert(r.destroy())
+    }
+}
+
+test "ranges are disjoint, cover 0..n, and match range_plan exactly" {
+    let r = rt_with(&testing.alloc, rtm.Config { budget: 5 })
+    let n: i64 = 1003
+    let (grain, ranges) = r.range_plan(rtm.Class.Mid, n, rtm.ScopeOpts {})
+    let los = mem.alloc_array[i64](&testing.alloc, ranges)
+    let his = mem.alloc_array[i64](&testing.alloc, ranges)
+    var log = RangeLog { lo: los, hi: his }
+    assert(r.parallel_ranges(rtm.Class.Mid, n, log_range, (&log) as *u8, rtm.ScopeOpts {}) == rtm.ScopeStatus.Done)
+    assert(log.count == ranges)
+    var covered: i64 = 0
+    loop k in 0..ranges {
+        assert(los[k] % grain == 0)                // every range starts on the plan's boundaries
+        assert(his[k] - los[k] <= grain && his[k] > los[k])
+        covered += his[k] - los[k]
+    }
+    assert(covered == n)
+    mem.free_array[i64](&testing.alloc, los, ranges)
+    mem.free_array[i64](&testing.alloc, his, ranges)
+    assert(r.destroy())
+}
+
+// --- nesting under tiny quotas ---
+
+type Nest = { rt: *rtm.Runtime, depth: i64, total: i64 = 0 }
+
+fn nest_body(i: i64, ctx: *u8) {
+        let n = ctx as *Nest
+        if n.depth == 0 {
+            _ = atomic.fetch_add[i64](&n.total, 1, atomic.Order.Relaxed)
+            return
+        }
+        var inner = Nest { rt: n.rt, depth: n.depth - 1 }
+        _ = n.rt.parallel_for(rtm.Class.Mid, 4, nest_body, (&inner) as *u8, rtm.ScopeOpts {})
+        _ = atomic.fetch_add[i64](&n.total, atomic.load[i64](&inner.total, atomic.Order.Acquire), atomic.Order.Relaxed)
+}
+
+fn nest_task(ctx: *u8, x: *rtm.Exec) -> i64 {
+    let n = ctx as *Nest
+    _ = n.rt.parallel_for(rtm.Class.Mid, 4, nest_body, ctx, rtm.ScopeOpts {})
+    return 0
+}
+
+test "depth-5 nesting completes from outside and from inside tasks, with quotas of 1 and 2 records" {
+    loop quota in 1..3 {
+        let r = rt_with(&testing.alloc, exact(1, 2, 1, quota))
+        var top = Nest { rt: r, depth: 4 }
+        assert(r.parallel_for(rtm.Class.Mid, 4, nest_body, (&top) as *u8, rtm.ScopeOpts {}) == rtm.ScopeStatus.Done)
+        assert(top.total == 4 * 4 * 4 * 4 * 4)
+        // From inside a High task (another class): CallerSafe nesting still progresses
+        var inner = Nest { rt: r, depth: 3 }
+        let t = try r.try_spawn(rtm.Class.High, rtm.Desc { run: nest_task, ctx: (&inner) as *u8 })
+        _ = r.wait(t)
+        _ = r.release(t)
+        assert(inner.total == 4 * 4 * 4 * 4) // depth 3 under a 4-way top level: 4^4 leaves
+        assert(r.destroy())
+    }
+}
+
+// --- join_with_owner ---
+
+type Join = { caller_thread: u32 = 0, caller_seen: u32 = 0, worker_seen: u32 = 0, caller_runs: i64 = 0, worker_runs: i64 = 0, seq: i64 = 0, caller_at: i64 = -1, worker_at: i64 = -1 }
+
+fn join_caller(ctx: *u8) {
+    let j = ctx as *Join
+    j.caller_seen = sync.thread_id()
+    j.caller_runs += 1
+    j.caller_at = atomic.fetch_add[i64](&j.seq, 1, atomic.Order.AcqRel)
+}
+
+fn join_worker(ctx: *u8) {
+    let j = ctx as *Join
+    j.worker_seen = sync.thread_id()
+    _ = atomic.fetch_add[i64](&j.worker_runs, 1, atomic.Order.AcqRel)
+    j.worker_at = atomic.fetch_add[i64](&j.seq, 1, atomic.Order.AcqRel)
+}
+
+// Waits (bounded) until nothing admitted is still unsettled.
+fn quiesce(r: *rtm.Runtime) {
+    var spins: i64 = 0
+    loop r.counts().live > 0 {
+        time.sleep_ms(1)
+        spins += 1
+        if spins > 5000 { panic("runtime did not go quiet within 5 s") }
+    }
+}
+
+type Gate = { entered: sync.Event = sync.Event {}, open: sync.Event = sync.Event {} }
+
+fn gate_body(ctx: *u8, x: *rtm.Exec) -> i64 {
+    let g = ctx as *Gate
+    g.entered.set()
+    g.open.wait()
+    return 0
+}
+
+test "join_with_owner: the caller branch runs once on the caller; serial order is caller then worker" {
+    let r = rt_with(&testing.alloc, exact(1, 1, 1, 2))
+    loop k in 0..50 {
+        var j = Join { caller_thread: sync.thread_id() }
+        r.join_with_owner(rtm.Class.Mid, join_worker, (&j) as *u8, join_caller, (&j) as *u8)
+        assert(j.caller_runs == 1 && j.worker_runs == 1 && j.caller_seen == j.caller_thread)
+    }
+    // Mid's worker parked and its other record taken: no helper can be offered, so this thread
+    // runs both branches, caller first. First let any helper already claimed finish.
+    quiesce(r)
+    var g = Gate {}
+    let parked = try r.try_spawn(rtm.Class.Mid, rtm.Desc { run: gate_body, ctx: (&g) as *u8 })
+    assert(g.entered.wait_ms(3000))
+    var g2 = Gate {}
+    g2.open.set()
+    let filler = try r.try_spawn(rtm.Class.Mid, rtm.Desc { run: gate_body, ctx: (&g2) as *u8 })
+    var j = Join { caller_thread: sync.thread_id() }
+    r.join_with_owner(rtm.Class.Mid, join_worker, (&j) as *u8, join_caller, (&j) as *u8)
+    assert(j.caller_runs == 1 && j.worker_runs == 1)
+    assert(j.caller_at == 0 && j.worker_at == 1)
+    assert(j.worker_seen == j.caller_thread)
+    g.open.set()
+    _ = r.wait(parked); _ = r.release(parked)
+    _ = r.wait(filler); _ = r.release(filler)
+    assert(r.destroy())
+}
+
+// --- eligibility ---
+
+type Who = { caller: u32, ran_on_caller: i64 = 0, runs: i64 = 0 }
+
+fn record_thread(i: i64, ctx: *u8) {
+    let w = ctx as *Who
+    if sync.thread_id() == w.caller { _ = atomic.fetch_add[i64](&w.ran_on_caller, 1, atomic.Order.Relaxed) }
+    _ = atomic.fetch_add[i64](&w.runs, 1, atomic.Order.Relaxed)
+}
+
+type CrossProbe = { rt: *rtm.Runtime, cross: rtm.ScopeStatus = rtm.ScopeStatus.Done, same: rtm.ScopeStatus = rtm.ScopeStatus.Full, who: Who }
+
+fn cross_task(ctx: *u8, x: *rtm.Exec) -> i64 {
+    let p = ctx as *CrossProbe
+    // From a High worker, a WorkerOnly Mid scope would block across classes: refused
+    p.cross = p.rt.parallel_for(rtm.Class.Mid, 8, record_thread, (&p.who) as *u8, rtm.ScopeOpts { elig: rtm.Eligibility.WorkerOnly })
+    // A WorkerOnly High scope from this High worker may run here
+    p.same = p.rt.parallel_for(rtm.Class.High, 8, record_thread, (&p.who) as *u8, rtm.ScopeOpts { elig: rtm.Eligibility.WorkerOnly })
+    return 0
+}
+
+test "WorkerOnly scopes: never run on an outside caller, refuse cross-class blocking, disabled lanes and no capacity" {
+    let r = rt_with(&testing.alloc, exact(1, 2, 0, 4))
+    var who = Who { caller: sync.thread_id() }
+    assert(r.parallel_for(rtm.Class.Mid, 200, record_thread, (&who) as *u8, rtm.ScopeOpts { elig: rtm.Eligibility.WorkerOnly }) == rtm.ScopeStatus.Done)
+    assert(who.runs == 200 && who.ran_on_caller == 0)
+    // Low has no workers
+    assert(r.parallel_for(rtm.Class.Low, 8, record_thread, (&who) as *u8, rtm.ScopeOpts { elig: rtm.Eligibility.WorkerOnly }) == rtm.ScopeStatus.UnsupportedLane)
+    // CallerSafe on a disabled lane falls back to serial on the caller
+    var who2 = Who { caller: sync.thread_id() }
+    assert(r.parallel_for(rtm.Class.Low, 8, record_thread, (&who2) as *u8, rtm.ScopeOpts {}) == rtm.ScopeStatus.Done)
+    assert(who2.ran_on_caller == 8)
+    var probe = CrossProbe { rt: r, who: Who { caller: 0 } }
+    let t = try r.try_spawn(rtm.Class.High, rtm.Desc { run: cross_task, ctx: (&probe) as *u8 })
+    _ = r.wait(t); _ = r.release(t)
+    assert(probe.cross == rtm.ScopeStatus.WrongContext && probe.same == rtm.ScopeStatus.Done)
+    // No free Mid record: a WorkerOnly scope that nobody could run is refused, not left waiting
+    var gs = [Gate {}; 2]
+    var held = [rtm.Task {}; 4]
+    held[0] = try r.try_spawn(rtm.Class.Mid, rtm.Desc { run: gate_body, ctx: (&gs[0]) as *u8 })
+    held[1] = try r.try_spawn(rtm.Class.Mid, rtm.Desc { run: gate_body, ctx: (&gs[1]) as *u8 })
+    assert(gs[0].entered.wait_ms(3000) && gs[1].entered.wait_ms(3000))
+    var g3 = Gate {}
+    g3.open.set()
+    held[2] = try r.try_spawn(rtm.Class.Mid, rtm.Desc { run: gate_body, ctx: (&g3) as *u8 })
+    held[3] = try r.try_spawn(rtm.Class.Mid, rtm.Desc { run: gate_body, ctx: (&g3) as *u8 })
+    var who3 = Who { caller: sync.thread_id() }
+    assert(r.parallel_for(rtm.Class.Mid, 8, record_thread, (&who3) as *u8, rtm.ScopeOpts { elig: rtm.Eligibility.WorkerOnly }) == rtm.ScopeStatus.Full)
+    assert(who3.runs == 0)
+    gs[0].open.set(); gs[1].open.set()
+    loop k in 0..4 { _ = r.wait(held[k]); _ = r.release(held[k]) }
+    assert(r.destroy())
+}
+
+type FromOutside = { rt: *rtm.Runtime, who: Who = Who { caller: 0 }, attached: sync.Event, how: rtm.ScopeStatus = rtm.ScopeStatus.Full }
+
+fn scope_from_outside(arg: *u8) -> u32 {
+    let o = arg as *FromOutside
+    assert(o.rt.attach_producer())
+    o.attached.set()
+    o.how = o.rt.parallel_for(rtm.Class.High, 4, record_thread, (&o.who) as *u8, rtm.ScopeOpts { elig: rtm.Eligibility.WorkerOnly })
+    o.rt.detach_producer()
+    return 0
+}
+
+test "bug441 a shutdown that cancels what has not started lets a scoped call's helpers do its work" {
+    let r = rt_with(&testing.alloc, exact(1, 0, 0, 4))
+    var gate = Gate {}
+    let held = try r.try_spawn(rtm.Class.High, rtm.Desc { run: gate_body, ctx: (&gate) as *u8 })
+    assert(gate.entered.wait_ms(3000))
+    var o = FromOutside { rt: r, attached: sync.Event {} }
+    var th = sync.spawn(scope_from_outside, (&o) as *u8)
+    assert(o.attached.wait_ms(3000))
+    loop r.counts().ready[0] == 0 { time.sleep_ms(1) }
+    let early = try r.shutdown(20, rtm.ShutdownMode.CancelPending)
+    assert(!early.complete)
+    gate.open.set()
+    let rep = try r.shutdown(10000, rtm.ShutdownMode.CancelPending)
+    assert(rep.complete)
+    th.join()
+    assert(o.how == rtm.ScopeStatus.Done && o.who.runs == 4)
+    _ = r.release(held)
+    assert(r.destroy())
+}
+
+// --- scratch ---
+
+type ScratchCheck = { bad: i64 = 0 }
+
+fn scratch_body(i: i64, ctx: *u8) {
+    var sc = jp.scratch_begin()
+    let b = mem.alloc_array[i64](&sc, 256)
+    loop k in 0..256 { b[k] = i }
+    var ok_ = true
+    loop k in 0..256 { if b[k] != i { ok_ = false } }
+    sc.end()
+    if !ok_ { _ = atomic.fetch_add[i64](&(ctx as *ScratchCheck).bad, 1, atomic.Order.Relaxed) }
+}
+
+test "the caller's outer scratch survives nested scopes in every item, on every thread" {
+    let r = rt_with(&testing.alloc, rtm.Config { budget: 5 })
+    var outer = jp.scratch_begin()
+    let mine = mem.alloc_array[i64](&outer, 4096)
+    loop k in 0..4096 { mine[k] = k * 3 }
+    var chk = ScratchCheck {}
+    loop _ in 0..20 { assert(r.parallel_for(rtm.Class.Mid, 64, scratch_body, (&chk) as *u8, rtm.ScopeOpts {}) == rtm.ScopeStatus.Done) }
+    loop k in 0..4096 { assert(mine[k] == k * 3) }
+    outer.end()
+    assert(chk.bad == 0)
+    assert(r.destroy())
+}
+
+fn leaky_body(i: i64, ctx: *u8) {
+    var sc = jp.scratch_begin()
+    _ = mem.alloc_array[u8](&sc, 16)
+    // forgets sc.end(): the runtime's per-invocation scope must catch it
+}
+
+test "a body that leaves a scratch scope open stops the program instead of corrupting scratch" expects panic("scopes must end in reverse order") {
+    let r = rt_with(&mem.heap, rtm.Config { budget: 0 })
+    _ = r.parallel_for(rtm.Class.Mid, 4, leaky_body, (&r) as *u8, rtm.ScopeOpts {})
+}
+
+// --- lifetime and allocation ---
+
+type Tiny = { v: [4]i64 }
+
+fn tiny_body(i: i64, ctx: *u8) {
+    let t = ctx as *Tiny
+    t.v[i] = t.v[i] + 1
+}
+
+test "3,000 back-to-back scopes on reused stack data: late helpers never touch it" {
+    let r = rt_with(&testing.alloc, rtm.Config { budget: 5 })
+    loop k in 0..3000 {
+        var t = Tiny { v: [0; 4] }
+        assert(r.parallel_for(rtm.Class.High, 4, tiny_body, (&t) as *u8, rtm.ScopeOpts {}) == rtm.ScopeStatus.Done)
+        loop i in 0..4 { assert(t.v[i] == 1) }
+    }
+    assert(r.destroy())
+}
+
+type CountAlloc = { allocs: i64 = 0 }
+
+fn CountAlloc.alloc(self: *CountAlloc, size: u64, align: u64) -> ?^u8 {
+    _ = atomic.fetch_add[i64](&self.allocs, 1, atomic.Order.Relaxed)
+    return testing.alloc.alloc(size, align)
+}
+
+fn CountAlloc.resize(self: *CountAlloc, ptr: ^u8, old_size: u64, new_size: u64, align: u64) -> bool {
+    return testing.alloc.resize(ptr, old_size, new_size, align)
+}
+
+fn CountAlloc.free(self: *CountAlloc, ptr: ^u8, size: u64, align: u64) {
+    testing.alloc.free(ptr, size, align)
+}
+
+fn noop_item(i: i64, ctx: *u8) {}
+
+test "no allocation per item: a scope costs the same allocations for 10 items as for 100,000" {
+    var ca = CountAlloc {}
+    let r = rt_with(&ca, rtm.Config { budget: 5 })
+    var dummy: i64 = 0
+    let a0 = atomic.load[i64](&ca.allocs, atomic.Order.Acquire)
+    _ = r.parallel_for(rtm.Class.Mid, 10, noop_item, (&dummy) as *u8, rtm.ScopeOpts {})
+    let a1 = atomic.load[i64](&ca.allocs, atomic.Order.Acquire)
+    _ = r.parallel_for(rtm.Class.Mid, 100000, noop_item, (&dummy) as *u8, rtm.ScopeOpts {})
+    let a2 = atomic.load[i64](&ca.allocs, atomic.Order.Acquire)
+    assert(a1 - a0 == 1 && a2 - a1 == 1)
+    assert(r.destroy())
+}
+
+// --- serial equivalence ---
+
+type Squares = { out: ^u64 }
+
+fn square(i: i64, ctx: *u8) {
+    var h = (i as u64) *% 0x9E3779B97F4A7C15
+    h = h ^ (h >> 29)
+    (ctx as *Squares).out[i] = h
+}
+
+test "outputs equal a serial loop's, bit for bit" {
+    let r = rt_with(&testing.alloc, rtm.Config { budget: 5 })
+    let n: i64 = 50000
+    let a = mem.alloc_array[u64](&testing.alloc, n)
+    let b = mem.alloc_array[u64](&testing.alloc, n)
+    var sa = Squares { out: a }
+    var sb = Squares { out: b }
+    loop i in 0..n { square(i, (&sa) as *u8) }
+    _ = r.parallel_for(rtm.Class.Mid, n, square, (&sb) as *u8, rtm.ScopeOpts {})
+    loop i in 0..n { assert(a[i] == b[i]) }
+    mem.free_array[u64](&testing.alloc, a, n)
+    mem.free_array[u64](&testing.alloc, b, n)
+    assert(r.destroy())
+}
+
+test "helpers nobody claimed are reclaimed when the call returns: records free at once even with workers parked" {
+    let r = rt_with(&testing.alloc, exact(1, 1, 1, 8))
+    var g = Gate {}
+    let parked = try r.try_spawn(rtm.Class.Mid, rtm.Desc { run: gate_body, ctx: (&g) as *u8 })
+    assert(g.entered.wait_ms(3000))
+    let before = r.counts().records_in_use[1]
+    var t = Tiny { v: [0; 4] }
+    loop k in 0..200 {
+        // The Mid worker is parked, so every offered helper stays unclaimed; the caller does it all
+        assert(r.parallel_for(rtm.Class.Mid, 4, tiny_body, (&t) as *u8, rtm.ScopeOpts {}) == rtm.ScopeStatus.Done)
+        assert(r.counts().records_in_use[1] == before)
+    }
+    loop i in 0..4 { assert(t.v[i] == 200) }
+    g.open.set()
+    _ = r.wait(parked)
+    _ = r.release(parked)
+    assert(r.destroy())
+}
+
+// Adds up how many items the ranges hold.
+fn sum_range(lo: i64, hi: i64, ctx: *u8) {
+    _ = atomic.fetch_add[i64](ctx as *i64, hi - lo, atomic.Order.Relaxed)
+}
+
+test "bug371 a grain or a count up to the largest i64 still covers 0..n" {
+    let top: i64 = 9223372036854775807
+    let budgets = [0 as i64, 3]
+    loop bi in 0..2 {
+        let r = rt_with(&testing.alloc, rtm.Config { budget: budgets[bi] })
+        let ns = [7 as i64, 7, 7, top, top, top]
+        let grains = [top, top - 6, 7, top, top - 1, top / 2 + 1]
+        let want = [1 as i64, 1, 1, 1, 2, 2]
+        loop i in 0..6 {
+            let o = rtm.ScopeOpts { grain: grains[i] }
+            let (grain, ranges) = r.range_plan(rtm.Class.Mid, ns[i], o)
+            assert(grain == grains[i] && ranges == want[i])
+            var total: i64 = 0
+            assert(r.parallel_ranges(rtm.Class.Mid, ns[i], sum_range, (&total) as *u8, o) == rtm.ScopeStatus.Done)
+            assert(total == ns[i])
+        }
+        assert(r.destroy())
+    }
+}

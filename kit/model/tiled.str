@@ -1,0 +1,643 @@
+//! Cutting the faces of a mesh along the lines where its pictures repeat, so that each piece lies in one
+//! block of tiles. Where a cut meets the edge of a face, all faces with that edge get the same point, so
+//! that no cracks open between them.
+use std.map
+use std.math
+use std.mem
+use std.vec
+use kit.model.mesh
+
+/// A face with three or four corners, which are numbers of indices of the mesh, going around. It is cut at
+/// every multiple of `step` tiles, or with 0 only gets the points that others put on its edges.
+up type Face = { corner: [4]i64, count: i64 = 3, step: i64 = 0 }
+
+/// Triangles in the order of the faces. Those of one piece are in a row, two for a piece with four
+/// corners, and pieces share no vertices.
+up type Cut = {
+    mesh: mesh.Mesh,
+    /// Four and two numbers for each vertex, where the mesh had some.
+    colors: vec.Vec[f32],
+    second: vec.Vec[f32],
+    /// How many indices there are after each face.
+    ends: vec.Vec[i64],
+}
+
+/// So near to a line, in tiles, a point is on it.
+let NEAR: f64 = 0.0005
+
+/// A point of a face: how much it has of each of the first three corners, and its coordinates.
+type Spot = { w: [3]f64, uv: [2]f64, p: [3]f32 }
+
+/// A point that a cut puts on an edge, on the way from the corner with the lower number to the other.
+type Notch = { t: f64, p: [3]f32, next: i64 }
+
+/// A face or half of one, over which everything changes evenly.
+type Sheet = { v: [4]i64, count: i64, step: i64, spots: [4]Spot, id: [4]i64, flat: [3]f64 }
+
+type Work = {
+    m: *mesh.Mesh,
+    colors: ?^f32,
+    second: ?^f32,
+    edges: map.HashMap[u64, i64],
+    notches: vec.Vec[Notch],
+    /// Points going around, and what is left of them while they are cut.
+    whole: vec.Vec[Spot],
+    strip: vec.Vec[Spot],
+    piece: vec.Vec[Spot],
+    rest: vec.Vec[Spot],
+}
+
+fn place(v: *mesh.Vertex) -> [3]f64 { return [v.x as f64, v.y as f64, v.z as f64] }
+
+fn less(a: [3]f64, b: [3]f64) -> [3]f64 { return [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+
+fn dot(a: [3]f64, b: [3]f64) -> f64 { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+
+/// How much of each of three corners makes the point of a fourth in their plane, or null.
+fn shares(a: [3]f64, b: [3]f64, c: [3]f64, p: [3]f64) -> ?[3]f64 {
+    let e = less(b, a)
+    let f = less(c, a)
+    let d = less(p, a)
+    let ee = dot(e, e)
+    let ef = dot(e, f)
+    let ff = dot(f, f)
+    let size = ee * ff - ef * ef
+    if !(size > 1.0e-14 * ee * ff) { return null }
+    let y = (dot(d, e) * ff - dot(d, f) * ef) / size
+    let z = (dot(d, f) * ee - dot(d, e) * ef) / size
+    var off: f64 = 0.0
+    loop i in 0..3 { off = math.max(off, math.abs(d[i] - y * e[i] - z * f[i])) }
+    if off > 1.0e-5 * math.sqrt(ee + ff) { return null }
+    return [1.0 - y - z, y, z]
+}
+
+/// Whether a number of the fourth corner is what the other three make of it.
+fn even(a: f32, b: f32, c: f32, d: f32, w: [3]f64, room: f64) -> bool {
+    return math.abs(a as f64 * w[0] + b as f64 * w[1] + c as f64 * w[2] - d as f64) <= room
+}
+
+/// The shares of the fourth corner of a face, if everything changes evenly over all of it.
+fn Work.flat(k: *Work, v: [4]i64) -> ?[3]f64 {
+    let a = &k.m.vertices.ptr[v[0]]
+    let b = &k.m.vertices.ptr[v[1]]
+    let c = &k.m.vertices.ptr[v[2]]
+    let d = &k.m.vertices.ptr[v[3]]
+    let w = shares(place(a), place(b), place(c), place(d))
+    if w == null { return null }
+    if !even(a.u, b.u, c.u, d.u, w, 1.0e-4) || !even(a.v, b.v, c.v, d.v, w, 1.0e-4) { return null }
+    if !even(a.nx, b.nx, c.nx, d.nx, w, 1.0e-3) || !even(a.ny, b.ny, c.ny, d.ny, w, 1.0e-3) || !even(a.nz, b.nz, c.nz, d.nz, w, 1.0e-3) { return null }
+    let color = k.colors
+    if color != null {
+        loop i in 0..4 { if !even(color[v[0] * 4 + i], color[v[1] * 4 + i], color[v[2] * 4 + i], color[v[3] * 4 + i], w, 1.0e-3) { return null } }
+    }
+    let other = k.second
+    if other != null {
+        loop i in 0..2 { if !even(other[v[0] * 2 + i], other[v[1] * 2 + i], other[v[2] * 2 + i], other[v[3] * 2 + i], w, 1.0e-4) { return null } }
+    }
+    return w
+}
+
+fn Work.sheet(k: *Work, v: [4]i64, id: [4]i64, count: i64, step: i64, last: [3]f64) -> Sheet {
+    var s = Sheet { v, id, count, step, spots: [Spot { w: [1.0, 0.0, 0.0], uv: [0.0; 2], p: [0.0; 3] }; 4], flat: [0.0; 3] }
+    let a = &k.m.vertices.ptr[v[0]]
+    let b = &k.m.vertices.ptr[v[1]]
+    let c = &k.m.vertices.ptr[v[2]]
+    // The face laid flat, with the first corner in the middle of the paper and the second to the right.
+    let e = less(place(b), place(a))
+    let f = less(place(c), place(a))
+    let long = math.sqrt(dot(e, e))
+    let along = dot(e, f) / long
+    s.flat = [long, along, math.sqrt(math.max(0.0, dot(f, f) - along * along))]
+    loop i in 0..count {
+        let w: [3]f64 = if i == 0 { [1.0, 0.0, 0.0] } else if i == 1 { [0.0, 1.0, 0.0] } else if i == 2 { [0.0, 0.0, 1.0] } else { last }
+        let q = &k.m.vertices.ptr[v[i]]
+        s.spots[i] = Spot {
+            w,
+            uv: [a.u as f64 * w[0] + b.u as f64 * w[1] + c.u as f64 * w[2], a.v as f64 * w[0] + b.v as f64 * w[1] + c.v as f64 * w[2]],
+            p: [q.x, q.y, q.z],
+        }
+    }
+    return s
+}
+
+fn between(a: f64, b: f64, t: f64) -> f64 { return a + (b - a) * t }
+
+/// The point at `t` between two. `p` is left to the caller.
+fn mix(a: *Spot, b: *Spot, t: f64) -> Spot {
+    return Spot {
+        w: [between(a.w[0], b.w[0], t), between(a.w[1], b.w[1], t), between(a.w[2], b.w[2], t)],
+        uv: [between(a.uv[0], b.uv[0], t), between(a.uv[1], b.uv[1], t)],
+        p: a.p,
+    }
+}
+
+fn pair(a: i64, b: i64) -> u64 { return (math.min(a, b) as u64) << 32 | math.max(a, b) as u64 }
+
+/// Put the points where the lines of a face cross its edges on those edges.
+fn Work.notch(k: *Work, s: *Sheet) {
+    if s.step <= 0 { return }
+    let step = s.step as f64
+    loop i in 0..s.count {
+        let j = (i + 1) % s.count
+        if s.id[i] == s.id[j] { continue }
+        let turned = s.id[i] > s.id[j]
+        let a = &s.spots[if turned { j } else { i }]
+        let b = &s.spots[if turned { i } else { j }]
+        let key = pair(s.id[i], s.id[j])
+        loop axis in 0..2 {
+            let from = a.uv[axis]
+            let to = b.uv[axis]
+            let lo = math.min(from, to)
+            let hi = math.max(from, to)
+            var line = math.floor((lo + NEAR) / step) + 1.0
+            let near = NEAR * 0.25 / math.max(hi - lo, NEAR)
+            loop line * step < hi - NEAR {
+                let at = line * step
+                line += 1.0
+                if at - lo < NEAR { continue }
+                let t = (at - from) / (to - from)
+                // Where it goes in the list, unless there is one already.
+                let head = k.edges.get(key)
+                var before: i64 = -1
+                var next: i64 = if head != null { head } else { -1 }
+                loop next >= 0 && k.notches.ptr[next].t < t - near {
+                    before = next
+                    next = k.notches.ptr[next].next
+                }
+                if next >= 0 && k.notches.ptr[next].t <= t + near { continue }
+                k.notches.push(Notch {
+                    t,
+                    p: [between(a.p[0] as f64, b.p[0] as f64, t) as f32, between(a.p[1] as f64, b.p[1] as f64, t) as f32, between(a.p[2] as f64, b.p[2] as f64, t) as f32],
+                    next,
+                })
+                if before >= 0 { k.notches.ptr[before].next = k.notches.len - 1 } else { _ = k.edges.insert(key, k.notches.len - 1) }
+            }
+        }
+    }
+}
+
+/// The points around a face, with all that are on its edges. Gives how many of those there are.
+fn Work.around(k: *Work, s: *Sheet) -> i64 {
+    k.whole.clear()
+    loop i in 0..s.count {
+        let j = (i + 1) % s.count
+        k.whole.push(s.spots[i])
+        if s.id[i] == s.id[j] { continue }
+        let head = k.edges.get(pair(s.id[i], s.id[j]))
+        if head == null { continue }
+        let turned = s.id[i] > s.id[j]
+        let a = &s.spots[if turned { j } else { i }]
+        let b = &s.spots[if turned { i } else { j }]
+        let first = k.whole.len
+        var n: i64 = head
+        loop n >= 0 {
+            let q = &k.notches.ptr[n]
+            var spot = mix(a, b, q.t)
+            spot.p = q.p
+            k.whole.push(spot)
+            n = q.next
+        }
+        if turned {
+            var x = first
+            var y = k.whole.len - 1
+            loop x < y {
+                let keep = k.whole.ptr[x]
+                k.whole.ptr[x] = k.whole.ptr[y]
+                k.whole.ptr[y] = keep
+                x += 1
+                y -= 1
+            }
+        }
+    }
+    return k.whole.len - s.count
+}
+
+/// Which side of a line a point is on: -1, 0 or 1.
+fn side(s: *Spot, axis: i64, at: f64) -> i64 {
+    let d = s.uv[axis] - at
+    return if d < -NEAR { -1 } else if d > NEAR { 1 } else { 0 }
+}
+
+/// Where the line crosses between two points. The neighbor asks for the same with the two turned around,
+/// and has to get the same.
+fn Work.cross(k: *Work, s: *Sheet, x: *Spot, y: *Spot, axis: i64, at: f64) -> Spot {
+    let first = x.w[0] < y.w[0] || (x.w[0] == y.w[0] && (x.w[1] < y.w[1] || (x.w[1] == y.w[1] && x.w[2] < y.w[2])))
+    let a = if first { x } else { y }
+    let b = if first { y } else { x }
+    var out = mix(a, b, (at - a.uv[axis]) / (b.uv[axis] - a.uv[axis]))
+    var p: [3]f64 = [0.0; 3]
+    loop i in 0..3 {
+        let c = place(&k.m.vertices.ptr[s.v[i]])
+        loop j in 0..3 { p[j] += c[j] * out.w[i] }
+    }
+    out.p = [p[0] as f32, p[1] as f32, p[2] as f32]
+    return out
+}
+
+/// Take what is before the line from `from`, and put it in `low`. What is after it stays, with `keep` for
+/// the work. False when nothing is after it, and then `low` has all.
+fn Work.part(k: *Work, s: *Sheet, from: *vec.Vec[Spot], low: *vec.Vec[Spot], keep: *vec.Vec[Spot], axis: i64, at: f64) -> bool {
+    low.clear()
+    let n = from.len
+    var under: i64 = 0
+    var over: i64 = 0
+    // The last of those before the line that has one after it as the next that is on neither.
+    var last: i64 = -1
+    loop i in 0..n {
+        let c = side(&from.ptr[i], axis, at)
+        if c > 0 { over += 1 }
+        if c >= 0 { continue }
+        under += 1
+        var j = (i + 1) % n
+        loop j != i && side(&from.ptr[j], axis, at) == 0 { j = (j + 1) % n }
+        if j != i && side(&from.ptr[j], axis, at) > 0 { last = i }
+    }
+    if over == 0 || last < 0 {
+        // All of it is on one side.
+        if over > 0 && under == 0 { return true }
+        loop i in 0..n { low.push(from.ptr[i]) }
+        return false
+    }
+    keep.clear()
+    // Around once from there: before, on, after, on, and before again.
+    var i = (last + 1) % n
+    var gone: i64 = 1
+    var on = i
+    var run: i64 = 0
+    var best: i64 = -1
+    loop side(&from.ptr[(on + run) % n], axis, at) == 0 {
+        let d = math.abs(from.ptr[(on + run) % n].uv[axis] - at)
+        if best < 0 || d < math.abs(from.ptr[(on + best) % n].uv[axis] - at) { best = run }
+        run += 1
+    }
+    low.push(from.ptr[last])
+    loop r in 0..best { low.push(from.ptr[(on + r) % n]) }
+    let one = if best >= 0 { from.ptr[(on + best) % n] } else { k.cross(s, &from.ptr[last], &from.ptr[i], axis, at) }
+    low.push(one)
+    keep.push(one)
+    loop r in best + 1..run { keep.push(from.ptr[(on + r) % n]) }
+    i = (on + run) % n
+    gone += run
+    // To the last one that is after the line.
+    var end = i
+    loop g in 0..n - gone {
+        if side(&from.ptr[(i + g) % n], axis, at) > 0 { end = (i + g) % n }
+        if side(&from.ptr[(i + g) % n], axis, at) < 0 { break }
+    }
+    loop i != end {
+        keep.push(from.ptr[i])
+        i = (i + 1) % n
+    }
+    keep.push(from.ptr[end])
+    on = (end + 1) % n
+    run = 0
+    best = -1
+    loop side(&from.ptr[(on + run) % n], axis, at) == 0 {
+        let d = math.abs(from.ptr[(on + run) % n].uv[axis] - at)
+        if best < 0 || d < math.abs(from.ptr[(on + best) % n].uv[axis] - at) { best = run }
+        run += 1
+    }
+    loop r in 0..best { keep.push(from.ptr[(on + r) % n]) }
+    let two = if best >= 0 { from.ptr[(on + best) % n] } else { k.cross(s, &from.ptr[end], &from.ptr[on], axis, at) }
+    keep.push(two)
+    low.push(two)
+    loop r in best + 1..run { low.push(from.ptr[(on + r) % n]) }
+    i = (on + run) % n
+    loop i != last {
+        low.push(from.ptr[i])
+        i = (i + 1) % n
+    }
+    from.clear()
+    loop q in 0..keep.len { from.push(keep.ptr[q]) }
+    return true
+}
+
+/// Twice the area of three points of a face laid flat.
+fn turn(f: [3]f64, a: *Spot, b: *Spot, c: *Spot) -> f64 {
+    let ex = (b.w[1] - a.w[1]) * f[0] + (b.w[2] - a.w[2]) * f[1]
+    let ey = (b.w[2] - a.w[2]) * f[2]
+    let gx = (c.w[1] - a.w[1]) * f[0] + (c.w[2] - a.w[2]) * f[1]
+    let gy = (c.w[2] - a.w[2]) * f[2]
+    return ex * gy - ey * gx
+}
+
+fn apart(f: [3]f64, a: *Spot, b: *Spot) -> f64 {
+    let x = (b.w[1] - a.w[1]) * f[0] + (b.w[2] - a.w[2]) * f[1]
+    let y = (b.w[2] - a.w[2]) * f[2]
+    return x * x + y * y
+}
+
+fn Work.vertex(k: *Work, out: *Cut, s: *Sheet, q: *Spot, base: [2]f64) {
+    var v = mesh.Vertex { x: q.p[0], y: q.p[1], z: q.p[2], u: (q.uv[0] - base[0]) as f32, v: (q.uv[1] - base[1]) as f32 }
+    var n: [3]f64 = [0.0; 3]
+    loop i in 0..3 {
+        let c = &k.m.vertices.ptr[s.v[i]]
+        n[0] += c.nx as f64 * q.w[i]
+        n[1] += c.ny as f64 * q.w[i]
+        n[2] += c.nz as f64 * q.w[i]
+    }
+    let size = math.sqrt(dot(n, n))
+    if size > 1.0e-6 {
+        v.nx = (n[0] / size) as f32
+        v.ny = (n[1] / size) as f32
+        v.nz = (n[2] / size) as f32
+    }
+    out.mesh.vertices.push(v)
+    let color = k.colors
+    if color != null {
+        loop e in 0..4 { out.colors.push((color[s.v[0] * 4 + e] as f64 * q.w[0] + color[s.v[1] * 4 + e] as f64 * q.w[1] + color[s.v[2] * 4 + e] as f64 * q.w[2]) as f32) }
+    }
+    let other = k.second
+    if other != null {
+        loop e in 0..2 { out.second.push((other[s.v[0] * 2 + e] as f64 * q.w[0] + other[s.v[1] * 2 + e] as f64 * q.w[1] + other[s.v[2] * 2 + e] as f64 * q.w[2]) as f32) }
+    }
+}
+
+/// Write a piece as triangles. It bulges nowhere inwards, but may have points in the middle of its sides.
+fn Work.fill(k: *Work, out: *Cut, s: *Sheet, from: *vec.Vec[Spot]) {
+    let n = from.len
+    if n < 3 { return }
+    var base: [2]f64 = [0.0; 2]
+    if s.step > 0 {
+        loop axis in 0..2 {
+            var lo = from.ptr[0].uv[axis]
+            loop i in 1..n { lo = math.min(lo, from.ptr[i].uv[axis]) }
+            base[axis] = math.floor(lo + NEAR * 2.0)
+        }
+    }
+    let first = out.mesh.vertices.len as u32
+    loop i in 0..n { k.vertex(out, s, &from.ptr[i], base) }
+    let none = 1.0e-12 * (s.flat[0] * s.flat[0] + s.flat[1] * s.flat[1] + s.flat[2] * s.flat[2])
+    // Cut off the best corner, again and again, but never so that only a line is left.
+    var a = mem.Arena.new(&mem.heap)
+    defer a.destroy()
+    var ring = vec.Vec.new[i64](&a)
+    var all: f64 = 0.0
+    loop i in 0..n {
+        ring.push(i)
+        if i > 1 { all += turn(s.flat, &from.ptr[0], &from.ptr[i - 1], &from.ptr[i]) }
+    }
+    loop ring.len >= 3 && all > none {
+        var best: i64 = -1
+        var good: f64 = 0.0
+        var size: f64 = 0.0
+        loop i in 0..ring.len {
+            let x = &from.ptr[ring.ptr[(i + ring.len - 1) % ring.len]]
+            let y = &from.ptr[ring.ptr[i]]
+            let z = &from.ptr[ring.ptr[(i + 1) % ring.len]]
+            let t = turn(s.flat, x, y, z)
+            if !(t > none) || (ring.len > 3 && !(all - t > none)) { continue }
+            let g = t / math.max(apart(s.flat, x, y), math.max(apart(s.flat, y, z), apart(s.flat, z, x)))
+            if best < 0 || g > good * 1.000001 {
+                best = i
+                good = g
+                size = t
+            }
+        }
+        if best < 0 { break }
+        let x = ring.ptr[(best + ring.len - 1) % ring.len]
+        let y = ring.ptr[best]
+        let z = ring.ptr[(best + 1) % ring.len]
+        out.mesh.indices.push(first + x as u32)
+        out.mesh.indices.push(first + y as u32)
+        out.mesh.indices.push(first + z as u32)
+        all -= size
+        loop j in best..ring.len - 1 { ring.ptr[j] = ring.ptr[j + 1] }
+        ring.len -= 1
+    }
+}
+
+fn Work.write(k: *Work, out: *Cut, s: *Sheet) {
+    _ = k.around(s)
+    if s.step <= 0 { k.fill(out, s, &k.whole) return }
+    let step = s.step as f64
+    var lo = s.spots[0].uv
+    var hi = lo
+    loop i in 1..s.count {
+        loop axis in 0..2 {
+            lo[axis] = math.min(lo[axis], s.spots[i].uv[axis])
+            hi[axis] = math.max(hi[axis], s.spots[i].uv[axis])
+        }
+    }
+    var u = math.floor((lo[0] + NEAR) / step) + 1.0
+    loop {
+        var more = false
+        if u * step < hi[0] - NEAR { more = k.part(s, &k.whole, &k.strip, &k.rest, 0, u * step) } else {
+            k.strip.clear()
+            loop i in 0..k.whole.len { k.strip.push(k.whole.ptr[i]) }
+        }
+        u += 1.0
+        var v = math.floor((lo[1] + NEAR) / step) + 1.0
+        loop k.strip.len > 0 {
+            if v * step < hi[1] - NEAR && k.part(s, &k.strip, &k.piece, &k.rest, 1, v * step) {
+                k.fill(out, s, &k.piece)
+                v += 1.0
+                continue
+            }
+            k.fill(out, s, &k.strip)
+            break
+        }
+        if !more { break }
+    }
+}
+
+/// Cut a mesh. `colors` has four and `second` two numbers for each vertex. Faces without area are left
+/// out. How many pieces there will be is for the caller to know: about as many as blocks that a face covers.
+up fn split(m: *mesh.Mesh, colors: ?^f32, second: ?^f32, faces: []Face, alloc: mem.Allocator) -> Cut {
+    var a = mem.Arena.new(&mem.heap)
+    defer a.destroy()
+    var out = Cut {
+        mesh: mesh.Mesh { vertices: vec.Vec.new[mesh.Vertex](alloc), indices: vec.Vec.new[u32](alloc), parts: vec.Vec.new[mesh.Part](alloc), normals: m.normals, uvs: m.uvs },
+        colors: vec.Vec.new[f32](alloc),
+        second: vec.Vec.new[f32](alloc),
+        ends: vec.Vec.new[i64](alloc),
+    }
+    if faces.len == 0 { return out }
+    var k = Work {
+        m,
+        colors,
+        second,
+        edges: map.HashMap.new[u64, i64](&a),
+        notches: vec.Vec.new[Notch](&a),
+        whole: vec.Vec.new[Spot](&a),
+        strip: vec.Vec.new[Spot](&a),
+        piece: vec.Vec.new[Spot](&a),
+        rest: vec.Vec.new[Spot](&a),
+    }
+    // Corners at the same place have the same number.
+    let places = mem.alloc_bytes(&a, faces.len * 48) as ^f32
+    let ids = mem.alloc_bytes(&a, faces.len * 16) as ^u32
+    let first = mem.alloc_bytes(&a, faces.len * 16) as ^u32
+    loop i in 0..faces.len {
+        loop c in 0..4 {
+            let v = &m.vertices.ptr[m.indices.ptr[faces[i].corner[math.min(c, faces[i].count - 1)]] as i64]
+            // There are two zeros, and they are one place.
+            places[(i * 4 + c) * 3] = v.x + 0.0
+            places[(i * 4 + c) * 3 + 1] = v.y + 0.0
+            places[(i * 4 + c) * 3 + 2] = v.z + 0.0
+        }
+    }
+    _ = mesh.number(places as ^u32, faces.len * 4, 3, 3, ids, first)
+    // One sheet for a face, or two where it is bent or its pictures are.
+    var sheets = vec.Vec.new[Sheet](&a)
+    let halves = mem.alloc_array[i64](&a, faces.len)
+    loop i in 0..faces.len {
+        let f = &faces[i]
+        var v: [4]i64 = [0; 4]
+        var id: [4]i64 = [0; 4]
+        loop c in 0..4 {
+            v[c] = m.indices.ptr[f.corner[math.min(c, f.count - 1)]] as i64
+            id[c] = ids[i * 4 + c] as i64
+        }
+        let before = sheets.len
+        let w = if f.count == 4 { k.flat(v) } else { null }
+        if w != null {
+            sheets.push(k.sheet(v, id, 4, f.step, w))
+        } else {
+            loop h in 0..f.count - 2 {
+                let p: [4]i64 = [v[0], v[h + 1], v[h + 2], v[h + 2]]
+                if shares(place(&m.vertices.ptr[p[0]]), place(&m.vertices.ptr[p[1]]), place(&m.vertices.ptr[p[2]]), place(&m.vertices.ptr[p[0]])) == null { continue }
+                sheets.push(k.sheet(p, [id[0], id[h + 1], id[h + 2], id[h + 2]], 3, f.step, [0.0, 0.0, 1.0]))
+            }
+        }
+        halves[i] = sheets.len - before
+    }
+    loop i in 0..sheets.len { k.notch(&sheets.ptr[i]) }
+    var at: i64 = 0
+    loop i in 0..faces.len {
+        // One that nothing touches stays as it was, even where it is bent.
+        var touched = faces[i].step > 0
+        loop h in 0..halves[i] { touched = touched || k.around(&sheets.ptr[at + h]) > 0 }
+        if touched {
+            loop h in 0..halves[i] { k.write(&out, &sheets.ptr[at + h]) }
+        } else if halves[i] > 0 {
+            let base = out.mesh.vertices.len as u32
+            loop c in 0..faces[i].count {
+                let v = m.indices.ptr[faces[i].corner[c]] as i64
+                out.mesh.vertices.push(m.vertices.ptr[v])
+                if colors != null { loop e in 0..4 { out.colors.push(colors[v * 4 + e]) } }
+                if second != null { loop e in 0..2 { out.second.push(second[v * 2 + e]) } }
+            }
+            loop h in 0..faces[i].count - 2 {
+                out.mesh.indices.push(base)
+                out.mesh.indices.push(base + h as u32 + 1)
+                out.mesh.indices.push(base + h as u32 + 2)
+            }
+        }
+        at += halves[i]
+        out.ends.push(out.mesh.indices.len)
+    }
+    return out
+}
+
+fn area(m: *mesh.Mesh) -> f64 {
+    var sum: f64 = 0.0
+    loop t in 0..m.indices.len / 3 {
+        let a = place(&m.vertices.ptr[m.indices.ptr[t * 3] as i64])
+        let e = less(place(&m.vertices.ptr[m.indices.ptr[t * 3 + 1] as i64]), a)
+        let f = less(place(&m.vertices.ptr[m.indices.ptr[t * 3 + 2] as i64]), a)
+        sum += math.sqrt(math.max(0.0, dot(e, e) * dot(f, f) - dot(e, f) * dot(e, f))) * 0.5
+    }
+    return sum
+}
+
+test "a floor is cut into tiles, and the wall beside it gets the points" {
+    var a = mem.Arena.new(&mem.heap)
+    defer a.destroy()
+    var m = mesh.Mesh { vertices: vec.Vec.new[mesh.Vertex](&a), indices: vec.Vec.new[u32](&a), parts: vec.Vec.new[mesh.Part](&a) }
+    // A floor of 3 by 2 with 6 by 2 tiles, and a wall of one tile that stands on its long side.
+    let p: [8][5]f32 = [[0.0, 0.0, 0.0, 0.5, 0.0], [3.0, 0.0, 0.0, 6.5, 0.0], [3.0, 2.0, 0.0, 6.5, 2.0], [0.0, 2.0, 0.0, 0.5, 2.0], [3.0, 0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 1.0, 1.0, 1.0], [3.0, 0.0, 1.0, 0.0, 1.0]]
+    loop i in 0..8 {
+        m.vertices.push(mesh.Vertex { x: p[i][0], y: p[i][1], z: p[i][2], u: p[i][3], v: p[i][4], nz: 1.0 })
+        m.indices.push(i as u32)
+    }
+    let faces = [Face { corner: [0, 1, 2, 3], count: 4, step: 1 }, Face { corner: [4, 5, 6, 7], count: 4 }]
+    let c = split(&m, null, null, faces[..], &a)
+    // Seven columns, as it begins in the middle of a tile, and two rows.
+    assert(c.ends.len == 2 && c.ends.ptr[0] == 7 * 2 * 6)
+    // The wall has the six points of the floor on its lower side.
+    assert(c.ends.ptr[1] - c.ends.ptr[0] == 8 * 3)
+    assert(math.abs(area(&c.mesh) - 9.0) < 1.0e-5)
+    loop t in 0..c.ends.ptr[0] / 3 {
+        loop i in 0..3 {
+            let v = &c.mesh.vertices.ptr[c.mesh.indices.ptr[t * 3 + i] as i64]
+            assert(v.u > -0.001 && v.u < 1.001 && v.v > -0.001 && v.v < 1.001 && v.nz == 1.0)
+        }
+    }
+    // With blocks of four tiles there are two columns and one row, and with none nothing changes.
+    let wide = [Face { corner: [0, 1, 2, 3], count: 4, step: 4 }]
+    assert(split(&m, null, null, wide[..], &a).ends.ptr[0] == 12)
+    let bare = [Face { corner: [0, 1, 2, 3], count: 4 }, Face { corner: [4, 5, 6, 7], count: 4 }]
+    assert(split(&m, null, null, bare[..], &a).mesh.indices.len == 12)
+}
+
+test "bent pictures and slanted triangles are covered once, without cracks" {
+    var a = mem.Arena.new(&mem.heap)
+    defer a.destroy()
+    var m = mesh.Mesh { vertices: vec.Vec.new[mesh.Vertex](&a), indices: vec.Vec.new[u32](&a), parts: vec.Vec.new[mesh.Part](&a) }
+    // A grid that is bent and crooked, closed to a ring one way, with coordinates that lean.
+    let N: i64 = 6
+    loop y in 0..N {
+        loop x in 0..N {
+            let turn = x as f64 * 6.28318530718 / N as f64
+            let r = 2.0 + math.sin(y as f64 * 1.7) * 0.4
+            m.vertices.push(mesh.Vertex { x: (math.cos(turn) * r) as f32, y: y as f32 * 0.7, z: (math.sin(turn) * r) as f32, u: (x as f64 * 1.37 + y as f64 * 0.61) as f32, v: (y as f64 * 2.23 - x as f64 * 0.4 + math.sin(turn) * 0.3) as f32 })
+        }
+    }
+    var faces = vec.Vec.new[Face](&a)
+    loop y in 0..N - 1 {
+        loop x in 0..N {
+            let at = m.indices.len
+            m.indices.push((y * N + x) as u32)
+            m.indices.push(((y + 1) * N + x) as u32)
+            m.indices.push(((y + 1) * N + (x + 1) % N) as u32)
+            m.indices.push((y * N + (x + 1) % N) as u32)
+            // Some are not cut, some in larger blocks, and some are triangles.
+            let step = (x + y) % 3
+            if x % 2 == 0 { faces.push(Face { corner: [at, at + 1, at + 2, at + 3], count: 4, step }) } else {
+                faces.push(Face { corner: [at, at + 1, at + 2, at + 2], step })
+                faces.push(Face { corner: [at, at + 2, at + 3, at + 3], step: 2 - step })
+            }
+        }
+    }
+    let c = split(&m, null, null, faces.slice(), &a)
+    var plain = split(&m, null, null, [Face { corner: [0, 1, 2, 3], count: 4 }][..], &a)
+    plain.mesh.indices.clear()
+    // As large as before.
+    var before: f64 = 0.0
+    loop i in 0..faces.len {
+        let f = faces.ptr[i]
+        loop h in 0..f.count - 2 {
+            let o = place(&m.vertices.ptr[m.indices.ptr[f.corner[0]] as i64])
+            let e = less(place(&m.vertices.ptr[m.indices.ptr[f.corner[h + 1]] as i64]), o)
+            let g = less(place(&m.vertices.ptr[m.indices.ptr[f.corner[h + 2]] as i64]), o)
+            before += math.sqrt(dot(e, e) * dot(g, g) - dot(e, g) * dot(e, g)) * 0.5
+        }
+    }
+    assert(c.mesh.indices.len > faces.len * 6 && math.abs(area(&c.mesh) - before) < 1.0e-4 * before)
+    // Each side of a triangle has another that goes the other way, but for the two rims.
+    let n = c.mesh.indices.len
+    let places = mem.alloc_bytes(&a, n * 12) as ^f32
+    let ids = mem.alloc_bytes(&a, n * 4) as ^u32
+    let first = mem.alloc_bytes(&a, n * 4) as ^u32
+    loop i in 0..n {
+        let v = &c.mesh.vertices.ptr[c.mesh.indices.ptr[i] as i64]
+        places[i * 3] = v.x + 0.0
+        places[i * 3 + 1] = v.y + 0.0
+        places[i * 3 + 2] = v.z + 0.0
+    }
+    _ = mesh.number(places as ^u32, n, 3, 3, ids, first)
+    var sides = map.HashMap.new[u64, i64](&a)
+    loop i in 0..n {
+        let j = if i % 3 == 2 { i - 2 } else { i + 1 }
+        let key = (ids[i] as u64) << 32 | ids[j] as u64
+        assert(sides.get(key) == null)
+        _ = sides.insert(key, i)
+    }
+    loop i in 0..n {
+        let j = if i % 3 == 2 { i - 2 } else { i + 1 }
+        let y = places[i * 3 + 1]
+        let rim = y == places[j * 3 + 1] && (y == 0.0 || y == m.vertices.ptr[(N - 1) * N].y)
+        assert(rim || sides.get((ids[j] as u64) << 32 | ids[i] as u64) != null)
+    }
+}

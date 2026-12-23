@@ -8,6 +8,7 @@ use std.str as text
 use std.vec
 use kit.model.lines
 use kit.model.material
+use kit.model.udim
 use kit.model.obj
 
 up type MtlErr =
@@ -56,10 +57,15 @@ fn map(c: *lines.Cursor, alloc: mem.Allocator) -> Map {
 }
 
 /// One material, with the files it names in place of pictures.
-type Entry = { surface: material.Surface, folder: str = "", files: [10]str = [""; 10], places: [40]f64 = [0.0; 40], shininess: f64 = -1.0, ambient: f64 = 0.0, solid: f64 = -1.0, model: i64 = -1, rough: bool = false, metal: bool = false }
+type Entry = { surface: material.Surface, folder: str = "", files: [12]str = [""; 12], places: [48]f64 = [0.0; 48], shininess: f64 = -1.0, ambient: f64 = 0.0, solid: f64 = -1.0, model: i64 = -1, rough: bool = false, metal: bool = false }
 
 fn Entry.finish(e: *Entry) {
-    if e.solid >= 0.0 && e.solid < 1.0 { e.surface.extra = e.surface.extra | material.TRANSPARENT }
+    if e.solid >= 0.0 && e.solid < 1.0 {
+        e.surface.extra = e.surface.extra | material.TRANSPARENT
+        e.surface.clear = 1.0 - e.solid
+        // Beside a picture, programs leave any number.
+        if e.files[11].len == 0 { e.surface.cut = 0.0 e.surface.tint[3] = e.solid }
+    }
     if !e.rough {
         // The rule that Blender has, which goes from 0, the dullest, to 1000.
         e.surface.roughness = if e.shininess < 0.0 { 1.0 } else { 1.0 - math.sqrt(math.clamp(e.shininess, 0.0, 1000.0) / 1000.0) }
@@ -78,9 +84,9 @@ fn entries(b: []u8, folder: str, out: *vec.Vec[Entry], alloc: mem.Allocator) -> 
     loop end < b.len && b[end] != '\n' { end += 1 }
     let blender = text.starts_with(b[0..end] as str, "# Blender")
     // Keywords of maps, and which of `material.uses` each is.
-    let maps: [19]str = ["map_refl", "map_Kd", "map_kd", "map_Pr", "map_pr", "map_Pm", "map_pm", "map_Ns", "map_ns", "norm", "map_Kn", "map_Bump", "map_bump", "map_BUMP", "bump", "disp", "map_Disp", "map_disp", "map_ao"]
+    let maps: [22]str = ["map_d", "map_refl", "map_Kd", "map_kd", "map_Pr", "map_pr", "map_Pm", "map_pm", "map_Ns", "map_ns", "norm", "map_Kn", "map_Bump", "map_bump", "map_BUMP", "bump", "disp", "map_Disp", "map_disp", "map_ao", "map_Ke", "map_ke"]
     let shiny: i64 = if blender { 5 } else { 7 }
-    let kinds: [19]i64 = [if blender { 6 } else { -1 }, 0, 0, 5, 5, 6, 6, shiny, shiny, 2, 2, 9, 9, 9, 9, 8, 8, 8, 3]
+    let kinds: [22]i64 = [11, if blender { 6 } else { -1 }, 0, 0, 5, 5, 6, 6, shiny, shiny, 2, 2, 9, 9, 9, 9, 8, 8, 8, 3, 10, 10]
     loop c.i < b.len {
         c.space()
         if lines.word(b, c.i, "newmtl") {
@@ -121,13 +127,12 @@ fn entries(b: []u8, folder: str, out: *vec.Vec[Entry], alloc: mem.Allocator) -> 
                 // Others write the light let through for solid things too.
                 let bit = if b[at] == 'T' { material.TRANSPARENT } else if b[at] == 'K' { material.GLOW } else if b[at] == 'a' { material.BRUSHED } else if b[at + 1] == 'c' { material.COAT } else { material.SHEEN }
                 c.i += if b[at] == 'a' { 5 } else { 2 }
-                loop _ in 0..3 {
+                loop k in 0..3 {
                     let v = c.number()
                     if v == null { break }
+                    if b[at] == 'K' { e.surface.light[k] = v }
                     if v != 0.0 { e.surface.extra = e.surface.extra | bit }
                 }
-            } else if lines.word(b, at, "map_d") || lines.word(b, at, "map_Ke") || lines.word(b, at, "map_ke") {
-                e.surface.extra = e.surface.extra | (if b[at + 4] == 'd' { material.TRANSPARENT } else { material.GLOW })
             } else if lines.word(b, at, "illum") {
                 c.i += 5
                 c.space()
@@ -138,6 +143,8 @@ fn entries(b: []u8, folder: str, out: *vec.Vec[Entry], alloc: mem.Allocator) -> 
                     if !lines.word(b, at, maps[i]) { continue }
                     c.i += maps[i].len
                     let m = map(&c, alloc)
+                    if kinds[i] == 11 { e.surface.extra = e.surface.extra | material.TRANSPARENT }
+                    if kinds[i] == 10 { e.surface.extra = e.surface.extra | material.GLOW }
                     if m.file.len > 0 && kinds[i] >= 0 {
                         e.files[kinds[i]] = m.file
                         let put = ^e.places[kinds[i] * 4]
@@ -154,11 +161,10 @@ fn entries(b: []u8, folder: str, out: *vec.Vec[Entry], alloc: mem.Allocator) -> 
     return ok(true)
 }
 
-/// Where a file may be: as it is written, from the folder of the materials or as a whole path on a
-/// drive, and else beside them, as many files have the path of another computer. Never on a network:
-/// to ask another computer for a file is to tell it who is asking.
-fn find(file: str, folder: str, alloc: mem.Allocator) -> ?str {
-    if file.len == 0 || file.len > 4096 { return null }
+/// The two places, in that order, or nothing for one where it cannot be.
+fn sites(file: str, folder: str, alloc: mem.Allocator) -> [2]str {
+    var out: [2]str = [""; 2]
+    if file.len == 0 || file.len > 4096 { return out }
     let s = lines.keep(^file[..], alloc)
     let drive = s.len > 2 && s[1] == ':' && (s[2] == '/' || s[2] == '\\') && text.is_alnum(s[0])
     var whole = true
@@ -167,14 +173,39 @@ fn find(file: str, folder: str, alloc: mem.Allocator) -> ?str {
         if (s[i] == ':' && !(drive && i == 1)) || s[i] < ' ' { whole = false }
     }
     if s[0] == '/' { whole = false }
-    if whole {
-        let p = if folder.len > 0 && !drive { path.join(folder, s, alloc) } else { s }
-        if fs.exists(p) && !fs.is_dir(p) { return p }
-    }
+    if whole { out[0] = if folder.len > 0 && !drive { path.join(folder, s, alloc) } else { s } }
     let last = path.basename(s)
-    if last.len == 0 || text.contains(last, ":") { return null }
-    let p = if folder.len > 0 { path.join(folder, last, alloc) } else { last }
-    return if fs.exists(p) && !fs.is_dir(p) { p } else { null }
+    if last.len > 0 && !text.contains(last, ":") { out[1] = if folder.len > 0 { path.join(folder, last, alloc) } else { last } }
+    return out
+}
+
+/// Where a file may be: as it is written, from the folder of the materials or as a whole path on a
+/// drive, and else beside them, as many files have the path of another computer. Never on a network:
+/// to ask another computer for a file is to tell it who is asking.
+fn find(file: str, folder: str, alloc: mem.Allocator) -> ?str {
+    let all = sites(file, folder, alloc)
+    loop i in 0..2 { if all[i].len > 0 && fs.exists(all[i]) && !fs.is_dir(all[i]) { return all[i] } }
+    return null
+}
+
+/// A picture by its name in the file, which may be of several tiles.
+fn picture(file: str, folder: str, alloc: mem.Allocator) -> material.Picture {
+    let found = find(file, folder, alloc)
+    var out = material.Picture { name: path.basename(file), file: if found != null { found } else { "" } }
+    let all = sites(file, folder, alloc)
+    loop i in 0..2 {
+        if out.mask.len > 0 || all[i].len == 0 || (found != null && all[i] != found) { continue }
+        let made = udim.mask(all[i])
+        if made == null { continue }
+        var m = made
+        if !m.sure && found == null { continue }
+        let tiles = m.tiles(alloc)
+        // With one of them alone, a number is only a part of the name.
+        if tiles.len == 0 || (!m.sure && tiles.len == 1) { continue }
+        out.mask = all[i]
+        if m.sure { out.file = m.on(tiles.ptr[0], alloc) }
+    }
+    return out
 }
 
 /// Number the pictures, each file once.
@@ -184,19 +215,19 @@ fn resolve(all: *vec.Vec[Entry], alloc: mem.Allocator) -> material.Look {
     var names = vec.Vec.new[str](alloc)
     loop i in 0..all.len {
         let e = &all.ptr[i]
-        var at: [10]i64 = [-1; 10]
+        var at: [12]i64 = [-1; 12]
         var first: i64 = -1
-        loop k in 0..10 {
+        loop k in 0..12 {
             if e.files[k].len == 0 { continue }
             if first < 0 { first = k }
-            loop n in 0..4 { if e.places[k * 4 + n] != e.places[first * 4 + n] { e.surface.extra = e.surface.extra | material.APART } }
+            // Light may be further on in its picture.
+            loop n in (if k == 10 { 2 } else { 0 })..4 { if e.places[k * 4 + n] != e.places[first * 4 + n] { e.surface.extra = e.surface.extra | material.APART } }
             loop j in 0..names.len { if names.ptr[j] == e.files[k] && from.ptr[j].folder == e.folder { at[k] = j } }
             if at[k] >= 0 { continue }
             at[k] = names.len
             names.push(e.files[k])
             from.push(e)
-            let found = find(e.files[k], e.folder, alloc)
-            out.pictures.push(material.Picture { name: path.basename(e.files[k]), file: if found != null { found } else { "" } })
+            out.pictures.push(picture(e.files[k], e.folder, alloc))
         }
         var s = e.surface
         s.color = at[0]
@@ -207,7 +238,14 @@ fn resolve(all: *vec.Vec[Entry], alloc: mem.Allocator) -> material.Look {
         s.smooth = at[7]
         s.height = at[8]
         s.bump = at[9]
+        s.light_map = at[10]
+        s.opacity = at[11]
         if first >= 0 { loop k in 0..2 { s.offset[k] = e.places[first * 4 + k] s.scale[k] = e.places[first * 4 + 2 + k] } }
+        if s.light_map >= 0 {
+            // The number beside it is how strong it is, and some leave it out.
+            if s.light[0] + s.light[1] + s.light[2] <= 0.0 { s.light = [1.0; 3] }
+            s.shift = [e.places[40] - s.offset[0], s.offset[1] - e.places[41]]
+        }
         // Programs leave any number beside a picture, so the picture is taken as it is.
         if s.color >= 0 { loop k in 0..3 { s.tint[k] = 1.0 } }
         if s.rough >= 0 { s.roughness = 1.0 }
@@ -328,9 +366,16 @@ test "numbers, maps with options, and wrong files" {
     // What has no place here is at least told, and what only looks like it is not.
     let much = "newmtl a\nd 0.5\nKe 0 0.1 0\nmap_Kd -s 2 3 1 -o 0.5 a.png\nPc 0.3\nnewmtl b\nd 1.0\nTr 0.0\nKe 0 0 0\nPc 0\nPs 0.0\naniso 0\nmap_Kd -s 1 1 1 -o 0 0 a.png\nnewmtl c\nTr 1\nnewmtl d\nTr 0.25\nmap_Ke g.png\nmap_Kd -s 0 1 x.png\nmap_Pr -s 4 4 x.png\n"
     let w = materials(^much[..], "", &a) catch { panic("materials") }
-    assert(w.surfaces.ptr[0].extra == (material.TRANSPARENT | material.GLOW | material.COAT))
+    assert(w.surfaces.ptr[0].extra == (material.TRANSPARENT | material.GLOW | material.COAT) && w.surfaces.ptr[0].light[1] == 0.1)
     assert(w.surfaces.ptr[1].extra == 0 && w.surfaces.ptr[2].extra == 0 && w.surfaces.ptr[3].extra == (material.TRANSPARENT | material.GLOW | material.APART))
     assert(w.surfaces.ptr[0].scale[1] == 3.0 && w.surfaces.ptr[0].offset[0] == 0.5 && w.surfaces.ptr[0].offset[1] == 0.0 && w.surfaces.ptr[3].scale[0] == 1.0)
+    // Opacity is a number, a picture of its own, or the alpha of the color.
+    let through = "newmtl a\nd 0.25\nnewmtl b\nd 0.25\nmap_Kd c.png\nmap_d -imfchan m o.png\nnewmtl c\nmap_Kd c.png\nmap_d c.png\nnewmtl d\nmap_Kd c.png\n"
+    let y = materials(^through[..], "", &a) catch { panic("materials") }
+    assert(y.surfaces.ptr[0].cut == 0.0 && y.surfaces.ptr[0].tint[3] == 0.25 && y.surfaces.ptr[0].opacity < 0)
+    assert(y.surfaces.ptr[1].cut < 0.0 && y.surfaces.ptr[1].tint[3] == 1.0 && y.pictures.ptr[y.surfaces.ptr[1].opacity].name == "o.png")
+    assert(y.surfaces.ptr[2].opacity == y.surfaces.ptr[2].color && y.surfaces.ptr[2].extra == material.TRANSPARENT)
+    assert(y.surfaces.ptr[3].opacity < 0 && y.surfaces.ptr[3].extra == 0 && y.pictures.len == 2)
     let bad: [4]str = ["newmtl a\nKd x", "newmtl a\nKd 1 nan 1", "newmtl a\nNs 1e", "newmtl a\nPr -"]
     loop i in 0..bad.len {
         _ = materials(^bad[i][..], "", &a) catch { continue }

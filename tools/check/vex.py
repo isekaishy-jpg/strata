@@ -5,7 +5,7 @@
 The unit test of `vex.rs` writes the text and bytes of every instruction of the newer family in
 every form it has; the same text is assembled here and the bytes compared. A few pairs may
 differ and mean the same (a register copy named from the other end, `vmovq` between memory and
-a vector register, which has two encodings): those are named in SAME. At the end it prints the
+a vector register, and `vpextrw` to a register, which have two encodings each): those are named in SAME. At the end it prints the
 number of forms and the digest the test pins.
 """
 
@@ -17,7 +17,7 @@ import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 # What LLVM writes another way, meaning the same.
-SAME = [r"vmov(aps|ups|upd) ymm4, ymm14$", r"vmovaps ymm14, ymm4$", r"vmovaps [xy]mm\d+, [xy]mm\d+$", r"vmovq xmm\d+, \[", r"vmovq \["]
+SAME = [r"vmov(aps|ups|upd) ymm4, ymm14$", r"vmovaps ymm14, ymm4$", r"vmovaps [xy]mm\d+, [xy]mm\d+$", r"vmovq xmm\d+, \[", r"vmovq \[", r"vpextrw r?\w+, xmm"]
 
 
 def main():
@@ -36,10 +36,10 @@ def main():
                 ' { let (a, b) = (*t.add(i) as *const u8, *t.add(i + 1) as *const u8);\n'
                 'let s: Vec<String> = (0..b.offset_from(a)).map(|k| format!("{:02X}", *a.offset(k))).collect(); println!("{}", s.join(" ")); } } }\n')
     exe = os.path.join(work, "forms.exe")
-    built = subprocess.run(["rustc", source, "-o", exe], capture_output=True, text=True)
+    built = subprocess.run(["rustc", source, "-o", exe], capture_output=True, encoding="utf-8", errors="replace")
     if built.returncode:
         sys.exit(built.stderr[:4000])
-    theirs = subprocess.run([exe], capture_output=True, text=True).stdout.splitlines()
+    theirs = subprocess.run([exe], capture_output=True, encoding="utf-8", errors="replace").stdout.splitlines()
     wrong = [(t, ours, llvm) for (t, ours), llvm in zip(forms, theirs) if ours != llvm and not any(re.match(p, t) for p in SAME)]
     for t, ours, llvm in wrong:
         print(f"{t}\n    here {ours}\n    LLVM {llvm}")

@@ -1,0 +1,576 @@
+//! A log on disk that stays small, as an `io.Writer`: what `std.log` writes to, or anything else that
+//! writes lines.
+//!
+//! ```
+//! var file = try logfile.LogFile.open("logs/app.log", logfile.Options {}, &mem.heap)
+//! defer file.close()
+//! var logger = log.Logger.to(&file, log.Level.Info, false)
+//! ```
+//!
+//! - It writes `app.log`. When the next line would make that larger than `limit`, it is closed and named
+//!   `app.1.log`, or the number after the last, and a new `app.log` begun. `keep` of them stay, the
+//!   newest. So a program's log takes at most `limit * (keep + 1)` bytes, however long it runs and
+//!   however often it is started.
+//! - A line is in one file, whole: what is written without a line end waits in memory for the rest of
+//!   its line. One longer than `limit` is cut to fit, and says so.
+//! - Each line is handed to Windows as it is written. It is in the file then, whatever becomes of the
+//!   program; `Reach.Disk` waits until it is on the disk, whatever becomes of the machine.
+//! - Any thread may write. A second copy of the program running at once writes `app-2.log`, with
+//!   `app-2.1.log` and so on after it, and `path()` says which file it is.
+//! - Others may read the file as it is written, and rename or delete it.
+
+use std.fmt
+use std.fs
+use std.io
+use std.mem
+use std.sync
+use std.utf8
+use std.vec
+use std.win32
+test use std.log
+test use std.str as text
+test use std.testing
+
+extern "kernel32.dll" fn CreateFileW(name: ?^u16, access: u32, share: u32, security: ?*u8, disposition: u32, flags: u32, template: ?*u8) -> ?*u8
+extern "kernel32.dll" fn GetLastError() -> u32
+
+// Others may read it (1), and rename and delete it (4), and not write it.
+let SHARED: u32 = 5
+let CREATE_NEW: u32 = 1
+let OPEN_ALWAYS: u32 = 4
+let ERROR_FILE_NOT_FOUND: u32 = 2
+let ERROR_PATH_NOT_FOUND: u32 = 3
+let ERROR_ACCESS_DENIED: u32 = 5
+let ERROR_SHARING_VIOLATION: u32 = 32
+// The most copies of a program that are given files at once.
+let MOST_COPIES: i64 = 100
+// What a line that was cut to fit ends with.
+let CUT: str = " [cut]\n"
+
+/// When a line counts as written.
+up type Reach =
+    /// Windows has it: it is in the file if the program crashes or is ended, and may be lost if the
+    /// machine loses its power.
+    | System
+    /// It is on the disk. Each write waits for that, which takes hundreds of times as long.
+    | Disk
+
+up type Options = {
+    /// The most bytes in one file, at least 64.
+    limit: i64 = 1048576,
+    /// How many full files stay beside the one written.
+    keep: i64 = 4,
+    reach: Reach = Reach.System,
+}
+
+/// A log's file. It stays where it is once anything writes to it.
+up type LogFile = {
+    /// Why something could not be written, the last time. Later writes try again.
+    failure: ?fs.FsErr = null,
+    options: Options,
+    alloc: mem.Allocator,
+    // The path as it was given, before and from its extension, for the first copy.
+    stem: str,
+    extension: str,
+    // Which copy of the program this is, from 1.
+    copy: i64 = 1,
+    // Null where there is no file, for want of one that could be opened.
+    handle: ?*u8 = null,
+    size: i64 = 0,
+    // The number of the last file that was full.
+    number: i64 = 0,
+    // The start of a line whose end has not been written yet.
+    held: vec.Vec[u8],
+    lock: sync.Mutex = sync.Mutex {},
+    closed: bool = false,
+}
+
+// ---- Files ----
+
+// The path of the file with `number`, or of the one written now for 0.
+fn LogFile.named(f: *LogFile, number: i64, alloc: mem.Allocator) -> str {
+    if f.copy == 1 {
+        return if number == 0 {
+            fmt.format(alloc, "{}{}", f.stem, f.extension)
+        } else {
+            fmt.format(alloc, "{}.{}{}", f.stem, number, f.extension)
+        }
+    }
+    return if number == 0 {
+        fmt.format(alloc, "{}-{}{}", f.stem, f.copy, f.extension)
+    } else {
+        fmt.format(alloc, "{}-{}.{}{}", f.stem, f.copy, number, f.extension)
+    }
+}
+
+fn LogFile.shut(f: *LogFile) {
+    if f.handle != null { fs.File { h: f.handle }.close() }
+    f.handle = null
+}
+
+// Open `path` for this copy alone to write: null where it could not be, with Windows' reason in `why`.
+fn open_alone(path: str, how: u32, why: *u32) -> ?*u8 {
+    why.* = 0
+    let wide = utf8.wide_temp(path)
+    if wide == null { return null }
+    let h = CreateFileW(wide, win32.GENERIC_READ | win32.GENERIC_WRITE, SHARED, null, how, win32.FILE_ATTRIBUTE_NORMAL, null)
+    if (h as i64) == -1 { why.* = GetLastError() }
+    mem.free_temp(wide as ^u8)
+    return if (h as i64) == -1 { null } else { h }
+}
+
+// Find the number of the last full file, and take away those there are too many of.
+fn LogFile.count(f: *LogFile, arena: mem.Allocator) {
+    let own = f.named(0, arena)
+    var at = own.len
+    loop at > 0 && own[at - 1] != '/' && own[at - 1] != '\\' { at -= 1 }
+    let folder = if at == 0 { "." } else { own[0..at] }
+    let before = own[at..own.len - f.extension.len]
+    f.number = 0
+    var full = vec.Vec.new[i64](arena)
+    var entries = fs.read_dir(folder, arena) catch |_| { return }
+    defer entries.close()
+    loop {
+        let entry = entries.next()
+        if entry == null { break }
+        let name = entry.name
+        let digits = name.len - before.len - 1 - f.extension.len
+        if entry.is_dir || digits < 1 || digits > 18 || name[0..before.len] != before || name[before.len] != '.' || name[name.len - f.extension.len..name.len] != f.extension {
+            continue
+        }
+        var number: i64 = 0
+        loop i in before.len + 1..before.len + 1 + digits {
+            if name[i] < '0' || name[i] > '9' {
+                number = -1
+                break
+            }
+            number = number * 10 + (name[i] - '0') as i64
+        }
+        if number > 0 { full.push(number) }
+        if number > f.number { f.number = number }
+    }
+    loop i in 0..full.len {
+        if full.ptr[i] <= f.number - f.options.keep { let _ = fs.delete_file(f.named(full.ptr[i], arena)) }
+    }
+}
+
+// Write `b` where the file is, and say how much of it was: all, or nothing that counts.
+fn LogFile.put(f: *LogFile, b: []u8) -> i64 {
+    let file = fs.File { h: f.handle }
+    file.write(b) catch |e| {
+        f.failure = e
+        // What went in before it failed would be a line without its end.
+        file.set_size(f.size) catch |_| {}
+        let _ = file.seek(f.size, fs.Seek.Start) catch |_| 0
+        return 0
+    }
+    f.size += b.len
+    if f.options.reach == Reach.Disk {
+        file.sync() catch |e| {
+            f.failure = e
+            return 0
+        }
+    }
+    return b.len
+}
+
+// Go to the end of what the file has.
+fn LogFile.go_on(f: *LogFile) -> void ! fs.FsErr {
+    let file = fs.File { h: f.handle }
+    f.size = try file.size()
+    if f.size > 0 {
+        // A line cut off by the machine's going down is given its end.
+        var last: [1]u8 = [0]
+        try file.seek(f.size - 1, fs.Seek.Start)
+        try file.read(last[..])
+        if last[0] != '\n' && f.put(^"\n"[..]) == 0 { return err(fs.FsErr.WriteFailed) }
+    }
+    return ok()
+}
+
+// Open the first file no other copy of the program has, to go on at its end.
+fn LogFile.begin(f: *LogFile) -> void ! fs.FsErr {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    f.copy = 1
+    var why: u32 = 0
+    loop {
+        f.handle = open_alone(f.named(0, &arena), OPEN_ALWAYS, &why)
+        if f.handle != null { break }
+        if why != ERROR_SHARING_VIOLATION || f.copy == MOST_COPIES {
+            return err(if why == ERROR_FILE_NOT_FOUND || why == ERROR_PATH_NOT_FOUND {
+                fs.FsErr.NotFound
+            } else if why == ERROR_ACCESS_DENIED || why == ERROR_SHARING_VIOLATION {
+                fs.FsErr.Denied
+            } else {
+                fs.FsErr.OpenFailed
+            })
+        }
+        f.copy += 1
+    }
+    f.count(&arena)
+    f.go_on() catch |e| {
+        f.shut()
+        return err(e)
+    }
+    return ok()
+}
+
+// Take away the oldest full file, where there is now one too many.
+fn LogFile.forget(f: *LogFile, arena: mem.Allocator) {
+    if f.number > f.options.keep { let _ = fs.delete_file(f.named(f.number - f.options.keep, arena)) }
+}
+
+fn LogFile.empty(f: *LogFile, file: fs.File) {
+    file.set_size(0) catch |e| { f.failure = e }
+    let _ = file.seek(0, fs.Seek.Start) catch |_| 0
+    f.size = 0
+}
+
+// The file is full: name it by the next number, and begin another.
+fn LogFile.next(f: *LogFile) {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    let path = f.named(0, &arena)
+    let file = fs.File { h: f.handle }
+    if f.options.keep > 0 {
+        let full = f.named(f.number + 1, &arena)
+        fs.rename_file(path, full) catch |_| {
+            // Somebody has it open in a way that keeps its name: a copy of it is kept then.
+            fs.copy_file(path, full) catch |e| { f.failure = e }
+            f.number += 1
+            f.forget(&arena)
+            f.empty(file)
+            return
+        }
+        f.number += 1
+        f.forget(&arena)
+        // Until the new one is there the old stays open. Where another copy of the program took the name
+        // in between, this one finds itself another as the next line is written.
+        var why: u32 = 0
+        let new = open_alone(path, CREATE_NEW, &why)
+        f.shut()
+        f.handle = new
+        f.size = 0
+        return
+    }
+    f.empty(file)
+}
+
+// ---- Lines ----
+
+// Where the last line of `b` that has its end ends.
+fn line_end(b: []u8) -> i64 {
+    var n = b.len
+    loop n > 0 && b[n - 1] != '\n' { n -= 1 }
+    return n
+}
+
+// Keep the start of a line until the rest comes: no more of it than a file has room for, since a line
+// that long is cut.
+fn LogFile.hold(f: *LogFile, b: []u8) {
+    let ends = b.len > 0 && b[b.len - 1] == '\n'
+    let room = f.options.limit + 1 - f.held.len
+    if b.len <= room {
+        f.held.extend(b)
+        return
+    }
+    if room > 0 { f.held.extend(b[0..room]) }
+    if ends { f.held.push('\n') }
+}
+
+// Write `b`, whole lines, beginning another file wherever the next one would not fit: how much of it
+// was written.
+fn LogFile.lines(f: *LogFile, b: []u8) -> i64 {
+    var from: i64 = 0
+    loop from < b.len {
+        if f.handle == null {
+            f.begin() catch |e| {
+                f.failure = e
+                return from
+            }
+        }
+        let left = b[from..b.len]
+        let room = f.options.limit - f.size
+        if left.len <= room {
+            return from + f.put(left)
+        }
+        let fits = if room > 0 { line_end(left[0..room]) } else { 0 }
+        if fits > 0 {
+            if f.put(left[0..fits]) < fits { return from }
+            from += fits
+        } else if f.size == 0 {
+            // Longer than a whole file.
+            var cut = f.options.limit - CUT.len
+            loop cut > 0 && (left[cut] & 0xC0) == 0x80 { cut -= 1 }
+            if f.put(left[0..cut]) < cut || f.put(^CUT[..]) < CUT.len { return from }
+            loop b[from] != '\n' { from += 1 }
+            from += 1
+        }
+        if from < b.len { f.next() }
+    }
+    return from
+}
+
+// ---- The log ----
+
+/// Close the file. What was written without a line end is given one.
+up fn LogFile.close(f: *LogFile) {
+    f.lock.lock()
+    defer f.lock.unlock()
+    if f.closed { return }
+    if f.held.len > 0 {
+        f.held.push('\n')
+        let _ = f.lines(f.held.slice())
+    }
+    f.held.free()
+    f.shut()
+    let room = f.stem.len + f.extension.len + 1
+    f.alloc.free(f.stem.ptr, room as u64, 1)
+    f.closed = true
+}
+
+/// Open the log at `path`, to go on after what is in it. Its folder must be there.
+up fn LogFile.open(path: str, options: Options, alloc: mem.Allocator) -> LogFile ! fs.FsErr {
+    assert(options.limit >= 64 && options.keep >= 0)
+    // The extension is what follows the last dot of the name.
+    var dot = path.len
+    var i = path.len
+    loop i > 0 && path[i - 1] != '/' && path[i - 1] != '\\' {
+        i -= 1
+        if path[i] == '.' && dot == path.len && i > 0 { dot = i }
+    }
+    let kept = mem.alloc_bytes(alloc, path.len + 1)
+    mem.copy_bytes(kept, path.ptr, path.len)
+    var f = LogFile {
+        options: options,
+        alloc: alloc,
+        stem: kept[0..dot] as str,
+        extension: kept[dot..path.len] as str,
+        held: vec.Vec.new[u8](alloc),
+    }
+    f.begin() catch |e| {
+        f.close()
+        return err(e)
+    }
+    return ok(f)
+}
+
+/// The path of the file written now, in memory from `alloc`: for a second copy of the program not the
+/// one it was opened by.
+up fn LogFile.path(f: *LogFile, alloc: mem.Allocator) -> str {
+    f.lock.lock()
+    defer f.lock.unlock()
+    return f.named(0, alloc)
+}
+
+/// Write `b`, and say how much of it was: less than all of it where the file could not be written, and
+/// then `failure` says why.
+up fn LogFile.write_some(f: *LogFile, b: []u8) -> i64 {
+    f.lock.lock()
+    defer f.lock.unlock()
+    if f.closed { return 0 }
+    var from: i64 = 0
+    if f.held.len > 0 {
+        // The rest of the line that was begun.
+        loop from < b.len && (from == 0 || b[from - 1] != '\n') { from += 1 }
+        f.hold(b[0..from])
+        if from == 0 || b[from - 1] != '\n' { return b.len }
+        let done = f.lines(f.held.slice()) == f.held.len
+        f.held.clear()
+        if !done { return 0 }
+    }
+    let rest = b[from..b.len]
+    let whole = line_end(rest)
+    let wrote = f.lines(rest[0..whole])
+    if wrote < whole { return from + wrote }
+    f.hold(rest[whole..rest.len])
+    return b.len
+}
+
+// ---- Tests ----
+
+// A folder of its own for a test's files, with a name to end the path of each.
+test fn folder(name: str, arena: mem.Allocator) -> str {
+    let at = fmt.format(arena, "{}strata_logfile_{}_{}/", fs.temp_dir(arena) catch |_| "", name, win32.GetCurrentProcessId())
+    let _ = fs.remove_dir_all(at, arena) catch |_| {}
+    assert(fs.mkdir(at))
+    return at
+}
+
+test fn read(at: str, name: str, arena: mem.Allocator) -> str {
+    let path = fmt.format(arena, "{}{}", at, name)
+    var file = fs.open(path, fs.Open.Read) catch |_| { return "(none)" }
+    defer file.close()
+    let n = file.size() catch |_| 0
+    let buf = mem.alloc_bytes(arena, n + 1)
+    let got = file.read(buf[0..n]) catch |_| 0
+    return buf[0..got] as str
+}
+
+test "a line is in the file as soon as it is written" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    let at = folder("line", &arena)
+    var file = LogFile.open(fmt.format(&arena, "{}app.log", at), Options {}, &testing.alloc) catch |_| { panic("cannot open") }
+    defer file.close()
+    var logger = log.Logger.to(&file, log.Level.Info, false)
+    logger.show_time = false
+    logger.info("net", "listening")
+    logger.debug("net", "not said")
+    assert(read(at, "app.log", &arena) == "[INFO] net: listening\n")
+    // What has no line end yet waits.
+    let out: io.Writer = &file
+    assert(out.write_str("one\ntw") == 6)
+    assert(read(at, "app.log", &arena) == "[INFO] net: listening\none\n")
+    out.write_str("o")
+    out.write_str("\nthree\n")
+    assert(read(at, "app.log", &arena) == "[INFO] net: listening\none\ntwo\nthree\n")
+}
+
+test "a full file is closed whole and the newest few stay" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    let at = folder("full", &arena)
+    let path = fmt.format(&arena, "{}app.log", at)
+    // Not the log's own, and left alone.
+    fs.write_file(fmt.format(&arena, "{}app.x.log", at), ^"mine"[..]) catch |_| { panic("cannot write") }
+    var file = LogFile.open(path, Options { limit: 64, keep: 2 }, &testing.alloc) catch |_| { panic("cannot open") }
+    let out: io.Writer = &file
+    // 16 bytes a line: four fill a file to the byte.
+    loop i in 0..18 {
+        out.write_str(fmt.format(&arena, "line {:010}\n", i))
+    }
+    assert(file.failure == null)
+    assert(read(at, "app.log", &arena) == "line 0000000016\nline 0000000017\n")
+    assert(read(at, "app.4.log", &arena) == "line 0000000012\nline 0000000013\nline 0000000014\nline 0000000015\n")
+    assert(text.starts_with(read(at, "app.3.log", &arena), "line 0000000008\n"))
+    assert(read(at, "app.2.log", &arena) == "(none)" && read(at, "app.1.log", &arena) == "(none)")
+    // Many lines at once are parted between lines, and one that does not fit the rest begins a file.
+    out.write_str("a\nbb\nccc\nthis is a line of forty bytes, to the byte\nd\n")
+    assert(read(at, "app.5.log", &arena) == "line 0000000016\nline 0000000017\na\nbb\nccc\n")
+    assert(read(at, "app.log", &arena) == "this is a line of forty bytes, to the byte\nd\n")
+    file.close()
+    file.close()
+    assert(out.write_str("late\n") == 0)
+    // The next start goes on after it, in number too, and keeps what it is told to.
+    var again = LogFile.open(path, Options { limit: 64, keep: 1 }, &testing.alloc) catch |_| { panic("cannot open") }
+    defer again.close()
+    assert(read(at, "app.5.log", &arena) != "(none)" && read(at, "app.4.log", &arena) == "(none)")
+    let more: io.Writer = &again
+    more.write_str("another line, and then the end\n")
+    assert(text.ends_with(read(at, "app.6.log", &arena), "\nd\n") && read(at, "app.5.log", &arena) == "(none)")
+    assert(read(at, "app.x.log", &arena) == "mine")
+}
+
+test "a line longer than a file is cut to fit" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    let at = folder("cut", &arena)
+    var file = LogFile.open(fmt.format(&arena, "{}app.log", at), Options { limit: 64, keep: 9 }, &testing.alloc) catch |_| { panic("cannot open") }
+    defer file.close()
+    let out: io.Writer = &file
+    let long = "0123456789012345678901234567890123456789012345678901234567890123456789"
+    assert(out.write_str(fmt.format(&arena, "a\n{}\nb\n", long)) == 75)
+    assert(read(at, "app.1.log", &arena) == "a\n")
+    assert(read(at, "app.2.log", &arena) == "012345678901234567890123456789012345678901234567890123456 [cut]\n")
+    assert(read(at, "app.log", &arena) == "b\n")
+    // The same where it comes in parts; and a character is not cut in two.
+    out.write_str("0123456789012345678901234567890123456789012345678901234\xc3\xa9\xc3")
+    out.write_str("\xa9, and so on, for longer than there is room\nc\n")
+    assert(read(at, "app.4.log", &arena) == "0123456789012345678901234567890123456789012345678901234\xc3\xa9 [cut]\n")
+    assert(read(at, "app.log", &arena) == "c\n" && file.failure == null)
+}
+
+test "a second copy of the program has a file of its own" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    let at = folder("copies", &arena)
+    let path = fmt.format(&arena, "{}app.log", at)
+    var one = LogFile.open(path, Options { limit: 64 }, &testing.alloc) catch |_| { panic("cannot open") }
+    var two = LogFile.open(path, Options { limit: 64 }, &testing.alloc) catch |_| { panic("cannot open") }
+    defer two.close()
+    assert(one.path(&arena) == path && two.path(&arena) == fmt.format(&arena, "{}app-2.log", at))
+    loop i in 0..5 {
+        let _ = one.write_some(^"the first copy\n"[..])
+        let _ = two.write_some(^"the second one\n"[..])
+    }
+    assert(text.starts_with(read(at, "app.1.log", &arena), "the first") && text.starts_with(read(at, "app-2.1.log", &arena), "the second"))
+    assert(read(at, "app.log", &arena) == "the first copy\n" && read(at, "app-2.log", &arena) == "the second one\n")
+    // The name is free again once the first has ended.
+    one.close()
+    var three = LogFile.open(path, Options {}, &testing.alloc) catch |_| { panic("cannot open") }
+    defer three.close()
+    assert(three.path(&arena) == path)
+}
+
+test "what stands in the way of a full file's name" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    let at = folder("held", &arena)
+    let path = fmt.format(&arena, "{}app.log", at)
+    // The end of a line that the machine's going down left without one.
+    fs.write_file(path, ^"cut off he"[..]) catch |_| { panic("cannot write") }
+    var file = LogFile.open(path, Options { limit: 64, keep: 1, reach: Reach.Disk }, &testing.alloc) catch |_| { panic("cannot open") }
+    defer file.close()
+    // A reader that lets nobody rename the file.
+    let wide = utf8.wide_temp(path)
+    let reader = CreateFileW(wide, win32.GENERIC_READ, 3, null, 3, win32.FILE_ATTRIBUTE_NORMAL, null)
+    mem.free_temp(wide as ?^u8)
+    assert((reader as i64) != -1)
+    let long = "a line of fifty bytes, which leaves room for little\n"
+    assert(file.write_some(^long[..]) == long.len)
+    assert(file.write_some(^"and one after it\n"[..]) == 17)
+    assert(read(at, "app.1.log", &arena) == fmt.format(&arena, "cut off he\n{}", long))
+    assert(read(at, "app.log", &arena) == "and one after it\n")
+    fs.File { h: reader }.close()
+    // With none kept, a full file is begun again.
+    var bare = LogFile.open(fmt.format(&arena, "{}bare", at), Options { limit: 64, keep: 0 }, &testing.alloc) catch |_| { panic("cannot open") }
+    defer bare.close()
+    let _ = bare.write_some(^long[..])
+    let _ = bare.write_some(^"another line\n"[..])
+    assert(read(at, "bare", &arena) == "another line\n" && read(at, "bare.1", &arena) == "(none)")
+    // No folder to be in is said, and nothing is kept hold of.
+    var none = LogFile.open(fmt.format(&arena, "{}no/app.log", at), Options {}, &testing.alloc) catch |e| {
+        assert(e == fs.FsErr.NotFound)
+        return
+    }
+    none.close()
+    panic("opened in no folder")
+}
+
+test type Many = { file: *LogFile, name: u8 }
+
+test fn many(m: *Many) -> u32 {
+    var line: [24]u8 = ['.' as u8; 24]
+    line[0] = m.name
+    line[22] = m.name
+    line[23] = '\n'
+    loop i in 0..500 {
+        assert(m.file.write_some(line[..]) == 24)
+    }
+    return 0
+}
+
+test "threads write lines that stay whole" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    let at = folder("threads", &arena)
+    var file = LogFile.open(fmt.format(&arena, "{}app.log", at), Options { limit: 6000, keep: 100 }, &testing.alloc) catch |_| { panic("cannot open") }
+    var each: [4]Many = [Many { file: &file, name: 'a' }, Many { file: &file, name: 'b' }, Many { file: &file, name: 'c' }, Many { file: &file, name: 'd' }]
+    var threads: [4]sync.Thread = [sync.spawn(many, &each[0]), sync.spawn(many, &each[1]), sync.spawn(many, &each[2]), sync.spawn(many, &each[3])]
+    loop i in 0..4 { threads[i].join() }
+    file.close()
+    var seen: [4]i64 = [0; 4]
+    // 250 lines fill a file; the last of 2000 are in the eighth.
+    loop n in 1..9 {
+        let all = read(at, if n == 8 { "app.log" } else { fmt.format(&arena, "app.{}.log", n) }, &arena)
+        assert(all.len == 6000)
+        loop i in 0..250 {
+            let line = all[i * 24..i * 24 + 24]
+            assert(line[0] == line[22] && line[1] == '.' && line[23] == '\n')
+            seen[(line[0] - 'a') as i64] += 1
+        }
+    }
+    loop i in 0..4 { assert(seen[i] == 500) }
+}

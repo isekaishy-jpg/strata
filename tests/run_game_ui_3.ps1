@@ -2,8 +2,7 @@
 .SYNOPSIS
 Complete non-interactive verification runner for Game UI 3:
 - Runs workbench typecheck
-- Runs the 19-suite baseline runner (including Slug) in release & --debug
-- Runs all 4 new Game UI 3 suites (`ui_runtime`, `ui_controls_rt`, `ui_virtual`, `ui_stress`) in release & --debug
+- Runs the UI, text and vector tests in release & --debug, and the baseline examples
 - Runs all 8 Game UI 3 examples & benchmarks
 - Verifies all expected rendered PNG artifacts exist under `examples/out/game_ui_3/`
 #>
@@ -17,26 +16,11 @@ try {
     & $compiler check kit/ui/workbench.str
     if ($LASTEXITCODE -ne 0) { throw "workbench check failed" }
 
-    # 1. Baseline 19-suite runner (release & --debug + 6 baseline examples)
+    # 1. The UI, text and vector tests, and the six baseline examples
     & powershell -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'run_ui_vector_suites.ps1')
     if ($LASTEXITCODE -ne 0) { throw "baseline runner failed" }
 
-    # 2. New Game UI 3 test suites (release & --debug)
-    $new_suites = @('ui_runtime','ui_controls_rt','ui_virtual','ui_stress')
-    foreach ($suite in $new_suites) {
-        foreach ($flags in @('release','debug')) {
-            $params = @('test', "tests/$suite.str")
-            if ($flags -eq 'debug') { $params += '--debug' }
-            $lines = & $compiler @params 2>&1
-            if ($LASTEXITCODE -ne 0) {
-                $lines | Select-Object -Last 15
-                throw "$suite $flags failed"
-            }
-            Write-Output "$suite $flags $($lines[-1])"
-        }
-    }
-
-    # 3. Game UI 3 examples, applications, benchmarks & Codex handoff fixture
+    # 2. Game UI 3 examples, applications, benchmarks & Codex handoff fixture
     $apps = @(
         'examples/ui_runtime_min.str',
         'examples/ui_control_gallery.str',
@@ -60,7 +44,7 @@ try {
         }
     }
 
-    # 4. Verify all expected rendered PNG artifacts exist and are non-empty
+    # 3. Verify all expected rendered PNG artifacts exist and are non-empty
     $expected_pngs = @(
         'examples/out/game_ui_3/runtime_min_frame1.png',
         'examples/out/game_ui_3/runtime_min_frame2.png',

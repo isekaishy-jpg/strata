@@ -1,0 +1,321 @@
+//! The shape of chance as a list shows it, where no formula is known: a smooth curve, the list's own steps, or bars.
+//!
+//!     let w = density.width(alloc, xs)                 // how wide to smooth, from the list; null if all are equal
+//!     var d = density.Density.of(alloc, xs, w)
+//!     d.at(3.0)  d.below(3.0)                          // how thick the numbers lie there, and the share below
+//!     let c = density.Cloud.of(alloc, points)          // the same in two directions or more
+//!     let s = density.Steps.of(alloc, xs)              // no smoothing: the share of the list at or below
+//!     density.bars(xs, 0.0, 10.0, counts[..])          // how many in each of equal steps
+//!
+//! For what is measured without end, `stats/histogram`.
+
+use std.math
+use std.mem
+use std.sort
+use kit.math.fourier.cosine
+use kit.math.solve.root
+use kit.math.special
+use kit.math.stats
+
+fn order(a: f64, b: f64) -> i64 { return if a < b { -1 } else if a > b { 1 } else { 0 } }
+// Of a sorted list, how many are less than `x`.
+fn before(at: []f64, x: f64) -> i64 {
+    var (lo, hi) = (0, at.len)
+    loop lo < hi {
+        let m = (lo + hi) / 2
+        if at[m] < x { lo = m + 1 } else { hi = m }
+    }
+    return lo
+}
+
+// ---------------------------------------------------------------------------
+// Steps
+// ---------------------------------------------------------------------------
+
+/// A list in order: the shape that is the list itself.
+up type Steps = { at: []f64 }
+up fn Steps.of(alloc: mem.Allocator, xs: []f64) -> Steps {
+    let at = mem.alloc_array[f64](alloc, xs.len)[0..xs.len]
+    loop i, x in xs { at[i] = x }
+    sort.quicksort(at, order)
+    return Steps { at }
+}
+up fn Steps.free(s: *Steps, alloc: mem.Allocator) { mem.free_array[f64](alloc, s.at.ptr, s.at.len) }
+/// The share of them at or below `x`.
+up fn Steps.below(s: *Steps, x: f64) -> f64 {
+    var (lo, hi) = (0, s.at.len)
+    loop lo < hi {
+        let m = (lo + hi) / 2
+        if s.at[m] <= x { lo = m + 1 } else { hi = m }
+    }
+    return lo as f64 / s.at.len as f64
+}
+/// How far at most, with a sureness of `level`, the share of what the list was drawn from is from `below`, anywhere (Dvoretzky, Kiefer and Wolfowitz').
+up fn Steps.reach(s: *Steps, level: f64) -> f64 { return math.sqrt(math.ln(2.0 / (1.0 - level)) / (2.0 * s.at.len as f64)) }
+
+// ---------------------------------------------------------------------------
+// Bars
+// ---------------------------------------------------------------------------
+
+/// How many of `xs` lie in each of `out.len` equal steps from `lo` to `hi`; `hi` itself is in the last. Added to what `out` holds. Gives how many lie outside or are NaN.
+up fn bars(xs: []f64, lo: f64, hi: f64, out: []i64) -> i64 {
+    let fine = hi > lo && out.len > 0
+    assert(fine)
+    let by = out.len as f64 / (hi - lo)
+    var outside = 0
+    loop x in xs {
+        if x >= lo && x <= hi { out[math.min(((x - lo) * by) as i64, out.len - 1)] += 1 } else { outside += 1 }
+    }
+    return outside
+}
+/// The same in two directions: `out[i * size[1] + j]` is for step `i` of the first and `j` of the second.
+up fn squares(points: [][2]f64, lo: [2]f64, hi: [2]f64, size: [2]i64, out: []i64) -> i64 {
+    let fine = hi[0] > lo[0] && hi[1] > lo[1] && size[0] > 0 && size[1] > 0 && out.len == size[0] * size[1]
+    assert(fine)
+    let by = [size[0] as f64 / (hi[0] - lo[0]), size[1] as f64 / (hi[1] - lo[1])]
+    var outside = 0
+    loop p in points {
+        if p[0] >= lo[0] && p[0] <= hi[0] && p[1] >= lo[1] && p[1] <= hi[1] {
+            let (i, j) = (math.min(((p[0] - lo[0]) * by[0]) as i64, size[0] - 1), math.min(((p[1] - lo[1]) * by[1]) as i64, size[1] - 1))
+            out[i * size[1] + j] += 1
+        } else { outside += 1 }
+    }
+    return outside
+}
+/// How many bars show a list's shape best from its least to its greatest: each twice the middle half wide over the third root of how many there are (Freedman and Diaconis'), 1 to 10,000.
+up fn good_bars(alloc: mem.Allocator, xs: []f64) -> i64 {
+    if xs.len < 2 { return 1 }
+    var s = Steps.of(alloc, xs)
+    defer s.free(alloc)
+    let (a, b) = (stats.quantile_sorted(s.at, 0.25), stats.quantile_sorted(s.at, 0.75))
+    let all = s.at[xs.len - 1] - s.at[0]
+    if a == null || b == null || !(all > 0.0) { return 1 }
+    // Where half of all are one number, Sturges' rule.
+    if !(b > a) { return math.ceil(math.log2(xs.len as f64)) as i64 + 1 }
+    return math.clamp(math.ceil(all / (2.0 * (b - a)) * math.cbrt(xs.len as f64)), 1.0, 10000.0) as i64
+}
+
+// ---------------------------------------------------------------------------
+// A smooth curve
+// ---------------------------------------------------------------------------
+
+let CELLS: i64 = 4096
+// The square of the width, over the whole's, less what it should be if it were that (Botev's way): 0 where it fits itself.
+up type Fits = { count: f64, squares: []f64 }
+up fn Fits.at(f: *Fits, t: f64) -> f64 {
+    // How bent the curve is of an order, smoothed by `t`.
+    let bent = fn(squares: []f64, order: i64, t: f64) -> f64 {
+        var sum = 0.0
+        loop i, a in squares {
+            let k = (i + 1) as f64 * math.PI
+            let e = k * k * t
+            if e > 700.0 { break }
+            var p = a
+            loop _ in 0..order { p *= k * k }
+            sum += p * math.exp(-e)
+        }
+        return 2.0 * sum
+    }
+    var b = bent(f.squares, 7, t)
+    var s = 6
+    loop s >= 2 {
+        var odd = 1.0
+        loop i in 1..s { odd *= (2 * i + 1) as f64 }
+        let by = (1.0 + math.pow(0.5, s as f64 + 0.5)) / 3.0
+        b = bent(f.squares, s, math.pow(2.0 * by * odd / (math.sqrt(math.TAU) * f.count * b), 2.0 / (3.0 + 2.0 * s as f64)))
+        s -= 1
+    }
+    return t - math.pow(2.0 * f.count * math.sqrt(math.PI) * b, -0.4)
+}
+/// How wide a bell to put on each number so that the curve comes nearest to what the list was drawn from: found from the list, whatever its shape, also with several heads (Botev's). From some 50 numbers on; for fewer,
+/// or where that finds none, by a rule for shapes near a normal one (Silverman's). Null for fewer than 2 or if all are equal.
+up fn width(alloc: mem.Allocator, xs: []f64) -> ?f64 {
+    var (lo, hi) = (math.INF, -math.INF)
+    loop x in xs {
+        lo = math.min(lo, x)
+        hi = math.max(hi, x)
+    }
+    let v = stats.sample_deviation(xs)
+    if v == null || !(hi > lo) || !math.is_finite(hi - lo) { return null }
+    var s = Steps.of(alloc, xs)
+    defer s.free(alloc)
+    let n = xs.len as f64
+    let (a, b) = (stats.quantile_sorted(s.at, 0.25), stats.quantile_sorted(s.at, 0.75))
+    if a == null || b == null { return null }
+    let rule = 0.9 * (if b > a { math.min(v, (b - a) / 1.34) } else { v }) * math.pow(n, -0.2)
+    if xs.len < 50 { return rule }
+    // How many are in each of many cells, as waves; equal ones count once for how many there truly are to go by.
+    let all = 1.2 * (hi - lo)
+    let start = lo - 0.1 * (hi - lo)
+    let room = mem.alloc_array[f64](alloc, CELLS)
+    defer mem.free_array[f64](alloc, room, CELLS)
+    let row = room[0..CELLS]
+    loop i in 0..CELLS { row[i] = 0.0 }
+    var kinds = 1.0
+    loop i, x in s.at {
+        row[math.min(((x - start) / all * CELLS as f64) as i64, CELLS - 1)] += 1.0 / n
+        if i > 0 && x != s.at[i - 1] { kinds += 1.0 }
+    }
+    var plan = cosine.Plan.new[f64](alloc, CELLS)
+    defer plan.free()
+    plan.forward(row)
+    // By its first, the sum of all, which is 1.
+    let one = row[0]
+    loop i in 1..CELLS { row[i] = row[i] / one * row[i] / one }
+    var f = Fits { count: kinds, squares: row[1..] }
+    // The least where it is 0: outward till it turns.
+    var end = 1e-7
+    loop end < 0.1 && !(f.at(end) > 0.0) { end *= 2.0 }
+    let t = root.between(&f, 0.0, end)
+    return if t == null || !(t > 0.0) { rule } else { math.sqrt(t) * all }
+}
+
+/// A bell of the same width on each number of a list, all together 1.
+up type Density = { list: Steps, width: f64 }
+up fn Density.of(alloc: mem.Allocator, xs: []f64, width: f64) -> Density {
+    let fine = width > 0.0
+    assert(fine)
+    return Density { list: Steps.of(alloc, xs), width }
+}
+up fn Density.free(d: *Density, alloc: mem.Allocator) { d.list.free(alloc) }
+/// How thick the numbers lie at `x`. It looks at those within 9 widths only.
+up fn Density.at(d: *Density, x: f64) -> f64 {
+    let at = d.list.at
+    let near = at[before(at, x - 9.0 * d.width)..before(at, x + 9.0 * d.width)]
+    let by = 1.0 / d.width
+    // Four at a time, and what is left one by one.
+    var sums: [4]f64 = [0.0; 4]
+    var i = 0
+    loop i + 4 <= near.len {
+        let z = ((^near[i] as ^[4]f64)[0] - x) * by
+        sums += math.exp(z * z * -0.5)
+        i += 4
+    }
+    var sum = sums[0] + sums[1] + sums[2] + sums[3]
+    loop y in near[i..] {
+        let z = (y - x) * by
+        sum += math.exp(-0.5 * z * z)
+    }
+    return sum / (math.sqrt(math.TAU) * d.width * at.len as f64)
+}
+/// The share below `x`.
+up fn Density.below(d: *Density, x: f64) -> f64 {
+    let at = d.list.at
+    let (a, b) = (before(at, x - 9.0 * d.width), before(at, x + 9.0 * d.width))
+    var sum = a as f64
+    loop y in at[a..b] { sum += special.normal_cdf((x - y) / d.width) }
+    return sum / at.len as f64
+}
+
+// `x` where the cloud is round and 1 wide: `turn` undone.
+fn round[N: i64](turn: [N][N]f64, x: [N]f64) -> [N]f64 {
+    var d = x
+    loop i in 0..N {
+        loop k in 0..i { d[i] -= turn[i][k] * d[k] }
+        d[i] /= turn[i][i]
+    }
+    return d
+}
+/// The same in `N` directions: a bell on each point, shaped as the whole cloud is and smaller by a rule for clouds near a normal one (Scott's).
+/// `at` holds the points in the cloud's own measure, four together, and `turn` brings one there.
+up type Cloud[N: i64] = { at: [][N][4]f64, turn: [N][N]f64, whole: f64 }
+/// Null for no more than `N` points, or if they lie flat.
+up fn Cloud.of[N: i64](alloc: mem.Allocator, points: [][N]f64) -> ?Cloud[N] {
+    let n = points.len as f64
+    if points.len <= N { return null }
+    var middle: [N]f64 = [0.0; N]
+    loop p in points { middle += (p - middle) / n }
+    // Not quite the mean yet, which the second time round makes it.
+    var rest: [N]f64 = [0.0; N]
+    loop p in points { rest += (p - middle) / n }
+    middle += rest
+    var spread: [N][N]f64 = [[0.0; N]; N]
+    loop p in points {
+        let d = p - middle
+        loop i in 0..N { spread[i] += d * (d[i] / (n - 1.0)) }
+    }
+    let by = math.pow(n, -1.0 / (N + 4) as f64)
+    // Its root as a triangle, turned about on the way: what makes the cloud round.
+    var (turn, whole) = ([[0.0; N]; N], 1.0)
+    loop j in 0..N {
+        let least = spread[j][j]
+        var s = least
+        loop k in 0..j { s -= turn[j][k] * turn[j][k] }
+        if !(s > 1e-14 * least) { return null }
+        let d = math.sqrt(s)
+        whole *= d * by * math.sqrt(math.TAU)
+        loop i in j + 1..N {
+            var t = spread[i][j]
+            loop k in 0..j { t -= turn[i][k] * turn[j][k] }
+            turn[i][j] = t / d
+        }
+        turn[j][j] = d
+    }
+    loop i in 0..N { turn[i] *= by }
+    let count = (points.len + 3) / 4
+    let at = mem.alloc_array[[N][4]f64](alloc, count)[0..count]
+    // Past the last one endlessly far, where nothing is.
+    loop i in 0..4 * count {
+        let y = if i < points.len { round(turn, points[i]) } else { [math.INF; N] }
+        loop k in 0..N { at[i / 4][k][i % 4] = y[k] }
+    }
+    return Cloud[N] { at, turn, whole: 1.0 / (whole * n) }
+}
+up fn Cloud.free[N: i64](c: *Cloud[N], alloc: mem.Allocator) { mem.free_array[[N][4]f64](alloc, c.at.ptr, c.at.len) }
+/// How thick the points lie at `x`. In the time of a look at each.
+up fn Cloud.at[N: i64](c: *Cloud[N], x: [N]f64) -> f64 {
+    let y = round(c.turn, x)
+    var sums: [4]f64 = [0.0; 4]
+    loop i in 0..c.at.len {
+        let four = ^c.at[i]
+        var far: [4]f64 = [0.0; 4]
+        loop k in 0..N {
+            let d = four[0][k] - y[k]
+            far += d * d
+        }
+        sums += math.exp(far * -0.5)
+    }
+    return (sums[0] + sums[1] + sums[2] + sums[3]) * c.whole
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.testing
+
+test fn near(got: f64, want: f64, off: f64) -> bool { return math.abs(got - want) <= off * math.abs(want) }
+test let X: [80]f64 = [-0.8, 0.24, -1.66, 0.66, 1.14, -0.45, 0.43, 0.25, -0.39, -0.86, -2.03, 1.41, -0.05, 2.52, 0.83, 0.28, -0.66, 1.39, -0.51, 1.57, -0.4, 0.19, -1.52, 2.34, -0.09, -0.39, 0.81, -0.89, 0.77, -1.17, 0.55, -1.04, -1.84, -0.59, -1.46, 0.55, 0.02, 0.51, 0.09, -0.35, 8.01, 8.53, 7.91, 7.62, 7.52, 7.89, 7.63, 8.94, 7.41, 7.46, 7.85, 8.33, 7.87, 7.52, 7.6, 7.82, 8.49, 7.51, 7.95, 7.69, 8.16, 8.2, 7.27, 9.19, 8.09, 7.75, 7.55, 7.87, 8.02, 8.3, 8.0, 8.24, 7.2, 7.62, 7.5, 8.08, 8.23, 7.27, 7.92, 8.36]
+test "a smooth curve" {
+    let w = width(&testing.alloc, X[..])
+    let v = width(&testing.alloc, X[0..20])
+    // Botev's way in NumPy; two narrow heads, for which the rule for one would be four times as wide.
+    assert(w != null && near(w, 0.36089630298962966, 1e-9) && v != null && near(v, 0.5367779968131944, 1e-12))
+    var d = Density.of(&testing.alloc, X[..], w)
+    defer d.free(&testing.alloc)
+    // By SciPy.
+    assert(near(d.at(0.5), 0.16788243286633206, 1e-9) && near(d.at(4.0), 3.432056521955332e-06, 1e-7) && near(d.below(7.7), 0.6846805095136548, 1e-9) && d.at(99.0) == 0.0 && d.below(99.0) == 1.0)
+    assert(width(&testing.alloc, X[0..1]) == null && width(&testing.alloc, [1.0; 60][..]) == null)
+}
+test "a cloud" {
+    let p = [[0.92, -0.34], [0.56, 0.61], [-0.44, 1.31], [-1.12, -0.89], [0.45, 0.47], [-0.17, 1.0], [1.45, 1.6], [1.0, 0.56], [-1.16, 1.05], [-0.96, 1.21], [-0.13, 0.11], [-0.17, 0.67]]
+    let c = Cloud.of(&testing.alloc, p[..])
+    // By SciPy.
+    assert(c != null)
+    var d = c
+    defer d.free(&testing.alloc)
+    assert(near(d.at([0.0, 0.0]), 0.1246363411629641, 1e-12) && near(d.at([1.0, -0.5]), 0.057015605117128644, 1e-12) && near(d.at([4.0, 4.0]), 5.0881953914503866e-11, 1e-11))
+    let flat = [[1.0, 2.0], [2.0, 4.0], [3.0, 6.0], [5.0, 10.0]]
+    assert(Cloud.of(&testing.alloc, flat[..]) == null && Cloud.of(&testing.alloc, p[0..2]) == null)
+}
+test "steps and bars" {
+    var s = Steps.of(&testing.alloc, [3.0, 1.0, 2.0, 2.0][..])
+    defer s.free(&testing.alloc)
+    assert(s.below(0.9) == 0.0 && s.below(1.0) == 0.25 && s.below(2.0) == 0.75 && s.below(5.0) == 1.0 && near(s.reach(0.95), 0.6790507578703097, 1e-14))
+    var h: [8]i64 = [0; 8]
+    // By NumPy.
+    assert(bars(X[..], -1.0, 9.0, h[..]) == 8 && h == [17, 13, 3, 0, 0, 0, 15, 24] && good_bars(&testing.alloc, X[..]) == 4)
+    let p = [[0.92, -0.34], [0.56, 0.61], [-0.44, 1.31], [-1.12, -0.89], [0.45, 0.47], [-0.17, 1.0], [1.45, 1.6], [1.0, 0.56], [-1.16, 1.05], [-0.96, 1.21], [-0.13, 0.11], [-0.17, 0.67]]
+    var g: [6]i64 = [0; 6]
+    assert(squares(p[..], [-1.0, -1.0], [2.0, 1.0], [3, 2], g[..]) == 5 && g == [0, 3, 1, 2, 0, 1])
+}

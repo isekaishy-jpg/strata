@@ -615,7 +615,9 @@ up fn Socket.accept(listener: Socket) -> Socket ! NetErr {
 }
 
 // Begin connecting without waiting: the socket, not blocking.
-fn begin(a: Addr) -> u64 ! NetErr {
+fn begin(to: Addr) -> u64 ! NetErr {
+    // An IPv6 socket reaches IPv6 alone.
+    let a = unmapped(to)
     let fd = ws.socket(if a.v6 { IPV6 } else { IPV4 }, STREAM, TCP)
     if fd == NONE { return err(failed(NetErr.SocketFailed)) }
     if !set_blocking(fd, false) {
@@ -885,7 +887,7 @@ up fn UdpSocket.set_broadcast(s: UdpSocket, on: bool) -> void ! NetErr {
 up fn UdpSocket.send_to(s: UdpSocket, data: []u8, to: Addr) -> i64 ! NetErr {
     // One cut short would be another datagram.
     if data.len > 65535 { return err(NetErr.SendFailed) }
-    var raw = to_raw(to, s.v6)
+    var raw = to_raw(unmapped(to), s.v6)
     let n = ws.sendto(s.fd, data.ptr, data.len as i32, 0, &raw as *u8, raw_len(s.v6))
     if n < 0 { return err(failed(NetErr.SendFailed)) }
     return ok(n as i64)
@@ -1047,7 +1049,7 @@ test "net tcp loopback roundtrip, with nothing started first" {
     assert(error_of(run_tcp()) == null)
     assert(testing.printed() == "ping from Strata\npong from WinSock2\n")
     // Nor stopped by a program's own start and end of it.
-    init() catch { assert(false) }
+    try init()
     cleanup()
     assert(error_of(run_tcp()) == null)
 }
@@ -1117,8 +1119,7 @@ test fn why_not(r: Socket ! NetErr) -> ?NetErr {
 
 test "failures are told apart" {
     // A port that was free a moment ago.
-    let listener = tcp_listen(0) catch { assert(false)
-    return }
+    let listener = try tcp_listen(0)
     let port = listener.local_port()
     assert(is(why_not(tcp_listen(port)), NetErr.AddrInUse))
     listener.close()
@@ -1143,14 +1144,11 @@ test "failures are told apart" {
 test "a name looked up, and an address written out" {
     var a = mem.Arena.pages(1 << 16)
     defer a.destroy()
-    let here = resolve("localhost", 80, &a) catch { assert(false)
-    return }
+    let here = try resolve("localhost", 80, &a)
     loop x in here { assert(x == loopback_v4(80) || x == loopback_v6(80)) }
-    let four = resolve("10.1.2.3", 7, &a) catch { assert(false)
-    return }
+    let four = try resolve("10.1.2.3", 7, &a)
     assert(four.len == 1 && four[0] == ipv4_addr(10, 1, 2, 3, 7))
-    let six = resolve("fe80::1%5", 7, &a) catch { assert(false)
-    return }
+    let six = try resolve("fe80::1%5", 7, &a)
     assert(six.len == 1 && is(parse_addr("[fe80::1%5]:7"), six[0]))
 }
 
@@ -1164,35 +1162,46 @@ test "a host's addresses take turns by kind, and one that does not work costs li
     assert(interleave(mixed[3..5], &order) == 2 && order[0].port == 4 && interleave(mixed[0..0], &order) == 0)
 
     // Nothing listens at the first two; Windows takes two seconds to say so.
-    let listener = tcp_listen(0) catch { assert(false)
-    return }
+    let listener = try tcp_listen(0)
     defer listener.close()
-    let gone = tcp_listen(0) catch { assert(false)
-    return }
+    let gone = try tcp_listen(0)
     let dead = gone.local_port()
     gone.close()
     let three = [loopback_v6(dead), loopback_v4(dead), loopback_v4(listener.local_port())]
     let t = time.now_ns()
-    let s = race(three[..], deadline(10_000)) catch { assert(false)
-    return }
+    let s = try race(three[..], deadline(10_000))
     defer s.close()
     assert(s.peer_addr().port == listener.local_port())
     assert(time.now_ns() - t >= 490_000_000 && time.now_ns() - t < 1_900_000_000)
     assert(is(why_not(race(three[0..2], deadline(20_000))), NetErr.Refused) && is(why_not(race(three[0..2], deadline(300))), NetErr.TimedOut))
     // The listener is on IPv4 alone, and `localhost` may be IPv6 first.
-    let d = dial("localhost", listener.local_port(), 10_000) catch { assert(false)
-    return }
+    let d = try dial("localhost", listener.local_port(), 10_000)
     d.close()
 }
 
-test "a socket is a writer and a reader, and keeps why it failed" {
-    let listener = tcp_listen(0) catch { assert(false)
-    return }
+test "bug435 an IPv4 address written as IPv6 is reached" {
+    let listener = try tcp_listen(0)
     defer listener.close()
-    var client = tcp_connect_loopback(listener.local_port()) catch { assert(false)
-    return }
-    var conn = listener.accept() catch { assert(false)
-    return }
+    let read = parse_addr("[::ffff:127.0.0.1]:1")
+    assert(read != null)
+    var to = read
+    to.port = listener.local_port()
+    var client = try connect(to, 5000)
+    client.close()
+    let a = try udp_bind(0)
+    defer a.close()
+    to.port = a.local_port()
+    assert(try a.send_to("mapped", to) == 6)
+    var buf: [16]u8 = [0; 16]
+    let got = try a.recv_within(buf[..], 5000)
+    assert(got != null && got.data as str == "mapped")
+}
+
+test "a socket is a writer and a reader, and keeps why it failed" {
+    let listener = try tcp_listen(0)
+    defer listener.close()
+    var client = try tcp_connect_loopback(listener.local_port())
+    var conn = try listener.accept()
     let w: io.Writer = &client
     assert(w.write_str("through an interface") == 20)
     let r: io.Reader = &conn
@@ -1309,22 +1318,18 @@ test fn send_much(s: *Sender) -> u32 {
 }
 
 test "the whole of much more than one call takes" {
-    let listener = tcp_listen(0) catch { assert(false)
-    return }
+    let listener = try tcp_listen(0)
     defer listener.close()
-    let client = tcp_connect_loopback(listener.local_port()) catch { assert(false)
-    return }
+    let client = try tcp_connect_loopback(listener.local_port())
     defer client.close()
-    let conn = listener.accept() catch { assert(false)
-    return }
+    let conn = try listener.accept()
     defer conn.close()
     var job = Sender { to: client }
     var t = sync.spawn(send_much, &job)
     var buf: [40000]u8 = [0; 40000]
     var at: i64 = 0
     loop {
-        let got = conn.recv(buf[..]) catch { assert(false)
-        return }
+        let got = try conn.recv(buf[..])
         if got.len == 0 { break }
         loop i, c in got { assert(c == ((at + i) *% 31 >> 3) as u8) }
         at += got.len

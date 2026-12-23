@@ -1,0 +1,322 @@
+//! Smooth curves and surfaces near their points and not through them, with weights where asked, as drawing programs
+//! keep them (*B-splines* and *NURBS*).
+//!
+//!     let c = bspline.Bspline[3] { degree: 3, points, knots }
+//!     c.at(0.5)
+//!
+//! The *knots* are the places where one piece goes over into the next, rising, `points.len + degree + 1` of them. The
+//! curve is there from `knots[degree]` to `knots[points.len]`. Where each knot is there once it is as smooth as
+//! its degree less one, and each time more takes one from that; as often as the degree makes it go through a
+//! point, and one more at both ends, as `even` gives them, has it begin and end at its end points.
+
+use std.math
+use kit.math.curve
+
+/// The highest degree there is room for.
+up let MOST: i64 = 15
+
+/// Views of the caller's rows, which are to stay as long as it does. No `weights` are all 1; one twice as great pulls
+/// the curve twice as hard to its point.
+up type Bspline[N: i64] = { degree: i64, points: [][N]f64, knots: []f64, weights: ?[]f64 = null }
+
+/// Knots from 0 to 1, evenly, with the ends as often as makes a curve of `n` points begin at its first and end at its
+/// last. `out` has room for `n + degree + 1`.
+up fn even(n: i64, degree: i64, out: []f64) -> []f64 {
+    assert(n > degree && degree >= 1 && out.len >= n + degree + 1)
+    loop i in 0..n + degree + 1 { out[i] = math.clamp((i - degree) as f64 / (n - degree) as f64, 0.0, 1.0) }
+    return out[0..n + degree + 1]
+}
+/// Knots from 0 to `n`, evenly, for a curve that goes round: its points are to be followed by the first `degree` of
+/// them again, `n + degree` in all. It is there from 0 to `n`. `out` has room for `n + 2 degree + 1`.
+up fn ring(n: i64, degree: i64, out: []f64) -> []f64 {
+    assert(out.len >= n + 2 * degree + 1)
+    loop i in 0..n + 2 * degree + 1 { out[i] = (i - degree) as f64 }
+    return out[0..n + 2 * degree + 1]
+}
+
+// The knot that `u` is after, among those the curve is between.
+fn span(knots: []f64, degree: i64, n: i64, u: f64) -> i64 {
+    var (lo, hi) = (degree, n)
+    loop hi - lo > 1 {
+        let middle = (lo + hi) / 2
+        if knots[middle] <= u { lo = middle } else { hi = middle }
+    }
+    // The end of the last piece belongs to it, and pieces of no length to none.
+    loop lo > degree && knots[lo] >= knots[lo + 1] { lo -= 1 }
+    return lo
+}
+
+/// How much each of the `degree + 1` points from `first` on counts at `u`, and how fast that changes.
+up type Shares = { first: i64, at: [16]f64, slope: [16]f64 }
+up fn shares(knots: []f64, degree: i64, n: i64, given: f64) -> Shares {
+    assert(degree >= 1 && degree <= MOST && n > degree && knots.len >= n + degree + 1)
+    let u = math.clamp(given, knots[degree], knots[n])
+    let k = span(knots, degree, n, u)
+    var out = Shares { first: k - degree, at: [0.0; 16], slope: [0.0; 16] }
+    // Cox and de Boor's, a degree higher each time.
+    var (b, left, right) = ([0.0; 16], [0.0; 16], [0.0; 16])
+    b[0] = 1.0
+    loop j in 1..degree + 1 {
+        left[j] = u - knots[k + 1 - j]
+        right[j] = knots[k + j] - u
+        if j == degree {
+            // The slopes are differences of the shares of a degree less.
+            var before = 0.0
+            loop r in 0..j {
+                let part = b[r] / (right[r + 1] + left[j - r]) * degree as f64
+                out.slope[r] = before - part
+                before = part
+            }
+            out.slope[j] = before
+        }
+        var saved = 0.0
+        loop r in 0..j {
+            let t = b[r] / (right[r + 1] + left[j - r])
+            b[r] = saved + right[r + 1] * t
+            saved = left[j - r] * t
+        }
+        b[j] = saved
+    }
+    out.at = b
+    return out
+}
+
+/// The point at `u`; outside, the nearer end's.
+up fn Bspline.at[N: i64](c: *Bspline[N], u: f64) -> [N]f64 {
+    let s = shares(c.knots, c.degree, c.points.len, u)
+    var (sum, under) = ([0.0; N], 0.0)
+    let weights = c.weights
+    if weights == null {
+        loop i in 0..c.degree + 1 { sum = sum + c.points[s.first + i] * s.at[i] }
+        return sum
+    }
+    loop i in 0..c.degree + 1 {
+        let w = weights[s.first + i] * s.at[i]
+        sum = sum + c.points[s.first + i] * w
+        under += w
+    }
+    return sum / under
+}
+/// Which way it goes at `u`, and how far for each 1 of it.
+up fn Bspline.tangent[N: i64](c: *Bspline[N], u: f64) -> [N]f64 {
+    let s = shares(c.knots, c.degree, c.points.len, u)
+    var (sum, under, rise, under_rise) = ([0.0; N], 0.0, [0.0; N], 0.0)
+    let weights = c.weights
+    loop i in 0..c.degree + 1 {
+        let w = if weights == null { 1.0 } else { weights[s.first + i] }
+        sum = sum + c.points[s.first + i] * (w * s.at[i])
+        rise = rise + c.points[s.first + i] * (w * s.slope[i])
+        under += w * s.at[i]
+        under_rise += w * s.slope[i]
+    }
+    return (rise - sum * (under_rise / under)) / under
+}
+
+/// The same curve with one more knot at `u`, and so with one point more: for more to pull at, or, as often as the degree,
+/// to cut it there. Both rows have room for one more than there are.
+up fn Bspline.insert[N: i64](c: *Bspline[N], u: f64, points: [][N]f64, knots: []f64, weights: []f64) -> Bspline[N] {
+    let (n, p) = (c.points.len, c.degree)
+    let on_it = u >= c.knots[p] && u <= c.knots[n]
+    assert(on_it && points.len > n && knots.len >= n + p + 2)
+    let k = span(c.knots, p, n, u)
+    let old = c.weights
+    if old != null { assert(weights.len > n) }
+    loop i in 0..n + 1 {
+        let t = if i <= k - p { 1.0 } else if i > k { 0.0 } else { (u - c.knots[i]) / (c.knots[i + p] - c.knots[i]) }
+        let (a, b) = (if t == 0.0 { i - 1 } else { i }, if t == 1.0 { i } else { i - 1 })
+        if old == null { points[i] = if a == b { c.points[a] } else { c.points[a] * t + c.points[b] * (1.0 - t) } } else {
+            let w = if a == b { old[a] } else { old[a] * t + old[b] * (1.0 - t) }
+            points[i] = if a == b { c.points[a] } else { (c.points[a] * (t * old[a]) + c.points[b] * ((1.0 - t) * old[b])) / w }
+            weights[i] = w
+        }
+    }
+    loop i in 0..k + 1 { knots[i] = c.knots[i] }
+    knots[k + 1] = u
+    loop i in k + 1..n + p + 1 { knots[i + 1] = c.knots[i] }
+    return Bspline[N] { degree: p, points: points[0..n + 1], knots: knots[0..n + p + 2], weights: if old == null { null } else { weights[0..n + 1] } }
+}
+
+/// How many pieces it has: stretches between two knots that are not the same.
+up fn Bspline.pieces[N: i64](c: *Bspline[N]) -> i64 {
+    var n = 0
+    loop i in c.degree..c.points.len { n += (c.knots[i] < c.knots[i + 1]) as i64 }
+    return n
+}
+fn Bspline.polar[N: i64](c: *Bspline[N], k: i64, at: [3]f64) -> [N]f64 {
+    let p = c.degree
+    var d: [4][N]f64 = [[0.0; N]; 4]
+    loop j in 0..p + 1 { d[j] = c.points[k - p + j] }
+    loop r in 1..p + 1 {
+        var j = p
+        loop j >= r {
+            let (lo, hi) = (c.knots[j + k - p], c.knots[j + 1 + k - r])
+            let t = (at[r - 1] - lo) / (hi - lo)
+            d[j] = d[j - 1] * (1.0 - t) + d[j] * t
+            j -= 1
+        }
+    }
+    return d[p]
+}
+// What the piece after the knot `k` is at (u, v, w), one place for each degree (de Boor's, *blossoming*): of a lesser
+// degree the mean over which of the three are used, which is what raises the degree.
+fn Bspline.blossom[N: i64](c: *Bspline[N], k: i64, u: f64, v: f64, w: f64) -> [N]f64 {
+    let p = c.degree
+    if p == 1 { return (c.polar(k, [u, 0.0, 0.0]) + c.polar(k, [v, 0.0, 0.0]) + c.polar(k, [w, 0.0, 0.0])) / 3.0 }
+    if p == 2 { return (c.polar(k, [u, v, 0.0]) + c.polar(k, [u, w, 0.0]) + c.polar(k, [v, w, 0.0])) / 3.0 }
+    return c.polar(k, [u, v, w])
+}
+/// Its pieces as curves, exactly, in `out`; null where there are none that are the same: it has weights, or a degree
+/// above three.
+up fn Bspline.to_curves[N: i64](c: *Bspline[N], out: []curve.Curve[N]) -> ?[]curve.Curve[N] {
+    if c.weights != null || c.degree > 3 { return null }
+    var n = 0
+    loop i in c.degree..c.points.len {
+        let (a, b) = (c.knots[i], c.knots[i + 1])
+        if a >= b { continue }
+        // By its ends and slopes, those of the piece itself also where the next one starts with another.
+        let (p, q) = (c.blossom(i, a, a, a), c.blossom(i, b, b, b))
+        out[n] = curve.cubic(p, c.blossom(i, a, a, b), c.blossom(i, a, b, b), q)
+        n += 1
+    }
+    return out[0..n]
+}
+
+/// A surface: `size[0] * size[1]` points, those of the first direction side by side, and knots for either.
+up type Sheet = { degree: [2]i64, size: [2]i64, points: [][3]f64, knots: [2][]f64, weights: ?[]f64 = null }
+
+/// The point at `u` and `v`, and how it goes in either direction there.
+up fn Sheet.at(s: *Sheet, u: f64, v: f64) -> ([3]f64, [3]f64, [3]f64) {
+    let (a, b) = (shares(s.knots[0], s.degree[0], s.size[0], u), shares(s.knots[1], s.degree[1], s.size[1], v))
+    var (sum, by_u, by_v, w, w_u, w_v) = ([0.0; 3], [0.0; 3], [0.0; 3], 0.0, 0.0, 0.0)
+    let weights = s.weights
+    loop j in 0..s.degree[1] + 1 {
+        let row = (b.first + j) * s.size[0] + a.first
+        loop i in 0..s.degree[0] + 1 {
+            let (p, own) = (s.points[row + i], if weights == null { 1.0 } else { weights[row + i] })
+            let (x, y, z) = (own * a.at[i] * b.at[j], own * a.slope[i] * b.at[j], own * a.at[i] * b.slope[j])
+            sum = sum + p * x
+            by_u = by_u + p * y
+            by_v = by_v + p * z
+            w += x
+            w_u += y
+            w_v += z
+        }
+    }
+    let at = sum / w
+    return (at, (by_u - at * w_u) / w, (by_v - at * w_v) / w)
+}
+/// Which way is out of it at `u` and `v`, one long: across both directions, the first turned toward the second.
+up fn Sheet.normal(s: *Sheet, u: f64, v: f64) -> [3]f64 {
+    let (_, a, b) = s.at(u, v)
+    return math.normalize(math.cross(a, b))
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+
+test fn near[N: i64](a: [N]f64, b: [N]f64, by: f64) -> bool { return math.distance(a, b) <= by }
+
+test "with four points it is their curve, and shares add up to one" {
+    let points = [[0.0, 0.0], [1.0, 3.0], [2.0, -1.0], [4.0, 1.0]]
+    var knots = [0.0; 20]
+    let b = Bspline[2] { degree: 3, points: points[..], knots: even(4, 3, knots[..]) }
+    let c = curve.cubic(points[0], points[1], points[2], points[3])
+    loop i in 0..21 {
+        let t = i as f64 / 20.0
+        assert(near(b.at(t), c.at(t), 1e-15 * 4.0) && near(b.tangent(t), c.tangent(t), 1e-14))
+    }
+    var r = rand.Rng.new(251)
+    loop degree in 1..MOST + 1 {
+        var many = [0.0; 60]
+        let row = even(20, degree, many[..])
+        loop _ in 0..50 {
+            let s = shares(row, degree, 20, r.next_f64())
+            var (sum, slopes) = (0.0, 0.0)
+            loop i in 0..degree + 1 {
+                assert(s.at[i] >= 0.0)
+                sum += s.at[i]
+                slopes += s.slope[i]
+            }
+            assert(math.abs(sum - 1.0) < 1e-14 && math.abs(slopes) < 1e-11 && s.first >= 0 && s.first + degree < 20)
+        }
+    }
+}
+
+test "more points, the same curve; and its pieces" {
+    var r = rand.Rng.new(252)
+    loop round in 0..200 {
+        let (degree, weighted) = (round % 4 + 1, round % 3 == 0)
+        var points: [12][3]f64 = [[0.0; 3]; 12]
+        var (weights, knots) = ([1.0; 12], [0.0; 24])
+        loop i in 0..12 {
+            points[i] = [r.next_f64(), r.next_f64(), r.next_f64()]
+            weights[i] = 0.5 + r.next_f64()
+        }
+        let row = even(9, degree, knots[..])
+        // Some knots twice.
+        if round % 5 == 0 { row[degree + 2] = row[degree + 1] }
+        let b = Bspline[3] { degree, points: points[0..9], knots: row, weights: if weighted { weights[0..9] } else { null } }
+        var more: [12][3]f64 = [[0.0; 3]; 12]
+        var (more_knots, more_weights) = ([0.0; 24], [0.0; 12])
+        let finer = b.insert(r.next_f64(), more[..], more_knots[..], more_weights[..])
+        assert(finer.points.len == 10)
+        loop i in 0..41 {
+            let u = i as f64 / 40.0
+            assert(near(finer.at(u), b.at(u), 1e-14))
+            if i > 0 && i < 40 && round % 5 != 0 && degree > 1 { assert(near(b.tangent(u), (b.at(u + 1e-6) - b.at(u - 1e-6)) / 2e-6, 1e-4)) }
+        }
+        assert(near(b.at(0.0), points[0], 1e-15) && near(b.at(1.0), points[8], 1e-15))
+        var pieces: [12]curve.Curve[3] = [curve.cubic([0.0; 3], [0.0; 3], [0.0; 3], [0.0; 3]); 12]
+        let got = b.to_curves(pieces[..])
+        assert((got == null) == (weighted || degree > 3))
+        if got == null { continue }
+        assert(got.len == b.pieces())
+        var k = 0
+        loop i in degree..9 {
+            if row[i] >= row[i + 1] { continue }
+            loop j in 0..5 {
+                let t = j as f64 / 4.0
+                if j < 4 { assert(near(got[k].at(t), b.at(row[i] + (row[i + 1] - row[i]) * t), 1e-13)) }
+            }
+            k += 1
+        }
+    }
+}
+
+test "a circle by weights, a ring, and a ball" {
+    let k = math.sqrt(0.5)
+    let points = [[1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [-1.0, 1.0], [-1.0, 0.0], [-1.0, -1.0], [0.0, -1.0], [1.0, -1.0], [1.0, 0.0]]
+    let weights = [1.0, k, 1.0, k, 1.0, k, 1.0, k, 1.0]
+    let knots = [0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0]
+    let c = Bspline[2] { degree: 2, points: points[..], knots: knots[..], weights: weights[..] }
+    loop i in 0..100 {
+        let (p, t) = (c.at(i as f64 * 0.04), c.tangent(i as f64 * 0.04))
+        assert(math.abs(math.dot(p, p) - 1.0) < 1e-14 && math.abs(math.dot(p, t)) < 1e-13)
+    }
+    var round: [10][2]f64 = [[0.0; 2]; 10]
+    loop i in 0..10 {
+        let (s, x) = math.sin_cos(i as f64 * math.TAU / 7.0)
+        round[i] = [x, s]
+    }
+    var row = [0.0; 20]
+    let b = Bspline[2] { degree: 3, points: round[..], knots: ring(7, 3, row[..]) }
+    assert(near(b.at(0.0), b.at(7.0), 1e-14) && near(b.tangent(0.0), b.tangent(7.0), 1e-14))
+    // The half circle turned round: every point one from the middle, and out of it straight outward.
+    var ball: [45][3]f64 = [[0.0; 3]; 45]
+    var own = [0.0; 45]
+    let (arc, arc_w) = ([[0.0, -1.0], [1.0, -1.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], [1.0, k, 1.0, k, 1.0])
+    loop j in 0..5 { loop i in 0..9 {
+        ball[j * 9 + i] = [points[i][0] * arc[j][0], points[i][1] * arc[j][0], arc[j][1]]
+        own[j * 9 + i] = weights[i] * arc_w[j]
+    } }
+    let up_knots = [0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0]
+    let s = Sheet { degree: [2, 2], size: [9, 5], points: ball[..], knots: [knots[..], up_knots[..]], weights: own[..] }
+    loop i in 1..20 { loop j in 1..20 {
+        let (u, v) = (i as f64 * 0.2, j as f64 * 0.1)
+        let p = s.at(u, v).0
+        assert(math.abs(math.dot(p, p) - 1.0) < 1e-14 && near(s.normal(u, v), p, 1e-12))
+    } }
+}

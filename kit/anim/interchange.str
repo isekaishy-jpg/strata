@@ -7,7 +7,6 @@
 use kit.anim.math as am
 use kit.anim.clip as ac
 use kit.anim.rig as ar
-use kit.math.linalg as la
 use std.math
 use std.mem
 use std.vec
@@ -56,28 +55,28 @@ up fn decompose_gltf_matrix(col: [16]f32) -> ?am.Trs {
        math.abs(m[2][3]) > 1e-4 || math.abs(m[3][3] - 1.0) > 1e-4 {
         return null
     }
-    let t = la.vec3(m[3][0], m[3][1], m[3][2])
-    let c0 = la.vec3(m[0][0], m[0][1], m[0][2])
-    let c1 = la.vec3(m[1][0], m[1][1], m[1][2])
-    let c2 = la.vec3(m[2][0], m[2][1], m[2][2])
-    var sx = c0.length()
-    let sy = c1.length()
-    let sz = c2.length()
+    let t = [m[3][0], m[3][1], m[3][2]]
+    let c0 = [m[0][0], m[0][1], m[0][2]]
+    let c1 = [m[1][0], m[1][1], m[1][2]]
+    let c2 = [m[2][0], m[2][1], m[2][2]]
+    var sx = math.norm(c0)
+    let sy = math.norm(c1)
+    let sz = math.norm(c2)
     if sx <= 1e-9 || sy <= 1e-9 || sz <= 1e-9 { return null }
 
     // Negative determinant -> flip X scale sign
     if am.mat4_det3(m) < 0.0 { sx = -sx }
-    let r0 = c0.scale(1.0 / sx)
-    let r1 = c1.scale(1.0 / sy)
-    let r2 = c2.scale(1.0 / sz)
+    let r0 = c0 * (1.0 / sx)
+    let r1 = c1 * (1.0 / sy)
+    let r2 = c2 * (1.0 / sz)
 
     // Check orthogonality (reject shear!)
-    if math.abs(r0.dot(r1)) > 1e-3 || math.abs(r0.dot(r2)) > 1e-3 || math.abs(r1.dot(r2)) > 1e-3 {
+    if math.abs(math.dot(r0, r1)) > 1e-3 || math.abs(math.dot(r0, r2)) > 1e-3 || math.abs(math.dot(r1, r2)) > 1e-3 {
         return null
     }
-    let rm = la.Mat4.from_rows([[r0.x, r1.x, r2.x, 0.0], [r0.y, r1.y, r2.y, 0.0], [r0.z, r1.z, r2.z, 0.0], [0.0, 0.0, 0.0, 1.0]])
+    let rm = math.from_rows([[r0.x, r1.x, r2.x, 0.0], [r0.y, r1.y, r2.y, 0.0], [r0.z, r1.z, r2.z, 0.0], [0.0, 0.0, 0.0, 1.0]])
     let q = am.Quat.from_mat4(rm)
-    return am.Trs { t: t, r: q, s: la.vec3(sx, sy, sz) }
+    return am.Trs { t: t, r: q, s: [sx, sy, sz] }
 }
 
 /// Imports decoded glTF nodes + optional skin into an immutable `Rig`.
@@ -118,7 +117,7 @@ up fn import_gltf_rig(alloc: mem.Allocator, nodes: []GltfNode, skin: ?*GltfSkin)
             }
             seen[jid as i64] = true
             rb.add_skin_joint(jid)
-            let bind = if skin.inv_binds_col.len == 0 { la.Mat4.identity() }
+            let bind = if skin.inv_binds_col.len == 0 { math.identity[f64, 4]() }
                 else { am.mat4_from_col_f32(skin.inv_binds_col[s]) }
             if !am.is_finite_mat4(bind) || bind[0][3]!=0.0 || bind[1][3]!=0.0 ||
                 bind[2][3]!=0.0 || bind[3][3]!=1.0 {return err(InterchangeError.InvalidSkinJoint)}
@@ -162,56 +161,63 @@ up fn import_gltf_clip(
         let samp = samplers[ch.sampler_idx as i64]
         let target = ch.target_node as u32
 
-        if ch.path == ac.ChannelKind.Translation {
-            if !cb.add_translation(target, samp.interp, samp.times, samp.values) {
-                cb.free()
-                return err(InterchangeError.ClipBuildFailed)
-            }
-        } else if ch.path == ac.ChannelKind.Rotation {
-            if !cb.add_rotation(target, samp.interp, samp.times, samp.values) {
-                cb.free()
-                return err(InterchangeError.ClipBuildFailed)
-            }
-        } else if ch.path == ac.ChannelKind.Scale {
-            if !cb.add_scale(target, samp.interp, samp.times, samp.values) {
-                cb.free()
-                return err(InterchangeError.ClipBuildFailed)
-            }
-        } else if ch.path == ac.ChannelKind.Scalar {
-            if !cb.add_scalar(target, samp.interp, samp.times, samp.values) {
-                cb.free()
-                return err(InterchangeError.ClipBuildFailed)
-            }
-        } else if ch.path == ac.ChannelKind.MorphWeight {
-            if ch.morph_count<1 {cb.free();return err(InterchangeError.InvalidChannel)}
-            let mc=ch.morph_count as i64
-            let nkeys = samp.times.len
-            let mult: i64 = if samp.interp == ac.Interp.CubicSpline { 3 } else { 1 }
-            if samp.values.len/nkeys != mc * mult {
-                cb.free()
-                return err(InterchangeError.InvalidChannel)
-            }
-            // Unpack per-target morph tracks (sub_index = 0..mc-1)
-            var tmp = vec.Vec.new[f64](alloc)
-            defer tmp.free()
-            loop m_idx in 0..mc {
-                tmp.len = 0
-                loop k in 0..nkeys {
-                    if mult == 3 {
-                        // glTF CUBICSPLINE layout per key: [in_0..in_{mc-1}, val_0..val_{mc-1}, out_0..out_{mc-1}]
-                        let base = k * mc * 3
-                        tmp.push(samp.values[base + m_idx])
-                        tmp.push(samp.values[base + mc + m_idx])
-                        tmp.push(samp.values[base + mc * 2 + m_idx])
-                    } else {
-                        tmp.push(samp.values[k * mc + m_idx])
-                    }
-                }
-                if !cb.add_morph(target, m_idx as u32, samp.interp, samp.times, tmp.ptr[0..tmp.len]) {
+        match ch.path {
+            ac.ChannelKind.Translation => {
+                if !cb.add_translation(target, samp.interp, samp.times, samp.values) {
                     cb.free()
                     return err(InterchangeError.ClipBuildFailed)
                 }
             }
+            ac.ChannelKind.Rotation => {
+                if !cb.add_rotation(target, samp.interp, samp.times, samp.values) {
+                    cb.free()
+                    return err(InterchangeError.ClipBuildFailed)
+                }
+            }
+            ac.ChannelKind.Scale => {
+                if !cb.add_scale(target, samp.interp, samp.times, samp.values) {
+                    cb.free()
+                    return err(InterchangeError.ClipBuildFailed)
+                }
+            }
+            ac.ChannelKind.Scalar => {
+                if !cb.add_scalar(target, samp.interp, samp.times, samp.values) {
+                    cb.free()
+                    return err(InterchangeError.ClipBuildFailed)
+                }
+            }
+            ac.ChannelKind.MorphWeight => {
+                if ch.morph_count<1 {cb.free();return err(InterchangeError.InvalidChannel)}
+                let mc=ch.morph_count as i64
+                let nkeys = samp.times.len
+                let mult: i64 = if samp.interp == ac.Interp.CubicSpline { 3 } else { 1 }
+                if samp.values.len/nkeys != mc * mult {
+                    cb.free()
+                    return err(InterchangeError.InvalidChannel)
+                }
+                // Unpack per-target morph tracks (sub_index = 0..mc-1)
+                var tmp = vec.Vec.new[f64](alloc)
+                defer tmp.free()
+                loop m_idx in 0..mc {
+                    tmp.len = 0
+                    loop k in 0..nkeys {
+                        if mult == 3 {
+                            // glTF CUBICSPLINE layout per key: [in_0..in_{mc-1}, val_0..val_{mc-1}, out_0..out_{mc-1}]
+                            let base = k * mc * 3
+                            tmp.push(samp.values[base + m_idx])
+                            tmp.push(samp.values[base + mc + m_idx])
+                            tmp.push(samp.values[base + mc * 2 + m_idx])
+                        } else {
+                            tmp.push(samp.values[k * mc + m_idx])
+                        }
+                    }
+                    if !cb.add_morph(target, m_idx as u32, samp.interp, samp.times, tmp.ptr[0..tmp.len]) {
+                        cb.free()
+                        return err(InterchangeError.ClipBuildFailed)
+                    }
+                }
+            }
+            _ => {}
         }
     }
 

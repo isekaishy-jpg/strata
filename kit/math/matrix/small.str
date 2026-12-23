@@ -1,0 +1,387 @@
+//! Taking a matrix of 2, 3 or 4 a side apart: into a turn and a stretch, into its own directions, into
+//! singular values, into the nearest place, turn and scale. By Jacobi's turns, which keep their digits where
+//! two values are near each other, as they are for any ball or cube; the formulas in closed form do not.
+//! Nothing is allocated. Of `f32` or `f64`. `Lu` is for any fixed size.
+//!
+//! Errors are said as parts of the matrix' greatest singular value, `u` being half of `math.epsilon`. A
+//! matrix with a NaN or an infinity gives NaNs.
+
+use std.math
+use kit.math.quat
+use kit.math.trs
+
+/// A matrix taken apart with its rows exchanged, to solve with as often as wanted. `m[j][i]` is row `i` of column `j`, as in
+/// `std.math`. For more than some twenty a side `kit.math.matrix.linear`.
+up type Lu[T, N: i64] = { m: [N][N]T, rows: [N]i64 }
+/// Null where there is no one answer.
+up fn Lu.of[T, N: i64](m: [N][N]T) -> ?Lu[T, N] {
+    var out = Lu[T, N] { m, rows: [0; N] }
+    let a = &out.m
+    loop k in 0..N {
+        var most = k
+        loop i in k + 1..N { if math.abs(a[k][i]) > math.abs(a[k][most]) { most = i } }
+        let x = a[k][most]
+        if !(math.abs(x) > 0.0) || !math.is_finite(x) { return null }
+        out.rows[k] = most
+        if most != k { loop j in 0..N {
+            let y = a[j][k]
+            a[j][k] = a[j][most]
+            a[j][most] = y
+        } }
+        loop i in k + 1..N { a[k][i] /= x }
+        loop j in k + 1..N {
+            let y = a[j][k]
+            loop i in k + 1..N { a[j][i] = math.fma(-a[k][i], y, a[j][i]) }
+        }
+    }
+    return out
+}
+/// The `x` with `m x = b`.
+up fn Lu.solve[T, N: i64](l: *Lu[T, N], b: [N]T) -> [N]T {
+    var x = b
+    // All exchanges first: the multipliers have been through the later ones too.
+    loop k in 0..N {
+        let y = x[l.rows[k]]
+        x[l.rows[k]] = x[k]
+        x[k] = y
+    }
+    loop k in 0..N {
+        let y = x[k]
+        loop i in k + 1..N { x[i] = math.fma(-l.m[k][i], y, x[i]) }
+    }
+    var k = N - 1
+    loop k >= 0 {
+        x[k] /= l.m[k][k]
+        loop i in 0..k { x[i] = math.fma(-l.m[k][i], x[k], x[i]) }
+        k -= 1
+    }
+    return x
+}
+
+/// The directions a symmetric matrix only stretches, and by how much. `vectors[i]` goes with `values[i]`,
+/// the greatest value first. The vectors are square to each other and one long, and make no mirror image.
+up type Eigen[T, N: i64] = { values: [N]T, vectors: [N][N]T }
+
+// Turns the columns `p` and `q` of `m` into each other: by `t`, the tangent of the angle.
+fn turn_columns[T, N: i64](m: *[N][N]T, p: i64, q: i64, c: T, s: T) {
+    loop i in 0..N {
+        let (x, y) = (m[p][i], m[q][i])
+        m[p][i] = c * x - s * y
+        m[q][i] = s * x + c * y
+    }
+}
+
+// The cosine and sine that make `apq` 0, by the lesser of the two angles.
+fn jacobi[T](app: T, aqq: T, apq: T) -> (T, T) {
+    let theta = (aqq - app) / (2.0 * apq)
+    let t = math.copysign(1.0, theta) / (math.abs(theta) + math.hypot(theta, 1.0))
+    let c = 1.0 / math.sqrt(1.0 + t * t)
+    return (c, c * t)
+}
+
+/// Of a matrix that is its own mirror; only what is on and above its diagonal is looked at. Joined again they
+/// are the matrix to within `40 u`.
+up fn eigen_symmetric[T, N: i64](m: [N][N]T) -> Eigen[T, N] {
+    var a = m
+    loop c in 0..N { loop r in c + 1..N { a[c][r] = m[r][c] } }
+    var v = math.identity[T, N]()
+    loop _ in 0..40 {
+        var turned = false
+        loop p in 0..N { loop q in p + 1..N {
+            let off = a[q][p]
+            // What no longer shows beside the two on the diagonal is 0.
+            if math.abs(a[p][p]) + math.abs(off) == math.abs(a[p][p]) && math.abs(a[q][q]) + math.abs(off) == math.abs(a[q][q]) { continue }
+            turned = true
+            let (c, s) = jacobi(a[p][p], a[q][q], off)
+            // From the right, and from the left.
+            turn_columns(&a, p, q, c, s)
+            loop i in 0..N {
+                let (x, y) = (a[i][p], a[i][q])
+                a[i][p] = c * x - s * y
+                a[i][q] = s * x + c * y
+            }
+            a[q][p] = 0.0
+            a[p][q] = 0.0
+            turn_columns(&v, p, q, c, s)
+        } }
+        if !turned { break }
+    }
+    var out = Eigen[T, N] { values: [0.0; N], vectors: v }
+    loop i in 0..N { out.values[i] = a[i][i] }
+    loop i in 0..N { loop j in i + 1..N {
+        if out.values[j] > out.values[i] {
+            let (x, w) = (out.values[i], out.vectors[i])
+            out.values[i] = out.values[j]
+            out.values[j] = x
+            // One is turned about, so that two changing places is a turn and not a mirroring.
+            out.vectors[i] = out.vectors[j]
+            out.vectors[j] = -w
+        }
+    } }
+    return out
+}
+
+/// `m` as `u`, a stretch along each axis, and the mirror of `v`: `m = u * diagonal(s) * transpose(v)`. The
+/// stretches are 0 or more, the greatest first. `u` or `v` or both may make a mirror image.
+up type Svd[T, N: i64] = { u: [N][N]T, s: [N]T, v: [N][N]T }
+
+/// Joined again they are `m` to within `30 u`, and `u` and `v` are square to within `20 u`, also where `m`
+/// flattens.
+up fn svd[T, N: i64](m: [N][N]T) -> Svd[T, N] {
+    // By a power of two, so that squares neither overflow nor vanish, and nothing is rounded.
+    var big: T = 0.0
+    loop c in 0..N { big = math.max(big, math.max_element(math.abs(m[c]))) }
+    if !(big > 0.0) && !math.is_nan(big) { return Svd[T, N] { u: math.identity[T, N](), s: [0.0; N], v: math.identity[T, N]() } }
+    let (_, power) = math.frexp(big)
+    var a = m
+    loop c in 0..N { loop r in 0..N { a[c][r] = math.ldexp(m[c][r], -power) } }
+    var v = math.identity[T, N]()
+    let least = math.epsilon[T]() * 0.5
+    loop _ in 0..60 {
+        var turned = false
+        loop p in 0..N { loop q in p + 1..N {
+            let (app, aqq, apq) = (math.dot(a[p], a[p]), math.dot(a[q], a[q]), math.dot(a[p], a[q]))
+            if !(math.abs(apq) > least * math.sqrt(app) * math.sqrt(aqq)) { continue }
+            turned = true
+            let (c, s) = jacobi(app, aqq, apq)
+            turn_columns(&a, p, q, c, s)
+            turn_columns(&v, p, q, c, s)
+        } }
+        if !turned { break }
+    }
+    var out = Svd[T, N] { u: a, s: [0.0; N], v }
+    loop i in 0..N { out.s[i] = math.norm(a[i]) }
+    loop i in 0..N { loop j in i + 1..N {
+        if out.s[j] > out.s[i] {
+            let (x, y, z) = (out.s[i], out.u[i], out.v[i])
+            out.s[i] = out.s[j]
+            out.u[i] = out.u[j]
+            out.v[i] = out.v[j]
+            out.s[j] = x
+            out.u[j] = y
+            out.v[j] = z
+        }
+    } }
+    loop i in 0..N {
+        if out.s[i] > out.s[0] * math.epsilon[T]() {
+            out.u[i] = out.u[i] / out.s[i]
+            // What the earlier ones still have of it, once more: for a stretch far less than the greatest.
+            loop j in 0..i { out.u[i] = out.u[i] - out.u[j] * math.dot(out.u[i], out.u[j]) }
+            out.u[i] = math.normalize(out.u[i])
+        } else if !math.is_nan(out.s[i]) {
+            // Flat this way, so the direction is any that is square to those before.
+            var best: [N]T = [0.0; N]
+            var long: T = -1.0
+            loop k in 0..N {
+                var e: [N]T = [0.0; N]
+                e[k] = 1.0
+                loop _ in 0..2 { loop j in 0..i { e = e - out.u[j] * math.dot(e, out.u[j]) } }
+                if math.norm(e) > long {
+                    long = math.norm(e)
+                    best = e
+                }
+            }
+            out.u[i] = math.normalize(best)
+        }
+    }
+    loop i in 0..N { out.s[i] = math.ldexp(out.s[i], power) }
+    return out
+}
+
+/// `m` as a stretch and then a turn: `m = turn * stretch`.
+up type Polar[T, N: i64] = {
+    /// The turn nearest to the matrix, by the sum of the squares of what differs. Never a mirroring.
+    turn: [N][N]T,
+    /// Its own mirror. Where `mirrored`, it turns the direction about that was stretched least.
+    stretch: [N][N]T,
+    mirrored: bool,
+}
+
+/// Joined again they are `m` to within `50 u`.
+up fn polar[T, N: i64](m: [N][N]T) -> Polar[T, N] {
+    var d = svd(m)
+    let mirrored = math.determinant(d.u) * math.determinant(d.v) < 0.0
+    if mirrored {
+        d.u[N - 1] = -d.u[N - 1]
+        d.s[N - 1] = -d.s[N - 1]
+    }
+    let back = math.transpose(d.v)
+    var wide = d.v
+    loop i in 0..N { wide[i] = d.v[i] * d.s[i] }
+    var stretch = math.mul(wide, back)
+    // Its own mirror to the bit.
+    loop c in 0..N { loop r in 0..c { stretch[c][r] = stretch[r][c] } }
+    return Polar[T, N] { turn: math.mul(d.u, back), stretch, mirrored }
+}
+
+/// The turn nearest to a matrix of three axes, whatever else is in it.
+up fn nearest_turn[T](m: [3][3]T) -> quat.Quat[T] {
+    return quat.Quat.from_matrix(polar(m).turn)
+}
+
+/// The place, turn and scale by axis that are nearest to a matrix, by the sum of the squares of what
+/// differs: where `Trs.from_matrix` gives one, the same; where there is shear, what is left without it. The
+/// last row is not looked at. One that mirrors gets a scale below 0 along x.
+up fn nearest_trs[T](m: [4][4]T) -> trs.Trs[T] {
+    var axes: [3][3]T = [m[0].xyz, m[1].xyz, m[2].xyz]
+    let side: T = if math.determinant(axes) < 0.0 { -1.0 } else { 1.0 }
+    axes[0] = axes[0] * side
+    var size: [3]T = [math.norm(axes[0]), math.norm(axes[1]), math.norm(axes[2])]
+    var turn = math.identity[T, 3]()
+    // The best turn for this scale, and the best scale for that turn: each only comes nearer.
+    loop _ in 0..200 {
+        var wide = axes
+        loop i in 0..3 { wide[i] = axes[i] * size[i] }
+        let next = polar(wide).turn
+        let better: [3]T = [math.dot(next[0], axes[0]), math.dot(next[1], axes[1]), math.dot(next[2], axes[2])]
+        let moved = math.max_element(math.abs(better - size))
+        turn = next
+        size = better
+        if !(moved > math.max_element(math.abs(size)) * math.epsilon[T]() * 2.0) { break }
+    }
+    size.x *= side
+    return trs.Trs[T] { at: m[3].xyz, turn: quat.Quat.from_matrix(turn), size }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+
+test fn any[N: i64](r: *rand.Rng) -> [N][N]f64 {
+    var m = math.identity[f64, N]()
+    loop c in 0..N { loop i in 0..N { m[c][i] = r.next_f64() * 2.0 - 1.0 } }
+    return m
+}
+test fn off[N: i64](a: [N][N]f64, b: [N][N]f64) -> f64 {
+    var worst = 0.0
+    loop i in 0..N { worst = math.max(worst, math.max_element(math.abs(a[i] - b[i]))) }
+    return worst
+}
+test fn wide[N: i64](u: [N][N]f64, s: [N]f64) -> [N][N]f64 {
+    var w = u
+    loop i in 0..N { w[i] = u[i] * s[i] }
+    return w
+}
+test fn check[N: i64](m: [N][N]f64) {
+    let one = math.identity[f64, N]()
+    let d = svd(m)
+    let big = math.max(d.s[0], math.min_positive[f64]())
+    assert(off(math.mul(math.transpose(d.u), d.u), one) < 2e-15 && off(math.mul(math.transpose(d.v), d.v), one) < 2e-15)
+    assert(off(math.mul(wide(d.u, d.s), math.transpose(d.v)), m) <= big * 3e-15)
+    loop i in 0..N - 1 { assert(d.s[i] >= d.s[i + 1] && d.s[i + 1] >= 0.0) }
+    let p = polar(m)
+    assert(off(math.mul(p.turn, p.stretch), m) <= big * 5e-15 && math.abs(math.determinant(p.turn) - 1.0) < 3e-15)
+    assert(math.transpose(p.stretch) == p.stretch)
+    // The mirror of a matrix times it is symmetric, and its values are the squares.
+    if big > 1e-100 && big < 1e100 {
+        let sym = math.mul(math.transpose(m), m)
+        let e = eigen_symmetric(sym)
+        assert(math.determinant(e.vectors) > 0.99)
+        assert(off(math.mul(wide(e.vectors, e.values), math.transpose(e.vectors)), sym) <= big * big * 4e-15)
+        loop i in 0..N { assert(math.abs(e.values[i] - d.s[i] * d.s[i]) <= big * big * 4e-15) }
+    }
+}
+
+test "matrices of 2, 3 and 4 come apart and go together" {
+    var r = rand.Rng.new(11)
+    loop i in 0..1500 {
+        check(any[2](&r))
+        check(any[3](&r))
+        check(any[4](&r))
+        // Nearly alike, flat one way or two, all the same, very large and very small.
+        var m = any[3](&r)
+        loop c in 0..3 { m[c] = m[c] * 1e-9 + math.identity[f64, 3]()[c] }
+        check(m)
+        m = any[3](&r)
+        m[1] = m[0] * 0.5
+        check(m)
+        m[2] = m[0]
+        check(m)
+        m = any[3](&r)
+        m[2] = m[2] * 1e-13
+        check(m)
+        loop c in 0..3 { m[c] = m[c] * 1e300 }
+        check(m)
+        loop c in 0..3 { m[c] = m[c] * 1e-300 * 1e-290 }
+        check(m)
+    }
+    check([[0.0; 3]; 3])
+    check(math.identity[f64, 4]())
+    assert(math.is_nan(svd([[math.NAN, 0.0], [0.0, 1.0]]).s[0]) || math.is_nan(svd([[math.NAN, 0.0], [0.0, 1.0]]).s[1]))
+}
+
+test "a turn out of a stretched and mirrored matrix" {
+    var r = rand.Rng.new(12)
+    loop i in 0..300 {
+        let q = quat.Quat.exp([r.next_f64() * 2.0, r.next_f64(), r.next_f64()])
+        let s = [r.next_f64() + 0.1, r.next_f64() + 0.1, r.next_f64() + 0.1]
+        var m = math.mul(q.to_matrix(), wide(math.identity[f64, 3](), s))
+        assert(nearest_turn(m).angle(q) < 1e-14 && !polar(m).mirrored)
+        m[1] = -m[1]
+        assert(polar(m).mirrored)
+    }
+}
+
+test fn far(a: trs.Trs[f64], m: [4][4]f64) -> f64 {
+    let n = a.to_matrix()
+    var s = 0.0
+    loop c in 0..3 { s += math.dot(n[c] - m[c], n[c] - m[c]) }
+    return s
+}
+
+test "the nearest place, turn and scale" {
+    var r = rand.Rng.new(13)
+    loop i in 0..300 {
+        let a = trs.Trs[f64] { at: [1.0, 2.0, 3.0], turn: quat.Quat.exp([r.next_f64(), r.next_f64(), 0.4]), size: [if i % 2 == 0 { 0.5 } else { -0.5 }, 1.0 + r.next_f64(), 2.0] }
+        let same = nearest_trs(a.to_matrix())
+        assert(off(same.to_matrix(), a.to_matrix()) < 1e-14 && math.distance(same.size, a.size) < 1e-14)
+        // With a shear nothing near it is nearer.
+        var m = a.to_matrix()
+        m[0] = m[0] + m[1] * 0.2
+        let b = nearest_trs(m)
+        let at = far(b, m)
+        assert(at < 0.5)
+        loop _ in 0..20 {
+            var c = b
+            c.turn = c.turn.mul(quat.Quat.exp([r.next_f64() - 0.5, r.next_f64() - 0.5, r.next_f64() - 0.5].xyz * 0.02))
+            c.size = c.size + [r.next_f64() - 0.5, r.next_f64() - 0.5, r.next_f64() - 0.5] * 0.02
+            assert(far(c, m) >= at)
+        }
+    }
+}
+
+test "solving with a fixed size" {
+    let m = [[0.0, 2.0, 1.0], [3.0, 0.0, -1.0], [1.0, 1.0, 4.0]]
+    let found = Lu.of(m)
+    assert(found != null)
+    var l = found
+    let x = l.solve([9.0, 5.0, 11.0])
+    // Rows: 3 y + z, 2 x + z, x - y + 4 z.
+    assert(math.abs(3.0 * x[1] + x[2] - 9.0) < 1e-14 && math.abs(2.0 * x[0] + x[2] - 5.0) < 1e-14 && math.abs(x[0] - x[1] + 4.0 * x[2] - 11.0) < 1e-14)
+    assert(Lu.of([[1.0, 2.0], [2.0, 4.0]]) == null)
+    // Many made-up ones, with rows exchanged in every order.
+    var r = rand.Rng.new(5)
+    loop _ in 0..2000 {
+        var a: [6][6]f64 = [[0.0; 6]; 6]
+        var want: [6]f64 = [0.0; 6]
+        loop j in 0..6 {
+            want[j] = r.next_f64() - 0.5
+            loop i in 0..6 { a[j][i] = r.next_f64() - 0.5 }
+        }
+        var b: [6]f64 = [0.0; 6]
+        loop j in 0..6 { b += [want[j]; 6] * a[j] }
+        let f = Lu.of(a)
+        assert(f != null)
+        var g = f
+        let y = g.solve(b)
+        // What is left over, which stays small however near to flat the matrix is.
+        var (rest, size) = (b, 0.0)
+        loop j in 0..6 {
+            rest -= [y[j]; 6] * a[j]
+            size += math.abs(y[j])
+        }
+        loop i in 0..6 { assert(math.abs(rest[i]) < 1e-14 * (1.0 + size)) }
+    }
+}

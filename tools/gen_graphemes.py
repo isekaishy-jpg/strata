@@ -88,7 +88,7 @@ test "Unicode 17 extended grapheme boundaries (CASES cases)" {
 }
 """.replace("CASES", str(cases)).replace("COUNT", str(len(vectors)))
     (ROOT / "kit/text/grapheme_data.str").write_text(table, encoding="utf-8", newline="\n")
-    (ROOT / "tests/grapheme.str").write_text(tests, encoding="utf-8", newline="\n")
+    (ROOT / "kit/tests/grapheme.str").write_text(tests, encoding="utf-8", newline="\n")
 
 
 if __name__ == "__main__":

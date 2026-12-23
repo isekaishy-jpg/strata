@@ -420,11 +420,8 @@ fn made_in_an_arena(ctx: &Ctx, init: &TypedExpr) -> bool {
     let TypedExprKind::Call { args, .. } = &call.kind else { return false };
     args.iter().any(|arg| {
         let mut at = arg;
-        loop {
-            match &at.kind {
-                TypedExprKind::MakeInterface { data_ptr: inner, .. } | TypedExprKind::Cast { expr: inner, .. } | TypedExprKind::OptWrap(inner) => at = inner.as_ref(),
-                _ => break,
-            }
+        while let TypedExprKind::MakeInterface { data_ptr: inner, .. } | TypedExprKind::Cast { expr: inner, .. } | TypedExprKind::OptWrap(inner) = &at.kind {
+            at = inner.as_ref();
         }
         matches!(&at.ty, Ty::Ptr(inner) if matches!(inner.as_ref(), Ty::Struct(sid) if matches!(ctx.p.types.structs[*sid].name.as_str(), "Arena" | "FixedArena")))
     })
@@ -549,13 +546,23 @@ fn walk_expr(ctx: &mut Ctx, e: &TypedExpr, file: &str, line: usize, scopes: &mut
     }
 }
 
+/// Whether a `let` with this value is one the compiler made in a round of a bench, giving what the
+/// round reads from outside another variable of the same name (`src/sema/bench.rs`).
+fn of_a_round(init: &TypedExpr) -> bool {
+    match &init.kind {
+        TypedExprKind::Intrinsic { op, .. } => *op == strata::builtins::Intrinsic::Same,
+        TypedExprKind::Local(name) => name.starts_with('$'),
+        _ => false,
+    }
+}
+
 fn walk_block(ctx: &mut Ctx, b: &TypedBlock, file: &str, outer_line: usize, scopes: &mut Vec<HashSet<String>>, sf: &mut Surface) {
     scopes.push(HashSet::new());
     for (i, s) in b.stmts.iter().enumerate() {
         let line = b.positions.get(i).map_or(outer_line, |p| p.line());
         match s {
             TypedStmt::Let { name, ty, init, .. } => {
-                if !name.starts_with('_') && !name.starts_with("__") && scopes[..scopes.len() - 1].iter().any(|sc| sc.contains(name)) {
+                if !name.starts_with('_') && !name.starts_with("__") && !of_a_round(init) && scopes[..scopes.len() - 1].iter().any(|sc| sc.contains(name)) {
                     ctx.hints.push(Said { file: file.to_string(), line, text: format!("`{name}` hides a variable of the same name outside this block") });
                 }
                 if ctx.holds_lock(ty) && is_place(init) {

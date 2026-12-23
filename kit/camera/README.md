@@ -1,6 +1,6 @@
 # `kit.camera`: first-person camera stabilization
 
-Reference for Strata `v1.9.7`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/camera/baselines.str`).
+Reference for Strata `v1.10.0`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/camera/baselines.str`).
 
 Takes the small bumps of lips, seams and uneven ground out of a first-person eye's height, without delaying its look, its walk or its jumps. Metres, seconds, Y up, XZ horizontal.
 
@@ -19,7 +19,6 @@ Takes the small bumps of lips, seams and uneven ground out of a first-person eye
 ```strata
 use kit.camera.stabilize as st
 use kit.camera.interpolate as interp
-use kit.math.linalg as v
 
 var cam = st.Stabilizer.new(st.Config.walking())
 var mot = interp.Motion {}

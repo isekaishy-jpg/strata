@@ -1,6 +1,6 @@
 # `kit.synth`: synthesizers, samplers, instruments and effects
 
-Reference for Strata `v1.9.7`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/synth/archive.str`).
+Reference for Strata `v1.10.0`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/synth/archive.str`).
 
 Sound made and shaped in Strata, with nothing allocated while it renders. It does not use `kit.music`, which plays scores through it.
 
@@ -70,7 +70,7 @@ synth.free()
 
 ## Offline, with `club`
 
-`club.Session.init(frames, bpm, tape_steps)` allocates stereo buses at 48 kHz; `defer session.free()` once. Positions and lengths are sixteenths, pitches MIDI notes, hat decay and bow attack seconds. `Lead.Wire`, `Lead.Smoke` and `Lead.Arc` are chosen apart from `Accent.Relay`, `Accent.Damped` and `Accent.Piston`. Print a growl into the tape bus before `cut`, and the hook before `halo` reads it. `tests/synth_club.str` is a short render.
+`club.Session.init(frames, bpm, tape_steps)` allocates stereo buses at 48 kHz; `defer session.free()` once. Positions and lengths are sixteenths, pitches MIDI notes, hat decay and bow attack seconds. `Lead.Wire`, `Lead.Smoke` and `Lead.Arc` are chosen apart from `Accent.Relay`, `Accent.Damped` and `Accent.Piston`. Print a growl into the tape bus before `cut`, and the hook before `halo` reads it. `kit/tests/synth_club.str` is a short render.
 
 ## Tests
 

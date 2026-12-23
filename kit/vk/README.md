@@ -47,8 +47,8 @@ Run from the Strata root with Python 3.10 or newer. The generator uses only the 
 ```powershell
 python tools/gen_vk.py
 python tools/gen_vk.py --check
-strata test tests/vk.str
-strata test tests/vk.str --debug
+strata test kit/tests/vk.str
+strata test kit/tests/vk.str --debug
 ```
 
 Only `api.str` and `dispatch.str` are generated. The check compares bytes without rewriting either file. The Strata tests use mock resolvers and require no GPU.

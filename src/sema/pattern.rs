@@ -43,6 +43,18 @@ enum Meaning {
     Constant,
 }
 
+/// What to write for a variant that Rust or Swift has and nothing here is called.
+fn elsewhere(name: &str) -> Option<String> {
+    let said = match name {
+        "Some" => "there is no `Some`: a `match` on a `?T` takes `null`, and a name or a pattern for the value, `null => ...  v => ...`",
+        "None" => "there is no `None`: a `?T` that holds nothing is `null`",
+        "Ok" => "a result that went well is `ok(v)`, in lower case",
+        "Err" => "a result that is an error is `err(e)`, in lower case",
+        _ => return None,
+    };
+    Some(said.to_string())
+}
+
 impl Sema<'_> {
     /// Check `pattern` against a value of type `ty`, and declare the names it binds in the innermost
     /// scope, `mutable` or not. `real` says the value has a place, `top` that it is what a `match`
@@ -61,7 +73,8 @@ impl Sema<'_> {
         let track = self.warns_in(at.mod_id) && at.type_subst.is_empty();
         for b in names {
             let ty = if b.view { Ty::Ptr(Box::new(b.ty)) } else { b.ty };
-            let lv = if track { LocalVar::tracked(ty, mutable, b.span) } else { LocalVar::new(ty, mutable) };
+            let mut lv = if track { LocalVar::tracked(ty, mutable, b.span) } else { LocalVar::new(ty, mutable) };
+            lv.in_arm = top;
             self.declare_local(scopes, b.name, lv);
         }
         Ok(typed)
@@ -269,7 +282,7 @@ impl Sema<'_> {
         }
     }
 
-    fn has_variant(&self, ty: &Ty, name: &str) -> bool {
+    pub(super) fn has_variant(&self, ty: &Ty, name: &str) -> bool {
         self.choice_matched(ty).is_some_and(|u| self.types.unions[u].variants.iter().any(|v| v.name == name))
     }
 
@@ -311,13 +324,16 @@ impl Sema<'_> {
                 {
                     return error(format!("`{name}` is declared at line {line}, below this use; Strata reads a file from the top, so move it above"));
                 }
+                if let Some(said) = elsewhere(name) {
+                    return error(said);
+                }
                 if let Some(uid) = self.choice_matched(ty) {
                     let u = &self.types.unions[uid];
                     let hint = did_you_mean(name, u.variants.iter().map(|v| v.name.as_str()));
                     return error(format!("unknown variant '{name}' for union '{}'{hint}. A capitalised name in a pattern is a variant or a constant; one that binds begins in lower case", u.name));
                 }
                 let symbols = &self.mod_envs[at.mod_id].symbols;
-                let consts = symbols.keys().map(|k| k.as_str()).filter(|k| matches!(symbols.get(*k), Some(Symbol::Global(..))));
+                let consts = symbols.keys().map(|k| k.as_str()).filter(|k| matches!(symbols.get(k), Some(Symbol::Global(..))));
                 let hint = did_you_mean(name, consts);
                 error(format!("no constant is called `{name}`{hint}: a capitalised name in a pattern is a variant or a constant, and one that binds begins in lower case"))
             }
@@ -617,17 +633,12 @@ impl Sema<'_> {
         let m = at.mod_id;
         let Ty::Union(uid) = *part.ty.base() else {
             let shown = self.types.display_ty(part.ty);
-            // A name from Rust or Swift, for what is written otherwise here.
-            let help = match (name, part.ty.base()) {
-                ("Ok" | "Err", Ty::ErrorUnion { .. }) => format!(": write `{}(...)`", name.to_lowercase()),
-                _ => String::new(),
-            };
-            return Err(self.err(m, span, format!("variant pattern requires tagged union scrutinee, found {shown}{help}")));
+            return Err(self.err(m, span, elsewhere(name).unwrap_or(format!("variant pattern requires tagged union scrutinee, found {shown}"))));
         };
         let u = &self.types.unions[uid];
         let Some(v) = u.variants.iter().find(|v| v.name == name).cloned() else {
             let hint = did_you_mean(name, u.variants.iter().map(|v| v.name.as_str()));
-            return Err(self.err(m, span, format!("unknown variant '{name}' for union '{}'{hint}", u.name)));
+            return Err(self.err(m, span, elsewhere(name).unwrap_or(format!("unknown variant '{name}' for union '{}'{hint}", u.name))));
         };
         if args.len() != v.payload_tys.len() {
             return Err(self.err(m, span, format!("variant '{name}' has {} payload field(s), pattern bound {}", v.payload_tys.len(), args.len())));

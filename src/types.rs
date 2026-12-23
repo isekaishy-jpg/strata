@@ -310,6 +310,36 @@ impl TypeTable {
         }
     }
 
+    /// Whether a `ty` holds numbers the processor works 32 bytes at a time, at a place where a copy made
+    /// so reads and writes them whole: `[8]f32`, `[4]f64`, a record of them. A read is kept waiting by a
+    /// write of part of it just before, so a copy goes by the size its parts are worked in, and by no
+    /// larger one: 16 for `[4][4]f32` (PERFORMANCE.md, entry 128).
+    pub fn worked_by_32(&self, ty: &Ty) -> bool {
+        match ty.base() {
+            Ty::Array { elem, len } if matches!(elem.base(), Ty::F32 | Ty::F64) => self.size_of(elem) * len >= 32,
+            Ty::Array { elem, len } => *len > 0 && self.worked_by_32(elem),
+            Ty::Struct(id) => self.structs[*id].fields.iter().any(|f| f.offset.is_multiple_of(32) && self.worked_by_32(&f.ty)),
+            _ => false,
+        }
+    }
+
+    /// Whether every byte of a `ty` is a byte of a number, an address or a `bool` in it, so that
+    /// writing it writes all of them: no padding, and no value that may be there or not.
+    pub fn is_filled(&self, ty: &Ty) -> bool {
+        match ty.base() {
+            Ty::Optional(_) => ty.is_optional_pointer(),
+            Ty::Array { elem, .. } => self.is_filled(elem),
+            Ty::Struct(id) => {
+                let s = &self.structs[*id];
+                !s.overlay
+                    && s.fields.iter().map(|f| self.size_of(&f.ty)).sum::<usize>() == s.size
+                    && s.fields.iter().all(|f| f.bits.is_none() && self.is_filled(&f.ty))
+            }
+            Ty::Void | Ty::Union(_) | Ty::ErrorUnion { .. } | Ty::Value(..) => false,
+            _ => true,
+        }
+    }
+
     /// The size in bytes of the tag of a tagged union or error union, at offset 0.
     pub fn tag_size(&self, ty: &Ty) -> usize {
         match ty {

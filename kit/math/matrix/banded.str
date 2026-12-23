@@ -1,0 +1,317 @@
+//! Solving where each unknown is tied to a few neighbours only: springs in a row, heat along a rod, splines, filters. In time
+//! by the count of unknowns, and not by its cube.
+//!
+//!     if !banded.three(alloc, below[..], middle[..], above[..], b[..]) { return }     // b is the answer now
+//!     var band = banded.Band.new[f64](alloc, n, 2, 2)                                 // two beside the diagonal each way
+//!     band.set(i, i + 1, -1.0)
+//!     if band.settle() { band.solve(b[..]) }
+//!
+//! `b` holds one right side, or many, one after the other. Rows are exchanged where it needs that, so any matrix that has
+//! one answer is good, but where it is said.
+
+use std.math
+use std.mem
+use std.vmath
+
+/// Three diagonals: row `i` is `below[i - 1] x[i - 1] + middle[i] x[i] + above[i] x[i + 1] = b[i]`, so `below` and `above`
+/// have one number less than `middle`. False, and `b` spoiled, where there is no one answer.
+up fn three[T](alloc: mem.Allocator, below: []T, middle: []T, above: []T, b: []T) -> bool {
+    let n = middle.len
+    if n == 0 { return true }
+    assert(below.len == n - 1 && above.len == n - 1 && b.len % n == 0)
+    let room = mem.alloc_array[T](alloc, 3 * n)
+    defer mem.free_array[T](alloc, room, 3 * n)
+    // What is left on the diagonal, one above it, and two above it where rows were exchanged.
+    let (d, e, f) = (room, ^room[n], ^room[2 * n])
+    d[0] = middle[0]
+    loop i in 0..n - 1 {
+        e[i] = above[i]
+        f[i] = 0.0
+    }
+    loop i in 0..n - 1 {
+        if math.abs(d[i]) >= math.abs(below[i]) {
+            if !(math.abs(d[i]) > 0.0) { return false }
+            let x = below[i] / d[i]
+            d[i + 1] = math.fma(-x, e[i], middle[i + 1])
+            var k = i
+            loop k < b.len {
+                b[k + 1] = math.fma(-x, b[k], b[k + 1])
+                k += n
+            }
+        } else {
+            let x = d[i] / below[i]
+            d[i] = below[i]
+            d[i + 1] = math.fma(-x, middle[i + 1], e[i])
+            e[i] = middle[i + 1]
+            if i < n - 2 {
+                f[i] = e[i + 1]
+                e[i + 1] = -x * e[i + 1]
+            }
+            var k = i
+            loop k < b.len {
+                let y = b[k]
+                b[k] = b[k + 1]
+                b[k + 1] = math.fma(-x, b[k + 1], y)
+                k += n
+            }
+        }
+    }
+    if !(math.abs(d[n - 1]) > 0.0) { return false }
+    loop k in 0..b.len / n {
+        let x = ^b.ptr[k * n]
+        x[n - 1] /= d[n - 1]
+        if n > 1 { x[n - 2] = (x[n - 2] - e[n - 2] * x[n - 1]) / d[n - 2] }
+        var i = n - 3
+        loop i >= 0 {
+            x[i] = (x[i] - e[i] * x[i + 1] - f[i] * x[i + 2]) / d[i]
+            i -= 1
+        }
+    }
+    return true
+}
+
+/// Three diagonals that go round: as `three`, but `below[0]` ties the first to the last and `above[n - 1]` the last to the
+/// first, so all three have `n` numbers, and `below[i]` is that of row `i`. For closed splines and whatever has no ends. At
+/// least 3 rows, and the diagonals without the two corners must have one answer too.
+up fn around[T](alloc: mem.Allocator, below: []T, middle: []T, above: []T, b: []T) -> bool {
+    let n = middle.len
+    assert(n >= 3 && below.len == n && above.len == n && b.len % n == 0)
+    let room = mem.alloc_array[T](alloc, 2 * n)
+    defer mem.free_array[T](alloc, room, 2 * n)
+    // The corners are one row times one column more than a matrix without them (Sherman and Morrison's way).
+    let (d, u) = (room, ^room[n])
+    let by = if middle[0] != 0.0 { -middle[0] } else { 1.0 }
+    loop i in 0..n {
+        d[i] = middle[i]
+        u[i] = 0.0
+    }
+    d[0] -= by
+    d[n - 1] -= below[0] * above[n - 1] / by
+    u[0] = by
+    u[n - 1] = above[n - 1]
+    if !three(alloc, below[1..n], d[0..n], above[0..n - 1], b) || !three(alloc, below[1..n], d[0..n], above[0..n - 1], u[0..n]) { return false }
+    let side = below[0] / by
+    let less = 1.0 + u[0] + side * u[n - 1]
+    if !(math.abs(less) > 0.0) { return false }
+    loop k in 0..b.len / n {
+        let x = ^b.ptr[k * n]
+        let y = (x[0] + side * x[n - 1]) / less
+        loop i in 0..n { x[i] = math.fma(-y, u[i], x[i]) }
+    }
+    return true
+}
+
+/// `n` by `n` numbers that are 0 but for `below` diagonals under the middle one and `above` over it. Kept column by column,
+/// `below` more over them for what exchanging rows brings up.
+up type Band[T] = { at: ^T, rows: ^i32, n: i64, below: i64, above: i64 }
+
+fn Band.high[T](b: *Band[T]) -> i64 { return 2 * b.below + b.above + 1 }
+/// All 0 at first.
+up fn Band.new[T](alloc: mem.Allocator, n: i64, below: i64, above: i64) -> Band[T] {
+    assert(n >= 0 && below >= 0 && above >= 0)
+    let b = Band[T] { at: mem.alloc_array[T](alloc, n * (2 * below + above + 1)), rows: mem.alloc_array[i32](alloc, n), n, below, above }
+    loop i in 0..n * b.high() { b.at[i] = 0.0 }
+    return b
+}
+up fn Band.free[T](b: *Band[T], alloc: mem.Allocator) {
+    mem.free_array[i32](alloc, b.rows, b.n)
+    mem.free_array[T](alloc, b.at, b.n * b.high())
+}
+up fn Band.get[T](b: *Band[T], i: i64, j: i64) -> T {
+    assert(i >= 0 && i < b.n && j >= 0 && j < b.n)
+    return if i - j > b.below || j - i > b.above { 0.0 } else { b.at[j * b.high() + b.below + b.above + i - j] }
+}
+/// Row `i` and column `j` must lie in the band.
+up fn Band.set[T](b: *Band[T], i: i64, j: i64, x: T) {
+    assert(i >= 0 && i < b.n && j >= 0 && j < b.n && i - j <= b.below && j - i <= b.above)
+    b.at[j * b.high() + b.below + b.above + i - j] = x
+}
+/// `out += by band x`, before it is settled.
+up fn Band.add_mul[T](b: *Band[T], out: []T, by: T, x: []T) {
+    assert(out.len == b.n && x.len == b.n)
+    loop j in 0..b.n {
+        let col = ^b.at[j * b.high() + b.below + b.above]
+        let y = by * x[j]
+        loop i in math.max(j - b.above, 0)..math.min(j + b.below + 1, b.n) { out[i] = math.fma(col[i - j], y, out[i]) }
+    }
+}
+/// Takes it apart where it lies, to solve with: once, after which its numbers mean something else. False where there is no
+/// one answer.
+up fn Band.settle[T](b: *Band[T]) -> bool {
+    let (n, high, wide) = (b.n, b.high(), b.below + b.above)
+    loop j in 0..n {
+        let col = ^b.at[j * high + wide]
+        let under = math.min(b.below, n - 1 - j)
+        var most = 0
+        loop i in 1..under + 1 { if math.abs(col[i]) > math.abs(col[most]) { most = i } }
+        b.rows[j] = most as i32
+        let x = col[most]
+        if !(math.abs(x) > 0.0) { return false }
+        col[most] = col[0]
+        col[0] = x
+        loop i in 1..under + 1 { col[i] /= x }
+        loop k in j + 1..math.min(j + wide + 1, n) {
+            let to = ^b.at[k * high + wide + j - k]
+            let y = to[most]
+            to[most] = to[0]
+            to[0] = y
+            if y != 0.0 { loop i in 1..under + 1 { to[i] = math.fma(-col[i], y, to[i]) } }
+        }
+    }
+    return true
+}
+/// Solves in place, after `settle`.
+up fn Band.solve[T](b: *Band[T], x: []T) {
+    if x.len == 0 { return }
+    let (n, high, wide) = (b.n, b.high(), b.below + b.above)
+    assert(x.len % n == 0)
+    loop k in 0..x.len / n {
+        let y = ^x.ptr[k * n]
+        loop j in 0..n {
+            let col = ^b.at[j * high + wide]
+            let r = j + b.rows[j] as i64
+            let z = y[r]
+            y[r] = y[j]
+            y[j] = z
+            loop i in 1..math.min(b.below, n - 1 - j) + 1 { y[j + i] = math.fma(-col[i], z, y[j + i]) }
+        }
+        var j = n - 1
+        loop j >= 0 {
+            let col = ^b.at[j * high + wide - j]
+            y[j] /= col[j]
+            let z = y[j]
+            loop i in math.max(j - wide, 0)..j { y[i] = math.fma(-col[i], z, y[i]) }
+            j -= 1
+        }
+    }
+}
+
+/// Diagonals that are each one number (*Toeplitz'*): `column` is the first column from the top, `row` the first row from the
+/// left, and both begin with the same number. `b` one right side. In `n²` (Levinson's way), for filters and for fitting
+/// what follows from what came before. False where some square of its upper left corner has no one answer, though the whole may
+/// have; it is meant for those that are positive, as sums of a signal times itself are.
+up fn toeplitz[T](alloc: mem.Allocator, column: []T, row: []T, b: []T) -> bool {
+    let n = b.len
+    if n == 0 { return true }
+    assert(column.len == n && row.len == n && column[0] == row[0])
+    let room = mem.alloc_array[T](alloc, 3 * n)
+    defer mem.free_array[T](alloc, room, 3 * n)
+    // What gives (1, 0, ..., 0) and what gives (0, ..., 0, 1) from the upper left corner so far.
+    let (f, g, x) = (room, ^room[n], ^room[2 * n])
+    if !(math.abs(column[0]) > 0.0) { return false }
+    f[0] = 1.0 / column[0]
+    g[0] = f[0]
+    x[0] = b[0] / column[0]
+    loop k in 1..n {
+        // How far each is off with one row more.
+        var (off_f, off_g, off_x) = (0.0 as T, 0.0 as T, 0.0 as T)
+        loop i in 0..k {
+            off_f = math.fma(column[k - i], f[i], off_f)
+            off_g = math.fma(row[i + 1], g[i], off_g)
+            off_x = math.fma(column[k - i], x[i], off_x)
+        }
+        let less = 1.0 - off_f * off_g
+        if !(math.abs(less) > 0.0) { return false }
+        let (p, q) = (1.0 / less, off_f / less)
+        let r = off_g / less
+        f[k] = 0.0
+        var last: T = 0.0
+        loop i in 0..k + 1 {
+            let (u, v) = (f[i], last)
+            last = g[i]
+            f[i] = p * u - q * v
+            g[i] = p * v - r * u
+        }
+        x[k] = 0.0
+        let more = b[k] - off_x
+        loop i in 0..k + 1 { x[i] = math.fma(more, g[i], x[i]) }
+    }
+    loop i in 0..n { b[i] = x[i] }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+test use std.testing
+test use kit.math.matrix
+test use linear
+
+// How far off `x` is from solving `a x = b`, by the size of the parts.
+test fn off(a: matrix.Matrix[f64], x: []f64, b: []f64) -> f64 {
+    var left = matrix.columns(b, a.rows).copy(&testing.alloc)
+    defer left.free(&testing.alloc)
+    matrix.add_mul(left, -1.0, a, matrix.columns(x, a.rows))
+    return left.greatest() / (a.greatest() * matrix.columns(x, a.rows).greatest() * a.rows as f64)
+}
+
+test "each like the whole matrix it stands for" {
+    let alloc = &testing.alloc
+    var r = rand.Rng.new(620)
+    loop turn in 0..200 {
+        let n = r.next_range(1, 40)
+        var whole = matrix.Matrix.new[f64](alloc, n, n)
+        defer whole.free(alloc)
+        var (b, x) = (matrix.Matrix.new[f64](alloc, n, 2), matrix.Matrix.new[f64](alloc, n, 2))
+        defer b.free(alloc)
+        defer x.free(alloc)
+        loop i in 0..n { loop j in 0..2 { b.set(i, j, r.next_f64() - 0.5) } }
+        var below: [40]f64 = [0.0; 40]
+        var middle: [40]f64 = [0.0; 40]
+        var above: [40]f64 = [0.0; 40]
+        loop i in 0..n {
+            below[i] = r.next_f64() - 0.5
+            middle[i] = if turn % 3 == 0 { 0.0 } else { r.next_f64() - 0.5 }
+            above[i] = r.next_f64() - 0.5
+        }
+        loop i in 0..n {
+            whole.set(i, i, middle[i])
+            if i > 0 { whole.set(i, i - 1, below[i - 1]) }
+            if i + 1 < n { whole.set(i, i + 1, above[i]) }
+        }
+        x.put(b)
+        // With nothing on the diagonal an odd count has no answer; rounding may give one.
+        if three(alloc, below[0..n - 1], middle[0..n], above[0..n - 1], x.at[0..2 * n]) { assert(turn % 3 == 0 && n % 2 == 1 || off(whole, x.at[0..2 * n], b.at[0..2 * n]) < 1e-15) } else { assert(turn % 3 == 0 && n % 2 == 1) }
+        if n >= 3 && turn % 3 != 0 {
+            loop i in 0..n { middle[i] += 2.0 }
+            whole.fill(0.0)
+            loop i in 0..n {
+                whole.set(i, i, middle[i])
+                whole.set(i, (i + n - 1) % n, below[i])
+                whole.set(i, (i + 1) % n, above[i])
+            }
+            x.put(b)
+            assert(around(alloc, below[0..n], middle[0..n], above[0..n], x.at[0..2 * n]) && off(whole, x.at[0..2 * n], b.at[0..2 * n]) < 1e-15)
+        }
+        let (p, q) = (r.next_range(0, 5), r.next_range(0, 5))
+        var band = Band.new[f64](alloc, n, p, q)
+        defer band.free(alloc)
+        whole.fill(0.0)
+        loop j in 0..n { loop i in math.max(j - q, 0)..math.min(j + p + 1, n) {
+            let y = r.next_f64() - 0.5
+            band.set(i, j, y)
+            whole.set(i, j, y)
+        } }
+        var sums = matrix.Matrix.new[f64](alloc, n, 1)
+        defer sums.free(alloc)
+        band.add_mul(sums.at[0..n], 1.0, b.at[0..n])
+        matrix.add_mul(sums, -1.0, whole, b.col(0))
+        assert(sums.greatest() < 1e-15)
+        x.put(b)
+        assert(band.settle())
+        band.solve(x.at[0..2 * n])
+        // A triangle alone has answers that grow without bound: beside its own size it is right.
+        assert(off(whole, x.at[0..2 * n], b.at[0..2 * n]) < 1e-14)
+        loop i in 0..n {
+            below[i] = r.next_f64() - 0.5
+            above[i] = r.next_f64() - 0.5
+        }
+        below[0] = n as f64 * 0.6
+        above[0] = below[0]
+        loop i in 0..n { loop j in 0..n { whole.set(i, j, if i >= j { below[i - j] } else { above[j - i] }) } }
+        x.put(b)
+        assert(toeplitz(alloc, below[0..n], above[0..n], x.at[0..n]) && off(whole, x.at[0..n], b.at[0..n]) < 1e-14)
+    }
+}

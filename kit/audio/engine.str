@@ -80,7 +80,7 @@
 //! * **Stereo gain ramps** (volume smoothing, the spatializer's gain smoothing) differ from
 //!   miniaudio's in the last bits: `effects.Gainer` steps a ramp one frame at a time and
 //!   miniaudio's two channel path steps it two frames at a time. Everything else the engine
-//!   does is bit for bit what miniaudio does (`tests/audio_engine.str`).
+//!   does is bit for bit what miniaudio does (`kit/tests/audio_engine.str`).
 //! * **Decibels** (`set_gain_db`, `get_gain_db`) are computed in double precision as
 //!   miniaudio does, not with `convert.volume_db_to_linear` (single precision, one unit in
 //!   the last place off for 0.1 = -20 dB).
@@ -557,12 +557,6 @@ fn copy_f32(dst: ^f32, src: ^f32, n: i64) {
     loop i in 0..n { dst[i] = src[i] }
 }
 
-/// `a > b` for values that are really `ma_uint64`.
-fn ugt(a: i64, b: i64) -> bool {
-    let flip = -9223372036854775807 - 1
-    return (a ^ flip) > (b ^ flip)
-}
-
 fn no_map() -> []core.Channel {
     return (alignof(core.Channel) as ^core.Channel)[0..0]
 }
@@ -749,8 +743,7 @@ fn path_index(p: chan.ChannelConversionPath) -> i64 {
         chan.ChannelConversionPath.Passthrough => 0,
         chan.ChannelConversionPath.MonoOut => 1,
         chan.ChannelConversionPath.MonoIn => 2,
-        chan.ChannelConversionPath.Shuffle => 3,
-        chan.ChannelConversionPath.Weights => 3,
+        chan.ChannelConversionPath.Shuffle | chan.ChannelConversionPath.Weights => 3,
     }
 }
 
@@ -1005,9 +998,13 @@ fn engine_node_process_sound(s: *Sound, fout: ^f32, cout: *i64) {
     // here, in the step after the end was found, when the state is already stopped.
     if s.at_end() {
         s.stop() catch |e| { }
-        s.end_callback(s.end_callback_user_data, s)
-        cout.* = 0
-        return
+        if s.at_end() {
+            s.end_callback(s.end_callback_user_data, s)
+            cout.* = 0
+            return
+        }
+        // Started again in between (see `Sound.start`): it plays on.
+        node.base.set_state(graph.NodeState.Started) catch |e| { }
     }
 
     // A seek is done here, on the audio thread, before reading.
@@ -1295,10 +1292,11 @@ up fn EngineNode.get_volume(self: *EngineNode) -> f32 {
 // Starting, stopping and scheduling
 
 /// `ma_sound_start`. A sound at its end starts from the beginning. If it has a start time
-/// in the future it begins when that time is reached.
+/// in the future it begins when that time is reached. Started again after `at_end` says so and before
+/// the mixer has stopped it, it plays on, and its end callback does not run for that end.
 up fn Sound.start(self: *Sound) -> void ! core.AudioErr {
-    // Already playing: nothing to do.
-    if self.is_playing() { return ok() }
+    // Already playing: nothing to do. One at its end counts as started until the mixer's next step.
+    if !self.at_end() && self.is_playing() { return ok() }
     if self.at_end() {
         // At the end: start again from the first frame.
         sound_source(self).seek(0) catch |e| {
@@ -1355,11 +1353,12 @@ up fn Sound.set_start_time_in_milliseconds(self: *Sound, absolute_global_time_in
 }
 
 /// `ma_sound_set_stop_time_with_fade_in_pcm_frames`: stop at an engine time, fading out
-/// over the `fade_length` frames before it. No end callback fires for a scheduled stop.
+/// over the `fade_length` frames before it. -1 for never, which has nothing to fade for. No end
+/// callback fires for a scheduled stop.
 up fn Sound.set_stop_time_with_fade_in_pcm_frames(self: *Sound, stop_absolute_global_time_in_frames: i64, fade_length_in_frames: i64) {
     var fade = fade_length_in_frames
-    if fade > 0 {
-        if ugt(fade, stop_absolute_global_time_in_frames) { fade = stop_absolute_global_time_in_frames }
+    if fade > 0 && stop_absolute_global_time_in_frames >= 0 {
+        if fade > stop_absolute_global_time_in_frames { fade = stop_absolute_global_time_in_frames }
         self.node.fades.publish(FadeRequest { beg: -1.0, end: 0.0, length: fade, at: stop_absolute_global_time_in_frames -% fade }, true)
     } else {
         self.node.fades.cancel(true)
@@ -1927,9 +1926,11 @@ up fn Sound.rewind_for_reuse(self:*Sound) {
     job.astore(&self.seek_target,SEEK_TARGET_REUSE)
 }
 
-/// `ma_sound_seek_to_pcm_frame`: the audio thread does the seek before its next read.
+/// `ma_sound_seek_to_pcm_frame`: the audio thread does the seek before its next read. A frame below 0
+/// is `InvalidArgs`.
 up fn Sound.seek_to_pcm_frame(self: *Sound, frame_index: i64) -> void ! core.AudioErr {
     if self.data_source == null { return err(core.AudioErr.InvalidOperation) }
+    if frame_index < 0 { return err(core.AudioErr.InvalidArgs) }
     job.astore(&self.seek_target, frame_index)
     return ok()
 }

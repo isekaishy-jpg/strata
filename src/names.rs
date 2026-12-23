@@ -4,9 +4,9 @@
 //! that two locals of one spelling, or a local and a field, are not taken for one name.
 //!
 //! It follows the blocks and the places a local is declared: a function's parameters, `let`
-//! and `var`, a `loop`'s variables, a `catch`'s error and a `match` arm's bindings. It has no
+//! and `var`, a `loop`'s variables, a `catch`'s error and the names a pattern binds. It has no
 //! types: a member is known only by its spelling, and a bare name in a pattern is taken for a
-//! binding when it starts with a small letter, as a choice's variants by custom do not.
+//! binding when it starts with a small letter, as the language has it.
 
 use crate::lexer::{Token, TokenKind};
 
@@ -40,8 +40,128 @@ struct Waiting {
     depth: usize,
 }
 
+/// The identifier a token holds, with or without backticks, and where in the token it begins.
+pub fn word(token: &Token) -> Option<(&str, usize)> {
+    match &token.kind {
+        TokenKind::Ident(name) => Some((name, 0)),
+        TokenKind::Quoted(name) => Some((name, 1)),
+        _ => None,
+    }
+}
+
+/// The names the pattern in `tokens[start..end]` binds. Those that are a field's name as well
+/// (`P { x, &y }`) are put in `short`.
+struct Bound<'a> {
+    tokens: &'a [Token],
+    names: Vec<(String, usize)>,
+    short: &'a mut Vec<usize>,
+}
+
+impl Bound<'_> {
+    fn read(&mut self, start: usize, end: usize, out: &mut [Option<Name>]) {
+        use TokenKind as T;
+        let kind = |i: usize| self.tokens[start..end].get(i.wrapping_sub(start)).map(|t| &t.kind);
+        // The brackets open here, innermost last: whether they are a record's.
+        let mut open: Vec<bool> = Vec::new();
+        let mut k = start;
+        while k < end {
+            match &self.tokens[k].kind {
+                T::LParen | T::LBracket => open.push(false),
+                T::LBrace => open.push(true),
+                T::RParen | T::RBracket | T::RBrace => {
+                    open.pop();
+                }
+                T::Ident(name) if name != "_" => {
+                    let before = k.checked_sub(1).and_then(kind);
+                    let after = kind(k + 1);
+                    let in_record = open.last() == Some(&true);
+                    if matches!(after, Some(T::LBracket)) {
+                        // `Pair[i64] { ... }`: a type's own arguments bind nothing.
+                        let mut depth = 0;
+                        while k + 1 < end {
+                            k += 1;
+                            match &self.tokens[k].kind {
+                                T::LBracket => depth += 1,
+                                T::RBracket => depth -= 1,
+                                _ => {}
+                            }
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                    } else if matches!(before, Some(T::Dot)) || (in_record && matches!(after, Some(T::Colon))) {
+                        out[k] = Some(Name::Member);
+                    } else if !matches!(after, Some(T::LParen | T::LBrace | T::Dot)) && name.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') {
+                        // On both sides of a `|` a name is one name.
+                        let first = self.names.iter().find(|(held, _)| held == name).map_or(k, |(_, token)| *token);
+                        out[k] = Some(Name::Local(first));
+                        if first == k {
+                            self.names.push((name.clone(), k));
+                        }
+                        let of_field = match before {
+                            Some(T::Amp) => k.checked_sub(2).and_then(kind),
+                            other => other,
+                        };
+                        if in_record && !matches!(of_field, Some(T::Colon | T::Pipe | T::DotDot | T::Caret)) {
+                            self.short.push(k);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            k += 1;
+        }
+    }
+}
+
+/// Where the pattern of the arm whose `=>` is at `arrow` begins.
+fn arm_start(tokens: &[Token], arrow: usize) -> usize {
+    use TokenKind as T;
+    let mut start = arrow;
+    let mut inner = 0;
+    while start > 0 {
+        match &tokens[start - 1].kind {
+            // A `}` with something else after it than goes on from a pattern is the arm before's.
+            T::RBrace if inner == 0 && !matches!(tokens[start].kind, T::FatArrow | T::Pipe | T::If) => break,
+            T::RParen | T::RBracket | T::RBrace => inner += 1,
+            T::LParen | T::LBracket | T::LBrace if inner > 0 => inner -= 1,
+            T::LParen | T::LBracket | T::LBrace => break,
+            T::Newline if inner == 0 && !(start > 1 && matches!(tokens[start - 2].kind, T::Pipe)) => break,
+            T::Semi | T::Comma | T::FatArrow if inner == 0 => break,
+            _ => {}
+        }
+        start -= 1;
+    }
+    // Two values side by side, outside brackets: the arm before ends with the first, on this line.
+    let ends = |k: usize| match &tokens[k].kind {
+        T::Ident(_) | T::Quoted(_) => !matches!(k.checked_sub(1).map(|b| &tokens[b].kind), Some(T::DotDot | T::Caret)),
+        T::Int(_) | T::UInt(_) | T::Float(_) | T::Str(_) | T::Char(_) | T::True | T::False | T::Null | T::DotStar | T::RParen | T::RBracket | T::RBrace => true,
+        _ => false,
+    };
+    let begins = |k: usize| matches!(&tokens[k].kind, T::Ident(_) | T::Quoted(_) | T::Int(_) | T::UInt(_) | T::Float(_) | T::Str(_) | T::Char(_) | T::True | T::False | T::Null);
+    let mut inner = 0;
+    let mut from = start;
+    for (k, token) in tokens.iter().enumerate().take(arrow).skip(start) {
+        if inner == 0 && k > start && begins(k) && ends(k - 1) {
+            from = k;
+        }
+        match &token.kind {
+            T::LParen | T::LBracket | T::LBrace => inner += 1,
+            T::RParen | T::RBracket | T::RBrace => inner -= 1,
+            _ => {}
+        }
+    }
+    from
+}
+
 /// What each token names: `Some` for an identifier, `None` for anything else.
 pub fn resolve(tokens: &[Token]) -> Vec<Option<Name>> {
+    resolve_with_short(tokens).0
+}
+
+/// The same, and the tokens in patterns that name a field and bind a name of that spelling.
+pub fn resolve_with_short(tokens: &[Token]) -> (Vec<Option<Name>>, Vec<usize>) {
+    let mut short: Vec<usize> = Vec::new();
     let mut out: Vec<Option<Name>> = vec![None; tokens.len()];
     let mut scopes: Vec<Scope> = Vec::new();
     // Names for the next block opened at their nesting: parameters, loop variables, bindings.
@@ -108,6 +228,8 @@ pub fn resolve(tokens: &[Token]) -> Vec<Option<Name>> {
                 for_later.retain(|w| w.depth <= depth);
                 for_block.retain(|w| w.depth <= depth);
             }
+            // An arm's body may begin on the next line.
+            TokenKind::Newline if i > 0 && matches!(tokens[i - 1].kind, TokenKind::FatArrow | TokenKind::Newline) => {}
             TokenKind::Newline | TokenKind::Semi | TokenKind::Comma => {
                 let ends_statement = !matches!(tokens[i].kind, TokenKind::Comma);
                 while scopes.last().is_some_and(|s| s.arm == Some(nest)) {
@@ -140,27 +262,34 @@ pub fn resolve(tokens: &[Token]) -> Vec<Option<Name>> {
                 }
             }
             // A module's own `let`: a name of the module, though a `:` follows it.
-            TokenKind::Let | TokenKind::Var if !in_body(&scopes) => {
-                if ident(i + 1).is_some() {
-                    out[i + 1] = Some(Name::Global);
-                }
-            }
+            TokenKind::Let | TokenKind::Var if !in_body(&scopes) && ident(i + 1).is_some() => out[i + 1] = Some(Name::Global),
             TokenKind::Let | TokenKind::Var => {
                 let depth = scopes.len();
-                if let Some(name) = ident(i + 1) {
+                if let Some(name) = ident(i + 1)
+                    && matches!(kind(i + 2), Some(TokenKind::Eq | TokenKind::Colon))
+                {
                     out[i + 1] = Some(Name::Local(i + 1));
                     for_later.push(Waiting { name: name.to_string(), token: i + 1, nest, depth });
-                } else if matches!(kind(i + 1), Some(TokenKind::LParen)) {
-                    // `let (a, b) = pair`.
-                    let mut k = i + 2;
-                    while let Some(name) = ident(k) {
-                        out[k] = Some(Name::Local(k));
-                        for_later.push(Waiting { name: name.to_string(), token: k, nest, depth });
-                        k += 1;
-                        if !matches!(kind(k), Some(TokenKind::Comma)) {
+                } else {
+                    // `let (a, b) = pair`, `let P { x, .. } = p`: a pattern, up to its `=`.
+                    let mut inner = 0;
+                    let mut end = i + 1;
+                    while let Some(next) = kind(end) {
+                        match next {
+                            TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => inner += 1,
+                            TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => inner -= 1,
+                            TokenKind::Eq | TokenKind::Newline | TokenKind::Semi if inner == 0 => break,
+                            _ => {}
+                        }
+                        if inner < 0 {
                             break;
                         }
-                        k += 1;
+                        end += 1;
+                    }
+                    let mut bound = Bound { tokens, names: Vec::new(), short: &mut short };
+                    bound.read(i + 1, end, &mut out);
+                    for (name, token) in bound.names {
+                        for_later.push(Waiting { name, token, nest, depth });
                     }
                 }
             }
@@ -195,51 +324,26 @@ pub fn resolve(tokens: &[Token]) -> Vec<Option<Name>> {
                 }
             }
             TokenKind::FatArrow => {
-                // The arm's pattern runs back to the start of its line, a guard left out.
-                let mut start = i;
-                let mut inner = 0;
-                while start > 0 {
-                    match &tokens[start - 1].kind {
-                        TokenKind::RParen => inner += 1,
-                        TokenKind::LParen if inner > 0 => inner -= 1,
-                        TokenKind::Newline | TokenKind::LBrace | TokenKind::LParen | TokenKind::Semi => break,
-                        TokenKind::Comma if inner == 0 => break,
-                        _ => {}
-                    }
-                    start -= 1;
-                }
+                let start = arm_start(tokens, i);
                 let end = (start..i).find(|&k| matches!(tokens[k].kind, TokenKind::If)).unwrap_or(i);
-                let lone = end == start + 1;
-                let mut bound: Vec<(String, usize)> = Vec::new();
-                let mut inside = 0;
-                for k in start..end {
-                    match &tokens[k].kind {
-                        TokenKind::LParen => inside += 1,
-                        TokenKind::RParen => inside -= 1,
-                        TokenKind::Ident(name)
-                            if (inside > 0 || lone)
-                                && name != "_"
-                                && name.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
-                                && !matches!(kind(k + 1), Some(TokenKind::LParen | TokenKind::Dot))
-                                && !(k > 0 && matches!(tokens[k - 1].kind, TokenKind::Dot)) =>
-                        {
-                            out[k] = Some(Name::Local(k));
-                            bound.push((name.clone(), k));
-                        }
-                        _ => {}
-                    }
-                }
+                let mut read = Bound { tokens, names: Vec::new(), short: &mut short };
+                read.read(start, end, &mut out);
+                let bound = read.names;
                 // The guard reads the arm's own bindings.
                 for k in end..i {
                     if let TokenKind::Ident(name) = &tokens[k].kind
-                        && !(k > 0 && matches!(tokens[k - 1].kind, TokenKind::Dot))
+                        && out[k] != Some(Name::Member)
                         && let Some((_, token)) = bound.iter().find(|(held, _)| held == name)
                     {
                         out[k] = Some(Name::Local(*token));
                     }
                 }
                 if !bound.is_empty() {
-                    if matches!(kind(i + 1), Some(TokenKind::LBrace)) {
+                    let mut body = i + 1;
+                    while matches!(kind(body), Some(TokenKind::Newline)) {
+                        body += 1;
+                    }
+                    if matches!(kind(body), Some(TokenKind::LBrace)) {
                         let depth = scopes.len();
                         for (name, token) in bound {
                             for_block.push(Waiting { name, token, nest, depth });
@@ -252,8 +356,8 @@ pub fn resolve(tokens: &[Token]) -> Vec<Option<Name>> {
             TokenKind::Ident(name) if out[i].is_none() => {
                 let after_dot = i > 0 && matches!(tokens[i - 1].kind, TokenKind::Dot);
                 let before_colon = matches!(kind(i + 1), Some(TokenKind::Colon));
-                // `test "name" {` has a body as a function has.
-                if name == "test" && matches!(kind(i + 1), Some(TokenKind::Str(_))) {
+                // `test "name" {` and `bench "name" {` have a body as a function has.
+                if (name == "test" || name == "bench") && matches!(kind(i + 1), Some(TokenKind::Str(_))) {
                     body_at.push(nest);
                 }
                 if params_at.last() == Some(&nest) && before_colon && !after_dot {
@@ -269,11 +373,16 @@ pub fn resolve(tokens: &[Token]) -> Vec<Option<Name>> {
                     });
                 }
             }
+            // `` `limit` `` in a pattern reads the name.
+            TokenKind::Quoted(name) => {
+                let found = scopes.iter().rev().find_map(|s| s.names.iter().rev().find(|(held, _)| held == name));
+                out[i] = Some(found.map_or(Name::Global, |(_, token)| Name::Local(*token)));
+            }
             _ => {}
         }
         i += 1;
     }
-    out
+    (out, short)
 }
 
 #[cfg(test)]
@@ -286,14 +395,14 @@ mod tests {
     fn named(src: &str) -> String {
         let tokens = Lexer::new(src, 0, "t.str").tokenize().unwrap();
         let names = resolve(&tokens);
-        let idents: Vec<usize> = (0..tokens.len()).filter(|&i| matches!(tokens[i].kind, TokenKind::Ident(_))).collect();
+        let idents: Vec<usize> = (0..tokens.len()).filter(|&i| word(&tokens[i]).is_some()).collect();
         let mut out = Vec::new();
         for &i in &idents {
-            let TokenKind::Ident(name) = &tokens[i].kind else { unreachable!() };
+            let (name, _) = word(&tokens[i]).unwrap();
             out.push(match names[i] {
                 Some(Name::Local(decl)) => format!("{name}@{}", idents.iter().position(|&k| k == decl).unwrap()),
                 Some(Name::Member) => format!("{name}."),
-                Some(Name::Global) => name.clone(),
+                Some(Name::Global) => name.to_string(),
                 None => format!("{name}?"),
             });
         }
@@ -319,6 +428,12 @@ mod tests {
     }
 
     #[test]
+    fn arms_on_one_line_each_bind_their_own() {
+        let src = "fn f(o: ?i64, k: i64) -> i64 {\n    let a = match o { v => v null => k }\n    let b = match k { n if n > 0 => g(n) m => m + k }\n    return match k { x => if x > 0 { x } else { k } y => y }\n}\n";
+        assert_eq!(named(src), "f o@1 i64 k@3 i64 i64 a@6 o@1 v@8 v@8 k@3 b@11 k@3 n@13 n@13 g n@13 m@17 m@17 k@3 k@3 x@21 x@21 x@21 k@3 y@25 y@25");
+    }
+
+    #[test]
     fn a_catch_and_a_match_arm_bind_names_for_their_bodies() {
         let src = "fn f(r: R, o: ?i64) -> i64 {\n    let v = get() catch |e| {\n        return code(e)\n    }\n    let n = match o {\n        null => 0\n        got => got + v\n    }\n    return match r {\n        Shape.Circle(rad) if rad > 0 => rad\n        Square(side) => {\n            side * n\n        }\n        _ => e\n    }\n}\n";
         assert_eq!(
@@ -331,5 +446,36 @@ mod tests {
     fn a_struct_literals_fields_are_members_and_its_values_are_read() {
         let src = "fn f(a: i64) -> P {\n    var b = a\n    let (c, d) = pair(b)\n    return P { a: b, c: d }\n}\n\nextern \"k.dll\" fn g(a: i64) -> i64\nlet a: i64 = 1\n";
         assert_eq!(named(src), "f a@1 i64 P b@4 a@1 c@6 d@7 pair b@4 P a. b@4 c. d@7 g a@16 i64 i64 a i64");
+    }
+
+    #[test]
+    fn every_form_of_pattern_binds_its_names() {
+        // A text's rest, a row, a list's items and rest, and a name in backticks.
+        let src = "fn f(s: str, n: i64, t: i64) {\n    match s {\n        \"GET \" ..path => show(path)\n        ..stem \".str\" => show(stem)\n        \"tag\" ^row => show(row)\n        [first, ..rest] => show(first, rest)\n        `t` | `g` => show(t)\n    }\n}\n";
+        assert_eq!(
+            named(src),
+            "f s@1 str n@3 i64 t@5 i64 s@1 path@8 show path@8 stem@11 show stem@11 row@14 show row@14 first@17 rest@18 show first@17 rest@18 t@5 g show t@5"
+        );
+        // A record's fields, short and named, a view, a type's arguments; one name on both sides of `|`.
+        let src = "fn f(p: P) {\n    match p {\n        m.P { x, inner: Q { y: b, .. }, .. } if x > b => {\n            show(x, b, y)\n        }\n        Pair[i64] { &a, .. } => a.* = 1\n        Shape.Circle(d) | Rect(d, _) => show(d)\n    }\n}\n";
+        assert_eq!(
+            named(src),
+            "f p@1 P p@1 m P. x@6 inner. Q y. b@10 x@6 b@10 show x@6 b@10 y Pair i64 a@19 a@19 Shape Circle. d@23 Rect d@23 _ show d@23"
+        );
+    }
+
+    #[test]
+    fn a_let_binds_the_names_of_its_pattern() {
+        let src = "fn f(p: P, x: i64) {\n    let P { x, name: label, .. } = make(x)\n    var ((a, b), [c, ..rest]) = p\n    show(x, label, name, a, b, c, rest)\n}\n";
+        assert_eq!(
+            named(src),
+            "f p@1 P x@3 i64 P x@6 name. label@8 make x@3 a@11 b@12 c@13 rest@14 p@1 show x@6 label@8 name a@11 b@12 c@13 rest@14"
+        );
+    }
+
+    #[test]
+    fn arms_on_one_line_keep_their_own_names() {
+        let src = "fn f(p: P) {\n    match p { P { x: 0, .. } => {} P { &y, .. } => { show(y) } }\n    let n = match p { [] => 0, [one] => one, [a, ..] =>\n        a\n    }\n}\n";
+        assert_eq!(named(src), "f p@1 P p@1 P x. P y@7 show y@7 n@10 p@1 one@12 one@12 a@14 a@14");
     }
 }

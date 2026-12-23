@@ -1,0 +1,224 @@
+//! Each of some to one of others at the least cost in all: workers to jobs, the dots of this picture to those of the last.
+//!
+//!     var to = [0, 0, 0]
+//!     let cost = assign.least(alloc, matrix.rows(costs, 4), to[..])       // 3 rows to 4 columns; to[i] is row i's column
+//!
+//! It is the least of all, not a good guess. Where only the order of choice matters, not a sum, sort instead.
+
+use std.math
+use std.mem
+use kit.math.matrix
+
+// The least of `at[j] - off[j]` over all `m` columns, the least of the others, and where both are.
+type Two = { least: f64, second: f64, at: i64, other: i64 }
+fn two_least(at: ^f64, off: ^f64, m: i64) -> Two {
+    var t = Two { least: math.INF, second: math.INF, at: -1, other: -1 }
+    loop j in 0..m {
+        let y = at[j] - off[j]
+        if y < t.second {
+            if y < t.least { t = Two { least: y, second: t.least, at: j, other: t.at } } else {
+                t.second = y
+                t.other = j
+            }
+        }
+    }
+    return t
+}
+
+/// `to[i]` becomes the column for row `i` of `cost`, no column twice, so that their costs add up to the least there is; that is given back. With
+/// more rows than columns some rows get none, -1. A cost of infinity forbids that pair, and with no way left that avoids them all it gives null.
+/// Costs may be negative. In `rows^2 * cols` at worst (Jonker and Volgenant's), a thousand each in some hundredths of a second.
+up fn least(alloc: mem.Allocator, cost: matrix.Matrix[f64], to: []i64) -> ?f64 {
+    assert(to.len == cost.rows)
+    let turned = cost.rows > cost.cols
+    var c = if turned { cost.mirror() } else { cost }
+    let (n, m) = (c.rows, c.cols)
+    // Row after row, side by side.
+    let copied = c.across != 1
+    if copied {
+        let flat = mem.alloc_array[f64](alloc, n * m)
+        let whole = matrix.Matrix[f64] { at: flat, rows: n, cols: m, down: m, across: 1 }
+        whole.put(c)
+        c = whole
+    }
+    defer { if copied { c.free(alloc) } }
+    // What each column takes off its costs, the way to each still open and to those done, what each row must pay, and 0 for a free column.
+    let room = mem.alloc_array[f64](alloc, 4 * m + n)
+    defer mem.free_array[f64](alloc, room, 4 * m + n)
+    let ints = mem.alloc_array[i64](alloc, 3 * m + 2 * n)
+    defer mem.free_array[i64](alloc, ints, 3 * m + 2 * n)
+    let (off, open, way, taken, pays) = (room, ^room[m], ^room[2 * m], ^room[3 * m], ^room[4 * m])
+    let (row_of, from, list, col_of, free) = (ints, ^ints[m], ^ints[2 * m], ^ints[3 * m], ^ints[3 * m + n])
+    loop j in 0..m {
+        off[j] = 0.0
+        taken[j] = 0.0
+        row_of[j] = -1
+    }
+    loop i in 0..n {
+        pays[i] = 0.0
+        col_of[i] = -1
+        free[i] = i
+    }
+    // First by bidding: each takes its cheapest column, which gets dearer by as much as the next best is worse, and sends away who had it.
+    var left = n
+    loop _ in 0..2 {
+        var (k, later, bids) = (0, 0, 0)
+        loop k < left {
+            let i = free[k]
+            k += 1
+            let t = two_least(^c.at[i * c.down], off, m)
+            // A row with no choice is left for the search below.
+            if !(t.second < math.INF) {
+                free[later] = i
+                later += 1
+                continue
+            }
+            let gap = t.second - t.least
+            var j = t.at
+            if gap > 0.0 { off[j] -= gap } else if row_of[j] >= 0 { j = t.other }
+            pays[i] = t.second
+            let was = row_of[j]
+            row_of[j] = i
+            col_of[i] = j
+            if was < 0 { continue }
+            col_of[was] = -1
+            bids += 1
+            if gap > 0.0 && bids < 4 * n {
+                k -= 1
+                free[k] = was
+            } else {
+                free[later] = was
+                later += 1
+            }
+        }
+        left = later
+    }
+    loop j in 0..m { if row_of[j] >= 0 { taken[j] = math.INF } }
+    loop f in 0..left {
+        // The nearest free column from this row, along pairs taken back (Dijkstra's way).
+        let start = free[f]
+        loop j in 0..m {
+            open[j] = math.INF
+            from[j] = start
+        }
+        var (i, reach, done, end) = (start, 0.0, 0, -1)
+        loop end < 0 {
+            let at = ^c.at[i * c.down]
+            let base = reach - pays[i]
+            var (low, low_free) = ([math.INF; 4], [math.INF; 4])
+            var (which, which_free) = ([-1; 4], [-1; 4])
+            var place = [0, 1, 2, 3]
+            var j = 0
+            loop j + 4 <= m {
+                let (a, b, o, w, t) = (^at[j] as ^[4]f64, ^off[j] as ^[4]f64, ^open[j] as ^[4]f64, ^from[j] as ^[4]i64, ^taken[j] as ^[4]f64)
+                let d = [base; 4] + a[0] - b[0]
+                // Those done hold less than anything, so that they stay.
+                let y = math.select(math.lt(d, o[0]), d, o[0])
+                w[0] = math.select(math.lt(d, o[0]), [i; 4], w[0])
+                o[0] = y
+                let z = math.select(math.eq(y, -math.INF), [math.INF; 4], y)
+                which = math.select(math.lt(z, low), place, which)
+                low = math.select(math.lt(z, low), z, low)
+                let e = z + t[0]
+                which_free = math.select(math.lt(e, low_free), place, which_free)
+                low_free = math.select(math.lt(e, low_free), e, low_free)
+                place += [4; 4]
+                j += 4
+            }
+            loop j < m {
+                let d = base + at[j] - off[j]
+                if d < open[j] {
+                    open[j] = d
+                    from[j] = i
+                }
+                if open[j] != -math.INF {
+                    if open[j] < low[0] {
+                        low[0] = open[j]
+                        which[0] = j
+                    }
+                    if row_of[j] < 0 && open[j] < low_free[0] {
+                        low_free[0] = open[j]
+                        which_free[0] = j
+                    }
+                }
+                j += 1
+            }
+            var (l, g) = (0, 0)
+            loop q in 1..4 {
+                if low[q] < low[l] { l = q }
+                if low_free[q] < low_free[g] { g = q }
+            }
+            if !(low[l] < math.INF) { return null }
+            reach = low[l]
+            if low_free[g] <= reach { end = which_free[g] } else {
+                let to_ = which[l]
+                way[to_] = reach
+                open[to_] = -math.INF
+                list[done] = to_
+                done += 1
+                i = row_of[to_]
+            }
+        }
+        pays[start] += reach
+        loop q in 0..done {
+            let j = list[q]
+            pays[row_of[j]] += reach - way[j]
+            off[j] -= reach - way[j]
+        }
+        taken[end] = math.INF
+        loop {
+            let j = end
+            i = from[j]
+            row_of[j] = i
+            end = col_of[i]
+            col_of[i] = j
+            if i == start { break }
+        }
+    }
+    var sum = 0.0
+    loop i in 0..n { sum += c.get(i, col_of[i]) }
+    if turned { loop j in 0..m { to[j] = row_of[j] } } else { loop i in 0..n { to[i] = col_of[i] } }
+    return sum
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use std.rand
+
+// By trying all.
+test fn tried(c: matrix.Matrix[f64], i: i64, used: i64) -> f64 {
+    if i == c.rows { return 0.0 }
+    var best = math.INF
+    loop j in 0..c.cols { if ((used >> j) & 1) == 0 { best = math.min(best, c.get(i, j) + tried(c, i + 1, used | (1 << j))) } }
+    return best
+}
+test "the least of all ways" {
+    let alloc = &testing.alloc
+    var r = rand.Rng.new(3)
+    loop round in 0..600 {
+        let (n, m) = (r.next_range(1, 6), r.next_range(6, 7))
+        var c = matrix.Matrix.new[f64](alloc, n, m)
+        loop i in 0..n { loop j in 0..m { c.set(i, j, if r.next_range(0, 9) < round % 5 { math.INF } else { r.next_range(-9, 9) as f64 }) } }
+        let want = tried(c, 0, 0)
+        var to: [7]i64 = [0; 7]
+        var back: [7]i64 = [0; 7]
+        let (a, b) = (least(alloc, c, to[0..n]), least(alloc, c.mirror(), back[0..m]))
+        assert((a == null) == (want == math.INF) && (b == null) == (want == math.INF))
+        if a != null && b != null {
+            assert(a == want && b == want)
+            var (sum, taken) = (0.0, 0)
+            loop i in 0..n {
+                assert(((taken >> to[i]) & 1) == 0)
+                taken = taken | (1 << to[i])
+                sum += c.get(i, to[i])
+            }
+            var none = 0
+            loop j in 0..m { if back[j] < 0 { none += 1 } }
+            assert(sum == want && none == m - n)
+        }
+        c.free(alloc)
+    }
+}

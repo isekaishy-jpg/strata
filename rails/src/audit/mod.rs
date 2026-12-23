@@ -162,10 +162,11 @@ fn coverage(test_files: &[PathBuf], ours: &BTreeSet<String>, project: Option<&Pr
         }
         let exe = temp.join("covered.exe");
         std::fs::write(&exe, bytes).map_err(|e| e.to_string())?;
-        let stem = tf.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let read: Vec<PathBuf> = built.inputs.files.iter().map(|f| f.0.clone()).collect();
+        let files = strata::project::files::told(&exe, &request, &read)?;
         let every: Vec<usize> = (0..built.tests.len()).collect();
         let isolated: Vec<bool> = built.tests.iter().map(|t| t.isolated || t.expects.is_some()).collect();
-        let results = run_tests(&exe, root, &temp, &stem, &every, &isolated, 0, Duration::from_secs(600));
+        let results = run_tests(&exe, &files, root, &temp, &every, &isolated, 0, Duration::from_secs(600));
         for r in results.values() {
             for p in &r.reached {
                 if let Some((file, line)) = points.get(*p as usize) {

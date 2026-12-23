@@ -7,7 +7,7 @@ use std.fs
 use kit.synth.core as d
 use kit.synth.sampler as sm
 use kit.audio.bandlimit as sinc
-use kit.math.complex as c
+use kit.math.fourier
 use chain
 
 up type Edit = {
@@ -59,28 +59,25 @@ up fn Response.update(self: *Response, a: mem.Allocator, p: chain.Spec) -> bool 
     if processor == null {
         return false
     }
-    defer {
-        if processor != null {
-            processor.free()
-        }
-    }
+    defer processor.free()
     let n = 16384
-    let buf = mem.alloc_array[c.Complex](a, n)
-    defer mem.free_array[c.Complex](a, buf, n)
+    let half = n / 2 + 1
+    let buf = mem.alloc_array[f64](a, n + 2 * half)
+    defer mem.free_array[f64](a, buf, n + 2 * half)
+    let (re, im) = (buf[n..n + half], buf[n + half..n + 2 * half])
     loop i in 0..n {
         let x = if i == 0 { 1.0 } else { 0.0 }
         let y = processor.tick(d.Stereo { l: x, r: if p.placement == 2 { -x } else { x } }, -1.0)
-        buf[i] = c.Complex { re: y.l, im: 0.0 }
+        buf[i] = y.l
     }
-    c.fft(buf[0..n], a) catch {
-        return false
-    }
+    var plan = fourier.Real.new[f64](a, n)
+    defer plan.free()
+    plan.forward(buf[0..n], re, im)
     loop j in 0..160 {
         let hz = 20.0 * m.pow(1000.0, j as f64 / 159.0)
         let bin = m.round(hz * n as f64 / 48000.0) as i64
-        let z = buf[bin]
         self.predicted[j] = d.lin_to_db(chain.magnitude(p, bin as f64 * 48000.0 / n as f64, 48000.0))
-        self.measured[j] = d.lin_to_db(m.sqrt(z.re * z.re + z.im * z.im))
+        self.measured[j] = d.lin_to_db(m.sqrt(re[bin] * re[bin] + im[bin] * im[bin]))
     }
     self.ready = true
     self.spec = p
@@ -88,18 +85,18 @@ up fn Response.update(self: *Response, a: mem.Allocator, p: chain.Spec) -> bool 
 }
 
 up fn spectrum(a: mem.Allocator, p: ^f32, n: i64, bins: ^f64) {
-    var buf = [c.Complex { re: 0.0, im: 0.0 }; 1024]
+    var buf = [0.0; 1024]
+    var (re, im) = ([0.0; 513], [0.0; 513])
     loop i in 0..1024 {
         if i < n {
-            buf[i].re = (0.5 - 0.5 * m.cos(d.TAU * i as f64 / 1024.0)) * p[i] as f64
+            buf[i] = (0.5 - 0.5 * m.cos(d.TAU * i as f64 / 1024.0)) * p[i] as f64
         }
     }
-    c.fft(buf[0..1024], a) catch {
-        return
-    }
+    var plan = fourier.Real.new[f64](a, 1024)
+    defer plan.free()
+    plan.forward(buf[..], re[..], im[..])
     loop i in 0..512 {
-        let z = buf[i]
-        bins[i] = m.sqrt(z.re * z.re + z.im * z.im) / 256.0
+        bins[i] = m.sqrt(re[i] * re[i] + im[i] * im[i]) / 256.0
     }
 }
 
@@ -118,47 +115,44 @@ fn spectral(a: mem.Allocator, p: ^f32, n: i64, noise: ^f32, frames: i64, amount:
     loop i in 0..1024 {
         window[i] = m.sin(d.PI * i as f64 / 1024.0)
     }
+    var plan = fourier.Real.new[f64](a, 1024)
+    defer plan.free()
     loop ch in 0..2 {
-        var bins = [c.Complex { re: 0.0, im: 0.0 }; 1024]
-        var profile = [0.0; 1024]
-        var gain = [1.0; 1024]
+        var frame = [0.0; 1024]
+        var (re, im) = ([0.0; 513], [0.0; 513])
+        var profile = [0.0; 513]
+        var gain = [1.0; 513]
         let steps = frames / 512 - 1
         loop j in 0..steps + 2 + n / 512 {
             let start = if j < steps { j * 512 } else { (j - steps - 1) * 512 }
             loop i in 0..1024 {
                 let at = start + i
-                bins[i].re = if j < steps { window[i] * noise[2 * at + ch] as f64 } else if at >= 0 && at < n { window[i] * p[2 * at + ch] as f64 } else { 0.0 }
-                bins[i].im = 0.0
+                frame[i] = if j < steps { window[i] * noise[2 * at + ch] as f64 } else if at >= 0 && at < n { window[i] * p[2 * at + ch] as f64 } else { 0.0 }
             }
-            c.fft(bins[0..1024], a) catch {
-                return false
-            }
-            loop i in 0..1024 {
-                let z = &bins[i]
-                let power = z.re * z.re + z.im * z.im
+            plan.forward(frame[..], re[..], im[..])
+            loop i in 0..513 {
+                let power = re[i] * re[i] + im[i] * im[i]
                 if j < steps {
                     profile[i] += power / steps as f64
                 } else {
                     let ratio = profile[i] / (power + profile[i] + 0.000000001)
-                    let f = (if i <= 512 { i } else { 1024 - i }) as f64 * sr as f64 / 1024.0
+                    let f = i as f64 * sr as f64 / 1024.0
                     let mask = if f >= e.band_low && f <= e.band_high { 1.0 } else { 0.0 }
                     let keep = 1.0 - e.protect * d.clamp((power / (profile[i] + 0.00000001) - 3.0) * 0.1, 0.0, 1.0)
                     let target = 1.0 - mask * amount * keep * m.min(0.98, 1.65 * ratio)
                     gain[i] += (target - gain[i]) * (if target > gain[i] { 0.9 } else { 0.35 })
-                    z.re *= gain[i]
-                    z.im *= gain[i]
+                    re[i] *= gain[i]
+                    im[i] *= gain[i]
                 }
             }
             if j < steps {
                 continue
             }
-            c.ifft(bins[0..1024], a) catch {
-                return false
-            }
+            plan.back(re[..], im[..], frame[..])
             loop i in 0..1024 {
                 let at = start + i
                 if at >= 0 && at < n {
-                    out[2 * at + ch] += (bins[i].re * window[i]) as f32
+                    out[2 * at + ch] += (frame[i] * window[i]) as f32
                 }
             }
         }

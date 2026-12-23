@@ -5,6 +5,7 @@ use std.buf
 use std.fmt
 use std.math
 use std.mem
+use std.num
 use std.vec
 
 up let SRC_KEY: u8 = 0
@@ -94,6 +95,15 @@ up type Router = {
     keys_seq: [512]u64 = [0; 512],
     press_seq: u64 = 0,
     mouse_down: [8]bool = [false; 8],
+    mouse_seq: [8]u64 = [0; 8],
+    // `press_seq` when `evaluate` last ran: a press after it has not been seen yet. One that is
+    // let go before it is seen counts as held for that one frame, with the modifiers it had.
+    seen_seq: u64 = 0,
+    keys_mods: [512]u32 = [0; 512],
+    mouse_mods: [8]u32 = [0; 8],
+    keys_tapped: [512]bool = [false; 512],
+    mouse_tapped: [8]bool = [false; 8],
+    any_tapped: bool = false,
     mods: u32 = 0,
     mouse_dx: f64 = 0.0,
     mouse_dy: f64 = 0.0,
@@ -151,6 +161,13 @@ fn Router.find_ctx(r: *Router, ctx_id: i32) -> i64 {
     return -1
 }
 
+fn Router.forget_taps(r: *Router) {
+    if !r.any_tapped { return }
+    r.keys_tapped = [false; 512]
+    r.mouse_tapped = [false; 8]
+    r.any_tapped = false
+}
+
 /// Enable or disable a context. When disabling a `swallow_lower` context (e.g. closing PauseMenu),
 /// marks currently held keys as suppressed until released so they never trigger gameplay underneath!
 up fn Router.set_context_active(r: *Router, ctx_id: i32, active: bool) {
@@ -159,6 +176,7 @@ up fn Router.set_context_active(r: *Router, ctx_id: i32, active: bool) {
     let was = r.contexts.ptr[idx].active
     r.contexts.ptr[idx].active = active
     if was && !active && r.contexts.ptr[idx].swallow_lower {
+        r.forget_taps()
         loop k in 0..512 { if r.keys_down[k] { r.suppress_held_keys[k] = true } }
         loop m in 0..8 { if r.mouse_down[m] { r.suppress_held_mouse[m] = true } }
         loop g in 0..gp.BTN_COUNT { if r.pad.buttons[g] { r.suppress_held_gp[g] = true } }
@@ -250,10 +268,12 @@ fn Router.complete_rebind(r: *Router, src: Source, mods: u32) {
 }
 
 /// Clear all held physical inputs, cancel any active rebind, and clear stale states (call on focus loss).
+/// A gamepad button still held when the pad is next fed counts only once let go and pressed again.
 up fn Router.on_focus_lost(r: *Router) {
     loop k in 0..512 { r.keys_down[k] = false; r.suppress_held_keys[k] = false }
     loop m in 0..8 { r.mouse_down[m] = false; r.suppress_held_mouse[m] = false }
-    loop g in 0..gp.BTN_COUNT { r.suppress_held_gp[g] = false }
+    loop g in 0..gp.BTN_COUNT { if r.pad.buttons[g] { r.suppress_held_gp[g] = true } }
+    r.forget_taps()
     r.mods = 0
     r.mouse_dx = 0.0; r.mouse_dy = 0.0; r.wheel_y = 0.0
     r.pad = gp.GamepadState {}
@@ -288,6 +308,7 @@ up fn Router.feed_key(r: *Router, code: u16, down: bool, mods: u32) {
         if down && !r.keys_down[code] {
             r.press_seq += 1
             r.keys_seq[code] = r.press_seq
+            r.keys_mods[code] = mods
             if r.rebind.active {
                 if code == 27 { r.cancel_rebind(); return } // ESC cancels capture
                 if !is_modifier_key(code) {
@@ -298,6 +319,10 @@ up fn Router.feed_key(r: *Router, code: u16, down: bool, mods: u32) {
                 }
             }
         }
+        if !down && r.keys_down[code] && !r.suppress_held_keys[code] && r.keys_seq[code] > r.seen_seq {
+            r.keys_tapped[code] = true
+            r.any_tapped = true
+        }
         r.keys_down[code] = down
         if !down { r.suppress_held_keys[code] = false }
     }
@@ -307,11 +332,20 @@ up fn Router.feed_mouse_button(r: *Router, btn: u8, down: bool, mods: u32) {
     r.mods = mods
     if down { r.active_device = DEV_KBM }
     if btn < 8 {
-        if down && !r.mouse_down[btn] && r.rebind.active {
-            r.complete_rebind(src_mouse_btn(btn), mods)
-            r.mouse_down[btn] = true
-            r.suppress_held_mouse[btn] = true
-            return
+        if down && !r.mouse_down[btn] {
+            r.press_seq += 1
+            r.mouse_seq[btn] = r.press_seq
+            r.mouse_mods[btn] = mods
+            if r.rebind.active {
+                r.complete_rebind(src_mouse_btn(btn), mods)
+                r.mouse_down[btn] = true
+                r.suppress_held_mouse[btn] = true
+                return
+            }
+        }
+        if !down && r.mouse_down[btn] && !r.suppress_held_mouse[btn] && r.mouse_seq[btn] > r.seen_seq {
+            r.mouse_tapped[btn] = true
+            r.any_tapped = true
         }
         r.mouse_down[btn] = down
         if !down { r.suppress_held_mouse[btn] = false }
@@ -350,16 +384,25 @@ up fn Router.feed_gamepad(r: *Router, state: gp.GamepadState) {
     r.pad = state
 }
 
+// The modifiers that go with `src`: those held now, or for a key or button already let go, those
+// held when it was pressed.
+fn Router.mods_with(r: *Router, src: Source) -> u32 {
+    let i = src.code as i64
+    if src.kind == SRC_KEY && i < 512 && r.keys_tapped[i] && !r.keys_down[i] { return r.keys_mods[i] }
+    if src.kind == SRC_MOUSE_BTN && i < 8 && r.mouse_tapped[i] && !r.mouse_down[i] { return r.mouse_mods[i] }
+    return r.mods
+}
+
 fn Router.sample_binding(r: *Router, b: *Binding) -> f64 {
-    if b.mods != 0 && (r.mods & b.mods) != b.mods { return 0.0 }
+    if b.mods != 0 && (r.mods_with(b.src) & b.mods) != b.mods { return 0.0 }
     if b.src.kind == SRC_KEY {
         let k = b.src.code as i64
-        if k >= 0 && k < 512 && r.keys_down[k] && !r.suppress_held_keys[k] { return b.scale }
+        if k >= 0 && k < 512 && (r.keys_down[k] && !r.suppress_held_keys[k] || r.keys_tapped[k]) { return b.scale }
         return 0.0
     }
     if b.src.kind == SRC_MOUSE_BTN {
         let m = b.src.code as i64
-        if m >= 0 && m < 8 && r.mouse_down[m] && !r.suppress_held_mouse[m] { return b.scale }
+        if m >= 0 && m < 8 && (r.mouse_down[m] && !r.suppress_held_mouse[m] || r.mouse_tapped[m]) { return b.scale }
         return 0.0
     }
     if b.src.kind == SRC_GP_BTN {
@@ -387,6 +430,20 @@ fn Router.sample_binding(r: *Router, b: *Binding) -> f64 {
     return 0.0
 }
 
+// What binding `b` of `ctx` gives now. Of the bindings of one source, a chord whose modifiers are
+// held silences those that ask for only some of them: Ctrl+Shift+S is neither Ctrl+S nor S.
+fn Router.read_binding(r: *Router, ctx: *Context, b: *Binding) -> f64 {
+    let v = r.sample_binding(b)
+    let held = r.mods_with(b.src)
+    if v == 0.0 || (held & ~b.mods) == 0 { return v }
+    loop i in 0..ctx.bindings.len {
+        let o = &ctx.bindings.ptr[i]
+        if o.src.kind == b.src.kind && o.src.code == b.src.code && o.mods != b.mods &&
+            (o.mods & b.mods) == b.mods && (held & o.mods) == o.mods { return 0.0 }
+    }
+    return v
+}
+
 /// Evaluate all active contexts top-down, updating every `ActionState` (edges, holds, double-tap,
 /// input buffer, and analog values). Zero heap allocations.
 up fn Router.evaluate(r: *Router, dt: f64, buffer_window: f64) {
@@ -399,20 +456,7 @@ up fn Router.evaluate(r: *Router, dt: f64, buffer_window: f64) {
             if ctx.active {
                 loop bi in 0..ctx.bindings.len {
                     let b = &ctx.bindings.ptr[bi]
-                    // Chord priority: if a chorded binding (`mods != 0`) for the same physical source
-                    // is currently active in this context, suppress the bare (`mods == 0`) binding!
-                    if b.mods == 0 && r.mods != 0 {
-                        var shadowed = false
-                        loop oi in 0..ctx.bindings.len {
-                            let ob = &ctx.bindings.ptr[oi]
-                            if ob.mods != 0 && ob.src.kind == b.src.kind && ob.src.code == b.src.code && (r.mods & ob.mods) == ob.mods {
-                                shadowed = true
-                                break
-                            }
-                        }
-                        if shadowed { continue }
-                    }
-                    let v = r.sample_binding(b)
+                    let v = r.read_binding(ctx, b)
                     if v != 0.0 {
                         // SOCD Last-Wins for opposing digital key bindings on the same action
                         if r.socd_mode == SOCD_LAST_WINS && b.src.kind == SRC_KEY {
@@ -421,7 +465,7 @@ up fn Router.evaluate(r: *Router, dt: f64, buffer_window: f64) {
                             loop oi in 0..ctx.bindings.len {
                                 let ob = &ctx.bindings.ptr[oi]
                                 if ob.action == b.action && ob.src.kind == SRC_KEY && (ob.scale * b.scale) < 0.0 {
-                                    let ok_v = r.sample_binding(ob)
+                                    let ok_v = r.read_binding(ctx, ob)
                                     if ok_v != 0.0 && r.keys_seq[ob.src.code as i64] > my_seq {
                                         overridden = true
                                         break
@@ -438,6 +482,8 @@ up fn Router.evaluate(r: *Router, dt: f64, buffer_window: f64) {
             ci -= 1
         }
     }
+    r.forget_taps()
+    r.seen_seq = r.press_seq
 
     loop i in 0..r.actions.len {
         let a = &r.actions.ptr[i]
@@ -518,7 +564,8 @@ up fn Router.consume_buffer(r: *Router, action: i32) -> bool {
     return false
 }
 
-/// Serialize all context bindings to a deterministic plain-text format (`ctx action kind code mods scale_milli slot\n`).
+/// Serialize all context bindings to a deterministic plain-text format (`ctx action kind code mods scale slot\n`,
+/// the scale in thousandths, with as many decimals as it needs).
 up fn Router.save_bindings(r: *Router, alloc: mem.Allocator) -> str {
     var out = buf.ByteBuf.new(alloc, 256)
     defer out.free()
@@ -526,8 +573,7 @@ up fn Router.save_bindings(r: *Router, alloc: mem.Allocator) -> str {
         let ctx = &r.contexts.ptr[ci]
         loop bi in 0..ctx.bindings.len {
             let b = &ctx.bindings.ptr[bi]
-            let sm = math.round(b.scale * 1000.0) as i64
-            let line = fmt.format(alloc, "{} {} {} {} {} {} {}\n", ctx.id, b.action, b.src.kind, b.src.code, b.mods, sm, b.slot)
+            let line = fmt.format(alloc, "{} {} {} {} {} {} {}\n", ctx.id, b.action, b.src.kind, b.src.code, b.mods, b.scale * 1000.0, b.slot)
             _ = out.write_str(line)
             alloc.free(line.ptr, line.len as u64, 1)
         }
@@ -549,6 +595,15 @@ fn parse_i64_tok(s: str, pos: *i64) -> ?i64 {
         pos.* += 1
     }
     return if neg { -v } else { v }
+}
+
+// A number that may have decimals, up to the next blank or the line's end.
+fn parse_f64_tok(s: str, pos: *i64) -> ?f64 {
+    loop pos.* < s.len && (s[pos.*] == ' ' || s[pos.*] == '\t') { pos.* += 1 }
+    let start = pos.*
+    loop pos.* < s.len && s[pos.*] > ' ' { pos.* += 1 }
+    let v = num.parse_f64(s[start..pos.*]) catch { return null }
+    return if math.is_finite(v) { v } else { null }
 }
 
 // Whether `v` is from `lo` to `hi`.
@@ -576,7 +631,7 @@ up fn Router.load_bindings(r: *Router, text: str) -> i64 {
         let knd = parse_i64_tok(text, &pos)
         let cod = parse_i64_tok(text, &pos)
         let mds = parse_i64_tok(text, &pos)
-        let sm = parse_i64_tok(text, &pos)
+        let sm = parse_f64_tok(text, &pos)
         if cid == null || act == null || knd == null || cod == null || mds == null || sm == null { return -1 }
         // Each number must fit its field: one that does not would be read as another context,
         // source or slot.
@@ -593,7 +648,7 @@ up fn Router.load_bindings(r: *Router, text: str) -> i64 {
                 action: act as i32,
                 src: Source { kind: knd as u8, code: cod as u16 },
                 mods: mds as u32,
-                scale: sm as f64 / 1000.0,
+                scale: sm / 1000.0,
                 slot: slot_val,
             },
         })

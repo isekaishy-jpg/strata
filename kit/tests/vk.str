@@ -1,0 +1,96 @@
+// No installed Vulkan runtime or GPU is needed for these ABI and dispatch tests.
+use kit.vk.api as vk
+use kit.vk.loader
+use kit.vk.dispatch as load
+use std.dynlib
+
+test "Vulkan Win64 layout, nested arrays and tagged structure defaults" {
+    assert(sizeof(vk.VkInstanceCreateInfo) == 64)
+    assert(offsetof(vk.VkInstanceCreateInfo, pApplicationInfo) == 24)
+    assert(sizeof(vk.VkPhysicalDeviceProperties) == 824)
+    assert(sizeof(vk.VkClearValue) == 16)
+    assert(sizeof(vk.VkTransformMatrixKHR) == 48)
+    assert(sizeof(vk.PFN_vkVoidFunction) == 8)
+    let surface = vk.VkWin32SurfaceCreateInfoKHR {}
+    assert(surface.sType == vk.VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR)
+    assert(surface.hwnd == null && surface.pNext == null)
+    let info = vk.VkDeviceCreateInfo {}
+    assert(info.sType == vk.VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO)
+    assert(info.pQueueCreateInfos == null && info.queueCreateInfoCount == 0)
+}
+
+test "Vulkan ray tracing instance packs adjacent 24 and 8 bit fields" {
+    var data = vk.VkAccelerationStructureInstanceKHR {}
+    data.instanceCustomIndex = 0x123456
+    data.mask = 0xab
+    data.instanceShaderBindingTableRecordOffset = 0x654321
+    data.flags = 0x12
+    let words = &data as ^u32
+    assert(words[12] == 0xab123456 && words[13] == 0x12654321)
+    assert(sizeof(vk.VkAccelerationStructureInstanceKHR) == 64)
+}
+
+test "Vulkan version fields, promoted constants and wide masks" {
+    let v = loader.make_version(2, 7, 400, 4095)
+    assert(loader.variant(v) == 2 && loader.major(v) == 7)
+    assert(loader.minor(v) == 400 && loader.patch(v) == 4095)
+    assert(loader.make_version(0, 1, 4, vk.VK_HEADER_VERSION) == vk.VK_HEADER_VERSION_COMPLETE)
+    assert(vk.VK_STRUCTURE_TYPE_RENDERING_INFO_KHR == vk.VK_STRUCTURE_TYPE_RENDERING_INFO)
+    assert(vk.VK_WHOLE_SIZE >> 32 == 4294967295)
+    // The name as Vulkan takes it, C's text: a literal is followed by a zero.
+    let name = vk.VK_KHR_SWAPCHAIN_EXTENSION_NAME.ptr
+    assert(name[16] == 0 && vk.VK_KHR_SWAPCHAIN_EXTENSION_NAME.len == 16)
+}
+
+fn exact(p: ^u8, expected: str) -> bool {
+    loop i in 0..expected.len {
+        if p[i] != expected[i] { return false }
+    }
+    return p[expected.len] == 0
+}
+
+extern fn report(out: ?*u32) -> i32 {
+    if out == null { return -1 }
+    out.* = vk.VK_API_VERSION_1_3
+    return vk.VK_SUCCESS
+}
+
+extern fn idle(device: vk.VkDevice) -> i32 {
+    if device == null { return -1 }
+    return 42
+}
+
+extern fn begin(cmd: vk.VkCommandBuffer, info: ?*vk.VkRenderingInfo) {}
+
+extern fn device_proc(device: vk.VkDevice, symbol: ?^u8) -> vk.PFN_vkVoidFunction {
+    if device == null || symbol == null { return null }
+    if exact(symbol, "vkDeviceWaitIdle") { return idle as extern fn() }
+    if exact(symbol, "vkCmdBeginRenderingKHR") { return begin as extern fn() }
+    return null
+}
+
+extern fn instance_proc(instance: vk.VkInstance, symbol: ?^u8) -> vk.PFN_vkVoidFunction {
+    if symbol == null { return null }
+    if instance == null && exact(symbol, "vkEnumerateInstanceVersion") { return report as extern fn() }
+    if instance != null && exact(symbol, "vkGetDeviceProcAddr") { return device_proc as extern fn() }
+    return null
+}
+
+test "typed lookup uses the correct scope and never substitutes a promoted spelling" {
+    var entry = loader.Entry {
+        library: dynlib.DynLib { handle: null, owned: false }, get: instance_proc,
+    }
+    let query = load.vkEnumerateInstanceVersion(&entry)
+    if query == null { panic("missing global query") }
+    var version: u32 = 0
+    assert(query(&version) == vk.VK_SUCCESS && version == vk.VK_API_VERSION_1_3)
+    var fake: u8 = 0
+    var instance = entry.instance(&fake)
+    assert(load.vkCreateWin32SurfaceKHR(&instance) == null)
+    var device = try instance.device(&fake)
+    let wait = load.vkDeviceWaitIdle(&device)
+    if wait == null { panic("missing wait") }
+    assert(wait(device.handle) == 42)
+    assert(load.vkCmdBeginRendering(&device) == null)
+    assert(load.vkCmdBeginRenderingKHR(&device) != null)
+}

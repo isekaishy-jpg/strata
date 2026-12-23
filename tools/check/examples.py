@@ -19,18 +19,18 @@ def run_examples(strata, save, timeout=60):
     names = sorted(f[:-4] for f in os.listdir(os.path.join(REPO, 'examples')) if f.endswith('.str') and f[:-4] not in SKIP)
     for name in names:
         exe = os.path.join(save, name + '.exe')
-        b = subprocess.run([strata, 'build', os.path.join('examples', name + '.str'), '-o', exe], capture_output=True, text=True, cwd=REPO)
-        with open(os.path.join(save, name + '.build'), 'w') as f:
+        b = subprocess.run([strata, 'build', os.path.join('examples', name + '.str'), '-o', exe], capture_output=True, encoding='utf-8', errors='replace', cwd=REPO)
+        with open(os.path.join(save, name + '.build'), 'w', encoding='utf-8') as f:
             f.write(b.stdout + b.stderr)
         if b.returncode != 0:
             text = 'BUILD-FAIL\n'
         else:
             try:
-                r = subprocess.run([exe], capture_output=True, text=True, timeout=timeout, cwd=save, stdin=subprocess.DEVNULL)
+                r = subprocess.run([exe], capture_output=True, encoding='utf-8', errors='replace', timeout=timeout, cwd=save, stdin=subprocess.DEVNULL)
                 text = r.stdout.replace('\r\n', '\n') + r.stderr.replace('\r\n', '\n') + f'exit={r.returncode}\n'
             except subprocess.TimeoutExpired:
                 text = f'TIMEOUT after {timeout} s\n'
-        with open(os.path.join(save, name + '.run'), 'w', newline='\n') as f:
+        with open(os.path.join(save, name + '.run'), 'w', newline='\n', encoding='utf-8') as f:
             f.write(text)
     return names
 
@@ -47,11 +47,11 @@ def compare(save, against):
             continue
         name = f[:-4]
         old_path = os.path.join(against, f)
-        now = open(os.path.join(save, f)).read()
+        now = open(os.path.join(save, f), encoding='utf-8', errors='replace').read()
         if not os.path.exists(old_path):
             new.append(name)
             continue
-        old = open(old_path).read()
+        old = open(old_path, encoding='utf-8', errors='replace').read()
         if now == old:
             same.append(name)
         elif numbers_out(now) == numbers_out(old):

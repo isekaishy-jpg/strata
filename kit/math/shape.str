@@ -1,0 +1,452 @@
+//! The plain shapes, of any number type and in any number of directions: `Box[i32, 2]` for pixels, `Box[f64,
+//! 3]` for a world. Places are arrays. What is nearest is in `kit.math.shape.nearest`, what a ray meets in
+//! `kit.math.shape.cast`, and so on; this module is what they all share.
+//!
+//! **A box has its start and not its end**: `lo <= p < hi`, so that boxes side by side share no point, as
+//! pixels do not. For shapes in space, where touching counts, there is `touches`.
+
+use std.math
+use std.reflect
+use kit.math.axes
+use kit.math.quat
+use kit.math.trs
+
+/// From one corner to the other, along the axes.
+up type Box[T, N: i64] = { lo: [N]T, hi: [N]T }
+up type Ball[T, N: i64] = { middle: [N]T, radius: T }
+up type Line[T, N: i64] = { from: [N]T, to: [N]T }
+/// `along` need not be one long: how far something is on a ray is counted in it.
+up type Ray[T, N: i64] = { from: [N]T, along: [N]T }
+/// The places `p` where `dot(normal, p) == offset`. In front of it is where `normal` points, and `normal` is
+/// one long.
+up type Plane[T] = { normal: [3]T, offset: T }
+/// All within `radius` of a line.
+up type Capsule[T, N: i64] = { from: [N]T, to: [N]T, radius: T }
+/// Seen from in front, `a`, `b`, `c` go round to the left.
+up type Triangle[T, N: i64] = { a: [N]T, b: [N]T, c: [N]T }
+/// A box that is turned: `half` its size along its own axes.
+up type Turned[T] = { middle: [3]T, half: [3]T, turn: quat.Quat[T] }
+/// A round rod with flat ends.
+up type Cylinder[T] = { from: [3]T, to: [3]T, radius: T }
+/// From its tip `along` its middle line, one long, for `long`, where it is `radius` wide.
+up type Cone[T] = { tip: [3]T, along: [3]T, long: T, radius: T }
+
+/// The way `v` points, one long, however long or short `v` is: `math.normalize` loses what is so long or short that its square does not fit. Null where there is no way: all 0, or not finite.
+up fn direction[T, N: i64](v: [N]T) -> ?[N]T {
+    let square = math.dot(v, v)
+    let (least, greatest) = if sizeof(T) == 4 { (1e-30 as T, 1e37 as T) } else { (1e-290 as T, 1e290 as T) }
+    if square > least && square < greatest { return v / math.sqrt(square) }
+    let most = math.max_element(math.abs(v))
+    if !(most > 0.0) || !math.is_finite(most) { return null }
+    return math.normalize(v / most)
+}
+
+// ---------------------------------------------------------------------------
+// Boxes
+// ---------------------------------------------------------------------------
+
+fn ends[T]() -> (T, T) {
+    if type_info(T).kind == reflect.Kind.Float { return (-math.INF as T, math.INF as T) }
+    return (math.min_of[T](), math.max_of[T]())
+}
+
+/// Nothing at all. Joined to anything it gives the other, and it has, meets and touches nothing. A box
+/// without size is not nothing: it is somewhere.
+up fn Box.none[T, N: i64]() -> Box[T, N] {
+    let (least, most) = ends[T]()
+    return Box[T, N] { lo: [most; N], hi: [least; N] }
+}
+
+/// From a corner and its size.
+up fn Box.sized[T, N: i64](lo: [N]T, size: [N]T) -> Box[T, N] {
+    return Box[T, N] { lo, hi: lo + size }
+}
+
+/// Whether there is no point in it: it is nothing, or without size in some direction, or has a NaN.
+up fn Box.is_empty[T, N: i64](b: Box[T, N]) -> bool {
+    return !math.all(math.lt(b.lo, b.hi))
+}
+
+/// The least that reaches both.
+up fn Box.join[T, N: i64](a: Box[T, N], b: Box[T, N]) -> Box[T, N] {
+    return Box[T, N] { lo: math.min(a.lo, b.lo), hi: math.max(a.hi, b.hi) }
+}
+
+/// The least that reaches `b` and the place `p`.
+up fn Box.reach[T, N: i64](b: Box[T, N], p: [N]T) -> Box[T, N] {
+    return Box[T, N] { lo: math.min(b.lo, p), hi: math.max(b.hi, p) }
+}
+
+/// The least that reaches all of them. The furthest lie on its far sides, and so touch it but are not in
+/// it; for whole numbers that are to be in it, `reach(p + 1)` as well.
+up fn Box.around[T, N: i64](points: [][N]T) -> Box[T, N] {
+    var b = Box.none[T, N]()
+    loop p in points { b = b.reach(p) }
+    return b
+}
+
+/// What both have, or null where that is empty.
+up fn Box.common[T, N: i64](a: Box[T, N], b: Box[T, N]) -> ?Box[T, N] {
+    let c = Box[T, N] { lo: math.max(a.lo, b.lo), hi: math.min(a.hi, b.hi) }
+    return if c.is_empty() { null } else { c }
+}
+
+/// Whether `p` is in it: from `lo` on, and before `hi`.
+up fn Box.has[T, N: i64](b: Box[T, N], p: [N]T) -> bool {
+    return math.all(math.le(b.lo, p)) && math.all(math.lt(p, b.hi))
+}
+
+/// Whether all of `b`, which must not be empty, is in `a`.
+up fn Box.holds[T, N: i64](a: Box[T, N], b: Box[T, N]) -> bool {
+    return math.all(math.le(a.lo, b.lo)) && math.all(math.le(b.hi, a.hi))
+}
+
+/// Whether they have a point in common. Those that only touch have none.
+up fn Box.meets[T, N: i64](a: Box[T, N], b: Box[T, N]) -> bool {
+    return a.common(b) != null
+}
+
+/// Whether they meet or touch, their far sides being theirs too: flat ones as well, and single points.
+up fn Box.touches[T, N: i64](a: Box[T, N], b: Box[T, N]) -> bool {
+    return math.all(math.le(a.lo, b.hi)) && math.all(math.le(b.lo, a.hi))
+}
+
+/// Each side further out by `by`, or in where it is below 0. What is left with nothing is empty.
+up fn Box.grow[T, N: i64](b: Box[T, N], by: T) -> Box[T, N] {
+    return Box[T, N] { lo: b.lo - by, hi: b.hi + by }
+}
+
+up fn Box.move[T, N: i64](b: Box[T, N], by: [N]T) -> Box[T, N] {
+    return Box[T, N] { lo: b.lo + by, hi: b.hi + by }
+}
+
+/// How long each side is; 0 where there is nothing.
+up fn Box.size[T, N: i64](b: Box[T, N]) -> [N]T {
+    loop i in 0..N { if b.lo[i] > b.hi[i] { return [0; N] as [N]T } }
+    return b.hi - b.lo
+}
+
+/// Its area or volume.
+up fn Box.volume[T, N: i64](b: Box[T, N]) -> T {
+    let s = b.size()
+    var v = s[0]
+    loop i in 1..N { v = v * s[i] }
+    return v
+}
+
+/// Whole numbers go toward 0.
+up fn Box.middle[T, N: i64](b: Box[T, N]) -> [N]T {
+    return b.lo + (b.hi - b.lo) / (2 as T)
+}
+
+/// The least box round this one moved by a matrix, one column more than it has directions: a place, turn
+/// and scale. Its last row is not looked at. Nothing stays nothing.
+up fn Box.moved[T, N: i64, M: i64](b: Box[T, N], m: [M][M]T) -> Box[T, N] {
+    assert(M == N + 1)
+    if !math.all(math.le(b.lo, b.hi)) { return Box.none[T, N]() }
+    var out = b
+    loop r in 0..N {
+        var (lo, hi) = (m[N][r], m[N][r])
+        loop c in 0..N {
+            // A 0 times an endless side is no reach at all.
+            if m[c][r] == 0.0 { continue }
+            let (x, y) = (m[c][r] * b.lo[c], m[c][r] * b.hi[c])
+            lo += math.min(x, y)
+            hi += math.max(x, y)
+        }
+        out.lo[r] = lo
+        out.hi[r] = hi
+    }
+    return out
+}
+
+/// The same box in another convention.
+up fn Box.into[T](b: Box[T, 3], c: axes.Change) -> Box[T, 3] {
+    if !math.all(math.le(b.lo, b.hi)) { return Box.none[T, 3]() }
+    let (x, y) = (c.place(b.lo), c.place(b.hi))
+    return Box[T, 3] { lo: math.min(x, y), hi: math.max(x, y) }
+}
+
+// ---------------------------------------------------------------------------
+// The others. `box` is the least along the axes, and `furthest` the place that reaches furthest in a
+// direction, of any length, which `kit.math.shape.convex` works by.
+// ---------------------------------------------------------------------------
+
+up fn Box.box[T, N: i64](b: Box[T, N]) -> Box[T, N] { return b }
+up fn Box.furthest[T, N: i64](b: Box[T, N], way: [N]T) -> [N]T {
+    return math.select(math.lt(way, 0.0), b.lo, b.hi)
+}
+
+/// Its rim is its own.
+up fn Ball.has[T, N: i64](b: Ball[T, N], p: [N]T) -> bool {
+    return math.dot(p - b.middle, p - b.middle) <= b.radius * b.radius
+}
+up fn Ball.meets[T, N: i64](a: Ball[T, N], b: Ball[T, N]) -> bool {
+    let (d, r) = (b.middle - a.middle, a.radius + b.radius)
+    return math.dot(d, d) <= r * r
+}
+up fn Ball.box[T, N: i64](b: Ball[T, N]) -> Box[T, N] {
+    return Box[T, N] { lo: b.middle - b.radius, hi: b.middle + b.radius }
+}
+up fn Ball.furthest[T, N: i64](b: Ball[T, N], way: [N]T) -> [N]T {
+    let long = math.norm(way)
+    return if long > 0.0 { b.middle + way * (b.radius / long) } else { b.middle }
+}
+
+/// The place `t` of the way along it.
+up fn Line.at[T, N: i64](l: Line[T, N], t: T) -> [N]T { return l.from * (1.0 - t) + l.to * t }
+up fn Line.length[T, N: i64](l: Line[T, N]) -> T { return math.distance(l.from, l.to) }
+up fn Line.box[T, N: i64](l: Line[T, N]) -> Box[T, N] {
+    return Box[T, N] { lo: math.min(l.from, l.to), hi: math.max(l.from, l.to) }
+}
+up fn Line.furthest[T, N: i64](l: Line[T, N], way: [N]T) -> [N]T {
+    return if math.dot(l.to - l.from, way) > 0.0 { l.to } else { l.from }
+}
+
+/// The place `t` times `along` from its start.
+up fn Ray.at[T, N: i64](r: Ray[T, N], t: T) -> [N]T { return r.from + r.along * t }
+
+/// The one through `p`. `normal` need not be one long.
+up fn Plane.through[T](p: [3]T, normal: [3]T) -> Plane[T] {
+    let n = math.normalize(normal)
+    return Plane[T] { normal: n, offset: math.dot(n, p) }
+}
+/// How far `p` is in front of it, and below 0 behind.
+up fn Plane.distance[T](a: Plane[T], p: [3]T) -> T { return math.dot(a.normal, p) - a.offset }
+/// The same seen from behind.
+up fn Plane.flip[T](a: Plane[T]) -> Plane[T] { return Plane[T] { normal: -a.normal, offset: -a.offset } }
+/// Moved as a thing is that stands at `by`, whose scale must have no 0.
+up fn Plane.moved[T](a: Plane[T], by: trs.Trs[T]) -> Plane[T] {
+    return Plane.through(by.apply(a.normal * a.offset), by.normal(a.normal))
+}
+/// The same plane in another convention.
+up fn Plane.into[T](a: Plane[T], c: axes.Change) -> Plane[T] {
+    return Plane[T] { normal: c.direction(a.normal), offset: a.offset * c.scale as T }
+}
+
+up fn Capsule.box[T, N: i64](c: Capsule[T, N]) -> Box[T, N] {
+    return Box[T, N] { lo: math.min(c.from, c.to) - c.radius, hi: math.max(c.from, c.to) + c.radius }
+}
+up fn Capsule.furthest[T, N: i64](c: Capsule[T, N], way: [N]T) -> [N]T {
+    let end = if math.dot(c.to - c.from, way) > 0.0 { c.to } else { c.from }
+    return Ball[T, N] { middle: end, radius: c.radius }.furthest(way)
+}
+
+/// Square to it, on the side from which its corners go round to the left, and twice as long as its area.
+up fn Triangle.across[T](t: Triangle[T, 3]) -> [3]T { return math.cross(t.b - t.a, t.c - t.a) }
+/// The same, one long. NaNs for one without area.
+up fn Triangle.normal[T](t: Triangle[T, 3]) -> [3]T { return math.normalize(t.across()) }
+up fn Triangle.area[T, N: i64](t: Triangle[T, N]) -> T {
+    let (u, v) = (t.b - t.a, t.c - t.a)
+    // The part of `v` that is square to `u`, times `u`, over 2.
+    let long = math.norm(u)
+    if !(long > 0.0) { return long }
+    let w = u / long
+    return math.norm(v - w * math.dot(v, w)) * long * 0.5
+}
+up fn Triangle.middle[T, N: i64](t: Triangle[T, N]) -> [N]T { return (t.a + t.b + t.c) / 3.0 }
+/// The place that has so much of each corner, three numbers that add up to 1.
+up fn Triangle.at[T, N: i64](t: Triangle[T, N], parts: [3]T) -> [N]T {
+    return t.a * parts[0] + t.b * parts[1] + t.c * parts[2]
+}
+/// How much of each corner `p` has, or in space the place of its plane that is under `p`. All three from 0 to
+/// 1 inside. NaNs for one without area.
+up fn Triangle.parts[T, N: i64](t: Triangle[T, N], p: [N]T) -> [3]T {
+    let (u, v, w) = (t.b - t.a, t.c - t.a, p - t.a)
+    let (uu, uv, vv) = (math.dot(u, u), math.dot(u, v), math.dot(v, v))
+    let (wu, wv) = (math.dot(w, u), math.dot(w, v))
+    let k = 1.0 / (uu * vv - uv * uv)
+    let (b, c) = ((vv * wu - uv * wv) * k, (uu * wv - uv * wu) * k)
+    return [1.0 - b - c, b, c]
+}
+up fn Triangle.box[T, N: i64](t: Triangle[T, N]) -> Box[T, N] {
+    return Box[T, N] { lo: math.min(math.min(t.a, t.b), t.c), hi: math.max(math.max(t.a, t.b), t.c) }
+}
+up fn Triangle.furthest[T, N: i64](t: Triangle[T, N], way: [N]T) -> [N]T {
+    let far: [3]T = [math.dot(t.a, way), math.dot(t.b, way), math.dot(t.c, way)]
+    return if far[0] >= far[1] && far[0] >= far[2] { t.a } else if far[1] >= far[2] { t.b } else { t.c }
+}
+
+/// A box as one that is turned, though not at all yet.
+up fn Turned.of[T](b: Box[T, 3]) -> Turned[T] {
+    return Turned[T] { middle: b.middle(), half: b.size() * 0.5, turn: quat.Quat.still[T]() }
+}
+/// A box standing somewhere, as a thing with a box of its own is.
+up fn Turned.standing[T](b: Box[T, 3], at: trs.Trs[T]) -> Turned[T] {
+    return Turned[T] { middle: at.apply(b.middle()), half: b.size() * 0.5 * math.abs(at.size), turn: at.turn }
+}
+/// `p` as the box sees it, from its middle and along its own axes.
+up fn Turned.within[T](b: Turned[T], p: [3]T) -> [3]T { return b.turn.conj().rotate(p - b.middle) }
+/// Its sides are its own.
+up fn Turned.has[T](b: Turned[T], p: [3]T) -> bool {
+    return math.all(math.le(math.abs(b.within(p)), b.half))
+}
+up fn Turned.box[T](b: Turned[T]) -> Box[T, 3] {
+    let m = b.turn.to_matrix()
+    let reach = math.abs(m[0]) * b.half.x + math.abs(m[1]) * b.half.y + math.abs(m[2]) * b.half.z
+    return Box[T, 3] { lo: b.middle - reach, hi: b.middle + reach }
+}
+up fn Turned.furthest[T](b: Turned[T], way: [3]T) -> [3]T {
+    return b.middle + b.turn.rotate(math.copysign(b.half, b.turn.conj().rotate(way)))
+}
+
+// The furthest place of a flat round of this radius, square to `axis`, which is one long.
+fn rim[T](middle: [3]T, axis: [3]T, radius: T, way: [3]T) -> [3]T {
+    var across = way - axis * math.dot(axis, way)
+    if !(math.norm(across) > math.norm(way) * math.epsilon[T]() * 4.0) { return middle }
+    // Once more: of a direction nearly along the axis, little but rounding was left.
+    across = across - axis * math.dot(axis, across)
+    return middle + across * (radius / math.norm(across))
+}
+// How far such a round reaches along each axis.
+fn rim_reach[T](axis: [3]T, radius: T) -> [3]T {
+    return math.sqrt(math.max(1.0 - axis * axis, 0.0)) * radius
+}
+
+/// The direction of its middle line, one long; +z for one without length, which is a flat round then.
+up fn Cylinder.axis[T](c: Cylinder[T]) -> [3]T {
+    let d = c.to - c.from
+    let long = math.norm(d)
+    return if long > 0.0 { d / long } else { [0.0, 0.0, 1.0] }
+}
+up fn Cylinder.box[T](c: Cylinder[T]) -> Box[T, 3] {
+    let reach = rim_reach(c.axis(), c.radius)
+    return Box[T, 3] { lo: math.min(c.from, c.to) - reach, hi: math.max(c.from, c.to) + reach }
+}
+up fn Cylinder.furthest[T](c: Cylinder[T], way: [3]T) -> [3]T {
+    return rim(if math.dot(c.to - c.from, way) > 0.0 { c.to } else { c.from }, c.axis(), c.radius, way)
+}
+
+up fn Cone.box[T](c: Cone[T]) -> Box[T, 3] {
+    let (end, reach) = (c.tip + c.along * c.long, rim_reach(c.along, c.radius))
+    return Box[T, 3] { lo: math.min(c.tip, end - reach), hi: math.max(c.tip, end + reach) }
+}
+up fn Cone.furthest[T](c: Cone[T], way: [3]T) -> [3]T {
+    let round = rim(c.tip + c.along * c.long, c.along, c.radius, way)
+    return if math.dot(round - c.tip, way) > 0.0 { round } else { c.tip }
+}
+/// Whether `p` is in it, its skin being its own.
+up fn Cone.has[T](c: Cone[T], p: [3]T) -> bool {
+    let d = p - c.tip
+    let far = math.dot(d, c.along)
+    return far >= 0.0 && far <= c.long && math.norm(d - c.along * far) * c.long <= c.radius * far
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+
+test fn any(r: *rand.Rng) -> [3]f64 {
+    return [r.next_f64() * 2.0 - 1.0, r.next_f64() * 2.0 - 1.0, r.next_f64() * 2.0 - 1.0]
+}
+
+test "boxes of pixels" {
+    let a = Box[i32, 2] { lo: [0, 0], hi: [10, 5] }
+    let b = Box.sized[i32, 2]([10, 0], [4, 5])
+    // Side by side they share nothing, and a point is in one of them.
+    assert(!a.meets(b) && a.touches(b) && a.common(b) == null)
+    assert(!a.has([10, 2]) && b.has([10, 2]) && a.has([0, 0]) && !a.has([3, 5]))
+    assert(a.join(b) == Box[i32, 2] { lo: [0, 0], hi: [14, 5] } && a.join(b).holds(b) && a.volume() == 50)
+    let none = Box.none[i32, 2]()
+    assert(none.join(a) == a && a.join(none) == a && none.is_empty() && none.size() == [0, 0] && none.volume() == 0)
+    assert(!none.has([0, 0]) && !none.meets(a) && !none.touches(a))
+    let c = a.common(Box[i32, 2] { lo: [8, 3], hi: [20, 20] })
+    assert(c != null && c == Box[i32, 2] { lo: [8, 3], hi: [10, 5] })
+    assert(a.grow(-3).is_empty() && a.grow(1).size() == [12, 7] && a.middle() == [5, 2] && a.move([1, -1]).lo == [1, -1])
+    assert(Box.around([[3 as u8, 9], [4, 2]][..]) == Box[u8, 2] { lo: [3, 2], hi: [4, 9] })
+}
+
+test "boxes in space" {
+    var r = rand.Rng.new(41)
+    let none = Box.none[f64, 3]()
+    let spot = none.reach([1.0, 2.0, 3.0])
+    // One place is somewhere, though nothing is in it.
+    assert(spot.is_empty() && spot.touches(spot) && spot.join(Box[f64, 3] { lo: [0.0; 3], hi: [1.0; 3] }).hi == [1.0, 2.0, 3.0])
+    assert(Box[f64, 3] { lo: [math.NAN, 0.0, 0.0], hi: [1.0; 3] }.is_empty())
+    let turn = axes.change(axes.GLTF, axes.UNREAL)
+    loop i in 0..500 {
+        let b = Box.around([any(&r), any(&r), any(&r)][..])
+        let at = trs.Trs[f64] { at: any(&r), turn: quat.Quat.exp(any(&r)), size: any(&r) }
+        let out = b.moved(at.to_matrix())
+        let turned = Turned.standing(b, at)
+        var tight = none
+        loop k in 0..8 {
+            let corner = [if (k & 1) > 0 { b.lo.x } else { b.hi.x }, if (k & 2) > 0 { b.lo.y } else { b.hi.y }, if (k & 4) > 0 { b.lo.z } else { b.hi.z }]
+            tight = tight.reach(at.apply(corner))
+        }
+        assert(math.distance(tight.lo, out.lo) < 2e-15 && math.distance(tight.hi, out.hi) < 2e-15)
+        assert(math.distance(turned.box().lo, out.lo) < 2e-15 && math.distance(turned.box().hi, out.hi) < 2e-15)
+        assert(turned.has(at.apply(b.middle())) && !turned.has(at.at + 9.0))
+        let across = b.into(turn)
+        assert(!across.is_empty() && math.abs(across.volume() - b.volume() * 1e6) < 1e-8)
+    }
+    assert(none.moved(math.identity[f64, 4]()) == none && none.into(turn) == none)
+}
+
+test fn holds[S](s: S, r: *rand.Rng) {
+    // Nothing reaches further than `furthest`, which lies on the box round it.
+    let b = s.box()
+    loop axis in 0..6 {
+        var way = [0.0; 3]
+        way[axis / 2] = if axis % 2 == 0 { 1.0 } else { -1.0 }
+        let p = s.furthest(way)
+        assert(math.abs((if axis % 2 == 0 { b.hi } else { b.lo })[axis / 2] - p[axis / 2]) < 1e-14)
+    }
+    loop _ in 0..20 {
+        let way = any(r)
+        let p = s.furthest(way)
+        loop _ in 0..20 { assert(math.dot(s.furthest(any(r)), way) <= math.dot(p, way) + 1e-14) }
+        assert(b.grow(1e-14).has(p))
+    }
+}
+
+test "each shape's box and its furthest places" {
+    var r = rand.Rng.new(42)
+    loop _ in 0..200 {
+        let (p, q, s) = (any(&r), any(&r), any(&r))
+        let k = r.next_f64()
+        holds(Box.around([p, q][..]), &r)
+        holds(Ball[f64, 3] { middle: p, radius: k }, &r)
+        holds(Line[f64, 3] { from: p, to: q }, &r)
+        holds(Capsule[f64, 3] { from: p, to: q, radius: k }, &r)
+        holds(Triangle[f64, 3] { a: p, b: q, c: s }, &r)
+        holds(Turned[f64] { middle: p, half: math.abs(q), turn: quat.Quat.exp(s) }, &r)
+        holds(Cylinder[f64] { from: p, to: q, radius: k }, &r)
+        holds(Cone[f64] { tip: p, along: math.normalize(q), long: k, radius: math.abs(s.x) }, &r)
+    }
+}
+
+test "planes, triangles, balls and cones" {
+    var r = rand.Rng.new(43)
+    loop _ in 0..500 {
+        let t = Triangle[f64, 3] { a: any(&r), b: any(&r), c: any(&r) }
+        let plane = Plane.through(t.a, t.across())
+        assert(math.abs(plane.distance(t.b)) < 1e-14 && math.abs(plane.distance(t.c)) < 1e-14)
+        assert(math.abs(plane.distance(t.a + plane.normal * 2.0) - 2.0) < 1e-14 && plane.flip().distance(t.a + plane.normal) < 0.0)
+        assert(math.abs(math.norm(t.across()) * 0.5 - t.area()) < 1e-14)
+        let parts = [0.2, 0.3, 0.5]
+        if t.area() > 0.01 { assert(math.distance(t.parts(t.at(parts) + plane.normal), parts) < 1e-11) }
+        let at = trs.Trs[f64] { at: any(&r), turn: quat.Quat.exp(any(&r)), size: [1.0, -2.0, 0.5] }
+        let moved = plane.moved(at)
+        assert(math.abs(moved.distance(at.apply(t.b))) < 1e-14 && moved.distance(at.apply(t.b + plane.normal)) > 0.0)
+        let turn = axes.change(axes.GLTF, axes.UNITY)
+        assert(math.abs(plane.into(turn).distance(turn.place(t.c + plane.normal)) - 1.0) < 1e-14)
+    }
+    assert(Triangle[f64, 2] { a: [0.0, 0.0], b: [2.0, 0.0], c: [0.0, 3.0] }.area() == 3.0)
+    assert(Triangle[f64, 2] { a: [1.0, 0.0], b: [1.0, 0.0], c: [0.0, 3.0] }.area() == 0.0)
+    let ball = Ball[f64, 2] { middle: [1.0, 1.0], radius: 1.0 }
+    assert(ball.has([2.0, 1.0]) && !ball.has([2.0, 1.1]) && ball.meets(Ball[f64, 2] { middle: [4.0, 1.0], radius: 2.0 }))
+    let cone = Cone[f64] { tip: [0.0; 3], along: [0.0, 0.0, 1.0], long: 2.0, radius: 1.0 }
+    assert(cone.has([0.0, 0.0, 0.0]) && cone.has([0.5, 0.0, 1.0]) && !cone.has([0.51, 0.0, 1.0]) && !cone.has([0.0, 0.0, 2.1]))
+}
+test "directions of any length" {
+    loop by in [5e-324, 1e-300, 1.0, 1e300][..] {
+        let d = direction([3.0 * by, 0.0, -4.0 * by])
+        assert(d != null && math.distance(d, [0.6, 0.0, -0.8]) < 1e-15)
+    }
+    let small = direction([0.0 as f32, 1e-30, 0.0])
+    assert(small != null && small.y == 1.0)
+    assert(direction([0.0, -0.0]) == null && direction([1.0, math.NAN]) == null && direction([math.INF, 1.0]) == null)
+}

@@ -8,9 +8,10 @@ use std::path::{Path, PathBuf};
 
 use crate::ast::ItemKind;
 use crate::codegen::{CompiledObject, codegen_dll, codegen_program};
-use crate::diag::{Diagnostic, Span};
+use crate::diag::{Diagnostic, Errors, Span};
 use crate::ir::{IrLowerer, IrProgram};
-use crate::linker::{LinkOptions, LinkReport, Subsystem, emit_coff_obj, link_pe64_with_options};
+use crate::linker::shown::Shown;
+use crate::linker::{LinkOptions, LinkReport, NamedDll, OwnCalls, Pool, Pulled, Subsystem, emit_coff_obj, link_pe64_with_options};
 use crate::locate::Libraries;
 use crate::module::{Inputs, ModuleLoader, ProgramModules, content_hash};
 use crate::opt;
@@ -31,8 +32,9 @@ pub enum Product {
     /// A console program that runs the entry file's tests.
     Tests,
     /// Nothing: the program is only checked. With `needs_main` false the entry may be a kit
-    /// module, which has no `main`.
-    Check { needs_main: bool },
+    /// module, which has no `main`. With `tests` the tests of the entry file, and of the files
+    /// checked with it (`BuildRequest::also`), are checked too.
+    Check { needs_main: bool, tests: bool },
 }
 
 /// A pass over a program's IR that a tool built on the compiler gives a build: it runs once the
@@ -72,8 +74,8 @@ pub struct BuildRequest {
     pub product: Product,
     /// Run-time checks: a null pointer, an index out of bounds, an integer overflow.
     pub checks: bool,
-    /// Keep which source line each piece of code came from without the checks, to show beside an
-    /// optimized build's code. The code is the same either way; `checks` keeps them too.
+    /// Keep which source line each piece of code came from without the checks, for the `.pdb` and to
+    /// show beside an optimized build's code. The code is the same either way; `checks` keeps them too.
     pub lines: bool,
     /// The name of the debug information file to record in the output, if any is wanted.
     pub debug_info: Option<String>,
@@ -93,6 +95,8 @@ pub struct BuildRequest {
     /// More source files to load and check with the entry file, each read once whatever
     /// imports it: a kit's modules, which have no one file they all start from.
     pub also: Vec<PathBuf>,
+    /// What Windows shows of the program, by its project's manifest; one file built alone has none.
+    pub shown: Option<Shown>,
 }
 
 impl BuildRequest {
@@ -110,6 +114,7 @@ impl BuildRequest {
             stack: None,
             extra_pass: None,
             also: Vec::new(),
+            shown: None,
         }
     }
 
@@ -140,7 +145,7 @@ impl BuildRequest {
         };
         let also: Vec<String> = self.also.iter().map(|path| identity(path)).collect();
         let text = format!(
-            "{}\n{}\n{:?}\n{} {}\n{:?}\n{std_dir}\n{kit_dir}\n{kits}\n{}\n{:?}\n{:?}\n{}",
+            "{}\n{}\n{:?}\n{} {}\n{:?}\n{std_dir}\n{kit_dir}\n{kits}\n{}\n{:?}\n{:?}\n{}\n{:?}",
             compiler_identity(),
             identity(&self.entry),
             self.product,
@@ -150,7 +155,8 @@ impl BuildRequest {
             identity(&self.import_root()),
             self.stack,
             self.extra_pass.as_ref().map(|p| &p.name),
-            also.join(";")
+            also.join(";"),
+            self.shown
         );
         content_hash(text.as_bytes())
     }
@@ -205,6 +211,8 @@ pub struct TestInfo {
     pub isolated: bool,
     /// The text it expects the program to stop with (`expects panic("text")`).
     pub expects: Option<String>,
+    /// A `bench`: worked once with the tests, and timed by `strata bench`.
+    pub bench: bool,
 }
 
 /// Which of a test program's tests must run alone: those that reach, through any chain of direct
@@ -236,7 +244,9 @@ fn test_list(ir: &IrProgram, typed: &TypedProgram, std_dir: Option<&Path>, teste
     // failed assert explaining itself), cannot leave anything behind for the next test, so it is
     // not counted.
     let exit_process: crate::quick::HashSet<usize> = ir.externs.iter().filter(|e| e.name == "ExitProcess").map(|e| e.id).collect();
-    let stops = Stops { externs: exit_process, functions: ir.trace_stop.iter().chain(&ir.stops).copied().collect() };
+    // An error that reached the test is on that way too: the program ends once the test returns.
+    let error = typed.test_error.map(|(error, _)| error);
+    let stops = Stops { externs: exit_process, functions: ir.trace_stop.iter().chain(&ir.stops).copied().chain(error).collect() };
     let count = ir.functions.len();
     let indirect = count;
     let mut callers: Vec<Vec<usize>> = vec![Vec::new(); count + 1];
@@ -291,6 +301,7 @@ fn test_list(ir: &IrProgram, typed: &TypedProgram, std_dir: Option<&Path>, teste
             name: source_text(&t.name),
             isolated: t.expects.is_some() || reaches.get(t.fn_id).copied().unwrap_or(false),
             expects: t.expects.as_deref().map(source_text),
+            bench: t.bench,
         })
         .collect()
 }
@@ -352,24 +363,109 @@ fn ends_the_program(f: &crate::ir::IrFn, stops: &Stops) -> Vec<bool> {
     }
 }
 
-/// Fill `std.trace`'s table of lines, in a `--debug` program, from where each statement's code
-/// starts: its header is `stop`'s address (filled in when linking) and its place in the code,
-/// the number of entries and of files; then each entry, a place in the code, the file and line
-/// from there on (line 0 where a function's code ends) and, for inlined code, the file and line
-/// of the call it was inlined at (else 0); then each file's name, as where it is in the table
-/// and its length, and the names' bytes. All words are 8 bytes; a file and line is one word,
-/// the file above the line.
-fn fill_line_table(obj: &mut CompiledObject, ir: &IrProgram) {
-    let Some(stop) = ir.trace_stop else { return };
-    // Functions no call reaches are gone by now, so the list is searched by number.
-    let Some(stop_fn) = ir.functions.iter().find(|f| f.id == stop) else { return };
-    let Some(stop_sym) = obj.fn_symbols.iter().find(|s| s.name == stop_fn.name) else { return };
-    let stop_offset = stop_sym.offset;
+/// Fill `std.trace`'s table (see that module), which begins with the address of `show`, filled in
+/// when linking, where the program has it.
+fn fill_table(obj: &mut CompiledObject, ir: &IrProgram, typed: &TypedProgram, joined: Option<&Pulled>) {
+    let Some(crashed) = ir.crashed else { return };
     let Some(table) = ir.globals.iter().find(|g| g.name.ends_with("_strata_line_table")) else { return };
+    let (id, name_of) = (table.id, |f: usize| &ir.functions[f].name);
+    let offset_of = |obj: &CompiledObject, f: usize| obj.fn_symbols.iter().find(|s| s.name == *name_of(f)).map(|s| s.offset);
+    // The module's own functions are what says it, and no part of what it says.
+    let own = module_of(name_of(crashed));
+    let mut bytes = if ir.trace_stop.is_some() || typed.debug_build {
+        let at = offset_of(obj, crashed).expect("a program has what reports its crash");
+        obj.fn_words.push((id, 8, at));
+        line_table(obj, at, own)
+    } else {
+        name_table(obj, typed, own)
+    };
+    // Then the functions of the object files the program is joined with.
+    for name in joined.map(Pulled::functions).unwrap_or_default() {
+        bytes.extend(name.bytes().chain([0]));
+    }
+    if let Some(show) = ir.show.and_then(|f| offset_of(obj, f)) {
+        obj.fn_words.push((id, 0, show));
+    }
+    bytes.resize(bytes.len().next_multiple_of(8), 0);
+    if let Some(g) = obj.globals.iter_mut().find(|g| g.id == id) {
+        g.size = bytes.len();
+        g.init_bytes = bytes;
+    }
+}
+
+/// Give each function the program calls in a DLL it brings its place in `std.dlls`' table of them, and
+/// fill in what that module loads; the same for `more`, which the object files it is joined with want.
+fn join_dlls(obj: &mut CompiledObject, ir: &IrProgram, more: &[(usize, String)]) -> OwnCalls {
+    if ir.load.is_none() {
+        return OwnCalls::default();
+    }
+    let global = |name: &str| ir.globals.iter().find(|g| g.name.ends_with(name)).expect("`std.dlls` is in the program").id;
+    let (table, calls) = (global("_strata_dll_table"), global("_strata_dll_calls"));
+    // Two modules may declare the same function.
+    let more_named = more.iter().map(|(dll, name)| (*dll, name.as_str()));
+    let used: std::collections::BTreeSet<(usize, &str)> = ir.externs.iter().filter_map(|e| Some((e.own?, e.name.as_str()))).chain(more_named).collect();
+    let used: Vec<(usize, String)> = used.into_iter().map(|(dll, name)| (dll, name.to_string())).collect();
+    let place = |id: usize| ir.externs.get(id).and_then(|e| used.binary_search(&(e.own?, e.name.clone())).ok());
+    for r in &obj.relocs {
+        if let crate::codegen::RelocKind::CallExtern(id) = r.kind
+            && let Some(place) = place(id)
+        {
+            let at = r.offset..r.offset + 4;
+            let held = i32::from_le_bytes(obj.text[at.clone()].try_into().expect("four bytes"));
+            obj.text[at].copy_from_slice(&(held + 8 * place as i32).to_le_bytes());
+            obj.own_calls.insert(id, calls);
+        }
+    }
+    for (id, bytes) in [(table, crate::project::dlls::table(&ir.dlls, &used)), (calls, vec![0; 8 * used.len()])] {
+        let g = obj.globals.iter_mut().find(|g| g.id == id).expect("a global keeps its number");
+        g.size = bytes.len();
+        g.init_bytes = bytes;
+    }
+    let at = |name: &(usize, String)| Some((name.1.clone(), 8 * used.binary_search(name).ok()? as u32));
+    OwnCalls { table: ir.globals[calls].name.clone(), places: more.iter().filter_map(at).collect() }
+}
+
+/// The number of the module a function's name begins with (`m3_deep`); the compiler's own have none.
+fn module_of(name: &str) -> Option<usize> {
+    name.strip_prefix('m')?.split_once('_')?.0.parse().ok()
+}
+
+/// The table of a release program: each function's name as `module.function`, ended by a 0, in the
+/// order the linker puts them in the table Windows finds them by. A function of the compiler's or of
+/// module `own` has no name in it.
+fn name_table(obj: &CompiledObject, typed: &TypedProgram, own: Option<usize>) -> Vec<u8> {
+    let tests: crate::quick::HashMap<&str, &str> = typed.tests.iter().map(|t| (typed.functions[t.fn_id].name.as_str(), t.name.as_str())).collect();
+    let mut symbols: Vec<_> = obj.fn_symbols.iter().filter(|s| s.size > 0).collect();
+    symbols.sort_by_key(|s| s.offset);
+    let mut bytes = vec![0; 8];
+    for s in symbols {
+        let name = match (module_of(&s.name), tests.get(s.name.as_str())) {
+            (_, Some(test)) => format!("test \"{test}\""),
+            // The one function of a program's that is named as it stands.
+            (None, _) if s.name == "main" => "main.main".to_string(),
+            (None, _) => String::new(),
+            (own_too, _) if own_too == own => String::new(),
+            (Some(m), _) => format!("{}.{}", typed.module_names[m], crate::comptime::interp::readable(&s.name)),
+        };
+        // A test's name may hold anything.
+        bytes.extend(name.bytes().filter(|&b| b != 0));
+        bytes.push(0);
+    }
+    bytes
+}
+
+/// The table of a `--debug` program: after the header, the address of `crashed` (filled in when
+/// linking) and its place in the code, `anchor`; the number of entries and of files; how many
+/// functions of the program's own Windows' table has, and where in this one the names of those after
+/// them begin; then each entry, a place in the code, the file and line from there on (line 0 where a
+/// function's code ends) and, for inlined code, the file and line of the call it was inlined at (else
+/// 0); then each file's name, as where it is in the table and its length, and the names' bytes. All
+/// words are 8 bytes; a file and line is one word, the file above the line. Module `own` is left out.
+fn line_table(obj: &CompiledObject, anchor: usize, own: Option<usize>) -> Vec<u8> {
     let place = |file: u32, line: u32| ((file as u64) << 32) | line as u64;
     let mut entries: Vec<(u64, u64, u64)> = Vec::new();
     for sym in &obj.fn_symbols {
-        if sym.lines.is_empty() {
+        if sym.lines.is_empty() || module_of(&sym.name) == own {
             continue;
         }
         for mark in &sym.lines {
@@ -383,7 +479,7 @@ fn fill_line_table(obj: &mut CompiledObject, ir: &IrProgram) {
     entries.sort_by_key(|e| (e.0, e.1 != 0));
     // A file is named as the program's messages name it: its last part.
     let names: Vec<&str> = obj.files.iter().map(|f| f.rsplit(['/', '\\']).next().unwrap_or("")).collect();
-    let mut words: Vec<u64> = vec![0, stop_offset as u64, entries.len() as u64, names.len() as u64];
+    let mut words: Vec<u64> = vec![0, 0, anchor as u64, entries.len() as u64, names.len() as u64, obj.fn_symbols.iter().filter(|s| s.size > 0).count() as u64, 0];
     for (at, here, called) in &entries {
         words.push(*at);
         words.push(*here);
@@ -400,17 +496,10 @@ fn fill_line_table(obj: &mut CompiledObject, ir: &IrProgram) {
         words.push(at);
         words.push(len);
     }
+    words[6] = (words.len() * 8 + text.len()) as u64;
     let mut bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     bytes.extend_from_slice(&text);
-    while !bytes.len().is_multiple_of(8) {
-        bytes.push(0);
-    }
-    let id = table.id;
-    if let Some(g) = obj.globals.iter_mut().find(|g| g.id == id) {
-        g.size = bytes.len();
-        g.init_bytes = bytes;
-    }
-    obj.fn_words.push((id, 0, stop_offset));
+    bytes
 }
 
 impl BuildResult {
@@ -425,7 +514,7 @@ impl BuildResult {
 }
 
 /// Carry out a build.
-pub fn build(request: &BuildRequest) -> Result<BuildResult, Diagnostic> {
+pub fn build(request: &BuildRequest) -> Result<BuildResult, Errors> {
     let _processor = crate::share::one_build();
     // Whoever calls, the compiler gets the stack its recursion needs (see `stack`).
     crate::stack::with_room(|| build_here(request))
@@ -434,33 +523,48 @@ pub fn build(request: &BuildRequest) -> Result<BuildResult, Diagnostic> {
 /// The program `request` describes as the type checker leaves it, before anything is lowered:
 /// for a tool built on the compiler that works from the checked program rather than from its IR.
 /// Loaded and checked exactly as [`build`] does it.
-pub fn check_program(request: &BuildRequest) -> Result<TypedProgram, Diagnostic> {
-    crate::stack::with_room(|| front(request, false).map(|f| f.typed))
+pub fn check_program(request: &BuildRequest) -> Result<TypedProgram, Errors> {
+    check_with_inputs(request).map(|(typed, _)| typed)
+}
+
+/// [`check_program`], and what the program was read from.
+pub fn check_with_inputs(request: &BuildRequest) -> Result<(TypedProgram, Inputs), Errors> {
+    crate::stack::with_room(|| front(request, false).map(|f| (f.typed, f.inputs)))
 }
 
 /// What [`build`] has once the program is loaded and checked.
 struct Front {
     typed: TypedProgram,
     inputs: Inputs,
+    /// The files embedded (`LoadedModule::embeds`).
+    embeds: Vec<std::sync::Arc<String>>,
     /// In a test build, the module of the rest of the tested file (REFERENCE.md §11).
     tested: Option<crate::module::ModuleId>,
     std_dir: Option<PathBuf>,
     object_externs: Vec<(String, String, Span, &'static str)>,
+    objects: Pool,
+    named_dlls: Vec<String>,
     groups: Vec<Vec<String>>,
 }
 
 /// `used_only` leaves the fixed values to be worked out as the program's code asks for them; a check
 /// and a test build have them all in any case.
-fn front(request: &BuildRequest, used_only: bool) -> Result<Front, Diagnostic> {
+fn front(request: &BuildRequest, used_only: bool) -> Result<Front, Errors> {
     let libraries = request.libraries.clone().or_else(Libraries::find);
     let std_dir = libraries.as_ref().and_then(|libs| crate::locate::identity(&libs.std).ok());
     let mut loader = ModuleLoader::with_libraries(&request.entry, libraries).with_root(request.import_root()).with_more(request.also.clone());
     if matches!(request.product, Product::Tests) {
         loader = loader.with_test_runner();
     }
-    // A `--debug` program stops through `std.trace`, which writes the stack.
-    if request.checks && matches!(request.product, Product::Program | Product::Windowed | Product::Tests) {
+    // A program says why it ended through `std.trace`.
+    if matches!(request.product, Product::Program | Product::Windowed | Product::Tests) {
         loader = loader.with_trace();
+    }
+    if request.product == Product::Object {
+        loader = loader.apart();
+    }
+    if matches!(request.product, Product::Check { tests: true, .. }) {
+        loader = loader.with_all_tests();
     }
     let mut modules = match &request.source {
         // The text stands in for the file: the loader takes a buffer for a path in place of
@@ -472,6 +576,7 @@ fn front(request: &BuildRequest, used_only: bool) -> Result<Front, Diagnostic> {
         None => loader.load_program(&request.entry)?,
     };
     let inputs = std::mem::take(&mut modules.inputs);
+    let embeds = modules.modules.iter().flat_map(|m| m.embeds.values().cloned()).collect();
     // In a test build, the module of the rest of the tested file (REFERENCE.md §11).
     let tested = modules.modules[modules.entry_id].tests_of;
     // Only a build that is linked here needs them; an object file leaves them to its linker.
@@ -480,6 +585,7 @@ fn front(request: &BuildRequest, used_only: bool) -> Result<Front, Diagnostic> {
         _ => object_externs(&modules),
     };
     let groups = snode_groups(&modules);
+    let (objects, named_dlls) = (std::mem::take(&mut modules.objects), std::mem::take(&mut modules.named_dlls));
 
     modules.debug_build = request.checks;
     modules.used_only = used_only && !matches!(request.product, Product::Tests | Product::Check { .. });
@@ -487,17 +593,22 @@ fn front(request: &BuildRequest, used_only: bool) -> Result<Front, Diagnostic> {
         Product::Tests => Sema::analyze_tests(modules)?,
         Product::Program | Product::Windowed => Sema::analyze_with_options(modules, true)?,
         Product::Library { .. } | Product::Object => Sema::analyze_with_options(modules, false)?,
-        Product::Check { needs_main } => Sema::analyze_with_options(modules, *needs_main)?,
+        Product::Check { needs_main, .. } => Sema::analyze_with_options(modules, *needs_main)?,
     };
-    Ok(Front { typed, inputs, tested, std_dir, object_externs, groups })
+    Ok(Front { typed, inputs, embeds, tested, std_dir, object_externs, objects, named_dlls, groups })
 }
 
-fn build_here(request: &BuildRequest) -> Result<BuildResult, Diagnostic> {
-    let Front { typed, inputs, tested, std_dir, object_externs, groups } = front(request, true)?;
+fn build_here(request: &BuildRequest) -> Result<BuildResult, Errors> {
+    let Front { typed, inputs, embeds, tested, std_dir, object_externs, objects, named_dlls, groups } = front(request, true)?;
     let mut warnings = typed.warnings.clone();
     let mut ir = IrLowerer::lower_with_positions(&typed, request.checks, request.checks || request.lines);
-    // Another linker decides what an object file's program reaches.
-    crate::comptime::fixed::work_out(&typed, &mut ir, matches!(request.product, Product::Object))?;
+    if request.product != Product::Windowed {
+        ir.show = None;
+    }
+    crate::comptime::fixed::work_out(&typed, &mut ir)?;
+    for text in embeds {
+        ir.embedded.extend(ir.strings.iter().position(|s| s.iter().copied().eq(text.chars().map(|c| c as u8))));
+    }
     // Before optimizing, while every test is still a function of its own reached by direct calls
     // (tail calls are formed only by the optimizer's last pass).
     let tests = if matches!(request.product, Product::Tests) { test_list(&ir, &typed, std_dir.as_deref(), tested) } else { Vec::new() };
@@ -512,14 +623,17 @@ fn build_here(request: &BuildRequest) -> Result<BuildResult, Diagnostic> {
             Span::default(),
             request.entry.display().to_string(),
             format!("a stack size is for programs: {what} runs on the threads of the program that uses it, which sets their stack"),
-        ));
+        )
+        .into());
     }
+    ir.load_for_objects = ir.load.is_some() && !objects.is_empty() && !objects_own(&ir, &objects.pull(in_objects(&ir), &Default::default())).is_empty();
+    let mut named_dlls: Vec<NamedDll> = named_dlls.into_iter().map(|dll| (dll, None)).collect();
     let output = match &request.product {
         Product::Check { .. } => Output::Nothing,
         Product::Object => {
             crate::ir::add_export_wrappers(&mut ir, &typed);
-            // Another linker decides what is reachable, so every function is kept.
-            opt::optimize_program(&mut ir, true);
+            // What another object can name is what is exported, and the entry: the rest goes, as in a DLL.
+            opt::optimize_program(&mut ir);
             refuse_oversized_storage(&ir, &typed, &request.entry)?;
             let obj = if ir.entry_fn.is_some() {
                 codegen_program(&ir, false)
@@ -531,11 +645,14 @@ fn build_here(request: &BuildRequest) -> Result<BuildResult, Diagnostic> {
         }
         Product::Library { file_name } => {
             crate::ir::add_export_wrappers(&mut ir, &typed);
-            opt::optimize_program(&mut ir, false);
+            opt::optimize_program(&mut ir);
             refuse_oversized_storage(&ir, &typed, &request.entry)?;
             let obj = codegen_dll(&ir);
             warnings.extend(check_frames(&obj, &ir, &typed, HOST_STACK)?);
-            refuse_object_externs(&obj, &object_externs, "a library")?;
+            let pulled = pulled(&ir, &objects, &object_externs, "a library")?;
+            // A library's own DLLs are Windows' to find.
+            let own = ir.dlls.iter().map(|dll| (dll.file.rsplit('/').next().unwrap_or(&dll.file).to_string(), Some(dll.names.iter().cloned().collect())));
+            named_dlls.splice(0..0, own);
             let options = LinkOptions {
                 subsystem: Subsystem::Console,
                 is_dll: true,
@@ -544,22 +661,22 @@ fn build_here(request: &BuildRequest) -> Result<BuildResult, Diagnostic> {
                 debug_pdb_path: request.debug_info.clone(),
                 // Windows takes a thread's stack from the program, never from a library.
                 stack_reserve: crate::linker::HOST_STACK_BYTES,
+                shown: request.shown.clone(),
             };
-            let link = link_pe64_with_options(&obj, &options);
+            let link = linked(&obj, pulled.as_ref(), &options, &OwnCalls::default(), named_dlls, &request.entry)?;
             Output::Linked { obj, link }
         }
         Product::Program | Product::Windowed | Product::Tests => {
-            opt::optimize_program(&mut ir, false);
+            opt::optimize_program(&mut ir);
             refuse_oversized_storage(&ir, &typed, &request.entry)?;
             let mut obj = codegen_program(&ir, request.product == Product::Windowed);
-            if request.checks {
-                fill_line_table(&mut obj, &ir);
-            }
+            let pulled = pulled(&ir, &objects, &object_externs, "a program")?;
+            fill_table(&mut obj, &ir, &typed, pulled.as_ref());
+            let own = join_dlls(&mut obj, &ir, &pulled.as_ref().map_or(Vec::new(), |pulled| objects_own(&ir, pulled)));
             let stack = request.stack.unwrap_or(crate::linker::DEFAULT_STACK_BYTES);
             let room = Room { bytes: stack, set: request.stack.is_some(), program: true };
             warnings.extend(check_frames(&obj, &ir, &typed, room)?);
             warnings.extend(check_depth(&obj, &ir, &typed, room, &groups));
-            refuse_object_externs(&obj, &object_externs, "a program")?;
             let options = LinkOptions {
                 subsystem: if request.product == Product::Windowed {
                     Subsystem::Gui
@@ -568,9 +685,10 @@ fn build_here(request: &BuildRequest) -> Result<BuildResult, Diagnostic> {
                 },
                 debug_pdb_path: request.debug_info.clone(),
                 stack_reserve: stack,
+                shown: request.shown.clone(),
                 ..LinkOptions::default()
             };
-            let link = link_pe64_with_options(&obj, &options);
+            let link = linked(&obj, pulled.as_ref(), &options, &own, named_dlls, &request.entry)?;
             Output::Linked { obj, link }
         }
     };
@@ -972,25 +1090,43 @@ fn object_externs(modules: &ProgramModules) -> Vec<(String, String, Span, &'stat
     declared
 }
 
-/// A program or library linked here is complete: everything it calls is in it or in a DLL. A
-/// call to an `extern "obj"` function has nothing to bind to, and left alone it would be
-/// written as an import from a DLL named `obj`, which stops the program from starting. Only a
-/// function still called once unused code is removed counts.
-fn refuse_object_externs(obj: &CompiledObject, declared: &[(String, String, Span, &str)], what: &str) -> Result<(), Diagnostic> {
-    let Some(called) = obj.externs.iter().find(|e| e.dll == OBJECT_EXTERN) else {
-        return Ok(());
-    };
-    let (file, span, kind) = match declared.iter().find(|(name, ..)| *name == called.name) {
-        Some((_, file, span, kind)) => (file.clone(), *span, *kind),
-        None => (String::new(), Span::default(), "fn"),
-    };
-    Err(Diagnostic::new(
-        span,
-        file,
-        format!(
-            "`extern \"obj\" {} {}` is defined in another object file, so this cannot be built straight into {what}: build it with --obj and join the object files with `strata link`",
-            kind,
-            called.name
-        ),
-    ))
+/// What of `objects`, its packages' object files, the program is joined with: what its code still calls
+/// once what nothing uses is gone, and what that wants in turn; none where it calls nothing in one. One
+/// that is in none of them is left to another linker, and cannot be built straight into `what`.
+fn pulled(ir: &IrProgram, objects: &Pool, declared: &[(String, String, Span, &str)], what: &str) -> Result<Option<Pulled>, Diagnostic> {
+    let wanted = in_objects(ir);
+    if let Some(name) = wanted.iter().find(|name| !objects.defines(name)) {
+        let (file, span, kind) = match declared.iter().find(|d| d.0 == *name) {
+            Some((_, file, span, kind)) => (file.clone(), *span, *kind),
+            None => (String::new(), Span::default(), "fn"),
+        };
+        return Err(Diagnostic::new(
+            span,
+            file,
+            format!(
+                "`extern \"obj\" {kind} {name}` is defined in another object file, so this cannot be built straight into {what}: list that file in `objects` in the package's strata.toml, or build this with --obj and join the object files with `strata link`"
+            ),
+        ));
+    }
+    Ok((!wanted.is_empty()).then(|| objects.pull(wanted, &Default::default())))
+}
+
+/// The names the program calls or reads in object files.
+fn in_objects(ir: &IrProgram) -> Vec<String> {
+    ir.externs.iter().filter(|e| e.dll == OBJECT_EXTERN).map(|e| e.name.clone()).collect()
+}
+
+/// What of the DLLs a program brings the object files it is joined with want: each name with the first of
+/// them, by its number, that has it.
+fn objects_own(ir: &IrProgram, pulled: &Pulled) -> Vec<(usize, String)> {
+    let function = |name: &String| name.strip_prefix("__imp_").unwrap_or(name).to_string();
+    let first = |name: String| Some((ir.dlls.iter().position(|dll| dll.names.contains(&name))?, name));
+    pulled.missing.iter().map(function).filter_map(first).collect()
+}
+
+/// Link `obj`, with the object files `pulled` where there are any. `own` is the program's own DLLs, as it
+/// loads them, and `named` the others its modules name.
+fn linked(obj: &CompiledObject, pulled: Option<&Pulled>, options: &LinkOptions, own: &OwnCalls, named: Vec<NamedDll>, entry: &Path) -> Result<LinkReport, Diagnostic> {
+    let Some(pulled) = pulled else { return Ok(link_pe64_with_options(obj, options)) };
+    crate::linker::link_joined(obj, pulled, options, own, named).map_err(|message| Diagnostic::new(Span::default(), entry.display().to_string(), message))
 }

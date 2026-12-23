@@ -1,6 +1,6 @@
 # `kit.music`: scores, sequencing, mixing and adaptive music
 
-Reference for Strata `v1.9.7`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/music/adaptive.str`).
+Reference for Strata `v1.10.0`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/music/adaptive.str`).
 
 See [portable instruments](../../docs/instruments.md) for the sounds a score plays, [instruments and production](../../docs/studio.md) for banks, automation and stems, and [Audio Studio](../../examples/audio_studio/README.md) for the editor.
 

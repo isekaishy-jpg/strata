@@ -105,3 +105,20 @@ fn the_compilers_own_arithmetic_for_an_index_or_a_slice_is_not_changed() {
     assert!(!err.contains("not noticed:") && !err.contains("reached by no test:"), "{err}");
     assert!(err.contains(" 0 not noticed, 0 reached by no test"), "{err}");
 }
+
+#[test]
+fn a_condition_of_several_tests_is_said_as_written_and_at_its_own_line() {
+    // BUG 428: a branch of `||` or `&&` turned round is the other of the two; and what comes after
+    // the first test, in blocks that state no line, was given the line of the statement before.
+    let src = "fn odd(rows: []i64) -> i64 {\n    var line: i64 = 0\n    loop n in rows {\n        line += 1\n\n        if n == 0 || n > 4 {\n            return line\n        }\n    }\n    return 0\n}\n\n\
+        fn both(a: bool, b: bool) -> i64 {\n    var n: i64 = 3\n\n    if a && b { n = 5 }\n    return n\n}\n\n\
+        test \"rows of two and three\" {\n    let rows: [2]i64 = [2, 3]\n    assert(odd(rows[..]) == 0)\n}\n\n\
+        test \"both or neither\" {\n    assert(both(true, true) == 5 && both(false, false) == 3)\n}\n";
+    let (code, _, err) = rails("several", src, &["--mutate", "m.str"]);
+    assert_eq!(code, 0, "{err}");
+    for said in ["m.str:6, in odd: `||` became `&&`", "m.str:6, in odd: `4` became `5`", "m.str:6, in odd: `>` became `>=`", "m.str:16, in both: `&&` became `||`"] {
+        assert!(err.contains(&format!("rails mutate: not noticed: {said}; the test")), "{said}: {err}");
+    }
+    // The whole of either condition turned round is noticed.
+    assert!(!err.contains("m.str:6, in odd: the condition") && !err.contains("m.str:16, in both: the condition"), "{err}");
+}

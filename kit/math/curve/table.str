@@ -1,0 +1,405 @@
+//! A value between those in a list or a grid.
+//!
+//!     let t = table.Table.of(&mem.heap, times, heights, table.Way.Monotone)
+//!     t.at(2.5)                                           // the height then
+//!     t.slope(2.5)   t.area(0.0, 4.0)   t.find(1.7)       // how fast, how much in all, and when it was 1.7
+//!
+//!     table.grid(pixels, [width, height], [x, y], table.Grid.Smooth)
+
+use std.math
+use std.mem
+
+/// How a table goes from one value to the next. All but `Steps` and `Straight` have a slope that does not jump.
+up type Way: u8 =
+    /// The nearer value.
+    | Steps
+    | Straight
+    /// Never past its neighbours: where the values rise it rises, and where one is above both beside it, it is flat
+    /// there. (Fritsch and Butland's.)
+    | Monotone
+    /// Close to what a hand would draw: one value that stands out moves only its neighbours. (Akima's, and where his
+    /// rule is undecided between two slopes, their middle.)
+    | Akima
+    /// Its bend does not jump either, and it may go past its values (a natural spline).
+    | Smooth
+
+/// Values at rising places. Views of both lists, which are to stay as long as it does.
+up type Table = { places: []f64, values: []f64, slopes: ?[]f64, steps: bool, alloc: mem.Allocator }
+
+fn end_slope(h: f64, next_h: f64, d: f64, next_d: f64) -> f64 {
+    let s = ((2.0 * h + next_h) * d - h * next_d) / (h + next_h)
+    if s * d <= 0.0 { return 0.0 }
+    return if d * next_d <= 0.0 && math.abs(s) > 3.0 * math.abs(d) { 3.0 * d } else { s }
+}
+
+/// Of one value or more, no two places the same, which stops the program.
+up fn Table.of(alloc: mem.Allocator, places: []f64, values: []f64, way: Way) -> Table {
+    let n = places.len
+    assert(n > 0 && values.len == n)
+    var rising = true
+    loop i in 1..n { rising = rising && places[i] > places[i - 1] }
+    assert(rising)
+    var out = Table { places, values, slopes: null, steps: way == Way.Steps, alloc }
+    if way == Way.Steps || way == Way.Straight { return out }
+    let s = mem.alloc_array[f64](alloc, n)
+    out.slopes = s[0..n]
+    if n < 3 {
+        let flat = if n == 2 { (values[1] - values[0]) / (places[1] - places[0]) } else { 0.0 }
+        loop i in 0..n { s[i] = flat }
+        return out
+    }
+    // How steep each stretch is.
+    let room = mem.alloc_array[f64](alloc, 2 * n)
+    defer mem.free_array[f64](alloc, room, 2 * n)
+    let (d, h) = (room[0..n], room[n..2 * n])
+    loop i in 0..n - 1 {
+        h[i] = places[i + 1] - places[i]
+        d[i] = (values[i + 1] - values[i]) / h[i]
+    }
+    match way {
+        Way.Monotone => {
+            loop i in 1..n - 1 {
+                // The harmonic mean, the longer stretch counting less; 0 at a top or a bottom.
+                let (w, v) = (2.0 * h[i] + h[i - 1], h[i] + 2.0 * h[i - 1])
+                s[i] = if d[i - 1] * d[i] > 0.0 { (w + v) / (w / d[i - 1] + v / d[i]) } else { 0.0 }
+            }
+            s[0] = end_slope(h[0], h[1], d[0], d[1])
+            s[n - 1] = end_slope(h[n - 2], h[n - 3], d[n - 2], d[n - 3])
+        }
+        Way.Akima => {
+            loop i in 0..n {
+                // Two stretches on either side; past the ends they go on as they were changing.
+                var near = [0.0; 4]
+                loop k in 0..4 {
+                    let at = i - 2 + k
+                    near[k] = if at < 0 { d[0] + (d[0] - d[1]) * -at as f64 } else if at > n - 2 { d[n - 2] + (d[n - 2] - d[n - 3]) * (at - n + 2) as f64 } else { d[at] }
+                }
+                let (a, b) = (math.abs(near[3] - near[2]), math.abs(near[1] - near[0]))
+                s[i] = if a + b > 0.0 { (a * near[1] + b * near[2]) / (a + b) } else { (near[1] + near[2]) * 0.5 }
+            }
+        }
+        _ => {
+            // 1/h s before + 2 (1/h + 1/h) s + 1/h s after = 3 (d/h + d/h), down and up again; `h` holds what is over.
+            var main = 2.0 / h[0]
+            s[0] = 3.0 * d[0] / h[0]
+            loop i in 0..n - 1 {
+                let over = 1.0 / h[i]
+                let next_over = if i + 1 < n - 1 { 1.0 / h[i + 1] } else { 0.0 }
+                let part = over / main
+                let right = 3.0 * (d[i] * over + (if i + 1 < n - 1 { d[i + 1] * next_over } else { 0.0 }))
+                s[i] /= main
+                h[i] = part
+                main = 2.0 * (over + next_over) - over * part
+                s[i + 1] = right - over * s[i]
+            }
+            s[n - 1] /= main
+            var i = n - 2
+            loop i >= 0 {
+                s[i] -= h[i] * s[i + 1]
+                i -= 1
+            }
+        }
+    }
+    return out
+}
+up fn Table.free(t: *Table) {
+    let own = t.slopes
+    if own != null { mem.free_array[f64](t.alloc, own.ptr, own.len) }
+}
+
+/// The last of rising `places` that is not above `x`; 0 where all are.
+up fn last_below(places: []f64, x: f64) -> i64 {
+    var (lo, n) = (0, places.len)
+    loop n > 1 {
+        let half = n / 2
+        lo = if places[lo + half] <= x { lo + half } else { lo }
+        n -= half
+    }
+    return lo
+}
+
+/// The value at `x`; before the first place it is the first, and past the last the last.
+up fn Table.at(t: *Table, x: f64) -> f64 {
+    let (p, v, last) = (t.places, t.values, t.places.len - 1)
+    if !(x > p[0]) { return if x != x { x } else { v[0] } }
+    if x >= p[last] { return v[last] }
+    let i = last_below(p, x)
+    let h = p[i + 1] - p[i]
+    let s = (x - p[i]) / h
+    if t.steps { return if s < 0.5 { v[i] } else { v[i + 1] } }
+    let slopes = t.slopes
+    if slopes == null { return v[i] + (v[i + 1] - v[i]) * s }
+    let (a, b, d) = (slopes[i] * h, slopes[i + 1] * h, v[i + 1] - v[i])
+    return v[i] + s * (a + s * (3.0 * d - 2.0 * a - b + s * (a + b - 2.0 * d)))
+}
+/// How steep it is at `x`: 0 past the ends.
+up fn Table.slope(t: *Table, x: f64) -> f64 {
+    let (p, v, last) = (t.places, t.values, t.places.len - 1)
+    if t.steps || !(x >= p[0] && x <= p[last]) || last == 0 { return 0.0 }
+    let i = math.min(last_below(p, x), last - 1)
+    let h = p[i + 1] - p[i]
+    let slopes = t.slopes
+    if slopes == null { return (v[i + 1] - v[i]) / h }
+    let s = (x - p[i]) / h
+    let (a, b, d) = (slopes[i], slopes[i + 1], (v[i + 1] - v[i]) / h)
+    return a + s * (6.0 * d - 4.0 * a - 2.0 * b + s * 3.0 * (a + b - 2.0 * d))
+}
+
+// The area from the place `i` to the share `s` of the stretch after it.
+fn part(t: *Table, i: i64, s: f64) -> f64 {
+    let (p, v) = (t.places, t.values)
+    let h = p[i + 1] - p[i]
+    if t.steps { return h * (v[i] * math.min(s, 0.5) + v[i + 1] * math.max(s - 0.5, 0.0)) }
+    let d = v[i + 1] - v[i]
+    let slopes = t.slopes
+    if slopes == null { return h * s * (v[i] + d * s * 0.5) }
+    let (a, b) = (slopes[i] * h, slopes[i + 1] * h)
+    return h * s * (v[i] + s * (a / 2.0 + s * ((3.0 * d - 2.0 * a - b) / 3.0 + s * (a + b - 2.0 * d) / 4.0)))
+}
+// From the first place to `x`.
+fn area_to(t: *Table, x: f64) -> f64 {
+    let (p, v, last) = (t.places, t.values, t.places.len - 1)
+    if x <= p[0] { return (x - p[0]) * v[0] }
+    let i = last_below(p, x)
+    var sum = 0.0
+    loop k in 0..i { sum += part(t, k, 1.0) }
+    return if i == last { sum + (x - p[last]) * v[last] } else { sum + part(t, i, (x - p[i]) / (p[i + 1] - p[i])) }
+}
+/// The area under it from `a` to `b`, less than 0 where `b` is less and the values are above 0.
+up fn Table.area(t: *Table, a: f64, b: f64) -> f64 { return area_to(t, b) - area_to(t, a) }
+
+fn between(t: *Table, from: f64, to: f64, y: f64, below: bool) -> f64 {
+    var (lo, hi) = (from, to)
+    var x = lo + (hi - lo) * 0.5
+    loop _ in 0..100 {
+        let v = t.at(x)
+        if (v < y) == below && v != y { lo = x } else { hi = x }
+        let next = x - (v - y) / t.slope(x)
+        let kept = if next > lo && next < hi { next } else { lo + (hi - lo) * 0.5 }
+        if v == y || kept == x || kept <= lo || kept >= hi { break }
+        x = kept
+    }
+    return x
+}
+/// The first place where it has the value `y`; null where it never has.
+up fn Table.find(t: *Table, y: f64) -> ?f64 {
+    let (p, v, last) = (t.places, t.values, t.places.len - 1)
+    if v[0] == y { return p[0] }
+    loop i in 0..last {
+        if t.steps {
+            if v[i + 1] != y { continue }
+            return (p[i] + p[i + 1]) * 0.5
+        }
+        // It may swing past `y` and back between two: cut where its slope is 0, it only rises or only falls.
+        var ends = [p[i], p[i + 1], p[i + 1], p[i + 1]]
+        let slopes = t.slopes
+        if slopes != null {
+            let h = p[i + 1] - p[i]
+            let (a, b, d) = (slopes[i] * h, slopes[i + 1] * h, v[i + 1] - v[i])
+            // The slope is a + 2 q s + 3 r s^2.
+            let (q, r) = (3.0 * d - 2.0 * a - b, a + b - 2.0 * d)
+            let under = q * q - 3.0 * r * a
+            if under > 0.0 {
+                let far = -(q + math.copysign(math.sqrt(under), q))
+                let (x, z) = (far / (3.0 * r), a / far)
+                let (lo, hi) = (math.min(x, z), math.max(x, z))
+                if lo > 0.0 && lo < 1.0 { ends[1] = p[i] + h * lo }
+                if hi > 0.0 && hi < 1.0 { ends[if ends[1] < p[i + 1] { 2 } else { 1 }] = p[i] + h * hi }
+            }
+        }
+        loop k in 0..3 {
+            if ends[k + 1] <= ends[k] { continue }
+            let (from, to) = (if ends[k] == p[i] { v[i] } else { t.at(ends[k]) }, if ends[k + 1] == p[i + 1] { v[i + 1] } else { t.at(ends[k + 1]) })
+            if to == y { return ends[k + 1] }
+            if (from < y) != (to < y) { return between(t, ends[k], ends[k + 1], y, from < y) }
+        }
+    }
+    return null
+}
+
+/// A smooth value between those at any places by one formula for all of them, as near as a polynomial and without its
+/// swings: for a function that is known at a few places and is smooth itself. (Floater and Hormann's.)
+up type Blend = { places: []f64, values: []f64, weights: []f64, alloc: mem.Allocator }
+/// `degree`, from 0 to 8, is how smooth to take it: 3 is good, and more is nearer where the function is very smooth.
+up fn Blend.of(alloc: mem.Allocator, places: []f64, values: []f64, degree: i64) -> Blend {
+    let n = places.len
+    let d = math.min(degree, n - 1)
+    assert(n > 0 && values.len == n && d >= 0)
+    let w = mem.alloc_array[f64](alloc, n)
+    loop k in 0..n {
+        // The sum over the rows of d + 1 places that have this one of 1 / the product of how far the others are.
+        var sum = 0.0
+        loop i in math.max(k - d, 0)..math.min(k, n - 1 - d) + 1 {
+            var p = 1.0
+            loop j in i..i + d + 1 { if j != k { p /= math.abs(places[k] - places[j]) } }
+            sum += p
+        }
+        w[k] = if (k & 1) == 0 { sum } else { -sum }
+    }
+    return Blend { places, values, weights: w[0..n], alloc }
+}
+up fn Blend.free(b: *Blend) { mem.free_array[f64](b.alloc, b.weights.ptr, b.weights.len) }
+/// Anywhere, though past the ends it soon says nothing.
+up fn Blend.at(b: *Blend, x: f64) -> f64 {
+    var (over, under) = (0.0, 0.0)
+    loop i in 0..b.places.len {
+        let d = x - b.places[i]
+        if d == 0.0 { return b.values[i] }
+        let w = b.weights[i] / d
+        over += w * b.values[i]
+        under += w
+    }
+    return over / under
+}
+
+/// How a grid goes from value to value.
+up type Grid: u8 =
+    | Nearest
+    | Straight
+    /// By four in each direction, through the values, its slope not jumping (Keys'); may go a little past them.
+    | Smooth
+    /// By four in each direction, softer: not through the values, and never past them (cubic B-splines).
+    | Soft
+
+/// The value at the place `at` in a grid of `size`, whose first direction is side by side in memory; 0 is the first
+/// value in a direction and `size - 1` the last. Past an edge it is as at the edge.
+up fn grid[T, N: i64](values: []T, size: [N]i64, at: [N]f64, way: Grid) -> f64 {
+    // How many in each direction, 1, 2 or 4, as a power of two.
+    let power = match way {
+        Grid.Nearest => 0
+        Grid.Straight => 1
+        _ => 2
+    }
+    let wide = 1 << power
+    var places: [N][4]i64 = [[0; 4]; N]
+    var shares: [N][4]f64 = [[0.0; 4]; N]
+    var stride = 1
+    loop i in 0..N {
+        let last = size[i] - 1
+        assert(last >= 0)
+        let x = math.clamp(at[i], 0.0, last as f64)
+        let whole = math.floor(if way == Grid.Nearest { x + 0.5 } else { x })
+        let t = x - whole
+        shares[i] = match way {
+            Grid.Nearest => [1.0, 0.0, 0.0, 0.0]
+            Grid.Straight => [1.0 - t, t, 0.0, 0.0]
+            Grid.Smooth => [((-0.5 * t + 1.0) * t - 0.5) * t, (1.5 * t - 2.5) * t * t + 1.0, ((-1.5 * t + 2.0) * t + 0.5) * t, (0.5 * t - 0.5) * t * t]
+            Grid.Soft => [(1.0 - t) * (1.0 - t) * (1.0 - t) / 6.0, ((3.0 * t - 6.0) * t * t + 4.0) / 6.0, (((-3.0 * t + 3.0) * t + 3.0) * t + 1.0) / 6.0, t * t * t / 6.0]
+        }
+        let first = whole as i64 - (if wide == 4 { 1 } else { 0 })
+        loop k in 0..wide { places[i][k] = math.clamp(first + k, 0, last) * stride }
+        stride *= size[i]
+    }
+    assert(values.len >= stride)
+    var sum = 0.0
+    // Every one of the other directions, and the first within it.
+    loop c in 0..1 << (power * (N - 1)) {
+        var (place, share, row) = (0, 1.0, 0.0)
+        loop i in 1..N {
+            let k = c >> (power * (i - 1)) & (wide - 1)
+            place += places[i][k]
+            share *= shares[i][k]
+        }
+        loop k in 0..wide { row += values[place + places[0][k]] as f64 * shares[0][k] }
+        sum += row * share
+    }
+    return sum
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+test use std.testing
+
+test "through the values, by each way" {
+    var r = rand.Rng.new(241)
+    var (x, y) = ([0.0; 14], [0.0; 14])
+    loop n in 1..14 { loop way in [Way.Steps, Way.Straight, Way.Monotone, Way.Akima, Way.Smooth][..] {
+        x[0] = r.next_f64()
+        loop i in 0..n {
+            if i > 0 { x[i] = x[i - 1] + 0.1 + r.next_f64() }
+            y[i] = r.next_f64() * 4.0
+        }
+        var t = Table.of(&testing.alloc, x[0..n], y[0..n], way)
+        defer t.free()
+        loop i in 0..n { assert(math.abs(t.at(x[i]) - y[i]) < 1e-14) }
+        assert(t.at(x[0] - 5.0) == y[0] && t.at(x[n - 1] + 5.0) == y[n - 1] && math.is_nan(t.at(math.NAN)))
+        if n == 1 { continue }
+        var (sum, last) = (0.0, t.at(x[0]))
+        let steps = 4000
+        let h = (x[n - 1] - x[0]) / steps as f64
+        loop k in 1..steps + 1 {
+            let at = x[0] + h * k as f64
+            let v = t.at(at)
+            sum += (v + last) * 0.5 * h
+            last = v
+            let i = math.min(last_below(x[0..n], at), n - 2)
+            if way == Way.Monotone { assert(v >= math.min(y[i], y[i + 1]) - 1e-13 && v <= math.max(y[i], y[i + 1]) + 1e-13) }
+            if way != Way.Steps && at - 1e-6 > x[i] && at + 1e-6 < x[i + 1] { assert(math.abs(t.slope(at) - (t.at(at + 1e-6) - t.at(at - 1e-6)) / 2e-6) < 1e-6 * (1.0 + math.abs(t.slope(at)))) }
+        }
+        assert(math.abs(t.area(x[0], x[n - 1]) - sum) < 1e-2 && math.abs(t.area(x[0], x[n - 1]) + t.area(x[n - 1], x[0])) < 1e-15)
+        let y_wanted = r.next_f64() * 4.0
+        let found = t.find(y_wanted)
+        var crosses = false
+        loop k in 0..steps { crosses = crosses || (t.at(x[0] + h * k as f64) < y_wanted) != (t.at(x[0] + h * (k + 1) as f64) < y_wanted) }
+        if way == Way.Steps { continue }
+        assert(!crosses || found != null)
+        if found != null {
+            assert(math.abs(t.at(found) - y_wanted) < 1e-13)
+            loop k in 0..steps {
+                let at = x[0] + h * k as f64
+                if at < found - h { assert((t.at(at) < y_wanted) == (y[0] < y_wanted)) }
+            }
+        }
+    } }
+}
+
+test "a smooth function between few values" {
+    var (x, y) = ([0.0; 21], [0.0; 21])
+    loop i in 0..21 {
+        x[i] = i as f64 * 0.3
+        y[i] = math.sin(x[i])
+    }
+    var (b, s, a) = (Blend.of(&testing.alloc, x[..], y[..], 5), Table.of(&testing.alloc, x[..], y[..], Way.Smooth), Table.of(&testing.alloc, x[..], y[..], Way.Akima))
+    defer {
+        b.free()
+        s.free()
+        a.free()
+    }
+    loop i in 0..600 {
+        let t = 0.005 + i as f64 * 0.01
+        assert(math.abs(b.at(t) - math.sin(t)) < 2e-5 && math.abs(s.at(t) - math.sin(t)) < 3e-3 && math.abs(a.at(t) - math.sin(t)) < 6e-3)
+    }
+    // Runge's: a polynomial through these goes off to a sixtieth of the way.
+    loop i in 0..21 {
+        x[i] = -1.0 + i as f64 * 0.1
+        y[i] = 1.0 / (1.0 + 25.0 * x[i] * x[i])
+    }
+    var runge = Blend.of(&testing.alloc, x[..], y[..], 3)
+    defer runge.free()
+    loop i in 0..200 {
+        let t = -1.0 + i as f64 * 0.01
+        assert(math.abs(runge.at(t) - 1.0 / (1.0 + 25.0 * t * t)) < 4e-3)
+    }
+}
+
+test "grids of one, two and three directions" {
+    // What is straight in every direction comes out as it is, and at the edges it goes no further.
+    var v: [120]f32 = [0.0; 120]
+    loop i in 0..120 { v[i] = (i % 6) as f32 * 2.0 + (i / 6 % 5) as f32 * 3.0 - (i / 30) as f32 }
+    var r = rand.Rng.new(242)
+    loop _ in 0..500 {
+        let p = [1.0 + 3.0 * r.next_f64(), 1.0 + 2.0 * r.next_f64(), 1.0 + r.next_f64()]
+        let want = p[0] * 2.0 + p[1] * 3.0 - p[2]
+        loop way in [Grid.Straight, Grid.Smooth, Grid.Soft][..] { assert(math.abs(grid(v[..], [6, 5, 4], p, way) - want) < 1e-12) }
+        assert(math.abs(grid(v[..], [6, 5, 4], p, Grid.Nearest) - want) <= 3.0 + 1e-12)
+        assert(math.abs(grid(v[..], [6, 5], [p[0], p[1]], Grid.Straight) - want - p[2]) < 1e-12)
+    }
+    loop i in 0..120 {
+        let p = [(i % 6) as f64, (i / 6 % 5) as f64, (i / 30) as f64]
+        loop way in [Grid.Nearest, Grid.Straight, Grid.Smooth][..] { assert(math.abs(grid(v[..], [6, 5, 4], p, way) - v[i] as f64) < 1e-13) }
+    }
+    assert(grid([1.0, 5.0][..], [2], [-3.0], Grid.Smooth) == 1.0 && grid([1.0, 5.0][..], [2], [9.0], Grid.Straight) == 5.0)
+}

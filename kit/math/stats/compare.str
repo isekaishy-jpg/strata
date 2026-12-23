@@ -1,0 +1,395 @@
+//! Is a difference real, or would chance alone show one as large? And how large is it?
+//!
+//!     let a = compare.two(before, after, 0.95)            // null with fewer than 2 in either
+//!     a.chance                                            // 0.003: chance alone shows such a one 3 times in 1,000
+//!     a.difference  a.lo  a.hi                            // 1.2 faster, and between 0.5 and 1.9 with a sureness of 0.95
+//!     a.size                                              // in spreads: 0.2 is small, 0.8 large
+//!
+//! A small `chance` says that there is a difference, not that it matters: look at `lo` and `hi`. A large one says that too little is
+//! known, not that there is none. Asking twenty questions finds one with a chance of 0.05 in nothing at all: `holm`.
+//!
+//! None of these takes the groups to have equal spreads. For few numbers that are far from normal, or have wild ones among them, `stats/rank`, or `shuffled`
+//! and `bootstrap`, which take any shape.
+
+use std.math
+use std.mem
+use std.rand
+use std.sort
+use kit.math.solve.integral
+use kit.math.solve.root
+use kit.math.special
+use kit.math.stats
+use distribution
+
+/// `chance`: how often chance alone would show a difference at least so large, to either side, were there none. `statistic` and `free` are what it was
+/// worked out from.
+up type Answer = { difference: f64, lo: f64, hi: f64, size: f64, chance: f64, statistic: f64, free: f64 }
+
+fn at[X, Y](f: fn(X) -> Y, x: X) -> Y { return f(x) }
+
+// From a difference and how sure it is.
+fn answer(difference: f64, sure: f64, free: f64, spread: f64, level: f64) -> Answer {
+    let d = distribution.Student { free }
+    let t = if sure > 0.0 { difference / sure } else if difference == 0.0 { 0.0 } else { math.copysign(math.INF, difference) }
+    let reach = sure * d.inverse_above(0.5 * (1.0 - level))
+    // Hedges' correction, as few make the spread look small.
+    let size = if spread > 0.0 { difference / spread * (1.0 - 3.0 / (4.0 * free - 1.0)) } else { t }
+    return Answer { difference, lo: difference - reach, hi: difference + reach, size, chance: 2.0 * d.above(math.abs(t)), statistic: t, free }
+}
+/// Whether the mean of what `xs` was drawn from is other than `middle` (Student's). `level` is how sure `lo` and `hi` are to hold it, 0.95 for most. Null for fewer
+/// than 2.
+up fn one(xs: []f64, middle: f64, level: f64) -> ?Answer {
+    let (m, v) = (stats.mean(xs), stats.sample_variance(xs))
+    if m == null || v == null { return null }
+    let n = xs.len as f64
+    return answer(m - middle, math.sqrt(v / n), n - 1.0, math.sqrt(v), level)
+}
+/// Whether the means of two groups differ, whatever their spreads (Welch's). `difference` is the second's mean less the first's.
+up fn two(xs: []f64, ys: []f64, level: f64) -> ?Answer {
+    let (m, v, k, w) = (stats.mean(xs), stats.sample_variance(xs), stats.mean(ys), stats.sample_variance(ys))
+    if m == null || v == null || k == null || w == null { return null }
+    let (a, b) = (v / xs.len as f64, w / ys.len as f64)
+    let all = (xs.len + ys.len - 2) as f64
+    let free = if a + b > 0.0 { (a + b) * (a + b) / (a * a / (xs.len - 1) as f64 + b * b / (ys.len - 1) as f64) } else { all }
+    return answer(k - m, math.sqrt(a + b), free, math.sqrt(0.5 * (v + w)), level)
+}
+/// The same where each of `ys` belongs to the one of `xs` in its place: one thing measured twice. Far surer than `two` where things differ among themselves.
+up fn pairs(xs: []f64, ys: []f64, level: f64) -> ?Answer {
+    assert(xs.len == ys.len)
+    let n = xs.len as f64
+    if xs.len < 2 { return null }
+    var (m, squares) = (0.0, 0.0)
+    loop i, x in xs {
+        let d = ys[i] - x - m
+        m += d / (i + 1) as f64
+        squares += d * (ys[i] - x - m)
+    }
+    let v = squares / (n - 1.0)
+    return answer(m, math.sqrt(v / n), n - 1.0, math.sqrt(v), level)
+}
+
+/// Whether any of several groups differs from the others in its mean, whatever their spreads (Welch's): `statistic` is F with `free` below, and one less than there are
+/// groups above. `difference` is between the greatest and the least mean. Null for fewer than 2 groups or 2 in any. Which of them: `each_pair`.
+up fn groups(all: [][]f64) -> ?Answer {
+    let k = all.len as f64
+    if all.len < 2 { return null }
+    var (sum, middle, lo, hi, wide) = (0.0, 0.0, math.INF, -math.INF, 0.0)
+    loop xs in all {
+        let (m, v) = (stats.mean(xs), stats.sample_variance(xs))
+        if m == null || v == null { return null }
+        let w = xs.len as f64 / v
+        sum += w
+        middle += w * m
+        wide += v / k
+        lo = math.min(lo, m)
+        hi = math.max(hi, m)
+    }
+    middle /= sum
+    var (between, off) = (0.0, 0.0)
+    loop xs in all {
+        let (m, v) = (stats.mean(xs), stats.sample_variance(xs))
+        if m == null || v == null { return null }
+        let w = xs.len as f64 / v
+        between += w * (m - middle) * (m - middle)
+        off += (1.0 - w / sum) * (1.0 - w / sum) / (xs.len - 1) as f64
+    }
+    let free = (k * k - 1.0) / (3.0 * off)
+    let f = between / (k - 1.0) / (1.0 + 2.0 * (k - 2.0) / (k * k - 1.0) * off)
+    return Answer { difference: hi - lo, lo: 0.0, hi: math.INF, size: (hi - lo) / math.sqrt(wide), chance: distribution.F { a: k - 1.0, b: free }.above(f), statistic: f, free }
+}
+
+let WIDE: [32][2]f64 = integral.places[32]()
+/// The chance that the greatest of `count` numbers of one normal shape lies more than `q` spreads above the least, where `free` have shown the spread
+/// (Tukey's *studentized range*). To about 1e-8.
+up fn range_above(q: f64, count: i64, free: f64) -> f64 {
+    if !(q > 0.0) { return 1.0 }
+    // That all of them lie within `w` of the least.
+    let within = fn(w: f64, count: i64) -> f64 {
+        var sum = 0.0
+        loop part in 0..2 { loop p in WIDE[..] {
+            // Of the greatest one, from 8 below to 8 above.
+            let z = -8.0 + 8.0 * part as f64 + 4.0 * (1.0 + p[0])
+            let c = special.normal_cdf(z) - special.normal_cdf(z - w)
+            sum += p[1] * math.exp(-0.5 * z * z) * math.pow(math.max(c, 0.0), (count - 1) as f64)
+        } }
+        return sum * 4.0 * count as f64 / math.sqrt(math.TAU)
+    }
+    if free > 1e5 { return math.clamp(1.0 - within(q, count), 0.0, 1.0) }
+    // Over what the spread may truly be.
+    let d = distribution.chi_squared(free)
+    let (a, b) = (d.inverse(1e-14), d.inverse_above(1e-14))
+    let (l, h) = (math.sqrt(a / free), math.sqrt(b / free))
+    var (sum, all) = (0.0, 0.0)
+    loop p in WIDE[..] {
+        let s = 0.5 * (l + h) + 0.5 * (h - l) * p[0]
+        let w = p[1] * d.density(s * s * free) * s
+        sum += w * within(q * s, count)
+        all += w
+    }
+    return math.clamp(1.0 - sum / all, 0.0, 1.0)
+}
+up type Beyond = { count: i64, free: f64, chance: f64 }
+up fn Beyond.at(b: *Beyond, q: f64) -> f64 { return range_above(q, b.count, b.free) - b.chance }
+/// Which of several groups differ: each pair is given to `take(first, second, answer)`, with chances and ranges that hold for all of them together (Games and
+/// Howell's). False, and none, if any has fewer than 2.
+up fn each_pair[F](all: [][]f64, level: f64, take: F) -> bool {
+    loop xs in all { if xs.len < 2 { return false } }
+    loop i in 0..all.len { loop j in i + 1..all.len {
+        let a = two(all[i], all[j], level)
+        if a == null { return false }
+        var out = a
+        let sure = if out.statistic != 0.0 { math.abs(out.difference / out.statistic) } else { 0.5 * (out.hi - out.lo) / distribution.Student { free: out.free }.inverse_above(0.5 * (1.0 - level)) }
+        out.chance = range_above(math.abs(out.statistic) * math.SQRT2, all.len, out.free)
+        // The range that only 1 - level lie beyond.
+        var beyond = Beyond { count: all.len, free: out.free, chance: 1.0 - level }
+        var top = 4.0
+        loop beyond.at(top) > 0.0 && top < 1e6 { top *= 2.0 }
+        let q = root.between(&beyond, 0.0, top)
+        let hi = if q == null { math.INF } else { q }
+        out.lo = out.difference - hi / math.SQRT2 * sure
+        out.hi = out.difference + hi / math.SQRT2 * sure
+        take(i, j, out)
+    } }
+    return true
+}
+/// Whether the spreads of several groups differ (Levene's, from the medians, as Brown and Forsythe have it).
+up fn spreads(alloc: mem.Allocator, all: [][]f64) -> ?Answer {
+    var count = 0
+    loop xs in all { count += xs.len }
+    let room = mem.alloc_array[f64](alloc, count)
+    defer mem.free_array[f64](alloc, room, count)
+    let far = mem.alloc_array[[]f64](alloc, all.len)
+    defer mem.free_array[[]f64](alloc, far, all.len)
+    var at = 0
+    loop k, xs in all {
+        let m = stats.median(alloc, xs)
+        if m == null { return null }
+        loop i, x in xs { room[at + i] = math.abs(x - m) }
+        let to = ^room[at]
+        far[k] = to[0..xs.len]
+        at += xs.len
+    }
+    return groups(far[0..all.len])
+}
+
+/// Between what the true share lies, where `yes` of `count` were seen, with a sureness of `level` (Wilson's): sound for few and near 0 and 1.
+up fn share(yes: i64, count: i64, level: f64) -> (f64, f64) {
+    if count <= 0 { return (0.0, 1.0) }
+    let (n, z) = (count as f64, -special.normal_quantile(0.5 * (1.0 - level)))
+    let p = yes as f64 / n
+    let middle = p + z * z / (2.0 * n)
+    let reach = z * math.sqrt(p * (1.0 - p) / n + z * z / (4.0 * n * n))
+    let by = 1.0 + z * z / n
+    return (if yes == 0 { 0.0 } else { (middle - reach) / by }, if yes == count { 1.0 } else { (middle + reach) / by })
+}
+/// Whether two shares differ, the second's less the first's; `lo` and `hi` by Newcombe's way. `size` is between their angles (Cohen's h). For fewer than some five in any
+/// of the four fields `stats/goodness` has an exact one.
+up fn shares(yes: i64, count: i64, yes_too: i64, count_too: i64, level: f64) -> ?Answer {
+    if count <= 0 || count_too <= 0 { return null }
+    let (n, m) = (count as f64, count_too as f64)
+    let (p, q) = (yes as f64 / n, yes_too as f64 / m)
+    let both = (yes + yes_too) as f64 / (n + m)
+    let sure = math.sqrt(both * (1.0 - both) * (1.0 / n + 1.0 / m))
+    let z = if sure > 0.0 { (q - p) / sure } else { 0.0 }
+    let (a, b) = (share(yes, count, level), share(yes_too, count_too, level))
+    let d = q - p
+    return Answer { difference: d, lo: d - math.hypot(q - b.0, a.1 - p), hi: d + math.hypot(b.1 - q, p - a.0), size: 2.0 * (math.asin(math.sqrt(q)) - math.asin(math.sqrt(p))),
+        chance: 2.0 * special.normal_cdf(-math.abs(z)), statistic: z, free: math.INF }
+}
+
+/// How many are needed in each of two groups to see a difference of `size` spreads: with `chance` as the limit under which it counts as seen, 0.05 most often, that happens with a
+/// chance of `power`, 0.8 or more. For pairs half of it, and one.
+up fn needed(size: f64, chance: f64, power: f64) -> i64 {
+    let seen = fn(n: f64, size: f64, chance: f64) -> f64 {
+        let free = 2.0 * n - 2.0
+        let t = distribution.Student { free }.inverse_above(0.5 * chance)
+        let d = distribution.StudentOff { free, off: math.abs(size) * math.sqrt(0.5 * n) }
+        return d.above(t) + d.below(-t)
+    }
+    if !(size != 0.0 && power < 1.0 && chance > 0.0) { return 9223372036854775807 }
+    // As for a known spread, then a little up or down.
+    let z = special.normal_quantile(power) - special.normal_quantile(0.5 * chance)
+    var n = math.max(math.ceil(2.0 * z * z / (size * size)), 2.0)
+    loop n < 1e6 && seen(n, size, chance) < power { n += 1.0 }
+    loop n > 2.0 && n < 1e6 && seen(n - 1.0, size, chance) >= power { n -= 1.0 }
+    return n as i64
+}
+
+// ---------------------------------------------------------------------------
+// Of any statistic, by drawing again
+// ---------------------------------------------------------------------------
+
+/// Between what a statistic of what `xs` was drawn from lies, with a sureness of `level`: `f.at(list) -> f64` is asked for `count` lists drawn from `xs` itself, some 2,000 and more, and once for
+/// each number left out (Efron's *bootstrap*, corrected for lean). For the median, a ratio, anything; from some 20 numbers on. Null for fewer than 2.
+up fn bootstrap[F](alloc: mem.Allocator, xs: []f64, f: F, level: f64, count: i64, seed: u64) -> ?(f64, f64) {
+    let n = xs.len
+    if n < 2 || count < 10 { return null }
+    let room = mem.alloc_array[f64](alloc, n + count)
+    defer mem.free_array[f64](alloc, room, n + count)
+    let got = ^room[n]
+    let list = room[0..n]
+    let whole = f.at(xs)
+    var r = rand.Rng.new(seed)
+    var less = 0.0
+    loop k in 0..count {
+        loop i in 0..n { list[i] = xs[r.next_range(0, n - 1)] }
+        got[k] = f.at(list)
+        less += if got[k] < whole { 1.0 } else if got[k] == whole { 0.5 } else { 0.0 }
+    }
+    sort.quicksort(got[0..count], fn(a: f64, b: f64) -> i64 { return if a < b { -1 } else if a > b { 1 } else { 0 } })
+    // How far it leans, from leaving out one at a time.
+    var mean = 0.0
+    loop i, x in xs { list[i] = x }
+    let one_less = room[0..n - 1]
+    loop turn in 0..2 {
+        var (squares, cubes, sum) = (0.0, 0.0, 0.0)
+        loop i in 0..n {
+            // The last takes the place of the one left out.
+            list[i] = xs[n - 1]
+            let y = f.at(one_less)
+            list[i] = xs[i]
+            sum += y / n as f64
+            let d = mean - y
+            squares += d * d
+            cubes += d * d * d
+        }
+        if turn == 0 {
+            mean = sum
+            continue
+        }
+        let lean = if squares > 0.0 { cubes / (6.0 * squares * math.sqrt(squares)) } else { 0.0 }
+        let off = special.normal_quantile(math.clamp(less / count as f64, 0.5 / count as f64, 1.0 - 0.5 / count as f64))
+        let z = special.normal_quantile(0.5 * (1.0 - level))
+        let place = fn(z: f64, off: f64, lean: f64) -> f64 { return special.normal_cdf(off + (off + z) / (1.0 - lean * (off + z))) }
+        let (a, b) = (stats.quantile_sorted(got[0..count], place(z, off, lean)), stats.quantile_sorted(got[0..count], place(-z, off, lean)))
+        if a == null || b == null { return null }
+        return (a, b)
+    }
+    return null
+}
+/// How often a difference as large as that between `f` of `ys` and `f` of `xs` comes when all are shuffled and dealt anew, `count` times: the chance that it is nothing, for any `f.at(list) -> f64`
+/// and any shape. Never below `1 / (count + 1)`.
+up fn shuffled[F](alloc: mem.Allocator, xs: []f64, ys: []f64, f: F, count: i64, seed: u64) -> f64 {
+    let n = xs.len + ys.len
+    let room = mem.alloc_array[f64](alloc, n)
+    defer mem.free_array[f64](alloc, room, n)
+    let all = room[0..n]
+    loop i, x in xs { all[i] = x }
+    loop i, y in ys { all[xs.len + i] = y }
+    let seen = math.abs(f.at(ys) - f.at(xs)) * (1.0 - 1e-12)
+    var r = rand.Rng.new(seed)
+    var as_large = 1
+    loop _ in 0..count {
+        r.shuffle(all)
+        if math.abs(f.at(all[xs.len..n]) - f.at(all[0..xs.len])) >= seen { as_large += 1 }
+    }
+    return as_large as f64 / (count + 1) as f64
+}
+
+// ---------------------------------------------------------------------------
+// Many questions at once
+// ---------------------------------------------------------------------------
+
+fn corrected(alloc: mem.Allocator, chances: []f64, out: []f64, all_true: bool) {
+    let n = chances.len
+    assert(out.len == n)
+    let at = mem.alloc_array[(f64, i64)](alloc, n)
+    defer mem.free_array[(f64, i64)](alloc, at, n)
+    loop i, p in chances { at[i] = (p, i) }
+    sort.quicksort(at[0..n], fn(a: (f64, i64), b: (f64, i64)) -> i64 { return if a.0 < b.0 { -1 } else if a.0 > b.0 { 1 } else { 0 } })
+    if all_true {
+        var most = 0.0
+        loop i in 0..n {
+            most = math.max(most, math.min(at[i].0 * (n - i) as f64, 1.0))
+            out[at[i].1] = most
+        }
+        return
+    }
+    var least = 1.0
+    var i = n - 1
+    loop i >= 0 {
+        least = math.min(least, at[i].0 * n as f64 / (i + 1) as f64)
+        out[at[i].1] = least
+        i -= 1
+    }
+}
+/// What the chances of several questions asked at once come to, so that 0.05 again means that not one of all is seen wrongly 19 times of 20 (Holm's).
+up fn holm(alloc: mem.Allocator, chances: []f64, out: []f64) { corrected(alloc, chances, out, true) }
+/// The same where some wrong ones are borne: of those under 0.05 no more than a twentieth are wrong, on average (Benjamini and Hochberg's). For hundreds of questions.
+up fn few_false(alloc: mem.Allocator, chances: []f64, out: []f64) { corrected(alloc, chances, out, false) }
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.testing
+
+test fn near(got: f64, want: f64, off: f64) -> bool { return math.abs(got - want) <= off * math.abs(want) }
+test let A: [6]f64 = [30.02, 29.99, 30.11, 29.97, 30.01, 29.99]
+test let B: [6]f64 = [29.89, 29.93, 29.72, 29.98, 30.02, 29.98]
+test let C: [5]f64 = [30.5, 30.1, 30.9, 30.3, 30.4]
+
+test "two groups" {
+    // By SciPy.
+    let a = two(A[..], B[..], 0.95)
+    assert(a != null && near(-a.statistic, 1.959006, 1e-6) && near(a.free, 7.030560, 1e-6) && near(a.chance, 0.09077332, 1e-6))
+    assert(near(a.difference, -0.095, 1e-10) && near(a.lo, -0.20956908964604493, 1e-10) && near(a.hi, 0.01956908964604008, 1e-9))
+    let b = pairs(A[..], B[..], 0.95)
+    let c = one(A[..], 30.0, 0.9)
+    assert(b != null && c != null && b.free == 5.0 && near(c.statistic, 0.7392960871352404, 1e-10))
+    assert(two(A[0..1], B[..], 0.95) == null && one(A[0..0], 0.0, 0.95) == null)
+    // The same list twice.
+    let d = two(A[..], A[..], 0.95)
+    assert(d != null && d.chance == 1.0 && d.size == 0.0)
+}
+test var seen: [3]f64 = [0.0; 3]
+test var ends: [2]f64 = [0.0; 2]
+test "several groups" {
+    let all = [A[..], B[..], C[..]]
+    let a = groups(all[..])
+    assert(a != null && near(a.statistic, 6.7088925781200475, 1e-10) && near(a.chance, 0.02396710624657831, 1e-10))
+    let s = spreads(&testing.alloc, all[..])
+    assert(s != null && near(s.statistic, 2.0140549619977834, 1e-9) && near(s.chance, 0.20353923396337148, 1e-9))
+    assert(each_pair(all[..], 0.95, fn(i: i64, j: i64, a: Answer) {
+        seen[i + j - 1] = a.chance
+        if j == 1 { ends = [a.lo, a.hi] }
+    }))
+    // All by SciPy.
+    assert(near(seen[0], 0.1924071, 1e-6) && near(seen[1], 0.06766791, 1e-6) && near(seen[2], 0.03198755, 1e-6))
+    assert(near(ends[0], -0.2376666, 1e-6) && near(ends[1], 0.0476666, 1e-6))
+    assert(near(range_above(3.877, 3, 10.0), 0.04998709, 2e-7) && near(range_above(3.314, 3, 1e9), 0.05004414, 2e-7) && near(range_above(4.232, 5, 20.0), 0.04998964, 2e-7))
+}
+test "shares, and how many" {
+    let (lo, hi) = share(8, 10, 0.95)
+    assert(near(lo, 0.4901625, 1e-6) && near(hi, 0.9433178, 1e-6) && share(0, 10, 0.95).0 == 0.0 && share(10, 10, 0.95).1 == 1.0)
+    let a = shares(56, 70, 48, 80, 0.95)
+    assert(a != null && near(a.difference, -0.2, 1e-12) && near(-a.lo, 0.3339, 1e-3) && near(-a.hi, 0.0524, 1e-3) && a.chance < 0.01)
+    // As every table has it.
+    assert(needed(0.5, 0.05, 0.8) == 64 && needed(0.8, 0.05, 0.8) == 26 && needed(0.2, 0.05, 0.9) == 527)
+}
+test "drawing again" {
+    let mean = fn(xs: []f64) -> f64 {
+        let m = stats.mean(xs)
+        return if m == null { 0.0 } else { m }
+    }
+    var r = rand.Rng.new(1)
+    var (xs, ys) = ([0.0; 40], [0.0; 40])
+    loop i in 0..40 {
+        xs[i] = r.next_f64()
+        ys[i] = r.next_f64() + 0.3
+    }
+    let b = bootstrap(&testing.alloc, xs[..], mean, 0.95, 2000, 1)
+    let t = one(xs[..], 0.0, 0.95)
+    assert(b != null && t != null && math.abs(b.0 - t.lo) < 0.02 && math.abs(b.1 - t.hi) < 0.02)
+    assert(shuffled(&testing.alloc, xs[..], ys[..], mean, 1000, 1) < 0.01 && shuffled(&testing.alloc, A[..], A[..], mean, 1000, 1) > 0.9)
+    let p = shuffled(&testing.alloc, A[..], B[..], mean, 5000, 1)
+    assert(p > 0.05 && p < 0.12)
+}
+test "many questions" {
+    var (a, b) = ([0.0; 4], [0.0; 4])
+    let p = [0.01, 0.04, 0.03, 0.005]
+    holm(&testing.alloc, p[..], a[..])
+    few_false(&testing.alloc, p[..], b[..])
+    assert(near(a[0], 0.03, 1e-12) && near(a[1], 0.06, 1e-12) && near(a[2], 0.06, 1e-12) && near(a[3], 0.02, 1e-12))
+    assert(near(b[0], 0.02, 1e-12) && near(b[1], 0.04, 1e-12) && near(b[2], 0.04, 1e-12) && near(b[3], 0.02, 1e-12))
+}

@@ -1,0 +1,651 @@
+//! The shape that lies nearest to points, and the move that takes one set of points to another: for measured things, scans, and lining one picture or model up with another.
+//!
+//!     let l = fit.line(points[..], null)              // ?Fit[Line]: l.shape, and l.off, the root of the mean square of the distances
+//!     let m = fit.motion(from[..], to[..], null, false)   // the turn and place nearest to taking each to its partner: m.shape.at(p)
+//!     let p = fit.plane_among(alloc, points[..], 0.01, 1, belongs[..])    // where many of the points are no part of it
+//!
+//! Nearest is by the least sum of the squares of the distances, which is right for small errors in every direction alike; a point far from the rest pulls hard. Where some do not belong use `..._among`: it
+//! tries shapes through a few points drawn by lot from the `seed`, keeps the one that most lie `near`, and fits it to those (*RANSAC*).
+//!
+//! `weights`, if given, says for each point how much it counts: 0 leaves it out. Null comes back where the points do not settle it, such as a plane through points on a line. All is worked out in `f64` about
+//! the middle of the points, so that where they lie costs no digits.
+
+use std.math
+use std.mem
+use std.rand
+use kit.math.matrix.small
+use kit.math.shape
+
+/// `off` is the root of the mean square of what the points miss it by.
+up type Fit[S] = { shape: S, off: f64 }
+/// A turn, stretch or slant and then a step: `axes[i]` is where the axis `i` goes.
+up type Map[T, N: i64] = { axes: [N][N]T, by: [N]T }
+up fn Map.at[T, N: i64](m: Map[T, N], p: [N]T) -> [N]T { return math.mul(m.axes, p) + m.by }
+
+fn wide[T, N: i64](p: [N]T) -> [N]f64 {
+    var o: [N]f64 = [0.0; N]
+    loop i in 0..N { o[i] = p[i] as f64 }
+    return o
+}
+fn narrow[T, N: i64](p: [N]f64) -> [N]T {
+    var o: [N]T = [0.0 as T; N]
+    loop i in 0..N { o[i] = p[i] as T }
+    return o
+}
+fn weight[T](weights: ?[]T, i: i64) -> f64 { return if weights == null { 1.0 } else { weights[i] as f64 } }
+// All weight there is, and the middle of the points by it.
+fn middle[T, N: i64](points: [][N]T, weights: ?[]T) -> (f64, [N]f64) {
+    var all = 0.0
+    var sum: [N]f64 = [0.0; N]
+    loop i in 0..points.len {
+        let w = weight(weights, i)
+        // One without weight is passed over: `among` gives it to nearly all.
+        if w == 0.0 { continue }
+        all += w
+        sum += wide(points[i]) * w
+    }
+    return (all, if all > 0.0 { sum / all } else { sum })
+}
+// The sum of w b a^t, about the middles: column i is what goes with the i-th number of `a`.
+fn spread[T, N: i64](a: [][N]T, at: [N]f64, b: [][N]T, to: [N]f64, weights: ?[]T) -> [N][N]f64 {
+    var m: [N][N]f64 = [[0.0; N]; N]
+    loop i in 0..a.len {
+        let w = weight(weights, i)
+        if w == 0.0 { continue }
+        let (p, q) = (wide(a[i]) - at, (wide(b[i]) - to) * w)
+        loop c in 0..N { m[c] += q * p[c] }
+    }
+    return m
+}
+// Below this share of the longest direction another is but what rounding left.
+let FLAT: f64 = 1e-14
+
+// ---------------------------------------------------------------------------
+// Shapes
+// ---------------------------------------------------------------------------
+
+/// From where the first of the points stands beside it to where the last does.
+up fn line[T, N: i64](points: [][N]T, weights: ?[]T) -> ?Fit[shape.Line[T, N]] {
+    let (all, at) = middle(points, weights)
+    let e = small.eigen_symmetric(spread(points, at, points, at, weights))
+    if !(e.values[0] > 0.0) { return null }
+    // The misses by themselves: the lesser values of `e` have lost half their digits to the largest.
+    var (lo, hi, rest) = (math.INF, -math.INF, 0.0)
+    loop i in 0..points.len {
+        let w = weight(weights, i)
+        if w > 0.0 {
+            let p = wide(points[i]) - at
+            let s = math.dot(p, e.vectors[0])
+            let d = p - e.vectors[0] * s
+            lo = math.min(lo, s)
+            hi = math.max(hi, s)
+            rest += w * math.dot(d, d)
+        }
+    }
+    return Fit[shape.Line[T, N]] { shape: shape.Line[T, N] { from: narrow[T, N](at + e.vectors[0] * lo), to: narrow[T, N](at + e.vectors[0] * hi) }, off: math.sqrt(rest / all) }
+}
+/// Which of its two sides the normal is on says nothing.
+up fn plane[T](points: [][3]T, weights: ?[]T) -> ?Fit[shape.Plane[T]] {
+    let (all, at) = middle(points, weights)
+    let e = small.eigen_symmetric(spread(points, at, points, at, weights))
+    if !(e.values[1] > FLAT * e.values[0]) { return null }
+    let n = math.normalize(e.vectors[2])
+    var rest = 0.0
+    loop i in 0..points.len {
+        let w = weight(weights, i)
+        if w == 0.0 { continue }
+        let d = math.dot(wide(points[i]) - at, n)
+        rest += w * d * d
+    }
+    return Fit[shape.Plane[T]] { shape: shape.Plane[T] { normal: narrow[T, 3](n), offset: math.dot(n, at) as T }, off: math.sqrt(rest / all) }
+}
+
+// Of points about their middle and a place: how far on average, the sum of the squares of what each is off that, the slope of it and how it bends.
+type Round[N: i64] = { radius: f64, sum: f64, slope: [N]f64, bend: [N][N]f64 }
+fn round_about[T, N: i64](points: [][N]T, weights: ?[]T, all: f64, at: [N]f64, c: [N]f64) -> Round[N] {
+    var r = Round[N] { radius: 0.0, sum: 0.0, slope: [0.0; N], bend: [[0.0; N]; N] }
+    var mean: [N]f64 = [0.0; N]
+    // Counted from the first one's distance, so that the squares keep their digits.
+    var (square, first) = (0.0, if points.len > 0 { math.distance(c, wide(points[0]) - at) } else { 0.0 })
+    loop i in 0..points.len {
+        let w = weight(weights, i)
+        if w == 0.0 { continue }
+        let d = c - (wide(points[i]) - at)
+        let far = math.norm(d)
+        let u = if far > 0.0 { d / far } else { d }
+        r.radius += w * (far - first)
+        square += w * (far - first) * (far - first)
+        mean += u * w
+        r.slope += d * w
+        loop k in 0..N { r.bend[k] += u * (w * u[k]) }
+    }
+    r.radius /= all
+    r.sum = math.max(square - all * r.radius * r.radius, 0.0)
+    r.radius += first
+    mean = mean / all
+    r.slope = r.slope - mean * (all * r.radius)
+    loop k in 0..N { r.bend[k] -= mean * (all * mean[k]) }
+    return r
+}
+/// A circle of points in the plane, a ball in space.
+up fn ball[T, N: i64](points: [][N]T, weights: ?[]T) -> ?Fit[shape.Ball[T, N]] {
+    let (all, at) = middle(points, weights)
+    let m = spread(points, at, points, at, weights)
+    let e = small.eigen_symmetric(m)
+    if !(e.values[N - 1] > FLAT * e.values[0]) { return null }
+    // The one whose square misses least, which is straight equations, and from there by steps to the nearest.
+    var cubes: [N]f64 = [0.0; N]
+    loop i in 0..points.len {
+        let w = weight(weights, i)
+        if w == 0.0 { continue }
+        let p = wide(points[i]) - at
+        cubes += p * (0.5 * w * math.dot(p, p))
+    }
+    var c: [N]f64 = [0.0; N]
+    loop i in 0..N { c += e.vectors[i] * (math.dot(e.vectors[i], cubes) / e.values[i]) }
+    var r = round_about(points, weights, all, at, c)
+    var damp = 1e-4
+    loop _ in 0..100 {
+        var b = r.bend
+        loop k in 0..N { b[k][k] += damp * (b[k][k] + 1e-12 * all) }
+        let l = small.Lu.of(b)
+        if l == null { break }
+        var solver = l
+        let step = solver.solve(r.slope)
+        let next = round_about(points, weights, all, at, c - step)
+        let gain = r.sum - next.sum
+        if gain >= 0.0 {
+            c = c - step
+            r = next
+            damp *= 0.1
+        } else { damp *= 10.0 }
+        if math.norm(step) <= 1e-13 * r.radius || gain >= 0.0 && gain <= 1e-15 * r.sum || damp > 1e12 { break }
+    }
+    if !math.is_finite(r.radius) { return null }
+    return Fit[shape.Ball[T, N]] { shape: shape.Ball[T, N] { middle: narrow[T, N](at + c), radius: r.radius as T }, off: math.sqrt(r.sum / all) }
+}
+
+// ---------------------------------------------------------------------------
+// Moves
+// ---------------------------------------------------------------------------
+
+fn left_over[T, N: i64](from: [][N]T, to: [][N]T, weights: ?[]T, all: f64, axes: [N][N]f64, by: [N]f64) -> f64 {
+    var sum = 0.0
+    loop i in 0..from.len {
+        let w = weight(weights, i)
+        if w == 0.0 { continue }
+        let d = math.mul(axes, wide(from[i])) + by - wide(to[i])
+        sum += w * math.dot(d, d)
+    }
+    return math.sqrt(sum / all)
+}
+fn mapped[T, N: i64](from: [][N]T, to: [][N]T, weights: ?[]T, all: f64, axes: [N][N]f64, by: [N]f64) -> Fit[Map[T, N]] {
+    var o = Map[T, N] { axes: [narrow[T, N](by); N], by: narrow[T, N](by) }
+    loop i in 0..N { o.axes[i] = narrow[T, N](axes[i]) }
+    return Fit[Map[T, N]] { shape: o, off: left_over(from, to, weights, all, axes, by) }
+}
+/// The turn, step and, where `scaled`, one scale that take each of `from` nearest to its partner in `to` (Kabsch's and Umeyama's). Never a mirroring. The length of an axis of it is the scale; for a `Quat`
+/// take `Quat.from_matrix` of the axes. Points on one line leave the turn about that line open, and it is any.
+up fn motion[T, N: i64](from: [][N]T, to: [][N]T, weights: ?[]T, scaled: bool) -> ?Fit[Map[T, N]] {
+    assert(from.len == to.len)
+    let (all, a) = middle(from, weights)
+    let (_, b) = middle(to, weights)
+    if !(all > 0.0) { return null }
+    let p = small.polar(spread(from, a, to, b, weights))
+    var axes = p.turn
+    if scaled {
+        var (stretch, size) = (0.0, 0.0)
+        loop i in 0..N { stretch += p.stretch[i][i] }
+        loop i in 0..from.len {
+            let w = weight(weights, i)
+            if w == 0.0 { continue }
+            let d = wide(from[i]) - a
+            size += w * math.dot(d, d)
+        }
+        if !(size > 0.0) { return null }
+        loop i in 0..N { axes[i] = axes[i] * (stretch / size) }
+    }
+    return mapped(from, to, weights, all, axes, b - math.mul(axes, a))
+}
+/// Any straight map, which may also stretch, slant and mirror (*affine*). It takes `N + 1` pairs that do not lie flat.
+up fn affine[T, N: i64](from: [][N]T, to: [][N]T, weights: ?[]T) -> ?Fit[Map[T, N]] {
+    assert(from.len == to.len)
+    let (all, a) = middle(from, weights)
+    let (_, b) = middle(to, weights)
+    let e = small.eigen_symmetric(spread(from, a, from, a, weights))
+    if !(e.values[N - 1] > FLAT * e.values[0]) { return null }
+    let cross = spread(from, a, to, b, weights)
+    // cross times the inverse of the spread of `from`.
+    var axes: [N][N]f64 = [[0.0; N]; N]
+    loop i in 0..N {
+        let v = math.mul(cross, e.vectors[i]) / e.values[i]
+        loop c in 0..N { axes[c] += v * e.vectors[i][c] }
+    }
+    return mapped(from, to, weights, all, axes, b - math.mul(axes, a))
+}
+
+/// Where a map of the plane by a matrix of 3 takes `p`: how one picture of something flat goes over into another.
+up fn projected[T](m: [3][3]T, p: [2]T) -> [2]T {
+    let v = m[0] * p[0] + m[1] * p[1] + m[2]
+    return [v[0] / v[2], v[1] / v[2]]
+}
+// Pairs about 0 and of size 1, without which most digits go (Hartley's).
+type Pairs[T] = { from: [][2]T, to: [][2]T, weights: ?[]T, a: [2]f64, b: [2]f64, by: f64, size: f64 }
+type Steps = { sum: f64, slope: [8]f64, bend: [8][8]f64 }
+// The nine numbers of a map whose products with each pair are 0, as near as can be, are the least direction of this.
+fn Pairs.straight[T](s: *Pairs[T]) -> [9][9]f64 {
+    var m: [9][9]f64 = [[0.0; 9]; 9]
+    loop i in 0..s.from.len {
+        let w = weight(s.weights, i)
+        if w == 0.0 { continue }
+        let (p, q) = ((wide(s.from[i]) - s.a) * s.by, (wide(s.to[i]) - s.b) * s.size)
+        loop c in 0..2 {
+            var row: [9]f64 = [0.0; 9]
+            row[c] = p[0]
+            row[3 + c] = p[1]
+            row[6 + c] = 1.0
+            row[2] = -q[c] * p[0]
+            row[5] = -q[c] * p[1]
+            row[8] = -q[c]
+            loop k in 0..9 { m[k] += row * (w * row[k]) }
+        }
+    }
+    return m
+}
+// The squares of the distances for a map whose last number is 1, their slope and how they bend.
+fn Pairs.steps[T](s: *Pairs[T], x: [8]f64) -> Steps {
+    var o = Steps { sum: 0.0, slope: [0.0; 8], bend: [[0.0; 8]; 8] }
+    loop i in 0..s.from.len {
+        let w = weight(s.weights, i)
+        if w == 0.0 { continue }
+        let (p, q) = ((wide(s.from[i]) - s.a) * s.by, (wide(s.to[i]) - s.b) * s.size)
+        let u = 1.0 / (x[2] * p[0] + x[5] * p[1] + 1.0)
+        loop c in 0..2 {
+            let f = (x[c] * p[0] + x[3 + c] * p[1] + x[6 + c]) * u
+            var row: [8]f64 = [0.0; 8]
+            row[c] = p[0] * u
+            row[3 + c] = p[1] * u
+            row[6 + c] = u
+            row[2] = -f * p[0] * u
+            row[5] = -f * p[1] * u
+            let miss = f - q[c]
+            o.sum += w * miss * miss
+            o.slope += row * (w * miss)
+            loop k in 0..8 { o.bend[k] += row * (w * row[k]) }
+        }
+    }
+    return o
+}
+/// The map by a matrix of 3 (*homography*) that takes `from` nearest to `to`: at least 4 pairs, no 3 of them on a line.
+up fn projective[T](from: [][2]T, to: [][2]T, weights: ?[]T) -> ?Fit[[3][3]T] {
+    assert(from.len == to.len)
+    let (all, a) = middle(from, weights)
+    let (_, b) = middle(to, weights)
+    var (p2, q2, used) = (0.0, 0.0, 0)
+    loop i in 0..from.len {
+        let w = weight(weights, i)
+        if w == 0.0 { continue }
+        let (p, q) = (wide(from[i]) - a, wide(to[i]) - b)
+        p2 += w * math.dot(p, p)
+        q2 += w * math.dot(q, q)
+        used += 1
+    }
+    if used < 4 || !(p2 > 0.0 && q2 > 0.0) { return null }
+    var s = Pairs[T] { from, to, weights, a, b, by: math.sqrt(2.0 * all / p2), size: math.sqrt(2.0 * all / q2) }
+    let e = small.eigen_symmetric(s.straight())
+    // One answer only, and one that leaves the middle where it can be seen.
+    if !(e.values[7] > FLAT * e.values[0]) { return null }
+    let v = e.vectors[8]
+    if math.abs(v[8]) < 1e-9 { return null }
+    var x: [8]f64 = [0.0; 8]
+    loop k in 0..8 { x[k] = v[k] / v[8] }
+    // And from there to where the distances themselves are least.
+    var r = s.steps(x)
+    var damp = 1e-4
+    loop _ in 0..50 {
+        var m = r.bend
+        loop k in 0..8 { m[k][k] += damp * (m[k][k] + 1e-12 * all) }
+        let l = small.Lu.of(m)
+        if l == null { break }
+        var solver = l
+        let step = solver.solve(r.slope)
+        let next = s.steps(x - step)
+        let gain = r.sum - next.sum
+        if gain >= 0.0 {
+            x = x - step
+            r = next
+            damp *= 0.1
+        } else { damp *= 10.0 }
+        if math.norm(step) <= 1e-13 * math.norm(x) || gain >= 0.0 && gain <= 1e-14 * r.sum || !(damp < 1e12) { break }
+    }
+    let (by, size) = (s.by, s.size)
+    // Back to the places as they were.
+    let inner: [3][3]f64 = [[x[0], x[1], x[2]], [x[3], x[4], x[5]], [x[6], x[7], 1.0]]
+    let first: [3][3]f64 = [[by, 0.0, 0.0], [0.0, by, 0.0], [-a[0] * by, -a[1] * by, 1.0]]
+    let last: [3][3]f64 = [[1.0 / size, 0.0, 0.0], [0.0, 1.0 / size, 0.0], [b[0], b[1], 1.0]]
+    var h = math.mul(math.mul(last, inner), first)
+    if !(math.abs(math.determinant(h)) > 0.0) { return null }
+    if math.abs(h[2][2]) > 1e-12 * (math.norm(h[0]) + math.norm(h[1])) {
+        let d = h[2][2]
+        loop i in 0..3 { h[i] = h[i] / d }
+    }
+    var sum = 0.0
+    loop i in 0..from.len {
+        let w = weight(weights, i)
+        if w == 0.0 { continue }
+        let d = projected(h, wide(from[i])) - wide(to[i])
+        sum += w * math.dot(d, d)
+    }
+    return Fit[[3][3]T] { shape: [narrow[T, 3](h[0]), narrow[T, 3](h[1]), narrow[T, 3](h[2])], off: math.sqrt(sum / all) }
+}
+
+// ---------------------------------------------------------------------------
+// Where some do not belong
+// ---------------------------------------------------------------------------
+
+// Each shape with the points it is to go by, for `among`.
+up type Lines[T, N: i64] = { points: [][N]T, got: shape.Line[T, N], off: f64 }
+up fn Lines.fit_to[T, N: i64](f: *Lines[T, N], weights: []T) -> bool {
+    let g = line(f.points, weights)
+    if g == null { return false }
+    f.got = g.shape
+    f.off = g.off
+    return true
+}
+up fn Lines.miss_at[T, N: i64](f: *Lines[T, N], i: i64) -> f64 {
+    let (p, l) = (wide(f.points[i]), f.got)
+    let (a, along) = (wide(l.from), math.normalize(wide(l.to) - wide(l.from)))
+    let d = p - a
+    return math.norm(d - along * math.dot(d, along))
+}
+up type Planes[T] = { points: [][3]T, got: shape.Plane[T], off: f64 }
+up fn Planes.fit_to[T](f: *Planes[T], weights: []T) -> bool {
+    let g = plane(f.points, weights)
+    if g == null { return false }
+    f.got = g.shape
+    f.off = g.off
+    return true
+}
+up fn Planes.miss_at[T](f: *Planes[T], i: i64) -> f64 { return math.abs(math.dot(wide(f.got.normal), wide(f.points[i])) - f.got.offset as f64) }
+up type Balls[T, N: i64] = { points: [][N]T, got: shape.Ball[T, N], off: f64 }
+up fn Balls.fit_to[T, N: i64](f: *Balls[T, N], weights: []T) -> bool {
+    let g = ball(f.points, weights)
+    if g == null { return false }
+    f.got = g.shape
+    f.off = g.off
+    return true
+}
+up fn Balls.miss_at[T, N: i64](f: *Balls[T, N], i: i64) -> f64 { return math.abs(math.distance(wide(f.points[i]), wide(f.got.middle)) - f.got.radius as f64) }
+up type Motions[T, N: i64] = { from: [][N]T, to: [][N]T, scaled: bool, got: Map[T, N], off: f64 }
+up fn Motions.fit_to[T, N: i64](f: *Motions[T, N], weights: []T) -> bool {
+    let g = motion(f.from, f.to, weights, f.scaled)
+    if g == null { return false }
+    f.got = g.shape
+    f.off = g.off
+    return true
+}
+up fn Motions.miss_at[T, N: i64](f: *Motions[T, N], i: i64) -> f64 { return math.distance(wide(f.got.at(f.from[i])), wide(f.to[i])) }
+up type Affines[T, N: i64] = { from: [][N]T, to: [][N]T, got: Map[T, N], off: f64 }
+up fn Affines.fit_to[T, N: i64](f: *Affines[T, N], weights: []T) -> bool {
+    let g = affine(f.from, f.to, weights)
+    if g == null { return false }
+    f.got = g.shape
+    f.off = g.off
+    return true
+}
+up fn Affines.miss_at[T, N: i64](f: *Affines[T, N], i: i64) -> f64 { return math.distance(wide(f.got.at(f.from[i])), wide(f.to[i])) }
+up type Projectives[T] = { from: [][2]T, to: [][2]T, got: [3][3]T, off: f64 }
+up fn Projectives.fit_to[T](f: *Projectives[T], weights: []T) -> bool {
+    let g = projective(f.from, f.to, weights)
+    if g == null { return false }
+    f.got = g.shape
+    f.off = g.off
+    return true
+}
+up fn Projectives.miss_at[T](f: *Projectives[T], i: i64) -> f64 { return math.distance(projected([wide(f.got[0]), wide(f.got[1]), wide(f.got[2])], wide(f.from[i])), wide(f.to[i])) }
+
+/// What the `..._among` go by, for a shape of your own. `f.fit_to(weights: []T) -> bool` fits it to the points that have a weight and says whether they settle it, `f.miss_at(i) -> f64` is how far the point `i`
+/// then lies from it. Of `count` points it draws `few` by lot, so often that with one of them wrong each time is less likely than one in ten thousand by how many belong, but no more than 20,000 times. `f` ends as
+/// it was for the most points `near` it, each counting by how near it is; `belongs` says which those are. False where no draw settled it. The same `seed` gives the same.
+up fn among[T, F](alloc: mem.Allocator, f: *F, count: i64, few: i64, near: T, seed: u64, belongs: []bool) -> bool {
+    assert(belongs.len == count && few > 0)
+    if count < few { return false }
+    let room = mem.alloc_array[T](alloc, 2 * count)
+    defer mem.free_array[T](alloc, room, 2 * count)
+    let (weights, best) = (room[0..count], room[count..2 * count])
+    loop i in 0..count { weights[i] = 0.0 as T }
+    let drawn = mem.alloc_array[i64](alloc, few)
+    defer mem.free_array[i64](alloc, drawn, few)
+    var rng = rand.Rng.new(seed)
+    let within = (near as f64) * (near as f64)
+    var (least, most, tries) = (math.INF, 20000, 0)
+    // Marks what lies near in `to`, and gives what the misses cost: their squares, and the limit's for all beyond it.
+    let judged = fn(f: *F, to: []T, within: f64, least: f64) -> (f64, i64) {
+        var (cost, n) = (0.0, 0)
+        loop i in 0..to.len {
+            let d = f.miss_at(i)
+            let square = d * d
+            let inside = square <= within
+            cost += if inside { square } else { within }
+            n += inside as i64
+            to[i] = if inside { 1.0 as T } else { 0.0 as T }
+            // Worse than the best already.
+            if cost > least { break }
+        }
+        return (cost, n)
+    }
+    loop tries < most {
+        tries += 1
+        var k = 0
+        loop k < few {
+            let i = rng.next_range(0, count)
+            if weights[i] == 0.0 as T {
+                weights[i] = 1.0 as T
+                drawn[k] = i
+                k += 1
+            }
+        }
+        let fine = f.fit_to(weights)
+        loop i in 0..few { weights[drawn[i]] = 0.0 as T }
+        if !fine { continue }
+        var (cost, n) = judged(f, weights, within, least)
+        if cost < least {
+            // Fitted to all of those it is mostly better at once.
+            if f.fit_to(weights) {
+                let (again, m) = judged(f, best, within, cost)
+                if again < cost {
+                    cost = again
+                    n = m
+                    loop i in 0..count { weights[i] = best[i] }
+                }
+            }
+            least = cost
+            loop i in 0..count { best[i] = weights[i] }
+            let good = math.pow(n as f64 / count as f64, few as f64)
+            most = if good >= 1.0 { tries } else { math.min(20000.0, math.ceil(-9.21 / math.log1p(-good))) as i64 }
+        }
+        loop i in 0..count { weights[i] = 0.0 as T }
+    }
+    if least == math.INF { return false }
+    // Till the points it is fitted to are those that lie near it.
+    loop _ in 0..20 {
+        if !f.fit_to(best) { return false }
+        let _ = judged(f, weights, within, math.INF)
+        var same = true
+        loop i in 0..count {
+            if weights[i] != best[i] { same = false }
+            best[i] = weights[i]
+        }
+        if same { break }
+    }
+    loop i in 0..count { belongs[i] = best[i] != 0.0 as T }
+    return true
+}
+
+/// The line that most points lie `near`.
+up fn line_among[T, N: i64](alloc: mem.Allocator, points: [][N]T, near: T, seed: u64, belongs: []bool) -> ?Fit[shape.Line[T, N]] {
+    var f = Lines[T, N] { points, got: shape.Line[T, N] { from: [0.0 as T; N], to: [0.0 as T; N] }, off: 0.0 }
+    if !among(alloc, &f, points.len, 2, near, seed, belongs) { return null }
+    return Fit[shape.Line[T, N]] { shape: f.got, off: f.off }
+}
+/// The plane that most points lie `near`.
+up fn plane_among[T](alloc: mem.Allocator, points: [][3]T, near: T, seed: u64, belongs: []bool) -> ?Fit[shape.Plane[T]] {
+    var f = Planes[T] { points, got: shape.Plane[T] { normal: [0.0 as T; 3], offset: 0.0 as T }, off: 0.0 }
+    if !among(alloc, &f, points.len, 3, near, seed, belongs) { return null }
+    return Fit[shape.Plane[T]] { shape: f.got, off: f.off }
+}
+/// The circle or ball that most points lie `near` the edge of.
+up fn ball_among[T, N: i64](alloc: mem.Allocator, points: [][N]T, near: T, seed: u64, belongs: []bool) -> ?Fit[shape.Ball[T, N]] {
+    var f = Balls[T, N] { points, got: shape.Ball[T, N] { middle: [0.0 as T; N], radius: 0.0 as T }, off: 0.0 }
+    if !among(alloc, &f, points.len, N + 1, near, seed, belongs) { return null }
+    return Fit[shape.Ball[T, N]] { shape: f.got, off: f.off }
+}
+/// The turn, step and scale that brings most pairs `near` each other.
+up fn motion_among[T, N: i64](alloc: mem.Allocator, from: [][N]T, to: [][N]T, scaled: bool, near: T, seed: u64, belongs: []bool) -> ?Fit[Map[T, N]] {
+    var f = Motions[T, N] { from, to, scaled, got: Map[T, N] { axes: [[0.0 as T; N]; N], by: [0.0 as T; N] }, off: 0.0 }
+    if !among(alloc, &f, from.len, N, near, seed, belongs) { return null }
+    return Fit[Map[T, N]] { shape: f.got, off: f.off }
+}
+/// The straight map that brings most pairs `near` each other.
+up fn affine_among[T, N: i64](alloc: mem.Allocator, from: [][N]T, to: [][N]T, near: T, seed: u64, belongs: []bool) -> ?Fit[Map[T, N]] {
+    var f = Affines[T, N] { from, to, got: Map[T, N] { axes: [[0.0 as T; N]; N], by: [0.0 as T; N] }, off: 0.0 }
+    if !among(alloc, &f, from.len, N + 1, near, seed, belongs) { return null }
+    return Fit[Map[T, N]] { shape: f.got, off: f.off }
+}
+/// The map of the plane that brings most pairs `near` each other.
+up fn projective_among[T](alloc: mem.Allocator, from: [][2]T, to: [][2]T, near: T, seed: u64, belongs: []bool) -> ?Fit[[3][3]T] {
+    var f = Projectives[T] { from, to, got: [[0.0 as T; 3]; 3], off: 0.0 }
+    if !among(alloc, &f, from.len, 4, near, seed, belongs) { return null }
+    return Fit[[3][3]T] { shape: f.got, off: f.off }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use kit.math.quat
+
+test fn some(r: *rand.Rng) -> f64 { return r.next_f64() * 2.0 - 1.0 }
+test fn far(a: f64, b: f64) -> f64 { return math.abs(a - b) }
+test "shapes through points that lie on them" {
+    var r = rand.Rng.new(1)
+    loop _ in 0..200 {
+        let (at, along) = ([some(&r) * 1000.0, some(&r), some(&r)], math.normalize([some(&r), some(&r), some(&r)]))
+        let size = 0.1 + r.next_f64() * 5.0
+        var (a, b, c, d) = ([[0.0; 3]; 20], [[0.0; 3]; 20], [[0.0; 3]; 20], [[0.0; 2]; 20])
+        let side = math.normalize(math.cross(along, [0.3, 0.5, 0.7]))
+        let up_ = math.cross(along, side)
+        loop i in 0..20 {
+            a[i] = at + along * (i as f64 - 3.0)
+            b[i] = at + side * some(&r) + up_ * some(&r)
+            // A part of a ball and of a circle only.
+            c[i] = at + math.normalize([some(&r), some(&r), 1.5]) * size
+            let (s, k) = math.sin_cos(some(&r))
+            d[i] = [at[0] + s * size, at[1] + k * size]
+        }
+        let (l, p, q, o) = (line(a[..], null), plane(b[..], null), ball(c[..], null), ball(d[..], null))
+        assert(l != null && p != null && q != null && o != null)
+        assert(l.off < 1e-7 && math.min(math.distance(l.shape.from, a[0]), math.distance(l.shape.to, a[0])) < 1e-7 && far(math.distance(l.shape.from, l.shape.to), 19.0) < 1e-9)
+        assert(p.off < 1e-7 && far(math.abs(math.dot(p.shape.normal, along)), 1.0) < 1e-12 && far(math.dot(p.shape.normal, at), p.shape.offset) < 1e-9)
+        assert(q.off < 1e-7 && math.distance(q.shape.middle, at) < 1e-8 && far(q.shape.radius, size) < 1e-8)
+        assert(o.off < 1e-7 && math.distance(o.shape.middle, [at[0], at[1]]) < 1e-8 && far(o.shape.radius, size) < 1e-8)
+    }
+    let same: [5][3]f64 = [[1.0, 2.0, 3.0]; 5]
+    assert(line(same[..], null) == null && plane([[0.0, 0.0, 0.0], [1.0, 1.0, 1.0], [3.0, 3.0, 3.0]][..], null) == null && ball([[0.0, 0.0], [1.0, 1.0], [2.0, 2.0]][..], null) == null)
+}
+test "the least there is, where they do not" {
+    var r = rand.Rng.new(2)
+    loop _ in 0..30 {
+        var p: [30][2]f64 = [[0.0; 2]; 30]
+        var w: [30]f64 = [0.0; 30]
+        loop i in 0..30 {
+            let (s, c) = math.sin_cos(some(&r) * 2.0)
+            p[i] = [s * 3.0 + some(&r) * 0.4, c * 3.0 + some(&r) * 0.4]
+            w[i] = r.next_f64()
+        }
+        let of = fn(p: [][2]f64, w: []f64, c: [2]f64, radius: f64) -> f64 {
+            var sum = 0.0
+            loop i in 0..p.len {
+                let d = math.distance(p[i], c) - radius
+                sum += w[i] * d * d
+            }
+            return sum
+        }
+        let got = ball(p[..], w[..])
+        assert(got != null)
+        let b = got.shape
+        let here = of(p[..], w[..], b.middle, b.radius)
+        // No step to any side gives less.
+        loop h in [[1e-3, 0.0, 0.0], [-1e-3, 0.0, 0.0], [0.0, 1e-3, 0.0], [0.0, -1e-3, 0.0], [0.0, 0.0, 1e-3], [0.0, 0.0, -1e-3]][..] { assert(of(p[..], w[..], b.middle + [h[0], h[1]], b.radius + h[2]) > here) }
+        var all = 0.0
+        loop x in w[..] { all += x }
+        assert(far(got.off, math.sqrt(here / all)) < 1e-9)
+    }
+}
+test "moves" {
+    var r = rand.Rng.new(3)
+    loop round in 0..100 {
+        let q = quat.Quat.about(math.normalize([some(&r), some(&r), some(&r)]), some(&r) * 3.0).to_matrix()
+        let (by, scale) = ([some(&r) * 100.0, some(&r), some(&r)], 0.2 + r.next_f64())
+        let slant: [3][3]f64 = [[some(&r), some(&r), 1.0], [some(&r), -1.0, some(&r)], [2.0, some(&r), some(&r)]]
+        let view: [3][3]f64 = [[1.0 + some(&r) * 0.3, some(&r), 0.2 * some(&r)], [some(&r), 1.5, 0.2 * some(&r)], [some(&r) * 9.0, some(&r) * 9.0, 1.0]]
+        let n = if round < 50 { 4 } else { 12 }
+        var (from, a, b, c, flat, seen) = ([[0.0; 3]; 12], [[0.0; 3]; 12], [[0.0; 3]; 12], [[0.0; 3]; 12], [[0.0; 2]; 12], [[0.0; 2]; 12])
+        loop i in 0..n {
+            from[i] = [some(&r), some(&r), some(&r) + 50.0]
+            a[i] = math.mul(q, from[i]) + by
+            b[i] = math.mul(q, from[i]) * scale + by
+            c[i] = math.mul(slant, from[i]) + by
+            // Round about, so that no three lie on a line.
+            let (s, k) = math.sin_cos(i as f64 * math.TAU / n as f64 + 0.3 * some(&r))
+            flat[i] = [s, k] * (1.0 + 0.1 * r.next_f64())
+            seen[i] = projected(view, flat[i])
+        }
+        let (m, s, l, h) = (motion(from[0..n], a[0..n], null, false), motion(from[0..n], b[0..n], null, true), affine(from[0..n], c[0..n], null), projective(flat[0..n], seen[0..n], null))
+        assert(m != null && s != null && l != null && h != null)
+        assert(m.off < 1e-10 && s.off < 1e-10 && l.off < 1e-9 && h.off < 1e-10)
+        loop i in 0..3 { assert(math.distance(m.shape.axes[i], q[i]) < 1e-8 && far(math.norm(s.shape.axes[i]), scale) < 1e-9 && math.distance(l.shape.axes[i], slant[i]) < 1e-6 && math.distance(h.shape[i], view[i]) < 1e-6) }
+    }
+    // Of points and their mirror image it gives a turn all the same.
+    let p: [4][3]f64 = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 3.0]]
+    var o = p
+    loop i in 0..4 { o[i][0] = -p[i][0] }
+    let t = motion(p[..], o[..], null, false)
+    assert(t != null && far(math.determinant(t.shape.axes), 1.0) < 1e-12)
+}
+test "where half do not belong" {
+    var r = rand.Rng.new(4)
+    var (p, flat, seen, from, to) = ([[0.0 as f32; 3]; 200], [[0.0; 2]; 200], [[0.0; 2]; 200], [[0.0; 2]; 200], [[0.0; 2]; 200])
+    var belongs: [200]bool = [false; 200]
+    let view: [3][3]f64 = [[1.1, 0.2, 0.05], [-0.3, 0.9, 0.1], [3.0, 4.0, 1.0]]
+    loop i in 0..200 {
+        let off = [some(&r) * 0.003, some(&r) * 0.003]
+        p[i] = [some(&r) as f32 * 5.0, some(&r) as f32 * 5.0, 1.0 + some(&r) as f32 * 0.003]
+        flat[i] = [some(&r), some(&r)]
+        let (s, c) = math.sin_cos(some(&r) * 3.0)
+        from[i] = [2.0 + s * 1.5, 1.0 + c * 1.5] + off
+        seen[i] = projected(view, flat[i]) + off
+        to[i] = [flat[i][1] + 5.0, -flat[i][0]] + off
+        if i % 2 == 1 {
+            p[i][2] = some(&r) as f32 * 5.0
+            seen[i] = [some(&r) * 5.0, some(&r) * 5.0]
+            from[i] = [some(&r) * 5.0, some(&r) * 5.0]
+            to[i] = seen[i]
+        }
+    }
+    let a = plane_among(&mem.heap, p[..], 0.005, 7, belongs[..])
+    assert(a != null && far(math.abs(a.shape.normal[2]) as f64, 1.0) < 1e-5 && a.off < 0.003)
+    loop i in 0..100 { assert(belongs[2 * i]) }
+    let b = ball_among(&mem.heap, from[..], 0.005, 7, belongs[..])
+    assert(b != null && math.distance(b.shape.middle, [2.0, 1.0]) < 2e-3 && far(b.shape.radius, 1.5) < 2e-3)
+    let c = projective_among(&mem.heap, flat[..], seen[..], 0.006, 7, belongs[..])
+    assert(c != null && math.distance(c.shape[2], view[2]) < 3e-3)
+    let d = motion_among(&mem.heap, flat[..], to[..], false, 0.006, 7, belongs[..])
+    assert(d != null && math.distance(d.shape.by, [5.0, 0.0]) < 2e-3)
+    let e = affine_among(&mem.heap, flat[..], to[..], 0.006, 7, belongs[..])
+    assert(e != null && math.distance(e.shape.by, [5.0, 0.0]) < 2e-3)
+    loop i in 0..200 { if i % 2 == 0 { from[i] = [some(&r), 0.0] + [2.0, 3.0] } }
+    let l = line_among(&mem.heap, from[..], 0.001, 7, belongs[..])
+    assert(l != null && far(l.shape.from[1], 3.0) < 1e-3 && far(l.shape.to[1], 3.0) < 1e-3)
+    assert(line_among(&mem.heap, from[0..1], 0.1, 7, belongs[0..1]) == null)
+}

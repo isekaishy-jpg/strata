@@ -1,0 +1,454 @@
+//! Failure cases from the second review plus end-to-end integration.
+use std.testing
+use std.env
+use std.mem
+use std.math as m
+use std.fs
+use std.fmt
+use kit.synth.values as v
+use kit.synth.patch_io as io
+use kit.synth.engines as e
+use kit.synth.core as d
+use kit.synth.studio as st
+use kit.synth.sampler as sm
+use kit.synth.parameters as par
+use kit.synth.catalog
+use kit.synth.instrument as ins
+use kit.music.timeline
+use kit.music.performance as perf
+use kit.music.score
+use kit.music.midi
+use kit.music.arrangement as ar
+use kit.music.project
+use kit.music.transport
+use kit.music.bounce
+use kit.dsp.chain as fx
+use kit.dsp.recording as rec
+use kit.sfx.event
+
+let master = "../examples/audio_studio/projects/Foundry.saudio"
+
+let samples = "kit/synth/factory/keys/atrium"
+
+test "unsafe values, unknown directives and malformed score tokens never reach a voice" {
+    var reason = v.Problem {}
+    let invalid = ["SPATCH=2\nengine=additive\nadd_inharm=-1", "add_decay=-1", "fm_r2=-0.01", "kit.pitch=0", "design.feedback=2", "attack=1x", "gain=nan", "patch=A\nbase=WarmRhodes", "SPATCH=3\nSPATCH=2", "route=2,3,1e100", "stack_a.ratio=-2", "nope=42"]
+    loop i in 0..12 {
+        assert(io.checked(invalid[i], &reason) == null)
+    }
+    let a = io.checked("SPATCH=3\ngain=0.12\npatch=WarmRhodes", &reason)
+    let b = io.checked("SPATCH=3\nbase=WarmRhodes\ngain=0.12\npatch=Other", &reason)
+    if a == null || b == null {
+        assert(false)
+        return
+    }
+    assert(m.abs(a.gain - 0.12) < 1.0e-12 && m.abs(b.gain - 0.12) < 1.0e-12 && a.engine != b.engine)
+    assert(score.checked(&testing.alloc, "SSCORE 2\nTRACK T 0 0 1 0\nCONTROL 0 -1 X 1 nonsense 1", &reason) == null)
+    assert(score.checked(&testing.alloc, "SSCORE 2\nTEMPO 0 -3", &reason) == null)
+    loop i in 1..32 {
+        assert(par.find(par.describe(i).name) == i)
+    }
+}
+
+test "formerly inert filters and shapers respond continuously" {
+    var synth = e.PolySynth.init(&testing.alloc, 48000, 4)
+    defer synth.free()
+    synth.fx_enabled = false
+    let ids = [19, 70, 73, 50, 51]
+    var first = [0.0 as f32; 4096]
+    var second = [0.0 as f32; 4096]
+    loop j in 0..5 {
+        var patch = e.preset_by_index(ids[j])
+        loop i in 0..2 {
+            synth.reset()
+            patch.filter_mode = if i == 0 { d.FilterMode.Lowpass } else { d.FilterMode.LadderLP }
+            synth.note_on_patch(patch, 47, 0.86, 0.0)
+            synth.render_frames(if i == 0 { ^first[0] } else { ^second[0] }, 2048, 0)
+        }
+        var diff = 0.0
+        loop i in 0..4096 {
+            diff = m.max(diff, m.abs((first[i] - second[i]) as f64))
+        }
+        assert(diff > 0.000001)
+    }
+    loop j in 0..3 {
+        var shape = st.Shaper {}
+        loop i in 0..256 {
+            let y = shape.process(d.Stereo { l: 0.5 }, st.Drive { amount: if i < 100 { 0.0 } else { 0.0000001 } }, 1 << j)
+            if i >= 96 {
+                assert(m.abs(y.l - 0.5) < 0.0000001)
+            }
+        }
+    }
+}
+
+test "rate-aware reconstruction and the octave pyramid reject the folded 9 kHz tone" {
+    loop k in 0..2 {
+        var sample = sm.SampleData.init_zeros(&testing.alloc, 8192, 1, 48000)
+        defer sample.free()
+        let data = sample.samples
+        if data == null {
+            assert(false)
+            return
+        }
+        let f = if k == 0 { 3000.0 } else { 9000.0 }
+        loop i in 0..8192 {
+            data[i] = (0.5 * m.sin(d.TAU * f * i as f64 / 48000.0)) as f32
+        }
+        loop pass in 0..2 {
+            if pass == 1 {
+                sample.prepare(3)
+            }
+            loop quality in 1..4 {
+                var dot = 0.0
+                loop i in 96..1952 {
+                    let y = sample.read_rate((i * 4) as f64, 4.0, quality)
+                    dot += y.l * m.sin(0.25 * d.TAU * i as f64)
+                }
+                let amplitude = m.abs(dot / 928.0)
+                if k == 0 {
+                    assert(m.abs(amplitude - 0.5) < 0.002)
+                } else {
+                    assert(amplitude < 0.0005)
+                }
+            }
+        }
+    }
+}
+
+test "release samples start at pedal lift and streamed attacks equal resident samples" {
+    var paths = mem.Arena.pages(4096)
+    defer paths.destroy()
+    var lib = catalog.Library.init(&testing.alloc)
+    defer lib.free()
+    var issue = v.Problem {}
+    assert(lib.add(try env.file(samples, &paths), "instrument.sinst", &issue))
+    let p = lib.programs.ptr[0]
+    let b = p.layers[0].samples
+    if b == null {
+        assert(false)
+        return
+    }
+    var source = try sm.SampleData.load(&testing.alloc, try env.file("kit/synth/factory/keys/atrium/felt-36.wav", &paths))
+    defer source.free()
+    loop j in 0..600 {
+        let pos = j as f64 * 56.0 + 0.25
+        assert(m.abs(source.read_rate(pos, 1.33, 1).l - b.samples[0].read_rate(pos, 1.33, 1).l) < 0.000001)
+    }
+    var sc = score.Score.init(&testing.alloc, "Pedal", 120.0, 4, 4)
+    defer sc.free()
+    let t = sc.add_instrument("Piano", p.id, 1.0, 0.0)
+    let bank = perf.Bank { library: &lib, layer_mask: 8, dry: true }
+    var plan = try timeline.prepare(&testing.alloc, &sc, 48000, -1, bank)
+    defer plan.free()
+    plan.key(bank, t, 7, 60, 0.9, true)
+    plan.sustain(bank, true)
+    plan.key(bank, t, 7, 60, 0.9, false)
+    loop j in 0..96 {
+        assert(plan.tick(bank, null, false).l == 0.0)
+    }
+    plan.sustain(bank, false)
+    var peak = 0.0
+    loop j in 0..3000 {
+        peak = m.max(peak, m.abs(plan.tick(bank, null, false).l))
+    }
+    assert(peak > 0.0001)
+}
+
+test "ordered clip edges, null velocities, stable layer IDs and MIDI ownership" {
+    var paths = mem.Arena.pages(4096)
+    defer paths.destroy()
+    let a = &testing.alloc
+    var piece = score.Score.init(a, "A", 120.0, 4, 4)
+    defer piece.free()
+    piece.ppq = 480
+    let t = piece.add_instrument("Pressure", "strata.bass.ratchet", 1.0, 0.0)
+    piece.add_note(score.NoteEvent { track: t, dur_tick: 1920, pitch: 35, velocity: 0.0 })
+    assert(piece.tick_to_frame(piece.loop_ticks(), 48000) == 96000)
+    loop i in 0..2 {
+        piece.controls.push(score.ControlPoint { track: t, layer: 3, layer_id: "Core", name: "a.scan", tick: i * 1920, value: i as f64 })
+    }
+    var clip = ar.Clip { source: &piece, track: t, length: 1920 }
+    var dest = score.Score.init(a, "B", 120.0, 4, 4)
+    defer dest.free()
+    dest.ppq = 480
+    let k = dest.add_instrument("Pressure", "strata.bass.ratchet", 1.0, 0.0)
+    assert(clip.place(&dest, ar.Placement { track: k, start: 3840 }))
+    assert(clip.place(&dest, ar.Placement { track: k, start: 0 }))
+    assert(dest.notes.len == 0 && dest.controls.len == 4 && dest.controls.ptr[1].tick == 1920)
+    var arena = mem.Arena.new(a)
+    let bytes = midi.export_smf(&arena, &dest)
+    var returned = try midi.import_smf(a, bytes)
+    arena.destroy()
+    defer returned.free()
+    assert(returned.controls.len == 4 && returned.controls.ptr[2].layer_id == "Core" && returned.tracks.ptr[0].instrument == "strata.bass.ratchet")
+    var issue = v.Problem {}
+    var lib = catalog.Library.init(a)
+    defer lib.free()
+    assert(lib.add(try env.file("kit/synth/factory/bass/ratchet", &paths), "instrument.sinst", &issue))
+    let bank = perf.Bank { library: &lib }
+    var plan = try timeline.prepare(a, &piece, 48000, -1, bank)
+    defer plan.free()
+    loop i in 0..256 {
+        assert(plan.tick(bank, null, true).l == 0.0)
+    }
+    assert(plan.synth.active_voice_count == 0)
+}
+
+test "stereo shift separates sidebands at fixed Hz and bypass preserves original phase" {
+    let rates = [44100, 48000, 96000]
+    loop j in 0..3 {
+        let sr = rates[j]
+        var r = fx.Recipe {}
+        let offsets = [0.0, -18.0, 25.0]
+        let offset = offsets[j]
+        assert(r.add(fx.Spec { kind: 28, a: offset, b: 73.0, wet: 1.0 }))
+        let f = fx.prepare(&testing.alloc, r, sr)
+        if f == null {
+            assert(false)
+            return
+        }
+        defer f.free()
+        var real = [0.0; 4]
+        var imag = [0.0; 4]
+        loop i in 0..sr * 2 {
+            let t = d.TAU * i as f64 / sr as f64
+            let x = m.cos(503.0 * t)
+            let y = f.tick(d.Stereo { l: x, r: x }, -1.0)
+            if i >= sr {
+                loop k in 0..4 {
+                    let p = if k % 2 == 0 { (430.0 + offset) * t } else { (576.0 + offset) * t }
+                    let v = if k < 2 { y.l } else { y.r }
+                    real[k] += v * m.cos(p)
+                    imag[k] += v * m.sin(p)
+                }
+            }
+        }
+        loop k in 0..4 {
+            let amplitude = 2.0 * m.sqrt(real[k] * real[k] + imag[k] * imag[k]) / sr as f64
+            if k == 0 || k == 3 {
+                assert(m.abs(amplitude - 1.0) < 0.001)
+            } else {
+                assert(amplitude < 0.005)
+            }
+        }
+        f.recipe.slots[0].bypass = true
+        f.clear()
+        let dry = f.tick(d.Stereo { l: 0.5, r: 0.125 }, -1.0)
+        assert(dry.l == 0.5 && dry.r == 0.125)
+    }
+}
+
+test "every processor resets, renders finite stereo and accepts repeated insert slots" {
+    let a = &testing.alloc
+    loop k in 0..fx.count {
+        let l = fx.limits(k)
+        var r = fx.Recipe {}
+        assert(r.add(fx.Spec { kind: k, a: (l[0] + l[1]) * 0.5, b: (l[2] + l[3]) * 0.5, wet: 0.62 }))
+        assert(r.add(r.slots[0]) && r.move(0, 1))
+        let f = fx.prepare(a, r, 48000)
+        if f == null {
+            assert(false)
+            return
+        }
+        defer f.free()
+        var left = [0.0; 1024]
+        loop j in 0..2 {
+            if j == 1 {
+                f.clear()
+            }
+            loop i in 0..1024 {
+                let y = f.tick(d.Stereo { l: 0.33 * m.sin(i as f64 * 0.18), r: 0.07 }, 0.23)
+                if j == 0 {
+                    left[i] = y.l
+                } else {
+                    assert(m.abs(y.l - left[i]) < 0.000001)
+                }
+            }
+        }
+        assert(f.faults == 0)
+    }
+}
+
+test "restoration, reversible trim, true peak and FFT overlap add" {
+    let a = &testing.alloc
+    var input = sm.SampleData.init_zeros(a, 8192, 1, 48000)
+    defer input.free()
+    let data = input.samples
+    if data == null {
+        assert(false)
+        return
+    }
+    var rng = d.NoiseGen.init(94)
+    loop i in 0..8192 {
+        data[i] = (0.04 + 0.01 * rng.white() + (if i >= 2048 { 0.32 * m.sin(d.TAU * i as f64 / 48.0) } else { 0.0 })) as f32
+    }
+    let result = rec.edit(a, &input, rec.Edit { end: 8000, fade_in: 80, fade_out: 100, dc: true, noise_frames: 2048, reduction: 0.88, normalize: true, gain_db: -3.0 }, fx.Recipe {}, 48000)
+    if result == null {
+        assert(false)
+        return
+    }
+    var output: sm.SampleData = result
+    defer output.free()
+    let pcm = output.samples
+    if pcm == null {
+        assert(false)
+        return
+    }
+    let st = rec.analyze48(a, pcm, 8000, true)
+    assert(pcm[0] == 0.0 && pcm[15999] == 0.0 && st.peak > 0.706 && st.peak < 0.709 && st.true_peak >= st.peak && st.invalid == 0 && st.correlation > 0.99)
+    assert(rec.denoise(a, pcm, 8000, 2048, 0.0))
+    let post = rec.analyze48(a, pcm, 8000, false)
+    assert(m.abs(post.rms - st.rms) < 0.00001)
+}
+
+test "seeded cue lists survive disk recall and manual gate release" {
+    let a = &testing.alloc
+    let text = try fs.read_text("../examples/audio_studio/projects/Bulkhead.ssfx", a)
+    defer a.free(text.ptr, (text.len + 1) as u64, 8)
+    var issue = v.Problem {}
+    let asset = event.checked(text, &issue)
+    if asset == null {
+        assert(false)
+        return
+    }
+    let p = event.prepare(a, asset, 48000, ".")
+    if p == null {
+        assert(false)
+        return
+    }
+    defer p.free()
+    p.manual = true
+    var first = [0.0 as f32; 4096]
+    var second = [0.0 as f32; 4096]
+    p.render_frames(^first[0], 2048, 0)
+    p.trigger(asset.seed)
+    p.render_frames(^second[0], 2048, 0)
+    var peak = 0.0
+    loop i in 0..4096 {
+        assert(first[i] == second[i])
+        peak = m.max(peak, m.abs(first[i] as f64))
+    }
+    assert(peak > 0.01 && !p.released)
+    p.stop()
+    p.render_frames(^second[0], 2048, 0)
+    assert(p.released && p.release_ms > 40.0)
+    assert(!p.set(event.Controls { speed: 0.0 }))
+}
+
+test "a complete arrangement restarts sample-identically and remains valid after document release" {
+    var paths = mem.Arena.pages(4096)
+    defer paths.destroy()
+    let a = &testing.alloc
+    var lib = catalog.Library.init(a)
+    defer lib.free()
+    var issue = v.Problem {}
+    assert(lib.scan(try env.file("kit/synth/factory", &paths), &issue))
+    let doc = project.open(a, master, &issue)
+    if doc == null {
+        assert(false)
+        return
+    }
+    let p = transport.prepare(a, doc, perf.Bank { library: &lib }, 48000, &issue)
+    doc.free()
+    if p == null {
+        assert(false)
+        return
+    }
+    defer p.free()
+    let n = 32768
+    let samples = mem.alloc_array[f32](a, 2 * n)
+    defer mem.free_array[f32](a, samples, 2 * n)
+    p.render_frames(samples, n, 0)
+    p.restart(true)
+    var energy = 0.0
+    loop i in 0..n {
+        let y = p.tick()
+        energy += y.l * y.l
+        if samples[2 * i] != y.l as f32 {
+            fmt.println("first mismatch {}", i)
+        }
+        assert(samples[2 * i] == y.l as f32 && samples[2 * i + 1] == y.r as f32)
+    }
+    assert(energy > 1.0 && p.faults == 0 && p.plan.faults == 0 && p.sections.len == 4)
+}
+
+test "standalone presets retain a dry tap around a series of inserts" {
+    let a = &testing.alloc
+    let example = fx.read(a, "../examples/audio_studio/projects/Parallel.schain")
+    if example == null {
+        assert(false)
+        return
+    }
+    assert(example.n == 6 && example.slots[2].link)
+    var recipe = fx.Recipe {}
+    assert(recipe.add(fx.Spec { kind: 0, a: 6.0, link: true }))
+    assert(recipe.add(fx.Spec { kind: 0, a: 6.0, wet: 0.0 }))
+    let path = "studio-parallel-test.schain"
+    defer {
+        let _ = fs.delete_file(path)
+    }
+    assert(recipe.save(a, path))
+    let other = fx.read(a, path)
+    if other == null {
+        assert(false)
+        return
+    }
+    let p = fx.prepare(a, other, 48000)
+    if p == null {
+        assert(false)
+        return
+    }
+    defer p.free()
+    let y = p.tick(d.Stereo { l: 0.14, r: 0.08 }, -1.0)
+    assert(y.l == 0.14 && y.r == 0.08)
+}
+
+test "chunked stems preserve the last partial block and the exact float data" {
+    let a = &testing.alloc
+    var temp = mem.Arena.new(a)
+    defer temp.destroy()
+    var song = score.Score.init(a, "Stem print", 120.0, 4, 4)
+    let track = song.add_track("Keys", 0, 0, 0.83, 0.0)
+    song.add_note(score.NoteEvent { track: track, pitch: 60, dur_tick: 2200, velocity: 0.75 })
+    let doc = project.create(a, song)
+    defer doc.free()
+    doc.end_tick = 2917
+    doc.tail = 0.0
+    let path = "studio-chunk-print.wav"
+    defer {
+        let _ = fs.delete_file(path)
+    }
+    defer {
+        loop i in 0..9 {
+            let kind = if i < 4 { "group" } else if i < 8 { "return" } else { "track" }
+            let _ = fs.delete_file(fmt.format(&temp, "{}.{}-{}.wav", path, kind, i % 4 + 1))
+        }
+    }
+    var issue = v.Problem {}
+    let stats = bounce.render(doc, perf.Bank {}, path, 24, true, &issue)
+    if stats == null {
+        fmt.println("Bounce {}", issue.reason)
+        assert(false)
+        return
+    }
+    let player = transport.prepare(a, doc, perf.Bank {}, 48000, &issue)
+    if player == null {
+        assert(false)
+        return
+    }
+    defer player.free()
+    var wav = try sm.SampleData.load(a, "studio-chunk-print.wav.track-1.wav")
+    defer wav.free()
+    let data = wav.samples
+    if data == null {
+        assert(false)
+        return
+    }
+    assert(wav.frames == player.total_frames() && wav.frames > 65536 && wav.frames % 65536 != 0 && stats.peak > 0.01)
+    loop i in 0..wav.frames {
+        let _ = player.tick()
+        let tap = player.console.strip_tap[0]
+        assert(tap.l as f32 == data[2 * i] && tap.r as f32 == data[2 * i + 1])
+    }
+}

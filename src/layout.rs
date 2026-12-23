@@ -11,7 +11,7 @@ use crate::quick::{BTreeSet, HashMap};
 
 use crate::choices::ways_on;
 use crate::inline::Stops;
-use crate::ir::{BasicBlock, BlockId, Instr, IrFn, IrProgram, TailTarget, Terminator};
+use crate::ir::{BasicBlock, BlockId, Instr, IrFn, IrProgram, IrTy, TailTarget, Terminator};
 use crate::types::FnId;
 use crate::opt::{reachable_preds_and_doms, reverse_postorder};
 
@@ -74,8 +74,9 @@ pub(crate) fn join_blocks(f: &mut IrFn) {
 }
 
 /// Go to the function that stops the program where it is the only thing `f` calls: with nothing of
-/// its own in the frame `f` then needs none.
-pub(crate) fn go_to_stops(f: &mut IrFn, stops: &[FnId]) {
+/// its own in the frame `f` then needs none. It is not among the calls either, so `panicked`, which
+/// writes them, is told of it.
+pub(crate) fn go_to_stops(f: &mut IrFn, stops: &[FnId], panicked: Option<FnId>) {
     let stays = |i: &Instr| match i {
         Instr::Call { fn_id, .. } => !stops.contains(fn_id),
         Instr::CallExtern { .. } | Instr::CallIndirect { .. } | Instr::SlotAddr { .. } => true,
@@ -86,8 +87,14 @@ pub(crate) fn go_to_stops(f: &mut IrFn, stops: &[FnId]) {
     }
     for b in f.blocks.iter_mut().filter(|b| matches!(b.term, Terminator::None)) {
         if let Some(Instr::Call { .. }) = b.instrs.last()
-            && let Some(Instr::Call { fn_id, args, .. }) = b.instrs.pop()
+            && let Some(Instr::Call { fn_id, mut args, .. }) = b.instrs.pop()
         {
+            if Some(fn_id) == panicked {
+                let from = f.vreg_types.len();
+                f.vreg_types.push(IrTy::I64);
+                b.instrs.push(Instr::FnAddr { dst: from, fn_id: f.id });
+                args[3].0 = from;
+            }
             b.term = Terminator::TailCall { target: TailTarget::Direct(fn_id), args };
         }
     }

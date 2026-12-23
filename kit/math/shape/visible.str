@@ -1,0 +1,219 @@
+//! What can be seen from a place among walls: for light and shadow, for guards, for what a sound reaches straight.
+//!
+//!     var seen = visible.outline(alloc, eye, walls[..], level)       // a ring to the left, of what lies in `level`
+//!     defer seen.free()
+//!     if visible.sees(eye, thief, walls[..]) { }
+//!
+//! Walls are lines without thickness, may cross and touch, and hide what is behind them from either side. One seen from
+//! its end hides nothing. In `n log n`: what each half of the walls leaves is found and the nearer taken.
+
+use std.math
+use std.mem
+use std.vec
+use crossing
+use kit.math.shape
+
+// A stretch of the way round in which one wall is the nearest: from the direction `from` to the direction `to`, less than
+// half round, and the wall from `a` to `b` as seen from the eye. `at` and `end` are the two directions as numbers.
+type Look = { at: f64, end: f64, from: [2]f64, to: [2]f64, a: [2]f64, b: [2]f64, open: bool }
+
+fn across(a: [2]f64, b: [2]f64) -> f64 { return a.x * b.y - a.y * b.x }
+// How far round a direction is, from 0 to 4, growing as the angle does: without a sine, and as exact as the direction.
+fn round_to(d: [2]f64) -> f64 {
+    let t = d.y / (math.abs(d.x) + math.abs(d.y))
+    return if d.x < 0.0 { 2.0 - t } else if t < 0.0 { 4.0 + t } else { t }
+}
+// How far along a direction the line through a and b is.
+fn far(l: *Look, d: [2]f64) -> f64 {
+    let along = l.b - l.a
+    let under = across(d, along)
+    return if l.open || under == 0.0 { math.INF } else { across(l.a, along) / under }
+}
+
+fn give(out: *vec.Vec[Look], l: *Look, at: f64, end: f64, from: [2]f64, to: [2]f64) {
+    if !(end > at) { return }
+    if out.len > 0 {
+        let last = &out.ptr[out.len - 1]
+        if last.open == l.open && last.a == l.a && last.b == l.b {
+            last.end = end
+            last.to = to
+            return
+        }
+    }
+    out.push(Look { at, end, from, to, a: l.a, b: l.b, open: l.open })
+}
+// The two rows as one, the nearer wherever both are.
+fn merged(x: []Look, y: []Look, out: *vec.Vec[Look]) {
+    var (i, k) = (0, 0)
+    var (at, from) = (0.0, [1.0, 0.0])
+    loop i < x.len && k < y.len {
+        let (l, m) = (&x[i], &y[k])
+        // Up to where the first of them ends.
+        let (end, to) = if l.end <= m.end { (l.end, l.to) } else { (m.end, m.to) }
+        if end > at {
+            let (l0, m0, l1, m1) = (far(l, from), far(m, from), far(l, to), far(m, to))
+            let (first, second) = (l0 - m0, l1 - m1)
+            if l.open || m.open || first <= 0.0 && second <= 0.0 || first >= 0.0 && second >= 0.0 {
+                let near = if m.open { l } else if l.open { m } else if first < 0.0 || second < 0.0 { l } else { m }
+                give(out, near, at, end, from, to)
+            } else {
+                // They cross between: where they do is a direction of its own.
+                let (u, w) = (l.b - l.a, m.b - m.a)
+                let place = l.a + u * (across(m.a - l.a, w) / across(u, w))
+                let mid = math.clamp(round_to(place), at, end)
+                let (one, two) = if first < 0.0 { (l, m) } else { (m, l) }
+                give(out, one, at, mid, from, place)
+                give(out, two, mid, end, place, to)
+            }
+            at = end
+            from = to
+        }
+        if l.end <= end { i += 1 }
+        if m.end <= end { k += 1 }
+    }
+}
+
+// Wall by wall: the row for one, with nothing on both sides of it.
+fn alone(out: *vec.Vec[Look], a: [2]f64, b: [2]f64) {
+    out.clear()
+    let way = across(a, b)
+    let (p, q) = if way > 0.0 { (a, b) } else { (b, a) }
+    let (s, t) = (round_to(p), round_to(q))
+    let open = fn(at: f64, end: f64, from: [2]f64, to: [2]f64) -> Look { return Look { at, end, from, to, a: [0.0; 2], b: [0.0; 2], open: true } }
+    let wall = fn(at: f64, end: f64, from: [2]f64, to: [2]f64, a: [2]f64, b: [2]f64) -> Look { return Look { at, end, from, to, a, b, open: false } }
+    let start = [1.0, 0.0]
+    if way == 0.0 || s == t {
+        // From its end, or with the eye on it: it hides nothing.
+        out.push(open(0.0, 4.0, start, start))
+        return
+    }
+    if s < t {
+        if s > 0.0 { out.push(open(0.0, s, start, p)) }
+        out.push(wall(s, t, p, q, a, b))
+        if t < 4.0 { out.push(open(t, 4.0, q, start)) }
+    } else {
+        // Over the direction where the count begins again.
+        if t > 0.0 { out.push(wall(0.0, t, start, q, a, b)) }
+        out.push(open(t, s, q, p))
+        out.push(wall(s, 4.0, p, start, a, b))
+    }
+}
+
+/// The outline of all that is seen from `eye`, a point inside `box`: a ring to the left round it.
+up fn outline[T](alloc: mem.Allocator, eye: [2]T, walls: []shape.Line[T, 2], box: shape.Box[T, 2]) -> vec.Vec[[2]T] {
+    let fine = math.all(math.lt(box.lo, eye)) && math.all(math.lt(eye, box.hi))
+    assert(fine)
+    let e = eye as [2]f64
+    // Two and two are put together as they come, so that at most one row of each size waits: as a sum counts in twos.
+    var rows: [48]vec.Vec[Look] = [vec.Vec.new[Look](alloc); 48]
+    var spare = vec.Vec.new[Look](alloc)
+    var next = vec.Vec.new[Look](alloc)
+    let (lo, hi) = (box.lo as [2]f64 - e, box.hi as [2]f64 - e)
+    let corners = [lo, [hi.x, lo.y], hi, [lo.x, hi.y]]
+    let count = walls.len + 4
+    loop i in 0..count {
+        if i < 4 { alone(&next, corners[i], corners[(i + 1) % 4]) } else { alone(&next, walls[i - 4].from as [2]f64 - e, walls[i - 4].to as [2]f64 - e) }
+        var level = 0
+        loop ((i >> level) & 1) == 1 {
+            spare.clear()
+            merged(rows[level].slice(), next.slice(), &spare)
+            let keep = next
+            next = spare
+            spare = keep
+            level += 1
+        }
+        let keep = rows[level]
+        rows[level] = next
+        next = keep
+    }
+    // What waits, all together.
+    next.clear()
+    var any = false
+    loop level in 0..48 {
+        if ((count >> level) & 1) == 0 { continue }
+        if !any {
+            loop l in rows[level].slice() { next.push(l) }
+            any = true
+            continue
+        }
+        spare.clear()
+        merged(rows[level].slice(), next.slice(), &spare)
+        let keep = next
+        next = spare
+        spare = keep
+    }
+    var out = vec.Vec.new[[2]T](alloc)
+    // Where the count begins is no corner, if the same wall stands on both sides of it.
+    let (first, last) = (&next.ptr[0], &next.ptr[next.len - 1])
+    let over = first.a == last.a && first.b == last.b
+    loop i, l in next.slice() {
+        loop k, d in [l.from, l.to][..] {
+            if over && (i == 0 && k == 0 || i == next.len - 1 && k == 1) { continue }
+            var look = l
+            // An end of the wall itself is where it stands.
+            let place = if d == l.a || d == l.b { d } else { d * far(&look, d) }
+            let p = math.min(math.max(place, lo), hi) + e
+            let at = p as [2]T
+            if out.len == 0 || out.ptr[out.len - 1] != at && out.ptr[0] != at { out.push(at) } else if out.ptr[out.len - 1] != at && out.len < 3 { out.push(at) }
+        }
+    }
+    loop i in 0..48 { rows[i].free() }
+    spare.free()
+    next.free()
+    return out
+}
+
+/// Whether nothing stands between two places. A wall that only touches the line between them, with an end or along it,
+/// hides nothing; one that ends at another there does.
+up fn sees[T](a: [2]T, b: [2]T, walls: []shape.Line[T, 2]) -> bool {
+    var (left, right) = (false, false)
+    let look = shape.Line[T, 2] { from: a, to: b }
+    let (lo, hi) = (math.min(a, b), math.max(a, b))
+    loop w in walls {
+        // Most are wholly beside the line between them.
+        if math.max(w.from.x, w.to.x) < lo.x || math.min(w.from.x, w.to.x) > hi.x || math.max(w.from.y, w.to.y) < lo.y || math.min(w.from.y, w.to.y) > hi.y { continue }
+        let met = crossing.two(look, w)
+        if met == null || met.from != met.to { continue }
+        let (d, u, v) = (b as [2]f64 - a as [2]f64, w.from as [2]f64 - a as [2]f64, w.to as [2]f64 - a as [2]f64)
+        let (s, t) = (across(d, u), across(d, v))
+        if s > 0.0 && t < 0.0 || s < 0.0 && t > 0.0 {
+            if met.from != a && met.from != b { return false }
+        }
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+test use std.testing
+test use polygon
+
+test "what is seen is what no wall hides" {
+    let alloc = &testing.alloc
+    var r = rand.Rng.new(480)
+    let box = shape.Box[f64, 2] { lo: [0.0, 0.0], hi: [10.0, 6.0] }
+    loop turn in 0..60 {
+        var walls: [40]shape.Line[f64, 2] = [shape.Line[f64, 2] { from: [0.0; 2], to: [0.0; 2] }; 40]
+        let n = r.next_range(0, 40)
+        loop i in 0..n {
+            let a = if turn % 2 == 0 { [r.next_range(0, 10) as f64, r.next_range(0, 6) as f64] } else { [r.next_f64() * 10.0, r.next_f64() * 6.0] }
+            let b = if turn % 2 == 0 { [r.next_range(0, 10) as f64, r.next_range(0, 6) as f64] } else { a + [r.next_f64() * 3.0 - 1.5, r.next_f64() * 3.0 - 1.5] }
+            walls[i] = shape.Line[f64, 2] { from: a, to: b }
+        }
+        let eye = [r.next_f64() * 9.0 + 0.5, r.next_f64() * 5.0 + 0.5]
+        var seen = outline(alloc, eye, walls[0..n], box)
+        defer seen.free()
+        assert(polygon.area(seen.slice()) > 0.0)
+        loop _ in 0..200 {
+            let p = [r.next_f64() * 10.0, r.next_f64() * 6.0]
+            assert((polygon.turns(seen.slice(), p) == 1) == sees(eye, p, walls[0..n]))
+        }
+    }
+    let none: []shape.Line[f64, 2] = mem.view[shape.Line[f64, 2]](null, 0)
+    var all = outline(alloc, [5.0, 3.0], none, box)
+    defer all.free()
+    assert(all.len == 4 && polygon.area(all.slice()) == 60.0)
+}

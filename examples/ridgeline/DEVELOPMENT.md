@@ -50,7 +50,7 @@ The Strata repository generates `docs/benchmarks.md` with `tools/measure.py --ta
 
 ## Asset lookup
 
-[main.str](src/main.str) resolves the asset folder from the executable path. It checks for a local stylesheet first, then checks the project manifest for standard Strata build paths. A standalone executable uses [the built-in CSS](src/ui/palette.str) when the stylesheet is missing, unreadable or empty. Ridgeline opens the window before applying its optional icon. The [packaging script](build.ps1) keeps distribution copies separate from developer builds so edits to project CSS take effect on the next launch.
+[strata.toml](strata.toml) lists the assets in `files`, and [main.str](src/main.str) finds their folder with `env.file`: beside the program after `strata build`, and the package root under `strata run` and `strata test`, so edits to the project CSS take effect on the next launch. A standalone executable uses [the built-in CSS](src/ui/palette.str) when the stylesheet is missing, unreadable or empty. Ridgeline opens the window before applying its optional icon.
 
 ## Testing changes
 

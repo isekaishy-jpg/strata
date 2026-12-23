@@ -52,6 +52,14 @@ pub struct Prepared {
     ir: strata::ir::IrProgram,
     sites: rewrite::Sites,
     pub tests: Vec<(String, Option<String>)>,
+    /// Where the files that go with the program are (`strata::project::files::told`).
+    files: String,
+}
+
+/// The path the program has: where its executable would be, the file made a `.exe`.
+fn exe_of(file: &Path) -> std::path::PathBuf {
+    let exe = file.with_extension("exe");
+    std::path::absolute(&exe).unwrap_or(exe)
 }
 
 /// What one run is given beyond the options: environment variables, standard input, and the
@@ -67,18 +75,22 @@ pub struct Given {
 pub fn prepare(file: &Path, options: &Options) -> Result<Prepared, String> {
     let product = if options.tests { Product::Tests } else { Product::Program };
     let request = crate::request_for(file, product)?;
-    let mut program = strata::driver::check_program(&request).map_err(|d| d.to_string())?;
+    let (mut program, inputs) = strata::driver::check_with_inputs(&request).map_err(|d| d.to_string())?;
+    let read: Vec<_> = inputs.files.iter().map(|f| f.0.clone()).collect();
+    let files = strata::project::files::told(&exe_of(file), &request, &read)?;
     let tests = program.tests.iter().map(|t| (t.name.clone(), t.expects.clone())).collect();
     let sites = rewrite::rewrite(&mut program, options.strict);
-    let ir = strata::stack::with_room(|| IrLowerer::lower_with_options(&program, true));
-    Ok(Prepared { ir, sites, tests })
+    let ir = strata::stack::with_room(|| IrLowerer::lower_by_elements(&program, true));
+    Ok(Prepared { ir, sites, tests, files })
 }
 
 /// Run a prepared file once on the exact engine, its output to `out` and `err`.
 pub fn execute(p: &Prepared, file: &Path, options: &Options, given: &Given, out: Box<dyn Write + '_>, err: Box<dyn Write + '_>) -> Outcome {
-    // The program is where its executable would be: the file, made a `.exe`.
-    let exe = file.with_extension("exe").display().to_string();
+    let exe = exe_of(file).display().to_string();
     let mut host = host::Host::new(options.isolate, &exe, &options.args);
+    if !options.isolate {
+        host.set_var(strata::project::files::TOLD, Some(&p.files));
+    }
     for (k, v) in &given.env {
         host.set_var(k, Some(v));
     }

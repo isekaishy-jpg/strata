@@ -129,3 +129,55 @@ impl fmt::Display for Diagnostic {
 }
 
 impl std::error::Error for Diagnostic {}
+
+/// The most errors printed at once: the rest are counted.
+const PRINTED: usize = 20;
+
+/// What stopped a build or a check: one error, or the first of each function that has one, in the
+/// order of the source. It stands for the first where one is wanted.
+#[derive(Debug, Clone)]
+pub struct Errors {
+    first: Diagnostic,
+    rest: Vec<Diagnostic>,
+}
+
+impl Errors {
+    /// Those of `all`, if it has any.
+    pub fn of(all: Vec<Diagnostic>) -> Option<Self> {
+        let mut all = all.into_iter();
+        Some(Self { first: all.next()?, rest: all.collect() })
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Diagnostic> {
+        std::iter::once(&self.first).chain(&self.rest)
+    }
+}
+
+impl From<Diagnostic> for Errors {
+    fn from(first: Diagnostic) -> Self {
+        Self { first, rest: Vec::new() }
+    }
+}
+
+impl std::ops::Deref for Errors {
+    type Target = Diagnostic;
+    fn deref(&self) -> &Diagnostic {
+        &self.first
+    }
+}
+
+impl fmt::Display for Errors {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.first.fmt(f)?;
+        for error in self.rest.iter().take(PRINTED - 1) {
+            write!(f, "\n{error}")?;
+        }
+        match self.rest.len().saturating_sub(PRINTED - 1) {
+            0 => Ok(()),
+            1 => write!(f, "\nand 1 more error"),
+            more => write!(f, "\nand {more} more errors"),
+        }
+    }
+}
+
+impl std::error::Error for Errors {}

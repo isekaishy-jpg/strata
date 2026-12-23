@@ -25,6 +25,8 @@ const BLOCK: usize = 4096;
 /// What the PDB is written from.
 pub struct PdbInput<'a> {
     pub obj: &'a CompiledObject,
+    /// The functions of the object files joined with it, and where each is in the code: names alone.
+    pub joined: &'a [(String, u32)],
     pub guid: [u8; 16],
     pub age: u32,
     /// The executable's section headers, 40 bytes each, `.text` first.
@@ -60,6 +62,10 @@ impl Buf {
         self.0.extend_from_slice(s.as_bytes());
         self.0.push(0);
     }
+    /// A name in a record.
+    fn name(&mut self, s: &str) {
+        self.cstr(cut(s));
+    }
     fn align(&mut self, to: usize) {
         while !self.0.len().is_multiple_of(to) {
             self.0.push(0);
@@ -71,6 +77,12 @@ impl Buf {
     fn patch_u32(&mut self, at: usize, v: u32) {
         self.0[at..at + 4].copy_from_slice(&v.to_le_bytes());
     }
+}
+
+/// As much of a name as a record is given, whose length is two bytes: a type made of types made of
+/// types can have a name longer than that.
+fn cut(name: &str) -> &str {
+    &name[..name.floor_char_boundary(4000)]
 }
 
 /// `hashStringV1`: the PDB's hash of a name, for the GSI buckets and `/names`.
@@ -305,7 +317,9 @@ fn type_records(types: &[crate::debuginfo::DebugType]) -> (Vec<Vec<u8>>, Vec<u32
             D::Bool => 0x30,
             D::Ptr(e) => {
                 let target = index[*e];
-                if target < 0x1000 {
+                // A basic type's own pointer is a mark on its number, and there is one mark: a
+                // pointer to that is a record.
+                if target < 0x600 {
                     0x600 | target
                 } else {
                     let mut b = Buf::default();
@@ -348,34 +362,36 @@ fn type_records(types: &[crate::debuginfo::DebugType]) -> (Vec<Vec<u8>>, Vec<u32
                 b.u32(0);
                 b.u32(0);
                 numeric(&mut b, 0);
-                b.cstr(name);
+                b.name(name);
                 push(&mut records, type_record(LF_STRUCTURE, &b.0))
             }
             D::Record { name, bytes, fields } => {
                 let mut list = Vec::new();
+                let mut listed = 0u16;
                 for (fname, off, fty) in fields {
                     let mut m = Buf::default();
                     m.u16(LF_MEMBER);
                     m.u16(3); // public
                     m.u32(index[*fty]);
                     numeric(&mut m, *off);
-                    m.cstr(fname);
+                    m.name(fname);
                     list.extend_from_slice(&m.0);
                     pad_leaf(&mut list);
+                    listed += 1;
                     // A field list longer than a record can hold is cut short.
-                    if list.len() > 0xFE00 {
+                    if list.len() > 0xE000 {
                         break;
                     }
                 }
                 let fl = push(&mut records, type_record(LF_FIELDLIST, &list));
                 let mut b = Buf::default();
-                b.u16(fields.len().min(0xFFFF) as u16);
+                b.u16(listed);
                 b.u16(0);
                 b.u32(fl);
                 b.u32(0);
                 b.u32(0);
                 numeric(&mut b, *bytes);
-                b.cstr(name);
+                b.name(name);
                 push(&mut records, type_record(LF_STRUCTURE, &b.0))
             }
         };
@@ -563,8 +579,9 @@ pub fn write_pdb(input: &PdbInput) -> Vec<u8> {
     let mut publics: Vec<(String, u16, u32)> = Vec::new(); // name, segment, offset
     let mut procrefs: Vec<(String, u32)> = Vec::new(); // name, offset of its S_GPROC32
     let mut lines = Buf::default();
+    publics.extend(input.joined.iter().map(|(name, at)| (cut(name).to_string(), 1, *at)));
     for f in &obj.fn_symbols {
-        let name = crate::comptime::interp::readable(&f.name);
+        let name = cut(&crate::comptime::interp::readable(&f.name)).to_string();
         publics.push((name.clone(), 1, f.offset as u32));
         if f.lines.is_empty() && f.locals.is_empty() {
             continue;
@@ -602,7 +619,7 @@ pub fn write_pdb(input: &PdbInput) -> Vec<u8> {
             r.i32(l.offset);
             r.u32(local_types[l.ty]);
             r.u16(if l.from_rsp { CV_AMD64_RSP } else { CV_AMD64_RBP });
-            r.cstr(&l.name);
+            r.name(&l.name);
             syms.bytes(&record(S_REGREL32, &r.0));
         }
         let end_at = syms.len() as u32;

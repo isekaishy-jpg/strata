@@ -132,10 +132,11 @@ fn tests(file: &Path, root: &Path, debug: bool, said: &mut Vec<Said>) -> Result<
         }
         Some(rest[..end].replace("\\\"", "\"").replace("\\\\", "\\"))
     };
-    let (mut passed, mut failed) = (0, 0);
+    let (mut passed, mut failed, mut skipped) = (0, 0, 0);
     for line in text.lines().filter(|l| l.starts_with('{')) {
         match field(line, "result").as_deref() {
             Some("passed") => passed += 1,
+            Some("skipped") => skipped += 1,
             Some("did not build") => {
                 said.push(Said { finding: true, text: format!("{shown} does not build its tests in {mode}") });
                 return Ok(());
@@ -148,7 +149,8 @@ fn tests(file: &Path, root: &Path, debug: bool, said: &mut Vec<Said>) -> Result<
             None => {}
         }
     }
-    said.push(Said { finding: false, text: format!("{shown}: the tests in {mode}: {passed} passed, {failed} failed") });
+    let skipped = if skipped > 0 { format!(", {skipped} skipped") } else { String::new() };
+    said.push(Said { finding: false, text: format!("{shown}: the tests in {mode}: {passed} passed, {failed} failed{skipped}") });
     Ok(())
 }
 

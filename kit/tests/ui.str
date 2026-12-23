@@ -1,0 +1,309 @@
+use kit.ui.workbench as ui
+use kit.ui.chrome
+use kit.window.event
+use kit.window.frame
+use kit.window.run
+use kit.ui.textfield
+use kit.ui.textarea
+use kit.text.font
+use std.testing
+use std.str as strings
+use std.windows.Win32.Foundation as fnd
+
+// Whether an optional id is `id`.
+fn is(v: ?i64, id: i64) -> bool {
+    return v != null && v == id
+}
+fn item(id: i64, x: i32, enabled: bool) -> ui.Control {
+    return ui.Control { id: id, bounds: ui.rect(x, 4, 20, 20), label: "Action", enabled: enabled }
+}
+
+fn deliver(state: *ui.State, items: []ui.Control, kind: event.EventKind, mods: event.Mods) -> ui.Response {
+    return state.handle(items, event.Event { window: 1, mods: mods, kind: kind }, 1.25)
+}
+
+test "layout strips clamp to the available area" {
+    var area = ui.rect(4, 8, 80, 48)
+    let top = area.take_top(12)
+    let sidebar = area.take_left(120)
+    assert(top.x == 4 && top.y == 8 && top.w == 80 && top.h == 12)
+    assert(sidebar.y == 20 && sidebar.w == 80 && sidebar.h == 36)
+    assert(area.x == 84 && area.w == 0 && area.take_top(-2).h == 0)
+}
+
+test "title bar reserves the draggable identity, tabs and caption controls" {
+    let widths: [4]i32 = [960, 480, 101, 0]
+    loop i in 0..4 {
+        var bar = chrome.titlebar(widths[i], 180)
+        let minimize = bar.button(chrome.Command.Minimize, 1).bounds
+        let maximize = bar.button(chrome.Command.Maximize, 2).bounds
+        let restore = bar.button(chrome.Command.Restore, 2).bounds
+        let close = bar.button(chrome.Command.Close, 3).bounds
+        assert(bar.identity.x + bar.identity.w <= bar.tabs.x)
+        assert(bar.tabs.x + bar.tabs.w <= minimize.x)
+        assert(minimize.x + minimize.w == maximize.x && maximize.x + maximize.w == close.x)
+        assert(restore.x == maximize.x && restore.w == maximize.w)
+        assert(close.x + close.w == widths[i])
+        if widths[i] >= 480 {
+            assert(bar.tabs.w == 180 && minimize.w == 42 && bar.mark.w == 28)
+        } else { assert(bar.tabs.w == 0 && bar.mark.w == 0) }
+    }
+}
+
+test "workspace caption respects app dimensions and keeps the command field clear of buttons" {
+    var bar = chrome.workspace_bar_sized(1000, chrome.WorkspaceBarSize {
+        height: 48, button_width: 52, field_width: 400, field_height: 30,
+    })
+    assert(bar.bounds.h == 48 && bar.field.x == 300 && bar.field.y == 9)
+    assert(bar.field.w == 400 && bar.field.h == 30)
+    let close = bar.button(chrome.Command.Close, 1).bounds
+    assert(close.x == 948 && close.w == 52 && close.h == 48)
+    let narrow = chrome.workspace_bar_sized(200, chrome.WorkspaceBarSize { field_width: 600, field_height: 80 })
+    assert(narrow.field.w >= 0 && narrow.field.x + narrow.field.w <= narrow.commands.x)
+    assert(narrow.field.h <= narrow.bounds.h)
+}
+
+test "dragging works around each edge of a centered title bar control at fractional DPI" {
+    let bar = chrome.workspace_bar(640)
+    let b = bar.field
+    let scale = 1.25
+    var area = frame.DragArea { height: ui.px(bar.bounds.h, scale) as i64,
+        right: ui.px(bar.bounds.w, scale) as i64 - ui.px(bar.commands.x, scale) as i64,
+        gap_start: ui.px(b.x, scale) as i64, gap_end: ui.px(b.x + b.w, scale) as i64,
+        gap_top: ui.px(b.y, scale) as i64, gap_bottom: ui.px(b.y + b.h, scale) as i64 }
+    let width = ui.px(640, scale) as i64
+    assert(area.contains(area.gap_start - 1, 18, width) && area.contains(area.gap_end, 18, width))
+    assert(!area.contains(area.gap_start, 18, width) && !area.contains(area.gap_end - 1, 18, width))
+    assert(area.contains(area.gap_start, area.gap_top - 1, width) && area.contains(area.gap_start, area.gap_bottom, width))
+    assert(!area.contains(width - area.right, 18, width))
+}
+
+test "fractional DPI hit edges and stable hover" {
+    var slots: [2]ui.Control = [item(1, 5, true), item(2, 25, true)]
+    let items = slots[0..2]
+    var state = ui.State {}
+    assert(deliver(&state, items, event.EventKind.MouseMoved(30, 5), 0).redraw && is(state.hovered, 1))
+    assert(!deliver(&state, items, event.EventKind.MouseMoved(29, 6), 0).redraw)
+    assert(deliver(&state, items, event.EventKind.MouseMoved(31, 5), 0).redraw && is(state.hovered, 2))
+    assert(deliver(&state, items, event.EventKind.MouseLeft, 0).redraw && state.hovered == null)
+}
+
+test "click needs the same enabled control on press and release" {
+    var slots: [2]ui.Control = [item(1, 0, true), item(2, 20, false)]
+    let items = slots[0..2]
+    var state = ui.State {}
+    let down = event.EventKind.MouseDown(event.MouseButton.Left, 5, 8)
+    let release = event.EventKind.MouseUp(event.MouseButton.Left, 5, 8)
+    deliver(&state, items, down, 0)
+    assert(is(deliver(&state, items, release, 0).activated, 1))
+    deliver(&state, items, down, 0)
+    assert(deliver(&state, items, event.EventKind.MouseUp(event.MouseButton.Left, 30, 8), 0).activated == null)
+    deliver(&state, items, down, 0)
+    deliver(&state, items, event.EventKind.MouseCaptureLost, 0)
+    assert(deliver(&state, items, release, 0).activated == null)
+    deliver(&state, items, down, 0)
+    slots[0].enabled = false
+    assert(deliver(&state, items, release, 0).activated == null && state.focused == null)
+}
+
+test "tab order skips disabled controls and wraps in both directions" {
+    var slots: [3]ui.Control = [item(11, 0, true), item(22, 20, false), item(33, 40, true)]
+    let items = slots[0..3]
+    let tab = event.EventKind.KeyDown(event.TAB, 0, false)
+    var state = ui.State {}
+    deliver(&state, items, tab, event.MOD_SHIFT)
+    assert(is(state.focused, 33) && state.keyboard_focus)
+    deliver(&state, items, tab, event.MOD_CTRL)
+    assert(is(state.focused, 33))
+    assert(deliver(&state, items, event.EventKind.KeyDown(event.ENTER, 0, false), event.MOD_ALT).activated == null)
+    deliver(&state, items, tab, 0)
+    assert(is(state.focused, 11))
+    deliver(&state, items, tab, 0)
+    assert(is(state.focused, 33))
+    assert(is(deliver(&state, items, event.EventKind.KeyDown(event.ENTER, 0, false), 0).activated, 33))
+    assert(deliver(&state, items, event.EventKind.KeyDown(event.ENTER, 0, true), 0).activated == null)
+    deliver(&state, slots[0..0], tab, 0)
+    assert(state.focused == null)
+}
+
+test "space activates on release and cancels on blur or focus change" {
+    var slots: [2]ui.Control = [item(1, 0, true), item(2, 20, true)]
+    let items = slots[0..2]
+    let tab = event.EventKind.KeyDown(event.TAB, 0, false)
+    let space = event.EventKind.KeyDown(event.SPACE, 0, false)
+    let release = event.EventKind.KeyUp(event.SPACE, 0)
+    var state = ui.State {}
+    deliver(&state, items, tab, 0)
+    assert(deliver(&state, items, space, 0).activated == null && is(state.space_held, 1))
+    assert(is(deliver(&state, items, release, 0).activated, 1))
+    deliver(&state, items, space, 0)
+    deliver(&state, items, tab, 0)
+    assert(deliver(&state, items, release, 0).activated == null)
+    deliver(&state, items, space, 0)
+    deliver(&state, items, event.EventKind.Focused(false), 0)
+    assert(deliver(&state, items, release, 0).activated == null && state.focused == null)
+}
+
+test "caption drag boundary and captured clicks stay aligned through maximize and restore" {
+    var p = ui.Painter.new(&testing.alloc)
+    defer p.free()
+    assert(p.begin(run.PaintCanvas { dc: null, width: 800, height: 55, scale: 1.25, maximized: false }))
+    var bar = chrome.workspace_bar_sized(640, chrome.WorkspaceBarSize {
+        height: 44, button_width: 48, field_width: 0,
+    })
+    let drag = frame.DragArea { height: 55, right: 180 }
+    var state = ui.State {}
+    var slots = [bar.button(chrome.Command.Minimize, 1), bar.button(chrome.Command.Maximize, 2),
+        bar.button(chrome.Command.Close, 3)]
+    let items = slots[0..3]
+    assert(drag.contains(619, 18, 800) && !drag.contains(620, 18, 800))
+    let down = event.EventKind.MouseDown(event.MouseButton.Left, 680, 18)
+    let up_event = event.EventKind.MouseUp(event.MouseButton.Left, 680, 18)
+    deliver(&state, items, down, 0)
+    assert(state.presses(2) && state.hovers(2))
+    chrome.draw_command(&p, slots[1], chrome.Command.Maximize, &state, ui.Theme {})
+    deliver(&state, items, event.EventKind.MouseLeft, 0)
+    assert(state.hovered == null && state.presses(2))
+    assert(deliver(&state, items, event.EventKind.MouseUp(event.MouseButton.Left, 740, 18), 0).activated == null)
+    assert(state.hovers(3))
+    deliver(&state, items, down, 0)
+    deliver(&state, items, event.EventKind.Focused(false), 0)
+    assert(state.pressed == null && state.hovered == null)
+    assert(deliver(&state, items, up_event, 0).activated == null)
+    deliver(&state, items, down, 0)
+    assert(is(deliver(&state, items, up_event, 0).activated, 2))
+    slots[1] = bar.button(chrome.Command.Restore, 2)
+    chrome.draw_command(&p, slots[1], chrome.Command.Restore, &state, ui.light_theme())
+    deliver(&state, items, down, 0)
+    deliver(&state, items, event.EventKind.MouseCaptureLost, 0)
+    assert(deliver(&state, items, up_event, 0).activated == null)
+    deliver(&state, items, down, 0)
+    assert(is(deliver(&state, items, up_event, 0).activated, 2))
+}
+
+// Route editor input before command keys. A composing field owns Enter.
+type CommandMenu = {
+    field: textfield.TextField, open: bool = false, cursor: i64 = 0,
+    painter: ui.Painter, bounds: ui.Rect,
+}
+
+fn CommandMenu.send(self: *CommandMenu, kind: event.EventKind, mods: event.Mods) -> ?i64 {
+    let ev = event.Event { window: 1, kind: kind, mods: mods }
+    if self.open {
+        let response = self.field.handle(&self.painter, self.bounds, ev, null)
+        if response.changed { self.cursor = 0 }
+        if response.handled { return null }
+    }
+    match kind {
+        event.EventKind.KeyDown(key, _scan, repeat) => {
+            if key == event.K && (mods & event.MOD_CTRL) != 0 && !repeat {
+                self.open = true
+                self.cursor = 0
+                self.field.free()
+                return null
+            }
+            if !self.open { return null }
+            if key == event.ESCAPE { self.open = false
+                return null }
+            let names = ["Use Graphite theme", "Use Paper theme", "Toggle line numbers", "Toggle test highlighting"]
+            let query = self.field.editor.value.text
+            var ids: [4]i64 = [0; 4]
+            var count: i64 = 0
+            loop i in 0..4 {
+                let name = names[i]
+                loop j in 0..name.len - query.len + 1 {
+                    if strings.eq_ignore_case(name.ptr[j..j + query.len] as str, query) {
+                        ids[count] = i
+                        count += 1
+                        break
+                    }
+                }
+            }
+            if count == 0 { return null }
+            if key == event.ARROW_UP || (key == event.TAB && (mods & event.MOD_SHIFT) != 0) {
+                self.cursor = (self.cursor + count - 1) % count
+            }
+            if key == event.ARROW_DOWN || (key == event.TAB && (mods & event.MOD_SHIFT) == 0) {
+                self.cursor = (self.cursor + 1) % count
+            }
+            if (key == event.ENTER || key == event.PAD_ENTER) && !repeat {
+                self.open = false
+                return ids[self.cursor]
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+test "workspace search filters committed text, wraps results and gives IME first refusal" {
+    let bar = chrome.workspace_bar(800)
+    var m = CommandMenu { field: textfield.TextField.new(&testing.alloc), bounds: bar.field,
+        painter: ui.Painter.new(&testing.alloc) }
+    defer m.painter.free()
+    defer m.field.free()
+    assert(m.painter.begin(run.PaintCanvas { dc: null, width: 800, height: 200, scale: 1.0, maximized: false }))
+    let show = event.EventKind.KeyDown(event.K, 0, false)
+    let enter = event.EventKind.KeyDown(event.ENTER, 0, false)
+    m.send(show, event.MOD_CTRL)
+    m.send(event.EventKind.KeyDown(event.ARROW_UP, 0, false), 0)
+    assert(m.open && m.cursor == 3)
+    m.send(event.EventKind.ImePreedit("THE", 3), 0)
+    assert(m.field.editor.has_preview && m.send(enter, 0) == null && m.open)
+    m.send(event.EventKind.ImeCommit("THE"), 0)
+    m.send(event.EventKind.ImeEnded, 0)
+    assert(m.cursor == 0 && m.field.editor.value.text == "THE")
+    m.field.draw(&m.painter, m.bounds, "Find a setting", ui.Theme {})
+    let caret = m.field.caret_rect(&m.painter, m.bounds)
+    assert(caret.left > m.bounds.x && caret.right <= m.bounds.x + m.bounds.w)
+    m.send(event.EventKind.KeyDown(event.TAB, 0, false), event.MOD_SHIFT)
+    assert(m.send(event.EventKind.KeyDown(event.ENTER, 0, true), 0) == null)
+    assert(is(m.send(enter, 0), 1) && !m.open)
+    m.send(show, event.MOD_CTRL)
+    m.send(event.EventKind.Char(90), 0)
+    assert(m.send(enter, 0) == null && m.open)
+    m.send(event.EventKind.KeyDown(event.ESCAPE, 0, false), 0)
+    assert(!m.open)
+    m.send(show, event.MOD_CTRL)
+    m.send(event.EventKind.Char(116), 0)
+    m.send(event.EventKind.Char(111), 0)
+    m.send(event.EventKind.KeyDown(event.ARROW_DOWN, 0, false), 0)
+    assert(is(m.send(event.EventKind.KeyDown(event.PAD_ENTER, 0, false), 0), 3))
+}
+
+test "editable preview switches theme, gutter, styled declarations and DPI without losing undo" {
+    var p = ui.Painter.new(&testing.alloc)
+    defer p.free()
+    var area = textarea.TextArea.new(&testing.alloc)
+    defer area.free()
+    assert(area.editor.load_buffered("fn sum() {}\ntest \"sum\" {}"))
+    var state = ui.State {}
+    loop i in 0..3 {
+        let scale = if i == 2 { 1.5 } else { 1.0 }
+        if scale != p.scale { area.invalidate() }
+        assert(p.begin(run.PaintCanvas { dc: null, width: 720, height: 240, scale: scale, maximized: false }))
+        let t = if i == 0 { ui.Theme {} } else { ui.light_theme() }
+        p.theme_choice(ui.Control { id: 1, kind: ui.Kind.Choice, label: "Paper", selected: i > 0,
+            bounds: ui.rect(0, 0, 196, 72) }, &state, t, ui.light_theme())
+        let clip = fnd.RECT { left: ui.px(if i == 1 { 16 as i32 } else { 43 as i32 }, scale),
+            top: ui.px(78, scale), right: 704, bottom: 230 }
+        let offset: i64 = if i == 0 { 12 } else { 13 }
+        var faces = [font.FaceSpan { start: 0, end: 2, face: &p.strong },
+            font.FaceSpan { start: offset, end: offset + 4, face: &p.strong }]
+        let colors = [font.PaintSpan { start: 0, end: 2, rgb: t.accent },
+            font.PaintSpan { start: offset, end: offset + 4, rgb: t.accent },
+            font.PaintSpan { start: offset + 5, end: offset + 10, rgb: t.muted }]
+        let count: i64 = if i == 1 { 1 } else { 2 }
+        assert(area.prepare_faces(p.surface.dc, &p.code, clip, 3, font.Direction.LeftToRight, faces[0..count]))
+        assert(area.layout.face_count == count && area.layout.count == 2)
+        assert(area.draw_spans(t.text, colors[0..count * 2 - 1]))
+        if i == 0 {
+            area.focus()
+            area.editor.value.anchor = 6
+            area.editor.value.caret = 6
+            assert(area.handle(event.Event { window: 1, mods: 0, kind: event.EventKind.Char(88) }, null).changed)
+        }
+    }
+    assert(area.handle(event.Event { window: 1, mods: event.MOD_CTRL, kind: event.EventKind.KeyDown(event.Z, 0, false) }, null).changed)
+    assert(area.editor.value.contents() == "fn sum() {}\ntest \"sum\" {}")
+}

@@ -12,6 +12,8 @@ pub enum Status {
     Exited(i64),
     /// The test failed on its own terms (an assert, a stop it did not expect), with what it said.
     Failed(String),
+    /// The test ended itself, neither passed nor failed (`testing.skip`), for this reason.
+    Skipped(String),
     /// The program's own check stopped it (a program run), with this exit code.
     Stopped(i64),
     /// Rails found something wrong and stopped the run there.
@@ -95,6 +97,25 @@ impl Run {
 /// exit code goes by it when `--deny-findings` asks (BUG 357).
 static FOUND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// How a test that ended itself is told from what it wrote (`std/testrun.str`): it skipped itself, or
+/// an error reached it, which is no stop that it may expect. `None` when it did neither.
+pub fn ended_itself(out: &str, said: impl FnOnce() -> String) -> Option<Status> {
+    if let Some(why) = out.lines().find_map(|l| l.split_once("\u{2}S").map(|(_, why)| why)) {
+        return Some(Status::Skipped(why.trim().to_string()));
+    }
+    out.contains("\u{2}T!\n").then(|| Status::Failed(said()))
+}
+
+/// What a test said when it stopped: of what it wrote before the stack `--debug` writes after it
+/// (BUG 263), the last line at the start of a line, since an assert's explanation follows it
+/// indented (`    n: 3`).
+pub fn last_said(out: &str, err: &str) -> String {
+    let all = format!("{out}{err}");
+    let before = all.split("the stack, innermost first:").next().unwrap_or(&all);
+    let said = |l: &&str| !l.starts_with('\u{2}') && !l.trim().is_empty();
+    before.lines().filter(said).rfind(|l| !l.starts_with(' ')).or_else(|| before.lines().rfind(said)).unwrap_or("it stopped the program").trim().to_string()
+}
+
 /// Count `n` more things found.
 pub fn found(n: usize) {
     FOUND.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
@@ -128,6 +149,7 @@ pub fn print(check: &str, runs: &[Run]) {
                 say(format!("{head}the program ended with exit code {code}{after}"))
             }
             Status::Failed(why) => say(format!("{head}failed: {why}")),
+            Status::Skipped(why) => say(format!("{head}skipped: {why}")),
             Status::Stopped(code) => say(format!("{head}the program stopped itself, with exit code {code}")),
             Status::Finding => say(format!("{head}finding: the program {}", r.finding.as_deref().unwrap_or(""))),
             Status::NotChecked(call) => say(format!("{head}could not check the rest: the program calls {call}, which rails cannot run")),
@@ -156,8 +178,12 @@ pub fn print(check: &str, runs: &[Run]) {
         let found = count(&|r| r.has_findings());
         let failed = count(&|r| matches!(r.status, Status::Failed(_)));
         let not_checked = count(&|r| matches!(r.status, Status::NotChecked(_) | Status::Limit(_)));
+        let skipped = match count(&|r| matches!(r.status, Status::Skipped(_)) && !r.has_findings()) {
+            0 => String::new(),
+            n => format!(", {n} skipped"),
+        };
         say(format!(
-            "{} test{}: {clean} clean, {found} with findings, {failed} failed on {} own, {not_checked} not checked to the end",
+            "{} test{}: {clean} clean, {found} with findings, {failed} failed on {} own, {not_checked} not checked to the end{skipped}",
             tests.len(),
             if tests.len() == 1 { "" } else { "s" },
             if failed == 1 { "its" } else { "their" }
@@ -201,6 +227,7 @@ pub fn json(file: &str, checks: &[&str], runs: &[Run]) -> String {
             Status::Ok => ("ok", String::new()),
             Status::Exited(c) => ("exited", format!(",\"exit_code\":{c}")),
             Status::Failed(why) => ("failed", format!(",\"failure\":{}", json_str(why))),
+            Status::Skipped(why) => ("skipped", format!(",\"reason\":{}", json_str(why))),
             Status::Stopped(c) => ("stopped", format!(",\"exit_code\":{c}")),
             Status::Finding => ("finding", String::new()),
             Status::NotChecked(call) => ("not_checked", format!(",\"call\":{}", json_str(call))),

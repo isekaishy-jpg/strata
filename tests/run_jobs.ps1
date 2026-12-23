@@ -3,7 +3,7 @@
 #   powershell -File tests/run_jobs.ps1 -Mode Quick    jobs + std.sync/chan/atomic suites (release + debug, uncached),
 #                                                      both examples in both builds, 20 seeded trials (the short CI mode)
 #   powershell -File tests/run_jobs.ps1 -Mode Full     Quick + 3 repeat rounds + 100 seeded trials + 1 million jobs
-#   powershell -File tests/run_jobs.ps1 -Mode Bench    the benchmark matrix (tests/jobs_bench.str), image baker x3,
+#   powershell -File tests/run_jobs.ps1 -Mode Bench    the benchmark matrix (kit/tests/jobs_bench.str), image baker x3,
 #                                                      1 million jobs x3, and the Strata3D bench when -EnginePath is given
 #   powershell -File tests/run_jobs.ps1 -Mode Soak     seeded trials + million rounds for -Minutes (default 10)
 #
@@ -35,6 +35,8 @@ try {
     }
 
     function Invoke-Step([string]$name, [string[]]$cmdArgs, [string]$mustMatch) {
+        # Here a line on stderr, such as the name of the file being tested, is no failure.
+        $ErrorActionPreference = 'Continue'
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
         $out = & $compiler @cmdArgs 2>&1
         $code = $LASTEXITCODE
@@ -50,15 +52,12 @@ try {
         return $text
     }
 
-    $suites = @('pool', 'runtime', 'scope', 'graph', 'delivery', 'sched', 'parallel')
     $stdSuites = @('std/sync.str', 'std/chan.str', 'std/atomic.str')
 
     if ($Mode -eq 'Quick' -or $Mode -eq 'Full') {
         $rounds = if ($Mode -eq 'Full') { 4 } else { 1 }
         foreach ($r in 1..$rounds) {
-            foreach ($s in $suites) {
-                Invoke-Step "jobs_$s (round $r)" @('test', "tests/jobs_$s.str", '--both', '--no-cache', '--timeout', '180') 'test\(s\) passed' | Out-Null
-            }
+            Invoke-Step "kit.jobs tests (round $r)" @('test', 'kit/strata.toml', '--profile', 'jobs', '--no-cache') 'test\(s\) passed' | Out-Null
         }
         foreach ($s in $stdSuites) {
             Invoke-Step "$s" @('test', $s, '--both', '--no-cache', '--timeout', '180') 'test\(s\) passed' | Out-Null
@@ -68,21 +67,21 @@ try {
         Invoke-Step 'example jobs_image_baker (release)' @('run', 'examples/jobs_image_baker.str') 'all checks hold' | Out-Null
         Invoke-Step 'example jobs_image_baker (debug)' @('run', 'examples/jobs_image_baker.str', '--debug') 'all checks hold' | Out-Null
         $n = if ($Mode -eq 'Full') { 100 } else { 20 }
-        Invoke-Step "seeded trials x$n" @('run', 'tests/jobs_soak.str', '--', 'trials', "$n") 'failed=0' | Out-Null
+        Invoke-Step "seeded trials x$n" @('run', 'kit/tests/jobs_soak.str', '--', 'trials', "$n") 'failed=0' | Out-Null
         if ($Mode -eq 'Full') {
-            Invoke-Step 'one million jobs' @('run', 'tests/jobs_soak.str', '--', 'million') 'MILLION' | Out-Null
+            Invoke-Step 'one million jobs' @('run', 'kit/tests/jobs_soak.str', '--', 'million') 'MILLION' | Out-Null
         }
     }
 
     if ($Mode -eq 'Bench') {
-        $t = Invoke-Step 'benchmark matrix' @('run', 'tests/jobs_bench.str') 'BENCH_DONE'
+        $t = Invoke-Step 'benchmark matrix' @('run', 'kit/tests/jobs_bench.str') 'BENCH_DONE'
         ($t -split "`n") | Where-Object { $_ -match '^BENCH' } | ForEach-Object { Write-Host "    $_" }
         foreach ($i in 1..3) {
             $t = Invoke-Step "image baker run $i" @('run', 'examples/jobs_image_baker.str') 'all checks hold'
             ($t -split "`n") | Where-Object { $_ -match 'frames|stale|class|identical' } | ForEach-Object { Write-Host "    $_" }
         }
         foreach ($i in 1..3) {
-            $t = Invoke-Step "one million jobs run $i" @('run', 'tests/jobs_soak.str', '--', 'million') 'MILLION'
+            $t = Invoke-Step "one million jobs run $i" @('run', 'kit/tests/jobs_soak.str', '--', 'million') 'MILLION'
             ($t -split "`n") | Where-Object { $_ -match 'MILLION' } | ForEach-Object { Write-Host "    $_" }
         }
         if ($EnginePath -and (Test-Path (Join-Path $EnginePath 'jobs.ps1'))) {
@@ -96,7 +95,7 @@ try {
     }
 
     if ($Mode -eq 'Soak') {
-        Invoke-Step "soak $Minutes min" @('run', 'tests/jobs_soak.str', '--', 'soak', "$Minutes") 'failed=0' | Out-Null
+        Invoke-Step "soak $Minutes min" @('run', 'kit/tests/jobs_soak.str', '--', 'soak', "$Minutes") 'failed=0' | Out-Null
     }
 }
 finally {

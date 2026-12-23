@@ -1,0 +1,1237 @@
+//! Writing glTF 2.0 in one file (.glb): shapes of triangles, materials with or without pictures, and a
+//! tree of things that use them. A shape is stored once, however many things have it and whatever they are painted with.
+use std.fmt
+use std.math
+use std.mem
+use std.vec
+use kit.data.json
+use kit.model.mesh
+
+/// Colors are linear, as glTF has them. `glow` may be brighter than 1.
+up type Paint = {
+    name: str = "",
+    color: [3]f64 = [1.0, 1.0, 1.0],
+    metal: f64 = 0.0,
+    rough: f64 = 1.0,
+    glow: [3]f64 = [0.0, 0.0, 0.0],
+    /// How much light goes through it, as through glass, from 0 to 1.
+    clear: f64 = 0.0,
+    /// How much it hides what is behind it, from 0 to 1. More programs show this than `clear`.
+    solid: f64 = 1.0,
+    /// What the alpha of the color picture means, as in `material.Surface`: below 0 nothing, at 0 it is a
+    /// mixture, and above that whatever has less is not there.
+    cut: f64 = -1.0,
+    /// Whether its back is seen too.
+    both: bool = false,
+    /// Pictures by number, or -1. The numbers above are multiplied with them. `surface` has roughness in
+    /// green and metal in blue, `shade` occlusion in red, and `bumps` normals with green up.
+    color_map: i64 = -1,
+    surface_map: i64 = -1,
+    shade_map: i64 = -1,
+    bumps_map: i64 = -1,
+    glow_map: i64 = -1,
+    /// Whether clips can change how brightly it glows, with `pulse`.
+    pulses: bool = false,
+    /// How much further on in its picture the glow is than the others in theirs, to the right and down.
+    glow_shift: [2]f64 = [0.0, 0.0],
+    /// How many times the pictures repeat across and down.
+    tile: [2]f64 = [1.0, 1.0],
+    /// Whether clips can move its color picture, with `slide`.
+    slides: bool = false,
+}
+
+/// What a clip changes of a thing.
+up type Way: u8 =
+    | Place = 0
+    | Turn = 1
+    | Size = 2
+
+/// What a channel moves: a node, or something of a paint.
+type Moves = | Node | Color | Light
+
+type Channel = { clip: i64, node: i64, way: Way, times: i64, values: i64, steps: bool = false, moves: Moves = Moves.Node }
+
+type Shape = { points: i64, colors: bool, second: bool, first: i64, runs: i64 }
+type Node = { name: str, mesh: i64, parent: i64, move: [3]f64, turn: [4]f64, size: [3]f64, child: i64 = -1, last: i64 = -1, next: i64 = -1, light: i64 = -1, camera: i64 = -1, loose: bool = false, lower: i64 = -1, far: f64 = 0.0, cover: f64 = 0.0, many: [3]i64 = [-1; 3] }
+
+/// A light with a linear color. One that is a `sun` shines along minus z with `power` in lux, and others to
+/// all sides with candela. They end at `range`, if that is not 0.
+up type Light = { name: str = "", sun: bool = false, color: [3]f64 = [1.0, 1.0, 1.0], power: f64 = 1.0, range: f64 = 0.0 }
+
+up type Writer = {
+    data: vec.Vec[u8],
+    views: json.JsonWriter,
+    numbers: json.JsonWriter,
+    paints: json.JsonWriter,
+    meshes: json.JsonWriter,
+    images: json.JsonWriter,
+    lights: json.JsonWriter,
+    cameras: json.JsonWriter,
+    clips: vec.Vec[str],
+    channels: vec.Vec[Channel],
+    /// Whether a clip can move its picture, for every paint.
+    slides: vec.Vec[bool],
+    shapes: vec.Vec[Shape],
+    nodes: vec.Vec[Node],
+    view_count: i64 = 0,
+    number_count: i64 = 0,
+    paint_count: i64 = 0,
+    mesh_count: i64 = 0,
+    image_count: i64 = 0,
+    light_count: i64 = 0,
+    camera_count: i64 = 0,
+    bright: bool = false,
+    tiled: bool = false,
+    slid: bool = false,
+    /// Whether a thing has lower detail levels.
+    stepped: bool = false,
+    /// Whether a thing shows its mesh many times.
+    massed: bool = false,
+    /// How far cameras see, or 0 for no end. Some programs lose what is near when there is none.
+    far: f64 = 0.0,
+    glass: bool = false,
+    alloc: mem.Allocator,
+}
+
+/// Names that are given to it have to stay until `finish`.
+up fn Writer.new(alloc: mem.Allocator) -> Writer {
+    var w = Writer {
+        data: vec.Vec.new[u8](&mem.heap), shapes: vec.Vec.new[Shape](&mem.heap), nodes: vec.Vec.new[Node](&mem.heap),
+        clips: vec.Vec.new[str](&mem.heap), channels: vec.Vec.new[Channel](&mem.heap), slides: vec.Vec.new[bool](&mem.heap),
+        views: json.JsonWriter.new(alloc), numbers: json.JsonWriter.new(alloc),
+        paints: json.JsonWriter.new(alloc), meshes: json.JsonWriter.new(alloc), images: json.JsonWriter.new(alloc),
+        lights: json.JsonWriter.new(alloc), cameras: json.JsonWriter.new(alloc), alloc,
+    }
+    w.views.arr_begin()
+    w.numbers.arr_begin()
+    w.paints.arr_begin()
+    w.meshes.arr_begin()
+    w.images.arr_begin()
+    w.lights.arr_begin()
+    w.cameras.arr_begin()
+    return w
+}
+
+up fn Writer.free(w: *Writer) {
+    w.data.free()
+    w.shapes.free()
+    w.nodes.free()
+    w.clips.free()
+    w.channels.free()
+    w.slides.free()
+}
+
+fn field(j: *json.JsonWriter, name: str, n: i64) {
+    j.key(name)
+    j.val_i64(n)
+}
+
+fn row(j: *json.JsonWriter, name: str, v: []f64) {
+    j.key(name)
+    j.arr_begin()
+    loop i in 0..v.len { j.val_f64(v[i]) }
+    j.arr_end()
+}
+
+/// A number with the eight digits that programs keep of it, which is shorter as text.
+fn brief(v: f64) -> f64 {
+    if v == 0.0 || math.abs(v) < 1.0e-12 { return 0.0 }
+    let steps = math.pow(10.0, 7.0 - math.floor(math.log10(math.abs(v))))
+    return math.round(v * steps) / steps
+}
+
+fn briefly(v: []f64) -> [4]f64 {
+    var out: [4]f64 = [0.0; 4]
+    loop i in 0..v.len { out[i] = brief(v[i]) }
+    return out
+}
+
+/// Room for `n` bytes. `target` is what they are for: 34962 corners, each `stride` long, 34963 indices, and
+/// 0 something else.
+fn Writer.view(w: *Writer, n: i64, target: i64, stride: i64) -> ^u8 {
+    loop (w.data.len & 3) != 0 { w.data.push(0) }
+    let at = w.data.len
+    w.data.reserve(n)
+    w.data.len += n
+    let j = &w.views
+    j.obj_begin()
+    field(j, "buffer", 0)
+    field(j, "byteOffset", at)
+    field(j, "byteLength", n)
+    if stride > 0 { field(j, "byteStride", stride) }
+    if target > 0 { field(j, "target", target) }
+    j.obj_end()
+    w.view_count += 1
+    return ^w.data.ptr[at]
+}
+
+/// Numbers in the last view. The object stays open.
+fn Writer.accessor(w: *Writer, at: i64, count: i64, kind: i64, shape: str) {
+    let j = &w.numbers
+    j.obj_begin()
+    field(j, "bufferView", w.view_count - 1)
+    if at > 0 { field(j, "byteOffset", at) }
+    field(j, "componentType", kind)
+    field(j, "count", count)
+    j.key("type")
+    j.val_str(shape)
+    w.number_count += 1
+}
+
+/// Triangles, three corners each, as `runs` that follow each other: how many corners each has. Every run
+/// can have a paint of its own. `colors` are linear, 16 bits for each of red, green, blue and alpha, and
+/// `second` are other texture coordinates, such as those of a light map.
+/// Corners that are the same are stored once. Gives the number of the shape.
+up fn Writer.shape(w: *Writer, corners: ^mesh.Vertex, colors: ?^u16, second: ?^f32, runs: []i64) -> i64 {
+    var count: i64 = 0
+    loop i in 0..runs.len { count += runs[i] }
+    let extra: i64 = (if colors == null { 0 } else { 2 }) + (if second == null { 0 } else { 2 })
+    let words = 8 + extra
+    let ids = mem.alloc_pages((count * 8 + 8) as u64) as ^u32
+    defer mem.free_pages(ids as ^u8)
+    let first = ^ids[count]
+    var items = corners as ^u32
+    if extra > 0 {
+        items = mem.alloc_pages((count * words * 4 + 8) as u64) as ^u32
+        loop i in 0..count {
+            let to = ^items[i * words]
+            mem.copy_bytes(to as ^u8, ^corners[i] as ^u8, 32)
+            if colors != null { mem.copy_bytes(^to[8] as ^u8, ^colors[i * 4] as ^u8, 8) }
+            if second != null { mem.copy_bytes(^to[words - 2] as ^u8, ^second[i * 2] as ^u8, 8) }
+        }
+    }
+    defer { if extra > 0 { mem.free_pages(items as ^u8) } }
+    let n = mesh.number(items, count, words, words, ids, first)
+
+    let out = w.view(n * 32, 34962, 32)
+    var low: [3]f64 = [0.0; 3]
+    var high: [3]f64 = [0.0; 3]
+    loop i in 0..n {
+        let v = &corners[first[i] as i64]
+        mem.copy_bytes(^out[i * 32], v as ^u8, 32)
+        let at: [3]f64 = [v.x as f64, v.y as f64, v.z as f64]
+        loop k in 0..3 {
+            if i == 0 || at[k] < low[k] { low[k] = at[k] }
+            if i == 0 || at[k] > high[k] { high[k] = at[k] }
+        }
+    }
+    let points = w.number_count
+    let j = &w.numbers
+    w.accessor(0, n, 5126, "VEC3")
+    row(j, "min", low[..])
+    row(j, "max", high[..])
+    j.obj_end()
+    w.accessor(12, n, 5126, "VEC3")
+    j.obj_end()
+    w.accessor(24, n, 5126, "VEC2")
+    j.obj_end()
+    if colors != null {
+        let c = w.view(n * 8, 34962, 8)
+        loop i in 0..n { mem.copy_bytes(^c[i * 8], ^colors[first[i] as i64 * 4] as ^u8, 8) }
+        w.accessor(0, n, 5123, "VEC4")
+        j.key("normalized")
+        j.val_bool(true)
+        j.obj_end()
+    }
+    if second != null {
+        let t = w.view(n * 8, 34962, 8)
+        loop i in 0..n { mem.copy_bytes(^t[i * 8], ^second[first[i] as i64 * 2] as ^u8, 8) }
+        w.accessor(0, n, 5126, "VEC2")
+        j.obj_end()
+    }
+    // The largest number of either size is kept free, since it can mean something else.
+    let small = n < 65535
+    let size: i64 = if small { 2 } else { 4 }
+    let q = w.view(count * size, 34963, 0)
+    loop i in 0..count { if small { (q as ^u16)[i] = ids[i] as u16 } else { (q as ^u32)[i] = ids[i] } }
+    var at: i64 = 0
+    loop i in 0..runs.len {
+        w.accessor(at * size, runs[i], if small { 5123 } else { 5125 }, "SCALAR")
+        j.obj_end()
+        at += runs[i]
+    }
+    w.shapes.push(Shape { points, colors: colors != null, second: second != null, first: w.number_count - runs.len, runs: runs.len })
+    return w.shapes.len - 1
+}
+
+/// A PNG or JPEG file as a picture for paints. It repeats.
+up fn Writer.picture(w: *Writer, name: str, b: []u8) -> i64 {
+    let out = w.view(b.len, 0, 0)
+    mem.copy_bytes(out, b.ptr, b.len)
+    let j = &w.images
+    j.obj_begin()
+    j.key("name")
+    j.val_str(name)
+    j.key("mimeType")
+    j.val_str(if b.len > 0 && b[0] == 0xff { "image/jpeg" } else { "image/png" })
+    field(j, "bufferView", w.view_count - 1)
+    j.obj_end()
+    w.image_count += 1
+    return w.image_count - 1
+}
+
+fn Writer.map(w: *Writer, name: str, picture: i64, tile: [2]f64, shift: [2]f64, slides: bool) {
+    if picture < 0 { return }
+    let j = &w.paints
+    j.key(name)
+    j.obj_begin()
+    field(j, "index", picture)
+    if slides || tile[0] != 1.0 || tile[1] != 1.0 || shift[0] != 0.0 || shift[1] != 0.0 {
+        w.tiled = true
+        j.key("extensions")
+        j.obj_begin()
+        j.key("KHR_texture_transform")
+        j.obj_begin()
+        if slides || shift[0] != 0.0 || shift[1] != 0.0 { row(j, "offset", shift[..]) }
+        row(j, "scale", tile[..])
+        j.obj_end()
+        j.obj_end()
+    }
+    j.obj_end()
+}
+
+up fn Writer.paint(w: *Writer, p: Paint) -> i64 {
+    let j = &w.paints
+    j.obj_begin()
+    j.key("name")
+    j.val_str(p.name)
+    j.key("pbrMetallicRoughness")
+    j.obj_begin()
+    let c: [4]f64 = [p.color[0], p.color[1], p.color[2], math.clamp(p.solid, 0.0, 1.0)]
+    row(j, "baseColorFactor", c[..])
+    j.key("metallicFactor")
+    j.val_f64(p.metal)
+    j.key("roughnessFactor")
+    j.val_f64(p.rough)
+    w.map("baseColorTexture", p.color_map, p.tile, [0.0, 0.0], p.slides)
+    w.map("metallicRoughnessTexture", p.surface_map, p.tile, [0.0, 0.0], false)
+    j.obj_end()
+    w.map("normalTexture", p.bumps_map, p.tile, [0.0, 0.0], false)
+    w.map("occlusionTexture", p.shade_map, p.tile, [0.0, 0.0], false)
+    let most = math.max(p.glow[0], math.max(p.glow[1], p.glow[2]))
+    let strength = if p.pulses && most > 0.0 { most } else { math.max(1.0, most) }
+    if most > 0.0 {
+        let g: [3]f64 = [p.glow[0] / strength, p.glow[1] / strength, p.glow[2] / strength]
+        row(j, "emissiveFactor", g[..])
+        w.map("emissiveTexture", p.glow_map, p.tile, p.glow_shift, false)
+    }
+    if strength != 1.0 || p.clear > 0.0 {
+        j.key("extensions")
+        j.obj_begin()
+        if strength != 1.0 {
+            w.bright = true
+            j.key("KHR_materials_emissive_strength")
+            j.obj_begin()
+            j.key("emissiveStrength")
+            j.val_f64(strength)
+            j.obj_end()
+        }
+        if p.clear > 0.0 {
+            w.glass = true
+            j.key("KHR_materials_transmission")
+            j.obj_begin()
+            j.key("transmissionFactor")
+            j.val_f64(p.clear)
+            j.obj_end()
+        }
+        j.obj_end()
+    }
+    if p.cut >= 0.0 || p.solid < 1.0 {
+        j.key("alphaMode")
+        j.val_str(if p.cut > 0.0 { "MASK" } else { "BLEND" })
+        if p.cut > 0.0 {
+            j.key("alphaCutoff")
+            j.val_f64(p.cut)
+        }
+    }
+    if p.both {
+        j.key("doubleSided")
+        j.val_bool(true)
+    }
+    j.obj_end()
+    w.slides.push(p.slides && p.color_map >= 0)
+    w.paint_count += 1
+    return w.paint_count - 1
+}
+
+/// A shape with a paint for each of its runs. Gives the number that nodes take.
+up fn Writer.mesh(w: *Writer, name: str, shape: i64, paints: []i64) -> i64 {
+    let s = w.shapes.ptr[shape]
+    let j = &w.meshes
+    j.obj_begin()
+    j.key("name")
+    j.val_str(name)
+    j.key("primitives")
+    j.arr_begin()
+    loop i in 0..s.runs {
+        j.obj_begin()
+        j.key("attributes")
+        j.obj_begin()
+        field(j, "POSITION", s.points)
+        field(j, "NORMAL", s.points + 1)
+        field(j, "TEXCOORD_0", s.points + 2)
+        if s.colors { field(j, "COLOR_0", s.points + 3) }
+        if s.second { field(j, "TEXCOORD_1", s.points + (if s.colors { 4 } else { 3 })) }
+        j.obj_end()
+        field(j, "indices", s.first + i)
+        field(j, "material", paints[i])
+        j.obj_end()
+    }
+    j.arr_end()
+    j.obj_end()
+    w.mesh_count += 1
+    return w.mesh_count - 1
+}
+
+fn dot(a: [3]f64, b: [3]f64) -> f64 { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+
+/// The turn of three axes that are square to each other and of length 1.
+up fn turn_of(m: [3][3]f64) -> [4]f64 {
+    // m[c][r]: the row r of the axis c.
+    let t = m[0][0] + m[1][1] + m[2][2]
+    var q: [4]f64 = [0.0, 0.0, 0.0, 1.0]
+    if t > 0.0 {
+        let s = math.sqrt(t + 1.0) * 2.0
+        q = [(m[1][2] - m[2][1]) / s, (m[2][0] - m[0][2]) / s, (m[0][1] - m[1][0]) / s, s * 0.25]
+    } else {
+        let i: i64 = if m[0][0] >= m[1][1] && m[0][0] >= m[2][2] { 0 } else if m[1][1] >= m[2][2] { 1 } else { 2 }
+        let a = (i + 1) % 3
+        let b = (i + 2) % 3
+        let s = math.sqrt(math.max(0.0, 1.0 + m[i][i] - m[a][a] - m[b][b])) * 2.0
+        q[i] = s * 0.25
+        q[a] = (m[i][a] + m[a][i]) / s
+        q[b] = (m[i][b] + m[b][i]) / s
+        q[3] = (m[a][b] - m[b][a]) / s
+    }
+    let n = math.sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
+    loop i in 0..4 { q[i] = q[i] / n }
+    return q
+}
+
+fn Writer.add(w: *Writer, n: Node) -> i64 {
+    let at = w.nodes.len
+    w.nodes.push(n)
+    if n.parent >= 0 {
+        let p = &w.nodes.ptr[n.parent]
+        if p.last < 0 { p.child = at } else { w.nodes.ptr[p.last].next = at }
+        p.last = at
+    }
+    return at
+}
+
+/// A thing in the tree: its mesh, or -1, the thing it belongs to, or -1, and where it is in that, as the
+/// places of the x, y and z axes and of the middle. Gives the number for what belongs to it.
+///
+/// glTF things are moved, turned and sized, and cannot lean. One that leans becomes two that do not, one
+/// in the other, which is exact.
+up fn Writer.node(w: *Writer, name: str, mesh: i64, parent: i64, axes: [3][3]f64, middle: [3]f64) -> i64 {
+    var a = axes
+    var v: [3][3]f64 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    var leans = false
+    // Turn pairs of axes until all are square to each other (Jacobi, from one side).
+    loop _ in 0..40 {
+        var done = true
+        loop k in 0..3 {
+            let i: i64 = if k == 2 { 1 } else { 0 }
+            let j: i64 = if k == 0 { 1 } else { 2 }
+            let ii = dot(a[i], a[i])
+            let jj = dot(a[j], a[j])
+            let ij = dot(a[i], a[j])
+            if math.abs(ij) <= 1.0e-10 * math.sqrt(ii * jj) { continue }
+            done = false
+            leans = true
+            let z = (jj - ii) / (2.0 * ij)
+            let t = (if z < 0.0 { -1.0 } else { 1.0 }) / (math.abs(z) + math.sqrt(1.0 + z * z))
+            let c = 1.0 / math.sqrt(1.0 + t * t)
+            let s = c * t
+            loop r in 0..3 {
+                let x = a[i][r]
+                let y = a[j][r]
+                a[i][r] = c * x - s * y
+                a[j][r] = s * x + c * y
+                let p = v[i][r]
+                let q = v[j][r]
+                v[i][r] = c * p - s * q
+                v[j][r] = s * p + c * q
+            }
+        }
+        if done { break }
+    }
+    var size: [3]f64 = [0.0; 3]
+    let turned = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) - a[1][0] * (a[0][1] * a[2][2] - a[0][2] * a[2][1]) + a[2][0] * (a[0][1] * a[1][2] - a[0][2] * a[1][1]) < 0.0
+    loop i in 0..3 {
+        size[i] = math.sqrt(dot(a[i], a[i]))
+        if i == 0 && turned { size[i] = -size[i] }
+        loop r in 0..3 { a[i][r] = a[i][r] / size[i] }
+        // One is one, not almost one.
+        if math.abs(math.abs(size[i]) - 1.0) < 1.0e-12 { size[i] = if size[i] < 0.0 { -1.0 } else { 1.0 } }
+    }
+    let at = w.add(Node { name, mesh: if leans { -1 } else { mesh }, parent, move: middle, turn: turn_of(a), size })
+    if !leans { return at }
+    // The turns were gathered in `v`. The inner one undoes them.
+    var back: [3][3]f64 = v
+    loop i in 0..3 { loop r in 0..3 { back[i][r] = v[r][i] } }
+    return w.add(Node { name, mesh, parent: at, move: [0.0; 3], turn: turn_of(back), size: [1.0; 3] })
+}
+
+/// Say up to how far away a thing is shown, or 0 for always, and how much of the height of a view it fills
+/// there, from 0 to 1.
+up fn Writer.until(w: *Writer, node: i64, far: f64, cover: f64) {
+    w.nodes.ptr[node].far = far
+    w.nodes.ptr[node].cover = cover
+}
+
+/// A lower detail level of a thing, after those it has, in the same place (`MSFT_lod`). It stands for the
+/// thing and all that belongs to it. Programs that know no levels show the thing itself, as this one is in
+/// no scene. Give it a mesh, or -1 and things that belong to it.
+up fn Writer.lower(w: *Writer, node: i64, name: str, mesh: i64) -> i64 {
+    let top = w.nodes.ptr[node]
+    let at = w.nodes.len
+    w.nodes.push(Node { name, mesh, parent: -1, move: top.move, turn: top.turn, size: top.size, loose: true })
+    var last = node
+    loop w.nodes.ptr[last].lower >= 0 { last = w.nodes.ptr[last].lower }
+    w.nodes.ptr[last].lower = at
+    w.stepped = true
+    return at
+}
+
+/// What is known of the levels of a thing, for programs that take it from there: how much of a view each
+/// fills where it ends, and how far that is.
+fn told(w: *Writer, j: *json.JsonWriter, node: i64) {
+    j.key("extras")
+    j.obj_begin()
+    loop pass in 0..2 {
+        if pass == 0 && w.nodes.ptr[node].lower < 0 { continue }
+        j.key(if pass == 0 { "MSFT_screencoverage" } else { "distances" })
+        j.arr_begin()
+        var at = node
+        loop at >= 0 {
+            j.val_f64(brief(if pass == 0 { w.nodes.ptr[at].cover } else { w.nodes.ptr[at].far }))
+            at = w.nodes.ptr[at].lower
+        }
+        j.arr_end()
+    }
+    j.obj_end()
+}
+
+/// A clip, which things move in. Programs show clips by name, so each has its own.
+up fn Writer.clip(w: *Writer, name: str) -> i64 {
+    w.clips.push(name)
+    return w.clips.len - 1
+}
+
+/// Numbers for the keys of clips, `wide` for each key: 1 for times in seconds, which have to rise, 2 for
+/// pictures, 3 for places and sizes, and 4 for turns. Any number of things can have the same ones.
+up fn Writer.keys(w: *Writer, values: []f64, wide: i64) -> i64 {
+    let out = w.view(values.len * 4, 0, 0) as ^f32
+    loop i in 0..values.len { out[i] = values[i] as f32 }
+    w.accessor(0, values.len / wide, 5126, if wide == 1 { "SCALAR" } else if wide == 2 { "VEC2" } else if wide == 3 { "VEC3" } else { "VEC4" })
+    if wide == 1 && values.len > 0 {
+        // As they are in the file, and not as they were given.
+        let low = [out[0] as f64]
+        let high = [out[values.len - 1] as f64]
+        row(&w.numbers, "min", low[..])
+        row(&w.numbers, "max", high[..])
+    }
+    w.numbers.obj_end()
+    return w.number_count - 1
+}
+
+/// Where one of many is, as for `Writer.node`. These must not lean.
+up type Place = { axes: [3][3]f64, middle: [3]f64 }
+
+/// Show the mesh of a thing many times (`EXT_mesh_gpu_instancing`), at these places in the thing. That is one
+/// thing and three lists, however many there are. Programs that do not know it show the mesh once, where the
+/// thing is.
+up fn Writer.many(w: *Writer, node: i64, places: []Place) {
+    let moves = mem.alloc_pages((places.len * 80 + 8) as u64) as ^f64
+    defer mem.free_pages(moves as ^u8)
+    let turns = ^moves[places.len * 3]
+    let sizes = ^moves[places.len * 7]
+    loop i in 0..places.len {
+        var a = places[i].axes
+        let turned = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) - a[1][0] * (a[0][1] * a[2][2] - a[0][2] * a[2][1]) + a[2][0] * (a[0][1] * a[1][2] - a[0][2] * a[1][1]) < 0.0
+        loop j in 0..3 {
+            var size = math.sqrt(dot(a[j], a[j]))
+            if j == 0 && turned { size = -size }
+            loop r in 0..3 { a[j][r] = a[j][r] / size }
+            sizes[i * 3 + j] = size
+            moves[i * 3 + j] = places[i].middle[j]
+        }
+        let q = turn_of(a)
+        loop j in 0..4 { turns[i * 4 + j] = q[j] }
+    }
+    let n = &w.nodes.ptr[node]
+    n.many = [w.keys(moves[0..places.len * 3], 3), w.keys(turns[0..places.len * 4], 4), w.keys(sizes[0..places.len * 3], 3)]
+    w.massed = true
+}
+
+/// Let a clip move a thing, from key to key in straight lines. While it plays, the keys take the place of
+/// what `node` was given. A turn goes the short way to the next one, so a whole turn has keys between.
+up fn Writer.moves(w: *Writer, clip: i64, node: i64, way: Way, times: i64, values: i64) {
+    w.channels.push(Channel { clip, node, way, times, values })
+}
+
+/// As `moves`, but it stays as it is until the next key, and then is there at once.
+up fn Writer.jumps(w: *Writer, clip: i64, node: i64, way: Way, times: i64, values: i64) {
+    w.channels.push(Channel { clip, node, way, times, values, steps: true })
+}
+
+/// Let a clip move the color picture of a paint that `slides`, in straight lines. The keys are what is added to
+/// texture coordinates, to the right and down, so the picture goes the other way. As it repeats, one that has
+/// gone on by a whole number is as it was. Programs that know nothing of it leave it where it is.
+/// Its other pictures move along in programs with one place for all of them. They have no keys of their own,
+/// since Blender 5.0 cannot open a file that has those.
+up fn Writer.slide(w: *Writer, clip: i64, paint: i64, times: i64, values: i64) {
+    if w.slides.ptr[paint] {
+        w.slid = true
+        w.channels.push(Channel { clip, node: paint, way: Way.Place, times, values, moves: Moves.Color })
+    }
+}
+
+/// Let a clip change how brightly a paint that `pulses` glows, in straight lines. The keys are the largest
+/// number of its `glow`, and the others stay in proportion. Programs that know nothing of it show `glow`.
+up fn Writer.pulse(w: *Writer, clip: i64, paint: i64, times: i64, values: i64) {
+    w.slid = true
+    w.channels.push(Channel { clip, node: paint, way: Way.Size, times, values, moves: Moves.Light })
+}
+
+/// Give a thing no size, so that neither it nor what belongs to it is seen. A clip can show it.
+up fn Writer.hide(w: *Writer, node: i64) { w.nodes.ptr[node].size = [0.0; 3] }
+
+/// Clips that move nothing are not allowed, and are left out.
+fn Writer.animations(w: *Writer, j: *json.JsonWriter) {
+    var some = false
+    loop i in 0..w.clips.len {
+        var open = false
+        loop c in 0..w.channels.len {
+            let q = &w.channels.ptr[c]
+            if q.clip != i { continue }
+            if !some {
+                j.key("animations")
+                j.arr_begin()
+                some = true
+            }
+            if !open {
+                j.obj_begin()
+                j.key("name")
+                j.val_str(w.clips.ptr[i])
+                j.key("samplers")
+                j.arr_begin()
+                open = true
+            }
+            j.obj_begin()
+            field(j, "input", q.times)
+            field(j, "output", q.values)
+            if q.steps {
+                j.key("interpolation")
+                j.val_str("STEP")
+            }
+            j.obj_end()
+        }
+        if !open { continue }
+        j.arr_end()
+        j.key("channels")
+        j.arr_begin()
+        var at: i64 = 0
+        loop c in 0..w.channels.len {
+            let q = &w.channels.ptr[c]
+            if q.clip != i { continue }
+            j.obj_begin()
+            field(j, "sampler", at)
+            j.key("target")
+            j.obj_begin()
+            if q.moves != Moves.Node {
+                j.key("path")
+                j.val_str("pointer")
+                j.key("extensions")
+                j.obj_begin()
+                j.key("KHR_animation_pointer")
+                j.obj_begin()
+                j.key("pointer")
+                j.val_str(fmt.format(w.alloc, "/materials/{}/{}", q.node, match q.moves {
+                    Color => "pbrMetallicRoughness/baseColorTexture/extensions/KHR_texture_transform/offset",
+                    _ => "extensions/KHR_materials_emissive_strength/emissiveStrength",
+                }))
+                j.obj_end()
+                j.obj_end()
+                j.obj_end()
+                j.obj_end()
+                at += 1
+                continue
+            }
+            field(j, "node", q.node)
+            j.key("path")
+            j.val_str(if q.way == Way.Place { "translation" } else if q.way == Way.Turn { "rotation" } else { "scale" })
+            j.obj_end()
+            j.obj_end()
+            at += 1
+        }
+        j.arr_end()
+        j.obj_end()
+    }
+    if some { j.arr_end() }
+}
+
+/// Add a light, for `shine`.
+up fn Writer.light(w: *Writer, l: Light) -> i64 {
+    let j = &w.lights
+    j.obj_begin()
+    j.key("name")
+    j.val_str(l.name)
+    j.key("type")
+    j.val_str(if l.sun { "directional" } else { "point" })
+    var c = l.color
+    row(j, "color", c[..])
+    j.key("intensity")
+    j.val_f64(l.power)
+    if l.range > 0.0 {
+        j.key("range")
+        j.val_f64(l.range)
+    }
+    j.obj_end()
+    w.light_count += 1
+    return w.light_count - 1
+}
+
+/// Put a light on a thing of the tree.
+up fn Writer.shine(w: *Writer, node: i64, light: i64) { w.nodes.ptr[node].light = light }
+
+/// Make a thing of the tree a camera, which looks along minus z. `fov` is what it sees from top to bottom,
+/// in radians.
+up fn Writer.camera(w: *Writer, node: i64, name: str, fov: f64) {
+    let j = &w.cameras
+    j.obj_begin()
+    j.key("name")
+    j.val_str(name)
+    j.key("type")
+    j.val_str("perspective")
+    j.key("perspective")
+    j.obj_begin()
+    j.key("yfov")
+    j.val_f64(fov)
+    j.key("znear")
+    j.val_f64(0.05)
+    if w.far > 0.05 {
+        j.key("zfar")
+        j.val_f64(w.far)
+    }
+    j.obj_end()
+    j.obj_end()
+    w.nodes.ptr[node].camera = w.camera_count
+    w.camera_count += 1
+}
+
+/// A list that is written already. Empty ones are not allowed.
+fn list(j: *json.JsonWriter, name: str, count: i64, from: *json.JsonWriter) {
+    if count == 0 { return }
+    j.key(name)
+    j.sb.push_str(from.as_str())
+    j.after_key = false
+    j.need_comma = true
+}
+
+fn put(out: ^u8, v: i64) { loop i in 0..4 { out[i] = ((v >> (i * 8)) & 255) as u8 } }
+
+/// The whole file, or null where it is larger than such a file can be. `maker` is who wrote it.
+up fn Writer.finish(w: *Writer, title: str, maker: str, alloc: mem.Allocator) -> ?[]u8 {
+    loop (w.data.len & 3) != 0 { w.data.push(0) }
+    w.views.arr_end()
+    w.numbers.arr_end()
+    w.paints.arr_end()
+    w.meshes.arr_end()
+    w.images.arr_end()
+    w.lights.arr_end()
+    w.cameras.arr_end()
+    var j = json.JsonWriter.new(alloc)
+    j.obj_begin()
+    j.key("asset")
+    j.obj_begin()
+    j.key("version")
+    j.val_str("2.0")
+    j.key("generator")
+    j.val_str(maker)
+    j.obj_end()
+    if w.bright || w.tiled || w.glass || w.stepped || w.massed || w.light_count > 0 {
+        j.key("extensionsUsed")
+        j.arr_begin()
+        if w.bright { j.val_str("KHR_materials_emissive_strength") }
+        if w.glass { j.val_str("KHR_materials_transmission") }
+        if w.tiled { j.val_str("KHR_texture_transform") }
+        if w.slid { j.val_str("KHR_animation_pointer") }
+        if w.light_count > 0 { j.val_str("KHR_lights_punctual") }
+        if w.stepped { j.val_str("MSFT_lod") }
+        if w.massed { j.val_str("EXT_mesh_gpu_instancing") }
+        j.arr_end()
+    }
+    if w.light_count > 0 {
+        j.key("extensions")
+        j.obj_begin()
+        j.key("KHR_lights_punctual")
+        j.obj_begin()
+        list(&j, "lights", w.light_count, &w.lights)
+        j.obj_end()
+        j.obj_end()
+    }
+    field(&j, "scene", 0)
+    j.key("scenes")
+    j.arr_begin()
+    j.obj_begin()
+    j.key("name")
+    j.val_str(title)
+    if w.nodes.len > 0 {
+        j.key("nodes")
+        j.arr_begin()
+        loop i in 0..w.nodes.len { if w.nodes.ptr[i].parent < 0 && !w.nodes.ptr[i].loose { j.val_i64(i) } }
+        j.arr_end()
+    }
+    j.obj_end()
+    j.arr_end()
+    if w.nodes.len > 0 {
+        j.key("nodes")
+        j.arr_begin()
+        loop i in 0..w.nodes.len {
+            let n = &w.nodes.ptr[i]
+            j.obj_begin()
+            j.key("name")
+            j.val_str(n.name)
+            if n.mesh >= 0 { field(&j, "mesh", n.mesh) }
+            if n.camera >= 0 { field(&j, "camera", n.camera) }
+            let steps = n.lower >= 0 && !n.loose
+            if n.light >= 0 || steps || n.many[0] >= 0 {
+                j.key("extensions")
+                j.obj_begin()
+                if n.light >= 0 {
+                    j.key("KHR_lights_punctual")
+                    j.obj_begin()
+                    field(&j, "light", n.light)
+                    j.obj_end()
+                }
+                if n.many[0] >= 0 {
+                    j.key("EXT_mesh_gpu_instancing")
+                    j.obj_begin()
+                    j.key("attributes")
+                    j.obj_begin()
+                    field(&j, "TRANSLATION", n.many[0])
+                    field(&j, "ROTATION", n.many[1])
+                    field(&j, "SCALE", n.many[2])
+                    j.obj_end()
+                    j.obj_end()
+                }
+                if steps {
+                    j.key("MSFT_lod")
+                    j.obj_begin()
+                    j.key("ids")
+                    j.arr_begin()
+                    var k = n.lower
+                    loop k >= 0 { j.val_i64(k) k = w.nodes.ptr[k].lower }
+                    j.arr_end()
+                    j.obj_end()
+                }
+                j.obj_end()
+            }
+            if !n.loose && (steps || n.far > 0.0) { told(w, &j, i) }
+            if n.move[0] != 0.0 || n.move[1] != 0.0 || n.move[2] != 0.0 { row(&j, "translation", briefly(n.move[..])[0..3]) }
+            if n.turn[3] != 1.0 { row(&j, "rotation", briefly(n.turn[..])[..]) }
+            if n.size[0] != 1.0 || n.size[1] != 1.0 || n.size[2] != 1.0 { row(&j, "scale", briefly(n.size[..])[0..3]) }
+            if n.child >= 0 {
+                j.key("children")
+                j.arr_begin()
+                var k = n.child
+                loop k >= 0 { j.val_i64(k) k = w.nodes.ptr[k].next }
+                j.arr_end()
+            }
+            j.obj_end()
+        }
+        j.arr_end()
+    }
+    list(&j, "meshes", w.mesh_count, &w.meshes)
+    list(&j, "cameras", w.camera_count, &w.cameras)
+    list(&j, "materials", w.paint_count, &w.paints)
+    if w.image_count > 0 {
+        j.key("samplers")
+        j.arr_begin()
+        j.obj_begin()
+        field(&j, "magFilter", 9729)
+        field(&j, "minFilter", 9987)
+        field(&j, "wrapS", 10497)
+        field(&j, "wrapT", 10497)
+        j.obj_end()
+        j.arr_end()
+        j.key("textures")
+        j.arr_begin()
+        loop i in 0..w.image_count {
+            j.obj_begin()
+            field(&j, "sampler", 0)
+            field(&j, "source", i)
+            j.obj_end()
+        }
+        j.arr_end()
+        list(&j, "images", w.image_count, &w.images)
+    }
+    w.animations(&j)
+    list(&j, "accessors", w.number_count, &w.numbers)
+    list(&j, "bufferViews", w.view_count, &w.views)
+    if w.data.len > 0 {
+        j.key("buffers")
+        j.arr_begin()
+        j.obj_begin()
+        field(&j, "byteLength", w.data.len)
+        j.obj_end()
+        j.arr_end()
+    }
+    j.obj_end()
+    let text = j.as_str()
+    let told = (text.len + 3) & ~3
+    let binary: i64 = if w.data.len > 0 { 8 + w.data.len } else { 0 }
+    let total = 20 + told + binary
+    if total > 0xffffffff { return null }
+    let made = mem.try_alloc_bytes(alloc, total)
+    if made == null { return null }
+    let out: ^u8 = made
+    put(out, 0x46546c67)
+    put(^out[4], 2)
+    put(^out[8], total)
+    put(^out[12], told)
+    put(^out[16], 0x4e4f534a)
+    mem.copy_bytes(^out[20], text.ptr, text.len)
+    loop i in text.len..told { out[20 + i] = ' ' }
+    if binary > 0 {
+        put(^out[20 + told], w.data.len)
+        put(^out[24 + told], 0x004e4942)
+        mem.copy_bytes(^out[28 + told], w.data.ptr, w.data.len)
+    }
+    return out[0..total]
+}
+
+test use std.str as words
+test use kit.model.gltf
+
+test "a shape is stored once, and one that leans is where it should be when it is read again" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    var w = Writer.new(&arena)
+    defer w.free()
+    // Two triangles with four different corners, in two paints.
+    var c: [6]mesh.Vertex = [mesh.Vertex { nz: 1.0 }; 6]
+    let at = [0, 1, 2, 2, 1, 3]
+    loop i in 0..6 {
+        c[i].x = (at[i] & 1) as f32
+        c[i].y = (at[i] >> 1) as f32
+        c[i].u = c[i].x
+    }
+    let runs = [3, 3]
+    let s = w.shape(^c[0], null, null, runs[..])
+    let red = w.paint(Paint { name: "Red \"1\"", color: [1.0, 0.0, 0.0], glow: [4.0, 0.0, 0.0] })
+    let blue = w.paint(Paint { name: "Blue", color: [0.0, 0.0, 1.0], both: true, clear: 0.75 })
+    _ = w.paint(Paint { name: "Cut", cut: 0.25 })
+    _ = w.paint(Paint { name: "Mixed", cut: 0.0 })
+    let one = [red, blue]
+    let other = [blue, blue]
+    let a = w.mesh("A", s, one[..])
+    let b = w.mesh("B", s, other[..])
+    let axes: [3][3]f64 = [[2.0, 0.5, 0.0], [0.3, 1.0, 0.2], [0.0, 0.0, -3.0]]
+    let top = w.node("Top", a, -1, axes, [1.0, 2.0, 3.0])
+    _ = w.node("Under", b, top, [[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], [0.0, 0.0, 1.0])
+    assert(w.nodes.len == 3 && w.data.len == 4 * 32 + 12)
+    let made = w.finish("Test", "Test", &arena)
+    if made == null { panic("finish") }
+    let m = gltf.decode(made, null, &arena) catch { panic("decode") }
+    let look = gltf.materials(made, null, &arena) catch { panic("materials") }
+    assert(look.surfaces.ptr[2].cut == 0.25 && look.surfaces.ptr[3].cut == 0.0 && look.surfaces.ptr[1].cut < 0.0)
+    assert(look.surfaces.ptr[0].clear == 0.0 && look.surfaces.ptr[1].clear == 0.75)
+    assert(m.indices.len == 12 && m.parts.len == 4)
+    loop i in 0..12 {
+        let v = m.vertices.ptr[m.indices.ptr[i] as i64]
+        // The mirrored ones are read with two corners changed over, so look for the corner.
+        var found = false
+        loop k in 0..4 {
+            var x = (k & 1) as f64
+            var y = (k >> 1) as f64
+            var z = 0.0
+            if i >= 6 {
+                let t = x
+                x = -y
+                y = t
+                z = 1.0
+            }
+            var far = 0.0
+            let is = [v.x as f64, v.y as f64, v.z as f64]
+            loop r in 0..3 { far += math.abs(axes[0][r] * x + axes[1][r] * y + axes[2][r] * z + [1.0, 2.0, 3.0][r] - is[r]) }
+            if far < 0.00001 { found = true }
+        }
+        assert(found)
+    }
+    let look = gltf.materials(made, null, &arena) catch { panic("materials") }
+    assert(look.surfaces.len == 4 && look.surfaces.ptr[0].name == "Red \"1\"")
+}
+
+test "pictures are in the file, with their tiling, beside other texture coordinates" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    var w = Writer.new(&arena)
+    defer w.free()
+    var c: [3]mesh.Vertex = [mesh.Vertex { nz: 1.0 }; 3]
+    c[1].x = 1.0
+    c[2].y = 1.0
+    let other: [6]f32 = [0.0, 0.0, 0.5, 0.0, 0.0, 0.5]
+    let runs = [3]
+    let s = w.shape(^c[0], null, ^other[0], runs[..])
+    // Three bytes, so that what follows has to be moved up.
+    let file = [0x89, 0x50, 0x4e]
+    var bytes: [3]u8 = [0; 3]
+    loop i in 0..3 { bytes[i] = file[i] as u8 }
+    let k = w.picture("Color", bytes[..])
+    let paints = [w.paint(Paint { color_map: k, bumps_map: k, tile: [2.0, 3.0] })]
+    _ = w.node("Thing", w.mesh("Thing", s, paints[..]), -1, [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], [0.0; 3])
+    let made = w.finish("Test", "Test", &arena)
+    if made == null { panic("finish") }
+    let m = gltf.decode(made, null, &arena) catch { panic("decode") }
+    assert(m.indices.len == 3)
+    let look = gltf.materials(made, null, &arena) catch { panic("materials") }
+    assert(look.pictures.len == 1)
+    let data = look.pictures.ptr[0].read(&arena)
+    if data == null { panic("picture") }
+    assert(data.len == 3 && data[0] == 0x89 && data[2] == 0x4e)
+}
+
+test "what lets things show through says so, and hides as much when it is read again" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    var w = Writer.new(&arena)
+    defer w.free()
+    var c: [3]mesh.Vertex = [mesh.Vertex { nz: 1.0 }; 3]
+    c[1].x = 1.0
+    c[2].y = 1.0
+    let runs = [3]
+    let s = w.shape(^c[0], null, null, runs[..])
+    let still: [3][3]f64 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    let water = [w.paint(Paint { name: "Water", solid: 0.75 })]
+    let stone = [w.paint(Paint { name: "Stone" })]
+    _ = w.node("Water", w.mesh("Water", s, water[..]), -1, still, [0.0; 3])
+    _ = w.node("Stone", w.mesh("Stone", s, stone[..]), -1, still, [0.0; 3])
+    let made = w.finish("Test", "Test", &arena)
+    if made == null { panic("finish") }
+    let look = gltf.materials(made, null, &arena) catch { panic("materials") }
+    assert(look.surfaces.len == 2)
+    let a = look.surfaces.ptr[0]
+    let b = look.surfaces.ptr[1]
+    assert(a.cut == 0.0 && math.abs(a.clear - 0.25) < 1.0e-9 && a.tint[3] == 0.75)
+    assert(b.cut < 0.0 && b.clear == 0.0 && b.tint[3] == 1.0)
+}
+
+test "a clip moves things, and one that moves nothing is left out" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    var w = Writer.new(&arena)
+    defer w.free()
+    let still: [3][3]f64 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    var c: [3]mesh.Vertex = [mesh.Vertex { nz: 1.0 }; 3]
+    c[1].x = 1.0
+    c[2].y = 1.0
+    let runs = [3]
+    let skin = [w.paint(Paint { name: "Skin" })]
+    let a = w.node("Arm", -1, -1, still, [1.0, 0.0, 0.0])
+    let b = w.node("Hand", w.mesh("Hand", w.shape(^c[0], null, null, runs[..]), skin[..]), a, still, [2.0, 0.0, 0.0])
+    _ = w.clip("Nothing")
+    let go = w.clip("Go")
+    let s = math.sqrt(0.5)
+    let t = w.keys([0.0, 2.0][..], 1)
+    w.moves(go, a, Way.Turn, t, w.keys([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, s, s][..], 4))
+    w.moves(go, b, Way.Place, t, w.keys([2.0, 0.0, 0.0, 4.0, 0.0, 0.0][..], 3))
+    w.moves(go, b, Way.Size, t, w.keys([1.0, 1.0, 1.0, 3.0, 1.0, 1.0][..], 3))
+    let made = w.finish("Test", "Test", &arena)
+    if made == null { panic("finish") }
+    let clips = gltf.clips(made, null, &arena) catch { panic("clips") }
+    assert(clips.len == 1 && clips.ptr[0].name == "Go" && clips.ptr[0].length == 2.0)
+    let m = gltf.posed(made, null, gltf.Moment { clip: 0, time: 1.0 }, &arena) catch { panic("posed") }
+    let arm = m.nodes.ptr[0].at
+    let hand = m.nodes.ptr[1].at
+    // Half of a quarter turn, and halfway from 2 to 4 and from 1 to 3.
+    assert(math.abs(arm[0] - s) < 1.0e-6 && math.abs(arm[1] - s) < 1.0e-6)
+    assert(math.abs(hand[12] - 3.0) < 1.0e-6 && math.abs(hand[0] - 2.0) < 1.0e-6)
+}
+
+test "what is hidden is shown by a clip, at once and not little by little" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    var w = Writer.new(&arena)
+    defer w.free()
+    let still: [3][3]f64 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    var c: [3]mesh.Vertex = [mesh.Vertex { nz: 1.0 }; 3]
+    c[1].x = 1.0
+    c[2].y = 1.0
+    let runs = [3]
+    let skin = [w.paint(Paint { name: "Skin" })]
+    let a = w.node("Flag", w.mesh("Flag", w.shape(^c[0], null, null, runs[..]), skin[..]), -1, still, [0.0; 3])
+    w.hide(a)
+    let t = w.keys([0.0, 1.0, 2.0][..], 1)
+    w.jumps(w.clip("Show"), a, Way.Size, t, w.keys([0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0][..], 3))
+    let made = w.finish("Test", "Test", &arena)
+    if made == null { panic("finish") }
+    let sizes = [0.0, 0.0, 1.0, 1.0]
+    loop i in 0..4 {
+        let m = gltf.posed(made, null, gltf.Moment { clip: if i == 0 { -1 } else { 0 }, time: [0.0, 0.9, 1.1, 1.9][i] }, &arena) catch { panic("posed") }
+        assert(m.nodes.ptr[0].at[0] == sizes[i] && m.nodes.ptr[0].at[5] == sizes[i])
+    }
+}
+
+test "lights and cameras are read again as they were written" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    var w = Writer.new(&arena)
+    defer w.free()
+    let still: [3][3]f64 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    let sun = w.light(Light { name: "Sun", sun: true, power: 3.0 })
+    let bulb = w.light(Light { name: "Bulb", color: [1.0, 0.5, 0.25], power: 20.0, range: 6.0 })
+    let a = w.node("Sun", -1, -1, still, [0.0; 3])
+    let b = w.node("Bulb", -1, a, still, [1.0, 2.0, 3.0])
+    let c = w.node("Eye", -1, -1, still, [0.0; 3])
+    w.shine(a, sun)
+    w.shine(b, bulb)
+    w.camera(c, "Eye", 0.75)
+    let made = w.finish("Lit", "test", &arena)
+    if made == null { panic("finish") }
+    // A file without surfaces is refused by the reader, but its text can be looked at.
+    let size = made[12] as i64 + made[13] as i64 * 256
+    let root = json.parse_real(made[20..20 + size] as str, &arena) catch { panic("json") }
+    let lights = json.obj_get(json.obj_get(json.obj_get(root, "extensions"), "KHR_lights_punctual"), "lights")
+    assert(lights != null && json.obj_get(root, "cameras") != null && json.obj_get(root, "extensionsUsed") != null)
+}
+
+test "the picture of a paint slides in a clip, and nothing else moves" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    var w = Writer.new(&arena)
+    defer w.free()
+    var c: [3]mesh.Vertex = [mesh.Vertex { nz: 1.0 }; 3]
+    c[1].x = 1.0
+    c[2].y = 1.0
+    let runs = [3]
+    let s = w.shape(^c[0], null, null, runs[..])
+    var none: [4]u8 = [1, 2, 3, 4]
+    let p = w.picture("Waves", none[..])
+    let still = w.paint(Paint { name: "Ice", color_map: p })
+    let water = w.paint(Paint { name: "Water", color_map: p, bumps_map: p, slides: true })
+    let lamp = w.paint(Paint { name: "Lamp", glow: [0.5, 0.25, 0.0], pulses: true })
+    let paints = [water]
+    _ = w.node("Pond", w.mesh("Pond", s, paints[..]), -1, [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], [0.0; 3])
+    let clip = w.clip("Flow")
+    let times = [0.0, 6.0]
+    let values = [0.0, 0.0, 0.0, -1.0]
+    let a = w.keys(times[..], 1)
+    let b = w.keys(values[..], 2)
+    w.slide(clip, still, a, b)
+    w.slide(clip, water, a, b)
+    let bright = [0.5, 0.1]
+    w.pulse(clip, lamp, a, w.keys(bright[..], 1))
+    let out = w.finish("Pond", "test", &arena)
+    assert(out != null)
+    let text = out as str
+    assert(words.contains(text, "KHR_animation_pointer\""))
+    assert(words.contains(text, "/materials/1/pbrMetallicRoughness/baseColorTexture/extensions/KHR_texture_transform/offset"))
+    assert(!words.contains(text, "/materials/0/") && !words.contains(text, "/materials/1/normalTexture"))
+    // A pulse needs the number that it changes, and the color is as bright as it can be.
+    assert(words.contains(text, "/materials/2/extensions/KHR_materials_emissive_strength/emissiveStrength"))
+    assert(words.contains(text, "\"emissiveFactor\":[1,0.5,0],\"extensions\":{\"KHR_materials_emissive_strength\":{\"emissiveStrength\":0.5}}"))
+    // Readers that know nothing of it still have the pond.
+    var m = gltf.decode(out, null, &arena) catch {
+        panic("decode")
+    }
+    assert(m.indices.len == 3)
+}
+
+test "lower levels of a thing stand beside the scene, in its place" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    var w = Writer.new(&arena)
+    defer w.free()
+    let still: [3][3]f64 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    let top = w.node("Tree", -1, -1, still, [3.0, 0.0, 0.0])
+    w.until(top, 40.0, 0.25)
+    let a = w.lower(top, "Tree_LOD1", -1)
+    w.until(a, 90.0, 0.125)
+    let b = w.lower(top, "Tree_LOD2", -1)
+    let far = w.node("Bush", -1, -1, still, [0.0, 0.0, 0.0])
+    w.until(far, 70.0, 0.5)
+    let made = w.finish("Wood", "Test", &arena)
+    assert(made != null)
+    let file = made
+    assert(a == 1 && b == 2)
+    loop part in [
+        "\"extensionsUsed\":[\"MSFT_lod\"]",
+        "\"nodes\":[0,3]}]",
+        "{\"name\":\"Tree\",\"extensions\":{\"MSFT_lod\":{\"ids\":[1,2]}},\"extras\":{\"MSFT_screencoverage\":[0.25,0.125,0],\"distances\":[40,90,0]},\"translation\":[3,0,0]}",
+        "{\"name\":\"Tree_LOD2\",\"translation\":[3,0,0]}",
+        "{\"name\":\"Bush\",\"extras\":{\"distances\":[70]}}",
+    ][..] { assert(words.contains(file as str, part)) }
+}
+
+test "lower levels are read again, with where they are and where they end" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    var w = Writer.new(&arena)
+    defer w.free()
+    var c: [3]mesh.Vertex = [mesh.Vertex { nz: 1.0 }; 3]
+    c[1].x = 1.0
+    c[2].y = 1.0
+    let runs = [3]
+    let s = w.shape(^c[0], null, null, runs[..])
+    let paints = [w.paint(Paint { name: "Leaf" })]
+    let fine = w.mesh("Fine", s, paints[..])
+    let rough = w.mesh("Rough", s, paints[..])
+    let still: [3][3]f64 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    let top = w.node("Tree", fine, -1, still, [3.0, 0.0, 0.0])
+    w.until(top, 40.0, 0.25)
+    w.until(w.lower(top, "Tree_LOD1", rough), 90.0, 0.125)
+    // The second is a thing in a thing.
+    _ = w.node("Card", fine, w.lower(top, "Tree_LOD2", -1), still, [0.0, 2.0, 0.0])
+    let made = w.finish("Wood", "Test", &arena)
+    assert(made != null)
+    let got = gltf.scene(made, null, &arena) catch { panic("scene") }
+    assert(got.nodes.len == 1 && got.shapes.len == 2 && got.levels.len == 2)
+    let n = got.nodes.ptr[0]
+    assert(n.far == 40.0 && n.cover == 0.25 && n.shape >= 0 && n.lower >= 0)
+    let a = got.levels.ptr[n.lower]
+    assert(a.far == 90.0 && a.cover == 0.125 && a.at[12] == 3.0 && a.shape != n.shape && a.next >= 0)
+    let b = got.levels.ptr[a.next]
+    assert(b.far == 0.0 && b.at[12] == 3.0 && b.at[13] == 2.0 && b.shape == n.shape && b.next < 0)
+}
+
+test "a mesh is shown many times by one thing, and read again as many" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    var w = Writer.new(&arena)
+    defer w.free()
+    var c: [3]mesh.Vertex = [mesh.Vertex { nz: 1.0 }; 3]
+    c[1].x = 1.0
+    c[2].y = 1.0
+    let runs = [3]
+    let s = w.shape(^c[0], null, null, runs[..])
+    let paints = [w.paint(Paint { name: "Leaf" })]
+    let still: [3][3]f64 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    let top = w.node("Grass", w.mesh("Blade", s, paints[..]), -1, still, [10.0, 0.0, 0.0])
+    // The second is turned to the left and twice as large, and the third is a mirrored one.
+    let places = [
+        Place { axes: still, middle: [0.0; 3] },
+        Place { axes: [[0.0, 2.0, 0.0], [-2.0, 0.0, 0.0], [0.0, 0.0, 2.0]], middle: [1.0, 2.0, 3.0] },
+        Place { axes: [[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], middle: [5.0, 0.0, 0.0] },
+    ]
+    w.many(top, places[..])
+    let made = w.finish("Meadow", "Test", &arena)
+    assert(made != null)
+    assert(words.contains(made as str, "\"extensionsUsed\":[\"EXT_mesh_gpu_instancing\"]"))
+    let got = gltf.scene(made, null, &arena) catch { panic("scene") }
+    assert(got.nodes.len == 4 && got.shapes.len == 1 && got.nodes.ptr[0].shape == -1)
+    loop i in 0..3 {
+        let n = got.nodes.ptr[i + 1]
+        assert(n.parent == 0 && n.shape == 0)
+        loop j in 0..3 {
+            assert(math.abs(n.at[12 + j] - places[i].middle[j]) < 1.0e-6)
+            loop r in 0..3 { assert(math.abs(n.at[j * 4 + r] - places[i].axes[j][r]) < 1.0e-6) }
+        }
+    }
+    var flat = gltf.decode(made, null, &arena) catch { panic("decode") }
+    let r = flat.bounds()
+    assert(flat.indices.len == 9 && math.abs(r.low[0] - 9.0) < 1.0e-6 && math.abs(r.high[0] - 15.0) < 1.0e-6 && math.abs(r.high[1] - 4.0) < 1.0e-6)
+}

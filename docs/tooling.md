@@ -2,7 +2,7 @@
 
 [Strata](../README.md) · [Toolchain guide](toolchain.md) · [Language reference](../REFERENCE.md)
 
-Reference for Strata `v1.9.7`: the parts around the compiler that find libraries, read projects, decide what to build and run tests. [Working with the toolchain](toolchain.md) says how to use them, and [SPEC.md](../SPEC.md) gives the rules for projects, workspaces and kits. For anything finer, each file under [src/](../src/) opens with what it is for.
+Reference for Strata `v1.10.0`: the parts around the compiler that find libraries, read projects, decide what to build and run tests. [Working with the toolchain](toolchain.md) says how to use them, and [SPEC.md](../SPEC.md) gives the rules for projects, workspaces and kits. For anything finer, each file under [src/](../src/) opens with what it is for.
 
 ## Layers
 
@@ -37,7 +37,7 @@ Each calls only downward.
 | --- | --- |
 | The toolchain | `STRATA_HOME`, used as given; otherwise the nearest folder with a `std` in it, from the program's own folder up to three above |
 | Installed kits | `STRATA_KITSTORE`, otherwise `%LOCALAPPDATA%\Strata\kitstore`, as `<name>\<version>` |
-| What an output was made from | `<output>.built`, beside it |
+| What an output was made from, and the files put beside it | `<output>.built`, beside it |
 | That a kit was checked | `strata-check-cache` in the temporary folder |
 | Test programs and passes | `strata-test-cache` in the temporary folder, for fourteen days after their last use |
 | Constants that took long to work out | `strata-kept-values` in the temporary folder, for as long (SPEC.md, "Constants") |
@@ -55,7 +55,7 @@ Each calls only downward.
 
 - A program has one set of kits. A kit may import any of them, declared in its own manifest or not; the mistake shows when the kit is checked alone or packed.
 - `-p` picks a member only from the workspace's root folder.
-- Shipped kits are folders of modules with no manifest; every other kit keeps its modules under `src`.
+- Shipped kits are folders of modules, with a manifest only where one has `files` to list (`kit/synth`); every other kit keeps its modules under `src`.
 - A program is compiled whole. An unchanged output is reused, and nothing smaller is.
 - There is no registry: `pack` writes a folder that `install` takes.
 - Versions are compared as text, never ordered.

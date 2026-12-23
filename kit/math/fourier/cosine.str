@@ -1,0 +1,180 @@
+//! Transforms of cosines alone: real numbers to as many real numbers, without the jump at the ends that a transform
+//! by whole turns has. What pictures and sound are packed with, since few of the numbers that come out are large.
+//!
+//!     var plan = cosine.Plan.new[f32](alloc, 8)
+//!     defer plan.free()
+//!     plan.forward(row[..])           // where it lies: row[k] is the sum of x[i] cos(pi (2 i + 1) k / (2 n))
+//!     plan.back(row[..])              // as it was
+//!
+//! `forward` is the *DCT* of kind 2, not scaled, and `back` its undoing, kind 3 times `2 / n`. For the scale with
+//! which a row keeps its length, multiply what comes out by `sqrt(2 / n)`, and the first by `sqrt(1 / n)`.
+//! A transform of sines (kind 2) is `forward` of the row with every second number's sign turned, read from the back.
+//! Any length will do, and allocating nothing holds as for `fourier.Plan`: two threads need a plan each.
+
+use std.math
+use std.mem
+use kit.math.fourier
+
+/// Transforms of one length.
+up type Plan[T] = { n: i64, real: fourier.Real[T], room: []T }
+
+up fn Plan.new[T](alloc: mem.Allocator, n: i64) -> Plan[T] {
+    assert(n > 0)
+    // Room for the row and what comes of it, then e^(-pi i k / 2n) to the middle, then e^(-2 pi i (8k + 1) / 16n).
+    let h = n / 2 + 1
+    let size = n + 6 * h
+    let room = mem.alloc_array[T](alloc, size)
+    loop k in 0..h {
+        let (c, s) = fourier.root(k, 4 * n)
+        let (d, t) = fourier.root(8 * k + 1, 16 * n)
+        room[n + 2 * h + k] = c as T
+        room[n + 3 * h + k] = s as T
+        room[n + 4 * h + k] = d as T
+        room[n + 5 * h + k] = t as T
+    }
+    return Plan[T] { n, real: fourier.Real.new[T](alloc, n), room: room[0..size] }
+}
+up fn Plan.free[T](p: *Plan[T]) {
+    mem.free_array[T](p.real.alloc, p.room.ptr, p.room.len)
+    p.real.free()
+}
+
+/// `row[k]` is the sum of `x[i] cos(pi (2 i + 1) k / (2 n))`. Not scaled.
+up fn Plan.forward[T](p: *Plan[T], row: []T) {
+    let (n, h) = (p.n, p.n / 2 + 1)
+    assert(row.len == n)
+    let v = p.room[0..n]
+    // The even ones forward and the odd ones back again: a row that goes round without a jump.
+    loop i in 0..(n + 1) / 2 { v[i] = row[2 * i] }
+    loop i in 0..n / 2 { v[n - 1 - i] = row[2 * i + 1] }
+    let (re, im) = (p.room[n..n + h], p.room[n + h..n + 2 * h])
+    p.real.forward(v, re, im)
+    let (c, s) = (p.room[n + 2 * h..n + 3 * h], p.room[n + 3 * h..n + 4 * h])
+    row[0] = re[0]
+    loop k in 1..h {
+        // Number n - k first, since for the middle one both are the same place.
+        row[n - k] = -re[k] * s[k] - im[k] * c[k]
+        row[k] = re[k] * c[k] - im[k] * s[k]
+    }
+}
+/// What `forward` made, as it was.
+up fn Plan.back[T](p: *Plan[T], row: []T) {
+    let (n, h) = (p.n, p.n / 2 + 1)
+    assert(row.len == n)
+    let (re, im) = (p.room[n..n + h], p.room[n + h..n + 2 * h])
+    let (c, s) = (p.room[n + 2 * h..n + 3 * h], p.room[n + 3 * h..n + 4 * h])
+    re[0] = row[0]
+    im[0] = 0.0
+    loop k in 1..h {
+        re[k] = row[k] * c[k] - row[n - k] * s[k]
+        im[k] = -row[k] * s[k] - row[n - k] * c[k]
+    }
+    let v = p.room[0..n]
+    p.real.back(re, im, v)
+    loop i in 0..(n + 1) / 2 { row[2 * i] = v[i] }
+    loop i in 0..n / 2 { row[2 * i + 1] = v[n - 1 - i] }
+}
+
+/// Kind 4, of an even length: `row[k]` is the sum of `x[i] cos(pi (2 i + 1) (2 k + 1) / (4 n))`. Not scaled; done twice
+/// it gives the row times `n / 2`.
+up fn Plan.fourth[T](p: *Plan[T], row: []T) {
+    let (n, h, half) = (p.n, p.n / 2 + 1, p.n / 2)
+    assert(row.len == n && n % 2 == 0)
+    let (re, im) = (p.room[0..half], p.room[half..n])
+    let (c, s) = (p.room[n + 4 * h..n + 5 * h], p.room[n + 5 * h..n + 6 * h])
+    loop i in 0..half {
+        let (x, y) = (row[2 * i], row[n - 1 - 2 * i])
+        re[i] = x * c[i] - y * s[i]
+        im[i] = x * s[i] + y * c[i]
+    }
+    p.real.plan.forward(re, im)
+    loop k in 0..half {
+        row[2 * k] = re[k] * c[k] - im[k] * s[k]
+        row[n - 1 - 2 * k] = -re[k] * s[k] - im[k] * c[k]
+    }
+}
+
+/// How sound is packed (the *MDCT*): `2 n` numbers, half of them those of the last time, to `n`. Not scaled. Neither
+/// this nor `unlapped` puts a window on the numbers: with one of `w` that has `w[i]^2 + w[i + n]^2 = 1`, before this
+/// and after that, the second half of one and the first half of the next add up to the sound.
+up fn Plan.lapped[T](p: *Plan[T], from: []T, row: []T) {
+    let (n, h) = (p.n, p.n / 2)
+    assert(from.len == 2 * n && row.len == n && n % 2 == 0)
+    loop i in 0..h {
+        row[i] = -from[3 * h - 1 - i] - from[3 * h + i]
+        row[h + i] = from[i] - from[n - 1 - i]
+    }
+    p.fourth(row)
+}
+/// The `2 n` numbers of which each half adds up with that of its neighbour. `row` is used up.
+up fn Plan.unlapped[T](p: *Plan[T], row: []T, to: []T) {
+    let (n, h) = (p.n, p.n / 2)
+    assert(to.len == 2 * n && row.len == n && n % 2 == 0)
+    p.fourth(row)
+    let by = 2.0 / n as T
+    loop i in 0..h {
+        let (a, b) = (row[i] * by, row[h + i] * by)
+        to[i] = b
+        to[n - 1 - i] = -b
+        to[3 * h - 1 - i] = -a
+        to[3 * h + i] = -a
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+test use std.testing
+
+test "against the sums, and back" {
+    var r = rand.Rng.new(320)
+    var row = [0.0; 128]
+    loop n in [1, 2, 3, 4, 5, 8, 11, 12, 16, 30, 49, 64, 128][..] {
+        loop i in 0..n { row[i] = r.next_f64() - 0.5 }
+        let x = row
+        var plan = Plan.new[f64](&testing.alloc, n)
+        defer plan.free()
+        plan.forward(row[0..n])
+        loop k in 0..n {
+            var sum = 0.0
+            loop i in 0..n { sum += x[i] * fourier.root((2 * i + 1) * k, 4 * n).0 }
+            assert(math.abs(row[k] - sum) < 1e-14 * math.sqrt(n as f64))
+        }
+        plan.back(row[0..n])
+        loop i in 0..n { assert(math.abs(row[i] - x[i]) < 2e-15) }
+        if n % 2 == 1 { continue }
+        plan.fourth(row[0..n])
+        loop k in 0..n {
+            var sum = 0.0
+            loop i in 0..n { sum += x[i] * fourier.root((2 * i + 1) * (2 * k + 1), 8 * n).0 }
+            assert(math.abs(row[k] - sum) < 1e-14 * math.sqrt(n as f64))
+        }
+    }
+}
+
+test "sound in laps adds up again" {
+    let n = 16
+    var r = rand.Rng.new(321)
+    var sound = [0.0; 96]
+    var out = [0.0; 96]
+    loop i in 0..96 { sound[i] = r.next_f64() - 0.5 }
+    var plan = Plan.new[f64](&testing.alloc, n)
+    defer plan.free()
+    loop part in 0..5 {
+        var lap = [0.0; 32]
+        var row = [0.0; 16]
+        loop i in 0..32 { lap[i] = sound[part * n + i] * math.sin(math.PI * (i as f64 + 0.5) / 32.0) }
+        let packed = lap
+        plan.lapped(lap[..], row[..])
+        loop k in 0..n {
+            var sum = 0.0
+            loop i in 0..32 { sum += packed[i] * math.cos(math.PI / 16.0 * (i as f64 + 0.5 + 8.0) * (k as f64 + 0.5)) }
+            assert(math.abs(row[k] - sum) < 1e-13)
+        }
+        plan.unlapped(row[..], lap[..])
+        loop i in 0..32 { out[part * n + i] += lap[i] * math.sin(math.PI * (i as f64 + 0.5) / 32.0) }
+    }
+    loop i in 16..80 { assert(math.abs(out[i] - sound[i]) < 2e-15) }
+}

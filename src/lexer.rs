@@ -297,6 +297,7 @@ impl<'a> Lexer<'a> {
                     });
                 }
                 b'\\' => {
+                    let (at, at_line, at_col) = (self.pos - 1, self.line, self.col - 1);
                     let esc = self.advance().ok_or_else(|| {
                         Diagnostic::new(
                             Span::new(self.file_id, start, self.pos, line, col),
@@ -332,13 +333,14 @@ impl<'a> Lexer<'a> {
                                 ));
                             }
                         }
-                        other => {
-                            return Err(Diagnostic::new(
-                                // The backslash's column: two to the left of where reading stopped.
-                                Span::new(self.file_id, self.pos - 2, self.pos, self.line, self.col.saturating_sub(2)),
-                                &self.file_name,
-                                format!("unknown escape sequence '\\{}'", other as char),
-                            ));
+                        _ => {
+                            // The whole character, which beyond ASCII is more than the one byte read.
+                            let rest = std::str::from_utf8(&self.src[at + 1..]).ok().and_then(|text| text.chars().next()).unwrap_or('\n');
+                            let (end, message) = match rest {
+                                '\n' | '\r' => (at + 1, "a text does not go on over a line's end with a '\\': write its lines as they are, with no '\\', or '\\n' where one ends".to_string()),
+                                c => (at + 1 + c.len_utf8(), format!("unknown escape sequence '\\{c}'")),
+                            };
+                            return Err(Diagnostic::new(Span::new(self.file_id, at, end, at_line, at_col), &self.file_name, message));
                         }
                     }
                 }
@@ -923,10 +925,16 @@ impl<'a> Lexer<'a> {
                 while self.pos < start + shown.len_utf8() && self.pos < self.src.len() {
                     self.advance();
                 }
+                // `n @ 1..=5`, from Rust: a name comes before it.
+                let before = self.src[..start].trim_ascii_end().last();
+                let more = match shown {
+                    '@' if before.is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_') => ": a pattern that names what it tests is a name and a guard, `n if n >= 1 && n <= 5 => ...`",
+                    _ => "",
+                };
                 return Err(Diagnostic::new(
                     Span::new(self.file_id, start, self.pos, line, col),
                     &self.file_name,
-                    format!("unexpected character '{shown}'"),
+                    format!("unexpected character '{shown}'{more}"),
                 ));
             }
         };

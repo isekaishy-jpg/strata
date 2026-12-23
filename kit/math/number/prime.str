@@ -1,0 +1,529 @@
+//! Primes, and what a number is made of. Of any `u64`, for certain; of larger ones there is `is_prime` in
+//! `kit.math.number.big`.
+
+use std.bits
+use std.math
+use std.mem
+use std.vec
+use kit.math.number.modular
+
+// With these as bases no composite number of 32 bits passes, nor, with the seven, one of 64: the
+// first by Jaeschke (1993), the second found by Sinclair and checked against the full list of what
+// passes to the base 2 below 2^64.
+let BASES_32: [3]u64 = [2, 7, 61]
+let BASES_64: [7]u64 = [2, 325, 9375, 28178, 450775, 9780504, 1795265022]
+let SMALL: [12]u64 = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37]
+
+// Whether `n`, odd, passes for a prime to the base `a`: `n - 1` is `odd * 2^twos`.
+fn passes(p: *modular.Modulus, a: u64, odd: u64, twos: i64) -> bool {
+    let base = p.reduce(a)
+    if base == 0 { return true }
+    var x = p.pow(base, odd)
+    if x == 1 || x == p.m - 1 { return true }
+    loop i in 1..twos {
+        x = p.mul(x, x)
+        if x == p.m - 1 { return true }
+    }
+    return false
+}
+
+/// Whether `n` is prime, by Miller and Rabin's test with bases that no composite number of 64 bits passes.
+up fn is_prime(n: u64) -> bool {
+    if n < 2 { return false }
+    loop p in SMALL[..] { if n % p == 0 { return n == p } }
+    // With no divisor up to 37 there is none at all below 41 * 41.
+    if n < 1681 { return true }
+    let p = modular.Modulus.of(n)
+    let twos = bits.ctz(n - 1)
+    let odd = (n - 1) >> twos as u64
+    let bases = if n <= 0xFFFF_FFFF { BASES_32[..] } else { BASES_64[..] }
+    loop a in bases { if !passes(&p, a, odd, twos) { return false } }
+    return true
+}
+
+/// The least prime above `n`; null past 18446744073709551557, the last of 64 bits.
+up fn next(n: u64) -> ?u64 {
+    if n < 2 { return 2 }
+    if n >= 18446744073709551557 { return null }
+    var x = (n + 1) | 1
+    loop !is_prime(x) { x += 2 }
+    return x
+}
+/// The greatest prime below `n`; null for 2 and less.
+up fn before(n: u64) -> ?u64 {
+    if n <= 2 { return null }
+    if n == 3 { return 2 }
+    var x = (n - 2) | 1
+    loop !is_prime(x) { x -= 2 }
+    return x
+}
+
+/// What a number is the product of: `count` primes, the least first, each so many `times`. No `u64` has more than
+/// 15. 0 and 1 have none.
+up type Factors = { count: i64, prime: [15]u64, times: [15]i64 }
+
+fn Factors.take(f: *Factors, p: u64) {
+    var at = f.count
+    loop i in 0..f.count { if f.prime[i] == p {
+        f.times[i] += 1
+        return
+    } }
+    loop at > 0 && f.prime[at - 1] > p {
+        f.prime[at] = f.prime[at - 1]
+        f.times[at] = f.times[at - 1]
+        at -= 1
+    }
+    f.prime[at] = p
+    f.times[at] = 1
+    f.count += 1
+}
+
+// A divisor of `n`, odd and not a prime. (Pollard's way, as Brent does it: x^2 + c goes round in a ring to every
+// divisor, and that of a small one closes first.)
+fn divisor(n: u64) -> u64 {
+    let root = math.isqrt(n)
+    if root * root == n { return root }
+    let m = modular.Modulus.of(n)
+    var c: u64 = 1
+    loop {
+        var (x, y, g, r) = (2 as u64, 2 as u64, 1 as u64, 1)
+        var start = y
+        loop g == 1 {
+            x = y
+            loop _ in 0..r { y = m.add(m.mul(y, y), c) }
+            var k = 0
+            loop k < r && g == 1 {
+                // Many differences in one product, and one common divisor for all of them.
+                start = y
+                var all: u64 = 1
+                loop _ in 0..math.min(128, r - k) {
+                    y = m.add(m.mul(y, y), c)
+                    all = m.mul(all, if x > y { x - y } else { y - x })
+                }
+                g = math.gcd(all, n)
+                k += 128
+            }
+            r *= 2
+        }
+        if g == n {
+            // Two closed at once: over the last stretch again, one at a time.
+            loop {
+                start = m.add(m.mul(start, start), c)
+                g = math.gcd(if x > start { x - start } else { start - x }, n)
+                if g > 1 { break }
+            }
+        }
+        if g != n { return g }
+        c += 1
+    }
+}
+
+fn split(n: u64, f: *Factors) {
+    var held = [0 as u64; 64]
+    held[0] = n
+    var count = 1
+    loop count > 0 {
+        count -= 1
+        let x = held[count]
+        if x == 1 { continue }
+        if is_prime(x) {
+            f.take(x)
+            continue
+        }
+        let d = divisor(x)
+        held[count] = d
+        held[count + 1] = x / d
+        count += 2
+    }
+}
+
+/// What `n` is made of. The worst are two primes of 32 bits each.
+up fn factors(n: u64) -> Factors {
+    var f = Factors { count: 0, prime: [0; 15], times: [0; 15] }
+    if n < 2 { return f }
+    var left = n
+    loop p in SMALL[..] { loop left % p == 0 {
+        f.take(p)
+        left /= p
+    } }
+    var p: u64 = 41
+    loop p < 256 && p * p <= left {
+        loop left % p == 0 {
+            f.take(p)
+            left /= p
+        }
+        p += 2
+    }
+    if left > 1 { split(left, &f) }
+    return f
+}
+
+/// How many numbers divide it, 1 and itself among them.
+up fn Factors.divisors(f: *Factors) -> i64 {
+    var n = 1
+    loop i in 0..f.count { n *= f.times[i] + 1 }
+    return n
+}
+/// The `i`th of its divisors, in no order that counts; all are given by `i` from 0 to `divisors()`.
+up fn Factors.divisor(f: *Factors, i: i64) -> u64 {
+    var (left, d) = (i, 1 as u64)
+    loop k in 0..f.count {
+        loop _ in 0..left % (f.times[k] + 1) { d *= f.prime[k] }
+        left /= f.times[k] + 1
+    }
+    return d
+}
+/// The sum of its divisors, or null where that does not fit.
+up fn Factors.sum(f: *Factors) -> ?u64 {
+    var all: u64 = 1
+    loop i in 0..f.count {
+        var part: u64 = 1
+        loop _ in 0..f.times[i] {
+            let more = math.checked_mul(part, f.prime[i])
+            if more == null || more == 0xFFFF_FFFF_FFFF_FFFF { return null }
+            part = more + 1
+        }
+        let next = math.checked_mul(all, part)
+        if next == null { return null }
+        all = next
+    }
+    return all
+}
+/// How many numbers from 1 to it have no divisor in common with it (Euler's function).
+up fn Factors.totient(f: *Factors) -> u64 {
+    var n: u64 = 1
+    loop i in 0..f.count {
+        n *= f.prime[i] - 1
+        loop _ in 1..f.times[i] { n *= f.prime[i] }
+    }
+    return n
+}
+/// 0 where a prime is in it twice, else 1 or -1 by whether it has an even number of them (Mobius' function).
+up fn Factors.mobius(f: *Factors) -> i64 {
+    loop i in 0..f.count { if f.times[i] > 1 { return 0 } }
+    return if f.count % 2 == 0 { 1 } else { -1 }
+}
+
+fn places(steps: [8]i64) -> [30]i64 {
+    var out = [0; 30]
+    loop i in 0..8 { out[steps[i]] = i }
+    return out
+}
+fn below_plain(alloc: mem.Allocator, n: i64) -> vec.Vec[u64] {
+    var out = vec.Vec.new[u64](alloc)
+    let struck = mem.alloc_bytes(alloc, n + 1)
+    defer mem.free_array[u8](alloc, ^struck[0], n + 1)
+    loop i in 0..n { struck[i] = 0 }
+    loop i in 2..n { if struck[i] == 0 {
+        out.push(i as u64)
+        var k = i * i
+        loop k < n {
+            struck[k] = 1
+            k += i
+        }
+    } }
+    return out
+}
+
+/// Every prime below `n`, in order. A byte for each 30 numbers while at it, less in memory than what it gives.
+up fn below(alloc: mem.Allocator, n: i64) -> vec.Vec[u64] {
+    var out = vec.Vec.new[u64](alloc)
+    if n > 1 { out.reserve((1.26 * n as f64 / math.ln(math.max(n as f64, 3.0))) as i64 + 8) }
+    loop p in [2 as u64, 3, 5][..] { if (p as i64) < n { out.push(p) } }
+    if n <= 7 { return out }
+    // Of each 30 numbers only eight can be prime. Those that a prime goes into are marked a stretch at a time that
+    // fits in the processor's nearest memory.
+    let steps: [8]i64 = [1, 7, 11, 13, 17, 19, 23, 29]
+    let place = places(steps)
+    let root = math.isqrt(n - 1)
+    var small = below_plain(alloc, root + 1)
+    defer small.free()
+    // For each prime and each of the eight, where its next multiple is.
+    let next = mem.alloc_array[i64](alloc, math.max(small.len, 1) * 8)
+    defer mem.free_array[i64](alloc, next, math.max(small.len, 1) * 8)
+    loop i in 0..small.len {
+        let p = small.ptr[i] as i64
+        loop k in 0..8 {
+            // The multiples of p by numbers that end as steps[k] does, from its square on.
+            var by = p / 30 * 30 + steps[k]
+            if by < p { by += 30 }
+            next[i * 8 + k] = p * by
+        }
+    }
+    let stretch = 32768
+    var row = mem.alloc_bytes(alloc, stretch)
+    defer mem.free_array[u8](alloc, ^row[0], stretch)
+    var from = 0
+    loop from * 30 < n {
+        let rows = math.min(stretch, (n - 1) / 30 + 1 - from)
+        loop i in 0..rows { row[i] = 0 }
+        let end = (from + rows) * 30
+        loop i in 0..small.len {
+            let p = small.ptr[i] as i64
+            if p < 7 { continue }
+            if p * p >= end { break }
+            loop k in 0..8 {
+                var at = next[i * 8 + k]
+                let mark = (1 as u8) << place[at % 30] as u8
+                var r = at / 30 - from
+                loop r < rows {
+                    row[r] = row[r] | mark
+                    r += p
+                    at += p * 30
+                }
+                next[i * 8 + k] = at
+            }
+        }
+        loop i in 0..rows {
+            var left = (~row[i]) as u64 & 255
+            loop left != 0 {
+                let x = (from + i) * 30 + steps[bits.ctz(left)]
+                left &= left - 1
+                if x > 1 && x < n { out.push(x as u64) }
+            }
+        }
+        from += rows
+    }
+    return out
+}
+
+/// How many primes there are from 1 to `n`, `n` too: without finding them, in time by `n^(3/4)`. (Lucy's way.)
+up fn count(alloc: mem.Allocator, n: i64) -> i64 {
+    if n < 2 { return 0 }
+    let root = math.isqrt(n)
+    // How many numbers from 2 to v have no divisor so far, for v up to the root and for each n / v.
+    let low = mem.alloc_array[i64](alloc, root + 1)
+    let high = mem.alloc_array[i64](alloc, root + 1)
+    defer {
+        mem.free_array[i64](alloc, low, root + 1)
+        mem.free_array[i64](alloc, high, root + 1)
+    }
+    loop v in 1..root + 1 {
+        low[v] = v - 1
+        high[v] = n / v - 1
+    }
+    loop p in 2..root + 1 {
+        if low[p] == low[p - 1] { continue }
+        let (first, pp) = (low[p - 1], p * p)
+        if pp > n { break }
+        let end = math.min(root, n / pp)
+        let mid = math.min(end, root / p)
+        loop v in 1..mid + 1 { high[v] -= high[v * p] - first }
+        // Whole numbers below 2^52 are divided rightly by floats, in a tenth of the time.
+        if n < 1 << 52 {
+            let part = n as f64 / p as f64
+            loop v in mid + 1..end + 1 { high[v] -= low[(part / v as f64) as i64] - first }
+        } else { loop v in mid + 1..end + 1 { high[v] -= low[n / (v * p)] - first } }
+        // All that p goes into as often lose the same.
+        var (q, top) = (root / p, root)
+        loop q >= p {
+            let off = low[q] - first
+            loop v in q * p..top + 1 { low[v] -= off }
+            top = q * p - 1
+            q -= 1
+        }
+    }
+    return high[1]
+}
+
+/// The least `n` above 0 for which `a^n` is 1 to the modulus `m`; null where none is, `a` and `m` having a divisor
+/// in common.
+up fn order(a: u64, m: u64) -> ?u64 {
+    if m == 1 { return 1 }
+    if math.gcd(a % m, m) != 1 { return null }
+    let (to, whole) = (modular.Modulus.of(m), factors(m))
+    var n = whole.totient()
+    let parts = factors(n)
+    loop i in 0..parts.count { loop n % parts.prime[i] == 0 && to.pow(a, n / parts.prime[i]) == 1 { n /= parts.prime[i] } }
+    return n
+}
+
+/// The least number whose powers are all that have no divisor in common with `m`. Only 1, 2, 4, and an odd prime's
+/// powers and twice those have one; for the others null.
+up fn primitive_root(m: u64) -> ?u64 {
+    if m == 0 { return null }
+    if m <= 4 { return if m == 1 { 0 } else { m - 1 } }
+    let f = factors(m)
+    if f.count > 2 || f.count == 2 && (f.prime[0] != 2 || f.times[0] > 1) || f.count == 1 && f.prime[0] == 2 { return null }
+    let (to, all) = (modular.Modulus.of(m), f.totient())
+    let parts = factors(all)
+    loop g in 2..m as i64 {
+        let x = g as u64
+        if math.gcd(x, m) != 1 { continue }
+        var good = true
+        loop i in 0..parts.count { if good && to.pow(x, all / parts.prime[i]) == 1 { good = false } }
+        if good { return x }
+    }
+    return null
+}
+
+// `n` below `size` with g^n = y, g of that order: both are gone toward each other in steps of the root. (Shanks' way.)
+fn log_small(alloc: mem.Allocator, to: *modular.Modulus, g: u64, y: u64, size: u64) -> ?u64 {
+    let step = math.isqrt(size) + 1
+    // Those met, by a hash, in a table twice as long.
+    let len = 1 << (64 - bits.clz(step * 2))
+    let (keys, values) = (mem.alloc_array[u64](alloc, len), mem.alloc_array[u64](alloc, len))
+    defer {
+        mem.free_array[u64](alloc, keys, len)
+        mem.free_array[u64](alloc, values, len)
+    }
+    loop i in 0..len { values[i] = 0xFFFF_FFFF_FFFF_FFFF }
+    let mask = (len - 1) as u64
+    var x = to.reduce(y)
+    loop i in 0..step as i64 {
+        var at = (x *% 0x9E37_79B9_7F4A_7C15) >> 20 & mask
+        loop values[at as i64] != 0xFFFF_FFFF_FFFF_FFFF && keys[at as i64] != x { at = (at + 1) & mask }
+        keys[at as i64] = x
+        values[at as i64] = i as u64
+        x = to.mul(x, g)
+    }
+    let leap = to.pow(g, step)
+    x = to.reduce(1)
+    loop k in 1..step as i64 + 1 {
+        x = to.mul(x, leap)
+        var at = (x *% 0x9E37_79B9_7F4A_7C15) >> 20 & mask
+        loop values[at as i64] != 0xFFFF_FFFF_FFFF_FFFF {
+            if keys[at as i64] == x { return (k as u64 * step - values[at as i64]) % size }
+            at = (at + 1) & mask
+        }
+    }
+    return null
+}
+
+/// The least `n` from 0 on with `g^n` equal to `y` to the modulus `m`, or null where there is none; `g` and `m` with no
+/// divisor in common. Time and memory go by the root of the greatest prime in the order of `g`: of a
+/// large `m` that may be out of reach, which is what some ciphers rest on.
+up fn log(alloc: mem.Allocator, g: u64, y: u64, m: u64) -> ?u64 {
+    let size = order(g, m)
+    assert(size != null)
+    if m == 1 { return 0 }
+    let to = modular.Modulus.of(m)
+    // For each prime power in the order by itself, digit by digit, and then joined. (Pohlig and Hellman's way.)
+    let f = factors(size)
+    var (n, over) = (0 as u64, 1 as u64)
+    loop i in 0..f.count {
+        let p = f.prime[i]
+        var whole: u64 = 1
+        loop _ in 0..f.times[i] { whole *= p }
+        let (gi, yi) = (to.pow(g, size / whole), to.pow(y, size / whole))
+        let small = to.pow(gi, whole / p)
+        let back = to.inverse(gi)
+        assert(back != null)
+        var (x, scale) = (0 as u64, 1 as u64)
+        loop k in 0..f.times[i] {
+            var up_to: u64 = 1
+            loop _ in 0..f.times[i] - 1 - k { up_to *= p }
+            let rest = to.pow(to.mul(yi, to.pow(back, x)), up_to)
+            let digit = log_small(alloc, &to, small, rest, p)
+            if digit == null { return null }
+            x += digit * scale
+            scale *= p
+        }
+        let both = modular.join(n, over, x, whole)
+        assert(both != null)
+        n = both
+        over *= whole
+    }
+    return if to.pow(g, n) == to.reduce(y) { n } else { null }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+
+test "the primes below 200000 are the ones a sieve leaves" {
+    var all = below(&mem.heap, 200000)
+    defer all.free()
+    var at = 0
+    loop n in 0..200000 {
+        let listed = at < all.len && all.ptr[at] == n as u64
+        assert(is_prime(n as u64) == listed)
+        if listed { at += 1 }
+    }
+    assert(all.len == 17984 && count(&mem.heap, 199999) == 17984)
+    loop n in [0, 2, 3, 5, 6, 7, 8, 30, 31, 32, 49, 50, 961, 962][..] {
+        var few = below(&mem.heap, n)
+        defer few.free()
+        assert(few.len == count(&mem.heap, n - 1))
+    }
+    assert(count(&mem.heap, 1000000000) == 50847534)
+    var many = below(&mem.heap, 10000000)
+    defer many.free()
+    assert(many.len == 664579 && many.ptr[664578] == 9999991)
+}
+
+test "numbers that pass for primes to some bases, and large ones" {
+    loop n in [2047 as u64, 1373653, 25326001, 3215031751, 2152302898747, 3474749660383, 341550071728321, 3825123056546413051, 561, 41041, 825265, 321197185, 4759123141, 1122004669633][..] { assert(!is_prime(n)) }
+    loop n in [2 as u64, 41, 4294967291, 4294967311, 2305843009213693951, 18446744073709551557][..] { assert(is_prime(n)) }
+    let (a, b) = (next(4294967291), before(4294967311))
+    assert(a != null && a == 4294967311 && b != null && b == 4294967291 && next(18446744073709551557) == null && before(2) == null)
+}
+
+test "what numbers are made of" {
+    var r = rand.Rng.new(161)
+    loop i in 0..1500 {
+        let n = if i < 1000 { i as u64 + 1 } else { (r.next_u64() >> (i % 40 + 8) as u64) + 1 }
+        let f = factors(n)
+        var back: u64 = 1
+        loop k in 0..f.count {
+            assert(is_prime(f.prime[k]) && (k == 0 || f.prime[k - 1] < f.prime[k]))
+            loop _ in 0..f.times[k] { back *= f.prime[k] }
+        }
+        assert(back == n)
+        if i >= 1000 { continue }
+        var (divisors, sum, free) = (0, 0 as u64, 0 as u64)
+        loop d in 1..n as i64 + 1 {
+            if n % d as u64 == 0 {
+                divisors += 1
+                sum += d as u64
+            }
+            if math.gcd(d as u64, n) == 1 { free += 1 }
+        }
+        let s = f.sum()
+        assert(f.divisors() == divisors && s != null && s == sum && f.totient() == free)
+        var again: u64 = 0
+        loop k in 0..divisors { again += f.divisor(k) }
+        assert(again == sum)
+    }
+    let hard = factors(4294967291 * 4294967279)
+    assert(hard.count == 2 && hard.prime[0] == 4294967279 && hard.prime[1] == 4294967291)
+    let square = factors(4294967291 * 4294967291)
+    assert(square.count == 1 && square.times[0] == 2)
+    let (six, twelve) = (factors(6), factors(12))
+    assert(six.mobius() == 1 && twelve.mobius() == 0 && factors(1).count == 0)
+}
+
+test "orders, roots and logarithms" {
+    loop m in 1..300 {
+        let g = primitive_root(m as u64)
+        let to = modular.Modulus.of(m as u64)
+        var best: u64 = 0
+        loop a in 1..m {
+            let o = order(a as u64, m as u64)
+            if o == null { continue }
+            var (x, n) = (to.reduce(a as u64), 1 as u64)
+            loop x != to.reduce(1) {
+                x = to.mul(x, a as u64)
+                n += 1
+            }
+            assert(o == n)
+            best = math.max(best, n)
+        }
+        if m > 2 {
+            let f = factors(m as u64)
+            assert((g != null) == (best == f.totient()))
+            if g != null { loop n in 0..best as i64 {
+                let l = log(&mem.heap, g, to.pow(g, n as u64), m as u64)
+                assert(l != null && l == n as u64)
+            } }
+        }
+    }
+    // 998244353 - 1 is 2^23 7 17, and 3 a root of it.
+    let g = primitive_root(998244353)
+    assert(g != null && g == 3)
+    let big = modular.Modulus.of(998244353)
+    let l = log(&mem.heap, 3, big.pow(3, 123456789), 998244353)
+    assert(l != null && l == 123456789 && log(&mem.heap, 4, 3, 998244353) == null)
+}

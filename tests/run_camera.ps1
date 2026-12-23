@@ -12,31 +12,17 @@ try {
     Write-Host "=== Compiler Version ==="
     & $compiler --version
 
-    $cameraSuites = @(
-        'tests/camera_synthetic.str',
-        'tests/camera_clearance.str',
-        'tests/camera_pogo.str'
-    )
-
-    Write-Host "`n=== Running $($cameraSuites.Count) Camera Suites (--both --no-cache) ==="
-    foreach ($s in $cameraSuites) {
-        Write-Host "--- $s ---"
-        & $compiler test --both --no-cache --timeout 60 $s
-        if ($LASTEXITCODE -ne 0) { throw "Failed camera suite: $s" }
-    }
+    Write-Host "`n=== The tests, release and debug ==="
+    & $compiler test kit/strata.toml --profile camera --no-cache
+    if ($LASTEXITCODE -ne 0) { throw "Failed: the camera tests" }
 
     if (-not $Quick) {
-        Write-Host "`n=== Running Existing Physics Regression Suites (--both --no-cache) ==="
-        foreach ($ps in @('tests/physics_pogo.str', 'tests/physics_mesh.str')) {
-            if (Test-Path $ps) {
-                Write-Host "--- $ps ---"
-                & $compiler test --both --no-cache --timeout 60 $ps
-                if ($LASTEXITCODE -ne 0) { throw "Failed physics suite: $ps" }
-            }
-        }
+        Write-Host "`n=== The physics tests, release and debug ==="
+        & $compiler test kit/strata.toml --profile physics --no-cache
+        if ($LASTEXITCODE -ne 0) { throw "Failed: the physics tests" }
 
         Write-Host "`n=== Running Strata Rails Memory Interpreter (--memory --test) ==="
-        foreach ($rs in @('tests/camera_synthetic.str', 'tests/camera_clearance.str')) {
+        foreach ($rs in @('kit/tests/camera_synthetic.str', 'kit/tests/camera_clearance.str')) {
             Write-Host "--- rails --memory --test $rs ---"
             & $compiler rails --memory --test $rs
             if ($LASTEXITCODE -ne 0) { throw "Rails memory check failed: $rs" }

@@ -7,6 +7,7 @@
 //! is an entry here; one that needs a new machine instruction is also an [`Intrinsic`],
 //! emitted in `codegen/emit.rs`.
 
+use crate::ast::BinaryOp;
 use crate::ir::{IrTy, MathOp};
 use crate::typed_ast::BitsOp;
 
@@ -40,6 +41,12 @@ pub enum Builtin {
     Atomic(AtomicFn),
     /// A `std.cpu` function the compiler provides.
     Cpu(CpuFn),
+    /// `embed("path")`: a file's contents, as a text literal of them.
+    Embed,
+    /// `testing.keep(&x)`.
+    Keep,
+    /// `testing.rounds()`, which a bench loops over.
+    Rounds,
 }
 
 /// A `std.cpu` function: each one processor instruction.
@@ -157,6 +164,14 @@ pub enum Intrinsic {
     /// `prefetcht0 [args[0]]`: a hint to bring the line into every cache level. It reads and
     /// writes nothing a program can see, so it orders no memory access.
     Prefetch,
+    /// The value at `args[0]` is taken as used and as perhaps changed, with whatever else is in
+    /// memory: no code, and nothing the optimizer sees through (`testing.keep`). With no argument it
+    /// is `testing.rounds()` in a checked loop over it, which nothing lowers.
+    Keep,
+    /// The number, `bool` or pointer `args[0]`, which the optimizer cannot tell is the same. Without a
+    /// result it is only taken as used. A copy between registers at most. Made by the checker, for
+    /// what a bench times.
+    Same,
     /// `debug_build()`: true in a `--debug` build. Lowered to a constant, so a check under
     /// `if debug_build()` costs nothing in other builds.
     DebugBuild,
@@ -176,6 +191,7 @@ impl Intrinsic {
                 | Intrinsic::AtomicCas { .. }
                 | Intrinsic::AtomicFetch { .. }
                 | Intrinsic::DebugBuild
+                | Intrinsic::Same
                 | Intrinsic::Xcr0
                 | Intrinsic::Cycles
         )
@@ -195,7 +211,10 @@ impl Intrinsic {
             | Intrinsic::SpinHint
             | Intrinsic::DebugBuild
             | Intrinsic::Xcr0
-            | Intrinsic::Cycles => false,
+            | Intrinsic::Cycles
+            // The address is anyone's from here on, so a frame slot it is of escapes.
+            | Intrinsic::Keep
+            | Intrinsic::Same => false,
             Intrinsic::Cpuid => i == 2,
             Intrinsic::Prefetch => i == 0,
             Intrinsic::Fault => true,
@@ -280,6 +299,10 @@ const fn atomic(name: &'static str, op: AtomicFn, doc: &'static str) -> Def {
 
 const fn cpu(name: &'static str, op: CpuFn, doc: &'static str) -> Def {
     Def { name, module: Some("std.cpu"), op: Builtin::Cpu(op), args: Args::Declared, ret: Ret::Void, doc }
+}
+
+const fn testing(name: &'static str, op: Builtin, doc: &'static str) -> Def {
+    Def { name, module: Some("std.testing"), op, args: Args::Declared, ret: Ret::Void, doc }
 }
 
 const fn bits(name: &'static str, op: BitsOp, doc: &'static str) -> Def {
@@ -425,6 +448,7 @@ pub static TABLE: &[Def] = &[
         Ret::Bool,
         "true in a `--debug` build: for checks that cost nothing in other builds",
     ),
+    global("embed", Builtin::Embed, Args::Values(&[Param::Str]), Ret::Void, "a file's contents in the program, as a `str` or a `[]u8`: the path is from this source file"),
     global("assert", Builtin::Assert, Args::Values(&[Param::Bool]), Ret::Void, "stop if the condition is false"),
     global("panic", Builtin::Panic, Args::Values(&[Param::Str]), Ret::Void, "stop the program with a message, the file and the line"),
     global("unreachable", Builtin::Unreachable, Args::Values(&[]), Ret::Void, "mark a path that never runs; stop with the file and the line if it does"),
@@ -446,6 +470,8 @@ pub static TABLE: &[Def] = &[
     cpu("cpuid_into", CpuFn::Cpuid, "the four registers `cpuid` gives for a leaf"),
     cpu("xcr0", CpuFn::Xcr0, "the processor state the system saves"),
     cpu("cycles", CpuFn::Cycles, "the processor's time-stamp counter"),
+    testing("keep", Builtin::Keep, "take a value as used, and as perhaps changed: for what is timed"),
+    testing("rounds", Builtin::Rounds, "what a `bench` loops over: only what is in the loop is timed"),
     cpu("prefetch", CpuFn::Prefetch, "bring the memory at an address into the caches"),
 ];
 
@@ -485,6 +511,51 @@ pub enum Instead {
     /// Its own body when the program runs; when compiling this number, or nothing where it gives
     /// nothing: the body asks the system for what only a run has, or minds other threads.
     WhenCompiling(i64),
+    /// Its own body, a small one, where the program has no other use for the function marked
+    /// `InPlaceOfSmall`; a call of that where it has, which gives the same and is there anyway
+    /// (`crate::opt::prune_unreachable`).
+    Small,
+    /// Its own body, which `Small`'s calls go to where the program has it.
+    InPlaceOfSmall,
+    /// Its own body for a number. Of arrays of floats that are worked as rows (`crate::ir::IrTy::Wide`),
+    /// the row's instructions: lowering makes them, and not a call for each element.
+    OnRows(OnRows),
+    /// Its own body, but where a side of the table fills a register: that is turned about its diagonal by
+    /// shuffles, which lowering makes.
+    Turned,
+}
+
+/// What a function of `std.math` is of rows of floats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnRows {
+    One(MathOp),
+    /// `min(max(x, lo), hi)`.
+    Clamp,
+    /// 1 above zero, -1 below it, and what is neither as it is.
+    Sign,
+    /// As `Instead::Round`.
+    Round,
+    /// A comparison, which `Select` and the three after it take.
+    Compare(BinaryOp),
+    Select,
+    /// What is asked of a row of answers: a bit for each, whether any holds, and whether all do.
+    Mask,
+    Any,
+    All,
+}
+
+impl Instead {
+    /// Whether its body goes wherever it is called.
+    pub fn written_in(self) -> bool {
+        matches!(self, Instead::WrittenIn | Instead::OnRows(OnRows::Mask | OnRows::Any | OnRows::All))
+    }
+}
+
+impl Instead {
+    /// Whether the function keeps its own body when the program runs.
+    pub fn is_own_body(self) -> bool {
+        !matches!(self, Instead::One(..) | Instead::Round(_) | Instead::DivWide)
+    }
 }
 
 /// For a function of `std` that the processor has instructions for, which. Its body, written in
@@ -502,7 +573,8 @@ pub fn instead_of(module: &str, name: &str) -> Option<Instead> {
             "ctz_64" => MathOp::Ctz,
             "clz_64" => MathOp::Clz,
             "div_wide_quotient" => return Some(Instead::DivWide),
-            "mask" | "mask_few" => return Some(Instead::WrittenIn),
+            "mask" => return Some(Instead::OnRows(OnRows::Mask)),
+            "mask_few" => return Some(Instead::WrittenIn),
             _ => return None,
         };
         return Some(Instead::One(op, IrTy::I64));
@@ -513,6 +585,13 @@ pub fn instead_of(module: &str, name: &str) -> Option<Instead> {
     }
     if module == "std.hash" && name == "program_key" {
         return Some(Instead::WhenCompiling(0x5354_5241_5441));
+    }
+    if module == "std.num" {
+        return match name {
+            "format_f64" => Some(Instead::InPlaceOfSmall),
+            "format_f64_small" => Some(Instead::Small),
+            _ => None,
+        };
     }
     if module != "std.math" {
         return None;
@@ -540,7 +619,29 @@ pub fn instead_of(module: &str, name: &str) -> Option<Instead> {
     Some(match name {
         "round_64" => Instead::Round(IrTy::F64),
         "round_32" => Instead::Round(IrTy::F32),
-        "any" | "all" => Instead::WrittenIn,
+        "any" => Instead::OnRows(OnRows::Any),
+        "all" => Instead::OnRows(OnRows::All),
+        "sqrt" => Instead::OnRows(OnRows::One(MathOp::Sqrt)),
+        "abs" => Instead::OnRows(OnRows::One(MathOp::Abs)),
+        "copysign" => Instead::OnRows(OnRows::One(MathOp::CopySign)),
+        "min" => Instead::OnRows(OnRows::One(MathOp::Min)),
+        "max" => Instead::OnRows(OnRows::One(MathOp::Max)),
+        "floor" => Instead::OnRows(OnRows::One(MathOp::Floor)),
+        "ceil" => Instead::OnRows(OnRows::One(MathOp::Ceil)),
+        "trunc" => Instead::OnRows(OnRows::One(MathOp::Trunc)),
+        "round_even" => Instead::OnRows(OnRows::One(MathOp::Even)),
+        "fma" => Instead::OnRows(OnRows::One(MathOp::Fma)),
+        "round" => Instead::OnRows(OnRows::Round),
+        "clamp" => Instead::OnRows(OnRows::Clamp),
+        "sign" => Instead::OnRows(OnRows::Sign),
+        "select" => Instead::OnRows(OnRows::Select),
+        "transpose" => Instead::Turned,
+        "lt" => Instead::OnRows(OnRows::Compare(BinaryOp::Lt)),
+        "le" => Instead::OnRows(OnRows::Compare(BinaryOp::Le)),
+        "gt" => Instead::OnRows(OnRows::Compare(BinaryOp::Gt)),
+        "ge" => Instead::OnRows(OnRows::Compare(BinaryOp::Ge)),
+        "eq" => Instead::OnRows(OnRows::Compare(BinaryOp::Eq)),
+        "ne" => Instead::OnRows(OnRows::Compare(BinaryOp::Ne)),
         "add_passes" => Instead::One(MathOp::AddOver, IrTy::I64),
         "sub_passes" => Instead::One(MathOp::SubOver, IrTy::I64),
         "mul_passes" => Instead::One(MathOp::MulOver, IrTy::I64),

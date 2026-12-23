@@ -1,6 +1,6 @@
 # Strata Audio Studio
 
-Open **Strata Audio Studio.exe** from a writable location on Windows. Keep the kit and examples directories beside it. Everything runs locally. The default project is **Foundry**, an original 16-bar demonstration at 120 BPM. It includes four section markers, a kick-keyed bass, room percussion, tines, evolving grains, linked clips, group effects and a master chain. The sample library contains original synthesized material, including modeled piano strings, hammer and damper noise, percussion and a formant cluster. The extended factory also includes recorded instruments and spoken cuts. Try MIDI 48–59 on **Reverie**, MIDI 35–46 on **Causeway**, and the **Suspend** macro on **Detour**. **Axle** switches from a muted to an open cabinet above velocity 0.65. Recorded instrument folders include SOURCES.md.
+Open **AudioStudio.exe** from a writable location on Windows. Keep the folders it came with beside it. Everything runs locally. The default project is **Foundry**, an original 16-bar demonstration at 120 BPM. It includes four section markers, a kick-keyed bass, room percussion, tines, evolving grains, linked clips, group effects and a master chain. The sample library contains original synthesized material, including modeled piano strings, hammer and damper noise, percussion and a formant cluster. The extended factory also includes recorded instruments and spoken cuts. Try MIDI 48–59 on **Reverie**, MIDI 35–46 on **Causeway**, and the **Suspend** macro on **Detour**. **Axle** switches from a muted to an open cabinet above velocity 0.65. Recorded instrument folders include SOURCES.md.
 
 ## A first session
 
@@ -39,19 +39,19 @@ Sound FX includes Bulkhead, Rain, Signal and Surge. Open the cue detail view for
 
 ## Build and verify
 
-Run from the Strata checkout with the local release compiler. The standalone build script creates a GUI package. The console build prints diagnostics.
+Run from the Strata checkout with the local release compiler. `strata build` makes a GUI program in `examples/audio_studio/build/release` with the projects, the instruments and the synth kit's library beside it, as `files` in the two manifests list them: that folder is the package to hand over. Running `src/main.str` itself makes a console program, which prints diagnostics.
 
 ```powershell
-./examples/audio_studio/build.ps1 -Check
 $cc = './target/release/strata.exe'
-& $cc build examples/audio_studio/src/main.str --stack 16777216 -o examples/out/studio.exe
-& ./examples/out/studio.exe --smoke
-& ./examples/out/studio.exe --device-test --full
-& ./examples/out/studio.exe --device-test --full --fast-keys --freeze 4
-& ./examples/out/studio.exe --render examples/out/master.wav --stems
-& ./examples/out/studio.exe --bundle examples/out/new-bundle
-& ./examples/out/studio.exe --project examples/out/new-bundle/project.saudio --render examples/out/recall.wav --stems
-& ./examples/out/studio.exe --event examples/audio_studio/projects/Bulkhead.ssfx --render examples/out/door.wav
+& $cc build examples/audio_studio
+$studio = 'run', 'examples/audio_studio/src/main.str', '--stack', '16MiB', '--'
+& $cc @studio --smoke
+& $cc @studio --device-test --full
+& $cc @studio --device-test --full --fast-keys --freeze 4
+& $cc @studio --render examples/out/master.wav --stems
+& $cc @studio --bundle examples/out/new-bundle
+& $cc @studio --project examples/out/new-bundle/project.saudio --render examples/out/recall.wav --stems
+& $cc @studio --event examples/audio_studio/projects/Bulkhead.ssfx --render examples/out/door.wav
 & $cc run examples/audio_studio/profile.str
 ./tests/run_studio.ps1 -Strata3D ../Strata3D
 ```

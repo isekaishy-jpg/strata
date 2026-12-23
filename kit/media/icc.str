@@ -1,0 +1,261 @@
+//! ICC color profiles made of three curves and a matrix, or of one curve for gray, and pictures from them to sRGB.
+//! Cameras, phones and paint programs write these. Profiles made of tables, as printers have, are refused.
+use std.math
+use kit.media.raster
+
+/// One curve from a sample to light, both from 0 to 1.
+type Curve = {
+    // The 16-bit numbers of a table, or empty for the formula.
+    table: ?[]u8 = null,
+    // (a x + b)^g + e from `d` on, and c x + f before it.
+    g: f64 = 1.0, a: f64 = 1.0, b: f64 = 0.0, c: f64 = 0.0, d: f64 = 0.0, e: f64 = 0.0, f: f64 = 0.0,
+}
+
+up type Profile = {
+    gray: bool = false,
+    curves: [3]Curve = [Curve {}; 3],
+    /// From the profile's linear red, green and blue to those of sRGB, row by row.
+    matrix: [9]f64 = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+}
+
+fn whole(b: []u8, at: i64, size: i64) -> i64 {
+    if at < 0 || at + size > b.len { return -1 }
+    var v: i64 = 0
+    loop i in 0..size { v = v << 8 | b[at + i] as i64 }
+    return v
+}
+
+/// A number with 16 bits after the point.
+fn fixed(b: []u8, at: i64) -> f64 {
+    let v = whole(b, at, 4)
+    return (if v >= 0x80000000 { v - 0x100000000 } else { v }) as f64 / 65536.0
+}
+
+/// Where a tag's data is and its size, or null if it is missing or not in the file.
+fn tag(b: []u8, name: str) -> ?[]u8 {
+    let n = whole(b, 128, 4)
+    if n < 1 || n > 1000 { return null }
+    loop i in 0..n {
+        let at = 132 + i * 12
+        if at + 12 > b.len { return null }
+        if b[at..at + 4] as str == name {
+            let from = whole(b, at + 4, 4)
+            let size = whole(b, at + 8, 4)
+            if from < 128 || size < 8 || from + size > b.len { return null }
+            return b[from..from + size]
+        }
+    }
+    return null
+}
+
+fn curve(b: []u8, name: str) -> ?Curve {
+    let found = tag(b, name)
+    if found == null { return null }
+    let t: []u8 = found
+    if t.len < 12 { return null }
+    if t[0..4] as str == "curv" {
+        let n = whole(t, 8, 4)
+        if n < 0 || 12 + n * 2 > t.len { return null }
+        if n == 0 { return Curve {} }
+        if n == 1 { return Curve { g: whole(t, 12, 2) as f64 / 256.0 } }
+        return Curve { table: t[12..12 + n * 2] }
+    }
+    if t[0..4] as str != "para" { return null }
+    let kind = whole(t, 8, 2)
+    let counts: [5]i64 = [1, 3, 4, 5, 7]
+    if kind < 0 || kind > 4 || 12 + counts[kind] * 4 > t.len { return null }
+    var v: [7]f64 = [0.0; 7]
+    loop i in 0..counts[kind] { v[i] = fixed(t, 12 + i * 4) }
+    var c = Curve { g: v[0] }
+    if kind == 0 { return c }
+    c.a = v[1]
+    c.b = v[2]
+    if kind <= 2 {
+        if v[1] == 0.0 { return null }
+        c.d = -v[2] / v[1]
+        // The third number of kind 2 is added everywhere.
+        c.e = v[3]
+        c.f = v[3]
+        return c
+    }
+    c.c = v[3]
+    c.d = v[4]
+    c.e = v[5]
+    c.f = v[6]
+    return c
+}
+
+fn Curve.at(c: *Curve, x: f64) -> f64 {
+    let held = c.table
+    if held != null {
+        let t: []u8 = held
+        let last = t.len / 2 - 1
+        let p = math.clamp(x, 0.0, 1.0) * last as f64
+        let i = math.min(p as i64, last - 1)
+        let low = whole(t, i * 2, 2) as f64
+        return (low + (whole(t, i * 2 + 2, 2) as f64 - low) * (p - i as f64)) / 65535.0
+    }
+    if x < c.d { return c.c * x + c.f }
+    return math.pow(math.max(0.0, c.a * x + c.b), c.g) + c.e
+}
+
+/// Linear light as sRGB writes it.
+fn encoded(v: f64) -> f64 {
+    let x = math.clamp(v, 0.0, 1.0)
+    return if x <= 0.0031308 { x * 12.92 } else { 1.055 * math.pow(x, 1.0 / 2.4) - 0.055 }
+}
+
+/// The curve of sRGB, which Display P3 has too.
+let USUAL: Curve = Curve { g: 2.4, a: 0.9478672985781991, b: 0.05213270142180095, c: 0.07739938080495357, d: 0.04045 }
+
+/// The columns of sRGB as profiles have them, for a white of D50.
+let SRGB: [9]f64 = [0.4360747, 0.3850649, 0.1430804, 0.2225045, 0.7168786, 0.0606169, 0.0139322, 0.0971045, 0.7141733]
+
+fn inverse(m: *[9]f64) -> ?[9]f64 {
+    var out: [9]f64 = [0.0; 9]
+    loop i in 0..3 {
+        loop j in 0..3 {
+            let a = (j + 1) % 3
+            let b = (j + 2) % 3
+            let c = (i + 1) % 3
+            let d = (i + 2) % 3
+            out[i * 3 + j] = m[a * 3 + c] * m[b * 3 + d] - m[a * 3 + d] * m[b * 3 + c]
+        }
+    }
+    let det = m[0] * out[0] + m[1] * out[3] + m[2] * out[6]
+    if math.abs(det) < 0.000001 { return null }
+    loop i in 0..9 { out[i] /= det }
+    return out
+}
+
+/// To the sRGB primaries from others, given as columns for the same white as SRGB.
+fn onto(columns: *[9]f64) -> ?[9]f64 {
+    var own = SRGB
+    let back = inverse(&own)
+    if back == null { return null }
+    let a: [9]f64 = back
+    var out: [9]f64 = [0.0; 9]
+    loop i in 0..9 {
+        loop k in 0..3 { out[i] += a[i / 3 * 3 + k] * columns[k * 3 + i % 3] }
+    }
+    return out
+}
+
+/// Read a profile. Null if it is damaged or of a kind that is not read.
+/// The profile points into `b`, which has to stay.
+up fn parse(b: []u8) -> ?Profile {
+    if b.len < 132 || b[36..40] as str != "acsp" { return null }
+    if b[16..20] as str == "GRAY" {
+        let k = curve(b, "kTRC")
+        if k == null { return null }
+        return Profile { gray: true, curves: [k, k, k] }
+    }
+    if b[16..20] as str != "RGB " || b[20..24] as str != "XYZ " { return null }
+    let red = curve(b, "rTRC")
+    let green = curve(b, "gTRC")
+    let blue = curve(b, "bTRC")
+    if red == null || green == null || blue == null { return null }
+    var columns: [9]f64 = [0.0; 9]
+    let names = ["rXYZ", "gXYZ", "bXYZ"]
+    loop i in 0..3 {
+        let found = tag(b, names[i])
+        if found == null { return null }
+        let t: []u8 = found
+        if t.len < 20 || t[0..4] as str != "XYZ " { return null }
+        loop k in 0..3 { columns[k * 3 + i] = fixed(t, 8 + k * 4) }
+    }
+    let m = onto(&columns)
+    if m == null { return null }
+    return Profile { curves: [red, green, blue], matrix: m }
+}
+
+/// The colors that a PNG names by number, as `cICP` has them: 1 for those of sRGB, 9 for BT.2020 and 12 for
+/// Display P3. `transfer` has to be 13, the curve of sRGB. Null for any other, among them those of HDR.
+up fn numbered(primaries: i64, transfer: i64) -> ?Profile {
+    if transfer != 13 { return null }
+    var columns = SRGB
+    if primaries == 12 {
+        columns = [0.5151210, 0.2919778, 0.1571045, 0.2411959, 0.6922426, 0.0665741, -0.0010505, 0.0418854, 0.7840729]
+    } else if primaries == 9 {
+        columns = [0.6734241, 0.1656411, 0.1251286, 0.2790177, 0.6753402, 0.0456377, -0.0019300, 0.0299784, 0.7973330]
+    } else if primaries != 1 { return null }
+    let m = onto(&columns)
+    if m == null { return null }
+    return Profile { curves: [USUAL, USUAL, USUAL], matrix: m }
+}
+
+/// One color from 0 to 1 as sRGB. What sRGB cannot show goes to its nearest side.
+up fn Profile.color(p: *Profile, c: [3]f64) -> [3]f64 {
+    var light: [3]f64 = [0.0; 3]
+    loop i in 0..3 { light[i] = p.curves[i].at(c[i]) }
+    if p.gray { return [encoded(light[0]), encoded(light[1]), encoded(light[2])] }
+    var out: [3]f64 = [0.0; 3]
+    loop i in 0..3 {
+        out[i] = encoded(p.matrix[i * 3] * light[0] + p.matrix[i * 3 + 1] * light[1] + p.matrix[i * 3 + 2] * light[2])
+    }
+    return out
+}
+
+/// Whether colors come out as they went in, to less than a step of 8 bits. Most files have a profile that says sRGB.
+up fn Profile.usual(p: *Profile) -> bool {
+    loop i in 0..729 {
+        let c: [3]f64 = [(i % 9) as f64 / 8.0, (i / 9 % 9) as f64 / 8.0, (i / 81) as f64 / 8.0]
+        let out = p.color(c)
+        loop k in 0..3 {
+            if math.abs(out[k] - c[k]) > 0.9 / 255.0 { return false }
+        }
+    }
+    return true
+}
+
+/// The curve out, in small steps. They are even in the square root of the light, as the eye is finer in the dark.
+let STEPS: i64 = 8192
+type Way = { out: [8194]f32 }
+
+fn Way.of(w: *Way, light: f64) -> f64 {
+    let at = math.sqrt(math.clamp(light, 0.0, 1.0)) * STEPS as f64
+    let i = at as i64
+    let low = w.out[i] as f64
+    return low + (w.out[i + 1] as f64 - low) * (at - i as f64)
+}
+
+/// Turn a picture with 8 or 16 bits into sRGB where it is. Alpha stays. False if its samples or channels do not
+/// go with the profile: a picture in gray cannot have the colors of three primaries.
+up fn Profile.convert(p: *Profile, r: *raster.Raster) -> bool {
+    if !r.valid() || (r.depth != raster.Depth.U8 && r.depth != raster.Depth.U16) { return false }
+    if r.channels < 3 && !p.gray { return false }
+    let colors: i64 = if r.channels < 3 { 1 } else { 3 }
+    let count = r.width * r.height
+    var way = Way { out: [0.0 as f32; 8194] }
+    loop i in 0..STEPS + 2 {
+        let x = math.min(1.0, i as f64 / STEPS as f64)
+        way.out[i] = encoded(x * x) as f32
+    }
+    if r.depth == raster.Depth.U8 {
+        var light: [768]f64 = [0.0; 768]
+        loop i in 0..768 { light[i] = p.curves[i / 256].at((i % 256) as f64 / 255.0) }
+        loop i in 0..count {
+            let q = ^r.data.ptr[i * r.channels]
+            if p.gray {
+                loop k in 0..colors { q[k] = (way.of(light[k * 256 + q[k] as i64]) * 255.0 + 0.5) as u8 }
+                continue
+            }
+            let a = light[q[0]]
+            let b = light[256 + q[1] as i64]
+            let c = light[512 + q[2] as i64]
+            loop k in 0..3 {
+                q[k] = (way.of(p.matrix[k * 3] * a + p.matrix[k * 3 + 1] * b + p.matrix[k * 3 + 2] * c) * 255.0 + 0.5) as u8
+            }
+        }
+        return true
+    }
+    let s = r.data.ptr as ^u16
+    loop i in 0..count {
+        let q = ^s[i * r.channels]
+        var c: [3]f64 = [0.0; 3]
+        loop k in 0..colors { c[k] = q[k] as f64 / 65535.0 }
+        let out = p.color(c)
+        loop k in 0..colors { q[k] = (out[k] * 65535.0 + 0.5) as u16 }
+    }
+    return true
+}

@@ -1,12 +1,18 @@
 pub mod coff;
 pub mod coff_link;
+mod helpers;
+mod image;
+mod implib;
 pub mod pdb;
 pub mod pe;
+pub mod shown;
 
 pub use coff::emit_coff_obj;
 pub use coff_link::{
-    CoffArchive, CoffArchiveMember, CoffObject, create_coff_archive, link_coff_objects, link_named_coff_objects, link_named_coff_objects_as, ObjectLink,
+    CoffArchive, CoffArchiveMember, CoffObject, NamedDll, OwnCalls, Pool, Pulled, create_coff_archive, link_coff_objects, link_joined, link_named_coff_objects,
+    link_named_coff_objects_as,
 };
+pub use implib::import_library;
 pub use pe::{LinkOptions, LinkReport, Subsystem, link_pe64, link_pe64_with_options};
 
 /// The stack each thread of a program gets unless its project or build asks for another

@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('quick','deep','reference','bench','all')]
+    [ValidateSet('quick','reference','bench','all')]
     [string]$Mode = 'quick',
     [string]$StrataHome = ''
 )
@@ -17,21 +17,9 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Push-Location $StrataHome
 try {
-    $quickSuites = @(
-        'tests/openpbr_core.str',
-        'tests/openpbr_bsdf.str',
-        'tests/openpbr_layers.str',
-        'tests/openpbr_paint.str',
-        'tests/openpbr_io.str'
-    )
     if ($Mode -eq 'quick' -or $Mode -eq 'all') {
-        foreach ($s in $quickSuites) {
-            if (Test-Path $s) {
-                Write-Host "--- $s (--both --no-cache) ---"
-                & $compiler test $s --both --no-cache
-                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            }
-        }
+        & $compiler test kit/strata.toml --profile openpbr --no-cache
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         if (Test-Path 'examples/openpbr_min.str') {
             Write-Host "--- examples/openpbr_min.str ---"
             & $compiler run 'examples/openpbr_min.str'
@@ -45,13 +33,6 @@ try {
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         }
     }
-    if ($Mode -eq 'deep' -or $Mode -eq 'all') {
-        if (Test-Path 'tests/openpbr_deep.str') {
-            Write-Host "--- tests/openpbr_deep.str (release and debug) ---"
-            & $compiler test 'tests/openpbr_deep.str' --both --no-cache
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        }
-    }
     if ($Mode -eq 'reference' -or $Mode -eq 'all') {
         if (Test-Path 'examples/openpbr_reference.str') {
             Write-Host "--- examples/openpbr_reference.str ---"
@@ -62,7 +43,7 @@ try {
     if ($Mode -eq 'bench' -or $Mode -eq 'all') {
         if (Test-Path 'examples/openpbr_bench.str') {
             Write-Host "--- examples/openpbr_bench.str ---"
-            & $compiler run 'examples/openpbr_bench.str'
+            & $compiler bench 'examples/openpbr_bench.str'
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         }
     }

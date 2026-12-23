@@ -38,6 +38,7 @@ pub(crate) fn type_of(size: MemSize) -> IrTy {
     match size {
         MemSize::F32 => IrTy::F32,
         MemSize::F64 => IrTy::F64,
+        MemSize::Row { of, n } => IrTy::Wide { of, n },
         _ => IrTy::I64,
     }
 }
@@ -166,7 +167,7 @@ fn one_size(f: &mut IrFn, travels: Vec<(VReg, Gives)>) {
     let mut kept: HashMap<(usize, i64), Part> = HashMap::default();
     for pair in travels {
         if let Some((slot, 0)) = at[pair.0] {
-            for part in pair.1.parts() {
+            for part in pair.1.parts().iter().filter(|p| !matches!(p.size, MemSize::Row { .. })) {
                 kept.insert((slot, part.off as i64), *part);
             }
         }
@@ -250,6 +251,10 @@ fn take_apart(types: &TypeTable, ty: &Ty, off: usize, out: &mut Vec<Part>) -> Op
             take_apart(types, inner, off, out)?;
             out.push(part(off + types.opt_flag_offset(ty.base()), MemSize::B1));
         }
+        // One row, in one register.
+        Ty::Array { elem, len } if let Some(row) = crate::ir::row_type(*len, elem.base()).filter(|r| r.wide_bytes() == types.size_of(ty)) => {
+            out.push(part(off, row.row_size()));
+        }
         Ty::Array { elem, len } if *len <= 4 => {
             for i in 0..*len {
                 take_apart(types, elem, off + i * types.size_of(elem), out)?;
@@ -304,6 +309,10 @@ fn one_of(types: &TypeTable, kinds: &[(&Ty, usize)], off: usize, out: &mut Vec<P
     let mut whole = all.swap_remove(most);
     for other in &all {
         let [o] = other[..] else { return None };
+        // (A number is no part of a row's register.)
+        if whole.iter().chain([&o]).any(|p| matches!(p.size, MemSize::Row { .. })) {
+            return None;
+        }
         let first = &mut whole[0];
         if o.off != first.off || mem_size_bytes(o.size) > mem_size_bytes(first.size) {
             return None;

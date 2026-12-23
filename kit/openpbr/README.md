@@ -1,6 +1,6 @@
 # `kit.openpbr`: ASWF OpenPBR Surface v1.1.2
 
-Reference for Strata `v1.9.7`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/openpbr/bsdf.str`).
+Reference for Strata `v1.10.0`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/openpbr/bsdf.str`).
 
 A CPU implementation of the ASWF OpenPBR Surface v1.1.2 (pinned commit `51b14a8afa42441881254d22a5fe807a95f35591`), with no Vulkan, window, GPU or other runtime dependency.
 
@@ -74,7 +74,7 @@ Use `bsdf.compile_surface(&surface)` once for stable authored parameters. A null
 The continuous CPU BSDF is single-scatter GGX with compensated rough diffuse.
 `eval_realtime_approx` applies raster roughness floors to the CPU evaluation.
 It retains CPU transport and cannot predict screen visibility, texture filtering
-or raster coverage. `tests/openpbr_energy.str` integrates the full sphere with
+or raster coverage. `kit/tests/openpbr_energy.str` integrates the full sphere with
 a stratified solid-angle grid and checks the sampler, including rejected events.
 Rough thick transmission rejects back-facing half vectors, keeps a proposal
 for visible facets beyond the macroscopic critical angle, and reports its

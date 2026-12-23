@@ -1,0 +1,1344 @@
+//! Matrices that are nearly all 0, only the others kept: a net of springs, heat over a mesh, who links to whom. Thousands to
+//! millions of rows.
+//!
+//!     var a = sparse.Sparse.of[f64](alloc, n, n, at[..], values[..])      // (row, column) and number, in any order
+//!     var l = sparse.Ldl.of(alloc, a) ?? return                           // its own mirror: heat, springs
+//!     l.solve(b[..])                                                      // as often as wanted
+//!
+//! Outright (`Ldl`, `Lu`) is best up to some hundred thousand rows of something flat, or tens of thousands of something solid,
+//! and for many right sides. Past that by steps (`steady`, `any`), which need only `add_mul`, started well by `Rough`.
+
+use std.math
+use std.mem
+use std.sort
+use std.vec
+use std.vmath
+use kit.math.matrix
+use eigen
+
+/// Row `i` has `values[starts[i]..starts[i + 1]]` in the columns `cols[..]` beside them, each column once and from the left.
+up type Sparse[T] = { rows: i64, cols: i64, starts: []i32, at: []i32, values: []T }
+
+fn Sparse.new[T](alloc: mem.Allocator, rows: i64, cols: i64, count: i64) -> Sparse[T] {
+    return Sparse[T] { rows, cols, starts: mem.alloc_array[i32](alloc, rows + 1)[0..rows + 1], at: mem.alloc_array[i32](alloc, count)[0..count], values: mem.alloc_array[T](alloc, count)[0..count] }
+}
+up fn Sparse.free[T](a: *Sparse[T], alloc: mem.Allocator) {
+    mem.free_array[i32](alloc, a.starts.ptr, a.starts.len)
+    mem.free_array[i32](alloc, a.at.ptr, a.at.len)
+    mem.free_array[T](alloc, a.values.ptr, a.values.len)
+}
+/// The mirror image: rows for columns.
+up fn Sparse.mirror[T](a: *Sparse[T], alloc: mem.Allocator) -> Sparse[T] {
+    let out = Sparse.new[T](alloc, a.cols, a.rows, a.at.len)
+    loop i in 0..out.starts.len { out.starts[i] = 0 }
+    loop c in a.at { out.starts[c as i64 + 1] += 1 }
+    loop i in 1..out.starts.len { out.starts[i] += out.starts[i - 1] }
+    loop i in 0..a.rows { loop p in a.starts[i] as i64..a.starts[i + 1] as i64 {
+        let c = a.at[p] as i64
+        let q = out.starts[c] as i64
+        out.at[q] = i as i32
+        out.values[q] = a.values[p]
+        out.starts[c] += 1
+    } }
+    var i = a.cols
+    loop i > 0 {
+        out.starts[i] = out.starts[i - 1]
+        i -= 1
+    }
+    out.starts[0] = 0
+    return out
+}
+/// From places, each a row and a column, and their numbers, in any order. What falls on one place is added up, as when each spring
+/// brings its own four; a 0 that is given is kept as a place.
+up fn Sparse.of[T](alloc: mem.Allocator, rows: i64, cols: i64, places: [][2]i32, values: []T) -> Sparse[T] {
+    assert(places.len == values.len && places.len < 0x7fffffff && rows < 0x7fffffff && cols < 0x7fffffff)
+    // Ordered by column first, then by row, which leaves the columns of a row in order.
+    var by_col = Sparse.new[T](alloc, cols, rows, places.len)
+    defer by_col.free(alloc)
+    loop i in 0..cols + 1 { by_col.starts[i] = 0 }
+    loop p in places {
+        assert(p[0] >= 0 && p[0] as i64 < rows && p[1] >= 0 && p[1] as i64 < cols)
+        by_col.starts[p[1] as i64 + 1] += 1
+    }
+    loop i in 1..cols + 1 { by_col.starts[i] += by_col.starts[i - 1] }
+    loop k, p in places {
+        let q = by_col.starts[p[1] as i64] as i64
+        by_col.at[q] = p[0]
+        by_col.values[q] = values[k]
+        by_col.starts[p[1] as i64] += 1
+    }
+    var i = cols
+    loop i > 0 {
+        by_col.starts[i] = by_col.starts[i - 1]
+        i -= 1
+    }
+    by_col.starts[0] = 0
+    var all = by_col.mirror(alloc)
+    // Those on one place lie side by side now.
+    var to = 0
+    loop r in 0..rows {
+        let (from, end) = (all.starts[r] as i64, all.starts[r + 1] as i64)
+        let first = to
+        loop p in from..end {
+            if to > first && all.at[to - 1] == all.at[p] { all.values[to - 1] += all.values[p] } else {
+                all.at[to] = all.at[p]
+                all.values[to] = all.values[p]
+                to += 1
+            }
+        }
+        all.starts[r] = first as i32
+    }
+    all.starts[rows] = to as i32
+    if to == places.len { return all }
+    let out = Sparse.new[T](alloc, rows, cols, to)
+    loop r in 0..rows + 1 { out.starts[r] = all.starts[r] }
+    loop p in 0..to {
+        out.at[p] = all.at[p]
+        out.values[p] = all.values[p]
+    }
+    all.free(alloc)
+    return out
+}
+
+/// 0 where nothing is kept.
+up fn Sparse.get[T](a: *Sparse[T], i: i64, j: i64) -> T {
+    var (lo, hi) = (a.starts[i] as i64, a.starts[i + 1] as i64)
+    loop lo < hi {
+        let mid = (lo + hi) / 2
+        if (a.at[mid] as i64) < j { lo = mid + 1 } else { hi = mid }
+    }
+    return if lo < a.starts[i + 1] as i64 && a.at[lo] as i64 == j { a.values[lo] } else { 0.0 }
+}
+/// `out += by a x`
+up fn Sparse.add_mul[T](a: *Sparse[T], out: []T, by: T, x: []T) {
+    assert(out.len == a.rows && x.len == a.cols)
+    let (at, values, from) = (a.at.ptr, a.values.ptr, x.ptr)
+    var p = 0
+    loop i in 0..a.rows {
+        let end = a.starts[i + 1] as i64
+        var sum: T = 0.0
+        loop p < end {
+            sum = math.fma(values[p], from[at[p] as i64], sum)
+            p += 1
+        }
+        out[i] = math.fma(by, sum, out[i])
+    }
+}
+/// `out += by a' x`, without making the mirror.
+up fn Sparse.add_mul_mirror[T](a: *Sparse[T], out: []T, by: T, x: []T) {
+    assert(out.len == a.cols && x.len == a.rows)
+    loop i in 0..a.rows {
+        let y = by * x[i]
+        loop p in a.starts[i] as i64..a.starts[i + 1] as i64 {
+            let c = a.at[p] as i64
+            out[c] = math.fma(a.values[p], y, out[c])
+        }
+    }
+}
+/// `a b`
+up fn Sparse.mul[T](a: *Sparse[T], alloc: mem.Allocator, b: Sparse[T]) -> Sparse[T] {
+    assert(a.cols == b.rows)
+    let last = mem.alloc_array[i32](alloc, b.cols)
+    defer mem.free_array[i32](alloc, last, b.cols)
+    let sums = mem.alloc_array[T](alloc, b.cols)
+    defer mem.free_array[T](alloc, sums, b.cols)
+    // First how many each row will have, by columns' marks.
+    loop j in 0..b.cols { last[j] = -1 }
+    var count = 0
+    loop i in 0..a.rows { loop p in a.starts[i] as i64..a.starts[i + 1] as i64 {
+        let k = a.at[p] as i64
+        loop q in b.starts[k] as i64..b.starts[k + 1] as i64 {
+            let j = b.at[q] as i64
+            if last[j] != i as i32 {
+                last[j] = i as i32
+                count += 1
+            }
+        }
+    } }
+    assert(count < 0x7fffffff)
+    var out = Sparse.new[T](alloc, a.rows, b.cols, count)
+    loop j in 0..b.cols { last[j] = -1 }
+    count = 0
+    loop i in 0..a.rows {
+        out.starts[i] = count as i32
+        let first = count
+        loop p in a.starts[i] as i64..a.starts[i + 1] as i64 {
+            let (k, x) = (a.at[p] as i64, a.values[p])
+            loop q in b.starts[k] as i64..b.starts[k + 1] as i64 {
+                let j = b.at[q] as i64
+                if last[j] != i as i32 {
+                    last[j] = i as i32
+                    sums[j] = 0.0
+                    out.at[count] = j as i32
+                    count += 1
+                }
+                sums[j] = math.fma(x, b.values[q], sums[j])
+            }
+        }
+        loop p in first..count { out.values[p] = sums[out.at[p] as i64] }
+    }
+    out.starts[a.rows] = count as i32
+    // Twice mirrored, the columns are in order.
+    var turned = out.mirror(alloc)
+    out.free(alloc)
+    let ordered = turned.mirror(alloc)
+    turned.free(alloc)
+    return ordered
+}
+
+// ---------------------------------------------------------------------------
+// An order that keeps it sparse
+// ---------------------------------------------------------------------------
+
+// Which unknown to take next: `out[k]` the k-th. Always one with about the fewest others left beside it, since taking one ties all
+// beside it to each other (*minimum degree*, by Amestoy, Davis and Duff's bound). What has been taken is kept as the list of
+// those it ties, and unknowns that have come to have the same beside them are taken as one.
+fn order[T](alloc: mem.Allocator, a: *Sparse[T], out: ^i32) {
+    let n = a.rows
+    if n == 0 { return }
+    var back = a.mirror(alloc)
+    defer back.free(alloc)
+    // For every unknown one stretch in `lists`: first what was taken beside it (`takens`), then the unknowns. For a taken one, the
+    // unknowns it ties, further on.
+    var lists = vec.Vec.with_capacity[i32](alloc, 4 * a.at.len + n)
+    defer lists.free()
+    let room = mem.alloc_array[i32](alloc, 11 * n)
+    defer mem.free_array[i32](alloc, room, 11 * n)
+    let (start, len, takens) = (room, ^room[n], ^room[2 * n])
+    // `count` how many it stands for, 0 for one that another stands for or below 0 once taken; `near` how many are beside it.
+    let (count, near, mark) = (^room[3 * n], ^room[4 * n], ^room[5 * n])
+    let (first, next, before) = (^room[6 * n], ^room[7 * n], ^room[8 * n])
+    // Those one stands for, as a chain: `more` the next, `last` its end.
+    let (more, last) = (^room[9 * n], ^room[10 * n])
+    let weight = mem.alloc_array[i64](alloc, 2 * n)
+    defer mem.free_array[i64](alloc, weight, 2 * n)
+    let (outside, hashes) = (weight, ^weight[n])
+    loop i in 0..n {
+        first[i] = -1
+        mark[i] = -1
+        more[i] = -1
+        last[i] = i as i32
+        count[i] = 1
+        takens[i] = 0
+        outside[i] = 0
+    }
+    loop i in 0..n {
+        start[i] = lists.len as i32
+        mark[i] = i as i32
+        loop side in 0..2 {
+            let from = if side == 0 { a } else { &back }
+            loop p in from.starts[i] as i64..from.starts[i + 1] as i64 {
+                let j = from.at[p]
+                if mark[j as i64] != i as i32 {
+                    mark[j as i64] = i as i32
+                    lists.push(j)
+                }
+            }
+        }
+        len[i] = lists.len as i32 - start[i]
+        near[i] = len[i]
+    }
+    let put = fn(i: i64, first: ^i32, next: ^i32, before: ^i32, near: ^i32) {
+        let d = near[i] as i64
+        next[i] = first[d]
+        before[i] = -1
+        if first[d] >= 0 { before[first[d] as i64] = i as i32 }
+        first[d] = i as i32
+    }
+    let drop = fn(i: i64, first: ^i32, next: ^i32, before: ^i32, near: ^i32) {
+        if before[i] >= 0 { next[before[i] as i64] = next[i] } else { first[near[i] as i64] = next[i] }
+        if next[i] >= 0 { before[next[i] as i64] = before[i] }
+    }
+    loop i in 0..n { put(i, first, next, before, near) }
+    loop i in 0..n { mark[i] = -1 }
+    var (done, fewest, turn) = (0, 0, 0)
+    var tag = 1
+    loop done < n {
+        loop first[fewest] < 0 { fewest += 1 }
+        let k = first[fewest] as i64
+        drop(k, first, next, before, near)
+        // All that k ties: what is beside it, and what is beside those taken that it was beside.
+        let from = lists.len
+        let own = count[k]
+        count[k] = -own
+        var size = 0
+        let (s, t, l) = (start[k] as i64, takens[k] as i64, len[k] as i64)
+        loop part in 0..t + 1 {
+            let (at, end) = if part < t {
+                let e = lists.ptr[s + part] as i64
+                (start[e] as i64, start[e] as i64 + len[e] as i64)
+            } else { (s + t, s + l) }
+            loop p in at..end {
+                let j = lists.ptr[p] as i64
+                if count[j] > 0 {
+                    size += count[j] as i64
+                    count[j] = -count[j]
+                    lists.push(j as i32)
+                    drop(j, first, next, before, near)
+                }
+            }
+            if part < t { len[lists.ptr[s + part] as i64] = -1 }
+        }
+        start[k] = from as i32
+        len[k] = (lists.len - from) as i32
+        let tied = lists.ptr[from..lists.len]
+        // How much of each earlier list lies outside this one.
+        tag += 1
+        loop v in tied {
+            let i = v as i64
+            loop p in start[i] as i64..start[i] as i64 + takens[i] as i64 {
+                let e = lists.ptr[p] as i64
+                if len[e] < 0 { continue }
+                if mark[e] != tag as i32 {
+                    mark[e] = tag as i32
+                    outside[e] = near[e] as i64
+                }
+                outside[e] += count[i] as i64
+            }
+        }
+        near[k] = size as i32
+        // Each of them: fewer entries, and a new bound on how many are beside it.
+        loop v in tied {
+            let i = v as i64
+            let s = start[i] as i64
+            var (to, d, hash) = (s, 0, 0)
+            loop p in s..s + takens[i] as i64 {
+                let e = lists.ptr[p] as i64
+                if len[e] < 0 { continue }
+                if outside[e] == 0 {
+                    // All of it lies in this one.
+                    len[e] = -1
+                    continue
+                }
+                d += outside[e]
+                hash += e
+                lists.ptr[to] = e as i32
+                to += 1
+            }
+            let kept = to - s
+            loop p in s + takens[i] as i64..s + len[i] as i64 {
+                let j = lists.ptr[p] as i64
+                if count[j] <= 0 { continue }
+                d += count[j] as i64
+                hash += j
+                lists.ptr[to] = j as i32
+                to += 1
+            }
+            // k comes in where one went out, itself or a list it was in, so there is room.
+            lists.ptr[to] = lists.ptr[s + kept]
+            lists.ptr[s + kept] = k as i32
+            to += 1
+            takens[i] = (kept + 1) as i32
+            len[i] = (to - s) as i32
+            // Without the others in this list, which are added once below.
+            near[i] = d as i32
+            hashes[i] = hash % n
+        }
+        // The same beside them: one stands for the other from here on. They are found by sum, through `first`'s unused twin.
+        tag += 1
+        loop v in tied { outside[hashes[v as i64]] = -1 }
+        loop v in tied {
+            let i = v as i64
+            next[i] = outside[hashes[i]] as i32
+            outside[hashes[i]] = i
+        }
+        loop v in tied {
+            let i = v as i64
+            if count[i] == 0 || next[i] < 0 { continue }
+            tag += 1
+            loop p in start[i] as i64..start[i] as i64 + len[i] as i64 { mark[lists.ptr[p] as i64] = tag as i32 }
+            var (j, prior) = (next[i] as i64, i)
+            loop j >= 0 {
+                let after = next[j] as i64
+                var same = count[j] != 0 && len[j] == len[i] && takens[j] == takens[i]
+                if same { loop p in start[j] as i64..start[j] as i64 + len[j] as i64 {
+                    if mark[lists.ptr[p] as i64] != tag as i32 {
+                        same = false
+                        break
+                    }
+                } }
+                if same {
+                    count[i] += count[j]
+                    count[j] = 0
+                    more[last[i] as i64] = j as i32
+                    last[i] = last[j]
+                    next[prior] = after as i32
+                } else { prior = j }
+                j = after
+            }
+        }
+        loop v in tied { outside[hashes[v as i64]] = 0 }
+        // Back into the lists by how many are beside them.
+        done += own as i64
+        var to = from
+        loop q in from..lists.len {
+            let i = lists.ptr[q] as i64
+            if count[i] == 0 { continue }
+            count[i] = -count[i]
+            let d = math.min(near[i] as i64 + size - count[i] as i64, n - done - count[i] as i64)
+            near[i] = math.max(d, 0) as i32
+            put(i, first, next, before, near)
+            fewest = math.min(fewest, near[i] as i64)
+            lists.ptr[to] = i as i32
+            to += 1
+        }
+        len[k] = (to - from) as i32
+        lists.truncate(to)
+        if to == from { len[k] = -1 }
+        var j = k
+        loop j >= 0 {
+            out[turn] = j as i32
+            turn += 1
+            j = more[j] as i64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Outright
+// ---------------------------------------------------------------------------
+
+/// Of a matrix that is its own mirror, both halves of it given: `l s l'` with `s` of 1 and -1, in an order that keeps `l` sparse. No
+/// rows are exchanged for the sake of digits, so it is for those that are positive (`positive` says whether it was), or positive in
+/// one part and negative in the other, as with conditions; for others `Lu`.
+up type Ldl[T] = {
+    positive: bool,
+    n: i64,
+    order: ^i32,
+    // Columns with nearly the same rows go together as one dense block: block `b` has columns first[b]..first[b + 1] and, below
+    // them, rows[at[b]..at[b + 1]], its numbers at values[from[b]..], column by column with all rows kept.
+    blocks: i64,
+    first: ^i32,
+    at: ^i64,
+    rows: []i32,
+    from: ^i64,
+    values: ^T,
+    signs: ^T,
+}
+
+up fn Ldl.free[T](l: *Ldl[T], alloc: mem.Allocator) {
+    mem.free_array[T](alloc, l.values, l.from[l.blocks])
+    mem.free_array[T](alloc, l.signs, l.n)
+    mem.free_array[i32](alloc, l.order, l.n)
+    mem.free_array[i32](alloc, l.first, l.n + 1)
+    mem.free_array[i64](alloc, l.at, l.n + 1)
+    mem.free_array[i64](alloc, l.from, l.n + 1)
+    mem.free_array[i32](alloc, l.rows.ptr, l.rows.len)
+}
+/// How many numbers it keeps, some of them 0.
+up fn Ldl.size[T](l: *Ldl[T]) -> i64 { return l.from[l.blocks] }
+
+// The order again, so that what a column is needed by comes soon after it: every column's subtree side by side. `needs[k]` is the
+// first later column that column `k` changes, `lens[k]` how many it changes; both are put in the new order.
+fn side_by_side(alloc: mem.Allocator, n: i64, by: ^i32, needs: ^i32, lens: ^i64) {
+    let room = mem.alloc_array[i32](alloc, 4 * n)
+    defer mem.free_array[i32](alloc, room, 4 * n)
+    let (child, next, path, new) = (room, ^room[n], ^room[2 * n], ^room[3 * n])
+    loop k in 0..n { child[k] = -1 }
+    var k = n - 1
+    loop k >= 0 {
+        if needs[k] >= 0 {
+            next[k] = child[needs[k] as i64]
+            child[needs[k] as i64] = k as i32
+        }
+        k -= 1
+    }
+    var turn = 0
+    loop root in 0..n {
+        if needs[root] >= 0 { continue }
+        var depth = 0
+        path[0] = root as i32
+        loop depth >= 0 {
+            let i = path[depth] as i64
+            let c = child[i]
+            if c >= 0 {
+                child[i] = next[c as i64]
+                depth += 1
+                path[depth] = c
+            } else {
+                new[i] = turn as i32
+                turn += 1
+                depth -= 1
+            }
+        }
+    }
+    let olds = mem.alloc_array[i64](alloc, 3 * n)
+    defer mem.free_array[i64](alloc, olds, 3 * n)
+    loop i in 0..n {
+        olds[3 * i] = by[i] as i64
+        olds[3 * i + 1] = if needs[i] < 0 { -1 } else { new[needs[i] as i64] as i64 }
+        olds[3 * i + 2] = lens[i]
+    }
+    loop i in 0..n {
+        let to = new[i] as i64
+        by[to] = olds[3 * i] as i32
+        needs[to] = olds[3 * i + 1] as i32
+        lens[to] = olds[3 * i + 2]
+    }
+}
+
+// c -= a s b', stretch by stretch of equal signs.
+fn less[T](c: matrix.Matrix[T], a: matrix.Matrix[T], b: matrix.Matrix[T], signs: ^T) {
+    var i = 0
+    loop i < a.cols {
+        var j = i + 1
+        loop j < a.cols && signs[j] == signs[i] { j += 1 }
+        matrix.add_mul(c, -signs[i], a.block(0, i, a.rows, j - i), b.block(0, i, b.rows, j - i).mirror())
+        i = j
+    }
+}
+// c -= a s a', the lower triangle alone.
+fn less_own[T](c: matrix.Matrix[T], a: matrix.Matrix[T], signs: ^T) {
+    if c.rows <= 24 {
+        less(c, a, a, signs)
+        return
+    }
+    let h = c.rows / 2
+    let (top, low) = (a.block(0, 0, h, a.cols), a.block(h, 0, a.rows - h, a.cols))
+    less_own(c.block(0, 0, h, h), top, signs)
+    less(c.block(h, 0, c.rows - h, h), low, top, signs)
+    less_own(c.block(h, h, c.rows - h, c.rows - h), low, signs)
+}
+// Takes the columns of `m` apart, which has more rows than columns: the first of them a triangle.
+fn columns_apart[T](m: matrix.Matrix[T], signs: ^T) -> bool {
+    if m.cols > 8 {
+        let h = m.cols / 2
+        let left = m.block(0, 0, m.rows, h)
+        if !columns_apart(left, signs) { return false }
+        let right = m.block(h, h, m.rows - h, m.cols - h)
+        less(right, left.block(h, 0, m.rows - h, h), left.block(h, 0, m.cols - h, h), signs)
+        return columns_apart(right, ^signs[h])
+    }
+    loop j in 0..m.cols {
+        let col = ^m.at[j * m.across]
+        let x = col[j]
+        if !(math.abs(x) > 0.0) || !math.is_finite(x) { return false }
+        let sign = math.copysign(1.0 as T, x)
+        let d = math.sqrt(math.abs(x))
+        signs[j] = sign
+        col[j] = d
+        let by = sign / d
+        loop i in j + 1..m.rows { col[i] *= by }
+        loop k in j + 1..m.cols { matrix.add_row(^m.at[k * m.across + k], -sign * col[k], ^col[k], m.rows - k) }
+    }
+    return true
+}
+
+/// Null where a number to divide by came to 0, or was not one.
+up fn Ldl.of[T](alloc: mem.Allocator, a: Sparse[T]) -> ?Ldl[T] {
+    assert(a.rows == a.cols)
+    let n = a.rows
+    var given = a
+    let by = mem.alloc_array[i32](alloc, n)
+    order(alloc, &given, by)
+    let room = mem.alloc_array[i32](alloc, 5 * n)
+    defer mem.free_array[i32](alloc, room, 5 * n)
+    // Where each went, whom each column is next needed by, who was here; a block's children, one after the other.
+    let (went, needs, seen, child, next) = (room, ^room[n], ^room[2 * n], ^room[3 * n], ^room[4 * n])
+    let lens = mem.alloc_array[i64](alloc, 2 * n)
+    defer mem.free_array[i64](alloc, lens, 2 * n)
+    let zeros = ^lens[n]
+    loop k in 0..n { went[by[k] as i64] = k as i32 }
+    loop k in 0..n {
+        needs[k] = -1
+        seen[k] = k as i32
+        lens[k] = 0
+        let r = by[k] as i64
+        loop p in a.starts[r] as i64..a.starts[r + 1] as i64 {
+            var i = went[a.at[p] as i64] as i64
+            if i >= k { continue }
+            loop seen[i] != k as i32 {
+                if needs[i] < 0 { needs[i] = k as i32 }
+                lens[i] += 1
+                seen[i] = k as i32
+                i = needs[i] as i64
+            }
+        }
+    }
+    side_by_side(alloc, n, by, needs, lens)
+    loop k in 0..n {
+        went[by[k] as i64] = k as i32
+        seen[k] = -1
+        child[k] = -1
+    }
+    // Blocks: a column joins the one before if it has the same rows; a block the one before if that costs few zeros.
+    let first = mem.alloc_array[i32](alloc, n + 1)
+    var blocks = 0
+    loop k in 0..n {
+        if k > 0 && needs[k - 1] == k as i32 && lens[k - 1] == lens[k] + 1 { continue }
+        first[blocks] = k as i32
+        blocks += 1
+    }
+    first[blocks] = n as i32
+    let all = blocks
+    blocks = 0
+    loop b in 0..all {
+        let end = first[b + 1] as i64
+        first[blocks] = first[b]
+        zeros[blocks] = 0
+        blocks += 1
+        loop blocks > 1 {
+            let (s, t) = (first[blocks - 2] as i64, first[blocks - 1] as i64)
+            if needs[t - 1] as i64 != t { break }
+            let (own, wide) = (t - s, end - s)
+            let high = wide + lens[end - 1]
+            let more = zeros[blocks - 2] + zeros[blocks - 1] + own * (high - own - lens[t - 1])
+            let part = more as f64 / (wide * high - wide * (wide - 1) / 2) as f64
+            if !(more == 0 || wide <= 4 || wide <= 16 && part < 0.8 || wide <= 48 && part < 0.1 || part < 0.05) { break }
+            blocks -= 1
+            zeros[blocks - 1] = more
+        }
+    }
+    first[blocks] = n as i32
+    let (at, from) = (mem.alloc_array[i64](alloc, n + 1), mem.alloc_array[i64](alloc, n + 1))
+    // Each block's rows: those of its columns and those of its children. And the most that waits at one time to be added.
+    var rows = vec.Vec.new[i32](alloc)
+    defer rows.free()
+    var (top, peak) = (0, 0)
+    at[0] = 0
+    from[0] = 0
+    loop b in 0..blocks {
+        let (s, end) = (first[b] as i64, first[b + 1] as i64)
+        loop k in s..end {
+            let r = by[k] as i64
+            loop p in a.starts[r] as i64..a.starts[r + 1] as i64 {
+                let i = went[a.at[p] as i64] as i64
+                if i >= end && seen[i] != b as i32 {
+                    seen[i] = b as i32
+                    rows.push(i as i32)
+                }
+            }
+        }
+        var waiting = 0
+        var c = child[b] as i64
+        loop c >= 0 {
+            waiting += (at[c + 1] - at[c]) * (at[c + 1] - at[c])
+            loop p in at[c]..at[c + 1] {
+                let i = rows.ptr[p]
+                if i as i64 >= end && seen[i as i64] != b as i32 {
+                    seen[i as i64] = b as i32
+                    rows.push(i)
+                }
+            }
+            c = next[c] as i64
+        }
+        at[b + 1] = rows.len
+        let own = rows.ptr[at[b]..rows.len]
+        sort.quicksort(own, fn(a: i32, b: i32) -> i64 { return (a - b) as i64 })
+        from[b + 1] = from[b] + (end - s) * (end - s + own.len)
+        peak = math.max(peak, top + own.len * own.len)
+        top += own.len * own.len - waiting
+        if own.len > 0 {
+            // The block that has the first of them, further on.
+            var (lo, hi) = (b + 1, blocks)
+            loop lo + 1 < hi {
+                let mid = (lo + hi) / 2
+                if first[mid] <= own[0] { lo = mid } else { hi = mid }
+            }
+            next[b] = child[lo]
+            child[lo] = b as i32
+        }
+    }
+    let kept = mem.alloc_array[i32](alloc, rows.len)[0..rows.len]
+    loop i in 0..rows.len { kept[i] = rows.ptr[i] }
+    var out = Ldl[T] { positive: true, n, order: by, blocks, first, at, rows: kept, from, values: mem.alloc_array[T](alloc, from[blocks]), signs: mem.alloc_array[T](alloc, n) }
+    // Block by block: what `a` has there and what its children left, the columns taken apart, and what that leaves for later ones, which
+    // waits on a stack (*multifrontal*, Duff and Reid's).
+    let stack = mem.alloc_array[T](alloc, peak)
+    defer mem.free_array[T](alloc, stack, peak)
+    top = 0
+    loop b in 0..blocks {
+        let (s, end) = (first[b] as i64, first[b + 1] as i64)
+        let own = kept[at[b]..at[b + 1]]
+        let (wide, below) = (end - s, own.len)
+        let high = wide + below
+        let (values, left) = (^out.values[from[b]], ^stack[top])
+        mem.zero_bytes(values as ^u8, wide * high * sizeof(T))
+        mem.zero_bytes(left as ^u8, below * below * sizeof(T))
+        // Where each row lies here.
+        loop k in s..end { seen[k] = (k - s) as i32 }
+        loop i, r in own { seen[r as i64] = (wide + i) as i32 }
+        loop k in s..end {
+            let col = ^values[(k - s) * high]
+            let r = by[k] as i64
+            loop p in a.starts[r] as i64..a.starts[r + 1] as i64 {
+                let i = went[a.at[p] as i64] as i64
+                if i >= k { col[seen[i] as i64] += a.values[p] }
+            }
+        }
+        let mine = top
+        var c = child[b] as i64
+        loop c >= 0 {
+            let theirs = kept[at[c]..at[c + 1]]
+            let m = theirs.len
+            top -= m * m
+            loop j in 0..m {
+                let to = seen[theirs[j] as i64] as i64
+                let col = ^stack[top + j * m]
+                let into = if to < wide { ^values[to * high] } else { ^left[(to - wide) * below - wide] }
+                loop i in j..m { into[seen[theirs[i] as i64] as i64] += col[i] }
+            }
+            c = next[c] as i64
+        }
+        let whole = matrix.columns(values[0..wide * high], high)
+        if !columns_apart(whole, ^out.signs[s]) {
+            out.free(alloc)
+            return null
+        }
+        loop k in s..end { if out.signs[k] < 0.0 { out.positive = false } }
+        if below > 0 {
+            less_own(matrix.columns(left[0..below * below], below), whole.block(wide, 0, below, wide), ^out.signs[s])
+            if top < mine { mem.move_bytes(^stack[top] as ^u8, left as ^u8, below * below * sizeof(T)) }
+            top += below * below
+        }
+    }
+    return out
+}
+/// In place, for one right side or many, one after the other.
+up fn Ldl.solve[T](l: *Ldl[T], alloc: mem.Allocator, b: []T) {
+    if l.n == 0 { return }
+    assert(b.len % l.n == 0)
+    let room = mem.alloc_array[T](alloc, 2 * l.n)
+    defer mem.free_array[T](alloc, room, 2 * l.n)
+    let (x, t) = (room, ^room[l.n])
+    loop c in 0..b.len / l.n {
+        let to = ^b.ptr[c * l.n]
+        loop k in 0..l.n { x[k] = to[l.order[k] as i64] }
+        loop b in 0..l.blocks {
+            let y = ^x[l.first[b] as i64]
+            let own = l.rows[l.at[b]..l.at[b + 1]]
+            let wide = (l.first[b + 1] - l.first[b]) as i64
+            let high = wide + own.len
+            loop i in 0..own.len { t[i] = 0.0 }
+            loop j in 0..wide {
+                let col = ^l.values[l.from[b] + j * high]
+                let z = y[j] / col[j]
+                y[j] = z
+                matrix.add_row(^y[j + 1], -z, ^col[j + 1], wide - j - 1)
+                matrix.add_row(t, -z, ^col[wide], own.len)
+            }
+            loop i, r in own { x[r as i64] += t[i] }
+        }
+        var b = l.blocks - 1
+        loop b >= 0 {
+            let s = l.first[b] as i64
+            let y = ^x[s]
+            let own = l.rows[l.at[b]..l.at[b + 1]]
+            let wide = l.first[b + 1] as i64 - s
+            let high = wide + own.len
+            loop i, r in own { t[i] = x[r as i64] }
+            var j = wide - 1
+            loop j >= 0 {
+                let col = ^l.values[l.from[b] + j * high]
+                y[j] = (l.signs[s + j] * y[j] - vmath.dot(y[j + 1..wide], col[j + 1..wide]) - vmath.dot(t[0..own.len], col[wide..high])) / col[j]
+                j -= 1
+            }
+            b -= 1
+        }
+        loop k in 0..l.n { to[l.order[k] as i64] = x[k] }
+    }
+}
+
+/// Of any square matrix, with rows exchanged where digits need it. Several times slower than `Ldl`, and twice the memory.
+up type Lu[T] = { n: i64, rows: ^i32, cols: ^i32, lower: Sparse[T], upper: Sparse[T], d: ^T }
+
+up fn Lu.free[T](l: *Lu[T], alloc: mem.Allocator) {
+    mem.free_array[i32](alloc, l.rows, l.n)
+    mem.free_array[i32](alloc, l.cols, l.n)
+    mem.free_array[T](alloc, l.d, l.n)
+    l.lower.free(alloc)
+    l.upper.free(alloc)
+}
+// The columns gathered so far as a matrix of its own.
+fn gathered[T](alloc: mem.Allocator, n: i64, starts: ^i32, at: []i32, values: []T) -> Sparse[T] {
+    let out = Sparse.new[T](alloc, n, n, at.len)
+    mem.copy_bytes(out.starts.ptr as ^u8, starts as ^u8, (n + 1) * 4)
+    mem.copy_bytes(out.at.ptr as ^u8, at.ptr as ^u8, at.len * 4)
+    mem.copy_bytes(out.values.ptr as ^u8, values.ptr as ^u8, at.len * sizeof(T))
+    return out
+}
+/// Null where there is no one answer.
+up fn Lu.of[T](alloc: mem.Allocator, a: Sparse[T]) -> ?Lu[T] {
+    assert(a.rows == a.cols)
+    let n = a.rows
+    var from = a
+    // Column by column of `a`'s mirror, so row by row of `a`: each new one is solved with those before it, only where it is not 0
+    // (Gilbert and Peierls').
+    let rows = mem.alloc_array[i32](alloc, n)
+    order(alloc, &from, rows)
+    let cols = mem.alloc_array[i32](alloc, n)
+    let d = mem.alloc_array[T](alloc, n)
+    let room = mem.alloc_array[i32](alloc, 6 * n + 2)
+    defer mem.free_array[i32](alloc, room, 6 * n + 2)
+    let (went, seen, path, step) = (room, ^room[n], ^room[2 * n], ^room[3 * n])
+    let (low, up_) = (^room[4 * n], ^room[5 * n + 1])
+    let x = mem.alloc_array[T](alloc, n)
+    defer mem.free_array[T](alloc, x, n)
+    var (low_at, up_at) = (vec.Vec.with_capacity[i32](alloc, 4 * a.at.len), vec.Vec.with_capacity[i32](alloc, 4 * a.at.len))
+    defer low_at.free()
+    defer up_at.free()
+    var (low_values, up_values) = (vec.Vec.with_capacity[T](alloc, 4 * a.at.len), vec.Vec.with_capacity[T](alloc, 4 * a.at.len))
+    defer low_values.free()
+    defer up_values.free()
+    loop i in 0..n {
+        went[i] = -1
+        seen[i] = -1
+        x[i] = 0.0
+    }
+    low[0] = 0
+    up_[0] = 0
+    var fine = true
+    loop k in 0..n {
+        // All that will not be 0, those that others need last: a walk down from each number of the row.
+        var top = n
+        let r = rows[k] as i64
+        loop p in a.starts[r] as i64..a.starts[r + 1] as i64 {
+            if seen[a.at[p] as i64] == k as i32 { continue }
+            var depth = 0
+            path[0] = a.at[p]
+            seen[path[0] as i64] = k as i32
+            step[0] = if went[path[0] as i64] < 0 { 0 } else { low[went[path[0] as i64] as i64] }
+            loop depth >= 0 {
+                let i = path[depth] as i64
+                let c = went[i] as i64
+                var deeper = false
+                if c >= 0 {
+                    let end = low[c + 1]
+                    loop step[depth] < end {
+                        let j = low_at.ptr[step[depth] as i64] as i64
+                        step[depth] += 1
+                        if seen[j] == k as i32 { continue }
+                        seen[j] = k as i32
+                        depth += 1
+                        path[depth] = j as i32
+                        step[depth] = if went[j] < 0 { 0 } else { low[went[j] as i64] }
+                        deeper = true
+                        break
+                    }
+                }
+                if !deeper {
+                    // `path` holds both: the walk from the front, what is found from the back.
+                    depth -= 1
+                    top -= 1
+                    path[top] = i as i32
+                }
+            }
+        }
+        loop p in a.starts[r] as i64..a.starts[r + 1] as i64 { x[a.at[p] as i64] = a.values[p] }
+        var (best, most) = (-1, 0.0 as T)
+        loop q in top..n {
+            let i = path[q] as i64
+            let c = went[i] as i64
+            if c < 0 {
+                if math.abs(x[i]) > most {
+                    most = math.abs(x[i])
+                    best = i
+                }
+                continue
+            }
+            let z = x[i]
+            up_at.push(c as i32)
+            up_values.push(z)
+            loop p in low[c] as i64..low[c + 1] as i64 {
+                let j = low_at.ptr[p] as i64
+                x[j] = math.fma(-low_values.ptr[p], z, x[j])
+            }
+        }
+        up_[k + 1] = up_at.len as i32
+        if best < 0 || !math.is_finite(most) {
+            fine = false
+            break
+        }
+        // Its own, if that is not much less: the order was made for it.
+        if went[r] < 0 && seen[r] == k as i32 && math.abs(x[r]) >= 0.1 * most { best = r }
+        went[best] = k as i32
+        cols[k] = best as i32
+        let by = x[best]
+        d[k] = by
+        loop q in top..n {
+            let i = path[q] as i64
+            if went[i] < 0 && x[i] != 0.0 {
+                low_at.push(i as i32)
+                low_values.push(x[i] / by)
+            }
+            x[i] = 0.0
+        }
+        low[k + 1] = low_at.len as i32
+    }
+    if !fine {
+        mem.free_array[i32](alloc, rows, n)
+        mem.free_array[i32](alloc, cols, n)
+        mem.free_array[T](alloc, d, n)
+        return null
+    }
+    loop p in 0..low_at.len { low_at.ptr[p] = went[low_at.ptr[p] as i64] }
+    return Lu[T] { n, rows, cols, lower: gathered(alloc, n, low, low_at.slice(), low_values.slice()), upper: gathered(alloc, n, up_, up_at.slice(), up_values.slice()), d }
+}
+/// In place, for one right side or many, one after the other.
+up fn Lu.solve[T](l: *Lu[T], alloc: mem.Allocator, b: []T) {
+    if l.n == 0 { return }
+    assert(b.len % l.n == 0)
+    let (n, u, w) = (l.n, &l.upper, &l.lower)
+    let x = mem.alloc_array[T](alloc, n)
+    defer mem.free_array[T](alloc, x, n)
+    loop c in 0..b.len / n {
+        let to = ^b.ptr[c * n]
+        loop k in 0..n {
+            var z = to[l.rows[k] as i64]
+            loop p in u.starts[k] as i64..u.starts[k + 1] as i64 { z = math.fma(-u.values[p], x[u.at[p] as i64], z) }
+            x[k] = z / l.d[k]
+        }
+        var k = n - 1
+        loop k >= 0 {
+            var z = x[k]
+            loop p in w.starts[k] as i64..w.starts[k + 1] as i64 { z = math.fma(-w.values[p], x[w.at[p] as i64], z) }
+            x[k] = z
+            k -= 1
+        }
+        loop k in 0..n { to[l.cols[k] as i64] = x[k] }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// By steps
+// ---------------------------------------------------------------------------
+
+/// Something near the inverse that costs no more places than `a` has: taken apart as `Lu` does, but only where `a` has a number
+/// (*incomplete*, ILU(0)). With it `steady` and `any` need half as many steps, or fewer.
+up type Rough[T] = { m: Sparse[T], own: []i32 }
+
+up fn Rough.free[T](r: *Rough[T], alloc: mem.Allocator) {
+    r.m.free(alloc)
+    mem.free_array[i32](alloc, r.own.ptr, r.own.len)
+}
+/// Null where a number on the diagonal is missing or comes to 0.
+up fn Rough.of[T](alloc: mem.Allocator, a: Sparse[T]) -> ?Rough[T] {
+    assert(a.rows == a.cols)
+    let n = a.rows
+    let m = gathered(alloc, n, a.starts.ptr, a.at, a.values)
+    var out = Rough[T] { m, own: mem.alloc_array[i32](alloc, n)[0..n] }
+    let where = mem.alloc_array[i32](alloc, n)
+    defer mem.free_array[i32](alloc, where, n)
+    loop i in 0..n { where[i] = -1 }
+    loop i in 0..n {
+        let (from, end) = (m.starts[i] as i64, m.starts[i + 1] as i64)
+        loop p in from..end { where[m.at[p] as i64] = p as i32 }
+        var p = from
+        loop p < end && (m.at[p] as i64) < i {
+            let k = m.at[p] as i64
+            let x = m.values[p] / m.values[out.own[k] as i64]
+            m.values[p] = x
+            loop q in out.own[k] as i64 + 1..m.starts[k + 1] as i64 {
+                let w = where[m.at[q] as i64] as i64
+                if w >= 0 { m.values[w] = math.fma(-x, m.values[q], m.values[w]) }
+            }
+            p += 1
+        }
+        loop q in from..end { where[m.at[q] as i64] = -1 }
+        if p == end || m.at[p] as i64 != i || !(math.abs(m.values[p]) > 0.0) || !math.is_finite(m.values[p]) {
+            out.free(alloc)
+            return null
+        }
+        out.own[i] = p as i32
+    }
+    return out
+}
+/// In place, roughly.
+up fn Rough.solve[T](r: *Rough[T], x: []T) {
+    let m = &r.m
+    assert(x.len == m.rows)
+    loop i in 0..m.rows {
+        var z = x[i]
+        loop p in m.starts[i] as i64..r.own[i] as i64 { z = math.fma(-m.values[p], x[m.at[p] as i64], z) }
+        x[i] = z
+    }
+    var i = m.rows - 1
+    loop i >= 0 {
+        var z = x[i]
+        loop p in r.own[i] as i64 + 1..m.starts[i + 1] as i64 { z = math.fma(-m.values[p], x[m.at[p] as i64], z) }
+        x[i] = z / m.values[r.own[i] as i64]
+        i -= 1
+    }
+}
+
+/// How it ended: `left` is how long `b - a x` still is beside `b`, worked out anew at the end; `steps` how often `a` was used.
+up type Steps[T] = { left: T, steps: i64 }
+
+fn size[T](x: []T) -> T { return math.sqrt(vmath.dot(x, x)) }
+fn left_over[T, A](a: *A, b: []T, x: []T, r: []T) -> T {
+    mem.copy_bytes(r.ptr as ^u8, b.ptr as ^u8, b.len * sizeof(T))
+    a.add_mul(r, -1.0, x)
+    return size(r)
+}
+
+/// Solves `a x = b` for an `a` that is its own mirror and positive (*conjugate gradients*), from what `x` holds, until what is
+/// left is `off` beside `b` or `most` steps are done. `a` is anything with `add_mul(out, by, x)`: a `Sparse`, a `Band`, or a type
+/// of one's own that keeps no matrix at all, it and its method `up`.
+up fn steady[T, A](alloc: mem.Allocator, a: *A, x: []T, b: []T, start: ?*Rough[T], off: T, most: i64) -> Steps[T] {
+    let n = b.len
+    assert(x.len == n)
+    let room = mem.alloc_array[T](alloc, 4 * n)
+    defer mem.free_array[T](alloc, room, 4 * n)
+    let (r, z, p, q) = (room[0..n], room[n..2 * n], room[2 * n..3 * n], room[3 * n..4 * n])
+    let whole = size(b)
+    if whole == 0.0 {
+        loop i in 0..n { x[i] = 0.0 }
+        return Steps[T] { left: 0.0, steps: 0 }
+    }
+    var left = left_over[T, A](a, b, x, r)
+    var (was, steps) = (0.0 as T, 0)
+    loop i in 0..n { p[i] = 0.0 }
+    loop left > off * whole && steps < most {
+        mem.copy_bytes(z.ptr as ^u8, r.ptr as ^u8, n * sizeof(T))
+        if start != null { start.solve(z) }
+        let now = vmath.dot(r, z)
+        let by = if was == 0.0 { 0.0 } else { now / was }
+        was = now
+        loop i in 0..n { p[i] = math.fma(by, p[i], z[i]) }
+        loop i in 0..n { q[i] = 0.0 }
+        a.add_mul(q, 1.0, p)
+        let far = now / vmath.dot(p, q)
+        if !math.is_finite(far) { break }
+        matrix.add_row(x.ptr, far, p.ptr, n)
+        matrix.add_row(r.ptr, -far, q.ptr, n)
+        left = size(r)
+        steps += 1
+    }
+    return Steps[T] { left: left_over[T, A](a, b, x, r) / whole, steps }
+}
+
+/// Solves `a x = b` for any `a` (*GMRES*), as `steady` does. It keeps up to `keep` directions as long as `x`, 30 being usual, and
+/// begins again when they are full: more go further where it stalls. (*BiCGSTAB* would keep fewer, but fails now and then.)
+up fn any[T, A](alloc: mem.Allocator, a: *A, x: []T, b: []T, start: ?*Rough[T], keep: i64, off: T, most: i64) -> Steps[T] {
+    let n = b.len
+    assert(x.len == n && keep > 0)
+    let m = math.min(keep, math.max(n, 1))
+    let ways = matrix.Matrix.new[T](alloc, n, m + 1)
+    var spent = ways
+    defer spent.free(alloc)
+    let room = mem.alloc_array[T](alloc, (m + 1) * (m + 4) + n)
+    defer mem.free_array[T](alloc, room, (m + 1) * (m + 4) + n)
+    // The triangle, a column of m + 1 each; the turns that make it one; what is left along each direction.
+    let (h, c, s) = (room, ^room[(m + 1) * m], ^room[(m + 1) * (m + 1)])
+    let (g, z) = (^room[(m + 1) * (m + 2)], ^room[(m + 1) * (m + 4)])
+    let whole = size(b)
+    if whole == 0.0 {
+        loop i in 0..n { x[i] = 0.0 }
+        return Steps[T] { left: 0.0, steps: 0 }
+    }
+    var steps = 0
+    var last = math.INF as T
+    loop {
+        let first = ways.at[0..n]
+        let left = left_over[T, A](a, b, x, first)
+        // Done, or a whole round brought nothing.
+        if left <= off * whole || steps >= most || !(left < last * 0.9999) { return Steps[T] { left: left / whole, steps } }
+        last = left
+        loop i in 0..n { first[i] /= left }
+        g[0] = left
+        var k = 0
+        loop k < m && steps < most {
+            let v = ^ways.at[k * n]
+            let w = ways.at[(k + 1) * n..(k + 2) * n]
+            let col = ^h[k * (m + 1)]
+            mem.copy_bytes(z as ^u8, v as ^u8, n * sizeof(T))
+            if start != null { start.solve(z[0..n]) }
+            loop i in 0..n { w[i] = 0.0 }
+            a.add_mul(w, 1.0, z[0..n])
+            steps += 1
+            // Square to those before, twice, as once loses digits.
+            loop i in 0..k + 1 { col[i] = 0.0 }
+            loop _ in 0..2 { loop i in 0..k + 1 {
+                let along = vmath.dot(ways.at[i * n..(i + 1) * n], w)
+                matrix.add_row(w.ptr, -along, ^ways.at[i * n], n)
+                col[i] += along
+            } }
+            let long = size(w)
+            loop i in 0..k {
+                let (p, q) = (col[i], col[i + 1])
+                col[i] = c[i] * p + s[i] * q
+                col[i + 1] = c[i] * q - s[i] * p
+            }
+            let r = math.hypot(col[k], long)
+            if !(r > 0.0) { break }
+            c[k] = col[k] / r
+            s[k] = long / r
+            col[k] = r
+            g[k + 1] = -s[k] * g[k]
+            g[k] = c[k] * g[k]
+            k += 1
+            if long <= math.epsilon[T]() * r || math.abs(g[k]) <= off * whole { break }
+            loop i in 0..n { w[i] /= long }
+        }
+        var i = k - 1
+        loop i >= 0 {
+            loop j in i + 1..k { g[i] -= h[j * (m + 1) + i] * g[j] }
+            g[i] /= h[i * (m + 1) + i]
+            i -= 1
+        }
+        loop i in 0..n { z[i] = 0.0 }
+        loop j in 0..k { matrix.add_row(z, g[j], ^ways.at[j * n], n) }
+        if start != null { start.solve(z[0..n]) }
+        matrix.add_row(x.ptr, 1.0, z, n)
+        if k == 0 { return Steps[T] { left: left / whole, steps } }
+    }
+}
+
+/// The `count` greatest values of an `a` that is its own mirror, greatest first, and their directions (Lanczos', begun again
+/// with what it has found). Only `add_mul` of `a` is used. For the least, or those nearest to a number `x`, give what solves
+/// with `a - x` instead: its greatest are `1 / (value - x)`. Each is right to `off` beside the greatest; false if `most` uses of
+/// `a` were not enough, and then what there is.
+up fn few[T, A](alloc: mem.Allocator, a: *A, values: []T, ways: matrix.Matrix[T], off: T, most: i64) -> bool {
+    let (n, count) = (ways.rows, values.len)
+    assert(ways.cols == count && count <= n && ways.down == 1)
+    if count == 0 { return true }
+    let m = math.min(n, math.max(2 * count + 8, 20))
+    var (v, kept) = (matrix.Matrix.new[T](alloc, n, m + 1), matrix.Matrix.new[T](alloc, n, m))
+    defer v.free(alloc)
+    defer kept.free(alloc)
+    var t = matrix.Matrix.new[T](alloc, m, m)
+    defer t.free(alloc)
+    // Something with a part along every direction, the same each time.
+    var seed: u64 = 0x9e3779b97f4a7c15
+    let chance = fn(seed: *u64, to: []f64) {
+        loop i in 0..to.len {
+            seed.* = seed.* ^ (seed.* << 13)
+            seed.* = seed.* ^ (seed.* >> 7)
+            seed.* = seed.* ^ (seed.* << 17)
+            to[i] = (seed.* >> 11) as f64 * 1.1102230246251565e-16 - 0.5
+        }
+    }
+    let made = mem.alloc_array[f64](alloc, n)
+    defer mem.free_array[f64](alloc, made, n)
+    chance(&seed, made[0..n])
+    loop i in 0..n { v.at[i] = made[i] as T }
+    v.col(0).scale(1.0 / size(v.at[0..n]))
+    // What was found, once: a value that is there twice shows only one of its directions, so then it looks again among all that is
+    // square to them, until that brings nothing greater.
+    let found = mem.alloc_array[T](alloc, count)
+    defer mem.free_array[T](alloc, found, count)
+    var again = false
+    var (k, used) = (0, 0)
+    loop {
+        // On from the k-th: each new one is what `a` makes of the last, square to all before.
+        var long: T = 0.0
+        loop j in k..m {
+            let w = v.at[(j + 1) * n..(j + 2) * n]
+            loop i in 0..n { w[i] = 0.0 }
+            a.add_mul(w, 1.0, v.at[j * n..(j + 1) * n])
+            used += 1
+            loop pass in 0..2 { loop i in 0..j + 1 {
+                let along = vmath.dot(v.at[i * n..(i + 1) * n], w)
+                matrix.add_row(w.ptr, -along, ^v.at[i * n], n)
+                if pass == 0 && i == j { t.set(j, j, along) }
+            } }
+            long = size(w)
+            if j + 1 < m { t.set(j + 1, j, long) }
+            if long <= math.epsilon[T]() * math.abs(t.get(j, j)) || long == 0.0 {
+                // What there is, is closed under `a`: on with something new, tied to nothing.
+                if j + 1 < m { t.set(j + 1, j, 0.0) }
+                long = 0.0
+                if j + 1 < n {
+                    chance(&seed, made[0..n])
+                    loop i in 0..n { w[i] = made[i] as T }
+                    loop _ in 0..2 { loop i in 0..j + 1 { matrix.add_row(w.ptr, -vmath.dot(v.at[i * n..(i + 1) * n], w), ^v.at[i * n], n) } }
+                    v.col(j + 1).scale(1.0 / size(w))
+                }
+            } else { v.col(j + 1).scale(1.0 / long) }
+        }
+        var e = eigen.Symmetric.of(alloc, t)
+        defer e.free(alloc)
+        // How far each is off: what it has along the last one, times how much `a` leads out of them.
+        let greatest = math.max(math.abs(e.values[0]), math.abs(e.values[m - 1]))
+        let want = if again { count + 1 } else { count }
+        var good = 0
+        loop i in 0..want { if math.abs(long * e.vectors.get(m - 1, m - 1 - i)) <= off * greatest { good += 1 } }
+        var (settled, same) = (good == want, true)
+        if settled && m < n {
+            loop i in 0..count {
+                if !again || math.abs(found[i] - e.values[m - 1 - i]) > 2.0 * off * greatest { same = false }
+                found[i] = e.values[m - 1 - i]
+            }
+        }
+        let done = settled && same || used >= most || m == n
+        let hold = if done || settled { count } else { math.min(count + (m - count) / 2, m - 1) }
+        matrix.mul(kept.block(0, 0, n, hold), v.block(0, 0, n, m), e.vectors.block(0, m - hold, m, hold))
+        if done {
+            loop i in 0..count {
+                values[i] = e.values[m - 1 - i]
+                ways.col(i).put(kept.col(hold - 1 - i))
+            }
+            return settled || m == n
+        }
+        if settled {
+            again = true
+            v.block(0, 0, n, hold).put(kept.block(0, 0, n, hold))
+            chance(&seed, made[0..n])
+            let w = v.at[hold * n..(hold + 1) * n]
+            loop i in 0..n { w[i] = made[i] as T }
+            loop _ in 0..2 { loop i in 0..hold { matrix.add_row(w.ptr, -vmath.dot(v.at[i * n..(i + 1) * n], w), ^v.at[i * n], n) } }
+            v.col(hold).scale(1.0 / size(w))
+            t.fill(0.0)
+            loop i in 0..hold { t.set(i, i, e.values[m - hold + i]) }
+            k = hold
+            continue
+        }
+        // Again, with the best of them and the last.
+        v.block(0, 0, n, hold).put(kept.block(0, 0, n, hold))
+        v.col(hold).put(v.col(m))
+        t.fill(0.0)
+        loop i in 0..hold {
+            t.set(i, i, e.values[m - hold + i])
+            t.set(hold, i, long * e.vectors.get(m - 1, m - hold + i))
+        }
+        k = hold
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+test use std.testing
+
+// Points in a square net, each tied to its neighbours, and to nothing at the rim.
+test fn net(side: i64, lean: f64) -> Sparse[f64] {
+    var (at, values) = (vec.Vec.new[[2]i32](&testing.alloc), vec.Vec.new[f64](&testing.alloc))
+    defer at.free()
+    defer values.free()
+    loop y in 0..side { loop x in 0..side {
+        let i = y * side + x
+        at.push([i as i32, i as i32])
+        values.push(4.0)
+        loop d in [[1, 0], [-1, 0], [0, 1], [0, -1]][..] {
+            let (p, q) = (x + d[0], y + d[1])
+            if p >= 0 && p < side && q >= 0 && q < side {
+                at.push([i as i32, (q * side + p) as i32])
+                values.push(-1.0 + lean * (d[0] + d[1]) as f64)
+            }
+        }
+    } }
+    return Sparse.of(&testing.alloc, side * side, side * side, at.slice(), values.slice())
+}
+test fn scattered(r: *rand.Rng, n: i64, more: i64, mirrored: bool) -> Sparse[f64] {
+    var (at, values) = (vec.Vec.new[[2]i32](&testing.alloc), vec.Vec.new[f64](&testing.alloc))
+    defer at.free()
+    defer values.free()
+    loop i in 0..n {
+        at.push([i as i32, if mirrored { i } else { (i * 7 + 3) % n } as i32])
+        values.push(if mirrored { 2.0 * more as f64 } else { 1.0 + r.next_f64() })
+    }
+    loop _ in 0..n * more {
+        let (i, j, x) = (r.next_range(0, n), r.next_range(0, n), r.next_f64() - 0.5)
+        at.push([i as i32, j as i32])
+        values.push(x)
+        if mirrored {
+            at.push([j as i32, i as i32])
+            values.push(x)
+        }
+    }
+    return Sparse.of(&testing.alloc, n, n, at.slice(), values.slice())
+}
+test fn off_by(a: *Sparse[f64], x: []f64, b: []f64) -> f64 {
+    let r = mem.alloc_array[f64](&testing.alloc, b.len)[0..b.len]
+    defer mem.free_array[f64](&testing.alloc, r.ptr, r.len)
+    loop i in 0..b.len { r[i] = b[i] }
+    a.add_mul(r, -1.0, x)
+    return size(r) / size(b)
+}
+
+test "places, mirrors and products" {
+    let alloc = &testing.alloc
+    let places: [5][2]i32 = [[2, 1], [0, 3], [2, 0], [0, 3], [2, 1]]
+    var a = Sparse.of[f64](alloc, 3, 4, places[..], [1.0, 2.0, 3.0, 4.0, 5.0][..])
+    defer a.free(alloc)
+    assert(a.at.len == 3 && a.get(0, 3) == 6.0 && a.get(2, 1) == 6.0 && a.get(2, 0) == 3.0 && a.get(1, 1) == 0.0)
+    var m = a.mirror(alloc)
+    defer m.free(alloc)
+    assert(m.rows == 4 && m.get(3, 0) == 6.0 && m.get(1, 2) == 6.0)
+    var p = a.mul(alloc, m)
+    defer p.free(alloc)
+    assert(p.get(0, 0) == 36.0 && p.get(2, 2) == 45.0 && p.get(0, 2) == 0.0 && p.at.len == 2)
+    var (out, back) = ([0.0, 0.0, 1.0], [0.0; 4])
+    a.add_mul(out[..], 2.0, [1.0, 1.0, 1.0, 1.0][..])
+    assert(out[0] == 12.0 && out[1] == 0.0 && out[2] == 19.0)
+    a.add_mul_mirror(back[..], 1.0, [1.0, 1.0, 1.0][..])
+    assert(back[0] == 3.0 && back[1] == 6.0 && back[2] == 0.0 && back[3] == 6.0)
+}
+test "outright" {
+    let alloc = &testing.alloc
+    var r = rand.Rng.new(670)
+    loop turn in 0..120 {
+        let n = [1, 2, 5, 30, 200, 900][turn % 6]
+        var a = if turn < 60 { scattered(&r, n, 1 + turn % 4, turn % 2 == 0) } else { net([1, 2, 3, 6, 14, 30][turn % 6], if turn % 2 == 0 { 0.0 } else { 0.7 }) }
+        defer a.free(alloc)
+        let (b, x) = (mem.alloc_array[f64](alloc, 2 * a.rows)[0..2 * a.rows], mem.alloc_array[f64](alloc, 2 * a.rows)[0..2 * a.rows])
+        defer mem.free_array[f64](alloc, b.ptr, b.len)
+        defer mem.free_array[f64](alloc, x.ptr, x.len)
+        loop i in 0..b.len {
+            b[i] = r.next_f64() - 0.5
+            x[i] = b[i]
+        }
+        // Each unknown once.
+        let by = mem.alloc_array[i32](alloc, a.rows)
+        defer mem.free_array[i32](alloc, by, a.rows)
+        order(alloc, &a, by)
+        var sum = 0
+        loop i in 0..a.rows { loop j in 0..i { if a.rows < 300 { assert(by[i] != by[j]) } }
+            sum += by[i] as i64 }
+        assert(sum == a.rows * (a.rows - 1) / 2)
+        let found = Lu.of(alloc, a)
+        if found == null { assert(turn < 60 && turn % 2 == 1) } else {
+            var l = found
+            defer l.free(alloc)
+            l.solve(alloc, x)
+            assert(off_by(&a, x[a.rows..], b[a.rows..]) < 1e-9)
+        }
+        if turn % 2 == 0 {
+            loop i in 0..b.len { x[i] = b[i] }
+            let taken = Ldl.of(alloc, a)
+            assert(taken != null)
+            var l = taken
+            defer l.free(alloc)
+            l.solve(alloc, x)
+            assert(l.positive && off_by(&a, x[a.rows..], b[a.rows..]) < 1e-13)
+        }
+    }
+    let column: [2][2]i32 = [[0, 0], [1, 0]]
+    var none = Sparse.of[f64](alloc, 2, 2, column[..], [1.0, 1.0][..])
+    defer none.free(alloc)
+    assert(Lu.of(alloc, none) == null && Ldl.of(alloc, none) == null)
+}
+test "by steps, and the few greatest" {
+    let alloc = &testing.alloc
+    var (a, c) = (net(30, 0.0), net(30, 0.7))
+    defer a.free(alloc)
+    defer c.free(alloc)
+    var (b, x) = ([1.0; 900], [0.0; 900])
+    let plain = steady(alloc, &a, x[..], b[..], null, 1e-10, 1000)
+    assert(plain.left < 2e-10 && plain.steps < 100)
+    x = [0.0; 900]
+    let made = Rough.of(alloc, a)
+    assert(made != null)
+    var rough = made
+    defer rough.free(alloc)
+    let quick = steady(alloc, &a, x[..], b[..], &rough, 1e-10, 1000)
+    assert(quick.left < 2e-10 && quick.steps * 3 < plain.steps * 2)
+    x = [0.0; 900]
+    assert(any(alloc, &c, x[..], b[..], null, 30, 1e-10, 2000).left < 1.1e-10)
+    let also = Rough.of(alloc, c)
+    assert(also != null)
+    var start = also
+    defer start.free(alloc)
+    x = [0.0; 900]
+    let kept = any(alloc, &c, x[..], b[..], &start, 30, 1e-10, 2000)
+    assert(kept.left < 1.1e-10 && kept.steps < 60 && off_by(&c, x[..], b[..]) < 1.1e-10)
+    // A net's values are 4 - 2 cos(i pi / 31) - 2 cos(j pi / 31).
+    var values = [0.0; 4]
+    var ways = matrix.Matrix.new[f64](alloc, 900, 4)
+    defer ways.free(alloc)
+    assert(few(alloc, &a, values[..], ways, 1e-10, 3000))
+    let of = fn(i: i64, j: i64) -> f64 { return 4.0 - 2.0 * math.cos(math.PI * i as f64 / 31.0) - 2.0 * math.cos(math.PI * j as f64 / 31.0) }
+    assert(math.abs(values[0] - of(30, 30)) < 1e-9 && math.abs(values[1] - of(30, 29)) < 1e-9 && math.abs(values[2] - of(30, 29)) < 1e-9 && math.abs(values[3] - of(29, 29)) < 1e-9)
+}

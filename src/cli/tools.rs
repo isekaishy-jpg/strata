@@ -214,22 +214,25 @@ fn doc_index(inv: &Invocation, dir: &Path) -> Outcome {
     Ok(())
 }
 
-pub(super) fn bench(inv: &Invocation) -> Outcome {
+/// `strata bench <file> --runs n`: a whole program built, its size measured and `n` runs timed.
+pub(super) fn bench_program(inv: &Invocation) -> Outcome {
+    if inv.args.len() != 1 {
+        return Err(Failure::misuse("--runs times one program as a whole: strata bench <file.str> --runs <n>"));
+    }
     let input = inv.file();
-    let runs = match inv.value("--runs") {
-        None => 5,
-        Some(text) => text
-            .parse::<usize>()
-            .map_err(|_| Failure::misuse(format!("--runs needs a whole number, not '{text}'")))?,
-    };
+    let text = inv.value("--runs").unwrap_or_default();
+    let runs = text.parse::<usize>().map_err(|_| Failure::misuse(format!("--runs needs a whole number, not '{text}'")))?;
     // The file is built as `build` and `run` build it, so it sees the kits of its project.
     let started = Instant::now();
-    let result = compile(&file_request(inv, &input, Product::Program)?)?;
+    let request = file_request(inv, &input, Product::Program)?;
+    let result = compile(&request)?;
     let compile_ms = started.elapsed().as_secs_f64() * 1000.0;
     let Output::Linked { obj, link } = &result.output else {
         return Ok(());
     };
-    let report = crate::bench::measure(&input, compile_ms, obj.text.len(), obj.fn_symbols.len(), &link.exe_bytes, runs).map_err(Failure::failed)?;
+    let read: Vec<PathBuf> = result.inputs.files.iter().map(|f| f.0.clone()).collect();
+    let told = |exe: &Path| crate::project::files::told(exe, &request, &read);
+    let report = crate::bench::measure(&input, compile_ms, obj.text.len(), obj.fn_symbols.len(), &link.exe_bytes, runs, &told).map_err(Failure::failed)?;
     print!("{}", crate::bench::format_report(&input.display().to_string(), &report));
     Ok(())
 }
@@ -295,6 +298,12 @@ pub(super) fn dump(inv: &Invocation) -> Outcome {
     for (dll, fns) in &link.imports {
         println!("  {dll}: {}", fns.join(", "));
     }
+    for (n, dll) in result.ir.dlls.iter().enumerate() {
+        let used: std::collections::BTreeSet<&str> = result.ir.externs.iter().filter(|e| e.own == Some(n)).map(|e| e.name.as_str()).collect();
+        if !used.is_empty() && obj.own_calls.values().next().is_some() {
+            println!("  {} (the program's own): {}", dll.file, used.into_iter().collect::<Vec<_>>().join(", "));
+        }
+    }
     if !link.exports.is_empty() {
         println!("Exports (DLL): {}", link.exports.join(", "));
     }
@@ -323,7 +332,8 @@ pub(super) fn link(inv: &Invocation) -> Outcome {
     let slices: Vec<(&str, &[u8])> = inv.args.iter().map(String::as_str).zip(buffers.iter().map(|b| b.as_slice())).collect();
     // Object files belong to no project: what the program is comes from the command line, as
     // it does for `strata build file.str`, and never from a manifest that happens to be near.
-    let mut options = crate::linker::ObjectLink { windowed: inv.flag("--gui"), ..Default::default() };
+    let subsystem = if inv.flag("--gui") { crate::linker::Subsystem::Gui } else { crate::linker::Subsystem::Console };
+    let mut options = crate::linker::LinkOptions { subsystem, ..Default::default() };
     if let Some(text) = inv.value("--stack") {
         options.stack_reserve = crate::linker::parse_stack_size(text).map_err(|m| Failure::misuse(format!("--stack: {m}")))?;
     }
@@ -376,6 +386,34 @@ pub(super) fn ar(inv: &Invocation) -> Outcome {
 }
 
 /// `strata kit`: the user's store of installed kits.
+/// `strata clean`: remove the `build` folder of the project or workspace this folder is in, and
+/// nothing else.
+pub(super) fn clean(inv: &Invocation) -> Outcome {
+    use crate::project::{MANIFEST_NAME, Project};
+    let here = std::env::current_dir().map_err(|e| Failure::failed(format!("failed to read the current directory: {e}")))?;
+    let Some((build, projects)) = Project::build_folder(&here).map_err(Failure::failed)? else {
+        return Err(Failure::failed(format!("there is no {MANIFEST_NAME} here or in a folder above, so there is nothing to clean")));
+    };
+    // What the build made is there, and never what it is made from.
+    for project in &projects {
+        let sources = project.entry().into_iter().chain([project.src_dir()]).chain(project.package.files.iter().chain(&project.package.objects).map(|f| project.root.join(f)));
+        if let Some(source) = sources.into_iter().find(|path| path.starts_with(&build)) {
+            return Err(Failure::failed(format!(
+                "{} is in {}, which is where builds go: it would be removed with them",
+                crate::locate::display(&source),
+                crate::locate::display(&build)
+            )));
+        }
+    }
+    if !build.exists() {
+        inv.report.status("Nothing", format!("to clean: there is no {}", crate::locate::display(&build)));
+        return Ok(());
+    }
+    fs::remove_dir_all(&build).map_err(|e| Failure::failed(format!("failed to remove {}: {e}", crate::locate::display(&build))))?;
+    inv.report.status("Removed", crate::locate::display(&build));
+    Ok(())
+}
+
 pub(super) fn kit(inv: &Invocation) -> Outcome {
     use crate::project::{MANIFEST_NAME, Project, Step, Store};
     let action = inv.args[0].as_str();
@@ -383,7 +421,18 @@ pub(super) fn kit(inv: &Invocation) -> Outcome {
     if action != "pack" && inv.flag("-o") {
         return Err(Failure::misuse("'-o' says where 'strata kit pack' writes; it goes with nothing else"));
     }
+    if inv.args.len() > 2 && action != "remove" {
+        return Err(Failure::misuse(format!("'strata kit {action}' takes no '{}'", inv.args[2])));
+    }
     match action {
+        "remove" => {
+            let Some(name) = inv.args.get(1) else {
+                return Err(Failure::misuse("'strata kit remove' needs the name of a kit"));
+            };
+            let version = Store::open().and_then(|store| store.remove(name, inv.args.get(2).map(String::as_str))).map_err(Failure::failed)?;
+            inv.report.status("Removed", format!("{name} {version}"));
+            Ok(())
+        }
         "install" => {
             let store = Store::open().map_err(Failure::failed)?;
             let libraries = crate::locate::Libraries::find();
@@ -449,7 +498,7 @@ pub(super) fn kit(inv: &Invocation) -> Outcome {
             Ok(())
         }
         other => Err(Failure::misuse(format!(
-            "'strata kit' has no action '{other}'; it has 'install', 'pack' and 'list'"
+            "'strata kit' has no action '{other}'; it has 'install', 'pack', 'list' and 'remove'"
         ))),
     }
 }

@@ -1,0 +1,236 @@
+//! Stage 8 tests: aim/look-at with angular limits, analytic 2-bone IK (normal, overstretch,
+//! collinear pole, origin), N-link FABRIK preserving exact segment lengths, foot locking on
+//! moving platform with skate reduction, and cross-rig retargeting between short & tall rigs.
+use kit.anim.math as am
+use kit.anim.rig as ar
+use kit.anim.ik as aik
+use std.math
+use std.mem
+use std.testing
+
+fn pos_of(m: [4][4]f64) -> [3]f64 { return [m[3][0], m[3][1], m[3][2]] }
+
+test "aim look-at angular clamp and 2-bone IK (reachable, overstretch, collinear pole, origin)" {
+    let alloc = &mem.heap
+    // 3-joint arm along +Y: root(0,0,0), mid(0,1,0), end(0,2,0)
+    var rb = ar.RigBuilder.new(alloc)
+    defer rb.destroy()
+    let j0 = rb.add_joint("root", -1, am.Trs.identity())
+    let j1 = rb.add_joint("mid", j0, am.Trs { t: [0.0, 1.0, 0.0], r: am.Quat.identity(), s: [1.0, 1.0, 1.0] })
+    let j2 = rb.add_joint("end", j1, am.Trs { t: [0.0, 1.0, 0.0], r: am.Quat.identity(), s: [1.0, 1.0, 1.0] })
+    var rig = try rb.build(alloc)
+    defer rig.destroy()
+
+    let e0 = rig.eval_index(j0)
+    let e1 = rig.eval_index(j1)
+    let e2 = rig.eval_index(j2)
+
+    var pose = ar.Pose.new(alloc, &rig)
+    defer pose.destroy()
+
+    // 1. Aim look-at clamped to 30 deg when target is 90 deg away (+X)
+    let max_rad = am.PI / 6.0
+    aik.solve_aim(&rig, &pose, e0, [0.0, 1.0, 0.0], [2.0, 0.0, 0.0], 1.0, max_rad)
+    let aimed = math.normalize(am.mat4_transform_dir(pose.global.ptr[e0 as i64], [0.0, 1.0, 0.0]))
+    let ang = math.acos(math.clamp(math.dot(aimed, [0.0, 1.0, 0.0]), -1.0, 1.0))
+    assert(testing.near(ang, max_rad, 2e-3))
+
+    // 2. Analytic 2-bone IK: reachable target (1.0, 1.0, 0.0) with pole +Z
+    pose.reset_to_rest(&rig); pose.eval_globals(&rig)
+    let cfg = aik.TwoBoneConfig { root: e0, mid: e1, end: e2, pole_world: [0.0, 0.0, 2.0], weight: 1.0 }
+    let err1 = aik.solve_two_bone(&rig, &pose, cfg, [1.0, 1.0, 0.0])
+    assert(err1 < 1e-4)
+    // Mid joint must bend toward +Z pole
+    assert(pos_of(pose.global.ptr[e1 as i64]).z > 0.1)
+
+    // 3. Overstretch target (10, 0, 0) -> stretches cleanly to length 2.0 without NaN
+    let err_over = aik.solve_two_bone(&rig, &pose, cfg, [10.0, 0.0, 0.0])
+    assert(am.is_finite(err_over) && testing.near(err_over, 8.0, 1e-2))
+
+    // 4. Collinear pole & origin target -> finite, no NaN
+    let cfg_col = aik.TwoBoneConfig { root: e0, mid: e1, end: e2, pole_world: [0.0, 1.0, 0.0], weight: 1.0 }
+    let err_orig = aik.solve_two_bone(&rig, &pose, cfg_col, [0.0, 0.0, 0.0])
+    assert(am.is_finite(err_orig))
+}
+
+test "4-link FABRIK preserves exact segment lengths" {
+    let alloc = &mem.heap
+    var rb = ar.RigBuilder.new(alloc)
+    defer rb.destroy()
+    let j0 = rb.add_joint("j0", -1, am.Trs.identity())
+    let j1 = rb.add_joint("j1", j0, am.Trs { t: [0.0, 1.0, 0.0], r: am.Quat.identity(), s: [1.0, 1.0, 1.0] })
+    let j2 = rb.add_joint("j2", j1, am.Trs { t: [0.0, 0.8, 0.0], r: am.Quat.identity(), s: [1.0, 1.0, 1.0] })
+    let j3 = rb.add_joint("j3", j2, am.Trs { t: [0.0, 0.6, 0.0], r: am.Quat.identity(), s: [1.0, 1.0, 1.0] })
+    var rig = try rb.build(alloc)
+    defer rig.destroy()
+
+    var pose = ar.Pose.new(alloc, &rig)
+    defer pose.destroy()
+    let chain = [rig.eval_index(j0), rig.eval_index(j1), rig.eval_index(j2), rig.eval_index(j3)]
+    let target = [1.4, 1.1, 0.5]
+    let dist = aik.solve_fabrik(alloc, &rig, &pose, chain[0..4], target, 16, 1e-4)
+    assert(dist < 2e-3)
+
+    // Verify exact segment lengths preserved: 1.0, 0.8, 0.6
+    let p0 = pos_of(pose.global.ptr[chain[0] as i64])
+    let p1 = pos_of(pose.global.ptr[chain[1] as i64])
+    let p2 = pos_of(pose.global.ptr[chain[2] as i64])
+    let p3 = pos_of(pose.global.ptr[chain[3] as i64])
+    assert(testing.near(math.norm(p1 - p0), 1.0, 1e-5))
+    assert(testing.near(math.norm(p2 - p1), 0.8, 1e-5))
+    assert(testing.near(math.norm(p3 - p2), 0.6, 1e-5))
+}
+
+test "foot lock eliminates skating on moving platform and retargeting scales across rigs" {
+    let alloc = &mem.heap
+    // Foot locking on moving platform: anim foot drifts +0.15m horizontally while planted,
+    // platform moves +1.0m in X. Locked foot must move EXACTLY with platform (zero relative skate!).
+    var lock = aik.FootLockState {}
+    var raw_skate = 0.0
+    var locked_skate = 0.0
+    var prev_raw_rel = [0.0, 0.0, 0.0]
+    var prev_lock_rel = [0.0, 0.0, 0.0]
+    loop step in 0..10 {
+        let plat = [step as f64 * 0.1, 0.25, 0.0]
+        let anim_foot = [plat.x + step as f64 * 0.015, 0.25, 0.0]
+        let hit = aik.GroundHit { hit: true, height: 0.25, normal: [0.0, 1.0, 0.0], support_id: 42, support_pos: plat }
+        let locked_pos = aik.update_foot_lock(&lock, anim_foot, true, hit, 0.05)
+        let raw_rel = anim_foot - plat
+        let lock_rel = locked_pos - plat
+        if step > 0 {
+            raw_skate += math.norm(raw_rel - prev_raw_rel)
+            locked_skate += math.norm(lock_rel - prev_lock_rel)
+        }
+        prev_raw_rel = raw_rel
+        prev_lock_rel = lock_rel
+    }
+    assert(raw_skate > 0.1)
+    assert(locked_skate < 1e-9)
+
+    // Pelvis drop clamped for step down
+    let drop = aik.compute_pelvis_offset(-0.3, 0.0, 0.0, 0.0, 0.25)
+    assert(testing.near(drop, -0.25, 1e-9))
+
+    // Retargeting: short rig (hip y=0.8) -> tall rig (hip y=1.6, rotated rest arm)
+    var rb_s = ar.RigBuilder.new(alloc); defer rb_s.destroy()
+    let s_hip = rb_s.add_joint("hip", -1, am.Trs { t: [0.0, 0.8, 0.0], r: am.Quat.identity(), s: [1.0, 1.0, 1.0] })
+    let s_arm = rb_s.add_joint("arm", s_hip, am.Trs { t: [0.2, 0.4, 0.0], r: am.Quat.identity(), s: [1.0, 1.0, 1.0] })
+    var r_s = try rb_s.build(alloc); defer r_s.destroy()
+
+    var rb_t = ar.RigBuilder.new(alloc); defer rb_t.destroy()
+    let t_hip = rb_t.add_joint("hip", -1, am.Trs { t: [0.0, 1.6, 0.0], r: am.Quat.identity(), s: [1.0, 1.0, 1.0] })
+    let t_arm = rb_t.add_joint("arm", t_hip, am.Trs {
+        t: [0.4, 0.8, 0.0],
+        r: am.Quat.from_axis_angle([0.0, 0.0, 1.0], 0.3),
+        s: [1.0, 1.0, 1.0],
+    })
+    var r_t = try rb_t.build(alloc); defer r_t.destroy()
+
+    var p_s = ar.Pose.new(alloc, &r_s); defer p_s.destroy()
+    var p_t = ar.Pose.new(alloc, &r_t); defer p_t.destroy()
+    // Move short hip +0.1 in Y and rotate short arm +0.5 rad around X
+    p_s.set_local(r_s.eval_index(s_hip), am.Trs { t: [0.0, 0.9, 0.0], r: am.Quat.identity(), s: [1.0, 1.0, 1.0] })
+    p_s.set_local(r_s.eval_index(s_arm), am.Trs {
+        t: [0.2, 0.4, 0.0],
+        r: am.Quat.from_axis_angle([1.0, 0.0, 0.0], 0.5),
+        s: [1.0, 1.0, 1.0],
+    })
+
+    var rmap = aik.RetargetMap.new(alloc, 2.0)
+    defer rmap.destroy()
+    rmap.add_pair(r_s.eval_index(s_hip), r_t.eval_index(t_hip), true)
+    rmap.add_pair(r_s.eval_index(s_arm), r_t.eval_index(t_arm), false)
+    aik.retarget_pose(&rmap, &r_s, &p_s, &r_t, &p_t)
+
+    // Tall hip must move +0.2 in Y (1.6 + 0.1*2 = 1.8)
+    assert(testing.near(p_t.local.ptr[r_t.eval_index(t_hip) as i64].t.y, 1.8, 1e-6))
+    // Tall arm must equal rotX(0.5) * dst_rest_r
+    let exp_r = am.Quat.from_axis_angle([1.0, 0.0, 0.0], 0.5).mul(r_t.joints.ptr[r_t.eval_index(t_arm) as i64].rest.r).normalize()
+    assert(am.Quat.angle_between(p_t.local.ptr[r_t.eval_index(t_arm) as i64].r, exp_r) < 1e-5)
+}
+
+// An arm of two links along y and a tip, under two joints placed by `top` and `under`.
+fn arm_under(top: am.Trs, under: am.Trs) -> ar.Rig {
+    var rb = ar.RigBuilder.new(&mem.heap); defer rb.destroy()
+    let one = [1.0, 1.0, 1.0]
+    let a = rb.add_joint("top", -1, top)
+    let b = rb.add_joint("under", a, under)
+    let c = rb.add_joint("upper", b, am.Trs { t: [0.1, 0.2, 0.0], r: am.Quat.identity(), s: one })
+    let d = rb.add_joint("lower", c, am.Trs { t: [0.0, 1.0, 0.0], r: am.Quat.from_axis_angle([0.0, 0.0, 1.0], 0.3), s: one })
+    _ = rb.add_joint("tip", d, am.Trs { t: [0.0, 0.8, 0.0], r: am.Quat.identity(), s: one })
+    return rb.build(&mem.heap) catch { panic("a rig of five joints") }
+}
+
+test "bug414 an arm reaches its target under parents that are scaled, turned and mirrored" {
+    let turned = am.Quat.from_axis_angle([1.0, 0.0, 0.0], am.PI * 0.5)
+    let askew = am.Quat.from_axis_angle([0.3, -0.7, 0.5], 2.2)
+    let scales = [
+        [1.0, 1.0, 1.0], [0.01, 0.01, 0.01], [-1.0, 1.0, 1.0], [1.0, -2.0, 1.0],
+        [-0.5, -0.5, 0.5], [-3.0, -3.0, -3.0],
+    ]
+    loop s in 0..6 {
+        loop u in 0..6 {
+            // One length on every axis, so that the arm turns without being drawn out.
+            let size = math.abs(scales[s].x)
+            let top = [scales[s].x, math.copysign(size, scales[s].y), math.copysign(size, scales[s].z)]
+            let size2 = math.abs(scales[u].x)
+            let under = [scales[u].x, math.copysign(size2, scales[u].y), math.copysign(size2, scales[u].z)]
+            var rig = arm_under(am.Trs { t: [0.4, 0.0, 1.0], r: turned, s: top }, am.Trs { t: [0.0, 0.3, 0.0], r: askew, s: under })
+            defer rig.destroy()
+            var pose = ar.Pose.new(&mem.heap, &rig); defer pose.destroy()
+            let whole = size * size2
+            let from = pos_of(pose.global.ptr[2])
+            let target = from + [0.7, -0.5, 0.9] * whole
+            let cfg = aik.TwoBoneConfig { root: 2, mid: 3, end: 4, pole_world: from + [0.0, 5.0, 1.0] * whole }
+            // `solve_two_bone` keeps 1e-4 clear of an arm folded flat, whatever the scale.
+            assert(aik.solve_two_bone(&rig, &pose, cfg, target) < 1e-6 * whole + 1e-12)
+
+            pose.reset_to_rest(&rig); pose.eval_globals(&rig)
+            let chain = [2 as i32, 3, 4]
+            assert(aik.solve_fabrik(&mem.heap, &rig, &pose, chain[..], target, 200, 1e-7 * whole) < 1e-5 * whole)
+
+            pose.reset_to_rest(&rig); pose.eval_globals(&rig)
+            aik.solve_aim(&rig, &pose, 2, [0.0, 1.0, 0.0], target, 1.0, am.PI)
+            let aimed = math.normalize(am.mat4_transform_dir(pose.global.ptr[2], [0.0, 1.0, 0.0]))
+            assert(math.norm(aimed - math.normalize(target - from)) < 1e-6)
+        }
+    }
+}
+
+// A leg of hip, knee and foot in one place whatever `axes` its hip and knee have of their own,
+// under a root that is turned.
+fn leg(axes_root: am.Quat, axes_hip: am.Quat, axes_knee: am.Quat) -> ar.Rig {
+    var rb = ar.RigBuilder.new(&mem.heap); defer rb.destroy()
+    let one = [1.0, 1.0, 1.0]
+    let a = rb.add_joint("root", -1, am.Trs { t: [0.0, 0.0, 0.0], r: axes_root, s: one })
+    let b = rb.add_joint("hip", a, am.Trs { t: axes_root.inverse().rotate_vec3([0.1, 1.0, 0.0]), r: axes_root.inverse().mul(axes_hip), s: one })
+    let c = rb.add_joint("knee", b, am.Trs { t: axes_hip.inverse().rotate_vec3([0.0, -0.5, 0.05]), r: axes_hip.inverse().mul(axes_knee), s: one })
+    _ = rb.add_joint("foot", c, am.Trs { t: axes_knee.inverse().rotate_vec3([0.0, -0.5, -0.05]), r: am.Quat.identity(), s: one })
+    return rb.build(&mem.heap) catch { panic("a rig of four joints") }
+}
+
+test "bug415 a pose is carried over whichever way the joints' own axes point" {
+    let none = am.Quat.identity()
+    let quarter = am.Quat.from_axis_angle([0.0, 0.0, 1.0], am.PI * 0.5)
+    let askew = am.Quat.from_axis_angle([-0.6, 0.2, 0.9], 1.9)
+    let ways = [none, quarter, askew]
+    loop i in 0..27 {
+        var from = leg(ways[i % 3], ways[i / 3 % 3], ways[i / 9]); defer from.destroy()
+        loop k in 0..27 {
+            var to = leg(ways[k % 3], ways[k / 3 % 3], ways[k / 9]); defer to.destroy()
+            var p = ar.Pose.new(&mem.heap, &from); defer p.destroy()
+            var q = ar.Pose.new(&mem.heap, &to); defer q.destroy()
+            loop j in 1..3 {
+                var x = p.local.ptr[j]
+                x.r = am.Quat.from_axis_angle([1.0, 0.4, -0.3], 0.5 * j as f64).mul(x.r)
+                if j == 1 { x.t = x.t + [0.0, 0.05, 0.2] }
+                p.set_local(j as i32, x)
+            }
+            p.eval_globals(&from)
+            var all = aik.RetargetMap.new(&mem.heap, 1.0); defer all.destroy()
+            loop j in 1..4 { all.add_pair(j as i32, j as i32, j == 1) }
+            aik.retarget_pose(&all, &from, &p, &to, &q)
+            loop j in 1..4 { assert(math.norm(pos_of(q.global.ptr[j]) - pos_of(p.global.ptr[j])) < 1e-9) }
+        }
+    }
+}

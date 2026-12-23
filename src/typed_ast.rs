@@ -27,6 +27,16 @@ pub struct TypedProgram {
     pub trace_stop: Option<FnId>,
     /// Its `stop_from`, the same for a fault.
     pub trace_stop_from: Option<FnId>,
+    /// Its `crashed`, `panicked` and `show`, by which every program says why it ends.
+    pub reports: Option<Reports>,
+    /// The DLLs the program brings with it, and `std.dlls`' `load`, which loads them.
+    pub dlls: Vec<crate::project::dlls::OwnDll>,
+    pub load: Option<FnId>,
+    /// Each module's name as it is imported, by module number.
+    pub module_names: Vec<String>,
+    /// In a test program, `std.testreport`'s `error`, which says that an error reached the test, and
+    /// its `end_of_test`, called after a test returns.
+    pub test_error: Option<(FnId, FnId)>,
     /// `std.reflect`'s types, when `type_info` is used: what its descriptions are made of.
     pub reflect: Option<ReflectTypes>,
     /// Whether the build is a `--debug` one: the value of `debug_build()` in what is still to work out.
@@ -35,6 +45,17 @@ pub struct TypedProgram {
     pub worked: crate::quick::HashMap<GlobalId, std::sync::Arc<crate::comptime::Value>>,
     /// Those kept from earlier builds.
     pub kept: std::sync::Arc<crate::comptime::kept::Kept>,
+}
+
+/// The functions of `std.trace` a program says why it ends with.
+#[derive(Debug, Clone, Copy)]
+pub struct Reports {
+    /// What Windows calls for a fault nothing handled.
+    pub crashed: FnId,
+    /// What a `panic` goes to in a release build.
+    pub panicked: FnId,
+    /// What a windowed program shows it with; no other program has it.
+    pub show: FnId,
 }
 
 /// The `std.reflect` types a `type_info` description is built from.
@@ -60,6 +81,8 @@ pub struct ExternFnSig {
     /// Imported data (`extern "dll" var name: T`), not a function: `ret` is its type and its
     /// address is the import's.
     pub data: bool,
+    /// The program's own DLL it is in (`TypedProgram::dlls`), where a package brings it.
+    pub own: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -294,6 +317,8 @@ pub struct TestDecl {
     pub name: String,
     pub fn_id: FnId,
     pub expects: Option<String>,
+    /// Declared `bench`: it holds a loop over `testing.rounds()`.
+    pub bench: bool,
 }
 
 #[derive(Debug, Clone)]

@@ -10,19 +10,13 @@ New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 Write-Host "=== Strata Compiler ==="
 & $cc --version
 
-Write-Host "`n=== 1. New kit.synth & kit.music suites (release + debug) ==="
-Get-ChildItem (Join-Path $root 'tests') -File | Where-Object { $_.Name -match '^(synth|music).*\.str$' } | Sort-Object Name | ForEach-Object {
-    Write-Host "Running $($_.Name)..."
-    & $cc test $_.FullName --both --no-cache
-    if ($LASTEXITCODE -ne 0) { throw "Failed $($_.Name)" }
-}
+Write-Host "`n=== 1. The synthesizer and score tests (release + debug) ==="
+& $cc test kit/strata.toml --profile studio --no-cache
+if ($LASTEXITCODE -ne 0) { throw "Failed: the studio tests" }
 
-Write-Host "`n=== 2. Existing baseline audio/random/physics suites (release + debug) ==="
-foreach ($suite in 'audio_dsp','audio_engine','audio_codecs','audio_alloc','random','physics_p3_box3d') {
-    Write-Host "Running tests/$suite.str..."
-    & $cc test (Join-Path $root "tests/$suite.str") --both --no-cache
-    if ($LASTEXITCODE -ne 0) { throw "Failed $suite" }
-}
+Write-Host "`n=== 2. The audio tests (release + debug) ==="
+& $cc test kit/strata.toml --profile audio --no-cache
+if ($LASTEXITCODE -ne 0) { throw "Failed: the audio tests" }
 
 Write-Host "`n=== 3. Offline CLI smoke ==="
 & $cc run examples/synth_cli.str -- list | Out-Host

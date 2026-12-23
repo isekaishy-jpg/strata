@@ -1,0 +1,70 @@
+//! OpenPBR Persistence (`.opbr`), MaterialX Subset, and glTF Loss-Report Tests (Section 07).
+
+use std.math as m
+use std.fmt
+use std.testing
+use kit.openpbr.color as col
+use kit.openpbr.surface as surf
+use kit.openpbr.io as opio
+
+test "OPBR document deterministic round-trip, standard extraction, and malformed rejection" {
+    var doc = opio.MaterialDoc { name: "RacingPanel", id: "mat_racing_01", unit_meters: 1.0 }
+    let _ = doc.surface.set_color(surf.P_BASE_COLOR, col.rgb(0.72, 0.09, 0.07))
+    let _ = doc.surface.set_float(surf.P_BASE_METALNESS, 0.25)
+    let _ = doc.surface.set_float(surf.P_COAT_WEIGHT, 1.0)
+    let _ = doc.surface.set_float(surf.P_COAT_ROUGHNESS, 0.035)
+    let _ = doc.surface.set_bool(surf.P_GEOMETRY_THIN_WALLED, false)
+
+    let txt = opio.save_opbr(&testing.alloc, &doc)
+    defer testing.alloc.free(txt.ptr, txt.len as u64, 8)
+    let loaded = try opio.load_opbr(txt)
+    assert(loaded.name == "RacingPanel" && loaded.id == "mat_racing_01")
+    let std_s = loaded.extract_standard()
+    assert(m.abs(std_s.base_color.r - 0.72) < 1.0e-6 && m.abs(std_s.coat_roughness - 0.035) < 1.0e-6)
+    assert(std_s.is_present(surf.P_COAT_WEIGHT) && !std_s.is_present(surf.P_FUZZ_WEIGHT))
+
+    // Truncated file (missing END_OPBR) must fail with Truncated!
+    var failed_trunc = false
+    let _ = opio.load_opbr("OPBR_DOC 1\nname Bad\np base_metalness 0.5\n") catch { failed_trunc = true; opio.MaterialDoc {} }
+    assert(failed_trunc)
+
+    // Unsupported version must fail!
+    var failed_ver = false
+    let _ = opio.load_opbr("OPBR_DOC 99\nEND_OPBR\n") catch { failed_ver = true; opio.MaterialDoc {} }
+    assert(failed_ver)
+}
+
+test "MaterialX open_pbr_surface round-trip and glTF loss reporting" {
+    var s = surf.Surface.default()
+    let _ = s.set_color(surf.P_BASE_COLOR, col.rgb(0.85, 0.48, 0.34))
+    let _ = s.set_float(surf.P_BASE_METALNESS, 0.9)
+    let _ = s.set_float(surf.P_COAT_WEIGHT, 0.8)
+    let _ = s.set_color(surf.P_COAT_COLOR, col.rgb(0.9, 0.7, 0.5))
+    let _ = s.set_float(surf.P_SUBSURFACE_WEIGHT, 0.4)
+    let _ = s.set_bool(surf.P_GEOMETRY_THIN_WALLED, true)
+
+    let _ = s.set_vec3(surf.P_GEOMETRY_COAT_NORMAL,[0.0,0.6,0.8])
+    let xml = opio.export_materialx(&testing.alloc, "TestMat", &s)
+    defer testing.alloc.free(xml.ptr, xml.len as u64, 8)
+    let imp = try opio.import_materialx(xml)
+    assert(imp.inputs_loaded == 7 && imp.unsupported_connections == 0)
+    assert(m.abs(imp.surface.base_metalness - 0.9) < 1.0e-6 && imp.surface.geometry_thin_walled)
+
+    // glTF conversion MUST report lost subsurface, lost thin_walled, and approximated coat tint/darkening!
+    let gm = opio.to_gltf(&s)
+    assert(imp.surface.has_geometry_coat_normal && m.abs(imp.surface.geometry_coat_normal.y-0.6)<1.0e-6)
+    assert(gm.loss.lost_frames)
+    assert(gm.loss.lost_subsurface && gm.loss.lost_thin_walled && gm.loss.approx_coat_tint && gm.loss.approx_coat_darkening)
+    assert(gm.loss.lost_count >= 2 && gm.loss.approx_count >= 2)
+}
+
+test "reject numeric suffixes, extra vector components, stale model versions and duplicate fields" {
+    let bad = ["p base_weight 0.2junk","p base_color 1,1,1,0","spec 9.0","p base_weight 1\np base_weight 0","p specular_weight 1e999999999999999999999"]
+    loop i in 0..bad.len {
+        let raw=fmt.format(&testing.alloc,"OPBR_DOC 1\n{}\nEND_OPBR\n",bad[i])
+        defer testing.alloc.free(raw.ptr,raw.len as u64,1)
+        var failed=false
+        let _=opio.load_opbr(raw) catch { failed=true; opio.MaterialDoc {} }
+        assert(failed)
+    }
+}

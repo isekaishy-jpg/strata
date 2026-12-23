@@ -1,0 +1,1827 @@
+// kit.audio resource manager: the job queue and slot allocator, notifications and fences,
+// the paged buffer, and the resource manager itself (decoded and encoded loads, shared
+// references, async loading on job threads and by manual pumping, streams, seeking,
+// looping, unregistering with jobs pending, errors and timeouts).
+//
+// The decoded, encoded, paged and streamed reads are compared with what the real miniaudio
+// 0.11.26 resource manager hands out for the same files (an MSVC build, see
+// kit/tests/fixtures/audio/gen_resource.py and refres.c), not with expectations typed in by hand.
+// Both use 100 ms pages, so the short fixtures cross several page boundaries.
+//
+// Nothing here needs audio hardware. Managers with no job threads are driven by `pump`,
+// which makes the schedule deterministic; others use real job threads and wait with
+// timeouts. Every wait has a limit.
+// Error cases live in helpers that return a bool.
+
+use kit.audio.core as core
+use kit.audio.source as source
+use kit.audio.job as job
+use kit.audio.paged_buffer as pb
+use kit.audio.resource as res
+use kit.audio.decoder as decoder
+use std.fs as fs
+use std.io as io
+use std.mem as mem
+use std.sync as sync
+use std.atomic
+use std.buf
+use std.testing
+
+// =================================================================================
+// Helpers
+// =================================================================================
+
+fn check(what: str, cond: bool) {
+    if !cond { io.eprintln(what) }
+    assert(cond)
+}
+
+/// A NUL-terminated copy of `a + b + c`.
+fn cat3(a: str, b: str, c: str) -> str {
+    // Leaked: a test reads its fixtures until it ends.
+    let p = mem.heap_alloc((a.len + b.len + c.len + 1) as u64)
+    var n: i64 = 0
+    loop i in 0..a.len {
+        p[n] = a[i]
+        n += 1
+    }
+    loop i in 0..b.len {
+        p[n] = b[i]
+        n += 1
+    }
+    loop i in 0..c.len {
+        p[n] = c[i]
+        n += 1
+    }
+    p[n] = 0
+    return p[0..n] as str
+}
+
+/// A fixture path.
+fn fx(name: str) -> str {
+    return cat3("tests/fixtures/audio/", name, "")
+}
+
+fn load(path: str) -> []u8 {
+    var arena = mem.Arena.pages(1048576)
+    let data = fs.read_file(path, &arena) catch { assert(false)
+        return "x".ptr[0..0] }
+    return data
+}
+
+fn bytes_equal(a: ?^u8, b: []u8, n: i64) -> bool {
+    if a == null { return n == 0 }
+    return a[0..n] as str == b as str
+}
+
+fn fmt_of(code: i64) -> core.Format {
+    if code == 1 { return core.Format.U8 }
+    if code == 2 { return core.Format.S16 }
+    if code == 3 { return core.Format.S24 }
+    if code == 4 { return core.Format.S32 }
+    return core.Format.F32
+}
+
+/// A manager with `threads` job threads and the 100 ms pages the reference was made with,
+/// decoding to the format `dfmt` (an `ma_format` number), channel count `dch` and sample
+/// rate `drate`; 0 keeps the file's own.
+fn new_mgr_conv(threads: i64, dfmt: i64, dch: i64, drate: i64) -> *res.Manager {
+    var cfg = res.Config.default()
+    if dfmt != 0 {
+        cfg.has_decoded_format = true
+        cfg.decoded_format = fmt_of(dfmt)
+    }
+    cfg.decoded_channels = dch
+    cfg.decoded_sample_rate = drate
+    cfg.job_thread_count = threads
+    cfg.page_size_ms = 100
+    cfg.wait_timeout_ms = 8000
+    return cfg.manager_init(&testing.alloc) catch |e| { unreachable() }
+}
+
+fn new_mgr_fmt(threads: i64, dfmt: i64) -> *res.Manager {
+    return new_mgr_conv(threads, dfmt, 0, 0)
+}
+
+fn new_mgr(threads: i64) -> *res.Manager {
+    return new_mgr_fmt(threads, 0)
+}
+
+fn mgr_done(m: *res.Manager) {
+    m.uninit() catch |e| { assert(false) }
+}
+
+/// Run queued jobs here, but only for a manager that has no job threads of its own.
+fn pump_if_manual(m: *res.Manager) -> i64 {
+    if m.nthreads == 0 { return m.pump() }
+    return 0
+}
+
+// The error `x` holds; stops the test when there is none, as when a call that should fail succeeds.
+fn failed(x: ?core.AudioErr) -> core.AudioErr {
+    if x == null { panic("it succeeded where an error was expected") }
+    return x
+}
+
+// A buffer's result: null when it is ready, `Busy` while it loads, or the error it failed with.
+fn buf_result(b: *res.Buffer) -> ?core.AudioErr {
+    b.result() catch |e| { return e }
+    return null
+}
+
+// A source's result, as `buf_result`.
+fn src_result(s: *res.Source) -> ?core.AudioErr {
+    s.result() catch |e| { return e }
+    return null
+}
+
+/// Wait (running jobs here if the manager has no threads) until the source is not loading.
+/// Gives its result, as `src_result`: `Busy` if it is still loading when the time is up.
+fn settle(m: *res.Manager, s: *res.Source, limit_ms: i64) -> ?core.AudioErr {
+    let start = job.now_ms()
+    loop {
+        let st = src_result(s)
+        if st == null { return null }
+        if st != core.AudioErr.Busy { return st }
+        if job.now_ms() - start > limit_ms { return core.AudioErr.Busy }
+        let ran = pump_if_manual(m)
+        if ran == 0 { job.sleep_ms(1) }
+    }
+    return core.AudioErr.Busy
+}
+
+type Drained = { ptr: ^u8, frames: i64 }
+
+/// Read `want` frames (or to the end) with the raw read, `chunk` at a time, pumping jobs
+/// whenever a page is not ready.
+fn drain(m: *res.Manager, s: *res.Source, bpf: i64, chunk: i64, want: i64) -> Drained {
+    let buf = mem.heap_alloc(4194304)
+    var total: i64 = 0
+    var stalls: i64 = 0
+    loop total < want {
+        var n = want - total
+        if n > chunk { n = chunk }
+        if (total + n) * bpf > 4194304 {
+            check("drain: buffer too small", false)
+        }
+        let r = s.read_frames(((buf as i64) + total * bpf) as ^u8, n) catch |e| {
+            check("drain: read failed", false)
+            return Drained { ptr: buf, frames: total }
+        }
+        total += r.frames
+        if r.status == res.ReadStatus.AtEnd { break }
+        if r.status == res.ReadStatus.Busy {
+            let ran = pump_if_manual(m)
+            if r.frames == 0 && ran == 0 {
+                stalls += 1
+                job.sleep_ms(1)
+                if stalls > 5000 {
+                    check("drain: stalled", false)
+                }
+            }
+        }
+    }
+    return Drained { ptr: buf, frames: total }
+}
+
+fn length_is_not_implemented(ds: source.DataSource) -> bool {
+    let _ = ds.length() catch |e| { return e == core.AudioErr.NotImplemented }
+    return false
+}
+
+// =================================================================================
+// Slot allocator
+// =================================================================================
+
+fn alloc_fails_with(a: *job.SlotAllocator, want: core.AudioErr) -> bool {
+    let _ = a.take() catch |e| { return e == want }
+    return false
+}
+
+fn release_fails_with(a: *job.SlotAllocator, slot: i64, want: core.AudioErr) -> bool {
+    a.release(slot) catch |e| { return e == want }
+    return false
+}
+
+test "slots: hand out every index once, then run out, then reuse with a new count" {
+    // 40 slots: two groups, the second only 8 wide.
+    var a = try job.SlotAllocator.new(&testing.alloc, 40)
+    defer a.free()
+    var seen: [40]i64 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    var slots: [40]i64 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    loop i in 0..40 {
+        let s = try a.take()
+        let idx = s & 0xFFFFFFFF
+        check("slots: index in range", idx >= 0 && idx < 40)
+        seen[idx] += 1
+        slots[i] = s
+        check("slots: first use has count 1", (s >> 32) == 1)
+    }
+    loop i in 0..40 { check("slots: every index once", seen[i] == 1) }
+    assert(a.in_use() == 40)
+    assert(alloc_fails_with(&a, core.AudioErr.OutOfMemory))
+    // Free one: the same index comes back with the count raised.
+    let victim = slots[17]
+    try a.release(victim)
+    assert(a.in_use() == 39)
+    let again = try a.take()
+    assert((again & 0xFFFFFFFF) == (victim & 0xFFFFFFFF))
+    assert((again >> 32) == 2)
+    // Release everything; releasing with nothing allocated is an error.
+    loop i in 0..40 {
+        var s = slots[i]
+        if i == 17 { s = again }
+        try a.release(s)
+    }
+    assert(a.in_use() == 0)
+    assert(release_fails_with(&a, victim, core.AudioErr.InvalidOperation))
+    assert(release_fails_with(&a, 100 * 32, core.AudioErr.InvalidArgs))
+}
+
+fn slot_new_fails(cap: i64) -> bool {
+    let _ = job.SlotAllocator.new(&testing.alloc, cap) catch |e| { return e == core.AudioErr.InvalidArgs }
+    return false
+}
+
+test "slots: zero capacity is rejected" {
+    assert(slot_new_fails(0))
+    assert(slot_new_fails(-5))
+}
+
+// =================================================================================
+// Job queue
+// =================================================================================
+
+var HITS: i64 = 0
+
+fn add_proc(j: *job.Job) -> void ! core.AudioErr {
+    let _ = atomic.fetch_add(&HITS, j.d[0], atomic.Order.SeqCst)
+    return ok()
+}
+
+fn fail_proc(j: *job.Job) -> void ! core.AudioErr {
+    return err(core.AudioErr.IoError)
+}
+
+fn post_ok(q: *job.Queue, j: *job.Job) -> bool {
+    q.post(j) catch |e| { return false }
+    return true
+}
+
+fn queue_new_fails(flags: job.QueueFlags, cap: i64) -> bool {
+    let _ = job.queue_new(&testing.alloc, flags, cap) catch |e| { return e == core.AudioErr.InvalidArgs }
+    return false
+}
+
+fn next_fails_with(q: *job.Queue, ms: i64, want: core.AudioErr) -> bool {
+    var out = job.Job.quit()
+    let _ = q.next(&out, ms) catch |e| { return e == want }
+    return false
+}
+
+fn process_fails_with(j: *job.Job, want: core.AudioErr) -> bool {
+    j.process() catch |e| { return e == want }
+    return false
+}
+
+test "queue: jobs come out in order with their payload, and run" {
+    let q = try job.queue_new(&testing.alloc, 0, 16)
+    loop i in 0..10 {
+        var j = job.Job.custom(add_proc, i + 1, 0)
+        j.order = i
+        assert(post_ok(q, &j))
+    }
+    assert(!q.is_empty())
+    var out = job.Job.quit()
+    HITS = 0
+    loop i in 0..10 {
+        let r = try q.next(&out, 100)
+        assert(r == job.Next.Got)
+        assert(out.code == job.JobType.Custom && out.order == i && out.d[0] == i + 1)
+        try out.process()
+    }
+    assert(HITS == 55)
+    assert(q.is_empty())
+    // Slots are back: only the dummy node is in use.
+    assert(q.slots_in_use() == 1)
+    q.free()
+}
+
+test "queue: a job that fails reports it" {
+    // A job's type is a `JobType`: a code outside the known ones cannot be made.
+    var j = job.Job.custom(fail_proc, 0, 0)
+    assert(process_fails_with(&j, core.AudioErr.IoError))
+    assert(job.JobType.count == 11 && job.JobType.RmSeekDataStream as u8 == 10)
+}
+
+test "queue: full queue refuses with OutOfMemory and recovers" {
+    // Capacity 4: one slot is the dummy node, so three jobs fit.
+    let q = try job.queue_new(&testing.alloc, 0, 4)
+    var j = job.Job.custom(add_proc, 1, 0)
+    assert(post_ok(q, &j))
+    assert(post_ok(q, &j))
+    assert(post_ok(q, &j))
+    assert(!post_ok(q, &j))
+    var out = job.Job.quit()
+    let r = try q.next(&out, 100)
+    assert(r == job.Next.Got)
+    assert(post_ok(q, &j))
+    q.free()
+}
+
+test "queue: non-blocking queue says so at once when empty" {
+    let q = try job.queue_new(&testing.alloc, job.QUEUE_NON_BLOCKING, 8)
+    assert(next_fails_with(q, -1, core.AudioErr.NoDataAvailable))
+    var j = job.Job.custom(add_proc, 1, 0)
+    assert(post_ok(q, &j))
+    var out = job.Job.quit()
+    let r = try q.next(&out, 0)
+    assert(r == job.Next.Got)
+    assert(next_fails_with(q, 0, core.AudioErr.NoDataAvailable))
+    q.free()
+}
+
+test "queue: a blocking wait times out instead of hanging" {
+    let q = try job.queue_new(&testing.alloc, 0, 8)
+    let t0 = job.now_ms()
+    assert(next_fails_with(q, 150, core.AudioErr.Timeout))
+    let dt = job.now_ms() - t0
+    check("queue: timeout not too early", dt >= 100)
+    check("queue: timeout not too late", dt < 2500)
+    // No wait at all.
+    let t1 = job.now_ms()
+    assert(next_fails_with(q, 0, core.AudioErr.Timeout))
+    check("queue: zero timeout is immediate", job.now_ms() - t1 < 500)
+    q.free()
+}
+
+test "queue: invalid sizes are refused" {
+    assert(queue_new_fails(0, 0))
+    assert(queue_new_fails(0, -1))
+    assert(queue_new_fails(0, 70000))
+}
+
+test "queue: a quit job is seen by every consumer, again and again" {
+    let q = try job.queue_new(&testing.alloc, 0, 8)
+    var j = job.Job.custom(add_proc, 1, 0)
+    assert(post_ok(q, &j))
+    var quit = job.Job.quit()
+    assert(post_ok(q, &quit))
+    var out = job.Job.quit()
+    let first = try q.next(&out, 100)
+    assert(first == job.Next.Got && out.code == job.JobType.Custom)
+    // The quit job is put back each time it is taken.
+    loop i in 0..5 {
+        let r = try q.next(&out, 100)
+        assert(r == job.Next.Quit && out.code == job.JobType.Quit)
+    }
+    q.free()
+}
+
+// --- several producers, one or more consumers ---------------------------------------
+
+type ProdArgs = { q: *job.Queue, id: i64, count: i64, retries: i64, stop: i64 }
+
+fn producer_main(a: *ProdArgs) -> u32 {
+    var seq: i64 = 0
+    loop seq < a.count && atomic.fetch_add(&a.stop, 0, atomic.Order.SeqCst) == 0 {
+        var j = job.Job.init(job.JobType.Custom, add_proc)
+        j.d[0] = a.id
+        j.d[1] = seq
+        if post_ok(a.q, &j) {
+            seq += 1
+        } else {
+            // Full: let the consumer catch up.
+            a.retries += 1
+            job.yield_now()
+            // A queue that never frees a slot must fail the test, not hang it.
+            if a.retries > 2000000 { return 1 }
+        }
+    }
+    return 0
+}
+
+test "queue stress: four producers, one consumer: nothing lost, nothing twice, per-producer order kept" {
+    let per: i64 = 25000
+    let q = try job.queue_new(&testing.alloc, 0, 64)
+    var args: [4]ProdArgs = [ProdArgs { q: q, id: 0, count: per, retries: 0, stop: 0 }, ProdArgs { q: q, id: 1, count: per, retries: 0, stop: 0 }, ProdArgs { q: q, id: 2, count: per, retries: 0, stop: 0 }, ProdArgs { q: q, id: 3, count: per, retries: 0, stop: 0 }]
+    var ts: [4]sync.Thread = [sync.spawn(producer_main, &args[0]), sync.spawn(producer_main, &args[1]), sync.spawn(producer_main, &args[2]), sync.spawn(producer_main, &args[3])]
+    var expect: [4]i64 = [0, 0, 0, 0]
+    var out = job.Job.quit()
+    var got: i64 = 0
+    var bad: i64 = 0
+    loop got < 4 * per {
+        let r = q.next(&out, 3000) catch |e| {
+            // A failure must not leave producers spinning: stop and join them first.
+            loop i in 0..4 { atomic.fetch_add(&args[i].stop, 1, atomic.Order.SeqCst) }
+            loop i in 0..4 { ts[i].join() }
+            check("stress: consumer timed out (a job was lost)", false)
+            return
+        }
+        if r != job.Next.Got { bad += 1 }
+        let id = out.d[0]
+        if id < 0 || id > 3 {
+            bad += 1
+        } else {
+            // Each producer's jobs must arrive in the order it posted them.
+            if out.d[1] != expect[id] { bad += 1 }
+            expect[id] = out.d[1] + 1
+        }
+        got += 1
+    }
+    loop i in 0..4 { ts[i].join() }
+    check("stress: no loss, duplicate or reorder", bad == 0)
+    check("stress: all counted", expect[0] == per && expect[1] == per && expect[2] == per && expect[3] == per)
+    assert(q.is_empty())
+    assert(q.slots_in_use() == 1)
+    // A fifth wait finds nothing: no job was duplicated.
+    assert(next_fails_with(q, 50, core.AudioErr.Timeout))
+    q.free()
+}
+
+type ConsArgs = { q: *job.Queue, seen: ^i64, per: i64, taken: i64 }
+
+fn consumer_main(c: *ConsArgs) -> u32 {
+    var out = job.Job.quit()
+    loop {
+        let r = c.q.next(&out, 10000) catch |e| { return 1 }
+        if r == job.Next.Quit { return 0 }
+        // Mark (producer, seq) as seen; a second mark means a duplicate.
+        let _ = atomic.fetch_add(&c.seen[out.d[0] * c.per + out.d[1]], 1, atomic.Order.SeqCst)
+        let _ = atomic.fetch_add(&c.taken, 1, atomic.Order.SeqCst)
+    }
+    return 0
+}
+
+test "queue stress: three producers, three consumers: each job taken exactly once" {
+    let per: i64 = 12000
+    let q = try job.queue_new(&testing.alloc, 0, 48)
+    let seen = mem.heap_alloc((3 * per * 8) as u64) as ^i64
+    var cargs: [3]ConsArgs = [ConsArgs { q: q, seen: seen, per: per, taken: 0 }, ConsArgs { q: q, seen: seen, per: per, taken: 0 }, ConsArgs { q: q, seen: seen, per: per, taken: 0 }]
+    var cts: [3]sync.Thread = [sync.spawn(consumer_main, &cargs[0]), sync.spawn(consumer_main, &cargs[1]), sync.spawn(consumer_main, &cargs[2])]
+    var pargs: [3]ProdArgs = [ProdArgs { q: q, id: 0, count: per, retries: 0, stop: 0 }, ProdArgs { q: q, id: 1, count: per, retries: 0, stop: 0 }, ProdArgs { q: q, id: 2, count: per, retries: 0, stop: 0 }]
+    var pts: [3]sync.Thread = [sync.spawn(producer_main, &pargs[0]), sync.spawn(producer_main, &pargs[1]), sync.spawn(producer_main, &pargs[2])]
+    // (If jobs were lost the producers still finish: they stop at their count.)
+    loop i in 0..3 { pts[i].join() }
+    // Let the consumers drain, then tell them to stop.
+    let t0 = job.now_ms()
+    loop {
+        let taken = cargs[0].taken + cargs[1].taken + cargs[2].taken
+        if taken >= 3 * per { break }
+        if job.now_ms() - t0 > 8000 { break }
+        job.sleep_ms(1)
+    }
+    var quit = job.Job.quit()
+    assert(post_ok(q, &quit))
+    loop i in 0..3 { cts[i].join() }
+    var wrong: i64 = 0
+    loop i in 0..3 * per {
+        if seen[i] != 1 { wrong += 1 }
+    }
+    check("stress: every job exactly once", wrong == 0)
+    check("stress: total", cargs[0].taken + cargs[1].taken + cargs[2].taken == 3 * per)
+    mem.heap_free(seen as ?^u8)
+    // The quit job stays in the queue, which is not an error; only the dummy and it remain.
+    q.free()
+}
+
+// =================================================================================
+// Notifications and fences
+// =================================================================================
+
+var NOTIFIED: i64 = 0
+
+fn on_notify(n: *job.Notification) {
+    let _ = atomic.fetch_add(&NOTIFIED, 1, atomic.Order.SeqCst)
+}
+
+fn signal_later(n: *job.Notification) -> u32 {
+    job.sleep_ms(80)
+    n.signal()
+    return 0
+}
+
+test "notification: poll, callback and event kinds" {
+    var p = job.Notification.poll()
+    assert(!p.is_signalled())
+    assert(!p.wait(30))
+    p.signal()
+    assert(p.is_signalled() && p.wait(0))
+
+    NOTIFIED = 0
+    var c = job.notification_callback(on_notify, null)
+    c.signal()
+    assert(NOTIFIED == 1 && c.is_signalled())
+
+    var e = try job.Notification.event()
+    assert(!e.wait(20))
+    let t = sync.spawn(signal_later, &e)
+    let t0 = job.now_ms()
+    assert(e.wait(5000))
+    check("notification: woken by the signal, not the timeout", job.now_ms() - t0 < 4000)
+    t.join()
+    e.free()
+}
+
+fn release_later(f: *job.Fence) -> u32 {
+    job.sleep_ms(80)
+    let _ = f.release() catch |e| { }
+    return 0
+}
+
+fn release_fails(f: *job.Fence) -> bool {
+    f.release() catch |e| { return e == core.AudioErr.InvalidOperation }
+    return false
+}
+
+test "fence: waits for every release, with a time limit" {
+    var f = try job.Fence.new()
+    // Nothing held: the wait returns at once.
+    assert(f.wait(0))
+    try f.acquire()
+    try f.acquire()
+    assert(f.count() == 2)
+    assert(!f.wait(40))
+    try f.release()
+    assert(!f.wait(40))
+    let t = sync.spawn(release_later, &f)
+    assert(f.wait(5000))
+    t.join()
+    assert(f.count() == 0)
+    // Releasing more than was acquired is a mismatch.
+    assert(release_fails(&f))
+    f.free()
+}
+
+// =================================================================================
+// Paged buffer
+// =================================================================================
+
+fn read_fails_with(ds: source.DataSource, out: ^u8, frames: i64, want: core.AudioErr) -> bool {
+    let _ = ds.read(out as ?^u8, frames) catch |e| { return e == want }
+    return false
+}
+
+fn seek_fails_with(ds: source.DataSource, frame: i64, want: core.AudioErr) -> bool {
+    ds.seek(frame) catch |e| { return e == want }
+    return false
+}
+
+test "paged buffer: read across pages, seek both ways, grow while reading" {
+    let d = try pb.paged_data_new(&testing.alloc, core.Format.S16, 2)
+    var src: [24]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    loop i in 0..24 { src[i] = (i + 1) as u8 }
+    try d.allocate_and_append_page(2, ^src[0])
+    try d.allocate_and_append_page(3, ^src[8])
+    assert(d.length() == 5)
+    var r = try pb.PagedBuffer.init(d)
+    let ds: source.DataSource = &r
+    var out: [32]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert(ds.format() == core.Format.S16 && ds.channels() == 2 && ds.sample_rate() == 0)
+    let n = try ds.read(^out[0], 3)
+    assert(n == 3 && out[0] == 1 && out[11] == 12)
+    let c3 = try ds.cursor()
+    assert(c3 == 3)
+    // Asking for more than is left returns what there is.
+    let n2 = try ds.read(^out[0], 9)
+    assert(n2 == 2 && out[0] == 13 && out[7] == 20)
+    let c5 = try ds.cursor()
+    assert(c5 == 5)
+    // Now at the end: nothing more to read until a page is added.
+    assert(read_fails_with(ds, ^out[0], 1, core.AudioErr.AtEnd))
+    try d.allocate_and_append_page(1, ^src[20])
+    let n3 = try ds.read(^out[0], 4)
+    assert(n3 == 1 && out[0] == 21 && out[3] == 24)
+    assert(d.length() == 6)
+    // Back to the start, into the middle of a page, and to the very end.
+    try ds.seek(0)
+    try ds.seek(3)
+    let n4 = try ds.read(^out[0], 1)
+    assert(n4 == 1 && out[0] == 13)
+    try ds.seek(6)
+    assert(read_fails_with(ds, ^out[0], 1, core.AudioErr.AtEnd))
+    assert(seek_fails_with(ds, 7, core.AudioErr.BadSeek))
+    // A failed seek moved nothing.
+    let c = try ds.cursor()
+    assert(c == 6)
+    let len = try ds.length()
+    assert(len == 6)
+    pb.paged_data_free(d)
+}
+
+// =================================================================================
+// Resource manager: the real miniaudio's output
+// =================================================================================
+
+fn r_check(name: str, what: str, cond: bool) {
+    if !cond {
+        io.eprintln(name)
+        io.eprintln(what)
+    }
+    assert(cond)
+}
+
+/// One case: load `file` as `mode` says, and compare format, rate, length and every frame
+/// with what the real miniaudio resource manager read (`res_<name>.raw`).
+fn r_case(name: str, file: str, mode: str, arg: i64, dfmt: i64, dch: i64, drate: i64, fcode: i64, ch: i64, rate: i64, length: i64, frames: i64) {
+    let m = new_mgr_conv(0, dfmt, dch, drate)
+    var flags: res.SourceFlags = 0
+    var looping = false
+    var seek_to: i64 = -1
+    var want: i64 = 1000000
+    if mode == "decp" { flags = res.FLAG_DECODE | res.FLAG_UNKNOWN_LENGTH }
+    if mode == "dec" { flags = res.FLAG_DECODE }
+    if mode == "str" { flags = res.FLAG_STREAM }
+    if mode == "decloop" {
+        flags = res.FLAG_DECODE
+        looping = true
+        want = arg
+    }
+    if mode == "strloop" {
+        flags = res.FLAG_STREAM
+        looping = true
+        want = arg
+    }
+    if mode == "strseek" {
+        flags = res.FLAG_STREAM
+        seek_to = arg
+    }
+    var cfg = res.SourceConfig.config(fx(file), flags)
+    cfg.looping = looping
+    let s = m.source_init(cfg) catch |e| {
+        r_check(name, "init", false)
+        return
+    }
+    r_check(name, "ready", settle(m, s, 5000) == null)
+    let ds: source.DataSource = s
+    let f = fmt_of(fcode)
+    r_check(name, "format", ds.format() == f)
+    r_check(name, "channels", ds.channels() == ch)
+    r_check(name, "rate", ds.sample_rate() == rate)
+    if length < 0 {
+        r_check(name, "length unknown", length_is_not_implemented(ds))
+    } else {
+        let l = ds.length() catch |e| {
+            r_check(name, "length", false)
+            return
+        }
+        r_check(name, "length", l == length)
+    }
+    if seek_to >= 0 {
+        ds.seek(seek_to) catch |e| {
+            r_check(name, "seek", false)
+            return
+        }
+    }
+    let bpf = core.bytes_per_frame(f, ch)
+    let want_raw = load(cat3("tests/fixtures/audio/res_", name, ".raw"))
+    r_check(name, "raw size", want_raw.len == frames * bpf)
+    let got = drain(m, s, bpf, 997, want)
+    r_check(name, "frame count", got.frames == frames)
+    r_check(name, "frames equal real miniaudio", bytes_equal(got.ptr, want_raw, frames * bpf))
+    mem.heap_free(got.ptr)
+    s.uninit() catch |e| { r_check(name, "uninit", false) }
+    r_check(name, "no nodes left", m.node_count() == 0)
+    mgr_done(m)
+}
+
+// BEGIN RES CASES (generated by gen_resource.py)
+test "resource: decoded, encoded, paged and streamed reads match real miniaudio" {
+    r_case("a_dec", "res_a.wav", "dec", 0, 0, 0, 0, 2, 2, 8000, 9000, 9000)
+    r_case("a_decp", "res_a.wav", "decp", 0, 0, 0, 0, 2, 2, 8000, 9000, 9000)
+    r_case("a_enc", "res_a.wav", "enc", 0, 0, 0, 0, 2, 2, 8000, 9000, 9000)
+    r_case("a_str", "res_a.wav", "str", 0, 0, 0, 0, 2, 2, 8000, 9000, 9000)
+    r_case("a_loop", "res_a.wav", "strloop", 25000, 0, 0, 0, 2, 2, 8000, 9000, 25000)
+    r_case("a_decloop", "res_a.wav", "decloop", 20000, 0, 0, 0, 2, 2, 8000, 9000, 20000)
+    r_case("a_seek", "res_a.wav", "strseek", 4321, 0, 0, 0, 2, 2, 8000, 9000, 4679)
+    r_case("b_dec", "res_b.wav", "dec", 0, 0, 0, 0, 5, 1, 11025, 6000, 6000)
+    r_case("b_str", "res_b.wav", "str", 0, 0, 0, 0, 5, 1, 11025, 6000, 6000)
+    r_case("b_loop", "res_b.wav", "strloop", 17000, 0, 0, 0, 5, 1, 11025, 6000, 17000)
+    r_case("f_dec", "res_f.flac", "dec", 0, 0, 0, 0, 5, 1, 8000, 7000, 7000)
+    r_case("f_decp", "res_f.flac", "decp", 0, 0, 0, 0, 5, 1, 8000, 7000, 7000)
+    r_case("f_str", "res_f.flac", "str", 0, 0, 0, 0, 5, 1, 8000, 7000, 7000)
+    r_case("f_loop", "res_f.flac", "strloop", 15000, 0, 0, 0, 5, 1, 8000, 7000, 15000)
+    r_case("flacu_dec", "flac_my_unknown_length.flac", "dec", 0, 0, 0, 0, 5, 2, 22050, 1168, 1168)
+    r_case("flacu_str", "flac_my_unknown_length.flac", "str", 0, 0, 0, 0, 5, 2, 22050, -1, 1168)
+    r_case("mp3_dec", "mp3_m8.mp3", "dec", 0, 2, 0, 0, 2, 1, 8000, 4800, 4800)
+    r_case("mp3_str", "mp3_m8.mp3", "str", 0, 2, 0, 0, 2, 1, 8000, 4800, 4800)
+    r_case("mp3_seek", "mp3_m8.mp3", "strseek", 1234, 2, 0, 0, 2, 1, 8000, 4800, 3566)
+    r_case("a_conv_dec", "res_a.wav", "dec", 0, 5, 1, 12000, 5, 1, 12000, 13500, 13500)
+    r_case("a_conv_str", "res_a.wav", "str", 0, 5, 1, 12000, 5, 1, 12000, 13500, 13500)
+    r_case("b_conv_loop", "res_b.wav", "strloop", 20000, 2, 2, 8000, 2, 2, 8000, 4353, 20000)
+}
+// END RES CASES
+
+// =================================================================================
+// Resource manager: behaviour
+// =================================================================================
+
+fn path_a() -> str { return fx("res_a.wav") }
+
+/// The decoded reference for res_a.wav, and its frame size (16-bit stereo).
+fn ref_a() -> []u8 { return load(fx("res_a_dec.raw")) }
+
+let A_BPF: i64 = 4
+let A_FRAMES: i64 = 9000
+
+fn source_init_fails_with(m: *res.Manager, cfg: res.SourceConfig, want: core.AudioErr) -> bool {
+    let _ = m.source_init(cfg) catch |e| { return e == want }
+    return false
+}
+
+fn buffer_init_fails_with(m: *res.Manager, cfg: res.SourceConfig, want: core.AudioErr) -> bool {
+    let _ = m.buffer_init(cfg) catch |e| { return e == want }
+    return false
+}
+
+fn stream_init_fails_with(m: *res.Manager, cfg: res.SourceConfig, want: core.AudioErr) -> bool {
+    let _ = m.stream_init(cfg) catch |e| { return e == want }
+    return false
+}
+
+fn manager_init_fails_with(cfg: res.Config, want: core.AudioErr) -> bool {
+    let _ = cfg.manager_init(&testing.alloc) catch |e| { return e == want }
+    return false
+}
+
+fn unregister_fails_with(m: *res.Manager, name: str, want: core.AudioErr) -> bool {
+    m.unregister(name) catch |e| { return e == want }
+    return false
+}
+
+fn register_fails_with(m: *res.Manager, name: str, flags: res.SourceFlags, want: core.AudioErr) -> bool {
+    m.register_file(name, flags) catch |e| { return e == want }
+    return false
+}
+
+fn register_decoded_fails_with(m: *res.Manager, name: str, data: ^u8, frames: i64, want: core.AudioErr) -> bool {
+    m.register_decoded_data(name, data, frames, core.Format.S16, 2, 8000) catch |e| { return e == want }
+    return false
+}
+
+fn register_encoded_fails_with(m: *res.Manager, name: str, data: ^u8, size: i64, want: core.AudioErr) -> bool {
+    m.register_encoded_data(name, data, size) catch |e| { return e == want }
+    return false
+}
+
+fn copy_fails_with(m: *res.Manager, s: *res.Source, want: core.AudioErr) -> bool {
+    let _ = m.source_init_copy(s) catch |e| { return e == want }
+    return false
+}
+
+fn seek_src_fails(s: *res.Source, frame: i64, want: core.AudioErr) -> bool {
+    s.seek(frame) catch |e| { return e == want }
+    return false
+}
+
+fn src_read_fails_with(s: *res.Source, out: ^u8, frames: i64, want: core.AudioErr) -> bool {
+    let ds: source.DataSource = s
+    return read_fails_with(ds, out, frames, want)
+}
+
+fn source_init_fails(m: *res.Manager, cfg: res.SourceConfig) -> bool {
+    let _ = m.source_init(cfg) catch |e| { return true }
+    return false
+}
+
+fn src_result_is(s: *res.Source, want: core.AudioErr) -> bool {
+    s.result() catch |e| { return e == want }
+    return false
+}
+
+// A node's result, as `buf_result`; `DoesNotExist` when there is no node of that name.
+fn node_error(m: *res.Manager, name: str) -> ?core.AudioErr {
+    m.node_result(name) catch |e| { return e }
+    return null
+}
+
+test "resource: one file loaded twice is one node, freed when the last user lets go" {
+    let m = new_mgr(0)
+    let cfg = res.SourceConfig.config(path_a(), res.FLAG_DECODE)
+    let a = try m.buffer_init(cfg)
+    let b = try m.buffer_init(cfg)
+    assert(a.node_id() == b.node_id())
+    assert(m.node_count() == 1)
+    assert(m.node_ref_count(path_a()) == 2)
+    // Another buffer made from the first one shares it too.
+    let c = try m.buffer_init_copy(a)
+    assert(c.node_id() == a.node_id() && m.node_ref_count(path_a()) == 3)
+    // A buffer with other flags for the same name still gets the first load's data.
+    let e2 = try m.buffer_init(res.SourceConfig.config(path_a(), 0))
+    assert(e2.node_id() == a.node_id() && m.node_ref_count(path_a()) == 4)
+    try e2.uninit()
+    try c.uninit()
+    try a.uninit()
+    assert(m.node_ref_count(path_a()) == 1 && m.node_count() == 1)
+    // The last one still reads everything, and is bit-identical to the decode.
+    let want = ref_a()
+    var out: [64]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let r = try b.read_frames(^out[0], 16)
+    assert(r.frames == 16 && r.status == res.ReadStatus.Ok)
+    assert(bytes_equal(^out[0], want[0..64], 64))
+    try b.uninit()
+    assert(m.node_count() == 0 && m.node_ref_count(path_a()) == -1)
+    mgr_done(m)
+}
+
+test "resource: sources share nodes, a stream is not shared and cannot be copied" {
+    let m = new_mgr(0)
+    let s1 = try m.source_open(path_a(), res.FLAG_DECODE)
+    let s2 = try m.source_init_copy(s1)
+    assert(s1.buf.node_id() == s2.buf.node_id() && m.node_ref_count(path_a()) == 2)
+    let st = try m.source_open(path_a(), res.FLAG_STREAM)
+    // The stream opened its own decoder: the node count and references did not move.
+    assert(m.node_count() == 1 && m.node_ref_count(path_a()) == 2)
+    assert(copy_fails_with(m, st, core.AudioErr.InvalidOperation))
+    try st.uninit()
+    try s2.uninit()
+    try s1.uninit()
+    assert(m.node_count() == 0)
+    mgr_done(m)
+}
+
+test "resource: register a file, share it, unregister it" {
+    let m = new_mgr(0)
+    try m.register_file(path_a(), res.FLAG_DECODE)
+    assert(m.node_ref_count(path_a()) == 1 && node_error(m, path_a()) == null)
+    let s = try m.source_open(path_a(), res.FLAG_DECODE)
+    assert(m.node_ref_count(path_a()) == 2)
+    // Unregistering gives back the registration's reference; the source keeps the node.
+    try m.unregister(path_a())
+    assert(m.node_ref_count(path_a()) == 1)
+    let got = drain(m, s, A_BPF, 500, A_FRAMES)
+    assert(got.frames == A_FRAMES && bytes_equal(got.ptr, ref_a(), A_FRAMES * A_BPF))
+    mem.heap_free(got.ptr)
+    try s.uninit()
+    assert(m.node_count() == 0)
+    assert(unregister_fails_with(m, path_a(), core.AudioErr.DoesNotExist))
+    mgr_done(m)
+}
+
+test "resource: data the application owns: registered decoded and encoded data" {
+    let m = new_mgr(0)
+    let pcm = ref_a()
+    // Decoded: 16-bit stereo frames, read back through a buffer.
+    let copy = mem.heap_alloc(pcm.len as u64)
+    loop i in 0..pcm.len { copy[i] = pcm[i] }
+    try m.register_decoded_data("pcm:a", copy, A_FRAMES, core.Format.S16, 2, 8000)
+    assert(m.node_ref_count("pcm:a") == 1)
+    let sd = try m.source_open("pcm:a", 0)
+    let ds: source.DataSource = sd
+    assert(ds.format() == core.Format.S16 && ds.channels() == 2 && ds.sample_rate() == 8000)
+    let got = drain(m, sd, A_BPF, 1000, A_FRAMES)
+    assert(got.frames == A_FRAMES && bytes_equal(got.ptr, pcm, A_FRAMES * A_BPF))
+    mem.heap_free(got.ptr)
+    // Registering a name that exists takes another reference instead.
+    try m.register_decoded_data("pcm:a", copy, A_FRAMES, core.Format.S16, 2, 8000)
+    assert(m.node_ref_count("pcm:a") == 3)
+    try sd.uninit()
+    try m.unregister("pcm:a")
+    try m.unregister("pcm:a")
+    assert(m.node_count() == 0)
+    // The data was the application's: still intact after the node is gone.
+    assert(copy[0] == pcm[0] && copy[pcm.len - 1] == pcm[pcm.len - 1])
+    mem.heap_free(copy)
+
+    // Encoded: the WAV file's bytes, decoded as they are read.
+    let wavbytes = load(path_a())
+    try m.register_encoded_data("wav:a", wavbytes.ptr, wavbytes.len)
+    let se = try m.source_open("wav:a", 0)
+    let got2 = drain(m, se, A_BPF, 777, A_FRAMES)
+    assert(got2.frames == A_FRAMES && bytes_equal(got2.ptr, pcm, A_FRAMES * A_BPF))
+    mem.heap_free(got2.ptr)
+    try se.uninit()
+    try m.unregister("wav:a")
+    assert(m.node_count() == 0)
+    mgr_done(m)
+}
+
+test "resource: registering rejects bad arguments" {
+    let m = new_mgr(0)
+    var tiny: [4]u8 = [1, 2, 3, 4]
+    assert(register_decoded_fails_with(m, "x", ^tiny[0], 0, core.AudioErr.InvalidArgs))
+    assert(register_decoded_fails_with(m, "", ^tiny[0], 1, core.AudioErr.InvalidArgs))
+    assert(register_encoded_fails_with(m, "x", ^tiny[0], 0, core.AudioErr.InvalidArgs))
+    assert(m.node_count() == 0)
+    assert(register_fails_with(m, path_a(), res.FLAG_STREAM, core.AudioErr.InvalidArgs))
+    assert(register_fails_with(m, fx("nothing.wav"), 0, core.AudioErr.DoesNotExist))
+    assert(m.node_count() == 0)
+    mgr_done(m)
+}
+
+test "resource: async decode on a job thread finishes and matches" {
+    let m = new_mgr(1)
+    let s = try m.source_open(path_a(), res.FLAG_DECODE | res.FLAG_ASYNC)
+    assert(settle(m, s, 8000) == null)
+    let got = drain(m, s, A_BPF, 1234, A_FRAMES)
+    assert(got.frames == A_FRAMES && bytes_equal(got.ptr, ref_a(), A_FRAMES * A_BPF))
+    mem.heap_free(got.ptr)
+    try s.uninit()
+    assert(m.node_count() == 0)
+    mgr_done(m)
+}
+
+test "resource: several async loads on two job threads, sharing one file" {
+    let m = new_mgr(2)
+    var srcs: [6]?*res.Source = [null, null, null, null, null, null]
+    loop i in 0..6 {
+        var name = path_a()
+        if i == 4 { name = fx("res_b.wav") }
+        if i == 5 { name = fx("mp3_m8.mp3") }
+        srcs[i] = try m.source_open(name, res.FLAG_DECODE | res.FLAG_ASYNC)
+    }
+    loop i in 0..6 {
+        let s = srcs[i]
+        assert(s != null && settle(m, s, 10000) == null)
+    }
+    // Four of them are the same file: one node.
+    assert(m.node_count() == 3)
+    assert(m.node_ref_count(path_a()) == 4)
+    let want = ref_a()
+    loop i in 0..4 {
+        let s = srcs[i]
+        assert(s != null)
+        let got = drain(m, s, A_BPF, 900, A_FRAMES)
+        assert(got.frames == A_FRAMES && bytes_equal(got.ptr, want, A_FRAMES * A_BPF))
+        mem.heap_free(got.ptr)
+    }
+    let s4 = srcs[4]
+    assert(s4 != null)
+    let gb = drain(m, s4, 4, 900, 6000)
+    assert(gb.frames == 6000 && bytes_equal(gb.ptr, load(fx("res_b_dec.raw")), 6000 * 4))
+    mem.heap_free(gb.ptr)
+    loop i in 0..6 {
+        let s = srcs[i]
+        assert(s != null)
+        try s.uninit()
+    }
+    assert(m.node_count() == 0)
+    mgr_done(m)
+}
+
+test "resource: with no job threads the caller pumps jobs; reads see decoded pages as they land" {
+    let m = new_mgr(0)
+    let s = try m.source_open(path_a(), res.FLAG_DECODE | res.FLAG_ASYNC)
+    // Nothing has run: still loading, nothing to read, no format yet.
+    assert(failed(src_result(s)) == core.AudioErr.Busy)
+    assert(s.channels() == 0)
+    let out = mem.heap_alloc((A_FRAMES * A_BPF + 64) as u64)
+    let first = try s.read_frames(out, 100)
+    assert(first.frames == 0 && first.status == res.ReadStatus.Busy)
+    let want = ref_a()
+    // Run five jobs: the node is opened, the buffer is connected, and two pages decode.
+    loop i in 0..5 {
+        let ran = try m.process_next_job(0)
+        assert(ran)
+    }
+    assert(failed(src_result(s)) == core.AudioErr.Busy)
+    assert(s.channels() == 2 && s.sample_rate() == 8000)
+    let part = try s.read_frames(out, 9000)
+    // Only what is decoded: whole pages of 800 frames, busy not at-end, and the right bytes.
+    assert(part.status == res.ReadStatus.Busy)
+    assert(part.frames >= 800 && part.frames < A_FRAMES && part.frames % 800 == 0)
+    assert(bytes_equal(out, want[0..(part.frames * A_BPF)], part.frames * A_BPF))
+    // Finish the rest and read on from where the cursor is.
+    assert(m.pump() > 0)
+    assert(src_result(s) == null)
+    let rest = try s.read_frames(out, 9000)
+    assert(rest.frames == A_FRAMES - part.frames)
+    assert(bytes_equal(out, want[(part.frames * A_BPF)..(A_FRAMES * A_BPF)], rest.frames * A_BPF))
+    let end = try s.read_frames(out, 10)
+    assert(end.frames == 0 && end.status == res.ReadStatus.AtEnd)
+    assert(m.pump() == 0)
+    mem.heap_free(out)
+    try s.uninit()
+    assert(m.node_count() == 0)
+    mgr_done(m)
+}
+
+test "resource: WAIT_INIT returns once the format is known, with or without job threads" {
+    var t: i64 = 0
+    loop t < 2 {
+        let m = new_mgr(t)
+        let s = try m.source_open(path_a(), res.FLAG_DECODE | res.FLAG_ASYNC | res.FLAG_WAIT_INIT)
+        let ds: source.DataSource = s
+        // The format is available at once; the decode may still be going.
+        assert(ds.format() == core.Format.S16 && ds.channels() == 2 && ds.sample_rate() == 8000)
+        assert(settle(m, s, 8000) == null)
+        try s.uninit()
+        mgr_done(m)
+        t += 1
+    }
+}
+
+test "resource: stream init waits for the first pages, ASYNC does not, WAIT_INIT does" {
+    // Plain: blocks until the job has decoded the pages (a manager with no threads runs the job itself).
+    let m = new_mgr(0)
+    let s = try m.source_open(path_a(), res.FLAG_STREAM)
+    assert(src_result(s) == null && s.channels() == 2 && s.stream.available_frames() == 1600)
+    try s.uninit()
+    // Asynchronous: returns at once, still loading.
+    let a = try m.source_open(path_a(), res.FLAG_STREAM | res.FLAG_ASYNC)
+    assert(failed(src_result(a)) == core.AudioErr.Busy && a.channels() == 0)
+    assert(m.pump() > 0)
+    assert(src_result(a) == null && a.channels() == 2)
+    try a.uninit()
+    // Asynchronous, but waiting for the init.
+    let w = try m.source_open(path_a(), res.FLAG_STREAM | res.FLAG_ASYNC | res.FLAG_WAIT_INIT)
+    assert(src_result(w) == null)
+    try w.uninit()
+    mgr_done(m)
+}
+
+test "resource: init and done notifications and fences fire when the load does" {
+    let m = new_mgr(1)
+    var init_note = job.Notification.poll()
+    var done_note = job.Notification.poll()
+    var init_fence = try job.Fence.new()
+    var done_fence = try job.Fence.new()
+    var cfg = res.SourceConfig.config(path_a(), res.FLAG_DECODE | res.FLAG_ASYNC)
+    cfg.notifications = res.Notifications { init: &init_note, init_fence: &init_fence, done: &done_note, done_fence: &done_fence }
+    let s = try m.source_init(cfg)
+    assert(init_fence.wait(8000))
+    assert(done_fence.wait(8000))
+    assert(init_note.is_signalled() && done_note.is_signalled())
+    assert(init_fence.count() == 0 && done_fence.count() == 0)
+    assert(settle(m, s, 8000) == null)
+    try s.uninit()
+    // A stream signals its init notification when the pages are in.
+    var snote = job.Notification.poll()
+    var sfence = try job.Fence.new()
+    var scfg = res.SourceConfig.config(path_a(), res.FLAG_STREAM | res.FLAG_ASYNC)
+    scfg.notifications = res.Notifications { init: &snote, init_fence: &sfence }
+    let st = try m.source_init(scfg)
+    assert(sfence.wait(8000))
+    assert(snote.is_signalled())
+    assert(src_result(st) == null)
+    try st.uninit()
+    mgr_done(m)
+    init_fence.free()
+    done_fence.free()
+    sfence.free()
+}
+
+test "resource: a failed load still signals its notifications and releases its fences" {
+    let m = new_mgr(0)
+    var note = job.Notification.poll()
+    var fence = try job.Fence.new()
+    var cfg = res.SourceConfig.config(fx("nothing.wav"), res.FLAG_DECODE)
+    cfg.notifications = res.Notifications { init: &note, init_fence: &fence, done: &note, done_fence: &fence }
+    assert(source_init_fails_with(m, cfg, core.AudioErr.DoesNotExist))
+    assert(note.is_signalled())
+    assert(fence.count() == 0)
+    // Asynchronously the failure arrives later, through the job.
+    var note2 = job.Notification.poll()
+    var fence2 = try job.Fence.new()
+    var cfg2 = res.SourceConfig.config(fx("nothing.wav"), res.FLAG_DECODE | res.FLAG_ASYNC)
+    cfg2.notifications = res.Notifications { init: &note2, init_fence: &fence2 }
+    let s = try m.source_init(cfg2)
+    assert(failed(src_result(s)) == core.AudioErr.Busy)
+    assert(m.pump() > 0)
+    assert(failed(src_result(s)) != core.AudioErr.Busy)
+    assert(note2.is_signalled() && fence2.count() == 0)
+    try s.uninit()
+    assert(m.node_count() == 0)
+    mgr_done(m)
+    fence.free()
+    fence2.free()
+}
+
+test "resource: stream reads are the same whatever the read size, across page boundaries" {
+    let m = new_mgr(0)
+    let want = ref_a()
+    var sizes: [8]i64 = [1, 7, 799, 800, 801, 1600, 1601, 3000]
+    loop k in 0..8 {
+        let s = try m.source_open(path_a(), res.FLAG_STREAM)
+        let got = drain(m, s, A_BPF, sizes[k], A_FRAMES)
+        check("stream chunk size", got.frames == A_FRAMES && bytes_equal(got.ptr, want, A_FRAMES * A_BPF))
+        mem.heap_free(got.ptr)
+        try s.uninit()
+    }
+    mgr_done(m)
+}
+
+test "resource: a stream that is read faster than it is decoded reports busy, not the end" {
+    let m = new_mgr(0)
+    let want = ref_a()
+    let s = try m.source_open(path_a(), res.FLAG_STREAM)
+    let out = mem.heap_alloc((3000 * A_BPF) as u64)
+    // Two pages are ready: 1600 frames. Asking for more runs into a page that is not.
+    let r = try s.read_frames(out, 3000)
+    assert(r.frames == 1600 && r.status == res.ReadStatus.Busy)
+    assert(bytes_equal(out, want[0..(1600 * A_BPF)], 1600 * A_BPF))
+    // And again: nothing yet.
+    let r2 = try s.read_frames(out, 100)
+    assert(r2.frames == 0 && r2.status == res.ReadStatus.Busy)
+    // Through the DataSource it is an error when nothing was read.
+    assert(src_read_fails_with(s, out, 100, core.AudioErr.Busy))
+    // The job thread's turn: two pages refill.
+    assert(m.pump() == 2)
+    assert(s.stream.available_frames() == 1600)
+    // A partly ready read comes back full, the rest silence, and the cursor only counts real frames.
+    let c0 = try s.cursor()
+    assert(c0 == 1600)
+    let ds: source.DataSource = s
+    // Fill the buffer with something that is not silence, so padding is seen to happen.
+    loop i in 0..(3000 * A_BPF) { out[i] = 0x55 }
+    let n = try ds.read(out as ?^u8, 2000)
+    assert(n == 2000)
+    assert(bytes_equal(out, want[(1600 * A_BPF)..(3200 * A_BPF)], 1600 * A_BPF))
+    loop i in (1600 * A_BPF)..(2000 * A_BPF) { assert(out[i] == 0) }
+    let c1 = try s.cursor()
+    assert(c1 == 3200)
+    mem.heap_free(out)
+    try s.uninit()
+    mgr_done(m)
+}
+
+test "resource: seeking a stream, forwards, backwards, to the same place and to the end" {
+    let m = new_mgr(0)
+    let want = ref_a()
+    let s = try m.source_open(path_a(), res.FLAG_STREAM)
+    let out = mem.heap_alloc((1000 * A_BPF) as u64)
+    // The cursor moves at once; reads are busy until the seek job has run.
+    try s.seek(5000)
+    let c = try s.cursor()
+    assert(c == 5000)
+    let busy = try s.read_frames(out, 10)
+    assert(busy.frames == 0 && busy.status == res.ReadStatus.Busy)
+    assert(m.pump() == 1)
+    let r = try s.read_frames(out, 1000)
+    assert(r.frames == 1000 && r.status == res.ReadStatus.Ok)
+    assert(bytes_equal(out, want[(5000 * A_BPF)..(6000 * A_BPF)], 1000 * A_BPF))
+    // Back to near the start, into the middle of a page.
+    try s.seek(123)
+    assert(m.pump() >= 1)
+    let r2 = try s.read_frames(out, 1000)
+    assert(r2.frames == 1000)
+    assert(bytes_equal(out, want[(123 * A_BPF)..(1123 * A_BPF)], 1000 * A_BPF))
+    // Seeking to where it already is does nothing, not even a job.
+    let pos = try s.cursor()
+    m.pump()
+    try s.seek(pos)
+    assert(m.pump() == 0)
+    // To the end: nothing to read, and at-end rather than busy.
+    try s.seek(A_FRAMES)
+    assert(m.pump() >= 1)
+    let e1 = try s.read_frames(out, 10)
+    assert(e1.frames == 0 && e1.status == res.ReadStatus.AtEnd)
+    // And a seek out of the end must be able to read again.
+    try s.seek(8990)
+    assert(m.pump() >= 1)
+    let e2 = try s.read_frames(out, 100)
+    assert(e2.frames == 10 && e2.status == res.ReadStatus.AtEnd)
+    assert(bytes_equal(out, want[(8990 * A_BPF)..(9000 * A_BPF)], 10 * A_BPF))
+    mem.heap_free(out)
+    try s.uninit()
+    mgr_done(m)
+}
+
+test "resource: an initial seek point starts a stream and a buffer part way in" {
+    let m = new_mgr(0)
+    let want = ref_a()
+    var cfg = res.SourceConfig.config(path_a(), res.FLAG_STREAM)
+    cfg.initial_seek = 3333
+    let s = try m.source_init(cfg)
+    let c = try s.cursor()
+    assert(c == 3333)
+    let got = drain(m, s, A_BPF, 600, A_FRAMES)
+    assert(got.frames == A_FRAMES - 3333)
+    assert(bytes_equal(got.ptr, want[(3333 * A_BPF)..(A_FRAMES * A_BPF)], got.frames * A_BPF))
+    mem.heap_free(got.ptr)
+    try s.uninit()
+    var cfg2 = res.SourceConfig.config(path_a(), res.FLAG_DECODE)
+    cfg2.initial_seek = 4000
+    let b = try m.source_init(cfg2)
+    let got2 = drain(m, b, A_BPF, 600, A_FRAMES)
+    assert(got2.frames == A_FRAMES - 4000)
+    assert(bytes_equal(got2.ptr, want[(4000 * A_BPF)..(A_FRAMES * A_BPF)], got2.frames * A_BPF))
+    mem.heap_free(got2.ptr)
+    try b.uninit()
+    mgr_done(m)
+}
+
+/// Read all frames through the `DataSource` interface (the base layer: ranges, loop points),
+/// `chunk` at a time, pumping on busy. `want` caps the frames.
+fn drain_ds(m: *res.Manager, s: *res.Source, chunk: i64, want: i64) -> Drained {
+    let ds: source.DataSource = s
+    let bpf = core.bytes_per_frame(ds.format(), ds.channels())
+    let buf = mem.heap_alloc(4194304)
+    var total: i64 = 0
+    var stalls: i64 = 0
+    var done = false
+    loop !done && total < want {
+        var n = want - total
+        if n > chunk { n = chunk }
+        let got = ds.read(((buf as i64) + total * bpf) as ^u8, n) catch |e| {
+            if e == core.AudioErr.AtEnd {
+                done = true
+            } else if e == core.AudioErr.Busy {
+                let ran = pump_if_manual(m)
+                if ran == 0 { job.sleep_ms(1) }
+                stalls += 1
+                if stalls > 5000 {
+                    check("drain_ds: stalled", false)
+                    done = true
+                }
+            } else {
+                check("drain_ds: read failed", false)
+                done = true
+            }
+            0
+        }
+        total += got
+        // Keep a stream's pages coming.
+        if !done { let _ = pump_if_manual(m) }
+    }
+    return Drained { ptr: buf, frames: total }
+}
+
+test "resource: range and loop points on decoded buffers and on streams" {
+    let m = new_mgr(0)
+    let want = ref_a()
+    // A range: frames 1000 to 3000 only, for a decoded buffer and a stream.
+    var k: i64 = 0
+    loop k < 2 {
+        var flags = res.FLAG_DECODE
+        if k == 1 { flags = res.FLAG_STREAM }
+        var cfg = res.SourceConfig.config(path_a(), flags)
+        cfg.range_beg = 1000
+        cfg.range_end = 3000
+        let s = try m.source_init(cfg)
+        assert(settle(m, s, 5000) == null)
+        let got = drain_ds(m, s, 640, 100000)
+        check("range length", got.frames == 2000)
+        check("range data", bytes_equal(got.ptr, want[(1000 * A_BPF)..(3000 * A_BPF)], 2000 * A_BPF))
+        mem.heap_free(got.ptr)
+        try s.uninit()
+        k += 1
+    }
+    // The same range, looping: three laps of the 2000 frames.
+    k = 0
+    loop k < 2 {
+        var flags = res.FLAG_DECODE
+        if k == 1 { flags = res.FLAG_STREAM }
+        var cfg = res.SourceConfig.config(path_a(), flags)
+        cfg.range_beg = 1000
+        cfg.range_end = 3000
+        cfg.looping = true
+        let s = try m.source_init(cfg)
+        assert(settle(m, s, 5000) == null)
+        let got = drain_ds(m, s, 640, 6000)
+        check("looped range length", got.frames == 6000)
+        var good_laps = true
+        loop lap in 0..3 {
+            loop i in 0..(2000 * A_BPF) {
+                if got.ptr[lap * 2000 * A_BPF + i] != want[1000 * A_BPF + i] { good_laps = false }
+            }
+        }
+        check("looped range data", good_laps)
+        mem.heap_free(got.ptr)
+        try s.uninit()
+        k += 1
+    }
+    // Loop points on a decoded buffer: play 0..400 once, then loop 100..300.
+    var cfg3 = res.SourceConfig.config(path_a(), res.FLAG_DECODE)
+    cfg3.range_beg = 0
+    cfg3.range_end = 400
+    cfg3.loop_beg = 100
+    cfg3.loop_end = 300
+    cfg3.looping = true
+    let s3 = try m.source_init(cfg3)
+    let got3 = drain_ds(m, s3, 256, 900)
+    check("loop point length", got3.frames == 900)
+    // 0..300, then 100..300 again, again, ...
+    var good = true
+    loop i in 0..900 {
+        var src_frame = i
+        if i >= 300 { src_frame = 100 + (i - 300) % 200 }
+        loop b in 0..A_BPF {
+            if got3.ptr[i * A_BPF + b] != want[src_frame * A_BPF + b] { good = false }
+        }
+    }
+    check("loop point data", good)
+    mem.heap_free(got3.ptr)
+    try s3.uninit()
+    mgr_done(m)
+}
+
+test "resource: looping can be switched on and off while playing" {
+    let m = new_mgr(0)
+    let want = ref_a()
+    let s = try m.source_open(path_a(), res.FLAG_DECODE)
+    assert(!s.is_looping())
+    let ds: source.DataSource = s
+    try ds.set_looping(true)
+    assert(s.is_looping())
+    let got = drain_ds(m, s, 1000, 20000)
+    assert(got.frames == 20000)
+    assert(bytes_equal(((got.ptr as i64) + 9000 * A_BPF) as ^u8, want[0..(1000 * A_BPF)], 1000 * A_BPF))
+    mem.heap_free(got.ptr)
+    // Off again and rewound: the next lap is the last.
+    try ds.set_looping(false)
+    try ds.seek(8500)
+    let got2 = drain_ds(m, s, 1000, 20000)
+    assert(got2.frames == 500)
+    mem.heap_free(got2.ptr)
+    try s.uninit()
+    mgr_done(m)
+}
+
+test "resource: a looping stream read from one thread while a job thread refills it" {
+    // The test thread plays the audio thread: it only reads (never pumps, never blocks
+    // for long), the job thread decodes, and the pages travel through the lock-free queue.
+    let m = new_mgr(1)
+    let want = ref_a()
+    var cfg = res.SourceConfig.config(path_a(), res.FLAG_STREAM)
+    cfg.looping = true
+    let s = try m.source_init(cfg)
+    let total: i64 = 40000
+    let buf = mem.heap_alloc((total * A_BPF + 4096) as u64)
+    var got: i64 = 0
+    var underruns: i64 = 0
+    let t0 = job.now_ms()
+    loop got < total {
+        var n = total - got
+        if n > 333 { n = 333 }
+        let r = s.read_frames(((buf as i64) + got * A_BPF) as ^u8, n) catch |e| {
+            check("audio thread: read failed", false)
+            return
+        }
+        got += r.frames
+        if r.status == res.ReadStatus.Busy {
+            underruns += 1
+            job.yield_now()
+        }
+        if r.status == res.ReadStatus.AtEnd {
+            check("looping stream ended", false)
+            break
+        }
+        if job.now_ms() - t0 > 20000 {
+            check("audio thread: too slow", false)
+            break
+        }
+    }
+    check("audio thread got everything", got == total)
+    var wrong: i64 = 0
+    loop i in 0..total {
+        let f = i % A_FRAMES
+        loop b in 0..A_BPF {
+            if buf[i * A_BPF + b] != want[f * A_BPF + b] { wrong += 1 }
+        }
+    }
+    check("audio thread data is the looped file", wrong == 0)
+    mem.heap_free(buf)
+    try s.uninit()
+    mgr_done(m)
+}
+
+test "resource: unregistering a file that is still loading, with no job threads" {
+    let m = new_mgr(0)
+    try m.register_file(path_a(), res.FLAG_DECODE | res.FLAG_ASYNC)
+    assert(failed(node_error(m, path_a())) == core.AudioErr.Busy)
+    // Let go before the first job has run.
+    try m.unregister(path_a())
+    // Gone from the tree at once; the memory goes when the free job runs.
+    assert(m.node_count() == 0 && m.node_ref_count(path_a()) == -1)
+    assert(m.pump() >= 2)
+    assert(m.pump() == 0)
+    // The name can be used again, and loads normally.
+    try m.register_file(path_a(), res.FLAG_DECODE | res.FLAG_ASYNC)
+    assert(m.pump() > 0)
+    assert(node_error(m, path_a()) == null)
+    // Part way through the decode: let go again.
+    try m.unregister(path_a())
+    try m.register_file(path_a(), res.FLAG_DECODE | res.FLAG_ASYNC)
+    loop i in 0..4 {
+        let ran = try m.process_next_job(0)
+        assert(ran)
+    }
+    assert(failed(node_error(m, path_a())) == core.AudioErr.Busy)
+    try m.unregister(path_a())
+    assert(m.node_count() == 0)
+    assert(m.pump() > 0)
+    assert(m.pump() == 0)
+    mgr_done(m)
+}
+
+test "resource: unregistering while a job thread loads, again and again" {
+    let m = new_mgr(1)
+    loop i in 0..40 {
+        m.register_file(path_a(), res.FLAG_DECODE | res.FLAG_ASYNC) catch |e| {
+            check("register", false)
+            return
+        }
+        // Sometimes straight away, sometimes after the thread has started on it.
+        if i % 3 == 1 { job.sleep_ms(1) }
+        if i % 5 == 2 { job.sleep_ms(4) }
+        m.unregister(path_a()) catch |e| {
+            check("unregister", false)
+            return
+        }
+    }
+    // After all that the manager still loads and plays a file correctly.
+    let s = try m.source_open(path_a(), res.FLAG_DECODE | res.FLAG_ASYNC)
+    assert(settle(m, s, 8000) == null)
+    let got = drain(m, s, A_BPF, 1000, A_FRAMES)
+    assert(got.frames == A_FRAMES && bytes_equal(got.ptr, ref_a(), A_FRAMES * A_BPF))
+    mem.heap_free(got.ptr)
+    try s.uninit()
+    assert(m.node_count() == 0)
+    mgr_done(m)
+}
+
+test "resource: uninitialising buffers and streams that are still loading" {
+    let m = new_mgr(0)
+    // A decoded buffer with nothing run yet.
+    let b = try m.buffer_init(res.SourceConfig.config(path_a(), res.FLAG_DECODE | res.FLAG_ASYNC))
+    assert(failed(buf_result(b)) == core.AudioErr.Busy)
+    try b.uninit()
+    m.pump()
+    assert(m.node_count() == 0)
+    // The same part way through.
+    let b2 = try m.buffer_init(res.SourceConfig.config(path_a(), res.FLAG_DECODE | res.FLAG_ASYNC))
+    loop i in 0..4 {
+        let ran = try m.process_next_job(0)
+        assert(ran)
+    }
+    try b2.uninit()
+    m.pump()
+    assert(m.node_count() == 0)
+    // A stream whose load job has not run.
+    let st = try m.stream_init(res.SourceConfig.config(path_a(), res.FLAG_STREAM | res.FLAG_ASYNC))
+    try st.uninit()
+    assert(m.pump() == 0)
+    mgr_done(m)
+}
+
+test "resource: failures: missing files, bad flags, bad files" {
+    let m = new_mgr(0)
+    let missing = fx("nothing.wav")
+    assert(source_init_fails_with(m, res.SourceConfig.config(missing, 0), core.AudioErr.DoesNotExist))
+    assert(source_init_fails_with(m, res.SourceConfig.config(missing, res.FLAG_DECODE), core.AudioErr.DoesNotExist))
+    assert(source_init_fails_with(m, res.SourceConfig.config(missing, res.FLAG_STREAM), core.AudioErr.DoesNotExist))
+    assert(m.node_count() == 0)
+    // Flags that mean nothing.
+    assert(source_init_fails_with(m, res.SourceConfig.config(path_a(), 0x100), core.AudioErr.InvalidArgs))
+    assert(buffer_init_fails_with(m, res.SourceConfig.config(path_a(), 0x40), core.AudioErr.InvalidArgs))
+    assert(stream_init_fails_with(m, res.SourceConfig.config(path_a(), res.FLAG_STREAM | 0x8000), core.AudioErr.InvalidArgs))
+    // No name at all.
+    assert(source_init_fails_with(m, res.SourceConfig.config("", res.FLAG_DECODE), core.AudioErr.InvalidArgs))
+    assert(source_init_fails_with(m, res.SourceConfig.config("", res.FLAG_STREAM), core.AudioErr.InvalidArgs))
+    // A file that is not audio: decoded, encoded and streamed.
+    let junk = fx("wav_garbage.bin")
+    assert(source_init_fails(m, res.SourceConfig.config(junk, res.FLAG_DECODE)))
+    assert(source_init_fails(m, res.SourceConfig.config(junk, 0)))
+    assert(source_init_fails(m, res.SourceConfig.config(junk, res.FLAG_STREAM)))
+    assert(m.node_count() == 0)
+    // An asynchronous load of a missing file fails later, through the result.
+    let a = try m.source_init(res.SourceConfig.config(missing, res.FLAG_DECODE | res.FLAG_ASYNC))
+    assert(failed(src_result(a)) == core.AudioErr.Busy)
+    assert(m.pump() > 0)
+    assert(failed(src_result(a)) != core.AudioErr.Busy)
+    assert(src_result_is(a, core.AudioErr.DoesNotExist))
+    let out = mem.heap_alloc(64)
+    assert(src_read_fails_with(a, out, 1, core.AudioErr.Busy) || src_read_fails_with(a, out, 1, core.AudioErr.Unavailable) || src_read_fails_with(a, out, 1, core.AudioErr.AtEnd))
+    try a.uninit()
+    assert(m.node_count() == 0)
+    // An empty read is not valid.
+    let s = try m.source_open(path_a(), res.FLAG_DECODE)
+    assert(src_read_fails_with(s, out, 0, core.AudioErr.InvalidArgs))
+    assert(seek_src_fails(s, -1, core.AudioErr.BadSeek) || seek_src_fails(s, -1, core.AudioErr.InvalidArgs))
+    try s.uninit()
+    mem.heap_free(out)
+    assert(unregister_fails_with(m, "never registered", core.AudioErr.DoesNotExist))
+    assert(unregister_fails_with(m, "", core.AudioErr.InvalidArgs))
+    mgr_done(m)
+}
+
+test "resource: a manager refuses settings that make no sense" {
+    var c1 = res.Config.default()
+    c1.job_thread_count = 65
+    assert(manager_init_fails_with(c1, core.AudioErr.InvalidArgs))
+    var c2 = res.Config.default()
+    c2.job_thread_count = -1
+    assert(manager_init_fails_with(c2, core.AudioErr.InvalidArgs))
+    var c3 = res.Config.default()
+    c3.flags = res.MANAGER_NO_THREADING
+    c3.job_thread_count = 1
+    assert(manager_init_fails_with(c3, core.AudioErr.InvalidArgs))
+    var c4 = res.Config.default()
+    c4.flags = res.MANAGER_NON_BLOCKING
+    c4.job_thread_count = 2
+    assert(manager_init_fails_with(c4, core.AudioErr.InvalidArgs))
+    var c5 = res.Config.default()
+    c5.job_queue_capacity = 0
+    assert(manager_init_fails_with(c5, core.AudioErr.InvalidArgs))
+    var c6 = res.Config.default()
+    c6.page_size_ms = 0
+    assert(manager_init_fails_with(c6, core.AudioErr.InvalidArgs))
+}
+
+fn next_job_fails_with(m: *res.Manager, ms: i64, want: core.AudioErr) -> bool {
+    let _ = m.process_next_job(ms) catch |e| { return e == want }
+    return false
+}
+
+test "resource: pumping an empty queue times out, or says no data when non-blocking" {
+    let m = new_mgr(0)
+    let t0 = job.now_ms()
+    assert(next_job_fails_with(m, 100, core.AudioErr.Timeout))
+    check("pump timeout bounded", job.now_ms() - t0 < 2500)
+    assert(m.pump() == 0)
+    mgr_done(m)
+    var cfg = res.Config.default()
+    cfg.job_thread_count = 0
+    cfg.flags = res.MANAGER_NON_BLOCKING
+    let n = try cfg.manager_init(&testing.alloc)
+    assert(next_job_fails_with(n, 1000, core.AudioErr.NoDataAvailable))
+    mgr_done(n)
+}
+
+test "resource: with NO_THREADING loads are synchronous and waits run the jobs" {
+    var cfg = res.Config.default()
+    cfg.job_thread_count = 0
+    cfg.flags = res.MANAGER_NO_THREADING
+    cfg.page_size_ms = 100
+    let m = try cfg.manager_init(&testing.alloc)
+    // ASYNC is dropped: the buffer is loaded when init returns.
+    let s = try m.source_open(path_a(), res.FLAG_DECODE | res.FLAG_ASYNC)
+    assert(src_result(s) == null)
+    let got = drain(m, s, A_BPF, 800, A_FRAMES)
+    assert(got.frames == A_FRAMES && bytes_equal(got.ptr, ref_a(), A_FRAMES * A_BPF))
+    mem.heap_free(got.ptr)
+    try s.uninit()
+    // A stream needs a job for its pages: the wait runs it.
+    let st = try m.source_open(path_a(), res.FLAG_STREAM)
+    assert(src_result(st) == null)
+    try st.uninit()
+    mgr_done(m)
+}
+
+var SLOW_STARTED: i64 = 0
+
+fn slow_proc(j: *job.Job) -> void ! core.AudioErr {
+    let _ = atomic.fetch_add(&SLOW_STARTED, 1, atomic.Order.SeqCst)
+    job.sleep_ms(j.d[0])
+    return ok()
+}
+
+/// Wait until the slow job has started on the manager's only thread.
+fn wait_slow_started() {
+    let t0 = job.now_ms()
+    loop atomic.fetch_add(&SLOW_STARTED, 0, atomic.Order.SeqCst) == 0 {
+        if job.now_ms() - t0 > 3000 { break }
+        job.sleep_ms(1)
+    }
+}
+
+test "resource: a stuck job thread makes waits time out instead of hanging" {
+    var cfg = res.Config.default()
+    cfg.job_thread_count = 1
+    cfg.page_size_ms = 100
+    cfg.wait_timeout_ms = 250
+    // From the heap, not `testing.alloc`: the stream whose init times out is left to the job
+    // that still holds it, as `Stream.uninit` says, so not every block comes back.
+    let m = try cfg.manager_init(&mem.heap)
+    SLOW_STARTED = 0
+    // Keep the only job thread busy for a while.
+    var slow = job.Job.custom(slow_proc, 900, 0)
+    try m.post_job(&slow)
+    wait_slow_started()
+    assert(SLOW_STARTED == 1)
+    // A blocking stream init cannot get its pages decoded: it gives up.
+    let t1 = job.now_ms()
+    assert(stream_init_fails_with(m, res.SourceConfig.config(path_a(), res.FLAG_STREAM), core.AudioErr.Timeout))
+    let dt = job.now_ms() - t1
+    check("stream wait timed out, not early", dt >= 200)
+    check("stream wait timed out, not hung", dt < 2500)
+    // Once the thread is free again the manager works.
+    job.sleep_ms(1000)
+    let s = try m.source_open(path_a(), res.FLAG_DECODE)
+    let got = drain(m, s, A_BPF, 900, A_FRAMES)
+    assert(got.frames == A_FRAMES)
+    mem.heap_free(got.ptr)
+    try s.uninit()
+    mgr_done(m)
+}
+
+fn uninit_times_out(m: *res.Manager) -> bool {
+    m.uninit() catch |e| { return e == core.AudioErr.Timeout }
+    return false
+}
+
+test "resource: uninitialising the manager does not hang on a thread that will not stop" {
+    var cfg = res.Config.default()
+    cfg.job_thread_count = 1
+    cfg.wait_timeout_ms = 200
+    // From the heap, not `testing.alloc`: the manager is left to the thread that will not stop.
+    let m = try cfg.manager_init(&mem.heap)
+    SLOW_STARTED = 0
+    var slow = job.Job.custom(slow_proc, 800, 0)
+    try m.post_job(&slow)
+    wait_slow_started()
+    let t1 = job.now_ms()
+    assert(uninit_times_out(m))
+    check("uninit bounded", job.now_ms() - t1 < 2500)
+    // (The manager is left allocated so the thread can finish safely; it stops when it
+    // gets to the quit job.)
+    job.sleep_ms(1000)
+}
+
+test "resource: uninitialising a manager with jobs still queued" {
+    let m = new_mgr(0)
+    try m.register_file(path_a(), res.FLAG_DECODE | res.FLAG_ASYNC)
+    try m.register_file(fx("res_b.wav"), res.FLAG_DECODE | res.FLAG_ASYNC)
+    let st = try m.stream_init(res.SourceConfig.config(path_a(), res.FLAG_STREAM | res.FLAG_ASYNC))
+    // Nothing ran. The stream is the caller's to end; the registered files the manager lets go of.
+    try st.uninit()
+    mgr_done(m)
+}
+
+test "resource: decoding to another format, as the manager is configured" {
+    // 16-bit from a float WAV file: the same frames the decoder gives when asked for 16-bit.
+    let m = new_mgr_fmt(0, 2)
+    let s = try m.source_open(fx("res_b.wav"), res.FLAG_DECODE)
+    let ds: source.DataSource = s
+    assert(ds.format() == core.Format.S16 && ds.channels() == 1 && ds.sample_rate() == 11025)
+    let got = drain(m, s, 2, 700, 6000)
+    assert(got.frames == 6000)
+    let data = load(fx("res_b.wav"))
+    var d = try decoder.open_memory(&testing.alloc, data, decoder.Config.init(core.Format.S16, 0, 0))
+    let direct = mem.heap_alloc(6000 * 2)
+    let n = try d.read(direct, 6000)
+    assert(n == 6000)
+    var same = true
+    loop i in 0..12000 {
+        if got.ptr[i] != direct[i] { same = false }
+    }
+    assert(same)
+    mem.heap_free(got.ptr)
+    mem.heap_free(direct)
+    d.free()
+    try s.uninit()
+    mgr_done(m)
+}
+
+test "resource: a stream of unknown length reports it, and still plays to the end" {
+    let m = new_mgr(0)
+    let s = try m.source_open(fx("flac_my_unknown_length.flac"), res.FLAG_STREAM)
+    let ds: source.DataSource = s
+    assert(length_is_not_implemented(ds))
+    let got = drain(m, s, 8, 300, 100000)
+    assert(got.frames == 1168)
+    mem.heap_free(got.ptr)
+    try s.uninit()
+    // The flag says the same for a file whose length is known.
+    let s2 = try m.source_open(path_a(), res.FLAG_STREAM | res.FLAG_UNKNOWN_LENGTH)
+    let ds2: source.DataSource = s2
+    assert(length_is_not_implemented(ds2))
+    try s2.uninit()
+    mgr_done(m)
+}
+
+fn map_fails_with(s: *res.Source, want: core.AudioErr) -> bool {
+    let _ = s.map(10) catch |e| { return e == want }
+    return false
+}
+
+test "resource: mapping a stream's current page without copying" {
+    let m = new_mgr(0)
+    let want = ref_a()
+    let s = try m.source_open(path_a(), res.FLAG_STREAM)
+    // A window never crosses a page: asking for 1000 frames gets the 800 of the first page.
+    let w = try s.map(1000)
+    assert(w.frames == 800 && w.status == res.ReadStatus.Ok)
+    assert(bytes_equal(w.ptr, want[0..(800 * A_BPF)], 800 * A_BPF))
+    try s.unmap(800)
+    // The next window is the start of the second page; a smaller request is honoured.
+    let w2 = try s.map(300)
+    assert(w2.frames == 300 && w2.status == res.ReadStatus.Ok)
+    assert(bytes_equal(w2.ptr, want[(800 * A_BPF)..(1100 * A_BPF)], 300 * A_BPF))
+    try s.unmap(300)
+    let c = try s.cursor()
+    assert(c == 1100)
+    // Giving back the first page queued a refill; after it the first page's next lap is ready.
+    assert(m.pump() == 1)
+    assert(s.stream.available_frames() == 1300)
+    try s.uninit()
+    // Buffers have no pages to map.
+    let b = try m.source_open(path_a(), res.FLAG_DECODE)
+    assert(map_fails_with(b, core.AudioErr.NotImplemented))
+    try b.uninit()
+    mgr_done(m)
+}
+
+test "bug135 audio opens a file with a non ascii name" {
+    // A file named outside ASCII, in a folder named outside ASCII, opens.
+    var arena = mem.Arena.pages(1 << 16)
+    defer arena.destroy()
+    var b = buf.ByteBuf.new(&testing.alloc, 256)
+    defer b.free()
+    let _ = b.write_str(testing.temp_dir())
+    let _ = b.write_str("\\dé")
+    let folder_len = b.len()
+    try fs.mkdir_all(b.peek_str()[0..folder_len])
+    let _ = b.write_str("\\café.wav")
+    let path = b.peek_str()
+    try fs.copy_file("tests/fixtures/audio/conv_src_6ch.wav", path)
+    var cfg = res.Config.default()
+    let m = try cfg.manager_init(&testing.alloc)
+    let opened = try m.source_open(path, res.FLAG_DECODE)
+    try opened.uninit()
+    try m.uninit()
+}
+
+test "bug443 a stream sought away from its end plays on" {
+    let m = new_mgr(0)
+    let s = try m.source_open(path_a(), res.FLAG_STREAM)
+    let out = mem.alloc_array[u8](&testing.alloc, 3000 * A_BPF)
+    defer mem.free_array[u8](&testing.alloc, out, 3000 * A_BPF)
+    // The page behind is asked for and runs into the end; before it is made, the stream is sought.
+    try s.seek(A_FRAMES - 1700)
+    assert(m.pump() == 1)
+    let r = try s.read_frames(out, 900)
+    assert(r.frames == 900)
+    try s.seek(0)
+    assert(m.pump() == 2)
+    // Two pages are ready, and what comes after them is late, not at an end.
+    let r2 = try s.read_frames(out, 3000)
+    assert(r2.frames == 1600 && r2.status == res.ReadStatus.Busy)
+    assert(bytes_equal(out, ref_a()[0..(1600 * A_BPF)], 1600 * A_BPF))
+    try s.uninit()
+    mgr_done(m)
+}
+
+test "bug444 a file still loading, asked for at once" {
+    let m = new_mgr(0)
+    let a = try m.source_open(path_a(), res.FLAG_DECODE | res.FLAG_ASYNC)
+    let b = try m.source_open(path_a(), res.FLAG_DECODE)
+    assert(m.node_count() == 1 && src_result(b) == null)
+    let got = drain(m, b, A_BPF, 1000, A_FRAMES)
+    assert(got.frames == A_FRAMES && bytes_equal(got.ptr, ref_a(), A_FRAMES * A_BPF))
+    mem.heap_free(got.ptr)
+    try b.uninit()
+    try a.uninit()
+    mgr_done(m)
+}
+
+test type Opens = { m: *res.Manager, path: str, good: i64 = 0, missing: i64 = 0 }
+
+test fn open_many(a: *Opens) -> u32 {
+    loop i in 0..200 {
+        let s: ?*res.Source = a.m.source_open(a.path, res.FLAG_DECODE) catch |e| {
+            if e == core.AudioErr.DoesNotExist { a.missing += 1 }
+            null
+        }
+        if s != null {
+            a.good += 1
+            s.uninit() catch |e| { a.good = -1000 }
+        }
+    }
+    return 0
+}
+
+test "bug444 bug446 two threads open one file, and one that is not there" {
+    let m = new_mgr(0)
+    var a = Opens { m: m, path: path_a() }
+    var b = a
+    var c = Opens { m: m, path: fx("nothing.wav") }
+    var d = c
+    var one = sync.spawn(open_many, &a)
+    var two = sync.spawn(open_many, &b)
+    one.join()
+    two.join()
+    assert(a.good == 200 && b.good == 200)
+    var three = sync.spawn(open_many, &c)
+    var four = sync.spawn(open_many, &d)
+    three.join()
+    four.join()
+    assert(c.missing == 200 && d.missing == 200)
+    assert(m.node_count() == 0)
+    mgr_done(m)
+}
+
+test "bug445 a path with a zero byte is refused" {
+    let m = new_mgr(0)
+    assert(source_init_fails_with(m, res.SourceConfig.config("no\0such.wav", res.FLAG_DECODE), core.AudioErr.InvalidArgs))
+    assert(source_init_fails_with(m, res.SourceConfig.config("no\0such.wav", res.FLAG_STREAM), core.AudioErr.InvalidArgs))
+    mgr_done(m)
+}
+
+test "bug450 a manager whose thread was late is let go the second time" {
+    loop _ in 0..3 {
+        var cfg = res.Config.default()
+        cfg.job_thread_count = 4
+        cfg.wait_timeout_ms = 60
+        let m = try cfg.manager_init(&testing.alloc)
+        SLOW_STARTED = 0
+        var slow = job.Job.custom(slow_proc, 250, 0)
+        try m.post_job(&slow)
+        wait_slow_started()
+        // Three threads go at once, and the fourth is not back yet.
+        assert(uninit_times_out(m))
+        job.sleep_ms(300)
+        try m.uninit()
+    }
+}

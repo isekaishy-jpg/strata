@@ -1,23 +1,22 @@
 # `kit.physics`: kinematic bodies, meshes and pogo movement
 
-Reference for Strata `v1.9.7`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/physics/broadphase.str`).
+Reference for Strata `v1.10.0`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/physics/broadphase.str`).
 
 Pure Strata, Y up, meters and seconds. The caller owns a slice of bodies. Every module runs without a window or GPU, and without heap allocations while ticking.
 
 ```strata
-use kit.math.linalg as v
 use kit.physics.world
 use kit.physics.pogo
 
 up fn main() -> i64 {
     var bodies: [2]world.Body = [
-        world.plane(v.Vec3 {},v.vec3(0.0,1.0,0.0)),
-        world.box(v.vec3(-2.0,0.0,2.0),v.vec3(2.0,0.22,4.0)),
+        world.plane([0.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+        world.box([-2.0, 0.0, 2.0], [2.0, 0.22, 4.0]),
     ]
-    var player = pogo.spawn(v.Vec3 {},pogo.Tuning {})
+    var player = pogo.spawn([0.0, 0.0, 0.0], pogo.Tuning {})
     let dt = 1.0/120.0
     loop frame in 0..120 {
-        let input = pogo.Input { wish:v.vec3(0.0,0.0,1.0), jump: frame == 80 }
+        let input = pogo.Input { wish: [0.0, 0.0, 1.0], jump: frame == 80 }
         assert(player.tick(bodies[0..2],input,dt))
         world.advance(bodies[0..2],dt)
     }
@@ -60,10 +59,10 @@ up fn main() -> i64 {
 
 Run from the Strata root (`STRATA_HOME` set to repo root):
 ```powershell
-.\target\release\strata.exe test tests\physics_pogo.str --both --no-cache
-.\target\release\strata.exe test tests\physics_kit_ext.str --both --no-cache
-.\target\release\strata.exe test tests\physics_p2_regressions.str --both --no-cache
-.\target\release\strata.exe test tests\physics_p2_grounded.str --both --no-cache
-.\target\release\strata.exe test tests\physics_p3_box3d.str --both --no-cache
+.\target\release\strata.exe test kit\tests\physics_pogo.str --both --no-cache
+.\target\release\strata.exe test kit\tests\physics_kit_ext.str --both --no-cache
+.\target\release\strata.exe test kit\tests\physics_p2_regressions.str --both --no-cache
+.\target\release\strata.exe test kit\tests\physics_p2_grounded.str --both --no-cache
+.\target\release\strata.exe test kit\tests\physics_p3_box3d.str --both --no-cache
 .\target\release\strata.exe run examples\physics_bench.str
 ```

@@ -5,23 +5,51 @@
 //! Pure Strata, zero Win32/GPU/filesystem dependencies.
 use kit.anim.math as am
 use kit.anim.rig as ar
-use kit.math.linalg as la
 use std.math
 use std.mem
 use std.vec
 
-fn mat4_pos(m: la.Mat4) -> la.Vec3 {
-    return la.vec3(m[3][0], m[3][1], m[3][2])
+fn mat4_pos(m: [4][4]f64) -> [3]f64 {
+    return [m[3][0], m[3][1], m[3][2]]
+}
+
+// How the axes a joint turns its children by stand in the model: as `turn` has them, and pointing the
+// other way for each odd mirroring above.
+type Axes = {
+    turn: am.Quat = am.Quat {},
+    side: f64 = 1.0,
+}
+
+// `below`, which is under a joint placed by `x`, in the axes that joint stands in. A mirroring is
+// a half turn about the axis left as it was, and all three axes pointing the other way.
+fn Axes.under(below: Axes, x: am.Trs) -> Axes {
+    let odd = (x.s.x < 0.0) != ((x.s.y < 0.0) != (x.s.z < 0.0))
+    let side = if odd { -1.0 } else { 1.0 }
+    let kx = x.s.x * side < 0.0; let ky = x.s.y * side < 0.0; let kz = x.s.z * side < 0.0
+    var turn = x.r
+    if ky && kz { turn = turn.mul(am.quat(1.0, 0.0, 0.0, 0.0)) }
+    if kx && kz { turn = turn.mul(am.quat(0.0, 1.0, 0.0, 0.0)) }
+    if kx && ky { turn = turn.mul(am.quat(0.0, 0.0, 1.0, 0.0)) }
+    return Axes { turn: turn.mul(below.turn), side: side * below.side }
+}
+
+// The axes `joint` stands in, of a pose or at rest: the turns of the joints above it one after
+// another, and never taken out of a matrix, where the scales are mixed in.
+fn axes_above(rig: *ar.Rig, pose: ?*ar.Pose, joint: i32) -> Axes {
+    var out = Axes {}
+    var p = rig.joints.ptr[joint as i64].parent
+    loop p >= 0 {
+        let j = rig.joints.ptr[p as i64]
+        out = out.under(if pose != null { pose.local.ptr[p as i64] } else { j.rest })
+        p = j.parent
+    }
+    out.turn = out.turn.normalize()
+    return out
 }
 
 /// Applies a world-space delta rotation `q_world_delta` to `joint_eval`'s local rotation in `pose`.
 fn apply_world_delta_rot(rig: *ar.Rig, pose: *ar.Pose, joint_eval: i32, q_world_delta: am.Quat) {
-    let p = rig.joints.ptr[joint_eval as i64].parent
-    let parent_q = if p < 0 {
-        am.Quat.identity()
-    } else {
-        am.Quat.from_mat4(pose.global.ptr[p as i64])
-    }
+    let parent_q = axes_above(rig, pose, joint_eval).turn
     let local_delta = parent_q.inverse().mul(q_world_delta).mul(parent_q).normalize()
     var trs = pose.local.ptr[joint_eval as i64]
     trs.r = local_delta.mul(trs.r).normalize()
@@ -48,8 +76,8 @@ up fn solve_aim(
     rig: *ar.Rig,
     pose: *ar.Pose,
     joint_eval: i32,
-    local_aim_axis: la.Vec3,
-    world_target: la.Vec3,
+    local_aim_axis: [3]f64,
+    world_target: [3]f64,
     weight: f64,
     max_angle_rad: f64,
 ) {
@@ -58,12 +86,12 @@ up fn solve_aim(
     if w <= 1e-9 { return }
     let gm = pose.global.ptr[joint_eval as i64]
     let origin = mat4_pos(gm)
-    let to_target = world_target.sub(origin)
-    if to_target.length() <= 1e-9 { return }
+    let to_target = world_target - origin
+    if math.norm(to_target) <= 1e-9 { return }
     let cur_aim = am.mat4_transform_dir(gm, local_aim_axis)
-    if cur_aim.length() <= 1e-9 { return }
+    if math.norm(cur_aim) <= 1e-9 { return }
 
-    let q_full = am.Quat.from_between_vectors(cur_aim.normalize(), to_target.normalize())
+    let q_full = am.Quat.from_between_vectors(math.normalize(cur_aim), math.normalize(to_target))
     let q_clamped = clamp_quat_angle(q_full, math.max(0.0, max_angle_rad))
     let q_weighted = am.Quat.slerp(am.Quat.identity(), q_clamped, w)
     apply_world_delta_rot(rig, pose, joint_eval, q_weighted)
@@ -78,7 +106,7 @@ up type TwoBoneConfig = {
     root: i32 = 0,
     mid: i32 = 1,
     end: i32 = 2,
-    pole_world: la.Vec3 = la.vec3(0.0, 0.0, 1.0),
+    pole_world: [3]f64 = [0.0, 0.0, 1.0],
     weight: f64 = 1.0,
     max_reach_ratio: f64 = 0.9999,
 }
@@ -86,30 +114,30 @@ up type TwoBoneConfig = {
 /// Solves analytic 2-bone IK (`root -> mid -> end`) toward `target_world` with `pole_world`.
 /// Safely handles overstretch, folded/origin targets, and collinear pole vectors without NaNs.
 /// Returns the final distance between `end` and `target_world`.
-up fn solve_two_bone(rig: *ar.Rig, pose: *ar.Pose, cfg: TwoBoneConfig, target_world: la.Vec3) -> f64 {
+up fn solve_two_bone(rig: *ar.Rig, pose: *ar.Pose, cfg: TwoBoneConfig, target_world: [3]f64) -> f64 {
     let n = rig.joints.len
     if cfg.root < 0 || cfg.mid < 0 || cfg.end < 0 { return 0.0 }
     if cfg.root as i64 >= n || cfg.mid as i64 >= n || cfg.end as i64 >= n { return 0.0 }
     let w = math.clamp(cfg.weight, 0.0, 1.0)
     if w <= 1e-9 {
-        return mat4_pos(pose.global.ptr[cfg.end as i64]).sub(target_world).length()
+        return math.norm(mat4_pos(pose.global.ptr[cfg.end as i64]) - target_world)
     }
 
     let p_root = mat4_pos(pose.global.ptr[cfg.root as i64])
     let p_mid = mat4_pos(pose.global.ptr[cfg.mid as i64])
     let p_end = mat4_pos(pose.global.ptr[cfg.end as i64])
 
-    let l1 = p_mid.sub(p_root).length()
-    let l2 = p_end.sub(p_mid).length()
-    if l1 <= 1e-9 || l2 <= 1e-9 { return p_end.sub(target_world).length() }
+    let l1 = math.norm(p_mid - p_root)
+    let l2 = math.norm(p_end - p_mid)
+    if l1 <= 1e-9 || l2 <= 1e-9 { return math.norm(p_end - target_world) }
 
-    let to_target = target_world.sub(p_root)
-    var d = to_target.length()
+    let to_target = target_world - p_root
+    var d = math.norm(to_target)
     let dir = if d > 1e-9 {
-        to_target.scale(1.0 / d)
+        to_target * (1.0 / d)
     } else {
         // Target at root origin: fallback along current root->mid direction
-        p_mid.sub(p_root).normalize()
+        math.normalize(p_mid - p_root)
     }
 
     let min_reach = math.abs(l1 - l2) + 1e-4
@@ -121,20 +149,20 @@ up fn solve_two_bone(rig: *ar.Rig, pose: *ar.Pose, cfg: TwoBoneConfig, target_wo
     let sin_a = math.sqrt(math.max(0.0, 1.0 - cos_a * cos_a))
 
     // Construct orthonormal bend direction from pole_world (with deterministic collinear fallback)
-    let to_pole = cfg.pole_world.sub(p_root)
-    var bend = to_pole.sub(dir.scale(to_pole.dot(dir)))
-    if bend.length() <= 1e-6 {
+    let to_pole = cfg.pole_world - p_root
+    var bend = to_pole - dir * math.dot(to_pole, dir)
+    if math.norm(bend) <= 1e-6 {
         // Fallback perpendicular to dir
-        let ref_axis = if math.abs(dir.y) < 0.9 { la.vec3(0.0, 1.0, 0.0) } else { la.vec3(1.0, 0.0, 0.0) }
-        bend = ref_axis.sub(dir.scale(ref_axis.dot(dir)))
+        let ref_axis = if math.abs(dir.y) < 0.9 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] }
+        bend = ref_axis - dir * math.dot(ref_axis, dir)
     }
-    bend = bend.normalize()
+    bend = math.normalize(bend)
 
-    let desired_mid = p_root.add(dir.scale(l1 * cos_a)).add(bend.scale(l1 * sin_a))
-    let desired_end = p_root.add(dir.scale(d_clamped))
+    let desired_mid = p_root + dir * (l1 * cos_a) + bend * (l1 * sin_a)
+    let desired_end = p_root + dir * d_clamped
 
     // 1. Rotate root so (p_mid - p_root) aligns with (desired_mid - p_root)
-    let q_root = am.Quat.from_between_vectors(p_mid.sub(p_root).normalize(), desired_mid.sub(p_root).normalize())
+    let q_root = am.Quat.from_between_vectors(math.normalize(p_mid - p_root), math.normalize(desired_mid - p_root))
     let q_root_w = am.Quat.slerp(am.Quat.identity(), q_root, w)
     apply_world_delta_rot(rig, pose, cfg.root, q_root_w)
     _ = pose.eval_dirty(rig)
@@ -142,16 +170,16 @@ up fn solve_two_bone(rig: *ar.Rig, pose: *ar.Pose, cfg: TwoBoneConfig, target_wo
     // 2. Rotate mid so new (p_end2 - p_mid2) aligns with (desired_end - p_mid2)
     let p_mid2 = mat4_pos(pose.global.ptr[cfg.mid as i64])
     let p_end2 = mat4_pos(pose.global.ptr[cfg.end as i64])
-    let v_cur = p_end2.sub(p_mid2)
-    let v_des = desired_end.sub(p_mid2)
-    if v_cur.length() > 1e-9 && v_des.length() > 1e-9 {
-        let q_mid = am.Quat.from_between_vectors(v_cur.normalize(), v_des.normalize())
+    let v_cur = p_end2 - p_mid2
+    let v_des = desired_end - p_mid2
+    if math.norm(v_cur) > 1e-9 && math.norm(v_des) > 1e-9 {
+        let q_mid = am.Quat.from_between_vectors(math.normalize(v_cur), math.normalize(v_des))
         let q_mid_w = am.Quat.slerp(am.Quat.identity(), q_mid, w)
         apply_world_delta_rot(rig, pose, cfg.mid, q_mid_w)
         _ = pose.eval_dirty(rig)
     }
 
-    return mat4_pos(pose.global.ptr[cfg.end as i64]).sub(target_world).length()
+    return math.norm(mat4_pos(pose.global.ptr[cfg.end as i64]) - target_world)
 }
 
 // ===========================================================================
@@ -166,14 +194,14 @@ up fn solve_fabrik(
     rig: *ar.Rig,
     pose: *ar.Pose,
     chain_eval: []i32,
-    target_world: la.Vec3,
+    target_world: [3]f64,
     max_iters: i32,
     tol: f64,
 ) -> f64 {
     let k = chain_eval.len
     if k < 2 { return 0.0 }
 
-    var pts = vec.Vec.new[la.Vec3](alloc)
+    var pts = vec.Vec.new[[3]f64](alloc)
     defer pts.free()
     var lens = vec.Vec.new[f64](alloc)
     defer lens.free()
@@ -183,43 +211,43 @@ up fn solve_fabrik(
     }
     var total_len = 0.0
     loop i in 0..(k - 1) {
-        let seg = pts.ptr[i + 1].sub(pts.ptr[i]).length()
+        let seg = math.norm(pts.ptr[i + 1] - pts.ptr[i])
         lens.push(seg)
         total_len += seg
     }
 
     let root_origin = pts.ptr[0]
-    let to_target = target_world.sub(root_origin)
-    let dist_root = to_target.length()
+    let to_target = target_world - root_origin
+    let dist_root = math.norm(to_target)
 
     if dist_root >= total_len - 1e-6 {
         // Out of reach: stretch straight toward target preserving exact segment lengths
-        let dir = if dist_root > 1e-9 { to_target.scale(1.0 / dist_root) } else { la.vec3(0.0, 1.0, 0.0) }
+        let dir = if dist_root > 1e-9 { to_target * (1.0 / dist_root) } else { [0.0, 1.0, 0.0] }
         pts.ptr[0] = root_origin
         loop i in 0..(k - 1) {
-            pts.ptr[i + 1] = pts.ptr[i].add(dir.scale(lens.ptr[i]))
+            pts.ptr[i + 1] = pts.ptr[i] + dir * lens.ptr[i]
         }
     } else {
         // Iterative forward & backward FABRIK passes
         loop _ in 0..(max_iters as i64) {
-            if pts.ptr[k - 1].sub(target_world).length() <= tol { break }
+            if math.norm(pts.ptr[k - 1] - target_world) <= tol { break }
             // Backward pass: pin tip to target
             pts.ptr[k - 1] = target_world
             var i = k - 2
             loop i >= 0 {
-                let d = pts.ptr[i].sub(pts.ptr[i + 1])
-                let dl = d.length()
-                let dir = if dl > 1e-9 { d.scale(1.0 / dl) } else { la.vec3(0.0, 1.0, 0.0) }
-                pts.ptr[i] = pts.ptr[i + 1].add(dir.scale(lens.ptr[i]))
+                let d = pts.ptr[i] - pts.ptr[i + 1]
+                let dl = math.norm(d)
+                let dir = if dl > 1e-9 { d * (1.0 / dl) } else { [0.0, 1.0, 0.0] }
+                pts.ptr[i] = pts.ptr[i + 1] + dir * lens.ptr[i]
                 i -= 1
             }
             // Forward pass: pin root back to root_origin
             pts.ptr[0] = root_origin
             loop j in 0..(k - 1) {
-                let d = pts.ptr[j + 1].sub(pts.ptr[j])
-                let dl = d.length()
-                let dir = if dl > 1e-9 { d.scale(1.0 / dl) } else { la.vec3(0.0, 1.0, 0.0) }
-                pts.ptr[j + 1] = pts.ptr[j].add(dir.scale(lens.ptr[j]))
+                let d = pts.ptr[j + 1] - pts.ptr[j]
+                let dl = math.norm(d)
+                let dir = if dl > 1e-9 { d * (1.0 / dl) } else { [0.0, 1.0, 0.0] }
+                pts.ptr[j + 1] = pts.ptr[j] + dir * lens.ptr[j]
             }
         }
     }
@@ -230,16 +258,16 @@ up fn solve_fabrik(
         let j_nxt = chain_eval[i + 1]
         let p_cur = mat4_pos(pose.global.ptr[j_cur as i64])
         let p_nxt = mat4_pos(pose.global.ptr[j_nxt as i64])
-        let v_old = p_nxt.sub(p_cur)
-        let v_new = pts.ptr[i + 1].sub(pts.ptr[i])
-        if v_old.length() > 1e-9 && v_new.length() > 1e-9 {
-            let q = am.Quat.from_between_vectors(v_old.normalize(), v_new.normalize())
+        let v_old = p_nxt - p_cur
+        let v_new = pts.ptr[i + 1] - pts.ptr[i]
+        if math.norm(v_old) > 1e-9 && math.norm(v_new) > 1e-9 {
+            let q = am.Quat.from_between_vectors(math.normalize(v_old), math.normalize(v_new))
             apply_world_delta_rot(rig, pose, j_cur, q)
             _ = pose.eval_dirty(rig)
         }
     }
 
-    return mat4_pos(pose.global.ptr[chain_eval[k - 1] as i64]).sub(target_world).length()
+    return math.norm(mat4_pos(pose.global.ptr[chain_eval[k - 1] as i64]) - target_world)
 }
 
 // ===========================================================================
@@ -249,16 +277,16 @@ up fn solve_fabrik(
 up type GroundHit = {
     hit: bool = false,
     height: f64 = 0.0,
-    normal: la.Vec3 = la.vec3(0.0, 1.0, 0.0),
+    normal: [3]f64 = [0.0, 1.0, 0.0],
     support_id: u64 = 0,
-    support_pos: la.Vec3 = la.vec3(0.0, 0.0, 0.0),
+    support_pos: [3]f64 = [0.0, 0.0, 0.0],
 }
 
 up type FootLockState = {
     locked: bool = false,
     support_id: u64 = 0,
-    support_local_pos: la.Vec3 = la.vec3(0.0, 0.0, 0.0),
-    world_pos: la.Vec3 = la.vec3(0.0, 0.0, 0.0),
+    support_local_pos: [3]f64 = [0.0, 0.0, 0.0],
+    world_pos: [3]f64 = [0.0, 0.0, 0.0],
 }
 
 up fn reset_foot_lock(st: *FootLockState) {
@@ -271,21 +299,21 @@ up fn reset_foot_lock(st: *FootLockState) {
 /// platforms carry the planted foot with zero skating. Returns target world foot position.
 up fn update_foot_lock(
     st: *FootLockState,
-    anim_foot_world: la.Vec3,
+    anim_foot_world: [3]f64,
     planted: bool,
     hit: GroundHit,
     foot_sole_height: f64,
-) -> la.Vec3 {
+) -> [3]f64 {
     if planted && hit.hit {
         let grounded_y = hit.height + foot_sole_height
         if !st.locked || st.support_id != hit.support_id {
-            let lock_w = la.vec3(anim_foot_world.x, grounded_y, anim_foot_world.z)
+            let lock_w = [anim_foot_world.x, grounded_y, anim_foot_world.z]
             st.locked = true
             st.support_id = hit.support_id
-            st.support_local_pos = lock_w.sub(hit.support_pos)
+            st.support_local_pos = lock_w - hit.support_pos
             st.world_pos = lock_w
         } else {
-            st.world_pos = hit.support_pos.add(st.support_local_pos)
+            st.world_pos = hit.support_pos + st.support_local_pos
             st.world_pos.y = grounded_y
         }
         return st.world_pos
@@ -294,7 +322,7 @@ up fn update_foot_lock(
     if hit.hit {
         let min_y = hit.height + foot_sole_height
         let y = if anim_foot_world.y < min_y { min_y } else { anim_foot_world.y }
-        st.world_pos = la.vec3(anim_foot_world.x, y, anim_foot_world.z)
+        st.world_pos = [anim_foot_world.x, y, anim_foot_world.z]
     } else {
         st.world_pos = anim_foot_world
     }
@@ -349,6 +377,8 @@ up fn RetargetMap.add_pair(self: *RetargetMap, src_eval: i32, dst_eval: i32, is_
 
 /// Retargets `src_pose` (on `src_rig`) onto `dst_pose` (on `dst_rig`), transferring relative
 /// rotation deltas from each rig's own rest orientation and scaling root translation by `root_scale`.
+/// Each change is carried over as it is seen in the model at rest, so it does not matter which way
+/// the joints' own axes point in either rig.
 up fn retarget_pose(
     map: *RetargetMap,
     src_rig: *ar.Rig,
@@ -367,13 +397,19 @@ up fn retarget_pose(
         let dst_rest = dst_rig.joints.ptr[pair.dst_eval as i64].rest
 
         // Delta rotation in source local space: q_delta = src_cur.r * inv(src_rest.r)
-        let q_delta = src_cur.r.mul(src_rest.r.inverse()).normalize()
+        let q_src = src_cur.r.mul(src_rest.r.inverse())
+        // The same change in the axes the target joint stands in
+        let src_axes = axes_above(src_rig, null, pair.src_eval)
+        let dst_axes = axes_above(dst_rig, null, pair.dst_eval)
+        let over = dst_axes.turn.inverse().mul(src_axes.turn)
+        let q_delta = over.mul(q_src).mul(over.inverse()).normalize()
         var dst_trs = dst_rest
         dst_trs.r = q_delta.mul(dst_rest.r).normalize()
 
         if pair.is_root {
-            let dt = src_cur.t.sub(src_rest.t).scale(map.root_scale)
-            dst_trs.t = dst_rest.t.add(dt)
+            let moved = over.rotate_vec3(src_cur.t - src_rest.t)
+            let dt = moved * (map.root_scale * src_axes.side * dst_axes.side)
+            dst_trs.t = dst_rest.t + dt
         }
         dst_pose.set_local(pair.dst_eval, dst_trs)
     }

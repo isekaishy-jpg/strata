@@ -1,9 +1,9 @@
-//! Every Strata `test` block in the repository, run by `strata test --both`, in release and then in
-//! `--debug` (REFERENCE.md §11), so that `cargo test --release` covers all of them.
+//! The Strata `test` blocks of the language and of `std`, run by `strata test --both`, in release and
+//! then in `--debug` (REFERENCE.md §11), so that `cargo test --release` covers them.
 //!
-//! The files are those under `tests`, `std` and `kit` with a `test "..."` block. They run in
-//! parallel on the machine's threads, except the audio suites, which use the sound device and run
-//! one after another in a lane of their own.
+//! The files are those under `tests` and `std` with a `test "..."` or `bench "..."` block, run in
+//! parallel on the machine's threads. The kits' tests are a project of their own: `strata test --both`
+//! in `kit` runs them, before a release (REFERENCE.md §11).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -13,7 +13,7 @@ fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-/// The `.str` files under `dir` that hold a `test` block. `std/windows`, the generated Win32
+/// The `.str` files under `dir` that hold a `test` or `bench` block. `std/windows`, the generated Win32
 /// bindings, holds none and is not read.
 fn files_with_tests(dir: &Path, found: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
@@ -26,7 +26,7 @@ fn files_with_tests(dir: &Path, found: &mut Vec<PathBuf>) {
             }
             files_with_tests(&path, found);
         } else if path.extension().is_some_and(|e| e == "str")
-            && std::fs::read_to_string(&path).is_ok_and(|text| text.lines().any(|line| line.starts_with("test \"")))
+            && std::fs::read_to_string(&path).is_ok_and(|text| text.lines().any(|line| line.starts_with("test \"") || line.starts_with("bench \"")))
         {
             found.push(path);
         }
@@ -54,26 +54,16 @@ fn run(file: &Path) -> Result<(), String> {
 fn every_strata_test_block_passes_in_both_builds() {
     let root = repo_root();
     let mut files = Vec::new();
-    for dir in ["tests", "std", "kit"] {
+    for dir in ["tests", "std"] {
         files_with_tests(&root.join(dir), &mut files);
     }
     assert!(files.len() > 20, "only {} files with tests were found", files.len());
-    let is_audio = |f: &Path| f.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("audio_"));
-    let (audio, shared): (Vec<PathBuf>, Vec<PathBuf>) = files.iter().cloned().partition(|f| is_audio(f));
     let total = files.len();
-    let shared = Mutex::new(shared);
+    let shared = Mutex::new(files);
     let failures = Mutex::new(Vec::new());
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).max(2);
     std::thread::scope(|scope| {
-        // The audio suites, one at a time.
-        scope.spawn(|| {
-            for file in &audio {
-                if let Err(out) = run(file) {
-                    failures.lock().unwrap().push((file.clone(), out));
-                }
-            }
-        });
-        for _ in 0..threads - 1 {
+        for _ in 0..threads {
             scope.spawn(|| {
                 loop {
                     let Some(file) = shared.lock().unwrap().pop() else { break };

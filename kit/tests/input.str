@@ -1,0 +1,432 @@
+//! Comprehensive tests for `kit.input.{gamepad,router,window_adapter,xinput}`:
+//! digital/analog axes, chords, context stack swallowing + resume-tick suppression,
+//! edge/double-tap/input buffering, focus loss, gamepad deadzones, rebinding + conflict,
+//! save/load binding round-trip, window event adapter, and XInput dynamic load smoke test.
+use kit.input.gamepad as gp
+use kit.input.labels
+use kit.input.router
+use kit.input.window_adapter as wa
+use kit.input.xinput
+use kit.window.event as wev
+use kit.window.keys as wk
+use std.math
+use std.mem
+use std.testing
+
+let ACT_MOVE_X: i32 = 0
+let ACT_JUMP: i32 = 1
+let ACT_SAVE: i32 = 2
+let ACT_MENU_CONFIRM: i32 = 3
+let ACT_LOOK_X: i32 = 4
+
+let CTX_GAME: i32 = 10
+let CTX_MENU: i32 = 20
+
+test "digital/analog axes, chords, double-tap, input buffer & focus loss" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    var r = router.Router.new(5, &arena)
+    defer r.free()
+    r.add_context(CTX_GAME, true, false)
+    assert(r.bind(CTX_GAME, router.Binding { action: ACT_MOVE_X, src: router.src_key(wk.A as u16), scale: -1.0 }))
+    assert(r.bind(CTX_GAME, router.Binding { action: ACT_MOVE_X, src: router.src_key(wk.D as u16), scale: 1.0 }))
+    assert(r.bind(CTX_GAME, router.Binding { action: ACT_JUMP, src: router.src_key(wk.SPACE as u16), scale: 1.0 }))
+    assert(r.bind(CTX_GAME, router.Binding { action: ACT_SAVE, src: router.src_key(wk.S as u16), mods: router.MOD_CTRL, scale: 1.0 }))
+    assert(r.bind(CTX_GAME, router.Binding { action: ACT_LOOK_X, src: router.src_mouse_dx(), scale: 0.5 }))
+
+    // Frame 1: Press D + mouse delta + bare S (must NOT trigger Ctrl+S chord!)
+    r.begin_frame(0.016)
+    r.feed_key(wk.D as u16, true, 0)
+    r.feed_key(wk.S as u16, true, 0)
+    r.feed_mouse_delta(10.0, 0.0)
+    r.evaluate(0.016, 0.12)
+    assert(math.abs(r.value(ACT_MOVE_X) - 1.0) < 1e-6)
+    assert(math.abs(r.value(ACT_LOOK_X) - 5.0) < 1e-6)
+    assert(!r.down(ACT_SAVE))
+
+    // Frame 2: Press S with MOD_CTRL -> triggers chord!
+    r.begin_frame(0.016)
+    r.feed_key(wk.S as u16, true, router.MOD_CTRL)
+    r.evaluate(0.016, 0.12)
+    assert(r.pressed(ACT_SAVE))
+
+    // Double-tap & input buffer on SPACE
+    r.begin_frame(0.016)
+    r.feed_key(wk.SPACE as u16, true, 0)
+    r.evaluate(0.016, 0.12)
+    assert(r.pressed(ACT_JUMP) && r.buffered(ACT_JUMP) && !r.double_tapped(ACT_JUMP))
+    assert(r.consume_buffer(ACT_JUMP) && !r.buffered(ACT_JUMP))
+
+    r.begin_frame(0.05)
+    r.feed_key(wk.SPACE as u16, false, 0)
+    r.evaluate(0.05, 0.12)
+    assert(r.released(ACT_JUMP))
+
+    r.begin_frame(0.05)
+    r.feed_key(wk.SPACE as u16, true, 0)
+    r.evaluate(0.05, 0.12)
+    assert(r.pressed(ACT_JUMP) && r.double_tapped(ACT_JUMP))
+
+    // Focus loss clears all held state immediately
+    r.begin_frame(0.016)
+    r.on_focus_lost()
+    r.evaluate(0.016, 0.12)
+    assert(!r.down(ACT_JUMP) && !r.down(ACT_MOVE_X))
+}
+
+test "modal context swallows lower gameplay & suppresses held SPACE on resume tick" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    var r = router.Router.new(5, &arena)
+    defer r.free()
+    r.add_context(CTX_GAME, true, false)
+    r.add_context(CTX_MENU, true, true) // Modal pause menu on top!
+    assert(r.bind(CTX_GAME, router.Binding { action: ACT_JUMP, src: router.src_key(wk.SPACE as u16), scale: 1.0 }))
+    assert(r.bind(CTX_MENU, router.Binding { action: ACT_MENU_CONFIRM, src: router.src_key(wk.SPACE as u16), scale: 1.0 }))
+
+    // Press SPACE in menu -> triggers menu confirm, NEVER gameplay jump!
+    r.begin_frame(0.016)
+    r.feed_key(wk.SPACE as u16, true, 0)
+    r.evaluate(0.016, 0.12)
+    assert(r.pressed(ACT_MENU_CONFIRM) && !r.down(ACT_JUMP))
+
+    // Close menu while SPACE is STILL HELD -> gameplay jump MUST remain suppressed!
+    r.set_context_active(CTX_MENU, false)
+    r.begin_frame(0.016)
+    r.evaluate(0.016, 0.12)
+    assert(!r.down(ACT_JUMP) && !r.pressed(ACT_JUMP))
+
+    // Release then press SPACE -> now gameplay jump works cleanly!
+    r.begin_frame(0.016)
+    r.feed_key(wk.SPACE as u16, false, 0)
+    r.evaluate(0.016, 0.12)
+    r.begin_frame(0.016)
+    r.feed_key(wk.SPACE as u16, true, 0)
+    r.evaluate(0.016, 0.12)
+    assert(r.pressed(ACT_JUMP))
+}
+
+test "gamepad radial deadzone, rebinding + conflict detection, persistence & window/XInput adapters" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+
+    // Radial deadzone zeroes tiny stick drift & shapes outside deadzone
+    let (dx0, dy0) = gp.apply_radial_deadzone(0.08, 0.08, gp.StickConfig {})
+    assert(dx0 == 0.0 && dy0 == 0.0)
+    let (dx1, dy1) = gp.apply_radial_deadzone(1.0, 0.0, gp.StickConfig {})
+    assert(math.abs(dx1 - 1.0) < 1e-6 && math.abs(dy1) < 1e-6)
+
+    var r = router.Router.new(5, &arena)
+    defer r.free()
+    r.add_context(CTX_GAME, true, false)
+    assert(r.bind(CTX_GAME, router.Binding { action: ACT_JUMP, src: router.src_key(wk.SPACE as u16), scale: 1.0 }))
+    assert(r.bind(CTX_GAME, router.Binding { action: ACT_MOVE_X, src: router.src_gp_axis(gp.AXIS_LX), scale: 1.0 }))
+
+    // Conflict detection & interactive rebinding (SPACE -> E)
+    let conf = r.find_conflict(CTX_GAME, router.src_key(wk.SPACE as u16), 0)
+    assert(conf != null && conf == ACT_JUMP)
+    r.begin_rebind(CTX_GAME, ACT_JUMP)
+    r.feed_key(wk.E as u16, true, 0)
+    assert(!r.rebind.active && r.rebind.captured && r.rebind.result_src.code == wk.E as u16)
+
+    // Save & reload bindings into a fresh Router
+    let saved = r.save_bindings(&arena)
+    var r2 = router.Router.new(5, &arena)
+    defer r2.free()
+    r2.add_context(CTX_GAME, true, false)
+    let loaded = r2.load_bindings(saved)
+    assert(loaded == 2)
+
+    // Window adapter delivers KeyDown(E) -> triggers rebound ACT_JUMP!
+    r2.begin_frame(0.016)
+    wa.feed_window_event(&r2, wev.Event { window: 1, mods: 0, kind: wev.EventKind.KeyDown(wk.E, 0, false) })
+    var pad = gp.GamepadState { connected: true }
+    pad.axes[gp.AXIS_LX] = 0.85
+    r2.feed_gamepad(pad)
+    r2.evaluate(0.016, 0.12)
+    assert(r2.pressed(ACT_JUMP) && r2.value(ACT_MOVE_X) > 0.5)
+
+    // Win32 XInput dynamic loader smoke test (gracefully opens DLL and polls slot 0 without crashing)
+    var xi = xinput.XInput.open()
+    defer xi.close()
+    var polled = gp.GamepadState {}
+    _ = xi.poll(0, &polled)
+}
+
+test "chord shadowing, tap vs hold, SOCD last-wins, axis2d clamp, active device & mouse/gamepad resume suppression" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    var r = router.Router.new(6, &arena)
+    defer r.free()
+    let ACT_MOVE_Y: i32 = 5
+    r.add_context(CTX_GAME, true, false)
+    r.add_context(CTX_MENU, false, true)
+    assert(r.bind(CTX_GAME, router.Binding { action: ACT_MOVE_X, src: router.src_key(wk.A as u16), scale: -1.0 }))
+    assert(r.bind(CTX_GAME, router.Binding { action: ACT_MOVE_X, src: router.src_key(wk.D as u16), scale: 1.0 }))
+    assert(r.bind(CTX_GAME, router.Binding { action: ACT_MOVE_Y, src: router.src_key(wk.W as u16), scale: 1.0 }))
+    assert(r.bind(CTX_GAME, router.Binding { action: ACT_MOVE_Y, src: router.src_key(wk.S as u16), scale: -1.0 }))
+    assert(r.bind(CTX_GAME, router.Binding { action: ACT_SAVE, src: router.src_key(wk.S as u16), mods: router.MOD_CTRL, scale: 1.0 }))
+    assert(r.bind(CTX_GAME, router.Binding { action: ACT_JUMP, src: router.src_mouse_btn(0), scale: 1.0 }))
+    assert(r.bind(CTX_MENU, router.Binding { action: ACT_MENU_CONFIRM, src: router.src_mouse_btn(0), scale: 1.0 }))
+
+    // 1. Chord shadowing: Ctrl+S triggers ACT_SAVE and MUST NOT trigger bare S (ACT_MOVE_Y)
+    r.begin_frame(0.016)
+    r.feed_key(wk.S as u16, true, router.MOD_CTRL)
+    r.evaluate(0.016, 0.12)
+    assert(r.pressed(ACT_SAVE) && r.value(ACT_MOVE_Y) == 0.0)
+    r.begin_frame(0.016); r.feed_key(wk.S as u16, false, 0); r.evaluate(0.016, 0.12)
+
+    // 2. SOCD Last-Wins: hold A (-1), then press D (+1) while holding A -> +1.0!
+    r.socd_mode = router.SOCD_LAST_WINS
+    r.begin_frame(0.016); r.feed_key(wk.A as u16, true, 0); r.evaluate(0.016, 0.12)
+    assert(math.abs(r.value(ACT_MOVE_X) + 1.0) < 1e-6)
+    r.begin_frame(0.016); r.feed_key(wk.D as u16, true, 0); r.evaluate(0.016, 0.12)
+    assert(math.abs(r.value(ACT_MOVE_X) - 1.0) < 1e-6)
+
+    // 3. axis2d clamps diagonal W+D to unit disk (0.707, 0.707)
+    r.begin_frame(0.016); r.feed_key(wk.W as u16, true, 0); r.evaluate(0.016, 0.12)
+    let (ax, ay) = r.axis2d(ACT_MOVE_X, ACT_MOVE_Y)
+    assert(math.abs(math.sqrt(ax * ax + ay * ay) - 1.0) < 1e-6)
+    r.on_focus_lost()
+
+    // 4. Tap vs Hold distinction
+    r.begin_frame(0.05); r.feed_mouse_button(0, true, 0); r.evaluate(0.05, 0.12)
+    r.begin_frame(0.05); r.feed_mouse_button(0, false, 0); r.evaluate(0.05, 0.12)
+    assert(r.tapped(ACT_JUMP) && !r.hold_triggered(ACT_JUMP))
+
+    r.begin_frame(0.20); r.feed_mouse_button(0, true, 0); r.evaluate(0.20, 0.12)
+    assert(!r.hold_triggered(ACT_JUMP))
+    r.begin_frame(0.20); r.evaluate(0.20, 0.12)
+    assert(r.hold_triggered(ACT_JUMP)) // Fires once at >= 0.35s!
+    r.begin_frame(0.05); r.feed_mouse_button(0, false, 0); r.evaluate(0.05, 0.12)
+    assert(!r.tapped(ACT_JUMP)) // Hold release must NOT also fire tap!
+
+    // 5. Mouse resume-tick suppression + Active device tracking
+    r.set_context_active(CTX_MENU, true)
+    r.begin_frame(0.016); r.feed_mouse_button(0, true, 0); r.evaluate(0.016, 0.12)
+    assert(r.pressed(ACT_MENU_CONFIRM) && !r.down(ACT_JUMP))
+    r.set_context_active(CTX_MENU, false)
+    r.begin_frame(0.016); r.evaluate(0.016, 0.12)
+    assert(!r.down(ACT_JUMP)) // Held LMB suppressed on resume tick!
+    assert(r.active_device == router.DEV_KBM)
+
+    var pad = gp.GamepadState { connected: true }
+    pad.buttons[gp.BTN_A] = true
+    r.feed_gamepad(pad)
+    assert(r.active_device == router.DEV_GAMEPAD)
+}
+
+test "multi-slot rebinding, opt-in swap-on-conflict, defaults reset, profiles & display labels" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    var r = router.Router.new(5, &arena)
+    defer r.free()
+    r.add_context(CTX_GAME, true, false)
+    // Primary keyboard slot (0) + Gamepad slot (2) for ACT_JUMP, Primary slot (0) for ACT_SAVE
+    assert(r.bind(CTX_GAME, router.Binding { action: ACT_JUMP, src: router.src_key(wk.SPACE as u16), slot: 0 }))
+    assert(r.bind(CTX_GAME, router.Binding { action: ACT_JUMP, src: router.src_gp_btn(gp.BTN_A), slot: 2 }))
+    assert(r.bind(CTX_GAME, router.Binding { action: ACT_SAVE, src: router.src_key(wk.E as u16), slot: 0 }))
+    r.save_defaults()
+
+    // Rebind ACT_JUMP slot 0 to E with opt-in swap_on_conflict = true!
+    r.begin_rebind_slot(CTX_GAME, ACT_JUMP, 0, true)
+    r.feed_key(wk.E as u16, true, 0)
+    let sw = r.rebind.swapped_action
+    assert(r.rebind.captured && sw != null && sw == ACT_SAVE)
+    // Verify ACT_JUMP got E, ACT_SAVE swapped to SPACE, and ACT_JUMP's gamepad slot (2) is untouched!
+    let c_e = r.find_conflict(CTX_GAME, router.src_key(wk.E as u16), 0)
+    let c_sp = r.find_conflict(CTX_GAME, router.src_key(wk.SPACE as u16), 0)
+    let c_gp = r.find_conflict(CTX_GAME, router.src_gp_btn(gp.BTN_A), 0)
+    assert(c_e != null && c_e == ACT_JUMP)
+    assert(c_sp != null && c_sp == ACT_SAVE)
+    assert(c_gp != null && c_gp == ACT_JUMP)
+
+    // Export custom profile, reset to defaults, verify defaults restored, then re-apply custom profile
+    var custom = r.export_profile("Custom", &arena)
+    assert(r.reset_to_defaults())
+    let d_sp = r.find_conflict(CTX_GAME, router.src_key(wk.SPACE as u16), 0)
+    assert(d_sp != null && d_sp == ACT_JUMP)
+    assert(r.apply_profile(&custom) == 3)
+    let p_e = r.find_conflict(CTX_GAME, router.src_key(wk.E as u16), 0)
+    assert(p_e != null && p_e == ACT_JUMP)
+
+    // Opt-in display labels
+    assert(labels.source_label(router.src_key(wk.S as u16), router.MOD_CTRL, &arena) == "Ctrl+S")
+    assert(labels.source_label(router.src_key(wk.SPACE as u16), 0, &arena) == "Space")
+    assert(labels.source_label(router.src_mouse_btn(0), 0, &arena) == "LMB")
+    assert(labels.source_label(router.src_gp_btn(gp.BTN_A), 0, &arena) == "GP A")
+
+    // Regression 1: Rebind chord (press Ctrl first -> stays active -> press S -> captures Ctrl+S!)
+    r.begin_rebind(CTX_GAME, ACT_SAVE)
+    r.feed_key(17, true, router.MOD_CTRL) // VK_CONTROL
+    assert(r.rebind.active)
+    r.feed_key(wk.S as u16, true, router.MOD_CTRL)
+    assert(!r.rebind.active && r.rebind.captured && r.rebind.result_src.code == wk.S as u16 && r.rebind.result_mods == router.MOD_CTRL)
+
+    // Regression 2: Focus loss cancels active rebind
+    r.begin_rebind(CTX_GAME, ACT_JUMP)
+    r.on_focus_lost()
+    assert(!r.rebind.active)
+
+    // Regression 3: Malformed load_bindings is atomic (leaves existing bindings untouched!)
+    assert(r.load_bindings("10 1 0 69 0 1000\nCORRUPT LINE") == -1)
+    let still_e = r.find_conflict(CTX_GAME, router.src_key(wk.E as u16), 0)
+    assert(still_e != null && still_e == ACT_JUMP)
+}
+
+test "bug367 binding text whose numbers do not fit their fields is refused" {
+    var r = router.Router.new(4, &mem.heap)
+    defer r.free()
+    r.add_context(1, true, false)
+    let _ = r.bind(1, router.Binding { action: 0, src: router.src_key(32) })
+    // Each was read: 70000 as key 4464, kind 300 as 44, context 4294967297 as 1, and twenty
+    // digits stopped a --debug build.
+    let bad = [
+        "1 0 0 70000 0 1000 0\n", "1 1 300 5 0 1000 0\n", "4294967297 0 0 5 0 1000\n",
+        "1 0 0 99999999999999999999 0 1000\n", "1 0 0 5 4294967296 1000\n", "1 0 0 5 0 1000 256\n",
+        "1 0 0 -1 0 1000\n", "1 0 7 5 0 1000\n",
+    ]
+    loop i in 0..bad.len { assert(r.load_bindings(bad[i]) == -1) }
+    let kept = r.find_conflict(1, router.src_key(32), 0)
+    assert(kept != null && kept == 0)
+    // The largest that fit are read.
+    assert(r.load_bindings("1 3 6 65535 4294967295 -1000 255\n") == 1)
+    let b = r.contexts.ptr[0].bindings.ptr[0]
+    assert(b.action == 3 && b.src.kind == router.SRC_GP_AXIS && b.src.code == 65535 && b.mods == 4294967295 && b.slot == 255)
+}
+
+test "bug368 the Delete key kit.window gives is labelled Delete" {
+    // It was labelled "Key", when kit.window's DELETE was a number of its own.
+    assert(labels.key_label(wk.DELETE as u16) == "Delete")
+    let s = labels.source_label(router.src_key(wk.DELETE as u16), router.MOD_CTRL, &mem.heap)
+    assert(s == "Ctrl+Delete")
+    mem.heap.free(s.ptr, s.len as u64, 1)
+}
+// One frame: the timers, then everything fed so far read.
+test fn frame(r: *router.Router) {
+    r.evaluate(0.016, 0.12)
+    r.begin_frame(0.016)
+}
+
+test "bug462 of two chords of one key the longer alone counts" {
+    var r = router.Router.new(4, &mem.heap)
+    defer r.free()
+    r.socd_mode = router.SOCD_LAST_WINS
+    r.add_context(1, true, false)
+    let both = router.MOD_CTRL | router.MOD_SHIFT
+    let _ = r.bind(1, router.Binding { action: 0, src: router.src_key(83), scale: -1.0 })
+    let _ = r.bind(1, router.Binding { action: 0, src: router.src_key(87) })
+    let _ = r.bind(1, router.Binding { action: 1, src: router.src_key(83), mods: router.MOD_CTRL })
+    let _ = r.bind(1, router.Binding { action: 2, src: router.src_key(83), mods: both })
+    let _ = r.bind(1, router.Binding { action: 3, src: router.src_key(83), mods: router.MOD_ALT })
+    r.feed_key(87, true, 0)
+    r.feed_key(83, true, both)
+    r.evaluate(0.016, 0.12)
+    assert(!r.down(1) && r.down(2) && !r.down(3))
+    // S is no walking back now, so it does not win over W either.
+    assert(r.value(0) == 1.0)
+    // Two chords of which neither holds the other both count.
+    r.feed_key(83, true, router.MOD_CTRL | router.MOD_ALT)
+    r.evaluate(0.016, 0.12)
+    assert(r.down(1) && !r.down(2) && r.down(3))
+}
+
+test "bug463 a binding's scale is saved as it is" {
+    var r = router.Router.new(1, &mem.heap)
+    defer r.free()
+    r.add_context(1, true, false)
+    let scales = [0.0022, 0.0004, -1.0, 2.5, 0.1, 1e-7]
+    loop scale in scales[..] {
+        let _ = r.bind(1, router.Binding { action: 0, src: router.src_mouse_dx(), scale: scale })
+    }
+    r.save_defaults()
+    assert(r.reset_to_defaults())
+    loop i, scale in scales[..] {
+        assert(math.abs(r.contexts.ptr[0].bindings.ptr[i].scale - scale) <= 1e-15 * math.abs(scale))
+    }
+    assert(r.load_bindings("1 0 3 0 0 nan 0\n") == -1 && r.load_bindings("1 0 3 0 0 2x 0\n") == -1)
+    // What was written before, in whole thousandths and with no slot.
+    assert(r.load_bindings("1 0 3 0 0 -250\n") == 1)
+    assert(r.contexts.ptr[0].bindings.ptr[0].scale == -0.25)
+}
+
+test "bug464 a mouse drag cut short leaves the keys held" {
+    var r = router.Router.new(2, &mem.heap)
+    defer r.free()
+    r.add_context(1, true, false)
+    let _ = r.bind(1, router.Binding { action: 0, src: router.src_key(wk.W as u16) })
+    let _ = r.bind(1, router.Binding { action: 1, src: router.src_mouse_btn(0) })
+    let kinds = [
+        wev.EventKind.KeyDown(wk.W, 0, false), wev.EventKind.MouseDown(wev.MouseButton.Left, 0, 0),
+        wev.EventKind.MouseCaptureLost, wev.EventKind.MouseUp(wev.MouseButton.Left, 0, 0),
+    ]
+    loop i, kind in kinds[..] {
+        wa.feed_window_event(&r, wev.Event { window: 1, mods: 0, kind: kind })
+        if i == 1 { frame(&r) }
+    }
+    r.evaluate(0.016, 0.12)
+    assert(r.down(0) && !r.down(1))
+}
+
+test "bug465 a key let go before the frame is read was pressed" {
+    var r = router.Router.new(4, &mem.heap)
+    defer r.free()
+    r.add_context(1, true, false)
+    let _ = r.bind(1, router.Binding { action: 0, src: router.src_key(83) })
+    let _ = r.bind(1, router.Binding { action: 1, src: router.src_key(83), mods: router.MOD_CTRL })
+    let _ = r.bind(1, router.Binding { action: 2, src: router.src_mouse_btn(0) })
+    // Ctrl+S and a click, all let go: the chord is the chord, not S.
+    r.feed_key(17, true, router.MOD_CTRL)
+    r.feed_key(83, true, router.MOD_CTRL)
+    r.feed_key(83, false, router.MOD_CTRL)
+    r.feed_key(17, false, 0)
+    r.feed_mouse_button(0, true, 0)
+    r.feed_mouse_button(0, false, 0)
+    r.evaluate(0.016, 0.12)
+    assert(!r.pressed(0) && r.pressed(1) && r.pressed(2) && r.buffered(1))
+    r.begin_frame(0.016)
+    r.evaluate(0.016, 0.12)
+    assert(r.released(1) && r.tapped(1) && !r.down(1) && r.tapped(2))
+    r.begin_frame(0.016)
+    r.evaluate(0.016, 0.12)
+    assert(!r.pressed(1) && !r.released(1))
+    // A key seen before it was let go is not pressed again, nor one whose window lost the focus.
+    r.feed_key(83, true, 0)
+    frame(&r)
+    r.feed_key(83, false, 0)
+    r.evaluate(0.016, 0.12)
+    assert(r.released(0))
+    r.begin_frame(0.016)
+    r.feed_key(83, true, 0)
+    r.feed_key(83, false, 0)
+    r.on_focus_lost()
+    r.evaluate(0.016, 0.12)
+    assert(!r.pressed(0))
+}
+
+test "bug466 a gamepad button held while the focus is lost is not pressed again" {
+    var r = router.Router.new(1, &mem.heap)
+    defer r.free()
+    r.add_context(1, true, false)
+    let _ = r.bind(1, router.Binding { action: 0, src: router.src_gp_btn(gp.BTN_A) })
+    var held = gp.GamepadState { connected: true }
+    held.buttons[gp.BTN_A] = true
+    r.feed_gamepad(held)
+    frame(&r)
+    assert(r.down(0))
+    r.on_focus_lost()
+    frame(&r)
+    r.feed_gamepad(held)
+    r.evaluate(0.016, 0.12)
+    assert(!r.pressed(0) && !r.down(0))
+    r.feed_gamepad(gp.GamepadState { connected: true })
+    r.feed_gamepad(held)
+    r.evaluate(0.016, 0.12)
+    assert(r.pressed(0))
+}
+
+test "bug467 a key's label says which key it is" {
+    let codes = [wk.HOME, wk.PAGE_UP, wk.COMMA, wk.F1 + 12, wk.LSHIFT, wk.ESCAPE, wk.UNKNOWN]
+    let names = ["Home", "PageUp", ",", "F13", "Shift", "Esc", "Key"]
+    loop i, code in codes[..] { assert(labels.key_label(code as u16) == names[i]) }
+}

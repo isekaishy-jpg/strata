@@ -1,0 +1,297 @@
+//! A range that holds the right answer, whatever was rounded on the way: both its ends go outward, by no more than a
+//! step where the operation rounds. For showing that something cannot happen, or for searching a stretch
+//! without missing anything.
+//!
+//!     let x = interval.of(0.1).add(interval.of(0.2))      // holds 0.3 and the floats around it
+//!     if f(interval.between(0.0, 1.0)).lo > 0.0 { ... }   // f is above 0 on all of 0 to 1
+//!
+//! What stands twice in a formula is taken as two things that know nothing of each other: `x - x` is not 0 but as
+//! wide as twice `x`. A formula with each thing once in it is the narrowest.
+
+use std.math
+
+/// All from `lo` to `hi`, both of them too. No number at all where `lo` is above `hi`: what comes of taking
+/// a root of what is below 0.
+up type Interval = { lo: f64, hi: f64 }
+
+up fn of(x: f64) -> Interval { return Interval { lo: x, hi: x } }
+up fn between(lo: f64, hi: f64) -> Interval { return Interval { lo, hi } }
+up fn all() -> Interval { return Interval { lo: -math.INF, hi: math.INF } }
+up fn none() -> Interval { return Interval { lo: math.INF, hi: -math.INF } }
+
+up fn Interval.is_empty(a: Interval) -> bool { return !(a.lo <= a.hi) }
+up fn Interval.holds(a: Interval, x: f64) -> bool { return a.lo <= x && x <= a.hi }
+/// Whether all of `b` is in it.
+up fn Interval.covers(a: Interval, b: Interval) -> bool { return b.is_empty() || a.lo <= b.lo && b.hi <= a.hi }
+up fn Interval.middle(a: Interval) -> f64 { return a.lo * 0.5 + a.hi * 0.5 }
+/// What both hold.
+up fn Interval.common(a: Interval, b: Interval) -> Interval { return Interval { lo: math.max(a.lo, b.lo), hi: math.min(a.hi, b.hi) } }
+/// The least that holds both.
+up fn Interval.cover(a: Interval, b: Interval) -> Interval {
+    if a.is_empty() { return b }
+    if b.is_empty() { return a }
+    return Interval { lo: math.min(a.lo, b.lo), hi: math.max(a.hi, b.hi) }
+}
+/// Its two halves.
+up fn Interval.halves(a: Interval) -> (Interval, Interval) {
+    let m = math.clamp(a.middle(), a.lo, a.hi)
+    return (Interval { lo: a.lo, hi: m }, Interval { lo: m, hi: a.hi })
+}
+
+// A step down where `off`, the right answer less `x`, is below 0, and a step up where it is above, by the float's
+// bits and with nothing to guess. `x` is neither infinite nor, where `off` is not 0, itself 0.
+fn step_down(x: f64, off: f64) -> f64 {
+    let w = math.f64_to_bits(x) as i64
+    return math.f64_from_bits((w - ((w >> 63) | 1) * (off < 0.0) as i64) as u64)
+}
+fn step_up(x: f64, off: f64) -> f64 {
+    let w = math.f64_to_bits(x) as i64
+    return math.f64_from_bits((w + ((w >> 63) | 1) * (off > 0.0) as i64) as u64)
+}
+// The same where it may be.
+fn down(x: f64, off: f64) -> f64 { return if off < 0.0 || off != off || x == math.INF { math.next_down(x) } else { x } }
+fn high(x: f64, off: f64) -> f64 { return if off > 0.0 || off != off || x == -math.INF { math.next_up(x) } else { x } }
+
+// What a + b lost: exact for all but infinities, where it is NaN or 0.
+fn lost(a: f64, b: f64, s: f64) -> f64 {
+    let t = s - a
+    let e = (a - (s - t)) + (b - t)
+    // An infinite sum of finite numbers is a step too high. Of infinite ones it is right.
+    return if e == e { e } else if math.is_finite(a) && math.is_finite(b) { -s } else { 0.0 }
+}
+up fn Interval.add(a: Interval, b: Interval) -> Interval {
+    if a.is_empty() || b.is_empty() { return none() }
+    let (lo, hi) = (a.lo + b.lo, a.hi + b.hi)
+    if math.is_finite(hi - lo) { return Interval { lo: step_down(lo, lost(a.lo, b.lo, lo)), hi: step_up(hi, lost(a.hi, b.hi, hi)) } }
+    return Interval { lo: down(lo, lost(a.lo, b.lo, lo)), hi: high(hi, lost(a.hi, b.hi, hi)) }
+}
+up fn Interval.neg(a: Interval) -> Interval { return Interval { lo: -a.hi, hi: -a.lo } }
+up fn Interval.sub(a: Interval, b: Interval) -> Interval { return a.add(b.neg()) }
+/// How far from end to end, rounded up.
+up fn Interval.width(a: Interval) -> f64 { return if a.is_empty() { 0.0 } else { a.sub(a).hi } }
+
+// Below this size what a product or quotient lost may itself be lost.
+let SMALL: f64 = 1e-290
+
+// The product of two ends, rounded down and rounded up: 0 times an end that goes on for ever is 0.
+fn product(a: f64, b: f64) -> (f64, f64) {
+    if a == 0.0 || b == 0.0 { return (0.0, 0.0) }
+    let p = a * b
+    if math.is_inf(p) {
+        if math.is_inf(a) || math.is_inf(b) { return (p, p) }
+        return if p > 0.0 { (math.next_down(p), p) } else { (p, math.next_up(p)) }
+    }
+    if math.abs(p) < SMALL { return (math.next_down(p), math.next_up(p)) }
+    let e = math.fma(a, b, -p)
+    return (down(p, e), high(p, e))
+}
+up fn Interval.mul(a: Interval, b: Interval) -> Interval {
+    // The four products of the ends. In the common case the least and the greatest are known before any is rounded.
+    let (w, x, y, z) = (a.lo * b.lo, a.lo * b.hi, a.hi * b.lo, a.hi * b.hi)
+    let least = math.min(math.min(math.abs(w), math.abs(x)), math.min(math.abs(y), math.abs(z)))
+    if least > SMALL && math.is_finite(w + x + y + z) && math.is_finite(w - x) && math.is_finite(y - z) {
+        let lo = math.min(math.min(step_down(w, math.fma(a.lo, b.lo, -w)), step_down(x, math.fma(a.lo, b.hi, -x))), math.min(step_down(y, math.fma(a.hi, b.lo, -y)), step_down(z, math.fma(a.hi, b.hi, -z))))
+        let hi = math.max(math.max(step_up(w, math.fma(a.lo, b.lo, -w)), step_up(x, math.fma(a.lo, b.hi, -x))), math.max(step_up(y, math.fma(a.hi, b.lo, -y)), step_up(z, math.fma(a.hi, b.hi, -z))))
+        return Interval { lo, hi }
+    }
+    if a.is_empty() || b.is_empty() { return none() }
+    let (p, q, r, s) = (product(a.lo, b.lo), product(a.lo, b.hi), product(a.hi, b.lo), product(a.hi, b.hi))
+    return Interval { lo: math.min(math.min(p.0, q.0), math.min(r.0, s.0)), hi: math.max(math.max(p.1, q.1), math.max(r.1, s.1)) }
+}
+
+fn quotient(a: f64, b: f64) -> (f64, f64) {
+    if a == 0.0 || math.is_inf(b) && math.is_finite(a) { return (0.0, 0.0) }
+    let q = a / b
+    if math.is_inf(q) {
+        if math.is_inf(a) || b == 0.0 { return (q, q) }
+        return if q > 0.0 { (math.next_down(q), q) } else { (q, math.next_up(q)) }
+    }
+    if q != q { return (-math.INF, math.INF) }
+    if math.abs(q) < SMALL || math.abs(a) < SMALL { return (math.next_down(q), math.next_up(q)) }
+    // The sign of what is left over tells the side.
+    let left = math.fma(-q, b, a)
+    let e = if b < 0.0 { -left } else { left }
+    return (down(q, e), high(q, e))
+}
+/// Where `b` holds 0 within, it is every number, though the answer is two stretches with a gap; where 0 is one
+/// of its ends, it goes on for ever to one side. By 0 alone there is none.
+up fn Interval.div(a: Interval, b: Interval) -> Interval {
+    if a.is_empty() || b.is_empty() || b.lo == 0.0 && b.hi == 0.0 { return none() }
+    if a.lo == 0.0 && a.hi == 0.0 { return a }
+    if b.lo < 0.0 && b.hi > 0.0 { return all() }
+    // A 0 at an end is taken from the side that the rest is on.
+    let (lo, hi) = (if b.lo == 0.0 { 0.0 } else { b.lo }, if b.hi == 0.0 { -0.0 } else { b.hi })
+    let (p, q, r, s) = (quotient(a.lo, lo), quotient(a.lo, hi), quotient(a.hi, lo), quotient(a.hi, hi))
+    return Interval { lo: math.min(math.min(p.0, q.0), math.min(r.0, s.0)), hi: math.max(math.max(p.1, q.1), math.max(r.1, s.1)) }
+}
+
+/// Of what of it is not below 0.
+up fn Interval.sqrt(a: Interval) -> Interval {
+    if a.is_empty() || a.hi < 0.0 { return none() }
+    let (lo, hi) = (math.sqrt(math.max(a.lo, 0.0)), math.sqrt(a.hi))
+    let small = a.lo < SMALL && a.lo > 0.0
+    return Interval {
+        lo: if lo == 0.0 || lo == math.INF { math.min(lo, math.MAX) } else if small { math.next_down(lo) } else { down(lo, math.fma(-lo, lo, a.lo)) },
+        hi: if hi == math.INF || hi == 0.0 { hi } else if a.hi < SMALL { math.next_up(hi) } else { high(hi, math.fma(-hi, hi, a.hi)) },
+    }
+}
+/// Its square, which is narrower than `a.mul(a)`: both are the same number here.
+up fn Interval.square(a: Interval) -> Interval {
+    if a.is_empty() { return a }
+    let (p, q) = (product(a.lo, a.lo), product(a.hi, a.hi))
+    if a.lo <= 0.0 && a.hi >= 0.0 { return Interval { lo: 0.0, hi: math.max(p.1, q.1) } }
+    return Interval { lo: math.max(math.min(p.0, q.0), 0.0), hi: math.max(p.1, q.1) }
+}
+fn power(x: f64, n: i64) -> Interval {
+    var (p, out, left) = (of(x), of(1.0), n)
+    loop left > 0 {
+        if (left & 1) == 1 { out = out.mul(p) }
+        left >>= 1
+        if left > 0 { p = p.square() }
+    }
+    return out
+}
+/// To a whole power from 0 on.
+up fn Interval.pow(a: Interval, n: i64) -> Interval {
+    assert(n >= 0)
+    if n == 0 { return if a.is_empty() { a } else { of(1.0) } }
+    // An end at a time, since the power of each is a chain of products of numbers of one sign.
+    let (p, q) = (power(a.lo, n), power(a.hi, n))
+    if a.is_empty() { return a }
+    if n % 2 == 1 { return Interval { lo: p.lo, hi: q.hi } }
+    let most = math.max(p.hi, q.hi)
+    if a.lo <= 0.0 && a.hi >= 0.0 { return Interval { lo: 0.0, hi: most } }
+    return Interval { lo: math.min(p.lo, q.lo), hi: most }
+}
+up fn Interval.abs(a: Interval) -> Interval {
+    if a.is_empty() || a.lo >= 0.0 { return a }
+    if a.hi <= 0.0 { return a.neg() }
+    return Interval { lo: 0.0, hi: math.max(-a.lo, a.hi) }
+}
+
+// `std.math`'s functions are within one ulp for every argument; two steps from what they give hold the right answer
+// even where that ulp is the greater one of a power of two.
+fn under(x: f64) -> f64 { return math.next_down(math.next_down(x)) }
+fn over(x: f64) -> f64 { return math.next_up(math.next_up(x)) }
+
+up fn Interval.exp(a: Interval) -> Interval {
+    if a.is_empty() { return a }
+    let (lo, hi) = (math.exp(a.lo), math.exp(a.hi))
+    return Interval {
+        lo: if a.lo == 0.0 { 1.0 } else if a.lo == math.INF { math.INF } else { math.max(under(lo), 0.0) },
+        hi: if a.hi == 0.0 { 1.0 } else if a.hi == -math.INF { 0.0 } else { over(hi) },
+    }
+}
+/// Of what of it is above 0.
+up fn Interval.ln(a: Interval) -> Interval {
+    if a.is_empty() || a.hi <= 0.0 { return none() }
+    return Interval {
+        lo: if a.lo <= 0.0 { -math.INF } else if a.lo == 1.0 { 0.0 } else { under(math.ln(a.lo)) },
+        hi: if a.hi == 1.0 { 0.0 } else { over(math.ln(a.hi)) },
+    }
+}
+up fn Interval.atan(a: Interval) -> Interval {
+    if a.is_empty() { return a }
+    return Interval { lo: if a.lo == 0.0 { 0.0 } else { under(math.atan(a.lo)) }, hi: if a.hi == 0.0 { 0.0 } else { over(math.atan(a.hi)) } }
+}
+
+// Whether a whole number of turns past `at` turns is somewhere in it, and so the greatest value; taken for true
+// where the numbers do not tell.
+fn passes(a: Interval, at: f64) -> bool {
+    let (lo, hi) = (a.lo / math.TAU - at, a.hi / math.TAU - at)
+    let off = 1e-15 * (1.0 + math.max(math.abs(lo), math.abs(hi)))
+    return math.floor(hi + off) >= math.ceil(lo - off)
+}
+fn wave(a: Interval, lo: f64, hi: f64, top: f64, low: f64) -> Interval {
+    if a.is_empty() { return a }
+    if !math.is_finite(a.lo) || !math.is_finite(a.hi) || a.hi - a.lo >= 6.3 { return Interval { lo: -1.0, hi: 1.0 } }
+    return Interval {
+        lo: if passes(a, low) { -1.0 } else { math.max(under(math.min(lo, hi)), -1.0) },
+        hi: if passes(a, top) { 1.0 } else { math.min(over(math.max(lo, hi)), 1.0) },
+    }
+}
+up fn Interval.sin(a: Interval) -> Interval {
+    if a.lo == 0.0 && a.hi == 0.0 { return of(0.0) }
+    return wave(a, math.sin(a.lo), math.sin(a.hi), 0.25, 0.75)
+}
+up fn Interval.cos(a: Interval) -> Interval {
+    if a.lo == 0.0 && a.hi == 0.0 { return of(1.0) }
+    return wave(a, math.cos(a.lo), math.cos(a.hi), 0.0, 0.5)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+test use std.mem
+test use kit.math.number.big
+
+test fn any(r: *rand.Rng) -> f64 {
+    let x = (r.next_f64() - 0.5) * math.ldexp(1.0, r.next_range(-30, 30))
+    return if r.next_range(0, 9) == 0 { math.round(x) } else { x }
+}
+test fn some(r: *rand.Rng) -> Interval {
+    let (x, y) = (any(r), any(r))
+    return Interval { lo: math.min(x, y), hi: math.max(x, y) }
+}
+test fn within(r: *rand.Rng, a: Interval) -> f64 { return math.clamp(a.lo + (a.hi - a.lo) * r.next_f64(), a.lo, a.hi) }
+
+test "the right answer is in it, and the ends are the nearest" {
+    var arena = mem.Arena.pages(1 << 20)
+    defer arena.destroy()
+    var r = rand.Rng.new(181)
+    loop _ in 0..4000 {
+        arena.reset()
+        let (x, y) = (any(&r), any(&r))
+        let (a, b) = (of(x), of(y))
+        let (p, other) = (big.Rational.from_f64(&arena, x), big.Rational.from_f64(&arena, y))
+        assert(p != null && other != null)
+        let q = other
+        var results: [3]Interval = [a.add(b), a.mul(b), a.sub(b)]
+        var rights: [3]big.Rational = [p.add(&q), p.mul(&q), p.sub(&q)]
+        loop i in 0..3 {
+            let (lo, hi) = (big.Rational.from_f64(&arena, results[i].lo), big.Rational.from_f64(&arena, results[i].hi))
+            assert(lo != null && hi != null)
+            assert(lo.compare(&rights[i]) <= 0 && hi.compare(&rights[i]) >= 0 && results[i].hi <= math.next_up(results[i].lo))
+            assert((results[i].lo == results[i].hi) == (lo.compare(&rights[i]) == 0 || hi.compare(&rights[i]) == 0))
+        }
+        if y != 0.0 {
+            let d = a.div(b)
+            let quotient = p.div(&q)
+            assert(quotient != null)
+            let right = quotient
+            let (lo, hi) = (big.Rational.from_f64(&arena, d.lo), big.Rational.from_f64(&arena, d.hi))
+            assert(lo != null && hi != null && lo.compare(&right) <= 0 && hi.compare(&right) >= 0 && d.hi <= math.next_up(d.lo))
+        }
+        let s = of(math.abs(x)).sqrt()
+        assert(s.square().covers(of(math.abs(x))) && s.hi <= math.next_up(s.lo))
+    }
+}
+
+test "every number of the ranges" {
+    var r = rand.Rng.new(182)
+    loop _ in 0..6000 {
+        let (a, b) = (some(&r), some(&r))
+        let (x, y) = (within(&r, a), within(&r, b))
+        assert(a.add(b).holds(x + y) && a.sub(b).holds(x - y) && a.mul(b).holds(x * y) && a.square().holds(x * x) && a.abs().holds(math.abs(x)))
+        if y != 0.0 { assert(a.div(b).holds(x / y)) }
+        assert(a.pow(3).holds(x * x * x) && a.pow(4).holds(x * x * (x * x)) && a.sin().holds(math.sin(x)) && a.cos().holds(math.cos(x)))
+        assert(a.exp().holds(math.exp(x)) && a.atan().holds(math.atan(x)) && a.sqrt().holds(math.sqrt(math.abs(x))) == (x >= 0.0 || a.sqrt().holds(math.sqrt(-x))))
+        if x > 0.0 { assert(a.ln().holds(math.ln(x))) }
+        let (left, right) = a.halves()
+        assert((left.holds(x) || right.holds(x)) && a.covers(left) && left.cover(right) == a)
+    }
+}
+
+test "ends that are 0, or go on for ever" {
+    let up_on = between(0.0, math.INF)
+    assert(up_on.mul(of(0.0)) == of(0.0) && of(1.0).div(between(0.0, 2.0)) == between(0.5, math.INF) && of(1.0).div(between(-2.0, 0.0)) == between(-math.INF, -0.5))
+    assert(of(1.0).div(between(-1.0, 1.0)) == all() && of(1.0).div(of(0.0)).is_empty() && of(-1.0).sqrt().is_empty())
+    assert(of(1.0).div(up_on) == up_on && up_on.add(up_on.neg()) == all() && between(-1.0, 4.0).sqrt() == between(0.0, 2.0))
+    let past = of(math.MAX).add(of(math.MAX))
+    assert(past.lo == math.MAX && past.hi == math.INF && of(1e-200).square().lo >= 0.0 && of(1e-200).square().hi > 0.0)
+    assert(between(0.1, 3.0).sin().hi == 1.0 && between(3.0, 4.0).cos().lo == -1.0 && between(0.0, 100.0).sin() == between(-1.0, 1.0))
+    // x^2 - 2 on 1.5 to 2 is above 0, for certain.
+    assert(between(1.5, 2.0).square().sub(of(2.0)).lo > 0.0 && of(2.0).ln().exp().holds(2.0))
+}

@@ -1,0 +1,338 @@
+use std.testing
+use std.fmt
+use std.mem
+use std.math as m
+use kit.synth.engines as e
+use kit.synth.core as d
+use kit.synth.sampler as sampler
+use kit.synth.graph as graph
+use kit.synth.club as club
+use kit.music.session
+use kit.synth.motion as mo
+use kit.synth.fx as fx
+use kit.music.performance as perf
+use kit.music.mix as mx
+use kit.music.score
+use kit.music.sequencer as seq
+use kit.music.player
+use kit.synth.studio as studio
+
+fn phrase(s: *e.PolySynth, p: e.Patch, x: ^f32) {
+    s.reset()
+    let _ = s.note_on_id(p, 0, 1, 34, 0.86, 0.0)
+    s.render_frames(x, 6000, 0)
+    let _ = s.note_on_id(p, 0, 2, 41, 0.86, 0.0)
+    s.render_frames(^x[12000], 6000, 6000)
+}
+
+fn delta(x: ^f32, y: ^f32, n: i64) -> f64 {
+    var peak = 0.0
+    loop i in 0..n {
+        peak = m.max(peak, m.abs((x[i] - y[i]) as f64))
+    }
+    return peak
+}
+
+test "preset controls actually affect audio, silent envelope and reproducible reset" {
+    var s = e.PolySynth.init(&testing.alloc, 48000, 4)
+    defer s.free()
+    s.fx_enabled = false
+    let x = mem.alloc_array[f32](&testing.alloc, 24000)
+    defer mem.free_array[f32](&testing.alloc, x, 24000)
+    let y = mem.alloc_array[f32](&testing.alloc, 24000)
+    defer mem.free_array[f32](&testing.alloc, y, 24000)
+    let ids = [43, 29, 42, 44, 3]
+    loop j in 0..5 {
+        var p = e.preset_by_index(ids[j])
+        phrase(&s, p, x)
+        phrase(&s, p, y)
+        assert(delta(x, y, 24000) == 0.0)
+        if j == 0 {
+            p.lfo_to_cutoff = 0.0
+        } else {
+            p.glide_s = 0.0
+        }
+        phrase(&s, p, y)
+        assert(delta(x, y, 24000) > 0.0001)
+    }
+    loop i in 0..e.PRESET_COUNT {
+        var p = e.preset_by_index(i)
+        if p.engine == e.EngineKind.Drum {
+            continue
+        }
+        p.amp_env = d.EnvParams { attack_s: 0.0, decay_s: 0.0, sustain: 0.0 }
+        phrase(&s, p, x)
+        loop j in 0..24000 {
+            assert(x[j] == 0.0)
+        }
+    }
+}
+
+test "synthesis round trip and patch response across the entire bank" {
+    var s = e.PolySynth.init(&testing.alloc, 48000, 4)
+    defer s.free()
+    s.fx_enabled = false
+    let x = mem.alloc_array[f32](&testing.alloc, 24000)
+    defer mem.free_array[f32](&testing.alloc, x, 24000)
+    let y = mem.alloc_array[f32](&testing.alloc, 24000)
+    defer mem.free_array[f32](&testing.alloc, y, 24000)
+    loop i in 0..e.PRESET_COUNT {
+        var p = e.preset_by_index(i)
+        let text = p.to_text(&testing.alloc)
+        defer testing.alloc.free(text.ptr, text.len as u64, 8)
+        let q = e.Patch.from_text(text)
+        assert(q.engine == p.engine)
+        assert(q.design.matrix.count == p.design.matrix.count)
+        phrase(&s, p, x)
+        phrase(&s, q, y)
+        if delta(x, y, 24000) >= 0.0001 {
+            fmt.println("Mismatch {} {} {}", i, p.name, delta(x, y, 24000))
+        }
+        assert(delta(x, y, 24000) < 0.0001)
+        var peak = 0.0
+        loop j in 0..24000 {
+            assert(d.is_finite(x[j] as f64))
+            peak = m.max(peak, m.abs(x[j] as f64))
+        }
+        if i >= 50 {
+            if peak <= 0.004 {
+                loop k in 0..4 {
+                    s.render_frames(x, 12000, 12000 * (k + 1))
+                    loop j in 0..24000 {
+                        peak = m.max(peak, m.abs(x[j] as f64))
+                    }
+                }
+            }
+            assert(peak > 0.004 && peak < 1.0)
+        }
+    }
+}
+
+test "outgoing slide, stale note off, gesture fields, ties, prepared bank" {
+    var sc = score.Score.init(&testing.alloc, "gesture", 120.0, 4, 4)
+    defer sc.free()
+    let id = sc.add_track("low", 42, 0, 1.0, 0.0)
+    var lane = seq.SeqLane.init(id, 3, 240)
+    lane.steps[0] = seq.Step { active: true, pitch: 34, slide: true, accent: true, bend_cents: 50.0, macro_end: 0.4 }
+    lane.steps[1] = seq.Step { active: true, pitch: 41 }
+    lane.steps[2] = seq.Step { active: true, pitch: 41, tie: true }
+    lane.emit_to_score(&sc, 0, 720, 1)
+    assert(sc.notes.len == 2 && sc.notes.ptr[1].dur_tick == 480)
+    let data = sc.to_text(&testing.alloc)
+    defer testing.alloc.free(data.ptr, data.len as u64, 8)
+    var read = score.Score.from_text(&testing.alloc, data)
+    defer read.free()
+    let g = perf.gesture(read.notes.ptr[0], 7500, 48000)
+    assert(g.slide && g.accent == 1.0 && g.bend == 50.0 && g.macro_end > 0.39)
+    var s = e.PolySynth.init(&testing.alloc, 48000, 4)
+    defer s.free()
+    let p = perf.resolve(perf.Bank {}, 42, g)
+    let _ = s.note_on_id(p, 0, 1, 34, 0.8, 0.0)
+    s.render_frames(null, 6000, 0)
+    let _ = s.note_on_id(e.preset_by_index(42), 0, 2, 41, 0.8, 0.0)
+    s.note_off_id(1)
+    s.render_frames(null, 5000, 6000)
+    assert(s.active_voice_count == 1)
+    var slot = e.preset_by_index(51)
+    let bank = perf.Bank { slots: &slot as ^e.Patch, first: 42, count: 1 }
+    var mixer = mx.Mixer.init(&testing.alloc, 48000)
+    defer mixer.free()
+    mixer.master_limiter_on = false
+    mixer.bank = bank
+    var n: i64 = 0
+    var k: i64 = 0
+    let x = player.render_score_bank(&testing.alloc, &sc, 48000, 0.0, -1, 0.0, 0.0, false, &n, bank)
+    defer mem.free_array[f32](&testing.alloc, x, n * 2)
+    let y = try mx.render_score_checked(&testing.alloc, &sc, &mixer, 0.0, &k)
+    defer mem.free_array[f32](&testing.alloc, y, k * 2)
+    assert(n == k && delta(x, y, n * 2) < 0.00001)
+}
+
+test "mixer silence, isolation, alignment, invalid routing, expandable automation" {
+    var m0 = mx.Mixer.init(&testing.alloc, 48000)
+    defer m0.free()
+    m0.master_limiter_on = false
+    m0.strips[0].active = true
+    m0.strips[0].eq_mid_db = 9.0
+    try m0.compile_routing()
+    var inputs = [d.Stereo {}; 16]
+    var out = d.Stereo {}
+    inputs[0].l = 0.8
+    m0.process_sample(^inputs[0], &out, null)
+    m0.clear_state()
+    inputs[0].l = 0.0
+    m0.process_sample(^inputs[0], &out, null)
+    assert(out.l == 0.0 && fx.diode_clip(d.Stereo {}, 5.0).l == 0.0)
+    m0.strips[0].eq_mid_db = 0.0
+    m0.strips[1].active = true
+    m0.strips[1].solo = true
+    m0.strips[0].send_pre[3] = true
+    m0.strips[0].send_lvl[3] = 1.0
+    try m0.compile_routing()
+    inputs[0].l = 0.2
+    m0.process_sample(^inputs[0], &out, null)
+    assert(out.l == 0.0)
+    m0.strips[0].send_lvl[3] = 0.0
+    m0.strips[1].solo = false
+    var rack = studio.Rack { factor: 4 }
+    m0.strips[1].insert = &rack
+    try m0.compile_routing()
+    m0.clear_state()
+    loop i in 0..64 {
+        inputs[0].l = if i == 0 { 0.3 } else { 0.0 }
+        inputs[1].l = -inputs[0].l
+        m0.process_sample(^inputs[0], &out, null)
+        assert(m.abs(out.l) < 1.0e-10)
+    }
+    m0.strips[1].sidechain_strip = 1
+    var sc = score.Score.init(&testing.alloc, "bad", 120.0, 4, 4)
+    defer sc.free()
+    var n: i64 = 0
+    var rejected = false
+    var dummy: f32 = 0.0
+    let _ = mx.render_score_checked(&testing.alloc, &sc, &m0, 0.0, &n) catch |err0| {
+        assert(err0 == mx.MixErr.CycleDetected)
+        rejected = true
+        &dummy as ^f32
+    }
+    assert(rejected && n == 0)
+    var buf = [mx.AutoPoint {}; 96]
+    var a = mx.AutoLane.external(^buf[0], 96)
+    loop i in 0..96 {
+        a.add(i * 2, i as f64, mx.CurveKind.Step)
+    }
+    assert(!a.try_add(200, 1.0, mx.CurveKind.Step))
+    assert(a.eval(144) == 72.0 && a.eval(147) == 73.0)
+    a.add(190, 0.2, mx.CurveKind.Step)
+    assert(a.eval(190) == 0.2)
+}
+
+test "sample boundaries, exclusive ends, short loops, large steps and round robin" {
+    var bank = sampler.SampleBank.init(&testing.alloc)
+    defer bank.free()
+    var data = sampler.SampleData.init_zeros(&testing.alloc, 8, 1, 48000)
+    let buf = data.samples
+    if buf == null {
+        assert(false)
+        return
+    }
+    loop i in 0..8 {
+        buf[i] = i as f32
+    }
+    let _ = bank.add_sample(data)
+    let _ = bank.add_region(sampler.SampleRegion { end_frame: 4 })
+    let _ = bank.add_region(sampler.SampleRegion { loop_mode: sampler.LoopMode.Forward, loop_start: 1, loop_end: 4 })
+    let _ = bank.add_region(sampler.SampleRegion { loop_mode: sampler.LoopMode.PingPong, loop_start: 1, loop_end: 4 })
+    var cur = sampler.SamplerCursor {}
+    cur.start(&bank, 0, 60, 48000.0)
+    loop i in 0..4 {
+        assert(cur.next(&bank).l == i as f64)
+    }
+    assert(cur.done && cur.next(&bank).l == 0.0)
+    cur.start(&bank, 1, 60, 48000.0)
+    cur.pos = 3.5
+    assert(cur.next(&bank).l == 2.0)
+    loop j in 1..3 {
+        cur.start(&bank, j, 60, 48000.0)
+        cur.rate = 17.25
+        loop i in 0..40 {
+            let x = cur.next(&bank)
+            assert(x.l <= 3.0 && x.l >= 0.0 && cur.pos >= 1.0 && cur.pos < 4.0)
+        }
+    }
+}
+
+test "four operator routing and independent scanning oscillator banks" {
+    var s = e.PolySynth.init(&testing.alloc, 48000, 4)
+    defer s.free()
+    s.fx_enabled = false
+    let x = mem.alloc_array[f32](&testing.alloc, 24000)
+    defer mem.free_array[f32](&testing.alloc, x, 24000)
+    let y = mem.alloc_array[f32](&testing.alloc, 24000)
+    defer mem.free_array[f32](&testing.alloc, y, 24000)
+    var p = e.preset_by_index(11)
+    p.fm_algo = 6
+    p.routing.feedback[2] = 0.21
+    phrase(&s, p, x)
+    p.routing.edge[0] = 0.0
+    phrase(&s, p, y)
+    assert(delta(x, y, 24000) > 0.001)
+    let txt = p.to_text(&testing.alloc)
+    defer testing.alloc.free(txt.ptr, txt.len as u64, 8)
+    let q = e.Patch.from_text(txt)
+    phrase(&s, q, x)
+    assert(delta(x, y, 24000) < 0.00001)
+    var frames = [s.wt_a, s.wt_b, s.wt_a]
+    var series = mo.Frames { data: ^frames[0], count: 3 }
+    p = e.preset_by_index(71)
+    p.stack_b.table = &series
+    p.stack_b.ratio = 2.57
+    p.sync_b = true
+    phrase(&s, p, x)
+    p.stack_b.scan = 0.95
+    phrase(&s, p, y)
+    assert(delta(x, y, 24000) > 0.001)
+    var g = graph.GraphBuilder.init()
+    let osc = try g.add(graph.NodeSpec { kind: graph.NodeKind.Wavetable, frames: &series, v0: 72.0, v2: 0.37 })
+    let a = try g.add(graph.NodeSpec { kind: graph.NodeKind.CrossPhase, in1: osc, v0: 147.0, v2: 0.4 })
+    let b = try g.add(graph.NodeSpec { kind: graph.NodeKind.Wavefold, in0: a, v0: 3.0 })
+    let c = try g.add(graph.NodeSpec { kind: graph.NodeKind.FilterMorph, in0: b, in2: osc, v0: 1200.0, v1: 0.8 })
+    let _ = try g.add(graph.NodeSpec { kind: graph.NodeKind.OutStereo, in0: c })
+    var plan = try graph.compile(&testing.alloc, &g, 48000)
+    defer plan.free()
+    var runner = graph.ModularSynth.init(&plan)
+    runner.render_frames(x, 12000, 0)
+    try runner.reset_to(0)
+    runner.render_frames(y, 12000, 0)
+    assert(delta(x, y, 24000) == 0.0)
+}
+
+test "duck envelope keys, solo and aligned strip, group and effects prints" {
+    var sess = club.Session.init(12000, 100.0, 0.0)
+    defer sess.free()
+    var alt = [0.0 as f32; 12000]
+    club.key_trigger(&sess, 0.0, 0.9)
+    club.pump_into(&sess, ^alt[0], club.Pump { hold: 100, recovery: 1600 }, 0.0, 0.9)
+    assert(alt[3100] == 0.0 && sess.key[3100] > 0.89)
+    var mx1 = mx.Mixer.init(&testing.alloc, 48000)
+    defer mx1.free()
+    mx1.master_limiter_on = false
+    mx1.strips[0].group_idx = 0
+    mx1.strips[0].send_lvl[3] = 0.24
+    var rack = studio.Rack { factor: 4 }
+    mx1.strips[0].insert = &rack
+    var io = session.Print {}
+    io.inputs[0] = &sess.drums
+    io.strips[0] = &sess.sub
+    io.groups[0] = &sess.growl
+    io.returns[3] = &sess.air
+    sess.drums.a[0] = 0.41
+    try io.render(&mx1, sess.hook)
+    assert(sess.hook.a[0] > 0.41 && sess.sub.a[0] == sess.growl.a[0])
+    loop i in 0..24000 {
+        assert(m.abs((sess.growl.a[i] + sess.air.a[i] - sess.hook.a[i]) as f64) < 0.000001)
+    }
+}
+
+test "spectral import, wrapped phase morphing and high pitch harmonic limit" {
+    var x = [0.0; 256]
+    loop i in 0..256 {
+        let u = d.TAU * i as f64 / 256.0
+        x[i] = m.sin(u + 0.75 * d.PI) + 0.6 * m.cos(2.0 * u)
+    }
+    var a = d.Spectrum.from_cycle(x[0..256])
+    assert(m.abs(a.phases[0] - 0.75 * d.PI) < 0.000001)
+    var b = d.Spectrum {}
+    b.amps[0] = 1.0
+    b.phases[0] = -0.75 * d.PI
+    var mid = a.morph(&b, 0.5)
+    assert(m.abs(mid.amps[1] - 0.3) < 0.000001)
+    assert(m.abs(mid.phases[1] - d.PI * 0.5) < 0.000001)
+    assert(m.abs(mid.phases[0] - d.PI) < 0.000001)
+    var w = d.WaveFrame.init(&testing.alloc)
+    defer w.free()
+    w.build_spectrum(&mid)
+    assert(w.sample(0.0, 150.0, 48000.0) > 0.15)
+    assert(m.abs(w.sample(0.0, 14000.0, 48000.0)) < 0.000001)
+    assert(w.sample(0.25, 14000.0, 48000.0) < -0.999)
+}

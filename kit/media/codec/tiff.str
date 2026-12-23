@@ -1,9 +1,13 @@
-//! TIFF 6 pictures of 8 or 16-bit integers, or half or full floats, with one to four channels.
+//! TIFF 6 and BigTIFF pictures of 8 or 16-bit integers, or half or full floats, with one to four channels.
 //! The writer makes strips, plain or Deflate. The reader takes strips and tiles of either byte order,
-//! plain, LZW, Deflate or PackBits, with either predictor and with channels together or apart.
+//! plain, LZW, Deflate or PackBits, with either predictor and with channels together or apart. It also takes a
+//! color map, integers of 32 bits and floats of 64, which become full floats.
+//! `survey` reads elevation data, which may also be signed or have 32 bits or 64-bit floats, with what a
+//! GeoTIFF says of it.
 use std.bin
 use std.math
 use std.mem
+use std.num
 use std.vec
 use kit.compress.zlib
 use kit.media.raster
@@ -120,8 +124,71 @@ type Field = { kind: i64 = 0, count: i64 = 0, at: i64 = 0 }
 
 fn Field.get(f: Field, b: []u8, big: bool, i: i64) -> i64 {
     if i < 0 || i >= f.count { return -1 }
-    let size: i64 = if f.kind == 3 { 2 } else if f.kind == 4 { 4 } else { 1 }
+    let size: i64 = if f.kind == 3 { 2 } else if f.kind == 4 { 4 } else if f.kind == 16 { 8 } else { 1 }
     return whole(b, big, f.at + i * size, size)
+}
+
+// Where the entries of the first directory are. In a BigTIFF, places and numbers of values have 8 bytes.
+type Directory = { first: i64, count: i64, long: bool }
+
+fn Directory.step(d: Directory) -> i64 { return if d.long { 20 } else { 12 } }
+
+/// What an entry has: its kind, how many values, and where they are, which is -1 if that is not known.
+fn Directory.field(d: Directory, b: []u8, big: bool, i: i64) -> Field {
+    let at = d.first + i * d.step()
+    let wide: i64 = if d.long { 8 } else { 4 }
+    let kind = whole(b, big, at + 2, 2)
+    let n = whole(b, big, at + 4, wide)
+    let size: i64 = if kind == 3 || kind == 8 { 2 } else if kind == 4 || kind == 9 || kind == 11 { 4 } else if kind == 5 || kind == 10 || kind == 12 || kind >= 16 { 8 } else { 1 }
+    if n < 1 || n > b.len / size { return Field { kind, count: n, at: -1 } }
+    return Field { kind, count: n, at: if n * size <= wide { at + 4 + wide } else { whole(b, big, at + 4 + wide, wide) } }
+}
+
+fn directory(b: []u8, big: bool) -> Directory ! TiffErr {
+    let magic = whole(b, big, 2, 2)
+    if magic != 42 && magic != 43 { return err(TiffErr.Corrupt) }
+    let long = magic == 43
+    if long && (whole(b, big, 4, 2) != 8 || whole(b, big, 6, 2) != 0) { return err(TiffErr.Corrupt) }
+    let at = whole(b, big, if long { 8 } else { 4 }, if long { 8 } else { 4 })
+    let count = whole(b, big, at, if long { 8 } else { 2 })
+    let d = Directory { first: at + (if long { 8 } else { 2 }), count, long }
+    if count < 1 || count > 65535 || d.first + count * d.step() + (if long { 8 } else { 4 }) > b.len { return err(TiffErr.Corrupt) }
+    return ok(d)
+}
+
+/// The entry of the first directory with this number, and whether the file has its high bytes first.
+fn numbered(b: []u8, id: i64) -> (Field, bool) {
+    let none = Field { at: -1 }
+    if b.len < 8 || b[0] != b[1] || (b[0] != 'I' && b[0] != 'M') { return (none, false) }
+    let big = b[0] == 'M'
+    let d = directory(b, big) catch { return (none, big) }
+    loop i in 0..d.count {
+        if whole(b, big, d.first + i * d.step(), 2) == id { return (d.field(b, big, i), big) }
+    }
+    return (none, big)
+}
+
+/// The first whole number of an entry, or -1 if the file has no such entry. Exif is written as a TIFF, so this is
+/// for the Exif of other formats too.
+up fn tag_number(b: []u8, id: i64) -> i64 {
+    let (f, big) = numbered(b, id)
+    return if f.kind == 1 || f.kind == 3 || f.kind == 4 || f.kind == 16 { f.get(b, big, 0) } else { -1 }
+}
+
+/// The bytes of an entry that is made of bytes, or null.
+up fn tag_bytes(b: []u8, id: i64) -> ?[]u8 {
+    let (f, _) = numbered(b, id)
+    if (f.kind != 1 && f.kind != 7) || f.at < 0 || f.at + f.count > b.len { return null }
+    return b[f.at..f.at + f.count]
+}
+
+/// How a file is packed, as the number that the format has for it, or -1 if the file is not sound. It is for
+/// those who ask another reader about what this one does not know.
+up fn packing(b: []u8) -> i64 {
+    if b.len < 8 || b[0] != b[1] || (b[0] != 'I' && b[0] != 'M') { return -1 }
+    _ = directory(b, b[0] == 'M') catch { return -1 }
+    let (f, big) = numbered(b, 259)
+    return if f.count > 0 { f.get(b, big, 0) } else { 1 }
 }
 
 fn unpack_bits(b: []u8, out: ^u8, size: i64) -> bool {
@@ -195,36 +262,37 @@ fn unpack_lzw(b: []u8, out: ^u8, size: i64) -> bool {
     return true
 }
 
-/// Decode the first picture of a file, with the channels and depth it has.
-up fn decode(b: []u8, alloc: mem.Allocator) -> raster.Raster ! TiffErr {
+// The numbers of a file as they are stored, in the byte order of the machine. `format` is 1 for whole
+// numbers, 2 for signed ones and 3 for floats.
+// `map` is where the colors are if the numbers are places in it. `multiplied` says that colors are already dimmed
+// by their alpha, and `inverted` that 0 is white.
+type Stored = { width: i64, height: i64, channels: i64, bits: i64, format: i64, data: []u8, map: Field, multiplied: bool, inverted: bool }
+
+fn depth_of(bits: i64, float: bool) -> raster.Depth {
+    return if bits == 8 { raster.Depth.U8 } else if bits == 32 { raster.Depth.F32 } else if float { raster.Depth.F16 } else { raster.Depth.U16 }
+}
+
+fn read(b: []u8, alloc: mem.Allocator) -> Stored ! TiffErr {
     if b.len < 8 || b[0] != b[1] || (b[0] != 'I' && b[0] != 'M') { return err(TiffErr.Corrupt) }
     let big = b[0] == 'M'
-    let magic = whole(b, big, 2, 2)
-    if magic == 43 { return err(TiffErr.Unsupported) }
-    if magic != 42 { return err(TiffErr.Corrupt) }
-    let directory = whole(b, big, 4, 4)
-    let count = whole(b, big, directory, 2)
-    if count < 1 || directory + 2 + count * 12 + 4 > b.len { return err(TiffErr.Corrupt) }
-    let names: [17]i64 = [256, 257, 258, 259, 262, 273, 277, 278, 279, 284, 317, 322, 323, 324, 325, 339, 266]
-    var fields: [17]Field = [Field {}; 17]
-    loop i in 0..count {
-        let at = directory + 2 + i * 12
-        let tag = whole(b, big, at, 2)
+    let d = try directory(b, big)
+    let names: [19]i64 = [256, 257, 258, 259, 262, 273, 277, 278, 279, 284, 317, 322, 323, 324, 325, 339, 266, 338, 320]
+    var fields: [19]Field = [Field {}; 19]
+    loop i in 0..d.count {
+        let tag = whole(b, big, d.first + i * d.step(), 2)
         if tag < 0 { return err(TiffErr.Corrupt) }
-        loop k in 0..17 {
+        loop k in 0..19 {
             if names[k] != tag { continue }
-            let kind = whole(b, big, at + 2, 2)
-            let n = whole(b, big, at + 4, 4)
-            if kind != 1 && kind != 3 && kind != 4 { return err(TiffErr.Unsupported) }
-            let total = n * (if kind == 3 { 2 } else if kind == 4 { 4 } else { 1 })
-            if n < 1 || total > b.len { return err(TiffErr.Corrupt) }
-            fields[k] = Field { kind, count: n, at: if total <= 4 { at + 8 } else { whole(b, big, at + 8, 4) } }
+            let f = d.field(b, big, i)
+            if f.kind != 1 && f.kind != 3 && f.kind != 4 && f.kind != 16 { return err(TiffErr.Unsupported) }
+            if f.at < 0 { return err(TiffErr.Corrupt) }
+            fields[k] = f
         }
     }
     // What a file may leave out has a value the format gives it.
-    var v: [17]i64 = [0; 17]
-    let missing: [17]i64 = [-1, -1, 1, 1, 1, 0, 1, 0xffffffff, 0, 1, 1, 0, 0, 0, 0, 1, 1]
-    loop k in 0..17 { v[k] = if fields[k].count == 0 { missing[k] } else { fields[k].get(b, big, 0) } }
+    var v: [19]i64 = [0; 19]
+    let missing: [19]i64 = [-1, -1, 1, 1, 1, 0, 1, 0xffffffff, 0, 1, 1, 0, 0, 0, 0, 1, 1, 0, 0]
+    loop k in 0..19 { v[k] = if fields[k].count == 0 { missing[k] } else { fields[k].get(b, big, 0) } }
     let w = v[0]
     let h = v[1]
     let channels = v[6]
@@ -234,9 +302,12 @@ up fn decode(b: []u8, alloc: mem.Allocator) -> raster.Raster ! TiffErr {
     let float = v[15] == 3
     if w < 1 || h < 1 || channels < 1 { return err(TiffErr.Corrupt) }
     if w > 16384 || h > 16384 { return err(TiffErr.TooLarge) }
-    if channels > 4 || v[4] < 0 || v[4] > 2 || v[16] != 1 || (v[15] != 1 && v[15] != 3) { return err(TiffErr.Unsupported) }
+    let mapped = v[4] == 3
+    if channels > 4 || v[4] < 0 || v[4] > 3 || v[16] != 1 || v[15] < 1 || v[15] > 3 { return err(TiffErr.Unsupported) }
+    if mapped && (channels != 1 || bits != 8 || v[15] != 1) { return err(TiffErr.Unsupported) }
+    if mapped && (fields[18].kind != 3 || fields[18].count != 768 || whole(b, big, fields[18].at + 1534, 2) < 0) { return err(TiffErr.Corrupt) }
     loop i in 1..fields[2].count { if fields[2].get(b, big, i) != bits { return err(TiffErr.Unsupported) } }
-    if !(bits == 16 || (bits == 8 && !float) || (bits == 32 && float)) { return err(TiffErr.Unsupported) }
+    if !(bits == 16 || (bits == 8 && !float) || bits == 32 || (bits == 64 && float)) { return err(TiffErr.Unsupported) }
     if compression != 1 && compression != 5 && compression != 8 && compression != 32946 && compression != 32773 { return err(TiffErr.Unsupported) }
     if predictor < 1 || predictor > 3 || (predictor == 2 && float) || (predictor == 3 && !float) { return err(TiffErr.Unsupported) }
     let size = bits / 8
@@ -254,7 +325,6 @@ up fn decode(b: []u8, alloc: mem.Allocator) -> raster.Raster ! TiffErr {
     if offsets.count < across * down * planes || lengths.count < across * down * planes { return err(TiffErr.Corrupt) }
     let row = bw * together * size
     if row * bh > 1 << 30 { return err(TiffErr.TooLarge) }
-    let depth = if bits == 8 { raster.Depth.U8 } else if bits == 32 { raster.Depth.F32 } else if float { raster.Depth.F16 } else { raster.Depth.U16 }
     let whole_size = w * h * channels * size
     let memory = mem.try_alloc_bytes(alloc, whole_size)
     if memory == null { return err(TiffErr.Allocation) }
@@ -276,17 +346,18 @@ up fn decode(b: []u8, alloc: mem.Allocator) -> raster.Raster ! TiffErr {
         let packed_len = lengths.get(b, big, k)
         if from < 0 || packed_len < 0 || from > b.len - packed_len { return err(TiffErr.Corrupt) }
         let body = b[from..from + packed_len]
-        if compression == 1 {
-            if packed_len < total { return err(TiffErr.Corrupt) }
-            mem.copy_bytes(work, body.ptr, total)
-        } else if compression == 5 {
-            if !unpack_lzw(body, work, total) { return err(TiffErr.Corrupt) }
-        } else if compression == 32773 {
-            if !unpack_bits(body, work, total) { return err(TiffErr.Corrupt) }
-        } else {
-            var plain = zlib.decompress_exact(body, total, &mem.heap) catch { return err(TiffErr.Corrupt) }
-            defer plain.free()
-            mem.copy_bytes(work, plain.ptr, total)
+        match compression {
+            1 => {
+                if packed_len < total { return err(TiffErr.Corrupt) }
+                mem.copy_bytes(work, body.ptr, total)
+            }
+            5 => { if !unpack_lzw(body, work, total) { return err(TiffErr.Corrupt) } }
+            32773 => { if !unpack_bits(body, work, total) { return err(TiffErr.Corrupt) } }
+            _ => {
+                var plain = zlib.decompress_exact(body, total, &mem.heap) catch { return err(TiffErr.Corrupt) }
+                defer plain.free()
+                mem.copy_bytes(work, plain.ptr, total)
+            }
         }
         loop y in 0..math.min(lines, h - top) {
             let p = ^work[y * row]
@@ -301,6 +372,9 @@ up fn decode(b: []u8, alloc: mem.Allocator) -> raster.Raster ! TiffErr {
             }
             if predictor == 2 && size == 1 {
                 loop i in together..row { p[i] = p[i] +% p[i - together] }
+            } else if predictor == 2 && size == 4 {
+                let q = p as ^u32
+                loop i in together..row / 4 { q[i] = q[i] +% q[i - together] }
             } else if predictor == 2 {
                 let q = p as ^u16
                 loop i in together..row / 2 { q[i] = q[i] +% q[i - together] }
@@ -319,8 +393,155 @@ up fn decode(b: []u8, alloc: mem.Allocator) -> raster.Raster ! TiffErr {
             }
         }
     }
-    if v[4] == 0 && !float { loop i in 0..whole_size { out[i] = 255 - out[i] } }
-    return ok(raster.Raster { width: w, height: h, channels, depth, data: out[0..whole_size] })
+    return ok(Stored {
+        width: w,
+        height: h,
+        channels,
+        bits,
+        format: v[15],
+        data: out[0..whole_size],
+        map: if mapped { fields[18] } else { Field {} },
+        multiplied: v[17] == 1 && (channels == 4 || channels == 2),
+        inverted: v[4] == 0 && !float,
+    })
+}
+
+fn double(b: []u8, big: bool, at: i64) -> f64 {
+    var v: u64 = 0
+    loop i in 0..8 { v = v | (b[at + (if big { 7 - i } else { i })] as u64 << (8 * i) as u64) }
+    return math.f64_from_bits(v)
+}
+
+// Colors that were dimmed by their alpha, as they were before.
+fn undim(r: *raster.Raster) {
+    let size = r.depth.bytes()
+    let n = r.channels
+    let p = r.data.ptr
+    loop i in 0..r.width * r.height {
+        let at = i * n * size
+        let alpha = raster.sample(^p[at + (n - 1) * size], r.depth)
+        if !(alpha > 0.0) || alpha == 1.0 { continue }
+        loop c in 0..n - 1 {
+            let q = ^p[at + c * size]
+            let v = raster.sample(q, r.depth) / alpha
+            match r.depth {
+                U8 => { q[0] = math.round(math.min(v, 1.0) * 255.0) as u8 }
+                U16 => { (q as ^u16)[0] = math.round(math.min(v, 1.0) * 65535.0) as u16 }
+                F16 => { (q as ^u16)[0] = raster.to_half(v as f32) }
+                F32 => { (q as ^f32)[0] = v as f32 }
+            }
+        }
+    }
+}
+
+/// Decode the first picture of a file, with the channels and depth it has. A color map gives RGB, and numbers of
+/// 32 bits or more give F32. Colors are not dimmed by their alpha, whatever the file has.
+up fn decode(b: []u8, alloc: mem.Allocator) -> raster.Raster ! TiffErr {
+    let r = try read(b, alloc)
+    let count = r.width * r.height * r.channels
+    let held = r.data.len as u64
+    if r.format == 2 {
+        alloc.free(r.data.ptr, held, 8)
+        return err(TiffErr.Unsupported)
+    }
+    if r.inverted { loop i in 0..r.data.len { r.data[i] = 255 - r.data[i] } }
+    var out = raster.Raster { width: r.width, height: r.height, channels: r.channels, depth: depth_of(r.bits, r.format == 3), data: r.data }
+    let mapped = r.map.count > 0
+    if mapped || r.bits == 64 || (r.bits == 32 && r.format == 1) {
+        let size = count * (if mapped { 3 } else { 4 })
+        let memory = mem.try_alloc_bytes(alloc, size)
+        if memory == null {
+            alloc.free(r.data.ptr, held, 8)
+            return err(TiffErr.Allocation)
+        }
+        let p: ^u8 = memory
+        if mapped {
+            // All the reds of the map come first, then the greens and the blues.
+            var colors: [768]u8 = [0; 768]
+            loop i in 0..768 { colors[i] = ((r.map.get(b, b[0] == 'M', i) * 255 + 32767) / 65535) as u8 }
+            loop i in 0..count { loop c in 0..3 { p[i * 3 + c] = colors[c * 256 + r.data[i] as i64] } }
+            out.channels = 3
+        } else {
+            let to = p as ^f32
+            loop i in 0..count {
+                to[i] = if r.bits == 64 { double(r.data, false, i * 8) as f32 } else { ((r.data.ptr as ^u32)[i] as f64 / 4294967295.0) as f32 }
+            }
+            out.depth = raster.Depth.F32
+        }
+        alloc.free(r.data.ptr, held, 8)
+        out.data = p[0..size]
+    }
+    if r.multiplied { undim(&out) }
+    return ok(out)
+}
+
+/// Elevation data. `numbers` has one channel, the first of the file.
+up type Survey = {
+    numbers: raster.Raster,
+    /// The numbers are floats that are what the file says. Otherwise they are a share of the most that fits, as
+    /// in any picture.
+    plain: bool,
+    /// Metres from one number to the next, or 0 if it is not known. From degrees it is close to that.
+    step: f64 = 0.0,
+    /// The number that stands for no data.
+    nothing: ?f64 = null,
+}
+
+// The place of a tag's values and their number, if they are of this kind.
+fn tagged(b: []u8, big: bool, wanted: i64, kind: i64, size: i64) -> (i64, i64) {
+    let d = directory(b, big) catch { return (0, 0) }
+    loop i in 0..d.count {
+        if whole(b, big, d.first + i * d.step(), 2) != wanted { continue }
+        let f = d.field(b, big, i)
+        if f.kind != kind { continue }
+        return if f.at < 0 || f.at > b.len - f.count * size { (0, 0) } else { (f.at, f.count) }
+    }
+    return (0, 0)
+}
+
+/// Read a file as elevation. Signed numbers, floats and everything in a GeoTIFF are plain.
+up fn survey(b: []u8, alloc: mem.Allocator) -> Survey ! TiffErr {
+    let r = try read(b, alloc)
+    let big = b[0] == 'M'
+    let (scale, scales) = tagged(b, big, 33550, 12, 8)
+    let placed = scales >= 2
+    var step = if placed { math.abs(double(b, big, scale + 8)) } else { 0.0 }
+    let (keys, shorts) = tagged(b, big, 34735, 3, 2)
+    loop i in 1..shorts / 4 {
+        // The kind of model: 2 is degrees of latitude.
+        if whole(b, big, keys + i * 8, 2) == 1024 && whole(b, big, keys + i * 8 + 6, 2) == 2 { step *= 111320.0 }
+    }
+    if !(step > 0.0 && step < 1000000.0) { step = 0.0 }
+    var nothing: ?f64 = null
+    let (text_at, letters) = tagged(b, big, 42113, 2, 1)
+    if letters > 1 {
+        var n = letters
+        loop n > 0 && (b[text_at + n - 1] == 0 || b[text_at + n - 1] == ' ') { n -= 1 }
+        let said = num.parse_f64(b[text_at..text_at + n] as str) catch { math.NAN }
+        if said == said { nothing = said }
+    }
+    let count = r.width * r.height
+    let plain = r.format != 1 || placed
+    let memory = mem.try_alloc_bytes(alloc, count * 4)
+    if memory == null { return err(TiffErr.Allocation) }
+    let out: ^u8 = memory
+    let to = out as ^f32
+    let size = r.bits / 8
+    let most = if r.bits == 32 { 4294967295.0 } else { ((1 << r.bits) - 1) as f64 }
+    loop i in 0..count {
+        let p = ^r.data[i * r.channels * size]
+        var x: f64 = 0.0
+        if r.format == 3 {
+            x = if size == 8 { double(r.data, false, i * r.channels * size) } else { raster.sample(p, depth_of(r.bits, true)) }
+        } else {
+            var v: i64 = 0
+            loop j in 0..size { v = v | (p[j] as i64 << (8 * j)) }
+            if r.format == 2 && v >= 1 << (r.bits - 1) { v -= 1 << r.bits }
+            x = if plain { v as f64 } else { v as f64 / most }
+        }
+        to[i] = x as f32
+    }
+    return ok(Survey { numbers: raster.Raster { width: r.width, height: r.height, channels: 1, depth: raster.Depth.F32, data: out[0..count * 4] }, plain, step, nothing })
 }
 
 test fn number(b: []u8, at: i64, size: i64) -> i64 {
@@ -336,7 +557,7 @@ test "a tiff has its directory where the header says, in ascending order" {
     loop i in 0..70 * 130 * 8 { bytes[i] = (i * 7 % 256) as u8 }
     var r = raster.Raster { width: 70, height: 130, channels: 4, depth: raster.Depth.U16, data: bytes[0..70 * 130 * 8] }
     loop level in 0..3 {
-        let f = encode(&r, level, &arena) catch { panic("encode") }
+        let f = try encode(&r, level, &arena)
         let b = f.ptr[0..f.len]
         let at = number(b, 4, 4)
         let count = number(b, at, 2)
@@ -361,8 +582,8 @@ test "what the writer makes, the reader gives back, and a cut file is refused" {
         loop d in 0..4 {
             var r = raster.Raster { width: 70, height: 130, channels: n, depth: depths[d], data: bytes[0..70 * 130 * n * depths[d].bytes()] }
             loop level in 0..2 {
-                let f = encode(&r, level * 6, &arena) catch { panic("encode") }
-                let back = decode(f.ptr[0..f.len], &arena) catch { panic("decode") }
+                let f = try encode(&r, level * 6, &arena)
+                let back = try decode(f.ptr[0..f.len], &arena)
                 assert(back.channels == n && back.depth == r.depth && back.data as str == r.data as str)
                 loop cut in 1..40 {
                     _ = decode(f.ptr[0..f.len - cut * 5], &arena) catch { continue }
@@ -371,4 +592,86 @@ test "what the writer makes, the reader gives back, and a cut file is refused" {
             }
         }
     }
+}
+
+test "elevation keeps its sign and its unit" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    let bytes = mem.alloc_bytes(&arena, 8)
+    let q = bytes as ^u16
+    q[0] = 65535
+    q[1] = 300
+    q[2] = 0
+    q[3] = 32768
+    var r = raster.Raster { width: 2, height: 2, channels: 1, depth: raster.Depth.U16, data: bytes[0..8] }
+    let f = encode(&r, 0, &arena) catch { panic("a good file was refused") }
+    var b = f.ptr[0..f.len]
+    let shares = survey(b, &arena) catch { panic("a good file was refused") }
+    assert(!shares.plain && shares.step == 0.0 && shares.nothing == null && (shares.numbers.data.ptr as ^f32)[0] == 1.0)
+    // The same bytes, called signed.
+    let at = number(b, 4, 4)
+    loop i in 0..number(b, at, 2) {
+        if number(b, at + 2 + i * 12, 2) == 339 { b[at + 2 + i * 12 + 8] = 2 }
+    }
+    let signed = survey(b, &arena) catch { panic("a good file was refused") }
+    let v = signed.numbers.data.ptr as ^f32
+    assert(signed.plain && v[0] == -1.0 && v[1] == 300.0 && v[2] == 0.0 && v[3] == -32768.0)
+    var refused = false
+    _ = decode(b, &arena) catch |e| { refused = e == TiffErr.Unsupported; raster.Raster { width: 0, height: 0, channels: 1, depth: raster.Depth.U8, data: b[0..0] } }
+    assert(refused)
+}
+
+test fn put(p: ^u8, at: i64, v: i64, n: i64) {
+    loop i in 0..n { p[at + i] = ((v >> (8 * i)) & 255) as u8 }
+}
+
+// A TIFF of 2 by 1 with these entries of tag, kind, count and value, and then `rest`, from 200 on.
+test fn small(big_file: bool, entries: [][4]i64, rest: []u8) -> [1800]u8 {
+    var b: [1800]u8 = [0; 1800]
+    b[0] = 'I'
+    b[1] = 'I'
+    put(^b[0], 2, if big_file { 43 } else { 42 }, 2)
+    put(^b[0], 4, 8, 4)
+    if big_file { put(^b[0], 8, 16, 8) }
+    let from: i64 = if big_file { 16 } else { 8 }
+    put(^b[0], from, entries.len, 2)
+    loop i in 0..entries.len {
+        let at = from + (if big_file { 8 + i * 20 } else { 2 + i * 12 })
+        put(^b[0], at, entries[i][0], 2)
+        put(^b[0], at + 2, entries[i][1], 2)
+        put(^b[0], at + 4, entries[i][2], 4)
+        put(^b[0], at + (if big_file { 12 } else { 8 }), entries[i][3], 4)
+    }
+    loop i in 0..rest.len { b[200 + i] = rest[i] }
+    return b
+}
+
+test "colors dimmed by their alpha are given back, in a small file and in a big one" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    let entries: [8][4]i64 = [[256, 3, 1, 2], [257, 3, 1, 1], [258, 3, 1, 8], [262, 3, 1, 2], [273, 4, 1, 200], [277, 3, 1, 4], [279, 4, 1, 8], [338, 3, 1, 1]]
+    let rest: [8]u8 = [64, 32, 0, 128, 9, 9, 9, 0]
+    loop long in 0..2 {
+        let b = small(long == 1, entries[..], rest[..])
+        assert(packing(b[..]) == 1)
+        let r = decode(b[..], &arena) catch { panic("refused") }
+        let want: [8]u8 = [128, 64, 0, 128, 9, 9, 9, 0]
+        assert(r.channels == 4 && r.data as str == want[..] as str)
+    }
+}
+
+test "a color map gives colors, and its reds come first" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    let entries: [8][4]i64 = [[256, 3, 1, 2], [257, 3, 1, 1], [258, 3, 1, 8], [259, 3, 1, 1], [262, 3, 1, 3], [273, 4, 1, 200], [279, 4, 1, 2], [320, 3, 768, 202]]
+    var rest: [1538]u8 = [0; 1538]
+    rest[0] = 1
+    // Of the second color, all of the red and half of the blue.
+    rest[2 + 2] = 255
+    rest[2 + 3] = 255
+    rest[2 + 1024 + 3] = 128
+    let b = small(false, entries[..], rest[..])
+    let r = decode(b[..], &arena) catch { panic("refused") }
+    let want: [6]u8 = [255, 0, 128, 0, 0, 0]
+    assert(r.channels == 3 && r.data as str == want[..] as str)
 }

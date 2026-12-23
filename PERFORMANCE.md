@@ -130,6 +130,7 @@ Slowdowns found against Strata 1.8.0, from 2026-12-18: in the compiler and its t
   - *Note:* 2026-12-19, where a value chosen with no branch loses, looked for (scratch `asmv/c.rs`, `asmv/b.rs`, ms): adding a number to a total only if it is positive, 300 times over a million. Where it always is: the branch 136; the total chosen (`lea` then `cmov` onto the total, which puts the choice on the path every turn waits for) 165, a fifth slower; what is added chosen (`cmov` of the number or zero, then `add`) 138, the same. Where it is at random: 936, 158 and 140. Finding a key in a sorted array by halving, the step a branch or a choice: 1,024 items, 137 and 29; 131,072 items, 211 and 105; 16,777,216 items (128 MB, every step a miss), 433 and 421. So the one loss found is a fifth, where the branch is always guessed right and the choice is put on the total; Go's compiler refuses two cases for the same reason (`branchelim.go`: an arm of more than two instructions, and a chosen value that is the address of a load).
   - *Note:* 2026-12-19, corrected: "which Windows' unwind data does not allow" above is true of answering the small case before the stack is allotted, and not of the saves. Microsoft's unwind data lets a register's save be put off to the part of a function that needs it (chained unwind information, the saves made by `mov` into space the entry allotted), so `fib`'s small case could skip its two pushes and keep its `sub rsp` and `add rsp`. Not timed.
   - *Note:* 2026-12-22: what is left at 1.9.0, ms, Strata and then Rust for a plain x86-64: `sum_i64` 198 and 142, `fib` 131 and 93, `particles` 56 and 46, and `find_1024`, a key found by halving in 1,024 sorted numbers, 43 and 7.7 (its step is a branch, or a choice, which the note of 2026-12-19 above timed). `collatz`, `count_random` and `bubble` are level.
+  - *Note:* 2026-12-22: the one to compare with is Rust built for x86-64-v3 (`rust v3` in `tools/measure.py`), since every Strata program is. Measured again at 1.9.7 as committed (e227722), times Rust v3's: `particles` 0.80, `fields_equal` 0.82; within a tenth `sieve`, `dot_f64`, `matmul`, `collatz`, `bubble`, `hash_word`, `same_word`, `record_equal` and both `call_*`; slower `find_word` 1.15, `fib` 1.39, `sum_i64` 1.82, `count_word` 2.1, `count` and `count_random` 5.5, `find_1024` 5.6. The search is entry 119, the loops over whole numbers 120. `fib` is a call that LLVM makes a loop (entry 76): possible in an optimized build, where `+` wraps and any order gives the same number, but of use to few functions, so last of the three.
 
 - [x] **50.** Division by a value not known when compiling (`BUGS.md` 337): 100 million `u32 / u32` take 579 ms and `u64 / u64` 595 ms; `rustc -C opt-level=3` takes 182 ms and 211 ms. A sum over a million `f64` that tests each against 0.5 and negates some, 200 times: 306 ms against 186 ms: a float comparison is always made into a 0 or 1 in a register and then tested, where an integer one branches on the flags (`fused_compare` takes integers only), and negating a float moves it to a general register, loads a 64-bit mask and moves it back.
   - *Note:* done, 2026-12-18 (`BUGS.md` 337): the 32-bit divide when both numbers fit it, told when the program runs.
@@ -251,7 +252,8 @@ Slowdowns found against Strata 1.8.0, from 2026-12-18: in the compiler and its t
 - [x] **83.** `kit.math.cull` (M396): what a camera can see, on M363's spheres, 8,192 of them and 4,000,000, nanoseconds a sphere. As they are, the eight planes filling a register (`count_spheres`): 2.65 and 2.78; leaving at the first plane it is behind, one at a time, 10.7 and 11.4. Eight to a block (`count_sphere_blocks`): 1.24 and 1.49 to 1.96; listed, 1.91 and 2.83 to 3.25. Boxes, eight to a block: 1.99 and 2.44 to 3.81. By hand in `rustc`, 1.05 and 1.21 as they are, 0.65 and 0.97 in blocks. The kit's rows are `cull_kit_…` in `tests/measure/layouts.str`.
   - *Note:* 2026-12-21. A loop over the six planes read the block again for each: 1.64 for spheres and 2.45 for boxes. Written out, one stretch of code reads it once: 1.24 and 1.96, and kept so. Recorded as "1.9.0", each the best of its runs: 2.32 and 2.37 as they are, 1.08 and 1.24 in blocks, 1.72 and 2.56 listed, 1.73 and 2.00 for boxes.
 
-- [ ] **84.** What is left between arrays worked in registers and the same by hand, read from `kit.math.cull`'s code (entry 83: 1.24 ns a sphere and 0.65, 2.65 and 1.05). In `src/wide.rs` and `src/codegen/emit.rs`: an array read for one operation is loaded and then used, where the instruction could read it from memory; a number spread over a register is loaded and then spread, two instructions for `vbroadcastss` from memory; its address is made by an `add` or `lea` of its own where the load has room for the constant; a constant spread (`0.0`) is made again for every group; and nothing wide that a loop does not change is taken out of it, so that `f.x` is read again for every sphere.
+- [x] **84.** What is left between arrays worked in registers and the same by hand, read from `kit.math.cull`'s code (entry 83: 1.24 ns a sphere and 0.65, 2.65 and 1.05). In `src/wide.rs` and `src/codegen/emit.rs`: an array read for one operation is loaded and then used, where the instruction could read it from memory; a number spread over a register is loaded and then spread, two instructions for `vbroadcastss` from memory; its address is made by an `add` or `lea` of its own where the load has room for the constant; a constant spread (`0.0`) is made again for every group; and nothing wide that a loop does not change is taken out of it, so that `f.x` is read again for every sphere.
+  - *Note:* 2026-12-22, with 1.9.14. Mended by M438 to M440: a row read for one operation is read by it, a number spread is spread from memory, a constant spread is made once before the loop, and an address holds what the load has room for. `cull_kit_one_in` 2.31 to 1.86 ns, `cull_block8_mask_in` 1.52 to 1.37. What is left is that a row a loop does not change is read again each time round.
 
 - [x] **85.** Comparing short text. `str.eq` was a call for every comparison, a byte a step under eight bytes, where C knows a literal's length and compares a word.
   - *Note:* mended by M398, whose `==` on text and a literal of 16 bytes or fewer is the length and one or two words where it stands, and on any other two texts one loop whose last word overlaps those before it. Over 1,024 of 106 keys taken from `kit/synth/instrument.str` (1 to 13 bytes), ns a comparison, before and after: two texts 4.66 and 2.90; beside `"chain"` 3.39 and 1.04; beside `"category"` 3.07 and 1.10; a chain of 106 tests, each arm its own code, 132.8 and 25.1 a key, where TEXT.md has C at 29. Of the kernels, sizes and programs measured nothing is slower; code grows by at most 2.4% (`hashmap`, 192 bytes: the wider loop beside a map of text), by nothing in 12 of 20.
@@ -266,8 +268,12 @@ Slowdowns found against Strata 1.8.0, from 2026-12-18: in the compiler and its t
   - *Measured 2026-12-21, before and after, nanoseconds, the best of nine or more:* a million numbers written to a `ByteBuf` 17.2 and 17.3 each, through an `io.Buffered` 17.5 and 17.9, `fmt.write` of three values 190 and 186; CRC32 of 4,096 bytes 7,225 and 7,191; xxHash64 and FNV-1a of 64 bytes 14.2 and 37 both times. The ten whole programs `tools/measure.py` times run as they did, within 0.5%, and grow by 0 or 64 bytes; ten builds take what they took.
   - *The heap:* with the comparator alone, 300,000 numbers pushed and popped went from 125 to 132 ns each to 134 to 137. `push` and `pop` swapped two items a level where one of them is the same item all the way; they now hold it and move the others past it, which gives 118 to 120 for numbers and 140 for a record of two numbers (160 before). The order things come out in is the same, items that compare equal included.
 
-- [ ] **89.** A comparison of an array of bytes is not one instruction. `math.eq(block, target)` on a `[32]u8`, and `bits.mask` of what it gives, are loops over the 32 elements, where M393 holds small arrays of floats in a register. TEXT.md and MAPS.md say their searches change to 32 bytes a step "on M390 and M393", which gives the functions and not the instructions.
+- [x] **89.** A comparison of an array of bytes is not one instruction. `math.eq(block, target)` on a `[32]u8`, and `bits.mask` of what it gives, are loops over the 32 elements, where M393 holds small arrays of floats in a register. TEXT.md and MAPS.md say their searches change to 32 bytes a step "on M390 and M393", which gives the functions and not the instructions.
   - *Measured 2026-12-21:* finding the last of 4,096 bytes takes 4,670 ns written so, against 950 for a byte at a time and 277 for a word at a time. `std.bytes` (M403) is written a word at a time, as the milestone says; C's own, 32 bytes at a time, was 70 (TEXT.md).
+  - *To look at:* `src/wide.rs` joins floats alone. The encoder has the whole-number forms already (`src/codegen/vex.rs`: `vpaddb` to `vpaddq`, `vpand`, `vpblendvb`, `vpbroadcastb`), so what is wanted is the grouping: a short array of whole numbers held in a register as one of floats is, a comparison kept there into `bits.mask`, `math.any` and `math.all`. `std.bytes`' searches, and `std.str`'s through them, could then go 32 bytes a step where they go 8. No rule of the language is touched. Entry 120 needs the same instructions, so this comes first.
+  - *Note:* 2026-12-22. Over 65,536 bytes `std.bytes.count_byte` takes 104 ps a byte and `find_byte` 67; 32 at a time by hand (AVX2 in Rust) 14 and 11. Rows cost the compiler as well: 3,000 statements `o[i] = a[i] * b[i] + a[j] * k - b[m]` take 141 ms of processor time on `f32` and 1,328 on `[8]f32`, 172 on `i32` and 1,031 on `[8]i32`, since each row is taken apart into its items and only floats are put back together. The programs are 160 KB, 304 KB, 179 KB and 1,843 KB. A row kept as one value from the start would answer both, for floats too.
+  - *Note:* 2026-12-22. The design is ROWS.md, section 5; built by M439.
+  - *Fixed:* 2026-12-22, by M439: rows of whole numbers and of `bool` are values in registers. Over 65,536 bytes `count_byte` takes 20 ps a byte and `find_byte` 18; 3,000 statements on `[8]i32` take 125 ms where they took 3,047. Entry 152.
 
 - [x] **90.** What M403's `std.bytes` changed: one body for each search, count and comparison of bytes, a word at a time, `std.str`'s handing on to it.
   - *Measured 2026-12-21, before and after, nanoseconds a call, the best of nine:* `find_byte` that finds nothing in 40 bytes 15.6 and 9.6, in 4,096 903 and 260; `index_of` of three bytes, nothing found, in 40 bytes 60.7 and 16.0, in 4,096 5,640 and 575; `last_index_of` in 40 bytes 49 and 15.4, in 4,096 4,400 and 574; walking the lines of 4,096 bytes 1,480 and 450; splitting 27 bytes at five commas 73.5 and 39.5; `starts_with` and `ends_with` within 0.4 of what they were, a byte at a time as before, which is quicker than `==` for so few.
@@ -394,7 +400,77 @@ Slowdowns found against Strata 1.8.0, from 2026-12-18: in the compiler and its t
     - A limit, half the machine's memory or `--max-memory` (`src/memory.rs`).
   - *Note:* left out: letting go of trees early. The checker knows a node by its address, so an address must not be used twice while it runs. Every use of a name is still a `String` of its own.
 
+- [ ] **119.** A search by halving takes a jump at each step, which a processor guesses wrong half the time. `find_1024` 42.6 ns where Rust takes 7.6. In `if a[lo + half] <= key { lo = lo + half }` what is chosen is part of the next load's address, and `form_choices` leaves such an `if` a jump on purpose (`src/choices.rs`, `load_addresses`): where the jump is guessed right, the processor starts the next load early.
+  - *Measured 2026-12-22*, the rule as it is and taken out (scratch), ns a search, some 10 of each the loop round it, two runs; keys at random, then one key again and again:
+
+    | items of 8 bytes | at random: jump | choice | one key: jump | choice |
+    |---|---|---|---|---|
+    | 16 | 28, 30 | 12, 12 | 12, 12 | 12, 12 |
+    | 1,024 | 59, 59 | 18, 17 | 16, 18 | 16, 16 |
+    | 131,072 | 137, 160 | 100, 105 | 28, 30 | 36, 40 |
+    | 4,194,304 | 625, 717 | 818, 764 | 24, 26 | 117, 120 |
+
+    So a choice wins by up to three and a half times while the table fits the processor's caches, and loses past them, most where the keys are alike. Of the 19 kernels `find_1024` goes from 42.8 to 9.9 and the rest stay within their noise; eight whole programs, by the processor's cycles, are within 1.5%.
+  - *To look at, the likeliest first:*
+    - Leave the rule and make one exception: a loop that halves a length, where what is chosen is the place it goes on from. There the guess is mostly worth nothing, and what other loads gain from the rule is kept. The price is the last row, and the third where keys are alike. How large the table is cannot be seen when compiling.
+    - In `std.algo`'s `lower_bound`, `upper_bound` and `binary_search`, the two items the next step may read asked for ahead as well (the compiler has `prefetcht0`), which might mend the last row. Not tried. It helps only what calls them: `std.trace`, `kit/anim/clip`, `kit/anim/root_motion` and `kit/data/spdx` halve by hand.
+    - Nothing in the compiler: `lo += half & (0 - ((a[lo + half] <= key) as i64))` has no jump today, 21.9 ns where the `if` takes 50.0 at 1,024. But it is a second way to write an `if`, and has to be known.
+
+- [ ] **120.** A loop over whole numbers works one item at a time, where Rust for the same processors works 32 bytes. Ms, Strata and Rust v3: a million `i64` added up 500 times 184 and 101 (part of it is memory); one byte value counted in 16 MB twenty times, by the byte 158 and 28.7, by the word 34.8 and 16.4.
+  - *Note:* found 2026-12-22. Not fixed. It is allowed: the rule that the compiler never changes which values an operation combines, or in what order, is about floats (SPEC.md, "Floating point"), and whole numbers that wrap give the same bits in any order. `docs/math.md` says "`a + b + c` is `(a + b) + c`" without saying it means floats. `--debug` builds check each `+` and stay as they are.
+  - *Note:* 2026-12-23, with 1.10.0 and the layouts written in the other languages (`tests/measure/layouts_plain.*`). The widest gap is not in whole numbers but in floats kept side by side in a record, worked by a plain loop over the eight: `cull_block8_in` 20.8 ns where C, Rust and Zig for x86-64-v3 take 0.72 to 0.74, `particle_block8_in` 1.26 and 0.25, `particle_slices_in` 1.65 and 0.21 to 0.23 (Zig 1.07). Each of the eight is worked alone, so no sum changes its order and the rule about floats does not stand in the way; what does is that such loops store. Written on whole arrays the same work takes 2.38 and 0.24. Entry 89 is done, so nothing is waited for.
+  - *To look at, the likeliest first:*
+    - Entry 89 first, whose instructions this needs. Then `std.bytes.count_byte` and the like can go 32 bytes a step, and a program that counts has a quick way in the function it would use already.
+    - Then a pass for the plainest loop alone: one block, a count going up by one, loads at that count, no store and no call, and one running total by `+`, `&`, `|` or `^`, or a count of a comparison; 32 bytes a step and the rest one by one. To be measured with it: what it adds to a program's size and a build's time, what a loop of few items loses, and how many loops of `std`, the kits and the examples have the shape, which is not known and decides whether it is worth having.
+    - Loops that store are another matter, since two rows may lie over each other and each would need a test before it. Not proposed.
+
 ---
+
+- [ ] **123.** `kit.anim.bake` `reduce_clip` takes time that grows with the square of a track's keys where they thin well. One joint turning steadily, thinned to 2 keys: 900 keys 62 ms, 1,800 keys 250 ms, 3,600 keys (two minutes at 30 a second) 1,061 ms, for one track of the many a rig has. For each key it tries as the end of a span it goes over every key between again.
+  - *Note:* found 2026-12-22 while the kits were gone over with the user. Not fixed. What might cure it: the end tried at doubling distances and then halved to, or Douglas and Peucker's way of cutting at the worst key; which keeps fewer keys is to be measured too.
+
+- [x] **124.** Work on eight floats side by side falls apart into single ones in ordinary code, `src/wide.rs` refusing the group. Blending 64 joints, eight at a time: 465 ns, 115 with causes 1 and 2 cured in a trial build and cause 3 written around, 78 by hand in AVX2, the same bits. The causes, most costly first: **(1)** `let d = a[i] * b[i]` then `o[i] = d` in a loop whose pointers are stepped (`crate::stepped`): the note of the lanes is where `d` was made, before the stores, so `steady` asks from a store's address round the loop to the note, meets the step, and gives up; the group ends at its last store, not at the note. **(2)** Groups that share what they read, as the four of a quaternion's product: a later group is refused for an earlier one's store, since `start` counts the addresses its lanes share with it, where only its loads matter. **(3)** `[1.0; 8]` in an expression is filled by copies that double, and only its first element is seen to be 1.0 again, so the lanes differ; `1.0 / x` is wide. **(4)** `math.copysign` is not among `on_lanes`. **(5)** `[8]i16 as [8]f32` (`IntToFloat`) is not a kind of lane. (Until 2026-12-22 this said that a name alone was the cause: it is not, `d` stays wide where no pointer is stepped.)
+  - What it costs, on the work `kit.anim` is to be built from, 64 joints, ns: blending two poses 650 to 790 where eight at a time by hand is 78; sampling a pose from 16-bit keys 910, by hand 89; turning a pose into matrices 1,200 to 1,820, by hand 330. One joint at a time in Strata: blending 690, matrices 1,130.
+  - *Note:* found 2026-12-22 while designing `kit.anim` (`kit/anim/DESIGN.md`), on the 1.9.7 compiler. By hand is AVX2 through `rustc`, with the same steps and no `fma`. Not fixed. What might cure it: an array of 4, 8 or 16 numbers that is only used whole kept as one value in one register from where it is worked out to its last use, as a float is, in place of being taken apart (`src/wide.rs` makes its groups from what is stored, block by block); then `copysign`, the casts between whole numbers and floats, and one lane read out, as wide instructions. Entry 78 names the first as what is left of the culling.
+  - *Fixed:* 2026-12-22, on 1.9.8 (`src/wide.rs`). A group ends after its last store and each value is worked out where it is wanted: (1) one with a name at the note of its lanes, if every lane can be worked out there, else at the first store; (2) each load of eight is placed by itself, and only what is written among the bytes it reads holds it back; (3) `[x; n]` in an expression is one number used `n` times, and a named one of 2 to 16 floats is written item by item; (4) `copysign` is a lane operation; (5) so is a cast of 4, 8 or 16 `i8`, `u8`, `i16`, `u16` or `i32`s to floats. A record literal whose fields fill it is no longer cleared first.
+  - *After,* ns, the same bits. 64 joints, eight at a time: blended 471 to 115 (by hand 78), sampled from 16-bit keys 866 to 116 (89), made matrices 1,783 to 619 (330). One at a time: matrices 1,100 to 690. Eight quaternion products 38.3 to 18.5, eight `copysign`s 3.95 to 1.02, eight `i16`s to `f32` 3.73 to 0.76. Whole programs: `camera_bench` 13% faster, `kit_bench` 13%, `anim_bench` 10%, culling eight boxes at a time 35%, the others unchanged. The code of 108 programs is 0.2% smaller, and they take as long to build.
+  - *Left:* a cast of three numbers, or of `u32`, `i64` or `u64`, is made one number at a time; the matrices of eight joints take twice what they take by hand, each joint's products being apart; and records of 128 bytes given by value (entry 128). Held by `tests/arrays_in_registers.str`, `tests/codegen/arrays.str` and `tools/check/fuzz_arrays.py`, which made programs with every one of these; it found an old fault in `math.select`, fixed too (BUGS.md 423).
+
+- [x] **125.** `std.math` `mul` of two 4-by-4 matrices takes 66 ns for `f32` and 46 for `f64`, a product each of 63 pairs; written out as `a[0] * b[c].x + a[1] * b[c].y + ...`, the same sums in the same order, 11.5 and 22 (`f64` 15 with the trial fix of 124). `mul` fills the result with zeros and goes through memory for each column (`mul_vector` in a loop over `K`). Every program that draws or poses multiplies matrices. `dot_few` and `sum_few` (entry 73) are written out for each small count, and the same would do here.
+  - *Note:* found 2026-12-22 measuring for `kit/math/DESIGN.md`. Mended the same day: written out for 2, 3 and 4 columns in `mul`'s own loop, for a helper would be handed a copy of the matrix for each column (31 ns). The least of 60 runs of 100,000, each product from the last: two matrices 58.6 to 16.2 ns for `f32`, 36.8 to 17.1 for `f64`; a matrix and a vector 11.6 and 12.4, 12.5 to 5.8. The same bits.
+
+- [ ] **126.** A function that matches on a choice keeps every arm, though its only caller gives a choice known while compiling. `E.V3.at(x)`, `at` matching over a choice and calling a function of its own in each arm, is as large as with a choice known only when run: 512 bytes over a program without it for 4 arms, 3 KB for 30, 24 KB for 200. With the number in brackets, `at[3](x)`, only the arm taken is there. The arms are written into `at` before `at` is looked at for its callers, and it is then too large to be written into them.
+  - *Note:* found 2026-12-22 for `kit/math/DESIGN.md`. Not fixed. The cause is by reading the order of the passes (`optimize_program`) and not tried. Where every call gives the same known value, the match could be settled before the first `prune_unreachable`.
+
+- [ ] **127.** An `assert` at the top of an imported module is run in every build of every program that imports it, used or not. One of 300,000 steps makes a build 154 ms where it was 109. A `let` that nothing reads is not worked out in a build, but is by `strata check`: 137 ms where it was 75.
+  - *Note:* found 2026-12-22 with 126. Not fixed. A module whose text and imports have not changed gives the same answer, which could be kept.
+
+
+- [x] **130.** One `assert` that compares floats costs a program 16 KB, where one on whole numbers costs 2 KB: what it says when it fails prints both values, and that brings the shortest-digits printing of floats and its tables. `assert(x > 0.0)` alone takes a program from 5,120 to 21,504 bytes; `let ok = x > 0.0` and `assert(ok)` takes it to 7,168. Kits are full of such checks, so nearly every program that draws or simulates pays it.
+  - *Note:* found 2026-12-22 by `tests/measure/kit_math.str`. A failed `assert` in a program that prints no floats otherwise could show them by 17 digits, which needs no tables, or as their bits. `kit.math` compares first and asserts the answer.
+- *Fixed:* 2026-12-22. A failed `assert` finds the digits with whole numbers wide enough to be exact and no table (`num.format_f64_small`), so it says the same as before: the shortest text that reads back. `assert(x > 0.0)` alone takes a program to 11,264 bytes where it was 22,528; without the values shown it is 8,192 both times. The usual way and this one agree over every power of two with its neighbours and 3,000 other floats. Where a program has the usual way for something else, the compiler sends the assert there and leaves the small one out; such a program is 128 bytes larger, which is one step of 512 in the file for 23 of the 108 examples and none for the rest. No example is smaller: each that compares floats in an `assert` prints with `std.fmt` as well.
+
+- [x] **132.** Eight numbers worked out before an `if` and used in both its arms are worked one at a time, and so is what is made of them. `let x = a.* + b.*` on `*[4]f64`, then `if turned { to.* = x * c } else { to.* = x }`: four `vaddsd` where there is one `vaddpd` without the `if`. In `kit.math.fourier` the step by fours was written so, to spare a product by 1 where there is nothing to turn: 1,024 `f64` 12.0 µs, and 6.3 with the products always done and no `if`.
+  - *Note:* found 2026-12-22 by `kit.math`, on 1.9.8 with entry 124's cure in. `src/wide.rs` makes its groups from the stores of one block, and what is used in another block keeps its lanes apart. The kit is written around it.
+  - *Note:* 2026-12-22, on 1.9.11: a loop inside shows it too, and that is how a table of rows is walked. `let k = t[i]`, an `[8]f32`, then `loop r in 0..3 { o[i][r] = a[i][r] + (b[i][r] - a[i][r]) * k }` over `[3][8]f32`: 11.9 ns, all of it in single floats; 3.9 with `t[i]` read inside the inner loop, and 3.8 with the three rows written out.
+  - *Note:* 2026-12-22. Tried in a copy of the compiler: with a row one value from the start, the rows worked out before the `if` and in its arms are all worked whole, and the table of rows takes 2.2 ns. ROWS.md; built by M438.
+  - *Fixed:* 2026-12-22, by M438: a row is one value from the start, so it stays one across an `if` and into a loop. The table of rows takes 2.0 ns, a row worked out before an `if` 1.5 where it was 2.2. Entry 151.
+
+- [x] **135.** The inner loop of a matrix product runs at a quarter of what the processor can do. In `kit/math/matrix.str`, `four`, 4 `f64` at once: 0.134 ns a product on an i5-9600K, where two multiply-adds of 4 numbers a cycle would be 0.03. Three things, read in the machine code. Around every `vfmadd132pd` stand two `vmovaps`, one in and one out, for the result is always made in `ymm4`; every wide read has its address made by a `lea` or `add` of its own, where the read could hold it (entry 84 says this too); and sums held in registers across a loop, as every library has it (`var c: [4]f64`, `c = math.fma(x, y, c)` for 8 to 12 such sums), are worked one number at a time, 0.21 ns, so the sums are read from memory and written back at each step instead.
+  - *Note:* found 2026-12-22 at N10 of `kit/math/ROADMAP.md`. Also: an array of spread numbers made in the function itself, `let spread: [4][4]f64 = [[b[0]; 4], ...]`, and read through a pointer in the loop makes the whole loop scalar, 0.5 ns; handed in from the caller it does not. Everything of any size in `kit.math.matrix`, and what stands on it, gains by whatever is mended here.
+  - *Note:* 2026-12-22. All three are mended. Sums held in registers across a loop stay there (M438 to M440), and `math.fma` on rows is made where the sum is, its last operand read from memory: before, every one was two reads, two copies and the product. Best of alternating runs, 1.9.13, 1.9.14 before this and after: `four` over 64 rows of `f64` 31.6, 26.7 and 24.6 ns; four sums of four `f64` kept over 256 products 203, 36.9 and 28.6 ns; `matrix.mul` of 64 by 64 `f64` 41.8, 40.1 and 37.8 µs, of 200 by 200 1.34, 1.27 and 1.17 ms. The sums kept in registers are now the quicker way for a kernel of 8 to 12 of them; `kit.math.matrix` still reads and writes them each step. An address of a row counted from a loop's counter, `a[i + 1]`, still has a shift, a `lea` and an `add` of its own; one stepped along does not.
+
+- [x] **143.** A short loop over rows of eight is not unrolled, where one over rows of four is. `loop r in 0..3 { o[i][r] = a[i][r] * 0.5 }` inside a loop over `i`: over `[3][N]f32` the inner loop is gone for `N` of 1, 2 and 4 and stays for 8. Blending two tables, `a[i][r] + (b[i][r] - a[i][r]) * k`, a table of three rows: with one number for all 3.2 ns by rows and 2.0 as one flat `[24]f32`; with a number for each of the eight 3.9 by rows and 2.7 with the three rows written out (i5-9600K, 1.9.11). All of it is worked eight at a time; what is lost is the inner loop's count, jump and addresses. Rows are how anything side by side is written, so every such loop pays.
+  - *Note:* found 2026-12-22 from a question about `^`. By reading, `unroll_small_loops_fn` (`src/opt.rs`) takes a body of at most 24 instructions and 96 in all, and there eight numbers side by side are still eight reads, eight products and eight writes; `src/wide.rs` makes one of them only later. What might cure it: counting a run of equal instructions on the items of one row as one. That would also put a vector read before the inner loop into the same block as its uses, which is the loop's case of entry 132 (11.9 ns), for loops this short.
+  - *Note:* 2026-12-22, tried in a copy of the compiler: the body's count divided by the length of its widest `Instr::Lanes`. Rows with one number for all 3.2 to 2.0 ns, with one each 3.9 to 2.7, both as fast as written out, and the loop's case of 132 from 11.9 to 2.5. But `cull_block8_arr` of `tests/measure/layouts.str` went from 2.6 ns to 9.1: its `least = math.min(least, ...)` hands a row from one trip to the next, and unrolled it is worked in single floats. Such a loop has to stay as it is, or `src/wide.rs` learn such a chain; leaving out bodies that give a float register more than once did not find it. `kernels.str` comes out the same to the byte, so nothing measured against Rust gains; nor do the benches of `nav`, `openpbr`, `physics` and `camera`, the same programs, and `anim`'s is no faster. Before it is built: every example and kit bench, both ways.
+  - *Note:* 2026-12-22, tried again, and `cull_block8_arr` keeps its 2.6 ns, its program the same to the byte. Its row is handed on through memory, not a register: `least` is a stack slot when loops are unrolled. So the rule is that the body's count is divided by the widest `Instr::Lanes` (at most 8) unless the body stores to a place that does not come from the counter. Rows 3.2 to 2.0 ns and 3.9 to 2.8, a table of rows 12.0 to 2.5; the rig of `anim` about 3% quicker, `camera`, `nav`, `openpbr`, `physics`, `kernels` and `layouts` the same programs. With entry 144's trial on as well: `tests/*.str`, the tests of `math`, `physics`, `nav` and `camera`, and 500 programs of `fuzz_loop`, `fuzz_arrays` and `fuzz_float` pass. Not run: every example.
+  - *Note:* 2026-12-22. Not to be built so: with a row one value from the start there is nothing to count, and the two cases take 2.0 and 2.3 ns. ROWS.md; built by M438.
+  - *Fixed:* 2026-12-22, by M438, with nothing counted differently: an operation on a row is one instruction, so the loop is short enough. One number for all 1.9 ns, one each 2.1. Entry 151.
+
+- [x] **145.** `math.transpose` of eight points is slower than not turning them. Points kept one after another (`^[3]f32`) made into three rows of eight, worked and turned back, `math.transpose` both ways: to unit length 5.8 ns a point, by a matrix 5.2; one at a time 1.8 and 2.3; kept as `[3][8]f32` all along 0.62 and 0.70. By hand (AVX2 in Rust, the same bits) turning and all is 0.69 and 0.59 (i5-9600K, 1.9.11). Each item is moved by itself.
+  - *Note:* found 2026-12-22. The shuffles are in the encoder (`vshufps`, `vunpcklps`, `vperm2f128`). What might cure it: the function, for the sizes that fill a register, made of them as a function of `std.math` already is made of one instruction. Kits whose points come one after another (meshes, physics) could then work eight at a time without changing how they keep them.
+  - *Note:* 2026-12-22. The design is ROWS.md, section 8; built by M440.
+  - *Fixed:* 2026-12-22, by M440, for the sizes with a side that fills a register: 0.76 ns a point turned, made of unit length and turned back, where one at a time is 1.79. Entry 153.
 
 ## Measured, with nothing to fix
 
@@ -430,3 +506,208 @@ Slowdowns found against Strata 1.8.0, from 2026-12-18: in the compiler and its t
 
 - **109.** Where a small loop falls can cost it half its speed again. Two loops of one call each, `loop i in 0..4096 { a += class(CH[i]) }`, took 1.12 and 1.37 ns an item in one build and 1.78 and 1.59 in the next, their instructions and the functions called being the same to the byte and only their addresses having moved: in the slow build the `cmp` and `jl` that close the loop end at or cross a multiple of 32 bytes, in the quick one they do not. It fits what Intel's processors from Skylake to Comet Lake are known to do after their microcode was mended (SKX102, "jump conditional code"): a jump touching such a boundary is not served from the decoded instructions. Compilers offer to pad for it (`-mbranches-within-32B-boundaries`, `/QIntel-jcc-erratum`), at some cost in size, and none does it unasked.
   - *Note:* 2026-12-22, found while measuring M415 on an i5-9600K. Not fixed. It sways any timing of a small loop by as much, in a bench as in a program.
+
+- **121.** The hints about matches (M419) cost a check nothing: `strata check` of `examples/synth_lab.str` 463 ms at 1.9.7 as committed and 457 after, `kit/ui/runtime.str` 245 and 246, `kit/openpbr/io.str` 82 and 83, the least of ten; `strata lint` within 4% of what it took, the least 78 ms and the most 423. The fixes made in `std`, the kits, the examples and the tests (325 hints, 10 left, which are in tests about matching and in `kit/model`) keep every program's size or take 512 bytes from it: 36 examples 6,351,872 bytes before and 6,350,336 after, the 19 compilers and interpreters written in Strata giving the same output byte for byte.
+
+- **122.** What finding a route costs (`kit/net/route.str`, M420), ns a request, 121 routes over 20 names, the best of nine, against trying each route in turn: `/api/orders/123456` 65 and 663, `/api/users` 60 and 625, `/api/issues/99/parts/7` 94 and 660, `/static/css/site.css` 37 and 416, a path no route has 37 and 622. Nothing is allocated. Most of it is the search among the 20 texts at one place, by halves over their lengths and bytes.
+
+- [x] **128.** Records of 128 bytes given and returned by value cost more than the work on them. A product of eight quaternions side by side (`{ x, y, z, w: [8]f32 }`): 18.6 ns by value, 4.2 by address, the arithmetic the same and all of it eight at a time. The arguments and the result are copied 16 bytes at a time and then read 32 at a time; a read that spans two writes still on their way cannot take its bytes from them, and waits until both are in the cache.
+  - *Note:* 2026-12-22, what is left of entry 124, on an i5-9600K. That the wait is the cause is reasoned and not measured with the processor's counters. What might cure it: copying a record of 32 bytes or more 32 at a time where the processor has AVX; or giving the address of the caller's own where the function only reads its argument and nothing changes it meanwhile, which saves the copy as well.
+- *Fixed:* 2026-12-22. A record is copied 32 bytes at a time where that is how its numbers are worked: one that holds `[8]f32`, `[4]f64` or longer at a multiple of 32 (`TypeTable::worked_by_32`). The others still go by 16, for a copy of `[4][4]f32` by 32 would read across two writes and wait the same way. The least of 40 runs of 100,000: the product by value 17.3 to 9.6 ns, each from the last, where by address is 6.1; a sum of squares of eight quaternions, none from the last, 12.3 to 5.4; a `[4][4]f64` given and returned 7.0 to 5.5. In `anim_bench` 128 rigs of 128 joints 806 to 765 µs. Of 108 examples 11 are 512 to 2,560 bytes smaller, and none larger. That the wait was the cause is now measured: nothing but the width of the copies changed. Giving the address of the caller's own gains nothing on top (9.8 to 10.5 ns with the arguments passed by address by hand), so the compiler does not. What is left between 9.6 and 6.1 is the result, made in one place and copied to `q`, since `q` is read while it is made.
+
+- [x] **129.** What a failed `assert` that shows every value (M421) adds to the building of tests: about 30 ms a file, once, for the printing its asserts share (`std/testreport.str` and what it uses of `std.fmt`), and little for each assert. The least of seven, running none of the tests, before and after: `tests/audio_resource.str` (466 asserts) 396 and 423 ms, `tests/textarea.str` (354) 498 and 538, `tests/media_ext.str` (37) 226 and 246, `kit/texture/basis/uastc.str` (4) 64 and 105; ten files together 2,607 and 2,882, 10.6% more. A file of one test and one assert takes 46 and 78; one whose tests use `std.fmt` already, 94 and 101; one with no assert, 15 both times. As many tests run in a process of their own as before (829 of 1,477). Of 108 examples, 106 are byte for byte as they were, and two are up to 512 bytes smaller: an `assert` no longer repeats the plain variant that its condition names.
+
+- [x] **131.** What `std.testing` costs a test file now that it holds `near`, `Source` and `check` (M422), 340 lines more: nothing that can be told. The least of nine builds with none of the tests run, before and after: `std/vec.str` 123.7 and 125.0 ms, `std/chan.str` 127.6 and 126.1, `kit/compress/lz4.str` 128.2 and 127.6, `tests/ui_layout.str` 370.8 and 347.4. `tests/anim_clip.str`, which used neither `std.testing` nor `try` before, takes 133.5 and 161.1: the 28 ms a file pays once for what a failed `try` prints (entry 129).
+
+- [x] **133.** What a `bench` costs what it times (M423): nothing beside `kit.testing.bench`, which it replaces and whose functions had to be written around the thing timed. The same work both ways, the fastest of 21 runs, three times each on a quiet machine, an i5-9600K:
+
+  | | `bench` | `kit.testing.bench` (removed) |
+  |---|---|---|
+  | An empty round | 0.23, 0.23, 0.23 ns | 0.23, 0.23, 0.23 ns |
+  | One small calculation, `(a * b + 2.0) / (a - b)` | 0.93, 0.93, 0.93 ns | 0.93, 0.93, 0.94 ns |
+  | A sort of 256 numbers | 5.32, 5.36, 5.30 us | 5.43, 5.36, 5.37 us |
+  | 2,000 square roots nobody uses | 2.79, 2.79, 2.79 us | 2.79, 2.79, 2.79 us |
+
+  - *Note:* 2026-12-22. Tried as an ordinary iterator an empty round was 1.83 to 1.87 ns (TESTING.md); as a counted loop the compiler makes it is 0.23. The first way of saying "taken as used, perhaps changed" was one instruction given an address, with a copy of a small value for it; that sent every number through memory, a running total 1.40 ns a round and four `f32`s turned 3.03. A second for a number, which stays in its register, and a variable the round itself changes said so before a run and not in each round, make them 0.47 and 1.87. Neither instruction is code. A program with no `bench` is made as it was.
+
+- [x] **134.** The slowest in a hundred of a million times (M424, `kit/math/histogram.str`), beside what there was: every time kept and one picked by `kit.math.stats.percentile`. By `strata bench`, the fastest of 21 runs, three times each on an i5-9600K:
+
+  | | Every time kept | Within 1 in 100 | Within 1 in 1000 |
+  |---|---|---|---|
+  | Counting one | 1.8 ns | 3.3 ns | 3.3 to 3.4 ns |
+  | The slowest in a hundred | 5.3 to 5.5 ms | 0.32 to 0.33 us | 2.4 us |
+  | Memory for a million | 8 MB, and it grows | 30 KB | 225 KB |
+
+  - *Note:* 2026-12-22. Two put together take 1.9 us at 1 in 100.
+
+- [x] **136.** What `embed` costs a build (M425): 4 MB of random bytes embedded 0.100 s, the same bytes written as text with `\x` 0.169, 4 MB of plain letters as text 0.077, and the program without them 0.031; the least of 15 builds each, in turn, on an i5-9600K. As an array of numbers it was 5.5 s (TOOLCHAIN.md). Each of the first three is 4,202,496 bytes. A program that embeds nothing is what it was: 108 programs of `examples` and `tests/bench` the same in every section but `.rsrc` (M427).
+
+- [x] **137.** What `files` costs (M426), with the synth kit's 285 sounds and one file more, 88.6 MB: a build from nothing 361 ms and 79 without them, one with nothing changed 62 and 9, `strata run` 26 and 22; the least of five and of nine on an i5-9600K. `env.file` takes 7.5 us, built or under `run`.
+  - *Note:* 2026-12-22. A build compares the files' contents, as it does the sources', so that no change is missed whatever its date: that is the 53 ms. Asking Windows of each file in a folder whether it is a folder, which its listing had said already, was 10 ms of `run` and 20 of a build, and is gone.
+
+- [x] **138.** What Windows is shown costs a program (M427): 1,024 bytes for the manifest every one has, 1,536 with a project's version block, 13,824 with a 12 KB icon of seven sizes as well, over 9,216. Starting takes as long: 3.71 ms before and 3.75 after, the middle one of 60 in turn, the least 3.53 and 3.61.
+  - *Note:* 2026-12-22. TOOLCHAIN.md measured 512, 1,024 and 13,824. The section is 592 bytes and 1,092, just over what fits in one step of the file, 512, and in two. The manifest's 502 bytes are mostly the four names Windows wants spelled out; a shorter one that Windows happens to take was not looked for.
+
+- [x] **139.** What choosing files by pattern costs (`kit/fs/pick.str`, M428), over this repository, the best of five: `/kit/**/*.str` and `!DESIGN.md`, 437 files, 5.6 ms, where `fs.walk_dir` of `kit` alone, choosing nothing, takes 6.2; `*.str` and `!/target/`, 1,386 files, 41 ms. `src/**/*.str` opens the root and `src`'s folders and nothing else, 0.5 ms.
+
+- [x] **140.** What profiles cost and save (M429). Ridgeline's tests, run in turn by the compiler before them and the one with them, the least of 6 and of 12: 2.98 and 2.89 s with nothing kept, 142 and 135 ms with everything kept, so keeping each test's time costs nothing that shows. The kits' 1,561 tests in release with nothing kept: all of them 49 s, `--profile jobs` 3.5 s, `--profile quick`, those under 100 ms, 34 to 41 s.
+  - *Note:* 2026-12-22, on an i5-9600K with other work going on. `quick` saves little when nothing is kept, since most of the time there is building 300 programs, and nearly every file has a quick test. It is for the run after a change, when the programs that did not change are kept.
+
+- [x] **141.** How long `cargo test` spends on Strata's own tests (M430), nothing kept, both builds: 159.7 s with the kits' and 17.3 to 18.9 s without. The kits' own run, `strata test --both` in `kit`, takes 150 to 199 s for the 3,200 runs of its tests, each file beside the others, the audio ones too.
+  - *Note:* 2026-12-22, on an i5-9600K with other work going on.
+
+- [x] **142.** Undoing in the kits that kept their own lists (M431, `kit/ds/history.str`), the least of four runs in turn, before and after:
+
+  | | Before | After |
+  |---|---|---|
+  | `kit.text.edit`: a letter typed, its history full | 137 ns | 138 ns |
+  | The same undone and done again | 79 ns | 67 ns |
+  | The size of an `Editor` | 4,520 bytes | 640 bytes |
+  | `kit.openpbr.paint`: 20,000 points' weights undone and done again | 530 us | 13 ns |
+  | `kit.texture.paint`: a 256-wide canvas undone and done again | 166 us | 24 ns |
+  | The same, kept before a stroke | 590 us | 148 us |
+
+  - *Note:* 2026-12-22. The picture kept changes places with the one there is, where each was copied. The canvas asked for room for all its strokes, up to 16 MB, when it was made; now each is asked for as it is painted. A step added to a full history takes 18 ns, and one undone and done again 4.4. A program that uses all four kits is 8.7 KB larger.
+
+- [x] **146.** What it costs a program to say why it crashed (M432), and a build to write a `.pdb` every time. Release programs, before and after:
+
+  | | Before | After |
+  |---|---|---|
+  | A program that does nothing | 6,144 bytes | 8,704 bytes |
+  | `examples/hello.str` | 37,888 | 41,472 |
+  | `examples/physics_bench.str` | 124,416 | 131,072 |
+  | `examples/ui_showcase.str` | 285,184 | 297,472 |
+  | All 108 examples together | 18,969,088 | 19,764,224 |
+  | A program that does nothing, started and ended | 3.67 ms | 3.70 ms |
+  | Building `physics_bench` | 187 ms | 199 ms |
+  | Building `ui_showcase` | 465 ms | 492 ms |
+  | A ten-line program's object file (`--obj`) | 171,786 bytes | 11,858 bytes |
+  | That joined with a second by `strata link` | 154,624 bytes | 12,288 bytes |
+
+  - *Note:* 2026-12-22. 4.2% over all examples, 5.6 KB for the middle one: about 2.5 KB of code and then the functions' names, some 3%. The time to build is the `.pdb`'s, 61 to 242 KB in these; the line marks it is made from change no instruction. Object files kept every function of every module they imported, "since another linker decides what is reached": but a function that is not `up` in the file built has no name another file could write, so they are now pruned as a DLL is. Until then the crash report, which `std.mem` brings in, had made each 32 KB larger. `test_bug60`, which links once for each byte of one, went from 104 s to under 3.
+
+- **144.** What a loop reads from one place is read again at every turn, even where nothing in the loop writes memory. `loop i in 0..n { out[i] = a[i] * b.scale + b.shift }` with `b: *Box` takes 0.47 ns an item, and 0.36 with `let (s, t) = (b.scale, b.shift)` before it (rows of four: 0.20 and 0.19; i5-9600K, 1.9.11). `licm_fn` (`src/opt.rs`) moves out only what `pure_dst` names, and a load is not among it.
+  - *Counted* in fourteen programs (the kits' benches and larger examples), in the loops as they are when the optimizer is done: of 8,282 loads in loops 2,130 are from a place no turn changes and are made at every turn; 129 of these are in loops that write nothing, 453 in loops whose only writes are stores, and the rest in loops with calls that may write anything.
+  - *Note:* found 2026-12-22 while surveying the optimizer. Entry 84 says the same of rows. The 129 need only care that a loop of no turns reads nothing, since the read could be of a bad address: moved to after the loop's first question. The 453 want to know that the stores go elsewhere. In straight code this hardly matters: of 56,610 loads in eighteen programs 416 repeat one before only because a store through a pointer stands between.
+  - *Note:* 2026-12-22, the first part tried in a copy of the compiler: loads leave loops that write nothing, behind the loop's question asked once more. Nothing measured is faster, and the largest program grew by 512 bytes at most, so it is not worth building by itself. Leaving the question out for `*T`, which always points at something, saves nothing either. Moving loads over stores with no check for overlap makes wrong programs (`physics` and `layouts` give other answers), so the check cannot be left out.
+  - *What is worth having* is in loops that store: the 0.47 ns above to 0.36, and eight points at a time by a matrix 0.70 ns a point to 0.58 with the matrix's twelve numbers held before the loop (`let k = m.*`, then `k[c][r]` inside). The second needs no check: `k` is the function's own and its address goes nowhere, so no store through a pointer reaches it.
+  - *Set aside* 2026-12-22, decided with the user: not built, since a `let` before the loop gives the same gain, and nothing measured asks for it.
+  - *If it comes up again:* the function's own copies first (`k` above), which need no check. For the rest, the loop's stores compared with the place read, once before the loop: a couple of compares at every entry, whatever the turns, and perhaps the loop twice, so a loop of two or three turns entered often could lose. Held values take registers, so a loop short of them may gain nothing. The question before the loop has to stay for `*T` and `^T` alike. A loop that waits for another thread by reading plain memory would never see the change: `std.atomic` is for that and is never moved, but SPEC.md should say so of plain reads before this is built. What would bring it back is a real program where holding the values by hand gains and cannot well be asked of its writer.
+
+- [x] **147.** What a DLL that a program brings costs it (M433), beside the same program importing it as Windows does, the least and the middle of 200 starts in turn:
+
+  | | Windows' import | Loaded from its folder |
+  |---|---|---|
+  | Two functions of a DLL that needs another | 4.21, 5.00 ms | 4.07, 5.03 ms |
+  | 200 functions | 4.03, 4.75 ms | 3.89, 4.62 ms |
+  | 200 functions, the DLL another version with each one elsewhere | the same | 3.95, 4.54 ms |
+  | The program with two | 10,752 bytes | 22,016 bytes |
+  | The program with 200 | 17,920 bytes | 28,672 bytes |
+
+  - *Note:* 2026-12-22. No difference in time that can be told from the machine's own. The 11 KB are `std.dlls`, and `std.env.file` with the heap it asks for the path's memory. A call is the same instruction, through the program's own table. A program that brings none is byte for byte what it was: all 108 examples.
+
+- [x] **148.** What the whole of SQLite (3.54.1) costs a program that has it as an object file (M434), beside the same program with SQLite as a DLL it brings. The program makes a table of 20,000 rows in memory and asks four things of it: the least and the middle of 60 runs in turn, and of 15 builds from nothing.
+
+  | | Build | Run | The program |
+  |---|---|---|---|
+  | Object file, MSVC (3.1 MB) | 85, 109 ms | 15.5, 16.9 ms | 1,289,216 bytes |
+  | Object file, `zig cc` (1.5 MB) | 82, 88 ms | 15.0, 16.3 ms | 1,234,944 bytes |
+  | DLL, MSVC | 75, 89 ms | 15.3, 16.6 ms | 25,088 bytes, and the DLL's 1,216,512 |
+  | A program of one line, for the build | 43, 48 ms | | |
+
+  - *Note:* 2026-12-22. Reading the lists of names in `ucrtbase.dll` and `kernel32.dll` is in the build's time. A program with no object file is byte for byte what it was, all 109 examples, with `--debug` too, but for the order of addresses in `.reloc`. An object file Strata writes keeps what starts as zeros out of the file. An import library is 1,304 bytes for two functions. 5,630 object files damaged at random ended in an error or a program, and none in a crash of the compiler.
+
+- [x] **149.** What a line costs in a log that stays small (`kit/fs/logfile.str`, M435), a line of 97 bytes, 200,000 of them, the least and the most of three runs; 500 of them where each waits for the disk.
+
+  | | A line |
+  |---|---|
+  | `fs.File.write_some` alone, to a file that only grows | 2.8 to 4.3 µs |
+  | `LogFile`, a new file at each 1 MB | 2.8 to 3.9 µs |
+  | `LogFile`, never full | 3.4 to 4.2 µs |
+  | `LogFile` behind `std.log`, which writes the time and the level | 4.4 to 6.6 µs |
+  | `LogFile`, four threads at once | 4.1 to 4.9 µs |
+  | `LogFile`, `Reach.Disk` | 2.3 to 2.6 ms |
+
+  - *Note:* 2026-12-22. All of it is Windows' `WriteFile`: the bound, the lock and the numbering cost nothing that shows. Waiting for the disk is `FlushFileBuffers`. Opening the file to write through (`FILE_FLAG_WRITE_THROUGH`) took 0.11 to 0.16 ms, but not every drive honours it, and then a line is in the drive's own memory when the power goes: not used.
+
+- [x] **150.** What it costs to tell the first error of every function (M436) and to check the tests with the rest (M437). The least of 7 to 15 runs in turn, 1.9.12 beside 1.9.13, of programs with no error.
+
+  | | 1.9.12 | 1.9.13 |
+  |---|---|---|
+  | `build` of `self_full_compiler.str` and of `ui_showcase.str` | 114, 472 ms | 114, 472 ms |
+  | `check` of a program of 300,000 lines, which has no tests | 1,255 ms | 1,253 ms |
+  | `check` of a file: `tests/patterns.str`, `std/fs.str`, `kit/data/json.str` | 40, 47, 54 ms | 43, 89, 90 ms |
+  | `check` of `std/math.str`, whose tests work out long digests when compiling | 66 ms | 484 ms |
+  | `check` of a project: Ridgeline, and every kit (585 modules) | 426, 1,842 ms | 455, 3,043 ms |
+
+  - *Note:* 2026-12-22. Telling every function's error is free where there is none. The tests add their own checking and the modules only they use, once for a whole project: file by file, each would load `std` again.
+
+- [x] **151.** What M438's rows of floats changed: an array of four floats or more that fills whole registers is one value from lowering on, where it was taken apart into its items and put together again at the end. ns for 16 rows of eight, 1.9.13 and M438 (i5-9600K).
+
+  | | 1.9.13 | M438 |
+  | --- | --- | --- |
+  | Blend by one factor, by a factor each | 55, 58.6 | 29.7, 34 |
+  | A row read before the inner loop (132) | 291 | 32 |
+  | Rows worked out before an `if` (132) | 35 | 24 |
+  | A choice by a comparison, by an answer kept | 93, 135 | 15.4, 31 |
+  | Reversed; negated | 29, 35 | 13.5, 10.7 |
+  | A sum handed from turn to turn, the least so | 46.7, 55 | 26, 26 |
+  | Four `[4]f32` through a function not written in | 157 | 43 |
+  | Two quaternion products, the function called | 933 | 707 |
+  | A quaternion product, written in | 260 | 270 |
+  | Written out by its items for a function called | 179 | 204 |
+  | Items read of what a function gave back | 258 | 315 |
+  | 3,000 statements on `[8]f32`, processor time | 5,156 ms | 188 ms |
+  | The same on `[4]f64`, `[4]f32`, `[3]f32` | 2,047, 1,922, 1,391 | 203, 188, 1,344 |
+  | That program on `[8]f32` | 245 KB | 301 KB |
+
+  - *Note:* 2026-12-22. The build times were taken beside other work, so they say how many times quicker and not how long. What is slower goes between registers an item at a time.
+
+- [x] **152.** What M439's rows of whole numbers and of `bool` changed. ns for 16 rows of 32 bytes, 1.9.13 and M439 (i5-9600K).
+
+  | | 1.9.13 | M439 |
+  | --- | --- | --- |
+  | `u8`: `+%`; `*%`; `math.max` and `&` | 186, 190, 277 | 10, 16, 11.4 |
+  | `i16`, `i32`, `i64`: `*%` and `+%` | 95, 58, 25 | 11.5, 12.3, 25.3 |
+  | `i32` shifted by one amount, by one each | 46, 57 | 11.6, 12.7 |
+  | `f32` to `i32`, and back | 103, 67 | 15, 16 |
+  | `bits.mask` counted; `math.any`; `math.select` | 524, 295, 86 | 18, 18, 15 |
+  | `u8` divided, `i32` divided: by items | 1,190, 286 | 1,170, 286 |
+  | `u8` as `i32`, written out | 29.6 | 34 |
+  | 3,000 statements on `[8]i32`, processor time | 3,047 ms | 125 ms |
+  | That program | 3,328 KB | 307 KB |
+
+  `std.bytes`, 65,536 bytes, µs, and how many times quicker:
+
+  | | 1.9.13 | M439 | |
+  | --- | --- | --- | --- |
+  | `count_byte` | 6.87 | 1.33 | 5.2 |
+  | `find_byte` | 4.23 | 1.16 | 3.6 |
+  | `index_of` | 9.39 | 2.82 | 3.3 |
+  | `last_index_of` | 9.44 | 3.06 | 3.1 |
+  | `compare` | 2.96 | 1.66 | 1.8 |
+
+  - *Note:* 2026-12-22. That is 20 ps a byte to count and 18 to find, where by hand it is 14 and 11. Texts of 1 to 40 bytes: `find_byte` 5.16 to 4.96 ns, `compare` 5.92 to 5.56, `index_of` in 40 bytes 12.0 to 8.9; `count_byte` is slower, 6.00 to 6.39.
+
+- [x] **153.** What M440's `math.transpose` by shuffles changed, and with it rows read from memory by the instruction that uses them, their addresses inside the read, and a constant spread straight from memory. ns, 512 points or 64 tables, 1.9.13 and M440 (i5-9600K).
+
+  | | 1.9.13 | M440 |
+  | --- | --- | --- |
+  | 512 points `^[3]f32` made of unit length, turned both ways | 2,710 | 391 |
+  | The same one at a time; kept turned | 918, - | 916, 309 |
+  | `[8][3]f32` turned, and back | 938, 1,310 | 91, 134 |
+  | `[8][4]f32` turned, and back | 1,130, 1,170 | 123, 175 |
+  | `[4][3]f64` turned, and back | 773, 943 | 84, 115 |
+  | `[4][4]f32`, `[4][4]f64`, `[8][8]f32` | 767, 792, 1,840 | 116, 119, 358 |
+
+  - *Note:* 2026-12-22. 0.76 ns a point, where one at a time is 1.79 and by hand 0.69.
+
+- [ ] **154.** Every program that uses `std.str` or `std.fmt` has the whole of `std.math` read, checked and its tables worked out, since `std.bytes` compares rows with `math.eq` and `math.ne` (M438). `strata check` of a hello program: 49 ms with the `std` of 1.9.7 and 80 ms now, a build 72 and 90 (i5-9600K, best of 12). `std.math` alone is 32 ms of a check: some 13 for its tables (`LN_T`, `TWO_OVER_PI` and the rest, none above 2 alone) and 19 for its 5,145 lines. Nothing of it is in the program, which is the same.
+  - *Note:* found 2026-12-22, recording 1.9.14. What might cure it: a constant worked out only once something the program reaches reads it, as functions are made; or the row comparisons in a module of their own that `std.math` and `std.bytes` both use. The second asks how a function of one module is offered under another's name.
+
+- [ ] **155.** Three kinds of instruction are written a byte or two longer than they need be: a byte stored from `al`, `cl`, `dl` or `bl` has a prefix (`40`) only the other registers need; `add`, `cmp`, `and`, `or` and `sub` of a large number with `rax` have a form without the register; a shift by 1 has one without the count.
+  - *Measured:* 2026-12-22, bytes of code: the byte stores alone 2,190 of Audio Studio's 1,270,855 and 383 of Ridgeline's 338,809; all three together 0.12 % (`bench_sieve`) to 0.43 % (`http_server`), 0.25 % of Audio Studio and 0.27 % of Ridgeline, counting one byte for each. Time was not measured.
+  - *Found:* by having LLVM assemble what `strata disasm` prints for every program in `examples`, both builds: 91,579 different instructions that are not jumps, and each is the instruction LLVM writes for that text, 1,333 of them by other bytes (these and forms of the same length).
+
+- [ ] **156.** A build takes longer than at 1.9.7. A million generated lines, both versions in turn, five times each: 10.1 to 10.7 s then, 12.0 to 12.6 now (19% at their best), and 1,911 MB then, 2,076 now, the code the same size. `hello`, fifteen times each, 32.9 ms and 54.8 at the middle. Not yet taken apart. What has come since: every build writes a `.pdb` (M432), arrays of numbers go through the passes as one value (M438), each function's first error is kept (M436), and `std.bytes` uses `std.math` (entry 154), which is likely much of `hello` and none of the million lines.
+  - *Note:* 2026-12-23, the versions between, all with the `std` of 1.9.7, two builds each in turn, beside a Rails run, so to within about a second. Seconds: 1.9.7 10.4 and 11.5, 1.9.11 11.6 and 11.8, 1.9.12 12.4 and 13.0, 1.9.13 12.0 and 13.0, after M440 12.4 and 12.9, 1.10.0 13.2 and 13.4. The memory is sure: 1,913 MB up to 1.9.11 and 2,073 from 1.9.12 on, which is Wave 79's (the `.pdb` and the crash report's tables). Arrays worked whole (M438 to M440) add nothing that shows here.

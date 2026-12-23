@@ -1,0 +1,318 @@
+//! kit.jobs.runtime hardening program (Gate 9), run by tests/run_jobs.ps1:
+//!
+//!     strata run kit/tests/jobs_soak.str -- trials 100        seeded randomized trials 1..100
+//!     strata run kit/tests/jobs_soak.str -- million           1,000,000 owned jobs + a 1,000,000-item range
+//!     strata run kit/tests/jobs_soak.str -- soak 10           seeded trials until 10 minutes pass
+//!
+//! Each trial builds a runtime from a random configuration and drives a random mix of operations
+//! (spawn, after/when_all, groups, cancel, release, reprioritize, owner delivery with revisions,
+//! scopes, pump), then shuts down and checks exact invariants:
+//! - every admitted context cleaned up once, and no refused one
+//! - bodies run at most once
+//! - every payload either taken or dropped exactly once
+//! - metrics balance, and nothing is left live
+//!
+//! A failing trial prints its seed (rerun it with `trials-from SEED 1`).
+use kit.jobs.runtime as rtm
+use std.atomic
+use std.env
+use std.fmt
+use std.mem
+use std.rand
+use std.str
+use std.time
+
+let MAXC: i64 = 4096
+
+// totals across trials, to show the trials actually exercised the runtime
+var T_ADMITTED: i64 = 0
+var T_RUNS: i64 = 0
+var T_DELIVERED: i64 = 0
+var T_PAYLOADS: i64 = 0
+var T_REJECTED: i64 = 0
+var T_SCOPE: i64 = 0
+
+type Ctx = {
+    runs: i64 = 0,
+    cleanups: i64 = 0,
+    admitted: bool = false,
+    mode: i64 = 0,          // 0 ok, 1 fail, 2 polls cancellation briefly, 3 payload
+    payloads: i64 = 0,
+    drops: i64 = 0,
+    taken: i64 = 0,
+    delivered: i64 = 0,
+}
+
+type Trial = {
+    ctxs: ^Ctx,
+    nctx: i64 = 0,
+    handles: [512]rtm.Task = [rtm.Task {}; 512],
+    nh: i64 = 0,
+    groups: [16]rtm.Group = [rtm.Group {}; 16],
+    ng: i64 = 0,
+    rev: u64 = 1,
+    scope_hits: i64 = 0,
+}
+
+fn body(ctx: *u8, x: *rtm.Exec) -> i64 {
+    let c = ctx as *Ctx
+    _ = atomic.fetch_add[i64](&c.runs, 1, atomic.Order.AcqRel)
+    if c.mode == 1 { return 3 }
+    if c.mode == 2 {
+        loop k in 0..200 { if x.cancelled() { return rtm.CANCELLED } }
+    }
+    x.set_value(7)
+    return 0
+}
+
+// Payload drops are counted per context through a small header
+type Pay = { c: *Ctx }
+
+fn drop_payload(p: ^u8, n: i64) {
+    let pay = p as *Pay
+    _ = atomic.fetch_add[i64](&pay.c.drops, 1, atomic.Order.AcqRel)
+    mem.free_array[u8](&mem.heap, p, n)
+}
+
+fn body_pay(ctx: *u8, x: *rtm.Exec) -> i64 {
+    let c = ctx as *Ctx
+    _ = atomic.fetch_add[i64](&c.runs, 1, atomic.Order.AcqRel)
+    let p = mem.alloc_array[u8](&mem.heap, 16)
+    (p as *Pay).c = c
+    _ = atomic.fetch_add[i64](&c.payloads, 1, atomic.Order.AcqRel)
+    x.set_payload(p, 16, drop_payload)
+    return 0
+}
+
+fn cleanup(ctx: *u8) {
+    let c = ctx as *Ctx
+    _ = atomic.fetch_add[i64](&c.cleanups, 1, atomic.Order.AcqRel)
+}
+
+fn on_deliver(ctx: *u8, d: *rtm.Delivery) {
+    let c = ctx as *Ctx
+    c.delivered += 1
+    if c.mode == 3 {
+        let o = d.take() catch { return }
+        let p = o.payload
+        if p != null { c.taken += 1; mem.free_array[u8](&mem.heap, p, 16) }
+    }
+}
+
+fn item(i: i64, ctx: *u8) {
+    let t = ctx as *Trial
+    _ = atomic.fetch_add[i64](&t.scope_hits, 1, atomic.Order.AcqRel)
+}
+
+fn new_ctx(t: *Trial, rng: *rand.Rng) -> *Ctx {
+    if t.nctx >= MAXC { return &t.ctxs[MAXC - 1] } // never reached with the op counts below
+    let c = &t.ctxs[t.nctx]
+    t.nctx += 1
+    c.* = Ctx { mode: rng.next_range(0, 4) }
+    return c
+}
+
+fn pick_class(rng: *rand.Rng) -> rtm.Class {
+    let k = rng.next_range(0, 3)
+    return if k == 0 { rtm.Class.High } else if k == 1 { rtm.Class.Mid } else { rtm.Class.Low }
+}
+
+fn pick_urg(rng: *rand.Rng) -> rtm.Urgency {
+    let k = rng.next_range(0, 3)
+    return if k == 0 { rtm.Urgency.Urgent } else if k == 1 { rtm.Urgency.Normal } else { rtm.Urgency.Background }
+}
+
+fn keep(t: *Trial, h: rtm.Task) {
+    if t.nh < 512 { t.handles[t.nh] = h; t.nh += 1 }
+}
+
+// One trial; returns an empty string when every invariant holds, else a description
+fn trial(seed: u64) -> str {
+    var rng = rand.Rng.new(seed)
+    let budget = rng.next_range(0, 7)
+    let quota = if rng.next_bool() { 8 as i64 } else { 256 as i64 }
+    var cfg = rtm.Config {
+        budget: budget,
+        high: rtm.ClassConfig { max_tasks: quota },
+        mid: rtm.ClassConfig { max_tasks: quota },
+        low: rtm.ClassConfig { max_tasks: quota },
+        max_edges: if rng.next_bool() { 16 as i64 } else { 1024 as i64 },
+        max_groups: 16,
+        max_owner_backlog: if rng.next_bool() { 4 as i64 } else { 256 as i64 },
+        trace_capacity: if rng.next_bool() { 64 as i64 } else { 0 as i64 },
+    }
+    if budget == 1 && rng.next_bool() { cfg.shared_single_worker = true }
+    let rt = rtm.Runtime.create(&mem.heap, cfg) catch { return "create failed" }
+    var t = Trial { ctxs: mem.alloc_array[Ctx](&mem.heap, MAXC) }
+    let ops = rng.next_range(200, 1200)
+    loop op in 0..ops {
+        let kind = rng.next_range(0, 100)
+        if kind < 35 {
+            let c = new_ctx(&t, &rng)
+            var d = rtm.Desc { run: if c.mode == 3 { body_pay } else { body }, ctx: c as *u8, cleanup: cleanup, urgency: pick_urg(&rng) }
+            if rng.next_range(0, 4) == 0 { d.deliver = on_deliver; d.deliver_ctx = c as *u8 }
+            if rng.next_range(0, 5) == 0 { d.rev_cell = &t.rev; d.revision = t.rev; if d.deliver == null { d.deliver = on_deliver; d.deliver_ctx = c as *u8 } }
+            if t.ng > 0 && rng.next_bool() { d.group = t.groups[rng.next_range(0, t.ng)] }
+            if rng.next_bool() { d.elig = rtm.Eligibility.CallerSafe }
+            let h = rt.try_spawn(pick_class(&rng), d) catch { continue }
+            c.admitted = true
+            keep(&t, h)
+        } else if kind < 50 && t.nh > 0 {
+            let c = new_ctx(&t, &rng)
+            let n = rng.next_range(1, 5)
+            var deps = [rtm.Dep.OnTask(rtm.Task {}); 4]
+            var nd: i64 = 0
+            loop k in 0..n {
+                let h = t.handles[rng.next_range(0, t.nh)]
+                var dup = false
+                loop j in 0..nd { match deps[j] { rtm.Dep.OnTask(o) => { if o.index == h.index && o.gen == h.gen { dup = true } }, _ => {} } }
+                if !dup { deps[nd] = rtm.Dep.OnTask(h); nd += 1 }
+            }
+            if t.ng > 0 && rng.next_range(0, 3) == 0 { deps[0] = rtm.Dep.OnGroup(t.groups[rng.next_range(0, t.ng)]) }
+            let pol = if rng.next_bool() { rtm.Policy.AllSuccess } else { rtm.Policy.AllSettled }
+            let h = rt.after(pick_class(&rng), rtm.Desc { run: if c.mode == 3 { body_pay } else { body }, ctx: c as *u8, cleanup: cleanup }, deps[0..nd], pol) catch { continue }
+            c.admitted = true
+            keep(&t, h)
+        } else if kind < 56 {
+            if t.ng < 16 {
+                let g = rt.group_open() catch { continue }
+                t.groups[t.ng] = g
+                t.ng += 1
+            }
+        } else if kind < 62 && t.ng > 0 {
+            let g = t.groups[rng.next_range(0, t.ng)]
+            if rng.next_range(0, 4) == 0 { _ = rt.group_cancel(g) } else { _ = rt.group_seal(g) }
+        } else if kind < 70 && t.nh > 0 {
+            _ = rt.cancel(t.handles[rng.next_range(0, t.nh)])
+        } else if kind < 80 && t.nh > 0 {
+            let k = rng.next_range(0, t.nh)
+            let h = t.handles[k]
+            if rng.next_bool() {
+                let o = rt.take(h) catch { rtm.Outcome {} }
+                let p = o.payload
+                if p != null { (p as *Pay).c.taken += 1; mem.free_array[u8](&mem.heap, p, 16) }
+            }
+            _ = rt.release(h)
+            t.handles[k] = t.handles[t.nh - 1]
+            t.nh -= 1
+        } else if kind < 84 && t.nh > 0 {
+            _ = rt.reprioritize(t.handles[rng.next_range(0, t.nh)], pick_urg(&rng))
+        } else if kind < 88 {
+            t.rev += 1
+        } else if kind < 93 {
+            let n = rng.next_range(1, 300)
+            _ = rt.parallel_for(pick_class(&rng), n, item, (&t) as *u8, rtm.ScopeOpts {})
+        } else {
+            _ = rt.pump(rng.next_range(1, 20), 0) catch { rtm.PumpReport {} }
+        }
+    }
+    loop k in 0..t.ng { _ = rt.group_seal(t.groups[k]) }
+    let mode = if rng.next_bool() { rtm.ShutdownMode.Finish } else { rtm.ShutdownMode.CancelPending }
+    let rep = rt.shutdown(30000, mode) catch { return "shutdown refused" }
+    var why: str = ""
+    if !rep.complete { why = "shutdown incomplete" }
+    // release the handles still held: untaken payloads are dropped exactly once
+    loop k in 0..t.nh { _ = rt.release(t.handles[k]) }
+    loop k in 0..t.ng { _ = rt.group_release(t.groups[k]) }
+    let n = rt.counts()
+    let cm = rt.class_metrics()
+    var sub: i64 = 0
+    var adm: i64 = 0
+    loop c in 0..3 {
+        var rej: i64 = 0
+        loop w in 0..7 { rej += cm[c].rejected[w] }
+        if cm[c].submitted != cm[c].admitted + rej { why = "class metrics do not balance" }
+        if cm[c].completed != cm[c].succeeded + cm[c].failed + cm[c].cancelled + cm[c].prereq_failed { why = "outcomes do not balance" }
+        sub += cm[c].submitted
+        adm += cm[c].admitted
+    }
+    if n.live != 0 || n.owner_backlog != 0 || n.owner_reserved != 0 { why = "work left live after shutdown" }
+    if !rt.destroy() { why = "destroy refused" }
+    T_SCOPE += t.scope_hits
+    loop i in 0..t.nctx {
+        let c = &t.ctxs[i]
+        if c.admitted { T_ADMITTED += 1 } else { T_REJECTED += 1 }
+        T_RUNS += c.runs
+        T_DELIVERED += c.delivered
+        T_PAYLOADS += c.payloads
+        if c.admitted && c.cleanups != 1 { why = "an admitted context was not cleaned up exactly once" }
+        if !c.admitted && c.cleanups != 0 { why = "a refused context was cleaned up" }
+        if c.runs > 1 { why = "a body ran twice" }
+        if c.payloads != c.drops + c.taken { why = "a payload was lost or dropped twice" }
+    }
+    mem.free_array[Ctx](&mem.heap, t.ctxs, MAXC)
+    return why
+}
+
+fn trials(from: u64, count: i64) -> i64 {
+    var failed: i64 = 0
+    let t0 = time.now_ns()
+    loop k in 0..count {
+        let seed = from + (k as u64)
+        let why = trial(seed)
+        if why.len > 0 { fmt.println("TRIAL seed={} FAIL: {}", seed, why); failed += 1 }
+    }
+    fmt.println("TRIALS from={} count={} failed={} elapsed_ms={} | admitted={} refused={} bodies_run={} delivered={} payloads={} scope_items={}", from, count, failed, (time.now_ns() - t0) / 1000000,
+        T_ADMITTED, T_REJECTED, T_RUNS, T_DELIVERED, T_PAYLOADS, T_SCOPE)
+    return failed
+}
+
+fn tiny(ctx: *u8, x: *rtm.Exec) -> i64 { return 0 }
+
+fn count_item(i: i64, ctx: *u8) { _ = atomic.fetch_add[i64](ctx as *i64, 1, atomic.Order.Relaxed) }
+
+fn million() -> i64 {
+    let rt = rtm.Runtime.create(&mem.heap, rtm.Config { mid: rtm.ClassConfig { max_tasks: 4096 } }) catch { return 1 }
+    let n: i64 = 1000000
+    var accepted: i64 = 0
+    var full: i64 = 0
+    let t0 = time.now_ns()
+    loop accepted < n {
+        let h = rt.try_spawn(rtm.Class.Mid, rtm.Desc { run: tiny }) catch { full += 1; continue }
+        _ = rt.release(h)
+        accepted += 1
+    }
+    let rep = rt.drain(60000) catch { return 1 }
+    let t_jobs = time.now_ns() - t0
+    let cm = rt.class_metrics()
+    var hits: i64 = 0
+    let t1 = time.now_ns()
+    _ = rt.parallel_for(rtm.Class.Mid, n, count_item, (&hits) as *u8, rtm.ScopeOpts {})
+    let t_range = time.now_ns() - t1
+    let lm = rt.lock_metrics()
+    fmt.println("MILLION jobs={} completed={} full_retries={} ms={} jobs_per_s={} | range items={} ms={} | lock acquired={} contended={} wait_ms={}",
+        accepted, cm[1].completed, full, t_jobs / 1000000, n * 1000000000 / (if t_jobs > 0 { t_jobs } else { 1 as i64 }),
+        hits, t_range / 1000000, lm.acquired, lm.contended, lm.wait_ns_total / 1000000)
+    let ok_ = rep.complete && cm[1].completed == n && hits == n
+    if !rt.destroy() { return 1 }
+    return if ok_ { 0 as i64 } else { 1 as i64 }
+}
+
+up fn main() -> i64 {
+    let a = env.args(&mem.heap)
+    var mode: str = "trials"
+    var num: i64 = 10
+    var from: i64 = 1
+    if a.len > 1 { mode = a.ptr[1] }
+    if a.len > 2 { num = str.parse_i64(a.ptr[2]) catch { 10 } }
+    if a.len > 3 { from = num; num = str.parse_i64(a.ptr[3]) catch { 1 } }
+    if mode == "million" { return million() }
+    if mode == "trials" { return if trials(1, num) == 0 { 0 as i64 } else { 1 as i64 } }
+    if mode == "trials-from" { return if trials(from as u64, num) == 0 { 0 as i64 } else { 1 as i64 } }
+    if mode == "soak" {
+        let deadline = time.now_ns() + num * 60 * 1000000000
+        var seed: u64 = 1000000
+        var failed: i64 = 0
+        var runs: i64 = 0
+        loop time.now_ns() < deadline {
+            failed += trials(seed, 25)
+            seed += 25
+            runs += 25
+            if million() != 0 { failed += 1 }
+        }
+        fmt.println("SOAK minutes={} trials={} failed={}", num, runs, failed)
+        return if failed == 0 { 0 as i64 } else { 1 as i64 }
+    }
+    fmt.println("usage: trials N | trials-from SEED N | million | soak MINUTES")
+    return 2
+}

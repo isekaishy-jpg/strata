@@ -13,7 +13,7 @@ use std.math as m
 use std.vec
 use std.str as sstr
 use std.fmt
-use kit.math.linalg as la
+use kit.ds.history
 use color as col
 use texture as tex
 
@@ -30,84 +30,61 @@ up type BrushParams = {
     weld_eps: f64 = 1.0e-4,
 }
 
-up type PaintSnapshot = {
-    weights: vec.Vec[[4]f64],
-}
-
 up type PaintLayer = {
     mesh_id: u64 = 0,
     mesh_rev: u64 = 0,
     vertex_count: i64 = 0,
     weights: vec.Vec[[4]f64],
     locked: [4]bool = [false; 4],
-    undo_stack: vec.Vec[PaintSnapshot],
-    redo_stack: vec.Vec[PaintSnapshot],
+    /// The weights as they were before each of the last 32 strokes, and after each undone.
+    past: history.History[vec.Vec[[4]f64]],
     alloc: mem.Allocator,
 }
+
+fn free_weights(w: *vec.Vec[[4]f64], alloc: mem.Allocator) { w.free() }
 
 up fn PaintLayer.init(alloc: mem.Allocator, mesh_id: u64, mesh_rev: u64, vcount: i64) -> PaintLayer {
     var w = vec.Vec.new[[4]f64](alloc)
     loop i in 0..vcount {
         w.push([1.0, 0.0, 0.0, 0.0])
     }
+    var past = history.History.new[vec.Vec[[4]f64]](alloc, 32)
+    past.on_drop = free_weights
     return PaintLayer {
         mesh_id: mesh_id,
         mesh_rev: mesh_rev,
         vertex_count: vcount,
         weights: w,
-        undo_stack: vec.Vec.new[PaintSnapshot](alloc),
-        redo_stack: vec.Vec.new[PaintSnapshot](alloc),
+        past: past,
         alloc: alloc,
     }
 }
 
 up fn PaintLayer.free(p: *PaintLayer) {
     p.weights.free()
-    loop i in 0..p.undo_stack.len { p.undo_stack.ptr[i].weights.free() }
-    p.undo_stack.free()
-    loop i in 0..p.redo_stack.len { p.redo_stack.ptr[i].weights.free() }
-    p.redo_stack.free()
+    p.past.free()
     p.vertex_count = 0
 }
 
-fn clone_weights(alloc: mem.Allocator, src: *vec.Vec[[4]f64]) -> PaintSnapshot {
-    var out = vec.Vec.new[[4]f64](alloc)
-    loop i in 0..src.len { out.push(src.ptr[i]) }
-    return PaintSnapshot { weights: out }
-}
-
+/// Keep the weights as they are, before a stroke changes them.
 up fn PaintLayer.push_undo(p: *PaintLayer) {
-    // Clear redo history on new edit
-    loop i in 0..p.redo_stack.len { p.redo_stack.ptr[i].weights.free() }
-    p.redo_stack.len = 0
-    // Bound undo history to 32 snapshots
-    if p.undo_stack.len >= 32 {
-        p.undo_stack.ptr[0].weights.free()
-        loop i in 1..p.undo_stack.len { p.undo_stack.ptr[i - 1] = p.undo_stack.ptr[i] }
-        p.undo_stack.len -= 1
-    }
-    p.undo_stack.push(clone_weights(p.alloc, &p.weights))
+    var copy = vec.Vec.new[[4]f64](p.alloc)
+    copy.extend(p.weights.slice())
+    p.past.add(copy)
 }
 
-up fn PaintLayer.undo(p: *PaintLayer) -> bool {
-    if p.undo_stack.len == 0 { return false }
-    p.redo_stack.push(clone_weights(p.alloc, &p.weights))
-    let last = p.undo_stack.len - 1
-    p.weights.free()
-    p.weights = p.undo_stack.ptr[last].weights
-    p.undo_stack.len = last
+// The weights kept change places with those there are.
+fn swap_weights(p: *PaintLayer, step: ?[]vec.Vec[[4]f64]) -> bool {
+    if step == null { return false }
+    let kept = step[0]
+    step[0] = p.weights
+    p.weights = kept
     return true
 }
 
-up fn PaintLayer.redo(p: *PaintLayer) -> bool {
-    if p.redo_stack.len == 0 { return false }
-    p.undo_stack.push(clone_weights(p.alloc, &p.weights))
-    let last = p.redo_stack.len - 1
-    p.weights.free()
-    p.weights = p.redo_stack.ptr[last].weights
-    p.redo_stack.len = last
-    return true
-}
+up fn PaintLayer.undo(p: *PaintLayer) -> bool { return swap_weights(p, p.past.undo()) }
+
+up fn PaintLayer.redo(p: *PaintLayer) -> bool { return swap_weights(p, p.past.redo()) }
 
 /// Renormalize vertex weights while strictly preserving all locked channels!
 fn normalize_respecting_locks(w_in: [4]f64, locked: [4]bool) -> [4]f64 {
@@ -164,13 +141,13 @@ fn weld_bucket(x: i64,y: i64,z: i64,n: i64) -> i64 {
 
 up fn PaintLayer.apply_stroke(
     p: *PaintLayer,
-    positions: ^la.Vec3,
-    normals: ^la.Vec3,
+    positions: ^[3]f64,
+    normals: ^[3]f64,
     vcount: i64,
     indices: ^u32,
     icount: i64,
-    hit_pos: la.Vec3,
-    hit_normal: la.Vec3,
+    hit_pos: [3]f64,
+    hit_normal: [3]f64,
     hit_vertex: i64,
     brush: BrushParams,
 ) -> i64 {
@@ -181,7 +158,7 @@ up fn PaintLayer.apply_stroke(
         return vcount
     }
     if brush.connected_only && (hit_vertex < 0 || hit_vertex >= vcount || icount < 3 || icount % 3 != 0) { return 0 }
-    if brush.connected_only && brush.reject_backface && normals[hit_vertex].dot(hit_normal) <= 0.05 { return 0 }
+    if brush.connected_only && brush.reject_backface && m.dot(normals[hit_vertex], hit_normal) <= 0.05 { return 0 }
     if brush.radius <= 1.0e-9 || brush.strength <= 1.0e-9 { return 0 }
 
     p.push_undo()
@@ -230,8 +207,8 @@ up fn PaintLayer.apply_stroke(
                 loop k in 0..3 {
                     let j = indices[start+k] as i64
                     if visited[j] != 0 { continue }
-                    let d = positions[j].sub(hit_pos)
-                    if d.dot(d) > r2*1.25 || (brush.reject_backface && normals[j].dot(hit_normal) <= 0.05) { continue }
+                    let d = positions[j] - hit_pos
+                    if m.dot(d, d) > r2*1.25 || (brush.reject_backface && m.dot(normals[j], hit_normal) <= 0.05) { continue }
                     visited[j] = 1
                     queue[qt] = j; qt += 1
                 }
@@ -245,10 +222,10 @@ up fn PaintLayer.apply_stroke(
                 loop next >= 0 {
                     let j = next
                     next = work[2*vcount+j]
-                    if visited[j] != 0 || (brush.reject_backface && normals[j].dot(hit_normal) <= 0.05) { continue }
-                    let delta = positions[j].sub(src)
-                    let d = positions[j].sub(hit_pos)
-                    if delta.dot(delta) > weld2 || d.dot(d) > r2*1.25 { continue }
+                    if visited[j] != 0 || (brush.reject_backface && m.dot(normals[j], hit_normal) <= 0.05) { continue }
+                    let delta = positions[j] - src
+                    let d = positions[j] - hit_pos
+                    if m.dot(delta, delta) > weld2 || m.dot(d, d) > r2*1.25 { continue }
                     visited[j] = 1
                     queue[qt] = j; qt += 1
                 }
@@ -256,9 +233,9 @@ up fn PaintLayer.apply_stroke(
         }
     } else {
         loop i in 0..vcount {
-            let d = positions[i].sub(hit_pos)
-            if d.dot(d) <= r2 {
-                if !brush.reject_backface || normals[i].dot(hit_normal) > 0.05 {
+            let d = positions[i] - hit_pos
+            if m.dot(d, d) <= r2 {
+                if !brush.reject_backface || m.dot(normals[i], hit_normal) > 0.05 {
                     visited[i] = 1
                 }
             }
@@ -284,7 +261,7 @@ up fn PaintLayer.apply_stroke(
     var affected: i64 = 0
     loop i in 0..vcount {
         if visited[i] == 0 { continue }
-        let dist = m.sqrt(positions[i].sub(hit_pos).dot(positions[i].sub(hit_pos)))
+        let dist = m.sqrt(m.dot(positions[i] - hit_pos, positions[i] - hit_pos))
         if dist > brush.radius { continue }
         let u = 1.0 - dist / brush.radius
         let fall = if brush.falloff > 0.01 { u * u * (3.0 - 2.0 * u) } else { 1.0 }
@@ -347,12 +324,12 @@ up fn PaintLayer.matches_mesh(p: *PaintLayer, mesh_id: u64, mesh_rev: u64, vcoun
 /// with max distance and normal alignment checks. Returns count of matched vertices.
 up fn PaintLayer.reproject(
     src: *PaintLayer,
-    src_pos: ^la.Vec3,
-    src_nrm: ^la.Vec3,
+    src_pos: ^[3]f64,
+    src_nrm: ^[3]f64,
     dst_mesh_id: u64,
     dst_mesh_rev: u64,
-    dst_pos: ^la.Vec3,
-    dst_nrm: ^la.Vec3,
+    dst_pos: ^[3]f64,
+    dst_nrm: ^[3]f64,
     dst_vcount: i64,
     max_dist: f64,
     min_normal_dot: f64,
@@ -367,9 +344,9 @@ up fn PaintLayer.reproject(
         var best: i64 = -1
         var best_d2 = md2
         loop si in 0..src.vertex_count {
-            if src_nrm[si].dot(dn) < min_normal_dot { continue }
-            let d = src_pos[si].sub(dp)
-            let d2 = d.dot(d)
+            if m.dot(src_nrm[si], dn) < min_normal_dot { continue }
+            let d = src_pos[si] - dp
+            let d2 = m.dot(d, d)
             if d2 <= best_d2 {
                 best_d2 = d2
                 best = si

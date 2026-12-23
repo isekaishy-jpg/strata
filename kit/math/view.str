@@ -1,0 +1,305 @@
+//! A camera's matrices, for every graphics interface. They differ in how depth is kept and in which way y
+//! goes on the screen; `Clip` says both, by a name:
+//!
+//!     let clip = view.VULKAN.reversed()
+//!     let eye = view.look(from, at, [0.0, 1.0, 0.0])
+//!     let lens = view.perspective(clip, 1.0, width / height, 0.1, math.INF)
+//!     let whole = math.mul(lens, eye)
+//!
+//! **What the eye sees** has x to the right, y up, and looks along -z, whatever the interface. **Pixels**
+//! are counted from the left and from the top, the middle of the first being 0.5, 0.5. Matrices are by
+//! columns with the vector on the right. Of `f32` or `f64`.
+
+use std.math
+use kit.math.axes
+use kit.math.trs
+
+/// Depth at the nearest that is seen, and at the furthest.
+up type Depth: u8 = | ZeroToOne | OneToZero | MinusOneToOne
+
+up type Clip = {
+    depth: Depth,
+    /// Whether y grows downward after the matrix.
+    y_down: bool,
+}
+
+up let VULKAN = Clip { depth: Depth.ZeroToOne, y_down: true }
+up let DIRECT3D = Clip { depth: Depth.ZeroToOne, y_down: false }
+up let METAL = DIRECT3D
+up let WEBGPU = DIRECT3D
+up let OPENGL = Clip { depth: Depth.MinusOneToOne, y_down: false }
+
+/// The same with 1 near and 0 far, which is the one to choose where depth is a float: its steps are finest
+/// near 0, and so is what is far away. Depth is then cleared to 0, and the greater one is nearer. Not for
+/// one whose depth goes from -1, where it would gain nothing.
+up fn Clip.reversed(c: Clip) -> Clip {
+    assert(c.depth != Depth.MinusOneToOne)
+    return Clip { depth: if c.depth == Depth.ZeroToOne { Depth.OneToZero } else { Depth.ZeroToOne }, y_down: c.y_down }
+}
+
+// Depth at the nearest and the furthest.
+fn ends[T](c: Clip) -> (T, T) {
+    return match c.depth {
+        ZeroToOne => (0.0, 1.0)
+        OneToZero => (1.0, 0.0)
+        MinusOneToOne => (-1.0, 1.0)
+    }
+}
+
+// The two numbers by which depth is `a + b / distance`.
+fn by_distance[T](c: Clip, near: T, far: T) -> (T, T) {
+    let (n, f) = ends[T](c)
+    // `far` may be infinite. Written so that the end which is 0 stays 0.
+    let r = if math.is_inf(far) { 0.0 as T } else { near / far }
+    let a = (f - n * r) / (1.0 - r)
+    return (a, (n - f) / (1.0 - r) * near)
+}
+
+/// What is seen through a window at `near`, whose sides are at `left`, `right`, `bottom` and `top` there:
+/// for headsets, tiles of a large picture, and mirrors. `far` may be infinite.
+up fn off_centre[T](c: Clip, left: T, right: T, bottom: T, top: T, near: T, far: T) -> [4][4]T {
+    let (a, b) = by_distance(c, near, far)
+    let (w, h) = (right - left, top - bottom)
+    let y: T = if c.y_down { -1.0 } else { 1.0 }
+    return [
+        [2.0 * near / w, 0.0, 0.0, 0.0],
+        [0.0, 2.0 * near / h * y, 0.0, 0.0],
+        [(right + left) / w, (top + bottom) / h * y, -a, -1.0],
+        [0.0, 0.0, b, 0.0],
+    ]
+}
+
+/// What a camera sees: `fov` radians from bottom to top, `wide` times as wide as high, from `near`, above 0,
+/// to `far`, which may be infinite.
+up fn perspective[T](c: Clip, fov: T, wide: T, near: T, far: T) -> [4][4]T {
+    let (a, b) = by_distance(c, near, far)
+    let f = 1.0 / math.tan(fov * 0.5)
+    return [[f / wide, 0.0, 0.0, 0.0], [0.0, if c.y_down { -f } else { f }, 0.0, 0.0], [0.0, 0.0, -a, -1.0], [0.0, 0.0, b, 0.0]]
+}
+
+/// The angle from bottom to top, for one from side to side.
+up fn fov_from_width[T](fov: T, wide: T) -> T {
+    return math.atan(math.tan(fov * 0.5) / wide) * 2.0
+}
+
+/// What is seen without perspective: the box between these sides, from `near` to `far` in front of the eye.
+/// `near` may be below 0.
+up fn orthographic[T](c: Clip, left: T, right: T, bottom: T, top: T, near: T, far: T) -> [4][4]T {
+    let (n, f) = ends[T](c)
+    let (w, h, d) = (right - left, top - bottom, far - near)
+    let y: T = if c.y_down { -1.0 } else { 1.0 }
+    return [
+        [2.0 / w, 0.0, 0.0, 0.0],
+        [0.0, 2.0 / h * y, 0.0, 0.0],
+        [0.0, 0.0, (n - f) / d, 0.0],
+        [-(right + left) / w, -(top + bottom) / h * y, (n * far - f * near) / d, 1.0],
+    ]
+}
+
+/// `lens` with all it shows moved right and down by a part of a pixel, for smoothing edges over several
+/// frames. `size` is the screen's.
+up fn jittered[T](c: Clip, lens: [4][4]T, pixels: [2]T, size: [2]T) -> [4][4]T {
+    var m = lens
+    let (x, y) = (2.0 * pixels.x / size.x, 2.0 * pixels.y / size.y * (if c.y_down { 1.0 as T } else { -1.0 as T }))
+    loop i in 0..4 {
+        m[i].x += x * lens[i].w
+        m[i].y += y * lens[i].w
+    }
+    return m
+}
+
+/// The world as an eye at `from` sees it that looks along `ahead`, its head toward `above`. Neither need
+/// be one long. In a right-handed world; `of` serves every one. Where the two directions are along one
+/// line another above is taken, always the same.
+up fn look_along[T](from: [3]T, ahead: [3]T, above: [3]T) -> [4][4]T {
+    let q = axes.CAMERA.facing(ahead, above).conj()
+    let m = q.to_matrix()
+    let at = q.rotate(-from)
+    return [[m[0].x, m[0].y, m[0].z, 0.0], [m[1].x, m[1].y, m[1].z, 0.0], [m[2].x, m[2].y, m[2].z, 0.0], [at.x, at.y, at.z, 1.0]]
+}
+
+/// The same, looking at a place.
+up fn look[T](from: [3]T, at: [3]T, above: [3]T) -> [4][4]T {
+    return look_along(from, at - from, above)
+}
+
+/// The world as an eye sees it that is held in it as any other thing is: at a place, turned, and looking
+/// ahead as `held` has it, in a world of the same convention. Lengths stay the world's. Its scale is
+/// not looked at. Where the world is left-handed this mirrors, and triangles wind the other way.
+up fn of[T](eye: trs.Trs[T], held: axes.Axes) -> [4][4]T {
+    let across = axes.change(held, axes.CAMERA)
+    let m = eye.turn.conj().to_matrix()
+    let at = across.direction(eye.turn.conj().rotate(-eye.at))
+    let (x, y, z) = (across.direction(m[0]), across.direction(m[1]), across.direction(m[2]))
+    return [[x.x, x.y, x.z, 0.0], [y.x, y.y, y.z, 0.0], [z.x, z.y, z.z, 0.0], [at.x, at.y, at.z, 1.0]]
+}
+
+/// What undoes `look`, `look_along` and `of`: from what the eye sees to the world. Its last column is where
+/// the eye is.
+up fn inverse_eye[T](m: [4][4]T) -> [4][4]T {
+    let t = math.transpose(m)
+    let at: [3]T = [-math.dot(m[0].xyz, m[3].xyz), -math.dot(m[1].xyz, m[3].xyz), -math.dot(m[2].xyz, m[3].xyz)]
+    return [[t[0].x, t[0].y, t[0].z, 0.0], [t[1].x, t[1].y, t[1].z, 0.0], [t[2].x, t[2].y, t[2].z, 0.0], [at.x, at.y, at.z, 1.0]]
+}
+
+/// What undoes `perspective`, `off_centre`, `orthographic` and one of them `jittered`, each number within
+/// 2 ulps of the true one, which a general inverse does not give where `far` is far.
+up fn inverse_lens[T](m: [4][4]T) -> [4][4]T {
+    let (x, y) = (1.0 / m[0].x, 1.0 / m[1].y)
+    if m[2].w == 0.0 {
+        let z = 1.0 / m[2].z
+        return [[x, 0.0, 0.0, 0.0], [0.0, y, 0.0, 0.0], [0.0, 0.0, z, 0.0], [-m[3].x * x, -m[3].y * y, -m[3].z * z, 1.0]]
+    }
+    let b = 1.0 / m[3].z
+    return [[x, 0.0, 0.0, 0.0], [0.0, y, 0.0, 0.0], [0.0, 0.0, 0.0, b], [m[2].x * x, m[2].y * y, -1.0, m[2].z * b]]
+}
+
+// From -1..1 to pixels, and back.
+fn across[T](c: Clip, at: [2]T, size: [2]T) -> [2]T {
+    return [(at.x + 1.0) * 0.5 * size.x, ((if c.y_down { at.y } else { -at.y }) + 1.0) * 0.5 * size.y]
+}
+fn undo_across[T](c: Clip, pixel: [2]T, size: [2]T) -> [2]T {
+    let y = pixel.y / size.y * 2.0 - 1.0
+    return [pixel.x / size.x * 2.0 - 1.0, if c.y_down { y } else { -y }]
+}
+
+/// Where a place of the world is on the screen: pixels from the left and from the top, and its depth.
+/// `whole` is lens and eye together. Null for what is beside or behind the eye. What is not on the
+/// screen has pixels beyond it.
+up fn to_screen[T](c: Clip, whole: [4][4]T, place: [3]T, size: [2]T) -> ?[3]T {
+    let p = math.mul(whole, [place.x, place.y, place.z, 1.0])
+    if !(p.w > 0.0) { return null }
+    let q = across(c, p.xy / p.w, size)
+    return [q.x, q.y, p.z / p.w]
+}
+
+/// The place of the world that is at a pixel at a depth. `back` undoes lens and eye:
+/// `math.mul(inverse_eye(eye), inverse_lens(lens))`.
+up fn from_screen[T](c: Clip, back: [4][4]T, pixel: [2]T, depth: T, size: [2]T) -> [3]T {
+    let p = undo_across(c, pixel, size)
+    let q = math.mul(back, [p.x, p.y, depth, 1.0])
+    return q.xyz / q.w
+}
+
+/// What lies under a pixel: from where on the nearest plane, and which way, one long. `back` is as for
+/// `from_screen`. It is as good where there is no furthest plane.
+up fn ray[T](c: Clip, back: [4][4]T, pixel: [2]T, size: [2]T) -> ([3]T, [3]T) {
+    let p = undo_across(c, pixel, size)
+    let (n, f) = ends[T](c)
+    let from = math.mul(back, [p.x, p.y, n, 1.0])
+    // How the place goes as depth does, before it is divided: right where the far end is not a place.
+    let step = back[2] * (f - n)
+    let along = step.xyz * from.w - from.xyz * step.w
+    return (from.xyz / from.w, math.normalize(along))
+}
+
+/// How far in front of the eye a depth is, for what `perspective` or `off_centre` made with this `near`
+/// and `far`. Along the way the eye looks, and not along a ray.
+up fn distance[T](c: Clip, near: T, far: T, depth: T) -> T {
+    let (a, b) = by_distance(c, near, far)
+    return b / (depth - a)
+}
+
+/// A place far from the world's middle as seen from the eye's, in the `f32` a graphics card takes. Kept
+/// in `f32` themselves, places tremble: 10 km out they are a millimetre apart. Subtract first, in
+/// `f64`, and leave the eye at 0 in the matrix.
+up fn relative(place: [3]f64, eye: [3]f64) -> [3]f32 {
+    return (place - eye) as [3]f32
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+test use kit.math.quat
+
+test let CLIPS = [VULKAN, DIRECT3D, OPENGL, Clip { depth: Depth.OneToZero, y_down: true }, Clip { depth: Depth.OneToZero, y_down: false }]
+test fn on(p: ?[3]f64) -> [3]f64 {
+    if p == null { panic("not on the screen") }
+    return p
+}
+test fn off(a: [4][4]f64, b: [4][4]f64) -> f64 {
+    var worst = 0.0
+    loop i in 0..4 { worst = math.max(worst, math.max_element(math.abs(a[i] - b[i]))) }
+    return worst
+}
+
+test "depth and sides, for each interface" {
+    loop c in CLIPS[..] {
+        let (n, f) = ends[f64](c)
+        let size = [800.0, 600.0]
+        loop far in [50.0, math.INF][..] {
+            let m = perspective(c, math.PI / 2.0, 800.0 / 600.0, 0.5, far)
+            let near = on(to_screen(c, m, [0.0, 0.0, -0.5], size))
+            assert(math.distance(near, [400.0, 300.0, n]) < 1e-12)
+            let end = on(to_screen(c, m, [0.0, 0.0, -(math.min(far, 1e12))], size))
+            assert(math.abs(end.z - f) < 1e-11)
+            // At 45 degrees up is the top edge, and right is right.
+            assert(math.distance(on(to_screen(c, m, [0.0, 2.0, -2.0], size)).xy, [400.0, 0.0]) < 1e-12)
+            assert(on(to_screen(c, m, [1.0, 0.0, -2.0], size)).x > 400.0)
+            assert(to_screen(c, m, [0.0, 0.0, 1.0], size) == null)
+            loop d in [0.5, 1.0, 7.0, 49.0][..] {
+                let at = on(to_screen(c, m, [0.1, 0.2, -d], size))
+                assert(math.abs(distance(c, 0.5, far, at.z) - d) < 1e-11)
+            }
+        }
+        let o = orthographic(c, -2.0, 6.0, -1.0, 5.0, -3.0, 9.0)
+        assert(math.distance(on(to_screen(c, o, [-2.0, 5.0, 3.0], size)), [0.0, 0.0, n]) < 1e-12)
+        assert(math.distance(on(to_screen(c, o, [6.0, -1.0, -9.0], size)), [800.0, 600.0, f]) < 1e-12)
+        // The middle window is what `perspective` has.
+        let half = 0.5 * math.tan(0.4)
+        assert(off(off_centre(c, -half * 1.5, half * 1.5, -half, half, 0.5, 80.0), perspective(c, 0.8, 1.5, 0.5, 80.0)) < 1e-14)
+    }
+    assert(math.abs(math.tan(fov_from_width(1.2, 1.5) / 2.0) * 1.5 - math.tan(0.6)) < 1e-15)
+}
+
+test "there and back, and the ray under a pixel" {
+    var r = rand.Rng.new(9)
+    let size = [1920.0, 1080.0]
+    loop i in 0..1000 {
+        let c = CLIPS[i % 5]
+        let from = [r.next_f64() * 9.0, r.next_f64() * 9.0, r.next_f64() * 9.0]
+        let at = [r.next_f64() * 9.0, r.next_f64() * 9.0, -5.0]
+        let eye = look(from, at, [0.0, 1.0, 0.0])
+        let far = if i % 3 == 0 { math.INF } else { 200.0 }
+        var lens = if i % 4 == 0 { orthographic(c, -4.0, 5.0, -3.0, 3.0, 0.1, 200.0) } else if i % 4 == 1 { off_centre(c, -0.1, 0.05, -0.04, 0.1, 0.1, far) } else { perspective(c, 1.0, 1.7, 0.1, far) }
+        if i % 7 == 0 { lens = jittered(c, lens, [0.25, -0.125], size) }
+        assert(off(math.mul(lens, inverse_lens(lens)), math.identity[f64, 4]()) < 1e-13)
+        assert(off(math.mul(eye, inverse_eye(eye)), math.identity[f64, 4]()) < 1e-14)
+        let whole = math.mul(lens, eye)
+        let back = math.mul(inverse_eye(eye), inverse_lens(lens))
+        let p = from + (at - from) * 0.4 + [r.next_f64(), r.next_f64(), 0.2]
+        let q = on(to_screen(c, whole, p, size))
+        assert(math.distance(from_screen(c, back, q.xy, q.z, size), p) < 1e-10)
+        let (start, along) = ray(c, back, q.xy, size)
+        assert(math.norm(math.cross(p - start, along)) < 1e-11 && math.dot(p - start, along) > 0.0)
+        assert(math.distance(math.mul(eye, [at.x, at.y, at.z, 1.0]).xyz, [0.0, 0.0, -math.distance(from, at)]) < 2e-14)
+    }
+}
+
+test "moved by a part of a pixel" {
+    loop c in CLIPS[..] {
+        let m = perspective(c, 1.0, 2.0, 0.1, 100.0)
+        let a = on(to_screen(c, m, [0.3, 0.2, -4.0], [640.0, 320.0]))
+        let b = on(to_screen(c, jittered(c, m, [0.25, 0.5], [640.0, 320.0]), [0.3, 0.2, -4.0], [640.0, 320.0]))
+        assert(math.distance(b, a + [0.25, 0.5, 0.0]) < 1e-12)
+    }
+}
+
+test "an eye held as any thing, in every convention" {
+    loop a in [axes.GLTF, axes.UNITY, axes.UNREAL, axes.BLENDER, axes.CAMERA][..] {
+        // Three steps ahead, one up and two to its right, from an eye that is turned and moved.
+        let eye = trs.Trs[f64] { at: [3.0, -1.0, 2.0], turn: quat.Quat.exp([0.3, 0.8, -0.2]), size: [1.0; 3] }
+        let there = eye.apply(a.ahead.unit[f64]() * 3.0 + a.above.unit[f64]() + a.right.unit[f64]() * 2.0)
+        let m = of(eye, a)
+        assert(math.distance(math.mul(m, [there.x, there.y, there.z, 1.0]).xyz, [2.0, 1.0, -3.0]) < 2e-15)
+        assert(math.distance(inverse_eye(m)[3].xyz, eye.at) < 1e-15)
+        assert((math.determinant(m) > 0.0) == a.right_handed())
+    }
+}
+
+test "far from the world's middle" {
+    let eye = [10000000.0, 0.0, 0.0]
+    assert(relative([10000000.001, 0.0, 0.0], eye).x > 0.00099 && relative([10000000.001, 0.0, 0.0], eye).x < 0.00101)
+}

@@ -1,0 +1,77 @@
+//! Tests for Polarity-inspired Cyberpunk / Dark Techno / Acid DSP:
+//! - Asymmetric `diode_clip` (even+odd harmonics, bounded output)
+//! - `BitCrusher` (bit-depth & sample-rate reduction)
+//! - `Mixer` strip `diode_drive` + `crush_mix` inserts
+//! - All 6 new presets (42..47: CyberSawBass, CyberReese, CyberAcid303, CyberHoover, CyberLead, CyberRumbleKick)
+
+use std.mem
+use std.math as m
+use std.testing
+use kit.synth.core as sc
+use kit.synth.fx as sfx
+use kit.synth.source as ssrc
+use kit.synth.engines as seng
+use kit.music.mix as mmix
+
+test "diode_clip asymmetry, BitCrusher quantization and mixer strip inserts" {
+    // 1. Asymmetric diode clipper produces different magnitudes for +x vs -x and stays bounded in [-1, 1]
+    let pos = sfx.diode_clip(sc.Stereo { l: 0.4, r: 0.4 }, 4.0)
+    let neg = sfx.diode_clip(sc.Stereo { l: -0.4, r: -0.4 }, 4.0)
+    assert(m.abs(pos.l) <= 1.0 && m.abs(neg.l) <= 1.0)
+    assert(m.abs(pos.l + neg.l) > 0.01) // genuinely asymmetric!
+
+    // 2. BitCrusher holds samples for `downsample` frames and quantizes cleanly
+    var bc = sfx.BitCrusher {}
+    let s0 = bc.process(sc.Stereo { l: 0.37, r: -0.62 }, 4.0, 4, 1.0)
+    let s1 = bc.process(sc.Stereo { l: 0.99, r: 0.99 }, 4.0, 4, 1.0)
+    assert(s0.l == s1.l && s0.r == s1.r) // held for divisor 4!
+
+    // 3. Mixer strip with diode_drive + post_lpf_hz + bit-crusher + continuous automation lanes
+    var mx = mmix.Mixer.init(&testing.alloc, 48000)
+    defer mx.free()
+    mx.strips[0].active = true
+    mx.strips[0].diode_drive = 5.0
+    mx.strips[0].post_lpf_hz = 2800.0
+    mx.strips[0].post_lpf_q = 1.2
+    mx.strips[0].crush_bits = 7.0
+    mx.strips[0].crush_div = 3
+    mx.strips[0].crush_mix = 0.45
+
+    mx.strips[0].lpf_lane.add(0, 600.0, mmix.CurveKind.Linear)
+    mx.strips[0].lpf_lane.add(256, 4200.0, mmix.CurveKind.Linear)
+    mx.strips[0].drive_lane.add(0, 1.0, mmix.CurveKind.Linear)
+    mx.strips[0].drive_lane.add(256, 6.0, mmix.CurveKind.Linear)
+
+    try mx.compile_routing()
+    var ins: [16]sc.Stereo = [sc.Stereo {}; 16]
+    var out = sc.Stereo {}
+    var energy_start = 0.0
+    var energy_end = 0.0
+    loop i in 0..256 {
+        let v = 0.5 * m.sin(sc.TAU * 110.0 * (i as f64) / 48000.0)
+        ins[0] = sc.Stereo { l: v, r: v }
+        mx.process_sample(^ins[0], &out, null)
+        assert(sc.is_finite(out.l) && sc.is_finite(out.r))
+        if i < 64 { energy_start += out.l * out.l }
+        if i >= 192 { energy_end += out.l * out.l }
+    }
+    assert(energy_end > energy_start * 1.1)
+}
+
+test "all 8 cyberpunk/acid/dark-techno presets (42..49) render clean non-silent audio" {
+    let frames: i64 = 24000
+    let buf = mem.alloc_array[f32](&testing.alloc, frames * 2)
+    defer mem.free_array[f32](&testing.alloc, buf, frames * 2)
+
+    var synth = seng.PolySynth.init(&testing.alloc, 48000, 8)
+    defer synth.free()
+    synth.fx_enabled = false
+    loop pi in 42..seng.PRESET_COUNT {
+        synth.reset()
+        synth.active_patch = seng.preset_by_index(pi)
+        synth.note_on(if pi == 42 || pi == 43 { 41 } else { 53 }, 0.90, 0.0)
+        synth.render_frames(buf, frames, 0)
+        let st = ssrc.analyze_f32(buf, frames, 2, 48000)
+        assert(st.nan_count == 0 && st.peak > 0.015)
+    }
+}

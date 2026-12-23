@@ -1,0 +1,258 @@
+//! The least shape round points or balls. A box along the axes is `shape.Box.around`. Of `f32` or `f64`; nothing is
+//! allocated.
+
+use std.math
+use kit.math.matrix.small
+use kit.math.quat
+use kit.math.shape
+
+// The least ball through `n` places, 0 to 4, of a plane or space, all of them on its skin.
+fn through[T, N: i64](at: [4][N]T, n: i64) -> ?shape.Ball[T, N] {
+    if n == 0 { return shape.Ball[T, N] { middle: [0.0; N], radius: -1.0 } }
+    // The middle is the first and so much of the steps to each other: as many equations as steps.
+    var m = [[0.0 as T; 4]; 3]
+    loop i in 1..n {
+        loop j in 1..n { m[i - 1][j - 1] = math.dot(at[i] - at[0], at[j] - at[0]) * 2.0 }
+        m[i - 1][3] = math.dot(at[i] - at[0], at[i] - at[0])
+    }
+    loop c in 0..n - 1 {
+        var best = c
+        loop r in c + 1..n - 1 { if math.abs(m[r][c]) > math.abs(m[best][c]) { best = r } }
+        let row = m[best]
+        m[best] = m[c]
+        m[c] = row
+        // On one line or plane: no ball goes through them all, or many do.
+        if !(math.abs(m[c][c]) > 0.0) { return null }
+        loop r in 0..n - 1 { if r != c { m[r] = m[r] - m[c] * (m[r][c] / m[c][c]) } }
+    }
+    var step: [N]T = [0.0; N]
+    loop i in 1..n { step = step + (at[i] - at[0]) * (m[i - 1][3] / m[i - 1][i - 1]) }
+    let r = math.norm(step)
+    return if math.is_finite(r) { shape.Ball[T, N] { middle: at[0] + step, radius: r } } else { null }
+}
+
+// The least ball round those that held the last one and `p`, and which of them hold it: every choice of them is
+// tried, sixteen at most.
+fn hold[T, N: i64](held: [4][N]T, n: i64, p: [N]T) -> (shape.Ball[T, N], [4][N]T, i64) {
+    var best = shape.Ball[T, N] { middle: p, radius: math.INF }
+    var (who, count) = (held, 0 as i64)
+    loop mask in 0..1 << n {
+        var some: [4][N]T = [p; 4]
+        var k: i64 = 1
+        loop i in 0..n { if (mask >> i & 1) == 1 && k < 4 && k <= N {
+            some[k] = held[i]
+            k += 1
+        } }
+        let b = through(some, k)
+        if b == null || b.radius >= best.radius { continue }
+        var all = true
+        loop i in 0..n { if math.distance(held[i], b.middle) > b.radius * (1.0 + math.epsilon[T]() * 64.0) { all = false } }
+        if all {
+            best = b
+            who = some
+            count = k
+        }
+    }
+    return (best, who, count)
+}
+
+/// The least ball round points: in a plane or in space, by Welzl's way. None of them is further outside than
+/// 1 part in 10^12 of its size (10^5 for `f32`). For no points a radius below 0. In time that grows with
+/// their number; the order they come in does not matter to the answer but for rounding, and hardly to the
+/// time.
+up fn ball[T, N: i64](points: [][N]T) -> shape.Ball[T, N] {
+    assert(N == 2 || N == 3)
+    var held: [4][N]T = [[0.0; N]; 4]
+    var n: i64 = 0
+    var b = shape.Ball[T, N] { middle: [0.0; N], radius: -1.0 }
+    if points.len == 0 { return b }
+    let slack = math.sqrt(math.epsilon[T]()) * 0.0001 + math.epsilon[T]() * 16.0
+    // Each time the point furthest out joins those that hold the ball, and those it no longer needs go
+    // (Gärtner's way): the ball only grows, so it ends, and in some ten rounds.
+    loop _ in 0..1000 {
+        var far: T = -1.0
+        var at: i64 = 0
+        loop p, i in points {
+            let d = math.dot(i - b.middle, i - b.middle)
+            if d > far {
+                far = d
+                at = p
+            }
+        }
+        if b.radius >= 0.0 && !(math.sqrt(far) > b.radius * (1.0 + slack)) { break }
+        let next = hold(held, n, points[at])
+        if !(next.0.radius > b.radius) { break }
+        b = next.0
+        held = next.1
+        n = next.2
+    }
+    // What is still a little outside is taken in.
+    loop p in points { b.radius = math.max(b.radius, math.distance(p, b.middle)) }
+    return b
+}
+
+/// A ball round balls, near the least: at most 1.01 of it in what was tried. For no balls a radius below 0.
+up fn ball_of_balls[T, N: i64](balls: []shape.Ball[T, N]) -> shape.Ball[T, N] {
+    if balls.len == 0 { return shape.Ball[T, N] { middle: [0.0; N], radius: -1.0 } }
+    var middle: [N]T = [0.0; N]
+    loop b in balls { middle = middle + b.middle / balls.len as T }
+    // Toward the one that reaches furthest, by less each time (Badoiu and Clarkson's way).
+    var best = shape.Ball[T, N] { middle, radius: math.INF }
+    loop step in 1..200 {
+        var (far, at) = (-math.INF as T, 0 as i64)
+        loop i, b in balls {
+            let d = math.distance(b.middle, middle) + b.radius
+            if d > far {
+                far = d
+                at = i
+            }
+        }
+        if far < best.radius { best = shape.Ball[T, N] { middle, radius: far } }
+        let way = balls[at].middle - middle
+        let long = math.norm(way)
+        if !(long > 0.0) { break }
+        middle = middle + way * (far / long / (step + 1) as T * 0.5)
+    }
+    return best
+}
+
+/// A box turned as the points lie: along the directions they spread most and least. Not the least of all, and
+/// near it for what is long or flat. For no points one of size below 0.
+up fn turned[T](points: [][3]T) -> shape.Turned[T] {
+    var middle: [3]T = [0.0; 3]
+    loop p in points { middle = middle + p / points.len as T }
+    var spread: [3][3]T = [[0.0; 3]; 3]
+    loop p in points {
+        let d = p - middle
+        loop c in 0..3 { spread[c] = spread[c] + d * d[c] }
+    }
+    let turn = quat.Quat.from_matrix(small.eigen_symmetric(spread).vectors)
+    var b = shape.Box.none[T, 3]()
+    loop p in points { b = b.reach(turn.conj().rotate(p)) }
+    if points.len == 0 { return shape.Turned[T] { middle: [0.0; 3], half: [-1.0; 3], turn: quat.Quat.still[T]() } }
+    return shape.Turned[T] { middle: turn.rotate(b.middle()), half: b.size() * 0.5, turn }
+}
+
+/// The turned rectangle of least area round an outline whose corners go round to the left and which bends one
+/// way only, as `kit.math.shape.hull` gives it: its middle, half its size, and the direction of its first
+/// side, one long. In time by the number of corners.
+up fn rectangle[T](hull: [][2]T) -> ([2]T, [2]T, [2]T) {
+    let n = hull.len
+    assert(n > 0)
+    var (middle, half, along) = (hull[0], [0.0 as T, 0.0], [1.0 as T, 0.0])
+    var least: T = math.INF
+    // One side of the least lies along a side of the outline. The furthest to the right, across and back of
+    // each go round with it.
+    var (right, top, left) = (0, 0, 0)
+    loop i in 0..n {
+        let side = hull[(i + 1) % n] - hull[i]
+        let long = math.norm(side)
+        if !(long > 0.0) { continue }
+        let u = side / long
+        let v: [2]T = [-u.y, u.x]
+        let from = hull[i]
+        if least == math.INF {
+            // For the first side all are looked at.
+            loop k in 0..n {
+                if math.dot(hull[k] - from, u) > math.dot(hull[right] - from, u) { right = k }
+                if math.dot(hull[k] - from, v) > math.dot(hull[top] - from, v) { top = k }
+                if math.dot(hull[k] - from, u) < math.dot(hull[left] - from, u) { left = k }
+            }
+        } else {
+            loop _ in 0..n { if math.dot(hull[(right + 1) % n] - hull[right], u) > 0.0 { right = (right + 1) % n } else { break } }
+            loop _ in 0..n { if math.dot(hull[(top + 1) % n] - hull[top], v) > 0.0 { top = (top + 1) % n } else { break } }
+            loop _ in 0..n { if math.dot(hull[(left + 1) % n] - hull[left], u) < 0.0 { left = (left + 1) % n } else { break } }
+        }
+        let (r, t, l) = (math.dot(hull[right] - from, u), math.dot(hull[top] - from, v), math.dot(hull[left] - from, u))
+        if (r - l) * t < least {
+            least = (r - l) * t
+            half = [(r - l) * 0.5, t * 0.5]
+            middle = from + u * ((r + l) * 0.5) + v * (t * 0.5)
+            along = u
+        }
+    }
+    return (middle, half, along)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+
+test "the least ball holds all, and nothing less does" {
+    var r = rand.Rng.new(91)
+    var points = [[0.0; 3]; 200]
+    var flat = [[0.0; 2]; 200]
+    loop i in 0..600 {
+        let n = 1 + i % 200
+        loop k in 0..n {
+            points[k] = [r.next_f64(), r.next_f64(), r.next_f64()]
+            if i % 3 == 0 { points[k] = math.normalize(points[k] - 0.5) }
+            if i % 5 == 0 { points[k] = math.round(points[k] * 3.0) }
+            if i % 7 == 0 { points[k] = points[0] + [1.0, 2.0, 0.5] * points[k].x }
+            flat[k] = points[k].xy
+        }
+        let b = ball(points[0..n])
+        // Moved to either side it no longer does: some point is as far as its skin that way.
+        loop p in points[0..n] { assert(math.distance(p, b.middle) <= b.radius * (1.0 + 1e-15)) }
+        loop _ in 0..30 {
+            let way = [r.next_f64() - 0.5, r.next_f64() - 0.5, r.next_f64() - 0.5]
+            var far = 0.0
+            loop p in points[0..n] { far = math.max(far, math.distance(p, b.middle + way * 0.001)) }
+            assert(far >= b.radius * (1.0 - 1e-11))
+        }
+        let c = ball(flat[0..n])
+        loop _ in 0..30 {
+            let way = [r.next_f64() - 0.5, r.next_f64() - 0.5]
+            var far = 0.0
+            loop p in flat[0..n] { far = math.max(far, math.distance(p, c.middle + way * 0.001)) }
+            assert(far >= c.radius * (1.0 - 1e-11))
+        }
+    }
+    assert(ball(points[0..0]).radius < 0.0 && ball(points[0..1]).radius == 0.0)
+}
+
+test "balls round balls" {
+    var r = rand.Rng.new(92)
+    loop _ in 0..200 {
+        var balls = [shape.Ball[f64, 3] { middle: [0.0; 3], radius: 0.0 }; 20]
+        var points = [[0.0; 3]; 20]
+        loop i in 0..20 {
+            points[i] = [r.next_f64(), r.next_f64(), r.next_f64()]
+            balls[i] = shape.Ball[f64, 3] { middle: points[i], radius: r.next_f64() * 0.3 }
+        }
+        let b = ball_of_balls(balls[..])
+        loop one in balls[..] { assert(math.distance(one.middle, b.middle) + one.radius <= b.radius * (1.0 + 1e-15)) }
+        loop i in 0..20 { balls[i].radius = 0.0 }
+        assert(ball_of_balls(balls[..]).radius < ball(points[..]).radius * 1.01)
+    }
+}
+
+test "turned boxes and rectangles" {
+    var r = rand.Rng.new(93)
+    loop _ in 0..200 {
+        let turn = quat.Quat.exp([r.next_f64(), r.next_f64(), r.next_f64()])
+        var points = [[0.0; 3]; 60]
+        loop i in 0..60 { points[i] = turn.rotate([(i & 1) as f64 * 9.0, (i >> 1 & 1) as f64 * 4.0, (i >> 2 & 1) as f64]) + 5.0 }
+        let b = turned(points[0..56])
+        assert(math.distance(b.half, [4.5, 2.0, 0.5]) < 1e-12)
+        loop p in points[0..56] { assert(math.max_element(math.abs(b.within(p)) - b.half) < 1e-13) }
+        // Against every side by itself.
+        var hull = [[0.0; 2]; 9]
+        let first = r.next_f64()
+        loop i in 0..9 {
+            let (s, c) = math.sin_cos((i as f64 + first * 0.5) * math.TAU / 9.0)
+            hull[i] = [c * 3.0 + s, s]
+        }
+        let (_, half, along) = rectangle(hull[..])
+        var least = math.INF
+        loop i in 0..9 {
+            let u = math.normalize(hull[(i + 1) % 9] - hull[i])
+            var box = shape.Box.none[f64, 2]()
+            loop p in hull[..] { box = box.reach([math.dot(p, u), p.y * u.x - p.x * u.y]) }
+            least = math.min(least, box.volume())
+        }
+        assert(math.abs(half.x * half.y * 4.0 - least) < 1e-13 && math.abs(math.norm(along) - 1.0) < 1e-15)
+    }
+}

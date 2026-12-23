@@ -1,0 +1,362 @@
+//! One material with its pictures on several tiles (UDIM). Tile 1001 is the square from 0 to 1 of the
+//! texture coordinates, 1002 is the one to its right, and 1011 the one above it.
+//! ```
+//! let made = udim.mask("maps/Hero_Color.<UDIM>.png")   // `Hero_Color.1001.png` is one too
+//! _ = udim.split(&mesh, &look, alloc)                  // a material of its own for each tile
+//! ```
+use std.fmt
+use std.fs
+use std.math
+use std.mem
+use std.path
+use std.str as text
+use std.vec
+use kit.model.material
+use kit.model.mesh
+
+up let FIRST: i64 = 1001
+up let LAST: i64 = 1999
+
+/// How many tiles to the right of the first one it is, and how many above.
+up fn column(tile: i64) -> i64 { return (tile - FIRST) % 10 }
+up fn row(tile: i64) -> i64 { return (tile - FIRST) / 10 }
+
+/// The tile that has a point, with `v` from the top as in a `mesh.Mesh`. There are ten beside each other.
+up fn at(u: f64, v: f64) -> ?i64 {
+    let up_ = 1.0 - v
+    if !(u >= 0.0 && u < 10.0 && up_ >= 0.0 && up_ < 99.0) { return null }
+    return FIRST + math.floor(u) as i64 + math.floor(up_) as i64 * 10
+}
+
+/// The path of a picture without its tile.
+up type Mask = {
+    before: str,
+    after: str,
+    /// `u2_v1` in place of 1002.
+    pair: bool = false,
+    /// It has a word for the tile, as `<UDIM>`. With only a number, it may be a tile or not.
+    sure: bool = true,
+}
+
+let words: [3]str = ["<udim>", "<uvtile>", "%(udim)d"]
+
+fn digit(c: u8) -> bool { return c >= '0' && c <= '9' }
+fn gap(c: u8) -> bool { return c == '.' || c == '_' || c == '-' || c == ' ' }
+
+/// Read `u2_v1` from the start. Gives the tile, and how long that is.
+fn pair(s: str) -> ?(i64, i64) {
+    var n: [2]i64 = [0; 2]
+    var i: i64 = 0
+    loop k in 0..2 {
+        if k == 1 { if i >= s.len || s[i] != '_' { return null } i += 1 }
+        if i >= s.len || (s[i] | 32) != (if k == 0 { 'u' } else { 'v' }) { return null }
+        i += 1
+        let from = i
+        loop i < s.len && i < from + 3 && digit(s[i]) { n[k] = n[k] * 10 + (s[i] - '0') as i64 i += 1 }
+        if i == from { return null }
+    }
+    if n[0] < 1 || n[0] > 10 || n[1] < 1 || n[1] > 99 { return null }
+    return (FIRST + n[0] - 1 + (n[1] - 1) * 10, i)
+}
+
+fn four(s: str) -> i64 {
+    if s.len < 4 { return 0 }
+    var n: i64 = 0
+    loop i in 0..4 { if !digit(s[i]) { return 0 } n = n * 10 + (s[i] - '0') as i64 }
+    return if n >= FIRST && n <= LAST { n } else { 0 }
+}
+
+/// The mask of a path, or null if its name has no tile. The views in it are of `file`.
+up fn mask(file: str) -> ?Mask {
+    let from = file.len - path.basename(file).len
+    loop w in 0..words.len {
+        let word = words[w]
+        loop i in from..file.len - word.len + 1 {
+            if text.eq_ignore_case(file[i..i + word.len], word) {
+                return Mask { before: file[0..i], after: file[i + word.len..file.len], pair: w == 1 }
+            }
+        }
+    }
+    // The last number is the tile, as those before it are of the name.
+    var i = file.len - 1
+    loop i > from {
+        if !gap(file[i - 1]) { i -= 1 continue }
+        let rest = file[i..file.len]
+        if four(rest) != 0 && rest.len > 4 && gap(rest[4]) { return Mask { before: file[0..i], after: rest[4..rest.len], sure: false } }
+        let two = pair(rest)
+        if two != null {
+            let (_, n) = two
+            if n < rest.len && gap(rest[n]) { return Mask { before: file[0..i], after: rest[n..rest.len], pair: true, sure: false } }
+        }
+        i -= 1
+    }
+    return null
+}
+
+/// The path of the picture on one tile.
+up fn Mask.on(m: *Mask, tile: i64, alloc: mem.Allocator) -> str {
+    if m.pair { return fmt.format(alloc, "{}u{}_v{}{}", m.before, column(tile) + 1, row(tile) + 1, m.after) }
+    return fmt.format(alloc, "{}{}{}", m.before, tile, m.after)
+}
+
+/// The tiles there are pictures of, from the first.
+up fn Mask.tiles(m: *Mask, alloc: mem.Allocator) -> vec.Vec[i64] {
+    var out = vec.Vec.new[i64](alloc)
+    let folder = path.dirname(m.before)
+    // A path that ends in a separator has no name yet.
+    let bare = m.before.len > 0 && path.is_sep(m.before[m.before.len - 1])
+    let head = if bare { "" } else { path.basename(m.before) }
+    let list = fs.list_dir(if folder.len > 0 { folder } else { "." }, alloc) catch { return out }
+    var there: [999]bool = [false; 999]
+    loop i in 0..list.len {
+        let e = list.ptr[i]
+        let n = e.name.len - head.len - m.after.len
+        if e.is_dir || n < 4 || !text.eq_ignore_case(e.name[0..head.len], head) || !text.eq_ignore_case(e.name[head.len + n..e.name.len], m.after) { continue }
+        let middle = e.name[head.len..head.len + n]
+        var tile: i64 = 0
+        if m.pair {
+            let two = pair(middle)
+            if two != null { let (t, size) = two if size == n { tile = t } }
+        } else if n == 4 { tile = four(middle) }
+        if tile >= FIRST && tile <= LAST { there[tile - FIRST] = true }
+    }
+    loop i in 0..999 { if there[i] { out.push(FIRST + i) } }
+    return out
+}
+
+/// Whether some of its pictures are on tiles.
+up fn tiled(look: *material.Look, surface: i64) -> bool {
+    let s = &look.surfaces.ptr[surface]
+    let all = s.uses()
+    loop k in 0..material.USES { if all[k] >= 0 && look.pictures.ptr[all[k]].mask.len > 0 { return true } }
+    let others = [s.light_map, s.opacity]
+    loop p in others[..] { if p >= 0 && look.pictures.ptr[p].mask.len > 0 { return true } }
+    return false
+}
+
+/// Every tile that a picture of this material is on.
+up fn tiles(look: *material.Look, surface: i64, alloc: mem.Allocator) -> vec.Vec[i64] {
+    var out = vec.Vec.new[i64](alloc)
+    var there: [999]bool = [false; 999]
+    let s = &look.surfaces.ptr[surface]
+    let all = s.uses()
+    loop k in 0..material.USES + 2 {
+        let p = if k < material.USES { all[k] } else if k == material.USES { s.light_map } else { s.opacity }
+        if p < 0 { continue }
+        let made = mask(look.pictures.ptr[p].mask)
+        if made == null { continue }
+        var m = made
+        let some = m.tiles(alloc)
+        loop i in 0..some.len { there[some.ptr[i] - FIRST] = true }
+    }
+    loop i in 0..999 { if there[i] { out.push(FIRST + i) } }
+    return out
+}
+
+/// Add the material as it is on one tile, with pictures of its own, and give its number. What has no
+/// picture there goes without.
+up fn on(look: *material.Look, surface: i64, tile: i64, alloc: mem.Allocator) -> i64 {
+    var s = look.surfaces.ptr[surface]
+    s.name = fmt.format(alloc, "{} {}", if s.name.len > 0 { s.name } else { "Material" }, tile)
+    s.of = surface
+    s.tile = tile
+    let first = look.pictures.len
+    var from: [12]i64 = [-1; 12]
+    let slots = [&s.color, &s.response, &s.normal, &s.occlusion, &s.specular, &s.rough, &s.metal, &s.smooth, &s.height, &s.bump, &s.light_map, &s.opacity]
+    loop k in 0..12 {
+        let old = slots[k].*
+        if old < 0 { continue }
+        let made = mask(look.pictures.ptr[old].mask)
+        if made == null { continue }
+        var known: i64 = -1
+        // One picture may be several things.
+        loop j in 0..12 { if from[j] == old { known = slots[j].* } }
+        from[k] = old
+        if known >= 0 { slots[k].* = known continue }
+        var m = made
+        let file = m.on(tile, alloc)
+        if fs.exists(file) && !fs.is_dir(file) {
+            slots[k].* = look.pictures.len
+            look.pictures.push(material.Picture { name: path.basename(file), file })
+        } else { slots[k].* = -1 }
+    }
+    look.surfaces.push(s)
+    return look.surfaces.len - 1
+}
+
+/// Whether a part of a mesh has this material.
+fn wears(p: *mesh.Part, s: *material.Surface, number: i64) -> bool {
+    return if p.surface >= 0 { p.surface == number } else { p.material == s.name }
+}
+
+fn home(m: *mesh.Mesh, first: i64) -> ?i64 {
+    var u = 0.0
+    var v = 0.0
+    loop c in 0..3 {
+        let p = &m.vertices.ptr[m.indices.ptr[first + c] as i64]
+        u += p.u as f64 / 3.0
+        v += p.v as f64 / 3.0
+    }
+    return at(u, v)
+}
+
+/// Whether a triangle goes well over the edge of the tile that its middle is on.
+fn crosses(m: *mesh.Mesh, first: i64, tile: i64) -> bool {
+    loop c in 0..3 {
+        let p = &m.vertices.ptr[m.indices.ptr[first + c] as i64]
+        let u = p.u as f64 - column(tile) as f64
+        let v = 1.0 - p.v as f64 - row(tile) as f64
+        if u < -0.01 || u > 1.01 || v < -0.01 || v > 1.01 { return true }
+    }
+    return false
+}
+
+/// Give every tile that a mesh uses a material of its own, where the pictures are on tiles, and sort its
+/// triangles by them. Those of a tile stay in order. A material with only a number in its names stays
+/// whole if triangles go over the edges of tiles, as pictures that repeat do. Gives how many were added.
+up fn split(m: *mesh.Mesh, look: *material.Look, alloc: mem.Allocator) -> i64 {
+    let count = look.surfaces.len
+    let before = m.parts.len
+    let yes = mem.alloc_array[bool](alloc, count + 1)
+    var any = false
+    loop s in 0..count {
+        yes[s] = tiled(look, s)
+        if !yes[s] { continue }
+        let one = &look.surfaces.ptr[s]
+        var sure = false
+        let all = one.uses()
+        loop k in 0..material.USES {
+            if all[k] < 0 { continue }
+            let made = mask(look.pictures.ptr[all[k]].mask)
+            if made != null && made.sure { sure = true }
+        }
+        var over: i64 = 0
+        var total: i64 = 0
+        loop i in 0..before {
+            let p = &m.parts.ptr[i]
+            if !wears(p, one, s) { continue }
+            var t = p.first
+            loop t + 2 < p.first + p.count {
+                let tile = home(m, t)
+                total += 1
+                if tile == null { over += 1 } else if crosses(m, t, tile) { over += 1 }
+                t += 3
+            }
+        }
+        if total == 0 || (!sure && over * 20 > total) { yes[s] = false }
+        any = any || yes[s]
+    }
+    if !any { return 0 }
+    var parts = vec.Vec.new[mesh.Part](alloc)
+    var indices = vec.Vec.new[u32](alloc)
+    // The number of each material on each tile, once it has one.
+    let made = mem.alloc_array[i64](alloc, count * 999 + 1)
+    loop i in 0..count * 999 { made[i] = -1 }
+    // Before the first tile are those that are on none.
+    let ends = mem.alloc_array[i64](alloc, 1001)
+    loop i in 0..before {
+        let p = m.parts.ptr[i]
+        var s: i64 = -1
+        loop j in 0..count { if s < 0 && yes[j] && wears(&p, &look.surfaces.ptr[j], j) { s = j } }
+        let start = indices.len
+        if s < 0 {
+            loop k in 0..p.count { indices.push(m.indices.ptr[p.first + k]) }
+            parts.push(mesh.Part { name: p.name, material: p.material, first: start, count: p.count, surface: p.surface })
+            continue
+        }
+        loop k in 0..1001 { ends[k] = 0 }
+        let n = p.count / 3
+        loop t in 0..n {
+            let tile = home(m, p.first + t * 3)
+            ends[if tile != null { tile - FIRST + 1 } else { 0 }] += 1
+        }
+        var sum = start
+        loop k in 0..1000 {
+            let c = ends[k] * 3
+            if c > 0 {
+                var number = s
+                if k > 0 {
+                    if made[s * 999 + k - 1] < 0 { made[s * 999 + k - 1] = on(look, s, FIRST + k - 1, alloc) }
+                    number = made[s * 999 + k - 1]
+                }
+                parts.push(mesh.Part { name: p.name, material: look.surfaces.ptr[number].name, first: sum, count: c, surface: if p.surface >= 0 { number } else { -1 } })
+            }
+            ends[k] = sum
+            sum += c
+        }
+        loop _k in 0..n * 3 { indices.push(0) }
+        loop t in 0..n {
+            let tile = home(m, p.first + t * 3)
+            let into = &ends[if tile != null { tile - FIRST + 1 } else { 0 }]
+            loop c in 0..3 { indices.ptr[into.* + c] = m.indices.ptr[p.first + t * 3 + c] }
+            into.* += 3
+        }
+    }
+    m.parts = parts
+    m.indices = indices
+    return look.surfaces.len - count
+}
+
+test "a name with a tile, or a word for it" {
+    var a = mem.Arena.new(&mem.heap)
+    defer a.destroy()
+    let names = ["maps.1002/Hero.<UDIM>.png", "Hero_1012.tif", "Hero_v2.1001.exr", "Hero_u2_v1_Color.png", "Hero_<UVTILE>.png", "x/Hero_%(UDIM)d.png"]
+    let want = ["maps.1002/Hero.1013.png", "Hero_1013.tif", "Hero_v2.1013.exr", "Hero_u3_v2_Color.png", "Hero_u3_v2.png", "x/Hero_1013.png"]
+    loop i in 0..names.len {
+        let made = mask(names[i])
+        if made == null { panic(names[i]) }
+        var m = made
+        assert(m.on(1013, &a) == want[i] && m.sure == (i == 0 || i > 3))
+    }
+    let none = ["Hero.png", "1001.png/Hero.png", "Hero_2048.png", "Hero1001.png", "Hero_10011.png", "Hero_u0_v1.png", "", "1001"]
+    loop i in 0..none.len { assert(mask(none[i]) == null) }
+    let u = [0.5, 1.5, 0.5, 10.5, -0.5, 0.0 / 0.0]
+    let v = [0.5, 0.5, -0.5, 0.5, 0.5, 0.0]
+    let tile: [6]i64 = [1001, 1002, 1011, 0, 0, 0]
+    loop i in 0..6 {
+        let got = at(u[i], v[i])
+        assert((if got != null { got } else { 0 }) == tile[i])
+    }
+    assert(column(1012) == 1 && row(1012) == 1)
+}
+
+test "a mesh gets a material for each tile, and its triangles stay in order" {
+    var a = mem.Arena.new(&mem.heap)
+    defer a.destroy()
+    let folder = path.join(fs.temp_dir(&a) catch { panic("temp") }, "kit_udim_test", &a)
+    _ = fs.mkdir(folder)
+    let dot = "x"
+    let there = ["C.1001.png", "C.1002.png", "C.1011.png", "R.1001.png", "C.99.png"]
+    loop i in 0..there.len { _ = fs.write_file(path.join(folder, there[i], &a), ^dot[..]) catch { panic("write") } }
+    defer {
+        loop i in 0..there.len { _ = fs.delete_file(path.join(folder, there[i], &a)) }
+        _ = fs.rmdir(folder)
+    }
+    var look = material.Look { surfaces: vec.Vec.new[material.Surface](&a), pictures: vec.Vec.new[material.Picture](&a) }
+    look.pictures.push(material.Picture { mask: path.join(folder, "C.<UDIM>.png", &a) })
+    look.pictures.push(material.Picture { mask: path.join(folder, "R.1001.png", &a) })
+    look.surfaces.push(material.Surface { name: "Other" })
+    look.surfaces.push(material.Surface { name: "Body", color: 0, rough: 1, metal: 1 })
+    let some = tiles(&look, 1, &a)
+    assert(some.len == 3 && some.ptr[0] == 1001 && some.ptr[1] == 1002 && some.ptr[2] == 1011)
+    var m = mesh.Mesh.new(&a)
+    // Triangles on 1002, 1001, 1002, nowhere, and 1011.
+    let u = [1.2, 0.2, 1.4, -3.0, 0.3]
+    let v = [0.5, 0.5, 0.4, 0.5, -0.5]
+    loop t in 0..5 {
+        loop c in 0..3 {
+            m.vertices.push(mesh.Vertex { u: (u[t] + 0.1 * c as f64) as f32, v: v[t] as f32 })
+            m.indices.push((t * 3 + c) as u32)
+        }
+    }
+    m.parts.push(mesh.Part { name: "Hero", material: "Body", count: 15 })
+    assert(split(&m, &look, &a) == 3 && look.surfaces.len == 5 && m.parts.len == 4 && m.indices.len == 15)
+    let order: [5]u32 = [9, 3, 0, 6, 12]
+    loop t in 0..5 { loop c in 0..3 { assert(m.indices.ptr[t * 3 + c] == order[t] + c as u32) } }
+    assert(m.parts.ptr[0].material == "Body" && m.parts.ptr[2].material == "Body 1002" && m.parts.ptr[2].count == 6 && m.parts.ptr[2].first == 6)
+    let one = &look.surfaces.ptr[2]
+    let two = &look.surfaces.ptr[3]
+    assert(one.tile == 1001 && one.of == 1 && one.rough == one.metal && look.pictures.ptr[one.color].name == "C.1001.png")
+    // Tile 1002 has a color, and no roughness.
+    assert(two.tile == 1002 && look.pictures.ptr[two.color].name == "C.1002.png" && two.rough == -1 && two.metal == -1)
+}

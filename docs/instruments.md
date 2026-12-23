@@ -2,7 +2,7 @@
 
 [Strata](../README.md) · [kit.synth](../kit/synth/README.md)
 
-The format of an instrument, how a score uses one, and the tools that edit them. Written for Strata `v1.9.7`.
+The format of an instrument, how a score uses one, and the tools that edit them. Written for Strata `v1.10.0`.
 
 A playable sound lives in a directory. Copy the whole directory to move its voices, processing, controls and assets. The score binds to the ID inside the manifest, so renaming a directory or changing the display name preserves the binding.
 
@@ -10,7 +10,7 @@ See [Playing and authoring performer instruments](performer.md) for bass and voc
 
 ## Native editor
 
-Build [Audio Studio](../examples/audio_studio/README.md) with `./examples/audio_studio/build.ps1 -Check`. Use Instrument to audition the factory preview scores, change macros and save variations. Each instrument has a stable `id`. Label a macro with `macro=Rust,0.2,Edge` or a layer with `layer=Core,core.spatch,Mid body`. Keep the first field stable when relabeling. New full patch files use `SPATCH=3`. An explicit `base` selects an inherited preset. The patch name is display text. Legacy permissive loaders keep their older behavior.
+Build [Audio Studio](../examples/audio_studio/README.md) with `strata build examples/audio_studio`, or start it with `strata run examples/audio_studio`. Use Instrument to audition the factory preview scores, change macros and save variations. Each instrument has a stable `id`. Label a macro with `macro=Rust,0.2,Edge` or a layer with `layer=Core,core.spatch,Mid body`. Keep the first field stable when relabeling. New full patch files use `SPATCH=3`. An explicit `base` selects an inherited preset. The patch name is display text. Legacy permissive loaders keep their older behavior.
 
 | Capability | Example asset |
 | --- | --- |
@@ -138,6 +138,7 @@ Residual preserves the old unity reconstruction. LR4 and LR8 sum at flat magnitu
 A minimal example from the Strata root follows. The bank is passed unchanged to prepare and render.
 
 ```str
+use std.env
 use std.mem
 use std.fmt
 use kit.synth.catalog
@@ -150,7 +151,10 @@ up fn main() -> i64 {
     var lib = catalog.Library.init(&mem.heap)
     defer lib.free()
     var issue = values.Problem {}
-    if !lib.scan("kit/synth/factory", &issue) {
+    var paths = mem.Arena.new(&mem.heap)
+    defer paths.destroy()
+    // The kit's own instruments: beside the program once built, where they lie under `strata run`.
+    if !lib.scan(env.file("kit/synth/factory", &paths) catch "", &issue) {
         fmt.println("Line {} patch line {} {}", issue.line, issue.patch_line, issue.reason)
         return 1
     }

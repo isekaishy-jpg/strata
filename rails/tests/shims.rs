@@ -126,6 +126,25 @@ fn native_calls_hand_their_memory_to_foreign_code_and_say_it_is_not_checked() {
 }
 
 #[test]
+fn a_dll_the_program_brings_is_called_where_it_lies() {
+    let dir = std::env::temp_dir().join(format!("strata_rails_shim_own_dll_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    // Of a name rails has a shim for: it is not Windows'.
+    fs::copy(Path::new(&std::env::var("SystemRoot").unwrap()).join("System32").join("version.dll"), dir.join("ole32.dll")).unwrap();
+    fs::write(dir.join("strata.toml"), "[package]\nname = \"own\"\nversion = \"0.1\"\nfiles = [\"ole32.dll\"]\n").unwrap();
+    fs::write(
+        dir.join("p.str"),
+        "extern \"ole32.dll\" fn VerLanguageNameA(language: u32, name: *u8, room: u32) -> u32\n\nup fn main() -> i64 {\n    var name: [64]u8 = [0; 64]\n    return if VerLanguageNameA(0x409, &name[0], 64) > 0 { 0 } else { 1 }\n}\n",
+    )
+    .unwrap();
+    let (code, _, err) = run_in(&dir, "p.str", &["--native-calls"]);
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("rails memory: the program ended with exit code 0"), "{err}");
+}
+
+#[test]
 fn a_thread_parked_for_ever_stays_parked() {
     // BUG 258: `Sleep(INFINITE)` returned at once while another thread ran.
     let (code, _, err) = rails("sleepinf", "use std.sync\nuse std.atomic\n\nextern \"kernel32.dll\" fn Sleep(ms: u32)\n\ntype Flag = { after: u32 = 0 }\n\nfn parked(p: *u8) -> u32 {\n    let f = p as *Flag\n    Sleep(0xFFFFFFFF)\n    atomic.store(&f.after, 1 as u32, atomic.Order.SeqCst)\n    return 0\n}\n\nup fn main() -> i64 {\n    var f = Flag {}\n    let _ = sync.spawn(parked, &f as *u8)\n    loop i in 0..200 {\n        Sleep(1)\n    }\n    return atomic.load(&f.after, atomic.Order.SeqCst) as i64\n}\n", &["--isolate"]);

@@ -8,7 +8,9 @@
 //! read through it ends the run as unchecked rather than as a finding.
 
 use std::collections::HashMap;
-use std::ffi::CString;
+use std::ffi::{CString, OsStr};
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
 
 use super::machine::{Machine, Stop};
 use super::memory::{EXTERN_TAG, FN_TAG, HANDLE_TAG, TAG_MASK, tagged};
@@ -16,10 +18,13 @@ use super::memory::{EXTERN_TAG, FN_TAG, HANDLE_TAG, TAG_MASK, tagged};
 mod win {
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        pub fn LoadLibraryA(name: *const i8) -> usize;
+        pub fn LoadLibraryExW(name: *const u16, file: usize, flags: u32) -> usize;
         pub fn GetProcAddress(module: usize, name: *const i8) -> usize;
     }
 }
+
+/// What a DLL the program brings needs is looked for in its folder first, as `std.dlls` has it.
+const IN_ITS_FOLDER: u32 = 0x100 | 0x1000;
 
 /// Foreign functions found, by DLL and name.
 #[derive(Default)]
@@ -50,9 +55,9 @@ unsafe fn call(f: usize, a: &[u64]) -> u64 {
 }
 
 impl Machine<'_> {
-    /// Make the call `name` from `dll` for real, with `args`; `floats` says the call has a float
-    /// argument or result. `None` when rails cannot.
-    pub(super) fn native_call(&mut self, dll: &str, name: &str, args: &[(u64, u8)], floats: bool) -> Result<Option<u64>, Stop> {
+    /// Make the call `name` from `dll`, which is at `own` where the program brings it, for real, with
+    /// `args`; `floats` says the call has a float argument or result. `None` when rails cannot.
+    pub(super) fn native_call(&mut self, dll: &str, own: Option<&Path>, name: &str, args: &[(u64, u8)], floats: bool) -> Result<Option<u64>, Stop> {
         let refuse = |why: String| Err(Stop::End(Box::new(super::machine::End::Foreign { call: format!("`{name}` from {dll}, {why}"), stack: Vec::new() })));
         if floats {
             return refuse("whose floats rails cannot pass to foreign code".to_string());
@@ -60,14 +65,16 @@ impl Machine<'_> {
         if args.len() > 12 {
             return refuse("which takes more arguments than rails passes to foreign code".to_string());
         }
-        let key = (dll.to_ascii_lowercase(), name.to_string());
+        let key = (own.map_or_else(|| dll.to_ascii_lowercase(), |path| path.to_string_lossy().into_owned()), name.to_string());
         let f = match self.natives.found.get(&key) {
             Some(&f) => f,
             None => {
-                let (Ok(d), Ok(n)) = (CString::new(dll), CString::new(name)) else { return Ok(None) };
-                // SAFETY: both are NUL-terminated names.
-                let module = unsafe { win::LoadLibraryA(d.as_ptr()) };
-                // SAFETY: as above; `module` was given by LoadLibraryA, or is 0, which fails.
+                let Ok(n) = CString::new(name) else { return Ok(None) };
+                let from: &OsStr = own.map_or(OsStr::new(dll), |path| path.as_os_str());
+                let from: Vec<u16> = from.encode_wide().chain([0]).collect();
+                // SAFETY: a name ended by a 0.
+                let module = unsafe { win::LoadLibraryExW(from.as_ptr(), 0, if own.is_some() { IN_ITS_FOLDER } else { 0 }) };
+                // SAFETY: as above; `module` was given by LoadLibraryExW, or is 0, which fails.
                 let f = if module == 0 { 0 } else { unsafe { win::GetProcAddress(module, n.as_ptr()) } };
                 if f == 0 {
                     return refuse("which rails could not find to call for real".to_string());

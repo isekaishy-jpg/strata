@@ -1,0 +1,1069 @@
+//! Outlines and points into triangles.
+//!
+//!     var filled = try triangulate.outline(alloc, &land)      // a shape with holes: three corners each, by their places
+//!     var net = triangulate.points(alloc, towns[..])          // no point in the circle of any triangle
+//!     var solid = triangulate.solid(alloc, atoms[..])         // the same in space: four corners each
+//!
+//! And step by step, as a `Mesh`: points one by one, lines that must be sides of triangles, and more points until no
+//! triangle is thin or large, as sums over a shape want them.
+//!
+//! These are *Delaunay's* triangles, the least thin there are for given points. Every test is exact, by
+//! `kit.math.shape.side`: points in a row, on a circle, or twice at one place do no harm.
+//!
+//! An outline is filled by the same triangles, its sides put in. Cutting it into pieces that only go up or down first
+//! (*monotone*) is quicker, but gives thin ones, and would be a second way.
+//!
+//! For drawing, with soft edges and rules for what overlaps, there is `kit.vector.tess`.
+
+use std.bits
+use std.math
+use std.mem
+use std.vec
+use crossing
+use kit.math.shape
+use hull
+use order
+use polygon
+use side
+
+// The corner that every triangle outside has, on the far side of the outermost lines.
+let OUT: u32 = 0xFFFF_FFFF
+
+/// A side of a triangle, from its corner of the same number to the next: the triangle beyond it, whether it must stay, and
+/// how many more rings go round this triangle than round that one.
+up type Side = { beyond: u32, fixed: bool, turns: i8 }
+/// Three corners, to the left. One of them is `OUT`, the greatest `u32`, for those that lie round the outside.
+/// `round` is how often the rings go round it, once `inside` or `refine` was called.
+up type Triangle = { v: [3]u32, sides: [3]Side, round: i32 }
+
+/// Points and the triangles between them.
+up type Mesh = {
+    /// Those given, in their order, and then any that `refine` put between.
+    points: vec.Vec[[2]f64],
+    /// For each point the one that stands for it: itself, or the first at the same place.
+    same: vec.Vec[u32],
+    triangles: vec.Vec[Triangle],
+    // A triangle at each point, where the last one was put, and the points that came while all were in a row.
+    at: vec.Vec[u32], last: u32, row: vec.Vec[u32], chance: u32, closed: bool,
+    work: vec.Vec[[2]u32], made: vec.Vec[[2]u32],
+}
+/// Two lines that both must be sides cross, here.
+up type Crossed = { place: [2]f64 }
+
+up fn Mesh.new(alloc: mem.Allocator) -> Mesh {
+    return Mesh {
+        points: vec.Vec.new[[2]f64](alloc), same: vec.Vec.new[u32](alloc), triangles: vec.Vec.new[Triangle](alloc),
+        at: vec.Vec.new[u32](alloc), last: 0, row: vec.Vec.new[u32](alloc), chance: 1, closed: false, work: vec.Vec.new[[2]u32](alloc), made: vec.Vec.new[[2]u32](alloc),
+    }
+}
+up fn Mesh.free(m: *Mesh) {
+    m.points.free()
+    m.same.free()
+    m.triangles.free()
+    m.at.free()
+    m.row.free()
+    m.work.free()
+    m.made.free()
+}
+fn Mesh.p(m: *Mesh, i: u32) -> [2]f64 { return m.points.ptr[i as i64] }
+fn Mesh.t(m: *Mesh, i: u32) -> *Triangle { return &m.triangles.ptr[i as i64] }
+
+let FREE = Side { beyond: 0, fixed: false, turns: 0 }
+
+// Puts a triangle in its place and tells its corners and those beside it.
+fn Mesh.put(m: *Mesh, t: u32, v: [3]u32, sides: [3]Side) {
+    m.t(t).* = Triangle { v, sides, round: m.t(t).round }
+    loop i in 0..3 { if v[i] != OUT { m.at.ptr[v[i] as i64] = t } }
+}
+fn Mesh.join(m: *Mesh, t: u32, e: i64, was: u32) {
+    let o = m.t(m.t(t).sides[e].beyond)
+    loop k in 0..3 {
+        if o.sides[k].beyond == was && o.v[k] == m.t(t).v[(e + 1) % 3] {
+            o.sides[k].beyond = t
+            return
+        }
+    }
+}
+fn side_to(t: u32) -> Side { return Side { beyond: t, fixed: false, turns: 0 } }
+
+// Which side of triangle `o` leads to `t` over the side that starts there at `corner`.
+fn Mesh.back(m: *Mesh, t: u32, e: i64) -> (u32, i64) {
+    let one = m.t(t)
+    let o = one.sides[e].beyond
+    let other = m.t(o)
+    let start = one.v[(e + 1) % 3]
+    return (o, if other.v[0] == start { 0 } else if other.v[1] == start { 1 } else { 2 })
+}
+
+// Turns the side between two triangles into the other line through their four corners. Triangle `t` gets the corners
+// (a, d, c) and the other (d, b, c), where the side was a to b, and c was the third of `t`.
+fn Mesh.flip(m: *Mesh, t: u32, e: i64) {
+    let (o, k) = m.back(t, e)
+    let (one, two) = (m.t(t).*, m.t(o).*)
+    let (a, b, c, d) = (one.v[e], one.v[(e + 1) % 3], one.v[(e + 2) % 3], two.v[(k + 2) % 3])
+    m.put(t, [a, d, c], [two.sides[(k + 1) % 3], side_to(o), one.sides[(e + 2) % 3]])
+    m.put(o, [d, b, c], [two.sides[(k + 2) % 3], one.sides[(e + 1) % 3], side_to(t)])
+    m.join(t, 0, o)
+    m.join(o, 1, t)
+}
+
+fn between(a: [2]f64, b: [2]f64, p: [2]f64) -> bool {
+    return if a.x != b.x { (a.x < p.x) == (p.x < b.x) && p.x != a.x && p.x != b.x } else { (a.y < p.y) == (p.y < b.y) && p.y != a.y && p.y != b.y }
+}
+// Whether `p` is in the circle of a triangle. That of one outside is all beyond its line, and the line itself.
+fn Mesh.holds(m: *Mesh, v: [3]u32, p: [2]f64) -> bool {
+    loop g in 0..3 {
+        if v[g] == OUT {
+            let (a, b) = (m.p(v[(g + 1) % 3]), m.p(v[(g + 2) % 3]))
+            let s = side.side2(a, b, p)
+            return s > 0 || s == 0 && between(a, b, p)
+        }
+    }
+    return side.in_circle(m.p(v[0]), m.p(v[1]), m.p(v[2]), p) > 0
+}
+
+fn is_out(v: [3]u32) -> bool { return v[0] == OUT || v[1] == OUT || v[2] == OUT }
+// Turns sides that have a point in the circle beyond them, from those in `work`, each the first of a triangle whose
+// third corner is `i`.
+fn Mesh.settle(m: *Mesh, i: u32) {
+    let p = m.p(i)
+    loop m.work.len > 0 {
+        let t = m.work.ptr[m.work.len - 1][0]
+        m.work.truncate(m.work.len - 1)
+        let s = m.t(t).sides[0]
+        // While refined, what is outside stays: half of an outermost line may round to a hair beyond it.
+        if s.fixed || m.closed && is_out(m.t(s.beyond).v) || !m.holds(m.t(s.beyond).v, p) { continue }
+        m.flip(t, 0)
+        // Both have `i` third and a side of the other one's first.
+        m.work.push([t, 0])
+        m.work.push([s.beyond, 0])
+    }
+}
+
+// Point `i` into triangle `t`.
+fn Mesh.split(m: *Mesh, t: u32, i: u32) {
+    let old = m.t(t).*
+    let (u, w) = (m.triangles.len as u32, (m.triangles.len + 1) as u32)
+    m.triangles.push(old)
+    m.triangles.push(old)
+    let (a, b, c) = (old.v[0], old.v[1], old.v[2])
+    m.put(t, [a, b, i], [old.sides[0], side_to(u), side_to(w)])
+    m.put(u, [b, c, i], [old.sides[1], side_to(w), side_to(t)])
+    m.put(w, [c, a, i], [old.sides[2], side_to(t), side_to(u)])
+    m.join(u, 0, t)
+    m.join(w, 0, t)
+    m.last = t
+}
+// Point `i` onto side `e` of triangle `t`, whose two halves keep what the side was.
+fn Mesh.halve(m: *Mesh, t: u32, e: i64, i: u32) {
+    let s = m.t(t).sides[e]
+    let (o, k) = m.back(t, e)
+    let far = m.t(o).sides[k]
+    let (one, two) = (m.t(t).*, m.t(o).*)
+    let (u, w) = (m.triangles.len as u32, (m.triangles.len + 1) as u32)
+    m.triangles.push(one)
+    m.triangles.push(two)
+    let (a, b, c, d) = (one.v[e], one.v[(e + 1) % 3], one.v[(e + 2) % 3], two.v[(k + 2) % 3])
+    let half = fn(s: Side, beyond: u32) -> Side { return Side { beyond, fixed: s.fixed, turns: s.turns } }
+    // Each with `i` third: (c, a, i) and (b, c, i) on this side, (a, d, i) and (d, b, i) on the other.
+    m.put(t, [c, a, i], [one.sides[(e + 2) % 3], half(s, w), side_to(u)])
+    m.put(u, [b, c, i], [one.sides[(e + 1) % 3], side_to(t), half(s, o)])
+    m.put(w, [a, d, i], [two.sides[(k + 1) % 3], side_to(o), half(far, t)])
+    m.put(o, [d, b, i], [two.sides[(k + 2) % 3], half(far, u), side_to(w)])
+    m.join(u, 0, t)
+    m.join(w, 0, o)
+    loop x in [t, u, w, o][..] { m.work.push([x, 0]) }
+    m.last = t
+}
+
+// The triangle that holds `p`, and the side it is on, or 3, or 4 where it is one of the corners.
+fn Mesh.find(m: *Mesh, p: [2]f64) -> (u32, i64) {
+    var t = m.last
+    loop i in 0..3 { if m.t(t).v[i] == OUT { t = m.t(t).sides[(i + 1) % 3].beyond } }
+    loop {
+        let one = m.t(t).*
+        // From a side by chance: from the same one always, a walk could go round for ever.
+        m.chance = m.chance *% 1664525 +% 1013904223
+        let first = (m.chance >> 16) as i64 % 3
+        var (on, next, zeros) = (3, OUT, 0)
+        loop k in 0..3 {
+            let e = (first + k) % 3
+            let s = side.side2(m.p(one.v[e]), m.p(one.v[(e + 1) % 3]), p)
+            if s < 0 {
+                next = one.sides[e].beyond
+                break
+            }
+            if s == 0 {
+                on = e
+                zeros += 1
+            }
+        }
+        if next == OUT { return (t, if zeros == 2 { 4 } else { on }) }
+        t = next
+        loop i in 0..3 { if m.t(t).v[i] == OUT { return (t, 3) } }
+    }
+}
+
+// Point `i` is where corner `n` of `t` is: the lower number stands for both.
+fn Mesh.alike(m: *Mesh, i: u32, t: u32, n: i64) {
+    let k = m.t(t).v[n]
+    if k < i {
+        m.same.ptr[i as i64] = k
+        return
+    }
+    m.same.ptr[k as i64] = i
+    m.at.ptr[i as i64] = t
+    var (o, c) = (t, n)
+    loop {
+        m.t(o).v[c] = i
+        let next = m.t(o).sides[(c + 2) % 3].beyond
+        if next == t { return }
+        o = next
+        c = if m.t(o).v[0] == k { 0 } else if m.t(o).v[1] == k { 1 } else { 2 }
+    }
+}
+
+// Puts point `i` among the triangles.
+fn Mesh.insert(m: *Mesh, i: u32) {
+    let p = m.p(i)
+    assert(math.all(math.is_finite(p)))
+    if m.triangles.len == 0 {
+        // Until three are not in a row there is no triangle.
+        loop n in 0..m.row.len {
+            let k = m.row.ptr[n]
+            if m.p(k) == p {
+                m.row.ptr[n] = math.min(i, k)
+                m.same.ptr[math.max(i, k) as i64] = math.min(i, k)
+                return
+            }
+        }
+        if m.row.len < 2 || side.side2(m.p(m.row.ptr[0]), m.p(m.row.ptr[1]), p) == 0 {
+            m.row.push(i)
+            return
+        }
+        var (a, b) = (m.row.ptr[0], m.row.ptr[1])
+        if side.side2(m.p(a), m.p(b), p) < 0 {
+            let keep = a
+            a = b
+            b = keep
+        }
+        loop _ in 0..4 { m.triangles.push(Triangle { v: [OUT; 3], sides: [FREE; 3], round: 0 }) }
+        m.put(0, [a, b, i], [side_to(1), side_to(2), side_to(3)])
+        m.put(1, [b, a, OUT], [side_to(0), side_to(3), side_to(2)])
+        m.put(2, [i, b, OUT], [side_to(0), side_to(1), side_to(3)])
+        m.put(3, [a, i, OUT], [side_to(0), side_to(2), side_to(1)])
+        m.last = 0
+        loop k in 2..m.row.len { m.insert(m.row.ptr[k]) }
+        m.row.clear()
+        return
+    }
+    let (t, on) = m.find(p)
+    if on == 4 {
+        loop n in 0..3 { if m.p(m.t(t).v[n]) == p { m.alike(i, t, n) } }
+        return
+    }
+    if on < 3 { m.halve(t, on, i) } else {
+        m.split(t, i)
+        m.work.push([t, 0])
+        m.work.push([(m.triangles.len - 2) as u32, 0])
+        m.work.push([(m.triangles.len - 1) as u32, 0])
+    }
+    m.settle(i)
+}
+fn Mesh.take(m: *Mesh, p: [2]f64) -> u32 {
+    let i = m.points.len as u32
+    m.points.push(p)
+    m.same.push(i)
+    m.at.push(0)
+    return i
+}
+
+/// Puts in one more point, and gives its number. Lines that must stay do. In the time of a walk from the last one put in.
+up fn Mesh.add(m: *Mesh, p: [2]f64) -> u32 {
+    let i = m.take(p)
+    m.insert(i)
+    return i
+}
+// The places of points in the order to put them in: a few by chance from everywhere, then twice as many, and so on, each
+// time so that every one is near the last. In one round only, points along a curve would take five times as long, each
+// undoing much of what the one before it did.
+fn rounds[T, N: i64](alloc: mem.Allocator, points: [][N]T) -> vec.Vec[u32] {
+    var places = order.sorted(alloc, points)
+    let n = places.len
+    var out = vec.Vec.with_capacity[u32](alloc, n)
+    var high = 0
+    loop n >> high > 100 { high += 1 }
+    // Half of all are of round 0, which comes last, a quarter of round 1, and so on.
+    let round = fn(i: u32, high: i64) -> i64 { return math.min(bits.ctz((i as u64 *% 0x9E37_79B9_7F4A_7C15 >> 24) | 1 << 40), high) }
+    var r = high
+    loop r >= 0 {
+        loop i in places.slice() { if round(i, high) == r { out.push(i) } }
+        r -= 1
+    }
+    places.free()
+    return out
+}
+
+/// Puts in many, which is quickest: in an order in which each is near the last. Their numbers are as they stand.
+up fn Mesh.add_all[T](m: *Mesh, alloc: mem.Allocator, points: [][2]T) {
+    let first = m.points.len
+    m.triangles.reserve(2 * points.len + 4)
+    loop p in points { m.take(p as [2]f64) }
+    var places = rounds(alloc, points)
+    defer places.free()
+    loop k in places.slice() { m.insert((first + k as i64) as u32) }
+    // One that stood for others may since stand behind a lower one: from the lowest up, each has its last by then.
+    loop i in first..m.points.len { m.same.ptr[i] = m.same.ptr[m.same.ptr[i] as i64] }
+}
+
+// The next triangle to the left round the corner that is number `i` of `t`, and the corner's number in it.
+fn Mesh.round(m: *Mesh, t: u32, i: i64) -> (u32, i64) { return m.back(t, (i + 2) % 3) }
+fn number(v: [3]u32, c: u32) -> i64 { return if v[0] == c { 0 } else if v[1] == c { 1 } else { 2 } }
+// The side from `a` to `b`, or null where there is none.
+fn Mesh.edge(m: *Mesh, a: u32, b: u32) -> ?(u32, i64) {
+    let start = m.at.ptr[a as i64]
+    var (t, i) = (start, number(m.t(start).v, a))
+    loop {
+        if m.t(t).v[(i + 1) % 3] == b { return (t, i) }
+        let (o, k) = m.round(t, i)
+        if o == start { return null }
+        t = o
+        i = k
+    }
+}
+fn Mesh.fix(m: *Mesh, t: u32, e: i64, turns: i64) {
+    let (o, k) = m.back(t, e)
+    let (here, there) = (&m.t(t).sides[e], &m.t(o).sides[k])
+    here.fixed = true
+    there.fixed = true
+    here.turns = (here.turns as i64 + turns) as i8
+    there.turns = (there.turns as i64 - turns) as i8
+}
+
+// Turns the sides in `work`, which cross the line from `a` to `b`, until none does (Sloan's way).
+fn Mesh.clear_way(m: *Mesh, a: u32, b: u32) {
+    let (p, q) = (m.p(a), m.p(b))
+    let made = &m.made
+    made.clear()
+    var at = 0
+    loop at < m.work.len {
+        let (u, v) = (m.work.ptr[at][0], m.work.ptr[at][1])
+        at += 1
+        let s = m.edge(u, v)
+        if s == null { unreachable() }
+        let (o, k) = m.back(s.0, s.1)
+        let (c, d) = (m.t(s.0).v[(s.1 + 2) % 3], m.t(o).v[(k + 2) % 3])
+        // The four corners must bend one way only.
+        if side.side2(m.p(c), m.p(d), m.p(u)) * side.side2(m.p(c), m.p(d), m.p(v)) >= 0 {
+            m.work.push([u, v])
+            continue
+        }
+        m.flip(s.0, s.1)
+        if c != a && c != b && d != a && d != b && side.side2(p, q, m.p(c)) * side.side2(p, q, m.p(d)) < 0 { m.work.push([c, d]) } else { made.push([c, d]) }
+    }
+    m.work.clear()
+    // What was turned may not be the best there is now.
+    loop {
+        var again = false
+        loop i in 0..made.len {
+            let (u, v) = (made.ptr[i][0], made.ptr[i][1])
+            if u == a && v == b || u == b && v == a { continue }
+            let s = m.edge(u, v)
+            if s == null { continue }
+            let (o, k) = m.back(s.0, s.1)
+            let (c, d) = (m.t(s.0).v[(s.1 + 2) % 3], m.t(o).v[(k + 2) % 3])
+            if m.t(s.0).sides[s.1].fixed || c == OUT || d == OUT || !m.holds(m.t(s.0).v, m.p(d)) { continue }
+            m.flip(s.0, s.1)
+            made.ptr[i] = [c, d]
+            again = true
+        }
+        if !again { break }
+    }
+}
+
+fn Mesh.force(m: *Mesh, from: u32, to: u32, turns: i64) -> void ! Crossed {
+    var a = from
+    loop a != to && m.triangles.len > 0 {
+        // Most are there already.
+        let there = m.edge(a, to)
+        if there != null {
+            m.fix(there.0, there.1, turns)
+            break
+        }
+        // Round `a` to where the line goes in.
+        let goal = m.p(to)
+        let here = m.p(a)
+        var (t, i) = (m.at.ptr[a as i64], 0)
+        i = number(m.t(t).v, a)
+        var on: u32 = OUT
+        loop {
+            let (x, y) = (m.t(t).v[(i + 1) % 3], m.t(t).v[(i + 2) % 3])
+            if x != OUT {
+                let s = side.side2(here, m.p(x), goal)
+                if s == 0 && (between(here, m.p(x), goal) || between(here, goal, m.p(x))) {
+                    on = x
+                    break
+                }
+                if s > 0 && y != OUT && side.side2(here, m.p(y), goal) < 0 { break }
+            }
+            let (o, k) = m.round(t, i)
+            t = o
+            i = k
+        }
+        if on != OUT {
+            m.fix(t, i, turns)
+            a = on
+            continue
+        }
+        // Every side it crosses, up to a point on it.
+        m.work.clear()
+        var e = (i + 1) % 3
+        var end = to
+        loop {
+            let (u, v) = (m.t(t).v[e], m.t(t).v[(e + 1) % 3])
+            if m.t(t).sides[e].fixed {
+                m.work.clear()
+                let met = crossing.two(shape.Line[f64, 2] { from: here, to: goal }, shape.Line[f64, 2] { from: m.p(u), to: m.p(v) })
+                return err(Crossed { place: if met == null { m.p(u) } else { met.from } })
+            }
+            m.work.push([u, v])
+            let (o, k) = m.back(t, e)
+            let z = m.t(o).v[(k + 2) % 3]
+            if z == to { break }
+            let s = side.side2(here, goal, m.p(z))
+            if s == 0 {
+                end = z
+                break
+            }
+            // u is to the right and v to the left, the way the sides go.
+            t = o
+            e = if s > 0 { (k + 1) % 3 } else { (k + 2) % 3 }
+        }
+        m.clear_way(a, end)
+        let made = m.edge(a, end)
+        if made == null { unreachable() }
+        m.fix(made.0, made.1, turns)
+        a = end
+    }
+    return ok()
+}
+
+/// Makes the straight line from point `a` to point `b` be sides of triangles, which then stay. Points on the way divide it.
+/// An error where it crosses another such line. What it already did stays, and the mesh is sound.
+up fn Mesh.line(m: *Mesh, a: u32, b: u32) -> void ! Crossed { return m.force(m.same.ptr[a as i64], m.same.ptr[b as i64], 0) }
+
+/// Puts in the corners and the sides of outlines. An error where two sides cross; sides that touch or lie on each other
+/// are allowed.
+up fn Mesh.rings[T](m: *Mesh, alloc: mem.Allocator, o: *polygon.Outlines[T]) -> void ! Crossed {
+    let first = m.points.len
+    m.add_all(alloc, o.points.slice())
+    var from = 0
+    loop end in o.ends.slice() {
+        loop i in from..end {
+            let next = if i + 1 < end { i + 1 } else { from }
+            try m.force(m.same.ptr[first + i], m.same.ptr[first + next], 1)
+        }
+        from = end
+    }
+    return ok()
+}
+
+// How often the rings go round each triangle, from one outside on.
+fn Mesh.counts(m: *Mesh, alloc: mem.Allocator) -> vec.Vec[i32] {
+    let n = m.triangles.len
+    let none = math.min_of[i32]()
+    var turns = vec.Vec.new[i32](alloc)
+    turns.resize(n, none)
+    if n == 0 { return turns }
+    var work = vec.Vec.new[u32](alloc)
+    defer work.free()
+    var start = 0
+    loop i in 0..n {
+        let v = m.triangles.ptr[i].v
+        if v[0] == OUT || v[1] == OUT || v[2] == OUT { start = i }
+    }
+    turns.ptr[start] = 0
+    work.push(start as u32)
+    loop work.len > 0 {
+        let t = work.ptr[work.len - 1]
+        work.truncate(work.len - 1)
+        loop s in m.t(t).sides[..] {
+            if turns.ptr[s.beyond as i64] != none { continue }
+            turns.ptr[s.beyond as i64] = turns.ptr[t as i64] - s.turns as i32
+            work.push(s.beyond)
+        }
+    }
+    return turns
+}
+// Counts how often the rings go round each triangle, from one outside on; false where they go round none.
+fn Mesh.count(m: *Mesh, alloc: mem.Allocator) -> bool {
+    let none = math.min_of[i32]()
+    var work = vec.Vec.new[u32](alloc)
+    defer work.free()
+    loop i in 0..m.triangles.len {
+        let t = &m.triangles.ptr[i]
+        t.round = none
+        if work.len == 0 && (t.v[0] == OUT || t.v[1] == OUT || t.v[2] == OUT) {
+            t.round = 0
+            work.push(i as u32)
+        }
+    }
+    var any = false
+    loop work.len > 0 {
+        let t = m.t(work.ptr[work.len - 1]).*
+        work.truncate(work.len - 1)
+        any = any || t.round != 0
+        loop s in t.sides[..] {
+            if m.t(s.beyond).round != none { continue }
+            m.t(s.beyond).round = t.round - s.turns as i32
+            work.push(s.beyond)
+        }
+    }
+    return any
+}
+
+/// The triangles that some ring given with `rings` goes round, by `Outlines.turns`' count; all of them where none was given.
+up fn Mesh.inside(m: *Mesh, alloc: mem.Allocator) -> vec.Vec[[3]u32] {
+    var out = vec.Vec.with_capacity[[3]u32](alloc, m.triangles.len)
+    let any = m.count(alloc)
+    loop t in m.triangles.slice() { if (t.round != 0 || !any) && !is_out(t.v) { out.push(t.v) } }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// More points, until no triangle is thin
+// ---------------------------------------------------------------------------
+
+// Whether `p` lies in the circle that has the line from `a` to `b` across its middle.
+fn too_near(a: [2]f64, b: [2]f64, p: [2]f64) -> bool { return math.dot(a - p, b - p) < 0.0 }
+
+// While points are put between: how many were given, and the line of the input that each later one lies on, if any.
+type Finer = { given: i64, on: vec.Vec[[2]u32] }
+
+// Halves a fixed side. One that ends at a point of the input is cut at a distance from it that is a power of 2: sides
+// that meet there at a small angle are then cut alike, and do not call for each other's halving without end.
+fn Finer.halve(f: *Finer, m: *Mesh, t: u32, e: i64) {
+    let (a, b) = (m.t(t).v[e], m.t(t).v[(e + 1) % 3])
+    let (p, q) = (m.p(a), m.p(b))
+    let (a_given, b_given) = ((a as i64) < f.given, (b as i64) < f.given)
+    var place = (p + q) * 0.5
+    if a_given != b_given {
+        let (from, to) = if a_given { (p, q) } else { (q, p) }
+        let long = math.distance(p, q)
+        var part = math.ldexp(1.0, math.frexp(long).1 - 1)
+        if part > long * 0.7 { part *= 0.5 }
+        if part < long * 0.3 { part *= 2.0 }
+        place = from + (to - from) * (part / long)
+    }
+    f.on.push(if a_given && b_given { [a, b] } else if a_given { f.on.ptr[b as i64 - f.given] } else { f.on.ptr[a as i64 - f.given] })
+    let i = m.take(place)
+    m.halve(t, e, i)
+    m.settle(i)
+}
+// Whether a short side goes across a corner of the input that is narrow itself, where nothing helps.
+fn Finer.across_corner(f: *Finer, m: *Mesh, a: u32, b: u32) -> bool {
+    if (a as i64) < f.given || (b as i64) < f.given { return false }
+    let (one, two) = (f.on.ptr[a as i64 - f.given], f.on.ptr[b as i64 - f.given])
+    if one == two || one[0] == OUT || two[0] == OUT { return false }
+    let corner = if one[0] == two[0] || one[0] == two[1] { one[0] } else if one[1] == two[0] || one[1] == two[1] { one[1] } else { OUT }
+    if corner == OUT { return false }
+    let (x, y) = (math.distance(m.p(corner), m.p(a)), math.distance(m.p(corner), m.p(b)))
+    return math.abs(x - y) <= 1e-9 * x
+}
+
+/// Puts points between until every triangle within the rings, or within the outermost lines where there are none, has no
+/// angle below `angle` and no area above `area`; `math.INF` for any. The sides given stay, cut in pieces, and the
+/// outermost become such too. False where `most` points in all were not enough. An angle of up to 0.36 (20.7 degrees) can
+/// always be had, and up to 0.55 nearly always, but for triangles in a corner of the input that is itself as narrow.
+/// (Ruppert's way.)
+up fn Mesh.refine(m: *Mesh, alloc: mem.Allocator, angle: f64, area: f64, most: i64) -> bool {
+    let fine = angle >= 0.0 && angle < 1.0
+    assert(fine)
+    if m.triangles.len == 0 { return true }
+    // The outermost sides stay, or points would be put outside.
+    loop i in 0..m.triangles.len {
+        loop e in 0..3 { if m.triangles.ptr[i].v[e] == OUT { m.fix(i as u32, (e + 1) % 3, 0) } }
+    }
+    m.closed = true
+    defer m.closed = false
+    // Where no rings were given all that is there now is within.
+    if !m.count(alloc) { loop i in 0..m.triangles.len { m.triangles.ptr[i].round = if is_out(m.triangles.ptr[i].v) { 0 } else { 1 } } }
+    var f = Finer { given: m.points.len, on: vec.Vec.new[[2]u32](alloc) }
+    defer f.on.free()
+    // The square of twice the sine: a circle's radius over the shortest side must be less than one over its root.
+    let thin = 4.0 * math.sin(angle) * math.sin(angle)
+    var seen = vec.Vec.new[u32](alloc)
+    defer seen.free()
+    var cut = vec.Vec.new[[2]u32](alloc)
+    defer cut.free()
+    loop {
+        var changed = false
+        var at = 0
+        // The same one again after each change, since it is another then.
+        loop at < m.triangles.len {
+            if m.points.len >= most { return false }
+            let t = at as u32
+            let one = m.t(t).*
+            let v = one.v
+            if is_out(v) || one.round == 0 {
+                at += 1
+                continue
+            }
+            let (a, b, c) = (m.p(v[0]), m.p(v[1]), m.p(v[2]))
+            // First any fixed side that has its third corner too near.
+            let near = if one.sides[0].fixed && too_near(a, b, c) { 0 } else if one.sides[1].fixed && too_near(b, c, a) { 1 } else if one.sides[2].fixed && too_near(c, a, b) { 2 } else { 3 }
+            if near < 3 {
+
+                f.halve(m, t, near)
+                changed = true
+                continue
+            }
+            let (u, w) = (b - a, c - a)
+            let twice = u.x * w.y - u.y * w.x
+            let (ab, bc, ca) = (math.dot(u, u), math.dot(c - b, c - b), math.dot(w, w))
+            let least = math.min(ab, math.min(bc, ca))
+            // Radius squared is ab bc ca / (2 twice)^2.
+            var bad = twice * 0.5 > area
+            if !bad && ab * bc * ca * thin > least * 4.0 * twice * twice {
+                let e = if least == ab { 0 } else if least == bc { 1 } else { 2 }
+                let corner = one.sides[(e + 1) % 3].fixed && one.sides[(e + 2) % 3].fixed
+                bad = !corner && !f.across_corner(m, v[e], v[(e + 1) % 3])
+            }
+            if !bad {
+                at += 1
+                continue
+            }
+            changed = true
+            let middle = a + [w.y * ab - u.y * ca, u.x * ca - w.x * ab] / (2.0 * twice)
+            // To where the middle of its circle is, unless a fixed side is on the way.
+            var here = t
+            var blocked = 3
+            loop blocked == 3 {
+                let s = m.t(here).*
+                var next = here
+                loop e in 0..3 {
+                    if side.side2(m.p(s.v[e]), m.p(s.v[(e + 1) % 3]), middle) < 0 {
+                        if s.sides[e].fixed { blocked = e } else { next = s.sides[e].beyond }
+                        break
+                    }
+                }
+                if next == here { break }
+                here = next
+            }
+            if blocked < 3 {
+                f.halve(m, here, blocked)
+                continue
+            }
+            // Every triangle whose circle holds it goes when it comes in. Fixed sides round them that it would be too near
+            // are cut in its stead.
+            seen.clear()
+            cut.clear()
+            seen.push(here)
+            var k = 0
+            loop k < seen.len {
+                let x = m.t(seen.ptr[k]).*
+                k += 1
+                loop e in 0..3 {
+                    let s = x.sides[e]
+                    if s.fixed {
+                        if too_near(m.p(x.v[e]), m.p(x.v[(e + 1) % 3]), middle) { cut.push([x.v[e], x.v[(e + 1) % 3]]) }
+                        continue
+                    }
+                    var old = false
+                    loop z in seen.slice() { old = old || z == s.beyond }
+                    if !old && m.holds(m.t(s.beyond).v, middle) { seen.push(s.beyond) }
+                }
+            }
+            loop c in cut.slice() {
+                let s = m.edge(c[0], c[1])
+                if s != null { f.halve(m, s.0, s.1) }
+            }
+            if cut.len == 0 {
+                m.last = here
+                let had = m.points.len
+                m.add(middle)
+                f.on.push([OUT, OUT])
+                // At a place where there is a point already nothing more can be done.
+                if m.same.ptr[had] != had as u32 { at += 1 }
+            }
+        }
+        if !changed { return true }
+    }
+}
+
+/// A shape into triangles, each to the left, by the places of its corners in `o.points`, whatever its rings go round. An
+/// error where sides cross, saying where: `kit.math.shape.boolean` makes a sound outline of one that does.
+up fn outline[T](alloc: mem.Allocator, o: *polygon.Outlines[T]) -> vec.Vec[[3]u32] ! Crossed {
+    var m = Mesh.new(alloc)
+    defer m.free()
+    try m.rings(alloc, o)
+    if m.triangles.len == 0 || o.area() == 0.0 && o.len() == 0 { return ok(vec.Vec.new[[3]u32](alloc)) }
+    return ok(m.inside(alloc))
+}
+/// Points into triangles, each to the left, by their places: no point is in the circle of any. Of points all in a row there
+/// are none, and of several at one place the first is used.
+up fn points[T](alloc: mem.Allocator, all: [][2]T) -> vec.Vec[[3]u32] {
+    var m = Mesh.new(alloc)
+    defer m.free()
+    m.add_all(alloc, all)
+    return m.inside(alloc)
+}
+
+// ---------------------------------------------------------------------------
+// In space
+// ---------------------------------------------------------------------------
+
+// Four corners, the last in front of the others, and the one beyond the face across from each. A tetrahedron outside has
+// `OUT` for a corner. `mark` is the last time it was looked at for a hole, and one more if it is in it.
+type Tetra = { v: [4]u32, beyond: [4]u32, mark: u64 }
+type Net = { points: ^[3]f64, all: vec.Vec[Tetra], free: vec.Vec[u32], last: u32, chance: u32, turn: u64 }
+
+fn Net.p(n: *Net, i: u32) -> [3]f64 { return n.points[i as i64] }
+fn Net.at(n: *Net, t: u32) -> *Tetra { return &n.all.ptr[t as i64] }
+// Which way round the corners are with `p` for corner `i`.
+fn Net.with(n: *Net, v: [4]u32, i: i64, p: [3]f64) -> i64 {
+    let a = if i == 0 { p } else { n.p(v[0]) }
+    let b = if i == 1 { p } else { n.p(v[1]) }
+    let c = if i == 2 { p } else { n.p(v[2]) }
+    let d = if i == 3 { p } else { n.p(v[3]) }
+    return side.side3(a, b, c, d)
+}
+fn out_of(v: [4]u32) -> i64 { return if v[0] == OUT { 0 } else if v[1] == OUT { 1 } else if v[2] == OUT { 2 } else if v[3] == OUT { 3 } else { 4 } }
+fn Net.holds(n: *Net, t: u32, p: [3]f64) -> bool {
+    var v = n.at(t).v
+    let g = out_of(v)
+    if g < 4 {
+        // One outside holds all in front of its face, and of the plane of the face what is in its circle, which is where
+        // the ball of the one within cuts the plane.
+        let s = n.with(v, g, p)
+        if s != 0 { return s > 0 }
+        v = n.at(n.at(t).beyond[g]).v
+    }
+    return side.in_ball(n.p(v[0]), n.p(v[1]), n.p(v[2]), n.p(v[3]), p) > 0
+}
+fn Net.new(n: *Net, v: [4]u32) -> u32 {
+    let old = n.free.pop()
+    let made = Tetra { v, beyond: [0; 4], mark: 0 }
+    if old != null {
+        n.at(old).* = made
+        return old
+    }
+    n.all.push(made)
+    return (n.all.len - 1) as u32
+}
+
+type Edge = { key: u64, t: u32, face: u32 }
+
+// Puts in point `i`: all whose ball holds it make way, and new ones go from it to each face of the hole.
+fn Net.insert(n: *Net, i: u32, hole: *vec.Vec[u32], edges: *vec.Vec[Edge]) {
+    let p = n.p(i)
+    assert(math.all(math.is_finite(p)))
+    var t = n.last
+    let outer = out_of(n.at(t).v)
+    if outer < 4 { t = n.at(t).beyond[outer] }
+    loop {
+        let one = n.at(t).*
+        if out_of(one.v) < 4 { break }
+        n.chance = n.chance *% 1664525 +% 1013904223
+        let first = (n.chance >> 16) as i64 & 3
+        var next = t
+        loop k in 0..4 {
+            let f = first + k & 3
+            if n.with(one.v, f, p) < 0 {
+                next = one.beyond[f]
+                break
+            }
+        }
+        if next == t {
+            loop c in one.v[..] { if n.p(c) == p { return } }
+            break
+        }
+        t = next
+    }
+    n.turn += 2
+    let seen = n.turn
+    hole.clear()
+    hole.push(t)
+    n.at(t).mark = seen + 1
+    // Each new one has three faces with the point in them, one for each edge of the face it stands on, and two of them
+    // have each edge.
+    var size = 64
+    var made = 0
+    var k = 0
+    loop k < hole.len {
+        loop b in n.at(hole.ptr[k]).beyond[..] {
+            if n.at(b).mark >= seen { continue }
+            if n.holds(b, p) {
+                n.at(b).mark = seen + 1
+                hole.push(b)
+            } else {
+                n.at(b).mark = seen
+            }
+        }
+        k += 1
+    }
+    loop size < hole.len * 16 { size *= 2 }
+    edges.resize(size, Edge { key: 0, t: 0, face: 0 })
+    loop e in 0..size { edges.ptr[e].key = 0 }
+    loop h in 0..hole.len {
+        let old = n.at(hole.ptr[h]).*
+        loop f in 0..4 {
+            let b = old.beyond[f]
+            if n.at(b).mark == seen + 1 { continue }
+            var v = old.v
+            v[f] = i
+            let new = n.new(v)
+            made += 1
+            n.at(new).beyond[f] = b
+            let over = n.at(b)
+            loop c in 0..4 { if over.beyond[c] == hole.ptr[h] && over.v[c] != old.v[0] && over.v[c] != old.v[1] && over.v[c] != old.v[2] && over.v[c] != old.v[3] { over.beyond[c] = new } }
+            loop c in 0..4 {
+                if c == f { continue }
+                // The edge across from it on the face: the two corners that are neither.
+                var (x, y) = (0 as u64, 0 as u64)
+                loop q in 0..4 { if q != f && q != c {
+                    y = x
+                    x = v[q] as u64
+                } }
+                let key = (math.max(x, y) << 32 | math.min(x, y)) + 1
+                var at = (key *% 0x9E37_79B9_7F4A_7C15 >> 40) as i64 & size - 1
+                loop edges.ptr[at].key != 0 && edges.ptr[at].key != key { at = at + 1 & size - 1 }
+                let e = &edges.ptr[at]
+                if e.key == 0 { e.* = Edge { key, t: new, face: c as u32 } } else {
+                    n.at(new).beyond[c] = e.t
+                    n.at(e.t).beyond[e.face as i64] = new
+                }
+            }
+            n.last = new
+        }
+    }
+    loop h in hole.slice() {
+        n.at(h).v = [OUT; 4]
+        n.free.push(h)
+    }
+}
+
+/// Points in space into tetrahedra: four corners each, by their places, the last in front of the triangle of the others
+/// (`side.side3` is 1), and no point in the ball of any. Where all points lie in one plane there are none.
+up fn solid[T](alloc: mem.Allocator, all: [][3]T) -> vec.Vec[[4]u32] {
+    var out = vec.Vec.new[[4]u32](alloc)
+    let count = all.len
+    if count < 4 { return out }
+    let own = mem.alloc_array[[3]f64](alloc, count)
+    defer mem.free_array[[3]f64](alloc, own, count)
+    loop i in 0..count { own[i] = all[i] as [3]f64 }
+    let four = hull.spread(own[0..count])
+    if four == null { return out }
+    var n = Net { points: own, all: vec.Vec.with_capacity[Tetra](alloc, count * 7), free: vec.Vec.new[u32](alloc), last: 0, chance: 1, turn: 0 }
+    defer n.all.free()
+    defer n.free.free()
+    n.new(four)
+    loop i in 0..4 {
+        // Beyond each face one outside: its corner moved out, and two others changed about to be the right way round.
+        var v = four
+        v[i] = OUT
+        let (j, k) = (i + 1 & 3, i + 2 & 3)
+        let keep = v[j]
+        v[j] = v[k]
+        v[k] = keep
+        n.new(v)
+        n.at(0).beyond[i] = (i + 1) as u32
+        n.at((i + 1) as u32).beyond[i] = 0
+    }
+    // Those outside lie beside each other, over the edge that both their faces have.
+    loop i in 1..5 { loop f in 0..4 { if f != i - 1 {
+        let gone = n.at(i as u32).v[f]
+        loop o in 0..4 { if four[o] == gone { n.at(i as u32).beyond[f] = (o + 1) as u32 } }
+    } } }
+    var hole = vec.Vec.new[u32](alloc)
+    defer hole.free()
+    var edges = vec.Vec.new[Edge](alloc)
+    defer edges.free()
+    var places = rounds(alloc, all)
+    defer places.free()
+    loop i in places.slice() { if i != four[0] && i != four[1] && i != four[2] && i != four[3] { n.insert(i, &hole, &edges) } }
+    loop t in n.all.slice() { if out_of(t.v) == 4 { out.push(t.v) } }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+test use std.testing
+
+// Every side leads there and back, corners go to the left, and no circle holds the corner beyond but over fixed sides.
+test fn sound(m: *Mesh, exact: bool) {
+    loop i in 0..m.triangles.len {
+        let t = &m.triangles.ptr[i]
+        var outer = false
+        loop e in 0..3 {
+            let (o, k) = m.back(i as u32, e)
+            assert(m.t(o).sides[k].beyond == i as u32 && m.t(o).v[k] == t.v[(e + 1) % 3] && m.t(o).v[(k + 1) % 3] == t.v[e])
+            assert(m.t(o).sides[k].fixed == t.sides[e].fixed && m.t(o).sides[k].turns == -t.sides[e].turns)
+            if t.v[e] == OUT { outer = true }
+        }
+        if outer { continue }
+        assert(side.side2(m.p(t.v[0]), m.p(t.v[1]), m.p(t.v[2])) == 1)
+        if !exact { continue }
+        loop e in 0..3 {
+            let (o, k) = m.back(i as u32, e)
+            let c = m.t(o).v[(k + 2) % 3]
+            if !t.sides[e].fixed && c != OUT { assert(!m.holds(t.v, m.p(c))) }
+        }
+    }
+}
+
+test "points anywhere, in rows and on circles" {
+    let alloc = &testing.alloc
+    var r = rand.Rng.new(440)
+    loop turn in 0..40 {
+        var p: [300][2]f64 = [[0.0; 2]; 300]
+        loop i in 0..300 {
+            p[i] = match turn % 4 {
+                0 => [r.next_f64(), r.next_f64()]
+                1 => [r.next_range(0, 9) as f64, r.next_range(0, 9) as f64 * 0.1]
+                2 => { let (s, c) = math.sin_cos(math.TAU * r.next_range(0, 60) as f64 / 60.0); [c, s] }
+                _ => [i as f64 * 0.1, i as f64 * 0.3 + (if i > 290 { r.next_f64() * 1e-15 } else { 0.0 })]
+            }
+        }
+        let n = r.next_range(3, 300)
+        var m = Mesh.new(alloc)
+        defer m.free()
+        m.add_all(alloc, p[0..n])
+        sound(&m, true)
+        // As much ground as the outline round them.
+        var ring = hull.outline(alloc, p[0..n])
+        defer ring.free()
+        var all = m.inside(alloc)
+        defer all.free()
+        var sum = 0.0
+        loop t in all.slice() { sum += polygon.area([p[t[0] as i64], p[t[1] as i64], p[t[2] as i64]][..]) }
+        assert(math.abs(sum - polygon.area(ring.slice())) < 1e-12)
+    }
+}
+
+test "lines that must stay" {
+    let alloc = &testing.alloc
+    var r = rand.Rng.new(441)
+    loop turn in 0..30 {
+        var m = Mesh.new(alloc)
+        defer m.free()
+        loop _ in 0..150 { m.add(if turn % 2 == 0 { [r.next_f64(), r.next_f64()] } else { [r.next_range(0, 12) as f64, r.next_range(0, 12) as f64] }) }
+        // The first lines that do not cross each other, and the others refused.
+        var kept = 0
+        loop _ in 0..60 {
+            let (a, b) = (r.next_range(0, 149) as u32, r.next_range(0, 149) as u32)
+            m.line(a, b) catch { continue }
+            if m.same.ptr[a as i64] != m.same.ptr[b as i64] { kept += 1 }
+        }
+        assert(kept > 5)
+        sound(&m, true)
+        loop _ in 0..50 { m.add([r.next_f64() * 12.0, r.next_f64() * 12.0]) }
+        sound(&m, true)
+    }
+}
+
+test "outlines with holes" {
+    let alloc = &testing.alloc
+    var o = polygon.Outlines.new[f64](alloc)
+    defer o.free()
+    let teeth = [[0.0, 0.0], [9.0, 0.0], [9.0, 4.0], [8.0, 4.0], [8.0, 1.0], [6.0, 1.0], [6.0, 4.0], [4.0, 4.0], [4.0, 1.0], [2.0, 1.0], [2.0, 4.0], [0.0, 4.0]]
+    o.add(teeth[..])
+    let hole = [[1.0, 0.2], [1.0, 0.8], [7.0, 0.8], [7.0, 0.2]]
+    o.add(hole[..])
+    // One that shares a corner with the outer ring.
+    let nick = [[0.0, 4.0], [1.0, 3.0], [0.5, 2.0]]
+    o.add(nick[..])
+    if polygon.area(o.ring(2)) > 0.0 { polygon.reverse(o.ring(2)) }
+    var all = try outline(alloc, &o)
+    defer all.free()
+    var sum = 0.0
+    loop t in all.slice() {
+        let c = [o.points.ptr[t[0] as i64], o.points.ptr[t[1] as i64], o.points.ptr[t[2] as i64]]
+        sum += polygon.area(c[..])
+        assert(o.turns((c[0] + c[1] + c[2]) / 3.0) == 1)
+    }
+    assert(math.abs(sum - o.area()) < 1e-12)
+    let bow = [[0.0, 0.0], [2.0, 2.0], [2.0, 0.0], [0.0, 2.0]]
+    var bad = polygon.Outlines.new[f64](alloc)
+    defer bad.free()
+    bad.add(bow[..])
+    var where = [0.0, 0.0]
+    var none = outline(alloc, &bad) catch |e| {
+        where = e.place
+        vec.Vec.new[[3]u32](alloc)
+    }
+    defer none.free()
+    assert(where == [1.0, 1.0])
+}
+
+test "no thin ones" {
+    let alloc = &testing.alloc
+    var r = rand.Rng.new(442)
+    var o = polygon.Outlines.new[f64](alloc)
+    defer o.free()
+    let plate = [[0.0, 0.0], [10.0, 0.0], [10.0, 6.0], [5.0, 6.0], [5.0, 3.0], [0.0, 1.0]]
+    let hole = [[7.0, 1.0], [7.0, 2.0], [8.0, 2.0], [8.0, 1.0]]
+    o.add(plate[..])
+    o.add(hole[..])
+    var m = Mesh.new(alloc)
+    defer m.free()
+    try m.rings(alloc, &o)
+    assert(m.refine(alloc, 0.45, 0.2, 5000))
+    sound(&m, true)
+    var all = m.inside(alloc)
+    defer all.free()
+    var sum = 0.0
+    loop t in all.slice() {
+        let (a, b, c) = (m.p(t[0]), m.p(t[1]), m.p(t[2]))
+        let size = polygon.area([a, b, c][..])
+        sum += size
+        let (ab, bc, ca) = (math.distance(a, b), math.distance(b, c), math.distance(c, a))
+        let least = math.asin(math.min(1.0, 2.0 * size * math.min(ab, math.min(bc, ca)) / (ab * bc * ca)))
+        assert(size <= 0.2 && least >= 0.449)
+    }
+    assert(math.abs(sum - o.area()) < 1e-9 && m.points.len < 400)
+    // Corners of 6 degrees and less.
+    var star = Mesh.new(alloc)
+    defer star.free()
+    let middle = star.add([0.0, 0.0])
+    loop i in 0..60 {
+        let (s, c) = math.sin_cos(math.TAU * i as f64 / 60.0 + r.next_f64() * 0.05)
+        try star.line(middle, star.add([c, s] * (1.0 + r.next_f64())))
+    }
+    assert(star.refine(alloc, 0.35, math.INF, 20000))
+    sound(&star, true)
+}
+
+test "in space" {
+    let alloc = &testing.alloc
+    var r = rand.Rng.new(443)
+    var p: [120][3]f64 = [[0.0; 3]; 120]
+    loop turn in 0..24 {
+        loop i in 0..120 {
+            p[i] = match turn % 3 {
+                0 => [r.next_f64(), r.next_f64(), r.next_f64()]
+                1 => [r.next_range(0, 4) as f64, r.next_range(0, 4) as f64, r.next_range(0, 4) as f64]
+                _ => math.normalize([r.next_f64() - 0.5, r.next_f64() - 0.5, r.next_f64() - 0.5])
+            }
+        }
+        let n = r.next_range(12, 120)
+        var all = solid(alloc, p[0..n])
+        defer all.free()
+        var sum = 0.0
+        loop t in all.slice() {
+            let (a, b, c, d) = (p[t[0] as i64], p[t[1] as i64], p[t[2] as i64], p[t[3] as i64])
+            assert(side.side3(a, b, c, d) == 1)
+            sum += math.dot(math.cross(b - a, c - a), d - a) / 6.0
+            loop q in p[0..n] { assert(side.in_ball(a, b, c, d, q) <= 0) }
+        }
+        // As much room as the skin round them holds.
+        var skin = hull.solid(alloc, p[0..n])
+        defer skin.free()
+        var held = 0.0
+        loop t in skin.slice() { held += math.dot(p[t[0] as i64], math.cross(p[t[1] as i64], p[t[2] as i64])) / 6.0 }
+        assert(math.abs(sum - held) < 1e-12 * (1.0 + held))
+    }
+}

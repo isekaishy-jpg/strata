@@ -11,18 +11,11 @@ function Invoke-StudioCheck([string[]]$Arguments) {
 }
 Push-Location $root
 try {
-    foreach ($suite in 'performer','audio_expression','audio_continuity','audio_transitions','studio_projects','instruments','synth_contracts','synth_svf_rate','synth_motion','synth_studio','synth_club',
-        'synth_phase1','synth_checkpoint_b','synth_bench_nonmidi','audio3_pass0_regressions',
-        'audio3_mixer_instruments','cyber_synth_test','music_core','music_adaptive_sfx',
-        'audio_dsp','audio_resample','audio_alloc','audio_resource') {
-        Write-Output "Checking $suite"
-        Invoke-StudioCheck @('test', "tests/$suite.str", '--both', '--no-cache')
-    }
+    Invoke-StudioCheck @('test', 'kit/strata.toml', '--profile', 'studio', '--no-cache')
     # Exercise endpoint scheduling, device recovery and mixer races without
     # playing tones on the user's speakers or opening any capture device.
-    Invoke-StudioCheck @('test', 'tests/audio_engine.str', 'engine with a device', '--both', '--no-cache')
-    Invoke-StudioCheck @('test', 'tests/audio_device.str', 'null backend', '--both', '--no-cache')
-    Invoke-StudioCheck @('test', 'tests/audio_graph.str', '--both', '--no-cache')
+    Invoke-StudioCheck @('test', 'kit/tests/audio_engine.str', 'engine with a device', '--both', '--no-cache')
+    Invoke-StudioCheck @('test', 'kit/tests/audio_device.str', 'null backend', '--both', '--no-cache')
     foreach ($file in 'performer_assets','audio_studio/src/main','audio_studio/assets','audio_studio/profile','instrument_render','instrument_assets','synth_lab','kit_sessions','audio3_black_relay','cyber_neon_acid','cyber_chrome_alley') {
         Invoke-StudioCheck @('check', "examples/$file.str")
     }

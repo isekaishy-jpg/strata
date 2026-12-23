@@ -1,0 +1,178 @@
+//! What a picture file says about its pixels: how to turn them, and what their colors mean. For JPEG, PNG, WebP
+//! and TIFF. The decoders give the pixels as they are written, and this is for those who want to see them right.
+use std.mem
+use kit.compress.zlib
+use kit.media.codec.tiff
+use kit.media.icc
+use kit.media.raster
+
+up type Metadata = {
+    /// As Exif has it, from 1 to 8. 1 is upright.
+    orientation: i64 = 1,
+    /// The ICC profile, or null.
+    profile: ?[]u8 = null,
+    /// The numbers of a PNG's `cICP`, or -1.
+    primaries: i64 = -1,
+    transfer: i64 = -1,
+}
+
+fn whole(b: []u8, at: i64, size: i64, big: bool) -> i64 {
+    if at < 0 || at + size > b.len { return -1 }
+    var v: i64 = 0
+    loop i in 0..size { v = v | (b[at + i] as i64 << (8 * (if big { size - 1 - i } else { i }))) }
+    return v
+}
+
+fn begins(b: []u8, at: i64, s: str) -> bool {
+    return at >= 0 && at + s.len <= b.len && b[at..at + s.len] as str == s
+}
+
+/// The orientation in a block of Exif, with or without the name that JPEG puts before it.
+fn turned(b: []u8) -> i64 {
+    let from = if begins(b, 0, "Exif\0\0") { 6 } else { 0 }
+    let n = tiff.tag_number(b[from..b.len], 274)
+    return if n >= 1 && n <= 8 { n } else { 1 }
+}
+
+fn jpeg(b: []u8, alloc: mem.Allocator) -> Metadata {
+    var out = Metadata {}
+    // A profile too long for a segment is cut into parts, and each says which it is.
+    var parts: [256][2]i64 = [[0; 2]; 256]
+    var total: i64 = 0
+    var size: i64 = 0
+    var seen = false
+    var i: i64 = 2
+    loop i + 3 < b.len && b[i] == 0xff {
+        let mark = b[i + 1] as i64
+        if mark == 0xff { i += 1; continue }
+        if mark == 0xda || mark == 0xd9 { break }
+        let n = whole(b, i + 2, 2, true)
+        if n < 2 || i + 2 + n > b.len { break }
+        let from = i + 4
+        let to = i + 2 + n
+        if mark == 0xe1 && !seen && begins(b, from, "Exif\0\0") {
+            out.orientation = turned(b[from..to])
+            seen = true
+        }
+        if mark == 0xe2 && n > 16 && begins(b, from, "ICC_PROFILE\0") {
+            let k = b[from + 12] as i64
+            if parts[k][1] == 0 { size += to - from - 14 }
+            parts[k] = [from + 14, to]
+            total = b[from + 13] as i64
+        }
+        i = to
+    }
+    if total == 0 || size < 1 { return out }
+    loop k in 1..total + 1 { if parts[k][1] == 0 { return out } }
+    if total == 1 {
+        out.profile = b[parts[1][0]..parts[1][1]]
+        return out
+    }
+    let memory = mem.try_alloc_bytes(alloc, size)
+    if memory == null { return out }
+    let p: ^u8 = memory
+    var at: i64 = 0
+    loop k in 1..total + 1 {
+        let n = parts[k][1] - parts[k][0]
+        if at + n > size { return out }
+        mem.copy_bytes(^p[at], ^b[parts[k][0]], n)
+        at += n
+    }
+    out.profile = p[0..at]
+    return out
+}
+
+fn png(b: []u8, alloc: mem.Allocator) -> Metadata {
+    var out = Metadata {}
+    var i: i64 = 8
+    loop i + 12 <= b.len {
+        let n = whole(b, i, 4, true)
+        if n < 0 || i + 12 + n > b.len { break }
+        let from = i + 8
+        let data = b[from..from + n]
+        if begins(b, i + 4, "IEND") { break }
+        if begins(b, i + 4, "eXIf") { out.orientation = turned(data) }
+        if begins(b, i + 4, "cICP") && n == 4 {
+            out.primaries = data[0] as i64
+            out.transfer = data[1] as i64
+        }
+        if begins(b, i + 4, "iCCP") {
+            // A name, a zero, how it is packed, and the packed profile.
+            var k: i64 = 0
+            loop k < n && data[k] != 0 { k += 1 }
+            if k + 2 < n && data[k + 1] == 0 {
+                let made = zlib.decompress(data[k + 2..n], alloc) catch { i += 12 + n; continue }
+                out.profile = made.ptr[0..made.len]
+            }
+        }
+        i += 12 + n
+    }
+    return out
+}
+
+fn webp(b: []u8) -> Metadata {
+    var out = Metadata {}
+    var i: i64 = 12
+    loop i + 8 <= b.len {
+        let n = whole(b, i + 4, 4, false)
+        if n < 0 || i + 8 + n > b.len { break }
+        let data = b[i + 8..i + 8 + n]
+        if begins(b, i, "EXIF") { out.orientation = turned(data) }
+        if begins(b, i, "ICCP") { out.profile = data }
+        i += 8 + n + n % 2
+    }
+    return out
+}
+
+/// Read what a file says, or what is usual where it says nothing. A long profile is put together in `alloc`; others
+/// point into `b`, which has to stay.
+up fn read(b: []u8, alloc: mem.Allocator) -> Metadata {
+    if b.len < 16 { return Metadata {} }
+    if b[0] == 0xff && b[1] == 0xd8 { return jpeg(b, alloc) }
+    if b[0] == 0x89 && begins(b, 1, "PNG") { return png(b, alloc) }
+    if begins(b, 0, "RIFF") && begins(b, 8, "WEBP") { return webp(b) }
+    if begins(b, 0, "II") || begins(b, 0, "MM") {
+        return Metadata { orientation: turned(b), profile: tiff.tag_bytes(b, 34675) }
+    }
+    return Metadata {}
+}
+
+/// The colors a file has, if they are not those of sRGB and can be read.
+up fn Metadata.colors(m: *Metadata) -> ?icc.Profile {
+    var found = if m.primaries >= 0 { icc.numbered(m.primaries, m.transfer) } else { null }
+    let held = m.profile
+    if m.primaries < 0 && held != null { found = icc.parse(held) }
+    if found == null { return null }
+    var p: icc.Profile = found
+    return if p.usual() { null } else { p }
+}
+
+test "a turned JPEG says so, and a profile in two parts is put together" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    let file = "\xff\xd8\xff\xe1\x00\x22Exif\0\0MM\x00\x2a\x00\x00\x00\x08\x00\x01\x01\x12\x00\x03\x00\x00\x00\x01\x00\x06\x00\x00\x00\x00\x00\x00\xff\xe2\x00\x13ICC_PROFILE\0\x02\x02def\xff\xe2\x00\x13ICC_PROFILE\0\x01\x02abc\xff\xda\x00\x02"
+    let m = read(^file[0..file.len], &arena)
+    assert(m.orientation == 6)
+    let held = m.profile
+    if held == null { panic("no profile") }
+    assert(held as str == "abcdef")
+    // Cut short anywhere, it is never read past its end.
+    loop i in 0..file.len { _ = read(^file[0..i], &arena) }
+}
+
+test "Display P3 becomes sRGB, and alpha and sRGB stay" {
+    let p3 = icc.numbered(12, 13)
+    if p3 == null { panic("not known") }
+    var p: icc.Profile = p3
+    assert(!p.usual())
+    var px: [8]u8 = [200, 100, 50, 77, 128, 128, 128, 9]
+    var r = raster.Raster { width: 2, height: 1, channels: 4, depth: raster.Depth.U8, data: px[..] }
+    assert(p.convert(&r))
+    let want: [8]u8 = [215, 93, 31, 77, 128, 128, 128, 9]
+    assert(px[..] as str == want[..] as str)
+    let own = icc.numbered(1, 13)
+    if own == null { panic("not known") }
+    var q: icc.Profile = own
+    assert(q.usual())
+    assert(icc.numbered(9, 16) == null)
+}

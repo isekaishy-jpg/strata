@@ -1,0 +1,144 @@
+//! Stage 4 tests: immutable Rig, topological sort of shuffled joints, cycle rejection,
+//! dirty subtree evaluation, multi-instance sharing, sockets, skin palette with distinct
+//! bind/rest and nonidentity mesh transform, and procedural articulated crane fixture.
+use std.math
+use kit.anim.math as am
+use kit.anim.rig as ar
+use std.mem
+use std.testing
+
+fn near_v3(a: [3]f64, b: [3]f64, eps: f64) -> bool {
+    return testing.near(a.x, b.x, eps) && testing.near(a.y, b.y, eps) && testing.near(a.z, b.z, eps)
+}
+
+test "shuffled hierarchy topological sort, cycle rejection, and articulated crane sockets" {
+    let alloc = &mem.heap
+    // Build an articulated crane in SHUFFLED order (children added BEFORE their parents):
+    //   0: gripper   (parent = 2 extension)
+    //   1: elbow     (parent = 4 shoulder)
+    //   2: extension (parent = 3 wrist)
+    //   3: wrist     (parent = 1 elbow)
+    //   4: shoulder  (parent = 5 pedestal)
+    //   5: pedestal  (parent = -1 root)
+    //   6: helper_beacon (parent = 5 pedestal, second branch / helper node)
+    var rb = ar.RigBuilder.new(alloc)
+    defer rb.destroy()
+
+    let a_grip = rb.add_joint("gripper", 2, am.Trs { t: [0.0, 0.0, 0.5], r: am.Quat.identity(), s: [1.0, 1.0, 1.0] })
+    let a_elbow = rb.add_joint("elbow", 4, am.Trs { t: [0.0, 2.0, 0.0], r: am.Quat.identity(), s: [1.0, 1.0, 1.0] })
+    let a_ext = rb.add_joint("extension", 3, am.Trs { t: [0.0, 0.0, 1.0], r: am.Quat.identity(), s: [1.0, 1.0, 1.0] })
+    let a_wrist = rb.add_joint("wrist", 1, am.Trs { t: [1.5, 0.0, 0.0], r: am.Quat.identity(), s: [1.0, 1.0, 1.0] })
+    let a_shoulder = rb.add_joint("shoulder", 5, am.Trs { t: [0.0, 1.0, 0.0], r: am.Quat.identity(), s: [1.0, 1.0, 1.0] })
+    let a_ped = rb.add_joint("pedestal", -1, am.Trs { t: [0.0, 0.5, 0.0], r: am.Quat.identity(), s: [1.0, 1.0, 1.0] })
+    let _a_beacon = rb.add_joint("helper_beacon", 5, am.Trs { t: [-0.5, 0.5, 0.0], r: am.Quat.identity(), s: [1.0, 1.0, 1.0] })
+
+    // Explicit skin joints excluding helper_beacon
+    rb.add_skin_joint(a_ped)
+    rb.add_skin_joint(a_shoulder)
+    rb.add_skin_joint(a_elbow)
+    rb.add_skin_joint(a_wrist)
+    rb.add_skin_joint(a_ext)
+    rb.add_skin_joint(a_grip)
+
+    // Off-center service pod socket on gripper
+    rb.add_socket("service_pod", a_grip, am.Trs {
+        t: [0.25, -0.1, 0.2],
+        r: am.Quat.identity(),
+        s: [1.0, 1.0, 1.0],
+    })
+
+    var rig = try rb.build(alloc)
+    defer rig.destroy()
+
+    assert(rig.joint_count() == 7)
+    assert(rig.skin_count() == 6)
+    // Verify topological invariant: every parent eval index < child eval index
+    loop i in 0..rig.joint_count() {
+        let p = rig.joints.ptr[i].parent
+        assert(p < i as i32)
+    }
+
+    // Two independent Pose instances sharing one Rig
+    var pose_a = ar.Pose.new(alloc, &rig)
+    defer pose_a.destroy()
+    var pose_b = ar.Pose.new(alloc, &rig)
+    defer pose_b.destroy()
+
+    // In rest pose: gripper global position = (1.5, 3.5, 1.5), service_pod = (1.75, 3.4, 1.7)
+    let sock_idx = rig.find_socket("service_pod")
+    assert(sock_idx >= 0)
+    let pod_rest = math.mul(pose_a.socket_global(&rig, sock_idx), [0.0, 0.0, 0.0, 1.0]).xyz
+    assert(near_v3(pod_rest, [1.75, 3.4, 1.7], 1e-9))
+
+    // Rotate shoulder +90 deg around Y in pose_a only; pose_b must remain unaffected.
+    // Under +90 deg Y: (x, y, z) -> (z, y, -x).
+    // Relative to shoulder (0, 1.5, 0), pod_rest is (1.75, 1.9, 1.7) -> rotated (1.7, 1.9, -1.75)
+    // Plus shoulder (0, 1.5, 0) = (1.7, 3.4, -1.75).
+    let e_shoulder = rig.eval_index(a_shoulder)
+    var trs_sh = rig.joints.ptr[e_shoulder as i64].rest
+    trs_sh.r = am.Quat.from_axis_angle([0.0, 1.0, 0.0], am.PI * 0.5)
+    pose_a.set_local(e_shoulder, trs_sh)
+    let recomputed = pose_a.eval_dirty(&rig)
+    assert(recomputed == 5)
+
+    let pod_rot = math.mul(pose_a.socket_global(&rig, sock_idx), [0.0, 0.0, 0.0, 1.0]).xyz
+    assert(near_v3(pod_rot, [1.7, 3.4, -1.75], 1e-6))
+    let pod_b = math.mul(pose_b.socket_global(&rig, sock_idx), [0.0, 0.0, 0.0, 1.0]).xyz
+    assert(near_v3(pod_b, [1.75, 3.4, 1.7], 1e-9))
+
+    // Reject cycle
+    var cyc = ar.RigBuilder.new(alloc)
+    defer cyc.destroy()
+    _ = cyc.add_joint("a", 1, am.Trs.identity())
+    _ = cyc.add_joint("b", 0, am.Trs.identity())
+    var saw_cycle = false
+    var dummy = cyc.build(alloc) catch {
+        saw_cycle = true
+        return
+    }
+    dummy.destroy()
+    assert(saw_cycle)
+}
+
+test "skin palette with distinct bind pose and nonidentity mesh transform" {
+    let alloc = &mem.heap
+    var rb = ar.RigBuilder.new(alloc)
+    defer rb.destroy()
+    // Joint 0 rest is at (0, 1, 0), but explicit bind pose was at (0, 2, 0) -> inv_bind translates by (0, -2, 0)
+    let j0 = rb.add_joint("root", -1, am.Trs { t: [0.0, 1.0, 0.0], r: am.Quat.identity(), s: [1.0, 1.0, 1.0] })
+    let bind_m = am.Trs { t: [0.0, 2.0, 0.0], r: am.Quat.identity(), s: [1.0, 1.0, 1.0] }.to_mat4()
+    let inv_b = am.mat4_inverse(bind_m)
+    assert(inv_b != null)
+    rb.set_inv_bind(j0, inv_b)
+
+    var rig = try rb.build(alloc)
+    defer rig.destroy()
+
+    var pose = ar.Pose.new(alloc, &rig)
+    defer pose.destroy()
+
+    // Mesh sits at world (10, 0, 0) -> mesh_global_inv translates by (-10, 0, 0)
+    let mesh_inv = am.Trs { t: [-10.0, 0.0, 0.0], r: am.Quat.identity(), s: [1.0, 1.0, 1.0] }.to_mat4()
+    var pal = [math.identity[f64, 4](); 1]
+    var pal_f32 = [[0.0 as f32; 16]; 1]
+    let n1 = pose.compute_skin_palette(&rig, mesh_inv, pal[0..1])
+    let n2 = pose.compute_skin_palette_col_f32(&rig, mesh_inv, pal_f32[0..1])
+    assert(n1 == 1)
+    assert(n2 == 1)
+
+    // Vertex at bind position (0, 2, 0) -> inv_bind -> (0,0,0) -> rest (0,1,0) -> mesh_inv (-10, 1, 0)
+    let p_row = math.mul(pal[0], [0.0, 2.0, 0.0, 1.0]).xyz
+    let p_col = am.col_f32_transform_point(pal_f32[0], [0.0, 2.0, 0.0])
+    assert(near_v3(p_row, [-10.0, 1.0, 0.0], 1e-6))
+    assert(near_v3(p_col, [-10.0, 1.0, 0.0], 1e-5))
+}
+
+test "deep reverse-order rig keeps parent-first evaluation IDs" {
+    var rb=ar.RigBuilder.new(&mem.heap);defer rb.destroy()
+    loop i in 0..4096 {
+        _=rb.add_joint("",if i==4095 {-1} else {(i+1) as i32},am.Trs {})
+    }
+    var rig=try rb.build(&mem.heap)
+    defer rig.destroy()
+    loop i in 0..4096 {assert(rig.eval_index(i as i32)==(4095-i) as i32)}
+}

@@ -1,0 +1,357 @@
+//! Where something goes that changes by a rule: springs, orbits, heat, populations. `y` is an array of all its numbers.
+//!
+//!     var p = motion.Path.new(0.0, [1.0, 0.0], 1e-9)          // from t = 0 on, nine digits
+//!     if !p.go(swing, 10.0) { ... }                           // swing(t, y) gives how each number changes; p.y is there now
+//!     let middle = p.at(9.9)                                  // between the last two steps, without asking again
+//!
+//! For a game, whose steps are given and whose forces jump, `push`: it is the cheapest and does not gain energy. For planets and what
+//! must keep its energy for long, `paired`. For all else `Path`, which chooses its steps; where some parts settle a thousand times
+//! quicker than others and it creeps, set `p.stiff`.
+//!
+//! A rule is a function `(t, y)`, or the address of one's own type with a method `change(t, y)`; type and method `up`.
+
+use std.math
+use kit.math.matrix.small
+use root
+
+fn change[N: i64](f: fn(f64, [N]f64) -> [N]f64, t: f64, y: [N]f64) -> [N]f64 { return f(t, y) }
+fn pull[N: i64](f: fn(f64, [N]f64, [N]f64) -> [N]f64, t: f64, x: [N]f64, v: [N]f64) -> [N]f64 { return f(t, x, v) }
+fn crossing[N: i64](f: fn(f64, [N]f64) -> f64, t: f64, y: [N]f64) -> f64 { return f(t, y) }
+
+// y + the sum of by[i] k[i]
+fn plus[N: i64](y: *[N]f64, k: *[7][N]f64, by: [7]f64, count: i64) -> [N]f64 {
+    var out = y.*
+    loop j in 0..count { if by[j] != 0.0 { loop i in 0..N { out[i] = math.fma(by[j], k[j][i], out[i]) } } }
+    return out
+}
+
+/// One step of a game: the speeds `v` by what pulls, `pull(t, x, v)`, then the places `x` by the new speeds. As cheap as the plain way,
+/// and springs and orbits neither run away nor die down. Off by the step's length at each place, but not more with time.
+up fn push[F, N: i64](f: F, t: f64, x: *[N]f64, v: *[N]f64, step: f64) {
+    let a = f.pull(t, x.*, v.*)
+    loop i in 0..N {
+        v[i] = math.fma(step, a[i], v[i])
+        x[i] = math.fma(step, v[i], x[i])
+    }
+}
+/// As `push` with three times the questions, off by the fourth power of the step (Yoshida's). What pulls may only look at places and
+/// time, not at speeds, or it is no better than others.
+up fn paired[F, N: i64](f: F, t: f64, x: *[N]f64, v: *[N]f64, step: f64) {
+    let c = [0.6756035959798289, -0.17560359597982889, -0.17560359597982889, 0.6756035959798289]
+    let d = [1.3512071919596578, -1.7024143839193155, 1.3512071919596578, 0.0]
+    var now = t
+    loop k in 0..4 {
+        loop i in 0..N { x[i] = math.fma(c[k] * step, v[i], x[i]) }
+        now += c[k] * step
+        if k == 3 { break }
+        let a = f.pull(now, x.*, v.*)
+        loop i in 0..N { v[i] = math.fma(d[k] * step, a[i], v[i]) }
+    }
+}
+/// One step of a length that is given, off by its fourth power (*Runge and Kutta's*).
+up fn step[F, N: i64](f: F, t: f64, y: [N]f64, long: f64) -> [N]f64 {
+    var k: [7][N]f64 = [[0.0; N]; 7]
+    k[0] = f.change(t, y)
+    var from = y
+    k[1] = f.change(t + 0.5 * long, plus(&from, &k, [0.5 * long, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 1))
+    k[2] = f.change(t + 0.5 * long, plus(&from, &k, [0.0, 0.5 * long, 0.0, 0.0, 0.0, 0.0, 0.0], 2))
+    k[3] = f.change(t + long, plus(&from, &k, [0.0, 0.0, long, 0.0, 0.0, 0.0, 0.0], 3))
+    return plus(&from, &k, [long / 6.0, long / 3.0, long / 3.0, long / 6.0, 0.0, 0.0, 0.0], 4)
+}
+
+/// What moves, with steps as long as `off` allows: each may be wrong by `off` beside each number's own size or `least`, whichever is
+/// greater. Set `least` where a number is small but matters, or large and does not.
+up type Path[N: i64] = {
+    t: f64,
+    y: [N]f64,
+    off: f64,
+    least: f64 = 1.0,
+    /// For rules with parts that settle far quicker than one wants to look: each step costs `N` more questions and solving `N`
+    /// equations, but only what is slow holds it up.
+    stiff: bool = false,
+    /// The next step's length; 0 to let it be found.
+    long: f64 = 0.0,
+    /// How often the rule was asked.
+    asked: i64 = 0,
+    // The last step: where from, and what gives any place in it.
+    from: f64,
+    span: f64 = 0.0,
+    way: [5][N]f64,
+}
+
+up fn Path.new[N: i64](t: f64, y: [N]f64, off: f64) -> Path[N] {
+    var p = Path[N] { t, y, off, from: t, way: [[0.0; N]; 5] }
+    p.way[0] = y
+    return p
+}
+/// Where it was at `t`, which must lie in the last step: as near as the steps themselves, for `stiff` a little less.
+up fn Path.at[N: i64](p: *Path[N], t: f64) -> [N]f64 {
+    if p.span == 0.0 { return p.y }
+    let u = (t - p.from) / p.span
+    var out = p.way[0]
+    loop i in 0..N { out[i] += u * (p.way[1][i] + (1.0 - u) * (p.way[2][i] + u * (p.way[3][i] + (1.0 - u) * p.way[4][i]))) }
+    return out
+}
+
+// How large `miss` is beside what is allowed: 1 is just so.
+fn Path.beside[N: i64](p: *Path[N], next: *[N]f64, miss: *[N]f64) -> f64 {
+    var sum = 0.0
+    loop i in 0..N {
+        let x = miss[i] / (p.off * math.max(p.least, math.max(math.abs(p.y[i]), math.abs(next[i]))))
+        sum += x * x
+    }
+    return math.sqrt(sum / N as f64)
+}
+fn Path.take[N: i64](p: *Path[N], next: [N]f64, before: *[N]f64, after: *[N]f64, long: f64) {
+    p.way[0] = p.y
+    loop i in 0..N {
+        p.way[1][i] = next[i] - p.y[i]
+        p.way[2][i] = long * before[i] - p.way[1][i]
+        p.way[3][i] = p.way[1][i] - long * after[i] - p.way[2][i]
+    }
+    p.from = p.t
+    p.span = long
+    p.t += long
+    p.y = next
+}
+
+// Dormand and Prince's: seven questions, the last of which is the next step's first; of order 5, watched by one of order 4.
+fn Path.quick[F, N: i64](p: *Path[N], f: F, now: *[N]f64, long: f64) -> f64 {
+    var k: [7][N]f64 = [[0.0; N]; 7]
+    k[0] = now.*
+    let h = long
+    k[1] = f.change(p.t + h / 5.0, plus(&p.y, &k, [h / 5.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 1))
+    k[2] = f.change(p.t + 0.3 * h, plus(&p.y, &k, [h * 3.0 / 40.0, h * 9.0 / 40.0, 0.0, 0.0, 0.0, 0.0, 0.0], 2))
+    k[3] = f.change(p.t + 0.8 * h, plus(&p.y, &k, [h * 44.0 / 45.0, h * -56.0 / 15.0, h * 32.0 / 9.0, 0.0, 0.0, 0.0, 0.0], 3))
+    k[4] = f.change(p.t + h * 8.0 / 9.0, plus(&p.y, &k, [h * 19372.0 / 6561.0, h * -25360.0 / 2187.0, h * 64448.0 / 6561.0, h * -212.0 / 729.0, 0.0, 0.0, 0.0], 4))
+    k[5] = f.change(p.t + h, plus(&p.y, &k, [h * 9017.0 / 3168.0, h * -355.0 / 33.0, h * 46732.0 / 5247.0, h * 49.0 / 176.0, h * -5103.0 / 18656.0, 0.0, 0.0], 5))
+    var next = plus(&p.y, &k, [h * 35.0 / 384.0, 0.0, h * 500.0 / 1113.0, h * 125.0 / 192.0, h * -2187.0 / 6784.0, h * 11.0 / 84.0, 0.0], 6)
+    k[6] = f.change(p.t + h, next)
+    p.asked += 6
+    var zero: [N]f64 = [0.0; N]
+    var miss = plus(&zero, &k, [h * 71.0 / 57600.0, 0.0, h * -71.0 / 16695.0, h * 71.0 / 1920.0, h * -17253.0 / 339200.0, h * 22.0 / 525.0, h * -1.0 / 40.0], 7)
+    let off = p.beside(&next, &miss)
+    if off <= 1.0 {
+        p.take(next, &k[0], &k[6], h)
+        p.way[4] = plus(&zero, &k, [h * -12715105075.0 / 11282082432.0, 0.0, h * 87487479700.0 / 32700410799.0, h * -10690763975.0 / 1880347072.0, h * 701980252875.0 / 199316789632.0, h * -1453857185.0 / 822651844.0, h * 69997945.0 / 29380423.0], 7)
+        now.* = k[6]
+    }
+    return off
+}
+
+// Rosenbrock's way with Hairer and Wanner's numbers (RODAS): the rule's own slopes, by differences, let long steps stay sound. Of order 4,
+// watched by 3. The last two parts end where the step does, so that what settles at once does not hold the steps short.
+fn Path.steady[F, N: i64](p: *Path[N], f: F, now: *[N]f64, long: f64) -> f64 {
+    let h = long
+    var m: [N][N]f64 = [[0.0; N]; N]
+    loop j in 0..N {
+        let by = 1.5e-8 * math.max(math.abs(p.y[j]), p.least * 1e-3)
+        var y = p.y
+        y[j] += by
+        let z = f.change(p.t, y)
+        loop i in 0..N { m[j][i] = (now[i] - z[i]) / (y[j] - p.y[j]) }
+        m[j][j] += 4.0 / h
+    }
+    let by_t = 1.5e-8 * math.max(math.abs(p.t), math.abs(h))
+    let later = f.change(p.t + by_t, p.y)
+    p.asked += N + 6
+    let found = small.Lu.of(m)
+    if found == null { return 100.0 }
+    var l = found
+    // One part: the rule's rate where it is asked, what time alone changes, and what the parts before do.
+    var g: [7][N]f64 = [[0.0; N]; 7]
+    var by_time = (later - now.*) * [h / by_t; N]
+    let part = fn(l: *small.Lu[f64, N], rate: [N]f64, by_time: *[N]f64, wt: f64, g: *[7][N]f64, c: [5]f64, count: i64, h: f64) -> [N]f64 {
+        var out = rate
+        loop i in 0..N { out[i] = math.fma(wt, by_time[i], out[i]) }
+        loop k in 0..count { loop i in 0..N { out[i] = math.fma(c[k] / h, g[k][i], out[i]) } }
+        return l.solve(out)
+    }
+    g[0] = part(&l, now.*, &by_time, 0.25, &g, [0.0; 5], 0, h)
+    var y = plus(&p.y, &g, [1.544, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 1)
+    g[1] = part(&l, f.change(p.t + 0.386 * h, y), &by_time, -0.1043, &g, [-5.6688, 0.0, 0.0, 0.0, 0.0], 1, h)
+    y = plus(&p.y, &g, [0.9466785280815826, 0.2557011698983284, 0.0, 0.0, 0.0, 0.0, 0.0], 2)
+    g[2] = part(&l, f.change(p.t + 0.21 * h, y), &by_time, 0.1035, &g, [-2.430093356833875, -0.2063599157091915, 0.0, 0.0, 0.0], 2, h)
+    y = plus(&p.y, &g, [3.314825187068521, 2.896124015972201, 0.9986419139977817, 0.0, 0.0, 0.0, 0.0], 3)
+    g[3] = part(&l, f.change(p.t + 0.63 * h, y), &by_time, -0.0362, &g, [-0.1073529058151375, -9.594562251023355, -20.47028614809616, 0.0, 0.0], 3, h)
+    y = plus(&p.y, &g, [1.221224509226641, 6.019134481288629, 12.53708332932087, -0.687886036105895, 0.0, 0.0, 0.0], 4)
+    g[4] = part(&l, f.change(p.t + h, y), &by_time, 0.0, &g, [7.496443313967647, -10.24680431464352, -33.99990352819905, 11.7089089320616, 0.0], 4, h)
+    y += g[4]
+    g[5] = part(&l, f.change(p.t + h, y), &by_time, 0.0, &g, [8.083246795921522, -7.981132988064893, -31.52159432874371, 16.31930543123136, -6.058818238834054], 5, h)
+    var next = y + g[5]
+    let off = p.beside(&next, &g[5])
+    if off <= 1.0 {
+        var zero: [N]f64 = [0.0; N]
+        p.way[0] = p.y
+        p.way[1] = next - p.y
+        p.way[2] = plus(&zero, &g, [10.12623508344586, -7.487995877610167, -34.80091861555747, -7.992771707568823, 1.025137723295662, 0.0, 0.0], 5)
+        p.way[3] = plus(&zero, &g, [-0.6762803392801253, 6.087714651680015, 16.43084320892478, 24.76722511418386, -6.594389125716872, 0.0, 0.0], 5)
+        p.way[4] = [0.0; N]
+        p.from = p.t
+        p.span = h
+        p.t += h
+        p.y = next
+        now.* = f.change(p.t, next)
+    }
+    return off
+}
+
+// `next`, where `now` is already the rate at the place it stands, and is again at the end.
+fn Path.onward[F, N: i64](p: *Path[N], f: F, now: *[N]f64, to: f64) -> bool {
+    let side = if to > p.t { 1.0 } else { -1.0 }
+    if p.long == 0.0 {
+        // About what changes it by a hundredth of what the least error allows.
+        var (size, rate) = (0.0, 0.0)
+        loop i in 0..N {
+            size = math.max(size, math.max(p.least, math.abs(p.y[i])))
+            rate = math.max(rate, math.abs(now[i]))
+        }
+        p.long = math.min(math.abs(to - p.t), if rate > 0.0 { size / rate } else { math.INF }) * math.pow(p.off, 0.2) * 0.1
+    }
+    var long = math.abs(p.long)
+    loop {
+        let rest = math.abs(to - p.t)
+        // A last step a little longer rather than one of nearly nothing after it.
+        let last = long >= rest * 0.999
+        let h = side * math.min(long, rest)
+        if !(math.abs(h) > 4.0 * math.EPSILON * math.abs(p.t)) || h == 0.0 { return false }
+        let off = if p.stiff { p.steady(f, now, h) } else { p.quick(f, now, h) }
+        let by = if off == 0.0 { 5.0 } else { 0.9 * math.pow(off, if p.stiff { -0.25 } else { -0.2 }) }
+        if off <= 1.0 {
+            if last { p.t = to }
+            // What a short last step says of the next is little.
+            let next = math.abs(h) * math.clamp(by, 0.2, 5.0)
+            p.long = if last { math.max(next, long) } else { next }
+            return true
+        }
+        long = math.abs(h) * (if math.is_nan(off) { 0.1 } else { math.clamp(by, 0.1, 0.9) })
+    }
+}
+/// One step that is near enough, never past `to`, which may lie before `t`. False if none is, however short: the rule goes to infinity there, or
+/// gave what is no number; then nothing has moved.
+up fn Path.next[F, N: i64](p: *Path[N], f: F, to: f64) -> bool {
+    if p.t == to { return true }
+    var now = f.change(p.t, p.y)
+    p.asked += 1
+    return p.onward(f, &now, to)
+}
+/// On to `to`, and there exactly. False as `next` says, or if 1,000,000 steps were not enough.
+up fn Path.go[F, N: i64](p: *Path[N], f: F, to: f64) -> bool {
+    var now = f.change(p.t, p.y)
+    p.asked += 1
+    loop _ in 0..1000000 {
+        if p.t == to { return true }
+        if !p.onward(f, &now, to) { return false }
+    }
+    return false
+}
+
+// For `until`: the event along the last step.
+up type Watched[N: i64, G] = { p: *Path[N], g: G }
+up fn Watched.at[N: i64, G](w: *Watched[N, G], t: f64) -> f64 { return w.g.crossing(t, w.p.at(t)) }
+
+/// On until `event(t, y)` comes to 0 from either side, or to `to`: a ball that meets the floor, a valve that opens. True if it did, and then `t` and
+/// `y` are where it was, to about `off`. If it is 0 at the start it must leave first. An event is a function or a type with
+/// `crossing(t, y) -> f64`; one that comes and goes within one step is not seen, so limit `long` where that may be.
+up fn Path.until[F, G, N: i64](p: *Path[N], f: F, event: G, to: f64) -> bool {
+    var was = event.crossing(p.t, p.y)
+    var rate = f.change(p.t, p.y)
+    p.asked += 1
+    loop _ in 0..1000000 {
+        if p.t == to || !p.onward(f, &rate, to) { return false }
+        let now = event.crossing(p.t, p.y)
+        if was != 0.0 && now == 0.0 { return true }
+        if was != 0.0 && (was > 0.0) != (now > 0.0) {
+            var w = Watched[N, G] { p, g: event }
+            let t = root.between(&w, p.from, p.t)
+            if t != null {
+                p.y = p.at(t)
+                p.t = t
+            }
+            return true
+        }
+        was = now
+    }
+    return false
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test fn swing(_: f64, y: [2]f64) -> [2]f64 { return [y[1], -y[0]] }
+test fn spring(_: f64, x: [1]f64, _: [1]f64) -> [1]f64 { return [-x[0]] }
+test fn orbit(_: f64, x: [2]f64, _: [2]f64) -> [2]f64 {
+    let r = math.sqrt(math.dot(x, x))
+    return x * [-1.0 / (r * r * r); 2]
+}
+test fn growing(t: f64, y: [1]f64) -> [1]f64 { return [y[0] * math.cos(t)] }
+
+test "steps of a given length, and their order" {
+    // Halving the step makes it 16 times as near.
+    var misses: [2]f64 = [0.0; 2]
+    loop k in 0..2 {
+        let n = 20 << k
+        var y = [1.0, 0.0]
+        loop i in 0..n { y = step(swing, 0.0, y, 2.0 / n as f64) }
+        misses[k] = math.abs(y[0] - math.cos(2.0))
+    }
+    assert(misses[0] < 1e-5 && misses[0] / misses[1] > 14.0 && misses[0] / misses[1] < 18.0)
+    loop k in 0..2 {
+        let n = 20 << k
+        var (x, v) = ([1.0], [0.0])
+        loop i in 0..n { paired(spring, 0.0, &x, &v, 2.0 / n as f64) }
+        misses[k] = math.abs(x[0] - math.cos(2.0))
+    }
+    assert(misses[0] < 1e-3 && misses[0] / misses[1] > 13.0 && misses[0] / misses[1] < 19.0)
+    // A thousand times round, and no energy gained.
+    var (x, v) = ([1.0, 0.0], [0.0, 1.1])
+    let energy = fn(x: [2]f64, v: [2]f64) -> f64 { return 0.5 * math.dot(v, v) - 1.0 / math.sqrt(math.dot(x, x)) }
+    let first = energy(x, v)
+    loop i in 0..100000 { paired(orbit, 0.0, &x, &v, 0.08) }
+    assert(math.abs(energy(x, v) - first) < 1e-4)
+    var (a, b) = ([1.0], [0.0])
+    loop i in 0..100000 { push(spring, 0.0, &a, &b, 0.1) }
+    assert(math.abs(a[0]) < 1.1 && a[0] * a[0] + b[0] * b[0] < 1.2)
+}
+test "steps it chooses" {
+    loop off in [1e-4, 1e-8, 1e-12][..] {
+        var p = Path.new(0.0, [1.0, 0.0], off)
+        assert(p.go(swing, 20.0) && p.t == 20.0)
+        assert(math.abs(p.y[0] - math.cos(20.0)) < 100.0 * off && math.abs(p.y[1] + math.sin(20.0)) < 100.0 * off)
+        // Within the last step.
+        let t = p.from + 0.37 * p.span
+        assert(math.abs(p.at(t)[0] - math.cos(t)) < 100.0 * off)
+        // And back again.
+        assert(p.go(swing, 0.0) && math.abs(p.y[0] - 1.0) < 200.0 * off)
+    }
+    var p = Path.new(0.0, [1.0], 1e-10)
+    assert(p.go(growing, 5.0) && math.abs(p.y[0] - math.exp(math.sin(5.0))) < 1e-8)
+    // y' = y^2 is at infinity at t = 1.
+    var q = Path.new(0.0, [1.0], 1e-8)
+    assert(!q.go(fn(_: f64, y: [1]f64) -> [1]f64 { return [y[0] * y[0]] }, 2.0) && math.abs(q.t - 1.0) < 1e-6)
+}
+test "until something happens" {
+    // Thrown up at 10 from 1: down at the floor.
+    var p = Path.new(0.0, [1.0, 10.0], 1e-10)
+    assert(p.until(fn(_: f64, y: [2]f64) -> [2]f64 { return [y[1], -9.81] }, fn(_: f64, y: [2]f64) -> f64 { return y[0] }, 100.0))
+    assert(math.abs(p.t - (10.0 + math.sqrt(100.0 + 2.0 * 9.81)) / 9.81) < 1e-9 && math.abs(p.y[0]) < 1e-9)
+}
+// Robertson's: three substances, one of which comes and goes a billion times quicker than another.
+test fn brew(_: f64, y: [3]f64) -> [3]f64 {
+    let (a, b, c) = (-0.04 * y[0] + 1e4 * y[1] * y[2], 3e7 * y[1] * y[1], 0.0)
+    return [a, -a - b, b + c]
+}
+test "quick and slow parts" {
+    var p = Path.new(0.0, [1.0, 0.0, 0.0], 1e-7)
+    p.least = 1e-5
+    p.stiff = true
+    assert(p.go(brew, 40.0))
+    // As published for t = 40.
+    assert(math.abs(p.y[0] - 0.7158270688) < 1e-6 && math.abs(p.y[1] - 9.185534765e-6) < 1e-10 && math.abs(p.y[2] - 0.2841637458) < 1e-6)
+    assert(p.asked < 13000)
+    // It is of order 4 also where time itself comes in.
+    var q = Path.new(0.0, [1.0], 1e-9)
+    q.stiff = true
+    assert(q.go(growing, 5.0) && math.abs(q.y[0] - math.exp(math.sin(5.0))) < 1e-6)
+}

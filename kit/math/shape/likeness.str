@@ -1,0 +1,300 @@
+//! How far apart two shapes are at most: how much a simpler outline lost, whether a drawn stroke is the one asked for, how
+//! near a track comes to a road.
+//!
+//!     let lost = likeness.outlines(alloc, &land, &simple, 0.01)   // the furthest a side of `land` is from `simple`
+//!     let one = likeness.leash(alloc, track[..], road[..], 0.01)  // both walked from end to end
+//!
+//! The first three ask one way only: for how far `a` strays from `b`, which may be nothing while `b` goes on far beyond
+//! `a`. The greater of both ways is Hausdorff's distance.
+
+use std.math
+use std.mem
+use std.vec
+use polygon
+
+type Side[T, N: i64] = { from: [N]T, along: [N]T, less: T }
+
+fn side_of[T, N: i64](a: [N]T, b: [N]T) -> Side[T, N] {
+    let along = b - a
+    let square = math.dot(along, along)
+    return Side[T, N] { from: a, along, less: if square > 0.0 { 1.0 / square } else { 0.0 } }
+}
+fn Side.square_to[T, N: i64](s: *Side[T, N], p: [N]T) -> T {
+    let d = p - s.from
+    let off = d - s.along * math.clamp(math.dot(d, s.along) * s.less, 0.0, 1.0)
+    return math.dot(off, off)
+}
+
+// Over the sides of `a`: a piece is no further from `b` than its further end is from any one side of it, for how far a place
+// is from a side has no top between two places. So a piece is left when that is no more than what was found, and else
+// halved.
+fn stray[T, N: i64](alloc: mem.Allocator, a: []Side[T, N], b: []Side[T, N], within: T) -> T {
+    let fine = within > 0.0
+    assert(fine)
+    var best: T = 0.0
+    var waiting = vec.Vec.new[[2][N]T](alloc)
+    defer waiting.free()
+    // The side of `b` that was near the last piece is mostly near the next.
+    var hint = 0
+    loop s in a {
+        waiting.push([s.from, s.from + s.along])
+        loop {
+            let piece = waiting.pop()
+            if piece == null { break }
+            let (p, q) = (piece[0], piece[1])
+            let middle = (p + q) * 0.5
+            let enough = (best + within) * (best + within)
+            var (least, near) = (math.INF as T, math.INF as T)
+            loop step in 0..b.len {
+                // From the hint on both ways in turn.
+                let to = if (step & 1) == 1 { hint + (step + 1) / 2 } else { hint - step / 2 }
+                let k = if to < 0 { to + b.len } else if to >= b.len { to - b.len } else { to }
+                let most = math.max(b[k].square_to(p), b[k].square_to(q))
+                if most < least {
+                    least = most
+                    if least <= enough {
+                        hint = k
+                        break
+                    }
+                }
+                near = math.min(near, b[k].square_to(middle))
+            }
+            if least <= enough { continue }
+            best = math.max(best, math.sqrt(near))
+            // Once halves are as short as can be told apart there is no more to find.
+            if math.sqrt(least) > best + within && middle != p && middle != q {
+                waiting.push([middle, q])
+                waiting.push([p, middle])
+            }
+        }
+    }
+    return best
+}
+
+fn sides_of[T, N: i64](alloc: mem.Allocator, line: [][N]T) -> vec.Vec[Side[T, N]] {
+    var out = vec.Vec.with_capacity[Side[T, N]](alloc, line.len)
+    if line.len == 1 { out.push(side_of(line[0], line[0])) }
+    loop i in 1..line.len { out.push(side_of(line[i - 1], line[i])) }
+    return out
+}
+fn sides_of_all[T](alloc: mem.Allocator, o: *polygon.Outlines[T]) -> vec.Vec[Side[T, 2]] {
+    var out = vec.Vec.with_capacity[Side[T, 2]](alloc, o.points.len)
+    loop i in 0..o.len() {
+        let ring = o.ring(i)
+        loop k in 0..ring.len { out.push(side_of(ring[k], ring[if k + 1 < ring.len { k + 1 } else { 0 }])) }
+    }
+    return out
+}
+
+/// How far the furthest place on line `a`, at a corner or between two, is from line `b`: at most `within` more than what
+/// is given, and no less. Of any number of directions. Quick where the two are alike, `b` is long where they are not.
+up fn lines[T, N: i64](alloc: mem.Allocator, a: [][N]T, b: [][N]T, within: T) -> T {
+    assert(a.len > 0 && b.len > 0)
+    var (x, y) = (sides_of(alloc, a), sides_of(alloc, b))
+    defer x.free()
+    defer y.free()
+    return stray(alloc, x.slice(), y.slice(), within)
+}
+/// The same of all rings of two shapes: how far the edge of `a` is from the edge of `b`, whatever lies inside.
+up fn outlines[T](alloc: mem.Allocator, a: *polygon.Outlines[T], b: *polygon.Outlines[T], within: T) -> T {
+    assert(a.points.len > 0 && b.points.len > 0)
+    var (x, y) = (sides_of_all(alloc, a), sides_of_all(alloc, b))
+    defer x.free()
+    defer y.free()
+    return stray(alloc, x.slice(), y.slice(), within)
+}
+/// How far the furthest point of `a` is from the nearest of `b`, exactly.
+up fn points[T, N: i64](a: [][N]T, b: [][N]T) -> T {
+    assert(b.len > 0)
+    var best: T = 0.0
+    var hint = 0
+    loop p in a {
+        var least = math.INF as T
+        loop step in 0..b.len {
+            let to = if (step & 1) == 1 { hint + (step + 1) / 2 } else { hint - step / 2 }
+            let k = if to < 0 { to + b.len } else if to >= b.len { to - b.len } else { to }
+            let d = p - b[k]
+            let square = math.dot(d, d)
+            if square < least {
+                least = square
+                if least <= best {
+                    hint = k
+                    break
+                }
+            }
+        }
+        best = math.max(best, least)
+    }
+    return math.sqrt(best)
+}
+
+// Where on a side, from 0 to 1, a place is no further than a distance off. None if `from` is more than `to`.
+type Span[T] = { from: T, to: T }
+fn Side.span[T, N: i64](s: *Side[T, N], p: [N]T, square: T) -> Span[T] {
+    let d = p - s.from
+    let middle = math.dot(d, s.along) * s.less
+    let off = d - s.along * middle
+    let more = (square - math.dot(off, off)) * s.less
+    if s.less == 0.0 { return if square >= math.dot(d, d) { Span[T] { from: 0.0, to: 1.0 } } else { Span[T] { from: 1.0, to: 0.0 } } }
+    if more < 0.0 { return Span[T] { from: 1.0, to: 0.0 } }
+    let half = math.sqrt(more)
+    let (from, to) = (math.max(middle - half, 0.0), math.min(middle + half, 1.0))
+    return Span[T] { from, to }
+}
+// What of `free` can be come to from a cell's side opposite, where that can be come to in `last`, or from the side beside it
+// if `beside`.
+fn onward[T](free: Span[T], last: Span[T], beside: bool) -> Span[T] {
+    return if beside { free } else if last.from <= last.to { Span[T] { from: math.max(last.from, free.from), to: free.to } } else { Span[T] { from: 1.0, to: 0.0 } }
+}
+// Whether two can walk the lines so, neither going back, no further than that from each other (Alt and Godau's way): over
+// all pairs of a side and a side, which of their edges can be come to.
+fn walks[T, N: i64](a: []Side[T, N], b: []Side[T, N], ups: ^Span[T], distance: T) -> bool {
+    let square = distance * distance
+    let none = Span[T] { from: 1.0, to: 0.0 }
+    // Along `b` with `a` at its start.
+    var open = true
+    loop k in 0..b.len {
+        let free = b[k].span(a[0].from, square)
+        ups[k] = if open && free.from == 0.0 { free } else { none }
+        open = open && free.from == 0.0 && free.to == 1.0
+    }
+    open = true
+    loop i in 0..a.len {
+        let first = a[i].span(b[0].from, square)
+        var across = if open && first.from == 0.0 { first } else { none }
+        open = open && first.from == 0.0 && first.to == 1.0
+        let end = a[i].from + a[i].along
+        var any = false
+        loop k in 0..b.len {
+            let up_ = ups[k]
+            let right = onward(b[k].span(end, square), up_, across.from <= across.to)
+            across = onward(a[i].span(b[k].from + b[k].along, square), across, up_.from <= up_.to)
+            ups[k] = right
+            any = any || right.from <= right.to
+        }
+        if !any && !open { return false }
+    }
+    let last = ups[b.len - 1]
+    return last.from <= last.to && last.to == 1.0
+}
+
+/// How long a leash must be for two to walk the lines from end to end, neither ever going back (Fréchet's distance): unlike
+/// `lines` it minds the order in which places come, so a line that doubles back is not like one that goes straight. At most
+/// `within` more than the least. In `n m` for each halving down to `within`.
+up fn leash[T, N: i64](alloc: mem.Allocator, a: [][N]T, b: [][N]T, within: T) -> T {
+    let fine = within > 0.0
+    assert(a.len > 0 && b.len > 0 && fine)
+    var (x, y) = (sides_of(alloc, a), sides_of(alloc, b))
+    defer x.free()
+    defer y.free()
+    var ups = vec.Vec.new[Span[T]](alloc)
+    defer ups.free()
+    ups.resize(y.len, Span[T] { from: 1.0, to: 0.0 })
+    // No less than between their starts and between their ends. No more than any walk: one that steps on whichever line has
+    // its next place nearer.
+    var lo = math.max(math.distance(a[0], b[0]), math.distance(a[a.len - 1], b[b.len - 1]))
+    var (i, k, hi) = (0, 0, lo)
+    loop i + 1 < a.len || k + 1 < b.len {
+        let one = if i + 1 < a.len { math.distance(a[i + 1], b[k]) } else { math.INF as T }
+        let two = if k + 1 < b.len { math.distance(a[i], b[k + 1]) } else { math.INF as T }
+        let both = if i + 1 < a.len && k + 1 < b.len { math.distance(a[i + 1], b[k + 1]) } else { math.INF as T }
+        let least = math.min(math.min(one, two), both)
+        if least == both || least == one { i += 1 }
+        if least == both || least == two && least != one { k += 1 }
+        hi = math.max(hi, least)
+    }
+    if walks(x.slice(), y.slice(), ups.ptr, lo) { return lo }
+    loop hi - lo > within {
+        let middle = (lo + hi) * 0.5
+        if middle == lo || middle == hi { break }
+        if walks(x.slice(), y.slice(), ups.ptr, middle) { hi = middle } else { lo = middle }
+    }
+    return hi
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+test use std.testing
+
+test "how far one strays from the other" {
+    let alloc = &testing.alloc
+    // The furthest place of the first is between its corners: over the notch.
+    let flat = [[0.0, 0.0], [10.0, 0.0]]
+    let notch = [[0.0, 0.0], [4.0, 0.0], [5.0, 4.0], [6.0, 0.0], [10.0, 0.0]]
+    let to = lines(alloc, flat[..], notch[..], 1e-6)
+    let back = lines(alloc, notch[..], flat[..], 1e-6)
+    // At 5, whose way to either wall is the leg of a triangle of 1 and 4.
+    assert(math.abs(to - 4.0 / math.sqrt(17.0)) < 1e-6 && math.abs(back - 4.0) < 1e-6)
+    var r = rand.Rng.new(500)
+    loop turn in 0..60 {
+        var a: [30][3]f64 = [[0.0; 3]; 30]
+        var b: [20][3]f64 = [[0.0; 3]; 20]
+        loop i in 0..30 { a[i] = [i as f64 + r.next_f64(), r.next_f64() * 3.0, r.next_f64()] }
+        loop i in 0..20 { b[i] = [i as f64 * 1.5 + r.next_f64(), r.next_f64() * 3.0, r.next_f64()] }
+        let far = lines(alloc, a[..], b[..], 1e-4)
+        var (most, most_point) = (0.0, 0.0)
+        loop i in 0..29 { loop s in 0..200 {
+            let p = a[i] + (a[i + 1] - a[i]) * (s as f64 / 199.0)
+            var least = math.INF
+            loop k in 0..19 { least = math.min(least, side_of(b[k], b[k + 1]).square_to(p)) }
+            most = math.max(most, math.sqrt(least))
+        } }
+        assert(far > most - 1.1e-4 && far < most + 0.02)
+        loop p in a[..] {
+            var least = math.INF
+            loop q in b[..] { least = math.min(least, math.distance(p, q)) }
+            most_point = math.max(most_point, least)
+        }
+        assert(math.abs(points(a[..], b[..]) - most_point) < 1e-12)
+    }
+    var (o, q) = (polygon.Outlines.new[f64](alloc), polygon.Outlines.new[f64](alloc))
+    defer o.free()
+    defer q.free()
+    o.add([[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]][..])
+    q.add([[1.0, 1.0], [3.0, 1.0], [3.0, 3.0], [1.0, 3.0]][..])
+    assert(math.abs(outlines(alloc, &o, &q, 1e-6) - math.SQRT2) < 1e-5 && math.abs(outlines(alloc, &q, &o, 1e-6) - 1.0) < 1e-5)
+}
+
+// By way of many small steps on both, which is at most a step's length more than the true one.
+test fn by_steps(a: [][2]f64, b: [][2]f64) -> f64 {
+    let cut = 40
+    let place = fn(l: [][2]f64, i: i64, cut: i64) -> [2]f64 { return if i / cut >= l.len - 1 { l[l.len - 1] } else { l[i / cut] + (l[i / cut + 1] - l[i / cut]) * ((i % cut) as f64 / cut as f64) } }
+    let (n, m) = ((a.len - 1) * cut + 1, (b.len - 1) * cut + 1)
+    var row = vec.Vec.new[f64](&testing.alloc)
+    defer row.free()
+    row.resize(m, math.INF)
+    loop i in 0..n {
+        var corner = if i == 0 { 0.0 } else { math.INF }
+        var last = math.INF
+        loop k in 0..m {
+            let here = math.max(math.min(corner, math.min(last, row.ptr[k])), math.distance(place(a, i, cut), place(b, k, cut)))
+            corner = row.ptr[k]
+            row.ptr[k] = here
+            last = here
+        }
+    }
+    return row.ptr[m - 1]
+}
+
+test "the leash" {
+    let alloc = &testing.alloc
+    // There and back again is not like straight on, though no place strays.
+    let straight = [[0.0, 0.0], [10.0, 0.0]]
+    let double = [[0.0, 0.0], [8.0, 0.0], [2.0, 0.0], [10.0, 0.0]]
+    assert(math.abs(leash(alloc, straight[..], double[..], 1e-9) - 3.0) < 1e-8 && lines(alloc, double[..], straight[..], 1e-9) < 1e-8)
+    assert(leash(alloc, straight[..], straight[..], 1e-9) == 0.0)
+    assert(leash(alloc, [[0.0, 0.0]][..], [[3.0, 4.0]][..], 1e-9) == 5.0)
+    var r = rand.Rng.new(501)
+    loop _ in 0..40 {
+        var a: [8][2]f64 = [[0.0; 2]; 8]
+        var b: [6][2]f64 = [[0.0; 2]; 6]
+        loop i in 0..8 { a[i] = [i as f64 + r.next_f64() * 3.0, r.next_f64() * 3.0] }
+        loop i in 0..6 { b[i] = [i as f64 * 1.4 + r.next_f64() * 3.0, r.next_f64() * 3.0] }
+        let (true_one, close) = (leash(alloc, a[..], b[..], 1e-9), by_steps(a[..], b[..]))
+        assert(true_one <= close + 1e-8 && true_one > close - 0.15)
+        assert(math.abs(true_one - leash(alloc, b[..], a[..], 1e-9)) < 1e-8)
+    }
+}

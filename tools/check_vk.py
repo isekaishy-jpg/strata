@@ -43,7 +43,7 @@ def check(reg, work, sdk, compiler):
     (work / "layout.cpp").write_text("\n".join(c), encoding="utf-8")
     subprocess.run(["cl", "/nologo", "/W3", "/WX", "/I" + str(sdk / "Include"),
                     "layout.cpp", "/Fe:layout.exe"], cwd=work, check=True)
-    expected = subprocess.check_output([work / "layout.exe"], text=True).splitlines()
+    expected = subprocess.check_output([work / "layout.exe"], encoding="utf-8", errors="replace").splitlines()
     if len(expected) != len(pairs):
         raise RuntimeError("incomplete output from C")
     lines = ["use kit.vk.api as vk", "use std.io", f"let values: [{len(pairs)}]u64 = ["]
@@ -52,7 +52,7 @@ def check(reg, work, sdk, compiler):
                   "        io.println_i64(values[i] as i64)", "    }", "    return 0", "}"])
     (work / "layout.str").write_text("\n".join(lines), encoding="utf-8")
     subprocess.run([compiler, "build", work / "layout.str", "-o", work / "compare.exe"], check=True)
-    actual = subprocess.check_output([work / "compare.exe"], text=True).splitlines()
+    actual = subprocess.check_output([work / "compare.exe"], encoding="utf-8", errors="replace").splitlines()
     errors = [f"{expr}: C {a}, Strata {b}" for (expr, _), a, b in zip(pairs, expected, actual, strict=True)
               if int(a) != int(b) % (1 << 64)]
     if errors:

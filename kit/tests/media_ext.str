@@ -1,0 +1,173 @@
+//! Comprehensive tests for `kit.media.{png,qoi,hdr,jpeg,image}`:
+//! PNG decode round-trip & malformed rejection, QOI encode/decode, Radiance HDR encode/decode,
+//! Baseline JPEG decode (real generated JPEG + malformed checks), and CPU Image ops.
+use kit.media.codec.png
+use kit.media.codec.qoi
+use kit.media.codec.hdr
+use kit.media.codec.jpeg
+use kit.media.image
+use std.fs
+use std.math
+use std.mem
+use std.testing
+
+test "PNG encode_rgba -> decode_rgba round-trip (RGB + RGBA) & corruption rejection" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    let w: i64 = 17
+    let h: i64 = 13
+    var rgba = mem.alloc_bytes(&arena, w * h * 4)[0..w * h * 4]
+    loop y in 0..h {
+        loop x in 0..w {
+            let i = (y * w + x) * 4
+            rgba[i] = ((x * 15) & 255) as u8
+            rgba[i + 1] = ((y * 19) & 255) as u8
+            rgba[i + 2] = (((x + y) * 11) & 255) as u8
+            rgba[i + 3] = if (x + y) % 3 == 0 { 128 } else { 255 }
+        }
+    }
+    let enc = try png.encode_rgba(w, h, rgba, &arena)
+    let (info, dec) = try png.decode_rgba(enc, &arena)
+    assert(info.width == w as u32 && info.height == h as u32 && dec.len == rgba.len)
+    loop i in 0..rgba.len { assert(dec[i] == rgba[i]) }
+
+    // Corrupt a byte in the PNG -> must fail cleanly
+    var bad = mem.alloc_bytes(&arena, enc.len)[0..enc.len]
+    mem.copy_bytes(^bad[0], ^enc[0], enc.len)
+    bad[enc.len - 20] = bad[enc.len - 20] ^ 0xff
+    var failed = false
+    let empty_u8 = bad[0..0]
+    _ = png.decode_rgba(bad, &arena) catch { failed = true; (png.PngInfo { width: 0, height: 0, bit_depth: 0, color_type: 0 }, empty_u8) }
+    assert(failed)
+}
+
+test "QOI encode_rgba -> decode_rgba bit-exact round-trip across runs, diffs, luma, index & RGBA" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    let w: i64 = 32
+    let h: i64 = 24
+    var rgba = mem.alloc_bytes(&arena, w * h * 4)[0..w * h * 4]
+    loop y in 0..h {
+        loop x in 0..w {
+            let i = (y * w + x) * 4
+            if y < 6 {
+                // Constant run
+                rgba[i] = 40; rgba[i + 1] = 80; rgba[i + 2] = 120; rgba[i + 3] = 255
+            } else if y < 12 {
+                // Small diffs & luma
+                rgba[i] = (40 + x * 2) as u8; rgba[i + 1] = (80 + x) as u8; rgba[i + 2] = (120 + x) as u8; rgba[i + 3] = 255
+            } else {
+                // Full RGBA variation
+                rgba[i] = ((x * 23 + y * 7) & 255) as u8
+                rgba[i + 1] = ((x * 5 + y * 31) & 255) as u8
+                rgba[i + 2] = ((x * 13 + y * 17) & 255) as u8
+                rgba[i + 3] = ((x * 9 + y * 11) & 255) as u8
+            }
+        }
+    }
+    let enc = try qoi.encode_rgba(w, h, rgba, &arena)
+    assert(enc.len < rgba.len) // Actually compressed!
+    let (info, dec) = try qoi.decode_rgba(enc, &arena)
+    assert(info.width == w as u32 && info.height == h as u32 && info.channels == 4)
+    loop i in 0..rgba.len { assert(dec[i] == rgba[i]) }
+}
+
+test "Radiance HDR encode_rgbe -> decode_rgbf32 preserves high dynamic range (>1.0) values" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    let w: i64 = 12
+    let h: i64 = 8
+    var rgb = mem.alloc_array[f32](&arena, w * h * 3)[0..w * h * 3]
+    loop i in 0..(w * h) {
+        rgb[i * 3] = (0.25 + (i % 12) as f64 * 1.5) as f32       // up to 16.75!
+        rgb[i * 3 + 1] = (0.1 + (i / 12) as f64 * 0.4) as f32
+        rgb[i * 3 + 2] = 0.0 as f32
+    }
+    let enc = try hdr.encode_rgbe(w, h, rgb, &arena)
+    let (info, dec) = try hdr.decode_rgbf32(enc, &arena)
+    assert(info.width == w as u32 && info.height == h as u32)
+    loop p in 0..(w * h) {
+        let r = rgb[p * 3] as f64; let g = rgb[p * 3 + 1] as f64; let b = rgb[p * 3 + 2] as f64
+        let m = math.max(r, math.max(g, b))
+        let tol = math.max(0.01, m / 128.0)
+        assert(math.abs(dec[p * 3] as f64 - r) <= tol)
+        assert(math.abs(dec[p * 3 + 1] as f64 - g) <= tol)
+        assert(math.abs(dec[p * 3 + 2] as f64 - b) <= tol)
+    }
+}
+
+test "CPU Image ops: resize (nearest/bilinear/bicubic), crop, blit, flip, sRGB, premul, mipmaps, normals" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    var img = image.Image.new(16, 16, &arena)
+    assert(img != null)
+    loop y in 0..16 {
+        loop x in 0..16 {
+            img.set_px(x, y, (x * 16) as u8, (y * 16) as u8, 128, 200)
+        }
+    }
+    // Nearest / bilinear / bicubic resize
+    let rn = img.resize_nearest(8, 8, &arena)
+    let rb = img.resize_bilinear(8, 8, &arena)
+    let rc = img.resize_bicubic(8, 8, &arena)
+    assert(rn != null && rb != null && rc != null)
+    assert(rn.width == 8 && rb.width == 8 && rc.width == 8)
+
+    // Crop & flip
+    var cr = img.crop(4, 4, 8, 8, &arena)
+    assert(cr != null && cr.width == 8 && cr.height == 8)
+    let (r0, _, _, _) = cr.get_px(0, 0)
+    cr.flip_x()
+    let (r1, _, _, _) = cr.get_px(7, 0)
+    assert(r0 == r1)
+
+    // sRGB <-> linear round-trip
+    let lin = image.srgb_to_linear(0.5)
+    assert(lin > 0.20 && lin < 0.23)
+    assert(math.abs(image.linear_to_srgb(lin) - 0.5) < 1e-4)
+
+    // Premultiply -> unpremultiply
+    var pm = image.Image.new(2, 2, &arena)
+    assert(pm != null)
+    pm.set_px(0, 0, 200, 100, 50, 128)
+    pm.premultiply_alpha()
+    let (pr, _, _, pa) = pm.get_px(0, 0)
+    assert(pr >= 99 && pr <= 101 && pa == 128)
+    pm.unpremultiply_alpha()
+    let (ur, _, _, _) = pm.get_px(0, 0)
+    assert(ur >= 198 && ur <= 202)
+
+    // Mipmap chain 16x16 -> 8 -> 4 -> 2 -> 1 (5 levels)
+    var mips = img.generate_mipmaps(true, &arena)
+    assert(mips.len == 5)
+    assert(mips.ptr[0].width == 16 && mips.ptr[4].width == 1 && mips.ptr[4].height == 1)
+
+    // Heightmap -> Normal map (flat heightfield => (128, 128, 255))
+    var flat: [64]f64 = [0.5; 64]
+    let nmap = image.height_to_normal(8, 8, flat[0..64], 2.0, true, &arena)
+    assert(nmap != null)
+    let (nx, ny, nz, na) = nmap.get_px(4, 4)
+    assert(nx == 128 && ny == 128 && nz == 255 && na == 255)
+}
+
+test "JPEG malformed input rejection and PNG/JPEG fixture decoding" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    var bad: [8]u8 = [0, 1, 2, 3, 4, 5, 6, 7]
+    var bad_err = false
+    let empty_j = bad[0..0]
+    _ = jpeg.decode_rgba(bad[0..8], &arena) catch { bad_err = true; (jpeg.JpegInfo { width: 0, height: 0, components: 0 }, empty_j) }
+    assert(bad_err)
+
+    // Verify pure-Strata PNG decode on a real compressed GDI+ PNG (zlib + filters)
+    let png_path = "tests/fixtures/media/gradient.png"
+    let raw_png = try fs.read_file(png_path, &arena)
+    let (pi, px) = try png.decode_rgba(raw_png, &arena)
+    assert(pi.width == 256 && pi.height == 256 && px.len == 256 * 256 * 4)
+
+    // Verify pure-Strata JPEG decode on a real generated baseline JPEG
+    let jpg_path = "tests/fixtures/media/gradient.jpg"
+    let raw_jpg = try fs.read_file(jpg_path, &arena)
+    let (ji, jpx) = try jpeg.decode_rgba(raw_jpg, &arena)
+    assert(ji.width == 256 && ji.height == 256 && jpx.len == ji.width as i64 * ji.height as i64 * 4)
+}

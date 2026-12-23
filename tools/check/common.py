@@ -32,11 +32,11 @@ def build_and_run(strata, src, debug, timeout=20):
     with tempfile.TemporaryDirectory(prefix='strata_check_') as work:
         exe = os.path.join(work, 'p.exe')
         args = [strata, 'build', '-', '-o', exe] + (['--debug'] if debug else [])
-        b = subprocess.run(args, input=src, capture_output=True, text=True, cwd=work)
+        b = subprocess.run(args, input=src, capture_output=True, encoding='utf-8', errors='replace', cwd=work)
         if b.returncode != 0:
             return f'build failed{" --debug" if debug else ""}: {(b.stdout + b.stderr).strip()[:400]}', '', b.returncode, ''
         try:
-            r = subprocess.run([exe], capture_output=True, text=True, timeout=timeout, cwd=work)
+            r = subprocess.run([exe], capture_output=True, encoding='utf-8', errors='replace', timeout=timeout, cwd=work)
         except subprocess.TimeoutExpired:
             return f'did not finish within {timeout} s', '', -1, ''
         finally:

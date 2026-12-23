@@ -14,7 +14,7 @@ use crate::quick::{HashMap, HashSet};
 use crate::ast::BinaryOp;
 use crate::codegen::emit::{for_each_term_use, for_each_use};
 use crate::ir::{BlockId, Instr, IrFn, IrTy, Terminator, VReg};
-use crate::opt::{count_defs, instr_def_any, reachable_preds_and_doms};
+use crate::opt::{DomTree, count_defs, instr_def_any, reachable_preds_and_doms};
 
 /// The most addresses stepped in one loop.
 const MOST: usize = 4;
@@ -52,7 +52,7 @@ pub(crate) fn step_addresses(f: &mut IrFn) -> bool {
                     left.extend(&preds[b]);
                 }
             }
-            (inside.len() > 1).then(|| counted(f, h, &inside, &preds[h])).flatten().map(|c| (h, c))
+            (inside.len() > 1).then(|| counted(f, h, &inside, &preds[h], &doms)).flatten().map(|c| (h, c))
         });
         let Some((h, c)) = found else { return any };
         tried.insert(h);
@@ -62,7 +62,7 @@ pub(crate) fn step_addresses(f: &mut IrFn) -> bool {
 }
 
 /// The loop headed by `h` of the blocks `inside`, if its count is for nothing but addresses.
-fn counted(f: &IrFn, h: BlockId, inside: &[BlockId], preds: &[BlockId]) -> Option<Counted> {
+fn counted(f: &IrFn, h: BlockId, inside: &[BlockId], preds: &[BlockId], doms: &DomTree) -> Option<Counted> {
     let Terminator::Branch { cond, then_bb: body, else_bb: after } = f.blocks[h].term else { return None };
     if !inside.contains(&body) || body == h || inside.contains(&after) {
         return None;
@@ -136,17 +136,25 @@ fn counted(f: &IrFn, h: BlockId, inside: &[BlockId], preds: &[BlockId]) -> Optio
     if starts.is_empty() || starts.len() > MOST {
         return None;
     }
-    // Nothing else reads what is gone, the question apart, and nothing after the loop an address.
+    // Nothing else reads what is gone, the question apart, and nothing after the loop an address. Nor is
+    // an address read before it is worked out, as one kept from the turn before.
+    let places = || f.blocks.iter().flat_map(|b| b.instrs.iter().enumerate().map(move |(at, i)| ((b.id, at), i)));
+    let worked_out: HashMap<VReg, (BlockId, usize)> = places().filter_map(|(at, i)| instr_def_any(i).filter(|d| addresses.contains(d) || multiples.contains(d)).map(|d| (d, at))).collect();
+    let is_there = |at: (BlockId, usize), u: VReg| worked_out.get(&u).is_none_or(|&made| if made.0 == at.0 { made.1 < at.1 } else { doms.dominates(made.0, at.0) });
     let mut only = true;
     for b in &f.blocks {
         let within = inside.contains(&b.id);
-        for i in &b.instrs {
+        for (at, i) in b.instrs.iter().enumerate() {
             let own = within && instr_def_any(i).is_some_and(|d| gone.contains(&d) || addresses.contains(&d) || d == dst);
-            for_each_use(i, |u| only &= u != dst && (own || !gone.contains(&u)) && (within || !addresses.contains(&u)));
+            for_each_use(i, |u| only &= u != dst && (own || !gone.contains(&u)) && (within || !addresses.contains(&u)) && is_there((b.id, at), u));
         }
-        for_each_term_use(&b.term, |u| only &= !(gone.contains(&u) || addresses.contains(&u) && !within || u == dst && b.id != h));
+        for_each_term_use(&b.term, |u| only &= !(gone.contains(&u) || addresses.contains(&u) && !within || u == dst && b.id != h) && is_there((b.id, b.instrs.len()), u));
     }
-    // In the last block an address is read before the step, which is put at its end.
+    // The addresses are stepped at the end of the last block: none is worked out in it from a count that
+    // has been stepped (BUG 486).
+    let end = &f.blocks[last].instrs;
+    let steps = end.iter().position(|i| instr_def_any(i) == Some(count))?;
+    only &= !end[steps..].iter().any(|i| instr_def_any(i).is_some_and(|d| multiples.contains(&d)));
     only.then_some(Counted { before, body, after, last, test, count, limit, size, starts, gone })
 }
 

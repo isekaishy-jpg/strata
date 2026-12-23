@@ -55,7 +55,7 @@ pub fn prune(dir: &Path, kept_for: Duration, every: Duration) {
     }
 }
 
-/// Write the record for an output just built.
+/// Write the record for an output just built. What was put beside the one it replaces stays known.
 pub fn write(output: &Path, key: u64, bytes: &[u8], inputs: &Inputs) -> io::Result<()> {
     let mut text = format!("{HEADER}\nkey {key:016x}\noutput {:016x}\n", content_hash(bytes));
     for (path, hash) in &inputs.files {
@@ -63,6 +63,9 @@ pub fn write(output: &Path, key: u64, bytes: &[u8], inputs: &Inputs) -> io::Resu
     }
     for path in &inputs.missed {
         text.push_str(&format!("missed {}\n", path.display()));
+    }
+    for path in placed(output) {
+        text.push_str(&format!("placed {}\n", path.display()));
     }
     fs::write(record_path(output), text)
 }
@@ -97,6 +100,8 @@ pub fn is_fresh(output: &Path, key: u64) -> bool {
                 None => false,
             },
             "missed" => !Path::new(rest).exists(),
+            // A file put beside the output (`files`), which is looked at on its own.
+            "placed" => true,
             _ => false,
         };
         if !holds {
@@ -104,6 +109,34 @@ pub fn is_fresh(output: &Path, key: u64) -> bool {
         }
     }
     key_matches && output_matches
+}
+
+/// What the record of `output` says after each `what`, in order: nothing where there is no record.
+fn recorded<'t>(record: &'t str, what: &'static str) -> impl Iterator<Item = &'t str> {
+    let known = record.lines().next() == Some(HEADER);
+    record.lines().filter(move |_| known).filter_map(move |line| line.strip_prefix(what)?.strip_prefix(' '))
+}
+
+/// Every file `output` was made from, by its record.
+pub fn files_read(output: &Path) -> Vec<PathBuf> {
+    let record = fs::read_to_string(record_path(output)).unwrap_or_default();
+    recorded(&record, "file").filter_map(|rest| rest.split_once(' ')).map(|(_, path)| PathBuf::from(path)).collect()
+}
+
+/// The files `strata build` put beside `output`, as paths from its folder.
+pub fn placed(output: &Path) -> Vec<PathBuf> {
+    let record = fs::read_to_string(record_path(output)).unwrap_or_default();
+    recorded(&record, "placed").map(PathBuf::from).collect()
+}
+
+/// Make `files` the ones put beside `output`, in its record.
+pub fn set_placed(output: &Path, files: &[PathBuf]) -> io::Result<()> {
+    let record = fs::read_to_string(record_path(output))?;
+    let mut text: String = record.lines().filter(|line| !line.starts_with("placed ")).map(|line| format!("{line}\n")).collect();
+    for path in files {
+        text.push_str(&format!("placed {}\n", path.display()));
+    }
+    fs::write(record_path(output), text)
 }
 
 fn parse_hash(text: &str) -> Option<u64> {

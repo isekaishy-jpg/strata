@@ -1,6 +1,6 @@
 # `kit.jobs`: job runtime, parallel algorithms, thread pool and scratch memory
 
-Reference for Strata `v1.9.7`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/jobs/parallel.str`).
+Reference for Strata `v1.10.0`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/jobs/parallel.str`).
 
 | Module | What it is for |
 |---|---|
@@ -62,7 +62,7 @@ Separate worker sets protect worker *availability*. CPU time, caches and memory 
 
 - **Claim policy.** Each class keeps one FIFO band per urgency, with credits `weights` (default 8/4/1) per round. A claim takes the first band, in the order Urgent, Normal, Background, that has both work and credit. When no non-empty band has credit, all credits reset. Empty bands bank nothing.
   - So while Background has work, at most `weights[0] + weights[1]` (12) other claims precede it.
-  - A class's band order is exactly reproducible from the trace (`tests/jobs_sched.str` checks it against a model).
+  - A class's band order is exactly reproducible from the trace (`kit/tests/jobs_sched.str` checks it against a model).
 - **Reprioritization.** `reprioritize(task, urgency)` moves a READY task to the back of its new band, or re-bands a WAITING task. It refuses once the task has been claimed.
 - **Metrics.** `class_metrics()` reports per class:
   - submissions, admissions and rejections by reason
@@ -94,7 +94,7 @@ Each race is decided at exactly one point, under the scheduler lock:
 
 - **Outcomes.** A body returns 0 (Succeeded), `CANCELLED` (Cancelled) or any other code (Failed). A result is a value word plus an optional payload. `take` moves it out once; an untaken payload is dropped once, when the task is released or the runtime destroyed.
 - **Handles** are `{runtime, index, generation}`. Stale, foreign and already-taken uses get explicit errors, never another task's data.
-- **Bulk submission:** `try_spawn` never blocks. A producer that may outrun the workers keeps a window of handles, and on `Full` waits for its oldest task rather than retrying (see `submit_windowed` in `tests/jobs_bench.str`).
+- **Bulk submission:** `try_spawn` never blocks. A producer that may outrun the workers keeps a window of handles, and on `Full` waits for its oldest task rather than retrying (see `submit_windowed` in `kit/tests/jobs_bench.str`).
 - **Idle wake-up:** `Config.spin_us` (default 50 µs) lets one idle worker per class, and `wait`, poll briefly before sleeping. That cuts a dispatch round trip from about 67 µs to 2 µs on Windows. Set it to 0 to never spin.
 - **Cancellation is cooperative.** `cancel` suppresses a task that has not started; a running body polls `Exec.cancelled()`.
 
@@ -135,7 +135,7 @@ CPU readiness is not host completion. Upload, presentation and GPU-buffer retire
 
 Phases, each under the caller's deadline:
 1. `close`: further admissions are rejected `Closed`, and the caller keeps ownership.
-2. `CancelPending` mode only: every task that has not started is suppressed (cleanup only). Running bodies see `cancelled()`.
+2. `CancelPending` mode only: every task that has not started is suppressed (cleanup only), but for the helpers of a scoped call, which waits for what they do. Running bodies see `cancelled()`.
 3. Drain: wait until every admitted task has settled, serving owner delivery when called on the owner.
 4. Wait until attached producers have detached.
 5. Join the workers.
@@ -168,7 +168,7 @@ A dependent (`after` / `when_all`) reserves its record and one edge per prerequi
 
 | Operation | Allocates | Blocks | Runs user code on the calling thread |
 |---|---|---|---|
-| `Runtime.create` | all fixed storage: records, edges, groups, owner ring, trace, drop queue; and the threads | until every worker reaches its loop | no |
+| `Runtime.create` | all fixed storage: records, edges, groups, owner ring, trace; and the threads | until every worker reaches its loop | no |
 | `try_spawn`, `after`, `when_all` | no | lock only; never waits for capacity (`Full` instead) | no |
 | `submit_or_run` | no | lock only | **yes**, only when it returns `RanInline` (body, then cleanup) |
 | `status`, `take`, `cancel`, `reprioritize`, `counts`, `class_metrics`, `lock_metrics`, `trace_read` | no | lock only | no |
@@ -206,7 +206,7 @@ Where user code runs:
 | **Deadline expired** (`drain` / `shutdown` timeout) | (unchanged) | (unchanged) | (unchanged) | a `DrainReport` with `complete = false`; everything stays alive and valid; call again |
 | **`destroy`** | everything has settled first | every admitted ctx cleaned exactly once | untaken payloads dropped once | — |
 
-The seeded trials (`tests/jobs_soak.str`) check the first eight rows on every run:
+The seeded trials (`kit/tests/jobs_soak.str`) check the first eight rows on every run:
 - exactly one cleanup per admitted ctx, and none per refused one
 - no body run twice
 - payloads = drops + takes
@@ -267,7 +267,7 @@ jobs.parallel_for(pool, n, body, (&ctx) as *u8)             // body(i, ctx) for 
 
 `powershell -File tests/run_jobs.ps1 -Mode Quick|Full|Bench|Soak` runs the suites in both builds, uncached, with:
 - the examples
-- seeded randomized trials (`tests/jobs_soak.str`, which prints the seed of any failure)
+- seeded randomized trials (`kit/tests/jobs_soak.str`, which prints the seed of any failure)
 - one million jobs
 - a timed soak (`-Minutes`)
 
@@ -275,13 +275,13 @@ It ends with a pass/fail matrix. The suites are:
 
 | Suite | Covers |
 |---|---|
-| `tests/jobs_pool.str` | the standalone pool and scratch |
-| `tests/jobs_runtime.str` | budget split, profiles, startup unwind, handles, admission, cancellation, isolation |
-| `tests/jobs_scope.str` | scoped ranges, nesting, joins, eligibility, scratch safety |
-| `tests/jobs_graph.str` | dependencies, groups, registration races, graph pressure, cycles, cancellation |
-| `tests/jobs_delivery.str` | owner affinity, reentrancy, backpressure, revisions, shutdown, producers |
-| `tests/jobs_sched.str` | claim order, eventual service, reprioritization, protected capacity, metrics, trace |
-| `tests/jobs_parallel.str` | the algorithms against serial references, and reproducibility |
+| `kit/tests/jobs_pool.str` | the standalone pool and scratch |
+| `kit/tests/jobs_runtime.str` | budget split, profiles, startup unwind, handles, admission, cancellation, isolation |
+| `kit/tests/jobs_scope.str` | scoped ranges, nesting, joins, eligibility, scratch safety |
+| `kit/tests/jobs_graph.str` | dependencies, groups, registration races, graph pressure, cycles, cancellation |
+| `kit/tests/jobs_delivery.str` | owner affinity, reentrancy, backpressure, revisions, shutdown, producers |
+| `kit/tests/jobs_sched.str` | claim order, eventual service, reprioritization, protected capacity, metrics, trace |
+| `kit/tests/jobs_parallel.str` | the algorithms against serial references, and reproducibility |
 
 ## Limits
 

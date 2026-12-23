@@ -1,0 +1,94 @@
+//! OpenPBR Texture Bindings, Normal Composition, UNORM8 Quantization & 3 Layering Operations Tests.
+
+use std.mem
+use std.math as m
+use std.testing
+use kit.openpbr.color as col
+use kit.openpbr.surface as surf
+use kit.openpbr.bsdf as bsdf
+use kit.openpbr.texture as tex
+
+test "UNORM8 four-equal-weights quantization: deterministic tie, exact sum 255, max error <= 1" {
+    let q = tex.quantize_weights_unorm8([0.25, 0.25, 0.25, 0.25])
+    let sum = (q[0] as i64) + (q[1] as i64) + (q[2] as i64) + (q[3] as i64)
+    assert(sum == 255)
+    // Deterministic lowest-index tie-break: 63.75 * 4 = 255 -> 64, 64, 64, 63!
+    assert(q[0] == 64 && q[1] == 64 && q[2] == 64 && q[3] == 63)
+
+    // Endpoints & zero-sum fallback
+    let q0 = tex.quantize_weights_unorm8([0.0, 0.0, 0.0, 0.0])
+    assert(q0[0] == 255 && q0[1] == 0 && q0[2] == 0 && q0[3] == 0)
+
+    // Arbitrary uneven weights still sum to exact 255
+    let q2 = tex.quantize_weights_unorm8([0.11, 0.27, 0.39, 0.23])
+    assert(((q2[0] as i64) + (q2[1] as i64) + (q2[2] as i64) + (q2[3] as i64)) == 255)
+}
+
+test "sRGB color texture vs linear scalar data texture + RNM detail normal composition" {
+    // 1. Color texture (srgb = true) converts 128/255 (~0.502) to linear ~0.216;
+    //    Scalar data texture (srgb = false) preserves 128/255 (~0.502) untouched!
+    var ctex = tex.Texture2D.init(&testing.alloc, 2, 2, true)
+    defer ctex.free()
+    var dtex = tex.Texture2D.init(&testing.alloc, 2, 2, false)
+    defer dtex.free()
+    loop y in 0..2 {
+        loop x in 0..2 {
+            ctex.set_rgba8(x, y, 128, 128, 128, 255)
+            dtex.set_rgba8(x, y, 128, 128, 128, 255)
+        }
+    }
+    var mat = surf.Surface.default()
+    let frame = col.frame_from_normal([0.0, 1.0, 0.0])
+    let bc = tex.ParamBinding { param_id: surf.P_BASE_COLOR, tex: &ctex }
+    let br = tex.ParamBinding { param_id: surf.P_SPECULAR_ROUGHNESS, tex: &dtex, channel: 0 }
+    tex.apply_binding(&mat, &bc, [0.5, 0.5], frame)
+    tex.apply_binding(&mat, &br, [0.5, 0.5], frame)
+    assert(m.abs(mat.base_color.r - col.srgb_to_linear_scalar(128.0 / 255.0)) < 1.0e-5)
+    assert(m.abs(mat.specular_roughness - (128.0 / 255.0)) < 1.0e-5)
+
+    // 2. RNM normal blend preserves unit length and combines slopes
+    let nb = [0.2, 0.0, m.sqrt(1.0 - 0.04)]
+    let nd = [0.0, 0.3, m.sqrt(1.0 - 0.09)]
+    let nr = tex.rnm_blend(nb, nd)
+    assert(m.abs(m.dot(nr, nr) - 1.0) < 1.0e-9 && nr.x > 0.1 && nr.y > 0.2)
+}
+
+test "three distinct layering operations: param blend vs BSDF mixture vs physical coat" {
+    var metal = surf.Surface.default()
+    let _ = metal.set_color(surf.P_BASE_COLOR, col.rgb(0.90, 0.88, 0.85))
+    let _ = metal.set_float(surf.P_BASE_METALNESS, 1.0)
+    let _ = metal.set_float(surf.P_SPECULAR_ROUGHNESS, 0.22)
+
+    var paint = surf.Surface.default()
+    let _ = paint.set_color(surf.P_BASE_COLOR, col.rgb(0.75, 0.10, 0.08))
+    let _ = paint.set_float(surf.P_BASE_METALNESS, 0.0)
+    let _ = paint.set_float(surf.P_SPECULAR_ROUGHNESS, 0.35)
+
+    let sp = col.ShadingPoint.make(
+        [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 1.0, 0.0],
+        [1.0, 0.0, 0.0], 1.0, [0.3, 0.953939, 0.0],
+    )
+    let wi = [-0.3, 0.953939, 0.0]
+
+    // 1. Parameter interpolation
+    let blended = tex.blend_params(&metal, &paint, 0.5)
+    let p_blend = bsdf.prepare(&blended, sp)
+    let e_blend = bsdf.evaluate(&p_blend, wi)
+
+    // 2. Weighted BSDF mixture (with consistent mixture PDF!)
+    let pm = bsdf.prepare(&metal, sp)
+    let pp = bsdf.prepare(&paint, sp)
+    let e_mix = tex.mix_bsdf_eval(&pm, &pp, 0.5, 0.5, wi)
+    assert(m.abs(e_mix.pdf - 0.5 * (bsdf.pdf(&pm, wi) + bsdf.pdf(&pp, wi))) < 1.0e-9)
+
+    // 3. Physical coating (paint coated with clear coat)
+    var coated = paint
+    let _ = coated.set_float(surf.P_COAT_WEIGHT, 1.0)
+    let _ = coated.set_float(surf.P_COAT_ROUGHNESS, 0.08)
+    let pc = bsdf.prepare(&coated, sp)
+    let e_coat = bsdf.evaluate(&pc, wi)
+
+    // All three produce distinct physical responses!
+    assert(m.abs(e_blend.f.r - e_mix.f.r) > 1.0e-3)
+    assert(m.abs(e_coat.f.r - e_mix.f.r) > 1.0e-3)
+}

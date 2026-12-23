@@ -12,29 +12,9 @@ try {
     Write-Host "=== Compiler Version ==="
     & $compiler --version
 
-    $suites = @(
-        'tests/anim_math.str',
-        'tests/anim_clip.str',
-        'tests/anim_player.str',
-        'tests/anim_rig.str',
-        'tests/anim_skin.str',
-        'tests/anim_blend.str',
-        'tests/anim_root.str',
-        'tests/anim_ik.str',
-        'tests/anim_interchange.str',
-        'tests/anim_bake.str',
-        'tests/anim_stress.str'
-    )
-
-    Write-Host "`n=== Running $($suites.Count) Test Suites (Release & Debug) ==="
-    foreach ($s in $suites) {
-        Write-Host "--- $s (release) ---"
-        & $compiler test $s
-        if ($LASTEXITCODE -ne 0) { throw "Failed release: $s" }
-        Write-Host "--- $s (--debug) ---"
-        & $compiler test $s --debug
-        if ($LASTEXITCODE -ne 0) { throw "Failed debug: $s" }
-    }
+    Write-Host "`n=== The tests, release and debug ==="
+    & $compiler test kit/strata.toml --profile anim
+    if ($LASTEXITCODE -ne 0) { throw "Failed: the anim tests" }
 
     New-Item -ItemType Directory -Force -Path (Join-Path $root 'examples/out/anim') | Out-Null
 

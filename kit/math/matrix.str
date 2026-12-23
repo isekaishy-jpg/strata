@@ -1,0 +1,368 @@
+//! Matrices of any size, of `f32` or `f64`. `std.math` has those up to 4 a side.
+//!
+//!     var a = matrix.Matrix.new[f64](alloc, 200, 100)          // all 0
+//!     defer a.free(alloc)
+//!     a.set(3, 5, 1.0)                                         // row 3, column 5
+//!     matrix.mul(ata, a.mirror(), a)                           // what is written comes first
+//!
+//! A `Matrix` is a look at numbers that lie somewhere, and passing one copies none. It may be a block of another, its mirror
+//! image over the diagonal, or numbers that lie row by row, all without moving any. To solve with one see
+//! `kit.math.matrix.linear`, `least` and `banded`; to take one apart `eigen` and `svd`; mostly empty, `sparse`.
+//!
+//! Complex numbers: `(A + iB)(x + iy) = c + id` is the real `[A -B; B A][x; y] = [c; d]`, which `paired` makes. It takes
+//! twice the time that complex arithmetic would.
+//!
+//! What a function writes to must not overlap what it reads, but where it is said.
+
+use std.math
+use std.mem
+
+/// `rows` by `cols` numbers: that of row `i` and column `j` is at `at[i * down + j * across]`. Column by column, as `new`
+/// makes one and as everything here is quickest with, `down` is 1.
+up type Matrix[T] = { at: ^T, rows: i64, cols: i64, down: i64, across: i64 }
+
+up fn Matrix.fill[T](m: Matrix[T], x: T) { loop j in 0..m.cols { loop i in 0..m.rows { m.at[i * m.down + j * m.across] = x } } }
+/// One of its own, all 0. To be freed by the same allocator.
+up fn Matrix.new[T](alloc: mem.Allocator, rows: i64, cols: i64) -> Matrix[T] {
+    assert(rows >= 0 && cols >= 0)
+    let at = mem.alloc_array[T](alloc, rows * cols)
+    let m = Matrix[T] { at, rows, cols, down: 1, across: rows }
+    m.fill(0.0)
+    return m
+}
+/// Frees what `new` or `copy` made, and only that: not a look at a part of it.
+up fn Matrix.free[T](m: *Matrix[T], alloc: mem.Allocator) { mem.free_array[T](alloc, m.at, m.rows * m.cols) }
+
+/// A look at numbers that lie column by column, `rows` in each.
+up fn columns[T](numbers: []T, rows: i64) -> Matrix[T] {
+    let cols = if rows > 0 { numbers.len / rows } else { 0 }
+    assert(rows * cols == numbers.len)
+    return Matrix[T] { at: numbers.ptr, rows, cols, down: 1, across: rows }
+}
+/// A look at numbers that lie row by row, `cols` in each, as C and pictures have them.
+up fn rows[T](numbers: []T, cols: i64) -> Matrix[T] {
+    let count = if cols > 0 { numbers.len / cols } else { 0 }
+    assert(count * cols == numbers.len)
+    return Matrix[T] { at: numbers.ptr, rows: count, cols, down: cols, across: 1 }
+}
+
+up fn Matrix.get[T](m: Matrix[T], i: i64, j: i64) -> T {
+    assert(i >= 0 && i < m.rows && j >= 0 && j < m.cols)
+    return m.at[i * m.down + j * m.across]
+}
+up fn Matrix.set[T](m: Matrix[T], i: i64, j: i64, x: T) {
+    assert(i >= 0 && i < m.rows && j >= 0 && j < m.cols)
+    m.at[i * m.down + j * m.across] = x
+}
+/// A look at `rows` by `cols` of it, from row `i` and column `j` on.
+up fn Matrix.block[T](m: Matrix[T], i: i64, j: i64, rows: i64, cols: i64) -> Matrix[T] {
+    assert(i >= 0 && j >= 0 && rows >= 0 && cols >= 0 && i + rows <= m.rows && j + cols <= m.cols)
+    return Matrix[T] { at: ^m.at[i * m.down + j * m.across], rows, cols, down: m.down, across: m.across }
+}
+up fn Matrix.row[T](m: Matrix[T], i: i64) -> Matrix[T] { return m.block(i, 0, 1, m.cols) }
+up fn Matrix.col[T](m: Matrix[T], j: i64) -> Matrix[T] { return m.block(0, j, m.rows, 1) }
+/// A look at it with rows for columns (*transposed*).
+up fn Matrix.mirror[T](m: Matrix[T]) -> Matrix[T] { return Matrix[T] { at: m.at, rows: m.cols, cols: m.rows, down: m.across, across: m.down } }
+/// A look at it from its last number on: rows and columns both in reverse. An upper triangle is then a lower one.
+up fn Matrix.turned[T](m: Matrix[T]) -> Matrix[T] {
+    if m.rows == 0 || m.cols == 0 { return m }
+    return Matrix[T] { at: ^m.at[(m.rows - 1) * m.down + (m.cols - 1) * m.across], rows: m.rows, cols: m.cols, down: -m.down, across: -m.across }
+}
+
+/// Writes the numbers of `from`, of the same size.
+up fn Matrix.put[T](m: Matrix[T], from: Matrix[T]) {
+    assert(m.rows == from.rows && m.cols == from.cols)
+    loop j in 0..m.cols {
+        let (to, at) = (^m.at[j * m.across], ^from.at[j * from.across])
+        if m.down == 1 && from.down == 1 {
+            mem.copy_bytes(to as ^u8, at as ^u8, m.rows * sizeof(T))
+        } else {
+            loop i in 0..m.rows { to[i * m.down] = at[i * from.down] }
+        }
+    }
+}
+/// One of its own with the same numbers, column by column.
+up fn Matrix.copy[T](m: Matrix[T], alloc: mem.Allocator) -> Matrix[T] {
+    let out = Matrix[T] { at: mem.alloc_array[T](alloc, m.rows * m.cols), rows: m.rows, cols: m.cols, down: 1, across: m.rows }
+    out.put(m)
+    return out
+}
+/// 1 on the diagonal and 0 beside it.
+up fn Matrix.identity[T](m: Matrix[T]) {
+    m.fill(0.0)
+    loop i in 0..math.min(m.rows, m.cols) { m.at[i * (m.down + m.across)] = 1.0 }
+}
+up fn Matrix.scale[T](m: Matrix[T], by: T) { loop j in 0..m.cols { loop i in 0..m.rows { m.at[i * m.down + j * m.across] *= by } } }
+
+/// The greatest number, whatever its sign; a NaN if there is one, 0 if it is empty.
+up fn Matrix.greatest[T](m: Matrix[T]) -> T {
+    var most: T = 0.0
+    loop j in 0..m.cols { loop i in 0..m.rows { most = math.max(most, math.abs(m.at[i * m.down + j * m.across])) } }
+    return most
+}
+/// The root of the sum of all squares (Frobenius'), without over- or underflow on the way.
+up fn Matrix.norm[T](m: Matrix[T]) -> T {
+    let most = m.greatest()
+    if !(most > 0.0) || !math.is_finite(most) { return most }
+    // By a power of 2, which rounds nothing.
+    let by = math.ldexp(1.0 as T, -math.frexp(most).1)
+    var sum = 0.0 as f64
+    loop j in 0..m.cols { loop i in 0..m.rows {
+        let x = (m.at[i * m.down + j * m.across] * by) as f64
+        sum = math.fma(x, x, sum)
+    } }
+    return math.sqrt(sum) as T / by
+}
+/// The greatest sum of a column without signs: how much it can lengthen a vector, lengths being such sums (the *1-norm*).
+up fn Matrix.norm_one[T](m: Matrix[T]) -> T {
+    var most: T = 0.0
+    loop j in 0..m.cols {
+        var sum: T = 0.0
+        loop i in 0..m.rows { sum += math.abs(m.at[i * m.down + j * m.across]) }
+        most = math.max(most, sum)
+    }
+    return most
+}
+
+/// `[re -im; im re]`: a complex matrix as a real one twice as high and as wide. A vector goes with its real parts first.
+up fn paired[T](alloc: mem.Allocator, re: Matrix[T], im: Matrix[T]) -> Matrix[T] {
+    assert(re.rows == im.rows && re.cols == im.cols)
+    let out = Matrix.new[T](alloc, 2 * re.rows, 2 * re.cols)
+    out.block(0, 0, re.rows, re.cols).put(re)
+    out.block(re.rows, re.cols, re.rows, re.cols).put(re)
+    out.block(re.rows, 0, re.rows, re.cols).put(im)
+    out.block(0, re.cols, re.rows, re.cols).put(im)
+    out.block(0, re.cols, re.rows, re.cols).scale(-1.0)
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// The product, on which the rest stands
+// ---------------------------------------------------------------------------
+
+// out += a0 b0 + a1 b1 + a2 b2 + a3 b3 over `rows` numbers, W at once: a register's worth.
+fn four[T, W: i64](out: ^T, a: ^T, across: i64, s: ^[W]T, rows: i64) {
+    var to = out as ^[W]T
+    var a0 = a as ^[W]T
+    var a1 = ^a[across] as ^[W]T
+    var a2 = ^a[2 * across] as ^[W]T
+    var a3 = ^a[3 * across] as ^[W]T
+    var i = 0
+    loop i + 2 * W <= rows {
+        let c = to[0]
+        let d = math.fma(a0[0], s[0], c)
+        let e = math.fma(a1[0], s[1], d)
+        let f = math.fma(a2[0], s[2], e)
+        let g = math.fma(a3[0], s[3], f)
+        to[0] = g
+        let k = to[1]
+        let l = math.fma(a0[1], s[0], k)
+        let m = math.fma(a1[1], s[1], l)
+        let n = math.fma(a2[1], s[2], m)
+        let o = math.fma(a3[1], s[3], n)
+        to[1] = o
+        to = ^to[2]
+        a0 = ^a0[2]
+        a1 = ^a1[2]
+        a2 = ^a2[2]
+        a3 = ^a3[2]
+        i += 2 * W
+    }
+    loop i + W <= rows {
+        let c = to[0]
+        let d = math.fma(a0[0], s[0], c)
+        let e = math.fma(a1[0], s[1], d)
+        let f = math.fma(a2[0], s[2], e)
+        let g = math.fma(a3[0], s[3], f)
+        to[0] = g
+        to = ^to[1]
+        a0 = ^a0[1]
+        a1 = ^a1[1]
+        a2 = ^a2[1]
+        a3 = ^a3[1]
+        i += W
+    }
+    loop i < rows {
+        out[i] = math.fma(a[i + 3 * across], s[3][0], math.fma(a[i + 2 * across], s[2][0], math.fma(a[i + across], s[1][0], math.fma(a[i], s[0][0], out[i]))))
+        i += 1
+    }
+}
+fn single[T, W: i64](out: ^T, a: ^T, b: T, rows: i64) {
+    let spread: [W]T = [b; W]
+    var i = 0
+    loop i + W <= rows {
+        let c = (^out[i] as *[W]T).*
+        let d = math.fma((^a[i] as *[W]T).*, spread, c)
+        (^out[i] as *[W]T).* = d
+        i += W
+    }
+    loop i < rows {
+        out[i] = math.fma(a[i], b, out[i])
+        i += 1
+    }
+}
+// out += by a b, where `out` and `a` lie column by column.
+fn onto[T, W: i64](out: Matrix[T], by: T, a: Matrix[T], b: Matrix[T]) {
+    var spread: [4][W]T = [[0.0; W]; 4]
+    loop j in 0..out.cols {
+        let (to, col) = (^out.at[j * out.across], ^b.at[j * b.across])
+        var k = 0
+        loop k + 4 <= a.cols {
+            loop i in 0..4 { spread[i] = [by * col[(k + i) * b.down]; W] }
+            four[T, W](to, ^a.at[k * a.across], a.across, ^spread[0], out.rows)
+            k += 4
+        }
+        loop k < a.cols {
+            single[T, W](to, ^a.at[k * a.across], by * col[k * b.down], out.rows)
+            k += 1
+        }
+    }
+}
+// Numbers that are copied into one place first, so that they lie in the nearest cache side by side however far apart they
+// were: 24 KB.
+let ROOM = 24576
+fn in_blocks[T, W: i64](out: Matrix[T], by: T, a: Matrix[T], b: Matrix[T]) {
+    let wide = 32
+    let high = ROOM / sizeof(T) / wide
+    var room: [ROOM / 8]f64 = [0.0; ROOM / 8]
+    let at = ^room[0] as ^T
+    var k = 0
+    loop k < a.cols {
+        let cols = math.min(wide, a.cols - k)
+        var i = 0
+        loop i < a.rows {
+            let rows_ = math.min(high, a.rows - i)
+            let near = Matrix[T] { at, rows: rows_, cols, down: 1, across: rows_ }
+            near.put(a.block(i, k, rows_, cols))
+            onto[T, W](out.block(i, 0, rows_, out.cols), by, near, b.block(k, 0, cols, b.cols))
+            i += rows_
+        }
+        k += cols
+    }
+}
+
+/// `out += by x` for `n` numbers that lie side by side.
+up fn add_row[T](out: ^T, by: T, x: ^T, n: i64) { if sizeof(T) == 4 { single[T, 8](out, x, by, n) } else { single[T, 4](out, x, by, n) } }
+
+/// `out += by a b`. Any of them may be a mirror or a block.
+up fn add_mul[T](out: Matrix[T], by: T, a: Matrix[T], b: Matrix[T]) {
+    assert(out.rows == a.rows && out.cols == b.cols && a.cols == b.rows)
+    if out.rows == 0 || out.cols == 0 || a.cols == 0 { return }
+    // By its mirror, or from its other end, where that lets it be written side by side.
+    if out.down != 1 && out.down != -1 && (out.across == 1 || out.across == -1) {
+        add_mul(out.mirror(), by, b.mirror(), a.mirror())
+        return
+    }
+    if out.down == -1 {
+        let last = out.rows - 1
+        add_mul(Matrix[T] { at: ^out.at[-last], rows: out.rows, cols: out.cols, down: 1, across: out.across }, by, Matrix[T] { at: ^a.at[last * a.down], rows: a.rows, cols: a.cols, down: -a.down, across: a.across }, b)
+        return
+    }
+    if out.down != 1 || a.down != 1 && (out.cols == 1 || a.rows * a.cols * out.cols <= 512) {
+        // Too scattered to gain by it, or one column of sums along rows, or small.
+        loop j in 0..out.cols { loop i in 0..out.rows {
+            var sum: T = 0.0
+            loop k in 0..a.cols { sum = math.fma(a.at[i * a.down + k * a.across], b.at[k * b.down + j * b.across], sum) }
+            out.at[i * out.down + j * out.across] += by * sum
+        } }
+        return
+    }
+    let near = a.down == 1 && (out.cols < 8 || a.rows * a.cols <= 1024)
+    if sizeof(T) == 4 {
+        if near { onto[T, 8](out, by, a, b) } else { in_blocks[T, 8](out, by, a, b) }
+    } else {
+        if near { onto[T, 4](out, by, a, b) } else { in_blocks[T, 4](out, by, a, b) }
+    }
+}
+/// `out = a b`.
+up fn mul[T](out: Matrix[T], a: Matrix[T], b: Matrix[T]) {
+    out.fill(0.0)
+    add_mul(out, 1.0, a, b)
+}
+/// `out += by a`.
+up fn add[T](out: Matrix[T], by: T, a: Matrix[T]) {
+    assert(out.rows == a.rows && out.cols == a.cols)
+    loop j in 0..out.cols {
+        let (to, from) = (^out.at[j * out.across], ^a.at[j * a.across])
+        loop i in 0..out.rows { to[i * out.down] = math.fma(from[i * a.down], by, to[i * out.down]) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+test use std.testing
+
+test fn chance[T](r: *rand.Rng, rows: i64, cols: i64) -> Matrix[T] {
+    let m = Matrix.new[T](&testing.alloc, rows, cols)
+    loop j in 0..cols { loop i in 0..rows { m.set(i, j, (r.next_f64() * 2.0 - 1.0) as T) } }
+    return m
+}
+test fn same[T](a: Matrix[T], b: Matrix[T], off: f64) -> bool {
+    loop j in 0..a.cols { loop i in 0..a.rows { if math.abs(a.get(i, j) as f64 - b.get(i, j) as f64) > off { return false } } }
+    return a.rows == b.rows && a.cols == b.cols
+}
+test fn products[T](off: f64) {
+    let alloc = &testing.alloc
+    var r = rand.Rng.new(600)
+    loop n in [[1, 1, 1], [3, 4, 5], [4, 4, 4], [17, 9, 33], [70, 130, 67], [1, 40, 9], [40, 1, 7], [33, 21, 1]][..] {
+        var a = chance[T](&r, n[0], n[1])
+        defer a.free(alloc)
+        var b = chance[T](&r, n[1], n[2])
+        defer b.free(alloc)
+        var plain = Matrix.new[T](alloc, n[0], n[2])
+        defer plain.free(alloc)
+        loop i in 0..n[0] { loop j in 0..n[2] {
+            var sum = 0.0
+            loop k in 0..n[1] { sum += a.get(i, k) as f64 * b.get(k, j) as f64 }
+            plain.set(i, j, sum as T)
+        } }
+        var c = Matrix.new[T](alloc, n[0], n[2])
+        defer c.free(alloc)
+        var d = Matrix.new[T](alloc, n[2], n[0])
+        defer d.free(alloc)
+        var at = a.mirror().copy(alloc)
+        defer at.free(alloc)
+        var bt = b.mirror().copy(alloc)
+        defer bt.free(alloc)
+        mul(c, a, b)
+        assert(same(c, plain, off))
+        mul(c, at.mirror(), bt.mirror())
+        assert(same(c, plain, off))
+        mul(d.mirror(), a, bt.mirror())
+        assert(same(d.mirror(), plain, off))
+        mul(c.turned(), a.turned(), b.turned())
+        assert(same(c, plain, off))
+        mul(d.mirror().turned(), at.mirror().turned(), b.turned())
+        assert(same(d.mirror(), plain, off))
+        add_mul(c, -1.0, a, b)
+        assert(c.greatest() as f64 < off)
+    }
+}
+test "a product, however its matrices lie" {
+    products[f64](1e-13)
+    products[f32](3e-5)
+}
+
+test "looks, sizes and norms" {
+    let alloc = &testing.alloc
+    var six = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    let (c, r) = (columns(six[..], 2), rows(six[..], 2))
+    assert(c.cols == 3 && c.get(1, 2) == 6.0 && c.get(0, 1) == 3.0 && r.rows == 3 && r.get(0, 1) == 2.0 && r.get(2, 0) == 5.0)
+    assert(c.turned().get(0, 0) == 6.0 && c.mirror().get(2, 1) == 6.0 && c.block(1, 1, 1, 2).get(0, 1) == 6.0)
+    assert(c.norm_one() == 11.0 && c.greatest() == 6.0 && math.abs(c.norm() - math.sqrt(91.0)) < 1e-14)
+    c.scale(1e200)
+    assert(math.abs(c.norm() / 1e200 - math.sqrt(91.0)) < 1e-13)
+    var id = Matrix.new[f32](alloc, 3, 3)
+    defer id.free(alloc)
+    id.identity()
+    assert(id.norm_one() == 1.0 && id.get(2, 2) == 1.0 && id.get(2, 1) == 0.0)
+    // (1 + 2i)(3 + 4i) = -5 + 10i
+    var (one, two, x, y) = ([1.0], [2.0], [3.0, 4.0], [0.0, 0.0])
+    var p = paired(alloc, columns(one[..], 1), columns(two[..], 1))
+    defer p.free(alloc)
+    mul(columns(y[..], 2), p, columns(x[..], 2))
+    assert(y[0] == -5.0 && y[1] == 10.0)
+}

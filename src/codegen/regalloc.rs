@@ -12,7 +12,7 @@ use crate::codegen::emit::{
     INLINE_BLOCK_BYTES, Loc, Made, for_each_term_use, for_each_use, instr_def,
 };
 use crate::codegen::x86_64::{Reg, Xmm};
-use crate::ir::{BasicBlock, BlockId, Instr, IrFn, IrTy, MathOp, MemSize, TailTarget, Terminator, VReg};
+use crate::ir::{BasicBlock, BlockId, Instr, IrFn, IrTy, Kind, MathOp, MemSize, TailTarget, Terminator, VReg};
 use crate::types::FnId;
 use crate::quick::HashMap;
 
@@ -173,9 +173,16 @@ pub(super) fn works_in(ins: &Instr, made: &[Made], framed: bool) -> Works {
         // Lanes are put together and taken apart in the two scratch registers of floats.
         Instr::WideLoad { addr, .. } => works(unless_address(addr, R11) | X | float(SECOND)),
         Instr::WideStore { addr, .. } => works(unless_address(addr, R11) | X | float(SECOND)),
-        Instr::WideOp { .. } | Instr::Shuffle { .. } | Instr::WideMask { .. } => works(X),
+        Instr::WideOp { op: BinaryOp::Mul, ty: IrTy::Wide { of: Kind::I8 | Kind::U8, .. }, .. } => works(X | float(SECOND)),
+        Instr::WideOp { .. } | Instr::Shuffle { .. } => works(X),
+        Instr::WideMask { ty, .. } => works(if ty.single().is_some() { X } else { X | float(SECOND) }),
+        Instr::WideMath { op: MathOp::Spread(..), args, .. } => works(unless_kept(args[0], RAX) | X | float(SECOND)),
+        // A whole number goes in and out of a row through a general register.
+        Instr::WideMath { op: MathOp::Join | MathOp::Put(_), args, .. } => works(unless_kept(args[0], RAX) | unless_kept(args[1], RAX) | X | float(SECOND)),
+        Instr::WideMath { op: MathOp::Extend | MathOp::Word, args, .. } => works(unless_kept(args[0], RAX) | X | float(SECOND)),
+        Instr::WideMath { op: MathOp::Up | MathOp::Down, args, .. } => works(unless_kept(args[1], RAX) | X | float(SECOND)),
         Instr::WideMath { .. } | Instr::WideSelect { .. } => works(X | float(SECOND)),
-        Instr::Splat { .. } => works(X | float(SECOND)),
+        Instr::Splat { src, .. } => works(unless_kept(src, RAX) | X | float(SECOND)),
         Instr::Lanes { .. } | Instr::Below { .. }
         | Instr::Pos { .. }
         | Instr::ConstInt { .. }
@@ -203,7 +210,7 @@ pub(super) fn works_in(ins: &Instr, made: &[Made], framed: bool) -> Works {
                     _ => unless_written(val, RAX),
                 },
         ),
-        // Sixteen bytes at a time through a float register, the last few through RAX. A long one
+        // Sixteen bytes at a time, or thirty-two, through a float register, the last few through RAX. A long one
         // walks its pointers in R10 and R11 and counts in RCX.
         Instr::MemCopy { size: 0, .. } | Instr::MemZero { size: 0, .. } => works(0),
         Instr::MemCopy { size, .. } | Instr::MemZero { size, .. } if size > INLINE_BLOCK_BYTES => works(R10 | R11 | RCX | RAX | X),
@@ -215,7 +222,7 @@ pub(super) fn works_in(ins: &Instr, made: &[Made], framed: bool) -> Works {
             works(goes_to(dst) | R11 | general | HOLDS[..rows + rest.saturating_sub(2)].iter().fold(0, |all, &x| all | float(x)))
         }
         Instr::MemCopy { over: true, .. } => works(R10 | R11 | RCX | RAX | X),
-        Instr::MemCopy { dst, src, size, over: false } => works(
+        Instr::MemCopy { dst, src, size, over: false, .. } => works(
             goes_to(dst) | unless_address(src, R11) | if size % 16 == 0 { 0 } else { RAX } | if size < 16 { 0 } else { X },
         ),
         Instr::MemZero { dst, size } => {
@@ -230,6 +237,7 @@ pub(super) fn works_in(ins: &Instr, made: &[Made], framed: bool) -> Works {
             MathOp::MulHigh => ends_in(RDX | unless_kept(args[1], R11), RDX),
             MathOp::MulHighSigned => ends_in(RAX | RDX | unless_kept(args[1], R11), RAX | RDX),
             MathOp::DivWide => ends_in(RAX | RDX | unless_kept(args[2], R11), RAX | RDX),
+            MathOp::Bools | MathOp::Mask => works(RAX | unless_kept(args[0], R11)),
             MathOp::Swap | MathOp::Sum => works(unless_kept(args[1], R11)),
             // Each read before the result is written.
             MathOp::AndNot => works(unless_kept(args[0], RAX) | unless_kept(args[1], R11)),
@@ -310,7 +318,7 @@ pub(super) fn works_in(ins: &Instr, made: &[Made], framed: bool) -> Works {
             Intrinsic::Xcr0 => ends_in(RCX | RDX | RAX, RAX),
             Intrinsic::Cycles => ends_in(RDX | RAX, RAX),
             Intrinsic::Prefetch => works(unless_kept(args[0], RAX)),
-            Intrinsic::Fence { .. } | Intrinsic::SpinHint | Intrinsic::Fault | Intrinsic::DebugBuild => works(0),
+            Intrinsic::Fence { .. } | Intrinsic::SpinHint | Intrinsic::Keep | Intrinsic::Same | Intrinsic::Fault | Intrinsic::DebugBuild => works(0),
         },
     }
 }
@@ -357,7 +365,7 @@ pub(super) fn end_works_in(term: &Terminator, made: &[Made]) -> RegSet {
 fn loaded_from(f: &IrFn, made: &[Made]) -> Vec<Option<VReg>> {
     let mut out = vec![None; made.len()];
     for ins in f.blocks.iter().flat_map(|b| &b.instrs) {
-        if let Instr::Load { dst, addr, .. } = *ins
+        if let Instr::Load { dst, addr, .. } | Instr::WideLoad { dst, addr, .. } = *ins
             && made[dst] == Made::Loaded
         {
             out[dst] = Some(addr);
@@ -1100,7 +1108,7 @@ pub(super) fn assign_registers(f: &IrFn, made: &[Made], lost: &Lost) -> Assignme
                 | Instr::Select { dst, no: src, .. } => Some((dst, src)),
                 Instr::BinOp { dst, lhs, .. } => Some((dst, lhs)),
                 // Written over one of its operands, the sum most often.
-                Instr::Math { dst, op: MathOp::Fma, args, .. } => Some((dst, args[2])),
+                Instr::Math { dst, op: MathOp::Fma, args, .. } | Instr::WideMath { dst, op: MathOp::Fma, args, .. } => Some((dst, args[2])),
                 Instr::Math { dst, op: MathOp::Swap, args, .. } => Some((dst, args[0])),
                 _ => None,
             };
@@ -1794,8 +1802,8 @@ pure_fn: false,
     #[test]
     fn a_wide_value_needed_after_a_call_has_no_register() {
         // v1, 32 bytes, is read before the call and stored after it: no register keeps its upper half.
-        let f_ty = |single, n| IrTy::Wide { single, n };
-        let mut f = function(3, vec![block(0, vec![constant(0, 1 << 40), Instr::WideLoad { dst: 1, addr: 0, bytes: 32 }, call(2, &[]), Instr::WideStore { addr: 0, val: 1, bytes: 32 }], ret(2))]);
+        let f_ty = IrTy::floats;
+        let mut f = function(3, vec![block(0, vec![constant(0, 1 << 40), Instr::WideLoad { dst: 1, addr: 0, bytes: 32, whole: None }, call(2, &[]), Instr::WideStore { addr: 0, val: 1, bytes: 32 }], ret(2))]);
         f.vreg_types[1] = f_ty(false, 4);
         assert_eq!(assign(&f).xmms[1], None);
         let kept = |x| [Loc::Reg(Reg::Rbx), Loc::Xmm(x), Loc::Reg(Reg::Rsi)];
@@ -1809,13 +1817,13 @@ pure_fn: false,
     #[test]
     fn a_call_takes_no_register_a_wide_value_is_not_yet_in() {
         // v3 is set on one path of two after a call, in the register v4, 32 bytes, has later.
-        let f_ty = |single, n| IrTy::Wide { single, n };
+        let f_ty = IrTy::floats;
         let mut f = function(6, vec![
             block(0, vec![constant(0, 1 << 40), call(1, &[])], Terminator::Branch { cond: 1, then_bb: 1, else_bb: 2 }),
             block(1, vec![Instr::Load { dst: 3, addr: 0, size: MemSize::F64, signed: false }], Terminator::Jump(2)),
             block(2, vec![
                 Instr::Store { addr: 0, val: 3, size: MemSize::F64 },
-                Instr::WideLoad { dst: 4, addr: 0, bytes: 32 },
+                Instr::WideLoad { dst: 4, addr: 0, bytes: 32, whole: None },
                 Instr::WideStore { addr: 0, val: 4, bytes: 32 },
             ], ret(0)),
         ]);
@@ -1923,7 +1931,7 @@ pure_fn: false,
             4,
             vec![block(
                 0,
-                vec![constant(0, 1), constant(1, 2), constant(2, 3), Instr::MemCopy { dst: 0, src: 1, size: 16, over: false }, add(3, 2, 2)],
+                vec![constant(0, 1), constant(1, 2), constant(2, 3), Instr::MemCopy { dst: 0, src: 1, size: 16, over: false, by_32: false }, add(3, 2, 2)],
                 ret(3),
             )],
         );

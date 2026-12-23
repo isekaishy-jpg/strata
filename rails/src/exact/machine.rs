@@ -191,12 +191,7 @@ pub struct Machine<'a> {
 }
 
 fn mem_len(size: MemSize) -> usize {
-    match size {
-        MemSize::B1 => 1,
-        MemSize::B2 => 2,
-        MemSize::B4 | MemSize::F32 => 4,
-        MemSize::B8 | MemSize::F64 => 8,
-    }
+    strata::opt::mem_size_bytes(size) as usize
 }
 
 fn is_int(size: MemSize) -> bool {
@@ -536,9 +531,11 @@ impl<'a> Machine<'a> {
         }
         let (dll, name) = (&e.dll, &e.name);
         let lower = Rc::clone(&self.dlls[id]);
-        match self.shim(&lower, name, args, dst)? {
+        // A DLL the program brings is none that rails knows, whatever its name.
+        let own = e.own.map(|n| ir.dlls[n].path.as_path());
+        match if own.is_some() { None } else { self.shim(&lower, name, args, dst)? } {
             Some(result) => Ok(result),
-            None if self.native_calls => match self.native_call(dll, name, args, floats) {
+            None if self.native_calls => match self.native_call(dll, own, name, args, floats) {
                 Ok(Some(r)) => Ok(Some(r)),
                 Ok(None) => Err(Stop::End(Box::new(End::Foreign { call: format!("`{name}` from {dll}"), stack: self.stack() }))),
                 Err(Stop::End(end)) => Err(Stop::End(Box::new(match *end {
@@ -568,7 +565,8 @@ impl<'a> Machine<'a> {
             ("check_tag", Site::Tag { bytes, signed, tags, name }) => {
                 let addr = args[0].0;
                 let (raw, mask) = self.mem.load(addr, *bytes)?;
-                if mask & ((1u8 << bytes) - 1) != (1u8 << bytes) - 1 {
+                let full = ((1u16 << bytes) - 1) as u8;
+                if mask & full != full {
                     return Err(Stop::Finding(format!("reads a `{name}` whose tag was never written")));
                 }
                 let tag = extend(raw, 0xFF, *bytes, *signed).0 as i64;
@@ -1110,7 +1108,8 @@ impl<'a> Machine<'a> {
                 }
                 None
             }
-            Intrinsic::SpinHint | Intrinsic::Prefetch => None,
+            Intrinsic::SpinHint | Intrinsic::Prefetch | Intrinsic::Keep => None,
+            Intrinsic::Same => Some(self.used(args[0])?),
             Intrinsic::Cpuid => {
                 let (leaf, at) = (self.used(args[0])? as u32, self.used(args[2])?);
                 for (i, word) in processor(leaf).into_iter().enumerate() {

@@ -11,7 +11,7 @@ Keep application issues and their regression tests here. The Strata repository鈥
 - [x] **RL-3 路 Reverse search skipped overlapping matches.** Searching for `ana` in `banana` found both hits going forward but Shift+F3 stayed at the second one. The [search regression](src/model/workspace.str) checks both directions.
 - [x] **RL-4 路 Reopening a completed section could hide remaining work.** If tasks changed while a project was closed, restoring the Open filter could show an empty section. [Session restore](src/app/projects.str) and live reload now use the same [filter reconciliation](src/model/tabs.str). Tests cover one completed section and completion of the entire roadmap.
 - [x] **RL-5 路 Duplicate tasks exchanged expansion state.** After expanding the second identical task and refreshing, the first one opened instead. [Live reload](src/model/workspace.str) now prefers the old row position, then the nearest matching row, as session restore does.
-- [x] **RL-6 路 Missing assets blocked startup.** A normal Strata build could open a CSS prompt and exit. Without the icon, native window creation could also fail. [Startup tests](src/main.str) cover the project layout, a local theme override, empty CSS and a standalone executable with no external assets. [The portable build](build.ps1) includes the editable CSS and artwork.
+- [x] **RL-6 路 Missing assets blocked startup.** A normal Strata build could open a CSS prompt and exit. Without the icon, native window creation could also fail. [Startup tests](src/main.str) cover the project layout, a local theme override, empty CSS and a standalone executable with no external assets. `files` in [strata.toml](strata.toml) puts the editable CSS and artwork beside the program.
 
 ## Fixed in 6.0.0
 

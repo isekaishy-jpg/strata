@@ -6,7 +6,7 @@ use kit.anim.math as am
 use kit.anim.clip as ac
 use kit.anim.player as ap
 use kit.anim.rig as ar
-use kit.math.linalg as la
+use kit.math.ease
 use std.math
 use std.mem
 use std.vec
@@ -97,8 +97,8 @@ up fn blend_multi(poses: []*ar.Pose, weights: []f64, out: *ar.Pose) {
     let n = out.local.len
 
     loop i in 0..n {
-        var t = la.vec3(0.0, 0.0, 0.0)
-        var s = la.vec3(0.0, 0.0, 0.0)
+        var t = [0.0, 0.0, 0.0]
+        var s = [0.0, 0.0, 0.0]
         var qx = 0.0; var qy = 0.0; var qz = 0.0; var qw = 0.0
         let ref_q = poses[first_pos].local.ptr[i].r
 
@@ -107,8 +107,8 @@ up fn blend_multi(poses: []*ar.Pose, weights: []f64, out: *ar.Pose) {
             if w <= 0.0 { continue }
             let nw = w * inv
             let trs = poses[k].local.ptr[i]
-            t = t.add(trs.t.scale(nw))
-            s = s.add(trs.s.scale(nw))
+            t = t + trs.t * nw
+            s = s + trs.s * nw
             var q = trs.r
             if ref_q.dot(q) < 0.0 {
                 q = am.quat(-q.x, -q.y, -q.z, -q.w)
@@ -150,8 +150,8 @@ up fn blend_additive(
         let r = ref_pose.local.ptr[i]
 
         // Translation delta: base + (add - ref) * w
-        let dt = a.t.sub(r.t)
-        let ot = b.t.add(dt.scale(w))
+        let dt = a.t - r.t
+        let ot = b.t + dt * w
 
         // Rotation delta: dr = add * inv(ref), slerp(id, dr, w) * base
         var dr = a.r.mul(r.r.inverse()).normalize()
@@ -164,7 +164,7 @@ up fn blend_additive(
         let sy = if math.abs(r.s.y) > 1e-9 { b.s.y * (1.0 + (a.s.y / r.s.y - 1.0) * w) } else { b.s.y }
         let sz = if math.abs(r.s.z) > 1e-9 { b.s.z * (1.0 + (a.s.z / r.s.z - 1.0) * w) } else { b.s.z }
 
-        out.local.ptr[i] = am.Trs { t: ot, r: orot, s: la.vec3(sx, sy, sz) }
+        out.local.ptr[i] = am.Trs { t: ot, r: orot, s: [sx, sy, sz] }
         out.dirty.ptr[i] = 1
     }
 }
@@ -242,7 +242,8 @@ fn barycentric_2d(
 }
 
 /// Evaluates a 2D triangulated blend space at `(x, y)` using barycentric coordinates.
-/// Continuous across shared triangle edges; clamps cleanly to nearest sample if outside hull.
+/// Continuous across shared triangle edges; a point outside them all is taken at the nearest point
+/// of their edges. With no triangles, the nearest sample alone.
 up fn eval_blend2d(
     samples: []BlendSample2D,
     tris: []BlendTri2D,
@@ -280,7 +281,33 @@ up fn eval_blend2d(
             }
         }
     }
-    // 2. Fallback: nearest sample
+    // 2. Outside: the nearest point of an edge
+    var near_d2 = 1e300
+    loop t in 0..tris.len {
+        let corners = [tris[t].a as i64, tris[t].b as i64, tris[t].c as i64]
+        loop i in 0..3 {
+            let k = (i + 1) % 3
+            let p = samples[corners[i]]
+            let q = samples[corners[k]]
+            let ex = q.x - p.x; let ey = q.y - p.y
+            let l2 = ex * ex + ey * ey
+            let along = if l2 > 0.0 { math.clamp(((x - p.x) * ex + (y - p.y) * ey) / l2, 0.0, 1.0) } else { 0.0 }
+            let dx = x - (p.x + ex * along)
+            let dy = y - (p.y + ey * along)
+            let d2 = dx * dx + dy * dy
+            if d2 < near_d2 {
+                near_d2 = d2
+                loop c in 0..3 {
+                    out_clips[c] = samples[corners[c]].clip_idx
+                    out_weights[c] = 0.0
+                }
+                out_weights[i] = 1.0 - along
+                out_weights[k] = along
+            }
+        }
+    }
+    if near_d2 < 1e300 { return }
+    // 3. No triangles: the nearest sample
     var best: i64 = 0
     var best_d2 = 1e30
     loop i in 0..samples.len {
@@ -324,10 +351,6 @@ up type CmpOp: u8 =
     | Eq = 4
     | Ne = 5
 
-up type EaseKind: u8 =
-    | Linear = 0
-    | SmoothStep = 1
-
 up type StateDef = {
     clip_idx: i32 = 0,
     wrap: ap.WrapMode = ap.WrapMode.Loop,
@@ -346,7 +369,7 @@ up type TransitionDef = {
     exit_start: f64 = 0.0,  // normalized [0, 1]
     exit_end: f64 = 1.0,
     duration: f64 = 0.2,
-    ease: EaseKind = EaseKind.SmoothStep,
+    ease: ease.Ease = ease.Ease.Smooth,
 }
 
 up type ControllerDef = {
@@ -398,7 +421,7 @@ up type ControllerState = {
     in_fade: bool = false,
     fade_elapsed: f64 = 0.0,
     fade_duration: f64 = 0.0,
-    fade_ease: EaseKind = EaseKind.SmoothStep,
+    fade_ease: ease.Ease = ease.Ease.Smooth,
     from_state: i32 = 0,
     from_player: ap.Player = ap.Player {},
     from_cursor: ac.Cursor,
@@ -427,7 +450,7 @@ up fn ControllerState.new(
         in_fade: false,
         fade_elapsed: 0.0,
         fade_duration: 0.0,
-        fade_ease: EaseKind.SmoothStep,
+        fade_ease: ease.Ease.Smooth,
         from_state: initial_state,
         from_player: ap.Player.new(ap.WrapMode.Loop),
         from_cursor: ac.Cursor.new(alloc),
@@ -476,12 +499,6 @@ up fn ControllerState.fire_trigger(self: *ControllerState, idx: i32) {
     self.set_bool(idx, true)
 }
 
-fn eval_ease(kind: EaseKind, u: f64) -> f64 {
-    let x = math.clamp(u, 0.0, 1.0)
-    if kind == EaseKind.SmoothStep { return x * x * (3.0 - 2.0 * x) }
-    return x
-}
-
 fn check_condition(def: *ControllerDef, st: *ControllerState, tr: TransitionDef) -> bool {
     if tr.param_idx < 0 || tr.param_idx as i64 >= def.param_kinds.len { return true }
     let pk = def.param_kinds.ptr[tr.param_idx as i64]
@@ -514,7 +531,7 @@ fn eval_current_pose(
         return
     }
     let u = if st.fade_duration > 1e-9 { st.fade_elapsed / st.fade_duration } else { 1.0 }
-    let alpha = eval_ease(st.fade_ease, u)
+    let alpha = st.fade_ease.at(u)
     st.last_fade_alpha = alpha
     ar.sample_clip_to_pose(cur_clip, rig, &st.cur_cursor, st.cur_player.time, &st.scratch_b)
     if st.use_snapshot_from {
@@ -610,7 +627,7 @@ up fn ControllerState.step(
     if self.in_fade {
         self.fade_elapsed += dt
         let u = if self.fade_duration > 1e-9 { self.fade_elapsed / self.fade_duration } else { 1.0 }
-        let alpha = eval_ease(self.fade_ease, u)
+        let alpha = self.fade_ease.at(u)
         self.last_fade_alpha = alpha
 
         var dummy_ev = [ap.FiredEvent {}; 1]

@@ -130,7 +130,7 @@ impl Refusal {
                 return e.id;
             }
             let id = externs.len();
-            externs.push(IrExtern { id, dll: dll.to_string(), name: name.to_string() });
+            externs.push(IrExtern { id, dll: dll.to_string(), name: name.to_string(), own: None });
             id
         };
         let (std_handle, write_file, exit_process) =

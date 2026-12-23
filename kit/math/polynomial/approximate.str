@@ -1,0 +1,380 @@
+//! A short stand-in for a slow function, and how far off it is at most.
+//!
+//!     let short = approximate.least[7](f, 0.0, 1.0, approximate.Error.Relative)        // 7 numbers, the least greatest error there is
+//!     let y = short.at(x)
+//!     var s = approximate.Series.of(alloc, f, 0.0, 10.0, 1e-12)       // as long as it takes, for f whole
+//!     var q = approximate.quotient(alloc, xs[..], ys[..], 1e-10)      // from values alone, poles and all
+//!
+//! `least` allocates nothing and can be worked out while compiling, for a function that can. Of a function that is even or odd take
+//! `f(sqrt(u))` or `f(sqrt(u)) / sqrt(u)` and put `x * x` for `u`: half as many numbers.
+
+use std.math
+use std.mem
+use kit.math.fourier.cosine
+use kit.math.matrix
+use kit.math.matrix.linear
+use kit.math.matrix.svd
+use kit.math.polynomial
+
+/// What to keep small: the error itself, or beside the function's own size, for which the function may be 0 nowhere in the range.
+up type Error: u8 =
+    | Plain
+    | Relative
+
+/// `c[0] + c[1] u + ...` with `u = x - mid`; `off` the greatest error found over the range, rounding counted.
+up type Short[N: i64] = { c: [N]f64, mid: f64, off: f64 }
+up fn Short.at[N: i64](s: *Short[N], x: f64) -> f64 { return polynomial.at(s.c[..], x - s.mid) }
+
+/// The `N` coefficients whose greatest error over `lo` to `hi` is the least there is (*minimax*, by Remez' exchange). The error then
+/// comes to that same size `N + 1` times with its sign turning. `f` must be smooth but for few places, and is asked some
+/// hundreds of times a round. For up to some 20 coefficients; more lose more by rounding than they gain.
+up fn least[N: i64](f: fn(f64) -> f64, lo: f64, hi: f64, of: Error) -> Short[N] {
+    let fine = hi > lo && N > 0
+    assert(fine)
+    let (mid, half) = (0.5 * (lo + hi), 0.5 * (hi - lo))
+    var out = Short[N] { c: [0.0; N], mid, off: 0.0 }
+    // One place more than there are numbers.
+    var (at, y, size) = ([0.0; N + 1], [0.0; N + 1], [0.0; N + 1])
+    loop i in 0..N + 1 { at[i] = -half * math.cos(math.PI * i as f64 / N as f64) }
+    let count = 24 * (N + 1)
+    var best = math.INF as f64
+    loop _ in 0..40 {
+        // With values off by +e, -e, +e ... at these places, `e` such that a polynomial goes through them all.
+        var weight: [N + 1]f64 = [1.0; N + 1]
+        var (above, below) = (0.0, 0.0)
+        loop i in 0..N + 1 {
+            y[i] = f(mid + at[i])
+            size[i] = if of == Error.Relative { math.abs(y[i]) } else { 1.0 }
+            loop j in 0..N + 1 { if j != i { weight[i] *= half / (at[i] - at[j]) } }
+            above += weight[i] * y[i]
+            below += weight[i] * size[i] * (if (i & 1) == 0 { 1.0 } else { -1.0 })
+        }
+        let e = above / below
+        var c: [N]f64 = [0.0; N]
+        loop i in 0..N { c[i] = y[i] - e * size[i] * (if (i & 1) == 0 { 1.0 } else { -1.0 }) }
+        polynomial.through(c[..], at[0..N])
+        // The greatest error of every stretch where it keeps its sign.
+        var tops: [N + 1]f64 = [0.0; N + 1]
+        var heights: [N + 1]f64 = [0.0; N + 1]
+        var found = 0
+        var (top, height) = (0.0, 0.0)
+        var most = 0.0
+        loop i in 0..count + 1 {
+            let u = -half * math.cos(math.PI * i as f64 / count as f64)
+            let z = f(mid + u)
+            let miss = (polynomial.at(c[..], u) - z) / (if of == Error.Relative { math.abs(z) } else { 1.0 })
+            most = math.max(most, math.abs(miss))
+            let turned = height != 0.0 && (miss > 0.0) != (height > 0.0) && miss != 0.0
+            if turned || i == count {
+                if !turned && math.abs(miss) > math.abs(height) {
+                    height = miss
+                    top = u
+                }
+                // Too many: the lesser end goes.
+                if found == N + 1 {
+                    if math.abs(heights[0]) < math.abs(height) {
+                        loop j in 1..N + 1 {
+                            tops[j - 1] = tops[j]
+                            heights[j - 1] = heights[j]
+                        }
+                        found = N
+                    }
+                }
+                if found < N + 1 {
+                    tops[found] = top
+                    heights[found] = height
+                    found += 1
+                }
+                height = miss
+                top = u
+            } else if math.abs(miss) > math.abs(height) {
+                height = miss
+                top = u
+            }
+        }
+        if most < best {
+            best = most
+            out.c = c
+            out.off = most
+        }
+        // All as high as `e`, or only rounding left.
+        if found < N + 1 || !(most > math.abs(e) * (1.0 + 1e-4)) { break }
+        // Each place to where its stretch is highest, by a parabola through it and its neighbours.
+        loop i in 0..N + 1 {
+            let u = tops[i]
+            let near = math.PI / count as f64
+            let turn = math.acos(math.clamp(-u / half, -1.0, 1.0))
+            at[i] = u
+            if turn < 0.5 * near || turn > math.PI - 0.5 * near { continue }
+            var h: [3]f64 = [0.0, math.abs(heights[i]), 0.0]
+            loop side in 0..2 {
+                let v = -half * math.cos(turn + near * (side * 2 - 1) as f64)
+                let z = f(mid + v)
+                h[side * 2] = (polynomial.at(c[..], v) - z) / (if of == Error.Relative { math.abs(z) } else { 1.0 }) * math.copysign(1.0, heights[i])
+            }
+            let bend = h[0] - 2.0 * h[1] + h[2]
+            if bend < 0.0 { at[i] = -half * math.cos(turn + near * math.clamp(0.5 * (h[0] - h[2]) / bend, -1.0, 1.0)) }
+        }
+    }
+    return out
+}
+
+/// A function over `lo` to `hi` as a sum of Chebyshev's polynomials: nearly the best of its length, and sound at any. `off` is about
+/// how far it is from the function at most.
+up type Series = { lo: f64, hi: f64, c: []f64, off: f64 }
+up fn Series.free(s: *Series, alloc: mem.Allocator) { mem.free_array[f64](alloc, s.c.ptr, s.c.len) }
+/// As many as it takes to come within `off` beside the function's greatest value, up to 4,097. If that is not enough, as where `f` has a
+/// corner or a jump, its own `off` says how far it came.
+up fn Series.of(alloc: mem.Allocator, f: fn(f64) -> f64, lo: f64, hi: f64, off: f64) -> Series {
+    let fine = hi > lo
+    assert(fine)
+    let (mid, half) = (0.5 * (lo + hi), 0.5 * (hi - lo))
+    var next = 16
+    loop {
+        let n = next
+        let row = mem.alloc_array[f64](alloc, n)[0..n]
+        defer mem.free_array[f64](alloc, row.ptr, n)
+        loop i in 0..n { row[i] = f(mid + half * math.cos(math.PI * (2 * i + 1) as f64 / (2 * n) as f64)) }
+        var plan = cosine.Plan.new[f64](alloc, n)
+        defer plan.free()
+        plan.forward(row)
+        var most = 0.0
+        loop i in 0..n {
+            row[i] *= if i == 0 { 1.0 / n as f64 } else { 2.0 / n as f64 }
+            most = math.max(most, math.abs(row[i]))
+        }
+        // From where on all of them together are nothing; it is long enough if that is a good while before the end.
+        var (left, keep) = (0.0, n)
+        loop keep > 1 && left + math.abs(row[keep - 1]) <= 0.5 * off * most {
+            keep -= 1
+            left += math.abs(row[keep])
+        }
+        let enough = keep <= n - n / 8
+        if enough || n == 4096 || !math.is_finite(most) {
+            if !enough {
+                left = 0.0
+                loop i in n - n / 8..n { left = math.max(left, math.abs(row[i]) * n as f64) }
+            }
+            let c = mem.alloc_array[f64](alloc, keep)[0..keep]
+            loop i in 0..keep { c[i] = row[i] }
+            return Series { lo, hi, c, off: math.max(left, 4.0 * math.EPSILON * most) }
+        }
+        next = 2 * n
+    }
+}
+/// The value at `x`, which must lie in the range: outside it grows without bound.
+up fn Series.at(s: *Series, x: f64) -> f64 {
+    let t = (2.0 * x - s.lo - s.hi) / (s.hi - s.lo)
+    let by = 2.0 * t
+    var (y, was) = (0.0, 0.0)
+    var i = s.c.len - 1
+    loop i > 0 {
+        let next = math.fma(by, y, s.c[i] - was)
+        was = y
+        y = next
+        i -= 1
+    }
+    return if s.c.len == 0 { 0.0 } else { math.fma(t, y, s.c[0] - was) }
+}
+/// Its slope, as a series.
+up fn Series.slope(s: *Series, alloc: mem.Allocator) -> Series {
+    let n = s.c.len
+    let c = mem.alloc_array[f64](alloc, math.max(n - 1, 1))[0..math.max(n - 1, 1)]
+    let by = 2.0 / (s.hi - s.lo)
+    var i = c.len - 1
+    loop i >= 0 {
+        c[i] = if i + 1 >= n { 0.0 } else { (if i + 2 < c.len { c[i + 2] } else { 0.0 }) + (2 * (i + 1)) as f64 * s.c[i + 1] }
+        i -= 1
+    }
+    c[0] *= 0.5
+    loop i in 0..c.len { c[i] *= by }
+    return Series { lo: s.lo, hi: s.hi, c, off: s.off * by * (n * n) as f64 }
+}
+/// The area from `lo` to `x`, as a series.
+up fn Series.area(s: *Series, alloc: mem.Allocator) -> Series {
+    let n = s.c.len
+    let c = mem.alloc_array[f64](alloc, n + 1)[0..n + 1]
+    let half = 0.5 * (s.hi - s.lo)
+    let of = fn(c: []f64, i: i64) -> f64 { return if i < c.len { c[i] } else { 0.0 } }
+    var start = 0.0
+    loop i in 1..n + 1 {
+        c[i] = half * ((if i == 1 { 2.0 } else { 1.0 }) * of(s.c, i - 1) - of(s.c, i + 1)) / (2 * i) as f64
+        start += if (i & 1) == 0 { -c[i] } else { c[i] }
+    }
+    c[0] = start
+    return Series { lo: s.lo, hi: s.hi, c, off: 2.0 * half * s.off }
+}
+
+/// One polynomial over another, held by its values at a few places and what each counts there (*barycentric*): sound where
+/// coefficients would not be.
+up type Quotient = { places: []f64, values: []f64, weights: []f64, off: f64 }
+up fn Quotient.free(q: *Quotient, alloc: mem.Allocator) {
+    mem.free_array[f64](alloc, q.places.ptr, q.places.len)
+    mem.free_array[f64](alloc, q.values.ptr, q.values.len)
+    mem.free_array[f64](alloc, q.weights.ptr, q.weights.len)
+}
+fn joined(at: []f64, values: []f64, weights: []f64, x: f64) -> f64 {
+    var (above, below) = (0.0, 0.0)
+    loop i, p in at {
+        if x == p { return values[i] }
+        let w = weights[i] / (x - p)
+        above += w * values[i]
+        below += w
+    }
+    return above / below
+}
+up fn Quotient.at(q: *Quotient, x: f64) -> f64 { return joined(q.places, q.values, q.weights, x) }
+/// From values `ys` at `xs`, in any order and none twice, the shortest quotient that comes within `off` beside the greatest value at all of
+/// them (*AAA*, Nakatsukasa, Sète and Trefethen's). It follows poles, steep places and what goes on without end, where polynomials
+/// fail. With measured values give an `off` above their noise, or it makes poles of the noise. Its own `off` is what it came to.
+up fn quotient(alloc: mem.Allocator, xs: []f64, ys: []f64, off: f64) -> Quotient {
+    let n = xs.len
+    assert(ys.len == n && n > 0)
+    let most = math.max(n / 2, 1)
+    let room = mem.alloc_array[f64](alloc, 3 * most)
+    defer mem.free_array[f64](alloc, room, 3 * most)
+    let (at, values, weights) = (room[0..most], room[most..2 * most], room[2 * most..3 * most])
+    let used = mem.alloc_array[bool](alloc, n)
+    defer mem.free_array[bool](alloc, used, n)
+    var (whole, mean) = (0.0, 0.0)
+    loop i in 0..n {
+        used[i] = false
+        whole = math.max(whole, math.abs(ys[i]))
+        mean += ys[i] / n as f64
+    }
+    var (far, worst) = (0, 0.0)
+    loop i in 0..n { if math.abs(ys[i] - mean) >= worst {
+        worst = math.abs(ys[i] - mean)
+        far = i
+    } }
+    var count = 0
+    loop {
+        // Where it was furthest off it is held next; what the places count is what makes the rest least.
+        at[count] = xs[far]
+        values[count] = ys[far]
+        used[far] = true
+        count += 1
+        weights[0] = 1.0
+        if count > 1 {
+            var m = matrix.Matrix.new[f64](alloc, n - count, count)
+            defer m.free(alloc)
+            var row = 0
+            loop i in 0..n { if !used[i] {
+                loop j in 0..count { m.set(row, j, (ys[i] - values[j]) / (xs[i] - at[j])) }
+                row += 1
+            } }
+            var s = svd.Svd.of(alloc, m)
+            defer s.free(alloc)
+            loop j in 0..count { weights[j] = s.v.get(j, count - 1) }
+        }
+        worst = 0.0
+        loop i in 0..n { if !used[i] {
+            let miss = math.abs(ys[i] - joined(at[0..count], values[0..count], weights[0..count], xs[i]))
+            if !(miss <= worst) {
+                worst = miss
+                far = i
+            }
+        } }
+        if worst <= off * whole || count == most || n - count <= count { break }
+    }
+    let keep = fn(alloc: mem.Allocator, x: []f64) -> []f64 {
+        let to = mem.alloc_array[f64](alloc, x.len)[0..x.len]
+        loop i, y in x { to[i] = y }
+        return to
+    }
+    return Quotient { places: keep(alloc, at[0..count]), values: keep(alloc, values[0..count]), weights: keep(alloc, weights[0..count]), off: worst }
+}
+
+/// `top` over `bottom`, `bottom[0]` being 1, which begins with the same powers as `c`, as long as both together less one (*Padé's*):
+/// it often goes on far past where the sum of powers ends. False where there is no one such.
+up fn pade(alloc: mem.Allocator, top: []f64, bottom: []f64, c: []f64) -> bool {
+    let (m, n) = (top.len - 1, bottom.len - 1)
+    assert(m >= 0 && n >= 0 && c.len == m + n + 1)
+    bottom[0] = 1.0
+    if n > 0 {
+        var a = matrix.Matrix.new[f64](alloc, n, n)
+        defer a.free(alloc)
+        loop i in 0..n {
+            loop j in 0..n { if m + i - j >= 0 { a.set(i, j, c[m + i - j]) } }
+            bottom[i + 1] = -c[m + i + 1]
+        }
+        let found = linear.Lu.of(alloc, a)
+        if found == null { return false }
+        var l = found
+        defer l.free(alloc)
+        l.solve(bottom[1..])
+    }
+    loop i in 0..m + 1 {
+        top[i] = 0.0
+        loop j in 0..math.min(i, n) + 1 { top[i] = math.fma(bottom[j], c[i - j], top[i]) }
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.testing
+
+test fn grow(x: f64) -> f64 { return math.exp(x) }
+test fn wave(x: f64) -> f64 { return math.sin(20.0 * x) * math.exp(-x) }
+test fn bell(x: f64) -> f64 { return 1.0 / (1.0 + 25.0 * x * x) }
+
+test "the least greatest error" {
+    // e^x by a line over -1 to 1: slope sinh 1, and off by 0.2788 at three places.
+    var line = least[2](grow, -1.0, 1.0, Error.Plain)
+    assert(math.abs(line.c[1] - math.sinh(1.0)) < 1e-6 && math.abs(line.off - 0.27880158) < 1e-7)
+    // A known one: e^x of degree 5 over -1 to 1.
+    var five = least[6](grow, -1.0, 1.0, Error.Plain)
+    assert(math.abs(five.off - 4.5205e-5) < 1e-8)
+    var close = least[9](grow, 0.0, 0.5, Error.Relative)
+    loop i in 0..101 {
+        let x = i as f64 * 0.005
+        assert(math.abs(close.at(x) / math.exp(x) - 1.0) <= close.off * 1.001)
+    }
+    assert(close.off < 1e-13)
+    // What is one already.
+    var same = least[4](fn(x: f64) -> f64 { return 1.0 + x * x * x }, 1.0, 2.0, Error.Plain)
+    assert(same.off < 1e-14)
+}
+test "series" {
+    let alloc = &testing.alloc
+    var s = Series.of(alloc, wave, 0.0, 3.0, 1e-13)
+    defer s.free(alloc)
+    var (d, a) = (s.slope(alloc), s.area(alloc))
+    defer d.free(alloc)
+    defer a.free(alloc)
+    assert(s.c.len < 90 && s.off < 1e-12)
+    loop i in 0..61 {
+        let x = i as f64 * 0.05
+        assert(math.abs(s.at(x) - wave(x)) < 1e-13)
+        assert(math.abs(d.at(x) - math.exp(-x) * (20.0 * math.cos(20.0 * x) - math.sin(20.0 * x))) < 1e-10)
+        // (20 - e^-x (sin 20x + 20 cos 20x)) / 401
+        assert(math.abs(a.at(x) - (20.0 - math.exp(-x) * (math.sin(20.0 * x) + 20.0 * math.cos(20.0 * x))) / 401.0) < 1e-14)
+    }
+    var corner = Series.of(alloc, fn(x: f64) -> f64 { return math.abs(x) }, -1.0, 1.0, 1e-12)
+    defer corner.free(alloc)
+    assert(corner.off > 1e-6)
+}
+test "quotients" {
+    let alloc = &testing.alloc
+    var (xs, ys) = ([0.0; 201], [0.0; 201])
+    loop i in 0..201 {
+        xs[i] = i as f64 * 0.01 - 1.0
+        ys[i] = math.tan(3.0 * xs[i])
+    }
+    var q = quotient(alloc, xs[..], ys[..], 1e-12)
+    defer q.free(alloc)
+    assert(q.places.len < 14)
+    // Past the pole and beyond the values too.
+    assert(math.abs(q.at(0.523) - math.tan(1.569)) < 1e-6 && math.abs(q.at(1.02) - math.tan(3.06)) < 1e-8)
+    loop i in 0..201 { ys[i] = bell(xs[i]) }
+    var b = quotient(alloc, xs[..], ys[..], 1e-13)
+    defer b.free(alloc)
+    assert(b.places.len == 3 && math.abs(b.at(0.1234) - bell(0.1234)) < 1e-14)
+    // e^x: (1 + x / 2 + x^2 / 12) over its mirror.
+    var (top, bottom) = ([0.0; 3], [0.0; 3])
+    assert(pade(alloc, top[..], bottom[..], [1.0, 1.0, 0.5, 1.0 / 6.0, 1.0 / 24.0][..]))
+    assert(math.abs(top[1] - 0.5) < 1e-15 && math.abs(top[2] - 1.0 / 12.0) < 1e-15 && math.abs(bottom[1] + 0.5) < 1e-15 && math.abs(bottom[2] - 1.0 / 12.0) < 1e-15)
+}

@@ -361,7 +361,7 @@ fn cost(f: &IrFn, stops: &Stops) -> Cost {
     }
     if !returns || cold > COLD {
         Cost::Never
-    } else if f.instead == Some(crate::builtins::Instead::WrittenIn) {
+    } else if f.instead.is_some_and(|i| i.written_in()) {
         Cost::At(0)
     } else {
         Cost::At(total)

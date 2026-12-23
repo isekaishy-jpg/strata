@@ -1,0 +1,268 @@
+//! Where a function is 0: one equation, or as many as there are unknowns.
+//!
+//!     let x = root.between(fn(x: f64) -> f64 { return math.cos(x) - x }, 0.0, 1.0)        // null if both ends are on one side
+//!     let y = root.by_slope(kepler, 0.0, 3.0)                                             // a function of `Dual`s: fewer questions
+//!     let z = root.system(circles, [1.0, 1.0])
+//!
+//! A function is any that takes and gives what is asked for, or the address of one's own type with a method by that name where it
+//! needs data beside `x`; type and method must be `up` then. Of a polynomial `kit.math.polynomial` finds all.
+
+use std.math
+use std.mem
+use std.vec
+use kit.math.number.dual
+use kit.math.matrix.small
+
+// What makes a plain function answer as a type with the method does.
+fn at[X, Y](f: fn(X) -> Y, x: X) -> Y { return f(x) }
+fn slope_at(f: fn(dual.Dual[1]) -> dual.Dual[1], x: f64) -> (f64, f64) { return dual.slope(f, x) }
+fn slopes_at[N: i64](f: fn([N]dual.Dual[N]) -> [N]dual.Dual[N], x: [N]f64) -> ([N]f64, [N][N]f64) {
+    var v: [N]dual.Dual[N] = [dual.constant[N](0.0); N]
+    loop i in 0..N { v[i] = dual.variable[N](x[i], i) }
+    let y = f(v)
+    var (values, slopes) = ([0.0; N], [[0.0; N]; N])
+    loop i in 0..N {
+        values[i] = y[i].x
+        loop j in 0..N { slopes[j][i] = y[i].d[j] }
+    }
+    return (values, slopes)
+}
+
+// Never this many are asked.
+let MOST_STEPS: i64 = 400
+
+// Halfway between; after 60 times, when it must be that they lie many powers of 2 apart, halfway between their powers, as plain
+// halving would need up to 2,000.
+fn halfway(a: f64, b: f64, turn: i64) -> f64 {
+    let middle = 0.5 * a + 0.5 * b
+    if turn < 60 { return middle }
+    if a < 0.0 && b > 0.0 || a > 0.0 && b < 0.0 { return 0.0 }
+    let (x, y) = (math.max(math.abs(a), math.min_positive[f64]()), math.max(math.abs(b), math.min_positive[f64]()))
+    return if x < 0.25 * y || y < 0.25 * x { math.copysign(math.sqrt(x) * math.sqrt(y), a + b) } else { middle }
+}
+
+/// Where `f`, by `at(x) -> f64`, is 0 between `lo` and `hi`, to the last digit; null if both ends are on one side of 0, or one is
+/// not a number. It never asks outside and always ends; where `f` jumps past 0 it gives the jump. Some ten questions for most
+/// (Chandrupatla's: a curve through the last three where that is sound, else halving).
+up fn between[F](f: F, lo: f64, hi: f64) -> ?f64 {
+    // `a` is the last asked, `b` on the other side of 0, `c` the one before.
+    var (a, b, c) = (hi, lo, lo)
+    var (fa, fb) = (f.at(a), f.at(b))
+    var fc = fb
+    if fa == 0.0 { return a }
+    if fb == 0.0 { return b }
+    if !(fa < 0.0 && fb > 0.0) && !(fa > 0.0 && fb < 0.0) { return null }
+    var t = 0.5
+    loop turn in 0..MOST_STEPS {
+        let x = if t == 0.5 || turn >= 60 { halfway(a, b, turn) } else { a + t * (b - a) }
+        let y = f.at(x)
+        if (y > 0.0) == (fa > 0.0) {
+            c = a
+            fc = fa
+        } else {
+            c = b
+            fc = fb
+            b = a
+            fb = fa
+        }
+        a = x
+        fa = y
+        if y == 0.0 { return x }
+        let nearer = if math.abs(fa) < math.abs(fb) { a } else { b }
+        let least = (math.EPSILON * math.abs(nearer) + math.min_positive[f64]()) / math.abs(b - a)
+        if least >= 0.5 || 0.5 * a + 0.5 * b == a || 0.5 * a + 0.5 * b == b { return nearer }
+        let (p, q) = ((a - b) / (c - b), (fa - fb) / (fc - fb))
+        t = 0.5
+        if q * q < p && (1.0 - q) * (1.0 - q) < 1.0 - p { t = fa / (fb - fa) * (fc / (fb - fc)) + (c - a) / (b - a) * (fa / (fc - fa)) * (fb / (fc - fb)) }
+        t = if math.is_nan(t) { 0.5 } else { math.clamp(t, least, 1.0 - least) }
+    }
+    return a
+}
+
+/// As `between`, for an `f` that knows its slope: one of `Dual`s, or a type with `slope_at(x) -> (f64, f64)`, value and slope. Newton's
+/// steps where they go well, which doubles the digits at each, and halving where they do not. Half as many questions, each of which may
+/// cost more.
+up fn by_slope[F](f: F, lo: f64, hi: f64) -> ?f64 {
+    let (at_lo, _) = f.slope_at(lo)
+    let (at_hi, _) = f.slope_at(hi)
+    if at_lo == 0.0 { return lo }
+    if at_hi == 0.0 { return hi }
+    if !(at_lo < 0.0 && at_hi > 0.0) && !(at_lo > 0.0 && at_hi < 0.0) { return null }
+    var below = if at_lo < 0.0 { lo } else { hi }
+    var above = if at_lo < 0.0 { hi } else { lo }
+    var x = lo * 0.5 + hi * 0.5
+    var width = math.abs(hi * 0.5 - lo * 0.5)
+    loop turn in 0..MOST_STEPS {
+        let (y, by) = f.slope_at(x)
+        if y == 0.0 { return x }
+        if y < 0.0 { below = x } else { above = x }
+        let half = halfway(below, above, turn)
+        let newton = x - y / by
+        // Inside what is left, and closing in at least as fast as halving would.
+        let inside = (newton > below) != (newton > above)
+        let next = if inside && math.abs(newton - x) <= width * 0.5 { newton } else { half }
+        width = math.abs(next - x)
+        if next == x || next == below || next == above { return next }
+        x = next
+    }
+    return x
+}
+
+/// One not far from `guess`: looks `step` to both sides, then further each time, until `f` has changed its side, and goes on as `between`.
+/// Null if it has not within 60 times.
+up fn near[F](f: F, guess: f64, step: f64) -> ?f64 {
+    var (lo, hi) = (guess, guess)
+    var (at_lo, at_hi) = (f.at(guess), f.at(guess))
+    if at_lo == 0.0 { return guess }
+    var by = math.abs(step)
+    loop _ in 0..60 {
+        let (l, h) = (lo - by, hi + by)
+        let (y, z) = (f.at(l), f.at(h))
+        if y == 0.0 || (y > 0.0) != (at_lo > 0.0) && !math.is_nan(y) { return between(f, l, lo) }
+        if z == 0.0 || (z > 0.0) != (at_hi > 0.0) && !math.is_nan(z) { return between(f, hi, h) }
+        lo = l
+        hi = h
+        at_lo = y
+        at_hi = z
+        by *= 1.6
+    }
+    return null
+}
+
+/// All from `lo` to `hi` where `f` changes its side between two of `pieces + 1` places as far apart, from the left. Two within one piece are
+/// missed, and where it only touches 0.
+up fn all[F](alloc: mem.Allocator, f: F, lo: f64, hi: f64, pieces: i64) -> vec.Vec[f64] {
+    var out = vec.Vec.new[f64](alloc)
+    var (a, y) = (lo, f.at(lo))
+    if y == 0.0 { out.push(a) }
+    loop i in 1..pieces + 1 {
+        let b = if i == pieces { hi } else { math.lerp(lo, hi, i as f64 / pieces as f64) }
+        let z = f.at(b)
+        if z == 0.0 { out.push(b) } else if y != 0.0 {
+            let x = if (y > 0.0) != (z > 0.0) { between(f, a, b) } else { null }
+            if x != null { out.push(x) }
+        }
+        a = b
+        y = z
+    }
+    return out
+}
+
+/// Where several are 0 at once. `left` is the length of what they still are there; `done` whether that is as near 0 as rounding lets it
+/// come or was no longer worth a step.
+up type Met[N: i64] = { x: [N]f64, left: f64, steps: i64, done: bool }
+
+/// `N` equations of `N` unknowns, from `start` on: a function from `[N]Dual[N]` to as many, or a type with
+/// `slopes_at(x) -> ([N]f64, [N][N]f64)`, the values and for each unknown a column of slopes. Newton's steps, shortened where the whole
+/// step would not bring it nearer. It finds one not far from `start` or comes to rest where there is none, and says so by `done`.
+up fn system[F, N: i64](f: F, start: [N]f64) -> Met[N] {
+    var out = Met[N] { x: start, left: 0.0, steps: 0, done: false }
+    var (y, slopes) = f.slopes_at(start)
+    out.left = math.sqrt(math.dot(y, y))
+    loop _ in 0..200 {
+        if out.left == 0.0 {
+            out.done = true
+            return out
+        }
+        let found = small.Lu.of(slopes)
+        if found == null { return out }
+        var l = found
+        let step = l.solve(y)
+        // Shorter by half until it is nearer than it was: at the end that fails only for lack of digits.
+        var by = 1.0
+        var moved = false
+        loop by > 1e-10 {
+            let next = out.x - step * [by; N]
+            let (z, s) = f.slopes_at(next)
+            let left = math.sqrt(math.dot(z, z))
+            out.steps += 1
+            if left < out.left * (1.0 - 1e-4 * by) {
+                out.x = next
+                out.left = left
+                y = z
+                slopes = s
+                moved = true
+                break
+            }
+            by *= 0.5
+            // A whole step of nothing beside where it is.
+            if math.sqrt(math.dot(step, step)) <= 1e-14 * math.sqrt(math.dot(out.x, out.x)) { break }
+        }
+        if !moved {
+            out.done = math.sqrt(math.dot(step, step)) <= 1e-7 * (math.sqrt(math.dot(out.x, out.x)) + 1e-300)
+            return out
+        }
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use kit.math.number.ulp
+
+test fn falling(t: dual.Dual[1]) -> dual.Dual[1] { return t.mul(t).times(-4.905).plus(20.0) }
+test fn kepler(e: dual.Dual[1]) -> dual.Dual[1] { return e.sub(e.sin().times(0.9)).plus(-0.4) }
+test fn flat(x: dual.Dual[1]) -> dual.Dual[1] { return x.plus(-2.0).powf(3.0) }
+test fn far_off(x: dual.Dual[1]) -> dual.Dual[1] { return x.atan().plus(-1.0e-3) }
+test fn never(x: dual.Dual[1]) -> dual.Dual[1] { return x.mul(x).plus(1.0) }
+test fn stepped(x: dual.Dual[1]) -> dual.Dual[1] { return dual.constant[1](if x.x < 0.3 { -1.0 } else { 1.0 }) }
+test var asked: i64 = 0
+test fn counted(x: dual.Dual[1]) -> dual.Dual[1] {
+    asked += 1
+    return x.mul(x).plus(-2.0)
+}
+// The same without slopes.
+test var now: fn(dual.Dual[1]) -> dual.Dual[1] = falling
+test fn plain(x: f64) -> f64 { return dual.slope(now, x).0 }
+
+test fn both_ways(f: fn(dual.Dual[1]) -> dual.Dual[1], lo: f64, hi: f64, want: f64, off: f64) {
+    now = f
+    let (x, y) = (by_slope(f, lo, hi), between(plain, lo, hi))
+    assert(x != null && y != null)
+    assert(math.abs(x - want) <= off && math.abs(y - want) <= off)
+}
+
+test "with slopes and without" {
+    both_ways(falling, 0.0, 10.0, math.sqrt(20.0 / 4.905), 1e-15)
+    both_ways(falling, 10.0, 0.0, math.sqrt(20.0 / 4.905), 1e-15)
+    both_ways(flat, 0.0, 5.0, 2.0, 1e-5)
+    both_ways(far_off, -1.0e9, 3.0e8, math.tan(1.0e-3), 1e-18)
+    both_ways(stepped, 0.0, 1.0, 0.3, 1e-15)
+    both_ways(flat, 2.0, 5.0, 2.0, 0.0)
+    both_ways(flat, 0.0, 2.0, 2.0, 0.0)
+    assert(by_slope(never, -5.0, 5.0) == null && by_slope(falling, 0.0, 1.0) == null && by_slope(counted, math.NAN, 5.0) == null)
+    let e = by_slope(kepler, 0.0, 3.0)
+    assert(e != null)
+    assert(math.abs(e - 0.9 * math.sin(e) - 0.4) < 1e-15)
+    asked = 0
+    now = counted
+    let x = between(plain, 0.0, 100.0)
+    assert(x != null && math.abs(x - math.sqrt(2.0)) < 3e-16 && asked < 20)
+    asked = 0
+    let y = by_slope(counted, 0.0, 100.0)
+    assert(y != null && ulp.within(y, math.sqrt(2.0), 1) && asked < 15)
+    // As wide as floats go.
+    let wide = between(fn(x: f64) -> f64 { return x - 1e-200 }, -1e308, 1e308)
+    assert(wide != null && math.abs(wide / 1e-200 - 1.0) < 1e-15)
+}
+test "from a guess, and all" {
+    let x = near(fn(x: f64) -> f64 { return math.ln(x) - 3.0 }, 1.0, 0.1)
+    assert(x != null && math.abs(x - math.exp(3.0)) < 1e-14)
+    assert(near(fn(x: f64) -> f64 { return x * x + 1.0 }, 1.0, 0.1) == null)
+    var s = all(&testing.alloc, fn(x: f64) -> f64 { return math.sin(x) }, 0.0, 20.0, 37)
+    defer s.free()
+    assert(s.len == 7)
+    loop i, x in s.slice() { assert(math.abs(x - math.PI * i as f64) < 1e-14) }
+}
+
+// A circle of 2 around 0 and a hyperbola.
+test fn circles(v: [2]dual.Dual[2]) -> [2]dual.Dual[2] { return [v[0].mul(v[0]).add(v[1].mul(v[1])).plus(-4.0), v[0].mul(v[1]).plus(-1.0)] }
+test fn apart(v: [2]dual.Dual[2]) -> [2]dual.Dual[2] { return [v[0].mul(v[0]).add(v[1].mul(v[1])).plus(1.0), v[0].sub(v[1])] }
+test "several at once" {
+    let m = system(circles, [2.0, 0.3])
+    assert(m.done && math.abs(m.x[0] * m.x[0] + m.x[1] * m.x[1] - 4.0) < 1e-14 && math.abs(m.x[0] * m.x[1] - 1.0) < 1e-14)
+    assert(!system(apart, [2.0, 0.3]).done)
+}

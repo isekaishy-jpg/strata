@@ -1,6 +1,6 @@
 //! What a test may ask for (REFERENCE.md §11): an allocator that checks every block comes back
-//! at the size it was given out, a folder of the test's own, output compared with a file of
-//! expected output, and fixtures read from the project.
+//! at the size it was given out, a folder of the test's own, made-up inputs, and fixtures read
+//! from the project.
 //!
 //! - `testing.alloc`, used as `&testing.alloc` wherever a `mem.Allocator` goes, keeps each
 //!   block's size beside it. A free or resize at another size stops the test at once, naming
@@ -9,10 +9,12 @@
 //!   ends, so a block freed twice is told as such. Only the tests that use it pay for the checks.
 //! - `temp_dir()` gives a folder for the test alone, removed when the test passes and kept, and
 //!   named by `strata test`, when it fails.
-//! - `expect_output(name, got)` compares `got` with `tests/expected/<file>/<name>.txt`, `<file>`
-//!   being the test file's name without `.str`; a difference fails the test, showing the first
-//!   line that differs. `strata test --update` writes `got` there instead, to be reviewed as any
-//!   change is.
+//! - `out(s)` and `printed()` gather what would be printed, to compare with text in the test.
+//! - `near(a, b, within)` compares two floats.
+//! - `check(property, runs)` tries a property on many made-up inputs, and fails the test with the
+//!   smallest it is false for.
+//! - `rounds()` is what a `bench` loops over, and `keep(&x)` holds the compiler to working `x` out.
+//! - `skip(why)` ends the test where it stands, neither passed nor failed.
 //! - `fixture(path)` reads a file named as the project names it (a test's working folder is
 //!   the project's root) and tells `strata test` the test depends on it.
 //!
@@ -24,10 +26,14 @@ use std.assertion
 use std.atomic
 use std.buf
 use std.env
+use std.fmt
 use std.fs
 use std.io
 use std.mem
-use std.str
+use std.reflect
+use std.testrun
+use std.time
+use std.vec
 test use std.sync
 
 // A block's header: its size in the word just below it, the padding before it (at least a
@@ -146,30 +152,26 @@ fn kept() -> *mem.Arena {
     panic("std.testing has no memory")
 }
 
-// What a run says through the environment, read once a test: where folders go, the test file's
-// name, and whether to write expected output.
-var settings_read: bool = false
+// Where the tests' folders go, asked for once a test.
 var base_dir: ?str = null
-var test_file: ?str = null
-var update: bool = false
 
 // The test running now, and the folder it has made.
 var current: i64 = 0
 var dir_path: ?str = null
 
-// Give it all back, and let the settings be read again.
+// Give it all back.
 fn give_back() {
     match own {
         &arena => arena.destroy()
         null => {}
     }
     own = null
-    settings_read = false
+    base_dir = null
     dir_path = null
 }
 
 // `b`'s text in a block of its own, kept while the test runs; `b` is freed.
-fn keep(b: *buf.ByteBuf) -> str {
+fn own_text(b: *buf.ByteBuf) -> str {
     let text = b.peek_str()
     let n = text.len
     let at = mem.alloc_bytes(kept(), n + 1)
@@ -180,31 +182,51 @@ fn keep(b: *buf.ByteBuf) -> str {
     return at[0..n] as str
 }
 
-// Read the settings, if not yet read.
-fn read_settings() {
-    if settings_read { return }
-    settings_read = true
-    test_file = env.get("STRATA_TEST_FILE", kept()) catch { null }
-    let asked = env.get("STRATA_TEST_UPDATE", kept()) catch { null }
-    update = asked != null
-    base_dir = env.get("STRATA_TEST_TEMP", kept()) catch { null }
-    if base_dir == null {
-        // Run on its own: a folder of this run's under the system's temporary folder.
-        var b = buf.ByteBuf.new(&mem.heap, 64)
-        let tmp = fs.temp_dir(kept()) catch { "." }
-        let _ = b.write_str(tmp)
-        if tmp.len > 0 && tmp[tmp.len - 1] != '\\' {
-            b.write_byte('\\')
-        }
-        let _ = b.write_str("strata_tests_")
-        io.write_u64(&b, env.pid() as u64)
-        base_dir = keep(&b)
+// Where the tests' folders go: where `strata test` says, or, for a program run on its own, a
+// folder of this run's under the system's temporary folder.
+fn folders() -> str {
+    let known = base_dir
+    if known != null { return known }
+    let told = env.get("STRATA_TEST_TEMP", kept()) catch { null }
+    if told != null {
+        base_dir = told
+        return told
     }
+    var b = buf.ByteBuf.new(&mem.heap, 64)
+    let tmp = fs.temp_dir(kept()) catch { "." }
+    let _ = b.write_str(tmp)
+    if tmp.len > 0 && tmp[tmp.len - 1] != '\\' {
+        b.write_byte('\\')
+    }
+    let _ = b.write_str("strata_tests_")
+    io.write_u64(&b, env.pid() as u64)
+    let made = own_text(&b)
+    base_dir = made
+    return made
 }
 
 // What a test gathers of what it would print, to compare with what it should print.
 var printed_bytes: [1048576]u8 = [0; 1048576]
 var printed_len: i64 = 0
+
+// The least time a run of rounds takes, in nanoseconds: far above what the clock can tell.
+let RUN_NS: i64 = 2000000
+
+// How many runs are timed: half of them lie between the sixth fastest and the sixteenth.
+let RUNS: i64 = 21
+
+// The bench running now: whether it is timed, the rounds of a run, whether that is settled, when the
+// run began, and the runs so far, the fastest first.
+type Runs = {
+    timed: bool,
+    turns: i64 = 0,
+    settled: bool = false,
+    began: i64 = 0,
+    count: i64 = 0,
+    took: [RUNS]i64 = [0; RUNS],
+}
+
+var runs: ?Runs = null
 
 /// Called by the compiler before test `index` of a program that uses this module.
 up fn begin_test(index: i64) {
@@ -214,6 +236,7 @@ up fn begin_test(index: i64) {
     alloc.bytes = 0
     give_back()
     printed_len = 0
+    runs = null
 }
 
 /// Gather `s` as printed by the test: `printed` gives everything gathered since it was last
@@ -262,6 +285,14 @@ up fn printed() -> str {
     return s as str
 }
 
+// Remove the test's folder, if it made one.
+fn remove_folder() {
+    let made = dir_path
+    if made != null {
+        let _ = fs.remove_dir_all(made, kept()) catch { }
+    }
+}
+
 /// Called by the compiler after a test that returned: blocks of `testing.alloc` not given back
 /// fail it, and its folder is removed.
 up fn end_test() {
@@ -275,11 +306,16 @@ up fn end_test() {
         let _ = w.write_str(" bytes, not given back by the end of the test\n")
         assertion.stop()
     }
-    let made = dir_path
-    if made != null {
-        let _ = fs.remove_dir_all(made, kept()) catch { }
-    }
+    remove_folder()
     give_back()
+}
+
+/// End the test here, neither passed nor failed, and say why: `testing.skip("no sound device
+/// here")`. As after a `panic`, nothing runs after it, deferred statements neither. It is tried
+/// again at the next `strata test`, whatever is kept of the tests that passed.
+up fn skip(why: str) {
+    remove_folder()
+    testrun.skip(why)
 }
 
 // Stop the test, saying `what` about `path`.
@@ -298,15 +334,11 @@ fn fail_at(what: str, path: str) {
 up fn temp_dir() -> str {
     let made = dir_path
     if made != null { return made }
-    read_settings()
-    let base = base_dir
     var b = buf.ByteBuf.new(&mem.heap, 64)
-    if base != null {
-        let _ = b.write_str(base)
-    }
+    let _ = b.write_str(folders())
     b.write_byte('\\')
     io.write_i64(&b, current)
-    let path = keep(&b)
+    let path = own_text(&b)
     // Left by an earlier run that failed: started again empty.
     if fs.exists(path) {
         let _ = fs.remove_dir_all(path, kept()) catch { }
@@ -314,67 +346,6 @@ up fn temp_dir() -> str {
     let _ = fs.mkdir_all(path) catch { fail_at("could not make the folder", path) }
     dir_path = path
     return path
-}
-
-// `tests/expected/<file>/<name>.txt`.
-fn expected_path(name: str) -> str {
-    read_settings()
-    let file = test_file
-    var b = buf.ByteBuf.new(&mem.heap, 64 + name.len)
-    let _ = b.write_str("tests\\expected\\")
-    if file != null {
-        let _ = b.write_str(file)
-    }
-    b.write_byte('\\')
-    let _ = b.write_str(name)
-    let _ = b.write_str(".txt")
-    return keep(&b)
-}
-
-/// Compare `got` with the expected output named `name`, failing the test at the first line
-/// that differs; with `strata test --update`, write `got` as the expected output instead.
-up fn expect_output(name: str, got: str) {
-    let path = expected_path(name)
-    if update {
-        let folder = path[0..(path.len - name.len - 5)]
-        let _ = fs.mkdir_all(folder) catch { fail_at("could not make the folder", folder) }
-        let _ = fs.write_file(path, ^got[..]) catch {
-            fail_at("could not write", path)
-            0
-        }
-        return
-    }
-    let want = fs.read_text(path, kept()) catch {
-        let w = assertion.out()
-        let _ = w.write_str("testing: there is no expected output at ")
-        let _ = w.write_str(path)
-        let _ = w.write_str("; run `strata test --update` to write it\n")
-        assertion.stop()
-        ""
-    }
-    var a = str.lines(want)
-    var b = str.lines(got)
-    var line: i64 = 1
-    loop {
-        let w = a.next()
-        let g = b.next()
-        if w == null && g == null { return }
-        let same = w != null && g != null && w == g
-        if !same {
-            let out = assertion.out()
-            let _ = out.write_str("testing: the output differs from ")
-            let _ = out.write_str(path)
-            let _ = out.write_str(" at line ")
-            io.write_i64(out, line)
-            let _ = out.write_str("\n    expected: ")
-            let _ = out.write_str(if w != null { w } else { "(the end)" })
-            let _ = out.write_str("\n    got:      ")
-            let _ = out.write_str(if g != null { g } else { "(the end)" })
-            let _ = out.write_str("\nrun `strata test --update` to keep the new output\n")
-            assertion.stop()
-        }
-        line += 1
-    }
 }
 
 /// The contents of the file at `path`, named from the project's root; a file that cannot be
@@ -390,6 +361,474 @@ up fn fixture(path: str) -> []u8 {
     return fs.read_file(path, kept()) catch {
         fail_at("could not read the fixture", path)
         ""
+    }
+}
+
+/// Whether two floats are within `within` of each other, that much included. A NaN is near nothing,
+/// and an infinity near itself.
+up fn near[T](a: T, b: T, within: T) -> bool {
+    return a == b || (if a < b { b - a } else { a - b }) <= within
+}
+
+// ---------------------------------------------------------------------------------
+// Made-up inputs
+// ---------------------------------------------------------------------------------
+
+// The most choices a source makes before the run is given up as too big.
+let MAX_CHOICES: i64 = 10000
+
+/// Where a property's values come from (`check`). Each is made from a list of choices, a number
+/// from 0 to a bound each: random ones while a failure is looked for, then the same again and
+/// smaller ones, as a smaller choice gives a simpler value.
+up type Source = {
+    made: vec.Vec[u64],
+    prefix: []u64,
+    rng: u64,
+    random: bool,
+    // Asked for more than `MAX_CHOICES`: the run does not count.
+    over: bool,
+    // Where the values are written down as they are given, when they are to be shown.
+    shown: ?io.Writer,
+    /// For what the property makes besides: given back when it returns.
+    arena: mem.Arena,
+}
+
+fn Source.make(prefix: []u64, rng: u64, random: bool, alloc: mem.Allocator) -> Source {
+    return Source { made: vec.Vec.new[u64](alloc), prefix: prefix, rng: rng, random: random, over: false, shown: null, arena: mem.Arena.new(alloc) }
+}
+
+fn next_random(state: *u64) -> u64 {
+    state.* = state.* +% 0x9E37_79B9_7F4A_7C15
+    var z = state.*
+    z = (z ^ (z >> 30)) *% 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) *% 0x94D0_49BB_1331_11EB
+    return z ^ (z >> 31)
+}
+
+// The next choice, from 0 to `bound`, both included.
+fn Source.next(self: *Source, bound: u64) -> u64 {
+    let i = self.made.len
+    if i >= MAX_CHOICES {
+        self.over = true
+        return 0
+    }
+    var v: u64 = 0
+    if i < self.prefix.len {
+        v = self.prefix[i]
+        if v > bound { v = bound }
+    } else if self.random {
+        let r = next_random(&self.rng)
+        v = if bound == 0xFFFF_FFFF_FFFF_FFFF { r } else { r % (bound + 1) }
+    }
+    self.made.push(v)
+    return v
+}
+
+// Write down a value given to the property.
+fn show[T](self: *Source, value: *T) {
+    match self.shown {
+        w => {
+            let _ = w.write_str("    ")
+            fmt.write_flat(w, reflect.of(value))
+            let _ = w.write_str("\n")
+        }
+        null => {}
+    }
+}
+
+fn Source.number(self: *Source, lo: i64, hi: i64) -> i64 {
+    if lo >= 0 {
+        return lo +% (self.next((hi as u64) -% (lo as u64)) as i64)
+    }
+    if hi <= 0 {
+        return hi -% (self.next((hi as u64) -% (lo as u64)) as i64)
+    }
+    if self.next(1) == 1 {
+        return 0 -% (self.next((0 -% lo) as u64) as i64)
+    }
+    return self.next(hi as u64) as i64
+}
+
+/// A number from 0 to `bound`, both included: what a value of another kind is made from.
+up fn Source.choice(self: *Source, bound: u64) -> u64 {
+    var v = self.next(bound)
+    show(self, &v)
+    return v
+}
+
+/// A number from `lo` to `hi`, both included, nearer zero for smaller choices.
+up fn Source.int(self: *Source, lo: i64, hi: i64) -> i64 {
+    var v = self.number(lo, hi)
+    show(self, &v)
+    return v
+}
+
+up fn Source.boolean(self: *Source) -> bool {
+    var v = self.next(1) == 1
+    show(self, &v)
+    return v
+}
+
+/// Whether a collection being made takes one more element: smaller choices end it sooner, and
+/// random ones go on seven times in eight, so about seven elements on average.
+up fn Source.more(self: *Source) -> bool {
+    return self.next(7) != 0
+}
+
+/// Up to `max_len` bytes from `alphabet`, earlier bytes for smaller choices; none from an empty
+/// alphabet.
+up fn Source.text(self: *Source, alphabet: str, max_len: i64) -> str {
+    let buf = mem.alloc_bytes(&self.arena, max_len + 1)
+    var n: i64 = 0
+    loop alphabet.len > 0 && n < max_len && self.more() {
+        buf[n] = alphabet[self.next((alphabet.len - 1) as u64) as i64]
+        n += 1
+    }
+    var made = buf[0..n] as str
+    show(self, &made)
+    return made
+}
+
+/// Up to `max_len` numbers from `lo` to `hi`.
+up fn Source.ints(self: *Source, lo: i64, hi: i64, max_len: i64) -> []i64 {
+    let buf = mem.alloc_array[i64](&self.arena, max_len + 1)
+    var n: i64 = 0
+    loop n < max_len && self.more() {
+        buf[n] = self.number(lo, hi)
+        n += 1
+    }
+    var made = buf[0..n]
+    show(self, &made)
+    return made
+}
+
+/// A property: whether it holds for the values it makes from the source.
+up type Property = fn(*Source) -> bool
+
+// What was found: the shrunk choices the property is false for, how many runs it took to
+// find a failure, and how many smaller failures shrinking found on the way.
+type Found = { choices: vec.Vec[u64], runs: i64, shrinks: i64 }
+
+fn Found.free(self: *Found) {
+    self.choices.free()
+}
+
+// Whether `a` comes before `b`: shorter, or as long and smaller at the first difference.
+fn smaller(a: []u64, b: []u64) -> bool {
+    if a.len != b.len { return a.len < b.len }
+    loop i in 0..a.len {
+        if a[i] != b[i] { return a[i] < b[i] }
+    }
+    return false
+}
+
+// The choices `prop` fails on when replaying `cand` (as many as it used, which may be fewer),
+// or null when it holds or runs over.
+fn fails(prop: Property, cand: []u64, alloc: mem.Allocator) -> ?vec.Vec[u64] {
+    var s = Source.make(cand, 0, false, alloc)
+    let held = prop(&s)
+    s.arena.destroy()
+    if held || s.over {
+        s.made.free()
+        return null
+    }
+    return s.made
+}
+
+// Try `cand` as the new best: kept, and `best` freed, when the property fails on it and what it
+// used is smaller than `best`.
+fn try_shrink(prop: Property, best: *vec.Vec[u64], cand: []u64, alloc: mem.Allocator) -> bool {
+    let got = fails(prop, cand, alloc)
+    if got == null { return false }
+    var used = got
+    if smaller(used.slice(), best.slice()) {
+        best.free()
+        best.* = used
+        return true
+    }
+    used.free()
+    return false
+}
+
+// `best` with `[at, at + n)` taken out (or with `zero`, set to 0), in a list of its own.
+fn edited(best: []u64, at: i64, n: i64, zero: bool, alloc: mem.Allocator) -> vec.Vec[u64] {
+    var out = vec.Vec.new[u64](alloc)
+    loop i in 0..best.len {
+        if i >= at && i < at + n {
+            if zero { out.push(0) }
+        } else {
+            out.push(best[i])
+        }
+    }
+    return out
+}
+
+// Shrink `best` while the property fails; returns how many smaller failures were found.
+fn shrink(prop: Property, best: *vec.Vec[u64], alloc: mem.Allocator) -> i64 {
+    var shrinks: i64 = 0
+    var tries: i64 = 0
+    var improved = true
+    loop improved && tries < 100000 {
+        improved = false
+        var sizes: [4]i64 = [8, 4, 2, 1]
+        // Runs taken out, from the end.
+        loop size in sizes[0..4] {
+            var at = best.len - size
+            loop at >= 0 {
+                var cand = edited(best.slice(), at, size, false, alloc)
+                tries += 1
+                if try_shrink(prop, best, cand.slice(), alloc) {
+                    shrinks += 1
+                    improved = true
+                }
+                cand.free()
+                at -= 1
+                if at > best.len - size { at = best.len - size }
+            }
+        }
+        // Runs set to zero.
+        loop size in sizes[0..4] {
+            var at = best.len - size
+            loop at >= 0 {
+                var nonzero = false
+                loop i in at..at + size {
+                    if best.slice()[i] != 0 { nonzero = true }
+                }
+                if nonzero {
+                    var cand = edited(best.slice(), at, size, true, alloc)
+                    tries += 1
+                    if try_shrink(prop, best, cand.slice(), alloc) {
+                        shrinks += 1
+                        improved = true
+                    }
+                    cand.free()
+                }
+                at -= 1
+                if at > best.len - size { at = best.len - size }
+            }
+        }
+        // Part of a choice moved to one up to four after it: as much as will go, by halves.
+        var from: i64 = 0
+        loop from < best.len {
+            var to = from + 1
+            loop to < best.len && to <= from + 4 {
+                let a = best.slice()[from]
+                let b = best.slice()[to]
+                var lo: u64 = 0
+                var hi = a
+                loop lo < hi {
+                    let d = lo + (hi - lo + 1) / 2
+                    var cand = edited(best.slice(), 0, 0, false, alloc)
+                    if from >= cand.len || to >= cand.len {
+                        cand.free()
+                        break
+                    }
+                    cand.slice()[from] = a - d
+                    cand.slice()[to] = b +% d
+                    tries += 1
+                    if try_shrink(prop, best, cand.slice(), alloc) {
+                        shrinks += 1
+                        improved = true
+                        lo = d
+                    } else {
+                        hi = d - 1
+                    }
+                    cand.free()
+                }
+                to += 1
+            }
+            from += 1
+        }
+        // Each choice as small as it will go, by halves.
+        var i: i64 = 0
+        loop i < best.len {
+            var lo: u64 = 0
+            var hi = best.slice()[i]
+            loop lo < hi {
+                let mid = lo + (hi - lo) / 2
+                var cand = edited(best.slice(), 0, 0, false, alloc)
+                cand.slice()[i] = mid
+                tries += 1
+                if try_shrink(prop, best, cand.slice(), alloc) {
+                    shrinks += 1
+                    improved = true
+                    cand.free()
+                    // `best` may have become shorter: stop with this choice.
+                    if i >= best.len { break }
+                    hi = best.slice()[i]
+                } else {
+                    cand.free()
+                    lo = mid + 1
+                }
+            }
+            i += 1
+        }
+    }
+    return shrinks
+}
+
+// Try `prop` on up to `runs` random sources from `seed`: null if it held on all of them, or what
+// it is false for, shrunk.
+fn search(prop: Property, runs: i64, seed: u64, alloc: mem.Allocator) -> ?Found {
+    var rng = seed
+    loop run in 0..runs {
+        let start = next_random(&rng)
+        var s = Source.make(mem.view[u64](null, 0), start, true, alloc)
+        let holds = prop(&s)
+        s.arena.destroy()
+        if holds || s.over {
+            s.made.free()
+            continue
+        }
+        var best = s.made
+        let shrinks = shrink(prop, &best, alloc)
+        return Found { choices: best, runs: run + 1, shrinks: shrinks }
+    }
+    return null
+}
+
+// What a run starts from unless it is told: the same each time.
+let SEED: u64 = 1
+
+/// `check`, with inputs made from `seed` and not the usual ones.
+up fn check_from(seed: u64, prop: Property, runs: i64) {
+    let found = search(prop, runs, seed, &mem.heap)
+    if found == null { return }
+    var what = found
+    var values = buf.ByteBuf.new(&mem.heap, 64)
+    var s = Source.make(what.choices.slice(), 0, false, &mem.heap)
+    let to: io.Writer = &values
+    s.shown = to
+    let _ = prop(&s)
+    let w = assertion.out()
+    let _ = w.write_str("testing.check: the property is false for\n")
+    let _ = w.write_str(if values.is_empty() { "    (it asked for no value)\n" } else { values.peek_str() })
+    let _ = w.write_str("the smallest found; first at run ")
+    io.write_i64(w, what.runs)
+    let _ = w.write_str(" of ")
+    io.write_i64(w, runs)
+    let _ = w.write_str(", from the seed ")
+    io.write_u64(w, seed)
+    let _ = w.write_str("\n")
+    assertion.stop()
+}
+
+/// Try `prop` on `runs` made-up inputs, and fail the test if it is false for one. What is shown is
+/// the smallest it was found false for: the values it asked its source for, in order.
+///
+/// ```
+/// fn round_trips(src: *testing.Source) -> bool {
+///     let n = src.int(-1_000_000, 1_000_000)
+///     return parsed(printed_form(n)) == n
+/// }
+///
+/// test "a number reads back as written" {
+///     testing.check(round_trips, 1000)
+/// }
+/// ```
+///
+/// The inputs are the same at every run; `check_from` takes another seed for others.
+up fn check(prop: Property, runs: i64) {
+    check_from(SEED, prop, runs)
+}
+
+// ---------------------------------------------------------------------------------
+// Benches
+// ---------------------------------------------------------------------------------
+
+/// What a bench loops over, once, at its own level: `loop i in testing.rounds() { .. }`, `i` being
+/// the number of the round. Only the rounds are timed, by `strata bench`; `strata test` works one.
+///
+/// ```
+/// bench "sort 256 numbers" {
+///     let xs = shuffled(256)
+///     loop _ in testing.rounds() {
+///         var w = xs
+///         sort.quicksort(w[..], by_size)
+///     }
+/// }
+/// ```
+///
+/// Each round takes what it reads from outside as perhaps changed since the last, and what each of
+/// its own statements works out is taken as used, so that nothing timed is left out. What is worked
+/// out deeper, inside a loop or an `if` of the round, and goes nowhere is not: `keep` is for that.
+up fn rounds() {
+}
+
+/// Take the value at `x` as used, and as perhaps changed: the compiler may neither leave out what made
+/// it nor go on as if it knew it. No code.
+up fn keep[T](x: *T) {
+}
+
+// Tell `strata bench` what the runs took: the fastest, the ones a quarter, half and three quarters of
+// the way up, and the rounds in each.
+fn say_runs(r: *Runs) {
+    var b = buf.ByteBuf.new(&mem.heap, 64)
+    defer b.free()
+    let _ = b.write_str("\x02B")
+    loop at in [0, RUNS / 4, RUNS / 2, RUNS - 1 - RUNS / 4][..] {
+        io.write_i64(&b, r.took[at])
+        b.write_byte(' ')
+    }
+    io.write_i64(&b, r.turns)
+    b.write_byte('\n')
+    io.print(b.peek_str())
+}
+
+// How many rounds a bench works next, 0 when it is done, the clock started. The compiler's loop over
+// `rounds()` calls it before each run.
+fn next_run() -> i64 {
+    if runs == null {
+        let asked = env.get("STRATA_BENCH", kept()) catch { null }
+        runs = Runs { timed: asked != null }
+    }
+    match runs {
+        &r => {
+            if r.count == RUNS || (!r.timed && r.turns > 0) {
+                if r.timed { say_runs(r) }
+                return 0
+            }
+            if r.turns == 0 { r.turns = 1 }
+            r.began = time.now_ns()
+            return r.turns
+        }
+        null => return 0
+    }
+}
+
+// A run is over. Until one takes long enough, each says how many rounds the next should have, which
+// also brings the code and its data into the caches.
+fn end_run() {
+    let now = time.now_ns()
+    match runs {
+        &r => {
+            let took = now - r.began
+            if !r.timed { return }
+            if !r.settled {
+                if took >= RUN_NS || r.turns >= (1 << 40) {
+                    r.settled = true
+                    return
+                }
+                // A little past the mark, and never a hundred times as many at once: a run of one round
+                // says little.
+                var more = r.turns * 100
+                if took > 0 {
+                    let aim = (r.turns as f64 * RUN_NS as f64 * 1.2 / took as f64) as i64
+                    if aim < more { more = aim }
+                }
+                r.turns = if more > r.turns { more } else { r.turns + 1 }
+                return
+            }
+            // Among the runs so far, in order.
+            var at = r.count
+            loop at > 0 && r.took[at - 1] > took {
+                r.took[at] = r.took[at - 1]
+                at -= 1
+            }
+            r.took[at] = took
+            r.count += 1
+        }
+        null => {}
     }
 }
 
@@ -413,4 +852,179 @@ test "bug239 testing.alloc counts blocks from two threads at once" {
     let b = sync.spawn(churn, &x)
     a.join()
     b.join()
+}
+
+// Tests of `check`: deliberately wrong properties whose smallest failing values are known.
+
+// The shrunk choices again, to make the values the property is false for.
+test fn replay(found: *Found) -> Source {
+    return Source.make(found.choices.slice(), 0, false, &alloc)
+}
+
+test fn Source.free(self: *Source) {
+    self.made.free()
+    self.arena.destroy()
+}
+
+test fn below_1000(s: *Source) -> bool {
+    return s.int(0, 10000) < 1000
+}
+
+test fn sum_below_100(s: *Source) -> bool {
+    let xs = s.ints(0, 50, 20)
+    var sum: i64 = 0
+    loop x in xs { sum += x }
+    return sum < 100
+}
+
+test fn has_no_ab(s: *Source) -> bool {
+    let t = s.text("abc", 12)
+    loop i in 1..t.len {
+        if t[i - 1] == 'a' && t[i] == 'b' { return false }
+    }
+    return true
+}
+
+// Wrong for lists of two or fewer: takes the first as the largest.
+test fn buggy_max(xs: []i64) -> i64 {
+    if xs.len <= 2 { return xs[0] }
+    var m = xs[0]
+    loop x in xs {
+        if x > m { m = x }
+    }
+    return m
+}
+
+test fn max_is_largest(s: *Source) -> bool {
+    let xs = s.ints(0, 100, 10)
+    if xs.len == 0 { return true }
+    let m = buggy_max(xs)
+    loop x in xs {
+        if x > m { return false }
+    }
+    return true
+}
+
+// Wrong for negative numbers below -9: the sign is lost.
+test fn buggy_abs(x: i64) -> i64 {
+    if x < -9 { return x }
+    return if x < 0 { 0 - x } else { x }
+}
+
+test fn abs_not_negative(s: *Source) -> bool {
+    return buggy_abs(s.int(-1000, 1000)) >= 0
+}
+
+test fn reverse_twice(s: *Source) -> bool {
+    let xs = s.ints(-5, 5, 10)
+    let n = xs.len
+    let ys = mem.alloc_array[i64](&s.arena, n + 1)
+    loop i in 0..n { ys[i] = xs[n - 1 - i] }
+    loop i in 0..n {
+        if ys[n - 1 - i] != xs[i] { return false }
+    }
+    return true
+}
+
+test "a number is shrunk to the smallest it fails on" {
+    let f = search(below_1000, 200, 1, &alloc)
+    assert(f != null)
+    var found = f
+    defer found.free()
+    var s = replay(&found)
+    defer s.free()
+    let x = s.int(0, 10000)
+    assert(x == 1000)
+}
+
+test "a list is shrunk to the shortest with the smallest values" {
+    let f = search(sum_below_100, 500, 2, &alloc)
+    assert(f != null)
+    var found = f
+    defer found.free()
+    var s = replay(&found)
+    defer s.free()
+    let xs = s.ints(0, 50, 20)
+    assert(xs.len == 2 && xs[0] == 50 && xs[1] == 50)
+}
+
+test "a string is shrunk to the shortest that fails" {
+    let f = search(has_no_ab, 500, 3, &alloc)
+    assert(f != null)
+    var found = f
+    defer found.free()
+    var s = replay(&found)
+    defer s.free()
+    let t = s.text("abc", 12)
+    assert(t.len == 2 && t[0] == 'a' && t[1] == 'b')
+}
+
+test "a wrong function is caught on its smallest case" {
+    let f = search(max_is_largest, 500, 4, &alloc)
+    assert(f != null)
+    var found = f
+    defer found.free()
+    var s = replay(&found)
+    defer s.free()
+    let xs = s.ints(0, 100, 10)
+    // Two elements, the second larger: the smallest is 0 then 1.
+    assert(xs.len == 2 && xs[0] == 0 && xs[1] == 1)
+}
+
+test "a negative number is shrunk towards zero" {
+    let f = search(abs_not_negative, 500, 5, &alloc)
+    assert(f != null)
+    var found = f
+    defer found.free()
+    var s = replay(&found)
+    defer s.free()
+    let x = s.int(-1000, 1000)
+    assert(x == -10)
+}
+
+test "a property that holds is not found to fail" {
+    let f = search(reverse_twice, 300, 6, &alloc)
+    assert(f == null)
+}
+
+test fn from_no_letters(s: *Source) -> bool {
+    return s.text("", 5).len == 0
+}
+
+test "text from no letters is empty and makes no choices" {
+    assert(search(from_no_letters, 20, 1, &alloc) == null)
+    var s = Source.make(mem.view[u64](null, 0), 1, true, &alloc)
+    defer s.free()
+    assert(s.text("", 5).len == 0 && s.made.len == 0)
+}
+
+test "a run is the same for a seed" {
+    var a = search(below_1000, 200, 9, &alloc)
+    var b = search(below_1000, 200, 9, &alloc)
+    assert(a != null && b != null)
+    var fa = a
+    var fb = b
+    defer fa.free()
+    defer fb.free()
+    assert(fa.runs == fb.runs && fa.shrinks == fb.shrinks)
+}
+
+test "check passes what holds" {
+    check(reverse_twice, 300)
+    check_from(7, reverse_twice, 300)
+}
+
+test "check fails the test" expects panic("the property is false for\n    [0, 1]\nthe smallest found") {
+    check(max_is_largest, 500)
+}
+
+test "near takes in the bound, and a NaN is near nothing" {
+    let inf = 1.0e308 * 10.0
+    let nan = inf - inf
+    assert(near(1.0, 1.25, 0.25) && near(1.25, 1.0, 0.25))
+    assert(!near(1.0, 1.25, 0.2) && !near(1.25, 1.0, 0.2))
+    assert(near(inf, inf, 0.0) && !near(inf, -inf, 1.0) && !near(inf, 1.0, 1.0))
+    assert(!near(nan, nan, inf) && !near(nan, 1.0, inf) && !near(1.0, nan, inf) && !near(1.0, 2.0, nan))
+    let third: f32 = 1.0 / 3.0
+    assert(near(third, 0.3333, 0.0001))
 }

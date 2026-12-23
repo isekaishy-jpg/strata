@@ -174,6 +174,38 @@ up fn decode_rgb24(data: []u8, arena: mem.Allocator) -> (BmpInfo, []u8) ! BmpErr
     return ok((info, out[0..out_len]))
 }
 
+/// Decode a 32-bit `.bmp` whose header says where its alpha is into RGBA in top-down order. Without such a header the
+/// fourth byte means nothing, and this gives `UnsupportedFormat`.
+up fn decode_rgba32(data: []u8, arena: mem.Allocator) -> (BmpInfo, []u8) ! BmpErr {
+    if data.len < 70 { return err(BmpErr.Truncated) }
+    if data[0] != 'B' || data[1] != 'M' { return err(BmpErr.InvalidSignature) }
+    var r = bin.Reader.new(data[10..])
+    var words: [15]u32 = [0; 15]
+    loop i in 0..15 { words[i] = r.read_u32_le() catch { return err(BmpErr.Truncated) } }
+    // The place of the pixels, the size of the header, width and height, planes and bits, how it is packed, and
+    // from the eleventh on the masks.
+    if words[1] < 56 || words[4] != 0x200001 || words[5] != 3 { return err(BmpErr.UnsupportedFormat) }
+    var places: [4]i64 = [-1; 4]
+    loop c in 0..4 {
+        loop k in 0..4 { if words[11 + c] == 0xff as u32 << (8 * k) as u32 { places[c] = k } }
+        if places[c] < 0 { return err(BmpErr.UnsupportedFormat) }
+    }
+    let width = words[2] as i32 as i64
+    let rows = words[3] as i32 as i64
+    let height = if rows < 0 { -rows } else { rows }
+    let from = words[0] as i64
+    if width < 1 || height < 1 || width > 65536 || height > 65536 { return err(BmpErr.InvalidDims) }
+    if from < 70 || from > data.len || width * 4 > (data.len - from) / height { return err(BmpErr.Truncated) }
+    let size = width * height * 4
+    let out = mem.alloc_bytes(arena, size)
+    loop y in 0..height {
+        let src = ^data[from + (if rows < 0 { y } else { height - 1 - y }) * width * 4]
+        let dst = ^out[y * width * 4]
+        loop x in 0..width { loop c in 0..4 { dst[x * 4 + c] = src[x * 4 + places[c]] } }
+    }
+    return ok((BmpInfo { width, height, bits_per_pixel: 32, top_down: rows < 0, data_offset: from }, out[0..size]))
+}
+
 // =================================================================================
 // Tests
 // =================================================================================
@@ -229,17 +261,14 @@ test "bmp" {
         255, 0, 0,     0, 255, 0,     0, 0, 255,
         10, 20, 30,    40, 50, 60,    70, 80, 90,
     ]
-    let encoded = encode_rgb24(3, 2, rgb[0..18], &arena) catch { assert(false)
-    return }
+    let encoded = try encode_rgb24(3, 2, rgb[0..18], &arena)
     assert(encoded.len == 78)
     assert(encoded[0] == 'B' && encoded[1] == 'M')
 
-    let info = parse_header(encoded) catch { assert(false)
-    return }
+    let info = try parse_header(encoded)
     assert(info.width == 3 && info.height == 2 && info.bits_per_pixel == 24 && !info.top_down && info.data_offset == 54)
 
-    let (dec_info, pixels) = decode_rgb24(encoded, &arena) catch { assert(false)
-    return }
+    let (dec_info, pixels) = try decode_rgb24(encoded, &arena)
     assert(dec_info.width == 3 && dec_info.height == 2)
     assert(pixels.len == 18)
     loop i in 0..18 {
@@ -284,17 +313,14 @@ test "bmp" {
         255, 0, 0,     0, 255, 0,     0, 0, 255,
         10, 20, 30,    40, 50, 60,    70, 80, 90,
     ]
-    let encoded = encode_rgb24(3, 2, rgb[0..18], &arena) catch { assert(false)
-    return }
+    let encoded = try encode_rgb24(3, 2, rgb[0..18], &arena)
     assert(encoded.len == 78)
     assert(encoded[0] == 'B' && encoded[1] == 'M')
 
-    let info = parse_header(encoded) catch { assert(false)
-    return }
+    let info = try parse_header(encoded)
     assert(info.width == 3 && info.height == 2 && info.bits_per_pixel == 24 && !info.top_down && info.data_offset == 54)
 
-    let (dec_info, pixels) = decode_rgb24(encoded, &arena) catch { assert(false)
-    return }
+    let (dec_info, pixels) = try decode_rgb24(encoded, &arena)
     assert(dec_info.width == 3 && dec_info.height == 2)
     assert(pixels.len == 18)
     loop i in 0..18 {
@@ -375,4 +401,23 @@ test "bug127 bmp encoder refuses dimensions too large" {
     outln_i64(r.len)
     let shown = printed()
     assert(shown == "bmp: error returned (good)\n")
+}
+
+test "alpha is taken where the header says it is, and only there" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    var b: [78]u8 = [0; 78]
+    let words: [15]u32 = [70, 56, 1, 2, 0x200001, 3, 8, 0, 0, 0, 0, 0xff0000, 0xff00, 0xff, 0xff000000]
+    b[0] = 'B'
+    b[1] = 'M'
+    loop i in 0..15 { loop k in 0..4 { b[10 + i * 4 + k] = ((words[i] >> (8 * k) as u32) & 255) as u8 } }
+    loop i in 0..8 { b[70 + i] = (i + 1) as u8 }
+    let (info, p) = decode_rgba32(b[..], &arena) catch { panic("refused") }
+    // The last row comes first.
+    let want: [8]u8 = [7, 6, 5, 8, 3, 2, 1, 4]
+    assert(info.height == 2 && p as str == want[..] as str)
+    b[10 + 14 * 4 + 3] = 0
+    var refused = false
+    _ = decode_rgba32(b[..], &arena) catch { refused = true; (info, p) }
+    assert(refused)
 }

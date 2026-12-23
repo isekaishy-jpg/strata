@@ -1,0 +1,137 @@
+//! The DLLs a program brings with it, loaded before `main`. The compiler gives this module to a program
+//! that names a DLL among its package's `files`, or a kit's, and nothing imports it.
+//!
+//! Windows finds the DLLs a program imports beside the program and in its own folders, not in a folder
+//! there, and with the folder written in the import it does not find what that DLL needs in turn. So
+//! each is loaded here by its full path, from where `std.env.file` has it, and another DLL that it needs
+//! is found in its folder.
+//!
+//! The compiler fills in two tables. `strata_dll_table` says what to load: how many DLLs; for each,
+//! where in the table its file's name is and how long, and how many functions are wanted of it; for each
+//! function, where it was among the names the DLL exports when the program was built, and where in the
+//! table its own name is, ended by a 0. `strata_dll_calls` has room for each function's address, in the
+//! same order: a call to it goes through there.
+
+use std.env
+use std.mem
+use std.trace
+use std.utf8
+
+extern "kernel32.dll" fn LoadLibraryExW(path: ^u16, file: ?*u8, flags: u32) -> ?*u8
+extern "kernel32.dll" fn GetProcAddress(module: *u8, name: ^u8) -> ?*u8
+extern "kernel32.dll" fn GetFileAttributesW(path: ^u16) -> u32
+extern "kernel32.dll" fn SetThreadErrorMode(mode: u32, before: ?*u32) -> i32
+extern "kernel32.dll" fn GetLastError() -> u32
+
+up var strata_dll_table: [16]u8 = [0; 16]
+
+up var strata_dll_calls: [1]u64 = [0; 1]
+
+// What the DLL needs is looked for in its folder, then beside the program and in Windows' own.
+let IN_ITS_FOLDER: u32 = 0x100 | 0x1000
+
+// No box of Windows' for a file that is not a DLL: what is wrong is said here.
+let SEM_FAILCRITICALERRORS: u32 = 1
+
+let NO_FILE: u32 = 0xFFFF_FFFF
+
+let ERROR_MOD_NOT_FOUND: u32 = 126
+
+// What Windows itself ends a program with that lacks a DLL, or a function in one.
+let STATUS_DLL_NOT_FOUND: u32 = 0xC000_0135
+
+let STATUS_ENTRYPOINT_NOT_FOUND: u32 = 0xC000_0139
+
+// The word at byte `at` of the table.
+fn word(at: i64) -> i64 {
+    return ((((&strata_dll_table[0]) as u64) + (at as u64)) as *i64).*
+}
+
+// The bytes at byte `at` of the table.
+fn bytes(at: i64) -> ^u8 {
+    return (((&strata_dll_table[0]) as u64) + (at as u64)) as ^u8
+}
+
+fn u32_at(address: u64) -> u64 {
+    return (address as *u32).* as u64
+}
+
+fn same(a: ^u8, b: ^u8) -> bool {
+    var i: i64 = 0
+    loop a[i] == b[i] {
+        if a[i] == 0 { return true }
+        i += 1
+    }
+    return false
+}
+
+// The address of what the module at `base` exports as `name`, which was number `place` of its names when
+// the program was built. In another version it may not be, and what is not in the module itself but
+// handed on from another is not for this to follow: Windows is asked for both. 0 when there is none.
+fn find(base: u64, name: ^u8, place: u64) -> u64 {
+    // The first entry of the header's directory of tables.
+    let entry = base + u32_at(base + 0x3C) + 0x88
+    let table = base + u32_at(entry)
+    if u32_at(entry) != 0 && place < u32_at(table + 24) {
+        let named = base + u32_at(base + u32_at(table + 32) + 4 * place)
+        if same(name, named as ^u8) {
+            let number = ((base + u32_at(table + 36) + 2 * place) as *u16).* as u64
+            let at = base + u32_at(base + u32_at(table + 28) + 4 * number)
+            if at < table || at >= table + u32_at(entry + 4) { return at }
+        }
+    }
+    return GetProcAddress(base as *u8, name) as u64
+}
+
+/// Load each of the program's own DLLs and find what the program calls in it. When one is not there, or
+/// has no such function, the program says so and ends.
+up fn load() {
+    let count = word(0)
+    var wanted = 8 + 24 * count
+    var call = (&strata_dll_calls[0]) as u64
+    var before: u32 = 0
+    SetThreadErrorMode(SEM_FAILCRITICALERRORS, &before)
+    loop d in 0..count {
+        let of = 8 + 24 * d
+        let file = bytes(word(of))[0..word(of + 8)] as str
+        let path = env.file(file, &mem.heap) catch |_| {
+            trace.refuse(["there is no memory to load ", file][..], STATUS_DLL_NOT_FOUND)
+            return
+        }
+        let wide = utf8.wide_path(path)
+        if wide == null {
+            trace.refuse(["there is no memory to load ", path][..], STATUS_DLL_NOT_FOUND)
+            return
+        }
+        let module = LoadLibraryExW(wide, null, IN_ITS_FOLDER)
+        if module == null {
+            let why = GetLastError()
+            if GetFileAttributesW(wide) == NO_FILE {
+                trace.refuse([path, " is not there, and the program needs it"][..], STATUS_DLL_NOT_FOUND)
+                return
+            }
+            if why == ERROR_MOD_NOT_FOUND {
+                trace.refuse(["a DLL that ", path, " needs is not there"][..], STATUS_DLL_NOT_FOUND)
+                return
+            }
+            trace.refuse(["Windows cannot load ", path][..], STATUS_DLL_NOT_FOUND)
+            return
+        }
+        loop _ in 0..word(of + 16) {
+            let name = bytes(word(wanted + 8))
+            let at = find(module as u64, name, word(wanted) as u64)
+            if at == 0 {
+                var n: i64 = 0
+                loop name[n] != 0 { n += 1 }
+                trace.refuse([path, " has no `", name[0..n] as str, "`: it is not the version the program was built with"][..], STATUS_ENTRYPOINT_NOT_FOUND)
+                return
+            }
+            (call as *u64).* = at
+            call += 8
+            wanted += 16
+        }
+        mem.free_temp(wide as ?^u8)
+        mem.heap.free(path.ptr, (path.len + 1) as u64, 8)
+    }
+    SetThreadErrorMode(before, null)
+}

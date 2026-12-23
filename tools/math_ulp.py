@@ -357,7 +357,7 @@ def parse_value(word, width):
 
 
 def run(strata, src, cwd):
-    r = subprocess.run([strata, "run", "-"], input=src, cwd=cwd, capture_output=True, text=True)
+    r = subprocess.run([strata, "run", "-"], input=src, cwd=cwd, capture_output=True, encoding="utf-8", errors="replace")
     if r.returncode != 0:
         sys.exit(f"the program did not run:\n{r.stderr[:2000]}")
     return r.stdout

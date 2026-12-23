@@ -1,6 +1,6 @@
 # `kit.procgen`: noise, sampling and heightmaps
 
-Reference for Strata `v1.9.7`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/procgen/heightmap.str`).
+Reference for Strata `v1.10.0`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/procgen/heightmap.str`).
 
 Deterministic, with no OS dependency and explicit allocators; noise and shaping allocate nothing.
 
@@ -13,7 +13,7 @@ Deterministic, with no OS dependency and explicit allocators; noise and shaping 
 ## Verification
 
 ```powershell
-.\target\release\strata.exe test tests\procgen.str --both --no-cache
+.\target\release\strata.exe test kit\tests\procgen.str --both --no-cache
 ```
 
 ### Independent sampling cells
@@ -26,4 +26,4 @@ requested region. `halo()` reports that support in cells. Density thins
 the surviving set without moving existing points. Keep seed and spacing
 fixed across neighbouring queries. Radius is bounded to four cells.
 `poisson_disk_2d` retains its sequential generator and output order.
-See `tests/procgen_cells.str` for parallel replay and border tests.
+See `kit/tests/procgen_cells.str` for parallel replay and border tests.

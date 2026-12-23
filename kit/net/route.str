@@ -1,0 +1,681 @@
+//! A request's method and path matched to what handles it: `Router[T]`, where `T` is whatever a route
+//! leads to, a function or a variant to `match` on.
+//!
+//! ```
+//! var r = route.Router.new[Page](&mem.heap)
+//! defer r.free()
+//! try r.add("GET /users/{id}", Page.User)
+//! try r.add("GET /users/me", Page.Me)
+//! try r.add("/files/{..path}", Page.File)
+//! match r.find(req.method, req.path) {
+//!     Found(m) => ... m.value, m.part("id") ...
+//!     OtherMethod => ... 405, and r.allow(req.path, &sb) for its `Allow` ...
+//!     Nowhere => ... 404 ...
+//! }
+//! ```
+//!
+//! A route is a path, with a method and a space before it or none, for any method. Between its slashes
+//! stand:
+//!
+//! - a text, which matches the same bytes;
+//! - `{name}`, which matches any one part that is not empty;
+//! - `{..name}`, last, which matches all that is left, slashes and nothing at all among it.
+//!
+//! Where several routes match, the first part in which they differ says which is taken: a text before a
+//! `{name}`, and that before a `{..name}`; at the same path, a method before any method. The order they
+//! were added in is nothing. `/a` and `/a/` are two paths.
+//!
+//! A path is matched as it is written, so `%2F` is not a slash; `url.percent_decode` reads a part that
+//! may hold such. Nothing is allocated to match.
+
+use std.fmt
+use std.mem
+use std.str as text
+use std.vec
+test use kit.net.http
+test use std.rand
+test use std.testing
+
+/// Why a route is refused.
+up type RouteErr =
+    /// The path does not begin with `/`.
+    | NoSlash
+    /// A brace that is not all of a part, or a name with nothing in it.
+    | BadPart
+    /// `{..name}` with something after it.
+    | RestNotLast
+    /// One name twice in a route.
+    | NameTwice
+    /// Another route matches the same requests.
+    | Taken
+
+/// A name in a route: which part of the path it stands for, counted from 0, and whether for all from
+/// there on.
+type Name = {
+    text: str,
+    part: i64,
+    rest: bool,
+}
+
+type Route[T] = {
+    value: T,
+    /// The method and the path as they were given, in memory of the router's.
+    text: str,
+    method: str,
+    names: vec.Vec[Name],
+    /// The next route at the same node, or -1: those for a method come before the one for any.
+    next: i64,
+}
+
+/// A part that is a text, and the node it leads to.
+type Edge = {
+    text: str,
+    node: i64,
+}
+
+/// A place in a path, reached by the parts before it.
+type Node = {
+    /// By length and then by their bytes.
+    edges: vec.Vec[Edge],
+    /// Where a `{name}` leads, and a `{..name}`; -1 for none.
+    any: i64 = -1,
+    rest: i64 = -1,
+    /// The first of the routes that end here; -1 for none.
+    routes: i64 = -1,
+}
+
+/// Routes, and what each leads to.
+up type Router[T] = {
+    alloc: mem.Allocator,
+    nodes: vec.Vec[Node],
+    routes: vec.Vec[Route[T]],
+    /// Each method some route is for, once.
+    methods: vec.Vec[str],
+}
+
+/// The route a request was matched to: a view of the path and of the router, which ends when a route is
+/// added.
+up type Match[T] = {
+    value: T,
+    /// The route as it was added, to count or to log requests by.
+    route: str,
+    path: str,
+    names: []Name,
+}
+
+up type Answer[T] =
+    | Found(Match[T])
+    /// Routes match the path, and none of them the method.
+    | OtherMethod
+    /// No route matches the path.
+    | Nowhere
+
+/// A router with no routes, which will allocate from `alloc`, which must outlive it.
+up fn Router.new[T](alloc: mem.Allocator) -> Router[T] {
+    return Router[T] {
+        alloc,
+        nodes: vec.Vec.new[Node](alloc),
+        routes: vec.Vec.new[Route[T]](alloc),
+        methods: vec.Vec.new[str](alloc),
+    }
+}
+
+/// Give the memory back to the allocator. The router is empty after, and may be used again.
+up fn Router.free[T](r: *Router[T]) {
+    loop i in 0..r.nodes.len {
+        r.nodes.slice()[i].edges.free()
+    }
+    loop i in 0..r.routes.len {
+        let route = &r.routes.slice()[i]
+        route.names.free()
+        mem.free_array[u8](r.alloc, route.text.ptr, route.text.len)
+    }
+    r.nodes.free()
+    r.routes.free()
+    r.methods.free()
+}
+
+/// How many routes there are.
+up fn Router.len[T](r: *Router[T]) -> i64 {
+    return r.routes.len
+}
+
+// Where `part` stands among `edges`, or would.
+fn place_of(edges: []Edge, part: str) -> i64 {
+    var from: i64 = 0
+    var to = edges.len
+    loop from < to {
+        let mid = (from + to) / 2
+        let held = edges[mid].text
+        if held.len < part.len || (held.len == part.len && text.compare(held, part) < 0) {
+            from = mid + 1
+        } else {
+            to = mid
+        }
+    }
+    return from
+}
+
+// Where the part of `path` that begins at `at` ends: at the next slash, or with the path.
+fn end_of(path: str, at: i64) -> i64 {
+    var end = at
+    loop end < path.len && path[end] != '/' {
+        end += 1
+    }
+    return end
+}
+
+// What a part of a route is.
+type Part =
+    | Text
+    | Any(str)
+    | Rest(str)
+
+fn part_of(s: str) -> Part ! RouteErr {
+    let name = match s {
+        ['{', '.', '.', ..n, '}'] | ['{', ..n, '}'] => n
+        _ => s
+    }
+    loop c in name {
+        if c == '{' || c == '}' {
+            return err(RouteErr.BadPart)
+        }
+    }
+    if name.len == s.len {
+        return ok(Part.Text)
+    }
+    if name.len == 0 {
+        return err(RouteErr.BadPart)
+    }
+    return ok(if s.len - name.len == 4 { Part.Rest(name) } else { Part.Any(name) })
+}
+
+// Read the path of a route: each `{name}` in it, in order.
+fn names_of(path: str, names: *vec.Vec[Name]) -> void ! RouteErr {
+    if path.len == 0 || path[0] != '/' {
+        return err(RouteErr.NoSlash)
+    }
+    var at: i64 = 1
+    var part: i64 = 0
+    loop at <= path.len {
+        let end = end_of(path, at)
+        let name: ?Name = match try part_of(path[at..end]) {
+            Text => null
+            Any(n) => Name { text: n, part, rest: false }
+            Rest(n) => {
+                if end < path.len {
+                    return err(RouteErr.RestNotLast)
+                }
+                Name { text: n, part, rest: true }
+            }
+        }
+        if name != null {
+            loop held in names.slice() {
+                if held.text == name.text {
+                    return err(RouteErr.NameTwice)
+                }
+            }
+            names.push(name)
+        }
+        at = end + 1
+        part += 1
+    }
+    return ok()
+}
+
+/// Add a route, `"GET /users/{id}"` or `"/files/{..path}"`, and what it leads to. The text is copied. A
+/// route refused leaves the router as it was.
+up fn Router.add[T](r: *Router[T], route: str, value: T) -> void ! RouteErr {
+    let space = if route.len > 0 && route[0] != '/' { text.find_byte(route, ' ') } else { null }
+    let held = mem.alloc_bytes(r.alloc, route.len)
+    errdefer mem.free_array[u8](r.alloc, held, route.len)
+    mem.copy_bytes(held, route.ptr, route.len)
+    let own = held[0..route.len] as str
+    let method = if space == null { "" } else { own[0..space] }
+    let path = if space == null { own } else { own[space + 1..] }
+    var names = vec.Vec.new[Name](r.alloc)
+    errdefer names.free()
+    try names_of(path, &names)
+
+    // The node it ends at, made where there is none. One that was all there already has made nothing,
+    // so a route refused below has changed nothing.
+    if r.nodes.len == 0 {
+        r.nodes.push(Node { edges: vec.Vec.new[Edge](r.alloc) })
+    }
+    var node: i64 = 0
+    var at: i64 = 1
+    loop at <= path.len {
+        let end = end_of(path, at)
+        let part = path[at..end]
+        let kind = try part_of(part)
+        let next = r.nodes.len
+        let from = &r.nodes.slice()[node]
+        node = match kind {
+            Text => {
+                let place = place_of(from.edges.slice(), part)
+                let there = place < from.edges.len && from.edges.slice()[place].text == part
+                if !there {
+                    from.edges.insert(place, Edge { text: part, node: next })
+                }
+                from.edges.slice()[place].node
+            }
+            Any(_) => {
+                if from.any < 0 {
+                    from.any = next
+                }
+                from.any
+            }
+            Rest(_) => {
+                if from.rest < 0 {
+                    from.rest = next
+                }
+                from.rest
+            }
+        }
+        if node == next {
+            r.nodes.push(Node { edges: vec.Vec.new[Edge](r.alloc) })
+        }
+        at = end + 1
+    }
+
+    // Its place among those that end there: first, but for one for any method, which is last.
+    var before: i64 = -1
+    var after = r.nodes.slice()[node].routes
+    loop after >= 0 {
+        let other = &r.routes.slice()[after]
+        if other.method == method {
+            return err(RouteErr.Taken)
+        }
+        if method.len > 0 && other.method.len == 0 {
+            break
+        }
+        before = after
+        after = other.next
+    }
+    let index = r.routes.len
+    r.routes.push(Route[T] { value, text: own, method, names, next: after })
+    if before < 0 {
+        r.nodes.slice()[node].routes = index
+    } else {
+        r.routes.slice()[before].next = index
+    }
+    if method.len > 0 {
+        loop held in r.methods.slice() {
+            if held == method {
+                return ok()
+            }
+        }
+        r.methods.push(method)
+    }
+    return ok()
+}
+
+// The route for `method` of those that end at `node`, or -1; `seen` is set where there are any.
+fn Router.ending[T](r: *Router[T], node: i64, method: str, seen: *bool) -> i64 {
+    var i = r.nodes.slice()[node].routes
+    if i >= 0 {
+        seen.* = true
+    }
+    loop i >= 0 {
+        let route = &r.routes.slice()[i]
+        if route.method.len == 0 || route.method == method {
+            return i
+        }
+        i = route.next
+    }
+    return -1
+}
+
+// The route for what is left of `path` from the part at `at`, from `node` on, or -1. A node is one place
+// in a path, so none is looked at twice however the routes lie.
+fn Router.seek[T](r: *Router[T], node: i64, method: str, path: str, at: i64, seen: *bool) -> i64 {
+    if at > path.len {
+        return r.ending(node, method, seen)
+    }
+    let from = &r.nodes.slice()[node]
+    let end = end_of(path, at)
+    let part = path[at..end]
+    let place = place_of(from.edges.slice(), part)
+    if place < from.edges.len && from.edges.slice()[place].text == part {
+        let found = r.seek(from.edges.slice()[place].node, method, path, end + 1, seen)
+        if found >= 0 {
+            return found
+        }
+    }
+    if from.any >= 0 && end > at {
+        let found = r.seek(from.any, method, path, end + 1, seen)
+        if found >= 0 {
+            return found
+        }
+    }
+    return if from.rest >= 0 { r.ending(from.rest, method, seen) } else { -1 }
+}
+
+/// What handles `method` on `path`, the path alone, with no `?` and query: `http.Request.path`.
+up fn Router.find[T](r: *Router[T], method: str, path: str) -> Answer[T] {
+    if r.nodes.len == 0 || path.len == 0 || path[0] != '/' {
+        return Answer.Nowhere
+    }
+    var seen = false
+    let found = r.seek(0, method, path, 1, &seen)
+    if found < 0 {
+        return if seen { Answer.OtherMethod } else { Answer.Nowhere }
+    }
+    let route = &r.routes.slice()[found]
+    return Answer.Found(Match[T] {
+        value: route.value,
+        route: route.text,
+        path,
+        names: route.names.slice(),
+    })
+}
+
+/// Write the methods that some route takes `path` by, `GET, POST`, which is what an answer of 405 says in
+/// its `Allow`.
+up fn Router.allow[T](r: *Router[T], path: str, sb: *fmt.StringBuilder) {
+    var first = true
+    loop method in r.methods.slice() {
+        match r.find(method, path) {
+            Found(_) => {
+                if !first {
+                    sb.push_str(", ")
+                }
+                sb.push_str(method)
+                first = false
+            }
+            _ => {
+            }
+        }
+    }
+}
+
+/// What the path has where the route has `{name}` or `{..name}`, as it is written there, and `null` for
+/// a name the route has not.
+up fn Match.part[T](m: *Match[T], name: str) -> ?str {
+    loop held in m.names {
+        if held.text == name {
+            var at: i64 = 1
+            loop _ in 0..held.part {
+                at = end_of(m.path, at) + 1
+            }
+            return m.path[at..if held.rest { m.path.len } else { end_of(m.path, at) }]
+        }
+    }
+    return null
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+fn bound[T](m: *Match[T], name: str) -> str {
+    return match m.part(name) {
+        null => "(none)"
+        v => v
+    }
+}
+
+fn put[T](r: *Router[T], route: str, value: T) {
+    r.add(route, value) catch {
+        assert(false)
+    }
+}
+
+test "the most particular route is taken, whatever order they were added in" {
+    let routes = [
+        "/{..all}", "/users/{id}", "/users/me", "/users/{id}/posts/{post}", "/users/{id}/posts/new",
+        "/users/me/{..rest}", "/files/{..path}", "/",
+    ]
+    // Each path, and the routes that answer it.
+    let asked = [
+        ("/users/me", 2),
+        ("/users/7", 1),
+        ("/users/7/posts/9", 3),
+        ("/users/7/posts/new", 4),
+        ("/users/me/posts/new", 5),
+        ("/users/me/", 5),
+        ("/files/", 6),
+        ("/files/a/b//c", 6),
+        ("/files", 0),
+        ("/", 7),
+        ("/users/", 0),
+        ("/users/7/", 0),
+        ("/Users/me", 0),
+        ("/users/7/posts", 0),
+        ("//", 0),
+    ]
+    loop turn in 0..routes.len {
+        var r = Router.new[i64](&testing.alloc)
+        defer r.free()
+        loop i in 0..routes.len {
+            let k = (i * 3 + turn) % routes.len
+            put(&r, routes[k], k)
+        }
+        loop i in 0..asked.len {
+            let (path, want) = asked[i]
+            match r.find("GET", path) {
+                Found(m) => assert(m.value == want && m.route == routes[want])
+                _ => assert(false)
+            }
+        }
+    }
+}
+
+test "parts are bound by name" {
+    var r = Router.new[i64](&testing.alloc)
+    defer r.free()
+    put(&r, "GET /users/{id}/posts/{post}", 1)
+    put(&r, "GET /{lang}/docs/{..page}", 2)
+    match r.find("GET", "/users/a%2Fb/posts/12") {
+        Found(m) => {
+            assert(bound(&m, "id") == "a%2Fb" && bound(&m, "post") == "12" && bound(&m, "page") == "(none)")
+            assert(m.value == 1)
+        }
+        _ => assert(false)
+    }
+    match r.find("GET", "/users/docs/x/y/") {
+        Found(m) => assert(m.value == 2 && bound(&m, "lang") == "users" && bound(&m, "page") == "x/y/")
+        _ => assert(false)
+    }
+    match r.find("GET", "/en/docs/") {
+        Found(m) => assert(bound(&m, "page") == "")
+        _ => assert(false)
+    }
+}
+
+test "a method is part of a route" {
+    var r = Router.new[str](&testing.alloc)
+    defer r.free()
+    put(&r, "/a", "any")
+    put(&r, "GET /a", "get")
+    put(&r, "POST /b", "post")
+    put(&r, "PUT /b", "put")
+    put(&r, "GET /{x}", "get x")
+    put(&r, "DELETE /only/b", "delete")
+    let given = fn(r: *Router[str], method: str, path: str) -> str {
+        return match r.find(method, path) {
+            Found(m) => m.value
+            OtherMethod => "405"
+            Nowhere => "404"
+        }
+    }
+    assert(given(&r, "GET", "/a") == "get" && given(&r, "PATCH", "/a") == "any" && given(&r, "get", "/a") == "any")
+    // A route more particular but for another method does not stand in the way.
+    assert(given(&r, "GET", "/b") == "get x" && given(&r, "PUT", "/b") == "put")
+    assert(given(&r, "DELETE", "/b") == "405" && given(&r, "GET", "/only/b") == "405" && given(&r, "GET", "/only/c") == "404")
+    assert(given(&r, "GET", "") == "404" && given(&r, "OPTIONS", "*") == "404")
+    var sb = fmt.StringBuilder.new(&testing.alloc)
+    defer sb.free()
+    r.allow("/b", &sb)
+    assert(sb.as_str() == "GET, POST, PUT")
+}
+
+test "a route that is wrong, or matches the same as another, is refused" {
+    var r = Router.new[i64](&testing.alloc)
+    defer r.free()
+    put(&r, "GET /users/{id}", 1)
+    put(&r, "/files/{..path}", 2)
+    let wrong = [
+        ("GET /users/{name}", RouteErr.Taken),
+        ("/files/{..rest}", RouteErr.Taken),
+        ("", RouteErr.NoSlash),
+        ("users", RouteErr.NoSlash),
+        ("GET users", RouteErr.NoSlash),
+        (" ", RouteErr.NoSlash),
+        ("GET", RouteErr.NoSlash),
+        ("/{}", RouteErr.BadPart),
+        ("/{..}", RouteErr.BadPart),
+        ("/a{b}", RouteErr.BadPart),
+        ("/{a}b", RouteErr.BadPart),
+        ("/{a", RouteErr.BadPart),
+        ("/a}", RouteErr.BadPart),
+        ("/{a{b}}", RouteErr.BadPart),
+        ("/{", RouteErr.BadPart),
+        ("/{..a}/b", RouteErr.RestNotLast),
+        ("/{..a}/", RouteErr.RestNotLast),
+        ("/{a}/{b}/{a}", RouteErr.NameTwice),
+        ("/{a}/{..a}", RouteErr.NameTwice),
+    ]
+    loop i in 0..wrong.len {
+        let (route, why) = wrong[i]
+        assert(match r.add(route, 9) {
+            ok() => false
+            err(e) => e == why
+        })
+    }
+    assert(r.len() == 2)
+    // The same path for another method, or for any, is another route.
+    put(&r, "PUT /users/{id}", 3)
+    put(&r, "/users/{id}", 4)
+    assert(r.len() == 4)
+}
+
+test "a request parsed by kit.net.http is matched" {
+    var arena = mem.Arena.pages(4096)
+    defer arena.destroy()
+    let text = "GET /api/items/42?full=1 HTTP/1.1\r\nHost: x\r\n\r\n"
+    var r = Router.new[i64](&testing.alloc)
+    defer r.free()
+    put(&r, "GET /api/items/{id}", 1)
+    match http.parse_request(text, &arena) {
+        ok(req) => match r.find(req.method, req.path) {
+            Found(m) => assert(bound(&m, "id") == "42")
+            _ => assert(false)
+        }
+        err(_) => assert(false)
+    }
+}
+
+// How a route takes a path, tried part by part: null where it does not, and otherwise a number that is
+// lower the more particular it is, the first parts counting most.
+test fn plainly(route: str, path: str) -> ?i64 {
+    var rank: i64 = 0
+    var i: i64 = 1
+    var k: i64 = 1
+    var weight: i64 = 81
+    loop {
+        let route_ends = i > route.len
+        let path_ends = k > path.len
+        if route_ends || path_ends {
+            return if route_ends && path_ends { rank } else { null }
+        }
+        let want = route[i..end_of(route, i)]
+        let part = path[k..end_of(path, k)]
+        match want {
+            "{..r}" => return rank + 2 * weight
+            "{x}" | "{y}" | "{z}" | "{w}" => {
+                if part.len == 0 {
+                    return null
+                }
+                rank += weight
+            }
+            _ => if want != part {
+                return null
+            }
+        }
+        i += want.len + 1
+        k += part.len + 1
+        weight /= 3
+    }
+}
+
+test "of many routes, the one taken is the one a plain search finds" {
+    var rng = rand.Rng.new(420)
+    let words = ["a", "b", "ab", "", "{?}", "{?}", "{..r}"]
+    let names = ["{x}", "{y}", "{z}", "{w}"]
+    let methods = ["", "GET ", "PUT "]
+    var hits: i64 = 0
+    var others: i64 = 0
+    loop _ in 0..400 {
+        var r = Router.new[i64](&testing.alloc)
+        defer r.free()
+        var arena = mem.Arena.pages(16384)
+        defer arena.destroy()
+        var kept = vec.Vec.new[(str, str)](&arena)
+        loop i in 0..rng.next_range(1, 25) {
+            var sb = fmt.StringBuilder.new(&arena)
+            let method = methods[rng.next_range(0, 3)]
+            sb.push_str(method)
+            loop k in 0..rng.next_range(1, 5) {
+                let w = words[rng.next_range(0, words.len)]
+                sb.push_str("/")
+                sb.push_str(if w == "{?}" { names[k] } else { w })
+                if w == "{..r}" {
+                    break
+                }
+            }
+            let whole = sb.as_str()
+            match r.add(whole, kept.len) {
+                ok() => kept.push((method, whole[method.len..]))
+                err(e) => {
+                    // Refused only where one kept is for the same method and the same paths.
+                    var same = false
+                    loop k in kept.slice() {
+                        let (m, p) = k
+                        if m == method && p == whole[method.len..] {
+                            same = true
+                        }
+                    }
+                    assert(same && e == RouteErr.Taken)
+                }
+            }
+        }
+        loop _ in 0..60 {
+            var sb = fmt.StringBuilder.new(&arena)
+            loop _ in 0..rng.next_range(1, 5) {
+                sb.push_str("/")
+                sb.push_str(words[rng.next_range(0, 4)])
+            }
+            let path = sb.as_str()
+            var best: i64 = -1
+            var least: i64 = 0
+            var seen = false
+            loop i, k in kept.slice() {
+                let (method, route) = k
+                let rank = plainly(route, path)
+                if rank == null {
+                    continue
+                }
+                seen = true
+                // The method counts least of all.
+                let whole = rank * 2 + (if method.len == 0 { 1 } else { 0 })
+                if method != "PUT " && (best < 0 || whole < least) {
+                    best = i
+                    least = whole
+                }
+            }
+            match r.find("GET", path) {
+                Found(m) => {
+                    assert(m.value == best)
+                    hits += 1
+                }
+                OtherMethod => {
+                    assert(best < 0 && seen)
+                    others += 1
+                }
+                Nowhere => assert(!seen)
+            }
+        }
+    }
+    assert(hits > 5000 && others > 300)
+}

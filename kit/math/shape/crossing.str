@@ -1,0 +1,176 @@
+//! Where lines cross: two, or every place among many.
+//!
+//!     let met = crossing.two(a, b)                    // null where they do not meet
+//!     var all = crossing.lines(alloc, streets[..])    // which with which, and where
+//!     var near = crossing.boxes(alloc, boxes[..])     // which boxes touch
+//!
+//! Whether two lines meet is decided exactly, by `kit.math.shape.side`; the place is rounded, and lies in the box of
+//! both. Ends that touch count, and so do lines that lie on each other, which meet along a stretch.
+//!
+//! Many are found by a tree over their boxes, in `n log n` and a little for every two boxes that touch. Lines that all
+//! go slantwise past each other without crossing take longer, up to every pair. A sweep over the lines would not, but it has
+//! to keep them in order by places that are rounded, and fails where those are wrong.
+
+use std.math
+use std.mem
+use std.vec
+use kit.math.shape
+use order
+use side
+
+/// What two lines share: a point twice, or the ends of the stretch where they lie on each other.
+up type Met[T] = { from: [2]T, to: [2]T }
+
+fn before[T](a: [2]T, b: [2]T) -> bool { return a.x < b.x || a.x == b.x && a.y < b.y }
+/// Where two lines meet, their ends included.
+up fn two[T](a: shape.Line[T, 2], b: shape.Line[T, 2]) -> ?Met[T] {
+    let (p, q, r, s) = (a.from as [2]f64, a.to as [2]f64, b.from as [2]f64, b.to as [2]f64)
+    let (r_of, s_of) = (side.side2(p, q, r), side.side2(p, q, s))
+    if r_of * s_of > 0 { return null }
+    let (p_of, q_of) = (side.side2(r, s, p), side.side2(r, s, q))
+    if p_of * q_of > 0 { return null }
+    if r_of == 0 && s_of == 0 && p_of == 0 && q_of == 0 {
+        // All in a row, or at one place: what they have in common of the way along it.
+        let (u, v) = (if before(a.from, a.to) { a } else { shape.Line[T, 2] { from: a.to, to: a.from } }, if before(b.from, b.to) { b } else { shape.Line[T, 2] { from: b.to, to: b.from } })
+        let from = if before(u.from, v.from) { v.from } else { u.from }
+        let to = if before(u.to, v.to) { u.to } else { v.to }
+        return if before(from, to) || from == to { Met[T] { from, to } } else { null }
+    }
+    // An end of one on the other is the place, not a sum that comes near it.
+    let place = if r_of == 0 { b.from } else if s_of == 0 { b.to } else if p_of == 0 { a.from } else if q_of == 0 { a.to } else {
+        let (d, e) = (q - p, s - r)
+        let t = ((r.x - p.x) * e.y - (r.y - p.y) * e.x) / (d.x * e.y - d.y * e.x)
+        let at = if t <= 0.5 { p + d * t } else { q - d * (1.0 - t) }
+        math.min(math.max(at, math.max(math.min(p, q), math.min(r, s))), math.min(math.max(p, q), math.max(r, s))) as [2]T
+    }
+    return Met[T] { from: place, to: place }
+}
+
+// A row of boxes in which box i of a level holds boxes 2 i and 2 i + 1 of the one below: where each level starts, and how
+// many there are.
+type Level = { from: i64, n: i64 }
+type Pair = { high: i64, a: i64, b: i64 }
+
+/// Every two boxes that touch, each pair once, the lower number first. For boxes of 2 or 3 directions. An empty box
+/// (`Box.none`) touches none.
+up fn boxes[T, N: i64](alloc: mem.Allocator, all: []shape.Box[T, N]) -> vec.Vec[[2]u32] {
+    let n = all.len
+    var out = vec.Vec.new[[2]u32](alloc)
+    if n < 2 { return out }
+    let middles = mem.alloc_array[[N]T](alloc, n)
+    loop i in 0..n { middles[i] = if all[i].is_empty() { [0.0; N] } else { all[i].middle() } }
+    var places = order.sorted(alloc, middles[0..n])
+    defer places.free()
+    mem.free_array[[N]T](alloc, middles, n)
+    let tree = mem.alloc_array[shape.Box[T, N]](alloc, 2 * n + 64)
+    defer mem.free_array[shape.Box[T, N]](alloc, tree, 2 * n + 64)
+    var levels: [64]Level = [Level { from: 0, n: 0 }; 64]
+    loop i in 0..n { tree[i] = all[places.ptr[i] as i64] }
+    levels[0] = Level { from: 0, n }
+    var high = 0
+    loop levels[high].n > 1 {
+        let l = levels[high]
+        let up_n = (l.n + 1) / 2
+        levels[high + 1] = Level { from: l.from + l.n, n: up_n }
+        loop i in 0..up_n {
+            let one = tree[l.from + 2 * i]
+            tree[l.from + l.n + i] = if 2 * i + 1 < l.n { one.join(tree[l.from + 2 * i + 1]) } else { one }
+        }
+        high += 1
+    }
+    // Two boxes of one level that touch are opened together; a box with itself is its two halves with themselves and with
+    // each other.
+    var work = vec.Vec.new[Pair](alloc)
+    defer work.free()
+    work.push(Pair { high, a: 0, b: 0 })
+    loop work.len > 0 {
+        let p = work.ptr[work.len - 1]
+        work.truncate(work.len - 1)
+        if p.high == 0 {
+            if p.a != p.b {
+                let (i, k) = (places.ptr[p.a], places.ptr[p.b])
+                out.push(if i < k { [i, k] } else { [k, i] })
+            }
+            continue
+        }
+        let l = levels[p.high - 1]
+        loop i in 2 * p.a..math.min(2 * p.a + 2, l.n) {
+            loop k in (if p.a == p.b { i } else { 2 * p.b })..math.min(2 * p.b + 2, l.n) {
+                if i == k || tree[l.from + i].touches(tree[l.from + k]) { work.push(Pair { high: p.high - 1, a: i, b: k }) }
+            }
+        }
+    }
+    return out
+}
+
+/// A place where line `a` meets line `b`, by their numbers, of which `a` is the lower.
+up type Place[T] = { a: i64, b: i64, from: [2]T, to: [2]T }
+
+/// Every two lines that meet, and where.
+up fn lines[T](alloc: mem.Allocator, all: []shape.Line[T, 2]) -> vec.Vec[Place[T]] {
+    var out = vec.Vec.new[Place[T]](alloc)
+    let held = mem.alloc_array[shape.Box[T, 2]](alloc, math.max(all.len, 1))
+    defer mem.free_array[shape.Box[T, 2]](alloc, held, math.max(all.len, 1))
+    loop i in 0..all.len { held[i] = all[i].box() }
+    var pairs = boxes(alloc, held[0..all.len])
+    defer pairs.free()
+    loop p in pairs.slice() {
+        let (a, b) = (p[0] as i64, p[1] as i64)
+        let met = two(all[a], all[b])
+        if met != null { out.push(Place[T] { a, b, from: met.from, to: met.to }) }
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+test use std.testing
+
+test "two lines" {
+    let line = fn(a: [2]f64, b: [2]f64) -> shape.Line[f64, 2] { return shape.Line[f64, 2] { from: a, to: b } }
+    let x = two(line([0.0, 0.0], [4.0, 4.0]), line([0.0, 4.0], [4.0, 0.0]))
+    assert(x != null && x.from == [2.0, 2.0] && x.to == [2.0, 2.0])
+    let t = two(line([0.0, 0.0], [4.0, 0.0]), line([1.0, 0.0], [1.0, 3.0]))
+    assert(t != null && t.from == [1.0, 0.0])
+    assert(two(line([0.0, 0.0], [4.0, 0.0]), line([1.0, 1e-300], [1.0, 3.0])) == null)
+    let on = two(line([0.0, 0.0], [4.0, 4.0]), line([6.0, 6.0], [1.0, 1.0]))
+    assert(on != null && on.from == [1.0, 1.0] && on.to == [4.0, 4.0])
+    assert(two(line([0.0, 0.0], [1.0, 1.0]), line([2.0, 2.0], [3.0, 3.0])) == null)
+    let point = two(line([1.0, 1.0], [1.0, 1.0]), line([0.0, 0.0], [3.0, 3.0]))
+    assert(point != null && point.from == [1.0, 1.0] && point.to == [1.0, 1.0])
+    assert(two(line([1.0, 1.0], [1.0, 1.0]), line([0.0, 0.0], [3.0, 2.0])) == null)
+}
+
+test "as many as looking at every pair" {
+    let alloc = &testing.alloc
+    var r = rand.Rng.new(430)
+    loop turn in 0..30 {
+        var all: [120]shape.Line[f32, 2] = [shape.Line[f32, 2] { from: [0.0; 2], to: [0.0; 2] }; 120]
+        let n = r.next_range(1, 120)
+        loop i in 0..n {
+            let a = [r.next_range(0, 20) as f32, r.next_range(0, 20) as f32]
+            all[i] = shape.Line[f32, 2] { from: a, to: if turn % 2 == 0 { a + [r.next_f64() as f32 * 4.0 - 2.0, r.next_f64() as f32 * 4.0] } else { [r.next_range(0, 20) as f32, r.next_range(0, 20) as f32] } }
+        }
+        var found = lines(alloc, all[0..n])
+        defer found.free()
+        var count = 0
+        loop i in 0..n { loop k in i + 1..n { if two(all[i], all[k]) != null { count += 1 } } }
+        assert(found.len == count)
+        loop f in found.slice() { assert(f.a < f.b && two(all[f.a], all[f.b]) != null) }
+    }
+}
+
+test "boxes in space that touch" {
+    let alloc = &testing.alloc
+    var r = rand.Rng.new(431)
+    var all: [90]shape.Box[f64, 3] = [shape.Box.none[f64, 3](); 90]
+    loop i in 0..88 { all[i] = shape.Box.sized([r.next_f64() * 5.0, r.next_f64() * 5.0, r.next_f64() * 5.0], [r.next_f64(), r.next_f64(), r.next_f64()]) }
+    var found = boxes(alloc, all[..])
+    defer found.free()
+    var count = 0
+    loop i in 0..88 { loop k in i + 1..88 { if all[i].touches(all[k]) { count += 1 } } }
+    assert(found.len == count && count > 0)
+}

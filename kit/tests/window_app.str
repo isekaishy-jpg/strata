@@ -1,0 +1,742 @@
+// The window kit against Windows itself. Windows are hidden, or shown offscreen for painting.
+use kit.window.run
+use kit.window.sys
+use kit.pixelbuffer.presenter as software
+use kit.pixelbuffer.buffer
+use std.windows.Win32.UI.WindowsAndMessaging as wm
+use std.sync
+use std.time
+use std.windows.Win32.UI.Input.Ime as imm
+use std.mem
+use kit.window.ime
+use kit.window.keys
+use kit.window.raw_mouse
+use kit.window.frame
+use std.windows.Win32.Graphics.Gdi as gdi
+use std.windows.Win32.UI.Input as raw
+use std.windows.Win32.Foundation as fnd
+use std.testing
+
+fn delayed_char(h: *u8) -> u32 {
+    time.sleep_ms(15)
+    wm.PostMessageW(h, wm.WM_NULL, 0, 0)
+    time.sleep_ms(15)
+    wm.PostMessageW(h, wm.WM_CHAR, 90, 0)
+    return 0
+}
+
+fn next_event(a: *run.App) -> run.Event {
+    var ev = run.Event { window: 0, mods: 0, kind: run.EventKind.RedrawRequested }
+    assert(a.wait(&ev, 300))
+    return ev
+}
+
+fn clear_events(a: *run.App) {
+    var ev = run.Event { window: 0, mods: 0, kind: run.EventKind.RedrawRequested }
+    loop a.poll(&ev) {}
+}
+
+fn hit(hwnd: ?*u8, x: i64, y: i64) -> u32 {
+    assert(hwnd != null)
+    let origin = sys.client_origin(hwnd)
+    let packed = ((origin.x + x) & 65535) | (((origin.y + y) & 65535) << 16)
+    return wm.SendMessageW(hwnd, wm.WM_NCHITTEST, 0, packed) as u32
+}
+
+fn object_request(calls: *i64, wp: u64, lp: i64) -> i64 {
+    calls.* += if lp == 0 { 10 as i64 } else { 1 as i64 }
+    return wp as i64 + 1
+}
+
+test "automation root dispatch and teardown" {
+    var calls: i64 = 0
+    var other: i64 = 0
+    let a = try run.App.new(&testing.alloc)
+    defer a.free()
+    let id = try a.create_window(run.WindowConfig { visible: false })
+    let h = a.native_handle(id)
+    assert(a.attach_automation(id, object_request, &calls) && !a.attach_automation(id, object_request, &other))
+    a.detach_automation(id, &other as *u8)
+    _ = wm.SendMessageW(h, wm.WM_GETOBJECT, 0, -4)
+    assert(wm.SendMessageW(h, wm.WM_GETOBJECT, 12, -25) == 13 && calls == 1)
+    a.detach_automation(id, &calls as *u8)
+    assert(calls == 11 && a.attach_automation(id, object_request, &calls))
+    a.close_window(id)
+    assert(calls == 21)
+}
+
+test "window icons" {
+    let a = try run.App.new(&testing.alloc)
+    defer a.free()
+    // Four solid quadrants, including straight-alpha red over a blue background.
+    var rgba: [4096]u8 = [0; 4096]
+    loop y in 0..32 {
+        loop x in 0..32 {
+            let i = (y * 32 + x) * 4
+            rgba[i + 3] = 255
+            if y < 16 {
+                if x < 16 { rgba[i] = 255 } else { rgba[i + 2] = 255 }
+            } else {
+                rgba[i] = 255
+                rgba[i + 3] = if x < 16 { 128 as u8 } else { 0 as u8 }
+            }
+        }
+    }
+    let source = run.WindowIcon.Rgba(32, 32, rgba[0..4096])
+    let id = try a.create_window(run.WindowConfig { visible: false, icon: source })
+    let h = a.native_handle(id)
+    let small = wm.SendMessageW(h, wm.WM_GETICON, wm.ICON_SMALL as u64, 0)
+    let large = wm.SendMessageW(h, wm.WM_GETICON, wm.ICON_BIG as u64, 0)
+    assert(small != 0 && large != 0 && small != large)
+    var image = software.GdiSurface {}
+    defer image.free()
+    assert(image.resize(32, 32))
+    image.pixels.clear(0x0000FF)
+    assert(wm.DrawIconEx(image.dc, 0, 0, large as *u8, 32, 32, 0, null, wm.DI_NORMAL) != 0)
+    gdi.GdiFlush()
+    assert((image.pixels.row(5)[5] & 0xffffff) == 0xff0000)
+    assert((image.pixels.row(5)[25] & 0xffffff) == 0x0000ff)
+    assert((image.pixels.row(24)[5] & 0xffffff) == 0x80007f)
+    assert((image.pixels.row(24)[25] & 0xffffff) == 0x0000ff)
+
+    let invalid = run.WindowIcon.Rgba(8, 8, rgba[0..12])
+    assert(!a.set_icon(id, invalid) && !a.set_icon(id, run.WindowIcon.IcoFile("")))
+    assert(!a.set_icon(id, run.WindowIcon.Rgba(2147483647, 2147483647, rgba[0..4])))
+    let bad = a.create_window(run.WindowConfig { visible: false, icon: invalid }) catch { 0 }
+    assert(bad == 0 && a.window_count() == 1)
+    assert(wm.SendMessageW(h, wm.WM_GETICON, wm.ICON_BIG as u64, 0) == large)
+    let other = try a.create_window(run.WindowConfig { visible: false, icon: source })
+    let h2 = a.native_handle(other)
+    let independent = wm.SendMessageW(h2, wm.WM_GETICON, wm.ICON_BIG as u64, 0)
+    assert(independent != large)
+    assert(a.set_icon(id, source))
+    assert(wm.SendMessageW(h, wm.WM_GETICON, wm.ICON_SMALL as u64, 0) != small)
+    assert(a.set_icon(id, run.WindowIcon.SystemDefault))
+    assert(wm.SendMessageW(h, wm.WM_GETICON, wm.ICON_SMALL as u64, 0) == 0)
+    assert(wm.SendMessageW(h, wm.WM_GETICON, wm.ICON_BIG as u64, 0) == 0)
+    assert(wm.SendMessageW(h2, wm.WM_GETICON, wm.ICON_BIG as u64, 0) == independent)
+    a.close_window(other)
+    assert(!a.set_icon(other, source))
+}
+
+test "pixel buffers" {
+    var source = software.PixelBuffer.new(&testing.alloc)
+    defer source.free()
+    assert(source.resize(2, 2))
+    assert(source.pixels.width == 2 && source.pixels.stride == 2)
+    let top = source.pixels.row(0)
+    let bottom = source.pixels.row(1)
+    assert(top.len == 2 && bottom.len == 2 && bottom[0] == 0)
+    top[0] = 0xFF0000
+    top[1] = 0x00FF00
+    bottom[0] = 0x0000FF
+    bottom[1] = 0xFFFFFF
+    assert(source.pixels.row(-1).len == 0 && source.pixels.row(2).len == 0)
+    assert(source.resize(2, 2) && source.pixels.data == top.ptr)
+    assert(!source.resize(0, 2) && !source.resize(2147483647, 2147483647))
+    assert(source.pixels.row(1)[0] == 0x0000FF)
+
+    var surface = software.GdiSurface {}
+    defer surface.free()
+    assert(surface.resize(4, 4))
+    let original_dc = surface.dc
+    assert(surface.resize(4, 4) && !surface.resize(4, -1) && surface.dc == original_dc)
+    let target = run.PaintCanvas { dc: surface.dc, width: 4, height: 4, scale: 1.0, maximized: false }
+    assert(software.present(target, source.pixels))
+    gdi.GdiFlush()
+    assert(surface.pixels.row(0)[1] == 0xFF0000 && surface.pixels.row(1)[2] == 0x00FF00)
+    assert(surface.pixels.row(3)[0] == 0x0000FF && surface.pixels.row(2)[3] == 0xFFFFFF)
+
+    var slots: [6]u32 = [17; 6]
+    var padded = software.Pixels { data: ^slots[0], width: 2, height: 2, stride: 3 }
+    padded.clear(0xFF1234)
+    padded.fill_rect(-2, -3, 1, 3, 0x000077)
+    padded.fill_rect(2, 1, 1, 4, 0)
+    assert(slots[2] == 17 && slots[5] == 17 && padded.row(1).len == 2)
+    assert(software.present(target, padded))
+    gdi.GdiFlush()
+    assert(surface.pixels.row(3)[1] == 0x77 && surface.pixels.row(3)[2] == 0xFF1234)
+    padded.stride = 1
+    assert(!software.present(target, padded))
+    assert(source.resize(3, 1) && source.pixels.row(0)[2] == 0)
+    source.free()
+    assert(!source.pixels.valid() && source.pixels.row(0).len == 0)
+}
+
+type PaintProbe = { calls: i64 = 0, width: i32 = 0, height: i32 = 0 }
+
+fn record_paint(probe: *PaintProbe, canvas: run.PaintCanvas) {
+    assert(gdi.GetObjectType(canvas.dc) == gdi.OBJ_DC as u32)
+    assert(canvas.scale > 0.0)
+    probe.calls += 1
+    probe.width = canvas.width
+    probe.height = canvas.height
+}
+
+fn check_live_paint(a: *run.App, id: run.WindowId) {
+    let hwnd = a.native_handle(id)
+    var probe = PaintProbe {}
+    assert(a.set_paint_handler(id, record_paint, &probe))
+    a.set_position(id, -20000, -20000)
+    wm.ShowWindow(hwnd, wm.SW_SHOWNOACTIVATE)
+    wm.SendMessageW(hwnd, wm.WM_ENTERSIZEMOVE, 0, 0)
+    // No call to poll or wait between these resizes. Each native resize must paint.
+    a.set_size(id, 520, 310)
+    assert(probe.calls > 0 && probe.width == 520 && probe.height == 310)
+    let before = probe.calls
+    a.set_size(id, 600, 300)
+    assert(probe.calls > before && probe.width == 600 && probe.height == 300)
+    wm.SendMessageW(hwnd, wm.WM_EXITSIZEMOVE, 0, 0)
+    a.clear_paint_handler(id)
+    clear_events(a)
+    let detached = probe.calls
+    a.request_redraw(id)
+    gdi.UpdateWindow(hwnd)
+    if next_event(a).kind != run.EventKind.RedrawRequested { assert(false) }
+    assert(probe.calls == detached)
+    let changes = [wm.WM_SETTINGCHANGE, wm.WM_SYSCOLORCHANGE, wm.WM_THEMECHANGED]
+    loop msg in changes[..] {
+        clear_events(a)
+        wm.SendMessageW(hwnd, msg, 0, 0)
+        gdi.UpdateWindow(hwnd)
+        if next_event(a).kind != run.EventKind.RedrawRequested { assert(false) }
+    }
+    var fixed = software.PixelBuffer.new(&testing.alloc)
+    defer fixed.free()
+    assert(!software.attach(a, id, &fixed))
+    assert(fixed.resize(2, 2))
+    fixed.pixels.clear(0x0077CC)
+    assert(software.attach(a, id, &fixed))
+    wm.SendMessageW(hwnd, wm.WM_ENTERSIZEMOVE, 0, 0)
+    a.set_size(id, 512, 290)
+    wm.SendMessageW(hwnd, wm.WM_EXITSIZEMOVE, 0, 0)
+    assert(fixed.pixels.width == 2 && fixed.pixels.height == 2)
+    a.clear_paint_handler(id)
+    a.set_visible(id, false)
+}
+
+fn check_region(hwnd: *u8, style: run.CornerStyle) {
+    let region = gdi.CreateRectRgn(0, 0, 0, 0)
+    assert(region != null)
+    defer gdi.DeleteObject(region)
+    let kind = gdi.GetWindowRgn(hwnd, region)
+    if style == run.CornerStyle.SystemDefault {
+        assert(kind == 0)
+        return
+    }
+    var outer = fnd.RECT {}
+    assert(wm.GetWindowRect(hwnd, &outer) != 0)
+    var bounds = fnd.RECT {}
+    assert(gdi.GetRgnBox(region, &bounds) != 0)
+    assert(bounds.left == 0 && bounds.top == 0)
+    assert(bounds.right == outer.right - outer.left && bounds.bottom == outer.bottom - outer.top)
+    assert(gdi.PtInRegion(region, bounds.right / 2, 0) != 0)
+    assert(gdi.PtInRegion(region, bounds.right / 2, bounds.bottom - 1) != 0)
+    let square = style == run.CornerStyle.Square
+    assert((gdi.PtInRegion(region, 0, 0) != 0) == square)
+    assert((gdi.PtInRegion(region, bounds.right - 1, bounds.bottom - 1) != 0) == square)
+}
+
+test "custom frame" {
+    let a = try run.App.new(&testing.alloc)
+    defer a.free()
+    let id = try a.create_window(run.WindowConfig {
+        custom_chrome: true, width: 480, height: 260, min_width: 180, min_height: 90,
+        x: -120, y: -10, visible: false, corner_style: run.CornerStyle.Rounded,
+    })
+    let h = a.native_handle(id)
+    assert(h != null)
+    let native_style = wm.GetWindowLongPtrW(h, wm.GWL_STYLE) as u32
+    assert((native_style & wm.WS_CAPTION) == 0 && (native_style & wm.WS_THICKFRAME) != 0)
+    assert((native_style & wm.WS_SYSMENU) != 0 && wm.GetSystemMenu(h, 0) != null)
+    check_region(h, run.CornerStyle.Rounded)
+    assert(a.set_corner_style(id, run.CornerStyle.Square))
+    check_region(h, run.CornerStyle.Square)
+    assert(!a.set_corner_style(0, run.CornerStyle.Square))
+    let size = a.window_size(id)
+    assert(size.w == 480 && size.h == 260)
+    assert(a.set_titlebar_drag_area(id, 48, 60, 120))
+    assert(!a.set_titlebar_drag_area(id, 48, -1, 120))
+    assert(hit(h, 80, 30) == wm.HTCAPTION)
+    assert(hit(h, 40, 30) == wm.HTCLIENT && hit(h, 400, 30) == wm.HTCLIENT)
+    assert(hit(h, 80, 80) == wm.HTCLIENT)
+    assert(hit(h, 0, 0) == wm.HTTOPLEFT && hit(h, 479, 0) == wm.HTTOPRIGHT)
+    assert(hit(h, 0, 259) == wm.HTBOTTOMLEFT && hit(h, 479, 259) == wm.HTBOTTOMRIGHT)
+    assert(hit(h, 80, 0) == wm.HTTOP && hit(h, 80, 259) == wm.HTBOTTOM)
+    assert(hit(h, 0, 80) == wm.HTLEFT && hit(h, 479, 80) == wm.HTRIGHT)
+    var bounds = wm.MINMAXINFO {}
+    wm.SendMessageW(h, wm.WM_GETMINMAXINFO, 0, &bounds as i64)
+    assert(bounds.ptMinTrackSize.x == 180 && bounds.ptMinTrackSize.y == 90)
+    assert(bounds.ptMaxSize.x > 0 && bounds.ptMaxSize.y > 0)
+    var monitor = gdi.MONITORINFO {}
+    monitor.cbSize = sizeof(gdi.MONITORINFO) as u32
+    assert(gdi.GetMonitorInfoW(gdi.MonitorFromWindow(h, gdi.MONITOR_DEFAULTTONEAREST), &monitor) != 0)
+    var overhang = monitor.rcWork
+    overhang.left -= 8
+    overhang.top -= 8
+    overhang.right += 8
+    overhang.bottom += 8
+    frame.maximized_client(&overhang as i64)
+    assert(overhang.left == monitor.rcWork.left && overhang.top == monitor.rcWork.top)
+    assert(overhang.right == monitor.rcWork.right && overhang.bottom == monitor.rcWork.bottom)
+    a.set_size(id, 600, 300)
+    assert(a.window_size(id).w == 600 && a.window_size(id).h == 300)
+    assert(hit(h, 400, 30) == wm.HTCAPTION && hit(h, 550, 30) == wm.HTCLIENT)
+    check_region(h, run.CornerStyle.Square)
+    a.set_fullscreen(id, true)
+    check_region(h, run.CornerStyle.SystemDefault)
+    assert(a.set_corner_style(id, run.CornerStyle.Rounded))
+    check_region(h, run.CornerStyle.SystemDefault)
+    assert(hit(h, 0, 0) == wm.HTCLIENT && hit(h, 80, 30) == wm.HTCLIENT)
+    a.set_fullscreen(id, false)
+    check_region(h, run.CornerStyle.Rounded)
+    assert(a.set_corner_style(id, run.CornerStyle.SystemDefault))
+    check_region(h, run.CornerStyle.SystemDefault)
+    assert(hit(h, 80, 30) == wm.HTCAPTION)
+    assert(a.window_size(id).w == 600 && a.window_size(id).h == 300)
+    clear_events(a)
+    wm.SendMessageW(h, wm.WM_LBUTTONDOWN, 1, 0)
+    wm.SendMessageW(h, wm.WM_CAPTURECHANGED, 0, 0)
+    match next_event(a).kind { run.EventKind.MouseDown(b, x, y) => {} _ => assert(false) }
+    match next_event(a).kind { run.EventKind.MouseCaptureLost => {} _ => assert(false) }
+    match next_event(a).kind { run.EventKind.MouseUp(b, x, y) => {} _ => assert(false) }
+    a.request_close(id)
+    let close = next_event(a)
+    match close.kind { run.EventKind.CloseRequested => assert(close.window == id && a.window_alive(id)) _ => assert(false) }
+    check_live_paint(a, id)
+    let fixed = try a.create_window(run.WindowConfig { custom_chrome: true, resizable: false, visible: false })
+    assert(a.set_titlebar_drag_area(fixed, 48, 0, 0))
+    assert(hit(a.native_handle(fixed), 0, 0) == wm.HTCAPTION)
+    let normal = try a.create_window(run.WindowConfig { visible: false })
+    assert(!a.set_titlebar_drag_area(normal, 48, 0, 0))
+    let decorated = a.native_handle(normal)
+    assert(decorated != null)
+    assert((wm.GetWindowLongPtrW(decorated, wm.GWL_STYLE) as u32 & wm.WS_CAPTION) == wm.WS_CAPTION)
+    assert(a.set_corner_style(normal, run.CornerStyle.Rounded))
+    check_region(decorated, run.CornerStyle.Rounded)
+}
+
+fn notify_worker(proxy: *run.WakeProxy) -> u32 {
+    time.sleep_ms(20)
+    assert(proxy.wake())
+    return 0
+}
+
+test "a worker wakes the event loop" {
+    let a = try run.App.new(&testing.alloc)
+    var p = try a.waker()
+    defer p.free()
+    let other = try run.App.new(&testing.alloc)
+    defer other.free()
+    var q = try other.waker()
+    defer q.free()
+    var ev = run.Event { window: 0, mods: 0, kind: run.EventKind.RedrawRequested }
+    assert(p.wake() && p.wake() && !other.poll(&ev))
+    assert(a.poll(&ev) && ev.window == 0)
+    match ev.kind { run.EventKind.Wake => {} _ => assert(false) }
+    assert(!a.poll(&ev))
+    let worker = sync.spawn(notify_worker, &p)
+    assert(a.wait(&ev, -1))
+    worker.join()
+    match ev.kind { run.EventKind.Wake => {} _ => assert(false) }
+    assert(!a.poll(&ev))
+    a.free()
+    assert(p.wake() && !other.poll(&ev))
+}
+
+// Feed the same UTF-16 buffers that an IME supplies, using an input context
+// owned by this fixture. No keyboard layout or user preferences are changed.
+fn composition_input(a: *run.App, id: run.WindowId) {
+    let h = a.native_handle(id)
+    let ctx = imm.ImmCreateContext()
+    assert(ctx != null)
+    defer imm.ImmDestroyContext(ctx)
+    let previous = imm.ImmAssociateContext(h, ctx)
+    defer imm.ImmAssociateContext(h, previous)
+    let header = sizeof(imm.COMPOSITIONSTRING) as u32
+    let storage = imm.ImmCreateIMCC(header + 12)
+    assert(storage != null)
+    defer imm.ImmDestroyIMCC(storage)
+    let bytes = imm.ImmLockIMCC(storage) as ?^u8
+    assert(bytes != null)
+    let cs = bytes as *imm.COMPOSITIONSTRING
+    cs.dwSize = header + 12
+    cs.dwCompAttrOffset = header + 8
+    cs.dwCompAttrLen = 3
+    bytes[header + 8] = 0
+    bytes[header + 9] = 1
+    bytes[header + 10] = 1
+    cs.dwCompStrOffset = header
+    cs.dwCompStrLen = 3
+    cs.dwResultStrOffset = header + 6
+    cs.dwResultStrLen = 1
+    cs.dwCursorPos = 3
+    let units = ^bytes[header] as ^u16
+    units[0] = 0x6F22
+    units[1] = 0xD83D
+    units[2] = 0xDE80
+    units[3] = 0x5B57
+    imm.ImmUnlockIMCC(storage)
+    let native = imm.ImmLockIMC(ctx)
+    assert(native != null)
+    let saved = native.hCompStr
+    native.hCompStr = storage
+    imm.ImmUnlockIMC(ctx)
+
+    wm.SendMessageW(h, wm.WM_IME_STARTCOMPOSITION, 0, 0)
+    var form = imm.CANDIDATEFORM {}
+    assert(imm.ImmGetCandidateWindow(ctx, 0, &form) != 0)
+    assert(form.dwStyle == imm.CFS_EXCLUDE && form.rcArea.left == 7 && form.rcArea.bottom == 27)
+    wm.SendMessageW(h, wm.WM_IME_COMPOSITION, 0, imm.GCS_COMPSTR as i64)
+    wm.SendMessageW(h, wm.WM_IME_COMPOSITION, 0, imm.GCS_RESULTSTR as i64)
+    wm.SendMessageW(h, wm.WM_IME_ENDCOMPOSITION, 0, 0)
+    let restore = imm.ImmLockIMC(ctx)
+    assert(restore != null)
+    restore.hCompStr = saved
+    imm.ImmUnlockIMC(ctx)
+    if next_event(a).kind != run.EventKind.ImeStarted { assert(false) }
+    let preview = next_event(a)
+    assert(preview.target_start == 3 && preview.target_end == 7)
+    match preview.kind {
+        run.EventKind.ImePreedit(s, caret) => assert(s == "漢🚀" && caret != null && caret == 7)
+        _ => assert(false)
+    }
+    match next_event(a).kind {
+        run.EventKind.ImeCommit(s) => assert(s == "字")
+        _ => assert(false)
+    }
+    if next_event(a).kind != run.EventKind.ImeEnded { assert(false) }
+}
+
+fn extended_input(a: *run.App, id: run.WindowId, other: run.WindowId) {
+    let h = a.native_handle(id)
+    assert(!a.set_raw_mouse(0, true))
+    assert(a.set_raw_mouse(id, true) && a.set_raw_mouse(id, true))
+    assert(a.set_raw_mouse(other, true) && a.set_raw_mouse(id, false))
+    assert(a.set_raw_mouse(other, false))
+    // A pre-existing registration belongs to another native consumer.
+    var device = raw.RAWINPUTDEVICE { usUsagePage: 1, usUsage: 2, hwndTarget: h }
+    assert(raw.RegisterRawInputDevices(&device as ^raw.RAWINPUTDEVICE, 1, sizeof(raw.RAWINPUTDEVICE) as u32) != 0)
+    assert(!a.set_raw_mouse(id, true))
+    device.hwndTarget = null
+    device.dwFlags = raw.RIDEV_REMOVE
+    assert(raw.RegisterRawInputDevices(&device as ^raw.RAWINPUTDEVICE, 1, sizeof(raw.RAWINPUTDEVICE) as u32) != 0)
+    assert(a.set_raw_mouse(id, true))
+    var packet = raw.RAWINPUT {}
+    packet.data.mouse.lLastX = -13
+    packet.data.mouse.lLastY = 21
+    var motion = run.Point { x: 0, y: 0 }
+    assert(raw_mouse.relative(&packet, &motion) && motion.x == -13 && motion.y == 21)
+    packet.data.mouse.usFlags = raw.MOUSE_MOVE_ABSOLUTE
+    assert(!raw_mouse.relative(&packet, &motion))
+    packet.header.dwType = raw.RIM_TYPEKEYBOARD as u32
+    packet.data.mouse.usFlags = 0
+    assert(!raw_mouse.relative(&packet, &motion))
+
+    var units: [4]u16 = [0x6F22, 0xD83D, 0xDE80, 65]
+    var t = ime.Text {}
+    assert(ime.convert(^units[0], 4, 3, &testing.alloc, &t))
+    var at = t.cursor
+    assert(t.value == "漢🚀A" && at != null && at == 7)
+    let rocket: [4]u8 = [0, 1, 1, 2]
+    ime.target(^units[0], 4, rocket[..], &t)
+    assert(t.target_start == 3 && t.target_end == 7)
+    let tail: [8]u8 = [0, 0, 2, 2, 2, 2, 3, 3]
+    ime.target(^units[0], 4, tail[..], &t)
+    assert(t.target_start == 7 && t.target_end == 8)
+    let split: [4]u8 = [0, 1, 0, 0]
+    ime.target(^units[0], 4, split[..], &t)
+    assert(t.target_end == 0)
+    testing.alloc.free(t.value.ptr, t.value.len as u64, 8)
+    assert(ime.convert(^units[0], 4, 2, &testing.alloc, &t))
+    at = t.cursor
+    assert(at != null && at == 3)
+    testing.alloc.free(t.value.ptr, t.value.len as u64, 8)
+    assert(ime.convert(null, 0, -1, &testing.alloc, &t) && t.cursor == null && t.value.len == 0)
+
+    assert(a.set_ime_caret(id, 7, 11, 2, 16))
+    assert(!a.set_ime_caret(id, 0, 0, -1, 0))
+    assert(!a.set_ime_caret(id, 2147483647, 0, 1, 1))
+    assert(a.set_ime_enabled(id, true))
+    clear_events(a)
+    wm.SendMessageW(h, wm.WM_IME_STARTCOMPOSITION, 0, 0)
+    wm.SendMessageW(h, wm.WM_IME_STARTCOMPOSITION, 0, 0)
+    if next_event(a).kind != run.EventKind.ImeStarted { assert(false) }
+    assert(a.set_ime_enabled(id, false))
+    if next_event(a).kind != run.EventKind.ImeEnded { assert(false) }
+    assert(a.set_ime_enabled(id, true))
+    wm.SendMessageW(h, wm.WM_IME_STARTCOMPOSITION, 0, 0)
+    wm.SendMessageW(h, wm.WM_IME_ENDCOMPOSITION, 0, 0)
+    if next_event(a).kind != run.EventKind.ImeStarted { assert(false) }
+    if next_event(a).kind != run.EventKind.ImeEnded { assert(false) }
+    wm.SendMessageW(h, wm.WM_CHAR, 65, 0)
+    match next_event(a).kind { run.EventKind.Char(cp) => assert(cp == 65) _ => assert(false) }
+
+    composition_input(a, id)
+
+    var suggested = fnd.RECT { left: 80, top: 60, right: 720, bottom: 540 }
+    wm.SendMessageW(h, wm.WM_DPICHANGED, 144 | (144 << 16), &suggested as i64)
+    var actual = fnd.RECT {}
+    assert(wm.GetWindowRect(h, &actual) != 0)
+    assert(actual.left == 80 && actual.top == 60 && actual.right == 720 && actual.bottom == 540)
+    loop {
+        let ev = next_event(a)
+        match ev.kind {
+            run.EventKind.ScaleFactorChanged(s) => { assert(ev.window == id && s == 1.5)
+                break }
+            _ => {}
+        }
+    }
+    clear_events(a)
+}
+
+test "windows and input" {
+    let first = try run.App.new(&testing.alloc)
+    let a = try run.App.new(&testing.alloc)
+    defer a.free()
+    first.free()
+    let invalid = a.create_window(run.WindowConfig { width: 0 }) catch { 0 }
+    assert(invalid == 0 && a.window_count() == 0)
+    let id = try a.create_window(run.WindowConfig { width: 123, height: 87, visible: false })
+    let other = try a.create_window(run.WindowConfig { visible: false })
+    assert(a.window_count() == 2 && a.window_alive(other))
+    let h = a.native_handle(id)
+    assert(wm.IsWindow(h) != 0)
+    let original = a.window_size(id)
+    assert(original.w == 123 && original.h == 87)
+    a.set_size(id, 144, 96)
+    let resized = a.window_size(id)
+    assert(resized.w == 144 && resized.h == 96 && a.scale_factor(id) > 0.0)
+    a.set_fullscreen(id, true)
+    assert(a.is_fullscreen(id) && wm.IsWindowVisible(h) == 0)
+    a.set_fullscreen(id, false)
+    let restored = a.window_size(id)
+    assert(!a.is_fullscreen(id) && wm.IsWindowVisible(h) == 0)
+    assert(restored.w == 144 && restored.h == 96)
+
+    var text: [700]u8 = [65; 700]
+    a.set_title(id, text[0..700] as str)
+    assert(wm.GetWindowTextLengthW(h) == 700)
+    a.set_title(id, "Strata 🚀")
+    var title: [16]u16 = [0; 16]
+    assert(wm.GetWindowTextW(h, ^title[0], 16) == 9)
+    assert(title[7] == 0xD83D && title[8] == 0xDE80)
+    var guard: [2]u16 = [7, 1234]
+    assert(sys.utf8_to_wide("x", ^guard[0], 1) == 0 && guard[1] == 1234)
+    clear_events(a)
+
+    extended_input(a, id, other)
+    wm.SendMessageW(h, wm.WM_KEYDOWN, 16, 42 << 16)
+    wm.SendMessageW(h, wm.WM_KEYDOWN, 65, 0)
+    wm.SendMessageW(h, wm.WM_KILLFOCUS, 0, 0)
+    let shift = next_event(a)
+    assert(shift.window == id && a.key_down(run.LSHIFT) && a.mods() == run.MOD_SHIFT)
+    let key = next_event(a)
+    match key.kind {
+        run.EventKind.KeyDown(k, sc, repeat) => assert(k == run.A && !repeat && a.key_down(run.A))
+        _ => assert(false)
+    }
+    clear_events(a)
+    assert(!a.key_down(run.A) && !a.key_down(run.LSHIFT) && a.mods() == 0)
+    wm.SendMessageW(h, wm.WM_CHAR, 0xD83D, 0)
+    wm.SendMessageW(h, wm.WM_CHAR, 0xDE80, 0)
+    let ch = next_event(a)
+    match ch.kind {
+        run.EventKind.Char(cp) => assert(cp == 0x1F680)
+        _ => assert(false)
+    }
+    wm.SendMessageW(h, wm.WM_MOUSEMOVE, 0, 0x0005FFFD)
+    wm.SendMessageW(h, wm.WM_MOUSEMOVE, 0, 0x0007FFFB)
+    let entered = next_event(a)
+    match entered.kind { run.EventKind.MouseEntered => {} _ => assert(false) }
+    let moved = next_event(a)
+    match moved.kind { run.EventKind.MouseMoved(x, y) => assert(x == -5 && y == 7) _ => assert(false) }
+    let pos = a.mouse_position()
+    assert(pos.x == -5 && pos.y == 7 && a.mouse_window() == id)
+    wm.SendMessageW(h, wm.WM_LBUTTONDOWN, 1, 0)
+    wm.SendMessageW(h, wm.WM_LBUTTONUP, 0, 0)
+    let down = next_event(a)
+    match down.kind { run.EventKind.MouseDown(b, x, y) => assert(a.button_down(b)) _ => assert(false) }
+    let up_event = next_event(a)
+    match up_event.kind { run.EventKind.MouseUp(b, x, y) => assert(!a.button_down(b)) _ => assert(false) }
+
+    assert(!down.double_click && !up_event.double_click)
+    assert((wm.GetClassLongW(h, wm.GCL_STYLE) & wm.CS_DBLCLKS) != 0)
+    wm.SendMessageW(h, wm.WM_LBUTTONDBLCLK, 1, 0x000A0007)
+    wm.SendMessageW(h, wm.WM_LBUTTONUP, 0, 0x000A0007)
+    let second = next_event(a)
+    match second.kind {
+        run.EventKind.MouseDown(b, x, y) => assert(second.double_click && a.button_down(b) && x == 7 && y == 10)
+        _ => assert(false)
+    }
+    let released = next_event(a)
+    match released.kind {
+        run.EventKind.MouseUp(b, x, y) => assert(!released.double_click && !a.button_down(b))
+        _ => assert(false)
+    }
+
+    // Queue a burst synchronously, including enough events to wrap and grow the ring.
+    var i: i64 = 0
+    loop i < 1200 {
+        wm.SendMessageW(h, wm.WM_CHAR, (65 + i % 26) as u64, 0)
+        i += 1
+    }
+    i = 0
+    loop i < 1200 {
+        let e = next_event(a)
+        match e.kind {
+            run.EventKind.Char(cp) => assert(cp == (65 + i % 26) as u32)
+            _ => assert(false)
+        }
+        i += 1
+    }
+    assert(a.dropped_events() == 0)
+
+    wm.PostMessageW(h, wm.WM_CLOSE, 0, 0)
+    loop {
+        let close = next_event(a)
+        match close.kind {
+            run.EventKind.CloseRequested => { assert(close.window == id && a.window_alive(id))
+                break }
+            _ => {}
+        }
+    }
+    a.close_window(id)
+    var registered: u32 = 0
+    assert(raw.GetRegisteredRawInputDevices(null, &registered, sizeof(raw.RAWINPUTDEVICE) as u32) == 0 && registered == 0)
+    let gone = next_event(a)
+    match gone.kind { run.EventKind.Destroyed => assert(gone.window == id) _ => assert(false) }
+    assert(!a.window_alive(id) && a.window_count() == 1 && wm.IsWindow(h) == 0)
+    a.close_window(id)
+    let fresh = try a.create_window(run.WindowConfig { visible: false })
+    assert(fresh > other && !a.window_alive(id) && a.window_alive(other))
+    assert(wm.DestroyWindow(a.native_handle(fresh)) != 0 && !a.window_alive(fresh))
+    clear_events(a)
+    let other_hwnd = a.native_handle(other)
+    assert(other_hwnd != null)
+    let sender = sync.spawn(delayed_char, other_hwnd)
+    let delayed = next_event(a)
+    sender.join()
+    match delayed.kind { run.EventKind.Char(cp) => assert(cp == 90 && delayed.window == other) _ => assert(false) }
+    a.close_window(other)
+    clear_events(a)
+    var ev = run.Event { window: 0, mods: 0, kind: run.EventKind.RedrawRequested }
+    let start = sys.now_micros()
+    // The whole 15 ms: Windows may end its own wait early (BUG 240).
+    assert(!a.wait(&ev, 15) && sys.now_micros() - start >= 15000)
+    wm.PostQuitMessage(0)
+    assert(!a.wait(&ev, -1) && a.should_exit())
+    let quit = try run.App.new(&testing.alloc)
+    quit.request_exit()
+    assert(!quit.wait(&ev, -1))
+    quit.free()
+}
+
+type Driver = { mode: i64, id: i64 = 0, frames: i64 = 0, closed: bool = false }
+
+fn Driver.ready(self: *Driver, cx: *run.Context) {
+    if self.mode == 3 { return }
+    self.id = cx.app.create_window(run.WindowConfig { visible: false }) catch { cx.quit()
+        return }
+    if self.mode == 2 || self.mode == 4 { wm.PostMessageW(cx.app.native_handle(self.id), wm.WM_CLOSE, 0, 0) }
+}
+
+fn Driver.event(self: *Driver, cx: *run.Context, ev: run.Event) {
+    match ev.kind {
+        run.EventKind.Wake => {
+            if self.mode == 5 {
+                assert(ev.window == 0)
+                self.closed = true
+                cx.quit()
+            }
+        }
+        run.EventKind.Destroyed => self.closed = true
+        run.EventKind.CloseRequested => {
+            if self.mode == 4 { cx.close_on_request = false }
+        }
+        _ => {}
+    }
+}
+
+fn Driver.frame(self: *Driver, cx: *run.Context) {
+    assert(cx.frame == self.frames)
+    if cx.frame == 0 { assert(cx.dt == 0.0) }
+    self.frames += 1
+    if self.mode == 4 {
+        assert(cx.app.window_alive(self.id))
+        cx.app.request_exit()
+    }
+    if self.frames == 3 { cx.quit() }
+}
+
+test "the event loop runs each control flow" {
+    let a = try run.App.new(&testing.alloc)
+    defer a.free()
+    var poll = Driver { mode: 0 }
+    run.run(a, &poll, run.ControlFlow.Poll)
+    assert(poll.frames == 3)
+    a.close_window(poll.id)
+    clear_events(a)
+    var timer = Driver { mode: 1 }
+    run.run(a, &timer, run.ControlFlow.WaitMs(4))
+    assert(timer.frames == 3)
+    a.close_window(timer.id)
+    clear_events(a)
+    var waiting = Driver { mode: 2 }
+    run.run(a, &waiting, run.ControlFlow.Wait)
+    assert(waiting.closed && a.window_count() == 0)
+    var proxy = try a.waker()
+    defer proxy.free()
+    var worker_loop = Driver { mode: 5 }
+    let worker = sync.spawn(notify_worker, &proxy)
+    assert(worker.handle != null)
+    run.run(a, &worker_loop, run.ControlFlow.Wait)
+    worker.join()
+    assert(worker_loop.closed)
+    a.close_window(worker_loop.id)
+    clear_events(a)
+    var empty = Driver { mode: 3 }
+    run.run(a, &empty, run.ControlFlow.Wait)
+    assert(empty.frames == 0)
+    var veto = Driver { mode: 4 }
+    run.run(a, &veto, run.ControlFlow.Wait)
+    assert(veto.frames == 1 && !veto.closed && a.window_alive(veto.id))
+}
+
+test "bug458 both Shift keys are up when Windows has told of one" {
+    let a = try run.App.new(&testing.alloc)
+    defer a.free()
+    let id = try a.create_window(run.WindowConfig { visible: false })
+    let h = a.native_handle(id)
+    if h == null { unreachable() }
+    // Of two Shift keys held, Windows tells only of the last to go up.
+    let (left, right) = (42 << 16 | 1, 54 << 16 | 1)
+    let gone = 3 << 30
+    wm.SendMessageW(h, wm.WM_KEYDOWN, 16, left)
+    wm.SendMessageW(h, wm.WM_KEYDOWN, 16, right)
+    wm.SendMessageW(h, wm.WM_KEYUP, 16, right | gone)
+    var ev = run.Event { window: 0, mods: 0, kind: run.EventKind.RedrawRequested }
+    var (downs, ups) = (0, 0)
+    loop a.poll(&ev) {
+        match ev.kind {
+            run.EventKind.KeyDown(_k, _s, _r) => downs += 1
+            run.EventKind.KeyUp(_k, _s) => ups += 1
+            _ => {}
+        }
+    }
+    assert(downs == 2 && ups == 2)
+    assert(!a.key_down(keys.LSHIFT) && !a.key_down(keys.RSHIFT) && a.mods() == 0)
+}
+
+test "bug461 every function key is a key of its own" {
+    let names = ["F1", "F12", "F13", "F16", "F24"]
+    loop i, n in [1, 12, 13, 16, 24][..] {
+        let k = keys.function_key(n)
+        if k == null { panic("no such key") }
+        assert(keys.key_from_vk((111 + n) as u32, 0, false) == k && keys.key_name(k) == names[i])
+        assert(k != keys.DELETE)
+    }
+    assert(keys.function_key(0) == null && keys.function_key(25) == null)
+    assert(keys.key_from_vk(46, 83, true) == keys.DELETE && keys.key_name(keys.DELETE) == "Delete")
+    assert(keys.key_from_vk(136, 0, false) == keys.UNKNOWN)
+}

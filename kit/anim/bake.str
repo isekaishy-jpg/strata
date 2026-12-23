@@ -4,7 +4,7 @@
 //! Pure Strata, zero Win32/GPU/filesystem dependencies.
 use kit.anim.math as am
 use kit.anim.clip as ac
-use kit.math.linalg as la
+use std.map
 use std.math
 use std.mem
 use std.vec
@@ -149,7 +149,11 @@ up fn bake_clip(alloc: mem.Allocator, clip: *ac.Clip, flags: u32) -> vec.Vec[u8]
     return out
 }
 
-/// Validates and deserializes `.sanim` bytes into an immutable owned `Clip`.
+// What no two tracks of a clip have in common, as `ClipBuilder` has it.
+type Channel = { target: u32, sub_index: u32, kind: u8 }
+
+/// Validates and deserializes `.sanim` bytes into an immutable owned `Clip`. Refuses whatever
+/// `ClipBuilder` refuses, whether or not the checksum is right.
 /// Checks header, bounds, caps, and FNV-1a checksum BEFORE allocating any clip buffers.
 up fn load_clip(alloc: mem.Allocator, data: []u8) -> ac.Clip ! BakeError {
     if data.len < HEADER_BYTES { return err(BakeError.Truncated) }
@@ -186,6 +190,8 @@ up fn load_clip(alloc: mem.Allocator, data: []u8) -> ac.Clip ! BakeError {
     var clip = ac.Clip.new(alloc, clip_id)
     clip.duration = duration
 
+    var channels = map.HashMap.new[Channel, bool](alloc)
+    defer channels.free()
     var off = HEADER_BYTES
     loop _ in 0..track_count {
         let target = get_u32(data, off)
@@ -210,9 +216,22 @@ up fn load_clip(alloc: mem.Allocator, data: []u8) -> ac.Clip ! BakeError {
         if val_start < 0 || key_count * comp_count * mult > val_count - val_start {
             clip.free(); return err(BakeError.InvalidTrackData)
         }
-        let kind = if kind_u == 0 { ac.ChannelKind.Scalar } else if kind_u == 1 { ac.ChannelKind.Translation } else if kind_u == 2 { ac.ChannelKind.Rotation } else if kind_u == 3 { ac.ChannelKind.Scale } else { ac.ChannelKind.MorphWeight }
+        let kind = match kind_u {
+            0 => ac.ChannelKind.Scalar
+            1 => ac.ChannelKind.Translation
+            2 => ac.ChannelKind.Rotation
+            3 => ac.ChannelKind.Scale
+            _ => ac.ChannelKind.MorphWeight
+        }
         // `eval_track` reads a value as its kind has it, whatever count the file gives.
         if comp_count != ac.kind_components(kind) {
+            clip.free(); return err(BakeError.InvalidTrackData)
+        }
+        // Only a morph target is one of several, and no channel has two tracks.
+        if kind != ac.ChannelKind.MorphWeight && sub_index != 0 {
+            clip.free(); return err(BakeError.InvalidTrackData)
+        }
+        if channels.insert(Channel { target: target, sub_index: sub_index, kind: kind_u }, true) != null {
             clip.free(); return err(BakeError.InvalidTrackData)
         }
         let interp = if interp_u == 0 { ac.Interp.Step } else if interp_u == 1 { ac.Interp.Linear } else { ac.Interp.CubicSpline }
@@ -230,7 +249,7 @@ up fn load_clip(alloc: mem.Allocator, data: []u8) -> ac.Clip ! BakeError {
         let name_off = get_u64(data, off + 16) as i64
         let name_len = get_u64(data, off + 24) as i64
         off += 32
-        if !am.is_finite(time) || name_off < 0 || name_len < 0 || name_len > name_bytes - name_off {
+        if !am.is_finite(time) || time < 0.0 || name_off < 0 || name_len < 0 || name_len > name_bytes - name_off {
             clip.free(); return err(BakeError.InvalidTrackData)
         }
         clip.markers.push(ac.Marker { id: id, payload: payload, time: time, name_off: name_off, name_len: name_len })
@@ -238,7 +257,7 @@ up fn load_clip(alloc: mem.Allocator, data: []u8) -> ac.Clip ! BakeError {
 
     loop _ in 0..time_count {
         let t = get_f64(data, off); off += 8
-        if !am.is_finite(t) { clip.free(); return err(BakeError.InvalidTrackData) }
+        if !am.is_finite(t) || t < 0.0 { clip.free(); return err(BakeError.InvalidTrackData) }
         clip.times.push(t)
     }
     loop _ in 0..val_count {
@@ -274,7 +293,7 @@ fn track_val_err(kind: ac.ChannelKind, a: [4]f64, b: [4]f64) -> f64 {
         return am.Quat.angle_between(qa, qb)
     }
     if kind == ac.ChannelKind.Translation || kind == ac.ChannelKind.Scale {
-        return la.vec3(a[0] - b[0], a[1] - b[1], a[2] - b[2]).length()
+        return math.norm([a[0] - b[0], a[1] - b[1], a[2] - b[2]])
     }
     return math.abs(a[0] - b[0])
 }
@@ -299,8 +318,8 @@ fn interp_linear_val(kind: ac.ChannelKind, a: [4]f64, b: [4]f64, s: f64) -> [4]f
 
 /// Produces a reduced copy of `src` by folding constant tracks and removing redundant linear
 /// interior keys while staying strictly within `cfg` error budgets. Preserves loop endpoints
-/// and all markers verbatim.
-up fn reduce_clip(alloc: mem.Allocator, src: *ac.Clip, cfg: ReduceConfig) -> ac.Clip {
+/// and all markers verbatim. Fails where `src` holds what `ClipBuilder` would refuse.
+up fn reduce_clip(alloc: mem.Allocator, src: *ac.Clip, cfg: ReduceConfig) -> ac.Clip ! ac.ClipError {
     var cb = ac.ClipBuilder.new(alloc, src.clip_id)
     cb.set_duration(src.duration)
 
@@ -326,7 +345,13 @@ up fn reduce_clip(alloc: mem.Allocator, src: *ac.Clip, cfg: ReduceConfig) -> ac.
             let mult: i64 = if tr.interp == ac.Interp.CubicSpline { 3 } else { 1 }
             let ts = src.times.ptr[tr.time_start..(tr.time_start + n)]
             let vs = src.values.ptr[tr.val_start..(tr.val_start + n * comps * mult)]
-            if tr.kind == ac.ChannelKind.Translation { _ = cb.add_translation(tr.target, tr.interp, ts, vs) } else if tr.kind == ac.ChannelKind.Rotation { _ = cb.add_rotation(tr.target, tr.interp, ts, vs) } else if tr.kind == ac.ChannelKind.Scale { _ = cb.add_scale(tr.target, tr.interp, ts, vs) } else if tr.kind == ac.ChannelKind.MorphWeight { _ = cb.add_morph(tr.target, tr.sub_index, tr.interp, ts, vs) } else { _ = cb.add_scalar(tr.target, tr.interp, ts, vs) }
+            match tr.kind {
+                ac.ChannelKind.Translation => _ = cb.add_translation(tr.target, tr.interp, ts, vs)
+                ac.ChannelKind.Rotation => _ = cb.add_rotation(tr.target, tr.interp, ts, vs)
+                ac.ChannelKind.Scale => _ = cb.add_scale(tr.target, tr.interp, ts, vs)
+                ac.ChannelKind.MorphWeight => _ = cb.add_morph(tr.target, tr.sub_index, tr.interp, ts, vs)
+                _ => _ = cb.add_scalar(tr.target, tr.interp, ts, vs)
+            }
             continue
         }
 
@@ -396,10 +421,16 @@ up fn reduce_clip(alloc: mem.Allocator, src: *ac.Clip, cfg: ReduceConfig) -> ac.
 
         let ts = kt.ptr[0..kt.len]
         let vs = kv.ptr[0..kv.len]
-        if tr.kind == ac.ChannelKind.Translation { _ = cb.add_translation(tr.target, ac.Interp.Linear, ts, vs) } else if tr.kind == ac.ChannelKind.Rotation { _ = cb.add_rotation(tr.target, ac.Interp.Linear, ts, vs) } else if tr.kind == ac.ChannelKind.Scale { _ = cb.add_scale(tr.target, ac.Interp.Linear, ts, vs) } else if tr.kind == ac.ChannelKind.MorphWeight { _ = cb.add_morph(tr.target, tr.sub_index, ac.Interp.Linear, ts, vs) } else { _ = cb.add_scalar(tr.target, ac.Interp.Linear, ts, vs) }
+        match tr.kind {
+            ac.ChannelKind.Translation => _ = cb.add_translation(tr.target, ac.Interp.Linear, ts, vs)
+            ac.ChannelKind.Rotation => _ = cb.add_rotation(tr.target, ac.Interp.Linear, ts, vs)
+            ac.ChannelKind.Scale => _ = cb.add_scale(tr.target, ac.Interp.Linear, ts, vs)
+            ac.ChannelKind.MorphWeight => _ = cb.add_morph(tr.target, tr.sub_index, ac.Interp.Linear, ts, vs)
+            _ => _ = cb.add_scalar(tr.target, ac.Interp.Linear, ts, vs)
+        }
     }
 
-    return cb.build() catch { return ac.Clip.new(alloc, src.clip_id) }
+    return cb.build()
 }
 
 /// Compares two clips with matching track order across `sample_count` evenly spaced times.

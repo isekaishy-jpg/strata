@@ -1,0 +1,154 @@
+//! A turn as three angles, for people and for files. They depend on an order, which is said each time;
+//! nothing else in the kits keeps them. Turns are `kit.math.quat`'s.
+//!
+//! An order names the axes in turn, each being the thing's own axis as the turns before have left it:
+//! `Yxz` is about y, then about x, then about z. Said the other way, about axes that stay where they
+//! are, the same turns come in the reverse order: z, x, y. Unity's inspector is `Yxz`, Blender's "XYZ"
+//! and Unreal's roll, pitch and yaw are `Zyx`; mind that `kit.math.axes` has their directions.
+
+use std.math
+use kit.math.quat
+
+up type Order: u8 = | Xyz | Xzy | Yxz | Yzx | Zxy | Zyx | Xyx | Xzx | Yxy | Yzy | Zxz | Zyz
+
+// Which axis each of the three is about.
+fn Order.about(o: Order) -> [3]i64 {
+    return match o {
+        Xyz => [0, 1, 2]
+        Xzy => [0, 2, 1]
+        Yxz => [1, 0, 2]
+        Yzx => [1, 2, 0]
+        Zxy => [2, 0, 1]
+        Zyx => [2, 1, 0]
+        Xyx => [0, 1, 0]
+        Xzx => [0, 2, 0]
+        Yxy => [1, 0, 1]
+        Yzy => [1, 2, 1]
+        Zxz => [2, 0, 2]
+        Zyz => [2, 1, 2]
+    }
+}
+
+fn unit[T](axis: i64) -> [3]T {
+    var u: [3]T = [0.0; 3]
+    u[axis] = 1.0
+    return u
+}
+
+/// The turn of three angles, in the order they are done.
+up fn to_quat[T](order: Order, angles: [3]T) -> quat.Quat[T] {
+    let at = order.about()
+    let a = quat.Quat.about(unit[T](at[0]), angles[0])
+    let b = quat.Quat.about(unit[T](at[1]), angles[1])
+    let c = quat.Quat.about(unit[T](at[2]), angles[2])
+    return a.mul(b).mul(c).normalize()
+}
+
+fn wrap[T](a: T) -> T {
+    return if a > math.PI { a - math.TAU } else if a < -math.PI { a + math.TAU } else { a }
+}
+
+/// Three angles that make the turn: the first and last from -π to π; the middle one from -π/2 to π/2,
+/// or from 0 to π where the order ends as it began. Where the middle one stands at an end of its range,
+/// the first and last turn about one line and only their sum or difference is settled: they still make
+/// the turn, and `from_quat_near` keeps the last one steady.
+up fn from_quat[T](order: Order, q: quat.Quat[T]) -> [3]T {
+    let at = order.about()
+    let (i, j) = (at[0], at[1])
+    let k = 3 - i - j
+    let twice = at[0] == at[2]
+    // 1 where i, j, k go round as x, y, z do, and otherwise -1.
+    let way: T = if (j - i + 3) % 3 == 1 { 1.0 } else { -1.0 }
+    let v: [3]T = [q.x, q.y, q.z]
+    // Multiplied out, `a` and `b` are the cosine and sine of half the sum of the first and last, times
+    // the cosine of half the middle; `c` and `d` of half their difference, times its sine. With a
+    // quarter turn about the middle axis put after, three different axes become the case of two.
+    let (a, b, c, d) = if twice { (q.w, v[i], v[j], v[k] * way) } else {
+        (q.w + v[j] * way, v[i] + v[k], q.w - v[j] * way, v[i] - v[k])
+    }
+    let sum = math.atan2(b, a)
+    let less = math.atan2(d, c)
+    let middle = math.atan2(math.hypot(c, d), math.hypot(a, b)) * 2.0
+    return [wrap(sum + less), if twice { middle } else { (math.PI / 2.0 - middle) * way }, wrap(sum - less)]
+}
+
+// Each angle moved by whole turns to be as near as may be to `to`.
+fn near[T](a: [3]T, to: [3]T) -> [3]T {
+    return a + math.round((to - a) / math.TAU) * math.TAU
+}
+
+/// As `from_quat`, the three angles nearest to `last`, those of the moment before: they may go past π,
+/// and they do not leap by a turn, nor by a half turn when the thing passes straight up. Where first and
+/// last are about one line, the last keeps its value.
+up fn from_quat_near[T](order: Order, q: quat.Quat[T], last: [3]T) -> [3]T {
+    let at = order.about()
+    let twice = at[0] == at[2]
+    let one = from_quat(order, q)
+    // The same turn is also made by the first and last a half turn round, and the middle turned over.
+    let other: [3]T = [one[0] + math.PI, if twice { -one[1] } else { math.PI - one[1] }, one[2] + math.PI]
+    var best = near(one, last)
+    let b = near(other, last)
+    if math.distance(b, last) < math.distance(best, last) { best = b }
+    // How far the middle is from where the two others are about one line.
+    let edge = if twice { math.sin(best[1]) } else { math.cos(best[1]) }
+    if math.abs(edge) < 4.0 * math.sqrt(math.epsilon[T]()) {
+        // Turn the last back to what it was, and make the first what then makes the turn.
+        let made = to_quat(order, [0.0, best[1], last[2]])
+        let first = q.mul(made.conj())
+        let v: [3]T = [first.x, first.y, first.z]
+        best = near([math.atan2(v[at[0]], first.w) * 2.0, best[1], last[2]], last)
+    }
+    return best
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+
+test "every order makes its turn and gives it back" {
+    var r = rand.Rng.new(7)
+    loop o in Order {
+        let at = o.about()
+        // The turns one by one about the thing's own axes.
+        let q = to_quat(o, [0.3, 0.5, -0.7])
+        let by_hand = quat.Quat.about(unit[f64](at[0]), 0.3).mul(quat.Quat.about(unit[f64](at[1]), 0.5)).mul(quat.Quat.about(unit[f64](at[2]), -0.7))
+        assert(q.angle(by_hand) < 1e-15)
+        let back = from_quat(o, q)
+        assert(math.distance(back, [0.3, 0.5, -0.7]) < 1e-14)
+        loop n in 0..2000 {
+            let one = [r.next_f64() * 6.2 - 3.1, r.next_f64() * 6.2 - 3.1, r.next_f64() * 6.2 - 3.1]
+            var a = one
+            // Some with the first and last about one line, or nearly.
+            if n % 3 == 0 { a[1] = (n % 4) as f64 * math.PI / 2.0 + (if n % 2 == 0 { 0.0 } else { 1e-9 }) }
+            let p = to_quat(o, a)
+            let got = from_quat(o, p)
+            assert(to_quat(o, got).angle(p) < 4e-15)
+            if at[0] == at[2] { assert(got[1] >= 0.0 && got[1] <= math.PI) } else { assert(math.abs(got[1]) <= math.PI / 2.0 + 1e-15) }
+        }
+    }
+}
+
+test "angles that follow a turning thing do not leap" {
+    loop o in Order {
+        var last = [0.1, 0.4, 0.2]
+        var q = to_quat(o, last)
+        loop _ in 0..3000 {
+            q = q.integrate([0.9, 1.7, -0.6], 0.01)
+            let now = from_quat_near(o, q, last)
+            assert(to_quat(o, now).angle(q) < 1e-7)
+            assert(math.abs(now[1] - last[1]) < 0.05)
+            last = now
+        }
+        // Straight through the place where two are about one line.
+        let start: f64 = if o.about()[0] == o.about()[2] { 0.0 } else { math.PI / 2.0 }
+        last = [0.5, start - 0.1, 0.25]
+        loop i in -10..11 {
+            let want = [0.5, start + i as f64 * 0.01, 0.25]
+            let now = from_quat_near(o, to_quat(o, want), last)
+            assert(math.distance(now, want) < 1e-7)
+            last = now
+        }
+    }
+}

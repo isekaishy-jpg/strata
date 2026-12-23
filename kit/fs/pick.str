@@ -1,0 +1,585 @@
+//! The files under a folder that a list of patterns picks, such as `src/**/*.str` and `!build/`: for
+//! programs that pack assets, build scripts and searches.
+//!
+//! - `Picker.parse(text, alloc)` reads the list, a pattern to a line, and `Picker.load(path, alloc)`
+//!   the same from a file. A line that is no pattern is named with what is wrong with it. An empty line
+//!   and one that starts with `#` say nothing.
+//! - `Picker.files(root, arena)` gives the files picked under `root`, as paths from it with `/` between
+//!   folders, in the order of those paths' bytes, which is the same on every machine. A folder in which
+//!   no line could pick anything is never opened.
+//! - `Picker.picks(path)` says it of one file, by its path from the root.
+//!
+//! The patterns are a `.gitignore`'s, except that they pick files and do not leave them out:
+//!
+//! - Of the lines that match a file, or a folder it is in, the last decides. One that starts with `!`
+//!   leaves it out. A file that no line matches is not picked, so a list of what to leave out starts
+//!   with `**`.
+//! - `*`, `?` and `[a-z]` stand for characters within one name (`kit.text.glob`). `**` between slashes
+//!   stands for any number of folders.
+//! - A pattern with a `/` at its start or inside it is a path from the root. Any other is a name, found
+//!   at any depth: `*.png`.
+//! - One that matches a folder takes everything in it, and one that ends with `/` matches nothing but
+//!   folders.
+//!
+//! The case of the letters A to Z is not told apart, as Windows does not in a file's name. A link to a
+//! folder is not followed.
+
+use std.fs
+use std.mem
+use std.sort
+use std.str as s
+use std.vec
+use kit.text.glob
+test use std.path
+test use std.testing
+
+up type PickErr =
+    /// The line with this number, from 1, is no pattern, and why.
+    | NotAPattern(i64, str)
+    /// The file with the list cannot be read.
+    | CannotRead
+
+type Line = {
+    take: bool,
+    /// Whether it matches folders alone.
+    folders: bool,
+    /// Its parts, between slashes, in `Picker.parts`.
+    first: i64,
+    count: i64,
+}
+
+up type Picker = {
+    alloc: mem.Allocator,
+    /// The list itself, which the parts are views of.
+    text: []u8,
+    lines: vec.Vec[Line],
+    parts: vec.Vec[str],
+}
+
+// One bit for each place in a pattern, and one for its end.
+let MOST_PARTS: i64 = 63
+
+up fn Picker.free(self: *Picker) {
+    self.lines.free()
+    self.parts.free()
+    mem.free_array[u8](self.alloc, self.text.ptr, self.text.len)
+    self.text = self.text[0..0]
+}
+
+// Why `part`, what is between two slashes, cannot be part of a pattern, or null.
+fn wrong(part: str) -> ?str {
+    if part.len == 0 {
+        return "two slashes with nothing between them"
+    }
+    if part == "." || part == ".." {
+        return "a pattern is a path from the folder searched, with no . or .."
+    }
+    var open = false
+    var i: i64 = 0
+    loop i < part.len {
+        let c = part[i]
+        if c == '\\' {
+            return "folders are divided by /"
+        }
+        if c < ' ' || c == ':' || c == '"' || c == '<' || c == '>' || c == '|' {
+            return "it holds a character that no file's name can"
+        }
+        if c == '*' && i + 1 < part.len && part[i + 1] == '*' && part != "**" {
+            return "** stands alone between slashes"
+        }
+        if c == '[' {
+            // A `]` just after the opening is one of the characters.
+            i += 1
+            if i < part.len && (part[i] == '!' || part[i] == '^') {
+                i += 1
+            }
+            i += 1
+            loop i < part.len && part[i] != ']' {
+                i += 1
+            }
+            if i >= part.len {
+                return "a [ is never closed"
+            }
+        }
+        i += 1
+    }
+    return null
+}
+
+// Read one line that says something into the picker, or say what is wrong with it.
+fn Picker.add(self: *Picker, written: str) -> ?str {
+    var rest = written
+    let take = rest[0] != '!'
+    if !take {
+        rest = rest[1..rest.len]
+    }
+    let folders = s.ends_with(rest, "/")
+    if folders {
+        rest = rest[0..rest.len - 1]
+    }
+    let rooted = s.find_byte(rest, '/') != null
+    if s.starts_with(rest, "/") {
+        rest = rest[1..rest.len]
+    }
+    if rest.len == 0 {
+        return "there is nothing to match"
+    }
+    let first = self.parts.len
+    if !rooted {
+        self.parts.push("**")
+    }
+    loop part in s.split(rest, "/") {
+        let why = wrong(part)
+        if why != null {
+            return why
+        }
+        self.parts.push(part)
+    }
+    // What is in a folder, and not the folder itself.
+    if self.parts.ptr[self.parts.len - 1] == "**" {
+        self.parts.push("*")
+    }
+    let count = self.parts.len - first
+    if count > MOST_PARTS {
+        return "it goes more than 60 folders deep"
+    }
+    self.lines.push(Line { take, folders, first, count })
+    return null
+}
+
+/// Read a list of patterns, a line to each. Free the picker with `free`.
+up fn Picker.parse(text: str, alloc: mem.Allocator) -> Picker ! PickErr {
+    let copy = mem.alloc_array[u8](alloc, text.len)
+    mem.copy_bytes(copy, text.ptr, text.len)
+    var p = Picker {
+        alloc,
+        text: copy[0..text.len],
+        lines: vec.Vec.new[Line](alloc),
+        parts: vec.Vec.new[str](alloc),
+    }
+    var kept = copy[0..text.len] as str
+    if kept.len >= 3 && kept[0] == 0xEF && kept[1] == 0xBB && kept[2] == 0xBF {
+        kept = kept[3..kept.len]
+    }
+    var number: i64 = 0
+    loop written in s.lines(kept) {
+        number += 1
+        let line = s.trim_end(written)
+        if line.len == 0 || line[0] == '#' {
+            continue
+        }
+        let why = p.add(line)
+        if why != null {
+            p.free()
+            return err(PickErr.NotAPattern(number, why))
+        }
+    }
+    return ok(p)
+}
+
+/// Read the list in the file at `path`.
+up fn Picker.load(path: str, alloc: mem.Allocator) -> Picker ! PickErr {
+    var a = mem.Arena.new(&mem.heap)
+    defer a.destroy()
+    let text = fs.read_text(path, &a) catch {
+        return err(PickErr.CannotRead)
+    }
+    return Picker.parse(text, alloc)
+}
+
+// Where in its pattern a line may be, one bit to a place: a `**` it has come to may also stand for no
+// folder at all.
+fn Picker.settle(self: *Picker, line: *Line, places: u64) -> u64 {
+    var out = places
+    loop i in 0..line.count {
+        if ((out >> i) & 1) != 0 && self.parts.ptr[line.first + i] == "**" {
+            out = out | 1 << (i + 1)
+        }
+    }
+    return out
+}
+
+// The places after one more name of a path.
+fn Picker.step(self: *Picker, line: *Line, places: u64, name: str) -> u64 {
+    var out: u64 = 0
+    loop i in 0..line.count {
+        if ((places >> i) & 1) == 0 {
+            continue
+        }
+        let part = self.parts.ptr[line.first + i]
+        if part == "**" {
+            out = out | 1 << i
+        } else if glob.glob_match_ci(part, name) {
+            out = out | 1 << (i + 1)
+        }
+    }
+    return self.settle(line, out)
+}
+
+fn Picker.start(self: *Picker, places: []u64) {
+    loop i in 0..places.len {
+        places[i] = self.settle(^self.lines.ptr[i] as *Line, 1)
+    }
+}
+
+// Take every line on by one name: from the places `at` to those in `next`. `last` is the last line that
+// matches a folder the name is in, or -1; gives the last that matches it or one of those.
+fn Picker.enter(self: *Picker, at: []u64, next: []u64, name: str, folder: bool, last: i64) -> i64 {
+    var out = last
+    loop i in 0..at.len {
+        let line = ^self.lines.ptr[i] as *Line
+        next[i] = if at[i] == 0 { 0 } else { self.step(line, at[i], name) }
+        if i > last && ((next[i] >> line.count) & 1) != 0 && (folder || !line.folders) {
+            out = i
+        }
+    }
+    return out
+}
+
+// Whether anything in a folder could be picked, `at` being the places there.
+fn Picker.could(self: *Picker, at: []u64, last: i64) -> bool {
+    if last >= 0 && self.lines.ptr[last].take {
+        return true
+    }
+    loop i in last + 1..at.len {
+        let line = self.lines.ptr[i]
+        if line.take && (at[i] & ((1 << line.count) - 1)) != 0 {
+            return true
+        }
+    }
+    return false
+}
+
+/// Whether the file at `path`, from the root, with `/` or `\` between folders, is one of those picked.
+up fn Picker.picks(self: *Picker, path: str) -> bool {
+    var a = mem.Arena.new(&mem.heap)
+    defer a.destroy()
+    let n = self.lines.len
+    var at = mem.alloc_array[u64](&a, n)[0..n]
+    var next = mem.alloc_array[u64](&a, n)[0..n]
+    self.start(at)
+    var last: i64 = -1
+    var from: i64 = 0
+    loop i in 0..path.len + 1 {
+        if i < path.len && path[i] != '/' && path[i] != '\\' {
+            continue
+        }
+        last = self.enter(at, next, path[from..i], i < path.len, last)
+        let was = at
+        at = next
+        next = was
+        from = i + 1
+    }
+    return last >= 0 && self.lines.ptr[last].take
+}
+
+// By name, a folder's ending with a `/`: what is in it then comes where its path puts it among the
+// files beside the folder.
+fn in_order(a: fs.DirEntry, b: fs.DirEntry) -> i64 {
+    let n = if a.name.len < b.name.len { a.name.len } else { b.name.len }
+    loop i in 0..n {
+        if a.name[i] != b.name[i] {
+            return a.name[i] as i64 - b.name[i] as i64
+        }
+    }
+    let x: i64 = if a.name.len > n { a.name[n] as i64 } else if a.is_dir { '/' as i64 } else { -1 }
+    let y: i64 = if b.name.len > n { b.name[n] as i64 } else if b.is_dir { '/' as i64 } else { -1 }
+    return x - y
+}
+
+fn joined(a: str, b: str, alloc: mem.Allocator) -> str {
+    if a.len == 0 {
+        return b
+    }
+    let gap: i64 = if a[a.len - 1] == '/' || a[a.len - 1] == '\\' { 0 } else { 1 }
+    let out = mem.alloc_bytes(alloc, a.len + gap + b.len)
+    mem.copy_bytes(out, a.ptr, a.len)
+    if gap == 1 {
+        out[a.len] = '/'
+    }
+    mem.copy_bytes(^out[a.len + gap], b.ptr, b.len)
+    return out[0..a.len + gap + b.len] as str
+}
+
+type Walk = {
+    picker: *Picker,
+    arena: mem.Allocator,
+    out: vec.Vec[str],
+    opened: i64 = 0,
+}
+
+fn Walk.folder(self: *Walk, full: str, rel: str, at: []u64, last: i64) -> void ! fs.FsErr {
+    self.opened += 1
+    var a = mem.Arena.new(&mem.heap)
+    defer a.destroy()
+    let entries = try fs.list_dir(full, &a)
+    let all = entries.ptr[0..entries.len]
+    sort.quicksort(all, in_order)
+    let next = mem.alloc_array[u64](&a, at.len)[0..at.len]
+    loop e in all {
+        let now = self.picker.enter(at, next, e.name, e.is_dir, last)
+        if !e.is_dir {
+            if now >= 0 && self.picker.lines.ptr[now].take {
+                let path = mem.alloc_bytes(self.arena, rel.len + e.name.len)
+                mem.copy_bytes(path, rel.ptr, rel.len)
+                mem.copy_bytes(^path[rel.len], e.name.ptr, e.name.len)
+                self.out.push(path[0..rel.len + e.name.len] as str)
+            }
+        } else if !e.is_link && self.picker.could(next, now) {
+            let inner = joined(rel, e.name, &a)
+            try self.folder(joined(full, e.name, &a), joined(inner, "", &a), next, now)
+        }
+    }
+    return ok()
+}
+
+/// The files under `root` that the list picks, as paths from it with `/` between folders, in the order
+/// of their bytes. The paths and the vector are from `arena`. A folder that has to be opened and cannot
+/// be is an error.
+up fn Picker.files(self: *Picker, root: str, arena: mem.Allocator) -> vec.Vec[str] ! fs.FsErr {
+    var walk = Walk { picker: self, arena, out: vec.Vec.new[str](arena) }
+    var a = mem.Arena.new(&mem.heap)
+    defer a.destroy()
+    let at = mem.alloc_array[u64](&a, self.lines.len)[0..self.lines.len]
+    self.start(at)
+    try walk.folder(if root.len == 0 { "." } else { root }, "", at, -1)
+    return ok(walk.out)
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+// A file with this text, and the folders it is in.
+test fn put(dir: str, name: str, text: str, a: mem.Allocator) {
+    let at = path.join(dir, name, a)
+    fs.mkdir_all(path.dirname(at)) catch {
+        panic(at)
+    }
+    let _ = fs.write_file(at, ^text[..]) catch {
+        panic(at)
+    }
+}
+
+// What a list picks of `paths`, one to a line.
+test fn picked(list: str, paths: []str) {
+    var p = Picker.parse(list, &testing.alloc) catch {
+        testing.outln("no list")
+        return
+    }
+    defer p.free()
+    loop path in paths {
+        if p.picks(path) {
+            testing.outln(path)
+        }
+    }
+}
+
+let SOME = [
+    "a.str", "README.md", "src/a.str", "src/ui/b.str", "src/ui/b.png", "build/a.str",
+    "src/build/c.str", "docs/build", "SRC/UP.STR",
+]
+
+test "the last line that matches a file, or a folder it is in, decides" {
+    let some = SOME[0..SOME.len]
+    picked("src/**/*.str\n!build/", some)
+    assert(testing.printed() == "src/a.str\nsrc/ui/b.str\nSRC/UP.STR\n")
+    picked("!build/\nsrc/**/*.str", some)
+    assert(testing.printed() == "src/a.str\nsrc/ui/b.str\nsrc/build/c.str\nSRC/UP.STR\n")
+    picked("**\n!*.str\n/a.str", some)
+    assert(testing.printed() == "a.str\nREADME.md\nsrc/ui/b.png\ndocs/build\n")
+    picked("", some)
+    assert(testing.printed() == "")
+    picked("!*.str", some)
+    assert(testing.printed() == "")
+}
+
+test "a name is found at any depth, a path from the root, a folder whole" {
+    let some = SOME[0..SOME.len]
+    picked("b.*", some)
+    assert(testing.printed() == "src/ui/b.str\nsrc/ui/b.png\n")
+    picked("/*.str", some)
+    assert(testing.printed() == "a.str\n")
+    picked("src/*.str", some)
+    assert(testing.printed() == "src/a.str\nSRC/UP.STR\n")
+    picked("ui", some)
+    assert(testing.printed() == "src/ui/b.str\nsrc/ui/b.png\n")
+    // With a slash after it, a folder and no file of that name.
+    picked("build", some)
+    assert(testing.printed() == "build/a.str\nsrc/build/c.str\ndocs/build\n")
+    picked("build/", some)
+    assert(testing.printed() == "build/a.str\nsrc/build/c.str\n")
+    picked("/build/", some)
+    assert(testing.printed() == "build/a.str\n")
+    picked("src/**", some)
+    assert(testing.printed() == "src/a.str\nsrc/ui/b.str\nsrc/ui/b.png\nsrc/build/c.str\nSRC/UP.STR\n")
+    picked("**/ui/*.png", some)
+    assert(testing.printed() == "src/ui/b.png\n")
+    picked("src/[!u]*/", some)
+    assert(testing.printed() == "src/build/c.str\n")
+}
+
+test "a list in a file as people write it" {
+    let some = SOME[0..SOME.len]
+    picked("\xEF\xBB\xBF# the sources\r\n\r\n*.str  \r\n!build/\r\n", some)
+    assert(testing.printed() == "a.str\nsrc/a.str\nsrc/ui/b.str\nSRC/UP.STR\n")
+    let dir = testing.temp_dir()
+    var a = mem.Arena.new(&testing.alloc)
+    defer a.destroy()
+    put(dir, "list.txt", "*.md\n", &a)
+    var p = Picker.load(path.join(dir, "list.txt", &a), &testing.alloc) catch {
+        panic("the list is there")
+    }
+    defer p.free()
+    assert(p.picks("docs\\README.md") && !p.picks("docs\\a.str"))
+    match Picker.load(path.join(dir, "none.txt", &a), &testing.alloc) {
+        ok(_) => assert(false)
+        err(e) => assert(e == PickErr.CannotRead)
+    }
+}
+
+// The number of the line that is no pattern, or 0 where every one is.
+test fn refused(list: str) -> i64 {
+    var p = Picker.parse(list, &testing.alloc) catch |e| {
+        return match e {
+            NotAPattern(line, _) => line
+            CannotRead => -1
+        }
+    }
+    p.free()
+    return 0
+}
+
+test "a line that is no pattern is named" {
+    let bad = [
+        ("a\n\n# c\nx//y", 4),
+        ("!", 1),
+        ("/", 1),
+        ("!/", 1),
+        ("../a", 1),
+        ("a\nb/./c", 2),
+        ("a\\b", 1),
+        ("a**", 1),
+        ("c:/a", 1),
+        ("a\nb\n[a-z", 3),
+        ("[]", 1),
+        ("[!]", 1),
+    ]
+    loop b in bad[0..bad.len] {
+        assert(refused(b.0) == b.1)
+    }
+    loop good in ["[]]", "[]a]x", "[!]]", "a*b*c", " a", "#", "**", "a/**", "**/a"][..] {
+        assert(refused(good) == 0)
+    }
+}
+
+// A line of so many parts.
+test fn deep(parts: i64, a: mem.Allocator) -> str {
+    return s.join(s.split_byte(s.repeat("a ", parts - 1, a), ' ', a).ptr[0..parts - 1], "/", a)
+}
+
+test "a pattern as deep as one may go, and one deeper" {
+    var a = mem.Arena.new(&testing.alloc)
+    defer a.destroy()
+    let most = deep(MOST_PARTS + 1, &a)
+    var p = Picker.parse(most, &testing.alloc) catch {
+        panic("63 parts")
+    }
+    defer p.free()
+    assert(p.picks(most) && !p.picks(most[2..most.len]))
+    assert(refused(deep(MOST_PARTS + 2, &a)) == 1)
+}
+
+test "the files under a folder, in the order of their paths, with no needless folder opened" {
+    let dir = testing.temp_dir()
+    var a = mem.Arena.new(&testing.alloc)
+    defer a.destroy()
+    loop name in [
+        "src/ui/b.str", "src/ui.str", "src/ui-kit/a.str", "src/a.str", "src/Z.str", "build/x.str",
+        "art/deep/er/p.png", "README.md",
+    ][..] {
+        put(dir, name, "x", &a)
+    }
+    var p = Picker.parse("src/**/*.str\n!Z.str", &testing.alloc) catch {
+        panic("a list")
+    }
+    defer p.free()
+    let got = p.files(dir, &a) catch {
+        panic("the folder is there")
+    }
+    loop g in got.ptr[0..got.len] {
+        testing.outln(g)
+    }
+    assert(testing.printed() == "src/a.str\nsrc/ui-kit/a.str\nsrc/ui.str\nsrc/ui/b.str\n")
+
+    // The root, `src` and its two folders: neither `build` nor `art`.
+    var walk = Walk { picker: &p, arena: &a, out: vec.Vec.new[str](&a) }
+    let at = mem.alloc_array[u64](&a, p.lines.len)[0..p.lines.len]
+    p.start(at)
+    walk.folder(dir, "", at, -1) catch {
+        panic("the folder is there")
+    }
+    assert(walk.opened == 4)
+
+    match p.files(path.join(dir, "none", &a), &a) {
+        ok(_) => assert(false)
+        err(_) => {
+        }
+    }
+    var nothing = Picker.parse("", &testing.alloc) catch {
+        panic("an empty list")
+    }
+    defer nothing.free()
+    let none = nothing.files(dir, &a) catch {
+        panic("the folder is there")
+    }
+    assert(none.len == 0)
+}
+
+// What the walk finds is what `picks` says of every file there is, whatever the list.
+test "the walk and the question agree" {
+    let dir = testing.temp_dir()
+    var a = mem.Arena.new(&testing.alloc)
+    defer a.destroy()
+    loop x in ["a", "b", "ab"][..] {
+        loop y in ["a", "b", "c.d"][..] {
+            put(dir, s.join([x, y, "a"][..], "/", &a), "x", &a)
+            put(dir, s.join([x, y, "c.d"][..], "/", &a), "x", &a)
+        }
+        put(dir, s.join([x, "e"][..], "/", &a), "x", &a)
+    }
+    let all = fs.walk_dir(dir, &a) catch {
+        panic("the folder is there")
+    }
+    let pieces = ["a", "b", "*", "**", "?", "a/b", "c.d", "/a", "[ab]", "*.d", "b/**", "**/a/", "e"]
+    var x: u64 = 7
+    loop round in 0..200 {
+        var list: str = ""
+        loop i in 0..1 + round % 4 {
+            x = x *% 6364136223846793005 +% 1442695040888963407
+            let piece = pieces[((x >> 33) % (pieces.len as u64)) as i64]
+            list = s.join(
+                [list, if ((x >> 60) & 1) == 0 { "" } else { "!" }, piece, "\n"][..],
+                "",
+                &a,
+            )
+        }
+        var p = Picker.parse(list, &testing.alloc) catch {
+            panic(list)
+        }
+        defer p.free()
+        let got = p.files(dir, &a) catch {
+            panic("the folder is there")
+        }
+        var n: i64 = 0
+        loop e in all.ptr[0..all.len] {
+            if !e.is_dir && p.picks(e.rel_path) {
+                n += 1
+            }
+        }
+        assert(n == got.len)
+        loop i, g in got.ptr[0..got.len] {
+            assert(p.picks(g) && (i == 0 || s.compare(got.ptr[i - 1], g) < 0))
+        }
+    }
+}

@@ -380,6 +380,10 @@ fn choose(f: &mut IrFn, place: &HashMap<BlockId, usize>, into: &mut [usize], kno
     let test = block.instrs.iter().rposition(|i| !i.is_mark());
     let test = test.filter(|&k| matches!(block.instrs[k], Instr::BinOp { dst, op, .. } if dst == cond && is_comparison(op)));
     let compared = test.map(|k| if let Instr::BinOp { ty, .. } = block.instrs[k] { ty } else { IrTy::I64 });
+    // A row is chosen by its lanes (`Instr::WideSelect`), and not whole by one answer.
+    if chosen.iter().any(|&v| matches!(f.vreg_types[v], IrTy::Wide { .. })) {
+        return false;
+    }
     let of_floats = chosen.iter().any(|&v| f.vreg_types[v].is_float());
     if of_floats && chosen.iter().any(|&v| chosen.len() > 1 || compared != Some(f.vreg_types[v])) {
         return false;

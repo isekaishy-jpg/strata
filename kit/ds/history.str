@@ -1,0 +1,725 @@
+//! What was done, kept in order to be undone and done again: for an editor of text, pictures, maps or
+//! anything else.
+//!
+//! ```strata
+//! type Moved = { what: i64, from: i64, to: i64 }
+//!
+//! var past = History.new[Moved](&mem.heap, 200)      // at most 200 steps
+//! defer past.free()
+//! past.add(Moved { what: 3, from: 10, to: 20 })      // after it has been done
+//! let step = past.undo()                             // the changes to take back, or null
+//! ```
+//!
+//! - **A step is what one undo takes back.** `add(change)` makes a step of one change. Those added
+//!   between `begin()` and `end()` are one step together.
+//! - **Small changes that follow each other run together.** `follow(kind, change)` joins the last step
+//!   when that is a run of the same kind: letters typed, a slider dragged. `pause()` ends a run, and
+//!   so do `undo`, `redo`, `mark_saved` and any other step. With `fold` set, a change of a run may be
+//!   taken into the one before it, so that a slider dragged across the screen is one change.
+//! - `undo()` gives the changes of the last step, to be taken back **last to first**, and `redo()`
+//!   those of the step after, to be done again first to last. Both give null when there is none, or
+//!   when a group is still open.
+//! - **Changes may be written to** while they are in hand. One that holds what was there before can be
+//!   swapped with what is there now, by `undo` and `redo` alike.
+//! - `is_saved()` is whether everything is as it was at `mark_saved()`, or at the start.
+//! - The oldest steps go when there are more than `most`, or, after `limit(weigh, most_weight)`, when
+//!   they weigh too much together. The newest always stays. What was undone goes when something new is
+//!   done. Where a change owns memory, `on_drop` is called with each as it goes.
+
+use std.mem
+use std.vec
+test use std.testing
+
+// One step: where its changes start, counted from the first change ever kept.
+type Step = {
+    start: i64,
+    // What its changes weighed when they were added.
+    weight: i64,
+}
+
+/// Changes of type `C`, in steps; see the module's description.
+up type History[C] = {
+    /// Called with each change that is dropped, and the allocator of the history, to give back what
+    /// the change owns.
+    on_drop: ?fn(*C, mem.Allocator),
+    /// Tries to take the second change into the first, the last of the same run, so that undoing the
+    /// first undoes both. Whether it did: it must then have given back what the second owned.
+    fold: ?fn(*C, *C, mem.Allocator) -> bool,
+    alloc: mem.Allocator,
+    most: i64,
+    weigh: ?fn(*C) -> i64,
+    most_weight: i64,
+    weight: i64,
+    // The changes and steps kept are those from `first_change` and `first_step` on; what is before
+    // them is dropped, and closed up now and then. `dropped_*` counts what was closed up, so that
+    // numbers of changes and steps stay the same.
+    changes: vec.Vec[C],
+    steps: vec.Vec[Step],
+    first_change: i64,
+    first_step: i64,
+    dropped_changes: i64,
+    dropped_steps: i64,
+    // How many steps are done, counted from the first ever; those after are undone.
+    done: i64,
+    // `done` as it was when saved, or -1 when that can no longer be reached.
+    saved: i64,
+    // How many `begin`s wait for their `end`, and whether the group has its step yet.
+    open: i64,
+    grouped: bool,
+    // Whether the last step is a run that nothing has ended, and its kind.
+    running: bool,
+    kind: i64,
+}
+
+/// Nothing done yet, and saved as it is. At most `most` steps will be kept (at least 1), in memory
+/// from `alloc`.
+up fn History.new[C](alloc: mem.Allocator, most: i64) -> History[C] {
+    return History[C] {
+        on_drop: null,
+        fold: null,
+        alloc,
+        most: if most < 1 { 1 } else { most },
+        weigh: null,
+        most_weight: 0,
+        weight: 0,
+        changes: vec.Vec.new[C](alloc),
+        steps: vec.Vec.new[Step](alloc),
+        first_change: 0,
+        first_step: 0,
+        dropped_changes: 0,
+        dropped_steps: 0,
+        done: 0,
+        saved: 0,
+        open: 0,
+        grouped: false,
+        running: false,
+        kind: 0,
+    }
+}
+
+fn drop_change[C](self: *History[C], k: i64) {
+    let f = self.on_drop
+    if f != null {
+        f(&self.changes.ptr[k], self.alloc)
+    }
+}
+
+// Where step `k` of `steps` ends in `changes`.
+fn end_of[C](self: *History[C], k: i64) -> i64 {
+    if k + 1 < self.steps.len {
+        return self.steps.ptr[k + 1].start - self.dropped_changes
+    }
+    return self.changes.len
+}
+
+// The steps that were undone go: they can no longer be done again.
+fn cut[C](self: *History[C]) {
+    let keep = self.done - self.dropped_steps
+    if keep >= self.steps.len {
+        return
+    }
+    let from = self.steps.ptr[keep].start - self.dropped_changes
+    var k = self.changes.len
+    loop k > from {
+        k -= 1
+        drop_change(self, k)
+    }
+    loop i in keep..self.steps.len {
+        self.weight -= self.steps.ptr[i].weight
+    }
+    self.changes.truncate(from)
+    self.steps.truncate(keep)
+    if self.saved > self.done {
+        self.saved = -1
+    }
+}
+
+// Moves what is kept to the front once more than half is dropped, so that each move is paid for by as
+// many drops.
+fn close_up[C](self: *History[C]) {
+    if self.first_change * 2 > self.changes.len {
+        let n = self.changes.len - self.first_change
+        loop i in 0..n {
+            self.changes.ptr[i] = self.changes.ptr[self.first_change + i]
+        }
+        self.changes.truncate(n)
+        self.dropped_changes += self.first_change
+        self.first_change = 0
+    }
+    if self.first_step * 2 > self.steps.len {
+        let n = self.steps.len - self.first_step
+        loop i in 0..n {
+            self.steps.ptr[i] = self.steps.ptr[self.first_step + i]
+        }
+        self.steps.truncate(n)
+        self.dropped_steps += self.first_step
+        self.first_step = 0
+    }
+}
+
+// The oldest steps go while there are too many, or they weigh too much; never the last.
+fn trim[C](self: *History[C]) {
+    loop self.steps.len - self.first_step > 1 {
+        let heavy = self.weigh != null && self.weight > self.most_weight
+        if self.steps.len - self.first_step <= self.most && !heavy {
+            break
+        }
+        let end = end_of(self, self.first_step)
+        loop k in self.first_change..end {
+            drop_change(self, k)
+        }
+        self.weight -= self.steps.ptr[self.first_step].weight
+        self.first_change = end
+        self.first_step += 1
+        // What is before the oldest step kept is as far back as can be gone.
+        if self.saved < self.dropped_steps + self.first_step {
+            self.saved = -1
+        }
+    }
+    close_up(self)
+}
+
+fn heavier[C](self: *History[C], by: i64) {
+    self.steps.ptr[self.steps.len - 1].weight += by
+    self.weight += by
+}
+
+// `change` is the last of the last step.
+fn put[C](self: *History[C], change: C) {
+    self.changes.push(change)
+    let weigh = self.weigh
+    if weigh != null {
+        heavier(self, weigh(&self.changes.ptr[self.changes.len - 1]))
+    }
+}
+
+fn new_step[C](self: *History[C], change: C) {
+    self.steps.push(Step { start: self.dropped_changes + self.changes.len, weight: 0 })
+    self.done += 1
+    put(self, change)
+}
+
+/// Keep `change`, which has just been done, as a step of its own, or as part of the group that is open.
+up fn History.add[C](self: *History[C], change: C) {
+    cut(self)
+    self.running = false
+    if self.open > 0 && self.grouped {
+        // The state as it was saved is now in the middle of a step.
+        if self.saved == self.done {
+            self.saved = -1
+        }
+        put(self, change)
+    } else {
+        new_step(self, change)
+        self.grouped = self.open > 0
+    }
+    trim(self)
+}
+
+/// Keep `change`, which has just been done, joined to the last step when that is a run of the same
+/// `kind` that nothing has ended, and otherwise as the first of a new run. `kind` is any number that
+/// tells the program's runs apart. In a group it is as `add`.
+up fn History.follow[C](self: *History[C], kind: i64, change: C) {
+    if self.open > 0 {
+        self.add(change)
+        return
+    }
+    cut(self)
+    if self.running && self.kind == kind {
+        let end = self.changes.len - 1
+        let fold = self.fold
+        let weigh = self.weigh
+        let before = if weigh != null { weigh(&self.changes.ptr[end]) } else { 0 }
+        var next = change
+        if fold != null && fold(&self.changes.ptr[end], &next, self.alloc) {
+            if weigh != null {
+                heavier(self, weigh(&self.changes.ptr[end]) - before)
+            }
+        } else {
+            put(self, change)
+        }
+    } else {
+        new_step(self, change)
+        self.running = true
+        self.kind = kind
+    }
+    trim(self)
+}
+
+/// End the run that is going on: what follows starts a new step.
+up fn History.pause[C](self: *History[C]) {
+    self.running = false
+}
+
+/// What is added from here to the `end()` that belongs to it is one step. Groups may be in groups: the
+/// outermost is the step.
+up fn History.begin[C](self: *History[C]) {
+    if self.open == 0 {
+        self.grouped = false
+    }
+    self.open += 1
+    self.running = false
+}
+
+/// The end of a group. One in which nothing was added leaves no step.
+up fn History.end[C](self: *History[C]) {
+    if self.open == 0 {
+        panic("History.end with no begin before it")
+    }
+    self.open -= 1
+}
+
+/// The changes of the last step done, for the program to take back, last to first: the step is undone
+/// from here on. Null when there is none, or a group is open. The program that cannot take them back
+/// calls `redo()`, and the step is as it was. They may be used until the history changes.
+up fn History.undo[C](self: *History[C]) -> ?[]C {
+    let k = self.done - self.dropped_steps - 1
+    if self.open > 0 || k < self.first_step {
+        return null
+    }
+    self.running = false
+    self.done -= 1
+    return self.changes.ptr[self.steps.ptr[k].start - self.dropped_changes..end_of(self, k)]
+}
+
+/// The changes of the step last undone, for the program to do again, first to last. Null when there is
+/// none, or a group is open.
+up fn History.redo[C](self: *History[C]) -> ?[]C {
+    let k = self.done - self.dropped_steps
+    if self.open > 0 || k >= self.steps.len {
+        return null
+    }
+    self.running = false
+    self.done += 1
+    return self.changes.ptr[self.steps.ptr[k].start - self.dropped_changes..end_of(self, k)]
+}
+
+/// How many steps can be undone.
+up fn History.undos[C](self: *History[C]) -> i64 {
+    return self.done - self.dropped_steps - self.first_step
+}
+
+/// How many steps can be done again.
+up fn History.redos[C](self: *History[C]) -> i64 {
+    return self.steps.len - (self.done - self.dropped_steps)
+}
+
+/// Everything is saved as it is now.
+up fn History.mark_saved[C](self: *History[C]) {
+    self.saved = self.done
+    self.running = false
+}
+
+/// Whether everything is as it was when it was last saved: also after an undo that comes back to it.
+up fn History.is_saved[C](self: *History[C]) -> bool {
+    return self.saved == self.done
+}
+
+/// Keep at most `most_weight` of changes, each weighed by `weigh` when it is added, beside the number
+/// of steps. It is said before the first change.
+up fn History.limit[C](self: *History[C], weigh: fn(*C) -> i64, most_weight: i64) {
+    self.weigh = weigh
+    self.most_weight = most_weight
+}
+
+/// Make room for one more change, so that the next `add` or `follow` asks for no memory: for a program
+/// that must know before it does something whether it can be kept.
+up fn History.try_reserve[C](self: *History[C]) -> void ! mem.AllocError {
+    try self.changes.try_reserve(1)
+    return self.steps.try_reserve(1)
+}
+
+/// Forget every step. Whether things are as they were saved stays as it is.
+up fn History.clear[C](self: *History[C]) {
+    var k = self.changes.len
+    loop k > self.first_change {
+        k -= 1
+        drop_change(self, k)
+    }
+    self.saved = if self.saved == self.done { 0 } else { -1 }
+    self.changes.clear()
+    self.steps.clear()
+    self.first_change = 0
+    self.first_step = 0
+    self.dropped_changes = 0
+    self.dropped_steps = 0
+    self.done = 0
+    self.weight = 0
+    self.open = 0
+    self.running = false
+}
+
+/// Forget every step and give the memory back.
+up fn History.free[C](self: *History[C]) {
+    self.clear()
+    self.changes.free()
+    self.steps.free()
+}
+
+// A document of one number, and changes that say what it was and what it became.
+test type Set = {
+    from: i64,
+    to: i64,
+}
+
+test fn set(past: *History[Set], doc: *i64, to: i64) {
+    past.add(Set { from: doc.*, to })
+    doc.* = to
+}
+
+test fn back(past: *History[Set], doc: *i64) -> bool {
+    let step = past.undo()
+    if step == null {
+        return false
+    }
+    var k = step.len
+    loop k > 0 {
+        k -= 1
+        assert(doc.* == step[k].to)
+        doc.* = step[k].from
+    }
+    return true
+}
+
+test fn again(past: *History[Set], doc: *i64) -> bool {
+    let step = past.redo()
+    if step == null {
+        return false
+    }
+    loop change in step {
+        assert(doc.* == change.from)
+        doc.* = change.to
+    }
+    return true
+}
+
+test "undone and done again, and what is new ends what was undone" {
+    var past = History.new[Set](&testing.alloc, 10)
+    defer past.free()
+    var doc: i64 = 0
+    assert(past.is_saved() && !back(&past, &doc) && !again(&past, &doc))
+    loop n in 1..4 {
+        set(&past, &doc, n)
+    }
+    assert(back(&past, &doc) && back(&past, &doc) && doc == 1)
+    assert(past.undos() == 1 && past.redos() == 2)
+    assert(again(&past, &doc) && doc == 2)
+    set(&past, &doc, 9)
+    assert(!again(&past, &doc) && past.undos() == 3 && past.redos() == 0)
+    assert(back(&past, &doc) && doc == 2 && back(&past, &doc) && back(&past, &doc) && !back(&past, &doc) && doc == 0)
+}
+
+test "a group is one step, and an empty one is none" {
+    var past = History.new[Set](&testing.alloc, 10)
+    defer past.free()
+    var doc: i64 = 0
+    past.begin()
+    past.end()
+    assert(past.undos() == 0 && past.is_saved())
+    past.begin()
+    set(&past, &doc, 1)
+    past.begin()
+    set(&past, &doc, 2)
+    past.end()
+    assert(past.undo() == null)
+    past.follow(1, Set { from: 2, to: 3 })
+    doc = 3
+    past.end()
+    set(&past, &doc, 4)
+    assert(past.undos() == 2)
+    assert(back(&past, &doc) && doc == 3 && back(&past, &doc) && doc == 0)
+    assert(again(&past, &doc) && doc == 3)
+}
+
+test "an end with no begin" expects panic("no begin before it") {
+    var past = History.new[Set](&testing.alloc, 10)
+    past.end()
+}
+
+test "small changes run together until something ends the run" {
+    var past = History.new[Set](&testing.alloc, 10)
+    defer past.free()
+    var doc: i64 = 0
+    let slide = fn(past: *History[Set], doc: *i64, kind: i64, to: i64) {
+        past.follow(kind, Set { from: doc.*, to })
+        doc.* = to
+    }
+    slide(&past, &doc, 1, 1)
+    slide(&past, &doc, 1, 2)
+    assert(past.undos() == 1)
+    slide(&past, &doc, 2, 3)
+    assert(past.undos() == 2)
+    past.pause()
+    slide(&past, &doc, 2, 4)
+    set(&past, &doc, 5)
+    slide(&past, &doc, 2, 6)
+    past.mark_saved()
+    slide(&past, &doc, 2, 7)
+    assert(past.undos() == 6 && !past.is_saved())
+    assert(back(&past, &doc) && doc == 6 && past.is_saved())
+    assert(again(&past, &doc))
+    slide(&past, &doc, 2, 8)
+    assert(past.undos() == 7)
+    // Folded, a run is one change however long it is.
+    past.fold = fn(last: *Set, next: *Set, alloc: mem.Allocator) -> bool {
+        last.to = next.to
+        return true
+    }
+    past.pause()
+    loop to in 9..500 {
+        slide(&past, &doc, 3, to)
+    }
+    let step = past.undo()
+    assert(step != null && step.len == 1 && step[0] == Set { from: 8, to: 499 })
+}
+
+test "saved, left and come back to, or out of reach" {
+    var past = History.new[Set](&testing.alloc, 3)
+    defer past.free()
+    var doc: i64 = 0
+    set(&past, &doc, 1)
+    past.mark_saved()
+    set(&past, &doc, 2)
+    assert(!past.is_saved() && back(&past, &doc) && past.is_saved())
+    assert(back(&past, &doc) && !past.is_saved())
+    // The saved state was undone, and something else is done now.
+    set(&past, &doc, 5)
+    assert(!past.is_saved() && back(&past, &doc) && !past.is_saved())
+    // The saved state is further back than is kept.
+    past.mark_saved()
+    loop n in 10..13 {
+        set(&past, &doc, n)
+    }
+    assert(back(&past, &doc) && back(&past, &doc) && back(&past, &doc) && past.is_saved())
+    loop n in 10..14 {
+        set(&past, &doc, n)
+    }
+    loop back(&past, &doc) {
+        assert(!past.is_saved())
+    }
+    // Saved with a group half done: no undo comes back to there.
+    past.clear()
+    past.begin()
+    set(&past, &doc, 20)
+    past.mark_saved()
+    set(&past, &doc, 21)
+    past.end()
+    assert(!past.is_saved() && back(&past, &doc) && !past.is_saved())
+}
+
+// A change that owns memory.
+test type Text = {
+    bytes: []u8,
+}
+
+test fn text(n: i64) -> Text {
+    return Text { bytes: mem.alloc_array[u8](&testing.alloc, n)[0..n] }
+}
+
+test "what is dropped is given back, by steps, by weight and by what is new" {
+    var past = History.new[Text](&testing.alloc, 100)
+    past.on_drop = fn(t: *Text, alloc: mem.Allocator) {
+        mem.free_array[u8](alloc, t.bytes.ptr, t.bytes.len)
+    }
+    past.limit(fn(t: *Text) -> i64 {
+        return t.bytes.len
+    }, 1000)
+    loop _ in 0..30 {
+        past.add(text(100))
+    }
+    assert(past.undos() == 10)
+    past.add(text(550))
+    assert(past.undos() == 5)
+    // The newest stays, whatever it weighs.
+    past.add(text(5000))
+    assert(past.undos() == 1)
+    past.add(text(10))
+    assert(past.undos() == 1)
+    _ = past.undo()
+    past.add(text(20))
+    assert(past.undos() == 1 && past.redos() == 0)
+    past.free()
+}
+
+test "what is undone or folded no longer weighs" {
+    var past = History.new[Set](&testing.alloc, 100)
+    defer past.free()
+    past.limit(fn(s: *Set) -> i64 {
+        return s.to
+    }, 1000)
+    past.add(Set { from: 0, to: 400 })
+    // Each is undone and gives way to the next: 400 and 500 are all there ever is.
+    loop _ in 0..5 {
+        past.add(Set { from: 0, to: 500 })
+        assert(past.undos() == 2 && past.undo() != null)
+    }
+    past.fold = fn(last: *Set, next: *Set, alloc: mem.Allocator) -> bool {
+        last.to = next.to
+        return true
+    }
+    loop to in 0..601 {
+        past.follow(1, Set { from: 0, to })
+    }
+    assert(past.undos() == 2)
+    past.follow(1, Set { from: 0, to: 601 })
+    assert(past.undos() == 1)
+}
+
+test "forgotten, and used again" {
+    var past = History.new[Set](&testing.alloc, 3)
+    defer past.free()
+    var doc: i64 = 0
+    loop n in 1..8 {
+        set(&past, &doc, n)
+    }
+    past.mark_saved()
+    past.begin()
+    past.clear()
+    assert(past.is_saved() && past.undos() == 0 && past.redos() == 0 && past.undo() == null)
+    loop n in 8..10 {
+        set(&past, &doc, n)
+    }
+    assert(past.undos() == 2 && back(&past, &doc) && back(&past, &doc) && doc == 7 && past.is_saved())
+    assert(again(&past, &doc))
+    past.clear()
+    assert(!past.is_saved() && doc == 8)
+    set(&past, &doc, 9)
+    assert(back(&past, &doc) && !past.is_saved())
+    // A run does not go on over it.
+    past.follow(1, Set { from: 8, to: 9 })
+    past.clear()
+    past.follow(1, Set { from: 9, to: 10 })
+    assert(past.undos() == 1)
+}
+
+test "a full history takes no more room" {
+    var past = History.new[Set](&testing.alloc, 20)
+    defer past.free()
+    var doc: i64 = 0
+    loop n in 1..5000 {
+        set(&past, &doc, n)
+    }
+    assert(past.undos() == 20 && past.changes.capacity() <= 64 && past.steps.capacity() <= 64)
+}
+
+// The plain way: every step a list of its own, none of it dropped in place.
+test type Plain = {
+    steps: vec.Vec[vec.Vec[i64]],
+    done: i64,
+    saved: i64,
+}
+
+test fn as_the_plain_way(src: *testing.Source) -> bool {
+    var arena = mem.Arena.pages(1 << 20)
+    defer arena.destroy()
+    let most = src.int(1, 6)
+    var past = History.new[i64](&testing.alloc, most)
+    defer past.free()
+    var plain = Plain { steps: vec.Vec.new[vec.Vec[i64]](&arena), done: 0, saved: 0 }
+    var open = false
+    var running: i64 = -1
+    loop n in 0..src.int(0, 60) {
+        let what = src.int(0, 9)
+        if what <= 4 {
+            let kind = src.int(0, 1)
+            let joins = if open { plain.done > 0 && running == 9 } else { what >= 3 && running == kind }
+            if what >= 3 {
+                past.follow(kind, n)
+            } else {
+                past.add(n)
+            }
+            if joins && plain.done == plain.steps.len {
+                if plain.saved == plain.done {
+                    plain.saved = -1
+                }
+                plain.steps.ptr[plain.done - 1].push(n)
+            } else {
+                if plain.saved > plain.done {
+                    plain.saved = -1
+                }
+                plain.steps.truncate(plain.done)
+                var step = vec.Vec.new[i64](&arena)
+                step.push(n)
+                plain.steps.push(step)
+                plain.done += 1
+                if plain.steps.len > most {
+                    _ = plain.steps.remove(0)
+                    plain.done -= 1
+                    plain.saved = if plain.saved > 0 { plain.saved - 1 } else { -1 }
+                }
+            }
+            running = if open { 9 } else if what >= 3 { kind } else { -1 }
+        } else if what == 5 {
+            if open {
+                past.end()
+            } else {
+                past.begin()
+            }
+            open = !open
+            running = -1
+        } else if what == 6 {
+            past.mark_saved()
+            plain.saved = plain.done
+            if !open {
+                running = -1
+            }
+        } else {
+            let step = if what == 7 { past.redo() } else { past.undo() }
+            let at = if what == 7 { plain.done } else { plain.done - 1 }
+            if open || at < 0 || at >= plain.steps.len {
+                if step != null {
+                    return false
+                }
+            } else {
+                if step == null {
+                    return false
+                }
+                let want = plain.steps.ptr[at].slice()
+                if step.len != want.len {
+                    return false
+                }
+                loop i in 0..want.len {
+                    if step[i] != want[i] {
+                        return false
+                    }
+                }
+                plain.done = if what == 7 { at + 1 } else { at }
+                running = -1
+            }
+        }
+        if past.undos() != plain.done || past.redos() != plain.steps.len - plain.done {
+            return false
+        }
+        if past.is_saved() != (plain.saved == plain.done) {
+            return false
+        }
+    }
+    return true
+}
+
+test "the same as the plain way, whatever is done" {
+    testing.check(as_the_plain_way, 3000)
+}
+
+bench "a step added to a full history" {
+    var past = History.new[Set](&mem.heap, 1000)
+    defer past.free()
+    loop n in 0..1000 {
+        past.add(Set { from: n, to: n + 1 })
+    }
+    loop i in testing.rounds() {
+        past.add(Set { from: i, to: i + 1 })
+    }
+}
+
+bench "a step undone and done again" {
+    var past = History.new[Set](&mem.heap, 1000)
+    defer past.free()
+    loop n in 0..1000 {
+        past.add(Set { from: n, to: n + 1 })
+    }
+    loop _ in testing.rounds() {
+        testing.keep(&past.undo())
+        testing.keep(&past.redo())
+    }
+}

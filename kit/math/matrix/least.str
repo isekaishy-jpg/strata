@@ -1,0 +1,378 @@
+//! The answer that comes nearest, where there are more equations than unknowns, or fewer: a line through a cloud, a camera
+//! from what it saw. The sum of the squares of what is left over is the least there is.
+//!
+//!     let x = matrix.Matrix.new[f64](alloc, a.cols, 1)
+//!     least.solve(alloc, x, a, b)                      // a x near b
+//!     least.ridge(alloc, x, a, b, 0.1)                 // and x small, at a cost
+//!     least.fixed(alloc, x, a, b, c, d)                // and c x = d exactly
+//!     least.no_less(alloc, x, a, b)                    // and no x below 0
+//!
+//! By turning, not by squaring `a`, which would lose twice the digits. Columns that say nothing new are found, and of all
+//! nearest answers the shortest is given. For many right sides give `x` and `b` as many columns; to use one `a` again later,
+//! keep its `Qr`.
+
+use std.math
+use std.mem
+use std.vmath
+use kit.math.matrix
+use linear
+
+/// `a` with its columns in the order `cols`, as `q r`: `r` an upper triangle in `m`, `q` a turn kept as mirrors, their
+/// directions below it (Householder's). The columns come greatest first of what is left, so `r`'s diagonal shrinks. `rank`:
+/// how many of them say something new. What is less than `max(rows, cols)` last digits of the first counts as nothing; where the
+/// numbers in `a` are known less well, set it lower.
+up type Qr[T] = { m: matrix.Matrix[T], by: ^T, cols: ^i32, rank: i64 }
+
+fn length[T](x: []T) -> T {
+    let square = vmath.dot(x, x)
+    // The plain way, unless it over- or underflows.
+    if square > math.min_positive[T]() / math.epsilon[T]() && square < math.INF { return math.sqrt(square) }
+    return matrix.columns(x, x.len).norm()
+}
+
+// Makes `x` a mirror that sends what it was to (size, 0, ..., 0), its direction's first number 1 and not kept. Gives what to
+// scale it by; 0 where nothing need be done. The first number is left as the size.
+fn to_mirror[T](x: []T) -> T {
+    let rest = if x.len > 1 { length(x[1..]) } else { 0.0 }
+    if rest == 0.0 { return 0.0 }
+    let size = -math.copysign(math.hypot(x[0], rest), x[0])
+    let by = (size - x[0]) / size
+    let less = x[0] - size
+    loop i in 1..x.len { x[i] /= less }
+    x[0] = size
+    return by
+}
+// What the mirror of direction (1, v[1], ...) does to every column of `to`.
+fn mirrored[T](v: []T, by: T, to: matrix.Matrix[T]) {
+    if by == 0.0 { return }
+    let rest = v[1..]
+    loop j in 0..to.cols {
+        let col = ^to.at[j * to.across]
+        let below = col[1..v.len]
+        let x = by * (col[0] + vmath.dot(rest, below))
+        col[0] -= x
+        matrix.add_row(below.ptr, -x, rest.ptr, rest.len)
+    }
+}
+
+up fn Qr.of[T](alloc: mem.Allocator, a: matrix.Matrix[T]) -> Qr[T] {
+    let (rows, cols) = (a.rows, a.cols)
+    let least = math.min(rows, cols)
+    var q = Qr[T] { m: a.copy(alloc), by: mem.alloc_array[T](alloc, least), cols: mem.alloc_array[i32](alloc, cols), rank: least }
+    // How long what is left of each column is: less at every step, and measured anew where too little of it is left to trust.
+    let sizes = mem.alloc_array[T](alloc, 2 * cols)
+    defer mem.free_array[T](alloc, sizes, 2 * cols)
+    let at = q.m.at
+    loop j in 0..cols {
+        q.cols[j] = j as i32
+        sizes[j] = length(at[j * rows..(j + 1) * rows])
+        sizes[cols + j] = sizes[j]
+    }
+    let trust = math.sqrt(math.epsilon[T]())
+    loop k in 0..least {
+        var far = k
+        loop j in k + 1..cols { if sizes[j] > sizes[far] { far = j } }
+        if far != k {
+            loop i in 0..rows {
+                let x = at[k * rows + i]
+                at[k * rows + i] = at[far * rows + i]
+                at[far * rows + i] = x
+            }
+            let c = q.cols[k]
+            q.cols[k] = q.cols[far]
+            q.cols[far] = c
+            sizes[far] = sizes[k]
+            sizes[cols + far] = sizes[cols + k]
+        }
+        let v = at[k * rows + k..(k + 1) * rows]
+        q.by[k] = to_mirror(v)
+        mirrored(v, q.by[k], q.m.block(k, k + 1, rows - k, cols - k - 1))
+        loop j in k + 1..cols {
+            if sizes[j] == 0.0 { continue }
+            let part = math.abs(at[j * rows + k]) / sizes[j]
+            let left = math.max((1.0 - part) * (1.0 + part), 0.0)
+            let whole = sizes[j] / sizes[cols + j]
+            if left * whole * whole <= trust {
+                sizes[j] = length(at[j * rows + k + 1..(j + 1) * rows])
+                sizes[cols + j] = sizes[j]
+            } else { sizes[j] *= math.sqrt(left) }
+        }
+    }
+    let nothing = if least > 0 { math.abs(at[0]) * math.max(rows, cols) as T * math.epsilon[T]() } else { 0.0 }
+    loop k in 0..least {
+        if !(math.abs(at[k * rows + k]) > nothing) {
+            q.rank = k
+            break
+        }
+    }
+    return q
+}
+up fn Qr.free[T](q: *Qr[T], alloc: mem.Allocator) {
+    mem.free_array[T](alloc, q.by, math.min(q.m.rows, q.m.cols))
+    mem.free_array[i32](alloc, q.cols, q.m.cols)
+    q.m.free(alloc)
+}
+/// Turns the columns of `b`, as long as `a`'s, by `q`'s mirror: `q' b`, in place. `back` undoes it.
+up fn Qr.turn[T](q: *Qr[T], b: matrix.Matrix[T]) {
+    assert(b.rows == q.m.rows && (b.down == 1 || b.rows <= 1))
+    let rows = q.m.rows
+    loop k in 0..math.min(rows, q.m.cols) { mirrored(q.m.at[k * rows + k..(k + 1) * rows], q.by[k], b.block(k, 0, rows - k, b.cols)) }
+}
+/// `q b` in place. Of the identity's first columns it gives `q`'s.
+up fn Qr.back[T](q: *Qr[T], b: matrix.Matrix[T]) {
+    assert(b.rows == q.m.rows && (b.down == 1 || b.rows <= 1))
+    let rows = q.m.rows
+    var k = math.min(rows, q.m.cols) - 1
+    loop k >= 0 {
+        mirrored(q.m.at[k * rows + k..(k + 1) * rows], q.by[k], b.block(k, 0, rows - k, b.cols))
+        k -= 1
+    }
+}
+/// The `x` with `a x` nearest to `b`, a column for each of `b`'s; where many are as near, the shortest.
+up fn Qr.solve[T](q: *Qr[T], alloc: mem.Allocator, x: matrix.Matrix[T], b: matrix.Matrix[T]) {
+    let (cols, rank) = (q.m.cols, q.rank)
+    assert(x.rows == cols && x.cols == b.cols && b.rows == q.m.rows)
+    x.fill(0.0)
+    if rank == 0 { return }
+    let c = b.copy(alloc)
+    defer c.free(alloc)
+    q.turn(c)
+    let y = matrix.Matrix.new[T](alloc, cols, b.cols)
+    defer y.free(alloc)
+    let top = y.block(0, 0, rank, b.cols)
+    top.put(c.block(0, 0, rank, b.cols))
+    let r = q.m.block(0, 0, rank, rank)
+    if rank == cols { linear.upper(r, top, false) } else {
+        // Wide: of all that solve the first `rank` rows the shortest lies in what those rows span, so by the same way with
+        // rows for columns.
+        let wide = matrix.Matrix.new[T](alloc, cols, rank)
+        defer wide.free(alloc)
+        loop i in 0..rank { loop j in i..cols { wide.set(j, i, q.m.get(i, j)) } }
+        var over = Qr.of(alloc, wide)
+        defer over.free(alloc)
+        // wide = p s with its columns in another order, so its mirror times y is s' p' y in that order.
+        let d = matrix.Matrix.new[T](alloc, rank, b.cols)
+        defer d.free(alloc)
+        loop i in 0..rank { d.row(i).put(top.row(over.cols[i] as i64)) }
+        linear.lower(over.m.block(0, 0, rank, rank).mirror(), d, false)
+        top.put(d)
+        over.back(y)
+    }
+    loop i in 0..cols { x.row(q.cols[i] as i64).put(y.row(i)) }
+}
+
+/// The `x` with `a x` nearest to `b`, a column for each of `b`'s; where many are as near, the shortest. Gives how many of `a`'s
+/// columns said something new: fewer than there are, and `x` was one of many.
+up fn solve[T](alloc: mem.Allocator, x: matrix.Matrix[T], a: matrix.Matrix[T], b: matrix.Matrix[T]) -> i64 {
+    var q = Qr.of(alloc, a)
+    defer q.free(alloc)
+    q.solve(alloc, x, b)
+    return q.rank
+}
+/// The `x` for which the square of what is left of `b` and `cost` times the square of `x` are least together (*ridge*,
+/// Tikhonov's): for many unknowns that are known badly. `cost` above 0.
+up fn ridge[T](alloc: mem.Allocator, x: matrix.Matrix[T], a: matrix.Matrix[T], b: matrix.Matrix[T], cost: T) {
+    let fine = cost > 0.0
+    assert(fine)
+    let more = matrix.Matrix.new[T](alloc, a.rows + a.cols, a.cols)
+    defer more.free(alloc)
+    more.block(0, 0, a.rows, a.cols).put(a)
+    loop i in 0..a.cols { more.set(a.rows + i, i, math.sqrt(cost)) }
+    let to = matrix.Matrix.new[T](alloc, a.rows + a.cols, b.cols)
+    defer to.free(alloc)
+    to.block(0, 0, b.rows, b.cols).put(b)
+    _ = solve(alloc, x, more, to)
+}
+/// The `x` with `a x` nearest to `b` of those with `c x = d`, which must be fewer equations than unknowns, none of them
+/// following from the others: else false, and nothing is written.
+up fn fixed[T](alloc: mem.Allocator, x: matrix.Matrix[T], a: matrix.Matrix[T], b: matrix.Matrix[T], c: matrix.Matrix[T], d: matrix.Matrix[T]) -> bool {
+    let (n, k) = (a.cols, c.rows)
+    assert(c.cols == n && x.rows == n && x.cols == b.cols && d.rows == k && d.cols == b.cols && b.rows == a.rows)
+    if k > n { return false }
+    // Turned so that the conditions say what the first k unknowns are and leave the others free.
+    var q = Qr.of(alloc, c.mirror())
+    defer q.free(alloc)
+    if q.rank < k { return false }
+    let y = matrix.Matrix.new[T](alloc, n, b.cols)
+    defer y.free(alloc)
+    let (set, free) = (y.block(0, 0, k, b.cols), y.block(k, 0, n - k, b.cols))
+    loop i in 0..k { set.row(i).put(d.row(q.cols[i] as i64)) }
+    linear.lower(q.m.block(0, 0, k, k).mirror(), set, false)
+    // a q, by the mirror of q' a'.
+    let turned = a.mirror().copy(alloc)
+    defer turned.free(alloc)
+    q.turn(turned)
+    let left = b.copy(alloc)
+    defer left.free(alloc)
+    matrix.add_mul(left, -1.0, turned.block(0, 0, k, a.rows).mirror(), set)
+    if n > k { _ = solve(alloc, free, turned.block(k, 0, n - k, a.rows).mirror(), left) }
+    q.back(y)
+    x.put(y)
+    return true
+}
+/// The `x` with `a x` nearest to `b` of those with no number below 0 (Lawson and Hanson's way): amounts, weights. For some
+/// hundreds of unknowns: it adds and drops them one by one.
+up fn no_less[T](alloc: mem.Allocator, x: matrix.Matrix[T], a: matrix.Matrix[T], b: matrix.Matrix[T]) {
+    let n = a.cols
+    assert(x.rows == n && x.cols == b.cols && b.rows == a.rows)
+    let used = mem.alloc_array[bool](alloc, n)
+    defer mem.free_array[bool](alloc, used, n)
+    let some = matrix.Matrix.new[T](alloc, a.rows, n)
+    defer some.free(alloc)
+    let (left, pull, z) = (matrix.Matrix.new[T](alloc, a.rows, 1), matrix.Matrix.new[T](alloc, n, 1), matrix.Matrix.new[T](alloc, n, 1))
+    defer left.free(alloc)
+    defer pull.free(alloc)
+    defer z.free(alloc)
+    x.fill(0.0)
+    let small = 10.0 * math.epsilon[T]() * a.norm_one() * math.max(a.rows, n) as T
+    loop j in 0..b.cols {
+        let (to, from) = (x.col(j), b.col(j))
+        loop i in 0..n { used[i] = false }
+        loop _ in 0..3 * n + 10 {
+            // Which unknown at 0 would bring the most by growing.
+            left.put(from)
+            matrix.add_mul(left, -1.0, a, to)
+            matrix.mul(pull, a.mirror(), left)
+            var best = -1
+            loop i in 0..n { if !used[i] && pull.at[i] > small * from.greatest() && (best < 0 || pull.at[i] > pull.at[best]) { best = i } }
+            if best < 0 { break }
+            used[best] = true
+            loop {
+                var count = 0
+                loop i in 0..n { if used[i] {
+                    some.col(count).put(a.col(i))
+                    count += 1
+                } }
+                if count == 0 { break }
+                _ = solve(alloc, z.block(0, 0, count, 1), some.block(0, 0, a.rows, count), from)
+                // As far that way as none goes below 0; those that come to it are out.
+                var far: T = 1.0
+                var k = 0
+                loop i in 0..n { if used[i] {
+                    let (now, then) = (to.get(i, 0), z.at[k])
+                    if then <= 0.0 { far = math.min(far, now / (now - then)) }
+                    k += 1
+                } }
+                k = 0
+                loop i in 0..n { if used[i] {
+                    let (now, then) = (to.get(i, 0), z.at[k])
+                    let next = now + far * (then - now)
+                    to.set(i, 0, if far == 1.0 { then } else { math.max(next, 0.0) })
+                    if far < 1.0 && (next <= math.epsilon[T]() * math.abs(then) || then <= 0.0 && now / (now - then) <= far) {
+                        to.set(i, 0, 0.0)
+                        used[i] = false
+                    }
+                    k += 1
+                } }
+                if far == 1.0 { break }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+test use std.testing
+
+test fn chance[T](r: *rand.Rng, rows: i64, cols: i64) -> matrix.Matrix[T] {
+    let m = matrix.Matrix.new[T](&testing.alloc, rows, cols)
+    loop j in 0..cols { loop i in 0..rows { m.set(i, j, (r.next_f64() * 2.0 - 1.0) as T) } }
+    return m
+}
+
+test fn nearest[T](near: f64) {
+    let alloc = &testing.alloc
+    var r = rand.Rng.new(630)
+    loop n in [[1, 1, 1], [5, 3, 3], [30, 7, 7], [9, 9, 9], [40, 12, 5], [6, 14, 6], [14, 20, 4], [90, 60, 60]][..] {
+        // Of the rank that is asked for.
+        var (p, s) = (chance[T](&r, n[0], n[2]), chance[T](&r, n[2], n[1]))
+        defer p.free(alloc)
+        defer s.free(alloc)
+        var a = matrix.Matrix.new[T](alloc, n[0], n[1])
+        defer a.free(alloc)
+        matrix.mul(a, p, s)
+        var b = chance[T](&r, n[0], 2)
+        defer b.free(alloc)
+        var x = matrix.Matrix.new[T](alloc, n[1], 2)
+        defer x.free(alloc)
+        assert(solve(alloc, x, a, b) == n[2])
+        // What is left is square to every column of a; and x lies in what the rows span, so it is the shortest.
+        var left = b.copy(alloc)
+        defer left.free(alloc)
+        matrix.add_mul(left, -1.0, a, x)
+        var pull = matrix.Matrix.new[T](alloc, n[1], 2)
+        defer pull.free(alloc)
+        matrix.mul(pull, a.mirror(), left)
+        assert(pull.greatest() as f64 < near)
+        var (u, v) = (matrix.Matrix.new[T](alloc, n[0], 2), matrix.Matrix.new[T](alloc, n[1], 2))
+        defer u.free(alloc)
+        defer v.free(alloc)
+        _ = solve(alloc, u, a.mirror(), x)
+        matrix.mul(v, a.mirror(), u)
+        matrix.add(v, -1.0, x)
+        assert(v.greatest() as f64 < near * 10.0 * (1.0 + x.greatest() as f64))
+        // q is a turn and q r is a.
+        var q = Qr.of(alloc, a)
+        defer q.free(alloc)
+        var whole = matrix.Matrix.new[T](alloc, n[0], n[1])
+        defer whole.free(alloc)
+        loop j in 0..n[1] { loop i in 0..math.min(j + 1, n[0]) { whole.set(i, j, q.m.get(i, j)) } }
+        q.back(whole)
+        loop j in 0..n[1] { loop i in 0..n[0] { assert(math.abs(whole.get(i, j) as f64 - a.get(i, q.cols[j] as i64) as f64) < near) } }
+    }
+}
+test "the nearest answer, and the shortest of many" {
+    nearest[f64](1e-11)
+    nearest[f32](2e-3)
+}
+
+test "at a cost, with conditions, and none below 0" {
+    let alloc = &testing.alloc
+    var r = rand.Rng.new(631)
+    loop turn in 0..30 {
+        let (rows, cols) = (r.next_range(8, 20), r.next_range(3, 8))
+        var (a, b, x) = (chance[f64](&r, rows, cols), chance[f64](&r, rows, 1), matrix.Matrix.new[f64](alloc, cols, 1))
+        defer a.free(alloc)
+        defer b.free(alloc)
+        defer x.free(alloc)
+        let (left, pull) = (matrix.Matrix.new[f64](alloc, rows, 1), matrix.Matrix.new[f64](alloc, cols, 1))
+        defer left.free(alloc)
+        defer pull.free(alloc)
+        // a'(b - a x) = cost x
+        ridge(alloc, x, a, b, 0.5)
+        left.put(b)
+        matrix.add_mul(left, -1.0, a, x)
+        matrix.mul(pull, a.mirror(), left)
+        matrix.add(pull, -0.5, x)
+        assert(pull.greatest() < 1e-13)
+        // Moving along what the conditions leave free brings nothing: the pull is a sum of the conditions' rows.
+        var (c, d) = (chance[f64](&r, 2, cols), chance[f64](&r, 2, 1))
+        defer c.free(alloc)
+        defer d.free(alloc)
+        assert(fixed(alloc, x, a, b, c, d))
+        let off = d.copy(alloc)
+        defer off.free(alloc)
+        matrix.add_mul(off, -1.0, c, x)
+        assert(off.greatest() < 1e-12)
+        left.put(b)
+        matrix.add_mul(left, -1.0, a, x)
+        matrix.mul(pull, a.mirror(), left)
+        let parts = matrix.Matrix.new[f64](alloc, 2, 1)
+        defer parts.free(alloc)
+        _ = solve(alloc, parts, c.mirror(), pull)
+        matrix.add_mul(pull, -1.0, c.mirror(), parts)
+        assert(pull.greatest() < 1e-11)
+        // Each is at 0 and would bring nothing by growing, or above it and rests.
+        no_less(alloc, x, a, b)
+        left.put(b)
+        matrix.add_mul(left, -1.0, a, x)
+        matrix.mul(pull, a.mirror(), left)
+        loop i in 0..cols { assert(x.get(i, 0) >= 0.0 && pull.get(i, 0) < 1e-12 && (x.get(i, 0) == 0.0 || math.abs(pull.get(i, 0)) < 1e-12)) }
+    }
+    // Two conditions that are one.
+    var (a, b, c, d, x) = ([1.0, 0.0, 0.0, 1.0], [1.0, 2.0], [1.0, 2.0, 1.0, 2.0], [1.0, 2.0], [0.0, 0.0])
+    assert(!fixed(alloc, matrix.columns(x[..], 2), matrix.columns(a[..], 2), matrix.columns(b[..], 2), matrix.columns(c[..], 2), matrix.columns(d[..], 2)))
+}

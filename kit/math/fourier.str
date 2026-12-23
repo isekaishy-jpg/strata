@@ -1,0 +1,997 @@
+//! Which frequencies are in a signal, and the signal from them (*Fourier's transform*).
+//!
+//!     var plan = fourier.Plan.new[f32](alloc, 1024)
+//!     defer plan.free()
+//!     plan.forward(re[..], im[..])                    // where they lie
+//!     plan.back(re[..], im[..])                       // as they were
+//!
+//!     var real = fourier.Real.new[f32](alloc, 48000)  // of a signal without imaginary parts, in half the time
+//!     real.forward(signal[..], re[..], im[..])        // 24001 of each
+//!
+//! Number `k` of what comes out is the sum of `x[i] e^(-2 pi i k / n)`: how much there is of what goes round `k` times in
+//! all. `forward` does not scale it, and `back` divides by `n`, so that one undoes the other. Any length will do.
+//! A product of 2, 3, 5 and 7 is quickest, `good` gives the next one, and others take some five times as long.
+//!
+//! The two parts of the numbers are kept apart, and not in pairs, so that eight of each are worked at once without
+//! shuffling them.
+//!
+//! A plan holds the factors, each worked out by itself, and the room it works in. Running one allocates nothing, but
+//! two threads need a plan each. What comes out is off by about as much of the whole as the floats are fine, times the
+//! root of the logarithm of the length.
+//!
+//! Real transforms of cosines alone are in `kit.math.fourier.cosine`, and long filters in `kit.math.fourier.convolve`.
+
+use std.math
+use std.mem
+
+/// e^(-2 pi i k / n), each part within an ulp.
+up fn root(k: i64, n: i64) -> (f64, f64) {
+    // From the nearest quarter turn, by the eighth it is in, so that no angle is above an eighth.
+    let a = (k % n + n) % n * 8
+    let eighth = a / n
+    let left = (a - eighth * n) as f64 / n as f64
+    let (s, c) = math.sin_cos((if (eighth & 1) == 0 { left } else { 1.0 - left }) * (math.PI / 4.0))
+    return match eighth {
+        0 => (c, -s)
+        1 => (s, -c)
+        2 => (-s, -c)
+        3 => (-c, -s)
+        4 => (-c, s)
+        5 => (-s, c)
+        6 => (s, c)
+        _ => (c, s)
+    }
+}
+
+/// The least length from `n` on that is a product of 2, 3, 5 and 7.
+up fn good(n: i64) -> i64 {
+    var at = math.max(n, 1)
+    loop {
+        var left = at
+        loop p in [2, 3, 5, 7][..] { loop left % p == 0 { left /= p } }
+        if left == 1 { return at }
+        at += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lengths that are products of 2, 3, 5 and 7
+// ---------------------------------------------------------------------------
+
+// One step: rows of `radix` numbers `m` apart, and where its factors are.
+type Step = { radix: i64, m: i64, at: i64 }
+
+// Stockham's way, which puts everything in its place as it goes: each step reads one pair of rows and writes the
+// other, `s` numbers side by side alike, and `s` grows by the radix.
+type Smooth[T] = { n: i64, count: i64, steps: [40]Step, factors: []T, alloc: mem.Allocator }
+
+fn Smooth.new[T](alloc: mem.Allocator, n: i64) -> Smooth[T] {
+    var out = Smooth[T] { n, count: 0, steps: [Step { radix: 1, m: 1, at: 0 }; 40], factors: mem.view[T](null, 0), alloc }
+    var (left, size) = (n, 0)
+    loop radix in [4, 2, 3, 5, 7][..] { loop left % radix == 0 {
+        left /= radix
+        out.steps[out.count] = Step { radix, m: left, at: size }
+        size += left * (radix - 1) * 2
+        out.count += 1
+    } }
+    assert(left == 1)
+    let f = mem.alloc_array[T](alloc, math.max(size, 1))
+    loop step in out.steps[0..out.count] {
+        let whole = step.m * step.radix
+        loop p in 0..step.m { loop k in 1..step.radix {
+            // All the first ones, then all the second: a step of one number at a time takes several beside each other.
+            let (c, s) = root(p * k, whole)
+            f[step.at + (k * 2 - 2) * step.m + p] = c as T
+            f[step.at + (k * 2 - 1) * step.m + p] = s as T
+        } }
+    }
+    out.factors = f[0..math.max(size, 1)]
+    return out
+}
+fn Smooth.free[T](p: *Smooth[T]) { mem.free_array[T](p.alloc, p.factors.ptr, p.factors.len) }
+
+// Where a step reads and writes.
+type Rows[T] = { re: ^T, im: ^T, to_re: ^T, to_im: ^T }
+
+fn at[T, V](p: ^T, i: i64) -> *V { return ^p[i] as *V }
+
+// Written turned by its factor.
+fn turn_to[T, V](r: *Rows[T], to: i64, x: V, y: V, c: T, d: T) {
+    let u = x * c - y * d
+    let v = x * d + y * c
+    at[T, V](r.to_re, to).* = u
+    at[T, V](r.to_im, to).* = v
+}
+
+// Four numbers `s m` apart to four `s` apart, each but the first turned by its factor: numbers `first` to `end` of each row,
+// `wide` at a time. Each value has a name first and is written after, so that it stays in a register.
+fn four[T, V](r: *Rows[T], m: i64, s: i64, f: ^T, first: i64, end: i64, wide: i64) {
+    let far = s * m
+    loop p in 0..m {
+        var q = first
+        loop q < end {
+            let from = s * p + q
+            let to = s * 4 * p + q
+            q += wide
+            let a_re = at[T, V](r.re, from).*
+            let a_im = at[T, V](r.im, from).*
+            let b_re = at[T, V](r.re, from + far).*
+            let b_im = at[T, V](r.im, from + far).*
+            let c_re = at[T, V](r.re, from + 2 * far).*
+            let c_im = at[T, V](r.im, from + 2 * far).*
+            let d_re = at[T, V](r.re, from + 3 * far).*
+            let d_im = at[T, V](r.im, from + 3 * far).*
+            let p_re = a_re + c_re
+            let p_im = a_im + c_im
+            let q_re = a_re - c_re
+            let q_im = a_im - c_im
+            let u_re = b_re + d_re
+            let u_im = b_im + d_im
+            let v_re = b_im - d_im
+            let v_im = d_re - b_re
+            let o_re = p_re + u_re
+            let o_im = p_im + u_im
+            at[T, V](r.to_re, to).* = o_re
+            at[T, V](r.to_im, to).* = o_im
+            turn_to[T, V](r, to + s, q_re + v_re, q_im + v_im, f[p], f[p + m])
+            turn_to[T, V](r, to + 2 * s, p_re - u_re, p_im - u_im, f[p + 2 * m], f[p + 3 * m])
+            turn_to[T, V](r, to + 3 * s, q_re - v_re, q_im - v_im, f[p + 4 * m], f[p + 5 * m])
+        }
+    }
+}
+
+// One group of four of the first step.
+fn four_one[T](r: *Rows[T], m: i64, f: ^T, p: i64) {
+    let c = p + 2 * m
+    let (p_re, p_im, q_re, q_im) = (r.re[p] + r.re[c], r.im[p] + r.im[c], r.re[p] - r.re[c], r.im[p] - r.im[c])
+    let (b, d) = (p + m, p + 3 * m)
+    let (u_re, u_im, v_re, v_im) = (r.re[b] + r.re[d], r.im[b] + r.im[d], r.im[b] - r.im[d], r.re[d] - r.re[b])
+    let to = 4 * p
+    r.to_re[to] = p_re + u_re
+    r.to_im[to] = p_im + u_im
+    turn_to[T, T](r, to + 1, q_re + v_re, q_im + v_im, f[p], f[b])
+    turn_to[T, T](r, to + 2, p_re - u_re, p_im - u_im, f[c], f[d])
+    turn_to[T, T](r, to + 3, q_re - v_re, q_im - v_im, f[p + 4 * m], f[p + 5 * m])
+}
+fn by_four[T, W: i64](r: *Rows[T], m: i64, s: i64, f: ^T) {
+    if s == 1 {
+        // The first step: as many beside each other as a register holds, each with its own factors.
+        var p = 0
+        loop p + W <= m {
+            let a_re = at[T, [W]T](r.re, p).*
+            let a_im = at[T, [W]T](r.im, p).*
+            let b_re = at[T, [W]T](r.re, p + m).*
+            let b_im = at[T, [W]T](r.im, p + m).*
+            let c_re = at[T, [W]T](r.re, p + 2 * m).*
+            let c_im = at[T, [W]T](r.im, p + 2 * m).*
+            let d_re = at[T, [W]T](r.re, p + 3 * m).*
+            let d_im = at[T, [W]T](r.im, p + 3 * m).*
+            let p_re = a_re + c_re
+            let p_im = a_im + c_im
+            let q_re = a_re - c_re
+            let q_im = a_im - c_im
+            let u_re = b_re + d_re
+            let u_im = b_im + d_im
+            let v_re = b_im - d_im
+            let v_im = d_re - b_re
+            let x_re = q_re + v_re
+            let x_im = q_im + v_im
+            let y_re = p_re - u_re
+            let y_im = p_im - u_im
+            let z_re = q_re - v_re
+            let z_im = q_im - v_im
+            let w0 = at[T, [W]T](f, p).*
+            let w1 = at[T, [W]T](f, p + m).*
+            let w2 = at[T, [W]T](f, p + 2 * m).*
+            let w3 = at[T, [W]T](f, p + 3 * m).*
+            let w4 = at[T, [W]T](f, p + 4 * m).*
+            let w5 = at[T, [W]T](f, p + 5 * m).*
+            let o0 = p_re + u_re
+            let o1 = p_im + u_im
+            let o2 = x_re * w0 - x_im * w1
+            let o3 = x_re * w1 + x_im * w0
+            let o4 = y_re * w2 - y_im * w3
+            let o5 = y_re * w3 + y_im * w2
+            let o6 = z_re * w4 - z_im * w5
+            let o7 = z_re * w5 + z_im * w4
+            loop i in 0..W {
+                let to = (p + i) * 4
+                r.to_re[to] = o0[i]
+                r.to_re[to + 1] = o2[i]
+                r.to_re[to + 2] = o4[i]
+                r.to_re[to + 3] = o6[i]
+                r.to_im[to] = o1[i]
+                r.to_im[to + 1] = o3[i]
+                r.to_im[to + 2] = o5[i]
+                r.to_im[to + 3] = o7[i]
+            }
+            p += W
+        }
+        // What is left over, one number at a time.
+        loop p < m {
+            four_one(r, m, f, p)
+            p += 1
+        }
+        return
+    }
+    // The fours come first, so a row is of 4, 16, 64 and so on, or as many times as many rows as lie beside each other.
+    if s >= W { four[T, [W]T](r, m, s, f, 0, s, W) } else { four[T, [4]T](r, m, s, f, 0, s, 4) }
+}
+
+fn two[T, V](r: *Rows[T], m: i64, s: i64, f: ^T, first: i64, end: i64, wide: i64) {
+    let far = s * m
+    loop p in 0..m {
+        let c = f[p]
+        let d = f[p + m]
+        var q = first
+        loop q < end {
+            let from = s * p + q
+            let to = s * 2 * p + q
+            q += wide
+            let a_re = at[T, V](r.re, from).*
+            let a_im = at[T, V](r.im, from).*
+            let b_re = at[T, V](r.re, from + far).*
+            let b_im = at[T, V](r.im, from + far).*
+            let x_re = a_re - b_re
+            let x_im = a_im - b_im
+            let o_re = a_re + b_re
+            let o_im = a_im + b_im
+            let x0 = x_re * c - x_im * d
+            let x1 = x_re * d + x_im * c
+            at[T, V](r.to_re, to).* = o_re
+            at[T, V](r.to_im, to).* = o_im
+            at[T, V](r.to_re, to + s).* = x0
+            at[T, V](r.to_im, to + s).* = x1
+        }
+    }
+}
+fn by_two[T, W: i64](r: *Rows[T], m: i64, s: i64, f: ^T) {
+    let whole = s - s % W
+    if whole > 0 { two[T, [W]T](r, m, s, f, 0, whole, W) }
+    if whole < s { two[T, T](r, m, s, f, whole, s, 1) }
+}
+
+// The cosines and sines of whole turns over an odd `R`.
+fn turns[T, R: i64]() -> [2][R]T {
+    var out: [2][R]T = [[0.0; R]; 2]
+    loop k in 0..R {
+        let (c, s) = root(k, R)
+        out[0][k] = c as T
+        out[1][k] = s as T
+    }
+    return out
+}
+// Three numbers: those on either side of the first by their sum and their difference.
+fn three[T, V](r: *Rows[T], m: i64, s: i64, f: ^T, first: i64, end: i64, wide: i64) {
+    let far = s * m
+    let half: T = 0.5
+    let side: T = 0.8660254037844386467637231707529362
+    loop p in 0..m {
+        let w0 = f[p]
+        let w1 = f[p + m]
+        let w2 = f[p + 2 * m]
+        let w3 = f[p + 3 * m]
+        var q = first
+        loop q < end {
+            let from = s * p + q
+            let to = s * 3 * p + q
+            q += wide
+            let a_re = at[T, V](r.re, from).*
+            let a_im = at[T, V](r.im, from).*
+            let b_re = at[T, V](r.re, from + far).*
+            let b_im = at[T, V](r.im, from + far).*
+            let c_re = at[T, V](r.re, from + 2 * far).*
+            let c_im = at[T, V](r.im, from + 2 * far).*
+            let u_re = b_re + c_re
+            let u_im = b_im + c_im
+            let v_re = (b_im - c_im) * side
+            let v_im = (c_re - b_re) * side
+            let t_re = a_re - u_re * half
+            let t_im = a_im - u_im * half
+            let o_re = a_re + u_re
+            let o_im = a_im + u_im
+            let x_re = t_re + v_re
+            let x_im = t_im + v_im
+            let y_re = t_re - v_re
+            let y_im = t_im - v_im
+            let x0 = x_re * w0 - x_im * w1
+            let x1 = x_re * w1 + x_im * w0
+            let y0 = y_re * w2 - y_im * w3
+            let y1 = y_re * w3 + y_im * w2
+            at[T, V](r.to_re, to).* = o_re
+            at[T, V](r.to_im, to).* = o_im
+            at[T, V](r.to_re, to + s).* = x0
+            at[T, V](r.to_im, to + s).* = x1
+            at[T, V](r.to_re, to + 2 * s).* = y0
+            at[T, V](r.to_im, to + 2 * s).* = y1
+        }
+    }
+}
+fn five[T, V](r: *Rows[T], m: i64, s: i64, f: ^T, first: i64, end: i64, wide: i64) {
+    let far = s * m
+    let c1: T = 0.3090169943749474241022934171828191
+    let c2: T = -0.8090169943749474241022934171828191
+    let s1: T = 0.9510565162951535721164393333793821
+    let s2: T = 0.5877852522924731291687059546390728
+    loop p in 0..m {
+        var q = first
+        loop q < end {
+            let from = s * p + q
+            let to = s * 5 * p + q
+            q += wide
+            let a_re = at[T, V](r.re, from).*
+            let a_im = at[T, V](r.im, from).*
+            let b_re = at[T, V](r.re, from + far).*
+            let b_im = at[T, V](r.im, from + far).*
+            let c_re = at[T, V](r.re, from + 2 * far).*
+            let c_im = at[T, V](r.im, from + 2 * far).*
+            let d_re = at[T, V](r.re, from + 3 * far).*
+            let d_im = at[T, V](r.im, from + 3 * far).*
+            let e_re = at[T, V](r.re, from + 4 * far).*
+            let e_im = at[T, V](r.im, from + 4 * far).*
+            let p1_re = b_re + e_re
+            let p1_im = b_im + e_im
+            let p2_re = c_re + d_re
+            let p2_im = c_im + d_im
+            let m1_re = b_im - e_im
+            let m1_im = e_re - b_re
+            let m2_re = c_im - d_im
+            let m2_im = d_re - c_re
+            let o_re = a_re + p1_re + p2_re
+            let o_im = a_im + p1_im + p2_im
+            let t1_re = a_re + p1_re * c1 + p2_re * c2
+            let t1_im = a_im + p1_im * c1 + p2_im * c2
+            let t2_re = a_re + p1_re * c2 + p2_re * c1
+            let t2_im = a_im + p1_im * c2 + p2_im * c1
+            let v1_re = m1_re * s1 + m2_re * s2
+            let v1_im = m1_im * s1 + m2_im * s2
+            let v2_re = m1_re * s2 - m2_re * s1
+            let v2_im = m1_im * s2 - m2_im * s1
+            at[T, V](r.to_re, to).* = o_re
+            at[T, V](r.to_im, to).* = o_im
+            turn_to[T, V](r, to + s, t1_re + v1_re, t1_im + v1_im, f[p], f[p + m])
+            turn_to[T, V](r, to + 2 * s, t2_re + v2_re, t2_im + v2_im, f[p + 2 * m], f[p + 3 * m])
+            turn_to[T, V](r, to + 3 * s, t2_re - v2_re, t2_im - v2_im, f[p + 4 * m], f[p + 5 * m])
+            turn_to[T, V](r, to + 4 * s, t1_re - v1_re, t1_im - v1_im, f[p + 6 * m], f[p + 7 * m])
+        }
+    }
+}
+fn seven[T, V](r: *Rows[T], m: i64, s: i64, f: ^T, first: i64, end: i64, wide: i64) {
+    let far = s * m
+    let c1: T = 0.6234898018587335305250048840042398
+    let c2: T = -0.2225209339563144042889025644967948
+    let c3: T = -0.9009688679024191262361023195074451
+    let s1: T = 0.7818314824680298087084445266740578
+    let s2: T = 0.9749279121818236070181316829939312
+    let s3: T = 0.4338837391175581204757683328483588
+    loop p in 0..m {
+        var q = first
+        loop q < end {
+            let from = s * p + q
+            let to = s * 7 * p + q
+            q += wide
+            let a_re = at[T, V](r.re, from).*
+            let a_im = at[T, V](r.im, from).*
+            let p1_re = at[T, V](r.re, from + far).* + at[T, V](r.re, from + 6 * far).*
+            let p1_im = at[T, V](r.im, from + far).* + at[T, V](r.im, from + 6 * far).*
+            let p2_re = at[T, V](r.re, from + 2 * far).* + at[T, V](r.re, from + 5 * far).*
+            let p2_im = at[T, V](r.im, from + 2 * far).* + at[T, V](r.im, from + 5 * far).*
+            let p3_re = at[T, V](r.re, from + 3 * far).* + at[T, V](r.re, from + 4 * far).*
+            let p3_im = at[T, V](r.im, from + 3 * far).* + at[T, V](r.im, from + 4 * far).*
+            let m1_re = at[T, V](r.im, from + far).* - at[T, V](r.im, from + 6 * far).*
+            let m1_im = at[T, V](r.re, from + 6 * far).* - at[T, V](r.re, from + far).*
+            let m2_re = at[T, V](r.im, from + 2 * far).* - at[T, V](r.im, from + 5 * far).*
+            let m2_im = at[T, V](r.re, from + 5 * far).* - at[T, V](r.re, from + 2 * far).*
+            let m3_re = at[T, V](r.im, from + 3 * far).* - at[T, V](r.im, from + 4 * far).*
+            let m3_im = at[T, V](r.re, from + 4 * far).* - at[T, V](r.re, from + 3 * far).*
+            let t1_re = a_re + p1_re * c1 + p2_re * c2 + p3_re * c3
+            let t1_im = a_im + p1_im * c1 + p2_im * c2 + p3_im * c3
+            let t2_re = a_re + p1_re * c2 + p2_re * c3 + p3_re * c1
+            let t2_im = a_im + p1_im * c2 + p2_im * c3 + p3_im * c1
+            let t3_re = a_re + p1_re * c3 + p2_re * c1 + p3_re * c2
+            let t3_im = a_im + p1_im * c3 + p2_im * c1 + p3_im * c2
+            let v1_re = m1_re * s1 + m2_re * s2 + m3_re * s3
+            let v1_im = m1_im * s1 + m2_im * s2 + m3_im * s3
+            let v2_re = m1_re * s2 - m2_re * s3 - m3_re * s1
+            let v2_im = m1_im * s2 - m2_im * s3 - m3_im * s1
+            let v3_re = m1_re * s3 - m2_re * s1 + m3_re * s2
+            let v3_im = m1_im * s3 - m2_im * s1 + m3_im * s2
+            at[T, V](r.to_re, to).* = a_re + p1_re + p2_re + p3_re
+            at[T, V](r.to_im, to).* = a_im + p1_im + p2_im + p3_im
+            turn_to[T, V](r, to + s, t1_re + v1_re, t1_im + v1_im, f[p], f[p + m])
+            turn_to[T, V](r, to + 2 * s, t2_re + v2_re, t2_im + v2_im, f[p + 2 * m], f[p + 3 * m])
+            turn_to[T, V](r, to + 3 * s, t3_re + v3_re, t3_im + v3_im, f[p + 4 * m], f[p + 5 * m])
+            turn_to[T, V](r, to + 4 * s, t3_re - v3_re, t3_im - v3_im, f[p + 6 * m], f[p + 7 * m])
+            turn_to[T, V](r, to + 5 * s, t2_re - v2_re, t2_im - v2_im, f[p + 8 * m], f[p + 9 * m])
+            turn_to[T, V](r, to + 6 * s, t1_re - v1_re, t1_im - v1_im, f[p + 10 * m], f[p + 11 * m])
+        }
+    }
+}
+// Any of the odd ones by loops, for rows of less than a register: these are few, and the others need no second copy.
+fn odd[T, V](r: *Rows[T], radix: i64, m: i64, s: i64, f: ^T, first: i64, end: i64, wide: i64) {
+    let far = s * m
+    let half = (radix + 1) / 2
+    var c: [7]T = [1.0; 7]
+    var d: [7]T = [0.0; 7]
+    loop k in 1..radix {
+        let (x, y) = root(k, radix)
+        c[k] = x as T
+        d[k] = y as T
+    }
+    loop p in 0..m {
+        var q = first
+        loop q < end {
+            let from = s * p + q
+            let to = s * radix * p + q
+            q += wide
+            let a_re = at[T, V](r.re, from).*
+            let a_im = at[T, V](r.im, from).*
+            var o_re = a_re
+            var o_im = a_im
+            loop k in 1..half {
+                o_re = o_re + at[T, V](r.re, from + k * far).* + at[T, V](r.re, from + (radix - k) * far).*
+                o_im = o_im + at[T, V](r.im, from + k * far).* + at[T, V](r.im, from + (radix - k) * far).*
+            }
+            at[T, V](r.to_re, to).* = o_re
+            at[T, V](r.to_im, to).* = o_im
+            loop j in 1..half {
+                // Those on either side of the first by their sum and by their difference.
+                var t_re = a_re
+                var t_im = a_im
+                var v_re = a_re * 0.0
+                var v_im = v_re
+                loop k in 1..half {
+                    let x_re = at[T, V](r.re, from + k * far).*
+                    let x_im = at[T, V](r.im, from + k * far).*
+                    let y_re = at[T, V](r.re, from + (radix - k) * far).*
+                    let y_im = at[T, V](r.im, from + (radix - k) * far).*
+                    let i = j * k % radix
+                    t_re = t_re + (x_re + y_re) * c[i]
+                    t_im = t_im + (x_im + y_im) * c[i]
+                    v_re = v_re - (x_im - y_im) * d[i]
+                    v_im = v_im + (x_re - y_re) * d[i]
+                }
+                let g = p + (2 * j - 2) * m
+                let h = p + (2 * (radix - j) - 2) * m
+                turn_to[T, V](r, to + j * s, t_re + v_re, t_im + v_im, f[g], f[g + m])
+                turn_to[T, V](r, to + (radix - j) * s, t_re - v_re, t_im - v_im, f[h], f[h + m])
+            }
+        }
+    }
+}
+fn written_out[T, V](r: *Rows[T], radix: i64, m: i64, s: i64, f: ^T, end: i64, wide: i64) {
+    match radix {
+        3 => three[T, V](r, m, s, f, 0, end, wide)
+        5 => five[T, V](r, m, s, f, 0, end, wide)
+        _ => seven[T, V](r, m, s, f, 0, end, wide)
+    }
+}
+fn by_odd[T, W: i64](r: *Rows[T], radix: i64, m: i64, s: i64, f: ^T) {
+    let whole = s - s % W
+    if whole > 0 { written_out[T, [W]T](r, radix, m, s, f, whole, W) }
+    if whole == s { return }
+    if W == 8 && s == 4 {
+        // Every length that is 4 times an odd one comes by here.
+        written_out[T, [4]T](r, radix, m, s, f, 4, 4)
+        return
+    }
+    odd[T, T](r, radix, m, s, f, whole, s, 1)
+}
+
+fn steps_of[T, W: i64](p: *Smooth[T], r: *Rows[T], beside: i64) -> bool {
+    var s = beside
+    var there = false
+    loop i in 0..p.count {
+        let step = p.steps[i]
+        let f = ^p.factors[step.at]
+        match step.radix {
+            4 => by_four[T, W](r, step.m, s, f)
+            2 => by_two[T, W](r, step.m, s, f)
+            _ => by_odd[T, W](r, step.radix, step.m, s, f)
+        }
+        s *= step.radix
+        r.* = Rows[T] { re: r.to_re, im: r.to_im, to_re: r.re, to_im: r.im }
+        there = !there
+    }
+    return there
+}
+// Transforms `beside` rows at once, which lie across each other: number `i` of row `q` at `q + beside * i`. `to` is as
+// much room again; true where the answer ended up there.
+fn Smooth.run[T](p: *Smooth[T], re: ^T, im: ^T, to_re: ^T, to_im: ^T, beside: i64) -> bool {
+    var r = Rows[T] { re, im, to_re, to_im }
+    return if sizeof(T) == 4 { steps_of[T, 8](p, &r, beside) } else { steps_of[T, 4](p, &r, beside) }
+}
+
+fn copy[T](from: ^T, to: ^T, n: i64) {
+    var i = 0
+    loop i + 8 <= n {
+        at[T, [8]T](to, i).* = at[T, [8]T](from, i).*
+        i += 8
+    }
+    loop i < n {
+        to[i] = from[i]
+        i += 1
+    }
+}
+fn scale[T](p: ^T, by: T, n: i64) {
+    var i = 0
+    loop i + 8 <= n {
+        at[T, [8]T](p, i).* = at[T, [8]T](p, i).* * by
+        i += 8
+    }
+    loop i < n {
+        p[i] *= by
+        i += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A stretch of frequencies, and any other length
+// ---------------------------------------------------------------------------
+
+/// A few frequencies close together: a stretch of the range looked at as finely as is asked (the *chirp z transform*).
+/// Bluestein's way, by three transforms of twice the length.
+up type Zoom[T] = { n: i64, count: i64, inner: Smooth[T], first: []T, last: []T, kernel: []T, room: []T }
+
+// e^(-pi i x k^2 + -2 pi i y k), by turns, of which only the part of one counts.
+fn swing(x: f64, y: f64, k: i64) -> (f64, f64) {
+    let square = (k * k) as f64
+    let (a, b) = (x * square, y * 2.0 * k as f64)
+    // What is left of each over whole turns of 2, with what its rounding lost.
+    let t = (a - 2.0 * math.round(a * 0.5)) + math.fma(x, square, -a) + (b - 2.0 * math.round(b * 0.5)) + math.fma(y * 2.0, k as f64, -b)
+    let (s, c) = math.sin_cos(-math.PI * t)
+    return (c, s)
+}
+
+fn zoomed[T](alloc: mem.Allocator, n: i64, count: i64, from: f64, step: f64, own: bool) -> Zoom[T] {
+    // Of eights, whose first step is the quickest.
+    let size = 8 * good((n + count + 6) / 8)
+    var inner = Smooth.new[T](alloc, size)
+    let whole = mem.alloc_array[T](alloc, 2 * n + 2 * count + 2 * size + 4 * size)
+    let (a, b, k) = (2 * n, 2 * n + 2 * count, 2 * n + 2 * count + 2 * size)
+    let out = Zoom[T] { n, count, inner, first: whole[0..a], last: whole[a..b], kernel: whole[b..k], room: whole[k..k + 4 * size] }
+    // For a whole transform the angles are k^2 over 2 n, whose remainder is exact.
+    loop i in 0..n {
+        let (c, s) = if own { root(i * i % (2 * n), 2 * n) } else { swing(step, from, i) }
+        out.first[i] = c as T
+        out.first[n + i] = s as T
+    }
+    loop i in 0..size {
+        out.kernel[i] = 0.0
+        out.kernel[size + i] = 0.0
+    }
+    loop i in 0..math.max(n, count) {
+        let (c, s) = if own { root(i * i % (2 * n), 2 * n) } else { swing(step, 0.0, i) }
+        // The turn back, on both sides of 0, divided by the length here once for all.
+        let (x, y) = ((c / size as f64) as T, (-s / size as f64) as T)
+        if i < count {
+            out.last[i] = c as T
+            out.last[count + i] = s as T
+            out.kernel[i] = x
+            out.kernel[size + i] = y
+        }
+        if i > 0 && i < n {
+            out.kernel[size - i] = x
+            out.kernel[size + size - i] = y
+        }
+    }
+    let (re, im) = (^out.kernel[0], ^out.kernel[size])
+    if inner.run(re, im, ^out.room[0], ^out.room[size], 1) {
+        copy(^out.room[0], re, size)
+        copy(^out.room[size], im, size)
+    }
+    return out
+}
+
+/// For signals of `n` numbers: `count` frequencies from `from` on, each `step` further, as parts of a turn for each
+/// number: 0.25 goes round once in four.
+up fn Zoom.new[T](alloc: mem.Allocator, n: i64, count: i64, from: f64, step: f64) -> Zoom[T] {
+    assert(n > 0 && count > 0)
+    return zoomed[T](alloc, n, count, from, step, false)
+}
+up fn Zoom.free[T](z: *Zoom[T]) {
+    mem.free_array[T](z.inner.alloc, z.first.ptr, z.first.len + z.last.len + z.kernel.len + z.room.len)
+    z.inner.free()
+}
+/// What `n` numbers have of each of its frequencies, in the first `count` of `to_re` and `to_im`. These may be `re` and `im`.
+up fn Zoom.run[T](z: *Zoom[T], re: []T, im: []T, to_re: []T, to_im: []T) {
+    let (n, count, size) = (z.n, z.count, z.inner.n)
+    assert(re.len >= n && im.len >= n && to_re.len >= count && to_im.len >= count)
+    let (a, b, c, d) = (^z.room[0], ^z.room[size], ^z.room[2 * size], ^z.room[3 * size])
+    loop i in 0..n {
+        let (x, y) = (z.first[i], z.first[n + i])
+        a[i] = re[i] * x - im[i] * y
+        b[i] = re[i] * y + im[i] * x
+    }
+    loop i in n..size {
+        a[i] = 0.0
+        b[i] = 0.0
+    }
+    let there = z.inner.run(a, b, c, d, 1)
+    let (p, q, u, v) = if there { (c, d, a, b) } else { (a, b, c, d) }
+    loop i in 0..size {
+        let (x, y, w, t) = (p[i], q[i], z.kernel[i], z.kernel[size + i])
+        p[i] = x * w - y * t
+        q[i] = x * t + y * w
+    }
+    // Back is forward with the two parts in each other's place.
+    let over = z.inner.run(q, p, v, u, 1)
+    let (e, g) = if over { (u, v) } else { (p, q) }
+    loop i in 0..count {
+        let (x, y) = (z.last[i], z.last[count + i])
+        let (r, s) = (e[i], g[i])
+        to_re[i] = r * x - s * y
+        to_im[i] = r * y + s * x
+    }
+}
+
+/// Transforms of one length.
+up type Plan[T] = { n: i64, smooth: ?Smooth[T], other: ?Zoom[T], room: []T, alloc: mem.Allocator }
+
+up fn Plan.new[T](alloc: mem.Allocator, n: i64) -> Plan[T] {
+    assert(n > 0)
+    let is_good = good(n) == n
+    var out = Plan[T] { n, smooth: null, other: null, room: mem.view[T](null, 0), alloc }
+    if is_good {
+        out.smooth = Smooth.new[T](alloc, n)
+        let room = mem.alloc_array[T](alloc, 2 * n)
+        out.room = room[0..2 * n]
+    } else { out.other = zoomed[T](alloc, n, n, 0.0, 0.0, true) }
+    return out
+}
+up fn Plan.free[T](p: *Plan[T]) {
+    var (smooth, other) = (p.smooth, p.other)
+    if smooth != null {
+        smooth.free()
+        mem.free_array[T](p.alloc, p.room.ptr, p.room.len)
+    }
+    if other != null { other.free() }
+}
+
+/// The transform of `re` and `im`, in their place. Not scaled.
+up fn Plan.forward[T](p: *Plan[T], re: []T, im: []T) {
+    let n = p.n
+    assert(re.len == n && im.len == n)
+    match p.smooth {
+        null => {}
+        smooth => {
+            if smooth.run(^re[0], ^im[0], ^p.room[0], ^p.room[n], 1) {
+                copy(^p.room[0], ^re[0], n)
+                copy(^p.room[n], ^im[0], n)
+            }
+            return
+        }
+    }
+    match p.other {
+        null => {}
+        other => other.run(re, im, re, im)
+    }
+}
+/// What `forward` made, as it was: divided by `n`.
+up fn Plan.back[T](p: *Plan[T], re: []T, im: []T) {
+    p.forward(im, re)
+    let by = 1.0 / p.n as T
+    scale(re.ptr, by, p.n)
+    scale(im.ptr, by, p.n)
+}
+
+/// A signal of real numbers: what is in it of `n / 2 + 1` frequencies, the others being the same with the second part
+/// the other way round. An even length takes half the time of a `Plan`.
+up type Real[T] = { n: i64, plan: Plan[T], factors: []T, alloc: mem.Allocator }
+
+up fn Real.new[T](alloc: mem.Allocator, n: i64) -> Real[T] {
+    assert(n > 0)
+    let half = if n % 2 == 0 { n / 2 } else { n }
+    let f = mem.alloc_array[T](alloc, 2 * half)
+    // The factors of an even length; of an odd one the room for the second part.
+    loop k in 0..half {
+        let (c, s) = root(k, n)
+        f[k] = c as T
+        f[half + k] = s as T
+    }
+    return Real[T] { n, plan: Plan.new[T](alloc, half), factors: f[0..2 * half], alloc }
+}
+up fn Real.free[T](p: *Real[T]) {
+    p.plan.free()
+    mem.free_array[T](p.alloc, p.factors.ptr, p.factors.len)
+}
+
+/// What is in `signal`, of `n` numbers, in the first `n / 2 + 1` of `re` and `im`. Not scaled.
+up fn Real.forward[T](p: *Real[T], signal: []T, re: []T, im: []T) {
+    let (n, h) = (p.n, p.n / 2)
+    assert(signal.len == n && re.len > h && im.len > h)
+    if n % 2 == 1 {
+        let (a, b) = (p.factors[0..n], p.factors[n..2 * n])
+        loop i in 0..n {
+            a[i] = signal[i]
+            b[i] = 0.0
+        }
+        p.plan.forward(a, b)
+        copy(a.ptr, ^re[0], h + 1)
+        copy(b.ptr, ^im[0], h + 1)
+        return
+    }
+    // The even ones as first part and the odd ones as second, one transform of half the length, and the two told apart.
+    loop i in 0..h {
+        re[i] = signal[2 * i]
+        im[i] = signal[2 * i + 1]
+    }
+    p.plan.forward(re[0..h], im[0..h])
+    let (x, y) = (re[0], im[0])
+    re[0] = x + y
+    im[0] = 0.0
+    re[h] = x - y
+    im[h] = 0.0
+    loop k in 1..h / 2 + 1 {
+        let (a_re, a_im, b_re, b_im) = (re[k], im[k], re[h - k], im[h - k])
+        let (e_re, e_im) = ((a_re + b_re) * 0.5, (a_im - b_im) * 0.5)
+        let (o_re, o_im) = ((a_im + b_im) * 0.5, (b_re - a_re) * 0.5)
+        let (c, s) = (p.factors[k], p.factors[h + k])
+        let (t_re, t_im) = (o_re * c - o_im * s, o_re * s + o_im * c)
+        re[k] = e_re + t_re
+        im[k] = e_im + t_im
+        re[h - k] = e_re - t_re
+        im[h - k] = t_im - e_im
+    }
+}
+/// The signal that `forward` made these of. `re` and `im` are used up.
+up fn Real.back[T](p: *Real[T], re: []T, im: []T, signal: []T) {
+    let (n, h) = (p.n, p.n / 2)
+    assert(signal.len == n && re.len > h && im.len > h)
+    if n % 2 == 1 {
+        let (a, b) = (p.factors[0..n], p.factors[n..2 * n])
+        a[0] = re[0]
+        b[0] = 0.0
+        loop k in 1..h + 1 {
+            a[k] = re[k]
+            b[k] = im[k]
+            a[n - k] = re[k]
+            b[n - k] = -im[k]
+        }
+        p.plan.back(a, b)
+        copy(a.ptr, ^signal[0], n)
+        return
+    }
+    let (x, y) = (re[0], re[h])
+    re[0] = (x + y) * 0.5
+    im[0] = (x - y) * 0.5
+    loop k in 1..h / 2 + 1 {
+        let (a_re, a_im, b_re, b_im) = (re[k], im[k], re[h - k], im[h - k])
+        let (e_re, e_im) = ((a_re + b_re) * 0.5, (a_im - b_im) * 0.5)
+        let (t_re, t_im) = ((a_re - b_re) * 0.5, (a_im + b_im) * 0.5)
+        let (c, s) = (p.factors[k], p.factors[h + k])
+        let (o_re, o_im) = (t_re * c + t_im * s, t_im * c - t_re * s)
+        re[k] = e_re - o_im
+        im[k] = e_im + o_re
+        re[h - k] = e_re + o_im
+        im[h - k] = o_re - e_im
+    }
+    p.plan.back(re[0..h], im[0..h])
+    loop i in 0..h {
+        signal[2 * i] = re[i]
+        signal[2 * i + 1] = im[i]
+    }
+}
+
+/// Transforms of a picture, a volume, or anything of `N` directions, the numbers of the first side by side.
+up type Grid[T, N: i64] = { size: [N]i64, plans: [N]Plan[T], room: []T, alloc: mem.Allocator }
+// How many rows that lie across are taken out and worked together.
+let BESIDE: i64 = 16
+
+up fn Grid.new[T, N: i64](alloc: mem.Allocator, size: [N]i64) -> Grid[T, N] {
+    var plans: [N]Plan[T] = [Plan.new[T](alloc, size[0]); N]
+    var most = 0
+    loop i in 1..N {
+        plans[i] = Plan.new[T](alloc, size[i])
+        most = math.max(most, size[i])
+    }
+    let room = mem.alloc_array[T](alloc, 4 * most * BESIDE + 1)
+    loop i in 0..4 * most * BESIDE + 1 { room[i] = 0.0 }
+    return Grid[T, N] { size, plans, room: room[0..4 * most * BESIDE + 1], alloc }
+}
+up fn Grid.free[T, N: i64](g: *Grid[T, N]) {
+    loop i in 0..N { g.plans[i].free() }
+    mem.free_array[T](g.alloc, g.room.ptr, g.room.len)
+}
+up fn Grid.forward[T, N: i64](g: *Grid[T, N], re: []T, im: []T) {
+    var all = 1
+    loop i in 0..N { all *= g.size[i] }
+    assert(re.len == all && im.len == all)
+    let first = g.size[0]
+    var at = 0
+    loop at < all {
+        g.plans[0].forward(re[at..at + first], im[at..at + first])
+        at += first
+    }
+    var stride = first
+    loop d in 1..N {
+        let n = g.size[d]
+        let smooth = g.plans[d].smooth
+        var base = 0
+        loop base < all {
+            var q = 0
+            loop q < stride {
+                // Of the last ones some places are not used, which costs less than a count of its own.
+                let k = if smooth == null { 1 } else { math.min(BESIDE, stride - q) }
+                let row = if smooth == null { 1 } else { BESIDE }
+                let (a, b, c, e) = (^g.room[0], ^g.room[n * row], ^g.room[2 * n * row], ^g.room[3 * n * row])
+                loop i in 0..n {
+                    copy(^re[base + q + i * stride], ^a[i * row], k)
+                    copy(^im[base + q + i * stride], ^b[i * row], k)
+                }
+                var (from, from_im) = (a, b)
+                if smooth == null { g.plans[d].forward(a[0..n], b[0..n]) } else {
+                    var s = smooth
+                    if s.run(a, b, c, e, row) {
+                        from = c
+                        from_im = e
+                    }
+                }
+                loop i in 0..n {
+                    copy(^from[i * row], ^re[base + q + i * stride], k)
+                    copy(^from_im[i * row], ^im[base + q + i * stride], k)
+                }
+                q += k
+            }
+            base += stride * n
+        }
+        stride *= n
+    }
+}
+/// What `forward` made, as it was.
+up fn Grid.back[T, N: i64](g: *Grid[T, N], re: []T, im: []T) {
+    g.forward(im, re)
+    let by = 1.0 / re.len as T
+    scale(re.ptr, by, re.len)
+    scale(im.ptr, by, im.len)
+}
+
+/// What one frequency has of a signal, without a plan: for a few of them, as the tones of a telephone's keys. `turns`
+/// is how far it goes round for each number, `k / n` for number `k` of a transform. (Goertzel's way, as Reinsch keeps it
+/// from losing digits at slow ones.)
+up fn one[T](signal: []T, turn: f64) -> (f64, f64) {
+    let t = turn - math.round(turn)
+    // Each from the angle that is the smaller, so that neither loses digits near 0.
+    let small = math.abs(t) <= 0.25
+    let (p, q) = math.sin_cos(math.PI * (if small { math.abs(t) } else { 0.5 - math.abs(t) }))
+    let (s, c) = (math.copysign(if small { p } else { q }, t), if small { q } else { p })
+    // Near a half turn the sums of neighbours are small and not their differences.
+    let slow = c * c >= 0.5
+    let k = if slow { -4.0 * s * s } else { 4.0 * c * c }
+    var (d, b) = (0.0, 0.0)
+    var i = signal.len - 1
+    // From the last to the first: b is the sum of what follows, by powers of the turn.
+    loop i > 0 {
+        if slow {
+            d += k * b + signal[i] as f64
+            b += d
+        } else {
+            d = k * b - d + signal[i] as f64
+            b = d - b
+        }
+        i -= 1
+    }
+    if signal.len == 0 { return (0.0, 0.0) }
+    let (sine, half) = (2.0 * s * c, if slow { -2.0 * s * s } else { 2.0 * c * c })
+    return (signal[0] as f64 + (if slow { d + b * half } else { b * half - d }), -sine * b)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+test use std.testing
+
+test fn noise[T](r: *rand.Rng, out: []T) { loop i in 0..out.len { out[i] = (r.next_f64() - 0.5) as T } }
+
+test fn same[T](n: i64, by: f64) {
+    let alloc = &testing.alloc
+    var r = rand.Rng.new((300 + n) as u64)
+    let row = mem.alloc_array[T](alloc, 6 * n + 4)
+    defer mem.free_array[T](alloc, row, 6 * n + 4)
+    noise(&r, row[0..2 * n])
+    let (re, im) = (row[2 * n..3 * n], row[3 * n..4 * n])
+    copy(row, ^re[0], 2 * n)
+    var plan = Plan.new[T](alloc, n)
+    defer plan.free()
+    plan.forward(re, im)
+    // Against the sum itself, for some of them.
+    loop q in 0..math.min(n, 40) {
+        let k = if n <= 40 { q } else { r.next_range(0, n - 1) }
+        var (x, y) = (0.0, 0.0)
+        loop i in 0..n {
+            let (c, s) = root(i * k % n, n)
+            x += row[i] as f64 * c - row[n + i] as f64 * s
+            y += row[i] as f64 * s + row[n + i] as f64 * c
+        }
+        let size = math.sqrt(n as f64) * by
+        assert(math.abs(re[k] as f64 - x) < size && math.abs(im[k] as f64 - y) < size)
+    }
+    plan.back(re, im)
+    loop i in 0..n { assert(math.abs(re[i] - row[i]) as f64 < by && math.abs(im[i] - row[n + i]) as f64 < by) }
+    // Without a second part.
+    var real = Real.new[T](alloc, n)
+    defer real.free()
+    let (f_re, f_im) = (row[4 * n..5 * n + 2], row[5 * n + 2..6 * n + 4])
+    real.forward(row[0..n], f_re, f_im)
+    loop i in 0..n {
+        re[i] = row[i]
+        im[i] = 0.0
+    }
+    plan.forward(re, im)
+    loop k in 0..n / 2 + 1 { assert(math.abs(re[k] - f_re[k]) as f64 < by * math.sqrt(n as f64) && math.abs(im[k] - f_im[k]) as f64 < by * math.sqrt(n as f64)) }
+    real.back(f_re, f_im, re)
+    loop i in 0..n { assert(math.abs(re[i] - row[i]) as f64 < by) }
+}
+
+test "every length, against the sum, and back" {
+    loop n in 1..75 {
+        same[f64](n, 3e-15)
+        same[f32](n, 2e-6)
+    }
+    loop n in [128, 210, 243, 256, 343, 360, 497, 509, 512, 625, 1000, 1024, 2048][..] {
+        same[f64](n, 6e-15)
+        same[f32](n, 3e-6)
+    }
+    assert(good(11) == 12 && good(1025) == 1029 && good(0) == 1)
+}
+
+test "one frequency, and a stretch of them" {
+    var r = rand.Rng.new(311)
+    var row = [0.0; 300]
+    noise(&r, row[..])
+    let none = [0.0; 300]
+    var (re, im) = ([0.0; 50], [0.0; 50])
+    loop i in 0..60 {
+        let turn = if i < 5 { i as f64 * 1e-6 } else if i < 10 { 0.5 + i as f64 * 1e-7 } else { r.next_f64() * 2.0 - 1.0 }
+        var (x, y) = (0.0, 0.0)
+        loop k in 0..300 {
+            let (c, s) = swing(0.0, turn, k)
+            x += row[k] * c
+            y += row[k] * s
+        }
+        let (a, b) = one(row[..], turn)
+        assert(math.abs(a - x) < 6e-13 && math.abs(b - y) < 6e-13)
+        if i % 6 != 0 { continue }
+        var z = Zoom.new[f64](&testing.alloc, 300, 50, turn, 0.0007)
+        defer z.free()
+        z.run(row[..], none[..], re[..], im[..])
+        loop k in 0..50 {
+            let (p, q) = one(row[..], turn + 0.0007 * k as f64)
+            assert(math.abs(re[k] - p) < 2e-12 && math.abs(im[k] - q) < 2e-12)
+        }
+    }
+}
+
+test "two and three directions" {
+    var r = rand.Rng.new(312)
+    var a: [840]f64 = [0.0; 840]
+    var b: [840]f64 = [0.0; 840]
+    noise(&r, a[..])
+    noise(&r, b[..])
+    let (x, y) = (a, b)
+    var g = Grid.new[f64, 3](&testing.alloc, [20, 6, 7])
+    defer g.free()
+    g.forward(a[..], b[..])
+    loop _ in 0..30 {
+        let k = [r.next_range(0, 19), r.next_range(0, 5), r.next_range(0, 6)]
+        var (re, im) = (0.0, 0.0)
+        loop i in 0..840 {
+            let (c, s) = root((i % 20 * k[0] * 42 + i / 20 % 6 * k[1] * 140 + i / 120 * k[2] * 120) % 840, 840)
+            re += x[i] * c - y[i] * s
+            im += x[i] * s + y[i] * c
+        }
+        let at = k[0] + 20 * k[1] + 120 * k[2]
+        assert(math.abs(a[at] - re) < 1e-13 && math.abs(b[at] - im) < 1e-13)
+    }
+    g.back(a[..], b[..])
+    loop i in 0..840 { assert(math.abs(a[i] - x[i]) < 1e-15 && math.abs(b[i] - y[i]) < 1e-15) }
+    // A length that is no product of small ones, across.
+    var h = Grid.new[f64, 2](&testing.alloc, [3, 11])
+    defer h.free()
+    copy(^x[0], ^a[0], 33)
+    h.forward(a[0..33], b[0..33])
+    h.back(a[0..33], b[0..33])
+    loop i in 0..33 { assert(math.abs(a[i] - x[i]) < 1e-15) }
+}

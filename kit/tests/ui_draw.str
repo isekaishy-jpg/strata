@@ -1,0 +1,259 @@
+use kit.text.atlas
+use kit.ui.controls
+use kit.ui.draw
+use std.mem
+use std.testing
+
+type CountingAlloc = {
+    backing: mem.Allocator,
+    allocs: i64 = 0,
+}
+
+fn CountingAlloc.alloc(self: *CountingAlloc, size: u64, align: u64) -> ?^u8 {
+    self.allocs += 1
+    return self.backing.alloc(size, align)
+}
+
+fn CountingAlloc.resize(self: *CountingAlloc, ptr: ^u8, old_size: u64, new_size: u64, align: u64) -> bool {
+    return self.backing.resize(ptr, old_size, new_size, align)
+}
+
+fn CountingAlloc.free(self: *CountingAlloc, ptr: ^u8, size: u64, align: u64) {
+    self.backing.free(ptr, size, align)
+}
+
+test "nine-slice asymmetric corners, nonzero origin, omitted center and shared snapped edges" {
+    var dl = draw.DrawList.new(&mem.heap)
+    defer dl.free()
+    assert(dl.begin(800, 600, 1.0))
+
+    let img = draw.ImageSpec { id: 42 as draw.ImageId, width: 256, height: 128 }
+    let ns = draw.NineSlice {
+        image: img,
+        src: draw.tex_rect(32, 16, 64, 48),
+        src_borders: draw.Borders { left: 8, top: 6, right: 12, bottom: 10 },
+        dst_borders: draw.Borders { left: 8, top: 6, right: 12, bottom: 10 },
+        fill_center: true,
+    }
+    assert(dl.push_nine_slice(controls.rect(10, 20, 100, 50), ns, draw.color(0xFFFFFF, 255)))
+    let cmds = dl.commands()
+    assert(cmds.len == 9)
+
+    // Verify shared snapped edges across row 0 (top-left, top-mid, top-right)
+    assert(cmds[0].bounds.left == 10 && cmds[0].bounds.right == 18 && cmds[0].bounds.top == 20 && cmds[0].bounds.bottom == 26)
+    assert(cmds[1].bounds.left == 18 && cmds[1].bounds.right == 98 && cmds[1].bounds.top == 20 && cmds[1].bounds.bottom == 26)
+    assert(cmds[2].bounds.left == 98 && cmds[2].bounds.right == 110 && cmds[2].bounds.top == 20 && cmds[2].bounds.bottom == 26)
+
+    // Verify exact UVs for top-left (32..40 / 256, 16..22 / 128) and bottom-right (84..96 / 256, 54..64 / 128)
+    assert(testing.near(cmds[0].u0, 32.0 as f32 / 256.0 as f32, 1e-5) && testing.near(cmds[0].u1, 40.0 as f32 / 256.0 as f32, 1e-5))
+    assert(testing.near(cmds[0].v0, 16.0 as f32 / 128.0 as f32, 1e-5) && testing.near(cmds[0].v1, 22.0 as f32 / 128.0 as f32, 1e-5))
+    assert(testing.near(cmds[8].u0, 84.0 as f32 / 256.0 as f32, 1e-5) && testing.near(cmds[8].u1, 96.0 as f32 / 256.0 as f32, 1e-5))
+    assert(testing.near(cmds[8].v0, 54.0 as f32 / 128.0 as f32, 1e-5) && testing.near(cmds[8].v1, 64.0 as f32 / 128.0 as f32, 1e-5))
+    assert(cmds[8].bounds.left == 98 && cmds[8].bounds.right == 110 && cmds[8].bounds.top == 60 && cmds[8].bounds.bottom == 70)
+
+    // Omitted center emits exactly 8 pieces
+    assert(dl.begin(800, 600, 1.0))
+    var hollow = ns
+    hollow.fill_center = false
+    assert(dl.push_nine_slice(controls.rect(10, 20, 100, 50), hollow, draw.color(0xFFFFFF, 255)))
+    assert(dl.commands().len == 8)
+}
+
+test "nine-slice tiny and zero-size panels shrink opposing borders proportionally and collapse center" {
+    var dl = draw.DrawList.new(&mem.heap)
+    defer dl.free()
+    assert(dl.begin(400, 300, 1.0))
+
+    let img = draw.ImageSpec { id: 7 as draw.ImageId, width: 100, height: 100 }
+    let ns = draw.NineSlice {
+        image: img,
+        src: draw.tex_rect(0, 0, 100, 100),
+        src_borders: draw.Borders { left: 10, top: 20, right: 30, bottom: 20 },
+        dst_borders: draw.Borders { left: 10, top: 20, right: 30, bottom: 20 },
+        fill_center: true,
+    }
+
+    // Destination 20x10 is smaller than left+right (40) and top+bottom (40):
+    // left/right shrink 1:3 -> 5 and 15; top/bottom shrink 1:1 -> 5 and 5; center collapses -> 4 corner pieces.
+    assert(dl.push_nine_slice(controls.rect(0, 0, 20, 10), ns, draw.color(0xFFFFFF, 255)))
+    let cmds = dl.commands()
+    assert(cmds.len == 4)
+    assert(cmds[0].bounds.left == 0 && cmds[0].bounds.right == 5 && cmds[0].bounds.top == 0 && cmds[0].bounds.bottom == 5)
+    assert(cmds[1].bounds.left == 5 && cmds[1].bounds.right == 20 && cmds[1].bounds.top == 0 && cmds[1].bounds.bottom == 5)
+    assert(cmds[2].bounds.left == 0 && cmds[2].bounds.right == 5 && cmds[2].bounds.top == 5 && cmds[2].bounds.bottom == 10)
+    assert(cmds[3].bounds.left == 5 && cmds[3].bounds.right == 20 && cmds[3].bounds.top == 5 && cmds[3].bounds.bottom == 10)
+
+    // Zero-size destination is valid and emits 0 pieces
+    assert(dl.begin(400, 300, 1.0))
+    assert(dl.push_nine_slice(controls.rect(10, 10, 0, 20), ns, draw.color(0xFFFFFF, 255)))
+    assert(dl.push_nine_slice(controls.rect(10, 10, 20, 0), ns, draw.color(0xFFFFFF, 255)))
+    assert(dl.commands().len == 0)
+}
+
+test "fractional scale snapping, nested clips, UV cropping, bad pop and empty clip" {
+    var dl = draw.DrawList.new(&mem.heap)
+    defer dl.free()
+    // 125% DPI scale
+    assert(dl.begin(1000, 800, 1.25))
+
+    // Bad pop on root clip returns false and preserves root viewport clip
+    assert(!dl.pop_clip())
+    assert(!dl.pop_opacity())
+    assert(dl.current_clip().right == 1000 && dl.current_clip().bottom == 800)
+
+    // Nested clip: logical [10, 10, 40, 40] -> px [13, 13, 63, 63], intersected with [20, 20, 60, 20] -> [25, 25, 63, 50]
+    let c1 = dl.push_clip(controls.rect(10, 10, 40, 40))
+    assert(c1.left == 13 && c1.top == 13 && c1.right == 63 && c1.bottom == 63)
+    let c2 = dl.push_clip(controls.rect(20, 20, 60, 20))
+    assert(c2.left == 25 && c2.top == 25 && c2.right == 63 && c2.bottom == 50)
+
+    // Image spanning logical [0, 0, 80, 80] -> px [0, 0, 100, 100] gets cropped to [25, 25, 63, 50]
+    // and UVs crop linearly from [0..1] to [0.25..0.63] x [0.25..0.50]
+    let img = draw.ImageSpec { id: 1 as draw.ImageId, width: 100, height: 100 }
+    assert(dl.push_image(controls.rect(0, 0, 80, 80), img, draw.tex_rect(0, 0, 100, 100), draw.color(0xFFAA44, 255)))
+    let cmds = dl.commands()
+    assert(cmds.len == 1)
+    assert(cmds[0].bounds.left == 25 && cmds[0].bounds.top == 25 && cmds[0].bounds.right == 63 && cmds[0].bounds.bottom == 50)
+    assert(testing.near(cmds[0].u0, 0.25 as f32, 1e-5) && testing.near(cmds[0].u1, 0.63 as f32, 1e-5))
+    assert(testing.near(cmds[0].v0, 0.25 as f32, 1e-5) && testing.near(cmds[0].v1, 0.50 as f32, 1e-5))
+
+    // Completely clipped solid emits nothing
+    dl.push_solid(controls.rect(0, 0, 10, 10), draw.color(0x112233, 255))
+    assert(dl.commands().len == 1)
+
+    // Empty clip intersection suppresses everything until popped
+    let empty_c = dl.push_clip(controls.rect(200, 200, 20, 20))
+    assert(empty_c.empty())
+    dl.push_solid(controls.rect(0, 0, 100, 100), draw.color(0xFFFFFF, 255))
+    assert(dl.commands().len == 1)
+    assert(dl.pop_clip())
+    assert(dl.pop_clip())
+    assert(dl.pop_clip())
+    assert(!dl.pop_clip())
+}
+
+test "overlapping solid, image and text preserve order, opacity, null-page solids and glyph UVs" {
+    var dl = draw.DrawList.new(&mem.heap)
+    defer dl.free()
+    assert(dl.begin(640, 360, 1.0))
+
+    // 1. Solid background
+    dl.push_solid(controls.rect(10, 10, 200, 60), draw.color(0x101820, 200))
+
+    // 2. Group opacity 128 (~50%) applied to image and text
+    _ = dl.push_opacity(128)
+    let img = draw.ImageSpec { id: 9 as draw.ImageId, width: 64, height: 64 }
+    assert(dl.push_image(controls.rect(20, 20, 24, 24), img, draw.tex_rect(0, 0, 32, 32), draw.color(0xFFFFFF, 200)))
+
+    // 3. Synthetic text quads: one glyph page quad (gen 3), one null-page solid underline, one offscreen quad
+    var qs: [3]atlas.Quad = [
+        atlas.Quad { page: 2, generation: 3, left: 0, top: 0, right: 12, bottom: 16, rgb: 0xEEEEEE, opacity: 255, u0: 0.1 as f32, v0: 0.2 as f32, u1: 0.3 as f32, v1: 0.4 as f32 },
+        atlas.Quad { page: null, generation: 0, left: 0, top: 17, right: 40, bottom: 19, rgb: 0xFFAA00, opacity: 200 },
+        atlas.Quad { page: 2, generation: 3, left: 900, top: 0, right: 912, bottom: 16, rgb: 0xEEEEEE, opacity: 255, u0: 0.5 as f32, v0: 0.5 as f32, u1: 0.6 as f32, v1: 0.6 as f32 },
+    ]
+    dl.push_text_quads(52, 22, qs[0..3])
+    assert(dl.pop_opacity())
+
+    let cmds = dl.commands()
+    assert(cmds.len == 3)
+    assert(cmds[0].kind == draw.CmdKind.Solid && cmds[0].color.a == 200)
+    assert(cmds[1].kind == draw.CmdKind.Image && cmds[1].color.a == 100 && cmds[1].image == (9 as draw.ImageId))
+    assert(cmds[2].kind == draw.CmdKind.Text && cmds[2].quad_count == 2)
+
+    let out_q = dl.quads(&cmds[2])
+    assert(out_q.len == 2)
+    let p0 = out_q[0].page
+    assert(p0 != null && p0 == 2 && out_q[0].generation == 3)
+    assert(out_q[0].left == 52 && out_q[0].top == 22 && out_q[0].opacity == 128)
+    // Original glyph UVs preserved untouched
+    assert(testing.near(out_q[0].u0, 0.1 as f32, 1e-5) && testing.near(out_q[0].v1, 0.4 as f32, 1e-5))
+    // Solid quad with null page preserved
+    assert(out_q[1].page == null && out_q[1].opacity == 100 && out_q[1].rgb == 0xFFAA00)
+}
+
+test "invalid calls emit no partial panel and leave DrawList usable; warm frames allocate zero bytes" {
+    var ca = CountingAlloc { backing: &mem.heap }
+    var dl = draw.DrawList.new(&ca)
+    defer dl.free()
+    dl.reserve(32, 32)
+
+    // Invalid begin returns false
+    assert(!dl.begin(-1, 600, 1.0))
+    assert(!dl.begin(800, 600, 0.0))
+
+    assert(dl.begin(800, 600, 1.0))
+    dl.push_solid(controls.rect(0, 0, 10, 10), draw.color(0xFFFFFF, 255))
+    assert(dl.commands().len == 1)
+
+    // Invalid nine-slice (source exceeds image, negative border, borders exceed src) emits NOTHING
+    let img = draw.ImageSpec { id: 3 as draw.ImageId, width: 64, height: 64 }
+    let bad_src = draw.NineSlice { image: img, src: draw.tex_rect(40, 0, 32, 32) }
+    let bad_bdr = draw.NineSlice { image: img, src: draw.tex_rect(0, 0, 16, 16), src_borders: draw.Borders { left: 10, right: 10 } }
+    let neg_bdr = draw.NineSlice { image: img, src: draw.tex_rect(0, 0, 16, 16), dst_borders: draw.Borders { top: -1 } }
+    assert(!dl.push_nine_slice(controls.rect(0, 0, 50, 50), bad_src, draw.color(0xFFFFFF, 255)))
+    assert(!dl.push_nine_slice(controls.rect(0, 0, 50, 50), bad_bdr, draw.color(0xFFFFFF, 255)))
+    assert(!dl.push_nine_slice(controls.rect(0, 0, 50, 50), neg_bdr, draw.color(0xFFFFFF, 255)))
+    assert(!dl.push_image(controls.rect(0, 0, 20, 20), img, draw.tex_rect(-1, 0, 10, 10), draw.color(0xFFFFFF, 255)))
+    // Prior command intact, list still usable
+    assert(dl.commands().len == 1)
+
+    let valid_ns = draw.NineSlice {
+        image: img,
+        src: draw.tex_rect(0, 0, 64, 64),
+        src_borders: draw.Borders { left: 8, top: 8, right: 8, bottom: 8 },
+        dst_borders: draw.Borders { left: 8, top: 8, right: 8, bottom: 8 },
+        fill_center: true,
+    }
+    var qs: [2]atlas.Quad = [
+        atlas.Quad { page: 0, generation: 1, left: 0, top: 0, right: 8, bottom: 14, rgb: 0xFFFFFF, opacity: 255, u0: 0.0 as f32, v0: 0.0 as f32, u1: 0.1 as f32, v1: 0.1 as f32 },
+        atlas.Quad { page: 0, generation: 1, left: 9, top: 0, right: 17, bottom: 14, rgb: 0xFFFFFF, opacity: 255, u0: 0.1 as f32, v0: 0.0 as f32, u1: 0.2 as f32, v1: 0.1 as f32 },
+    ]
+
+    // Frame 1 (cold)
+    assert(dl.begin(800, 600, 1.25))
+    assert(dl.push_nine_slice(controls.rect(16, 16, 220, 80), valid_ns, draw.color(0xDCE6F2, 235)))
+    dl.push_solid(controls.rect(28, 72, 196, 10), draw.color(0x22303C, 255))
+    dl.push_solid(controls.rect(28, 72, 130, 10), draw.color(0x4EC9B0, 255))
+    dl.push_text_quads(28, 30, qs[0..2])
+    assert(dl.commands().len == 12)
+
+    // Warm frames 2..20 MUST perform 0 allocations
+    let allocs_after_warm = ca.allocs
+    loop _ in 0..20 {
+        assert(dl.begin(800, 600, 1.25))
+        assert(dl.push_nine_slice(controls.rect(16, 16, 220, 80), valid_ns, draw.color(0xDCE6F2, 235)))
+        dl.push_solid(controls.rect(28, 72, 196, 10), draw.color(0x22303C, 255))
+        dl.push_solid(controls.rect(28, 72, 130, 10), draw.color(0x4EC9B0, 255))
+        dl.push_text_quads(28, 30, qs[0..2])
+        assert(dl.commands().len == 12)
+    }
+    assert(ca.allocs == allocs_after_warm)
+}
+
+test "extreme source and border coordinates cannot wrap around validation" {
+    var dl = draw.DrawList.new(&mem.heap)
+    defer dl.free()
+    assert(dl.begin(80,80,1.0))
+    let img = draw.ImageSpec { id:1 as draw.ImageId,width:64,height:64 }
+    let dst = controls.rect(0,0,48,48)
+    let white = draw.color(0xffffff,255)
+    assert(!dl.push_image(dst,img,draw.tex_rect(2147483647,0,8,8),white))
+    let panel = draw.NineSlice { image:img,src:draw.tex_rect(0,0,32,32),
+        src_borders:draw.Borders { left:2147483647,right:2 } }
+    assert(!dl.push_nine_slice(dst,panel,white))
+    assert(dl.commands().len == 0)
+}
+
+test "nine-slice inner edges follow the content clip at fractional DPI" {
+    var dl = draw.DrawList.new(&mem.heap)
+    defer dl.free()
+    let border = draw.Borders { left:10,top:10,right:10,bottom:10 }
+    let panel = draw.NineSlice { image:draw.ImageSpec { width:64,height:64 },
+        src:draw.tex_rect(0,0,64,64),src_borders:border,dst_borders:border }
+    assert(dl.begin(1280,720,1.25))
+    assert(dl.push_nine_slice(controls.rect(20,20,260,88),panel,draw.Color {}))
+    let inner = dl.push_clip(controls.rect(30,30,240,68))
+    let center = dl.commands()[4].bounds
+    assert(center.left == inner.left && center.top == inner.top)
+    assert(center.right == inner.right && center.bottom == inner.bottom)
+}

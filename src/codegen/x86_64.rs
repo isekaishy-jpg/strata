@@ -1036,6 +1036,16 @@ impl Asm {
         self.modrm(3, 2, dst.low3());
     }
 
+    /// `not r32`: the low 32 bits turned over, and the rest cleared.
+    pub fn not_32(&mut self, dst: Reg) {
+        self.writes(dst);
+        if dst.is_ext() {
+            self.rex(false, false, false, true);
+        }
+        self.emit(0xF7);
+        self.modrm(3, 2, dst.low3());
+    }
+
     /// `rol`/`ror` by CL, of all 64 bits (`wide`) or of the low 32 (the rest are cleared).
     pub fn rot_cl(&mut self, dst: Reg, left: bool, wide: bool) {
         self.writes(dst);

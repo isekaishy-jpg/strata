@@ -77,6 +77,23 @@ impl Store {
         kits
     }
 
+    /// Take an installed kit away: `version` of it, or the only one there is. Gives the version.
+    pub fn remove(&self, name: &str, version: Option<&str>) -> Result<String, String> {
+        let there: Vec<String> = self.installed().into_iter().filter(|(n, _)| n == name).map(|(_, v)| v).collect();
+        let version = match (version, there.as_slice()) {
+            (_, []) => return Err(format!("no kit named {name} is installed (looked in {})", locate::display(&self.root))),
+            (Some(wanted), versions) if versions.iter().any(|v| v == wanted) => wanted.to_string(),
+            (Some(wanted), versions) => return Err(format!("kit {name} {wanted} is not installed; there is: {}", versions.join(", "))),
+            (None, [only]) => only.clone(),
+            (None, versions) => return Err(format!("several versions of kit {name} are installed: {}; name the one to remove", versions.join(", "))),
+        };
+        let dir = self.kit_dir(name, &version);
+        fs::remove_dir_all(&dir).map_err(|e| format!("failed to remove {}: {e}", locate::display(&dir)))?;
+        // The kit's own folder goes with its last version.
+        let _ = fs::remove_dir(self.root.join(name));
+        Ok(version)
+    }
+
     /// Everything `wanted` needs from the store, itself included: each kit's name, version and
     /// the folder its modules are in. `by` names who wants them, for messages. A program has
     /// one version of a kit, so two different versions of one kit are an error naming both.
@@ -90,7 +107,12 @@ impl Store {
         let mut found: Vec<(String, String, PathBuf)> = Vec::new();
         let mut queue: VecDeque<(String, String, String)> =
             wanted.iter().map(|(name, version)| (name.clone(), version.clone(), by.to_string())).collect();
+        // Looked at once each: kits may need each other in a ring.
+        let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
         while let Some((name, version, by)) = queue.pop_front() {
+            if !seen.insert((name.clone(), version.clone())) {
+                continue;
+            }
             let (base, member) = match name.split_once('.') {
                 Some((b, m)) => (b.to_string(), Some(m.to_string())),
                 None => (name.clone(), None),
@@ -361,8 +383,53 @@ fn siblings_of(manifest: &Manifest, member: &str) -> Vec<String> {
     take
 }
 
-/// A kit's files: its manifest and everything under `src`, as paths within the kit with their
-/// contents, sorted; a megakit's, its manifest and each member's. This is what is installed,
+/// The files outside `src` that the modules among `files` embed, as paths within the kit at `dir`.
+fn embedded_files(dir: &Path, files: &[(PathBuf, Vec<u8>)]) -> Result<Vec<PathBuf>, String> {
+    let dir = locate::identity(dir).map_err(|e| format!("failed to open {}: {e}", locate::display(dir)))?;
+    let mut found = Vec::new();
+    for (within, bytes) in files {
+        // Nearly every module embeds nothing, and none of those is read as code.
+        if within.extension().is_none_or(|e| e != "str") || !bytes.windows(5).any(|w| w == b"embed") {
+            continue;
+        }
+        let source = dir.join(within);
+        let name = locate::display(&source);
+        let text = String::from_utf8_lossy(bytes);
+        let module = crate::lexer::Lexer::new(&text, 0, &name)
+            .tokenize()
+            .and_then(|tokens| crate::parser::Parser::new(tokens, &name).parse_module())
+            .map_err(|d| d.to_string())?;
+        for (written, span) in &module.embeds {
+            let path = crate::module::embed_path(&source, &dir, written).map_err(|m| format!("{name}:{}: {m}", span.line()))?;
+            let path = path.strip_prefix(&dir).map_err(|_| format!("{name}:{}: the file is outside the kit", span.line()))?.to_path_buf();
+            if !files.iter().any(|f| f.0 == path) && !found.contains(&path) {
+                found.push(path);
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Add to `files` those the package at `dir` lists (`super::files`), and its object files, that are not
+/// among them.
+fn add_listed(dir: &Path, package: Option<&super::Package>, files: &mut Vec<(PathBuf, Vec<u8>)>) -> Result<(), String> {
+    let Some(package) = package else { return Ok(()) };
+    super::files::objects_there(dir, &package.objects)?;
+    let mut listed = super::files::listed_files(dir, &package.files)?;
+    listed.extend(package.objects.iter().filter(|path| !listed.contains(path)).cloned().collect::<Vec<_>>());
+    let have: crate::quick::HashSet<PathBuf> = files.iter().map(|f| f.0.clone()).collect();
+    for path in listed {
+        if !have.contains(&path) {
+            let at = dir.join(&path);
+            let bytes = fs::read(&at).map_err(|e| format!("failed to read {}: {e}", locate::display(&at)))?;
+            files.push((path, bytes));
+        }
+    }
+    Ok(())
+}
+
+/// A kit's files: its manifest, everything under `src`, the files it lists, and what its modules embed
+/// from elsewhere in it, as paths within the kit with their contents, sorted; a megakit's, its manifest and each member's. This is what is installed,
 /// packed and compared.
 pub fn kit_files(dir: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
     fn collect(dir: &Path, within: &Path, out: &mut Vec<(PathBuf, Vec<u8>)>) -> Result<(), String> {
@@ -385,16 +452,28 @@ pub fn kit_files(dir: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
     if dir.join("src").is_dir() {
         collect(&dir.join("src"), Path::new("src"), &mut files)?;
     }
+    for path in embedded_files(dir, &files)? {
+        let bytes = fs::read(dir.join(&path)).map_err(|e| format!("failed to read {}: {e}", locate::display(&dir.join(&path))))?;
+        files.push((path, bytes));
+    }
     let read = Manifest::load(&manifest_path)?;
+    add_listed(dir, read.package.as_ref(), &mut files)?;
     if read.package.as_ref().is_some_and(|p| p.kind == TargetKind::Megakit) {
         for member in read.members.iter().flatten() {
             let at = dir.join(member);
             let mpath = at.join(MANIFEST_NAME);
             let bytes = fs::read(&mpath).map_err(|e| format!("failed to read {}: {e}", locate::display(&mpath)))?;
             files.push((member.join(MANIFEST_NAME), bytes));
+            let mut own = Vec::new();
             if at.join("src").is_dir() {
-                collect(&at.join("src"), &member.join("src"), &mut files)?;
+                collect(&at.join("src"), Path::new("src"), &mut own)?;
             }
+            for path in embedded_files(&at, &own)? {
+                let bytes = fs::read(at.join(&path)).map_err(|e| format!("failed to read {}: {e}", locate::display(&at.join(&path))))?;
+                own.push((path, bytes));
+            }
+            add_listed(&at, Manifest::load(&mpath)?.package.as_ref(), &mut own)?;
+            files.extend(own.into_iter().map(|(path, bytes)| (member.join(path), bytes)));
         }
     }
     files.sort();

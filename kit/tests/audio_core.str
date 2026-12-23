@@ -1,0 +1,556 @@
+// kit.audio core: util helpers, ring buffers. Expected values are worked out by hand
+// from the miniaudio C source (ma_rb / ma_pcm_rb), not from running this port.
+
+use kit.audio.core as core
+use std.mem
+use kit.audio.util as util
+use kit.audio.ring as ring
+use kit.audio.source as source
+use kit.audio.convert as cv
+use kit.audio.source_base as sb
+use kit.audio.audio_buffer as ab
+use std.testing
+
+// A `catch` handler that ends in `return` returns from the enclosing function, so any
+// check written after it never runs and the test passes whatever happened. Checks of
+// the error case therefore live in helpers that return a bool.
+
+fn ring_init_fails_with(size: i64, want: core.AudioErr) -> bool {
+    let _ = ring.init(&testing.alloc, size, null) catch |e| { return e == want }
+    return false
+}
+
+fn length_is_not_implemented(ds: source.DataSource) -> bool {
+    let _ = ds.length() catch |e| { return e == core.AudioErr.NotImplemented }
+    return false
+}
+
+fn buffer_init_fails_with(frames: i64, want: core.AudioErr) -> bool {
+    let _ = (ab.BufferConfig.config(core.Format.S16, 1, frames, null)).init() catch |e| { return e == want }
+    return false
+}
+
+test "aligned allocation is 32-byte aligned, zeroed and freeable" {
+    loop n in 1..40 {
+        let p = util.aligned_alloc(&testing.alloc, n * 7, util.SIMD_ALIGNMENT)
+        assert((p as i64) % 32 == 0)
+        loop i in 0..n * 7 { assert(p[i] == 0) }
+        util.aligned_free(&testing.alloc, p, n * 7, util.SIMD_ALIGNMENT)
+    }
+    assert(util.align_up(33, 32) == 64)
+    assert(util.align_up(32, 32) == 32)
+}
+
+test "silence is 0x80 for u8 and zero otherwise" {
+    var b: [8]u8 = [1, 1, 1, 1, 1, 1, 1, 1]
+    util.silence_frames(^b[0], 4, core.Format.U8, 2)
+    loop i in 0..8 { assert(b[i] == 128) }
+    util.silence_frames(^b[0], 1, core.Format.S16, 2)
+    assert(b[0] == 0 && b[3] == 0 && b[4] == 128)
+}
+
+test "ring: fill, full, drain, wrap" {
+    var rb = try ring.init(&testing.alloc, 8, null)
+    defer rb.free()
+    assert(rb.available_read() == 0 && rb.available_write() == 8)
+
+    var w = try rb.acquire_write(8)
+    assert(w.size == 8)
+    loop i in 0..8 { w.ptr[i] = (i + 1) as u8 }
+    try rb.commit_write(8)
+    // Writer wrapped to 0 with the flag flipped: full.
+    assert(rb.available_read() == 8 && rb.available_write() == 0)
+    var full = try rb.acquire_write(4)
+    assert(full.size == 0)
+
+    var r = try rb.acquire_read(3)
+    assert(r.size == 3 && r.ptr[0] == 1 && r.ptr[2] == 3)
+    try rb.commit_read(3)
+    assert(rb.available_read() == 5 && rb.available_write() == 3)
+
+    // Write 3 more at the start of the buffer (contiguous run to the read pointer).
+    var w2 = try rb.acquire_write(10)
+    assert(w2.size == 3)
+    w2.ptr[0] = 9
+    w2.ptr[1] = 10
+    w2.ptr[2] = 11
+    try rb.commit_write(3)
+    assert(rb.pointer_distance() == 8)
+
+    // Reader sees the 5 bytes up to the end first, then the 3 that wrapped.
+    var r2 = try rb.acquire_read(100)
+    assert(r2.size == 5 && r2.ptr[0] == 4 && r2.ptr[4] == 8)
+    try rb.commit_read(5)
+    var r3 = try rb.acquire_read(100)
+    assert(r3.size == 3 && r3.ptr[0] == 9 && r3.ptr[2] == 11)
+    try rb.commit_read(3)
+    assert(rb.available_read() == 0 && rb.available_write() == 8)
+}
+
+test "ring: bad commits and bad sizes are rejected" {
+    var rb = try ring.init(&testing.alloc, 8, null)
+    defer rb.free()
+    var gotw = false
+    rb.commit_write(9) catch |e| { gotw = e == core.AudioErr.InvalidArgs }
+    assert(gotw)
+    var gotr = false
+    rb.commit_read(9) catch |e| { gotr = e == core.AudioErr.InvalidArgs }
+    assert(gotr)
+    assert(ring_init_fails_with(0, core.AudioErr.InvalidArgs))
+    assert(ring_init_fails_with(0x7FFFFFFF, core.AudioErr.InvalidArgs))
+}
+
+test "ring: seeks stop at the other pointer" {
+    var rb = try ring.init(&testing.alloc, 8, null)
+    defer rb.free()
+    // Nothing written: the reader cannot move.
+    try rb.seek_read(5)
+    assert(rb.available_read() == 0)
+    // Writer may run ahead freely in the same lap, wrapping if it must.
+    try rb.seek_write(6)
+    assert(rb.available_read() == 6)
+    try rb.seek_read(4)
+    assert(rb.available_read() == 2)
+    // Writer wraps (6 + 4 >= 8), flag flips, and now may not pass the reader at 4.
+    try rb.seek_write(4)
+    assert(rb.pointer_distance() == 6)
+    try rb.seek_write(100)
+    assert(rb.available_read() == 8 && rb.available_write() == 0)
+    // Reader past the end loops.
+    try rb.seek_read(8)
+    assert(rb.available_read() == 0)
+}
+
+test "ring: clear on write acquire, reset, caller-owned buffer" {
+    var backing: [8]u8 = [7, 7, 7, 7, 7, 7, 7, 7]
+    var rb = try ring.init(&testing.alloc, 8, ^backing[0])
+    rb.clear_on_write_acquire = true
+    var w = try rb.acquire_write(4)
+    assert(w.size == 4 && backing[0] == 0 && backing[3] == 0 && backing[4] == 7)
+    try rb.commit_write(4)
+    assert(rb.available_read() == 4)
+    rb.reset()
+    assert(rb.available_read() == 0)
+    rb.free()
+    // The ring did not own `backing`, so it must still be usable.
+    assert(backing[5] == 7)
+}
+
+test "ring: sub-buffers have the stride miniaudio gives them" {
+    var rb = try ring.init_ex(&testing.alloc, 20, 3, 0, null)
+    defer rb.free()
+    assert(rb.subbuffer_size() == 20)
+    assert(rb.subbuffer_stride() == 32)
+    assert(rb.subbuffer_offset(2) == 64)
+}
+
+test "pcm ring is a frame ring and a data source that pads with silence" {
+    var rb = try ring.PcmRb.init(&testing.alloc, core.Format.U8, 2, 4, null)
+    defer rb.free()
+    assert(rb.available_write() == 4)
+    var w = try rb.acquire_write(3)
+    assert(w.size == 3)
+    loop i in 0..6 { w.ptr[i] = (i + 1) as u8 }
+    try rb.commit_write(3)
+    assert(rb.available_read() == 3)
+
+    let ds: source.DataSource = &rb
+    var out: [12]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    // Ask for 6 frames: 3 real, 3 of u8 silence, and it is not the end.
+    let n = try ds.read(^out[0], 6)
+    assert(n == 6)
+    assert(out[0] == 1 && out[5] == 6)
+    loop i in 6..12 { assert(out[i] == 128) }
+    assert(rb.available_read() == 0)
+    assert(ds.channels() == 2 && ds.format() == core.Format.U8)
+    assert(length_is_not_implemented(ds))
+
+    // Wrap: from empty, write 4 (full), read 2, write 2 more, then a read gets all 4
+    // across the seam. (Writes are contiguous runs, so start from the beginning.)
+    rb.reset()
+    var w2 = try rb.acquire_write(4)
+    assert(w2.size == 4)
+    loop i in 0..8 { w2.ptr[i] = (10 + i) as u8 }
+    try rb.commit_write(4)
+    let two = try ds.read(^out[0], 2)
+    assert(two == 2 && out[0] == 10 && out[3] == 13)
+    var w3 = try rb.acquire_write(2)
+    assert(w3.size == 2)
+    w3.ptr[0] = 50
+    w3.ptr[1] = 51
+    w3.ptr[2] = 52
+    w3.ptr[3] = 53
+    try rb.commit_write(2)
+    let four = try ds.read(^out[0], 4)
+    assert(four == 4)
+    assert(out[0] == 14 && out[3] == 17 && out[4] == 50 && out[7] == 53)
+}
+
+test "pcm ring read with a null buffer skips frames" {
+    var rb = try ring.PcmRb.init(&testing.alloc, core.Format.S16, 1, 8, null)
+    defer rb.free()
+    try rb.seek_write(5)
+    let got = try rb.read(null, 3)
+    assert(got == 3 && rb.available_read() == 2)
+}
+
+// --- util: the LCG -------------------------------------------------------------------
+// ma_lcg's state is an ma_uint32. Expected sequence checked against a real miniaudio
+// build (see kit/tests/audio_oracle.str): state = (48271 * state mod 2^32) % 2147483647
+// from seed 4321.
+
+test "lcg reproduces miniaudio's sequence" {
+    var l = util.Lcg {}
+    let want: [8]i64 = [208578991, 913132737, 728472528, 1200146736, 1764205008, 1475879729, 1567859807, 542020881]
+    loop i in 0..8 { assert(l.rand_s32() == want[i]) }
+    l.seed(4321)
+    let f = l.rand_f32()
+    assert(f > 0.0971271 && f < 0.0971272)
+    l.seed(4321)
+    assert(l.rand_range_s32(-128, 127) == -116)
+    assert(l.rand_range_s32(-128, 127) == -74)
+    assert(l.rand_range_s32(-128, 127) == -85)
+    assert(l.rand_range_s32(-128, 127) == -57)
+    assert(l.rand_range_s32(5, 5) == 5)
+}
+
+// --- convert -------------------------------------------------------------------------
+
+test "u8 and s16 convert up exactly" {
+    var a: [3]u8 = [0, 128, 255]
+    var s: [3]i16 = [0, 0, 0]
+    cv.pcm_convert(^s[0] as ^u8, core.Format.S16, ^a[0], core.Format.U8, 3, cv.Dither.None)
+    assert(s[0] == -32768 && s[1] == 0 && s[2] == 32512)
+    var f: [3]f32 = [0.0, 0.0, 0.0]
+    cv.pcm_convert(^f[0] as ^u8, core.Format.F32, ^a[0], core.Format.U8, 3, cv.Dither.None)
+    assert(f[0] == -1.0 && f[2] == 1.0 && f[1] > 0.0039216 && f[1] < 0.0039217)
+    var t: [3]i16 = [-32768, 0, 32767]
+    var g: [3]f32 = [0.0, 0.0, 0.0]
+    cv.pcm_convert(^g[0] as ^u8, core.Format.F32, ^t[0] as ^u8, core.Format.S16, 3, cv.Dither.None)
+    assert(g[0] == -1.0 && g[1] == 0.0 && g[2] == 0.999969482421875)
+    var u: [3]u8 = [9, 9, 9]
+    cv.pcm_convert(^u[0], core.Format.U8, ^t[0] as ^u8, core.Format.S16, 3, cv.Dither.None)
+    assert(u[0] == 0 && u[1] == 128 && u[2] == 255)
+}
+
+test "f32 to integers scales by the maximum and truncates" {
+    var f: [6]f32 = [1.0, -1.0, 0.5, -0.5, 2.0, 0.0]
+    var s: [6]i16 = [0, 0, 0, 0, 0, 0]
+    cv.pcm_convert(^s[0] as ^u8, core.Format.S16, ^f[0] as ^u8, core.Format.F32, 6, cv.Dither.None)
+    assert(s[0] == 32767 && s[1] == -32767 && s[2] == 16383 && s[3] == -16383 && s[4] == 32767 && s[5] == 0)
+    var u: [6]u8 = [0, 0, 0, 0, 0, 0]
+    cv.pcm_convert(^u[0], core.Format.U8, ^f[0] as ^u8, core.Format.F32, 6, cv.Dither.None)
+    assert(u[0] == 255 && u[1] == 0 && u[5] == 127)
+    var w: [6]i32 = [0, 0, 0, 0, 0, 0]
+    cv.pcm_convert(^w[0] as ^u8, core.Format.S32, ^f[0] as ^u8, core.Format.F32, 6, cv.Dither.None)
+    assert(w[0] == 2147483647 && w[1] == -2147483647 && w[4] == 2147483647)
+    var p: [18]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    cv.pcm_convert(^p[0], core.Format.S24, ^f[0] as ^u8, core.Format.F32, 2, cv.Dither.None)
+    assert(p[0] == 255 && p[1] == 255 && p[2] == 127)
+    assert(p[3] == 1 && p[4] == 0 && p[5] == 128)
+}
+
+test "s24 and s32 agree" {
+    // Packed s24 bytes 01 02 03 -> 0x03020100 in the s32 range.
+    var p: [6]u8 = [1, 2, 3, 0, 0, 128]
+    var w: [2]i32 = [0, 0]
+    cv.pcm_convert(^w[0] as ^u8, core.Format.S32, ^p[0], core.Format.S24, 2, cv.Dither.None)
+    assert(w[0] == 0x03020100 && w[1] == -2147483648)
+    var f: [2]f32 = [0.0, 0.0]
+    cv.pcm_convert(^f[0] as ^u8, core.Format.F32, ^p[0], core.Format.S24, 2, cv.Dither.None)
+    assert(f[1] == -1.0)
+    var back: [6]u8 = [0, 0, 0, 0, 0, 0]
+    cv.pcm_convert(^back[0], core.Format.S24, ^w[0] as ^u8, core.Format.S32, 2, cv.Dither.None)
+    assert(back[0] == 1 && back[1] == 2 && back[2] == 3 && back[5] == 128)
+    var big: [1]i32 = [0x12345678]
+    var b3: [3]u8 = [0, 0, 0]
+    cv.pcm_convert(^b3[0], core.Format.S24, ^big[0] as ^u8, core.Format.S32, 1, cv.Dither.None)
+    assert(b3[0] == 0x56 && b3[1] == 0x34 && b3[2] == 0x12)
+    var s: [2]i16 = [0, 0]
+    cv.pcm_convert(^s[0] as ^u8, core.Format.S16, ^p[0], core.Format.S24, 2, cv.Dither.None)
+    assert(s[0] == 0x0302 && s[1] == -32768)
+    var ub: [2]u8 = [0, 0]
+    cv.pcm_convert(^ub[0], core.Format.U8, ^p[0], core.Format.S24, 2, cv.Dither.None)
+    assert(ub[0] == 131 && ub[1] == 0)
+}
+
+test "same-format conversion copies" {
+    var a: [6]u8 = [1, 2, 3, 4, 5, 6]
+    var b: [6]u8 = [0, 0, 0, 0, 0, 0]
+    cv.pcm_convert(^b[0], core.Format.S24, ^a[0], core.Format.S24, 2, cv.Dither.None)
+    assert(b[5] == 6 && b[0] == 1)
+}
+
+test "dither is deterministic from the seed and stays within one step" {
+    var t: [64]i16 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    loop i in 0..64 { t[i] = (i * 1000 - 32000) as i16 }
+    var plain: [64]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    var d1: [64]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    var d2: [64]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    cv.pcm_convert(^plain[0], core.Format.U8, ^t[0] as ^u8, core.Format.S16, 64, cv.Dither.None)
+    cv.g_lcg.seed(4321)
+    cv.pcm_convert(^d1[0], core.Format.U8, ^t[0] as ^u8, core.Format.S16, 64, cv.Dither.Triangle)
+    cv.g_lcg.seed(4321)
+    cv.pcm_convert(^d2[0], core.Format.U8, ^t[0] as ^u8, core.Format.S16, 64, cv.Dither.Triangle)
+    var differs = false
+    loop i in 0..64 {
+        assert(d1[i] == d2[i])
+        let diff = (d1[i] as i64) - (plain[i] as i64)
+        assert(diff >= -2 && diff <= 2)
+        if diff != 0 { differs = true }
+    }
+    assert(differs)
+}
+
+test "interleave and deinterleave round trip" {
+    var l: [3]i16 = [1, 2, 3]
+    var r: [3]i16 = [-1, -2, -3]
+    var planes: [2]^u8 = [^l[0] as ^u8, ^r[0] as ^u8]
+    var inter: [6]i16 = [0, 0, 0, 0, 0, 0]
+    cv.interleave(core.Format.S16, 2, 3, planes[0..2], ^inter[0] as ^u8)
+    assert(inter[0] == 1 && inter[1] == -1 && inter[4] == 3 && inter[5] == -3)
+    var l2: [3]i16 = [0, 0, 0]
+    var r2: [3]i16 = [0, 0, 0]
+    var out: [2]^u8 = [^l2[0] as ^u8, ^r2[0] as ^u8]
+    cv.deinterleave(core.Format.S16, 2, 3, ^inter[0] as ^u8, out[0..2])
+    assert(l2[2] == 3 && r2[1] == -2)
+}
+
+test "clip and volume" {
+    var src: [3]i32 = [40000, -40000, 1000]
+    var dst: [3]i16 = [0, 0, 0]
+    cv.clip_pcm_frames(^dst[0] as ^u8, ^src[0] as ^u8, 3, core.Format.S16, 1)
+    assert(dst[0] == 32767 && dst[1] == -32768 && dst[2] == 1000)
+    cv.copy_and_apply_volume_and_clip_pcm_frames(^dst[0] as ^u8, ^src[0] as ^u8, 3, core.Format.S16, 1, 0.5)
+    assert(dst[0] == 20000 && dst[1] == -20000 && dst[2] == 500)
+    cv.copy_and_apply_volume_and_clip_pcm_frames(^dst[0] as ^u8, ^src[0] as ^u8, 3, core.Format.S16, 1, 0.0)
+    assert(dst[0] == 0 && dst[2] == 0)
+    var s: [3]i16 = [3, -3, 100]
+    cv.apply_volume_factor(^s[0] as ^u8, 3, core.Format.S16, 0.5)
+    assert(s[0] == 1 && s[1] == -1 && s[2] == 50)
+    var f: [2]f32 = [0.5, -2.0]
+    cv.apply_volume_factor_pcm_frames(^f[0] as ^u8, 1, core.Format.F32, 2, 2.0)
+    assert(f[0] == 1.0 && f[1] == -4.0)
+    var fc: [2]f32 = [3.0, -3.0]
+    cv.clip_samples_f32(^fc[0], ^fc[0], 2)
+    assert(fc[0] == 1.0 && fc[1] == -1.0)
+}
+
+test "db conversions and mixing" {
+    let half = cv.volume_db_to_linear(-6.0206)
+    assert(half > 0.49999 && half < 0.50001)
+    let db = cv.volume_linear_to_db(0.5)
+    assert(db > -6.0207 && db < -6.0205)
+    let one = cv.volume_db_to_linear(0.0)
+    assert(one > 0.99999 && one < 1.00001)
+    var dst: [4]f32 = [1.0, 1.0, 1.0, 1.0]
+    var src: [4]f32 = [1.0, 2.0, 3.0, 4.0]
+    try cv.mix_pcm_frames_f32(^dst[0], ^src[0], 2, 2, 0.5)
+    assert(dst[0] == 1.5 && dst[3] == 3.0)
+    try cv.mix_pcm_frames_f32(^dst[0], ^src[0], 2, 2, 0.0)
+    assert(dst[3] == 3.0)
+    var bad = false
+    cv.mix_pcm_frames_f32(^dst[0], ^src[0], 2, 0, 1.0) catch |e| { bad = e == core.AudioErr.InvalidArgs }
+    assert(bad)
+}
+
+// --- source_base ---------------------------------------------------------------------
+// A mono f32 source whose sample at frame i is `base + i`, so every read shows exactly
+// which frames came back. Expected sequences are worked out from ma_data_source_*.
+
+type Ramp = { n: i64, base: f32, pos: i64 = 0, set_loop: bool = false }
+
+fn Ramp.read(self: *Ramp, out: ?^u8, frames: i64) -> i64 ! core.AudioErr {
+    var k = frames
+    if self.pos + k > self.n { k = self.n - self.pos }
+    if k <= 0 { return err(core.AudioErr.AtEnd) }
+    let o = out as ?^f32
+    if o != null {
+        loop i in 0..k { o[i] = self.base + ((self.pos + i) as f32) }
+    }
+    self.pos += k
+    return ok(k)
+}
+fn Ramp.seek(self: *Ramp, frame: i64) -> void ! core.AudioErr {
+    if frame < 0 || frame > self.n { return err(core.AudioErr.InvalidOperation) }
+    self.pos = frame
+    return ok()
+}
+fn Ramp.format(self: *Ramp) -> core.Format { return core.Format.F32 }
+fn Ramp.channels(self: *Ramp) -> i64 { return 1 }
+fn Ramp.sample_rate(self: *Ramp) -> i64 { return 1000 }
+fn Ramp.cursor(self: *Ramp) -> i64 ! core.AudioErr { return ok(self.pos) }
+fn Ramp.length(self: *Ramp) -> i64 ! core.AudioErr { return ok(self.n) }
+fn Ramp.set_looping(self: *Ramp, l: bool) -> void ! core.AudioErr {
+    self.set_loop = l
+    return ok()
+}
+
+/// Read `frames` into `got` and return how many came back (0 for AtEnd).
+fn pull(b: *sb.SourceBase, got: *[16]f32, frames: i64) -> i64 {
+    var buf: [16]f32 = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let n = b.read(^buf[0] as ^u8, frames) catch |e| { return 0 }
+    loop i in 0..n { got[i] = buf[i] }
+    return n
+}
+
+test "base: plain read, short read at the end, then AtEnd" {
+    var r = Ramp { n: 10, base: 0.0 }
+    var b = try sb.new(&testing.alloc, &r)
+    defer b.free()
+    var g: [16]f32 = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    assert(pull(&b, &g, 4) == 4 && g[0] == 0.0 && g[3] == 3.0)
+    assert(pull(&b, &g, 10) == 6 && g[0] == 4.0 && g[5] == 9.0)
+    assert(pull(&b, &g, 10) == 0)
+}
+
+test "base: looping wraps and a source with no data ends instead of spinning" {
+    var r = Ramp { n: 10, base: 0.0 }
+    var b = try sb.new(&testing.alloc, &r)
+    defer b.free()
+    try b.set_looping(true)
+    assert(r.set_loop && b.is_looping())
+    var g: [16]f32 = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    assert(pull(&b, &g, 16) == 16)
+    assert(g[9] == 9.0 && g[10] == 0.0 && g[15] == 5.0)
+
+    var e = Ramp { n: 0, base: 0.0 }
+    var be = try sb.new(&testing.alloc, &e)
+    defer be.free()
+    try be.set_looping(true)
+    assert(pull(&be, &g, 5) == 0)
+}
+
+test "base: range clips reads, length and cursor" {
+    var r = Ramp { n: 10, base: 0.0 }
+    var b = try sb.new(&testing.alloc, &r)
+    defer b.free()
+    try b.set_range(2, 6)
+    // The cursor was at 0, outside the new range, so it moved to the range start.
+    assert(r.pos == 2)
+    var g: [16]f32 = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    assert(pull(&b, &g, 10) == 4 && g[0] == 2.0 && g[3] == 5.0)
+    assert(pull(&b, &g, 10) == 0)
+    assert((b.length() catch |e| { -1 }) == 4)
+    assert((b.cursor() catch |e| { -1 }) == 4)
+    try b.seek(1)
+    assert(pull(&b, &g, 2) == 2 && g[0] == 3.0)
+    var far = false
+    b.seek(7) catch |e| { far = e == core.AudioErr.InvalidOperation }
+    assert(far)
+    var bad = false
+    b.set_range(5, 3) catch |e| { bad = e == core.AudioErr.InvalidArgs }
+    assert(bad)
+}
+
+test "base: loop points loop a section" {
+    var r = Ramp { n: 10, base: 0.0 }
+    var b = try sb.new(&testing.alloc, &r)
+    defer b.free()
+    try b.set_looping(true)
+    try b.set_loop_point(2, 5)
+    var g: [16]f32 = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    assert(pull(&b, &g, 12) == 12)
+    let want: [12]f32 = [0.0, 1.0, 2.0, 3.0, 4.0, 2.0, 3.0, 4.0, 2.0, 3.0, 4.0, 2.0]
+    loop i in 0..12 { assert(g[i] == want[i]) }
+    var bad = false
+    b.set_loop_point(6, 3) catch |e| { bad = e == core.AudioErr.InvalidArgs }
+    assert(bad)
+}
+
+test "base: forward seek discards, chaining moves on and rewinds" {
+    var a = Ramp { n: 3, base: 0.0 }
+    var c = Ramp { n: 2, base: 100.0 }
+    var ba = try sb.new(&testing.alloc, &a)
+    var bc = try sb.new(&testing.alloc, &c)
+    defer ba.free()
+    defer bc.free()
+    ba.set_next(&bc)
+    c.pos = 1
+    var g: [16]f32 = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    assert(pull(&ba, &g, 10) == 5)
+    let want: [5]f32 = [0.0, 1.0, 2.0, 100.0, 101.0]
+    loop i in 0..5 { assert(g[i] == want[i]) }
+    assert(pull(&ba, &g, 10) == 0)
+
+    var r = Ramp { n: 10, base: 0.0 }
+    var b = try sb.new(&testing.alloc, &r)
+    defer b.free()
+    let skipped = b.seek_forward(4) catch |e| { -1 }
+    assert(skipped == 4)
+    assert(pull(&b, &g, 2) == 2 && g[0] == 4.0)
+    // And a callback decides what follows.
+    var only = Ramp { n: 1, base: 7.0 }
+    var bo = try sb.new(&testing.alloc, &only)
+    defer bo.free()
+    var tail = Ramp { n: 2, base: 50.0 }
+    var bt = try sb.new(&testing.alloc, &tail)
+    defer bt.free()
+    bo.set_next_callback(fn(x: *sb.SourceBase) -> ?*sb.SourceBase { return null })
+    assert(pull(&bo, &g, 4) == 1)
+}
+
+// --- audio_buffer --------------------------------------------------------------------
+
+test "buffer ref reads, loops, maps and seeks like ma_audio_buffer_ref" {
+    var pcm: [8]i16 = [1, -1, 2, -2, 3, -3, 4, -4]
+    var r = ab.BufferRef.ref(core.Format.S16, 2, ^pcm[0] as ^u8, 4)
+    var out: [12]i16 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert(r.read_frames(^out[0] as ^u8, 3, false) == 3)
+    assert(out[0] == 1 && out[5] == -3 && r.available_frames() == 1)
+    assert(!r.at_end())
+    // Not looping: asking for more than is left returns what is left.
+    assert(r.read_frames(^out[0] as ^u8, 5, false) == 1 && out[0] == 4 && r.at_end())
+    // Looping wraps and fills the request.
+    try r.seek_to_frame(0)
+    assert(r.read_frames(^out[0] as ^u8, 6, true) == 6)
+    assert(out[6] == 4 && out[7] == -4 && out[8] == 1 && out[9] == -1 && out[11] == -2)
+    // Seeking past the end is refused; seeking to the end is not.
+    var bad = false
+    r.seek_to_frame(5) catch |e| { bad = e == core.AudioErr.InvalidArgs }
+    assert(bad)
+    try r.seek_to_frame(4)
+    assert(r.at_end() && r.available_frames() == 0)
+    // map/unmap: the last unmap that lands on the end reports AtEnd.
+    try r.seek_to_frame(1)
+    let m = r.map(10)
+    assert(m.frames == 3)
+    let first = m.ptr as ?^i16
+    assert(first != null)
+    assert(first[0] == 2)
+    try r.unmap(1)
+    var hit = false
+    r.unmap(2) catch |e| { hit = e == core.AudioErr.AtEnd }
+    assert(hit)
+    var over = false
+    r.unmap(1) catch |e| { over = e == core.AudioErr.InvalidArgs }
+    assert(over)
+}
+
+test "audio buffer copies, silences, and works as a looping source" {
+    var pcm: [4]i16 = [10, 20, 30, 40]
+    var cfg = ab.BufferConfig.config(core.Format.S16, 1, 4, ^pcm[0] as ^u8)
+    cfg.sample_rate = 8000
+    var owned = try cfg.init_copy(&testing.alloc)
+    defer owned.free()
+    pcm[0] = 99   // the copy is unaffected
+    assert(owned.sample_rate() == 8000)
+    var out: [4]i16 = [0, 0, 0, 0]
+    assert(owned.read_frames(^out[0] as ^u8, 4, false) == 4 && out[0] == 10 && out[3] == 40)
+
+    var quiet = try (ab.BufferConfig.config(core.Format.U8, 2, 3, null)).init_copy(&testing.alloc)
+    defer quiet.free()
+    var u: [6]u8 = [0, 0, 0, 0, 0, 0]
+    assert(quiet.read_frames(^u[0], 3, false) == 3 && u[0] == 128 && u[5] == 128)
+
+    assert(buffer_init_fails_with(0, core.AudioErr.InvalidArgs))
+
+    // As a DataSource under SourceBase: looping repeats the four frames.
+    try owned.seek(0)
+    var b = try sb.new(&testing.alloc, &owned)
+    defer b.free()
+    try b.set_looping(true)
+    var o: [10]i16 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let n = b.read(^o[0] as ^u8, 10) catch |e| { -1 }
+    assert(n == 10 && o[3] == 40 && o[4] == 10 && o[9] == 20)
+}

@@ -54,9 +54,9 @@ def fused(a, b, c):
     if exact == 0:
         return a * b + c if a * b != 0.0 else c
     try:
-        return math.copysign(float(abs(exact)), exact)
+        return float(exact)
     except OverflowError:
-        return math.copysign(math.inf, exact)
+        return math.inf if exact > 0 else -math.inf
 
 
 class Gen:

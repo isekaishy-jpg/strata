@@ -1,8 +1,8 @@
 //! `mutate` (REFERENCE.md §12): whether the tests would notice a mistake. The tested file's own code is
 //! changed slightly in the IR, through the compiler's one pass before code generation: a
 //! comparison (`<` and `<=`, `>` and `>=`, `==` and `!=`), arithmetic (`+` and `-`, `*` to `+`), a
-//! whole number one more, a condition turned round. Every change is built into one program behind a switch, the mutant the
-//! run is given (`std.testrun.mutant`, `strata test --mutant n`), and each point records which test
+//! whole number one more, `||` and `&&` one for the other, a condition turned round. Every change is
+//! built into one program behind a switch, the mutant the run is given (`std.testrun.mutant`, `strata test --mutant n`), and each point records which test
 //! reaches it. The tests run once as written, through the test runner's protocol, giving each
 //! test's time and the points it reaches; then each mutant runs against only the tests that reach
 //! it, with a time limit a few times theirs. A mutant they all pass is one no test noticed: its file,
@@ -272,6 +272,38 @@ fn compiler_arith(f: &strata::ir::IrFn) -> HashSet<VReg> {
     made
 }
 
+/// Where each block of `f` starts, as the last statement said before it: by the blocks every way to
+/// it goes through, and not by the order they are kept in. A condition of several tests is several
+/// blocks, and only the first says its line.
+fn starts(f: &strata::ir::IrFn) -> Vec<(u32, u32)> {
+    let above = strata::opt::immediate_dominators(f);
+    let last = |b: usize| f.blocks[b].instrs.iter().rev().find_map(|i| if let Instr::Pos { file, line, .. } = i { Some((*file, *line)) } else { None });
+    (0..f.blocks.len()).map(|b| std::iter::successors(above[b], |&b| above[b]).find_map(last).unwrap_or((u32::MAX, 0))).collect()
+}
+
+/// What `b`'s branch is of, as written and turned round, when it is the one of a `||` or `&&`: it
+/// keeps the first test's answer, and goes on to the second or to where the answer is read. Turned
+/// round it goes on where it would have stopped, which is what the other of the two does.
+fn joins(f: &strata::ir::IrFn, b: usize) -> Option<(&'static str, &'static str)> {
+    let Terminator::Branch { cond, then_bb, else_bb } = f.blocks[b].term else { return None };
+    let kept = f.blocks[b].instrs.iter().find_map(|i| match i {
+        Instr::Store { addr, val, size: MemSize::B8 } if *val == cond => Some(*addr),
+        _ => None,
+    })?;
+    let slot = f.blocks[b].instrs.iter().find_map(|i| match i {
+        Instr::SlotAddr { dst, slot } if *dst == kept => Some(*slot),
+        _ => None,
+    })?;
+    let read_at = |id: usize| matches!(f.blocks[id].instrs.get(..2), Some([Instr::SlotAddr { dst, slot: s }, Instr::Load { addr, .. }]) if *s == slot && addr == dst);
+    if read_at(then_bb) {
+        Some(("||", "&&"))
+    } else if read_at(else_bb) {
+        Some(("&&", "||"))
+    } else {
+        None
+    }
+}
+
 /// Put the mutation points into `ir`: every mutable operation and condition of `tested`'s own code
 /// (not its tests', `std`'s or the kits'), recorded in `points`. The program sets up the table
 /// each point marks when it starts.
@@ -322,8 +354,10 @@ pub fn pass(ir: &mut IrProgram, tested: &str, points: &Mutex<Vec<Point>>) {
         let made = compiler_arith(f);
         let name = strata_name(&f.name);
         let mut nth: HashMap<(u32, String), u32> = HashMap::new();
-        let mut here: (u32, u32) = (u32::MAX, 0);
-        for b in &mut f.blocks {
+        let starts = starts(f);
+        let joined: Vec<_> = (0..f.blocks.len()).map(|b| joins(f, b)).collect();
+        for (at, b) in f.blocks.iter_mut().enumerate() {
+            let mut here = starts[at];
             let check = check_branches.contains(&b.id);
             // A block that stops the program is the check's own: what it passes is the compiler's.
             let stop = stops.contains(&b.id);
@@ -363,12 +397,13 @@ pub fn pass(ir: &mut IrProgram, tested: &str, points: &Mutex<Vec<Point>>) {
                     other => e.out.push(other),
                 }
             }
-            // A condition of the tested code, turned round.
+            // A condition of the tested code, turned round, or its `||` and `&&` one for the other.
             if let Terminator::Branch { cond, then_bb, else_bb } = b.term.clone()
                 && here.0 as usize == file_id
                 && !check
             {
-                let k = point_of(&mut found, &mut keys, &mut nth, Point { file: short.clone(), line: here.1, function: name.clone(), change: "the condition was turned round".to_string() });
+                let change = joined[at].map_or("the condition was turned round".to_string(), |(was, now)| format!("`{was}` became `{now}`"));
+                let k = point_of(&mut found, &mut keys, &mut nth, Point { file: short.clone(), line: here.1, function: name.clone(), change });
                 let on = e.switch(&g, k, k - 1);
                 let zero = e.int(0);
                 let truth = e.bin(BinaryOp::Ne, cond, zero);
@@ -449,6 +484,8 @@ fn point_of(found: &mut Vec<Point>, keys: &mut HashMap<(String, u32, String, u32
 #[derive(Debug, Default, Clone)]
 pub(crate) struct Result1 {
     pub(crate) passed: bool,
+    /// It ended itself, neither passed nor failed (`testing.skip`).
+    pub(crate) skipped: bool,
     pub(crate) time: Duration,
     pub(crate) reached: Vec<u64>,
 }
@@ -456,7 +493,7 @@ pub(crate) struct Result1 {
 /// Run `tests` of the program at `exe` through the runner's protocol, as mutant `mutant`, each
 /// process given at most `limit`: each test's result, those that were not run when time ran out
 /// counted as not passed.
-pub(crate) fn run_tests(exe: &Path, root: &Path, temp: &Path, stem: &str, tests: &[usize], isolated: &[bool], mutant: u64, limit: Duration) -> HashMap<usize, Result1> {
+pub(crate) fn run_tests(exe: &Path, files: &str, root: &Path, temp: &Path, tests: &[usize], isolated: &[bool], mutant: u64, limit: Duration) -> HashMap<usize, Result1> {
     let mut results: HashMap<usize, Result1> = HashMap::new();
     let mut queue: Vec<usize> = tests.to_vec();
     let started = Instant::now();
@@ -478,7 +515,7 @@ pub(crate) fn run_tests(exe: &Path, root: &Path, temp: &Path, stem: &str, tests:
         cmd.current_dir(root)
             .env("STRATA_TEST_RUNNER", "1")
             .env("STRATA_TEST_TEMP", temp)
-            .env("STRATA_TEST_FILE", stem)
+            .env(strata::project::files::TOLD, files)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -515,7 +552,7 @@ pub(crate) fn run_tests(exe: &Path, root: &Path, temp: &Path, stem: &str, tests:
         }
         let out = reader.join().unwrap_or_default();
         let total = t0.elapsed();
-        // The marks: `+i` a start, `Ri,j` the points it reached, `=i` a pass.
+        // The marks: `T+i` a start, `Ri,j` the points it reached, `T=i` a pass, `S` and why a skip.
         let mut current: Option<usize> = None;
         let mut ran: Vec<usize> = Vec::new();
         for line in out.split(|b| *b == b'\n') {
@@ -527,6 +564,10 @@ pub(crate) fn run_tests(exe: &Path, root: &Path, temp: &Path, stem: &str, tests:
                 results.entry(n).or_default();
             } else if let Some(n) = text.strip_prefix("T=").and_then(|n| n.trim().parse::<usize>().ok()) {
                 results.entry(n).or_default().passed = true;
+            } else if text.starts_with('S')
+                && let Some(t) = current
+            {
+                results.entry(t).or_default().skipped = true;
             } else if let Some(list) = text.strip_prefix('R')
                 && let Some(t) = current
             {
@@ -591,16 +632,19 @@ pub fn run(file: &Path, only: Option<&str>) -> Result<Outcome, String> {
     std::fs::create_dir_all(&temp).map_err(|e| e.to_string())?;
     let exe = temp.join("mutants.exe");
     std::fs::write(&exe, &bytes).map_err(|e| e.to_string())?;
+    let read: Vec<PathBuf> = built.inputs.files.iter().map(|f| f.0.clone()).collect();
+    let files = strata::project::files::told(&exe, &request, &read)?;
     let here = std::env::current_dir().unwrap_or_default();
     let folder = file.parent().map(Path::to_path_buf).unwrap_or_else(|| here.clone());
     let root = strata::project::Project::find(&folder).ok().flatten().map(|p| p.root).unwrap_or(here);
-    let stem = file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let points = points.lock().unwrap().clone();
     let tests = &built.tests;
     // The tests that do not expect the program to stop, and match the name asked for.
     let chosen: Vec<usize> = (0..tests.len()).filter(|i| tests[*i].expects.is_none() && only.is_none_or(|w| tests[*i].name.contains(w))).collect();
     let isolated: Vec<bool> = tests.iter().map(|t| t.isolated).collect();
-    let first = run_tests(&exe, &root, &temp, &stem, &chosen, &isolated, 0, Duration::from_secs(600));
+    let first = run_tests(&exe, &files, &root, &temp, &chosen, &isolated, 0, Duration::from_secs(600));
+    // A test that skips itself here says nothing of any mutant.
+    let chosen: Vec<usize> = chosen.into_iter().filter(|t| !first.get(t).is_some_and(|r| r.skipped)).collect();
     let failing: Vec<usize> = chosen.iter().copied().filter(|t| !first.get(t).is_some_and(|r| r.passed)).collect();
     let green: Vec<usize> = chosen.iter().copied().filter(|t| !failing.contains(t)).collect();
     let mut outcome = Outcome {
@@ -619,7 +663,7 @@ pub fn run(file: &Path, only: Option<&str>) -> Result<Outcome, String> {
         // A few times their own time, and never less than a second.
         let normal: Duration = reaching.iter().map(|t| first[t].time).sum();
         let limit = (normal * 5).max(Duration::from_secs(1));
-        let res = run_tests(&exe, &root, &temp, &stem, &reaching, &isolated, p as u64 + 1, limit);
+        let res = run_tests(&exe, &files, &root, &temp, &reaching, &isolated, p as u64 + 1, limit);
         if reaching.iter().all(|t| res.get(t).is_some_and(|r| r.passed)) {
             outcome.survived.push((point.clone(), reaching.iter().map(|t| tests[*t].name.clone()).collect()));
         } else {

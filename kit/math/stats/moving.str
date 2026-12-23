@@ -1,0 +1,192 @@
+//! The mean, the spread, the least, the greatest and the median of the last so many numbers, as each comes.
+//!
+//!     var m = moving.Mean.new(alloc, 50)          // and `Ends`, and `Middle`
+//!     defer m.free()
+//!     m.add(x)
+//!     m.mean()  m.variance()
+//!
+//! Until `size` have come they speak of those there are. Each keeps the last `size` numbers; none looks at all of them for each new one, but `Middle` moves
+//! some of them. A NaN spoils the answers for as long as it is among the last.
+
+use std.math
+use std.mem
+
+/// The mean and variance of the last `size`.
+up type Mean = { alloc: mem.Allocator, last: []f64, count: i64, next: i64, middle: f64, squares: f64 }
+up fn Mean.new(alloc: mem.Allocator, size: i64) -> Mean {
+    assert(size > 0)
+    let at = mem.alloc_array[f64](alloc, size)
+    return Mean { alloc, last: at[0..size], count: 0, next: 0, middle: 0.0, squares: 0.0 }
+}
+up fn Mean.free(m: *Mean) { mem.free_array[f64](m.alloc, m.last.ptr, m.last.len) }
+up fn Mean.add(m: *Mean, x: f64) {
+    let size = m.last.len
+    if m.count < size {
+        m.count += 1
+        let d = x - m.middle
+        m.middle += d / m.count as f64
+        m.squares += d * (x - m.middle)
+    } else {
+        let old = m.last[m.next]
+        let was = m.middle
+        m.middle += (x - old) / size as f64
+        m.squares += (x - old) * ((x - m.middle) + (old - was))
+    }
+    m.last[m.next] = x
+    m.next += 1
+    if m.next == size {
+        m.next = 0
+        // Once a round all anew, so that what rounding, or a NaN long gone, has left does not pile up.
+        var sum = 0.0
+        loop y in m.last { sum += y }
+        m.middle = sum / size as f64
+        var (off, squares) = (0.0, 0.0)
+        loop y in m.last {
+            off += y - m.middle
+            squares += (y - m.middle) * (y - m.middle)
+        }
+        m.squares = squares - off * off / size as f64
+    }
+}
+/// Null before the first.
+up fn Mean.mean(m: *Mean) -> ?f64 { return if m.count == 0 { null } else { m.middle } }
+/// Of these numbers alone; for a sample's times `count / (count - 1)`.
+up fn Mean.variance(m: *Mean) -> ?f64 { return if m.count == 0 { null } else { math.max(m.squares, 0.0) / m.count as f64 } }
+
+// Those that may yet become the end, in order, each with when it came: a ring of `size` in `room`.
+type Line = { at: i64, first: i64, count: i64 }
+/// The least and the greatest of the last `size`.
+up type Ends = { alloc: mem.Allocator, size: i64, seen: i64, room: ^(f64, i64), low: Line, high: Line }
+up fn Ends.new(alloc: mem.Allocator, size: i64) -> Ends {
+    assert(size > 0)
+    return Ends { alloc, size, seen: 0, room: mem.alloc_array[(f64, i64)](alloc, 2 * size), low: Line { at: 0, first: 0, count: 0 }, high: Line { at: size, first: 0, count: 0 } }
+}
+up fn Ends.free(e: *Ends) { mem.free_array[(f64, i64)](e.alloc, e.room, 2 * e.size) }
+// The `k`-th of a line, whose ring has come round at most once.
+fn Ends.where(e: *Ends, l: *Line, k: i64) -> i64 {
+    let i = l.first + k
+    return l.at + (if i >= e.size { i - e.size } else { i })
+}
+fn Ends.put(e: *Ends, l: *Line, x: f64, sign: f64) {
+    if l.count > 0 && e.room[l.at + l.first].1 <= e.seen - e.size {
+        l.first = if l.first + 1 == e.size { 0 } else { l.first + 1 }
+        l.count -= 1
+    }
+    // None that it beats and outlives matters any more.
+    loop l.count > 0 {
+        if e.room[e.where(l, l.count - 1)].0 * sign < x * sign { break }
+        l.count -= 1
+    }
+    e.room[e.where(l, l.count)] = (x, e.seen)
+    l.count += 1
+}
+up fn Ends.add(e: *Ends, x: f64) {
+    e.put(&e.low, x, 1.0)
+    e.put(&e.high, x, -1.0)
+    e.seen += 1
+}
+/// Null before the first.
+up fn Ends.least(e: *Ends) -> ?f64 { return if e.seen == 0 { null } else { e.room[e.low.at + e.low.first].0 } }
+up fn Ends.greatest(e: *Ends) -> ?f64 { return if e.seen == 0 { null } else { e.room[e.high.at + e.high.first].0 } }
+
+/// The median of the last `size`, and any other quantile. They are kept in order, so a new one moves on average a third of them, eight at a time: for some
+/// thousands, not millions.
+up type Middle = { alloc: mem.Allocator, size: i64, count: i64, next: i64, last: ^f64, sorted: ^f64 }
+up fn Middle.new(alloc: mem.Allocator, size: i64) -> Middle {
+    assert(size > 0)
+    let at = mem.alloc_array[f64](alloc, 2 * size)
+    return Middle { alloc, size, count: 0, next: 0, last: at, sorted: ^at[size] }
+}
+up fn Middle.free(m: *Middle) { mem.free_array[f64](m.alloc, m.last, 2 * m.size) }
+// Where the first is that is not before `x`; a NaN goes last.
+fn Middle.place(m: *Middle, x: f64) -> i64 {
+    var (lo, hi) = (0, m.count)
+    loop lo < hi {
+        let k = (lo + hi) / 2
+        if m.sorted[k] < x || x != x && m.sorted[k] == m.sorted[k] { lo = k + 1 } else { hi = k }
+    }
+    return lo
+}
+up fn Middle.add(m: *Middle, x: f64) {
+    if m.count < m.size {
+        let k = m.place(x)
+        mem.move_bytes(^m.sorted[k + 1] as ^u8, ^m.sorted[k] as ^u8, (m.count - k) * 8)
+        m.sorted[k] = x
+        m.count += 1
+    } else {
+        // Only what lies between the old one's place and the new one's moves.
+        let (k, to) = (m.place(m.last[m.next]), m.place(x))
+        if to > k {
+            mem.move_bytes(^m.sorted[k] as ^u8, ^m.sorted[k + 1] as ^u8, (to - 1 - k) * 8)
+            m.sorted[to - 1] = x
+        } else {
+            mem.move_bytes(^m.sorted[to + 1] as ^u8, ^m.sorted[to] as ^u8, (k - to) * 8)
+            m.sorted[to] = x
+        }
+    }
+    m.last[m.next] = x
+    m.next = if m.next + 1 == m.size { 0 } else { m.next + 1 }
+}
+/// The number that a share `q`, 0 to 1, of them lies below, as `stats.quantile` has it. Null before the first.
+up fn Middle.at(m: *Middle, q: f64) -> ?f64 {
+    if m.count == 0 || !(q >= 0.0 && q <= 1.0) { return null }
+    if m.sorted[m.count - 1] != m.sorted[m.count - 1] { return math.NAN }
+    let rank = q * (m.count - 1) as f64
+    let k = math.floor(rank) as i64
+    return if k + 1 < m.count { math.lerp(m.sorted[k], m.sorted[k + 1], rank - k as f64) } else { m.sorted[k] }
+}
+up fn Middle.median(m: *Middle) -> ?f64 { return m.at(0.5) }
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use std.rand
+test use kit.math.stats
+
+test "against looking at all of them" {
+    let alloc = &testing.alloc
+    var r = rand.Rng.new(8)
+    loop size in [1, 2, 7, 30][..] {
+        var m = Mean.new(alloc, size)
+        defer m.free()
+        var e = Ends.new(alloc, size)
+        defer e.free()
+        var q = Middle.new(alloc, size)
+        defer q.free()
+        assert(m.mean() == null && e.least() == null && q.median() == null)
+        var xs: [500]f64 = [0.0; 500]
+        loop i in 0..500 {
+            xs[i] = r.next_range(-20, 20) as f64
+            m.add(xs[i])
+            e.add(xs[i])
+            q.add(xs[i])
+            let part = xs[math.max(i + 1 - size, 0)..i + 1]
+            let (a, b, c, d) = (m.mean(), m.variance(), e.least(), e.greatest())
+            let (u, v, w, z) = (stats.mean(part), stats.variance(part), stats.median(alloc, part), q.median())
+            var (l, g) = (math.INF, -math.INF)
+            loop x in part {
+                l = math.min(l, x)
+                g = math.max(g, x)
+            }
+            assert(a != null && u != null && math.abs(a - u) < 1e-12)
+            assert(b != null && v != null && math.abs(b - v) < 1e-10)
+            assert(c != null && c == l && d != null && d == g)
+            assert(w != null && z != null && w == z)
+        }
+    }
+}
+test "a NaN goes again" {
+    let alloc = &testing.alloc
+    var m = Mean.new(alloc, 3)
+    defer m.free()
+    var q = Middle.new(alloc, 3)
+    defer q.free()
+    loop x in [1.0, math.NAN, 2.0, 3.0, 4.0, 5.0][..] {
+        m.add(x)
+        q.add(x)
+    }
+    let (a, b) = (m.mean(), q.median())
+    assert(a != null && a == 4.0 && b != null && b == 4.0)
+}

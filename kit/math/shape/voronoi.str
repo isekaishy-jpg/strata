@@ -1,0 +1,294 @@
+//! The room round each of many points that is nearer to it than to any other (*Voronoi's cells*): who is served by which
+//! station, cracks and scales, an even spread of dots.
+//!
+//!     var cells = voronoi.cells(alloc, towns[..], map)      // `map` a box; cell i is cells.rings.ring(i)
+//!     defer cells.free()
+//!     voronoi.spread(alloc, dots[..], sheet, 20)            // each to the middle of its room, twenty times
+//!
+//! Every cell is cut to the box, and is convex. Corners are rounded: where four rooms or more meet at one, a side as short
+//! as a rounding may be left between two of them.
+
+use std.math
+use std.mem
+use std.vec
+use kit.math.shape
+use polygon
+use triangulate
+
+/// One ring to the left for each point, with no corners where a point has no room, as the second of two at one place. For
+/// each corner of all rings, `beyond` is the point whose room is over the side that starts there, or -1 for the box.
+up type Cells[T] = { rings: polygon.Outlines[T], beyond: vec.Vec[i32] }
+
+up fn Cells.free[T](c: *Cells[T]) {
+    c.rings.free()
+    c.beyond.free()
+}
+
+// A cell being cut: its corners, and what lies over the side from each.
+type Cell = { p: vec.Vec[[2]f64], over: vec.Vec[i32], next_p: vec.Vec[[2]f64], next_over: vec.Vec[i32] }
+
+fn Cell.new(alloc: mem.Allocator) -> Cell {
+    return Cell { p: vec.Vec.new[[2]f64](alloc), over: vec.Vec.new[i32](alloc), next_p: vec.Vec.new[[2]f64](alloc), next_over: vec.Vec.new[i32](alloc) }
+}
+fn Cell.free(c: *Cell) {
+    c.p.free()
+    c.over.free()
+    c.next_p.free()
+    c.next_over.free()
+}
+fn Cell.start(c: *Cell, lo: [2]f64, hi: [2]f64) {
+    c.p.clear()
+    c.over.clear()
+    loop q in [lo, [hi.x, lo.y], hi, [lo.x, hi.y]][..] {
+        c.p.push(q)
+        c.over.push(-1)
+    }
+}
+// Keeps what is on the near side of the line where `way` times a place is `far`.
+fn Cell.cut(c: *Cell, way: [2]f64, far: f64, over: i32) {
+    let n = c.p.len
+    var out = false
+    loop q in c.p.slice() { if math.dot(way, q) > far { out = true } }
+    if !out { return }
+    c.next_p.clear()
+    c.next_over.clear()
+    loop i in 0..n {
+        let (a, b) = (c.p.ptr[i], c.p.ptr[if i + 1 < n { i + 1 } else { 0 }])
+        let (da, db) = (math.dot(way, a) - far, math.dot(way, b) - far)
+        if da <= 0.0 {
+            c.next_p.push(a)
+            c.next_over.push(c.over.ptr[i])
+        }
+        if (da <= 0.0) != (db <= 0.0) {
+            c.next_p.push(a + (b - a) * (da / (da - db)))
+            c.next_over.push(if da <= 0.0 { over } else { c.over.ptr[i] })
+        }
+    }
+    let (p, o) = (c.p, c.over)
+    c.p = c.next_p
+    c.over = c.next_over
+    c.next_p = p
+    c.next_over = o
+}
+fn Cell.give[T](c: *Cell, from: [2]f64, out: *Cells[T]) {
+    // Corners that rounding put at one place are one.
+    loop i in 0..c.p.len {
+        let (a, b) = ((c.p.ptr[i] + from) as [2]T, (c.p.ptr[if i + 1 < c.p.len { i + 1 } else { 0 }] + from) as [2]T)
+        if a == b { continue }
+        out.rings.points.push(a)
+        out.beyond.push(c.over.ptr[i])
+    }
+    out.rings.ends.push(out.rings.points.len)
+}
+
+/// The rooms of `points` within `box`. Points outside it have what is left of theirs. In `n log n`.
+up fn cells[T](alloc: mem.Allocator, points: [][2]T, box: shape.Box[T, 2]) -> Cells[T] {
+    var out = Cells[T] { rings: polygon.Outlines.new[T](alloc), beyond: vec.Vec.new[i32](alloc) }
+    var m = triangulate.Mesh.new(alloc)
+    defer m.free()
+    m.add_all(alloc, points)
+    // The points each has a side in common with, one after the other.
+    let n = points.len
+    var starts = vec.Vec.new[i32](alloc)
+    defer starts.free()
+    starts.resize(n + 1, 0)
+    let last = 0xFFFF_FFFF as u32
+    loop t in m.triangles.slice() { loop v in t.v[..] { if v != last { starts.ptr[v as i64] += 1 } } }
+    var sum = 0
+    loop i in 0..n + 1 {
+        sum += starts.ptr[i] as i64
+        starts.ptr[i] = sum as i32
+    }
+    var beside = vec.Vec.new[u32](alloc)
+    defer beside.free()
+    beside.resize(sum, 0)
+    // Each side from a corner is there in one triangle for each way, so the corner after it in all is every neighbour once.
+    loop t in m.triangles.slice() { loop e in 0..3 { if t.v[e] != last {
+        let i = t.v[e] as i64
+        starts.ptr[i] -= 1
+        beside.ptr[starts.ptr[i] as i64] = t.v[(e + 1) % 3]
+    } } }
+    var row = vec.Vec.new[i32](alloc)
+    defer row.free()
+    if m.triangles.len == 0 {
+        // All in a row: each is beside the ones before and after it, which are found among all.
+        loop i in 0..n { if m.same.ptr[i] as i64 == i { row.push(i as i32) } }
+    }
+    var c = Cell.new(alloc)
+    defer c.free()
+    let (lo, hi) = (box.lo as [2]f64, box.hi as [2]f64)
+    loop i in 0..n {
+        if m.same.ptr[i] as i64 != i || box.is_empty() {
+            out.rings.ends.push(out.rings.points.len)
+            continue
+        }
+        // From the point itself, so that a place far off costs no digits.
+        let p = points[i] as [2]f64
+        c.start(lo - p, hi - p)
+        let cut = fn(c: *Cell, d: [2]f64, k: i32) { c.cut(d, math.dot(d, d) * 0.5, k) }
+        loop k in beside.slice()[starts.ptr[i] as i64..starts.ptr[i + 1] as i64] { if k != last { cut(&c, points[k as i64] as [2]f64 - p, k as i32) } }
+        loop k in row.slice() { if k as i64 != i { cut(&c, points[k as i64] as [2]f64 - p, k) } }
+        c.give(p, &out)
+    }
+    return out
+}
+
+/// The same with a weight for each point: a place is nearest to the one for which its distance squared less the weight is
+/// least (*a power diagram*). With weights that are radii squared, the sides go through where the circles cross. A point
+/// much lighter than those round it may have no room. In time by `n` where points and weights are spread evenly, and up
+/// to its square where they are not.
+up fn weighted[T](alloc: mem.Allocator, points: [][2]T, weights: []T, box: shape.Box[T, 2]) -> Cells[T] {
+    var out = Cells[T] { rings: polygon.Outlines.new[T](alloc), beyond: vec.Vec.new[i32](alloc) }
+    let n = points.len
+    assert(weights.len == n)
+    if n == 0 { return out }
+    // Squares over all points, about two in each.
+    var (lo, hi, most) = (points[0] as [2]f64, points[0] as [2]f64, weights[0] as f64)
+    loop i in 0..n {
+        lo = math.min(lo, points[i] as [2]f64)
+        hi = math.max(hi, points[i] as [2]f64)
+        most = math.max(most, weights[i] as f64)
+    }
+    let size = math.max(hi.x - lo.x, hi.y - lo.y)
+    let side = math.max(math.sqrt(n as f64 * 0.5) as i64, 1)
+    let by = if size > 0.0 { side as f64 / size } else { 0.0 }
+    let square = fn(p: [2]f64, lo: [2]f64, by: f64, side: i64) -> [2]i64 { return [math.clamp(((p.x - lo.x) * by) as i64, 0, side - 1), math.clamp(((p.y - lo.y) * by) as i64, 0, side - 1)] }
+    var starts = vec.Vec.new[i32](alloc)
+    defer starts.free()
+    starts.resize(side * side + 1, 0)
+    var items = vec.Vec.new[i32](alloc)
+    defer items.free()
+    items.resize(n, 0)
+    loop i in 0..n {
+        let s = square(points[i] as [2]f64, lo, by, side)
+        starts.ptr[s.y * side + s.x] += 1
+    }
+    var sum: i32 = 0
+    loop i in 0..starts.len {
+        sum += starts.ptr[i]
+        starts.ptr[i] = sum
+    }
+    loop i in 0..n {
+        let s = square(points[i] as [2]f64, lo, by, side)
+        starts.ptr[s.y * side + s.x] -= 1
+        items.ptr[starts.ptr[s.y * side + s.x] as i64] = i as i32
+    }
+    var c = Cell.new(alloc)
+    defer c.free()
+    let (from, to) = (box.lo as [2]f64, box.hi as [2]f64)
+    loop i in 0..n {
+        let p = points[i] as [2]f64
+        let w = weights[i] as f64
+        let at = square(p, lo, by, side)
+        c.start(from - p, to - p)
+        // Ring by ring of squares, until none further off can reach what is left.
+        var ring = 0
+        loop ring < side && c.p.len > 0 && !box.is_empty() {
+            loop y in math.max(at.y - ring, 0)..math.min(at.y + ring + 1, side) {
+                let edge = y == at.y - ring || y == at.y + ring
+                var x = at.x - ring
+                loop x <= at.x + ring {
+                    if x >= 0 && x < side {
+                        loop k in items.slice()[starts.ptr[y * side + x] as i64..starts.ptr[y * side + x + 1] as i64] {
+                            if k as i64 == i { continue }
+                            let d = points[k as i64] as [2]f64 - p
+                            let square_of = math.dot(d, d)
+                            let other = weights[k as i64] as f64
+                            if square_of == 0.0 {
+                                // At one place the heavier has it all, or else the first.
+                                if other > w || other == w && (k as i64) < i { c.p.clear() }
+                                continue
+                            }
+                            c.cut(d, (square_of + w - other) * 0.5, k)
+                        }
+                    }
+                    x += if edge || ring == 0 { 1 } else { 2 * ring }
+                }
+            }
+            ring += 1
+            // The next ring is at least `near` off. One there of the greatest weight cuts at (near^2 + w - most) / (2 near)
+            // or beyond, once that grows with the distance.
+            var reach = 0.0
+            loop q in c.p.slice() { reach = math.max(reach, math.norm(q)) }
+            let near = if by > 0.0 { (ring - 1) as f64 / by } else { math.INF }
+            if near > 0.0 && near * near >= most - w && near * near + w - most > 2.0 * near * reach { break }
+        }
+        c.give(p, &out)
+    }
+    return out
+}
+
+/// Moves each point to the middle of its room, `times` over, by which they spread evenly over the box (Lloyd's way).
+up fn spread[T](alloc: mem.Allocator, points: [][2]T, box: shape.Box[T, 2], times: i64) {
+    loop _ in 0..times {
+        var all = cells(alloc, points, box)
+        loop i in 0..points.len {
+            let ring = all.rings.ring(i)
+            if ring.len >= 3 { points[i] = polygon.middle(ring) }
+        }
+        all.free()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+test use std.testing
+
+test "every place is in the room of the nearest" {
+    let alloc = &testing.alloc
+    var r = rand.Rng.new(470)
+    loop turn in 0..12 {
+        var p: [120][2]f64 = [[0.0; 2]; 120]
+        var w: [120]f64 = [0.0; 120]
+        loop i in 0..120 {
+            p[i] = match turn % 4 {
+                0 => [r.next_f64(), r.next_f64()]
+                1 => [r.next_range(0, 9) as f64 * 0.1, r.next_range(0, 9) as f64 * 0.1]
+                2 => [i as f64 / 120.0, 0.5]
+                _ => [r.next_f64() * 0.1, r.next_f64() * 0.1] + (if i % 2 == 0 { [0.9, 0.9] } else { [0.0, 0.0] })
+            }
+            w[i] = r.next_f64() * 0.02
+        }
+        let box = shape.Box[f64, 2] { lo: [0.0, 0.0], hi: [1.0, 1.0] }
+        var plain = cells(alloc, p[..], box)
+        defer plain.free()
+        var heavy = weighted(alloc, p[..], w[..], box)
+        defer heavy.free()
+        assert(math.abs(plain.rings.area() - 1.0) < 1e-12 && math.abs(heavy.rings.area() - 1.0) < 1e-12)
+        loop _ in 0..200 {
+            let q = [r.next_f64(), r.next_f64()]
+            var (near, light) = (0, 0)
+            loop i in 0..120 {
+                if math.distance(q, p[i]) < math.distance(q, p[near]) { near = i }
+                if math.dot(q - p[i], q - p[i]) - w[i] < math.dot(q - p[light], q - p[light]) - w[light] { light = i }
+            }
+            assert(polygon.turns(plain.rings.ring(near), q) == 1 && polygon.turns(heavy.rings.ring(light), q) == 1)
+        }
+        // What is over a side has the same side.
+        var k = 0
+        loop i in 0..120 { let ring = plain.rings.ring(i)
+        loop c in 0..ring.len {
+            let o = plain.beyond.ptr[k] as i64
+            k += 1
+            if o < 0 || math.distance(ring[c], ring[(c + 1) % ring.len]) < 1e-12 { continue }
+            var back = false
+            let first = if o == 0 { 0 } else { plain.rings.ends.ptr[o - 1] }
+            loop b in plain.beyond.slice()[first..plain.rings.ends.ptr[o]] { back = back || b as i64 == i }
+            assert(back)
+        } }
+    }
+}
+
+test "spread evenly" {
+    var r = rand.Rng.new(471)
+    var p: [100][2]f32 = [[0.0; 2]; 100]
+    loop i in 0..100 { p[i] = [r.next_f64() as f32 * 0.2, r.next_f64() as f32 * 0.2] }
+    spread(&testing.alloc, p[..], shape.Box[f32, 2] { lo: [0.0, 0.0], hi: [1.0, 1.0] }, 150)
+    var least: f32 = 1.0
+    loop i in 0..100 { loop k in 0..i { least = math.min(least, math.distance(p[i], p[k])) } }
+    // On a net of triangles they would be 0.107 apart.
+    assert(least > 0.05)
+}

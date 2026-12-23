@@ -131,6 +131,12 @@ impl Run<'_> {
         if let Some(d) = instr_def_any(ins) {
             names[d] = moved;
         }
+        // A row is not one word of a register: what makes one is not worked out here.
+        let mut row = instr_def_any(ins).is_some_and(|d| matches!(f.vreg_types[d], IrTy::Wide { .. }));
+        crate::codegen::emit::for_each_use(ins, |u| row |= matches!(f.vreg_types[u], IrTy::Wide { .. }));
+        if row {
+            return None;
+        }
         let single = |v: VReg| f.vreg_types[v] == IrTy::F32;
         match *ins {
             Instr::Pos { .. } | Instr::Lanes { .. } | Instr::Below { .. } => {}

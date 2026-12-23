@@ -1,6 +1,6 @@
-# Strata v1.9.7 — Language, Library & Tooling Reference
+# Strata v1.10.0 — Language, Library & Tooling Reference
 
-Factual inventory of what is available in Strata `v1.9.7` (native Windows x86_64 codegen and PE32+ linker). For exact semantics, edge cases, or full API signatures, inspect the compiler source (`src/`), `std/`/`kit/`, or run `strata doc`.
+Factual inventory of what is available in Strata `v1.10.0` (native Windows x86_64 codegen and PE32+ linker). For exact semantics, edge cases, or full API signatures, inspect the compiler source (`src/`), `std/`/`kit/`, or run `strata doc`.
 
 ---
 
@@ -58,12 +58,13 @@ Factual inventory of what is available in Strata `v1.9.7` (native Windows x86_64
 - Value parameters (integer or `bool`): `type Ring[T, N: i64] = { data: [N]T }`
 - Explicit instantiation: `Vec.new[i64](&mem.heap)`, `Box[i32] { ... }`, and as a value `double[i64]`, `pair[i64, u8]`, `Vec.push[i64]`; or inferred from the expected function type, `let f: fn(i64) -> i64 = double`
 - In an expression, `f[A, B]` and `f[*u8]` are type arguments; `f[x]` with one name or value is an index unless `f` is a generic function
+- **A branch the type arguments rule out** is left out of that instance: `if K == 4 { return m[3] }` for a `K` of 2, either side of an `if`, statement or value, and the right of `&&` or `||`. The names in it are looked up, its types and indexes are not checked, the same in every build; as the first side of a value it still says the type of a number or a `null` in the other. The condition must name a type parameter and be known when compiling; a function's answer is with its `$` (`if $is_record[T]() { }`). What stands after the `if` is checked for every instance: put it in the `else`.
 
 ---
 
 ## 3. Declarations & Modules
 
-- **Declaration order**: bottom-up within a module (items see only earlier declarations; mutually recursive functions are grouped in `snode name { ... }`)
+- **Declaration order**: bottom-up within a module (items see only earlier declarations; mutually recursive functions are grouped in `snode name { ... }`). A type declared further down may be pointed to (`*T`, `^T`, `[]T`, a `fn` that takes one); a value of it, `sizeof`, `==` or a generic instance over it needs the definition first
 - **Visibility**: Private to module by default; `up` lifts a declaration one stratum upward to direct importers (`up fn`, `up type`, `up let`, `up var`, `up use ...`).
 - **Entry points & DLL exports**: executables require `fn main()` or `fn main() -> <int>` (zero parameters; integer return is the exit code). In `--dll` / `kind = "dll"` builds, every `up fn` in the entry module is exported from the DLL.
 - **Imports**: `use a.b`, `use a.b as alias`, `up use a.b.Sym`
@@ -77,7 +78,9 @@ Factual inventory of what is available in Strata `v1.9.7` (native Windows x86_64
   - `extern "kernel32.dll" [win64|com] fn Name(p: T, ...) -> R`
   - `extern "dll" [conv] { fn ... }`
   - `extern "dll" var Name: T` (or `extern "obj" var ...` for object-file symbols)
-- **Tests**: `test "description" { ... }` (executed by `strata test`); `test "description" expects panic("text") { ... }` passes only if it stops the program with a message containing the text, and runs in a process of its own; `test` before another item (`test use std.testing`, `test fn helper()`) makes it part of the file's tests, built only in the file's own test build (see §11)
+  - `extern "obj"` names what is in the object files the package lists in `objects` (`.obj`, and `.lib`s of them): joined into the program, with what they want found in each other, in the DLLs the program names, in `ucrtbase.dll` and in `kernel32.dll`. C, not C++
+  - A DLL listed in the package's `files`, or in a folder listed there, is the program's own: loaded from there before `main`, with the DLLs it needs from the same folder. Any other is Windows' to find
+- **Tests**: `test "description" { ... }` (executed by `strata test`); `test "description" expects panic("text") { ... }` passes only if it stops the program with a message containing the text, and runs in a process of its own; `test` before another item (`test use std.testing`, `test fn helper()`) makes it part of the file's tests, built only in the file's own test build (see §11); `bench "description" { ... }` holds a loop over `testing.rounds()`, which `strata bench` times (see §11)
 - **Compile-time assertions**: `assert(cond)` at module level (evaluated during compilation)
 
 ---
@@ -89,7 +92,7 @@ Factual inventory of what is available in Strata `v1.9.7` (native Windows x86_64
 - **Wrapping arithmetic**: `+%`, `-%`, `*%`
 - **Bitwise**: `&`, `|`, `^`, `~`, `<<`, `>>`
 - **Comparison**: `==`, `!=`, `<`, `<=`, `>`, `>=`. `==` and `!=` also compare records, tuples, arrays and choices, by contents: one of at most eight numbers where it stands, any other by a function the compiler writes for it, one for all types whose values lie alike, and never by reading a description (an overlay or interface inside is refused when compiling); a `str`, or any `distinct` type made from a slice, by its contents, beside a literal of 16 bytes or fewer where it stands. A slice is not compared, nor what holds one: it is a view, and whether its place or its contents is meant it does not say. `b as str` compares bytes, `(&a[0] as *[32]u8).*` a length known when compiling
-- **On fixed arrays of numbers**: the arithmetic, wrapping and bitwise operators, also with `=`, element by element on two of one type, or on one and a number (`p + v * dt`); `==` compares whole arrays. `v.x`, `v.zyx`, `v.rgb` pick elements of an array of 2 to 4 numbers by letter (`x y z w` or `r g b a`), and can be assigned to (`v.xy = [1.0, 2.0]`). `std.math`'s functions of one number type take an array an element at a time (`math.sin(v)`, `math.max(v, 0.0)`; `math.is_nan(v)` gives a `[N]bool`)
+- **On fixed arrays of numbers**: the arithmetic, wrapping and bitwise operators, also with `=`, element by element on two of one type, or on one and a number (`p + v * dt`); `==` compares whole arrays. `v.x`, `v.zyx`, `v.rgb` pick elements of an array of 2 to 4 numbers by letter (`x y z w` or `r g b a`), and can be assigned to (`v.xy = [1.0, 2.0]`). `std.math`'s functions of one number type take an array an element at a time (`math.sin(v)`, `math.max(v, 0.0)`; `math.is_nan(v)` gives a `[N]bool`). An array of four or more whose bytes are 16 or a multiple of 32 (`[8]f32`, `[4]f64`, `[32]u8`) is worked whole, in one register for each 32 bytes: [docs/math.md](docs/math.md), "Written for speed"
 - **Logical**: `&&`, `||`, `!`
 - **Assignment**: `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `+%=`, `-%=`, `*%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`
 - **Memory & casting**: `&x` (a pointer to one thing), `^a[i]` (a pointer into a row, from item `i`; `i` may be the length), `p.*` (all of what a `*T` points to; not before a dot or brackets, which go through by themselves), `&p[i]` (one item of a row), `&x as ^u8` (one thing as a row of bytes), `x as T` (cast; `v as [3]f64` casts each number of an array), `a[i]` (index), `a[lo..hi]` / `a[lo..]` / `a[..hi]` / `a[..]` (slice)
@@ -129,7 +132,8 @@ Factual inventory of what is available in Strata `v1.9.7` (native Windows x86_64
 - **Optional narrowing (`?T`)**: flow-sensitive narrowing via `x != null` / `x == null` checks (including early-return guards) for non-address-taken variables, plus `match`
 - **Escape checking**: compile-time check preventing pointers, views, or collections referencing local storage or local-owned allocations from escaping via returns, globals, or out-parameters
 - **Literals**: struct `S { a: 1 }`, a field given a value of its own name written once, `S { a, b: 2 }`, array `[1, 2, 3]`, array repeat `[0; N]`, tuple `(a, b)`, anonymous non-capturing function `fn(x: i64) -> i64 { return x }`
-- **Debug builds (`--debug`)**: emits CodeView/PDB debug info and enables runtime checks (slice/array bounds, integer arithmetic/negation/division overflow, shift-amount range, optional/null checks, a `let` or a parameter changed through a view of it, misaligned integer-to-pointer casts, a `match` on a corrupt choice tag, and in `mem.heap` double frees, wrong-size frees and writes after a free, with fresh blocks `0xCD` and freed ones `0xDD`), with `debug_build() == true`; every stop writes the stack (`std.trace`)
+- **Crashes**: a program that crashes writes the system's code, what it means, the address and the calls that led there (`main.deep +0x1e7b`), and ends with the system's code; `panic` writes its message and the same calls and ends with 1; a `gui` program shows it in a message box too. Every program and DLL gets a `.pdb`, which turns a place into a file and line
+- **Debug builds (`--debug`)**: enables runtime checks (slice/array bounds, integer arithmetic/negation/division overflow, shift-amount range, optional/null checks, a `let` or a parameter changed through a view of it, misaligned integer-to-pointer casts, a `match` on a corrupt choice tag, and in `mem.heap` double frees, wrong-size frees and writes after a free, with fresh blocks `0xCD` and freed ones `0xDD`), with `debug_build() == true`; every stop writes the stack (`std.trace`)
 
 ---
 
@@ -156,10 +160,10 @@ Factual inventory of what is available in Strata `v1.9.7` (native Windows x86_64
 - **Files read and written in parts (M358)**: `fs.open(path, how) -> File ! FsErr`, `how` being `Open.Read`, `Write` (made, or emptied), `Append` (made if it is not there, every write at the end), `Update` (read and written, its contents kept) or `CreateNew` (`AlreadyExists` if it is there). A `File` has `read(buf)` (how many bytes, 0 at the end), `write(data)` (all of it or an error), `seek(offset, Seek.Start)` (or `Current`, or `End`), `position`, `size`, `set_size`, `sync` and `close`, and other programs may read, write, rename and delete it meanwhile. The functions for whole files, such as `fs.read_file`, do not take a file that another is writing. `FsErr` tells `NotFound`, `AlreadyExists` and `Denied` apart.
 - **Readers (M358)**: `io.Reader` is any type with `read_some(self, buf: []u8) -> i64 ! io.IoErr`: how many bytes it gave, 0 at the end; the reader itself keeps why it failed. A `File`, a `Socket`, a `Pipe` and `io.stdin` are readers. `io.Lines.new(&file, buf)` gives any reader's lines with `read_line(arena)`, null at the end or when the reader failed, which `lines.failure` tells apart.
 - **Messages over a stream (M359)**: `kit.net.frame`: `frame.write(&out, message)` sends a message with its length before it through an `io.Buffered`, and `frame.Messages.new(&reader, buf)` gives them back whole with `next()`, however the bytes arrived; `buf`'s length is the longest message it takes.
-- **The system's services (M360)**: `rand.fill_secure(buf)` and `rand.secure_u64()` give random bytes from Windows, fit for keys and identifiers, and `Rng.from_os()` a generator seeded from them. `time.sleep_until(deadline_ns)` and `time.sleep_ns(ns)` sleep on a high-resolution timer, and so does `time.sleep_ms`, some tenths of a millisecond late where `Sleep` was up to two 15.6 ms ticks; `sleep_ms(0)` lets another thread go first. `sync.RwLock` is held by many to read (`lock_read`, `try_lock_read`, `unlock_read`) or by one to write (`lock`, `try_lock`, `unlock`), never twice by one thread. `sync.Once` sets something up once: `begin()` is true for the one thread that does it, which then calls `finish()`, or `fail()` for the next to try. After `sys.watch_interrupts()` the first Ctrl-C or Ctrl-Break, and the console closing, are told to the program by `sys.interrupted()` and `sys.wait_interrupt(limit_ms)`; a second Ctrl-C ends it, and `sys.interrupt_handled()` lets a closing console go. `env.home_dir`, `config_dir`, `cache_dir` and `saved_games_dir` give the user's folders.
+- **The system's services (M360)**: `rand.fill_secure(buf)` and `rand.secure_u64()` give random bytes from Windows, fit for keys and identifiers, and `Rng.from_os()` a generator seeded from them. `time.sleep_until(deadline_ns)` and `time.sleep_ns(ns)` sleep on a high-resolution timer, and so does `time.sleep_ms`, some tenths of a millisecond late where `Sleep` was up to two 15.6 ms ticks; `sleep_ms(0)` lets another thread go first. `sync.RwLock` is held by many to read (`lock_read`, `try_lock_read`, `unlock_read`) or by one to write (`lock`, `try_lock`, `unlock`), never twice by one thread. `sync.Once` sets something up once: `begin()` is true for the one thread that does it, which then calls `finish()`, or `fail()` for the next to try. After `sys.watch_interrupts()` the first Ctrl-C or Ctrl-Break, and the console closing, are told to the program by `sys.interrupted()` and `sys.wait_interrupt(limit_ms)`; a second Ctrl-C ends it, and `sys.interrupt_handled()` lets a closing console go. `env.home_dir`, `config_dir`, `cache_dir` and `saved_games_dir` give the user's folders. `env.file(name, alloc)` gives the full path of a file that goes with the program (`files`, §9), a kit's as `kit/<name>/...`, wherever the program was built or is run from.
 - **Text and slices (M361)**: `str.join(parts, sep, alloc)` and `str.repeat(s, n, alloc)`. For a slice of any type whose elements `==` compares, `std.algo` has `contains`, `index_of`, `eq`, `fill`, `dedup` (one of each run of equal elements, moved to the front, and how many) and `rotate_left`.
 - **A steady game loop (M362)**: `kit.time.pace`: `Pace.new(rate, frame_rate)`; each time round, `begin()` gives how many steps of the simulation to take, `blend()` how far to draw between the last two, and `wait()` sleeps until the next frame's time. `max_steps` limits what a slow frame may take, `dropped` counts what it left, and `times()` gives the slowest, the average and the spread of the last 128 frames.
-- **Processes and standard input and output (M351)**: `proc.Command { args, dir, env, stdin, stdout, stderr }` runs a program given as a list of arguments (the program first), each quoted for Windows by the rules `env.args` reads back, so a space, tab, quote or backslash in one arrives whole (`proc.command_line(args, alloc)` gives the quoted line; a program name holding a quote, a NUL anywhere, or text that is not UTF-8 is `ProcErr.BadCommand`). `dir` is the child's working directory; `env` changes this process's environment for it (`NAME=value` sets, `NAME` alone takes away, the rest passed on). Each stream is `Stdio.Inherit`, `Pipe` or `Discard`. `c.spawn()` gives a `Child` with `write_input`, `close_input`, `read_output` and `read_errors` on its pipes (a pipe read to its end is given back), `kill()` (the child and every process it started, through a job; exit code 1), `wait_for(ms)` (null while it runs) and `wait()`. `c.run()` gives its exit code; `c.capture(input, limit_ms, arena)` feeds it `input` and collects standard output and standard error apart into an `Output { exit_code, stdout, stderr, timed_out }`, both `[]u8` (`o.stdout as str` where the program writes text), killing it past `limit_ms` (none when 0); output is read until every process holding it has closed it. `proc.spawn`, `run` and `capture` taking one command line stay, passing it as it is. `io.read(buf)`, `io.read_all(arena)` and `io.read_exact(n, arena)` (null when input ends first), which give bytes, and `io.read_line(arena)`, which gives text (without `\n` or `\r\n`; null at the end), read standard input through one buffer, so they mix; one thread reads at a time. `io.stdout` and `io.stderr` are `Writer`s (`io.Stream`), for `io.Buffered` and `fmt`. `println` and `eprintln` write the line and its end in one call, so threads printing at once do not split each other's lines.
+- **Processes and standard input and output (M351)**: `proc.Command { args, dir, env, stdin, stdout, stderr }` runs a program given as a list of arguments (the program first), each quoted for Windows by the rules `env.args` reads back, so a space, tab, quote or backslash in one arrives whole (`proc.command_line(args, alloc)` gives the quoted line; a program name holding a quote, a NUL anywhere, or text that is not UTF-8 is `ProcErr.BadCommand`, and for a batch file, whose arguments `cmd.exe` reads by rules of its own, so is an argument holding a quote, a `%` or a line's end). `dir` is the child's working directory; `env` changes this process's environment for it (`NAME=value` sets, `NAME` alone takes away, the rest passed on). Each stream is `Stdio.Inherit`, `Pipe` or `Discard`. `c.spawn()` gives a `Child` with `write_input`, `close_input`, `read_output` and `read_errors` on its pipes (a pipe read to its end is given back), `kill()` (the child and every process it started, through a job; exit code 1), `wait_for(ms)` (null while it runs) and `wait()`. `c.run()` gives its exit code; `c.capture(input, limit_ms, arena)` feeds it `input` and collects standard output and standard error apart into an `Output { exit_code, stdout, stderr, timed_out }`, both `[]u8` (`o.stdout as str` where the program writes text), killing it past `limit_ms` (none when 0); output is read until every process holding it has closed it. `proc.spawn`, `run` and `capture` taking one command line stay, passing it as it is. `io.read(buf)`, `io.read_all(arena)` and `io.read_exact(n, arena)` (null when input ends first), which give bytes, and `io.read_line(arena)`, which gives text (without `\n` or `\r\n`; null at the end), read standard input through one buffer, so they mix; one thread reads at a time. `io.stdout` and `io.stderr` are `Writer`s (`io.Stream`), for `io.Buffered` and `fmt`. `println` and `eprintln` write the line and its end in one call, so threads printing at once do not split each other's lines.
 - **Math**: [docs/math.md](docs/math.md) is the one document on it: what the numbers promise (the same bits on every machine and in every build), every function of `std.math`, `std.bits` and `std.vmath` with its accuracy, vectors, comparisons of arrays, matrices, and the processors a program runs on. `python -I tools/math_ulp.py --strata <compiler>` measures the functions, and `python -I tools/mend_math.py <files or folders>` mends a program written for the names before Strata v1.8.5.
 - **What the December 2026 review added and changed in `std`**:
   - `Vec`: `with_capacity(alloc, n)`, `get(at)` (a `?T`, null outside the length: the read by position every build checks, where `v.ptr[at]` is a bare pointer none does), `is_empty()`, `capacity()`. `remove(at)` and `swap_remove(at)` give the item and stop the program on a position outside the Vec, as a failed `assert` does; a `remove` by key or handle (`StrMap`, `HashMap`, `Pool`) gives `?T`, and a set's a `bool`.
@@ -203,6 +207,7 @@ Factual inventory of what is available in Strata `v1.9.7` (native Windows x86_64
 | `alignof(T)` | `-> i64` | Alignment of type `T` in bytes |
 | `offsetof(S, field)` | `-> i64` | Byte offset of `field` in struct `S` |
 | `type_info(T)` | `-> *reflect.TypeInfo` | Read-only compile-time type descriptor |
+| `embed("path")` | `str`, or `[]u8` where that is wanted | A file's contents, as if written there as a literal. The path is written out, from the source file's folder, and stays inside the package (the folder of the nearest `strata.toml`; with none, the program's). Read-only, once in the program however often it is embedded, at a multiple of 16; usable when compiling |
 | `debug_build()` | `-> bool` | `true` under `--debug`, constant-folded to `false` otherwise |
 | `assert(cond)`, `assert(cond, "fmt {}", args...)` | `void` | Runtime check in functions (a failure shows the condition, the values it compared and the message); compile-time check at module level |
 | `panic(msg)` | `void` | Abort with message, file, and line |
@@ -247,16 +252,16 @@ A linked kit has a reference of its own: what it holds, and what it expects of i
 | `kit.compress` | DEFLATE and its wrappers, LZ4, archives | `crc`, `deflate`, `gzip`, `huffman`, `lz`, `lz4`, `tar`, `zip` (ZIP archives: `open`, `read`, `extract`, `Writer`, ZIP64), `zlib` |
 | `kit.crypto` | hashes, ciphers, signatures, tokens | `aes`, `blake2`, `chacha`, `ct`, `ed25519`, `hkdf`, `hmac`, `jwt`, `sha2`, `sha3`, `totp`, `x25519` |
 | `kit.data` | text and binary formats | `asn1`, `cbor`, `codec`, `csv`, `ini`, `json`, `msgpack`, `pem`, `protobuf`, `spdx` (licence expressions: `parse`, `format`, `permits`, `license`), `spdx_data`, `toml`, `xml` |
-| `kit.ds` | data structures and graph algorithms | `astar`, `bloom`, `bvh`, `counter` (how often each value was seen, and the most common), `dijkstra`, `dsu`, `ecs`, `fenwick`, `flags` (a set of a choice's variants, as bits), `flow`, `graph`, `interval_tree`, `kdtree`, `lru` (the last keys used, and their values), `memo` (a function's results, kept by its arguments), `mpmc`, `quadtree`, `roaring`, `segtree`, `select` (the smallest few, the middle one or the one at any place, without sorting), `slotmap`, `trie`, `workdeque` |
+| `kit.ds` | data structures and graph algorithms | `astar`, `bloom`, `bvh`, `counter` (how often each value was seen, and the most common), `dijkstra`, `dsu`, `ecs`, `fenwick`, `flags` (a set of a choice's variants, as bits), `flow`, `graph`, `history` (what was done, to be undone and done again in steps), `interval_tree`, `kdtree`, `lru` (the last keys used, and their values), `memo` (a function's results, kept by its arguments), `mpmc`, `quadtree`, `roaring`, `segtree`, `select` (the smallest few, the middle one or the one at any place, without sorting), `slotmap`, `trie`, `workdeque` |
 | `kit.dsp` | insert effects, recording, time stretching | `alignment`, `capture`, `chain`, `edits`, `material`, `rack`, `recording`, `shift`, `space`, `vocoder`, `warp` |
-| `kit.fs` | safe saving and watching folders | `save`, `watch` (a folder's changes as they happen: `open`, `Watcher.wait`, `stop`, `close`) |
+| `kit.fs` | safe saving, watching folders, choosing files, and a log that stays small | `logfile` (an `io.Writer` for `std.log`: whole lines, each in the file as it is written, a full file numbered and the oldest removed: `LogFile.open(path, Options { limit, keep, reach }, alloc)`, `path`, `close`), `pick` (the files a list of patterns such as `src/**/*.str` and `!build/` picks: `Picker.parse`, `load`, `files`, `picks`), `save`, `watch` (a folder's changes as they happen: `open`, `Watcher.wait`, `stop`, `close`) |
 | [`kit.input`](kit/input/README.md) | actions, bindings, gamepads | `gamepad`, `labels`, `router`, `window_adapter`, `xinput` |
 | [`kit.jobs`](kit/jobs/README.md) | job runtime, parallel algorithms, thread pool | `parallel`, `pool`, `runtime` |
-| `kit.math` | large and fixed-point numbers, geometry, culling, statistics, special functions | `bigint`, `complex`, `cull` (what a camera can see: `Frustum.from_matrix(m, depth)`, and spheres and boxes against it, one at a time or eight to a block, asked, counted or listed), `dual` (a number carried with its slope in each of `N` variables, through arithmetic and `std.math`'s functions: `slope(f, x)`, `gradient(f, at)`, and `root(f, lo, hi)` by Newton's steps), `fixed` (Q32.32 fixed point: exact sums, `mul`/`div`/`sqrt` rounded to the nearest step, `sin`/`cos`/`tan`/`atan2` in integers by CORDIC, `to_text`/`parse`), `geom`, `growth` (`classify`, `at_most`: how measured cost grows with size), `linalg` (`Vec2`/`Vec3`/`Vec4`/`Mat4`), `modular` (exact arithmetic to a `u64` modulus: `Modulus.of(m)` with `add`, `sub`, `mul`, `pow`, `inverse`; `is_prime(n)` for any `u64`; `bezout(a, b)`, the greatest common divisor with what makes it), `special` (the functions `std` leaves out, for `f32` and `f64`, each within the ulps its comment gives: `erf`, `erfc`, `erf_inv`, `erfc_inv`, `gamma`, `lgamma`, `beta`, `normal_cdf`, `normal_quantile`), `spline` (curves in any number of dimensions: `quadratic`, `cubic`, `hermite`, `through`, and a `Spline` through a list of points, each with `at`, `tangent`, `length` and `place`, which gives steady speed), `stats`, `ulp` (how far apart two floats are counted in floats: `within(a, b, 1)`, and a function's worst and average error over a range) |
+| [`kit.math`](kit/math/README.md) | turns, shapes, curves, numbers of every kind, equations, transforms, special functions, statistics | `angle`, `axes`, `constant`, `curve` (and `curve.*`: splines, NURBS, tables, scattered points), `dualquat`, `ease`, `euler`, `fourier` (and `fourier.*`), `matrix` (and `matrix.*`: solving, least squares, eigenvalues, sparse), `number.*` (`big`, `complex`, `count`, `decimal`, `dual`, `fixed`, `interval`, `modular`, `pair`, `permutation`, `prime`, `rational`, `real`, `ulp`), `pack`, `polynomial` (and `polynomial.*`), `quat`, `shape` (and `shape.*`: rays, nearest points, culling, outlines, hulls, triangles), `solve.*` (roots, least values, areas, motion, plans), `special` (and `special.*`), `stats` (and `stats.*`: distributions, tests, regressions, histograms, growth), `trs`, `view` |
 | `kit.media` | image and sound files | `bmp`, `hdr`, `image`, `jpeg`, `mip`, `png`, `qoi`, `wav` |
 | [`kit.music`](kit/music/README.md) | scores, sequencing, mixing, adaptive music | `adaptive`, `arrangement`, `bass_bus`, `bounce`, `conductor`, `cuts`, `edit`, `focus`, `freeze`, `gen`, `harmony`, `input`, `media`, `midi`, `mix`, `ostinato`, `performance`, `phrase`, `player`, `production`, `project`, `resample`, `score`, `sequencer`, `session`, `timeline`, `transport` |
 | [`kit.nav`](kit/nav/README.md) | navigation meshes, planning, crowds | `bake`, `crowd`, `dynamic`, `field`, `follow`, `freight_scene`, `links`, `mesh`, `plan`, `query`, `raster`, `types` |
-| `kit.net` | protocols over a stream | `dns`, `frame`, `http`, `https`, `url`, `ws` |
+| `kit.net` | protocols over a stream | `dns`, `frame`, `http`, `https`, `route` (a method and path matched to what handles it), `url`, `ws` |
 | [`kit.openpbr`](kit/openpbr/README.md) | OpenPBR materials on the CPU | `bsdf`, `color`, `energy`, `ggx_table`, `io`, `paint`, `render`, `surface`, `texture` |
 | [`kit.physics`](kit/physics/README.md) | kinematic bodies, meshes, a character mover | `broadphase`, `mesh`, `pogo`, `world` |
 | `kit.pixelbuffer` | a window's pixels | `buffer` (`Pixels`, `PixelBuffer`), `presenter` |
@@ -264,7 +269,6 @@ A linked kit has a reference of its own: what it holds, and what it expects of i
 | [`kit.random`](kit/random/README.md) | keyed randomness and fair draws | `bag`, `feel`, `key`, `pick`, `stream` |
 | `kit.sfx` | playable sound events | `event`, `routing`, `speed`, `world` |
 | [`kit.synth`](kit/synth/README.md) | synthesizers, samplers, instruments | `archive`, `assets`, `bank`, `catalog`, `club`, `control`, `core`, `deep`, `design`, `drums`, `engines`, `factory`, `fm`, `fx`, `granular`, `graph`, `induction`, `instrument`, `instrument_model`, `mapping`, `modes`, `motion`, `parameters`, `patch`, `patch_io`, `percussion`, `performer`, `phonetics`, `sample_data`, `sample_map`, `sampler`, `saw_drive`, `sfx`, `source`, `stack`, `studio`, `sub_voice`, `terminal_sfx`, `timbre`, `values`, `voice` |
-| `kit.testing` | property-based tests; timing a function, and which of two is faster | `bench`, `prop` |
 | `kit.text` | fonts, layout, editing, parsing | `atlas`, `blocks`, `case`, `cmap`, `diff`, `edit`, `font`, `fontbook`, `fuzzy`, `game`, `glob`, `glyph`, `grapheme`, `grapheme_data`, `label`, `lex`, `lines`, `markdown`, `paragraph`, `regex`, `rope`, `runs`, `semver`, `slug`, `slug_gdi`, `storage`, `table`, `template`, `typography`, `uuid` |
 | [`kit.texture`](kit/texture/README.md) | procedural textures and their files | `bake`, `bc3`, `blocks`, `pages`, `paint`, `recipe`, `stream` |
 | `kit.time` | time zones, a steady game loop | `pace`, `zone` |
@@ -278,10 +282,11 @@ A linked kit has a reference of its own: what it holds, and what it expects of i
 ## 9. Project Manifest (`strata.toml`)
 
 A manifest contains `[package]`, `[dependencies]`, `[workspace]`, or a combination:
-- **`[package]`**: `name`, `version`, `kind` (`"exe"` | `"gui"` | `"dll"` | `"kit"` | `"megakit"`: a workspace of kits released as one, its members' modules `kit.<megakit>.<member>.<module>`, a member giving no version or dependencies of its own), `entry` (programs only), `stack` (optional thread stack size in bytes, programs only), `license` (an SPDX expression, `"MIT OR Apache-2.0"`)
+- **`[package]`**: `name`, `version`, `kind` (`"exe"` | `"gui"` | `"dll"` | `"kit"` | `"megakit"`: a workspace of kits released as one, its members' modules `kit.<megakit>.<member>.<module>`, a member giving no version or dependencies of its own), `entry` (programs only), `stack` (optional thread stack size in bytes, programs only), `license` (an SPDX expression, `"MIT OR Apache-2.0"`), `icon` (`"art/ridge.ico"`, programs only) and `description` (a few words), which Windows shows of the program with its name and version, `files` (`["theme.css", "sounds"]`: files and whole folders of the package that go with the program), `objects` (`["native/sqlite3.obj"]`: the object files its `extern "obj"` names are in, joined into the program). `strata build` puts them beside the program under the same paths, and those of each kit the program imports under `kit\<name>\`: it copies what changed, takes away what it put there that is no longer listed, and touches nothing else. `run` and `test` copy nothing. A program finds one with `env.file`
 - **`[dependencies]`**: `kit_name = "exact_version"`; a megakit whole (`demo = "1.0"`) or one member and what it imports (`"demo.render" = "1.0"`)
 - **`[dev-dependencies]`**: `kit_name = "../folder/of/the/kit"`, a kit used from its folder while neither is released; such a package is not installed or packed
 - **`[workspace]`**: `members = ["dir1", "dir2"]`
+- **`[test.<name>]`**: a profile, a group of tests with a name (§11): `only`, `under`, `build` and `timeout`
 - **`[rails]`**: rails' settings (§12): `licenses`, the licences accepted in the kits used; a check moved to another level (`memory = "moderate"`); `seeds` and `full-seeds`
 
 ---
@@ -293,17 +298,19 @@ All commands accept `--quiet` / `-q`, and `--max-memory <GB>`: the most memory t
 | Command | Purpose |
 | --- | --- |
 | `strata new <name> [--kit \| --megakit]` | Scaffold a program, a kit, or a megakit with a member `core` |
-| `strata build [file.str] [-o <out>] [--gui] [--dll] [--obj] [--debug] [--stack <size>] [-p <member>]` | Compile to PE32+ exe/gui/dll or COFF `.obj`; `--debug` enables runtime checks |
+| `strata build [file.str] [-o <out>] [--gui] [--dll] [--obj] [--debug] [--stack <size>] [-p <member>]` | Compile to PE32+ exe/gui/dll or COFF `.obj`; `--debug` enables runtime checks; a program or DLL gets a `.pdb` beside it, and a DLL a `.lib` for C's and Rust's linkers |
 | `strata run [file.str] [--debug] [--stack <size>] [-p <member>] [-- args...]` | Build and execute |
-| `strata test [file.str] [name] [--debug \| --both] [--list] [--json] [--update] [--no-cache] [--timeout <s>] [--mutant <n>] [--stack <size>] [-p <member>]` | Run `test "..."` blocks, or those whose name contains `name`: a failure or crash is one test's and the rest run; a test using a module `var` or expecting a stop runs alone; files in parallel |
-| `strata check [file.str] [--json] [-p <member>]` | Typecheck without codegen, and work out every constant |
+| `strata test [file.str] [name] [--debug \| --both] [--list] [--json] [--no-cache] [--profile <name>] [--timeout <s>] [--mutant <n>] [--stack <size>] [-p <member>]` | Run `test "..."` blocks, or those whose name contains `name`: a failure or crash is one test's and the rest run; a test using a module `var` or expecting a stop runs alone; files in parallel |
+| `strata bench [file.str] [name] [--profile <name>] [--timeout <s>] [--stack <size>] [-p <member>]` | Time the `bench "..."` blocks, or those whose name contains `name`, one at a time in release (see §11) |
+| `strata bench <file.str> --runs <n>` | A program as a whole: the time to build it, the size of its code and file, and the shortest, middle and longest of `n` runs |
+| `strata check [file.str] [--json] [-p <member>]` | Typecheck without codegen, and work out every constant: the file and its tests, or the project with every file's tests. The first error of each function is told, and what only follows from one is not; an error in a type, a signature or an import ends the check. The first 20 are printed and the rest counted; `--json` has them all. `build`, `run` and `test` tell the same |
 | `-` as the file of `build`, `run`, `test`, `check` | Source from standard input, as `stdin.str` here (`build -` needs `-o`) |
-| `strata kit install [folder] \| pack [folder] \| list [-o <out>]` | Manage installed kits: a megakit is packed and installed whole, its members' imports recorded, and `list` shows its members |
+| `strata clean` | Remove the `build` folder of the project or workspace here, and nothing else |
+| `strata kit install [folder] \| pack [folder] \| list \| remove <name> [version] [-o <out>]` | Manage installed kits: a megakit is packed and installed whole, its members' imports recorded, and `list` shows its members; `remove` takes one out of the store, its version named where there are several |
 | `strata where` | Show toolchain, kit store, and project paths |
 | `strata fmt [file.str \| folder] [--write\|-w] [--check]` | Format source canonically: one file, every `.str` file under a folder, or under the folder it is run in. A call's arguments, a record's or an array's values and a function's parameters that would end past 100 columns go one to a line (an array of short values as many to a line as fit), and a comment among them keeps its place. `--check` names each file that needs formatting and fails if any does |
-| `strata lint [file.str \| folder]` | Check and emit hints: `redundant_snode`, `redundant_cast`, `catch_is_try` |
+| `strata lint [file.str \| folder]` | Check and emit hints: `redundant_snode`, `redundant_cast`, `catch_is_try`; and of patterns `match_is_eq` (a `match` on one value that carries nothing, and `_`: `==`), `chain_is_match` (three or more tests of one thing with `==`: a `match`), `same_arms` (arms that do the same: `\|`) and `test_in_pattern` (a name bound and at once tested: the test in its place). An editor makes the change each asks for |
 | `strata doc <file.str \| folder> [--all] [-o <out.md>] [--into <file.md>]` | Generate Markdown API docs |
-| `strata bench <file.str> [--runs <n>]` | Measure binary size and run time over `n` runs |
 | `strata lsp [--lint]` | Language Server Protocol server (diagnostics, hover, definition, references, completion, signature help, inlay hints, document symbols, formatting, rename, code actions). Its diagnostics are what `strata check` finds, the tests included: a syntax error as the edit makes it; type errors, undefined names, escapes and warnings once the edits pause for 150 ms, checked on a thread of its own with the open documents' unsaved text, so requests are answered meanwhile and a check an edit overtakes is not shown. An error in a file that is not open is shown in that file. A document none of whose program's files changed is not checked again. Hover, definition and completion answer from the last check that found no error: a local's type and declaration, a function's whole signature, a method or field by what its receiver is (in whichever file declares it, `std` included), an item of the module a `use` names, and after `v.` the fields and methods of what `v` is; inlay hints go by syntax. `--lint` adds `strata lint`'s hints and their quick fixes |
 | `strata symbols <file.str>` | Emit JSON symbol outline |
 | `strata ir <file.str> [--debug] [--lines]` | Print optimized Strata IR |
@@ -331,21 +338,32 @@ All commands accept `--quiet` / `-q`, and `--max-memory <GB>`: the most memory t
 
 - A test is `test "name" { ... }`, at the top level of any file. A test of one module sits in that module's file, after its code under a `Tests` heading; a suite that spans modules is a file of its own in `tests/`.
 - `test "name" expects panic("text") { ... }` passes only if the program stops while it runs, with what it printed containing `text`: a failed `assert`, a `panic`, or a check of a `--debug` build. It runs in a process of its own; a program run on its own, outside `strata test`, skips it.
-- A test that bounds how work grows counts the work (comparisons, nodes visited) rather than timing it, and may assert the shape of its growth with `kit.math.growth` (`growth.counts_at_most(sizes, counts, growth.Growth.NLogN)`) instead of a fixed limit.
+- `try` in a test fails it when there is an error, and the message gives the line, what was tried and the error as `{}` prints it. The test returns, so its `defer`s run, and what is reported is the error and not what it left behind. An error is not a stop: a test that `expects panic` is failed by one too. A function the test calls, or one written in it, is no test: there `try` needs an error union to return.
+
+```text
+map.str:2: try load("tests/fixtures/small.map", &testing.alloc) failed
+    the error: LoadErr.BadHeader(7)
+```
+
+- A test that bounds how work grows counts the work (comparisons, nodes visited) rather than timing it, and may assert the shape of its growth with `kit.math.stats.growth` (`growth.counts_at_most(sizes, counts, growth.Growth.NLogN)`) instead of a fixed limit.
 - `test` before any other item makes it part of the file's tests: `test use std.testing`, `test fn helper() -> i64`, `test type`, `test let`, `test var`, `test extern`. Every build except the file's own test build drops the file's tests and these items when it reads the file, so a program that imports the module never loads what its tests use. In the file's own test build they are a module of their own, after every other: it sees all of the file's items, private ones too, and the file's imports, and may import a module that imports the file (the tests of `std/fs.str` use `std.testing`, which uses `std.fs`). The rest of a library file keeps the name an import gives it (`std.fmt`), so `fmt.write` and `atomic.fetch_add` reach the compiler's own forms. A `test` item cannot be `up`, nor be a member of an `snode`.
 
 ### Asserts that explain themselves
 
-A failed `assert(cond)` writes, to standard error, the place and the condition as written, then the value of each operand of a comparison in it, lined up, and stops the program:
+A failed `assert(cond)` writes, to standard error, the place and the condition as written, then the values it was about, lined up, and stops the program:
 
 ```text
-engine.str:32: assert(failed(error_of(s.start())) == core.AudioErr.InvalidOperation) failed
-    failed(error_of(s.start())):    InvalidArgs
-    core.AudioErr.InvalidOperation: InvalidOperation
+map.str:9: assert(near(got, want, 0.001)) failed
+    got:  0.75
+    want: 0.5
+    in the loop: i: 3
 ```
 
-- Shown: numbers, `bool`, `str`, a choice whose variants carry nothing (by its variant's name), and a `?T` of one of these (what it holds, or `null`). Not shown: pointers, records and other values, and literals (already in the condition).
-- Each operand is worked out once, before the comparison; `&&` and `||` stop where they would. `a && b` shows its first false part; `a || b` shows every part. An assert may span lines.
+- In what `strata test` builds, shown are both sides of a comparison; where the condition is a call that gives a `bool`, its arguments, and before them what a method was called on; and the variables of the loops around the `assert`, in its own function. A value is written as `{}` prints it, whatever its type: records, arrays, slices, choices with what they carry, a `?T` of these.
+- Not shown: literals, which the condition has already, and pointers; of a `?*T`, that it is `null`, and one inside a record as `&...`.
+- A text of more than 100 bytes, or an array of more than 24 items, is shown in part, from a little before the first place it differs from what it was compared with, and the message says where that is.
+- Any other program shows the operands of a comparison, on a line each: numbers, `bool`, `str`, a choice whose variants carry nothing (by its variant's name), and a `?T` of one of these.
+- Each operand is worked out once, before the comparison; `&&` and `||` stop where they would. `a && b` shows its first false part; `a || b` shows every part, and `!(a || b)` is shown as `!a && !b` would be. An assert may span lines.
 - `assert(cond, "format {}", args...)` adds a message in `std.fmt`'s form (the module must `use std.fmt`).
 - An assert in a module of `std`, or one run while compiling, says only its first line. The tests of a `std` file explain themselves in full.
 - To compare an error, give it back as a value: `?E` compares only with `null`, so a helper gives the error or `null`, and another stops the test when there is none:
@@ -372,12 +390,41 @@ test "an engine without a device cannot start, and a sound seeks" {
 | Name | What it gives |
 |------|---------------|
 | `testing.alloc` | An allocator over the heap that keeps each block's size beside it. A free or resize at another size stops the test, naming both sizes; a block freed twice stops it; a block not given back by the end of the test fails it, with the count and bytes. It may be given blocks and take them back on any thread. Functions that hand back arena-style results (with a NUL after text) take an arena over it: `var arena = mem.Arena.new(&testing.alloc)` then `defer arena.destroy()`. |
+| `testing.skip(why)` | Ends the test where it stands, neither passed nor failed, as for want of a sound device: `test name ... skipped: why`. It leaves as `panic` does, so nothing need follow it (`open() catch testing.skip("no device")`), and `defer`s do not run. It is tried again each time. |
+| `testing.rounds()` | What a `bench` loops over, below. |
+| `testing.keep(&x)` | Takes the value of `x` as used, and as perhaps changed: the compiler neither leaves out what made it nor goes on as if it knew it. No code. |
 | `testing.temp_dir() -> str` | A folder of the test's own, made empty when first asked for: removed when the test passes, kept and named when it fails. |
-| `testing.expect_output(name, got)` | Compares `got` with `tests/expected/<file>/<name>.txt`, line by line; a difference fails the test at the first line that differs. `strata test --update` writes `got` as the expected output instead. |
+| `testing.near(a, b, within) -> bool` | Whether two floats, both of one type, are within `within` of each other, that much included. A NaN is near nothing; an infinity is near itself. |
+| `testing.check(property, runs)`, `check_from(seed, property, runs)` | Tries a property, a `fn(*testing.Source) -> bool`, on `runs` made-up inputs, the same at every run unless given another seed. If it is false for one, the test fails, and shows the values of the smallest input found that does it, with the seed. |
+| `testing.Source` | What a property asks for its values: `int(lo, hi)`, `boolean()`, `text(alphabet, max_len)`, `ints(lo, hi, max_len)`, `choice(bound)`, a `u64` from 0 to `bound`, and `more()`, whether a collection being made takes one more. `&src.arena` is memory for what the property makes besides. |
 | `testing.out(s)`, `outln(s)`, `out_i64(n)`, `outln_i64(n)`, `printed() -> str` | What a test gathers to compare instead of printing: one buffer, emptied as each test begins. |
 | `testing.fixture(path) -> []u8` | A file read from the project's root, there until the test ends, and reported as the test's (in `--json`'s `fixtures`); a changed fixture runs the test again even when it passed before. |
 
 A test runs in its project's root folder, so fixtures are named as the repository names them.
+
+### Benches
+
+```strata
+bench "sort 256 numbers" {
+    let xs = shuffled(256)              // set-up, not timed
+    loop _ in testing.rounds() {        // only this is timed
+        var w = xs
+        sort.quicksort(w[..], by_size)
+    }
+}
+```
+
+- A `bench "name" { ... }` stands beside the file's tests, may use what its `test` items give, and is built only in the file's own test build. It holds one loop over `testing.rounds()`, at its own level; what is above the loop is set-up and what is below it is after the clock. The loop's variable is the number of the round.
+- `strata bench` finds how many rounds take 2 ms, times 21 such runs, and gives the time of a round in the fastest and in the middle one, with the change since the last time on this machine. It is called a change only where the middle halves of the two lots of runs do not meet. `strata test` works each bench once, for one round, untimed. Nothing passes or fails by its time.
+- What is timed is not left out. In each round, what the body reads from outside (the bench's variables, the module's, anything in memory) is taken as perhaps changed since the last, and what each statement of the body works out as used: a `let`, a `var` as the round leaves it, an expression whose value nothing takes, and a variable from outside that the round gives a new value. A literal is no variable: `fib(30)` may be worked out once when compiling, where `fib(n)` with `let n = 30` above the loop is not.
+- What is worked out deeper, inside a loop or an `if` of the round, and then goes nowhere, may be left out: `testing.keep(&x)` there takes it as used.
+- A round is worked to its end: no `break`, `continue` or `return` leaves it. A failed `assert`, or an error a `try` meets, fails the bench.
+- An empty round takes about a processor's cycle.
+
+```text
+sort 256 numbers                        5.04 us   middle    5.10 us   no change
+parse a date                           25.28 ns   middle   25.39 ns   9.3% slower, middle was 23.23 ns
+```
 
 ### `--debug` stops
 
@@ -390,21 +437,22 @@ A `--debug` build checks integer results, division, shifts, indexes, iterators o
 | One process a file | A file's tests run in one process, one after another. A test announces itself as it starts and passes; when the process stops (a failed `assert`, a crash, a time limit), the test running then has failed and a new process carries on from the next. |
 | Running alone | A test that expects a stop, or that reaches a module-level `var` of the program (or of the file tested, even in `std`) through direct calls, runs in a process of its own. |
 | Time | A test running past 10 seconds is reported while it runs; one running past `--timeout` (120 seconds unless given) has failed. |
-| Output | `test name ... ok` (or `ok (cached)`, `FAILED`) as each test ends, with what it printed; the failures again at the end; then `N test(s) passed.` or `N passed, M failed.` (exit status 1), with `K filtered out` and `(N cached)` when there are any. |
+| Output | `test name ... ok`, or `bench name ... ok` (or `ok (cached)`, `FAILED`, `skipped: why`) as each test ends, with what it printed; the failures again at the end; then `N test(s) passed.` or `N passed, M failed.` (exit status 1), with `K filtered out` and `(N cached, N skipped)` when there are any. |
 | Choosing | `strata test` runs every file of the project here, in parallel, reporting in their order; `strata test file.str` one file; a second argument (or a lone one not ending `.str`) runs the tests whose name contains it. |
+| Profiles | `--profile quick` runs the tests of `[test.quick]` in the `strata.toml` here, or in the one nearest the file given: `only = ["tests/audio_*", "audio"]`, files and folders from the manifest's own, `*` standing for any part of a name; `under = "100ms"`, those that took less when they last ran in that build, or have not run yet; `build`, `"release"`, `"debug"` or `"both"`; `timeout = "30s"`. Each may be left out. An option on the command line wins over the profile's, and a file or a name narrows the group further. The run ends with how many tests the profile left out, in every build run. A profile that does not exist is an error, and so is an entry of `only` that matches no source file. `strata bench` takes the same option, and always times the release build. |
 | Builds | Release by default; `--debug`; `--both` runs release then `--debug`, naming the build beside each test. |
 | `--list` | Lists the tests instead of running them. |
-| `--json` | One line of JSON a test, and nothing else on standard output: `{"name", "file", "mode", "result", "cached", "time_ms", "output", "failure", "fixtures"}`, with `"reached"` when the program records the points of its code each test reaches; a file that did not build gets a line of its own. |
+| `--json` | One line of JSON a test, and nothing else on standard output: `{"name", "file", "mode", "result", "cached", "time_ms", "output", "failure", "fixtures"}`, the result `passed`, `failed` or `skipped`, with `"reason"` when skipped and `"reached"` when the program records the points of its code each test reaches; a file that did not build gets a line of its own. |
 | `--mutant <n>` | The test programs are told they are mutant `n` (`std.testrun.mutant`, an `i64`, so `n` is 0 to 9223372036854775807; 0, the default, is the program as written). For a tool, such as rails' `mutate`, that builds every mutant into one program behind a switch through a pass over the IR. |
 
 ### Caches
 
-- Each file's test program is kept in the system's temporary folder (`strata-test-cache`), one for each file and build, and built again only when the compiler, the build or a source file it is made from has changed. Source from standard input counts as one file.
+- Each file's test program is kept in the system's temporary folder (`strata-test-cache`), one for each file and build, and built again only when the compiler, the build or a file it is made from, source or embedded, has changed. Source from standard input counts as one file.
 - A test that passed is not run again while its program and what it read are unchanged; it is reported `ok (cached)`, before the tests that run. Only passes are kept. What it read is its fixtures, each file it read through `fs.read_file`, `fs.copy_file` or `mmap.open`, and each environment variable it asked `env.get` for; the clock and the network are not followed.
 - A program no run has used for fourteen days is removed from the cache, looked for once a day.
 - A kit builds to no file, so that it was checked is recorded beside the test cache (`strata-check-cache`): `strata build` with nothing changed says a kit is up to date and does not check it again.
 - The runner holds a test program in a Windows job: what a test started ends with it.
-- `--no-cache` builds and runs everything; `--update` runs everything.
+- `--no-cache` builds and runs everything.
 - Passes are kept for each `--mutant` apart, so a mutant never reuses the passes of the program as written.
 
 ### Room for mutation testing
@@ -417,9 +465,11 @@ A `--debug` build checks integer results, division, shifts, indexes, iterators o
 | `testrun.reached` | `?*u8`, one byte a point of the code, set by a pass when a test reaches the point; null when nothing records. After each test the runner is told which were set (`--json`'s `"reached"`), and they are cleared. |
 | `testrun.reached_count` | How many points `reached` holds. |
 
-### `cargo test`
+### `cargo test`, and the kits' tests
 
-`cargo test --release` runs the compiler's own Rust suites and, through `tests/strata_suites.rs`, `strata test --both` on every file of `tests/`, `std` and `kit` that has a `test` block. A test kept in Rust tests the compiler itself (what it refuses, the IR, machine code and files it writes, its commands and its speed), and says why in its first line.
+`cargo test --release` runs the compiler's own Rust suites and, through `tests/strata_suites.rs`, `strata test --both` on every file of `tests/` and `std` that has a `test` block. A test kept in Rust tests the compiler itself (what it refuses, the IR, machine code and files it writes, its commands and its speed), and says why in its first line.
+
+The kits are a project of their own, `kit/strata.toml`: `strata test --both` in `kit` runs every kit's tests, those in its modules and those in `kit/tests`, and is run before each release. A profile takes one area's, `strata test --profile audio`; `quick` takes those of any that finish in under 100 ms. A kit test that finds a fault in the compiler leaves a small test of that fault in `tests/`, where `cargo test` holds it.
 
 ---
 
@@ -440,7 +490,8 @@ fail when anything is found: 3 it ran and found something.
 | `heavy` | `moderate`'s, `memory`, `threads`, `audit`, on the compiled engine | |
 | `full` | `heavy`'s on the exact engine, `threads` in every order of a small test (up to 2000), then 100 seeds; `mutate` | |
 
-A level runs its checks over the tests of a file that has them. `memory` and `threads` run on the
+A level runs its checks over the tests of a file that has them. A test that skips itself
+(`testing.skip`) is counted apart, with its reason, and is no finding; `mutate` leaves it out. `memory` and `threads` run on the
 compiled engine, their checks compiled into the program (many times faster than the interpreter,
 and less exact: a pointer straying into another live block, the stack, where a leaked block was
 made and the orders a run did not take are the exact engine's); `full`, `--exact`, `--seed` and `--exhaustive` run them on the
@@ -453,7 +504,7 @@ exact engine, an interpreter that also tries threads in orders of its choosing.
 | `--native` | the real program on rails' own `std`: guard pages, freed blocks kept unmapped, handles and locks checked |
 | `--static` | without running: a must-free value dropped, a lock copied, shared state unguarded, a `panic` a test reaches; hints |
 | `--audit` | coverage by module, the build made twice, a kit's `up` declarations against an installed version, dependencies, licences, the stack |
-| `--mutate` | small changes to the code (`<` to `<=`, `+` to `-`, a condition turned round) no test notices |
+| `--mutate` | small changes to the code (`<` to `<=`, `+` to `-`, `||` to `&&`, a condition turned round) no test notices |
 
 | Option | |
 | --- | --- |
@@ -517,7 +568,7 @@ did, the stack, and the command that replays it; what it could not check is repo
   `license` checked against `[rails] licenses`; the compiler's warnings that a function takes a
   quarter of the stack or more.
 - **`mutate`**: the program's own code changed after type checking (`<` and `<=`, `>` and `>=`,
-  `==` and `!=`, `+` and `-`, `*` into `+`, a whole number into one more, a condition turned round),
+  `==` and `!=`, `+` and `-`, `*` into `+`, a whole number into one more, `||` and `&&` one for the other, a condition turned round),
   every change built into one program behind a switch chosen as it starts; the tests run once,
   recording the points each reaches, then each change against only those tests, with a time limit a
   few times theirs. A change no test notices is reported by file, line and change, and one no test

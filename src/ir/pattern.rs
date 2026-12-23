@@ -845,8 +845,7 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
                         if b.view {
                             self.emit(Instr::Store { addr: dst, val: place.real.expect("what is pointed at has a place"), size: MemSize::B8 });
                         } else if b.ty.is_aggregate() {
-                            let size = self.lowerer.prog.types.size_of(&b.ty);
-                            self.emit(Instr::MemCopy { dst, src: place.addr.expect("it is in memory"), size, over: false });
+                            self.copy_value(dst, place.addr.expect("it is in memory"), &b.ty);
                         } else {
                             let val = self.value_at(place, &b.ty);
                             self.store_as(dst, val, &b.ty);

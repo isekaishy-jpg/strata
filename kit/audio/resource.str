@@ -71,6 +71,7 @@
 //! `Source` as the data source of a graph node.
 
 use std.bits
+use std.bytes
 use std.mem
 use std.str
 use std.utf8
@@ -300,6 +301,9 @@ up type Node = {
     paged: paged_buffer.PagedData,
     /// The manager's allocator: a node is freed where no manager is at hand.
     alloc: mem.Allocator,
+    /// Whether it is in the manager's tree. One whose load failed is taken out at once, and lives on
+    /// while others who asked for the file hold it. Under the tree's lock.
+    listed: bool,
     parent: ?*Node,
     lo: ?*Node,
     hi: ?*Node,
@@ -525,6 +529,10 @@ fn copy_path(alloc: mem.Allocator, path: str) -> ^u8 {
     return p
 }
 
+/// Whether `path` could name a file: Windows ends a name at its first zero byte, and so does
+/// `free_path`.
+fn is_path(path: str) -> bool { return bytes.find_byte(^path[..], 0) == null }
+
 fn free_path(alloc: mem.Allocator, p: ^u8) {
     mem.free_array[u8](alloc, p, str.c_len(p) + 1)
 }
@@ -704,6 +712,21 @@ fn Manager.wait_exec(self: *Manager, counter: *i64, pointer: *i64) -> bool {
     return false
 }
 
+/// Wait until the node is loaded or has failed to, running jobs here if there are no job threads.
+fn Manager.wait_loaded(self: *Manager, node: *Node) -> bool {
+    let start = job.now_ms()
+    loop {
+        if node_result(node) != R_BUSY { return true }
+        if job.now_ms() - start >= self.cfg.wait_timeout_ms { return false }
+        if self.nthreads == 0 {
+            let ran = self.process_next_job(0) catch |e| { false }
+            if ran { continue }
+        }
+        job.sleep_ms(1)
+    }
+    return false
+}
+
 /// A notification a job will signal, from `alloc` so it survives a timed-out wait.
 fn new_note(alloc: mem.Allocator) -> *job.Notification ! core.AudioErr {
     let n = zeroed[job.Notification](alloc)
@@ -814,7 +837,7 @@ fn filedec_open(m: *Manager, path: ^u8) -> *FileDec ! core.AudioErr {
 /// Ownership stays with the caller. Keep the struct at a stable address:
 /// decoder callbacks use its embedded file context.
 up fn file_decoder(a:mem.Allocator,path:str,cfg:decoder.Config)->*FileDec ! core.AudioErr{
-    loop i in 0..path.len{if path[i]==0{return err(core.AudioErr.InvalidArgs)}}
+    if !is_path(path) { return err(core.AudioErr.InvalidArgs) }
     let p=copy_path(a,path)
     defer free_path(a,p)
     return open_path(a,p,cfg)
@@ -857,6 +880,7 @@ fn Manager.insert_point(self: *Manager, hash: i64) -> Spot {
 }
 
 fn Manager.insert_at(self: *Manager, node: *Node, at: ?*Node) {
+    node.listed = true
     if at == null {
         self.root = node
     } else if node.hash < at.hash {
@@ -878,6 +902,8 @@ fn Manager.replace_child(self: *Manager, parent: ?*Node, old: ?*Node, new_child:
 }
 
 fn Manager.remove_node(self: *Manager, node: *Node) {
+    if !node.listed { return }
+    node.listed = false
     let lo = node.lo
     let hi = node.hi
     if lo == null {
@@ -924,12 +950,11 @@ fn Manager.remove_node(self: *Manager, node: *Node) {
 fn node_free(node: *Node) {
     if node.owned {
         let kind = ld(&node.supply)
-        if kind == SUPPLY_ENCODED {
-            mem.free_array[u8](node.alloc, node.enc_ptr, node.enc_size)
-        } else if kind == SUPPLY_DECODED {
-            mem.free_array[u8](node.alloc, node.dec_ptr, node.dec_total * core.bytes_per_frame(node.fmt, node.ch))
-        } else if kind == SUPPLY_PAGED {
-            node.paged.uninit()
+        match kind {
+            SUPPLY_ENCODED => mem.free_array[u8](node.alloc, node.enc_ptr, node.enc_size)
+            SUPPLY_DECODED => mem.free_array[u8](node.alloc, node.dec_ptr, node.dec_total * core.bytes_per_frame(node.fmt, node.ch))
+            SUPPLY_PAGED => node.paged.uninit()
+            _ => {}
         }
     }
     mem.destroy[Node](node.alloc, node)
@@ -1305,58 +1330,6 @@ fn node_acquire_locked(m: *Manager, path: str, hash: i64, flags: SourceFlags, ha
     return ok(Acquired { node: node, existed: false, wait_note: wn })
 }
 
-/// `ma_resource_manager_data_buffer_node_acquire`: find the node for a name (taking a
-/// reference) or create and start loading it.
-fn node_acquire(m: *Manager, path: str, hash_in: i64, flags_in: SourceFlags, has_existing: bool, ex: Existing, init_fence: ?*job.Fence, done_fence: ?*job.Fence) -> Acquired ! core.AudioErr {
-    var flags = flags_in
-    if has_existing && ex.kind == SUPPLY_UNKNOWN { return err(core.AudioErr.InvalidArgs) }
-    if !m.threading() { flags = strip_async(flags) }
-    var hash = hash_in
-    if hash == 0 {
-        if path.len == 0 { return err(core.AudioErr.InvalidArgs) }
-        hash = hash_name(path)
-    }
-    m.bst_lock()
-    let a = node_acquire_locked(m, path, hash, flags, has_existing, ex, init_fence, done_fence) catch |e| {
-        m.bst_unlock()
-        return err(e)
-    }
-    m.bst_unlock()
-
-    let node = a.node
-    var result = R_OK
-    if !a.existed {
-        if path.len == 0 {
-            // A copy of a node that was freed in the meantime: nothing to load it from.
-            result = err_word(core.AudioErr.InvalidOperation)
-        } else if node.owned {
-            if (flags & FLAG_ASYNC) == 0 {
-                // Loading synchronously: all of it, here.
-                let cpath = copy_path(m.alloc, path)
-                result = node_load_sync(m, node, cpath, flags)
-                free_path(m.alloc, cpath)
-                st(&node.result, result)
-            } else if a.wait_note != null {
-                if !m.wait_note(a.wait_note) {
-                    // The job may still be running with this notification: leave it be.
-                    return err(core.AudioErr.Timeout)
-                }
-            }
-        }
-    }
-    if a.wait_note != null { free_note(m.alloc, a.wait_note) }
-    if result != R_OK {
-        // Failed to start it: take the node out again, with whatever a synchronous load
-        // had decoded into it before it failed.
-        m.bst_lock()
-        m.remove_node(node)
-        m.bst_unlock()
-        node_free(node)
-        return err(word_err(result))
-    }
-    return ok(Acquired { node: node, existed: a.existed, wait_note: null })
-}
-
 /// Give a reference back (`ma_resource_manager_data_buffer_node_unacquire`). Give the
 /// node, or null and the name it was loaded under. At zero the node is freed, or, if it is
 /// still loading, freed by a job once the load has stopped.
@@ -1414,6 +1387,63 @@ fn node_unacquire(m: *Manager, node_in: ?*Node, name: str) -> void ! core.AudioE
     return ok()
 }
 
+/// `ma_resource_manager_data_buffer_node_acquire`: find the node for a name (taking a
+/// reference) or create and start loading it.
+fn node_acquire(m: *Manager, path: str, hash_in: i64, flags_in: SourceFlags, has_existing: bool, ex: Existing, init_fence: ?*job.Fence, done_fence: ?*job.Fence) -> Acquired ! core.AudioErr {
+    var flags = flags_in
+    if (has_existing && ex.kind == SUPPLY_UNKNOWN) || !is_path(path) { return err(core.AudioErr.InvalidArgs) }
+    if !m.threading() { flags = strip_async(flags) }
+    var hash = hash_in
+    if hash == 0 {
+        if path.len == 0 { return err(core.AudioErr.InvalidArgs) }
+        hash = hash_name(path)
+    }
+    m.bst_lock()
+    let a = node_acquire_locked(m, path, hash, flags, has_existing, ex, init_fence, done_fence) catch |e| {
+        m.bst_unlock()
+        return err(e)
+    }
+    m.bst_unlock()
+
+    let node = a.node
+    var result = R_OK
+    if !a.existed {
+        if path.len == 0 {
+            // A copy of a node that was freed in the meantime: nothing to load it from.
+            result = err_word(core.AudioErr.InvalidOperation)
+        } else if node.owned {
+            if (flags & FLAG_ASYNC) == 0 {
+                // Loading synchronously: all of it, here.
+                let cpath = copy_path(m.alloc, path)
+                result = node_load_sync(m, node, cpath, flags)
+                free_path(m.alloc, cpath)
+            } else if a.wait_note != null {
+                if !m.wait_note(a.wait_note) {
+                    // The job may still be running with this notification: leave it be.
+                    return err(core.AudioErr.Timeout)
+                }
+            }
+        }
+        if (flags & FLAG_ASYNC) == 0 || result != R_OK { st(&node.result, result) }
+    } else if !has_existing && (flags & FLAG_ASYNC) == 0 {
+        // It may still be loading, for another thread or by jobs, and the caller wants it loaded.
+        result = if m.wait_loaded(node) { node_result(node) } else { err_word(core.AudioErr.Timeout) }
+    }
+    if a.wait_note != null { free_note(m.alloc, a.wait_note) }
+    if result != R_OK {
+        // One that failed to load is out of the tree at once, so that the next to ask tries again,
+        // and goes, with whatever was decoded into it, when the last who holds it lets go.
+        if !a.existed {
+            m.bst_lock()
+            m.remove_node(node)
+            m.bst_unlock()
+        }
+        let _ = node_unacquire(m, node, "") catch |e| { }
+        return err(word_err(result))
+    }
+    return ok(Acquired { node: node, existed: a.existed, wait_note: null })
+}
+
 // ---------------------------------------------------------------------------------
 // Buffer connectors
 
@@ -1454,22 +1484,25 @@ fn buffer_init_connector(b: *Buffer, cfg: *ConnConfig, init_note: ?*job.Notifica
     if rw != R_OK && rw != R_BUSY { return word_status(rw) }
     let node = b.node
     let kind = ld(&node.supply)
-    if kind == SUPPLY_ENCODED {
-        let data = node.enc_ptr[0..node.enc_size]
-        b.conn_dec = try decoder.open_memory(buffer_rm(b).alloc, data, buffer_rm(b).decoder_cfg())
-        b.conn = source_base.new(buffer_rm(b).alloc, &b.conn_dec) catch |e| {
-            b.conn_dec.free()
-            return err(e)
+    match kind {
+        SUPPLY_ENCODED => {
+            let data = node.enc_ptr[0..node.enc_size]
+            b.conn_dec = try decoder.open_memory(buffer_rm(b).alloc, data, buffer_rm(b).decoder_cfg())
+            b.conn = source_base.new(buffer_rm(b).alloc, &b.conn_dec) catch |e| {
+                b.conn_dec.free()
+                return err(e)
+            }
         }
-    } else if kind == SUPPLY_DECODED {
-        let bc = audio_buffer.BufferConfig.config(node.fmt, node.ch, node.dec_total, node.dec_ptr)
-        b.conn_buf = try bc.init()
-        b.conn = try source_base.new(buffer_rm(b).alloc, &b.conn_buf)
-    } else if kind == SUPPLY_PAGED {
-        b.conn_paged = try paged_buffer.PagedBuffer.init(&node.paged)
-        b.conn = try source_base.new(buffer_rm(b).alloc, &b.conn_paged)
-    } else {
-        return err(core.AudioErr.InvalidArgs)
+        SUPPLY_DECODED => {
+            let bc = audio_buffer.BufferConfig.config(node.fmt, node.ch, node.dec_total, node.dec_ptr)
+            b.conn_buf = try bc.init()
+            b.conn = try source_base.new(buffer_rm(b).alloc, &b.conn_buf)
+        }
+        SUPPLY_PAGED => {
+            b.conn_paged = try paged_buffer.PagedBuffer.init(&node.paged)
+            b.conn = try source_base.new(buffer_rm(b).alloc, &b.conn_paged)
+        }
+        _ => return err(core.AudioErr.InvalidArgs)
     }
     b.conn_kind = kind
 
@@ -1887,6 +1920,8 @@ fn proc_seek_stream(j: *job.Job) -> void ! core.AudioErr {
         // Both pages are invalid and the cursor is at the start of the first: this is
         // loading again, from another frame.
         let _ = fd_of(s).dec.seek(frame) catch |e| { }
+        // A page asked for before the seek may have come to the end since.
+        st(&s.at_end, 0)
         stream_fill_pages(s)
         let _ = job.aadd(&s.seek_counter, -1)
     }
@@ -2230,7 +2265,7 @@ fn free_stream_memory(s: *Stream) {
 /// `FLAG_WAIT_INIT`) it returns once the first two pages are decoded, or with the error.
 up fn Manager.stream_init(m: *Manager, cfg: SourceConfig) -> *Stream ! core.AudioErr {
     var notes = cfg.notifications
-    if !flags_valid(cfg.flags) || cfg.path.len == 0 {
+    if !flags_valid(cfg.flags) || cfg.path.len == 0 || !is_path(cfg.path) {
         signal_all(&notes)
         return err(core.AudioErr.InvalidArgs)
     }
@@ -2513,7 +2548,7 @@ up fn Config.manager_init(cfg: Config, alloc: mem.Allocator) -> *Manager ! core.
                 // Stop the ones already running before giving up.
                 m.nthreads = i
                 let _ = m.post_quit() catch |e| { }
-                loop k in 0..i { let _ = job.wait_handle(threads_of(m)[k].handle, 5000) }
+                loop k in 0..i { let _ = (&threads_of(m)[k]).join_ms(5000) }
                 m.queue.free()
                 mem.free_array[sync.Thread](alloc, threads_of(m), cfg.job_thread_count)
                 mem.destroy[Manager](alloc, m)
@@ -2554,9 +2589,8 @@ up fn Manager.uninit(self: *Manager) -> void ! core.AudioErr {
     // The quit job stays in the queue for every thread to find.
     let _ = self.post_quit() catch |e| { }
     loop i in 0..self.nthreads {
-        let t = threads_of(self)[i]
-        if !job.wait_handle(t.handle, self.cfg.wait_timeout_ms) { return err(core.AudioErr.Timeout) }
-        win32.CloseHandle(t.handle)
+        // One joined before has no handle left, and is joined again when this is called again.
+        if !(&threads_of(self)[i]).join_ms(self.cfg.wait_timeout_ms as u32) { return err(core.AudioErr.Timeout) }
     }
     let threads = self.threads
     if threads != null { mem.free_array[sync.Thread](self.alloc, threads, self.cfg.job_thread_count) }

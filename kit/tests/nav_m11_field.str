@@ -1,0 +1,77 @@
+//! Milestone 11 tests: reverse Dijkstra FlowField matching forward A* costs, strict progress
+//! (zero cycles), multi-exit selection, version invalidation after edit, and HierarchyGraph
+//! keeping disconnected islands / vertical floors in the same tile separate.
+use std.math
+use kit.nav.types as nt
+use kit.nav.raster as nr
+use kit.nav.mesh as nm
+use kit.nav.query as nq
+use kit.nav.plan as np
+use kit.nav.dynamic as nd
+use kit.nav.field as nfld
+use std.mem
+use std.testing
+
+test "reverse FlowField matches forward A*, guarantees strict progress, and invalidates on edit" {
+    let alloc = &mem.heap
+    // 24m x 8m corridor with two disconnected floors (y=0 and y=3) in the same tiles!
+    var sc = nr.InputScene.new(alloc); defer sc.destroy()
+    _ = sc.add_box([0.0, -0.2, 0.0], [24.0, 0.0, 8.0], nt.AreaId.Walkable)
+    _ = sc.add_box([8.0, 0.0, 0.0], [9.0, 2.2, 5.0], nt.AreaId.Blocked)
+    _ = sc.add_box([0.0, 2.8, 0.0], [24.0, 3.0, 8.0], nt.AreaId.Bridge)
+
+    var cfg = nt.BuildConfig.pedestrian()
+    cfg.agent_radius = 0.25
+    var world = try nd.NavWorld.build(alloc, &sc, cfg)
+    defer world.destroy()
+
+    let flt = nt.QueryFilter.default_for(nt.ProfileId.Pedestrian)
+    let p_start = nq.find_nearest(&world.mesh, [2.0, 0.0, 2.0], 1.0, 0.8, flt)
+    let p_goal = nq.find_nearest(&world.mesh, [22.0, 0.0, 2.0], 1.0, 0.8, flt)
+    let p_upper = nq.find_nearest(&world.mesh, [2.0, 3.0, 2.0], 1.0, 0.8, flt)
+    assert(p_start.status == nt.NavStatus.Ok && p_goal.status == nt.NavStatus.Ok && p_upper.status == nt.NavStatus.Ok)
+
+    var field = nfld.FlowField.new(alloc); defer field.destroy()
+    let goals = [p_goal.poly]
+    assert(field.build(&world.mesh, goals[0..1], flt) == nt.NavStatus.Ok)
+
+    // Compare FlowField cost from p_start against independent forward A*!
+    var scratch = np.PlannerScratch.new(alloc); defer scratch.destroy()
+    var cor = [np.PlanStep {}; 64]
+    let r_a = np.plan_path(&scratch, &world.mesh, p_start.poly, p_goal.poly, flt, cor[0..64])
+    assert(r_a.status == nt.NavStatus.Ok)
+
+    let fs0 = field.sample(&world.mesh, p_start.poly)
+    assert(fs0.status == nt.NavStatus.Ok)
+    assert(testing.near(fs0.cost_to_goal, r_a.total_cost, 1e-5))
+
+    // Follow FlowField step-by-step: strict cost decrease until reaching goal (zero cycles!)
+    var cur = p_start.poly
+    var prev_c = fs0.cost_to_goal + 1.0
+    var steps: i64 = 0
+    loop steps < 64 {
+        let st = field.sample(&world.mesh, cur)
+        assert(st.status == nt.NavStatus.Ok)
+        assert(st.cost_to_goal < prev_c)
+        prev_c = st.cost_to_goal
+        if st.is_goal { break }
+        cur = st.next_poly
+        steps += 1
+    }
+    assert(nt.PolyRef.eq(cur, p_goal.poly))
+
+    // Upper floor is disconnected from lower goal -> Unreachable!
+    assert(field.sample(&world.mesh, p_upper.poly).status == nt.NavStatus.Unreachable)
+
+    // HierarchyGraph keeps lower & upper floors in same tile as SEPARATE coarse clusters!
+    var hier = nfld.HierarchyGraph.new(alloc); defer hier.destroy()
+    hier.build(&world.mesh)
+    assert(hier.cluster_of(&world.mesh, p_start.poly) != hier.cluster_of(&world.mesh, p_upper.poly))
+    assert(hier.coarse_reachable(&world.mesh, p_start.poly, p_goal.poly))
+    assert(!hier.coarse_reachable(&world.mesh, p_start.poly, p_upper.poly))
+
+    // Dynamic edit bumps mesh.version -> old FlowField reports StaleData!
+    _ = world.add_blocker([15.0, 0.0, 2.0], [16.0, 2.0, 6.0], 0.0)
+    assert(world.commit_dirty().status == nt.NavStatus.Ok)
+    assert(field.sample(&world.mesh, p_start.poly).status == nt.NavStatus.StaleData)
+}

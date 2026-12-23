@@ -1,6 +1,6 @@
 # `kit.audio`: playback, decoding, mixing and capture
 
-Reference for Strata `v1.9.7`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/audio/audio_buffer.str`).
+Reference for Strata `v1.10.0`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/audio/audio_buffer.str`).
 
 A port of miniaudio **0.11.26** (public domain / MIT-0) to Strata, Windows x86_64 only
 (WASAPI). Translated from the C source, not from memory, and checked against real
@@ -34,7 +34,7 @@ Reference copy: `miniaudio.h` (96,949 lines). It embeds dr_wav, dr_flac and dr_m
 8. **Tests:** one file per area under `tests/audio_<area>.str`, run with
    `strata test tests/audio_<area>.str`; `tests/strata_suites.rs` runs them all, in a
    release build and a `--debug` one, under `cargo test --test strata_suites`. Expected values come from real miniaudio builds or
-   independent numpy/scipy/libsndfile output (fixtures in `tests/fixtures/audio/`), not
+   independent numpy/scipy/libsndfile output (fixtures in `kit/tests/fixtures/audio/`), not
    from typed-in numbers. Two traps worth knowing when writing tests: a `catch` handler
    that ends in `return` returns from the whole test function, so asserts after it never
    run (put error-case checks in a helper returning `bool`); and always prove a test can
@@ -71,7 +71,7 @@ game audio layer wants, and three serve pitched and streamed samples (`kit.synth
 
 | Module | Contents |
 |---|---|
-| `tween` | `Easing` curves, `Tween`, and `Param`, an audio-thread value that moves to a new target over N frames; control threads retarget it through a wait-free mailbox |
+| `tween` | `Tween`, along a curve of `kit.math.ease`, and `Param`, an audio-thread value that moves to a new target over N frames; control threads retarget it through a wait-free mailbox |
 | `clock` | an exact integer tick clock driven by the audio thread (frames-per-tick, ticks per second or bpm; speed, pause), readable from any thread |
 | `mixer` | `TweenNode`, `TweenedSound`, `Track` (a group with a tweened volume), a small `Send`, and tick-based scheduling (`start_on_tick`, `stop_on_tick`). Tags: `GRAPH-REWRITE` |
 | `bandlimit` | sinc reconstruction of interleaved PCM at any position (`read`), and a four-phase true-peak measure (`Peak4`) |
@@ -118,7 +118,7 @@ does the intended thing)
   frames. A forward seek that meets the end returns the frames skipped (miniaudio:
   `AtEnd`, 0 frames). A cursor beyond the range or loop end returns `AtEnd` (miniaudio's
   unsigned clamp does not clamp and reads past the range). A three-hunk patch that makes
-  all three match C is in `tests/fixtures/audio/oracle_port_patches.diff`.
+  all three match C is in `kit/tests/fixtures/audio/oracle_port_patches.diff`.
 - `filter`: `clear_cache` clears every channel's history; miniaudio's clears channel 0
   only (and lpf1's clears the coefficient).
 - `spatial`: vector normalising uses `1/sqrt` (exact); miniaudio's default SSE2 build uses

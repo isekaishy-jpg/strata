@@ -9,6 +9,8 @@ pub struct ModuleAst {
     /// `extern "dll" conv { ... }` blocks. Their declarations are flattened into `items`
     /// (contiguously, in source order); the block is kept so the formatter can print it back.
     pub extern_blocks: Vec<ExternBlockDecl>,
+    /// The path in each `embed("path")`, for the loader to read the file.
+    pub embeds: Vec<(String, Span)>,
 }
 
 /// A group of foreign function declarations sharing one library and calling convention.
@@ -108,10 +110,11 @@ impl ModuleAst {
             .into_iter()
             .map(|b| ExternBlockDecl { members: renumber(&b.members), ..b })
             .collect();
-        ModuleAst { items, snodes, extern_blocks }
+        ModuleAst { items, snodes, extern_blocks, embeds: self.embeds }
     }
 
-    /// Whether the item belongs to the file's tests: a `test "..."` block or an item marked `test`.
+    /// Whether the item belongs to the file's tests: a `test "..."` or `bench "..."` block, or an item
+    /// marked `test`.
     pub fn is_test_item(item: &Item) -> bool {
         item.test_only || matches!(item.kind, ItemKind::TestDef { .. })
     }
@@ -166,10 +169,12 @@ pub enum ItemKind {
         init: Expr,
     },
     /// Unit test block: `test "name" { ... }`, or `test "name" expects panic("text") { ... }` for a
-    /// test that passes only if it stops the program with a message containing `text`.
+    /// test that passes only if it stops the program with a message containing `text`. With `bench`,
+    /// `bench "name" { ... }`: what its loop over `testing.rounds()` does is timed by `strata bench`.
     TestDef {
         name: String,
         expects: Option<String>,
+        bench: bool,
         body: Block,
     },
     /// `assert(cond)` at module level: checked when compiling.
@@ -676,7 +681,7 @@ pub enum UnaryOp {
     BitNot,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BinaryOp {
     Add,
     Sub,

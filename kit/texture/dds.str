@@ -59,10 +59,16 @@ up fn level_size(f: Format, w: i64, h: i64) -> i64 {
 fn unit_length(p: []u8) {
     var i: i64 = 0
     loop i < p.len {
-        let v: [3]f64 = [p[i] as f64 / 127.5 - 1.0, p[i + 1] as f64 / 127.5 - 1.0, p[i + 2] as f64 / 127.5 - 1.0]
+        let v: [3]f64 = [
+            p[i] as f64 / 127.5 - 1.0,
+            p[i + 1] as f64 / 127.5 - 1.0,
+            p[i + 2] as f64 / 127.5 - 1.0,
+        ]
         let n = math.sqrt(math.dot(v, v))
         if n > 0.0001 {
-            loop c in 0..3 { p[i + c] = math.clamp((v[c] / n + 1.0) * 127.5 + 0.5, 0.0, 255.0) as u8 }
+            loop c in 0..3 {
+                p[i + c] = math.clamp((v[c] / n + 1.0) * 127.5 + 0.5, 0.0, 255.0) as u8
+            }
         }
         i += 4
     }
@@ -73,23 +79,46 @@ fn plain(src: []u8, dst: []u8) -> bool {
     return true
 }
 
-/// Encode RGBA8 rows, top first. BC4 keeps red, BC5 red and green; the rest is not in the file.
-up fn encode(w: i64, h: i64, rgba: []u8, format: Format, content: Content, mips: bool, pool: ?*jobs.Pool, alloc: mem.Allocator) -> vec.Vec[u8] ! DdsErr {
-    if w < 1 || h < 1 || w > 16384 || h > 16384 { return err(DdsErr.InvalidDimensions) }
-    if rgba.len != w * h * 4 { return err(DdsErr.InvalidPixelBuffer) }
+/// How many levels a whole chain has, down to one pixel.
+up fn level_count(w: i64, h: i64) -> i64 {
+    var n: i64 = 1
+    var x = math.max(w, h)
+    loop x > 1 {
+        x = mip.half(x)
+        n += 1
+    }
+    return n
+}
+
+fn write_level(format: Format, src: []u8, w: i64, h: i64, dst: []u8, pool: ?*jobs.Pool) -> bool {
+    return match format {
+        Rgba8 => plain(src, dst)
+        Bc3 => bc3.encode(src, w, h, dst)
+        Bc4 => blocks.encode(src, w, h, 1, dst)
+        Bc5 => blocks.encode(src, w, h, 2, dst)
+        Bc7 => bc7.encode(src, w, h, dst, pool)
+    }
+}
+
+/// A file with room for its levels, and where they begin.
+fn begin(w: i64, h: i64, format: Format, srgb: bool, levels: i64, alloc: mem.Allocator) -> (bin.Writer, i64) ! DdsErr {
+    if w < 1 || h < 1 || w > 16384 || h > 16384 {
+        return err(DdsErr.InvalidDimensions)
+    }
     // Block formats need a top level of whole blocks to be loaded by every Direct3D feature level.
-    if format != Format.Rgba8 && (w % 4 != 0 || h % 4 != 0) { return err(DdsErr.InvalidDimensions) }
-    var levels: i64 = 1
-    var total = level_size(format, w, h)
-    if mips {
-        var x = w
-        var y = h
-        loop x > 1 || y > 1 {
-            x = mip.half(x)
-            y = mip.half(y)
-            total += level_size(format, x, y)
-            levels += 1
-        }
+    if format != Format.Rgba8 && (w % 4 != 0 || h % 4 != 0) {
+        return err(DdsErr.InvalidDimensions)
+    }
+    if levels < 1 || levels > level_count(w, h) {
+        return err(DdsErr.InvalidDimensions)
+    }
+    var total: i64 = 0
+    var x = w
+    var y = h
+    loop _ in 0..levels {
+        total += level_size(format, x, y)
+        x = mip.half(x)
+        y = mip.half(y)
     }
     var out = bin.Writer.new(alloc, 148 + total)
     out.write_u32_le(0x20534444)
@@ -107,14 +136,70 @@ up fn encode(w: i64, h: i64, rgba: []u8, format: Format, content: Content, mips:
     out.write_zeros(20)
     out.write_u32_le(if levels > 1 { 0x401008 } else { 0x1000 })
     out.write_zeros(16)
-    out.write_u32_le(dxgi(format, content == Content.Color) as u32)
+    out.write_u32_le(dxgi(format, srgb) as u32)
     out.write_u32_le(3)
     out.write_u32_le(0)
     out.write_u32_le(1)
     out.write_u32_le(0)
     let head = out.len()
     out.write_zeros(total)
-    let body = out.bytes()[head..head + total]
+    return ok((out, head))
+}
+
+/// A file from levels that are made already: RGBA8 rows, top first, each half as large as the one before.
+/// For smaller levels that need more than this file knows, such as roughness from the normals.
+up fn pack(
+    w: i64,
+    h: i64,
+    levels: [][]u8,
+    format: Format,
+    srgb: bool,
+    pool: ?*jobs.Pool,
+    alloc: mem.Allocator,
+) -> vec.Vec[u8] ! DdsErr {
+    var x = w
+    var y = h
+    loop i in 0..levels.len {
+        if levels[i].len != x * y * 4 {
+            return err(DdsErr.InvalidPixelBuffer)
+        }
+        x = mip.half(x)
+        y = mip.half(y)
+    }
+    var (out, at) = try begin(w, h, format, srgb, levels.len, alloc)
+    x = w
+    y = h
+    loop i in 0..levels.len {
+        let size = level_size(format, x, y)
+        if !write_level(format, levels[i], x, y, out.bytes()[at..at + size], pool) {
+            return err(DdsErr.Encoding)
+        }
+        at += size
+        x = mip.half(x)
+        y = mip.half(y)
+    }
+    return ok(out.buf)
+}
+
+/// Encode RGBA8 rows, top first. BC4 keeps red, BC5 red and green; the rest is not in the file.
+up fn encode(
+    w: i64,
+    h: i64,
+    rgba: []u8,
+    format: Format,
+    content: Content,
+    mips: bool,
+    pool: ?*jobs.Pool,
+    alloc: mem.Allocator,
+) -> vec.Vec[u8] ! DdsErr {
+    if w < 1 || h < 1 || w > 16384 || h > 16384 {
+        return err(DdsErr.InvalidDimensions)
+    }
+    if rgba.len != w * h * 4 {
+        return err(DdsErr.InvalidPixelBuffer)
+    }
+    let levels = if mips { level_count(w, h) } else { 1 }
+    var (out, at) = try begin(w, h, format, content == Content.Color, levels, alloc)
     // Two halves of one buffer take turns: a level is made from the one before it.
     let quarter = mip.half(w) * mip.half(h) * 4
     let room = quarter * 2
@@ -124,26 +209,25 @@ up fn encode(w: i64, h: i64, rgba: []u8, format: Format, content: Content, mips:
     var level = rgba
     var x = w
     var y = h
-    var at: i64 = 0
     loop i in 0..levels {
         let size = level_size(format, x, y)
-        let dst = body[at..at + size]
-        let done = match format {
-            Rgba8 => plain(level, dst)
-            Bc3 => bc3.encode(level, x, y, dst)
-            Bc4 => blocks.encode(level, x, y, 1, dst)
-            Bc5 => blocks.encode(level, x, y, 2, dst)
-            Bc7 => bc7.encode(level, x, y, dst, pool)
+        if !write_level(format, level, x, y, out.bytes()[at..at + size], pool) {
+            return err(DdsErr.Encoding)
         }
-        if !done { return err(DdsErr.Encoding) }
         at += size
-        if i == levels - 1 { break }
+        if i == levels - 1 {
+            break
+        }
         let nx = mip.half(x)
         let ny = mip.half(y)
         let start = (i & 1) * quarter
         let next = work[start..start + nx * ny * 4]
-        if !filter.reduce(level, next, x, y) { return err(DdsErr.Encoding) }
-        if content == Content.Normal { unit_length(next) }
+        if !filter.reduce(level, next, x, y) {
+            return err(DdsErr.Encoding)
+        }
+        if content == Content.Normal {
+            unit_length(next)
+        }
         level = next
         x = nx
         y = ny
@@ -161,36 +245,83 @@ fn legacy(b: []u8) -> ?pixels.Layout {
     let flags = word(b, 80)
     if (flags & 4) != 0 {
         let code = b[84..88] as str
-        if code == "DXT1" { return pixels.bc(1, false) }
-        if code == "DXT2" || code == "DXT3" { return pixels.bc(2, false) }
-        if code == "DXT4" || code == "DXT5" { return pixels.bc(3, false) }
-        if code == "RXGB" { return pixels.Layout { block: 3, swapped: true } }
-        if code == "ATI1" || code == "BC4U" { return pixels.bc(4, false) }
-        if code == "ATI2" || code == "BC5U" { return pixels.bc(5, false) }
-        if code == "BC4S" { return pixels.bc(4, true) }
-        if code == "BC5S" { return pixels.bc(5, true) }
+        if code == "DXT1" {
+            return pixels.bc(1, false)
+        }
+        if code == "DXT2" || code == "DXT3" {
+            return pixels.bc(2, false)
+        }
+        if code == "DXT4" || code == "DXT5" {
+            return pixels.bc(3, false)
+        }
+        if code == "RXGB" {
+            return pixels.Layout { block: 3, swapped: true }
+        }
+        if code == "ATI1" || code == "BC4U" {
+            return pixels.bc(4, false)
+        }
+        if code == "ATI2" || code == "BC5U" {
+            return pixels.bc(5, false)
+        }
+        if code == "BC4S" {
+            return pixels.bc(4, true)
+        }
+        if code == "BC5S" {
+            return pixels.bc(5, true)
+        }
         let n = word(b, 84)
-        if n == 36 { return pixels.modern(11) }
-        if n == 110 { return pixels.modern(13) }
-        if n == 111 { return pixels.modern(54) }
-        if n == 112 { return pixels.modern(34) }
-        if n == 113 { return pixels.modern(10) }
-        if n == 114 { return pixels.modern(41) }
-        if n == 115 { return pixels.modern(16) }
-        if n == 116 { return pixels.modern(2) }
+        if n == 36 {
+            return pixels.modern(11)
+        }
+        if n == 110 {
+            return pixels.modern(13)
+        }
+        if n == 111 {
+            return pixels.modern(54)
+        }
+        if n == 112 {
+            return pixels.modern(34)
+        }
+        if n == 113 {
+            return pixels.modern(10)
+        }
+        if n == 114 {
+            return pixels.modern(41)
+        }
+        if n == 115 {
+            return pixels.modern(16)
+        }
+        if n == 116 {
+            return pixels.modern(2)
+        }
         return null
     }
     let wide = word(b, 88)
-    if (flags & 0x20042) == 0 || wide % 8 != 0 || wide < 8 || wide > 32 { return null }
+    if (flags & 0x20042) == 0 || wide % 8 != 0 || wide < 8 || wide > 32 {
+        return null
+    }
     let m: [4]i64 = [word(b, 92), word(b, 96), word(b, 100), word(b, 104)]
     if (flags & 0x40) != 0 {
-        if m[0] == 0 { return null }
+        if m[0] == 0 {
+            return null
+        }
         // An alpha that is said not to be there may have a field all the same.
-        if (flags & 1) == 0 || m[3] == 0 { return pixels.fields(wide / 8, if m[2] != 0 { 3 } else if m[1] != 0 { 2 } else { 1 }, m[0], m[1], m[2], 0) }
+        if (flags & 1) == 0 || m[3] == 0 {
+            return pixels.fields(
+                wide / 8,
+                if m[2] != 0 { 3 } else if m[1] != 0 { 2 } else { 1 },
+                m[0],
+                m[1],
+                m[2],
+                0,
+            )
+        }
         return pixels.fields(wide / 8, 4, m[0], m[1], m[2], m[3])
     }
     // Grey, or alpha alone, which is one channel too.
-    if (flags & 0x20000) != 0 && (flags & 1) != 0 { return pixels.fields(wide / 8, 4, m[0], m[0], m[0], m[3]) }
+    if (flags & 0x20000) != 0 && (flags & 1) != 0 {
+        return pixels.fields(wide / 8, 4, m[0], m[0], m[0], m[3])
+    }
     return pixels.fields(wide / 8, 1, if (flags & 2) != 0 { m[3] } else { m[0] }, 0, 0, 0)
 }
 
@@ -198,27 +329,41 @@ fn legacy(b: []u8) -> ?pixels.Layout {
 /// a cube, or the rest of an array. BC4 and BC5 come as 16 bits, since their steps fall between
 /// those of 8, BC6H as halves, and signed formats as floats from -1. Alpha that is solid everywhere is left out.
 up fn decode(b: []u8, alloc: mem.Allocator) -> raster.Raster ! DdsErr {
-    if b.len < 128 || b[0..4] as str != "DDS " || word(b, 4) != 124 || word(b, 76) != 32 { return err(DdsErr.BadHeader) }
+    if b.len < 128 || b[0..4] as str != "DDS " || word(b, 4) != 124 || word(b, 76) != 32 {
+        return err(DdsErr.BadHeader)
+    }
     let h = word(b, 12)
     let w = word(b, 16)
-    if w < 1 || h < 1 || w > 16384 || h > 16384 { return err(DdsErr.InvalidDimensions) }
+    if w < 1 || h < 1 || w > 16384 || h > 16384 {
+        return err(DdsErr.InvalidDimensions)
+    }
     var from: i64 = 128
     var found: ?pixels.Layout = null
     if (word(b, 80) & 4) != 0 && b[84..88] as str == "DX10" {
-        if b.len < 148 { return err(DdsErr.Truncated) }
+        if b.len < 148 {
+            return err(DdsErr.Truncated)
+        }
         from = 148
         // A row, or a picture. A volume's first slice would pass for one too, and is no texture map.
         let shape = word(b, 132)
-        if shape != 2 && shape != 3 { return err(DdsErr.Unsupported) }
+        if shape != 2 && shape != 3 {
+            return err(DdsErr.Unsupported)
+        }
         found = pixels.modern(word(b, 128))
-    } else { found = legacy(b) }
-    if found == null { return err(DdsErr.Unsupported) }
+    } else {
+        found = legacy(b)
+    }
+    if found == null {
+        return err(DdsErr.Unsupported)
+    }
     let l = found
     var pitch: i64 = 0
     if l.block == 0 {
         // Rows are packed, but some old tools end each at a multiple of four, and say so.
         let said = word(b, 20)
-        if (word(b, 8) & 8) != 0 && said == (w * l.step + 3) / 4 * 4 && said * h <= b.len - from { pitch = said }
+        if (word(b, 8) & 8) != 0 && said == (w * l.step + 3) / 4 * 4 && said * h <= b.len - from {
+            pitch = said
+        }
     }
     let r = pixels.read(l, b[from..b.len], pitch, w, h, alloc) catch |e| {
         return err(if e == pixels.PixelErr.Truncated { DdsErr.Truncated } else if e == pixels.PixelErr.BadLayout { DdsErr.BadHeader } else { DdsErr.InvalidPixelBuffer })
@@ -243,8 +388,8 @@ test "what is written is read back, and no cut or changed file is a fault" {
     // BC3 has four colours along 36 levels, and ends of five bits: up to 6 and 4 levels off.
     let near: [5]f64 = [0.0, 0.04, 0.01, 0.01, 0.01]
     loop f in 0..5 {
-        let file = encode(32, 16, px[0..32 * 16 * 4], formats[f], Content.Data, true, null, &arena) catch { panic("encode") }
-        var r = decode(file.ptr[0..file.len], &arena) catch { panic("decode") }
+        let file = try encode(32, 16, px[0..32 * 16 * 4], formats[f], Content.Data, true, null, &arena)
+        var r = try decode(file.ptr[0..file.len], &arena)
         assert(r.valid() && r.width == 32 && r.height == 16 && r.channels == channels[f])
         loop i in 0..32 * 16 {
             loop c in 0..r.channels {
@@ -255,12 +400,19 @@ test "what is written is read back, and no cut or changed file is a fault" {
         var scratch = mem.Arena.new(&mem.heap)
         defer scratch.destroy()
         let first = 148 + level_size(formats[f], 32, 16)
-        loop cut in 0..first { _ = decode(file.ptr[0..cut], &scratch) catch { continue } panic("a cut file was taken") }
+        loop cut in 0..first {
+            _ = decode(file.ptr[0..cut], &scratch) catch {
+                continue
+            }
+            panic("a cut file was taken")
+        }
         loop i in 0..148 {
             let was = file.ptr[i]
             loop k in 0..8 {
                 file.ptr[i] = was ^ ((1 as u8) << (k as u8))
-                _ = decode(file.ptr[0..file.len], &scratch) catch { continue }
+                _ = decode(file.ptr[0..file.len], &scratch) catch {
+                    continue
+                }
             }
             file.ptr[i] = was
             scratch.reset()
@@ -272,14 +424,40 @@ test "a chain is as long as its header says, for every format" {
     var arena = mem.Arena.new(&mem.heap)
     defer arena.destroy()
     let bytes = mem.alloc_bytes(&arena, 64 * 16 * 4)
-    loop i in 0..64 * 16 * 4 { bytes[i] = (i * 13 % 256) as u8 }
+    loop i in 0..64 * 16 * 4 {
+        bytes[i] = (i * 13 % 256) as u8
+    }
     loop f in Format {
-        let file = encode(64, 16, bytes[0..64 * 16 * 4], f, Content.Data, true, null, &arena) catch { panic("encode") }
+        let file = try encode(64, 16, bytes[0..64 * 16 * 4], f, Content.Data, true, null, &arena)
         assert(file.ptr[28] == 7)
         var total: i64 = 148
-        loop i in 0..7 { total += level_size(f, math.max(1, 64 >> i), math.max(1, 16 >> i)) }
+        loop i in 0..7 {
+            total += level_size(f, math.max(1, 64 >> i), math.max(1, 16 >> i))
+        }
         assert(file.len == total)
     }
-    _ = encode(63, 16, bytes[0..63 * 16 * 4], Format.Bc7, Content.Data, true, null, &arena) catch { return }
+    _ = encode(63, 16, bytes[0..63 * 16 * 4], Format.Bc7, Content.Data, true, null, &arena) catch {
+        return
+    }
     panic("a broken block was taken")
+}
+
+test "levels that are given are written as they are" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    let px = mem.alloc_bytes(&arena, 8 * 4 * 4)
+    loop i in 0..8 * 4 * 4 {
+        px[i] = 200
+    }
+    let levels: [4][]u8 = [px[0..128], px[0..32], px[0..8], px[0..4]]
+    let made = try pack(8, 4, levels[..], Format.Bc7, true, null, &arena)
+    let same = try encode(8, 4, px[0..128], Format.Bc7, Content.Color, true, null, &arena)
+    assert(level_count(8, 4) == 4 && made.ptr[0..made.len] as str == same.ptr[0..same.len] as str)
+    // A level of the wrong size, and more levels than there can be, are refused.
+    let wrong: [2][]u8 = [px[0..128], px[0..28]]
+    _ = pack(8, 4, wrong[..], Format.Bc7, true, null, &arena) catch |e| {
+        assert(e == DdsErr.InvalidPixelBuffer)
+        return
+    }
+    panic("a level of the wrong size was taken")
 }

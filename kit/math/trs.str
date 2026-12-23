@@ -1,0 +1,194 @@
+//! A place, a turn and a scale: where a thing stands in what holds it. A point of the thing is scaled
+//! along its own axes, then turned, then moved. `T` is as for `kit.math.quat`: `f32`, `f64`, or eight
+//! of them side by side.
+//!
+//! The scale is by axis and may be uneven or below 0. **Three things cannot hold a shear**, and a thing
+//! scaled unevenly and then turned inside another that is scaled unevenly has one. `mul` and `inverse`
+//! say when they are exact; where that is not enough, matrices are.
+
+use std.math
+use kit.math.quat
+
+up type Trs[T] = {
+    at: [3]T,
+    turn: quat.Quat[T],
+    size: [3]T,
+}
+
+/// Where nothing is moved: at 0, not turned, of size 1.
+up fn Trs.still[T]() -> Trs[T] {
+    let turn = quat.Quat.still[T]()
+    return Trs[T] { at: [turn.x, turn.x, turn.x], turn, size: [turn.w, turn.w, turn.w] }
+}
+
+/// A point of the thing, as what holds the thing sees it.
+up fn Trs.apply[T](a: Trs[T], p: [3]T) -> [3]T {
+    let r = a.turn.rotate([p[0] * a.size[0], p[1] * a.size[1], p[2] * a.size[2]])
+    return [a.at[0] + r[0], a.at[1] + r[1], a.at[2] + r[2]]
+}
+
+/// A step within the thing, as what holds it sees it: scaled and turned, not moved. A surface's normal
+/// is no step: it goes by `normal`.
+up fn Trs.direction[T](a: Trs[T], d: [3]T) -> [3]T {
+    return a.turn.rotate([d[0] * a.size[0], d[1] * a.size[1], d[2] * a.size[2]])
+}
+
+/// The normal of a surface of the thing, square to the surface under any scale too, made one long.
+up fn Trs.normal[T](a: Trs[T], n: [3]T) -> [3]T {
+    let (x, y, z) = (n[0] * (a.size[1] * a.size[2]), n[1] * (a.size[2] * a.size[0]), n[2] * (a.size[0] * a.size[1]))
+    let k = math.copysign(1.0 / math.sqrt(x * x + y * y + z * z), a.size[0] * a.size[1] * a.size[2])
+    return a.turn.rotate([x * k, y * k, z * k])
+}
+
+/// `apply` undone, for any scale that has no 0: a point of what holds the thing, as the thing sees it.
+up fn Trs.undo[T](a: Trs[T], p: [3]T) -> [3]T {
+    let r = a.turn.conj().rotate([p[0] - a.at[0], p[1] - a.at[1], p[2] - a.at[2]])
+    return [r[0] / a.size[0], r[1] / a.size[1], r[2] / a.size[2]]
+}
+
+/// `b`, which stands in `a`, as what holds `a` sees it: `b` and then `a`. Exact but for rounding where `a`
+/// is scaled evenly or `b` is not turned. Otherwise there is a shear, which is dropped: points then
+/// land elsewhere than by `a.apply(b.apply(p))`, though `at` is right.
+up fn Trs.mul[T](a: Trs[T], b: Trs[T]) -> Trs[T] {
+    return Trs[T] {
+        at: a.apply(b.at),
+        turn: a.turn.mul(b.turn),
+        size: [a.size[0] * b.size[0], a.size[1] * b.size[1], a.size[2] * b.size[2]],
+    }
+}
+
+/// What undoes `a`. Exact but for rounding where `a` is scaled evenly or not turned; for others there is
+/// none that three things can hold, and `undo` is what to use.
+up fn Trs.inverse[T](a: Trs[T]) -> Trs[T] {
+    let turn = a.turn.conj()
+    let size: [3]T = [1.0 / a.size[0], 1.0 / a.size[1], 1.0 / a.size[2]]
+    let r = turn.rotate([-a.at[0], -a.at[1], -a.at[2]])
+    return Trs[T] { at: [r[0] * size[0], r[1] * size[1], r[2] * size[2]], turn, size }
+}
+
+/// From `a` at 0 to `b` at 1: the place and scale straight, the turn the short way at a steady speed.
+up fn Trs.lerp[T](a: Trs[T], b: Trs[T], t: T) -> Trs[T] {
+    let s = 1.0 - t
+    return Trs[T] {
+        at: [a.at[0] * s + b.at[0] * t, a.at[1] * s + b.at[1] * t, a.at[2] * s + b.at[2] * t],
+        turn: a.turn.slerp(b.turn, t),
+        size: [a.size[0] * s + b.size[0] * t, a.size[1] * s + b.size[1] * t, a.size[2] * s + b.size[2] * t],
+    }
+}
+
+/// The matrix that does as `apply` does to a place with a 1 after it. Its columns are where the three
+/// axes go, and then the place.
+up fn Trs.to_matrix[T](a: Trs[T]) -> [4][4]T {
+    let m = a.turn.to_matrix()
+    let none = quat.every[T](0.0)
+    return [
+        [m[0][0] * a.size[0], m[0][1] * a.size[0], m[0][2] * a.size[0], none],
+        [m[1][0] * a.size[1], m[1][1] * a.size[1], m[1][2] * a.size[1], none],
+        [m[2][0] * a.size[2], m[2][1] * a.size[2], m[2][2] * a.size[2], none],
+        [a.at[0], a.at[1], a.at[2], quat.every[T](1.0)],
+    ]
+}
+
+/// The place, turn and scale a matrix is made of. Null where three things cannot say it: with a shear
+/// of more than about 64 ulps, with an axis whose scale is 0, which has lost its direction, or with a
+/// last row that is not 0, 0, 0, 1. One that mirrors is given a scale below 0 along x, though the
+/// mirroring may have been along another. `kit.math.matrix.small` has the nearest for the rest. Of `f32`
+/// or `f64`, one at a time.
+up fn Trs.from_matrix[T](m: [4][4]T) -> ?Trs[T] {
+    if m[0].w != 0.0 || m[1].w != 0.0 || m[2].w != 0.0 || m[3].w != 1.0 { return null }
+    let mirrored = math.dot(math.cross(m[0].xyz, m[1].xyz), m[2].xyz) < 0.0
+    var size: [3]T = [math.norm(m[0].xyz), math.norm(m[1].xyz), math.norm(m[2].xyz)]
+    if mirrored { size.x = -size.x }
+    let axes: [3][3]T = [m[0].xyz / size.x, m[1].xyz / size.y, m[2].xyz / size.z]
+    let most = math.epsilon[T]() * 64.0
+    // Written so that a NaN, from a scale of 0 or in the matrix, is refused too.
+    let shear: [3]T = [math.dot(axes[0], axes[1]), math.dot(axes[1], axes[2]), math.dot(axes[2], axes[0])]
+    if !math.all(math.le(math.abs(shear), most)) { return null }
+    return Trs[T] { at: m[3].xyz, turn: quat.Quat.from_matrix(axes), size }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+
+test fn any(r: *rand.Rng, lo: f64, hi: f64) -> [3]f64 {
+    return [lo + r.next_f64() * (hi - lo), lo + r.next_f64() * (hi - lo), lo + r.next_f64() * (hi - lo)]
+}
+test fn any_trs(r: *rand.Rng, even: bool) -> Trs[f64] {
+    let size = any(r, 0.2, 3.0)
+    return Trs[f64] { at: any(r, -5.0, 5.0), turn: quat.Quat.exp(any(r, -2.0, 2.0)), size: if even { size.xxx } else { size * [1.0, -1.0, 1.0] } }
+}
+test fn must(a: ?Trs[f64]) -> Trs[f64] {
+    if a == null { panic("a shear where there is none") }
+    return a
+}
+
+test "a place, turn and scale does what its matrix does" {
+    var r = rand.Rng.new(1)
+    loop i in 0..2000 {
+        let (a, b) = (any_trs(&r, i % 2 == 0), any_trs(&r, false))
+        let p = any(&r, -3.0, 3.0)
+        let m = a.to_matrix()
+        let q = a.apply(p)
+        assert(math.distance(math.mul(m, [p.x, p.y, p.z, 1.0]).xyz, q) < 1e-14)
+        assert(math.distance(math.mul(m, [p.x, p.y, p.z, 0.0]).xyz, a.direction(p)) < 1e-14)
+        assert(math.distance(a.undo(q), p) < 2e-14)
+        assert(math.distance(a.lerp(b, 0.0).apply(p), q) < 4e-14 && math.distance(a.lerp(b, 1.0).apply(p), b.apply(p)) < 4e-14)
+        // The matrix taken apart does the same, though a mirroring may be told otherwise.
+        let back = must(Trs.from_matrix(m))
+        assert(math.distance(back.apply(p), q) < 2e-14)
+        // A normal stays square to what lies in its surface, and points out as it did.
+        let n = math.normalize(any(&r, -1.0, 1.0))
+        let along = math.cross(n, p)
+        assert(math.abs(math.dot(a.normal(n), a.direction(along))) < 1e-14)
+        assert(math.dot(a.normal(n), a.direction(n)) > 0.0 && math.abs(math.norm(a.normal(n)) - 1.0) < 1e-15)
+        if i % 2 == 0 {
+            assert(math.distance(a.mul(b).apply(p), a.apply(b.apply(p))) < 6e-14)
+            assert(math.distance(a.inverse().apply(q), p) < 2e-14)
+        }
+    }
+    assert(Trs.still[f64]().apply([1.0, 2.0, 3.0]) == [1.0, 2.0, 3.0])
+}
+
+test "a matrix three things cannot hold gives none" {
+    let a = Trs[f64] { at: [0.0; 3], turn: quat.Quat.still[f64](), size: [1.0, 3.0, 1.0] }
+    let b = Trs[f64] { at: [0.0; 3], turn: quat.Quat.about([0.0, 0.0, 1.0], 0.5), size: [1.0; 3] }
+    assert(Trs.from_matrix(math.mul(a.to_matrix(), b.to_matrix())) == null)
+    assert(Trs.from_matrix(math.mul(b.to_matrix(), a.to_matrix())) != null)
+    var flat = a
+    flat.size.y = 0.0
+    assert(Trs.from_matrix(flat.to_matrix()) == null)
+    var odd = math.identity[f64, 4]()
+    odd[3].w = 2.0
+    assert(Trs.from_matrix(odd) == null)
+    odd = math.identity[f64, 4]()
+    odd[1].x = math.NAN
+    assert(Trs.from_matrix(odd) == null)
+}
+
+test "eight at once give the bits of one" {
+    var r = rand.Rng.new(2)
+    var all = Trs.still[[8]f64]()
+    var each = [Trs.still[f64](); 8]
+    loop i in 0..8 {
+        let a = any_trs(&r, false)
+        each[i] = a
+        loop k in 0..3 {
+            all.at[k][i] = a.at[k]
+            all.size[k][i] = a.size[k]
+        }
+        all.turn.x[i] = a.turn.x
+        all.turn.y[i] = a.turn.y
+        all.turn.z[i] = a.turn.z
+        all.turn.w[i] = a.turn.w
+    }
+    let p: [3][8]f64 = [[1.5; 8], [-2.0; 8], [0.3; 8]]
+    let (q, n, both) = (all.apply(p), all.normal(p), all.mul(all).inverse())
+    loop i in 0..8 {
+        assert(q[1][i] == each[i].apply([1.5, -2.0, 0.3])[1])
+        assert(n[2][i] == each[i].normal([1.5, -2.0, 0.3])[2])
+        assert(both.at[0][i] == each[i].mul(each[i]).inverse().at[0] && both.turn.w[i] == each[i].mul(each[i]).inverse().turn.w)
+    }
+}

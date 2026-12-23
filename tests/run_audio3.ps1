@@ -6,12 +6,9 @@ $env:STRATA_HOME = $root
 $cc = Join-Path $root 'target/release/strata.exe'
 $outDir = Join-Path $root 'examples/out/audio3'
 
-Write-Host "=== 1. Run Audio 3 Pass 0 & Pass 1 regression suites (release + debug) ==="
-foreach ($s in 'audio3_pass0_regressions','audio3_mixer_instruments','synth_phase1','synth_checkpoint_b','synth_bench_nonmidi','music_core','music_adaptive_sfx') {
-    Write-Host "Testing tests/$s.str..."
-    & $cc test (Join-Path $root "tests/$s.str") --both --no-cache
-    if ($LASTEXITCODE -ne 0) { throw "Failed $s" }
-}
+Write-Host "=== 1. The synthesizer, score and mixing tests (release + debug) ==="
+& $cc test kit/strata.toml --profile studio --no-cache
+if ($LASTEXITCODE -ne 0) { throw "Failed: the studio tests" }
 
 Write-Host "`n=== 2. Build 70-second Highlight Montage ==="
 & $cc run examples/audio3_montage.str

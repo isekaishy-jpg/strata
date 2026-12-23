@@ -25,14 +25,23 @@ pub fn run_benchmark(entry_file: &Path, std_dir: Option<PathBuf>, runs: usize) -
     let t0 = Instant::now();
     let out = compile_file(entry_file, std_dir).map_err(|e| e.to_string())?;
     let compile_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    measure(entry_file, compile_ms, out.obj.text.len(), out.obj.fn_symbols.len(), &out.link.exe_bytes, runs)
+    measure(entry_file, compile_ms, out.obj.text.len(), out.obj.fn_symbols.len(), &out.link.exe_bytes, runs, &|_| Ok(String::new()))
 }
 
 /// The report for a program already built: `exe` run once to warm up and then `runs` times
-/// (at least once). A run that does not end with status 0 ends the benchmark.
-pub fn measure(input: &Path, compile_ms: f64, text_bytes: usize, fn_count: usize, exe: &[u8], runs: usize) -> Result<BenchReport, String> {
+/// (at least once), told what `told` gives for its path (`project::files::TOLD`). A run that does not
+/// end with status 0 ends the benchmark.
+pub fn measure(
+    input: &Path,
+    compile_ms: f64,
+    text_bytes: usize,
+    fn_count: usize,
+    exe: &[u8],
+    runs: usize,
+    told: &dyn Fn(&Path) -> Result<String, String>,
+) -> Result<BenchReport, String> {
     let runs = runs.max(1);
-    let mut samples = timed_runs(input, exe, runs)?;
+    let mut samples = timed_runs(input, exe, runs, told)?;
     samples.sort_by(f64::total_cmp);
     Ok(BenchReport {
         compile_ms,
@@ -48,15 +57,16 @@ pub fn measure(input: &Path, compile_ms: f64, text_bytes: usize, fn_count: usize
 
 /// Run a built program once to warm up, then `runs` times, and return how long each of those
 /// took in milliseconds.
-fn timed_runs(input: &Path, exe: &[u8], runs: usize) -> Result<Vec<f64>, String> {
+fn timed_runs(input: &Path, exe: &[u8], runs: usize, told: &dyn Fn(&Path) -> Result<String, String>) -> Result<Vec<f64>, String> {
     let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("bench");
     let exe_path = std::env::temp_dir().join(format!("strata_bench_{stem}_{}.exe", std::process::id()));
     fs::write(&exe_path, exe).map_err(|e| format!("failed to write {}: {e}", exe_path.display()))?;
+    let told = told(&exe_path)?;
     let mut samples = Vec::with_capacity(runs);
     let mut outcome = Ok(());
     for run in 0..=runs {
         let started = Instant::now();
-        let output = Command::new(&exe_path).output();
+        let output = Command::new(&exe_path).env(crate::project::files::TOLD, &told).output();
         let elapsed = started.elapsed().as_secs_f64() * 1000.0;
         match output {
             Err(e) => outcome = Err(format!("failed to execute benchmark: {e}")),

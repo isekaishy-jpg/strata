@@ -1,5 +1,6 @@
 //! Pure-Strata Radiance RGBE (`.hdr`) high-dynamic-range image encoder and decoder.
-//! Supports uncompressed and new-style adaptive RLE scanlines into linear RGB f32 buffers.
+//! Supports uncompressed and new-style adaptive RLE scanlines into linear RGB f32 buffers, in any of the eight
+//! orders that a file may have its pixels in. EXPOSURE lines are passed over, as most programs do.
 use std.str as strings
 use std.math
 use std.mem
@@ -69,7 +70,11 @@ fn parse_uint_at(data: []u8, pos: *i64) -> ?i64 {
     return v
 }
 
-fn find_data_start(data: []u8) -> (HdrInfo, i64) ! HdrErr {
+// Where the pixels are, and in what order: `turned` has columns as its lines, `up` starts at the bottom, and
+// `left` at the right.
+type Layout = { info: HdrInfo, start: i64, turned: bool, up_first: bool, left_first: bool }
+
+fn find_data_start(data: []u8) -> Layout ! HdrErr {
     var lines = strings.lines(data as str)
     let magic = lines.next()
     if magic == null || !(magic == "#?RADIANCE" || magic == "#?RGBE") {
@@ -95,25 +100,26 @@ fn find_data_start(data: []u8) -> (HdrInfo, i64) ! HdrErr {
         return err(HdrErr.InvalidHeader)
     }
     var pos = data.len - lines.rest.len
-    // Parse resolution string `-Y <height> +X <width>\n`
-    if pos + 8 >= data.len || data[pos] != '-' || data[pos + 1] != 'Y' || data[pos + 2] != ' ' {
-        return err(HdrErr.InvalidHeader)
-    }
-    pos += 2
-    let h = parse_uint_at(data, &pos)
-    if h == null || h <= 0 || pos >= data.len || data[pos] != ' ' {
-        return err(HdrErr.InvalidDimensions)
-    }
-    loop pos < data.len && data[pos] == ' ' {
-        pos += 1
-    }
-    if pos + 2 >= data.len || data[pos] != '+' || data[pos + 1] != 'X' || data[pos + 2] != ' ' {
-        return err(HdrErr.InvalidHeader)
-    }
-    pos += 2
-    let w = parse_uint_at(data, &pos)
-    if w == null || w <= 0 {
-        return err(HdrErr.InvalidDimensions)
+    // The two axes, such as `-Y <height> +X <width>\n`. The first is the one from line to line.
+    var turned = false
+    var minus: [2]bool = [false; 2]
+    var sizes: [2]i64 = [0; 2]
+    loop i in 0..2 {
+        if pos + 2 >= data.len || (data[pos] != '-' && data[pos] != '+') || data[pos + 2] != ' ' {
+            return err(HdrErr.InvalidHeader)
+        }
+        if i == 0 { turned = data[pos + 1] == 'X' }
+        if data[pos + 1] != (if turned == (i == 0) { 'X' } else { 'Y' }) { return err(HdrErr.InvalidHeader) }
+        minus[i] = data[pos] == '-'
+        pos += 2
+        let n = parse_uint_at(data, &pos)
+        if n == null || n <= 0 || (i == 0 && (pos >= data.len || data[pos] != ' ')) {
+            return err(HdrErr.InvalidDimensions)
+        }
+        sizes[i] = n
+        loop i == 0 && pos < data.len && data[pos] == ' ' {
+            pos += 1
+        }
     }
     loop pos < data.len && data[pos] == ' ' {
         pos += 1
@@ -125,13 +131,20 @@ fn find_data_start(data: []u8) -> (HdrInfo, i64) ! HdrErr {
         return err(HdrErr.InvalidHeader)
     }
     pos += 1
-    return ok((HdrInfo { width: w as u32, height: h as u32 }, pos))
+    let x = if turned { 0 } else { 1 }
+    return ok(Layout {
+        info: HdrInfo { width: sizes[x] as u32, height: sizes[1 - x] as u32 },
+        start: pos,
+        turned,
+        up_first: !minus[1 - x],
+        left_first: minus[x],
+    })
 }
 
 /// Parse a Radiance `.hdr` header and return its dimensions.
 up fn parse_header(data: []u8) -> HdrInfo ! HdrErr {
-    let (info, _) = try find_data_start(data)
-    return ok(info)
+    let layout = try find_data_start(data)
+    return ok(layout.info)
 }
 
 fn dimension(buf: []u8, offset: i64, value: i64) -> i64 {
@@ -192,10 +205,14 @@ up fn encode_rgbe(width: i64, height: i64, rgb: []f32, alloc: mem.Allocator) -> 
 
 /// Decode a Radiance `.hdr` file (uncompressed or new-style adaptive RLE) into linear RGB f32 (`w * h * 3`).
 up fn decode_rgbf32(data: []u8, alloc: mem.Allocator) -> (HdrInfo, []f32) ! HdrErr {
-    let (info, start) = try find_data_start(data)
-    let w = info.width as i64
-    let h = info.height as i64
-    if w * h > 67108864 {
+    let layout = try find_data_start(data)
+    let info = layout.info
+    let start = layout.start
+    // The length of a line, and how many there are.
+    let w = if layout.turned { info.height as i64 } else { info.width as i64 }
+    let h = if layout.turned { info.width as i64 } else { info.height as i64 }
+    // The largest panoramas that are sold, 16384 by 8192.
+    if w * h > 134217728 {
         return err(HdrErr.InvalidDimensions)
     }
     // Even maximal 127-byte runs require two bytes per channel.
@@ -275,7 +292,11 @@ up fn decode_rgbf32(data: []u8, alloc: mem.Allocator) -> (HdrInfo, []f32) ! HdrE
                 return err(HdrErr.CorruptStream)
             }
             let (rf, gf, bf) = rgbe_to_rgb(scan[x * 4], scan[x * 4 + 1], scan[x * 4 + 2], scan[x * 4 + 3])
-            let di = (y * w + x) * 3
+            var px = if layout.turned { y } else { x }
+            var py = if layout.turned { x } else { y }
+            if layout.left_first { px = info.width as i64 - 1 - px }
+            if layout.up_first { py = info.height as i64 - 1 - py }
+            let di = (py * info.width as i64 + px) * 3
             out[di] = rf
             out[di + 1] = gf
             out[di + 2] = bf
@@ -299,9 +320,7 @@ test "adaptive runs, literal channels, exact extents and failures" {
     let row: [19]u8 = [2, 2, 0, 8, 136, 128, 8, 1, 2, 3, 4, 5, 6, 7, 8, 136, 0, 136, 130]
     mem.copy_bytes(^bytes[header.len], ^row[0], row.len)
     let data = bytes[0..header.len + row.len]
-    let (_, rgb) = decode_rgbf32(data, &testing.alloc) catch {
-        panic("decode")
-    }
+    let (_, rgb) = try decode_rgbf32(data, &testing.alloc)
     defer mem.free_array[f32](&testing.alloc, rgb.ptr, rgb.len)
     assert(rgb[0] == 2.0078125 && rgb[22] == 0.1328125 && rgb[23] == 0.0)
     loop n in 0..data.len {
@@ -328,4 +347,36 @@ test "adaptive runs, literal channels, exact extents and failures" {
     }
     testing.alloc.free(encoded.ptr, encoded.len as u64, 8)
     panic("nonfinite input")
+}
+
+test "every order of the pixels gives the same picture" {
+    // Three by two, where the red of a pixel is its place, from the top left.
+    let orders: [8]str = ["-Y 2 +X 3", "-Y 2 -X 3", "+Y 2 +X 3", "+Y 2 -X 3", "+X 3 -Y 2", "-X 3 -Y 2", "+X 3 +Y 2", "-X 3 +Y 2"]
+    let places: [8][6]u8 = [
+        [1, 2, 3, 4, 5, 6],
+        [3, 2, 1, 6, 5, 4],
+        [4, 5, 6, 1, 2, 3],
+        [6, 5, 4, 3, 2, 1],
+        [1, 4, 2, 5, 3, 6],
+        [3, 6, 2, 5, 1, 4],
+        [4, 1, 5, 2, 6, 3],
+        [6, 3, 5, 2, 4, 1],
+    ]
+    loop k in 0..8 {
+        var bytes: [96]u8 = [0; 96]
+        let header = "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n"
+        mem.copy_bytes(^bytes[0], header.ptr, header.len)
+        mem.copy_bytes(^bytes[header.len], orders[k].ptr, orders[k].len)
+        var at = header.len + orders[k].len
+        bytes[at] = '\n'
+        at += 1
+        loop i in 0..6 {
+            bytes[at + i * 4] = places[k][i]
+            bytes[at + i * 4 + 3] = 136
+        }
+        let (info, rgb) = decode_rgbf32(bytes[0..at + 24], &testing.alloc) catch { panic("refused") }
+        defer mem.free_array[f32](&testing.alloc, rgb.ptr, rgb.len)
+        assert(info.width == 3 && info.height == 2)
+        loop i in 0..6 { assert(rgb[i * 3] == i as f32 + 1.5) }
+    }
 }

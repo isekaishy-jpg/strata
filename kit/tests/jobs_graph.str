@@ -1,0 +1,583 @@
+//! kit.jobs.runtime, gate 4: dependencies (after / when_all), groups, outcomes, failure policy,
+//! registration races, graph pressure, cycles through groups, and cancellation.
+use kit.jobs.runtime as rtm
+use std.atomic
+use std.mem
+use std.sync
+use std.testing
+use std.time
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn rt_with(alloc: mem.Allocator, cfg: rtm.Config) -> *rtm.Runtime {
+    return rtm.Runtime.create(alloc, cfg) catch { panic("runtime did not start") }
+}
+
+fn big(quota: i64, edges: i64) -> rtm.Config {
+    return rtm.Config {
+        budget: 5,
+        high: rtm.ClassConfig { max_tasks: quota },
+        mid: rtm.ClassConfig { max_tasks: quota },
+        low: rtm.ClassConfig { max_tasks: quota },
+        max_edges: edges,
+    }
+}
+
+fn st(r: rtm.Status ! rtm.HandleError) -> rtm.Status {
+    let v = r catch { return rtm.Status.Pending }
+    return v
+}
+
+fn must(r: rtm.Task ! rtm.Reject) -> rtm.Task {
+    let t = r catch { panic("admission refused unexpectedly") }
+    return t
+}
+
+fn reason(r: rtm.Task ! rtm.Reject) -> rtm.Reject {
+    _ = r catch |e| { return e }
+    panic("admitted where a rejection was expected")
+    return rtm.Reject.Full
+}
+
+type Count = { runs: i64 = 0, cleanups: i64 = 0 }
+
+fn run_ok(ctx: *u8, x: *rtm.Exec) -> i64 {
+    _ = atomic.fetch_add[i64](&(ctx as *Count).runs, 1, atomic.Order.AcqRel)
+    return 0
+}
+
+fn run_fail(ctx: *u8, x: *rtm.Exec) -> i64 {
+    _ = atomic.fetch_add[i64](&(ctx as *Count).runs, 1, atomic.Order.AcqRel)
+    return 5
+}
+
+fn cleanup(ctx: *u8) {
+    _ = atomic.fetch_add[i64](&(ctx as *Count).cleanups, 1, atomic.Order.AcqRel)
+}
+
+fn d_ok(c: *Count) -> rtm.Desc { return rtm.Desc { run: run_ok, ctx: c as *u8, cleanup: cleanup } }
+fn d_fail(c: *Count) -> rtm.Desc { return rtm.Desc { run: run_fail, ctx: c as *u8, cleanup: cleanup } }
+
+type Gate = { entered: sync.Event = sync.Event {}, open: sync.Event = sync.Event {} }
+
+fn gate_body(ctx: *u8, x: *rtm.Exec) -> i64 {
+    let g = ctx as *Gate
+    g.entered.set()
+    g.open.wait()
+    return 0
+}
+
+fn one(t: rtm.Task) -> [1]rtm.Dep { return [rtm.Dep.OnTask(t)] }
+
+// Waits (bounded) until nothing admitted is left unsettled
+fn quiesce(r: *rtm.Runtime) {
+    var spins: i64 = 0
+    loop r.counts().live > 0 {
+        time.sleep_ms(1)
+        spins += 1
+        if spins > 10000 { panic("runtime did not go quiet within 10 s") }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shapes
+// ---------------------------------------------------------------------------
+
+fn add_inputs(ctx: *u8, x: *rtm.Exec) -> i64 {
+    var sum: u64 = 0
+    loop k in 0..x.input_count() { sum += x.input(k).value }
+    x.set_value(sum)
+    return 0
+}
+
+fn give(ctx: *u8, x: *rtm.Exec) -> i64 {
+    x.set_value(ctx as u64)
+    return 0
+}
+
+test "chain and diamond: values flow through inputs; AllSuccess suppresses downstream of a failure, cleanup once each" {
+    let r = rt_with(&testing.alloc, big(64, 64))
+    // A(1) -> B (sum = 1) -> C (sum = 1)
+    let a = must(r.try_spawn(rtm.Class.Mid, rtm.Desc { run: give, ctx: 1 as *u8 }))
+    let da = one(a)
+    let b = must(r.after(rtm.Class.Mid, rtm.Desc { run: add_inputs }, da[0..1], rtm.Policy.AllSuccess))
+    let db = one(b)
+    let c = must(r.after(rtm.Class.High, rtm.Desc { run: add_inputs }, db[0..1], rtm.Policy.AllSuccess))
+    assert(st(r.wait(c)) == rtm.Status.Succeeded)
+    let oc = try r.take(c)
+    assert(oc.value == 1)
+    // Diamond: A2(2), A3(3) -> D(AllSettled) sums 5
+    let a2 = must(r.try_spawn(rtm.Class.Mid, rtm.Desc { run: give, ctx: 2 as *u8 }))
+    let a3 = must(r.try_spawn(rtm.Class.Low, rtm.Desc { run: give, ctx: 3 as *u8 }))
+    let dd = [rtm.Dep.OnTask(a2), rtm.Dep.OnTask(a3)]
+    let d = must(r.when_all(rtm.Class.Mid, rtm.Desc { run: add_inputs }, dd[0..2]))
+    assert(st(r.wait(d)) == rtm.Status.Succeeded)
+    assert((try r.take(d)).value == 5)
+    // Failure: F fails -> G (AllSuccess) and H (after G) are PrereqFailed, never run, cleaned once
+    var cf = Count {}
+    var cg = Count {}
+    var ch = Count {}
+    let f = must(r.try_spawn(rtm.Class.Mid, d_fail(&cf)))
+    let df = one(f)
+    let g = must(r.after(rtm.Class.Mid, d_ok(&cg), df[0..1], rtm.Policy.AllSuccess))
+    let dg = one(g)
+    let h = must(r.after(rtm.Class.Mid, d_ok(&ch), dg[0..1], rtm.Policy.AllSuccess))
+    assert(st(r.wait(h)) == rtm.Status.PrereqFailed)
+    assert(st(r.wait(g)) == rtm.Status.PrereqFailed && st(r.wait(f)) == rtm.Status.Failed)
+    assert(cf.runs == 1 && cf.cleanups == 1 && cg.runs == 0 && cg.cleanups == 1 && ch.runs == 0 && ch.cleanups == 1)
+    // AllSettled after a failure still runs, and sees the failed input
+    var cs = Count {}
+    let s2 = must(r.when_all(rtm.Class.Mid, d_ok(&cs), df[0..1]))
+    assert(st(r.wait(s2)) == rtm.Status.Succeeded && cs.runs == 1)
+    let ts = [a, b, c, a2, a3, d, f, g, h, s2]
+    loop k in 0..10 { assert(r.release(ts[k])) }
+    quiesce(r)
+    assert(r.counts().edges_in_use == 0)
+    assert(r.destroy())
+}
+
+test "1,000-way fan-out and 1,000-way fan-in run every task exactly once and free every edge" {
+    let r = rt_with(&testing.alloc, big(2100, 2100))
+    var c = Count {}
+    var g = Gate {}
+    let root = must(r.try_spawn(rtm.Class.Mid, rtm.Desc { run: gate_body, ctx: (&g) as *u8 }))
+    assert(g.entered.wait_ms(3000))
+    let dr = one(root)
+    let outs = mem.alloc_array[rtm.Task](&testing.alloc, 1000)
+    let ins = mem.alloc_array[rtm.Dep](&testing.alloc, 1000)
+    loop k in 0..1000 {
+        outs[k] = must(r.after(if k % 2 == 0 { rtm.Class.Mid } else { rtm.Class.High }, d_ok(&c), dr[0..1], rtm.Policy.AllSuccess))
+        ins[k] = rtm.Dep.OnTask(outs[k])
+    }
+    var cin = Count {}
+    let sink = must(r.after(rtm.Class.Low, rtm.Desc { run: add_inputs }, ins[0..1000], rtm.Policy.AllSuccess))
+    assert(c.runs == 0)                 // everything waits on the gated root
+    assert(r.counts().edges_in_use == 2000)
+    g.open.set()
+    assert(st(r.wait(sink)) == rtm.Status.Succeeded)
+    assert(c.runs == 1000 && c.cleanups == 1000)
+    _ = cin
+    loop k in 0..1000 { assert(r.release(outs[k])) }
+    assert(r.release(root))
+    assert(r.release(sink))
+    quiesce(r)
+    let n = r.counts()
+    assert(n.edges_in_use == 0 && n.records_in_use[0] == 0 && n.records_in_use[1] == 0 && n.records_in_use[2] == 0)
+    mem.free_array[rtm.Task](&testing.alloc, outs, 1000)
+    mem.free_array[rtm.Dep](&testing.alloc, ins, 1000)
+    assert(r.destroy())
+}
+
+test "a 10,000-long chain runs in order and frees without recursion when its last handle goes" {
+    let r = rt_with(&testing.alloc, rtm.Config { budget: 3, mid: rtm.ClassConfig { max_tasks: 10001 }, max_edges: 10001 })
+    var g = Gate {}
+    var prev = must(r.try_spawn(rtm.Class.Mid, rtm.Desc { run: gate_body, ctx: (&g) as *u8 }))
+    let first = prev
+    loop k in 0..10000 {
+        let dp = one(prev)
+        let next = must(r.after(rtm.Class.Mid, rtm.Desc { run: add_inputs }, dp[0..1], rtm.Policy.AllSuccess))
+        if k > 0 { assert(r.release(prev)) } // only the newest handle (and the first) stays
+        prev = next
+    }
+    g.open.set()
+    assert(st(r.wait(prev)) == rtm.Status.Succeeded)
+    assert(r.release(first))
+    assert(r.release(prev)) // frees the whole chain through the worklist
+    quiesce(r)
+    let n = r.counts()
+    assert(n.records_in_use[1] == 0 && n.edges_in_use == 0)
+    assert(r.destroy())
+}
+
+test "edge capacity one short: Full (TooLarge if it could never fit), nothing admitted, no edge credit leaked, ownership kept" {
+    let r = rt_with(&testing.alloc, big(64, 10))
+    var c = Count {}
+    var ts = [rtm.Task {}; 11]
+    var deps = [rtm.Dep.OnTask(rtm.Task {}); 11]
+    loop k in 0..11 { ts[k] = must(r.try_spawn(rtm.Class.Mid, d_ok(&c))); deps[k] = rtm.Dep.OnTask(ts[k]) }
+    quiesce(r)
+    var cx = Count {}
+    assert(reason(r.after(rtm.Class.Mid, d_ok(&cx), deps[0..11], rtm.Policy.AllSuccess)) == rtm.Reject.TooLarge)
+    // one edge held by a dependent of a gated task leaves 9 of 10
+    var gate = Gate {}
+    let held = must(r.try_spawn(rtm.Class.High, rtm.Desc { run: gate_body, ctx: (&gate) as *u8 }))
+    assert(gate.entered.wait_ms(3000))
+    let dh = one(held)
+    let holder = must(r.after(rtm.Class.High, d_ok(&c), dh[0..1], rtm.Policy.AllSuccess))
+    let before = r.counts()
+    assert(before.edges_in_use == 1)
+    assert(reason(r.after(rtm.Class.Mid, d_ok(&cx), deps[0..10], rtm.Policy.AllSuccess)) == rtm.Reject.Full)
+    let after = r.counts()
+    assert(after.edges_in_use == 1 && after.admitted == before.admitted && after.live == before.live)
+    assert(cx.runs == 0 && cx.cleanups == 0)
+    // the edge comes back once the holder settles and is released; then exactly 10 fit
+    gate.open.set()
+    _ = r.wait(holder)
+    _ = r.release(holder)
+    _ = r.release(held)
+    quiesce(r)
+    assert(r.counts().edges_in_use == 0)
+    let ok_t = must(r.after(rtm.Class.Mid, d_ok(&cx), deps[0..10], rtm.Policy.AllSuccess))
+    assert(st(r.wait(ok_t)) == rtm.Status.Succeeded && cx.runs == 1 && cx.cleanups == 1)
+    _ = r.release(ok_t)
+    loop k in 0..11 { _ = r.release(ts[k]) }
+    quiesce(r)
+    assert(r.counts().edges_in_use == 0)
+    assert(r.destroy())
+}
+
+var DROPPED: i64 = 0
+
+fn count_drop(p: ^u8, n: i64) { _ = atomic.fetch_add[i64](&DROPPED, n, atomic.Order.AcqRel) }
+
+fn with_payload(ctx: *u8, x: *rtm.Exec) -> i64 {
+    x.set_payload(^(ctx as ^u8)[0], 1, count_drop)
+    return 0
+}
+
+test "bug438 every payload of a chain freed at once is dropped once, and its records are free again" {
+    let r = rt_with(&testing.alloc, big(100, 100))
+    var byte: u8 = 0
+    DROPPED = 0
+    loop round in 1..4 {
+        var last = must(r.try_spawn(rtm.Class.Mid, rtm.Desc { run: with_payload, ctx: &byte }))
+        loop k in 1..100 {
+            let d = one(last)
+            let next = must(r.after(rtm.Class.Mid, rtm.Desc { run: with_payload, ctx: &byte }, d[0..1], rtm.Policy.AllSuccess))
+            _ = r.release(last)
+            last = next
+        }
+        assert(st(r.wait(last)) == rtm.Status.Succeeded)
+        quiesce(r)
+        assert(r.release(last))
+        assert(atomic.load[i64](&DROPPED, atomic.Order.Acquire) == round * 100 && r.counts().records_in_use[1] == 0)
+    }
+    assert(r.destroy())
+}
+
+test "bug439 a runtime with no edges refuses a prerequisite" {
+    let r = rt_with(&testing.alloc, big(8, 0))
+    var c = Count {}
+    let a = must(r.try_spawn(rtm.Class.Mid, d_ok(&c)))
+    let da = one(a)
+    assert(reason(r.after(rtm.Class.Mid, d_ok(&c), da[0..1], rtm.Policy.AllSettled)) == rtm.Reject.TooLarge)
+    let free = must(r.after(rtm.Class.Mid, d_ok(&c), da[0..0], rtm.Policy.AllSettled))
+    assert(st(r.wait(free)) == rtm.Status.Succeeded && r.counts().edges_in_use == 0)
+    _ = r.release(a); _ = r.release(free)
+    assert(r.destroy())
+}
+
+type GroupWait = { rt: *rtm.Runtime, g: rtm.Group, stale: bool = false, going: sync.Event }
+
+fn wait_for_group(arg: *u8) -> u32 {
+    let w = arg as *GroupWait
+    w.going.set()
+    let _ = w.rt.group_wait(w.g) catch |e| { w.stale = e == rtm.HandleError.Stale; rtm.GroupCounts {} }
+    return 0
+}
+
+test "bug440 a group released while another thread waits for it ends the wait" {
+    let r = rt_with(&testing.alloc, big(8, 4))
+    var gate = Gate {}
+    let g = try r.group_open()
+    let t = must(r.try_spawn(rtm.Class.Mid, rtm.Desc { run: gate_body, ctx: (&gate) as *u8, group: g }))
+    assert(gate.entered.wait_ms(3000) && r.group_seal(g))
+    var w = GroupWait { rt: r, g: g, going: sync.Event {} }
+    var th = sync.spawn(wait_for_group, (&w) as *u8)
+    assert(w.going.wait_ms(3000))
+    time.sleep_ms(20)
+    assert(r.group_release(g))
+    gate.open.set()
+    th.join()
+    assert(w.stale)
+    _ = r.wait(t); _ = r.release(t)
+    assert(r.destroy())
+}
+
+// ---------------------------------------------------------------------------
+// Registration races
+// ---------------------------------------------------------------------------
+
+type Racer = { rt: *rtm.Runtime, prod: rtm.Task, c: *Count, made: [64]rtm.Task, n: i64 = 0, go: *sync.Event }
+
+fn register_many(arg: *u8) -> u32 {
+    let rc = arg as *Racer
+    rc.go.wait()
+    let dp = one(rc.prod)
+    loop k in 0..64 {
+        rc.made[k] = must(rc.rt.after(rtm.Class.High, d_ok(rc.c), dp[0..1], rtm.Policy.AllSuccess))
+        rc.n += 1
+    }
+    return 0
+}
+
+test "successors registered before, during and after their producer completes each run exactly once" {
+    let r = rt_with(&testing.alloc, big(1200, 1200))
+    loop round in 0..20 {
+        var c = Count {}
+        var g = Gate {}
+        let prod = must(r.try_spawn(rtm.Class.Mid, rtm.Desc { run: gate_body, ctx: (&g) as *u8 }))
+        assert(g.entered.wait_ms(3000))
+        let dp = one(prod)
+        // before: registered while the producer is held
+        var before = [rtm.Task {}; 16]
+        loop k in 0..16 { before[k] = must(r.after(rtm.Class.Mid, d_ok(&c), dp[0..1], rtm.Policy.AllSuccess)) }
+        // during: four threads register while the producer is released
+        var go = sync.Event {}
+        var racers = [Racer { rt: r, prod: prod, c: &c, made: [rtm.Task {}; 64], go: &go }; 4]
+        var th = [sync.Thread { handle: null }; 4]
+        loop k in 0..4 { racers[k] = Racer { rt: r, prod: prod, c: &c, made: [rtm.Task {}; 64], go: &go }; th[k] = sync.spawn(register_many, (&racers[k]) as *u8) }
+        go.set()
+        g.open.set()
+        loop k in 0..4 { th[k].join() }
+        _ = r.wait(prod)
+        // after: the producer already published
+        var after = [rtm.Task {}; 16]
+        loop k in 0..16 { after[k] = must(r.after(rtm.Class.Mid, d_ok(&c), dp[0..1], rtm.Policy.AllSuccess)) }
+        loop k in 0..16 { _ = r.wait(before[k]); _ = r.wait(after[k]) }
+        loop k in 0..4 { loop j in 0..64 { _ = r.wait(racers[k].made[j]) } }
+        assert(c.runs == 16 + 4 * 64 + 16 && c.cleanups == c.runs)
+        loop k in 0..16 { _ = r.release(before[k]); _ = r.release(after[k]) }
+        loop k in 0..4 { loop j in 0..64 { _ = r.release(racers[k].made[j]) } }
+        _ = r.release(prod)
+    }
+    quiesce(r)
+    assert(r.counts().edges_in_use == 0)
+    assert(r.destroy())
+}
+
+// ---------------------------------------------------------------------------
+// Invalid prerequisites
+// ---------------------------------------------------------------------------
+
+test "stale, foreign, duplicate and open-group prerequisites are refused with no residue" {
+    let r = rt_with(&testing.alloc, big(64, 64))
+    let other = rt_with(&testing.alloc, big(8, 8))
+    var c = Count {}
+    let a = must(r.try_spawn(rtm.Class.Mid, d_ok(&c)))
+    let gone = must(r.try_spawn(rtm.Class.Mid, d_ok(&c)))
+    _ = r.wait(gone)
+    assert(r.release(gone))
+    let foreign = must(other.try_spawn(rtm.Class.Mid, d_ok(&c)))
+    let og = try r.group_open()
+    var cx = Count {}
+    let before = r.counts()
+    let d_stale = one(gone)
+    let d_foreign = one(foreign)
+    let d_dup = [rtm.Dep.OnTask(a), rtm.Dep.OnTask(a)]
+    let d_open = [rtm.Dep.OnGroup(og)]
+    assert(reason(r.after(rtm.Class.Mid, d_ok(&cx), d_stale[0..1], rtm.Policy.AllSuccess)) == rtm.Reject.InvalidDependency)
+    assert(reason(r.after(rtm.Class.Mid, d_ok(&cx), d_foreign[0..1], rtm.Policy.AllSuccess)) == rtm.Reject.InvalidDependency)
+    assert(reason(r.after(rtm.Class.Mid, d_ok(&cx), d_dup[0..2], rtm.Policy.AllSuccess)) == rtm.Reject.InvalidDependency)
+    assert(reason(r.after(rtm.Class.Mid, d_ok(&cx), d_open[0..1], rtm.Policy.AllSuccess)) == rtm.Reject.InvalidDependency)
+    let n = r.counts()
+    assert(n.admitted == before.admitted && n.edges_in_use == before.edges_in_use)
+    assert(cx.runs == 0 && cx.cleanups == 0)
+    _ = r.wait(a)
+    _ = r.release(a)
+    assert(r.group_release(og))
+    _ = other.wait(foreign)
+    _ = other.release(foreign)
+    assert(other.destroy())
+    assert(r.destroy())
+}
+
+// ---------------------------------------------------------------------------
+// Groups
+// ---------------------------------------------------------------------------
+
+test "groups: empty sealed group succeeds at once; additions after seal refused; rejected joins not counted; outcomes" {
+    let r = rt_with(&testing.alloc, rtm.Config { budget: 3, mid: rtm.ClassConfig { max_tasks: 6 }, max_edges: 64 })
+    // empty sealed group completes immediately; a dependent on it runs
+    let e = try r.group_open()
+    assert(r.group_seal(e))
+    var c = Count {}
+    let de = [rtm.Dep.OnGroup(e)]
+    let after_e = must(r.after(rtm.Class.Mid, d_ok(&c), de[0..1], rtm.Policy.AllSuccess))
+    assert(st(r.wait(after_e)) == rtm.Status.Succeeded)
+    let ec = try r.group_wait(e)
+    assert(ec.state == rtm.GroupState.Settled && ec.total == 0)
+    // a group with one success and one failure
+    let g = try r.group_open()
+    var cg = Count {}
+    var gate = Gate {}
+    let m1 = must(r.try_spawn(rtm.Class.Mid, rtm.Desc { run: gate_body, ctx: (&gate) as *u8, group: g }))
+    let m2 = must(r.try_spawn(rtm.Class.Mid, rtm.Desc { run: run_fail, ctx: (&cg) as *u8, cleanup: cleanup, group: g }))
+    assert(gate.entered.wait_ms(3000))
+    // fill Mid's quota, then a rejected join must not change the member count
+    var fill = [rtm.Task {}; 6]
+    var nf: i64 = 0
+    loop {
+        let t = r.try_spawn(rtm.Class.Mid, d_ok(&c)) catch { break }
+        fill[nf] = t
+        nf += 1
+    }
+    var cr = Count {}
+    assert(reason(r.try_spawn(rtm.Class.Mid, rtm.Desc { run: run_ok, ctx: (&cr) as *u8, group: g })) == rtm.Reject.Full)
+    assert((try r.group_counts(g)).total == 2)
+    assert(r.group_seal(g))
+    assert(reason(r.try_spawn(rtm.Class.High, rtm.Desc { run: run_ok, ctx: (&cr) as *u8, group: g })) == rtm.Reject.InvalidGroup)
+    let dg = [rtm.Dep.OnGroup(g)]
+    var cok = Count {}
+    var cset = Count {}
+    let need_ok = must(r.after(rtm.Class.High, d_ok(&cok), dg[0..1], rtm.Policy.AllSuccess))
+    let settled = must(r.when_all(rtm.Class.High, rtm.Desc { run: group_reader, ctx: (&cset) as *u8 }, dg[0..1]))
+    gate.open.set()
+    let gc = try r.group_wait(g)
+    assert(gc.total == 2 && gc.succeeded == 1 && gc.failed == 1 && gc.pending == 0)
+    assert(st(r.wait(need_ok)) == rtm.Status.PrereqFailed && cok.runs == 0 && cok.cleanups == 1)
+    assert(st(r.wait(settled)) == rtm.Status.Succeeded)
+    assert((try r.take(settled)).value == 2 * 100 + 1) // total 2, 1 not succeeded
+    assert(cr.runs == 0)
+    let all = [after_e, m1, m2, need_ok, settled]
+    loop k in 0..5 { _ = r.release(all[k]) }
+    loop k in 0..nf { _ = r.wait(fill[k]); _ = r.release(fill[k]) }
+    assert(r.group_release(e) && r.group_release(g))
+    quiesce(r)
+    assert(r.counts().groups_in_use == 0)
+    assert(r.destroy())
+}
+
+fn group_reader(ctx: *u8, x: *rtm.Exec) -> i64 {
+    let v = x.input(0)
+    assert(v.is_group)
+    x.set_value((v.group_total * 100 + v.group_failed) as u64)
+    return 0
+}
+
+test "cycles through groups are impossible: a member cannot depend on its own group, directly or indirectly" {
+    let r = rt_with(&testing.alloc, big(32, 32))
+    var c = Count {}
+    let g = try r.group_open()
+    // direct: depending on an open group (one's own) is refused before anything runs
+    let dg = [rtm.Dep.OnGroup(g)]
+    assert(reason(r.after(rtm.Class.Mid, rtm.Desc { run: run_ok, ctx: (&c) as *u8, group: g }, dg[0..1], rtm.Policy.AllSuccess)) == rtm.Reject.InvalidDependency)
+    // indirect: X depends on member Y of g; once g is sealed (needed to depend on it), nothing new
+    // can join g, so no member can ever (transitively) wait on g
+    let y = must(r.try_spawn(rtm.Class.Mid, rtm.Desc { run: run_ok, ctx: (&c) as *u8, group: g }))
+    let dy = one(y)
+    let x = must(r.after(rtm.Class.Mid, rtm.Desc { run: run_ok, ctx: (&c) as *u8, group: g }, dy[0..1], rtm.Policy.AllSuccess))
+    assert(r.group_seal(g))
+    assert(reason(r.after(rtm.Class.Mid, rtm.Desc { run: run_ok, ctx: (&c) as *u8, group: g }, dg[0..1], rtm.Policy.AllSuccess)) == rtm.Reject.InvalidGroup)
+    let gc = try r.group_wait(g)
+    assert(gc.total == 2 && gc.succeeded == 2 && c.runs == 2)
+    _ = r.release(x)
+    _ = r.release(y)
+    assert(r.group_release(g))
+    assert(r.destroy())
+}
+
+test "a group released while open settles later and its record is reused; members are never run inline" {
+    let r = rt_with(&testing.alloc, rtm.Config { budget: 3, mid: rtm.ClassConfig { max_tasks: 2 }, max_groups: 1 })
+    loop round in 0..50 {
+        let g = try r.group_open()
+        var gate = Gate {}
+        let m = must(r.try_spawn(rtm.Class.Mid, rtm.Desc { run: gate_body, ctx: (&gate) as *u8, group: g }))
+        assert(gate.entered.wait_ms(3000))
+        var c = Count {}
+        let fill = must(r.try_spawn(rtm.Class.Mid, d_ok(&c)))   // queued: Mid is now at its quota of 2
+        var cs = Count {}
+        let dsc = rtm.Desc { run: run_ok, ctx: (&cs) as *u8, elig: rtm.Eligibility.CallerSafe, group: g }
+        match r.submit_or_run(rtm.Class.Mid, dsc) {
+            rtm.Submitted.Rejected(why) => assert(why == rtm.Reject.Full),
+            _ => panic("a group member was run inline or admitted over quota"),
+        }
+        assert(cs.runs == 0)
+        assert(r.group_release(g))   // still open with a running member
+        gate.open.set()
+        _ = r.wait(m)
+        _ = r.wait(fill)
+        _ = r.release(m)
+        _ = r.release(fill)
+        quiesce(r)
+    }
+    assert(r.counts().groups_in_use == 0)
+    assert(r.destroy())
+}
+
+// ---------------------------------------------------------------------------
+// Cancellation
+// ---------------------------------------------------------------------------
+
+fn poll_until_cancelled(ctx: *u8, x: *rtm.Exec) -> i64 {
+    let g = ctx as *Gate
+    g.entered.set()
+    loop !x.cancelled() { atomic.spin_hint() }
+    return rtm.CANCELLED
+}
+
+test "cancel a waiting dependent and a whole group: suppressed members clean up once, running ones see it, downstream policy holds" {
+    let r = rt_with(&testing.alloc, rtm.Config { budget: 3, high: rtm.ClassConfig { workers: 1 }, mid: rtm.ClassConfig { workers: 1 }, low: rtm.ClassConfig { workers: 1 }, max_edges: 64 })
+    var gate = Gate {}
+    let prod = must(r.try_spawn(rtm.Class.Mid, rtm.Desc { run: gate_body, ctx: (&gate) as *u8 }))
+    assert(gate.entered.wait_ms(3000))
+    var cw = Count {}
+    var cd = Count {}
+    let dp = one(prod)
+    let waiting = must(r.after(rtm.Class.High, d_ok(&cw), dp[0..1], rtm.Policy.AllSuccess))
+    let dw = one(waiting)
+    let down = must(r.after(rtm.Class.High, d_ok(&cd), dw[0..1], rtm.Policy.AllSuccess))
+    assert(r.cancel(waiting) == rtm.CancelResult.Suppressed)
+    gate.open.set()
+    assert(st(r.wait(waiting)) == rtm.Status.Cancelled && cw.runs == 0 && cw.cleanups == 1)
+    assert(st(r.wait(down)) == rtm.Status.PrereqFailed && cd.runs == 0 && cd.cleanups == 1)
+    // group: one member running (polls), several queued behind a parked Low worker
+    let g = try r.group_open()
+    var pg = Gate {}
+    let runner = must(r.try_spawn(rtm.Class.High, rtm.Desc { run: poll_until_cancelled, ctx: (&pg) as *u8, group: g }))
+    assert(pg.entered.wait_ms(3000))
+    var park = Gate {}
+    let parked = must(r.try_spawn(rtm.Class.Low, rtm.Desc { run: gate_body, ctx: (&park) as *u8 }))
+    assert(park.entered.wait_ms(3000))
+    var cq = Count {}
+    var queued = [rtm.Task {}; 5]
+    loop k in 0..5 { queued[k] = must(r.try_spawn(rtm.Class.Low, rtm.Desc { run: run_ok, ctx: (&cq) as *u8, cleanup: cleanup, group: g })) }
+    assert(r.group_seal(g))
+    assert(r.group_cancel(g))
+    park.open.set()
+    let gc = try r.group_wait(g)
+    assert(gc.total == 6 && gc.cancelled == 6)
+    assert(cq.runs == 0 && cq.cleanups == 5)
+    let all = [prod, waiting, down, runner, parked]
+    loop k in 0..5 { _ = r.release(all[k]); _ = r.release(queued[k]) }
+    assert(r.group_release(g))
+    assert(r.destroy())
+}
+
+type CancelRace = { rt: *rtm.Runtime, t: rtm.Task, go: *sync.Event }
+
+fn cancel_now(arg: *u8) -> u32 {
+    let cr = arg as *CancelRace
+    cr.go.wait()
+    _ = cr.rt.cancel(cr.t)
+    return 0
+}
+
+test "a cancel racing the last prerequisite: exactly one cleanup and one defined outcome, 300 rounds" {
+    let r = rt_with(&testing.alloc, big(64, 64))
+    var cancelled: i64 = 0
+    var ran: i64 = 0
+    loop round in 0..300 {
+        var gate = Gate {}
+        let prod = must(r.try_spawn(rtm.Class.Mid, rtm.Desc { run: gate_body, ctx: (&gate) as *u8 }))
+        assert(gate.entered.wait_ms(3000))
+        var c = Count {}
+        let dp = one(prod)
+        let t = must(r.after(rtm.Class.High, d_ok(&c), dp[0..1], rtm.Policy.AllSuccess))
+        var go = sync.Event {}
+        var cr = CancelRace { rt: r, t: t, go: &go }
+        let th = sync.spawn(cancel_now, (&cr) as *u8)
+        go.set()
+        gate.open.set()
+        th.join()
+        let s = st(r.wait(t))
+        assert(c.cleanups == 1)
+        if s == rtm.Status.Cancelled { assert(c.runs == 0); cancelled += 1 } else { assert(s == rtm.Status.Succeeded && c.runs == 1); ran += 1 }
+        _ = r.release(t)
+        _ = r.release(prod)
+    }
+    assert(cancelled + ran == 300)
+    assert(r.destroy())
+}

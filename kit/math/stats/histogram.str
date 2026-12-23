@@ -1,0 +1,584 @@
+//! How long something took, a million times over, in a little fixed memory: a `Histogram` counts whole
+//! numbers from 0 up, nanoseconds most often, and gives any share of them, the middle one or the
+//! slowest in ten thousand, within an error stated when it is made.
+//!
+//! ```
+//! var h = histogram.Histogram.new(&mem.heap, 0.01)    // right to 1 in 100
+//! defer h.free()
+//! loop frame in 0..100000 {
+//!     let began = time.now_ns()
+//!     draw(frame)
+//!     h.add(time.now_ns() - began)
+//! }
+//! if h.at(0.99) |slow| { fmt.println("one frame in a hundred took {} ns or more", slow) }
+//! fmt.println("{} of {} missed the screen", h.over(16666667), h.count)
+//! ```
+//!
+//! Each number is counted in a step whose width grows with it, so the error is a share of the number
+//! and not an amount. The least, the most, the sum and the count are exact. One right to 1 in 100
+//! takes 30 KB however much it is given, one right to 1 in 1000 takes 225 KB. Adding a number is a
+//! few instructions and no memory is asked for.
+//!
+//! Threads keep one each and `add_all` puts them together, which gives what one would that had been
+//! given everything. `write` and `read` keep one as text.
+
+use std.algo
+use std.bits
+use std.io
+use std.mem
+use std.num
+use std.str as text
+use std.u128
+test use std.fmt
+test use std.rand
+test use std.sort
+test use std.testing
+
+/// Why two do not go together, or a text is not read.
+up type HistogramErr =
+    /// Made with another error, so that their steps are not the same.
+    | OtherSteps
+    /// Not what `write` wrote: the line, counted from 1.
+    | BadText(i64)
+
+up type Histogram = {
+    alloc: mem.Allocator,
+    /// How many numbers of each step there are.
+    counts: []i64,
+    /// Each doubling is cut into `1 << fine` steps.
+    fine: i64,
+    /// How many numbers there are.
+    count: i64 = 0,
+    /// The least and the most of them; 0 when there are none.
+    least: i64 = 0,
+    most: i64 = 0,
+    sum: u128.U128 = u128.U128 { lo: 0, hi: 0 },
+}
+
+// The step `v`, not below 0, is counted in. Numbers below `2 << fine` have one each.
+fn step_of(fine: i64, v: i64) -> i64 {
+    let shift = 63 - fine - bits.clz(v as u64 | (1 as u64) << fine)
+    return (shift << fine) + (v >> shift)
+}
+
+// The least number of a step, and how many numbers it holds.
+fn step_at(fine: i64, step: i64) -> (i64, i64) {
+    if step < 2 << fine {
+        return (step, 1)
+    }
+    let shift = (step >> fine) - 1
+    return ((step - (shift << fine)) << shift, 1 << shift)
+}
+
+fn empty(alloc: mem.Allocator, fine: i64) -> Histogram {
+    let steps = (64 - fine) << fine
+    let counts = mem.alloc_array[i64](alloc, steps)[0..steps]
+    algo.fill(counts, 0)
+    return Histogram { alloc, counts, fine }
+}
+
+/// An empty one whose answers are within `within` of the truth, as a share of it: 0.01 for 1 in 100.
+/// From 0.0001 to 0.25; its memory grows as `within` shrinks.
+up fn Histogram.new(alloc: mem.Allocator, within: f64) -> Histogram {
+    if !(within >= 0.0001 && within <= 0.25) {
+        panic("Histogram.new: `within` is from 0.0001 to 0.25")
+    }
+    var fine: i64 = 1
+    var error = 0.25
+    loop error > within {
+        fine += 1
+        error *= 0.5
+    }
+    return empty(alloc, fine)
+}
+
+/// Give the memory back.
+up fn Histogram.free(h: *Histogram) {
+    mem.free_array[i64](h.alloc, h.counts.ptr, h.counts.len)
+    h.counts = h.counts[0..0]
+    h.count = 0
+}
+
+/// Forget every number, keeping the memory.
+up fn Histogram.clear(h: *Histogram) {
+    algo.fill(h.counts, 0)
+    h.count = 0
+    h.least = 0
+    h.most = 0
+    h.sum = u128.U128.zero()
+}
+
+/// Count `v` as `n` numbers. One below 0, as from a clock put back, counts as 0.
+up fn Histogram.add_many(h: *Histogram, v: i64, n: i64) {
+    if n <= 0 {
+        return
+    }
+    let v = if v < 0 { 0 } else { v }
+    h.counts[step_of(h.fine, v)] += n
+    if h.count == 0 || v < h.least {
+        h.least = v
+    }
+    if v > h.most {
+        h.most = v
+    }
+    h.count += n
+    h.sum = h.sum.add(u128.U128.mul_u64(v as u64, n as u64))
+}
+
+/// Count `v`. One below 0, as from a clock put back, counts as 0.
+up fn Histogram.add(h: *Histogram, v: i64) {
+    h.add_many(v, 1)
+}
+
+/// The number that `share` of them, from 0 to 1, are no greater than: 0.5 for the middle one, 0.9999
+/// for the slowest in ten thousand; null when there are none. Within the error the histogram was made
+/// with; the least and the most, as at 0 and 1, exactly.
+up fn Histogram.at(h: *Histogram, share: f64) -> ?i64 {
+    if h.count == 0 {
+        return null
+    }
+    // Which it is in their order, from 1: the first that is so great a share of them.
+    let n = h.count as f64
+    var place = h.count
+    if share < 1.0 {
+        place = if share > 0.0 { (share * n) as i64 } else { 1 }
+        loop place < h.count && place as f64 / n < share {
+            place += 1
+        }
+    }
+    if place <= 1 {
+        return h.least
+    }
+    if place >= h.count {
+        return h.most
+    }
+    var before: i64 = 0
+    loop step, c in h.counts {
+        before += c
+        if before >= place {
+            let (low, width) = step_at(h.fine, step)
+            let middle = low + (width - 1) / 2
+            return if middle < h.least { h.least } else if middle > h.most { h.most } else { middle }
+        }
+    }
+    return h.most
+}
+
+/// How many are above `limit`. One nearer to it than the histogram's error may be counted as not.
+up fn Histogram.over(h: *Histogram, limit: i64) -> i64 {
+    if h.count == 0 || limit >= h.most {
+        return 0
+    }
+    if limit < h.least {
+        return h.count
+    }
+    var n: i64 = 0
+    loop c in h.counts[step_of(h.fine, limit) + 1..] {
+        n += c
+    }
+    return n
+}
+
+/// Their mean, null when there are none. Not touched by the histogram's error.
+up fn Histogram.mean(h: *Histogram) -> ?f64 {
+    if h.count == 0 {
+        return null
+    }
+    return (h.sum.hi as f64 * 18446744073709551616.0 + h.sum.lo as f64) / h.count as f64
+}
+
+/// Count all that `from` has counted as well: what `h` is after is what it would be had it been given
+/// both. The two must have been made with errors that come to the same steps.
+up fn Histogram.add_all(h: *Histogram, from: *Histogram) -> void ! HistogramErr {
+    if h.fine != from.fine {
+        return err(HistogramErr.OtherSteps)
+    }
+    if from.count == 0 {
+        return ok()
+    }
+    loop step, c in from.counts {
+        h.counts[step] += c
+    }
+    if h.count == 0 || from.least < h.least {
+        h.least = from.least
+    }
+    if from.most > h.most {
+        h.most = from.most
+    }
+    h.count += from.count
+    h.sum = h.sum.add(from.sum)
+    return ok()
+}
+
+/// Write it as text, a line for each step that has any: `read` gives it back.
+up fn Histogram.write(h: *Histogram, w: io.Writer) {
+    _ = w.write_str("histogram 1")
+    loop n in [h.fine, h.least, h.most][..] {
+        _ = w.write_str(" ")
+        io.write_i64(w, n)
+    }
+    loop n in [h.sum.hi, h.sum.lo][..] {
+        _ = w.write_str(" ")
+        io.write_u64(w, n)
+    }
+    _ = w.write_str("\n")
+    loop step, c in h.counts {
+        if c == 0 {
+            continue
+        }
+        io.write_i64(w, step)
+        _ = w.write_str(" ")
+        io.write_i64(w, c)
+        _ = w.write_str("\n")
+    }
+}
+
+// The next number of a line, the first of `parts`, not below 0.
+fn next_number[T](parts: *text.Split) -> ?T {
+    let s = parts.next()
+    if s == null || s.len == 0 || !text.is_digit(s[0]) {
+        return null
+    }
+    let n = num.parse_int[T](s) catch {
+        return null
+    }
+    return n
+}
+
+fn read_into(h: *Histogram, lines: *text.Lines) -> void ! HistogramErr {
+    var line: i64 = 1
+    var last: i64 = -1
+    // What the numbers of the steps come to at the least and at the most.
+    var low_sum = u128.U128.zero()
+    var high_sum = u128.U128.zero()
+    loop {
+        let s = lines.next()
+        if s == null {
+            break
+        }
+        line += 1
+        var parts = text.split(s, " ")
+        let step = next_number[i64](&parts)
+        let c = next_number[i64](&parts)
+        if step == null || c == null || parts.next() != null {
+            return err(HistogramErr.BadText(line))
+        }
+        if step <= last || step >= h.counts.len || c == 0 || c > 0x7FFFFFFFFFFFFFFF - h.count {
+            return err(HistogramErr.BadText(line))
+        }
+        let (low, width) = step_at(h.fine, step)
+        low_sum = low_sum.add(u128.U128.mul_u64(low as u64, c as u64))
+        high_sum = high_sum.add(u128.U128.mul_u64((low + (width - 1)) as u64, c as u64))
+        // The least is in the first step, and the most in the last.
+        if last < 0 && step_of(h.fine, h.least) != step {
+            return err(HistogramErr.BadText(1))
+        }
+        h.counts[step] = c
+        h.count += c
+        last = step
+    }
+    let ends = if last < 0 { h.least == 0 && h.most == 0 } else { h.least <= h.most && step_of(h.fine, h.most) == last }
+    if !ends || h.sum.cmp(low_sum) < 0 || h.sum.cmp(high_sum) > 0 {
+        return err(HistogramErr.BadText(1))
+    }
+    return ok()
+}
+
+/// The histogram whose text `s` is, in memory of `alloc`'s. A text cut short is refused, and one whose
+/// numbers do not agree with each other.
+up fn Histogram.read(alloc: mem.Allocator, s: str) -> Histogram ! HistogramErr {
+    var lines = text.lines(s)
+    let head = lines.next()
+    if head == null {
+        return err(HistogramErr.BadText(1))
+    }
+    let numbers = text.strip_prefix(head, "histogram 1 ")
+    if numbers == null {
+        return err(HistogramErr.BadText(1))
+    }
+    var parts = text.split(numbers, " ")
+    let fine = next_number[i64](&parts)
+    let least = next_number[i64](&parts)
+    let most = next_number[i64](&parts)
+    let hi = next_number[u64](&parts)
+    let lo = next_number[u64](&parts)
+    if fine == null || least == null || most == null || hi == null || lo == null || parts.next() != null {
+        return err(HistogramErr.BadText(1))
+    }
+    if fine < 1 || fine > 13 {
+        return err(HistogramErr.BadText(1))
+    }
+    var h = empty(alloc, fine)
+    errdefer h.free()
+    h.least = least
+    h.most = most
+    h.sum = u128.U128 { hi, lo }
+    try read_into(&h, &lines)
+    return ok(h)
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+test fn ascending(a: i64, b: i64) -> i64 {
+    return if a < b { -1 } else if a > b { 1 } else { 0 }
+}
+
+// Whether `got` is within `within` of `want`, as a share of it.
+test fn near_enough(got: i64, want: i64, within: f64) -> bool {
+    let off = if got > want { got - want } else { want - got }
+    return off as f64 <= want as f64 * within
+}
+
+test fn same(a: *Histogram, b: *Histogram) -> bool {
+    if a.count != b.count || a.least != b.least || a.most != b.most || !a.sum.eq(b.sum) || a.fine != b.fine {
+        return false
+    }
+    loop i, c in a.counts {
+        if b.counts[i] != c {
+            return false
+        }
+    }
+    return true
+}
+
+test "every step begins where the one before it ends, and holds what it says" {
+    loop fine in 1..14 {
+        let steps = (64 - fine) << fine
+        var next: i64 = 0
+        loop step in 0..steps {
+            let (low, width) = step_at(fine, step)
+            assert(low == next && step_of(fine, low) == step && step_of(fine, low + (width - 1)) == step)
+            // Half a width is no more of its least number than the error stands for.
+            assert(width == 1 || width >> 1 <= low >> (fine + 1))
+            next = low +% width
+        }
+        // Past the greatest number there is.
+        assert(next == -0x7FFFFFFFFFFFFFFF - 1)
+    }
+}
+
+test "any share is within the error, against the numbers in order" {
+    let shares = [0.0, 0.001, 0.07, 0.25, 0.5, 0.9, 0.99, 0.999, 0.9999, 1.0]
+    var rng = rand.Rng.new(11)
+    loop within in [0.25, 0.01, 0.001, 0.0001][..] {
+        loop wide in [3, 20, 45, 62][..] {
+            var h = Histogram.new(&testing.alloc, within)
+            defer h.free()
+            var xs: [5000]i64 = [0; 5000]
+            loop i in 0..5000 {
+                // As many of each length.
+                xs[i] = (rng.next_u64() >> (64 - 1 - i % wide)) as i64
+                h.add(xs[i])
+            }
+            sort.quicksort(xs[..], ascending)
+            assert(h.count == 5000 && h.least == xs[0] && h.most == xs[4999])
+            loop share in shares[..] {
+                var place = 1
+                loop place as f64 / 5000.0 < share {
+                    place += 1
+                }
+                let want = xs[place - 1]
+                let got = h.at(share)
+                assert(got != null)
+                assert(near_enough(got, want, within))
+            }
+        }
+    }
+}
+
+test "small numbers, one number and none are exact" {
+    var h = Histogram.new(&testing.alloc, 0.01)
+    defer h.free()
+    assert(h.at(0.5) == null && h.mean() == null && h.over(0) == 0 && h.count == 0)
+    loop i in 1..101 {
+        h.add(i)
+    }
+    loop i in 1..101 {
+        let at = h.at(i as f64 / 100.0)
+        assert(at != null)
+        assert(at == i)
+        assert(h.over(i) == 100 - i)
+    }
+    let mean = h.mean()
+    assert(mean != null)
+    assert(mean == 50.5)
+    h.clear()
+    assert(h.count == 0 && h.at(1.0) == null)
+    var fresh = Histogram.new(&testing.alloc, 0.01)
+    defer fresh.free()
+    assert(same(&h, &fresh))
+    h.add(123456789)
+    let only = h.at(0.5)
+    assert(only != null)
+    assert(only == 123456789)
+}
+
+test "the ends of what an i64 holds, and a clock put back" {
+    var h = Histogram.new(&testing.alloc, 0.01)
+    defer h.free()
+    let top: i64 = 0x7FFFFFFFFFFFFFFF
+    h.add_many(top, 6)
+    h.add(-5)
+    h.add_many(3, 0)
+    h.add_many(3, -2)
+    assert(h.count == 7 && h.least == 0 && h.most == top && h.over(0) == 6 && h.over(top) == 0 && h.over(-1) == 7)
+    let mean = h.mean()
+    assert(mean != null)
+    assert(testing.near(mean / 7905747460161236406.0, 1.0, 1e-15))
+}
+
+test "frames over their time" {
+    var h = Histogram.new(&testing.alloc, 0.01)
+    defer h.free()
+    h.add_many(8000000, 990)
+    h.add_many(21000000, 9)
+    h.add(90000000)
+    assert(h.over(16666667) == 10 && h.over(30000000) == 1)
+    let slow = h.at(0.995)
+    assert(slow != null)
+    assert(near_enough(slow, 21000000, 0.01))
+}
+
+test fn joined(src: *testing.Source) -> bool {
+    var a = Histogram.new(&testing.alloc, 0.05)
+    defer a.free()
+    var b = Histogram.new(&testing.alloc, 0.05)
+    defer b.free()
+    var both = Histogram.new(&testing.alloc, 0.05)
+    defer both.free()
+    loop src.more() {
+        let v = src.int(0, 0x7FFFFFFFFFFFFFFF) >> src.int(0, 62)
+        let n = src.int(1, 1000)
+        if src.boolean() {
+            a.add_many(v, n)
+        } else {
+            b.add_many(v, n)
+        }
+        both.add_many(v, n)
+    }
+    a.add_all(&b) catch {
+        return false
+    }
+    if !same(&a, &both) {
+        return false
+    }
+    // Written and read back it is the same one.
+    var sb = fmt.StringBuilder.new(&testing.alloc)
+    defer sb.free()
+    a.write(&sb)
+    var back = Histogram.read(&testing.alloc, sb.as_str()) catch {
+        return false
+    }
+    defer back.free()
+    return same(&back, &both)
+}
+
+test "two added are one given both, and a text is the one written" {
+    testing.check(joined, 300)
+}
+
+test fn refused(s: str) -> HistogramErr {
+    var h = Histogram.read(&testing.alloc, s) catch |e| {
+        return e
+    }
+    h.free()
+    panic("it was read")
+}
+
+test "what does not fit is refused" {
+    var a = Histogram.new(&testing.alloc, 0.01)
+    defer a.free()
+    var b = Histogram.new(&testing.alloc, 0.001)
+    defer b.free()
+    var other = false
+    a.add_all(&b) catch |e| {
+        other = e == HistogramErr.OtherSteps
+    }
+    assert(other)
+    var good = try Histogram.read(&testing.alloc, "histogram 1 6 3 5 0 11\r\n3 2\r\n5 1\r\n")
+    assert(good.count == 3)
+    good.free()
+    loop s in [
+        "histogram 1 ", "histogram 1 6", "histogram 1 6 0", "histogram 1 6 0 0",
+        "histogram 1 0 0 0 0 0", "", "histogram 2 6 0 0 0 0\n", "histogram 1 6 0 0 0\n",
+        "histogram 1 6 0 0 0 0 0\n", "histogram 1 14 0 0 0 0\n", "histogram 1 6 1 0 0 0\n",
+        "histogram 1 6 3 5 0 12\n3 2\n5 1\n", "histogram 1 6 4 5 0 11\n3 2\n5 1\n",
+        "histogram 1 6 3 6 0 11\n3 2\n5 1\n", "histogram 1 6 3 5 0 11\n3 2\n",
+    ][..] {
+        assert(refused(s) == HistogramErr.BadText(1))
+    }
+    // Each with the line that is wrong: the second is the first of the steps.
+    let wrong = [
+        ("3 2 1", 2),
+        ("3", 2),
+        ("x 2", 2),
+        ("3 x", 2),
+        ("3 -2", 2),
+        ("3 0", 2),
+        ("", 2),
+        ("3712 1", 2),
+        ("3 99999999999999999999", 2),
+        ("2 1\n2 1", 3),
+        ("2 1\n1 1", 3),
+        ("2 1\n3 2 1", 3),
+        ("2 1\n3 9223372036854775807", 3),
+    ]
+    loop w in wrong[..] {
+        let (s, line) = w
+        var sb = fmt.StringBuilder.new(&testing.alloc)
+        defer sb.free()
+        fmt.write(&sb, "histogram 1 6 2 5 0 11\n{}\n5 1\n", s)
+        assert(refused(sb.as_str()) == HistogramErr.BadText(line))
+    }
+    // The widest steps there are, and the last of them.
+    var widest = try Histogram.read(
+        &testing.alloc,
+        "histogram 1 13 9223372036854775807 9223372036854775807 0 9223372036854775807\n417791 1\n",
+    )
+    assert(widest.count == 1 && widest.at(0.5) != null)
+    widest.free()
+}
+
+test "an error it cannot be made with" expects panic("`within` is from 0.0001 to 0.25") {
+    var h = Histogram.new(&testing.alloc, 0.0)
+    h.free()
+}
+
+test fn times() -> Histogram {
+    var h = Histogram.new(&testing.alloc, 0.01)
+    var rng = rand.Rng.new(3)
+    loop i in 0..100000 {
+        h.add((rng.next_u64() >> 40) as i64)
+    }
+    return h
+}
+
+bench "count a time" {
+    var h = times()
+    defer h.free()
+    loop i in testing.rounds() {
+        h.add(i & 0xFFFFFF)
+    }
+}
+
+bench "the slowest in a hundred" {
+    var h = times()
+    defer h.free()
+    loop _ in testing.rounds() {
+        let slow = h.at(0.99)
+    }
+}
+
+bench "add another's" {
+    var h = times()
+    defer h.free()
+    var other = times()
+    defer other.free()
+    loop _ in testing.rounds() {
+        h.add_all(&other) catch {
+            panic("the same steps")
+        }
+    }
+}

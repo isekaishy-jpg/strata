@@ -1,0 +1,700 @@
+//! Tenths and hundredths, exactly: up to 34 digits and a power of ten. What is written is what is kept, so 0.10 +
+//! 0.20 is 0.30. For money, and for whatever a person is to check on paper.
+//!
+//!     let price = decimal.parse("19.99")
+//!     let tax = price.mul(decimal.of(825, 4)).round(2, decimal.Round.HalfEven)    // 8.25%: 1.65
+//!     decimal.share(total, weights, 2, parts)                                     // parts that add up to it
+//!
+//! `add`, `sub` and `mul` are exact as long as the answer has no more than 34 digits; one with more is rounded
+//! to 34, half to even, as the decimal floats of IEEE 754 are. Every other rounding says how. A number
+//! keeps the places it was written with: 1.50 is printed as 1.50, and is `==` to 1.5 only by `compare`.
+
+use std.bits
+use std.math
+use std.mem
+use std.num
+
+/// `size * 10^power`, less than 0 where `neg`. `size`, its low half first, is below 10^34.
+up type Decimal = { size: [2]u64, power: i32, neg: bool }
+
+/// Which way a number between two goes.
+up type Round: u8 =
+    /// To the nearer, and from the middle to the one whose last digit is even, so that many of them do not add up to
+    /// one side: a bank's way.
+    | HalfEven
+    /// To the nearer, and from the middle away from 0: a shop's way.
+    | HalfUp
+    | ToZero
+    | FromZero
+    | Down
+    | Up
+
+let PLACES: i64 = 34
+
+// ---------------------------------------------------------------------------
+// Four rows of 64 bits, the least first: what a product of two sizes takes
+// ---------------------------------------------------------------------------
+
+type Wide = [4]u64
+
+fn power_of_ten(n: i64) -> u64 {
+    var p: u64 = 1
+    loop _ in 0..n { p *= 10 }
+    return p
+}
+fn tens() -> [20]u64 {
+    var t: [20]u64 = [0; 20]
+    loop i in 0..20 { t[i] = power_of_ten(i) }
+    return t
+}
+let TENS: [20]u64 = tens()
+
+fn mul_small(a: *Wide, by: u64) -> bool {
+    var carry: u64 = 0
+    loop i in 0..4 {
+        let (h, l) = math.mul_wide(a[i], by)
+        let s = l +% carry
+        carry = h + (s < l) as u64
+        a[i] = s
+    }
+    return carry == 0
+}
+fn div_small(a: *Wide, by: u64) -> u64 {
+    var left: u64 = 0
+    var i = 3
+    loop i >= 0 {
+        if left != 0 || a[i] != 0 {
+            let (q, r) = math.div_wide(left, a[i], by)
+            a[i] = q
+            left = r
+        }
+        i -= 1
+    }
+    return left
+}
+fn less(a: Wide, b: Wide) -> bool {
+    var i = 3
+    loop i >= 0 {
+        if a[i] != b[i] { return a[i] < b[i] }
+        i -= 1
+    }
+    return false
+}
+fn add(a: Wide, b: Wide) -> Wide {
+    var out: Wide = [0; 4]
+    var carry: u64 = 0
+    loop i in 0..4 {
+        let s = a[i] +% b[i]
+        let t = s +% carry
+        carry = (s < a[i]) as u64 | (t < s) as u64
+        out[i] = t
+    }
+    return out
+}
+fn sub(a: Wide, b: Wide) -> Wide {
+    var out: Wide = [0; 4]
+    var carry: u64 = 0
+    loop i in 0..4 {
+        let s = a[i] -% b[i]
+        let t = s -% carry
+        carry = (s > a[i]) as u64 | (t > s) as u64
+        out[i] = t
+    }
+    return out
+}
+fn wide(s: [2]u64) -> Wide { return [s[0], s[1], 0, 0] }
+fn bits_of(a: Wide) -> i64 {
+    var i = 3
+    loop i >= 0 {
+        if a[i] != 0 { return i * 64 + 64 - bits.clz(a[i]) }
+        i -= 1
+    }
+    return 0
+}
+// 10^n, n to 76.
+fn wide_ten(n: i64) -> Wide {
+    var out: Wide = [1, 0, 0, 0]
+    var left = n
+    loop left > 0 {
+        let _ = mul_small(&out, TENS[math.min(left, 19)])
+        left -= math.min(left, 19)
+    }
+    return out
+}
+let TOP: Wide = wide_ten(34)
+
+fn digits_of(a: Wide) -> i64 {
+    // By the bits it is one of two.
+    let b = bits_of(a)
+    if b <= 64 {
+        var n = b * 1233 >> 12
+        if n < 20 && a[0] >= TENS[n] { n += 1 }
+        return n
+    }
+    let n = b * 1233 >> 12
+    return if less(a, wide_ten(n)) { n } else { n + 1 }
+}
+
+// Whether what is cut off sends the last digit up: against the half it is -1, 0 or 1, and `some` if it is not 0.
+fn goes_up(how: Round, neg: bool, odd: bool, half: i64, some: bool) -> bool {
+    return match how {
+        Round.HalfEven => half > 0 || half == 0 && odd
+        Round.HalfUp => half >= 0
+        Round.ToZero => false
+        Round.FromZero => some
+        Round.Down => some && neg
+        Round.Up => some && !neg
+    }
+}
+
+// Without its last `n` digits; `some` where more than nothing was cut off before.
+fn cut(a: Wide, n: i64, neg: bool, how: Round, some: bool) -> Wide {
+    var out = a
+    var rest = some
+    if n <= 0 {
+        if some && goes_up(how, neg, (a[0] & 1) == 1, -1, true) { return add(out, [1, 0, 0, 0]) }
+        return out
+    }
+    if n > 77 { return if goes_up(how, neg, false, -1, rest || bits_of(a) > 0) { [1, 0, 0, 0] } else { [0; 4] } }
+    // All but one of them only as to whether they are all 0.
+    var left = n - 1
+    loop left > 0 {
+        let k = math.min(left, 19)
+        rest = div_small(&out, TENS[k]) != 0 || rest
+        left -= k
+    }
+    let last = div_small(&out, 10)
+    let half = if last > 5 || last == 5 && rest { 1 } else if last == 5 { 0 } else { -1 }
+    return if goes_up(how, neg, (out[0] & 1) == 1, half, rest || last > 0) { add(out, [1, 0, 0, 0]) } else { out }
+}
+
+fn made(a: Wide, power: i64, neg: bool, how: Round, some: bool) -> Decimal {
+    if !some && less(a, TOP) { return Decimal { size: [a[0], a[1]], power: power as i32, neg: neg && (a[0] | a[1]) != 0 } }
+    let over = math.max(digits_of(a) - PLACES, 0)
+    var (out, up_by) = (cut(a, over, neg, how, some), over)
+    // 99...9 becomes one digit more.
+    if !less(out, TOP) {
+        let _ = div_small(&out, 10)
+        up_by += 1
+    }
+    return Decimal { size: [out[0], out[1]], power: (power + up_by) as i32, neg: neg && (out[0] | out[1]) != 0 }
+}
+
+// ---------------------------------------------------------------------------
+
+/// `n` with its last `places` digits behind the point: `of(1999, 2)` is 19.99, `of(5, 0)` is 5.
+up fn of(n: i64, places: i64) -> Decimal {
+    return Decimal { size: [if n < 0 { 0 -% n as u64 } else { n as u64 }, 0], power: (-places) as i32, neg: n < 0 }
+}
+
+up fn Decimal.is_zero(a: Decimal) -> bool { return (a.size[0] | a.size[1]) == 0 }
+/// How many digits it has behind the point.
+up fn Decimal.places(a: Decimal) -> i64 { return math.max(-(a.power as i64), 0) }
+up fn Decimal.negate(a: Decimal) -> Decimal { return Decimal { size: a.size, power: a.power, neg: !a.neg && !a.is_zero() } }
+up fn Decimal.abs(a: Decimal) -> Decimal { return Decimal { size: a.size, power: a.power, neg: false } }
+
+// `a + b`, both exactly, at the lesser power: null where that takes more than four rows, as of 10^60 and 10^-60.
+fn sum(a: Decimal, b: Decimal) -> (Wide, i64, bool, bool) {
+    let (hi, lo) = if a.power >= b.power { (a, b) } else { (b, a) }
+    var (p, q, power, some) = (wide(hi.size), wide(lo.size), lo.power as i64, false)
+    let apart = hi.power as i64 - power
+    // Past this many digits the lesser is only more than nothing.
+    let room = 74 - digits_of(p)
+    if hi.is_zero() { p = [0; 4] } else if apart <= room {
+        var left = apart
+        loop left > 0 {
+            let _ = mul_small(&p, TENS[math.min(left, 19)])
+            left -= math.min(left, 19)
+        }
+    } else {
+        loop k in 0..room { let _ = mul_small(&p, 10) }
+        power = hi.power as i64 - room
+        some = !lo.is_zero()
+        q = cut(q, apart - room, false, Round.ToZero, false)
+    }
+    if hi.neg == lo.neg { return (add(p, q), power, hi.neg, some) }
+    if less(p, q) { return (sub(q, p), power, lo.neg, some) }
+    let d = sub(p, q)
+    // What was cut off is taken from it, too: one less, and still something over.
+    return (if some { sub(d, [1, 0, 0, 0]) } else { d }, power, hi.neg, some)
+}
+// The size of `a` at a power lower by `apart`, less than 0 where it is, if 63 bits hold it.
+fn low_word(a: Decimal, apart: i64) -> ?i64 {
+    if a.size[1] != 0 || apart > 19 { return null }
+    let (hi, lo) = math.mul_wide(a.size[0], TENS[apart])
+    if hi != 0 || lo >> 62 != 0 { return null }
+    return if a.neg { -(lo as i64) } else { lo as i64 }
+}
+up fn Decimal.add(a: Decimal, b: Decimal) -> Decimal {
+    let power = math.min(a.power, b.power)
+    let (x, y) = (low_word(a, (a.power - power) as i64), low_word(b, (b.power - power) as i64))
+    if x != null && y != null {
+        let s = x + y
+        return Decimal { size: [math.abs(s) as u64, 0], power, neg: s < 0 }
+    }
+    let (s, low, neg, some) = sum(a, b)
+    return made(s, low, neg, Round.HalfEven, some)
+}
+up fn Decimal.sub(a: Decimal, b: Decimal) -> Decimal { return a.add(b.negate()) }
+
+/// By the amount: 1.5 and 1.50 are 0, -1 where `a` is less, 1 where it is more.
+up fn Decimal.compare(a: Decimal, b: Decimal) -> i64 {
+    if a.is_zero() && b.is_zero() { return 0 }
+    if a.is_zero() || b.is_zero() || a.neg != b.neg { return if b.is_zero() && !a.neg || a.is_zero() && b.neg || !a.is_zero() && !b.is_zero() && b.neg { 1 } else { -1 } }
+    let (s, _, neg, some) = sum(a, b.negate())
+    return if bits_of(s) == 0 && !some { 0 } else if neg { -1 } else { 1 }
+}
+
+up fn Decimal.mul(a: Decimal, b: Decimal) -> Decimal {
+    if (a.size[1] | b.size[1]) == 0 {
+        let (hi, lo) = math.mul_wide(a.size[0], b.size[0])
+        // Below 2^112, and so below 10^34.
+        if hi >> 48 == 0 { return Decimal { size: [lo, hi], power: a.power + b.power, neg: a.neg != b.neg && (hi | lo) != 0 } }
+    }
+    var out: Wide = [0; 4]
+    loop i in 0..2 {
+        var part = wide(b.size)
+        let _ = mul_small(&part, a.size[i])
+        out = add(out, if i == 0 { part } else { [0, part[0], part[1], part[2]] })
+    }
+    return made(out, a.power as i64 + b.power as i64, a.neg != b.neg, Round.HalfEven, false)
+}
+
+/// With no more than `places` digits behind the point; before it, where `places` is below 0: `round(-3, how)` is to
+/// thousands. What has fewer stays as it is.
+up fn Decimal.round(a: Decimal, places: i64, how: Round) -> Decimal {
+    let n = -(a.power as i64) - places
+    if n <= 0 { return a }
+    let out = cut(wide(a.size), n, a.neg, how, false)
+    return Decimal { size: [out[0], out[1]], power: (-places) as i32, neg: a.neg && (out[0] | out[1]) != 0 }
+}
+/// `round`, and with zeros behind it up to `places`: what a price is printed as. Null where that is more than 34
+/// digits.
+up fn Decimal.fixed(a: Decimal, places: i64, how: Round) -> ?Decimal {
+    let r = a.round(places, how)
+    let n = r.power as i64 + places
+    if n <= 0 { return r }
+    if r.is_zero() { return Decimal { size: r.size, power: (-places) as i32, neg: false } }
+    if n > PLACES { return null }
+    var out = wide(r.size)
+    loop _ in 0..n { let _ = mul_small(&out, 10) }
+    return if less(out, TOP) { Decimal { size: [out[0], out[1]], power: (-places) as i32, neg: r.neg } } else { null }
+}
+/// Without the zeros at the end of it: 1.50 is 1.5, and 100 is 1 with a power of 2.
+up fn Decimal.trimmed(a: Decimal) -> Decimal {
+    if a.is_zero() { return of(0, 0) }
+    var (out, power) = (wide(a.size), a.power)
+    loop {
+        var next = out
+        if div_small(&next, 10) != 0 { break }
+        out = next
+        power += 1
+    }
+    return Decimal { size: [out[0], out[1]], power, neg: a.neg }
+}
+
+// n / d, below 2^128, and what is left.
+fn divide(n: Wide, d: Wide) -> (Wide, Wide) {
+    if d[1] == 0 && d[2] == 0 && d[3] == 0 {
+        var q = n
+        let left = div_small(&q, d[0])
+        return (q, [left, 0, 0, 0])
+    }
+    // A bit at a time from where the two are as long.
+    var q: Wide = [0; 4]
+    var left = n
+    var i = bits_of(n) - bits_of(d)
+    loop i >= 0 {
+        var part: Wide = [0; 4]
+        let (rows, by) = (i / 64, (i % 64) as u64)
+        loop k in rows..4 { part[k] = d[k - rows] << by | (if by > 0 && k > rows { d[k - rows - 1] >> (64 - by) } else { 0 }) }
+        if !less(left, part) {
+            left = sub(left, part)
+            q[i / 64] = q[i / 64] | (1 as u64) << by
+        }
+        i -= 1
+    }
+    return (q, left)
+}
+
+/// To `places` digits behind the point. Null by 0, and where that is more than 34 digits.
+up fn Decimal.div(a: Decimal, b: Decimal, places: i64, how: Round) -> ?Decimal {
+    if b.is_zero() { return null }
+    if a.is_zero() { return Decimal { size: [0, 0], power: (-places) as i32, neg: false } }
+    // a / b 10^places, by adding zeros to one or the other.
+    let by = a.power as i64 - b.power as i64 + places
+    var (n, d) = (wide(a.size), wide(b.size))
+    let neg = a.neg != b.neg
+    if by > 0 {
+        if digits_of(n) + by > digits_of(d) + PLACES + 1 { return null }
+        var left = by
+        loop left > 0 {
+            let _ = mul_small(&n, TENS[math.min(left, 19)])
+            left -= math.min(left, 19)
+        }
+    }
+    if by < 0 {
+        // So much larger that the quotient is less than a hundredth.
+        if digits_of(d) - by > 75 { return Decimal { size: [goes_up(how, neg, false, -1, true) as u64, 0], power: (-places) as i32, neg } }
+        d = wide(b.size)
+        var left = -by
+        loop left > 0 {
+            let _ = mul_small(&d, TENS[math.min(left, 19)])
+            left -= math.min(left, 19)
+        }
+    }
+    let (q, left) = divide(n, d)
+    // What is left against half of the divisor.
+    let some = bits_of(left) != 0
+    let other = sub(d, left)
+    let half = if less(left, other) { -1 } else if less(other, left) { 1 } else { 0 }
+    let out = if goes_up(how, neg, (q[0] & 1) == 1, half, some) { add(q, [1, 0, 0, 0]) } else { q }
+    if !less(out, TOP) { return null }
+    return Decimal { size: [out[0], out[1]], power: (-places) as i32, neg: neg && (out[0] | out[1]) != 0 }
+}
+
+/// To a whole power from 0 on, each product rounded to 34 digits.
+up fn Decimal.pow(a: Decimal, n: i64) -> Decimal {
+    assert(n >= 0)
+    var (power, out, left) = (a, of(1, 0), n)
+    loop left > 0 {
+        if (left & 1) == 1 { out = out.mul(power) }
+        left >>= 1
+        if left > 0 { power = power.mul(power) }
+    }
+    return out
+}
+
+/// `total` cut up by `weights`, none of them below 0 and not all 0, each part with `places` digits behind the point
+/// and none further than one of the last place from its fair one. They add up to `total` exactly where it
+/// has no more places itself. Null where the weights do not serve.
+up fn share(total: Decimal, weights: []Decimal, places: i64, parts: []Decimal) -> ?[]Decimal {
+    assert(parts.len >= weights.len)
+    var all = of(0, 0)
+    loop w in weights {
+        if w.neg { return null }
+        all = all.add(w)
+    }
+    if all.is_zero() { return null }
+    // Each is what the sum up to it comes to, less what the sum before it came to.
+    var (before, sum_to) = (of(0, places), of(0, 0))
+    loop i in 0..weights.len {
+        sum_to = sum_to.add(weights[i])
+        let to = total.mul(sum_to).div(all, places, Round.HalfEven)
+        if to == null { return null }
+        parts[i] = to.sub(before)
+        before = to
+    }
+    return parts[0..weights.len]
+}
+
+// ---------------------------------------------------------------------------
+// Text and floats
+// ---------------------------------------------------------------------------
+
+/// From `[-]digits[.digits][e[-]digits]`; null for anything else, and for more than 34 digits that are not zeros at
+/// the end.
+up fn parse(text: str) -> ?Decimal {
+    var i = 0
+    var out: Wide = [0; 4]
+    var (neg, any, dot, power) = (false, false, false, 0)
+    if i < text.len && (text[i] == '-' || text[i] == '+') {
+        neg = text[i] == '-'
+        i += 1
+    }
+    loop i < text.len {
+        let c = text[i]
+        if c == '.' && !dot { dot = true } else if c >= '0' && c <= '9' {
+            any = true
+            var more = out
+            let _ = mul_small(&more, 10)
+            if less(more, TOP) {
+                out = add(more, [(c - '0') as u64, 0, 0, 0])
+                if dot { power -= 1 }
+            } else if c != '0' { return null } else if !dot { power += 1 }
+        } else { break }
+        i += 1
+    }
+    if !any { return null }
+    if i < text.len {
+        if text[i] != 'e' && text[i] != 'E' { return null }
+        i += 1
+        let down = i < text.len && text[i] == '-'
+        if down || i < text.len && text[i] == '+' { i += 1 }
+        if i == text.len || text.len - i > 6 { return null }
+        var e = 0
+        loop i < text.len {
+            if text[i] < '0' || text[i] > '9' { return null }
+            e = e * 10 + (text[i] - '0') as i64
+            i += 1
+        }
+        power += if down { -e } else { e }
+    }
+    return Decimal { size: [out[0], out[1]], power: power as i32, neg: neg && (out[0] | out[1]) != 0 }
+}
+
+/// As `parse` reads it: with a point where that takes no more than 40 zeros, else with an `e`. The text is followed
+/// by a NUL.
+up fn Decimal.to_text(a: Decimal, alloc: mem.Allocator) -> str {
+    var digits: [40]u8 = [0; 40]
+    var n = 0
+    var left = wide(a.size)
+    loop bits_of(left) != 0 || n == 0 {
+        digits[n] = '0' + div_small(&left, 10) as u8
+        n += 1
+    }
+    let power = a.power as i64
+    let written = power > 40 || -power - n > 40
+    let out = mem.alloc_bytes(alloc, 100)
+    var k = 0
+    if a.neg {
+        out[k] = '-'
+        k += 1
+    }
+    let behind = if written { 0 } else { math.max(-power, 0) }
+    // In front of the first digit where all of them are behind the point.
+    let first = math.max(n, behind + 1)
+    loop i in 0..first {
+        let at = first - 1 - i
+        out[k] = if at < n { digits[at] } else { '0' }
+        k += 1
+        if at == behind && behind > 0 {
+            out[k] = '.'
+            k += 1
+        }
+    }
+    if written {
+        out[k] = 'e'
+        k += 1
+        if power < 0 {
+            out[k] = '-'
+            k += 1
+        }
+        var (p, scale) = (math.abs(power), 1)
+        loop p / scale >= 10 { scale *= 10 }
+        loop scale > 0 {
+            out[k] = '0' + (p / scale % 10) as u8
+            scale /= 10
+            k += 1
+        }
+    } else {
+        loop _ in 0..math.max(power, 0) {
+            out[k] = '0'
+            k += 1
+        }
+    }
+    out[k] = 0
+    return out[0..k] as str
+}
+
+/// The nearest float, a tie to the even one.
+up fn Decimal.to_f64(a: Decimal) -> f64 {
+    let power = a.power as i64
+    if a.size[1] == 0 && a.size[0] >> 53 == 0 && math.abs(power) <= 19 {
+        // Both exact, so that one step rounds once.
+        let (x, ten) = (a.size[0] as f64, TENS[math.abs(power)] as f64)
+        let y = if power < 0 { x / ten } else { x * ten }
+        return if a.neg { -y } else { y }
+    }
+    // By its digits, which `std.num` reads rightly rounded.
+    var text: [64]u8 = [0; 64]
+    var at = 64
+    var p = math.abs(power)
+    loop p > 0 {
+        at -= 1
+        text[at] = '0' + (p % 10) as u8
+        p /= 10
+    }
+    text[at - 1] = if power < 0 { '-' } else { '+' }
+    text[at - 2] = 'e'
+    at -= 2
+    if power == 0 { at = 64 }
+    var left = wide(a.size)
+    loop _ in 0..PLACES {
+        at -= 1
+        text[at] = '0' + div_small(&left, 10) as u8
+    }
+    let y = num.parse_f64(text[at..64] as str) catch 0.0
+    return if a.neg { -y } else { y }
+}
+
+fn shifted(a: Wide, by: i64) -> Wide {
+    var out: Wide = [0; 4]
+    let (rows, n) = (by / 64, (by % 64) as u64)
+    loop i in 0..4 - rows { out[i] = a[i + rows] >> n | (if n > 0 && i + rows < 3 { a[i + rows + 1] << (64 - n) } else { 0 }) }
+    return out
+}
+fn shifted_up(a: Wide, by: i64) -> Wide {
+    var out: Wide = [0; 4]
+    let (rows, n) = (by / 64, (by % 64) as u64)
+    loop i in rows..4 { out[i] = a[i - rows] << n | (if n > 0 && i > rows { a[i - rows - 1] >> (64 - n) } else { 0 }) }
+    return out
+}
+// Of a whole float, `some` where a fraction was taken from it.
+fn of_whole(x: f64, neg: bool, places: i64, how: Round, some: bool) -> Decimal {
+    let (part, power) = math.frexp(x)
+    var n: Wide = [math.ldexp(part, 53) as u64, 0, 0, 0]
+    n = if x == 0.0 { [0; 4] } else if power >= 53 { shifted_up(n, power - 53) } else { shifted(n, 53 - power) }
+    let out = cut(n, -places, neg, how, some)
+    return Decimal { size: [out[0], out[1]], power: (-places) as i32, neg: neg && (out[0] | out[1]) != 0 }
+}
+
+/// A float to `places` digits behind the point, from exactly what it holds: 0.1 has 55 of them, and 2.675 is a hair
+/// below its name, so that to two places it is 2.67. Null for a NaN and an infinity, and where that is more
+/// than 34 digits. For what a float is called, print it and `parse` that.
+up fn from_f64(x: f64, places: i64, how: Round) -> ?Decimal {
+    if !(math.abs(x) < 1e34) { return null }
+    let (part, power) = math.frexp(math.abs(x))
+    var n: Wide = [math.ldexp(part, 53) as u64, 0, 0, 0]
+    let e = power - 53
+    let neg = x < 0.0
+    if x == 0.0 { return Decimal { size: [0, 0], power: (-places) as i32, neg: false } }
+    if places < 0 { return of_whole(math.trunc(math.abs(x)), neg, places, how, math.trunc(x) != x) }
+    // No float but 0 has fewer than one digit there.
+    if places > 340 { return null }
+    if places > 40 {
+        // Too long for four rows as it stands: only what is as small as it is asked for fits in 34 digits.
+        return null
+    }
+    // n 2^e 10^places: up by e, or down with what is left told against its half.
+    var left = places
+    loop left > 0 {
+        let _ = mul_small(&n, TENS[math.min(left, 19)])
+        left -= math.min(left, 19)
+    }
+    if e >= 0 {
+        loop _ in 0..e { n = add(n, n) }
+        if !less(n, TOP) { return null }
+        return Decimal { size: [n[0], n[1]], power: (-places) as i32, neg }
+    }
+    let down = -e
+    var q: Wide = [0; 4]
+    var (half, some) = (-1, true)
+    if down < 256 {
+        q = shifted(n, down)
+        var one: Wide = [0; 4]
+        one[(down - 1) / 64] = (1 as u64) << ((down - 1) % 64) as u64
+        let rest = sub(n, shifted_up(q, down))
+        some = bits_of(rest) != 0
+        half = if less(rest, one) { -1 } else if less(one, rest) { 1 } else { 0 }
+    }
+    let out = if goes_up(how, neg, (q[0] & 1) == 1, half, some) { add(q, [1, 0, 0, 0]) } else { q }
+    if !less(out, TOP) { return null }
+    return Decimal { size: [out[0], out[1]], power: (-places) as i32, neg: neg && (out[0] | out[1]) != 0 }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+
+test fn d(text: str) -> Decimal {
+    let r = parse(text)
+    assert(r != null)
+    return r
+}
+test fn shows(a: ?Decimal, want: str) {
+    var arena = mem.Arena.pages(4096)
+    defer arena.destroy()
+    assert(a != null)
+    assert(a.to_text(&arena) == want)
+}
+
+test "sums and products as on paper" {
+    shows(d("0.10").add(d("0.20")), "0.30")
+    shows(d("19.99").mul(of(825, 4)), "1.649175")
+    shows(d("19.99").mul(of(825, 4)).round(2, Round.HalfEven), "1.65")
+    shows(d("1").sub(d("0.999")), "0.001")
+    shows(d("-5").add(d("5.00")), "0.00")
+    // One digit too many: rounded, half to even.
+    shows(d("9999999999999999999999999999999999").add(d("1")), "10000000000000000000000000000000000")
+    shows(d("9999999999999999999999999999999999").add(d("0.5")), "10000000000000000000000000000000000")
+    shows(d("9999999999999999999999999999999998").add(d("0.5")), "9999999999999999999999999999999998")
+    let far = d("1e50").sub(d("1e-50"))
+    assert(far.compare(d("1e50")) == 0 && d("1e50").compare(d("1e-50")) == 1 && d("-1e50").compare(d("1e-50")) == -1)
+}
+
+test "each way of rounding" {
+    let ways = [Round.HalfEven, Round.HalfUp, Round.ToZero, Round.FromZero, Round.Down, Round.Up]
+    let from = ["2.5", "-2.5", "3.5", "2.51", "-2.49", "2.0"]
+    let want = [
+        ["2", "3", "2", "3", "2", "3"],
+        ["-2", "-3", "-2", "-3", "-3", "-2"],
+        ["4", "4", "3", "4", "3", "4"],
+        ["3", "3", "2", "3", "2", "3"],
+        ["-2", "-2", "-2", "-3", "-3", "-2"],
+        ["2", "2", "2", "2", "2", "2"],
+    ]
+    loop i in 0..6 { loop k in 0..6 {
+        shows(d(from[i]).round(0, ways[k]), want[i][k])
+        // The same by a quotient, and by a sum with a thing 40 places off.
+        shows(d(from[i]).mul(of(7, 0)).div(of(7, 0), 0, ways[k]), want[i][k])
+    } }
+    shows(d("12345").round(-3, Round.HalfUp), "12000")
+    shows(d("1.5").fixed(3, Round.HalfUp), "1.500")
+    shows(d("100.500").trimmed(), "100.5")
+    shows(d("0.05").round(1, Round.HalfEven), "0.0")
+}
+
+test "quotients" {
+    shows(of(1, 0).div(of(3, 0), 10, Round.HalfEven), "0.3333333333")
+    shows(of(2, 0).div(of(-3, 0), 10, Round.HalfEven), "-0.6666666667")
+    shows(of(1, 0).div(d("0.0000000000000000000000000000000003"), 0, Round.Down), "3333333333333333333333333333333333")
+    shows(d("1e30").div(d("1234567890123456789012345678901"), 20, Round.HalfUp), "0.81000000729000006634")
+    assert(of(1, 0).div(of(0, 0), 2, Round.Down) == null && of(1, 0).div(of(3, 0), 40, Round.Down) == null)
+    shows(d("1e-40").div(d("3e40"), 2, Round.Up), "0.01")
+    var r = rand.Rng.new(151)
+    loop _ in 0..3000 {
+        let a = Decimal { size: [r.next_u64(), r.next_u64() >> 20], power: r.next_range(-20, 20) as i32, neg: r.next_bool() }
+        let b = Decimal { size: [r.next_u64(), r.next_u64() >> r.next_range(20, 63) as u64], power: r.next_range(-20, 20) as i32, neg: r.next_bool() }
+        let q = a.div(b, 12, Round.HalfEven)
+        if q != null { assert(math.abs(q.to_f64() - a.to_f64() / b.to_f64()) <= 0.5000001e-12 + math.abs(q.to_f64()) * 1e-15) }
+        // Against floats, and back again.
+        assert(math.abs(a.add(b).to_f64() - (a.to_f64() + b.to_f64())) <= 1e-15 * (math.abs(a.to_f64()) + math.abs(b.to_f64())))
+        assert(math.abs(a.mul(b).to_f64() / (a.to_f64() * b.to_f64()) - 1.0) < 1e-15)
+        assert(a.compare(b) == math.compare(a.to_f64(), b.to_f64()) || math.abs(a.to_f64() / b.to_f64() - 1.0) < 1e-14)
+        var arena = mem.Arena.pages(4096)
+        defer arena.destroy()
+        let back = parse(a.to_text(&arena))
+        assert(back != null && back.compare(a) == 0 && (a.power > 0 || back == a))
+    }
+}
+
+test "shares add up" {
+    var parts = [of(0, 0); 7]
+    let got = share(d("100.00"), [of(1, 0), of(1, 0), of(1, 0)][..], 2, parts[..])
+    assert(got != null && got.len == 3)
+    shows(got[0], "33.33")
+    shows(got[1], "33.34")
+    shows(got[2], "33.33")
+    var r = rand.Rng.new(152)
+    loop _ in 0..500 {
+        var weights = [of(0, 0); 7]
+        loop i in 0..7 { weights[i] = of(r.next_range(0, 9999), 3) }
+        let total = of(r.next_range(-1000000, 1000000), 2)
+        let cut_up = share(total, weights[..], 2, parts[..])
+        assert(cut_up != null)
+        var all = of(0, 0)
+        loop p in cut_up { all = all.add(p) }
+        assert(all.compare(total) == 0)
+    }
+    assert(share(of(1, 0), [of(0, 0)][..], 2, parts[..]) == null)
+}
+
+test "text and floats" {
+    loop bad in ["", "-", ".", "1e", "1.2.3", "1x", "10000000000000000000000000000000001"][..] { assert(parse(bad) == null) }
+    shows(d("-0.00012"), "-0.00012")
+    shows(d("12e3"), "12000")
+    shows(d("1.5e60"), "15e59")
+    shows(d(".5"), "0.5")
+    shows(from_f64(0.1, 20, Round.HalfEven), "0.10000000000000000555")
+    shows(from_f64(2.675, 2, Round.HalfUp), "2.67")
+    shows(from_f64(-2.5, 0, Round.HalfEven), "-2")
+    shows(from_f64(1e22, 0, Round.HalfEven), "10000000000000000000000")
+    shows(from_f64(123456.7, -2, Round.HalfUp), "123500")
+    shows(from_f64(1e-300, 2, Round.Up), "0.01")
+    assert(from_f64(math.NAN, 2, Round.Up) == null && from_f64(1e33, 5, Round.Up) == null)
+    assert(d("0.1").to_f64() == 0.1 && d("123.456").to_f64() == 123.456 && d("-1e23").to_f64() == -1e23)
+    shows(d("1.05").pow(10).round(6, Round.HalfEven), "1.628895")
+}

@@ -1,0 +1,157 @@
+//! Tests for Box3D / Jolt / Quake Tier 1-4 upgrades in `kit.physics`:
+//! - Tier 1: `solve_planes`, `clip_vector`, rigid vs soft (`push_limit`, `clip_velocity`)
+//! - Tier 2: Dynamic `PushContact` impulses + `max_push_force`, `support_impulse`, tension/compression caps, `launch()`
+//! - Tier 3: 8-ray octagon skirt pogo, `TriMesh.smooth_internal_edges`, Quake `stop_speed` + surface `friction`, `gravity_scale`
+//! - Tier 4: Arbitrary up-axis (`set_up`), `predictive_margin` contact scan, `sync_inner_body`, `ignore_ids`
+use kit.physics.mesh as tm
+use kit.physics.pogo
+use kit.physics.world as pw
+use std.math
+use std.mem
+
+test "Tier 1: solve_planes resolves 3-plane corners & soft push_limit yields without clipping velocity" {
+    // 2 rigid orthogonal walls meeting at a corner (X >= 0, Z >= 0), target wants (-1, 0, -1)
+    var rigid = [
+        pw.CollisionPlane { normal: [1.0, 0.0, 0.0], offset: 0.0, push_limit: 1e30, clip_velocity: true },
+        pw.CollisionPlane { normal: [0.0, 0.0, 1.0], offset: 0.0, push_limit: 1e30, clip_velocity: true },
+    ]
+    let res = pw.solve_planes([-1.0, 0.0, -1.0], rigid[0..2])
+    assert(res.delta.x >= -1e-3 && res.delta.z >= -1e-3)
+    let clipped = pw.clip_vector([-5.0, 2.0, -5.0], rigid[0..2])
+    assert(math.abs(clipped.x) < 1e-6 && math.abs(clipped.z) < 1e-6 && math.abs(clipped.y - 2.0) < 1e-6)
+
+    // Soft crowd plane (`push_limit = 0.25`, `clip_velocity = false`): yields and preserves velocity!
+    var soft = [
+        pw.CollisionPlane { normal: [-1.0, 0.0, 0.0], offset: 0.0, push_limit: 0.25, clip_velocity: false },
+    ]
+    let sres = pw.solve_planes([1.0, 0.0, 0.0], soft[0..1])
+    assert(math.abs(soft[0].push - 0.25) < 1e-5)
+    assert(math.abs(sres.delta.x - 0.75) < 1e-4)
+    let svel = pw.clip_vector([5.0, 0.0, 0.0], soft[0..1])
+    assert(math.abs(svel.x - 5.0) < 1e-6)
+}
+
+test "Tier 2: dynamic push impulses, max_push_force cap, support reaction, tension cap & launch()" {
+    let dt = 1.0 / 120.0
+    var crate = pw.box([0.55, 0.0, -1.0], [1.55, 2.0, 1.0])
+    crate.inv_mass = 1.0 / 20.0 // 20 kg dynamic crate
+    crate.can_push = true
+    var bodies = [
+        pw.plane([0.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+        crate,
+    ]
+    var ctrl = pogo.spawn([0.0, 0.0, 0.0], pogo.Tuning { max_push_force: 400.0 })
+    var saw_push = false
+    var saw_support = false
+    loop _ in 0..30 {
+        assert(ctrl.tick(bodies[0..2], pogo.Input { wish: [1.0, 0.0, 0.0] }, dt))
+        if ctrl.push_count > 0 {
+            saw_push = true
+            assert(ctrl.pushes[0].body_index == 1)
+            assert(ctrl.pushes[0].normal.x > 0.9)
+            assert(math.norm(ctrl.pushes[0].impulse) <= 400.0 * dt + 1e-6)
+        }
+        if ctrl.support_impulse.y < -0.5 { saw_support = true }
+    }
+    assert(saw_push && saw_support)
+
+    // External launch() cleanly detaches pogo spring so jump pad launches upward without pull-back!
+    var c2 = pogo.spawn([0.0, 0.0, 0.0], pogo.Tuning {})
+    assert(c2.tick(bodies[0..1], pogo.Input {}, dt))
+    assert(c2.grounded)
+    c2.launch([0.0, 9.0, 0.0])
+    assert(!c2.grounded && c2.detached)
+    loop _ in 0..10 { assert(c2.tick(bodies[0..1], pogo.Input {}, dt)) }
+    assert(!c2.grounded && c2.feet().y > 0.4)
+}
+
+test "Tier 3: 8-ray skirt pogo, TriMesh smooth_internal_edges, surface friction, stop_speed & gravity_scale" {
+    let dt = 1.0 / 120.0
+    // 1. 8-ray skirt pogo catches a diagonal rail when center ray misses!
+    var rail = [pw.box([0.08, -0.5, 0.08], [2.0, 0.0, 2.0])]
+    var cs = pogo.spawn([0.0, 0.0, 0.0], pogo.Tuning { enable_skirt_pogo: true })
+    assert(cs.tick(rail[0..1], pogo.Input {}, dt))
+    assert(cs.grounded)
+
+    // 2. Ice vs high-grip surface friction with Quake stop_speed braking
+    var ice = [pw.plane([0.0, 0.0, 0.0], [0.0, 1.0, 0.0])]
+    ice[0].friction = 0.15
+    var grip = [pw.plane([0.0, 0.0, 0.0], [0.0, 1.0, 0.0])]
+    grip[0].friction = 1.5
+    var c_ice = pogo.spawn([0.0, 0.0, 0.0], pogo.Tuning { stop_speed: 1.5 })
+    var c_grip = pogo.spawn([0.0, 0.0, 0.0], pogo.Tuning { stop_speed: 1.5 })
+    c_ice.velocity.x = 5.0; c_grip.velocity.x = 5.0
+    loop _ in 0..20 {
+        assert(c_ice.tick(ice[0..1], pogo.Input {}, dt))
+        assert(c_grip.tick(grip[0..1], pogo.Input {}, dt))
+    }
+    assert(c_ice.velocity.x > c_grip.velocity.x + 1.0) // Ice slides much further!
+
+    // 3. TriMesh smooth_internal_edges removes ghost horizontal snag across coplanar seam
+    let alloc = &mem.heap
+    var mesh = tm.TriMesh.new(alloc); defer mesh.free()
+    mesh.smooth_internal_edges = true
+    mesh.add_triangle([-2.0, 0.0, -2.0], [0.0, 0.0, -2.0], [0.0, 0.0, 2.0])
+    mesh.add_triangle([0.0, 0.0, -2.0], [2.0, 0.0, -2.0], [2.0, 0.0, 2.0])
+    assert(mesh.build())
+    let cap = pw.Capsule {}
+    // Grazing horizontal sweep right onto the internal edge at x=0, y=0
+    let hit = mesh.cast(cap, [-0.32, cap.half + cap.radius - 0.01, 0.0], [0.5, 0.0, 0.0], 0xffffffff)
+    assert(hit == null || hit.normal.y > 0.99) // Never produces a sideways ghost wall normal!
+}
+
+test "Tier 4: arbitrary up-axis (+X gravity/wall-run), predictive_margin, ignore_ids & sync_inner_body" {
+    let dt = 1.0 / 120.0
+    // Wall-running / planetary floor whose outward normal is +X!
+    var wall_floor = [pw.plane([0.0, 0.0, 0.0], [1.0, 0.0, 0.0])]
+    var t = pogo.Tuning {}
+    var ctrl = pogo.spawn([0.0, 0.0, 0.0], t)
+    ctrl.set_up([1e300, 0.0, 0.0])
+    assert(ctrl.tuning.up_axis == [1.0, 0.0, 0.0])
+    ctrl.set_up([0.0, 0.0, 1e-300])
+    assert(ctrl.tuning.up_axis == [0.0, 0.0, 1.0])
+    ctrl.set_up([1.0, 0.0, 0.0])
+    ctrl.set_up([0.0, 0.0, 0.0])
+    ctrl.center = [ctrl.active_height(), 0.0, 0.0]
+    assert(ctrl.eye_pos(0.58, 0.33) == [ctrl.active_height() + 0.58, 0.0, 0.0])
+    loop _ in 0..20 {
+        assert(ctrl.tick(wall_floor[0..1], pogo.Input { wish: [0.0, 1.0, 0.0] }, dt))
+    }
+    assert(ctrl.grounded)
+    assert(ctrl.velocity.y > 2.0) // Walked "horizontally" along +Y while standing on +X floor!
+
+    // Inner kinematic body sync & predictive contact scan
+    var inner = pw.box([0.0, 0.0, 0.0], [0.0, 0.0, 0.0])
+    ctrl.sync_inner_body(&inner)
+    assert(inner.hi.x > inner.lo.x && math.abs(inner.velocity.y - ctrl.velocity.y) < 1e-6)
+
+    // Ignore list skips ignored body during predictive push
+    var c_pred = pogo.spawn([0.0, 0.0, 0.0], pogo.Tuning { predictive_margin: 0.12 })
+    c_pred.add_ignore(1)
+    var b_pred = [
+        pw.plane([0.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+        pw.box([0.35, 0.0, -1.0], [1.35, 2.0, 1.0]),
+    ]
+    b_pred[1].inv_mass = 0.05
+    assert(c_pred.tick(b_pred[0..2], pogo.Input { wish: [1.0, 0.0, 0.0] }, dt))
+    assert(c_pred.push_count == 0) // Body 1 ignored cleanly!
+
+    // Without ignore, predictive pass emits a non-zero deduplicated PushContact even on a 2-substep 1/60s tick!
+    c_pred.clear_ignores()
+    c_pred.velocity.x = 5.0
+    assert(c_pred.tick(b_pred[0..2], pogo.Input { wish: [1.0, 0.0, 0.0] }, 1.0 / 60.0))
+    assert(c_pred.push_count == 1 && c_pred.pushes[0].body_index == 1 && c_pred.pushes[0].impulse.x > 0.1)
+
+    // Non-Y-up ceiling detection along -up_axis (-X ceiling when up_axis is +X)
+    var ceil_world = [
+        pw.plane([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+        pw.plane([2.0, 0.0, 0.0], [-1.0, 0.0, 0.0]),
+    ]
+    ctrl.launch([10.0, 0.0, 0.0])
+    var hit_ceil = false
+    loop _ in 0..20 {
+        assert(ctrl.tick(ceil_world[0..2], pogo.Input {}, dt))
+        if ctrl.ceiling { hit_ceil = true; break }
+    }
+    assert(hit_ceil)
+}

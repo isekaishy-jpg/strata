@@ -7,6 +7,8 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+use super::profile::Profile;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetKind {
     Exe,
@@ -56,6 +58,16 @@ pub struct Package {
     /// `license`: the licence the package is offered under, an SPDX expression
     /// (`"MIT OR Apache-2.0"`). The compiler keeps it as written; rails' `audit` reads it.
     pub license: Option<String>,
+    /// `files`: files and folders that go with the program, relative to the manifest's folder and
+    /// inside it (`project::files`).
+    pub files: Vec<PathBuf>,
+    /// `objects`: the object files, and `.lib`s of them, that the package's `extern "obj"` functions are
+    /// in, relative to the manifest's folder and inside it.
+    pub objects: Vec<PathBuf>,
+    /// `icon`: a program's `.ico` file, relative to the manifest's folder and inside it.
+    pub icon: Option<PathBuf>,
+    /// `description`: what the package is, in a few words, which Windows shows of a program.
+    pub description: Option<String>,
 }
 
 /// A whole manifest. A file may hold a package, a workspace, or both.
@@ -78,6 +90,8 @@ pub struct Manifest {
     /// (M336): for each kit member, the members and the outside kits its modules import.
     pub member_siblings: Vec<(String, Vec<String>)>,
     pub member_kits: Vec<(String, Vec<String>)>,
+    /// Each `[test.<name>]`, in the order written.
+    pub profiles: Vec<Profile>,
 }
 
 impl Manifest {
@@ -104,6 +118,10 @@ impl Manifest {
         let (mut name, mut version, mut kind, mut entry) = (None, None, None, None);
         let mut stack: Option<(usize, u64)> = None;
         let mut license: Option<String> = None;
+        let mut files: Option<Vec<PathBuf>> = None;
+        let mut objects: Option<Vec<PathBuf>> = None;
+        let mut icon: Option<(usize, PathBuf)> = None;
+        let mut description: Option<String> = None;
         let mut package_line = None;
         let mut section: Option<String> = None;
         // Each section and each setting already read, with its line: neither is given twice.
@@ -126,13 +144,21 @@ impl Manifest {
                     return Err((line_no, format!("a section is written [name]: {line}")));
                 };
                 let title = title.trim();
-                if !matches!(title, "package" | "dependencies" | "dev-dependencies" | "workspace" | "rails" | "member-siblings" | "member-kits") {
-                    return Err((line_no, format!("unknown section [{title}]; there are [package], [dependencies], [dev-dependencies], [workspace] and [rails]")));
+                let profile = title.strip_prefix("test.").map(unquote_key);
+                if let Some(name) = &profile {
+                    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+                        return Err((line_no, format!("\"{name}\" is not a profile's name: use letters, digits, _ and -")));
+                    }
+                } else if !matches!(title, "package" | "dependencies" | "dev-dependencies" | "workspace" | "rails" | "member-siblings" | "member-kits") {
+                    return Err((line_no, format!("unknown section [{title}]; there are [package], [dependencies], [dev-dependencies], [workspace], [rails] and [test.<name>]")));
                 }
                 if let Some((_, first)) = sections.iter().find(|(seen, _)| seen == title) {
                     return Err((line_no, format!("section [{title}] is given twice; it is already on line {first}")));
                 }
                 sections.push((title.to_string(), line_no));
+                if let Some(name) = profile {
+                    manifest.profiles.push(Profile { name, ..Profile::default() });
+                }
                 if title == "package" {
                     package_line = Some(line_no);
                 }
@@ -185,6 +211,44 @@ impl Manifest {
                     }
                     license = Some(v);
                 }
+                ("package", "icon", Value::Text(v)) => {
+                    icon = Some((line_no, inside_path(&v).map_err(|message| (line_no, format!("`icon`: {message}")))?));
+                }
+                ("package", "description", Value::Text(v)) => description = Some(v),
+                ("package", key @ ("files" | "objects"), Value::List(items)) => {
+                    let mut listed: Vec<PathBuf> = Vec::new();
+                    for item in items {
+                        let path = inside_path(&item).map_err(|message| (line_no, format!("`{key}`: \"{item}\" {message}")))?;
+                        if listed.contains(&path) {
+                            return Err((line_no, format!("`{key}` lists \"{item}\" twice")));
+                        }
+                        listed.push(path);
+                    }
+                    *if key == "files" { &mut files } else { &mut objects } = Some(listed);
+                }
+                ("package", "files", Value::Text(_)) => {
+                    return Err((line_no, "`files` is a list: files = [\"theme.css\", \"sounds\"]".to_string()));
+                }
+                ("package", "objects", Value::Text(_)) => {
+                    return Err((line_no, "`objects` is a list: objects = [\"native/sqlite3.obj\"]".to_string()));
+                }
+                (section, key, value) if section.starts_with("test.") => {
+                    let profile = manifest.profiles.last_mut().expect("its section was just read");
+                    match (key, value) {
+                        ("only", Value::List(items)) => {
+                            if items.is_empty() {
+                                return Err((line_no, "`only` lists nothing: with no `only`, every file is in the profile".to_string()));
+                            }
+                            for item in &items {
+                                inside_path(item).map_err(|message| (line_no, format!("`only`: \"{item}\" {message}")))?;
+                            }
+                            (profile.only, profile.only_line) = (items, line_no);
+                        }
+                        ("under" | "build" | "timeout", Value::List(_)) => return Err((line_no, format!("`{key}` is text, written in quotes"))),
+                        (key, Value::Text(text)) => profile.set(key, &text).map_err(|message| (line_no, message))?,
+                        (key, Value::List(_)) => profile.set(key, "").map_err(|message| (line_no, message))?,
+                    }
+                }
                 ("rails", key, Value::Text(v)) => manifest.rails.push((key.to_string(), v, line_no)),
                 ("rails", key, Value::List(_)) => {
                     return Err((line_no, format!("`{key}` in [rails] is text, written in quotes")));
@@ -195,7 +259,7 @@ impl Manifest {
                         "`out` is no longer a setting: a project's output goes to its build folder".to_string(),
                     ));
                 }
-                ("package", "name" | "version" | "entry" | "kind" | "stack" | "license", Value::List(_)) => {
+                ("package", "name" | "version" | "entry" | "kind" | "stack" | "license" | "icon" | "description", Value::List(_)) => {
                     return Err((line_no, format!("`{key}` is text, written in quotes")));
                 }
                 ("member-siblings" | "member-kits", member, Value::List(items)) => {
@@ -293,6 +357,11 @@ impl Manifest {
                     format!("`stack` is for programs: {what} runs on the threads of the program that uses it, which sets their stack"),
                 ));
             }
+            if let Some((icon_line, _)) = icon
+                && !kind.needs_main()
+            {
+                return Err((icon_line, format!("`icon` is for programs, and this is {}", if kind == TargetKind::Dll { "a library" } else { "a kit" })));
+            }
             manifest.package = Some(Package {
                 name,
                 version,
@@ -301,7 +370,17 @@ impl Manifest {
                 stack: stack.map(|(_, bytes)| bytes),
                 version_given,
                 license,
+                files: files.unwrap_or_default(),
+                objects: objects.unwrap_or_default(),
+                icon: icon.map(|(_, path)| path),
+                description,
             });
+            if kind == TargetKind::Megakit
+                && let Some(p) = manifest.package.as_ref().filter(|p| !p.files.is_empty() || !p.objects.is_empty())
+            {
+                let key = if p.files.is_empty() { "objects" } else { "files" };
+                return Err((line_no, format!("a megakit has no `{key}`: each of its members lists its own")));
+            }
             if kind == TargetKind::Megakit && manifest.members.is_none() {
                 return Err((line_no, "a megakit is a workspace of kits: list them in [workspace] members".to_string()));
             }
@@ -354,10 +433,6 @@ pub fn check_kit_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// A kit's version is also the name of the folder it is installed in, so it has to be one.
-/// Nothing else is asked of it: `1.4.0` and `0.0.15a build 000098` are both fine. A folder
-/// whose name starts with a dot is the store's own (a kit being copied in), and is not listed
-/// as a version, so a version does not start with one.
 /// A name in `[dependencies]`: a kit's or a megakit's, or one member of a megakit,
 /// `<megakit>.<member>` (SPEC.md).
 pub fn check_dependency_name(name: &str) -> Result<(), String> {
@@ -370,6 +445,10 @@ pub fn check_dependency_name(name: &str) -> Result<(), String> {
     }
 }
 
+/// A kit's version is also the name of the folder it is installed in, so it has to be one.
+/// Nothing else is asked of it: `1.4.0` and `0.0.15a build 000098` are both fine. A folder
+/// whose name starts with a dot is the store's own (a kit being copied in), and is not listed
+/// as a version, so a version does not start with one.
 pub fn check_kit_version(version: &str) -> Result<(), String> {
     let unusable = version.is_empty()
         || version.starts_with([' ', '.'])

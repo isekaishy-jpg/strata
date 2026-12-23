@@ -1,0 +1,260 @@
+//! Directions, turns and numbers in few bits: for vertices, for a network, for files. How far what comes
+//! back may be from what went in is said for each. Of `f32` or `f64`; the bits are the same on every machine.
+
+use std.math
+use kit.math.quat
+
+/// A number from 0 to 1 in `bits`, 1 to 32 of them; what is outside goes to the nearer end and a NaN to 0. It
+/// comes back within half of `1 / (2^bits - 1)`, and 0 and 1 exactly.
+up fn unorm[T](x: T, bits: i64) -> u32 {
+    assert(bits >= 1 && bits <= 32)
+    let most = ((1 as u64 << bits) - 1) as f64
+    return if x > 0.0 { math.floor(math.min(x as f64, 1.0) * most + 0.5) as u32 } else { 0 }
+}
+up fn from_unorm[T](p: u32, bits: i64) -> T {
+    return (p as f64 / ((1 as u64 << bits) - 1) as f64) as T
+}
+
+/// A number from -1 to 1 in `bits`, 2 to 32 of them, as graphics interfaces have it: a whole number with a
+/// sign, kept in the lowest bits. It comes back within half of `1 / (2^(bits-1) - 1)`, and -1, 0 and 1
+/// exactly. What is outside goes to the nearer end and a NaN to 0.
+up fn snorm[T](x: T, bits: i64) -> u32 {
+    assert(bits >= 2 && bits <= 32)
+    if math.is_nan(x) { return 0 }
+    let most = ((1 as i64 << (bits - 1)) - 1) as f64
+    let whole = math.round(math.clamp(x as f64, -1.0, 1.0) * most) as i64
+    return (whole & ((1 as i64 << bits) - 1)) as u32
+}
+up fn from_snorm[T](p: u32, bits: i64) -> T {
+    let most = ((1 as i64 << (bits - 1)) - 1) as f64
+    let whole = (p as i64) << (64 - bits) >> (64 - bits)
+    // The least whole number has no opposite, and is -1 too.
+    return math.max(whole as f64 / most, -1.0) as T
+}
+
+/// The nearest half float, 16 bits with 11 digits and five for the size, as graphics cards read. Halfway goes to
+/// the even one; past 65,519 is infinite; a NaN stays one.
+up fn half(x: f32) -> u16 {
+    let bits = math.f32_to_bits(x)
+    let sign = (bits >> 16 & 0x8000) as u16
+    let a = math.abs(x)
+    if math.is_nan(x) { return sign | 0x7E00 }
+    if a >= 65520.0 { return sign | 0x7C00 }
+    // Below the least ordinary one the steps are all alike; above, a step is a 1024th of the power of two.
+    if a < 0.00006103515625 { return sign | math.round_even(a * 16777216.0) as u16 }
+    let e = (bits >> 23 & 255) as i64 - 127
+    let whole = math.round_even(math.ldexp(a, 10 - e)) as i64
+    // A whole of 2048 is the next power, which the sum makes of it by itself.
+    return sign | ((e + 14) * 1024 + whole) as u16
+}
+up fn from_half(p: u16) -> f32 {
+    let e = (p >> 10 & 31) as i64
+    let part = (p & 1023) as f32
+    let a = if e == 0 { part * 0.000000059604644775390625 } else if e == 31 { if part == 0.0 { math.INF as f32 } else { math.NAN as f32 } }
+        else { math.ldexp(part + 1024.0, e - 25) }
+    return if p >= 0x8000 { -a } else { a }
+}
+
+fn corner[T](x: T, y: T) -> (T, T) {
+    return ((1.0 - math.abs(y)) * math.copysign(1.0, x), (1.0 - math.abs(x)) * math.copysign(1.0, y))
+}
+
+/// The direction kept in `bits`, one long.
+up fn from_direction[T](p: u32, bits: i64) -> [3]T {
+    let each = bits / 2
+    let x = from_snorm[f64](p, each)
+    let y = from_snorm[f64](p >> each, each)
+    let z = 1.0 - math.abs(x) - math.abs(y)
+    let (a, b) = if z < 0.0 { corner(x, y) } else { (x, y) }
+    return math.normalize([a, b, z]) as [3]T
+}
+
+/// A direction in `bits`, an even number from 8 to 32, laid out on the faces of an octahedron. It need not be
+/// one long. It comes back within 0.95 degrees of the way with 16 bits, 0.058 with 24 and 0.0037 with 32;
+/// the six axes come back exactly. One of no length, or with a NaN, is taken to be +z.
+up fn direction[T](v: [3]T, bits: i64) -> u32 {
+    assert(bits >= 8 && bits <= 32 && bits % 2 == 0)
+    let each = bits / 2
+    let w = v as [3]f64
+    let sum = math.abs(w.x) + math.abs(w.y) + math.abs(w.z)
+    if !(sum > 0.0) || math.is_inf(sum) { return 0 }
+    let flat = w.xy / sum
+    let (x, y) = if w.z < 0.0 { corner(flat.x, flat.y) } else { (flat.x, flat.y) }
+    // The nearest on the unfolded square need not be the nearest on the ball: the four round it are tried.
+    let most = (1 as i64 << (each - 1)) - 1
+    let lo: [2]f64 = [math.floor(x * most as f64), math.floor(y * most as f64)]
+    let mask = (1 as i64 << each) - 1
+    let to = math.normalize(w)
+    var best: u32 = 0
+    var least = 8.0
+    loop i in 0..4 {
+        let a = math.clamp(lo.x as i64 + (i & 1), -most, most)
+        let b = math.clamp(lo.y as i64 + (i >> 1), -most, most)
+        let p = ((a & mask) | (b & mask) << each) as u32
+        let off = math.distance(from_direction[f64](p, bits), to)
+        if off < least {
+            least = off
+            best = p
+        }
+    }
+    return best
+}
+
+/// Two directions square to `n`, one long, and to each other, so that `across`, `along`, `n` go round as x, y, z
+/// do. The same ones each time for the same `n`; they leap where `n` passes -z.
+up fn square_to[T](n: [3]T) -> ([3]T, [3]T) {
+    let s = math.copysign(1.0, n.z)
+    let a = -1.0 / (s + n.z)
+    let b = n.x * n.y * a
+    return ([1.0 + s * n.x * n.x * a, s * b, -s * n.x], [b, s + n.y * n.y * a, -n.y])
+}
+
+/// A tangent in `bits`, 2 to 32: the angle about `normal`, and one bit for whether the other tangent is
+/// `cross(normal, tangent)` or its opposite. `normal` must be the very one that `from_tangent` is given, so
+/// the one that came back from its own packing. Within `180 / 2^(bits-1)` degrees of the part of `along` that
+/// is square to `normal`.
+up fn tangent[T](along: [3]T, normal: [3]T, mirrored: bool, bits: i64) -> u32 {
+    assert(bits >= 2 && bits <= 32)
+    let (a, b) = square_to(normal)
+    let part = math.atan2(math.dot(along, b), math.dot(along, a)) as f64 / math.TAU
+    let steps = 1 as i64 << (bits - 1)
+    let at = if math.is_nan(part) { 0 } else { math.round(part * steps as f64) as i64 & (steps - 1) }
+    return (at << 1) as u32 | (if mirrored { 1 as u32 } else { 0 })
+}
+/// The tangent, one long, and whether it is mirrored.
+up fn from_tangent[T](p: u32, normal: [3]T, bits: i64) -> ([3]T, bool) {
+    let (a, b) = square_to(normal)
+    let steps = (1 as i64 << (bits - 1)) as f64
+    let (s, c) = math.sin_cos((p >> 1) as f64 / steps * math.TAU)
+    return (a * c as T + b * s as T, (p & 1) == 1)
+}
+
+// The three smallest of the four numbers, each in `each` bits, and which was left out.
+fn smallest(q: quat.Quat[f64], each: i64) -> u64 {
+    let v = [q.x, q.y, q.z, q.w]
+    let big = math.max_index(math.abs(v))
+    let long = math.norm(v)
+    if !(long > 0.0) || math.is_inf(long) { return 3 }
+    // Turned so that the one left out is above 0; no other can be past half the root of 2.
+    let k = math.copysign(math.SQRT2, v[big]) / long
+    var p: u64 = big as u64
+    var at: i64 = 2
+    loop i in 0..4 {
+        if i == big { continue }
+        p |= snorm(v[i] * k, each) as u64 << at
+        at += each
+    }
+    return p
+}
+fn from_smallest(p: u64, each: i64) -> quat.Quat[f64] {
+    let big = (p & 3) as i64
+    var v = [0.0; 4]
+    var at: i64 = 2
+    loop i in 0..4 {
+        if i == big { continue }
+        v[i] = from_snorm[f64]((p >> at & ((1 as u64 << each) - 1)) as u32, each) / math.SQRT2
+        at += each
+    }
+    v[big] = math.sqrt(math.max(0.0, 1.0 - math.dot(v, v)))
+    return quat.Quat[f64] { x: v[0], y: v[1], z: v[2], w: v[3] }.normalize()
+}
+fn wide[T](q: quat.Quat[T]) -> quat.Quat[f64] {
+    return quat.Quat[f64] { x: q.x as f64, y: q.y as f64, z: q.z as f64, w: q.w as f64 }
+}
+fn narrow[T](q: quat.Quat[f64]) -> quat.Quat[T] {
+    return quat.Quat[T] { x: q.x as T, y: q.y as T, z: q.z as T, w: q.w as T }
+}
+
+/// A turn in 32 bits. It comes back as a turn within 0.28 degrees, and no turn at all exactly.
+up fn turn32[T](q: quat.Quat[T]) -> u32 { return smallest(wide(q), 10) as u32 }
+up fn from_turn32[T](p: u32) -> quat.Quat[T] { return narrow[T](from_smallest(p as u64, 10)) }
+
+/// A turn in the lowest 47 bits, so in six bytes. It comes back within 0.0088 degrees.
+up fn turn48[T](q: quat.Quat[T]) -> u64 { return smallest(wide(q), 15) }
+up fn from_turn48[T](p: u64) -> quat.Quat[T] { return narrow[T](from_smallest(p, 15)) }
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+
+test fn any_way(r: *rand.Rng) -> [3]f64 {
+    loop {
+        let v = [r.next_f64() * 2.0 - 1.0, r.next_f64() * 2.0 - 1.0, r.next_f64() * 2.0 - 1.0]
+        if math.norm(v) < 1.0 && math.norm(v) > 0.01 { return math.normalize(v) }
+    }
+}
+
+test "numbers from 0 to 1 and from -1 to 1" {
+    loop bits in 2..33 {
+        let (step, wide_step) = (0.5 / ((1 as u64 << bits) - 1) as f64, 0.5 / ((1 as u64 << (bits - 1)) - 1) as f64)
+        loop i in 0..101 {
+            let x = i as f64 / 100.0
+            assert(math.abs(from_unorm[f64](unorm(x, bits), bits) - x) <= step * 1.0001)
+            assert(math.abs(from_snorm[f64](snorm(x * 2.0 - 1.0, bits), bits) - (x * 2.0 - 1.0)) <= wide_step * 1.0001)
+        }
+        assert(from_unorm[f64](unorm(1.0, bits), bits) == 1.0 && from_unorm[f64](unorm(-4.0, bits), bits) == 0.0)
+        assert(from_snorm[f64](snorm(-7.0, bits), bits) == -1.0 && from_snorm[f64](snorm(0.0, bits), bits) == 0.0)
+    }
+    assert(snorm(-1.0, 8) == 0x81 && from_snorm[f64](0x80, 8) == -1.0 && unorm(0.5, 8) == 128 && unorm(math.NAN, 8) == 0)
+}
+
+test "half floats, every one" {
+    loop p in 0..65536 {
+        let x = from_half(p as u16)
+        if math.is_nan(x) { assert((half(x) & 0x7FFF) == 0x7E00) } else { assert(half(x) == p as u16) }
+    }
+    assert(half(1.0) == 0x3C00 && half(-2.0) == 0xC000 && half(65504.0) == 0x7BFF && half(65519.99) == 0x7BFF && half(65520.0) == 0x7C00)
+    // Halfway to the even one, and the step just past it.
+    assert(half(1.00048828125) == 0x3C00 && half(1.0004884) == 0x3C01 && half(1.00146484375) == 0x3C02)
+    assert(half(0.000000029802322) == 0 && half(0.00000002980233) == 1)
+}
+
+test "directions, how far they come back" {
+    var r = rand.Rng.new(31)
+    loop i, bits in [16, 24, 32][..] {
+        var worst = 0.0
+        loop _ in 0..40000 {
+            let v = any_way(&r)
+            worst = math.max(worst, math.distance(from_direction[f64](direction(v * 3.0, bits), bits), v))
+        }
+        let limit = [0.95, 0.058, 0.0037][i]
+        assert(math.to_degrees(worst) < limit && math.to_degrees(worst) > limit * 0.5)
+        loop axis in 0..6 {
+            var v = [0.0; 3]
+            v[axis / 2] = if axis % 2 == 0 { 1.0 } else { -1.0 }
+            assert(from_direction[f64](direction(v, bits), bits) == v)
+        }
+    }
+    assert(from_direction[f32](direction([0.0 as f32; 3], 16), 16) == [0.0, 0.0, 1.0])
+}
+
+test "turns, how far they come back" {
+    var r = rand.Rng.new(32)
+    var worst = [0.0; 2]
+    loop _ in 0..40000 {
+        let q = quat.Quat.exp(any_way(&r) * (r.next_f64() * math.PI))
+        worst[0] = math.max(worst[0], from_turn32[f64](turn32(q)).angle(q))
+        worst[1] = math.max(worst[1], from_turn48[f64](turn48(q)).angle(q))
+    }
+    assert(math.to_degrees(worst[0]) < 0.28 && math.to_degrees(worst[0]) > 0.14)
+    assert(math.to_degrees(worst[1]) < 0.0088 && math.to_degrees(worst[1]) > 0.0044)
+    let still = from_turn32[f64](turn32(quat.Quat.still[f64]()))
+    assert(still.w == 1.0 && still.x == 0.0)
+}
+
+test "tangents beside their normal" {
+    var r = rand.Rng.new(33)
+    var worst = 0.0
+    loop i in 0..20000 {
+        let n = from_direction[f64](direction(any_way(&r), 16), 16)
+        let t = math.normalize(math.cross(n, any_way(&r)))
+        let (back, side) = from_tangent(tangent(t, n, i % 2 == 0, 8), n, 8)
+        assert(side == (i % 2 == 0) && math.abs(math.dot(back, n)) < 1e-15)
+        worst = math.max(worst, 2.0 * math.asin(math.distance(back, t) * 0.5))
+        let (a, b) = square_to(n)
+        assert(math.distance(math.cross(a, b), n) < 1e-15)
+    }
+    assert(math.to_degrees(worst) < 1.4063)
+}

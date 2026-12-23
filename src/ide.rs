@@ -59,9 +59,9 @@ fn extract_symbols_json_here(src: &str, file_name: &str) -> Result<String, Diagn
             }
             // A test's name is a string literal, held as bytes, one to a `char`; it is
             // shown as the text those bytes spell.
-            ItemKind::TestDef { name, .. } => {
+            ItemKind::TestDef { name, bench, .. } => {
                 let bytes: Vec<u8> = name.chars().map(|c| c as u32 as u8).collect();
-                ("test", String::from_utf8_lossy(&bytes).into_owned())
+                (if *bench { "bench" } else { "test" }, String::from_utf8_lossy(&bytes).into_owned())
             }
             ItemKind::Use { path, .. } => ("use", path.join(".")),
             ItemKind::TypeDef { name, body, .. } => {

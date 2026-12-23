@@ -1,0 +1,1242 @@
+//! Triangles packed with Draco, as `KHR_draco_mesh_compression` puts them in a glTF file: bitstream 2.2,
+//! both ways it has of telling which points make a triangle, and every way today's encoders have of
+//! guessing a number from the ones before it. Point clouds and older bitstreams are refused.
+//! The format is described at https://google.github.io/draco/spec/.
+//!
+//! Points come out in the order the triangles need them. A mesh told in its own order keeps that order.
+use std.fmt
+use std.math
+use std.mem
+use std.vec
+use kit.data.codec
+
+up type DracoErr =
+    | Corrupt
+    | Unsupported
+    | TooLarge
+
+/// What an attribute is for. A glTF file does not go by this but by `Attribute.id`.
+up let POSITION: i64 = 0
+up let NORMAL: i64 = 1
+up let COLOR: i64 = 2
+up let TEXCOORD: i64 = 3
+up let GENERIC: i64 = 4
+
+up type Attribute = {
+    id: i64,
+    kind: i64,
+    wide: i64,
+    /// Whether whole numbers stand for 0 to 1, or -1 to 1. `values` has them as they are.
+    normalized: bool,
+    /// How far apart the values are that could be told, or 0 if they are as they were.
+    step: f64 = 0.0,
+    /// Each different value once, `wide` numbers long.
+    values: []f64,
+    /// Which value each point has.
+    of: []u32,
+}
+
+up type Packed = { points: i64, indices: []u32, attributes: vec.Vec[Attribute], alloc: mem.Allocator }
+
+up fn Packed.free(p: *Packed) {
+    loop i in 0..p.attributes.len {
+        let a = &p.attributes.ptr[i]
+        p.alloc.free(a.values.ptr as ^u8, (a.values.len * 8) as u64, 8)
+        p.alloc.free(a.of.ptr as ^u8, (a.of.len * 4) as u64, 4)
+    }
+    p.attributes.free()
+    p.alloc.free(p.indices.ptr as ^u8, (p.indices.len * 4) as u64, 4)
+}
+
+/// The attribute a file calls `id`, or null.
+up fn Packed.find(p: *Packed, id: i64) -> ?*Attribute {
+    loop i in 0..p.attributes.len { if p.attributes.ptr[i].id == id { return &p.attributes.ptr[i] } }
+    return null
+}
+
+/// Reading past the end gives zeros and says so in `bad`.
+type Source = { b: []u8, at: i64 = 0, bit: i64 = 0, bad: bool = false }
+
+fn Source.byte(s: *Source) -> i64 {
+    if s.at >= s.b.len { s.bad = true; return 0 }
+    s.at += 1
+    return s.b[s.at - 1] as i64
+}
+
+fn Source.little(s: *Source, bytes: i64) -> i64 {
+    var out: i64 = 0
+    loop k in 0..bytes { out |= s.byte() << (k * 8) }
+    return out
+}
+
+/// A count, seven bits to a byte.
+fn Source.count(s: *Source) -> i64 {
+    var out: i64 = 0
+    loop k in 0..6 {
+        let c = s.byte()
+        out |= (c & 127) << (k * 7)
+        if c < 128 { return out }
+    }
+    s.bad = true
+    return 0
+}
+
+fn Source.bits(s: *Source, n: i64) -> i64 {
+    var out: i64 = 0
+    var got: i64 = 0
+    loop got < n {
+        if s.at >= s.b.len { s.bad = true; return 0 }
+        let take = math.min(n - got, 8 - s.bit)
+        out |= ((s.b[s.at] as i64 >> s.bit) & ((1 << take) - 1)) << got
+        got += take
+        s.bit += take
+        if s.bit == 8 { s.bit = 0; s.at += 1 }
+    }
+    return out
+}
+
+fn Source.align(s: *Source) { if s.bit > 0 { s.bit = 0; s.at += 1 } }
+
+/// The next `n` bytes.
+fn Source.take(s: *Source, n: i64) -> []u8 {
+    if n < 0 || n > s.b.len - s.at { s.bad = true; return s.b[0..0] }
+    s.at += n
+    return s.b[s.at - n..s.at]
+}
+
+fn Source.signed(s: *Source) -> i64 {
+    let n = s.little(4)
+    return if n > 0x7fffffff { n - (1 << 32) } else { n }
+}
+
+fn Source.float(s: *Source) -> f32 { return math.f32_from_bits(s.little(4) as u32) }
+
+/// A range coder that is read from its end.
+type Coder = { b: []u8, at: i64 = 0, state: i64 = 0, base: i64 = 4096, zero: i64 = 128 }
+
+fn coder(s: *Source, b: []u8, base: i64) -> Coder {
+    var out = Coder { b, base }
+    if b.len == 0 { s.bad = true; return out }
+    let extra = b[b.len - 1] as i64 >> 6
+    if extra >= b.len { s.bad = true; return out }
+    out.at = b.len - 1 - extra
+    loop k in 0..extra + 1 { out.state |= b[out.at + k] as i64 << (k * 8) }
+    out.state = (out.state & ((1 << (extra * 8 + 6)) - 1)) + base
+    if out.state >= base * 256 { s.bad = true }
+    return out
+}
+
+/// A run of yes and no, with how likely no is before it.
+fn flags(s: *Source) -> Coder {
+    let zero = s.byte()
+    var out = coder(s, s.take(s.count()), 4096)
+    out.zero = zero
+    return out
+}
+
+fn Coder.flag(c: *Coder) -> bool {
+    if c.state < c.base && c.at > 0 {
+        c.at -= 1
+        c.state = c.state * 256 + c.b[c.at] as i64
+    }
+    let p = 256 - c.zero
+    let whole = c.state / 256
+    let rest = c.state % 256
+    if rest < p { c.state = whole * p + rest; return true }
+    c.state = c.state - whole * p - p
+    return false
+}
+
+/// How likely each symbol is, and which symbol each share of the range belongs to.
+type Chances = { share: ^i64, before: ^i64, which: ^u32, n: i64, bits: i64 }
+
+fn Chances.free(c: *Chances) {
+    mem.heap.free(c.share as ^u8, (c.n * 8) as u64, 8)
+    mem.heap.free(c.before as ^u8, (c.n * 8) as u64, 8)
+    mem.heap.free(c.which as ^u8, (4 << c.bits) as u64, 4)
+}
+
+fn chances(s: *Source, bits: i64) -> ?Chances {
+    let n = s.count()
+    // One byte can skip 64 symbols at most.
+    if s.bad || n < 1 || n / 64 > s.b.len - s.at { return null }
+    var out = Chances { share: mem.alloc_array[i64](&mem.heap, n), before: mem.alloc_array[i64](&mem.heap, n), which: mem.alloc_array[u32](&mem.heap, 1 << bits), n, bits }
+    var i: i64 = 0
+    var sum: i64 = 0
+    var good = true
+    loop good && i < n {
+        let first = s.byte()
+        let more = first & 3
+        if more == 3 {
+            let end = i + (first >> 2) + 1
+            if end > n { good = false; break }
+            loop i < end { out.share[i] = 0; out.before[i] = sum; i += 1 }
+            continue
+        }
+        var share = first >> 2
+        loop k in 0..more { share |= s.byte() << (k * 8 + 6) }
+        if s.bad || share > (1 << bits) - sum { good = false; break }
+        out.share[i] = share
+        out.before[i] = sum
+        loop k in sum..sum + share { out.which[k] = i as u32 }
+        sum += share
+        i += 1
+    }
+    if !good || s.bad || sum != 1 << bits { out.free(); return null }
+    return out
+}
+
+fn Coder.symbol(c: *Coder, from: *Chances) -> i64 {
+    loop c.state < c.base && c.at > 0 {
+        c.at -= 1
+        c.state = c.state * 256 + c.b[c.at] as i64
+    }
+    let rest = c.state & ((1 << from.bits) - 1)
+    let out = from.which[rest] as i64
+    c.state = (c.state >> from.bits) * from.share[out] + rest - from.before[out]
+    return out
+}
+
+/// `count` numbers, none below zero, that come in groups of `wide`.
+fn symbols(s: *Source, count: i64, wide: i64, out: ^i64) -> bool {
+    if count == 0 { return true }
+    let way = s.byte()
+    if way > 1 || s.bad { return false }
+    var bits: i64 = 12
+    if way == 1 {
+        let longest = s.byte()
+        if longest < 1 || longest > 18 { return false }
+        bits = math.clamp(longest * 3 / 2, 12, 20)
+    }
+    let read = chances(s, bits)
+    if read == null { return false }
+    var from = read
+    defer from.free()
+    var c = coder(s, s.take(s.count()), 4 << bits)
+    if s.bad { return false }
+    if way == 1 {
+        loop i in 0..count { out[i] = c.symbol(&from) }
+        return true
+    }
+    // How many bits the numbers of a group have is coded, and the bits themselves follow plainly.
+    var i: i64 = 0
+    loop i < count {
+        let size = c.symbol(&from)
+        if size > 32 { return false }
+        loop k in 0..wide { out[i + k] = s.bits(size) }
+        if s.bad { return false }
+        i += wide
+    }
+    s.align()
+    return true
+}
+
+// A corner is one point of one triangle: triangle `c / 3`, and which of its three points `c % 3`. The edge
+// across from a corner has one other triangle at most, whose corner there is the opposite one.
+
+fn next(c: i64) -> i64 { return if c < 0 { c } else if c % 3 == 2 { c - 2 } else { c + 1 } }
+
+fn last(c: i64) -> i64 { return if c < 0 { c } else if c % 3 == 0 { c + 2 } else { c - 1 } }
+
+/// How the triangles hang together, or how they do for attributes that are cut along `seam`.
+type Table = {
+    /// The vertex at each corner.
+    vert: ^i32,
+    opposite: ^i32,
+    /// The corner of each vertex that has nothing to its left, or any if it goes all around. -1 for a vertex that is gone.
+    first: ^i32,
+    verts: i64 = 0,
+    /// Whether the edge across from a corner is cut.
+    seam: ?^bool = null,
+}
+
+fn Table.over(t: *Table, c: i64) -> i64 {
+    if c < 0 { return -1 }
+    let seam = t.seam
+    if seam != null && seam[c] { return -1 }
+    return t.opposite[c] as i64
+}
+
+/// The next corner of the same vertex, to the left or to the right.
+fn Table.left(t: *Table, c: i64) -> i64 { return next(t.over(next(c))) }
+fn Table.right(t: *Table, c: i64) -> i64 { return last(t.over(last(c))) }
+
+fn Table.edge(t: *Table, v: i64) -> bool { return t.first[v] < 0 || t.left(t.first[v] as i64) < 0 }
+
+fn Table.join(t: *Table, a: i64, b: i64) -> bool {
+    if a < 0 || b < 0 || a == b || t.opposite[a] >= 0 || t.opposite[b] >= 0 { return false }
+    t.opposite[a] = b as i32
+    t.opposite[b] = a as i32
+    return true
+}
+
+fn Table.at(t: *Table, c: i64) -> i64 { return t.vert[c] as i64 }
+
+fn filled(a: mem.Allocator, n: i64, x: i32) -> ^i32 {
+    let out = mem.alloc_array[i32](a, n + 1)
+    loop i in 0..n { out[i] = x }
+    return out
+}
+
+/// The triangles of a mesh, and where it is cut for the attributes that have more than one value at a vertex.
+type Surface = { corners: i64, all: Table, inner: ^bool, cuts: []Table }
+
+type Split = { source: i64, target: i64, right: bool = false }
+
+let WIDEST: i64 = 0x7fffffffffffffff
+
+let C: i64 = 0
+let S: i64 = 1
+let L: i64 = 3
+let R: i64 = 5
+let E: i64 = 7
+
+/// Which triangles there are, one symbol each: how a triangle joins the edge of what is there already.
+fn surface(s: *Source, most: i64, a: mem.Allocator) -> Surface ! DracoErr {
+    let way = s.byte()
+    if way != 0 && way != 2 { return err(if way == 1 { DracoErr.Unsupported } else { DracoErr.Corrupt }) }
+    let told = s.count()
+    let faces = s.count()
+    let sheets = s.byte()
+    let steps = s.count()
+    let halves = s.count()
+    let splits = s.count()
+    if s.bad || steps > faces || halves > steps || splits > faces || told > faces * 3 { return err(DracoErr.Corrupt) }
+    if faces * 3 > most || faces * 3 * (sheets + 1) > 400000000 { return err(DracoErr.TooLarge) }
+    if splits > s.b.len { return err(DracoErr.Corrupt) }
+
+    let list = mem.alloc_array[Split](a, splits + 1)
+    var before: i64 = 0
+    loop i in 0..splits {
+        let source = before + s.count()
+        let back = s.count()
+        if s.bad || back > source || source >= steps { return err(DracoErr.Corrupt) }
+        list[i] = Split { source, target: source - back }
+        before = source
+    }
+    loop i in 0..splits { list[i].right = s.bits(1) == 1 }
+    s.align()
+
+    var plain = Source { b: s.b[0..0] }
+    if way == 0 { plain.b = s.take(s.count()) }
+    var closed = flags(s)
+    let cutting = mem.alloc_array[Coder](a, sheets + 1)
+    loop i in 0..sheets { cutting[i] = flags(s) }
+    // One list of symbols for each number of triangles a vertex may have so far.
+    var lists: [6]^i64 = [mem.alloc_array[i64](a, 1); 6]
+    var left: [6]i64 = [0; 6]
+    if way == 2 {
+        loop i in 0..6 {
+            left[i] = s.count()
+            if s.bad || left[i] > faces { return err(DracoErr.Corrupt) }
+            lists[i] = mem.alloc_array[i64](a, left[i] + 1)
+            if !symbols(s, left[i], 1, lists[i]) { return err(DracoErr.Corrupt) }
+        }
+    }
+    if s.bad { return err(DracoErr.Corrupt) }
+
+    let corners = faces * 3
+    let room = told + halves
+    var t = Table { vert: filled(a, corners, -1), opposite: filled(a, corners, -1), first: filled(a, room, -1) }
+    let inner = mem.alloc_array[bool](a, room + 1)
+    let degree = filled(a, room, 0)
+    loop i in 0..room { inner[i] = false }
+    // The corners across from the open edges that are being worked at.
+    var open = vec.Vec.new[i64](&mem.heap)
+    defer open.free()
+    // Where a later step takes up an edge that an earlier one left.
+    var waiting = vec.Vec.new[Split](&mem.heap)
+    defer waiting.free()
+    var pending = splits
+    var context: i64 = -1
+    loop i in 0..steps {
+        let c = i * 3
+        var kind = E
+        if way == 2 {
+            if context >= 0 {
+                left[context] -= 1
+                if left[context] < 0 { return err(DracoErr.Corrupt) }
+                let k = lists[context][left[context]]
+                if k > 4 { return err(DracoErr.Corrupt) }
+                kind = if k == 0 { C } else { k * 2 - 1 }
+            }
+        } else {
+            kind = plain.bits(1)
+            if kind == 1 { kind |= plain.bits(2) << 1 }
+            if plain.bad { return err(DracoErr.Corrupt) }
+        }
+        if kind != E && open.len == 0 { return err(DracoErr.Corrupt) }
+        if kind == C {
+            // Between two open edges that share a vertex, which is all around now.
+            let x = open.ptr[open.len - 1]
+            let v = t.at(next(x))
+            let y = next(t.first[v] as i64)
+            if y < 0 || !t.join(x, c + 1) || !t.join(y, c + 2) { return err(DracoErr.Corrupt) }
+            let from = t.at(last(x))
+            let to = t.at(next(y))
+            if v == from || v == to { return err(DracoErr.Corrupt) }
+            t.vert[c] = v as i32
+            t.vert[c + 1] = to as i32
+            t.vert[c + 2] = from as i32
+            t.first[from] = (c + 2) as i32
+            inner[v] = true
+            open.ptr[open.len - 1] = c
+        } else if kind == R || kind == L {
+            // On one open edge, with a new vertex.
+            let x = open.ptr[open.len - 1]
+            let tip = if kind == R { c + 2 } else { c + 1 }
+            if t.verts >= room || !t.join(x, tip) { return err(DracoErr.Corrupt) }
+            let far = t.at(last(x))
+            t.vert[tip] = t.verts as i32
+            t.first[t.verts] = tip as i32
+            t.verts += 1
+            t.vert[next(tip)] = far as i32
+            t.first[far] = next(tip) as i32
+            t.vert[last(tip)] = t.vert[next(x)]
+            open.ptr[open.len - 1] = c
+        } else if kind == S {
+            // Between two open edges of which each has a vertex that turns out to be the same one.
+            let y = open.ptr[open.len - 1]
+            open.len -= 1
+            loop k in 0..waiting.len { if waiting.ptr[k].source == i { open.push(waiting.ptr[k].target) } }
+            if open.len == 0 { return err(DracoErr.Corrupt) }
+            let x = open.ptr[open.len - 1]
+            if x == y || !t.join(x, c + 2) || !t.join(y, c + 1) { return err(DracoErr.Corrupt) }
+            let v = t.at(last(x))
+            let gone = t.at(next(y))
+            let from = t.at(last(y))
+            if v == gone { return err(DracoErr.Corrupt) }
+            t.vert[c] = v as i32
+            t.vert[c + 1] = t.vert[next(x)]
+            t.vert[c + 2] = from as i32
+            t.first[from] = (c + 2) as i32
+            degree[v] += degree[gone]
+            t.first[v] = t.first[gone]
+            let start = next(y)
+            var n = start
+            loop n >= 0 {
+                t.vert[n] = v as i32
+                n = t.left(n)
+                if n == start { return err(DracoErr.Corrupt) }
+            }
+            t.first[gone] = -1
+            open.ptr[open.len - 1] = c
+        } else {
+            if t.verts + 3 > room { return err(DracoErr.Corrupt) }
+            loop k in 0..3 {
+                t.vert[c + k] = (t.verts + k) as i32
+                t.first[t.verts + k] = (c + k) as i32
+            }
+            t.verts += 3
+            open.push(c)
+        }
+        if way == 2 {
+            let more: [3]i32 = if kind == R { [1, 1, 2] } else if kind == L { [1, 2, 1] } else if kind == E { [2, 2, 2] } else { [0, 1, 1] }
+            loop k in 0..3 { degree[t.at(c + k)] += more[k] }
+            context = math.clamp(degree[t.at(c + 1)] as i64, 2, 7) - 2
+        }
+        // The encoder went the other way, so its steps are counted from the end.
+        let theirs = steps - i - 1
+        loop pending > 0 && (kind == L || kind == R || kind == E) {
+            let e = &list[pending - 1]
+            if e.source > theirs { return err(DracoErr.Corrupt) }
+            if e.source < theirs { break }
+            waiting.push(Split { source: steps - e.target - 1, target: if e.right { next(c) } else { last(c) } })
+            pending -= 1
+        }
+    }
+    // What is still open is done, or lacks one triangle in the middle.
+    var made = steps
+    loop open.len > 0 {
+        open.len -= 1
+        let x = open.ptr[open.len]
+        if !closed.flag() { continue }
+        if made >= faces { return err(DracoErr.Corrupt) }
+        let c = made * 3
+        let n = t.at(next(x))
+        let y = next(t.first[n] as i64)
+        if y < 0 { return err(DracoErr.Corrupt) }
+        let m = t.at(next(y))
+        let z = next(t.first[m] as i64)
+        if z < 0 || !t.join(c, x) || !t.join(c + 1, y) || !t.join(c + 2, z) { return err(DracoErr.Corrupt) }
+        t.vert[c] = m as i32
+        t.vert[c + 1] = t.vert[next(z)]
+        t.vert[c + 2] = n as i32
+        loop k in 0..3 { inner[t.at(c + k)] = true }
+        made += 1
+    }
+    if made != faces { return err(DracoErr.Corrupt) }
+
+    let cuts = mem.alloc_array[Table](a, sheets + 1)
+    let cut = mem.alloc_array[bool](a, room + 1)
+    loop i in 0..sheets {
+        let seam = mem.alloc_array[bool](a, corners + 1)
+        loop c in 0..corners { seam[c] = false }
+        loop v in 0..room { cut[v] = false }
+        loop c in 0..corners {
+            let o = t.opposite[c] as i64
+            if o >= 0 && o / 3 < c / 3 { continue }
+            if o >= 0 && !cutting[i].flag() { continue }
+            seam[c] = true
+            if o >= 0 { seam[o] = true }
+            cut[t.at(next(c))] = true
+            cut[t.at(last(c))] = true
+        }
+        // Each piece a vertex is cut into is a vertex of its own here.
+        var own = Table { vert: filled(a, corners, -1), opposite: t.opposite, first: filled(a, corners, -1), seam }
+        loop v in 0..t.verts {
+            var c = t.first[v] as i64
+            if c < 0 { continue }
+            if cut[v] {
+                let start = c
+                loop {
+                    let n = own.left(c)
+                    if n < 0 { break }
+                    if n == start { return err(DracoErr.Corrupt) }
+                    c = n
+                }
+            }
+            let start = c
+            loop {
+                if c == start || seam[next(c)] {
+                    if own.verts >= corners { return err(DracoErr.Corrupt) }
+                    own.first[own.verts] = c as i32
+                    own.verts += 1
+                }
+                own.vert[c] = (own.verts - 1) as i32
+                c = t.right(c)
+                if c < 0 || c == start { break }
+            }
+        }
+        loop c in 0..corners { if own.vert[c] < 0 { return err(DracoErr.Corrupt) } }
+        cuts[i] = own
+    }
+    return ok(Surface { corners, all: t, inner, cuts: cuts[0..sheets] })
+}
+
+/// Number the points: one for each vertex, or for each piece of it that differs in some attribute.
+fn pointed(f: *Surface, out: ^u32) -> i64 {
+    let t = &f.all
+    var n: i64 = 0
+    loop v in 0..t.verts {
+        var start = t.first[v] as i64
+        if start < 0 { continue }
+        if f.inner[v] {
+            var found = false
+            loop i in 0..f.cuts.len {
+                let own = &f.cuts[i]
+                var c = t.right(start)
+                loop c >= 0 && c != start {
+                    if own.vert[c] != own.vert[start] { start = c; found = true; break }
+                    c = t.right(c)
+                }
+                if found { break }
+            }
+        }
+        var c = start
+        var before = start
+        loop {
+            var same = c != start
+            loop i in 0..f.cuts.len { if f.cuts[i].vert[c] != f.cuts[i].vert[before] { same = false } }
+            if !same { n += 1 }
+            out[c] = (n - 1) as u32
+            before = c
+            c = t.right(c)
+            if c < 0 || c == start { break }
+        }
+    }
+    return n
+}
+
+/// The order values are told in: which each vertex has, and at which corner each was met.
+type Order = { of: ^i32, corner: ^i32, n: i64 = 0 }
+
+fn Order.meet(o: *Order, v: i64, c: i64) {
+    if o.of[v] >= 0 { return }
+    o.of[v] = o.n as i32
+    o.corner[o.n] = c as i32
+    o.n += 1
+}
+
+fn seen(done: ^bool, c: i64) -> bool { return c < 0 || done[c / 3] }
+
+/// From triangle to triangle, to the right first.
+fn deep(t: *Table, corners: i64, o: *Order, done: ^bool) -> bool {
+    var stack = vec.Vec.new[i64](&mem.heap)
+    defer stack.free()
+    loop f in 0..corners / 3 {
+        if done[f] { continue }
+        stack.push(f * 3)
+        o.meet(t.at(f * 3 + 1), f * 3 + 1)
+        o.meet(t.at(f * 3 + 2), f * 3 + 2)
+        loop stack.len > 0 {
+            var c = stack.ptr[stack.len - 1]
+            if seen(done, c) { stack.len -= 1; continue }
+            loop {
+                if c < 0 { return false }
+                done[c / 3] = true
+                let v = t.at(c)
+                if o.of[v] < 0 {
+                    o.meet(v, c)
+                    if !t.edge(v) { c = t.over(next(c)); continue }
+                }
+                let r = t.over(next(c))
+                let l = t.over(last(c))
+                if seen(done, r) {
+                    if seen(done, l) { stack.len -= 1; break }
+                    c = l
+                } else if seen(done, l) {
+                    c = r
+                } else {
+                    stack.ptr[stack.len - 1] = l
+                    stack.push(r)
+                    break
+                }
+            }
+        }
+    }
+    return true
+}
+
+type Heaps = { of: [3]vec.Vec[i64], best: i64 = 0, degree: ^i32 }
+
+/// How soon to go to a corner: at once where the vertex is known, and later where little tells of it.
+fn Heaps.rank(h: *Heaps, t: *Table, o: *Order, c: i64) -> i64 {
+    let v = t.at(c)
+    if o.of[v] >= 0 { return 0 }
+    h.degree[v] += 1
+    return if h.degree[v] > 1 { 1 } else { 2 }
+}
+
+fn Heaps.push(h: *Heaps, c: i64, rank: i64) {
+    h.of[rank].push(c)
+    h.best = math.min(h.best, rank)
+}
+
+/// To where the most is known of the next vertex.
+fn easiest(t: *Table, corners: i64, o: *Order, done: ^bool, degree: ^i32) -> bool {
+    var h = Heaps { of: [vec.Vec.new[i64](&mem.heap), vec.Vec.new[i64](&mem.heap), vec.Vec.new[i64](&mem.heap)], degree }
+    defer loop k in 0..3 { h.of[k].free() }
+    loop f in 0..corners / 3 {
+        if done[f] { continue }
+        h.best = 0
+        h.of[0].push(f * 3)
+        o.meet(t.at(f * 3 + 1), f * 3 + 1)
+        o.meet(t.at(f * 3 + 2), f * 3 + 2)
+        o.meet(t.at(f * 3), f * 3)
+        loop {
+            loop h.best < 3 && h.of[h.best].len == 0 { h.best += 1 }
+            if h.best == 3 { break }
+            let from = &h.of[h.best]
+            from.len -= 1
+            var c = from.ptr[from.len]
+            if seen(done, c) { continue }
+            loop {
+                done[c / 3] = true
+                o.meet(t.at(c), c)
+                let r = t.over(next(c))
+                let l = t.over(last(c))
+                let shut = seen(done, r)
+                if !seen(done, l) {
+                    let rank = h.rank(t, o, l)
+                    if shut && rank <= h.best { c = l; continue }
+                    h.push(l, rank)
+                }
+                if !shut {
+                    let rank = h.rank(t, o, r)
+                    if rank <= h.best { c = r; continue }
+                    h.push(r, rank)
+                }
+                break
+            }
+        }
+    }
+    return true
+}
+
+/// How what was guessed and what was told make a value: `low` to `high` as a ring, or a direction on a
+/// folded square with sides of `top`.
+type Mend = { round: bool, low: i64 = 0, high: i64 = 0, middle: i64 = 0, top: i64 = 0 }
+
+fn mending(s: *Source, kind: i64) -> ?Mend {
+    let x = s.signed()
+    let y = s.signed()
+    if s.bad { return null }
+    if kind == 1 { return if x > y { null } else { Mend { round: false, low: x, high: y } } }
+    if x < 3 || x >= 1 << 30 || (x & (x + 1)) != 0 { return null }
+    return Mend { round: true, middle: x / 2, top: x - 1 }
+}
+
+/// Fold the outer half of the square in, or the inner out.
+fn fold(p: *[2]i64, middle: i64) {
+    var a: i64 = 1
+    var b: i64 = 1
+    if !(p[0] >= 0 && p[1] >= 0) {
+        a = if p[0] > 0 { 1 } else { -1 }
+        b = if p[1] > 0 { 1 } else { -1 }
+        if p[0] <= 0 && p[1] <= 0 { a = -1; b = -1 }
+    }
+    let x = p[0] * 2 - a * middle
+    let y = p[1] * 2 - b * middle
+    let sign: i64 = if a * b >= 0 { -1 } else { 1 }
+    p[0] = (y * sign + a * middle) / 2
+    p[1] = (x * sign + b * middle) / 2
+}
+
+fn turned(p: [2]i64, quarters: i64) -> [2]i64 {
+    if quarters == 1 { return [p[1], -p[0]] }
+    if quarters == 2 { return [-p[0], -p[1]] }
+    if quarters == 3 { return [-p[1], p[0]] }
+    return p
+}
+
+/// Put the value in the place of what was told of it. False if there is no such value.
+fn Mend.apply(m: *Mend, guess: ^i64, out: ^i64, wide: i64) -> bool {
+    if !m.round {
+        let size = 1 + m.high - m.low
+        loop k in 0..wide {
+            var x = math.clamp(guess[k], m.low, m.high) + out[k]
+            if x > m.high { x -= size } else if x < m.low { x += size }
+            if x < m.low || x > m.high { return false }
+            out[k] = x
+        }
+        return true
+    }
+    var p: [2]i64 = [guess[0] - m.middle, guess[1] - m.middle]
+    let outside = math.abs(p[0]) + math.abs(p[1]) > m.middle
+    if outside { fold(&p, m.middle) }
+    // Turned so that every guess is in the same quarter.
+    var quarters: i64 = 0
+    if p[0] == 0 { quarters = if p[1] == 0 { 0 } else if p[1] > 0 { 3 } else { 1 } } else if p[0] > 0 { quarters = if p[1] >= 0 { 2 } else { 1 } } else { quarters = if p[1] <= 0 { 0 } else { 3 } }
+    p = turned(p, quarters)
+    loop k in 0..2 {
+        p[k] += out[k]
+        if p[k] > m.middle { p[k] -= m.top + 1 } else if p[k] < -m.middle { p[k] += m.top + 1 }
+    }
+    p = turned(p, (4 - quarters) % 4)
+    if outside { fold(&p, m.middle) }
+    loop k in 0..2 {
+        let x = p[k] + m.middle
+        if x < 0 || x > m.top { return false }
+        out[k] = x
+    }
+    return true
+}
+
+/// Whole numbers that are read already, and how to find the one at a corner.
+type Values = { p: ^i64, order: *Order, table: *Table }
+
+fn Values.at(v: *Values, c: i64) -> ^i64 { return ^v.p[v.order.of[v.table.at(c)] as i64 * 3] }
+
+/// The square root, rounded down.
+fn root(n: u64) -> u64 {
+    if n == 0 { return 0 }
+    var left = n
+    var x: u64 = 1
+    loop left >= 2 { x *= 2; left /= 4 }
+    loop {
+        x = (x + n / x) / 2
+        if x *% x <= n { return x }
+    }
+}
+
+/// What the triangle across from a corner makes likely there: that both are halves of a parallelogram.
+fn across(t: *Table, o: *Order, i: i64, c: i64, p: ^i64, wide: i64, out: ^i64) -> bool {
+    let far = t.over(c)
+    if far < 0 { return false }
+    let a = o.of[t.at(far)] as i64
+    let b = o.of[t.at(next(far))] as i64
+    let d = o.of[t.at(last(far))] as i64
+    if a >= i || b >= i || d >= i { return false }
+    loop k in 0..wide { out[k] = p[b * wide + k] + p[d * wide + k] - p[a * wide + k] }
+    return true
+}
+
+/// Where a texture coordinate is if the triangle has the same shape there as in space. 0 if it cannot be
+/// told, 1 if it can, and -1 for a broken file.
+fn alike(t: *Table, o: *Order, i: i64, c: i64, p: ^i64, places: *Values, sides: ^bool, left: *i64, out: ^i64) -> i64 {
+    let n = o.of[t.at(next(c))] as i64
+    let l = o.of[t.at(last(c))] as i64
+    if n >= i || l >= i { return 0 }
+    let nu = ^p[n * 2]
+    let lu = ^p[l * 2]
+    if nu[0] == lu[0] && nu[1] == lu[1] { out[0] = lu[0]; out[1] = lu[1]; return 1 }
+    let tip = places.at(c)
+    let from = places.at(next(c))
+    let to = places.at(last(c))
+    // Large positions wrap around here, as they do in the encoder.
+    var long: i64 = 0
+    var dot: i64 = 0
+    loop k in 0..3 {
+        let side = to[k] - from[k]
+        long = long +% side *% side
+        dot = dot +% side *% (tip[k] - from[k])
+    }
+    if long == 0 { return 0 }
+    if long < 0 || left.* <= 0 { return -1 }
+    var off: i64 = 0
+    loop k in 0..3 {
+        let d = tip[k] -% (from[k] +% (to[k] - from[k]) *% dot / long)
+        off = off +% d *% d
+    }
+    let high = root((off *% long) as u64) as i64
+    left.* -= 1
+    let sign: i64 = if sides[left.*] { 1 } else { -1 }
+    let du = lu[0] - nu[0]
+    let dv = lu[1] - nu[1]
+    out[0] = (nu[0] *% long +% du *% dot +% dv *% high *% sign) / long
+    out[1] = (nu[1] *% long +% dv *% dot -% du *% high *% sign) / long
+    return 1
+}
+
+/// The direction the triangles around a corner face, on the folded square.
+fn facing(t: *Table, c: i64, places: *Values, flipped: bool, m: *Mend, out: ^i64) {
+    var sum: [3]i64 = [0; 3]
+    let middle = places.at(c)
+    var at = c
+    var leftward = true
+    loop at >= 0 {
+        let a = places.at(next(at))
+        let b = places.at(last(at))
+        loop k in 0..3 {
+            let i = (k + 1) % 3
+            let j = (k + 2) % 3
+            sum[k] = sum[k] +% (a[i] - middle[i]) *% (b[j] - middle[j]) -% (a[j] - middle[j]) *% (b[i] - middle[i])
+        }
+        if leftward {
+            at = t.left(at)
+            if at == c { break }
+            if at < 0 { leftward = false; at = t.right(c) }
+        } else { at = t.right(at) }
+    }
+    var all: i64 = 0
+    loop k in 0..3 {
+        let size = if sum[k] < 0 { 0 -% sum[k] } else { sum[k] }
+        all = if size < 0 || all > WIDEST - size { WIDEST } else { all + size }
+    }
+    if all > 1 << 29 {
+        let by = all >> 29
+        loop k in 0..3 { sum[k] /= by }
+        all = math.abs(sum[0]) + math.abs(sum[1]) + math.abs(sum[2])
+    }
+    if all == 0 { sum[0] = m.middle } else {
+        sum[0] = sum[0] * m.middle / all
+        sum[1] = sum[1] * m.middle / all
+        let rest = m.middle - math.abs(sum[0]) - math.abs(sum[1])
+        sum[2] = if sum[2] >= 0 { rest } else { -rest }
+    }
+    if flipped { loop k in 0..3 { sum[k] = -sum[k] } }
+    var x = sum[1] + m.middle
+    var y = sum[2] + m.middle
+    if sum[0] < 0 {
+        x = if sum[1] < 0 { math.abs(sum[2]) } else { m.top - math.abs(sum[2]) }
+        y = if sum[2] < 0 { math.abs(sum[1]) } else { m.top - math.abs(sum[1]) }
+    }
+    // The rim of the square has two places for one direction, of which one is used.
+    if (x == 0 && (y == 0 || y == m.top)) || (x == m.top && y == 0) { x = m.top; y = m.top } else if (x == 0 && y > m.middle) || (x == m.top && y < m.middle) { y = m.middle * 2 - y } else if (y == m.top && x < m.middle) || (y == 0 && x > m.middle) { x = m.middle * 2 - x }
+    out[0] = x
+    out[1] = y
+}
+
+/// `count` values of `wide` whole numbers. `t` is null for a mesh told in its own order.
+fn numbers(s: *Source, count: i64, wide: i64, o: *Order, t: ?*Table, places: ?*Values, a: mem.Allocator) -> ^i64 ! DracoErr {
+    var way = s.byte()
+    var kind: i64 = 0
+    if way != 254 {
+        if way > 6 { return err(DracoErr.Corrupt) }
+        if way == 2 || way == 3 { return err(DracoErr.Unsupported) }
+        if t == null { way = 0 }
+        kind = s.byte()
+        if kind != 1 && kind != 3 { return err(DracoErr.Unsupported) }
+        if kind == 3 && (wide != 2 || (way != 0 && way != 6)) { return err(DracoErr.Corrupt) }
+        if kind == 1 && way == 6 || way == 5 && wide != 2 { return err(DracoErr.Corrupt) }
+    }
+    let p = mem.alloc_array[i64](a, count * wide + 1)
+    if s.byte() > 0 {
+        if !symbols(s, count * wide, wide, p) { return err(DracoErr.Corrupt) }
+    } else {
+        let bytes = s.byte()
+        if bytes > 4 || count * wide * bytes > s.b.len - s.at { return err(DracoErr.Corrupt) }
+        loop i in 0..count * wide { p[i] = s.little(bytes) }
+    }
+    if kind != 3 { loop i in 0..count * wide { p[i] = if (p[i] & 1) == 0 { p[i] >> 1 } else { -(p[i] >> 1) - 1 } } }
+    if s.bad { return err(DracoErr.Corrupt) }
+    if way == 254 { return ok(p) }
+
+    // What a way of guessing needs to know besides.
+    var folds: [4]^bool = [mem.alloc_array[bool](a, 1); 4]
+    var many: [4]i64 = [0; 4]
+    if way == 4 || way == 5 {
+        loop i in 0..(if way == 4 { 4 } else { 1 }) {
+            many[i] = if way == 4 { s.count() } else { s.little(4) }
+            if s.bad || many[i] > count * 4 { return err(DracoErr.Corrupt) }
+            if many[i] == 0 && way == 4 { continue }
+            var from = flags(s)
+            if s.bad { return err(DracoErr.Corrupt) }
+            folds[i] = mem.alloc_array[bool](a, many[i] + 1)
+            var side = true
+            loop k in 0..many[i] {
+                let yes = from.flag()
+                // Sides are told by whether they stay as they were.
+                if way == 5 && !yes { side = !side }
+                folds[i][k] = if way == 5 { side } else { yes }
+            }
+        }
+    }
+    let mend = mending(s, kind)
+    if mend == null { return err(DracoErr.Corrupt) }
+    var m = mend
+    var flips = Coder { b: s.b[0..0] }
+    if way == 6 { flips = flags(s) }
+    if s.bad { return err(DracoErr.Corrupt) }
+
+    let guess = mem.alloc_array[i64](a, wide + 1)
+    let part = mem.alloc_array[i64](a, wide * 4 + 1)
+    var used: [4]i64 = [0; 4]
+    loop i in 0..count {
+        let before = if i > 0 { ^p[(i - 1) * wide] } else { p }
+        loop k in 0..wide { guess[k] = if i > 0 { before[k] } else { 0 } }
+        if t != null && way > 0 {
+            let c = o.corner[i] as i64
+            if way == 1 {
+                if i > 0 { _ = across(t, o, i, c, p, wide, guess) }
+            } else if way == 4 && i > 0 {
+                // Up to four parallelograms around the vertex, less those that a crease spoils.
+                var found: i64 = 0
+                var at = c
+                var leftward = true
+                loop at >= 0 {
+                    if across(t, o, i, at, p, wide, ^part[found * wide]) {
+                        found += 1
+                        if found == 4 { break }
+                    }
+                    at = if leftward { t.left(at) } else { t.right(at) }
+                    if at == c { break }
+                    if at < 0 && leftward { leftward = false; at = t.right(c) }
+                }
+                var kept: i64 = 0
+                loop j in 0..found {
+                    if used[found - 1] >= many[found - 1] { return err(DracoErr.Corrupt) }
+                    let crease = folds[found - 1][used[found - 1]]
+                    used[found - 1] += 1
+                    if crease { continue }
+                    loop k in 0..wide { guess[k] = part[j * wide + k] + (if kept > 0 { guess[k] } else { 0 }) }
+                    kept += 1
+                }
+                if kept > 0 { loop k in 0..wide { guess[k] /= kept } }
+            } else if way == 5 {
+                if places == null { return err(DracoErr.Corrupt) }
+                let sure = alike(t, o, i, c, p, places, folds[0], &many[0], guess)
+                if sure < 0 { return err(DracoErr.Corrupt) }
+                if sure == 0 {
+                    let n = o.of[t.at(next(c))] as i64
+                    if n < i { loop k in 0..2 { guess[k] = p[n * 2 + k] } }
+                }
+            } else if way == 6 {
+                if places == null { return err(DracoErr.Corrupt) }
+                facing(t, c, places, flips.flag(), &m, guess)
+            }
+        }
+        if !m.apply(guess, ^p[i * wide], wide) { return err(DracoErr.Corrupt) }
+    }
+    return ok(p)
+}
+
+/// How long a number of a type is: 1 to 6 are whole numbers of 8, 16 and 32 bits, signed ones first, then
+/// come those of 64 bits, two sizes of floating point, and truth values.
+fn size(data: i64) -> i64 {
+    let all: [12]i64 = [0, 1, 1, 2, 2, 4, 4, 8, 8, 4, 8, 1]
+    return if data < 0 || data > 11 { 0 } else { all[data] }
+}
+
+/// What is left of a whole number in a type.
+fn cast(x: i64, data: i64) -> f64 {
+    let bits = size(data) * 8
+    if bits >= 64 || data > 8 { return x as f64 }
+    let low = x & ((1 << bits) - 1)
+    return (if (data & 1) == 1 && low >> (bits - 1) == 1 { low - (1 << bits) } else { low }) as f64
+}
+
+fn plainly(s: *Source, data: i64) -> f64 {
+    let x = s.little(size(data))
+    if data == 9 { return math.f32_from_bits(x as u32) as f64 }
+    if data == 10 { return math.f64_from_bits(x as u64) }
+    return cast(x, data)
+}
+
+type Field = { kind: i64, data: i64, wide: i64, normalized: bool, id: i64, way: i64 = 0, p: ?^i64 = null }
+
+/// Read packed triangles. `most` is how many corners or points they may have, which a file that carries them
+/// says elsewhere: a broken one could ask for any amount of memory. The result is from `alloc`.
+up fn decode(b: []u8, most: i64, alloc: mem.Allocator) -> Packed ! DracoErr {
+    var s = Source { b }
+    if b.len < 11 || b[0..5] as str != "DRACO" { return err(DracoErr.Corrupt) }
+    s.at = 5
+    let version = s.byte() * 256 + s.byte()
+    if version != 2 * 256 + 2 { return err(DracoErr.Unsupported) }
+    if s.byte() != 1 { return err(DracoErr.Unsupported) }
+    let way = s.byte()
+    if way > 1 { return err(DracoErr.Corrupt) }
+    if (s.little(2) & 0x8000) != 0 {
+        // Notes, that nothing here needs: some for attributes, then those of the file, with others inside.
+        let named = s.count()
+        if named > b.len { return err(DracoErr.Corrupt) }
+        loop i in 0..named + 1 {
+            if i < named { _ = s.count() }
+            var inside: i64 = 1
+            var outer = true
+            loop inside > 0 {
+                inside -= 1
+                if !outer { _ = s.take(s.byte()) }
+                outer = false
+                let entries = s.count()
+                if s.bad || entries > b.len { return err(DracoErr.Corrupt) }
+                loop _ in 0..entries {
+                    _ = s.take(s.byte())
+                    _ = s.take(s.count())
+                }
+                let more = s.count()
+                if s.bad || more > b.len { return err(DracoErr.Corrupt) }
+                inside += more
+            }
+        }
+    }
+
+    var memory = mem.Arena.new(&mem.heap)
+    defer memory.destroy()
+    let a: mem.Allocator = &memory
+    var points: i64 = 0
+    var corners: i64 = 0
+    var f: ?Surface = null
+    var index = mem.alloc_array[u32](a, 1)
+    if way == 1 {
+        var made = try surface(&s, most, a)
+        corners = made.corners
+        index = mem.alloc_array[u32](a, corners + 1)
+        points = pointed(&made, index)
+        f = made
+    } else {
+        corners = s.count() * 3
+        points = s.count()
+        let plain = s.byte()
+        if s.bad || plain > 1 { return err(DracoErr.Corrupt) }
+        if corners > most || points > most { return err(DracoErr.TooLarge) }
+        index = mem.alloc_array[u32](a, corners + 1)
+        if plain == 0 {
+            let steps = mem.alloc_array[i64](a, corners + 1)
+            if !symbols(&s, corners, 1, steps) { return err(DracoErr.Corrupt) }
+            var at: i64 = 0
+            loop i in 0..corners {
+                at += if (steps[i] & 1) == 0 { steps[i] >> 1 } else { -(steps[i] >> 1) }
+                if at < 0 || at >= points { return err(DracoErr.Corrupt) }
+                index[i] = at as u32
+            }
+        } else {
+            loop i in 0..corners {
+                let at = if points < 256 { s.byte() } else if points < 1 << 16 { s.little(2) } else if points < 1 << 21 { s.count() } else { s.little(4) }
+                if s.bad || at >= points { return err(DracoErr.Corrupt) }
+                index[i] = at as u32
+            }
+        }
+    }
+
+    var out = Packed { points, indices: mem.alloc_array[u32](alloc, corners)[0..corners], attributes: vec.Vec.new[Attribute](alloc), alloc }
+    errdefer out.free()
+    loop i in 0..corners { out.indices[i] = index[i] }
+    let sets = s.byte()
+    var ids: [256]i64 = [255; 256]
+    var cut: [256]bool = [false; 256]
+    var easy: [256]bool = [false; 256]
+    if way == 1 {
+        loop i in 0..sets {
+            ids[i] = s.byte()
+            cut[i] = s.byte() == 1
+            easy[i] = s.byte() == 1
+        }
+    }
+    var fields = vec.Vec.new[Field](a)
+    var ends: [256]i64 = [0; 256]
+    loop i in 0..sets {
+        let n = s.count()
+        if s.bad || n < 1 || n > b.len { return err(DracoErr.Corrupt) }
+        let from = fields.len
+        loop _ in 0..n {
+            let kind = s.byte()
+            let data = s.byte()
+            let wide = s.byte()
+            let normalized = s.byte() != 0
+            fields.push(Field { kind, data, wide, normalized, id: s.count() })
+            if s.bad || size(data) == 0 || wide < 1 { return err(DracoErr.Corrupt) }
+            if wide > 16 { return err(DracoErr.Unsupported) }
+        }
+        loop k in 0..n { fields.ptr[from + k].way = s.byte() }
+        ends[i] = fields.len
+    }
+    if s.bad { return err(DracoErr.Corrupt) }
+
+    // The positions, that directions and texture coordinates are guessed from.
+    var places: ?*Values = null
+    var first: i64 = 0
+    loop i in 0..sets {
+        var order = mem.alloc_array[Order](a, 1)
+        var table: ?*Table = null
+        let surface_ = &f
+        let whole_ = surface_.*
+        if whole_ != null {
+            // Kept where the positions, that later sets go by, still find it.
+            let own = mem.alloc_array[Table](a, 1)
+            own[0] = whole_.all
+            if cut[i] {
+                if ids[i] >= whole_.cuts.len || easy[i] { return err(DracoErr.Corrupt) }
+                own[0] = whole_.cuts[ids[i]]
+            }
+            let t = &own[0]
+            order[0] = Order { of: filled(a, t.verts, -1), corner: filled(a, t.verts, 0) }
+            let done = mem.alloc_array[bool](a, corners / 3 + 1)
+            loop k in 0..corners / 3 { done[k] = false }
+            let went = if easy[i] { easiest(t, corners, &order[0], done, filled(a, t.verts, 0)) } else { deep(t, corners, &order[0], done) }
+            if !went { return err(DracoErr.Corrupt) }
+            table = t
+        } else { order[0] = Order { of: filled(a, 0, 0), corner: filled(a, 0, 0), n: points } }
+        let o = &order[0]
+        let n = o.n
+
+        loop k in first..ends[i] {
+            let d = &fields.ptr[k]
+            if d.way > 3 { return err(DracoErr.Corrupt) }
+            if d.way == 0 { d.p = null }
+            if d.way == 0 || (d.way == 3 && d.wide != 3) {
+                if d.way == 3 { return err(DracoErr.Corrupt) }
+                // As they are. Those are read below, but stand here, so pass over them after noting where.
+                let at = mem.alloc_array[i64](a, 1)
+                at[0] = s.at
+                d.p = at
+                _ = s.take(n * d.wide * size(d.data))
+                if s.bad { return err(DracoErr.Corrupt) }
+                continue
+            }
+            let p = try numbers(&s, n, if d.way == 3 { 2 } else { d.wide }, o, table, places, a)
+            d.p = p
+            if d.kind == POSITION && d.wide == 3 && places == null && table != null {
+                let kept = mem.alloc_array[Values](a, 1)
+                kept[0] = Values { p, order: o, table }
+                places = &kept[0]
+            }
+        }
+        loop k in first..ends[i] {
+            let d = &fields.ptr[k]
+            let p = d.p
+            if p == null { return err(DracoErr.Corrupt) }
+            let values = mem.alloc_array[f64](alloc, n * d.wide)[0..n * d.wide]
+            let of = mem.alloc_array[u32](alloc, points)[0..points]
+            out.attributes.push(Attribute { id: d.id, kind: d.kind, wide: d.wide, normalized: d.normalized, values, of })
+            loop q in 0..points { of[q] = q as u32 }
+            if table != null { loop c in 0..corners { of[index[c]] = o.of[table.at(c)] as u32 } }
+            if d.way == 0 {
+                var from = Source { b, at: p[0] }
+                loop q in 0..values.len { values[q] = plainly(&from, d.data) }
+            } else if d.way == 1 {
+                loop q in 0..values.len { values[q] = cast(p[q], d.data) }
+            } else if d.way == 2 {
+                var low: [16]f32 = [0.0; 16]
+                loop c in 0..d.wide { low[c] = s.float() }
+                let range = s.float()
+                let bits = s.byte()
+                if s.bad || bits < 1 || bits > 30 { return err(DracoErr.Corrupt) }
+                let step = range / ((1 << bits) - 1) as f32
+                out.attributes.ptr[out.attributes.len - 1].step = step as f64
+                loop q in 0..values.len {
+                    values[q] = (p[q] as f32 * step + low[q % d.wide]) as f64
+                    if values[q] - values[q] != 0.0 { return err(DracoErr.Corrupt) }
+                }
+            } else {
+                let bits = s.byte()
+                if s.bad || bits < 2 || bits > 30 { return err(DracoErr.Corrupt) }
+                let half = ((1 << bits) - 2) as f64 / 2.0
+                loop q in 0..n {
+                    // Folded out of the square into eight faces, and from those onto the sphere.
+                    var y = p[q * 2] as f64 / half - 1.0
+                    var z = p[q * 2 + 1] as f64 / half - 1.0
+                    let x = 1.0 - math.abs(y) - math.abs(z)
+                    let over = math.max(-x, 0.0)
+                    y += if y < 0.0 { over } else { -over }
+                    z += if z < 0.0 { over } else { -over }
+                    let long = math.sqrt(x * x + y * y + z * z)
+                    let v: [3]f64 = if long < 0.001 { [0.0, 0.0, 0.0] } else { [x / long, y / long, z / long] }
+                    loop c in 0..3 { values[q * 3 + c] = v[c] as f32 as f64 }
+                }
+            }
+        }
+        first = ends[i]
+    }
+    return ok(out)
+}
+
+/// The sum of all numbers of an attribute, corner by corner, and the same with each corner counted 0 to 6 times.
+test fn sums(p: *Packed, id: i64) -> [2]f64 {
+    var out: [2]f64 = [0.0; 2]
+    let a = p.find(id)
+    if a == null { return out }
+    loop i in 0..p.indices.len {
+        let v = a.of[p.indices[i]] as i64
+        loop k in 0..a.wide {
+            out[0] += a.values[v * a.wide + k]
+            out[1] += a.values[v * a.wide + k] * (i % 7) as f64
+        }
+    }
+    return out
+}
+
+test "a cut ring told by valence has what Google's decoder finds, with every way of guessing" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    let file = codec.base64_decode("RFJBQ08CAgEBAAACDBgBFwQCFQUBEAMBARBwBxC67canXI0EAQMFAwEgAwEQARADAKCQAwEDBAOtKgNVFQNRZYECAQMEAwMBIAEgAwDIgAQBAwUDAwMBMAEQAwA0ggkBAwEBQAEAAAL/AAAAAQABAAkDAAACBQQEAQABBAQCAAIEBAQAAwMEAgAEAQkDAAUBAQEBAwEBAQEEgAIZF5ED/xvJAckBy5ED5QhxDP/nyQELHQcOSEouQcN7fpIN8mh83ZcAAAAA/wAAAAAAQMAAAEDA17NdvwAAwEAIAAEAAidgpuFEIR4fQ6X9NEQBX1iRKR2Sj4FNt/KNbhL8DULa2azHshu/AAAAAGDqAAABAQACMXxfLHsArYuHNGGL/tCwPqE7syfVTaSzVJuoncQJjruVrXYzAYyAqZsMfBHXM7gBfY8OKkaHSrcSPpR+XJaKkOg834oQNgiV5EKuSwAAAABg6gAABAEAAuSozSBvAxsWaVgo0c8MpRp9HWA9A9QFSjiNAwNfud2C943T3wmGzBBRusGADJKQCpp3DdBwggdhV4UvCSlQSsiBnFBBW1/PD2eZHrmecS6Uaq8yum+irqM+CalMUbcWtynS7UWVTbnjx6vICB3GMUrodA6yQR67l2+r65iRxO3mBElcIzkzV3KvsxCG+niY0YUDncjaLe7GSIALAKTZ5WpkzNv3+UBIgAuAqid/8ZX6sX+9QEiAC4A1pr/LfO0ryadASIAKgB3E1c+s5GA9NwAAAABg6gAABQEAAvAyU6HFu2Anc2q6YvdkOjXoZ0hcf8efd/usjEqy1yyXLhW+SQZEvKRgYvEHfklmmWzK/C/WCeOCPSqq4mHRn+eBGHLfueYZDqFu9owTAAAAgAWAAsB1gAAAAABg6gAABgMAAtMBOgFGAFcBvgGLAcsBJQF9ABcBMAApAC8BCwA3AXIBUQH5AYsAIQG5AfoAJQAgAJQAsQDmAeUAYQBzAXYA1gFzAZcBhwBoAXgB+gD/AwAA/wEAAGQFKHL8zYMK", &arena) catch { panic("base64") }
+    var p = decode(file, 72, &arena) catch { panic("decode") }
+    assert(p.points == 19 && p.indices.len == 72 && p.attributes.len == 6)
+    let known: [6][2]f64 = [[1.1756, 32.163], [2363773.0, 6838766.0], [4316681.0, 12811457.0], [9904951.0, 28482262.0], [4613289.0, 13746769.0], [23.2838, 48.595]]
+    loop i in 0..6 {
+        let got = sums(&p, i)
+        assert(math.abs(got[0] - known[i][0]) < 0.001 && math.abs(got[1] - known[i][1]) < 0.001, "attribute {}", i)
+    }
+    // It has 72 corners, and says so itself, so less room is refused.
+    _ = decode(file, 71, &arena) catch |e| {
+        assert(match e { DracoErr.TooLarge => { true } _ => { false } })
+        // Cut anywhere, or with any byte changed: refused or read, but never a fault.
+        loop n in 0..file.len { _ = decode(file[0..n], 72, &arena) catch { continue } panic("a cut file was taken") }
+        var scratch = mem.Arena.new(&mem.heap)
+        defer scratch.destroy()
+        loop i in 0..file.len {
+            let was = file[i]
+            loop change in 0..3 {
+                file[i] = if change == 0 { was ^ 1 } else if change == 1 { was ^ 128 } else { 255 }
+                _ = decode(file, 5000, &scratch) catch { continue }
+            }
+            file[i] = was
+            scratch.reset()
+        }
+        return
+    }
+    panic("too many corners were taken")
+}
+
+test "a cube told in its own order keeps it" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    let file = codec.base64_decode("RFJBQ08CAgEAAAAMGAEAAQIAAgMEBQYEBgcICQoICgsMDQ4MDg8QERIQEhMUFRYUFhcBAwAJAwAAAQkDAAEDCQIAAgIDAgABAQECA1klOQ5xDA/eKpkVb7IlNcJsOJ6PwIQAAAAA/z8AAAADAQALA60yG1UFAQgFlite8pUA//8DAAIA+A8A8P8/4D8AAP8DAAD/AQAAAAEBAQIDVSEBEK0OC5dtnkJunkJuPHOcAAAAAP8PAAAAAIC/AACAvwAAgL8AAABADgoAAAAAAAAAAAAAgD8M", &arena) catch { panic("base64") }
+    var p = decode(file, 36, &arena) catch { panic("decode") }
+    assert(p.points == 24 && p.indices.len == 36 && p.attributes.len == 3)
+    let at = p.find(0)
+    let facing = p.find(1)
+    if at == null || facing == null { panic("attributes") }
+    loop f in 0..6 {
+        let order: [6]i64 = [0, 1, 2, 0, 2, 3]
+        loop k in 0..6 { assert(p.indices[f * 6 + k] as i64 == f * 4 + order[k]) }
+        loop k in 0..4 { loop c in 0..3 {
+            let side = if c == f / 2 { if f % 2 == 0 { -1.0 } else { 1.0 } } else { 0.0 }
+            let i = f * 4 + k
+            assert(facing.values[facing.of[i] as i64 * 3 + c] == side)
+            let x = at.values[at.of[i] as i64 * 3 + c]
+            assert(math.abs(x) == 1.0 && (side == 0.0 || x == side))
+        } }
+    }
+}

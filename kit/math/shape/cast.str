@@ -1,0 +1,625 @@
+//! What a ray meets first, or a ball that moves along one.
+//!
+//! How far is counted in the ray's `along`, which need not be one long, and nothing past `most` is met. A ray
+//! that begins inside a solid shape meets its skin from inside, on the way out, and `inside` says so. The
+//! normal is the skin's and points out of the shape, or for what has no inside to where the ray came
+//! from. A skin that is only touched is met. A ray with a NaN meets nothing. Of `f32` or `f64`, and eight
+//! triangles or boxes at once.
+//!
+//! A mesh lets no ray through: one that goes exactly through the side two triangles share, or through a
+//! corner, meets one of them, whatever is rounded (Woop, Benthin and Wald's way).
+
+use std.math
+use kit.math.quat
+use kit.math.shape
+
+up type Hit[T, N: i64] = {
+    far: T,
+    normal: [N]T,
+    inside: bool,
+    /// Of a box, the side: 0 and 1 at the least and greatest x, 2 and 3 of y, and so on. Of a rod or a cone, 0
+    /// for its round, 1 and 2 for the ends at `from` or the tip and at `to`. Otherwise 0.
+    part: i64,
+}
+
+// From where to where a ray is in something, and through which parts it comes and goes.
+type Span[T] = { from: T, to: T, first: i64, last: i64 }
+
+fn within[T](s: Span[T], most: T) -> ?(T, i64, bool) {
+    if !(s.from <= s.to) || s.to < 0.0 { return null }
+    if s.from >= 0.0 { return if s.from <= most { (s.from, s.first, false) } else { null } }
+    return if s.to <= most { (s.to, s.last, true) } else { null }
+}
+
+fn nothing[T]() -> Span[T] { return Span[T] { from: math.INF, to: -math.INF, first: 0, last: 0 } }
+
+fn both[T](a: Span[T], b: Span[T]) -> Span[T] {
+    return Span[T] {
+        from: math.max(a.from, b.from),
+        to: math.min(a.to, b.to),
+        first: if a.from >= b.from { a.first } else { b.first },
+        last: if a.to <= b.to { a.last } else { b.last },
+    }
+}
+
+// Where `x + t * way` is between `lo` and `hi`.
+fn slab[T](x: T, way: T, lo: T, hi: T, part: i64) -> Span[T] {
+    if way == 0.0 {
+        if x >= lo && x <= hi { return Span[T] { from: -math.INF, to: math.INF, first: part, last: part } }
+        return nothing[T]()
+    }
+    let (a, b) = ((lo - x) / way, (hi - x) / way)
+    return if way > 0.0 { Span[T] { from: a, to: b, first: part, last: part + 1 } } else { Span[T] { from: b, to: a, first: part + 1, last: part } }
+}
+
+// Where `f + t * d` is no longer than `radius`. Told from how near it comes, which keeps its digits for a small
+// ball far away.
+fn round[T, N: i64](f: [N]T, d: [N]T, radius: T, part: i64) -> Span[T] {
+    let long = math.dot(d, d)
+    if !(long > 0.0) {
+        if math.dot(f, f) <= radius * radius { return Span[T] { from: -math.INF, to: math.INF, first: part, last: part } }
+        return nothing[T]()
+    }
+    let back = -math.dot(f, d)
+    let near = f + d * (back / long)
+    let left = radius * radius - math.dot(near, near)
+    if !(left >= 0.0) { return nothing[T]() }
+    let q = back + math.copysign(math.sqrt(long * left), back)
+    // One end by the sum that does not cancel, the other by their product.
+    let (a, b) = (if q == 0.0 { 0.0 as T } else { (math.dot(f, f) - radius * radius) / q }, q / long)
+    return Span[T] { from: math.min(a, b), to: math.max(a, b), first: part, last: part }
+}
+
+up fn ball[T, N: i64](r: shape.Ray[T, N], b: shape.Ball[T, N], most: T) -> ?Hit[T, N] {
+    let f = r.from - b.middle
+    let at = within(round(f, r.along, b.radius, 0), most)
+    if at == null { return null }
+    return Hit[T, N] { far: at.0, normal: (f + r.along * at.0) / b.radius, inside: at.2, part: 0 }
+}
+
+up fn box[T, N: i64](r: shape.Ray[T, N], b: shape.Box[T, N], most: T) -> ?Hit[T, N] {
+    var s = slab(r.from[0], r.along[0], b.lo[0], b.hi[0], 0)
+    loop i in 1..N { s = both(s, slab(r.from[i], r.along[i], b.lo[i], b.hi[i], i * 2)) }
+    let at = within(s, most)
+    if at == null { return null }
+    var normal: [N]T = [0.0; N]
+    normal[at.1 / 2] = if at.1 % 2 == 0 { -1.0 } else { 1.0 }
+    return Hit[T, N] { far: at.0, normal, inside: at.2, part: at.1 }
+}
+
+/// A box that is turned. `part` counts its own axes.
+up fn turned[T](r: shape.Ray[T, 3], b: shape.Turned[T], most: T) -> ?Hit[T, 3] {
+    let own = shape.Ray[T, 3] { from: b.within(r.from), along: b.turn.conj().rotate(r.along) }
+    let hit = box(own, shape.Box[T, 3] { lo: -b.half, hi: b.half }, most)
+    if hit == null { return null }
+    return Hit[T, 3] { far: hit.far, normal: b.turn.rotate(hit.normal), inside: hit.inside, part: hit.part }
+}
+
+/// Met from both sides; `inside` is from behind it. A ray in the plane meets it at once.
+up fn plane[T](r: shape.Ray[T, 3], p: shape.Plane[T], most: T) -> ?Hit[T, 3] {
+    let (off, way) = (p.distance(r.from), math.dot(p.normal, r.along))
+    let far = if off == 0.0 { 0.0 } else { -off / way }
+    if !(far >= 0.0 && far <= most) { return null }
+    return Hit[T, 3] { far, normal: if off < 0.0 { -p.normal } else { p.normal }, inside: off < 0.0, part: 0 }
+}
+
+/// A line in a plane. For one that lies along the ray, its nearer end.
+up fn line[T](r: shape.Ray[T, 2], l: shape.Line[T, 2], most: T) -> ?Hit[T, 2] {
+    let (d, f) = (l.to - l.from, l.from - r.from)
+    let square = r.along.x * d.y - r.along.y * d.x
+    let off = f.x * r.along.y - f.y * r.along.x
+    var far = (f.x * d.y - f.y * d.x) / square
+    if square == 0.0 {
+        if off != 0.0 { return null }
+        let long = math.dot(r.along, r.along)
+        let (a, b) = (math.dot(f, r.along) / long, math.dot(l.to - r.from, r.along) / long)
+        far = if a * b <= 0.0 { 0.0 } else { math.min(a, b) }
+    } else {
+        let part = off / square
+        if !(part >= 0.0 && part <= 1.0) { return null }
+    }
+    if !(far >= 0.0 && far <= most) { return null }
+    let n = math.normalize([d.y, -d.x])
+    return Hit[T, 2] { far, normal: if math.dot(n, r.along) > 0.0 { -n } else { n }, inside: false, part: 0 }
+}
+
+up fn capsule[T, N: i64](r: shape.Ray[T, N], c: shape.Capsule[T, N], most: T) -> ?Hit[T, N] {
+    let (d, f) = (c.to - c.from, r.from - c.from)
+    let long = math.dot(d, d)
+    let (one, two) = (round(f, r.along, c.radius, 1), round(r.from - c.to, r.along, c.radius, 2))
+    // The three pieces overlap, so the whole is from the first of them to the last.
+    var s = if one.from <= two.from { one } else { two }
+    if two.to > s.to {
+        s.to = two.to
+        s.last = 2
+    }
+    if one.to > s.to {
+        s.to = one.to
+        s.last = 1
+    }
+    if long > 0.0 {
+        let (y, way) = (math.dot(f, d) / long, math.dot(r.along, d) / long)
+        let side = both(round(f - d * y, r.along - d * way, c.radius, 0), slab(y, way, 0.0, 1.0, 1))
+        if side.from <= side.to {
+            if side.from < s.from {
+                s.from = side.from
+                s.first = 0
+            }
+            if side.to > s.to {
+                s.to = side.to
+                s.last = 0
+            }
+        }
+    }
+    let at = within(s, most)
+    if at == null { return null }
+    let p = f + r.along * at.0
+    let y: T = if long > 0.0 { math.clamp(math.dot(p, d) / long, 0.0, 1.0) } else { 0.0 }
+    return Hit[T, N] { far: at.0, normal: (p - d * y) / c.radius, inside: at.2, part: at.1 }
+}
+
+up fn cylinder[T](r: shape.Ray[T, 3], c: shape.Cylinder[T], most: T) -> ?Hit[T, 3] {
+    let (axis, f) = (c.axis(), r.from - c.from)
+    let (y, way) = (math.dot(f, axis), math.dot(r.along, axis))
+    let (out, across) = (f - axis * y, r.along - axis * way)
+    let at = within(both(round(out, across, c.radius, 0), slab(y, way, 0.0, math.distance(c.from, c.to), 1)), most)
+    if at == null { return null }
+    let normal = match at.1 {
+        0 => (out + across * at.0) / c.radius
+        1 => -axis
+        _ => axis
+    }
+    return Hit[T, 3] { far: at.0, normal, inside: at.2, part: at.1 }
+}
+
+up fn cone[T](r: shape.Ray[T, 3], c: shape.Cone[T], most: T) -> ?Hit[T, 3] {
+    let f = r.from - c.tip
+    let (y, way) = (math.dot(f, c.along), math.dot(r.along, c.along))
+    let (out, across) = (f - c.along * y, r.along - c.along * way)
+    let k = c.radius / c.long
+    var s = nothing[T]()
+    // Where the skin of the endless cone is, which may be the one that opens the other way.
+    let a = math.dot(across, across) - k * k * way * way
+    let b = math.dot(out, across) - k * k * y * way
+    let e = math.dot(out, out) - k * k * y * y
+    let left = b * b - a * e
+    if left >= 0.0 {
+        let q = -(b + math.copysign(math.sqrt(left), b))
+        loop t in [q / a, e / q][..] {
+            let at = y + way * t
+            if at >= 0.0 && at <= c.long {
+                if t < s.from {
+                    s.from = t
+                    s.first = 0
+                }
+                if t > s.to {
+                    s.to = t
+                    s.last = 0
+                }
+            }
+        }
+    }
+    if way != 0.0 {
+        let t = (c.long - y) / way
+        let p = out + across * t
+        if math.dot(p, p) <= c.radius * c.radius {
+            if t < s.from {
+                s.from = t
+                s.first = 2
+            }
+            if t > s.to {
+                s.to = t
+                s.last = 2
+            }
+        }
+    }
+    let at = within(s, most)
+    if at == null { return null }
+    var normal = c.along
+    if at.1 == 0 {
+        let side = out + across * at.0
+        let long = math.norm(side)
+        // The tip itself points back.
+        normal = if long > 0.0 { math.normalize(side / long - c.along * k) } else { -c.along }
+    }
+    return Hit[T, 3] { far: at.0, normal, inside: at.2, part: at.1 }
+}
+
+// ---------------------------------------------------------------------------
+// Triangles
+// ---------------------------------------------------------------------------
+
+/// A ray made ready to meet many triangles.
+up type Slant[T] = {
+    ray: shape.Ray[T, 3],
+    // Which axis the ray goes most along, and the two others; and what turns it to go along that alone.
+    x: i64,
+    y: i64,
+    z: i64,
+    shear: [3]T,
+}
+
+up fn Slant.new[T](r: shape.Ray[T, 3]) -> Slant[T] {
+    let z = math.max_index(math.abs(r.along))
+    // The two others change places with its sign, so that round stays round.
+    let (x, y) = if r.along[z] < 0.0 { ((z + 2) % 3, (z + 1) % 3) } else { ((z + 1) % 3, (z + 2) % 3) }
+    return Slant[T] { ray: r, x, y, z, shear: [r.along[x] / r.along[z], r.along[y] / r.along[z], 1.0 / r.along[z]] }
+}
+
+/// Where a ray meets a triangle: how far, infinite where it does not, and how much of each corner the place
+/// has. Of eight, each by itself.
+up type Piece[T] = { far: T, parts: [3]T }
+
+fn pierce[E, T](s: Slant[E], t: shape.Triangle[T, 3], most: E) -> Piece[T] {
+    let (fx, fy, fz) = (quat.every[T](s.ray.from[s.x] as f64), quat.every[T](s.ray.from[s.y] as f64), quat.every[T](s.ray.from[s.z] as f64))
+    let (kx, ky, kz) = (quat.every[T](s.shear[0] as f64), quat.every[T](s.shear[1] as f64), quat.every[T](s.shear[2] as f64))
+    let (az, bz, cz) = (t.a[s.z] - fz, t.b[s.z] - fz, t.c[s.z] - fz)
+    let (ax, ay) = (t.a[s.x] - fx - kx * az, t.a[s.y] - fy - ky * az)
+    let (bx, by) = (t.b[s.x] - fx - kx * bz, t.b[s.y] - fy - ky * bz)
+    let (cx, cy) = (t.c[s.x] - fx - kx * cz, t.c[s.y] - fy - ky * cz)
+    // On which side of each edge the ray goes by. The triangle on the other side of an edge asks the same
+    // of the same numbers and gets the opposite, or 0 as this one does: so one of them has it.
+    let u = cx * by - cy * bx
+    let v = ax * cy - ay * cx
+    let w = bx * ay - by * ax
+    let sum = u + v + w
+    let k = 1.0 / sum
+    let far = (u * az + v * bz + w * cz) * kz * k
+    let (none, limit, zero) = (quat.every[T](math.INF), quat.every[T](most as f64), quat.every[T](0.0))
+    // All one way or all the other, by the least and the greatest of the three.
+    let (least, great) = (math.min(math.min(u, v), w), math.max(math.max(u, v), w))
+    var out = math.select(math.lt(least, zero), math.select(math.gt(great, zero), none, far), far)
+    out = math.select(math.eq(sum, zero), none, out)
+    out = math.select(math.ge(out, zero), out, none)
+    return Piece[T] { far: math.select(math.le(out, limit), out, none), parts: [u * k, v * k, w * k] }
+}
+
+/// The triangle by its place alone, for one of many.
+up fn Slant.piece[T](s: Slant[T], t: shape.Triangle[T, 3], most: T) -> Piece[T] { return pierce[T, T](s, t, most) }
+/// Eight side by side, each with the bits it has alone.
+up fn Slant.eight(s: Slant[f32], t: shape.Triangle[[8]f32, 3], most: f32) -> Piece[[8]f32] { return pierce[f32, [8]f32](s, t, most) }
+
+/// Met from both sides; `inside` is from behind, where its corners go round to the right.
+up fn Slant.triangle[T](s: Slant[T], t: shape.Triangle[T, 3], most: T) -> ?Hit[T, 3] {
+    let far = s.piece(t, most).far
+    if far == math.INF { return null }
+    let n = t.normal()
+    let behind = math.dot(n, s.ray.along) > 0.0
+    return Hit[T, 3] { far, normal: if behind { -n } else { n }, inside: behind, part: 0 }
+}
+/// The same for one alone.
+up fn triangle[T](r: shape.Ray[T, 3], t: shape.Triangle[T, 3], most: T) -> ?Hit[T, 3] {
+    return Slant.new(r).triangle(t, most)
+}
+
+/// The first of eight, or null where none is met.
+up fn first(far: [8]f32) -> ?i64 {
+    let i = math.min_index(far)
+    return if far[i] < math.INF { i } else { null }
+}
+
+/// How far each of eight boxes is, 0 for one the ray begins in and infinite for one it does not meet: for a
+/// tree of boxes.
+up fn boxes(r: shape.Ray[f32, 3], b: shape.Box[[8]f32, 3], most: f32) -> [8]f32 {
+    var (from, to) = ([0.0 as f32; 8], [most; 8])
+    var out = [false; 8]
+    loop i in 0..3 {
+        if r.along[i] == 0.0 {
+            // It never comes nearer: it is between the two sides or not.
+            to = math.select(math.le(b.lo[i], r.from[i]), math.select(math.ge(b.hi[i], r.from[i]), to, [-1.0; 8]), [-1.0; 8])
+        } else {
+            let k = 1.0 / r.along[i]
+            let (x, y) = ((b.lo[i] - r.from[i]) * k, (b.hi[i] - r.from[i]) * k)
+            from = math.max(from, math.min(x, y))
+            // A step further, for what the two products lost: a tree must not leave out what is in it.
+            to = math.min(to, math.max(x, y) * 1.0000005)
+        }
+    }
+    return math.select(math.le(from, to), from, [math.INF; 8])
+}
+
+// ---------------------------------------------------------------------------
+// A ball that moves. Where it begins touching, how far is 0 and `inside` true. Against balls, rods and
+// boxes with round corners, cast its middle at them grown by its radius.
+// ---------------------------------------------------------------------------
+
+fn sooner[T](best: *?Hit[T, 3], one: ?Hit[T, 3], part: i64) {
+    if one == null { return }
+    let far: T = if one.inside { 0.0 } else { one.far }
+    let b = best.*
+    if b == null || far < b.far { best.* = Hit[T, 3] { far, normal: one.normal, inside: one.inside, part } }
+}
+
+/// How far its middle goes until it touches the plane, from either side.
+up fn ball_to_plane[T](r: shape.Ray[T, 3], radius: T, p: shape.Plane[T], most: T) -> ?Hit[T, 3] {
+    let off = p.distance(r.from)
+    let n = if off < 0.0 { -p.normal } else { p.normal }
+    if math.abs(off) <= radius { return Hit[T, 3] { far: 0.0, normal: n, inside: true, part: 0 } }
+    let far = (math.abs(off) - radius) / -math.dot(n, r.along)
+    if !(far >= 0.0 && far <= most) { return null }
+    return Hit[T, 3] { far, normal: n, inside: false, part: 0 }
+}
+
+/// `normal` is from the place it touches to its middle; `part` 0 for the triangle's face, 1 to 3 for its sides.
+up fn ball_to_triangle[T](r: shape.Ray[T, 3], radius: T, t: shape.Triangle[T, 3], most: T) -> ?Hit[T, 3] {
+    let sides = [t.a, t.b, t.c, t.a]
+    var best: ?Hit[T, 3] = null
+    var n = t.normal()
+    if math.dot(n, r.from - t.a) < 0.0 { n = -n }
+    // Its face, as far out as the ball is wide.
+    let lift = n * radius
+    let up_there = shape.Triangle[T, 3] { a: t.a + lift, b: t.b + lift, c: t.c + lift }
+    let (off, way) = (math.dot(n, r.from - t.a), math.dot(n, r.along))
+    if off > radius {
+        let face = if way < 0.0 { triangle(r, up_there, most) } else { null }
+        if face != null { best = Hit[T, 3] { far: face.far, normal: n, inside: false, part: 0 } }
+    } else {
+        let parts = t.parts(r.from)
+        if math.all(math.ge(parts, 0.0)) { return Hit[T, 3] { far: 0.0, normal: n, inside: true, part: 0 } }
+    }
+    loop i in 0..3 { sooner(&best, capsule(r, shape.Capsule[T, 3] { from: sides[i], to: sides[i + 1], radius }, most), i + 1) }
+    return best
+}
+
+/// `part` as for `box`, or 6 for an edge or corner.
+up fn ball_to_box[T](r: shape.Ray[T, 3], radius: T, b: shape.Box[T, 3], most: T) -> ?Hit[T, 3] {
+    let rough = box(r, b.grow(radius), most)
+    if rough == null { return null }
+    var best: ?Hit[T, 3] = null
+    // The box grown along each axis alone, and a rod along each edge, are together the box with round
+    // corners.
+    loop i in 0..3 {
+        var g = b
+        g.lo[i] -= radius
+        g.hi[i] += radius
+        let one = box(r, g, most)
+        if one != null { sooner(&best, one, one.part) }
+        let (j, k) = ((i + 1) % 3, (i + 2) % 3)
+        loop c in 0..4 {
+            var (from, to) = (b.lo, b.lo)
+            to[i] = b.hi[i]
+            if c % 2 == 1 {
+                from[j] = b.hi[j]
+                to[j] = b.hi[j]
+            }
+            if c >= 2 {
+                from[k] = b.hi[k]
+                to[k] = b.hi[k]
+            }
+            sooner(&best, capsule(r, shape.Capsule[T, 3] { from, to, radius }, most), 6)
+        }
+    }
+    return best
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+test use kit.math.shape.nearest
+
+test fn any(r: *rand.Rng) -> [3]f64 {
+    return [r.next_f64() * 2.0 - 1.0, r.next_f64() * 2.0 - 1.0, r.next_f64() * 2.0 - 1.0]
+}
+
+// How far `p` is outside each kind of shape.
+test type Any = | B(shape.Ball[f64, 3]) | X(shape.Box[f64, 3]) | T(shape.Turned[f64]) | C(shape.Capsule[f64, 3]) | Y(shape.Cylinder[f64]) | O(shape.Cone[f64])
+test fn out_of(s: Any, p: [3]f64) -> f64 {
+    return match s {
+        B(b) => nearest.from_ball(b, p)
+        X(b) => nearest.from_box(b, p)
+        T(b) => nearest.from_turned(b, p)
+        C(b) => nearest.from_capsule(b, p)
+        Y(b) => nearest.from_cylinder(b, p)
+        O(b) => nearest.from_cone(b, p)
+    }
+}
+test fn met(s: Any, r: shape.Ray[f64, 3], most: f64) -> ?Hit[f64, 3] {
+    return match s {
+        B(b) => ball(r, b, most)
+        X(b) => box(r, b, most)
+        T(b) => turned(r, b, most)
+        C(b) => capsule(r, b, most)
+        Y(b) => cylinder(r, b, most)
+        O(b) => cone(r, b, most)
+    }
+}
+
+test "a ray stops at the skin of each shape, and nothing is before it" {
+    var r = rand.Rng.new(71)
+    var hits = 0
+    loop i in 0..1200 {
+        let (p, q, k) = (any(&r), any(&r), r.next_f64() * 0.9 + 0.1)
+        let shapes = [
+            Any.B(shape.Ball[f64, 3] { middle: p, radius: k }),
+            Any.X(shape.Box.around([p, q][..])),
+            Any.T(shape.Turned[f64] { middle: p, half: math.abs(q), turn: quat.Quat.exp(any(&r)) }),
+            Any.C(shape.Capsule[f64, 3] { from: p, to: if i % 8 == 0 { p } else { q }, radius: k }),
+            Any.Y(shape.Cylinder[f64] { from: p, to: q, radius: k }),
+            Any.O(shape.Cone[f64] { tip: p, along: math.normalize(q), long: k, radius: math.abs(q.x) + 0.1 }),
+        ]
+        var ray = shape.Ray[f64, 3] { from: any(&r) * 1.6, along: any(&r) }
+        if i % 5 == 0 { ray.along[i % 3] = 0.0 }
+        loop s in shapes[..] {
+            let hit = met(s, ray, 6.0)
+            let begins = out_of(s, ray.from)
+            if hit == null {
+                // Then it is out of it all along.
+                assert(begins > 0.0 || hit == null && out_of(s, ray.at(6.0)) < 1e-9)
+                if begins > 0.0 { loop n in 0..40 { assert(out_of(s, ray.at(n as f64 * 0.15)) > -1e-9) } }
+                continue
+            }
+            hits += 1
+            let at = ray.at(hit.far)
+            assert(math.abs(out_of(s, at)) < 2e-12 && math.abs(math.norm(hit.normal) - 1.0) < 1e-12)
+            assert(hit.inside == (begins < 0.0))
+            // Out along the normal is out of it.
+            assert(out_of(s, at + hit.normal * 1e-6) > 0.9e-6)
+            loop n in 1..20 {
+                let before = out_of(s, ray.at(hit.far * n as f64 / 20.0))
+                assert(if hit.inside { before < 1e-12 } else { before > -1e-12 })
+            }
+            assert(met(s, ray, hit.far * 0.999) == null)
+        }
+    }
+    assert(hits > 500)
+}
+
+test "a ray in the side of a box, and beside it" {
+    let b = shape.Box[f64, 3] { lo: [0.0; 3], hi: [1.0; 3] }
+    let along = box(shape.Ray[f64, 3] { from: [-1.0, 0.0, 0.5], along: [2.0, 0.0, 0.0] }, b, 9.0)
+    assert(along != null && along.far == 0.5 && along.part == 0 && along.normal == [-1.0, 0.0, 0.0])
+    assert(box(shape.Ray[f64, 3] { from: [-1.0, -0.001, 0.5], along: [2.0, 0.0, 0.0] }, b, 9.0) == null)
+    assert(box(shape.Ray[f64, 3] { from: [math.NAN, 0.5, 0.5], along: [1.0, 0.0, 0.0] }, b, 9.0) == null)
+}
+
+test "a small ball far off" {
+    // 1 wide at 10,000: the quick formula in `f32` has no digit of it right.
+    let hit = ball(shape.Ray[f32, 3] { from: [0.0; 3], along: [0.0, 0.0, 1.0] }, shape.Ball[f32, 3] { middle: [0.5, 0.0, 10000.0], radius: 1.0 }, 1e9)
+    assert(hit != null && math.abs(hit.far - (10000.0 - 0.8660254)) < 0.002)
+}
+
+test "no ray goes through a mesh, by its sides and corners" {
+    // A ball of triangles round the middle, whose corners are awkward numbers, and rays from inside through
+    // corners, sides and faces.
+    var r = rand.Rng.new(72)
+    var corners = [[0.0 as f32; 3]; 162]
+    let (rows, turns) = (10, 16)
+    loop i in 0..rows - 1 { loop j in 0..turns {
+        let (a, b) = ((i + 1) as f64 / rows as f64 * math.PI, j as f64 / turns as f64 * math.TAU)
+        corners[i * turns + j] = [(math.sin(a) * math.cos(b)) as f32, (math.sin(a) * math.sin(b)) as f32, math.cos(a) as f32]
+    } }
+    corners[160] = [0.0, 0.0, 1.0]
+    corners[161] = [0.0, 0.0, -1.0]
+    var faces = [shape.Triangle[f32, 3] { a: [0.0; 3], b: [0.0; 3], c: [0.0; 3] }; 320]
+    var n = 0
+    loop j in 0..turns {
+        let k = (j + 1) % turns
+        faces[n] = shape.Triangle[f32, 3] { a: corners[160], b: corners[j], c: corners[k] }
+        faces[n + 1] = shape.Triangle[f32, 3] { a: corners[161], b: corners[8 * turns + k], c: corners[8 * turns + j] }
+        n += 2
+        loop i in 0..rows - 2 {
+            let (p, q) = (i * turns, (i + 1) * turns)
+            faces[n] = shape.Triangle[f32, 3] { a: corners[p + j], b: corners[q + j], c: corners[q + k] }
+            faces[n + 1] = shape.Triangle[f32, 3] { a: corners[p + j], b: corners[q + k], c: corners[p + k] }
+            n += 2
+        }
+    }
+    assert(n == 288)
+    var blocks = [shape.Triangle[[8]f32, 3] { a: [[0.0; 8]; 3], b: [[0.0; 8]; 3], c: [[0.0; 8]; 3] }; 36]
+    loop i in 0..288 { loop k in 0..3 {
+        blocks[i / 8].a[k][i % 8] = faces[i].a[k]
+        blocks[i / 8].b[k][i % 8] = faces[i].b[k]
+        blocks[i / 8].c[k][i % 8] = faces[i].c[k]
+    } }
+    loop i in 0..3000 {
+        let f = faces[r.next_range(0, 288)]
+        let from = [r.next_f64() as f32 * 0.4 - 0.2, r.next_f64() as f32 * 0.4 - 0.2, 0.1]
+        let t = r.next_f64() as f32
+        let to = if i % 3 == 0 { f.a } else if i % 3 == 1 { f.a * (1.0 - t) + f.b * t } else { f.at([0.2, 0.5, 0.3]) }
+        let s = Slant.new(shape.Ray[f32, 3] { from, along: to - from })
+        var met_any = false
+        loop k in 0..36 {
+            let eight = s.eight(blocks[k], 9.0)
+            loop j in 0..8 {
+                let one = s.piece(faces[k * 8 + j], 9.0)
+                assert(one.far == eight.far[j])
+                if one.far < 9.0 {
+                    met_any = true
+                    assert(math.abs(one.far - 1.0) < 1e-3)
+                    assert(one.parts == [eight.parts[0][j], eight.parts[1][j], eight.parts[2][j]])
+                }
+            }
+        }
+        assert(met_any)
+    }
+}
+
+test "triangles, lines and planes" {
+    var r = rand.Rng.new(73)
+    loop _ in 0..3000 {
+        let t = shape.Triangle[f64, 3] { a: any(&r), b: any(&r), c: any(&r) }
+        let part = [r.next_f64() * 1.4 - 0.2, r.next_f64() * 1.4 - 0.2]
+        let parts = [1.0 - part.x - part.y, part.x, part.y]
+        if t.area() < 0.01 || math.min_element(math.abs(parts)) < 1e-9 { continue }
+        let from = any(&r) * 2.0
+        let ray = shape.Ray[f64, 3] { from, along: (t.at(parts) - from) * 0.5 }
+        let hit = triangle(ray, t, 9.0)
+        assert((hit != null) == (math.min_element(parts) > 0.0))
+        if hit != null {
+            assert(math.abs(hit.far - 2.0) < 1e-11 && math.dot(hit.normal, ray.along) < 0.0)
+            assert(hit.inside == (math.dot(t.normal(), from - t.a) < 0.0))
+        }
+        let flat = line(shape.Ray[f64, 2] { from: from.xy, along: ray.along.xy }, shape.Line[f64, 2] { from: t.a.xy, to: t.b.xy }, 9.0)
+        if flat != null {
+            let p = from.xy + ray.along.xy * flat.far
+            assert(math.distance(nearest.on_line(shape.Line[f64, 2] { from: t.a.xy, to: t.b.xy }, p), p) < 1e-10 && math.dot(flat.normal, ray.along.xy) <= 0.0)
+        }
+        let face = plane(ray, shape.Plane.through(t.a, t.across()), 9.0)
+        assert(face != null && math.abs(face.far - 2.0) < 1e-11)
+    }
+    let on = line(shape.Ray[f64, 2] { from: [0.0, 0.0], along: [1.0, 0.0] }, shape.Line[f64, 2] { from: [5.0, 0.0], to: [3.0, 0.0] }, 9.0)
+    assert(on != null && on.far == 3.0)
+    assert(line(shape.Ray[f64, 2] { from: [0.0, 0.0], along: [1.0, 0.0] }, shape.Line[f64, 2] { from: [5.0, 1.0], to: [3.0, 1.0] }, 9.0) == null)
+}
+
+test "a ball that moves touches and no more" {
+    var r = rand.Rng.new(74)
+    var hits = 0
+    loop i in 0..4000 {
+        let k = r.next_f64() * 0.4 + 0.05
+        let ray = shape.Ray[f64, 3] { from: any(&r) * 2.5, along: any(&r) }
+        let t = shape.Triangle[f64, 3] { a: any(&r), b: any(&r), c: any(&r) }
+        let b = shape.Box.around([t.a, t.b][..])
+        let (one, two) = (ball_to_triangle(ray, k, t, 5.0), ball_to_box(ray, k, b, 5.0))
+        loop h, hit in [one, two][..] {
+            let begins = if h == 0 { math.distance(nearest.on_triangle(t, ray.from), ray.from) } else { nearest.from_box(b, ray.from) }
+            let far = if hit == null { 5.0 } else { hit.far }
+            // It never came nearer on the way.
+            if begins > k { loop n in 0..30 {
+                let p = ray.at(far * n as f64 / 30.0)
+                assert((if h == 0 { math.distance(nearest.on_triangle(t, p), p) } else { nearest.from_box(b, p) }) > k - 1e-9)
+            } }
+            if hit == null { continue }
+            hits += 1
+            assert(hit.inside == (begins <= k))
+            if hit.inside {
+                assert(hit.far == 0.0)
+                continue
+            }
+            let p = ray.at(hit.far)
+            let on = if h == 0 { nearest.on_triangle(t, p) } else { nearest.on_box(b, p) }
+            assert(math.abs(math.distance(on, p) - k) < 1e-9 && math.distance((p - on) / k, hit.normal) < 1e-6)
+        }
+        let floor = shape.Plane[f64] { normal: [0.0, 1.0, 0.0], offset: -1.0 }
+        let down = ball_to_plane(ray, k, floor, 5.0)
+        if down != null && !down.inside { assert(math.abs(math.abs(floor.distance(ray.at(down.far))) - k) < 1e-12) }
+    }
+    assert(hits > 200)
+}
+
+test "eight boxes at once" {
+    var r = rand.Rng.new(75)
+    loop i in 0..1000 {
+        var b = shape.Box[[8]f32, 3] { lo: [[0.0; 8]; 3], hi: [[0.0; 8]; 3] }
+        var each = [shape.Box.none[f64, 3](); 8]
+        loop k in 0..8 {
+            each[k] = shape.Box.around([any(&r), any(&r)][..])
+            loop c in 0..3 {
+                b.lo[c][k] = each[k].lo[c] as f32
+                b.hi[c][k] = each[k].hi[c] as f32
+            }
+        }
+        var ray = shape.Ray[f64, 3] { from: any(&r) * 1.5, along: any(&r) }
+        if i % 4 == 0 { ray.along[i % 3] = 0.0 }
+        let far = boxes(shape.Ray[f32, 3] { from: ray.from as [3]f32, along: ray.along as [3]f32 }, b, 4.0)
+        loop k in 0..8 {
+            let one = box(ray, each[k], 4.0)
+            if one == null { continue }
+            assert(far[k] < 4.001 && math.abs(far[k] as f64 - (if one.inside { 0.0 } else { one.far })) < 1e-4)
+        }
+        let f = first(far)
+        if f != null { assert(math.all(math.le([far[f]; 8], far))) }
+    }
+}

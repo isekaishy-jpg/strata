@@ -7,7 +7,7 @@
 use std::fmt::Display;
 use std::path::Path;
 
-use crate::diag::Diagnostic;
+use crate::diag::{Diagnostic, Errors};
 use crate::ide::escape_json;
 use crate::locate;
 
@@ -38,10 +38,10 @@ impl Report {
     }
 }
 
-/// What `check --json` prints: whether the source passed, then the error that stopped the
-/// check, if one did, and every warning. An entry has the fields it always had, and after
+/// What `check --json` prints: whether the source passed, then every error, the first of each
+/// function that has one, and every warning. An entry has the fields it always had, and after
 /// them which of the two it is, so that a warning is not taken for an error.
-pub(crate) fn diagnostics_json(error: Option<&Diagnostic>, warnings: &[&Diagnostic]) -> String {
+pub(crate) fn diagnostics_json(errors: Option<&Errors>, warnings: &[&Diagnostic]) -> String {
     let entry = |severity: &str, d: &Diagnostic| {
         format!(
             "{{\"file\":\"{}\",\"line\":{},\"col\":{},\"start\":{},\"end\":{},\"message\":\"{}\",\"severity\":\"{severity}\"}}",
@@ -53,9 +53,9 @@ pub(crate) fn diagnostics_json(error: Option<&Diagnostic>, warnings: &[&Diagnost
             escape_json(&d.message)
         )
     };
-    let errors = error.iter().map(|e| entry("error", e));
-    let entries: Vec<String> = errors.chain(warnings.iter().map(|w| entry("warning", w))).collect();
-    format!("{{\"ok\":{},\"diagnostics\":[{}]}}", error.is_none(), entries.join(","))
+    let told = errors.into_iter().flat_map(Errors::iter).map(|e| entry("error", e));
+    let entries: Vec<String> = told.chain(warnings.iter().map(|w| entry("warning", w))).collect();
+    format!("{{\"ok\":{},\"diagnostics\":[{}]}}", errors.is_none(), entries.join(","))
 }
 
 /// A count with its thousands separated: `1,234,567`.
@@ -80,7 +80,7 @@ mod tests {
     fn a_file_is_named_as_other_tools_take_it() {
         // BUG 402: the path as Windows' own calls take it, `\\\\?\\C:\\...`, was written out.
         let d = Diagnostic::new(Span::new(0, 0, 1, 1, 1), r"\\?\C:\a\b.str", "x".to_string());
-        assert!(diagnostics_json(Some(&d), &[]).contains(r#""file":"C:\\a\\b.str""#));
+        assert!(diagnostics_json(Some(&d.into()), &[]).contains(r#""file":"C:\\a\\b.str""#));
     }
 
     #[test]

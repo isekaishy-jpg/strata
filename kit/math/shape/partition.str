@@ -1,0 +1,137 @@
+//! An outline into parts that bend one way only (*convex*), for physics, for ways through a level, and for whatever wants
+//! simple pieces.
+//!
+//!     var parts = try partition.convex(alloc, &land, 8)      // none with more than 8 corners
+//!     loop i in 0..parts.len() { use_it(parts.face(i)) }      // places in land.points
+//!
+//! No corners are added. There are at most four times as many parts as the fewest there could be, and mostly nearly as
+//! few. (Hertel and Mehlhorn's way: triangles, and every side between two taken out that can be.)
+
+use std.math
+use std.mem
+use std.vec
+use hull
+use polygon
+use side
+use triangulate
+
+// A side of a part, with the part on its left: where it starts, those after and before it round the part, the same side
+// of the part beyond, and the part.
+type Half = { from: u32, next: i32, last: i32, over: i32, part: i32 }
+
+/// A shape with holes in convex parts of at most `most` corners each, no less than 3, by the places of their corners in
+/// `o.points`, to the left. Corners in a row are left in where another part ends there. An error where sides cross.
+up fn convex[T](alloc: mem.Allocator, o: *polygon.Outlines[T], most: i64) -> hull.Faces ! triangulate.Crossed {
+    assert(most >= 3)
+    var out = hull.Faces { corners: vec.Vec.new[u32](alloc), ends: vec.Vec.new[i64](alloc) }
+    var m = triangulate.Mesh.new(alloc)
+    defer m.free()
+    m.rings(alloc, o) catch |e| {
+        out.free()
+        return err(e)
+    }
+    // Which are within is asked for what it leaves in `round`.
+    var all = m.inside(alloc)
+    all.free()
+    let triangles = m.triangles.slice()
+    var halves = vec.Vec.new[Half](alloc)
+    defer halves.free()
+    halves.resize(3 * triangles.len, Half { from: 0, next: -1, last: -1, over: -1, part: -1 })
+    let h = halves.ptr
+    loop t in 0..triangles.len {
+        if triangles[t].round == 0 { continue }
+        loop e in 0..3 {
+            let beyond = triangles[t].sides[e].beyond as i64
+            var over = -1
+            if triangles[beyond].round != 0 {
+                loop k in 0..3 { if triangles[beyond].sides[k].beyond as i64 == t && triangles[beyond].v[(k + 1) % 3] == triangles[t].v[e] { over = 3 * beyond + k } }
+            }
+            h[3 * t + e] = Half { from: triangles[t].v[e], next: (3 * t + (e + 1) % 3) as i32, last: (3 * t + (e + 2) % 3) as i32, over: over as i32, part: t as i32 }
+        }
+    }
+    // How many corners each part has, and the part it went into.
+    var parts = vec.Vec.new[[2]i32](alloc)
+    defer parts.free()
+    loop t in 0..triangles.len { parts.push([3, t as i32]) }
+    let part_of = fn(parts: ^[2]i32, start: i32) -> i64 {
+        var p = start as i64
+        loop parts[p][1] as i64 != p {
+            parts[p][1] = parts[parts[p][1] as i64][1]
+            p = parts[p][1] as i64
+        }
+        return p
+    }
+    let place = fn(m: *triangulate.Mesh, i: u32) -> [2]f64 { return m.points.ptr[i as i64] }
+    loop i in 0..halves.len {
+        let k = h[i].over as i64
+        if k < i || h[i].next < 0 { continue }
+        let (one, two) = (part_of(parts.ptr, h[i].part), part_of(parts.ptr, h[k].part))
+        let corners = parts.ptr[one][0] + parts.ptr[two][0] - 2
+        if one == two || corners as i64 > most { continue }
+        // Without this side, the corners at both its ends must still bend to the left or go straight on.
+        let (a, b) = (h[i].from, h[k].from)
+        let (before_a, after_a) = (h[h[i].last as i64].from, h[h[h[k].next as i64].next as i64].from)
+        let (before_b, after_b) = (h[h[k].last as i64].from, h[h[h[i].next as i64].next as i64].from)
+        if side.side2(place(&m, before_a), place(&m, a), place(&m, after_a)) < 0 || side.side2(place(&m, before_b), place(&m, b), place(&m, after_b)) < 0 { continue }
+        h[h[i].last as i64].next = h[k].next
+        h[h[k].next as i64].last = h[i].last
+        h[h[k].last as i64].next = h[i].next
+        h[h[i].next as i64].last = h[k].last
+        h[i].next = -1
+        h[k].next = -1
+        parts.ptr[two][1] = one as i32
+        parts.ptr[one][0] = corners
+    }
+    loop i in 0..halves.len {
+        if h[i].next < 0 { continue }
+        var at = i
+        loop h[at].next >= 0 {
+            out.corners.push(h[at].from)
+            let next = h[at].next as i64
+            h[at].next = -1
+            at = next
+        }
+        out.ends.push(out.corners.len)
+    }
+    return ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+test use std.testing
+test use boolean
+
+test "parts bend one way and make up the whole" {
+    let alloc = &testing.alloc
+    var r = rand.Rng.new(460)
+    loop turn in 0..40 {
+        var raw = polygon.Outlines.new[f64](alloc)
+        defer raw.free()
+        let n = r.next_range(4, 40)
+        loop _ in 0..n { raw.points.push([r.next_range(0, 30) as f64, r.next_range(0, 30) as f64]) }
+        raw.ends.push(n)
+        var o = boolean.sound(alloc, &raw, boolean.Way {})
+        defer o.free()
+        let most = if turn % 2 == 0 { 1000 } else { 5 }
+        var parts = try convex(alloc, &o, most)
+        defer parts.free()
+        var sum = 0.0
+        loop i in 0..parts.len() {
+            var ring = vec.Vec.new[[2]f64](alloc)
+            defer ring.free()
+            loop c in parts.face(i) { ring.push(o.points.ptr[c as i64]) }
+            assert(ring.len <= most && polygon.convex(ring.slice()))
+            sum += polygon.area(ring.slice())
+        }
+        assert(math.abs(sum - o.area()) < 1e-9 * (1.0 + sum))
+    }
+    var l = polygon.Outlines.new[f64](alloc)
+    defer l.free()
+    l.add([[0.0, 0.0], [4.0, 0.0], [4.0, 1.0], [1.0, 1.0], [1.0, 4.0], [0.0, 4.0]][..])
+    var two = try convex(alloc, &l, 8)
+    defer two.free()
+    assert(two.len() == 2)
+}

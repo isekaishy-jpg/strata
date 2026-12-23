@@ -1,0 +1,1085 @@
+//! Numbers with a point and as many bits as asked, for what an `f64` does not settle: checking other arithmetic, making tables, a point that has to be known to fifty digits.
+//!
+//!     let x = real.Real.parse(alloc, "0.1", 200)      // 200 bits, some 60 digits
+//!     let y = x.exp().add(&real.pi(alloc, 200))
+//!     y.to_text(alloc, 50)
+//!
+//! **Every result is the nearest there is** of so many bits to the true one, a tie to the even one: of `sin` as of `+`. So it is the same everywhere. Of many steps in a row each still rounds: ask for
+//! some 20 bits more than are wanted at the end. A result has the bits of the operand that has more, and its memory from the first one's allocator; in an arena nothing need be freed.
+//!
+//! There is no infinity and no NaN: dividing by 0, or a root or logarithm of what has none, stops the program as it does for whole numbers. Powers of 2 go up to 2 to the 62.
+//!
+//! For twice an `f64`'s digits `kit.math.number.pair` is a hundred times quicker.
+
+use std.bits
+use std.fmt
+use std.math
+use std.mem
+use std.str
+use std.vec
+use kit.math.number.big
+
+/// `size` times 2 to the `power`. `size` is odd, or 0 with a power of 0, so that two are equal where both parts are; `bits` is how many results made from it have.
+up type Real = { size: big.Big, power: i64, bits: i64 }
+
+// ---------------------------------------------------------------------------
+// Rounding
+// ---------------------------------------------------------------------------
+
+fn one(alloc: mem.Allocator) -> big.Big { return big.Big.of(alloc, 1) }
+// In memory from `alloc`.
+fn copy(alloc: mem.Allocator, a: *big.Big) -> big.Big {
+    var out = big.Big { limbs: vec.Vec.with_capacity[u64](alloc, a.limbs.len), neg: a.neg }
+    loop x in a.limbs.slice() { out.limbs.push(x) }
+    return out
+}
+fn shifted(alloc: mem.Allocator, a: *big.Big, by: i64) -> big.Big {
+    var c = copy(alloc, a)
+    if by == 0 { return c }
+    let out = c.shift(by)
+    c.free()
+    return out
+}
+// How many zeros it ends with.
+fn even_by(a: *big.Big) -> i64 {
+    var i = 0
+    loop i < a.limbs.len && a.limbs.ptr[i] == 0 { i += 1 }
+    return if i == a.limbs.len { 0 } else { i * 64 + bits.ctz(a.limbs.ptr[i]) }
+}
+// The nearest of `places` bits to `size` 2^`power`, and whether something more was there, in the size's memory. Takes `size` for its own.
+fn nearest(size: big.Big, power: i64, places: i64, more: bool) -> Real {
+    var (s, p) = (size, power)
+    let over = s.bits() - places
+    if over > 0 {
+        let neg = s.neg
+        s.neg = false
+        let half = s.bit(over - 1)
+        // Whether anything is under the half.
+        let under = more || even_by(&s) < over - 1
+        var cut = s.shift(-over)
+        if half && (under || cut.is_odd()) {
+            var step = one(s.limbs.alloc)
+            cut.add_in(&step)
+            step.free()
+        }
+        cut.neg = neg && !cut.is_zero()
+        s.free()
+        s = cut
+        p += over
+    }
+    if s.is_zero() { return Real { size: s, power: 0, bits: places } }
+    let by = even_by(&s)
+    if by > 0 {
+        let neg = s.neg
+        s.neg = false
+        var cut = s.shift(-by)
+        cut.neg = neg
+        s.free()
+        s = cut
+        p += by
+    }
+    return Real { size: s, power: p, bits: places }
+}
+// Where its highest bit is: |x| is below 2^top, and at least half of that.
+fn top(x: *Real) -> i64 { return x.size.bits() + x.power }
+// The nearest to what lies above `x` (for `up_` 1) or below it (-1), nearer than all that matters.
+fn beside(alloc: mem.Allocator, x: *Real, up_: i64, places: i64) -> Real {
+    let k = math.max(places + 3 - x.size.bits(), 1)
+    var at = big.Big { limbs: x.size.limbs, neg: x.size.neg }
+    var wide = shifted(alloc, &at, k)
+    var step = big.Big.of(alloc, up_)
+    wide.add_in(&step)
+    step.free()
+    return nearest(wide, x.power - k, places, true)
+}
+// ---------------------------------------------------------------------------
+// Made, asked and written
+// ---------------------------------------------------------------------------
+
+/// A whole number, rounded to so many `bits`.
+up fn Real.of(alloc: mem.Allocator, x: i64, bits: i64) -> Real { return nearest(big.Big.of(alloc, x), 0, bits, false) }
+up fn Real.from_big(alloc: mem.Allocator, x: *big.Big, bits: i64) -> Real { return nearest(copy(alloc, x), 0, bits, false) }
+/// Null for an infinity or a NaN. With 53 bits or more it is the float exactly.
+up fn Real.from_f64(alloc: mem.Allocator, x: f64, bits: i64) -> ?Real {
+    if !math.is_finite(x) { return null }
+    let (part, power) = math.frexp(x)
+    return nearest(big.Big.of(alloc, math.ldexp(part, 53) as i64), power - 53, bits, false)
+}
+/// The same number with more bits, or rounded to fewer.
+up fn Real.with_bits(x: *Real, bits: i64) -> Real { return nearest(x.size.clone(), x.power, bits, false) }
+up fn Real.free(x: *Real) { x.size.free() }
+up fn Real.is_zero(x: *Real) -> bool { return x.size.is_zero() }
+
+fn quotient(a: *big.Big, b: *big.Big, power: i64, places: i64) -> Real {
+    // So many bits that one more than asked come out.
+    let by = math.max(places + 2 - (a.bits() - b.bits()), 0)
+    var over = a.shift(by)
+    let both = over.div_rem(b)
+    over.free()
+    var left = both.1
+    let more = !left.is_zero()
+    left.free()
+    return nearest(both.0, power - by, places, more)
+}
+/// One whole number over another.
+up fn Real.ratio(over: *big.Big, under: *big.Big, bits: i64) -> Real { return quotient(over, under, 0, bits) }
+
+/// From digits with or without a sign, a point and a power of ten: `-12.5`, `6.02e23`. Null for anything else.
+up fn Real.parse(alloc: mem.Allocator, text: str, bits: i64) -> ?Real {
+    var digits = vec.Vec.new[u8](alloc)
+    defer digits.free()
+    var (i, ten, point, any) = (0, 0, false, false)
+    if text.len > 0 && (text[0] == '-' || text[0] == '+') {
+        digits.push(text[0])
+        i = 1
+    }
+    loop i < text.len {
+        let c = text[i]
+        if c == '.' && !point { point = true } else if c >= '0' && c <= '9' {
+            digits.push(c)
+            any = true
+            if point { ten -= 1 }
+        } else { break }
+        i += 1
+    }
+    if !any { return null }
+    if i < text.len {
+        if text[i] != 'e' && text[i] != 'E' { return null }
+        ten += str.parse_i64(text[i + 1..text.len]) catch { return null }
+    }
+    let got = big.Big.parse(alloc, digits.slice() as str, 10)
+    if got == null { return null }
+    var size = got
+    defer size.free()
+    if size.is_zero() { return Real.of(alloc, 0, bits) }
+    var five = big.Big.of(alloc, 5)
+    defer five.free()
+    var by = five.pow(math.abs(ten))
+    defer by.free()
+    if ten >= 0 { return nearest(size.mul(&by), ten, bits, false) }
+    return quotient(&size, &by, ten, bits)
+}
+
+/// The nearest float, a tie to the even one, also among those too small for all their bits; an infinity past the largest.
+up fn Real.to_f64(x: *Real) -> f64 {
+    if x.is_zero() { return 0.0 }
+    let t = top(x)
+    if t > 1024 { return if x.size.neg { -math.INF } else { math.INF } }
+    let places = if t < -1021 { 1074 + t } else { 53 }
+    if places <= 0 {
+        // Between half the least one and it.
+        let least = if places == 0 && x.size.bits() > 1 { math.ldexp(1.0, -1074) } else { 0.0 }
+        return if x.size.neg { -least } else { least }
+    }
+    var r = x.with_bits(places)
+    defer r.free()
+    return math.ldexp(r.size.to_f64(), r.power)
+}
+/// The whole number nearest to 0 from it, as `as i64` takes it from a float.
+up fn Real.to_big(x: *Real) -> big.Big {
+    var s = x.size.clone()
+    if x.power == 0 { return s }
+    s.neg = false
+    var out = s.shift(x.power)
+    s.free()
+    out.neg = x.size.neg && !out.is_zero()
+    return out
+}
+/// Rounded to so many `digits`, a tie to the even one, without zeros at the end: `0.1`, `-12.5`, `6.02e23`. With 0 for `digits`, as many as `parse` needs to give the same number again.
+up fn Real.to_text(x: *Real, alloc: mem.Allocator, digits: i64) -> str {
+    if x.is_zero() { return fmt.format(alloc, "0") }
+    var room = mem.Arena.new(alloc)
+    defer room.destroy()
+    let places = if digits > 0 { digits } else { (x.bits as f64 * 0.3010299956639812) as i64 + 2 }
+    var size = copy(&room, &x.size)
+    size.neg = false
+    var ten = big.Big.of(&room, 10)
+    // The power of ten of its first digit, or one less.
+    var first = math.floor((top(x) - 1) as f64 * 0.30102999566398) as i64
+    var text = ""
+    loop {
+        // size 2^power 10^by as a whole number.
+        let by = places - 1 - first
+        var tens = ten.pow(math.abs(by))
+        var over = if by >= 0 { size.mul(&tens) } else { size.clone() }
+        var under = if by >= 0 { one(&room) } else { tens }
+        if x.power >= 0 { over = over.shift(x.power) } else { under = under.shift(-x.power) }
+        let both = over.div_rem(&under)
+        var (q, left) = (both.0, both.1)
+        var twice = left.shift(1)
+        let c = twice.compare(&under)
+        if c > 0 || c == 0 && q.is_odd() {
+            var step = one(&room)
+            q.add_in(&step)
+        }
+        text = q.to_text(10, &room)
+        if text.len <= places { break }
+        first += 1
+    }
+    var n = text.len
+    loop n > 1 && text[n - 1] == '0' { n -= 1 }
+    let (sign, t) = (if x.size.neg { "-" } else { "" }, text[0..n])
+    if first >= 0 && first < math.max(places, 21) {
+        if n <= first + 1 {
+            var zeros = vec.Vec.new[u8](&room)
+            loop _ in n..first + 1 { zeros.push('0') }
+            return fmt.format(alloc, "{}{}{}", sign, t, zeros.slice() as str)
+        }
+        return fmt.format(alloc, "{}{}.{}", sign, t[0..first + 1], t[first + 1..n])
+    }
+    if first < 0 && first > -7 { return fmt.format(alloc, "{}0.{}{}", sign, "000000"[0..-first - 1], t) }
+    if n == 1 { return fmt.format(alloc, "{}{}e{}", sign, t, first) }
+    return fmt.format(alloc, "{}{}.{}e{}", sign, t[0..1], t[1..n], first)
+}
+
+/// -1, 0 or 1. Exact, as all of these are.
+up fn Real.compare(a: *Real, b: *Real) -> i64 {
+    if a.is_zero() || b.is_zero() || a.size.neg != b.size.neg {
+        let sign = fn(x: *Real) -> i64 { return if x.is_zero() { 0 } else if x.size.neg { -1 } else { 1 } }
+        return math.min(math.max(sign(a) - sign(b), -1), 1)
+    }
+    let sign = if a.size.neg { -1 } else { 1 }
+    if top(a) != top(b) { return if top(a) > top(b) { sign } else { -sign } }
+    let low = math.min(a.power, b.power)
+    var (p, q) = (a.size.shift(a.power - low), b.size.shift(b.power - low))
+    let c = p.compare(&q)
+    p.free()
+    q.free()
+    return c
+}
+
+// ---------------------------------------------------------------------------
+// Sums to roots
+// ---------------------------------------------------------------------------
+
+up fn Real.neg(x: *Real) -> Real { return Real { size: x.size.neg(), power: x.power, bits: x.bits } }
+up fn Real.abs(x: *Real) -> Real { return if x.size.neg { x.neg() } else { Real { size: x.size.clone(), power: x.power, bits: x.bits } } }
+
+fn sum(a: *Real, b: *Real, take: bool, places: i64) -> Real {
+    let alloc = a.size.limbs.alloc
+    if b.is_zero() { return nearest(a.size.clone(), a.power, places, false) }
+    if a.is_zero() {
+        var s = copy(alloc, &b.size)
+        s.neg = s.neg != take
+        return nearest(s, b.power, places, false)
+    }
+    let neg = b.size.neg != take
+    // Where one lies wholly under the last bit that matters of the other it only says which way.
+    let under = fn(small: *Real, large: *Real, places: i64) -> bool { return top(small) <= large.power - math.max(places + 3 - large.size.bits(), 1) }
+    if under(b, a, places) { return beside(alloc, a, if neg { -1 } else { 1 }, places) }
+    if under(a, b, places) {
+        var out = beside(alloc, b, if a.size.neg != take { -1 } else { 1 }, places)
+        if take { out.size.neg = !out.size.neg }
+        return out
+    }
+    let low = math.min(a.power, b.power)
+    var (p, q) = (a.size.shift(a.power - low), shifted(alloc, &b.size, b.power - low))
+    if take { p.sub_in(&q) } else { p.add_in(&q) }
+    q.free()
+    return nearest(p, low, places, false)
+}
+up fn Real.add(a: *Real, b: *Real) -> Real { return sum(a, b, false, math.max(a.bits, b.bits)) }
+up fn Real.sub(a: *Real, b: *Real) -> Real { return sum(a, b, true, math.max(a.bits, b.bits)) }
+up fn Real.mul(a: *Real, b: *Real) -> Real { return nearest(a.size.mul(&b.size), if a.is_zero() || b.is_zero() { 0 } else { a.power + b.power }, math.max(a.bits, b.bits), false) }
+up fn Real.div(a: *Real, b: *Real) -> Real { return quotient(&a.size, &b.size, if a.is_zero() { 0 } else { a.power - b.power }, math.max(a.bits, b.bits)) }
+/// Of a number not below 0.
+up fn Real.sqrt(x: *Real) -> Real {
+    assert(!x.size.neg)
+    if x.is_zero() { return x.with_bits(x.bits) }
+    // An even power, and twice as many bits as asked.
+    var by = math.max(2 * x.bits + 4 - x.size.bits(), 0)
+    if (x.power - by) % 2 != 0 { by += 1 }
+    var s = x.size.shift(by)
+    var root = s.sqrt()
+    var back = root.mul(&root)
+    let more = back.compare(&s) != 0
+    s.free()
+    back.free()
+    return nearest(root, (x.power - by) / 2, x.bits, more)
+}
+
+// ---------------------------------------------------------------------------
+// Constants, as whole numbers of 2^-w
+// ---------------------------------------------------------------------------
+
+let LIMBS: i64 = 65
+let HELD: i64 = 64 * LIMBS
+// The first 4160 bits of pi / 4 and of ln 2, the least first; more are worked out each time.
+let QUARTER_PI: [LIMBS]u64 = [
+    0xc9751e763dba37bd, 0xc1d4dcb2602646de, 0x36c3fab4d27c7026, 0x4df435c934028492, 0x86ffb7dc90a6c08f,
+    0x93b4ea988d8fddc1, 0xd0069127d5b05aa9, 0xb81bdd762170481c, 0x1f612970cee2d7af, 0x233ba186515be7ed,
+    0x99b2964fa090c3a2, 0x287c59474e6bc05d, 0x2e8efc141fbecaa6, 0xdbbbc2db04de8ef9, 0x2583e9ca2ad44ce8,
+    0x1a946834b6150bda, 0x99c327186af4e23c, 0x88719a10bdba5b26, 0x1a723c12a787e6d7, 0x4b82d120a9210801,
+    0x43db5bfce0fd108e, 0x08e24fa074e5ab31, 0x770988c0bad946e2, 0xbbe117577a615d6c, 0x521f2b18177b200c,
+    0xd87602733ec86a64, 0xf12ffa06d98a0864, 0xcee3d2261ad2ee6b, 0x1e8c94e04a25619d, 0xabf5ae8cdb0933d7,
+    0xb3970f85a6e1e4c7, 0x8aea71575d060c7d, 0xecfb850458dbef0a, 0xa85521abdf1cba64, 0xad33170d04507a33,
+    0x15728e5a8aaac42d, 0x15d2261898fa0510, 0x3995497cea956ae5, 0xde2bcbf695581718, 0xb5c55df06f4c52c9,
+    0x9b2783a2ec07a28f, 0xe39e772c180e8603, 0x32905e462e36ce3b, 0xf1746c08ca18217c, 0x670c354e4abc9804,
+    0x9ed529077096966d, 0x1c62f356208552bb, 0x83655d23dca3ad96, 0x69163fa8fd24cf5f, 0x98da48361c55d39a,
+    0xc2007cb8a163bf05, 0x49286651ece45b3d, 0xae9f24117c4b1fe6, 0xee386bfb5a899fa5, 0x0bff5cb6f406b7ed,
+    0xf44c42e9a637ed6b, 0xe485b576625e7ec6, 0x4fe1356d6d51c245, 0x302b0a6df25f1437, 0xef9519b3cd3a431b,
+    0x514a08798e3404dd, 0x020bbea63b139b22, 0x29024e088a67cc74, 0xc4c6628b80dc1cd1, 0xc90fdaa22168c234,
+]
+let LN_2: [LIMBS]u64 = [
+    0x85db6ab03a49bd0d, 0x175eb4afc8daadd8, 0xf07afff3a892374e, 0x8f6826250dea891e, 0xcecb72f19c38339d,
+    0x5f6f7cebac9f45ae, 0x6c472096e76115c0, 0x972cd18bfbbd9d42, 0x0ab111bbbd67c724, 0x473826fda0c238b9,
+    0x61c1696dd24aaebd, 0x156e0c292413d5e3, 0x95184460dc4e7487, 0xd7622658901e646a, 0xef2f0ce2d7373958,
+    0x2ac5b61cc4e9207c, 0x57339ba2beba7d05, 0x0060e49908391a0c, 0x621363196af50302, 0x05c128d53d0bd2f9,
+    0x36e02b20cee886b9, 0x0bbb16faf3d949f2, 0x422183edc9942109, 0x5e9222b88c66d3c5, 0x61affd446b1ca3cf,
+    0x268a5c1f9538b982, 0x8d6f5177fbcf0755, 0xa17293d1228a4ef9, 0x44a02554731cdc8e, 0x96d4e6d330af889b,
+    0x5570b6c68f969834, 0x7598a1951ae273ee, 0x4d162db3b365853d, 0x5f50b5185064c18b, 0x078f735d1b2db31b,
+    0xae313cdb6c606cb1, 0x955d5179b1e17b9d, 0x0c480a5417350d2c, 0x074db6015cfe7aa3, 0x6a9c7f8a5e148e82,
+    0x25669b333564a337, 0x4c1a1e0bd1d6095d, 0xcccc4e659393514c, 0xc943e732b479cd33, 0x17460775db8990e5,
+    0x7d2e23de1400b396, 0xee569d6dfc1efa15, 0x610d30f88fe551a2, 0x07f4ca11fb5bfb90, 0xda2d97c50f3fd5c6,
+    0x655fa1872f20e3a2, 0xf5dfa6bd38303248, 0x72ce87b19d6548ca, 0x256fa0ec7657f74b, 0xb9ea9bc3b136603b,
+    0x1acbda11317c387e, 0x3e96ca16224ae8c5, 0x27573b291169b825, 0xed2eae35c1382144, 0x559552fb4afa1b10,
+    0xe7b876206debac98, 0x8a0d175b8baafa2b, 0x40f343267298b62d, 0xc9e3b39803f2f6af, 0xb17217f7d1cf79ab,
+]
+
+type Split = { odd: big.Big, by: big.Big, over: big.Big }
+// The sum of (+-1)^k / ((2k + 1) q^2k) from a to b, as over / (odd by), one half joined to the other, so that large numbers meet large ones.
+fn split(alloc: mem.Allocator, a: i64, b: i64, square: u64, turns: bool) -> Split {
+    if b - a < 20 {
+        // One after the other, by small numbers.
+        var (odd, by, over) = (big.Big.of(alloc, 2 * a + 1), big.Big.of(alloc, square), big.Big.of(alloc, square))
+        loop k in a + 1..b {
+            over.mul_in((2 * k + 1) as u64, 0)
+            if turns && (k - a) % 2 == 1 { over.sub_in(&odd) } else { over.add_in(&odd) }
+            over.mul_in(square, 0)
+            odd.mul_in((2 * k + 1) as u64, 0)
+            by.mul_in(square, 0)
+        }
+        return Split { odd, by, over }
+    }
+    let m = (a + b) / 2
+    var (l, r) = (split(alloc, a, m, square, turns), split(alloc, m, b, square, turns))
+    var under = r.odd.mul(&r.by)
+    var over = l.over.mul(&under)
+    var right = l.odd.mul(&r.over)
+    if turns && (m - a) % 2 == 1 { over.sub_in(&right) } else { over.add_in(&right) }
+    return Split { odd: l.odd.mul(&r.odd), by: l.by.mul(&r.by), over }
+}
+// atan(1 / q), or atanh, times `by`.
+fn small_arc(alloc: mem.Allocator, q: i64, by: i64, w: i64, turns: bool) -> big.Big {
+    let n = (w as f64 / (2.0 * math.log2(q as f64))) as i64 + 2
+    var s = split(alloc, 0, n, (q * q) as u64, turns)
+    s.over.mul_in(math.abs(by) as u64, 0)
+    s.over.neg = by < 0
+    var (over, under) = (s.over.shift(w), s.odd.mul(&s.by))
+    under.mul_in(q as u64, 0)
+    return over.div(&under)
+}
+fn held(alloc: mem.Allocator, from: *[LIMBS]u64, w: i64) -> big.Big {
+    var out = big.Big { limbs: vec.Vec.with_capacity[u64](alloc, LIMBS), neg: false }
+    loop i in 0..LIMBS { out.limbs.push(from[i]) }
+    return out.shift(w - HELD)
+}
+// Both within 4 units.
+fn quarter_pi(alloc: mem.Allocator, w: i64) -> big.Big {
+    if w <= HELD { return held(alloc, &QUARTER_PI, w) }
+    var out = small_arc(alloc, 49, 12, w, true)
+    var (b, c, d) = (small_arc(alloc, 57, 32, w, true), small_arc(alloc, 239, -5, w, true), small_arc(alloc, 110443, 12, w, true))
+    out.add_in(&b)
+    out.add_in(&c)
+    out.add_in(&d)
+    return out
+}
+fn ln_2(alloc: mem.Allocator, w: i64) -> big.Big {
+    if w <= HELD { return held(alloc, &LN_2, w) }
+    var out = small_arc(alloc, 26, 18, w, false)
+    var (b, c) = (small_arc(alloc, 4801, -2, w, false), small_arc(alloc, 8749, 8, w, false))
+    out.add_in(&b)
+    out.add_in(&c)
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Curves, as whole numbers of 2^-w
+// ---------------------------------------------------------------------------
+
+fn times(a: *big.Big, b: *big.Big, w: i64) -> big.Big {
+    var p = a.mul(b)
+    let out = p.shift(-w)
+    p.free()
+    return out
+}
+fn unit(alloc: mem.Allocator, w: i64) -> big.Big {
+    var o = one(alloc)
+    return o.shift(w)
+}
+// So often to halve that halving takes as long as what is left to sum.
+fn halvings(w: i64, part: f64) -> i64 { return (math.cbrt(w as f64) * part) as i64 + 1 }
+// For a step of 1 e^t less 1, the sum of t^k / k! from k = 1; for a step of 2 with t = -x^2 cos x less 1, that of t^k / (2k)!. It takes long products only for some powers of t and one for each
+// row of terms, and for the rest divides by small numbers (Smith's).
+fn row_sum(alloc: mem.Allocator, t: *big.Big, w: i64, step: i64) -> big.Big {
+    // How many terms there are.
+    let small = w - t.bits()
+    var (n, reach) = (1, small as f64)
+    loop reach < w as f64 {
+        n += 1
+        reach += small as f64 + math.log2(n as f64) * step as f64
+    }
+    let m = math.sqrt(n as f64) as i64 + 1
+    var powers = vec.Vec.with_capacity[big.Big](alloc, m + 1)
+    powers.push(unit(alloc, w))
+    powers.push(t.clone())
+    loop i in 2..m + 1 { powers.push(times(&powers.ptr[i / 2], &powers.ptr[i - i / 2], w)) }
+    // From the last term: over the next number, plus the next power in its row.
+    var sum = big.Big.of(alloc, 0)
+    var i = n
+    loop i >= 1 {
+        if i % m == m - 1 && i < n { sum = times(&sum, &powers.ptr[m], w) }
+        if step == 1 { let _ = sum.div_in((i + 1) as u64) } else { let _ = sum.div_in(((2 * i + 1) * (2 * i + 2)) as u64) }
+        sum.add_in(&powers.ptr[i % m])
+        i -= 1
+    }
+    if step == 2 { let _ = sum.div_in(2) }
+    return sum
+}
+
+// e^r - 1 for |r| up to 1/2, within 2 units.
+fn exp_less(alloc: mem.Allocator, r: *big.Big, w: i64) -> big.Big {
+    if r.is_zero() { return r.clone() }
+    let s = halvings(w, 1.0)
+    // Each doubling doubles what is off, and so does each term add some.
+    let g = s + 8 + 64 - bits.clz(w as u64)
+    let v = w + g
+    var t = r.shift(g - s)
+    var sum = row_sum(alloc, &t, v, 1)
+    loop _ in 0..s {
+        // (1 + x)^2 - 1 = x (2 + x).
+        var square = times(&sum, &sum, v)
+        square.add_in(&sum)
+        square.add_in(&sum)
+        sum.free()
+        sum = square
+    }
+    return sum.shift(-g)
+}
+// sin r and 1 - cos r for |r| up to 1, each within 2 units.
+fn turned(alloc: mem.Allocator, r: *big.Big, w: i64) -> (big.Big, big.Big) {
+    if r.is_zero() { return (r.clone(), r.clone()) }
+    let s = halvings(w, 0.7)
+    // Each doubling takes two bits, and the sine from the cosine as many as r is small.
+    let g = 2 * s + 10 + 64 - bits.clz(w as u64) + math.max(w - r.bits(), 0)
+    let v = w + g
+    var t = r.shift(g - s)
+    var square = times(&t, &t, v)
+    square.neg = !square.is_zero()
+    var less = row_sum(alloc, &square, v, 2)
+    less.neg = false
+    loop _ in 0..s {
+        // 1 - cos 2a = 2 less (2 - less).
+        var p = times(&less, &less, v)
+        var twice = less.shift(1)
+        twice.sub_in(&p)
+        p.free()
+        less.free()
+        less = twice.shift(1)
+        twice.free()
+    }
+    // sin^2 = less (2 - less).
+    var p = less.mul(&less)
+    var twice = less.shift(v + 1)
+    twice.sub_in(&p)
+    var sine = twice.sqrt()
+    sine.neg = r.neg
+    return (sine.shift(-g), less.shift(-g))
+}
+// d - d^3/3 + d^5/5 ..., or all added, for a small d.
+fn arc_row(d: *big.Big, w: i64, turns: bool) -> big.Big {
+    var square = times(d, d, w)
+    var (sum, term, n) = (d.clone(), d.clone(), 3)
+    loop {
+        var next = times(&term, &square, w)
+        term.free()
+        term = next
+        if term.bits() < 2 { break }
+        var part = term.clone()
+        let _ = part.div_in(n as u64)
+        if turns && n % 4 == 3 { sum.sub_in(&part) } else { sum.add_in(&part) }
+        part.free()
+        n += 2
+    }
+    return sum
+}
+// From here on a float is not a near enough start, and a quarter of the bits is.
+let FROM_FLOAT: i64 = 500
+fn near_float(a: *big.Big, w: i64) -> f64 {
+    let by = math.max(a.bits() - 60, 0)
+    var cut = a.shift(-by)
+    return math.ldexp(cut.to_f64(), by - w)
+}
+fn of_float(alloc: mem.Allocator, x: f64, w: i64) -> big.Big {
+    var s = big.Big.of(alloc, math.ldexp(x, 60) as i64)
+    return s.shift(w - 60)
+}
+// ln m for m from 1/2 to 2, within some units for each time a quarter was taken.
+fn ln_of(alloc: mem.Allocator, m: *big.Big, w: i64) -> big.Big {
+    let q = w / 4
+    var near = if w <= FROM_FLOAT { of_float(alloc, math.ln(near_float(m, w)), w) } else {
+        var cut = m.shift(q - w)
+        var y = ln_of(alloc, &cut, q)
+        y.shift(w - q)
+    }
+    // ln m = y + ln(m / e^y), and ln of a quotient near 1 by its distance from it.
+    var e = exp_less(alloc, &near, w)
+    var o = unit(alloc, w)
+    e.add_in(&o)
+    var (less, more) = (m.sub(&e), m.add(&e))
+    var over = less.shift(w)
+    var d = over.div(&more)
+    var row = arc_row(&d, w, false)
+    near.add_in(&row)
+    near.add_in(&row)
+    return near
+}
+// atan z for z from 0 to 1.
+fn atan_of(alloc: mem.Allocator, z: *big.Big, w: i64) -> big.Big {
+    let q = w / 4
+    var near = if w <= FROM_FLOAT { of_float(alloc, math.atan(near_float(z, w)), w) } else {
+        var cut = z.shift(q - w)
+        var y = atan_of(alloc, &cut, q)
+        y.shift(w - q)
+    }
+    // atan z = y + atan((z cos y - sin y) / (cos y + z sin y)).
+    let both = turned(alloc, &near, w)
+    var (s, c) = (both.0, unit(alloc, w))
+    var less = both.1
+    c.sub_in(&less)
+    var (over, under) = (times(z, &c, w), times(z, &s, w))
+    over.sub_in(&s)
+    under.add_in(&c)
+    var wide = over.shift(w)
+    var d = wide.div(&under)
+    var row = arc_row(&d, w, true)
+    near.add_in(&row)
+    return near
+}
+
+// ---------------------------------------------------------------------------
+// Rounded rightly
+// ---------------------------------------------------------------------------
+
+// Off by less than one part in 2^good.
+type Rough = { size: big.Big, power: i64, good: i64 }
+// Of a number that is within 2^`off` units.
+fn rough(size: big.Big, power: i64, off: i64) -> Rough {
+    var s = size
+    return Rough { size: s, power, good: s.bits() - 1 - off }
+}
+type Work = fn(mem.Allocator, *Real, *Real, i64) -> Rough
+// With more bits each time, till all that the value may be rounds to one number. It ends, as no value that comes here lies midway between two (Ziv's).
+fn settled(alloc: mem.Allocator, x: *Real, y: *Real, places: i64, work: Work) -> Real {
+    var w = places + 40
+    loop {
+        var room = mem.Arena.new(alloc)
+        defer room.destroy()
+        var r = work(&room, x, y, w)
+        if r.good < places + 3 {
+            w += if r.size.is_zero() { w } else { places + 11 - r.good }
+            continue
+        }
+        var off = r.size.shift(-r.good)
+        off.neg = false
+        var step = big.Big.of(&room, 2)
+        off.add_in(&step)
+        var (lo, hi) = (nearest(r.size.sub(&off), r.power, places, false), nearest(r.size.add(&off), r.power, places, false))
+        if lo.power == hi.power && lo.size.compare(&hi.size) == 0 { return Real { size: copy(alloc, &lo.size), power: lo.power, bits: places } }
+        w += w / 2
+    }
+}
+fn fixed(alloc: mem.Allocator, x: *Real, w: i64) -> big.Big { return shifted(alloc, &x.size, x.power + w) }
+fn full(x: *Real) -> Real { return Real.of(x.size.limbs.alloc, 1, x.bits) }
+// Whether what a curve has beyond `x` itself, below 2^`size`, is under all that matters.
+fn all_of_it(x: *Real, size: i64) -> bool { return size < x.power - math.max(x.bits + 3 - x.size.bits(), 1) }
+
+fn exp_work(alloc: mem.Allocator, x: *Real, y: *Real, w: i64) -> Rough {
+    if top(x) < -1 {
+        var (r, o) = (fixed(alloc, x, w), unit(alloc, w))
+        var e = exp_less(alloc, &r, w)
+        e.add_in(&o)
+        return rough(e, -w, 4)
+    }
+    // x = k ln 2 + r.
+    let v = w + math.max(top(x), 0) + 4
+    var (a, l) = (fixed(alloc, x, v), ln_2(alloc, v))
+    var half = l.shift(-1)
+    a.add_in(&half)
+    var k = a.div(&l)
+    if a.neg {
+        var step = one(alloc)
+        k.sub_in(&step)
+    }
+    var whole = k.mul(&l)
+    a.sub_in(&whole)
+    a.sub_in(&half)
+    var r = a.shift(w - v)
+    var e = exp_less(alloc, &r, w)
+    var o = unit(alloc, w)
+    e.add_in(&o)
+    let by = k.to_int[i64]()
+    return rough(e, (if by == null { 0 } else { by }) - w, 4)
+}
+/// *e* to the power `x`, for `x` below 2 to the 61 either way.
+up fn Real.exp(x: *Real) -> Real {
+    let alloc = x.size.limbs.alloc
+    if x.is_zero() { return full(x) }
+    assert(top(x) < 62)
+    if top(x) < -x.bits - 4 {
+        var o = full(x)
+        return beside(alloc, &o, if x.size.neg { -1 } else { 1 }, x.bits)
+    }
+    return settled(alloc, x, x, x.bits, exp_work)
+}
+fn ln_work(alloc: mem.Allocator, x: *Real, y: *Real, w: i64) -> Rough {
+    // x = m 2^e with m from 0.7 to 1.4, so that nothing cancels.
+    var e = top(x)
+    var m = shifted(alloc, &x.size, w - x.size.bits())
+    var half = unit(alloc, w)
+    if near_float(&m, w) < 0.70710678 {
+        e -= 1
+        m = m.shift(1)
+    }
+    var out = ln_of(alloc, &m, w)
+    if e != 0 {
+        let more = 64 - bits.clz(math.abs(e) as u64)
+        var l = ln_2(alloc, w + more)
+        l.mul_in(math.abs(e) as u64, 0)
+        l.neg = e < 0
+        var part = l.shift(-more)
+        out.add_in(&part)
+    }
+    return rough(out, -w, 6)
+}
+/// The natural logarithm of a number above 0.
+up fn Real.ln(x: *Real) -> Real {
+    assert(!x.size.neg && !x.is_zero())
+    if x.power == 0 && x.size.bits() == 1 { return Real.of(x.size.limbs.alloc, 0, x.bits) }
+    return settled(x.size.limbs.alloc, x, x, x.bits, ln_work)
+}
+
+// Sine and cosine, a number of quarter turns taken off first where it is not small.
+fn sine_and_cosine(alloc: mem.Allocator, x: *Real, w: i64) -> (big.Big, big.Big) {
+    var (r, turns) = (big.Big.of(alloc, 0), 0)
+    if top(x) <= 0 { r = fixed(alloc, x, w) } else {
+        let v = w + top(x) + 4
+        var (a, quarter) = (fixed(alloc, x, v), quarter_pi(alloc, v))
+        // To the nearest of what is a quarter turn apart.
+        var q = quarter.shift(1)
+        a.add_in(&quarter)
+        var k = a.div(&q)
+        if a.neg {
+            var step = one(alloc)
+            k.sub_in(&step)
+        }
+        var whole = k.mul(&q)
+        a.sub_in(&whole)
+        a.sub_in(&quarter)
+        r = a.shift(w - v)
+        // -3 to 3 by its last two bits.
+        let low = if k.limbs.len == 0 { 0 } else { (k.limbs.ptr[0] & 3) as i64 }
+        turns = if k.neg { (4 - low) % 4 } else { low }
+    }
+    let both = turned(alloc, &r, w)
+    var (s, c) = (both.0, unit(alloc, w))
+    var less = both.1
+    c.sub_in(&less)
+    if turns == 0 { return (s, c) }
+    if turns == 1 { return (c, s.neg()) }
+    if turns == 2 { return (s.neg(), c.neg()) }
+    return (c.neg(), s)
+}
+fn sin_work(alloc: mem.Allocator, x: *Real, y: *Real, w: i64) -> Rough { return rough(sine_and_cosine(alloc, x, w).0, -w, 4) }
+fn cos_work(alloc: mem.Allocator, x: *Real, y: *Real, w: i64) -> Rough { return rough(sine_and_cosine(alloc, x, w).1, -w, 4) }
+fn tan_work(alloc: mem.Allocator, x: *Real, y: *Real, w: i64) -> Rough {
+    let both = sine_and_cosine(alloc, x, w)
+    var (s, c) = (both.0, both.1)
+    if c.is_zero() { return Rough { size: big.Big.of(alloc, 0), power: 0, good: 0 } }
+    var over = s.shift(w)
+    return Rough { size: over.div(&c), power: -w, good: math.min(s.bits(), c.bits()) - 7 }
+}
+/// Of an angle in radians; the work grows with its power, as pi has to be known so far.
+up fn Real.sin(x: *Real) -> Real {
+    let alloc = x.size.limbs.alloc
+    if x.is_zero() { return x.with_bits(x.bits) }
+    if all_of_it(x, 3 * top(x)) { return beside(alloc, x, if x.size.neg { 1 } else { -1 }, x.bits) }
+    return settled(alloc, x, x, x.bits, sin_work)
+}
+up fn Real.cos(x: *Real) -> Real {
+    let alloc = x.size.limbs.alloc
+    if x.is_zero() { return full(x) }
+    if 2 * top(x) < -x.bits - 4 {
+        var o = full(x)
+        return beside(alloc, &o, -1, x.bits)
+    }
+    return settled(alloc, x, x, x.bits, cos_work)
+}
+up fn Real.tan(x: *Real) -> Real {
+    let alloc = x.size.limbs.alloc
+    if x.is_zero() { return x.with_bits(x.bits) }
+    if all_of_it(x, 3 * top(x)) { return beside(alloc, x, if x.size.neg { -1 } else { 1 }, x.bits) }
+    return settled(alloc, x, x, x.bits, tan_work)
+}
+
+fn atan_work(alloc: mem.Allocator, x: *Real, y: *Real, w: i64) -> Rough {
+    var a = fixed(alloc, x, w)
+    a.neg = false
+    let over = top(x) > 0
+    if over {
+        // By 1 / x, taken from a quarter turn.
+        var (o, size) = (one(alloc), copy(alloc, &x.size))
+        size.neg = false
+        let by = w - x.power
+        var wide = if by > 0 { o.shift(by) } else { big.Big.of(alloc, 0) }
+        a = wide.div(&size)
+    }
+    var out = atan_of(alloc, &a, w)
+    if over {
+        var quarter = quarter_pi(alloc, w)
+        var half = quarter.shift(1)
+        half.sub_in(&out)
+        out = half
+    }
+    out.neg = x.size.neg && !out.is_zero()
+    return rough(out, -w, 7)
+}
+/// The angle whose tangent it is, from `-pi / 2` to `pi / 2`.
+up fn Real.atan(x: *Real) -> Real {
+    let alloc = x.size.limbs.alloc
+    if x.is_zero() { return x.with_bits(x.bits) }
+    if all_of_it(x, 3 * top(x)) { return beside(alloc, x, if x.size.neg { 1 } else { -1 }, x.bits) }
+    return settled(alloc, x, x, x.bits, atan_work)
+}
+fn pi_work(alloc: mem.Allocator, x: *Real, y: *Real, w: i64) -> Rough { return rough(quarter_pi(alloc, w), 2 - w, 3) }
+/// Half a turn, to so many `bits`.
+up fn pi(alloc: mem.Allocator, bits: i64) -> Real {
+    var o = Real.of(alloc, 1, bits)
+    defer o.free()
+    return settled(alloc, &o, &o, bits, pi_work)
+}
+// From a number that was rounded a few times at `w` bits.
+fn of_steps(x: Real, w: i64) -> Rough {
+    var a = x
+    // All its bits written out, so that a unit is as small as what may be off.
+    let by = math.max(w - a.size.bits(), 0)
+    return Rough { size: a.size.shift(by), power: a.power - by, good: w - 6 }
+}
+fn wide(alloc: mem.Allocator, x: *Real, w: i64) -> Real { return Real { size: copy(alloc, &x.size), power: x.power, bits: w } }
+
+fn atan2_work(alloc: mem.Allocator, y: *Real, x: *Real, w: i64) -> Rough {
+    var (a, b) = (wide(alloc, y, w), wide(alloc, x, w))
+    var q = a.div(&b)
+    var angle = q.atan()
+    if !x.size.neg { return of_steps(angle, w) }
+    // Half a turn on, away from 0.
+    var half = pi(alloc, w)
+    half.size.neg = y.size.neg
+    return of_steps(half.add(&angle), w)
+}
+/// The angle of the direction `(x, y)`, from `-pi` to `pi`, of `y.atan2(x)`; 0 for no direction.
+up fn Real.atan2(y: *Real, x: *Real) -> Real {
+    let (alloc, places) = (y.size.limbs.alloc, math.max(x.bits, y.bits))
+    if y.is_zero() { return if x.size.neg { pi(alloc, places) } else { Real.of(alloc, 0, places) } }
+    if x.is_zero() {
+        var half = pi(alloc, places)
+        half.power -= 1
+        half.size.neg = y.size.neg
+        return half
+    }
+    return settled(alloc, y, x, places, atan2_work)
+}
+fn asin_work(alloc: mem.Allocator, x: *Real, y: *Real, w: i64) -> Rough {
+    // By the other side of the triangle, whose square is exact till it is rounded once.
+    var o = Real.of(alloc, 1, w)
+    var square = Real { size: x.size.mul(&x.size), power: 2 * x.power, bits: w }
+    var rest = o.sub(&square)
+    var side = rest.sqrt()
+    var a = wide(alloc, x, w)
+    return of_steps(a.atan2(&side), w)
+}
+/// The angle from `-pi / 2` to `pi / 2` whose sine it is, for `x` from -1 to 1.
+up fn Real.asin(x: *Real) -> Real {
+    let alloc = x.size.limbs.alloc
+    if x.is_zero() { return x.with_bits(x.bits) }
+    if x.size.bits() == 1 && x.power == 0 {
+        var half = pi(alloc, x.bits)
+        half.power -= 1
+        half.size.neg = x.size.neg
+        return half
+    }
+    assert(top(x) <= 0)
+    if all_of_it(x, 3 * top(x)) { return beside(alloc, x, if x.size.neg { -1 } else { 1 }, x.bits) }
+    return settled(alloc, x, x, x.bits, asin_work)
+}
+fn acos_work(alloc: mem.Allocator, x: *Real, y: *Real, w: i64) -> Rough {
+    // Twice the angle whose tangent is the root of (1 - x) / (1 + x).
+    var (o, a) = (Real.of(alloc, 1, w), wide(alloc, x, w))
+    var (less, more) = (o.sub(&a), o.add(&a))
+    var q = less.div(&more)
+    var r = q.sqrt()
+    var angle = r.atan()
+    angle.power += 1
+    return of_steps(angle, w)
+}
+/// The angle from 0 to `pi` whose cosine it is, for `x` from -1 to 1.
+up fn Real.acos(x: *Real) -> Real {
+    let alloc = x.size.limbs.alloc
+    if x.size.bits() == 1 && x.power == 0 { return if x.size.neg { pi(alloc, x.bits) } else { Real.of(alloc, 0, x.bits) } }
+    assert(x.is_zero() || top(x) <= 0)
+    return settled(alloc, x, x, x.bits, acos_work)
+}
+
+fn powi_work(alloc: mem.Allocator, x: *Real, n: *Real, w: i64) -> Rough {
+    let v = w + 2 * top(n) + 8
+    var (out, square) = (Real.of(alloc, 1, v), wide(alloc, x, v))
+    square.size.neg = false
+    var by = n.to_big()
+    loop i in 0..by.bits() {
+        if by.bit(i) { out = out.mul(&square) }
+        square = square.mul(&square)
+    }
+    out.size.neg = x.size.neg && by.is_odd()
+    return of_steps(out, w)
+}
+fn whole_power(x: *Real, y: *Real) -> Real {
+    let (alloc, places) = (x.size.limbs.alloc, math.max(x.bits, y.bits))
+    var by = y.to_big()
+    defer by.free()
+    let neg = by.neg
+    by.neg = false
+    let got = by.to_int[i64]()
+    assert(got != null)
+    let n = got
+    if n == 0 { return Real.of(alloc, 1, places) }
+    var o = Real.of(alloc, 1, places)
+    defer o.free()
+    // The size is odd, so a power of it has so many bits that only a short one can be midway; that one exactly.
+    let b = x.size.bits() - 1
+    if b == 0 || b < 2 * places && n <= (places + 2) / b + 1 {
+        var p = Real { size: if b == 0 { x.size.clone() } else { x.size.pow(n) }, power: x.power * n, bits: places }
+        p.size.neg = x.size.neg && n % 2 == 1
+        defer p.free()
+        return if neg { o.div(&p) } else { nearest(p.size.clone(), p.power, places, false) }
+    }
+    var m = Real.of(alloc, n, 64)
+    defer m.free()
+    if !neg { return settled(alloc, x, &m, places, powi_work) }
+    return settled(alloc, x, &m, places, fn(alloc: mem.Allocator, x: *Real, n: *Real, w: i64) -> Rough {
+        let r = powi_work(alloc, x, n, w + 8)
+        var (o, p) = (Real.of(alloc, 1, w + 8), Real { size: r.size, power: r.power, bits: w + 8 })
+        return of_steps(o.div(&p), w)
+    })
+}
+fn pow_work(alloc: mem.Allocator, x: *Real, y: *Real, w: i64) -> Rough {
+    // As many bits more as the logarithm has before its point.
+    let v = w + 8 + math.max(top(y) + 64 - bits.clz(math.abs(top(x)) as u64 + 1), 0)
+    var a = wide(alloc, x, v)
+    var l = a.ln()
+    var p = l.mul(y)
+    var e = p.exp()
+    return of_steps(e, w)
+}
+/// `x` to the power `y`: for an `x` below 0 only where `y` is a whole number; 1 for a power of 0.
+up fn Real.pow(x: *Real, y: *Real) -> Real {
+    let (alloc, places) = (x.size.limbs.alloc, math.max(x.bits, y.bits))
+    if y.is_zero() { return Real.of(alloc, 1, places) }
+    if x.is_zero() {
+        assert(!y.size.neg)
+        return Real.of(alloc, 0, places)
+    }
+    if y.power >= 0 { return whole_power(x, y) }
+    assert(!x.size.neg)
+    if x.power == 0 && x.size.bits() == 1 { return Real.of(alloc, 1, places) }
+    // y is m / 2^j. Where x is a square j times over the outcome is a power of its root, and may be exact.
+    var root = Real { size: x.size.clone(), power: x.power, bits: places }
+    defer root.free()
+    var j = -y.power
+    loop j > 0 && root.power % 2 == 0 {
+        var r = root.size.sqrt()
+        var back = r.mul(&r)
+        let same = back.compare(&root.size) == 0
+        back.free()
+        if !same {
+            r.free()
+            break
+        }
+        root.size.free()
+        root.size = r
+        root.power /= 2
+        j -= 1
+        if root.size.bits() == 1 && root.power == 0 { break }
+    }
+    if j == 0 {
+        var m = Real { size: y.size.clone(), power: 0, bits: places }
+        defer m.free()
+        return whole_power(&root, &m)
+    }
+    return settled(alloc, x, y, places, pow_work)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test type Case = { op: str, bits: i64, a: str, a_power: i64, b: str, b_power: i64, want: str, power: i64 }
+test fn of_text(alloc: mem.Allocator, digits: str, power: i64, bits: i64) -> Real {
+    let got = big.Big.parse(alloc, digits, 10)
+    if got == null { panic("no number") }
+    return nearest(got, power, math.max(bits, 1000), false)
+}
+// By whole numbers in Python, with other rows and hundreds of bits to spare; 4,800 such agreed to the last bit.
+test "right to the last bit" {
+    let cases = [
+        Case { op: "sub", bits: 53, a: "630997163004934380359", a_power: -66, b: "-2981868706940505", b_power: -106, want: "4814126304664111", power: -49 },
+        Case { op: "sub", bits: 100, a: "-696709", a_power: -19, b: "286311", b_power: -19, want: "-245755", power: -17 },
+        Case { op: "sub", bits: 100, a: "121683570025994752505", a_power: -66, b: "1321746268061447332806589527847039337078277852710137236055478374837695734324679916140818095", b_power: -303, want: "993846112321832071475202900581", power: -99 },
+        Case { op: "sub", bits: 64, a: "-1278592525854552471310753572855465257333", a_power: -108, b: "-440687", b_power: -40, want: "-4332039982047166457", power: -40 },
+        Case { op: "sub", bits: 113, a: "-1", a_power: 0, b: "-5897952631531367", b_power: 0, want: "2948976315765683", power: 1 },
+        Case { op: "mul", bits: 100, a: "959725", a_power: -23, b: "-716219360535559964759695919432497957606597434815558763804550206881702427230035700918132609", b_power: -303, want: "-815875353792174691840195910591", power: -107 },
+        Case { op: "mul", bits: 113, a: "-1", a_power: -4, b: "1891948717180529412669454060810649738020634646840579384585180607010503959543920979682664649", b_power: -299, want: "-9644954232376707358827899370705203", power: -116 },
+        Case { op: "mul", bits: 10, a: "1", a_power: -1, b: "1712772672864545233677765301396734710990065527305271188545837953913364596886614588576382447", b_power: -340, want: "861", power: -51 },
+        Case { op: "mul", bits: 2, a: "-2469692185813341", a_power: 0, b: "743149499057156861155722251033609730267", b_power: -224, want: "-1", power: -44 },
+        Case { op: "mul", bits: 2, a: "717069", a_power: -40, b: "1085377072084132057423", b_power: -140, want: "3", power: -92 },
+        Case { op: "sqrt", bits: 64, a: "445921324119127943073", a_power: -70, b: "903524694204380585514268604980689334991", b_power: 0, want: "2834255534802366951", power: -62 },
+        Case { op: "sqrt", bits: 100, a: "21", a_power: -4, b: "1254962138017901461328802139421773714113", b_power: -85, want: "90767262973469782281694564073", power: -96 },
+        Case { op: "sqrt", bits: 100, a: "1", a_power: -132, b: "-1", b_power: 3, want: "1", power: -66 },
+        Case { op: "sqrt", bits: 24, a: "1177824808888503665910333954697236964743", a_power: -170, b: "1", b_power: -1, want: "1950835", power: -41 },
+        Case { op: "sqrt", bits: 10, a: "157324443971544897205949797290186030792921979054917749868028550830103031461881042695059781", a_power: -296, b: "1", b_power: -4, want: "569", power: -9 },
+        Case { op: "ln", bits: 10, a: "557757662848691785127", a_power: -73, b: "-31285", b_power: -40, want: "-181", power: -6 },
+        Case { op: "ln", bits: 53, a: "1331141276428337551747608242212869385855156341460712985370158025419194332048989541929536657", a_power: -296, b: "4187871339335259", b_power: 0, want: "5285265997263443", power: -51 },
+        Case { op: "ln", bits: 100, a: "1", a_power: 0, b: "241733", b_power: -40, want: "0", power: 0 },
+        Case { op: "ln", bits: 113, a: "21", a_power: -45, b: "11", b_power: -1, want: "-4567128202388604349881494732055603", power: -107 },
+        Case { op: "ln", bits: 64, a: "15", a_power: -10, b: "643552407844243288257", b_power: -66, want: "-4869273590846025225", power: -60 },
+        Case { op: "sin", bits: 24, a: "657367", a_power: -40, b: "841781", b_power: -20, want: "657367", power: -40 },
+        Case { op: "sin", bits: 2, a: "7", a_power: -5, b: "31", b_power: -45, want: "3", power: -4 },
+        Case { op: "sin", bits: 100, a: "266389903804995", a_power: -93, b: "882414697247421082765269319727339686563", b_power: -133, want: "1199713471511437756537000427375", power: -145 },
+        Case { op: "sin", bits: 113, a: "-420423629664083752453", a_power: 0, b: "684663", b_power: -39, want: "-9605977693445142424105920801174569", power: -115 },
+        Case { op: "sin", bits: 53, a: "3", a_power: 0, b: "5897806557404363", b_power: -246, want: "5084384125703515", power: -55 },
+        Case { op: "tan", bits: 100, a: "29", a_power: -13, b: "-1981644176990701049474584786399858294394658865521257333066085825199526099796411165616341189", b_power: 0, want: "1148813155389061693231484806415", power: -108 },
+        Case { op: "tan", bits: 100, a: "954607", a_power: -16, b: "-1581774446032863021493116964593770096724323564009376312924276160499457791678417079251413377", b_power: 0, want: "-692876457125339418313721180499", power: -98 },
+        Case { op: "tan", bits: 100, a: "1068970571846025708729", a_power: -140, b: "-1", b_power: 0, want: "1068970571846025708729", power: -140 },
+        Case { op: "tan", bits: 10, a: "59617", a_power: 0, b: "-663497039002423924355692945563059665509", b_power: -130, want: "-201", power: -7 },
+        Case { op: "tan", bits: 53, a: "-1983256736113693", a_power: -161, b: "507579", b_power: -20, want: "-1983256736113693", power: -161 },
+        Case { op: "acos", bits: 53, a: "731014449024223627991", a_power: -73, b: "-1796573799836936830552495278665474849755289869206249923393354168719489472058096482761626121", b_power: 0, want: "3362656963717205", power: -51 },
+        Case { op: "acos", bits: 53, a: "809961", a_power: -60, b: "1053903620092927907885167004635468550373", b_power: -260, want: "1768559438006319", power: -50 },
+        Case { op: "acos", bits: 10, a: "948091310200659738721854653809252070359", a_power: -130, b: "6146615388744207", b_power: -52, want: "819", power: -10 },
+        Case { op: "acos", bits: 100, a: "767082246865330923139", a_power: -70, b: "1", b_power: -157, want: "273669537571294922266485216109", power: -98 },
+        Case { op: "acos", bits: 64, a: "-595419", a_power: -133, b: "737748078617750789267", b_power: -70, want: "14488038916154245685", power: -63 },
+        Case { op: "atan2", bits: 10, a: "800689610309845081540746916081846953019", a_power: -217, b: "-13", b_power: -5, want: "201", power: -6 },
+        Case { op: "atan2", bits: 53, a: "9", a_power: -45, b: "614191", b_power: -23, want: "2162463424744237", power: -89 },
+        Case { op: "atan2", bits: 53, a: "436640307875094470527", a_power: -69, b: "1", b_power: -2, want: "10950020397391", power: -43 },
+        Case { op: "atan2", bits: 24, a: "-6570982493729849", a_power: -106, b: "1968499692586375", b_power: -56, want: "-14000865", power: -72 },
+        Case { op: "atan2", bits: 24, a: "1", a_power: 3, b: "10308165863468418214541977905357607585", b_power: 0, want: "8653623", power: -143 },
+        Case { op: "cos", bits: 24, a: "1", a_power: -4, b: "1565178986733789103601945743595113857692983598666624435745386659137296807143824028620787279", b_power: -300, want: "16744459", power: -24 },
+        Case { op: "cos", bits: 100, a: "21", a_power: -5, b: "7122643642900201", b_power: 0, want: "251085411393028528522218369085", power: -98 },
+        Case { op: "cos", bits: 24, a: "27", a_power: -10, b: "-5685300038273879", b_power: -56, want: "2096423", power: -21 },
+        Case { op: "cos", bits: 53, a: "1", a_power: 3, b: "1", b_power: -41, want: "-1310547796085733", power: -53 },
+        Case { op: "cos", bits: 2, a: "413226878947793930394790863022266968414596697138718247228391572101590350958679131711840503", a_power: -300, b: "1", b_power: -97, want: "1", power: 0 },
+        Case { op: "atan", bits: 10, a: "-11", a_power: -5, b: "-1", b_power: -1, want: "-339", power: -10 },
+        Case { op: "atan", bits: 10, a: "-533085", a_power: -165, b: "576591117207976886469677926900647699053", b_power: -260, want: "-521", power: -155 },
+        Case { op: "atan", bits: 2, a: "-726174203739304887310149026948388308353654251188573538402549359218692996778857212383720751", a_power: -340, b: "-1", b_power: 3, want: "-3", power: -43 },
+        Case { op: "atan", bits: 64, a: "1188038406001080888285028585225154283129", a_power: -129, b: "19", b_power: -10, want: "9689901944606898233", power: -63 },
+        Case { op: "atan", bits: 10, a: "-1207467077506131", a_power: 0, b: "5122347256096195", b_power: -53, want: "-201", power: -7 },
+        Case { op: "asin", bits: 100, a: "1114666832333019737220216521928536276440875551798862054866650131216773179850098394076842473", a_power: -300, b: "177758162555336951195", b_power: -140, want: "733989637503383766602289796117", power: -100 },
+        Case { op: "asin", bits: 10, a: "-842373", a_power: -20, b: "-1311637478744776050876909389127975871563", b_power: -260, want: "-955", power: -10 },
+        Case { op: "asin", bits: 24, a: "-803431", a_power: -20, b: "-4601263502744421", b_power: -49, want: "-3661311", power: -22 },
+        Case { op: "asin", bits: 10, a: "464435550969772764813", a_power: -69, b: "11", b_power: -94, want: "927", power: -10 },
+        Case { op: "asin", bits: 64, a: "1721958344049978470367594957337018348953822362412003654549700739174440011486425662099593661", a_power: -300, b: "1", b_power: -1, want: "580596301942900283", power: -59 },
+        Case { op: "pow", bits: 10, a: "8902607446880841", a_power: -162, b: "1024419915380495621345562291049710339011536731998007773758616317816822810797104695876160321", b_power: -600, want: "1", power: 0 },
+        Case { op: "pow", bits: 2, a: "772868620703247639869", a_power: -140, b: "-245270330332745", b_power: -56, want: "1", power: 0 },
+        Case { op: "pow", bits: 24, a: "35153041", a_power: 4, b: "1", b_power: -1, want: "5929", power: 2 },
+        Case { op: "pow", bits: 64, a: "549586728568951212487", a_power: -73, b: "-1", b_power: 0, want: "9906567221722759621", power: -59 },
+        Case { op: "pow", bits: 24, a: "1075656204292358130912345520276968463879471131154302540210031460054357755867817350770969755", a_power: -299, b: "-894986237703083451317754202370003408000066458682482728492224103523187557891000068576168509", b_power: -296, want: "11430943", power: -24 },
+        Case { op: "div", bits: 113, a: "1048422534782551757047", a_power: -70, b: "812694961031435", b_power: -93, want: "6388051094837232506396263248045843", power: -69 },
+        Case { op: "div", bits: 2, a: "770353", a_power: 6, b: "980993153018236318625326569461765565421", b_power: -129, want: "1", power: 25 },
+        Case { op: "div", bits: 113, a: "-875844160474517556021", a_power: -66, b: "11", b_power: -8, want: "-5602913969812020122699281336083177", power: -104 },
+        Case { op: "div", bits: 2, a: "-1014298848171120606249", a_power: 0, b: "-5949273464684783", b_power: -49, want: "3", power: 65 },
+        Case { op: "div", bits: 113, a: "2052521298750755", a_power: -53, b: "-593152885641857575725790146288057663263", b_power: -170, want: "-1357563677740171443030133082627485", power: -71 },
+        Case { op: "exp", bits: 53, a: "1", a_power: -41, b: "117788495372090009651196987604168160991", b_power: -260, want: "2199023255553", power: -41 },
+        Case { op: "exp", bits: 113, a: "-1", a_power: -2, b: "6882914107653571", b_power: -112, want: "4043764859366119262943074527830889", power: -112 },
+        Case { op: "exp", bits: 10, a: "66864723654878176125", a_power: -110, b: "-456257", b_power: -20, want: "1", power: 0 },
+        Case { op: "exp", bits: 64, a: "-358860901655359290903", a_power: -66, b: "467085225583429287429", b_power: -167, want: "18236882070693242637", power: -71 },
+        Case { op: "exp", bits: 100, a: "1", a_power: -41, b: "506945113798754394699574166655235323839", b_power: -129, want: "9671406556921431444160513", power: -83 },
+        Case { op: "powi", bits: 10, a: "1952478580431977", a_power: -93, b: "138", b_power: 0, want: "389", power: -5833 },
+        Case { op: "powi", bits: 113, a: "1004093", a_power: -19, b: "57", b_power: 0, want: "7021000225104026519773068441448831", power: -59 },
+        Case { op: "powi", bits: 53, a: "-209074558182211444241", a_power: -210, b: "-20", b_power: 0, want: "4345404070328297", power: 2798 },
+        Case { op: "powi", bits: 10, a: "625081073678370062021", a_power: -73, b: "38", b_power: 0, want: "141", power: -156 },
+        Case { op: "powi", bits: 64, a: "-5", a_power: -10, b: "48", b_power: 0, want: "12621774483536188887", power: -432 },
+        Case { op: "add", bits: 53, a: "1", a_power: 0, b: "5587480247812567", b_power: -49, want: "6150430201233879", power: -49 },
+        Case { op: "add", bits: 2, a: "19", a_power: 8, b: "9", b_power: 0, want: "1", power: 12 },
+        Case { op: "add", bits: 53, a: "-332459783886618495161", a_power: -69, b: "11", b_power: -5, want: "-247088621284129", power: -50 },
+        Case { op: "add", bits: 2, a: "334199", a_power: -114, b: "-9", b_power: -10, want: "-1", power: -7 },
+        Case { op: "add", bits: 24, a: "1", a_power: -5, b: "1", b_power: -41, want: "1", power: -5 },
+    ]
+    loop c in cases[..] {
+        var room = mem.Arena.new(&mem.heap)
+        defer room.destroy()
+        var (x, y, want) = (of_text(&room, c.a, c.a_power, c.bits), of_text(&room, c.b, c.b_power, c.bits), of_text(&room, c.want, c.power, c.bits))
+        x.bits = c.bits
+        y.bits = c.bits
+        let got = match c.op {
+            "add" => x.add(&y)
+            "sub" => x.sub(&y)
+            "mul" => x.mul(&y)
+            "div" => x.div(&y)
+            "sqrt" => x.sqrt()
+            "exp" => x.exp()
+            "ln" => x.ln()
+            "sin" => x.sin()
+            "cos" => x.cos()
+            "tan" => x.tan()
+            "atan" => x.atan()
+            "asin" => x.asin()
+            "acos" => x.acos()
+            "atan2" => x.atan2(&y)
+            _ => x.pow(&y)
+        }
+        assert(got.compare(&want) == 0 && got.bits == c.bits)
+    }
+}
+test "as text, and as a float" {
+    var room = mem.Arena.new(&mem.heap)
+    defer room.destroy()
+    let of = fn(alloc: mem.Allocator, t: str) -> Real {
+        let x = Real.parse(alloc, t, 200)
+        if x == null { panic("no number") }
+        return x
+    }
+    loop t in ["0", "1", "-12.5", "0.1", "0.000001", "6.02e23", "1e-7", "-3.25e-400", "123456789012345678900", "5e1000"][..] { assert(of(&room, t).to_text(&room, 40) == (if t == "6.02e23" { "602000000000000000000000" } else { t })) }
+    assert(of(&room, "2.5").to_text(&room, 1) == "2" && of(&room, "3.5").to_text(&room, 1) == "4" && of(&room, "9.996").to_text(&room, 3) == "10" && of(&room, "+.5e1").to_text(&room, 0) == "5")
+    assert(Real.parse(&room, "", 60) == null && Real.parse(&room, ".", 60) == null && Real.parse(&room, "1x", 60) == null && Real.parse(&room, "1e", 60) == null)
+    loop x in [0.1, -1e300, 5e-324, 1.5e-310, 1.7976931348623157e308, 0.0][..] {
+        let r = Real.from_f64(&room, x, 53)
+        if r == null { panic("a float") }
+        var y = r
+        assert(y.to_f64() == x)
+        let again = Real.parse(&room, y.to_text(&room, 0), 53)
+        if again == null { panic("a number") }
+        var z = again
+        assert(z.compare(&y) == 0)
+    }
+    assert(of(&room, "1e400").to_f64() == math.INF && of(&room, "2e-324").to_f64() == 0.0 && of(&room, "3e-324").to_f64() == 5e-324)
+    // Halfway between two floats, and a hair above.
+    assert(of(&room, "9007199254740993").to_f64() == 9007199254740992.0 && of(&room, "9007199254740993.0000001").to_f64() == 9007199254740994.0)
+    var whole = of(&room, "-7.9").to_big()
+    assert(whole.to_text(10, &room) == "-7")
+}
+test "long ones, and next to nothing" {
+    var room = mem.Arena.new(&mem.heap)
+    defer room.destroy()
+    // Pi and ln 2 past what is held: 4 atan(1), and e^(ln 2).
+    var (o, two) = (Real.of(&room, 1, 5000), Real.of(&room, 2, 5000))
+    var (quarter, half) = (o.atan(), pi(&room, 5000))
+    half.power -= 2
+    assert(quarter.compare(&half) == 0)
+    var l = two.ln()
+    var more = l.with_bits(5100)
+    assert(more.exp().with_bits(4990).compare(&two) == 0)
+    // So near to 0 that only the side shows.
+    var least = Real { size: big.Big.of(&room, 1), power: -1_000_000_000, bits: 70 }
+    assert(least.sin().compare(&least) == 0 && least.exp().compare(&Real.of(&room, 1, 70)) == 0 && o.with_bits(70).add(&least).compare(&o) == 0)
+    // A tie, broken by what is far below.
+    var tie = Real { size: big.Big.of(&room, 5), power: 0, bits: 2 }
+    assert(tie.add(&least.with_bits(2)).to_f64() == 6.0 && tie.sub(&least.with_bits(2)).to_f64() == 4.0 && tie.with_bits(2).to_f64() == 4.0)
+}

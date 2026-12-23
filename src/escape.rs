@@ -149,7 +149,12 @@ fn visit_stmt(s: &TypedStmt, f: &mut dyn FnMut(Seen)) {
             visit_expr(target, f);
             visit_expr(value, f);
         }
-        TypedStmt::Expr(e) | TypedStmt::Assert { cond: e, .. } | TypedStmt::Return(Some(e)) => visit_expr(e, f),
+        TypedStmt::Expr(e) | TypedStmt::Return(Some(e)) => visit_expr(e, f),
+        // What it says when it fails reads values that nothing else in the block may (BUG 429).
+        TypedStmt::Assert { cond, explain, .. } => {
+            visit_expr(cond, f);
+            explain.iter().for_each(|s| visit_stmt(s, f));
+        }
         TypedStmt::If { cond, then_block, else_block } => {
             visit_expr(cond, f);
             visit_block(then_block, f);
@@ -630,10 +635,14 @@ impl<'a> FnAnalysis<'a> {
     }
 
     /// `v`, a value of type `ty` read out of local `n`: a pointer, slice or number read out of
-    /// it points into what `n` owns (a view); a whole record, array or choice copied out of it
-    /// carries what it owns along.
+    /// it points into what `n` owns (a view); a whole record, array or choice copied out of it,
+    /// or an optional one, carries what it owns along.
     fn owned_by(v: &Set, n: usize, ty: &Ty) -> Set {
-        if matches!(ty, Ty::Struct(_) | Ty::Array { .. } | Ty::Union(_) | Ty::ErrorUnion { .. }) {
+        let mut held = ty;
+        while let Ty::Optional(inner) = held {
+            held = inner;
+        }
+        if matches!(held, Ty::Struct(_) | Ty::Array { .. } | Ty::Union(_) | Ty::ErrorUnion { .. }) {
             return v.clone();
         }
         v.iter().map(|o| if *o == Origin::Fresh { Origin::Owned(n) } else { *o }).collect()

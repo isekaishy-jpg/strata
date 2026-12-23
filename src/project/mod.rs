@@ -14,6 +14,9 @@
 //! This layer turns a manifest into build requests and decides whether an output is still up to
 //! date. It does not compile anything itself; see `driver`.
 
+pub mod dlls;
+pub mod files;
+pub mod profile;
 pub(crate) mod fresh;
 mod manifest;
 mod scaffold;
@@ -24,9 +27,10 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::diag::Diagnostic;
+use crate::diag::{Diagnostic, Errors};
 use crate::driver::{self, BuildRequest, Product};
 use crate::lexer::Lexer;
+use crate::linker::shown::{Icon, Shown};
 use crate::locate::{self, Libraries};
 use crate::parser::Parser;
 
@@ -58,8 +62,8 @@ impl Mode {
 /// Why a project could not be built or checked.
 #[derive(Debug)]
 pub enum ProjectError {
-    /// An error in the source, with its place.
-    Source(Diagnostic),
+    /// Errors in the source, each with its place.
+    Source(Errors),
     /// Anything else: a manifest that could not be read, a kit that is not installed, a file
     /// that could not be written.
     Other(String),
@@ -68,15 +72,15 @@ pub enum ProjectError {
 impl fmt::Display for ProjectError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ProjectError::Source(diagnostic) => diagnostic.fmt(f),
+            ProjectError::Source(errors) => errors.fmt(f),
             ProjectError::Other(message) => f.write_str(message),
         }
     }
 }
 
-impl From<Diagnostic> for ProjectError {
-    fn from(diagnostic: Diagnostic) -> Self {
-        ProjectError::Source(diagnostic)
+impl From<Errors> for ProjectError {
+    fn from(errors: Errors) -> Self {
+        ProjectError::Source(errors)
     }
 }
 
@@ -126,6 +130,9 @@ pub struct Project {
     pub workspace_kits: Vec<(String, PathBuf)>,
     /// The megakit this project is a member of (SPEC.md), if it is one's.
     pub megakit: Option<String>,
+    /// Whether it is a kit that ships with the toolchain, or the folder of them all: its modules
+    /// are in its own folder.
+    pub shipped: bool,
 }
 
 /// The projects a command applies to, found from a folder.
@@ -133,6 +140,15 @@ pub struct Found {
     pub projects: Vec<Project>,
     /// Whether these are the members of a workspace, found from its root.
     pub workspace: bool,
+}
+
+/// Write the import library of the DLL `output` beside it, by which a C compiler's linker finds what the
+/// DLL exports: nothing where that is nothing, as of a program.
+pub(crate) fn write_import_library(output: &Path, exports: &[String]) -> Result<(), String> {
+    let Some(name) = output.file_name().filter(|_| !exports.is_empty()) else { return Ok(()) };
+    let library = output.with_extension("lib");
+    let bytes = crate::linker::import_library(&name.to_string_lossy(), exports);
+    fs::write(&library, bytes).map_err(|e| format!("failed to write {}: {e}", locate::display(&library)))
 }
 
 impl Project {
@@ -177,7 +193,13 @@ impl Project {
             }
             None => (root.join("build"), Vec::new(), None),
         };
+        let shipped = package.kind == TargetKind::Kit
+            && Libraries::find().is_some_and(|libs| {
+                let kits = plain_folder(&libs.kit);
+                plain_folder(&root) == kits || root.parent().is_some_and(|folder| plain_folder(folder) == kits)
+            });
         Ok(Self {
+            shipped,
             root,
             package,
             dependencies,
@@ -203,6 +225,19 @@ impl Project {
             return Ok(None);
         };
         Self::load_all(&manifest_path).map(Some)
+    }
+
+    /// The folder builds go in for the project or workspace `start` is in, and the projects that
+    /// build there.
+    pub fn build_folder(start: &Path) -> Result<Option<(PathBuf, Vec<Project>)>, String> {
+        let Some(manifest_path) = nearest_manifest(start)? else { return Ok(None) };
+        let Found { projects, workspace } = Self::load_all(&manifest_path)?;
+        let build = match projects.as_slice() {
+            // A member of a workspace has a folder of its own in the workspace's.
+            [only] if !workspace => only.build_dir.clone(),
+            _ => root_of(&manifest_path)?.join("build"),
+        };
+        Ok(Some((build, projects)))
     }
 
     /// The projects named by a manifest: the members if it is a workspace's, else its package.
@@ -232,7 +267,7 @@ impl Project {
     }
 
     pub fn src_dir(&self) -> PathBuf {
-        self.root.join("src")
+        if self.shipped { self.root.clone() } else { self.root.join("src") }
     }
 
     /// The folder an import with no `std.` or `kit.` prefix is looked for in, after the
@@ -281,7 +316,7 @@ impl Project {
         let is_kit = self.package.kind == TargetKind::Kit;
         // A megakit's member is among the workspace's kits by its full name, `<megakit>.<member>`,
         // and by no other.
-        if is_kit && self.megakit.is_none() && !libraries.kits.iter().any(|(name, _)| name == who) {
+        if is_kit && !self.shipped && self.megakit.is_none() && !libraries.kits.iter().any(|(name, _)| name == who) {
             libraries.kits.push((who.clone(), self.src_dir()));
         }
         // Dev dependencies (M326): kits used from their folders, with the dev dependencies they
@@ -374,12 +409,41 @@ impl Project {
         let debug = mode == Mode::Debug;
         Ok(BuildRequest {
             checks: debug,
-            debug_info: debug.then(|| format!("{}.pdb", self.package.name)),
+            // What a project builds has its `.pdb` in either mode; a test program, which nobody is
+            // handed, only with the checks.
+            lines: product != Product::Tests,
+            debug_info: (debug || product != Product::Tests).then(|| format!("{}.pdb", self.package.name)),
             libraries: self.libraries(base)?,
             root: self.import_root(),
             stack: self.package.stack,
+            shown: if product == Product::Tests { None } else { Some(self.shown()?) },
             ..BuildRequest::new(entry, product)
         })
+    }
+
+    /// What Windows shows of what this project builds, its icon read.
+    fn shown(&self) -> Result<Shown, String> {
+        let icon = match &self.package.icon {
+            Some(icon) => {
+                let at = self.root.join(icon);
+                let read = fs::read(&at).map_err(|e| e.to_string()).and_then(|bytes| Icon::read(&bytes));
+                Some(read.map_err(|e| format!("{}: `icon`: {}: {e}", locate::display(&self.root.join(MANIFEST_NAME)), locate::plain(&at).display()))?)
+            }
+            None => None,
+        };
+        Ok(Shown {
+            name: self.package.name.clone(),
+            version: self.package.version_given.then(|| self.package.version.clone()),
+            description: self.package.description.clone(),
+            icon,
+        })
+    }
+
+    /// Put the files that go with the program just built in `mode` beside it, and take away those an
+    /// earlier build put there and that are no longer listed (`files`).
+    pub fn place_files(&self, mode: Mode, base: Option<Libraries>) -> Result<files::Placed, String> {
+        let Some(output) = self.output(mode) else { return Ok(files::Placed::default()) };
+        files::place(&output, &self.root, &self.package.files, self.libraries(base)?.as_ref())
     }
 
     /// Build the project. `on_compile` is called if, and just before, anything is compiled, so
@@ -390,11 +454,13 @@ impl Project {
         base: Option<Libraries>,
         on_compile: &mut dyn FnMut(),
     ) -> Result<Built, ProjectError> {
+        // One listed and not there stops the build before anything is made.
+        files::listed_files(&self.root, &self.package.files)?;
         let (Some(product), Some(output), Some(entry)) = (self.product(), self.output(mode), self.entry()) else {
             // A kit builds to no file. That it was checked is recorded as a program's build is,
             // so that a build with nothing changed does not check it again (BUG 349).
             let libraries = self.libraries(base)?;
-            let (request, modules) = self.check_request(libraries)?;
+            let (request, modules) = self.check_request(libraries, false)?;
             let key = request.key();
             // Kept outside the project: a kit's build leaves no file in it.
             let home = locate::identity(&self.root).unwrap_or_else(|_| self.root.clone());
@@ -415,10 +481,16 @@ impl Project {
         };
         let request = self.request(&entry, product, mode, base)?;
         let key = request.key();
-        // The debug information a `--debug` build names goes beside the output (BUG 345); an
+        // The debug information a build names goes beside the output (BUG 345); an
         // output whose `.pdb` is gone is built again, since nothing else would make it.
         let pdb_path = request.debug_info.as_ref().map(|name| output.with_file_name(name));
         if fresh::is_fresh(&output, key) && pdb_path.as_ref().is_none_or(|pdb| pdb.is_file()) {
+            // Its import library is made from the DLL alone.
+            if self.package.kind == TargetKind::Dll && !output.with_extension("lib").is_file() {
+                let bytes = fs::read(&output).map_err(|e| format!("failed to read {}: {e}", locate::display(&output)))?;
+                let exports: Vec<String> = crate::inspect::inspect_pe64(&bytes)?.exports.into_iter().map(|(name, _)| name).collect();
+                write_import_library(&output, &exports)?;
+            }
             return Ok(Built::UpToDate { output });
         }
         on_compile();
@@ -431,6 +503,9 @@ impl Project {
             && let Some(pdb) = &link.pdb_bytes
         {
             fs::write(pdb_path, pdb).map_err(|e| format!("failed to write {}: {e}", locate::display(pdb_path)))?;
+        }
+        if let driver::Output::Linked { link, .. } = &result.output {
+            write_import_library(&output, &link.exports)?;
         }
         fresh::write(&output, key, bytes, &result.inputs)
             .map_err(|e| format!("failed to write {}: {e}", locate::display(&fresh::record_path(&output))))?;
@@ -463,20 +538,27 @@ impl Project {
         Ok(modules)
     }
 
-    /// Check the project without making anything. A program is checked from its entry file. A
-    /// kit has no single starting point, so every module under `src` is checked as one.
+    /// Check the project and its tests without making anything. A program is checked from its entry
+    /// file, with every other file that has tests. A kit has no single starting point, so every module
+    /// under `src` is checked as one.
     pub fn check(&self, base: Option<Libraries>) -> Result<Checked, ProjectError> {
-        self.check_with(self.libraries(base)?)
-    }
-
-    fn check_with(&self, libraries: Option<Libraries>) -> Result<Checked, ProjectError> {
-        let (request, modules) = self.check_request(libraries)?;
+        let (request, modules) = self.check_request(self.libraries(base)?, true)?;
         Ok(self.run_check(&request, modules)?.0)
     }
 
-    /// The request that checks the project, and how many files it starts from.
-    fn check_request(&self, libraries: Option<Libraries>) -> Result<(BuildRequest, usize), ProjectError> {
+    fn check_with(&self, libraries: Option<Libraries>) -> Result<Checked, ProjectError> {
+        let (request, modules) = self.check_request(libraries, false)?;
+        Ok(self.run_check(&request, modules)?.0)
+    }
+
+    /// The request that checks the project, with its `tests` or without, and how many files it starts
+    /// from.
+    fn check_request(&self, libraries: Option<Libraries>, tests: bool) -> Result<(BuildRequest, usize), ProjectError> {
         let starts = match self.entry() {
+            Some(entry) if tests => {
+                let others = self.test_files()?.into_iter().filter(|file| !same_file(file, &entry));
+                std::iter::once(entry.clone()).chain(others).collect()
+            }
             Some(entry) => vec![entry],
             None => {
                 let modules = self.modules()?;
@@ -494,7 +576,7 @@ impl Project {
             libraries,
             root: self.import_root(),
             also: starts[1..].to_vec(),
-            ..BuildRequest::new(&starts[0], Product::Check { needs_main })
+            ..BuildRequest::new(&starts[0], Product::Check { needs_main, tests })
         };
         Ok((request, starts.len()))
     }
@@ -519,35 +601,30 @@ impl Project {
     /// wherever it is. Each is built and run as its own test program. A file that does not
     /// parse is included, so that running the tests reports it.
     pub fn test_files(&self) -> Result<Vec<PathBuf>, String> {
+        Ok(self.counted_files(false)?.into_iter().map(|(file, _)| file).collect())
+    }
+
+    /// The files with tests, or with `benches` those that hold a `bench`, and how many each has
+    /// (`tests_in`).
+    pub fn counted_files(&self, benches: bool) -> Result<Vec<(PathBuf, Option<usize>)>, String> {
+        let counted = self.sources()?.into_iter().map(|file| {
+            let count = tests_in(&file, benches);
+            (file, count)
+        });
+        Ok(counted.filter(|(_, count)| *count != Some(0)).collect())
+    }
+
+    /// Every source file: the modules, and the program's entry file wherever it is.
+    pub fn sources(&self) -> Result<Vec<PathBuf>, String> {
         let mut sources = self.modules()?;
         // A manifest may put the entry file outside `src`; it is a source file all the same.
-        if let Some(entry) = self.entry().filter(|entry| entry.is_file()) {
-            let same = |a: &Path, b: &Path| match (locate::identity(a), locate::identity(b)) {
-                (Ok(a), Ok(b)) => a == b,
-                _ => a == b,
-            };
-            if !sources.iter().any(|source| same(source, &entry)) {
-                sources.push(entry);
-                sources.sort();
-            }
+        if let Some(entry) = self.entry().filter(|entry| entry.is_file())
+            && !sources.iter().any(|source| same_file(source, &entry))
+        {
+            sources.push(entry);
+            sources.sort();
         }
-        let mut files = Vec::new();
-        for path in sources {
-            let Ok(text) = fs::read_to_string(&path) else {
-                files.push(path);
-                continue;
-            };
-            let name = path.display().to_string();
-            let parsed = Lexer::new(&text, 0, &name).tokenize().and_then(|tokens| Parser::new(tokens, &name).parse_module());
-            let has_tests = match parsed {
-                Ok(module) => module.items.iter().any(|item| matches!(item.kind, crate::ast::ItemKind::TestDef { .. })),
-                Err(_) => true,
-            };
-            if has_tests {
-                files.push(path);
-            }
-        }
-        Ok(files)
+        Ok(sources)
     }
 
     /// Write this package, with every installed kit it needs, into the new folder `out`, ready
@@ -575,14 +652,21 @@ impl Project {
             workspace_kits: Vec::new(),
             ..self.clone()
         };
-        if let Err(e) = alone.check_with(alone.libraries(base)?) {
-            return Err(format!(
-                "{} does not check using installed kits alone, so it cannot be packed:\n{e}",
-                self.package.name
-            )
-            .into());
-        }
+        let (request, modules) = alone.check_request(alone.libraries(base)?, false)?;
+        let (_, read) = alone.run_check(&request, modules).map_err(|e| {
+            format!("{} does not check using installed kits alone, so it cannot be packed:\n{e}", self.package.name)
+        })?;
         store::copy_kit(&self.root, out)?;
+        // A program may start from a file outside `src`, with what that imports beside it, and has an icon.
+        let own = read.files.iter().map(|(path, _)| locate::plain(path)).chain(self.package.icon.iter().map(|icon| self.root.join(icon)));
+        for (from, within) in own.filter_map(|path| path.strip_prefix(&self.root).ok().map(Path::to_path_buf).map(|within| (path, within))) {
+            let to = out.join(&within);
+            if !to.exists() {
+                let folder = to.parent().expect("a file is in a folder");
+                fs::create_dir_all(folder).map_err(|e| format!("failed to create {}: {e}", locate::display(folder)))?;
+                fs::copy(&from, &to).map_err(|e| format!("failed to copy {}: {e}", locate::display(&from)))?;
+            }
+        }
         if self.dependencies.is_empty() {
             return Ok(Vec::new());
         }
@@ -625,7 +709,7 @@ impl Project {
                 let request = BuildRequest {
                     libraries: Some(all.clone()),
                     root: member.import_root(),
-                    ..BuildRequest::new(&module, Product::Check { needs_main: false })
+                    ..BuildRequest::new(&module, Product::Check { needs_main: false, tests: false })
                 };
                 let typed = driver::check_program(&request)?;
                 for file in &typed.files {
@@ -672,16 +756,20 @@ impl Project {
         }
         // The megakit as it travels.
         let list = |v: &BTreeSet<String>| v.iter().map(|s| format!("\"{s}\"")).collect::<Vec<_>>().join(", ");
-        let mut text = format!("[package]\nname = \"{mega}\"\nversion = \"{}\"\nkind = \"megakit\"\n", self.package.version);
+        let quoted = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n"));
+        let mut text = format!("[package]\nname = \"{mega}\"\nversion = {}\nkind = \"megakit\"\n", quoted(&self.package.version));
         if let Some(l) = &self.package.license {
-            text.push_str(&format!("license = \"{l}\"\n"));
+            text.push_str(&format!("license = {}\n", quoted(l)));
+        }
+        if let Some(d) = &self.package.description {
+            text.push_str(&format!("description = {}\n", quoted(d)));
         }
         let names: Vec<String> = uses.iter().map(|(n, ..)| format!("\"{n}\"")).collect();
         text.push_str(&format!("\n[workspace]\nmembers = [{}]\n", names.join(", ")));
         if !self.dependencies.is_empty() {
             text.push_str("\n[dependencies]\n");
             for (k, v) in &self.dependencies {
-                text.push_str(&format!("\"{k}\" = \"{v}\"\n"));
+                text.push_str(&format!("\"{k}\" = {}\n", quoted(v)));
             }
         }
         text.push_str("\n# Written by `strata kit pack`: the members and kits each member imports.\n[member-siblings]\n");
@@ -745,6 +833,14 @@ pub fn import_root_for(file: &Path) -> Option<PathBuf> {
     project.and_then(|project| project.import_root())
 }
 
+/// Whether two paths are one file's.
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (locate::identity(a), locate::identity(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
 /// The folder a manifest is in, as a full path in its plain form.
 fn root_of(manifest_path: &Path) -> Result<PathBuf, String> {
     let dir = match manifest_path.parent() {
@@ -756,8 +852,18 @@ fn root_of(manifest_path: &Path) -> Result<PathBuf, String> {
         .map_err(|e| format!("failed to open {}: {e}", dir.display()))
 }
 
+/// How many tests the source file `path` holds, the `bench` blocks among them, or of those alone:
+/// `None` for one that does not parse.
+pub fn tests_in(path: &Path, benches: bool) -> Option<usize> {
+    let text = fs::read_to_string(path).ok()?;
+    let name = path.display().to_string();
+    let module = Lexer::new(&text, 0, &name).tokenize().and_then(|tokens| Parser::new(tokens, &name).parse_module()).ok()?;
+    let wanted = |item: &&crate::ast::Item| matches!(item.kind, crate::ast::ItemKind::TestDef { bench, .. } if bench || !benches);
+    Some(module.items.iter().filter(wanted).count())
+}
+
 /// The manifest of the nearest folder at or above `start` that has one.
-fn nearest_manifest(start: &Path) -> Result<Option<PathBuf>, String> {
+pub(crate) fn nearest_manifest(start: &Path) -> Result<Option<PathBuf>, String> {
     let start = locate::identity(start)
         .map(|dir| locate::plain(&dir))
         .map_err(|e| format!("failed to open {}: {e}", start.display()))?;

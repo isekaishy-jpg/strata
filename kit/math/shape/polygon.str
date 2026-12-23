@@ -1,0 +1,543 @@
+//! Outlines: rings of corners, the last joined to the first. One ring is a `[][2]T`, and several, as land with its lakes,
+//! are an `Outlines`.
+//!
+//!     let big = polygon.area(ring[..])                // more than 0 where it goes to the left (x to y)
+//!     if polygon.turns(ring[..], p) != 0 { }          // p lies in it
+//!     var land = polygon.Outlines.new[f64](alloc)
+//!     defer land.free()
+//!     land.add(coast[..])                             // to the left, and round what is cut out to the right
+//!     var plain = land.simpler(alloc, 0.5)            // no point moved by more than 0.5, and nothing crossing
+//!
+//! Joining and cutting outlines, and growing them, are in `kit.math.shape.boolean`, and filling them in
+//! `kit.math.shape.triangulate`.
+
+use std.heap
+use std.math
+use std.mem
+use std.sort
+use std.vec
+use side
+
+fn across(a: [2]f64, b: [2]f64) -> f64 { return a.x * b.y - a.y * b.x }
+
+/// The area of a ring: more than 0 where it goes to the left, from x to y, and less where it goes to the right.
+up fn area[T](ring: [][2]T) -> T {
+    if ring.len < 3 { return 0.0 }
+    // From the first corner, so that a place far off costs no digits.
+    let from = ring[0] as [2]f64
+    var sum = 0.0
+    var last = ring[1] as [2]f64 - from
+    loop i in 2..ring.len {
+        let next = ring[i] as [2]f64 - from
+        sum += across(last, next)
+        last = next
+    }
+    return (sum * 0.5) as T
+}
+/// The middle of what a ring holds, where a sheet cut to it would stand on a needle. Of one without area, the mean corner.
+up fn middle[T](ring: [][2]T) -> [2]T {
+    if ring.len == 0 { return [0.0; 2] }
+    let from = ring[0] as [2]f64
+    var (sum, at, mean) = (0.0, [0.0; 2], [0.0; 2])
+    loop i in 0..ring.len {
+        let (a, b) = (ring[i] as [2]f64 - from, ring[if i + 1 < ring.len { i + 1 } else { 0 }] as [2]f64 - from)
+        let twice = across(a, b)
+        sum += twice
+        at = at + (a + b) * twice
+        mean = mean + a
+    }
+    let place = if sum == 0.0 { mean / ring.len as f64 } else { at / (3.0 * sum) }
+    return (from + place) as [2]T
+}
+/// How far it is round a ring.
+up fn length[T](ring: [][2]T) -> T {
+    var sum = 0.0
+    loop i in 0..ring.len { sum += math.distance(ring[i] as [2]f64, ring[if i + 1 < ring.len { i + 1 } else { 0 }] as [2]f64) }
+    return sum as T
+}
+
+/// How often a ring goes round a point: once to the left is 1, once to the right -1, and 0 is outside. In an outline by
+/// the rule of *even and odd* is what it goes round an odd number of times. A point on a side that two rings share is in
+/// exactly one of them, whatever the rounding.
+up fn turns[T](ring: [][2]T, p: [2]T) -> i64 {
+    var count = 0
+    if ring.len == 0 { return 0 }
+    var a = ring[ring.len - 1]
+    loop b in ring {
+        // The sides which a line from the point to the right goes through, up or down.
+        if (a.y <= p.y) != (b.y <= p.y) {
+            let where = side.side2(a as [2]f64, b as [2]f64, p as [2]f64)
+            if a.y <= p.y { if where > 0 { count += 1 } } else if where < 0 { count -= 1 }
+        }
+        a = b
+    }
+    return count
+}
+/// Whether a ring goes round once and never bends to both sides. Corners in a row are allowed.
+up fn convex[T](ring: [][2]T) -> bool {
+    let n = ring.len
+    if n < 3 { return false }
+    var way = 0
+    var (flips, last) = (0, 0)
+    loop i in 0..n {
+        let (a, b, c) = (ring[i], ring[(i + 1) % n], ring[(i + 2) % n])
+        let bend = side.side2(a as [2]f64, b as [2]f64, c as [2]f64)
+        if bend != 0 {
+            if way != 0 && bend != way { return false }
+            way = bend
+        } else if math.dot(b as [2]f64 - a as [2]f64, c as [2]f64 - b as [2]f64) < 0.0 { return false }
+        // Round once is forward in x and back again, once each.
+        let step = if b.x > a.x { 1 } else if b.x < a.x { -1 } else { 0 }
+        if step != 0 {
+            if last != 0 && step != last { flips += 1 }
+            last = step
+        }
+    }
+    return way != 0 && flips <= 2
+}
+/// Turns a ring round, in its place.
+up fn reverse[T](ring: [][2]T) {
+    loop i in 0..ring.len / 2 {
+        let keep = ring[i]
+        ring[i] = ring[ring.len - 1 - i]
+        ring[ring.len - 1 - i] = keep
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Several rings
+// ---------------------------------------------------------------------------
+
+/// Several rings as one shape. What the rings go round to the left is in it, and what is cut out has a ring to the right.
+up type Outlines[T] = { points: vec.Vec[[2]T], ends: vec.Vec[i64] }
+
+up fn Outlines.new[T](alloc: mem.Allocator) -> Outlines[T] {
+    return Outlines[T] { points: vec.Vec.new[[2]T](alloc), ends: vec.Vec.new[i64](alloc) }
+}
+up fn Outlines.free[T](o: *Outlines[T]) {
+    o.points.free()
+    o.ends.free()
+}
+up fn Outlines.add[T](o: *Outlines[T], ring: [][2]T) {
+    o.points.extend(ring)
+    o.ends.push(o.points.len)
+}
+/// How many rings there are.
+up fn Outlines.len[T](o: *Outlines[T]) -> i64 { return o.ends.len }
+up fn Outlines.ring[T](o: *Outlines[T], i: i64) -> [][2]T {
+    return o.points.slice()[if i == 0 { 0 } else { o.ends.ptr[i - 1] }..o.ends.ptr[i]]
+}
+/// The area of all, what is cut out taken off.
+up fn Outlines.area[T](o: *Outlines[T]) -> T {
+    var sum = 0.0
+    loop i in 0..o.len() { sum += area(o.ring(i)) as f64 }
+    return sum as T
+}
+/// How often all together go round a point; as `turns` of one ring.
+up fn Outlines.turns[T](o: *Outlines[T], p: [2]T) -> i64 {
+    var sum = 0
+    loop i in 0..o.len() { sum += turns(o.ring(i), p) }
+    return sum
+}
+/// For each ring the least one that it lies in, or -1. For rings that do not cross.
+up fn Outlines.holders[T](o: *Outlines[T], alloc: mem.Allocator) -> vec.Vec[i64] {
+    var out = vec.Vec.new[i64](alloc)
+    loop i in 0..o.len() {
+        let ring = o.ring(i)
+        var (least, best) = (math.INF, -1)
+        loop k in 0..o.len() {
+            if k == i || ring.len == 0 { continue }
+            let other = o.ring(k)
+            let size = math.abs(area(other)) as f64
+            if size >= least || size <= math.abs(area(ring)) as f64 { continue }
+            // Corners may touch, so what most of them say.
+            var votes = 0
+            loop p in ring { votes += if turns(other, p) != 0 { 1 } else { -1 } }
+            if votes > 0 {
+                least = size
+                best = k
+            }
+        }
+        out.push(best)
+    }
+    return out
+}
+
+type Meet[T] = { along: f64, place: [2]T, node: i64 }
+
+/// What of them lies to the left of the line from `from` through `to`, as outlines of its own.
+up fn Outlines.cut[T](o: *Outlines[T], alloc: mem.Allocator, from: [2]T, to: [2]T) -> Outlines[T] {
+    var out = Outlines.new[T](alloc)
+    // Corners that are kept, and places on the line, each with the one that follows it.
+    var place = vec.Vec.new[[2]T](alloc)
+    defer place.free()
+    var next = vec.Vec.new[i64](alloc)
+    defer next.free()
+    var leaves = vec.Vec.new[Meet[T]](alloc)
+    defer leaves.free()
+    var enters = vec.Vec.new[Meet[T]](alloc)
+    defer enters.free()
+    let (a, b) = (from as [2]f64, to as [2]f64)
+    loop k in 0..o.len() {
+        let ring = o.ring(k)
+        if ring.len == 0 { continue }
+        let first = place.len
+        var last = ring[ring.len - 1]
+        var held = side.side2(a, b, last as [2]f64) >= 0
+        loop p in ring {
+            let holds = side.side2(a, b, p as [2]f64) >= 0
+            if holds != held {
+                let (d0, d1) = (across(b - a, last as [2]f64 - a), across(b - a, p as [2]f64 - a))
+                let at = last as [2]f64 + (p as [2]f64 - last as [2]f64) * math.clamp(d0 / (d0 - d1), 0.0, 1.0)
+                let meet = Meet[T] { along: math.dot(at - a, b - a), place: at as [2]T, node: place.len }
+                if holds { enters.push(meet) } else { leaves.push(meet) }
+                place.push(at as [2]T)
+                // What follows a place where it leaves is found below.
+                next.push(if holds { place.len } else { -1 })
+            }
+            if holds {
+                place.push(p)
+                next.push(place.len)
+            }
+            last = p
+            held = holds
+        }
+        if place.len > first {
+            let end = place.len - 1
+            if next.ptr[end] >= 0 { next.ptr[end] = first }
+        }
+    }
+    // Along the line, each place where it is left goes on to the next where it is come back to.
+    let by = fn(x: Meet[T], y: Meet[T]) -> i64 { return math.compare(x.along, y.along) }
+    sort.quicksort(leaves.slice(), by)
+    sort.quicksort(enters.slice(), by)
+    loop i in 0..leaves.len { next.ptr[leaves.ptr[i].node] = enters.ptr[i].node }
+    loop i in 0..place.len {
+        if next.ptr[i] < 0 { continue }
+        let start = out.points.len
+        var at = i
+        loop next.ptr[at] >= 0 {
+            let p = place.ptr[at]
+            if out.points.len == start || out.points.ptr[out.points.len - 1] != p { out.points.push(p) }
+            let then = next.ptr[at]
+            next.ptr[at] = -1
+            at = then
+        }
+        loop out.points.len > start + 1 && out.points.ptr[start] == out.points.ptr[out.points.len - 1] { out.points.truncate(out.points.len - 1) }
+        if out.points.len < start + 3 { out.points.truncate(start) } else { out.ends.push(out.points.len) }
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Fewer corners
+// ---------------------------------------------------------------------------
+
+type Try = { cost: f64, at: i64, stamp: i64 }
+fn cheaper(a: Try, b: Try) -> i64 { return if a.cost < b.cost { -1 } else if a.cost > b.cost { 1 } else { a.at - b.at } }
+
+// Rows of points of which some are taken out, the cheapest first, each only where the triangle it leaves has no other
+// point in it: two lines that did not cross then do not cross after.
+type Thin[T] = {
+    points: [][2]T, last: []i32, next: []i32, stamp: []i32, tries: heap.Heap[Try],
+    // Squares over the box, and the points in each, for looking into a triangle.
+    lo: [2]f64, by: [2]f64, side: i64, starts: []i32, items: []i32,
+    // By distance from the new side, or by the area lost.
+    by_area: bool,
+}
+fn Thin.p[T](t: *Thin[T], i: i64) -> [2]f64 { return t.points[i] as [2]f64 }
+
+// The point that stood after this one at first: a point that is out keeps its number in `starts` of its ring.
+fn Thin.after[T](t: *Thin[T], i: i64) -> i64 {
+    return if t.stamp[t.points.len + i] < 0 { i + 1 } else { t.stamp[t.points.len + i] as i64 }
+}
+fn Thin.cost[T](t: *Thin[T], i: i64) -> f64 {
+    let (a, b) = (t.p(t.last[i] as i64), t.p(t.next[i] as i64))
+    if t.by_area { return math.abs(across(t.p(i) - a, b - a)) * 0.5 }
+    // The furthest of all that stood between the two.
+    let line = b - a
+    let square = math.dot(line, line)
+    var most = 0.0
+    var k = t.last[i] as i64
+    let end = t.next[i] as i64
+    loop {
+        k = t.after(k)
+        if k == end { break }
+        let d = t.p(k) - a
+        let along = if square > 0.0 { math.clamp(math.dot(d, line) / square, 0.0, 1.0) } else { 0.0 }
+        let off = d - line * along
+        most = math.max(most, math.dot(off, off))
+    }
+    return math.sqrt(most)
+}
+fn Thin.cell[T](t: *Thin[T], p: [2]f64) -> [2]i64 {
+    let at = (p - t.lo) * t.by
+    return [math.clamp(at.x as i64, 0, t.side - 1), math.clamp(at.y as i64, 0, t.side - 1)]
+}
+// Whether another point that is still there lies in the triangle that goes with `i`, or on its edge.
+fn Thin.blocked[T](t: *Thin[T], i: i64) -> bool {
+    let (a, b, c) = (t.p(t.last[i] as i64), t.p(i), t.p(t.next[i] as i64))
+    let way = side.side2(a, b, c)
+    let (lo, hi) = (t.cell(math.min(a, math.min(b, c))), t.cell(math.max(a, math.max(b, c))))
+    loop y in lo.y..hi.y + 1 { loop x in lo.x..hi.x + 1 {
+        let k = y * t.side + x
+        loop n in t.items[t.starts[k] as i64..t.starts[k + 1] as i64] {
+            if t.last[n as i64] < 0 { continue }
+            let p = t.p(n as i64)
+            if p == a || p == b || p == c { continue }
+            if way == 0 {
+                // A point back along its own line takes no other in.
+                if side.side2(a, c, p) == 0 && math.dot(p - a, p - c) <= 0.0 && math.dot(b - a, b - c) > 0.0 { return true }
+                continue
+            }
+            if side.side2(a, b, p) * way >= 0 && side.side2(b, c, p) * way >= 0 && side.side2(c, a, p) * way >= 0 { return true }
+        }
+    } }
+    return false
+}
+fn Thin.weigh[T](t: *Thin[T], i: i64) {
+    if t.last[i] < 0 || t.next[i] < 0 || t.last[i] == t.next[i] { return }
+    t.stamp[i] += 1
+    t.tries.push(Try { cost: t.cost(i), at: i, stamp: t.stamp[i] as i64 })
+}
+
+// Takes points out until one would cost more than `most`, or `least` are left. The points of an open row keep their ends.
+fn thinned[T](alloc: mem.Allocator, points: [][2]T, ends: []i64, open: bool, most: f64, least: i64, by_area: bool) -> Outlines[T] {
+    let n = points.len
+    var out = Outlines.new[T](alloc)
+    if n == 0 {
+        loop _ in ends { out.ends.push(0) }
+        return out
+    }
+    var (lo, hi) = (points[0] as [2]f64, points[0] as [2]f64)
+    loop p in points {
+        lo = math.min(lo, p as [2]f64)
+        hi = math.max(hi, p as [2]f64)
+    }
+    let side = math.max(math.sqrt(n as f64 * 0.5) as i64, 1)
+    let cells = side * side + 1
+    let room = mem.alloc_array[i32](alloc, 5 * n + cells)
+    defer mem.free_array[i32](alloc, room, 5 * n + cells)
+    let size = hi - lo
+    var t = Thin[T] {
+        points, last: room[0..n], next: room[n..2 * n], stamp: room[2 * n..4 * n], tries: heap.Heap.new[Try](alloc, cheaper),
+        lo, by: [if size.x > 0.0 { side as f64 / size.x } else { 0.0 }, if size.y > 0.0 { side as f64 / size.y } else { 0.0 }],
+        side, starts: room[4 * n..4 * n + cells], items: room[4 * n + cells..5 * n + cells], by_area,
+    }
+    defer t.tries.free()
+    loop i in 0..cells { t.starts[i] = 0 }
+    loop i in 0..n {
+        let c = t.cell(t.p(i))
+        t.starts[c.y * side + c.x] += 1
+    }
+    var sum: i32 = 0
+    loop i in 0..cells {
+        sum += t.starts[i]
+        t.starts[i] = sum
+    }
+    loop i in 0..n {
+        let c = t.cell(t.p(i))
+        let k = c.y * side + c.x
+        t.starts[k] -= 1
+        t.items[t.starts[k] as i64] = i as i32
+    }
+    var from = 0
+    loop end in ends {
+        loop i in from..end {
+            t.last[i] = (if i > from { i - 1 } else if open { -1 } else { end - 1 }) as i32
+            t.next[i] = (if i + 1 < end { i + 1 } else if open { -1 } else { from }) as i32
+            t.stamp[i] = 0
+            t.stamp[n + i] = if i + 1 < end { -1 } else { from as i32 }
+        }
+        // An end of an open row is there, though nothing is before it.
+        if open && end > from { t.last[from] = from as i32 }
+        from = end
+    }
+    var left = n
+    loop {
+        let before = left
+        loop i in 0..n { if !(open && (t.next[i] < 0 || t.last[i] == i as i32)) { t.weigh(i) } }
+        loop left > least {
+            let best = t.tries.pop()
+            if best == null || best.cost > most { break }
+            let i = best.at
+            if t.last[i] < 0 || t.stamp[i] as i64 != best.stamp { continue }
+            let (a, b) = (t.last[i] as i64, t.next[i] as i64)
+            // Three corners of a ring are the least there are.
+            if !open && t.next[b] as i64 == a || t.blocked(i) { continue }
+            t.next[a] = b as i32
+            t.last[b] = a as i32
+            t.last[i] = -1
+            left -= 1
+
+            if !(open && t.last[a] as i64 == a) { t.weigh(a) }
+            if !(open && t.next[b] < 0) { t.weigh(b) }
+        }
+        t.tries.data.clear()
+        // What stood in the way may have gone.
+        if left == before || left <= least { break }
+    }
+    from = 0
+    loop end in ends {
+        loop i in from..end { if t.last[i] >= 0 { out.points.push(points[i]) } }
+        out.ends.push(out.points.len)
+        from = end
+    }
+    return out
+}
+
+/// With fewer corners: every corner that goes was no further than `off` from the side that is there now. Rings that did
+/// not cross themselves or each other still do not. (As Douglas and Peucker's way, but from the least change up, and
+/// each point taken out only where nothing stands in the triangle it leaves.)
+up fn Outlines.simpler[T](o: *Outlines[T], alloc: mem.Allocator, off: T) -> Outlines[T] {
+    return thinned(alloc, o.points.slice(), o.ends.slice(), false, off as f64, 0, false)
+}
+/// With no more than `count` corners in all, those that change the area least taken out first, and nothing crossing that
+/// did not. More are left where taking any would make rings cross, or leave one with two corners. (Visvalingam's way.)
+up fn Outlines.fewer[T](o: *Outlines[T], alloc: mem.Allocator, count: i64) -> Outlines[T] {
+    return thinned(alloc, o.points.slice(), o.ends.slice(), false, math.INF, count, true)
+}
+/// As `simpler` for a line that is not a ring: a road, or a stroke. Its ends stay.
+up fn simpler_line[T](alloc: mem.Allocator, points: [][2]T, off: T) -> vec.Vec[[2]T] {
+    let ends = [points.len]
+    var out = thinned(alloc, points, ends[..], true, off as f64, 0, false)
+    out.ends.free()
+    return out.points
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+test use std.testing
+
+test "area, middle, turns" {
+    let l = [[0.0, 0.0], [10.0, 0.0], [10.0, 5.0], [5.0, 5.0], [5.0, 10.0], [0.0, 10.0]]
+    assert(area(l[..]) == 75.0 && length(l[..]) == 40.0)
+    let m = middle(l[..])
+    assert(math.distance(m, [25.0 / 6.0, 25.0 / 6.0]) < 1e-14)
+    assert(turns(l[..], [2.0, 2.0]) == 1 && turns(l[..], [2.0, 8.0]) == 1 && turns(l[..], [8.0, 8.0]) == 0)
+    assert(!convex(l[..]) && convex(l[0..4]))
+    var back = l
+    reverse(back[..])
+    assert(area(back[..]) == -75.0 && turns(back[..], [2.0, 2.0]) == -1)
+    // Round twice: bends one way only, but is no convex ring.
+    let twice = [[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0], [1.0, 1.0], [3.0, 1.0], [3.0, 3.0], [1.0, 3.0]]
+    assert(turns(twice[..], [2.0, 2.0]) == 2 && !convex(twice[..]))
+}
+
+test "a point on a shared side is in one" {
+    var r = rand.Rng.new(420)
+    loop _ in 0..200 {
+        let a = [r.next_f64(), r.next_f64() - 1.5]
+        let b = [r.next_f64(), r.next_f64() + 1.5]
+        let left = [a, b, [-9.0, 0.3]]
+        let right = [b, a, [9.0, 0.1]]
+        loop _ in 0..20 {
+            let t = r.next_f64()
+            let p = a * (1.0 - t) + b * t
+            assert(math.abs(turns(left[..], p)) + math.abs(turns(right[..], p)) == 1)
+        }
+    }
+}
+
+test "cut by a line" {
+    let alloc = &testing.alloc
+    var r = rand.Rng.new(421)
+    var comb = Outlines.new[f64](alloc)
+    defer comb.free()
+    let teeth = [[0.0, 0.0], [9.0, 0.0], [9.0, 4.0], [8.0, 4.0], [8.0, 1.0], [6.0, 1.0], [6.0, 4.0], [4.0, 4.0], [4.0, 1.0], [2.0, 1.0], [2.0, 4.0], [0.0, 4.0]]
+    comb.add(teeth[..])
+    let hole = [[1.0, 0.2], [1.0, 0.8], [7.0, 0.8], [7.0, 0.2]]
+    comb.add(hole[..])
+    // The teeth above, three of them.
+    var top = comb.cut(alloc, [9.0, 2.0], [0.0, 2.0])
+    defer top.free()
+    var low = comb.cut(alloc, [0.0, 2.0], [9.0, 2.0])
+    defer low.free()
+    assert(low.len() == 3 && math.abs(low.area() - 10.0) < 1e-12 && top.len() == 2)
+    loop _ in 0..300 {
+        let (a, b) = ([r.next_range(0, 9) as f64, r.next_range(0, 4) as f64], [r.next_f64() * 9.0, r.next_f64() * 4.0])
+        if a == b { continue }
+        var one = comb.cut(alloc, a, b)
+        defer one.free()
+        var two = comb.cut(alloc, b, a)
+        defer two.free()
+        assert(math.abs(one.area() + two.area() - comb.area()) < 1e-11)
+        loop _ in 0..10 {
+            let p = [r.next_f64() * 9.0, r.next_f64() * 4.0]
+            let there = comb.turns(p) != 0 && side.side2(a, b, p) >= 0
+            if math.abs(across(b - a, p - a)) > 1e-9 { assert((one.turns(p) != 0) == there) }
+        }
+    }
+}
+
+test fn crosses(o: *Outlines[f64]) -> bool {
+    loop i in 0..o.len() { loop k in 0..o.len() {
+        let (p, q) = (o.ring(i), o.ring(k))
+        loop x in 0..p.len { loop y in 0..q.len {
+            let (a, b, c, d) = (p[x], p[(x + 1) % p.len], q[y], q[(y + 1) % q.len])
+            if side.side2(a, b, c) * side.side2(a, b, d) < 0 && side.side2(c, d, a) * side.side2(c, d, b) < 0 { return true }
+        } }
+    } }
+    return false
+}
+
+test "simpler, never crossing" {
+    let alloc = &testing.alloc
+    var r = rand.Rng.new(422)
+    // A coast, with a lake close along it.
+    var land = Outlines.new[f64](alloc)
+    defer land.free()
+    var (coast, lake) = ([[0.0; 2]; 400], [[0.0; 2]; 400])
+    loop i in 0..400 {
+        let (s, c) = math.sin_cos(math.TAU * i as f64 / 400.0)
+        let far = 10.0 + math.sin(i as f64 * 0.3) + r.next_f64() * 0.3
+        coast[i] = [c * far, s * far]
+        lake[399 - i] = [c * (far - 0.35), s * (far - 0.35)]
+    }
+    land.add(coast[..])
+    land.add(lake[..])
+    assert(!crosses(&land))
+    loop off in [0.05, 0.4, 2.0][..] {
+        var plain = land.simpler(alloc, off)
+        defer plain.free()
+        assert(plain.points.len < 500 && !crosses(&plain) && plain.len() == 2)
+        // Each corner that was there is near a side that is there.
+        loop k in 0..2 { loop p in land.ring(k) {
+            var near = math.INF
+            let ring = plain.ring(k)
+            loop i in 0..ring.len {
+                let (a, b) = (ring[i], ring[(i + 1) % ring.len])
+                let along = math.clamp(math.dot(p - a, b - a) / math.dot(b - a, b - a), 0.0, 1.0)
+                near = math.min(near, math.distance(p, a + (b - a) * along))
+            }
+            assert(near <= off + 1e-12)
+        } }
+    }
+    var few = land.fewer(alloc, 60)
+    defer few.free()
+    assert(few.points.len >= 60 && few.points.len < 140 && !crosses(&few))
+    var alone = Outlines.new[f64](alloc)
+    defer alone.free()
+    alone.add(coast[..])
+    var hundred = alone.fewer(alloc, 100)
+    defer hundred.free()
+    assert(hundred.points.len == 100 && math.abs(hundred.area() - alone.area()) < 3.0)
+    var road = simpler_line(alloc, coast[0..100], 0.5)
+    defer road.free()
+    assert(road.len < 30 && road.ptr[0] == coast[0] && road.ptr[road.len - 1] == coast[99])
+}
+
+test "rings in rings" {
+    var o = Outlines.new[f64](&testing.alloc)
+    defer o.free()
+    loop size in [3.0, 1.0, 2.0][..] {
+        let ring = [[-size, -size], [size, -size], [size, size], [-size, size]]
+        o.add(ring[..])
+    }
+    var holders = o.holders(&testing.alloc)
+    defer holders.free()
+    assert(holders.ptr[0] == -1 && holders.ptr[1] == 2 && holders.ptr[2] == 0)
+}

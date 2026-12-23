@@ -19,21 +19,13 @@
 //! to say who holds it.
 
 use strata::builtins::Intrinsic;
-use strata::ir::{Instr, IrProgram, IrTy, MemSize};
+use strata::ir::{Instr, IrProgram, IrTy};
+use strata::opt::mem_size_bytes;
 
 // A new register of the function whose registers' types are `types`.
 fn new_reg(types: &mut Vec<IrTy>) -> usize {
     types.push(IrTy::I64);
     types.len() - 1
-}
-
-fn bytes(size: MemSize) -> i64 {
-    match size {
-        MemSize::B1 => 1,
-        MemSize::B2 => 2,
-        MemSize::B4 | MemSize::F32 => 4,
-        MemSize::B8 | MemSize::F64 => 8,
-    }
 }
 
 /// The pass for `memory`: rails' `mem` turned to its shadowed heap, and every access checked.
@@ -130,13 +122,13 @@ fn pass_with(ir: &mut IrProgram, threads: bool) {
                 match &ins {
                     Instr::Load { addr, size, .. } => {
                         let n = new_reg(types);
-                        out.push(Instr::ConstInt { dst: n, val: bytes(*size) });
+                        out.push(Instr::ConstInt { dst: n, val: mem_size_bytes(*size) });
                         out.push(call(read, vec![*addr, n]));
                         race_check(&mut out, types, *addr, n, false);
                     }
                     Instr::Store { addr, size, .. } => {
                         let n = new_reg(types);
-                        out.push(Instr::ConstInt { dst: n, val: bytes(*size) });
+                        out.push(Instr::ConstInt { dst: n, val: mem_size_bytes(*size) });
                         out.push(call(write, vec![*addr, n]));
                         race_check(&mut out, types, *addr, n, true);
                     }

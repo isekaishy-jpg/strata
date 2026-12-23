@@ -1,0 +1,120 @@
+//! Which waves are in something round (*Hankel's transform*): what Fourier's is in the plane, or in space, for what depends on the distance alone. A telescope's rings from its opening, a spectrum from how
+//! things stand together, a drum's sound.
+//!
+//!     let plan = hankel.Plan.new(alloc, 256, 0.0, 1e-3, 0.05, 0.0)     // 256 distances from 0.001, each e^0.05 times the one before
+//!     defer plan.free()
+//!     loop j in 0..256 { f[j] = shape(plan.r(j)) }
+//!     plan.run(f[..], out[..])                                         // out[j] belongs to plan.k(j)
+//!
+//! `out` at `k` is the integral of `f(r) J(k r) r` over all distances, `J` Bessel's of the plan's `order`. It undoes itself: `back` takes what stands at the `k` to what stands at the `r`. In the plane
+//! `2 pi` times that of order 0 is Fourier's. In space `f` times `sqrt(r)` with the order 1/2 gives `sqrt(k)` times it, by `(2 pi)^1.5`.
+//!
+//! The distances go up by a factor, so that a few hundred cover many powers of ten, and the work is that of two Fourier transforms (*FFTLog*). It is exact for what repeats by that factor to the power
+//! `n`; so `f r` should fall away to both sides well before the ends. Where it does so too slowly on one side `bias` helps: the row is worked with as `f r^(1 - bias)`, which should be as good as 0 at both ends,
+//! and what comes out as `out k^(1 + bias)`. It lies between `-1 - order` and `1 + order`: for an `f` that is not 0 at a distance of 0, -0.3 does well.
+
+use std.math
+use std.mem
+use kit.math.fourier
+use kit.math.number.complex
+
+/// `least_r` and `least_k` are the first of each, `step` the logarithm from one to the next.
+up type Plan = { n: i64, order: f64, step: f64, bias: f64, least_r: f64, least_k: f64, real: fourier.Real[f64], re: []f64, im: []f64, by_re: []f64, by_im: []f64, row: []f64, alloc: mem.Allocator }
+
+fn ln_gamma(re: f64, im: f64) -> complex.Complex[f64] { return complex.Complex[f64] { re, im }.ln_gamma() }
+
+/// For `n` distances from `least_r` on, of an `order` above -1. The `k` are as many, as far apart, and begin where the row rings least with the product of the middle ones near 1.
+up fn Plan.new(alloc: mem.Allocator, n: i64, order: f64, least_r: f64, step: f64, bias: f64) -> Plan {
+    let fine = least_r > 0.0 && step > 0.0 && math.abs(bias) < 1.0 + order
+    assert(n > 1 && fine)
+    let half = n / 2 + 1
+    let room = mem.alloc_array[f64](alloc, 4 * half + n)
+    let (up_, down) = (0.5 * (order + 1.0 + bias), 0.5 * (order + 1.0 - bias))
+    // The middle product at which the last of the factors below is real, as it has to be for real numbers to come out (Hamilton's).
+    let y = 0.5 * math.PI / step
+    let arg = math.LN2 / step + (ln_gamma(up_, y).im + ln_gamma(down, y).im) / math.PI
+    let middle = (arg - math.round(arg)) * step
+    var p = Plan {
+        n, order, step, bias, least_r, least_k: math.exp(middle - (n - 1) as f64 * step) / least_r, real: fourier.Real.new[f64](alloc, n),
+        re: room[0..half], im: room[half..2 * half], by_re: room[2 * half..3 * half], by_im: room[3 * half..4 * half], row: room[4 * half..4 * half + n], alloc,
+    }
+    loop m in 0..half {
+        // 2^s gamma((order + 1 + s) / 2) / gamma((order + 1 - s) / 2) for s = bias + 2 pi i m / (n step), what the row's m-th wave comes out by.
+        let w = math.PI * m as f64 / (n as f64 * step)
+        let (a, b) = (ln_gamma(up_, w), ln_gamma(down, w))
+        let size = math.exp(a.re - b.re + math.LN2 * bias)
+        let (s, c) = math.sin_cos(a.im + b.im + 2.0 * w * (math.LN2 - middle))
+        p.by_re[m] = size * c
+        p.by_im[m] = if m == 0 || 2 * m == n { 0.0 } else { size * s }
+    }
+    return p
+}
+up fn Plan.free(p: *Plan) {
+    p.real.free()
+    mem.free_array[f64](p.alloc, p.re.ptr, 4 * p.re.len + p.n)
+}
+/// The distance number `j`.
+up fn Plan.r(p: *Plan, j: i64) -> f64 { return p.least_r * math.exp(j as f64 * p.step) }
+/// What number `j` of the outcome belongs to.
+up fn Plan.k(p: *Plan, j: i64) -> f64 { return p.least_k * math.exp(j as f64 * p.step) }
+
+/// Of `f` at the distances to `out` at the `k`: the integral of `f(r) J(k r) r`. Allocates nothing; two threads need a plan each.
+up fn Plan.run(p: *Plan, f: []f64, out: []f64) {
+    let n = p.n
+    assert(f.len == n && out.len == n)
+    let (from, to) = (math.ln(p.least_r), math.ln(p.least_k))
+    loop j in 0..n { p.row[j] = f[j] * math.exp((1.0 - p.bias) * (from + j as f64 * p.step)) }
+    p.real.forward(p.row, p.re, p.im)
+    loop m in 0..p.re.len {
+        let (a, b, c, d) = (p.re[m], p.im[m], p.by_re[m], p.by_im[m])
+        p.re[m] = a * c - b * d
+        p.im[m] = a * d + b * c
+    }
+    p.real.back(p.re, p.im, p.row)
+    // It comes out from the largest k down.
+    loop j in 0..n { out[j] = p.row[n - 1 - j] * math.exp(-(1.0 + p.bias) * (to + j as f64 * p.step)) }
+}
+/// From what stands at the `k` to what stands at the distances: the same integral the other way, and step for step what undoes `run`, so that nothing is lost but the last digits.
+up fn Plan.back(p: *Plan, f: []f64, out: []f64) {
+    let n = p.n
+    assert(f.len == n && out.len == n)
+    let (from, to) = (math.ln(p.least_r), math.ln(p.least_k))
+    loop j in 0..n { p.row[n - 1 - j] = f[j] * math.exp((1.0 + p.bias) * (to + j as f64 * p.step)) }
+    p.real.forward(p.row, p.re, p.im)
+    loop m in 0..p.re.len {
+        let (a, b, c, d) = (p.re[m], p.im[m], p.by_re[m], p.by_im[m])
+        let size = 1.0 / (c * c + d * d)
+        p.re[m] = (a * c + b * d) * size
+        p.im[m] = (b * c - a * d) * size
+    }
+    p.real.back(p.re, p.im, p.row)
+    loop j in 0..n { out[j] = p.row[j] * math.exp(-(1.0 - p.bias) * (from + j as f64 * p.step)) }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test type Pair = { order: f64, bias: f64, f: fn(f64) -> f64, g: fn(f64) -> f64 }
+test "known pairs, there and back" {
+    let pairs = [
+        Pair { order: 0.0, bias: -0.3, f: fn(r: f64) -> f64 { return math.exp(-0.5 * r * r) }, g: fn(k: f64) -> f64 { return math.exp(-0.5 * k * k) } },
+        Pair { order: 1.0, bias: 0.0, f: fn(r: f64) -> f64 { return r * math.exp(-0.5 * r * r) }, g: fn(k: f64) -> f64 { return k * math.exp(-0.5 * k * k) } },
+        Pair { order: 0.0, bias: -0.3, f: fn(r: f64) -> f64 { return math.exp(-r) }, g: fn(k: f64) -> f64 { return math.pow(1.0 + k * k, -1.5) } },
+        // In space, by the order 1/2.
+        Pair { order: 0.5, bias: -0.5, f: fn(r: f64) -> f64 { return math.sqrt(r) * math.exp(-0.5 * r * r) }, g: fn(k: f64) -> f64 { return math.sqrt(k) * math.exp(-0.5 * k * k) } },
+    ]
+    loop n in [255, 256][..] { loop q in pairs[..] {
+        var p = Plan.new(&mem.heap, n, q.order, 1e-5, 0.08, q.bias)
+        defer p.free()
+        var (a, b, c) = ([0.0; 256], [0.0; 256], [0.0; 256])
+        loop j in 0..n { a[j] = (q.f)(p.r(j)) }
+        p.run(a[0..n], b[0..n])
+        p.back(b[0..n], c[0..n])
+        loop j in 0..n {
+            let k = p.k(j)
+            if k > 1e-2 && k < 30.0 { assert(math.abs(b[j] - (q.g)(k)) < 1e-5) }
+            if p.r(j) > 1e-2 { assert(math.abs(c[j] - a[j]) < 1e-10) }
+        }
+    } }
+}

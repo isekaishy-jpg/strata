@@ -9,6 +9,7 @@
 //! that could not be read), 2 when the command itself was not understood. `run` and `test`
 //! pass on the status of the program they ran.
 
+mod bench;
 mod build;
 mod report;
 mod testcache;
@@ -118,8 +119,8 @@ pub(crate) static COMMANDS: &[Command] = &[
             flag("--both"),
             flag("--list"),
             flag("--json"),
-            flag("--update"),
             flag("--no-cache"),
+            valued("--profile", "name"),
             valued("--timeout", "seconds"),
             valued("--mutant", "number"),
             valued("--stack", "size"),
@@ -128,6 +129,15 @@ pub(crate) static COMMANDS: &[Command] = &[
         passes_args: false,
         about: "Run the `test \"...\"` blocks of the project here, or of one file",
         run: build::test,
+    },
+    Command {
+        name: "bench",
+        args: "[file.str] [name]",
+        takes: (0, 2),
+        opts: &[valued("--runs", "n"), valued("--profile", "name"), valued("--timeout", "seconds"), valued("--stack", "size"), valued("-p", "member")],
+        passes_args: false,
+        about: "Time the `bench \"...\"` blocks of the project here, or of one file; with --runs, a whole program n times",
+        run: bench::bench,
     },
     Command {
         name: "check",
@@ -139,12 +149,21 @@ pub(crate) static COMMANDS: &[Command] = &[
         run: build::check,
     },
     Command {
+        name: "clean",
+        args: "",
+        takes: (0, 0),
+        opts: &[],
+        passes_args: false,
+        about: "Remove the build folder of the project or workspace here",
+        run: tools::clean,
+    },
+    Command {
         name: "kit",
-        args: "install [folder] | pack [folder] | list",
-        takes: (1, 2),
+        args: "install [folder] | pack [folder] | list | remove <name> [version]",
+        takes: (1, 3),
         opts: &[valued("-o", "out")],
         passes_args: false,
-        about: "Install a kit into your store, pack one to hand over, or list what is installed",
+        about: "Install a kit into your store, pack one to hand over, list what is installed, or remove one",
         run: tools::kit,
     },
     Command {
@@ -189,15 +208,6 @@ pub(crate) static COMMANDS: &[Command] = &[
         passes_args: false,
         about: "Generate Markdown API docs for `up`-lifted items, or a folder's module list",
         run: tools::doc,
-    },
-    Command {
-        name: "bench",
-        args: "<file.str>",
-        takes: (1, 1),
-        opts: &[valued("--runs", "n")],
-        passes_args: false,
-        about: "Build, measure binary size, and time n native runs",
-        run: tools::bench,
     },
     Command {
         name: "lsp",

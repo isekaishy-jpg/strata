@@ -762,8 +762,8 @@ impl Formatter {
                 self.fmt_expr(cond);
                 self.out.push(')');
             }
-            ItemKind::TestDef { name, expects, body } => {
-                self.out.push_str("test ");
+            ItemKind::TestDef { name, expects, bench, body } => {
+                self.out.push_str(if *bench { "bench " } else { "test " });
                 push_string_literal(&mut self.out, name);
                 if let Some(text) = expects {
                     self.out.push_str(" expects panic(");

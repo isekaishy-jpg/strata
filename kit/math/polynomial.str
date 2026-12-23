@@ -1,0 +1,602 @@
+//! Sums of powers, `c[0] + c[1] x + c[2] x^2 ...`: their values, slopes, products, and where they are 0. The constant comes first.
+//!
+//!     let y = polynomial.at([1.0, 0.0, -3.0][..], x)                  // 1 - 3 x^2
+//!     loop x in polynomial.real([1.0, 0.0, -3.0]).list() { ... }      // where it is 0, from the left
+//!     let all = polynomial.roots(alloc, c[..])                        // complex ones too, of any degree
+//!
+//! Above a degree of some 20 powers lose digits quickly, unless `x` stays near 0: `polynomial.orthogonal` keeps them. A curve through
+//! many points is `kit.math.curve`'s.
+
+use std.math
+use std.mem
+use kit.math.number.complex
+
+/// The value at `x`; 0 of no coefficients.
+up fn at[T](c: []T, x: T) -> T {
+    var y: T = 0.0
+    var i = c.len - 1
+    loop i >= 0 {
+        y = math.fma(y, x, c[i])
+        i -= 1
+    }
+    return y
+}
+/// The value and the slope at `x`.
+up fn at_both[T](c: []T, x: T) -> (T, T) {
+    var (y, d) = (0.0 as T, 0.0 as T)
+    var i = c.len - 1
+    loop i >= 0 {
+        d = math.fma(d, x, y)
+        y = math.fma(y, x, c[i])
+        i -= 1
+    }
+    return (y, d)
+}
+/// The value at a complex place.
+up fn at_complex[T](c: []T, z: complex.Complex[T]) -> complex.Complex[T] {
+    var (re, im) = (0.0 as T, 0.0 as T)
+    var i = c.len - 1
+    loop i >= 0 {
+        let next = math.fma(re, z.re, c[i] - im * z.im)
+        im = math.fma(re, z.im, im * z.re)
+        re = next
+        i -= 1
+    }
+    return complex.Complex[T] { re, im }
+}
+// y = (((y x + c3) x + c2) x + c1) x + c0 for `n` numbers, `c` spread out by the caller: made here the loop would not become wide.
+fn four_on[T, W: i64](y: ^T, x: ^T, c: *[4][W]T, n: i64) {
+    var i = 0
+    loop i + W <= n {
+        let u = (^x[i] as *[W]T).*
+        let a = math.fma((^y[i] as *[W]T).*, u, c[3])
+        let b = math.fma(a, u, c[2])
+        let d = math.fma(b, u, c[1])
+        let e = math.fma(d, u, c[0])
+        (^y[i] as *[W]T).* = e
+        i += W
+    }
+    loop i < n {
+        y[i] = math.fma(math.fma(math.fma(math.fma(y[i], x[i], c[3][0]), x[i], c[2][0]), x[i], c[1][0]), x[i], c[0][0])
+        i += 1
+    }
+}
+fn all_at[T, W: i64](out: []T, c: []T, xs: []T) {
+    // Up to a multiple of four first; then a stretch at a time, so that it stays near the processor.
+    let odd = c.len & 3
+    var from = 0
+    loop from < xs.len {
+        let n = math.min(xs.len - from, 256)
+        let (y, x) = (^out.ptr[from], ^xs.ptr[from])
+        loop i in 0..n { y[i] = at(c[c.len - odd..], x[i]) }
+        var k = c.len - odd - 4
+        loop k >= 0 {
+            let spread = [[c[k]; W], [c[k + 1]; W], [c[k + 2]; W], [c[k + 3]; W]]
+            four_on[T, W](y, x, &spread, n)
+            k -= 4
+        }
+        from += n
+    }
+}
+/// The values at every one of `xs`, several at once. `out` may not be `xs`.
+up fn at_all[T](out: []T, c: []T, xs: []T) {
+    assert(out.len == xs.len)
+    if sizeof(T) == 4 { all_at[T, 8](out, c, xs) } else { all_at[T, 4](out, c, xs) }
+}
+
+/// The polynomial of its slopes, one shorter than `c`. `out` may be `c` itself.
+up fn slope[T](out: []T, c: []T) {
+    assert(out.len >= c.len - 1)
+    loop i in 1..c.len { out[i - 1] = i as T * c[i] }
+}
+/// The polynomial of the areas from 0 to `x`, one longer than `c`. `out` may not be `c`.
+up fn area[T](out: []T, c: []T) {
+    assert(out.len == c.len + 1)
+    out[0] = 0.0
+    loop i in 0..c.len { out[i + 1] = c[i] / (i + 1) as T }
+}
+/// `out += by c`, which may be shorter.
+up fn add[T](out: []T, by: T, c: []T) {
+    assert(out.len >= c.len)
+    loop i, x in c { out[i] = math.fma(by, x, out[i]) }
+}
+/// `a b`: `out` as long as both together less one, and neither of them. For hundreds of coefficients `fourier.convolve`.
+up fn mul[T](out: []T, a: []T, b: []T) {
+    assert(a.len > 0 && b.len > 0 && out.len == a.len + b.len - 1)
+    loop i in 0..out.len { out[i] = 0.0 }
+    loop i, x in a { loop j, y in b { out[i + j] = math.fma(x, y, out[i + j]) } }
+}
+/// `a = out b + rest`: the rest is left in the first `b.len - 1` of `a`, and `out` is as long as `a` less those. The last of `b` may
+/// not be 0.
+up fn divide[T](out: []T, a: []T, b: []T) {
+    assert(b.len > 0 && a.len >= b.len && out.len == a.len - b.len + 1)
+    let head = b[b.len - 1]
+    let fine = head != 0.0
+    assert(fine)
+    var i = out.len - 1
+    loop i >= 0 {
+        let x = a[i + b.len - 1] / head
+        out[i] = x
+        loop j in 0..b.len - 1 { a[i + j] = math.fma(-x, b[j], a[i + j]) }
+        a[i + b.len - 1] = 0.0
+        i -= 1
+    }
+}
+/// What both can be divided by, the last coefficient 1, by dividing in turn. Both are spoiled and the answer lies in one of them. With
+/// floats it is a matter of what counts as 0: here a rest no greater than `off` beside what was divided.
+up fn gcd[T](a: []T, b: []T, off: T) -> []T {
+    let trimmed = fn(c: []T, less: T) -> []T {
+        var n = c.len
+        loop n > 0 && !(math.abs(c[n - 1]) > less) { n -= 1 }
+        return c[0..n]
+    }
+    let level = fn(c: []T) {
+        var most: T = 0.0
+        loop x in c { most = math.max(most, math.abs(x)) }
+        if most > 0.0 { loop i in 0..c.len { c[i] /= most } }
+    }
+    level(a)
+    level(b)
+    var (x, y) = (trimmed(a, off), trimmed(b, off))
+    if x.len < y.len {
+        let z = x
+        x = y
+        y = z
+    }
+    loop y.len > 0 {
+        var i = x.len - y.len
+        loop i >= 0 {
+            let by = x[i + y.len - 1] / y[y.len - 1]
+            loop j in 0..y.len { x[i + j] = math.fma(-by, y[j], x[i + j]) }
+            i -= 1
+        }
+        let rest = trimmed(x[0..y.len - 1], off)
+        level(rest)
+        x = y
+        y = rest
+    }
+    if x.len > 0 {
+        let head = x[x.len - 1]
+        loop i in 0..x.len { x[i] /= head }
+    }
+    return x
+}
+/// Makes `c(x)` into `c(x + by)`, in place.
+up fn shift[T](c: []T, by: T) {
+    loop i in 0..c.len - 1 {
+        var j = c.len - 2
+        loop j >= i {
+            c[j] = math.fma(by, c[j + 1], c[j])
+            j -= 1
+        }
+    }
+}
+/// The one polynomial, as long as there are points, through all of them (Björck and Pereyra's way, which for places in order loses
+/// little). `c` comes in with the values and goes out with the coefficients. No two of `xs` may be the same.
+up fn through[T](c: []T, xs: []T) {
+    let n = xs.len
+    assert(c.len == n)
+    loop k in 0..n - 1 {
+        var i = n - 1
+        loop i > k {
+            c[i] = (c[i] - c[i - 1]) / (xs[i] - xs[i - k - 1])
+            i -= 1
+        }
+    }
+    var k = n - 2
+    loop k >= 0 {
+        loop i in k..n - 1 { c[i] = math.fma(-xs[k], c[i + 1], c[i]) }
+        k -= 1
+    }
+}
+/// The one with a 1 last that is 0 at all of `roots`, one longer than they are.
+up fn from_roots[T](out: []T, roots: []T) {
+    assert(out.len == roots.len + 1)
+    out[0] = 1.0
+    loop n, r in roots {
+        out[n + 1] = out[n]
+        var i = n
+        loop i > 0 {
+            out[i] = math.fma(-r, out[i], out[i - 1])
+            i -= 1
+        }
+        out[0] = -r * out[0]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Where it is 0
+// ---------------------------------------------------------------------------
+
+/// The real places where a polynomial of `N` coefficients is 0, from the left; at most `N - 1`.
+up type Few[T, N: i64] = { count: i64, at: [N]T }
+up fn Few.list[T, N: i64](f: *Few[T, N]) -> []T { return f.at[0..f.count] }
+up fn Few.push[T, N: i64](f: *Few[T, N], x: T) {
+    f.at[f.count] = x
+    f.count += 1
+}
+
+// The value, and how far it can be off by rounding.
+fn at_off[T](c: []T, x: T) -> (T, T) {
+    var (y, size) = (0.0 as T, 0.0 as T)
+    var i = c.len - 1
+    loop i >= 0 {
+        y = math.fma(y, x, c[i])
+        size = math.fma(size, math.abs(x), math.abs(y))
+        i -= 1
+    }
+    return (y, 2.0 * math.epsilon[T]() * size)
+}
+
+// The one place between where it is 0, of a stretch on which it only rises or only falls: Newton's steps, and halving where they
+// leave the stretch or go slowly. To within `near` of its size.
+fn inside[T](c: []T, lo: T, hi: T, at_lo: T, near: T) -> T {
+    var (a, b) = (lo, hi)
+    var x = 0.5 * (a + b)
+    var step = b - a
+    var again = false
+    loop _ in 0..2200 {
+        let (y, d) = at_both(c, x)
+        if y == 0.0 { return x }
+        if (y > 0.0) == (at_lo > 0.0) { a = x } else { b = x }
+        let next = x - y / d
+        let was = step
+        if next > a && next < b && math.abs(next - x) <= 0.5 * was {
+            step = math.abs(next - x)
+            // Once two steps in a row shrink fast the next shrinks at least as much, and need not be made if it is nothing. Where they
+            // only halve, as by two places close together, all that is left is as much as this one.
+            let ratio = step / was
+            if step * (if again && ratio < 0.1 { ratio } else { 1.0 }) <= near * math.abs(x) { return next }
+            again = true
+            x = next
+        } else {
+            again = false
+            step = 0.5 * (b - a)
+            let half = a + step
+            if half == a || half == b || half == x { return x }
+            x = half
+        }
+    }
+    return x
+}
+
+// c0 + c1 x + c2 x^2 between lo and hi, to the last digits also where two lie close together.
+fn of_square[T, N: i64](c0: T, c1: T, c2: T, lo: T, hi: T) -> Few[T, N] {
+    var out = Few[T, N] { count: 0, at: [0.0; N] }
+    var (p, q) = (math.NAN as T, math.NAN as T)
+    if c2 == 0.0 { if c1 != 0.0 { p = -c0 / c1 } } else {
+        // To a size where the squares fit.
+        let k = math.frexp(math.max(math.abs(c1), math.sqrt(math.abs(c0)) * math.sqrt(math.abs(c2)))).1
+        let (a, b, d) = (c2, math.ldexp(-0.5 * c1, -k), math.ldexp(math.ldexp(c0, -k), -k))
+        // b^2 - a d with what each product drops brought back (Kahan's).
+        let w = a * d
+        let under = math.fma(b, b, -w) + math.fma(-a, d, w)
+        if under < 0.0 { return out }
+        let s = b + math.copysign(math.sqrt(under), b)
+        p = math.ldexp(s / a, k)
+        q = if s == 0.0 { p } else { math.ldexp(d / s, k) }
+        if under == 0.0 { q = math.NAN }
+    }
+    let (l, h) = (math.min_num(p, q), math.max_num(p, q))
+    if l >= lo && l <= hi { out.push(l) }
+    if h != l && h >= lo && h <= hi { out.push(h) }
+    return out
+}
+
+/// Where it is 0 from `lo` to `hi`, both counted, from the left. A place where it only touches 0, as near as rounding can tell, is
+/// given once. Every place between two slopes of 0 is found, so none is missed however close together (Yuksel's way), and nothing
+/// is allocated. Of a polynomial that is 0 everywhere, none.
+up fn between[T, N: i64](c: [N]T, lo: T, hi: T) -> Few[T, N] {
+    // The square ones at the bottom, then each from where the slope of the last is 0.
+    if N <= 3 { return of_square[T, N](c[0], if N > 1 { c[1 % N] } else { 0.0 }, if N > 2 { c[2 % N] } else { 0.0 }, lo, hi) }
+    var n = N
+    loop n > 0 && c[n - 1] == 0.0 { n -= 1 }
+    if n <= 3 { return of_square[T, N](c[0], if n > 1 { c[1 % N] } else { 0.0 }, if n > 2 { c[2 % N] } else { 0.0 }, lo, hi) }
+    if c[0] == 0.0 {
+        // A place at 0, and the rest without it: there no digit is lost, so what is near 0 could not be told from it.
+        var less: [N]T = [0.0; N]
+        loop i in 1..n { less[i - 1] = c[i] }
+        var rest = between(less, lo, hi)
+        if lo > 0.0 || hi < 0.0 { return rest }
+        var out = Few[T, N] { count: 0, at: [0.0; N] }
+        var placed = false
+        loop x in rest.list() {
+            if x >= 0.0 && !placed {
+                out.push(0.0)
+                placed = true
+            }
+            if x != 0.0 { out.push(x) }
+        }
+        if !placed { out.push(0.0) }
+        return out
+    }
+    // The k-th slope is i! / (i - k)! c[i], here less k!: binomial(i, k) c[i].
+    var slopes: [N][N]T = [[0.0; N]; N]
+    slopes[0] = c
+    loop k in 1..n - 2 { loop i in 0..n - k { slopes[k][i] = slopes[k - 1][i + 1] * (i + 1) as T / k as T } }
+    let last = &slopes[n - 3]
+    var turns = of_square[T, N](last[0], last[1], last[2 % N], lo, hi)
+    var k = n - 4
+    loop k >= 0 {
+        let d = slopes[k][0..n - k]
+        // Between the turns alone half the digits do: a small error there changes the value by its square.
+        let near = if k == 0 { math.epsilon[T]() } else { math.sqrt(math.epsilon[T]()) * 0.01 }
+        var found = Few[T, N] { count: 0, at: [0.0; N] }
+        var a = lo
+        var (y, off) = at_off(d, a)
+        if math.abs(y) <= off {
+            found.push(a)
+            y = 0.0
+        }
+        loop i in 0..turns.count + 1 {
+            let b = if i < turns.count { turns.at[i] } else { hi }
+            var (z, miss) = at_off(d, b)
+            // At the end of a stretch as near 0 as can be told: it is there. But not if it was just found at the start.
+            if math.abs(z) <= miss {
+                if b > a || found.count == 0 { if found.count == 0 || found.at[found.count - 1] < b { found.push(b) } }
+                z = 0.0
+            } else if y != 0.0 && (y > 0.0) != (z > 0.0) { found.push(inside(d, a, b, y, near)) }
+            a = b
+            y = z
+        }
+        turns = found
+        k -= 1
+    }
+    return turns
+}
+/// All real places where it is 0, as `between`.
+up fn real[T, N: i64](c: [N]T) -> Few[T, N] {
+    var n = N
+    loop n > 0 && c[n - 1] == 0.0 { n -= 1 }
+    // None lies further out than twice the greatest of (c[i] / c[n - 1])^(1 / (n - 1 - i)) (Fujiwara's), here by powers of 2.
+    if n < 2 { return Few[T, N] { count: 0, at: [0.0; N] } }
+    let head = math.frexp(c[n - 1]).1
+    var most = -100000
+    loop i in 0..n - 1 { if c[i] != 0.0 { most = math.max(most, math.div_floor(math.frexp(c[i]).1 - head + n - 1 - i, n - 1 - i)) } }
+    let far = math.min(math.ldexp(2.0 as T, most), 0.5 / math.min_positive[T]())
+    return between(c, -far, far)
+}
+
+// p / p' at z, and whether p is as near 0 as can be told. Far out by the powers of 1 / z, which do not overflow.
+fn newton(c: []f64, z: complex.Complex[f64]) -> (complex.Complex[f64], bool) {
+    let n = c.len - 1
+    let size = z.abs()
+    let turned = size > 1.0
+    let w = if turned { complex.Complex.real(1.0).div(z) } else { z }
+    let a = if turned { 1.0 / size } else { size }
+    var (p, d) = (complex.Complex.real(0.0), complex.Complex.real(0.0))
+    var bound = 0.0
+    loop k in 0..n + 1 {
+        d = d.mul(w).add(p)
+        p = p.mul(w)
+        p.re += c[if turned { k } else { n - k }]
+        bound = bound * a + p.abs()
+    }
+    let done = p.abs() <= 4.0 * math.EPSILON * bound
+    if turned {
+        // p(z) = z^n q(w): p / p' = z q / (n q - w q').
+        let under = p.scale(n as f64).sub(w.mul(d))
+        return (z.mul(p).div(under), done)
+    }
+    return (p.div(d), done)
+}
+
+/// All places where it is 0, complex ones in pairs, one for each degree; the caller frees them. Leading zeros count for nothing, and none are
+/// given for what is 0 everywhere. All are moved at once toward 0 and away from each other (Aberth's steps, begun as Bini does).
+/// One that is there `m` times comes out as `m` close together, off by the `m`-th root of the last digit: no way with floats does
+/// better.
+up fn roots(alloc: mem.Allocator, c: []f64) -> []complex.Complex[f64] {
+    var (lo, hi) = (0, c.len)
+    loop hi > 0 && c[hi - 1] == 0.0 { hi -= 1 }
+    loop lo < hi && c[lo] == 0.0 { lo += 1 }
+    let count = math.max(hi - 1, 0)
+    let out = mem.alloc_array[complex.Complex[f64]](alloc, count)[0..count]
+    loop i in 0..count { out[i] = complex.Complex.real(0.0) }
+    if hi - lo < 2 { return out }
+    let own = c[lo..hi]
+    let n = own.len - 1
+    let z = out[lo..]
+    // How far out they lie, by the corners of the hull over the coefficients' logarithms: as many on a circle as a side is long.
+    let hull = mem.alloc_array[i64](alloc, n + 1)
+    defer mem.free_array[i64](alloc, hull, n + 1)
+    let height = mem.alloc_array[f64](alloc, n + 1)
+    defer mem.free_array[f64](alloc, height, n + 1)
+    var m = 0
+    loop i in 0..n + 1 {
+        height[i] = math.ln(math.abs(own[i]))
+        if own[i] == 0.0 { continue }
+        loop m > 1 {
+            let (a, b) = (hull[m - 2], hull[m - 1])
+            if (height[b] - height[a]) * (i - a) as f64 > (height[i] - height[a]) * (b - a) as f64 { break }
+            m -= 1
+        }
+        hull[m] = i
+        m += 1
+    }
+    loop s in 0..m - 1 {
+        let (a, b) = (hull[s], hull[s + 1])
+        let far = math.exp((height[a] - height[b]) / (b - a) as f64)
+        // Not one like another, nor its own mirror: from there they would never part.
+        loop i in a..b { z[i] = complex.Complex.polar(far, math.TAU * (i - a) as f64 / (b - a) as f64 + math.TAU * s as f64 / n as f64 + 0.7) }
+    }
+    let done = mem.alloc_array[bool](alloc, n)
+    defer mem.free_array[bool](alloc, done, n)
+    loop i in 0..n { done[i] = false }
+    var left = n
+    loop _ in 0..200 {
+        if left == 0 { break }
+        loop i in 0..n {
+            if done[i] { continue }
+            let (step, near) = newton(own, z[i])
+            if near {
+                done[i] = true
+                left -= 1
+                continue
+            }
+            var away = complex.Complex.real(0.0)
+            loop j in 0..n { if j != i {
+                let gap = z[i].sub(z[j])
+                if gap.re != 0.0 || gap.im != 0.0 { away = away.add(complex.Complex.real(1.0).div(gap)) }
+            } }
+            let move = step.div(complex.Complex.real(1.0).sub(step.mul(away)))
+            if !math.is_finite(move.re) || !math.is_finite(move.im) {
+                // On a place without a slope: a little aside.
+                z[i] = z[i].scale(1.0 + 1e-3).add(complex.Complex[f64] { re: 1e-3, im: 2e-3 })
+                continue
+            }
+            z[i] = z[i].sub(move)
+            if move.abs() <= 0.5 * math.EPSILON * z[i].abs() {
+                done[i] = true
+                left -= 1
+            }
+        }
+    }
+    // The mirror of each is one too. What lies nearest to its own mirror is real.
+    loop i in 0..n { done[i] = false }
+    loop i in 0..n {
+        if done[i] { continue }
+        var (best, near) = (i, 2.0 * math.abs(z[i].im))
+        loop j in i + 1..n { if !done[j] {
+            let gap = z[i].conj().sub(z[j]).abs()
+            if gap < near {
+                near = gap
+                best = j
+            }
+        } }
+        done[i] = true
+        if best == i { z[i].im = 0.0 } else {
+            done[best] = true
+            z[i] = z[i].add(z[best].conj()).scale(0.5)
+            z[best] = z[i].conj()
+        }
+    }
+    return out
+}
+
+/// A quotient of two as a sum of `weight / (x - place)`, one for each place where `bottom` is 0: for areas, and for how a filter
+/// rings. `top` must be shorter than `bottom` (`divide` first), and no place may be there twice: two close together give weights that
+/// are large and nearly undo each other.
+up type Part = { place: complex.Complex[f64], weight: complex.Complex[f64] }
+up fn parts(alloc: mem.Allocator, top: []f64, bottom: []f64) -> []Part {
+    assert(top.len < bottom.len)
+    let places = roots(alloc, bottom)
+    defer mem.free_array[complex.Complex[f64]](alloc, places.ptr, places.len)
+    let under = mem.alloc_array[f64](alloc, bottom.len)[0..bottom.len - 1]
+    defer mem.free_array[f64](alloc, under.ptr, bottom.len)
+    slope(under, bottom)
+    let out = mem.alloc_array[Part](alloc, places.len)[0..places.len]
+    loop i, z in places { out[i] = Part { place: z, weight: at_complex(top, z).div(at_complex(under, z)) } }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+test use std.testing
+
+test "values, products, and back" {
+    let c = [2.0, -3.0, 0.5, 4.0, -1.0, 0.25, 1.5]
+    var (xs, ys) = ([0.0; 11], [0.0; 11])
+    loop i in 0..11 { xs[i] = i as f64 * 0.3 - 1.5 }
+    at_all(ys[..], c[..], xs[..])
+    loop i in 0..11 { assert(math.abs(ys[i] - at(c[..], xs[i])) < 1e-13) }
+    var (d, e) = ([0.0; 7], [0.0; 8])
+    slope(d[..], c[..])
+    area(e[..], c[..])
+    let (y, by) = at_both(c[..], 0.7)
+    assert(y == at(c[..], 0.7) && math.abs(by - at(d[0..6], 0.7)) < 1e-14)
+    slope(e[..], e[..])
+    loop i in 0..7 { assert(math.abs(e[i] - c[i]) < 1e-15) }
+    let b = [1.0, -2.0, 3.0]
+    var (p, q) = ([0.0; 9], [0.0; 7])
+    mul(p[..], c[..], b[..])
+    p[1] += 0.5
+    divide(q[..], p[..], b[..])
+    loop i in 0..7 { assert(math.abs(q[i] - c[i]) < 1e-13) }
+    assert(math.abs(p[0]) < 1e-13 && math.abs(p[1] - 0.5) < 1e-13)
+    var s = c
+    shift(s[..], 0.75)
+    assert(math.abs(at(s[..], 0.2) - at(c[..], 0.95)) < 1e-14)
+    var t: [7]f64 = [0.0; 7]
+    loop i in 0..7 { t[i] = at(c[..], xs[i]) }
+    through(t[..], xs[0..7])
+    loop i in 0..7 { assert(math.abs(t[i] - c[i]) < 1e-11) }
+    // (x - 1)(x - 2)(x + 3) and (x - 2)(x - 5)
+    var (u, v) = ([0.0; 4], [0.0; 3])
+    from_roots(u[..], [1.0, 2.0, -3.0][..])
+    from_roots(v[..], [2.0, 5.0][..])
+    assert(u[0] == 6.0 && u[1] == -7.0 && u[2] == 0.0 && u[3] == 1.0)
+    let both = gcd(u[..], v[..], 1e-12)
+    assert(both.len == 2 && math.abs(both[0] + 2.0) < 1e-12 && both[1] == 1.0)
+}
+
+test "the real ones" {
+    var r = rand.Rng.new(700)
+    loop turn in 0..40000 {
+        // Made from places, some of them twice.
+        var at_: [6]f64 = [0.0; 6]
+        loop i in 0..6 { at_[i] = math.round((r.next_f64() * 8.0 - 4.0) * 64.0) / 64.0 }
+        if turn % 4 == 0 { at_[1] = at_[0] }
+        loop i in 1..6 { loop j in 0..i { if at_[i] < at_[j] {
+            let x = at_[i]
+            at_[i] = at_[j]
+            at_[j] = x
+        } } }
+        var near = 1.0
+        loop i in 1..6 { if at_[i] > at_[i - 1] { near = math.min(near, at_[i] - at_[i - 1]) } }
+        var c: [7]f64 = [0.0; 7]
+        from_roots(c[..], at_[..])
+        var f = real(c)
+        // Every one is found, each as near as its neighbours let it be; twice there is once or two close together.
+        loop x in at_[..] {
+            var best = 1.0
+            loop y in f.list() { best = math.min(best, math.abs(x - y)) }
+            assert(best < 1e-5 && (near < 0.05 || turn % 4 == 0 || best < 1e-8))
+        }
+        loop i in 1..f.count { assert(f.at[i] > f.at[i - 1]) }
+        var g = between(c, -1.0, 1.0)
+        loop x in g.list() { assert(x >= -1.0 && x <= 1.0) }
+    }
+    // Two 2^-26 apart, which the plain formula sees as one.
+    let gap = math.ldexp(1.0, -26)
+    var two = real([1.0 - gap, -2.0 + gap, 1.0])
+    assert(two.count == 2 && two.at[0] == 1.0 - gap && two.at[1] == 1.0)
+    assert(real([1.0, 0.0, 1.0]).count == 0 && real([0.0, 0.0, 0.0]).count == 0 && real([1.0, 2.0, 0.0, 0.0, 0.0]).count == 1)
+    var big = real([-1e300, 0.0, 1e-300])
+    assert(big.count == 2 && math.abs(big.at[1] / 1e300 - 1.0) < 1e-15)
+    var small = real([6.0 as f32, -7.0, 0.0, 1.0])
+    assert(small.count == 3 && math.abs(small.at[0] + 3.0) < 1e-6 && math.abs(small.at[2] - 2.0) < 1e-6)
+    var triple = real([-1.0, 3.0, -3.0, 1.0])
+    assert(triple.count >= 1 && math.abs(triple.at[0] - 1.0) < 1e-5)
+}
+
+test "all of them" {
+    let alloc = &testing.alloc
+    var r = rand.Rng.new(701)
+    loop turn in 0..600 {
+        let n = [1, 2, 3, 6, 17, 60][turn % 6]
+        let c = mem.alloc_array[f64](alloc, n + 1)[0..n + 1]
+        defer mem.free_array[f64](alloc, c.ptr, c.len)
+        // Coefficients of every size.
+        loop i in 0..n + 1 { c[i] = (r.next_f64() - 0.5) * (if turn % 3 == 0 { math.exp(r.next_f64() * 40.0 - 20.0) } else { 1.0 }) }
+        if turn % 5 == 0 { c[0] = 0.0 }
+        let z = roots(alloc, c)
+        defer mem.free_array[complex.Complex[f64]](alloc, z.ptr, z.len)
+        assert(z.len == n)
+        loop i, x in z {
+            // As near 0 as what makes it up lets it be; and with its mirror.
+            var size = 0.0
+            loop k, y in c { size += math.abs(y) * math.pow(x.abs(), k as f64) }
+            assert(at_complex(c, x).abs() <= 1e-13 * size * n as f64)
+            var paired = x.im == 0.0
+            loop j, y in z { if j != i && y.re == x.re && y.im == -x.im { paired = true } }
+            assert(paired)
+        }
+    }
+    // (3 x + 1) / (x^2 - 1) = 2 / (x - 1) + 1 / (x + 1)
+    let p = parts(alloc, [1.0, 3.0][..], [-1.0, 0.0, 1.0][..])
+    defer mem.free_array[Part](alloc, p.ptr, p.len)
+    loop x in p { assert(math.abs(x.weight.re - (if x.place.re > 0.0 { 2.0 } else { 1.0 })) < 1e-15 && x.weight.im == 0.0) }
+}

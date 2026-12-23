@@ -9,7 +9,7 @@ import sys
 import time
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-PROGRAMS = ['tests/ui.str', 'tests/textarea.str', 'tests/window_app.str', 'tests/grapheme.str',
+PROGRAMS = ['kit/tests/ui.str', 'kit/tests/textarea.str', 'kit/tests/window_app.str', 'kit/tests/grapheme.str',
             'examples/self_full_compiler.str', 'examples/glyph_bench.str']
 
 
@@ -18,7 +18,7 @@ def check_ms(strata, program):
     best, ok = None, True
     for _ in range(3):
         start = time.perf_counter()
-        r = subprocess.run([strata, 'check', program], capture_output=True, text=True, cwd=REPO)
+        r = subprocess.run([strata, 'check', program], capture_output=True, encoding='utf-8', errors='replace', cwd=REPO)
         ms = (time.perf_counter() - start) * 1000
         best = ms if best is None else min(best, ms)
         ok = ok and r.returncode == 0

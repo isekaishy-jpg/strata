@@ -1,0 +1,647 @@
+//! The least cost within limits, where both are straight or the cost is a bowl (*linear* and *quadratic programming*), and some numbers may
+//! have to be whole: mixtures, plans, what to pack, the pose that breaks no rule and strays least.
+//!
+//!     var p = program.Program.new(alloc, 2)                       // two numbers, from 0 on
+//!     defer p.free()
+//!     p.cost[0] = -3.0                                            // 3 x + 2 y is to be the greatest
+//!     p.cost[1] = -2.0
+//!     p.rule([1.0, 1.0][..], -math.INF, 4.0)                      // x + y <= 4
+//!     p.rule([1.0, 3.0][..], -math.INF, 6.0)
+//!     p.hi[0] = 3.0                                               // x <= 3
+//!     if p.solve(1000) == program.End.Best { p.x ... p.value }
+//!
+//! For hundreds of numbers and rules, not millions: each rule is kept in full. Whole numbers are searched for by halving ranges, which may
+//! take very long with more than some tens of them.
+
+use std.math
+use std.mem
+use std.vec
+
+/// How it ended.
+up type End =
+    /// `x` is the best there is.
+    | Best
+    /// No `x` keeps all rules.
+    | Impossible
+    /// It gets better without end: a limit is missing.
+    | Endless
+    /// Not all could be looked at. `x` is the best so far if `value` is not infinite.
+    | Spent
+
+/// `cost`, `lo`, `hi` and `whole` hold one for each number, and may be set as liked before `solve` and between two. At first there is no
+/// cost, and each number goes from 0 on.
+up type Program = {
+    alloc: mem.Allocator,
+    cost: []f64,
+    lo: []f64,
+    hi: []f64,
+    whole: []bool,
+    /// After `solve`.
+    x: []f64,
+    value: f64,
+    /// By how much the value would change for each 1 by which the limit that holds a rule went up; 0 for rules that hold nothing up. Not
+    /// with whole numbers.
+    price: vec.Vec[f64],
+    // The bowl, in full, and each rule: its numbers one after the other, and its limits.
+    bowl: vec.Vec[f64],
+    rules: vec.Vec[f64],
+    limits: vec.Vec[[2]f64],
+}
+
+fn dot(a: ^f64, b: ^f64, n: i64) -> f64 {
+    var (s, t) = ([0.0; 4], [0.0; 4])
+    var i = 0
+    loop i + 8 <= n {
+        let (x, y) = (^a[i] as ^[4]f64, ^b[i] as ^[4]f64)
+        s = math.fma(x[0], y[0], s)
+        t = math.fma(x[1], y[1], t)
+        i += 8
+    }
+    s += t
+    var rest = 0.0
+    loop i < n {
+        rest += a[i] * b[i]
+        i += 1
+    }
+    return s[0] + s[1] + (s[2] + s[3]) + rest
+}
+fn add(out: ^f64, by: f64, a: ^f64, n: i64) { loop i in 0..n { out[i] = math.fma(by, a[i], out[i]) } }
+
+// What is worked on: the nearest place to 0 that keeps all rules, in a space turned and stretched so that the cost is that distance (Goldfarb
+// and Idnani's, by the rules that hold it: `on`, of which there are never more than `n` and one).
+type Work = {
+    n: i64,
+    // All rules, those of single numbers first, each of length 1 in that space, and what each was divided by.
+    k: i64,
+    rows: ^f64,
+    size: ^f64,
+    lo: ^f64,
+    hi: ^f64,
+    // How far the space's 0 lies from the true one, by rule, and in itself.
+    shift: ^f64,
+    away: ^f64,
+    // The way back, upper half; null if the space is only shifted.
+    back: ^f64,
+    u: ^f64,
+    // Which rules hold, on which side (1 the upper), how strongly; and what they come to with each other, taken apart.
+    count: i64,
+    on: ^i64,
+    side: ^i64,
+    force: ^f64,
+    next: ^f64,
+    l: ^f64,
+    d: ^f64,
+    held: ^bool,
+    // Whether the first `n` rules are the numbers themselves, as they are without a bowl.
+    plain: bool,
+}
+
+// Rule `k` of a place, and adding it to one.
+fn Work.along(w: *Work, k: i64, v: ^f64) -> f64 { return if w.plain && k < w.n { v[k] } else { dot(^w.rows[k * w.n], v, w.n) } }
+fn Work.push(w: *Work, k: i64, by: f64, v: ^f64) { if w.plain && k < w.n { v[k] += by } else { add(v, by, ^w.rows[k * w.n], w.n) } }
+fn Work.limit(w: *Work, k: i64, side: i64) -> f64 { return (if side > 0 { w.hi[k] } else { w.lo[k] }) + w.shift[k] }
+
+// Holds rule `k` from now on. False if it points where those held already do.
+fn Work.hold(w: *Work, k: i64, side: i64) -> bool {
+    let c = w.count
+    let (row, wide) = (^w.rows[k * w.n], w.n + 1)
+    let l = ^w.l[c * wide]
+    var d = 1.0
+    loop i in 0..c {
+        let y = w.along(w.on[i], row) - dot(^w.l[i * wide], l, i)
+        l[i] = y
+    }
+    loop i in 0..c {
+        let y = l[i]
+        l[i] = y / w.d[i]
+        d -= y * l[i]
+    }
+    w.on[c] = k
+    w.side[c] = side
+    w.force[c] = 0.0
+    w.held[k] = true
+    let free = d > 1e-11
+    w.d[c] = if free { d } else { 0.0 }
+    w.count += 1
+    return free
+}
+fn Work.let_go(w: *Work, i: i64) {
+    let (c, wide) = (w.count, w.n + 1)
+    w.held[w.on[i]] = false
+    // What it had to do with those after it goes into them.
+    var e = w.d[i]
+    let t = w.next
+    loop j in i + 1..c { t[j] = w.l[j * wide + i] }
+    loop j in i + 1..c {
+        let (p, was) = (t[j], w.d[j])
+        let d = was + e * p * p
+        let b = if d > 0.0 { e * p / d } else { 0.0 }
+        e = if d > 0.0 { e * was / d } else { e }
+        loop q in j + 1..c {
+            let r = ^w.l[q * wide]
+            t[q] -= p * r[j]
+            r[j] += b * t[q]
+        }
+        w.d[j] = d
+    }
+    loop j in i + 1..c {
+        let (from, to) = (^w.l[j * wide], ^w.l[(j - 1) * wide])
+        loop q in 0..i { to[q] = from[q] }
+        loop q in i + 1..j { to[q - 1] = from[q] }
+        w.d[j - 1] = w.d[j]
+        w.on[j - 1] = w.on[j]
+        w.side[j - 1] = w.side[j]
+        w.force[j - 1] = w.force[j]
+    }
+    w.count -= 1
+}
+// Takes apart anew what holds, against digits lost on the way.
+fn Work.afresh(w: *Work) {
+    let c = w.count
+    w.count = 0
+    loop i in 0..c {
+        let f = w.force[i]
+        w.held[w.on[i]] = false
+        if w.hold(w.on[i], w.side[i]) { w.force[w.count - 1] = f } else {
+            w.count -= 1
+            w.held[w.on[i]] = false
+        }
+    }
+}
+
+// How far force `i` may go toward `way`: past 0 only if both sides are one.
+fn Work.goes(w: *Work, i: i64, way: f64) -> f64 {
+    let k = w.on[i]
+    if w.lo[k] == w.hi[k] || way * w.side[i] as f64 >= 0.0 { return math.INF }
+    return math.max(-w.force[i] / way, 0.0)
+}
+
+// The nearest place. `End.Best`, `End.Impossible`, or `End.Spent` if it goes round and round.
+fn Work.settle(w: *Work) -> End {
+    var (free, fresh) = (true, false)
+    let wide = w.n + 1
+    loop _ in 0..50 * (w.k + w.n) + 1000 {
+        let c = w.count
+        if free {
+            // The forces that bring all held to their limits.
+            loop i in 0..c { w.next[i] = -w.limit(w.on[i], w.side[i]) - dot(^w.l[i * wide], w.next, i) }
+            loop i in 0..c { w.next[i] /= w.d[i] }
+            var i = c - 1
+            loop i > 0 {
+                add(w.next, -w.next[i], ^w.l[i * wide], i)
+                i -= 1
+            }
+            var (least, which) = (1.0, -1)
+            loop j in 0..c {
+                let way = w.next[j] - w.force[j]
+                let k = w.on[j]
+                if w.lo[k] == w.hi[k] || w.next[j] * w.side[j] as f64 >= 0.0 { continue }
+                let t = w.goes(j, way)
+                if t < least || which < 0 {
+                    least = math.min(t, 1.0)
+                    which = j
+                }
+            }
+            loop j in 0..c { w.force[j] = if which < 0 { w.next[j] } else { w.force[j] + least * (w.next[j] - w.force[j]) } }
+            if which >= 0 {
+                w.let_go(which)
+                continue
+            }
+            mem.zero_bytes(w.u as ^u8, w.n * 8)
+            loop j in 0..c { w.push(w.on[j], -w.force[j], w.u) }
+            // The rule most broken.
+            var (worst, side, by, slack) = (-1, 0, 0.0, 0.0)
+            loop k in 0..w.k {
+                if w.held[k] || w.lo[k] == -math.INF && w.hi[k] == math.INF { continue }
+                let y = w.along(k, w.u)
+                let (over, under) = (y - w.limit(k, 1), w.limit(k, -1) - y)
+                let near = 1e-10 * (1.0 + math.abs(y))
+                if over > near && over > by {
+                    worst = k
+                    side = 1
+                    by = over
+                }
+                if under > near && under > by {
+                    worst = k
+                    side = -1
+                    by = under
+                }
+            }
+            if worst < 0 {
+                loop j in 0..c { slack = math.max(slack, math.abs(w.along(w.on[j], w.u) - w.limit(w.on[j], w.side[j])) / (1.0 + math.abs(w.limit(w.on[j], w.side[j])))) }
+                if slack <= 1e-9 || fresh { return End.Best }
+                w.afresh()
+                fresh = true
+                continue
+            }
+            free = w.hold(worst, side)
+            continue
+        }
+        // The last one says nothing new of the direction but asks for more: shift force to it from the others until one of them lets go.
+        let last = c - 1
+        w.next[last] = w.side[last] as f64
+        loop i in 0..last { w.next[i] = -w.next[last] * w.l[last * wide + i] }
+        var i = last - 1
+        loop i > 0 {
+            add(w.next, -w.next[i], ^w.l[i * wide], i)
+            i -= 1
+        }
+        var (least, which) = (math.INF, -1)
+        loop j in 0..last {
+            if math.abs(w.next[j]) < 1e-11 { continue }
+            let t = w.goes(j, w.next[j])
+            if t < least {
+                least = t
+                which = j
+            }
+        }
+        if which < 0 { return End.Impossible }
+        loop j in 0..c { w.force[j] += least * w.next[j] }
+        w.let_go(which)
+        free = w.d[w.count - 1] > 1e-11
+        if !free && w.count == 1 { return End.Impossible }
+    }
+    return End.Spent
+}
+
+up fn Program.new(alloc: mem.Allocator, n: i64) -> Program {
+    let numbers = mem.alloc_array[f64](alloc, 4 * n)
+    let whole = mem.alloc_array[bool](alloc, n)
+    loop i in 0..n {
+        numbers[i] = 0.0
+        numbers[n + i] = 0.0
+        numbers[2 * n + i] = math.INF
+        numbers[3 * n + i] = 0.0
+        whole[i] = false
+    }
+    return Program { alloc, cost: numbers[0..n], lo: numbers[n..2 * n], hi: numbers[2 * n..3 * n], x: numbers[3 * n..4 * n], whole: whole[0..n], value: 0.0,
+        price: vec.Vec.new[f64](alloc), bowl: vec.Vec.new[f64](alloc), rules: vec.Vec.new[f64](alloc), limits: vec.Vec.new[[2]f64](alloc) }
+}
+up fn Program.free(p: *Program) {
+    mem.free_array[f64](p.alloc, p.cost.ptr, 4 * p.cost.len)
+    mem.free_array[bool](p.alloc, p.whole.ptr, p.whole.len)
+    p.price.free()
+    p.bowl.free()
+    p.rules.free()
+    p.limits.free()
+}
+/// From now on `row . x` must lie from `lo` to `hi`; equal limits make it that number, infinite ones none. Gives the rule's number, from 0,
+/// for `price`.
+up fn Program.rule(p: *Program, row: []f64, lo: f64, hi: f64) -> i64 {
+    assert(row.len == p.cost.len)
+    p.rules.extend(row)
+    p.limits.push([lo, hi])
+    return p.limits.len - 1
+}
+/// Adds `by * x[i] * x[j]` to the cost. All these together must make a bowl, or at least a trough: no direction may bend down.
+up fn Program.bend(p: *Program, i: i64, j: i64, by: f64) {
+    let n = p.cost.len
+    loop p.bowl.len < n * n { p.bowl.push(0.0) }
+    p.bowl.ptr[i * n + j] += by
+    p.bowl.ptr[j * n + i] += by
+}
+
+fn Program.cost_at(p: *Program, x: ^f64) -> f64 {
+    let n = p.cost.len
+    var y = dot(p.cost.ptr, x, n)
+    if p.bowl.len > 0 { loop i in 0..n { y += 0.5 * x[i] * dot(^p.bowl.ptr[i * n], x, n) } }
+    return y
+}
+
+// Makes the space for a cost `by` times as great, to which the distance from where one is is added: that makes every bowl round enough, and
+// going there again and again leads to the best place itself. False if the bowl bends down.
+fn Program.space(p: *Program, w: *Work, by: f64) -> bool {
+    let (n, m) = (p.cost.len, p.limits.len)
+    if p.bowl.len > 0 {
+        // upper' upper = by * bowl + 1, row by row, then turned about in place.
+        let r = w.back
+        loop i in 0..n { loop j in 0..n { r[i * n + j] = by * p.bowl.ptr[i * n + j] + (if i == j { 1.0 } else { 0.0 }) } }
+        loop i in 0..n {
+            let a = ^r[i * n]
+            if !(a[i] > 0.5) { return false }
+            let s = 1.0 / math.sqrt(a[i])
+            loop j in i..n { a[j] *= s }
+            loop q in i + 1..n { add(^r[q * n + q], -a[q], ^a[q], n - q) }
+        }
+        var i = n - 1
+        loop i >= 0 {
+            let a = ^r[i * n]
+            let s = 1.0 / a[i]
+            let t = w.next
+            loop j in i + 1..n {
+                t[j] = a[j]
+                a[j] = 0.0
+            }
+            loop q in i + 1..n { add(^a[q], -t[q] * s, ^r[q * n + q], n - q) }
+            a[i] = s
+            loop j in 0..i { a[j] = 0.0 }
+            i -= 1
+        }
+    }
+    loop k in 0..w.k {
+        let row = ^w.rows[k * n]
+        mem.zero_bytes(row as ^u8, n * 8)
+        if p.bowl.len == 0 {
+            if k < n { row[k] = 1.0 } else { mem.copy_bytes(row as ^u8, ^p.rules.ptr[(k - n) * n] as ^u8, n * 8) }
+        } else if k < n { mem.copy_bytes(row as ^u8, ^w.back[k * n] as ^u8, n * 8) } else {
+            let a = ^p.rules.ptr[(k - n) * n]
+            loop i in 0..n { if a[i] != 0.0 { add(^row[i], a[i], ^w.back[i * n + i], n - i) } }
+        }
+        let size = math.sqrt(dot(row, row, n))
+        w.size[k] = if size > 0.0 { size } else { 1.0 }
+        loop i in 0..n { row[i] /= w.size[k] }
+    }
+    return true
+}
+
+// The best with all numbers free to be broken ones, from `x` on, within `lo` and `hi`. What holds is kept from the last time.
+fn Program.smooth(p: *Program, w: *Work, lo: ^f64, hi: ^f64, x: ^f64, by: *f64) -> End {
+    let (n, m) = (p.cost.len, p.limits.len)
+    var most = 0.0
+    loop i in 0..n { most = math.max(most, math.abs(p.cost[i])) }
+    let one = w.away
+    // A step this far to begin with, for a cost whose greatest is 1.
+    let first = by.* == 0.0
+    if first { by.* = 1000.0 / (if most > 0.0 { most } else { 1.0 }) }
+    if first && !p.space(w, by.*) { return End.Endless }
+    loop k in 0..w.k {
+        let l = if k < n { [lo[k], hi[k]] } else { p.limits.ptr[k - n] }
+        if l[0] > l[1] { return End.Impossible }
+        w.lo[k] = l[0] / w.size[k]
+        w.hi[k] = l[1] / w.size[k]
+    }
+    // A limit may have gone since it held.
+    var i = 0
+    loop i < w.count {
+        let k = w.on[i]
+        if w.lo[k] != w.hi[k] && w.force[i] != 0.0 { w.side[i] = if w.force[i] > 0.0 { 1 } else { -1 } }
+        if math.is_finite(if w.side[i] > 0 { w.hi[k] } else { w.lo[k] }) { i += 1 } else { w.let_go(i) }
+    }
+    loop round in 0..60 {
+        // Where the cost alone would lead, seen from the space's 0.
+        loop i in 0..n { w.next[i] = by.* * p.cost[i] - x[i] }
+        if p.bowl.len > 0 {
+            mem.zero_bytes(one as ^u8, n * 8)
+            loop i in 0..n { add(^one[i], w.next[i], ^w.back[i * n + i], n - i) }
+        } else { mem.copy_bytes(one as ^u8, w.next as ^u8, n * 8) }
+        loop k in 0..w.k { w.shift[k] = w.along(k, one) }
+        let end = w.settle()
+        if end != End.Best { return end }
+        var (moved, size) = (0.0, 0.0)
+        let step = w.next
+        loop i in 0..n { w.u[i] -= one[i] }
+        loop i in 0..n {
+            let z = if p.bowl.len > 0 { dot(^w.back[i * n + i], ^w.u[i], n - i) } else { w.u[i] }
+            step[i] = z - x[i]
+            x[i] = z
+            moved = math.max(moved, math.abs(step[i]))
+            size = math.max(size, math.abs(z))
+        }
+        if moved <= 1e-9 * (1.0 + size) { return End.Best }
+        // On and on, if nothing ahead ever stops it and the cost falls all the way.
+        var on = dot(p.cost.ptr, step, n) < -1e-9 * most * moved
+        if on && p.bowl.len > 0 { loop i in 0..n { if math.abs(dot(^p.bowl.ptr[i * n], step, n)) * by.* > 1e-7 * moved { on = false } } }
+        loop k in 0..w.k {
+            if !on { break }
+            let y = if k < n { step[k] } else { dot(^p.rules.ptr[(k - n) * n], step, n) }
+            let near = 1e-9 * moved * w.size[k]
+            if y > near && w.hi[k] != math.INF || y < -near && w.lo[k] != -math.INF { on = false }
+        }
+        if on { return End.Endless }
+        if round % 4 == 3 {
+            // Slow going: longer steps.
+            by.* *= 30.0
+            if p.bowl.len > 0 {
+                if !p.space(w, by.*) { return End.Endless }
+                loop k in 0..w.k {
+                    let l = if k < n { [lo[k], hi[k]] } else { p.limits.ptr[k - n] }
+                    w.lo[k] = l[0] / w.size[k]
+                    w.hi[k] = l[1] / w.size[k]
+                }
+                loop i in 0..w.count { w.force[i] = if w.side[i] > 0 { 1e-300 } else { -1e-300 } }
+                w.afresh()
+            }
+        }
+    }
+    return End.Spent
+}
+
+/// Finds the best `x`, to some nine digits, and says how it ended. `most` is how many ranges of the whole numbers to look at, at most; without any it says
+/// nothing. A cost that bends down somewhere ends as `Endless`, limits or not.
+up fn Program.solve(p: *Program, most: i64) -> End {
+    let (n, m) = (p.cost.len, p.limits.len)
+    let k = n + m
+    let wide = n + 1
+    let floats = k * n + 5 * k + 3 * n + 4 * wide + wide * wide + (if p.bowl.len > 0 { n * n } else { 0 })
+    let room = mem.alloc_array[f64](p.alloc, floats)
+    defer mem.free_array[f64](p.alloc, room, floats)
+    let ints = mem.alloc_array[i64](p.alloc, 2 * wide)
+    defer mem.free_array[i64](p.alloc, ints, 2 * wide)
+    let held = mem.alloc_array[bool](p.alloc, k)
+    defer mem.free_array[bool](p.alloc, held, k)
+    loop i in 0..k { held[i] = false }
+    let a = ^room[k * n]
+    let b = ^a[5 * k]
+    let c = ^b[3 * n]
+    var w = Work { n, k, rows: room, size: a, lo: ^a[k], hi: ^a[2 * k], shift: ^a[3 * k], away: b, back: ^c[4 * wide + wide * wide], u: ^b[n],
+        count: 0, on: ints, side: ^ints[wide], force: c, next: ^c[wide], l: ^c[4 * wide], d: ^c[2 * wide], held, plain: p.bowl.len == 0 }
+    let x = ^b[2 * n]
+    loop i in 0..n { x[i] = math.clamp(0.0, p.lo[i], math.max(p.lo[i], p.hi[i])) }
+    p.price.clear()
+    loop _ in 0..m { p.price.push(0.0) }
+    p.value = math.INF
+    var by = 0.0
+    var any = false
+    loop i in 0..n { if p.whole[i] { any = true } }
+    if !any {
+        let end = p.smooth(&w, p.lo.ptr, p.hi.ptr, x, &by)
+        if end == End.Best {
+            loop i in 0..n { p.x[i] = math.clamp(x[i], p.lo[i], p.hi[i]) }
+            p.value = p.cost_at(p.x.ptr)
+            loop i in 0..w.count { if w.on[i] >= n { p.price.ptr[w.on[i] - n] = -w.force[i] / (w.size[w.on[i]] * by) } }
+        }
+        return end
+    }
+    // Ranges still to look at, the last one first: both limits of every number, and what the wider range came to.
+    let one = 2 * n + 1
+    var todo = vec.Vec.new[f64](p.alloc)
+    defer todo.free()
+    let now = mem.alloc_array[f64](p.alloc, one)
+    defer mem.free_array[f64](p.alloc, now, one)
+    loop i in 0..n { todo.push(if p.whole[i] { math.ceil(p.lo[i] - 1e-9) } else { p.lo[i] }) }
+    loop i in 0..n { todo.push(if p.whole[i] { math.floor(p.hi[i] + 1e-9) } else { p.hi[i] }) }
+    todo.push(-math.INF)
+    var looked = 0
+    loop todo.len > 0 {
+        let from = todo.len - one
+        mem.copy_bytes(now as ^u8, ^todo.ptr[from] as ^u8, one * 8)
+        todo.truncate(from)
+        let enough = p.value - 1e-9 * (1.0 + math.abs(p.value))
+        if p.value < math.INF && now[2 * n] >= enough { continue }
+        if looked >= most { return End.Spent }
+        looked += 1
+        let end = p.smooth(&w, now, ^now[n], x, &by)
+        if end == End.Impossible { continue }
+        if end != End.Best { return end }
+        let y = p.cost_at(x)
+        if p.value < math.INF && y >= enough { continue }
+        // The one furthest from whole.
+        var (which, off) = (-1, 1e-7)
+        loop i in 0..n {
+            let d = math.abs(x[i] - math.round(x[i]))
+            if p.whole[i] && d > off {
+                which = i
+                off = d
+            }
+        }
+        if which < 0 {
+            loop i in 0..n { p.x[i] = if p.whole[i] { math.round(x[i]) } else { math.clamp(x[i], now[i], now[n + i]) } }
+            p.value = p.cost_at(p.x.ptr)
+            continue
+        }
+        // The nearer half is looked at first.
+        let (low, z) = (math.floor(x[which]), x[which])
+        now[2 * n] = y
+        loop half in 0..2 {
+            let upper = (half == 1) == (z - low > 0.5)
+            let (l, h) = (now[which], now[n + which])
+            if upper { now[which] = low + 1.0 } else { now[n + which] = low }
+            todo.extend(now[0..one])
+            now[which] = l
+            now[n + which] = h
+        }
+    }
+    return if p.value < math.INF { End.Best } else { End.Impossible }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use std.rand
+
+test "a plan, its prices, and what cannot be" {
+    var p = Program.new(&testing.alloc, 2)
+    defer p.free()
+    p.cost[0] = -3.0
+    p.cost[1] = -2.0
+    _ = p.rule([1.0, 1.0][..], -math.INF, 4.0)
+    _ = p.rule([1.0, 3.0][..], -math.INF, 6.0)
+    p.hi[0] = 3.0
+    assert(p.solve(0) == End.Best && math.abs(p.x[0] - 3.0) < 1e-9 && math.abs(p.x[1] - 1.0) < 1e-9 && math.abs(p.value + 11.0) < 1e-8)
+    // One more than 4 would let y go up; x is stopped by its own limit. Here both rules meet, so the price goes to either.
+    assert(p.price.ptr[0] <= 1e-9 && p.price.ptr[1] <= 1e-9)
+    p.hi[0] = 2.0
+    assert(p.solve(0) == End.Best && math.abs(p.x[1] - 4.0 / 3.0) < 1e-9 && math.abs(p.price.ptr[1] + 2.0 / 3.0) < 1e-9 && p.price.ptr[0] == 0.0)
+    _ = p.rule([1.0, 0.0][..], 5.0, math.INF)
+    assert(p.solve(0) == End.Impossible)
+    var q = Program.new(&testing.alloc, 2)
+    defer q.free()
+    q.cost[0] = -1.0
+    _ = q.rule([1.0, -1.0][..], -math.INF, 2.0)
+    assert(q.solve(0) == End.Endless)
+    q.hi[1] = 7.0
+    assert(q.solve(0) == End.Best && math.abs(q.x[0] - 9.0) < 1e-9)
+}
+test "bowls" {
+    // The nearest to (1, 2.5) under five lines, from a textbook: (1.4, 1.7).
+    var p = Program.new(&testing.alloc, 2)
+    defer p.free()
+    p.bend(0, 0, 1.0)
+    p.bend(1, 1, 1.0)
+    p.cost[0] = -2.0
+    p.cost[1] = -5.0
+    _ = p.rule([1.0, -2.0][..], -2.0, math.INF)
+    _ = p.rule([-1.0, -2.0][..], -6.0, math.INF)
+    _ = p.rule([-1.0, 2.0][..], -2.0, math.INF)
+    assert(p.solve(0) == End.Best && math.abs(p.x[0] - 1.4) < 1e-9 && math.abs(p.x[1] - 1.7) < 1e-9 && math.abs(p.value + 6.45) < 1e-8)
+    // A trough: only x + y costs, and it must be 1.
+    var q = Program.new(&testing.alloc, 3)
+    defer q.free()
+    q.bend(0, 0, 1.0)
+    q.bend(0, 1, 2.0)
+    q.bend(1, 1, 1.0)
+    q.cost[2] = 1.0
+    _ = q.rule([1.0, 1.0, 1.0][..], 1.0, 1.0)
+    assert(q.solve(0) == End.Best && math.abs(q.x[0] + q.x[1] - 0.5) < 1e-8 && math.abs(q.value - 0.75) < 1e-8)
+    // One that bends down.
+    var r = Program.new(&testing.alloc, 1)
+    defer r.free()
+    r.bend(0, 0, -1.0)
+    assert(r.solve(0) == End.Endless)
+}
+test "whole numbers, against all ways" {
+    var r = rand.Rng.new(11)
+    loop round in 0..60 {
+        let n = r.next_range(3, 10)
+        var p = Program.new(&testing.alloc, n)
+        var row: [10]f64 = [0.0; 10]
+        var other: [10]f64 = [0.0; 10]
+        loop i in 0..n {
+            p.whole[i] = true
+            p.hi[i] = 1.0
+            p.cost[i] = -(r.next_range(1, 30) as f64)
+            row[i] = r.next_range(1, 20) as f64
+            other[i] = r.next_range(1, 20) as f64
+        }
+        let (a, b) = (r.next_range(10, 60) as f64, r.next_range(10, 60) as f64)
+        _ = p.rule(row[0..n], -math.INF, a)
+        _ = p.rule(other[0..n], -math.INF, b)
+        var best = 0.0
+        loop s in 0..1 << n {
+            var (x, y, z) = (0.0, 0.0, 0.0)
+            loop i in 0..n { if ((s >> i) & 1) == 1 {
+                x += row[i]
+                y += other[i]
+                z += p.cost[i]
+            } }
+            if x <= a && y <= b { best = math.min(best, z) }
+        }
+        assert(p.solve(10000) == End.Best && math.abs(p.value - best) < 1e-9)
+        p.free()
+    }
+}
+// What a best place must show: all rules kept, and the cost held by rules that push the right way.
+test "made-up ones, checked by what a best place must be" {
+    var r = rand.Rng.new(4)
+    loop round in 0..300 {
+        let (n, m) = (r.next_range(1, 12), r.next_range(0, 16))
+        var p = Program.new(&testing.alloc, n)
+        // A place that keeps all rules, so that there is one.
+        var z: [12]f64 = [0.0; 12]
+        loop i in 0..n {
+            z[i] = r.next_range(-5, 5) as f64
+            p.lo[i] = z[i] - r.next_range(0, 4) as f64
+            p.hi[i] = z[i] + r.next_range(0, 4) as f64
+            p.cost[i] = r.next_range(-9, 9) as f64
+        }
+        if (round & 1) == 1 { loop _ in 0..n / 2 + 1 {
+            // Squares of sums, some directions left flat.
+            var s: [12]f64 = [0.0; 12]
+            loop i in 0..n { s[i] = r.next_range(-2, 2) as f64 }
+            loop i in 0..n { loop j in 0..n { p.bend(i, j, 0.5 * s[i] * s[j]) } }
+        } }
+        loop _ in 0..m {
+            var (row, y) = ([0.0; 12], 0.0)
+            loop i in 0..n {
+                row[i] = r.next_range(-3, 3) as f64
+                y += row[i] * z[i]
+            }
+            _ = p.rule(row[0..n], if r.next_bool() { y - r.next_range(0, 3) as f64 } else { -math.INF }, y + r.next_range(0, 3) as f64)
+        }
+        assert(p.solve(0) == End.Best)
+        var slope: [12]f64 = [0.0; 12]
+        loop i in 0..n { slope[i] = p.cost[i] + (if p.bowl.len > 0 { dot(^p.bowl.ptr[i * n], p.x.ptr, n) } else { 0.0 }) }
+        loop k in 0..m {
+            let y = dot(^p.rules.ptr[k * n], p.x.ptr, n)
+            let (l, price) = (p.limits.ptr[k], p.price.ptr[k])
+            assert(y >= l[0] - 1e-7 && y <= l[1] + 1e-7)
+            assert(price == 0.0 || price < 0.0 && math.abs(y - l[1]) < 1e-7 || price > 0.0 && math.abs(y - l[0]) < 1e-7)
+            loop i in 0..n { slope[i] -= price * p.rules.ptr[k * n + i] }
+        }
+        // What is left pushes only against the numbers' own limits.
+        loop i in 0..n { assert(math.abs(slope[i]) < 1e-6 || slope[i] > 0.0 && p.x[i] < p.lo[i] + 1e-7 || slope[i] < 0.0 && p.x[i] > p.hi[i] - 1e-7) }
+        p.free()
+    }
+}

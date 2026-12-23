@@ -1,4 +1,5 @@
 //! Owned UTF-8 editing buffer. Multiline mode preserves the source's hard breaks.
+use kit.ds.history
 use kit.text.font
 use kit.text.blocks
 use kit.text.lines
@@ -115,31 +116,23 @@ up fn data_of(owner: *Entry) -> ^u8 {
     }
     return p
 }
-type History = { entries: [32]Entry = [Entry {}; 32], count: i64 = 0 }
-
 // An entry's bytes: the removed ones, then the inserted ones, in one block of that size.
-fn free_entry(alloc: mem.Allocator, e: Entry) {
+fn free_entry(e: *Entry, alloc: mem.Allocator) {
     let data = e.data
     if data != null { mem.free_array[u8](alloc, data, e.removed + e.inserted) }
 }
-fn History.clear(self: *History, alloc: mem.Allocator) {
-    loop i in 0..self.count { free_entry(alloc, self.entries[i]) }
-    self.count = 0
-}
-fn History.push(self: *History, alloc: mem.Allocator, entry: Entry) {
-    if self.count == 32 {
-        free_entry(alloc, self.entries[0])
-        loop i in 0..31 { self.entries[i] = self.entries[i + 1] }
-        self.count -= 1
-    }
-    self.entries[self.count] = entry
-    self.count += 1
+
+// The last 32 edits.
+fn no_edits(alloc: mem.Allocator) -> history.History[Entry] {
+    var past = history.History.new[Entry](alloc, 32)
+    past.on_drop = free_entry
+    return past
 }
 
 /// An editable document with undo, its text, history and line index in memory from the
 /// allocator it is made with.
 up type Editor = {
-    value: Value, past: History = History {}, future: History = History {},
+    value: Value, past: history.History[Entry],
     index: lines.Index,
     capacity: i64 = 0, composing: bool = false, preview: Value, has_preview: bool = false,
     multiline: bool = false, revision: i64 = 0,
@@ -150,7 +143,7 @@ up type Editor = {
 /// An empty editor, multiline or a single line, whose memory will come from `alloc`.
 up fn Editor.new(alloc: mem.Allocator, multiline: bool) -> Editor {
     return Editor {
-        value: Value.new(alloc), index: lines.Index.new(alloc), preview: Value.new(alloc),
+        value: Value.new(alloc), past: no_edits(alloc), index: lines.Index.new(alloc), preview: Value.new(alloc),
         multiline: multiline, alloc: alloc,
     }
 }
@@ -222,8 +215,7 @@ up fn Editor.free(self: *Editor) {
     self.index.free()
     release(&self.value)
     self.capacity = 0
-    self.past.clear(self.alloc)
-    self.future.clear(self.alloc)
+    self.past.free()
     changed(self, Unchanged {})
 }
 up fn Editor.display(self: *Editor) -> *Value {
@@ -332,6 +324,8 @@ up fn Editor.replace_range(editor: *Editor, start: i64, end: i64, s: str) -> boo
     if start == end && s.len == 0 { return false }
     let v = &editor.value
     if !valid_edit(v, start, end, s, editor.multiline) { return false }
+    // Whether the edit can be kept is known before it is made.
+    let _ = editor.past.try_reserve() catch { return false }
     let removed = end - start
     let buf = store.array[u8](editor.alloc, removed + s.len)
     if buf == null { return false }
@@ -347,8 +341,7 @@ up fn Editor.replace_range(editor: *Editor, start: i64, end: i64, s: str) -> boo
     }
     collapse_after(v, start + entry.inserted)
     changed(editor, entry.shared)
-    editor.future.clear(editor.alloc)
-    editor.past.push(editor.alloc, entry)
+    editor.past.add(entry)
     clear_preview(editor)
     return true
 }
@@ -356,10 +349,16 @@ up fn Editor.insert(self: *Editor, s: str) -> bool {
     return self.replace_range(self.value.start(), self.value.end(), s)
 }
 
-fn replay(e: *Editor, source: *History, dest: *History, forward: bool) -> bool {
-    if source.count == 0 { return false }
-    var entry = source.entries[source.count - 1]
-    if !apply_entry(e, &entry, forward) { return false }
+fn replay(e: *Editor, forward: bool) -> bool {
+    let step = if forward { e.past.redo() } else { e.past.undo() }
+    if step == null { return false }
+    // Every edit is a step of its own.
+    let entry = &step[0]
+    if !apply_entry(e, entry, forward) {
+        // Nothing changed, so the step is still to be taken.
+        let _ = if forward { e.past.undo() } else { e.past.redo() }
+        return false
+    }
     // Save the selection as it stands when undo/redo is invoked, including subsequent navigation.
     let anchor = e.value.anchor
     let caret = e.value.caret
@@ -370,14 +369,12 @@ fn replay(e: *Editor, source: *History, dest: *History, forward: bool) -> bool {
     entry.anchor = anchor
     entry.caret = caret
     entry.upstream = upstream
-    source.count -= 1
-    dest.push(e.alloc, entry)
     changed(e, entry.shared)
     clear_preview(e)
     return true
 }
-up fn Editor.undo(self: *Editor) -> bool { return replay(self, &self.past, &self.future, false) }
-up fn Editor.redo(self: *Editor) -> bool { return replay(self, &self.future, &self.past, true) }
+up fn Editor.undo(self: *Editor) -> bool { return replay(self, false) }
+up fn Editor.redo(self: *Editor) -> bool { return replay(self, true) }
 up fn Editor.select_all(self: *Editor) {
     self.value.anchor = 0
     self.value.caret = self.value.length()

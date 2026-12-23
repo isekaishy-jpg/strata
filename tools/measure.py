@@ -8,17 +8,27 @@
 What is measured (`tests/measure/`):
 
   kernels   Nine loops, a few small shapes and four loops that work a word at a time,
-            beside the same work in Rust (`rustc -C opt-level=3`, for a plain x86-64 and for
-            x86-64-v3: `rust v3`), C (`clang -O3`), Zig (`-O ReleaseFast`, a plain x86-64) and
-            CPython, whose rows do a part of the work, scaled (`kernels.py`). Milliseconds,
-            nanoseconds for the shapes. A compiler that is not found leaves its column out.
+            beside the same work in Rust (`rustc -C opt-level=3`), C (`clang -O3`) and Zig
+            (`-O ReleaseFast`), each for a plain x86-64 and for x86-64-v3 (`rust v3`), which is what
+            Strata writes for, and CPython, whose rows do a part of the work, scaled
+            (`kernels.py`). Milliseconds, nanoseconds for the shapes. A compiler that is not found
+            leaves its column out.
   layouts   A step of particles in four layouts and spheres culled against a frustum, beside the
-            processor's wide instructions written by hand. Nanoseconds a particle or a sphere.
-  math      Every function of `std.math` beside the C runtime's (`ucrtbase.dll`). Nanoseconds a call.
+            processor's wide instructions written by hand and the same loops in the other languages
+            (`layouts_plain.*`, x86-64-v3; `_arr` and `_mask` where a language has arithmetic on
+            whole arrays). Nanoseconds a particle or a sphere.
+  math      Every function of `std.math` beside the C runtime's (`ucrtbase.dll`), and the other
+            languages' own, x86-64-v3. Nanoseconds a call.
   size      The bytes of code in a fixed set of programs, and the milliseconds each takes to build.
+            Four small ones are written in the other languages too (`tests/measure/small`); the
+            rest are of Strata's kits. Zig's own cache is emptied before each build, but for what it
+            keeps of its library.
   programs  Whole programs (`examples/*_bench.str` and others): milliseconds each takes to run, from
             the repository's folder, and the bytes of its code. Built from `--home`'s sources.
   build     A whole program of a million lines: seconds to check and to build, and peak memory.
+            The others get the same functions, line for line, in as many files, and may use every
+            processor; C's are compiled apart, one compiler for each processor, and linked. Their
+            memory is that of all their processes together.
 
 Each value is the best of several runs, and is set beside the last one recorded on the same
 machine (`tests/measure/results.jsonl`); a change of 3% or more is marked. To compare two
@@ -128,6 +138,12 @@ LANGUAGES = {
 }
 
 
+# What makes each write for the processors Strata does. A sum and a product stay two operations in C, as
+# they are in the others.
+V3 = {"rs": ["-C", "target-cpu=x86-64-v3"], "c": ["-march=x86-64-v3", "-ffp-contract=off"], "zig": ["-mcpu=x86_64_v3"], "py": []}
+CALLED = {"rs": "rust", "c": "c", "zig": "zig", "py": "python"}
+
+
 def twin(source, name, flags):
     """The command that runs a twin, built first where it is older than its source; None where its
     compiler is not found."""
@@ -231,8 +247,8 @@ def twins(strata, runs, name, references):
     for k in places[0]:
         times = [best[k] for best in places]
         table[k] = {"strata": min(times), "placed": round(max(times) / min(times) - 1, 4), "code": code.get(k, code.get(k.rsplit("_", 1)[0]))}
-    for label, ending, flags in references:
-        command = twin(os.path.join(HERE, f"{name}.{ending}"), f"{name}_{label.replace(' ', '_')}", flags)
+    for label, ending, flags, *other in references:
+        command = twin(os.path.join(HERE, f"{other[0] if other else name}.{ending}"), f"{name}_{label.replace(' ', '_')}", flags)
         if command is None:
             print(f"  ({label}: no compiler found, left out)")
             continue
@@ -248,11 +264,13 @@ def twins(strata, runs, name, references):
 
 
 def measure_kernels(strata, runs):
-    return twins(strata, runs, "kernels", [("rust", "rs", []), ("rust v3", "rs", ["-C", "target-cpu=x86-64-v3"]), ("c", "c", []), ("zig", "zig", []), ("python", "py", [])])
+    return twins(strata, runs, "kernels", [("rust", "rs", []), ("rust v3", "rs", V3["rs"]), ("c", "c", []), ("c v3", "c", V3["c"]), ("zig", "zig", []), ("zig v3", "zig", V3["zig"]),
+                                           ("python", "py", [])])
 
 
 def measure_layouts(strata, runs):
-    return twins(strata, runs, "layouts", [("by hand", "rs", ["-C", "no-vectorize-loops", "-C", "no-vectorize-slp"])])
+    return twins(strata, runs, "layouts", [("by hand", "rs", ["-C", "no-vectorize-loops", "-C", "no-vectorize-slp"], "layouts"), ("rust v3", "rs", V3["rs"], "layouts_plain"),
+                                           ("c v3", "c", V3["c"], "layouts_plain"), ("zig v3", "zig", V3["zig"], "layouts_plain"), ("python", "py", [], "layouts_plain")])
 
 
 # std.math: what to call it, the expression over x (and y), C's function, and where the
@@ -328,6 +346,79 @@ def math_program():
     return "\n".join(src + ["    return 0", "}", ""])
 
 
+# The same functions in the other languages, where they are not C's name for them: over `x` and `y`.
+MATH_RS = {"abs": "(x - 5.0).abs()", "expm1": "x.exp_m1()", "log1p": "x.ln_1p()", "pow": "x.powf(y)", "atan2": "x.atan2(y)", "hypot": "x.hypot(y)", "fmod": "x % y", "min": "x.min(y)", "max": "x.max(y)",
+           "fma": "x.mul_add(x, x)", "lerp": "x + (2.0 - x) * 0.25"}
+MATH_ZIG = {"abs": "@abs(x - 5.0)", "ln": "@log(x)", **{f: f"std.math.{f}(x)" for f in ("expm1", "log1p", "atan", "asin", "acos", "sinh", "cosh", "tanh", "cbrt")}, "pow": "std.math.pow(T, x, y)",
+            "atan2": "std.math.atan2(x, y)", "hypot": "std.math.hypot(x, y)", "fmod": "@rem(x, y)", "min": "@min(x, y)", "max": "@max(x, y)", "fma": "@mulAdd(T, x, x, x)", "lerp": "x + (2.0 - x) * 0.25"}
+MATH_PY = {"abs": "abs(x - 5.0)", "round": "round(x)", "ln": "log(x)", "pow": "pow(x, y)", "atan2": "atan2(x, y)", "hypot": "hypot(x, y)", "fmod": "fmod(x, y)", "min": "min(x, y)", "max": "max(x, y)",
+           "lerp": "x + (2.0 - x) * 0.25"}
+
+
+def math_twin(ending):
+    """`math_program` in another language: the same loops over the same arguments. CPython does a part of the
+    turns and has no 32-bit floats; `fast_atan` is Strata's alone, and `fma` came to CPython later."""
+    rows = [(name, "f64", c, args, False) for name, _, c, args in ONE_F64 if name != "fast_atan"] + [(name, "f64", c, "u", True) for name, _, c in TWO_F64]
+    rows += [("fma", "f64", "fma", "u", False), ("lerp", "f64", "", "u", False)]
+    rows += [(name, "f32", c, "uf", False) for name, _, c in ONE_F32] + [(name, "f32", c, "uf", True) for name, _, c in TWO_F32]
+    out = []
+    if ending == "rs":
+        out += ["use std::hint::black_box;", "use std::time::Instant;", "const N: usize = 2000000;"]
+        for ty in ("f64", "f32"):
+            out += [f"fn best_{ty}(f: fn(&[{ty}; 4096]) -> {ty}, xs: &[{ty}; 4096]) -> f64 {{", "    let mut best = f64::MAX;",
+                    "    for _ in 0..3 { let t = Instant::now(); black_box(black_box(f)(black_box(xs))); best = best.min(t.elapsed().as_nanos() as f64); }", "    best", "}"]
+        loop = "#[inline(never)] fn {n}(xs: &[{ty}; 4096]) -> {ty} {{ let mut t: {ty} = 0.0; for i in 0..N {{ let x = xs[i & 4095]; {y}t += {e}; }} t }}"
+        second, end = "let y = xs[(i + 1777) & 4095]; ", ["}"]
+        expr = lambda name, ty, c, two: MATH_RS.get(name, f"x.{name}()")
+        main = ["fn main() {", "    let (mut u, mut s, mut uf) = ([0f64; 4096], [0f64; 4096], [0f32; 4096]);", "    let mut seed = 0x9E3779B97F4A7C15u64;", "    for i in 0..4096 {",
+                "        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);", "        let r = (seed >> 11) as f64 / 9007199254740992.0;",
+                "        u[i] = 0.05 + r * 19.9; s[i] = r * 1.98 - 0.99; uf[i] = (0.05 + r * 19.9) as f32;", "    }", "    let (b_f64, b_f32) = (best_f64(base_f64, &u), best_f32(base_f32, &uf));"]
+        call = '    println!("{name}|{{:.3}}|0", (best_{ty}({name}, &{args}) - b_{ty}) / N as f64);'
+    elif ending == "c":
+        out += ["#include <math.h>", "#include <stdint.h>", "#include <stdio.h>", "#include <windows.h>", "#undef min", "#undef max", "#define N 2000000", "static volatile double sink;",
+                "static double now(void) { LARGE_INTEGER c, f; QueryPerformanceCounter(&c); QueryPerformanceFrequency(&f); return (double)c.QuadPart * 1e9 / (double)f.QuadPart; }"]
+        for ty, c in (("f64", "double"), ("f32", "float")):
+            out += [f"typedef {c} {ty};", f"static double best_{ty}({ty} (*volatile f)(const {ty} *), const {ty} *xs) {{", "    double best = 1e300;",
+                    "    for (int k = 0; k < 3; k++) { double t = now(); sink = f(xs); t = now() - t; if (t < best) best = t; }", "    return best;", "}"]
+        loop = "__attribute__((noinline)) static {ty} s_{n}(const {ty} *xs) {{ {ty} t = 0; for (size_t i = 0; i < N; i++) {{ {ty} x = xs[i & 4095]; {y}t += {e}; }} return t; }}"
+        second, end = "{ty} y = xs[(i + 1777) & 4095]; ", ["    return 0;", "}"]
+        expr = lambda name, ty, c, two: {"abs": "fabs(x - 5.0)", "fma": "fma(x, x, x)", "lerp": "x + (2.0 - x) * 0.25"}.get(name, f"{c}(x{', y' if two else ''})")
+        main = ["static double u[4096], s[4096];", "static float uf[4096];", "int main(void) {", "    uint64_t seed = 0x9E3779B97F4A7C15;", "    for (int i = 0; i < 4096; i++) {",
+                "        seed = seed * 6364136223846793005u + 1442695040888963407u;", "        double r = (double)(seed >> 11) / 9007199254740992.0;",
+                "        u[i] = 0.05 + r * 19.9; s[i] = r * 1.98 - 0.99; uf[i] = (float)(0.05 + r * 19.9);", "    }", "    double b_f64 = best_f64(s_base_f64, u), b_f32 = best_f32(s_base_f32, uf);"]
+        call = '    printf("{name}|%.3f|0\\n", (best_{ty}(s_{name}, {args}) - b_{ty}) / N);'
+    elif ending == "zig":
+        out += ['const std = @import("std");', 'extern "kernel32" fn QueryPerformanceCounter(count: *i64) callconv(.winapi) i32;', 'extern "kernel32" fn QueryPerformanceFrequency(freq: *i64) callconv(.winapi) i32;',
+                "const N = 2000000;", "fn now() f64 { var c: i64 = 0; var f: i64 = 0; _ = QueryPerformanceCounter(&c); _ = QueryPerformanceFrequency(&f); return @as(f64, @floatFromInt(c)) * 1e9 / @as(f64, @floatFromInt(f)); }",
+                "fn best(comptime T: type, f: *const fn (*const [4096]T) T, xs: *const [4096]T) f64 {", "    var least: f64 = std.math.inf(f64);", "    var g = f;", "    std.mem.doNotOptimizeAway(&g);",
+                "    for (0..3) |_| { const t = now(); std.mem.doNotOptimizeAway(g(xs)); least = @min(least, now() - t); }", "    return least;", "}"]
+        loop = "noinline fn s_{n}(xs: *const [4096]{ty}) {ty} {{ const T = {ty}; var t: T = 0; for (0..N) |i| {{ const x = xs[i & 4095]; {y}t += {e}; }} return t; }}"
+        second, end = "const y = xs[(i + 1777) & 4095]; ", ["}"]
+        expr = lambda name, ty, c, two: MATH_ZIG.get(name.replace("_f32", ""), f"@{name.replace('_f32', '')}(x)")
+        main = ["pub fn main() void {", "    var u: [4096]f64 = undefined;", "    var s: [4096]f64 = undefined;", "    var uf: [4096]f32 = undefined;", "    var seed: u64 = 0x9E3779B97F4A7C15;",
+                "    for (0..4096) |i| {", "        seed = seed *% 6364136223846793005 +% 1442695040888963407;", "        const r = @as(f64, @floatFromInt(seed >> 11)) / 9007199254740992.0;",
+                "        u[i] = 0.05 + r * 19.9;", "        s[i] = r * 1.98 - 0.99;", "        uf[i] = @floatCast(0.05 + r * 19.9);", "    }", "    const b_f64 = best(f64, s_base_f64, &u);", "    const b_f32 = best(f32, s_base_f32, &uf);"]
+        call = '    std.debug.print("{name}|{{d:.3}}|0\\n", .{{(best({ty}, s_{name}, &{args}) - b_{ty}) / N}});'
+    else:
+        out += ["from math import *", "from time import perf_counter_ns", "N = 40000", "", "def best_f64(f, xs):", "    least = 1e300", "    for _ in range(3):", "        t = perf_counter_ns()", "        f(xs)",
+                "        least = min(least, perf_counter_ns() - t)", "    return least"]
+        loop = "def s_{n}(xs):\n    t = 0.0\n    for i in range(N):\n        x = xs[i & 4095]\n        {y}t += {e}"
+        second, end = "y = xs[(i + 1777) & 4095]; ", []
+        expr = lambda name, ty, c, two: MATH_PY.get(name, f"{c}(x)")
+        main = ["u, s, seed = [], [], 0x9E3779B97F4A7C15", "for i in range(4096):", "    seed = (seed * 6364136223846793005 + 1442695040888963407) & 0xFFFFFFFFFFFFFFFF", "    r = (seed >> 11) / 9007199254740992.0",
+                "    u.append(0.05 + r * 19.9)", "    s.append(r * 1.98 - 0.99)", "b_f64 = best_f64(s_base_f64, u)"]
+        call = 'print(f"{name}|{{(best_f64(s_{name}, {args}) - b_f64) / N:.3f}}|0")'
+        rows = [r for r in rows if r[1] == "f64" and r[0] != "fma"]
+    if ending == "rs":
+        # (`min`, `max` and the rest are names of nothing in Rust, so a loop may have them.)
+        MATH = {name: MATH_RS.get(name.replace("_f32", ""), f"x.{name.replace('_f32', '')}()") for name, *_ in rows}
+        expr = lambda name, ty, c, two: MATH[name]
+    bases = ("f64",) if ending == "py" else ("f64", "f32")
+    out += [loop.format(n=f"base_{ty}", ty=ty, y="", e="x") for ty in bases]
+    out += [loop.format(n=name, ty=ty, y=second.format(ty=ty) if two else "", e=expr(name, ty, c, two)) for name, ty, c, _, two in rows]
+    return "\n".join(out + main + [call.format(name=name, ty=ty, args=args) for name, ty, _, args, _ in rows] + end + [""])
+
+
 def measure_math(strata, runs):
     source = os.path.join(OUT, "math.str")
     with open(source, "w", encoding="utf-8", newline="\n") as f:
@@ -335,7 +426,20 @@ def measure_math(strata, runs):
     exe = os.path.join(OUT, "math.exe")
     strata.build(source, exe)
     best, _ = rows(exe, runs)
-    return {k[2:]: {"strata": v, "ucrtbase": best["c_" + k[2:]]} for k, v in best.items() if k.startswith("s_")}
+    table = {k[2:]: {"strata": v, "ucrtbase": best["c_" + k[2:]]} for k, v in best.items() if k.startswith("s_")}
+    for ending, label in CALLED.items():
+        source = os.path.join(OUT, f"math_twin.{ending}")
+        text = math_twin(ending)
+        if not os.path.exists(source) or open(source, encoding="utf-8").read() != text:
+            with open(source, "w", encoding="utf-8", newline="\n") as f:
+                f.write(text)
+        command = twin(source, f"math_{label}", V3[ending])
+        if command is None:
+            print(f"  ({label}: no compiler found, left out)")
+            continue
+        for name, v in rows(command, runs)[0].items():
+            table[name][label] = v
+    return table
 
 
 def code_bytes(exe):
@@ -357,6 +461,29 @@ def measure_size(strata, runs):
         took = min(strata.build(os.path.join(strata.env["STRATA_HOME"], "examples", name + ".str"), exe)[1] for _ in range(runs))
         table[name + " code"] = {"strata": code_bytes(exe)}
         table[name + " build ms"] = {"strata": round(took * 1000, 1)}
+    cache = os.path.join(OUT, "zig_cache")
+    for name in PROGRAMS:
+        want = None
+        for ending in ("rs", "c", "zig"):
+            source = os.path.join(HERE, "small", f"{name}.{ending}")
+            cc = LANGUAGES[ending][0]()
+            if not os.path.exists(source) or cc is None:
+                continue
+            exe = os.path.join(OUT, f"small_{ending}.exe")
+            command = LANGUAGES[ending][1](cc, source, exe, V3[ending] + (["--cache-dir", cache] if ending == "zig" else []))
+            if ending == "zig":
+                run(command, cwd=OUT)  # The library's own parts are made once, and kept.
+            best = float("inf")
+            for _ in range(runs):
+                shutil.rmtree(cache, ignore_errors=True)
+                best = min(best, run(command, cwd=OUT)[1])
+            if want is None:
+                strata.build(os.path.join(strata.env["STRATA_HOME"], "examples", name + ".str"), os.path.join(OUT, "size.exe"))
+                want = run([os.path.join(OUT, "size.exe")])[0].split()
+            if run([exe])[0].split() != want:
+                sys.exit(f"{source} does not write what the example does")
+            table[name + " code"][CALLED[ending]] = code_bytes(exe)
+            table[name + " build ms"][CALLED[ending]] = round(best * 1000, 1)
     return table
 
 
@@ -364,8 +491,17 @@ def measure_size(strata, runs):
 BENCHES = ["synth_benchmark", "openpbr_bench", "instrument_bench", "kit_bench", "camera_bench", "text_layout_bench", "anim_bench", "physics_bench", "nav_bench", "self_full_compiler"]
 
 
+def told(exe, home):
+    """The environment `strata run` would give the program `exe`, built from a file alone: where the
+    files of the kits it may use lie, for `env.file`."""
+    kits = os.path.join(home, "kit")
+    own = [f"kit/{k}={os.path.join(kits, k)}" for k in sorted(os.listdir(kits)) if os.path.isfile(os.path.join(kits, k, "strata.toml"))]
+    return dict(os.environ, STRATA_FILES="|".join([exe, home, *own]))
+
+
 def measure_programs(strata, runs):
     exes = {}
+    home = os.path.abspath(strata.env["STRATA_HOME"])
     for name in BENCHES:
         exes[name] = os.path.join(OUT, f"program_{name}.exe")
         strata.build(os.path.join(strata.env["STRATA_HOME"], "examples", name + ".str"), exes[name])
@@ -373,7 +509,7 @@ def measure_programs(strata, runs):
     best = {}
     for _ in range(runs):
         for name, exe in exes.items():
-            best[name] = min(best.get(name, float("inf")), run([exe], cwd=ROOT)[1])
+            best[name] = min(best.get(name, float("inf")), run([exe], told(exe, home), ROOT)[1])
     table = {}
     for name in BENCHES:
         table[name + " ms"] = {"strata": round(best[name] * 1000, 1)}
@@ -412,17 +548,179 @@ def million_lines(folder, total, functions=250):
     return main
 
 
+def million_twin(folder, total, ending, functions=250):
+    """`million_lines` in another language: the same functions of the same numbers in as many files, so that it
+    gives the same answer. What to compile, the program's own file first."""
+    random.seed(7)
+    shutil.rmtree(folder, ignore_errors=True)
+    os.makedirs(folder)
+    modules = max(1, total // (functions * 20 + 270))
+    files = []
+    for m in range(modules):
+        before = f"m{m - 1:04}"
+        src = {"c": ["#include <stdint.h>"] + ([f"int64_t {before}_run(int64_t seed);"] if m else []) + ["", "typedef struct {", "    int64_t key;", "    double weight;", "    uint8_t tag;", "} Item;", ""],
+               "rs": ([f"use crate::{before};"] if m else []) + ["", "struct Item {", "    key: i64,", "    weight: f64,", "    tag: u8,", "}", ""],
+               "zig": ([f'const {before} = @import("{before}.zig");'] if m else []) + ["", "const Item = struct {", "    key: i64,", "    weight: f64,", "    tag: u8,", "};", ""]}[ending]
+        for k in range(functions):
+            a, b, c = random.randint(2, 97), random.randint(1, 50), random.randint(3, 30)
+            more = (random.randint(0, k - 1), random.randint(0, k - 1)) if k >= 2 else None
+            if ending == "c":
+                src += [f"static int64_t f{k}(int64_t x, int64_t y) {{", f"    int64_t acc = x * {a} + y;", "    int64_t table[8] = {0};", "    for (int64_t i = 0; i < 8; i++) {",
+                        f"        table[i] = (acc + i * {b}) & 1023;", "        acc = acc + table[i];", "    }", f"    Item item = {{acc, (double)y * {c}.5, (uint8_t)(x & 255)}};",
+                        f"    if (item.key > {a * 100} && item.tag != {b}) {{", f"        acc = acc - item.key / {c};", f"    }} else if (item.weight > {a}.0) {{", "        acc = acc + (int64_t)item.weight;",
+                        "    } else {", f"        acc = acc ^ {a * b};", "    }", f"    acc = acc + f{more[0]}(acc & 255, {b}) - f{more[1]}(y, acc & 63);" if more else f"    acc = acc + table[{k}];", "    return acc;", "}", ""]
+            elif ending == "rs":
+                src += [f"fn f{k}(x: i64, y: i64) -> i64 {{", f"    let mut acc: i64 = x * {a} + y;", "    let mut table: [i64; 8] = [0; 8];", "    for i in 0..8 {",
+                        f"        table[i as usize] = acc.wrapping_add(i * {b}) & 1023;", "        acc = acc.wrapping_add(table[i as usize]);", "    }",
+                        f"    let item = Item {{ key: acc, weight: (y as f64) * {c}.5, tag: (x & 255) as u8 }};", f"    if item.key > {a * 100} && item.tag != {b} {{", f"        acc = acc.wrapping_sub(item.key / {c});",
+                        f"    }} else if item.weight > {a}.0 {{", "        acc = acc.wrapping_add(item.weight as i64);", "    } else {", f"        acc = acc ^ {a * b};", "    }",
+                        f"    acc = acc.wrapping_add(f{more[0]}(acc & 255, {b})).wrapping_sub(f{more[1]}(y, acc & 63));" if more else f"    acc = acc.wrapping_add(table[{k}]);", "    acc", "}", ""]
+            else:  # (`f32` is a type's name.)
+                src += [f"fn g{k}(x: i64, y: i64) i64 {{", f"    var acc: i64 = x * {a} + y;", "    var table: [8]i64 = @splat(0);", "    for (0..8) |i| {",
+                        f"        table[i] = (acc +% @as(i64, @intCast(i)) * {b}) & 1023;", "        acc = acc +% table[i];", "    }",
+                        f"    const item: Item = .{{ .key = acc, .weight = @as(f64, @floatFromInt(y)) * {c}.5, .tag = @intCast(x & 255) }};", f"    if (item.key > {a * 100} and item.tag != {b}) {{",
+                        f"        acc = acc -% @divTrunc(item.key, {c});", f"    }} else if (item.weight > {a}.0) {{", "        acc = acc +% @as(i64, @intFromFloat(item.weight));", "    } else {", f"        acc = acc ^ {a * b};", "    }",
+                        f"    acc = acc +% g{more[0]}(acc & 255, {b}) -% g{more[1]}(y, acc & 63);" if more else f"    acc = acc +% table[{k}];", "    return acc;", "}", ""]
+        name = f"m{m:04}"
+        head, step, last = {
+            "c": (f"int64_t {name}_run(int64_t seed) {{\n    int64_t t = seed;", lambda e: f"    t = t + {e};", "    return t;"),
+            "rs": ("pub fn run(seed: i64) -> i64 {\n    let mut t: i64 = seed;", lambda e: f"    t = t.wrapping_add({e});", "    t"),
+            "zig": ("pub fn run(seed: i64) i64 {\n    var t: i64 = seed;", lambda e: f"    t = t +% {e};", "    return t;"),
+        }[ending]
+        call = {"c": f"{before}_run(seed + 1)", "rs": f"{before}::run(seed.wrapping_add(1))", "zig": f"{before}.run(seed +% 1)"}[ending]
+        src += [head] + ([step(call)] if m else []) + [step(f"{'g' if ending == 'zig' else 'f'}{k}(t & 4095, {k})") for k in range(functions)] + [last, "}", ""]
+        files.append(os.path.join(folder, f"{name}.{ending}"))
+        with open(files[-1], "w", newline="\n") as f:
+            f.write("\n".join(src))
+    top = f"m{modules - 1:04}"
+    text = {
+        "c": f'#include <stdint.h>\n#include <stdio.h>\n\nint64_t {top}_run(int64_t seed);\n\nint main(void) {{\n    printf("%lld\\n", {top}_run(1));\n    return 0;\n}}\n',
+        "rs": "".join(f"mod m{m:04};\n" for m in range(modules)) + f'\nfn main() {{\n    println!("{{}}", {top}::run(1));\n}}\n',
+        "zig": f'const std = @import("std");\nconst top = @import("{top}.zig");\n\npub fn main() void {{\n    std.debug.print("{{d}}\\n", .{{top.run(1)}});\n}}\n',
+    }[ending]
+    main = os.path.join(folder, f"main.{ending}")
+    with open(main, "w", newline="\n") as f:
+        f.write(text)
+    return [main, *files]
+
+
+class Job:
+    """Processes run together, with what they start: how long they took, and the most memory all held at once.
+    None may take more than `gigabytes` in all, or longer than `seconds`: past either they are stopped."""
+
+    def __init__(self, gigabytes=20, seconds=1200):
+        self.kernel = ctypes.windll.kernel32
+        self.kernel.CreateJobObjectW.restype = self.kernel.OpenProcess.restype = ctypes.wintypes.HANDLE
+        self.kernel.SetInformationJobObject.argtypes = [ctypes.wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, ctypes.wintypes.DWORD]
+        self.kernel.QueryInformationJobObject.argtypes = [ctypes.wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, ctypes.wintypes.DWORD, ctypes.c_void_p]
+        self.kernel.AssignProcessToJobObject.argtypes = [ctypes.wintypes.HANDLE, ctypes.wintypes.HANDLE]
+        self.kernel.OpenProcess.argtypes = [ctypes.wintypes.DWORD, ctypes.wintypes.BOOL, ctypes.wintypes.DWORD]
+        self.kernel.CloseHandle.argtypes = [ctypes.wintypes.HANDLE]
+        self.kernel.TerminateJobObject.argtypes = [ctypes.wintypes.HANDLE, ctypes.wintypes.UINT]
+        self.job = self.kernel.CreateJobObjectW(None, None)
+        # JOBOBJECT_EXTENDED_LIMIT_INFORMATION: what it limits, and the job's memory.
+        limits = (ctypes.c_uint64 * 18)()
+        limits[2] = 0x200 | 0x2000
+        limits[15] = gigabytes << 30
+        if not self.kernel.SetInformationJobObject(self.job, 9, limits, ctypes.sizeof(limits)):
+            sys.exit("cannot limit the memory of what is measured")
+        self.seconds, self.peak = seconds, 0
+
+    def held(self):
+        ids = (ctypes.c_uint64 * 257)()
+        self.kernel.QueryInformationJobObject(self.job, 3, ids, ctypes.sizeof(ids), None)
+        total = 0
+        for pid in ids[1:1 + (ids[0] >> 32)]:
+            h = self.kernel.OpenProcess(0x1000, False, pid)
+            if h:
+                mem = ProcessMemoryCounters()
+                mem.cb = ctypes.sizeof(mem)
+                ctypes.windll.psapi.GetProcessMemoryInfo(ctypes.wintypes.HANDLE(h), ctypes.byref(mem), mem.cb)
+                total += mem.WorkingSetSize
+                self.kernel.CloseHandle(h)
+        self.peak = max(self.peak, total)
+
+    def run(self, commands, cwd, together):
+        """Each command, `together` at a time: the seconds all took, or None where one failed or was stopped."""
+        start, waiting, going = time.perf_counter(), list(commands), []
+        log = os.path.join(cwd, "said.txt")
+        with open(log, "ab") as said:
+            while waiting or going:
+                while waiting and len(going) < together:
+                    # Started asleep, so that all it starts is in the job as well.
+                    p = subprocess.Popen(waiting.pop(0), stdout=said, stderr=said, cwd=cwd, creationflags=4)
+                    self.kernel.AssignProcessToJobObject(self.job, ctypes.wintypes.HANDLE(int(p._handle)))
+                    ctypes.windll.ntdll.NtResumeProcess(ctypes.wintypes.HANDLE(int(p._handle)))
+                    going.append(p)
+                self.held()
+                time.sleep(0.01)
+                if time.perf_counter() - start > self.seconds:
+                    self.kernel.TerminateJobObject(self.job, 1)
+                    print(f"  stopped after {self.seconds} s: {commands[0][0]}")
+                    return None
+                for p in [p for p in going if p.poll() is not None]:
+                    going.remove(p)
+                    if p.returncode != 0:
+                        self.kernel.TerminateJobObject(self.job, 1)
+                        print(f"  {commands[0][0]} failed ({p.returncode}): " + open(log, encoding="utf-8", errors="replace").read()[-600:])
+                        return None
+        return time.perf_counter() - start
+
+
+def build_twin(ending, total, answer):
+    """The program of `total` lines in another language: its rows, or None where it could not be made."""
+    cc = LANGUAGES[ending][0]()
+    if cc is None:
+        return None
+    folder = os.path.join(OUT, f"million_{ending}")
+    main, *files = million_twin(folder, total, ending)
+    exe, cpus = os.path.join(folder, "million.exe"), os.cpu_count()
+    if ending == "rs":
+        check = [[[cc, "--emit=metadata", *V3["rs"], main, "-o", os.path.join(folder, "million.rmeta")]]]
+        build = [[[cc, "-C", "opt-level=3", *V3["rs"], main, "-o", exe]]]
+    elif ending == "zig":
+        same = ["build-exe", main, "-O", "ReleaseFast", "-target", "x86_64-windows", *V3["zig"], "--cache-dir", os.path.join(folder, "cache")]
+        check, build = [[[cc, *same, "-fno-emit-bin"]]], [[[cc, *same, f"-femit-bin={exe}"]]]
+    else:
+        objects = [f[:-2] + ".obj" for f in (main, *files)]
+        with open(os.path.join(folder, "objects.txt"), "w") as f:
+            f.write("\n".join(o.replace("\\", "/") for o in objects))
+        flags = [cc, "-O3", "-fwrapv", *V3["c"]]
+        check = [[[*flags, "-fsyntax-only", f] for f in (main, *files)]]
+        build = [[[*flags, "-c", f, "-o", o] for f, o in zip((main, *files), objects)], [[cc, "@" + os.path.join(folder, "objects.txt"), "-o", exe]]]
+    out = {}
+    for name, phases in (("check s", check), ("build s", build)):
+        shutil.rmtree(os.path.join(folder, "cache"), ignore_errors=True)
+        job, took = Job(), 0
+        for phase in phases:
+            t = job.run(phase, folder, cpus)
+            if t is None:
+                return out or None
+            took += t
+        out[name] = round(took, 2)
+    out["build peak MB"] = round(job.peak / 1048576)
+    out["code"] = code_bytes(exe)
+    if run([exe])[0].split() != answer:
+        sys.exit(f"the million lines give {run([exe])[0]} in {CALLED[ending]} and {answer} in Strata")
+    return out
+
+
 def measure_build(strata, runs):
     main = million_lines(os.path.join(OUT, "million"), 1000000)
     exe = os.path.join(OUT, "million.exe")
     checks = [strata.check(main) for _ in range(min(runs, 2))]
     builds = [strata.build(main, exe) for _ in range(min(runs, 2))]
-    return {
+    table = {
         "check s": {"strata": round(min(c[1] for c in checks), 2)},
         "build s": {"strata": round(min(b[1] for b in builds), 2)},
         "build peak MB": {"strata": round(min(b[2] for b in builds) / 1048576)},
         "code": {"strata": code_bytes(exe)},
     }
+    answer = run([exe])[0].split()
+    for ending in ("rs", "c", "zig"):
+        for name, v in (build_twin(ending, 1000000, answer) or {}).items():
+            table[name][CALLED[ending]] = v
+    return table
 
 
 GROUPS = {"kernels": (measure_kernels, 5), "layouts": (measure_layouts, 5), "math": (measure_math, 3), "size": (measure_size, 3), "programs": (measure_programs, 5),
@@ -475,11 +773,11 @@ def show(group, table, last):
 
 TABLE = os.path.join(ROOT, "docs", "benchmarks.md")
 UNITS = {"kernels": "Milliseconds; nanoseconds a call or an item for `call_*`, `*_equal` and `find_1024`.",
-         "layouts": "Nanoseconds a particle or a sphere.",
-         "math": "Nanoseconds a call. `ucrtbase` is the C runtime's function of the same name. ~0: written in place as instructions, too small to measure.",
-         "size": "Bytes of code (`.text`), and milliseconds to build.",
+         "layouts": "Nanoseconds a particle or a sphere. `by hand` is the processor's wide instructions; the other languages run the same loops, x86-64-v3.",
+         "math": "Nanoseconds a call, the other languages' own functions beside them, x86-64-v3. `ucrtbase` is the C runtime's function of the same name. ~0: written in place as instructions, too small to measure.",
+         "size": "Bytes of code (`.text`), and milliseconds to build. The other languages' are optimized builds with nothing kept from the last one but, for Zig, its library's own parts.",
          "programs": "Milliseconds to run, best of five, and bytes of code (`.text`).",
-         "build": "A program of a million lines: seconds to check and to build, peak memory, bytes of code."}
+         "build": "A program of a million lines, the same functions in each language: seconds to check and to build from nothing, optimized, peak memory of all processes, bytes of code. C's files are compiled six at a time."}
 
 
 def write_table(where):

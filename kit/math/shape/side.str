@@ -1,0 +1,347 @@
+//! Which side of a line, plane, circle or ball a point is on: -1, 0 or 1, **always right**, and never by a
+//! guess at how near is near. A quick sum decides where it is sure of its sign, which is nearly always; where
+//! it is not, the same is worked out without any rounding (Shewchuk's way). Whatever loops over points
+//! until all are on the right side ends only if these answers agree with each other, and exact ones do.
+//!
+//! Whole numbers up to 2^53, `f32`s among them, become an `f64` exactly, so that they need no functions of
+//! their own. Exact as long as no product of as many coordinates as the shape multiplies (2 for a line, 3 for
+//! a plane, 4 for a circle, 5 for a ball) leaves the range of an `f64`: from about 1e-55 to 1e60 for all. A
+//! NaN or an infinity gives 0.
+
+use std.math
+
+// A number as a sum of floats, the least first, each no more than half an ulp of the next. They are then at
+// least 53 bits apart, and no more than 41 fit between the least float and the greatest.
+type Exact = { n: i64, at: [48]f64 }
+
+fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b
+    let t = s - a
+    return (s, (a - (s - t)) + (b - t))
+}
+
+// `terms`, the least first and none overlapping, so brought together. Uses them up.
+fn gather(out: *Exact, terms: ^f64, n: i64) {
+    if n == 0 {
+        out.n = 0
+        return
+    }
+    var sum = terms[n - 1]
+    var bottom = n - 1
+    loop k in 2..n + 1 {
+        let x = terms[n - k]
+        let s = sum + x
+        let left = x - (s - sum)
+        sum = s
+        if left != 0.0 {
+            terms[bottom] = sum
+            bottom -= 1
+            sum = left
+        }
+    }
+    terms[bottom] = sum
+    var top: i64 = 0
+    loop i in bottom + 1..n {
+        let s = terms[i] + sum
+        let left = sum - (s - terms[i])
+        sum = s
+        if left != 0.0 {
+            out.at[top] = left
+            top += 1
+        }
+    }
+    if sum != 0.0 {
+        out.at[top] = sum
+        top += 1
+    }
+    out.n = top
+}
+
+// `a + b`, or `a - b`. `out` may be either.
+fn join(out: *Exact, a: *Exact, b: *Exact, sign: f64) {
+    var terms = [0.0; 96]
+    var (n, i, j) = (0, 0, 0)
+    var sum = 0.0
+    loop i < a.n || j < b.n {
+        var x = 0.0
+        if j == b.n || i < a.n && math.abs(a.at[i]) < math.abs(b.at[j]) {
+            x = a.at[i]
+            i += 1
+        } else {
+            x = b.at[j] * sign
+            j += 1
+        }
+        let (s, left) = two_sum(sum, x)
+        sum = s
+        if left != 0.0 {
+            terms[n] = left
+            n += 1
+        }
+    }
+    if sum != 0.0 {
+        terms[n] = sum
+        n += 1
+    }
+    gather(out, ^terms[0], n)
+}
+
+// `a * b`. `out` may be either.
+fn times(out: *Exact, a: *Exact, b: *Exact) {
+    var all = Exact { n: 0, at: [0.0; 48] }
+    loop j in 0..b.n {
+        let k = b.at[j]
+        var terms = [0.0; 96]
+        var n: i64 = 0
+        var sum = 0.0
+        loop i in 0..a.n {
+            let p = a.at[i] * k
+            let (s, left) = two_sum(sum, math.fma(a.at[i], k, -p))
+            if left != 0.0 {
+                terms[n] = left
+                n += 1
+            }
+            let (t, more) = two_sum(p, s)
+            sum = t
+            if more != 0.0 {
+                terms[n] = more
+                n += 1
+            }
+        }
+        if sum != 0.0 {
+            terms[n] = sum
+            n += 1
+        }
+        var part = Exact { n: 0, at: [0.0; 48] }
+        gather(&part, ^terms[0], n)
+        join(&all, &all, &part, 1.0)
+    }
+    out.* = all
+}
+
+fn less(a: f64, b: f64) -> Exact {
+    let s = a - b
+    let t = s - a
+    var e = Exact { n: 0, at: [0.0; 48] }
+    var parts = [(a - (s - t)) - (b + t), s]
+    gather(&e, ^parts[0], 2)
+    return e
+}
+
+fn sign_of(e: *Exact) -> i64 {
+    if e.n == 0 { return 0 }
+    return if e.at[e.n - 1] > 0.0 { 1 } else if e.at[e.n - 1] < 0.0 { -1 } else { 0 }
+}
+
+// `a * d - b * c`.
+fn cross(a: *Exact, b: *Exact, c: *Exact, d: *Exact) -> Exact {
+    var (x, y) = (a.*, b.*)
+    times(&x, &x, d)
+    times(&y, &y, c)
+    join(&x, &x, &y, -1.0)
+    return x
+}
+
+// Whether all are numbers, asked only where the quick sum was not sure.
+fn sound[N: i64](p: [N]f64) -> bool { return math.all(math.is_finite(p)) }
+
+// Half an ulp of 1, by which the bounds below are counted: Shewchuk's.
+let U = 1.1102230246251565e-16
+
+fn side2_exact(a: [2]f64, b: [2]f64, c: [2]f64) -> i64 {
+    if !sound(a) || !sound(b) || !sound(c) { return 0 }
+    var (ax, ay, bx, by) = (less(a.x, c.x), less(a.y, c.y), less(b.x, c.x), less(b.y, c.y))
+    var d = cross(&ax, &ay, &bx, &by)
+    return sign_of(&d)
+}
+
+/// Where `c` is for one who goes from `a` to `b`: 1 to the left, -1 to the right, 0 straight on or
+/// behind. Left is where y is from x, so on a screen, whose y goes down, it is the right.
+up fn side2(a: [2]f64, b: [2]f64, c: [2]f64) -> i64 {
+    let l = (a.x - c.x) * (b.y - c.y)
+    let r = (a.y - c.y) * (b.x - c.x)
+    let d = l - r
+    if math.abs(d) > (3.0 + 16.0 * U) * U * (math.abs(l) + math.abs(r)) { return if d > 0.0 { 1 } else { -1 } }
+    return side2_exact(a, b, c)
+}
+
+fn side3_exact(a: [3]f64, b: [3]f64, c: [3]f64, d: [3]f64) -> i64 {
+    if !sound(a) || !sound(b) || !sound(c) || !sound(d) { return 0 }
+    let p = [a, b, c]
+    var all = Exact { n: 0, at: [0.0; 48] }
+    loop i in 0..3 {
+        let (q, r) = (p[(i + 1) % 3], p[(i + 2) % 3])
+        var (qx, qy, rx, ry) = (less(q.x, d.x), less(q.y, d.y), less(r.x, d.x), less(r.y, d.y))
+        var part = cross(&qx, &qy, &rx, &ry)
+        var z = less(p[i].z, d.z)
+        times(&part, &part, &z)
+        join(&all, &all, &part, 1.0)
+    }
+    return -sign_of(&all)
+}
+
+/// Which side of the plane through `a`, `b`, `c` the point `d` is on: 1 where the three go round to the left as
+/// seen from `d`, which is where the triangle's normal points, -1 behind, 0 in the plane.
+up fn side3(a: [3]f64, b: [3]f64, c: [3]f64, d: [3]f64) -> i64 {
+    let (p, q, r) = (a - d, b - d, c - d)
+    let (m0, m1) = (q.x * r.y, q.y * r.x)
+    let (m2, m3) = (r.x * p.y, r.y * p.x)
+    let (m4, m5) = (p.x * q.y, p.y * q.x)
+    let det = p.z * (m0 - m1) + q.z * (m2 - m3) + r.z * (m4 - m5)
+    let size = (math.abs(m0) + math.abs(m1)) * math.abs(p.z) + (math.abs(m2) + math.abs(m3)) * math.abs(q.z) + (math.abs(m4) + math.abs(m5)) * math.abs(r.z)
+    if math.abs(det) > (7.0 + 56.0 * U) * U * size { return if det > 0.0 { -1 } else { 1 } }
+    return side3_exact(a, b, c, d)
+}
+
+fn in_circle_exact(a: [2]f64, b: [2]f64, c: [2]f64, d: [2]f64) -> i64 {
+    if !sound(a) || !sound(b) || !sound(c) || !sound(d) { return 0 }
+    let p = [a, b, c]
+    var all = Exact { n: 0, at: [0.0; 48] }
+    loop i in 0..3 {
+        let (q, r) = (p[(i + 1) % 3], p[(i + 2) % 3])
+        var (qx, qy, rx, ry) = (less(q.x, d.x), less(q.y, d.y), less(r.x, d.x), less(r.y, d.y))
+        var part = cross(&qx, &qy, &rx, &ry)
+        var (x, y) = (less(p[i].x, d.x), less(p[i].y, d.y))
+        times(&x, &x, &x)
+        times(&y, &y, &y)
+        join(&x, &x, &y, 1.0)
+        times(&part, &part, &x)
+        join(&all, &all, &part, 1.0)
+    }
+    return sign_of(&all)
+}
+
+/// Whether `d` is within the circle through `a`, `b`, `c`: 1 within, -1 without, 0 on it, where the three go
+/// round to the left (`side2(a, b, c)` is 1). Where they go to the right it is the other way round.
+up fn in_circle(a: [2]f64, b: [2]f64, c: [2]f64, d: [2]f64) -> i64 {
+    let (p, q, r) = (a - d, b - d, c - d)
+    let (m0, m1) = (q.x * r.y, q.y * r.x)
+    let (m2, m3) = (r.x * p.y, r.y * p.x)
+    let (m4, m5) = (p.x * q.y, p.y * q.x)
+    let (pp, qq, rr) = (math.dot(p, p), math.dot(q, q), math.dot(r, r))
+    let det = pp * (m0 - m1) + qq * (m2 - m3) + rr * (m4 - m5)
+    let size = (math.abs(m0) + math.abs(m1)) * pp + (math.abs(m2) + math.abs(m3)) * qq + (math.abs(m4) + math.abs(m5)) * rr
+    if math.abs(det) > (10.0 + 96.0 * U) * U * size { return if det > 0.0 { 1 } else { -1 } }
+    return in_circle_exact(a, b, c, d)
+}
+
+fn in_ball_exact(p: *[4][3]f64, e: [3]f64) -> i64 {
+    if !sound(e) || !sound(p[0]) || !sound(p[1]) || !sound(p[2]) || !sound(p[3]) { return 0 }
+    var all = Exact { n: 0, at: [0.0; 48] }
+    loop i in 0..4 {
+        // The other three, in order.
+        let o = [p[if i > 0 { 0 } else { 1 }], p[if i > 1 { 1 } else { 2 }], p[if i > 2 { 2 } else { 3 }]]
+        var minor = Exact { n: 0, at: [0.0; 48] }
+        loop j in 0..3 {
+            let (q, r) = (o[(j + 1) % 3], o[(j + 2) % 3])
+            var (qx, qy, rx, ry) = (less(q.x, e.x), less(q.y, e.y), less(r.x, e.x), less(r.y, e.y))
+            var part = cross(&qx, &qy, &rx, &ry)
+            var z = less(o[j].z, e.z)
+            times(&part, &part, &z)
+            join(&minor, &minor, &part, 1.0)
+        }
+        var lift = Exact { n: 0, at: [0.0; 48] }
+        loop k in 0..3 {
+            var x = less(p[i][k], e[k])
+            times(&x, &x, &x)
+            join(&lift, &lift, &x, 1.0)
+        }
+        times(&minor, &minor, &lift)
+        join(&all, &all, &minor, if i % 2 == 0 { 1.0 } else { -1.0 })
+    }
+    return sign_of(&all)
+}
+
+/// Whether `e` is within the ball through `a`, `b`, `c`, `d`: 1 within, -1 without, 0 on it, where `d` is in front
+/// of the other three (`side3(a, b, c, d)` is 1). Where it is behind it is the other way round.
+up fn in_ball(a: [3]f64, b: [3]f64, c: [3]f64, d: [3]f64, e: [3]f64) -> i64 {
+    var all = [a, b, c, d]
+    let p = [a - e, b - e, c - e, d - e]
+    var (det, size) = (0.0, 0.0)
+    loop i in 0..4 {
+        let (o0, o1, o2) = (p[if i > 0 { 0 } else { 1 }], p[if i > 1 { 1 } else { 2 }], p[if i > 2 { 2 } else { 3 }])
+        let (m0, m1) = (o1.x * o2.y, o1.y * o2.x)
+        let (m2, m3) = (o2.x * o0.y, o2.y * o0.x)
+        let (m4, m5) = (o0.x * o1.y, o0.y * o1.x)
+        let minor = o0.z * (m0 - m1) + o1.z * (m2 - m3) + o2.z * (m4 - m5)
+        let lift = math.dot(p[i], p[i])
+        det += if i % 2 == 0 { minor * lift } else { -minor * lift }
+        size += lift * ((math.abs(m0) + math.abs(m1)) * math.abs(o0.z) + (math.abs(m2) + math.abs(m3)) * math.abs(o1.z) + (math.abs(m4) + math.abs(m5)) * math.abs(o2.z))
+    }
+    if math.abs(det) > (18.0 + 256.0 * U) * U * size { return if det > 0.0 { 1 } else { -1 } }
+    return in_ball_exact(&all, e)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+
+// Thirty of each, made by a program to be on the line, plane, circle or ball but for a few ulps, and answered
+// there in exact fractions: the coordinates' bits, and which side.
+test let LINES = "3fe3eecf890593603fe7bcb8116f23ee40097239c6c3047f400e288d7f5db50c4009086480e2abb8400dab446ea940833feae421bddccc2f3fe8d4a70fc5ff4d3fefe0f51a6233243fca8c8279a85a803fe9f6433776aae43fec3856531e1dc43febca4e20fc7d963fd85e5674599f4a3fda1afe925db9e83fefea11a035b7383fdb36f48f83a5c33fef2bfd92cca1183fc74e415ea959c03febc23993101a553ff8ec8a7946de92400861b16f30474dbfd3b3d8aab4a3593fb74b73bc2e0a613fdc783019037ae23fc0ed44b0074510400f1d63177c51863f95c33a6b3ddd8040103521d12fe93b3f9066508176348f3fc54f5d04a0fe743fd412dd2fb11b5e3fe9753498a0a8c8400c092a92b619313fe47463e60d2dc44005b101f25084953fc933551f770c203feee211d39331043ff886bbd263eb6e3fb616802e3b78c03fe46685398e7dbb3fe59ba8743749ec3fb0acff0a9e8d483fd34977ae8a092c40034cad5658356a3f8bb6ea62484e00400097cc446ef7d03fac2b3c49ec3c893fd3d659cad7c2723fea314cd13968e83ffec4877592448c3ff435f4497a6a643ff0e4e15fc9c4023ff062e358e990ec3fad2f39d06548703fef3403ffc18c4f3fb76a11f9800e604007fe52216e3a3e3fb916a39b33fb63400b10f18b78e08b3fe93526f5ace10c3fd76f910302cbde40028339eb5d6c783fa297b073ec28c03fc56737c631696e3fe00264962ba2813fee90d56fd14cc93fc9279f41e7821840082efe20fbfe2c400dbfbc83472937400e8985644b40d94014492158d1fe063fd6b4ee8f2445b63fe0ca5b7900ea584008d1bd69d9f5493fdba95a52df57684008bfb61315686e3fdbae35374ccc6f3feb829da92ef6ec3fa2c15fdbb5e3d0400e43febfe9d25a3fd7579046abe5583ff63e7c7110c92f3fb89ed08cb5662d3fed60f86097c0983fd5c1e59a3495d0400d9306e2cf7823400171d1e85e48793ff43e0d2bb374cd3fe23c3e403f10333fc6b7977cc7c6d83fb404ab140ecaf83fe30e1bab89c4e440060db7dd3cba133fe9a7cc08eb23a54010504c018455d53fa8dbd4452e6b603fef930a02671096400112af0fb1c5fc3ff9fa11c0412e3ebf717c02573b33273fef0ee81d9aa3ac3fea7103490036c03fdd299df5352de43ffafe12412a3f8c3fcc85a87ea8c3e03fff910c3ef011ad3fc29f94af2975033fdf968e4aac69563fead469a4d407823fe0b693dfb36820400769cb824195b23fe1149a4c133445400e16bfaad679ad3fda7c1100da61263fc59bec06f3f0243ff7df317131a78a3fce172eb6101ec03fe904710483186f3fc880f47d1c9a583fed810d27ff487c3fe3da554368b4ec3fe5ab4aaf9dba1c4000b5d0edd06cc93fe26058868bbe544005a5a4d61689f73fd4553bd3d514343fd189cc525403aa3ffe15cde33af5f0400cdc0a7c9605c3bfbca0e2e3041405bfe48d4d83a47b0b3feeb6cfccb7b3a53fe41018d7bfa2ce3ffff4e626f140903ff5a9a2d170e2e83fe40879524e6f693fd92855b25368813fe9064ca63141433febc1a1fa02e46c3ff71ff810813f2e40092718d32e3c443ff7a74198afd85b400a0f47f505ae273fe53fa39c2324653fe84ef5e539092e3ff742774c7979ca40068b03c6ac58d03fe6ced231e29be93fec5f5c10c964c53fe8a1c573ec7fe43fe61bb692dd2b3f3ff2ce78cfa7b38a400e41ecf15c3c323ff18121b21a2f5640094bd3fe73461d3f87b799796bfa003fe180f30b1849463ff00b57aa9b740a40057e194d1840e83fdbc1d6d90a77953ff754c055e2606c3fe4b7cdaeb1ce323fe98626d96d20da3ff643bd6230e5b640049c2a2961e0343ff5f98a0d38ab9c4004437bdf12ae6c3fd66723c760f03e3feaf8de9cb09cc4400bd6501f77c75e400606db39cc943140139477fb83b7a6400cf05347ed55753fc22868e8782d4c3fef5dd680aa29273fe96d77cd62cbf03ff72b7b577fc1f83fedc42ac4eb6b4a3ff8b991fe23cfe4"
+test let LINES_SIDES = "--+--+---+++--++---+-++-----++"
+test let PLANES = "3fb768774a10f4483fe5ef6c4a669f733fdf530bfbeaa8ca3ff69e272f8220363fe4ff38357f2dd03fed45ffd43916d93fc1b1992b2820243fec4b2499d0351d3fe2325db6867f8c3fe038914644f23d3fe9f9371e1f696f3fe554ba0ac0626f3fcc3c50443642303fb02cf771a752f03fce2932f41129cc400aa4b9630097ae3fd223eadc22cea43fef340b2888fdd83fe9db5f44f00be04004b95c341d17aa3fdd037e55e4deb23feb6c96161f90e63ff1330e012c7b6e3fdab51f07bd50373fe257dd16abfbed3fa2678a85d5dd603feba0d9587fc960400034fa5e603ac93fdd062a51e89f4c3fd8f3564703f21e3fdd9bd21bd7ff9040071e84c1f848a93fbb89f5b97ca1303ff4d50c91cfd4703ffc6e3389eae3873fca502aeba8dea93fee3a52afcee3f53fdb7a388d72eb223fe96bc83ce4712f4007fcc8f476dd173fb5726aff2056683fed2a4196a906353fdf73d8b69094ba3fe44dd88dad5bd73fe6729a3e7fcae84003ed5ab15035c43fcbdb3c9ffc37393feb6ec982d6ee793fe6920605650a343fe9792c058b01823fd8336d711766324007208afb530c033fd6ee96d52ee0ca3fd2f03b766f9f5c3fe433f199bbcbc4400711e7558e02ae3fd72e964c23d26e4006fc057acce78d3fdbfba61410e1cd3fd2f015c592f1733fb03336a31a9d203fa2ff0f821f62903fc7da0bd33d0fa83fe9095e00a199943fdf5ca3371d33023fedfcde51ec892f3fe528f03b0a98803ff0ba959000acde3fdb53c423c2f12c3fed485eeba071cf3fe86e90b3a67c703feebb28ec5e95da3fdd8fbc88cc48ea3fc8866962798aa83fe4e856e8a2dba63fd23989abfd00a03febcf66018ae9cb3febce29ef8578973fde0ee9213787803ffa7fc043863f3f3fbc387b08e0b8583fd5761a3b25f0503ffe60b0f7620fd03fd7b7e7588972c43fecaef77020dda53fd608fc6f656aa63fe8105ead79d2c13ff43a683f80e7c23fae274f2c0382a03f9643a9d63f87403fdd39e3a3c61b4a40045f03b2d612103fc3f6ce41e2f9083fe5737acd86b7a73fffb2d504a1576c3fa81c773d7f61ff3fa12b1f8cdd8d303fe6dfb2dc1987553fe2641b5cec00f9400501cbcc5014883fe3c33a459ab24b3fed2c6cebe4f5dc3fe69d635d74fec4400055252def7e1a3fc79ceaa77d14503fdcd09bdc8f73b33ff3018c971638d33fdd3256eb19fced3fc67b8d1ac146803fcab8f09f0c36a03fa67cd32955fe5040037a5029b8fbc73fe73ed9e3e6d78f3fd15355500cd8b03fdd9001087ca7c23ff5bee16cacf2cc3fe5cd6ecda4034a3fd32960a0ef6b3a3fdaf61091e82b773fc4701750a927a03fee106c186010f33fe6eddcf448ed773fce55db4e6173ac4009b3c31df6f2b33fb789d0fdf18d103fde2934b06e1a803fe5d96c24f94e863ffeec7dbc4d80ca3fdfd5b2732db5883feb20deabf67aa23ffa31b7199eb8f73fdce978dc97ef0e3fe47eec543492c93fec00b0ec2681ce3fee6782fbe2f1953fe8e548c2dec4503fe6436b6208d6163fe47f6aad9c039c3fc8125008803df43fe66ffb6d0327323feda97205416bd63fd2db7a347a94e83fe71a78ba4daef63fecf50696b905363feb6aa24aebaa4c3fcb71c769ffc9c03f91d37938799ec0400144ac996e32573fdf2378cb62ac863fe24916df128e083fd81aaf142db4223ffe013848cbe22a3fe7386e800ca6503fea33ed2158022c3ffd083a320936bf3feab3c07a98e80a3fbd9da6c4705da03fd3f32e23dda3fc3fb66f39d8f4fc884008b78a9d0dcded3fea38d55d9c42893fd40629090fb4343fc09dbac89691143fcf7b7326a324103fcf573aeb279fe43ff64437cbf23f143fe0c305ad88892e3fc945c344ec1af53faf755e9f87bef03fe66b55b4febf473fa89788ad07d1e03fe994d05cbd286c3fd24e1fbf0fafe03fd7ebba471590b03fb93953624ccd483ff4300fec9de2c83fd4176bab09f6583fdffb69f87160853fec8cf71695b8d43fdb78190c53f0e83f9cffa6389970803fc25d464d119d983fe6009f1e9f3087400900bd4fd1adce3f9329ce5d2fc3e03fa82a356ce014503fdb5db8ba243d343fd47484337d651c3fe9c4a5dd8795413ff3f69091d0dee63fc9e733ec0aaa173fe188eb049780ac3fd0ce4ebbfb540c3fe5a0f1e14af88d3fd245fab045b4863fd04312b15b41d03fe870f302f4b1d43fe1d4c9901c8ff33f9c21b18f92a0e03fc3712ffe89a2783fc0a7b69d393cb43fc5ed929c8da29c3fe20ee41ab0ffa23fddac1bf68866583fe0e0c4fdb732683fc00a9705cc6fb83fc9c06e754934303ff6ed75e8197d3e3fc4e6db0959c8343fe3d090f34ec4e93fc4e2951ba11bcc40079729af4930283fd12988243e145e3fec164403aae04a3ffdc2e8a0f88f633fe02be8011dccda3fe96ecd71b7c3a53fbe428a0aabe8403fd44af44b910f54400d479c68e9c5793fdd80fa14c512963fdbc92ff15f49683fdc404d60632eea40026b869a0102a53fedf62398a470cf400b142f7ed8db3f3ff9d2c6ebf238343fe85534621ad5003fc03d91ad07344c3feb375bcdad86353fe5ef99dc3591173fea913cdfa5edc83f51c1f84351aa003fed164bda4ed6a93fce2f81c7b63fa44000ebde6fa536cf3fd6aca2732449403fd46b609d6461243ff443bf0cb475013fe274b09f6778023fe081a1e56d8e963fe877545b011b263fe920b89cf75b093ff77730dad06d403fe9e2065cfe326b3fea0e2f0bedffa93fe5386d475c5ffc4005cd51528cac323fafc711a78fd6a03fed75de386f02dd3ffbfd4f4e5165193fdc059fdde912773fd86bb0d04d4cba3fb80142e56d00d03fd9684db8ca2dbe40081d8fe6deea973fd2033dbf3392743fed77cd18cc19c23fe97cb347302a6940021f094af8e0e23fde89a1c57696223fffb622950633323ff36fe0a8c6ccbf3fe6db9d1854ed393fe60994a40a52f83fba817cf06034683fe35ee16e58c1ca4003dec390bd2c5e3fea063ee98e6eb83f96c02fa89b75e03fe5b1990c1bb2d03ffd4aa4c7df59ce3fe06f574d88065c3ffa9accef0d143a3ff5b3fe5ccb42263fcedec68b771dd13fed907e5bbd328f3fe62b784e3ad7e53fe57214803e994d40012ccc489624fb3fe98ecd29aaacfa3fd738137faa9eb23fe2fe68d814a43140004e9cd94f546e3fe0b5ee04d3c0173fed9a6d12f020623ff155a9e01818713fe355d98dbe58c73fe2929b1f73a3493fe84ebf3fc38e963fe6dcdb61a704fb3ff3a27d07bfbe8e3fedbbec040ece9c3fd19307ef6f00cc3fe6ea065cf008633fcba92241d062e03fe81bcca45a73743ff4a4a167b066eb3fe1d92d059389583fd474e77c3582af3fe1fbacdcd5c15a3fdeeae6a4222ea63fb7894bdcad1a683fdefe3227a696e83fd5e2a6bfcc1d0a3fe9244ca22d03633fdb1bf31b25b400400741f2c30245f93fe57a1cb98f87eb3fdce26ec3c0af713ff4b1bdb574034a3fea9d9079f15d713fd491f6db17e36e3fd4bff7c8df095e3feafad702c15155400c7500fe36b4323fe606ce92dc6d7e3fef7b46657efe7b3fcfdfac1e3034943fd33635ad1ae1383fd2ce8dea71d3d24006beb18153ba7d3fe30cd1d44fa2713fe08d953b5f082e3fe43ff57da6f31d3fe8871164bde3483fccc14a2a7e74a03fd00c5fb23cc9e83fe21bcad681810a3fea91924e8f4a0a3fec1d5dc22f05b34001790c823897503fdaada751d89a083fe12184e3111e073ff4372590a0c4c23fe40d76a03264dc3fd1f7c938ace6d23fe35f2d8f8ec1d73feeee199d52a3073fe7f749f6bfc13c3f9f35d9131805403fbd97b8897603403fe2009dd23855d23ffcf72b9361589a3fc7894e26f0f6c03fe39b6d9ce9e7d03fdf8b32c74165fa3fd3f31eee4010603fee79426df054643fc1a0695d5aa94c3fe09e6097d42ee63fd2a2554a30b6483fc83cfcdd9afb9c3fddf385b52954d43fd895940769e8be4005a54362afecd43fec971d1ec986323fb342d53307bd5a3ffc24b9c76aa76a3fe6ac7e15c54f1d"
+test let PLANES_SIDES = "-++--+--+++----+--+-+---++-++-"
+test let CIRCLES = "3ffde687233d6a783ffb36b68b0349473ff5b5e75354fd7e3ffb9e614c21ed613ffb20de0e65ed5a3f9598c95d4c2980400335f4cfcfcf3c3fe3d02df6d806c43fb652f9107e1fbf4003d09227dee8c03ff2034803ada8423ff585f04170f1943fe44d71acf6cfcb400c0e6e1a3e87fe3fef50cd800da8f43ff5f3b8ce221e4c400d4918b0471486400561823d068ca5400acd9492873b2d4009cf9626bbd89d3ff0c3556d25cc424003f771a09b0d073ff1145e98eca87e40002f678835eb863fdb6d0b8d0aca8d4004e31941340c253ff7ff9babd7623b3fe2fc33599327323fe601cc38afdde540047f01af7a00adbfe0de65c0453ed53fc64bd31de008d14009c631c86ce75e3ff882651decebd03ff2cf79336f49833ff7e8fe7813c71a3ffc6800b1ee95213fbc139b3f5282af40020bd81e890bae3f974f92fb7b7dffbfb74d70350394173fe65da2f4a94a933ff1bc0da2bf59923fc5a2a849c03cc93fd9f7a0bfc6305f3ff38c48c616d8b93ff154115a735d253fc18625863e6844400190cea44fc4be401015a4ae12aef93fe16ecebb42c6f840098b1c17de7d343fdd862140c18c1b4005a76cc34ba1273ff0698ec032a6f83ffa04e91b5206353fe711ac189149c23ffadf82df4d52e63fec4c6ac2ea48443fe99c36182ce32a3ff03da05cd692e63ff60719f1a8a1ce3fba4ebd957d48cb3ff860b5ce7d296b3fe59d028b955cc2400cf7189be8807fbfd4a8026fcfec8140061c6cb75b490e3fc27cb38409061a400158d0259c24ee3feb28bec4b84d5f4001cb9371a1677f40052cb8874121a74008ac76d423c37540020a0662ccb23d3ff488487b8c1ab14007ef4851459d8f400827b4a3f083a14001a98871c48e144007cd0a4b7b66674003ae396375ef803ff1d71ca3329d49400197df0e02bbf83ff9af00deab370a3ffaa3ed456e0ec53ffb6807d9f93f2e3ff3e2e5196aaeb23ff61095cde6b4d7400b0b1e97b16deb3fde465f3222753e4006671657ca0ee3bfda4372bd9315d0400b62be7c1ab8013fd11a697fefc1a7400201b4ee8a53c6bfc2ea9c3c9e735d3fe440149e71b04b4001b24a14eed9d63fd02922d42387b34001776ccb37f5ac3fec8ac06ffe58b03fdad6596f7a11273fed9a726426837f3fdbd31128a8e2053ff52261e27b0c5e3fef3bef6650deeb3ff0a48017ff29fdbfe270d311bcd3863ffbd1f7228cc2793fdd3ba3aee3ecbb3fdd28b5cd94347b3fed1f7e268293a03fe16e9a7f22256d40067b3041684235bfc9bedc901e21a940061b0a7cdc5bc7bfef09f0aac7499c4000c384d878bd75bfe8cf88cb6697b43fe16907cc39cb923ff8f6af51e383984009efec36aa56b73ffa6f0f6f594fac40042f7139d95e8b3ff94faa1624cf8c4009aba0bed163e63fdd74ee490ec12a400b92a4db15900d4000605fd6525eb73ff308f44871bae940029a0f05625ceb3fef5f0f82c79ee04007cdbaed43edb63ff432f7fe440ada40081b35403a72803ff5f9c7075e29953fe005dc06deb6894006e1b6c67a6c853fedafd8c0d8333b3ffa5a1e249d59b93fe45003ab3c6b0f400918d8fbbdfb3e3fe6f333793bd2de3ffd4c2e6c972234400e5e09e54cbaaf3ff58f8387e290bc400bd3fbe724d8ca400158043b74ce6c400a09dd9b32d83540031e97cdf95cff3ffdea099fa5cfe64004f016d88f12d94003eaf0ee5ecb003ffd60eaab58673c3fe8873c7bc2ec243ff2abf239610671400813c7971c8e6d3ff19aaa112306243ff4f4e63bf117323ffdc21d96a459c53ff28dab64a6676e3fff367996458211bf9eb54ee0fcfba1400028ba8f0ce1bebfa8d7f3c9f074c03feb0bba49a5ecf43ff25742b99abf703fec2fb62e6b453b3febe2b31038fc68400ac677ae1c41c03ff786670cfacded40025688009ebf733ff7961ac49e33174003b475c2c253cfbfcba729801963154009ba495ab9b53a400796ea1d68a6ab4001051dfcd1920a400792eed4054b984001069646b8b99540024e3e413dcd833fffa0d87beb843b4001c445e35475403ffe4b9d1babf1013ff806fc1fc8d60b3fff694ecaaa05d03ffef9942d321fec3fe21e90b5e8b62c3fffc726080cb98c3ff543f29da283babfc8a3ad8d7288853ff05740027990e23ff0bf7418d55cc13ffbcc4ec80e12b23feb514d936fe3033ffdd86efdc395f93fdd915f85b697e53ffdc76e7ba5e94e3ff315b303a58a713ff50633d4e730043ff1cf0ea6353a853ff31b073f54d9033fe3ca6ca9d1ff3cbfcfd1e27ab76e133ff788be563cfde73fea13185a4cf9b6bf6df55f670d0f013fe1a8947b42bb464006dab4a1318edb4009ee08fbd95ca43ff8d90c40b29248400735e97a43506d3ffe6bd9d52bf6954001b2d9adf4b2373fffdf6477a57a1b400155bbc2cabdf23fd1ccc7b2ce3a504002a6f94b2d0ce03ff9d6e4f4f8f4494000367463e6b6783fe5876ab6872319400e121fec5d8def3ff1136aaa206afa3ffe28f2d509bdf540024625de3fec5e400518261f40f89a3ffb4a60403192634008bd472bbb50e53fd6a60a3e9beedd3ffa16b9d5ab995d40023c34964a16813ff78384925a684a3ff8857fdb4da3d9bfd70c7aa8ec8b7c400977d87617be75bfe50c7e37f5918f400919101327a4a23ff844a75be0af203ff94251174a9b9dbfda9b069ec2b5e8"
+test let CIRCLES_SIDES = "--+-+++----+---+++--+-----+--+"
+test let BALLS = "3fcea37efc48e06d3ff3c7673a23fc2240072ecfd3a055a33ff266221c7fd2d53fd598410582b9a340009c6d54c4c2bdbfd5b9f2e5589e753fdff9abd43dda7d3fefa72cacb35badbfe5394832e2e3f33ff5e802bb01d3b53ff7507ca00f225d3fd1ec285bf82cd73ff7cf8f331ca1163fefdc9916421c663ff54c865dd7e57b3ffb2de1e623d10b3fea1460bd88d67f4004560c3d0c3b5d3ffd7787baf8bbf43fe7868c431b1d3e40012d008855002f40018f8ec308e5943fe19ed35efab08b40002ef6c386fc383ffd346eb3ae05a83fdd9b0fcb07bd3f3ffb0f188c79cb0f400119de377bdb303fe19408076a0fa73ff600587002c8b54003841453a55a764005d8c31f5261a93ffdfed036c84efa4001d3977cf47dfd400df61df9979cda3ff8fdfcc080031240028e69e58bd03c400c97a56af281374006a421a208e5fb3ffe70ca9c3894b240083c634113d3424000dcb40357764c400436e81b0496a9400c5d9a8ca62f753fef4664d081d5c43fea93f92e81145b3ff6dfc4a2ec17783fd2cc9cf9de10353fc74804ef48ce3d40010856ef24f8d14003dd0b3cf9c3763fe8be1bb89a7dfa4004d6d6d51ea3f73fccb45ce85f1a6f3fe8a553f1f3a1c740073968cfffec723fe5d5920fed04c63ff32568035bb29e3ffc0840cedaf24f3fd03edcd830e3eb3ff10ed2aa4938ab3fcef3e723544ec5bfde157321a687a93fe8285572222b783fca16daa14079c7bfe5d0bc61370ac13fdddd54f14cbf403fded666a82683513fe4409ac019fe9f3fef06b593f3e0973fe53bb47a7a363a3fe95c2ee896ef89bfacb5e68ce536183fd4da04db8e4fe73ff80da52bf882334007a89eda72b9a0400fa4ed5bdef0433ff24c70a7fc90534002cfba5e399c40401073e117f5a3d33fec740e14e684734006fabeadf8507f3ffcecfb2173e308bfb5e482cbae11c04002b9054682d54f4008c8b2d52c949b3fda087e31f153e9400b298864a6460840040a0e34a2570c40021a7607daf0fe3fca082d4388e7d840012f6801de8f523ffd00aa779f61fe3feca384cdad56db4008e304c27cadea3ff8a4945d30ef5ebf9893b3f155e6613fff26bdf0bd2d474001cb5a080c90ee3fedd554a0337eb03ffaa9edba0af2c940029f9b5f238fe43ff2929f2a7644644004cf8ba88ebb9f400252371f3d2c043fdadd4e08bb7019bfd55617befa2591400d58013d9f1ecbbfaa96bb12bfc9453fc280b919a2ddbf400cc5b2b2abd05a3fd4bc7d2257b4f53fe1be782735df3b40048e73bcc154b2bfb697b4e4af29aabfe14cbdf97840d4400255f07ce586f8bfd4c0a84da781743fe4b05279027d213ffc55ec01c9ded93ff8f0e77a7b1af93fd1f3cab545192940054d30f03eb70f3ff7fa9464f12b643fe8dc6a5d9f8b41400256a1f39ff5254003d7ff081ed7e1bfc1735cdede9aa340031970b422f9de3ff7f89174a7bd5abfd5f32a9fbb4934400778db1e7b17ac4002dc5b5c6bb9bf3fccd03c19ae32363fedc160064502913fe9e28adc018c05400bbc6f5f0c8e823ff086e872cd01313ff5ab0a98e96b9b400c7cdcc53ee5583ff9642a27109b173ffc0b572ea70a40400126c5adc8e27f3fcf7838d735afe53feef20005f26ef7400c465d2821b1d8bfbc5e652eb89a893fdb8b948df850294004778cb2fac49640016386b0b615d23feb23075b6bbbcf3ff247d7ea0e5a273fffe31a44b49eedbfe0356a01ea3e8fbfc79434e2ec4d1d400d9d25e7cfeb873ff0492b3ce55b8f3fcf9a6c877e257e4003714df49bf5253ff24860eccc5acdbfbb2c76e51aabb740083871a2b89f13bfdca07bb9e2191f3ff8536ee49b08c7400249ffcd473dbf3ffe5692a2c719733fb9d273fd0786b4400a130cf015676f3ffc4da4547187cb3fe1e4b4da470aaa400411a82168c1f23feefff77e2527b43fde4fc309c2e12e4004f3f9995e82733ffcf0d2aac3b0bd3fe88483d21598074003d26b95a3a2653ffd20d90ab62f13bfcfa619a82282673fea98771e2a331f3ff77c3b4fe871363fec109c5c8e02133fed16ccb3485f963ffbdb4ca42d25023ff0d1fb360957a43ffc9db1b71699c53ff689f8dc419d993fd858596561870a3ff52e5a51291c2b3ff1f95e1cdd90563fed587501ec70693ffea38c7cf9c0273ff87e4b4109d6ea3fe3c96316a1eb2f3ff4412ad5cc47afbfe598b4e7dbbdd3bfa3d2a00db98eb03fd58217dd774a613fe6ed9637351f643ff65d66718ac0843fd6d9d11125c8473feab905a46656b0bfe0acb00bdcfde8bfdb9e601bd6232dbf920919bc78ee0fbfc5ececc389ce03bfbe85651ab4fe51bfc2231a599c5b1d3ff4bf6971df08e3bfd903ace00227fc40074993e95ceaab3ff06053be3338523fbaf041cf4206773ff7d3c8d746b6073ffdfa6a4b54e9834000d5c328379ec93ffce954c596ecf23ff24a4aabad16d73fef9173ca438268400d0c4211ca2dcc3ff2add8f3a25948bfb97673b39cda0140007f4d4fab381a3f9d18327cabdb813ff676d2e99dfc843fcf9795d0a684473ff7fee5bf3bd7d740077ded1db034b9bfbf6f04991f04604001fa5f93198f3a4009fa15dc2987323ff8f9e57ac215183fe6830bfefb76634009ef9c161dd5cb3ff25206254891754000c44477bbfc9e3ff918e6f4ace5c93fd9672715b37ad73fd947b7471e5c133ffaf6b1baca20e53ff71fbdccad3e9f400a9b9a411043783fefc1dcea620b8a3fffe94733bf14ec3ffd1ae5d3204b223ff0392d5169852b3ff8b14b40dcb6b54007d4fcebadf812400422fd0a499f993ff827f8736a01e04008304d08484d5c3ff5e0e66a1d15d53ff5c0c7366ffd1d40099c1a1770a3b53ffd235c3a27b6cd3fe9223fcbb377824001117e918c2d834003e3ea6a1ab1db3f9a591d8a49d41f3ffde7eccbd49bb14001a110baf10d1b3fb0ea083b662f9f3fed50e01fdb13a43ffbdcb7cab078bebfa5a8b2406597813ff95e4df7f57f6a3ff8f9528110476a3fe15c3df8f6af023fff3b6c035bd931400c71acc4a8a2f03ff4feac029068933ff0d86e1aefe58f4009c7103a64bf66400430e3cbfa927d3fe4eb267bc3eb7f4005435f4595c30240097dd88cdfa3833ff681ad711c7bf8400a828d482708744007a82175ef3efc3ff0e711fe79a95040062c59745f738c3ff797fbc4d261d13fe4d845d6c4f4bbbfb8b3201e1ce0d93ff02ded937b70473ff3c66a7f0640b33feaacff27d5a3533ff87c28a25b7df43fe25c3210ca70343fd50f1ae9fb05e83fee171a481972a33ff44b20df1eeeb13f8ca42655484bf03ffef158983e6f463feb7d32c2f0ec70bfd18014aeedd4473ff1e6d55c5c798e3ff248d8862d3c3f3ff9ebb500a178774006df11b3e9e04f3ff47801aa16ec74400083ea4abe3fea4000f5f5aab7588b3ffd3d6113facdcf40004a72d9cf333140027b6a3dd41d594002c541c6cf4a343ff9aaf9db2f1293400b06c5cf0bdd5f3fffb1636d3594e43ff8cf7e35396254400a66d212d22bdc3ffa3b9d7096d4c63fb4edfe9ab70b7f3ff7ff82839c958f40005ca1368177883fd44c229287e2af3ff42effda8c7c9a40003dc71ebf6a723fedb85024c3c01c4003b3b039ae6b613fc2850029d3efd73ff0af242e5726893ff04b128d0e803a3fe5e1cd69d27ffabf5a4d16c53dd80140064631f2a9d8a23fe98186f4ac36c93ffb45cfb1e75a723ffff1f7e4a69f943ff77a488bc401fb3ff860552997856e40051b7bc3a976993ff5fec8f39d04ef4000be62f3a7c7cb4002ec6cb49237393ff2a2ad031c1b2d3ff9b30190fcbfad4001d253f647b00e400031518e3d59ea4001d96b23219f3f4000d3895e2b8b003ff64fd070523dcf4000521dd92dbbf53ff7c573aea465353ffcd1c1698ef322400854ebec2ef39e400595cf37997415400206ccfa43a0fb40073a8271307aa6400176ff478ffa6c3fe9025f1fe933b44002658adbcd56fe400b54fc96df254b3fee197d7bfe9bde3ff79a2d4470624640047db011396ae53fe8cf7e993bd52340027b4eb63312e83fc47be3cd3f39484001a77bf178a747400d3d5813a8da7b3fe3e05ca23e37a23ff7154bbc32e2e1400959d357ad55663ff01c241dd1e6bc3fd974d422803f094005b1e02cf886fd3f951b6549b91abf3ff272ddf7e674f3400b42dbc0feb5cf400094c8bd15b7813fedf8b135df8149bfdaad56d85c93a64006293bad46b2c54004779941fdfba43fe7f8c30f103b003ffa85f2812e9a3e40111520e12e57d53ff25556717088ac3ff545feb717b623400ffba1dc52c19a3ff611393e100030400345f6ed3cc6294003e68f0cce428cbfd71f397933be293fe1d8896960ad78400548e00a356af33fe6c21c9da7d7ba3ff1b5a1d0e8500140009c16897e0b1e3ffbf5e6ad9cd3123ff18d328907bb7b3ff884e4a46b02033fe7c12fc1ba0fcc3fedf7d6205be27f3ffaaa50550f840b4000f0996c79a8843ff0fc452454a74b40003570f8ff699b40023316b3c8c13f3fe686fb0e1cb1eb40028d27392a7e4f3fea51e65ec0893a400595204b3cc87a3ff6e9759ab0bed13fd381a45f98e0443ffa841e519c48ed3ff93771faae5d613f93bc98dfa4c63f40072b1c2769ee43400707f4c3a664dd3fbedc1290fae5a04009ece6f86297fe4000680244f926d03fed2fcead72ee7e400578ccbb6f62bc40077d149b8c632d3ff1bb0cb360404b3ff045456733370d400721e33f63235540020791150fd6863ff32219f0f7ab964002ebd12301160b3faf8edfea83349f3fe3e4a4f1d9ce523ff5bfc40a6a2ac43ff47a59e7e9bc8e3fd3b8613875baef40031ca00efa5540bfb0594fa6594a8f3ff0a944017a499c3ff18c22586fe3c24003e670b3e0fb743ff359a3d92dd9894000e3e6791f50624006b6d640a3e71040051c6c11ed90a3400235c66f8f7d36400178d44ebfdc133ff7d56e699407724007e196ca04fa6e3ffb89cededdd7e83ffc2502c2d0b15040036cca0e0e00f740083c6a2857635f4000dca33e3a402e3ffdb4f646bc57b5"
+test let BALLS_SIDES = "-+-+--++---+---+---+++-+----++"
+
+test fn number(s: str, i: i64) -> f64 {
+    var w: u64 = 0
+    loop k in i * 16..i * 16 + 16 {
+        let c = s[k] as u64
+        w = w << 4 | (if c > 57 { c - 87 } else { c - 48 })
+    }
+    return math.f64_from_bits(w)
+}
+test fn told(s: str, i: i64) -> i64 { return if s[i] == '+' { 1 } else if s[i] == '-' { -1 } else { 0 } }
+test fn flat(s: str, i: i64) -> [2]f64 { return [number(s, i), number(s, i + 1)] }
+test fn space(s: str, i: i64) -> [3]f64 { return [number(s, i), number(s, i + 1), number(s, i + 2)] }
+
+test "points made to be close are on the side exact fractions say" {
+    loop i in 0..30 {
+        let (a, b, c) = (flat(LINES, i * 6), flat(LINES, i * 6 + 2), flat(LINES, i * 6 + 4))
+        let s = told(LINES_SIDES, i)
+        assert(side2(a, b, c) == s && side2(b, c, a) == s && side2(b, a, c) == -s && side2_exact(a, b, c) == s)
+        let (p, q, r, t) = (space(PLANES, i * 12), space(PLANES, i * 12 + 3), space(PLANES, i * 12 + 6), space(PLANES, i * 12 + 9))
+        let v = -told(PLANES_SIDES, i)
+        assert(side3(p, q, r, t) == v && side3(q, r, p, t) == v && side3(q, p, r, t) == -v && side3(t, r, q, p) == v)
+        let (e, f, g, h) = (flat(CIRCLES, i * 8), flat(CIRCLES, i * 8 + 2), flat(CIRCLES, i * 8 + 4), flat(CIRCLES, i * 8 + 6))
+        let w = told(CIRCLES_SIDES, i)
+        assert(in_circle(e, f, g, h) * side2(e, f, g) == w && in_circle(f, e, g, h) * side2(f, e, g) == w)
+        let (j, k, l, m, n) = (space(BALLS, i * 15), space(BALLS, i * 15 + 3), space(BALLS, i * 15 + 6), space(BALLS, i * 15 + 9), space(BALLS, i * 15 + 12))
+        let x = told(BALLS_SIDES, i)
+        assert(in_ball(j, k, l, m, n) * side3(j, k, l, m) == x && in_ball(k, j, l, m, n) * side3(k, j, l, m) == x)
+    }
+}
+
+test "a grid of floats round a line has one straight edge" {
+    // Shewchuk's picture: 0.5 and what follows it, against a line at 45 degrees.
+    let e = math.epsilon[f64]() * 0.5
+    loop y in 0..128 { loop x in 0..128 {
+        let p = [0.5 + x as f64 * e, 0.5 + y as f64 * e]
+        assert(side2([12.0, 12.0], [24.0, 24.0], p) == (if y > x { 1 } else if y < x { -1 } else { 0 }))
+    } }
+}
+
+test "round a whole grid, and far out, and what is no number" {
+    // Whole numbers: 25 = 5 5 0 0 = 3 3 4 4.
+    let on = [[5.0, 0.0], [3.0, 4.0], [0.0, 5.0], [-3.0, 4.0], [-5.0, 0.0], [-4.0, -3.0], [0.0, -5.0], [4.0, -3.0]]
+    loop i in 0..8 {
+        let far = [1e9, -3e9]
+        assert(in_circle(on[0], on[1], on[2], on[i]) == 0)
+        // Moved by a third of that the circle is one no more, but the answers still agree.
+        let (a, b, c, d) = (on[0] + far / 3.0, on[1] + far / 3.0, on[2] + far / 3.0, on[i] + far / 3.0)
+        assert(in_circle(a, b, c, d) == -in_circle(b, a, c, d) && in_circle(a, b, c, d) == in_circle(c, a, b, d))
+    }
+    assert(in_circle(on[0], on[1], on[2], [4.99, 0.0]) == 1 && in_circle(on[0], on[1], on[2], [5.01, 0.0]) == -1)
+    let cube = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    assert(side3(cube[0], cube[1], cube[2], cube[3]) == 1)
+    assert(in_ball(cube[0], cube[1], cube[2], cube[3], [1.0, 1.0, 1.0]) == 0)
+    assert(in_ball(cube[0], cube[1], cube[2], cube[3], [0.5, 0.5, 0.5]) == 1 && in_ball(cube[0], cube[1], cube[2], cube[3], [1.1, 1.0, 1.0]) == -1)
+    assert(side2([math.NAN, 0.0], [1.0, 0.0], [0.0, 1.0]) == 0 && side2([0.0, 0.0], [math.INF, 0.0], [0.0, 1.0]) == 0)
+    // Beside each other by the least there is, seen from far off.
+    assert(side2([1e60, 1e60], [-1e60, -1e60], [0.0, 1e-55]) == -1 && side2([1e60, 1e60], [-1e60, -1e60], [1e-55, 0.0]) == 1)
+}

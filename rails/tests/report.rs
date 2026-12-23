@@ -49,7 +49,7 @@ fn each_test_runs_on_its_own_and_gets_its_own_result() {
         "{err}"
     );
     assert!(err.contains("    replay: strata rails --memory --exact --test \"past the end\" t.str\n"), "{err}");
-    assert!(err.contains("rails memory: test \"its own assert\" ... failed: n: 3\n") || err.contains("rails memory: test \"its own assert\" ... failed: t.str:20: assert(n == 4) failed"), "{err}");
+    assert!(err.contains("rails memory: test \"its own assert\" ... failed: t.str:23: assert(n == 4) failed\n"), "{err}");
     assert!(err.contains("rails memory: test \"a stop it expects\" ... ok\n"), "{err}");
     // A leak made many times at one place is one line.
     assert!(err.contains("rails memory: test \"leaks three\" ... passed, with findings\n"), "{err}");

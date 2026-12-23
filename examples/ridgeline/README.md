@@ -100,15 +100,7 @@ strata build
 
 ### Build and package
 
-Use `strata build` or `strata build --debug` in this folder. The standard builds under `build/release` and `build/debug` use assets in the package root unless a stylesheet is present beside the executable. You can edit the project CSS and relaunch without recompiling.
-
-For a portable release, run the included [PowerShell script](build.ps1).
-
-```powershell
-.\build.ps1
-```
-
-The script builds the program and copies the executable, theme, icon, banner and license to `build/portable/release`. Use `-DebugBuild` for `build/portable/debug`. Rebuilding refreshes that copy from the package root. Supply `-Compiler` with the path to `strata.exe` if necessary.
+Use `strata build` or `strata build --debug` in this folder. The program goes in `build/release` or `build/debug`, and the theme, icon, banner and license beside it, as `files` in [strata.toml](strata.toml) lists them. That folder, less the `.built` record and the `.pdb`, is the portable release. Building again refreshes those copies from the package root, so change the theme there: `strata run` reads it where it is, with nothing copied.
 
 ## License
 

@@ -124,6 +124,13 @@ fn a_bool_and_a_choice_are_checked_as_their_types_say() {
     let choice_src = "type Kind =\n    | A\n    | B\n\nup fn main() -> i64 {\n    var raw: u8 = 9\n    let k = (&raw as *u8) as *Kind\n    return match k.* {\n        Kind.A => 1\n        Kind.B => 2\n    }\n}\n";
     let (_, _, err) = rails("choice", choice_src, &[]);
     assert!(err.contains("rails memory: finding: the program reads a `Kind` whose tag is 9, which names none of its variants\n    in main (p.str:8)"), "{err}");
+    // A tag of any size, for each of them never written.
+    for value in ["1", "300", "0x1_0000", "0x1_0000_0000"] {
+        let src = with_heap("", "    let k = raw(16) as *Kind\n    let copy = k.*\n    return if copy == Kind.A { 1 } else { 2 }")
+            .replacen("extern", &format!("type Kind = | A = 0 | B = {value}\n\nextern"), 1);
+        let (_, _, err) = rails("tag", &src, &[]);
+        assert!(err.contains("rails memory: finding: the program reads a `Kind` whose tag was never written\n    in main (p.str:"), "{value}: {err}");
+    }
     // A packed record's fields are read where they are: no alignment is asked of them.
     let packed_src = "type P = packed {\n    a: u8,\n    b: u32,\n    on: bool,\n}\n\nup fn main() -> i64 {\n    var p = P { a: 1, b: 2, on: true }\n    let q = &p\n    if q.on && q.b == 2 { return 5 }\n    return 0\n}\n";
     let (_, _, err) = rails("packed", packed_src, &[]);

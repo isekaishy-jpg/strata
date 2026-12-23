@@ -1,6 +1,7 @@
 """Differential fuzzer for many values needed at once, more than the processor has registers: each is
 worked out from earlier ones, most are read again much later, and all are in the answer. Between them
-are calls, some through a variable and some giving a small record. Checked against Python."""
+are calls, some through a variable and some giving a small record. Now and then a constant, or the
+address of a local, is written into an array at a place a call gives. Checked against Python."""
 import argparse
 import math
 import os
@@ -54,6 +55,8 @@ fn maybe(a: u64, b: u64) -> ?u64 {
     if (a & 1) == 0 { return a -% b }
     return null
 }
+fn place(a: u64) -> i64 { return ((a *% 3) & 3) as i64 }
+var PLACE: fn(u64) -> i64 = place
 var TWO: fn(u64, u64, i64) -> Two = two
 var MIXED: fn(u64, f64, f32, i64) -> Mixed = mixed
 var MAYBE: fn(u64, u64) -> ?u64 = maybe
@@ -96,8 +99,23 @@ def function(r, number):
         steps.append(lambda env: env.__setitem__(v, work(env)))
 
     floats = r.choice([0.1, 0.5, 0.9])
-    for _ in range(r.randint(12, 60)):
-        if r.random() < 0.1:
+    for _ in range(r.randint(1, 8) if r.random() < 0.2 else r.randint(12, 60)):
+        if r.random() < 0.08:
+            # Neither what is written nor the place is kept in a register for long.
+            a, b, c, p = pick('u64'), pick('u64'), pick('u64'), name('u64')
+            if r.random() < 0.5:
+                k = r.choice([0xFFFFFFFF, r.getrandbits(63) | 1 << 40])
+                lines.append(f'    var s{p}: [4]u64 = [{b}; 4]\n    s{p}[PLACE({a})] = {k}\n    let {p} = s{p}[0] ^ s{p}[1]')
+            else:
+                k = None
+                lines.append(f'    var o{p} = {b}\n    var h{p} = {c}\n    var s{p}: [4]*u64 = [&o{p}; 4]\n    s{p}[PLACE({a})] = &h{p}\n    let {p} = s{p}[0].* ^ s{p}[1].*')
+
+            def placed(env, a=a, b=b, c=c, k=k, p=p):
+                row = [env[b]] * 4
+                row[env[a] * 3 & 3] = env[c] if k is None else k
+                env[p] = row[0] ^ row[1]
+            steps.append(placed)
+        elif r.random() < 0.1:
             a, b, x, y, n = pick('u64'), pick('u64'), pick('f64'), pick('f32'), r.randrange(3)
             kind = r.choice(['two', 'mixed', 'maybe'])
             by = r.choice([kind, kind.upper()])
@@ -137,8 +155,12 @@ def function(r, number):
             elif how == 'copysign':
                 let(t, f'math.copysign({as_t(a)}, {b})', lambda env, a=a, b=b: math.copysign(env[a], env[b]))
             elif how == 'choose':
+                # One of two numbers, a constant as often as not.
                 cmp = r.choice(list(COMPARE))
-                let(t, f'if {a} {cmp} {b} {{ {b} }} else {{ {c} }}', lambda env, a=a, b=b, c=c, cmp=cmp: env[b] if COMPARE[cmp](env[a], env[b]) else env[c])
+                p, q = (r.choice([0.5, -2.0, 3.25, 100.0]) if r.random() < 0.5 else v for v in (b, c))
+                chosen = lambda env, v: env[v] if v in env else v
+                let(t, f'if {a} {cmp} {b} {{ {p}{"" if p == b else f" as {t}"} }} else {{ {q} }}',
+                    lambda env, a=a, b=b, p=p, q=q, cmp=cmp: chosen(env, p) if COMPARE[cmp](env[a], env[b]) else chosen(env, q))
             elif how == 'cast':
                 o = 'f64' if t == 'f32' else 'f32'
                 a = pick(o)
@@ -240,7 +262,7 @@ def program(r, _):
             expect += [signed(v) for v in run(row)]
         # The first again, worked out when compiling, when a `var` holding a function has none.
         named = text.replace(f'fn f{f}(', f'fn g{f}(')
-        for held in ('TWO', 'MIXED', 'MAYBE'):
+        for held in ('TWO', 'MIXED', 'MAYBE', 'PLACE'):
             named = named.replace(held + '(', held.lower() + '(')
         fns.append(named + f'\n\nfn made{f}() -> [400]u64 {{\n    var out: [400]u64 = [0; 400]\n'
                    f'    g{f}({", ".join(map(repr, rows[0]))}, ^out[0], ^out[0] as ^f64)\n    return out\n}}')

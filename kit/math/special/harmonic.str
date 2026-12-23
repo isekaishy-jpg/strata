@@ -1,0 +1,300 @@
+//! What goes round a ball in waves, as sines do round a circle (*spherical harmonics*): a field of directions as a row of numbers, the first few of which hold what is smooth in it.
+//!
+//!     harmonic.legendre(3, 1, x)                      // P, the way up and down
+//!     harmonic.at(2, -1, [x, y, z])                   // one wave in a direction
+//!     harmonic.all(out[..], 4, dir)                   // all up to degree 4, 25 numbers
+//!     harmonic.turn(alloc, c[..], 4, m)               // the numbers of the field turned
+//!
+//!     var light = harmonic.Light[f32].dark()          // light from all sides in 9 colours, as renderers keep it
+//!     light.add(dir, colour, share_of_the_ball)       // for each point looked at
+//!     light.irradiance().at(normal)                   // what a dull surface gets
+//!
+//! A wave has a *degree* `l` of 0 and up, and an *order* `m` from `-l` to `l`: `|m|` times round. The real ones stand at `l (l + 1) + m` in a row, orders below 0 being the sines. They are
+//! *orthonormal*: the area over the ball of one squared is 1, of two different ones 0, so a field's number for a wave is the area of the two multiplied. Directions have length 1, and the waves turn
+//! about the third axis.
+
+use std.math
+use std.mem
+
+// What takes the wave (l - 1, m) and (l - 2, m) to (l, m), all of area 1.
+fn step(l: f64, m: f64) -> (f64, f64) {
+    let a = math.sqrt((4.0 * l * l - 1.0) / (l * l - m * m))
+    return (a, a * math.sqrt(((l - 1.0) * (l - 1.0) - m * m) / (4.0 * (l - 1.0) * (l - 1.0) - 1.0)))
+}
+// The wave (l, m) up and down, m from 0, without its sine to the power m.
+fn upright(l: i64, m: i64, z: f64) -> f64 {
+    var here = 0.28209479177387814
+    loop i in 1..m + 1 { here *= math.sqrt(1.0 + 0.5 / i as f64) }
+    var before = 0.0
+    loop i in m + 1..l + 1 {
+        let (a, b) = step(i as f64, m as f64)
+        let next = a * z * here - b * before
+        before = here
+        here = next
+    }
+    return here
+}
+/// How the wave goes up and down, at `x`, the cosine of the angle from the pole: `level(l, m, x) e^(i m phi)` is the complex wave, as in physics and SciPy's `sph_harm_y`, with `(-1)^m` for an `m`
+/// above 0. To some 1e-15 times the root of `l`; for orders in the hundreds near a pole it is below what a float holds, and 0.
+up fn level(l: i64, m: i64, x: f64) -> f64 {
+    let n = math.abs(m)
+    if l < 0 || n > l { return 0.0 }
+    let v = upright(l, n, x) * math.pow(math.sqrt((1.0 - x) * (1.0 + x)), n as f64)
+    return if m > 0 && m % 2 == 1 { -v } else { v }
+}
+/// The associated Legendre function *P* of degree `l` and order `m`, with `(-1)^m` (as SciPy and the DLMF have it), for `x` from -1 to 1. Without orders it is `kit.math.polynomial.orthogonal`'s. It
+/// grows as `l^m`: `level` does not.
+up fn legendre(l: i64, m: i64, x: f64) -> f64 {
+    let n = math.abs(m)
+    if l < 0 || n > l { return 0.0 }
+    // (l + m)! / (l - m)!, by its root so that it lasts longer.
+    var by = 1.0
+    loop i in l - n + 1..l + n + 1 { by *= math.sqrt(i as f64) }
+    let v = level(l, m, x) * math.sqrt(4.0 * math.PI / (2 * l + 1) as f64)
+    return if m >= 0 { v * by } else { v / by }
+}
+
+/// One real wave in the direction `d`: `x` and `y` round, `z` up.
+up fn at(l: i64, m: i64, d: [3]f64) -> f64 {
+    let n = math.abs(m)
+    if l < 0 || n > l { return 0.0 }
+    // The sine to the power m times the cosine and sine of m times the angle: (x + iy)^m.
+    var (c, s) = (1.0, 0.0)
+    loop _ in 0..n {
+        let t = c * d[0] - s * d[1]
+        s = c * d[1] + s * d[0]
+        c = t
+    }
+    return upright(l, n, d[2]) * (if m == 0 { 1.0 } else if m > 0 { math.SQRT2 * c } else { math.SQRT2 * s })
+}
+/// All real waves up to the degree `most` in the direction `d`, `(most + 1)^2` of them, each at `l (l + 1) + m`.
+up fn all[T](out: []T, most: i64, d: [3]T) {
+    assert(most >= 0 && out.len >= (most + 1) * (most + 1))
+    let (x, y, z) = (d[0] as f64, d[1] as f64, d[2] as f64)
+    var (c, s, first) = (1.0, 0.0, 0.28209479177387814)
+    loop m in 0..most + 1 {
+        var (here, before) = (first, 0.0)
+        let by = if m == 0 { 1.0 } else { math.SQRT2 }
+        loop l in m..most + 1 {
+            if l > m {
+                let (a, b) = step(l as f64, m as f64)
+                let next = a * z * here - b * before
+                before = here
+                here = next
+            }
+            out[l * (l + 1) - m] = (by * s * here) as T
+            out[l * (l + 1) + m] = (by * c * here) as T
+        }
+        let t = c * x - s * y
+        s = c * y + s * x
+        c = t
+        first *= math.sqrt(1.0 + 0.5 / (m + 1) as f64)
+    }
+}
+
+// The turn of one degree's numbers, l + l + 1 square and row by row, from that of the degree before and of the first, by which each is made (Ivanic and Ruedenberg's).
+type Band = { p: []f64, l: i64 }
+fn Band.of(b: Band, m: i64, n: i64) -> f64 { return b.p[(m + b.l) * (2 * b.l + 1) + n + b.l] }
+fn joined(one: Band, less: Band, i: i64, m: i64, n: i64, l: i64) -> f64 {
+    if n == l { return one.of(i, 1) * less.of(m, l - 1) - one.of(i, -1) * less.of(m, 1 - l) }
+    if n == -l { return one.of(i, 1) * less.of(m, 1 - l) + one.of(i, -1) * less.of(m, l - 1) }
+    return one.of(i, 0) * less.of(m, n)
+}
+fn next_band(to: Band, one: Band, less: Band) {
+    let l = to.l
+    let at = fn(m: i64) -> f64 { return m as f64 }
+    loop m in -l..l + 1 { loop n in -l..l + 1 {
+        let k = math.abs(m)
+        let under = if math.abs(n) == l { at(2 * l * (2 * l - 1)) } else { at((l + n) * (l - n)) }
+        let u = math.sqrt(at((l + m) * (l - m)) / under)
+        let v = 0.5 * math.sqrt((if m == 0 { 2.0 } else { 1.0 }) * at((l + k - 1) * (l + k)) / under) * (if m == 0 { -1.0 } else { 1.0 })
+        let w = if m == 0 { 0.0 } else { -0.5 * math.sqrt(at((l - k - 1) * (l - k)) / under) }
+        var sum = 0.0
+        if u != 0.0 { sum += u * joined(one, less, 0, m, n, l) }
+        if v != 0.0 {
+            sum += v * (if m == 0 { joined(one, less, 1, 1, n, l) + joined(one, less, -1, -1, n, l) }
+                else if m > 0 { joined(one, less, 1, m - 1, n, l) * (if m == 1 { math.SQRT2 } else { 1.0 }) - (if m == 1 { 0.0 } else { joined(one, less, -1, 1 - m, n, l) }) }
+                else { (if m == -1 { 0.0 } else { joined(one, less, 1, m + 1, n, l) }) + joined(one, less, -1, -m - 1, n, l) * (if m == -1 { math.SQRT2 } else { 1.0 }) })
+        }
+        if w != 0.0 {
+            sum += w * (if m > 0 { joined(one, less, 1, m + 1, n, l) + joined(one, less, -1, -m - 1, n, l) } else { joined(one, less, 1, m - 1, n, l) - joined(one, less, -1, 1 - m, n, l) })
+        }
+        to.p[(m + l) * (2 * l + 1) + n + l] = sum
+    } }
+}
+/// The numbers `c` of a field up to the degree `most`, once it has been turned by `m` (what was in the direction `d` is then in `m d`). The work goes with the third power of the degree.
+up fn turn[T](alloc: mem.Allocator, c: []T, most: i64, m: [3][3]T) {
+    assert(most >= 0 && c.len >= (most + 1) * (most + 1))
+    if most == 0 { return }
+    let side = 2 * most + 1
+    let room = mem.alloc_array[f64](alloc, 2 * side * side + side + 9)
+    defer mem.free_array[f64](alloc, room, 2 * side * side + side + 9)
+    // Degree 1 is the direction itself, as y, z, x.
+    let axis = [1, 2, 0]
+    let one = Band { p: room[0..9], l: 1 }
+    loop r in 0..3 { loop k in 0..3 { one.p[r * 3 + k] = m[axis[k]][axis[r]] as f64 } }
+    let (a, b, was) = (room[9..9 + side * side], room[9 + side * side..9 + 2 * side * side], room[9 + 2 * side * side..9 + 2 * side * side + side])
+    var band = one
+    loop l in 1..most + 1 {
+        if l > 1 {
+            let to = Band { p: if l % 2 == 0 { a } else { b }, l }
+            next_band(to, one, band)
+            band = to
+        }
+        let row = c[l * l..(l + 1) * (l + 1)]
+        loop i in 0..row.len { was[i] = row[i] as f64 }
+        loop i in 0..row.len {
+            var sum = 0.0
+            loop k in 0..row.len { sum += band.p[i * row.len + k] * was[k] }
+            row[i] = sum as T
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Light
+// ---------------------------------------------------------------------------
+
+/// Light from all sides, or any three numbers of a direction, by its waves up to degree 2: enough for what a dull surface gets to within some hundredths (Ramamoorthi and Hanrahan's). The order is
+/// `all`'s, that of most renderers.
+up type Light[T] = { c: [9][3]T }
+
+// The nine waves in a direction.
+fn nine[T](d: [3]T) -> [9]T {
+    let (x, y, z) = (d[0], d[1], d[2])
+    let (a, b) = (0.4886025119029199 as T, 1.0925484305920792 as T)
+    return [
+        0.28209479177387814 as T, a * y, a * z, a * x, b * x * y, b * y * z,
+        0.31539156525252005 as T * (3.0 as T * z * z - 1.0 as T), b * x * z, 0.5462742152960396 as T * (x * x - y * y),
+    ]
+}
+/// None at all.
+up fn Light.dark[T]() -> Light[T] { return Light[T] { c: [[0.0 as T; 3]; 9] } }
+/// The same from every side.
+up fn Light.even[T](colour: [3]T) -> Light[T] {
+    var l = Light.dark[T]()
+    l.c[0] = colour * (3.5449077018110318 as T)
+    return l
+}
+/// Adds `colour` from the direction `d` over so much `area` of the ball, all of which is `4 pi`: for a picture of all sides, each point with the area it takes up; for one small lamp, 1 with its
+/// strength as the colour.
+up fn Light.add[T](l: *Light[T], d: [3]T, colour: [3]T, area: T) {
+    let w = nine(d)
+    loop i in 0..9 { l.c[i] = l.c[i] + colour * (w[i] * area) }
+}
+/// What comes from the direction `d`.
+up fn Light.at[T](l: Light[T], d: [3]T) -> [3]T {
+    let w = nine(d)
+    var sum: [3]T = [0.0 as T; 3]
+    loop i in 0..9 { sum = sum + l.c[i] * w[i] }
+    return sum
+}
+/// Each degree times a number: what spreads every point of light alike about its direction does no more than that. `[1, 2/3, 1/4]` is what a dull surface sees, less for the later ones softens and
+/// takes away rings about a strong lamp.
+up fn Light.by_degree[T](l: Light[T], by: [3]T) -> Light[T] {
+    var o = l
+    loop i in 0..9 { o.c[i] = l.c[i] * by[if i == 0 { 0 } else if i < 4 { 1 } else { 2 }] }
+    return o
+}
+/// What falls on a surface that faces `d`, all of the half ball by its cosine: `at` of it gives that for a normal. Times a dull surface's colour over pi it is what comes back.
+up fn Light.irradiance[T](l: Light[T]) -> Light[T] { return l.by_degree([math.PI as T, 2.0943951023931953 as T, 0.7853981633974483 as T]) }
+// One row of `m` times three colours.
+fn over[T](m: [3][3]T, r: i64, x: [3]T, y: [3]T, z: [3]T) -> [3]T { return x * m[0][r] + y * m[1][r] + z * m[2][r] }
+/// The light turned by `m`: as `turn`, without memory.
+up fn Light.turn[T](l: *Light[T], m: [3][3]T) -> Light[T] {
+    var o = Light[T] { c: [l.c[0]; 9] }
+    let (x, y, z) = (l.c[3], l.c[1], l.c[2])
+    o.c[3] = over(m, 0, x, y, z)
+    o.c[1] = over(m, 1, x, y, z)
+    o.c[2] = over(m, 2, x, y, z)
+    // Degree 2 is a matrix q that is its own mirror, for d q d: it turns as m q mt.
+    let (xy, yz, xz) = (l.c[4], l.c[5], l.c[7])
+    let zz = l.c[6] * (0.5773502691896258 as T)
+    let (xx, yy) = (l.c[8] - zz, -l.c[8] - zz)
+    let (ax, ay, az) = (over(m, 0, xx, xy, xz), over(m, 0, xy, yy, yz), over(m, 0, xz, yz, zz + zz))
+    let (bx, by, bz) = (over(m, 1, xx, xy, xz), over(m, 1, xy, yy, yz), over(m, 1, xz, yz, zz + zz))
+    let (cx, cy, cz) = (over(m, 2, xx, xy, xz), over(m, 2, xy, yy, yz), over(m, 2, xz, yz, zz + zz))
+    o.c[4] = over(m, 1, ax, ay, az)
+    o.c[5] = over(m, 2, bx, by, bz)
+    o.c[7] = over(m, 2, ax, ay, az)
+    o.c[6] = over(m, 2, cx, cy, cz) * (0.8660254037844386 as T)
+    o.c[8] = (over(m, 0, ax, ay, az) - over(m, 1, bx, by, bz)) * (0.5 as T)
+    return o
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use kit.math.quat
+// Points all over the ball, each with as much area (Fibonacci's).
+test fn point(i: i64, n: i64) -> [3]f64 {
+    let z = 1.0 - (2 * i + 1) as f64 / n as f64
+    let (s, c) = math.sin_cos(2.399963229728653 * i as f64)
+    let r = math.sqrt(1.0 - z * z)
+    return [r * c, r * s, z]
+}
+test "area 1, and square to each other" {
+    let n = 4000
+    var sums: [49][49]f64 = [[0.0; 49]; 49]
+    loop i in 0..n {
+        var w: [49]f64 = [0.0; 49]
+        let d = point(i, n)
+        all(w[..], 6, d)
+        loop a in 0..49 { loop b in 0..49 { sums[a][b] += w[a] * w[b] * 4.0 * math.PI / n as f64 } }
+        if i % 400 == 7 {
+            // One alone is the same, and as `level` has it round.
+            loop l in 0..7 { loop m in -l..l + 1 {
+                assert(math.abs(at(l, m, d) - w[l * (l + 1) + m]) < 1e-13)
+                let turn = math.abs(m) as f64 * math.atan2(d[1], d[0])
+                let want = level(l, -math.abs(m), d[2]) * (if m == 0 { 1.0 } else if m > 0 { math.SQRT2 * math.cos(turn) } else { math.SQRT2 * math.sin(turn) })
+                assert(math.abs(at(l, m, d) - want) < 1e-13)
+            } }
+        }
+    }
+    loop a in 0..49 { loop b in 0..49 { assert(math.abs(sums[a][b] - (if a == b { 1.0 } else { 0.0 })) < 1e-2) } }
+}
+test "turned" {
+    let m = quat.Quat.about([0.36, -0.48, 0.8], 2.1).to_matrix()
+    loop i in 0..20 {
+        let d = point(i, 20)
+        var (a, b) = ([0.0; 121], [0.0; 121])
+        all(a[..], 10, d)
+        turn(&mem.heap, a[..], 10, m)
+        all(b[..], 10, math.mul(m, d))
+        loop k in 0..121 { assert(math.abs(a[k] - b[k]) < 1e-12) }
+    }
+}
+test "light" {
+    // Light of degree 2 looked at from all sides comes back as it was, and turned as it should.
+    let of = fn(d: [3]f64) -> [3]f64 { return [1.0 + d[0], 2.0 - d[1] * d[2], d[2] * d[2] + d[0] * d[1]] }
+    var l = Light.dark[f64]()
+    loop i in 0..20000 {
+        let d = point(i, 20000)
+        l.add(d, of(d), 4.0 * math.PI / 20000.0)
+    }
+    let m = quat.Quat.about([0.6, 0.0, 0.8], 0.7).to_matrix()
+    let t = l.turn(m)
+    loop i in 0..30 {
+        let d = point(i, 30)
+        let (a, b, want) = (l.at(d), t.at(math.mul(m, d)), of(d))
+        loop k in 0..3 { assert(math.abs(a[k] - want[k]) < 1e-3 && math.abs(a[k] - b[k]) < 1e-13) }
+    }
+    // The same from all sides falls on every surface as pi times it; and a lamp by the cosine, nearly.
+    let e = Light.even([1.0, 2.0, 0.5]).irradiance().at([0.0, 0.6, 0.8])
+    assert(math.abs(e[0] - math.PI) < 1e-14 && math.abs(e[1] - math.TAU) < 1e-14 && math.abs(Light.even([3.0, 3.0, 3.0]).at([1.0, 0.0, 0.0])[0] - 3.0) < 1e-14)
+    var lamp = Light.dark[f64]()
+    lamp.add([0.0, 0.0, 1.0], [1.0, 1.0, 1.0], 1.0)
+    let i = lamp.irradiance()
+    assert(math.abs(i.at([0.0, 0.0, 1.0])[0] - 1.0625) < 1e-14 && math.abs(i.at([1.0, 0.0, 0.0])[0]) < 0.1)
+}
+
+test "against SciPy" {
+    assert(math.abs(legendre(3, 1, 0.3) - 0.7869998411689801) < 1e-13)
+    assert(math.abs(legendre(4, -2, -0.6) - 0.02026666666666667) < 1e-13)
+    assert(math.abs(legendre(7, 0, 0.9) - -0.36782499375) < 1e-13)
+    assert(math.abs(level(5, -3, 0.4) - 0.11718635759735085) < 1e-13)
+    assert(math.abs(level(5, 3, 0.4) - -0.11718635759735085) < 1e-13)
+    assert(math.abs(level(40, 11, 0.7) - 0.39088559290969666) < 1e-12)
+    assert(level(2, 3, 0.1) == 0.0 && legendre(3, 1, 1.0) == 0.0 && level(3, 0, 1.0) > 0.0)
+}

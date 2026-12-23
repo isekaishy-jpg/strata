@@ -29,6 +29,10 @@ pub enum Shape {
     StoreImm,
     /// `dst, a, r`: the last operand a general register or memory.
     FromGeneral,
+    /// `dst, a, r, imm8`: as `FromGeneral`, with a byte.
+    FromGeneralImm,
+    /// `r, src, imm8`: one of a vector register's numbers in a general one, or in memory.
+    MoveOutImm,
     /// `dst, r`: a general register's bits in a vector register.
     MoveIn,
     /// `r, src`: a vector register's bits in a general one.
@@ -275,6 +279,9 @@ table! {
     MULX "mulx" 2 3 W1, 0xF6 Product;
     // The second operand turned over, and the third: `~a & b`.
     ANDN "andn" 2 0 W1, 0xF2 General;
+    // The low bits of the second operand put where the third has bits set, and taken from there.
+    PDEP "pdep" 2 3 W1, 0xF5 General;
+    PEXT "pext" 2 2 W1, 0xF5 General;
     VPSHUFB "vpshufb" 2 1 ANY, 0x00 Three;
     VPERMQ "vpermq" 3 1 W1, 0x00 TwoImm;
     VPBROADCASTB "vpbroadcastb" 2 1 W0, 0x78 Two, half;
@@ -285,6 +292,48 @@ table! {
     VPACKSSWB "vpacksswb" 1 1 ANY, 0x63 Three;
     VPMOVSXBD "vpmovsxbd" 2 1 ANY, 0x21 Two, half;
     VPMOVZXBD "vpmovzxbd" 2 1 ANY, 0x31 Two, half;
+    VPMOVSXWD "vpmovsxwd" 2 1 ANY, 0x23 Two, half;
+    VPMOVZXWD "vpmovzxwd" 2 1 ANY, 0x33 Two, half;
+    VPMOVSXBW "vpmovsxbw" 2 1 ANY, 0x20 Two, half;
+    VPMOVZXBW "vpmovzxbw" 2 1 ANY, 0x30 Two, half;
+    VPMOVSXBQ "vpmovsxbq" 2 1 ANY, 0x22 Two, half;
+    VPMOVZXBQ "vpmovzxbq" 2 1 ANY, 0x32 Two, half;
+    VPMOVSXWQ "vpmovsxwq" 2 1 ANY, 0x24 Two, half;
+    VPMOVZXWQ "vpmovzxwq" 2 1 ANY, 0x34 Two, half;
+    VPMOVSXDQ "vpmovsxdq" 2 1 ANY, 0x25 Two, half;
+    VPMOVZXDQ "vpmovzxdq" 2 1 ANY, 0x35 Two, half;
+    VPABSB "vpabsb" 2 1 ANY, 0x1C Two;
+    VPABSW "vpabsw" 2 1 ANY, 0x1D Two;
+    VPABSD "vpabsd" 2 1 ANY, 0x1E Two;
+    // Shifted by the amount in the low half of a register, whatever the width.
+    VPSLLW_BY "vpsllw" 1 1 ANY, 0xF1 Three, half;
+    VPSLLD_BY "vpslld" 1 1 ANY, 0xF2 Three, half;
+    VPSLLQ_BY "vpsllq" 1 1 ANY, 0xF3 Three, half;
+    VPSRLW_BY "vpsrlw" 1 1 ANY, 0xD1 Three, half;
+    VPSRLD_BY "vpsrld" 1 1 ANY, 0xD2 Three, half;
+    VPSRLQ_BY "vpsrlq" 1 1 ANY, 0xD3 Three, half;
+    VPSRAW_BY "vpsraw" 1 1 ANY, 0xE1 Three, half;
+    VPSRAD_BY "vpsrad" 1 1 ANY, 0xE2 Three, half;
+    // Each by an amount of its own.
+    VPSLLVD "vpsllvd" 2 1 W0, 0x47 Three;
+    VPSLLVQ "vpsllvq" 2 1 W1, 0x47 Three;
+    VPSRLVD "vpsrlvd" 2 1 W0, 0x45 Three;
+    VPSRLVQ "vpsrlvq" 2 1 W1, 0x45 Three;
+    VPSRAVD "vpsravd" 2 1 W0, 0x46 Three;
+    // Whole numbers put together, and taken apart.
+    VPUNPCKLWD "vpunpcklwd" 1 1 ANY, 0x61 Three;
+    VPUNPCKLDQ "vpunpckldq" 1 1 ANY, 0x62 Three;
+    VPUNPCKLQDQ "vpunpcklqdq" 1 1 ANY, 0x6C Three;
+    VINSERTI128 "vinserti128" 3 1 W0, 0x38 ThreeImm, half;
+    VPBLENDD "vpblendd" 3 1 W0, 0x02 ThreeImm;
+    VPINSRB "vpinsrb" 3 1 W0, 0x20 FromGeneralImm;
+    VPINSRW "vpinsrw" 1 1 W0, 0xC4 FromGeneralImm;
+    VPINSRD "vpinsrd" 3 1 W0, 0x22 FromGeneralImm;
+    VPINSRQ "vpinsrq" 3 1 W1, 0x22 FromGeneralImm;
+    VPEXTRB "vpextrb" 3 1 W0, 0x14 MoveOutImm;
+    VPEXTRW "vpextrw" 3 1 W0, 0x15 MoveOutImm;
+    VPEXTRD "vpextrd" 3 1 W0, 0x16 MoveOutImm;
+    VPEXTRQ "vpextrq" 3 1 W1, 0x16 MoveOutImm;
 }
 
 /// How `vroundsd` and its kin round: to the nearest with ties to even, down, up, toward zero,
@@ -345,7 +394,7 @@ impl Asm {
     /// shape gives them, `last` the operand that may be memory, and the byte that ends it. `wide`
     /// works 256 bits.
     pub fn vex(&mut self, v: &Vex, wide: bool, reg: u8, first: u8, last: Operand, imm: Option<u8>) {
-        debug_assert_eq!(imm.is_some(), matches!(v.shape, ThreeImm | Four | TwoImm | Shift(_) | StoreImm), "{}", v.name);
+        debug_assert_eq!(imm.is_some(), matches!(v.shape, ThreeImm | Four | TwoImm | Shift(_) | StoreImm | FromGeneralImm | MoveOutImm), "{}", v.name);
         let (b, x) = match last {
             Operand::X(r) => (r as u8 >= 8, false),
             Operand::G(r) => (r.is_ext(), false),
@@ -357,12 +406,12 @@ impl Asm {
             ToGeneral | Count | General => 1 << reg,
             Product => 1 << reg | 1 << first,
             Shift(_) => 1 << (16 + first),
-            MoveOut | Store | StoreImm => match last {
+            MoveOut | MoveOutImm | Store | StoreImm => match last {
                 Operand::X(r) => 1 << (16 + r as u32),
                 Operand::G(r) => 1 << r as u32,
                 Operand::M(_) => 0,
             },
-            Three | ThreeImm | Four | Two | TwoImm | FromGeneral | MoveIn => 1 << (16 + reg),
+            Three | ThreeImm | Four | Two | TwoImm | FromGeneral | FromGeneralImm | MoveIn => 1 << (16 + reg),
         };
         let w = v.w == Some(true);
         // The register numbers' top bits, and the second operand whole, are written inverted.
@@ -420,7 +469,7 @@ pub fn decode(
     let v = ALL.iter().find(|v| {
         (v.map, v.pp, v.op) == (map, pp, op) && v.w.is_none_or(|want| want == w) && !matches!(v.shape, Shift(n) if n != extension)
     })?;
-    let general = matches!(v.shape, FromGeneral | MoveIn | MoveOut | Count | Product | General).then_some(w);
+    let general = matches!(v.shape, FromGeneral | FromGeneralImm | MoveIn | MoveOut | MoveOutImm | Count | Product | General).then_some(w);
     let (reg, mut rm, mut next) = operand(at + op_at + 1, [r, x, b], general);
     let file = if wide { "ymm" } else { "xmm" };
     // A register the operand reader names is `xmm`: in a 256-bit form it is the whole of it.
@@ -434,6 +483,8 @@ pub fn decode(
     let name = v.name;
     let text = match v.shape {
         Three | FromGeneral => format!("{name} {file}{reg}, {file}{first}, {rm}"),
+        FromGeneralImm => format!("{name} xmm{reg}, xmm{first}, {rm}, {}", imm()?),
+        MoveOutImm => format!("{name} {rm}, xmm{reg}, {}", imm()?),
         ThreeImm => format!("{name} {file}{reg}, {file}{first}, {rm}, {}", imm()?),
         Four => format!("{name} {file}{reg}, {file}{first}, {rm}, {file}{}", imm()? >> 4),
         Two => format!("{name} {file}{reg}, {rm}"),
@@ -469,9 +520,9 @@ mod tests {
         let mut out = Vec::new();
         let narrow_only = |v: &Vex| {
             v.name.ends_with("sd") && !v.name.starts_with("vbroadcast") || v.name.ends_with("ss") && !v.name.starts_with("vbroadcast")
-                || matches!(v.shape, MoveIn | MoveOut | FromGeneral | Count | Product | General) || v.name.ends_with("2si") || ["vinsertps", "vextractps", "vmovhlps"].contains(&v.name)
+                || matches!(v.shape, MoveIn | MoveOut | MoveOutImm | FromGeneral | FromGeneralImm | Count | Product | General) || v.name.ends_with("2si") || ["vinsertps", "vextractps", "vmovhlps"].contains(&v.name)
         };
-        let wide_only = |v: &Vex| ["vinsertf128", "vextractf128", "vextracti128", "vbroadcastsd", "vperm2f128", "vpermpd", "vpermps", "vpermq"].contains(&v.name);
+        let wide_only = |v: &Vex| ["vinsertf128", "vextractf128", "vextracti128", "vinserti128", "vbroadcastsd", "vperm2f128", "vpermpd", "vpermps", "vpermq"].contains(&v.name);
         let registers_only = |v: &Vex| matches!(v.shape, ToGeneral | Shift(_)) || v.name == "vmovhlps";
         let memory_only = |v: &Vex| matches!(v.shape, Store | StoreImm) || ["vmovsd", "vmovss"].contains(&v.name);
         for v in ALL {
@@ -480,18 +531,18 @@ mod tests {
                     continue;
                 }
                 let imm = match v.shape {
-                    ThreeImm | TwoImm | StoreImm | Shift(_) => Some(1),
+                    ThreeImm | TwoImm | StoreImm | FromGeneralImm | MoveOutImm | Shift(_) => Some(1),
                     Four => Some(7 << 4),
                     _ => None,
                 };
                 let register = match v.shape {
-                    FromGeneral | MoveIn | MoveOut | Count | Product | General => Operand::G(if third < 8 { Reg::Rbx } else { Reg::R11 }),
+                    FromGeneral | FromGeneralImm | MoveIn | MoveOut | MoveOutImm | Count | Product | General => Operand::G(if third < 8 { Reg::Rbx } else { Reg::R11 }),
                     _ => Operand::X([Xmm::Xmm3, Xmm::Xmm6, Xmm::Xmm11, Xmm::Xmm14][[3, 6, 11, 14].iter().position(|&n| n == third).unwrap()]),
                 };
                 let memory = if third < 8 { Mem::at(Reg::Rbp, 0) } else { Mem::indexed(Reg::R12, Reg::R9, 3, -200) };
                 let operands = [(!memory_only(v)).then_some(register), (!registers_only(v)).then_some(Operand::M(memory))];
                 // An instruction with no second operand leaves its place empty.
-                let first = if matches!(v.shape, Three | ThreeImm | Four | FromGeneral | Count | Product | General) { first } else { 0 };
+                let first = if matches!(v.shape, Three | ThreeImm | Four | FromGeneral | FromGeneralImm | Count | Product | General) { first } else { 0 };
                 let (reg, first) = if let Shift(n) = v.shape { (n, reg) } else { (reg, first) };
                 for last in operands.into_iter().flatten() {
                     let mut asm = Asm::new();
@@ -519,7 +570,7 @@ mod tests {
             assert!(forms.iter().any(|(text, _)| text.split(' ').next() == Some(v.name)), "{} is read as another", v.name);
         }
         let digest = listing.bytes().fold(0xCBF2_9CE4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01B3));
-        assert_eq!((forms.len(), digest), (1052, 0x1599_1701_49C2_DFF5), "the forms changed: run `python tools/check/vex.py`");
+        assert_eq!((forms.len(), digest), (1332, 0xCD55_181C_9701_7A11), "the forms changed: run `python tools/check/vex.py`");
     }
 
     #[test]

@@ -1,0 +1,245 @@
+//! Writing Wavefront files: OBJ for shapes, with corners that share what they have, and MTL for their
+//! materials, with the later lines for roughness, metal and normals beside the older ones.
+use std.math
+use std.mem
+use std.vec
+
+/// Colors are linear. Pictures are names of files beside this one, or "".
+up type Paint = {
+    name: str = "",
+    color: [3]f64 = [1.0, 1.0, 1.0],
+    metal: f64 = 0.0,
+    rough: f64 = 1.0,
+    glow: [3]f64 = [0.0, 0.0, 0.0],
+    /// How much light goes through it, from 0 to 1.
+    clear: f64 = 0.0,
+    color_map: str = "",
+    rough_map: str = "",
+    metal_map: str = "",
+    shade_map: str = "",
+    bumps_map: str = "",
+    glow_map: str = "",
+    /// How opaque it is. Some programs take the grey of it and some its alpha, so it is best to have both.
+    opacity_map: str = "",
+    /// How much further on in its picture the glow is than the others in theirs, to the right and up.
+    glow_shift: [2]f64 = [0.0, 0.0],
+}
+
+/// One corner of a face: the numbers of its point, coordinates and normal, each from 0 in the order they
+/// were written, or -1 for none.
+up type Corner = { point: i64, coord: i64 = -1, normal: i64 = -1 }
+
+/// One file of either kind. What is in `out` may be taken away at any time, as it is only added to.
+up type Writer = {
+    out: vec.Vec[u8],
+    points: i64 = 0,
+    coords: i64 = 0,
+    normals: i64 = 0,
+}
+
+up fn Writer.new(alloc: mem.Allocator) -> Writer {
+    return Writer { out: vec.Vec.new[u8](alloc) }
+}
+
+up fn Writer.free(w: *Writer) { w.out.free() }
+
+fn Writer.text(w: *Writer, s: str) {
+    loop c in s { w.out.push(c) }
+}
+
+/// The rest of a line. Many programs end names at a space, so there are none in them.
+fn Writer.named(w: *Writer, s: str) {
+    if s.len == 0 { w.text("unnamed") }
+    loop c in s { w.out.push(if c <= 32 || c == 127 || c == '#' { '_' } else { c }) }
+    w.out.push('\n')
+}
+
+fn Writer.whole(w: *Writer, n: i64) {
+    var digits: [20]u8 = [0; 20]
+    var x = n
+    var i: i64 = 20
+    loop {
+        i -= 1
+        digits[i] = '0' + (x % 10) as u8
+        x = x / 10
+        if x == 0 { break }
+    }
+    loop j in i..20 { w.out.push(digits[j]) }
+}
+
+/// A space and a number with at most this many digits behind the point, and none that say nothing.
+fn Writer.number(w: *Writer, x: f64, places: i64) {
+    w.out.push(' ')
+    var scale: i64 = 1
+    loop _ in 0..places { scale *= 10 }
+    // Not a number, and what is too large for one, have no place in the format.
+    let safe = if x > -1.0e12 && x < 1.0e12 { x } else { 0.0 }
+    var n = math.round(math.abs(safe) * scale as f64) as i64
+    if n == 0 { w.out.push('0') return }
+    if safe < 0.0 { w.out.push('-') }
+    w.whole(n / scale)
+    n = n % scale
+    if n == 0 { return }
+    w.out.push('.')
+    loop n > 0 {
+        scale /= 10
+        w.out.push('0' + (n / scale) as u8)
+        n = n % scale
+    }
+}
+
+up fn Writer.note(w: *Writer, s: str) {
+    w.text("# ")
+    loop c in s { w.out.push(if c < 32 { ' ' } else { c }) }
+    w.out.push('\n')
+}
+
+/// The file with the materials.
+up fn Writer.library(w: *Writer, file: str) { w.text("mtllib ") w.named(file) }
+
+up fn Writer.object(w: *Writer, name: str) { w.text("o ") w.named(name) }
+
+/// Faces from here on have this material.
+up fn Writer.wear(w: *Writer, name: str) { w.text("usemtl ") w.named(name) }
+
+/// A point, with a color as screens have it, which some programs read. Gives its number.
+up fn Writer.point(w: *Writer, p: [3]f64, color: ?[3]f64) -> i64 {
+    w.out.push('v')
+    loop k in 0..3 { w.number(p[k], 7) }
+    if color != null { loop k in 0..3 { w.number(math.clamp(color[k], 0.0, 1.0), 4) } }
+    w.out.push('\n')
+    w.points += 1
+    return w.points - 1
+}
+
+/// Coordinates of pictures, from the bottom left.
+up fn Writer.coord(w: *Writer, u: f64, v: f64) -> i64 {
+    w.text("vt")
+    w.number(u, 7)
+    w.number(v, 7)
+    w.out.push('\n')
+    w.coords += 1
+    return w.coords - 1
+}
+
+up fn Writer.normal(w: *Writer, n: [3]f64) -> i64 {
+    w.text("vn")
+    loop k in 0..3 { w.number(n[k], 6) }
+    w.out.push('\n')
+    w.normals += 1
+    return w.normals - 1
+}
+
+up fn Writer.face(w: *Writer, corners: []Corner) {
+    w.out.push('f')
+    loop i in 0..corners.len {
+        let c = corners[i]
+        w.out.push(' ')
+        w.whole(c.point + 1)
+        if c.coord < 0 && c.normal < 0 { continue }
+        w.out.push('/')
+        if c.coord >= 0 { w.whole(c.coord + 1) }
+        if c.normal < 0 { continue }
+        w.out.push('/')
+        w.whole(c.normal + 1)
+    }
+    w.out.push('\n')
+}
+
+fn Writer.row(w: *Writer, name: str, v: [3]f64) {
+    w.text(name)
+    loop k in 0..3 { w.number(v[k], 6) }
+    w.out.push('\n')
+}
+
+fn Writer.one(w: *Writer, name: str, v: f64) {
+    w.text(name)
+    w.number(v, 6)
+    w.out.push('\n')
+}
+
+fn Writer.map(w: *Writer, name: str, file: str) {
+    if file.len == 0 { return }
+    w.text(name)
+    w.out.push(' ')
+    w.named(file)
+}
+
+/// A material, in a file for `library`.
+up fn Writer.paint(w: *Writer, p: Paint) {
+    w.text("\nnewmtl ")
+    w.named(p.name)
+    // The older lines, for programs that know no others: a highlight as strong as the metal, and as
+    // narrow as it is smooth.
+    var shine: [3]f64 = [0.0; 3]
+    // Where pictures say it, these programs see none of it, and something in the middle is right.
+    let metal = if p.metal_map.len > 0 { 0.0 } else { p.metal }
+    let rough = if p.rough_map.len > 0 { 0.6 } else { p.rough }
+    loop k in 0..3 { shine[k] = 0.04 + (p.color[k] - 0.04) * metal }
+    w.row("Kd", p.color)
+    w.row("Ks", shine)
+    w.one("Ns", (1.0 - rough) * (1.0 - rough) * 1000.0)
+    w.one("d", 1.0 - p.clear)
+    w.text("illum 2\n")
+    w.one("Pr", p.rough)
+    w.one("Pm", p.metal)
+    if p.glow[0] + p.glow[1] + p.glow[2] > 0.0 { w.row("Ke", p.glow) }
+    w.map("map_Kd", p.color_map)
+    w.map("map_d", p.opacity_map)
+    w.map("map_Pr", p.rough_map)
+    w.map("map_Pm", p.metal_map)
+    w.map("map_ao", p.shade_map)
+    w.map("map_Bump -bm 1", p.bumps_map)
+    w.map("norm", p.bumps_map)
+    if p.glow_map.len > 0 {
+        w.text("map_Ke")
+        if p.glow_shift[0] != 0.0 || p.glow_shift[1] != 0.0 {
+            w.text(" -o")
+            loop k in 0..2 { w.number(p.glow_shift[k], 7) }
+        }
+        w.map("", p.glow_map)
+    }
+}
+
+test use kit.model.mtl
+test use kit.model.material
+test use kit.model.obj
+
+test "a shape is read again as it was written" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    var w = Writer.new(&arena)
+    w.note("made\nhere")
+    w.library("two words.mtl")
+    w.object("A box")
+    let first = w.point([-1.5, 0.0, 1.0e-7], [1.0, 0.5, 0.0])
+    _ = w.point([1.0, 0.0, 0.0], null)
+    _ = w.point([1.0, 12345.678, -0.0], null)
+    _ = w.point([0.0, 1.0 / 3.0, 0.0], null)
+    let t = w.coord(0.25, 1.0)
+    let n = w.normal([0.0, 0.0, 1.0])
+    w.wear("Blue #1")
+    let four = [Corner { point: first, coord: t, normal: n }, Corner { point: 1, coord: t, normal: n }, Corner { point: 2, coord: t, normal: n }, Corner { point: 3, coord: t, normal: n }]
+    w.face(four[..])
+    let bare = [Corner { point: 0 }, Corner { point: 1, normal: 0 }, Corner { point: 2 }]
+    w.face(bare[..2])
+    let s = w.out.slice() as str
+    assert(s == "# made here\nmtllib two_words.mtl\no A_box\nv -1.5 0 0.0000001 1 0.5 0\nv 1 0 0\nv 1 12345.678 0\nv 0 0.3333333 0\nvt 0.25 1\nvn 0 0 1\nusemtl Blue__1\nf 1/1/1 2/1/1 3/1/1 4/1/1\nf 1 2//1\n")
+    let m = obj.decode(s.ptr[0..s.len - 9], &arena) catch { panic("decode") }
+    assert(m.indices.len == 6 && m.parts.len == 1 && m.parts.ptr[0].material == "Blue__1")
+}
+
+test "a material is read again as it was written" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    var w = Writer.new(&arena)
+    w.paint(Paint { name: "Gold leaf", color: [0.8, 0.5, 0.1], metal: 1.0, rough: 0.25, glow: [0.0, 2.5, 0.0], clear: 0.6, bumps_map: "n.png" })
+    w.paint(Paint { name: "Plain", color_map: "a b.png", opacity_map: "o.png", rough_map: "r.png", glow: [3.0, 3.0, 3.0], glow_map: "a b.png", glow_shift: [0.5, -0.25] })
+    let look = mtl.materials(w.out.slice(), "", &arena) catch { panic("materials") }
+    let a = &look.surfaces.ptr[0]
+    assert(look.surfaces.len == 2 && a.name == "Gold_leaf" && a.tint[1] == 0.5 && a.metallic == 1.0 && a.roughness == 0.25)
+    assert(a.light[1] == 2.5 && math.abs(a.clear - 0.6) < 1.0e-9 && a.color < 0 && a.normal >= 0 && look.surfaces.ptr[1].rough >= 0 && look.surfaces.ptr[1].color >= 0)
+    let b = &look.surfaces.ptr[1]
+    assert(b.opacity >= 0 && look.pictures.ptr[b.opacity].name == "o.png" && a.opacity < 0)
+    assert(b.light_map == b.color && b.light[2] == 3.0 && b.shift[0] == 0.5 && b.shift[1] == 0.25 && (b.extra & material.APART) == 0)
+}

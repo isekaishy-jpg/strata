@@ -1,0 +1,64 @@
+//! Milestone 05 tests: elevation-aware nearest point (never snaps from overpass to tunnel),
+//! wall distance & normal, surface raycast (hole, zero-length, wall hit), move_along_surface,
+//! and seeded reachable random points.
+use std.math
+use kit.nav.types as nt
+use kit.nav.raster as nr
+use kit.nav.mesh as nm
+use kit.nav.query as nq
+use std.mem
+use std.testing
+
+test "overpass vs tunnel nearest isolation, surface raycast across hole, wall distance, and random points" {
+    let alloc = &mem.heap
+    // Two-layer scene: tunnel at y=0 with central pillar hole [3..5, 3..5], overpass at y=3.0 (solid)
+    var sc = nr.InputScene.new(alloc); defer sc.destroy()
+    _ = sc.add_box([0.0, -0.2, 0.0], [8.0, 0.0, 8.0], nt.AreaId.Tunnel)
+    _ = sc.add_box([3.0, 0.0, 3.0], [5.0, 2.5, 5.0], nt.AreaId.Blocked)
+    _ = sc.add_box([0.0, 2.8, 0.0], [8.0, 3.0, 8.0], nt.AreaId.Bridge)
+
+    var cfg = nt.BuildConfig.pedestrian()
+    cfg.agent_radius = 0.25
+    var mesh = try nm.build_navmesh(alloc, &sc, cfg)
+    defer mesh.destroy()
+    let flt = nt.QueryFilter.default_for(nt.ProfileId.Pedestrian)
+
+    // 1. Query at (4, 0.1, 4) inside lower pillar hole with large XZ radius (3.0) and small Y extent (0.8):
+    //    MUST stay on lower tunnel floor (y ~ 0.0), NEVER snap up to overpass (y = 3.0)!
+    let n_low = nq.find_nearest(&mesh, [4.0, 0.1, 4.0], 3.0, 0.8, flt)
+    assert(n_low.status == nt.NavStatus.Ok && testing.near(n_low.point.y, 0.0, 0.2))
+
+    // Query on overpass at (4, 3.1, 4) -> stays on overpass (y ~ 3.0)
+    let n_hi = nq.find_nearest(&mesh, [4.0, 3.1, 4.0], 1.0, 0.8, flt)
+    assert(n_hi.status == nt.NavStatus.Ok && testing.near(n_hi.point.y, 3.0, 0.2))
+
+    // 2. Surface raycast on lower floor from (1.5, 0, 4.0) to (6.5, 0, 4.0) MUST hit pillar hole!
+    let start_l = nq.find_nearest(&mesh, [1.5, 0.0, 4.0], 1.0, 0.8, flt)
+    assert(start_l.status == nt.NavStatus.Ok)
+    var crossed = [nt.INVALID_POLY; 16]
+    let r_hole = nq.raycast_surface(&mesh, start_l.poly, start_l.point, [6.5, 0.0, 4.0], flt, crossed[0..16], 32)
+    assert(r_hole.status == nt.NavStatus.Ok && r_hole.t < 0.5 && r_hole.hit_point.x < 3.1)
+
+    // Same XZ ray on overpass MUST pass cleanly (t == 1.0)!
+    let start_h = nq.find_nearest(&mesh, [1.5, 3.0, 4.0], 1.0, 0.8, flt)
+    let r_clear = nq.raycast_surface(&mesh, start_h.poly, start_h.point, [6.5, 3.0, 4.0], flt, crossed[0..16], 32)
+    assert(r_clear.status == nt.NavStatus.Ok && testing.near(r_clear.t, 1.0, 1e-6))
+
+    // Zero-length ray succeeds cleanly
+    let r_zero = nq.raycast_surface(&mesh, start_h.poly, start_h.point, start_h.point, flt, crossed[0..16], 16)
+    assert(r_zero.status == nt.NavStatus.Ok && testing.near(r_zero.t, 1.0, 1e-6))
+
+    // 3. Wall distance & move_along_surface slide
+    let wh = nq.distance_to_wall(&mesh, start_l.poly, start_l.point, 4.0, flt)
+    assert(wh.status == nt.NavStatus.Ok && wh.dist < 1.5 && math.norm(wh.normal) > 0.9)
+
+    let mv = nq.move_along_surface(&mesh, start_l.poly, start_l.point, [6.5, 0.0, 5.5], flt, 32)
+    assert(mv.status == nt.NavStatus.Ok && mv.hit_wall)
+
+    // 4. Deterministic seeded reachable random points stay on the lower floor
+    var rng = nt.Rng.new(1337)
+    loop _ in 0..20 {
+        let rp = nq.random_reachable_point(&mesh, start_l.poly, &rng, flt, 6)
+        assert(rp.status == nt.NavStatus.Ok && testing.near(rp.point.y, 0.0, 0.2))
+    }
+}

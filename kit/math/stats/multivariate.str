@@ -1,0 +1,285 @@
+//! Several numbers at once that go together: how a cloud of cases lies, how likely one is, and how far out.
+//!
+//!     let b = multivariate.Bell.fit(alloc, cases)      // a row for each case; null if they lie flat
+//!     b.ln_density(x)  b.far(x)                        // how likely, and how many spreads out in the cloud's own measure
+//!     b.beyond(x)                                      // how many cases of 1 lie further out: 0.001 is a stranger
+//!     var d = multivariate.Directions.of(alloc, cases)
+//!     d.share(2)                                       // two directions hold 0.93 of all the unevenness
+//!     d.put(x, short)  d.back(short, x)                // a case in fewer numbers, and back
+//!
+//! The density of shares (`ln_dirichlet`), of counts of several kinds (`ln_multinomial`) and of spreads (`ln_wishart`) are here too.
+
+use std.math
+use std.mem
+use kit.math.matrix
+use kit.math.matrix.linear
+use kit.math.matrix.svd
+use kit.math.special
+use kit.math.special.partial
+
+/// How the columns of `cases` go together, a row for each case: the variance of each on the diagonal and `covariance` elsewhere, for a sample. `middle` becomes their means. Null for fewer
+/// than 2 cases, and then nothing is written.
+up fn spread(cases: matrix.Matrix[f64], middle: []f64, out: matrix.Matrix[f64]) -> bool {
+    let (n, k) = (cases.rows, cases.cols)
+    assert(middle.len == k && out.rows == k && out.cols == k)
+    if n < 2 { return false }
+    loop j in 0..k {
+        var m = 0.0
+        loop i in 0..n { m += (cases.get(i, j) - m) / (i + 1) as f64 }
+        middle[j] = m
+    }
+    loop a in 0..k { loop b in 0..a + 1 {
+        var (sum, p, q) = (0.0, 0.0, 0.0)
+        loop i in 0..n {
+            let (x, y) = (cases.get(i, a) - middle[a], cases.get(i, b) - middle[b])
+            sum += x * y
+            p += x
+            q += y
+        }
+        // Less what rounding left in the means.
+        let v = (sum - p * q / n as f64) / (n - 1) as f64
+        out.set(a, b, v)
+        out.set(b, a, v)
+    } }
+    return true
+}
+
+/// The bell in several directions: `middle`, and the root of how it is spread. With `freedom` infinite it is the normal one; else Student's, with heavier tails the smaller that is, its spread `freedom / (freedom - 2)` times what was given.
+up type Bell = { middle: []f64, root: linear.Cholesky[f64], freedom: f64, room: []f64, alloc: mem.Allocator }
+/// Null if `spread` is not positive: the cloud lies flat, or the numbers cannot go together so.
+up fn Bell.new(alloc: mem.Allocator, middle: []f64, spread: matrix.Matrix[f64], freedom: f64) -> ?Bell {
+    let k = middle.len
+    assert(spread.rows == k && spread.cols == k)
+    let root = linear.Cholesky.of[f64](alloc, spread)
+    if root == null { return null }
+    let own = mem.alloc_array[f64](alloc, 2 * k)
+    loop i, x in middle { own[i] = x }
+    return Bell { middle: own[0..k], root, freedom, room: own[k..2 * k], alloc }
+}
+/// The normal one that `cases` most likely came from, a row for each, its spread that of a sample. Null for no more cases than numbers or if they lie flat.
+up fn Bell.fit(alloc: mem.Allocator, cases: matrix.Matrix[f64]) -> ?Bell {
+    let k = cases.cols
+    if cases.rows <= k { return null }
+    let middle = mem.alloc_array[f64](alloc, k)
+    defer mem.free_array[f64](alloc, middle, k)
+    var m = matrix.Matrix.new[f64](alloc, k, k)
+    defer m.free(alloc)
+    _ = spread(cases, middle[0..k], m)
+    return Bell.new(alloc, middle[0..k], m, math.INF)
+}
+up fn Bell.free(b: *Bell) {
+    mem.free_array[f64](b.alloc, b.middle.ptr, 2 * b.middle.len)
+    b.root.free(b.alloc)
+}
+/// How far `x` is from the middle, in spreads of the cloud in that direction (Mahalanobis' distance): 1 is common, and so is 3 where there are many numbers.
+up fn Bell.far(b: *Bell, x: []f64) -> f64 {
+    let k = b.middle.len
+    assert(x.len == k)
+    loop i in 0..k { b.room[i] = x[i] - b.middle[i] }
+    linear.lower(b.root.m, matrix.columns(b.room, k), false)
+    var sum = 0.0
+    loop y in b.room { sum += y * y }
+    return math.sqrt(sum)
+}
+up fn Bell.ln_density(b: *Bell, x: []f64) -> f64 {
+    let (d, k, n) = (b.far(x), b.middle.len as f64, b.freedom)
+    if n == math.INF { return -0.5 * (d * d + k * math.ln(math.TAU) + b.root.ln_det()) }
+    return special.lgamma(0.5 * (n + k)) - special.lgamma(0.5 * n) - 0.5 * (k * math.ln(n * math.PI) + b.root.ln_det() + (n + k) * math.log1p(d * d / n))
+}
+/// The share of all cases that lie further out than `x`.
+up fn Bell.beyond(b: *Bell, x: []f64) -> f64 {
+    let (d, k, n) = (b.far(x), b.middle.len as f64, b.freedom)
+    if n == math.INF { return partial.gamma_shares(0.5 * k, 0.5 * d * d).1 }
+    return partial.beta_shares(0.5 * k, 0.5 * n, d * d / (d * d + n), n / (d * d + n)).1
+}
+/// Makes of standard normal numbers in `x` a case of the normal one, in place; for Student's divide them first by the root of a `chi_squared(freedom)` over `freedom`.
+up fn Bell.draw(b: *Bell, x: []f64) {
+    let k = b.middle.len
+    assert(x.len == k)
+    var i = k
+    loop i > 0 {
+        i -= 1
+        var sum = b.middle[i]
+        loop j in 0..i + 1 { sum += b.root.m.get(i, j) * x[j] }
+        x[i] = sum
+    }
+}
+
+/// The directions in which a cloud of cases is longest, one after the other and square to each other (*principal components*). `sizes` are the spreads along them, greatest first, and `turn` has a
+/// row for each. Which way along one is plus says nothing, so that the greatest number of each is made positive. Numbers of different units: divide each column by its deviation first.
+up type Directions = { middle: []f64, sizes: []f64, turn: matrix.Matrix[f64] }
+up fn Directions.free(d: *Directions, alloc: mem.Allocator) {
+    mem.free_array[f64](alloc, d.middle.ptr, d.middle.len)
+    mem.free_array[f64](alloc, d.sizes.ptr, d.sizes.len)
+    d.turn.free(alloc)
+}
+/// As many directions as there are columns, or cases if those are fewer. Null for fewer than 2 cases.
+up fn Directions.of(alloc: mem.Allocator, cases: matrix.Matrix[f64]) -> ?Directions {
+    let (n, k) = (cases.rows, cases.cols)
+    if n < 2 || k == 0 { return null }
+    let middle = mem.alloc_array[f64](alloc, k)[0..k]
+    var m = cases.copy(alloc)
+    defer m.free(alloc)
+    loop j in 0..k {
+        var c = 0.0
+        loop i in 0..n { c += (m.get(i, j) - c) / (i + 1) as f64 }
+        middle[j] = c
+        loop i in 0..n { m.set(i, j, m.get(i, j) - c) }
+    }
+    var s = svd.Svd.of[f64](alloc, m)
+    defer s.free(alloc)
+    let count = s.sizes.len
+    let sizes = mem.alloc_array[f64](alloc, count)[0..count]
+    let turn = matrix.Matrix.new[f64](alloc, count, k)
+    loop i in 0..count {
+        sizes[i] = s.sizes[i] / math.sqrt((n - 1) as f64)
+        var most = 0.0
+        loop j in 0..k { if math.abs(s.v.get(j, i)) > math.abs(most) * (1.0 + 1e-9) { most = s.v.get(j, i) } }
+        loop j in 0..k { turn.set(i, j, if most < 0.0 { -s.v.get(j, i) } else { s.v.get(j, i) }) }
+    }
+    return Directions { middle, sizes, turn }
+}
+/// How much of all the unevenness the first `count` hold, from 0 to 1.
+up fn Directions.share(d: *Directions, count: i64) -> f64 {
+    var (some, all) = (0.0, 0.0)
+    loop i, s in d.sizes {
+        all += s * s
+        if i < count { some += s * s }
+    }
+    return if all > 0.0 { some / all } else { 1.0 }
+}
+/// Where a case lies along the first directions, as many as `out` is long.
+up fn Directions.put(d: *Directions, x: []f64, out: []f64) {
+    assert(x.len == d.middle.len && out.len <= d.sizes.len)
+    loop i in 0..out.len {
+        out[i] = 0.0
+        loop j, c in d.middle { out[i] += d.turn.get(i, j) * (x[j] - c) }
+    }
+}
+/// The case that lies there: the nearest there is to what was `put`.
+up fn Directions.back(d: *Directions, from: []f64, x: []f64) {
+    assert(x.len == d.middle.len && from.len <= d.sizes.len)
+    loop j, c in d.middle {
+        x[j] = c
+        loop i, y in from { x[j] += d.turn.get(i, j) * y }
+    }
+}
+
+/// Of shares `xs`, above 0 and together 1, by how often each kind counts for: `by` 1 for each and all shares are alike likely, more and they keep near `by` over its sum (Dirichlet's). -infinity where they are no such shares.
+up fn ln_dirichlet(xs: []f64, by: []f64) -> f64 {
+    assert(xs.len == by.len)
+    var (sum, all, whole) = (0.0, 0.0, 0.0)
+    loop i, x in xs {
+        if !(x >= 0.0) { return -math.INF }
+        if by[i] != 1.0 { sum += (by[i] - 1.0) * math.ln(x) }
+        sum -= special.lgamma(by[i])
+        all += by[i]
+        whole += x
+    }
+    return if math.abs(whole - 1.0) < 1e-9 { sum + special.lgamma(all) } else { -math.INF }
+}
+/// Of so many of each kind drawn, whose chances are `shares`, together 1.
+up fn ln_multinomial(counts: []f64, shares: []f64) -> f64 {
+    assert(counts.len == shares.len)
+    var (sum, all) = (0.0, 0.0)
+    loop i, k in counts {
+        if !(k >= 0.0) || math.floor(k) != k { return -math.INF }
+        if k > 0.0 { sum += k * math.ln(shares[i]) }
+        sum -= special.lgamma(k + 1.0)
+        all += k
+    }
+    return sum + special.lgamma(all + 1.0)
+}
+/// Of the sum `x` of the products with themselves of `freedom` normal cases around 0 whose spread is `by` (Wishart's): `freedom - 1` times `spread` of one more case. -infinity where `x` is not positive, NaN
+/// where `by` is not or `freedom` is no more than one less than there are columns.
+up fn ln_wishart(alloc: mem.Allocator, x: matrix.Matrix[f64], freedom: f64, by: matrix.Matrix[f64]) -> f64 {
+    let k = x.rows
+    let n = k as f64
+    let (a, b) = (linear.Cholesky.of[f64](alloc, x), linear.Cholesky.of[f64](alloc, by))
+    if a == null || b == null || !(freedom > n - 1.0) {
+        if a != null {
+            var c = a
+            c.free(alloc)
+        }
+        if b != null {
+            var c = b
+            c.free(alloc)
+        }
+        return if b == null || !(freedom > n - 1.0) { math.NAN } else { -math.INF }
+    }
+    var (p, q) = (a, b)
+    defer p.free(alloc)
+    defer q.free(alloc)
+    // What x is over `by`, on its diagonal: the squares of one root over the other.
+    var r = matrix.Matrix.new[f64](alloc, k, k)
+    defer r.free(alloc)
+    loop i in 0..k { loop j in 0..k { r.set(i, j, if j <= i { p.m.get(i, j) } else { 0.0 }) } }
+    linear.lower(q.m, r, false)
+    var (trace, whole) = (0.0, 0.25 * n * (n - 1.0) * math.ln(math.PI))
+    loop i in 0..k {
+        loop j in 0..k { trace += r.get(i, j) * r.get(i, j) }
+        whole += special.lgamma(0.5 * (freedom - i as f64))
+    }
+    return 0.5 * ((freedom - n - 1.0) * p.ln_det() - trace - freedom * n * math.LN2 - freedom * q.ln_det()) - whole
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.testing
+
+test fn near(got: f64, want: f64, off: f64) -> bool { return math.abs(got - want) <= off * math.abs(want) }
+test let CASES: [27]f64 = [3.98, 2.59, 100.72, 5.35, 0.52, 99.96, 4.99, 2.9, 100.94, 1.88, 1.75, 99.35, 8.08, -0.12, 99.59, 6.62, 1.4, 99.64, 7.47, -0.16, 99.01, 7.77, 0.83, 99.98, 6.62, 1.3, 100.16]
+test "a bell" {
+    var at = CASES
+    let m = matrix.rows(at[..], 3)
+    let got = Bell.fit(&testing.alloc, m)
+    assert(got != null)
+    var b = got
+    defer b.free()
+    let x = [6.0, 0.0, 101.0]
+    // By SciPy.
+    assert(near(b.ln_density(x[..]), -19.003053225012337, 1e-10) && near(b.far(x[..]), 5.809855251182674, 1e-10) && near(b.beyond(x[..]), 2.2323614620681e-07, 1e-9))
+    var (middle, wide) = ([0.0; 3], [0.0; 9])
+    assert(spread(m, middle[..], matrix.rows(wide[..], 3)))
+    loop i, w in [4.089444444444444, -1.4416958333333332, -0.28210694444443796, -1.4416958333333332, 1.1701249999999999, 0.5153333333333311, -0.28210694444443796, 0.5153333333333311, 0.38536944444444277][..] { assert(near(wide[i], w, 1e-10)) }
+    let heavy = Bell.new(&testing.alloc, middle[..], matrix.rows(wide[..], 3), 4.5)
+    assert(heavy != null)
+    var h = heavy
+    defer h.free()
+    assert(near(h.ln_density(x[..]), -10.00597689503309, 1e-10) && near(h.beyond(x[..]), 0.015204133446866788, 1e-9))
+    // What is drawn from numbers `z` lies as far out as they do.
+    var (z, ones) = ([1.0, -2.0, 0.5], [1.0; 9])
+    b.draw(z[..])
+    assert(near(b.far(z[..]), math.sqrt(5.25), 1e-12))
+    assert(Bell.fit(&testing.alloc, m.block(0, 0, 3, 3)) == null && Bell.new(&testing.alloc, middle[..], matrix.rows(ones[..], 3), math.INF) == null)
+}
+test "directions" {
+    var at = CASES
+    let m = matrix.rows(at[..], 3)
+    let got = Directions.of(&testing.alloc, m)
+    assert(got != null)
+    var d = got
+    defer d.free(&testing.alloc)
+    // By NumPy.
+    loop i, s in [2.174803146469411, 0.9188439203262314, 0.26626305240336495][..] { assert(near(d.sizes[i], s, 1e-11)) }
+    loop i, t in [0.9163115240625238, -0.3863655400598978, -0.1053321428835377, 0.3716711077962579, 0.7225465520764136, 0.5829125729575484, -0.14910995439512748, -0.5732784223540166, 0.8056786406276221][..] { assert(math.abs(d.turn.get(i / 3, i % 3) - t) < 1e-11) }
+    assert(near(d.share(2), 0.9874407828905457, 1e-12))
+    var (short, x) = ([0.0; 3], [0.0; 3])
+    d.put(at[3..6], short[..])
+    d.back(short[..], x[..])
+    loop j in 0..3 { assert(near(x[j], at[3 + j], 1e-13)) }
+    // With one fewer it is off by what that one held.
+    d.back(short[0..2], x[..])
+    assert(near(math.hypot(math.hypot(x[0] - at[3], x[1] - at[4]), x[2] - at[5]), math.abs(short[2]), 1e-10))
+}
+test "shares, counts and spreads" {
+    // By SciPy.
+    assert(near(ln_dirichlet([0.2, 0.3, 0.5][..], [2.0, 0.7, 1.0][..]), -0.08104099100259798, 1e-12) && ln_dirichlet([0.5, 0.6][..], [1.0, 1.0][..]) == -math.INF)
+    assert(near(ln_multinomial([3.0, 0.0, 5.0][..], [0.2, 0.3, 0.5][..]), -4.268697949366876, 1e-12))
+    var (x, by, bad) = ([5.0, 1.0, 0.5, 1.0, 4.0, 0.3, 0.5, 0.3, 3.0], [1.0, 0.2, 0.0, 0.2, 1.5, 0.1, 0.0, 0.1, 0.8], [1.0; 9])
+    let (a, b) = (matrix.rows(x[..], 3), matrix.rows(by[..], 3))
+    assert(near(ln_wishart(&testing.alloc, a, 6.5, b), -11.146116474905053, 1e-12))
+    assert(ln_wishart(&testing.alloc, matrix.rows(bad[..], 3), 6.5, b) == -math.INF && math.is_nan(ln_wishart(&testing.alloc, a, 1.5, b)))
+}

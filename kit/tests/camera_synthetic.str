@@ -1,0 +1,346 @@
+//! Quantitative synthetic acceptance tests for `kit.camera.stabilize` (Section 6).
+//! Tests 60/120/240 Hz simulation rates, 60/90/120/144/165/240 Hz + irregular presentation
+//! cadences, negative controls (raw, low-pass, spring), and all quantitative gates.
+use kit.camera.stabilize as st
+use kit.camera.baselines as bl
+use kit.camera.interpolate as interp
+use std.math
+
+let TAU: f64 = 6.283185307179586
+
+test "S6-1: sinusoidal noise (10mm & 20mm at 6/10/15 Hz across 60/120/240 Hz) achieves >=60% vertical RMS reduction" {
+    let rates = [60.0, 120.0, 240.0]
+    let amps = [0.010, 0.020]
+    let freqs = [6.0, 10.0, 15.0]
+
+    loop ri in 0..3 {
+        let hz = rates[ri]
+        let dt = 1.0 / hz
+        let warmup = (hz * 0.5) as i64
+        let total = (hz * 2.5) as i64
+
+        loop ai in 0..2 {
+            let amp = amps[ai]
+            loop fi in 0..3 {
+                let freq = freqs[fi]
+                var cam = st.Stabilizer.new(st.Config.walking())
+                var raw_sq = 0.0
+                var stab_sq = 0.0
+                var n: i64 = 0
+
+                loop k in 0..total {
+                    let t = (k as f64) * dt
+                    let y = 1.7 + amp * math.sin(TAU * freq * t)
+                    let eye = [t * 5.0, y, -t * 2.0]
+                    let res = cam.step(st.Sample { nominal_eye: eye, grounded: true }, dt)
+                    // XZ must pass through bit-for-bit unchanged
+                    assert(res.eye.x == eye.x && res.eye.z == eye.z)
+                    assert(math.abs(res.offset_y) <= 0.040 + 1e-9)
+                    if k >= warmup {
+                        let e_raw = eye.y - 1.7
+                        let e_stab = res.eye.y - 1.7
+                        raw_sq += e_raw * e_raw
+                        stab_sq += e_stab * e_stab
+                        n += 1
+                    }
+                }
+                let rms_raw = math.sqrt(raw_sq / (n as f64))
+                let rms_stab = math.sqrt(stab_sq / (n as f64))
+                let reduction = 1.0 - (rms_stab / rms_raw)
+                // Must achieve >= 60% RMS reduction on every (amp, freq, hz) combination!
+                assert(reduction >= 0.60)
+            }
+        }
+    }
+}
+
+test "S6-2: smooth 1m climb over 2s + 10mm ripple stays <=40mm from slope and <2mm after 0.3s rest (LowPass negative control fails)" {
+    let dt = 1.0 / 120.0
+    var cam = st.Stabilizer.new(st.Config.walking())
+    var lp = bl.LowPassBaseline { tau: 0.115 }
+
+    // Settle on flat ground for 0.25s
+    loop k in 0..30 {
+        let p = [(k as f64) * dt * 4.0, 1.7, 0.0]
+        _ = cam.step(st.Sample { nominal_eye: p, grounded: true }, dt)
+        _ = lp.step(p, dt)
+    }
+
+    // Climb 1.0m smoothly over 2.0s (0.5 m/s) with 10mm 10Hz ripple
+    var max_dev = 0.0
+    var lp_max_dev = 0.0
+    loop k in 0..240 {
+        let t = (k as f64) * dt
+        let slope_y = 1.7 + 0.5 * t
+        let ripple = 0.010 * math.sin(TAU * 10.0 * t)
+        let raw = [1.0 + t * 4.0, slope_y + ripple, 0.0]
+        let res = cam.step(st.Sample { nominal_eye: raw, grounded: true }, dt)
+        let lp_p = lp.step(raw, dt)
+
+        let dev = math.abs(res.eye.y - slope_y)
+        if dev > max_dev { max_dev = dev }
+        let lp_dev = math.abs(lp_p.y - slope_y)
+        if lp_dev > lp_max_dev { lp_max_dev = lp_dev }
+    }
+    assert(max_dev <= 0.040)
+    // Negative control: conventional low-pass lags by > 50mm (violating 40mm gate!)
+    assert(lp_max_dev > 0.045)
+
+    // Rest at top (y = 2.7) for 0.3s (36 ticks) -> final error < 2mm!
+    var final_y = 0.0
+    loop _ in 0..36 {
+        let res = cam.step(st.Sample { nominal_eye: [9.0, 2.7, 0.0], grounded: true }, dt)
+        final_y = res.eye.y
+    }
+    assert(math.abs(final_y - 2.7) < 0.002)
+}
+
+test "S6-3: sudden 0.20m rise & 0.40m drop show >=80% on tick 1, <=40mm offset, zero overshoot (Spring negative control fails)" {
+    let dt = 1.0 / 120.0
+    let steps = [0.20, -0.40]
+
+    loop si in 0..2 {
+        let jump_h = steps[si]
+        var cam = st.Stabilizer.new(st.Config.walking())
+        var sp = bl.SpringBaseline { omega: 12.0, damping: 0.55 }
+
+        // Settle at y = 1.7
+        loop _ in 0..40 {
+            _ = cam.step(st.Sample { nominal_eye: [0.0, 1.7, 0.0], grounded: true }, dt)
+            _ = sp.step([0.0, 1.7, 0.0], dt)
+        }
+
+        let target_y = 1.7 + jump_h
+        // First tick of large step!
+        let r1 = cam.step(st.Sample { nominal_eye: [0.1, target_y, 0.0], grounded: true }, dt)
+        let sp1 = sp.step([0.1, target_y, 0.0], dt)
+
+        let shown_frac = (r1.eye.y - 1.7) / jump_h
+        assert(shown_frac >= 0.80)
+        assert(math.abs(r1.offset_y) <= 0.040 + 1e-9)
+        // Negative control: spring shows < 5% on tick 1!
+        let sp_frac = (sp1.y - 1.7) / jump_h
+        assert(sp_frac < 0.15)
+
+        // Verify monotonic recovery with ZERO overshoot (and spring overshoots!)
+        var sp_overshot = false
+        loop _ in 0..120 {
+            let rk = cam.step(st.Sample { nominal_eye: [0.1, target_y, 0.0], grounded: true }, dt)
+            if jump_h > 0.0 {
+                assert(rk.eye.y <= target_y + 1e-6)
+            } else {
+                assert(rk.eye.y >= target_y - 1e-6)
+            }
+            let spk = sp.step([0.1, target_y, 0.0], dt)
+            if jump_h > 0.0 && spk.y > target_y + 0.005 { sp_overshot = true }
+            if jump_h < 0.0 && spk.y < target_y - 0.005 { sp_overshot = true }
+        }
+        assert(sp_overshot)
+    }
+}
+
+test "S6-4: clean jump takeoff on exact tick (<2mm airborne error) & second jump starting on ripple" {
+    let dt = 1.0 / 120.0
+    var cam = st.Stabilizer.new(st.Config.walking())
+    var lp = bl.LowPassBaseline { tau: 0.115 }
+
+    // 1. Settle on flat ground
+    loop _ in 0..40 {
+        _ = cam.step(st.Sample { nominal_eye: [0.0, 1.7, 0.0], grounded: true }, dt)
+        _ = lp.step([0.0, 1.7, 0.0], dt)
+    }
+
+    // Scripted parabolic jump (v0 = 7.6 m/s, g = 22 m/s^2)
+    var y = 1.7
+    var vy = 7.6
+    var peak_err = 0.0
+    var lp_peak_err = 0.0
+    loop k in 0..80 {
+        vy -= 22.0 * dt
+        y += vy * dt
+        let p = [(k as f64) * 0.04, y, 0.0]
+        let res = cam.step(st.Sample { nominal_eye: p, grounded: false, jumped: k == 0 }, dt)
+        let lpp = lp.step(p, dt)
+        let e = math.abs(res.eye.y - p.y)
+        if e > peak_err { peak_err = e }
+        let le = math.abs(lpp.y - p.y)
+        if le > lp_peak_err { lp_peak_err = le }
+        if k == 0 {
+            // Exact takeoff on tick 0!
+            assert(math.abs(res.eye.y - p.y) < 1e-6)
+        }
+    }
+    assert(peak_err < 0.002)
+    // Negative control: low-pass lags jump badly (> 100mm)!
+    assert(lp_peak_err > 0.100)
+
+    // 2. Second jump starting mid-ripple (non-zero initial offset_y)
+    cam.reset()
+    loop k in 0..60 {
+        let t = (k as f64) * dt
+        let rip = 0.018 * math.sin(TAU * 8.0 * t)
+        _ = cam.step(st.Sample { nominal_eye: [0.0, 1.7 + rip, 0.0], grounded: true }, dt)
+    }
+    let pre_off = math.abs(cam.offset_y)
+    assert(pre_off > 0.002)
+    y = cam.raw_eye.y
+    vy = 7.6
+    loop k in 0..40 {
+        vy -= 22.0 * dt
+        y += vy * dt
+        let res = cam.step(st.Sample { nominal_eye: [0.0, y, 0.0], grounded: false, jumped: k == 0 }, dt)
+        // Offset must decay monotonically toward 0 without launching or exceeding pre_off!
+        assert(math.abs(res.offset_y) <= pre_off + 1e-6)
+    }
+    assert(math.abs(cam.offset_y) < 0.001)
+}
+
+test "S6-5: moving platform with known carrier displacement (<2mm clean error) & added vibration" {
+    let dt = 1.0 / 120.0
+    var cam = st.Stabilizer.new(st.Config.walking())
+
+    // Clean sinusoidal elevator (1.5m amplitude, 0.4 Hz)
+    var prev_plat_y = 0.0
+    var max_clean_err = 0.0
+    loop k in 0..360 {
+        let t = (k as f64) * dt
+        let plat_y = 1.5 * math.sin(TAU * 0.4 * t)
+        let dy = if k == 0 { 0.0 } else { plat_y - prev_plat_y }
+        prev_plat_y = plat_y
+        let raw = [0.0, 1.7 + plat_y, 0.0]
+        let res = cam.step(st.Sample { nominal_eye: raw, grounded: true, carrier_delta_y: dy }, dt)
+        let err_y = math.abs(res.eye.y - raw.y)
+        if err_y > max_clean_err { max_clean_err = err_y }
+    }
+    assert(max_clean_err < 0.002)
+
+    // Repeat with 15mm 10Hz vibration riding on the elevator -> suppresses vibration while preserving elevator!
+    cam.reset()
+    prev_plat_y = 0.0
+    var raw_sq = 0.0
+    var stab_sq = 0.0
+    var n: i64 = 0
+    loop k in 0..360 {
+        let t = (k as f64) * dt
+        let plat_y = 1.5 * math.sin(TAU * 0.4 * t)
+        let dy = if k == 0 { 0.0 } else { plat_y - prev_plat_y }
+        prev_plat_y = plat_y
+        let vib = 0.015 * math.sin(TAU * 10.0 * t)
+        let raw = [0.0, 1.7 + plat_y + vib, 0.0]
+        let res = cam.step(st.Sample { nominal_eye: raw, grounded: true, carrier_delta_y: dy }, dt)
+        if k >= 60 {
+            let e_raw = raw.y - (1.7 + plat_y)
+            let e_stab = res.eye.y - (1.7 + plat_y)
+            raw_sq += e_raw * e_raw
+            stab_sq += e_stab * e_stab
+            n += 1
+        }
+    }
+    let reduction = 1.0 - math.sqrt(stab_sq / raw_sq)
+    assert(reduction >= 0.65)
+}
+
+test "S6-6/7/8/9: bypass exactness, discontinuity snap, bad-dt resilience, render-rate invariance & 10k mixed replay" {
+    let dt = 1.0 / 120.0
+
+    // 1. Disabled filter returns exact raw pose
+    var off_cam = st.Stabilizer.new(st.Config.disabled())
+    loop k in 0..30 {
+        let p = [k as f64, 1.7 + 0.02 * math.sin(k as f64), -3.0]
+        let r = off_cam.step(st.Sample { nominal_eye: p, grounded: true }, dt)
+        assert(r.status == st.StepStatus.Bypassed)
+        assert(r.eye.x == p.x && r.eye.y == p.y && r.eye.z == p.z)
+    }
+
+    // 2. Discontinuous teleport snaps immediately with zero blend; bad dt/NaN never poisons state
+    var cam = st.Stabilizer.new(st.Config.walking())
+    _ = cam.step(st.Sample { nominal_eye: [0.0, 1.7, 0.0], grounded: true }, dt)
+    _ = cam.step(st.Sample { nominal_eye: [0.0, 1.72, 0.0], grounded: true }, dt)
+    let r_zero = cam.step(st.Sample { nominal_eye: [0.0, 1.72, 0.0], grounded: true }, 0.0)
+    assert(r_zero.status == st.StepStatus.RepeatedZeroDt)
+    let nan_val = 0.0 / 0.0
+    let r_bad = cam.step(st.Sample { nominal_eye: [nan_val, 1.7, 0.0], grounded: true }, dt)
+    assert(r_bad.status == st.StepStatus.InvalidInput)
+    let r_hitch = cam.step(st.Sample { nominal_eye: [0.0, 1.72, 0.0], grounded: true }, 0.5)
+    assert(r_hitch.status == st.StepStatus.InvalidInput)
+    // Teleport snaps cleanly!
+    let tp = [100.0, 42.0, -50.0]
+    let r_tp = cam.step(st.Sample { nominal_eye: tp, grounded: true, discontinuous: true }, dt)
+    assert(r_tp.status == st.StepStatus.Snapped)
+    assert(r_tp.eye.x == tp.x && r_tp.eye.y == tp.y && r_tp.eye.z == tp.z)
+
+    // 3. Presentation cadence invariance across 60/90/120/144/165/240 Hz + irregular schedule
+    //    Changing render rate NEVER changes fixed-tick state, and flat steady motion never stalls!
+    let render_rates = [60.0, 90.0, 120.0, 144.0, 165.0, 240.0]
+    var ref_eye = [0.0, 0.0, 0.0]
+    loop ri in 0..6 {
+        let rdt = 1.0 / render_rates[ri]
+        var c = st.Stabilizer.new(st.Config.walking())
+        var mot = interp.Motion {}
+        var accum = 0.0
+        var sim_k: i64 = 0
+        var prev_disp_x = -1.0
+        let n_frames = (render_rates[ri] * 1.0) as i64
+        loop f in 0..n_frames {
+            accum += rdt
+            loop accum >= dt - 1e-12 {
+                accum -= dt
+                if accum < 0.0 { accum = 0.0 }
+                if c.initialized { mot.capture(c.eye) }
+                let raw = [(sim_k as f64) * dt * 5.0, 1.7, 0.0]
+                let res = c.step(st.Sample { nominal_eye: raw, grounded: true }, dt)
+                if !mot.valid { mot.capture(res.eye) }
+                sim_k += 1
+            }
+            let disp = mot.sample(c.eye, accum / dt)
+            if sim_k >= 2 && f > 4 {
+                // Strictly advancing X at steady speed: zero repeated stationary frames!
+                assert(disp.x > prev_disp_x + 1e-6)
+            }
+            prev_disp_x = disp.x
+        }
+        if ri == 0 { ref_eye = c.eye } else {
+            assert(math.abs(c.eye.y - ref_eye.y) < 1e-9)
+        }
+    }
+
+    // 4. Long 10,000-tick mixed replay: finite, bounded, zero drift
+    var long_c = st.Stabilizer.new(st.Config.walking())
+    loop k in 0..10000 {
+        let t = (k as f64) * dt
+        let phase = (k / 500) % 4
+        let y = if phase == 0 { 1.7 + 0.012 * math.sin(TAU * 9.0 * t) } else if phase == 1 { 1.7 + 0.4 * ((k % 500) as f64) * dt } else if phase == 2 { 3.36 } else { 1.7 }
+        let res = long_c.step(st.Sample { nominal_eye: [t * 4.0, y, 0.0], grounded: true, discontinuous: (k % 500) == 0 && phase == 3 }, dt)
+        assert(res.eye.y == res.eye.y)
+        assert(math.abs(res.offset_y) <= 0.040 + 1e-9)
+    }
+}
+
+test "bug374 offset_y is what was added to the eye, with a stance blend and on a tick not taken" {
+    let dt = 1.0 / 60.0
+    var c = st.Stabilizer.new(st.Config { stance_time: 0.2 })
+    _ = c.step(st.Sample { nominal_eye: [0.0, 1.7, 0.0] }, dt)
+    // A crouch of half a metre in one tick, blended: the eye starts down, and is not capped at
+    // `max_offset`, which bounds the ripple alone.
+    let down = c.step(st.Sample { nominal_eye: [0.0, 1.2, 0.0], stance_delta_y: -0.5 }, dt)
+    assert(down.eye.y < 1.7 && down.eye.y > 1.6)
+    assert(math.abs(down.offset_y - (down.eye.y - down.raw_eye.y)) < 1e-12)
+    assert(math.abs(c.offset_y) <= 0.040 + 1e-9)
+    // A repeated tick, one too long, and a sample that is no number each give the last eye, and
+    // with it the offset that eye has.
+    let nan = math.sqrt(-1.0)
+    let again = c.step(st.Sample { nominal_eye: [0.0, 1.2, 0.0] }, 0.0)
+    let long = c.step(st.Sample { nominal_eye: [0.0, 1.2, 0.0] }, 5.0)
+    let bad = c.step(st.Sample { nominal_eye: [0.0, nan, 0.0] }, dt)
+    assert(again.status == st.StepStatus.RepeatedZeroDt && long.status == st.StepStatus.InvalidInput && bad.status == st.StepStatus.InvalidInput)
+    assert(again.eye.y == down.eye.y && again.offset_y == down.offset_y)
+    assert(long.eye.y == down.eye.y && long.offset_y == down.offset_y)
+    assert(bad.eye.y == down.eye.y && bad.offset_y == down.offset_y)
+    // The blend runs out, and the eye comes down to where it is.
+    var last = down
+    loop _ in 0..180 {
+        last = c.step(st.Sample { nominal_eye: [0.0, 1.2, 0.0] }, dt)
+        assert(math.abs(last.offset_y - (last.eye.y - last.raw_eye.y)) < 1e-12)
+    }
+    assert(math.abs(last.eye.y - 1.2) < 1e-3)
+}

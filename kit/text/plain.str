@@ -1,0 +1,75 @@
+//! Text files as other programs write them. UTF-8 is taken as it is. Windows programs often put a byte order
+//! mark before it, or write UTF-16, which begins with one.
+use std.fs
+use std.mem
+use std.utf8
+
+/// Two bytes as a unit of UTF-16.
+fn unit(b: []u8, at: i64, big: bool) -> u32 {
+    let first = b[at] as u32
+    let second = b[at + 1] as u32
+    return if big { first << 8 | second } else { second << 8 | first }
+}
+
+/// UTF-16 as UTF-8. Half of a pair alone becomes U+FFFD, and an odd byte at the end is left out.
+fn narrowed(b: []u8, big: bool, alloc: mem.Allocator) -> str {
+    let n = b.len / 2
+    let out = mem.alloc_bytes(alloc, n * 3 + 1)
+    var size: i64 = 0
+    var i: i64 = 0
+    loop i < n {
+        var c = unit(b, i * 2, big)
+        i += 1
+        if c >= 0xD800 && c < 0xE000 {
+            let next = if c < 0xDC00 && i < n { unit(b, i * 2, big) } else { 0 }
+            if next >= 0xDC00 && next < 0xE000 {
+                c = 0x10000 + ((c - 0xD800) << 10) + (next - 0xDC00)
+                i += 1
+            } else {
+                c = 0xFFFD
+            }
+        }
+        size += utf8.encode_cp(c, ^out[size]) catch { 0 }
+    }
+    out[size] = 0
+    return out[0..size] as str
+}
+
+/// The text in the bytes of a file, without a byte order mark. It is a part of `bytes`, or from `alloc` if they
+/// are UTF-16.
+up fn decode(bytes: []u8, alloc: mem.Allocator) -> str {
+    if bytes.len >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
+        return bytes[3..] as str
+    }
+    if bytes.len >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+        return narrowed(bytes[2..], false, alloc)
+    }
+    if bytes.len >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
+        return narrowed(bytes[2..], true, alloc)
+    }
+    return bytes as str
+}
+
+/// The text of a file, which any program may have written.
+up fn read(path: str, alloc: mem.Allocator) -> str ! fs.FsErr {
+    return ok(decode(try fs.read_file(path, alloc), alloc))
+}
+
+test use std.testing
+
+test "a byte order mark is no part of the text" {
+    let marked: [5]u8 = [0xEF, 0xBB, 0xBF, 'a', 'b']
+    assert(decode(marked[..], &testing.alloc) == "ab")
+    assert(decode(marked[0..3], &testing.alloc) == "")
+    assert(decode(marked[3..], &testing.alloc) == "ab")
+    assert(decode(marked[0..0], &testing.alloc) == "")
+}
+
+test "UTF-16 of both orders, with a pair and half of one" {
+    var a = mem.Arena.new(&testing.alloc)
+    defer a.destroy()
+    let little: [13]u8 = [0xFF, 0xFE, 'a', 0, 0xAC, 0x20, 0x3D, 0xD8, 0x00, 0xDE, 0x3D, 0xD8, 9]
+    assert(decode(little[..], &a) == "a€😀�")
+    let big: [6]u8 = [0xFE, 0xFF, 0x20, 0xAC, 0, 'z']
+    assert(decode(big[..], &a) == "€z")
+}

@@ -1,0 +1,291 @@
+//! How much a body has in it, where its middle of mass is, and how hard it is to turn: of every shape, of a
+//! closed mesh and of an outline, and of several together.
+//!
+//! What a body is made of is its `density`, mass by volume, or by area in a plane. One below 0 takes away: a
+//! drum less a thinner drum is a pipe. Of `f32` or `f64`, in time that a few products take, but for meshes and
+//! outlines, which are gone over once.
+
+use std.math
+use kit.math.matrix.small
+use kit.math.quat
+use kit.math.shape
+use kit.math.trs
+
+/// A body in space. `spin` is its tensor of inertia about its own middle, along the world's axes: what a
+/// turning force has to turn is `spin` times how fast it is to turn.
+up type Mass[T] = { mass: T, middle: [3]T, spin: [3][3]T }
+
+/// One in a plane: turning has one number.
+up type FlatMass[T] = { mass: T, middle: [2]T, spin: T }
+
+up fn Mass.none[T]() -> Mass[T] { return Mass[T] { mass: 0.0, middle: [0.0; 3], spin: [[0.0; 3]; 3] } }
+up fn FlatMass.none[T]() -> FlatMass[T] { return FlatMass[T] { mass: 0.0, middle: [0.0; 2], spin: 0.0 } }
+
+fn plus[T](a: [3][3]T, b: [3][3]T) -> [3][3]T { return [a[0] + b[0], a[1] + b[1], a[2] + b[2]] }
+
+// What a mass at a place adds to turning about 0.
+fn off[T](mass: T, d: [3]T) -> [3][3]T {
+    let dd = math.dot(d, d)
+    var out: [3][3]T = [[0.0; 3]; 3]
+    loop c in 0..3 {
+        out[c] = d * (-mass * d[c])
+        out[c][c] += mass * dd
+    }
+    return out
+}
+
+/// Its tensor of inertia about another place.
+up fn Mass.about[T](m: Mass[T], place: [3]T) -> [3][3]T { return plus(m.spin, off(m.mass, m.middle - place)) }
+
+/// Both as one body.
+up fn Mass.join[T](a: Mass[T], b: Mass[T]) -> Mass[T] {
+    let mass = a.mass + b.mass
+    // What cancels out has no middle: it stays where the first was.
+    if mass == 0.0 { return Mass[T] { mass, middle: a.middle, spin: plus(a.about(a.middle), b.about(a.middle)) } }
+    let middle = a.middle + (b.middle - a.middle) * (b.mass / mass)
+    return Mass[T] { mass, middle, spin: plus(a.about(middle), b.about(middle)) }
+}
+/// The body turned and moved.
+up fn Mass.moved[T](m: Mass[T], turn: quat.Quat[T], by: [3]T) -> Mass[T] {
+    let r = turn.to_matrix()
+    return Mass[T] { mass: m.mass, middle: turn.rotate(m.middle) + by, spin: math.mul(math.mul(r, m.spin), math.transpose(r)) }
+}
+
+/// Its own axes: turned by this, `spin` is only the three numbers, the least first.
+up fn Mass.axes[T](m: Mass[T]) -> (quat.Quat[T], [3]T) {
+    let e = small.eigen_symmetric(m.spin)
+    return (quat.Quat.from_matrix(e.vectors), e.values)
+}
+
+fn along[T](mass: T, middle: [3]T, spin: [3]T) -> Mass[T] {
+    return Mass[T] { mass, middle, spin: [[spin.x, 0.0, 0.0], [0.0, spin.y, 0.0], [0.0, 0.0, spin.z]] }
+}
+
+// About an axis one long: `on` round it, `across` round what is square to it.
+fn round[T](mass: T, middle: [3]T, axis: [3]T, on: T, across: T) -> Mass[T] {
+    var spin: [3][3]T = [[0.0; 3]; 3]
+    loop c in 0..3 {
+        spin[c] = axis * (axis[c] * (on - across))
+        spin[c][c] += across
+    }
+    return Mass[T] { mass, middle, spin }
+}
+
+up fn of_ball[T](b: shape.Ball[T, 3], density: T) -> Mass[T] {
+    let mass = density * b.radius * b.radius * b.radius * (4.0 / 3.0 * math.PI as T)
+    return along(mass, b.middle, [mass * b.radius * b.radius * 0.4; 3])
+}
+/// One that is only its skin, `density` by area.
+up fn of_shell[T](b: shape.Ball[T, 3], density: T) -> Mass[T] {
+    let mass = density * b.radius * b.radius * (4.0 * math.PI as T)
+    return along(mass, b.middle, [mass * b.radius * b.radius * (2.0 / 3.0); 3])
+}
+up fn of_box[T](b: shape.Box[T, 3], density: T) -> Mass[T] {
+    let s = b.size()
+    let (mass, q) = (density * b.volume(), s * s)
+    return along(mass, b.middle(), [q.y + q.z, q.z + q.x, q.x + q.y] * (mass / 12.0))
+}
+up fn of_turned[T](b: shape.Turned[T], density: T) -> Mass[T] {
+    return of_box(shape.Box[T, 3] { lo: -b.half, hi: b.half }, density).moved(b.turn, b.middle)
+}
+up fn of_cylinder[T](c: shape.Cylinder[T], density: T) -> Mass[T] {
+    let line = c.to - c.from
+    let (long, rr) = (math.norm(line), c.radius * c.radius)
+    if !(long > 0.0) { return Mass[T] { mass: 0.0, middle: c.from, spin: [[0.0; 3]; 3] } }
+    let mass = density * rr * long * math.PI as T
+    return round(mass, (c.from + c.to) * 0.5, line / long, mass * rr * 0.5, mass * (rr * 0.25 + long * long / 12.0))
+}
+up fn of_capsule[T](c: shape.Capsule[T, 3], density: T) -> Mass[T] {
+    let ball = of_ball(shape.Ball[T, 3] { middle: (c.from + c.to) * 0.5, radius: c.radius }, density)
+    let line = c.to - c.from
+    let (long, r) = (math.norm(line), c.radius)
+    if !(long > 0.0) { return ball }
+    let rod = of_cylinder(shape.Cylinder[T] { from: c.from, to: c.to, radius: r }, density)
+    // The two halves of a ball stand off the middle, and their own middles 3/8 of the radius further.
+    let across = ball.mass * (r * r * 0.4 + long * long * 0.25 + long * r * 0.375)
+    let ends = round(ball.mass, ball.middle, line / long, ball.mass * r * r * 0.4, across)
+    return Mass[T] { mass: rod.mass + ends.mass, middle: rod.middle, spin: plus(rod.spin, ends.spin) }
+}
+up fn of_cone[T](c: shape.Cone[T], density: T) -> Mass[T] {
+    let (long, rr) = (c.long, c.radius * c.radius)
+    let mass = density * rr * long * (math.PI / 3.0) as T
+    return round(mass, c.tip + c.along * (long * 0.75), c.along, mass * rr * 0.3, mass * (rr * 0.15 + long * long * 0.0375))
+}
+
+/// Of a closed mesh, three places of `points` to a triangle, that go round to the left as seen from outside; the
+/// other way round it comes out below 0. It may be in several pieces, and hollow. Of one with holes the
+/// answer means nothing. (Eberly's sums, by the pyramids from each triangle to one place.)
+up fn of_mesh[T](points: [][3]T, triangles: [][3]u32, density: T) -> Mass[T] {
+    if triangles.len == 0 { return Mass.none[T]() }
+    // From a corner of its own, so that a mesh far from 0 loses nothing.
+    let from = points[triangles[0][0] as i64]
+    var volume: T = 0.0
+    var first: [3]T = [0.0; 3]
+    var squares: [3]T = [0.0; 3]
+    var across: [3]T = [0.0; 3]
+    loop t in triangles {
+        let (a, b, c) = (points[t[0] as i64] - from, points[t[1] as i64] - from, points[t[2] as i64] - from)
+        let six = math.dot(a, math.cross(b, c))
+        let sum = a + b + c
+        volume = volume + six
+        first = first + sum * six
+        // Of each pair of axes the sum over the pyramid, which has its fourth corner at 0.
+        squares = squares + (sum * sum + a * a + b * b + c * c) * six
+        across = across + (sum.yzx * sum.zxy + a.yzx * a.zxy + b.yzx * b.zxy + c.yzx * c.zxy) * six
+    }
+    let mass = volume / 6.0 * density
+    if volume == 0.0 { return Mass[T] { mass: 0.0, middle: from, spin: [[0.0; 3]; 3] } }
+    let middle = first / (volume * 4.0)
+    let (q, p) = (squares * (density / 120.0), across * (density / 120.0))
+    let whole: [3][3]T = [[q.y + q.z, -p.z, -p.y], [-p.z, q.z + q.x, -p.x], [-p.y, -p.x, q.x + q.y]]
+    // From about that corner to about the middle.
+    return Mass[T] { mass, middle: from + middle, spin: plus(whole, off(-mass, middle)) }
+}
+
+/// How hard it is to turn about another place.
+up fn FlatMass.about[T](m: FlatMass[T], place: [2]T) -> T { return m.spin + m.mass * math.dot(m.middle - place, m.middle - place) }
+/// Both as one body.
+up fn FlatMass.join[T](a: FlatMass[T], b: FlatMass[T]) -> FlatMass[T] {
+    let mass = a.mass + b.mass
+    if mass == 0.0 { return FlatMass[T] { mass, middle: a.middle, spin: a.spin + b.about(a.middle) } }
+    let middle = a.middle + (b.middle - a.middle) * (b.mass / mass)
+    return FlatMass[T] { mass, middle, spin: a.about(middle) + b.about(middle) }
+}
+up fn of_disc[T](b: shape.Ball[T, 2], density: T) -> FlatMass[T] {
+    let mass = density * b.radius * b.radius * math.PI as T
+    return FlatMass[T] { mass, middle: b.middle, spin: mass * b.radius * b.radius * 0.5 }
+}
+up fn of_rectangle[T](b: shape.Box[T, 2], density: T) -> FlatMass[T] {
+    let (mass, s) = (density * b.volume(), b.size())
+    return FlatMass[T] { mass, middle: b.middle(), spin: mass * math.dot(s, s) / 12.0 }
+}
+up fn of_stadium[T](c: shape.Capsule[T, 2], density: T) -> FlatMass[T] {
+    let (line, r) = (c.to - c.from, c.radius)
+    let long = math.norm(line)
+    let disc = of_disc(shape.Ball[T, 2] { middle: (c.from + c.to) * 0.5, radius: r }, density)
+    let mass = density * long * r * 2.0
+    // The middle of half a disc is 4/3 of its radius over pi from the cut.
+    let ends = disc.mass * (r * r * 0.5 + long * long * 0.25 + long * r * (4.0 / 3.0 / math.PI) as T)
+    return FlatMass[T] { mass: mass + disc.mass, middle: disc.middle, spin: ends + mass * (long * long + r * r * 4.0) / 12.0 }
+}
+/// Of an outline whose corners go round to the left; the other way round, as of a hole, it comes out below 0, and
+/// `join` of the two is what is left.
+up fn of_outline[T](points: [][2]T, density: T) -> FlatMass[T] {
+    if points.len == 0 { return FlatMass.none[T]() }
+    let from = points[0]
+    var area: T = 0.0
+    var spin: T = 0.0
+    var first: [2]T = [0.0; 2]
+    var a: [2]T = [0.0; 2]
+    loop i in 1..points.len {
+        let b = points[i] - from
+        let two = a.x * b.y - a.y * b.x
+        area = area + two
+        first = first + (a + b) * two
+        spin = spin + (math.dot(a, a) + math.dot(a, b) + math.dot(b, b)) * two
+        a = b
+    }
+    let mass = area * 0.5 * density
+    if area == 0.0 { return FlatMass[T] { mass: 0.0, middle: from, spin: 0.0 } }
+    let middle = first / (area * 3.0)
+    return FlatMass[T] { mass, middle: from + middle, spin: spin * density / 12.0 - mass * math.dot(middle, middle) }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+test use std.vec
+test use std.mem
+
+test fn near(a: Mass[f64], b: Mass[f64], within: f64) {
+    assert(math.abs(a.mass - b.mass) < within && math.distance(a.middle, b.middle) < within)
+    loop c in 0..3 { assert(math.distance(a.spin[c], b.spin[c]) < within) }
+}
+
+// A round thing about x as a mesh: from ring to ring, each how far along and how wide.
+test fn lathe(rings: [][2]f64, points: *vec.Vec[[3]f64], triangles: *vec.Vec[[3]u32]) {
+    let n = 400
+    points.clear()
+    triangles.clear()
+    loop r in rings { loop k in 0..n {
+        let (s, c) = math.sin_cos(k as f64 / n as f64 * math.TAU)
+        points.push([r.x, r.y * c, r.y * s])
+    } }
+    let at = points.len
+    points.push([rings[0].x, 0.0, 0.0])
+    points.push([rings[rings.len - 1].x, 0.0, 0.0])
+    loop k in 0..n {
+        let next = (k + 1) % n
+        loop i in 0..rings.len - 1 {
+            let (a, b, c, d) = (i * n + k, i * n + next, i * n + n + k, i * n + n + next)
+            triangles.push([a as u32, b as u32, d as u32])
+            triangles.push([a as u32, d as u32, c as u32])
+        }
+        triangles.push([at as u32, next as u32, k as u32])
+        let last = (rings.len - 1) * n
+        triangles.push([at as u32 + 1, (last + k) as u32, (last + next) as u32])
+    }
+}
+
+test "shapes agree with meshes of them" {
+    var points = vec.Vec.new[[3]f64](&mem.heap)
+    var triangles = vec.Vec.new[[3]u32](&mem.heap)
+    defer points.free()
+    defer triangles.free()
+    var arc = [[0.0; 2]; 201]
+    var pill = [[0.0; 2]; 202]
+    loop i in 0..201 {
+        let (s, c) = math.sin_cos(i as f64 / 200.0 * math.PI)
+        arc[i] = [-c * 0.7, s * 0.7]
+        pill[if i <= 100 { i } else { i + 1 }] = [-c * 0.5 + (if i <= 100 { 0.0 } else { 2.0 }), s * 0.5]
+        if i == 100 { pill[101] = [2.0, 0.5] }
+    }
+    lathe(arc[..], &points, &triangles)
+    near(of_mesh(points.slice(), triangles.slice(), 2.0), of_ball(shape.Ball[f64, 3] { middle: [0.0; 3], radius: 0.7 }, 2.0), 1e-3)
+    lathe(pill[..], &points, &triangles)
+    near(of_mesh(points.slice(), triangles.slice(), 2.0), of_capsule(shape.Capsule[f64, 3] { from: [0.0; 3], to: [2.0, 0.0, 0.0], radius: 0.5 }, 2.0), 2e-3)
+    lathe([[1.0, 0.5], [3.0, 0.5]][..], &points, &triangles)
+    near(of_mesh(points.slice(), triangles.slice(), 2.0), of_cylinder(shape.Cylinder[f64] { from: [3.0, 0.0, 0.0], to: [1.0, 0.0, 0.0], radius: 0.5 }, 2.0), 1e-3)
+    lathe([[1.0, 0.0], [3.0, 0.5]][..], &points, &triangles)
+    near(of_mesh(points.slice(), triangles.slice(), 2.0), of_cone(shape.Cone[f64] { tip: [1.0, 0.0, 0.0], along: [1.0, 0.0, 0.0], long: 2.0, radius: 0.5 }, 2.0), 1e-3)
+}
+
+test "a box in every way" {
+    var r = rand.Rng.new(111)
+    let sides = [[0 as u32, 2, 3], [0, 3, 1], [4, 5, 7], [4, 7, 6], [0, 1, 5], [0, 5, 4], [2, 6, 7], [2, 7, 3], [0, 4, 6], [0, 6, 2], [1, 3, 7], [1, 7, 5]]
+    loop _ in 0..300 {
+        let half = [r.next_f64() + 0.1, r.next_f64() + 0.1, r.next_f64() + 0.1]
+        let turn = quat.Quat.exp([r.next_f64() * 2.0, r.next_f64() * 2.0, r.next_f64() * 2.0])
+        let middle = [r.next_f64(), r.next_f64(), r.next_f64()] * 9.0
+        let whole = of_turned(shape.Turned[f64] { middle, half, turn }, 3.0)
+        var points = [[0.0; 3]; 8]
+        loop k in 0..8 { points[k] = middle + turn.rotate(half * [(k & 1) as f64 * 2.0 - 1.0, (k >> 1 & 1) as f64 * 2.0 - 1.0, (k >> 2) as f64 * 2.0 - 1.0]) }
+        near(of_mesh(points[..], sides[..], 3.0), whole, 1e-11)
+        // Cut in two, and with a piece put in and taken out again.
+        let (a, b) = (shape.Box[f64, 3] { lo: -half, hi: [half.x * 0.3, half.y, half.z] }, shape.Box[f64, 3] { lo: [half.x * 0.3, -half.y, -half.z], hi: half })
+        near(of_box(a, 3.0).join(of_box(b, 3.0)).moved(turn, middle), whole, 1e-12)
+        let ball = shape.Ball[f64, 3] { middle: half, radius: 0.4 }
+        near(whole.join(of_ball(ball, 5.0)).join(of_ball(ball, -5.0)), whole, 1e-11)
+        let (own, values) = whole.axes()
+        let straight = whole.moved(own.conj(), [0.0; 3])
+        loop c in 0..3 { loop k in 0..3 { assert(math.abs(straight.spin[c][k] - (if c == k { values[c] } else { 0.0 })) < 1e-12) } }
+    }
+    assert(math.abs(of_shell(shape.Ball[f64, 3] { middle: [0.0; 3], radius: 2.0 }, 1.0).spin[0][0] - 8.0 / 3.0 * math.PI * 16.0) < 1e-12)
+}
+
+test "in a plane" {
+    let square = [[1.0, 1.0], [3.0, 1.0], [3.0, 4.0], [1.0, 4.0]]
+    let (a, b) = (of_outline(square[..], 2.0), of_rectangle(shape.Box[f64, 2] { lo: [1.0, 1.0], hi: [3.0, 4.0] }, 2.0))
+    assert(a.mass == 12.0 && a.middle == [2.0, 2.5] && math.abs(a.spin - b.spin) < 1e-13 && b.mass == 12.0)
+    var pill = [[0.0; 2]; 20000]
+    loop i in 0..20000 {
+        let (s, c) = math.sin_cos((i as f64 + 0.5) / 20000.0 * math.TAU)
+        pill[i] = [s * 0.5 + (if s > 0.0 { 2.0 } else { 0.0 }), -c * 0.5]
+    }
+    let (p, q) = (of_outline(pill[..], 1.0), of_stadium(shape.Capsule[f64, 2] { from: [0.0, 0.0], to: [2.0, 0.0], radius: 0.5 }, 1.0))
+    assert(math.abs(p.mass - q.mass) < 1e-6 && math.distance(p.middle, q.middle) < 1e-9 && math.abs(p.spin - q.spin) < 1e-6)
+    let ring = of_disc(shape.Ball[f64, 2] { middle: [1.0, 0.0], radius: 2.0 }, 1.0).join(of_disc(shape.Ball[f64, 2] { middle: [1.0, 0.0], radius: 1.0 }, -1.0))
+    assert(math.abs(ring.spin - math.PI * 7.5) < 1e-13 && math.abs(ring.about([1.0, 1.0]) - ring.spin - ring.mass) < 1e-13)
+}
