@@ -1,0 +1,360 @@
+//! Which clips to blend, and how much of each, for a number or two: a walk that becomes a run with speed, a lean by speed and
+//! turn, an aim by left and up.
+//!
+//!     var pace = try space.Line.new(alloc, [0.0, 1.4, 4.5][..])        // stand, walk, run
+//!     let s = pace.at(speed)                                          // s.point[0..3], s.weight[0..3]
+//!     let rate = s.rate([0.0, 1.4, 4.6][..], speed, [0.8, 1.2])       // how fast to play it, for feet that do not slide
+//!
+//! Points are numbers alone, by their places in the list; what stands there is the caller's. The weights go smoothly with the
+//! numbers and never jump, inside and out: past the edge it is the nearest point of the edge that counts. A number that jumps
+//! itself is best led by a `kit.math.spring` first.
+
+use std.math
+use std.mem
+use std.sort
+use std.vec
+use kit.anim.rig
+
+/// As many as three points and how much of each, from 0 to 1, together 1. Where fewer are used the rest have point 0 and weight
+/// 0.
+up type Share = { point: [3]i32, weight: [3]f32 }
+
+/// How fast to play a blend whose points move at these speeds, for it to move at the speed that is wanted, but not slower or
+/// faster than `within`. A blend that stands plays as it is.
+up fn Share.rate(s: Share, speeds: []f32, wanted: f32, within: [2]f32) -> f32 {
+    var speed = 0.0 as f32
+    loop i in 0..3 { if s.weight[i] > 0.0 { speed += s.weight[i] * speeds[s.point[i] as i64] } }
+    if !(math.abs(speed) > 1e-6) { return 1.0 }
+    return math.clamp(wanted / speed, within[0], within[1])
+}
+
+/// Why there is no line or plane: the points by their numbers.
+up type SpaceErr =
+    | TooFew
+    | NotFinite(i64)
+    | InOnePlace(i64, i64)
+    /// All points of a plane are on one line, which a `Line` is for.
+    | OnOneLine
+    /// A triangle the maker gave, by its number: with a point that is not there, or no wider than a line.
+    | BadTriangle(i64)
+
+// ---------------------------------------------------------------------------
+// A line
+// ---------------------------------------------------------------------------
+
+/// Points along one number.
+up type Line = { at: []f32, point: []i32 }
+
+type Mark = { at: [2]f32, point: i32 }
+
+fn sorted(alloc: mem.Allocator, places: [][2]f32) -> []Mark {
+    let out = rig.many(alloc, places.len, Mark { at: [0.0; 2], point: 0 })
+    loop i, p in places { out[i] = Mark { at: p, point: i as i32 } }
+    sort.quicksort(out, fn(a: Mark, b: Mark) -> i64 {
+        let k = if a.at.x != b.at.x { 0 } else { 1 }
+        return if a.at[k] < b.at[k] { -1 } else if a.at[k] > b.at[k] { 1 } else { a.point as i64 - b.point as i64 }
+    })
+    return out
+}
+
+/// The points may be given in any order.
+up fn Line.new(alloc: mem.Allocator, places: []f32) -> Line ! SpaceErr {
+    if places.len == 0 { return err(SpaceErr.TooFew) }
+    loop i, p in places { if !math.is_finite(p) { return err(SpaceErr.NotFinite(i)) } }
+    var memory = mem.Arena.new(alloc)
+    defer memory.destroy()
+    let pairs = rig.many[[2]f32](&memory, places.len, [0.0; 2])
+    loop i, p in places { pairs[i][0] = p }
+    let all = sorted(&memory, pairs)
+    loop i in 1..all.len { if all[i].at.x == all[i - 1].at.x { return err(SpaceErr.InOnePlace(all[i - 1].point as i64, all[i].point as i64)) } }
+    let out = Line { at: rig.many[f32](alloc, all.len, 0.0), point: rig.many[i32](alloc, all.len, 0) }
+    loop i, m in all {
+        out.at[i] = m.at.x
+        out.point[i] = m.point
+    }
+    return ok(out)
+}
+up fn Line.free(l: *Line, alloc: mem.Allocator) {
+    mem.free_array(alloc, l.at.ptr, l.at.len)
+    mem.free_array(alloc, l.point.ptr, l.point.len)
+}
+
+/// The points on either side of `x`, or the one at the end. What is not a number is taken for the beginning.
+up fn Line.at(l: *Line, x: f32) -> Share {
+    var s = Share { point: [0; 3], weight: [1.0, 0.0, 0.0] }
+    let n = l.at.len
+    s.point[0] = l.point[0]
+    if !(x > l.at[0]) { return s }
+    loop i in 1..n {
+        if x >= l.at[i] { continue }
+        let k = (x - l.at[i - 1]) / (l.at[i] - l.at[i - 1])
+        s.point = [l.point[i - 1], l.point[i], 0]
+        s.weight = [1.0 - k, k, 0.0]
+        return s
+    }
+    s.point[0] = l.point[n - 1]
+    return s
+}
+
+// ---------------------------------------------------------------------------
+// A plane
+// ---------------------------------------------------------------------------
+
+/// Points on two numbers, and the triangles between them, each the way round that `x` goes to `y`; and the edges of the whole.
+up type Plane = { at: [][2]f32, triangles: [][3]i32, edges: [][2]i32 }
+
+// Twice the area of a triangle, more than 0 where it goes the way round that x goes to y.
+fn area(a: [2]f32, b: [2]f32, c: [2]f32) -> f64 {
+    return (b.x as f64 - a.x as f64) * (c.y as f64 - a.y as f64) - (b.y as f64 - a.y as f64) * (c.x as f64 - a.x as f64)
+}
+
+// How long a side is at most, to know a triangle no wider than a line by.
+fn is_flat(a: [2]f32, b: [2]f32, c: [2]f32) -> bool {
+    let (p, q, r) = (b - a, c - b, a - c)
+    let long = math.max(math.dot(p, p), math.max(math.dot(q, q), math.dot(r, r))) as f64
+    return math.abs(area(a, b, c)) <= 1e-6 * long
+}
+
+// Whether `d` lies in the circle through three points, clearly.
+fn in_circle(a: [2]f32, b: [2]f32, c: [2]f32, d: [2]f32) -> bool {
+    let (ax, ay, bx, by, cx, cy) = (a.x as f64 - d.x as f64, a.y as f64 - d.y as f64, b.x as f64 - d.x as f64, b.y as f64 - d.y as f64, c.x as f64 - d.x as f64, c.y as f64 - d.y as f64)
+    let (p, q, r) = (ax * ax + ay * ay, bx * bx + by * by, cx * cx + cy * cy)
+    let v = ax * (by * r - q * cy) - ay * (bx * r - q * cx) + p * (bx * cy - by * cx)
+    let far = math.max(p, math.max(q, r))
+    return v > 1e-9 * far * far
+}
+
+type Side = { a: i32, b: i32, triangle: i32, opposite: i32 }
+
+// The sides of all triangles, each side that two share next to itself.
+fn sides_of(triangles: [][3]i32, out: *vec.Vec[Side]) {
+    out.len = 0
+    loop t, tri in triangles {
+        loop k in 0..3 {
+            let (a, b) = (tri[k], tri[(k + 1) % 3])
+            out.push(Side { a: math.min(a, b), b: math.max(a, b), triangle: t as i32, opposite: tri[(k + 2) % 3] })
+        }
+    }
+    sort.quicksort(out.slice(), fn(x: Side, y: Side) -> i64 {
+        return if x.a != y.a { (x.a - y.a) as i64 } else if x.b != y.b { (x.b - y.b) as i64 } else { (x.triangle - y.triangle) as i64 }
+    })
+}
+
+// Puts an edge from `a` to `b` round the outside, or takes away the one it lies back to back with.
+fn put_edge(edges: *vec.Vec[[2]i32], a: i32, b: i32) {
+    let all = edges.slice()
+    loop i, e in all {
+        if e[0] == b && e[1] == a {
+            all[i] = all[all.len - 1]
+            edges.len -= 1
+            return
+        }
+    }
+    edges.push([a, b])
+}
+
+fn turned(places: [][2]f32, a: i32, b: i32, c: i32) -> [3]i32 { return if area(places[a as i64], places[b as i64], places[c as i64]) > 0.0 { [a, b, c] } else { [a, c, b] } }
+
+// Triangles over all points: each is joined to what it sees of those before it, from left to right.
+fn swept(places: [][2]f32, out: *vec.Vec[[3]i32], a: mem.Allocator) {
+    let order = rig.many[i32](a, places.len, 0)
+    loop i, m in sorted(a, places) { order[i] = m.point }
+    // The first ones may all be on a line; the first that is not sees every piece of it.
+    var n = 2
+    loop n < order.len && is_flat(places[order[0] as i64], places[order[n - 1] as i64], places[order[n] as i64]) { n += 1 }
+    if n >= order.len { return }
+    var edges = vec.Vec.new[[2]i32](a)
+    loop i in 1..n {
+        let t = turned(places, order[i - 1], order[i], order[n])
+        out.push(t)
+        loop k in 0..3 { put_edge(&edges, t[k], t[(k + 1) % 3]) }
+    }
+    var seen = vec.Vec.new[[2]i32](a)
+    loop i in n + 1..order.len {
+        let p = order[i]
+        seen.len = 0
+        loop e in edges.slice() {
+            let (x, y, z) = (places[e[0] as i64], places[e[1] as i64], places[p as i64])
+            if area(x, y, z) < 0.0 && !is_flat(x, y, z) { seen.push(e) }
+        }
+        loop e in seen.slice() {
+            let t = [e[1], e[0], p]
+            out.push(t)
+            loop k in 0..3 { put_edge(&edges, t[k], t[(k + 1) % 3]) }
+        }
+    }
+}
+
+// Turns the side two triangles share about, where the other way across makes them less thin, until none is left.
+fn evened(places: [][2]f32, triangles: [][3]i32, a: mem.Allocator) {
+    var sides = vec.Vec.new[Side](a)
+    let touched = rig.many(a, triangles.len, false)
+    loop _ in 0..places.len * 4 + 16 {
+        sides_of(triangles, &sides)
+        loop i in 0..touched.len { touched[i] = false }
+        var some = false
+        let all = sides.slice()
+        loop i in 1..all.len {
+            let (s, t) = (all[i - 1], all[i])
+            if s.a != t.a || s.b != t.b || touched[s.triangle as i64] || touched[t.triangle as i64] { continue }
+            let one = turned(places, s.a, s.b, s.opposite)
+            let (p, q) = (places[s.a as i64], places[s.b as i64])
+            let (c, d) = (places[s.opposite as i64], places[t.opposite as i64])
+            if !in_circle(places[one[0] as i64], places[one[1] as i64], places[one[2] as i64], d) { continue }
+            // Only where the four go round without a dent.
+            if area(c, d, p) * area(c, d, q) >= 0.0 || is_flat(c, d, p) || is_flat(c, d, q) { continue }
+            triangles[s.triangle as i64] = turned(places, s.opposite, t.opposite, s.a)
+            triangles[t.triangle as i64] = turned(places, s.opposite, t.opposite, s.b)
+            touched[s.triangle as i64] = true
+            touched[t.triangle as i64] = true
+            some = true
+        }
+        if !some { return }
+    }
+}
+
+/// With the triangles the maker gives, for what should be blended with what; whichever way round each goes.
+up fn Plane.of(alloc: mem.Allocator, places: [][2]f32, triangles: [][3]i32) -> Plane ! SpaceErr {
+    if places.len < 3 || triangles.len == 0 { return err(SpaceErr.TooFew) }
+    loop i, p in places { if !math.all(math.is_finite(p)) { return err(SpaceErr.NotFinite(i)) } }
+    loop i, t in triangles {
+        loop k in 0..3 { if t[k] < 0 || t[k] as i64 >= places.len { return err(SpaceErr.BadTriangle(i)) } }
+        if is_flat(places[t[0] as i64], places[t[1] as i64], places[t[2] as i64]) { return err(SpaceErr.BadTriangle(i)) }
+    }
+    var memory = mem.Arena.new(alloc)
+    defer memory.destroy()
+    let own = rig.kept(alloc, triangles)
+    loop i, t in own { own[i] = turned(places, t[0], t[1], t[2]) }
+    // A side that no two share is an edge.
+    var sides = vec.Vec.new[Side](&memory)
+    sides_of(own, &sides)
+    var edges = vec.Vec.new[[2]i32](&memory)
+    let all = sides.slice()
+    loop i, s in all {
+        let before = i > 0 && all[i - 1].a == s.a && all[i - 1].b == s.b
+        let after = i + 1 < all.len && all[i + 1].a == s.a && all[i + 1].b == s.b
+        if !before && !after { edges.push([s.a, s.b]) }
+    }
+    return ok(Plane { at: rig.kept(alloc, places), triangles: own, edges: rig.kept(alloc, edges.slice()) })
+}
+
+/// With triangles as wide as they can be between the points (Delaunay's).
+up fn Plane.new(alloc: mem.Allocator, places: [][2]f32) -> Plane ! SpaceErr {
+    if places.len < 3 { return err(SpaceErr.TooFew) }
+    loop i, p in places {
+        if !math.all(math.is_finite(p)) { return err(SpaceErr.NotFinite(i)) }
+        loop k in 0..i { if places[k] == p { return err(SpaceErr.InOnePlace(k, i)) } }
+    }
+    var memory = mem.Arena.new(alloc)
+    defer memory.destroy()
+    var triangles = vec.Vec.new[[3]i32](&memory)
+    swept(places, &triangles, &memory)
+    if triangles.len == 0 { return err(SpaceErr.OnOneLine) }
+    evened(places, triangles.slice(), &memory)
+    return Plane.of(alloc, places, triangles.slice())
+}
+up fn Plane.free(p: *Plane, alloc: mem.Allocator) {
+    mem.free_array(alloc, p.at.ptr, p.at.len)
+    mem.free_array(alloc, p.triangles.ptr, p.triangles.len)
+    mem.free_array(alloc, p.edges.ptr, math.max(p.edges.len, 1))
+}
+
+/// The points of the triangle that `x` is in, or, outside, of the edge that is nearest. What is not a number is taken for 0.
+up fn Plane.at(p: *Plane, x: [2]f32) -> Share {
+    let v = [if math.is_finite(x[0]) { x[0] } else { 0.0 as f32 }, if math.is_finite(x[1]) { x[1] } else { 0.0 as f32 }]
+    loop t in p.triangles {
+        let (a, b, c) = (p.at[t[0] as i64], p.at[t[1] as i64], p.at[t[2] as i64])
+        let (u, w, z) = (area(b, c, v), area(c, a, v), area(a, b, v))
+        if u < 0.0 || w < 0.0 || z < 0.0 { continue }
+        let whole = 1.0 / (u + w + z)
+        return Share { point: t, weight: [(u * whole) as f32, (w * whole) as f32, (z * whole) as f32] }
+    }
+    var out = Share { point: [0; 3], weight: [1.0, 0.0, 0.0] }
+    var least = math.INF as f32
+    loop e in p.edges {
+        let (a, b) = (p.at[e[0] as i64], p.at[e[1] as i64])
+        let along = b - a
+        let k = math.clamp(math.dot(v - a, along) / math.dot(along, along), 0.0, 1.0)
+        let off = v - (a + along * k)
+        let far = math.dot(off, off)
+        if far < least {
+            least = far
+            out = Share { point: [e[0], e[1], 0], weight: [1.0 - k, k, 0.0] }
+        }
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use std.rand
+
+// Where a share stands: its points by weight.
+test fn stands(p: *Plane, s: Share) -> [2]f32 {
+    var at: [2]f32 = [0.0; 2]
+    loop i in 0..3 { at += p.at[s.point[i] as i64] * s.weight[i] }
+    return at
+}
+
+test "along a line, between its points and past them" {
+    var l = Line.new(&testing.alloc, [4.5 as f32, 0.0, 1.5][..]) catch { panic("no line") }
+    defer l.free(&testing.alloc)
+    let s = l.at(0.75)
+    assert(s.point[0] == 1 && s.point[1] == 2 && s.weight[0] == 0.5 && s.weight[1] == 0.5)
+    assert(l.at(-3.0).point[0] == 1 && l.at(9.0).point[0] == 0 && l.at(9.0).weight[0] == 1.0 && l.at(math.NAN as f32).point[0] == 1)
+    let speeds = [4.0 as f32, 0.0, 1.0]
+    assert(l.at(0.75).rate(speeds[..], 0.55, [0.5, 2.0]) == 1.1 && l.at(4.5).rate(speeds[..], 40.0, [0.5, 2.0]) == 2.0 && l.at(0.0).rate(speeds[..], 1.0, [0.5, 2.0]) == 1.0)
+    let wrong = Line.new(&testing.alloc, [1.0 as f32, 2.0, 1.0][..]) catch |e| { match e { InOnePlace(a, b) => { assert(a + b == 2) return } _ => { assert(false) return } } }
+    assert(false)
+}
+
+test "over a plane the blend stands where it is asked to, and outside at the nearest edge without a jump" {
+    var g = rand.Rng.new(8)
+    loop round in 0..40 {
+        // At random, and in a grid, whose squares have no best way across.
+        let n = 3 + round
+        let places = rig.many[[2]f32](&testing.alloc, n, [0.0; 2])
+        defer mem.free_array(&testing.alloc, places.ptr, n)
+        loop i in 0..n { places[i] = if round % 2 == 0 { [(i % 5) as f32, (i / 5) as f32] } else { [(g.next_f64() * 4.0) as f32, (g.next_f64() * 3.0) as f32] } }
+        var p = Plane.new(&testing.alloc, places) catch |e| { match e { OnOneLine => { assert(round % 2 == 0 && n <= 5) continue } _ => { panic("no plane") } } }
+        defer p.free(&testing.alloc)
+        // It is whole: so many triangles as Euler says, and as much area as what lies round it.
+        assert(p.triangles.len == 2 * n - 2 - p.edges.len)
+        var before: [2]f32 = [0.0; 2]
+        loop i in 0..800 {
+            let s = i as f64 * 0.01
+            let x = [(2.0 + 3.5 * math.cos(s * 1.3)) as f32, (1.5 + 2.5 * math.sin(s * 2.1)) as f32]
+            let share = p.at(x)
+            assert(math.abs(share.weight[0] + share.weight[1] + share.weight[2] - 1.0) < 1e-5)
+            let at = stands(&p, share)
+            // Nothing jumps, for the path takes steps of less than 0.07.
+            if i > 0 { assert(math.distance(at, before) < 0.08) }
+            before = at
+        }
+        // Inside it is just there.
+        loop t in p.triangles {
+            let x = (p.at[t[0] as i64] + p.at[t[1] as i64] + p.at[t[2] as i64]) / 3.0
+            assert(math.distance(stands(&p, p.at(x)), x) < 1e-5)
+        }
+        loop i in 0..n { assert(math.distance(stands(&p, p.at(places[i])), places[i]) < 1e-5) }
+    }
+}
+
+test "what makes no plane is refused by its numbers" {
+    let said = fn(places: [][2]f32, triangles: [][3]i32) -> i64 {
+        var p = (if triangles.len == 0 { Plane.new(&testing.alloc, places) } else { Plane.of(&testing.alloc, places, triangles) }) catch |e| {
+            return match e { TooFew => 1 NotFinite(i) => 10 + i InOnePlace(a, b) => 100 + a * 10 + b OnOneLine => 2 BadTriangle(i) => 20 + i }
+        }
+        p.free(&testing.alloc)
+        return 0
+    }
+    let square = [[0.0 as f32, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.5, 0.5]]
+    let none = [[0 as i32; 3]]
+    assert(said(square[..], none[0..0]) == 0 && said(square[0..2], none[0..0]) == 1)
+    assert(said([[0.0 as f32, 0.0], [1.0, 2.0], [0.0, 0.0]][..], none[0..0]) == 102 && said([[0.0 as f32, 0.0], [1.0, 2.0], [2.0, 4.0], [3.0, 6.0]][..], none[0..0]) == 2)
+    assert(said([[0.0 as f32, 0.0], [math.NAN as f32, 2.0], [0.0, 1.0]][..], none[0..0]) == 11)
+    assert(said(square[..], [[0 as i32, 1, 2], [0, 2, 3]][..]) == 0 && said(square[..], [[0 as i32, 1, 2], [0, 2, 4]][..]) == 21 && said(square[..], [[0 as i32, 1, 9]][..]) == 20)
+}

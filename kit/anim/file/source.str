@@ -1,0 +1,880 @@
+//! Rigs and clips out of any reader of files.
+//!
+//!     var file = try gltf.open(bytes, null, &arena)               // kit.model's, or any other's
+//!     defer file.close()
+//!     var model = try source.load(&file, source.Want {}, alloc)
+//!     defer model.free()
+//!     let walk = model.clip("walk")
+//!
+//! **A reader is whatever can say what `Source` asks**; it knows nothing of this kit, nor the kit of it. Every answer is a
+//! number, a text, a row or a tuple of them, looked at as it comes, and copied: the file may be closed after. Nothing here is a
+//! way in that others have not: a small format of one's own fills a `rig.Builder` and `build.Keys` itself.
+//!
+//! **What becomes a rig**: the joints of a skin and what stands over them, with what is animated beside them; and, where
+//! nothing has a skin, all that is animated in one tree: a door, a crane. Skins on the same joints share one. What is neither
+//! and hangs from a joint is a socket. In a rig with skins a joint that bears none is a helper: a goal, a prop's place.
+//!
+//! **An even scale that nothing animates is worked into the lengths**, that of the nodes over the root too, so that a figure
+//! kept in centimetres under a scale of 0.01 has bones a few tenths long, and no solver meets a scale. What it looks like is
+//! the same.
+
+use std.fmt
+use std.map
+use std.math
+use std.mem
+use std.vec
+use kit.math.axes
+use kit.math.quat
+use kit.math.trs
+use kit.anim.clip
+use kit.anim.clip.build
+use kit.anim.rig
+use kit.anim.value.track
+
+/// What a reader must be able to say. Nodes, skins, animations and tracks go by number, from 0.
+up type Source = interface {
+    /// Right, up and ahead, each along one axis, and how much a metre is.
+    fn axes(self) -> ([3]f32, [3]f32, [3]f32, f64)
+
+    fn nodes(self) -> i64
+    /// Its name; its parent, -1 for none; and at rest its place in that, turn (x, y, z, w) and scale.
+    fn node(self, node: i64) -> (str, i64, [3]f32, [4]f32, [3]f32)
+    /// The skin that bends its mesh, -1 for none; the names of the mesh's shapes; and how much of each there is at rest.
+    fn node_mesh(self, node: i64) -> (i64, []str, []f32)
+
+    fn skins(self) -> i64
+    /// Its name; its joints, as nodes; and for each the matrix from the mesh to the joint at rest, by columns.
+    fn skin(self, skin: i64) -> (str, []i32, [][4][4]f32)
+
+    fn animations(self) -> i64
+    /// Its name, and how many tracks it has.
+    fn animation(self, animation: i64) -> (str, i64)
+    /// The node, -1 for none; what of it moves: "translation", "rotation", "scale", "weights" or any other name; "step",
+    /// "linear" or "cubic"; the times in seconds; and the values one after another, for "cubic" the slope in, the value and the
+    /// slope out of each key.
+    fn track(self, animation: i64, track: i64) -> (i64, str, str, []f32, []f32)
+}
+
+/// Which answer of the reader's could not be.
+up type SourceErr =
+    | BadAxes
+    /// A node with a parent that is not there or that it is over, or with numbers that are none.
+    | BadNode(i64)
+    /// A skin with a joint that is not there, or without a matrix for each.
+    | BadSkin(i64)
+    /// The animation and its track: for a node that is not there, a way between keys that is none of the three, times that do
+    /// not go up from 0, values that do not fit them, or the second one for the same thing.
+    | BadTrack(i64, i64)
+    /// What was asked for cannot be: axes along one line, or a rate below 0.
+    | BadWant
+
+let NAMES = [""]
+
+up type Want = {
+    /// The convention it is to be in, or null for the file's.
+    axes: ?axes.Axes = null,
+    /// How the clips are made, its lengths as in `axes`. With `motion` its joint is a rig's own number: 0 is the root.
+    clips: build.How = build.How {},
+    /// The names of the clips that go round. Files do not say.
+    loops: []str = NAMES[0..0],
+}
+
+/// A track of something that is no joint and no shape: a light's colour, a camera's angle.
+up type Loose = {
+    animation: str,
+    /// As the reader calls it.
+    what: str,
+    /// How many of the four numbers it has.
+    wide: i64,
+    track: track.Track[[4]f32],
+}
+
+let NO_CHANNELS = [0 as i64]
+
+/// What became of a node: its rig, -1 for none; the joint that it is, or hangs from; whether it is that joint; and where it is
+/// in it. What the file says in the node's own axes `at` takes into the joint's: its size has the scales that went into the
+/// lengths.
+up type At = {
+    rig: i32 = -1,
+    joint: rig.Joint = -1 as rig.Joint,
+    is: bool = false,
+    at: trs.Trs[f32] = trs.Trs[f32] { at: [0.0; 3], turn: quat.Quat[f32] { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }, size: [1.0; 3] },
+    /// The rig that its mesh goes with, its skin's if it has one, and that rig's channels for the mesh's shapes.
+    shown: i32 = -1,
+    channels: []i64 = NO_CHANNELS[0..0],
+}
+
+up type Loaded = {
+    rigs: []rig.Rig,
+    /// For each node of the file.
+    nodes: []At,
+    /// Of each animation one for every rig it moves; which that is `Clip.rig` says.
+    clips: []clip.Clip,
+    loose: []Loose,
+    /// What was not understood, and which clips are further from their keys than was asked, in words.
+    unread: []str,
+    memory: *mem.Arena,
+}
+
+up fn Loaded.free(l: *Loaded) {
+    loop i in 0..l.clips.len { l.clips[i].free() }
+    loop i in 0..l.rigs.len { l.rigs[i].free() }
+    rig.disown(l.memory)
+}
+
+/// The first clip of this name.
+up fn Loaded.clip(l: *Loaded, name: str) -> ?*clip.Clip {
+    loop i in 0..l.clips.len { if l.clips[i].name == name { return &l.clips[i] } }
+    return null
+}
+/// The rig a clip is for.
+up fn Loaded.rig_of(l: *Loaded, c: *clip.Clip) -> *rig.Rig {
+    loop i in 0..l.rigs.len { if c.fits(&l.rigs[i]) { return &l.rigs[i] } }
+    panic("a clip of another file")
+}
+
+// ---------------------------------------------------------------------------
+// What the reader said
+// ---------------------------------------------------------------------------
+
+type Node = {
+    name: str,
+    parent: i64,
+    rest: trs.Trs[f32],
+    // The skin of its mesh, and the shapes.
+    skin: i64,
+    shapes: []str,
+    much: []f32,
+    // How far down it is; whether an animation moves it, or scales it, off its rest; and whether it is a skin's joint.
+    deep: i64 = 0,
+    moved: bool = false,
+    sized: bool = false,
+    bears: bool = false,
+    // The rig it is in, or -1, and there: whether it is a joint, its number in the builder, and by how much what stands in it
+    // was made longer.
+    rig: i64 = -1,
+    joint: bool = false,
+    given: i64 = -1,
+    grown: f32 = 1.0,
+    // The first of its shapes' channels.
+    channels: []i64,
+    // For one that is no joint, where it is in the joint over it.
+    hangs: trs.Trs[f32] = trs.Trs[f32] { at: [0.0; 3], turn: quat.Quat[f32] { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }, size: [1.0; 3] },
+    over: i64 = -1,
+}
+
+type Lean = { name: str, joints: []i32, bind: [][4][4]f32, rig: i64 = -1 }
+
+type What: u8 = | Place | Turn | Size | Shapes | Other
+
+type Told = { animation: i64, number: i64, node: i64, what: What, name: str, way: track.Way, times: []f32, values: []f32, wide: i64, rests: bool }
+
+fn held_axes[S: Source](from: *S) -> axes.Axes ! SourceErr {
+    let (right, above, ahead, metre) = from.axes()
+    let out = axes.Axes.of(right, above, ahead, metre)
+    return if out == null { err(SourceErr.BadAxes) } else { ok(out) }
+}
+
+fn turn_of(q: [4]f32) -> quat.Quat[f32] { return quat.Quat[f32] { x: q.x, y: q.y, z: q.z, w: q.w } }
+
+fn told_nodes[S: Source](from: *S, a: mem.Allocator) -> []Node ! SourceErr {
+    let n = from.nodes()
+    let out = mem.alloc_array[Node](a, math.max(n, 1))[0..math.max(n, 0)]
+    let none = rig.many[i64](a, 0, 0)
+    loop i in 0..out.len {
+        let (name, parent, at, turn, size) = from.node(i)
+        let (skin, shapes, much) = from.node_mesh(i)
+        let long = math.dot(turn, turn)
+        if parent < -1 || parent >= n || parent == i || !math.all(math.is_finite(at)) || !math.all(math.is_finite(size)) { return err(SourceErr.BadNode(i)) }
+        if !(math.abs(long - 1.0) < 1e-2) || skin < -1 || skin >= from.skins() || shapes.len != much.len { return err(SourceErr.BadNode(i)) }
+        loop w in much { if !math.is_finite(w) { return err(SourceErr.BadNode(i)) } }
+        let label = if name.len > 0 { name } else { fmt.format(a, "{} {}", "node", i) }
+        // Things that an animation will show are often of no size at rest, in which directions would be lost.
+        var some_size = size
+        loop k in 0..3 { if size[k] == 0.0 { some_size[k] = 1e-5 } }
+        out[i] = Node { name: label, parent, rest: trs.Trs[f32] { at, turn: turn_of(turn).normalize(), size: some_size }, skin, shapes, much, channels: none }
+    }
+    // How deep each is; one that is over itself is never at the end.
+    loop i in 0..out.len {
+        if out[i].deep > 0 || out[i].parent < 0 { continue }
+        var steps = 0
+        var at = i
+        loop out[at].parent >= 0 && out[at].deep == 0 {
+            at = out[at].parent
+            steps += 1
+            if steps > n { return err(SourceErr.BadNode(i)) }
+        }
+        steps += out[at].deep
+        at = i
+        loop out[at].parent >= 0 && out[at].deep == 0 {
+            out[at].deep = steps
+            steps -= 1
+            at = out[at].parent
+        }
+    }
+    return ok(out)
+}
+
+fn told_skins[S: Source](from: *S, nodes: []Node, a: mem.Allocator) -> []Lean ! SourceErr {
+    let n = from.skins()
+    let out = mem.alloc_array[Lean](a, math.max(n, 1))[0..math.max(n, 0)]
+    loop i in 0..out.len {
+        let (name, joints, bind) = from.skin(i)
+        if joints.len == 0 || joints.len != bind.len { return err(SourceErr.BadSkin(i)) }
+        loop k, j in joints {
+            if j < 0 || j as i64 >= nodes.len { return err(SourceErr.BadSkin(i)) }
+            loop c in bind[k][..] { if !math.all(math.is_finite(c)) { return err(SourceErr.BadSkin(i)) } }
+            nodes[j as i64].bears = true
+        }
+        out[i] = Lean { name: if name.len > 0 { name } else { fmt.format(a, "{} {}", "skin", i) }, joints, bind }
+    }
+    return ok(out)
+}
+
+// Whether every key says what is so at rest.
+fn at_rest(t: *Told, node: *Node) -> bool {
+    var rest: [4]f32 = [0.0; 4]
+    match t.what {
+        Place => { rest.xyz = node.rest.at }
+        Size => { rest.xyz = node.rest.size }
+        Turn => { rest = [node.rest.turn.x, node.rest.turn.y, node.rest.turn.z, node.rest.turn.w] }
+        _ => { return false }
+    }
+    let each = if t.way == track.Way.Curve { 3 } else { 1 }
+    loop k in 0..t.times.len {
+        let v = t.values[(k * each + each / 2) * t.wide..]
+        var (off, over) = (0.0 as f32, 0.0 as f32)
+        loop i in 0..t.wide {
+            off = math.max(off, math.abs(v[i] - rest[i]))
+            over = math.max(over, math.abs(v[i] + rest[i]))
+            if each == 3 && (math.abs(t.values[k * each * t.wide + i]) > 1e-4 || math.abs(t.values[(k * each + 2) * t.wide + i]) > 1e-4) { return false }
+        }
+        // Four numbers and their opposites are one turn.
+        if t.what == What.Turn { off = math.min(off, over) }
+        if off > 1e-6 + 1e-5 * math.norm(rest) { return false }
+    }
+    return true
+}
+
+fn told_tracks[S: Source](from: *S, nodes: []Node, a: mem.Allocator) -> []Told ! SourceErr {
+    var out = vec.Vec.new[Told](a)
+    loop i in 0..from.animations() {
+        let (_, count) = from.animation(i)
+        loop k in 0..count {
+            let bad = SourceErr.BadTrack(i, k)
+            let (node, name, way, times, values) = from.track(i, k)
+            let how = if way == "step" { track.Way.Hold } else if way == "linear" { track.Way.Line } else { track.Way.Curve }
+            if node < -1 || node >= nodes.len || how == track.Way.Curve && way != "cubic" || times.len == 0 { return err(bad) }
+            loop t, time in times { if !math.is_finite(time) || time < 0.0 || t > 0 && !(time > times[t - 1]) { return err(bad) } }
+            loop v in values { if !math.is_finite(v) { return err(bad) } }
+            let each = times.len * (if how == track.Way.Curve { 3 } else { 1 })
+            let wide = values.len / each
+            if wide == 0 || values.len != wide * each { return err(bad) }
+            var what = What.Other
+            if node >= 0 { what = if name == "translation" { What.Place } else if name == "rotation" { What.Turn } else if name == "scale" { What.Size } else if name == "weights" { What.Shapes } else { What.Other } }
+            let fits = match what { Place => wide == 3 Size => wide == 3 Turn => wide == 4 Shapes => wide == nodes[node].shapes.len Other => true }
+            if !fits { return err(bad) }
+            var t = Told { animation: i, number: k, node, what, name, way: how, times, values, wide, rests: false }
+            if node >= 0 && what != What.Other {
+                t.rests = at_rest(&t, &nodes[node])
+                if !t.rests && what != What.Shapes { nodes[node].moved = true }
+                if !t.rests && what == What.Size { nodes[node].sized = true }
+            }
+            out.push(t)
+        }
+    }
+    return ok(rig.kept(a, out.slice()))
+}
+
+// ---------------------------------------------------------------------------
+// Which nodes are one figure
+// ---------------------------------------------------------------------------
+
+fn over(nodes: []Node, above: i64, node: i64) -> bool {
+    var at = node
+    loop at >= 0 && nodes[at].deep > nodes[above].deep { at = nodes[at].parent }
+    return at == above
+}
+// The lowest node over both, or -1.
+fn shared(nodes: []Node, x: i64, y: i64) -> i64 {
+    var (a, b) = (x, y)
+    loop a != b {
+        if a < 0 || b < 0 { return -1 }
+        if nodes[a].deep >= nodes[b].deep { a = nodes[a].parent } else { b = nodes[b].parent }
+    }
+    return a
+}
+
+// A figure that is under another's top is a part of that.
+fn joined(nodes: []Node, tops: *vec.Vec[i64]) {
+    var i = 0
+    loop i < tops.len {
+        var inside = false
+        loop k, t in tops.slice() { if k != i && over(nodes, t, tops.slice()[i]) && (t != tops.slice()[i] || k < i) { inside = true } }
+        if inside {
+            let all = tops.slice()
+            all[i] = all[tops.len - 1]
+            tops.truncate(tops.len - 1)
+        } else { i += 1 }
+    }
+}
+
+fn even(s: [3]f32) -> bool { return s.x > 0.0 && math.abs(s.x - s.y) <= 1e-4 * s.x && math.abs(s.x - s.z) <= 1e-4 * s.x }
+
+// The topmost node of every figure.
+fn tops_of(nodes: []Node, skins: []Lean, a: mem.Allocator) -> []i64 {
+    var tops = vec.Vec.new[i64](a)
+    loop s in skins {
+        // The joints of one skin that have nothing over them all are as many figures: rare, and right.
+        var top = s.joints[0] as i64
+        loop j in s.joints {
+            let both = shared(nodes, top, j as i64)
+            if both < 0 { tops.push(top) }
+            top = if both < 0 { j as i64 } else { both }
+        }
+        tops.push(top)
+    }
+    joined(nodes, &tops)
+    // What moves beside one figure is of it, under what is over both; what moves by itself is one of its own.
+    var apart = vec.Vec.new[i64](a)
+    loop i in 0..nodes.len {
+        if !(nodes[i].moved || nodes[i].shapes.len > 0 && nodes[i].skin < 0) { continue }
+        var at = i
+        var count = 0
+        var which = 0
+        loop {
+            count = 0
+            loop k, t in tops.slice() {
+                if over(nodes, at, t) || over(nodes, t, at) {
+                    count += 1
+                    which = k
+                }
+            }
+            if count > 0 || nodes[at].parent < 0 { break }
+            at = nodes[at].parent
+        }
+        // A thing with shapes that does not move is no reason to join.
+        let own = tops.slice()
+        if count != 1 || !nodes[i].moved && !over(nodes, own[which], i) {
+            apart.push(i)
+        } else if !over(nodes, own[which], at) { own[which] = at }
+    }
+    joined(nodes, &tops)
+    let figures = tops.len
+    loop i in apart.slice() {
+        var done = false
+        loop k in 0..tops.len {
+            let t = tops.slice()[k]
+            if over(nodes, t, i) {
+                done = true
+                break
+            }
+            if k < figures { continue }
+            // With another by itself in the same tree, if no figure stands between.
+            let both = shared(nodes, t, i)
+            if both < 0 { continue }
+            var clear = true
+            loop f in 0..figures { if over(nodes, both, tops.slice()[f]) { clear = false } }
+            if clear {
+                tops.slice()[k] = both
+                done = true
+                break
+            }
+        }
+        if !done { tops.push(i) }
+    }
+    joined(nodes, &tops)
+    // An uneven scale over a figure cannot be worked into its lengths, so what has it is of the figure.
+    loop k in 0..tops.len {
+        var at = nodes[tops.slice()[k]].parent
+        loop at >= 0 {
+            if !even(nodes[at].rest.size) { tops.slice()[k] = at }
+            at = nodes[at].parent
+        }
+    }
+    joined(nodes, &tops)
+    return rig.kept(a, tops.slice())
+}
+
+// ---------------------------------------------------------------------------
+// A rig
+// ---------------------------------------------------------------------------
+
+// What a figure's root stands in, put together; its scale is even.
+fn stands_in(nodes: []Node, top: i64) -> trs.Trs[f32] {
+    var out = trs.Trs.still[f32]()
+    var at = nodes[top].parent
+    loop at >= 0 {
+        out = nodes[at].rest.mul(out)
+        at = nodes[at].parent
+    }
+    out.turn = out.turn.normalize()
+    return out
+}
+
+type Names = map.HashMap[str, i64]
+
+// This name, or with a number if there is one already.
+fn own_name(taken: *Names, name: str, a: mem.Allocator) -> str {
+    var out = name
+    loop taken.contains(out) {
+        let more = taken.get_or_insert(name, 1)
+        more.* += 1
+        out = fmt.format(a, "{} {}", name, more.*)
+    }
+    _ = taken.insert(out, 1)
+    return out
+}
+
+// The nodes under a top, those above first.
+fn ordered(nodes: []Node, a: mem.Allocator) -> []i64 {
+    var most = 0
+    loop n in nodes { most = math.max(most, n.deep) }
+    let first = rig.many[i64](a, most + 2, 0)
+    loop n in nodes { first[n.deep + 1] += 1 }
+    loop d in 0..most + 1 { first[d + 1] += first[d] }
+    let out = rig.many[i64](a, nodes.len, 0)
+    loop i, n in nodes {
+        out[first[n.deep]] = i
+        first[n.deep] += 1
+    }
+    return out
+}
+
+fn made_rig(nodes: []Node, order: []i64, skins: []Lean, which: i64, held: axes.Axes, a: mem.Allocator, alloc: mem.Allocator) -> rig.Rig ! SourceErr {
+    var b = rig.Builder.new(a, held)
+    var taken: Names = map.HashMap.new[str, i64](a)
+    var skinned = false
+    loop i in order { if nodes[i].rig == which && nodes[i].bears { skinned = true } }
+    // Whether a joint of a skin stands in it, itself too.
+    let holds = rig.many[bool](a, nodes.len, false)
+    loop n in 0..order.len {
+        let i = order[order.len - 1 - n]
+        if nodes[i].rig != which { continue }
+        if nodes[i].bears { holds[i] = true }
+        if holds[i] && nodes[i].parent >= 0 { holds[nodes[i].parent] = true }
+    }
+    loop i in order {
+        let n = &nodes[i]
+        if n.rig != which || !n.joint { continue }
+        let top = n.parent < 0 || nodes[n.parent].rig != which
+        let to = if top { stands_in(nodes, i) } else { trs.Trs[f32] { at: [0.0; 3], turn: quat.Quat.still[f32](), size: [nodes[n.parent].grown; 3] } }
+        var rest = trs.Trs[f32] { at: to.apply(n.rest.at), turn: to.turn.mul(n.rest.turn).normalize(), size: n.rest.size }
+        n.grown = to.size.x
+        if !n.sized && even(n.rest.size) {
+            n.grown *= n.rest.size.x
+            rest.size = [1.0; 3]
+        }
+        let name = own_name(&taken, n.name, a)
+        let parent = if top { -1 } else { nodes[n.parent].given }
+        n.given = if skinned && !holds[i] { b.helper(name, parent, rest) } else { b.joint(name, parent, rest) }
+    }
+    // The rest are places on the joint they hang from.
+    loop i in order {
+        let n = &nodes[i]
+        if n.rig != which || n.joint { continue }
+        var at = n.rest
+        var up_to = n.parent
+        loop !nodes[up_to].joint {
+            at = nodes[up_to].rest.mul(at)
+            up_to = nodes[up_to].parent
+        }
+        let grown = nodes[up_to].grown
+        n.hangs = trs.Trs[f32] { at: at.at * grown, turn: at.turn.normalize(), size: at.size * grown }
+        n.over = up_to
+        // A skin's mesh stands nowhere.
+        if n.skin < 0 { b.socket(n.name, nodes[up_to].given, n.hangs) }
+    }
+    // Shapes: one name is one channel, on however many meshes.
+    var named: Names = map.HashMap.new[str, i64](a)
+    loop i in 0..nodes.len {
+        let n = &nodes[i]
+        if n.shapes.len == 0 || (if n.skin >= 0 { skins[n.skin].rig } else { n.rig }) != which { continue }
+        n.channels = rig.many[i64](a, n.shapes.len, 0)
+        loop k in 0..n.shapes.len {
+            let name = if n.shapes[k].len > 0 { n.shapes[k] } else { fmt.format(a, "{} {}", n.name, k) }
+            let found = named.get(name)
+            n.channels[k] = if found == null { b.channel(name, n.much[k]) } else { found }
+            if found == null { _ = named.insert(name, n.channels[k]) }
+        }
+    }
+    loop s in skins {
+        if s.rig != which { continue }
+        let joints = rig.many[i64](a, s.joints.len, 0)
+        let bind = rig.kept(a, s.bind)
+        loop k, j in s.joints {
+            let n = &nodes[j as i64]
+            joints[k] = n.given
+            // The joint is so much shorter than the file's; the matrix that leads to it makes it up.
+            loop c in 0..4 { bind[k][c] *= [n.grown, n.grown, n.grown, 1.0] }
+        }
+        b.skin(s.name, joints, bind)
+    }
+    // All it would refuse was looked at.
+    let out = b.finish(alloc) catch { return err(SourceErr.BadNode(order[0])) }
+    loop i in 0..nodes.len { if nodes[i].rig == which && nodes[i].joint { nodes[i].given = b.at(nodes[i].given) as i64 } }
+    return ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Clips
+// ---------------------------------------------------------------------------
+
+fn row(t: *Told, k: i64, part: i64) -> [4]f32 {
+    let each = if t.way == track.Way.Curve { 3 } else { 1 }
+    var out: [4]f32 = [0.0; 4]
+    loop i in 0..math.min(t.wide, 4) { out[i] = t.values[(k * each + (if each == 3 { part } else { 0 })) * t.wide + i] }
+    return out
+}
+let INTO: i64 = 0
+let VALUE: i64 = 1
+let OUT: i64 = 2
+
+// False where there is one already.
+fn put_track(k: *build.Keys, t: *Told, n: *Node, top: bool, stood: trs.Trs[f32], grown: f32) -> bool {
+    let curve = t.way == track.Way.Curve
+    let j = n.given as rig.Joint
+    let there = match t.what { Place => k.places[j as i64].len Turn => k.turns[j as i64].len Size => k.sizes[j as i64].len Shapes => k.channels[n.channels[0]].len Other => 0 }
+    if there > 0 { return false }
+    let long = if top { stood.size.x } else { grown }
+    loop i in 0..t.times.len {
+        let time = t.times[i] as f64
+        let (v, into, out) = (row(t, i, VALUE), row(t, i, INTO), row(t, i, OUT))
+        match t.what {
+            Place => {
+                var key = track.Key[[3]f32] { time, value: v.xyz * long, way: t.way }
+                if top { key.value = stood.apply(v.xyz) }
+                if curve {
+                    key.into = into.xyz * long
+                    key.out = out.xyz * long
+                }
+                if curve && top {
+                    key.into = stood.turn.rotate(key.into)
+                    key.out = stood.turn.rotate(key.out)
+                }
+                k.place(j, key)
+            }
+            Size => {
+                var key = track.Key[[3]f32] { time, value: v.xyz, way: t.way }
+                if curve {
+                    key.into = into.xyz
+                    key.out = out.xyz
+                }
+                k.size(j, key)
+            }
+            Turn => {
+                var key = track.Key[quat.Quat[f32]] { time, value: turn_of(v).normalize(), way: t.way }
+                if curve {
+                    key.into = turn_of(into)
+                    key.out = turn_of(out)
+                }
+                if top {
+                    key.value = stood.turn.mul(key.value)
+                    if curve {
+                        key.into = stood.turn.mul(key.into)
+                        key.out = stood.turn.mul(key.out)
+                    }
+                }
+                k.turn(j, key)
+            }
+            Shapes => {
+                let each = if curve { 3 } else { 1 }
+                loop s in 0..t.wide {
+                    let at = t.values[i * each * t.wide + s..]
+                    var key = track.Key[f32] { time, value: at[each / 2 * t.wide], way: t.way }
+                    if curve {
+                        key.into = at[0]
+                        key.out = at[2 * t.wide]
+                    }
+                    k.channel(n.channels[s], key)
+                }
+            }
+            Other => {}
+        }
+    }
+    return true
+}
+
+/// All the rigs and clips of a file, its other tracks, and what was not understood. `alloc` holds what comes back and, while it
+/// is made, all else.
+up fn load[S: Source](from: *S, want: Want, alloc: mem.Allocator) -> Loaded ! SourceErr {
+    let scratch = rig.own(alloc)
+    defer rig.disown(scratch)
+    let a: mem.Allocator = scratch
+    let held = try held_axes(from)
+    // Clips are made as the file has things and taken over after.
+    var how = want.clips
+    let into = want.axes
+    if into != null {
+        if !into.sound() { return err(SourceErr.BadWant) }
+        let scale = axes.change(held, into).scale
+        how.limit /= scale
+        how.arm /= scale
+    }
+    let nodes = try told_nodes(from, a)
+    let skins = try told_skins(from, nodes, a)
+    let tracks = try told_tracks(from, nodes, a)
+
+    let tops = tops_of(nodes, skins, a)
+    let order = ordered(nodes, a)
+    loop i, t in tops { nodes[t].rig = i }
+    loop i in order { if nodes[i].parent >= 0 && nodes[i].rig < 0 { nodes[i].rig = nodes[nodes[i].parent].rig } }
+    // Joints are what moves or bears a skin, and all that is over those.
+    loop k in 0..order.len {
+        let i = order[order.len - 1 - k]
+        let n = &nodes[i]
+        if n.rig < 0 { continue }
+        if n.moved || n.bears || tops[n.rig] == i { n.joint = true }
+        if n.joint && tops[n.rig] != i { nodes[n.parent].joint = true }
+    }
+    loop i in 0..skins.len { skins[i].rig = nodes[skins[i].joints[0] as i64].rig }
+    loop i, s in skins { loop j in s.joints { if nodes[j as i64].rig != s.rig { return err(SourceErr.BadSkin(i)) } } }
+
+    let memory = rig.own(alloc)
+    var out = Loaded {
+        nodes: rig.many(memory, nodes.len, At {}), rigs: mem.alloc_array[rig.Rig](memory, tops.len + 1)[0..0], clips: mem.alloc_array[clip.Clip](memory, tops.len * math.max(from.animations(), 0) + 1)[0..0],
+        loose: mem.alloc_array[Loose](memory, tracks.len + 1)[0..0], unread: mem.alloc_array[str](memory, tracks.len + tops.len * math.max(from.animations(), 0) + 1)[0..0], memory,
+    }
+    var good = false
+    defer if !good { out.free() }
+    loop i in 0..tops.len {
+        out.rigs.ptr[i] = try made_rig(nodes, order, skins, i, held, a, alloc)
+        out.rigs = out.rigs.ptr[0..i + 1]
+    }
+    let still = trs.Trs.still[f32]()
+    loop i, n in nodes {
+        if n.channels.len > 0 {
+            out.nodes[i].channels = rig.kept(memory, n.channels)
+            out.nodes[i].shown = (if n.skin >= 0 { skins[n.skin].rig } else { n.rig }) as i32
+        }
+        if n.rig < 0 { continue }
+        let j = if n.joint { n.given } else { nodes[n.over].given }
+        out.nodes[i].rig = n.rig as i32
+        out.nodes[i].joint = j as i32 as rig.Joint
+        out.nodes[i].is = n.joint
+        out.nodes[i].at = if n.joint { trs.Trs[f32] { at: still.at, turn: still.turn, size: [n.grown; 3] } } else { n.hangs }
+    }
+
+    let touched = rig.many[bool](a, tops.len, false)
+    loop animation in 0..from.animations() {
+        let (called, _) = from.animation(animation)
+        let name = if called.len > 0 { called } else { fmt.format(a, "{} {}", "animation", animation) }
+        var long = 0.0
+        loop i in 0..touched.len { touched[i] = false }
+        loop number, t in tracks {
+            if t.animation != animation { continue }
+            long = math.max(long, t.times[t.times.len - 1] as f64)
+            if t.node >= 0 && t.what != What.Other {
+                let n = &nodes[t.node]
+                let whose = if t.what == What.Shapes && n.skin >= 0 { skins[n.skin].rig } else { n.rig }
+                if whose >= 0 {
+                    touched[whose] = true
+                    continue
+                }
+                // It stays as it is all through.
+                if t.rests { continue }
+            }
+            if t.wide > 4 || t.name.len == 0 {
+                out.unread = out.unread.ptr[0..out.unread.len + 1]
+                out.unread[out.unread.len - 1] = fmt.format(memory, "{}: {}", name, if t.name.len == 0 { "a track of something without a name" } else { t.name })
+                continue
+            }
+            let keys = mem.alloc_array[track.Key[[4]f32]](memory, t.times.len)[0..t.times.len]
+            var one = t
+            loop k in 0..keys.len {
+                keys[k] = track.Key[[4]f32] { time: t.times[k] as f64, value: row(&one, k, VALUE), way: t.way }
+                if t.way == track.Way.Curve {
+                    keys[k].into = row(&one, k, INTO)
+                    keys[k].out = row(&one, k, OUT)
+                }
+            }
+            out.loose = out.loose.ptr[0..out.loose.len + 1]
+            out.loose[out.loose.len - 1] = Loose { animation: rig.kept_text(memory, name), what: rig.kept_text(memory, t.name), wide: t.wide, track: track.Track[[4]f32] { keys } }
+        }
+        loop which in 0..tops.len {
+            if !touched[which] { continue }
+            let r = &out.rigs[which]
+            var k = build.Keys.new(a, r, name)
+            k.long = long
+            loop w in want.loops { if w == name { k.loops = true } }
+            let stood = stands_in(nodes, tops[which])
+            loop number in 0..tracks.len {
+                let t = &tracks[number]
+                if t.animation != animation || t.node < 0 || t.what == What.Other || t.rests { continue }
+                let n = &nodes[t.node]
+                if (if t.what == What.Shapes && n.skin >= 0 { skins[n.skin].rig } else { n.rig }) != which { continue }
+                let top = t.node == tops[which]
+                if !put_track(&k, t, n, top, stood, if top || n.parent < 0 { 1.0 } else { nodes[n.parent].grown }) { return err(SourceErr.BadTrack(animation, t.number)) }
+            }
+            let made = k.clip(how, alloc) catch { return err(SourceErr.BadWant) }
+            out.clips = out.clips.ptr[0..out.clips.len + 1]
+            out.clips[out.clips.len - 1] = made.clip
+            if !made.near {
+                out.unread = out.unread.ptr[0..out.unread.len + 1]
+                out.unread[out.unread.len - 1] = fmt.format(memory, "{}: {:.5} off its keys at {}, {:.3} s, by {:.0} frames a second", made.clip.name, made.off, out.rigs[which].names[made.joint as i64], made.time, made.clip.rate())
+            }
+        }
+    }
+    let to = want.axes
+    if to != null {
+        loop i in 0..out.clips.len {
+            var whose = 0
+            loop k in 0..out.rigs.len { if out.clips[i].fits(&out.rigs[k]) { whose = k } }
+            var there = out.rigs[whose].into(to, alloc)
+            defer there.free()
+            let c = out.clips[i].into(&out.rigs[whose], &there, alloc)
+            out.clips[i].free()
+            out.clips[i] = c
+        }
+        let by = axes.change(held, to)
+        loop i in 0..out.nodes.len { out.nodes[i].at = by.trs(out.nodes[i].at) }
+        loop i in 0..out.rigs.len {
+            let r = out.rigs[i].into(to, alloc)
+            out.rigs[i].free()
+            out.rigs[i] = r
+        }
+    }
+    good = true
+    return ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use kit.anim.pose
+test use kit.anim.value.marker
+
+// A reader that is a table: a figure of a hip and two legs under a node of 0.01 turned on its side, a goal beside them, a lamp
+// on a foot; and a door by itself. `bad` makes one answer wrong.
+test type Table = { bad: i64 = 0, alloc: mem.Allocator }
+test let S2: f32 = 0.70710678
+test let PARENTS = [-1, 0, 1, 1, 0, 3, -1, 6, -1]
+test let LABELS = ["Armature", "Hips", "Leg", "Leg", "ik_foot", "Lamp", "Frame", "Door", "Body"]
+test let PLACES = [[1.0 as f32, 0.0, 0.0], [0.0, 0.0, 90.0], [10.0, 0.0, -40.0], [-10.0, 0.0, -40.0], [0.0, 5.0, 0.0], [0.0, 0.0, -10.0], [0.0, 0.0, 5.0], [1.0, 0.0, 0.0], [0.0; 3]]
+test let SHAPES = ["smile", ""]
+test let MUCH = [0.25 as f32, 0.0]
+test let JOINTS = [1 as i32, 2, 3]
+test let TIMES = [0.0 as f32, 0.5, 1.0]
+test fn some[T](alloc: mem.Allocator, all: []T) -> []T { return rig.kept(alloc, all) }
+
+test fn Table.axes(t: *Table) -> ([3]f32, [3]f32, [3]f32, f64) { return ([-1.0, 0.0, 0.0], if t.bad == 1 { [0.0, 0.5, 0.0] } else { [0.0, 1.0, 0.0] }, [0.0, 0.0, 1.0], 1.0) }
+test fn Table.nodes(t: *Table) -> i64 { return 9 }
+test fn Table.node(t: *Table, i: i64) -> (str, i64, [3]f32, [4]f32, [3]f32) {
+    let up_way: [4]f32 = if i == 0 { [-S2, 0.0, 0.0, S2] } else { [0.0, 0.0, 0.0, 1.0] }
+    let parent = if t.bad == 2 && i == 0 { 5 } else { PARENTS[i] }
+    return (LABELS[i], parent, PLACES[i], up_way, if i == 0 { [0.01; 3] } else { [1.0; 3] })
+}
+test fn Table.node_mesh(t: *Table, i: i64) -> (i64, []str, []f32) {
+    if i == 8 { return (0, SHAPES[..], MUCH[..]) }
+    return (-1, SHAPES[0..0], MUCH[0..0])
+}
+test fn Table.skins(t: *Table) -> i64 { return 1 }
+test fn Table.skin(t: *Table, i: i64) -> (str, []i32, [][4][4]f32) {
+    // From the mesh, which is in metres and upright, to each joint: what undoes the Armature and the places.
+    let whole = trs.Trs[f32] { at: PLACES[0], turn: quat.Quat[f32] { x: -S2, y: 0.0, z: 0.0, w: S2 }, size: [0.01; 3] }.to_matrix()
+    let hip = math.mul(whole, trs.Trs[f32] { at: PLACES[1], turn: quat.Quat.still[f32](), size: [1.0; 3] }.to_matrix())
+    let bind = mem.alloc_array[[4][4]f32](t.alloc, 3)
+    loop k in 0..3 {
+        let at = if k == 0 { hip } else { math.mul(hip, trs.Trs[f32] { at: PLACES[k + 1], turn: quat.Quat.still[f32](), size: [1.0; 3] }.to_matrix()) }
+        bind[k] = math.inverse(at)
+    }
+    return ("Body", JOINTS[..], bind[0..if t.bad == 3 { 2 } else { 3 }])
+}
+test fn Table.animations(t: *Table) -> i64 { return 2 }
+test fn Table.animation(t: *Table, i: i64) -> (str, i64) { return if i == 0 { ("walk", 7) } else { ("open", 1) } }
+test fn Table.track(t: *Table, a: i64, k: i64) -> (i64, str, str, []f32, []f32) {
+    let q = quat.Quat.about([0.0 as f32, 1.0, 0.0], 0.5)
+    let times = TIMES[0..if t.bad == 5 { 2 } else { 3 }]
+    let two = TIMES[0..2]
+    if a == 1 { return (7, "rotation", "linear", two, some(t.alloc, [0.0 as f32, 0.0, 0.0, 1.0, q.x, q.y, q.z, q.w][..])) }
+    return match k {
+        0 => (1, "translation", if t.bad == 4 { "bent" } else { "linear" }, times, some(t.alloc, [0.0 as f32, 0.0, 90.0, 0.0, -50.0, 95.0, 0.0, -100.0, 90.0][..]))
+        1 => (2, "rotation", "step", two, some(t.alloc, [0.0 as f32, 0.0, 0.0, 1.0, q.x, q.y, q.z, q.w][..]))
+        2 => (4, "translation", "cubic", two, some(t.alloc, [0.0 as f32, 0.0, 0.0, 0.0, 5.0, 0.0, 0.0, -100.0, 0.0, 0.0, 0.0, 0.0, 0.0, -45.0, 0.0, 0.0, 0.0, 0.0][..]))
+        3 => (8, "weights", "linear", two, some(t.alloc, [0.0 as f32, 1.0, 1.0, 0.0][..]))
+        // As it is at rest, so the scale is still worked into the lengths.
+        4 => (0, "scale", "linear", two, some(t.alloc, [0.01 as f32; 6][..]))
+        5 => (-1, "/lights/0/color", "linear", two, some(t.alloc, [1.0 as f32, 0.5, 0.0, 0.0, 0.5, 1.0][..]))
+        _ => (-1, "/meshes/0/all", "step", two, some(t.alloc, [0.0 as f32; 10][..]))
+    }
+}
+
+test fn told_all(bad: i64, want: Want, a: mem.Allocator) -> Loaded ! SourceErr {
+    var t = Table { bad, alloc: a }
+    return load(&t, want, &testing.alloc)
+}
+
+test "a figure under a scale, its goal, its lamp, its face, and a door" {
+    var memory = mem.Arena.new(&testing.alloc)
+    defer memory.destroy()
+    let loops = ["walk"]
+    var m = told_all(0, Want { loops: loops[..] }, &memory) catch { panic("not loaded") }
+    defer m.free()
+    assert(m.rigs.len == 2 && m.clips.len == 2 && m.loose.len == 1 && m.unread.len == 1)
+    // At too few frames a second its clips are not what the file says, and that is told.
+    var rough = told_all(0, Want { clips: build.How { rate: 0.7, limit: 1e-6 } }, &memory) catch { panic("not loaded") }
+    defer rough.free()
+    assert(rough.unread.len > 1)
+    let r = &m.rigs[0]
+    let (hips, leg, other, goal) = (r.find("Hips"), r.find("Leg"), r.find("Leg 2"), r.find("ik_foot"))
+    assert(r.count() == 5 && hips != null && leg != null && other != null && goal != null)
+    assert(r.uses[goal as i64] == rig.Use.Helper && r.uses[leg as i64] == rig.Use.Body)
+    // No scale is left, and lengths are in metres.
+    loop j in 0..r.count() { assert(math.distance(rig.one(r.rest, j as rig.Joint).size, [1.0; 3]) < 1e-6) }
+    assert(math.abs(rig.one(r.rest, leg).at.x - 0.1) < 1e-6 && math.abs(r.height - 0.9) < 1e-5)
+    assert(r.sockets.len == 1 && r.sockets[0].joint == other && math.abs(r.sockets[0].at.at.z + 0.1) < 1e-6)
+    assert(r.channels.len == 2 && r.channels[1] == "Body 1" && r.channel_rest[0] == 0.25)
+
+    // At rest the skin moves nothing.
+    var (p, w) = (pose.Pose.new(&testing.alloc, r), pose.Model.new(&testing.alloc, r))
+    defer p.free(&testing.alloc)
+    defer w.free(&testing.alloc)
+    p.to_model(r, &w)
+    let s = &r.skins[0]
+    loop k, j in s.joints {
+        let still = math.mul(w.at[j as i64], s.bind[k])
+        loop c in 0..4 { assert(math.distance(still[c], math.identity[f32, 4]()[c]) < 1e-5) }
+    }
+    // The model's place of a joint is the file's.
+    let c = m.clip("walk")
+    assert(c != null && c.loops && c.long == 1.0)
+    c.pose(0.5, &p)
+    p.to_model(r, &w)
+    assert(math.distance(w.at[hips as i64][3].xyz, [1.0, 0.95, 0.5]) < 1e-3)
+    assert(math.distance(w.at[goal as i64][3].xyz, [1.0, 0.0, 0.45]) < 2e-3)
+    assert(math.abs(p.channels[0] - 1.0) < 1e-6 && math.abs(p.channels[1]) < 1e-6)
+    c.pose(0.25, &p)
+    assert(math.abs(p.channels[0] - 0.5) < 1e-6 && p.get(leg).turn.angle(quat.Quat.still[f32]()) < 1e-3)
+    let door = m.clip("open")
+    assert(door != null && m.rig_of(door) == &m.rigs[1] && m.rigs[1].count() == 1 && m.rigs[1].names[0] == "Door")
+    let light = &m.loose[0]
+    assert(light.what == "/lights/0/color" && light.wide == 3 && math.abs(light.track.at(0.25).x - 0.5) < 1e-6)
+}
+
+test "in the convention that is asked for" {
+    var memory = mem.Arena.new(&testing.alloc)
+    defer memory.destroy()
+    var m = told_all(0, Want { axes: axes.UNREAL }, &memory) catch { panic("not loaded") }
+    defer m.free()
+    let r = &m.rigs[0]
+    let c = m.clip("walk")
+    assert(c != null && c.fits(r) && math.abs(r.height - 90.0) < 1e-3)
+    c.check(r) catch { assert(false) }
+}
+
+test "a wrong answer is refused by its number" {
+    var memory = mem.Arena.new(&testing.alloc)
+    defer memory.destroy()
+    loop bad in 1..6 {
+        var said = 0
+        var m = told_all(bad, Want {}, &memory) catch |e| {
+            said = match e { BadAxes => 1 BadNode(_) => 2 BadSkin(_) => 3 BadTrack(a, k) => (if a == 0 && k == 0 { bad } else { 0 }) BadWant => 6 }
+            assert(said == bad)
+            continue
+        }
+        m.free()
+        assert(false && said == 0)
+    }
+}

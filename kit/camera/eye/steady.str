@@ -1,0 +1,228 @@
+//! A walker's eye without the small bumps of lips, seams and uneven ground, and without delay to anything else: a look, a
+//! step to the side, a jump, a fall, a landing, a lift.
+//!
+//!     // Each tick of the game, after the controller has moved:
+//!     let up_by = still.step(steady.Feet { eye, tall: eye_height, grounded, jumped, lift: ground_speed }, dt)
+//!     // Each frame, between two ticks, for what is drawn:
+//!     let shown = eye_between_ticks + above * still.at(part)
+//!
+//! It goes by ticks where the game does, since it reads what the feet did. It only ever says how much higher the eye should
+//! be drawn. Never give that back to the game.
+
+use std.math
+use kit.math.axes
+use kit.math.spring
+
+/// What the controller did in one tick. Only `eye` is always needed.
+up type Feet = {
+    /// Where the eye is by the controller, at the tick's end.
+    eye: [3]f64,
+    /// How high the eye is over the feet, which a crouch changes. The same number always, where nothing does.
+    tall: f64 = 0.0,
+    /// Whether it stands on something.
+    grounded: bool = true,
+    /// Whether it took off in this tick.
+    jumped: bool = false,
+    /// How fast what it stands on goes up, in the world's lengths a second: a lift's speed.
+    lift: f64 = 0.0,
+}
+
+up type Steady = {
+    /// Metres the eye is held back by a bump, at the most. A larger step up or down goes through at once.
+    most: f64 = 0.04,
+    /// How much larger than that a step is, in metres, of which a third of `most` is still held back; of larger ones less and less.
+    passing: f64 = 0.1,
+    /// Seconds in which half of what is held back is let go of; in the air sooner.
+    half_life: f64 = 0.08,
+    in_air: f64 = 0.03,
+    /// Seconds in which it half learns that the ground goes up or down for longer, as on a slope, which it does not hold back.
+    slope: f64 = 0.15,
+    /// The fastest it may go up or down for that, in metres a second.
+    steepest: f64 = 4.0,
+    /// Seconds in which a crouch is half done to the eye. 0 is at once.
+    crouch: f64 = 0.05,
+    axes: axes.Axes = axes.HOME,
+    /// Which way is up, one long, where that is not the world's: on a planet, on a wall.
+    above: ?[3]f64 = null,
+    /// How much higher the eye is drawn, in metres: for bumps, and for a crouch.
+    held: f64 = 0.0,
+    crouching: f64 = 0.0,
+    // The height that `step` gave the time before.
+    before: f64 = 0.0,
+    last: Feet = Feet { eye: [0.0; 3] },
+    begun: bool = false,
+    // How fast the ground has been going up under it, and how fast it went up in the air, in metres a second.
+    trend: f64 = 0.0,
+    rising: f64 = 0.0,
+}
+
+/// The next tick begins anew, with nothing held back: on a spawn, a teleport, or back on foot after flying.
+up fn Steady.cut(s: *Steady) { s.begun = false }
+
+/// How much higher to draw the eye, in the world's lengths, at the end of a tick of `dt`. A tick that is not sound changes
+/// nothing.
+up fn Steady.step(s: *Steady, now: Feet, dt: f64) -> f64 {
+    let metre = s.axes.metre
+    let sound = now.eye - now.eye == [0.0; 3] && math.is_finite(now.tall) && math.is_finite(now.lift)
+    if !sound || !(dt > 0.0) || !math.is_finite(dt) { return (s.held + s.crouching) * metre }
+    s.before = s.held + s.crouching
+    if !s.begun {
+        s.begun = true
+        s.held = 0.0
+        s.crouching = 0.0
+        s.before = 0.0
+        s.trend = 0.0
+        s.rising = 0.0
+        s.last = now
+        return 0.0
+    }
+    let own = s.above
+    let above: [3]f64 = if own == null { s.axes.above.unit[f64]() } else { own }
+    let rose = math.dot(now.eye - s.last.eye, above) / metre
+    let stood = (now.tall - s.last.tall) / metre
+    s.crouching = if s.crouch > 0.0 { spring.damp(s.crouching - stood, 0.0, s.crouch, dt) } else { 0.0 }
+    let feet = rose - stood
+    if !now.grounded || now.jumped {
+        // The air is passed on whole.
+        s.held = spring.damp(s.held, 0.0, s.in_air, dt)
+        s.trend = spring.damp(s.trend, 0.0, s.in_air, dt)
+        s.rising = feet / dt
+    } else {
+        var by = feet - now.lift / metre * dt
+        if !s.last.grounded || s.last.jumped {
+            // It lands: as much of the fall as was still to go is no bump.
+            let fall = s.rising * dt
+            by -= if by < 0.0 { math.clamp(fall, by, 0.0) } else { math.clamp(fall, 0.0, by) }
+        }
+        s.trend = spring.damp(s.trend, math.clamp(by / dt, -s.steepest, s.steepest), s.slope, dt)
+        // What a slope would give, and no more than there was: at rest nothing moves the eye.
+        let gone = s.trend * dt
+        let even = if by > 0.0 { math.clamp(gone, 0.0, by) } else { math.clamp(gone, by, 0.0) }
+        let held = spring.damp(s.held - (by - even), 0.0, s.half_life, dt)
+        let over = math.abs(held) - s.most
+        // A step is let through, and the more so the higher it is: nothing leaps where one kind becomes the other.
+        s.held = if over > 0.0 { math.copysign(s.most * math.exp(-over / math.max(1e-9, s.passing)), held) } else { held }
+        s.rising = 0.0
+    }
+    s.last = now
+    return (s.held + s.crouching) * metre
+}
+
+/// The height to add between the last tick but one, at `part` 0, and the last, at 1, in the world's lengths.
+up fn Steady.at(s: *Steady, part: f64) -> f64 {
+    return (s.before + (s.held + s.crouching - s.before) * math.clamp(part, 0.0, 1.0)) * s.axes.metre
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test fn on(x: f64, y: f64) -> Feet { return Feet { eye: [x, y, 0.0] } }
+
+test "ripples of 10 and 20 mm lose more than 60 parts in 100" {
+    loop hz in [60, 120, 240][..] {
+        loop amp in [0.01, 0.02][..] {
+            loop wave in [6.0, 10.0, 15.0][..] {
+                var s = Steady {}
+                let dt = 1.0 / hz as f64
+                var (raw, shown) = (0.0, 0.0)
+                loop i in 0..hz * 4 {
+                    let t = i as f64 * dt
+                    let y = amp * math.sin(math.TAU * wave * t)
+                    let e = y + s.step(on(t * 4.0, 1.7 + y), dt)
+                    if i > hz { raw += y * y shown += e * e }
+                }
+                assert(math.sqrt(shown / raw) < 0.4)
+            }
+        }
+    }
+}
+
+test "a slope is followed, and rest is rest" {
+    var s = Steady {}
+    let dt = 1.0 / 120.0
+    loop i in 0..240 {
+        let y = i as f64 * dt * 0.5
+        let off = s.step(on(0.0, y + 0.01 * math.sin(i as f64 * 0.5)), dt)
+        assert(math.abs(off) <= 0.04)
+    }
+    loop _ in 0..60 { _ = s.step(on(0.0, 1.0), dt) }
+    assert(math.abs(s.held) < 0.002)
+}
+
+test "steps of a height go through at once and never too far" {
+    loop hz in [60, 120, 240][..] {
+        loop step in [0.2, -0.4][..] {
+            var s = Steady {}
+            let dt = 1.0 / hz as f64
+            loop _ in 0..hz { _ = s.step(on(0.0, 0.0), dt) }
+            let first = step + s.step(on(0.0, step), dt)
+            assert(first / step >= 0.8 && first / step <= 1.0)
+            var last = first / step
+            loop _ in 0..hz {
+                let now = 1.0 + s.step(on(0.0, step), dt) / step
+                assert(now >= last - 1e-15 && now <= 1.0)
+                last = now
+            }
+        }
+    }
+}
+
+test "a jump, a fall and a landing are not delayed" {
+    loop hz in [60, 240][..] {
+        var s = Steady {}
+        let dt = 1.0 / hz as f64
+        loop _ in 0..hz { _ = s.step(on(0.0, 0.0), dt) }
+        var (y, v, worst) = (0.0, 7.6, 0.0)
+        loop i in 0..hz * 2 {
+            v -= 22.0 * dt
+            y += v * dt
+            let down = y <= 0.0
+            if down { y = 0.0 v = 0.0 }
+            worst = math.max(worst, math.abs(s.step(Feet { eye: [0.0, y, 0.0], grounded: down && i > 0, jumped: i == 0 }, dt)))
+        }
+        assert(worst < 0.001)
+    }
+}
+
+test "a lift is no bump, and its shaking is" {
+    var s = Steady {}
+    let dt = 1.0 / 120.0
+    var (clean, shaken, raw) = (0.0, 0.0, 0.0)
+    loop i in 0..960 {
+        let t = i as f64 * dt
+        let y = 1.5 * math.sin(math.TAU * 0.4 * t)
+        let speed = (y - 1.5 * math.sin(math.TAU * 0.4 * (t - dt))) / dt
+        let shake = if i > 480 { 0.015 * math.sin(math.TAU * 10.0 * t) } else { 0.0 }
+        let off = s.step(Feet { eye: [0.0, y + shake, 0.0], lift: speed }, dt)
+        if i <= 480 { clean = math.max(clean, math.abs(off)) }
+        if i > 600 { shaken += (shake + off) * (shake + off) raw += shake * shake }
+    }
+    assert(clean < 1e-9 && math.sqrt(shaken / raw) < 0.4)
+}
+
+test "a crouch is taken softly, along any up, in any lengths" {
+    loop up_way in [[0.0, 1.0, 0.0], [0.6, 0.0, -0.8]][..] {
+        var s = Steady { above: up_way }
+        var cm = Steady { above: up_way }
+        cm.axes.metre = 100.0
+        _ = s.step(Feet { eye: up_way * 1.7, tall: 1.7 }, 0.01)
+        _ = cm.step(Feet { eye: up_way * 170.0, tall: 170.0 }, 0.01)
+        let off = s.step(Feet { eye: up_way * 1.2, tall: 1.2 }, 0.01)
+        assert(off > 0.43 && off < 0.5 && math.abs(s.held) < 1e-15)
+        assert(math.abs(cm.step(Feet { eye: up_way * 120.0, tall: 120.0 }, 0.01) - off * 100.0) < 1e-9)
+        assert(s.at(0.0) == 0.0 && math.abs(s.at(0.5) - off * 0.5) < 1e-15 && s.at(1.0) == off)
+    }
+}
+
+test "hard ticks" {
+    var s = Steady {}
+    assert(s.step(on(math.NAN, 0.0), 0.01) == 0.0 && !s.begun)
+    _ = s.step(on(0.0, 0.0), 0.01)
+    _ = s.step(on(0.0, 0.02), 0.01)
+    let kept = s
+    loop f in [on(0.0, math.NAN), on(math.INF, 0.0), Feet { eye: [0.0; 3], lift: math.NAN }][..] { assert(s.step(f, 0.01) == kept.held && s == kept) }
+    loop dt in [0.0, -1.0, math.NAN, math.INF][..] { assert(s.step(on(0.0, 9.0), dt) == kept.held && s == kept) }
+    s.cut()
+    assert(s.step(on(0.0, 100.0), 0.01) == 0.0)
+}

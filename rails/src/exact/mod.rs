@@ -68,6 +68,8 @@ fn exe_of(file: &Path) -> std::path::PathBuf {
 pub struct Given {
     pub env: Vec<(String, String)>,
     pub stdin: Option<Vec<u8>>,
+    /// What the runs before this one read of rails' own standard input, where `stdin` is not given.
+    pub heard: std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
     pub cwd: Option<String>,
 }
 
@@ -95,6 +97,7 @@ pub fn execute(p: &Prepared, file: &Path, options: &Options, given: &Given, out:
         host.set_var(k, Some(v));
     }
     host.stdin = given.stdin.clone();
+    host.heard = given.heard.clone();
     if let Some(dir) = &given.cwd
         && !options.isolate
     {

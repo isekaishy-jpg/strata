@@ -21,9 +21,15 @@ SAME = [r"vmov(aps|ups|upd) ymm4, ymm14$", r"vmovaps ymm14, ymm4$", r"vmovaps [x
 
 
 def main():
-    work = tempfile.mkdtemp(prefix="strata_vex_")
+    with tempfile.TemporaryDirectory(prefix="strata_vex_") as work:
+        return compare(work)
+
+
+def compare(work):
     listing = os.path.join(work, "forms.txt")
-    subprocess.run(["cargo", "test", "--release", "--lib", "codegen::vex"], cwd=ROOT, env=dict(os.environ, STRATA_VEX_FORMS=listing), capture_output=True)
+    tested = subprocess.run(["cargo", "test", "--release", "--lib", "codegen::vex"], cwd=ROOT, env=dict(os.environ, STRATA_VEX_FORMS=listing), capture_output=True, encoding="utf-8", errors="replace")
+    if not os.path.exists(listing):
+        sys.exit("the unit test of vex.rs wrote no forms:\n" + (tested.stdout + tested.stderr)[-2000:])
     text = open(listing, encoding="utf-8").read()
     forms = [line.rsplit(" | ", 1) for line in text.splitlines()]
     # LLVM wants the width of a general operand in memory.
@@ -40,6 +46,8 @@ def main():
     if built.returncode:
         sys.exit(built.stderr[:4000])
     theirs = subprocess.run([exe], capture_output=True, encoding="utf-8", errors="replace").stdout.splitlines()
+    if len(theirs) != len(forms):
+        sys.exit(f"LLVM's bytes of {len(theirs)} forms, of {len(forms)}: the program that lists them stopped before its end")
     wrong = [(t, ours, llvm) for (t, ours), llvm in zip(forms, theirs) if ours != llvm and not any(re.match(p, t) for p in SAME)]
     for t, ours, llvm in wrong:
         print(f"{t}\n    here {ours}\n    LLVM {llvm}")

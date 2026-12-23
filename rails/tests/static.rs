@@ -108,3 +108,78 @@ fn a_bench_is_a_test_with_its_rounds_worked_once() {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// BUG 543: a variable a reader-writer lock keeps, a value an `errdefer` frees, and casts in a function
+/// of two instances.
+const RIGHT: &str = r#"use std.mem
+use std.vec
+use std.sync
+
+type Bad =
+    | No
+
+var total: i64 = 0
+var guard: sync.RwLock = sync.RwLock {}
+
+fn adds(p: *i64) -> u32 {
+    guard.lock()
+    total += 1
+    guard.unlock()
+    return 0
+}
+
+fn may(n: i64) -> i64 ! Bad {
+    if n > 5 { return err(Bad.No) }
+    return ok(n)
+}
+
+fn careful(n: i64) -> i64 ! Bad {
+    var v = vec.Vec.new[i64](&mem.heap)
+    errdefer v.free()
+    v.push(n)
+    let x = try may(n)
+    v.free()
+    return ok(x)
+}
+
+fn first[T](at: u64) -> T {
+    let row = at as ^T
+    let one = at as *T
+    return row[0] + one.*
+}
+
+fn main() -> i64 {
+    var x: i64 = 0
+    var t = sync.spawn(adds, &x)
+    t.join()
+    guard.lock_read()
+    let n = total
+    guard.unlock_read()
+    var a: i64 = 4
+    var b: u8 = 4
+    let c = first[i64]((&a) as u64) + first[u8]((&b) as u64) as i64
+    return n + c + (careful(2) catch 0)
+}
+"#;
+
+#[test]
+fn what_a_lock_keeps_and_an_errdefer_frees_is_no_finding() {
+    let run = |name: &str, text: &str| {
+        let dir = std::env::temp_dir().join(format!("strata_rails_static_{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.str"), text).unwrap();
+        let out = Command::new(RAILS).args(["--static", "a.str"]).current_dir(&dir).env("STRATA_HOME", home()).env("STRATA_RAILS_COMPILER_BUILD", strata::BUILD).output().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n")
+    };
+    let err = run("right", RIGHT);
+    assert!(err.contains("unchecked in a.str: 2 integer-to-pointer casts (0 of them arithmetic)") && err.contains("0 findings"), "{err}");
+    // An `errdefer` does nothing for a `return` that is no error.
+    let early = RIGHT.replace("    let x = try may(n)\n", "    let x = try may(n)\n    if x == 3 { return ok(x) }\n");
+    let err = run("early", &early);
+    assert!(err.contains("a.str:28: the program leaves the function here with `v`") && err.contains("1 finding,"), "{err}");
+    let bare = RIGHT.replace("    guard.lock()\n", "").replace("    guard.unlock()\n", "");
+    let err = run("bare", &bare);
+    assert!(err.contains("the module-level var `total`"), "{err}");
+}

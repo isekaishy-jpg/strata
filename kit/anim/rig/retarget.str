@@ -1,0 +1,617 @@
+//! One rig's motion on another: of other proportions, other axes, another way to stand at rest, other joints.
+//!
+//!     var map = retarget.Map.guess(alloc, &theirs, &ours)          // or `Map.new`, with the links by hand
+//!     map.pose(&walk_pose, &body)                                 // ours, posed and in the model
+//!     let foot = map.goal(&body, left_foot)                       // where their foot was, for a solver
+//!     hero.move(map.motion(clip.motion(step)))
+//!
+//! **Turns are carried over as they are seen**: by how far a joint has turned from rest in the model, whatever axes the joints
+//! of either have. So the two must stand alike, or be told how they do: `guess` turns our limbs along theirs (`align`), and
+//! what it made, `ours`, can be looked at and mended, and then `renew`. **Bones keep their own length**, and what is off by
+//! that the solvers mend.
+
+use std.math
+use std.mem
+use std.vec
+use kit.math.axes
+use kit.math.quat
+use kit.math.trs
+use kit.anim.pose
+use kit.anim.rig
+use kit.anim.rig.humanoid
+use kit.anim.solve
+
+type Turn = quat.Quat[f32]
+
+up type MapErr =
+    /// A link's joint is not one of its rig's.
+    | NoJoint(i64)
+    /// The end of a chain is not under its first joint.
+    | NotUnder(str)
+    /// Two links lead to one joint.
+    | Twice(str)
+
+/// Where a joint of ours goes.
+up type Place: u8 =
+    /// Where it is on its own parent, so that bones keep their length.
+    | Own
+    /// As theirs went from its rest in the model, by the map's `along` and `above`: hips, a root, a foot's goal, which so keeps
+    /// its height over the ground.
+    | Moved
+    /// As far from our joint `onto` as theirs is from its `about`, times the link's `scale`: hands' goals, about the neck, so
+    /// that hands that meet do so here too.
+    | Reach
+
+/// How a joint of ours stands where theirs is at rest.
+up type Stands: u8 =
+    /// As it does on its parent, wherever that was turned.
+    | Carried
+    /// As at our own rest in the model: hips, a spine, feet, which are each one's own build.
+    | Kept
+    /// Turned until it goes the way theirs does, to the next that is linked: limbs, and fingers. One with several after it, a
+    /// hand, is turned to lie as theirs.
+    | Along
+
+/// One joint and one, or a chain and a chain, which may have other numbers of joints.
+up type Link = {
+    from: rig.Joint,
+    to: rig.Joint,
+    /// The last of a chain; -1 for one joint.
+    from_end: rig.Joint = -1 as rig.Joint,
+    to_end: rig.Joint = -1 as rig.Joint,
+    stands: Stands = Stands.Carried,
+    place: Place = Place.Own,
+    about: rig.Joint = -1 as rig.Joint,
+    onto: rig.Joint = -1 as rig.Joint,
+    /// For `Reach`; 0 for the map's `along`. With 1 two hands on one prop stay as far apart as they were.
+    scale: f32 = 0.0,
+}
+
+// A share of a joint of theirs in one of ours, and what stands after its turn to make ours.
+type Part = { from: i32, much: f32, after: Turn }
+
+up type Map = {
+    from: *rig.Rig,
+    to: *rig.Rig,
+    links: []Link,
+    /// How much farther ours goes along the ground and up: by how high the hips are.
+    along: f32,
+    above: f32,
+    /// How each stands when the other does so. Change them, and then `renew`.
+    theirs: pose.Pose,
+    ours: pose.Pose,
+    // From their axes to ours; theirs in the model, now and standing; ours standing.
+    across: axes.Change,
+    model: pose.Model,
+    their_stand: pose.Model,
+    our_stand: pose.Model,
+    // For each of our joints where its parts begin, and the end after the last; its link, or -1; how it is turned now.
+    first: []i32,
+    parts: []Part,
+    link_of: []i32,
+    turn: []Turn,
+    // From our channels to theirs.
+    channels: []i32,
+    memory: *mem.Arena,
+}
+
+up fn Map.free(m: *Map) { rig.disown(m.memory) }
+
+/// Takes in how the two stand, `theirs` and `ours`, after they were changed.
+up fn Map.renew(m: *Map) {
+    m.theirs.to_model(m.from, &m.their_stand)
+    m.ours.to_model(m.to, &m.our_stand)
+    loop j in 0..m.to.count() {
+        loop i in m.first[j] as i64..m.first[j + 1] as i64 {
+            let p = &m.parts[i]
+            p.after = m.across.rotation(m.their_stand.turn[p.from as i64].conj()).mul(m.our_stand.turn[j]).normalize()
+        }
+    }
+}
+
+// How long each bone of a chain is, the last by what stands in it, and their sum.
+fn lengths(r: *rig.Rig, chain: []rig.Joint, out: []f32) -> f32 {
+    var sum: f32 = 0.0
+    let last = chain.len - 1
+    loop i in 0..last {
+        out[i] = math.distance(solve.at_rest(r, chain[i]).0, solve.at_rest(r, chain[i + 1]).0)
+        sum += out[i]
+    }
+    out[last] = if last > 0 { sum / last as f32 } else { 1.0 }
+    loop i in chain[last] as i64 + 1..r.count() {
+        if r.parent[i] != chain[last] { continue }
+        let long = math.norm(rig.one(r.rest, i as rig.Joint).at)
+        if long > 0.0 && last > 0 { out[last] = long }
+        break
+    }
+    return sum + out[last]
+}
+
+/// A map by links, both rigs at rest standing alike: `align` it if they do not. Joints that no link leads to stay as at rest on
+/// their parents. Channels go by name.
+up fn Map.new(alloc: mem.Allocator, from: *rig.Rig, to: *rig.Rig, links: []Link) -> Map ! MapErr {
+    let memory = rig.own(alloc)
+    let a: mem.Allocator = memory
+    var done = false
+    defer if !done { rig.disown(memory) }
+    let n = to.count()
+    let link_of = rig.many(a, n, -1 as i32)
+    let first = rig.many(a, n + 1, 0 as i32)
+    let kept = rig.kept(a, links)
+    var parts = vec.Vec.new[Part](a)
+    var whose = vec.Vec.new[rig.Joint](a)
+    let (theirs, ours) = (rig.many(a, from.count(), 0 as rig.Joint), rig.many(a, n, 0 as rig.Joint))
+    let (their_long, our_long) = (rig.many(a, from.count(), 0.0 as f32), rig.many(a, n, 0.0 as f32))
+    loop i in 0..kept.len {
+        let l = &kept[i]
+        if l.from_end as i64 < 0 { l.from_end = l.from }
+        if l.to_end as i64 < 0 { l.to_end = l.to }
+        if !solve.has(from, l.from) || !solve.has(from, l.from_end) || !solve.has(to, l.to) || !solve.has(to, l.to_end) { return err(MapErr.NoJoint(i)) }
+        if l.place == Place.Reach && !(solve.has(from, l.about) && solve.has(to, l.onto)) { return err(MapErr.NoJoint(i)) }
+        let (many, few) = (solve.between(from, l.from, l.from_end, theirs), solve.between(to, l.to, l.to_end, ours))
+        if many == 0 { return err(MapErr.NotUnder(from.names[l.from_end as i64])) }
+        if few == 0 { return err(MapErr.NotUnder(to.names[l.to_end as i64])) }
+        let (whole, own) = (lengths(from, theirs[0..many], their_long), lengths(to, ours[0..few], our_long))
+        // Each of ours takes of theirs what lies beside it, were both chains as long.
+        var begin: f32 = 0.0
+        loop k, j in ours[0..few] {
+            if link_of[j as i64] >= 0 { return err(MapErr.Twice(to.names[j as i64])) }
+            link_of[j as i64] = i as i32
+            let end = if k == few - 1 { 1.0 as f32 } else { begin + our_long[k] / own }
+            var (at, best, most) = (0.0 as f32, 0 as i64, -1.0 as f32)
+            let had = parts.slice().len
+            loop x, s in theirs[0..many] {
+                let next = if x == many - 1 { 1.0 as f32 } else { at + their_long[x] / whole }
+                let share = (math.min(end, next) - math.max(begin, at)) / math.max(end - begin, 1e-6)
+                if share > most {
+                    best = x
+                    most = share
+                }
+                if share > 0.02 {
+                    parts.push(Part { from: s as i32, much: share, after: quat.Quat.still[f32]() })
+                    whose.push(j)
+                }
+                at = next
+            }
+            if parts.slice().len == had {
+                parts.push(Part { from: theirs[best] as i32, much: 1.0, after: quat.Quat.still[f32]() })
+                whose.push(j)
+            }
+            begin = end
+        }
+    }
+    // By our joints, in their order.
+    let sorted = rig.kept(a, parts.slice())
+    var count = 0
+    loop j in 0..n {
+        first[j] = count as i32
+        loop i, w in whose.slice() {
+            if w as i64 != j { continue }
+            sorted[count] = parts.slice()[i]
+            count += 1
+        }
+    }
+    first[n] = count as i32
+    let channels = rig.many(a, to.channels.len, -1 as i32)
+    loop i, name in to.channels {
+        let c = from.channel(name)
+        if c != null { channels[i] = c as i32 }
+    }
+    let across = axes.change(from.axes, to.axes)
+    let k = (to.height as f64 / (from.height as f64 * across.scale)) as f32
+    var m = Map {
+        from, to, links: kept, along: k, above: k, theirs: pose.Pose.new(a, from), ours: pose.Pose.new(a, to), across, model: pose.Model.new(a, from),
+        their_stand: pose.Model.new(a, from), our_stand: pose.Model.new(a, to), first, parts: sorted, link_of, turn: rig.many(a, n, quat.Quat.still[f32]()),
+        channels, memory,
+    }
+    m.renew()
+    done = true
+    return ok(m)
+}
+
+// The nearest joints under a link that others lead to: their places from its own, theirs and ours. How many there are.
+fn after(m: *Map, link: i64, out: *[2][3]f32, side: *[2][3]f32) -> i64 {
+    let l = &m.links[link]
+    var n = 0
+    var (sum, ends) = ([[0.0 as f32; 3]; 2], [[[0.0 as f32; 3]; 2]; 2])
+    loop j in l.to_end as i64 + 1..m.to.count() {
+        let k = m.link_of[j] as i64
+        if k < 0 || m.links[k].to as i64 != j { continue }
+        var up_ = m.to.parent[j]
+        loop up_ as i64 >= 0 && m.link_of[up_ as i64] < 0 { up_ = m.to.parent[up_ as i64] }
+        if up_ != l.to_end || !m.from.under(m.links[k].from, l.from_end) { continue }
+        let v = [m.across.place(m.their_stand.at[m.links[k].from as i64][3].xyz - m.their_stand.at[l.from as i64][3].xyz), m.our_stand.at[j][3].xyz - m.our_stand.at[l.to as i64][3].xyz]
+        loop s in 0..2 {
+            let w = solve.way(v[s])
+            let one = if w != null { w } else { [0.0 as f32; 3] }
+            sum[s] += one
+            if n == 0 { ends[s][0] = one }
+            ends[s][1] = one
+        }
+        n += 1
+    }
+    out.* = sum
+    side.* = [ends[0][1] - ends[0][0], ends[1][1] - ends[1][0]]
+    return n
+}
+
+/// Makes ours stand as theirs does, by what each link says (`Stands`), from our own rest on; and takes it in.
+up fn Map.align(m: *Map) {
+    m.ours.rest(m.to)
+    m.theirs.to_model(m.from, &m.their_stand)
+    m.ours.to_model(m.to, &m.our_stand)
+    let rest = rig.kept(m.memory, m.our_stand.turn)
+    var b = solve.Body { rig: m.to, pose: &m.ours, model: &m.our_stand }
+    loop j in 0..m.to.count() {
+        let i = m.link_of[j] as i64
+        if i < 0 || m.links[i].to as i64 != j { continue }
+        match m.links[i].stands {
+            Stands.Carried => {}
+            Stands.Kept => { b.put(j as rig.Joint, rest[j]) }
+            Stands.Along => {
+                var (ways, sides) = ([[0.0 as f32; 3]; 2], [[0.0 as f32; 3]; 2])
+                let n = after(m, i, &ways, &sides)
+                let (theirs, ours) = (solve.way(ways[0]), solve.way(ways[1]))
+                if n == 0 || theirs == null || ours == null { continue }
+                let flat = n > 1 && math.norm(solve.square(sides[0], theirs)) > 0.05 && math.norm(solve.square(sides[1], ours)) > 0.05
+                b.turn(j as rig.Joint, if flat { solve.frame(ours, sides[1], theirs, sides[0]) } else { quat.Quat.between(ours, theirs) })
+            }
+        }
+    }
+    m.renew()
+}
+
+/// A map between two people, or whatever has a person's joints (`humanoid.guess`), and between joints of one name. The spine
+/// and the neck are chains; hips, roots and feet's goals go as far as the hips are high; hands' goals go about the neck. Ours
+/// is then made to stand as theirs does. Goals that only we have follow the hand or foot they are for.
+up fn Map.guess(alloc: mem.Allocator, from: *rig.Rig, to: *rig.Rig) -> Map {
+    let scratch = rig.own(alloc)
+    defer rig.disown(scratch)
+    var (h, o) = (humanoid.guess(from, scratch), humanoid.guess(to, scratch))
+    var links = vec.Vec.new[Link](scratch)
+    let (theirs, ours) = (rig.many(scratch, from.count(), false), rig.many(scratch, to.count(), false))
+    // The middle: from the lowest of its roles to the one before the next part.
+    let ends = fn(h: *humanoid.Humanoid, all: []humanoid.Role) -> ?(rig.Joint, rig.Joint) {
+        // -1 for none, and not an optional: BUGS.md 511.
+        var first = -1 as rig.Joint
+        var last = -1 as rig.Joint
+        loop role in all {
+            let j = h.of(role)
+            if j == null { continue }
+            if first as i64 < 0 { first = j }
+            last = j
+        }
+        return if first as i64 < 0 { null } else { (first, last) }
+    }
+    let spine = [humanoid.Role.Spine, humanoid.Role.Chest, humanoid.Role.UpperChest]
+    let (a, b) = (ends(&h, spine[..]), ends(&o, spine[..]))
+    if a != null && b != null { links.push(Link { from: a.0, from_end: a.1, to: b.0, to_end: b.1, stands: Stands.Kept }) }
+    let (neck, own_neck, head, own_head) = (h.of(humanoid.Role.Neck), o.of(humanoid.Role.Neck), h.of(humanoid.Role.Head), o.of(humanoid.Role.Head))
+    if neck != null && own_neck != null {
+        // As far as there are joints between it and the head.
+        let last = fn(r: *rig.Rig, neck: rig.Joint, head: ?rig.Joint) -> rig.Joint { return if head != null && r.under(head, neck) && head != neck { r.parent[head as i64] } else { neck } }
+        links.push(Link { from: neck, from_end: last(from, neck, head), to: own_neck, to_end: last(to, own_neck, own_head), stands: Stands.Kept })
+    }
+    let about = if neck != null && own_neck != null { neck } else if a != null && b != null { a.1 } else { -1 as rig.Joint }
+    let onto = if neck != null && own_neck != null { own_neck } else if a != null && b != null { b.1 } else { -1 as rig.Joint }
+    loop v in type_info(humanoid.Role).variants {
+        let role = humanoid.Role.from(v.tag)
+        if role == null { continue }
+        let left = if role.side() > 0 { role.other() } else { role }
+        if left == humanoid.Role.Spine || left == humanoid.Role.Chest || left == humanoid.Role.UpperChest || left == humanoid.Role.Neck { continue }
+        let j = o.of(role)
+        if j == null { continue }
+        var l = Link { from: -1 as rig.Joint, to: j }
+        let its = h.of(role)
+        if its != null { l.from = its }
+        let limb = fn(h: *humanoid.Humanoid, role: humanoid.Role, left: humanoid.Role) -> rig.Joint {
+            let j = h.of(if role.side() > 0 { left.other() } else { left })
+            return if j != null { j } else { -1 as rig.Joint }
+        }
+        match left {
+            humanoid.Role.Hips => {
+                l.stands = Stands.Kept
+                l.place = Place.Moved
+            }
+            humanoid.Role.Head | humanoid.Role.Jaw | humanoid.Role.LeftEye | humanoid.Role.LeftFoot | humanoid.Role.LeftToes | humanoid.Role.LeftShoulder => { l.stands = Stands.Kept }
+            humanoid.Role.LeftFootGoal | humanoid.Role.LeftKneeHint => {
+                l.stands = Stands.Kept
+                l.place = Place.Moved
+                if its == null { l.from = limb(&h, role, if left == humanoid.Role.LeftFootGoal { humanoid.Role.LeftFoot } else { humanoid.Role.LeftLowerLeg }) }
+            }
+            humanoid.Role.LeftHandGoal | humanoid.Role.LeftElbowHint | humanoid.Role.LookTarget | humanoid.Role.LeftProp => {
+                if its == null && left == humanoid.Role.LeftHandGoal { l.from = limb(&h, role, humanoid.Role.LeftHand) }
+                if its == null && left == humanoid.Role.LeftElbowHint { l.from = limb(&h, role, humanoid.Role.LeftLowerArm) }
+                // A prop in the hand goes with it.
+                let hand = limb(&o, role, humanoid.Role.LeftHand)
+                if about as i64 >= 0 && !(hand as i64 >= 0 && to.under(j, hand)) {
+                    l.place = Place.Reach
+                    l.about = about
+                    l.onto = onto
+                }
+            }
+            _ => { l.stands = Stands.Along }
+        }
+        if l.place == Place.Own && (left == humanoid.Role.LeftHand || left == humanoid.Role.LeftLowerArm) && about as i64 >= 0 {
+            l.about = about
+            l.onto = onto
+        }
+        if l.from as i64 >= 0 { links.push(l) }
+    }
+    loop l in links.slice() {
+        let (many, few) = (rig.many(scratch, from.count(), 0 as rig.Joint), rig.many(scratch, to.count(), 0 as rig.Joint))
+        loop j in many[0..solve.between(from, l.from, if l.from_end as i64 < 0 { l.from } else { l.from_end }, many)] { theirs[j as i64] = true }
+        loop j in few[0..solve.between(to, l.to, if l.to_end as i64 < 0 { l.to } else { l.to_end }, few)] { ours[j as i64] = true }
+    }
+    // What stands over the hips, and what has the same name.
+    let (hips, own_hips) = (h.of(humanoid.Role.Hips), o.of(humanoid.Role.Hips))
+    loop j in 0..to.count() {
+        if ours[j] { continue }
+        var i = from.find(to.names[j])
+        let over = own_hips != null && to.parent[j] as i64 < 0 && own_hips as i64 != j && to.under(own_hips, j as rig.Joint)
+        if over && hips != null {
+            var top = hips
+            loop from.parent[top as i64] as i64 >= 0 { top = from.parent[top as i64] }
+            i = if top != hips { top } else { null }
+        }
+        if i == null || theirs[i as i64] { continue }
+        links.push(Link { from: i, to: j as rig.Joint, stands: if over { Stands.Kept } else { Stands.Carried }, place: if over { Place.Moved } else { Place.Own } })
+        theirs[i as i64] = true
+    }
+    var m = Map.new(alloc, from, to, links.slice()) catch { panic("what was guessed holds together") }
+    if hips != null && own_hips != null {
+        let tall = fn(r: *rig.Rig, hips: rig.Joint) -> f32 {
+            let above = r.axes.above.unit[f32]()
+            var low: f32 = 1e30
+            loop j in 0..r.count() { if r.under(j as rig.Joint, hips) { low = math.min(low, math.dot(solve.at_rest(r, j as rig.Joint).0, above)) } }
+            return math.dot(solve.at_rest(r, hips).0, above) - low
+        }
+        let (their_, own) = (tall(from, hips) * m.across.scale as f32, tall(to, own_hips))
+        if their_ > 1e-6 && own > 1e-6 {
+            m.along = own / their_
+            m.above = own / their_
+        }
+    }
+    m.align()
+    return m
+}
+
+// A step of theirs made ours.
+fn step(m: *Map, v: [3]f32) -> [3]f32 {
+    let up_ = m.to.axes.above.unit[f32]()
+    let w = m.across.place(v)
+    let high = up_ * math.dot(w, up_)
+    return (w - high) * m.along + high * m.above
+}
+
+// Where a joint of a link goes in the model; for `Reach` with `onto` as it is in the body.
+fn goes(m: *Map, l: *Link, b: *solve.Body, reach: bool) -> [3]f32 {
+    let at = m.model.at[l.from as i64][3].xyz
+    if reach { return b.at(l.onto) + m.across.place(at - m.model.at[l.about as i64][3].xyz) * (if l.scale > 0.0 { l.scale } else { m.along }) }
+    return m.our_stand.at[l.to as i64][3].xyz + step(m, at - m.their_stand.at[l.from as i64][3].xyz)
+}
+
+// A place in the model as the parent of `j` has it, of a pose that is not worked out.
+fn into(r: *rig.Rig, p: *pose.Pose, j: rig.Joint, at: [3]f32) -> [3]f32 {
+    let above = r.parent[j as i64]
+    if above as i64 < 0 { return at }
+    let x = p.get(above)
+    return x.turn.conj().rotate(into(r, p, above, at) - x.at) / x.size
+}
+
+/// A pose of theirs put on ours. `b` is posed and worked out in the model.
+up fn Map.pose(m: *Map, from: *pose.Pose, b: *solve.Body) {
+    assert(from.count == m.from.count() && b.pose.count == m.to.count())
+    from.to_model(m.from, &m.model)
+    let r = m.to
+    let p = b.pose
+    p.rest(r)
+    let mirrors = m.our_stand.mirrored
+    let flips = m.our_stand.flips
+    loop j in 0..p.count {
+        let above = r.parent[j] as i64
+        let (first, end) = (m.first[j] as i64, m.first[j + 1] as i64)
+        if first == end {
+            let own = rig.turn_of(p.joints, j as rig.Joint)
+            m.turn[j] = if above < 0 { own } else { m.turn[above].mul(if mirrors { pose.mirrored(own, flips[above]) } else { own }) }
+            continue
+        }
+        let one = &m.parts[first]
+        var turn = m.across.rotation(m.model.turn[one.from as i64]).mul(one.after)
+        if end - first > 1 {
+            let near = [turn.x, turn.y, turn.z, turn.w]
+            var sum = near * one.much
+            loop i in first + 1..end {
+                let part = &m.parts[i]
+                let q = m.across.rotation(m.model.turn[part.from as i64]).mul(part.after)
+                let v = [q.x, q.y, q.z, q.w]
+                sum += v * (if math.dot(v, near) < 0.0 { -part.much } else { part.much })
+            }
+            turn = quat.Quat[f32] { x: sum[0], y: sum[1], z: sum[2], w: sum[3] }
+        }
+        turn = turn.normalize()
+        m.turn[j] = turn
+        if above >= 0 {
+            let own = m.turn[above].conj().mul(turn).normalize()
+            turn = if mirrors { pose.mirrored(own, flips[above]) } else { own }
+        }
+        rig.put_turn(p.joints, j as rig.Joint, turn)
+    }
+    var reaches = false
+    loop j in 0..p.count {
+        let i = m.link_of[j] as i64
+        if i < 0 || m.links[i].to as i64 != j { continue }
+        let l = &m.links[i]
+        reaches = reaches || l.place == Place.Reach
+        if l.place != Place.Moved { continue }
+        var own = p.get(l.to)
+        own.at = into(r, p, l.to, goes(m, l, b, false))
+        p.set(l.to, own)
+    }
+    loop i, c in m.channels { if c >= 0 { p.channels[i] = from.channels[c as i64] } }
+    b.renew()
+    if !reaches { return }
+    loop j in 0..p.count {
+        let i = m.link_of[j] as i64
+        if i >= 0 && m.links[i].to as i64 == j && m.links[i].place == Place.Reach { b.move(j as rig.Joint, goes(m, &m.links[i], b, true)) }
+    }
+}
+
+/// Where a joint of ours would be to do what theirs did in the last `pose`, and how it would be turned: a foot as `Place.Moved`
+/// says, a hand by `Place.Reach`, whether or not its link moves it. For a solver to bring the limb there, its own bones being
+/// shorter or longer. null where no link leads to it.
+up fn Map.goal(m: *Map, b: *solve.Body, j: rig.Joint) -> ?solve.Goal {
+    let i = m.link_of[j as i64] as i64
+    if i < 0 || m.links[i].to != j { return null }
+    let l = &m.links[i]
+    return solve.Goal { at: goes(m, l, b, l.about as i64 >= 0 && l.onto as i64 >= 0), turn: m.turn[j as i64], turned: 1.0 }
+}
+
+/// How ours moves when theirs moves so.
+up fn Map.motion(m: *Map, x: trs.Trs[f64]) -> trs.Trs[f64] {
+    var out = m.across.trs(x)
+    let up_ = m.to.axes.above.unit[f64]()
+    let high = up_ * math.dot(out.at, up_)
+    out.at = (out.at - high) * m.along as f64 + high * m.above as f64
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use std.rand
+test use kit.anim.solve.two_bone
+test use kit.tests.anim_stage as stage
+
+test "a person's motion on the same person is the same, whatever axes the joints and the models have" {
+    var g = rand.Rng.new(2)
+    loop held in [axes.HOME, axes.BLENDER, axes.UNREAL][..] {
+        var a = stage.Stage.person(&testing.alloc, 0, 1.0, 1.0, axes.HOME)
+        defer a.free()
+        var b = stage.Stage.person(&testing.alloc, 5, 1.0, 1.0, held)
+        defer b.free()
+        var m = Map.guess(&testing.alloc, &a.rig, &b.rig)
+        defer m.free()
+        let across = axes.change(axes.HOME, held)
+        var body = b.body()
+        loop _ in 0..20 {
+            a.shake(&g, 1.0)
+            var hips = a.pose.get(0 as rig.Joint)
+            hips.at += stage.some(&g)
+            hips.turn = quat.Quat.exp(stage.some(&g))
+            a.pose.set(0 as rig.Joint, hips)
+            a.pose.channels[1] = 0.7
+            m.pose(&a.pose, &body)
+            a.pose.to_model(&a.rig, &a.model)
+            loop j in 0..a.rig.count() { assert(math.distance(across.place(a.model.at[j][3].xyz), b.model.at[j][3].xyz) < 2e-5 * across.scale as f32) }
+            assert(b.pose.channels[1] == 0.7)
+        }
+        let way = m.motion(trs.Trs[f64] { at: [1.0, 2.0, 3.0], turn: quat.Quat.about([0.0, 1.0, 0.0], 0.5), size: [1.0; 3] })
+        assert(math.distance(way.at, across.place([1.0, 2.0, 3.0])) < 1e-5 * across.scale)
+    }
+}
+
+test "one who stands with the arms down does what one with the arms out does" {
+    var g = rand.Rng.new(4)
+    var a = stage.Stage.person(&testing.alloc, 0, 1.0, 1.0, axes.HOME)
+    defer a.free()
+    var b = stage.Stage.person(&testing.alloc, 7, 1.0, 1.0, axes.HOME)
+    defer b.free()
+    // Ours at rest: arms down and a little ahead, elbows bent, legs apart, feet flat all the same.
+    var body = b.body()
+    loop i, name in ["LeftArm", "RightArm", "LeftForeArm", "LeftUpLeg"][..] {
+        let j = b.rig.find(name)
+        if j == null { panic("it is there") }
+        body.turn(j, quat.Quat.exp([[0.2 as f32, 0.0, -1.2], [0.2, 0.0, 1.2], [-0.5, 0.0, 0.1], [0.0, 0.0, 0.3]][i]))
+    }
+    let foot = b.rig.find("LeftFoot")
+    if foot == null { panic("it is there") }
+    body.put(foot, solve.at_rest(&b.rig, foot).1)
+    rig.copy(b.rig.rest, b.pose.joints)
+    var m = Map.guess(&testing.alloc, &a.rig, &b.rig)
+    defer m.free()
+    loop _ in 0..20 {
+        a.shake(&g, 0.8)
+        m.pose(&a.pose, &body)
+        a.pose.to_model(&a.rig, &a.model)
+        // Its hips are nearer to the ground, so the way from them counts.
+        loop j in 1..a.rig.count() - 1 { assert(math.distance(a.model.at[j][3].xyz - a.model.at[0][3].xyz, b.model.at[j][3].xyz - b.model.at[0][3].xyz) < 2e-4) }
+    }
+}
+
+test "a chain of more joints or fewer bends alike" {
+    loop n in [3, 5, 12][..] {
+        var a = stage.Stage.chain(&testing.alloc, 6, [1.0; 3])
+        defer a.free()
+        var b = stage.Stage.chain(&testing.alloc, n, [1.0; 3])
+        defer b.free()
+        let l = Link { from: 1 as rig.Joint, from_end: 6 as rig.Joint, to: 1 as rig.Joint, to_end: n as rig.Joint }
+        var m = Map.new(&testing.alloc, &a.rig, &b.rig, [l][..]) catch { panic("it holds together") }
+        defer m.free()
+        var from = a.body()
+        loop j in 1..7 { from.turn(j as rig.Joint, quat.Quat.exp([0.0 as f32, 0.0, 0.2])) }
+        var body = b.body()
+        m.pose(&a.pose, &body)
+        // The whole bend, and where along it half of it is.
+        let bend = fn(s: *stage.Stage, j: i64) -> f32 { return s.model.turn[j].mul(solve.at_rest(&s.rig, j as rig.Joint).1.conj()).angle(quat.Quat.still[f32]()) }
+        let last = bend(&b, n)
+        assert(math.abs(last - 1.2) < 0.25 && bend(&b, 1) < 0.45)
+        loop j in 2..n + 1 { assert(bend(&b, j) > bend(&b, j - 1) - 1e-5) }
+    }
+}
+
+test "on a larger one feet keep to the ground and hands that meet do so" {
+    var a = stage.Stage.person(&testing.alloc, 0, 1.0, 1.0, axes.HOME)
+    defer a.free()
+    var b = stage.Stage.person(&testing.alloc, 3, 1.4, 1.2, axes.BLENDER)
+    defer b.free()
+    var m = Map.guess(&testing.alloc, &a.rig, &b.rig)
+    defer m.free()
+    let above = b.rig.axes.above.unit[f32]()
+    let named = fn(r: *rig.Rig, name: str) -> rig.Joint {
+        let j = r.find(name)
+        if j == null { panic("it is there") }
+        return j
+    }
+    // Hands together before the chest; the hips down, the feet where they were.
+    var from = a.body()
+    from.move(0 as rig.Joint, [0.1, 0.8, 0.05])
+    let limb = fn(r: *rig.Rig, x: str, y: str, z: str, way: f32, of: fn(*rig.Rig, str) -> rig.Joint) -> two_bone.TwoBone {
+        let bends = r.axes.ahead.unit[f32]() * way
+        return two_bone.TwoBone.new(r, two_bone.Limb { root: of(r, x), middle: of(r, y), end: of(r, z), bends }) catch { panic("a limb") }
+    }
+    let sides = [["LeftArm", "LeftForeArm", "LeftHand"], ["RightArm", "RightForeArm", "RightHand"], ["LeftUpLeg", "LeftLeg", "LeftFoot"], ["RightUpLeg", "RightLeg", "RightFoot"]]
+    loop i, s in sides[..] {
+        let t = limb(&a.rig, s[0], s[1], s[2], if i < 2 { -1.0 } else { 1.0 }, named)
+        let to: [3]f32 = if i < 2 { [0.0, 1.1, 0.35] } else { solve.at_rest(&a.rig, named(&a.rig, s[2])).0 }
+        assert(t.solve(&from, &(solve.Goal { at: to }), two_bone.How {}) < 1e-3)
+    }
+    var body = b.body()
+    m.pose(&a.pose, &body)
+    loop i, s in sides[..] {
+        let end = named(&b.rig, s[2])
+        let g = m.goal(&body, end)
+        if g == null { panic("it is linked") }
+        let t = limb(&b.rig, s[0], s[1], s[2], if i < 2 { -1.0 } else { 1.0 }, named)
+        assert(t.solve(&body, &(g as solve.Goal), two_bone.How {}) < 2e-2)
+        if i >= 2 { assert(math.distance(body.at(end), solve.at_rest(&b.rig, end).0) < 2e-2) }
+    }
+    assert(math.distance(body.at(named(&b.rig, "LeftHand")), body.at(named(&b.rig, "RightHand"))) < 2e-3)
+    assert(math.dot(body.at(0 as rig.Joint), above) < 0.9 * math.dot(solve.at_rest(&b.rig, 0 as rig.Joint).0, above))
+}
+
+test "links that do not hold together are refused" {
+    var a = stage.Stage.chain(&testing.alloc, 4, [1.0; 3])
+    defer a.free()
+    let j = fn(i: i64) -> rig.Joint { return i as rig.Joint }
+    let of = fn(a: *stage.Stage, links: []Link) -> MapErr {
+        var m = Map.new(&testing.alloc, &a.rig, &a.rig, links) catch |e| { return e }
+        m.free()
+        panic("it should be refused")
+    }
+    assert(match of(&a, [Link { from: j(1), to: j(9) }][..]) { MapErr.NoJoint(i) => i == 0, _ => false })
+    assert(match of(&a, [Link { from: j(3), from_end: j(1), to: j(1) }][..]) { MapErr.NotUnder(n) => n == a.rig.names[1], _ => false })
+    assert(match of(&a, [Link { from: j(1), to: j(1) }, Link { from: j(2), to: j(1) }][..]) { MapErr.Twice(n) => n == a.rig.names[1], _ => false })
+}

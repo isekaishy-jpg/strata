@@ -1,0 +1,427 @@
+//! A body from a headset and two hands, and from trackers on hips and feet where there are any.
+//!
+//!     var me = try tracked.Tracked.new(alloc, &r, &roles)
+//!     me.measure(&r, seen[..], floor)                 // once, the wearer standing as the rig does at rest
+//!     // Each frame: a place and turn in the world for each `Part`, null for one that is not seen.
+//!     me.step(&r, seen[..], floor, dt)
+//!     p.rest(&r)                                      // or an idle clip, which says what hands do that nobody sees
+//!     b.renew()
+//!     me.asks(&b, rays[..])                           // two, for the feet, as `solve/gait` has them
+//!     me.solve(&b, hits[..], dt)
+//!     draw(me.stand, b.model)
+//!
+//! **The head and the hands are where they are seen, exactly**, as far as the arms reach. What is not seen is made up as people
+//! do it: the back bends before the hips follow, the knees give way under a head that comes down, elbows hang, the feet step
+//! (`solve/gait`). The body turns to what the head and both hands say together, so a look over the shoulder does not turn it.
+//!
+//! What was seen and is not any more stays for a moment where it was, and is then let go softly.
+
+use std.math
+use std.mem
+use kit.math.axes
+use kit.math.quat
+use kit.math.shape
+use kit.math.spring
+use kit.math.trs
+use kit.anim.rig
+use kit.anim.rig.humanoid
+use kit.anim.solve
+use kit.anim.solve.body
+use kit.anim.solve.foot
+use kit.anim.solve.gait
+use kit.anim.solve.two_bone
+
+/// What can be seen, by its place in a list.
+up type Part: i64 = | Head | LeftHand | RightHand | Hips | LeftFoot | RightFoot
+up let PARTS: i64 = 6
+
+up type How = {
+    /// How long a thing that is not seen stays where it was, in seconds, and how soon half of its hold is gone.
+    hold: f64 = 0.3,
+    let_go: f64 = 0.15,
+    /// How softly the body turns to where the head and hands are turned.
+    turning: f64 = 0.15,
+    /// How far the head goes from over the hips before they follow at once, in heights of the rig, and how soon they are half
+    /// under it again.
+    lean: f64 = 0.12,
+    settle: f64 = 0.6,
+    step: gait.How = gait.How {},
+}
+
+up type TrackedErr =
+    /// A person's joint that it cannot do without.
+    | Missing(humanoid.Role)
+    | Limb(solve.SolveErr)
+
+up type Tracked = {
+    how: How = How {},
+    /// Where the character stands: on the floor under its hips, facing as its body does, as large as the wearer.
+    stand: trs.Trs[f64],
+    /// Each joint as the thing that is seen has it: how a headset sits on a head.
+    sits: [6]trs.Trs[f64],
+    /// How much of each is believed, from 0 to 1.
+    sure: [6]f64 = [0.0; 6],
+    /// How far each hand is from where it was seen, for the arm being too short.
+    miss: [2]f32 = [0.0; 2],
+    // Where each was last, and how long ago.
+    last: [6]trs.Trs[f64],
+    ago: [6]f64 = [1e9; 6],
+    begun: bool = false,
+    facing: spring.Turning,
+    // How far the head is from over the hips, in the world, and how fast the whole goes.
+    off: [3]f64 = [0.0; 3],
+    speed: [3]f64 = [0.0; 3],
+    joints: [6]rig.Joint,
+    // From the hips to the head when it stands straight, and how the hips are turned at rest.
+    back: f32,
+    rest: quat.Quat[f32],
+    spine: body.Tree,
+    legs: gait.Gait,
+    arms: [2]two_bone.TwoBone,
+    // How long they are, and the shoulders they hang from; -1 for none.
+    long: [2]f32,
+    shoulders: [2]rig.Joint,
+}
+up fn Tracked.free(t: *Tracked) {
+    t.spine.free()
+    t.legs.free()
+}
+
+fn reach(r: *rig.Rig, l: *two_bone.Limb) -> f32 {
+    let (a, b, c) = (solve.at_rest(r, l.root).0, solve.at_rest(r, l.middle).0, solve.at_rest(r, l.end).0)
+    return math.distance(a, b) + math.distance(b, c)
+}
+
+up fn Tracked.new(alloc: mem.Allocator, r: *rig.Rig, h: *humanoid.Humanoid) -> Tracked ! TrackedErr {
+    let need = [humanoid.Role.Head, humanoid.Role.LeftHand, humanoid.Role.RightHand, humanoid.Role.Hips, humanoid.Role.LeftFoot, humanoid.Role.RightFoot, humanoid.Role.LeftUpperArm, humanoid.Role.LeftLowerArm,
+        humanoid.Role.RightUpperArm, humanoid.Role.RightLowerArm, humanoid.Role.LeftUpperLeg, humanoid.Role.LeftLowerLeg, humanoid.Role.RightUpperLeg, humanoid.Role.RightLowerLeg]
+    var j = [-1 as rig.Joint; 14]
+    loop i, x in need[..] {
+        let is = h.of(x)
+        if is == null { return err(TrackedErr.Missing(x)) }
+        j[i] = is
+    }
+    let bad = fn(e: solve.SolveErr) -> TrackedErr { return TrackedErr.Limb(e) }
+    let (above, ahead) = (r.axes.above.unit[f32](), r.axes.ahead.unit[f32]())
+    // At rest arms and legs may be straight.
+    let left = two_bone.TwoBone.new(r, two_bone.Limb { root: j[6], middle: j[7], end: j[1], bends: -ahead - above * 0.2 }) catch |e| { return err(bad(e)) }
+    let right = two_bone.TwoBone.new(r, two_bone.Limb { root: j[8], middle: j[9], end: j[2], bends: -ahead - above * 0.2 }) catch |e| { return err(bad(e)) }
+    var legs = gait.Gait.new(alloc, r, j[3], [foot.Leg { root: j[10], middle: j[11], end: j[4], bends: ahead }, foot.Leg { root: j[12], middle: j[13], end: j[5], bends: ahead }][..]) catch |e| { return err(bad(e)) }
+    let spine = body.Tree.new(alloc, r, j[3], [j[0]][..]) catch |e| {
+        legs.free()
+        return err(bad(e))
+    }
+    // The hips go up and down with the head, and the feet are not to.
+    loop i in 0..2 {
+        let (at, turn) = solve.at_rest(r, j[4 + i])
+        legs.legs[i].rather = trs.Trs[f32] { at, turn, size: [1.0; 3] }
+    }
+    // The legs hang from the hips and are done before the back, which so must not turn them.
+    spine.stiff[0] = 1.0
+    let still = trs.Trs.still[f64]()
+    let (hips, turn) = solve.at_rest(r, j[3])
+    return ok(Tracked {
+        stand: still, sits: [still; 6], last: [still; 6], facing: spring.Turning.at_rest(still.turn), joints: [j[0], j[1], j[2], j[3], j[4], j[5]],
+        back: math.distance(solve.at_rest(r, j[0]).0, hips), rest: turn, spine, legs, arms: [left, right],
+        long: [reach(r, &left.limb), reach(r, &right.limb)], shoulders: [h.joints[humanoid.Role.LeftShoulder as i64], h.joints[humanoid.Role.RightShoulder as i64]],
+    })
+}
+
+/// Forgets what came before: after a leap to another place.
+up fn Tracked.reset(t: *Tracked) {
+    t.begun = false
+    t.ago = [1e9; 6]
+    t.sure = [0.0; 6]
+    t.legs.reset()
+}
+
+fn wide_turn(q: quat.Quat[f32]) -> quat.Quat[f64] { return quat.Quat[f64] { x: q.x as f64, y: q.y as f64, z: q.z as f64, w: q.w as f64 } }
+fn near_turn(q: quat.Quat[f64]) -> quat.Quat[f32] { return quat.Quat[f32] { x: q.x as f32, y: q.y as f32, z: q.z as f32, w: q.w as f32 } }
+
+// The way along the ground that a head faces, whether it looks down at its feet or up.
+fn heading(turn: quat.Quat[f64], a: axes.Axes) -> [3]f64 {
+    let up_way = a.above.unit[f64]()
+    let (front, top) = (turn.rotate(a.ahead.unit[f64]()), turn.rotate(up_way))
+    let v = front - top * math.dot(front, up_way)
+    return v - up_way * math.dot(v, up_way)
+}
+
+/// Fits the rig to the wearer, who stands straight on `floor` as the rig stands at rest, looking ahead: how large they are, and
+/// how each thing that is seen sits on them. Arms shorter or longer than the rig's come out in how the hands sit. Without it
+/// every part is taken for the joint itself.
+up fn Tracked.measure(t: *Tracked, r: *rig.Rig, seen: []?trs.Trs[f64], floor: f64) {
+    let head = seen[0]
+    if head == null { return }
+    let up_way = r.axes.above.unit[f64]()
+    let (joint, turn) = solve.at_rest(r, t.joints[0])
+    let high = math.dot(joint as [3]f64, up_way)
+    // A headset is at the eyes, which are above the joint of the head by a twentieth of its height.
+    let size = (math.dot(head.at, up_way) - floor) / (high * 1.05)
+    let face = r.axes.facing(heading(head.turn, r.axes), up_way)
+    var stand = trs.Trs[f64] { at: head.at, turn: face, size: [size; 3] }
+    // The head's joint is under the eyes and somewhat behind them.
+    stand.at -= face.rotate(joint as [3]f64 + r.axes.ahead.unit[f64]() * (0.05 * high)) * size
+    stand.at += up_way * (floor - math.dot(stand.at, up_way))
+    t.stand.size = [size; 3]
+    loop i in 0..PARTS {
+        let s = seen[i]
+        if s == null { continue }
+        let (at, own) = solve.at_rest(r, t.joints[i])
+        let there = trs.Trs[f64] { at: stand.apply(at as [3]f64), turn: stand.turn.mul(wide_turn(own)), size: [1.0; 3] }
+        let is = trs.Trs[f64] { at: s.at, turn: s.turn, size: [1.0; 3] }
+        t.sits[i] = is.inverse().mul(there)
+    }
+    t.reset()
+}
+
+/// `dt` later: what is seen now, in the world, and how high the floor is there. This moves `stand`.
+up fn Tracked.step(t: *Tracked, r: *rig.Rig, seen: []?trs.Trs[f64], floor: f64, dt: f64) {
+    let how = &t.how
+    let up_way = r.axes.above.unit[f64]()
+    loop i in 0..PARTS {
+        let s = seen[i]
+        if s != null {
+            t.last[i] = trs.Trs[f64] { at: s.at, turn: s.turn, size: [1.0; 3] }.mul(t.sits[i])
+            t.ago[i] = 0.0
+        } else { t.ago[i] += dt }
+        // It comes as softly as it goes, but for the first time of all.
+        let goal = if t.ago[i] <= how.hold { 1.0 } else { 0.0 }
+        t.sure[i] = if t.begun { spring.damp(t.sure[i], goal, how.let_go, dt) } else { goal }
+    }
+    if t.ago[0] >= 1e8 { return }
+    let head = &t.last[0]
+    let level = fn(v: [3]f64, up_way: [3]f64) -> [3]f64 { return v - up_way * math.dot(v, up_way) }
+
+    // Which way the body faces.
+    let own = solve.at_rest(r, t.joints[0]).1
+    var way = heading(head.turn.mul(wide_turn(own).conj()), r.axes)
+    let high = r.height as f64 * t.stand.size.y
+    let both = math.min(t.sure[1], t.sure[2])
+    if both > 0.0 {
+        let mid = level((t.last[1].at + t.last[2].at) * 0.5 - head.at, up_way) / (0.25 * high)
+        let far = math.norm(mid)
+        // Hands behind the back do not turn it round.
+        if math.dot(mid, way) > 0.0 { way += (if far > 1.0 { mid / far } else { mid }) * both }
+    }
+    if t.sure[3] > 0.0 {
+        let of_hips = heading(t.last[3].turn.mul(wide_turn(t.rest).conj()), r.axes)
+        way += (of_hips - way) * t.sure[3]
+    }
+    let face = if math.norm(way) > 1e-6 { r.axes.facing(way, up_way) } else { t.facing.goal }
+    if !t.begun { t.facing = spring.Turning.at_rest(face) }
+    // Behind by nothing: a goal that is seen anew each frame moves by leaps no larger than the hand trembles.
+    _ = t.facing.step(face, spring.Soft { half_life: how.turning, lag: 0.0 }, dt)
+
+    // The hips stay behind a head that leans, and come under it in time.
+    let was = t.stand.at
+    let hips = head.at - t.off
+    var off = level(head.at - (if t.begun { t.stand.at } else { hips }), up_way)
+    off = spring.damp(off, [0.0; 3], how.settle, dt)
+    let most = how.lean * high
+    let far = math.norm(off)
+    if far > most { off = off * (most / far) }
+    if !t.begun { off = [0.0; 3] }
+    var at = head.at - off
+    at += (t.last[3].at - at) * t.sure[3]
+    t.off = off
+    t.stand.at = level(at, up_way) + up_way * floor
+    t.stand.turn = t.facing.at
+    if t.begun && dt > 0.0 { t.speed = spring.damp(t.speed, (t.stand.at - was) / dt, 0.05, dt) } else { t.speed = [0.0; 3] }
+    t.begun = true
+}
+
+// Where it will be as a step lands.
+fn Tracked.soon(t: *Tracked) -> trs.Trs[f64] {
+    var facing = t.facing
+    let turn = facing.step(facing.goal, spring.Soft { half_life: t.how.turning }, t.how.step.seconds)
+    return trs.Trs[f64] { at: t.stand.at + t.speed * t.how.step.seconds, turn, size: t.stand.size }
+}
+
+fn Tracked.goal(t: *Tracked, part: Part) -> solve.Goal {
+    let x = &t.last[part as i64]
+    let much = t.sure[part as i64] as f32
+    return solve.Goal { at: t.stand.undo(x.at) as [3]f32, turn: near_turn(t.stand.turn.conj().mul(x.turn).normalize()), place: much, turned: much }
+}
+
+// The hips where they are seen, or under the head: as high as a straight back has them, tilted some of the way it leans.
+fn Tracked.sit(t: *Tracked, b: *solve.Body) {
+    let above = b.rig.axes.above.unit[f32]()
+    let head = t.goal(Part.Head)
+    let aside = solve.square(head.at, above)
+    let long = t.back * 0.995
+    let lean = math.min(math.norm(aside), long * 0.9)
+    let high = math.max(math.dot(head.at, above) - math.sqrt(long * long - lean * lean), 0.1 * b.rig.height)
+    var (at, turn) = (above * high, quat.Quat.between(above, math.normalize(head.at - above * high)))
+    turn = quat.Quat.still[f32]().slerp(turn, 0.4).mul(t.rest)
+    let seen = t.goal(Part.Hips)
+    b.put(t.joints[3], turn.slerp(seen.turn, seen.turned))
+    b.move(t.joints[3], at + (seen.at - at) * seen.place)
+}
+
+/// The two lines to cast for the feet. `b` is posed as it would be if nothing were known; its hips are put where they go.
+up fn Tracked.asks(t: *Tracked, b: *solve.Body, out: []shape.Line[f64, 3]) {
+    t.sit(b)
+    t.legs.asks(b, t.stand, t.soon(), t.how.step, out)
+}
+
+/// Poses the body. `hits` are what the lines met.
+up fn Tracked.solve(t: *Tracked, b: *solve.Body, hits: []?foot.Hit, dt: f64) {
+    if !t.begun { return }
+    t.sit(b)
+    // On tiptoe rather than with the head off: the hips come down only as far as the back reaches.
+    let above = b.rig.axes.above.unit[f32]()
+    let to_head = t.goal(Part.Head).at - b.at(t.joints[3])
+    let aside = math.norm(solve.square(to_head, above))
+    let slack = math.sqrt(math.max(t.back * t.back * 0.998 - aside * aside, 0.0)) - math.dot(to_head, above)
+    var step = t.how.step
+    step.down = math.max(slack, 0.0) as f64
+    t.legs.solve(b, t.stand, t.soon(), hits, step, dt)
+    loop i in 0..2 {
+        var g = t.goal(if i == 0 { Part.LeftFoot } else { Part.RightFoot })
+        if g.place > 0.0 { _ = t.legs.legs[i].bone.solve(b, &g, two_bone.How {}) }
+    }
+    var head = [body.Pull { joint: t.joints[0], goal: t.goal(Part.Head) }]
+    _ = t.spine.solve(b, head[..], body.How { root: 0.0, near: 3e-4 })
+    let (ahead, right) = (b.rig.axes.ahead.unit[f32](), b.rig.axes.right.unit[f32]())
+    loop i in 0..2 {
+        var g = t.goal(if i == 0 { Part.LeftHand } else { Part.RightHand })
+        t.miss[i] = 0.0
+        if !(g.place > 0.0) { continue }
+        // A shoulder helps an arm that is nearly out of reach.
+        let c = t.shoulders[i]
+        if c as i64 >= 0 {
+            let (from, arm) = (b.at(c), b.at(t.arms[i].limb.root))
+            let short = (math.distance(arm, g.at) - 0.96 * t.long[i]) / math.max(math.distance(from, arm), 1e-6)
+            if short > 0.0 {
+                let by = quat.Quat.between(math.normalize(arm - from), math.normalize(g.at - from)).log()
+                let far = math.norm(by)
+                if far > 1e-6 { b.turn(c, quat.Quat.exp(by * (math.min(math.min(short, 0.5), far) / far * g.place))) }
+            }
+        }
+        // An elbow hangs, a little out and back.
+        let hangs = -above - ahead * 0.35 + right * (if i == 0 { -0.35 as f32 } else { 0.35 as f32 })
+        t.miss[i] = t.arms[i].solve(b, &g, two_bone.How { hint: two_bone.Hint.Way(hangs) })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use kit.anim.pose
+test use kit.anim.setup.orient
+test use kit.anim.setup.template
+
+test let NOTHING: ?foot.Hit = null
+test let UNSEEN: ?trs.Trs[f64] = null
+
+test fn sits(i: i64) -> trs.Trs[f64] { return trs.Trs[f64] { at: [0.02 * i as f64, -0.05, -0.08], turn: quat.Quat.exp([0.3 * i as f64, 0.1, 0.0]), size: [1.0; 3] } }
+// The wearer, a tenth larger than the rig, standing at `at`, turned, the head `down` and leaning ahead, hands before the
+// chest. What is seen sits on the joints somehow.
+test fn wearer(r: *rig.Rig, t: *Tracked, at: [3]f64, turn: f64, down: f64, lean: f64, spread: f64) -> [6]?trs.Trs[f64] {
+    let stand = trs.Trs[f64] { at, turn: quat.Quat.about([0.0, 1.0, 0.0], turn), size: [1.1; 3] }
+    var out = [UNSEEN; 6]
+    // A head that leans comes down.
+    let ways: [3][3]f64 = [[0.0, solve.at_rest(r, t.joints[0]).0.y as f64 - 0.6 + math.sqrt(0.6 * 0.6 - lean * lean) - down, lean], [0.25 + spread, 1.1 - down, 0.35 + lean], [-0.25 - spread, 1.1 - down, 0.35 + lean]]
+    loop i in 0..3 {
+        let own = solve.at_rest(r, t.joints[i]).1
+        let joint = trs.Trs[f64] { at: stand.apply(ways[i]), turn: stand.turn.mul(wide_turn(own)), size: [1.0; 3] }
+        out[i] = joint.mul(sits(i).inverse())
+    }
+    return out
+}
+
+test "a head and two hands: they are where they are seen, the feet stand, and nothing leaps" {
+    let m = rig.own(&testing.alloc)
+    defer rig.disown(m)
+    var p = template.biped(m, template.Biped {})
+    defer p.free()
+    var made = try p.make(axes.HOME, orient.Rule {}, m)
+    defer made.rig.free()
+    let r = &made.rig
+    var h = humanoid.guess(r, m)
+    var t = try Tracked.new(m, r, &h)
+    defer t.free()
+    t.stand.size = [1.1; 3]
+    loop i in 0..3 { t.sits[i] = sits(i) }
+    var (q, model) = (pose.Pose.new(m, r), pose.Model.new(m, r))
+    var b = solve.Body { rig: r, pose: &q, model: &model }
+    var (rays, hits) = ([shape.Line[f64, 3] { from: [0.0; 3], to: [0.0; 3] }; 2], [NOTHING; 2])
+    var (last_hand, last_feet, last_up) = ([0.0; 3], [[0.0; 3]; 2], [false; 2])
+    var steps = 0
+    loop i in 0..720 {
+        let time = i as f64 / 90.0
+        // Walking about, turning, squatting, bowing.
+        let at: [3]f64 = [5.0 + math.sin(time * 0.7), 2.0, math.sin(time * 0.5) * 1.5]
+        let squat = 0.5 * math.clamp(math.sin(time * 1.3), 0.0, 1.0)
+        var seen = wearer(r, &t, at, time * 0.4, squat, 0.15 * math.sin(time * 0.9), 0.1 * math.cos(time))
+        // For a while the left hand is out of sight.
+        let blind = i >= 400 && i < 560
+        if blind { seen[1] = null }
+        t.step(r, seen[..], 2.0, 1.0 / 90.0)
+        q.rest(r)
+        b.renew()
+        t.asks(&b, rays[..])
+        t.solve(&b, hits[..], 1.0 / 90.0)
+        loop k in 0..3 {
+            let s = seen[k]
+            if s == null || i > 555 && k == 1 && i < 700 { continue }
+            let want = s.mul(sits(k))
+            let j = t.joints[k]
+            let is = t.stand.apply(b.at(j) as [3]f64)
+            assert(math.distance(is, want.at) < 0.01)
+            assert(wide_turn(b.turn_of(j)).angle(t.stand.turn.conj().mul(want.turn)) < 0.01)
+        }
+        // It faces about as the wearer does.
+        assert(t.stand.turn.angle(quat.Quat.about([0.0, 1.0, 0.0], time * 0.4)) < 0.3)
+        let hand = t.stand.apply(b.at(t.joints[1]) as [3]f64)
+        if i > 0 { assert(math.distance(hand, last_hand) < 0.09) }
+        last_hand = hand
+        loop k in 0..2 {
+            let l = &t.legs.legs[k]
+            let foot_ = t.stand.apply(b.at(t.joints[4 + k]) as [3]f64)
+            if l.flying && !last_up[k] { steps += 1 }
+            if i > 0 && !l.flying && !last_up[k] { 
+                // It does not slide, and is off the ground only on tiptoe.
+                let by = foot_ - last_feet[k]
+                assert(math.norm([by.x, by.z]) < 5e-3 && foot_.y < 2.0 + 0.0866 + 0.06)
+            }
+            last_feet[k] = foot_
+            last_up[k] = l.flying
+            // Knees bend ahead and elbows hang.
+            let (hip, knee, ankle) = (b.at(l.bone.limb.root), b.at(l.bone.limb.middle), b.at(l.bone.limb.end))
+            assert(solve.square(knee - hip, math.normalize(ankle - hip)).z > -0.02)
+            let (a, e, w) = (b.at(t.arms[k].limb.root), b.at(t.arms[k].limb.middle), b.at(t.arms[k].limb.end))
+            if !blind && i < 560 && math.distance(a, w) < 0.45 { assert(solve.square(e - a, math.normalize(w - a)).y < 0.0) }
+        }
+    }
+    assert(steps >= 8)
+}
+
+test "a wearer is measured by standing as the rig does" {
+    let m = rig.own(&testing.alloc)
+    defer rig.disown(m)
+    var p = template.biped(m, template.Biped {})
+    defer p.free()
+    var made = try p.make(axes.HOME, orient.Rule {}, m)
+    defer made.rig.free()
+    let r = &made.rig
+    var h = humanoid.guess(r, m)
+    var t = try Tracked.new(m, r, &h)
+    defer t.free()
+    let stand = trs.Trs[f64] { at: [3.0, 1.0, -2.0], turn: quat.Quat.about([0.0, 1.0, 0.0], 0.9), size: [1.2; 3] }
+    var seen = [UNSEEN; 6]
+    let high = solve.at_rest(r, t.joints[0]).0.y as f64
+    loop i in 0..3 {
+        let (at, _) = solve.at_rest(r, t.joints[i])
+        seen[i] = trs.Trs[f64] { at: stand.apply(at as [3]f64 + (if i == 0 { [0.0, 0.05 * high, 0.05 * high] } else { [0.0; 3] })), turn: stand.turn, size: [1.0; 3] }
+    }
+    t.measure(r, seen[..], 1.0)
+    assert(math.abs(t.stand.size.y - 1.2) < 0.01)
+    loop i in 0..3 {
+        let s = seen[i]
+        if s == null { panic("it was given") }
+        assert(math.distance(s.mul(t.sits[i]).at, stand.apply(solve.at_rest(r, t.joints[i]).0 as [3]f64)) < 0.02)
+    }
+}

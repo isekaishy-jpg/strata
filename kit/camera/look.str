@@ -1,0 +1,380 @@
+//! Where a hand turns a camera to: a mouse, a stick, a finger, and what turns it when no hand does. Two angles and not a
+//! turn, so that the horizon stays level however long one looks about.
+//!
+//!     var eyes = look.Look {}
+//!     eyes.move(counts)                           // of the mouse, each frame: whole, at once, not smoothed
+//!     let turn = eyes.turn()
+//!     body += eyes.walk(stick) * speed * dt       // the way a stick pushes, as one sees it
+//!
+//! The player comes first: what turns the view by itself (`toward`, `behind`) waits until the hand has let go for `wait`
+//! seconds, and stops as soon as it takes hold again.
+
+use std.math
+use kit.math.angle
+use kit.math.axes
+use kit.math.quat
+use kit.math.spring
+
+/// How a stick is read. It gives from -1 to 1 to the right and up.
+up type Stick = {
+    /// Less of a push than this is none; more than `full` is all there is.
+    dead: f64 = 0.12,
+    full: f64 = 0.95,
+    /// 1 goes evenly with the push; more is finer near the middle.
+    curve: f64 = 1.6,
+    /// Radians a second, to the side and up, at a full push.
+    speed: [2]f64 = [3.5, 2.2],
+    /// Held at the edge for longer than `after` seconds, it turns by this much more: 0.5 is half as fast again.
+    more: f64 = 0.0,
+    after: f64 = 0.3,
+    /// Seconds in which that comes about.
+    rise: f64 = 0.2,
+}
+
+up type Look = {
+    /// Radians to the right of straight ahead, from -π to π unless `sides` is set, and up from level.
+    side: f64 = 0.0,
+    high: f64 = 0.0,
+    /// How far down and up it goes.
+    least: f64 = -1.5,
+    most: f64 = 1.5,
+    /// How far to the left and to the right, as in a turret; without, all the way round.
+    sides: ?[2]f64 = null,
+    /// Radians before a limit from which the hand turns it less and less, and does not stop dead. 0 stops dead.
+    soft: f64 = 0.0,
+    /// Radians for each count of a mouse. What a person sets, times what a sight's zoom makes of it.
+    rate: f64 = 0.0022,
+    /// Whether the hand turns it the other way: to the side, and up.
+    invert: [2]bool = [false; 2],
+    stick: Stick = Stick {},
+    /// Seconds after the hand let go before it turns by itself, and as long again until it does so fully.
+    wait: f64 = 0.6,
+    /// Slower than this, in metres a second, `behind` turns it less.
+    slow: f64 = 1.0,
+    /// Seconds in which half of a recoil has gone back.
+    settle: f64 = 0.08,
+    axes: axes.Axes = axes.HOME,
+    /// Which way it stands: turned by nothing where the world's up is up. `stand` sets it.
+    base: quat.Quat[f64] = quat.Quat[f64] { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+    /// What a recoil has moved it by and has not gone back.
+    kicked: [2]f64 = [0.0; 2],
+    // Seconds since the hand turned it, and for which a stick has been at its edge.
+    idle: f64 = 1e9,
+    edge: f64 = 0.0,
+    // What it turns by itself with, and the way that was wanted last.
+    own: spring.Spring[[2]f64] = spring.Spring[[2]f64] { at: [0.0; 2], speed: [0.0; 2], goal: [0.0; 2] },
+    turning: bool = false,
+    went: ?f64 = null,
+}
+
+// How much of 1 a second has come about from 0 to `t`, for what begins at `start` and is whole `over` later.
+fn risen(t: f64, start: f64, over: f64) -> f64 {
+    let x = t - start
+    if x <= 0.0 { return 0.0 }
+    return if x < over { x * x / (2.0 * over) } else { x - over * 0.5 }
+}
+
+// `x` moved by `d` toward a limit that is `left` away, less and less within `soft` of it.
+fn nearing(left: f64, d: f64, soft: f64) -> f64 {
+    if left <= 0.0 { return 0.0 }
+    if soft <= 0.0 { return math.min(d, left) }
+    let free = math.clamp(left - soft, 0.0, d)
+    let rest = left - free
+    return free + rest * -math.expm1(-(d - free) / soft)
+}
+fn limited(x: f64, d: f64, least: f64, most: f64, soft: f64) -> f64 {
+    let moved = if d > 0.0 { x + nearing(most - x, d, soft) } else { x - nearing(x - least, -d, soft) }
+    return math.clamp(moved, least, most)
+}
+
+/// Turned by hand: radians to the right and up. What `move` and `push` do in the end, for any other device.
+up fn Look.hand(l: *Look, by: [2]f64) {
+    if by == [0.0; 2] || !math.all(math.is_finite(by)) { return }
+    l.idle = 0.0
+    l.turning = false
+    l.went = null
+    var left = by
+    loop i in 0..2 {
+        // Pulling against a recoil takes that back first: it will not come back twice.
+        if left[i] * l.kicked[i] < 0.0 {
+            let took = math.copysign(math.min(math.abs(left[i]), math.abs(l.kicked[i])), left[i])
+            l.kicked[i] += took
+            left[i] -= took
+        }
+    }
+    let s = l.sides
+    l.side = if s == null { angle.wrap(l.side + left.x) } else { limited(l.side, left.x, s.x, s.y, l.soft) }
+    l.high = limited(l.high, left.y, l.least, l.most, l.soft)
+}
+
+/// By a mouse: counts to the right and down since the last time, as Windows gives them. No time is asked for, since a
+/// count is a way and not a speed.
+up fn Look.move(l: *Look, counts: [2]f64) {
+    l.hand([if l.invert[0] { -counts.x } else { counts.x } * l.rate, if l.invert[1] { counts.y } else { -counts.y } * l.rate])
+}
+
+/// By a stick held so for `dt`: -1 to 1 to the right and up.
+up fn Look.push(l: *Look, stick: [2]f64, dt: f64) {
+    let (s, far) = (&l.stick, math.norm(stick))
+    if !(far > s.dead) || !(dt > 0.0) || math.is_inf(far) {
+        l.edge = 0.0
+        return
+    }
+    let share = math.min(1.0, (far - s.dead) / math.max(1e-9, s.full - s.dead))
+    let before = l.edge
+    l.edge = if share >= 1.0 { l.edge + dt } else { 0.0 }
+    let more = if l.edge > 0.0 { s.more * (risen(l.edge, s.after, s.rise) - risen(before, s.after, s.rise)) } else { 0.0 }
+    let by = stick / far * s.speed * (math.pow(share, s.curve) * (dt + more))
+    l.hand([if l.invert[0] { -by.x } else { by.x }, if l.invert[1] { -by.y } else { by.y }])
+}
+
+/// The turn of the camera.
+up fn Look.turn(l: *Look) -> quat.Quat[f64] {
+    return l.base.mul(l.axes.aim(l.side + l.kicked.x, math.clamp(l.high + l.kicked.y, l.least, l.most), 0.0))
+}
+
+/// The way it looks, and the way along the ground, one long.
+up fn Look.ahead(l: *Look) -> [3]f64 { return l.turn().rotate(l.axes.ahead.unit[f64]()) }
+up fn Look.flat_ahead(l: *Look) -> [3]f64 { return l.base.mul(l.axes.aim(l.side, 0.0, 0.0)).rotate(l.axes.ahead.unit[f64]()) }
+
+/// The way along the ground a stick pushes as one sees it, as long as the push is: to the right and up on the stick are to
+/// the right and ahead.
+up fn Look.walk(l: *Look, stick: [2]f64) -> [3]f64 {
+    return l.base.mul(l.axes.aim(l.side, 0.0, 0.0)).rotate(l.axes.right.unit[f64]() * stick.x + l.axes.ahead.unit[f64]() * stick.y)
+}
+
+// The two angles of a way, as `side` and `high` count them.
+fn Look.angles(l: *Look, way: [3]f64) -> [2]f64 {
+    let v = l.base.conj().rotate(way)
+    let (x, y, z) = (math.dot(v, l.axes.right.unit[f64]()), math.dot(v, l.axes.above.unit[f64]()), math.dot(v, l.axes.ahead.unit[f64]()))
+    let flat = math.hypot(x, z)
+    return [if flat > 0.0 { math.atan2(x, z) } else { l.side }, math.atan2(y, flat)]
+}
+
+/// At once to look along `way`, as on a spawn, within its limits.
+up fn Look.face(l: *Look, way: [3]f64) {
+    let a = l.angles(way)
+    if !math.all(math.is_finite(a)) || way == [0.0; 3] { return }
+    let s = l.sides
+    l.side = if s == null { a.x } else { math.clamp(a.x, s.x, s.y) }
+    l.high = math.clamp(a.y, l.least, l.most)
+    l.kicked = [0.0; 2]
+    l.turning = false
+    l.went = null
+}
+
+/// To the side by `by` at once, as a step for headsets, where a slow turn makes people ill.
+up fn Look.snap(l: *Look, by: f64) { l.hand([by, 0.0]) }
+
+/// Which way is up: on a wall, on a planet. What it looks at turns with it by the shortest way, so that walking round a
+/// planet turns no one's head.
+up fn Look.stand(l: *Look, above: [3]f64) {
+    let far = math.norm(above)
+    if !(far > 0.0) || !math.is_finite(far) { return }
+    let now = l.base.rotate(l.axes.above.unit[f64]())
+    l.base = quat.Quat.between(now, above).mul(l.base).normalize()
+}
+
+/// Turns by itself to look along `way`, softly, each frame that it is called; `way` may move. Not until `wait` seconds after
+/// the hand.
+up fn Look.toward(l: *Look, way: [3]f64, half_life: f64, dt: f64) {
+    if !(dt > 0.0) { return }
+    l.idle += dt
+    let a = l.angles(way)
+    if l.idle <= l.wait || !math.all(math.is_finite(a)) || way == [0.0; 3] {
+        l.turning = false
+        return
+    }
+    let here = [l.side, l.high]
+    if !l.turning { l.own = spring.Spring[[2]f64] { at: here, speed: [0.0; 2], goal: [l.side + angle.wrap(a.x - l.side), a.y] } }
+    l.turning = true
+    // It goes on the way round it began, though the goal cross behind, until that is by far the longer one.
+    var goal = [l.own.goal.x + angle.wrap(a.x - l.own.goal.x), a.y]
+    let round = goal.x - l.own.at.x
+    if math.abs(round) > math.PI * 1.25 {
+        let turn = math.copysign(math.TAU, round)
+        goal.x -= turn
+        l.own.goal.x -= turn
+    }
+    // Softer while the wait is just over.
+    let grown = if l.wait > 0.0 { math.min(1.0, (l.idle - l.wait) / l.wait) } else { 1.0 }
+    let to = l.own.step(goal, spring.Soft { half_life: half_life / math.max(grown, 0.05) }, dt)
+    let s = l.sides
+    l.side = if s == null { angle.wrap(to.x) } else { math.clamp(to.x, s.x, s.y) }
+    l.high = math.clamp(to.y, l.least, l.most)
+}
+
+/// Turns by itself, to the side only, until it is behind what goes at `velocity`. What comes straight toward the camera does
+/// not turn it, and what goes slower than `slow` turns it less. Not until `wait` seconds after the hand.
+up fn Look.behind(l: *Look, velocity: [3]f64, half_life: f64, dt: f64) {
+    if !(dt > 0.0) { return }
+    let before = l.idle
+    l.idle += dt
+    let up_way = l.base.rotate(l.axes.above.unit[f64]())
+    let flat = velocity - up_way * math.dot(velocity, up_way)
+    let speed = math.norm(flat) / l.axes.metre
+    if !(speed > 0.0) || !math.is_finite(speed) || l.idle <= l.wait {
+        l.went = null
+        return
+    }
+    let now = l.angles(flat).x
+    let last = l.went
+    let goal = if last == null { now } else { last + angle.wrap(now - last) * 0.5 }
+    l.went = now
+    // Turned at a rate that goes by the sine of the angle: its half's tangent halves in every half-life, whatever the steps.
+    let time = math.min(1.0, speed / math.max(1e-9, l.slow)) * if l.wait > 0.0 { risen(l.idle, l.wait, l.wait) - risen(before, l.wait, l.wait) } else { dt }
+    let off = angle.wrap(l.side - goal)
+    let left = 2.0 * math.atan(math.tan(off * 0.5) * math.exp2(-time / math.max(half_life, 1e-9)))
+    let to = l.side + (left - off)
+    let s = l.sides
+    l.side = if s == null { angle.wrap(to) } else { math.clamp(to, s.x, s.y) }
+}
+
+/// A recoil: at once by so much, to the side and up. It goes back by `recover` but for what the hand has pulled back.
+up fn Look.kick(l: *Look, by: [2]f64) { if math.all(math.is_finite(by)) { l.kicked += by } }
+
+/// Each frame, where there are recoils.
+up fn Look.recover(l: *Look, dt: f64) {
+    if !(dt > 0.0) || l.kicked == [0.0; 2] { return }
+    l.kicked = spring.damp(l.kicked, [0.0; 2], l.settle, dt)
+    if math.norm(l.kicked) < 1e-7 { l.kicked = [0.0; 2] }
+}
+
+/// The way a stick pushes over cuts: it goes on meaning what it meant before the view leapt until it is let go, so that no
+/// one turns about in a doorway.
+up type Held = { last: f64 = 0.0, held: ?f64 = null }
+
+/// As `Look.walk`. `cut` is whether the view has just leapt.
+up fn Held.walk(h: *Held, l: *Look, stick: [2]f64, cut: bool) -> [3]f64 {
+    let pushed = math.norm(stick) > l.stick.dead
+    if !pushed { h.held = null } else if cut && h.held == null { h.held = h.last }
+    let was = h.held
+    let side = if was == null { l.side } else { was }
+    h.last = l.side
+    return l.base.mul(l.axes.aim(side, 0.0, 0.0)).rotate(l.axes.right.unit[f64]() * stick.x + l.axes.ahead.unit[f64]() * stick.y)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test let ALL = [axes.GLTF, axes.UNITY, axes.UNREAL, axes.BLENDER]
+
+test "right is right and up is up, in every convention" {
+    loop a in ALL[..] {
+        var l = Look { axes: a }
+        l.move([100.0, 0.0])
+        assert(math.dot(l.ahead(), a.right.unit[f64]()) > 0.0 && math.abs(l.side - 0.22) < 1e-15)
+        l.move([0.0, -100.0])
+        assert(math.dot(l.ahead(), a.above.unit[f64]()) > 0.0)
+        l.face(a.ahead.unit[f64]() * -3.0)
+        assert(math.distance(l.ahead(), -a.ahead.unit[f64]()) < 1e-15)
+        assert(math.distance(l.walk([0.0, 1.0]), l.flat_ahead()) < 1e-15 && math.dot(l.walk([1.0, 0.0]), a.right.unit[f64]()) < -0.99)
+        l.invert = [true, true]
+        let before = l.high
+        l.move([0.0, -100.0])
+        assert(l.high < before)
+    }
+}
+
+test "limits, dead or soft, whatever the steps" {
+    var l = Look { sides: [-1.0, 0.5] }
+    l.hand([9.0, 9.0])
+    assert(l.side == 0.5 && l.high == 1.5)
+    l.soft = 0.3
+    l.side = 0.0
+    l.high = 0.0
+    var many = l
+    l.hand([0.6, -3.0])
+    loop _ in 0..100 { many.hand([0.006, -0.03]) }
+    assert(l.side < 0.5 && l.side > 0.4 && math.abs(l.side - many.side) < 1e-12 && math.abs(l.high - many.high) < 1e-12)
+    // Away from a limit it is as quick as ever.
+    let at = l.side
+    l.hand([-0.1, 0.0])
+    assert(math.abs(at - l.side - 0.1) < 1e-15)
+    l.hand([math.NAN, 0.0])
+    assert(math.is_finite(l.side))
+}
+
+test "a stick turns alike at every rate" {
+    var end = [0.0; 3]
+    loop k, rate in [30, 60, 240][..] {
+        var l = Look { stick: Stick { more: 0.5 } }
+        loop _ in 0..rate / 2 { l.push([0.8, 0.7], 1.0 / rate as f64) }
+        l.push([0.05, 0.05], 0.1)
+        end[k] = l.side
+    }
+    assert(math.abs(end[0] - end[1]) < 1e-13 && math.abs(end[0] - end[2]) < 1e-13 && end[0] > 1.0)
+    var slow = Look {}
+    slow.push([0.3, 0.0], 0.1)
+    assert(slow.side > 0.0 && slow.side < 0.05 && slow.high == 0.0)
+}
+
+test "it turns by itself, but not against the hand" {
+    var end = [[0.0; 2]; 3]
+    loop k, rate in [30, 60, 240][..] {
+        let dt = 1.0 / rate as f64
+        var l = Look {}
+        l.hand([2.9, 0.3])
+        loop i in 0..rate * 3 {
+            // Behind it to the left: the short way is through the back.
+            l.toward([-1.0, -0.2, -3.0], 0.2, dt)
+            if i == rate / 2 { assert(l.side == 2.9) }
+        }
+        end[k] = [l.side, l.high]
+        let want = math.normalize([-1.0, -0.2, -3.0])
+        assert(math.distance(l.ahead(), want) < 0.01)
+        l.hand([0.1, 0.0])
+        let held = l.side
+        l.toward([0.0, 0.0, 1.0], 0.2, dt)
+        assert(l.side == held)
+    }
+    assert(math.distance(end[0], end[2]) < 0.01)
+}
+
+test "behind a walker, whatever the steps, and not where one comes toward it" {
+    var end = [0.0; 3]
+    loop k, rate in [30, 60, 240][..] {
+        var l = Look { side: 2.0 }
+        loop i in 0..rate * 2 {
+            let t = (i + 1) as f64 / rate as f64
+            l.behind([math.sin(t) * 4.0, 1.0, math.cos(t) * 4.0], 0.3, 1.0 / rate as f64)
+        }
+        end[k] = l.side
+    }
+    assert(math.abs(end[0] - end[2]) < 2e-3 && math.abs(end[1] - end[2]) < 1e-3)
+    var l = Look {}
+    loop _ in 0..100 { l.behind([0.0, 0.0, -4.0], 0.3, 0.02) }
+    assert(l.side == 0.0)
+}
+
+test "a recoil goes back but for what the hand took" {
+    var l = Look {}
+    l.kick([0.0, 0.1])
+    assert(math.asin(l.ahead().y) > 0.099)
+    l.hand([0.0, -0.06])
+    loop _ in 0..200 { l.recover(0.01) }
+    assert(l.high == 0.0 && l.kicked == [0.0; 2])
+    l.kick([0.0, 0.1])
+    l.hand([0.0, -0.15])
+    loop _ in 0..200 { l.recover(0.01) }
+    assert(math.abs(l.high + 0.05) < 1e-15)
+}
+
+test "round a planet and over a cut" {
+    var l = Look { side: 0.4, high: 0.2 }
+    loop i in 0..401 {
+        let t = i as f64 / 400.0 * math.TAU
+        l.stand([math.sin(t), math.cos(t), 0.0])
+        // It never tips against the ground under it.
+        assert(math.abs(math.dot(l.ahead(), [math.sin(t), math.cos(t), 0.0]) - math.sin(0.2)) < 1e-12)
+    }
+    assert(l.base.angle(quat.Quat.still[f64]()) < 1e-6)
+    var h = Held {}
+    var m = Look {}
+    let way = h.walk(&m, [0.0, 1.0], false)
+    m.face([0.0, 0.0, -1.0])
+    assert(h.walk(&m, [0.0, 1.0], true) == way && h.walk(&m, [0.1, 0.9], false).z > 0.8)
+    _ = h.walk(&m, [0.0, 0.0], false)
+    assert(h.walk(&m, [0.0, 1.0], false).z < -0.99)
+}

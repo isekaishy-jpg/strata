@@ -1,0 +1,137 @@
+//! Shaking: a blow, a blast that comes later the further off it is, the hum of an engine.
+//!
+//!     hit.add(0.4)                                    // from 0 to 1; several add up to 1 and no further
+//!     hit.blow(pose.seen(bomb), 0.8, 40.0, 340.0)     // felt within 40 m, at the speed of sound
+//!     let seen = pose.nudged(hit.step(dt).scaled(comfort.shake))
+//!
+//! What is shown goes by the square of `amount`, which falls evenly to 0: small blows stay small, and all end gently. It
+//! turns more than it moves, since moving shows only where something is near.
+
+use std.math
+use kit.math.spring
+use kit.math.wiggle
+use kit.camera.nudge
+
+// A blast on its way: in how long, how strong, and which way it pushes.
+type Wait = { left: f64 = 0.0, amount: f64 = 0.0, way: [3]f64 = [0.0; 3] }
+
+up type Shake = {
+    /// How much there is now, from 0 to 1, and by how much less a second later.
+    amount: f64 = 0.0,
+    fade: f64 = 1.4,
+    /// What never ends: an engine, a quake. From 0 to 1 as `amount` is.
+    hum: f64 = 0.0,
+    /// About how many times a second it goes to and fro.
+    rate: f64 = 14.0,
+    /// How rough it is: 1 is smooth, and each more adds one twice as quick and half as large.
+    layers: i64 = 2,
+    /// How far it goes when there is all of it: to the right, up and ahead in the world's lengths; and turned to the
+    /// right, up, and leaning, in radians.
+    at: [3]f64 = [0.05, 0.05, 0.02],
+    turn: [3]f64 = [0.035, 0.035, 0.05],
+    /// How far a blast right beside pushes, in the world's lengths, and the seconds until it is furthest.
+    push: f64 = 0.12,
+    push_time: f64 = 0.05,
+    seed: u64 = 1,
+    time: f64 = 0.0,
+    pushed: spring.Spring[[3]f64] = spring.Spring[[3]f64] { at: [0.0; 3], speed: [0.0; 3], goal: [0.0; 3] },
+    waits: [8]Wait = [Wait {}; 8],
+}
+
+/// Shaken by `amount` more, up to 1 in all.
+up fn Shake.add(s: *Shake, amount: f64) { if amount > 0.0 { s.amount = math.min(1.0, s.amount + amount) } }
+
+/// A blast at `seen`, to the camera's right, above and ahead (`Pose.seen`): felt less with the distance and not at all from
+/// `reach` on, later by the time its wave takes at `wave` lengths a second (`math.INF`: at once), and pushing away from
+/// it. Of more than eight on their way at once the weakest are lost.
+up fn Shake.blow(s: *Shake, seen: [3]f64, strength: f64, reach: f64, wave: f64) {
+    let far = math.norm(seen)
+    if !(far < reach) || !(strength > 0.0) { return }
+    let amount = math.min(1.0, strength * (1.0 - far / reach))
+    var least = 0
+    loop i in 1..s.waits.len { if s.waits[i].amount < s.waits[least].amount { least = i } }
+    if s.waits[least].amount >= amount { return }
+    s.waits[least] = Wait { left: far / wave, amount, way: if far > 0.0 { seen / -far } else { [0.0; 3] } }
+}
+
+/// `dt` later: what to lay over the pose.
+up fn Shake.step(s: *Shake, dt: f64) -> nudge.Nudge {
+    if dt > 0.0 && math.is_finite(dt) {
+        s.amount = math.max(0.0, s.amount - s.fade * dt)
+        s.time += dt * s.rate
+        loop i in 0..s.waits.len {
+            let w = &s.waits[i]
+            if w.amount == 0.0 { continue }
+            w.left -= dt
+            if w.left > 0.0 { continue }
+            s.add(w.amount)
+            // As a landing pushes a body: furthest after `push_time`.
+            s.pushed.speed += w.way * (s.push * w.amount * math.E / math.max(1e-3, s.push_time))
+            s.waits[i] = Wait {}
+        }
+        _ = s.pushed.step([0.0; 3], spring.Soft { half_life: s.push_time * 1.6783469900166605 }, dt)
+    }
+    let much = math.min(1.0, s.amount * s.amount + s.hum * s.hum)
+    if much == 0.0 { return nudge.Nudge { at: s.pushed.at } }
+    let w = wiggle.rough[[6]f64](s.seed, s.time, math.max(1, s.layers)) * much
+    return nudge.Nudge { at: s.pushed.at + s.at * [w[0], w[1], w[2]], turn: s.turn * [w[3], w[4], w[5]] }
+}
+
+/// The same with the turn such that what is `reach` ahead stays in the middle of the screen: for a player who aims. The
+/// lean stays.
+up fn aimed(n: nudge.Nudge, reach: f64) -> nudge.Nudge {
+    let left = math.max(reach - n.at.z, 1e-3)
+    let side = math.atan2(-n.at.x, left)
+    return nudge.Nudge { at: n.at, turn: [side, math.atan2(-n.at.y, math.hypot(left, n.at.x)), n.turn.z], field: n.field }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "it stays within what was said, ends, and is the same at every rate" {
+    var end = [nudge.Nudge {}; 3]
+    loop k, rate in [30, 60, 240][..] {
+        var s = Shake {}
+        s.add(0.7)
+        s.add(0.9)
+        assert(s.amount == 1.0)
+        loop i in 0..rate {
+            let n = s.step(1.0 / rate as f64)
+            if i == rate / 5 - 1 { end[k] = n }
+            assert(math.all(math.le(math.abs(n.at), s.at)) && math.all(math.le(math.abs(n.turn), s.turn)))
+        }
+        assert(s.step(0.01) == nudge.Nudge {})
+    }
+    assert(math.distance(end[0].turn, end[2].turn) < 1e-13 && math.norm(end[0].turn) > 0.0)
+    var h = Shake { hum: 0.3 }
+    loop _ in 0..1000 { _ = h.step(0.01) }
+    assert(math.norm(h.step(0.01).turn) > 0.0)
+}
+
+test "a blast comes late, pushes away, and is less further off" {
+    var s = Shake {}
+    s.blow([34.0, 0.0, 0.0], 1.0, 100.0, 340.0)
+    loop _ in 0..9 { assert(s.step(0.01) == nudge.Nudge {}) }
+    _ = s.step(0.01)
+    var furthest = 0.0
+    loop _ in 0..40 { _ = s.step(0.01) furthest = math.min(furthest, s.pushed.at.x) }
+    assert(math.abs(furthest + 0.12 * 0.66) < 0.004)
+    var far = Shake {}
+    far.blow([0.0, 0.0, 99.0], 1.0, 100.0, math.INF)
+    far.blow([0.0, 0.0, 100.0], 1.0, 100.0, math.INF)
+    far.blow([math.NAN, 0.0, 0.0], 1.0, 100.0, math.INF)
+    _ = far.step(0.001)
+    assert(far.amount < 0.02)
+    loop i in 0..20 { far.blow([0.0, 0.0, 1.0], 0.01 * i as f64, 100.0, 1.0) }
+    loop w in far.waits[..] { assert(w.amount > 0.11) }
+}
+
+test "aimed, the middle of the screen stays" {
+    let n = aimed(nudge.Nudge { at: [0.2, -0.1, 0.05], turn: [1.0, 1.0, 0.1] }, 8.0)
+    // The way from the moved eye to the place 8 ahead.
+    let way = math.normalize([0.0, 0.0, 8.0] - n.at)
+    let (sx, cx) = math.sin_cos(n.turn.x)
+    let (sy, cy) = math.sin_cos(n.turn.y)
+    assert(math.distance([sx * cy, sy, cx * cy], way) < 1e-15 && n.turn.z == 0.1)
+}

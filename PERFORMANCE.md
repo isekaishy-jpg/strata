@@ -372,6 +372,9 @@ Slowdowns found against Strata 1.8.0, from 2026-12-18: in the compiler and its t
 
 - [ ] **114.** What is left of `std.math` behind the C runtime, at 1.9.0, ns a call, Strata's then C's: `atan` 13.6 and 6.2, `tanh` 10.7 and 7.1, `log10` 7.2 and 4.3, `log1p` 9.1 and 6.5, `fmod` 11.9 and 7.5, `tan` 12.6 and 10.2, `atan2` 18.9 and 16.8; `atan_f32` 12.0 and 5.3, `atan2_f32` 17.2 and 12.1, `pow_f32` 12.8 and 7.8, `ln_f32` 3.3 and 2.9. The rest are level or ahead (entry 58).
   - *Note:* taken out of entry 58 on 2026-12-22, from `tests/measure/results.jsonl`. Not looked into: some of it may be the price of answers nearer the true one and the same on every machine.
+  - *Note:* 2026-12-23, looked into, each cure tried in a scratch `std`. `atan_turn` and `atan32_turn` choose their row of the table by eight comparisons added up one after another; as one row, `words.popcnt(words.mask(ge([mn; 8], STEPS * mx)))`, ns before and after: `atan` 13.0 to 14.2 and 11.0, `atan2` 18.1 to 18.6 and 13.7, `atan_f32` 11.5 and 6.9, `atan2_f32` 17.3 to 18.1 and 9.8. `fmod` divides a bit at a time; where the exponents are fewer than 52 apart, `x - trunc(x / y) * y` by `fma`, and `y` added where that is below 0, is exact: 11.1 to 11.6 and 5.5 (C 7.3). All give the bits they gave over 6,000,000 made-up arguments each. (`ge` has to stand above them, and `fmod_64` below `fma_64`.) `tanh`, `log10`, `log1p` and `tan`: no cure found. One division for two in `tanh`, `log1p` and `atan` gains nothing; and they are nearer the true answer than C's: `tanh` 0.500 ulp at the worst and C's 0.854, `log10` 0.500 and 0.514, `tan` 0.75 and 0.82.
+  - *Note:* the cures are M441 (SPEED.md, section 1).
+  - *Note:* 2026-12-23 (M441): `fmod` 5.3, `atan` 11.3 and `atan2` 13.9, to the same bits as before. What is left is what the exactness costs: the tables and the steps of the others are needed for a last bit that is right.
 
 - [ ] **115.** `kit.synth.factory`'s 80 presets are code and not data, and any program that plays a score carries them all. `preset_by_index(idx)` is a chain of `if`s, each making a `Patch`; the number is known only when the program runs, so nothing can be left out. In `instrument_bench`, which reads its instruments from files, it is the largest function: 91,328 bytes. With it emptied, in a scratch copy, the program goes from 697,856 bytes to 596,480 and its build from 2,047 ms to 1,927.
   - *Note:* found 2026-12-22. Not fixed. It is reached through `lookup` in `kit/music/performance.str`, which makes the factory's patch first and then may put another in its place, and through `kit/synth/archive.str`. A constant table worked out by the compiler would be data with nothing to optimize; a program that wants no factory presets should not have to reach them.
@@ -400,7 +403,7 @@ Slowdowns found against Strata 1.8.0, from 2026-12-18: in the compiler and its t
     - A limit, half the machine's memory or `--max-memory` (`src/memory.rs`).
   - *Note:* left out: letting go of trees early. The checker knows a node by its address, so an address must not be used twice while it runs. Every use of a name is still a `String` of its own.
 
-- [ ] **119.** A search by halving takes a jump at each step, which a processor guesses wrong half the time. `find_1024` 42.6 ns where Rust takes 7.6. In `if a[lo + half] <= key { lo = lo + half }` what is chosen is part of the next load's address, and `form_choices` leaves such an `if` a jump on purpose (`src/choices.rs`, `load_addresses`): where the jump is guessed right, the processor starts the next load early.
+- [x] **119.** A search by halving takes a jump at each step, which a processor guesses wrong half the time. `find_1024` 42.6 ns where Rust takes 7.6. In `if a[lo + half] <= key { lo = lo + half }` what is chosen is part of the next load's address, and `form_choices` leaves such an `if` a jump on purpose (`src/choices.rs`, `load_addresses`): where the jump is guessed right, the processor starts the next load early.
   - *Measured 2026-12-22*, the rule as it is and taken out (scratch), ns a search, some 10 of each the loop round it, two runs; keys at random, then one key again and again:
 
     | items of 8 bytes | at random: jump | choice | one key: jump | choice |
@@ -415,23 +418,26 @@ Slowdowns found against Strata 1.8.0, from 2026-12-18: in the compiler and its t
     - Leave the rule and make one exception: a loop that halves a length, where what is chosen is the place it goes on from. There the guess is mostly worth nothing, and what other loads gain from the rule is kept. The price is the last row, and the third where keys are alike. How large the table is cannot be seen when compiling.
     - In `std.algo`'s `lower_bound`, `upper_bound` and `binary_search`, the two items the next step may read asked for ahead as well (the compiler has `prefetcht0`), which might mend the last row. Not tried. It helps only what calls them: `std.trace`, `kit/anim/clip`, `kit/anim/root_motion` and `kit/data/spdx` halve by hand.
     - Nothing in the compiler: `lo += half & (0 - ((a[lo + half] <= key) as i64))` has no jump today, 21.9 ns where the `if` takes 50.0 at 1,024. But it is a second way to write an `if`, and has to be known.
+  - *Note:* 2026-12-23, gone over with the user and tried again; to be M443, after M442 (SPEED.md, sections 2 and 3). What costs `std.algo.lower_bound` most is not the jump: its comparison is called through a pointer. 1,000 numbers: 61 ns, 51 with the comparison named, 20 when `cmp(a, b) < 0` is one test as well. Of two ends (`lo`, `hi`) with no jump the gain is a third at best, and keys that come in order take twice as long; a length that halves takes a third of the time, and a quarter more at worst. Asking for the next items ahead gains 0 to 10%, and is left out.
+  - *Note:* done (M443): the searches of `std.algo` choose without a jump and the kits call them, 9.5 ns. Entry 162 has the rest.
 
-- [ ] **120.** A loop over whole numbers works one item at a time, where Rust for the same processors works 32 bytes. Ms, Strata and Rust v3: a million `i64` added up 500 times 184 and 101 (part of it is memory); one byte value counted in 16 MB twenty times, by the byte 158 and 28.7, by the word 34.8 and 16.4.
-  - *Note:* found 2026-12-22. Not fixed. It is allowed: the rule that the compiler never changes which values an operation combines, or in what order, is about floats (SPEC.md, "Floating point"), and whole numbers that wrap give the same bits in any order. `docs/math.md` says "`a + b + c` is `(a + b) + c`" without saying it means floats. `--debug` builds check each `+` and stay as they are.
+- [x] **120.** A loop over whole numbers works one item at a time, where Rust for the same processors works 32 bytes. Ms, Strata and Rust v3: a million `i64` added up 500 times 184 and 101 (part of it is memory); one byte value counted in 16 MB twenty times, by the byte 158 and 28.7, by the word 34.8 and 16.4.
+  - *Note:* found 2026-12-22. It is allowed: the rule that the compiler never changes which values an operation combines, or in what order, is about floats (SPEC.md, "Floating point"), and whole numbers that wrap give the same bits in any order. `docs/math.md` says "`a + b + c` is `(a + b) + c`" without saying it means floats. `--debug` builds check each `+` and stay as they are.
   - *Note:* 2026-12-23, with 1.10.0 and the layouts written in the other languages (`tests/measure/layouts_plain.*`). The widest gap is not in whole numbers but in floats kept side by side in a record, worked by a plain loop over the eight: `cull_block8_in` 20.8 ns where C, Rust and Zig for x86-64-v3 take 0.72 to 0.74, `particle_block8_in` 1.26 and 0.25, `particle_slices_in` 1.65 and 0.21 to 0.23 (Zig 1.07). Each of the eight is worked alone, so no sum changes its order and the rule about floats does not stand in the way; what does is that such loops store. Written on whole arrays the same work takes 2.38 and 0.24. Entry 89 is done, so nothing is waited for.
+  - *Note:* 2026-12-23, how many loops have the shape, which this entry asks: the innermost loops of the examples, Audio Studio, Ridgeline, `std` and the kits' tests, each once, looked at in a scratch compiler before addresses are stepped. 4,499, and 2,325 of them call something. Of the rest, those that read and write items side by side and hand nothing on: 32 read only and add up or count whole numbers, 90 store and take 4 to 64 turns known when compiling, 101 store at any length to places seen to be apart, 52 store where two arrays may lie over each other. They are in sound (converting samples, mixing, volume, the reverb's four lines), codecs, `code_points` and hashes. 124 walk records a field at a time, 21 add up floats, whose order may not change, 476 may leave early. What whole programs would gain is not known. By hand: a million `i64` summed by four rows of four 24.2 ms a hundred times where one at a time takes 36.2; a byte counted by `std.bytes.count_byte` 2.9 ms where the plain loop takes 30.9.
   - *To look at, the likeliest first:*
     - Entry 89 first, whose instructions this needs. Then `std.bytes.count_byte` and the like can go 32 bytes a step, and a program that counts has a quick way in the function it would use already.
     - Then a pass for the plainest loop alone: one block, a count going up by one, loads at that count, no store and no call, and one running total by `+`, `&`, `|` or `^`, or a count of a comparison; 32 bytes a step and the rest one by one. To be measured with it: what it adds to a program's size and a build's time, what a loop of few items loses, and how many loops of `std`, the kits and the examples have the shape, which is not known and decides whether it is worth having.
     - Loops that store are another matter, since two rows may lie over each other and each would need a test before it. Not proposed.
+  - *Note:* done (M445 to M447): a loop is worked as rows whatever its number of turns, and where two arrays may lie over each other that is asked before it. `count` takes 15.5 ms for 164, and C 27. Entries 165 and 166 have the rest.
 
----
-
-- [ ] **123.** `kit.anim.bake` `reduce_clip` takes time that grows with the square of a track's keys where they thin well. One joint turning steadily, thinned to 2 keys: 900 keys 62 ms, 1,800 keys 250 ms, 3,600 keys (two minutes at 30 a second) 1,061 ms, for one track of the many a rig has. For each key it tries as the end of a span it goes over every key between again.
+- [x] **123.** `kit.anim.bake` `reduce_clip` takes time that grows with the square of a track's keys where they thin well. One joint turning steadily, thinned to 2 keys: 900 keys 62 ms, 1,800 keys 250 ms, 3,600 keys (two minutes at 30 a second) 1,061 ms, for one track of the many a rig has. For each key it tries as the end of a span it goes over every key between again.
   - *Note:* found 2026-12-22 while the kits were gone over with the user. Not fixed. What might cure it: the end tried at doubling distances and then halved to, or Douglas and Peucker's way of cutting at the worst key; which keeps fewer keys is to be measured too.
+  - *Note:* 2026-12-23, cured in what takes its place, `kit.anim.clip.pack`, on the 1.10.0 compiler: the same 3,600 keys 1.2 ms, and a wave with a tremble 3.1 (10.1 before a span was first tried at sixteen of its keys). It cuts at the worst key, and then leaves out what turns out not to be needed. The old module goes when nothing uses it.
 
 - [x] **124.** Work on eight floats side by side falls apart into single ones in ordinary code, `src/wide.rs` refusing the group. Blending 64 joints, eight at a time: 465 ns, 115 with causes 1 and 2 cured in a trial build and cause 3 written around, 78 by hand in AVX2, the same bits. The causes, most costly first: **(1)** `let d = a[i] * b[i]` then `o[i] = d` in a loop whose pointers are stepped (`crate::stepped`): the note of the lanes is where `d` was made, before the stores, so `steady` asks from a store's address round the loop to the note, meets the step, and gives up; the group ends at its last store, not at the note. **(2)** Groups that share what they read, as the four of a quaternion's product: a later group is refused for an earlier one's store, since `start` counts the addresses its lanes share with it, where only its loads matter. **(3)** `[1.0; 8]` in an expression is filled by copies that double, and only its first element is seen to be 1.0 again, so the lanes differ; `1.0 / x` is wide. **(4)** `math.copysign` is not among `on_lanes`. **(5)** `[8]i16 as [8]f32` (`IntToFloat`) is not a kind of lane. (Until 2026-12-22 this said that a name alone was the cause: it is not, `d` stays wide where no pointer is stepped.)
   - What it costs, on the work `kit.anim` is to be built from, 64 joints, ns: blending two poses 650 to 790 where eight at a time by hand is 78; sampling a pose from 16-bit keys 910, by hand 89; turning a pose into matrices 1,200 to 1,820, by hand 330. One joint at a time in Strata: blending 690, matrices 1,130.
-  - *Note:* found 2026-12-22 while designing `kit.anim` (`kit/anim/DESIGN.md`), on the 1.9.7 compiler. By hand is AVX2 through `rustc`, with the same steps and no `fma`. Not fixed. What might cure it: an array of 4, 8 or 16 numbers that is only used whole kept as one value in one register from where it is worked out to its last use, as a float is, in place of being taken apart (`src/wide.rs` makes its groups from what is stored, block by block); then `copysign`, the casts between whole numbers and floats, and one lane read out, as wide instructions. Entry 78 names the first as what is left of the culling.
+  - *Note:* found 2026-12-22 while designing `kit.anim`, on the 1.9.7 compiler. By hand is AVX2 through `rustc`, with the same steps and no `fma`. Not fixed. What might cure it: an array of 4, 8 or 16 numbers that is only used whole kept as one value in one register from where it is worked out to its last use, as a float is, in place of being taken apart (`src/wide.rs` makes its groups from what is stored, block by block); then `copysign`, the casts between whole numbers and floats, and one lane read out, as wide instructions. Entry 78 names the first as what is left of the culling.
   - *Fixed:* 2026-12-22, on 1.9.8 (`src/wide.rs`). A group ends after its last store and each value is worked out where it is wanted: (1) one with a name at the note of its lanes, if every lane can be worked out there, else at the first store; (2) each load of eight is placed by itself, and only what is written among the bytes it reads holds it back; (3) `[x; n]` in an expression is one number used `n` times, and a named one of 2 to 16 floats is written item by item; (4) `copysign` is a lane operation; (5) so is a cast of 4, 8 or 16 `i8`, `u8`, `i16`, `u16` or `i32`s to floats. A record literal whose fields fill it is no longer cleared first.
   - *After,* ns, the same bits. 64 joints, eight at a time: blended 471 to 115 (by hand 78), sampled from 16-bit keys 866 to 116 (89), made matrices 1,783 to 619 (330). One at a time: matrices 1,100 to 690. Eight quaternion products 38.3 to 18.5, eight `copysign`s 3.95 to 1.02, eight `i16`s to `f32` 3.73 to 0.76. Whole programs: `camera_bench` 13% faster, `kit_bench` 13%, `anim_bench` 10%, culling eight boxes at a time 35%, the others unchanged. The code of 108 programs is 0.2% smaller, and they take as long to build.
   - *Left:* a cast of three numbers, or of `u32`, `i64` or `u64`, is made one number at a time; the matrices of eight joints take twice what they take by hand, each joint's products being apart; and records of 128 bytes given by value (entry 128). Held by `tests/arrays_in_registers.str`, `tests/codegen/arrays.str` and `tools/check/fuzz_arrays.py`, which made programs with every one of these; it found an old fault in `math.select`, fixed too (BUGS.md 423).
@@ -472,6 +478,9 @@ Slowdowns found against Strata 1.8.0, from 2026-12-18: in the compiler and its t
   - *Note:* 2026-12-22. The design is ROWS.md, section 8; built by M440.
   - *Fixed:* 2026-12-22, by M440, for the sizes with a side that fills a register: 0.76 ns a point turned, made of unit length and turned back, where one at a time is 1.79. Entry 153.
 
+- [ ] **161.** Two wide values taken apart from a tuple are kept in eight whole-number registers, and each use puts them back on the stack eight bytes at a time and reads thirty-two, which waits for the stores. `let (t, s) = ([k; 8], [1.0 - k; 8])`, both then given to a small function called in a loop of 128: 1,297 ns, where two `let`s take 117, the same bits (i5-9600K). It took sampling a clip from 134 ns to 480 (`kit.anim`'s `Clip.pose`). Without the call in between both take 108.
+  - *Note:* found 2026-12-23 building `kit.anim`. Not fixed; `Clip.pose` has two `let`s. What might cure it: the parts of a tuple that is made and taken apart in one statement given to the names as they are, without a tuple.
+
 ## Measured, with nothing to fix
 
 - **11.** `Deque.push_back` keeps pace with `Vec.push` (16 million pushes: 83 ms against 76 ms). Recorded as measured and not slow; `deque_grow` copies an item a step through a mask where two block copies would do, which these figures include.
@@ -510,7 +519,6 @@ Slowdowns found against Strata 1.8.0, from 2026-12-18: in the compiler and its t
 - **121.** The hints about matches (M419) cost a check nothing: `strata check` of `examples/synth_lab.str` 463 ms at 1.9.7 as committed and 457 after, `kit/ui/runtime.str` 245 and 246, `kit/openpbr/io.str` 82 and 83, the least of ten; `strata lint` within 4% of what it took, the least 78 ms and the most 423. The fixes made in `std`, the kits, the examples and the tests (325 hints, 10 left, which are in tests about matching and in `kit/model`) keep every program's size or take 512 bytes from it: 36 examples 6,351,872 bytes before and 6,350,336 after, the 19 compilers and interpreters written in Strata giving the same output byte for byte.
 
 - **122.** What finding a route costs (`kit/net/route.str`, M420), ns a request, 121 routes over 20 names, the best of nine, against trying each route in turn: `/api/orders/123456` 65 and 663, `/api/users` 60 and 625, `/api/issues/99/parts/7` 94 and 660, `/static/css/site.css` 37 and 416, a path no route has 37 and 622. Nothing is allocated. Most of it is the search among the 20 texts at one place, by halves over their lengths and bytes.
-
 - [x] **128.** Records of 128 bytes given and returned by value cost more than the work on them. A product of eight quaternions side by side (`{ x, y, z, w: [8]f32 }`): 18.6 ns by value, 4.2 by address, the arithmetic the same and all of it eight at a time. The arguments and the result are copied 16 bytes at a time and then read 32 at a time; a read that spans two writes still on their way cannot take its bytes from them, and waits until both are in the cache.
   - *Note:* 2026-12-22, what is left of entry 124, on an i5-9600K. That the wait is the cause is reasoned and not measured with the processor's counters. What might cure it: copying a record of 32 bytes or more 32 at a time where the processor has AVX; or giving the address of the caller's own where the function only reads its argument and nothing changes it meanwhile, which saves the copy as well.
 - *Fixed:* 2026-12-22. A record is copied 32 bytes at a time where that is how its numbers are worked: one that holds `[8]f32`, `[4]f64` or longer at a multiple of 32 (`TypeTable::worked_by_32`). The others still go by 16, for a copy of `[4][4]f32` by 32 would read across two writes and wait the same way. The least of 40 runs of 100,000: the product by value 17.3 to 9.6 ns, each from the last, where by address is 6.1; a sum of squares of eight quaternions, none from the last, 12.3 to 5.4; a `[4][4]f64` given and returned 7.0 to 5.5. In `anim_bench` 128 rigs of 128 joints 806 to 765 µs. Of 108 examples 11 are 512 to 2,560 bytes smaller, and none larger. That the wait was the cause is now measured: nothing but the width of the copies changed. Giving the address of the caller's own gains nothing on top (9.8 to 10.5 ns with the arguments passed by address by hand), so the compiler does not. What is left between 9.6 and 6.1 is the result, made in one place and copied to `q`, since `q` is read while it is made.
@@ -709,5 +717,101 @@ Slowdowns found against Strata 1.8.0, from 2026-12-18: in the compiler and its t
   - *Measured:* 2026-12-22, bytes of code: the byte stores alone 2,190 of Audio Studio's 1,270,855 and 383 of Ridgeline's 338,809; all three together 0.12 % (`bench_sieve`) to 0.43 % (`http_server`), 0.25 % of Audio Studio and 0.27 % of Ridgeline, counting one byte for each. Time was not measured.
   - *Found:* by having LLVM assemble what `strata disasm` prints for every program in `examples`, both builds: 91,579 different instructions that are not jumps, and each is the instruction LLVM writes for that text, 1,333 of them by other bytes (these and forms of the same length).
 
-- [ ] **156.** A build takes longer than at 1.9.7. A million generated lines, both versions in turn, five times each: 10.1 to 10.7 s then, 12.0 to 12.6 now (19% at their best), and 1,911 MB then, 2,076 now, the code the same size. `hello`, fifteen times each, 32.9 ms and 54.8 at the middle. Not yet taken apart. What has come since: every build writes a `.pdb` (M432), arrays of numbers go through the passes as one value (M438), each function's first error is kept (M436), and `std.bytes` uses `std.math` (entry 154), which is likely much of `hello` and none of the million lines.
-  - *Note:* 2026-12-23, the versions between, all with the `std` of 1.9.7, two builds each in turn, beside a Rails run, so to within about a second. Seconds: 1.9.7 10.4 and 11.5, 1.9.11 11.6 and 11.8, 1.9.12 12.4 and 13.0, 1.9.13 12.0 and 13.0, after M440 12.4 and 12.9, 1.10.0 13.2 and 13.4. The memory is sure: 1,913 MB up to 1.9.11 and 2,073 from 1.9.12 on, which is Wave 79's (the `.pdb` and the crash report's tables). Arrays worked whole (M438 to M440) add nothing that shows here.
+- [x] **156.** A loop whose number of turns is not known is never opened out, where C and Zig do four or eight turns to a jump. It is all that parts them on `same_word`, `find_word` and `bubble` (their loops are otherwise the same instructions); Rust does not either, and is level. Four turns to a jump written by hand, ms: `same_word` 3.65 to 2.37, `find_word` 5.77 to 4.23, `bubble` 11.0 to 9.7, and that only with the item before kept in a register as well, which alone makes it slower (14.9). It makes programs larger: 476 innermost loops that may leave early were counted (entry 120), and most take few turns. `std.bytes.find_byte` takes 1.28 where `find_word` takes 5.77.
+  - *Note:* the cure is M448 (SPEED.md, section 4.5).
+  - *Note:* done (M448, `src/opened.rs`): a loop that looks for something, of one block with one way out besides its end, asks once for four turns whether there are more. `find_word` 33.0 to 24.5 ms, `same_word` 55.4 to 42.0. `bubble` has another shape and is as it was. Entry 166 has the rest.
+
+- [x] **157.** Culling eight spheres at a time written on whole arrays takes 2.4 ns a sphere where C takes 0.74 (`cull_block8_arr_in`). Read in the code: the running least is written to the stack and read back for each plane, since the loop after reads it by an index; that loop goes over the eight one at a time; and the four numbers of each of six planes are read and spread again for every eight spheres. By hand in Strata: the last loop as `bits.popcnt(bits.mask(math.ge(least, 0.0)))`, 1.44; the planes spread before the loop and the six written out as well, 0.91. One sphere at a time (`cull_one_in`) 10.4, and 8.1 with the six tests written out, C 6.4: a loop of few turns known when compiling is not opened out where it may leave early. Rust takes 1.85 there since its planes are an array of six by type, so all may be read before any is asked about.
+  - *Note:* the cure is M444 and M445 (SPEED.md, sections 4.1 and 4.2).
+  - *Note:* done (M445): 0.98 ns, and 1.0 for the same written one sphere at a time over records of eight. Entry 165 has the rest.
+
+- [ ] **158.** `math.sin_cos` costs a `sin` and a `cos` one after the other: 66 ns, where `sin` takes 24 and `cos` 36 (`f64`, one after another, the loop's 4 taken off). It is written so (`return (sin(x), cos(x))`), and each finds the nearest quarter turn and what is left of the angle for itself, which is the same for both. Turns are made of such pairs: `Axes.aim`, of `kit.camera`'s `look`, takes 60 ns of the 95 there, and `kit.anim`, `kit.physics` and `quat.about` lean on them alike. What might cure it: the angle brought down once, then both sums, which must give the bits the two functions give, as the comment promises. Why `cos` takes half as long again as `sin` was not looked into.
+  - *Note:* found 2026-12-23, timing the camera kit (`examples/camera_bench.str`).
+
+- [ ] **159.** Three modules of `kit.math` are over the size `tests/measure/kit_math.str` allows them: `special.partial` 27,136 bytes for 26,624, `solve.program` 21,504 for 20,992, `curve.scattered` 38,912 for 37,888. The same with 1.10.0 as released, so it is no change of the kit since. What grew was not looked into.
+  - *Note:* found 2026-12-23, running the table for the camera kit. The limits are left as they are.
+
+- [ ] **160.** A small record worked out by a function and put in an array is written to the stack a number at a time and then carried over in one wide move, which must wait until the four stores have landed. `m.turn[j] = m.turn[q].mul(b)` for 64 quaternions of `f32`, each the parent of a later one, takes 896 ns; the same sums with each number stored into `m.turn[j]` by itself 300 ns, the same bits. Half of what `kit.anim`'s `to_model` took was this wait (1,731 ns, now some 650).
+  - *Note:* found 2026-12-23 building `kit.anim`. Not fixed; `Pose.to_model` stores number by number. What might cure it: a record whose fields are all known where it is copied stored field by field into its place, as one that never leaves the registers is, or its four numbers joined in a register before one store.
+
+- [ ] **164.** A number read from memory to stand in every lane of a row is loaded and then spread, `vmovss xmm3, [r10 + 8]` and `vbroadcastss xmm0, xmm3`, where `vbroadcastss xmm0, [r10 + 8]` does both. Spreading a register takes the one port that shuffles have (port 5 on Skylake), and from memory it takes none but the load's. In `kit.anim.skin` `deform`, a loop of `row * number`, 13 of the some 30 instructions a point that need that port are of this kind; the loop is held up there: 15.7 ns a point where its places alone, half its arithmetic, take 6.4.
+  - *Note:* found 2026-12-23 in the machine code of 1.10.0, i5-9600K. Not fixed. To be done where the number has no other use, for four and eight lanes, `f32` and `f64`.
+
+- [ ] **163.** What a comparison of rows says goes from the vector to a number, to bytes and back before `math.select` uses it, where anything stands between the two. In `let away = math.lt(d, 0.0)  let by = math.select(away, -t, t)`, eight `f32`: `vcmpps`, `vmovmskps`, `pdep`, `vmovq`, `vpmovzxbd`, `vcvtdq2ps`, `vcmpps`, `vblendvps`, where the first and the last would do; here it is only `-t` that is made between them. In `kit.anim.pose.mix` `blend`, 64 joints, that and the same for a mask used four times are 41 of 155 ns.
+  - *Note:* found 2026-12-23. Not fixed. The kit takes the sign by `math.copysign`, and works rows that need the mask apart from those that do not. 1.10.0, i5-9600K.
+
+- [x] **162.** What Wave 82 and the first of Wave 83 changed (M441 to M444). ns, 1.10.0 and after (i5-9600K).
+
+  | M441, a call | before | after |
+  |---|---|---|
+  | `math.fmod` | 11.6 | 5.3 |
+  | `math.atan`, of `f32` | 13.6, 11.8 | 11.3, 7.3 |
+  | `math.atan2`, of `f32` | 18.8, 17.5 | 13.9, 10.3 |
+  | noise with `fast_lerp`: `value2`, `perlin2`, `perlin3` | 26.4, 46.4, 120.3 | 13.1, 37.4, 95.4 |
+
+  | M442, sorting by a named function, an item | before | after |
+  |---|---|---|
+  | 1,000 `i64` (33 written by hand) | 46 | 35 |
+  | 100,000 `i64` | 75 | 56 |
+  | records of 32 bytes | 70 | 53 |
+
+  | M443, a search by halving | before | after |
+  |---|---|---|
+  | `std.algo`, keys at random: 10 numbers, 1,000, 16,000, 130,000 | 21, 58, 81, 114 | 7, 12, 21, 43 |
+  | the same, 4,000,000 numbers, most of it memory | 361 | 327 |
+  | 1,000 records of 24 bytes | 64 | 18 |
+  | `find_1024` of `tests/measure/kernels.str` | 43.1 | 9.5 |
+  | a letter's class (`kit/text/grapheme.str`), at random | 33.9 | 18.0 |
+  | a draw by weight (`kit/random/bag.str`) | 35.1 | 8.3 |
+  | `Roaring.contains` | 100.8 | 57.9 |
+
+  | M444, loops of a few known turns | before | after |
+  |---|---|---|
+  | `cull_one`, six planes, left at the first that is missed | 11.9 | 8.5 |
+  | `cull_block8_mask`, on rows | 1.40 | 0.86 |
+  | `cull_block8_arr` | 2.53 | 1.80 |
+  | `cull_kit_one`, `cull_kit_box8` | 1.95, 1.89 | 1.61, 1.34 |
+  | `record_equal`, `a[i] == a[i + 1]` | 1.46 | 1.20 |
+
+  The one that is slower: a record searched for by a key asked for again and again among 16,000, 23.8 to 27.9, since a jump always guessed right costs nothing and a choice always waits. The examples together are 1.1% smaller (18,997,248 to 18,792,448 bytes); the most any grew is 1,536 bytes. A record of which a function reads some fields loads only those, which is part of it.
+
+- [x] **165.** What M445 changed: a loop of a known number of turns, 4 to 64, worked as rows. ns an item, M444 and after (i5-9600K).
+
+  | | M444 | M445 | C |
+  |---|---|---|---|
+  | `cull_block8`, eight spheres to a record | 21.0 | 1.0 | |
+  | `cull_block8_arr`, the same by whole arrays | 1.73 | 0.98 | 0.91 |
+  | `particle_block8` | 1.30 | 0.31 | |
+
+  The other layouts are as they were, and so are sha256 (5.56 ns a byte), sha512 (2.73), mp3 (61 ns a frame) and `StereoReverb` (44 ns a sample), where a place comes out of a table or each item wants the one before. The examples together are 0.04% smaller; the most any grew is 512 bytes. Small calls are written into a loop before it is written out turn by turn, so a loop with `math.min` in it is rows too.
+
+- [x] **166.** What M446, M447 and M448 changed: loops of any number of turns worked as rows, two rows that may lie over each other asked about once, and searches of four turns to a question. M444 or M447 and after (i5-9600K).
+
+  | M446 and M447 | before | after | C |
+  |---|---|---|---|
+  | `sum_i64`, ms | 220 | 138 | 100 |
+  | `count`, `count_random`, ms | 164 | 15.5 | 27 |
+  | `particle_slices`, ns | 1.79 | 0.29 | 0.21 |
+  | `mix_pcm_frames_f32`, ns a sample | 0.41 | 0.10 | |
+  | volume of `f32`, from one place to another and in place | 0.30, 0.29 | 0.085, 0.063 | |
+  | `clip_samples_f32` | 1.16 | 0.11 | |
+  | `i16` to `f32` | 0.47 | 0.083 | |
+
+  Volume of `i16` and `i32` (0.93), clipping to `i16` and `i32` (0.70) and `f32` to `i16` (2.56) are as they were: their `i64` between has no row to go in, or no instruction. `sum_i64` is mostly reading memory, and is timed here on a machine at work; C's numbers are those of docs/benchmarks.md.
+
+  | M448 | before | after | C |
+  |---|---|---|---|
+  | `find_word`, ms | 33.0 | 24.5 | 19.4 |
+  | `same_word`, ms | 55.4 | 42.0 | 38.4 |
+  | `str.starts_with`, ns, 60 and 4,000 bytes | 23.1, 998 | 14.7, 852 | |
+  | a record looked for among 16 by a number, ns | 4.4 | 3.7 | |
+  | `==` of texts of 3, 24 and 60 bytes, ns | 2.3, 3.3, 4.1 | 2.5, 2.7, 3.7 | |
+
+  A search over in a turn or two costs 0.2 to 0.6 ns more, which is what asking first takes: `starts_with` of 12 bytes 4.6 and 5.1. A loop that goes on from where another came to is left, since it has little to do: opened as well, `==` of 12 bytes took 3.3 for 2.7. The examples together are 0.55% larger by the first two and 0.59% by the third.
+
+- [ ] **167.** **A loop over a slice of records or choices copies each item to the frame and waits to read it back** where the item holds arrays: `loop s in shapes[..] { t += match s { Ball(c, r) => math.norm(P - c) - r, .. } }`, 36 bytes an item, takes 10.2 ns where `match shapes[i]` with the same arms takes 1.8; a record of 36 bytes, `math.dot(s.at - P, s.half) - s.r`, 9.3 by item and 1.5 by index, and 11.9 taken apart by a pattern first. The copy is written 16, 16 and 4 bytes at a time and an array in it is read 16 bytes from 4 on, across two of those writes, which cannot be handed on from them, so the read waits until they have landed. With two `f32` for what the arrays hold there is nothing to see (1.0 and 1.1). The same in 1.10.0. Entry 45 read an item where it lies for other bodies.
+  - *Note:* found 2026-12-23, looking for what the newer parts of the language cost together (i5-9600K, 4,096 items).
+  - *Note:* 2026-12-23. It is not the loop: `let s = xs[i]`, the record given by value and a record given back cost the same 9.1 to 10.6 ns, where by index or by address is 1.56. The pass that splits a record into registers (`src/opt.rs`) wants each load and store at a multiple of its own length, so a `[4]f32` at byte 20 leaves the whole record in the frame; with both arrays first in the record every spelling takes 1.6. Tried on a copy of the source, a row asked only to lie at a multiple of its number's length: every spelling 1.5 to 1.6, the choice by item 10.2 to 1.8, 108 examples the same size, six test files passing in both builds. Not cured by it: a record over 64 bytes, which the pass does not take (84 bytes: 9.6 by item, 2.1 by index), and `let Rec { at, r, half } = s`, 12.1. Not in the compiler yet.
+
+- [ ] **168.** **`kit.audio` takes ten times as long as it needs to make a mono sound stereo**: `apply_mono_in_f32` (`kit/audio/channels.str`) looks up each output channel's place in the map again for every frame, 6.1 ns a frame, where a plain loop that writes both sides and applies the volume as well takes 0.60. It is most of what a mono voice that is neither pitched nor placed costs: 373 µs for a second of sound at 48 kHz, and 66 for a stereo one, which has twice the data.
+  - *Note:* found 2026-12-23, surveying the kit (i5-9600K, 256 voices of 480 frames a block, release). What the map says is the same for every frame, so it can be asked once before the loop, with a loop of its own for two channels. To be done with the kit's rework.

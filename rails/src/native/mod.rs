@@ -7,7 +7,7 @@
 //! less exact than `memory`.
 
 use std::hash::{Hash, Hasher};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -110,9 +110,73 @@ struct Ran {
     err: String,
 }
 
-fn run_exe(exe: &Path, dir: &Path, args: &[String], env: &[(&str, String)], stdin: Option<String>, limit: Duration) -> Ran {
+/// Copy what `from` gives to `to` as it comes, and give all of it back.
+fn pass_on(mut from: impl Read, mut to: Option<impl Write>) -> Vec<u8> {
+    let mut all = Vec::new();
+    let mut b = [0; 4096];
+    while let Ok(n @ 1..) = from.read(&mut b) {
+        all.extend_from_slice(&b[..n]);
+        if let Some(to) = &mut to {
+            let _ = to.write_all(&b[..n]).and_then(|()| to.flush());
+        }
+    }
+    all
+}
+
+/// The start of what rails' `std` says when it stops the program.
+const STOPS: [&str; 2] = ["rails native: the program ", "rails compiled: the program "];
+/// What it says besides: a block never freed, and what it does not check.
+const LEAK: &str = "rails leak: ";
+const NOTE: &str = "rails note: ";
+
+/// A program's errors as they come, a line at a time, without what rails' `std` says among them:
+/// that is the report's to tell.
+struct Errors {
+    line: Vec<u8>,
+    stopped: bool,
+}
+
+impl Write for Errors {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        for part in b.split_inclusive(|c| *c == b'\n') {
+            self.line.extend_from_slice(part);
+            if part.ends_with(b"\n") {
+                self.say();
+            }
+        }
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Errors {
+    fn say(&mut self) {
+        let line = std::mem::take(&mut self.line);
+        let find = |lead: &str| line.windows(lead.len()).position(|w| w == lead.as_bytes());
+        let stop = STOPS.iter().filter_map(|l| find(l)).min();
+        // The program may have written the start of the line.
+        let own = [stop, find(LEAK), find(NOTE)].into_iter().flatten().min();
+        if !self.stopped {
+            let _ = std::io::stderr().write_all(&line[..own.unwrap_or(line.len())]);
+        }
+        self.stopped |= stop.is_some();
+    }
+}
+
+impl Drop for Errors {
+    fn drop(&mut self) {
+        self.say();
+    }
+}
+
+/// Run `exe` in `dir`. Given `stdin`, it reads that, and rails' own standard input otherwise; with
+/// `shown`, what it writes is passed on as it comes.
+fn run_exe(exe: &Path, dir: &Path, args: &[String], env: &[(&str, String)], stdin: Option<String>, shown: bool, limit: Duration) -> Ran {
     let mut cmd = Command::new(exe);
-    cmd.args(args).current_dir(dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let input = if stdin.is_some() { Stdio::piped() } else { Stdio::inherit() };
+    cmd.args(args).current_dir(dir).stdin(input).stdout(Stdio::piped()).stderr(Stdio::piped());
     for (k, v) in env {
         cmd.env(k, v);
     }
@@ -122,17 +186,9 @@ fn run_exe(exe: &Path, dir: &Path, args: &[String], env: &[(&str, String)], stdi
     if let Some(mut input) = child.stdin.take() {
         let _ = input.write_all(stdin.unwrap_or_default().as_bytes());
     }
-    let (mut o, mut e) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
-    let ro = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = std::io::Read::read_to_end(&mut o, &mut b);
-        b
-    });
-    let re = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = std::io::Read::read_to_end(&mut e, &mut b);
-        b
-    });
+    let (o, e) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+    let ro = std::thread::spawn(move || pass_on(o, shown.then(std::io::stdout)));
+    let re = std::thread::spawn(move || pass_on(e, shown.then(|| Errors { line: Vec::new(), stopped: false })));
     let t0 = Instant::now();
     let code = loop {
         if let Ok(Some(status)) = child.try_wait() {
@@ -152,7 +208,7 @@ fn run_exe(exe: &Path, dir: &Path, args: &[String], env: &[(&str, String)], stdi
 /// A run's finding, if rails' `std` stopped it (`native`'s, or the compiled engine's): what the
 /// program did, and its stack.
 fn finding(err: &str) -> Option<(String, Vec<Place>)> {
-    let (at, lead) = ["rails native: the program ", "rails compiled: the program "].iter().filter_map(|l| err.find(l).map(|at| (at, l.len()))).min()?;
+    let (at, lead) = STOPS.iter().filter_map(|l| err.find(l).map(|at| (at, l.len()))).min()?;
     let line = err[at + lead..].lines().next().unwrap_or("").trim().to_string();
     let mut stack = Vec::new();
     if let Some(s) = err[at..].find("the stack, innermost first:") {
@@ -174,7 +230,7 @@ fn finding(err: &str) -> Option<(String, Vec<Place>)> {
 /// (the exact engine's to say), so each is a leak made at no known place.
 fn leaks(err: &str) -> Vec<(String, usize, Place)> {
     err.lines()
-        .filter_map(|line| line.strip_prefix("rails leak: ")?.trim().parse::<usize>().ok())
+        .filter_map(|line| line.split_once(LEAK)?.1.trim().parse::<usize>().ok())
         .map(|size| ("a heap block".to_string(), size, Place { function: "".into(), file: "".into(), line: 0, from: None }))
         .collect()
 }
@@ -187,7 +243,7 @@ fn report_run(test: Option<(&str, usize, Option<&str>)>, ran: &Ran, replay: Stri
         finding: None,
         stack: Vec::new(),
         leaks: Vec::new(),
-        unchecked: Vec::new(),
+        unchecked: ran.err.lines().filter_map(|l| l.split_once(NOTE)).map(|l| l.1.to_string()).collect(),
         instructions: 0,
         replay,
         orders: None,
@@ -232,8 +288,9 @@ pub enum Engine {
 }
 
 /// Run `native` on `file`: the program, or with `tests` each test in a process of its own; or, by
-/// `engine`, `memory` or `threads` on the compiled engine.
-pub fn check(file: &Path, tests: Option<Option<String>>, args: &[String], shown: &str, engine: Engine) -> Result<Vec<Run>, String> {
+/// `engine`, `memory` or `threads` on the compiled engine. With `quiet` a program's output is not
+/// passed on: the report is for tools.
+pub fn check(file: &Path, tests: Option<Option<String>>, args: &[String], shown: &str, engine: Engine, quiet: bool) -> Result<Vec<Run>, String> {
     let mut libraries = strata::project::libraries_for(file)?.ok_or("the toolchain's std was not found")?;
     let original = libraries.std.clone();
     libraries.std = overlay(&original)?;
@@ -267,15 +324,14 @@ pub fn check(file: &Path, tests: Option<Option<String>>, args: &[String], shown:
     let files = (strata::project::files::TOLD, strata::project::files::told(&exe, &request, &read)?);
     let here = std::env::current_dir().unwrap_or_default();
     let folder = file.parent().map(Path::to_path_buf).unwrap_or_else(|| here.clone());
-    let root = strata::project::Project::find(&folder).ok().flatten().map(|p| p.root).unwrap_or(here);
+    let root = strata::project::Project::find(&folder).ok().flatten().map(|p| p.root).unwrap_or_else(|| here.clone());
     let mut runs = Vec::new();
     match tests {
         None => {
-            let ran = run_exe(&exe, &root, args, std::slice::from_ref(&files), None, Duration::from_secs(600));
-            print!("{}", ran.out);
-            let quoted: String = args.iter().map(|a| format!(" {a}")).collect();
+            let ran = run_exe(&exe, &here, args, std::slice::from_ref(&files), None, !quiet, Duration::from_secs(600));
+            let quoted: String = args.iter().map(|a| format!(" {}", crate::quoted(a))).collect();
             let tail = if args.is_empty() { String::new() } else { format!(" --{quoted}") };
-            runs.push(report_run(None, &ran, format!("strata rails {flag} {shown}{tail}")));
+            runs.push(report_run(None, &ran, format!("strata rails {flag} {}{tail}", crate::quoted(shown))));
         }
         Some(wanted) => {
             for (i, t) in built.tests.iter().enumerate() {
@@ -283,11 +339,12 @@ pub fn check(file: &Path, tests: Option<Option<String>>, args: &[String], shown:
                     continue;
                 }
                 let env = [("STRATA_TEST_RUNNER", "1".to_string()), ("STRATA_TEST_TEMP", temp.join("t").display().to_string()), files.clone()];
-                let ran = run_exe(&exe, &root, &[], &env, Some(format!("{i}\n")), Duration::from_secs(600));
-                let name = if t.name.contains(' ') { format!("\"{}\"", t.name) } else { t.name.clone() };
-                runs.push(report_run(Some((&t.name, i, t.expects.as_deref())), &ran, format!("strata rails {flag} --test {name} {shown}")));
+                let ran = run_exe(&exe, &root, &[], &env, Some(format!("{i}\n")), false, Duration::from_secs(600));
+                let replay = format!("strata rails {flag} --test {} {}", crate::quoted(&t.name), crate::quoted(shown));
+                runs.push(report_run(Some((&t.name, i, t.expects.as_deref())), &ran, replay));
             }
             if runs.is_empty() {
+                let _ = std::fs::remove_dir_all(&temp);
                 return Err(format!("{shown} has no test whose name holds \"{}\"", wanted.unwrap_or_default()));
             }
         }

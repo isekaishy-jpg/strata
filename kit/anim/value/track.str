@@ -1,0 +1,252 @@
+//! Keys: values at times, and how one goes to the next. For numbers, rows of numbers and turns.
+//!
+//!     let glow = track.Track[f64] { keys: [track.Key[f64] { time: 0.0, value: 0.2 }, track.Key[f64] { time: 0.5, value: 1.0 }][..], after: value.Wrap.Back }
+//!     let now = glow.at(t)
+//!
+//! A track holds no memory: its keys are the caller's. It is looked up by halves; what goes on steadily asks by `at_near`,
+//! which begins where it was last. A skeleton's motion is not kept so, but as frames (`kit.anim.clip`), made from keys like
+//! these.
+
+use std.math
+use kit.math.angle
+use kit.math.ease
+use kit.anim.value
+
+/// How a key goes to the next one.
+up type Way: u8 =
+    /// It holds until the next.
+    | Hold
+    /// Straight, and a turn evenly the short way.
+    | Line
+    /// By the slopes `out` of this one and `into` the next, along a smooth curve.
+    | Curve
+
+up type Key[T] = {
+    time: f64,
+    value: T,
+    way: Way = Way.Line,
+    /// For `Curve`: how fast the value changes when it comes to this key and when it leaves it, a second. Of a turn, how fast
+    /// its four numbers do, as glTF has it.
+    into: T = value.none[T](),
+    out: T = value.none[T](),
+    /// How far the two handles of an editor reach, as parts of the time to the key before and to the one after, from 0 to 1. A
+    /// third is the plain cubic of glTF and others.
+    reach: [2]f64 = [1.0 / 3.0; 2],
+}
+
+up type Track[T] = {
+    keys: []Key[T],
+    before: value.Wrap = value.Wrap.Once,
+    after: value.Wrap = value.Wrap.Once,
+    /// How much a whole circle is, for a number that comes round to itself, which then goes the short way: `math.TAU` for an
+    /// angle, 1 for a hue. 0 for others.
+    circle: f64 = 0.0,
+}
+
+/// The first key that cannot be: with a number that is none, not later than the one before it, or with a handle that does not
+/// reach from 0 to 1. Null if all is well; -1 where there are no keys. `at` relies on it.
+up fn wrong[T](keys: []Key[T]) -> ?i64 {
+    if keys.len == 0 { return -1 }
+    loop i, k in keys {
+        if !math.is_finite(k.time) || i > 0 && !(k.time > keys[i - 1].time) { return i }
+        if !value.sound(k.value) || !value.sound(k.into) || !value.sound(k.out) { return i }
+        if !(k.reach[0] >= 0.0 && k.reach[0] <= 1.0 && k.reach[1] >= 0.0 && k.reach[1] <= 1.0) { return i }
+    }
+    return null
+}
+
+/// Seconds from the first key to the last.
+up fn Track.long[T](t: *Track[T]) -> f64 { return t.keys[t.keys.len - 1].time - t.keys[0].time }
+
+// `b`, or as many whole circles from it as bring it nearest to `a`.
+fn near_on_circle[T](a: T, b: T, circle: f64) -> T {
+    let (p, q) = (value.numbers(a), value.numbers(b))
+    let round = circle * math.floor((p[0] - q[0]) / circle + 0.5)
+    return value.sum(b, 1.0, value.every[T](1.0), round)
+}
+
+// Along a cubic whose handles leave `a` by `out` and come to `b` by `into`, each reaching a part of the time.
+fn curved[T](a: T, out: T, far: f64, b: T, into: T, near: f64, share: f64, long: f64) -> T {
+    // How far along the curve it is at this time: with both a third, as far as the time.
+    let even = 1.0 / 3.0
+    let u = if far == even && near == even { share } else { math.cbrt((ease.Bezier[f64] { x1: far, y1: 0.0, x2: 1.0 - near, y2: 0.0 }).at(share)) }
+    let v = 1.0 - u
+    let (one, two) = (3.0 * v * v * u, 3.0 * v * u * u)
+    // The first two parts lie at `a`, the last two at `b`.
+    let still = value.sum(a, v * v * v + one, b, two + u * u * u)
+    return value.sum(still, 1.0, value.sum(out, one * far * long, into, -two * near * long), 1.0)
+}
+
+// The value at `when`, which is not before key `i` and before the next.
+fn Track.after_key[T](t: *Track[T], i: i64, when: f64) -> T {
+    let a = &t.keys[i]
+    if i + 1 >= t.keys.len || a.way == Way.Hold || when <= a.time { return a.value }
+    let b = &t.keys[i + 1]
+    let long = b.time - a.time
+    let share = (when - a.time) / long
+    let to = if t.circle > 0.0 { near_on_circle(a.value, b.value, t.circle) } else { b.value }
+    if a.way == Way.Line { return value.mix(a.value, to, share) }
+    return value.made(curved(a.value, a.out, a.reach[1], to, b.into, b.reach[0], share, long))
+}
+
+// A time as one between the first key and the last, by what comes before and after.
+fn Track.within[T](t: *Track[T], time: f64) -> f64 {
+    let first = t.keys[0].time
+    let last = t.keys[t.keys.len - 1].time
+    if time >= first && time <= last { return time }
+    // NaN is taken for the beginning.
+    if !(time > last) { return if time < first { first + t.before.place(time - first, last - first) } else { first } }
+    return first + t.after.place(time - first, last - first)
+}
+
+/// The value at a time.
+up fn Track.at[T](t: *Track[T], time: f64) -> T {
+    let when = t.within(time)
+    // The last key that is not later.
+    var lo = 0
+    var hi = t.keys.len
+    loop {
+        if hi - lo <= 1 { break }
+        let mid = (lo + hi) / 2
+        if t.keys[mid].time <= when { lo = mid } else { hi = mid }
+    }
+    return t.after_key(lo, when)
+}
+
+/// The same, looked for from key `near` on, which is then put to where it was found: quicker where time goes on in small steps,
+/// and right wherever it goes.
+up fn Track.at_near[T](t: *Track[T], time: f64, near: *i64) -> T {
+    let when = t.within(time)
+    var i = math.clamp(near.*, 0, t.keys.len - 1)
+    if t.keys[i].time > when { i = 0 }
+    loop {
+        if i + 1 >= t.keys.len || t.keys[i + 1].time > when { break }
+        i += 1
+    }
+    near.* = i
+    return t.after_key(i, when)
+}
+
+// How steep the straight line from key `i` to the next is. Beyond the ends, by going round, or as the line bends there.
+fn slope[T](keys: []Key[T], i: i64, round: bool) -> T {
+    let pieces = keys.len - 1
+    if i >= 0 && i < pieces {
+        let long = keys[i + 1].time - keys[i].time
+        return value.sum(keys[i + 1].value, 1.0 / long, keys[i].value, -1.0 / long)
+    }
+    if round { return slope(keys, (i + pieces * 2) % pieces, false) }
+    if pieces == 1 { return slope(keys, 0, false) }
+    return if i < 0 { value.sum(slope(keys, i + 1, false), 2.0, slope(keys, i + 2, false), -1.0) }
+        else { value.sum(slope(keys, i - 1, false), 2.0, slope(keys, i - 2, false), -1.0) }
+}
+
+// The slope at a key from the four round it, number by number.
+fn middle[T](m: [4]T) -> T {
+    let (a, b, c, d) = (value.numbers(m[0]), value.numbers(m[1]), value.numbers(m[2]), value.numbers(m[3]))
+    let (left, right) = (math.abs(b - a) + math.abs(b + a) * 0.5, math.abs(d - c) + math.abs(d + c) * 0.5)
+    let whole = left + right
+    let flat = math.eq(whole, 0.0)
+    return value.of_numbers[T](math.select(flat, 0.0, (right * b + left * c) / math.select(flat, 1.0, whole)))
+}
+
+/// Gives every key the slopes that make a smooth line through them all, which hardly passes beyond a key where the values turn
+/// back or stand still (Akima's rule, as changed since). Turns are given the sign nearest to the one before. `round` is for
+/// keys whose last is the first again.
+up fn smooth[T](keys: []Key[T], round: bool) {
+    let n = keys.len
+    loop i in 0..n {
+        keys[i].way = Way.Curve
+        keys[i].reach = [1.0 / 3.0; 2]
+        if i > 0 && value.opposed(keys[i - 1].value, keys[i].value) { keys[i].value = value.sum(keys[i].value, -1.0, keys[i].value, 0.0) }
+    }
+    if n < 2 { return }
+    loop i in 0..n {
+        let m = [slope(keys, i - 2, round), slope(keys, i - 1, round), slope(keys, i, round), slope(keys, i + 1, round)]
+        keys[i].into = middle[T](m)
+        keys[i].out = keys[i].into
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use kit.math.quat
+
+test fn at_key(i: ?i64) -> i64 { return if i == null { -9 } else { i } }
+test fn key(time: f64, v: f64) -> Key[f64] { return Key[f64] { time, value: v } }
+
+test "held, straight, before, after, and from anywhere" {
+    var keys = [key(1.0, 10.0), key(2.0, 20.0), key(4.0, 0.0)]
+    var t = Track[f64] { keys: keys[..] }
+    assert(t.at(0.0) == 10.0 && t.at(1.5) == 15.0 && t.at(2.0) == 20.0 && t.at(3.0) == 10.0 && t.at(9.0) == 0.0 && t.at(math.NAN) == 10.0)
+    keys[0].way = Way.Hold
+    assert(t.at(1.999) == 10.0)
+    t.after = value.Wrap.Round
+    t.before = value.Wrap.Back
+    assert(t.at(5.5) == 15.0 && t.at(6.0) == t.at(3.0) && t.at(-1.0) == t.at(3.0))
+    var near = 0
+    loop i in 0..400 {
+        let when = if i % 7 == 0 { 9.0 - i as f64 * 0.05 } else { i as f64 * 0.03 - 2.0 }
+        assert(t.at_near(when, &near) == t.at(when))
+    }
+}
+
+test "cubic slopes, and handles that reach further" {
+    // A cubic is given back by its own slopes.
+    let f = fn(x: f64) -> f64 { return x * x * x - 2.0 * x }
+    let g = fn(x: f64) -> f64 { return 3.0 * x * x - 2.0 }
+    var keys = [key(0.0, 0.0); 4]
+    loop i in 0..4 {
+        let x = i as f64 * 0.7
+        keys[i] = Key[f64] { time: x, value: f(x), way: Way.Curve, into: g(x), out: g(x) }
+    }
+    let t = Track[f64] { keys: keys[..] }
+    loop i in 0..21 { assert(math.abs(t.at(i as f64 * 0.105) - f(i as f64 * 0.105)) < 1e-14) }
+    // The curve of CSS, as handles.
+    let css = ease.Bezier[f64] { x1: 0.42, y1: 0.1, x2: 0.58, y2: 0.9 }
+    let two = [Key[f64] { time: 0.0, value: 0.0, way: Way.Curve, out: 0.1 / 0.42, reach: [0.0, 0.42] }, Key[f64] { time: 2.0, value: 1.0, into: 0.1 / 0.42, reach: [0.42, 0.0] }]
+    var slow = two
+    slow[0].out *= 0.5
+    slow[1].into *= 0.5
+    let c = Track[f64] { keys: slow[..] }
+    loop i in 0..21 { assert(math.abs(c.at(i as f64 * 0.1) - css.at(i as f64 * 0.05)) < 1e-14) }
+}
+
+test "smooth through keys, level where they are level" {
+    var keys = [key(0.0, 0.0), key(1.0, 0.0), key(2.0, 0.0), key(3.0, 5.0), key(4.0, 5.0), key(5.0, 5.0)]
+    smooth(keys[..], false)
+    let t = Track[f64] { keys: keys[..] }
+    loop i in 0..101 {
+        let v = t.at(i as f64 * 0.05)
+        assert(v > -1e-12 && v < 5.0 + 1e-12)
+        if i <= 40 { assert(v == 0.0) }
+    }
+    // A steady line stays one, and a wave that goes round has no corner where it meets itself.
+    var line = [key(0.0, 1.0), key(0.5, 2.0), key(2.0, 5.0)]
+    smooth(line[..], false)
+    assert(math.abs((Track[f64] { keys: line[..] }).at(1.1) - 3.2) < 1e-14)
+    var wave = [key(0.0, 0.0); 9]
+    loop i in 0..9 { wave[i] = key(i as f64, math.sin((i % 8) as f64 * math.PI / 4.0)) }
+    smooth(wave[..], true)
+    assert(math.abs(wave[0].out - wave[8].into) < 1e-15 && wave[0].out > 0.5)
+}
+
+test "turns go the short way, and angles" {
+    let q = fn(a: f64) -> quat.Quat[f32] { return quat.Quat.about([0.0 as f32, 0.0, 1.0], a as f32) }
+    let far = q(0.5)
+    var keys = [Key[quat.Quat[f32]] { time: 0.0, value: q(0.0) }, Key[quat.Quat[f32]] { time: 1.0, value: quat.Quat[f32] { x: -far.x, y: -far.y, z: -far.z, w: -far.w } }, Key[quat.Quat[f32]] { time: 2.0, value: q(1.0) }]
+    let t = Track[quat.Quat[f32]] { keys: keys[..] }
+    assert(t.at(0.5).angle(q(0.25)) < 1e-6)
+    smooth(keys[..], false)
+    assert(t.at(1.5).angle(q(0.75)) < 3e-3 && math.abs(t.at(1.3).dot(t.at(1.3)) - 1.0) < 1e-6)
+    let a = Track[f64] { keys: [key(0.0, 3.0), key(1.0, -3.0)][..], circle: math.TAU }
+    assert(math.abs(angle.difference(a.at(0.5), math.PI)) < 1e-14)
+}
+
+test "what cannot be is found" {
+    assert(at_key(wrong([key(0.0, 1.0), key(1.0, 1.0)][..])) == -9)
+    assert(at_key(wrong([key(0.0, 1.0), key(0.0, 1.0)][..])) == 1 && at_key(wrong([key(0.0, math.NAN)][..])) == 0)
+    assert(at_key(wrong([key(0.0, 1.0)][0..0])) == -1)
+    assert(at_key(wrong([key(0.0, 1.0), Key[f64] { time: 1.0, value: 0.0, reach: [1.5, 0.0] }][..])) == 1)
+}

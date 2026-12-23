@@ -1,0 +1,736 @@
+//! Which joint is the left knee: the parts of a person's body in a rig, whatever its maker called them.
+//!
+//!     var h = humanoid.guess(&r, alloc)
+//!     h.set(humanoid.Role.Jaw, chin)              // put right by hand what a guess got wrong
+//!     let foot = h.of(humanoid.Role.LeftFoot)     // ?Joint
+//!
+//! The roles are the bones of a VRM 1.0 humanoid, and beside them the helpers that solvers use: goals for feet and hands, hints
+//! for knees and elbows, where the eyes look, and what the hands hold.
+//!
+//! **It goes by names first**, as VRM, Mixamo, Unreal, Blender, 3ds Max's Biped, SMPL and most motion capture have them, and
+//! then by shape: the spine is what lies between the hips and the head, and two like limbs under the hips are legs. A guess may
+//! be wrong.
+
+use std.fmt
+use std.math
+use std.mem
+use std.str as text
+use kit.anim.rig
+
+up type Role: u8 =
+    | Hips
+    | Spine
+    | Chest
+    | UpperChest
+    | Neck
+    | Head
+    | Jaw
+    /// Where the eyes and the head are to look.
+    | LookTarget
+    | LeftEye
+    | LeftUpperLeg
+    | LeftLowerLeg
+    | LeftFoot
+    | LeftToes
+    | LeftShoulder
+    | LeftUpperArm
+    | LeftLowerArm
+    | LeftHand
+    | LeftThumbMetacarpal
+    | LeftThumbProximal
+    | LeftThumbDistal
+    | LeftIndexProximal
+    | LeftIndexIntermediate
+    | LeftIndexDistal
+    | LeftMiddleProximal
+    | LeftMiddleIntermediate
+    | LeftMiddleDistal
+    | LeftRingProximal
+    | LeftRingIntermediate
+    | LeftRingDistal
+    | LeftLittleProximal
+    | LeftLittleIntermediate
+    | LeftLittleDistal
+    /// Where the foot is to be, and where the knee is to point.
+    | LeftFootGoal
+    | LeftHandGoal
+    | LeftKneeHint
+    | LeftElbowHint
+    /// What is held.
+    | LeftProp
+    | RightEye
+    | RightUpperLeg
+    | RightLowerLeg
+    | RightFoot
+    | RightToes
+    | RightShoulder
+    | RightUpperArm
+    | RightLowerArm
+    | RightHand
+    | RightThumbMetacarpal
+    | RightThumbProximal
+    | RightThumbDistal
+    | RightIndexProximal
+    | RightIndexIntermediate
+    | RightIndexDistal
+    | RightMiddleProximal
+    | RightMiddleIntermediate
+    | RightMiddleDistal
+    | RightRingProximal
+    | RightRingIntermediate
+    | RightRingDistal
+    | RightLittleProximal
+    | RightLittleIntermediate
+    | RightLittleDistal
+    | RightFootGoal
+    | RightHandGoal
+    | RightKneeHint
+    | RightElbowHint
+    | RightProp
+
+up let ROLES: i64 = 66
+// The first of the left side, and how many there are to a side.
+let LEFT: i64 = 8
+let SIDE: i64 = 29
+
+/// -1 for the left, 1 for the right, 0 for the middle.
+up fn Role.side(r: Role) -> i64 { return if (r as i64) < LEFT { 0 } else if (r as i64) < LEFT + SIDE { -1 } else { 1 } }
+
+/// The same of the other side; of the middle, itself.
+up fn Role.other(r: Role) -> Role {
+    let same = Role.from(r as i64 - r.side() * SIDE)
+    return if same == null { r } else { same }
+}
+
+/// The joint of each role, -1 for one that is not there: a small value.
+up type Humanoid = { joints: [66]rig.Joint = [-1 as rig.Joint; 66] }
+
+up fn Humanoid.of(h: *Humanoid, r: Role) -> ?rig.Joint {
+    let j = h.joints[r as i64]
+    return if j as i64 < 0 { null } else { j }
+}
+up fn Humanoid.set(h: *Humanoid, r: Role, j: ?rig.Joint) { h.joints[r as i64] = if j == null { -1 as rig.Joint } else { j } }
+
+/// What a joint is, or null.
+up fn Humanoid.role_of(h: *Humanoid, j: rig.Joint) -> ?Role {
+    loop i in 0..ROLES { if h.joints[i] == j { return Role.from(i) } }
+    return null
+}
+
+let NEEDED = [
+    Role.Hips, Role.Spine, Role.Head, Role.LeftUpperLeg, Role.LeftLowerLeg, Role.LeftFoot, Role.RightUpperLeg, Role.RightLowerLeg, Role.RightFoot,
+    Role.LeftUpperArm, Role.LeftLowerArm, Role.LeftHand, Role.RightUpperArm, Role.RightLowerArm, Role.RightHand,
+]
+
+/// What a person must have, as VRM says, and this one has not.
+up fn Humanoid.missing(h: *Humanoid, alloc: mem.Allocator) -> []Role {
+    let out = mem.alloc_array[Role](alloc, NEEDED.len)
+    var n = 0
+    loop r in NEEDED[..] {
+        if h.joints[r as i64] as i64 >= 0 { continue }
+        out[n] = r
+        n += 1
+    }
+    return out[0..n]
+}
+
+// ---------------------------------------------------------------------------
+// By name
+// ---------------------------------------------------------------------------
+
+// A name in small letters, cut into words where it changes from letters to digits, from small to large, or at any other sign.
+type Words = { text: [96]u8, at: [24]i32, count: i64 }
+
+fn is_large(c: u8) -> bool { return c >= 'A' && c <= 'Z' }
+fn is_small(c: u8) -> bool { return c >= 'a' && c <= 'z' }
+fn is_digit(c: u8) -> bool { return c >= '0' && c <= '9' }
+
+fn words_of(name: str) -> Words {
+    var w = Words { text: [0; 96], at: [0; 24], count: 0 }
+    let s = ^name[..]
+    var n = 0
+    loop i, c in s {
+        if n + 1 >= 96 || w.count >= 22 { break }
+        if !(is_large(c) || is_small(c) || is_digit(c)) { continue }
+        let before = if i == 0 { 0 as u8 } else { s[i - 1] }
+        let after = if i + 1 < s.len { s[i + 1] } else { 0 as u8 }
+        let new = if is_digit(c) { !is_digit(before) } else if is_large(c) { !is_large(before) || is_small(after) } else { !(is_small(before) || is_large(before)) }
+        if new {
+            w.at[w.count] = n as i32
+            w.count += 1
+        }
+        w.text[n] = if is_large(c) { c + 32 } else { c }
+        n += 1
+    }
+    w.at[w.count] = n as i32
+    return w
+}
+
+fn Words.is(w: *Words, words: str) -> bool {
+    // Any of several, with a blank between them.
+    loop i in 0..w.count {
+        let mine = w.text[w.at[i] as i64..w.at[i + 1] as i64] as str
+        var rest = text.split(words, " ")
+        loop {
+            let one = rest.next()
+            if one == null { break }
+            if one == mine { return true }
+        }
+    }
+    return false
+}
+
+// Whether any of several is anywhere in it, over the joins of its words too.
+fn Words.has(w: *Words, words: str) -> bool {
+    let all = w.text[0..w.at[w.count] as i64] as str
+    var rest = text.split(words, " ")
+    loop {
+        let one = rest.next()
+        if one == null { return false }
+        if text.contains(all, one) { return true }
+    }
+}
+
+// Which side a word is of, and how much of it says so: `l`, `left`, and what begins or ends with it.
+fn side_of(word: str) -> (i64, i64, i64) {
+    if word == "l" || word == "left" || word == "lft" { return (-1, 0, word.len) }
+    if word == "r" || word == "right" || word == "rt" || word == "rgt" { return (1, 0, word.len) }
+    if text.starts_with(word, "left") { return (-1, 0, 4) }
+    if text.starts_with(word, "right") { return (1, 0, 5) }
+    if text.ends_with(word, "left") { return (-1, word.len - 4, word.len) }
+    if text.ends_with(word, "right") { return (1, word.len - 5, word.len) }
+    return (0, 0, 0)
+}
+
+/// Which side a name says it is of: -1 the left, 1 the right, and 0 neither.
+up fn side(name: str) -> i64 {
+    let w = words_of(name)
+    loop i in 0..w.count {
+        let (is, _, _) = side_of(w.text[w.at[i] as i64..w.at[i + 1] as i64] as str)
+        if is != 0 { return is }
+    }
+    return 0
+}
+
+/// Whether two names differ in their side alone, however it is written: `LeftArm` and `RightArm`, `arm_l` and `arm_r`,
+/// `Arm.L.001` and `Arm.R.001`.
+up fn are_sides(a: str, b: str) -> bool {
+    let (x, y) = (words_of(a), words_of(b))
+    if x.count != y.count { return false }
+    var sides = false
+    loop i in 0..x.count {
+        let (one, two) = (x.text[x.at[i] as i64..x.at[i + 1] as i64] as str, y.text[y.at[i] as i64..y.at[i + 1] as i64] as str)
+        if one == two { continue }
+        let ((is, from, to), (other, first, last)) = (side_of(one), side_of(two))
+        if is == 0 || other != -is || one[0..from] != two[0..first] || one[to..] != two[last..] { return false }
+        sides = true
+    }
+    return sides
+}
+
+/// The same name of the other side, however it is written; null where it says none.
+up fn other_side(name: str, alloc: mem.Allocator) -> ?str {
+    let words = ["left", "right", "Left", "Right", "LEFT", "RIGHT", "lft", "rgt", "Lft", "Rgt", "l", "r", "L", "R", "lft", "rt", "Lft", "Rt"]
+    loop k, one in words[..] {
+        let two = words[k ^ 1]
+        loop i in 0..name.len - one.len + 1 {
+            if name[i..i + one.len] != one { continue }
+            var out = fmt.StringBuilder.new(alloc)
+            out.push_str(name[0..i])
+            out.push_str(two)
+            out.push_str(name[i + one.len..])
+            defer out.free()
+            if are_sides(name, out.as_str()) { return rig.kept_text(alloc, out.as_str()) }
+        }
+    }
+    return null
+}
+
+// What a name speaks of. Several mean one thing with one maker and another with the next, and are told apart once all are read.
+type Part: u8 =
+    | None
+    | Hips
+    | Neck
+    | Head
+    | Jaw
+    | Look
+    | Eye
+    | UpperLeg
+    | LowerLeg
+    | Ankle
+    | Foot
+    | Toes
+    | Collar
+    | Shoulder
+    | UpperArm
+    | LowerArm
+    | Wrist
+    | Hand
+    | Thumb
+    | Index
+    | Middle
+    | Ring
+    | Little
+    | FootGoal
+    | HandGoal
+    | KneeHint
+    | ElbowHint
+    | Prop
+
+fn part_of(w: *Words, side: i64) -> Part {
+    // Ends of chains, and joints that help another.
+    if w.is("end nub tip site mch org ctrl root") || w.has("twist roll corrective muscle eyelid eyebrow eyelash palm heel headtop tongue") { return Part.None }
+    if w.is("ik goal target effector pole hint look gaze") {
+        if w.is("pole hint") {
+            return if w.has("knee leg shin calf foot") { Part.KneeHint } else if w.has("elbow arm hand") { Part.ElbowHint } else { Part.None }
+        }
+        if side == 0 { return if w.has("look gaze eye") { Part.Look } else { Part.None } }
+        return if w.has("foot ankle leg") { Part.FootGoal } else if w.has("hand wrist arm") { Part.HandGoal } else { Part.None }
+    }
+    if side == 0 {
+        if w.has("pelvis") || w.is("hips hip") { return Part.Hips }
+        if w.has("neck") { return Part.Neck }
+        if w.is("head") { return Part.Head }
+        if w.is("jaw chin") { return Part.Jaw }
+        return Part.None
+    }
+    if w.is("prop weapon item") { return Part.Prop }
+    if w.is("eye eyes eyeball") { return Part.Eye }
+    if w.is("thumb") { return Part.Thumb }
+    if w.has("metacarpal") { return Part.None }
+    if w.is("index") { return Part.Index }
+    if w.is("middle mid") { return Part.Middle }
+    if w.is("ring") { return Part.Ring }
+    if w.is("pinky little pinkie") { return Part.Little }
+    if w.is("finger") {
+        // Biped's: the first digit after the word says which.
+        loop i in 0..w.count - 1 {
+            if w.text[w.at[i] as i64..w.at[i + 1] as i64] as str != "finger" { continue }
+            return match w.text[w.at[i + 1] as i64] { '0' => Part.Thumb '1' => Part.Index '2' => Part.Middle '3' => Part.Ring '4' => Part.Little _ => Part.None }
+        }
+        return Part.None
+    }
+    if w.has("lowerarm forearm elbow") { return Part.LowerArm }
+    if w.has("arm") { return Part.UpperArm }
+    if w.has("upperleg upleg thigh") || w.is("hip") { return Part.UpperLeg }
+    if w.has("leg calf shin knee") { return Part.LowerLeg }
+    if w.has("ankle") { return Part.Ankle }
+    if w.has("foot") { return Part.Foot }
+    if w.is("ball") || w.has("toe") { return Part.Toes }
+    if w.has("clavicle collar") { return Part.Collar }
+    if w.has("shoulder") { return Part.Shoulder }
+    if w.has("wrist") { return Part.Wrist }
+    if w.has("hand") { return Part.Hand }
+    return Part.None
+}
+
+// ---------------------------------------------------------------------------
+// By shape
+// ---------------------------------------------------------------------------
+
+// The only joint in another that has so many in one line under it, but -1 where there are none or several.
+fn next_down(r: *rig.Rig, j: i64) -> i64 {
+    var found = -1
+    loop i in j + 1..r.count() {
+        if r.parent[i] as i64 != j { continue }
+        if found >= 0 { return -1 }
+        found = i
+    }
+    return found
+}
+
+// How many joints lie under one another from `j` on, at the most.
+fn depth(r: *rig.Rig, j: i64) -> i64 {
+    var most = 0
+    loop i in j..r.count() {
+        var n = 1
+        var at = i
+        loop at > j {
+            at = r.parent[at] as i64
+            n += 1
+        }
+        if at == j { most = math.max(most, n) }
+    }
+    return most
+}
+
+fn above_both(r: *rig.Rig, a: i64, b: i64) -> i64 {
+    var x = r.parent[a] as i64
+    loop x >= 0 && !r.under(b as rig.Joint, x as rig.Joint) { x = r.parent[x] as i64 }
+    return x
+}
+
+// The two limbs of a joint: what hangs from it to the left and to the right, reaching farthest to the side, is not under `not`,
+// and has `least` joints or more.
+fn limbs(r: *rig.Rig, at: [][3]f32, j: i64, not: i64, least: i64) -> [2]i64 {
+    var out = [-1, -1]
+    var far: [2]f32 = [0.0; 2]
+    let right = r.axes.right.unit[f32]()
+    loop i in j + 1..r.count() {
+        if r.parent[i] as i64 != j || not >= 0 && r.under(not as rig.Joint, i as rig.Joint) || depth(r, i) < least { continue }
+        // The farthest of what hangs from it says which side it is of.
+        var most = 0.0 as f32
+        loop k in i..r.count() {
+            if !r.under(k as rig.Joint, i as rig.Joint) { continue }
+            let to = math.dot(at[k] - at[j], right)
+            if math.abs(to) > math.abs(most) { most = to }
+        }
+        let side = if most < 0.0 { 0 } else { 1 }
+        if math.abs(most) > far[side] && math.abs(most) > r.height * 0.01 {
+            far[side] = math.abs(most)
+            out[side] = i
+        }
+    }
+    return out
+}
+
+/// The roles of a rig's joints, as near as its names and its shape tell. For loading: it takes a moment. What it did not find
+/// is not there (`Humanoid.missing`).
+up fn guess(r: *rig.Rig, alloc: mem.Allocator) -> Humanoid {
+    var h = Humanoid {}
+    var memory = mem.Arena.new(alloc)
+    defer memory.destroy()
+    let n = r.count()
+    let at = rig.many[[3]f32](&memory, n, [0.0; 3])
+    // Places at rest in the model.
+    var places = rig.many(&memory, n, rig.one(r.rest, 0 as rig.Joint))
+    loop i in 0..n {
+        let own = rig.one(r.rest, i as rig.Joint)
+        let above = r.parent[i] as i64
+        places[i] = if above < 0 { own } else { places[above].mul(own) }
+        at[i] = places[i].at
+    }
+    // The first joint of each part, for each side; and of fingers the first three, one in the other.
+    var found = [[-1; 28]; 3]
+    var fingers = [[[-1; 3]; 5]; 3]
+    loop i, name in r.names {
+        var w = words_of(name)
+        let side = if w.is("left l lft") { 1 } else if w.is("right r rt rgt") { 2 } else { 0 }
+        let part = part_of(&w, side)
+        if part == Part.None { continue }
+        let p = part as i64
+        if p >= Part.Thumb as i64 && p <= Part.Little as i64 {
+            let f = &fingers[side][p - Part.Thumb as i64]
+            loop k in 0..3 {
+                if f[k] >= 0 { continue }
+                if k == 0 || r.under(i as rig.Joint, f[k - 1] as rig.Joint) { f[k] = i }
+                break
+            }
+            continue
+        }
+        // A part of the body before a helper that is called the same.
+        let old = found[side][p]
+        if old < 0 || r.uses[old] == rig.Use.Helper && r.uses[i] == rig.Use.Body && p < Part.FootGoal as i64 { found[side][p] = i }
+    }
+    let put = fn(h: *Humanoid, r: Role, j: i64) { h.joints[r as i64] = j as rig.Joint }
+    let mid = found[0]
+    loop side in 1..3 {
+        let f = &found[side]
+        let to = LEFT + (side - 1) * SIDE - Role.LeftEye as i64
+        let give = fn(h: *Humanoid, to: i64, r: Role, j: i64) { h.joints[to + r as i64] = j as rig.Joint }
+        // An ankle with a foot under it is the foot, and that its toes; a collar with a shoulder under it is the shoulder, and
+        // that the arm; and a wrist with a hand under it is the hand.
+        let of = fn(f: *[28]i64, p: Part) -> i64 { return f[p as i64] }
+        let both = of(f, Part.Ankle) >= 0 && of(f, Part.Foot) >= 0
+        give(&h, to, Role.LeftFoot, if of(f, Part.Ankle) >= 0 { of(f, Part.Ankle) } else { of(f, Part.Foot) })
+        give(&h, to, Role.LeftToes, if of(f, Part.Toes) >= 0 { of(f, Part.Toes) } else if both { of(f, Part.Foot) } else { -1 })
+        let collar = of(f, Part.Collar) >= 0
+        give(&h, to, Role.LeftShoulder, if collar { of(f, Part.Collar) } else if of(f, Part.UpperArm) >= 0 { of(f, Part.Shoulder) } else { -1 })
+        give(&h, to, Role.LeftUpperArm, if of(f, Part.UpperArm) >= 0 { of(f, Part.UpperArm) } else { of(f, Part.Shoulder) })
+        give(&h, to, Role.LeftHand, if of(f, Part.Wrist) >= 0 { of(f, Part.Wrist) } else { of(f, Part.Hand) })
+        give(&h, to, Role.LeftUpperLeg, of(f, Part.UpperLeg))
+        give(&h, to, Role.LeftLowerLeg, of(f, Part.LowerLeg))
+        give(&h, to, Role.LeftLowerArm, of(f, Part.LowerArm))
+        give(&h, to, Role.LeftEye, of(f, Part.Eye))
+        give(&h, to, Role.LeftFootGoal, of(f, Part.FootGoal))
+        give(&h, to, Role.LeftHandGoal, of(f, Part.HandGoal))
+        give(&h, to, Role.LeftKneeHint, of(f, Part.KneeHint))
+        give(&h, to, Role.LeftElbowHint, of(f, Part.ElbowHint))
+        give(&h, to, Role.LeftProp, of(f, Part.Prop))
+        loop k in 0..15 { h.joints[to + Role.LeftThumbMetacarpal as i64 + k] = fingers[side][k / 3][k % 3] as rig.Joint }
+    }
+    put(&h, Role.Neck, mid[Part.Neck as i64])
+    put(&h, Role.Jaw, mid[Part.Jaw as i64])
+    put(&h, Role.LookTarget, mid[Part.Look as i64])
+
+    // What the names did not tell. The hips are where the legs part, or else where three limbs do.
+    var hips = mid[Part.Hips as i64]
+    let legs = [h.joints[Role.LeftUpperLeg as i64] as i64, h.joints[Role.RightUpperLeg as i64] as i64]
+    if hips < 0 && legs[0] >= 0 && legs[1] >= 0 { hips = above_both(r, legs[0], legs[1]) }
+    loop i in 0..n {
+        if hips >= 0 { break }
+        var three = 0
+        loop k in i + 1..n { if r.parent[k] as i64 == i && depth(r, k) >= 3 { three += 1 } }
+        if three >= 3 { hips = i }
+    }
+    if hips < 0 { return h }
+    put(&h, Role.Hips, hips)
+    // The head, or the highest end over the hips.
+    let above = r.axes.above.unit[f32]()
+    var head = mid[Part.Head as i64]
+    if head < 0 {
+        loop i in hips + 1..n {
+            if r.under(i as rig.Joint, hips as rig.Joint) && r.uses[i] == rig.Use.Body && (head < 0 || math.dot(at[i] - at[head], above) > r.height * 0.001) { head = i }
+        }
+        if head >= 0 && !(math.dot(at[head] - at[hips], above) > 0.0) { head = -1 }
+    }
+    put(&h, Role.Head, head)
+    // The spine: what lies between, up to the neck.
+    if head >= 0 && r.under(head as rig.Joint, hips as rig.Joint) {
+        var chain = [0; 32]
+        var long = 0
+        var j = r.parent[head] as i64
+        loop j > hips && long < 32 {
+            chain[long] = j
+            long += 1
+            j = r.parent[j] as i64
+        }
+        // From the hips up, and without the neck, of which there may be several.
+        loop i in 0..long / 2 {
+            let last = chain[long - 1 - i]
+            chain[long - 1 - i] = chain[i]
+            chain[i] = last
+        }
+        let neck = h.joints[Role.Neck as i64] as i64
+        loop i in 0..long { if chain[i] == neck { long = i } }
+        if neck < 0 && long >= 2 {
+            // The arms part from the last of the spine, and what is over it is the neck.
+            loop i in 0..long {
+                let two = limbs(r, at, chain[i], head, 3)
+                if two[0] >= 0 && two[1] >= 0 && i + 1 < long {
+                    put(&h, Role.Neck, chain[i + 1])
+                    long = i + 1
+                }
+            }
+        }
+        if long > 0 { put(&h, Role.Spine, chain[0]) }
+        if long > 1 { put(&h, Role.Chest, chain[if long < 4 { 1 } else { long / 2 }]) }
+        if long > 2 { put(&h, Role.UpperChest, chain[long - 1]) }
+        // Arms that no name told of.
+        if long > 0 && (h.joints[Role.LeftUpperArm as i64] as i64) < 0 && (h.joints[Role.RightUpperArm as i64] as i64) < 0 {
+            loop i in 0..long {
+                let two = limbs(r, at, chain[i], head, 3)
+                if two[0] < 0 || two[1] < 0 { continue }
+                loop side in 0..2 {
+                    // Down to where fingers part, or the end: the last is the hand.
+                    var line = [two[side], -1, -1, -1]
+                    var count = 1
+                    loop count < 4 {
+                        let next = next_down(r, line[count - 1])
+                        if next < 0 { break }
+                        line[count] = next
+                        count += 1
+                    }
+                    if count < 3 { continue }
+                    loop k in 0..count { h.joints[Role.LeftShoulder as i64 + side * SIDE + (4 - count) + k] = line[k] as rig.Joint }
+                }
+            }
+        }
+    }
+    if legs[0] < 0 && legs[1] < 0 {
+        let two = limbs(r, at, hips, head, 3)
+        loop side in 0..2 {
+            var j = two[side]
+            loop k in 0..4 {
+                if j < 0 { break }
+                h.joints[Role.LeftUpperLeg as i64 + side * SIDE + k] = j as rig.Joint
+                j = next_down(r, j)
+            }
+        }
+    }
+    return h
+}
+
+// ---------------------------------------------------------------------------
+// Names
+// ---------------------------------------------------------------------------
+
+/// Whose names.
+up type Habit: u8 =
+    | Vrm
+    | Mixamo
+    | Unreal
+
+let MIDDLES = [["hips", "spine", "chest", "upperChest", "neck", "head", "jaw", ""], ["Hips", "Spine", "Spine1", "Spine2", "Neck", "Head", "Jaw", ""], ["pelvis", "spine_01", "spine_02", "spine_03", "neck_01", "head", "jaw", ""]]
+let SIDES = [
+    [
+        "Eye", "UpperLeg", "LowerLeg", "Foot", "Toes", "Shoulder", "UpperArm", "LowerArm", "Hand", "ThumbMetacarpal", "ThumbProximal", "ThumbDistal",
+        "IndexProximal", "IndexIntermediate", "IndexDistal", "MiddleProximal", "MiddleIntermediate", "MiddleDistal", "RingProximal", "RingIntermediate",
+        "RingDistal", "LittleProximal", "LittleIntermediate", "LittleDistal", "", "", "", "", "",
+    ],
+    [
+        "Eye", "UpLeg", "Leg", "Foot", "ToeBase", "Shoulder", "Arm", "ForeArm", "Hand", "HandThumb1", "HandThumb2", "HandThumb3", "HandIndex1", "HandIndex2",
+        "HandIndex3", "HandMiddle1", "HandMiddle2", "HandMiddle3", "HandRing1", "HandRing2", "HandRing3", "HandPinky1", "HandPinky2", "HandPinky3", "", "",
+        "", "", "",
+    ],
+    [
+        "eye", "thigh", "calf", "foot", "ball", "clavicle", "upperarm", "lowerarm", "hand", "thumb_01", "thumb_02", "thumb_03", "index_01", "index_02",
+        "index_03", "middle_01", "middle_02", "middle_03", "ring_01", "ring_02", "ring_03", "pinky_01", "pinky_02", "pinky_03", "ik_foot", "ik_hand", "", "",
+        "",
+    ],
+]
+
+/// What a joint of this role is called there, in `alloc`'s memory; empty where it has no name.
+up fn Role.called(r: Role, by: Habit, alloc: mem.Allocator) -> str {
+    let (h, side) = (by as i64, r.side())
+    let name = if side == 0 { MIDDLES[h][r as i64] } else { SIDES[h][(r as i64 - LEFT) % SIDE] }
+    if name.len == 0 { return "" }
+    match by {
+        Vrm => { return fmt.format(alloc, "{}{}", if side == 0 { "" } else if side < 0 { "left" } else { "right" }, name) }
+        Mixamo => { return fmt.format(alloc, "mixamorig:{}{}", if side == 0 { "" } else if side < 0 { "Left" } else { "Right" }, name) }
+        Unreal => { return fmt.format(alloc, "{}{}", name, if side == 0 { "" } else if side < 0 { "_l" } else { "_r" }) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use kit.math.axes
+test use kit.math.quat
+test use kit.math.trs
+
+// A person: each part, what it stands in, and where, for the left. Ahead is +Z and up +Y, so the left is +X.
+test type Bone = { role: Role, above: Role, at: [3]f32 }
+test let BONES = [
+    Bone { role: Role.Hips, above: Role.Hips, at: [0.0, 1.0, 0.0] }, Bone { role: Role.Spine, above: Role.Hips, at: [0.0, 0.1, 0.0] },
+    Bone { role: Role.Chest, above: Role.Spine, at: [0.0, 0.1, 0.0] }, Bone { role: Role.UpperChest, above: Role.Chest, at: [0.0, 0.1, 0.0] },
+    Bone { role: Role.LeftShoulder, above: Role.UpperChest, at: [0.05, 0.1, 0.0] }, Bone { role: Role.LeftUpperArm, above: Role.LeftShoulder, at: [0.1, 0.0, 0.0] },
+    Bone { role: Role.LeftLowerArm, above: Role.LeftUpperArm, at: [0.25, 0.0, 0.0] }, Bone { role: Role.LeftHand, above: Role.LeftLowerArm, at: [0.25, 0.0, 0.0] },
+    Bone { role: Role.LeftThumbMetacarpal, above: Role.LeftHand, at: [0.02, 0.0, 0.03] }, Bone { role: Role.LeftThumbProximal, above: Role.LeftThumbMetacarpal, at: [0.03, 0.0, 0.01] },
+    Bone { role: Role.LeftThumbDistal, above: Role.LeftThumbProximal, at: [0.03, 0.0, 0.0] }, Bone { role: Role.LeftIndexProximal, above: Role.LeftHand, at: [0.08, 0.0, 0.02] },
+    Bone { role: Role.LeftIndexIntermediate, above: Role.LeftIndexProximal, at: [0.03, 0.0, 0.0] }, Bone { role: Role.LeftIndexDistal, above: Role.LeftIndexIntermediate, at: [0.02, 0.0, 0.0] },
+    Bone { role: Role.Neck, above: Role.UpperChest, at: [0.0, 0.2, 0.0] }, Bone { role: Role.Head, above: Role.Neck, at: [0.0, 0.1, 0.0] },
+    Bone { role: Role.LeftUpperLeg, above: Role.Hips, at: [0.1, -0.05, 0.0] }, Bone { role: Role.LeftLowerLeg, above: Role.LeftUpperLeg, at: [0.0, -0.45, 0.0] },
+    Bone { role: Role.LeftFoot, above: Role.LeftLowerLeg, at: [0.0, -0.42, 0.0] }, Bone { role: Role.LeftToes, above: Role.LeftFoot, at: [0.0, -0.06, 0.12] },
+]
+
+// The person, each bone called as `name` has it, a joint named "" being left out. The right side is the left one mirrored.
+test fn person(name: fn(Role, mem.Allocator) -> str, scratch: mem.Allocator) -> (rig.Rig, [66]str) {
+    var b = rig.Builder.new(&testing.alloc, axes.HOME)
+    defer b.free()
+    var at = [-1; 66]
+    var names = [""; 66]
+    let root = b.joint("everything", -1, trs.Trs[f32] { at: [0.0; 3], turn: quat.Quat.still[f32](), size: [1.0; 3] })
+    loop side in 0..2 {
+        loop bone in BONES[..] {
+            let middle = bone.role.side() == 0
+            if middle && side == 1 { continue }
+            let role = if side == 1 { bone.role.other() } else { bone.role }
+            var place = bone.at
+            if side == 1 { place.x = -place.x }
+            let above = if bone.role == Role.Hips { root } else if side == 1 && at[bone.above.other() as i64] >= 0 { at[bone.above.other() as i64] } else { at[bone.above as i64] }
+            let called = name(role, scratch)
+            if called.len == 0 { at[role as i64] = above; continue }
+            names[role as i64] = called
+            at[role as i64] = b.joint(called, above, trs.Trs[f32] { at: place, turn: quat.Quat.still[f32](), size: [1.0; 3] })
+        }
+    }
+    return (b.finish(&testing.alloc) catch { panic("no rig") }, names)
+}
+
+test fn right_or(h: *Humanoid, r: *rig.Rig, names: *[66]str) -> i64 {
+    // How many roles are given to another joint than the one called so, or missed.
+    var wrong = 0
+    loop i in 0..ROLES {
+        let j = h.joints[i] as i64
+        if names[i].len == 0 { if j >= 0 { wrong += 1 } } else if j < 0 || r.names[j] != names[i] { wrong += 1 }
+    }
+    return wrong
+}
+
+test "sides are each other's, and names go there and back" {
+    loop i in 0..ROLES {
+        let some = Role.from(i)
+        if some == null { panic("no role") }
+        let r = some
+        assert(r.other().other() == r && r.other().side() == -r.side())
+    }
+    assert(Role.LeftFoot.other() == Role.RightFoot && Role.Jaw.other() == Role.Jaw && Role.LeftProp.other() == Role.RightProp && Role.RightProp as i64 == ROLES - 1)
+    var scratch = mem.Arena.new(&testing.alloc)
+    defer scratch.destroy()
+    assert(Role.LeftUpperLeg.called(Habit.Vrm, &scratch) == "leftUpperLeg" && Role.RightHand.called(Habit.Unreal, &scratch) == "hand_r")
+    assert(Role.LeftLowerArm.called(Habit.Mixamo, &scratch) == "mixamorig:LeftForeArm" && Role.LeftFootGoal.called(Habit.Unreal, &scratch) == "ik_foot_l")
+}
+
+test "a person is known by the names of many makers" {
+    var scratch = mem.Arena.new(&testing.alloc)
+    defer scratch.destroy()
+    let makers = [
+        fn(r: Role, a: mem.Allocator) -> str { return r.called(Habit.Vrm, a) }, fn(r: Role, a: mem.Allocator) -> str { return r.called(Habit.Mixamo, a) },
+        fn(r: Role, a: mem.Allocator) -> str { return r.called(Habit.Unreal, a) },
+        // Biped's.
+        fn(r: Role, a: mem.Allocator) -> str {
+            if r.side() == 0 { return match r { Hips => "Bip01 Pelvis" Spine => "Bip01 Spine" Chest => "Bip01 Spine1" UpperChest => "Bip01 Spine2" Neck => "Bip01 Neck" Head => "Bip01 Head" _ => "" } }
+            let l = if r.side() < 0 { r } else { r.other() }
+            let own = match l {
+                LeftUpperLeg => "Thigh" LeftLowerLeg => "Calf" LeftFoot => "Foot" LeftToes => "Toe0" LeftShoulder => "Clavicle" LeftUpperArm => "UpperArm"
+                LeftLowerArm => "Forearm" LeftHand => "Hand" LeftThumbMetacarpal => "Finger0" LeftThumbProximal => "Finger01" LeftThumbDistal => "Finger02"
+                LeftIndexProximal => "Finger1" LeftIndexIntermediate => "Finger11" LeftIndexDistal => "Finger12" _ => ""
+            }
+            return if own.len == 0 { "" } else { fmt.format(a, "Bip01 {} {}", if r.side() < 0 { "L" } else { "R" }, own) }
+        },
+        // SMPL's, where a hip is a leg, a shoulder an arm and a foot the toes; and it has no fingers.
+        fn(r: Role, a: mem.Allocator) -> str {
+            if r.side() == 0 { return match r { Hips => "Pelvis" Spine => "Spine1" Chest => "Spine2" UpperChest => "Spine3" Neck => "Neck" Head => "Head" _ => "" } }
+            let l = if r.side() < 0 { r } else { r.other() }
+            let own = match l {
+                LeftUpperLeg => "Hip" LeftLowerLeg => "Knee" LeftFoot => "Ankle" LeftToes => "Foot" LeftShoulder => "Collar" LeftUpperArm => "Shoulder"
+                LeftLowerArm => "Elbow" LeftHand => "Wrist" _ => ""
+            }
+            return if own.len == 0 { "" } else { fmt.format(a, "{}_{}", if r.side() < 0 { "L" } else { "R" }, own) }
+        },
+        // Blender's human, whose whole back is numbered.
+        fn(r: Role, a: mem.Allocator) -> str {
+            if r.side() == 0 { return match r { Hips => "spine" Spine => "spine.001" Chest => "spine.002" UpperChest => "spine.003" Neck => "spine.004" Head => "spine.006" _ => "" } }
+            let l = if r.side() < 0 { r } else { r.other() }
+            let own = match l {
+                LeftUpperLeg => "thigh" LeftLowerLeg => "shin" LeftFoot => "foot" LeftToes => "toe" LeftShoulder => "shoulder" LeftUpperArm => "upper_arm"
+                LeftLowerArm => "forearm" LeftHand => "hand" LeftThumbMetacarpal => "thumb.01" LeftThumbProximal => "thumb.02" LeftThumbDistal => "thumb.03"
+                LeftIndexProximal => "f_index.01" LeftIndexIntermediate => "f_index.02" LeftIndexDistal => "f_index.03" _ => ""
+            }
+            return if own.len == 0 { "" } else { fmt.format(a, "{}.{}", own, if r.side() < 0 { "L" } else { "R" }) }
+        },
+    ]
+    loop maker in makers[..] {
+        var (r, names) = person(maker, &scratch)
+        defer r.free()
+        let h = guess(&r, &testing.alloc)
+        assert(right_or(&h, &r, &names) == 0)
+        assert(h.missing(&scratch).len == 0)
+    }
+}
+
+test "and by its shape alone, and what is no person is not taken for one" {
+    var scratch = mem.Arena.new(&testing.alloc)
+    defer scratch.destroy()
+    // Numbered, and without fingers, whose ends no shape tells.
+    var (r, names) = person(fn(r: Role, a: mem.Allocator) -> str {
+        let l = if r.side() > 0 { r.other() } else { r }
+        return if l as i64 > Role.LeftHand as i64 { "" } else { fmt.format(a, "joint{}", r as i64) }
+    }, &scratch)
+    defer r.free()
+    var h = guess(&r, &testing.alloc)
+    assert(right_or(&h, &r, &names) == 0 && h.missing(&scratch).len == 0)
+    let was = h.role_of(h.joints[Role.LeftFoot as i64])
+    assert(was != null && was == Role.LeftFoot)
+    h.set(Role.LeftFoot, null)
+    let gone = h.missing(&scratch)
+    assert(h.of(Role.LeftFoot) == null && gone.len == 1 && gone[0] == Role.LeftFoot)
+    var b = rig.Builder.new(&testing.alloc, axes.HOME)
+    defer b.free()
+    let frame = b.joint("frame", -1, trs.Trs[f32] { at: [0.0; 3], turn: quat.Quat.still[f32](), size: [1.0; 3] })
+    _ = b.joint("door", frame, trs.Trs[f32] { at: [1.0, 0.0, 0.0], turn: quat.Quat.still[f32](), size: [1.0; 3] })
+    var door = b.finish(&testing.alloc) catch { panic("no rig") }
+    defer door.free()
+    var none = guess(&door, &testing.alloc)
+    assert(none.missing(&scratch).len == NEEDED.len)
+}
+
+test "names that differ in their side alone" {
+    assert(are_sides("LeftArm", "RightArm") && are_sides("arm_l", "arm_r") && are_sides("Arm.R.001", "Arm.L.001") && are_sides("lefthand", "righthand"))
+    assert(are_sides("mixamorig:LeftHandIndex1", "mixamorig:RightHandIndex1") && are_sides("J_Bip_L_Hand", "J_Bip_R_Hand") && are_sides("Bip01 L Calf", "Bip01 R Calf"))
+    assert(!are_sides("LeftArm", "LeftArm") && !are_sides("LeftArm", "RightLeg") && !are_sides("spine", "spine") && !are_sides("arm_l_01", "arm_r_02"))
+    assert(side("Collar") == 0 && side("arm_l") == -1 && side("blinkRight") == 1)
+}

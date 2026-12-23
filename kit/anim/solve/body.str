@@ -1,0 +1,438 @@
+//! A whole body that reaches for several things at once: a hand to the shelf, the other on the ladder, the feet where they
+//! stand.
+//!
+//!     var all = try body.Tree.new(alloc, &r, hips, [left_hand, right_hand, left_foot, right_foot][..])
+//!     all.stiff[all.of(spine)] = 0.5
+//!     let miss = all.solve(&b, pulls[..], body.How {})
+//!
+//! From each goal back to the root, and from the root to all goals, in turn (FABRIK, for a tree). Where several bones leave one
+//! joint, as at the hips and the chest, they are one piece, and it is turned to suit all of them. **After every round the bones
+//! are as long as they are**, so fewer rounds are further from the goals and never out of shape.
+//!
+//! For one arm `solve/two_bone` is exact and far cheaper. This is for goals that need the body, or fight over it.
+
+use std.math
+use std.mem
+use kit.math.quat
+use kit.anim.pose
+use kit.anim.rig
+use kit.anim.solve
+use kit.anim.solve.limit
+
+/// What a joint is pulled to, and by how much (`solve.Goal`). `from` is the joint nearest the root that gives way to it: a hand
+/// with the chest there does not move the hips. -1 for the root.
+up type Pull = { joint: rig.Joint, goal: solve.Goal, from: rig.Joint = -1 as rig.Joint, miss: f32 = 0.0 }
+
+up type How = {
+    /// How often it goes back and forth at the most, and which part of its height is near enough.
+    rounds: i32 = 16,
+    near: f32 = 1e-3,
+    /// How freely the root goes along, from 0, where it stays, to 1. A goal of its own holds it better.
+    root: f32 = 1.0,
+}
+
+let FREE: ?limit.Limit = null
+
+up type Tree = {
+    /// From the root on, each after the one it hangs from.
+    joints: []rig.Joint,
+    /// For each of them how little it turns, from 0 to 1; how far it may; and which way it bends when it is straight, in the
+    /// model's axes at rest: a knee ahead, an elbow back. 0 for no way.
+    stiff: []f32,
+    limits: []?limit.Limit,
+    bends: [][3]f32,
+    // By places in `joints`: what each hangs from, and its bone from there in that one's axes.
+    above: []i32,
+    // The first that hangs from it and the next that hangs beside it, -1 for none.
+    first: []i32,
+    next: []i32,
+    bone: [][3]f32,
+    long: []f32,
+    // Where each is and is to be, how it is turned, and how the pose has it in the model and in its parent.
+    at: [][3]f32,
+    to: [][3]f32,
+    turn: []quat.Quat[f32],
+    was: []quat.Quat[f32],
+    own: []quat.Quat[f32],
+    // How hard each is pulled from below, and by a goal of its own, by its place among them, -1 for none.
+    much: []f32,
+    pull: []i32,
+    // Whether it cannot be told where what hangs from it goes without how it is turned: it, or one below it, is stiff or
+    // limited.
+    turns: []bool,
+    // What the root hangs from is turned so.
+    held: quat.Quat[f32],
+    height: f32,
+    memory: *mem.Arena,
+}
+up fn Tree.free(t: *Tree) { rig.disown(t.memory) }
+
+/// All joints from `root` to each of `ends`.
+up fn Tree.new(alloc: mem.Allocator, r: *rig.Rig, root: rig.Joint, ends: []rig.Joint) -> Tree ! solve.SolveErr {
+    if !solve.has(r, root) { return err(solve.SolveErr.NotUnder("")) }
+    let scratch = rig.own(alloc)
+    defer rig.disown(scratch)
+    let in_it = rig.many(scratch, r.count(), false)
+    in_it[root as i64] = true
+    var n = 1
+    loop e in ends {
+        if !solve.has(r, e) || e != root && !r.under(e, root) { return err(solve.SolveErr.NotUnder(if solve.has(r, e) { r.names[e as i64] } else { "" })) }
+        var j = e
+        loop !in_it[j as i64] {
+            in_it[j as i64] = true
+            n += 1
+            j = r.parent[j as i64]
+        }
+    }
+    let m = rig.own(alloc)
+    let joints = rig.many(m, n, root)
+    let above = rig.many(m, n, -1 as i32)
+    let place = rig.many(scratch, r.count(), -1 as i32)
+    var k = 0
+    // A rig has a joint after its parent.
+    loop i in 0..r.count() {
+        if !in_it[i] { continue }
+        joints[k] = i as rig.Joint
+        place[i] = k as i32
+        if k > 0 { above[k] = place[r.parent[i] as i64] }
+        k += 1
+    }
+    let (first, next) = (rig.many(m, n, -1 as i32), rig.many(m, n, -1 as i32))
+    k = n - 1
+    loop k > 0 {
+        next[k] = first[above[k] as i64]
+        first[above[k] as i64] = k as i32
+        k -= 1
+    }
+    let (still, zero) = (quat.Quat.still[f32](), [0.0 as f32; 3])
+    return ok(Tree {
+        joints, stiff: rig.many(m, n, 0.0 as f32), limits: rig.many(m, n, FREE), bends: rig.many(m, n, zero), above, first, next, bone: rig.many(m, n, zero), long: rig.many(m, n, 0.0 as f32), at: rig.many(m, n, zero), to: rig.many(m, n, zero),
+        turn: rig.many(m, n, still), was: rig.many(m, n, still), own: rig.many(m, n, still), much: rig.many(m, n, 0.0 as f32), pull: rig.many(m, n, -1 as i32), turns: rig.many(m, n, false), held: still, height: r.height, memory: m,
+    })
+}
+
+/// The place of a joint in `joints`, `stiff`, `limits` and `bends`.
+up fn Tree.of(t: *Tree, j: rig.Joint) -> i64 {
+    loop i, k in t.joints { if k == j { return i } }
+    panic("the tree has no such joint")
+}
+
+// How a joint is turned in the model by how its parent is and how it is in that, and back.
+fn under(b: *solve.Body, j: rig.Joint, above: quat.Quat[f32], own: quat.Quat[f32]) -> quat.Quat[f32] {
+    let p = b.rig.parent[j as i64] as i64
+    return above.mul(if p >= 0 && b.model.mirrored { pose.mirrored(own, b.model.flips[p]) } else { own })
+}
+
+// The turn that brings each child's bone nearest to where it is to be, as seen from `at`; the harder it is pulled the more it
+// counts. Of one child it is the nearest to `from`; of several there is only one, which is sought from `near`, where it was the
+// last time.
+fn Tree.fit(t: *Tree, i: i64, at: [3]f32, from: quat.Quat[f32], near: quat.Quat[f32]) -> quat.Quat[f32] {
+    var (count, last) = (0, 0)
+    var k = t.first[i] as i64
+    loop k >= 0 {
+        if t.much[k] > 0.0 {
+            count += 1
+            last = k
+        }
+        k = t.next[k] as i64
+    }
+    if count == 0 { return from }
+    if count == 1 {
+        let want = t.to[last] - at
+        if math.dot(want, want) <= 0.0 || math.dot(t.bone[last], t.bone[last]) <= 0.0 { return from }
+        return quat.Quat.between(from.rotate(t.bone[last]), want).mul(from).normalize()
+    }
+    var turn = near
+    loop _ in 0..2 {
+        var (twist, along) = ([0.0 as f32; 3], 1e-12 as f32)
+        k = t.first[i] as i64
+        loop k >= 0 {
+            if t.much[k] > 0.0 {
+                let (is, want) = (turn.rotate(t.bone[k]), (t.to[k] - at) * t.much[k])
+                twist += math.cross(is, want)
+                along += math.dot(is, want)
+            }
+            k = t.next[k] as i64
+        }
+        // By half the angle, as a turn that is not of length 1; no more than a radian at once: the wrong way round it would
+        // leap.
+        let by = twist / (2.0 * math.max(math.abs(along), math.norm(twist)))
+        turn = quat.Quat[f32] { x: by.x, y: by.y, z: by.z, w: 1.0 }.mul(turn).normalize()
+        if math.dot(by, by) < 1e-10 { break }
+    }
+    return turn
+}
+
+// How a joint is turned that stands where it does: from how the pose has it, on what is before it, to suit what hangs from it,
+// as far as it may.
+fn Tree.turned(t: *Tree, b: *solve.Body, pulls: []Pull, i: i64) -> quat.Quat[f32] {
+    let j = t.joints[i]
+    let above = if i > 0 { t.turn[t.above[i] as i64] } else { t.held }
+    let carried = under(b, j, above, t.own[i])
+    var turn = t.fit(i, t.at[i], carried, t.turn[i])
+    if t.stiff[i] > 0.0 { turn = carried.nlerp(turn, 1.0 - math.min(t.stiff[i], 1.0)) }
+    if t.pull[i] >= 0 {
+        let g = &pulls[t.pull[i] as i64].goal
+        // An end that is brought somewhere stays turned as it was.
+        if g.place > 0.0 && t.first[i] < 0 { turn = carried.slerp(t.was[i], math.min(g.place, 1.0)) }
+        if g.turned > 0.0 { turn = turn.slerp(g.turn, math.min(g.turned, 1.0)) }
+    }
+    let l = t.limits[i]
+    if l != null { turn = under(b, j, above, l.clamp(b.model.turn_under(b.rig, j, above, turn))) }
+    return turn.normalize()
+}
+
+// From the root on, where each comes to stand. How they are turned is worked out only where that depends on it, or for `all`: a
+// bone that is turned the nearest way ends where the way to its goal does.
+fn Tree.lay(t: *Tree, b: *solve.Body, pulls: []Pull, all: bool) {
+    loop i in 0..t.joints.len {
+        let one = t.first[i] as i64
+        if !all && !(t.much[i] > 0.0) && i > 0 { continue }
+        if !all && !t.turns[i] && one >= 0 && t.next[one] < 0 {
+            let way = t.to[one] - t.at[i]
+            let far = math.norm(way)
+            if far > 0.0 {
+                t.at[one] = t.at[i] + way * (t.long[one] / far)
+                continue
+            }
+        }
+        t.turn[i] = if all || t.turns[i] { t.turned(b, pulls, i) } else { t.fit(i, t.at[i], t.turn[i], t.turn[i]) }
+        var k = one
+        loop k >= 0 {
+            t.at[k] = t.at[i] + t.turn[i].rotate(t.bone[k])
+            k = t.next[k] as i64
+        }
+    }
+}
+
+/// Brings the body as near to all its goals as it comes. Each pull is told how far its joint is off (`miss`), and what comes
+/// back is the furthest. An end is turned as its goal has it or stays turned as it is in the model. Joints of the tree that
+/// nothing pulls go along as the pose has them.
+up fn Tree.solve(t: *Tree, b: *solve.Body, pulls: []Pull, how: How) -> f32 {
+    let n = t.joints.len
+    loop i, j in t.joints {
+        t.at[i] = b.at(j)
+        t.turn[i] = b.turn_of(j)
+        t.turns[i] = t.stiff[i] > 0.0 || t.limits[i] != null
+        t.was[i] = t.turn[i]
+        t.own[i] = b.pose.get(j).turn
+        t.much[i] = 0.0
+        t.pull[i] = -1
+        let p = t.above[i] as i64
+        if p >= 0 { t.bone[i] = t.turn[p].conj().rotate(t.at[i] - t.at[p]) }
+        t.long[i] = math.norm(t.bone[i])
+    }
+    loop k in 1..n {
+        let i = n - k
+        if t.turns[i] { t.turns[t.above[i] as i64] = true }
+    }
+    let over = b.rig.parent[t.joints[0] as i64]
+    t.held = if over as i64 >= 0 { b.turn_of(over) } else { quat.Quat.still[f32]() }
+    loop k in 0..pulls.len {
+        let g = &pulls[k].goal
+        if !(g.place > 0.0) && !(g.turned > 0.0) { continue }
+        var i = t.of(pulls[k].joint)
+        t.pull[i] = k as i32
+        // How hard, up to where it is to give way. Its own joint counts there too: what hangs from it is not pulled by it.
+        loop i >= 0 && g.place > 0.0 {
+            t.much[i] = math.max(t.much[i], math.min(g.place, 1.0))
+            if t.joints[i] == pulls[k].from { break }
+            i = t.above[i] as i64
+        }
+    }
+    let start = t.at[0]
+    // A straight limb is bent a little the way it bends, or it could not tell which way to go.
+    loop i in 1..n {
+        if t.bends[i] == [0.0 as f32; 3] { continue }
+        let (_, rest) = solve.at_rest(b.rig, t.joints[t.above[i] as i64])
+        t.at[i] += t.turn[t.above[i] as i64].mul(rest.conj()).rotate(math.normalize(t.bends[i])) * (0.03 * t.long[i])
+    }
+
+    var worst: f32 = 0.0
+    loop round in 0..math.max(how.rounds as i64, 1) {
+        // Back from the goals: a joint goes to where its bones would have it.
+        var i = n - 1
+        loop i >= 0 {
+            var to = t.at[i]
+            let one = t.first[i] as i64
+            if t.much[i] > 0.0 && one >= 0 {
+                if t.next[one] < 0 && !(t.much[one] > 0.0) {
+                    // What is not pulled goes along.
+                } else if t.next[one] < 0 {
+                    let way = t.to[one] - t.at[i]
+                    let far = math.norm(way)
+                    if far > 0.0 { to = t.to[one] - way * (t.long[one] / far) }
+                } else {
+                    t.turn[i] = t.fit(i, t.at[i], t.turn[i], t.turn[i])
+                    var (sum, count) = ([0.0 as f32; 3], 0.0 as f32)
+                    var k = one
+                    loop k >= 0 {
+                        sum += (t.to[k] - t.turn[i].rotate(t.bone[k])) * t.much[k]
+                        count += t.much[k]
+                        k = t.next[k] as i64
+                    }
+                    if count > 0.0 { to = sum / count }
+                }
+            }
+            if i == 0 { to = start + (to - start) * math.clamp(how.root, 0.0, 1.0) }
+            if t.pull[i] >= 0 {
+                let g = &pulls[t.pull[i] as i64].goal
+                to += (g.at - to) * math.clamp(g.place, 0.0, 1.0)
+            }
+            t.to[i] = to
+            i -= 1
+        }
+        t.at[0] = t.to[0]
+        t.lay(b, pulls, false)
+        let before = worst
+        worst = 0.0
+        loop i in 0..n {
+            if t.pull[i] < 0 { continue }
+            let g = &pulls[t.pull[i] as i64].goal
+            if g.place > 0.0 { worst = math.max(worst, math.distance(t.at[i], g.at) * math.min(g.place, 1.0)) }
+        }
+        if worst < how.near * t.height { break }
+        // It comes hardly nearer: one of them is out of reach, or they pull against each other.
+        if round > 1 && math.abs(before - worst) < 0.25 * how.near * t.height { break }
+    }
+
+    // Into the pose: the root's place, and all turns.
+    t.lay(b, pulls, true)
+    if t.at[0] != start {
+        var x = b.pose.get(t.joints[0])
+        x.at = b.model.place_in_parent(b.rig, t.joints[0], t.at[0])
+        b.pose.set(t.joints[0], x)
+    }
+    loop i, j in t.joints { rig.put_turn(b.pose.joints, j, b.model.turn_under(b.rig, j, if i > 0 { t.turn[t.above[i] as i64] } else { t.held }, t.turn[i])) }
+    b.model.refresh(b.rig, b.pose, t.joints[0])
+    worst = 0.0
+    loop k in 0..pulls.len {
+        pulls[k].miss = math.distance(b.at(pulls[k].joint), pulls[k].goal.at)
+        if pulls[k].goal.place > 0.0 { worst = math.max(worst, pulls[k].miss) }
+    }
+    return worst
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+test use std.testing
+test use kit.math.axes
+test use kit.tests.anim_stage as stage
+
+// Places of `stage.PEOPLE`.
+test let HIPS: rig.Joint = 0 as rig.Joint
+test let CHEST: rig.Joint = 2 as rig.Joint
+test let HEAD: rig.Joint = 4 as rig.Joint
+test let HANDS: [2]rig.Joint = [8 as rig.Joint, 12 as rig.Joint]
+test let FEET: [2]rig.Joint = [15 as rig.Joint, 18 as rig.Joint]
+
+test fn person(m: *mem.Arena, seed: u64) -> (*stage.Stage, *Tree) {
+    let s = mem.create[stage.Stage](m)
+    s.* = stage.Stage.person(m, seed, 1.0, 1.0, axes.HOME)
+    let t = mem.create[Tree](m)
+    t.* = Tree.new(m, &s.rig, HIPS, [HANDS[0], HANDS[1], FEET[0], FEET[1], HEAD][..]) catch { panic("it is a tree") }
+    t.bends[t.of(14 as rig.Joint)] = [0.0, 0.0, 1.0]
+    t.bends[t.of(17 as rig.Joint)] = [0.0, 0.0, 1.0]
+    t.bends[t.of(7 as rig.Joint)] = [0.0, 0.0, -1.0]
+    t.bends[t.of(11 as rig.Joint)] = [0.0, 0.0, -1.0]
+    return (s, t)
+}
+test fn whole(s: *stage.Stage) {
+    loop i in 1..20 {
+        let p = s.rig.parent[i] as i64
+        assert(math.abs(math.distance(s.model.at[i][3].xyz, s.model.at[p][3].xyz) - math.norm(rig.one(s.rig.rest, i as rig.Joint).at)) < 1e-4)
+    }
+}
+
+test "hands to a low shelf, the feet where they stand, and the bones as long as they are" {
+    let m = rig.own(&testing.alloc)
+    defer rig.disown(m)
+    let (s, t) = person(m, 5)
+    defer s.rig.free()
+    defer t.free()
+    var b = s.body()
+    let stood = [b.goal(FEET[0], 1.0), b.goal(FEET[1], 1.0)]
+    var pulls = [
+        Pull { joint: HANDS[0], goal: solve.Goal { at: [0.25, 0.35, 0.55] } }, Pull { joint: HANDS[1], goal: solve.Goal { at: [-0.2, 0.3, 0.5] } },
+        Pull { joint: FEET[0], goal: stood[0] }, Pull { joint: FEET[1], goal: stood[1] },
+    ]
+    let hand = b.turn_of(HANDS[0])
+    let miss = t.solve(&b, pulls[..], How { rounds: 40 })
+    assert(miss < 0.005)
+    whole(s)
+    loop p in pulls[..] { assert(math.distance(b.at(p.joint), p.goal.at) <= miss) }
+    assert(b.turn_of(FEET[0]).angle(stood[0].turn) < 1e-3 && b.turn_of(HANDS[0]).angle(hand) < 1e-3)
+    // The knees did not go back, where they were nearly straight.
+    assert(b.at(14 as rig.Joint).z > 0.02 && b.at(17 as rig.Joint).z > 0.02)
+}
+
+test "what gives way, what is stiff, and what is out of reach" {
+    let m = rig.own(&testing.alloc)
+    defer rig.disown(m)
+    let (s, t) = person(m, 8)
+    defer s.rig.free()
+    defer t.free()
+    var b = s.body()
+    let (hips, head) = (b.at(HIPS), b.at(HEAD))
+    // Within the arm's reach and with the chest alone to give way: the hips do not know of it.
+    var one = [Pull { joint: HANDS[0], goal: solve.Goal { at: [0.4, 1.7, 0.3] }, from: 6 as rig.Joint }]
+    assert(t.solve(&b, one[..], How { rounds: 40 }) < 0.005)
+    assert(math.distance(b.at(HIPS), hips) < 1e-5 && math.distance(b.at(HEAD), head) < 1e-5)
+    // Held at the hips and too high up: it stretches there, and says how much is left.
+    s.pose.rest(&s.rig)
+    b.renew()
+    one[0] = Pull { joint: HANDS[0], goal: solve.Goal { at: [0.3, 3.0, 0.0] } }
+    let miss = t.solve(&b, one[..], How { root: 0.0, rounds: 60 })
+    assert(b.at(HIPS) == hips && math.abs(miss - math.distance(b.at(HANDS[0]), one[0].goal.at)) < 1e-6)
+    assert(b.at(HANDS[0]).y > 1.95 && miss == one[0].miss)
+    whole(s)
+    // A stiff spine is as it was.
+    s.pose.rest(&s.rig)
+    b.renew()
+    let spine = s.pose.get(1 as rig.Joint)
+    t.stiff[t.of(1 as rig.Joint)] = 1.0
+    t.limits[t.of(7 as rig.Joint)] = limit.Limit.cone(s.pose.get(7 as rig.Joint).turn, [1.0, 0.0, 0.0], 0.3, [-0.3, 0.3])
+    _ = t.solve(&b, one[..], How { root: 0.0 })
+    assert(s.pose.get(1 as rig.Joint).turn.angle(spine.turn) < 1e-3)
+    assert(s.pose.get(7 as rig.Joint).turn.angle(rig.turn_of(s.rig.rest, 7 as rig.Joint)) < 0.45)
+}
+
+test "whatever it is asked, it is a body, and no further off than before" {
+    let m = rig.own(&testing.alloc)
+    defer rig.disown(m)
+    let (s, t) = person(m, 12)
+    defer s.rig.free()
+    defer t.free()
+    var b = s.body()
+    var g = rand.Rng.new(3)
+    loop _ in 0..300 {
+        s.shake(&g, 0.8)
+        b.renew()
+        var pulls = [Pull { joint: HANDS[0], goal: solve.Goal {} }, Pull { joint: HANDS[1], goal: solve.Goal {} }, Pull { joint: FEET[0], goal: solve.Goal {} }, Pull { joint: HIPS, goal: b.goal(HIPS, 0.3) }]
+        loop i in 0..3 { pulls[i].goal = solve.Goal { at: b.at(pulls[i].joint) + stage.some(&g) * 0.3, turn: quat.Quat.exp(stage.some(&g)), turned: if i == 1 { 1.0 } else { 0.0 } } }
+        var before: f32 = 0.0
+        loop p in pulls[..] { before = math.max(before, math.distance(b.at(p.joint), p.goal.at)) }
+        let miss = t.solve(&b, pulls[..], How {})
+        assert(math.is_finite(miss) && miss < before)
+        whole(s)
+        assert(b.turn_of(HANDS[1]).angle(pulls[1].goal.turn) < 1e-2)
+    }
+}
+
+test "an elbow that is put somewhere takes its hand along" {
+    let m = rig.own(&testing.alloc)
+    defer rig.disown(m)
+    let (s, t) = person(m, 6)
+    defer s.rig.free()
+    defer t.free()
+    var b = s.body()
+    let elbow = 7 as rig.Joint
+    let own = s.pose.get(HANDS[0])
+    var one = [Pull { joint: elbow, goal: solve.Goal { at: b.at(elbow) + [-0.1 as f32, -0.2, 0.25] } }]
+    assert(t.solve(&b, one[..], How { rounds: 30 }) < 0.003)
+    assert(s.pose.get(HANDS[0]).turn.angle(own.turn) < 1e-3)
+    whole(s)
+}

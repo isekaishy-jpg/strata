@@ -1,0 +1,219 @@
+//! Values that change over time, and the time they change by. What is moved may be a number, a row of numbers or a turn
+//! (`kit.math.quat`), of `f32` or `f64`.
+//!
+//!     var c = value.Cursor { long: 1.2, wrap: value.Wrap.Round }
+//!     let went = c.step(dt)                                       // from where to where, for `value.marker`
+//!     let place = c.at()                                          // from 0 to 1.2
+//!
+//! Keys are in `kit.anim.value.track`, going from here to there in `tween`, many things in order in `timeline`, pictures in
+//! `flipbook`. None of them needs a skeleton, and a program that uses one has only that.
+//!
+//! **Time is `f64` seconds, and is counted on**: a thing that has gone round three times has three times its length behind it.
+//! So a step is always from one time to another, however often it went round within it.
+
+use std.math
+use kit.math.quat
+
+/// What comes after the end, and before the beginning.
+up type Wrap: u8 =
+    /// It stands still there.
+    | Once
+    /// From the beginning again. The end and the beginning are one moment.
+    | Round
+    /// Back the way it came, and on again.
+    | Back
+
+/// Where in something `long` a time is, from 0 to `long`. By `Round` the end itself is the beginning, 0. One of no length has
+/// only 0.
+up fn Wrap.place(w: Wrap, time: f64, long: f64) -> f64 {
+    if !(long > 0.0) { return 0.0 }
+    match w {
+        Once => { return math.clamp(time, 0.0, long) }
+        Round => {
+            let t = time - long * math.floor(time / long)
+            return if t >= long || t < 0.0 { 0.0 } else { t }
+        }
+        Back => {
+            let t = Wrap.Round.place(time, long * 2.0)
+            return if t > long { long * 2.0 - t } else { t }
+        }
+    }
+}
+
+/// A step in time: from `from`, which is not in it, to `to`, which is. So each moment is in one step, however time is cut up.
+up type Step = {
+    from: f64,
+    to: f64,
+    /// Whether `from` is in it too, as in the first step of all.
+    first: bool = false,
+    /// What it is a step in.
+    long: f64,
+    wrap: Wrap = Wrap.Once,
+}
+
+/// A place in something `long`, and how it goes on: a small value, copied to be kept.
+up type Cursor = {
+    long: f64,
+    wrap: Wrap = Wrap.Once,
+    /// How many times as fast it goes; below 0 backward.
+    speed: f64 = 1.0,
+    /// The time gone, counted on over the rounds.
+    time: f64 = 0.0,
+    /// Whether it has been stepped since it was last put somewhere.
+    begun: bool = false,
+}
+
+/// On by `dt` seconds, any number of rounds at once. Not a number, or below 0, it stands still.
+up fn Cursor.step(c: *Cursor, dt: f64) -> Step {
+    if c.wrap == Wrap.Once { c.time = math.clamp(c.time, 0.0, math.max(0.0, c.long)) }
+    let from = c.time
+    let by = dt * c.speed
+    if dt > 0.0 && math.is_finite(by) { c.time += by }
+    if c.wrap == Wrap.Once { c.time = math.clamp(c.time, 0.0, math.max(0.0, c.long)) }
+    let s = Step { from, to: c.time, first: !c.begun, long: c.long, wrap: c.wrap }
+    c.begun = true
+    return s
+}
+
+/// Where it is, from 0 to `long`.
+up fn Cursor.at(c: *Cursor) -> f64 { return c.wrap.place(c.time, c.long) }
+
+/// Put to a time; what is at it is met by the next step.
+up fn Cursor.put(c: *Cursor, time: f64) {
+    assert(math.is_finite(time))
+    c.time = time
+    c.begun = false
+}
+
+/// Whether it stands at the end it was going to. What goes round never does.
+up fn Cursor.done(c: *Cursor) -> bool {
+    return c.wrap == Wrap.Once && c.begun && (if c.speed < 0.0 { c.time <= 0.0 } else { c.time >= c.long })
+}
+
+/// How many times it has gone from one end to the other.
+up fn Cursor.rounds(c: *Cursor) -> i64 { return if c.long > 0.0 { math.floor(c.time / c.long) as i64 } else { 0 } }
+
+// Whether the floats of `T` take four bytes, and whether it is a turn.
+fn small[T]() -> bool {
+    let of = type_info(T).elem
+    return if of != null { of.size == 4 } else { sizeof(T) == 4 || type_info(T) == type_info(quat.Quat[f32]) }
+}
+/// Whether `T` is a turn, whose four numbers are kept one long.
+up fn is_turn[T]() -> bool { return type_info(T) == type_info(quat.Quat[f32]) || type_info(T) == type_info(quat.Quat[f64]) }
+
+/// All its numbers in `f64`, one after another; for a `T` of at most sixteen.
+up fn numbers[T](a: T) -> [16]f64 {
+    var out = [0.0; 16]
+    if small[T]() { loop i, x in (&a as *[(sizeof(T) + 3) / 4]f32)[..] { out[i] = x as f64 } } else { loop i, x in (&a as *[(sizeof(T) + 7) / 8]f64)[..] { out[i] = x } }
+    return out
+}
+
+/// And back: the first of them, as many as `T` has.
+up fn of_numbers[T](x: [16]f64) -> T {
+    assert(sizeof(T) <= 64 || !small[T]() && sizeof(T) <= 128)
+    if small[T]() {
+        let r = x as [16]f32
+        return (&r as *T).*
+    }
+    return (&x as *T).*
+}
+
+/// `x` in every number of it; and nothing of it, 0 in every one.
+up fn every[T](x: f64) -> T { return of_numbers[T]([x; 16]) }
+up fn none[T]() -> T { return every[T](0.0) }
+
+/// `a` times `s` and `b` times `t`, added up, number by number. Of a turn this is not one long.
+up fn sum[T](a: T, s: f64, b: T, t: f64) -> T {
+    if small[T]() {
+        let r = (&a as *[(sizeof(T) + 3) / 4]f32).* * s as f32 + (&b as *[(sizeof(T) + 3) / 4]f32).* * t as f32
+        return (&r as *T).*
+    }
+    let r = (&a as *[(sizeof(T) + 7) / 8]f64).* * s + (&b as *[(sizeof(T) + 7) / 8]f64).* * t
+    return (&r as *T).*
+}
+
+/// Whether every number of it is one: no NaN, nothing infinite.
+up fn sound[T](a: T) -> bool {
+    let off = sum(a, 0.0, a, 0.0)
+    return off == none[T]()
+}
+
+/// `a` made one long if it is a turn; anything else as it is.
+up fn made[T](a: T) -> T {
+    if !is_turn[T]() { return a }
+    if small[T]() {
+        let q = (&a as *quat.Quat[f32]).*.normalize()
+        return (&q as *T).*
+    }
+    let q = (&a as *quat.Quat[f64]).*.normalize()
+    return (&q as *T).*
+}
+
+/// Whether two turns are given as opposite numbers, one having to be turned about to go the short way. Of anything else, no.
+up fn opposed[T](a: T, b: T) -> bool {
+    if !is_turn[T]() { return false }
+    let (p, q) = (numbers(a), numbers(b))
+    return p[0] * q[0] + p[1] * q[1] + (p[2] * q[2] + p[3] * q[3]) < 0.0
+}
+
+/// From `a` at 0 to `b` at 1, straight, and a turn the short way round and evenly. At 0 and 1 the two themselves, to the bit
+/// but for a turn's sign.
+up fn mix[T](a: T, b: T, share: f64) -> T {
+    if share == 0.0 { return a }
+    if share == 1.0 { return b }
+    if is_turn[T]() {
+        if small[T]() {
+            let q = (&a as *quat.Quat[f32]).*.slerp((&b as *quat.Quat[f32]).*, share as f32)
+            return (&q as *T).*
+        }
+        let q = (&a as *quat.Quat[f64]).*.slerp((&b as *quat.Quat[f64]).*, share)
+        return (&q as *T).*
+    }
+    return sum(a, 1.0 - share, b, share)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "there, round and back" {
+    assert(Wrap.Once.place(3.0, 2.0) == 2.0 && Wrap.Once.place(-1.0, 2.0) == 0.0)
+    assert(Wrap.Round.place(5.0, 2.0) == 1.0 && Wrap.Round.place(-0.5, 2.0) == 1.5 && Wrap.Round.place(4.0, 2.0) == 0.0)
+    assert(Wrap.Back.place(3.0, 2.0) == 1.0 && Wrap.Back.place(2.0, 2.0) == 2.0 && Wrap.Back.place(-0.5, 2.0) == 0.5 && Wrap.Back.place(5.0, 2.0) == 1.0)
+    // Just below 0 there is no place that rounds to the end.
+    assert(Wrap.Round.place(-1e-30, 2.0) == 0.0)
+    loop w in [Wrap.Once, Wrap.Round, Wrap.Back][..] { assert(w.place(3.0, 0.0) == 0.0) }
+}
+
+test "a cursor stops, goes round and backward" {
+    var c = Cursor { long: 1.0 }
+    let a = c.step(0.75)
+    assert(a.first && a.from == 0.0 && a.to == 0.75 && !c.done())
+    assert(c.step(0.75).to == 1.0 && c.done())
+    c = Cursor { long: 1.0, wrap: Wrap.Round }
+    _ = c.step(3.25)
+    assert(c.at() == 0.25 && c.rounds() == 3 && !c.done() && !c.step(0.0).first)
+    c.speed = -1.0
+    _ = c.step(4.0)
+    assert(c.at() == 0.25)
+    c.wrap = Wrap.Once
+    c.put(1.0)
+    assert(!c.done())
+    _ = c.step(5.0)
+    assert(c.at() == 0.0 && c.done())
+    _ = c.step(math.NAN)
+    _ = c.step(-1.0)
+    assert(c.at() == 0.0)
+}
+
+test "between numbers, rows and turns" {
+    assert(mix(1.0 as f32, 3.0, 0.5) == 2.0 && mix([1.0, 2.0, 3.0], [3.0, 3.0, 3.0], 0.25) == [1.5, 2.25, 3.0])
+    let a = quat.Quat.about([0.0, 1.0, 0.0], 0.2 as f64)
+    let b = quat.Quat.about([0.0, 1.0, 0.0], 1.0 as f64)
+    let c = quat.Quat[f64] { x: -b.x, y: -b.y, z: -b.z, w: -b.w }
+    assert(opposed(a, c) && !opposed(a, b) && !opposed(1.0, -1.0))
+    assert(mix(a, c, 0.5).angle(quat.Quat.about([0.0, 1.0, 0.0], 0.6 as f64)) < 1e-15)
+    assert(sound([1.0 as f32, 2.0]) && !sound([1.0, math.NAN]) && !sound(math.INF) && sound(a))
+    let long = made(sum(a, 3.0, b, 0.0))
+    assert(long.angle(a) < 1e-15)
+}

@@ -111,6 +111,55 @@ fn an_isolated_program_has_an_empty_host_and_a_fixed_clock() {
 }
 
 #[test]
+fn what_only_the_exact_engine_has_asks_for_it() {
+    let dir = std::env::temp_dir().join(format!("strata_rails_shim_engine_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("p.str"), FILES).unwrap();
+    let out = Command::new(RAILS)
+        .args(["--memory", "--isolate", "p.str", "--", "a b\\", "c\\\"d", "e\\"])
+        .current_dir(&dir)
+        .env("STRATA_HOME", home())
+        .env("STRATA_RAILS_COMPILER_BUILD", strata::BUILD)
+        .output()
+        .unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    let text = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+    // And each argument comes as it was given.
+    assert!(text.starts_with("a b\\\nc\\\"d\ne\\\nno PATH\nkept\n"), "{text}{}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
+fn a_path_from_the_root_and_one_of_a_network_are_found() {
+    let src = "use std.fs\nuse std.io\n\nup fn main() -> i64 {\n\
+               \x20   loop p in [\"\\\\Windows\", \"/Windows\", \"\\\\\\\\?\\\\C:\\\\Windows\", \"C:\\\\Windows\\\\\"][..] {\n        io.println(if fs.is_dir(p) { \"there\" } else { \"gone\" })\n    }\n    return 0\n}\n";
+    let (code, out, err) = rails("roots", src, &[]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, "there\nthere\nthere\nthere\n", "{err}");
+}
+
+#[test]
+fn a_time_limit_runs_out_beside_a_thread_that_never_waits() {
+    // On a condition variable, and on a handle.
+    let wait = |ask: &str| {
+        format!(
+            "use std.sync\nuse std.atomic\n\n\
+             extern \"kernel32.dll\" fn CreateEventW(sec: ?*u8, manual: i32, set: i32, name: ?*u8) -> ?*u8\n\
+             extern \"kernel32.dll\" fn WaitForSingleObject(h: ?*u8, ms: u32) -> u32\n\n\
+             type Shared = {{ go: sync.Event = sync.Event {{}}, late: u32 = 0 }}\n\n\
+             fn waiter(p: *u8) -> u32 {{\n    let s = p as *Shared\n    {ask}\n    atomic.store(&s.late, 1 as u32, atomic.Order.SeqCst)\n    return 0\n}}\n\n\
+             up fn main() -> i64 {{\n    var s = Shared {{}}\n    var t = sync.spawn(waiter, &s as *u8)\n    \
+             loop atomic.load(&s.late, atomic.Order.SeqCst) == 0 {{\n        atomic.spin_hint()\n    }}\n    t.join()\n    return 5\n}}\n"
+        )
+    };
+    for (name, ask) in [("limit_cond", "let _ = s.go.wait_ms(5)"), ("limit_handle", "let _ = WaitForSingleObject(CreateEventW(null, 1, 0, null), 5)")] {
+        let (code, _, err) = rails(name, &wait(ask), &[]);
+        assert_eq!(code, 0, "{err}");
+        assert!(err.contains("rails memory: the program ended with exit code 5"), "{name}: {err}");
+    }
+}
+
+#[test]
 fn native_calls_hand_their_memory_to_foreign_code_and_say_it_is_not_checked() {
     let src = "use std.io\n\nextern \"kernel32.dll\" fn GetSystemDirectoryA(buf: *u8, size: u32) -> u32\n\n\
                up fn main() -> i64 {\n    var buf: [260]u8 = [0; 260]\n    let n = GetSystemDirectoryA(&buf[0], 260)\n\

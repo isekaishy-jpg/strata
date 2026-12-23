@@ -1,0 +1,103 @@
+//! How much of each joint and channel: which part of the body a layer has, or who may lag behind.
+//!
+//!     var upper = mask.Mask.new(alloc, &r, 0.0)
+//!     upper.branch_fading(&r, spine, 1.0, 3)          // from the third joint up the spine wholly
+//!     mix.blend(&walk, &wave, 1.0, &upper, &out)
+//!
+//! Where it is 0 for eight joints side by side, they are not worked at all.
+
+use std.math
+use std.mem
+use kit.anim.rig
+
+/// Of each joint, eight at a time as a pose has them, and of each channel, in room for whole eights. From 0 to 1, though
+/// nothing here holds it to that. Past the last joint and channel it is 0.
+up type Mask = { joints: [][8]f32, channels: []f32 }
+
+/// One by its name, as a graph's rows ask for it.
+up type Named = { name: str, mask: *Mask }
+
+up fn Mask.of(m: *Mask, j: rig.Joint) -> f32 { return m.joints[j as i64 / 8][j as i64 % 8] }
+up fn Mask.joint(m: *Mask, j: rig.Joint, w: f32) { m.joints[j as i64 / 8][j as i64 % 8] = w }
+
+/// The same for all.
+up fn Mask.new(alloc: mem.Allocator, r: *rig.Rig, all: f32) -> Mask {
+    var m = Mask { joints: rig.many(alloc, r.rest.len, [0.0 as f32; 8]), channels: rig.many[f32](alloc, rig.groups(r.channels.len) * 8, 0.0) }
+    loop i in 0..r.count() { m.joint(i as rig.Joint, all) }
+    loop i in 0..r.channels.len { m.channels[i] = all }
+    return m
+}
+up fn Mask.free(m: *Mask, alloc: mem.Allocator) {
+    mem.free_array(alloc, m.joints.ptr, math.max(m.joints.len, 1))
+    mem.free_array(alloc, m.channels.ptr, math.max(m.channels.len, 1))
+}
+
+/// A joint and all that hangs from it, rising from joint to joint, and whole only `over` joints down each limb: for a spine, 3
+/// gives a third, two thirds and then all of `w`.
+up fn Mask.branch_fading(m: *Mask, r: *rig.Rig, j: rig.Joint, w: f32, over: i64) {
+    loop i in j as i64..r.count() {
+        if !r.under(i as rig.Joint, j) { continue }
+        var deep = 1
+        var at = i as rig.Joint
+        loop at != j && deep < over {
+            at = r.parent[at as i64]
+            deep += 1
+        }
+        m.joint(i as rig.Joint, w * (deep as f32 / math.max(over, 1) as f32))
+    }
+}
+
+/// A joint and all that hangs from it.
+up fn Mask.branch(m: *Mask, r: *rig.Rig, j: rig.Joint, w: f32) { m.branch_fading(r, j, w, 1) }
+
+/// What is left of 1.
+up fn Mask.invert(m: *Mask, r: *rig.Rig) {
+    loop i in 0..r.count() { m.joint(i as rig.Joint, 1.0 - m.of(i as rig.Joint)) }
+    loop i in 0..r.channels.len { m.channels[i] = 1.0 - m.channels[i] }
+}
+
+/// Only where both are.
+up fn Mask.times(m: *Mask, by: *Mask) {
+    loop i in 0..m.joints.len { m.joints[i] *= by.joints[i] }
+    loop i in 0..m.channels.len { m.channels[i] *= by.channels[i] }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use kit.math.axes
+test use kit.math.quat
+test use kit.math.trs
+
+test "a branch, one that fades in, and what is left" {
+    var b = rig.Builder.new(&testing.alloc, axes.HOME)
+    defer b.free()
+    let at = trs.Trs[f32] { at: [0.0, 1.0, 0.0], turn: quat.Quat.still[f32](), size: [1.0; 3] }
+    let hips = b.joint("hips", -1, at)
+    var up_to = b.joint("spine1", hips, at)
+    _ = b.joint("leg", hips, at)
+    loop name in ["spine2", "spine3", "neck", "head", "a", "b", "c"][..] { up_to = b.joint(name, up_to, at) }
+    _ = b.channel("smile", 0.0)
+    var r = b.finish(&testing.alloc) catch { panic("no rig") }
+    defer r.free()
+    let j = fn(r: *rig.Rig, name: str) -> rig.Joint {
+        let at = r.find(name)
+        return if at == null { -1 as rig.Joint } else { at }
+    }
+    var m = Mask.new(&testing.alloc, &r, 0.0)
+    defer m.free(&testing.alloc)
+    m.branch_fading(&r, j(&r, "spine1"), 0.9, 3)
+    assert(math.abs(m.of(j(&r, "spine1")) - 0.3) < 1e-6 && math.abs(m.of(j(&r, "spine2")) - 0.6) < 1e-6)
+    assert(m.of(j(&r, "spine3")) == 0.9 && m.of(j(&r, "c")) == 0.9 && m.of(j(&r, "leg")) == 0.0 && m.of(j(&r, "hips")) == 0.0)
+    m.invert(&r)
+    assert(m.of(j(&r, "leg")) == 1.0 && math.abs(m.of(j(&r, "c")) - 0.1) < 1e-6 && m.channels[0] == 1.0 && m.channels[1] == 0.0)
+    // Past the last joint it stays 0.
+    assert(r.count() == 10 && m.joints[1][2] == 0.0)
+    var legs = Mask.new(&testing.alloc, &r, 0.0)
+    defer legs.free(&testing.alloc)
+    legs.branch(&r, j(&r, "leg"), 0.5)
+    m.times(&legs)
+    assert(m.of(j(&r, "leg")) == 0.5 && m.of(j(&r, "c")) == 0.0 && m.channels[0] == 0.0)
+}

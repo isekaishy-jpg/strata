@@ -406,6 +406,7 @@ fn find_loaded(f: &IrFn, uses: &[usize], defs: &[usize], made: &mut [Made]) {
                     Some(&Instr::WideOp { op, lhs, rhs, ty, .. }) if lhs != rhs && !bytes_multiplied(op, ty) => Some(rhs),
                     Some(&Instr::WideMath { op: MathOp::Pick(_) | MathOp::Join, args: [a, b, _], ty, .. }) if a != b && ty.single().is_some() && ty.ymm() => Some(b),
                     Some(&Instr::WideMath { op: MathOp::Fma, args: [_, b, _], .. }) => Some(b),
+                    Some(&Instr::WideMask { op: BinaryOp::Eq | BinaryOp::Ne, lhs, rhs, ty: IrTy::Wide { of, .. }, .. }) if lhs != rhs && !of.is_float() => Some(rhs),
                     _ => None,
                 };
                 if last == Some(dst) {
@@ -418,6 +419,13 @@ fn find_loaded(f: &IrFn, uses: &[usize], defs: &[usize], made: &mut [Made]) {
                 continue;
             }
             let next = bb.instrs[k + 1..].iter().find(|i| !codeless(i, made));
+            // A float is spread over a row from where it is.
+            if let Some(&Instr::Splat { src, ty, .. }) = next {
+                if src == dst && ty.single() == Some(size == MemSize::F32) && matches!(size, MemSize::F32 | MemSize::F64) {
+                    made[dst] = Made::Loaded;
+                }
+                continue;
+            }
             // A byte is compared where it is, for equality with one that fits or by the branch that
             // asks whether it is 0. The rest of the number it would be read as says nothing more.
             if size == MemSize::B1 {
@@ -3498,6 +3506,7 @@ fn emit_wide(asm: &mut Asm, folded_mem: Option<Mem>, ins: &Instr, vreg_locs: &[L
                 // (Zero is made in a register with no read.)
                 Loc::Float(c) if c.bits() != 0 => c.mem(asm).into(),
                 Loc::Stack(disp) => Mem::frame(disp).into(),
+                Loc::Loaded => take_loaded(asm).into(),
                 src => in_xmm(asm, src, SECOND).into(),
             };
             let v = match (single, ymm) {
@@ -3643,7 +3652,8 @@ fn compare_whole(asm: &mut Asm, op: BinaryOp, l: Loc, r: Loc, ty: IrTy) -> bool 
     };
     if matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
         let a = in_lanes(asm, l, SCRATCH, ymm);
-        asm.vex(equal, ymm, s, a as u8, lanes_operand(r), None);
+        let b = last_lanes(asm, r);
+        asm.vex(equal, ymm, s, a as u8, b, None);
         return op == BinaryOp::Ne;
     }
     // `a > b`, or the opposite of it.
@@ -4473,22 +4483,23 @@ fn emit_instr(
             });
         }
         Instr::AddImm { dst, src, imm } => {
+            let imm = &i32::try_from(*imm).expect("what is added to an address or a count has 32 bits");
             let target_r = result_reg(vreg_locs[*dst]);
             if let Loc::Reg(src_r) = vreg_locs[*src] {
                 if src_r != target_r && *imm != 0 {
-                    asm.lea_reg_disp(target_r, src_r, *imm as i32);
+                    asm.lea_reg_disp(target_r, src_r, *imm);
                 } else {
                     if src_r != target_r {
                         asm.mov_rr(target_r, src_r);
                     }
                     if *imm != 0 {
-                        asm.add_ri32(target_r, *imm as i32);
+                        asm.add_ri32(target_r, *imm);
                     }
                 }
             } else {
                 read_vreg(asm, target_r, vreg_locs[*src]);
                 if *imm != 0 {
-                    asm.add_ri32(target_r, *imm as i32);
+                    asm.add_ri32(target_r, *imm);
                 }
             }
             finish(asm, vreg_locs[*dst], Reg::Rax);

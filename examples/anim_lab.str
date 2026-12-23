@@ -1,27 +1,36 @@
-//! Stage 11 — Strata Animation Lab: interactive standalone Win32 3D animation viewer
-//! sharing one controller across live interactive window, `--smoke` unattended Win32 smoke
-//! verification, and `--headless` scripted PNG + contact-sheet capture.
+//! The animation lab: a person made of code alone, driven by `kit.anim.player`, in a window to try it in.
 //!
-//! Uses ONLY public `kit.anim.*`, `kit.window.run`, `kit.pixelbuffer.*`, and `kit.media.codec.png` APIs.
+//!   Up / Down      : faster and slower: standing, walking, jogging, running, blended with their feet in step
+//!   J              : jump: take off, in the air for as long as that is, and land
+//!   W              : wave, with one arm over whatever the rest does
+//!   Space          : stop time; Right steps it by a sixtieth of a second
+//!   B              : the body or its joints
+//!   Mouse drag     : go round the person; the wheel goes nearer
+//!   Escape         : close
 //!
-//! Controls (live window):
-//!   Mouse drag     : orbit camera (yaw / pitch)
-//!   Timeline click : scrub playhead directly
-//!   Space          : play / pause
-//!   Left / Right   : single-step -/+ 1/60s
-//!   R              : toggle reverse playback
-//!   L              : cycle Loop / PingPong / Once
-//!   1 / 2 / 3      : switch scene (1=Crane+IK, 2=Walker+Mask+FootIK, 3=Skinned Elbow Sleeve+Morph)
-//!   S / K / I / B  : toggle Skin mesh / Skeleton bones / IK solver / Baked reduced clip
-//!   Esc            : close window cleanly
-use kit.anim.math as am
-use kit.anim.clip as ac
-use kit.anim.player as ap
-use kit.anim.rig as ar
-use kit.anim.skin as ask
-use kit.anim.blend as ab
-use kit.anim.ik as aik
-use kit.anim.bake as abk
+//! The marks on the ground are laid as feet come down (`Player.events`): that they stay under the foot shows that the gaits
+//! are in step. The bar at the bottom is the clip that leads, with its marks.
+//!
+//! `--headless` writes pictures into `examples/out/anim`; `--smoke` opens the window, tries all of it, and closes it.
+use kit.anim.clip
+use kit.anim.clip.build
+use kit.anim.clip.sequence
+use kit.anim.clip.sync
+use kit.anim.draw
+use kit.anim.player
+use kit.anim.pose
+use kit.anim.pose.space
+use kit.anim.rig
+use kit.anim.rig.humanoid
+use kit.anim.rig.mask
+use kit.anim.skin
+use kit.anim.value.marker
+use kit.anim.value.track
+use kit.math.axes
+use kit.math.curve.spline
+use kit.math.ease
+use kit.math.quat
+use kit.math.trs
 use kit.media.codec.png
 use kit.pixelbuffer.buffer as pb
 use kit.pixelbuffer.presenter
@@ -32,8 +41,6 @@ use std.io
 use std.math
 use std.mem
 use std.vec
-
-fn pos_of(m: [4][4]f64) -> [3]f64 { return [m[3][0], m[3][1], m[3][2]] }
 
 fn pack_rgb(r: i32, g: i32, b: i32) -> u32 {
     let cr = if r < 0 { 0 as i32 } else if r > 255 { 255 as i32 } else { r }
@@ -152,16 +159,11 @@ fn draw_line_3d(pix: pb.Pixels, zbuf: *vec.Vec[f32], cam: *Camera, a: [3]f64, b:
     }
 }
 
-fn draw_tri_3d(pix: pb.Pixels, zbuf: *vec.Vec[f32], cam: *Camera, a: [3]f64, b: [3]f64, c: [3]f64, nrm: [3]f64, base_r: f64, base_g: f64, base_b: f64) {
+fn draw_tri_3d(pix: pb.Pixels, zbuf: *vec.Vec[f32], cam: *Camera, a: [3]f64, b: [3]f64, c: [3]f64, light: [3]f64, color: [3]f64) {
     let pa = project(cam, a)
     let pb_pt = project(cam, b)
     let pc = project(cam, c)
     if !pa.vis || !pb_pt.vis || !pc.vis { return }
-
-    let light = math.normalize([0.45, 0.80, 0.40])
-    let ndl = math.abs(math.dot(math.normalize(nrm), light))
-    let shade = 0.28 + 0.72 * ndl
-    let col = pack_rgb((base_r * shade) as i32, (base_g * shade) as i32, (base_b * shade) as i32)
 
     let min_x = math.max(0.0, math.floor(math.min(pa.x, math.min(pb_pt.x, pc.x)))) as i32
     let max_x = math.min((pix.width - 1) as f64, math.ceil(math.max(pa.x, math.max(pb_pt.x, pc.x)))) as i32
@@ -184,7 +186,8 @@ fn draw_tri_3d(pix: pb.Pixels, zbuf: *vec.Vec[f32], cam: *Camera, a: [3]f64, b: 
             let w2 = 1.0 - w0 - w1
             if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
                 let z = (w0 * pa.z + w1 * pb_pt.z + w2 * pc.z) as f32
-                put_px(pix, zbuf, x, y, z, col)
+                let shade = color * (w0 * light.x + w1 * light.y + w2 * light.z)
+                put_px(pix, zbuf, x, y, z, pack_rgb(shade.x as i32, shade.y as i32, shade.z as i32))
             }
             x += 1
         }
@@ -225,612 +228,621 @@ fn draw_diamond_3d(pix: pb.Pixels, zbuf: *vec.Vec[f32], cam: *Camera, c: [3]f64,
 }
 
 // ===========================================================================
-// Shared LabApp Controller (used by Live, --smoke, and --headless modes)
+// The person
 // ===========================================================================
 
-type LabApp = {
+let THIGH: f64 = 0.44
+let SHIN: f64 = 0.42
+let ANKLE: f64 = 0.08
+
+// Joints by VRM's names, so that `humanoid.guess` finds them. Ahead is +Z, up +Y, and so the left is +X.
+fn person(alloc: mem.Allocator) -> rig.Rig ! rig.RigErr {
+    var b = rig.Builder.new(alloc, axes.HOME)
+    defer b.free()
+    let at = fn(x: f32, y: f32, z: f32) -> trs.Trs[f32] { return trs.Trs[f32] { at: [x, y, z], turn: quat.Quat.still[f32](), size: [1.0; 3] } }
+    let root = b.joint("root", -1, at(0.0, 0.0, 0.0))
+    let hips = b.joint("hips", root, at(0.0, (THIGH + SHIN + ANKLE + 0.05) as f32, 0.0))
+    let spine = b.joint("spine", hips, at(0.0, 0.12, 0.0))
+    let chest = b.joint("chest", spine, at(0.0, 0.18, 0.0))
+    let neck = b.joint("neck", chest, at(0.0, 0.22, 0.0))
+    let head = b.joint("head", neck, at(0.0, 0.1, 0.0))
+    b.socket("crown", head, at(0.0, 0.22, 0.0))
+    loop side in 0..2 {
+        let x = if side == 0 { 1.0 as f32 } else { -1.0 }
+        let names = if side == 0 {
+            ["leftUpperLeg", "leftLowerLeg", "leftFoot", "leftToes", "leftUpperArm", "leftLowerArm", "leftHand"]
+        } else {
+            ["rightUpperLeg", "rightLowerLeg", "rightFoot", "rightToes", "rightUpperArm", "rightLowerArm", "rightHand"]
+        }
+        let thigh = b.joint(names[0], hips, at(0.1 * x, -0.05, 0.0))
+        let shin = b.joint(names[1], thigh, at(0.0, -THIGH as f32, 0.0))
+        let foot = b.joint(names[2], shin, at(0.0, -SHIN as f32, 0.0))
+        _ = b.joint(names[3], foot, at(0.0, -0.06, 0.14))
+        let arm = b.joint(names[4], chest, at(0.2 * x, 0.16, 0.0))
+        let fore = b.joint(names[5], arm, at(0.0, -0.28, 0.0))
+        _ = b.joint(names[6], fore, at(0.0, -0.26, 0.0))
+    }
+    return b.finish(alloc)
+}
+
+// ===========================================================================
+// Their skin
+// ===========================================================================
+
+// Tubes about the joints as they are at rest, bent by them.
+type Flesh = { points: []skin.Point, ties: []skin.Tie, bent: []skin.Point, faces: [][3]i32, colors: [][3]f64, leans: rig.Skin, palette: [][4][4]f32, bounds: skin.Bounds }
+
+type Made = { points: vec.Vec[skin.Point], ties: vec.Vec[skin.Tie], faces: vec.Vec[[3]i32], colors: vec.Vec[[3]f64] }
+
+let AROUND: i64 = 14
+
+// A tube through rings of `x, y, z, half as broad, half as deep`, that leans on the joints of a chain, from one to the next
+// about each joint.
+fn Made.tube(m: *Made, alloc: mem.Allocator, model: *pose.Model, chain: []rig.Joint, rings: [][5]f64, color: [3]f64) {
+    var way = spline.Spline.through(alloc, rings, false)
+    let (first, n) = (m.points.len, (rings.len - 1) * 4 + 1)
+    loop i in 0..n {
+        let place = i as f64 / 4.0
+        let (at, on) = (way.at(place), way.tangent(place))
+        let along = math.normalize([on[0], on[1], on[2]])
+        let deep = math.normalize(math.cross([1.0, 0.0, 0.0], along))
+        let across = math.cross(along, deep)
+        loop k in 0..AROUND {
+            let (s, c) = math.sin_cos(math.TAU * k as f64 / AROUND as f64)
+            let p = ([at[0], at[1], at[2]] + across * (c * at[3]) + deep * (s * at[4])) as [3]f32
+            var tie = skin.Tie { weights: [1.0, 0.0, 0.0, 0.0] }
+            tie.joints[0] = chain[0] as u16
+            loop j in 1..chain.len {
+                // From one to the other across the joint, the way the limb goes on from there.
+                let here = model.at[chain[j] as i64][3].xyz
+                let next = if j + 1 < chain.len { model.at[chain[j + 1] as i64][3].xyz } else { here * 2.0 - model.at[chain[j - 1] as i64][3].xyz }
+                let share = ease.Ease.InOutSine.at(math.clamp(math.dot(p - here, math.normalize(next - here)) / 0.12 + 0.5, 0.0, 1.0))
+                tie.joints[j] = chain[j] as u16
+                tie.weights[j] = tie.weights[j - 1] * share
+                tie.weights[j - 1] -= tie.weights[j]
+            }
+            m.points.push(skin.Point { place: p })
+            m.ties.push(tie)
+            if i == 0 { continue }
+            let (a, b) = ((first + (i - 1) * AROUND) as i32, (first + i * AROUND) as i32)
+            let (k0, k1) = (k as i32, ((k + 1) % AROUND) as i32)
+            m.faces.push([a + k0, b + k0, b + k1])
+            m.faces.push([a + k0, b + k1, a + k1])
+            m.colors.push(color)
+            m.colors.push(color)
+        }
+    }
+}
+
+fn Flesh.new(alloc: mem.Allocator, r: *rig.Rig, who: *humanoid.Humanoid) -> Flesh {
+    var model = pose.Model.new(alloc, r)
+    pose.Pose.new(alloc, r).to_model(r, &model)
+    var m = Made { points: vec.Vec.new[skin.Point](alloc), ties: vec.Vec.new[skin.Tie](alloc), faces: vec.Vec.new[[3]i32](alloc), colors: vec.Vec.new[[3]f64](alloc) }
+    let j = &who.joints
+    let of = fn(j: *[66]rig.Joint, r: humanoid.Role, s: i64) -> rig.Joint { return j[(if s == 0 { r } else { r.other() }) as i64] }
+    let (hips, chest, neck) = (of(j, humanoid.Role.Hips, 0), of(j, humanoid.Role.Chest, 0), of(j, humanoid.Role.Neck, 0))
+    m.tube(alloc, &model, [hips, of(j, humanoid.Role.Spine, 0), chest, neck][..], [
+        [0.0, 0.86, 0.0, 0.02, 0.02], [0.0, 0.89, 0.0, 0.13, 0.1], [0.0, 0.99, 0.0, 0.165, 0.115], [0.0, 1.11, 0.0, 0.135, 0.1], [0.0, 1.29, 0.0, 0.165, 0.115],
+        [0.0, 1.42, 0.0, 0.18, 0.105], [0.0, 1.49, 0.0, 0.11, 0.08], [0.0, 1.53, 0.0, 0.05, 0.05], [0.0, 1.6, 0.01, 0.045, 0.048],
+    ][..], [80.0, 140.0, 200.0])
+    m.tube(alloc, &model, [neck, of(j, humanoid.Role.Head, 0)][..], [
+        [0.0, 1.575, 0.03, 0.01, 0.01], [0.0, 1.6, 0.025, 0.05, 0.065], [0.0, 1.7, 0.02, 0.078, 0.1], [0.0, 1.78, 0.015, 0.072, 0.092], [0.0, 1.83, 0.01, 0.01, 0.01],
+    ][..], [225.0, 180.0, 150.0])
+    loop s in 0..2 {
+        let x = if s == 0 { 1.0 } else { -1.0 }
+        // The left has a colour of its own.
+        let color = if s == 0 { [90.0, 190.0, 130.0] } else { [90.0, 130.0, 200.0] }
+        let foot = of(j, humanoid.Role.LeftFoot, s)
+        m.tube(alloc, &model, [hips, of(j, humanoid.Role.LeftUpperLeg, s), of(j, humanoid.Role.LeftLowerLeg, s), foot][..], [
+            [0.09 * x, 1.0, 0.0, 0.02, 0.02], [0.09 * x, 0.95, 0.0, 0.08, 0.095], [0.1 * x, 0.85, 0.0, 0.085, 0.095], [0.1 * x, 0.68, 0.0, 0.07, 0.08], [0.1 * x, 0.5, 0.0, 0.05, 0.058],
+            [0.1 * x, 0.38, -0.01, 0.052, 0.06], [0.1 * x, 0.2, 0.0, 0.038, 0.042], [0.1 * x, 0.08, 0.0, 0.034, 0.042], [0.1 * x, 0.045, 0.0, 0.01, 0.01],
+        ][..], color)
+        m.tube(alloc, &model, [foot, of(j, humanoid.Role.LeftToes, s)][..], [
+            [0.1 * x, 0.045, -0.07, 0.01, 0.01], [0.1 * x, 0.045, -0.05, 0.034, 0.04], [0.1 * x, 0.05, 0.03, 0.04, 0.045], [0.1 * x, 0.03, 0.13, 0.045, 0.026], [0.1 * x, 0.02, 0.2, 0.02, 0.01],
+        ][..], [60.0, 66.0, 78.0])
+        m.tube(alloc, &model, [chest, of(j, humanoid.Role.LeftUpperArm, s), of(j, humanoid.Role.LeftLowerArm, s), of(j, humanoid.Role.LeftHand, s)][..], [
+            [0.17 * x, 1.5, 0.0, 0.01, 0.01], [0.185 * x, 1.48, 0.0, 0.045, 0.05], [0.2 * x, 1.41, 0.0, 0.05, 0.055], [0.2 * x, 1.17, 0.0, 0.036, 0.039], [0.2 * x, 1.09, 0.0, 0.038, 0.04],
+            [0.2 * x, 0.92, 0.0, 0.024, 0.028], [0.2 * x, 0.85, 0.0, 0.02, 0.042], [0.2 * x, 0.76, 0.0, 0.008, 0.012],
+        ][..], color)
+    }
+    // Upright is what the faces about a point have in common.
+    let points = rig.kept(alloc, m.points.slice())
+    let ties = rig.kept(alloc, m.ties.slice())
+    loop f in m.faces.slice() {
+        let n = math.cross(points[f[1]].place - points[f[0]].place, points[f[2]].place - points[f[0]].place)
+        loop k in 0..3 { points[f[k]].normal += n }
+    }
+    loop i in 0..points.len { points[i].normal = math.normalize(points[i].normal) }
+    let n = r.count()
+    let leans = rig.Skin { name: "flesh", joints: rig.many(alloc, n, 0 as rig.Joint), bind: rig.many(alloc, n, math.identity[f32, 4]()) }
+    loop i in 0..n {
+        leans.joints[i] = i as rig.Joint
+        leans.bind[i] = math.inverse(model.at[i])
+    }
+    let bounds = skin.Bounds.new(alloc, points, ties, ties[0..0], &leans)
+    return Flesh {
+        points, ties, bent: rig.many(alloc, points.len, points[0]), faces: rig.kept(alloc, m.faces.slice()), colors: rig.kept(alloc, m.colors.slice()), leans,
+        palette: rig.many(alloc, n, math.identity[f32, 4]()), bounds,
+    }
+}
+
+type Gait = {
+    long: f64,
+    speed: f64,
+    /// The part of a round that a foot is on the ground.
+    ground: f64,
+    /// How far the hips are below standing straight, how far they go up and down, how high the foot is lifted, how far arms
+    /// swing and bend, and how far the body leans.
+    low: f64,
+    bob: f64,
+    lift: f64,
+    swing: f64,
+    bend: f64,
+    lean: f64,
+}
+
+fn about_x(angle: f64) -> quat.Quat[f32] { return quat.Quat.about([1.0 as f32, 0.0, 0.0], angle as f32) }
+
+// The angles of thigh, shin and foot that put the ankle `down` under the hip and `ahead` of it.
+fn leg(down: f64, ahead: f64) -> [3]f64 {
+    let far = math.min(math.sqrt(down * down + ahead * ahead), THIGH + SHIN - 1e-4)
+    let knee = math.PI - math.acos(math.clamp((THIGH * THIGH + SHIN * SHIN - far * far) / (2.0 * THIGH * SHIN), -1.0, 1.0))
+    let tall = math.acos(math.clamp((THIGH * THIGH + far * far - SHIN * SHIN) / (2.0 * THIGH * far), -1.0, 1.0))
+    let thigh = -math.atan2(ahead, down) - tall
+    return [thigh, knee, -thigh - knee]
+}
+
+fn key_turn(k: *build.Keys, h: *humanoid.Humanoid, r: humanoid.Role, time: f64, turn: quat.Quat[f32]) {
+    let j = h.of(r)
+    if j != null { k.turn(j, track.Key[quat.Quat[f32]] { time, value: turn }) }
+}
+
+// A gait from where the feet are to be: back over the ground at the speed of the walk, and through the air to where they come
+// down next. So no foot slides.
+fn walked(alloc: mem.Allocator, r: *rig.Rig, h: *humanoid.Humanoid, name: str, g: Gait) -> clip.Clip ! clip.ClipErr {
+    var k = build.Keys.new(alloc, r, name)
+    defer k.free()
+    k.long = g.long
+    k.loops = true
+    k.mark(marker.Marker { name: "left", at: 0.0 })
+    k.mark(marker.Marker { name: "right", at: g.long * 0.5 })
+    let hips = r.rest
+    let tall = rig.one(hips, h.joints[humanoid.Role.Hips as i64]).at.y as f64
+    let frames = 48
+    loop i in 0..frames + 1 {
+        let part = i as f64 / frames as f64
+        let time = part * g.long
+        let high = tall - g.low + g.bob * math.cos(4.0 * math.PI * (part - g.ground * 0.5))
+        k.place(0 as rig.Joint, track.Key[[3]f32] { time, value: [0.0, 0.0, (g.speed * time) as f32] })
+        k.place(h.joints[humanoid.Role.Hips as i64], track.Key[[3]f32] { time, value: [0.0, high as f32, 0.0] })
+        key_turn(&k, h, humanoid.Role.Spine, time, about_x(g.lean))
+        key_turn(&k, h, humanoid.Role.Chest, time, quat.Quat.about([0.0 as f32, 1.0, 0.0], (-0.25 * g.swing * math.cos(2.0 * math.PI * part)) as f32))
+        loop side in 0..2 {
+            let own = math.fmod(part + 0.5 * side as f64, 1.0)
+            let half = g.speed * g.ground * g.long * 0.5
+            var (ahead, lift, tip) = (0.0, 0.0, 0.0)
+            if own < g.ground { ahead = half - 2.0 * half * own / math.max(g.ground, 1e-9) } else {
+                let u = (own - g.ground) / (1.0 - g.ground)
+                ahead = -half * math.cos(math.PI * u)
+                lift = g.lift * math.sin(math.PI * u) * (1.0 - 0.4 * u)
+                tip = 0.7 * g.swing * math.sin(math.PI * u) * (1.0 - 1.4 * u)
+            }
+            let a = leg(high - 0.05 - ANKLE - lift, ahead)
+            let role = fn(side: i64, l: humanoid.Role) -> humanoid.Role { return if side == 0 { l } else { l.other() } }
+            key_turn(&k, h, role(side, humanoid.Role.LeftUpperLeg), time, about_x(a[0]))
+            key_turn(&k, h, role(side, humanoid.Role.LeftLowerLeg), time, about_x(a[1]))
+            key_turn(&k, h, role(side, humanoid.Role.LeftFoot), time, about_x(a[2] + tip))
+            // An arm goes with the other leg.
+            let arm = g.swing * math.cos(2.0 * math.PI * own)
+            key_turn(&k, h, role(side, humanoid.Role.LeftUpperArm), time, about_x(arm - g.lean))
+            key_turn(&k, h, role(side, humanoid.Role.LeftLowerArm), time, about_x(-g.bend - 0.3 * g.swing * (1.0 - math.cos(2.0 * math.PI * own))))
+        }
+    }
+    let built = try k.clip(build.How { motion: build.Motion {} }, alloc)
+    return ok(built.clip)
+}
+
+// Both feet on the ground, breathing.
+fn stand(alloc: mem.Allocator, r: *rig.Rig, h: *humanoid.Humanoid) -> clip.Clip ! clip.ClipErr {
+    let gait = Gait { long: 1.6, speed: 0.0, ground: 1.0, low: 0.012, bob: 0.004, lift: 0.0, swing: 0.03, bend: 0.12, lean: 0.0 }
+    return walked(alloc, r, h, "stand", gait)
+}
+
+// Down, up and off the ground by 0.35 s; in the air to 0.65 s, going nowhere; down and up again to 1.1 s.
+let OFF: f64 = 0.35
+let AIR: f64 = 0.65
+
+fn jump(alloc: mem.Allocator, r: *rig.Rig, h: *humanoid.Humanoid) -> clip.Clip ! clip.ClipErr {
+    var k = build.Keys.new(alloc, r, "jump")
+    defer k.free()
+    k.mark(marker.Marker { name: "off", at: OFF })
+    k.mark(marker.Marker { name: "down", at: AIR })
+    let tall = rig.one(r.rest, h.joints[humanoid.Role.Hips as i64]).at.y as f64
+    // When; how low the hips are; how far the feet are under them less than they were; arms.
+    let times = [0.0, 0.2, OFF, 0.5, AIR, 0.78, 1.1]
+    let low = [0.012, 0.28, 0.01, 0.01, 0.01, 0.24, 0.012]
+    let tuck = [0.0, 0.0, 0.0, 0.22, 0.0, 0.0, 0.0]
+    let arms = [0.0, 0.9, -2.2, -1.8, -1.2, -0.3, 0.0]
+    loop i in 0..times.len {
+        let time = times[i]
+        k.place(h.joints[humanoid.Role.Hips as i64], track.Key[[3]f32] { time, value: [0.0, (tall - low[i]) as f32, (-0.4 * low[i]) as f32] })
+        key_turn(&k, h, humanoid.Role.Spine, time, about_x(1.6 * low[i]))
+        let a = leg(tall - low[i] - 0.05 - ANKLE - tuck[i], 0.4 * low[i])
+        loop side in 0..2 {
+            let role = fn(side: i64, l: humanoid.Role) -> humanoid.Role { return if side == 0 { l } else { l.other() } }
+            key_turn(&k, h, role(side, humanoid.Role.LeftUpperLeg), time, about_x(a[0]))
+            key_turn(&k, h, role(side, humanoid.Role.LeftLowerLeg), time, about_x(a[1]))
+            key_turn(&k, h, role(side, humanoid.Role.LeftFoot), time, about_x(a[2] + 2.0 * tuck[i]))
+            key_turn(&k, h, role(side, humanoid.Role.LeftUpperArm), time, about_x(arms[i]))
+            key_turn(&k, h, role(side, humanoid.Role.LeftLowerArm), time, about_x(-0.3))
+        }
+    }
+    let built = try k.clip(build.How {}, alloc)
+    return ok(built.clip)
+}
+
+fn wave(alloc: mem.Allocator, r: *rig.Rig, h: *humanoid.Humanoid) -> clip.Clip ! clip.ClipErr {
+    var k = build.Keys.new(alloc, r, "wave")
+    defer k.free()
+    loop i in 0..17 {
+        let time = i as f64 * 0.125
+        // The right arm goes out to the side, which is -X, and its lower part to and fro.
+        key_turn(&k, h, humanoid.Role.RightUpperArm, time, quat.Quat.about([0.0 as f32, 0.0, 1.0], -1.9))
+        key_turn(&k, h, humanoid.Role.RightLowerArm, time, quat.Quat.about([0.0 as f32, 0.0, 1.0], (-0.8 - 0.5 * math.sin(time * 9.0)) as f32))
+    }
+    let built = try k.clip(build.How {}, alloc)
+    return ok(built.clip)
+}
+
+// ===========================================================================
+// The lab
+// ===========================================================================
+
+type Print = { at: [3]f64 = [0.0; 3], left: bool = false, age: f64 = 1e9 }
+
+type Lab = {
     alloc: mem.Allocator,
     win: run.WindowId = 0,
     buf: pb.PixelBuffer,
     zbuf: vec.Vec[f32],
-    cam: Camera,
-    dragging_cam: bool = false,
-    dragging_timeline: bool = false,
-    last_mx: f64 = 0.0,
-    last_my: f64 = 0.0,
+    cam: Camera = Camera { yaw: 1.1, pitch: 0.22, dist: 3.6 },
+    dragging: bool = false,
+    mouse: [2]f64 = [0.0; 2],
+    playing: bool = true,
+    bones: bool = false,
 
-    // Playback & scene toggles
-    scene_idx: i32 = 0, // 0=Crane+IK, 1=Walker+Mask+FootIK, 2=Skinned Sleeve+Morph
-    show_skin: bool = true,
-    show_bones: bool = true,
-    use_ik: bool = true,
-    use_baked: bool = false,
-    player: ap.Player,
-    cursor: ac.Cursor,
+    body: *rig.Rig,
+    who: humanoid.Humanoid,
+    clips: []clip.Clip,
+    gaits: sync.Group,
+    // Which clips make up a speed.
+    paces: space.Line,
+    parts: []sequence.Part,
+    arm: *mask.Mask,
+    hero: *player.Player,
+    arms: *player.Layer,
+    pose: pose.Pose,
+    model: pose.Model,
+    flesh: Flesh,
 
-    // Scene 0: Crane
-    crane_rig: ar.Rig,
-    crane_pose: ar.Pose,
-    crane_clip_raw: ac.Clip,
-    crane_clip_baked: ac.Clip,
-
-    // Scene 1: Walker
-    walker_rig: ar.Rig,
-    walker_pose: ar.Pose,
-    walker_walk: ac.Clip,
-    walker_reach: ac.Clip,
-    walker_scratch: ar.Pose,
-    upper_mask: ab.JointMask,
-
-    // Scene 2: Skinned Elbow Sleeve
-    sleeve_rig: ar.Rig,
-    sleeve_pose: ar.Pose,
-    sleeve_verts: vec.Vec[ask.SkinVertex],
-    sleeve_deltas: vec.Vec[ask.MorphDelta],
-    sleeve_out: vec.Vec[ask.DeformedVertex],
-    sleeve_tris: vec.Vec[i32],
-
-    // Mode control
-    smoke_mode: bool = false,
-    smoke_frame: i32 = 0,
-    smoke_hashes: [8]u64 = [0 as u64; 8],
-    smoke_distinct: i32 = 0,
+    /// How fast the person is to go, and does.
+    wanted: f64 = 1.3,
+    speed: f64 = 0.0,
+    /// Where the person is, and how fast they go up while they are in the air.
+    at: trs.Trs[f64],
+    rise: f64 = 0.0,
+    jumping: bool = false,
+    prints: [24]Print = [Print {}; 24],
+    printed: i64 = 0,
 }
 
-fn build_crane_scene(alloc: mem.Allocator, rig_out: *ar.Rig, raw_out: *ac.Clip, baked_out: *ac.Clip) {
-    var rb = ar.RigBuilder.new(alloc); defer rb.destroy()
-    let ped = rb.add_joint("pedestal", -1, am.Trs { t: [0.0, 0.2, 0.0], r: am.Quat.identity(), s: [1.0, 1.0, 1.0] })
-    let sh = rb.add_joint("shoulder", ped, am.Trs { t: [0.0, 0.8, 0.0], r: am.Quat.identity(), s: [1.0, 1.0, 1.0] })
-    let el = rb.add_joint("elbow", sh, am.Trs { t: [0.0, 1.1, 0.0], r: am.Quat.identity(), s: [1.0, 1.0, 1.0] })
-    let wr = rb.add_joint("wrist", el, am.Trs { t: [0.95, 0.0, 0.0], r: am.Quat.identity(), s: [1.0, 1.0, 1.0] })
-    let gr = rb.add_joint("gripper", wr, am.Trs { t: [0.55, -0.2, 0.0], r: am.Quat.identity(), s: [1.0, 1.0, 1.0] })
-    rb.add_socket("service_pod", gr, am.Trs { t: [0.15, -0.15, 0.12], r: am.Quat.identity(), s: [1.0, 1.0, 1.0] })
-    rig_out.* = rb.build(alloc) catch { return }
+let STAND: i64 = 0
+let JUMP: i64 = 4
+let WAVE: i64 = 5
 
-    var cb = ac.ClipBuilder.new(alloc, 101)
-    var ts = vec.Vec.new[f64](alloc); defer ts.free()
-    var r_sh = vec.Vec.new[f64](alloc); defer r_sh.free()
-    var r_el = vec.Vec.new[f64](alloc); defer r_el.free()
-    loop i in 0..33 {
-        let u = (i as f64) / 32.0
-        ts.push(u * 2.0)
-        let q1 = am.Quat.from_axis_angle([0.0, 1.0, 0.0], math.sin(u * 2.0 * am.PI) * 0.9)
-        let q2 = am.Quat.from_axis_angle([0.0, 0.0, 1.0], -0.35 + 0.55 * math.sin(u * 2.0 * am.PI))
-        r_sh.push(q1.x); r_sh.push(q1.y); r_sh.push(q1.z); r_sh.push(q1.w)
-        r_el.push(q2.x); r_el.push(q2.y); r_el.push(q2.z); r_el.push(q2.w)
-    }
-    _ = cb.add_rotation(sh as u32, ac.Interp.Linear, ts.ptr[0..ts.len], r_sh.ptr[0..r_sh.len])
-    _ = cb.add_rotation(el as u32, ac.Interp.Linear, ts.ptr[0..ts.len], r_el.ptr[0..r_el.len])
-    _ = cb.add_marker(1, 1, 0.0, "cycle_start")
-    _ = cb.add_marker(2, 2, 1.0, "reach_peak")
-    cb.set_duration(2.0)
-    raw_out.* = cb.build() catch { return }
+type LabErr = | Rig(rig.RigErr) | Clip(clip.ClipErr) | Sync(sync.SyncErr) | Space(space.SpaceErr)
 
-    // Bake & reload reduced clip for live raw-vs-baked comparison toggle
-    var red = abk.reduce_clip(alloc, raw_out, abk.ReduceConfig {}) catch { return }
-    defer red.free()
-    var bytes = abk.bake_clip(alloc, &red, 1)
-    defer bytes.free()
-    baked_out.* = abk.load_clip(alloc, bytes.ptr[0..bytes.len]) catch { return }
-}
-
-fn build_walker_scene(alloc: mem.Allocator, rig_out: *ar.Rig, walk_out: *ac.Clip, reach_out: *ac.Clip) {
-    var rb = ar.RigBuilder.new(alloc); defer rb.destroy()
-    let pel = rb.add_joint("pelvis", -1, am.Trs { t: [0.0, 1.0, 0.0], r: am.Quat.identity(), s: [1.0, 1.0, 1.0] })
-    let hl = rb.add_joint("hip_l", pel, am.Trs { t: [-0.22, 0.0, 0.0], r: am.Quat.identity(), s: [1.0, 1.0, 1.0] })
-    let kl = rb.add_joint("knee_l", hl, am.Trs { t: [0.0, -0.5, 0.0], r: am.Quat.identity(), s: [1.0, 1.0, 1.0] })
-    _ = rb.add_joint("foot_l", kl, am.Trs { t: [0.0, -0.5, 0.0], r: am.Quat.identity(), s: [1.0, 1.0, 1.0] })
-    let hr = rb.add_joint("hip_r", pel, am.Trs { t: [0.22, 0.0, 0.0], r: am.Quat.identity(), s: [1.0, 1.0, 1.0] })
-    let kr = rb.add_joint("knee_r", hr, am.Trs { t: [0.0, -0.5, 0.0], r: am.Quat.identity(), s: [1.0, 1.0, 1.0] })
-    _ = rb.add_joint("foot_r", kr, am.Trs { t: [0.0, -0.5, 0.0], r: am.Quat.identity(), s: [1.0, 1.0, 1.0] })
-    let sp = rb.add_joint("spine", pel, am.Trs { t: [0.0, 0.55, 0.0], r: am.Quat.identity(), s: [1.0, 1.0, 1.0] })
-    let ar_j = rb.add_joint("arm_r", sp, am.Trs { t: [0.32, 0.1, 0.0], r: am.Quat.identity(), s: [1.0, 1.0, 1.0] })
-    _ = rb.add_joint("hand_r", ar_j, am.Trs { t: [0.45, 0.0, 0.0], r: am.Quat.identity(), s: [1.0, 1.0, 1.0] })
-    rig_out.* = rb.build(alloc) catch { return }
-
-    // Walk clip (2s)
-    var cbw = ac.ClipBuilder.new(alloc, 201)
-    var ts = vec.Vec.new[f64](alloc); defer ts.free()
-    var r_hl = vec.Vec.new[f64](alloc); defer r_hl.free()
-    var r_hr = vec.Vec.new[f64](alloc); defer r_hr.free()
-    loop i in 0..17 {
-        let u = (i as f64) / 16.0
-        ts.push(u * 2.0)
-        let ql = am.Quat.from_axis_angle([1.0, 0.0, 0.0], 0.55 * math.sin(u * 2.0 * am.PI))
-        let qr = am.Quat.from_axis_angle([1.0, 0.0, 0.0], -0.55 * math.sin(u * 2.0 * am.PI))
-        r_hl.push(ql.x); r_hl.push(ql.y); r_hl.push(ql.z); r_hl.push(ql.w)
-        r_hr.push(qr.x); r_hr.push(qr.y); r_hr.push(qr.z); r_hr.push(qr.w)
-    }
-    _ = cbw.add_rotation(hl as u32, ac.Interp.Linear, ts.ptr[0..ts.len], r_hl.ptr[0..r_hl.len])
-    _ = cbw.add_rotation(hr as u32, ac.Interp.Linear, ts.ptr[0..ts.len], r_hr.ptr[0..r_hr.len])
-    _ = cbw.add_marker(10, 1, 0.5, "left_plant")
-    _ = cbw.add_marker(11, 2, 1.5, "right_plant")
-    cbw.set_duration(2.0)
-    walk_out.* = cbw.build() catch { return }
-
-    // Upper-body reach clip
-    var cbr = ac.ClipBuilder.new(alloc, 202)
-    let rts = [0.0, 1.0, 2.0]
-    let qa = am.Quat.identity()
-    let qb = am.Quat.from_axis_angle([0.0, 0.0, 1.0], 0.95)
-    let rv = [qa.x, qa.y, qa.z, qa.w, qb.x, qb.y, qb.z, qb.w, qa.x, qa.y, qa.z, qa.w]
-    _ = cbr.add_rotation(ar_j as u32, ac.Interp.Linear, rts[0..3], rv[0..12])
-    cbr.set_duration(2.0)
-    reach_out.* = cbr.build() catch { return }
-}
-
-fn build_sleeve_scene(
-    alloc: mem.Allocator,
-    rig_out: *ar.Rig,
-    verts: *vec.Vec[ask.SkinVertex],
-    deltas: *vec.Vec[ask.MorphDelta],
-    out_v: *vec.Vec[ask.DeformedVertex],
-    tris: *vec.Vec[i32],
-) {
-    var rb = ar.RigBuilder.new(alloc); defer rb.destroy()
-    let u = rb.add_joint("upper", -1, am.Trs.identity())
-    _ = rb.add_joint("forearm", u, am.Trs { t: [0.0, 1.1, 0.0], r: am.Quat.identity(), s: [1.0, 1.0, 1.0] })
-    rig_out.* = rb.build(alloc) catch { return }
-
-    let rings: i64 = 9
-    let segs: i64 = 12
-    loop r_i in 0..rings {
-        let fy = (r_i as f64) / ((rings - 1) as f64)
-        let y = fy * 2.2
-        let w1 = math.clamp((y - 0.55) / 1.1, 0.0, 1.0)
-        let w0 = 1.0 - w1
-        let rad = 0.28 + 0.05 * math.sin(fy * 6.0 * am.PI) // corrugated bellows profile
-        loop s_i in 0..segs {
-            let ang = (s_i as f64) * (2.0 * am.PI / (segs as f64))
-            let nx = math.cos(ang); let nz = math.sin(ang)
-            verts.push(ask.SkinVertex {
-                pos: [nx * rad, y, nz * rad],
-                normal: [nx, 0.0, nz],
-                tangent: [-nz, 0.0, nx],
-                tangent_sign: 1.0,
-                joints: [0 as u16, 1 as u16, 0 as u16, 0 as u16],
-                weights: [w0 as f32, w1 as f32, 0.0 as f32, 0.0 as f32],
-            })
-            deltas.push(ask.MorphDelta { pos: [nx * 0.14, 0.0, nz * 0.14] })
-            out_v.push(ask.DeformedVertex {})
-        }
-    }
-    loop r_i in 0..(rings - 1) {
-        loop s_i in 0..segs {
-            let ns = (s_i + 1) % segs
-            let a = (r_i * segs + s_i) as i32
-            let b = (r_i * segs + ns) as i32
-            let c = ((r_i + 1) * segs + ns) as i32
-            let d = ((r_i + 1) * segs + s_i) as i32
-            tris.push(a); tris.push(b); tris.push(c)
-            tris.push(a); tris.push(c); tris.push(d)
-        }
-    }
-}
-
-fn LabApp.init(alloc: mem.Allocator, w: i32, h: i32, smoke: bool) -> LabApp {
-    var crane_rig = ar.Rig {
-        alloc: alloc,
-        joints: vec.Vec.new[ar.Joint](alloc),
-        authored_to_eval: vec.Vec.new[i32](alloc),
-        skin_joints: vec.Vec.new[i32](alloc),
-        skin_inv_binds: vec.Vec.new[[4][4]f64](alloc),
-        sockets: vec.Vec.new[ar.Socket](alloc),
-        names: vec.Vec.new[u8](alloc),
-    }
-    var crane_raw = ac.Clip.new(alloc, 0)
-    var crane_baked = ac.Clip.new(alloc, 0)
-    build_crane_scene(alloc, &crane_rig, &crane_raw, &crane_baked)
-
-    var walker_rig = ar.Rig {
-        alloc: alloc,
-        joints: vec.Vec.new[ar.Joint](alloc),
-        authored_to_eval: vec.Vec.new[i32](alloc),
-        skin_joints: vec.Vec.new[i32](alloc),
-        skin_inv_binds: vec.Vec.new[[4][4]f64](alloc),
-        sockets: vec.Vec.new[ar.Socket](alloc),
-        names: vec.Vec.new[u8](alloc),
-    }
-    var walk_clip = ac.Clip.new(alloc, 0)
-    var reach_clip = ac.Clip.new(alloc, 0)
-    build_walker_scene(alloc, &walker_rig, &walk_clip, &reach_clip)
-
-    var sleeve_rig = ar.Rig {
-        alloc: alloc,
-        joints: vec.Vec.new[ar.Joint](alloc),
-        authored_to_eval: vec.Vec.new[i32](alloc),
-        skin_joints: vec.Vec.new[i32](alloc),
-        skin_inv_binds: vec.Vec.new[[4][4]f64](alloc),
-        sockets: vec.Vec.new[ar.Socket](alloc),
-        names: vec.Vec.new[u8](alloc),
-    }
-    var sv = vec.Vec.new[ask.SkinVertex](alloc)
-    var sd = vec.Vec.new[ask.MorphDelta](alloc)
-    var so = vec.Vec.new[ask.DeformedVertex](alloc)
-    var st = vec.Vec.new[i32](alloc)
-    build_sleeve_scene(alloc, &sleeve_rig, &sv, &sd, &so, &st)
-
-    var pbuf = pb.PixelBuffer.new(alloc)
-    _ = pbuf.resize(w, h)
-    var zb = vec.Vec.new[f32](alloc)
-    loop _ in 0..((w as i64) * (h as i64)) { zb.push(1e9 as f32) }
-
-    var umask = ab.JointMask.new(alloc, &walker_rig, 0.0)
-    let e_spine = walker_rig.find_joint("spine")
-    if e_spine >= 0 { umask.set_subtree(&walker_rig, e_spine, 1.0) }
-
-    var player = ap.Player.new(ap.WrapMode.Loop)
-    player.play()
-
-    var app_st = LabApp {
-        alloc: alloc,
-        buf: pbuf,
-        zbuf: zb,
-        cam: Camera {},
-        player: player,
-        cursor: ac.Cursor.new(alloc),
-        crane_rig: crane_rig,
-        crane_pose: ar.Pose.new(alloc, &crane_rig),
-        crane_clip_raw: crane_raw,
-        crane_clip_baked: crane_baked,
-        walker_rig: walker_rig,
-        walker_pose: ar.Pose.new(alloc, &walker_rig),
-        walker_walk: walk_clip,
-        walker_reach: reach_clip,
-        walker_scratch: ar.Pose.new(alloc, &walker_rig),
-        upper_mask: umask,
-        sleeve_rig: sleeve_rig,
-        sleeve_pose: ar.Pose.new(alloc, &sleeve_rig),
-        sleeve_verts: sv,
-        sleeve_deltas: sd,
-        sleeve_out: so,
-        sleeve_tris: st,
-        smoke_mode: smoke,
-    }
-    app_st.cursor.prepare(&app_st.crane_clip_raw)
-    return app_st
-}
-
-fn LabApp.destroy(self: *LabApp) {
-    self.buf.free()
-    self.zbuf.free()
-    self.cursor.free()
-    self.crane_pose.destroy(); self.crane_rig.destroy()
-    self.crane_clip_raw.free(); self.crane_clip_baked.free()
-    self.walker_pose.destroy(); self.walker_scratch.destroy(); self.upper_mask.destroy(); self.walker_rig.destroy()
-    self.walker_walk.free(); self.walker_reach.free()
-    self.sleeve_pose.destroy(); self.sleeve_rig.destroy()
-    self.sleeve_verts.free(); self.sleeve_deltas.free(); self.sleeve_out.free(); self.sleeve_tris.free()
-}
-
-fn LabApp.ensure_size(self: *LabApp, w: i32, h: i32) {
+fn Lab.resize(l: *Lab, w: i32, h: i32) {
     if w < 64 || h < 64 { return }
-    if w == self.buf.pixels.width && h == self.buf.pixels.height { return }
-    _ = self.buf.resize(w, h)
-    self.zbuf.len = 0
-    loop _ in 0..((w as i64) * (h as i64)) { self.zbuf.push(1e9 as f32) }
+    _ = l.buf.resize(w, h)
+    l.zbuf.clear()
+    loop _ in 0..w as i64 * h as i64 { l.zbuf.push(1e9 as f32) }
 }
 
-fn LabApp.step_and_render(self: *LabApp, dt: f64) {
-    var evs = [ap.FiredEvent {}; 4]
-    let active_clip = if self.scene_idx == 0 {
-        if self.use_baked { &self.crane_clip_baked } else { &self.crane_clip_raw }
-    } else {
-        &self.walker_walk
+// All that the lab is made of lies in `memory`, and goes with it.
+fn Lab.new(memory: mem.Allocator, w: i32, h: i32) -> Lab ! LabErr {
+    let body = mem.create[rig.Rig](memory)
+    body.* = person(memory) catch |e| { return err(LabErr.Rig(e)) }
+    let who = humanoid.guess(body, memory)
+    let clips = mem.alloc_array[clip.Clip](memory, 6)[0..6]
+    clips[STAND] = stand(memory, body, &who) catch |e| { return err(LabErr.Clip(e)) }
+    let gaits = [
+        Gait { long: 1.05, speed: 1.3, ground: 0.6, low: 0.045, bob: 0.018, lift: 0.1, swing: 0.45, bend: 0.25, lean: 0.03 },
+        Gait { long: 0.74, speed: 2.7, ground: 0.4, low: 0.07, bob: -0.03, lift: 0.2, swing: 0.65, bend: 1.2, lean: 0.12 },
+        Gait { long: 0.64, speed: 4.8, ground: 0.27, low: 0.09, bob: -0.035, lift: 0.32, swing: 0.95, bend: 1.5, lean: 0.22 },
+    ]
+    let names = ["walk", "jog", "run"]
+    loop i in 0..3 { clips[1 + i] = walked(memory, body, &who, names[i], gaits[i]) catch |e| { return err(LabErr.Clip(e)) } }
+    clips[JUMP] = jump(memory, body, &who) catch |e| { return err(LabErr.Clip(e)) }
+    clips[WAVE] = wave(memory, body, &who) catch |e| { return err(LabErr.Clip(e)) }
+    let group = sync.Group.new(memory, [&clips[0], &clips[1], &clips[2], &clips[3]][..], ["left", "right"][..]) catch |e| { return err(LabErr.Sync(e)) }
+    let paces = space.Line.new(memory, [0.0 as f32, 1.3, 2.7, 4.8][..]) catch |e| { return err(LabErr.Space(e)) }
+    let parts = mem.alloc_array[sequence.Part](memory, 3)[0..3]
+    parts[0] = sequence.Part { name: "take off", clip: &clips[JUMP], to: OFF }
+    // It hangs there at a third of the pace until the ground comes.
+    parts[1] = sequence.Part { name: "air", clip: &clips[JUMP], from: OFF, to: AIR, speed: 0.33 }
+    parts[2] = sequence.Part { name: "land", clip: &clips[JUMP], from: AIR }
+    let arm = mem.create[mask.Mask](memory)
+    arm.* = mask.Mask.new(memory, body, 0.0)
+    let shoulder = who.of(humanoid.Role.RightUpperArm)
+    if shoulder != null { arm.branch(body, shoulder, 1.0) }
+    let hero = mem.create[player.Player](memory)
+    hero.* = player.Player.new(memory, body)
+    let arms = hero.layer(player.How { mask: arm })
+    var buf = pb.PixelBuffer.new(memory)
+    _ = buf.resize(w, h)
+    var lab = Lab {
+        alloc: memory, buf, zbuf: vec.Vec.new[f32](memory), body, who, clips, gaits: group, paces, parts, arm, hero, arms, pose: pose.Pose.new(memory, body),
+        model: pose.Model.new(memory, body), flesh: Flesh.new(memory, body, &who), at: trs.Trs.still[f64](),
     }
-    _ = self.player.advance(active_clip, dt, evs[0..4])
+    lab.resize(w, h)
+    return ok(lab)
+}
 
-    let pix = self.buf.pixels
-    let pd = pix.data
-    if pd == null { return }
-    let w = pix.width
-    let h = pix.height
-    self.cam.update(w, h)
+fn Lab.jump(l: *Lab) {
+    if l.jumping { return }
+    l.jumping = true
+    l.hero.play_parts(l.parts, 0.12)
+}
 
-    // Clear sky-to-slate gradient & depth buffer
-    loop y in 0..(h as i64) {
-        let g = (24 + (y * 18) / (h as i64)) as i32
-        let bg = pack_rgb(18, g, g + 14)
-        let row_base = y * (pix.stride as i64)
-        let z_base = y * (w as i64)
-        loop x in 0..(w as i64) {
-            pd[row_base + x] = bg
-            self.zbuf.ptr[z_base + x] = 1e9 as f32
-        }
+// The game, so to speak: what the person is to do, and where that takes them.
+fn Lab.step(l: *Lab, dt: f64) {
+    if l.hero.now() == null { l.hero.play_group(&l.gaits, 0.0) }
+    let more = l.wanted - l.speed
+    l.speed += math.clamp(more, -6.0 * dt, 4.0 * dt)
+    l.gaits.share(l.paces.at(l.speed as f32))
+    let went = l.hero.step(dt)
+    // In the air and before it nothing moves them but what they had.
+    l.at = l.at.mul(if l.jumping { trs.Trs[f64] { at: [0.0, 0.0, l.speed * dt], turn: went.turn, size: [1.0; 3] } } else { went })
+    l.at.turn = l.at.turn.normalize()
+    var told = l.hero.events()
+    loop e in told {
+        let name = e.event.marker.name
+        if name == "off" { l.rise = 3.4 }
+        let left = name == "left"
+        if !left && name != "right" || l.speed < 0.3 { continue }
+        let foot = l.who.of(if left { humanoid.Role.LeftFoot } else { humanoid.Role.RightFoot })
+        if foot == null { continue }
+        // Where the foot is as the mark is passed.
+        l.hero.pose(&l.pose)
+        l.pose.to_model(l.body, &l.model)
+        var at = l.at.apply((l.model.at[foot as i64][3].xyz) as [3]f64)
+        at.y = 0.002
+        l.prints[l.printed % l.prints.len] = Print { at, left, age: 0.0 }
+        l.printed += 1
     }
-
-    // Ground grid (-3..+3 m)
-    let grid_col = pack_rgb(52, 62, 74)
-    var g: i32 = -3
-    loop g <= 3 {
-        let gf = g as f64
-        draw_line_3d(pix, &self.zbuf, &self.cam, [gf, 0.0, -3.0], [gf, 0.0, 3.0], grid_col, false)
-        draw_line_3d(pix, &self.zbuf, &self.cam, [-3.0, 0.0, gf], [3.0, 0.0, gf], grid_col, false)
-        g += 1
-    }
-    // World origin triad (X red, Y green, Z blue)
-    draw_line_3d(pix, &self.zbuf, &self.cam, [0.0, 0.0, 0.0], [0.6, 0.0, 0.0], pack_rgb(230, 70, 70), true)
-    draw_line_3d(pix, &self.zbuf, &self.cam, [0.0, 0.0, 0.0], [0.0, 0.6, 0.0], pack_rgb(70, 230, 90), true)
-    draw_line_3d(pix, &self.zbuf, &self.cam, [0.0, 0.0, 0.0], [0.0, 0.0, 0.6], pack_rgb(80, 140, 240), true)
-
-    let t = self.player.time
-
-    if self.scene_idx == 0 {
-        // Scene 0: Articulated Crane + optional FABRIK IK + service_pod socket
-        let cc = if self.use_baked { &self.crane_clip_baked } else { &self.crane_clip_raw }
-        ar.sample_clip_to_pose(cc, &self.crane_rig, null, t, &self.crane_pose)
-        self.crane_pose.eval_globals(&self.crane_rig)
-        let ik_target = [1.15 * math.cos(t * am.PI), 1.65 + 0.35 * math.sin(t * 2.0 * am.PI), 0.75 * math.sin(t * am.PI)]
-        if self.use_ik {
-            let chain = [
-                self.crane_rig.find_joint("shoulder"),
-                self.crane_rig.find_joint("elbow"),
-                self.crane_rig.find_joint("wrist"),
-                self.crane_rig.find_joint("gripper"),
-            ]
-            _ = aik.solve_fabrik(self.alloc, &self.crane_rig, &self.crane_pose, chain[0..4], ik_target, 12, 1e-3)
-            draw_diamond_3d(pix, &self.zbuf, &self.cam, ik_target, 0.14, pack_rgb(255, 210, 60))
-        }
-        if self.show_bones {
-            loop i in 0..self.crane_rig.joint_count() {
-                let p = self.crane_rig.joints.ptr[i].parent
-                let cur_p = pos_of(self.crane_pose.global.ptr[i])
-                if p >= 0 {
-                    let par_p = pos_of(self.crane_pose.global.ptr[p as i64])
-                    draw_line_3d(pix, &self.zbuf, &self.cam, par_p, cur_p, pack_rgb(100, 210, 255), true)
-                }
-                draw_diamond_3d(pix, &self.zbuf, &self.cam, cur_p, 0.08, pack_rgb(240, 140, 60))
-            }
-            let pod = pos_of(self.crane_pose.socket_global(&self.crane_rig, 0))
-            draw_diamond_3d(pix, &self.zbuf, &self.cam, pod, 0.11, pack_rgb(120, 255, 140))
-        }
-    } else if self.scene_idx == 1 {
-        // Scene 1: Maintenance Walker with masked upper-body reach over walking legs
-        ar.sample_clip_to_pose(&self.walker_walk, &self.walker_rig, null, t, &self.walker_pose)
-        ar.sample_clip_to_pose(&self.walker_reach, &self.walker_rig, null, t, &self.walker_scratch)
-        ab.blend_two(&self.walker_pose, &self.walker_scratch, 1.0, &self.upper_mask, &self.walker_pose)
-        self.walker_pose.eval_globals(&self.walker_rig)
-
-        loop i in 0..self.walker_rig.joint_count() {
-            let p = self.walker_rig.joints.ptr[i].parent
-            let cur_p = pos_of(self.walker_pose.global.ptr[i])
-            if p >= 0 {
-                let par_p = pos_of(self.walker_pose.global.ptr[p as i64])
-                let col = if i >= 7 { pack_rgb(255, 165, 80) } else { pack_rgb(110, 225, 160) }
-                draw_line_3d(pix, &self.zbuf, &self.cam, par_p, cur_p, col, true)
-            }
-            draw_diamond_3d(pix, &self.zbuf, &self.cam, cur_p, 0.06, pack_rgb(240, 240, 250))
-        }
-    } else {
-        // Scene 2: Deformed CPU Skinned Corrugated Elbow Sleeve + Radial Morph
-        self.sleeve_pose.reset_to_rest(&self.sleeve_rig)
-        let bend = 1.15 * math.sin(t * am.PI)
-        let e_fore = self.sleeve_rig.find_joint("forearm")
-        if e_fore >= 0 {
-            self.sleeve_pose.set_local(e_fore, am.Trs {
-                t: [0.0, 1.1, 0.0],
-                r: am.Quat.from_axis_angle([0.0, 0.0, 1.0], bend),
-                s: [1.0, 1.0, 1.0],
-            })
-        }
-        self.sleeve_pose.eval_globals(&self.sleeve_rig)
-        var pal = [math.identity[f64, 4](); 2]
-        _ = self.sleeve_pose.compute_skin_palette(&self.sleeve_rig, math.identity[f64, 4](), pal[0..2])
-        let mw = [0.5 + 0.5 * math.sin(t * 2.0 * am.PI)]
-        _ = ask.deform_mesh(
-            self.sleeve_verts.ptr[0..self.sleeve_verts.len],
-            self.sleeve_deltas.ptr[0..self.sleeve_deltas.len],
-            mw[0..1],
-            pal[0..2],
-            self.sleeve_out.ptr[0..self.sleeve_out.len],
-        )
-        if self.show_skin {
-            var ti: i64 = 0
-            loop ti + 2 < self.sleeve_tris.len {
-                let va = self.sleeve_out.ptr[self.sleeve_tris.ptr[ti] as i64]
-                let vb = self.sleeve_out.ptr[self.sleeve_tris.ptr[ti + 1] as i64]
-                let vc = self.sleeve_out.ptr[self.sleeve_tris.ptr[ti + 2] as i64]
-                let fnrm = math.cross(vb.pos - va.pos, vc.pos - va.pos)
-                draw_tri_3d(pix, &self.zbuf, &self.cam, va.pos, vb.pos, vc.pos, fnrm, 90.0, 185.0, 235.0)
-                ti += 3
-            }
-        }
-        if self.show_bones {
-            let p0 = pos_of(self.sleeve_pose.global.ptr[0])
-            let p1 = pos_of(self.sleeve_pose.global.ptr[1])
-            draw_line_3d(pix, &self.zbuf, &self.cam, p0, p1, pack_rgb(255, 220, 80), true)
-            draw_diamond_3d(pix, &self.zbuf, &self.cam, p1, 0.08, pack_rgb(255, 120, 80))
+    if l.rise != 0.0 || l.at.at.y > 0.0 {
+        l.at.at.y += l.rise * dt - 4.905 * dt * dt
+        l.rise -= 9.81 * dt
+        if l.at.at.y <= 0.0 {
+            l.at.at.y = 0.0
+            l.rise = 0.0
+            l.hero.body.run.cut_to(2)
+            l.hero.body.carry.change(0.08)
         }
     }
+    if l.jumping && l.hero.done() {
+        l.jumping = false
+        l.hero.play_group(&l.gaits, 0.2)
+    }
+    loop i in 0..l.prints.len { l.prints[i].age += dt }
+}
 
-    // Bottom timeline bar + marker ticks + playhead + scene status pills
-    let bar_y = h - 42
-    fill_rect_2d(pix, 0, bar_y, w, 42, pack_rgb(20, 24, 30))
-    fill_rect_2d(pix, 16, bar_y + 18, w - 32, 8, pack_rgb(48, 56, 68))
-    let u_t = math.clamp(t / 2.0, 0.0, 1.0)
-    let fill_w = ((w - 32) as f64 * u_t) as i32
-    fill_rect_2d(pix, 16, bar_y + 18, fill_w, 8, pack_rgb(76, 175, 245))
-    // Marker ticks
-    fill_rect_2d(pix, 16 + (w - 32) / 2, bar_y + 12, 3, 20, pack_rgb(255, 200, 60))
-    // Playhead knob
-    fill_rect_2d(pix, 14 + fill_w, bar_y + 10, 6, 24, pack_rgb(245, 248, 255))
-    // Scene indicator pills (top-left)
-    loop s in 0..3 {
-        let pcol = if s as i32 == self.scene_idx { pack_rgb(76, 175, 245) } else { pack_rgb(46, 54, 64) }
-        fill_rect_2d(pix, 14 + (s as i32) * 30, 12, 24, 12, pcol)
+// The skin as the joints have it now.
+fn Lab.draw_flesh(l: *Lab) {
+    let f = &l.flesh
+    l.model.palette_columns(&f.leans, f.palette)
+    skin.deform(f.points, f.ties, f.ties[0..0], f.palette, f.bent)
+    // The light comes from the same side wherever they go.
+    let light = l.at.turn.conj().rotate(math.normalize([0.45, 0.80, 0.40])) as [3]f32
+    let shade = fn(n: [3]f32, light: [3]f32) -> f64 { return 0.3 + 0.35 * (math.dot(n, light) + 1.0) as f64 }
+    loop i, c in f.faces {
+        let (a, b, d) = (&f.bent[c[0]], &f.bent[c[1]], &f.bent[c[2]])
+        let lit = [shade(a.normal, light), shade(b.normal, light), shade(d.normal, light)]
+        draw_tri_3d(l.buf.pixels, &l.zbuf, &l.cam, l.at.apply(a.place as [3]f64), l.at.apply(b.place as [3]f64), l.at.apply(d.place as [3]f64), lit, f.colors[i])
     }
 }
 
-// ===========================================================================
-// kit.window.run Handler Implementation (Live & --smoke Win32 Window)
-// ===========================================================================
+// Joints, sockets and the box that all of the skin is in, by `draw`.
+fn Lab.draw_bones(l: *Lab) {
+    var room = [draw.Line { from: [0.0; 3], to: [0.0; 3], color: 0 }; 1024]
+    var pen = draw.Pen.new(room[..])
+    let q = l.at.turn
+    pen.at = trs.Trs[f32] { at: l.at.at as [3]f32, turn: quat.Quat[f32] { x: q.x as f32, y: q.y as f32, z: q.z as f32, w: q.w as f32 }, size: [1.0; 3] }.to_matrix()
+    pen.skeleton(l.body, &l.model, pack_rgb(100, 210, 255))
+    pen.sockets(l.body, &l.model, 0.08)
+    pen.box(l.flesh.bounds.at(&l.model, &l.flesh.leans), pack_rgb(120, 110, 70))
+    loop x in pen.drawn() { draw_line_3d(l.buf.pixels, &l.zbuf, &l.cam, x.from as [3]f64, x.to as [3]f64, x.color, false) }
+}
 
-fn LabApp.ready(self: *LabApp, cx: *run.Context) {
-    self.win = cx.app.create_window(run.WindowConfig {
-        title: "Strata Animation Lab — [1/2/3] Scene  [Space] Play  [I] IK  [B] Baked  [Esc] Quit",
-        width: self.buf.pixels.width as i64,
-        height: self.buf.pixels.height as i64,
+fn Lab.draw(l: *Lab) {
+    let pix = l.buf.pixels
+    let d = pix.data
+    if d == null { return }
+    let (w, h) = (pix.width, pix.height)
+    l.cam.target = [l.at.at.x, 0.95, l.at.at.z]
+    l.cam.update(w, h)
+    loop y in 0..h as i64 {
+        let g = (24 + (y * 18) / h as i64) as i32
+        loop x in 0..w as i64 {
+            d[y * pix.stride as i64 + x] = pack_rgb(18, g, g + 14)
+            l.zbuf.slice()[y * w as i64 + x] = 1e9 as f32
+        }
+    }
+    let (x0, z0) = (math.round(l.at.at.x), math.round(l.at.at.z))
+    loop i in 0..13 {
+        let g = i as f64 - 6.0
+        draw_line_3d(pix, &l.zbuf, &l.cam, [x0 + g, 0.0, z0 - 6.0], [x0 + g, 0.0, z0 + 6.0], pack_rgb(52, 62, 74), false)
+        draw_line_3d(pix, &l.zbuf, &l.cam, [x0 - 6.0, 0.0, z0 + g], [x0 + 6.0, 0.0, z0 + g], pack_rgb(52, 62, 74), false)
+    }
+    loop p in l.prints[..] {
+        if p.age > 6.0 { continue }
+        let c = (1.0 - p.age / 6.0) * 200.0
+        draw_diamond_3d(pix, &l.zbuf, &l.cam, p.at, 0.05, if p.left { pack_rgb(60 + c as i32, 90, 60) } else { pack_rgb(60, 90, 60 + c as i32) })
+    }
+    l.hero.pose(&l.pose)
+    l.pose.to_model(l.body, &l.model)
+    if l.bones { l.draw_bones() } else { l.draw_flesh() }
+    // The clip that leads, how far in it is, and its marks.
+    fill_rect_2d(pix, 0, h - 42, w, 42, pack_rgb(20, 24, 30))
+    fill_rect_2d(pix, 16, h - 24, w - 32, 8, pack_rgb(48, 56, 68))
+    let c = l.hero.now()
+    if c != null {
+        fill_rect_2d(pix, 16, h - 24, ((w - 32) as f64 * l.hero.at() / c.long) as i32, 8, pack_rgb(76, 175, 245))
+        loop m in c.markers { fill_rect_2d(pix, 16 + ((w - 34) as f64 * m.at / c.long) as i32, h - 30, 3, 20, pack_rgb(255, 200, 60)) }
+    }
+    // How fast, from standing to running.
+    fill_rect_2d(pix, 16, h - 10, ((w - 32) as f64 * l.speed / 4.8) as i32, 3, pack_rgb(120, 220, 140))
+}
+
+fn Lab.frame_by(l: *Lab, dt: f64) {
+    l.step(dt)
+    l.draw()
+}
+
+fn Lab.ready(l: *Lab, cx: *run.Context) {
+    l.win = cx.app.create_window(run.WindowConfig {
+        title: "Strata animation lab: Up/Down speed, J jump, W wave, Space stop, B joints, Esc close",
+        width: l.buf.pixels.width as i64,
+        height: l.buf.pixels.height as i64,
     }) catch {
         cx.quit()
         return
     }
-    _ = presenter.attach(cx.app, self.win, &self.buf)
-    self.step_and_render(0.0)
-    cx.app.request_redraw(self.win)
+    _ = presenter.attach(cx.app, l.win, &l.buf)
+    l.frame_by(1.0 / 60.0)
+    cx.app.request_redraw(l.win)
 }
 
-fn LabApp.event(self: *LabApp, cx: *run.Context, ev: run.Event) {
+fn Lab.event(l: *Lab, cx: *run.Context, ev: run.Event) {
     match ev.kind {
         run.EventKind.Resized(w, h) => {
-            self.ensure_size(w as i32, h as i32)
-            self.step_and_render(0.0)
-            cx.app.request_redraw(self.win)
+            l.resize(w as i32, h as i32)
+            l.draw()
+            cx.app.request_redraw(l.win)
         }
-        run.EventKind.KeyDown(key, _scan, _rep) => {
-            if key == run.ESCAPE { cx.app.close_window(self.win) }
-            if key == run.SPACE { if self.player.playing { self.player.pause() } else { self.player.play() } }
-            if key == 37 { self.player.pause(); self.player.seek(&self.crane_clip_raw, math.max(0.0, self.player.time - 1.0 / 60.0), null) } // Left
-            if key == 39 { self.player.pause(); self.player.seek(&self.crane_clip_raw, math.min(2.0, self.player.time + 1.0 / 60.0), null) } // Right
-            if key == 49 { self.scene_idx = 0 } // '1'
-            if key == 50 { self.scene_idx = 1 } // '2'
-            if key == 51 { self.scene_idx = 2 } // '3'
-            if key == 82 { self.player.rate = -self.player.rate } // 'R'
-            if key == 73 { self.use_ik = !self.use_ik } // 'I'
-            if key == 66 { self.use_baked = !self.use_baked } // 'B'
-            if key == 83 { self.show_skin = !self.show_skin } // 'S'
-            if key == 75 { self.show_bones = !self.show_bones } // 'K'
-            if key == 76 { // 'L' cycle wrap
-                if self.player.wrap == ap.WrapMode.Loop { self.player.wrap = ap.WrapMode.PingPong } else if self.player.wrap == ap.WrapMode.PingPong { self.player.wrap = ap.WrapMode.Once } else { self.player.wrap = ap.WrapMode.Loop }
-            }
+        run.EventKind.KeyDown(key, _scan, again) => {
+            if key == run.ESCAPE { cx.app.close_window(l.win) }
+            if key == run.SPACE && !again { l.playing = !l.playing }
+            if key == run.ARROW_UP { l.wanted = math.min(l.wanted + 0.35, 4.8) }
+            if key == run.ARROW_DOWN { l.wanted = math.max(l.wanted - 0.35, 0.0) }
+            if key == run.ARROW_RIGHT && !l.playing { l.frame_by(1.0 / 60.0) }
+            if key == run.J && !again { l.jump() }
+            if key == run.W && !again { l.arms.play(&l.clips[WAVE], 0.25) }
+            if key == run.B && !again { l.bones = !l.bones }
         }
         run.EventKind.MouseDown(run.MouseButton.Left, x, y) => {
-            if (y as i32) >= self.buf.pixels.height - 42 {
-                self.dragging_timeline = true
-                let u = math.clamp(((x - 16) as f64) / ((self.buf.pixels.width - 32) as f64), 0.0, 1.0)
-                self.player.seek(&self.crane_clip_raw, u * 2.0, null)
-            } else {
-                self.dragging_cam = true
-                self.last_mx = x as f64; self.last_my = y as f64
-            }
+            l.dragging = true
+            l.mouse = [x as f64, y as f64]
         }
-        run.EventKind.MouseUp(_btn, _x, _y) => {
-            self.dragging_cam = false
-            self.dragging_timeline = false
-        }
+        run.EventKind.MouseUp(_btn, _x, _y) => { l.dragging = false }
         run.EventKind.MouseMoved(x, y) => {
-            if self.dragging_timeline {
-                let u = math.clamp(((x - 16) as f64) / ((self.buf.pixels.width - 32) as f64), 0.0, 1.0)
-                self.player.seek(&self.crane_clip_raw, u * 2.0, null)
-            } else if self.dragging_cam {
-                let dx = (x as f64) - self.last_mx
-                let dy = (y as f64) - self.last_my
-                self.cam.yaw -= dx * 0.008
-                self.cam.pitch = math.clamp(self.cam.pitch + dy * 0.008, -1.2, 1.3)
-                self.last_mx = x as f64; self.last_my = y as f64
-            }
+            if !l.dragging { return }
+            l.cam.yaw -= (x as f64 - l.mouse.x) * 0.008
+            l.cam.pitch = math.clamp(l.cam.pitch + (y as f64 - l.mouse.y) * 0.008, 0.02, 1.3)
+            l.mouse = [x as f64, y as f64]
         }
-        run.EventKind.Wheel(_hx, vy) => {
-            self.cam.dist = math.clamp(self.cam.dist - vy * 0.35, 1.8, 12.0)
-        }
+        run.EventKind.Wheel(_hx, vy) => { l.cam.dist = math.clamp(l.cam.dist - vy * 0.35, 1.8, 12.0) }
         _ => {}
     }
 }
 
-fn LabApp.frame(self: *LabApp, cx: *run.Context) {
-    if self.smoke_mode {
-        // Bounded unattended live Win32 smoke: advance across scenes, resize, log distinct hashes, close cleanly
-        if self.smoke_frame == 2 { self.scene_idx = 1; self.ensure_size(640, 400) }
-        if self.smoke_frame == 4 { self.scene_idx = 2 }
-        self.step_and_render(0.25)
-        cx.app.request_redraw(self.win)
-        let h = fnv1a_pixels(self.buf.pixels)
-        var seen = false
-        loop i in 0..(self.smoke_frame as i64) {
-            if self.smoke_hashes[i] == h { seen = true }
-        }
-        if self.smoke_frame < 8 {
-            self.smoke_hashes[self.smoke_frame as i64] = h
-            if !seen { self.smoke_distinct += 1 }
-        }
-        self.smoke_frame += 1
-        if self.smoke_frame >= 6 {
-            io.print("SMOKE_OK frames=6 distinct="); io.println_i64(self.smoke_distinct as i64)
-            cx.app.close_window(self.win)
-        }
-        return
-    }
+fn Lab.frame(l: *Lab, cx: *run.Context) {
     let dt = if cx.dt > 0.0 && cx.dt < 0.1 { cx.dt } else { 1.0 / 60.0 }
-    self.step_and_render(dt)
-    cx.app.request_redraw(self.win)
+    if l.playing { l.frame_by(dt) } else { l.draw() }
+    cx.app.request_redraw(l.win)
 }
 
-fn run_headless(alloc: mem.Allocator) -> i64 {
+// The lab with a hand on its keys: each frame tries something, and the window is closed after the last.
+type Smoke = { lab: Lab, at: i64 = 0, seen: [6]u64 = [0; 6], distinct: i64 = 0 }
+
+fn Smoke.ready(s: *Smoke, cx: *run.Context) { s.lab.ready(cx) }
+fn Smoke.event(s: *Smoke, cx: *run.Context, ev: run.Event) { s.lab.event(cx, ev) }
+fn Smoke.frame(s: *Smoke, cx: *run.Context) {
+    if s.at >= 6 { return }
+    if s.at == 1 { s.lab.arms.play(&s.lab.clips[WAVE], 0.1) }
+    if s.at == 2 { s.lab.resize(640, 400) }
+    if s.at == 3 { s.lab.jump() }
+    if s.at == 5 { s.lab.bones = true }
+    s.lab.frame_by(0.13)
+    cx.app.request_redraw(s.lab.win)
+    let h = fnv1a_pixels(s.lab.buf.pixels)
+    var new = true
+    loop i in 0..s.at { if s.seen[i] == h { new = false } }
+    s.seen[s.at] = h
+    if new { s.distinct += 1 }
+    s.at += 1
+    if s.at == 6 {
+        io.print("SMOKE_OK frames=6 distinct=")
+        io.println_i64(s.distinct)
+        cx.app.close_window(s.lab.win)
+    }
+}
+
+// Pictures: walking, running and waving, in the air; and all three beside one another.
+fn headless(memory: mem.Allocator) -> i64 {
     _ = fs.mkdir_all("examples/out/anim")
-    let w: i32 = 400
-    let h: i32 = 300
-    var lab = LabApp.init(alloc, w, h, false)
-    defer lab.destroy()
-
-    // Contact sheet buffer: 3 panels side-by-side (1200 x 300)
-    var sheet = pb.PixelBuffer.new(alloc)
-    defer sheet.free()
+    let (w, h) = (400 as i32, 300 as i32)
+    var sheet = pb.PixelBuffer.new(memory)
     _ = sheet.resize(w * 3, h)
-
-    let paths = [
-        "examples/out/anim/lab_crane.png",
-        "examples/out/anim/lab_walker.png",
-        "examples/out/anim/lab_sleeve.png",
-    ]
-    let times = [0.45, 0.35, 0.55]
-
+    let paths = ["examples/out/anim/lab_walk.png", "examples/out/anim/lab_run.png", "examples/out/anim/lab_jump.png"]
     loop s in 0..3 {
-        lab.scene_idx = s as i32
-        lab.player.seek(&lab.crane_clip_raw, times[s], null)
-        lab.step_and_render(0.0)
-        if !save_pixels_png(alloc, lab.buf.pixels, paths[s]) {
-            io.println("error: failed to save headless png")
+        var lab = Lab.new(memory, w, h) catch { return 2 }
+        if s == 1 { lab.wanted = 4.8 }
+        lab.cam.dist = if s == 2 { 3.6 } else { 2.9 }
+        loop i in 0..150 {
+            if s == 1 && i == 110 { lab.arms.play(&lab.clips[WAVE], 0.2) }
+            if s == 2 && i == 112 { lab.jump() }
+            lab.step(1.0 / 60.0)
+        }
+        lab.draw()
+        if !save_pixels_png(memory, lab.buf.pixels, paths[s]) {
+            io.println("error: a picture could not be written")
             return 2
         }
-        let h_px = fnv1a_pixels(lab.buf.pixels)
-        io.print("HEADLESS scene="); io.print_i64(s); io.print(" hash="); io.println_i64((h_px & 0x7fffffff) as i64)
-        // Blit into contact sheet
-        let dst_d = sheet.pixels.data
-        let src_d = lab.buf.pixels.data
-        if dst_d != null && src_d != null {
-            loop y in 0..(h as i64) {
-                loop x in 0..(w as i64) {
-                    dst_d[y * (sheet.pixels.stride as i64) + (s * (w as i64)) + x] =
-                        src_d[y * (lab.buf.pixels.stride as i64) + x]
-                }
-            }
+        io.print("HEADLESS picture=")
+        io.print_i64(s)
+        io.print(" hash=")
+        io.println_i64((fnv1a_pixels(lab.buf.pixels) & 0x7fffffff) as i64)
+        let (to, from) = (sheet.pixels.data, lab.buf.pixels.data)
+        if to == null || from == null { continue }
+        loop y in 0..h as i64 {
+            loop x in 0..w as i64 { to[y * sheet.pixels.stride as i64 + s * w as i64 + x] = from[y * lab.buf.pixels.stride as i64 + x] }
         }
     }
-    if !save_pixels_png(alloc, sheet.pixels, "examples/out/anim/lab_contact_sheet.png") {
-        io.println("error: failed to save contact sheet")
-        return 3
-    }
+    if !save_pixels_png(memory, sheet.pixels, "examples/out/anim/lab_contact_sheet.png") { return 3 }
     io.println("HEADLESS_OK contact_sheet=examples/out/anim/lab_contact_sheet.png")
     return 0
 }
 
 up fn main() -> i64 {
-    let alloc = &mem.heap
-    var argv = env.args(alloc)
-    defer env.free_args(&argv, alloc)
-
-    var smoke = false
-    var headless = false
-    loop i in 1..argv.len {
-        if argv.ptr[i] == "--smoke" { smoke = true }
-        if argv.ptr[i] == "--headless" { headless = true }
+    var memory = mem.Arena.new(&mem.heap)
+    defer memory.destroy()
+    let args = env.args(&memory)
+    var (smoke, pictures) = (false, false)
+    loop a in args.slice() {
+        if a == "--smoke" { smoke = true }
+        if a == "--headless" { pictures = true }
     }
-    if headless { return run_headless(alloc) }
-
-    var a = run.App.new(alloc) catch { return 1 }
+    if pictures { return headless(&memory) }
+    var a = run.App.new(&memory) catch { return 1 }
     defer a.free()
-    var lab = LabApp.init(alloc, 800, 520, smoke)
-    defer lab.destroy()
-    run.run(a, &lab, run.ControlFlow.Poll)
-    if smoke && lab.smoke_distinct < 4 { return 4 }
-    return 0
+    var lab = Lab.new(&memory, 800, 520) catch { return 1 }
+    if !smoke {
+        run.run(a, &lab, run.ControlFlow.Poll)
+        return 0
+    }
+    var hand = Smoke { lab }
+    run.run(a, &hand, run.ControlFlow.Poll)
+    return if hand.distinct < 5 { 4 } else { 0 }
 }

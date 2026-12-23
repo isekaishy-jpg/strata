@@ -66,6 +66,7 @@ Where more than one would do:
 | Solve one that is nearly all 0 | `sparse.Ldl` or `sparse.Lu` | `sparse.steady` and `any`, until it has hundreds of thousands of rows |
 | Find where a function is 0 | `root.between` | `root.by_slope`, unless it takes a `Dual` |
 | Find where one is least | `minimum.few` or `downhill` with slopes, `simplex` without | `global`, unless it has many hollows |
+| Follow a goal in a game or a menu | `spring.Spring` | `ease.Spring`, a curve from 0 to 1 that only looks like one |
 | Step a game | `motion.push` | `motion.Path`, which chooses its own steps |
 | Keep an orbit's energy | `motion.paired` | `motion.push` |
 | Compare two sets of measurements | `compare.two` | `rank.two`, unless a few are wild |
@@ -150,11 +151,13 @@ A module has the main thing of its name, and the folder beside it the detail: `u
 | `kit.math.trs` | `Trs[T]`, a place `at`, a `turn` and a `size` by axis: `apply`, `undo`, `direction`, `normal`, `mul`, `inverse`, `lerp`, `to_matrix`, `from_matrix` (null where there is shear; `matrix.small.nearest_trs` gives the closest) |
 | `kit.math.trs.flat` | `Flat[T]`, the same in a plane, its angle kept as cosine and sine |
 | `kit.math.dualquat` | `DualQuat[T]`, a turn and a place that blend: `blend`, `lerp`, `apply`, `from_trs`, `to_screw` |
-| `kit.math.axes` | `Axes`, `change(from, to)`, `facing` (the turn that makes a thing look one way): see [Conventions](#conventions) |
+| `kit.math.axes` | `Axes`, `change(from, to)`, `facing` (the turn that makes a thing look one way), `aim` (by angles to the side, up and in a lean) and `aimed` (back): see [Conventions](#conventions) |
 | `kit.math.view` | `perspective`, `orthographic`, `off_centre` (headsets, tiles, mirrors), `jittered`; `look`, `look_along`, `of` (a camera held as any thing is); `inverse_eye`, `inverse_lens`; `to_screen`, `from_screen`, `ray`, `distance` |
 | `kit.math.euler` | `to_quat`, `from_quat` and `from_quat_near` in any of 12 `Order`s |
 | `kit.math.angle` | `wrap`, `difference`, `lerp`, `toward`, and `mean` and `spread` round the circle |
 | `kit.math.ease` | `Ease`, 34 curves from 0 to 1 in one byte, by number or by name; `Bezier` as in CSS, `Spring`, `steps` |
+| `kit.math.spring` | `Spring[T]` follows a goal that may move, by the time in which half of the way is done, with or without a bounce, alike at any frame rate; `Turning`, the same for a turn; `damp`, one line of it; `Settle`, a difference that is gone after a given time; `Throw`, a flick |
+| `kit.math.wiggle` | `one`, `at`, `rough`: smooth chance over time, about 0, by a seed |
 | `kit.math.pack` | In few bits: `direction`, `tangent`, `turn32`, `turn48`, `unorm`, `snorm`, `half`, each with its `from_` |
 | `kit.math.constant` | CODATA's constants of 2022 and other people's units, all in SI |
 
@@ -303,7 +306,7 @@ Sizes up to some hundreds a side are meant to be quick. Past what fits the proce
 |---|---|
 | Elementary functions, vectors, matrices up to 4 a side | `std.math`; over slices `std.vmath` |
 | Random numbers, shuffles, picks by weight | `std.rand`, `kit.random` |
-| Noise, points spread evenly | `kit.procgen` |
+| Noise in a plane or in space, points spread evenly | `kit.procgen` |
 | Trees of boxes and points, graphs | `kit.ds` |
 | Filters for sound | `kit.audio.filter` |
 | Filling and stroking curves for drawing | `kit.vector` |

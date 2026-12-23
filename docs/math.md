@@ -2,7 +2,7 @@
 
 [Strata](../README.md) · [Language reference](../REFERENCE.md) · [Specification](../SPEC.md) · [Benchmarks](benchmarks.md)
 
-What Strata's numbers, vectors and matrices do, and every function there is for them, as built in Strata `v1.10.0`. The functions are in `std.math`, those for a number's bits in `std.bits`, and those over slices in `std.vmath`. Each function's own comment has its details; `strata doc` shows them.
+What Strata's numbers, vectors and matrices do, and every function there is for them, as built in Strata `v1.10.2`. The functions are in `std.math`, those for a number's bits in `std.bits`, and those over slices in `std.vmath`. Each function's own comment has its details; `strata doc` shows them.
 
 ~~~strata
 use std.fmt
@@ -90,7 +90,8 @@ One name serves every type it makes sense for: `math.sin(x)` for `f32` and `f64`
 
 A `fast_` function gives up accuracy for time. It is just as deterministic, and one is kept only while it is measured faster than the function it stands beside.
 
-- **`fast_atan(x)`** is within 1.3 ulp and takes about 8 ns where `atan` takes 10 to 18.
+- **`fast_atan(x)`** is within 1.3 ulp and takes about 8 ns where `atan` takes 10 to 14.
+- **`fast_lerp(a, b, t)`** is `a + (b - a) * t`, in a fifth of `lerp`'s time. At `t = 1` it may miss `b` by a last digit, to either side. For blending what nobody compares: noise, colours, sound.
 - **`fast_powi(x, n)`** raises a float to a whole power by multiplying. Its error grows with the power, up to `n - 1` ulp: measured, 1.3 for a cube and 5 for an eighth power. `math.pow(x, 3.0)` is the accurate one.
 
 ## Vectors
@@ -144,7 +145,7 @@ The compiler works a small array of numbers in one register: eight `f32`, four `
 
 Arrays that fill whole registers are best: those of four items or more whose bytes are 16, or a multiple of 32, as `[4]f32`, `[8]f32`, `[4]f64`, `[8]i32` and `[32]u8` are. Such an array is one value to the compiler. It stays in its register across an `if`, from one turn of a loop to the next, and to a function that takes one of 16 bytes and back from one that returns one of 16 or 32. One of another length is joined where the work on it stands together, if it is of floats, and worked an item at a time if not. To make use of it:
 
-- Say the work on whole arrays, `a.* + b.* * t`, and not as a loop over the elements.
+- Say the work on whole arrays, `a.* + b.* * t`, where it is of arrays. A loop over the items is worked the same way where the compiler can see that no turn waits for another.
 - Where many things are worked alike, keep eight side by side: a record of `[8]f32` for each coordinate (`x`, `y`, `z`), not eight records. `kit.ds.bvh` tests eight boxes at once this way, and `kit.math.shape.cull` eight balls or boxes against what a camera can see.
 - Give parts of the work names where that reads better (`let d = a[i] * b[i]`): a name costs nothing, and what several use is worked out once.
 - Keep whole numbers small where they are to be made floats: `a[i] as [8]f32` is one step for 8 and 16 bits and for `i32`, and an element at a time for `u32`, `i64` and `u64`.
@@ -152,6 +153,17 @@ Arrays that fill whole registers are best: those of four items or more whose byt
 - Whole numbers have one step for the wrapping and bitwise operators, comparisons, `min`, `max` and shifts at every width. `/` and `%`, and `*%` of 64 bits, go an item at a time. So do `+`, `-`, `*` and shifts in a `--debug` program, which checks each.
 - Things kept one after another (`[8][3]f32`, eight points) are turned by `math.transpose` into three `[8]f32`, worked side by side and turned back: about half of what working them one at a time takes. Quick are 3 or 4 by 8 of `f32`, 3 or 4 by 4 of `f64`, each way round, and `f32` 4 by 4 and 8 by 8; other sizes move each number by itself.
 - Reading single items out of an array, or writing one out by its items, is what costs: it goes between registers one number at a time.
+
+**A loop** is worked several turns at a time, and what is left over one by one, when:
+
+- it is the innermost, counts up by one, is left only at its end and calls nothing that is not written into it;
+- each turn stores at its own count (`out[i] = a[i] * gain + b[i]`), or adds to a total of whole numbers or counts. A total of floats goes a turn at a time, since the order of its additions may not change;
+- its `if`s only choose a value or whether to add one, and no value is made of the count itself (`a[i] = i as f32`);
+- what it writes does not lie over what it reads further on. Two slices or rows given to a function may, so that is asked once before the loop, for up to three pairs; if they do, the loop goes a turn at a time.
+
+A loop that looks for something (`loop i < n && a[i] != x { i += 1 }`) goes an item at a time, and asks once for four whether there are more.
+
+It is the same work as written, bit for bit, and a `--debug` program always goes a turn at a time.
 
 ## Matrices
 

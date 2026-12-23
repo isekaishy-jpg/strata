@@ -1,0 +1,178 @@
+//! Mouths in time with speech: which shape when, run into each other as a mouth does.
+//!
+//!     let said = try viseme.rhubarb(text, alloc)          // what Rhubarb Lip Sync writes; or `Cues.new` with one's own
+//!     // Each frame, by the time of the sound itself:
+//!     said.at(sound_time, viseme.How {}, mouths[..])      // the 15 weights of `face.OCULUS`
+//!     f.apply(mouths[..], &out)                           // a `face.Face` of that set
+//!
+//! A mouth begins a sound before it is heard and ends it after, so near sounds are in each other. **But lips do shut**: however
+//! short a "p" or an "f" is, once in it the mouth is wholly there, since that is what one sees when it is missing.
+//!
+//! Which sounds are in a recording is found by other tools, before.
+
+use std.math
+use std.mem
+use std.num
+use std.vec
+use kit.anim.rig
+
+/// The mouths, as `face.OCULUS` has them.
+up type Mouth: u8 = | Sil | PP | FF | TH | DD | Kk | CH | SS | Nn | RR | Aa | E | Ih | Oh | Ou
+up let MOUTHS: i64 = 15
+
+/// It is this mouth from then on, in seconds, until the next one.
+up type Cue = { at: f64, mouth: Mouth }
+
+up type Cues = { all: []Cue }
+
+up type CueErr =
+    /// The number of a line that is no time and mouth.
+    | Line(i64)
+    /// The number of a cue that is before the one before it.
+    | Order(i64)
+
+up type How = {
+    /// How long before a sound its mouth begins, and how long after it it ends.
+    before: f64 = 0.09,
+    after: f64 = 0.06,
+    /// How wide the mouth goes in all.
+    much: f32 = 1.0,
+}
+
+/// They are kept.
+up fn Cues.new(alloc: mem.Allocator, all: []Cue) -> Cues ! CueErr {
+    loop i, c in all { if !math.is_finite(c.at) || i > 0 && c.at < all[i - 1].at { return err(CueErr.Order(i)) } }
+    return ok(Cues { all: rig.kept(alloc, all) })
+}
+up fn Cues.free(c: *Cues, alloc: mem.Allocator) { mem.free_array(alloc, c.all.ptr, math.max(c.all.len, 1)) }
+
+/// Rhubarb's table: on each line a time and one of its letters, A to H and X.
+up fn rhubarb(text: str, alloc: mem.Allocator) -> Cues ! CueErr {
+    var out = vec.Vec.new[Cue](&mem.heap)
+    defer out.free()
+    var (at, line) = (0, 0)
+    loop at < text.len {
+        line += 1
+        var end = at
+        loop end < text.len && text[end] != '\n' { end += 1 }
+        var last = end
+        loop last > at && (text[last - 1] == '\r' || text[last - 1] == ' ') { last -= 1 }
+        let s = text[at..last]
+        at = end + 1
+        if s.len == 0 { continue }
+        var tab = 0
+        loop tab < s.len && s[tab] != '\t' && s[tab] != ' ' { tab += 1 }
+        if tab + 2 != s.len { return err(CueErr.Line(line)) }
+        let time = num.parse_f64(s[0..tab]) catch { return err(CueErr.Line(line)) }
+        var mouth = Mouth.Sil
+        match s[tab + 1] {
+            'A' => { mouth = Mouth.PP }
+            'B' => { mouth = Mouth.SS }
+            'C' => { mouth = Mouth.E }
+            'D' => { mouth = Mouth.Aa }
+            'E' => { mouth = Mouth.Oh }
+            'F' => { mouth = Mouth.Ou }
+            'G' => { mouth = Mouth.FF }
+            'H' => { mouth = Mouth.Nn }
+            'X' => {}
+            _ => { return err(CueErr.Line(line)) }
+        }
+        out.push(Cue { at: time, mouth })
+    }
+    return Cues.new(alloc, out.slice())
+}
+
+/// The mouths' weights at a time of the sound, one for each. All of them, silence too, make `much`.
+up fn Cues.at(c: *Cues, time: f64, how: How, out: []f32) {
+    loop i in 0..MOUTHS { out[i] = 0.0 }
+    let n = c.all.len
+    // How far a cue has begun; the ones before it have by as much ended.
+    let begun = fn(c: *Cues, i: i64, time: f64, how: How) -> f64 {
+        if i <= 0 { return 1.0 }
+        if i >= c.all.len { return 0.0 }
+        let long = how.before + how.after
+        let k = if long > 0.0 { math.clamp((time - c.all[i].at + how.before) / long, 0.0, 1.0) } else if time >= c.all[i].at { 1.0 } else { 0.0 }
+        return k * k * (3.0 - 2.0 * k)
+    }
+    // The first that has not begun at all.
+    var (lo, hi) = (0, n)
+    loop lo < hi {
+        let mid = (lo + hi) / 2
+        if c.all[mid].at - how.before <= time { lo = mid + 1 } else { hi = mid }
+    }
+    // Before the first it is as that one.
+    var i = math.max(lo, math.min(n, 1))
+    var last = begun(c, i, time, how)
+    let lips = fn(m: Mouth) -> bool { return m == Mouth.PP || m == Mouth.FF }
+    var (shut, others) = (0.0 as f32, 0.0 as f32)
+    loop i > 0 && last < 1.0 {
+        i -= 1
+        let from = begun(c, i, time, how)
+        var part = from - last
+        last = from
+        let mouth = c.all[i].mouth
+        if !(part > 0.0) { continue }
+        if lips(mouth) && i + 1 < n {
+            // By the most it ever has, which is in its middle.
+            let middle = (c.all[i].at + c.all[i + 1].at + how.after - how.before) / 2.0
+            part = math.min(part / (begun(c, i, middle, how) - begun(c, i + 1, middle, how)), 1.0)
+        }
+        out[mouth as i64] += part as f32
+        if lips(mouth) { shut += part as f32 } else { others += part as f32 }
+    }
+    if n == 0 {
+        out[0] = 1.0
+        others = 1.0
+    }
+    // The others have what shut lips leave.
+    loop k in 0..MOUTHS {
+        if k == Mouth.PP as i64 || k == Mouth.FF as i64 { out[k] *= how.much / math.max(shut, 1.0) } else if others > 0.0 { out[k] *= how.much * math.max(1.0 - shut, 0.0) / others }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.testing
+
+test "a table is read, and one that is wrong says which line" {
+    var c = try rhubarb("0.00\tX\r\n0.35\tB\n0.42\tD\n\n0.90\tX\n", &testing.alloc)
+    defer c.free(&testing.alloc)
+    assert(c.all.len == 4 && c.all[0].mouth == Mouth.Sil && c.all[2].mouth == Mouth.Aa && c.all[3].at == 0.9)
+    let line = fn(text: str) -> i64 {
+        var c = rhubarb(text, &testing.alloc) catch |e| { return match e { Line(i) => i Order(i) => -i } }
+        c.free(&testing.alloc)
+        return 0
+    }
+    assert(line("0.0\tX\nhello\n") == 2 && line("0.0\tQ\n") == 1 && line("x\tA") == 1 && line("0.5\tA\n0.4\tB") == -1 && line("") == 0)
+}
+
+test "weights make one, run into each other without a jump, and lips shut in the shortest p" {
+    let said = [
+        Cue { at: 0.0, mouth: Mouth.Sil }, Cue { at: 0.3, mouth: Mouth.Aa }, Cue { at: 0.5, mouth: Mouth.PP }, Cue { at: 0.53, mouth: Mouth.Oh }, Cue { at: 0.7, mouth: Mouth.FF },
+        Cue { at: 0.72, mouth: Mouth.PP }, Cue { at: 0.74, mouth: Mouth.E }, Cue { at: 0.74, mouth: Mouth.Ih }, Cue { at: 1.0, mouth: Mouth.Sil },
+    ]
+    var c = try Cues.new(&testing.alloc, said[..])
+    defer c.free(&testing.alloc)
+    var (was, now, lips) = ([0.0 as f32; 15], [0.0 as f32; 15], [0.0 as f32; 2])
+    loop i in 0..1501 {
+        let time = i as f64 / 1000.0 - 0.2
+        c.at(time, How {}, now[..])
+        var sum = 0.0 as f32
+        loop k in 0..MOUTHS {
+            sum += now[k]
+            assert(now[k] >= 0.0 && now[k] < 1.0001)
+            if i > 0 { assert(math.abs(now[k] - was[k]) < 0.08) }
+            was[k] = now[k]
+        }
+        assert(math.abs(sum - 1.0) < 1e-4)
+        if time > 0.4 && time < 0.6 { lips[0] = math.max(lips[0], now[Mouth.PP as i64]) }
+        if time > 0.6 { lips[1] = math.max(lips[1], now[Mouth.PP as i64]) }
+        if time < 0.2 || time > 1.07 { assert(now[0] == 1.0) }
+        if time > 0.37 && time < 0.40 { assert(now[Mouth.Aa as i64] == 1.0) }
+    }
+    assert(lips[0] > 0.99 && lips[1] > 0.49)
+    c.at(0.5, How { before: 0.0, after: 0.0, much: 0.5 }, now[..])
+    assert(now[Mouth.PP as i64] == 0.5)
+}

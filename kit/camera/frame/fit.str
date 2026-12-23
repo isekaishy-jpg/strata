@@ -1,0 +1,181 @@
+//! The nearest place from which all is seen, for a camera that keeps its turn: exactly, in one pass, and not by a ball round
+//! it all, which stands a third further off.
+//!
+//!     let view = fit.points(pose, corners[..], [width, height], fit.Margins { left: 300.0 })    // a panel at the left
+//!     shown.over(0.4)                                                                           // and go there softly
+//!
+//! What has no array of points goes by `Fit`: `new`, `add` for each, `done`.
+
+use std.math
+use kit.math.shape
+use kit.camera.lens
+use kit.camera.pose
+
+/// Pixels that stay free at each side of the screen.
+up type Margins = { left: f64 = 0.0, right: f64 = 0.0, top: f64 = 0.0, bottom: f64 = 0.0 }
+
+up type Fit = {
+    of: pose.Pose,
+    // The edges of the part of the picture to be filled, as `Lens.edges` has them, and how long the way across each is.
+    edges: [4]f64,
+    long: [4]f64,
+    // How far past each edge a place is goes evenly with each of its numbers, and so does how far ahead it is: by how much,
+    // and from where. So a point costs a few products.
+    by: [3][4]f64,
+    start: [4]f64,
+    ahead: [3]f64,
+    before: f64,
+    // The furthest any reaches past each edge, for an eye at the pose; and the nearest and furthest.
+    past: [4]f64,
+    ends: [2]f64,
+    wide: f64,
+    // The parts of the width and of the height to be filled, and where their middle is, from the picture's.
+    part: [2]f64,
+    middle: [2]f64,
+}
+
+/// For a camera turned as `of` is and with its lens, on a screen of `size` pixels. Margins that leave nothing are not kept.
+up fn Fit.new(of: pose.Pose, size: [2]f64, m: Margins) -> Fit {
+    let wide = size.x / size.y
+    let e = of.lens.edges(wide)
+    var (l, r, b, t) = (m.left / size.x, 1.0 - m.right / size.x, m.bottom / size.y, 1.0 - m.top / size.y)
+    if !(r - l > 0.01) { l = 0.0 r = 1.0 }
+    if !(t - b > 0.01) { b = 0.0 t = 1.0 }
+    let (w, h) = (e[1] - e[0], e[3] - e[2])
+    let edges = [e[0] + w * l, e[0] + w * r, e[2] + h * b, e[2] + h * t]
+    let (x, y, z) = (of.right(), of.above(), of.ahead())
+    let slope = if of.lens.kind == lens.Kind.Deep { edges * [1.0, -1.0, 1.0, -1.0] } else { [0.0; 4] }
+    var by = [[0.0; 4]; 3]
+    var start = [0.0; 4]
+    loop i in 0..3 {
+        by[i] = slope * z[i] + [-x[i], x[i], -y[i], y[i]]
+        start -= by[i] * of.at[i]
+    }
+    return Fit {
+        of, edges, by, start, ahead: z, before: math.dot(of.at, z), long: if of.lens.kind == lens.Kind.Deep { math.sqrt(edges * edges + 1.0) } else { [1.0; 4] }, past: [-math.INF; 4], ends: [math.INF, -math.INF], wide,
+        part: [r - l, t - b], middle: [(l + r) * 0.5 - 0.5 + of.lens.shift.x, (b + t) * 0.5 - 0.5 + of.lens.shift.y],
+    }
+}
+
+/// Something round, or a point where `radius` is 0. What is not finite is left out.
+up fn Fit.add(f: *Fit, place: [3]f64, radius: f64) {
+    let far = math.dot(place, f.ahead) - f.before
+    // One that is not finite makes this so too.
+    if far - far != 0.0 || !(radius >= 0.0) || math.is_inf(radius) { return }
+    f.ends = [math.min(f.ends.x, far - radius), math.max(f.ends.y, far + radius)]
+    f.past = math.max(f.past, f.by[0] * place.x + f.by[1] * place.y + f.by[2] * place.z + f.start + f.long * radius)
+}
+
+/// The pose from which all that was added is seen, touching the edges of what the margins leave one way or both, and in the
+/// middle the other way. Its `reach` is to the middle of it all. The pose it began with, where nothing was added.
+up fn Fit.done(f: *Fit) -> pose.Pose {
+    var out = f.of
+    if !(f.ends.x <= f.ends.y) { return out }
+    let (e, p) = (f.edges, f.past)
+    let deep = (f.ends.x + f.ends.y) * 0.5
+    if f.of.lens.kind == lens.Kind.Deep {
+        // An eye further back by `back` sees past each edge less, by the edges' slopes; both edges together say how far.
+        let back = math.max(math.max((p[0] + p[1]) / (e[1] - e[0]), (p[2] + p[3]) / (e[3] - e[2])), f.of.lens.near - f.ends.x)
+        // Between where the one edge would have it and the other.
+        let x = ((p[1] - e[1] * back) - (p[0] + e[0] * back)) * 0.5
+        let y = ((p[3] - e[3] * back) - (p[2] + e[2] * back)) * 0.5
+        out.at = f.of.at + f.of.step([x, y, -back])
+        out.reach = math.max(deep + back, f.of.lens.near)
+        return out
+    }
+    let need = [p[0] + p[1], p[2] + p[3]] / f.part
+    let high = math.max(math.max(need.y, need.x / f.wide), 1e-9)
+    out.lens = f.of.lens.for_screen(f.wide)
+    out.lens.kind = lens.Kind.Flat(high)
+    let middle = [p[1] - p[0], p[3] - p[2]] * 0.5 - f.middle * [high * f.wide, high]
+    out.reach = (f.ends.y - f.ends.x) * 0.5 + high
+    out.at = f.of.at + f.of.step([middle.x, middle.y, deep - out.reach])
+    return out
+}
+
+/// All of `places` in sight.
+up fn points(of: pose.Pose, places: [][3]f64, size: [2]f64, m: Margins) -> pose.Pose {
+    var f = Fit.new(of, size, m)
+    // As `add` does, with nothing written until the end.
+    let (by, start, ahead, before) = (f.by, f.start, f.ahead, f.before)
+    var (past, near, far) = (f.past, f.ends.x, f.ends.y)
+    loop p in places {
+        let z = math.dot(p, ahead) - before
+        if z - z != 0.0 { continue }
+        near = math.min(near, z)
+        far = math.max(far, z)
+        past = math.max(past, by[0] * p.x + by[1] * p.y + by[2] * p.z + start)
+    }
+    f.past = past
+    f.ends = [near, far]
+    return f.done()
+}
+
+/// A box in sight, along the world's axes.
+up fn box(of: pose.Pose, b: shape.Box[f64, 3], size: [2]f64, m: Margins) -> pose.Pose {
+    var f = Fit.new(of, size, m)
+    loop i in 0..8 { f.add([if (i & 1) == 0 { b.lo.x } else { b.hi.x }, if (i & 2) == 0 { b.lo.y } else { b.hi.y }, if (i & 4) == 0 { b.lo.z } else { b.hi.z }], 0.0) }
+    return f.done()
+}
+
+/// Balls in sight, whole.
+up fn balls(of: pose.Pose, all: []shape.Ball[f64, 3], size: [2]f64, m: Margins) -> pose.Pose {
+    var f = Fit.new(of, size, m)
+    loop b in all { f.add(b.middle, b.radius) }
+    return f.done()
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+test use kit.math.quat
+
+// The edges of what is seen of the points, in pixels: left, right, top and bottom.
+test fn rim(p: *pose.Pose, all: [][3]f64, size: [2]f64) -> [4]f64 {
+    var r = [math.INF, -math.INF, math.INF, -math.INF]
+    loop q in all {
+        let s = p.on_screen(q, size)
+        if s == null { panic("behind") }
+        r = [math.min(r[0], s.x), math.max(r[1], s.x), math.min(r[2], s.y), math.max(r[3], s.y)]
+    }
+    return r
+}
+
+test "it fills the picture one way and is in the middle the other, with margins, with and without perspective" {
+    var g = rand.Rng.new(5)
+    let size = [1600.0, 900.0]
+    let m = Margins { left: 300.0, right: 20.0, top: 50.0, bottom: 90.0 }
+    loop i in 0..600 {
+        var all = [[0.0; 3]; 9]
+        loop k in 0..9 { all[k] = [g.next_f64() * 8.0, g.next_f64() * 3.0, g.next_f64() * 5.0 + 100.0] }
+        var p = pose.at([g.next_f64() * 9.0, 1.0, 2.0])
+        p.turn = quat.Quat.exp([g.next_f64() * 4.0, g.next_f64() * 4.0, g.next_f64() * 4.0])
+        p.lens.shift = [0.1, 0.05]
+        if i % 2 == 1 { p.lens = lens.flat(3.0) p.lens.shift = [0.0, 0.2] }
+        let q = points(p, all[..], size, m)
+        let r = rim(&q, all[..], size)
+        assert(q.turn == p.turn && q.sound())
+        let (x, y) = (math.max(300.0 - r[0], r[1] - 1580.0), math.max(50.0 - r[2], r[3] - 810.0))
+        assert(math.abs(math.max(x, y)) < 1e-8)
+        if i % 2 == 1 { assert(math.abs(r[0] + r[1] - 1880.0) < 1e-8 && math.abs(r[2] + r[3] - 860.0) < 1e-8) }
+    }
+}
+
+test "balls whole, a box, nothing, and hard ones" {
+    let size = [1000.0, 1000.0]
+    let p = pose.at([0.0; 3])
+    let one = [shape.Ball[f64, 3] { middle: [3.0, 2.0, 50.0], radius: 2.0 }]
+    let q = balls(p, one[..], size, Margins {})
+    // Seen from there it fills the angle.
+    assert(math.abs(math.asin(2.0 / math.distance(q.at, one[0].middle)) * 2.0 - p.lens.field) < 1e-12 && math.abs(q.subject().z - 50.0) < 1e-12)
+    let b = box(p, shape.Box[f64, 3] { lo: [-1.0, -1.0, 4.0], hi: [1.0, 1.0, 6.0] }, size, Margins {})
+    assert(math.distance(b.at, [0.0, 0.0, 4.0 - 1.0 / math.tan(p.lens.field * 0.5)]) < 1e-14)
+    var f = Fit.new(p, size, Margins { left: 900.0, right: 900.0 })
+    assert(f.done() == p)
+    f.add([math.NAN, 0.0, 0.0], 1.0)
+    assert(f.done() == p)
+    f.add([0.0, 0.0, 9.0], 0.0)
+    assert(f.done().sound())
+}

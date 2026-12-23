@@ -1630,33 +1630,32 @@ impl Parser {
     }
 
     /// A number or a character in a pattern, and where it is written.
-    fn parse_pattern_int(&mut self) -> Result<(i64, Span), Diagnostic> {
+    fn parse_pattern_int(&mut self) -> Result<(i128, Span), Diagnostic> {
         let from = self.span();
         let value = self.parse_pattern_int_value()?;
         let end = self.tokens[self.pos.saturating_sub(1)].span.end();
         Ok((value, from.until(end)))
     }
 
-    fn parse_pattern_int_value(&mut self) -> Result<i64, Diagnostic> {
+    fn parse_pattern_int_value(&mut self) -> Result<i128, Diagnostic> {
         match self.kind().clone() {
             TokenKind::Int(n) => {
                 self.advance();
-                Ok(n)
+                Ok(n as i128)
             }
-            // Only a `u64` can match a value this large; it is kept as that type's bits.
             TokenKind::UInt(n) => {
                 self.advance();
-                Ok(n as i64)
+                Ok(n as i128)
             }
             TokenKind::Char(c) => {
                 self.advance();
-                Ok(c as i64)
+                Ok(c as i128)
             }
             TokenKind::Minus => {
                 self.advance();
                 match self.advance().kind {
-                    TokenKind::Int(n) => Ok(-n),
-                    TokenKind::UInt(n) if n == 1u64 << 63 => Ok(i64::MIN),
+                    TokenKind::Int(n) => Ok(-(n as i128)),
+                    TokenKind::UInt(n) => Ok(-(n as i128)),
                     other => Err(Diagnostic::new(
                         self.span(),
                         &self.file_name,

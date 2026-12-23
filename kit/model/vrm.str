@@ -1,0 +1,378 @@
+//! What a VRM avatar says of itself beyond its shape: which node is what, what swings, what follows what. Version 1.0, and the
+//! 0.x that most avatars were made in. The rest of such a file is glTF, which `gltf` reads.
+//!
+//!     var file = try gltf.open(bytes, null, &arena)
+//!     let who = vrm.open(&file)                        // null where it is no avatar
+//!
+//! It answers in the words of 1.0, whichever the file is: the thumb's bones are called as there, and a strand that 0.x gives by
+//! its root is a list of nodes for each of its branches. As with a document's nodes nothing here can fail; what is broken is
+//! left out. `kit.anim.setup.avatar` asks for all of it.
+
+use std.fmt
+use std.mem
+use std.vec
+use kit.data.json
+use kit.model.gltf
+
+up type Bone = { name: str, node: i64 }
+/// `node` takes the "roll" of `other` about an axis of its own, its whole "rotation", or points the axis at it, "aim".
+up type Tie = { node: i64, what: str, other: i64, axis: [3]f32, weight: f32 }
+/// A ball about `at`; a line from there `to`; or a plane, which keeps things out on the side of `normal`.
+up type Collider = { node: i64, at: [3]f32, to: ?[3]f32, normal: ?[3]f32, radius: f32, inside: bool }
+/// One node of a strand and how it swings.
+up type Link = { node: i64, stiffness: f32, gravity: f32, down: [3]f32, drag: f32, radius: f32 }
+/// `last` is how long the last node is taken to be, 0 where it only says where the last bone ends.
+up type Spring = { name: str, center: i64, links: []Link, meets: []i32, last: f32 }
+
+/// So much of a shape of a node's mesh.
+up type Part = { node: i64, shape: i64, much: f32 }
+/// `whole` is seen from a half on and then wholly. The others are how it holds back the blink, the gaze and the mouth: "none",
+/// "blend", "block".
+up type Expression = { name: str, parts: []Part, whole: bool, blink: str, gaze: str, mouth: str }
+/// Between the eyes, as the head's node has it; whether eyes are nodes or expressions; and for inner, outer, down and up how
+/// many degrees to a side turn an eye by how many, or give which weight.
+up type Gaze = { from: [3]f32, joints: bool, much: [4][2]f32 }
+
+up type Avatar = { ahead: [3]f32, right: [3]f32, bones: []Bone, ties: []Tie, colliders: []Collider, springs: []Spring, expressions: []Expression, gaze: ?Gaze }
+
+fn field(v: ?*json.JsonVal, name: str) -> ?*json.JsonVal { return json.obj_get(v, name) }
+fn items(v: ?*json.JsonVal) -> []*json.JsonVal {
+    let none: ?^*json.JsonVal = null
+    if v == null { return mem.view(none, 0) }
+    return match v.* {
+        json.JsonVal.Arr(list) => list
+        _ => mem.view(none, 0)
+    }
+}
+fn number(v: ?*json.JsonVal, name: str, missing: f64) -> f32 {
+    let n = json.as_f64(field(v, name))
+    return (if n == null { missing } else { n }) as f32
+}
+// A node or another place in a list; -1 for none, and for what is no such number.
+fn place(v: ?*json.JsonVal) -> i64 {
+    let n = json.as_i64(v)
+    return if n == null || n < 0 || n > 1 << 30 { -1 } else { n }
+}
+fn said(v: ?*json.JsonVal, name: str) -> str {
+    let s = json.as_str(field(v, name))
+    return if s == null { "" } else { s }
+}
+// Three numbers: a list in 1.0, and `x`, `y` and `z` in 0.x.
+fn three(v: ?*json.JsonVal, missing: [3]f32) -> [3]f32 {
+    if v == null { return missing }
+    let all = items(v)
+    var out = missing
+    loop k in 0..3 {
+        let n = if all.len == 3 { json.as_f64(all[k]) } else { json.as_f64(field(v, ["x", "y", "z"][k])) }
+        if n != null { out[k] = n as f32 }
+    }
+    return out
+}
+
+fn kept[T](all: *vec.Vec[T], alloc: mem.Allocator) -> []T {
+    let to = mem.alloc_array[T](alloc, if all.len > 0 { all.len } else { 1 })
+    loop i, x in all.slice() { to[i] = x }
+    return to[0..all.len]
+}
+
+let DOWN: [3]f32 = [0.0, -1.0, 0.0]
+let AXES = ["X", "Y", "Z"]
+let WAYS = ["PositiveX", "NegativeX", "PositiveY", "NegativeY", "PositiveZ", "NegativeZ"]
+
+// What 0.x called the expressions, and 1.0 does.
+let CALLED: [16](str, str) = [
+    ("joy", "happy"), ("angry", "angry"), ("sorrow", "sad"), ("fun", "relaxed"), ("a", "aa"), ("i", "ih"), ("u", "ou"), ("e", "ee"), ("o", "oh"), ("blink", "blink"), ("blink_l", "blinkLeft"),
+    ("blink_r", "blinkRight"), ("lookup", "lookUp"), ("lookdown", "lookDown"), ("lookleft", "lookLeft"), ("lookright", "lookRight"),
+]
+
+fn yes(v: ?*json.JsonVal, name: str) -> bool {
+    let b = json.as_bool(field(v, name))
+    return b != null && b
+}
+fn hold(v: ?*json.JsonVal, name: str) -> str {
+    let s = said(v, name)
+    return if s == "blend" || s == "block" { s } else { "none" }
+}
+
+// The expressions of 1.0: those it names, and an artist's own.
+fn new_faces(f: *gltf.Document, new: *json.JsonVal) -> []Expression {
+    var all = vec.Vec.new[Expression](&mem.heap)
+    defer all.free()
+    var parts = vec.Vec.new[Part](&mem.heap)
+    defer parts.free()
+    loop which in ["preset", "custom"][..] {
+        let group = field(field(new, "expressions"), which)
+        if group == null { continue }
+        match group.* {
+            json.JsonVal.Obj(names, values) => {
+                loop i, name in names {
+                    let e = values[i]
+                    parts.clear()
+                    loop b in items(field(e, "morphTargetBinds")) { parts.push(Part { node: place(field(b, "node")), shape: place(field(b, "index")), much: number(b, "weight", 1.0) }) }
+                    all.push(Expression { name, parts: kept(&parts, f.alloc), whole: yes(e, "isBinary"), blink: hold(e, "overrideBlink"), gaze: hold(e, "overrideLookAt"), mouth: hold(e, "overrideMouth") })
+                }
+            }
+            _ => {}
+        }
+    }
+    return kept(&all, f.alloc)
+}
+// Those of 0.x, which name meshes and count to a hundred.
+fn old_faces(f: *gltf.Document, old: ?*json.JsonVal, nodes: []*json.JsonVal) -> []Expression {
+    var all = vec.Vec.new[Expression](&mem.heap)
+    defer all.free()
+    var parts = vec.Vec.new[Part](&mem.heap)
+    defer parts.free()
+    loop e in items(field(field(old, "blendShapeMaster"), "blendShapeGroups")) {
+        var name = said(e, "name")
+        let was = said(e, "presetName")
+        loop c in CALLED[..] { if c.0 == was { name = c.1 } }
+        parts.clear()
+        loop b in items(field(e, "binds")) {
+            let mesh = place(field(b, "mesh"))
+            loop i, n in nodes { if mesh >= 0 && place(field(n, "mesh")) == mesh { parts.push(Part { node: i, shape: place(field(b, "index")), much: number(b, "weight", 100.0) / 100.0 }) } }
+        }
+        all.push(Expression { name, parts: kept(&parts, f.alloc), whole: yes(e, "isBinary"), blink: "none", gaze: "none", mouth: "none" })
+    }
+    return kept(&all, f.alloc)
+}
+
+/// What the file says of an avatar, in the memory of the document's allocator.
+up fn open(f: *gltf.Document) -> ?Avatar {
+    let more = field(f.root, "extensions")
+    let (new, old) = (field(more, "VRMC_vrm"), field(more, "VRM"))
+    let nodes = items(field(f.root, "nodes"))
+    if new == null && old == null { return null }
+    var bones = vec.Vec.new[Bone](&mem.heap)
+    defer bones.free()
+    var ties = vec.Vec.new[Tie](&mem.heap)
+    defer ties.free()
+    var colliders = vec.Vec.new[Collider](&mem.heap)
+    defer colliders.free()
+    var springs = vec.Vec.new[Spring](&mem.heap)
+    defer springs.free()
+    var links = vec.Vec.new[Link](&mem.heap)
+    defer links.free()
+    var meets = vec.Vec.new[i32](&mem.heap)
+    defer meets.free()
+
+    if new != null {
+        let all = field(field(new, "humanoid"), "humanBones")
+        if all != null {
+            match all.* {
+                json.JsonVal.Obj(names, values) => { loop i, name in names { bones.push(Bone { name, node: place(field(values[i], "node")) }) } }
+                _ => {}
+            }
+        }
+        loop i, n in nodes {
+            let c = field(field(field(n, "extensions"), "VRMC_node_constraint"), "constraint")
+            loop what in ["roll", "aim", "rotation"][..] {
+                let one = field(c, what)
+                if one == null { continue }
+                var axis: [3]f32 = [0.0; 3]
+                let (roll, way) = (said(one, "rollAxis"), said(one, "aimAxis"))
+                loop k in 0..3 { if AXES[k] == roll { axis[k] = 1.0 } }
+                loop k in 0..6 { if WAYS[k] == way { axis[k / 2] = if k % 2 == 0 { 1.0 } else { -1.0 } } }
+                if what != "rotation" && axis == [0.0 as f32; 3] { continue }
+                ties.push(Tie { node: i, what, other: place(field(one, "source")), axis, weight: number(one, "weight", 1.0) })
+            }
+        }
+        let swing = field(more, "VRMC_springBone")
+        loop c in items(field(swing, "colliders")) {
+            // The newer shapes stand beside an old one, for those who do not know them.
+            let wide = field(field(field(c, "extensions"), "VRMC_springBone_extended_collider"), "shape")
+            var shape = field(c, "shape")
+            if wide != null { shape = wide }
+            let (ball, line, plane) = (field(shape, "sphere"), field(shape, "capsule"), field(shape, "plane"))
+            var what = plane
+            if line != null { what = line }
+            if ball != null { what = ball }
+            let inside = json.as_bool(field(what, "inside"))
+            var to: ?[3]f32 = null
+            var normal: ?[3]f32 = null
+            if line != null { to = three(field(line, "tail"), [0.0; 3]) }
+            if plane != null { normal = three(field(plane, "normal"), [0.0, 0.0, 1.0]) }
+            colliders.push(Collider { node: place(field(c, "node")), at: three(field(what, "offset"), [0.0; 3]), to, normal, radius: number(what, "radius", 0.0), inside: inside != null && inside })
+        }
+        let groups = items(field(swing, "colliderGroups"))
+        loop s in items(field(swing, "springs")) {
+            links.clear()
+            meets.clear()
+            loop j in items(field(s, "joints")) {
+                links.push(Link {
+                    node: place(field(j, "node")), stiffness: number(j, "stiffness", 1.0), gravity: number(j, "gravityPower", 0.0), down: three(field(j, "gravityDir"), DOWN),
+                    drag: number(j, "dragForce", 0.5), radius: number(j, "hitRadius", 0.0),
+                })
+            }
+            loop g in items(field(s, "colliderGroups")) {
+                let which = place(g)
+                if which < 0 || which >= groups.len { continue }
+                loop c in items(field(groups[which], "colliders")) { if place(c) >= 0 { meets.push(place(c) as i32) } }
+            }
+            springs.push(Spring { name: said(s, "name"), center: place(field(s, "center")), links: kept(&links, f.alloc), meets: kept(&meets, f.alloc), last: 0.0 })
+        }
+        let look = field(new, "lookAt")
+        var gaze: ?Gaze = null
+        if look != null {
+            var much: [4][2]f32 = [[90.0, 10.0]; 4]
+            loop k, way in ["rangeMapHorizontalInner", "rangeMapHorizontalOuter", "rangeMapVerticalDown", "rangeMapVerticalUp"][..] {
+                much[k] = [number(field(look, way), "inputMaxValue", 90.0), number(field(look, way), "outputScale", 10.0)]
+            }
+            gaze = Gaze { from: three(field(look, "offsetFromHeadBone"), [0.0; 3]), joints: said(look, "type") != "expression", much }
+        }
+        return Avatar { expressions: new_faces(f, new), gaze, ahead: [0.0, 0.0, 1.0], right: [-1.0, 0.0, 0.0], bones: kept(&bones, f.alloc), ties: kept(&ties, f.alloc), colliders: kept(&colliders, f.alloc), springs: kept(&springs, f.alloc) }
+    }
+
+    loop b in items(field(field(old, "humanoid"), "humanBones")) {
+        var name = said(b, "bone")
+        // 1.0 called the thumb's bones by what they are.
+        loop k, was in ["leftThumbIntermediate", "leftThumbProximal", "rightThumbIntermediate", "rightThumbProximal"][..] {
+            if name == was {
+                name = ["leftThumbProximal", "leftThumbMetacarpal", "rightThumbProximal", "rightThumbMetacarpal"][k]
+                break
+            }
+        }
+        bones.push(Bone { name, node: place(field(b, "node")) })
+    }
+    let swing = field(old, "secondaryAnimation")
+    let groups = items(field(swing, "colliderGroups"))
+    // Where each group's colliders begin.
+    var firsts = vec.Vec.new[i32](&mem.heap)
+    defer firsts.free()
+    loop g in groups {
+        firsts.push(colliders.len as i32)
+        loop c in items(field(g, "colliders")) {
+            // Its z was written the other way about.
+            let at = three(field(c, "offset"), [0.0; 3])
+            colliders.push(Collider { node: place(field(g, "node")), at: [at.x, at.y, -at.z], to: null, normal: null, radius: number(c, "radius", 0.0), inside: false })
+        }
+    }
+    firsts.push(colliders.len as i32)
+    // A branch begins at a node and goes on by its first children; the others begin one of their own.
+    var begins = vec.Vec.new[i64](&mem.heap)
+    defer begins.free()
+    loop s in items(field(swing, "boneGroups")) {
+        meets.clear()
+        loop g in items(field(s, "colliderGroups")) {
+            let which = place(g)
+            if which < 0 || which >= groups.len { continue }
+            loop c in firsts.slice()[which] as i64..firsts.slice()[which + 1] as i64 { meets.push(c as i32) }
+        }
+        let against = kept(&meets, f.alloc)
+        begins.clear()
+        loop b in items(field(s, "bones")) { begins.push(place(b)) }
+        var next = 0
+        // No more branches than nodes, whatever the file says of whose child is whose.
+        loop next < begins.len && next < nodes.len * 2 {
+            var at = begins.slice()[next]
+            next += 1
+            links.clear()
+            loop at >= 0 && at < nodes.len && links.len < nodes.len {
+                // The name is spelt so in the format.
+                links.push(Link { node: at, stiffness: number(s, "stiffiness", 1.0), gravity: number(s, "gravityPower", 0.0), down: three(field(s, "gravityDir"), DOWN), drag: number(s, "dragForce", 0.4), radius: number(s, "hitRadius", 0.02) })
+                let below = items(field(nodes[at], "children"))
+                if below.len > 1 { loop c in below[1..] { begins.push(place(c)) } }
+                at = if below.len > 0 { place(below[0]) } else { -1 }
+            }
+            // Every tool takes the last bone for seven centimetres.
+            if links.len > 0 { springs.push(Spring { name: said(s, "comment"), center: place(field(s, "center")), links: kept(&links, f.alloc), meets: against, last: 0.07 }) }
+        }
+    }
+    let look = field(old, "firstPerson")
+    var gaze: ?Gaze = null
+    if look != null {
+        var much: [4][2]f32 = [[90.0, 10.0]; 4]
+        loop k, way in ["lookAtHorizontalInner", "lookAtHorizontalOuter", "lookAtVerticalDown", "lookAtVerticalUp"][..] {
+            much[k] = [number(field(look, way), "xRange", 90.0), number(field(look, way), "yRange", 10.0)]
+        }
+        // Its z too is the other way about.
+        let at = three(field(look, "firstPersonBoneOffset"), [0.0; 3])
+        gaze = Gaze { from: [at.x, at.y, -at.z], joints: said(look, "lookAtTypeName") != "BlendShape", much }
+    }
+    return Avatar { expressions: old_faces(f, old, nodes), gaze, ahead: [0.0, 0.0, -1.0], right: [1.0, 0.0, 0.0], bones: kept(&bones, f.alloc), ties: kept(&ties, f.alloc), colliders: kept(&colliders, f.alloc), springs: kept(&springs, f.alloc) }
+}
+
+// ---------------------------------------------------------------------------
+// The same, asked one by one
+// ---------------------------------------------------------------------------
+
+/// Right, up and ahead, and how much a metre is, as the document says too: an avatar of 0.x looks the other way.
+up fn Avatar.axes(a: *Avatar) -> ([3]f32, [3]f32, [3]f32, f64) { return (a.right, [0.0, 1.0, 0.0], a.ahead, 1.0) }
+up fn Avatar.count_bones(a: *Avatar) -> i64 { return a.bones.len }
+/// What it is, and its node.
+up fn Avatar.bone(a: *Avatar, i: i64) -> (str, i64) { return (a.bones[i].name, a.bones[i].node) }
+up fn Avatar.count_ties(a: *Avatar) -> i64 { return a.ties.len }
+up fn Avatar.tie(a: *Avatar, i: i64) -> (i64, str, i64, [3]f32, f32) {
+    let t = &a.ties[i]
+    return (t.node, t.what, t.other, t.axis, t.weight)
+}
+up fn Avatar.count_colliders(a: *Avatar) -> i64 { return a.colliders.len }
+up fn Avatar.collider(a: *Avatar, i: i64) -> (i64, [3]f32, ?[3]f32, ?[3]f32, f32, bool) {
+    let c = &a.colliders[i]
+    return (c.node, c.at, c.to, c.normal, c.radius, c.inside)
+}
+up fn Avatar.count_springs(a: *Avatar) -> i64 { return a.springs.len }
+/// Its name, the node it swings in, how many nodes it has, what it meets, and how long the last one is.
+up fn Avatar.spring(a: *Avatar, i: i64) -> (str, i64, i64, []i32, f32) {
+    let s = &a.springs[i]
+    return (s.name, s.center, s.links.len, s.meets, s.last)
+}
+/// One of its nodes: which; the stiffness, the pull and which way that goes, the drag, and how thick it is.
+up fn Avatar.spring_node(a: *Avatar, spring: i64, k: i64) -> (i64, f32, f32, [3]f32, f32, f32) {
+    let l = &a.springs[spring].links[k]
+    return (l.node, l.stiffness, l.gravity, l.down, l.drag, l.radius)
+}
+
+up fn Avatar.count_expressions(a: *Avatar) -> i64 { return a.expressions.len }
+/// Its name, whether it is seen whole or not at all, and how it holds back the blink, the gaze and the mouth.
+up fn Avatar.expression(a: *Avatar, i: i64) -> (str, bool, str, str, str) {
+    let e = &a.expressions[i]
+    return (e.name, e.whole, e.blink, e.gaze, e.mouth)
+}
+up fn Avatar.count_parts(a: *Avatar, expression: i64) -> i64 { return a.expressions[expression].parts.len }
+up fn Avatar.part(a: *Avatar, expression: i64, k: i64) -> (i64, i64, f32) {
+    let p = &a.expressions[expression].parts[k]
+    return (p.node, p.shape, p.much)
+}
+/// Between the eyes; whether they are nodes; and how far they go.
+up fn Avatar.eyes(a: *Avatar) -> ?([3]f32, bool, [4][2]f32) {
+    let g = a.gaze
+    if g == null { return null }
+    return (g.from, g.joints, g.much)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test let NODES: str = "\"asset\":{\"version\":\"2.0\"},\"nodes\":[{\"name\":\"hips\",\"children\":[1,2]},{\"name\":\"arm\"},{\"name\":\"tail\",\"children\":[3,4]},{\"name\":\"tail2\"},{\"name\":\"tuft\"}]"
+
+test "an avatar of 1.0 and one of 0.x say the same of themselves" {
+    var m = mem.Arena.new(&mem.heap)
+    defer m.destroy()
+    let new = fmt.format(&m, "{}{}{}{}{}{}", "{", NODES, ",\"extensions\":{\"VRMC_vrm\":{\"humanoid\":{\"humanBones\":{\"hips\":{\"node\":0},\"leftThumbMetacarpal\":{\"node\":1}}}},",
+        "\"VRMC_springBone\":{\"colliders\":[{\"node\":1,\"shape\":{\"capsule\":{\"offset\":[0,1,2],\"radius\":0.5,\"tail\":[0,2,0]}}},{\"node\":0,\"shape\":{\"sphere\":{}},\"extensions\":{\"VRMC_springBone_extended_collider\":{\"shape\":{\"plane\":{\"offset\":[1,0,0],\"normal\":[0,1,0]}}}}}],",
+        "\"colliderGroups\":[{\"colliders\":[1]},{\"colliders\":[0,1]}],\"springs\":[{\"name\":\"tail\",\"center\":0,\"joints\":[{\"node\":2,\"stiffness\":0.5,\"gravityPower\":0.1,\"hitRadius\":0.02},{\"node\":3}],\"colliderGroups\":[1,9]}]}}", "}")
+    var f = gltf.open(^new[..], null, &m) catch { panic("it is a file") }
+    defer f.close()
+    let a = open(&f)
+    if a == null { panic("it is an avatar") }
+    assert(a.bones.len == 2 && a.bones[1].name == "leftThumbMetacarpal" && a.bones[1].node == 1 && a.colliders.len == 2)
+    assert(a.colliders[0].to != null && a.colliders[0].at == [0.0 as f32, 1.0, 2.0] && a.colliders[1].normal != null && a.colliders[1].at.x == 1.0)
+    assert(a.springs.len == 1 && a.springs[0].links.len == 2 && a.springs[0].links[0].stiffness == 0.5 && a.springs[0].links[1].drag == 0.5 && a.springs[0].meets.len == 2 && a.springs[0].last == 0.0)
+
+    let old = fmt.format(&m, "{}{}{}{}{}", "{", NODES, ",\"extensions\":{\"VRM\":{\"humanoid\":{\"humanBones\":[{\"bone\":\"hips\",\"node\":0},{\"bone\":\"leftThumbProximal\",\"node\":1}]},",
+        "\"secondaryAnimation\":{\"boneGroups\":[{\"comment\":\"tail\",\"stiffiness\":0.5,\"gravityPower\":0.1,\"gravityDir\":{\"x\":0,\"y\":-1,\"z\":0},\"dragForce\":0.5,\"center\":-1,\"hitRadius\":0.02,\"bones\":[2],\"colliderGroups\":[0]}],\"colliderGroups\":[{\"node\":1,\"colliders\":[{\"offset\":{\"x\":0,\"y\":1,\"z\":2},\"radius\":0.5}]}]}}}", "}")
+    var g = gltf.open(^old[..], null, &m) catch { panic("it is a file") }
+    defer g.close()
+    let b = open(&g)
+    if b == null { panic("it is an avatar") }
+    assert(b.bones[1].name == "leftThumbMetacarpal" && b.ahead.z == -1.0 && b.colliders[0].at == [0.0 as f32, 1.0, -2.0])
+    // The tail by its first child, and the tuft by itself.
+    assert(b.springs.len == 2 && b.springs[0].links.len == 2 && b.springs[0].links[1].node == 3 && b.springs[1].links.len == 1 && b.springs[1].links[0].node == 4)
+    assert(b.springs[0].last == 0.07 && b.springs[0].center == -1 && b.springs[0].meets.len == 1 && b.springs[0].links[0].stiffness == 0.5)
+
+    var c = gltf.open(^"{\"asset\":{\"version\":\"2.0\"}}"[..], null, &m) catch { panic("it is a file") }
+    defer c.close()
+    assert(open(&c) == null)
+}

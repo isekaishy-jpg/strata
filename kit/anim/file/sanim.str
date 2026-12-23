@@ -1,0 +1,445 @@
+//! The kit's own file: a box of named parts. It knows nothing of what is in them: any record goes in and comes out, with the
+//! rows, texts and choices it leads to. `kit.anim.rig`, `clip` and others each put and get their own, checked.
+//!
+//!     var w = sanim.Writer.new(alloc)
+//!     w.put("rig", "hero", &r)
+//!     let bytes = w.finish()
+//!
+//!     let box = try sanim.open(bytes, alloc)
+//!     let r = try box.get[Thing](try box.find("rig", "hero"), alloc)
+//!
+//! **What is loaded lies where the file does**: rows of numbers are used in the bytes themselves, which may be a mapped file,
+//! and must be kept as long. Pointers are not saved, and are not there after loading: whoever has them in a record puts them
+//! right.
+//!
+//! **A file that was cut short or changed by a byte is refused**, and one that was made to deceive, its checks right, is never
+//! read past its end nor gives a choice that is none. Whether the numbers make sense is for whose they are to say. A record
+//! that is laid out otherwise than when it was saved is refused as `Old`: the file is made again from what it was made of.
+
+use std.hash
+use std.mem
+use std.reflect
+use std.utf8
+use std.vec
+
+up type SanimErr =
+    /// It does not begin as these files do.
+    | NotOurs
+    /// It is cut short, or a byte was changed.
+    | Damaged
+    | NoPart(str)
+    /// Saved by another version of what it is.
+    | Old(str)
+    | Broken(str)
+
+/// A part: what kind of thing it is and its name.
+up type Part = { kind: str, name: str, at: i64, long: i64, layout: u64 }
+
+let MAGIC: [8]u8 = [0x89, 'S', 'A', 'N', 'I', 'M', '\n', 0x1a]
+// The magic, the check of all that follows it, the size, and where the list of parts is.
+let HEAD: i64 = 40
+
+fn up_to(x: i64, by: i64) -> i64 { return (x + by - 1) / by * by }
+
+// Whether any bytes at all are a value of it, and none of them is only between fields.
+fn solid(t: *reflect.TypeInfo) -> bool {
+    match t.kind {
+        Int | Uint | Float => { return true }
+        Array => {
+            let e = t.elem
+            return e != null && solid(e)
+        }
+        Record | Tuple => {
+            var end = 0
+            loop f in t.fields {
+                if f.bit_width != 0 || f.offset != end || !solid(f.info) { return false }
+                end += f.info.size
+            }
+            return end == t.size
+        }
+        _ => { return false }
+    }
+}
+
+// What tells one layout from another: kinds, names, places and sizes, as deep as they go.
+fn describe(h: *hash.Fnv1a64, t: *reflect.TypeInfo, deep: i64) {
+    let number = fn(h: *hash.Fnv1a64, x: i64) { h.update([x as u8, (x >> 8) as u8, (x >> 16) as u8, (x >> 24) as u8][..]) }
+    number(h, t.kind as i64)
+    number(h, t.size)
+    number(h, t.len)
+    if deep == 0 || t.kind == reflect.Kind.Pointer { return }
+    let e = t.elem
+    if e != null { describe(h, e, deep - 1) }
+    loop f in t.fields {
+        h.update(^f.name[..])
+        number(h, f.offset)
+        describe(h, f.info, deep - 1)
+    }
+    loop v in t.variants {
+        h.update(^v.name[..])
+        number(h, v.tag)
+        loop f in v.fields {
+            number(h, f.offset)
+            describe(h, f.info, deep - 1)
+        }
+    }
+}
+fn layout(t: *reflect.TypeInfo) -> u64 {
+    var h = hash.Fnv1a64.new()
+    describe(&h, t, 16)
+    return h.finish()
+}
+
+fn at(p: *u8, off: i64) -> *u8 { return (p as i64 + off) as *u8 }
+
+// ---------------------------------------------------------------------------
+// Writing
+// ---------------------------------------------------------------------------
+
+up type Writer = { out: vec.Vec[u8], parts: vec.Vec[Part], start: i64 }
+
+up fn Writer.new(alloc: mem.Allocator) -> Writer {
+    var w = Writer { out: vec.Vec.new[u8](alloc), parts: vec.Vec.new[Part](alloc), start: 0 }
+    w.out.resize(HEAD, 0)
+    return w
+}
+up fn Writer.free(w: *Writer) {
+    w.out.free()
+    w.parts.free()
+}
+
+// Room for so many bytes, all 0. Its place in the part.
+fn Writer.room(w: *Writer, bytes: i64) -> i64 {
+    let to = up_to(w.out.len - w.start, 32)
+    w.out.resize(w.start + to + bytes, 0)
+    return to
+}
+
+// A value into the room at `to`, and what it leads to after all there is.
+fn Writer.value(w: *Writer, from: *u8, t: *reflect.TypeInfo, to: i64) {
+    let put = fn(w: *Writer, to: i64, from: *u8, bytes: i64) { mem.copy_bytes(^w.out.slice()[w.start + to], from as ^u8, bytes) }
+    if t.size == 0 { return }
+    if solid(t) {
+        put(w, to, from, t.size)
+        return
+    }
+    match t.kind {
+        Bool => { put(w, to, from, 1) }
+        Array => {
+            let e = t.elem
+            if e == null { return }
+            loop i in 0..t.len { w.value(at(from, i * e.size), e, to + i * e.size) }
+        }
+        Record | Tuple => { loop f in t.fields { w.value(at(from, f.offset), f.info, to + f.offset) } }
+        Choice => {
+            put(w, to, from, t.tag_size)
+            let any = reflect.Any { ptr: from, info: t }
+            let v = any.variant()
+            if v != null { loop f in v.fields { w.value(at(from, f.offset), f.info, to + f.offset) } }
+        }
+        Optional => {
+            let any = reflect.Any { ptr: from, info: t }
+            let has = any.target()
+            if t.flag_at < 0 || has == null { return }
+            put(w, to + t.flag_at, at(from, t.flag_at), 1)
+            w.value(has.ptr, has.info, to)
+        }
+        Slice => {
+            let e = t.elem
+            let n = (at(from, 8) as *i64).*
+            if e == null || n == 0 { return }
+            let row = (from as **u8).*
+            let there = w.room(n * e.size)
+            var where_to = [there, n]
+            put(w, to, &where_to as *u8, 16)
+            if solid(e) { put(w, there, row, n * e.size) } else { loop i in 0..n { w.value(at(row, i * e.size), e, there + i * e.size) } }
+        }
+        // Pointers, functions and interfaces lead out of the file and stay out of it.
+        _ => {}
+    }
+}
+
+/// A record and all it leads to, under a kind and a name.
+up fn Writer.put[T](w: *Writer, kind: str, name: str, what: *T) {
+    w.out.resize(up_to(w.out.len, 64), 0)
+    w.start = w.out.len
+    let t = type_info(T)
+    let to = w.room(t.size)
+    w.value(what as *u8, t, to)
+    w.parts.push(Part { kind, name, at: w.start, long: w.out.len - w.start, layout: layout(t) })
+}
+
+/// The whole file. It is the writer's, and good until it is freed or given more.
+up fn Writer.finish(w: *Writer) -> []u8 {
+    let count = w.parts.len
+    var all = w.parts.slice()
+    w.out.resize(up_to(w.out.len, 64), 0)
+    w.start = w.out.len
+    let list = w.start
+    let to = w.room(sizeof([]Part))
+    w.value(&all as *u8, type_info([]Part), to)
+    w.parts.truncate(count)
+    let bytes = w.out.slice()
+    loop i in 0..8 { bytes[i] = MAGIC[i] }
+    (^bytes[16] as *i64).* = bytes.len
+    (^bytes[24] as *i64).* = list
+    (^bytes[32] as *u64).* = layout(type_info([]Part))
+    (^bytes[8] as *u64).* = hash.xxhash64(bytes[16..], 0)
+    return bytes
+}
+
+// ---------------------------------------------------------------------------
+// Reading
+// ---------------------------------------------------------------------------
+
+/// A file that was looked through. Its bytes and what is in `memory` must last as long as what is got from it.
+up type Box = { bytes: []u8, parts: []Part, memory: *mem.Arena }
+
+// Where in a part the next thing must lie: things were written one after another, and only so are they read. So nothing is
+// read twice, nothing leads back to itself, and a small file cannot ask for much memory.
+type Reading = { part: []u8, next: i64, alloc: mem.Allocator }
+
+fn Reading.room(r: *Reading, bytes: i64) -> i64 {
+    let to = up_to(r.next, 32)
+    if bytes < 0 || to > r.part.len || bytes > r.part.len - to { return -1 }
+    r.next = to + bytes
+    return to
+}
+
+// The value at `p`, whose bytes are copied there already: its choices are looked at and its rows found.
+fn Reading.value(r: *Reading, p: *u8, t: *reflect.TypeInfo) -> bool {
+    if t.size == 0 || solid(t) { return true }
+    match t.kind {
+        Bool => { return p.* <= 1 }
+        Array => {
+            let e = t.elem
+            if e == null { return false }
+            loop i in 0..t.len { if !r.value(at(p, i * e.size), e) { return false } }
+            return true
+        }
+        Record | Tuple => {
+            loop f in t.fields { if f.bit_width != 0 || !r.value(at(p, f.offset), f.info) { return false } }
+            return true
+        }
+        Choice => {
+            let any = reflect.Any { ptr: p, info: t }
+            let v = any.variant()
+            if v == null { return false }
+            loop f in v.fields { if !r.value(at(p, f.offset), f.info) { return false } }
+            return true
+        }
+        Optional => {
+            let e = t.elem
+            if e == null { return false }
+            if t.flag_at < 0 {
+                (p as *i64).* = 0
+                return true
+            }
+            let has = at(p, t.flag_at).*
+            return has == 0 || has == 1 && r.value(p, e)
+        }
+        Slice => {
+            let e = t.elem
+            let (there, n) = ((p as *i64).*, (at(p, 8) as *i64).*)
+            if e == null { return false }
+            if n == 0 {
+                (p as *i64).* = r.part.ptr as i64
+                return there == 0
+            }
+            if n < 0 || e.size == 0 || n > r.part.len / e.size || there != r.room(n * e.size) { return false }
+            let row = ^r.part[there]
+            if solid(e) {
+                if row as i64 % e.align != 0 { return false }
+                (p as *i64).* = row as i64
+                // Text is text: whole characters.
+                return t.name != "str" || utf8.is_valid(r.part[there..there + n])
+            }
+            let own = r.alloc.alloc((n * e.size) as u64, 32)
+            if own == null { return false }
+            mem.copy_bytes(own, row, n * e.size)
+            (p as *i64).* = own as i64
+            loop i in 0..n { if !r.value(at(own as *u8, i * e.size), e) { return false } }
+            return true
+        }
+        // What leads out of the file is not in it.
+        _ => {
+            loop i in 0..t.size { at(p, i).* = 0 }
+            return true
+        }
+    }
+}
+
+fn read[T](part: []u8, out: *T, alloc: mem.Allocator) -> bool {
+    let t = type_info(T)
+    var r = Reading { part, next: 0, alloc }
+    if r.room(t.size) != 0 { return false }
+    mem.copy_bytes(out as ^u8, part.ptr, t.size)
+    return r.value(out as *u8, t) && r.next == part.len
+}
+
+/// Looks a file through. Its bytes stay the caller's, at an address that 8 divides.
+up fn open(bytes: []u8, alloc: mem.Allocator) -> Box ! SanimErr {
+    if bytes.len < HEAD || bytes.ptr as i64 % 8 != 0 { return err(if bytes.len >= 8 && bytes[1] == MAGIC[1] { SanimErr.Damaged } else { SanimErr.NotOurs }) }
+    loop i in 0..8 { if bytes[i] != MAGIC[i] { return err(SanimErr.NotOurs) } }
+    let list = (^bytes[24] as *i64).*
+    if (^bytes[16] as *i64).* != bytes.len || (^bytes[8] as *u64).* != hash.xxhash64(bytes[16..], 0) { return err(SanimErr.Damaged) }
+    if (^bytes[32] as *u64).* != layout(type_info([]Part)) { return err(SanimErr.Old("its list of parts")) }
+    if list < HEAD || list > bytes.len { return err(SanimErr.Damaged) }
+    let memory = mem.create[mem.Arena](alloc)
+    memory.* = mem.Arena.new(alloc)
+    var parts: []Part = [Part { kind: "", name: "", at: 0, long: 0, layout: 0 }][0..0]
+    var good = read(bytes[list..], &parts, memory)
+    if good { loop p in parts { if p.at < HEAD || p.long < 0 || p.at > bytes.len || p.long > bytes.len - p.at || p.at % 64 != 0 { good = false } } }
+    if !good {
+        memory.destroy()
+        mem.destroy(alloc, memory)
+        return err(SanimErr.Damaged)
+    }
+    return ok(Box { bytes, parts, memory })
+}
+up fn Box.free(b: *Box) {
+    let from = b.memory.backing
+    b.memory.destroy()
+    if from != null { mem.destroy(from, b.memory) }
+}
+
+/// Which part has this kind and name.
+up fn Box.find(b: *Box, kind: str, name: str) -> i64 ! SanimErr {
+    loop i, p in b.parts { if p.kind == kind && p.name == name { return ok(i) } }
+    return err(SanimErr.NoPart(name))
+}
+
+/// The record of part `i`. Rows of numbers lie in the file; what must be put together lies in `alloc`, from which it is not
+/// given back piece by piece: an arena.
+up fn Box.get[T](b: *Box, i: i64, alloc: mem.Allocator) -> T ! SanimErr {
+    let p = &b.parts[i]
+    if p.layout != layout(type_info(T)) { return err(SanimErr.Old(p.name)) }
+    let out = mem.create[T](alloc)
+    if !read(b.bytes[p.at..p.at + p.long], out, alloc) { return err(SanimErr.Broken(p.name)) }
+    return ok(out.*)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.testing
+
+test type Kind = | Plain | Named(str) | Many([]i32, f32)
+test type Item = { name: str, kind: Kind, on: bool, maybe: ?f64, at: [3]f32 }
+test type Thing = { title: str, items: []Item, numbers: []f32, table: [2][]u16, none: []i64, owner: ?*Item }
+
+test let MANY = [7 as i32, 8, 9]
+test let NUMBERS = [0.5 as f32, 1.5, 2.5, 3.5, 4.5]
+test let SHORT = [1 as u16, 2, 3]
+test let NONE = [0]
+test fn items() -> [3]Item {
+    return [
+        Item { name: "one", kind: Kind.Plain, on: true, maybe: 1.5, at: [1.0, 2.0, 3.0] },
+        Item { name: "zwei: ü", kind: Kind.Named("inner"), on: false, maybe: null, at: [0.0; 3] },
+        Item { name: "", kind: Kind.Many(MANY[..], 2.5), on: true, maybe: 0.0, at: [-1.0; 3] },
+    ]
+}
+test fn thing(of: []Item) -> Thing {
+    return Thing { title: "all", items: of, numbers: NUMBERS[..], table: [SHORT[0..2], SHORT[2..3]], none: NONE[0..0], owner: null }
+}
+test fn number(x: ?f64) -> f64 { return if x == null { -99.0 } else { x } }
+test fn same(a: *Thing, b: *Thing) -> bool {
+    if a.title != b.title || a.items.len != b.items.len || a.none.len != b.none.len || b.owner != null { return false }
+    loop i in 0..a.items.len {
+        let (x, y) = (&a.items[i], &b.items[i])
+        let alike = match (x.kind, y.kind) {
+            (Plain, Plain) => true
+            (Named(m), Named(n)) => m == n
+            (Many(m, k), Many(n, l)) => m.len == n.len && m[2] == n[2] && k == l
+            _ => false
+        }
+        if !alike || x.name != y.name || x.on != y.on || number(x.maybe) != number(y.maybe) || x.at != y.at { return false }
+    }
+    loop i in 0..a.numbers.len { if a.numbers[i] != b.numbers[i] { return false } }
+    return a.table[0][1] == b.table[0][1] && a.table[1].len == b.table[1].len
+}
+
+test fn opened(file: []u8) -> ?Box { return open(file, &testing.alloc) catch { return null } }
+test fn got_thing(b: *Box, memory: mem.Allocator) -> ?Thing { return b.get[Thing](0, memory) catch { return null } }
+
+test "what goes in comes out, and the same bytes every time" {
+    var all = items()
+    var t = thing(all[..])
+    var (w, v) = (Writer.new(&testing.alloc), Writer.new(&testing.alloc))
+    defer w.free()
+    defer v.free()
+    w.put("thing", "a", &t)
+    w.put("item", "b", &t.items[1])
+    v.put("thing", "a", &t)
+    v.put("item", "b", &t.items[1])
+    let bytes = w.finish()
+    let again = v.finish()
+    assert(bytes.len == again.len)
+    loop i in 0..bytes.len { assert(bytes[i] == again[i]) }
+    var box = open(bytes, &testing.alloc) catch { panic("not opened") }
+    defer box.free()
+    assert(box.parts.len == 2 && box.parts[1].name == "b")
+    var memory = mem.Arena.new(&testing.alloc)
+    defer memory.destroy()
+    let i = box.find("thing", "a") catch { panic("not found") }
+    var got = box.get[Thing](i, &memory) catch { panic("not read") }
+    assert(same(&t, &got))
+    // Numbers lie in the file.
+    let where_to = got.numbers.ptr as i64 - bytes.ptr as i64
+    assert(where_to > 0 && where_to < bytes.len)
+    var said = ""
+    _ = box.get[Thing](1, &memory) catch |e| {
+        match e { Old(n) => { said = n } _ => {} }
+        return
+    }
+    assert(false && said == "b")
+}
+
+test "cut short, changed or made to deceive, it is refused or read safely" {
+    var all = items()
+    var t = thing(all[..])
+    var w = Writer.new(&testing.alloc)
+    defer w.free()
+    w.put("thing", "a", &t)
+    let bytes = w.finish()
+    let copy = mem.alloc_array[u8](&testing.alloc, bytes.len)
+    defer mem.free_array(&testing.alloc, copy, bytes.len)
+    let file = copy[0..bytes.len]
+    loop i in 0..bytes.len { file[i] = bytes[i] }
+    loop n in 0..bytes.len {
+        var box = open(file[0..n], &testing.alloc) catch { continue }
+        box.free()
+        assert(false)
+    }
+    var read_well = 0
+    loop i in 0..bytes.len {
+        loop to in [bytes[i] ^ 0xff, bytes[i] +% 1, 0 as u8][..] {
+            if to == bytes[i] { continue }
+            file[i] = to
+            assert(opened(file) == null)
+            // Its check made right again.
+            (^file[8] as *u64).* = hash.xxhash64(file[16..], 0)
+            if i < 8 || i >= 16 {
+                let maybe = opened(file)
+                if maybe != null {
+                    var box = maybe
+                    var memory = mem.Arena.new(&testing.alloc)
+                    let found = if box.parts.len > 0 { got_thing(&box, &memory) } else { null }
+                    if found != null {
+                        // All it leads to can be read.
+                        var got = found
+                        _ = same(&got, &got)
+                        read_well += 1
+                    }
+                    memory.destroy()
+                    box.free()
+                }
+            }
+            file[i] = bytes[i]
+            loop k in 8..16 { file[k] = bytes[k] }
+        }
+    }
+    // Numbers and names may be others and still be such; the rest is not.
+    assert(read_well > 20)
+}

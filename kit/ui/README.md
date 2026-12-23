@@ -1,6 +1,6 @@
 # `kit.ui`: interfaces for desktop programs and games
 
-Reference for Strata `v1.10.0`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/ui/anim.str`).
+Reference for Strata `v1.10.2`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/ui/layout.str`).
 
 Two sets of modules live here. Desktop programs draw with GDI on `kit.window`; [Windows and controls](../../docs/desktop.md) is their guide. Games load screens written in XML and CSS and get back an ordered list of draw commands for any renderer, which is what this page is about.
 
@@ -21,7 +21,6 @@ Two sets of modules live here. Desktop programs draw with GDI on `kit.window`; [
 | `kit.ui.input`, `window_adapter` | Focus, capture, modals and navigation; `kit.window` events turned into them |
 | `kit.ui.controls_rt`, `widgets` | Controls with a `Theme` and their behaviour: text and number fields, lists, drag and drop |
 | `kit.ui.virtual`, `outline` | `RealizedList`, which keeps only the visible rows alive; `VirtualTree` |
-| `kit.ui.anim` | Transitions along the curves of `kit.math.ease`, stepped by the caller |
 | `kit.ui.l10n`, `number` | Message catalogs by locale; reading and scrubbing numbers |
 | `kit.ui.label_adapter` | `kit.text.label` as the layout's text measurer |
 | `kit.ui.replay` | A software renderer of a `DrawList`, for tests and PNGs |

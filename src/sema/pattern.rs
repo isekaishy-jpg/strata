@@ -138,24 +138,18 @@ impl Sema<'_> {
                 if !ty.is_int() {
                     return Err(self.err(m, span, self.wrong_kind("integer pattern requires integer scrutinee", "a number", ty)));
                 }
-                self.check_pattern_value(m, span, *v, ty)?;
-                Ok(TypedPattern::Int(*v))
+                Ok(TypedPattern::Int(self.check_pattern_value(m, span, *v, ty)?))
             }
             Pattern::Range { start, end, .. } => {
                 if !ty.is_int() {
                     return Err(self.err(m, span, self.wrong_kind("range pattern requires integer scrutinee", "a range of numbers", ty)));
                 }
-                // A `u64` bound above the signed range arrives as that type's bits, so the
-                // two are put in order as the unsigned numbers they stand for.
-                let unsigned = *ty.base() == Ty::U64;
-                let shown = |v: i64| if unsigned { (v as u64).to_string() } else { v.to_string() };
-                if (unsigned && (*start as u64) > (*end as u64)) || (!unsigned && start > end) {
-                    let (a, b) = (shown(*start), shown(*end));
-                    return Err(self.err(m, span, format!("invalid range pattern {a}..={b}: lower bound exceeds upper bound")));
+                if start > end {
+                    return Err(self.err(m, span, format!("invalid range pattern {start}..={end}: lower bound exceeds upper bound")));
                 }
-                self.check_pattern_value(m, span, *start, ty)?;
-                self.check_pattern_value(m, span, *end, ty)?;
-                Ok(TypedPattern::Range { start: *start, end: *end, unsigned })
+                // (One above the signed range is kept from here on as a `u64`'s bits.)
+                let (start, end) = (self.check_pattern_value(m, span, *start, ty)?, self.check_pattern_value(m, span, *end, ty)?);
+                Ok(TypedPattern::Range { start, end, unsigned: *ty.base() == Ty::U64 })
             }
             Pattern::Bool(b) => {
                 if *ty.base() != Ty::Bool {

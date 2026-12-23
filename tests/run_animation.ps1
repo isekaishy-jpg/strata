@@ -34,14 +34,12 @@ try {
     New-Item -ItemType Directory -Force -Path $spaceDir | Out-Null
     $rawPath = Join-Path $spaceDir 'crane raw.sanim'
     $redPath = Join-Path $spaceDir 'crane red.sanim'
-    & $tool bake $rawPath
-    if ($LASTEXITCODE -ne 0) { throw "Failed anim_tool bake" }
-    & $tool bake $redPath --reduce
-    if ($LASTEXITCODE -ne 0) { throw "Failed anim_tool bake --reduce" }
-    & $tool validate $rawPath
-    if ($LASTEXITCODE -ne 0) { throw "Failed anim_tool validate" }
-    & $tool inspect $redPath
-    if ($LASTEXITCODE -ne 0) { throw "Failed anim_tool inspect" }
+    & $tool crane $rawPath 0.05
+    if ($LASTEXITCODE -ne 0) { throw "Failed anim_tool crane" }
+    & $tool crane $redPath 1
+    if ($LASTEXITCODE -ne 0) { throw "Failed anim_tool crane, coarser" }
+    & $tool info $redPath
+    if ($LASTEXITCODE -ne 0) { throw "Failed anim_tool info" }
     & $tool sample $redPath 1.0
     if ($LASTEXITCODE -ne 0) { throw "Failed anim_tool sample" }
     & $tool compare $rawPath $redPath
@@ -66,12 +64,11 @@ try {
 
     Write-Host "`n=== Verifying Required Output Artifacts ==="
     $artifacts = @(
-        'examples/out/anim/asymmetric_fixture.gltf',
         'examples/out/anim/anim_tool.exe',
         'examples/out/anim/AnimLab.exe',
-        'examples/out/anim/lab_crane.png',
-        'examples/out/anim/lab_walker.png',
-        'examples/out/anim/lab_sleeve.png',
+        'examples/out/anim/lab_walk.png',
+        'examples/out/anim/lab_run.png',
+        'examples/out/anim/lab_jump.png',
         'examples/out/anim/lab_contact_sheet.png',
         'examples/out/anim/path with spaces/crane raw.sanim',
         'examples/out/anim/path with spaces/crane red.sanim'

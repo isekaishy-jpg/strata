@@ -2868,6 +2868,10 @@ up fn main() -> i64 {
         ("let y: u8 = 1\n    let x = match y { 300 => 1, _ => 2 }", "pattern 300 can never match a `u8`"),
         ("let y: u8 = 1\n    let x = match y { 0..=256 => 1, _ => 2 }", "pattern 256 can never match a `u8`"),
         ("let y: u32 = 1\n    let x = match y { -1 => 1, _ => 2 }", "pattern -1 can never match a `u32`"),
+        // What has the same bits is another number.
+        ("let y: u64 = 1\n    let x = match y { -1 => 1, _ => 2 }", "pattern -1 can never match a `u64`"),
+        ("let y: u64 = 1\n    let x = match y { -5..=5 => 1, _ => 2 }", "pattern -5 can never match a `u64`"),
+        ("let y: i32 = 1\n    let x = match y { 0xFFFFFFFFFFFFFFFF => 1, _ => 2 }", "pattern 18446744073709551615 can never match a `i32`"),
     ];
     for (i, (line, wanted)) in rejected.iter().enumerate() {
         let src = format!(
@@ -2876,6 +2880,8 @@ up fn main() -> i64 {
         let message = check_snippet_error(&format!("literal_rejected_{i}"), &src);
         assert!(message.contains(wanted), "`{line}` gave: {message}");
     }
+    let message = check_snippet_error("literal_rejected_choice", "type Apart = | A = 0xFFFFFFFFFFFFFFFF | B = -1\nfn main() { }\n");
+    assert!(message.contains("no integer type holds both the value 18446744073709551615 of `A` and the negative ones of `Apart`"), "{message}");
 }
 
 #[test]
@@ -6366,13 +6372,15 @@ up fn main() -> i64 {
     // Of its own code, which is what the allocator's work shows in; what it prints with is `std`'s.
     let text = strata::codegen::disassemble_object(&sieve.obj, sieve.link.text_rva);
     let own = own_code(&text, &["count_primes"]).iter().filter(|l| !l.contains(" nop")).count();
-    assert!(own <= 57, "expected the sieve's own code in 57 instructions, got {own}");
+    // 23 of them are the loop that counts 32 flags at a time (M446); one by one it is 57.
+    assert!(own <= 80, "expected the sieve's own code in 80 instructions, got {own}");
     // All of it: what a program that prints a few numbers carries. 64 bytes of it came with the
     // report of a write to a constant (M399), 13 with the call that asks for `std.trace`'s of a
-    // crash (M432), which itself is measured apart.
+    // crash (M432), which itself is measured apart. 64 are the flags counted by rows (M446), and 112 the
+    // console's look for a byte past ASCII, four turns to a question (M448), as the report's is.
     let report: usize = sieve.obj.fn_symbols.iter().filter(|s| is_report(&sieve.ir, &s.name)).map(|s| s.size.next_multiple_of(16)).sum();
     let rest = sieve.obj.text.len() - report;
-    assert!(rest <= 2540 && report <= 2100, "expected the sieve in 2540 bytes and the report in 2100, got {rest} and {report}");
+    assert!(rest <= 2690 && report <= 2160, "expected the sieve in 2690 bytes and the report in 2160, got {rest} and {report}");
 }
 
 #[test]
@@ -7135,7 +7143,7 @@ fn test_cli_version_flag() {
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(stdout.trim(), format!("strata {}", env!("CARGO_PKG_VERSION")));
-    assert_eq!(env!("CARGO_PKG_VERSION"), "1.10.0");
+    assert_eq!(env!("CARGO_PKG_VERSION"), "1.10.2");
 }
 
 #[test]
@@ -18772,6 +18780,35 @@ fn test_empty_views_free_and_grow_safely() {
 // ---------------------------------------------------------------- M278: escape check through values
 
 #[test]
+fn test_what_one_way_shows_is_forgotten_on_the_others() {
+    // Kept in Rust: what the compiler refuses. A null check in a `catch`'s handler, in an arm of a `match`
+    // that gives a value, or before a `defer` of such a block says nothing of the other ways (BUG 516).
+    let may = "fn may(n: i64) -> i64 ! i64 { return if n > 0 { ok(n) } else { err(1) } }\n";
+    let end = "up fn main() -> i64 { return f(null, 5) }\n";
+    let held = "found ?i64";
+    for (name, src, expected) in [
+        ("after_a_handler", format!("{may}fn f(p: ?i64, n: i64) -> i64 {{\n    let x = may(n) catch {{\n        if p == null {{ return -1 }}\n        0\n    }}\n    return p + x\n}}\n{end}"), held),
+        ("after_an_arm", format!("fn f(p: ?i64, n: i64) -> i64 {{\n    let x = match n {{\n        1 => {{\n            if p == null {{ return -1 }}\n            5\n        }}\n        _ => 6\n    }}\n    return p + x\n}}\n{end}"), held),
+        ("in_the_next_arm", format!("fn f(p: ?i64, n: i64) -> i64 {{\n    return match n {{\n        1 => {{\n            if p == null {{ return -1 }}\n            5\n        }}\n        _ => p + 1\n    }}\n}}\n{end}"), held),
+        ("in_a_defer", format!("fn use_it(n: i64) {{ }}\nfn f(q: ?i64, n: i64) -> i64 {{\n    var p = q\n    if p == null {{ return 0 }}\n    let x = if n > 1 {{\n        defer {{ use_it(p) }}\n        p = null\n        5\n    }} else {{ 6 }}\n    return x\n}}\n{end}"), held),
+        // That a `match` covers everything for one type says nothing for the next (BUG 512).
+        ("ends_for_one_type", "fn g[T](x: T) -> i64 {\n    match x {\n        0..=255 => { return 1 }\n    }\n}\nup fn main() -> i64 { return g[u8](7) + g[i64](7000) }\n".to_string(), "can reach its end without returning a value"),
+        // Type arguments where there is nothing to give them to (BUG 518).
+        ("typed_plain", "fn twice(n: i64) -> i64 { return n * 2 }\nup fn main() -> i64 { return twice[u8](4) }\n".to_string(), "type arguments are for a generic function"),
+        ("typed_value", "fn twice(n: i64) -> i64 { return n * 2 }\nup fn main() -> i64 {\n    let g: fn(i64) -> i64 = twice\n    return g[u8](4)\n}\n".to_string(), "type arguments are for a generic function"),
+        ("typed_field", "fn twice(n: i64) -> i64 { return n * 2 }\ntype H = { f: fn(i64) -> i64 }\nup fn main() -> i64 {\n    let h = H { f: twice }\n    return h.f[u8](4)\n}\n".to_string(), "type arguments are for a generic function"),
+        ("typed_variant", "type S = | A(i64) | B\nup fn main() -> i64 {\n    let s = S.A[u8](4)\n    return if s == S.B { 1 } else { 0 }\n}\n".to_string(), "type arguments are for a generic function"),
+        ("typed_shift", "use std.bits\nup fn main() -> i64 {\n    let x: i64 = 1000\n    return bits.shl[u8](x, 1)\n}\n".to_string(), "asked for a u8"),
+    ] {
+        let msg = check_snippet_error(name, &src);
+        assert!(msg.contains(expected), "{name}: {msg}");
+    }
+    // Arithmetic on arrays reads each bracket once, however deep the error is (BUG 514).
+    let deep = format!("up fn main() -> i64 {{\n    let a = [1.0, 2.0]\n    let v: [2]f64 = {}bad{}\n    return v[0] as i64\n}}\n", "a + (".repeat(60), ")".repeat(60));
+    assert!(check_snippet_error("deep_arrays", &deep).contains("undefined symbol 'bad'"));
+}
+
+#[test]
 fn test_escape_check_follows_values() {
     // Kept in Rust: what the compiler refuses, and what the programs it accepts do when run.
     // A pointer, view or collection may not leave the function that owns what it points into,
@@ -18795,6 +18832,100 @@ fn test_escape_check_follows_values() {
         let msg = check_snippet_error(name, src);
         assert!(msg.contains(expected), "{name}: {msg}");
     }
+    // A tuple's items, a value and an error, and an arena beside what lies in it are each followed apart
+    // (BUGS 505, 506 and 509).
+    let given = r#"use std.mem
+type E = | Bad(str) | Small
+type R = { items: []i64 }
+type Owner = { items: []i64, memory: mem.Arena }
+fn some(a: mem.Allocator, n: i64) -> []i64 { return mem.alloc_array[i64](a, n)[0..n] }
+fn one(name: str, a: mem.Allocator) -> R ! E {
+    if name.len > 3 { return err(E.Bad(name)) }
+    return ok(R { items: some(a, 2) })
+}
+fn text(a: mem.Allocator) -> str {
+    let b = mem.alloc_bytes(a, 2)
+    b[0] = 65
+    b[1] = 66
+    return b[0..2] as str
+}
+"#;
+    for (name, uses, src, owner) in [
+        ("tuple_other_item", "", "fn f(a: mem.Allocator) -> []i64 {\n    var s = mem.Arena.pages(4096)\n    defer s.destroy()\n    let (kept, room) = (some(a, 4), some(&s, 4))\n    kept[0] = 1\n    return room\n}\n", "s"),
+        ("error_of_a_catch", "", "fn f(a: mem.Allocator) -> str {\n    var s = mem.Arena.pages(4096)\n    defer s.destroy()\n    let r = one(text(&s), a) catch |e| { return match e { E.Bad(t) => t, E.Small => \"\" } }\n    return \"x\"\n}\n", "s"),
+        ("error_of_a_try", "", "fn f(a: mem.Allocator) -> i64 ! E {\n    var s = mem.Arena.pages(4096)\n    defer s.destroy()\n    let r = try one(text(&s), a)\n    return ok(r.items.len)\n}\n", "s"),
+        ("error_given_on", "", "fn f(a: mem.Allocator) -> R ! E {\n    var s = mem.Arena.pages(4096)\n    defer s.destroy()\n    return one(text(&s), a)\n}\n", "s"),
+        ("arena_left_behind", "", "fn f(a: mem.Allocator) -> ([]i64, i64) {\n    var memory = mem.Arena.new(a)\n    let p = mem.alloc_array[i64](&memory, 3)\n    return (p[0..3], memory.cap)\n}\n", "memory"),
+        ("arena_of_another", "", "fn f(a: mem.Allocator) -> Owner {\n    var memory = mem.Arena.new(a)\n    var other = mem.Arena.new(a)\n    let p = mem.alloc_array[i64](&other, 3)\n    return Owner { items: p[0..3], memory }\n}\n", "other"),
+        ("arena_freed_by_a_defer", "", "fn f(a: mem.Allocator, n: i64) -> Owner ! E {\n    var memory = mem.Arena.new(a)\n    defer memory.destroy()\n    let p = mem.alloc_array[i64](&memory, 3)\n    return ok(Owner { items: p[0..3], memory })\n}\n", "memory"),
+    ] {
+        let msg = check_snippet_error(name, &format!("{uses}{given}{src}up fn main() -> i64 {{ return 0 }}\n"));
+        assert!(msg.contains(&format!("memory owned by local '{owner}'")), "{name}: {msg}");
+    }
+    let (code, out) = compile_and_run_snippet(
+        "escape_followed_apart",
+        r#"use std.mem
+type E = | Bad(str) | Small
+type R = { items: []i64 }
+type Owner = { items: []i64, memory: mem.Arena }
+fn some(a: mem.Allocator, n: i64) -> []i64 { return mem.alloc_array[i64](a, n)[0..n] }
+fn one(name: str, a: mem.Allocator) -> R ! E {
+    if name.len > 3 { return err(E.Bad(name)) }
+    return ok(R { items: some(a, 2) })
+}
+fn text(a: mem.Allocator) -> str {
+    let b = mem.alloc_bytes(a, 2)
+    b[0] = 65
+    b[1] = 66
+    return b[0..2] as str
+}
+fn tuple(a: mem.Allocator) -> []i64 {
+    var s = mem.Arena.pages(4096)
+    defer s.destroy()
+    let (kept, room) = (some(a, 4), some(&s, 4))
+    room[0] = 1
+    return kept
+}
+fn named(a: mem.Allocator) -> []i64 {
+    var s = mem.Arena.pages(4096)
+    defer s.destroy()
+    let two = (some(a, 4), some(&s, 4))
+    let (kept, room) = two
+    room[0] = 1
+    return kept
+}
+fn kept(out: ^R, a: mem.Allocator) -> i64 {
+    var s = mem.Arena.pages(4096)
+    defer s.destroy()
+    let name = text(&s)
+    out[0] = one(name, a) catch { return 0 }
+    return out[0].items.len
+}
+fn held(a: mem.Allocator) -> Owner {
+    var memory = mem.Arena.new(a)
+    let p = mem.alloc_array[i64](&memory, 3)
+    let o = Owner { items: p[0..3], memory }
+    return o
+}
+fn carried(a: mem.Allocator, n: i64) -> Owner ! E {
+    var memory = mem.Arena.new(a)
+    errdefer memory.destroy()
+    let p = mem.alloc_array[i64](&memory, 3)
+    if n > 5 { return err(E.Small) }
+    return ok(Owner { items: p[0..3], memory })
+}
+up fn main() -> i64 {
+    var r = [R { items: some(&mem.heap, 1) }]
+    var a = held(&mem.heap)
+    defer a.memory.destroy()
+    var b = carried(&mem.heap, 2) catch { return -1 }
+    defer b.memory.destroy()
+    b.items[2] = 7
+    return tuple(&mem.heap).len + 10 * named(&mem.heap).len + 100 * kept(^r[0], &mem.heap) + 1000 * a.items.len + 10000 * b.items[2]
+}
+"#,
+    );
+    assert_eq!(code, 73244, "{out}");
     // What does not escape: views of a parameter, fresh memory, a collection itself, a
     // pointer kept as a number, a record whose other field holds a view, and a record moved out
     // of a local through a `?T` (BUG 476).
@@ -25307,7 +25438,8 @@ fn codegen_listing(file: &str, disasm: &str) -> CodegenListing {
     let line_in = |at: &str| at.strip_prefix(file)?.strip_prefix(':')?.split(':').next()?.trim().parse::<usize>().ok();
     for text in disasm.lines() {
         if let Some((_, symbol)) = text.strip_suffix(">:").and_then(|t| t.split_once(" <")) {
-            // `m7_add` is `add` of the seventh module.
+            // `m7_add` is `add` of the seventh module, and `m7_find[m7_less]` its `find` made for `less`.
+            let symbol = symbol.split('[').next().unwrap_or(symbol);
             name = symbol.split_once('_').filter(|(m, _)| m.starts_with('m')).map_or(symbol, |(_, n)| n).to_string();
             line = 0;
         } else if let Some(mark) = text.strip_prefix("  ; ") {

@@ -1,0 +1,202 @@
+//! Behind what drives, flies or swims: it looks the way that goes, and not only the way it points.
+//!
+//!     let pose = behind.step(chase.Craft { at: car, turn: car_turn, going: car_speed }, dt)
+//!     let free = walls.take(pose, free(walls.ask(&pose, car, wide)), 0.0, dt)      // `kit.camera.clear`, where there are walls
+//!
+//! For a look behind on a button, `round` is half a turn while it is held; for a stick, as far as that is pushed.
+
+use std.math
+use kit.math.angle
+use kit.math.quat
+use kit.math.spring
+use kit.camera.pose
+
+/// Where it is, how it is turned, and how it goes, in lengths a second.
+up type Craft = { at: [3]f64, turn: quat.Quat[f64], going: [3]f64 = [0.0; 3] }
+
+/// All of them numbers, so that `settings.mix` goes between two sets.
+up type Settings = {
+    /// How far behind the eye is, how far above the craft's place it looks, and how steeply down, in radians.
+    far: f64 = 6.0,
+    over: f64 = 1.2,
+    down: f64 = 0.18,
+    /// How much of the way it goes counts, and not the way it points: 0 is none, as if tied to it, 1 all, which shows a slide
+    /// from the side. Below `slow` lengths a second it is less, and at rest nothing.
+    way: f64 = 0.6,
+    slow: f64 = 4.0,
+    /// What part of its speed must go the way it points for `way` to count whole, above 0 and up to 1. Right across, it counts not
+    /// at all, so that a car that goes backward out of a slide does not throw the view about.
+    along: f64 = 0.3,
+    /// Whether it leans and tips with the craft, 1, or stands on the ground, 0.
+    lean: f64 = 0.0,
+    /// Seconds in which half of a turn is made; and half of a move to the right, up and ahead.
+    turning: f64 = 0.14,
+    half_life: [3]f64 = [0.04, 0.09, 0.12],
+    /// How much of an even speed keeps it behind (`spring.Soft.lag`), and how far behind it may be at the most.
+    lag: f64 = 0.3,
+    most: f64 = 3.0,
+    /// How much further off, and how much more is seen (0.2 is a fifth), at `fast` lengths a second.
+    farther: f64 = 1.5,
+    wider: f64 = 0.15,
+    fast: f64 = 50.0,
+    /// Seconds in which half of a change of speed has come to those two.
+    pacing: f64 = 0.4,
+    /// Seconds of going backward after which it goes round to look that way. `INF` for never.
+    patience: f64 = 1.2,
+    /// How fast it must go to be going backward, in lengths a second; and forward, to be looked at from behind again.
+    backing: f64 = 0.4,
+}
+
+up type Chase = {
+    settings: Settings = Settings {},
+    /// How far round to the right the eye looks, and up, from where it would: a stick, or half a turn for what is behind.
+    round: [2]f64 = [0.0; 2],
+    /// Its lens and `axes`.
+    of: pose.Pose = pose.Pose {},
+    turn: spring.Turning = spring.Turning { at: quat.Quat[f64] { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }, spin: [0.0; 3], goal: quat.Quat[f64] { x: 0.0, y: 0.0, z: 0.0, w: 1.0 } },
+    place: spring.Spring[[3]f64] = spring.Spring[[3]f64] { at: [0.0; 3], speed: [0.0; 3], goal: [0.0; 3] },
+    pace: spring.Spring[f64] = spring.Spring[f64] { at: 0.0, speed: 0.0, goal: 0.0 },
+    // Seconds it has gone backward, and `round` as it was.
+    back: f64 = 0.0,
+    was: f64 = 0.0,
+    begun: bool = false,
+}
+
+/// The next step begins anew behind it.
+up fn Chase.cut(c: *Chase) { if c.begun { c.begun = false c.of.cuts +%= 1 } }
+
+fn gently(x: f64) -> f64 {
+    let u = math.clamp(x, 0.0, 1.0)
+    return u * u * (3.0 - 2.0 * u)
+}
+
+// The turn it would have now.
+fn Chase.goal(c: *Chase, r: *Craft) -> quat.Quat[f64] {
+    let s = &c.settings
+    let (above, points) = (c.of.axes.above.unit[f64](), r.turn.rotate(c.of.axes.ahead.unit[f64]()))
+    let speed = math.norm(r.going)
+    var way = points
+    if c.back > s.patience { way = -points } else if speed > 0.0 {
+        // Of a slide all, and of going backward nothing: between, gently, so that it is not thrown over at a right angle.
+        let much = s.way * gently(speed / s.slow) * gently(math.dot(r.going, points) / speed / s.along)
+        way = points * (1.0 - much) + r.going / speed * much
+    }
+    // Where it goes straight up, above is where it was.
+    let up_way = above * (1.0 - s.lean) + r.turn.rotate(above) * s.lean + c.turn.at.rotate(above) * 1e-3
+    return c.of.axes.facing(way, up_way)
+}
+
+/// What it sees, `dt` later. What is not a number changes nothing.
+up fn Chase.step(c: *Chase, r: Craft, dt: f64) -> pose.Pose {
+    let s = &c.settings
+    let sound = math.all(math.is_finite(r.at)) && math.all(math.is_finite(r.going)) && math.abs(r.turn.dot(r.turn) - 1.0) < 1e-6
+    let speed = math.norm(r.going)
+    if sound && !c.begun {
+        c.begun = true
+        c.back = 0.0
+        c.turn = spring.Turning.at_rest(c.of.axes.facing(r.turn.rotate(c.of.axes.ahead.unit[f64]()), c.of.axes.above.unit[f64]()))
+        c.turn = spring.Turning.at_rest(c.goal(&r))
+        c.place = spring.Spring.at_rest(r.at)
+        c.pace = spring.Spring.at_rest(speed)
+        c.was = c.round.x
+    } else if sound && dt > 0.0 && math.is_finite(dt) {
+        let on = math.dot(r.going, r.turn.rotate(c.of.axes.ahead.unit[f64]()))
+        if on < -s.backing { c.back += dt } else if on > s.backing { c.back = 0.0 }
+        _ = c.turn.step(c.goal(&r), spring.Soft { half_life: s.turning }, dt)
+        _ = c.pace.step(speed, spring.Soft { half_life: s.pacing }, dt)
+        // A spring for each way of the camera's own.
+        let (from, before) = (c.place, c.place.goal)
+        var (at, going) = ([0.0; 3], [0.0; 3])
+        loop k, way in [c.of.axes.right.unit[f64](), c.of.axes.above.unit[f64](), c.of.axes.ahead.unit[f64]()][..] {
+            let u = c.turn.at.rotate(way)
+            var one = spring.Spring[f64] { at: math.dot(from.at - before, u), speed: math.dot(from.speed, u), goal: 0.0 }
+            at += u * one.step(math.dot(r.at - before, u), spring.Soft { half_life: s.half_life[k], lag: s.lag }, dt)
+            going += u * one.speed
+        }
+        let left = at + before - r.at
+        let long = math.norm(left)
+        c.place = spring.Spring[[3]f64] { at: r.at + if long > s.most { left * (s.most / long) } else { left }, speed: going, goal: r.at }
+        // From ahead to behind on a button: another picture.
+        if math.abs(angle.wrap(c.round.x - c.was)) > math.PI * 0.5 { c.of.cuts +%= 1 }
+        c.was = c.round.x
+    }
+    let much = gently(c.pace.at / s.fast)
+    var out = c.of
+    out.turn = c.turn.at.mul(c.of.axes.aim(c.round.x, c.round.y - s.down, 0.0)).normalize()
+    out.reach = s.far + s.farther * much
+    if s.wider != 0.0 { out.lens = c.of.lens.zoomed(1.0 / (1.0 + s.wider * much)) }
+    let top = c.turn.at.rotate(c.of.axes.above.unit[f64]())
+    out.at = c.place.at + top * s.over - out.ahead() * out.reach
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use kit.math.axes
+
+test "behind it, level, in every convention, and the same at every rate" {
+    loop a in [axes.GLTF, axes.UNITY, axes.UNREAL, axes.BLENDER][..] {
+        var end = [[0.0; 3]; 3]
+        loop k, rate in [30, 60, 240][..] {
+            var c = Chase { of: pose.Pose { axes: a } }
+            loop i in 0..rate * 3 + 1 {
+                let t = i as f64 / rate as f64
+                // Round a bend of 40 lengths at 20 a second.
+                let turn = a.aim(t * 0.5, 0.0, 0.0)
+                let ahead = turn.rotate(a.ahead.unit[f64]())
+                let at = turn.rotate(a.right.unit[f64]()) * -40.0
+                let p = c.step(Craft { at, turn, going: ahead * 20.0 }, 1.0 / rate as f64)
+                assert(math.abs(math.dot(p.right(), a.above.unit[f64]())) < 1e-14 && p.sound())
+                assert(math.dot(p.at - at, ahead) < -4.0)
+                end[k] = p.at
+            }
+        }
+        assert(math.distance(end[0], end[2]) < 0.05 && math.distance(end[1], end[2]) < 0.02)
+    }
+}
+
+test "a slide is seen from the side, backing up not at once, and a plane is leant with" {
+    let still = quat.Quat.still[f64]()
+    var c = Chase {}
+    c.settings.way = 1.0
+    loop _ in 0..300 { _ = c.step(Craft { at: [0.0; 3], turn: still, going: [10.0, 0.0, 10.0] }, 0.01) }
+    let side = c.of.axes.aimed(c.turn.at)
+    assert(math.abs(math.abs(side.x) - math.PI / 4.0) < 1e-6)
+    c.cut()
+    loop i in 0..400 {
+        let p = c.step(Craft { at: [0.0; 3], turn: still, going: [0.0, 0.0, -5.0] }, 0.01)
+        if i < 110 { assert(p.ahead().z > 0.95) }
+        if i == 399 { assert(p.ahead().z < -0.95 && p.cuts == 1) }
+    }
+    c.round = [math.PI, 0.0]
+    assert(c.step(Craft { at: [0.0; 3], turn: still, going: [0.0, 0.0, -5.0] }, 0.01).cuts == 2)
+    var plane = Chase {}
+    plane.settings.lean = 1.0
+    var last = plane.step(Craft { at: [0.0; 3], turn: still, going: [0.0, 0.0, 90.0] }, 0.01)
+    // A loop: through straight up and over, never thrown about.
+    loop i in 0..700 {
+        let turn = axes.HOME.aim(0.0, i as f64 * 0.01, 0.0)
+        let p = plane.step(Craft { at: [0.0; 3], turn, going: turn.rotate([0.0, 0.0, 90.0]) }, 0.01)
+        assert(p.turn.angle(last.turn) < 0.02)
+        last = p
+    }
+    let kept = plane
+    assert(plane.step(Craft { at: [math.NAN; 3], turn: still }, 0.01).at == last.at && plane == kept)
+}
+
+test "it is left behind when that starts, and never by more than was said" {
+    var c = Chase {}
+    let still = quat.Quat.still[f64]()
+    var (x, v) = (0.0, 0.0)
+    var most = 0.0
+    loop _ in 0..1000 {
+        v = math.min(90.0, v + 0.3)
+        x += v * 0.01
+        let p = c.step(Craft { at: [0.0, 0.0, x], turn: still, going: [0.0, 0.0, v] }, 0.01)
+        most = math.max(most, math.distance(c.place.at, [0.0, 0.0, x]))
+        assert(p.lens.field >= c.of.lens.field)
+    }
+    assert(most > 1.0 && most <= 3.0 + 1e-12)
+}

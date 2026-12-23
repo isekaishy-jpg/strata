@@ -1,0 +1,265 @@
+//! Over a land, from above: strategy, building, a map with depth.
+//!
+//!     if pressed { above.grab(mouse, size) }  if held { above.drag(mouse, size) }     // the land goes with the pointer
+//!     above.push(ground.rim(mouse, size, 12.0) + keys, dt)                            // at the edge of the screen
+//!     above.zoom(wheel, mouse, size)
+//!     let pose = above.step(land_height_at(above.at), dt)
+//!
+//! Near it looks along and far it looks down, as `low` and `high` say. The land under the pointer is that of a level plane as
+//! high as the land in the middle of the screen, which is what a hand expects to hold.
+
+use std.math
+use kit.math.spring
+use kit.camera.flat
+use kit.camera.pose
+
+/// How far off, and how steeply down from there, in radians.
+up type End = { far: f64, down: f64 }
+
+up type Ground = {
+    /// The place of the land in the middle of the screen, and how far off the eye is.
+    at: [3]f64 = [0.0; 3],
+    far: f64 = 30.0,
+    /// Radians it looks to the right of straight ahead.
+    side: f64 = 0.0,
+    /// The nearest and the furthest it goes, and how it looks down there. Between them by the logarithm of the distance.
+    low: End = End { far: 6.0, down: 0.5 },
+    high: End = End { far: 120.0, down: 1.2 },
+    /// How much further down than that the hand has tipped it, and what it may be in all.
+    tipped: f64 = 0.0,
+    flattest: f64 = 0.2,
+    steepest: f64 = 1.5707963267948966,
+    /// By how much a step of the wheel zooms, and the seconds in which half of that is done; 0 is at once.
+    each: f64 = 1.15,
+    soft: f64 = 0.06,
+    /// How much of the distance a push goes in a second, and how many half turns a drag over the height of the screen makes.
+    speed: f64 = 1.0,
+    turning: f64 = 1.0,
+    /// Seconds in which half of a hill is taken.
+    hills: f64 = 0.15,
+    /// Its lens and `axes`.
+    of: pose.Pose = pose.Pose {},
+    /// How it goes on over the land after a flick, in lengths a second.
+    drift: spring.Throw[[3]f64] = spring.Throw[[3]f64] { speed: [0.0; 3], half_life: 0.12 },
+    land: spring.Spring[f64] = spring.Spring[f64] { at: 0.0, speed: 0.0, goal: 0.0 },
+    begun: bool = false,
+    held: ?[3]f64 = null,
+    // The distance the wheel asked for, and what stays where on the screen until it is reached.
+    want: ?f64 = null,
+    pin: [3]f64 = [0.0; 3],
+    pin_at: [4]f64 = [0.0; 4],
+}
+
+fn Ground.down(g: *Ground) -> f64 {
+    let u = math.clamp(math.ln(g.far / g.low.far) / math.ln(g.high.far / g.low.far), 0.0, 1.0)
+    return math.clamp(g.low.down + (g.high.down - g.low.down) * u + g.tipped, g.flattest, g.steepest)
+}
+
+/// What it sees now.
+up fn Ground.pose(g: *Ground) -> pose.Pose {
+    var p = g.of
+    p.turn = p.axes.aim(g.side, -g.down(), 0.0)
+    p.reach = g.far
+    p.at = g.at - p.ahead() * g.far
+    return p
+}
+
+/// The place of the land under a pixel. Null where the pixel is in the sky.
+up fn Ground.under(g: *Ground, pixel: [2]f64, size: [2]f64) -> ?[3]f64 {
+    let p = g.pose()
+    let (from, along) = p.ray(pixel, size)
+    let above = p.axes.above.unit[f64]()
+    let down = -math.dot(along, above)
+    if !(down > 1e-9) { return null }
+    return from + along * (math.dot(from - g.at, above) / down)
+}
+
+// Moved over the land so that a place of it is under a pixel.
+fn Ground.pinned(g: *Ground, place: [3]f64, pixel: [2]f64, size: [2]f64) {
+    let q = g.under(pixel, size)
+    if q == null { return }
+    let above = g.of.axes.above.unit[f64]()
+    let by = place - q
+    g.at += by - above * math.dot(by, above)
+}
+
+/// A button went down on a pixel: what is under it is held until `release`.
+up fn Ground.grab(g: *Ground, pixel: [2]f64, size: [2]f64) {
+    g.held = g.under(pixel, size)
+    g.want = null
+    g.drift.speed = [0.0; 3]
+}
+
+/// What is held is under this pixel now.
+up fn Ground.drag(g: *Ground, pixel: [2]f64, size: [2]f64) {
+    let place = g.held
+    if place != null && math.all(math.is_finite(pixel)) { g.pinned(place, pixel, size) }
+}
+
+/// Let go, and going on at `speed`, in lengths a second over the land: 0 to stand still.
+up fn Ground.release(g: *Ground, speed: [3]f64) {
+    g.held = null
+    g.drift.speed = speed
+}
+
+/// Which way the pointer pushes at the edge of the screen, `width` pixels of it: to the right and ahead, 0 or 1.
+up fn rim(pixel: [2]f64, size: [2]f64, width: f64) -> [2]f64 {
+    let x = if pixel.x >= size.x - width { 1.0 } else if pixel.x < width { -1.0 } else { 0.0 }
+    let y = if pixel.y >= size.y - width { -1.0 } else if pixel.y < width { 1.0 } else { 0.0 }
+    return [x, y]
+}
+
+/// Pushed to the right and ahead by up to 1 each for `dt`, as fast as the distance makes it.
+up fn Ground.push(g: *Ground, by: [2]f64, dt: f64) {
+    if by == [0.0; 2] || !(dt > 0.0) || !math.all(math.is_finite(by)) { return }
+    let way = by / math.max(1.0, math.norm(by)) * (g.far * g.speed * dt)
+    let turn = g.of.axes.aim(g.side, 0.0, 0.0)
+    g.at += turn.rotate(g.of.axes.right.unit[f64]() * way.x + g.of.axes.ahead.unit[f64]() * way.y)
+    g.want = null
+}
+
+/// Turned about the middle of the screen by a drag of so many pixels to the right and down.
+up fn Ground.turn(g: *Ground, by: [2]f64, size: [2]f64) {
+    if !math.all(math.is_finite(by)) { return }
+    let before = g.down()
+    let to = math.clamp(before + by.y * math.PI / size.y * g.turning, g.flattest, g.steepest)
+    g.tipped += to - before
+    g.side = math.fmod(g.side + by.x * math.PI / size.y * g.turning, math.TAU)
+}
+
+/// Nearer by so many steps of the wheel, what is under the pixel staying there.
+up fn Ground.zoom(g: *Ground, steps: f64, pixel: [2]f64, size: [2]f64) {
+    if steps == 0.0 || !math.is_finite(steps) || !math.all(math.is_finite(pixel)) { return }
+    let w = g.want
+    g.want = math.clamp((if w == null { g.far } else { w }) * math.pow(g.each, -steps), g.low.far, g.high.far)
+    let place = g.under(pixel, size)
+    if place == null { g.pin = g.at g.pin_at = [size.x * 0.5, size.y * 0.5, size.x, size.y] } else {
+        g.pin = place
+        g.pin_at = [pixel.x, pixel.y, size.x, size.y]
+    }
+}
+
+/// `dt` later. `land` is how high the land is at `at`, along the world's up; 0 for a flat one.
+up fn Ground.step(g: *Ground, land: f64, dt: f64) -> pose.Pose {
+    let above = g.of.axes.above.unit[f64]()
+    let time = if dt > 0.0 && math.is_finite(dt) { dt } else { 0.0 }
+    if !g.begun {
+        g.begun = math.is_finite(land)
+        g.land = spring.Spring.at_rest(if g.begun { land } else { 0.0 })
+    }
+    let before = g.land.at
+    let high = g.land.step(land, spring.Soft { half_life: g.hills }, time)
+    g.at += above * (high - math.dot(g.at, above))
+    // What is held rises with the plane it is held on.
+    let place = g.held
+    if place != null { g.held = place + above * (high - before) }
+    g.pin += above * (high - before)
+    let way = g.drift.step(time)
+    if g.held == null { g.at += way - above * math.dot(way, above) }
+    if math.norm(g.drift.speed) < 1e-3 * g.far { g.drift.speed = [0.0; 3] }
+    let want = g.want
+    if want != null {
+        let left = math.ln(g.far / want)
+        g.far = if math.abs(left) < 1e-4 { want } else { want * math.exp(spring.damp(left, 0.0, g.soft, time)) }
+        g.pinned(g.pin, g.pin_at.xy, g.pin_at.zw)
+        if g.far == want { g.want = null }
+    }
+    return g.pose()
+}
+
+/// The corners of the land in sight, from the upper left with the clock, for a small map. Where the sky is seen they are
+/// `most` away from the middle.
+up fn Ground.seen(g: *Ground, size: [2]f64, most: f64) -> [4][3]f64 {
+    let p = g.pose()
+    let above = p.axes.above.unit[f64]()
+    var out = [[0.0; 3]; 4]
+    loop i, corner in [[0.0, 0.0], [size.x, 0.0], size, [0.0, size.y]][..] {
+        let (from, along) = p.ray(corner, size)
+        let down = -math.dot(along, above)
+        let far = if down > 1e-9 { math.dot(from - g.at, above) / down } else { math.INF }
+        let flat = along + above * down
+        let start = from - above * math.dot(from - g.at, above)
+        // Never behind the eye, however far off the horizon is.
+        out[i] = start + if math.norm(flat) * far <= most { flat * far } else { flat * (most / math.norm(flat)) }
+    }
+    return out
+}
+
+/// Where it is as a view of a map, for `flat.flight`: x to the right, y ahead, the distance for its height.
+up fn Ground.as_flat(g: *Ground) -> flat.Flat {
+    return flat.Flat { at: [math.dot(g.at, g.of.axes.right.unit[f64]()), math.dot(g.at, g.of.axes.ahead.unit[f64]())], height: g.far, turn: -g.side }
+}
+
+/// And back: at once at the place, distance and turn of such a view.
+up fn Ground.go(g: *Ground, to: flat.Flat) {
+    if !to.sound() { return }
+    let above = g.of.axes.above.unit[f64]()
+    g.at = above * math.dot(g.at, above) + g.of.axes.right.unit[f64]() * to.at.x + g.of.axes.ahead.unit[f64]() * to.at.y
+    g.far = to.height
+    g.side = -to.turn
+    g.want = null
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use kit.math.axes
+test let SIZE = [1600.0, 900.0]
+
+test fn must(p: ?[3]f64) -> [3]f64 {
+    if p == null { panic("the sky") }
+    return p
+}
+
+test "what was grabbed stays under the pointer, zooming too, in every convention" {
+    loop a in [axes.GLTF, axes.UNITY, axes.UNREAL, axes.BLENDER][..] {
+        var g = Ground { side: 0.6, of: pose.Pose { axes: a } }
+        _ = g.step(2.0, 0.01)
+        let place = must(g.under([300.0, 200.0], SIZE))
+        assert(math.abs(math.dot(place, a.above.unit[f64]()) - 2.0) < 1e-12)
+        g.grab([300.0, 200.0], SIZE)
+        g.drag([900.0, 700.0], SIZE)
+        assert(math.distance(must(g.under([900.0, 700.0], SIZE)), place) < 1e-10)
+        g.release([0.0; 3])
+        g.zoom(4.0, [900.0, 700.0], SIZE)
+        var last = g.far
+        loop _ in 0..200 {
+            _ = g.step(2.0, 0.01)
+            assert(math.distance(must(g.under([900.0, 700.0], SIZE)), place) < 1e-9 && g.far <= last)
+            last = g.far
+        }
+        assert(math.abs(g.far - 30.0 / math.pow(1.15, 4.0)) < 1e-12 && g.want == null)
+        // To the right is to the right on the screen, and ahead is up.
+        let before = g.at
+        g.push([1.0, 1.0], 0.1)
+        let q = must(g.pose().on_screen(before, SIZE))
+        assert(q.x < 800.0 && q.y > 450.0)
+    }
+}
+
+test "near it looks along and far down; the corners; hills softly; to a map and back" {
+    var g = Ground { far: 6.0 }
+    assert(g.down() == 0.5)
+    g.far = 120.0
+    assert(math.abs(g.down() - 1.2) < 1e-15)
+    g.turn([0.0, 9000.0], SIZE)
+    assert(math.abs(g.down() - math.PI / 2.0) < 1e-12)
+    // Straight down it sees a rectangle.
+    let c = g.seen(SIZE, 1e9)
+    assert(math.distance(c[0] + c[2], c[1] + c[3]) < 1e-9 && math.abs(math.distance(c[0], c[1]) / math.distance(c[1], c[2]) - 16.0 / 9.0) < 1e-9)
+    var low = Ground { far: 6.0, tipped: -0.3 }
+    loop p in low.seen(SIZE, 500.0)[..] { assert(math.abs(p.y) < 1e-9 && math.distance(p, low.at) < 520.0) }
+    assert(low.under([800.0, 0.0], SIZE) == null)
+    _ = low.step(0.0, 0.01)
+    assert(low.step(10.0, 0.01).at.y < 5.0 && low.step(math.NAN, 0.01).sound())
+    var h = Ground { side: 0.3, at: [4.0, 0.0, 9.0], far: 20.0 }
+    let before = h
+    h.go(h.as_flat())
+    assert(math.distance(h.at, before.at) < 1e-14 && h.side == before.side && h.far == before.far)
+    assert(rim([1599.0, 3.0], SIZE, 10.0) == [1.0, 1.0] && rim([800.0, 450.0], SIZE, 10.0) == [0.0, 0.0])
+    // A flick over the land ends where it said.
+    h.release([10.0, 0.0, 0.0])
+    loop _ in 0..300 { _ = h.step(0.0, 0.01) }
+    assert(math.abs(h.at.x - 4.0 - 10.0 * 0.12 / math.LN2) < 0.01 && h.drift.speed == [0.0; 3])
+}

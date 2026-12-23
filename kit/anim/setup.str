@@ -1,0 +1,583 @@
+//! Everything that was decided for one character, in one text beside its mesh: which joint is what, masks, limits, legs that
+//! plant their feet, what looks, what follows what. By the joints' names, so that it lasts when the mesh is exported again.
+//!
+//!     setup hero
+//!
+//!     roles
+//!         Hips hips
+//!         LeftHand hand_l
+//!
+//!     mask upper
+//!         spine_01 1 over 3
+//!
+//!     limit calf_l
+//!         side 1 0 0
+//!         swing 140deg 0deg 0 0
+//!
+//!     leg left
+//!         root thigh_l
+//!         middle calf_l
+//!         end foot_l
+//!         toe ball_l
+//!
+//! In a program:
+//!
+//!     var bad = lines.Faults.new(alloc)
+//!     let s = try setup.read(source, alloc, &bad)
+//!     var hero = try setup.bind(&s, &r, alloc, &bad)
+//!     let leg = hero.read("leg", "left", foot.Leg { root: NONE, middle: NONE, end: NONE }, &bad)
+//!     var all = try order.Order.new(&hero, alloc, true, &bad)   // or all solvers that it names at once (`solve.order`)
+//!
+//! A section is a kind, a name, and rows of a key and its values. **A key is the name of a field**: `Bound.read` fills any
+//! record that a solver is made from, so a program's own sections are read as the kit's are, and there is no list of kinds. A
+//! field may be a number, a row of them, a `bool` (`yes` or `no`), a text, a joint or a row of joints, a choice that carries
+//! nothing, or one of these that may be missing. `40deg` is an angle in radians. `#` begins a note, which stays with what
+//! follows it.
+//!
+//! What `write` writes, `read` reads, and written again it is the same text.
+
+use std.fmt
+use std.math
+use std.mem
+use std.num
+use std.reflect
+use std.vec
+use kit.anim.lines
+use kit.anim.rig
+use kit.anim.rig.humanoid
+use kit.anim.rig.mask
+use kit.anim.solve
+use kit.anim.solve.limit
+
+up type Row = { key: lines.Token, values: []lines.Token, line: i32 = 0, note: str = "" }
+up type Section = { kind: str, name: str = "", rows: []Row, line: i32 = 0, note: str = "" }
+/// `end` is the notes after the last line.
+up type Setup = { name: str, sections: []Section, note: str = "", end: str = "" }
+
+up type SetupErr =
+    /// What is in `Faults`.
+    | Wrong
+
+/// Reads a text. All of what is given is copied.
+up fn read(source: str, alloc: mem.Allocator, bad: *lines.Faults) -> Setup ! SetupErr {
+    let text = rig.kept_text(alloc, source)
+    let before = bad.all.len
+    let scratch = rig.own(alloc)
+    defer rig.disown(scratch)
+    var tokens = vec.Vec.new[lines.Token](scratch)
+    var note = fmt.StringBuilder.new(scratch)
+    var sections = vec.Vec.new[Section](scratch)
+    var rows = vec.Vec.new[Row](scratch)
+    var (name, above) = ("", "")
+    var (at, line) = (0, 0 as i32)
+    let close = fn(sections: *vec.Vec[Section], rows: *vec.Vec[Row], alloc: mem.Allocator) {
+        if sections.len > 0 { sections.slice()[sections.len - 1].rows = rig.kept(alloc, rows.slice()) }
+        rows.clear()
+    }
+    loop at < text.len {
+        var end = at
+        loop end < text.len && text[end] != '\n' { end += 1 }
+        let here = text[at..end]
+        at = end + 1
+        line += 1
+        _ = lines.cut(here, line, alloc, &tokens, &note, bad)
+        let t = tokens.slice()
+        if t.len == 0 { continue }
+        let mine = rig.kept_text(alloc, note.as_str())
+        note.clear()
+        if here[0] == ' ' || here[0] == '\t' {
+            if sections.len == 0 { bad.add(line, t[0].column, "a row that belongs to nothing") } else { rows.push(Row { key: t[0], values: rig.kept(alloc, t[1..]), line, note: mine }) }
+            continue
+        }
+        if t.len > 2 { bad.add(line, t[2].column, "the line should end here") }
+        if t[0].text == "setup" {
+            if t.len < 2 { bad.add(line, t[0].column, "the character's name belongs after it") } else { name = t[1].text }
+            above = mine
+            continue
+        }
+        close(&sections, &rows, alloc)
+        loop s in sections.slice() { if s.kind == t[0].text && s.name == (if t.len > 1 { t[1].text } else { "" }) { bad.add(line, t[0].column, "a second section of one kind and name") } }
+        sections.push(Section { kind: t[0].text, name: if t.len > 1 { t[1].text } else { "" }, rows: mem.view(mem.alloc_array[Row](alloc, 1), 0), line, note: mine })
+    }
+    close(&sections, &rows, alloc)
+    if bad.all.len > before { return err(SetupErr.Wrong) }
+    return ok(Setup { name, sections: rig.kept(alloc, sections.slice()), note: above, end: rig.kept_text(alloc, note.as_str()) })
+}
+
+fn write_note(out: *fmt.StringBuilder, note: str, before: str) {
+    if note.len == 0 { return }
+    var from = 0
+    loop i in 0..note.len + 1 {
+        if i < note.len && note[i] != '\n' { continue }
+        fmt.write(out, "{}#{}\n", before, note[from..i])
+        from = i + 1
+    }
+}
+fn write_value(out: *fmt.StringBuilder, t: lines.Token) { if t.quoted { lines.write_name(out, t.text, [t.text][..]) } else { out.push_str(t.text) } }
+fn write_word(out: *fmt.StringBuilder, name: str) { lines.write_name(out, name, ["setup"][..]) }
+
+/// Writes it as `read` reads it.
+up fn write(s: *Setup, out: *fmt.StringBuilder) {
+    write_note(out, s.note, "")
+    out.push_str("setup ")
+    write_word(out, s.name)
+    out.push_byte('\n')
+    loop x in s.sections {
+        out.push_byte('\n')
+        write_note(out, x.note, "")
+        write_word(out, x.kind)
+        if x.name.len > 0 {
+            out.push_byte(' ')
+            write_word(out, x.name)
+        }
+        out.push_byte('\n')
+        loop r in x.rows {
+            write_note(out, r.note, "    ")
+            out.push_str("    ")
+            write_value(out, r.key)
+            loop v in r.values {
+                out.push_byte(' ')
+                write_value(out, v)
+            }
+            out.push_byte('\n')
+        }
+    }
+    if s.end.len > 0 {
+        out.push_byte('\n')
+        write_note(out, s.end, "")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// For a rig
+// ---------------------------------------------------------------------------
+
+/// A setup whose names have been found in a rig.
+up type Bound = {
+    setup: *Setup,
+    rig: *rig.Rig,
+    roles: humanoid.Humanoid,
+    masks: []mask.Named,
+    /// For each joint how far it may turn, null for one of which nothing is said.
+    limits: []?limit.Limit,
+    // For each row whether anyone has read it, and what all lies in.
+    used: [][]bool,
+    memory: *mem.Arena,
+}
+up fn Bound.free(b: *Bound) { rig.disown(b.memory) }
+
+up fn Setup.find(s: *Setup, kind: str, name: str) -> ?*Section {
+    loop i in 0..s.sections.len { if s.sections[i].kind == kind && s.sections[i].name == name { return &s.sections[i] } }
+    return null
+}
+
+fn number(t: lines.Token) -> ?f64 {
+    if t.quoted || t.text.len == 0 { return null }
+    let turn = t.text.len > 3 && t.text[t.text.len - 3..] == "deg"
+    let x = num.parse_f64(if turn { t.text[0..t.text.len - 3] } else { t.text }) catch { return null }
+    return if !math.is_finite(x) { null } else if turn { x * math.PI / 180.0 } else { x }
+}
+
+type Reader = { b: *Bound, bad: *lines.Faults, line: i32 }
+
+fn Reader.wrong(r: *Reader, t: lines.Token, says: str) {
+    let s = fmt.format(r.b.memory, "{}: {}", says, t.text)
+    r.bad.add(r.line, t.column, s)
+}
+fn Reader.joint(r: *Reader, t: lines.Token) -> rig.Joint {
+    let j = r.b.rig.find(t.text)
+    if j != null { return j }
+    r.wrong(t, "the rig has no joint of this name")
+    return -1 as rig.Joint
+}
+
+// One value of a type, from as many pieces as it has.
+snode values {
+    fn Reader.one(r: *Reader, at: ^u8, info: *reflect.TypeInfo, t: lines.Token) {
+        if info.name == "str" {
+            (at as *str).* = t.text
+            return
+        }
+        match info.kind {
+            Float | Int | Uint => {
+                if info.name == "Joint" {
+                    (at as *i32).* = r.joint(t) as i32
+                    return
+                }
+                let x = number(t)
+                if x == null {
+                    r.wrong(t, "a number belongs here")
+                    return
+                }
+                if info.kind == reflect.Kind.Float { if info.size == 8 { (at as *f64).* = x } else { (at as *f32).* = x as f32 } } else {
+                    let whole = math.round(x)
+                    if whole != x || math.abs(x) > 1e9 || info.kind == reflect.Kind.Uint && x < 0.0 {
+                        r.wrong(t, "a whole number belongs here")
+                        return
+                    }
+                    let n = whole as i64
+                    // The lowest bytes come first.
+                    mem.copy_bytes(at, &n as ^u8, info.size)
+                }
+            }
+            Bool => {
+                if t.text == "yes" { at[0] = 1 } else if t.text == "no" { at[0] = 0 } else { r.wrong(t, "yes or no belongs here") }
+            }
+            Choice => {
+                loop v in info.variants {
+                    if v.name != t.text || v.fields.len > 0 { continue }
+                    let n = v.tag
+                    mem.copy_bytes(at, &n as ^u8, info.tag_size)
+                    return
+                }
+                r.wrong(t, "there is no such case")
+            }
+            _ => { r.wrong(t, "nothing of its kind can be written") }
+        }
+    }
+    fn Reader.value(r: *Reader, at: ^u8, info: *reflect.TypeInfo, row: *Row) {
+        let v = row.values
+        let elem = info.elem
+        if info.kind == reflect.Kind.Optional && elem != null && info.flag_at >= 0 {
+            at[info.flag_at] = 1
+            r.value(at, elem, row)
+            return
+        }
+        if info.kind == reflect.Kind.Array && elem != null {
+            if v.len != info.len {
+                r.wrong(row.key, "it does not have as many values as it should")
+                return
+            }
+            loop i, t in v { r.one(^at[i * elem.size], elem, t) }
+            return
+        }
+        if info.kind == reflect.Kind.Slice && elem != null && info.name != "str" {
+            let room = mem.alloc_array[u8](r.b.memory, math.max(v.len, 1) * elem.size + 16)
+            // The memory of an arena is not aligned for every type.
+            let base = ^room[(16 - (room as u64 % 16) as i64) % 16]
+            loop i, t in v { r.one(^base[i * elem.size], elem, t) }
+            (at as *[]u8).* = mem.view(base, v.len)
+            return
+        }
+        if v.len == 0 && info.kind == reflect.Kind.Bool {
+            at[0] = 1
+            return
+        }
+        if v.len != 1 {
+            r.wrong(row.key, "one value belongs after it")
+            return
+        }
+        r.one(at, info, v[0])
+    }
+}
+
+/// A record with what a section says, by its fields' names, over what it has already. Without such a section it stays as it is.
+/// The rows whose keys it does not have are for others to read.
+up fn Bound.read[T](b: *Bound, kind: str, name: str, first: T, bad: *lines.Faults) -> T {
+    var out = first
+    loop i in 0..b.setup.sections.len {
+        let s = &b.setup.sections[i]
+        if s.kind != kind || s.name != name { continue }
+        loop k in 0..s.rows.len {
+            loop f in type_info(T).fields {
+                if f.name != s.rows[k].key.text { continue }
+                b.used[i][k] = true
+                var r = Reader { b, bad, line: s.rows[k].line }
+                r.value(^(&out as ^u8)[f.offset], f.info, &s.rows[k])
+            }
+        }
+    }
+    return out
+}
+
+/// Every row that nobody has read, which is most often a name written wrongly: to be asked after all solvers are made.
+up fn Bound.unread(b: *Bound, bad: *lines.Faults) {
+    loop i, s in b.setup.sections {
+        loop k, r in s.rows {
+            if b.used[i][k] { continue }
+            let says = fmt.format(b.memory, "nobody reads this: {} of {}", r.key.text, s.kind)
+            bad.add(r.line, r.key.column, says)
+        }
+    }
+}
+
+// What a `limit` says; the joint's own turn at rest is what it counts from.
+type Limits = { along: ?[3]f32 = null, side: ?[3]f32 = null, cone: ?f32 = null, swing: ?[4]f32 = null, twist: [2]f32 = [-3.1415927, 3.1415927], hinge: ?[2]f32 = null, soft: f32 = 0.0 }
+
+// The way of the bone in a joint's own axes: to the first joint in it, or else the way that the joint itself lies in its
+// parent.
+fn bone_of(r: *rig.Rig, j: rig.Joint) -> [3]f32 {
+    loop i in 0..r.count() {
+        let at = rig.one(r.rest, i as rig.Joint).at
+        if r.parent[i] == j && at != [0.0 as f32; 3] { return at }
+    }
+    let own = rig.one(r.rest, j)
+    return if own.at != [0.0 as f32; 3] { own.turn.conj().rotate(own.at) } else { [0.0, 1.0, 0.0] }
+}
+
+/// Finds all joints that `roles`, `mask` and `limit` name. Of what the other sections say, whoever reads them tells.
+up fn bind(s: *Setup, r: *rig.Rig, alloc: mem.Allocator, bad: *lines.Faults) -> Bound ! SetupErr {
+    let before = bad.all.len
+    let memory = rig.own(alloc)
+    let none: ?limit.Limit = null
+    var masks = vec.Vec.new[mask.Named](memory)
+    var b = Bound { setup: s, rig: r, roles: humanoid.Humanoid {}, masks: rig.kept(memory, masks.slice()), limits: rig.many(memory, r.count(), none), used: rig.many(memory, s.sections.len, [false][0..0]), memory }
+    loop i, x in s.sections { b.used[i] = rig.many(memory, x.rows.len, false) }
+    loop i, x in s.sections {
+        if x.kind == "roles" {
+            loop k, row in x.rows {
+                b.used[i][k] = true
+                var read = Reader { b: &b, bad, line: row.line }
+                var role: ?humanoid.Role = null
+                loop v in type_info(humanoid.Role).variants { if row.key.text == v.name { role = humanoid.Role.from(v.tag) } }
+                if role == null { read.wrong(row.key, "there is no such role") } else if row.values.len != 1 { read.wrong(row.key, "one joint belongs after it") } else { b.roles.set(role, read.joint(row.values[0])) }
+            }
+        }
+        if x.kind == "mask" {
+            let m = mem.create[mask.Mask](memory)
+            m.* = mask.Mask.new(memory, r, 0.0)
+            loop k, row in x.rows {
+                b.used[i][k] = true
+                var read = Reader { b: &b, bad, line: row.line }
+                let v = row.values
+                let much = if v.len > 0 { number(v[0]) } else { null }
+                let over = if v.len == 3 && v[1].text == "over" { number(v[2]) } else { null }
+                if much == null || v.len != 1 && over == null {
+                    read.wrong(row.key, "how much, and `over` how many joints it fades in, belongs after it")
+                    continue
+                }
+                let channel = r.channel(row.key.text)
+                if row.key.text == "all" && !row.key.quoted { loop j in 0..r.count() { m.joint(j as rig.Joint, much as f32) } } else if channel != null { m.channels[channel] = much as f32 } else {
+                    let j = read.joint(row.key)
+                    if j as i64 >= 0 { m.branch_fading(r, j, much as f32, if over != null { math.max(over as i64, 1) } else { 1 }) }
+                }
+            }
+            masks.push(mask.Named { name: x.name, mask: m })
+        }
+        if x.kind == "limit" {
+            let j = r.find(x.name)
+            if j == null {
+                bad.add(x.line, 0, fmt.format(memory, "the rig has no joint of this name: {}", x.name))
+                continue
+            }
+            let l = b.read("limit", x.name, Limits {}, bad)
+            // One by one, as they may be missing.
+            let (given, side, cone, hinge, swing) = (l.along, l.side, l.cone, l.hinge, l.swing)
+            let (rest, bone) = (rig.one(r.rest, j).turn, bone_of(r, j))
+            let along = if given != null { given } else { bone }
+            var made = limit.Limit.cone(rest, along, if cone != null { cone } else { 3.1415927 }, l.twist)
+            let n = made.along
+            if side != null {
+                let square = side - n * math.dot(side, n)
+                if math.norm(square) < 1e-3 {
+                    bad.add(x.line, 0, "its side is along its bone")
+                    continue
+                }
+                made.side = math.normalize(square)
+            }
+            if hinge != null {
+                if side == null {
+                    bad.add(x.line, 0, "a hinge needs its side: the axis that it turns about")
+                    continue
+                }
+                made = limit.Limit.hinge(rest, along, side, hinge[0], hinge[1])
+            }
+            if swing != null { made.swing = swing }
+            made.soft = l.soft
+            b.limits[j as i64] = made
+        }
+    }
+    b.masks = rig.kept(memory, masks.slice())
+    if bad.all.len > before {
+        rig.disown(memory)
+        return err(SetupErr.Wrong)
+    }
+    return ok(b)
+}
+
+/// The mask of a name.
+up fn Bound.mask(b: *Bound, name: str) -> ?*mask.Mask {
+    loop m in b.masks { if m.name == name { return m.mask } }
+    return null
+}
+
+// ---------------------------------------------------------------------------
+// A first one
+// ---------------------------------------------------------------------------
+
+fn put_joint(out: *fmt.StringBuilder, r: *rig.Rig, j: rig.Joint) {
+    out.push_byte(' ')
+    lines.write_name(out, r.names[j as i64], [""][0..0])
+}
+
+/// What can be told of a person from which joint is what: the roles, masks for the upper and the lower body, legs that plant
+/// their feet, arms that reach, a head that looks, and helpers that share a forearm's twist. To be written out, looked over and
+/// mended.
+up fn of_roles(r: *rig.Rig, h: *humanoid.Humanoid, alloc: mem.Allocator) -> Setup {
+    let scratch = rig.own(alloc)
+    defer rig.disown(scratch)
+    var out = fmt.StringBuilder.new(scratch)
+    let row = fn(out: *fmt.StringBuilder, key: str) { fmt.write(out, "    {}", key) }
+    out.push_str("setup guess\n\nroles\n")
+    loop v in type_info(humanoid.Role).variants {
+        let j = h.joints[v.tag]
+        if (j as i64) < 0 { continue }
+        row(&out, v.name)
+        put_joint(&out, r, j)
+        out.push_byte('\n')
+    }
+    let (spine, hips) = (h.of(humanoid.Role.Spine), h.of(humanoid.Role.Hips))
+    if spine != null {
+        out.push_str("\nmask upper\n   ")
+        put_joint(&out, r, spine)
+        out.push_str(" 1 over 3\n\nmask lower\n    all 1\n   ")
+        put_joint(&out, r, spine)
+        out.push_str(" 0\n")
+    }
+    // A limb that is straight at rest has to be told which way it bends: a knee ahead, an elbow behind.
+    let limb = fn(out: *fmt.StringBuilder, r: *rig.Rig, a: rig.Joint, m: rig.Joint, e: rig.Joint, ahead: f32) {
+        out.push_str("    root")
+        put_joint(out, r, a)
+        out.push_str("\n    middle")
+        put_joint(out, r, m)
+        out.push_str("\n    end")
+        put_joint(out, r, e)
+        out.push_byte('\n')
+        let ((at, _), (mid, _), (end, _)) = (solve.at_rest(r, a), solve.at_rest(r, m), solve.at_rest(r, e))
+        let line = solve.way(end - at)
+        if line != null && math.norm(solve.square(mid - at, line)) < 5e-3 * math.distance(at, end) {
+            let v = r.axes.ahead.unit[f32]() * ahead
+            fmt.write(out, "    bends {} {} {}\n", v.x, v.y, v.z)
+        }
+    }
+    var legs = 0
+    loop side in 0..2 {
+        let of = fn(h: *humanoid.Humanoid, side: i64, left: humanoid.Role) -> ?rig.Joint { return h.of(if side == 0 { left } else { left.other() }) }
+        let name = if side == 0 { "left" } else { "right" }
+        let (a, m, e, t) = (of(h, side, humanoid.Role.LeftUpperLeg), of(h, side, humanoid.Role.LeftLowerLeg), of(h, side, humanoid.Role.LeftFoot), of(h, side, humanoid.Role.LeftToes))
+        if a != null && m != null && e != null {
+            fmt.write(&out, "\nleg {}\n", name)
+            limb(&out, r, a, m, e, 1.0)
+            if t != null {
+                row(&out, "toe")
+                put_joint(&out, r, t)
+                out.push_byte('\n')
+            }
+            legs += 1
+        }
+        let (ua, la, hand) = (of(h, side, humanoid.Role.LeftUpperArm), of(h, side, humanoid.Role.LeftLowerArm), of(h, side, humanoid.Role.LeftHand))
+        if ua != null && la != null && hand != null {
+            fmt.write(&out, "\nlimb {}_arm\n", name)
+            limb(&out, r, ua, la, hand, -1.0)
+            let (goal, hint) = (of(h, side, humanoid.Role.LeftHandGoal), of(h, side, humanoid.Role.LeftElbowHint))
+            if goal != null {
+                row(&out, "goal")
+                put_joint(&out, r, goal)
+                out.push_byte('\n')
+            }
+            if hint != null {
+                row(&out, "toward")
+                put_joint(&out, r, hint)
+                out.push_byte('\n')
+            }
+            // What lies along the forearm beside its joints has a share of the hand's twist, by how far along it is.
+            let bone = rig.one(r.rest, hand).at
+            loop j in 0..r.count() {
+                let at = rig.one(r.rest, j as rig.Joint).at
+                let k = math.dot(at, bone) / math.max(math.dot(bone, bone), 1e-12)
+                if r.parent[j] != la || j as rig.Joint == hand || !(k > 0.05 && k < 1.0) || math.distance(at, bone * k) > 0.05 * math.norm(bone) { continue }
+                let axis = math.normalize(rig.turn_of(r.rest, j as rig.Joint).conj().rotate(bone))
+                out.push_str("\nconstraint")
+                put_joint(&out, r, j as rig.Joint)
+                out.push_str("\n    joint")
+                put_joint(&out, r, j as rig.Joint)
+                fmt.write(&out, "\n    does Twist\n    axis {:.4} {:.4} {:.4}\n    share {:.2}\n    to", axis.x, axis.y, axis.z, k)
+                put_joint(&out, r, hand)
+                out.push_byte('\n')
+            }
+        }
+    }
+    if legs > 0 && hips != null {
+        out.push_str("\nfeet\n    hips")
+        put_joint(&out, r, hips)
+        out.push_byte('\n')
+    }
+    let (chest, neck, head) = (h.of(humanoid.Role.Chest), h.of(humanoid.Role.Neck), h.of(humanoid.Role.Head))
+    if head != null {
+        out.push_str("\naim look\n    joints")
+        if chest != null { put_joint(&out, r, chest) }
+        if neck != null { put_joint(&out, r, neck) }
+        put_joint(&out, r, head)
+        fmt.write(&out, "\n    shares{}{} 0.5\n    level 0.8\n", if chest != null { " 0.2" } else { "" }, if neck != null { " 0.3" } else { "" })
+    }
+    var bad = lines.Faults.new(scratch)
+    defer bad.free()
+    return read(out.as_str(), alloc, &bad) catch { panic("the first setup of a rig cannot be read, which is a fault of the kit") }
+}
+/// The same from the rig alone: the roles are guessed from names.
+up fn guess(r: *rig.Rig, alloc: mem.Allocator) -> Setup {
+    var h = humanoid.guess(r, alloc)
+    return of_roles(r, &h, alloc)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use kit.math.axes
+test use kit.math.quat
+test use kit.tests.anim_stage as stage
+
+test let SOURCE: str = "# What Ada is.\nsetup ada\n\nroles\n    Hips Hips\n    # the good one\n    LeftHand LeftHand\n\nmask upper\n    all 0.25\n    Chest 1 over 2\n    jaw 0.5\n\nlimit LeftForeArm\n    side 0 1 0\n    hinge 0deg 140deg\n\nthing one\n    who LeftArm\n    those LeftArm \"RightArm\"\n    much -12.5deg\n    three 1 2 3\n    maybe 4\n    way Fast\n    says \"two words\"\n    on yes\n    count 7\n\n# And no more.\n"
+
+test type Way = | Slow | Fast
+test type Thing = { who: rig.Joint = -1 as rig.Joint, those: []rig.Joint, much: f64 = 0.0, three: [3]f32 = [0.0; 3], maybe: ?f32 = null, not: ?f32 = null, way: Way = Way.Slow, says: str = "", on: bool = false, count: i32 = 0 }
+
+test "a text is read, found in a rig, and written as it was" {
+    let m = rig.own(&testing.alloc)
+    defer rig.disown(m)
+    var s = stage.Stage.person(&testing.alloc, 0, 1.0, 1.0, axes.HOME)
+    defer s.free()
+    var bad = lines.Faults.new(m)
+    defer bad.free()
+    let own = read(SOURCE, m, &bad) catch { panic("it can be read") }
+    var out = fmt.StringBuilder.new(m)
+    write(&own, &out)
+    assert(out.as_str() == SOURCE)
+    var b = bind(&own, &s.rig, m, &bad) catch { panic("all is there") }
+    defer b.free()
+    let (hips, hand, arm, fore) = (s.rig.find("Hips"), s.rig.find("LeftHand"), s.rig.find("LeftArm"), s.rig.find("LeftForeArm"))
+    if hips == null || hand == null || arm == null || fore == null { panic("they are there") }
+    let is = b.roles.of(humanoid.Role.LeftHand)
+    assert(is != null && is == hand)
+    let up_ = b.mask("upper")
+    assert(up_ != null && up_.of(hand) == 1.0 && up_.of(hips) == 0.25 && up_.channels[1] == 0.5)
+    let l = b.limits[fore as i64]
+    assert(l != null && l.clamp(quat.Quat.about([0.0 as f32, 1.0, 0.0], -1.0)).angle(quat.Quat.still[f32]()) < 1e-3)
+    let t = b.read("thing", "one", Thing { those: [hips][0..0] }, &bad)
+    assert(t.who == arm && t.those.len == 2 && t.those[0] == arm && math.abs(t.much + 0.2181661564992912) < 1e-12 && t.three == [1.0 as f32, 2.0, 3.0] && t.count == 7)
+    let maybe = t.maybe
+    assert(maybe != null && maybe == 4.0 && t.not == null && t.way == Way.Fast && t.says == "two words" && t.on && bad.all.len == 0)
+    b.unread(&bad)
+    assert(bad.all.len == 0)
+}
+
+test "each name that is not there is told, with its line and column" {
+    let m = rig.own(&testing.alloc)
+    defer rig.disown(m)
+    var s = stage.Stage.person(&testing.alloc, 0, 1.0, 1.0, axes.HOME)
+    defer s.free()
+    var bad = lines.Faults.new(m)
+    defer bad.free()
+    let own = read("setup x\nroles\n    Hip Hips\n    Head Hed\nmask m\n    Chest\nlimit Chst\n    cone 1\nlimit Chest\n    cone 1 2\n    twst 0 1\n", m, &bad) catch { panic("it can be read") }
+    _ = bind(&own, &s.rig, m, &bad) catch {
+        var out = fmt.StringBuilder.new(m)
+        bad.write(&out)
+        let want = "3:5: there is no such role: Hip\n4:10: the rig has no joint of this name: Hed\n6:5: how much, and `over` how many joints it fades in, belongs after it: Chest\n7: the rig has no joint of this name: Chst\n10:5: one value belongs after it: cone\n"
+        if out.as_str() != want { fmt.println("{}", out.as_str()) }
+        assert(out.as_str() == want)
+        return
+    }
+    panic("much is wrong with it")
+}

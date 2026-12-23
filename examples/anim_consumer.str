@@ -1,95 +1,103 @@
-//! Stage 12 — Independent downstream consumer integration fixture.
-//! Exercises ONLY public `kit.anim.*` APIs: mechanical clip + gameplay event, shared rig +
-//! two independent players at different phases, root motion delta, socket + column-major f32
-//! skin palette, and an asymmetric transpose-exposing reference check.
-use kit.anim.math as am
-use kit.anim.clip as ac
-use kit.anim.player as ap
-use kit.anim.rig as ar
-use kit.anim.root_motion as rm
+//! What a program that uses `kit.anim` does, end to end and without a window: a crane is made by code, saved and loaded, two of
+//! it work at different times from one clip, a load hangs from the hook, and what is to be drawn comes out as matrices. A
+//! number other than 0 says which step went wrong.
+use kit.anim.clip
+use kit.anim.clip.build
+use kit.anim.file.sanim
+use kit.anim.player
+use kit.anim.pose
+use kit.anim.rig
+use kit.anim.value.marker
+use kit.anim.value.track
+use kit.math.axes
+use kit.math.quat
+use kit.math.trs
 use std.io
 use std.math
 use std.mem
 
-fn near(a: f64, b: f64, eps: f64) -> bool { return math.abs(a - b) <= eps }
-fn near_v3(a: [3]f64, b: [3]f64, eps: f64) -> bool {
-    return near(a.x, b.x, eps) && near(a.y, b.y, eps) && near(a.z, b.z, eps)
+fn at(x: f32, y: f32, z: f32) -> trs.Trs[f32] { return trs.Trs[f32] { at: [x, y, z], turn: quat.Quat.still[f32](), size: [1.0; 3] } }
+fn about(axis: [3]f32, angle: f32) -> quat.Quat[f32] { return quat.Quat.about(axis, angle) }
+
+// A mast that turns, a jib that lifts, and a hook.
+fn crane(alloc: mem.Allocator) -> rig.Rig ! rig.RigErr {
+    var b = rig.Builder.new(alloc, axes.HOME)
+    defer b.free()
+    let mast = b.joint("mast", -1, at(0.0, 0.5, 0.0))
+    let jib = b.joint("jib", mast, at(0.0, 2.0, 0.0))
+    let tip = b.joint("tip", jib, at(0.0, 0.0, 3.0))
+    b.socket("hook", tip, at(0.0, -0.5, 0.0))
+    // A skin's matrices that take a point at rest into each joint: here there is no turn at rest.
+    let bind = [math.identity[f32, 4](), math.identity[f32, 4](), math.identity[f32, 4]()]
+    var binds = bind
+    binds[0][3] = [0.0, -0.5, 0.0, 1.0]
+    binds[1][3] = [0.0, -2.5, 0.0, 1.0]
+    binds[2][3] = [0.0, -2.5, -3.0, 1.0]
+    b.skin("steel", [mast, jib, tip][..], binds[..])
+    return b.finish(alloc)
 }
 
-up fn main() -> i64 {
-    let alloc = &mem.heap
+fn turns(alloc: mem.Allocator, r: *rig.Rig) -> clip.Clip ! clip.ClipErr {
+    var k = build.Keys.new(alloc, r, "swing")
+    defer k.free()
+    let (mast, jib) = (0 as rig.Joint, 1 as rig.Joint)
+    k.turn(mast, track.Key[quat.Quat[f32]] { time: 0.0, value: quat.Quat.still[f32]() })
+    k.turn(mast, track.Key[quat.Quat[f32]] { time: 2.0, value: about([0.0, 1.0, 0.0], math.PI as f32 / 2.0) })
+    k.turn(jib, track.Key[quat.Quat[f32]] { time: 0.0, value: quat.Quat.still[f32]() })
+    k.turn(jib, track.Key[quat.Quat[f32]] { time: 2.0, value: about([1.0, 0.0, 0.0], -math.PI as f32 / 6.0) })
+    k.mark(marker.Marker { name: "horn", at: 0.5 })
+    let made = try k.clip(build.How {}, alloc)
+    return ok(made.clip)
+}
 
-    // 1. Standalone mechanical clip (airlock valve) + gameplay cue
-    var cb_valve = ac.ClipBuilder.new(alloc, 1)
-    let vts = [0.0, 1.0]
-    let vvs = [0.0, 1.0]
-    if !cb_valve.add_scalar(0, ac.Interp.Linear, vts[0..2], vvs[0..2]) { return 1 }
-    if !cb_valve.add_marker(55, 7, 0.5, "seal_engaged") { return 1 }
-    cb_valve.set_duration(1.0)
-    var c_valve = cb_valve.build() catch { return 2 }
-    defer c_valve.free()
+fn main() -> i64 {
+    var memory = mem.Arena.new(&mem.heap)
+    defer memory.destroy()
+    let alloc: mem.Allocator = &memory
 
-    var p_valve = ap.Player.new(ap.WrapMode.Once)
-    p_valve.play()
-    var evs = [ap.FiredEvent {}; 4]
-    let r_v = p_valve.advance(&c_valve, 0.75, evs[0..4])
-    if r_v.events_emitted != 1 || evs[0].marker_id != 55 { return 3 }
+    // Made once and kept in a file; what is loaded is what was saved.
+    var first = crane(alloc) catch { return 1 }
+    var swing = turns(alloc, &first) catch { return 2 }
+    var w = sanim.Writer.new(alloc)
+    first.save(&w, "crane")
+    swing.save(&w)
+    let bytes = w.finish()
+    var box = sanim.open(bytes, alloc) catch { return 3 }
+    var r = rig.load(&box, "crane", alloc) catch { return 4 }
+    var c = clip.load(&box, "swing", &r, alloc) catch { return 5 }
 
-    // 2. Shared asymmetric rig (root -> arm) + socket, driven by TWO players at different phases
-    var rb = ar.RigBuilder.new(alloc); defer rb.destroy()
-    let j_root = rb.add_joint("root", -1, am.Trs { t: [0.0, 0.5, 0.0], r: am.Quat.identity(), s: [1.0, 1.0, 1.0] })
-    let j_arm = rb.add_joint("arm", j_root, am.Trs { t: [1.2, 0.3, -0.4], r: am.Quat.identity(), s: [1.0, 1.0, 1.0] })
-    rb.add_socket("tool_tip", j_arm, am.Trs { t: [0.2, -0.1, 0.3], r: am.Quat.identity(), s: [1.0, 1.0, 1.0] })
-    var rig = rb.build(alloc) catch { return 4 }
-    defer rig.destroy()
+    // Two cranes, one half a second behind the other.
+    var (one, two) = (player.Player.new(alloc, &r), player.Player.new(alloc, &r))
+    one.play(&c, 0.0)
+    two.play(&c, 0.0)
+    var horns = 0
+    loop i in 0..150 {
+        _ = one.step(0.01)
+        var told = one.events()
+        loop e in told { if e.event.marker.name == "horn" { horns += 1 } }
+        if i >= 50 { _ = two.step(0.01) }
+    }
+    if horns != 1 || math.abs(one.at() - 1.5) > 1e-9 || math.abs(two.at() - 1.0) > 1e-9 { return 6 }
 
-    // Clip translates root +2m along +Z and rotates root +90 deg Y over 1s
-    var cb_rig = ac.ClipBuilder.new(alloc, 2)
-    let rts = [0.0, 1.0]
-    let rtv = [0.0, 0.5, 0.0,  0.0, 0.5, 2.0]
-    let q0 = am.Quat.identity()
-    let q1 = am.Quat.from_axis_angle([0.0, 1.0, 0.0], am.PI * 0.5)
-    let rrv = [q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w]
-    _ = cb_rig.add_translation(j_root as u32, ac.Interp.Linear, rts[0..2], rtv[0..6])
-    _ = cb_rig.add_rotation(j_root as u32, ac.Interp.Linear, rts[0..2], rrv[0..8])
-    cb_rig.set_duration(1.0)
-    var c_rig = cb_rig.build() catch { return 5 }
-    defer c_rig.free()
+    var p = pose.Pose.new(alloc, &r)
+    var m = pose.Model.new(alloc, &r)
+    two.pose(&p)
+    p.to_model(&r, &m)
+    // Halfway: the mast turned by 45 degrees, the jib lifted by 15.
+    let hook = r.socket("hook")
+    if hook == null { return 7 }
+    let load = m.socket(&r.sockets[hook])[3].xyz
+    let (s, z) = (math.sin(math.PI as f32 / 12.0), math.cos(math.PI as f32 / 12.0))
+    let (out, high) = (3.0 * z + 0.5 * s, 2.5 + 3.0 * s - 0.5 * z)
+    let d = math.sqrt(0.5 as f32)
+    if math.distance(load, [out * d, high, out * d]) > 2e-3 { return 8 }
 
-    var pose_a = ar.Pose.new(alloc, &rig); defer pose_a.destroy()
-    var pose_b = ar.Pose.new(alloc, &rig); defer pose_b.destroy()
-    var cur_a = ac.Cursor.new(alloc); defer cur_a.free(); cur_a.prepare(&c_rig)
-    var cur_b = ac.Cursor.new(alloc); defer cur_b.free(); cur_b.prepare(&c_rig)
-
-    // Instance A at t=0.0, Instance B at t=1.0
-    ar.sample_clip_to_pose(&c_rig, &rig, &cur_a, 0.0, &pose_a); pose_a.eval_globals(&rig)
-    ar.sample_clip_to_pose(&c_rig, &rig, &cur_b, 1.0, &pose_b); pose_b.eval_globals(&rig)
-
-    // Hand-computed asymmetric socket check (exposes transpose / axis flip errors immediately!):
-    // At t=0: socket = (0,0.5,0) + (1.2,0.3,-0.4) + (0.2,-0.1,0.3) = (1.4, 0.7, -0.1)
-    // At t=1: root at (0,0.5,2.0), rotY(+90) maps local (1.4, 0.2, -0.1) -> (-0.1, 0.2, -1.4)
-    //         socket world = (-0.1, 0.7, 0.6)
-    let sock_a = math.mul(pose_a.socket_global(&rig, 0), [0.0, 0.0, 0.0, 1.0]).xyz
-    let sock_b = math.mul(pose_b.socket_global(&rig, 0), [0.0, 0.0, 0.0, 1.0]).xyz
-    if !near_v3(sock_a, [1.4, 0.7, -0.1], 1e-5) { return 6 }
-    if !near_v3(sock_b, [-0.1, 0.7, 0.6], 1e-5) { return 7 }
-
-    // 3. Column-major f32 skin palette matches row-major Mat4 on asymmetric point
-    var pal_m = [math.identity[f64, 4](); 2]
-    var pal_f = [[0.0 as f32; 16]; 2]
-    _ = pose_b.compute_skin_palette(&rig, math.identity[f64, 4](), pal_m[0..2])
-    _ = pose_b.compute_skin_palette_col_f32(&rig, math.identity[f64, 4](), pal_f[0..2])
-    let test_pt = [1.4, 0.7, -0.1]
-    let p_row = math.mul(pal_m[1], [test_pt.x, test_pt.y, test_pt.z, 1.0]).xyz
-    let p_col = am.col_f32_transform_point(pal_f[1], test_pt)
-    if !near_v3(p_row, [-0.1, 0.7, 0.6], 1e-5) { return 8 }
-    if !near_v3(p_col, [-0.1, 0.7, 0.6], 1e-4) { return 9 }
-
-    // 4. Root motion extraction
-    let cfg = rm.RootConfig { root_target: j_root as u32, extract_xz: true, extract_y: false, extract_yaw: true }
-    let d_rm = rm.extract_segment(&c_rig, cfg, rig.joints.ptr[0].rest, 0.0, 1.0)
-    if !near(d_rm.delta_pos.z, 2.0, 1e-5) || !near(d_rm.delta_yaw, am.PI * 0.5, 1e-3) { return 10 }
-
-    io.println("CONSUMER_OK valve_event=55 sock_a=(1.4,0.7,-0.1) sock_b=(-0.1,0.7,0.6) rm_dz=2.0")
+    // What a mesh is drawn with takes a point at the tip at rest to where the tip is.
+    let palette = rig.many(alloc, 3, [[0.0 as f32; 4]; 3])
+    m.palette(&r.skins[0], palette)
+    let point: [4]f32 = [0.0, 2.5, 3.0, 1.0]
+    let drawn = [math.dot(palette[2][0], point), math.dot(palette[2][1], point), math.dot(palette[2][2], point)]
+    if math.distance(drawn, m.at[2][3].xyz) > 1e-5 { return 9 }
+    io.println("anim_consumer: a crane was made, saved, loaded, played twice at once and drawn")
     return 0
 }

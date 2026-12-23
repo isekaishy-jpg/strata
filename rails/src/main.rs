@@ -69,9 +69,22 @@ impl Capture {
     }
 }
 
-/// A name or path as a command line needs it: quoted when it holds a space or a quote.
+/// `s` as one word of a command line, as Windows' programs read it: a `\` before a quote is doubled,
+/// and so is one before the quote that ends it.
 fn quoted(s: &str) -> String {
-    if s.is_empty() || s.contains([' ', '"', '\t']) { format!("\"{}\"", s.replace('"', "\\\"")) } else { s.to_string() }
+    if !s.is_empty() && !s.contains([' ', '"', '\t']) {
+        return s.to_string();
+    }
+    let mut out = String::from("\"");
+    let mut before = 0;
+    for c in s.chars() {
+        if c == '"' {
+            out.push_str(&"\\".repeat(before + 1));
+        }
+        before = if c == '\\' { before + 1 } else { 0 };
+        out.push(c);
+    }
+    out + &"\\".repeat(before) + "\""
 }
 
 /// The run of a program or a test as the report tells it.
@@ -247,6 +260,7 @@ fn exact_check(file: &Path, request: &Request, threads: bool) -> Result<(), Stri
                     ("STRATA_TEST_TEMP".into(), temp.display().to_string()),
                 ],
                 stdin: Some(format!("{i}\n").into_bytes()),
+                heard: Rc::default(),
                 cwd: Some(root.display().to_string()),
             };
             let replay = |order: &str| format!("strata rails {flags}{order} --test {} {}", quoted(&t.0), quoted(&shown));
@@ -361,15 +375,17 @@ fn run_file(file: &Path, request: &Request, can: &[Check]) -> Result<(), ()> {
         return Err(());
     }
     // `threads` is `memory` with threads: it runs instead, not as well. Both run on the compiled
-    // engine (M334, M339) unless the exact one is asked for: `--exact`, `full`, or an order of
-    // threads to replay or try (`--seed`, `--exhaustive`), which only the exact engine has.
-    let on_exact = request.exact || request.level == Some(Level::Full) || request.seed.is_some() || request.exhaustive;
+    // engine (M334, M339) unless the exact one is asked for: `--exact`, `full`, or by what only the
+    // exact engine has: an order of threads to replay or try (`--seed`, `--exhaustive`), an empty host
+    // (`--isolate`), casts refused (`--strict`) and foreign calls made for real (`--native-calls`).
+    let only_exact = request.seed.is_some() || request.exhaustive || request.isolate || request.strict || request.native_calls;
+    let on_exact = request.exact || request.level == Some(Level::Full) || only_exact;
     let threads = can.contains(&Check::Threads);
     let exact = if !on_exact { None } else if threads { Some(true) } else { can.contains(&Check::Memory).then_some(false) };
     if !on_exact && (threads || can.contains(&Check::Memory)) {
         let shown = strata::locate::display(file);
         let (engine, name) = if threads { (native::Engine::Threads, "threads") } else { (native::Engine::Memory, "memory") };
-        match native::check(file, request.test.clone(), &request.args, &shown, engine) {
+        match native::check(file, request.test.clone(), &request.args, &shown, engine, request.json) {
             Ok(runs) if request.json => println!("{}", report::json(&shown, &[name], &runs)),
             Ok(runs) => report::print(name, &runs),
             Err(message) => {
@@ -421,7 +437,7 @@ fn run_file(file: &Path, request: &Request, can: &[Check]) -> Result<(), ()> {
     }
     if can.contains(&Check::Native) {
         let shown = strata::locate::display(file);
-        match native::check(file, request.test.clone(), &request.args, &shown, native::Engine::Native) {
+        match native::check(file, request.test.clone(), &request.args, &shown, native::Engine::Native, request.json) {
             Ok(runs) if request.json => println!("{}", report::json(&shown, &["native"], &runs)),
             Ok(runs) => report::print("native", &runs),
             Err(message) => {

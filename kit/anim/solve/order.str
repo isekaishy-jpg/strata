@@ -1,0 +1,481 @@
+//! All solvers that a setup names, made at once and run in one order: for tools, for characters that come as files, and for a
+//! first try. A game that knows its characters calls the solvers it wants by themselves, and has no others in it.
+//!
+//!     var solvers = try order.Order.new(&hero, alloc, true, &bad)       // `hero` is a `setup.Bound`
+//!     // Each frame, after the pose and its model:
+//!     solvers.asks(&b, stand, rays[..])
+//!     solvers.run(&b, order.Given { stand, hits: hits[..], look: ball }, dt)
+//!
+//! The order: constraints on helpers, which place goals; the feet; what looks, since it turns the chest that the arms hang
+//! from; limbs; chains; constraints on the body, which share out twists; what is driven by all that; and what swings, last.
+//! Each sees what those before it did. A section `order` with a row `run` changes it: `run Helpers Limb Feet Aim`.
+//!
+//! The sections it reads, by name: `constraint` (`joint`, `does`, and the fields of that kind; `weight` and `by`, a channel),
+//! `feet` (`hips`, and those of `foot.How`) with a `leg` for each foot, `limb` (`two_bone.Limb` and `How`), `chain` (`root`,
+//! `end`, and `chain.How`), and `aim` (`joints`, `shares`, `from`, `half_life`, and `aim.How`). A limb and a chain follow a
+//! joint named `goal` if they have one, a limb bends to one named `toward`; `by` is a channel with how much. A `spring` has the
+//! fields of `spring.Strand`, and `meets` with its colliders' names; `under`, instead of `joints`, has all branches under a
+//! joint swing alike. A `driver` turns the angle of a `joint` about an `axis`, `from` one `to` another, into a channel: `into`.
+//! A `collider` has the fields of `spring.Collider`, and `springs` those of `spring.How`.
+
+use std.fmt
+use std.math
+use std.mem
+use std.vec
+use kit.math.quat
+use kit.math.shape
+use kit.math.spring
+use kit.math.trs
+use kit.anim.lines
+use kit.anim.rig
+use kit.anim.setup
+use kit.anim.solve
+use kit.anim.solve.aim
+use kit.anim.solve.chain
+use kit.anim.solve.constraint
+use kit.anim.solve.driver
+use kit.anim.solve.foot
+use kit.anim.solve.spring as swing
+use kit.anim.solve.two_bone
+
+let NONE: rig.Joint = -1 as rig.Joint
+
+/// What a limb, a chain or an aim goes by: a joint, or what the program sets here before each `run`, which counts for more.
+up type Follow = { goal: rig.Joint = -1 as rig.Joint, toward: rig.Joint = -1 as rig.Joint, by: str = "", weight: f32 = 1.0, turned: f32 = 0.0 }
+
+/// Where something is to be, for one of those that go by a name.
+up type Limb = { name: str, bone: two_bone.TwoBone, how: two_bone.How, follow: Follow, channel: i64, goal: ?solve.Goal = null, miss: f32 = 0.0 }
+up type Chain = { name: str, chain: chain.Chain, how: chain.How, follow: Follow, channel: i64, goal: ?solve.Goal = null, miss: f32 = 0.0 }
+up type Look = { name: str, aim: aim.Aim, how: aim.How, follow: Follow, channel: i64, at: ?[3]f32 = null, miss: f32 = 0.0 }
+
+up type Step: u8 = | Helpers | Feet | Aim | Limb | Chain | Constraint | Driver | Spring
+
+up type Order = {
+    steps: []Step,
+    helpers: constraint.Set,
+    feet: ?foot.Feet,
+    foot_how: foot.How,
+    limbs: []Limb,
+    chains: []Chain,
+    aims: []Look,
+    body: constraint.Set,
+    drivers: []driver.Curve,
+    springs: ?swing.Springs,
+    spring_how: swing.How,
+    memory: *mem.Arena,
+}
+
+/// What the world gives in a frame. `hits` are what the lines of `asks` met, and `look` is where all look that nothing else is
+/// said of, in the model. `wind` counts for more than the setup's.
+up type Given = { stand: trs.Trs[f64] = trs.Trs[f64] { at: [0.0; 3], turn: quat.Quat[f64] { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }, size: [1.0; 3] }, hits: ?[]?foot.Hit = null, look: ?[3]f32 = null, wind: ?[3]f32 = null }
+
+type Feet = { hips: rig.Joint = -1 as rig.Joint }
+type Ends = { root: rig.Joint = -1 as rig.Joint, end: rig.Joint = -1 as rig.Joint }
+type Looks = { joints: []rig.Joint, shares: []f32, from: [3]f32 = [0.0; 3], axis: ?[3]f32 = null, half_life: f64 = 0.08 }
+type Hangs = { under: rig.Joint = -1 as rig.Joint, meets: []str }
+type Drives = { joint: rig.Joint = -1 as rig.Joint, axis: [3]f32 = [0.0; 3], from: [2]f32 = [0.0, 1.5707964], to: [2]f32 = [0.0, 1.0], into: str = "" }
+type Runs = { run: []Step }
+type Tie = { joint: rig.Joint = -1 as rig.Joint, does: str = "", weight: f32 = 1.0, by: str = "" }
+
+fn say_solve(e: solve.SolveErr, out: *fmt.StringBuilder) {
+    match e {
+        NotUnder(name) => { if name.len == 0 { fmt.write(out, "one of its joints is not said") } else { fmt.write(out, "it is not under the joint before it: {}", name) } }
+        NoLength(name) => { fmt.write(out, "it is where the joint before it is: {}", name) }
+        Straight(name) => { fmt.write(out, "it is straight at rest, and `bends` does not say which way it goes: {}", name) }
+        Uneven => { fmt.write(out, "it needs as many shares as joints, and one at the least") }
+    }
+}
+
+up fn Order.free(o: *Order) {
+    if o.springs != null { (&o.springs as *swing.Springs).free() }
+    rig.disown(o.memory)
+}
+
+/// Makes what the setup names. What is wrong is told in `bad`, with its lines, and then nothing is made; and so is every row of
+/// the setup that nobody read, if `all` is asked: then a program must have read its own sections before.
+up fn Order.new(b: *setup.Bound, alloc: mem.Allocator, all: bool, bad: *lines.Faults) -> Order ! setup.SetupErr {
+    let before = bad.all.len
+    let m = rig.own(alloc)
+    let scratch = rig.own(alloc)
+    defer rig.disown(scratch)
+    let r = b.rig
+    let told = fn(bad: *lines.Faults, scratch: mem.Allocator, line: i32, e: solve.SolveErr) {
+        var out = fmt.StringBuilder.new(scratch)
+        say_solve(e, &out)
+        bad.add(line, 0, out.as_str())
+    }
+    let channel = fn(r: *rig.Rig, bad: *lines.Faults, scratch: mem.Allocator, line: i32, name: str) -> i64 {
+        if name.len == 0 { return -1 }
+        let c = r.channel(name)
+        if c != null { return c }
+        let says = fmt.format(scratch, "the rig has no channel of this name: {}", name)
+        bad.add(line, 0, says)
+        return -1
+    }
+    var limbs = vec.Vec.new[Limb](scratch)
+    var chains = vec.Vec.new[Chain](scratch)
+    var aims = vec.Vec.new[Look](scratch)
+    var legs = vec.Vec.new[foot.Leg](scratch)
+    var (helpers, body) = (vec.Vec.new[constraint.Constraint](scratch), vec.Vec.new[constraint.Constraint](scratch))
+    var (helper_line, body_line, feet_line) = (0 as i32, 0 as i32, 0 as i32)
+    var (hips, foot_how) = (NONE, foot.How {})
+    var steps = vec.Vec.new[Step](scratch)
+    var drivers = vec.Vec.new[driver.Curve](scratch)
+    var (colliders, called) = (vec.Vec.new[swing.Collider](scratch), vec.Vec.new[str](scratch))
+    var (strands, spring_line, spring_how) = (vec.Vec.new[swing.Strand](scratch), 0 as i32, swing.How {})
+    loop x in b.setup.sections {
+        if x.kind != "collider" { continue }
+        colliders.push(b.read("collider", x.name, swing.Collider {}, bad))
+        called.push(x.name)
+    }
+    loop x in b.setup.sections {
+        let follow = if x.kind == "limb" || x.kind == "chain" || x.kind == "aim" { b.read(x.kind, x.name, Follow {}, bad) } else { Follow {} }
+        let by = channel(r, bad, scratch, x.line, follow.by)
+        if x.kind == "limb" {
+            let l = b.read("limb", x.name, two_bone.Limb { root: NONE, middle: NONE, end: NONE }, bad)
+            let how = b.read("limb", x.name, two_bone.How {}, bad)
+            let made = two_bone.TwoBone.new(r, l) catch |e| {
+                told(bad, scratch, x.line, e)
+                continue
+            }
+            limbs.push(Limb { name: rig.kept_text(m, x.name), bone: made, how, follow, channel: by })
+        }
+        if x.kind == "leg" {
+            if legs.len == 0 { feet_line = x.line }
+            legs.push(b.read("leg", x.name, foot.Leg { root: NONE, middle: NONE, end: NONE }, bad))
+        }
+        if x.kind == "feet" {
+            hips = b.read("feet", x.name, Feet {}, bad).hips
+            foot_how = b.read("feet", x.name, foot.How {}, bad)
+        }
+        if x.kind == "chain" {
+            let ends = b.read("chain", x.name, Ends {}, bad)
+            let how = b.read("chain", x.name, chain.How {}, bad)
+            var made = chain.Chain.new(m, r, ends.root, ends.end) catch |e| {
+                told(bad, scratch, x.line, e)
+                continue
+            }
+            loop i in 0..made.joints.len - 1 { made.limits[i] = b.limits[made.joints[i] as i64] }
+            chains.push(Chain { name: rig.kept_text(m, x.name), chain: made, how, follow, channel: by })
+        }
+        if x.kind == "aim" {
+            let l = b.read("aim", x.name, Looks { joints: rig.many(m, 0, NONE), shares: rig.many(m, 0, 0.0 as f32) }, bad)
+            var how = b.read("aim", x.name, aim.How {}, bad)
+            how.follow = spring.Soft { half_life: l.half_life }
+            var made = aim.Aim.new(m, r, l.joints, l.shares) catch |e| {
+                told(bad, scratch, x.line, e)
+                continue
+            }
+            made.from = l.from
+            let axis = l.axis
+            if axis != null { made.axis = math.normalize(axis) }
+            loop i, j in made.joints { made.limits[i] = b.limits[j as i64] }
+            aims.push(Look { name: rig.kept_text(m, x.name), aim: made, how, follow, channel: by })
+        }
+        if x.kind == "constraint" {
+            let tie = b.read("constraint", x.name, Tie {}, bad)
+            var does: ?constraint.Does = null
+            let here = "constraint"
+            if tie.does == "Copy" { does = constraint.Does.Copy(b.read(here, x.name, constraint.Copy { of: NONE }, bad)) }
+            if tie.does == "Parent" { does = constraint.Does.Parent(b.read(here, x.name, constraint.Parent { of: NONE }, bad)) }
+            if tie.does == "Twist" { does = constraint.Does.Twist(b.read(here, x.name, constraint.Twist { axis: [0.0; 3], share: 0.5 }, bad)) }
+            if tie.does == "Aim" { does = constraint.Does.Aim(b.read(here, x.name, constraint.Aim { at: NONE, axis: [0.0; 3] }, bad)) }
+            if tie.does == "Lag" { does = constraint.Does.Lag(b.read(here, x.name, constraint.Lag {}, bad)) }
+            if tie.does == "Within" { does = constraint.Does.Within(b.read(here, x.name, constraint.Within { lo: [0.0; 3], hi: [0.0; 3] }, bad)) }
+            if tie.does == "Near" { does = constraint.Does.Near(b.read(here, x.name, constraint.Near { of: NONE, most: 0.0 }, bad)) }
+            if tie.does == "Floor" { does = constraint.Does.Floor(b.read(here, x.name, constraint.Floor { normal: r.axes.above.unit[f32](), offset: 0.0 }, bad)) }
+            if tie.does == "Stretch" { does = constraint.Does.Stretch(b.read(here, x.name, constraint.Stretch { to: NONE, axis: [0.0; 3], long: 0.0 }, bad)) }
+            if tie.does == "Pivot" { does = constraint.Does.Pivot(b.read(here, x.name, constraint.Pivot { axis: [0.0; 3], ahead: [0.0; 3], behind: [0.0; 3] }, bad)) }
+            if tie.does == "Between" { does = constraint.Does.Between(b.read(here, x.name, constraint.Between { a: NONE, b: NONE }, bad)) }
+            if does == null || !solve.has(r, tie.joint) {
+                bad.add(x.line, 0, if does == null { "`does` belongs in it, with Copy, Parent, Twist, Aim, Lag, Within, Near, Floor, Stretch, Pivot or Between" } else { "its joint is not said" })
+                continue
+            }
+            let c = constraint.Constraint { joint: tie.joint, does, weight: tie.weight, channel: channel(r, bad, scratch, x.line, tie.by) }
+            if r.uses[tie.joint as i64] == rig.Use.Helper {
+                helpers.push(c)
+                helper_line = x.line
+            } else {
+                body.push(c)
+                body_line = x.line
+            }
+        }
+        if x.kind == "springs" { spring_how = b.read("springs", x.name, swing.How {}, bad) }
+        if x.kind == "spring" {
+            spring_line = x.line
+            let hangs = b.read("spring", x.name, Hangs { meets: rig.many(scratch, 0, "") }, bad)
+            var one = b.read("spring", x.name, swing.Strand { joints: rig.many(scratch, 0, NONE), against: rig.many(scratch, hangs.meets.len, 0 as i32) }, bad)
+            loop i, name in hangs.meets {
+                var found = false
+                loop k, c in called.slice() {
+                    if c == name {
+                        one.against[i] = k as i32
+                        found = true
+                    }
+                }
+                if !found { bad.add(x.line, 0, fmt.format(scratch, "there is no collider of this name: {}", name)) }
+            }
+            if hangs.under as i64 >= 0 { strands.extend(swing.under(scratch, r, hangs.under, one)) } else { strands.push(one) }
+        }
+        if x.kind == "driver" {
+            let d = b.read("driver", x.name, Drives {}, bad)
+            let into = channel(r, bad, scratch, x.line, d.into)
+            if d.joint as i64 < 0 || d.axis == [0.0 as f32; 3] || d.into.len == 0 { bad.add(x.line, 0, "a driver needs a joint, an axis and the channel it goes into") } else { drivers.push(driver.Curve { joint: d.joint, axis: d.axis, from: d.from, to: d.to, channel: into as i32 }) }
+        }
+        if x.kind == "order" {
+            let run = b.read("order", x.name, Runs { run: rig.many(m, 0, Step.Aim) }, bad)
+            loop s in run.run { steps.push(s) }
+        }
+    }
+    if steps.len == 0 { loop s in Step { steps.push(s) } }
+    let ties = fn(m: mem.Allocator, r: *rig.Rig, all: []constraint.Constraint, line: i32, bad: *lines.Faults, scratch: mem.Allocator) -> constraint.Set {
+        return constraint.Set.new(m, r, all) catch |e| {
+            let says = match e { Round(name) => fmt.format(scratch, "it goes by itself, or by what goes by it: {}", name) Wrong(name) => fmt.format(scratch, "what it goes by is not said, or is not where it must be: {}", name) }
+            bad.add(line, 0, says)
+            constraint.Set.new(m, r, all[0..0]) catch { unreachable() }
+        }
+    }
+    let set = ties(m, r, helpers.slice(), helper_line, bad, scratch)
+    let rest = ties(m, r, body.slice(), body_line, bad, scratch)
+    var feet: ?foot.Feet = null
+    if legs.len > 0 {
+        let made = foot.Feet.new(m, r, hips, legs.slice()) catch |e| {
+            told(bad, scratch, feet_line, e)
+            foot.Feet { feet: mem.view(mem.alloc_array[foot.Foot](m, 1), 0), hips }
+        }
+        feet = made
+    }
+    var springs: ?swing.Springs = null
+    if strands.len > 0 {
+        var made = swing.Springs.new(m, r, strands.slice(), colliders.slice()) catch |e| {
+            told(bad, scratch, spring_line, e)
+            swing.Springs.new(m, r, strands.slice()[0..0], colliders.slice()[0..0]) catch { unreachable() }
+        }
+        rig.copy(made.limits, b.limits)
+        springs = made
+    }
+    if all { b.unread(bad) }
+    if bad.all.len > before {
+        if springs != null { (&springs as *swing.Springs).free() }
+        rig.disown(m)
+        return err(setup.SetupErr.Wrong)
+    }
+    return ok(Order {
+        steps: rig.kept(m, steps.slice()), helpers: set, feet, foot_how, limbs: rig.kept(m, limbs.slice()), chains: rig.kept(m, chains.slice()), aims: rig.kept(m, aims.slice()), body: rest, drivers: rig.kept(m, drivers.slice()), springs, spring_how, memory: m,
+    })
+}
+
+/// How many lines `asks` gives.
+up fn Order.feet_count(o: *Order) -> i64 {
+    let f = o.feet
+    return if f != null { f.feet.len } else { 0 }
+}
+/// The lines to cast for the feet, in the world.
+up fn Order.asks(o: *Order, b: *solve.Body, stand: trs.Trs[f64], out: []shape.Line[f64, 3]) { if o.feet != null { (&o.feet as *foot.Feet).asks(b, stand, o.foot_how, out) } }
+
+up fn Order.limb(o: *Order, name: str) -> ?*Limb {
+    loop i in 0..o.limbs.len { if o.limbs[i].name == name { return &o.limbs[i] } }
+    return null
+}
+up fn Order.chain(o: *Order, name: str) -> ?*Chain {
+    loop i in 0..o.chains.len { if o.chains[i].name == name { return &o.chains[i] } }
+    return null
+}
+up fn Order.aim(o: *Order, name: str) -> ?*Look {
+    loop i in 0..o.aims.len { if o.aims[i].name == name { return &o.aims[i] } }
+    return null
+}
+
+/// Forgets what came before: after a cut or a leap.
+up fn Order.reset(o: *Order) {
+    o.helpers.reset()
+    o.body.reset()
+    if o.feet != null { (&o.feet as *foot.Feet).reset() }
+    loop i in 0..o.aims.len { o.aims[i].aim.reset() }
+    if o.springs != null { (&o.springs as *swing.Springs).reset() }
+}
+
+/// Runs them all, `dt` seconds after the last time.
+up fn Order.run(o: *Order, b: *solve.Body, given: Given, dt: f64) {
+    // What one goes by: what the program set, or a joint.
+    let goal_of = fn(b: *solve.Body, set: ?solve.Goal, f: *Follow, channel: i64) -> ?solve.Goal {
+        let much = math.clamp(f.weight * (if channel >= 0 { b.pose.channels[channel] } else { 1.0 }), 0.0, 1.0)
+        if set != null { return set }
+        if f.goal as i64 < 0 || !(much > 0.0) { return null }
+        return solve.Goal { at: b.at(f.goal), turn: b.turn_of(f.goal), place: much, turned: much * f.turned }
+    }
+    loop s in o.steps {
+        match s {
+            Helpers => { o.helpers.run(b, dt) }
+            Constraint => { o.body.run(b, dt) }
+            Driver => { loop i in 0..o.drivers.len { o.drivers[i].run(b.rig, b.pose) } }
+            Spring => {
+                var how = o.spring_how
+                let wind = given.wind
+                if wind != null { how.wind = wind }
+                if o.springs != null { (&o.springs as *swing.Springs).run(b, given.stand, how, dt) }
+            }
+            Feet => {
+                let hits = given.hits
+                if o.feet != null && hits != null { (&o.feet as *foot.Feet).solve(b, given.stand, hits, o.foot_how, dt) }
+            }
+            Limb => { loop i in 0..o.limbs.len {
+                let l = &o.limbs[i]
+                let g = goal_of(b, l.goal, &l.follow, l.channel)
+                if g == null { continue }
+                var how = l.how
+                if l.follow.toward as i64 >= 0 { how.hint = two_bone.Hint.At(b.at(l.follow.toward)) }
+                var goal = g
+                l.miss = l.bone.solve(b, &goal, how)
+            } }
+            Chain => { loop i in 0..o.chains.len {
+                let c = &o.chains[i]
+                let g = goal_of(b, c.goal, &c.follow, c.channel)
+                if g == null { continue }
+                var goal = g
+                c.miss = c.chain.solve(b, &goal, c.how)
+            } }
+            Aim => { loop i in 0..o.aims.len {
+                let a = &o.aims[i]
+                var how = a.how
+                how.weight *= a.follow.weight * (if a.channel >= 0 { b.pose.channels[a.channel] } else { 1.0 })
+                let own = a.at
+                let all = given.look
+                if own != null { a.miss = a.aim.solve(b, own, how, dt) } else if a.follow.goal as i64 >= 0 { a.miss = a.aim.solve(b, b.at(a.follow.goal), how, dt) } else if all != null { a.miss = a.aim.solve(b, all, how, dt) }
+            } }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use kit.math.axes
+test use kit.anim.pose
+test use kit.tests.anim_stage as stage
+
+test "a person's first setup is guessed, makes all its solvers, and they do their work together" {
+    let m = rig.own(&testing.alloc)
+    defer rig.disown(m)
+    loop seed in 0..5 {
+        var s = stage.Stage.person(&testing.alloc, seed as u64, 1.0, 1.0, if seed % 2 == 0 { axes.HOME } else { axes.BLENDER })
+        defer s.free()
+        var bad = lines.Faults.new(m)
+        defer bad.free()
+        let first = setup.guess(&s.rig, m)
+        var hero = setup.bind(&first, &s.rig, m, &bad) catch { panic("it is of this rig") }
+        defer hero.free()
+        var o = Order.new(&hero, &testing.alloc, true, &bad) catch {
+            var out = fmt.StringBuilder.new(m)
+            bad.write(&out)
+            fmt.println("{}", out.as_str())
+            panic("all of it can be made")
+        }
+        defer o.free()
+        assert(o.feet_count() == 2 && o.limbs.len == 2 && o.aims.len == 1)
+        var b = s.body()
+        let (above, ahead) = (s.rig.axes.above.unit[f32](), s.rig.axes.ahead.unit[f32]())
+        let arm = o.limb("left_arm")
+        if arm == null { panic("it is there") }
+        let (hand, head) = (arm.bone.limb.end, o.aims[0].aim.joints[2])
+        let reach = b.at(hand) + (ahead * 0.25 - above * 0.1 + s.rig.axes.right.unit[f32]() * 0.2)
+        arm.goal = solve.Goal { at: reach }
+        // The ground is a hand lower than the character stands.
+        let up_ = [above.x as f64, above.y as f64, above.z as f64]
+        let ground = foot.Hit { at: up_ * -0.1, normal: up_ }
+        let hits: [2]?foot.Hit = [ground, ground]
+        let look = b.at(head) + (ahead + above * 0.5) * 3.0
+        o.run(&b, Given { hits: hits[..], look }, 0.0)
+        assert(math.distance(b.at(hand), reach) < 1e-3 && o.aims[0].miss < 5e-3)
+        let feet = o.feet
+        if feet == null { panic("they are there") }
+        loop f in feet.feet { assert(f.planted && math.abs(math.dot(b.at(f.bone.limb.end), above) - (0.08 - 0.1)) < 2e-3) }
+    }
+}
+
+test "springs, their colliders and their limits come from the setup" {
+    let m = rig.own(&testing.alloc)
+    defer rig.disown(m)
+    var s = stage.Stage.person(&testing.alloc, 0, 1.0, 1.0, axes.HOME)
+    defer s.free()
+    var bad = lines.Faults.new(m)
+    defer bad.free()
+    let source = "setup x\ncollider leg\n    joint LeftUpLeg\n    to 0 -0.4 0\n    radius 0.09\nspring pouch\n    under LeftPouch\n    tip 0 0 0.1\n    stiffness 0\n    gravity 1\n    meets leg\nspring arm\n    joints LeftForeArm LeftHand\n    gravity 0.5 0.2\nlimit LeftForeArm\n    cone 5deg\nsprings\n    wind 0 0 2\n"
+    let own = setup.read(source, m, &bad) catch { panic("it can be read") }
+    var hero = setup.bind(&own, &s.rig, m, &bad) catch { panic("its joints are there") }
+    defer hero.free()
+    var o = Order.new(&hero, &testing.alloc, true, &bad) catch {
+        var out = fmt.StringBuilder.new(m)
+        bad.write(&out)
+        fmt.println("{}", out.as_str())
+        panic("all of it can be made")
+    }
+    defer o.free()
+    var b = s.body()
+    let (pouch, arm) = (s.rig.find("LeftPouch"), s.rig.find("LeftForeArm"))
+    if pouch == null || arm == null { panic("they are there") }
+    loop _ in 0..300 {
+        s.pose.rest(&s.rig)
+        b.renew()
+        o.run(&b, Given {}, 1.0 / 60.0)
+    }
+    // The wind blows it ahead; the arm cannot go far.
+    let to = b.turn_of(pouch).rotate([0.0 as f32, 0.0, 1.0])
+    assert(math.distance(to, math.normalize([0.0 as f32, -1.0, 2.0])) < 0.02)
+    assert(math.abs(s.pose.get(arm).turn.angle(rig.one(s.rig.rest, arm).turn) - 5.0 * math.PI as f32 / 180.0) < 0.01)
+    o.run(&b, Given { wind: [0.0, 0.0, 0.0] }, 1.0 / 60.0)
+}
+
+test "what a setup leaves out or writes wrongly is told with its line" {
+    let m = rig.own(&testing.alloc)
+    defer rig.disown(m)
+    var s = stage.Stage.person(&testing.alloc, 0, 1.0, 1.0, axes.HOME)
+    defer s.free()
+    var bad = lines.Faults.new(m)
+    defer bad.free()
+    let source = "setup x\nlimb arm\n    root LeftArm\n    middle LeftForeArm\nlimb back\n    root LeftForeArm\n    middle LeftArm\n    end LeftHand\nconstraint a\n    joint Head\n    does Fly\nconstraint b\n    joint LeftArm\n    does Copy\n    of LeftHand\nchain c\n    root Hips\n    end Head\n    by wind\n    rownds 3\nmine d\n    x 1\n"
+    let own = setup.read(source, m, &bad) catch { panic("it can be read") }
+    var b = setup.bind(&own, &s.rig, m, &bad) catch { panic("its joints are there") }
+    defer b.free()
+    _ = Order.new(&b, &testing.alloc, true, &bad) catch {
+        var out = fmt.StringBuilder.new(m)
+        bad.write(&out)
+        let want = "2: one of its joints is not said\n5: it is not under the joint before it: LeftArm\n9: `does` belongs in it, with Copy, Parent, Twist, Aim, Lag, Within, Near, Floor, Stretch, Pivot or Between\n16: the rig has no channel of this name: wind\n12: it goes by itself, or by what goes by it: LeftArm\n20:5: nobody reads this: rownds of chain\n22:5: nobody reads this: x of mine\n"
+        if out.as_str() != want { fmt.println("{}", out.as_str()) }
+        assert(out.as_str() == want)
+        return
+    }
+    panic("much is wrong with it")
+}
+
+test "an elbow drives a channel from the setup" {
+    let m = rig.own(&testing.alloc)
+    defer rig.disown(m)
+    var made = rig.Builder.new(m, axes.HOME)
+    let still = trs.Trs[f32] { at: [0.0, 0.3, 0.0], turn: quat.Quat.still[f32](), size: [1.0; 3] }
+    let arm = made.joint("arm", -1, still)
+    _ = made.joint("fore", arm, still)
+    _ = made.channel("bulge", 0.0)
+    var r = try made.finish(m)
+    defer r.free()
+    var bad = lines.Faults.new(m)
+    defer bad.free()
+    let own = setup.read("setup x\ndriver bulge\n    joint fore\n    axis 1 0 0\n    from 0 90deg\n    to 0.5 1\n    into bulge\n", m, &bad) catch { panic("it can be read") }
+    var hero = setup.bind(&own, &r, m, &bad) catch { panic("its joints are there") }
+    defer hero.free()
+    var o = Order.new(&hero, &testing.alloc, true, &bad) catch {
+        var out = fmt.StringBuilder.new(m)
+        bad.write(&out)
+        fmt.println("{}", out.as_str())
+        panic("all of it can be made")
+    }
+    defer o.free()
+    var (p, model) = (pose.Pose.new(m, &r), pose.Model.new(m, &r))
+    rig.put_turn(p.joints, 1 as rig.Joint, quat.Quat.exp([math.PI as f32 / 4.0, 0.0, 0.0]))
+    var b = solve.Body { rig: &r, pose: &p, model: &model }
+    b.renew()
+    o.run(&b, Given {}, 0.01)
+    assert(math.abs(p.channels[0] - 0.75) < 1e-4)
+}

@@ -1051,11 +1051,11 @@ Found in a full review for bugs and plain performance problems, 2026-12-11
 
 - [x] **414.** `kit.anim.ik` misses its target when a joint above the chain is scaled, as the 0.01 of many exported rigs is. An arm under a parent scaled 0.01 and turned a quarter about X ends 0.169 m from a target it can reach; with the same parent unscaled it reaches it. `apply_world_delta_rot` takes the parent's rotation with `Quat.from_mat4`, which wants a matrix with no scale. `solve_aim`, `solve_two_bone` and `solve_fabrik` all go through it.
   - *Note:* found 2026-12-22 while the kits were gone over with the user.
-  - *Fixed:* 2026-12-22. The turn of the axes a joint stands in is the product of the turns above it, with a half turn for a mirrored scale, and is never taken out of a matrix. Test: two bones, a chain and an aim under 36 pairs of scaled, turned and mirrored parents, each reaching its target.
+  - *Fixed:* 2026-12-22. The turn of the axes a joint stands in is the product of the turns above it, with a half turn for a mirrored scale, and is never taken out of a matrix. Test: two bones, a chain and an aim under 36 pairs of scaled, turned and mirrored parents, each reaching its target. The module is gone since 2026-12-23; `kit.anim.solve.two_bone`, `chain` and `aim` are held to the same.
 
 - [x] **415.** `kit.anim.ik` `retarget_pose` gives a wrong pose between rigs whose joints' own axes differ. Two legs in the same place at rest, one with its hip's axes turned a quarter about Z: a knee bent by 1 radian puts the feet 0.479 m apart. The change of rotation is taken in the source parent's axes and applied in the target parent's as it is, which is right only where the two agree at rest.
   - *Note:* found 2026-12-22 with 414.
-  - *Fixed:* 2026-12-22. A change is carried over as it is seen in the model at rest, and so is the root's movement. Test: 27 rigs of one leg, their joints' axes turned three ways each, every one onto every other: hip, knee and foot in the same place.
+  - *Fixed:* 2026-12-22. A change is carried over as it is seen in the model at rest, and so is the root's movement. Test: 27 rigs of one leg, their joints' axes turned three ways each, every one onto every other: hip, knee and foot in the same place. The module is gone since 2026-12-23; the first test of `kit.anim.rig.retarget` holds to the same.
 
 - [x] **416.** `kit.anim.blend` `eval_blend2d` jumps at the edge of its triangles. From (0.4, 0) on the edge between two samples to (0.4, -0.001) just outside, the first sample's weight goes from 0.6 to 1.0, since a point outside takes the nearest sample alone. It should take the nearest point of the edge.
   - *Note:* found 2026-12-22 with 414.
@@ -1323,3 +1323,216 @@ Found in a full review for bugs and plain performance problems, 2026-12-11
 - [x] **499.** **A type used by value above its definition was taken to be one byte with no fields** *(a wrong answer without a word, in every build; found by review of `src/sema.rs`)*: a record or choice may be pointed to before it is defined, and what the pointer leads to was then worked with before its size was known: `a.* == b.*` said two different records were equal, `sizeof(T)` in a generic function called with one gave 1 (and went on giving 1 to every later caller), and a tuple or a generic record holding one overlapped its fields, also in code below the definition. Inside itself a record did the same: `[](Node, i64)`, `[sizeof(Node)]u8`. Done: a value of such a type, its size, a tuple of it and a generic instance over it are refused until it is defined, with an error that says so; pointers, rows, slices and functions that take one are as before. Test: `test_bug499_a_type_not_laid_out_yet_and_bit_fields_in_a_literal`.
 
 - [x] **500.** **A record literal with bit fields worked out its values out of order, and did not stop where one does not fit** *(found by review of `src/sema.rs`)*: `R { a: f(), n: g(), b: h() }` with bit fields `a` and `b` called `g` first; a `--debug` build cut a value too large for its bits where `r.a = v` stops; and a field's default too large for its bits was taken. Done: the values are worked out in the order written, a value that does not fit stops a `--debug` build, and such a default is an error. Test: as 499.
+
+- [x] **501.** **`kit.camera`: a teleport made as its README says is drawn halfway between the two places** *(found designing the new camera kit, 2026-12-23)*: with `mot.cut()` called when the player is moved, before the tick, the README's own loop does `if cam.initialized { mot.capture(cam.eye) }` next, which makes the old place good again; moved from 0.3 to 100, the frame between shows 50.15. Called after the tick it is right, and nothing says so.
+  - *Note:* fixed, 2026-12-23, with the kit made anew: `interpolate` is gone. The program takes what is followed between two ticks, once (`kit/camera/README.md`, "Frames and ticks"), and `cut` starts a camera anew where it is. Tests: `kit/tests/camera_all.str` (no leap), and each camera's own of `cut`.
+
+- [x] **502.** **`kit.camera.stabilize` holds the eye up at a landing, by more the longer the tick** *(found the same way)*: the last part of a fall, in the tick that ends on the ground, is taken for a movement of the ground. After a fall of 3 m the eye stands 3.8 cm too high at 60 ticks a second and 0.9 cm at 240, and sinks over a tenth of a second, where the README says jumps are not delayed.
+  - *Note:* fixed, 2026-12-23: `kit.camera.eye.steady` takes the place of `stabilize`, and the tick that lands passes whole, as those in the air do. A jump and its landing are less than 1 mm off at 60 and at 240 ticks a second. Test: "a jump, a fall and a landing are not delayed" in `kit/camera/eye/steady.str`.
+
+- [x] **503.** **`kit.camera` lets through what is not a number** *(found the same way)*: `PhysicsClearance.resolve` to a place that is NaN answers `Clear` with that place; `view_ray` gives a direction of NaN; `Motion` keeps a NaN it is given; and `Stabilizer.step`, given one in its first tick, answers with an eye at 0, 0, 0, where the README says the last eye comes again and there is none.
+  - *Note:* fixed, 2026-12-23: every part of the new kit refuses them where they enter and keeps its last good state. Tests: "hard ticks" in `eye/steady.str`, and `kit/tests/camera_all.str`, which gives NaN and infinity to every camera.
+
+- [x] **504.** **`x += e` adds to the new `x` where `e` writes a whole row over it** *(found while building M444, reading `writes_memory`)*: with `fn put(t: *T, by: f32) -> f32 { t.row = [by; 8]  return by }`, `t.row[3] += put(t, 5.0)` on a row of ones gives 10 in a release build and 6 with `--debug`. The read of `x` is put just before the sum where nothing between writes memory (`reads_beside_changes`, `src/opt.rs`), and the list of what does (`writes_memory`, `src/joined.rs`) left out `WideStore`. The same in 1.10.0.
+  - *Note:* fixed, 2026-12-23: a row's store is on the list. The other lists of the kind were read: they have it, or run before rows are put together. Test: "a place added to while a row is written over it" in `tests/evaluation_order.str`.
+
+- [x] **507.** **Text taken from an optional is read from places on the stack that nothing wrote** *(a wrong answer without a word, in release builds, by the compiler as it is now being changed; 1.10.0 is right; found by `kit/tests/anim_files.str`)*: in the program below, `track` gives "" or a text of any length and place instead of "translation", and so a program that goes on with it stops or reads memory not its own. In the machine code the text and whether there is one are written at `[rsp + 48]`, the flag is asked, and then its two halves are taken from `[rsp + 40]` and `[rsp + 32]`, which no instruction writes: the two loads that should have filled them from `[rsp + 48]` are gone. Without `animation`, which is never called, or without `none`, it is right, so it hangs on what is written into what. The debug build is right.
+
+    use std.fmt
+    use std.mem
+    use kit.data.json
+    type GltfErr =
+        | Corrupt
+    type Document = {
+        root: *json.JsonVal,
+        binary: []u8,
+        alloc: mem.Allocator,
+    }
+    fn nothing[T]() -> []T {
+        let none: ?^T = null
+        return mem.view(none, 0)
+    }
+    fn items(v: ?*json.JsonVal) -> []*json.JsonVal {
+        let none: ?^*json.JsonVal = null
+        if v == null { return mem.view(none, 0) }
+        match v.* {
+            json.JsonVal.Arr(list) => { return list }
+            _ => { return mem.view(none, 0) }
+        }
+    }
+    fn list(f: *Document, name: str) -> []*json.JsonVal { return items(json.obj_get(f.root, name)) }
+    fn name(v: ?*json.JsonVal) -> str {
+        let s = json.as_str(json.obj_get(v, "name"))
+        return if s == null { "" } else { s }
+    }
+    fn open(b: []u8, folder: ?str, alloc: mem.Allocator) -> Document ! GltfErr {
+        var source = b
+        var binary = b[0..0]
+        let root = json.parse_real(source as str, alloc) catch { return err(GltfErr.Corrupt) }
+        var f = Document { root, binary, alloc }
+        return ok(f)
+    }
+    fn Document.animation(f: *Document, animation: i64) -> (str, i64) {
+        let a = f.list("animations")[animation]
+        return (name(a), items(json.obj_get(a, "channels")).len)
+    }
+    fn Document.track(f: *Document, animation: i64, track: i64) -> (i64, str, str, []f32, []f32) {
+        let a = f.list("animations")[animation]
+        let target = json.obj_get(a, "target")
+        let none: []f32 = nothing[f32]()
+        let path_ = json.as_str(json.obj_get(target, "path"))
+        let what = if path_ == null { "" } else { path_ }
+        return (0, what, "", none, none)
+    }
+    fn main() {
+        var m = mem.Arena.new(&mem.heap)
+        let b = ^"{\"asset\":{\"version\":\"2.0\"}}"[..]
+        var f = open(b, null, &m) catch { panic("open") }
+        f.root = json.parse_real("{\"animations\":[{\"target\":{\"path\":\"translation\"}}]}", &mem.heap) catch { panic("json") }
+        let (no, w, way, t, v) = f.track(0, 0)
+        fmt.println("[{}] {} {}", w, t.len, v.len)
+    }
+
+  - *Note:* found 2026-12-23, in a compiler built of the working tree at 05:00 and again at 06:50 that day.
+  - *Note:* fixed, 2026-12-23. Where one test's answer settles the next, the jump goes past it and does again what stands between (`src/opt.rs`, `thread_known_branches`); among that was the address of the place for the answer, which then was made in two places. `sroa_fn` takes such an address for one it need not look at, split the place by its other uses, and left the copy into it going to the old one. Such an address is now made at the start of the function, where it is the same, and so in one place, which `given.rs`, `once.rs` and the pass for dead stores count on as well. 1.10.0 could do it for one test, and no program is known where it did; since M442 a jump goes past several. Of 106 examples three had such an address with M442 and none has now. Test in `tests/given_functions.str`; `fuzz_ask.py` now writes chains of lookups.
+- [x] **509.** **Two things taken apart from one tuple are taken to be of the same memory** *(found building `kit.anim.skin`)*: with `fn some(a: mem.Allocator, n: i64) -> []i64 { return mem.alloc_array[i64](a, n)[0..n] }` and a local arena `scratch`, `let (kept, room) = (some(alloc, 4), some(&scratch, 4))  return kept` is refused: "cannot return a pointer or view into memory owned by local 'scratch'". `kept` is the caller's. Said as two `let`s it passes. The check follows the tuple as one value, where it could follow each item to its name, since the tuple is written in the same line and has no name of its own.
+  - *Note:* found 2026-12-23. The kit has a `let` for each.
+  - *Note:* fixed, 2026-12-23: a tuple or record taken apart gives each name what its own part points into, written out in the line or held in a name (`src/escape.rs`). Test in `tests/integration.rs`, `test_escape_check_follows_values`; the kit's two `let`s may be one again.
+- [x] **506.** **What a function gives when all is well is taken to lead where its error's text does** *(found building `kit.anim.file.source`)*: with `type E = | Bad(str)`, `fn one(name: str, alloc: mem.Allocator) -> R ! E` that gives `err(E.Bad(name))` for a long name and else a record of its own memory, `out[0] = one(name, alloc) catch { return out }` is refused where `name` lies in a local arena: "cannot store a pointer or view into memory owned by local 'scratch' where the caller can reach it through a parameter". The error is dropped there, and with `try` it would be the error alone that leads to the text. The summary of a function has one answer for both.
+  - *Note:* found 2026-12-23. The kit keeps the arena at an address of its own (`rig.own`), which the check does not follow.
+  - *Note:* fixed, 2026-12-23: what a function's value may point into and what its error may are told apart, at `catch`, `try` and `return`. It also refuses what went through before: `try one(text(&scratch), a)`, whose error leads into an arena that is freed. Same test.
+- [x] **505.** **A record that takes an arena with it is refused where an `errdefer` would free the arena** *(found building `kit.anim.rig`)*: `var memory = mem.Arena.new(alloc)  errdefer memory.destroy()  let p = mem.alloc_array[i64](&memory, 3)  return ok(Owner { items: p[0..3], memory })` gives "cannot return a pointer or view into memory owned by local 'memory'". An `errdefer` runs only when an error is returned, and here `ok` is. Without the `errdefer`, and with `memory.destroy()` written before each `return err(..)` in its place, it is accepted, and so is the same in a function that gives no error.
+  - *Note:* found 2026-12-23. `kit.anim` keeps its arenas at an address of their own (`rig.own`), which it would do anyway, so nothing waits on it.
+  - *Note:* fixed, 2026-12-23. The `errdefer` was not the cause: with 1.10.0 it was refused without it too, and with `memory.destroy()` before each `return err(..)`. The check did not know that an arena which is a field of the record takes its memory with it. It does now, unless a `defer` names the arena, which may free it. Same test.
+
+- [x] **508.** **What stands between two tests of one answer can be done twice** *(found by `fuzz_ask.py`, one program in some 700)*: `t = t +% (9 & (0 - ((0 == c(a, b)) as i64)))  if c(a, b) <= 0 { t = t *% 5 +% 2 }` added the 9 twice. Of two jumps that go past a test in one round, one may lead through the block of the other, and did again what the other had just been given to do. In no release: since M442.
+  - *Note:* fixed, 2026-12-23: what is done again is read from every block before any is written. Test in `tests/given_functions.str`; 1,500 programs of `fuzz_ask.py` with no failure.
+
+- [ ] **510.** **A view given as a result may lead into memory a local owns** *(found mending 506)*: with `fn g(v: *vec.Vec[i64]) -> []i64 ! E { if v.len == 0 { return err(E.Small) }  return ok(v.slice()) }`, `var v = vec.Vec.new[i64](a)  defer v.free()  v.push(1)  return g(&v) catch { return other }` is accepted, and what it returns is freed. The same without `! E` is refused. In `src/escape.rs`, `owned_by` takes what is read through a pointer to a local to be the local's own, but for a record, an array, a choice and a result, which carry what they hold along.
+  - *Note:* found 2026-12-23. Not fixed: judged by the type inside the result it is refused, and so is `kit.data.xml`'s `parse`, whose nodes come from the caller's arena through a local parser that holds it. The check says "a fresh allocation came to be in this local" and not from whom, and would have to follow an allocator held in a record to tell the two apart.
+
+- [x] **511.** **An optional number that is set once in a loop is set on every turn** *(a wrong answer without a word, in release builds, by 1.10.0 and the working tree)*: `fn f(all: []i32) -> i32 { var first: ?i32 = null  loop x in all { if first == null { first = x } }  return if first == null { -1 } else { first } }` gives 7 of `[3, 4, 7]` and not 3. So it is with `i8`, `i16` and `i32`, and a `distinct` one, whatever the other branch gives, and by `var r = -1  if first != null { r = first }` as well. `u32`, `i64`, `f32` and `f64` are right, `if first != null { return first }  return -1` is right, and so is a debug build.
+  - *Note:* found 2026-12-23 in `kit.anim.rig.retarget`, whose joints are `distinct i32`; it keeps -1 for none instead. What sets the wrong ones apart is a value that is widened with its sign, and a choice made of it after the loop. Not looked for in `src/`. A test: the seven types, by the three endings, in release and debug.
+  - *Note:* fixed 2026-12-23, in `mem2reg_fn` (`src/opt.rs`). The number of a `?T` that starts as `null` is a variable nothing has written, and the passes take what is written in one place to be written before it is read: `drop_cuts` read the item in place of the number cut from it, so the narrow types had the last item. A variable that a read may come to first now has a first value. It was as wrong for a choice whose variant carries a number, and where the second of two writes was on a way later seen never to be taken. The examples are 0.017% larger. The ten types by four endings are in `tests/loops.str`, and `fuzz_kept.py` is new, for what a loop keeps from turn to turn: 15 programs of its first 60 went wrong in 1.10.1, none of 450 since.
+
+- [x] **512.** **A generic function can end without giving its value** *(found reviewing `src/sema.rs`)*: `fn g[T](x: T) -> i64 { match x { 0..=255 => { return 1 } } }` called as `g[u8](7)` and then as `g[i64](7000)` is accepted, and the second gives whatever is in the register (0 here). `g[i64]` alone is refused, "this function can reach its end without returning a value". That a `match` covers everything, and that a loop or a call never ends, is kept by its place in the file (`exhaustive_matches` and `endless_loops`), so what holds for one type is believed for the next.
+  - *Note:* found 2026-12-23. The two are to be cleared, or kept, for each body that is checked: `with_fresh_fn_context` is where the rest of what belongs to one body is put aside.
+  - *Note:* fixed 2026-12-23: what a `match` or a loop was found to be is kept for the one body being checked, and the end of a body is asked about before it is forgotten. `test_what_one_way_shows_is_forgotten_on_the_others`.
+
+- [x] **513.** **`loop x in row[f()]` over an iterator calls `f` again on every turn** *(found reviewing `src/sema.rs`)*: with `var all = [Up { at: 0, end: 3 }, Up { at: 10, end: 12 }]`, whose `next` counts up, `loop x in all[which()]` calls `which` four times for three turns, and `loop x in all[k] { sum += x  k = 1 }` begins with the first iterator and goes on with the second. An iterator that is a variable, a field, an item or what a pointer points to is advanced where it is, for which `check_iterator_loop` writes the expression itself into the loop.
+  - *Note:* found 2026-12-23. What a slice or a range is made of is worked out once. The address could be taken once before the loop, `&all[which()]`, and `next` called through it, but for a plain variable or field of one, whose place cannot change.
+  - *Note:* fixed 2026-12-23: the address is taken once before the loop and `next` called through it, but for a variable by its name; an iterator inside a value nothing else holds is held by the loop. `tests/evaluation_order.str`.
+
+- [x] **514.** **An error inside many brackets of arithmetic on arrays takes twice as long for each pair** *(found reviewing `src/sema.rs`)*: `a + (a + (a + ... (bad)))` with `a: [2]f64` and 22 brackets takes 3.2 s to say that `bad` is not defined, and 30 would take a quarter of an hour. `check_side` reads what stands beside an array twice where the first reading is refused, as an array and as a number, and so does each side within it. A program with no error, and a chain without brackets (300 long: 0.06 s), are not touched.
+  - *Note:* found 2026-12-23. Not fixed; nobody writes 22 brackets, but an editor asks at every key. An error that comes from inside, at another place than the side itself, is the same in both readings and needs no second.
+  - *Note:* fixed 2026-12-23: arithmetic is read once, since each of its own sides is read both ways where it has to be. 60 brackets are in the tests.
+
+- [x] **515.** **A number cast to a type made from `bool` is a plain `bool`** *(found reviewing `src/sema.rs`)*: with `type Flag = distinct bool`, `let f = n as Flag` gives `f` the type `bool`, so `take(f)` is refused, "expected Flag, found bool", and what is refused for a `Flag` is accepted for `f`. `true as Flag` is right.
+  - *Note:* found 2026-12-23. The cast's branch for a `bool` (`ExprKind::Cast` in `check_expr_inner`) gives `Ty::Bool` where it should give the type written.
+  - *Note:* fixed 2026-12-23. `tests/evaluation_order.str`.
+
+- [x] **516.** **A null check made on one way through an expression is believed on every way** *(found reviewing `src/sema.rs`)*: `let x = may(n) catch { if p == null { return -1 }  0 }` and then `return p + x` with `p: ?i64` is accepted, and where `may` succeeds and `p` is null the program adds up whatever lies there (725117464581). So it is after an arm of a `match` that gives a value, in the arm that comes next, and for a `defer` in a block that gives a value, which reads a variable the rest of the block sets to `null`.
+  - *Note:* found 2026-12-23. An `if`, a `loop` and a block of statements forget what one way showed; a handler, an arm's value and the message of an `assert` did not, and only `check_block` looked at what comes after a `defer`.
+  - *Note:* fixed 2026-12-23: a handler, an arm and an assert's message forget what they showed, and a `defer` is held against what comes after it wherever a block stands. Four programs that were accepted are refused in `test_what_one_way_shows_is_forgotten_on_the_others`.
+
+- [x] **517.** **An index that is a `match` has to give an `i64`** *(found reviewing `src/sema.rs`)*: `a[match u { 3 => u, _ => 0 }]` with `u: u8` is refused, "match arm type mismatch: expected i64, found u8", where `a[u]` and `a[if u == 3 { u } else { 0 }]` are accepted, as an index may be of any integer type. The same in `a[x..y]`. And a variable never read inside a `catch`'s handler has no warning, as it has in any other block.
+  - *Note:* found 2026-12-23.
+  - *Note:* fixed 2026-12-23: a `match` that is an index or an end of a slice says itself what it gives, and a handler's block is left as any other.
+
+- [x] **518.** **Type arguments given to a function held in a value are ignored** *(found reviewing `src/sema.rs`)*: with `let g: fn(i64) -> i64 = twice`, `g[u8](4)` is accepted and calls `g(4)`; so are `h.f[u8](5)` of a record's field and `i.get[u8](6)` of an interface's method, `twice[u8](4)` of a function that is not generic, and `S.A[u8](4)` of a choice's variant. `bits.shl[u8](x, 1)` and `atomic.load[u8](&x, order)` take an `i64` all the same.
+  - *Note:* found 2026-12-23.
+  - *Note:* fixed 2026-12-23: they are refused wherever there is no generic function to give them to, and `bits` and `atomic` hold what they are given to them. No program of the repository did it.
+
+- [x] **519.** **`fmt.write(to(), "{}", f())` works `f` out before `to`** *(found reviewing `src/sema.rs`)*: SPEC.md says that an expression's parts are worked out left to right. The writer of `fmt.write` and the allocator of `fmt.format` came after the values, in every build alike. It shows only where the writer or the allocator is given by a call that does something the values see.
+  - *Note:* found 2026-12-23.
+  - *Note:* fixed 2026-12-23: what stands before the format is worked out first. `tests/evaluation_order.str`.
+
+- [x] **520.** **`-1` as a pattern matches a `u64` of 0xFFFFFFFFFFFFFFFF** *(found reviewing `src/sema/pattern.rs`)*: `match v { -1 => 1, _ => 3 }` on a `u64` is taken, and gives 1 for the largest one. `let a: u64 = -1` is refused, and so is the pattern for every other unsigned type. The parser keeps a number of 2^63 and over as the bits it has, so the checker cannot tell the two apart.
+  - *Note:* found 2026-12-23.
+  - *Note:* fixed 2026-12-23. A pattern keeps its number whole (`i128`) until the type it matches is known. It was as wrong the other way, `0xFFFFFFFFFFFFFFFF` matching a -1 of `i32` or `i64`, and for the values of a choice: `| X = 0xFFFFFFFFFFFFFFFF`, with no type written, was -1. That is held in a `u64` now, and refused beside a negative one. `tests/integration.rs`, `tests/fixed_values.str`.
+
+- [x] **521.** **A constant cannot be a choice or a result that holds a text or a function** *(found reviewing `src/sema/pattern.rs`)*: `type Kind = | A(?i64) | B(str)`, `let K = Kind.B("one")` is refused with "a value that holds an address into compile-time memory", and so is `Kind.A(null)`, which holds none. SPEC.md ("Constants") lists strings and choice literals, and an array or a record may hold both (333, 370). `value_holds_address` goes by what any variant might carry, and the walks beside it stop at a choice.
+  - *Note:* found 2026-12-23.
+  - *Note:* fixed 2026-12-23: the four walks over a value worked out when compiling go into what a choice or a result carries, by its tag (`carried`, `src/comptime/interp.rs`), so a choice holds what a record may. `tests/fixed_values.str`.
+
+- [ ] **522.** **An arm's name may be read from what another way to it found** *(found reviewing `src/ir/pattern.rs`)*: two ways through a `match` that leave the same tests share one block for the rest, and that block kept everything the first way had read. A guard's names are bound from it, so `match t { ((2, P { a: 2, .. }) | (1, _), 7, _) => 100  ((_, P { b: y, .. }), _, 5) if y > 10 => y  _ => 0 }`, where the second part is a `*P`, looks behind the pointer only where the first part is 2, and given a 1 there reads an address nothing put anywhere: 7859336350419450053 for 50 in a `--debug` build.
+  - *Note:* found 2026-12-23.
+
+- [ ] **523.** **A name bound behind a pointer or in a slice is not a copy** *(found reviewing `src/ir/pattern.rs`)*: SPEC.md ("Patterns") has a bound name a copy, which replacing what was matched leaves as it was. In `match s { [first, ..] => { s[0] = other  return first.a } _ => 0 }`, `s` a slice of records, `first` is the new one; so is `p` of `Pt(p)` once `v.*` is written, `v` being a `*V`. A record is read where it lies when nothing in its arm changes what is matched, and what is asked about is the slice or the pointer, not what it leads to.
+  - *Note:* found 2026-12-23.
+
+- [ ] **524.** **A guard that changes what a pattern looks at through a pointer leaves the later arms with half of each** *(found mending 523)*: with `fn set(v: *V) -> bool { v.* = V.Nil  return false }`, `match v { Num(a) if set(v) => a  Num(a) => a  _ => 0 }` takes the second arm, for the tag was read before the guard ran, and reads its number after: 0, or part of another variant's value. Matching `v.*` instead is right, for what is matched is copied before the first test when a guard may change it. What lies behind a pointer inside it, or in a slice, is not known until the tests lead there, so it cannot be copied before.
+  - *Note:* found 2026-12-23. What it should be is a question: to refuse a guard that writes through what is matched reaches only what is written in the guard itself, and not a call; to ask every test again after such a guard may end at no arm at all; and to copy each part as it is reached costs a copy to every `match` through a pointer with a call in a guard.
+
+- [ ] **525.** **Rails' exact engine cannot find a path from the root, or of a network** *(found reviewing `rails/src/exact/host.rs`)*: `fs.is_dir("\\Windows")` is false under `strata rails --memory --exact` and true in the program itself, as are `/Windows`, `\\?\C:\Windows` and `\\localhost\C$\Windows`. A path with no drive's letter was put after the current folder, and one that begins `\\` lost both. `C:\*` lists the current folder of the drive and not its root.
+  - *Note:* found 2026-12-23.
+
+- [ ] **526.** **Rails' exact engine gives a program other arguments than it was given** *(found reviewing `rails/src/exact/host.rs`)*: `strata rails --memory --exact p.str -- "a b\" "c\"` hands it `a b" c"`, one argument for two: a `\` before the quote that ends a word was not doubled, nor one before a quote inside it. The command that replays a run is written the same way.
+  - *Note:* found 2026-12-23.
+
+- [ ] **527.** **An isolated program that renames a folder leaves what was in it behind** *(found reviewing `rails/src/exact/host.rs`)*: with `--isolate`, after `fs.rename_file("a", "b")` the file `a\x.txt` is still at `a\x.txt`, in a folder that is no more, and `b` is empty. A file may be moved into a folder that is not there.
+  - *Note:* found 2026-12-23.
+
+- [ ] **528.** **`strata rails --memory --isolate` isolates nothing** *(found reviewing `rails/src/exact/host.rs`)*: the program sees the machine's own files and environment, and nothing says so; `--strict` and `--native-calls` are passed over the same way. All three belong to the exact engine, which `memory` runs on only with `--exact`, though a thread order's own flags (`--seed`, `--exhaustive`) ask for it by themselves.
+  - *Note:* found 2026-12-23.
+
+- [ ] **529.** **On rails' exact engine a wait with a time limit never ends beside a thread that does not wait** *(found reviewing `rails/src/exact/threads.rs`)*: one thread in `e.wait_ms(10)` that then sets a flag, and another in `loop atomic.load(&flag, ..) == 0 { atomic.spin_hint() }`: the program is over in 10 ms, and `strata rails --memory --exact` runs for ever, saying nothing. A time limit ran out only where no thread could go on.
+  - *Note:* found 2026-12-23.
+
+- [ ] **530.** **`strata rails --threads` finds a race where fences order the two accesses** *(found reviewing `rails/src/compiled/mod.rs`)*: `s.data = 42`, `atomic.fence(Release)`, a relaxed store of a flag; the other thread reads the flag relaxed, `atomic.fence(Acquire)`, reads `s.data`: "a race" on the compiled engine, clean with `--exact`, which is right. The compiled engine did not know fences.
+  - *Note:* found 2026-12-23.
+
+- [ ] **531.** **`strata rails --threads` finds races that are not there once 63 threads were started** *(found reviewing `rails/std/mem.str`)*: a thread that starts a hundred others, each joined before the next, all adding to one number: "a race". An id was never given out again, and a thread that got none was taken for the first thread, which knows nothing of what its starter did. A handle closed without a join, whose number Windows gives out again, was mistaken too.
+  - *Note:* found 2026-12-23.
+
+- [ ] **532.** **A program under `strata rails --memory`, `--threads` or `--native` has no input, and its errors are not shown** *(found reviewing `rails/src/native/mod.rs`)*: `echo hello | strata rails --memory p.str` reads the end of its input at once, and what the program writes to standard error is dropped, unlike with `--exact` and `strata run`. With `--json` the program's output comes before the report on standard output, so that it is not JSON. It also ran in the project's root and not where it was started, and the replay left arguments with spaces unquoted.
+  - *Note:* found 2026-12-23.
+
+- [ ] **533.** **`strata rails --threads --exact` gives a program's input to its first order only** *(found reviewing `rails/src/main.rs`)*: the program is run once in turn and once for each seed; the first run read standard input to its end, and the others found nothing there, so that what they check is another path through the program.
+  - *Note:* found 2026-12-23.
+
+- [ ] **534.** **Under `strata rails --memory` and `--threads`, `mem.heap_alloc` gives memory that is not zeroed once blocks are used again** *(found reviewing `rails/std/mem.str`)*: 70 000 times `heap_alloc(64)`, written, freed: after some 65 000 the bytes are the last block's, where `heap_alloc` promises zeroes, so a sound program goes wrong there and nowhere else. The same with what `heap_realloc` adds.
+  - *Note:* found 2026-12-23.
+
+- [ ] **535.** **`strata rails --threads` finds races between blocks made one after another in the same place** *(found reviewing `rails/std/mem.str`)*: two threads that share nothing, each making and freeing 70 000 blocks: "a race". The last accesses of a freed block stayed with its room, and were held against the next one made there.
+  - *Note:* found 2026-12-23.
+
+- [ ] **536.** **Two threads that rails stops at once write their messages into each other** *(seen testing 535)*: `finding: the program writes memory that thread rails compiled: the program writes1 wrote`.
+  - *Note:* found 2026-12-23.
+
+- [ ] **537.** **`strata rails --threads` finds a race in what a `sync.RwLock` or a `sync.Once` keeps** *(found reviewing `rails/std/sync.str`)*: a value written under `lock()` and read under `lock_read()` on another thread, or set up between `begin()` and `finish()` and read after `begin()` gave false: "a race" on the compiled engine, clean with `--exact`. Rails' copy of the module told its race checks of a `Mutex` only.
+  - *Note:* found 2026-12-23.
+
+- [ ] **538.** **`strata rails --native` and `--threads` find a deadlock between locks that are gone** *(found reviewing `rails/std/sync.str`)*: a function with two `Mutex`es of its own takes the first and then the second; another function's two, in the same place on the stack, are taken the second first: "the two were taken the other way round before". The order was kept by address. A lock made in memory that was not zeroed and then `init`ed kept an owner that was never there.
+  - *Note:* found 2026-12-23.
+
+- [ ] **539.** **`strata rails --mutate` and `--audit` say that code is reached by no test when the tests that reach it end no line** *(found reviewing `rails/src/mutate/mod.rs`)*: `test "one" { io.print("no end"); assert(half(4) == 5) }`: every mutant of `half` is "reached by no test", and its coverage 0%. What a test reached is written after what it wrote itself, and was looked for at the start of a line only.
+  - *Note:* found 2026-12-23.
+
+- [ ] **540.** **`strata rails --audit` does not see that a long signature or a foreign function changed** *(found reviewing `rails/src/audit/mod.rs`)*: of an `up fn` whose signature `strata fmt` writes over several lines only the first line was compared, so a parameter's type may change unsaid; and all of a module's `up extern` functions went under one name, so that only the last was compared.
+  - *Note:* found 2026-12-23.
+
+- [ ] **541.** **`strata rails --mutate` counts a change to arithmetic as noticed when no test looks at it** *(found trying 539)*: `return n * 5` with a test that calls it and asserts nothing: `*` changed to `+` is "noticed". The overflow check that `--debug` makes for `n * 5` is given the result of `n + 5`, takes it for an overflow and stops the program. With `+` and `-` it goes by the signs.
+  - *Note:* found 2026-12-23.
+
+- [ ] **542.** **`strata rails --mutate` leaves a number alone where it is an operand of `+`, `-` or `*`** *(found trying 539)*: in `return n + 3` the `3` is never tried as `4`, where in `return 7` the `7` is tried as `8`: the overflow check looks at it as well, and it was taken for the check's own.
+  - *Note:* found 2026-12-23.
+
+- [ ] **543.** **`strata rails --static` reports what is right: a variable kept by a `sync.RwLock`, and a value that `errdefer` frees** *(found reviewing `rails/src/stat/mod.rs`)*: a module-level `var` a thread writes under `RwLock.lock()` has "no atomic or lock"; and with `errdefer v.free()`, a `try` before `v.free()` "leaves the function here with `v` not yet freed". A cast in a generic function was counted once for each of its instances.
+  - *Note:* found 2026-12-23.
+
+- [ ] **544.** **`tools/math_ulp.py --time` timed `asin`, `acos` and `atanh` mostly on numbers they have no answer for** *(found reviewing `tools/`)*: the argument went from 0.1 to 2.7, so two calls in three only gave back a NaN; and `acosh_f32` began at 0.1, below its first number, as the starts were looked up by the row's name and not the function's. (`tools/measure.py`, whose figures are recorded, gives each function numbers of its own and is right.)
+  - *Note:* found 2026-12-23.
+
+- [ ] **545.** **`tools/check/vex.py` found nothing wrong where it had compared nothing** *(found reviewing `tools/`)*: the forms were paired with as many lines as LLVM's side had written, so a program that stopped early, or wrote nothing, gave "0 wrong". It also left its folder in the temporary directory each time.
+  - *Note:* found 2026-12-23.
+
+- [ ] **546.** **An optional that was checked is refused when a later variable of the same name has its address taken in a loop around it** *(good code refused; found building `kit.anim.solve.ragdoll`)*: in `loop _ in 0..2 { loop p in ps[..] { let l = p.l; if l != null { sum += l.twice(2.0) } } var l = L { x: 1.0 }; sum += (&l).x }` the call is refused with "`l` is a `?L`, which may be null; check it first". The two are different variables; without the outer loop, or with another name for the second, it compiles.
+  - *Where:* `src/sema.rs`, where a loop's body is looked over for what it writes: `names_written` gives names, and `addr_taken` takes in all of them before the body is checked, so the name of a variable that is not declared yet stands for the one declared further in.
+  - *Note:* found 2026-12-23. Way round it: another name.
+
+- [ ] **547.** **`strata rails --threads` missed a race between a reader and `x += 1`, by which of them came first** *(found when a new test failed 3 times in 12)*: the compiled engine kept one read of each 8 bytes, and the read that `x += 1` begins with took the place of the other thread's, so the write after it was compared with its own. Two reads are kept now.
+  - *Note:* found 2026-12-23.
+
+- [ ] **548.** **The address of a record is refused where an optional interface is expected** *(good code refused)*: with `type Shape = interface { fn name(self) -> str }` and a `q` that has it, `var s: ?Shape = null` then `s = &q` says "assignment type mismatch: expected ?Shape, found *Sq"; an argument, a record's field and an item of an array are refused alike. `let one: Shape = &q` and then `s = one` is taken, and so is `ok(&q)` for a `Shape ! E`. A `T` is accepted where a `?T` is expected (SPEC.md, *Optional values*), and `&q` where a `Shape` is.
+  - *Note:* found 2026-12-23, trying the newer parts of the language against the older. Way round it: a `let` of the interface's type first.

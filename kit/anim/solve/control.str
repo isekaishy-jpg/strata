@@ -1,0 +1,340 @@
+//! Handles to pose a character by, for a tool, a cutscene or code: a limb by its joints or by its end, the hips, the spine, a
+//! look.
+//!
+//!     var all = try control.Controls.new(alloc, &r, [
+//!         control.Handle.of(hips), control.Handle.of(chest), control.Handle.looks(head, [0.0, 0.0, 1.0]), control.Handle.arm(left), control.Handle.arm(right),
+//!     ][..])
+//!     all.read(&b)                                // the handles as the pose is
+//!     all.handles[3].at += [0.0, 0.2, 0.0]        // the hand goes up
+//!     all.apply(&b)                               // the pose as the handles are
+//!
+//! **`read` and then `apply` gives the pose back.** So any pose of any clip can be turned into handles, changed and made a pose
+//! again, frame by frame. Changing a limb between its two ways (`by_end`), or what a handle goes along with (`hold`), leaves
+//! the pose as it is.
+//!
+//! Joints that no handle has stay as the pose has them.
+
+use std.math
+use std.mem
+use kit.math.quat
+use kit.anim.rig
+use kit.anim.solve
+use kit.anim.solve.two_bone
+
+let MODEL: rig.Joint = -1 as rig.Joint
+
+up type Does =
+    /// The joint is put where the handle is and turned as it is; `false`, only turned.
+    | Joint(bool)
+    /// The joint is turned so that this axis of its own points at the handle.
+    | Look([3]f32)
+    /// A limb, of which `joint` is the end.
+    | Limb(two_bone.TwoBone)
+
+up type Handle = {
+    joint: rig.Joint,
+    does: Does,
+    /// What it goes along with: a joint, or -1 for the model. Set it by `Controls.hold`.
+    in_: rig.Joint = -1 as rig.Joint,
+    /// Where it is and how it is turned in that. Of a look only the place counts.
+    at: [3]f32 = [0.0; 3],
+    turn: quat.Quat[f32] = quat.Quat[f32] { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+    /// Where a limb bends to, in the same.
+    toward: [3]f32 = [0.0; 3],
+    // Which way it was bent when it was read, in the axes of its first joint: also a knee that was bent backwards stays so.
+    bent: [3]f32 = [0.0; 3],
+    /// The turns of the joints in their parents: a limb's three, or the one of what looks.
+    own: [3]quat.Quat[f32],
+    /// A limb goes by its joints at 0 and by its end at 1.
+    reach: f32 = 1.0,
+    miss: f32 = 0.0,
+}
+fn made(joint: rig.Joint, does: Does) -> Handle { return Handle { joint, does, own: [quat.Quat.still[f32](); 3] } }
+
+/// For the hips, say: moved and turned.
+up fn Handle.of(j: rig.Joint) -> Handle { return made(j, Does.Joint(true)) }
+/// For a joint of the spine: turned.
+up fn Handle.turns(j: rig.Joint) -> Handle { return made(j, Does.Joint(false)) }
+/// For a head, an eye: `axis` is what of it looks, in its own axes.
+up fn Handle.looks(j: rig.Joint, axis: [3]f32) -> Handle { return made(j, Does.Look(math.normalize(axis))) }
+up fn Handle.arm(l: two_bone.TwoBone) -> Handle { return made(l.limb.end, Does.Limb(l)) }
+
+up type ControlErr =
+    /// What a handle goes along with is moved by itself, or by one that goes along with it. The numbers of the two.
+    | Round(i64, i64)
+    /// A joint that the rig does not have, by the handle's number.
+    | NoJoint(i64)
+
+up type Controls = {
+    handles: []Handle,
+    // Their numbers, each after all that move what it goes by.
+    order: []i32,
+    rig: *rig.Rig,
+    memory: *mem.Arena,
+}
+up fn Controls.free(c: *Controls) { rig.disown(c.memory) }
+
+// The highest joint that a handle turns or moves.
+fn Handle.root(h: *Handle) -> rig.Joint {
+    return match h.does { Limb(l) => l.limb.root _ => h.joint }
+}
+
+// Whether handle `i` goes by something that `k` moves.
+fn Controls.after(c: *Controls, i: i64, k: i64) -> bool {
+    let (a, root) = (&c.handles[i], c.handles[k].root())
+    let r = c.rig
+    if a.in_ == root || a.in_ as i64 >= 0 && r.under(a.in_, root) { return true }
+    return i != k && (a.root() != root && r.under(a.root(), root) || a.root() == root && i > k)
+}
+
+// Each after those it goes by.
+fn Controls.sort(c: *Controls) -> void ! ControlErr {
+    let n = c.handles.len
+    var done = 0
+    loop done < n {
+        var found = -1
+        loop i in 0..n {
+            var free = true
+            loop k in 0..done { if c.order[k] as i64 == i { free = false } }
+            if !free { continue }
+            loop k in 0..n {
+                var before = false
+                loop d in 0..done { if c.order[d] as i64 == k { before = true } }
+                if !before && c.after(i, k) { free = false }
+            }
+            if free {
+                found = i
+                break
+            }
+        }
+        if found < 0 {
+            // Two of those left that wait for each other, or one for itself.
+            loop i in 0..n {
+                var left = true
+                loop d in 0..done { if c.order[d] as i64 == i { left = false } }
+                if !left { continue }
+                loop k in 0..n {
+                    var waits = c.after(i, k)
+                    loop d in 0..done { if c.order[d] as i64 == k { waits = false } }
+                    if waits && c.handles[i].in_ as i64 >= 0 { return err(ControlErr.Round(i, k)) }
+                }
+            }
+            unreachable()
+        }
+        c.order[done] = found as i32
+        done += 1
+    }
+    return ok()
+}
+
+up fn Controls.new(alloc: mem.Allocator, r: *rig.Rig, handles: []Handle) -> Controls ! ControlErr {
+    loop i, h in handles { if !solve.has(r, h.joint) || h.in_ as i64 >= r.count() { return err(ControlErr.NoJoint(i)) } }
+    let m = rig.own(alloc)
+    var good = false
+    defer if !good { rig.disown(m) }
+    var c = Controls { handles: rig.kept(m, handles), order: rig.many(m, handles.len, 0 as i32), rig: r, memory: m }
+    try c.sort()
+    good = true
+    return ok(c)
+}
+
+// Where and how turned what a handle goes along with is, without its scale.
+fn place(b: *solve.Body, j: rig.Joint) -> ([3]f32, quat.Quat[f32]) {
+    return if j as i64 < 0 { ([0.0 as f32; 3], quat.Quat.still[f32]()) } else { (b.at(j), b.turn_of(j)) }
+}
+
+/// One handle as the pose is.
+up fn Controls.read_one(c: *Controls, b: *solve.Body, i: i64) {
+    let h = &c.handles[i]
+    let (from, turn) = place(b, h.in_)
+    let (at, own) = (b.at(h.joint), b.turn_of(h.joint))
+    h.at = turn.conj().rotate(at - from)
+    h.turn = turn.conj().mul(own).normalize()
+    h.own[0] = rig.turn_of(b.pose.joints, h.joint)
+    match h.does {
+        Joint(_) => {}
+        Look(axis) => {
+            // Along the way it looks, as far off as a handle is easily taken hold of.
+            h.at = turn.conj().rotate(at + own.rotate(axis) * b.rig.height - from)
+        }
+        Limb(l) => {
+            let (root, middle) = (b.at(l.limb.root), b.at(l.limb.middle))
+            let line = math.normalize(at - root)
+            let out = solve.square(middle - root, line)
+            let long = math.distance(root, middle) + math.distance(middle, at)
+            // As far out as the limb is long; of a straight one, the way it bends.
+            let away = if math.norm(out) > 1e-4 * long { math.normalize(out) } else { math.normalize(solve.square(b.turn_of(l.limb.root).rotate(l.toward), line)) }
+            h.bent = b.turn_of(l.limb.root).conj().rotate(away)
+            h.toward = turn.conj().rotate(middle + away * long - from)
+            h.own = [rig.turn_of(b.pose.joints, l.limb.root), rig.turn_of(b.pose.joints, l.limb.middle), h.own[0]]
+        }
+    }
+}
+up fn Controls.read(c: *Controls, b: *solve.Body) { loop i in 0..c.handles.len { c.read_one(b, i) } }
+
+/// Poses the body by the handles.
+up fn Controls.apply(c: *Controls, b: *solve.Body) {
+    loop i in c.order {
+        let h = &c.handles[i as i64]
+        let (from, turn) = place(b, h.in_)
+        let (at, own) = (from + turn.rotate(h.at), turn.mul(h.turn).normalize())
+        match h.does {
+            Joint(moves) => {
+                if moves { b.move(h.joint, at) }
+                b.put(h.joint, own)
+            }
+            Look(axis) => {
+                rig.put_turn(b.pose.joints, h.joint, h.own[0])
+                b.model.refresh(b.rig, b.pose, h.joint)
+                let to = at - b.at(h.joint)
+                if math.norm(to) > 0.0 { b.turn(h.joint, quat.Quat.between(b.turn_of(h.joint).rotate(axis), to)) }
+            }
+            Limb(l) => {
+                rig.put_turn(b.pose.joints, l.limb.root, h.own[0])
+                rig.put_turn(b.pose.joints, l.limb.middle, h.own[1])
+                rig.put_turn(b.pose.joints, l.limb.end, h.own[2])
+                b.model.refresh(b.rig, b.pose, l.limb.root)
+                h.miss = 0.0
+                if h.reach > 0.0 {
+                    var limb = l
+                    if h.bent != [0.0 as f32; 3] { limb.toward = h.bent }
+                    var goal = solve.Goal { at, turn: own, place: h.reach, turned: h.reach }
+                    h.miss = limb.solve(b, &goal, two_bone.How { hint: two_bone.Hint.At(from + turn.rotate(h.toward)) })
+                }
+            }
+        }
+    }
+}
+
+/// Has a limb go by its end, or by its joints, from the pose it is in.
+up fn Controls.by_end(c: *Controls, b: *solve.Body, i: i64, on: bool) {
+    c.read_one(b, i)
+    c.handles[i].reach = if on { 1.0 } else { 0.0 }
+}
+
+/// Has a handle go along with another joint, -1 for the model, from where it is. It stays with the one it had if that cannot
+/// be.
+up fn Controls.hold(c: *Controls, b: *solve.Body, i: i64, in_: rig.Joint) -> void ! ControlErr {
+    if in_ as i64 >= c.rig.count() { return err(ControlErr.NoJoint(i)) }
+    let h = &c.handles[i]
+    let was = h.in_
+    h.in_ = in_
+    c.sort() catch |e| {
+        h.in_ = was
+        c.sort() catch { unreachable() }
+        return err(e)
+    }
+    // The handle itself stays where it is, also one that the limb does not reach.
+    let ((from, turn), (to, onto)) = (place(b, was), place(b, in_))
+    let over = fn(v: [3]f32, from: [3]f32, turn: quat.Quat[f32], to: [3]f32, onto: quat.Quat[f32]) -> [3]f32 { return onto.conj().rotate(from + turn.rotate(v) - to) }
+    h.at = over(h.at, from, turn, to, onto)
+    h.toward = over(h.toward, from, turn, to, onto)
+    h.turn = onto.conj().mul(turn.mul(h.turn)).normalize()
+    return ok()
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+test use std.testing
+test use kit.math.axes
+test use kit.tests.anim_stage as stage
+
+// Places of `stage.PEOPLE`.
+test let HAND: i64 = 3
+
+test fn person(m: *mem.Arena, s: *stage.Stage) -> Controls {
+    let limb = fn(r: *rig.Rig, a: i64, b: i64, e: i64, bends: [3]f32) -> Handle {
+        return Handle.arm(two_bone.TwoBone.new(r, two_bone.Limb { root: a as rig.Joint, middle: b as rig.Joint, end: e as rig.Joint, bends }) catch { panic("it is a limb") })
+    }
+    let r = &s.rig
+    // Not in the order they are worked out in.
+    let all = [Handle.looks(4 as rig.Joint, [0.0, 0.0, 1.0]), Handle.turns(2 as rig.Joint), Handle.of(0 as rig.Joint), limb(r, 6, 7, 8, [0.0, 0.0, -1.0]), limb(r, 10, 11, 12, [0.0, 0.0, -1.0]), limb(r, 13, 14, 15, [0.0, 0.0, 1.0]), limb(r, 16, 17, 18, [0.0, 0.0, 1.0])]
+    return Controls.new(m, r, all[..]) catch { panic("they can be sorted") }
+}
+test fn worst(a: *solve.Body, was: [][4][4]f32) -> f32 {
+    var far: f32 = 0.0
+    loop i in 0..a.model.count { loop k in 0..4 { far = math.max(far, math.distance(a.model.at[i][k].xyz, was[i][k].xyz)) } }
+    return far
+}
+
+test "handles read from a pose give it back, whichever way and in whichever space" {
+    let m = rig.own(&testing.alloc)
+    defer rig.disown(m)
+    var s = stage.Stage.person(m, 4, 1.0, 1.0, axes.HOME)
+    defer s.rig.free()
+    var c = person(m, &s)
+    defer c.free()
+    var (b, g) = (s.body(), rand.Rng.new(7))
+    // The left hand goes along with the head, the right one with the left.
+    try c.hold(&b, HAND, 4 as rig.Joint)
+    try c.hold(&b, HAND + 1, 8 as rig.Joint)
+    loop round in 0..200 {
+        s.shake(&g, 0.7)
+        b.renew()
+        let was = rig.kept(m, s.model.at[0..s.model.count])
+        c.read(&b)
+        loop i in 0..c.handles.len { c.handles[i].reach = if (round + i) % 3 == 0 { 0.0 } else { 1.0 } }
+        // Only what no handle has is left of it.
+        loop j in [0, 2, 4, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18][..] { rig.put_turn(s.pose.joints, j as rig.Joint, rig.turn_of(s.rig.rest, j as rig.Joint)) }
+        b.renew()
+        c.apply(&b)
+        assert(worst(&b, was) < 2e-3)
+        // The other way round, and in another space: as it was, before and after.
+        c.by_end(&b, HAND, round % 2 == 0)
+        c.by_end(&b, HAND + 2, round % 2 == 1)
+        try c.hold(&b, 0, if round % 2 == 0 { 0 as rig.Joint } else { MODEL })
+        c.apply(&b)
+        assert(worst(&b, was) < 4e-3)
+    }
+}
+
+test "a hand goes where its handle does, and along with what it holds" {
+    let m = rig.own(&testing.alloc)
+    defer rig.disown(m)
+    var s = stage.Stage.person(m, 4, 1.0, 1.0, axes.HOME)
+    defer s.rig.free()
+    var c = person(m, &s)
+    defer c.free()
+    var b = s.body()
+    c.read(&b)
+    let hand = &c.handles[HAND]
+    hand.at = [0.35, 1.35, 0.3]
+    c.apply(&b)
+    assert(hand.miss < 1e-4 && math.distance(b.at(hand.joint), [0.35, 1.35, 0.3]) < 1e-4)
+    // The hips go down: the hand stays, being the model's. Held to the hips it goes along.
+    c.handles[2].at -= [0.0, 0.1, 0.0]
+    c.apply(&b)
+    assert(math.distance(b.at(hand.joint), [0.35, 1.35, 0.3]) < 1e-4)
+    try c.hold(&b, HAND, 0 as rig.Joint)
+    c.handles[2].at += [0.1, 0.0, 0.0]
+    c.apply(&b)
+    assert(math.distance(b.at(hand.joint), [0.45, 1.35, 0.3]) < 1e-4)
+    // The head looks at its handle.
+    c.handles[0].at = [1.0, 1.5, 2.0]
+    c.apply(&b)
+    let to = math.normalize([1.0 as f32, 1.5, 2.0] - b.at(4 as rig.Joint))
+    assert(math.distance(b.turn_of(4 as rig.Joint).rotate([0.0, 0.0, 1.0]), to) < 1e-4)
+}
+
+test "what goes round is refused and changes nothing" {
+    let m = rig.own(&testing.alloc)
+    defer rig.disown(m)
+    var s = stage.Stage.person(m, 4, 1.0, 1.0, axes.HOME)
+    defer s.rig.free()
+    var c = person(m, &s)
+    defer c.free()
+    var b = s.body()
+    c.read(&b)
+    try c.hold(&b, HAND, 12 as rig.Joint)
+    let refused = fn(c: *Controls, b: *solve.Body, i: i64, j: rig.Joint) -> bool {
+        c.hold(b, i, j) catch { return true }
+        return false
+    }
+    assert(refused(&c, &b, HAND + 1, 8 as rig.Joint) && c.handles[HAND + 1].in_ == MODEL)
+    // By itself: a hand held to itself, the hips to the head.
+    assert(refused(&c, &b, HAND, 8 as rig.Joint) && refused(&c, &b, 2, 4 as rig.Joint))
+    c.apply(&b)
+}

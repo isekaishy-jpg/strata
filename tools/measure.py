@@ -776,7 +776,7 @@ UNITS = {"kernels": "Milliseconds; nanoseconds a call or an item for `call_*`, `
          "layouts": "Nanoseconds a particle or a sphere. `by hand` is the processor's wide instructions; the other languages run the same loops, x86-64-v3.",
          "math": "Nanoseconds a call, the other languages' own functions beside them, x86-64-v3. `ucrtbase` is the C runtime's function of the same name. ~0: written in place as instructions, too small to measure.",
          "size": "Bytes of code (`.text`), and milliseconds to build. The other languages' are optimized builds with nothing kept from the last one but, for Zig, its library's own parts.",
-         "programs": "Milliseconds to run, best of five, and bytes of code (`.text`).",
+         "programs": "Milliseconds to run, best of five, and bytes of code (`.text`). `camera_bench` and `anim_bench` are other programs after 1.10.0, whose kits were made anew: their rows do not go on from there.",
          "build": "A program of a million lines, the same functions in each language: seconds to check and to build from nothing, optimized, peak memory of all processes, bytes of code. C's files are compiled six at a time."}
 
 

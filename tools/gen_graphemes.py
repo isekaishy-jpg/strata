@@ -52,22 +52,17 @@ def generate():
             for cp in range(int(limits[0], 16), int(limits[-1], 16) + 1):
                 props[cp] |= value
     transitions = [(cp << 8) | v for cp, v in enumerate(props) if not cp or v != props[cp-1]]
-    table = HEADER + "// Upper bits are the first codepoint, low byte is GCB | InCB << 4 | pictographic << 6.\n"
+    table = HEADER + "use std.algo\n\n// Upper bits are the first codepoint, low byte is GCB | InCB << 4 | pictographic << 6.\n"
     table += array("ranges", transitions)
     table += """
 up fn properties(cp: u32) -> u32 {
     if cp >= 0xAC00 && cp <= 0xD7A3 {
         return if (cp - 0xAC00) % 28 == 0 { 12 as u32 } else { 13 as u32 }
     }
-    var lo: i64 = 0
-    var hi: i64 = COUNT
-    loop lo + 1 < hi {
-        let mid = lo + (hi - lo) / 2
-        if ranges[mid] >> 8 <= cp { lo = mid } else { hi = mid }
-    }
-    return ranges[lo] & 255
+    // The last range that starts at `cp` or before; the first starts at 0.
+    return ranges[algo.upper_bound(ranges[..], cp, fn(r: u32, cp: u32) -> i64 { return (r >> 8) as i64 - cp as i64 }) - 1] & 255
 }
-""".replace("COUNT", str(len(transitions)))
+"""
     vectors = []
     cases = 0
     for line in records("auxiliary/GraphemeBreakTest.txt"):

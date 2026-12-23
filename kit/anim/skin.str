@@ -1,313 +1,492 @@
-//! Caller-memory CPU linear-blend skinning, pre-skin morph target deltas, weight validation,
-//! cofactor normal transformation, and exact / conservative deformed AABB bounds (Stage 5).
+//! Meshes that bend with joints: what each point leans on, how far the whole reaches, and bending it here, for whoever does not
+//! leave that to the graphics card.
 //!
-//! Pure Strata, zero heap allocations in hot deformation, zero Win32/GPU/filesystem deps.
-use kit.anim.math as am
+//!     var mesh = try skin.load(&file, 0, null, alloc)             // from what reads files, or filled by hand
+//!     try skin.check(mesh.points, mesh.ties, mesh.more, bones.joints.len)
+//!     let palette = mem.alloc_array[[4][4]f32](alloc, bones.joints.len)[0..bones.joints.len]
+//!     let bounds = skin.Bounds.new(alloc, mesh.points, mesh.ties, mesh.more, bones)
+//!
+//!     let box = bounds.at(&model, bones)                          // each frame: is it seen at all? `bones` is one of the rig's skins
+//!     model.palette_columns(bones, palette)
+//!     skin.deform(mesh.points, mesh.ties, mesh.more, palette, bent)
+//!
+//! **For the graphics card** a palette is `model.palette`'s, an array of 48 bytes a joint, three rows of four; keep the last
+//! frame's for motion blur. In a shader, `n` being cut to three and made of length 1:
+//!
+//!     mat3x4 m = w.x * bones[j.x] + w.y * bones[j.y] + w.z * bones[j.z] + w.w * bones[j.w]      // rows
+//!     place  = vec3(dot(m[0], vec4(p, 1)), dot(m[1], vec4(p, 1)), dot(m[2], vec4(p, 1)))
+//!     normal = n.x * cross(m[1], m[2]) + n.y * cross(m[2], m[0]) + n.z * cross(m[0], m[1])
+//!
+//! Points may be cut into runs and each bent by another thread.
+
 use std.math
+use std.mem
+use kit.math.axes
+use kit.math.shape
+use kit.anim.pose
+use kit.anim.rig
 
-up type SkinVertex = {
-    pos: [3]f64 = [0.0, 0.0, 0.0],
-    normal: [3]f64 = [0.0, 1.0, 0.0],
-    tangent: [3]f64 = [1.0, 0.0, 0.0],
-    tangent_sign: f64 = 1.0,
-    joints: [4]u16 = [0 as u16; 4],
-    weights: [4]f32 = [1.0 as f32, 0.0 as f32, 0.0 as f32, 0.0 as f32],
+/// One point of a mesh: 40 bytes.
+up type Point = {
+    place: [3]f32,
+    normal: [3]f32 = [0.0; 3],
+    /// Along the picture's first number; `w` is 1 or -1, the side of `cross(normal, tangent)` that the second goes to.
+    tangent: [4]f32 = [0.0; 4],
 }
 
-up type DeformedVertex = {
-    pos: [3]f64 = [0.0, 0.0, 0.0],
-    normal: [3]f64 = [0.0, 1.0, 0.0],
-    tangent: [3]f64 = [1.0, 0.0, 0.0],
-    tangent_sign: f64 = 1.0,
-}
+/// What a point leans on: up to four of the skin's joints, by their places in `rig.Skin.joints`, and how much on each. The
+/// weights add up to 1. A mesh whose points lean on more has a second list of them.
+up type Tie = { joints: [4]u16 = [0; 4], weights: [4]f32 = [0.0; 4] }
 
-up type MorphDelta = {
-    pos: [3]f64 = [0.0, 0.0, 0.0],
-    normal: [3]f64 = [0.0, 0.0, 0.0],
-    tangent: [3]f64 = [0.0, 0.0, 0.0],
-}
+let NO_TIES = [Tie {}]
 
-up type Aabb = {
-    min: [3]f64 = [1e30, 1e30, 1e30],
-    max: [3]f64 = [-1e30, -1e30, -1e30],
-    valid: bool = false,
-}
-
-up fn Aabb.empty() -> Aabb {
-    return Aabb {
-        min: [1e30, 1e30, 1e30],
-        max: [-1e30, -1e30, -1e30],
-        valid: false,
-    }
-}
-
-up fn Aabb.expand(self: *Aabb, p: [3]f64) {
-    if !self.valid {
-        self.min = p
-        self.max = p
-        self.valid = true
-        return
-    }
-    if p.x < self.min.x { self.min.x = p.x }
-    if p.y < self.min.y { self.min.y = p.y }
-    if p.z < self.min.z { self.min.z = p.z }
-    if p.x > self.max.x { self.max.x = p.x }
-    if p.y > self.max.y { self.max.y = p.y }
-    if p.z > self.max.z { self.max.z = p.z }
-}
-
-up fn Aabb.merge(self: *Aabb, other: Aabb) {
-    if !other.valid { return }
-    self.expand(other.min)
-    self.expand(other.max)
-}
-
-up fn Aabb.contains(self: Aabb, p: [3]f64, eps: f64) -> bool {
-    if !self.valid { return false }
-    return p.x >= self.min.x - eps && p.x <= self.max.x + eps &&
-           p.y >= self.min.y - eps && p.y <= self.max.y + eps &&
-           p.z >= self.min.z - eps && p.z <= self.max.z + eps
-}
-
-/// Selects the top-4 positive finite influences from arbitrary `(joints_in, weights_in)`,
-/// normalizes their sum to 1.0, and writes them to `out_joints` / `out_weights`.
-/// Returns false if any input weight is nonfinite/negative or total weight <= 0.
-up fn normalize_weights_top4(
-    joints_in: []u16,
-    weights_in: []f32,
-    out_joints: *[4]u16,
-    out_weights: *[4]f32,
-) -> bool {
-    if joints_in.len != weights_in.len { return false }
-    let n = joints_in.len
-    if n == 0 { return false }
-    var top_j = [0 as u16; 4]
-    var top_w = [0.0; 4]
-
+/// Bends points: `out` gets where each is in the model, with normal and tangent of length 1, or 0 where it had none. `more` is
+/// empty or as long as `ties`. The palette is of columns (`Model.palette_columns`). Nothing is checked here but lengths; that
+/// all joints are there `check` tells once.
+///
+/// A normal stays upright on its surface under any scale, uneven or mirrored.
+up fn deform(points: []Point, ties: []Tie, more: []Tie, palette: [][4][4]f32, out: []Point) {
+    let n = points.len
+    assert(ties.len >= n && out.len >= n && (more.len == 0 || more.len >= n))
+    // Whether some joint is mirrored, which is rare, so that the others need not be asked at each point.
+    var flips = false
+    loop m in palette { if math.dot(m[0].xyz, math.cross(m[1].xyz, m[2].xyz)) < 0.0 { flips = true } }
+    // Two columns to a row of eight.
+    let p = palette.ptr as ^[2][8]f32
     loop i in 0..n {
-        let w = weights_in[i] as f64
-        if !am.is_finite(w) || w < 0.0 { return false }
-        if w == 0.0 { continue }
-        // Insert into sorted descending top-4
-        if w > top_w[3] {
-            top_w[3] = w
-            top_j[3] = joints_in[i]
-            var k: i64 = 3
-            loop k > 0 && top_w[k] > top_w[k - 1] {
-                let tw = top_w[k - 1]; top_w[k - 1] = top_w[k]; top_w[k] = tw
-                let tj = top_j[k - 1]; top_j[k - 1] = top_j[k]; top_j[k] = tj
-                k -= 1
+        let t = &ties[i]
+        let w = t.weights
+        let (a, b, c, d) = (&p[t.joints[0] as i64], &p[t.joints[1] as i64], &p[t.joints[2] as i64], &p[t.joints[3] as i64])
+        var two = a[0] * w.x + b[0] * w.y + c[0] * w.z + d[0] * w.w
+        var rest = a[1] * w.x + b[1] * w.y + c[1] * w.z + d[1] * w.w
+        if more.len > 0 {
+            let u = &more[i]
+            let v = u.weights
+            let (e, f, g, h) = (&p[u.joints[0] as i64], &p[u.joints[1] as i64], &p[u.joints[2] as i64], &p[u.joints[3] as i64])
+            two += e[0] * v.x + f[0] * v.y + g[0] * v.z + h[0] * v.w
+            rest += e[1] * v.x + f[1] * v.y + g[1] * v.z + h[1] * v.w
+        }
+        let (first, last) = (&two as ^[4]f32, &rest as ^[4]f32)
+        let (x, y, z, at) = (first[0], first[1], last[0], last[1])
+        let v = points[i].place
+        let place = x * v.x + y * v.y + z * v.z + at
+        // The columns' cross products, which turn a plane with what lies in it: each still to be turned round by one, which is
+        // done to their sum.
+        let xr = x.yzxw
+        let yr = y.yzxw
+        let zr = z.yzxw
+        let yz = y * zr - yr * z
+        let zx = z * xr - zr * x
+        let xy = x * yr - xr * y
+        let m = points[i].normal
+        let normal = (yz * m.x + zx * m.y + xy * m.z).yzxw
+        // What is mirrored turned it inside out.
+        let side = if flips { math.copysign(1.0 as f32, math.dot(x.xyz, yz.yzx)) } else { 1.0 }
+        let g = points[i].tangent
+        let along = x * g.x + y * g.y + z * g.z
+        // What little is added leaves 0 as it is.
+        let nn = normal * normal
+        let gg = along * along
+        let upright = normal * (side / math.sqrt(nn.x + nn.y + nn.z + 1e-30))
+        let one = along * (1.0 / math.sqrt(gg.x + gg.y + gg.z + 1e-30))
+        out[i].place = place.xyz
+        out[i].normal = upright.xyz
+        out[i].tangent = [one.x, one.y, one.z, g.w * side]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What a point leans on
+// ---------------------------------------------------------------------------
+
+/// The heaviest of what a point leans on: as many as are in `first`, and beyond four in `second`; and how much of the whole was
+/// left out.
+up type Kept = { first: Tie, second: Tie, lost: f32 }
+
+/// Keeps the `most` heaviest, up to 8, heaviest first, and has them add up to 1. A joint named twice is one. Weights that are
+/// none, or not above 0, are left out. Where nothing is left the weights are 0.
+up fn keep(joints: []u16, weights: []f32, most: i64) -> Kept {
+    assert(joints.len == weights.len && most >= 1 && most <= 8)
+    var (of, much) = ([0 as u16; 8], [0.0 as f32; 8])
+    var (n, all) = (0, 0.0 as f32)
+    loop i, j in joints {
+        var w = weights[i]
+        if !(w > 0.0) || math.is_inf(w) { continue }
+        // One that was named before counts there.
+        var before = false
+        loop k in 0..i { if joints[k] == j && weights[k] > 0.0 && !math.is_inf(weights[k]) { before = true } }
+        if before { continue }
+        loop k in i + 1..joints.len { if joints[k] == j && weights[k] > 0.0 && !math.is_inf(weights[k]) { w += weights[k] } }
+        all += w
+        // To its place among the heaviest.
+        var at = n
+        loop at > 0 && much[at - 1] < w { at -= 1 }
+        if at >= most { continue }
+        if n < most { n += 1 }
+        var k = n - 1
+        loop k > at {
+            of[k] = of[k - 1]
+            much[k] = much[k - 1]
+            k -= 1
+        }
+        of[at] = j
+        much[at] = w
+    }
+    var sum = 0.0 as f32
+    loop w in much[..] { sum += w }
+    var out = Kept { first: Tie {}, second: Tie {}, lost: if all > 0.0 { math.max((all - sum) / all, 0.0) } else { 0.0 } }
+    loop k in 0..n {
+        let t = if k < 4 { &out.first } else { &out.second }
+        t.joints[k % 4] = of[k]
+        t.weights[k % 4] = much[k] / sum
+    }
+    return out
+}
+
+/// What is wrong with a mesh, and at which point.
+up type SkinErr =
+    /// There are fewer ties than points.
+    | Short
+    /// Numbers that are none.
+    | BadPoint(i64)
+    /// It leans on a joint that the skin has not.
+    | BadJoint(i64)
+    /// A weight below 0 or that is no number, or weights that do not add up to 1.
+    | BadWeights(i64)
+    /// The reader of the file has no such mesh, or said what cannot be.
+    | BadMesh
+    | BadAxes
+    /// The rig has no channel of this shape's name (`morph.load`).
+    | NoChannel(i64)
+
+/// Whether a mesh can be bent by a skin of so many joints: once, when it is loaded.
+up fn check(points: []Point, ties: []Tie, more: []Tie, joints: i64) -> void ! SkinErr {
+    if ties.len < points.len || more.len > 0 && more.len < points.len { return err(SkinErr.Short) }
+    loop i, p in points {
+        if !math.is_finite(math.sum(p.place) + math.sum(p.normal) + math.sum(p.tangent)) { return err(SkinErr.BadPoint(i)) }
+        var sum = 0.0 as f32
+        loop half in 0..if more.len > 0 { 2 } else { 1 } {
+            let t = if half == 0 { ties[i] } else { more[i] }
+            loop k in 0..4 {
+                if !(t.weights[k] >= 0.0) { return err(SkinErr.BadWeights(i)) }
+                // One of no weight is read all the same.
+                if t.joints[k] as i64 >= joints { return err(SkinErr.BadJoint(i)) }
+                sum += t.weights[k]
             }
         }
+        if !(math.abs(sum - 1.0) < 1e-3) { return err(SkinErr.BadWeights(i)) }
     }
-
-    let sum = top_w[0] + top_w[1] + top_w[2] + top_w[3]
-    if sum <= 1e-12 || !am.is_finite(sum) { return false }
-    let inv = 1.0 / sum
-    loop k in 0..4 {
-        out_joints[k] = top_j[k]
-        out_weights[k] = (top_w[k] * inv) as f32
-    }
-    return true
+    return ok()
 }
 
-up type InfluencePolicy = | Strict | TopFour
-// glTF 2.0 section 3.7.3. All sets for a single vertex arrive together.
-// TopFour permits only dropping the smallest extra weights. Invalid
-// zero-weight indices, duplicate active joints and zero sums still fail.
-up fn influences(ids:[]u16,weights:[]f32,count:i64,policy:InfluencePolicy,out:*SkinVertex) -> ?f64 {
-    if ids.len!=weights.len || ids.len==0 || ids.len%4!=0 || count<=0 || count>65536 {return null}
-    var active=0;var sum=0.0
-    loop j in 0..ids.len {
-        let w=weights[j] as f64
-        if !am.is_finite(w) || w<0.0 || ids[j] as i64>=count {return null}
-        if w==0.0 {continue}
-        loop k in 0..j {if ids[k]==ids[j] && weights[k]>0.0 {return null}}
-        active+=1;sum+=w
-    }
-    if active==0 || (active>4 && policy==InfluencePolicy.Strict) || math.abs(sum-1.0)>1e-3 {return null}
-    if !normalize_weights_top4(ids,weights,&out.joints,&out.weights) {return null}
-    var discarded=0.0
-    if active>4 {
-        loop i in 0..ids.len {
-            var kept=false
-            loop j in 0..4 {if out.joints[j]==ids[i] {kept=true}}
-            if !kept {discarded+=weights[i] as f64}
-        }
-    }
-    return discarded
-}
-
-/// Validates skin vertices against `skin_joint_count` (finite attributes, valid joint indices
-/// for active weights, non-negative weights summing within `1e-3` of 1.0).
-up fn validate_skin_vertices(verts: []SkinVertex, skin_joint_count: i64) -> bool {
-    loop i in 0..verts.len {
-        let v = verts[i]
-        if (v.tangent_sign!=1.0 && v.tangent_sign!= -1.0) || !am.is_finite_vec3(v.pos) || !am.is_finite_vec3(v.normal) || !am.is_finite_vec3(v.tangent) {
-            return false
-        }
-        var sum = 0.0
-        loop k in 0..4 {
-            let w = v.weights[k] as f64
-            if !am.is_finite(w) || w < 0.0 { return false }
-            if w > 0.0 {
-                if v.joints[k] as i64 >= skin_joint_count { return false }
-                sum += w
-            }
-        }
-        if math.abs(sum - 1.0) > 1e-3 { return false }
-    }
-    return true
-}
-
-// Shared by the deformer and its sampled bounds oracle.
-fn blended_matrix(sv: *SkinVertex, palette: [][4][4]f64) -> [4][4]f64 {
-    let pal_len = palette.len
-    var m: [4][4]f64 = [[0.0; 4]; 4]
-    var total_w = 0.0
-    loop k in 0..4 {
-        let w = sv.weights[k] as f64
-        if w > 0.0 {
-            let j = sv.joints[k] as i64
-            if j >= 0 && j < pal_len {
-                let pj = palette[j]
-                // The top three rows: the last is 0, 0, 0, 1.
-                loop r in 0..3 {
-                    loop c in 0..4 { m[c][r] += pj[c][r] * w }
-                }
-                total_w += w
-            }
-        }
-    }
-    if total_w <= 1e-12 {
-        m = math.identity[f64, 4]()
-    } else {
-        m[3][3] = 1.0
-    }
-    return m
-}
-
-/// Deforms `src` into caller-owned `out` with zero heap allocations:
-/// 1. Applies `morph_weights` over `morph_deltas` (layout: `target * vert_count + vert_idx`) BEFORE skinning.
-/// 2. Computes Linear Blend Skinning matrix `M = sum(w_k * palette[j_k])`.
-/// 3. Transforms position by `M`, normal by signed cofactor (`mat4_transform_normal` — translation never leaks),
-///    and tangent by upper-left 3x3 orthogonalized against deformed normal.
-/// Returns the exact deformed `Aabb`.
-up fn deform_mesh(
-    src: []SkinVertex,
-    morph_deltas: []MorphDelta,
-    morph_weights: []f64,
-    palette: [][4][4]f64,
-    out: []DeformedVertex,
-) -> Aabb {
-    // Target-major stride is always the source vertex count. Partial output
-    // would silently associate the second target with the wrong vertex.
-    let n = src.len
-    if n==0 || out.len<n || morph_deltas.len%n!=0 || !validate_skin_vertices(src,palette.len) {return Aabb.empty()}
-    let target_count=morph_deltas.len/n
-    if morph_weights.len!=target_count {return Aabb.empty()}
-    loop i in 0..palette.len {if !am.is_finite_mat4(palette[i]) {return Aabb.empty()}}
-    loop i in 0..target_count {if !am.is_finite(morph_weights[i]) {return Aabb.empty()}}
-    loop i in 0..morph_deltas.len {
-        let d=&morph_deltas[i]
-        if !am.is_finite_vec3(d.pos) || !am.is_finite_vec3(d.normal) || !am.is_finite_vec3(d.tangent) {return Aabb.empty()}
-    }
-    var bounds = Aabb.empty()
-
+/// The same skin with its joints' flesh thicker or longer, by a size for each along its own axes: broad arms, a large head.
+/// What stands in a joint is not changed by it, as it would be by the joint's scale. `bind` is where the new matrices go, one
+/// for each joint. Palettes and bounds are then asked for this skin.
+up fn sized(from: *rig.Skin, sizes: [][3]f32, bind: [][4][4]f32) -> rig.Skin {
+    let n = from.joints.len
+    assert(sizes.len >= n && bind.len >= n)
     loop i in 0..n {
-        let sv = src[i]
-        var p = sv.pos
-        var nrm = sv.normal
-        var tan = sv.tangent
-
-        // 1. Pre-skin morph target deltas (source remains immutable)
-        loop t in 0..target_count {
-            let mw = morph_weights[t]
-            if math.abs(mw) > 1e-12 {
-                let d = morph_deltas[t * n + i]
-                p = p + d.pos * mw
-                nrm = nrm + d.normal * mw
-                tan = tan + d.tangent * mw
-            }
-        }
-
-        let m = blended_matrix(&sv, palette)
-
-        // 3. Transform position, cofactor normal, and Gram-Schmidt tangent
-        let dp = [
-            m[0][0] * p.x + m[1][0] * p.y + m[2][0] * p.z + m[3][0],
-            m[0][1] * p.x + m[1][1] * p.y + m[2][1] * p.z + m[3][1],
-            m[0][2] * p.x + m[1][2] * p.y + m[2][2] * p.z + m[3][2],
-        ]
-        var dn = am.mat4_transform_normal(m, nrm)
-        if math.dot(dn, dn)<0.5 {
-            dn=if math.dot(nrm, nrm)>1e-20 {math.normalize(nrm)} else {[0.0,1.0,0.0]}
-        }
-        let dt_raw = am.mat4_transform_dir(m, tan)
-        let dt_orth = dt_raw - dn * math.dot(dn, dt_raw)
-        let axis=if math.abs(dn.y)<0.9 {[0.0,1.0,0.0]} else {[0.0,0.0,1.0]}
-        // By the reciprocal: one division for each vertex and not three.
-        let dt=if math.dot(dt_orth, dt_orth)>1e-20 {dt_orth * (1.0 / math.norm(dt_orth))} else {math.normalize(math.cross(dn, axis))}
-
-        out[i] = DeformedVertex {
-            pos: dp,
-            normal: dn,
-            tangent: dt,
-            tangent_sign: if am.mat4_det3(m)<0.0 {-sv.tangent_sign} else {sv.tangent_sign},
-        }
-        bounds.expand(dp)
+        let s: [4]f32 = [sizes[i].x, sizes[i].y, sizes[i].z, 1.0]
+        loop c in 0..4 { bind[i][c] = from.bind[i][c] * s }
     }
-
-    return bounds
+    return rig.Skin { name: from.name, joints: from.joints, bind: bind[0..n] }
 }
 
-/// Computes a conservative culling AABB across `pose_count` sampled skin palettes
-/// (each of stride `palette_stride`) and worst-case morph target amplitudes `max_abs_morph`.
-/// Only sampled transforms are enclosed. The caller must evaluate the current
-/// pose or supply a proven swept margin to cull between samples. Invalid data
-/// returns an invalid AABB, which must disable rejection.
-up fn compute_conservative_bounds(
-    src: []SkinVertex,
-    morph_deltas: []MorphDelta,
-    max_abs_morph: []f64,
-    palettes: [][4][4]f64,
-    palette_stride: i64,
-    pose_count: i64,
-    margin: f64,
-) -> Aabb {
-    var bounds = Aabb.empty()
-    let n = src.len
-    if n == 0 || pose_count <= 0 || palette_stride <= 0 ||
-       pose_count > palettes.len / palette_stride || morph_deltas.len % n != 0 ||
-       margin < 0.0 || !am.is_finite(margin) { return bounds }
-    let targets = morph_deltas.len / n
-    if max_abs_morph.len < targets || !validate_skin_vertices(src,palette_stride) { return bounds }
-    loop i in 0..(pose_count*palette_stride) {if !am.is_finite_mat4(palettes[i]) {return bounds}}
-    loop t in 0..targets {
-        if !am.is_finite(max_abs_morph[t]) { return bounds }
+/// The same skin for a level of detail (`rig.lod`): what leans on a joint that is left out goes with the nearest one above it
+/// that is not, as if the joint stood at rest. For the same points and ties. It is the allocator's.
+up fn at_level(r: *rig.Rig, from: *rig.Skin, level: i64, alloc: mem.Allocator) -> rig.Skin {
+    let (joints, bind, count) = (rig.kept(alloc, from.joints), rig.kept(alloc, from.bind), r.at(level))
+    loop i in 0..joints.len {
+        loop joints[i] as i64 >= count && r.parent[joints[i] as i64] as i64 >= 0 {
+            bind[i] = math.mul(rig.one(r.rest, joints[i]).to_matrix(), bind[i])
+            joints[i] = r.parent[joints[i] as i64]
+        }
     }
-    loop s in 0..pose_count {
-        let base = s * palette_stride
-        let palette = palettes[base..base + palette_stride]
+    return rig.Skin { name: from.name, joints, bind }
+}
+
+// ---------------------------------------------------------------------------
+// How far it reaches
+// ---------------------------------------------------------------------------
+
+/// For each joint of a skin a box about all that leans on it, as the joint has it. From them follows a box about the whole in
+/// any pose, for the cost of the joints and not of the points, and never smaller than the mesh as `deform` bends it.
+up type Bounds = { boxes: []shape.Box[f32, 3] }
+
+up fn Bounds.new(alloc: mem.Allocator, points: []Point, ties: []Tie, more: []Tie, bones: *rig.Skin) -> Bounds {
+    let boxes = rig.many(alloc, bones.joints.len, shape.Box.none[f32, 3]())
+    loop i, p in points {
+        loop half in 0..if more.len > 0 { 2 } else { 1 } {
+            let t = if half == 0 { ties[i] } else { more[i] }
+            loop k in 0..4 {
+                if !(t.weights[k] > 0.0) { continue }
+                let j = t.joints[k] as i64
+                let m = &bones.bind[j]
+                let at = m[0] * p.place.x + m[1] * p.place.y + m[2] * p.place.z + m[3]
+                boxes[j] = boxes[j].reach(at.xyz)
+            }
+        }
+    }
+    return Bounds { boxes }
+}
+up fn Bounds.free(b: *Bounds, alloc: mem.Allocator) { mem.free_array(alloc, b.boxes.ptr, b.boxes.len) }
+
+/// The box about the mesh in a pose, in the model. `bones` is the skin that the bounds are of.
+up fn Bounds.at(b: *Bounds, m: *pose.Model, bones: *rig.Skin) -> shape.Box[f32, 3] {
+    let far = math.INF as f32
+    var lo: [4]f32 = [far; 4]
+    var hi: [4]f32 = [-far; 4]
+    loop i, box in b.boxes {
+        if box.lo.x > box.hi.x { continue }
+        let t = &m.at[bones.joints[i] as i64]
+        let (c, h) = ((box.lo + box.hi) * 0.5, (box.hi - box.lo) * 0.5)
+        let middle = t[0] * c.x + t[1] * c.y + t[2] * c.z + t[3]
+        let half = math.abs(t[0]) * h.x + math.abs(t[1]) * h.y + math.abs(t[2]) * h.z
+        lo = math.min(lo, middle - half)
+        hi = math.max(hi, middle + half)
+    }
+    return shape.Box[f32, 3] { lo: lo.xyz, hi: hi.xyz }
+}
+
+// ---------------------------------------------------------------------------
+// From files
+// ---------------------------------------------------------------------------
+
+/// What a reader of files must be able to say for its meshes to be loaded. A mesh here is what is drawn at once and in one
+/// place: a part of one with a material of its own, or one that several nodes have, counts for itself. `kit.model.gltf`'s
+/// document has these methods.
+up type Meshes = interface {
+    /// As `Source` has it.
+    fn axes(self) -> ([3]f32, [3]f32, [3]f32, f64)
+    fn meshes(self) -> i64
+    /// Its node; its skin, -1 for none; how many fours of joints a point leans on; and how many shapes it has.
+    fn mesh_of(self, mesh: i64) -> (i64, i64, i64, i64)
+    /// Places, normals, and tangents with their side; the last two may be empty.
+    fn mesh_points(self, mesh: i64) -> ([][3]f32, [][3]f32, [][4]f32)
+    /// One four of each point: which of the skin's joints, and how much.
+    fn mesh_ties(self, mesh: i64, four: i64) -> ([][4]u16, [][4]f32)
+    /// The name of a shape, and how far it moves each place, normal and tangent; the last two may be empty.
+    fn mesh_shape(self, mesh: i64, shape: i64) -> (str, [][3]f32, [][3]f32, [][3]f32)
+}
+
+/// A mesh as it leans on a skin. Its triangles are the reader's: the points are in the file's order.
+up type Mesh = {
+    node: i64,
+    /// Which skin of the file, or -1; then there are no ties.
+    skin: i64,
+    points: []Point,
+    ties: []Tie,
+    /// Empty where no point leans on more than four.
+    more: []Tie,
+    /// The most that any point lost where it leaned on more than eight joints.
+    lost: f32,
+    memory: *mem.Arena,
+}
+up fn Mesh.free(m: *Mesh) { rig.disown(m.memory) }
+
+fn fits[T](all: []T, n: i64) -> bool { return all.len == 0 || all.len == n }
+
+/// How a file's meshes come into another convention; null for one that says none. For what loads parts of them.
+up fn across[M: Meshes](from: *M, to: ?axes.Axes) -> ?axes.Change {
+    let (right, above, ahead, metre) = from.axes()
+    let held = axes.Axes.of(right, above, ahead, metre)
+    if held == null { return null }
+    return axes.change(held, if to == null { held } else { to })
+}
+
+/// Fills a mesh from any reader of files: for whoever bends it here, or wants its bounds. `to` is the convention its rig was
+/// loaded in, or null for the file's own. Weights are put right; what they lean on is not compared with the skin (`check`).
+up fn load[M: Meshes](from: *M, mesh: i64, to: ?axes.Axes, alloc: mem.Allocator) -> Mesh ! SkinErr {
+    if mesh < 0 || mesh >= from.meshes() { return err(SkinErr.BadMesh) }
+    let by = across(from, to)
+    if by == null { return err(SkinErr.BadAxes) }
+    let (node, skin, fours, _) = from.mesh_of(mesh)
+    let (places, normals, tangents) = from.mesh_points(mesh)
+    let n = places.len
+    if n == 0 || !fits(normals, n) || !fits(tangents, n) || fours < 0 || skin >= 0 && fours == 0 { return err(SkinErr.BadMesh) }
+    let memory = rig.own(alloc)
+    let points = rig.many(memory, n, Point { place: [0.0; 3] })
+    let side = if by.mirrors { -1.0 as f32 } else { 1.0 }
+    loop i in 0..n {
+        points[i].place = by.place(places[i])
+        if normals.len > 0 { points[i].normal = by.direction(normals[i]) }
+        if tangents.len > 0 {
+            let t = by.direction(tangents[i].xyz)
+            points[i].tangent = [t.x, t.y, t.z, tangents[i].w * side]
+        }
+    }
+    var out = Mesh { node, skin, points, ties: NO_TIES[0..0], more: NO_TIES[0..0], lost: 0.0, memory }
+    if skin < 0 { return ok(out) }
+    var scratch = mem.Arena.new(alloc)
+    defer scratch.destroy()
+    let (joints, weights) = (rig.many[u16](&scratch, n * fours * 4, 0), rig.many[f32](&scratch, n * fours * 4, 0.0))
+    loop f in 0..fours {
+        let (of, much) = from.mesh_ties(mesh, f)
+        if of.len != n || much.len != n {
+            out.free()
+            return err(SkinErr.BadMesh)
+        }
         loop i in 0..n {
-            let m = blended_matrix(&src[i], palette)
-            let dp = math.mul(m, [src[i].pos.x, src[i].pos.y, src[i].pos.z, 1.0]).xyz
-            // Each morph can independently take either sign. Sum its
-            // absolute transformed contribution on each axis, including shear.
-            var pad = [margin, margin, margin]
-            loop t in 0..targets {
-                let d = am.mat4_transform_dir(m, morph_deltas[t * n + i].pos)
-                let w = math.abs(max_abs_morph[t])
-                pad.x += math.abs(d.x) * w
-                pad.y += math.abs(d.y) * w
-                pad.z += math.abs(d.z) * w
+            loop k in 0..4 {
+                joints[(i * fours + f) * 4 + k] = of[i][k]
+                weights[(i * fours + f) * 4 + k] = much[i][k]
             }
-            let lo = dp - pad
-            let hi = dp + pad
-            if !am.is_finite_vec3(lo) || !am.is_finite_vec3(hi) { return Aabb.empty() }
-            bounds.expand(lo)
-            bounds.expand(hi)
         }
     }
-    return bounds
+    let ties = rig.many(memory, n, Tie {})
+    let second = rig.many(&scratch, n, Tie {})
+    var any = false
+    loop i in 0..n {
+        let kept = keep(joints[i * fours * 4..(i + 1) * fours * 4], weights[i * fours * 4..(i + 1) * fours * 4], 8)
+        ties[i] = kept.first
+        second[i] = kept.second
+        out.lost = math.max(out.lost, kept.lost)
+        any = any || kept.second.weights.x > 0.0
+        // One that leans on nothing stays with the first joint, and is not drawn to the middle of the model.
+        if !(kept.first.weights.x > 0.0) { ties[i].weights.x = 1.0 }
+    }
+    out.ties = ties
+    if any {
+        let more = rig.many(memory, n, Tie {})
+        rig.copy(more, second)
+        out.more = more
+    }
+    return ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+test use std.testing
+test use kit.math.quat
+test use kit.math.trs
+
+// A chain of joints whose rest and pose are by chance, with scales of all kinds, and a mesh by chance that leans on them.
+test type Scene = { rig: rig.Rig, pose: pose.Pose, model: pose.Model, points: [60]Point, ties: [60]Tie, more: [60]Tie }
+test fn chance(g: *rand.Rng, size: f32) -> trs.Trs[f32] {
+    let one = fn(g: *rand.Rng) -> f32 { return (g.next_f64() * 2.0 - 1.0) as f32 }
+    let axis = math.normalize([one(g), one(g), one(g) + 1.5])
+    let some = fn(g: *rand.Rng, size: f32) -> f32 { return 1.0 + (g.next_f64() as f32 - 0.5) * size }
+    return trs.Trs[f32] { at: [one(g), one(g), one(g)], turn: quat.Quat.about(axis, one(g) * 3.0), size: [some(g, size), some(g, size), some(g, size) * if size > 0.0 && g.next_bool() { -1.0 as f32 } else { 1.0 }] }
+}
+test fn scene(g: *rand.Rng) -> Scene {
+    var b = rig.Builder.new(&testing.alloc, axes.HOME)
+    defer b.free()
+    var (bind, joints, whole) = ([math.identity[f32, 4](); 6], [0; 6], math.identity[f32, 4]())
+    loop i in 0..6 {
+        let rest = chance(g, 0.0)
+        joints[i] = b.joint(["a", "b", "c", "d", "e", "f"][i], i - 1, rest)
+        whole = math.mul(whole, rest.to_matrix())
+        bind[i] = math.inverse(whole)
+    }
+    b.skin("all", joints[..], bind[..])
+    let r = b.finish(&testing.alloc) catch { panic("no rig") }
+    var s = Scene {
+        pose: pose.Pose.new(&testing.alloc, &r), model: pose.Model.new(&testing.alloc, &r), rig: r, points: [Point { place: [0.0; 3] }; 60], ties: [Tie {}; 60], more: [Tie {}; 60],
+    }
+    loop j in 0..6 { s.pose.set(j as rig.Joint, chance(g, 0.8)) }
+    s.pose.to_model(&s.rig, &s.model)
+    loop i in 0..60 {
+        let (a, c) = (chance(g, 0.0), chance(g, 0.0))
+        let t = a.turn.rotate([1.0, 0.0, 0.0])
+        s.points[i] = Point { place: c.at * 2.0, normal: a.turn.rotate([0.0, 1.0, 0.0]), tangent: [t.x, t.y, t.z, 1.0] }
+        var (of, much) = ([0 as u16; 8], [0.0 as f32; 8])
+        loop k in 0..8 {
+            of[k] = g.next_range(0, 5) as u16
+            much[k] = g.next_f64() as f32
+        }
+        let kept = keep(of[..], much[..], 8)
+        s.ties[i] = kept.first
+        s.more[i] = kept.second
+    }
+    return s
+}
+test fn Scene.free(s: *Scene) {
+    s.pose.free(&testing.alloc)
+    s.model.free(&testing.alloc)
+    s.rig.free()
+}
+
+test "points go where the matrices by weight put them, normals stay upright, and bounds hold all" {
+    var g = rand.Rng.new(5)
+    loop round in 0..20 {
+        var s = scene(&g)
+        defer s.free()
+        let bones = &s.rig.skins[0]
+        var palette = [math.identity[f32, 4](); 6]
+        s.model.palette_columns(bones, palette[..])
+        _ = check(s.points[..], s.ties[..], s.more[..], 6) catch { panic("refused") }
+        var out = [Point { place: [0.0; 3] }; 60]
+        deform(s.points[..], s.ties[..], s.more[..], palette[..], out[..])
+        var bounds = Bounds.new(&testing.alloc, s.points[..], s.ties[..], s.more[..], bones)
+        defer bounds.free(&testing.alloc)
+        let box = bounds.at(&s.model, bones)
+        loop i in 0..60 {
+            var m: [4][4]f64 = [[0.0; 4]; 4]
+            loop k in 0..8 {
+                let (j, w) = if k < 4 { (s.ties[i].joints[k], s.ties[i].weights[k]) } else { (s.more[i].joints[k - 4], s.more[i].weights[k - 4]) }
+                loop c in 0..4 { loop e in 0..4 { m[c][e] += palette[j as i64][c][e] as f64 * w as f64 } }
+            }
+            let p = s.points[i]
+            let far = m[0] * p.place.x as f64 + m[1] * p.place.y as f64 + m[2] * p.place.z as f64 + m[3]
+            loop e in 0..3 { assert(math.abs(out[i].place[e] as f64 - far[e]) < 2e-5 && out[i].place[e] > box.lo[e] - 1e-4 && out[i].place[e] < box.hi[e] + 1e-4) }
+            // A plane's own two directions, moved, are square to the moved normal, which is on the side it was.
+            let det = math.dot(m[0].xyz, math.cross(m[1].xyz, m[2].xyz))
+            if math.abs(det) < 1e-3 { continue }
+            let side = math.cross(p.normal, p.tangent.xyz)
+            let (n, t) = (out[i].normal as [3]f64, out[i].tangent.xyz as [3]f64)
+            let u = math.normalize((m[0] * side.x as f64 + m[1] * side.y as f64 + m[2] * side.z as f64).xyz)
+            assert(math.abs(math.norm(n) - 1.0) < 1e-5 && math.abs(math.norm(t) - 1.0) < 1e-5 && math.abs(math.dot(n, t)) < 1e-3 && math.abs(math.dot(n, u)) < 1e-3)
+            let high = (m[0] * p.normal.x as f64 + m[1] * p.normal.y as f64 + m[2] * p.normal.z as f64).xyz
+            assert(math.dot(n, high) > 0.0 && out[i].tangent.w == if det < 0.0 { -1.0 as f32 } else { 1.0 })
+        }
+        // Without the second list, and at rest, a mesh is what it was.
+        s.pose.rest(&s.rig)
+        s.pose.to_model(&s.rig, &s.model)
+        s.model.palette_columns(bones, palette[..])
+        deform(s.points[..], s.ties[..], s.more[..], palette[..], out[..])
+        loop i in 0..60 { assert(math.distance(out[i].place, s.points[i].place) < 1e-4 && math.distance(out[i].normal, s.points[i].normal) < 1e-4) }
+    }
+}
+
+test "flesh is made broader without what stands in the joint" {
+    var g = rand.Rng.new(9)
+    var s = scene(&g)
+    defer s.free()
+    var (sizes, bind) = ([[1.0 as f32; 3]; 6], [math.identity[f32, 4](); 6])
+    sizes[2] = [2.0, 1.0, 3.0]
+    let thick = sized(&s.rig.skins[0], sizes[..], bind[..])
+    var (a, b) = ([math.identity[f32, 4](); 6], [math.identity[f32, 4](); 6])
+    s.model.palette_columns(&s.rig.skins[0], a[..])
+    s.model.palette_columns(&thick, b[..])
+    assert(a[1] == b[1] && a[3] == b[3] && a[2] != b[2])
+    // A place in the joint, by way of the mesh, is twice and three times as far out.
+    let at = math.mul(math.inverse(s.rig.skins[0].bind[2]), [0.1 as f32, 0.2, 0.3, 1.0])
+    let (put, want) = (math.mul(b[2], at), math.mul(s.model.at[2], [0.2 as f32, 0.2, 0.9, 1.0]))
+    assert(math.distance(put.xyz, want.xyz) < 1e-5)
+}
+
+test "the heaviest are kept and add up to 1, and what cannot be bent is refused at its point" {
+    let k = keep([3 as u16, 1, 3, 7, 2, 9][..], [0.1 as f32, 0.3, 0.2, 0.0, 0.15, math.NAN as f32][..], 2)
+    assert(k.first.joints[0] == 1 && k.first.joints[1] == 3 || k.first.joints[0] == 3 && k.first.joints[1] == 1)
+    assert(math.abs(k.first.weights.x - 0.5) < 1e-6 && math.abs(k.first.weights.y - 0.5) < 1e-6 && k.first.weights.z == 0.0 && math.abs(k.lost - 0.2) < 1e-6)
+    let five = keep([1 as u16, 2, 3, 4, 5][..], [0.1 as f32, 0.2, 0.3, 0.4, 0.5][..], 8)
+    assert(five.first.joints == [5 as u16, 4, 3, 2] && five.second.joints[0] == 1 && math.abs(five.second.weights.x - 0.1 / 1.5) < 1e-6 && five.lost == 0.0)
+    assert(keep([1 as u16][..], [0.0 as f32][..], 4).first.weights.x == 0.0)
+    var (points, ties) = ([Point { place: [0.0; 3] }; 3], [Tie { weights: [1.0, 0.0, 0.0, 0.0] }; 3])
+    let said = fn(points: []Point, ties: []Tie) -> i64 {
+        check(points, ties, ties[0..0], 4) catch |e| { return match e { Short => 1 BadPoint(i) => 10 + i BadJoint(i) => 20 + i BadWeights(i) => 30 + i _ => 99 } }
+        return 0
+    }
+    assert(said(points[..], ties[..]) == 0 && said(points[..], ties[0..2]) == 1)
+    ties[2].joints[3] = 4
+    assert(said(points[..], ties[..]) == 22)
+    ties[1].weights[1] = 0.1
+    assert(said(points[..], ties[..]) == 31)
+    ties[1].weights = [1.5, -0.5, 0.0, 0.0]
+    assert(said(points[..], ties[..]) == 31)
+    points[0].normal.y = math.INF as f32
+    assert(said(points[..], ties[..]) == 10)
 }

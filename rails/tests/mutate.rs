@@ -48,10 +48,11 @@ fn the_mutants_no_test_notices_are_named_by_line_and_change() {
     assert!(!err.contains("m.str:13"), "{err}");
     // Code no test calls cannot be noticed: it is said so.
     assert!(err.contains("rails mutate: reached by no test: m.str:17, in unused: `*` became `+`"), "{err}");
-    assert!(err.contains("rails mutate: 8 mutants: 4 noticed by the tests, 3 not noticed, 1 reached by no test"), "{err}");
+    assert!(err.contains("rails mutate: reached by no test: m.str:17, in unused: `2` became `3`"), "{err}");
+    assert!(err.contains("rails mutate: 9 mutants: 4 noticed by the tests, 3 not noticed, 2 reached by no test"), "{err}");
     let (code, out, _) = rails("weakjson", WEAK, &["--mutate", "--json", "m.str"]);
     assert_eq!(code, 0);
-    assert!(out.starts_with("{\"file\":\"m.str\",\"checks\":[\"mutate\"],\"mutants\":8,\"noticed\":4,\"survived\":[{\"file\":\"m.str\",\"line\":2,\"function\":\"max\",\"change\":\"`>` became `>=`\",\"tests\":[\"max picks the larger\"]}"), "{out}");
+    assert!(out.starts_with("{\"file\":\"m.str\",\"checks\":[\"mutate\"],\"mutants\":9,\"noticed\":4,\"survived\":[{\"file\":\"m.str\",\"line\":2,\"function\":\"max\",\"change\":\"`>` became `>=`\",\"tests\":[\"max picks the larger\"]}"), "{out}");
 }
 
 #[test]
@@ -121,4 +122,32 @@ fn a_condition_of_several_tests_is_said_as_written_and_at_its_own_line() {
     }
     // The whole of either condition turned round is noticed.
     assert!(!err.contains("m.str:6, in odd: the condition") && !err.contains("m.str:16, in both: the condition"), "{err}");
+}
+
+#[test]
+fn a_change_is_noticed_by_a_test_and_not_by_the_check_of_what_was_there() {
+    // BUG 541: `n * 5` changed to `n + 5` is no overflow, but the check `--debug` makes of `n * 5` took it
+    // for one and stopped the test, which looks at nothing. BUG 542: the numbers were left as they were.
+    let src = "fn add(n: i64) -> i64 {\n    return n + 3\n}\n\nfn less(n: u64) -> u64 {\n    return n + 4\n}\n\nfn times(n: i64) -> i64 {\n    return n * 5\n}\n\n\
+               fn thin(n: i32) -> i32 {\n    return n * 6\n}\n\ntest \"looks at nothing\" {\n    let _ = add(1)\n    let _ = less(9)\n    let _ = times(2)\n    let _ = thin(2)\n}\n";
+    let (code, _, err) = rails("own_check", src, &["--mutate", "m.str"]);
+    assert_eq!(code, 0, "{err}");
+    for (line, change) in [(2, "`+` became `-`"), (2, "`3` became `4`"), (6, "`+` became `-`"), (6, "`4` became `5`"), (10, "`*` became `+`"), (10, "`5` became `6`"), (14, "`*` became `+`"), (14, "`6` became `7`")] {
+        assert!(err.lines().any(|l| l.contains(&format!("not noticed: m.str:{line}, ")) && l.contains(change)), "{line} {change}: {err}");
+    }
+    assert!(err.contains("rails mutate: 8 mutants: 0 noticed by the tests, 8 not noticed, 0 reached by no test"), "{err}");
+    // An overflow of its own still stops it.
+    let src = "fn twice(n: i64) -> i64 {\n    return n * 2\n}\n\ntest \"near the end\" {\n    let _ = twice(4611686018427387903)\n}\n";
+    let (_, _, err) = rails("own_overflow", src, &["--mutate", "m.str"]);
+    assert!(!err.contains("`2` became `3`") && err.contains("2 mutants: 1 noticed by the tests, 1 not noticed"), "{err}");
+}
+
+#[test]
+fn a_test_that_ends_no_line_is_told_what_it_reached() {
+    // BUG 539: the marks came after what the test had written, on the same line, and were not found.
+    let src = "use std.io\n\nfn half(n: i64) -> i64 {\n    return n + 1\n}\n\ntest \"one\" {\n    io.print(\"no end\")\n    assert(half(4) == 5)\n}\n\ntest \"two\" {\n    io.print(\"nor here\")\n    assert(half(6) == 7)\n}\n";
+    let (_, _, err) = rails("no_line", src, &["--mutate", "m.str"]);
+    assert!(err.contains("2 mutants: 2 noticed by the tests, 0 not noticed, 0 reached by no test"), "{err}");
+    let (_, _, err) = rails("no_line_audit", src, &["--audit", "m.str"]);
+    assert!(err.contains("coverage: m.str: every statement reached"), "{err}");
 }

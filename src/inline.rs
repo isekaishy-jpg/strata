@@ -85,7 +85,10 @@ pub(crate) fn walk(prog: &mut IrProgram) {
     let one = |id: FnId, mut f: IrFn, functions: &[Option<IrFn>], finished: &[Option<Finished>], through: &[Through]| {
         use_callers_copy(&mut f);
         let calls = |id: FnId| functions[id].as_ref().map_or(Calls::Acts, Calls::of);
-        fold_and_optimize(&mut f, &read_only, &calls);
+        // Small calls first: a loop is worked in rows, or written out turn by turn, as it is with them in it.
+        let small_calls = |f: &IrFn| f.blocks.iter().flat_map(|b| &b.instrs).any(|i| matches!(i, Instr::Call { fn_id, .. } if finished[*fn_id].as_ref().is_some_and(|d| matches!(d.cost, Cost::At(_)))));
+        let whole_loops = !debug && small_calls(&f);
+        fold_and_optimize(&mut f, &read_only, whole_loops, &calls);
         // Writing one function in can make another known: an interface's method, where the value was
         // made in the one and used in the other.
         let own = weight(&f);
@@ -100,10 +103,11 @@ pub(crate) fn walk(prog: &mut IrProgram) {
         for round in 0..if debug { 1 } else { 3 } {
             let inside = Inside { functions, finished, graph: &graph, heads: round == 0 && !debug, own_head: own_head.take() };
             let known = crate::known::work_out_calls(&mut f, functions, &read_only);
-            if !write_in_calls(&mut f, &inside, most_growth(own)) && !known {
+            let written = write_in_calls(&mut f, &inside, most_growth(own));
+            if !written && !known && (round > 0 || !whole_loops) {
                 break;
             }
-            fold_and_optimize(&mut f, &read_only, &calls);
+            fold_and_optimize(&mut f, &read_only, false, &calls);
         }
         // A pure call whose answer nothing reads does nothing, if it is sure to end.
         for b in &mut f.blocks {
@@ -262,14 +266,14 @@ impl Graph {
     }
 }
 
-/// The strongly connected parts of a graph, each function given the number of its own (Tarjan 1972,
+/// The strongly connected parts of a graph, each function (or block) given the number of its own (Tarjan 1972,
 /// with a stack of its own in place of recursion).
-fn rings(to: &[Vec<FnId>]) -> Vec<usize> {
+pub(crate) fn rings(to: &[Vec<usize>]) -> Vec<usize> {
     let n = to.len();
     const NONE: usize = usize::MAX;
     let (mut number, mut low, mut ring) = (vec![NONE; n], vec![0; n], vec![NONE; n]);
     let (mut counter, mut count) = (0, 0);
-    let mut open: Vec<FnId> = Vec::new();
+    let mut open: Vec<usize> = Vec::new();
     for start in 0..n {
         if number[start] != NONE {
             continue;

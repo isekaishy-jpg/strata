@@ -1,0 +1,425 @@
+//! Builds the library that `matching` looks through: a row of numbers for each frame of some clips.
+//!
+//!     let library = try database.build(alloc, &r, [&idle, &walk, &turns][..], matching.usual(hips, left, right)[..], database.How {})
+//!     library.save(&w, "moves")
+//!
+//! Which numbers, and how much each counts, is a list. Each is brought to one spread, so that a weight of 1 means the same for
+//! a foot's place and for the hips' speed. A mark that is a span puts its name on the frames within, so that a search can ask
+//! for `crouch` and never `hurt`.
+//!
+//! Clips must have the character's way in them (`build.Motion`). Twice the motion for nothing: open each with `clip/edit`,
+//! `mirror` it, and give both.
+//!
+//! A game that ships a library needs nothing from here.
+
+use std.math
+use std.mem
+use std.vec
+use kit.math.quat
+use kit.math.trs
+use kit.anim.clip
+use kit.anim.matching
+use kit.anim.pose
+use kit.anim.rig
+use kit.anim.solve
+use kit.anim.value
+
+up type How = {
+    /// Frames a second.
+    rate: f64 = 30.0,
+    /// No search goes nearer than this to the end of a clip that does not go round, in seconds.
+    late: f64 = 0.3,
+}
+
+up type BuildErr =
+    | NoClips
+    /// Its number: it is of another rig.
+    | OtherRig(i64)
+    /// The number of a want whose joint there is not.
+    | NoJoint(i64)
+    /// There are more than 31 different names on marks that are spans.
+    | TooManyNames
+
+// Where the character is at a time that may be before the clip or after it: round it goes on as it does; else as fast as at
+// that end.
+fn way(c: *clip.Clip, time: f64) -> trs.Trs[f64] {
+    if c.loops || time >= 0.0 && time <= c.long || !(c.long > 0.0) { return c.motion(value.Step { from: 0.0, to: time, long: c.long, wrap: c.wrap() }) }
+    let bit = math.min(0.1, c.long)
+    let (from, to, past) = if time < 0.0 { (bit, 0.0, -time) } else { (c.long - bit, c.long, time - c.long) }
+    let end = c.gone_to(to)
+    let one = c.gone_to(from).inverse().mul(end)
+    // Straight on, turning no further.
+    return trs.Trs[f64] { at: end.at + end.turn.rotate(one.at) * (past / bit), turn: end.turn, size: [1.0; 3] }
+}
+
+up fn build(alloc: mem.Allocator, r: *rig.Rig, clips: []*clip.Clip, wants: []matching.Want, how: How) -> matching.Library ! BuildErr {
+    if clips.len == 0 { return err(BuildErr.NoClips) }
+    loop i, c in clips { if !c.fits(r) { return err(BuildErr.OtherRig(i)) } }
+    var numbers = 0
+    loop i, w in wants {
+        match w.what { Place(j) | Speed(j) => { if !solve.has(r, j) { return err(BuildErr.NoJoint(i)) } } _ => {} }
+        numbers += matching.wide(w.what)
+    }
+    let (m, scratch) = (rig.own(alloc), rig.own(alloc))
+    defer rig.disown(scratch)
+    var good = false
+    defer if !good { rig.disown(m) }
+    let eights = math.max((numbers + 7) / 8, 1)
+
+    let strips = rig.many(m, clips.len, matching.Strip { name: "", first: 0, count: 0, long: 0.0, loops: false })
+    var n = 0
+    loop i, c in clips {
+        // The end of one that goes round is its beginning.
+        let count = math.max(math.floor(c.long * how.rate + 1e-6) as i64 + (if c.loops && math.abs(c.long * how.rate - math.round(c.long * how.rate)) < 1e-6 { 0 } else { 1 }), 1)
+        strips[i] = matching.Strip { name: rig.kept_text(m, c.name), first: n, count, long: c.long, loops: c.loops }
+        n += count
+    }
+
+    // Names of spans.
+    var names = vec.Vec.new[str](scratch)
+    loop c in clips {
+        loop x in c.markers {
+            if !(x.long > 0.0) { continue }
+            var there = false
+            loop s in names.slice() { there = there || s == x.name }
+            if there { continue }
+            if names.len == 31 { return err(BuildErr.TooManyNames) }
+            names.push(rig.kept_text(m, x.name))
+        }
+    }
+
+    let (rows, marks) = (rig.many(m, n * eights, [0.0 as f32; 8]), rig.many(m, n, 0 as u32))
+    var (p, a, b) = (pose.Pose.new(scratch, r), pose.Model.new(scratch, r), pose.Model.new(scratch, r))
+    let (right, ahead) = (r.axes.right.unit[f64](), r.axes.ahead.unit[f64]())
+    loop i, c in clips {
+        let s = strips[i]
+        loop f in 0..s.count {
+            let time = math.min(f as f64 / how.rate, c.long)
+            let row = (s.first + f) * eights
+            // How it is, and a little later, or before at the end, for the speeds.
+            let bit = math.min(1.0 / how.rate, math.max(c.long, 1e-3)) * (if !c.loops && time + 1.0 / how.rate > c.long { -1.0 } else { 1.0 })
+            c.pose(c.wrap().place(time, c.long), &p)
+            p.to_model(r, &a)
+            c.pose(c.wrap().place(time + bit, c.long), &p)
+            p.to_model(r, &b)
+            let back = way(c, time).inverse()
+            let on = back.mul(way(c, time + bit))
+            var at = 0
+            loop w in wants {
+                let put = fn(rows: [][8]f32, row: i64, at: i64, x: []f64) { loop k, v in x { rows[row + (at + k) / 8][(at + k) % 8] = v as f32 } }
+                match w.what {
+                    Place(j) => {
+                        let v = a.at[j as i64][3]
+                        put(rows, row, at, [v.x as f64, v.y as f64, v.z as f64][..])
+                    }
+                    Speed(j) => {
+                        let v = (on.apply(b.at[j as i64][3].xyz as [3]f64) - (a.at[j as i64][3].xyz as [3]f64)) / bit
+                        put(rows, row, at, v[..])
+                    }
+                    Way(t) => {
+                        let v = back.mul(way(c, time + t)).at
+                        put(rows, row, at, [math.dot(v, right), math.dot(v, ahead)][..])
+                    }
+                    Facing(t) => {
+                        let v = back.mul(way(c, time + t)).turn.rotate(ahead)
+                        put(rows, row, at, [math.dot(v, right), math.dot(v, ahead)][..])
+                    }
+                }
+                at += matching.wide(w.what)
+            }
+            loop x in c.markers {
+                if !(x.long > 0.0) || time < x.at || time > x.at + x.long { continue }
+                loop k, name in names.slice() { if name == x.name { marks[s.first + f] |= (1 as u32) << k } }
+            }
+            if !c.loops && time > c.long - how.late { marks[s.first + f] |= matching.LATE }
+        }
+    }
+
+    // One mean for each number, and one spread for all the numbers of a want.
+    let (mean, spread) = (rig.many(m, eights * 8, 0.0 as f32), rig.many(m, eights * 8, 1.0 as f32))
+    var at = 0
+    loop w in wants {
+        let many = matching.wide(w.what)
+        var all = 0.0
+        loop k in at..at + many {
+            var (sum, squares) = (0.0, 0.0)
+            loop i in 0..n { sum += rows[i * eights + k / 8][k % 8] as f64 / n as f64 }
+            loop i in 0..n {
+                let d = rows[i * eights + k / 8][k % 8] as f64 - sum
+                squares += d * d / n as f64
+            }
+            mean[k] = sum as f32
+            all += math.sqrt(squares) / many as f64
+        }
+        loop k in at..at + many {
+            // What is always the same tells nothing, and is not made large.
+            if all > 1e-5 { spread[k] = all as f32 }
+            loop i in 0..n { rows[i * eights + k / 8][k % 8] = (rows[i * eights + k / 8][k % 8] - mean[k]) / spread[k] }
+        }
+        at += many
+    }
+
+    let boxes = fn(m: mem.Allocator, rows: [][8]f32, marks: []u32, eights: i64, by: i64) -> ([][8]f32, []u32) {
+        let n = marks.len
+        let count = (n + by - 1) / by
+        let (out, any) = (rig.many(m, count * 2 * eights, [0.0 as f32; 8]), rig.many(m, count, 0 as u32))
+        loop g in 0..count {
+            loop k in 0..eights {
+                var (lo, hi) = (rows[g * by * eights + k], rows[g * by * eights + k])
+                loop i in g * by..math.min((g + 1) * by, n) {
+                    lo = math.min(lo, rows[i * eights + k])
+                    hi = math.max(hi, rows[i * eights + k])
+                }
+                out[(g * eights + k) * 2] = lo
+                out[(g * eights + k) * 2 + 1] = hi
+            }
+            loop i in g * by..math.min((g + 1) * by, n) { any[g] |= marks[i] }
+        }
+        return (out, any)
+    }
+    let ((near, near_marks), (far, far_marks)) = (boxes(m, rows, marks, eights, matching.NEAR), boxes(m, rows, marks, eights, matching.FAR))
+    good = true
+    return ok(matching.Library {
+        rig: r.id, axes: r.axes, rate: how.rate, strips, wants: rig.kept(m, wants), eights, mean, spread, rows, marks, names: rig.kept(m, names.slice()), near, far, near_marks, far_marks, memory: m,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+test use std.testing
+test use kit.math.axes
+test use kit.anim.clip.build as keys
+test use kit.anim.file.sanim
+test use kit.anim.graph
+test use kit.anim.graph.run
+test use kit.anim.graph.text
+test use kit.anim.lines
+test use kit.anim.value.marker
+test use kit.anim.value.trajectory
+test use kit.tests.anim_stage as stage
+
+// Someone who goes from one speed to another, turning at a third, legs to and fro as fast as they go.
+test fn motion(m: *mem.Arena, s: *stage.Stage, name: str, long: f64, from: f64, to: f64, turning: f64, loops: bool) -> clip.Clip {
+    var k = keys.Keys.new(m, &s.rig, name)
+    defer k.free()
+    k.loops = loops
+    let hips = rig.one(s.rig.rest, 0 as rig.Joint)
+    var (at, facing) = ([0.0; 3], 0.0)
+    let steps = (long * 30.0) as i64
+    let legs = [rig.turn_of(s.rig.rest, 13 as rig.Joint), rig.turn_of(s.rig.rest, 16 as rig.Joint)]
+    loop i in 0..steps + 1 {
+        let speed = from + (to - from) * i as f64 / steps as f64
+        s.pose.rest(&s.rig)
+        let turn = quat.Quat.about([0.0 as f32, 1.0, 0.0], facing as f32)
+        s.pose.set(0 as rig.Joint, trs.Trs[f32] { at: turn.rotate(hips.at) + (at as [3]f32), turn: turn.mul(hips.turn).normalize(), size: [1.0; 3] })
+        var b = s.body()
+        b.renew()
+        let swing = 0.35 * math.sin(i as f64 / 30.0 * math.TAU) * math.min(speed, 1.5)
+        loop side in 0..2 { b.turn([13, 16][side] as rig.Joint, quat.Quat.about(turn.rotate([1.0 as f32, 0.0, 0.0]), (if side == 0 { swing } else { -swing }) as f32)) }
+        k.record(&s.pose, i as f64 / 30.0)
+        facing += turning / 30.0
+        at += quat.Quat.about([0.0, 1.0, 0.0], facing).rotate([0.0, 0.0, speed / 30.0])
+    }
+    if name == "hurt" { k.mark(marker.Marker { name: "hurt", at: 0.0, long: long }) }
+    return (k.clip(keys.How { rate: 30.0, motion: keys.Motion {} }, m) catch { panic("a clip") }).clip
+}
+test let ALL: i64 = 10
+test type Moves = { all: [ALL]clip.Clip }
+test fn moves(m: *mem.Arena, s: *stage.Stage) -> *Moves {
+    let x = mem.create[Moves](m)
+    x.all[0] = motion(m, s, "stand", 1.0, 0.0, 0.0, 0.0, true)
+    x.all[1] = motion(m, s, "walk", 2.0, 1.2, 1.2, 0.0, true)
+    x.all[2] = motion(m, s, "left", 2.0, 1.2, 1.2, 1.2, false)
+    x.all[3] = motion(m, s, "right", 2.0, 1.2, 1.2, -1.2, false)
+    x.all[4] = motion(m, s, "hurt", 2.0, 1.2, 1.2, 0.0, false)
+    x.all[5] = motion(m, s, "run", 1.0, 3.0, 3.0, 0.0, true)
+    // What leads from one to the other.
+    x.all[6] = motion(m, s, "start", 1.0, 0.0, 1.2, 0.0, false)
+    x.all[7] = motion(m, s, "stop", 1.0, 1.2, 0.0, 0.0, false)
+    x.all[8] = motion(m, s, "faster", 1.0, 1.2, 3.0, 0.0, false)
+    x.all[9] = motion(m, s, "halt", 1.0, 3.0, 0.0, 0.0, false)
+    return x
+}
+test fn Moves.free(x: *Moves) { loop i in 0..ALL { x.all[i].free() } }
+test fn listed(m: *mem.Arena, x: *Moves) -> []*clip.Clip {
+    let out = rig.many(m, ALL, &x.all[0])
+    loop i in 0..ALL { out[i] = &x.all[i] }
+    return out
+}
+test fn refuses(b: *sanim.Box, r: *rig.Rig) -> bool {
+    var l = matching.load(b, "moves", r, &testing.alloc) catch { return true }
+    l.free()
+    return false
+}
+test type Drive = { speed: f32 }
+test let LEFT: rig.Joint = 15 as rig.Joint
+test let RIGHT: rig.Joint = 18 as rig.Joint
+
+test "what is found is what looking at each would find, of the marks that are asked" {
+    let m = rig.own(&testing.alloc)
+    defer rig.disown(m)
+    var s = stage.Stage.person(m, 3, 1.0, 1.0, axes.HOME)
+    defer s.rig.free()
+    let x = moves(m, &s)
+    defer x.free()
+    var l = try build(&testing.alloc, &s.rig, listed(m, x), matching.usual(0 as rig.Joint, LEFT, RIGHT)[..], How {})
+    defer l.free()
+    assert(l.count() == 30 + 60 + 61 * 3 + 30 + 31 * 4 && l.eights == 4 && l.names.len == 1 && l.mark("hurt") == 1 && l.mark("run") == 0)
+    // Each frame is nearest to itself.
+    var (q, g) = (matching.Query.new(m, &l), rand.Rng.new(4))
+    q.never = 0
+    loop i in 0..l.count() {
+        q.take(&l, i)
+        let f = l.find(&q, 1e-3)
+        assert(f.frame >= 0 && l.cost(&q, f.frame) == f.cost && f.cost < 1e-3)
+    }
+    loop round in 0..600 {
+        loop k in 0..l.eights { loop i in 0..8 { q.row[k][i] = ((g.next_f64() - 0.5) * 5.0) as f32 } }
+        q.only = if round % 3 == 0 { l.mark("hurt") } else { 0 }
+        q.never = if round % 3 == 1 { l.mark("hurt") | matching.LATE } else { 0 }
+        loop k in 0..11 { q.weigh(&l, k, if g.next_range(0, 4) == 0 { 0.0 } else { g.next_f64() as f32 }) }
+        var best = matching.Found { frame: -1, cost: math.INF as f32 }
+        loop i in 0..l.count() {
+            if (l.marks[i] & q.only) != q.only || (l.marks[i] & q.never) != 0 { continue }
+            let cost = l.cost(&q, i)
+            if cost < best.cost { best = matching.Found { frame: i, cost } }
+        }
+        let f = l.find(&q, math.INF as f32)
+        assert(f.frame == best.frame && f.cost == best.cost)
+        // The parts are the whole.
+        var (parts, sum) = ([0.0 as f32; 11], 0.0 as f32)
+        l.costs(&q, f.frame, parts[..])
+        loop p in parts[..] { sum += p }
+        assert(math.abs(sum - f.cost) < 1e-3 * math.max(f.cost, 1.0))
+        assert(l.find(&q, f.cost).frame == -1)
+    }
+}
+
+test "it stands, walks, turns and runs as it is wished, at any frame rate, and is never hurt" {
+    let m = rig.own(&testing.alloc)
+    defer rig.disown(m)
+    var s = stage.Stage.person(m, 3, 1.0, 1.0, axes.HOME)
+    defer s.rig.free()
+    let x = moves(m, &s)
+    defer x.free()
+    var l = try build(&testing.alloc, &s.rig, listed(m, x), matching.usual(0 as rig.Joint, LEFT, RIGHT)[..], How {})
+    defer l.free()
+    let still = trs.Trs.still[f64]()
+    loop rate in [30.0, 72.0, 240.0][..] {
+        var who = matching.Matcher.new(&testing.alloc, &s.rig, &l, listed(m, x))
+        defer who.free()
+        who.query.never |= l.mark("hurt")
+        var way = trajectory.Trajectory.new(m, still, axes.HOME, 0.1, 4)
+        var (last, out, before) = (pose.Pose.new(m, &s.rig), pose.Pose.new(m, &s.rig), [0.0; 3])
+        var started = false
+        loop i in 0..(12.0 * rate) as i64 {
+            let time = i as f64 / rate
+            // Stand, walk ahead, walk round to the left, run, stand.
+            let face = if time < 4.0 { 0.0 } else { math.min(1.2 * (time - 4.0), 2.4) }
+            let turn = quat.Quat.about([0.0, 1.0, 0.0], face)
+            let speed = if time < 2.0 || time > 10.0 { 0.0 } else if time < 6.0 { 1.2 } else if time < 7.0 { 1.2 } else { 3.0 }
+            way.wish(turn.rotate([0.0, 0.0, speed]), turn)
+            let next = way.now.mul(who.step(&way, 1.0 / rate))
+            way.step(next, 1.0 / rate)
+            who.pose(&out)
+            if i > 0 {
+                assert(math.distance(way.now.at, before) < 3.3 / rate)
+                loop j in [13, 16][..] { assert(out.get(j as rig.Joint).turn.angle(last.get(j as rig.Joint).turn) < (15.0 / rate) as f32) }
+            }
+            before = way.now.at
+            last.copy(&out)
+            started = started || l.strips[who.clip].name == "start"
+            assert(l.strips[who.clip].name != "hurt")
+            let name = l.strips[who.clip].name
+            if time > 1.0 && time < 2.0 || time > 11.2 { assert(name == "stand") }
+            if time > 3.0 && time < 4.0 { assert(name == "walk") }
+            if time > 5.0 && time < 5.8 { assert(name == "left") }
+            if time > 8.5 && time < 10.0 { assert(name == "run") }
+        }
+        assert(started)
+    }
+}
+
+test "in a graph's slot it goes and stands as it does by itself" {
+    let m = rig.own(&testing.alloc)
+    defer rig.disown(m)
+    var s = stage.Stage.person(m, 3, 1.0, 1.0, axes.HOME)
+    defer s.rig.free()
+    let x = moves(m, &s)
+    defer x.free()
+    let clips = listed(m, x)
+    var l = try build(&testing.alloc, &s.rig, clips, matching.usual(0 as rig.Joint, LEFT, RIGHT)[..], How {})
+    defer l.free()
+    var bad = lines.Faults.new(m)
+    defer bad.free()
+    let g = try text.read("graph g\nparam speed: number\nslot moves = stand\nout moves\n", m, &bad)
+    var of = try graph.bind[Drive](&g, graph.Given { rig: &s.rig, clips }, m, &bad)
+    defer of.free()
+    var play = run.Run.new(m, &of)
+    defer play.free()
+    let slot = of.slot("moves")
+    assert(slot != null)
+    var who = matching.Matcher.new(&testing.alloc, &s.rig, &l, clips)
+    defer who.free()
+    var way = trajectory.Trajectory.new(m, trs.Trs.still[f64](), axes.HOME, 0.1, 4)
+    var (a, b, changes, drive) = (pose.Pose.new(m, &s.rig), pose.Pose.new(m, &s.rig), 0, Drive { speed: 0.0 })
+    let dt = 1.0 / 60.0
+    loop i in 0..480 {
+        let time = i as f64 * dt
+        way.wish([0.0, 0.0, if time < 1.0 || time > 6.0 { 0.0 } else if time < 3.0 { 1.2 } else { 3.0 }], quat.Quat.still[f64]())
+        let went = who.step(&way, dt)
+        if who.changed {
+            changes += 1
+            play.play(slot, who.clip, run.Playing { at: who.last.from, fade: who.how.fade, round: clips[who.clip].loops })
+        }
+        let by = play.step(&drive, dt).by
+        assert(math.distance(by.at, went.at) < 1e-6)
+        way.step(way.now.mul(went), dt)
+        who.pose(&a)
+        play.pose(&b)
+        loop j in 0..s.rig.count() {
+            assert(a.get(j as rig.Joint).turn.angle(b.get(j as rig.Joint).turn) < 1e-3)
+            assert(math.distance(a.get(j as rig.Joint).at, b.get(j as rig.Joint).at) < 1e-4)
+        }
+    }
+    assert(changes >= 4)
+}
+
+test "from its file it finds the same, and one that was changed is refused" {
+    let m = rig.own(&testing.alloc)
+    defer rig.disown(m)
+    var s = stage.Stage.person(m, 3, 1.0, 1.0, axes.HOME)
+    defer s.rig.free()
+    let x = moves(m, &s)
+    defer x.free()
+    var l = try build(&testing.alloc, &s.rig, listed(m, x), matching.usual(0 as rig.Joint, LEFT, RIGHT)[..], How {})
+    defer l.free()
+    var w = sanim.Writer.new(&testing.alloc)
+    defer w.free()
+    l.save(&w, "moves")
+    var box = try sanim.open(w.finish(), &testing.alloc)
+    defer box.free()
+    var again = try matching.load(&box, "moves", &s.rig, &testing.alloc)
+    defer again.free()
+    var q = matching.Query.new(m, &l)
+    loop i in 0..l.count() {
+        q.take(&l, i)
+        let (a, b) = (l.find(&q, 9.0), again.find(&q, 9.0))
+        assert(a.frame == b.frame && a.cost == b.cost)
+    }
+    var other = stage.Stage.chain(m, 5, [1.0; 3])
+    defer other.rig.free()
+    assert(refuses(&box, &other.rig))
+    // From the pose alone, the way being unknown: a body with one leg ahead is in the midst of a step.
+    loop k in 5..11 { q.weigh(&l, k, 0.0) }
+    loop k in 2..5 { q.weigh(&l, k, 0.0) }
+    x.all[5].pose(0.25, &s.pose)
+    var b = s.body()
+    b.renew()
+    q.be(&l, &b)
+    let f = l.find(&q, math.INF as f32)
+    assert(l.strips[l.clip_of(f.frame)].name == "run" && f.cost < 1e-3)
+}

@@ -1,0 +1,370 @@
+//! What a file says of a character beside its shape: which joint is what, what swings, what follows what. VRM's avatars do.
+//!
+//!     var model = try source.load(&file, source.Want {}, alloc)
+//!     let hero = avatar.setup_of(&file, &model, alloc)        // a setup of `model.rigs[hero.rig]`, or null
+//!
+//!     var looks = try avatar.face_of(&file, &model, hero.rig, alloc)   // its expressions, a `face.Face`
+//!     let eyes = avatar.eyes_of(&file, r, head, left, right)           // how far its eyes go, for `face.gaze`
+//!
+//! What `setup_of` gives is a `setup.Setup` like any other, to be bound, or written out and mended: the file's roles, and what
+//! `setup.of_roles` makes of them; its springs with their colliders; and its constraints. The joints are called as the rig has
+//! them.
+//!
+//! **A reader is whatever can say what `Avatar` asks**, as with `file/source`: it knows nothing of this kit. Nodes go by the
+//! numbers they have there, and the names are those of VRM 1.0.
+
+use std.fmt
+use std.math
+use std.mem
+use std.vec
+use kit.anim.face
+use kit.anim.face.gaze
+use kit.anim.file.source
+use kit.anim.lines
+use kit.anim.rig
+use kit.anim.rig.humanoid
+use kit.anim.setup
+use kit.math.axes
+
+up type Avatar = interface {
+    /// Right, up and ahead, each along one axis, and how much a metre is.
+    fn axes(self) -> ([3]f32, [3]f32, [3]f32, f64)
+
+    fn count_bones(self) -> i64
+    /// What it is, "leftUpperArm", and its node.
+    fn bone(self, bone: i64) -> (str, i64)
+
+    fn count_ties(self) -> i64
+    /// A node; whether it takes the "roll" of another about an axis of its own, its whole "rotation", or points the axis at it,
+    /// "aim"; the other; the axis; and how much.
+    fn tie(self, tie: i64) -> (i64, str, i64, [3]f32, f32)
+
+    fn count_colliders(self) -> i64
+    /// Its node; there, where it is; the other end of its line; which way it keeps things out, for a plane; how thick it is;
+    /// and whether it keeps things in.
+    fn collider(self, collider: i64) -> (i64, [3]f32, ?[3]f32, ?[3]f32, f32, bool)
+
+    fn count_springs(self) -> i64
+    /// Its name; the node it swings in, -1 for the world; how many nodes it has, one after another; the colliders it meets; and
+    /// how long the last node is taken to be, 0 for one that only says where the last bone ends.
+    fn spring(self, spring: i64) -> (str, i64, i64, []i32, f32)
+    /// One of its nodes: which; the stiffness, the pull and which way that goes in the world, the drag, and how thick it is.
+    fn spring_node(self, spring: i64, k: i64) -> (i64, f32, f32, [3]f32, f32, f32)
+}
+
+/// Whose setup it is, by its number in `Loaded.rigs`, and that.
+up type Hero = { rig: i64, setup: setup.Setup }
+
+fn put(out: *fmt.StringBuilder, key: str, v: [3]f32) { fmt.write(out, "    {} {} {} {}\n", key, v.x, v.y, v.z) }
+fn put_name(out: *fmt.StringBuilder, name: str) {
+    out.push_byte(' ')
+    lines.write_name(out, name, [""][0..0])
+}
+
+/// The setup of the character that the file tells of; null where it tells of none, or of joints that are in no rig. What is
+/// about nodes that are no joints is left out.
+up fn setup_of[A: Avatar](from: *A, model: *source.Loaded, alloc: mem.Allocator) -> ?Hero {
+    let scratch = rig.own(alloc)
+    defer rig.disown(scratch)
+    let (right, above, ahead, metre) = from.axes()
+    let held = axes.Axes.of(right, above, ahead, metre)
+    if held == null || from.count_bones() == 0 { return null }
+
+    var h = humanoid.Humanoid {}
+    var which = -1
+    loop i in 0..from.count_bones() {
+        let (name, node) = from.bone(i)
+        if node < 0 || node >= model.nodes.len { continue }
+        let at = model.nodes[node]
+        if !at.is || which >= 0 && at.rig as i64 != which { continue }
+        loop v in type_info(humanoid.Role).variants {
+            // The names differ in their first letter.
+            if v.name.len != name.len || v.name[1..] != name[1..] || (v.name[0] | 32) != (name[0] | 32) { continue }
+            which = at.rig as i64
+            h.joints[v.tag] = at.joint
+        }
+    }
+    if which < 0 { return null }
+    let r = &model.rigs[which]
+    let by = axes.change(held, r.axes)
+    // The joint that a node is, or with `any` that it hangs from.
+    let place = fn(model: *source.Loaded, which: i64, node: i64, any: bool) -> ?source.At {
+        if node < 0 || node >= model.nodes.len { return null }
+        let at = model.nodes[node]
+        return if at.rig as i64 == which && (at.is || any) { at } else { null }
+    }
+
+    var out = fmt.StringBuilder.new(scratch)
+    out.push_str("setup avatar\n")
+    loop i in 0..from.count_ties() {
+        let (node, what, other, axis, much) = from.tie(i)
+        let (at, of) = (place(model, which, node, false), place(model, which, other, false))
+        if at == null || of == null { continue }
+        out.push_str("\nconstraint")
+        put_name(&out, r.names[at.joint as i64])
+        out.push_str("\n    joint")
+        put_name(&out, r.names[at.joint as i64])
+        let own = by.direction(axis)
+        if what == "roll" {
+            fmt.write(&out, "\n    does Twist\n    share {}\n    to", much)
+            put_name(&out, r.names[of.joint as i64])
+            out.push_byte('\n')
+            put(&out, "axis", own)
+        } else if what == "aim" {
+            fmt.write(&out, "\n    does Aim\n    weight {}\n    at", much)
+            put_name(&out, r.names[of.joint as i64])
+            out.push_byte('\n')
+            put(&out, "axis", own)
+        } else {
+            out.push_str("\n    does Copy\n    from_rest yes\n    of")
+            put_name(&out, r.names[of.joint as i64])
+            fmt.write(&out, "\n    turn {} {} {}\n", much, much, much)
+        }
+    }
+    let lengths = by.scale as f32
+    loop i in 0..from.count_colliders() {
+        let (node, own, to, normal, radius, inside) = from.collider(i)
+        let at = place(model, which, node, true)
+        if at == null { continue }
+        fmt.write(&out, "\ncollider c{}\n    joint", i)
+        put_name(&out, r.names[at.joint as i64])
+        out.push_byte('\n')
+        put(&out, "at", at.at.apply(by.place(own)))
+        if to != null { put(&out, "to", at.at.apply(by.place(to))) }
+        if normal != null { put(&out, "normal", at.at.normal(by.direction(normal))) }
+        fmt.write(&out, "    radius {}\n", radius * at.at.size.x * lengths)
+        if inside { out.push_str("    inside yes\n") }
+    }
+    loop i in 0..from.count_springs() {
+        let (name, center, count, meets, last) = from.spring(i)
+        let nodes = rig.many(scratch, count, -1)
+        loop k in 0..count { nodes[k] = from.spring_node(i, k).0 }
+        // Up to the first that is no joint.
+        var n = 0
+        loop n < nodes.len && place(model, which, nodes[n], false) != null { n += 1 }
+        // An end that is no joint, since no skin leans on it, is a place in the last one.
+        let next = if n > 0 && n < nodes.len { place(model, which, nodes[n], true) } else { null }
+        let end = if n > 0 { place(model, which, nodes[n - 1], false) } else { null }
+        var tip: ?[3]f32 = null
+        if end != null {
+            let rest = rig.one(r.rest, end.joint)
+            if next != null { if next.joint == end.joint && next.at.at != [0.0 as f32; 3] { tip = next.at.at } }
+            // On the way that it goes from the one before.
+            if next == null && last > 0.0 && rest.at != [0.0 as f32; 3] { tip = rest.turn.conj().rotate(math.normalize(rest.at)) * last * end.at.size.x * lengths }
+        }
+        let bones = if tip != null { n } else { n - 1 }
+        if bones < 1 { continue }
+        out.push_str("\nspring")
+        // Names may come twice, so each has its number.
+        put_name(&out, fmt.format(scratch, "{} {}", if name.len > 0 { name } else { "spring" }, i))
+        out.push_str("\n    joints")
+        loop node in nodes[0..n] { let at = place(model, which, node, false) if at != null { put_name(&out, r.names[at.joint as i64]) } }
+        out.push_byte('\n')
+        if tip != null { put(&out, "tip", tip) }
+        let swings = place(model, which, center, false)
+        if swings != null {
+            out.push_str("    center")
+            put_name(&out, r.names[swings.joint as i64])
+            out.push_byte('\n')
+        }
+        loop k, key in ["stiffness", "gravity", "drag", "radius"][..] {
+            fmt.write(&out, "    {}", key)
+            loop b in 0..bones {
+                let (_, stiffness, gravity, _, drag, radius) = from.spring_node(i, b)
+                fmt.write(&out, " {}", if k == 0 { stiffness } else if k == 1 { gravity } else if k == 2 { drag } else { radius * lengths })
+            }
+            out.push_byte('\n')
+        }
+        let (_, _, _, down, _, _) = from.spring_node(i, 0)
+        put(&out, "down", by.direction(down))
+        if meets.len > 0 {
+            var some = false
+            loop c in meets {
+                if c as i64 < 0 || c as i64 >= from.count_colliders() || place(model, which, from.collider(c as i64).0, true) == null { continue }
+                fmt.write(&out, "{} c{}", if some { "" } else { "    meets" }, c)
+                some = true
+            }
+            if some { out.push_byte('\n') }
+        }
+    }
+    var bad = lines.Faults.new(scratch)
+    let own = setup.read(out.as_str(), scratch, &bad) catch { return null }
+
+    // The file's own constraints count for more than those that are guessed.
+    let first = setup.of_roles(r, &h, scratch)
+    var all = vec.Vec.new[setup.Section](scratch)
+    loop s in first.sections { if s.kind != "constraint" || own.find("constraint", s.name) == null { all.push(s) } }
+    all.extend(own.sections)
+    var text = fmt.StringBuilder.new(scratch)
+    let whole = setup.Setup { name: "avatar", sections: all.slice() }
+    setup.write(&whole, &text)
+    let kept = setup.read(text.as_str(), alloc, &bad) catch { return null }
+    return Hero { rig: which, setup: kept }
+}
+
+// ---------------------------------------------------------------------------
+// Its face
+// ---------------------------------------------------------------------------
+
+/// What a reader says of a file's expressions and eyes.
+up type Faces = interface {
+    fn axes(self) -> ([3]f32, [3]f32, [3]f32, f64)
+
+    fn count_expressions(self) -> i64
+    /// Its name; whether it is seen whole or not at all; and how it holds back the blink, the gaze and the mouth: "none",
+    /// "blend" or "block".
+    fn expression(self, expression: i64) -> (str, bool, str, str, str)
+    fn count_parts(self, expression: i64) -> i64
+    /// A node, which of its mesh's shapes, and how much of that.
+    fn part(self, expression: i64, k: i64) -> (i64, i64, f32)
+
+    /// Between the eyes, as the head has it; whether they are joints; and for inner, outer, down and up how many degrees to a
+    /// side give how many, or what weight. Null where it says nothing.
+    fn eyes(self) -> ?([3]f32, bool, [4][2]f32)
+}
+
+/// The expressions of a file for one of its rigs. Shapes that are not that rig's are left out.
+up fn face_of[F: Faces](from: *F, model: *source.Loaded, which: i64, alloc: mem.Allocator) -> face.Face ! face.FaceErr {
+    let scratch = rig.own(alloc)
+    defer rig.disown(scratch)
+    let hold = fn(s: str) -> face.Hold { return if s == "blend" { face.Hold.Blend } else if s == "block" { face.Hold.Block } else { face.Hold.None } }
+    let all = rig.many(scratch, math.max(from.count_expressions(), 0), face.Expression { name: "", parts: rig.many(scratch, 0, face.Part { channel: 0, much: 0.0 }) })
+    loop i in 0..all.len {
+        let (name, whole, blink, eyes, mouth) = from.expression(i)
+        let parts = rig.many(scratch, math.max(from.count_parts(i), 0), face.Part { channel: 0, much: 0.0 })
+        var n = 0
+        loop k in 0..parts.len {
+            let (node, shape, much) = from.part(i, k)
+            if node < 0 || node >= model.nodes.len || !math.is_finite(much) { continue }
+            let at = &model.nodes[node]
+            if at.shown as i64 != which || shape < 0 || shape >= at.channels.len { continue }
+            // Two meshes may show one channel, each named by the file.
+            var known = false
+            loop p in parts[0..n] { known = known || p.channel == at.channels[shape] }
+            if known { continue }
+            parts[n] = face.Part { channel: at.channels[shape], much }
+            n += 1
+        }
+        all[i] = face.Expression { name, parts: parts[0..n], whole, region: face.region(name), blink: hold(blink), gaze: hold(eyes), mouth: hold(mouth) }
+    }
+    return face.Face.of(alloc, &model.rigs[which], all)
+}
+
+/// The eyes of a file. The joints are those of its roles; they are not used where the file has its eyes as shapes.
+up fn eyes_of[F: Faces](from: *F, r: *rig.Rig, head: rig.Joint, left: ?rig.Joint, right: ?rig.Joint) -> gaze.Eyes {
+    var e = gaze.eyes(r, head, left, right)
+    let (x, y, z, metre) = from.axes()
+    let (said, held) = (from.eyes(), axes.Axes.of(x, y, z, metre))
+    if said == null || held == null { return e }
+    let (at, joints, much) = said
+    if math.all(math.is_finite(at)) { e.from = axes.change(held, r.axes).place(at) }
+    let part = if joints { math.PI as f32 / 180.0 } else { 1.0 as f32 }
+    let range = fn(m: [2]f32, part: f32, usual: gaze.Range) -> gaze.Range {
+        return if math.is_finite(m[0]) && math.is_finite(m[1]) { gaze.Range { reach: math.max(m[0] * math.PI as f32 / 180.0, 1e-3), gives: m[1] * part } } else { usual }
+    }
+    e.inner = range(much[0], part, e.inner)
+    e.outer = range(much[1], part, e.outer)
+    e.below = range(much[2], part, e.below)
+    e.above = range(much[3], part, e.above)
+    if !joints {
+        e.left = null
+        e.right = null
+    }
+    return e
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use kit.math.quat
+test use kit.math.trs
+test use kit.anim.pose
+test use kit.anim.solve
+test use kit.anim.solve.order
+test use kit.tests.anim_stage as stage
+
+// A reader that knows a person of `stage` by its nodes, which are the joints and one more in the head.
+test type Table = { m: *mem.Arena }
+test let BONES: [3](str, i64) = [("hips", 0), ("head", 4), ("leftUpperArm", 6)]
+test let HANG = [6, 7, 8]
+test let MEET = [0 as i32]
+test let NO_NAMES = [""]
+test let NO_NUMBERS = [0.0 as f32]
+test fn Table.axes(t: *Table) -> ([3]f32, [3]f32, [3]f32, f64) { return ([-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], 1.0) }
+test fn Table.count_bones(t: *Table) -> i64 { return 3 }
+test fn Table.bone(t: *Table, i: i64) -> (str, i64) { return BONES[i] }
+test fn Table.count_ties(t: *Table) -> i64 { return 2 }
+test fn Table.tie(t: *Table, i: i64) -> (i64, str, i64, [3]f32, f32) { return if i == 0 { (19, "rotation", 4, [1.0, 0.0, 0.0], 0.5) } else { (11, "roll", 12, [1.0, 0.0, 0.0], 0.75) } }
+test fn Table.count_colliders(t: *Table) -> i64 { return 1 }
+test fn Table.collider(t: *Table, i: i64) -> (i64, [3]f32, ?[3]f32, ?[3]f32, f32, bool) { return (20, [0.0, 0.1, 0.0], [0.0, 0.2, 0.0], null, 0.05, false) }
+test fn Table.count_springs(t: *Table) -> i64 { return 1 }
+test fn Table.spring(t: *Table, i: i64) -> (str, i64, i64, []i32, f32) { return ("arm", 0, 3, MEET[..], 0.0) }
+test fn Table.spring_node(t: *Table, i: i64, k: i64) -> (i64, f32, f32, [3]f32, f32, f32) { return (HANG[k], 1.5 - k as f32, 0.25, [0.0, -1.0, 0.0], 0.5, 0.02) }
+
+test fn Table.nodes(t: *Table) -> i64 { return 21 }
+test fn Table.node(t: *Table, i: i64) -> (str, i64, [3]f32, [4]f32, [3]f32) {
+    if i == 20 { return ("skull", 4, [0.0, 0.05, 0.0], [0.0, 0.0, 0.0, 1.0], [1.0; 3]) }
+    var s = stage.Stage.person(t.m, 0, 1.0, 1.0, axes.HOME)
+    defer s.free()
+    let at = rig.one(s.rig.rest, i as rig.Joint)
+    // Kept in centimetres, under a scale.
+    return (stage.PEOPLE[i], s.rig.parent[i] as i64, if i == 0 { at.at } else { at.at * 100.0 }, [at.turn.x, at.turn.y, at.turn.z, at.turn.w], if i == 0 { [0.01; 3] } else { [1.0; 3] })
+}
+test fn Table.node_mesh(t: *Table, i: i64) -> (i64, []str, []f32) { return (-1, NO_NAMES[0..0], NO_NUMBERS[0..0]) }
+test fn Table.skins(t: *Table) -> i64 { return 1 }
+test fn Table.skin(t: *Table, i: i64) -> (str, []i32, [][4][4]f32) {
+    let all = rig.many(t.m, 20, 0 as i32)
+    loop k in 0..20 { all[k] = k as i32 }
+    return ("body", all, rig.many(t.m, 20, math.identity[f32, 4]()))
+}
+test fn Table.animations(t: *Table) -> i64 { return 0 }
+test fn Table.animation(t: *Table, i: i64) -> (str, i64) { return ("", 0) }
+test fn Table.track(t: *Table, i: i64, k: i64) -> (i64, str, str, []f32, []f32) { return (0, "", "", NO_NUMBERS[0..0], NO_NUMBERS[0..0]) }
+
+test "a file's roles, springs, colliders and constraints are a setup whose solvers can be made" {
+    let m = rig.own(&testing.alloc)
+    defer rig.disown(m)
+    loop to in 0..2 {
+        var from = Table { m }
+        var model = source.load(&from, source.Want { axes: if to == 0 { null } else { axes.UNREAL } }, m) catch { panic("it is a person") }
+        defer model.free()
+        var hero = setup_of(&from, &model, m)
+        if hero == null { panic("it says who it is") }
+        var bad = lines.Faults.new(m)
+        defer bad.free()
+        let r = &model.rigs[hero.rig]
+        var b = setup.bind(&hero.setup, r, m, &bad) catch { panic("its joints are there") }
+        defer b.free()
+        var o = order.Order.new(&b, m, true, &bad) catch {
+            var out = fmt.StringBuilder.new(m)
+            bad.write(&out)
+            fmt.println("{}", out.as_str())
+            panic("all of it can be made")
+        }
+        defer o.free()
+        assert(r.names[b.roles.joints[humanoid.Role.LeftUpperArm as i64] as i64] == "LeftArm" && o.helpers.all.len + o.body.all.len == 2)
+        let springs = o.springs
+        if springs == null { panic("an arm swings") }
+        // The skull is half a millimetre up in the head, and all in it a hundredth as long as it says.
+        let (c, k) = (springs.colliders[0], r.axes.metre as f32)
+        let line = c.to
+        if line == null { panic("it is a line") }
+        let above = r.axes.above.unit[f32]()
+        assert(r.names[c.joint as i64] == "Head" && math.distance(c.at, above * 0.0015 * k) < 1e-5 * k && math.distance(line, above * 0.0025 * k) < 1e-5 * k && math.abs(c.radius - 0.0005 * k) < 1e-6 * k)
+        // It hangs by itself after a while, whichever way is up.
+        var (p, at) = (pose.Pose.new(m, r), pose.Model.new(m, r))
+        var body = solve.Body { rig: r, pose: &p, model: &at }
+        let elbow = r.find("LeftForeArm")
+        if elbow == null { panic("it is there") }
+        body.renew()
+        let was = math.dot(body.at(elbow), above)
+        loop _ in 0..60 {
+            p.rest(r)
+            body.renew()
+            o.run(&body, order.Given {}, 1.0 / 60.0)
+        }
+        assert(math.dot(body.at(elbow), above) < was - 0.01 * k)
+    }
+}

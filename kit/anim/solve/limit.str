@@ -1,0 +1,153 @@
+//! How far a joint may turn: a shoulder that does not go through the back, a knee that is a hinge.
+//!
+//!     let hip = limit.Limit.cone(rest, [0.0, -1.0, 0.0], 1.2, [-0.5, 0.5])
+//!     let knee = limit.Limit.hinge(rest, [0.0, -1.0, 0.0], [1.0, 0.0, 0.0], 0.0, 2.6)
+//!     let turn = hip.clamp(p.get(leg).turn)
+//!
+//! A turn from rest is a **swing**, which takes the bone another way by the shortest path, after a **twist** about the bone.
+//! The swing is kept within an ellipse, which may reach further to one side than to the other, and the twist between two
+//! angles. What comes back is the nearest turn that is allowed, so nothing jumps at the edge; only from the far side of a whole
+//! circle can it come out at one edge or the other. `solve/chain` keeps limits, as do the springs, bodies and ragdolls: a rig's
+//! are said once.
+
+use std.math
+use kit.math.quat
+
+up type Limit = {
+    /// The turn in the parent that angles are counted from.
+    rest: quat.Quat[f32],
+    /// Along the bone, in the joint's own axes, and an axis square to it. Both are one long.
+    along: [3]f32,
+    side: [3]f32,
+    /// How far it swings about `side`, forward and back, and about the axis square to both, forward and back.
+    swing: [4]f32 = [3.1415927; 4],
+    /// The least and the most it twists about `along`.
+    twist: [2]f32 = [-3.1415927, 3.1415927],
+    /// Over which last part of the way to each edge it slows down: 0 stops dead there, and 1 slows all the way.
+    soft: f32 = 0.0,
+}
+
+/// The same to all sides.
+up fn Limit.cone(rest: quat.Quat[f32], along: [3]f32, angle: f32, twist: [2]f32) -> Limit {
+    let n = math.normalize(along)
+    let a = math.abs(n)
+    let v: [3]f32 = if a.x <= a.y && a.x <= a.z { [1.0, 0.0, 0.0] } else if a.y <= a.z { [0.0, 1.0, 0.0] } else { [0.0, 0.0, 1.0] }
+    return Limit { rest, along: n, side: math.normalize(math.cross(n, v)), swing: [angle; 4], twist }
+}
+
+/// About `axis` alone, from an angle to an angle, both counted from `rest`, which need not lie between them.
+up fn Limit.hinge(rest: quat.Quat[f32], along: [3]f32, axis: [3]f32, from: f32, to: f32) -> Limit {
+    let side = math.normalize(axis)
+    let half = (to - from) * 0.5
+    let n = math.normalize(along - side * math.dot(along, side))
+    // Counted from the middle, so that both edges are far from where a circle closes.
+    return Limit { rest: rest.mul(quat.Quat.about(side, (from + to) * 0.5)), along: n, side, swing: [half, half, 0.0, 0.0], twist: [0.0; 2] }
+}
+
+// `x`, at least 0, brought to `most` at the most; from the last part `soft` of the way on, slower and slower.
+fn slowed(x: f32, most: f32, soft: f32) -> f32 {
+    let from = most * (1.0 - soft)
+    if x <= from || most <= 0.0 { return math.min(x, most) }
+    if soft <= 0.0 { return most }
+    let room = most - from
+    return most - room * math.exp((from - x) / room)
+}
+
+// The nearest to `p` in the quarter of an ellipse that reaches to `most`; both of `p` are at least 0.
+fn nearest(p: [2]f32, most: [2]f32) -> [2]f32 {
+    let thin: f32 = 1e-4
+    if most.x < thin || most.y < thin { return [math.min(p.x, most.x), math.min(p.y, most.y)] }
+    let part = p / most
+    if part.x * part.x + part.y * part.y <= 1.0 { return p }
+    // The curve is taken for the circle that lies closest to it, again and again.
+    var t: [2]f32 = [0.70710677, 0.70710677]
+    let d = most.x * most.x - most.y * most.y
+    loop _ in 0..5 {
+        let mid = [d * t.x * t.x * t.x / most.x, -d * t.y * t.y * t.y / most.y]
+        let (r, q) = (most * t - mid, p - mid)
+        let k = math.norm(r) / math.norm(q)
+        t = math.normalize(math.clamp((q * k + mid) / most, [0.0 as f32; 2], [1.0 as f32; 2]))
+    }
+    return most * t
+}
+
+/// The nearest turn in the parent that is allowed.
+up fn Limit.clamp(l: *Limit, turn: quat.Quat[f32]) -> quat.Quat[f32] {
+    let (off, about) = l.rest.conj().mul(turn).twist(l.along)
+    let v = off.log()
+    let other = math.cross(l.along, l.side)
+    let p = [math.dot(v, l.side), math.dot(v, other)]
+    let most = [if p.x < 0.0 { l.swing[1] } else { l.swing[0] }, if p.y < 0.0 { l.swing[3] } else { l.swing[2] }]
+    let far = math.abs(p)
+    let near = nearest([slowed(far.x, most.x, l.soft), slowed(far.y, most.y, l.soft)], most)
+
+    var angle = 2.0 * math.atan2(about.x * l.along.x + about.y * l.along.y + about.z * l.along.z, about.w)
+    if angle > math.PI as f32 { angle -= math.TAU as f32 } else if angle < -math.PI as f32 { angle += math.TAU as f32 }
+    let mid = (l.twist[0] + l.twist[1]) * 0.5
+    let half = (l.twist[1] - l.twist[0]) * 0.5
+    // Round the shorter way to the nearer edge.
+    var from = angle - mid
+    if from > math.PI as f32 { from -= math.TAU as f32 } else if from < -math.PI as f32 { from += math.TAU as f32 }
+    let twist = mid + math.copysign(slowed(math.abs(from), half, l.soft), from)
+
+    let swing = quat.Quat.exp(l.side * math.copysign(near.x, p.x) + other * math.copysign(near.y, p.y))
+    return l.rest.mul(swing.mul(quat.Quat.about(l.along, twist))).normalize()
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+
+test fn some(g: *rand.Rng) -> [3]f32 { return [g.next_f64() as f32 * 2.0 - 1.0, g.next_f64() as f32 * 2.0 - 1.0, g.next_f64() as f32 * 2.0 - 1.0] }
+
+test "what is allowed stays, the rest comes to the edge, twice is once, and nothing jumps" {
+    var g = rand.Rng.new(9)
+    loop i in 0..4000 {
+        let rest = quat.Quat.exp(some(&g))
+        var l = Limit.cone(rest, some(&g), 1.0, [-0.4, 0.7])
+        l.swing = [0.3 + g.next_f64() as f32, 0.2 + g.next_f64() as f32, 0.1 + g.next_f64() as f32, 1.4]
+        if i % 3 == 0 { l.soft = 0.2 }
+        let turn = rest.mul(quat.Quat.exp(some(&g) * 1.4))
+        let to = l.clamp(turn)
+        if l.soft == 0.0 { assert(l.clamp(to).angle(to) < 2e-3) }
+        // The swing is in the ellipse and the twist between its edges.
+        let (off, about) = rest.conj().mul(to).twist(l.along)
+        let v = off.log()
+        let (x, y) = (math.dot(v, l.side), math.dot(v, math.cross(l.along, l.side)))
+        let (a, b) = (x / (if x < 0.0 { l.swing[1] } else { l.swing[0] }), y / (if y < 0.0 { l.swing[3] } else { l.swing[2] }))
+        let spin = math.dot(about.log(), l.along)
+        assert(a * a + b * b < 1.005 && spin > -0.401 && spin < 0.701)
+        if l.soft == 0.0 && a * a + b * b < 0.98 && spin > -0.39 && spin < 0.69 { assert(to.angle(turn) < 2e-3) }
+        // A little further on is a little further on.
+        let next = l.clamp(turn.mul(quat.Quat.exp(some(&g) * 1e-3)))
+        assert(next.angle(to) < 0.03)
+    }
+}
+
+test "no allowed swing is nearer than the one it comes to" {
+    var g = rand.Rng.new(4)
+    loop _ in 0..300 {
+        let most = [0.05 + g.next_f64() as f32, 0.05 + g.next_f64() as f32]
+        let p = [g.next_f64() as f32 * 2.0, g.next_f64() as f32 * 2.0]
+        let to = nearest(p, most)
+        loop i in 0..200 {
+            let (s, c) = math.sin_cos(i as f32 / 199.0 * 1.5707964)
+            let there: [2]f32 = [c * most.x, s * most.y]
+            let part = p / most
+            if part.x * part.x + part.y * part.y > 1.0 { assert(math.distance(p, there) > math.distance(p, to) - 2e-3) }
+        }
+    }
+}
+
+test "a hinge turns about its axis alone, between angles that need not hold its rest" {
+    let still = quat.Quat.still[f32]()
+    let x: [3]f32 = [1.0, 0.0, 0.0]
+    let knee = Limit.hinge(still, [0.0, -1.0, 0.0], x, 0.2, 2.6)
+    let at = fn(q: quat.Quat[f32]) -> f32 { return 2.0 * math.atan2(q.x, q.w) }
+    assert(math.abs(at(knee.clamp(still)) - 0.2) < 1e-3 && math.abs(at(knee.clamp(quat.Quat.about(x, 1.7))) - 1.7) < 1e-3)
+    assert(math.abs(at(knee.clamp(quat.Quat.about(x, 3.0))) - 2.6) < 1e-3)
+    let q = knee.clamp(quat.Quat.about(x, 1.0).mul(quat.Quat.about([0.0 as f32, 0.6, 0.8], 0.5)))
+    assert(math.abs(q.y) < 1e-3 && math.abs(q.z) < 1e-3)
+}

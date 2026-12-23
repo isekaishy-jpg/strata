@@ -1,0 +1,83 @@
+//! What `kit.anim` makes of a glTF file, written down for `anim_files.py`, which works out the same from the file itself and says how
+//! far apart they are: `anim_files <file> <numbers> <names>`. The numbers are `f32`: for each clip at five times that time and
+//! each joint's matrix, by columns without the last row; then every 97th point of each mesh, as every 25th clip bends it.
+
+use std.env
+use std.fmt
+use std.fs
+use std.math
+use std.mem
+use std.time
+use std.vec
+use kit.anim.file.source
+use kit.anim.pose
+use kit.anim.rig
+use kit.anim.skin
+use kit.model.gltf
+
+fn main() -> i64 {
+    var memory = mem.Arena.new(&mem.heap)
+    defer memory.destroy()
+    let alloc: mem.Allocator = &memory
+    var list = env.args(alloc)
+    let args = list.slice()
+    let bytes = fs.read_file(args[1], alloc) catch { return 1 }
+    var t = time.now_ns()
+    var file = gltf.open(bytes, null, &mem.heap) catch { fmt.println("not opened"); return 2 }
+    let opened = time.now_ns() - t
+    t = time.now_ns()
+    var m = source.load(&file, source.Want {}, &mem.heap) catch { fmt.println("not loaded"); return 3 }
+    let loaded = time.now_ns() - t
+    var (out, names) = (vec.Vec.new[f32](&mem.heap), fmt.StringBuilder.new(&mem.heap))
+    var size = 0
+    loop i in 0..m.clips.len { size += m.clips[i].bytes() }
+    fmt.println("rigs {} clips {} loose {} unread {}  open {:.1} ms  load {:.1} ms  clips {} KB of a file of {} KB", m.rigs.len, m.clips.len, m.loose.len, m.unread.len, opened as f64 / 1e6, loaded as f64 / 1e6, size / 1024, bytes.len / 1024)
+    loop u in m.unread { fmt.println("  unread: {}", u) }
+    loop i in 0..m.rigs.len { fmt.println("  rig {}: {} joints, {} skins, height {:.3}, axes {}", i, m.rigs[i].count(), m.rigs[i].skins.len, m.rigs[i].height, m.rigs[i].axes) }
+    fmt.write(&names, "{} {}\n", m.nodes.len, m.clips.len)
+    loop n in m.nodes { fmt.write(&names, "{} {} {}\n", n.rig, n.joint as i64, if n.is { 1 } else { 0 }) }
+    loop k in 0..m.clips.len {
+        let c = &m.clips[k]
+        let r = m.rig_of(c)
+        var which = -1
+        loop i in 0..m.rigs.len { if &m.rigs[i] == r { which = i } }
+        fmt.write(&names, "{}|{}|{}|{}\n", which, r.count(), c.count, c.name)
+        var (p, w) = (pose.Pose.new(&mem.heap, r), pose.Model.new(&mem.heap, r))
+        loop share in [0.0, 0.13, 0.37, 0.71, 1.0][..] {
+            out.push((c.long * share) as f32)
+            c.pose(c.long * share, &p)
+            p.to_model(r, &w)
+            loop j in 0..r.count() { loop q in 0..4 { loop z in 0..3 { out.push(w.at[j][q][z]) } } }
+        }
+        p.free(&mem.heap)
+        w.free(&mem.heap)
+    }
+    // Every 97th point of each mesh in every 25th clip.
+    loop i in 0..file.meshes() {
+        var g = skin.load(&file, i, null, &mem.heap) catch { fmt.println("mesh {} not loaded", i); continue }
+        if g.skin < 0 { continue }
+        fmt.write(&names, "mesh {} {} {} {}\n", i, g.node, g.points.len, g.lost)
+        let r = &m.rigs[0]
+        let bones = &r.skins[0]
+        _ = skin.check(g.points, g.ties, g.more, bones.joints.len) catch { fmt.println("mesh {} refused", i); continue }
+        let (bent, palette) = (rig.many(&mem.heap, g.points.len, skin.Point { place: [0.0; 3] }), rig.many(&mem.heap, bones.joints.len, math.identity[f32, 4]()))
+        var (p, w) = (pose.Pose.new(&mem.heap, r), pose.Model.new(&mem.heap, r))
+        loop k in 0..m.clips.len {
+            if k % 25 != 0 { continue }
+            m.clips[k].pose(m.clips[k].long * 0.37, &p)
+            p.to_model(r, &w)
+            w.palette_columns(bones, palette)
+            skin.deform(g.points, g.ties, g.more, palette, bent)
+            var n = 0
+            loop n < g.points.len {
+                loop z in 0..3 { out.push(bent[n].place[z]) }
+                n += 97
+            }
+        }
+    }
+    let all = out.slice()
+    let _ = fs.write_file(args[2], mem.view(all.ptr as ^u8, all.len * 4)) catch { return 4 }
+    let text = names.as_str()
+    let _ = fs.write_file(args[3], ^text[..]) catch { return 5 }
+    return 0
+}

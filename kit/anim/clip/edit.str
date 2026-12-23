@@ -1,0 +1,1332 @@
+//! Clips changed: cut, joined, turned about, mirrored, made to go round, put on other rigs, their feet planted.
+//!
+//!     var e = edit.open(alloc, &walk, &r)
+//!     defer e.free()
+//!     e.trim(0.2, 1.4)
+//!     e.close_loop(0.3)
+//!     loop i in 0..e.poses.len {              // any solver, on every frame
+//!         var body = e.body(i)
+//!         _ = arm.solve(&body, &goal, two_bone.How {})
+//!     }
+//!     let made = try e.clip(alloc)
+//!
+//! **A clip is opened once and laid out once**, so that nothing is rounded between one change and the next. While it is open it
+//! is whole poses, evenly spaced, which anyone may change. Its marks, its channels' keys and the whole's way go along with all
+//! that is done.
+
+use std.math
+use std.mem
+use std.vec
+use kit.math.quat
+use kit.math.trs
+use kit.anim.clip
+use kit.anim.clip.build
+use kit.anim.clip.pack
+use kit.anim.pose
+use kit.anim.pose.mix
+use kit.anim.rig
+use kit.anim.rig.humanoid
+use kit.anim.rig.mask
+use kit.anim.rig.mirror
+use kit.anim.rig.retarget
+use kit.anim.solve
+use kit.anim.solve.two_bone
+use kit.anim.value
+use kit.anim.value.marker
+use kit.anim.value.track
+
+type Turn = quat.Quat[f32]
+
+// Which round of `n` a frame is in, those before the first being -1 and less.
+fn round_of(i: i64, n: i64) -> i64 { return if i >= 0 { i / n } else { -((n - 1 - i) / n) } }
+
+/// An open clip. All of it may be changed by hand; `poses`, and `way` if there is one, have a frame each.
+up type Edit = {
+    name: str,
+    rig: *rig.Rig,
+    loops: bool,
+    /// Seconds from the first frame to the last.
+    long: f64,
+    poses: []pose.Pose,
+    /// Where the whole has gone by each frame; empty if nothing was taken out.
+    way: []trs.Trs[f32],
+    /// Frames held until the next.
+    cuts: []i32,
+    lines: []clip.Line,
+    quiet: []f32,
+    markers: []marker.Marker,
+    /// Where all this lies, given back by `free`.
+    memory: *mem.Arena,
+    // What `body` works out.
+    model: pose.Model,
+}
+
+up fn Edit.free(e: *Edit) { rig.disown(e.memory) }
+
+/// The clip opened. It must be of the rig.
+up fn open(alloc: mem.Allocator, c: *clip.Clip, r: *rig.Rig) -> Edit {
+    assert(c.fits(r))
+    let memory = rig.own(alloc)
+    let a: mem.Allocator = memory
+    let n = c.count as i64
+    let poses = mem.alloc_array[pose.Pose](a, n)
+    loop i in 0..n {
+        poses[i] = pose.Pose.new(a, r)
+        // The end of what goes round is its last frame here, and not its first.
+        c.pose(if i == n - 1 && n > 1 { c.long * (1.0 - 1e-12) } else if n > 1 { c.long * i as f64 / (n - 1) as f64 } else { 0.0 }, &poses[i])
+    }
+    return Edit {
+        name: rig.kept_text(a, c.name), rig: r, loops: c.loops, long: c.long, poses: poses[0..n], way: rig.kept(a, c.way), cuts: rig.kept(a, c.cuts), lines: clip.kept_lines(a, c.channels),
+        quiet: rig.kept(a, c.quiet), markers: clip.kept_marks(a, c.markers), memory, model: pose.Model.new(a, r),
+    }
+}
+
+/// The clip of what it is now.
+up fn Edit.clip(e: *Edit, alloc: mem.Allocator) -> clip.Clip ! clip.ClipErr {
+    if e.poses.len == 0 || e.way.len != 0 && e.way.len != e.poses.len { return err(clip.ClipErr.Broken) }
+    var f = build.Frames { name: e.name, rig: e.rig, long: e.long, loops: e.loops, poses: e.poses, way: e.way, cuts: e.cuts, lines: e.lines, quiet: e.quiet, markers: e.markers }
+    var c = f.lay(alloc)
+    c.check(e.rig) catch |x| {
+        c.free()
+        return err(x)
+    }
+    return ok(c)
+}
+
+// ---------------------------------------------------------------------------
+// Frames and times
+// ---------------------------------------------------------------------------
+
+/// When a frame is.
+up fn Edit.time(e: *Edit, i: i64) -> f64 { return if e.poses.len > 1 { e.long * i as f64 / (e.poses.len - 1) as f64 } else { 0.0 } }
+
+/// Frames a second.
+up fn Edit.rate(e: *Edit) -> f64 { return if e.long > 0.0 { (e.poses.len - 1) as f64 / e.long } else { 0.0 } }
+
+/// A frame in the model, for a solver, which changes the frame itself. Good until the next is asked for.
+up fn Edit.body(e: *Edit, i: i64) -> solve.Body {
+    e.poses[i].to_model(e.rig, &e.model)
+    return solve.Body { rig: e.rig, pose: &e.poses[i], model: &e.model }
+}
+
+// The round a time is in, and when in it: of what goes round. What stands at the end is at the end.
+fn folded(e: *Edit, time: f64) -> (i64, f64) {
+    if !e.loops || !(e.long > 0.0) || time >= 0.0 && time <= e.long { return (0, math.clamp(time, 0.0, e.long)) }
+    let k = math.floor(time / e.long)
+    return (k as i64, math.clamp(time - k * e.long, 0.0, e.long))
+}
+
+// A frame and how far it is to the next. A time that a sum left beside a frame is on it.
+fn frame(e: *Edit, time: f64) -> (i64, f32) {
+    let n = e.poses.len
+    if n < 2 { return (0, 0.0) }
+    let f = time / e.long * (n - 1) as f64
+    let near = math.round(f)
+    let g = if math.abs(f - near) < 1e-6 { near } else { f }
+    let i = math.clamp(math.floor(g) as i64, 0, n - 2)
+    return (i, (g - i as f64) as f32)
+}
+
+fn is_cut(e: *Edit, i: i64) -> bool {
+    loop c in e.cuts { if c as i64 == i { return true } }
+    return false
+}
+
+/// The joints at any time, going round if the clip does.
+up fn Edit.at(e: *Edit, time: f64, out: *pose.Pose) {
+    let (i, k) = frame(e, folded(e, time).1)
+    if k <= 0.0 || is_cut(e, i) && k < 1.0 { out.copy(&e.poses[i]) } else if k >= 1.0 { out.copy(&e.poses[i + 1]) } else { mix.blend(&e.poses[i], &e.poses[i + 1], k, null, out) }
+}
+
+fn wide(x: trs.Trs[f32]) -> trs.Trs[f64] { return trs.Trs[f64] { at: x.at as [3]f64, turn: (quat.Quat[f64] { x: x.turn.x as f64, y: x.turn.y as f64, z: x.turn.z as f64, w: x.turn.w as f64 }).normalize(), size: [1.0; 3] } }
+fn narrow(x: trs.Trs[f64]) -> trs.Trs[f32] { return trs.Trs[f32] { at: x.at as [3]f32, turn: Turn { x: x.turn.x as f32, y: x.turn.y as f32, z: x.turn.z as f32, w: x.turn.w as f32 }, size: [1.0; 3] } }
+fn halfway(a: trs.Trs[f64], b: trs.Trs[f64], k: f64) -> trs.Trs[f64] { return trs.Trs[f64] { at: a.at * (1.0 - k) + b.at * k, turn: a.turn.nlerp(b.turn, k), size: [1.0; 3] } }
+
+/// Where the whole has gone by any time, over the rounds before it too.
+up fn Edit.gone(e: *Edit, time: f64) -> trs.Trs[f64] {
+    if e.way.len == 0 { return trs.Trs.still[f64]() }
+    let (round, t) = folded(e, time)
+    let (i, k) = frame(e, t)
+    let here = if e.way.len == 1 { wide(e.way[0]) } else { halfway(wide(e.way[i]), wide(e.way[i + 1]), k as f64) }
+    var out = trs.Trs.still[f64]()
+    let whole = wide(e.way[e.way.len - 1])
+    let one = if round < 0 { whole.inverse() } else { whole }
+    loop _ in 0..math.abs(round) { out = out.mul(one) }
+    return out.mul(here)
+}
+
+// ---------------------------------------------------------------------------
+// Channels and marks between two times
+// ---------------------------------------------------------------------------
+
+type Keys = vec.Vec[track.Key[f32]]
+
+// How steep a track is at a time that is `u` of the way from a key to the next.
+fn steep(a: *track.Key[f32], b: *track.Key[f32], u: f64) -> f32 {
+    let long = b.time - a.time
+    let rise = (b.value - a.value) as f64 / long
+    if a.way == track.Way.Line { return rise as f32 }
+    return ((6.0 * u - 6.0 * u * u) * rise + (3.0 * u * u - 4.0 * u + 1.0) * a.out as f64 + (3.0 * u * u - 2.0 * u) * b.into as f64) as f32
+}
+
+// A key put after the others; one at the same time and another value makes a step.
+fn push(out: *Keys, key: track.Key[f32]) {
+    if out.len > 0 {
+        let last = &out.slice()[out.len - 1]
+        if key.time <= last.time + 1e-9 {
+            if last.value == key.value || out.len == 1 || out.slice()[out.len - 2].time > last.time - 2e-6 {
+                last.value = key.value
+                last.way = key.way
+                last.out = key.out
+                last.reach[1] = key.reach[1]
+                return
+            }
+            last.time -= 1e-6
+            last.way = track.Way.Hold
+        }
+    }
+    out.push(key)
+}
+
+// Of one round of a track, from a time in it to a later one, put where `put` is. A cut curve is the same curve still, but for
+// handles that reach other than a third, which are followed by short lines.
+fn piece(t: *track.Track[f32], from: f64, to: f64, put: f64, step: f64, out: *Keys) {
+    let keys = t.keys
+    let ends = fn(t: *track.Track[f32], time: f64) -> track.Key[f32] {
+        var key = track.Key[f32] { time: 0.0, value: t.at(time) }
+        loop i in 0..t.keys.len - 1 {
+            let (a, b) = (&t.keys[i], &t.keys[i + 1])
+            if time < a.time || time >= b.time { continue }
+            key.way = a.way
+            if a.way != track.Way.Hold {
+                key.out = steep(a, b, (time - a.time) / (b.time - a.time))
+                key.into = key.out
+            }
+        }
+        return key
+    }
+    var first = ends(t, from)
+    first.time = put
+    var even = true
+    loop k in keys { if k.way == track.Way.Curve && (math.abs(k.reach[0] - 1.0 / 3.0) > 1e-9 || math.abs(k.reach[1] - 1.0 / 3.0) > 1e-9) { even = false } }
+    if !even {
+        let n = math.max(1, math.ceil((to - from) / step - 1e-6) as i64)
+        loop i in 0..n + 1 {
+            let time = from + (to - from) * i as f64 / n as f64
+            push(out, track.Key[f32] { time: put + time - from, value: t.at(time) })
+        }
+        return
+    }
+    push(out, first)
+    loop i, k in keys {
+        if !(k.time > from && k.time < to) { continue }
+        var key = k
+        key.time = put + k.time - from
+        // Past its last key a track stands still.
+        if i == keys.len - 1 { key.way = track.Way.Line }
+        push(out, key)
+    }
+    if !(to > from) { return }
+    var last = ends(t, to)
+    loop i in 0..keys.len - 1 { if to == keys[i + 1].time { last.into = keys[i + 1].into } }
+    last.time = put + to - from
+    push(out, last)
+}
+
+// All the lines from one time to another, over rounds.
+fn lines_between(e: *Edit, from: f64, to: f64) -> []clip.Line {
+    let a: mem.Allocator = e.memory
+    let out = rig.kept(a, e.lines)
+    let step = if e.poses.len > 1 { e.long / (e.poses.len - 1) as f64 } else { 1.0 }
+    loop i in 0..out.len {
+        var keys = vec.Vec.new[track.Key[f32]](a)
+        var t = from
+        loop {
+            let k = if e.loops && e.long > 0.0 { math.floor(t / e.long + 1e-9) } else { 0.0 }
+            let begin = math.clamp(t - k * e.long, 0.0, e.long)
+            let end = if e.loops && e.long > 0.0 { math.min(to - k * e.long, e.long) } else { to }
+            piece(&e.lines[i].track, begin, end, t - from, step, &keys)
+            t += end - begin
+            if !(end - begin > 0.0) || t >= to - 1e-9 { break }
+        }
+        out[i].track.keys = rig.kept(a, keys.slice())
+    }
+    return out
+}
+
+fn marks_between(e: *Edit, from: f64, to: f64, out: *vec.Vec[marker.Marker]) {
+    let (first, last) = if e.loops && e.long > 0.0 { (math.floor(from / e.long) as i64, math.ceil(to / e.long) as i64) } else { (0, 1) }
+    let long = to - from
+    loop round in first..math.max(last, first + 1) {
+        loop m in e.markers {
+            let at = m.at + round as f64 * e.long - from
+            let (begin, end) = (math.max(at, 0.0), math.min(at + m.long, long))
+            // A moment where one round ends and the next begins is one and not two.
+            let here = if m.long > 0.0 { end - begin > 1e-9 } else { at > -1e-9 && at < long + 1e-9 && !(at > long - 1e-9 && round > first) }
+            if !here { continue }
+            var one = m
+            one.at = math.clamp(begin, 0.0, long)
+            one.long = if m.long > 0.0 { math.min(end, long) - one.at } else { 0.0 }
+            out.push(one)
+        }
+    }
+}
+
+// Every frame anew: `n` of them from one time to another.
+fn again(e: *Edit, from: f64, to: f64, n: i64) {
+    let a: mem.Allocator = e.memory
+    let poses = mem.alloc_array[pose.Pose](a, n)
+    let way = rig.many(a, if e.way.len > 0 { n } else { 0 }, trs.Trs.still[f32]())
+    let cuts = rig.many(a, n, 0 as i32)
+    var many = 0
+    let back = e.gone(from).inverse()
+    let when = fn(from: f64, to: f64, i: i64, n: i64) -> f64 { return if n > 1 { from + (to - from) * i as f64 / (n - 1) as f64 } else { from } }
+    loop i in 0..n {
+        poses[i] = pose.Pose.new(a, e.rig)
+        let time = when(from, to, i, n)
+        e.at(time, &poses[i])
+        if e.way.len > 0 { way[i] = narrow(back.mul(e.gone(time))) }
+        if e.cuts.len == 0 || i + 1 == n { continue }
+        let (one, two) = (folded(e, time), folded(e, when(from, to, i + 1, n)))
+        let (f, _) = frame(e, one.1)
+        let (g, k) = frame(e, two.1)
+        if is_cut(e, f) && (g > f || one.0 != two.0 || k >= 1.0) {
+            cuts[many] = i as i32
+            many += 1
+        }
+    }
+    e.poses = poses[0..n]
+    e.way = way
+    e.cuts = cuts[0..many]
+}
+
+/// Only what is from one time to another. Of what goes round they may lie before its beginning or past its end: `trim(0.5,
+/// 1.5)` of a walk of a second has it begin with the other foot, and it goes round still.
+up fn Edit.trim(e: *Edit, from: f64, to: f64) {
+    let (a, b) = if e.loops { (from, math.max(from, to)) } else { (math.clamp(from, 0.0, e.long), math.clamp(math.max(from, to), 0.0, e.long)) }
+    let lines = lines_between(e, a, b)
+    var marks = vec.Vec.new[marker.Marker](e.memory)
+    marks_between(e, a, b, &marks)
+    let rounds = if e.long > 0.0 { (b - a) / e.long } else { 0.0 }
+    let whole = rounds > 0.5 && math.abs(rounds - math.round(rounds)) < 1e-9
+    again(e, a, b, if b > a { math.max(2, math.round((b - a) * e.rate()) as i64 + 1) } else { 1 })
+    e.lines = lines
+    e.markers = rig.kept(e.memory, marks.slice())
+    e.long = b - a
+    e.loops = e.loops && whole
+}
+
+/// Another number of frames a second, as near to it as whole frames come.
+up fn Edit.resample(e: *Edit, rate: f64) { if e.long > 0.0 && rate > 0.0 { again(e, 0.0, e.long, math.max(2, math.round(e.long * rate) as i64 + 1)) } }
+
+/// Played so many times as fast. Frames stay as they are.
+up fn Edit.faster(e: *Edit, by: f64) {
+    if !(by > 0.0) || math.is_inf(by) { return }
+    e.long /= by
+    loop i in 0..e.lines.len {
+        loop n in 0..e.lines[i].track.keys.len {
+            let k = &e.lines[i].track.keys[n]
+            k.time /= by
+            k.into *= by as f32
+            k.out *= by as f32
+        }
+    }
+    loop i in 0..e.markers.len {
+        let m = &e.markers[i]
+        m.at /= by
+        m.long = math.min(m.long / by, e.long - m.at)
+    }
+}
+
+/// Backwards.
+up fn Edit.reverse(e: *Edit) {
+    let n = e.poses.len
+    loop i in 0..n / 2 {
+        let p = e.poses[i]
+        e.poses[i] = e.poses[n - 1 - i]
+        e.poses[n - 1 - i] = p
+    }
+    if e.way.len > 0 {
+        let old = rig.kept(e.memory, e.way)
+        let back = wide(old[n - 1]).inverse()
+        loop i in 0..n { e.way[i] = narrow(back.mul(wide(old[n - 1 - i]))) }
+    }
+    loop i in 0..e.cuts.len { e.cuts[i] = math.max(0, n - 2 - e.cuts[i] as i64) as i32 }
+    loop i in 0..e.lines.len {
+        let keys = e.lines[i].track.keys
+        let old = rig.kept(e.memory, keys)
+        loop k in 0..keys.len {
+            let was = &old[keys.len - 1 - k]
+            // The way from this key to the next was the one before it's.
+            let before = if k + 1 < keys.len { &old[keys.len - 2 - k] } else { was }
+            let held = k + 1 < keys.len && before.way == track.Way.Hold
+            keys[k] = track.Key[f32] {
+                time: e.long - was.time, value: if held { before.value } else { was.value }, way: if k + 1 < keys.len { before.way } else { track.Way.Line }, into: -was.out, out: -was.into,
+                reach: [was.reach[1], was.reach[0]],
+            }
+        }
+    }
+    loop i in 0..e.markers.len { e.markers[i].at = math.clamp(e.long - e.markers[i].at - e.markers[i].long, 0.0, e.long - e.markers[i].long) }
+}
+
+fn eased(k: f64) -> f64 { return k * k * (3.0 - 2.0 * k) }
+
+/// Another after it, whose beginning is blended over so many of its last seconds. The whole goes on where it was. It no longer
+/// goes round. Of the marks in the blend each keeps those of its own half.
+up fn Edit.join(e: *Edit, next: *Edit, over: f64) -> void ! clip.ClipErr {
+    if e.rig.id != next.rig.id { return err(clip.ClipErr.OtherRig) }
+    let a: mem.Allocator = e.memory
+    let blend = math.clamp(over, 0.0, math.min(e.long, next.long))
+    let start = e.long - blend
+    let long = start + next.long
+    let rate = if e.long > 0.0 { e.rate() } else { next.rate() }
+    let n = if long > 0.0 { math.max(2, math.round(long * rate) as i64 + 1) } else { 1 }
+    let share = fn(t: f64, start: f64, blend: f64) -> f64 { return if blend > 0.0 { eased(math.clamp((t - start) / blend, 0.0, 1.0)) } else if t < start - 1e-9 { 0.0 } else { 1.0 } }
+
+    // The channels: ours, a blend, and theirs.
+    var lines = vec.Vec.new[clip.Line](a)
+    let line_of = fn(lines: []clip.Line, c: i64, quiet: f32, a: mem.Allocator) -> track.Track[f32] {
+        loop l in lines { if l.channel as i64 == c { return l.track } }
+        return track.Track[f32] { keys: rig.many(a, 1, track.Key[f32] { time: 0.0, value: quiet }) }
+    }
+    loop c in 0..e.quiet.len {
+        var any = e.quiet[c] != next.quiet[c]
+        loop l in e.lines { any = any || l.channel as i64 == c }
+        loop l in next.lines { any = any || l.channel as i64 == c }
+        if !any { continue }
+        let (ours, theirs) = (line_of(e.lines, c, e.quiet[c], a), line_of(next.lines, c, next.quiet[c], a))
+        var keys = vec.Vec.new[track.Key[f32]](a)
+        let step = 1.0 / math.max(rate, 1.0)
+        if start > 0.0 { piece(&ours, 0.0, start, 0.0, step, &keys) }
+        // Closer than frames, since a curve may lie in it.
+        let parts = math.ceil(blend * 120.0) as i64
+        loop i in 1..parts {
+            let t = blend * i as f64 / parts as f64
+            push(&keys, track.Key[f32] { time: start + t, value: math.lerp(ours.at(start + t), theirs.at(t), share(start + t, start, blend) as f32) })
+        }
+        piece(&theirs, blend, next.long, start + blend, step, &keys)
+        lines.push(clip.Line { channel: c as i32, track: track.Track[f32] { keys: rig.kept(a, keys.slice()) } })
+    }
+
+    var marks = vec.Vec.new[marker.Marker](a)
+    loop m in e.markers { if m.at + m.long * 0.5 <= start + blend * 0.5 { marks.push(m) } }
+    loop m in next.markers {
+        if m.at + m.long * 0.5 < blend * 0.5 || blend == 0.0 && m.at == 0.0 && m.long == 0.0 && start == 0.0 { continue }
+        var one = m
+        one.at = math.min(m.at + start, long - m.long)
+        one.name = rig.kept_text(a, m.name)
+        marks.push(one)
+    }
+
+    let poses = mem.alloc_array[pose.Pose](a, n)
+    let moves = e.way.len > 0 || next.way.len > 0
+    let way = rig.many(a, if moves { n } else { 0 }, trs.Trs.still[f32]())
+    let cuts = rig.many(a, n, 0 as i32)
+    var many = 0
+    var other = pose.Pose.new(a, e.rig)
+    var gone = trs.Trs.still[f64]()
+    let held = fn(e: *Edit, t: f64) -> trs.Trs[f64] { return e.gone(math.clamp(t, 0.0, e.long)) }
+    loop i in 0..n {
+        poses[i] = pose.Pose.new(a, e.rig)
+        let t = if n > 1 { long * i as f64 / (n - 1) as f64 } else { 0.0 }
+        let k = share(t, start, blend)
+        if k < 1.0 { e.at(math.min(t, e.long), &poses[i]) }
+        if k > 0.0 { next.at(math.max(t - start, 0.0), &other) }
+        if k >= 1.0 { poses[i].copy(&other) } else if k > 0.0 { mix.blend(&poses[i], &other, k as f32, null, &poses[i]) }
+        if i + 1 < n {
+            let (f, _) = frame(e, math.min(t, e.long))
+            let (g, _) = frame(next, math.max(t - start, 0.0))
+            if k < 0.5 && is_cut(e, f) || k >= 0.5 && is_cut(next, g) {
+                cuts[many] = i as i32
+                many += 1
+            }
+        }
+        if !moves || i == 0 { continue }
+        let was = long * (i - 1) as f64 / (n - 1) as f64
+        let (ours, theirs) = (held(e, was).inverse().mul(held(e, t)), held(next, was - start).inverse().mul(held(next, t - start)))
+        // Without a blend each goes its own way to where they meet.
+        let one = if blend > 0.0 { halfway(ours, theirs, share((was + t) * 0.5, start, blend)) } else { ours.mul(theirs) }
+        gone = gone.mul(one)
+        gone.turn = gone.turn.normalize()
+        way[i] = narrow(gone)
+    }
+    e.poses = poses[0..n]
+    e.way = way
+    e.cuts = cuts[0..many]
+    e.lines = rig.kept(e.memory, lines.slice())
+    e.markers = rig.kept(e.memory, marks.slice())
+    e.long = long
+    e.loops = false
+    return ok()
+}
+
+/// Makes it go round: what the last frame is off from the first is spread over the last so many seconds, or over all of it, by
+/// the joints and the channels. Take the whole's way out first (`take_way`), or that is spread too.
+up fn Edit.close_loop(e: *Edit, over: f64) {
+    e.loops = true
+    let n = e.poses.len
+    if n < 2 { return }
+    let long = math.clamp(over, e.long / (n - 1) as f64, e.long)
+    let start = e.long - long
+    let a: mem.Allocator = e.memory
+    loop j in 0..e.rig.count() {
+        let (first, last) = (e.poses[0].get(j as rig.Joint), e.poses[n - 1].get(j as rig.Joint))
+        let turn = last.turn.conj().mul(first.turn).normalize().log()
+        let (at, size) = (first.at - last.at, first.size - last.size)
+        loop i in 1..n {
+            let t = (e.time(i) - start) / long
+            if t <= 0.0 { continue }
+            // Over all of it at one pace, which is no kink where it goes round; over a part softly in and out.
+            let k = if start > 0.0 { eased(math.min(t, 1.0)) } else { math.min(t, 1.0) }
+            var x = e.poses[i].get(j as rig.Joint)
+            x.turn = x.turn.mul(quat.Quat.exp(turn * k as f32)).normalize()
+            x.at += at * k as f32
+            x.size += size * k as f32
+            e.poses[i].set(j as rig.Joint, if i == n - 1 { first } else { x })
+        }
+    }
+    loop i in 0..e.lines.len {
+        let t = &e.lines[i].track
+        let off = t.at(0.0) - t.at(e.long)
+        var keys = vec.Vec.new[track.Key[f32]](a)
+        if start > 0.0 { piece(t, 0.0, start, 0.0, e.long / (n - 1) as f64, &keys) }
+        let had = keys.len
+        piece(t, start, e.long, start, e.long / (n - 1) as f64, &keys)
+        loop k in math.max(had - 1, 0)..keys.len {
+            let key = &keys.slice()[k]
+            key.value += off * math.max((key.time - start) / long, 0.0) as f32
+            if key.time > start || had == 0 { key.into += off / long as f32 }
+            key.out += off / long as f32
+        }
+        t.keys = rig.kept(e.memory, keys.slice())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The whole's way
+// ---------------------------------------------------------------------------
+
+/// Puts the way back into the joints: those without a parent go along it.
+up fn Edit.give_way(e: *Edit) {
+    loop i in 0..e.way.len {
+        loop j in 0..e.rig.count() {
+            if e.rig.parent[j] as i64 >= 0 { continue }
+            var x = e.poses[i].get(j as rig.Joint)
+            x.at = e.way[i].apply(x.at)
+            x.turn = e.way[i].turn.mul(x.turn).normalize()
+            e.poses[i].set(j as rig.Joint, x)
+        }
+    }
+    e.way = e.way[0..0]
+}
+
+/// Takes the way out of the joints, a joint's or a part of it, whether it was in them or out already.
+up fn Edit.take_way(e: *Edit, m: build.Motion) {
+    e.give_way()
+    e.way = rig.many(e.memory, e.poses.len, trs.Trs.still[f32]())
+    var f = build.Frames { name: e.name, rig: e.rig, long: e.long, loops: e.loops, poses: e.poses, way: e.way, cuts: e.cuts, lines: e.lines, quiet: e.quiet, markers: e.markers }
+    f.take_way(m, &e.model)
+}
+
+// ---------------------------------------------------------------------------
+// Other sides, other rigs
+// ---------------------------------------------------------------------------
+
+/// The other side: joints, channels, the way, and the marks that name a side.
+up fn Edit.mirror(e: *Edit, m: *mirror.Mirror) {
+    loop i in 0..e.poses.len { m.pose(&e.poses[i], &e.poses[i]) }
+    loop i in 0..e.way.len { e.way[i] = narrow(m.motion(wide(e.way[i]))) }
+    loop i in 0..e.lines.len { e.lines[i].channel = m.channels[e.lines[i].channel as i64] }
+    let quiet = rig.kept(e.memory, e.quiet)
+    loop i, c in m.channels { e.quiet[c as i64] = quiet[i] }
+    loop i in 0..e.markers.len {
+        let other = humanoid.other_side(e.markers[i].name, e.memory)
+        if other != null { e.markers[i].name = other }
+    }
+}
+
+// The same poses for joints of another rig, and its channels by name.
+fn moved(e: *Edit, to: *rig.Rig, poses: []pose.Pose) {
+    let a: mem.Allocator = e.memory
+    let quiet = rig.kept(a, to.channel_rest)
+    var lines = vec.Vec.new[clip.Line](a)
+    loop i, name in to.channels {
+        let c = e.rig.channel(name)
+        if c == null { continue }
+        quiet[i] = e.quiet[c]
+        loop l in e.lines { if l.channel as i64 == c { lines.push(clip.Line { channel: i as i32, track: l.track }) } }
+    }
+    e.quiet = quiet
+    e.lines = rig.kept(e.memory, lines.slice())
+    e.poses = poses
+    e.rig = to
+    e.model = pose.Model.new(a, to)
+}
+
+/// For another rig with joints of the same names and rest: in another order, with more or fewer, some under other parents.
+/// Joints it lacks are gone, those that only it has are at rest, and one that stands under another there does in the model what
+/// it did. How many of ours were not found. For another person's rig there is `on_other`.
+up fn Edit.on(e: *Edit, to: *rig.Rig) -> i64 {
+    let a: mem.Allocator = e.memory
+    let n = to.count()
+    let from = rig.many(a, n, -1 as rig.Joint)
+    let other = rig.many(a, n, false)
+    var found = 0
+    loop j, name in to.names {
+        let i = e.rig.find(name)
+        if i == null { continue }
+        from[j] = i
+        found += 1
+        let (p, q) = (e.rig.parent[i as i64] as i64, to.parent[j] as i64)
+        other[j] = if p < 0 || q < 0 { p >= 0 || q >= 0 } else { e.rig.names[p] != to.names[q] }
+    }
+    let poses = mem.alloc_array[pose.Pose](a, e.poses.len)
+    var m = pose.Model.new(a, to)
+    loop f in 0..e.poses.len {
+        let b = e.body(f)
+        poses[f] = pose.Pose.new(a, to)
+        var apart = false
+        loop j, i in from {
+            if i as i64 >= 0 { poses[f].set(j as rig.Joint, e.poses[f].get(i)) }
+            apart = apart || other[j]
+        }
+        if !apart { continue }
+        poses[f].to_model(to, &m)
+        var there = solve.Body { rig: to, pose: &poses[f], model: &m }
+        loop j, i in from {
+            if !other[j] { continue }
+            there.move(j as rig.Joint, b.at(i))
+            there.put(j as rig.Joint, b.turn_of(i))
+        }
+    }
+    let lost = e.rig.count() - found
+    moved(e, to, poses[0..e.poses.len])
+    return lost
+}
+
+/// For another person's rig, by a map (`rig.retarget`) from ours to it. Limbs that are to reach what theirs did are brought
+/// there after, frame by frame, by `map.goal`; feet by `plant`.
+up fn Edit.on_other(e: *Edit, map: *retarget.Map) {
+    assert(map.from.id == e.rig.id)
+    let a: mem.Allocator = e.memory
+    let poses = mem.alloc_array[pose.Pose](a, e.poses.len)
+    var m = pose.Model.new(a, map.to)
+    loop f in 0..e.poses.len {
+        poses[f] = pose.Pose.new(a, map.to)
+        map.pose(&e.poses[f], &(solve.Body { rig: map.to, pose: &poses[f], model: &m }))
+    }
+    loop i in 0..e.way.len { e.way[i] = narrow(map.motion(wide(e.way[i]))) }
+    let to = map.to
+    moved(e, to, poses[0..e.poses.len])
+}
+
+// ---------------------------------------------------------------------------
+// Poses
+// ---------------------------------------------------------------------------
+
+/// What it does over a pose, to be laid on others (`mix.add`): a lean, a breath. The way is dropped, a difference having none.
+up fn Edit.less(e: *Edit, from: *pose.Pose) {
+    loop i in 0..e.poses.len { mix.difference(&e.poses[i], from, &e.poses[i]) }
+    loop c in 0..e.quiet.len { e.quiet[c] -= from.channels[c] }
+    loop i in 0..e.lines.len {
+        let was = from.channels[e.lines[i].channel as i64]
+        loop k in 0..e.lines[i].track.keys.len { e.lines[i].track.keys[k].value -= was }
+    }
+    e.way = e.way[0..0]
+}
+
+/// Only the joints and channels a mask has, the others at rest, and what it has in part between.
+up fn Edit.only(e: *Edit, m: *mask.Mask) {
+    var rest = pose.Pose.new(e.memory, e.rig)
+    loop i in 0..e.poses.len { mix.blend(&rest, &e.poses[i], 1.0, m, &e.poses[i]) }
+    loop i in 0..e.lines.len {
+        let c = e.lines[i].channel as i64
+        let (at, w) = (e.rig.channel_rest[c], m.channels[c])
+        loop n in 0..e.lines[i].track.keys.len {
+            let k = &e.lines[i].track.keys[n]
+            k.value = at + (k.value - at) * w
+            k.into *= w
+            k.out *= w
+        }
+    }
+    loop c in 0..e.quiet.len { e.quiet[c] = e.rig.channel_rest[c] + (e.quiet[c] - e.rig.channel_rest[c]) * m.channels[c] }
+}
+
+// Where the whole was by a frame of a kept way, over rounds.
+fn Edit.gone_in(e: *Edit, way: []trs.Trs[f32], i: i64) -> trs.Trs[f64] {
+    let n = way.len - 1
+    if i >= 0 && i <= n { return wide(way[i]) }
+    return if i < 0 { wide(way[n]).inverse().mul(wide(way[i + n])) } else { wide(way[n]).mul(wide(way[i - n])) }
+}
+
+/// Takes the tremble out of captured motion: each number goes along the parabola that fits those within so many seconds before
+/// and after it best, so that what bends as slowly as that keeps its height, where a mean would flatten it.
+up fn Edit.smooth(e: *Edit, seconds: f64) {
+    let n = e.poses.len
+    if n < 2 { return }
+    let step = e.long / (n - 1) as f64
+    let far = math.min(math.floor(seconds / step) as i64, n - 1)
+    if far < 1 { return }
+    let a: mem.Allocator = e.memory
+    let old = mem.alloc_array[pose.Pose](a, n)
+    loop i in 0..n {
+        old[i] = pose.Pose.new(a, e.rig)
+        old[i].copy(&e.poses[i])
+    }
+    let gone = rig.kept(a, e.way)
+    let weight = rig.many(a, far * 2 + 1, 0.0)
+    // The ends of what goes round have neighbours beyond them.
+    let round = e.loops && n > 2
+    loop i in 0..n {
+        let (lo, hi) = if round { (-far, far) } else { (math.max(-far, -i), math.min(far, n - 1 - i)) }
+        // Of the parabola by weighted squares only its value here is wanted, which is a sum of the neighbours.
+        var s: [5]f64 = [0.0; 5]
+        loop k in lo..hi + 1 {
+            let x = k as f64 / (far + 1) as f64
+            let w = (1.0 - x * x) * (1.0 - x * x)
+            s += [1.0, x, x * x, x * x * x, x * x * x * x] * w
+        }
+        let c0 = s[2] * s[4] - s[3] * s[3]
+        let c1 = s[2] * s[3] - s[1] * s[4]
+        let c2 = s[1] * s[3] - s[2] * s[2]
+        let whole = s[0] * c0 + s[1] * c1 + s[2] * c2
+        if hi - lo < 2 || !(whole > 1e-12) { continue }
+        loop k in lo..hi + 1 {
+            let x = k as f64 / (far + 1) as f64
+            weight[k + far] = (1.0 - x * x) * (1.0 - x * x) * (c0 + c1 * x + c2 * x * x) / whole
+        }
+        loop g in 0..e.rig.rest.len {
+            var sum = rig.Eight { at: [[0.0; 8]; 3], turn: quat.Quat[[8]f32] { x: [0.0; 8], y: [0.0; 8], z: [0.0; 8], w: [0.0; 8] }, size: [[0.0; 8]; 3] }
+            let mid = old[i].joints[g].turn
+            loop k in lo..hi + 1 {
+                let p = &old[if round { i + k - round_of(i + k, n - 1) * (n - 1) } else { i + k }].joints[g]
+                let w = [weight[k + far] as f32; 8]
+                let away = math.lt(p.turn.dot(mid), 0.0)
+                let v = math.select(away, -w, w)
+                loop c in 0..3 {
+                    sum.at[c] += p.at[c] * w
+                    sum.size[c] += p.size[c] * w
+                }
+                sum.turn.x += p.turn.x * v
+                sum.turn.y += p.turn.y * v
+                sum.turn.z += p.turn.z * v
+                sum.turn.w += p.turn.w * v
+            }
+            sum.turn = sum.turn.normalize()
+            e.poses[i].joints[g] = sum
+        }
+        if gone.len == 0 { continue }
+        // The way as it is seen from here, so that it may go round and round.
+        let here = e.gone_in(gone, i)
+        var at: [3]f64 = [0.0; 3]
+        var turn = quat.Quat[f64] { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+        loop k in lo..hi + 1 {
+            let x = here.inverse().mul(e.gone_in(gone, i + k))
+            let w = weight[k + far]
+            let v = if x.turn.w < 0.0 { -w } else { w }
+            at += x.at * w
+            turn = quat.Quat[f64] { x: turn.x + x.turn.x * v, y: turn.y + x.turn.y * v, z: turn.z + x.turn.z * v, w: turn.w + x.turn.w * v }
+        }
+        e.way[i] = narrow(here.mul(trs.Trs[f64] { at, turn: turn.normalize(), size: [1.0; 3] }))
+    }
+    if round { e.poses[n - 1].copy(&e.poses[0]) }
+    if gone.len > 0 {
+        let back = wide(e.way[0]).inverse()
+        loop i in 0..n { e.way[i] = narrow(back.mul(wide(e.way[i]))) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Feet
+// ---------------------------------------------------------------------------
+
+/// What `find_plants` takes for standing.
+up type Still = {
+    /// Slower than so many lengths a second; 0 for a tenth of the rig's height.
+    speed: f64 = 0.0,
+    /// No more than so far over the lowest it ever is; 0 for a fiftieth of the height.
+    high: f64 = 0.0,
+    /// Seconds it lasts at least, and how short a gap is none.
+    least: f64 = 0.08,
+    gap: f64 = 0.05,
+}
+
+// Where a point of a joint is in the world, by frame, over rounds.
+fn spot(e: *Edit, at: [][3]f64, i: i64) -> [3]f64 {
+    let n = at.len - 1
+    if !e.loops || i >= 0 && i <= n { return at[math.clamp(i, 0, n)] }
+    let round = round_of(i, n)
+    return e.gone(round as f64 * e.long).apply(at[i - round * n])
+}
+
+/// Finds the spans in which a joint's point stands still and low, the way counted, and marks them by a name. How many there
+/// were. The point is the sole under the joint, as the joint has it.
+up fn Edit.find_plants(e: *Edit, j: rig.Joint, sole: [3]f32, name: str, how: Still) -> i64 {
+    let n = e.poses.len
+    if n < 3 { return 0 }
+    let a: mem.Allocator = e.memory
+    let above = e.rig.axes.above.unit[f64]()
+    let at = rig.many(a, n, [0.0; 3])
+    var low = math.INF
+    loop i in 0..n {
+        _ = e.body(i)
+        let m = &e.model.at[j as i64]
+        at[i] = e.gone(e.time(i)).apply((m[0].xyz * sole.x + m[1].xyz * sole.y + m[2].xyz * sole.z + m[3].xyz) as [3]f64)
+        low = math.min(low, math.dot(at[i], above))
+    }
+    let speed = if how.speed > 0.0 { how.speed } else { e.rig.height as f64 * 0.1 }
+    let high = if how.high > 0.0 { how.high } else { e.rig.height as f64 * 0.02 }
+    let step = e.long / (n - 1) as f64
+    var marks = vec.Vec.new[marker.Marker](a)
+    marks.extend(e.markers)
+    let had = marks.len
+    let kept = rig.kept_text(a, name)
+    // -1 for none.
+    var from = -1
+    loop i in 0..n + 1 {
+        var stands = false
+        if i < n {
+            let (p, q) = (if i == 0 && !e.loops { 0 } else { i - 1 }, if i == n - 1 && !e.loops { i } else { i + 1 })
+            stands = math.distance(spot(e, at, p), spot(e, at, q)) <= speed * step * (q - p) as f64 && math.dot(at[i], above) <= low + high
+        }
+        if stands && from < 0 { from = i }
+        if stands || from < 0 { continue }
+        let (begin, end) = (e.time(from), e.time(i - 1))
+        from = -1
+        let last: ?*marker.Marker = if marks.len > had { &marks.slice()[marks.len - 1] } else { null }
+        if last != null && begin - last.at - last.long <= how.gap { last.long = end - last.at } else { marks.push(marker.Marker { name: kept, at: begin, long: end - begin }) }
+    }
+    // What touches an end of what goes round may go on beyond it.
+    var count = had
+    loop i in had..marks.len {
+        let m = marks.slice()[i]
+        let edge = e.loops && (m.at == 0.0 || m.at + m.long >= e.long - 1e-9)
+        if m.long < how.least && !(edge && m.long > 0.0) { continue }
+        marks.slice()[count] = m
+        count += 1
+    }
+    marks.truncate(count)
+    e.markers = rig.kept(e.memory, marks.slice())
+    return count - had
+}
+
+/// Holds a limb's end where it is in the world, the way counted, all through each span of a name: at the mean of where it was,
+/// turned as in the middle. Before and after, over `ease` seconds, what that is off by dies away. How far the limb fell short
+/// at the worst.
+up fn Edit.plant(e: *Edit, limb: two_bone.Limb, name: str, ease: f64) -> f64 ! solve.SolveErr {
+    let t = try two_bone.TwoBone.new(e.rig, limb)
+    let n = e.poses.len
+    if n < 2 { return ok(0.0) }
+    let a: mem.Allocator = e.memory
+    let (at, turn) = (rig.many(a, n, [0.0; 3]), rig.many(a, n, quat.Quat.still[f64]()))
+    loop i in 0..n {
+        let b = e.body(i)
+        let x = e.gone(e.time(i)).mul(wide(trs.Trs[f32] { at: b.at(limb.end), turn: b.turn_of(limb.end), size: [1.0; 3] }))
+        at[i] = x.at
+        turn[i] = x.turn.normalize()
+    }
+    let last = n - 1
+    let turned = fn(e: *Edit, turn: []quat.Quat[f64], i: i64) -> quat.Quat[f64] {
+        let n = turn.len - 1
+        if !e.loops || i >= 0 && i <= n { return turn[math.clamp(i, 0, n)] }
+        let round = round_of(i, n)
+        return e.gone(round as f64 * e.long).turn.mul(turn[i - round * n])
+    }
+    let reach = if e.long > 0.0 { math.ceil(math.max(ease, 0.0) * e.rate()) as i64 } else { 0 }
+    // What each frame is to be moved and turned by in the world, and how much of a span it is in.
+    let (off, spin, much) = (rig.many(a, n, [0.0; 3]), rig.many(a, n, [0.0; 3]), rig.many(a, n, 0.0))
+    loop m in e.markers {
+        if m.name != name || !(m.long > 0.0) { continue }
+        var (from, to) = (math.ceil(m.at * e.rate() - 1e-3) as i64, math.floor((m.at + m.long) * e.rate() + 1e-3) as i64)
+        if e.loops && to >= last {
+            // It goes on in the next round, if one begins there.
+            loop o in e.markers { if o.name == name && o.long > 0.0 && o.at <= 1e-9 && m.at > 0.0 { to = last + math.floor(o.long * e.rate() + 1e-3) as i64 } }
+        } else if e.loops && m.at <= 1e-9 {
+            var before = false
+            loop o in e.markers { if o.name == name && o.long > 0.0 && o.at > 0.0 && o.at + o.long >= e.long - 1e-9 { before = true } }
+            if before { continue }
+        }
+        if to < from { continue }
+        var mean: [3]f64 = [0.0; 3]
+        loop i in from..to + 1 { mean += spot(e, at, i) }
+        mean /= (to - from + 1) as f64
+        let stands = turned(e, turn, (from + to) / 2)
+        loop i in from - reach..to + reach + 1 {
+            if !e.loops && (i < 0 || i > last) { continue }
+            let edge = math.clamp(i, from, to)
+            let k = if i == edge { 1.0 } else { 1.0 - eased(math.abs(i - edge) as f64 / (reach + 1) as f64) }
+            // In the round it is of, and as the frame there is turned.
+            let round = if e.loops { round_of(i, last) } else { 0 }
+            let f = i - round * last
+            let back = e.gone(round as f64 * e.long).turn.conj()
+            loop g in [f, if f == 0 && e.loops { last } else { -1 }][..] {
+                if g < 0 || much[g] >= k { continue }
+                let there = if g == last && f == 0 { e.gone((round - 1) as f64 * e.long).turn.conj() } else { back }
+                much[g] = k
+                off[g] = there.rotate(mean - spot(e, at, edge)) * k
+                spin[g] = there.rotate(stands.mul(turned(e, turn, edge).conj()).normalize().log()) * k
+            }
+        }
+    }
+    var worst = 0.0
+    loop i in 0..n {
+        if much[i] == 0.0 { continue }
+        var b = e.body(i)
+        let x = e.gone(e.time(i)).inverse().mul(trs.Trs[f64] { at: at[i] + off[i], turn: quat.Quat.exp(spin[i]).mul(turn[i]), size: [1.0; 3] })
+        let goal = narrow(x)
+        worst = math.max(worst, t.solve(&b, &(solve.Goal { at: goal.at, turn: goal.turn.normalize(), turned: 1.0 }), two_bone.How {}) as f64)
+    }
+    return ok(worst)
+}
+
+/// Has a joint go where another is, place and turn, on every frame: for a goal that a clip has no motion for.
+up fn Edit.follow(e: *Edit, goal: rig.Joint, of: rig.Joint) {
+    loop i in 0..e.poses.len {
+        var b = e.body(i)
+        let (at, turn) = (b.at(of), b.turn_of(of))
+        b.move(goal, at)
+        b.put(goal, turn)
+    }
+}
+
+/// It as keys, few of them, within a limit of what it is: for an editor. Without the way, which `give_way` puts back first. The
+/// names are the open clip's.
+up fn Edit.keys(e: *Edit, l: pack.Limit, alloc: mem.Allocator) -> pack.Thinned ! clip.ClipErr {
+    var k = build.Keys.new(e.memory, e.rig, e.name)
+    k.loops = e.loops
+    k.long = e.long
+    loop i in 0..e.poses.len { k.record(&e.poses[i], e.time(i)) }
+    loop c in 0..k.channels.len { k.channels[c].clear() }
+    loop l in e.lines { k.channels[l.channel as i64].extend(l.track.keys) }
+    loop c in 0..k.channels.len { if k.channels[c].len == 0 { k.channel(c, track.Key[f32] { time: 0.0, value: e.quiet[c] }) } }
+    loop c in e.cuts {
+        loop j in 0..e.rig.count() {
+            k.turns[j].slice()[c as i64].way = track.Way.Hold
+            k.places[j].slice()[c as i64].way = track.Way.Hold
+            k.sizes[j].slice()[c as i64].way = track.Way.Hold
+        }
+    }
+    loop m in e.markers { k.mark(m) }
+    return pack.thin(&k, l, alloc)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use std.rand
+test use kit.math.axes
+test use kit.tests.anim_stage as stage
+
+test fn named(r: *rig.Rig, name: str) -> rig.Joint {
+    let j = r.find(name)
+    if j == null { panic("no joint") }
+    return j
+}
+test let LIMBS: [2][3]str = [["LeftUpLeg", "LeftLeg", "LeftFoot"], ["RightUpLeg", "RightLeg", "RightFoot"]]
+test fn leg(r: *rig.Rig, side: i64) -> two_bone.Limb {
+    return two_bone.Limb { root: named(r, LIMBS[side][0]), middle: named(r, LIMBS[side][1]), end: named(r, LIMBS[side][2]), bends: r.axes.ahead.unit[f32]() }
+}
+
+// A walk of a second, 1.2 metres long, each foot standing half of it and trembling by so much; its way taken out.
+test fn walk(s: *stage.Stage, tremble: f32) -> clip.Clip {
+    var g = rand.Rng.new(9)
+    var k = build.Keys.new(&testing.alloc, &s.rig, "walk")
+    defer k.free()
+    k.loops = true
+    var b = s.body()
+    let (above, ahead) = (s.rig.axes.above.unit[f32](), s.rig.axes.ahead.unit[f32]())
+    let long = s.rig.height / 1.52
+    let limbs = [two_bone.TwoBone.new(&s.rig, leg(&s.rig, 0)) catch { panic("a leg") }, two_bone.TwoBone.new(&s.rig, leg(&s.rig, 1)) catch { panic("a leg") }]
+    let (left, right) = (solve.at_rest(&s.rig, limbs[0].limb.end), solve.at_rest(&s.rig, limbs[1].limb.end))
+    let feet = [left, right]
+    let hips = solve.at_rest(&s.rig, 0 as rig.Joint).0
+    loop i in 0..31 {
+        let t = i as f32 / 30.0
+        b.pose.rest(&s.rig)
+        b.renew()
+        b.move(0 as rig.Joint, hips + (ahead * (1.2 * t) - above * (0.06 + 0.01 * math.sin(t * math.TAU as f32 * 2.0))) * long)
+        b.turn(named(&s.rig, "LeftArm"), quat.Quat.about(s.rig.axes.right.unit[f32](), 0.5 * math.sin(t * math.TAU as f32)))
+        loop side in 0..2 {
+            // The left stands from 0 to a half, the right from a half to the end.
+            let u = if side == 0 { t } else { t + 0.5 }
+            let round = math.floor(u + 1e-5)
+            let v = math.max(u - round, 0.0)
+            let swing = math.clamp(v * 2.0 - 1.0, 0.0, 1.0)
+            let went = (round - if side == 0 { 0.0 } else { 0.5 }) * 1.2 + 0.3 + 1.2 * (swing * swing * (3.0 - 2.0 * swing))
+            let shake = if i == 0 || i == 30 { [0.0 as f32; 3] } else { stage.some(&g) * tremble }
+            _ = limbs[side].solve(&b, &(solve.Goal { at: feet[side].0 + (ahead * went + above * (0.1 * math.sin(swing * math.PI as f32)) + shake) * long, turn: feet[side].1, turned: 1.0 }), two_bone.How {})
+        }
+        k.record(b.pose, i as f64 / 30.0)
+    }
+    loop c in 0..k.channels.len { k.channels[c].clear() }
+    loop i in 0..5 { k.channel(1, track.Key[f32] { time: i as f64 * 0.25, value: [0.0 as f32, 0.6, 0.2, 1.0, 0.0][i], way: if i == 2 { track.Way.Hold } else { track.Way.Curve } }) }
+    track.smooth(k.channels[1].slice(), true)
+    k.mark(marker.Marker { name: "step_left", at: 0.0 })
+    k.mark(marker.Marker { name: "step_right", at: 0.5 })
+    k.mark(marker.Marker { name: "left_down", at: 0.05, long: 0.4 })
+    let made = k.clip(build.How { rate: 30.0, motion: build.Motion { joint: 0 as rig.Joint } }, &testing.alloc) catch { panic("a walk") }
+    return made.clip
+}
+
+// How far apart two poses are in the model at the worst joint, and by the worst channel.
+test fn apart(r: *rig.Rig, p: *pose.Pose, q: *pose.Pose) -> f32 {
+    var (a, b) = (pose.Model.new(&testing.alloc, r), pose.Model.new(&testing.alloc, r))
+    defer a.free(&testing.alloc)
+    defer b.free(&testing.alloc)
+    p.to_model(r, &a)
+    q.to_model(r, &b)
+    var worst: f32 = 0.0
+    loop i in 0..r.count() { worst = math.max(worst, math.distance(a.at[i][3].xyz, b.at[i][3].xyz)) }
+    loop i in 0..r.channels.len { worst = math.max(worst, math.abs(p.channels[i] - q.channels[i])) }
+    return worst
+}
+test fn far(a: trs.Trs[f64], b: trs.Trs[f64]) -> f64 { return math.distance(a.at, b.at) + math.abs(a.turn.angle(b.turn)) }
+test fn laid(e: *Edit) -> clip.Clip { return e.clip(&testing.alloc) catch { panic("it holds together") } }
+
+// Two clips at times that belong to each other.
+test fn same(r: *rig.Rig, a: *clip.Clip, b: *clip.Clip, from: f64, way: f64, limit: f32) {
+    var (p, q) = (pose.Pose.new(&testing.alloc, r), pose.Pose.new(&testing.alloc, r))
+    defer p.free(&testing.alloc)
+    defer q.free(&testing.alloc)
+    loop i in 0..30 {
+        let t = b.long * (i as f64 + 0.37) / 30.0
+        a.pose(from + way * t, &p)
+        b.pose(t, &q)
+        assert(apart(r, &p, &q) < limit)
+    }
+}
+
+test "opened and laid out it is the same clip, and so is a part of it" {
+    var s = stage.Stage.person(&testing.alloc, 4, 1.0, 1.0, axes.HOME)
+    defer s.free()
+    var c = walk(&s, 0.0)
+    defer c.free()
+    // Past its ends too, for it goes round: which foot is first is where it was cut.
+    loop cut in [[0.0, 1.0], [0.2, 0.9], [0.5, 1.5], [0.25, 0.26], [-0.4, 1.9], [0.013, 0.777]][..] {
+        var e = open(&testing.alloc, &c, &s.rig)
+        defer e.free()
+        e.trim(cut[0], cut[1])
+        var d = laid(&e)
+        defer d.free()
+        assert(d.loops == (cut[1] - cut[0] == 1.0) && math.abs(d.long - (cut[1] - cut[0])) < 1e-12)
+        // Between frames that were cut elsewhere it is a chord of a chord.
+        same(&s.rig, &c, &d, cut[0], 1.0, 1e-2)
+        let step = value.Step { from: cut[0], to: cut[1], long: 1.0, wrap: value.Wrap.Round }
+        assert(far(c.motion(step), d.gone_to(d.long)) < 2e-3)
+    }
+    var e = open(&testing.alloc, &c, &s.rig)
+    defer e.free()
+    e.trim(0.5, 1.5)
+    assert(e.markers.len == 3 && e.markers[0].name == "step_right" && e.markers[0].at == 0.0 && e.markers[1].name == "step_left" && math.abs(e.markers[2].at - 0.55) < 1e-9)
+    e.trim(0.25, 0.75)
+    assert(e.markers.len == 2 && math.abs(e.markers[1].at - 0.3) < 1e-9 && math.abs(e.markers[1].long - 0.2) < 1e-9 && !e.loops)
+}
+
+test "backwards, faster, on the other side, and back again" {
+    loop held in [axes.HOME, axes.BLENDER][..] {
+        var s = stage.Stage.person(&testing.alloc, 6, 1.0, 1.0, held)
+        defer s.free()
+        var c = walk(&s, 0.0)
+        defer c.free()
+        var e = open(&testing.alloc, &c, &s.rig)
+        defer e.free()
+        e.reverse()
+        e.faster(2.0)
+        var d = laid(&e)
+        defer d.free()
+        assert(d.long == 0.5 && d.count == c.count)
+        same(&s.rig, &c, &d, 1.0, -2.0, 2e-3)
+        assert(far(d.gone_to(0.5), c.gone_to(1.0).inverse()) < 1e-4)
+        e.reverse()
+        e.faster(0.5)
+        var m = mirror.Mirror.guess(&testing.alloc, &s.rig)
+        defer m.free(&testing.alloc)
+        e.mirror(&m)
+        loop i, x in e.markers { assert(x.name == ["step_right", "step_left", "right_down"][i]) }
+        // The other arm swings.
+        let (left, right) = (named(&s.rig, "LeftArm"), named(&s.rig, "RightArm"))
+        assert(e.poses[8].get(left).turn.angle(rig.turn_of(s.rig.rest, left)) < 2e-3 && e.poses[8].get(right).turn.angle(rig.turn_of(s.rig.rest, right)) > 0.3)
+        e.mirror(&m)
+        var f = laid(&e)
+        defer f.free()
+        same(&s.rig, &c, &f, 0.0, 1.0, 1e-3)
+        assert(far(f.gone_to(1.0), c.gone_to(1.0)) < 1e-5)
+    }
+}
+
+test "one after another goes on where the first was" {
+    var s = stage.Stage.person(&testing.alloc, 4, 1.0, 1.0, axes.HOME)
+    defer s.free()
+    var c = walk(&s, 0.0)
+    defer c.free()
+    loop over in [0.0, 0.2][..] {
+        var e = open(&testing.alloc, &c, &s.rig)
+        defer e.free()
+        var o = open(&testing.alloc, &c, &s.rig)
+        defer o.free()
+        // Two walks in step, the second turned about on the way.
+        o.trim(1.0 - over, 2.0)
+        loop i in 0..o.way.len { o.way[i] = narrow(trs.Trs[f64] { at: o.gone(o.time(i)).at, turn: quat.Quat.about([0.0, 1.0, 0.0], 0.5 * o.time(i)), size: [1.0; 3] }) }
+        e.join(&o, over) catch { panic("one rig") }
+        var d = laid(&e)
+        defer d.free()
+        assert(!d.loops && math.abs(d.long - 2.0) < 1e-9)
+        same(&s.rig, &c, &d, 0.0, 1.0, 5e-3)
+        // No faster anywhere than before.
+        loop i in 1..d.count as i64 { assert(math.distance(d.way[i].at, d.way[i - 1].at) < 0.045) }
+        assert(math.abs(d.distance(2.0) - 2.4) < 0.02)
+        var steps = 0
+        loop m in d.markers { if m.long == 0.0 { steps += 1 } }
+        assert(steps == 5 || steps == 4)
+    }
+}
+
+test "what does not go round is made to" {
+    var s = stage.Stage.person(&testing.alloc, 4, 1.0, 1.0, axes.HOME)
+    defer s.free()
+    var c = walk(&s, 0.0)
+    defer c.free()
+    loop over in [0.2, 5.0][..] {
+        var e = open(&testing.alloc, &c, &s.rig)
+        defer e.free()
+        e.trim(0.1, 0.8)
+        e.close_loop(over)
+        var d = laid(&e)
+        defer d.free()
+        var (p, q) = (pose.Pose.new(&testing.alloc, &s.rig), pose.Pose.new(&testing.alloc, &s.rig))
+        defer p.free(&testing.alloc)
+        defer q.free(&testing.alloc)
+        d.pose(0.0, &p)
+        d.pose(0.7 - 1e-7, &q)
+        assert(d.loops && apart(&s.rig, &p, &q) < 1e-3)
+        if over == 0.2 {
+            c.pose(0.45, &p)
+            d.pose(0.35, &q)
+            assert(apart(&s.rig, &p, &q) < 3e-3)
+        }
+    }
+}
+
+test "the way goes into the joints and out of them" {
+    var s = stage.Stage.person(&testing.alloc, 4, 1.0, 1.0, axes.HOME)
+    defer s.free()
+    var c = walk(&s, 0.0)
+    defer c.free()
+    var e = open(&testing.alloc, &c, &s.rig)
+    defer e.free()
+    e.give_way()
+    assert(e.way.len == 0)
+    let hips = 0 as rig.Joint
+    assert(math.distance(e.poses[30].get(hips).at, e.poses[0].get(hips).at + [0.0, 0.0, 1.2]) < 1e-3)
+    e.take_way(build.Motion { joint: hips })
+    var d = laid(&e)
+    defer d.free()
+    same(&s.rig, &c, &d, 0.0, 1.0, 1e-3)
+    assert(far(d.gone_to(1.0), c.gone_to(1.0)) < 1e-5)
+}
+
+test "on a rig of other joints in another order each does in the model what it did" {
+    var s = stage.Stage.person(&testing.alloc, 0, 1.0, 1.0, axes.HOME)
+    defer s.free()
+    var c = walk(&s, 0.0)
+    defer c.free()
+    // The arms before the legs, a root over the hips, and the left hand under it, as a goal is.
+    var b = rig.Builder.new(&testing.alloc, axes.HOME)
+    defer b.free()
+    let root = b.joint("root", -1, trs.Trs.still[f32]())
+    var own = [root; 20]
+    loop i in 0..20 {
+        let k = if i == 0 { 0 } else { 20 - i }
+        let hand = stage.PEOPLE[k] == "LeftHand"
+        let (at, turn) = solve.at_rest(&s.rig, named(&s.rig, stage.PEOPLE[k]))
+        if !hand { continue }
+        own[k] = b.joint("LeftHand", root, trs.Trs[f32] { at, turn, size: [1.0; 3] })
+    }
+    loop i in 0..20 {
+        let j = named(&s.rig, stage.PEOPLE[i])
+        if stage.PEOPLE[i] == "LeftHand" || stage.PEOPLE[i] == "LeftPouch" { continue }
+        var over = root
+        if s.rig.parent[j as i64] as i64 >= 0 {
+            loop k in 0..20 { if stage.PEOPLE[k] == s.rig.names[s.rig.parent[j as i64] as i64] { over = own[k] } }
+        }
+        own[i] = b.joint(stage.PEOPLE[i], over, rig.one(s.rig.rest, j))
+    }
+    _ = b.channel("jaw", 0.0)
+    var other = b.finish(&testing.alloc) catch { panic("a rig") }
+    defer other.free()
+    var e = open(&testing.alloc, &c, &s.rig)
+    defer e.free()
+    assert(e.on(&other) == 1 && e.lines.len == 1 && e.lines[0].channel == 0)
+    var d = laid(&e)
+    defer d.free()
+    assert(d.fits(&other))
+    var (m, was) = (pose.Model.new(&testing.alloc, &other), pose.Pose.new(&testing.alloc, &s.rig))
+    defer m.free(&testing.alloc)
+    defer was.free(&testing.alloc)
+    var now = pose.Pose.new(&testing.alloc, &other)
+    defer now.free(&testing.alloc)
+    loop i in 0..11 {
+        c.pose(i as f64 / 10.0 * 0.999999, &was)
+        d.pose(i as f64 / 10.0 * 0.999999, &now)
+        was.to_model(&s.rig, &s.model)
+        now.to_model(&other, &m)
+        loop j, name in other.names {
+            if name == "root" { continue }
+            assert(math.distance(m.at[j][3].xyz, s.model.at[named(&s.rig, name) as i64][3].xyz) < 1e-3)
+        }
+    }
+}
+
+test "a difference laid on what it was taken from gives it back, and a mask leaves the rest at rest" {
+    var s = stage.Stage.person(&testing.alloc, 4, 1.0, 1.0, axes.HOME)
+    defer s.free()
+    var c = walk(&s, 0.0)
+    defer c.free()
+    var e = open(&testing.alloc, &c, &s.rig)
+    defer e.free()
+    var (base, p, q) = (pose.Pose.new(&testing.alloc, &s.rig), pose.Pose.new(&testing.alloc, &s.rig), pose.Pose.new(&testing.alloc, &s.rig))
+    defer base.free(&testing.alloc)
+    defer p.free(&testing.alloc)
+    defer q.free(&testing.alloc)
+    base.channels[0] = 0.3
+    base.channels[1] = 0.1
+    e.less(&base)
+    var d = laid(&e)
+    defer d.free()
+    loop i in 0..10 {
+        c.pose(i as f64 * 0.09, &p)
+        d.pose(i as f64 * 0.09, &q)
+        mix.add(&base, &q, 1.0, null, &q)
+        assert(apart(&s.rig, &p, &q) < 1e-3)
+    }
+    var f = open(&testing.alloc, &c, &s.rig)
+    defer f.free()
+    var upper = mask.Mask.new(&testing.alloc, &s.rig, 0.0)
+    defer upper.free(&testing.alloc)
+    upper.branch(&s.rig, named(&s.rig, "Spine"), 1.0)
+    f.only(&upper)
+    let (arm, thigh) = (named(&s.rig, "LeftArm"), named(&s.rig, "LeftUpLeg"))
+    assert(f.poses[8].get(arm).turn.angle(rig.turn_of(s.rig.rest, arm)) > 0.1)
+    assert(f.poses[8].get(thigh).turn.angle(rig.turn_of(s.rig.rest, thigh)) < 1e-3)
+}
+
+test "a tremble goes and the motion stays" {
+    var s = stage.Stage.person(&testing.alloc, 4, 1.0, 1.0, axes.HOME)
+    defer s.free()
+    var (clean, rough) = (walk(&s, 0.0), walk(&s, 0.01))
+    defer clean.free()
+    defer rough.free()
+    var e = open(&testing.alloc, &rough, &s.rig)
+    defer e.free()
+    e.smooth(0.12)
+    var d = laid(&e)
+    defer d.free()
+    var p = pose.Pose.new(&testing.alloc, &s.rig)
+    defer p.free(&testing.alloc)
+    // How far a foot is off, and how much of that is tremble: what it is off by less what it is off by on either side.
+    let foot = named(&s.rig, "LeftFoot") as i64
+    var (off, shook) = ([0.0 as f32; 2], [0.0 as f32; 2])
+    loop k in 0..2 {
+        var at = [[0.0 as f32; 3]; 30]
+        loop i in 0..30 {
+            clean.pose(i as f64 / 30.0, &p)
+            p.to_model(&s.rig, &s.model)
+            at[i] = s.model.at[foot][3].xyz
+            if k == 0 { rough.pose(i as f64 / 30.0, &p) } else { d.pose(i as f64 / 30.0, &p) }
+            p.to_model(&s.rig, &s.model)
+            at[i] = s.model.at[foot][3].xyz - at[i]
+        }
+        loop i in 1..29 {
+            off[k] += math.norm(at[i])
+            shook[k] += math.norm(at[i] * 2.0 - at[i - 1] - at[i + 1])
+        }
+    }
+    assert(shook[1] < shook[0] * 0.4 && off[1] < off[0] * 0.85)
+    assert(far(d.gone_to(1.0), clean.gone_to(1.0)) < 1e-3)
+}
+
+test "feet that tremble are found standing and held still, over the round too" {
+    loop held in [axes.HOME, axes.UNREAL][..] {
+        var s = stage.Stage.person(&testing.alloc, 4, 1.0, 1.0, held)
+        defer s.free()
+        let k = s.rig.height as f64 / 1.52
+        var c = walk(&s, 0.004)
+        defer c.free()
+        var e = open(&testing.alloc, &c, &s.rig)
+        defer e.free()
+        // So that a foot stands where it goes round.
+        e.trim(0.25, 1.25)
+        e.markers = e.markers[0..0]
+        let (left, right) = (leg(&s.rig, 0), leg(&s.rig, 1))
+        assert(e.find_plants(left.end, [0.0; 3], "left", Still { speed: 0.3 * k }) == 2 && e.find_plants(right.end, [0.0; 3], "right", Still { speed: 0.3 * k }) == 1)
+        var stood = 0.0
+        loop m in e.markers { stood += m.long }
+        assert(math.abs(stood - 1.0) < 0.2)
+        let off = e.plant(left, "left", 0.1) catch { panic("a leg") }
+        assert(off < 2e-3 * k && (e.plant(right, "right", 0.1) catch { panic("a leg") }) < 2e-3 * k)
+        // Two rounds on: where each foot is while it stands, and that nothing leaps.
+        loop l, limb in [left, right][..] {
+            var (had, stood_at) = ([0.0; 3], [0.0; 3])
+            var on = false
+            loop i in 0..61 {
+                let f = if i < 30 { i } else { i - 30 }
+                let g = if f == 30 { 0 } else { f }
+                let at = e.gone((i - g) as f64 / 30.0 + e.time(g)).apply(e.body(g).at(limb.end) as [3]f64)
+                if i > 0 { assert(math.distance(at, had) < 0.125 * k) }
+                had = at
+                var stands = false
+                loop m in e.markers { if m.name == ["left", "right"][l] && e.time(g) >= m.at - 1e-6 && e.time(g) <= m.at + m.long + 1e-6 { stands = true } }
+                if stands && on { assert(math.distance(at, stood_at) < 2e-3 * k) }
+                if stands && !on { stood_at = at }
+                on = stands
+            }
+        }
+    }
+}
+
+test "as keys it is few of them, and laid out again it is the same" {
+    var s = stage.Stage.person(&testing.alloc, 4, 1.0, 1.0, axes.HOME)
+    defer s.free()
+    var c = walk(&s, 0.0)
+    defer c.free()
+    var e = open(&testing.alloc, &c, &s.rig)
+    defer e.free()
+    var t = e.keys(pack.Limit { far: 0.003 }, &testing.alloc) catch { panic("keys") }
+    defer t.keys.free()
+    assert(t.apart.over <= 1.0)
+    var many = 0
+    loop i in 0..s.rig.count() { many += t.keys.turns[i].len }
+    assert(many < 31 * 8)
+    let made = t.keys.clip(build.How { rate: 30.0 }, &testing.alloc) catch { panic("a clip") }
+    var d = made.clip
+    defer d.free()
+    same(&s.rig, &c, &d, 0.0, 1.0, 8e-3)
+}
+
+test "another person's walk keeps its feet on the ground once they are planted" {
+    var s = stage.Stage.person(&testing.alloc, 4, 1.0, 1.0, axes.HOME)
+    defer s.free()
+    var o = stage.Stage.person(&testing.alloc, 8, 1.3, 1.5, axes.BLENDER)
+    defer o.free()
+    var c = walk(&s, 0.0)
+    defer c.free()
+    var map = retarget.Map.guess(&testing.alloc, &s.rig, &o.rig)
+    defer map.free()
+    var e = open(&testing.alloc, &c, &s.rig)
+    defer e.free()
+    e.markers = [marker.Marker { name: "left", at: 0.0, long: 0.5 }][..]
+    e.on_other(&map)
+    let l = leg(&o.rig, 0)
+    let off = e.plant(l, "left", 0.1) catch { panic("a leg") }
+    assert(off < 1e-2)
+    var d = laid(&e)
+    defer d.free()
+    assert(d.fits(&o.rig))
+    let ahead = o.rig.axes.ahead.unit[f64]()
+    let ratio = map.along as f64
+    assert(ratio > 1.2 && math.abs(math.dot(d.gone_to(1.0).at, ahead) - 1.2 * ratio) < 1e-3)
+    let first = e.gone(0.0).apply(e.body(0).at(l.end) as [3]f64)
+    loop i in 0..16 { assert(math.distance(e.gone(e.time(i)).apply(e.body(i).at(l.end) as [3]f64), first) < 1e-2) }
+}

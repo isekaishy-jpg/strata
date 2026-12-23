@@ -1,19 +1,31 @@
-//! The geometry of a glTF 2.0 file, as text or GLB: every mesh of the scene where its nodes put it,
-//! skinned ones in the pose the file is saved in, and morphed ones as its weights say. `clips` lists the
-//! animations, and `posed` reads the scene at a moment of one. Buffers may be in the file, in data URIs, or
-//! beside it. Takes sparse, interleaved and quantized accessors, strips and fans, triangles that
-//! Draco has packed, and any data that meshoptimizer has.
-//! `materials` gives what the surfaces look like: their numbers, and their pictures as they are packed.
+//! A glTF 2.0 file, as text or GLB, opened once and asked for what is wanted of it.
+//!
+//!     var file = try gltf.open(bytes, folder, &arena)
+//!     defer file.close()
+//!     let all = try file.scene()                  // every mesh once, and the things that show them
+//!     let look = try file.materials()             // what the surfaces look like, and their pictures as they are packed
+//!
+//! `mesh` puts every mesh of the scene where its nodes have it, skinned ones in the pose the file is saved in and morphed ones
+//! as its weights say, and `decode` does so from bytes at once, as the other formats' readers do. `clips` lists the animations,
+//! and `posed` gives the scene at a moment of one. Buffers may be in the file, in data URIs, or beside it. Takes sparse,
+//! interleaved and quantized accessors, strips and fans, triangles that Draco has packed, and any data that meshoptimizer has.
+//!
+//! **What a skeleton and its motion are made from** a document tells by `nodes`, `node`, `node_mesh`, `skins`, `skin`,
+//! `animations`, `animation` and `track`: names and numbers, as a kit for animation asks for them (`Source` of
+//! `kit.anim.file.source`). These cannot fail: what is broken in the file is answered with numbers that are none, or with
+//! nothing, which whoever asks must refuse.
 use std.bin
+use std.fmt
 use std.fs
 use std.math
 use std.mem
 use std.path
 use std.str as text
 use std.vec
-use kit.anim.clip as anim
 use kit.data.codec
 use kit.data.json
+use kit.math.quat
+use kit.math.trs
 use kit.model.draco
 use kit.model.material
 use kit.model.mesh
@@ -37,7 +49,8 @@ let IDENTITY: [16]f64 = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 
 /// What Draco had in a buffer view, kept for when the same shape stands in more places.
 type Unpacked = { view: i64, positions: i64, mesh: i64, box: [6]f64, data: draco.Packed }
 
-type File = {
+/// An open file. What is read from it is from the allocator it was opened with, and is good for as long: an arena suits.
+up type Document = {
     root: *json.JsonVal,
     binary: []u8,
     folder: ?str,
@@ -46,18 +59,29 @@ type File = {
     views: vec.Vec[?[]u8],
     unpacked: vec.Vec[Unpacked],
     alloc: mem.Allocator,
+    /// The node that each node hangs from, or -1.
+    parents: []i64,
     /// For each node, what an animation says of it.
     stances: ?^Stance = null,
+    /// Whether what it holds looks along minus z. The format says plus z, and only avatars of VRM 0 look the other way; but
+    /// some tools and makers do not keep to it. Set it for a file that you know to: nothing in it moves, and `axes` says so.
+    backward: bool = false,
 }
 
 /// What an animation puts in the place of a node's own translation, rotation, scale and weights.
 type Stance = { has: [3]bool = [false; 3], t: [3]f64 = [0.0; 3], q: [4]f64 = [0.0, 0.0, 0.0, 1.0], s: [3]f64 = [1.0; 3], weights: ?[]f64 = null }
 
-fn File.close(f: *File) {
+/// Lets go of what it kept to be quick, but of nothing it gave.
+up fn Document.close(f: *Document) {
     f.buffers.free()
     f.views.free()
     loop i in 0..f.unpacked.len { f.unpacked.ptr[i].data.free() }
     f.unpacked.free()
+}
+
+fn nothing[T]() -> []T {
+    let none: ?^T = null
+    return mem.view(none, 0)
 }
 
 fn items(v: ?*json.JsonVal) -> []*json.JsonVal {
@@ -69,7 +93,7 @@ fn items(v: ?*json.JsonVal) -> []*json.JsonVal {
     }
 }
 
-fn list(f: *File, name: str) -> []*json.JsonVal { return items(json.obj_get(f.root, name)) }
+fn list(f: *Document, name: str) -> []*json.JsonVal { return items(json.obj_get(f.root, name)) }
 
 fn whole(v: ?*json.JsonVal, key: str, missing: i64) -> i64 {
     let field = json.obj_get(v, key)
@@ -130,7 +154,7 @@ fn local(uri: str, alloc: mem.Allocator) -> ?str {
 }
 
 /// What a URI stands for: data written in it, or a file beside this one.
-fn fetch(f: *File, uri: str) -> []u8 ! GltfErr {
+fn fetch(f: *Document, uri: str) -> []u8 ! GltfErr {
     if text.starts_with(uri, "data:") {
         let comma = text.index_of(uri, ",")
         if comma == null || !text.ends_with(uri[0..comma], ";base64") { return err(GltfErr.Unsupported) }
@@ -144,7 +168,7 @@ fn fetch(f: *File, uri: str) -> []u8 ! GltfErr {
     return ok(data)
 }
 
-fn buffer(f: *File, i: i64) -> []u8 ! GltfErr {
+fn buffer(f: *Document, i: i64) -> []u8 ! GltfErr {
     let all = f.list("buffers")
     if i < 0 || i >= all.len { return err(GltfErr.Corrupt) }
     let held = f.buffers.ptr[i]
@@ -161,14 +185,14 @@ fn buffer(f: *File, i: i64) -> []u8 ! GltfErr {
 }
 
 /// The `size` bytes from `from` of a buffer.
-fn piece(f: *File, i: i64, from: i64, size: i64) -> []u8 ! GltfErr {
+fn piece(f: *Document, i: i64, from: i64, size: i64) -> []u8 ! GltfErr {
     let b = try f.buffer(i)
     if from < 0 || size < 1 || from > b.len || size > b.len - from { return err(GltfErr.Corrupt) }
     return ok(b[from..from + size])
 }
 
 /// What is in buffer view `i`, that is packed as `how` says.
-fn loosen(f: *File, i: i64, how: *json.JsonVal) -> []u8 ! GltfErr {
+fn loosen(f: *Document, i: i64, how: *json.JsonVal) -> []u8 ! GltfErr {
     let held = f.views.ptr[i]
     if held != null { return ok(held) }
     let b = try f.piece(whole(how, "buffer", -1), whole(how, "byteOffset", 0), whole(how, "byteLength", -1))
@@ -189,7 +213,7 @@ fn loosen(f: *File, i: i64, how: *json.JsonVal) -> []u8 ! GltfErr {
 }
 
 /// The bytes of a buffer view, and the step between its elements, or 0.
-fn view(f: *File, i: i64) -> ([]u8, i64) ! GltfErr {
+fn view(f: *Document, i: i64) -> ([]u8, i64) ! GltfErr {
     let all = f.list("bufferViews")
     if i < 0 || i >= all.len { return err(GltfErr.Corrupt) }
     let extra = json.obj_get(all[i], "extensions")
@@ -244,7 +268,7 @@ fn copy(b: []u8, offset: i64, step: i64, kind: i64, normalized: bool, count: i64
 }
 
 /// All of an accessor as numbers. `wide` is how many each element must have.
-fn accessor(f: *File, i: i64, wide: i64) -> Numbers ! GltfErr {
+fn accessor(f: *Document, i: i64, wide: i64) -> Numbers ! GltfErr {
     let all = f.list("accessors")
     if i < 0 || i >= all.len { return err(GltfErr.Corrupt) }
     let a = all[i]
@@ -289,6 +313,15 @@ fn accessor(f: *File, i: i64, wide: i64) -> Numbers ! GltfErr {
         }
     }
     return ok(out)
+}
+
+/// How many numbers an element of an accessor has, or 0.
+fn wide_of(f: *Document, i: i64) -> i64 {
+    let all = f.list("accessors")
+    if i < 0 || i >= all.len { return 0 }
+    let shape = json.as_str(json.obj_get(all[i], "type"))
+    if shape == null { return 0 }
+    return if shape == "SCALAR" { 1 } else if shape == "VEC2" { 2 } else if shape == "VEC3" { 3 } else if shape == "VEC4" { 4 } else if shape == "MAT4" { 16 } else { 0 }
 }
 
 /// What a primitive's attributes are read from: accessors, and Draco for those that `ids` names.
@@ -349,7 +382,7 @@ fn mend(a: *draco.Attribute, b: *draco.Attribute, in_a: *[6]f64, in_b: *[6]f64) 
 }
 
 /// The packed triangles of a primitive of mesh `mesh`, if it has them and no plain ones as well.
-fn unpack(f: *File, p: *json.JsonVal, mesh: i64) -> From ! GltfErr {
+fn unpack(f: *Document, p: *json.JsonVal, mesh: i64) -> From ! GltfErr {
     let has = json.obj_get(json.obj_get(p, "extensions"), "KHR_draco_mesh_compression")
     if has == null { return ok(From {}) }
     let all = f.list("accessors")
@@ -394,7 +427,7 @@ fn unpack(f: *File, p: *json.JsonVal, mesh: i64) -> From ! GltfErr {
 }
 
 /// All of the attribute `key`, whose accessor is `i`.
-fn attribute(f: *File, from: *From, key: str, i: i64, wide: i64) -> Numbers ! GltfErr {
+fn attribute(f: *Document, from: *From, key: str, i: i64, wide: i64) -> Numbers ! GltfErr {
     let packed = from.packed
     let id = whole(from.ids, key, -1)
     if packed == null || id == -1 { return f.accessor(i, wide) }
@@ -446,7 +479,7 @@ fn stood(t: [3]f64, q: [4]f64, s: [3]f64) -> ?Matrix {
 }
 
 /// Where node `i` is in its parent.
-fn placed(f: *File, i: i64) -> Matrix ! GltfErr {
+fn placed(f: *Document, i: i64) -> Matrix ! GltfErr {
     let node = f.list("nodes")[i]
     var m = IDENTITY
     let given = json.obj_get(node, "matrix")
@@ -560,7 +593,7 @@ fn longer(old: ?^f32, kept: i64, all: i64, fill: f32, alloc: mem.Allocator) -> ^
 }
 
 /// The colours and second coordinates of `n` vertices that were added after the first `base`.
-fn extras(f: *File, from: *From, out: *Shape, has: ?*json.JsonVal, base: i64, n: i64) -> bool ! GltfErr {
+fn extras(f: *Document, from: *From, out: *Shape, has: ?*json.JsonVal, base: i64, n: i64) -> bool ! GltfErr {
     let kc = whole(has, "COLOR_0", -1)
     let ks = whole(has, "TEXCOORD_1", -1)
     if kc != -1 || out.colors != null { out.colors = try longer(out.colors, base * 4, (base + n) * 4, 1.0, f.alloc) }
@@ -591,7 +624,7 @@ fn extras(f: *File, from: *From, out: *Shape, has: ?*json.JsonVal, base: i64, n:
 }
 
 /// Add to `n` threes what the morph targets of a primitive say of `key`, as much as each weighs.
-fn morph(f: *File, p: *json.JsonVal, key: str, weights: []f64, to: ^f64, n: i64) -> bool ! GltfErr {
+fn morph(f: *Document, p: *json.JsonVal, key: str, weights: []f64, to: ^f64, n: i64) -> bool ! GltfErr {
     let targets = items(json.obj_get(p, "targets"))
     loop j in 0..math.min(targets.len, weights.len) {
         let w = weights[j]
@@ -606,7 +639,7 @@ fn morph(f: *File, p: *json.JsonVal, key: str, weights: []f64, to: ^f64, n: i64)
 }
 
 /// How much each morph target of a mesh weighs on node `i`. `own` tells whether that is only so there.
-fn weighed(f: *File, i: i64, which: i64, own: *bool) -> []f64 ! GltfErr {
+fn weighed(f: *Document, i: i64, which: i64, own: *bool) -> []f64 ! GltfErr {
     let stances = f.stances
     own.* = true
     if stances != null {
@@ -624,7 +657,7 @@ fn weighed(f: *File, i: i64, which: i64, own: *bool) -> []f64 ! GltfErr {
 }
 
 /// Add one primitive of mesh `which`, where `world` puts it, or where the joints of `skin` do.
-fn primitive(f: *File, out: *mesh.Mesh, p: *json.JsonVal, world: *Matrix, skin: ?*Skin, weigh: []f64, label: str, which: i64, more: ?*Shape) -> bool ! GltfErr {
+fn primitive(f: *Document, out: *mesh.Mesh, p: *json.JsonVal, world: *Matrix, skin: ?*Skin, weigh: []f64, label: str, which: i64, more: ?*Shape) -> bool ! GltfErr {
     var mode = whole(p, "mode", 4)
     if mode >= 0 && mode < 4 { return ok(false) }
     if mode < 4 || mode > 6 { return err(GltfErr.Corrupt) }
@@ -781,7 +814,9 @@ fn number_at(b: []u8, i: i64) -> i64 {
     return if n == null { -1 } else { n as i64 }
 }
 
-fn open(b: []u8, folder: ?str, alloc: mem.Allocator) -> File ! GltfErr {
+/// Opens a file, `.gltf` or `.glb`. `folder` is where it is, for the buffers and pictures beside it, or null to refuse those.
+/// The bytes must last as long as the document and what is read from it: names and packed pictures lie in them.
+up fn open(b: []u8, folder: ?str, alloc: mem.Allocator) -> Document ! GltfErr {
     var source = b
     var binary = b[0..0]
     if b.len >= 12 && b[0..4] as str == "glTF" {
@@ -808,16 +843,26 @@ fn open(b: []u8, folder: ?str, alloc: mem.Allocator) -> File ! GltfErr {
     let version = json.as_str(json.obj_get(json.obj_get(root, "asset"), "version"))
     if version == null { return err(GltfErr.Corrupt) }
     if !text.starts_with(version, "2.") { return err(GltfErr.Unsupported) }
-    var f = File { root, binary, folder, buffers: vec.Vec.new[?[]u8](alloc), views: vec.Vec.new[?[]u8](&mem.heap), unpacked: vec.Vec.new[Unpacked](&mem.heap), alloc }
+    var f = Document { root, binary, folder, buffers: vec.Vec.new[?[]u8](alloc), views: vec.Vec.new[?[]u8](&mem.heap), unpacked: vec.Vec.new[Unpacked](&mem.heap), alloc, parents: nothing[i64](), backward: json.obj_get(json.obj_get(root, "extensions"), "VRM") != null }
     loop _ in 0..f.list("buffers").len { f.buffers.push(null) }
     loop _ in 0..f.list("bufferViews").len { f.views.push(null) }
+    let nodes = f.list("nodes")
+    f.parents = mem.alloc_array[i64](alloc, nodes.len + 1)[0..nodes.len]
+    loop i in 0..nodes.len { f.parents[i] = -1 }
+    loop i in 0..nodes.len {
+        let kids = items(json.obj_get(nodes[i], "children"))
+        loop j in 0..kids.len {
+            let k = json.as_i64(kids[j])
+            if k != null && k >= 0 && k < nodes.len { f.parents[k] = i }
+        }
+    }
     return ok(f)
 }
 
 /// The nodes of a file, each after its parent. The first `shown` in `order` are in the scene.
 type Tree = { order: vec.Vec[i64], shown: i64, places: vec.Vec[Matrix], parents: vec.Vec[i64] }
 
-fn walk(f: *File, alloc: mem.Allocator) -> Tree ! GltfErr {
+fn walk(f: *Document, alloc: mem.Allocator) -> Tree ! GltfErr {
     // Where each node is. A node has one parent, so none is reached twice.
     let nodes = f.list("nodes")
     var places = vec.Vec.new[Matrix](alloc)
@@ -883,7 +928,7 @@ fn walk(f: *File, alloc: mem.Allocator) -> Tree ! GltfErr {
 }
 
 /// Refuse a file that needs what is not here.
-fn check(f: *File) -> bool ! GltfErr {
+fn check(f: *Document) -> bool ! GltfErr {
     let needed = items(json.obj_get(f.root, "extensionsRequired"))
     loop i in 0..needed.len {
         let s = json.as_str(needed[i])
@@ -895,7 +940,7 @@ fn check(f: *File) -> bool ! GltfErr {
 }
 
 /// Fill `skin` with where the joints of a node are. False if it has none.
-fn joints(f: *File, node: *json.JsonVal, places: ^Matrix, skin: *Skin) -> bool ! GltfErr {
+fn joints(f: *Document, node: *json.JsonVal, places: ^Matrix, skin: *Skin) -> bool ! GltfErr {
     let ks = whole(node, "skin", -1)
     if ks == -1 { return ok(false) }
     let count = f.list("nodes").len
@@ -925,7 +970,7 @@ fn joints(f: *File, node: *json.JsonVal, places: ^Matrix, skin: *Skin) -> bool !
 let CROWD: i64 = 200000
 
 /// Where the mesh of a node is shown, in the node, if it is many times (`EXT_mesh_gpu_instancing`), or null.
-fn many(f: *File, node: *json.JsonVal, alloc: mem.Allocator) -> ?[]Matrix ! GltfErr {
+fn many(f: *Document, node: *json.JsonVal, alloc: mem.Allocator) -> ?[]Matrix ! GltfErr {
     let has = json.obj_get(json.obj_get(json.obj_get(node, "extensions"), "EXT_mesh_gpu_instancing"), "attributes")
     if has == null { return ok(null) }
     let names: [3]str = ["TRANSLATION", "ROTATION", "SCALE"]
@@ -960,18 +1005,15 @@ fn many(f: *File, node: *json.JsonVal, alloc: mem.Allocator) -> ?[]Matrix ! Gltf
     return ok(out)
 }
 
-/// Read a file, `.gltf` or `.glb`. `folder` is where it is, for the buffers beside it, or null to
-/// refuse those. The mesh is from `alloc`. So is the parsed file, whose names it uses: an arena suits.
-up fn decode(b: []u8, folder: ?str, alloc: mem.Allocator) -> mesh.Mesh ! GltfErr {
-    var f = try open(b, folder, alloc)
-    defer f.close()
-    _ = try check(&f)
+/// All that the scene shows as one mesh, everything where its nodes put it.
+up fn Document.mesh(f: *Document) -> mesh.Mesh ! GltfErr {
+    _ = try f.check()
     let nodes = f.list("nodes")
     var memory = mem.Arena.new(&mem.heap)
     defer memory.destroy()
-    let t = try walk(&f, &memory)
+    let t = try f.walk(&memory)
 
-    var out = mesh.Mesh.new(alloc)
+    var out = mesh.Mesh.new(f.alloc)
     errdefer out.free()
     out.normals = true
     let meshes = f.list("meshes")
@@ -1002,6 +1044,13 @@ up fn decode(b: []u8, folder: ?str, alloc: mem.Allocator) -> mesh.Mesh ! GltfErr
     // The format says that shapes without normals are flat.
     if out.normals { out.weld() } else { out.smooth(0.0) }
     return ok(out)
+}
+
+/// `Document.mesh` of a file's bytes, as every reader of a format has it. `folder` and `alloc` are as in `open`.
+up fn decode(b: []u8, folder: ?str, alloc: mem.Allocator) -> mesh.Mesh ! GltfErr {
+    var f = try open(b, folder, alloc)
+    defer f.close()
+    return f.mesh()
 }
 
 /// A thing in the tree. `at` is where it is in its parent, by columns. `shape` and `parent` are -1 for none.
@@ -1045,7 +1094,7 @@ up type Camera = { name: str = "", fov: f64 = 0.0 }
 /// What `scene` gives: every mesh once, and the things that show it, each after its parent.
 up type Scene = { shapes: vec.Vec[Shape], nodes: vec.Vec[Node], lights: vec.Vec[Light], cameras: vec.Vec[Camera], levels: vec.Vec[Level] }
 
-fn lights(f: *File, out: *vec.Vec[Light]) -> bool ! GltfErr {
+fn lights(f: *Document, out: *vec.Vec[Light]) -> bool ! GltfErr {
     let all = items(json.obj_get(json.obj_get(json.obj_get(f.root, "extensions"), "KHR_lights_punctual"), "lights"))
     loop i in 0..all.len {
         let kind = json.as_str(json.obj_get(all[i], "type"))
@@ -1065,12 +1114,10 @@ fn lights(f: *File, out: *vec.Vec[Light]) -> bool ! GltfErr {
 /// An animation of a file, and how many seconds it lasts.
 up type Clip = { name: str = "", length: f64 = 0.0 }
 
-/// The animations of a file, by number. All of it is from `alloc`, and an arena suits.
-up fn clips(b: []u8, folder: ?str, alloc: mem.Allocator) -> vec.Vec[Clip] ! GltfErr {
-    var f = try open(b, folder, alloc)
-    defer f.close()
+/// The animations of a file, by number.
+up fn Document.clips(f: *Document) -> vec.Vec[Clip] ! GltfErr {
     let all = f.list("animations")
-    var out = vec.Vec.new[Clip](alloc)
+    var out = vec.Vec.new[Clip](f.alloc)
     loop i in 0..all.len {
         var c = Clip { name: name(all[i]) }
         let samplers = items(json.obj_get(all[i], "samplers"))
@@ -1087,21 +1134,64 @@ up fn clips(b: []u8, folder: ?str, alloc: mem.Allocator) -> vec.Vec[Clip] ! Gltf
 /// A moment of an animation, in seconds from its start. Clip -1 is the file as it is saved.
 up type Moment = { clip: i64 = -1, time: f64 = 0.0 }
 
-/// The kind of thing a channel moves, or null for what is not of the node.
-fn moves(path_: str) -> ?anim.ChannelKind {
-    if path_ == "translation" { return anim.ChannelKind.Translation }
-    if path_ == "rotation" { return anim.ChannelKind.Rotation }
-    if path_ == "scale" { return anim.ChannelKind.Scale }
-    return if path_ == "weights" { anim.ChannelKind.MorphWeight } else { null }
+/// How the keys of a sampler go to one another: 0 by steps, 1 straight, 2 by splines, or -1 for none of these.
+fn way_of(sampler: *json.JsonVal) -> i64 {
+    let field = json.obj_get(sampler, "interpolation")
+    if field == null { return 1 }
+    let said = json.as_str(field)
+    if said == null { return -1 }
+    return if said == "STEP" { 0 } else if said == "LINEAR" { 1 } else if said == "CUBICSPLINE" { 2 } else { -1 }
+}
+
+/// `wide` numbers of key `k` of a sampler with splines, after and before which stand their slopes, or without.
+fn key(values: *Numbers, wide: i64, each: i64, k: i64, part: i64) -> ^f64 { return ^values.p[(k * each + part) * wide] }
+
+/// What keys give at a moment, into `out`. Before the first it is as there, and after the last as in the last.
+fn moment(times: *Numbers, values: *Numbers, wide: i64, way: i64, turns: bool, time: f64, out: []f64) {
+    let last = times.count - 1
+    let each: i64 = if way == 2 { 3 } else { 1 }
+    let middle: i64 = if way == 2 { 1 } else { 0 }
+    var k: i64 = 0
+    loop k < last && times.p[k + 1] <= time { k += 1 }
+    let a = key(values, wide, each, k, middle)
+    loop i in 0..wide { out[i] = a[i] }
+    if k < last && time > times.p[k] && way != 0 {
+        let b = key(values, wide, each, k + 1, middle)
+        let long = times.p[k + 1] - times.p[k]
+        let u = (time - times.p[k]) / long
+        if way == 1 && turns {
+            let (p, q) = (quat.Quat[f64] { x: a[0], y: a[1], z: a[2], w: a[3] }, quat.Quat[f64] { x: b[0], y: b[1], z: b[2], w: b[3] })
+            let r = p.normalize().slerp(q.normalize(), u)
+            out[0] = r.x
+            out[1] = r.y
+            out[2] = r.z
+            out[3] = r.w
+        } else if way == 1 {
+            loop i in 0..wide { out[i] = a[i] + (b[i] - a[i]) * u }
+        } else {
+            let leaves = key(values, wide, each, k, 2)
+            let comes = key(values, wide, each, k + 1, 0)
+            let (u2, u3) = (u * u, u * u * u)
+            loop i in 0..wide {
+                out[i] = (2.0 * u3 - 3.0 * u2 + 1.0) * a[i] + (u3 - 2.0 * u2 + u) * long * leaves[i] + (3.0 * u2 - 2.0 * u3) * b[i] + (u3 - u2) * long * comes[i]
+            }
+        }
+    }
+}
+
+/// Whether times go up from 0 or later.
+fn rising(times: *Numbers) -> bool {
+    loop k in 0..times.count { if times.p[k] < 0.0 || k > 0 && !(times.p[k] > times.p[k - 1]) { return false } }
+    return true
 }
 
 /// Put the nodes where an animation has them at a moment. Before its first key a thing is as in that key,
 /// and after the last as in the last.
-fn stand(f: *File, now: Moment) -> bool ! GltfErr {
+fn stand(f: *Document, now: Moment, alloc: mem.Allocator) -> bool ! GltfErr {
     let all = f.list("animations")
     let count = f.list("nodes").len
     if now.clip < 0 || now.clip >= all.len || now.time - now.time != 0.0 { return err(GltfErr.Corrupt) }
-    let stances = mem.alloc_bytes(f.alloc, (count + 1) * sizeof(Stance)) as ^Stance
+    let stances = mem.alloc_array[Stance](alloc, count + 1)
     loop i in 0..count { stances[i] = Stance {} }
     let samplers = items(json.obj_get(all[now.clip], "samplers"))
     let channels = items(json.obj_get(all[now.clip], "channels"))
@@ -1112,69 +1202,36 @@ fn stand(f: *File, now: Moment) -> bool ! GltfErr {
         let from = whole(channels[i], "sampler", -1)
         if said == null || node < -1 || node >= count || from < 0 || from >= samplers.len { return err(GltfErr.Corrupt) }
         // Extensions animate other things, such as the color of a light.
-        let kind = moves(said)
-        if kind == null || node == -1 { continue }
-        let way = json.as_str(json.obj_get(samplers[from], "interpolation"))
-        var interp = anim.Interp.Linear
-        if way != null {
-            if way == "STEP" { interp = anim.Interp.Step } else if way == "CUBICSPLINE" { interp = anim.Interp.CubicSpline } else if way != "LINEAR" { return err(GltfErr.Corrupt) }
-        }
-        let morphs = kind == anim.ChannelKind.MorphWeight
+        let which: i64 = if said == "translation" { 0 } else if said == "rotation" { 1 } else if said == "scale" { 2 } else if said == "weights" { 3 } else { -1 }
+        if which < 0 || node == -1 { continue }
+        let way = way_of(samplers[from])
+        if way < 0 { return err(GltfErr.Corrupt) }
         var times = try f.accessor(whole(samplers[from], "input", -1), 1)
         defer times.free()
-        let wide: i64 = if morphs { 1 } else if kind == anim.ChannelKind.Rotation { 4 } else { 3 }
-        var values = try f.accessor(whole(samplers[from], "output", -1), wide)
+        var values = try f.accessor(whole(samplers[from], "output", -1), [3, 4, 3, 1][which])
         defer values.free()
         // Each key has its value, and with splines a tangent before and after it.
-        let each: i64 = if interp == anim.Interp.CubicSpline { 3 } else { 1 }
-        let many = if morphs { values.count / (times.count * each) } else { 1 }
-        if many < 1 || values.count != times.count * each * many { return err(GltfErr.Corrupt) }
-        var memory = mem.Arena.new(&mem.heap)
-        defer memory.destroy()
-        let build = mem.alloc_bytes(&memory, sizeof(anim.ClipBuilder)) as *anim.ClipBuilder
-        build.* = anim.ClipBuilder.new(&memory, 1)
-        let keys = times.p[0..times.count]
-        if morphs {
-            let one = mem.alloc_array[f64](&memory, times.count * each)
-            loop m in 0..many {
-                loop k in 0..times.count * each { one[k] = values.p[k * many + m] }
-                if !build.add_morph(0, m as u32, interp, keys, one[0..times.count * each]) { return err(GltfErr.Corrupt) }
-            }
-        } else {
-            let these = values.p[0..values.count * wide]
-            let done = if wide == 4 { build.add_rotation(0, interp, keys, these) } else { build.add_translation(0, interp, keys, these) }
-            if !done { return err(GltfErr.Corrupt) }
-        }
-        var clip = build.build() catch { return err(GltfErr.Corrupt) }
+        let each: i64 = if way == 2 { 3 } else { 1 }
+        let many = if which == 3 { values.count / (times.count * each) } else { 1 }
+        if many < 1 || values.count != times.count * each * many || !rising(&times) { return err(GltfErr.Corrupt) }
         let to = &stances[node]
-        var x: [4]f64 = [0.0; 4]
-        if morphs {
-            let weights = mem.alloc_array[f64](f.alloc, many)[0..many]
-            loop m in 0..many {
-                anim.eval_track(&clip, m, now.time, null, &x)
-                weights[m] = x[0]
-            }
+        if which == 3 {
+            let weights = mem.alloc_array[f64](alloc, many)[0..many]
+            moment(&times, &values, many, way, false, now.time, weights)
             to.weights = weights
             continue
         }
-        anim.eval_track(&clip, 0, now.time, null, &x)
-        if kind == anim.ChannelKind.Rotation {
-            to.q = x
-            to.has[1] = true
-        } else if kind == anim.ChannelKind.Translation {
-            to.t = [x[0], x[1], x[2]]
-            to.has[0] = true
-        } else {
-            to.s = [x[0], x[1], x[2]]
-            to.has[2] = true
-        }
+        var x: [4]f64 = [0.0; 4]
+        moment(&times, &values, values.wide, way, which == 1, now.time, x[0..values.wide])
+        to.has[which] = true
+        if which == 0 { to.t = [x[0], x[1], x[2]] } else if which == 1 { to.q = x } else { to.s = [x[0], x[1], x[2]] }
     }
     f.stances = stances
     return ok(true)
 }
 
 /// Which nodes some animation makes nothing and something again, without anything between.
-fn blinking(f: *File) -> []bool ! GltfErr {
+fn blinking(f: *Document) -> []bool ! GltfErr {
     let out = mem.alloc_array[bool](f.alloc, f.list("nodes").len + 1)[0..f.list("nodes").len]
     loop i in 0..out.len { out[i] = false }
     let all = f.list("animations")
@@ -1206,7 +1263,7 @@ fn blinking(f: *File) -> []bool ! GltfErr {
 
 /// The shape of the mesh of a node that does not bend it, which is read once. `made` is what each one became,
 /// and -2 is none.
-fn plain(f: *File, node: i64, which: i64, made: ^i64, out: *vec.Vec[Shape]) -> i64 ! GltfErr {
+fn plain(f: *Document, node: i64, which: i64, made: ^i64, out: *vec.Vec[Shape]) -> i64 ! GltfErr {
     let meshes = f.list("meshes")
     if which < 0 || which >= meshes.len { return err(GltfErr.Corrupt) }
     var own = false
@@ -1223,9 +1280,9 @@ fn plain(f: *File, node: i64, which: i64, made: ^i64, out: *vec.Vec[Shape]) -> i
     return ok(made[which])
 }
 
-/// The only mesh in the tree of a node, and where it is in what the node is in. `next` is what shows it. Null where there are none or
-/// many, or it is bent.
-fn single(f: *File, top: i64) -> ?Level ! GltfErr {
+/// The only mesh in the tree of a node, and where it is in what the node is in. `next` is what shows it. Null where there are
+/// none or many, or it is bent.
+fn single(f: *Document, top: i64) -> ?Level ! GltfErr {
     let nodes = f.list("nodes")
     var found: ?Level = null
     var stack = vec.Vec.new[Level](&mem.heap)
@@ -1261,7 +1318,7 @@ fn told(list: []*json.JsonVal, i: i64) -> f64 {
 }
 
 /// Read the lower detail levels of a node (`MSFT_lod`), up to one that is not a single mesh.
-fn lower(f: *File, node: i64, n: *Node, made: ^i64, out: *Scene) -> bool ! GltfErr {
+fn lower(f: *Document, node: i64, n: *Node, made: ^i64, out: *Scene) -> bool ! GltfErr {
     let nodes = f.list("nodes")
     let ids = items(json.obj_get(json.obj_get(json.obj_get(nodes[node], "extensions"), "MSFT_lod"), "ids"))
     let extras = json.obj_get(nodes[node], "extras")
@@ -1284,20 +1341,21 @@ fn lower(f: *File, node: i64, n: *Node, made: ^i64, out: *Scene) -> bool ! GltfE
     return ok(true)
 }
 
-/// Read a file as `decode` does, but keep its tree, meshes that are shown many times, colours of
-/// vertices, and the second coordinates. All of it is from `alloc`, and an arena suits.
-/// Meshes with a skin are as their joints put them, outside the tree.
-up fn posed(b: []u8, folder: ?str, now: Moment, alloc: mem.Allocator) -> Scene ! GltfErr {
-    var f = try open(b, folder, alloc)
-    defer f.close()
-    _ = try check(&f)
-    if now.clip != -1 { _ = try f.stand(now) }
+/// As `mesh`, but with the file's tree, meshes that are shown many times, colours of vertices, and the second coordinates, as
+/// an animation has it all at a moment. Meshes with a skin are as their joints put them, outside the tree.
+up fn Document.posed(f: *Document, now: Moment) -> Scene ! GltfErr {
+    let alloc = f.alloc
+    _ = try f.check()
+    var stood_in = mem.Arena.new(&mem.heap)
+    defer stood_in.destroy()
+    defer f.stances = null
+    if now.clip != -1 { _ = try f.stand(now, &stood_in) }
     let blinks = try f.blinking()
     let nodes = f.list("nodes")
     let meshes = f.list("meshes")
     var memory = mem.Arena.new(&mem.heap)
     defer memory.destroy()
-    let t = try walk(&f, &memory)
+    let t = try f.walk(&memory)
     var out = Scene { shapes: vec.Vec.new[Shape](alloc), nodes: vec.Vec.new[Node](alloc), lights: vec.Vec.new[Light](alloc), cameras: vec.Vec.new[Camera](alloc), levels: vec.Vec.new[Level](alloc) }
     _ = try f.lights(&out.lights)
     let cameras = f.list("cameras")
@@ -1364,7 +1422,228 @@ up fn posed(b: []u8, folder: ?str, now: Moment, alloc: mem.Allocator) -> Scene !
 }
 
 /// `posed` as the file is saved.
-up fn scene(b: []u8, folder: ?str, alloc: mem.Allocator) -> Scene ! GltfErr { return posed(b, folder, Moment {}, alloc) }
+up fn Document.scene(f: *Document) -> Scene ! GltfErr { return f.posed(Moment {}) }
+
+/// Right, up and ahead of what it holds, and how much a metre is, as `backward` has it.
+up fn Document.axes(f: *Document) -> ([3]f32, [3]f32, [3]f32, f64) {
+    return ([if f.backward { 1.0 } else { -1.0 }, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, if f.backward { -1.0 } else { 1.0 }], 1.0)
+}
+
+/// How many nodes there are, in the scene or not.
+up fn Document.nodes(f: *Document) -> i64 { return f.list("nodes").len }
+
+/// A node's name, its parent or -1, and where it is in that: its place, turn (x, y, z, w) and scale. A matrix is taken apart;
+/// one that is slanted has no such parts, and gives NaN.
+up fn Document.node(f: *Document, node: i64) -> (str, i64, [3]f32, [4]f32, [3]f32) {
+    let all = f.list("nodes")
+    let label = name(all[node])
+    let bad = (label, f.parents[node], [math.NAN as f32; 3], [math.NAN as f32; 4], [math.NAN as f32; 3])
+    let m = f.placed(node) catch { return bad }
+    if json.obj_get(all[node], "matrix") != null {
+        var rows: [4][4]f64 = [[0.0; 4]; 4]
+        loop c in 0..4 { loop r in 0..4 { rows[c][r] = m[c * 4 + r] } }
+        let apart = trs.Trs.from_matrix(rows)
+        if apart == null { return bad }
+        let q = apart.turn
+        // Put together again it is what it was, unless it was slanted.
+        let again = apart.to_matrix()
+        let most = math.max(math.norm(rows[0]), math.max(math.norm(rows[1]), math.norm(rows[2])))
+        loop c in 0..3 { if math.distance(again[c], rows[c]) > most * 1e-3 { return bad } }
+        return (label, f.parents[node], apart.at as [3]f32, [q.x as f32, q.y as f32, q.z as f32, q.w as f32], apart.size as [3]f32)
+    }
+    var (t, q, s) = ([0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3])
+    let part = fn(v: ?*json.JsonVal, out: []f64) { if v != null { _ = numbers(v, out) } }
+    part(json.obj_get(all[node], "translation"), t[..])
+    part(json.obj_get(all[node], "rotation"), q[..])
+    part(json.obj_get(all[node], "scale"), s[..])
+    return (label, f.parents[node], t as [3]f32, (q / math.norm(q)) as [4]f32, s as [3]f32)
+}
+
+/// The skin that a node's mesh is bent by, or -1; the names of the mesh's shapes, "" where the file has none; and how much of
+/// each there is at rest.
+up fn Document.node_mesh(f: *Document, node: i64) -> (i64, []str, []f32) {
+    let n = f.list("nodes")[node]
+    let meshes = f.list("meshes")
+    let which = whole(n, "mesh", -1)
+    let none: (i64, []str, []f32) = (-1, nothing[str](), nothing[f32]())
+    if which < 0 || which >= meshes.len { return none }
+    let parts = items(json.obj_get(meshes[which], "primitives"))
+    let count = if parts.len > 0 { items(json.obj_get(parts[0], "targets")).len } else { 0 }
+    let names = mem.alloc_array[str](f.alloc, count + 1)[0..count]
+    let given = items(json.obj_get(json.obj_get(meshes[which], "extras"), "targetNames"))
+    let much = mem.alloc_array[f32](f.alloc, count + 1)[0..count]
+    var own = false
+    let weights = f.weighed(node, which, &own) catch { return none }
+    loop i in 0..count {
+        let s = if i < given.len { json.as_str(given[i]) } else { null }
+        names[i] = if s == null { "" } else { s }
+        much[i] = if i < weights.len { weights[i] as f32 } else { 0.0 }
+    }
+    return (whole(n, "skin", -1), names, much)
+}
+
+up fn Document.skins(f: *Document) -> i64 { return f.list("skins").len }
+
+/// A skin's name, its joints as nodes, and for each the matrix from the mesh to the joint at rest, by columns.
+up fn Document.skin(f: *Document, skin: i64) -> (str, []i32, [][4][4]f32) {
+    let s = f.list("skins")[skin]
+    let listed = items(json.obj_get(s, "joints"))
+    let joints = mem.alloc_array[i32](f.alloc, listed.len + 1)[0..listed.len]
+    loop i in 0..listed.len {
+        let k = json.as_i64(listed[i])
+        joints[i] = if k == null || k < 0 || k >= f.nodes() { -1 } else { k as i32 }
+    }
+    let binds = mem.alloc_array[[4][4]f32](f.alloc, listed.len + 1)[0..listed.len]
+    loop i in 0..binds.len { binds[i] = math.identity[f32, 4]() }
+    let from = whole(s, "inverseBindMatrices", -1)
+    if from == -1 { return (name(s), joints, binds) }
+    var all = f.accessor(from, 16) catch { return (name(s), joints, binds[0..0]) }
+    defer all.free()
+    if all.count < binds.len { return (name(s), joints, binds[0..0]) }
+    loop i in 0..binds.len { loop c in 0..4 { loop r in 0..4 { binds[i][c][r] = all.p[i * 16 + c * 4 + r] as f32 } } }
+    return (name(s), joints, binds)
+}
+
+up fn Document.animations(f: *Document) -> i64 { return f.list("animations").len }
+
+/// An animation's name, and how many tracks it has.
+up fn Document.animation(f: *Document, animation: i64) -> (str, i64) {
+    let a = f.list("animations")[animation]
+    return (name(a), items(json.obj_get(a, "channels")).len)
+}
+
+/// One track: the node or -1; what of it moves, "translation", "rotation", "scale" or "weights", or the pointer of
+/// `KHR_animation_pointer`; "step", "linear" or "cubic"; the times in seconds; and the values one after another, for "cubic"
+/// the slope in, the value and the slope out of each key.
+up fn Document.track(f: *Document, animation: i64, track: i64) -> (i64, str, str, []f32, []f32) {
+    let a = f.list("animations")[animation]
+    let c = items(json.obj_get(a, "channels"))[track]
+    let samplers = items(json.obj_get(a, "samplers"))
+    let target = json.obj_get(c, "target")
+    let none: []f32 = nothing[f32]()
+    var node = whole(target, "node", -1)
+    let path_ = json.as_str(json.obj_get(target, "path"))
+    var what = if path_ == null { "" } else { path_ }
+    if what == "pointer" {
+        let to = json.as_str(json.obj_get(json.obj_get(json.obj_get(target, "extensions"), "KHR_animation_pointer"), "pointer"))
+        if to != null { what = to }
+        node = -1
+    }
+    let from = whole(c, "sampler", -1)
+    if from < 0 || from >= samplers.len { return (node, what, "", none, none) }
+    let way = way_of(samplers[from])
+    let said = if way < 0 { "" } else { ["step", "linear", "cubic"][way] }
+    let narrow = fn(f: *Document, i: i64) -> []f32 ! GltfErr {
+        var all = try f.accessor(i, f.wide_of(i))
+        defer all.free()
+        let out = mem.alloc_array[f32](f.alloc, all.count * all.wide)[0..all.count * all.wide]
+        loop k in 0..out.len { out[k] = all.p[k] as f32 }
+        return ok(out)
+    }
+    let times = narrow(f, whole(samplers[from], "input", -1)) catch { return (node, what, said, none, none) }
+    let values = narrow(f, whole(samplers[from], "output", -1)) catch { return (node, what, said, times, none) }
+    return (node, what, said, times, values)
+}
+
+// Each primitive of triangles that some node has, in the order of the nodes: which node, which mesh, which of its primitives.
+fn drawn(f: *Document, which: i64) -> (i64, i64, i64, i64) {
+    var n = 0
+    let meshes = f.list("meshes")
+    loop i, node in f.list("nodes") {
+        let m = whole(node, "mesh", -1)
+        if m < 0 || m >= meshes.len { continue }
+        loop k, p in items(json.obj_get(meshes[m], "primitives")) {
+            let mode = whole(p, "mode", 4)
+            if mode < 4 || mode > 6 { continue }
+            if n == which { return (i, m, k, n) }
+            n += 1
+        }
+    }
+    return (-1, -1, -1, n)
+}
+
+fn drawn_part(f: *Document, mesh: i64) -> ?*json.JsonVal {
+    let (_, m, k, _) = f.drawn(mesh)
+    return if m < 0 { null } else { items(json.obj_get(f.list("meshes")[m], "primitives"))[k] }
+}
+
+/// All numbers of an attribute of a primitive, `wide` to a point; none where it has none, or what it has cannot be read.
+fn attribute_of(f: *Document, p: *json.JsonVal, has: ?*json.JsonVal, mesh: i64, key: str, wide: i64) -> []f32 {
+    let at = whole(has, key, -1)
+    if at < 0 { return nothing[f32]() }
+    var from = f.unpack(p, mesh) catch { return nothing[f32]() }
+    var all = f.attribute(&from, key, at, wide) catch { return nothing[f32]() }
+    defer all.free()
+    let out = mem.alloc_array[f32](f.alloc, all.count * wide + 1)[0..all.count * wide]
+    loop i in 0..out.len { out[i] = all.p[i] as f32 }
+    return out
+}
+
+fn threes(all: []f32) -> [][3]f32 { return (all.ptr as ^[3]f32)[0..all.len / 3] }
+fn fours(all: []f32) -> [][4]f32 { return (all.ptr as ^[4]f32)[0..all.len / 4] }
+
+/// How many meshes are drawn: a primitive of triangles counts for itself, and for each node that has it.
+up fn Document.meshes(f: *Document) -> i64 { return f.drawn(-1).3 }
+
+/// The node of a mesh, its skin or -1, how many fours of joints a point leans on, and how many shapes it has.
+up fn Document.mesh_of(f: *Document, mesh: i64) -> (i64, i64, i64, i64) {
+    let (node, _, _, _) = f.drawn(mesh)
+    let p = f.drawn_part(mesh)
+    if p == null { return (-1, -1, 0, 0) }
+    let has = json.obj_get(p, "attributes")
+    var ties = 0
+    loop key in ["JOINTS_0", "JOINTS_1", "JOINTS_2", "JOINTS_3"][..] { if whole(has, key, -1) >= 0 { ties += 1 } }
+    return (node, whole(f.list("nodes")[node], "skin", -1), ties, items(json.obj_get(p, "targets")).len)
+}
+
+/// Where its points are in the mesh, their normals, and their tangents with the side of the third direction; the last two may
+/// be empty.
+up fn Document.mesh_points(f: *Document, mesh: i64) -> ([][3]f32, [][3]f32, [][4]f32) {
+    let (_, m, _, _) = f.drawn(mesh)
+    let p = f.drawn_part(mesh)
+    if p == null { return (nothing[[3]f32](), nothing[[3]f32](), nothing[[4]f32]()) }
+    let has = json.obj_get(p, "attributes")
+    return (threes(f.attribute_of(p, has, m, "POSITION", 3)), threes(f.attribute_of(p, has, m, "NORMAL", 3)), fours(f.attribute_of(p, has, m, "TANGENT", 4)))
+}
+
+/// One four of what each point leans on: which of the skin's joints, and how much on each.
+up fn Document.mesh_ties(f: *Document, mesh: i64, four: i64) -> ([][4]u16, [][4]f32) {
+    let (_, m, _, _) = f.drawn(mesh)
+    let p = f.drawn_part(mesh)
+    if p == null || four < 0 || four > 3 { return (nothing[[4]u16](), nothing[[4]f32]()) }
+    let has = json.obj_get(p, "attributes")
+    let of = f.attribute_of(p, has, m, ["JOINTS_0", "JOINTS_1", "JOINTS_2", "JOINTS_3"][four], 4)
+    let out = mem.alloc_array[[4]u16](f.alloc, of.len / 4 + 1)[0..of.len / 4]
+    loop i in 0..of.len {
+        // One that is none stays none, which no skin has.
+        out[i / 4][i % 4] = if of[i] >= 0.0 && of[i] < 65535.0 { of[i] as u16 } else { 65535 }
+    }
+    return (out, fours(f.attribute_of(p, has, m, ["WEIGHTS_0", "WEIGHTS_1", "WEIGHTS_2", "WEIGHTS_3"][four], 4)))
+}
+
+/// A shape's name, the node's with a number where the file has none; and how far it moves each place, normal and tangent, of
+/// which the last two may be empty.
+up fn Document.mesh_shape(f: *Document, mesh: i64, shape: i64) -> (str, [][3]f32, [][3]f32, [][3]f32) {
+    let (node, _, _, _) = f.drawn(mesh)
+    let p = f.drawn_part(mesh)
+    let none = nothing[[3]f32]()
+    if p == null { return ("", none, none, none) }
+    let targets = items(json.obj_get(p, "targets"))
+    if shape < 0 || shape >= targets.len { return ("", none, none, none) }
+    let (_, names, _) = f.node_mesh(node)
+    let called = if shape < names.len && names[shape].len > 0 { names[shape] } else { fmt.format(f.alloc, "{} {}", name(f.list("nodes")[node]), shape) }
+    let has: ?*json.JsonVal = targets[shape]
+    let one = fn(f: *Document, has: ?*json.JsonVal, key: str) -> [][3]f32 {
+        let at = whole(has, key, -1)
+        if at < 0 { return nothing[[3]f32]() }
+        var all = f.accessor(at, 3) catch { return nothing[[3]f32]() }
+        defer all.free()
+        let out = mem.alloc_array[[3]f32](f.alloc, all.count + 1)[0..all.count]
+        loop i in 0..all.count * 3 { out[i / 3][i % 3] = all.p[i] as f32 }
+        return out
+    }
+    return (called, one(f, has, "POSITION"), one(f, has, "NORMAL"), one(f, has, "TANGENT"))
+}
 
 /// Materials are the same for every format, and have their names here too.
 up type Picture = material.Picture
@@ -1372,7 +1651,7 @@ up type Surface = material.Surface
 up type Look = material.Look
 
 /// The picture of a texture reference, or -1.
-fn pictured(f: *File, t: ?*json.JsonVal) -> i64 ! GltfErr {
+fn pictured(f: *Document, t: ?*json.JsonVal) -> i64 ! GltfErr {
     if t == null { return ok(-1) }
     let all = f.list("textures")
     let i = whole(t, "index", -1)
@@ -1451,10 +1730,9 @@ fn besides(m: *json.JsonVal) -> i64 {
     return x
 }
 
-/// The materials of a file, by their numbers, and its pictures. As `decode`, but it needs no geometry.
-up fn materials(b: []u8, folder: ?str, alloc: mem.Allocator) -> Look ! GltfErr {
-    var f = try open(b, folder, alloc)
-    defer f.close()
+/// The materials of a file, by their numbers, and its pictures. It needs no geometry.
+up fn Document.materials(f: *Document) -> Look ! GltfErr {
+    let alloc = f.alloc
     var out = Look { surfaces: vec.Vec.new[Surface](alloc), pictures: vec.Vec.new[Picture](alloc) }
     let images = f.list("images")
     loop i in 0..images.len {
@@ -1464,13 +1742,14 @@ up fn materials(b: []u8, folder: ?str, alloc: mem.Allocator) -> Look ! GltfErr {
             let (bytes, _) = try f.view(whole(images[i], "bufferView", -1))
             if bytes.len > 0 { p.data = bytes }
         } else if text.starts_with(uri, "data:") {
-            let bytes = f.fetch(uri) catch { b[0..0] }
+            let bytes = f.fetch(uri) catch { f.binary[0..0] }
             if bytes.len > 0 { p.data = bytes }
         } else {
             let file = local(uri, alloc)
             if file != null {
                 if p.name.len == 0 { p.name = path.basename(file) }
                 // Pictures are large, and there may be many, so each is read when it is wanted.
+                let folder = f.folder
                 if folder != null {
                     let place = if folder.len > 0 { path.join(folder, file, alloc) } else { file }
                     if fs.exists(place) && !fs.is_dir(place) { p.file = place }
@@ -1523,6 +1802,24 @@ up fn materials(b: []u8, folder: ?str, alloc: mem.Allocator) -> Look ! GltfErr {
     }
     return ok(out)
 }
+
+// What the tests below read, from bytes at once.
+test fn posed(b: []u8, folder: ?str, now: Moment, alloc: mem.Allocator) -> Scene ! GltfErr {
+    var f = try open(b, folder, alloc)
+    defer f.close()
+    return f.posed(now)
+}
+test fn clips(b: []u8, folder: ?str, alloc: mem.Allocator) -> vec.Vec[Clip] ! GltfErr {
+    var f = try open(b, folder, alloc)
+    defer f.close()
+    return f.clips()
+}
+test fn materials(b: []u8, folder: ?str, alloc: mem.Allocator) -> Look ! GltfErr {
+    var f = try open(b, folder, alloc)
+    defer f.close()
+    return f.materials()
+}
+test fn scene(b: []u8, folder: ?str, alloc: mem.Allocator) -> Scene ! GltfErr { return posed(b, folder, Moment {}, alloc) }
 
 test "a material's numbers, its pictures, and pictures that are not there" {
     var arena = mem.Arena.new(&mem.heap)

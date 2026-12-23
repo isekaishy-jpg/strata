@@ -1,0 +1,249 @@
+//! Skinning that keeps its thickness where a limb is twisted: a forearm that `skin.deform` draws together like the paper of a
+//! sweet stays round, since what is blended here is turns and not matrices (dual quaternions).
+//!
+//!     var twist = dual.Duals.new(alloc, &bones)
+//!     twist.set(&model, &bones)                                       // each frame
+//!     dual.deform(mesh.points, mesh.ties, mesh.more, &twist, bent)
+//!
+//! **What it costs:** a bent elbow bulges a little on its outer side, where `skin.deform` caves in on the inner. `deform_by`
+//! goes between the two, for each point as it is told. Joints may be scaled, evenly or not: what is no turn is done first, by
+//! matrices.
+//!
+//! For the graphics card `Duals.pairs` is 32 bytes a joint: a turn (x, y, z, w) and its other half. There a shader adds the
+//! pairs by weight, each with the sign that has its turn within half a round of the first one's, and divides by the length of
+//! the turn.
+//!
+//! A mesh bent so may reach a little past `skin.Bounds`.
+
+use std.math
+use std.mem
+use kit.math.quat
+use kit.math.trs
+use kit.anim.pose
+use kit.anim.rig
+use kit.anim.skin
+
+up type Duals = {
+    /// For each joint of the skin the movement of its flesh: the turn, and half the move times the turn.
+    pairs: [][2][4]f32,
+    /// What a joint does that is no movement, as matrices by columns that go before it.
+    left: [][4][4]f32,
+    /// Whether there is any such.
+    scaled: bool,
+    // The joints at rest in the mesh: turned back, and where.
+    back: []quat.Quat[f32],
+    at: [][3]f32,
+}
+
+/// For a skin whose joints can be put right again, as any can that `rig.Rig.check` lets pass.
+up fn Duals.new(alloc: mem.Allocator, bones: *rig.Skin) -> Duals {
+    let n = bones.joints.len
+    let out = Duals {
+        pairs: rig.many[[2][4]f32](alloc, n, [[0.0, 0.0, 0.0, 1.0], [0.0; 4]]), left: rig.many(alloc, n, math.identity[f32, 4]()), scaled: false,
+        back: rig.many(alloc, n, quat.Quat.still[f32]()), at: rig.many[[3]f32](alloc, n, [0.0; 3]),
+    }
+    loop i in 0..n {
+        let apart = trs.Trs.from_matrix(bones.bind[i])
+        if apart != null { out.back[i] = apart.turn }
+        out.at[i] = math.inverse(bones.bind[i])[3].xyz
+    }
+    return out
+}
+up fn Duals.free(d: *Duals, alloc: mem.Allocator) {
+    let n = d.pairs.len
+    mem.free_array(alloc, d.pairs.ptr, n)
+    mem.free_array(alloc, d.left.ptr, n)
+    mem.free_array(alloc, d.back.ptr, n)
+    mem.free_array(alloc, d.at.ptr, n)
+}
+
+/// To a pose.
+up fn Duals.set(d: *Duals, m: *pose.Model, bones: *rig.Skin) {
+    d.scaled = false
+    loop i, j in bones.joints {
+        // The joint's own turn in the model and where it is: a movement of what stood about it at rest.
+        let q = m.turn[j as i64].mul(d.back[i]).normalize()
+        let at = m.at[j as i64][3].xyz - q.rotate(d.at[i])
+        d.pairs[i][0] = [q.x, q.y, q.z, q.w]
+        d.pairs[i][1] = [
+            0.5 * (at.x * q.w + at.y * q.z - at.z * q.y), 0.5 * (at.y * q.w + at.z * q.x - at.x * q.z), 0.5 * (at.z * q.w + at.x * q.y - at.y * q.x),
+            -0.5 * (at.x * q.x + at.y * q.y + at.z * q.z),
+        ]
+        // What is left when that is taken back is the scale of it and of those above.
+        let undo = trs.Trs[f32] { at, turn: q, size: [1.0; 3] }.inverse().to_matrix()
+        let rest = math.mul(undo, math.mul(m.at[j as i64], bones.bind[i]))
+        d.left[i] = rest
+        var off = 0.0 as f32
+        loop c in 0..3 { loop k in 0..3 { off = math.max(off, math.abs(rest[c][k] - if c == k { 1.0 as f32 } else { 0.0 })) } }
+        if off > 1e-4 { d.scaled = true }
+    }
+}
+
+/// As `skin.deform`.
+up fn deform(points: []skin.Point, ties: []skin.Tie, more: []skin.Tie, d: *Duals, out: []skin.Point) {
+    let n = points.len
+    assert(ties.len >= n && out.len >= n && (more.len == 0 || more.len >= n))
+    if d.scaled { skin.deform(points, ties, more, d.left, out) }
+    let from = if d.scaled { out } else { points }
+    let p = d.pairs.ptr
+    loop i in 0..n {
+        let t = &ties[i]
+        let w = t.weights
+        let (a, b, c, e) = (&p[t.joints[0] as i64], &p[t.joints[1] as i64], &p[t.joints[2] as i64], &p[t.joints[3] as i64])
+        // A turn and its negative are one: each is taken on the first one's side.
+        let first = a[0]
+        let x = math.copysign(w.y, math.dot(first, b[0]))
+        let y = math.copysign(w.z, math.dot(first, c[0]))
+        let z = math.copysign(w.w, math.dot(first, e[0]))
+        var turn = a[0] * w.x + b[0] * x + c[0] * y + e[0] * z
+        var half = a[1] * w.x + b[1] * x + c[1] * y + e[1] * z
+        if more.len > 0 {
+            loop k in 0..4 {
+                if !(more[i].weights[k] > 0.0) { continue }
+                let o = &p[more[i].joints[k] as i64]
+                let by = math.copysign(more[i].weights[k], math.dot(first, o[0]))
+                turn += o[0] * by
+                half += o[1] * by
+            }
+        }
+        // Both over the turn's length, and that twice where a turn is twice in what follows.
+        let short = 1.0 / math.sqrt(math.dot(turn, turn))
+        let q = turn * short
+        let q2 = q * 2.0
+        let h = half * short
+        let qa = q.yzxw
+        let qb = q.zxyw
+        // Twice the other half times the turn taken back is the move: 2 (h q.w - q h.w + q x h). And a vector v turned is v +
+        // q.w a + q x a, where a is 2 q x v. Products are written out, in rows of four of which the last is not looked at.
+        let move = h * q2.w - q2 * h.w + (qa * h.zxyw - qb * h.yzxw) * 2.0
+        let v = &from[i]
+        let tip = v.tangent
+        let place = (&v.place as ^[4]f32)[0]
+        let normal = (&v.normal as ^[4]f32)[0]
+        let a1 = (qa * place.zxyw - qb * place.yzxw) * 2.0
+        let to = place + a1 * q.w + (qa * a1.zxyw - qb * a1.yzxw) + move
+        let a2 = (qa * normal.zxyw - qb * normal.yzxw) * 2.0
+        let high = normal + a2 * q.w + (qa * a2.zxyw - qb * a2.yzxw)
+        let a3 = (qa * tip.zxyw - qb * tip.yzxw) * 2.0
+        let along = tip + a3 * q.w + (qa * a3.zxyw - qb * a3.yzxw)
+        out[i].place = to.xyz
+        out[i].normal = high.xyz
+        out[i].tangent = [along.x, along.y, along.z, tip.w]
+    }
+}
+
+/// Between `skin.deform`, where `by` is 0 for a point, and `deform`, where it is 1. The palette is by columns.
+up fn deform_by(points: []skin.Point, ties: []skin.Tie, more: []skin.Tie, d: *Duals, palette: [][4][4]f32, by: []f32, out: []skin.Point) {
+    let n = points.len
+    assert(by.len >= n && out.len >= n)
+    var other = [skin.Point { place: [0.0; 3] }; 64]
+    var at = 0
+    loop at < n {
+        let end = math.min(at + 64, n)
+        let second = if more.len > 0 { more[at..end] } else { more }
+        skin.deform(points[at..end], ties[at..end], second, palette, other[..])
+        deform(points[at..end], ties[at..end], second, d, out[at..end])
+        loop i in at..end {
+            let (o, k) = (&other[i - at], by[i])
+            let p = &out[i]
+            p.place = o.place * (1.0 - k) + p.place * k
+            let m = o.normal * (1.0 - k) + p.normal * k
+            p.normal = m / math.sqrt(math.dot(m, m) + 1e-30)
+            let g = o.tangent.xyz * (1.0 - k) + p.tangent.xyz * k
+            let one = g / math.sqrt(math.dot(g, g) + 1e-30)
+            p.tangent = [one.x, one.y, one.z, p.tangent.w]
+        }
+        at = end
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use kit.math.axes
+
+// Two joints one above the other, an arm of two parts along y, and a sleeve about it that goes over from one to the other.
+test fn arm() -> rig.Rig {
+    var b = rig.Builder.new(&testing.alloc, axes.HOME)
+    defer b.free()
+    let upper = b.joint("upper", -1, trs.Trs[f32] { at: [0.3, 0.1, 0.0], turn: quat.Quat.about([0.0 as f32, 0.0, 1.0], 0.4), size: [1.0; 3] })
+    let lower = b.joint("lower", upper, trs.Trs[f32] { at: [0.0, 1.0, 0.0], turn: quat.Quat.about([0.0 as f32, 1.0, 0.0], 0.7), size: [1.0; 3] })
+    var p = [math.identity[f32, 4](); 2]
+    let first = trs.Trs[f32] { at: [0.3, 0.1, 0.0], turn: quat.Quat.about([0.0 as f32, 0.0, 1.0], 0.4), size: [1.0; 3] }
+    p[0] = math.inverse(first.to_matrix())
+    p[1] = math.inverse(first.mul(trs.Trs[f32] { at: [0.0, 1.0, 0.0], turn: quat.Quat.about([0.0 as f32, 1.0, 0.0], 0.7), size: [1.0; 3] }).to_matrix())
+    b.skin("arm", [upper, lower][..], p[..])
+    return b.finish(&testing.alloc) catch { panic("no rig") }
+}
+// So many points about the arm at a height of the upper part, in the mesh.
+test fn ring(r: *rig.Rig, height: f32, share: f32, points: []skin.Point, ties: []skin.Tie) {
+    let up_ = math.inverse(r.skins[0].bind[0])
+    loop i in 0..points.len {
+        let a = i as f32 * (2.0 * math.PI / points.len as f64) as f32
+        let out: [3]f32 = [math.cos(a), 0.0, math.sin(a)]
+        let at = up_[0] * (out.x * 0.2) + up_[1] * height + up_[2] * (out.z * 0.2) + up_[3]
+        points[i] = skin.Point { place: at.xyz, normal: (up_[0] * out.x + up_[2] * out.z).xyz, tangent: [up_[1].x, up_[1].y, up_[1].z, 1.0] }
+        ties[i] = skin.Tie { joints: [0, 1, 0, 0], weights: [1.0 - share, share, 0.0, 0.0] }
+    }
+}
+
+test "a twisted limb keeps its thickness, and with one joint alone it is as with matrices" {
+    var r = arm()
+    defer r.free()
+    var (p, m) = (pose.Pose.new(&testing.alloc, &r), pose.Model.new(&testing.alloc, &r))
+    defer p.free(&testing.alloc)
+    defer m.free(&testing.alloc)
+    var d = Duals.new(&testing.alloc, &r.skins[0])
+    defer d.free(&testing.alloc)
+    var (points, ties, bent, plain) = ([skin.Point { place: [0.0; 3] }; 12], [skin.Tie {}; 12], [skin.Point { place: [0.0; 3] }; 12], [skin.Point { place: [0.0; 3] }; 12])
+    var palette = [math.identity[f32, 4](); 2]
+    let none = ties[0..0]
+    // The lower part twisted by 2.6 about its length.
+    let rest = p.get(1 as rig.Joint)
+    p.set(1 as rig.Joint, trs.Trs[f32] { at: rest.at, turn: rest.turn.mul(quat.Quat.about([0.0 as f32, 1.0, 0.0], 2.6)), size: [1.0; 3] })
+    p.to_model(&r, &m)
+    d.set(&m, &r.skins[0])
+    m.palette_columns(&r.skins[0], palette[..])
+    assert(!d.scaled)
+    ring(&r, 1.0, 0.5, points[..], ties[..])
+    deform(points[..], ties[..], none, &d, bent[..])
+    skin.deform(points[..], ties[..], none, palette[..], plain[..])
+    let axis = trs.Trs[f32] { at: [0.3, 0.1, 0.0], turn: quat.Quat.about([0.0 as f32, 0.0, 1.0], 0.4), size: [1.0; 3] }
+    loop i in 0..12 {
+        let (round, thin) = (axis.undo(bent[i].place), axis.undo(plain[i].place))
+        assert(math.abs(math.norm([round.x, round.z]) - 0.2) < 1e-5 && math.abs(round.y - 1.0) < 1e-5 && math.norm([thin.x, thin.z]) < 0.06)
+        // Normals stand out from the limb, and tangents lie along it.
+        let n = axis.turn.inverse().rotate(bent[i].normal)
+        assert(math.distance(n, [round.x * 5.0, 0.0, round.z * 5.0]) < 1e-4 && math.abs(axis.turn.inverse().rotate(bent[i].tangent.xyz).y - 1.0) < 1e-5)
+    }
+    // Between the two it goes as it is told.
+    var by = [0.0 as f32; 12]
+    by[3] = 1.0
+    by[4] = 0.5
+    var mid = [skin.Point { place: [0.0; 3] }; 12]
+    deform_by(points[..], ties[..], none, &d, palette[..], by[..], mid[..])
+    assert(math.distance(mid[0].place, plain[0].place) < 1e-6 && math.distance(mid[3].place, bent[3].place) < 1e-6)
+    assert(math.distance(mid[4].place, (plain[4].place + bent[4].place) * 0.5) < 1e-6 && math.abs(math.norm(mid[4].normal) - 1.0) < 1e-5)
+    // Turned, moved, and scaled unevenly and through 0, what leans on one joint goes where its matrix puts it.
+    p.set(0 as rig.Joint, trs.Trs[f32] { at: [0.5, -0.3, 0.8], turn: quat.Quat.about([0.6 as f32, 0.0, 0.8], 2.1), size: [1.5, 0.7, -1.2] })
+    p.to_model(&r, &m)
+    d.set(&m, &r.skins[0])
+    m.palette_columns(&r.skins[0], palette[..])
+    assert(d.scaled)
+    loop share in [0.0 as f32, 1.0][..] {
+        ring(&r, 0.7, share, points[..], ties[..])
+        deform(points[..], ties[..], none, &d, bent[..])
+        skin.deform(points[..], ties[..], none, palette[..], plain[..])
+        loop i in 0..12 { assert(math.distance(bent[i].place, plain[i].place) < 1e-5 && math.distance(bent[i].normal, plain[i].normal) < 1e-4) }
+        // The second list of ties counts as the first does.
+        var (first, second) = ([skin.Tie {}; 12], [skin.Tie {}; 12])
+        loop i in 0..12 {
+            first[i] = skin.Tie { joints: ties[i].joints, weights: ties[i].weights * 0.5 }
+            second[i] = first[i]
+        }
+        deform(points[..], first[..], second[..], &d, plain[..])
+        loop i in 0..12 { assert(math.distance(bent[i].place, plain[i].place) < 1e-5) }
+    }
+}

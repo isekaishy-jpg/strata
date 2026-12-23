@@ -630,6 +630,21 @@ impl TypedPattern {
         }
     }
 
+    /// The names bound to records, choices and the like that lie behind a pointer or in a slice, and
+    /// so in memory that is not what is matched.
+    pub fn bound_behind(&self) -> Vec<&str> {
+        let mut out = Vec::new();
+        self.each(&mut |p| {
+            let there: &mut dyn Iterator<Item = &TypedPattern> = match p {
+                TypedPattern::Through(q) => &mut std::iter::once(&**q),
+                TypedPattern::List(l) if l.len.is_none() => &mut l.front.iter().chain(&l.back),
+                _ => return,
+            };
+            out.extend(there.flat_map(|q| q.bindings()).filter(|b| b.ty.is_aggregate() && !b.view).map(|b| b.name.as_str()));
+        });
+        out
+    }
+
     /// Call `f` on each expression the pattern works out.
     pub fn exprs<'p>(&'p self, f: &mut dyn FnMut(&'p TypedExpr)) {
         self.each(&mut |p| {

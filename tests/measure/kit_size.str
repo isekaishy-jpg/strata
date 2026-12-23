@@ -1,0 +1,93 @@
+//! What a program pays for one small function of each module of a kit, and whether the kit's imports keep to its rules. For the
+//! programs beside this one, each of which has its kit's table: `kit_math.str`, `kit_camera.str`, `kit_anim.str`.
+
+use std.env
+use std.fmt
+use std.fs
+use std.mem
+use std.proc
+use std.str
+
+up type Case = {
+    module: str,
+    /// Works out an `f64` from `x`, one that is not known while compiling.
+    call: str,
+    /// The most bytes it may add to a program that does nothing. A file grows by 512 at a time, and the
+    /// first `assert` a program keeps brings some 2,500 for saying what failed.
+    most: i64,
+    /// A second module that `call` names.
+    also: str = "std.math",
+}
+
+fn size_with(alloc: mem.Allocator, strata: str, dir: str, name: str, body: str, imports: str) -> i64 {
+    let source = fmt.format(alloc, "{}/{}.str", dir, name)
+    let exe = fmt.format(alloc, "{}/{}.exe", dir, name)
+    let text = fmt.format(alloc, "{}var x: f64 = 0.5\nup fn main() -> i64 {{\n    x = {}\n    return x as i64\n}}\n", imports, body)
+    let _ = fs.write_file(source, ^text[..]) catch { panic("cannot write a program") }
+    var c = proc.Command { args: [strata, "build", source, "-o", exe][..], stdout: proc.Stdio.Pipe, stderr: proc.Stdio.Pipe }
+    let out = c.capture(^""[..], 120000, alloc) catch { panic("cannot start the compiler") }
+    if out.exit_code != 0 {
+        fmt.println("{} does not build:\n{}{}", name, out.stdout as str, out.stderr as str)
+        return -1
+    }
+    return fs.file_size(exe) catch -1
+}
+
+/// Builds a program for each case whose module starts with what the second argument says, and looks through the imports of
+/// `kit/<kit>`: only `std`, the kit itself and the kits in `may`, and never a module's own parts. The first argument is the
+/// compiler. Gives 1 if a program is over its limit, a module is not in the table, or an import is wrong.
+up fn check(kit: str, may: []str, cases: []Case) -> i64 {
+    var arena = mem.Arena.pages(8192)
+    defer arena.destroy()
+    let alloc: mem.Allocator = &arena
+    var list = env.args(alloc)
+    let args = list.slice()
+    let strata = if args.len > 1 { args[1] } else { "strata" }
+    let only = if args.len > 2 { args[2] } else { "" }
+    let dir = fmt.format(alloc, "{}/strata_kit_{}_{}", fs.temp_dir(alloc) catch { panic("no folder for programs") }, kit, only)
+    fs.mkdir_all(dir) catch { panic("cannot make a folder for programs") }
+    var wrong = 0
+
+    let least = size_with(alloc, strata, dir, "nothing", "x * 0.5", "")
+    fmt.println("{:<26}{:>8} bytes", "nothing", least)
+    loop c in cases {
+        if !str.starts_with(c.module, only) { continue }
+        let all = size_with(alloc, strata, dir, str.replace(c.module, ".", "_", alloc), c.call, fmt.format(alloc, "use kit.{}.{}\nuse {}\n", kit, c.module, c.also))
+        let more = all - least
+        let over = all < 0 || more > c.most
+        fmt.println("{:<26}{:>8}{}", c.module, more, if over { fmt.format(alloc, "   over its {}", c.most) } else { "" })
+        if over { wrong += 1 }
+    }
+
+    var files = fs.walk_dir(fmt.format(alloc, "kit/{}", kit), alloc) catch { panic("run this from the repository's folder") }
+    loop f in files.slice() {
+        if !str.ends_with(f.path, ".str") { continue }
+        let path = str.replace(f.rel_path, "\\", "/", alloc)
+        let module = str.replace(path[0..path.len - 4], "/", ".", alloc)
+        var known = false
+        loop c in cases { known = known || c.module == module }
+        if !known {
+            fmt.println("{} is not in the table", module)
+            wrong += 1
+        }
+        let lines = fs.read_lines(f.path, alloc) catch { panic("cannot read a module") }
+        loop line in lines {
+            if !str.starts_with(line, "use ") { continue }
+            let used = line[4..]
+            let inside = fmt.format(alloc, "kit.{}.{}.", kit, module)
+            // A bare name is a module of the same folder.
+            var folder = path.len
+            loop folder > 0 && path[folder - 1] != '/' { folder -= 1 }
+            let beside = fmt.format(alloc, "kit/{}/{}{}.str", kit, path[0..folder], used)
+            var allowed = str.starts_with(used, "std.") || str.starts_with(used, fmt.format(alloc, "kit.{}.", kit)) || fs.exists(beside)
+            loop k in may { allowed = allowed || str.starts_with(used, fmt.format(alloc, "kit.{}.", k)) }
+            if !allowed || str.starts_with(used, inside) {
+                fmt.println("{} imports {}", module, used)
+                wrong += 1
+            }
+        }
+    }
+    fs.remove_dir_all(dir, alloc) catch {}
+    if wrong > 0 { fmt.println("{} wrong", wrong) }
+    return if wrong > 0 { 1 } else { 0 }
+}

@@ -1,0 +1,379 @@
+//! Where every joint is: each in its parent (`Pose`), as clips and blends make it, and in the model (`Model`), as skins and
+//! solvers need it.
+//!
+//!     var p = pose.Pose.new(alloc, &r)            // at rest
+//!     var m = pose.Model.new(alloc, &r)
+//!     p.to_model(&r, &m)
+//!     m.palette(&r.skins[0], out)                 // for the graphics card
+//!
+//! Neither allocates once it is made. A frame that needs a few poses for a while takes them from `Poses`.
+//!
+//! **A turn is never taken out of a matrix.** A joint under an uneven scale is sheared, which its matrix holds exactly and from
+//! which no turn can be read. So the model keeps the product of the turns beside the matrices.
+
+use std.math
+use std.mem
+use kit.math.quat
+use kit.math.trs
+use kit.anim.rig
+
+up type Pose = {
+    /// Each joint in its parent.
+    joints: []rig.Eight,
+    /// The channels, in room for whole eights.
+    channels: []f32,
+    /// How many joints are worked: all, or those of a level of detail. The rest stay as they are.
+    count: i64,
+}
+
+fn whole(n: i64) -> i64 { return rig.groups(n) * 8 }
+
+/// Back to rest.
+up fn Pose.rest(p: *Pose, r: *rig.Rig) {
+    rig.copy(p.joints, r.rest)
+    loop i, c in r.channel_rest { p.channels[i] = c }
+}
+
+/// A pose at rest.
+up fn Pose.new(alloc: mem.Allocator, r: *rig.Rig) -> Pose {
+    var p = Pose { joints: rig.eights(alloc, r.rest.len), channels: rig.many[f32](alloc, whole(r.channels.len), 0.0), count: r.count() }
+    p.rest(r)
+    return p
+}
+up fn Pose.free(p: *Pose, alloc: mem.Allocator) {
+    rig.free_eights(alloc, p.joints)
+    mem.free_array(alloc, p.channels.ptr, math.max(p.channels.len, 1))
+}
+
+/// All of another, of the same rig.
+up fn Pose.copy(p: *Pose, from: *Pose) {
+    rig.copy(p.joints, from.joints)
+    rig.copy(p.channels, from.channels)
+    p.count = from.count
+}
+
+up fn Pose.get(p: *Pose, j: rig.Joint) -> trs.Trs[f32] { return rig.one(p.joints, j) }
+up fn Pose.set(p: *Pose, j: rig.Joint, to: trs.Trs[f32]) { rig.put(p.joints, j, to) }
+
+/// The joints as they stand in the model.
+up type Model = {
+    /// The matrix of each, by columns, the last of them its place.
+    at: [][4][4]f32,
+    /// How each is turned: the product of the turns down to it.
+    turn: []quat.Quat[f32],
+    /// How many were worked.
+    count: i64,
+    /// Whether some joint is scaled below 0 along an axis, and the axes of what stands in it are so mirrored.
+    mirrored: bool,
+    // For each joint which axes are mirrored for what stands in it, a bit each; and the marks of `refresh`.
+    flips: []u8,
+    marks: []bool,
+}
+
+up fn Model.new(alloc: mem.Allocator, r: *rig.Rig) -> Model {
+    let n = whole(r.count())
+    return Model {
+        at: rig.many(alloc, n, math.identity[f32, 4]()), turn: rig.many(alloc, n, quat.Quat.still[f32]()), count: 0, mirrored: false,
+        flips: rig.many[u8](alloc, n, 0), marks: rig.many(alloc, n, false),
+    }
+}
+up fn Model.free(m: *Model, alloc: mem.Allocator) {
+    let n = m.at.len
+    mem.free_array(alloc, m.at.ptr, n)
+    mem.free_array(alloc, m.turn.ptr, n)
+    mem.free_array(alloc, m.flips.ptr, n)
+    mem.free_array(alloc, m.marks.ptr, n)
+}
+
+/// A turn as it is seen where some axes are mirrored, a bit for each.
+up fn mirrored(q: quat.Quat[f32], flips: u8) -> quat.Quat[f32] {
+    // The axis of a turn goes with the mirror, and then the other way about where the mirror turns space inside out.
+    let (x, y, z) = ((flips & 1) != 0, (flips & 2) != 0, (flips & 4) != 0)
+    let out = x != y != z
+    return quat.Quat[f32] { x: if x != out { -q.x } else { q.x }, y: if y != out { -q.y } else { q.y }, z: if z != out { -q.z } else { q.z }, w: q.w }
+}
+
+/// Which axes a size mirrors, a bit for each.
+up fn flips_of(size: [3]f32) -> u8 {
+    return (if size.x < 0.0 { 1 as u8 } else { 0 }) | (if size.y < 0.0 { 2 as u8 } else { 0 }) | (if size.z < 0.0 { 4 as u8 } else { 0 })
+}
+
+// `a` and then `b` in it, both with a last row of 0, 0, 0, 1.
+fn within(a: *[4][4]f32, b: *[4][4]f32) -> [4][4]f32 {
+    return [
+        a[0] * b[0].x + a[1] * b[0].y + a[2] * b[0].z,
+        a[0] * b[1].x + a[1] * b[1].y + a[2] * b[1].z,
+        a[0] * b[2].x + a[1] * b[2].y + a[2] * b[2].z,
+        a[0] * b[3].x + a[1] * b[3].y + a[2] * b[3].z + a[3],
+    ]
+}
+
+// One joint from its parent's.
+fn place(r: *rig.Rig, m: *Model, i: i64, own: *[4][4]f32, turn: quat.Quat[f32], size: [3]f32) {
+    let p = r.parent[i] as i64
+    let flips = if m.mirrored { flips_of(size) } else { 0 }
+    if p < 0 {
+        m.at[i] = own.*
+        m.turn[i] = turn
+        m.flips[i] = flips
+        return
+    }
+    m.at[i] = within(&m.at[p], own)
+    m.turn[i] = m.turn[p].mul(if m.mirrored { mirrored(turn, m.flips[p]) } else { turn })
+    m.flips[i] = flips ^ m.flips[p]
+}
+
+/// Every joint of the pose's `count` worked out in the model.
+up fn Pose.to_model(p: *Pose, r: *rig.Rig, m: *Model) {
+    let all = rig.groups(p.count)
+    var least: [8]f32 = [1.0; 8]
+    loop g in 0..all { least = math.min(least, math.min(p.joints[g].size[0], math.min(p.joints[g].size[1], p.joints[g].size[2]))) }
+    m.mirrored = !math.all(math.ge(least, 0.0))
+    m.count = p.count
+    if m.mirrored {
+        loop i in 0..p.count {
+            let a = p.get(i as rig.Joint)
+            var own = a.to_matrix()
+            place(r, m, i, &own, a.turn, a.size)
+        }
+        return
+    }
+    let (at, turns, parent) = (m.at, m.turn, r.parent)
+    let fours = turns.ptr as ^[4]f32
+    loop g in 0..all {
+        let e = &p.joints[g].turn
+        // Eight matrices side by side, each number of them a row of eight.
+        let w = p.joints[g].to_matrix()
+        loop i in 0..math.min(8, p.count - g * 8) {
+            let j = g * 8 + i
+            let above = parent[j] as i64
+            let o = &at[j]
+            let q = &turns[j]
+            let (bx, by, bz, bw) = (e.x[i], e.y[i], e.z[i], e.w[i])
+            if above < 0 {
+                loop c in 0..4 { o[c] = [w[c][0][i], w[c][1][i], w[c][2][i], w[c][3][i]] }
+                q.* = quat.Quat[f32] { x: bx, y: by, z: bz, w: bw }
+                continue
+            }
+            let a = &at[above]
+            let x = a[0]
+            let y = a[1]
+            let z = a[2]
+            o[0] = x * w[0][0][i] + y * w[0][1][i] + z * w[0][2][i]
+            o[1] = x * w[1][0][i] + y * w[1][1][i] + z * w[1][2][i]
+            o[2] = x * w[2][0][i] + y * w[2][1][i] + z * w[2][2][i]
+            o[3] = x * w[3][0][i] + y * w[3][1][i] + z * w[3][2][i] + a[3]
+            // `Quat.mul`, its sums side by side and stored as one: put together from four, the next joint waits for it three
+            // times as long (PERFORMANCE.md 160).
+            let u = fours[above]
+            fours[j] = [u.w, u.z, -u.y, -u.x] * bx + [-u.z, u.w, u.x, -u.y] * by + ([u.y, -u.x, u.w, -u.z] * bz + u * bw)
+        }
+    }
+}
+
+/// `from` and what stands in it worked out again after its pose was changed, and nothing else.
+up fn Model.refresh(m: *Model, r: *rig.Rig, p: *Pose, from: rig.Joint) {
+    let first = from as i64
+    loop i in first..m.count {
+        let above = r.parent[i] as i64
+        m.marks[i] = i == first || above >= first && m.marks[above]
+        if !m.marks[i] { continue }
+        let a = p.get(i as rig.Joint)
+        if !m.mirrored && flips_of(a.size) != 0 {
+            // The first mirror there is: what the others would say of theirs is right already.
+            m.mirrored = true
+            loop k in 0..m.count { m.flips[k] = 0 }
+        }
+        var own = a.to_matrix()
+        place(r, m, i, &own, a.turn, a.size)
+    }
+}
+
+/// How a joint must be turned in its parent to be turned so in the model, were its parent turned as `above`.
+up fn Model.turn_under(m: *Model, r: *rig.Rig, j: rig.Joint, above: quat.Quat[f32], turn: quat.Quat[f32]) -> quat.Quat[f32] {
+    let p = r.parent[j as i64] as i64
+    if p < 0 { return turn }
+    let own = above.conj().mul(turn).normalize()
+    return if m.mirrored { mirrored(own, m.flips[p]) } else { own }
+}
+/// The same with its parent as it is.
+up fn Model.turn_in_parent(m: *Model, r: *rig.Rig, j: rig.Joint, turn: quat.Quat[f32]) -> quat.Quat[f32] {
+    let p = r.parent[j as i64] as i64
+    return if p < 0 { turn } else { m.turn_under(r, j, m.turn[p], turn) }
+}
+
+/// Where a place in the model is as a joint's parent has it, whatever the scales above are. A parent flattened to nothing gives
+/// numbers that are not finite.
+up fn Model.place_in_parent(m: *Model, r: *rig.Rig, j: rig.Joint, at: [3]f32) -> [3]f32 {
+    let p = r.parent[j as i64] as i64
+    if p < 0 { return at }
+    let a = &m.at[p]
+    let (x, y, z) = (a[0].xyz, a[1].xyz, a[2].xyz)
+    let (yz, zx, xy) = (math.cross(y, z), math.cross(z, x), math.cross(x, y))
+    let v = (at - a[3].xyz) / math.dot(x, yz)
+    return [math.dot(v, yz), math.dot(v, zx), math.dot(v, xy)]
+}
+
+/// The pose whose joints stand and are turned as `m` has them, from the first to its `count`: for what physics or another
+/// program gave. Scales stay as the pose has them, since a matrix cannot say them once it is sheared.
+up fn Pose.from_model(p: *Pose, r: *rig.Rig, m: *Model) {
+    loop i in 0..math.min(p.count, m.count) {
+        let j = i as rig.Joint
+        p.set(j, trs.Trs[f32] { at: m.place_in_parent(r, j, m.at[i][3].xyz), turn: m.turn_in_parent(r, j, m.turn[i]), size: p.get(j).size })
+    }
+}
+
+/// Where a socket is.
+up fn Model.socket(m: *Model, s: *rig.Socket) -> [4][4]f32 {
+    var own = s.at.to_matrix()
+    return within(&m.at[s.joint as i64], &own)
+}
+
+/// What a skin is drawn with, a matrix for each of its joints, from the mesh at rest to the model: three rows of four, 48
+/// bytes, of which a shader takes `dot(row, vec4(place, 1))` for x, y and z.
+up fn Model.palette(m: *Model, skin: *rig.Skin, out: [][3][4]f32) {
+    assert(out.len >= skin.joints.len)
+    loop i, j in skin.joints {
+        let a = within(&m.at[j as i64], &skin.bind[i])
+        out[i] = [[a[0].x, a[1].x, a[2].x, a[3].x], [a[0].y, a[1].y, a[2].y, a[3].y], [a[0].z, a[1].z, a[2].z, a[3].z]]
+    }
+}
+
+/// The same as whole matrices by columns, for a shader's `mat4`.
+up fn Model.palette_columns(m: *Model, skin: *rig.Skin, out: [][4][4]f32) {
+    assert(out.len >= skin.joints.len)
+    loop i, j in skin.joints { out[i] = within(&m.at[j as i64], &skin.bind[i]) }
+}
+
+/// Poses for the time of a frame, made once for each thread: `take` them, and `back` to where it was.
+up type Poses = { all: []Pose, used: i64 }
+
+up fn Poses.new(alloc: mem.Allocator, r: *rig.Rig, n: i64) -> Poses {
+    let all = mem.alloc_array[Pose](alloc, math.max(n, 1))
+    loop i in 0..n { all[i] = Pose.new(alloc, r) }
+    return Poses { all: all[0..n], used: 0 }
+}
+up fn Poses.free(s: *Poses, alloc: mem.Allocator) {
+    loop i in 0..s.all.len { s.all[i].free(alloc) }
+    mem.free_array(alloc, s.all.ptr, math.max(s.all.len, 1))
+}
+
+/// A pose to write in; what it holds is left from before.
+up fn Poses.take(s: *Poses) -> *Pose {
+    assert(s.used < s.all.len)
+    s.used += 1
+    return &s.all[s.used - 1]
+}
+/// Those taken since `used` was so much are free again.
+up fn Poses.back(s: *Poses, used: i64) { s.used = used }
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use std.rand
+test use kit.math.axes
+test use kit.math.matrix
+
+test let NAMES = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t"]
+
+test fn any(r: *rand.Rng, scales: i64) -> trs.Trs[f32] {
+    let f = fn(r: *rand.Rng) -> f32 { return (r.next_f64() * 2.0 - 1.0) as f32 }
+    var size: [3]f32 = [1.0; 3]
+    if scales == 1 { size = [1.0 + f(r) * 0.3; 3] }
+    if scales >= 2 { size = [1.0 + f(r) * 0.3, 1.0 + f(r) * 0.3, 1.0 + f(r) * 0.3] }
+    if scales == 3 { loop k in 0..3 { if f(r) > 0.5 { size[k] = -size[k] } } }
+    return trs.Trs[f32] { at: [f(r), f(r), f(r)], turn: quat.Quat.exp([f(r) * 2.0, f(r) * 2.0, f(r) * 2.0]), size }
+}
+test fn near(a: [4][4]f32, b: [4][4]f32) -> f32 {
+    var most: f32 = 0.0
+    loop c in 0..4 { most = math.max(most, math.norm(a[c] - b[c])) }
+    return most
+}
+
+// Twenty joints, scaled evenly, unevenly or with mirrors.
+test fn made(r: *rand.Rng, scales: i64) -> rig.Rig {
+    var b = rig.Builder.new(&testing.alloc, axes.HOME)
+    defer b.free()
+    loop i in 0..20 { _ = b.joint(NAMES[i], if i == 0 { -1 } else { i / 2 }, any(r, scales)) }
+    return b.finish(&testing.alloc) catch { panic("no rig") }
+}
+test "to the model and back, with any scales" {
+    var rng = rand.Rng.new(5)
+    loop scales in 0..4 {
+        var r = made(&rng, scales)
+        defer r.free()
+        var p = Pose.new(&testing.alloc, &r)
+        defer p.free(&testing.alloc)
+        var m = Model.new(&testing.alloc, &r)
+        defer m.free(&testing.alloc)
+        p.to_model(&r, &m)
+        assert(m.mirrored == (scales == 3))
+        loop i in 0..20 {
+            let own = p.get(i as rig.Joint).to_matrix()
+            let q = r.parent[i] as i64
+            assert(near(m.at[i], if q < 0 { own } else { math.mul(m.at[q], own) }) < 2e-6)
+            // Where nothing shears, the turn and the matrix agree.
+            if scales < 2 {
+                let x = m.turn[i].rotate([1.0, 0.0, 0.0])
+                assert(math.distance(x, math.normalize(m.at[i][0].xyz)) < 2e-6)
+            }
+        }
+        var q = Pose.new(&testing.alloc, &r)
+        defer q.free(&testing.alloc)
+        loop i in 0..20 { q.set(i as rig.Joint, trs.Trs[f32] { at: [0.0; 3], turn: quat.Quat.still[f32](), size: p.get(i as rig.Joint).size }) }
+        q.from_model(&r, &m)
+        loop i in 0..20 {
+            let (a, b) = (p.get(i as rig.Joint), q.get(i as rig.Joint))
+            assert(math.distance(a.at, b.at) < 5e-5 && a.turn.angle(b.turn) < 1e-5)
+        }
+        // One joint changed, and only what stands in it worked again.
+        p.set(2 as rig.Joint, any(&rng, scales))
+        m.refresh(&r, &p, 2 as rig.Joint)
+        var n = Model.new(&testing.alloc, &r)
+        defer n.free(&testing.alloc)
+        p.to_model(&r, &n)
+        loop i in 0..20 { assert(near(m.at[i], n.at[i]) < 2e-6 && m.turn[i].angle(n.turn[i]) < 2e-6) }
+    }
+}
+
+test "a mirrored joint's turn is the one its axes have" {
+    var rng = rand.Rng.new(6)
+    loop _ in 0..200 {
+        let (q, flips) = (any(&rng, 0).turn, (rng.next_u64() % 8) as u8)
+        let d: [3]f32 = [if (flips & 1) != 0 { -1.0 } else { 1.0 }, if (flips & 2) != 0 { -1.0 } else { 1.0 }, if (flips & 4) != 0 { -1.0 } else { 1.0 }]
+        let v = any(&rng, 0).at
+        assert(math.distance(mirrored(q, flips).rotate(v), q.rotate(v * d) * d) < 1e-6)
+    }
+}
+
+test "palettes, and poses for a while" {
+    var rng = rand.Rng.new(7)
+    var b = rig.Builder.new(&testing.alloc, axes.HOME)
+    defer b.free()
+    let a = b.joint("a", -1, any(&rng, 0))
+    let c = b.joint("c", a, any(&rng, 0))
+    // Bound where it stands at rest, so that at rest nothing is moved.
+    let (at_a, at_c) = (any(&rng, 0).to_matrix(), 0)
+    b.skin("s", [a][..], [at_a][..])
+    b.socket("tip", c, any(&rng, 0))
+    var r = b.finish(&testing.alloc) catch { panic("no rig") }
+    defer r.free()
+    var s = Poses.new(&testing.alloc, &r, 2)
+    defer s.free(&testing.alloc)
+    let p = s.take()
+    var m = Model.new(&testing.alloc, &r)
+    defer m.free(&testing.alloc)
+    p.to_model(&r, &m)
+    var rows = [[[0.0 as f32; 4]; 3]; 1]
+    var columns = [math.identity[f32, 4](); 1]
+    m.palette(&r.skins[0], rows[..])
+    m.palette_columns(&r.skins[0], columns[..])
+    let want = math.mul(m.at[0], at_a)
+    assert(near(columns[0], want) < 1e-6 && rows[0][1][3] == columns[0][3][1] && rows[0][2][0] == columns[0][0][2])
+    assert(near(m.socket(&r.sockets[0]), math.mul(m.at[1], r.sockets[0].at.to_matrix())) < 1e-6)
+    _ = s.take()
+    s.back(0)
+    assert(s.used == 0 && at_c == 0)
+}

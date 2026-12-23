@@ -1,0 +1,270 @@
+//! Looks at something, or points at it: a head with its neck and spine, an eye, a gun, a turret.
+//!
+//!     var look = try aim.Aim.new(alloc, &r, [chest, neck, head][..], [0.2 as f32, 0.3, 0.5][..])
+//!     // Each frame:
+//!     let off = look.solve(&b, ball, aim.How { level: 1.0 }, dt)
+//!
+//! The turn is shared out over the joints, and what one cannot take the others do. What is behind is not looked at: it lets go
+//! there, and takes hold again on the side that the goal comes back on, by way of the front, as a person does.
+
+use std.math
+use std.mem
+use kit.math.quat
+use kit.math.spring
+use kit.anim.rig
+use kit.anim.solve
+use kit.anim.solve.limit
+
+up type How = {
+    weight: f32 = 1.0,
+    /// How softly it follows. A half-life of 0 is at once.
+    follow: spring.Soft = spring.Soft { half_life: 0.08 },
+    /// How far from where the pose looks it goes, in radians below a half turn, and by how much less it must be before it takes
+    /// hold again.
+    reach: f32 = 2.0,
+    back: f32 = 0.35,
+    /// How far the last joint is brought level: 1 is upright, 0 as the pose leans it.
+    level: f32 = 0.0,
+}
+
+up type Aim = {
+    joints: []rig.Joint,
+    /// How much of the turn each takes, of what all do.
+    shares: []f32,
+    /// How far each may turn; null for one that may turn as it likes.
+    limits: []?limit.Limit,
+    /// What of the last joint points at the goal and what is up, in its own axes, and from where in them it looks: the eyes of
+    /// a head. At first what is ahead and above at rest, from the joint itself.
+    axis: [3]f32,
+    above: [3]f32,
+    from: [3]f32 = [0.0; 3],
+    /// Whether it has hold of the goal.
+    on: bool = true,
+    // How far it looks from where the pose does: about which axis and how far. Null before the first time.
+    off: ?spring.Spring[[3]f64] = null,
+    // While it is worked out: where the joints are, how they and what they stand in were turned, and by what each has been
+    // turned since.
+    at: [][3]f32,
+    turn: []quat.Quat[f32],
+    above_turn: []quat.Quat[f32],
+    by: []quat.Quat[f32],
+}
+
+/// `joints` from the one nearest the root to the one that looks, each under the last, with others between them or not.
+up fn Aim.new(alloc: mem.Allocator, r: *rig.Rig, joints: []rig.Joint, shares: []f32) -> Aim ! solve.SolveErr {
+    if joints.len == 0 || joints.len != shares.len { return err(solve.SolveErr.Uneven) }
+    loop j in joints { if !solve.has(r, j) { return err(solve.SolveErr.NotUnder("")) } }
+    loop i in 1..joints.len { if joints[i] == joints[i - 1] || !r.under(joints[i], joints[i - 1]) { return err(solve.SolveErr.NotUnder(r.names[joints[i] as i64])) } }
+    let (_, turn) = solve.at_rest(r, joints[joints.len - 1])
+    let none: ?limit.Limit = null
+    let still = quat.Quat.still[f32]()
+    return ok(Aim {
+        at: rig.many(alloc, joints.len, [0.0 as f32; 3]), turn: rig.many(alloc, joints.len, still), above_turn: rig.many(alloc, joints.len, still), by: rig.many(alloc, joints.len, still),
+        joints: rig.kept(alloc, joints), shares: rig.kept(alloc, shares), limits: rig.many(alloc, joints.len, none),
+        axis: turn.conj().rotate(r.axes.ahead.unit[f32]()), above: turn.conj().rotate(r.axes.above.unit[f32]()),
+    })
+}
+up fn Aim.free(a: *Aim, alloc: mem.Allocator) {
+    mem.free_array(alloc, a.joints.ptr, a.joints.len)
+    mem.free_array(alloc, a.shares.ptr, a.shares.len)
+    mem.free_array(alloc, a.limits.ptr, a.limits.len)
+    mem.free_array(alloc, a.at.ptr, a.at.len)
+    mem.free_array(alloc, a.turn.ptr, a.turn.len)
+    mem.free_array(alloc, a.above_turn.ptr, a.above_turn.len)
+    mem.free_array(alloc, a.by.ptr, a.by.len)
+}
+
+/// Looks where the pose does from now on, with nothing to follow from: after a cut or a leap.
+up fn Aim.reset(a: *Aim) {
+    a.off = null
+    a.on = true
+}
+
+// Turns joint `i` and all above it by a turn of the space, as far as `i` may be turned.
+fn Aim.turn(a: *Aim, b: *solve.Body, space: *solve.Space, i: i64, by: quat.Quat[f32]) {
+    var done = by
+    let l = a.limits[i]
+    if l != null {
+        // What stands below it has been turned by what the joint before was, and it by its own.
+        let above = if i > 0 { a.by[i - 1].mul(a.above_turn[i]) } else { a.above_turn[i] }
+        let now = a.by[i].mul(a.turn[i])
+        let own = space.own(b, a.joints[i], above, by.mul(now))
+        done = space.under(b, a.joints[i], above, l.clamp(own)).mul(now.conj()).normalize()
+    }
+    let from = a.at[i]
+    loop k in i..a.joints.len {
+        a.by[k] = done.mul(a.by[k])
+        a.at[k] = from + done.rotate(a.at[k] - from)
+    }
+}
+
+/// Turns the joints toward a place in the model, `dt` seconds after the last time. What comes back is how many radians it looks
+/// past it.
+up fn Aim.solve(a: *Aim, b: *solve.Body, at: [3]f32, how: How, dt: f64) -> f32 {
+    let last = a.joints.len - 1
+    let head = a.joints[last]
+    let still = quat.Quat.still[f32]()
+    // How it looks is told in the model and worked out where the first joint is turned, in which all of them are stiff.
+    let model_eye = b.at(head) + b.turn_of(head).rotate(a.from)
+    let model_way = b.turn_of(head).rotate(a.axis)
+    let far = math.distance(at, model_eye)
+    let wanted = solve.way(at - model_eye)
+    var need = [0.0 as f32; 3]
+    if wanted != null {
+        need = quat.Quat.between(model_way, wanted).log()
+        let angle = math.norm(need)
+        a.on = angle < (if a.on { how.reach } else { how.reach - how.back })
+        if !a.on { need = [0.0; 3] }
+    }
+    let to = [need.x as f64, need.y as f64, need.z as f64]
+    let had = a.off
+    var off = if had != null { had } else { spring.Spring.at_rest(to) }
+    let v = off.step(to, how.follow, dt)
+    a.off = off
+    let much = math.clamp(how.weight, 0.0, 1.0)
+    if !(much > 0.0) || v == [0.0; 3] && !(how.level > 0.0) { return if wanted != null { quat.Quat.between(model_way, wanted).angle(still) } else { 0.0 } }
+
+    // The point it looks at now, as far away as the goal, so that it stays the goal while the joints below the eye move it.
+    let way = quat.Quat.exp([v.x as f32 * much, v.y as f32 * much, v.z as f32 * much]).rotate(model_way)
+    var space = b.space(a.joints[0])
+    let point = space.place(model_eye + way * math.max(far, 1e-3))
+    let upright = math.normalize(space.way(b.rig.axes.above.unit[f32]()))
+    loop i, j in a.joints {
+        a.at[i] = space.place(b.at(j))
+        a.turn[i] = space.turned(b.turn_of(j))
+        a.by[i] = still
+        let p = b.rig.parent[j as i64] as i64
+        a.above_turn[i] = if i > 0 { space.turned(b.model.turn[p]) } else { still }
+    }
+    // From the last joint to the eye, stiff with it, and the way that points.
+    let eye = space.place(model_eye) - a.at[last]
+    let axis = math.normalize(space.way(model_way))
+    let above = math.normalize(space.way(b.turn_of(head).rotate(a.above)))
+    loop round in 0..4 {
+        var left: f32 = 0.0
+        loop s in a.shares { left += s }
+        loop i in 0..a.joints.len {
+            let part = if left > 0.0 { math.min(a.shares[i] / left, 1.0) } else { 0.0 }
+            left -= a.shares[i]
+            let next = solve.way(point - a.at[last] - a.by[last].rotate(eye))
+            if !(part > 0.0) || next == null { continue }
+            let by = quat.Quat.between(a.by[last].rotate(axis), next)
+            a.turn(b, &space, i, if part < 1.0 { quat.Quat.exp(by.log() * part) } else { by })
+        }
+        if how.level > 0.0 {
+            // About the way it looks; less and less where that is up or down itself. As far in all as it is asked, however many
+            // rounds.
+            let n = a.by[last].rotate(axis)
+            let to_up = solve.square(upright, n)
+            let is = solve.square(a.by[last].rotate(above), n)
+            let share = if round > 0 && how.level * much < 1.0 { 0.0 as f32 } else { how.level * much * math.min(math.norm(to_up) * 4.0, 1.0) }
+            let angle = math.atan2(math.dot(math.cross(is, to_up), n), math.dot(is, to_up))
+            if share > 0.0 && math.is_finite(angle) { a.turn(b, &space, last, quat.Quat.about(n, angle * share)) }
+        }
+        let next = solve.way(point - a.at[last] - a.by[last].rotate(eye))
+        if next == null || math.distance(a.by[last].rotate(axis), next) < 1e-3 { break }
+    }
+    loop i, j in a.joints {
+        let over = if i > 0 { a.by[i - 1].mul(a.above_turn[i]) } else { still }
+        rig.put_turn(b.pose.joints, j, space.own(b, j, over, a.by[i].mul(a.turn[i])))
+    }
+    b.model.refresh(b.rig, b.pose, a.joints[0])
+    let looks = b.turn_of(head)
+    return if wanted != null { quat.Quat.between(looks.rotate(a.axis), at - b.at(head) - looks.rotate(a.from)).angle(still) } else { 0.0 }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+test use std.testing
+test use kit.tests.anim_stage as stage
+
+test let NOW: spring.Soft = spring.Soft { half_life: 0.0 }
+
+test "all of it at once, whatever the joints, their axes and the scales above" {
+    let sizes = [[1.0 as f32, 1.0, 1.0], [0.01, 0.01, 0.01], [-2.0, 2.0, 2.0]]
+    var g = rand.Rng.new(6)
+    loop size in sizes[..] {
+        var s = stage.Stage.chain(&testing.alloc, 4, size)
+        defer s.free()
+        var b = s.body()
+        let head = 4 as rig.Joint
+        var a = Aim.new(&testing.alloc, &s.rig, [1 as rig.Joint, 3 as rig.Joint, head][..], [0.2 as f32, 0.3, 0.5][..]) catch { panic("they are one under another") }
+        defer a.free(&testing.alloc)
+        a.from = [0.02, 0.01, 0.0]
+        loop _ in 0..200 {
+            s.shake(&g, 0.3)
+            b.renew()
+            let before = b.pose.get(1 as rig.Joint).turn
+            let to = b.at(head) + math.normalize(stage.some(&g)) * (0.5 + 3.0 * g.next_f64() as f32)
+            let angle = quat.Quat.between(b.turn_of(head).rotate(a.axis), to - b.at(head)).angle(quat.Quat.still[f32]())
+            a.reset()
+            let off = a.solve(&b, to, How { follow: NOW, level: 1.0, reach: 2.0 }, 0.01)
+            if angle < 1.9 {
+                assert(off < 4e-3)
+                // The first took a part of it and not all.
+                assert(before.angle(b.pose.get(1 as rig.Joint).turn) < 0.35 * angle + 0.05)
+                let n = b.turn_of(head).rotate(a.axis)
+                if math.abs(n.y) < 0.9 {
+                    let is = b.turn_of(head).rotate(a.above)
+                    assert(is.y > 0.0 && math.abs(math.dot(is, math.normalize(math.cross(n, [0.0, 1.0, 0.0])))) < 1e-2)
+                }
+            }
+            if angle > 2.1 { assert(before.angle(b.pose.get(1 as rig.Joint).turn) < 3e-3) }
+        }
+    }
+}
+
+test "round behind the back it lets go, comes by the front, and never leaps" {
+    var s = stage.Stage.chain(&testing.alloc, 4, [1.0; 3])
+    defer s.free()
+    var b = s.body()
+    let head = 4 as rig.Joint
+    var a = Aim.new(&testing.alloc, &s.rig, [2 as rig.Joint, 3 as rig.Joint, head][..], [0.2 as f32, 0.3, 0.5][..]) catch { panic("they are one under another") }
+    defer a.free(&testing.alloc)
+    let ahead = b.turn_of(head).rotate(a.axis)
+    let side = math.normalize(solve.across(ahead))
+    var last = ahead
+    var (least, turns, was) = (1.0 as f32, 0, true)
+    loop i in 0..1200 {
+        // Twice round it, and a hundredth of a second each.
+        let (sn, cs) = math.sin_cos(i as f32 / 600.0 * 6.2831855)
+        b.pose.rest(b.rig)
+        b.renew()
+        let to = b.at(head) + (ahead * cs + side * sn) * 5.0
+        _ = a.solve(&b, to, How {}, 0.01)
+        let now = b.turn_of(head).rotate(a.axis)
+        assert(math.distance(now, last) < 0.22)
+        last = now
+        least = math.min(least, math.dot(now, ahead))
+        if a.on != was { turns += 1 }
+        was = a.on
+    }
+    assert(turns == 4 && least < -0.2)
+    // A little to and fro at the edge does not make it take hold and let go.
+    turns = 0
+    loop i in 0..200 {
+        b.pose.rest(b.rig)
+        b.renew()
+        let (sn, cs) = math.sin_cos(if i % 2 == 0 { 1.95 as f32 } else { 2.05 })
+        _ = a.solve(&b, b.at(head) + (ahead * cs + side * sn) * 5.0, How {}, 0.01)
+        if a.on != was { turns += 1 }
+        was = a.on
+    }
+    assert(turns <= 1)
+}
+
+test "what one may not take, the others do" {
+    var s = stage.Stage.chain(&testing.alloc, 4, [1.0; 3])
+    defer s.free()
+    var b = s.body()
+    let head = 4 as rig.Joint
+    var a = Aim.new(&testing.alloc, &s.rig, [2 as rig.Joint, 3 as rig.Joint, head][..], [0.2 as f32, 0.3, 0.5][..]) catch { panic("they are one under another") }
+    defer a.free(&testing.alloc)
+    a.limits[2] = limit.Limit.cone(b.pose.get(head).turn, [0.0, 1.0, 0.0], 0.2, [-0.2, 0.2])
+    let ahead = b.turn_of(head).rotate(a.axis)
+    let off = a.solve(&b, b.at(head) + (ahead + solve.across(ahead)) * 5.0, How { follow: NOW }, 0.01)
+    assert(off < 2e-2 && b.pose.get(head).turn.angle(rig.one(s.rig.rest, head).turn) < 0.3)
+}

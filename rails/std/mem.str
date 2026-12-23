@@ -323,6 +323,20 @@ fn say(s: str, n: i64) {
     let _ = win32.WriteFile(h, ^digits[k], (20 - k) as u32, &wrote, null)
 }
 
+extern "kernel32.dll" fn GetCurrentThreadId() -> u32
+
+// The thread that is stopping the program, its message being written.
+var rails_stopping: u32 = 0
+
+/// Before a stop's message: the first thread to come goes on, and another waits here for the end of the
+/// program, its own message unsaid, so that no two are written into each other.
+up fn rails_first() {
+    let me = GetCurrentThreadId()
+    if atomic.load(&rails_stopping, atomic.Order.Acquire) == me { return }
+    loop atomic.compare_exchange(&rails_stopping, 0 as u32, me, atomic.Order.AcqRel) != 0 {
+        win32.Sleep(1)
+    }
+}
 
 // ------------------------------------------------------------------ rails native: handles
 
@@ -388,6 +402,62 @@ type Shadowed = {
     rooms: [48]u64 = [0; 48],
 }
 var shadowed: Shadowed = Shadowed {}
+
+// ------------------------------------------------------------------ rails compiled: races
+
+// `threads` on the compiled engine (M339), as ThreadSanitizer checks: rails' pass gives
+// `rails_race` its starting value, true. Each thread started through `std.sync` has an id (the
+// first thread 0, at most 64) and a vector clock, its own count and what it has learnt of every
+// other's; a lock, an event or an atomic's address has a clock threads release into and acquire
+// from. Each 8 bytes of the heap and of the program's writable data keep the last write and
+// two reads, each as the thread and its count then. An access another thread's earlier one is
+// not ordered before, by anything the two have released and acquired, is a race, and stops the
+// program at it.
+var rails_race: bool = false
+
+extern "kernel32.dll" fn GetModuleHandleW(name: ?^u16) -> ?*u8
+extern "kernel32.dll" fn GetThreadId(thread: ?*u8) -> u32
+
+let RC_THREADS: u64 = 64
+// Sync objects' clocks, 512 bytes each, in a region reserved for this many and committed as they
+// come; found by an index that doubles when half full (BUG 267).
+let RC_SYNCS: u64 = 1 << 22
+let RC_CLOCK: u64 = 512
+let RC_COUNT: u64 = 0x00FF_FFFF_FFFF_FFFF
+
+type Race = {
+    // Thread t's clock is the 64 words from t * 64.
+    clocks: [4096]u64 = [0; 4096],
+    next: u64 = 1,
+    lock: u32 = 0,
+    ready: bool = false,
+    // Each sync object's clock, in the order they were first released into.
+    syncs: u64 = 0,
+    syncs_used: u64 = 0,
+    syncs_committed: u64 = 0,
+    // The index: pairs of an address and its clock's number plus one, `index_size` of them.
+    index: u64 = 0,
+    index_size: u64 = 0,
+    // The heap's race shadow, 32 bytes for each 8; and the program image's writable data and its.
+    heap_shadow: u64 = 0,
+    heap_committed: u64 = 0,
+    image_lo: u64 = 0,
+    image_hi: u64 = 0,
+    image_shadow: u64 = 0,
+    // The handle of each thread started, to know who a join waits for.
+    handles: [64]u64 = [0; 64],
+    // The ids of the threads joined, given out again before new ones.
+    free: [64]u64 = [0; 64],
+    free_count: u64 = 0,
+    // Fences, as C++ has them: what thread t had seen at its last release fence, which its relaxed
+    // atomic writes after it pass on, and what its relaxed atomic reads have read, which an acquire
+    // fence after them takes in; 64 words each, as the clocks.
+    fenced: [4096]u64 = [0; 4096],
+    seen: [4096]u64 = [0; 4096],
+}
+var race: Race = Race {}
+
+// ------------------------------------------------------------------ rails compiled: the shadow kept
 
 fn rails_sh_lock() {
     loop atomic.exchange(&shadowed.lock, 1 as u32, atomic.Order.Acquire) != 0 {
@@ -479,6 +549,17 @@ fn rails_sh_alloc(size: u64, align: u64) -> ?^u8 {
     return user as ^u8
 }
 
+// The accesses of the `n` bytes at `a` (both of 16) forgotten: what is made there next is another
+// block, whose accesses do not race with this one's.
+fn rails_race_forget(a: u64, n: u64) {
+    if !rails_race || race.heap_shadow == 0 { return }
+    let off = a - shadowed.base
+    let end = if off + n < race.heap_committed { off + n } else { race.heap_committed }
+    if off < end {
+        zero_bytes((race.heap_shadow + off * 4) as ^u8, ((end - off) * 4) as i64)
+    }
+}
+
 // The oldest block in quarantine leaves it: its room, no block's now, goes to its list.
 fn rails_sh_recycle() {
     let old = shadowed.ring[shadowed.oldest]
@@ -489,6 +570,7 @@ fn rails_sh_recycle() {
     let room = 1 as u64 << k
     shadowed.held -= room
     rails_sh_set(old, room, 0)
+    rails_race_forget(old, room)
     ((old - 8) as *u64).* = SH_RECYCLED
     if k < 48 {
         (old as *u64).* = shadowed.rooms[k]
@@ -519,18 +601,21 @@ fn rails_sh_free(ptr: ^u8, size: u64) {
     rails_sh_lock()
     if !rails_sh_starts(p) {
         rails_sh_unlock()
+        rails_first()
         say("rails compiled: the program frees an address no heap block starts at\n", -1)
         trace.stop(1)
     }
     let n = ((p - 16) as *u64).*
     if ((p - 8) as *u64).* == FREED {
         rails_sh_unlock()
+        rails_first()
         say("rails compiled: the program frees a heap block of ", n as i64)
         say(" bytes a second time\n", -1)
         trace.stop(1)
     }
     if size != NO_SIZE && size != n {
         rails_sh_unlock()
+        rails_first()
         say("rails compiled: the program frees a heap block of ", n as i64)
         say(" bytes as one of ", size as i64)
         say(" bytes\n", -1)
@@ -578,6 +663,7 @@ fn rails_sh_block_near(a: u64) -> u64 {
 // is `v`.
 fn rails_sh_report(a: u64, n: u64, i: u64, v: u8, writes: bool) {
     let at = a + i
+    rails_first()
     say("rails compiled: the program ", -1)
     say(if writes { "writes" } else { "reads" }, -1)
     let block = rails_sh_block_near(at)
@@ -683,51 +769,6 @@ fn rails_check_foreign(a: u64) {
     rails_sh_set(block, ((block - 16) as *u64).*, SH_WRITTEN)
 }
 
-// ------------------------------------------------------------------ rails compiled: races
-
-// `threads` on the compiled engine (M339), as ThreadSanitizer checks: rails' pass gives
-// `rails_race` its starting value, true. Each thread started through `std.sync` has an id (the
-// first thread 0, at most 64) and a vector clock, its own count and what it has learnt of every
-// other's; a lock, an event or an atomic's address has a clock threads release into and acquire
-// from. Each 8 bytes of the heap and of the program's writable data keep the last write and the
-// last read, each as the thread and its count then. An access another thread's earlier one is
-// not ordered before, by anything the two have released and acquired, is a race, and stops the
-// program at it.
-var rails_race: bool = false
-
-extern "kernel32.dll" fn GetModuleHandleW(name: ?^u16) -> ?*u8
-extern "kernel32.dll" fn GetThreadId(thread: ?*u8) -> u32
-
-let RC_THREADS: u64 = 64
-// Sync objects' clocks, 512 bytes each, in a region reserved for this many and committed as they
-// come; found by an index that doubles when half full (BUG 267).
-let RC_SYNCS: u64 = 1 << 22
-let RC_CLOCK: u64 = 512
-let RC_COUNT: u64 = 0x00FF_FFFF_FFFF_FFFF
-
-type Race = {
-    // Thread t's clock is the 64 words from t * 64.
-    clocks: [4096]u64 = [0; 4096],
-    next: u64 = 1,
-    lock: u32 = 0,
-    ready: bool = false,
-    // Each sync object's clock, in the order they were first released into.
-    syncs: u64 = 0,
-    syncs_used: u64 = 0,
-    syncs_committed: u64 = 0,
-    // The index: pairs of an address and its clock's number plus one, `index_size` of them.
-    index: u64 = 0,
-    index_size: u64 = 0,
-    // The heap's race shadow, 16 bytes for each 8; and the program image's writable data and its.
-    heap_shadow: u64 = 0,
-    heap_committed: u64 = 0,
-    image_lo: u64 = 0,
-    image_hi: u64 = 0,
-    image_shadow: u64 = 0,
-    // The handle of each thread started, to know who a join waits for.
-    handles: [64]u64 = [0; 64],
-}
-var race: Race = Race {}
 
 // This thread's id: 0 for the first thread, and for one `std.sync` did not start.
 threadlocal var rails_me: u64 = 0
@@ -762,7 +803,7 @@ fn rails_rc_image() {
         at += 40
     }
     if hi <= lo { return }
-    let sh = win32.VirtualAlloc(null, (hi - lo) / 8 * 16 + 16, win32.MEM_COMMIT | win32.MEM_RESERVE, win32.PAGE_READWRITE)
+    let sh = win32.VirtualAlloc(null, (hi - lo) / 8 * 32 + 32, win32.MEM_COMMIT | win32.MEM_RESERVE, win32.PAGE_READWRITE)
     if sh == null { return }
     race.image_lo = lo
     race.image_hi = hi
@@ -774,8 +815,8 @@ fn rails_rc_commit_heap() {
     if race.heap_shadow == 0 { return }
     let c = atomic.load(&shadowed.committed, atomic.Order.Acquire)
     if c <= race.heap_committed { return }
-    let from = race.heap_committed * 2
-    let h = win32.VirtualAlloc((race.heap_shadow + from) as *u8, c * 2 - from, win32.MEM_COMMIT, win32.PAGE_READWRITE)
+    let from = race.heap_committed * 4
+    let h = win32.VirtualAlloc((race.heap_shadow + from) as *u8, c * 4 - from, win32.MEM_COMMIT, win32.PAGE_READWRITE)
     if h != null { race.heap_committed = c }
 }
 
@@ -819,7 +860,7 @@ fn rails_rc_init() {
         let t = win32.VirtualAlloc(null, RC_SYNCS * RC_CLOCK, win32.MEM_RESERVE, win32.PAGE_READWRITE)
         if t != null { race.syncs = t as u64 }
         rails_rc_index(4096)
-        let sh = win32.VirtualAlloc(null, SH_SPAN * 2, win32.MEM_RESERVE, win32.PAGE_READWRITE)
+        let sh = win32.VirtualAlloc(null, SH_SPAN * 4, win32.MEM_RESERVE, win32.PAGE_READWRITE)
         if sh != null { race.heap_shadow = sh as u64 }
         rails_rc_commit_heap()
         rails_rc_image()
@@ -894,22 +935,93 @@ up fn rails_race_acquire(addr: u64) {
     rails_rc_unlock()
 }
 
-/// Before a thread is started: its id, its clock all the starting thread knows; 64 or more
-/// threads are not told apart, and an untracked one gets the id `RC_THREADS`.
+/// Before a relaxed atomic write: the location at `addr` learns what this thread knew at its last
+/// release fence.
+up fn rails_race_passes(addr: u64) {
+    if !rails_race || !race.ready { return }
+    let row = rails_me * RC_THREADS
+    // A thread knows its own count from its first step on, so a row with none is of no fence.
+    if race.fenced[row + rails_me] == 0 { return }
+    rails_rc_lock()
+    let sync = rails_rc_sync(addr, true)
+    if sync != 0 {
+        loop u_i in 0..(RC_THREADS as i64) {
+            let u = u_i as u64
+            let at = (sync + u * 8) as *u64
+            if race.fenced[row + u] > at.* { at.* = race.fenced[row + u] }
+        }
+    }
+    rails_rc_unlock()
+}
+
+/// After a relaxed atomic read: what the location at `addr` was given is this thread's at its next
+/// acquire fence.
+up fn rails_race_seen(addr: u64) {
+    if !rails_race || !race.ready { return }
+    let row = rails_me * RC_THREADS
+    rails_rc_lock()
+    let sync = rails_rc_sync(addr, false)
+    if sync != 0 {
+        loop u_i in 0..(RC_THREADS as i64) {
+            let u = u_i as u64
+            let theirs = ((sync + u * 8) as *u64).*
+            if theirs > race.seen[row + u] { race.seen[row + u] = theirs }
+        }
+    }
+    rails_rc_unlock()
+}
+
+/// An acquire fence: this thread learns what its relaxed atomic reads have read.
+up fn rails_race_fence_in() {
+    if !rails_race || !race.ready { return }
+    let row = rails_me * RC_THREADS
+    loop u_i in 0..(RC_THREADS as i64) {
+        let u = u_i as u64
+        if race.seen[row + u] > race.clocks[row + u] { race.clocks[row + u] = race.seen[row + u] }
+    }
+}
+
+/// A release fence: what this thread knows is what its relaxed atomic writes pass on from here.
+up fn rails_race_fence_out() {
+    if !rails_race { return }
+    if !race.ready { rails_rc_init() }
+    let row = rails_me * RC_THREADS
+    loop u_i in 0..(RC_THREADS as i64) {
+        let u = u_i as u64
+        race.fenced[row + u] = race.clocks[row + u]
+    }
+    race.clocks[row + rails_me] += 1
+}
+
+/// Before a thread is started: its id, its clock all the starting thread knows. A thread joined has
+/// its id given out again, its count going on from where that thread's stopped. With 64 threads that
+/// are not joined there is none left: races are checked no more, which the report says, and the
+/// thread gets the id `RC_THREADS`.
 up fn rails_race_spawn() -> u64 {
     if !rails_race { return RC_THREADS }
     if !race.ready { rails_rc_init() }
     rails_rc_lock()
-    let t = race.next
-    if t < RC_THREADS { race.next += 1 }
+    var t = race.next
+    if race.free_count > 0 {
+        race.free_count -= 1
+        t = race.free[race.free_count]
+    } else if t < RC_THREADS {
+        race.next += 1
+    } else if rails_race {
+        rails_race = false
+        say("rails note: races once 64 threads were there at once\n", -1)
+    }
     rails_rc_unlock()
     if t >= RC_THREADS { return RC_THREADS }
     let from = rails_me * RC_THREADS
+    let count = race.clocks[t * RC_THREADS + t] + 1
     loop u_i in 0..(RC_THREADS as i64) {
         let u = u_i as u64
         race.clocks[t * RC_THREADS + u] = race.clocks[from + u]
+        race.fenced[t * RC_THREADS + u] = 0
+        race.seen[t * RC_THREADS + u] = 0
     }
-    race.clocks[t * RC_THREADS + t] = 1
+    race.clocks[t * RC_THREADS + t] = count
     race.clocks[from + rails_me] += 1
     return t
 }
@@ -921,7 +1033,14 @@ up fn rails_race_started(t: u64) {
 
 /// The handle of thread `t`, for its join.
 up fn rails_race_spawned(handle: u64, t: u64) {
-    if t < RC_THREADS { race.handles[t] = handle }
+    if t >= RC_THREADS { return }
+    // Windows gives a closed handle's number out again: another thread's of this number is one the
+    // program closed without a join.
+    loop u_i in 1..(RC_THREADS as i64) {
+        let u = u_i as u64
+        if race.handles[u] == handle { race.handles[u] = 0 }
+    }
+    race.handles[t] = handle
 }
 
 /// After a join: this thread learns all the thread joined knew when it ended.
@@ -937,6 +1056,10 @@ up fn rails_race_joined(handle: u64) {
                 if theirs > race.clocks[row + u] { race.clocks[row + u] = theirs }
             }
             race.handles[t] = 0
+            rails_rc_lock()
+            race.free[race.free_count] = t
+            race.free_count += 1
+            rails_rc_unlock()
             return
         }
     }
@@ -958,6 +1081,7 @@ up fn rails_leaks() {
         }
     }
     if left > 0 {
+        rails_first()
         say("rails compiled: the program returns from `main` without joining ", -1)
         say("", left)
         say(if left == 1 { " thread it started\n" } else { " threads it started\n" }, -1)
@@ -977,7 +1101,7 @@ up fn rails_leaks() {
     }
 }
 
-// The race shadow of the 8 bytes holding `a`: 16 bytes, its last write then its last read, or 0
+// The race shadow of the 8 bytes holding `a`: 32 bytes, its last write then two reads, or 0
 // where `a` is in neither the heap nor the program's data.
 fn rails_rc_cell(a: u64) -> u64 {
     if race.heap_shadow != 0 && a >= shadowed.base && shadowed.base != 0 {
@@ -989,16 +1113,17 @@ fn rails_rc_cell(a: u64) -> u64 {
                 rails_rc_unlock()
                 if off >= race.heap_committed { return 0 }
             }
-            return race.heap_shadow + (off >> 3) * 16
+            return race.heap_shadow + (off >> 3) * 32
         }
     }
     if a >= race.image_lo && a < race.image_hi {
-        return race.image_shadow + ((a - race.image_lo) >> 3) * 16
+        return race.image_shadow + ((a - race.image_lo) >> 3) * 32
     }
     return 0
 }
 
 fn rails_rc_report(writes: bool, other: u64, they_wrote: bool) {
+    rails_first()
     say("rails compiled: the program ", -1)
     say(if writes { "writes" } else { "reads" }, -1)
     say(" memory that ", -1)
@@ -1030,17 +1155,23 @@ fn rails_check_race(a: u64, n: u64, writes: u64) {
     }
     let now = (me << 56) | race.clocks[row + me]
     if writes != 0 {
-        let r = ((cell + 8) as *u64).*
-        if r != 0 {
+        loop k in 1..3 {
+            let r = ((cell + k as u64 * 8) as *u64).*
             let rt = r >> 56
-            if rt != me && (r & RC_COUNT) > race.clocks[row + rt] {
+            if r != 0 && rt != me && (r & RC_COUNT) > race.clocks[row + rt] {
                 rails_rc_report(true, rt, false)
             }
         }
         (cell as *u64).* = now
-    } else {
-        ((cell + 8) as *u64).* = now
+        return
     }
+    // In place of this thread's own read, or of one this comes after, whose thread would race with a
+    // write this one is ordered before as well. Two are kept: `x += 1` reads before it writes, and must
+    // not lose what another thread read.
+    let r = ((cell + 8) as *u64).*
+    let rt = r >> 56
+    let first = r == 0 || rt == me || (r & RC_COUNT) <= race.clocks[row + rt]
+    ((cell + (if first { 8 as u64 } else { 16 as u64 })) as *u64).* = now
 }
 
 // ------------------------------------------------------------------ rails native: the page heap
@@ -1156,6 +1287,7 @@ extern fn rails_on_fault(info: *u8) -> i32 {
     let at = i as u64
     let user = g_word(at, 2).*
     let size = g_word(at, 3).*
+    rails_first()
     say("rails native: the program ", -1)
     say(if kind == 1 { "writes" } else { "reads" }, -1)
     say(" byte ", (addr as i64) - (user as i64))
@@ -1248,6 +1380,7 @@ fn guard_free(ptr: ^u8, size: u64) {
     let i = g_region(p)
     if i < 0 {
         g_unlock()
+        rails_first()
         say("rails native: the program frees an address no heap block starts at\n", -1)
         trace.stop(3)
     }
@@ -1256,12 +1389,14 @@ fn guard_free(ptr: ^u8, size: u64) {
     let n = g_word(at, 3).*
     if g_word(at, 4).* == R_FREED {
         g_unlock()
+        rails_first()
         say("rails native: the program frees a heap block of ", n as i64)
         say(" bytes a second time\n", -1)
         trace.stop(3)
     }
     if p != user {
         g_unlock()
+        rails_first()
         say("rails native: the program frees an address ", (p as i64) - (user as i64))
         say(" bytes into a heap block of ", n as i64)
         say(" bytes, not its start\n", -1)
@@ -1269,6 +1404,7 @@ fn guard_free(ptr: ^u8, size: u64) {
     }
     if size != NO_SIZE && size != n && !(n == 1 && size == 0) {
         g_unlock()
+        rails_first()
         say("rails native: the program frees a heap block of ", n as i64)
         say(" bytes as one of ", size as i64)
         say(" bytes\n", -1)
@@ -1297,9 +1433,10 @@ up fn heap_alloc(bytes: u64) -> ^u8 {
     if p == null {
         return out_of_memory("out of memory: the heap could not give the bytes asked for")
     }
-    // Zeroed, as `heap_alloc` promises: its bytes are written.
+    // Zeroed, as `heap_alloc` promises, where a block was before too: its bytes are written.
     if rails_compiled {
         rails_sh_set(p as u64, bytes, SH_WRITTEN)
+        zero_bytes(p, bytes as i64)
     }
     return p
 }
@@ -1313,6 +1450,7 @@ up fn heap_realloc(ptr: ?^u8, bytes: u64) -> ^u8 {
     }
     if rails_compiled {
         rails_sh_set(p as u64, bytes, SH_WRITTEN)
+        zero_bytes(p, bytes as i64)
     }
     if ptr != null && is_allocation(ptr) {
         let old = guard_size(ptr)

@@ -1,0 +1,1283 @@
+//! One character's place in a graph.
+//!
+//!     var run = run.Run.new(alloc, &person)
+//!     let went = run.step(&drive, dt)                         // `drive` is the game's record that the graph was bound to
+//!     place = place.mul(went.by)                              // where the character is
+//!     var told = run.events()
+//!     loop e in told { ... }                                  // each mark that the step passed
+//!     run.pose(&out)                                          // if it is seen; on any thread, once `step` is done
+//!
+//!     run.play(action, wave, run.Playing { fade: 0.15 })      // `person.slot("action")`, `person.clip("wave")`
+//!
+//! **A step is cut where something changes.** A clip that ends, a part of it that is reached, a span that begins: the state is
+//! changed at that time, and what is left of the step is the next one's. So `after 0.8` is neither missed nor late at any frame
+//! rate. A step makes no more changes than the graph has states (`Went.stuck`), so none is without end.
+//!
+//! **All that a step goes by is a row of numbers.** `save` writes them and `load` puts them back, for a rollback or a saved
+//! game: the same steps after that are the same to the last bit. What `pose` carries over from pose to pose is not in it, since
+//! that is looks: after `load` a character goes on from what was seen last.
+//!
+//! What has no weight is not posed, and its marks are not told; its time goes on. Marks of clips in step are those of the one
+//! that leads.
+
+use std.math
+use std.mem
+use std.reflect
+use std.vec
+use kit.math.quat
+use kit.math.trs
+use kit.anim.clip
+use kit.anim.clip.sync
+use kit.anim.graph
+use kit.anim.graph.trace
+use kit.anim.player
+use kit.anim.pose
+use kit.anim.pose.inertia
+use kit.anim.pose.mix
+use kit.anim.pose.space
+use kit.anim.rig
+use kit.anim.value
+use kit.anim.value.marker
+
+// Times nearer than this are one: a sum of steps is not to miss the end that it was cut for.
+let NEAR: f64 = 1e-9
+assert(sizeof(inertia.Pace) == (graph.FIRST - graph.PACE) * 8)
+
+// A clip that was on in a part of the last step: how, how much of it, how long after the step began, and how many of its
+// seconds to one.
+type Heard = { unit: i32, clip: i32, step: value.Step, weight: f32, since: f64, rate: f64 }
+
+up type Run = {
+    of: *graph.Bound,
+    /// Written to at each change.
+    trace: ?*trace.Trace = null,
+    words: []f64,
+    groups: []sync.Group,
+    heard: vec.Vec[Heard],
+    // What only poses need: those worked on, what is carried over at a change, and for each of these how long the next change
+    // is, below 0 for none, and at which pose it was seen last.
+    room: pose.Poses,
+    turns: mix.Room,
+    carries: []inertia.Inertia,
+    next: []f64,
+    seen: []i64,
+    count: i64 = 1,
+    // Seconds since the last pose.
+    since: f64 = 0.0,
+    alloc: mem.Allocator,
+}
+
+/// What a step did.
+up type Went = {
+    /// Where to move the character by, as it had things where it stood.
+    by: trs.Trs[f64],
+    /// How many states, ways and slots changed.
+    changes: i64,
+    /// It came to as many changes as there may be in one step and made no more: states of no length lead to each other.
+    stuck: bool,
+}
+
+up fn Run.new(alloc: mem.Allocator, of: *graph.Bound) -> Run {
+    let groups = mem.alloc_array[sync.Group](alloc, math.max(of.groups.len, 1))
+    loop i in 0..of.groups.len { groups[i] = of.groups[i].twin(alloc) }
+    let n = of.carries as i64
+    let carries = mem.alloc_array[inertia.Inertia](alloc, math.max(n, 1))
+    loop i in 0..n { carries[i] = inertia.Inertia.new(alloc, of.rig) }
+    var heard = vec.Vec.new[Heard](alloc)
+    heard.reserve(of.units.len)
+    return Run {
+        of, words: rig.many(alloc, of.words as i64, 0.0), groups: groups[0..of.groups.len], heard, room: pose.Poses.new(alloc, of.rig, of.poses as i64), turns: mix.Room.new(alloc, of.rig),
+        carries: carries[0..n], next: rig.many(alloc, n, -1.0), seen: rig.many(alloc, n, 0), alloc,
+    }
+}
+up fn Run.free(r: *Run) {
+    let a = r.alloc
+    mem.free_array(a, r.words.ptr, math.max(r.words.len, 1))
+    loop i in 0..r.groups.len { mem.free_array(a, r.groups[i].weights.ptr, math.max(r.groups[i].weights.len, 1)) }
+    mem.free_array(a, r.groups.ptr, math.max(r.groups.len, 1))
+    r.heard.free()
+    r.room.free(a)
+    r.turns.free(a)
+    loop i in 0..r.carries.len { r.carries[i].free(a) }
+    mem.free_array(a, r.carries.ptr, math.max(r.carries.len, 1))
+    mem.free_array(a, r.next.ptr, math.max(r.next.len, 1))
+    mem.free_array(a, r.seen.ptr, math.max(r.seen.len, 1))
+}
+
+// ---------------------------------------------------------------------------
+// The words
+// ---------------------------------------------------------------------------
+
+// Of a clip.
+let TIME: i64 = 0
+let ON: i64 = 1
+// Of a line or plane: where it is, and its group.
+let AT: i64 = 0
+let PLACE: i64 = 2
+let LEADER: i64 = 3
+let STEPPED: i64 = 4
+// Of a machine and a pick: which of its children, and since when.
+let NOW: i64 = 0
+let SINCE: i64 = 1
+// Of a slot: its clip, which begins with `TIME` and `ON`; its number and speed, and whether it goes round; how much of it is
+// seen, how fast that changes, and how long it comes and goes.
+let CLIP: i64 = 2
+let SPEED: i64 = 3
+let ROUND: i64 = 4
+let SHARE: i64 = 5
+let RATE: i64 = 6
+let FADE: i64 = 7
+
+fn Run.value(r: *Run, x: graph.Read) -> f64 { return if x.word < 0 { x.fixed as f64 } else { r.words[x.word as i64] } }
+
+// The pace lies in the words, so that it is kept and put back with them.
+fn Run.pace(r: *Run) -> *inertia.Pace { return ^r.words[graph.PACE] as *inertia.Pace }
+
+fn Run.shares(r: *Run, u: *graph.Unit) -> space.Share {
+    let w = u.word as i64
+    if u.sort == graph.Sort.Line { return r.of.lines[u.table as i64].at(r.words[w] as f32) }
+    return r.of.planes[u.table as i64].at([r.words[w] as f32, r.words[w + 1] as f32])
+}
+fn part_of(s: *space.Share, i: i64) -> f32 {
+    var out = 0.0 as f32
+    loop k in 0..3 { if s.weight[k] > 0.0 && s.point[k] as i64 == i { out += s.weight[k] } }
+    return out
+}
+fn heaviest(s: *space.Share) -> i64 {
+    var k = 0
+    loop i in 1..3 { if s.weight[i] > s.weight[k] { k = i } }
+    return s.point[k] as i64
+}
+
+// How much each of a mix has; where none has anything all is the first's.
+fn Run.sum(r: *Run, u: *graph.Unit) -> f64 {
+    var sum = 0.0
+    loop i in 0..u.kids as i64 { sum += math.max(r.value(r.of.kids[u.kid as i64 + i].read), 0.0) }
+    return sum
+}
+fn Run.part(r: *Run, u: *graph.Unit, i: i64, sum: f64) -> f64 {
+    if !(sum > 0.0) { return if i == 0 { 1.0 } else { 0.0 } }
+    return math.max(r.value(r.of.kids[u.kid as i64 + i].read), 0.0) / sum
+}
+
+// A line's or plane's group as its words have it, with the weights of now.
+fn Run.group(r: *Run, u: *graph.Unit) -> *sync.Group {
+    let g = &r.groups[u.group as i64]
+    let w = u.word as i64
+    g.share(r.shares(u))
+    g.at = r.words[w + PLACE]
+    g.leader = r.words[w + LEADER] as i64
+    g.begun = r.words[w + STEPPED] != 0.0
+    return g
+}
+
+// ---------------------------------------------------------------------------
+// What leads: the clip by which a state's time is told
+// ---------------------------------------------------------------------------
+
+// The unit that has it, -1 for none: of several the one with most weight, of a stack its base.
+fn Run.leading(r: *Run, from: i32) -> i32 {
+    var at = from
+    loop at >= 0 {
+        let u = &r.of.units[at as i64]
+        let w = u.word as i64
+        var kid = 0
+        match u.sort {
+            Clip | Scrub => { return at }
+            Line | Plane => {
+                if u.group >= 0 { return at }
+                kid = heaviest(&r.shares(u))
+            }
+            Mix => { loop i in 1..u.kids as i64 { if r.value(r.of.kids[u.kid as i64 + i].read) > r.value(r.of.kids[u.kid as i64 + kid].read) { kid = i } } }
+            Pick | Machine => { kid = r.words[w + NOW] as i64 }
+            Slot => { if r.words[w + CLIP] >= 0.0 || u.kids == 0 { return at } }
+            Stack | Keep => {}
+        }
+        at = r.of.kids[u.kid as i64 + kid].unit
+    }
+    return -1
+}
+
+// A clip's time, counted on over its rounds, its length and speed, and whether it ends.
+type Told = { clip: ?*clip.Clip, time: f64 = 0.0, speed: f64 = 0.0, ends: bool = false }
+
+fn Run.told(r: *Run, at: i32) -> Told {
+    if at < 0 { return Told { clip: null } }
+    let u = &r.of.units[at as i64]
+    let w = u.word as i64
+    match u.sort {
+        Clip => { return Told { clip: r.of.clips[u.clip as i64], time: r.words[w + TIME], speed: r.value(u.read[0]), ends: !u.round } }
+        Scrub => {
+            let c = r.of.clips[u.clip as i64]
+            return Told { clip: c, time: math.clamp(r.value(u.read[0]), 0.0, 1.0) * c.long }
+        }
+        Slot => {
+            if r.words[w + CLIP] < 0.0 { return Told { clip: null } }
+            return Told { clip: r.of.clips[r.words[w + CLIP] as i64], time: r.words[w + TIME], speed: r.words[w + SPEED], ends: r.words[w + ROUND] == 0.0 }
+        }
+        _ => {
+            let g = r.group(u)
+            return Told { clip: g.clips[g.leader], time: g.time_of(g.leader, g.at), speed: 1.0 }
+        }
+    }
+}
+
+// How many seconds until the clip that leads is at a time.
+fn Run.seconds_to(r: *Run, at: i32, t: *Told, time: f64) -> f64 {
+    if time <= t.time + NEAR { return math.INF }
+    let u = &r.of.units[at as i64]
+    if u.group >= 0 {
+        let g = r.group(u)
+        return g.until(g.place_of(g.leader, time))
+    }
+    return if t.speed > 0.0 { (time - t.time) / t.speed } else { math.INF }
+}
+
+// ---------------------------------------------------------------------------
+// Conditions
+// ---------------------------------------------------------------------------
+
+fn in_span(t: *Told, name: str) -> bool {
+    let c = t.clip
+    if c == null { return false }
+    let at = if t.ends { t.time } else { value.Wrap.Round.place(t.time + NEAR, c.long) }
+    loop m in c.markers { if m.long > 0.0 && m.name == name && at + NEAR >= m.at && at + NEAR < m.at + m.long { return true } }
+    return false
+}
+
+fn Run.holds(r: *Run, check: [2]i32, t: *Told, since: f64) -> bool {
+    // A yes is a bit, the last the lowest.
+    var bits = 0 as u64
+    loop i in check[0] as i64..check[1] as i64 {
+        let c = &r.of.checks[i]
+        if c.act == graph.Act.Not {
+            bits ^= 1
+            continue
+        }
+        if c.act == graph.Act.And || c.act == graph.Act.Or {
+            bits = if c.act == graph.Act.And { (bits >> 1) & (bits | ~(1 as u64)) } else { (bits >> 1) | (bits & 1) }
+            continue
+        }
+        let is = match c.act {
+            Compare => {
+                // The game's numbers are `f32`, and so is what they are held against.
+                let (x, y) = (r.words[c.word as i64] as f32, c.number as f32)
+                match c.op { Below => x < y AtMost => x <= y Above => x > y AtLeast => x >= y Equal => x == y Other => x != y }
+            }
+            Is => ((c.of >> (r.words[c.word as i64] as u64)) & 1) == 1
+            Rises => r.words[c.word as i64] <= c.number + NEAR
+            Finished => {
+                let x = t.clip
+                x != null && t.ends && t.time >= x.long - NEAR
+            }
+            After => {
+                let x = t.clip
+                x != null && t.time >= x.long * c.number - NEAR
+            }
+            In => in_span(t, c.name)
+            _ => since >= c.number - NEAR
+        }
+        bits = (bits << 1) | (if is { 1 } else { 0 })
+    }
+    return (bits & 1) == 1
+}
+
+// How long until one of the pieces of a condition may turn.
+fn Run.turns_in(r: *Run, check: [2]i32, at: i32, t: *Told, since: f64) -> f64 {
+    var out = math.INF
+    let clip = t.clip
+    loop i in check[0] as i64..check[1] as i64 {
+        let c = &r.of.checks[i]
+        match c.act {
+            Rises => { if r.words[c.word as i64] <= c.number { out = math.min(out, c.number - r.words[c.word as i64] + 2.0 * NEAR) } }
+            For => { if since < c.number - NEAR { out = math.min(out, c.number - since) } }
+            Finished => { if clip != null && t.ends { out = math.min(out, r.seconds_to(at, t, clip.long)) } }
+            After => { if clip != null { out = math.min(out, r.seconds_to(at, t, clip.long * c.number)) } }
+            In => {
+                if clip == null || !(clip.long > 0.0) { continue }
+                let round = if t.ends { 0.0 } else { clip.long * math.floor((t.time + NEAR) / clip.long) }
+                loop m in clip.markers {
+                    if !(m.long > 0.0) || m.name != c.name { continue }
+                    loop edge in [m.at, m.at + m.long][..] {
+                        // This round's, or the next one's.
+                        let time = if t.ends || edge + round > t.time + NEAR { edge + round } else { edge + round + clip.long }
+                        out = math.min(out, r.seconds_to(at, t, time))
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Changes
+// ---------------------------------------------------------------------------
+
+// A unit shows something else from now on: the pose and the pace go over in so many seconds.
+fn Run.change(r: *Run, u: *graph.Unit, at: i32, from: i64, to: i64, out: i64, fade: f64) {
+    if u.carry >= 0 { r.next[u.carry as i64] = fade }
+    if u.leads { r.pace().change(fade) }
+    let t = r.trace
+    if t != null { t.put(trace.Change { time: t.time, unit: at, from: from as i32, to: to as i32, out: out as i32 }, r.words) }
+}
+
+// By chance, but not the last one. What falls goes by how many throws there have been, and so the same way after `load`.
+fn Run.throw(r: *Run, u: *graph.Unit, last: i64) -> i64 {
+    var sum = 0.0
+    loop i in 0..u.kids as i64 { if i != last || u.kids == 1 { sum += r.of.kids[u.kid as i64 + i].read.fixed as f64 } }
+    let n = r.words[graph.THROWS]
+    r.words[graph.THROWS] = n + 1.0
+    // One step of a well mixed row of numbers.
+    var x = (n as i64 as u64 + 1) *% 0x9E3779B97F4A7C15
+    x = (x ^ (x >> 30)) *% 0xBF58476D1CE4E5B9
+    x = (x ^ (x >> 27)) *% 0x94D049BB133111EB
+    x ^= x >> 31
+    var left = (x >> 11) as f64 * (1.0 / 9007199254740992.0) * sum
+    var out = 0
+    loop i in 0..u.kids as i64 {
+        if i == last && u.kids > 1 { continue }
+        out = i
+        left -= r.of.kids[u.kid as i64 + i].read.fixed as f64
+        if left < 0.0 { break }
+    }
+    return out
+}
+
+// Which way a pick by numbers goes: the first that holds, or else the one it has.
+fn Run.way(r: *Run, u: *graph.Unit) -> i64 {
+    var none = Told { clip: null }
+    loop i in 0..u.kids as i64 {
+        let k = &r.of.kids[u.kid as i64 + i]
+        if k.check[0] == k.check[1] || r.holds(k.check, &none, 0.0) { return i }
+    }
+    return r.words[u.word as i64 + NOW] as i64
+}
+
+fn Run.press_used(r: *Run, check: [2]i32) {
+    loop i in check[0] as i64..check[1] as i64 { if r.of.checks[i].act == graph.Act.Rises { r.words[r.of.checks[i].word as i64] = math.INF } }
+}
+
+// Everything goes by the units that something hangs on now, from the root down.
+snode walks {
+    // From its beginning, or where `part` is not below 0 at that part of its clip.
+    fn Run.enter(r: *Run, at: i32, part: f64) {
+        if at < 0 { return }
+        let u = &r.of.units[at as i64]
+        let w = u.word as i64
+        match u.sort {
+            Clip => {
+                r.words[w + TIME] = math.max(part, 0.0) * r.of.clips[u.clip as i64].long
+                r.words[w + ON] = 0.0
+            }
+            Scrub => {}
+            Line | Plane => {
+                r.words[w + AT] = r.value(u.read[0])
+                r.words[w + AT + 1] = r.value(u.read[1])
+                if u.group >= 0 {
+                    let g = r.group(u)
+                    let lead = heaviest(&r.shares(u))
+                    r.words[w + PLACE] = if part < 0.0 { 0.0 } else { g.place_of(lead, part * g.clips[lead].long) }
+                    r.words[w + LEADER] = lead as f64
+                    r.words[w + STEPPED] = 0.0
+                    return
+                }
+                loop i in 0..u.kids as i64 { r.enter(r.of.kids[u.kid as i64 + i].unit, part) }
+            }
+            Pick => {
+                r.words[w + NOW] = if u.chance { r.throw(u, r.words[w + NOW] as i64) as f64 } else { r.way(u) as f64 }
+                r.enter(r.of.kids[u.kid as i64 + r.words[w + NOW] as i64].unit, part)
+            }
+            Machine => {
+                r.words[w + NOW] = 0.0
+                r.words[w + SINCE] = 0.0
+                r.enter(r.of.kids[u.kid as i64].unit, part)
+            }
+            // What code plays there goes on.
+            Mix | Stack | Slot | Keep => { loop i in 0..u.kids as i64 { r.enter(r.of.kids[u.kid as i64 + i].unit, part) } }
+        }
+    }
+
+    // Makes the first change that is due, from the root down. Whether there was one.
+    fn Run.settle(r: *Run, at: i32) -> bool {
+        if at < 0 { return false }
+        let u = &r.of.units[at as i64]
+        let w = u.word as i64
+        match u.sort {
+            Clip | Scrub => { return false }
+            Machine => {
+                let now = r.words[w + NOW] as i64
+                let state = &r.of.kids[u.kid as i64 + now]
+                let since = r.words[w + SINCE]
+                if state.out[0] < state.out[1] && since >= state.hold - NEAR {
+                    var (told, asked) = (Told { clip: null }, false)
+                    loop i in state.out[0] as i64..state.out[1] as i64 {
+                        let o = &r.of.outs[i]
+                        if o.clip && !asked {
+                            told = r.told(r.leading(state.unit))
+                            asked = true
+                        }
+                        if !r.holds(o.check, &told, since) { continue }
+                        let c = told.clip
+                        let part = match o.start {
+                            Beginning => -1.0
+                            At(x) => x
+                            Same => { if c != null && c.long > 0.0 { told.time / c.long - math.floor(told.time / c.long) } else { -1.0 } }
+                        }
+                        r.change(u, at, now, o.to as i64, i, o.fade)
+                        r.press_used(o.check)
+                        r.words[w + NOW] = o.to as f64
+                        r.words[w + SINCE] = 0.0
+                        r.enter(r.of.kids[(u.kid + o.to) as i64].unit, part)
+                        return true
+                    }
+                }
+                return r.settle(state.unit)
+            }
+            Pick => {
+                let now = r.words[w + NOW] as i64
+                let kid = r.of.kids[u.kid as i64 + now].unit
+                var (to, due) = (now, false)
+                if !u.chance {
+                    to = r.way(u)
+                    due = to != now
+                } else if u.again {
+                    let told = r.told(r.leading(kid))
+                    let c = told.clip
+                    if c != null && c.long > 0.0 && told.ends && told.time >= c.long - NEAR {
+                        to = r.throw(u, now)
+                        due = true
+                    }
+                }
+                if !due { return r.settle(kid) }
+                r.change(u, at, now, to, -1, u.fade)
+                r.words[w + NOW] = to as f64
+                r.enter(r.of.kids[u.kid as i64 + to].unit, -1.0)
+                return true
+            }
+            Slot => {
+                if r.words[w + CLIP] >= 0.0 && r.words[w + ROUND] == 0.0 && r.words[w + RATE] >= 0.0 {
+                    let long = r.of.clips[r.words[w + CLIP] as i64].long
+                    if u.kids > 0 {
+                        if r.words[w + TIME] >= long - NEAR {
+                            r.change(u, at, r.words[w + CLIP] as i64, -1, -1, r.words[w + FADE])
+                            r.words[w + CLIP] = -1.0
+                            return true
+                        }
+                    } else if (long - r.words[w + TIME]) <= r.words[w + FADE] * r.words[w + SPEED] + NEAR {
+                        // It goes out as it ends.
+                        if r.words[w + FADE] > 0.0 { r.words[w + RATE] = -1.0 / r.words[w + FADE] } else { r.words[w + CLIP] = -1.0 }
+                        return true
+                    }
+                }
+                return u.kids > 0 && r.settle(r.of.kids[u.kid as i64].unit)
+            }
+            Line | Plane | Mix | Stack | Keep => {
+                if u.group >= 0 { return false }
+                loop i in 0..u.kids as i64 { if r.settle(r.of.kids[u.kid as i64 + i].unit) { return true } }
+                return false
+            }
+        }
+    }
+
+    // How many seconds until something may be due.
+    fn Run.until(r: *Run, at: i32) -> f64 {
+        if at < 0 { return math.INF }
+        let u = &r.of.units[at as i64]
+        let w = u.word as i64
+        var out = math.INF
+        match u.sort {
+            Clip | Scrub => {}
+            Machine => {
+                let state = &r.of.kids[u.kid as i64 + r.words[w + NOW] as i64]
+                let since = r.words[w + SINCE]
+                if state.out[0] < state.out[1] {
+                    var (lead, told) = (-1 as i32, Told { clip: null })
+                    if since < state.hold - NEAR { out = state.hold - since }
+                    loop i in state.out[0] as i64..state.out[1] as i64 {
+                        let o = &r.of.outs[i]
+                        if !o.timed { continue }
+                        if o.clip && lead < 0 {
+                            lead = r.leading(state.unit)
+                            told = r.told(lead)
+                        }
+                        out = math.min(out, r.turns_in(o.check, lead, &told, since))
+                    }
+                }
+                out = math.min(out, r.until(state.unit))
+            }
+            Pick => {
+                let kid = r.of.kids[u.kid as i64 + r.words[w + NOW] as i64].unit
+                if u.again {
+                    let lead = r.leading(kid)
+                    var told = r.told(lead)
+                    let c = told.clip
+                    if c != null && told.ends { out = r.seconds_to(lead, &told, c.long) }
+                }
+                out = math.min(out, r.until(kid))
+            }
+            Slot => {
+                if r.words[w + CLIP] >= 0.0 && r.words[w + SPEED] > 0.0 && r.words[w + ROUND] == 0.0 && r.words[w + RATE] >= 0.0 {
+                    let left = (r.of.clips[r.words[w + CLIP] as i64].long - r.words[w + TIME]) / r.words[w + SPEED] - if u.kids > 0 { 0.0 } else { r.words[w + FADE] }
+                    out = math.max(left, 0.0)
+                }
+                if u.kids > 0 { out = math.min(out, r.until(r.of.kids[u.kid as i64].unit)) }
+            }
+            Line | Plane | Mix | Stack | Keep => { if u.group < 0 { loop i in 0..u.kids as i64 { out = math.min(out, r.until(r.of.kids[u.kid as i64 + i].unit)) } } }
+        }
+        return out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Going on
+// ---------------------------------------------------------------------------
+
+fn Run.hear(r: *Run, h: Heard) {
+    if !(h.weight > 0.0) || r.of.clips[h.clip as i64].markers.len == 0 { return }
+    // What goes on from an earlier part of this step is one with it.
+    loop x in 0..r.heard.len {
+        let b = &r.heard.slice()[x]
+        if b.unit == h.unit && b.clip == h.clip && b.step.to == h.step.from && !h.step.first {
+            b.step.to = h.step.to
+            b.weight = h.weight
+            return
+        }
+    }
+    r.heard.push(h)
+}
+
+// How much of a row is seen: a slot with nothing below it as far as what plays there has come in.
+fn Run.there(r: *Run, unit: i32) -> f64 {
+    if unit < 0 { return 0.0 }
+    let u = &r.of.units[unit as i64]
+    if u.sort != graph.Sort.Slot || u.kids > 0 { return 1.0 }
+    let w = u.word as i64
+    if r.words[w + CLIP] < 0.0 { return 0.0 }
+    let x = r.words[w + SHARE]
+    return x * x * (3.0 - 2.0 * x)
+}
+
+// The parts of several motions, by weight.
+type Sum = { at: [3]f64 = [0.0; 3], spin: [3]f64 = [0.0; 3] }
+fn Sum.add(s: *Sum, by: trs.Trs[f64], w: f64) {
+    s.at += by.at * w
+    s.spin += by.turn.log() * w
+}
+fn Sum.whole(s: *Sum) -> trs.Trs[f64] { return trs.Trs[f64] { at: s.at, turn: quat.Quat.exp(s.spin), size: [1.0; 3] } }
+
+// On by `dt` seconds in which nothing changes, `since` seconds after the step began. What comes back is how far that led, where
+// the unit leads.
+fn Run.advance(r: *Run, at: i32, dt: f64, weight: f32, since: f64) -> trs.Trs[f64] {
+    let still = trs.Trs.still[f64]()
+    if at < 0 { return still }
+    let u = &r.of.units[at as i64]
+    let w = u.word as i64
+    // A clip's step: where it is counted on to, and told.
+    let go = fn(r: *Run, u: *graph.Unit, at: i32, w: i64, clip: i64, speed: f64, round: bool, dt: f64, weight: f32, since: f64) -> trs.Trs[f64] {
+        let c = r.of.clips[clip]
+        let from = r.words[w + TIME]
+        var to = from + dt * speed
+        if !round { to = math.clamp(to, 0.0, c.long) }
+        let step = value.Step { from, to, first: r.words[w + ON] == 0.0, long: c.long, wrap: if round { value.Wrap.Round } else { value.Wrap.Once } }
+        r.words[w + TIME] = to
+        r.words[w + ON] = 1.0
+        r.hear(Heard { unit: at, clip: clip as i32, step, weight, since, rate: speed })
+        return if u.leads && weight > 0.0 { c.motion(step) } else { trs.Trs.still[f64]() }
+    }
+    match u.sort {
+        Clip => { return go(r, u, at, w, u.clip as i64, r.value(u.read[0]), u.round, dt, weight, since) }
+        Scrub | Keep => { return still }
+        Line | Plane => {
+            if u.group >= 0 {
+                let g = r.group(u)
+                g.step(dt)
+                r.words[w + PLACE] = g.at
+                r.words[w + LEADER] = g.leader as f64
+                r.words[w + STEPPED] = 1.0
+                let step = g.step_of(g.leader)
+                r.hear(Heard { unit: at, clip: r.of.kids[u.kid as i64 + g.leader].unit, step, weight, since, rate: if dt > 0.0 { (step.to - step.from) / dt } else { 0.0 } })
+                return if u.leads && weight > 0.0 { g.motion() } else { still }
+            }
+            var s = r.shares(u)
+            var sum = Sum {}
+            loop i in 0..u.kids as i64 {
+                let k = part_of(&s, i)
+                let by = r.advance(r.of.kids[u.kid as i64 + i].unit, dt, weight * k, since)
+                if u.leads && k > 0.0 { sum.add(by, k as f64) }
+            }
+            return if u.leads { sum.whole() } else { still }
+        }
+        Mix => {
+            let all = r.sum(u)
+            var sum = Sum {}
+            loop i in 0..u.kids as i64 {
+                let k = r.part(u, i, all)
+                let by = r.advance(r.of.kids[u.kid as i64 + i].unit, dt, weight * k as f32, since)
+                if u.leads && k > 0.0 { sum.add(by, k) }
+            }
+            return if u.leads { sum.whole() } else { still }
+        }
+        Pick | Machine => {
+            if u.sort == graph.Sort.Machine { r.words[w + SINCE] += dt }
+            return r.advance(r.of.kids[u.kid as i64 + r.words[w + NOW] as i64].unit, dt, weight, since)
+        }
+        Stack => {
+            var out = r.advance(r.of.kids[u.kid as i64].unit, dt, weight, since)
+            loop i in 1..u.kids as i64 {
+                let k = &r.of.kids[u.kid as i64 + i]
+                let much = math.clamp(r.value(k.read), 0.0, 1.0) * r.there(k.unit)
+                let by = r.advance(k.unit, dt, weight * much as f32, since)
+                // A row over the whole body takes the character with it.
+                if u.leads && much > 0.0 && k.unit >= 0 && r.of.units[k.unit as i64].leads {
+                    var sum = Sum {}
+                    sum.add(out, 1.0 - much)
+                    sum.add(by, much)
+                    out = sum.whole()
+                }
+            }
+            return out
+        }
+        Slot => {
+            var out = still
+            let plays = r.words[w + CLIP] >= 0.0
+            // What is below goes on, unheard while something plays.
+            if u.kids > 0 { out = r.advance(r.of.kids[u.kid as i64].unit, dt, if plays { 0.0 } else { weight }, since) }
+            if !plays { return out }
+            out = go(r, u, at, w, r.words[w + CLIP] as i64, r.words[w + SPEED], r.words[w + ROUND] != 0.0, dt, weight, since)
+            let rate = r.words[w + RATE]
+            if rate != 0.0 {
+                r.words[w + SHARE] = math.clamp(r.words[w + SHARE] + rate * dt, 0.0, 1.0)
+                if rate > 0.0 && r.words[w + SHARE] >= 1.0 { r.words[w + RATE] = 0.0 }
+                if rate < 0.0 && r.words[w + SHARE] <= NEAR { r.words[w + CLIP] = -1.0 }
+            }
+            return out
+        }
+    }
+}
+
+// The game's numbers, by where they lie in its record.
+fn Run.take(r: *Run, drive: ^u8) {
+    loop x in r.of.inputs {
+        let (p, w) = (^drive[x.offset], x.word as i64)
+        match x.kind {
+            Number => { r.words[w] = if x.info.size == 8 { (p as *f64).* } else { (p as *f32).* as f64 } }
+            YesNo => {
+                // The one before is beside it.
+                r.words[w + 1] = r.words[w]
+                r.words[w] = if p[0] != 0 { 1.0 } else { 0.0 }
+            }
+            Pair | Triple => { loop i in 0..x.info.len { r.words[w + i] = (p as ^f32)[i] as f64 } }
+            Choice => {
+                var tag = 0 as u64
+                loop i in 0..x.info.tag_size { tag |= (p[i] as u64) << (i * 8) as u64 }
+                let few = x.info.variants
+                var k = if tag < few.len as u64 && few[tag as i64].tag as u64 == tag { tag as i64 } else { 0 }
+                if few[k].tag as u64 != tag {
+                    let bits = (x.info.tag_size * 8) as u64
+                    loop i, v in few { if (if bits < 64 { (v.tag as u64) & (((1 as u64) << bits) - 1) } else { v.tag as u64 }) == tag { k = i } }
+                }
+                r.words[w] = k as f64
+            }
+        }
+    }
+}
+
+fn Run.on(r: *Run, drive: ^u8, dt: f64) -> Went {
+    let b = r.of
+    r.take(drive)
+    r.heard.clear()
+    let long = if dt > 0.0 && math.is_finite(dt) { dt } else { 0.0 }
+    r.since += long
+    let begun = r.words[graph.BEGUN] != 0.0
+    if !begun {
+        loop p in b.presses { r.words[p.word as i64] = math.INF }
+        loop u in b.units { if u.sort == graph.Sort.Slot && r.words[u.word as i64 + SPEED] == 0.0 { r.words[u.word as i64 + CLIP] = -1.0 } }
+    }
+    loop p in b.presses {
+        let w = b.inputs[p.input as i64].word as i64
+        if r.words[w] > 0.5 && !(r.words[w + 1] > 0.5) { r.words[p.word as i64] = 0.0 }
+    }
+    loop i in 0..b.units.len {
+        let u = &b.units[i]
+        if u.sort != graph.Sort.Line && u.sort != graph.Sort.Plane { continue }
+        loop k in 0..2 {
+            let (w, to) = (u.word as i64 + AT + k, r.value(u.read[k]))
+            if r.words[w] == to { continue }
+            r.words[w] = if u.smooth > 0.0 && begun { to + (r.words[w] - to) * math.exp2(-long / u.smooth) } else { to }
+        }
+    }
+    if !begun {
+        r.words[graph.BEGUN] = 1.0
+        r.enter(b.root, -1.0)
+    }
+    var out = trs.Trs.still[f64]()
+    var (left, since, changes, stuck) = (long, 0.0, 0, false)
+    loop {
+        loop !stuck && r.settle(b.root) {
+            changes += 1
+            if changes >= b.most as i64 { stuck = true }
+        }
+        if !(left > 0.0) { break }
+        let next = if stuck { left } else { math.min(left, math.max(r.until(b.root), NEAR)) }
+        // The last part is what is left, to the bit.
+        let part = if left - next < NEAR { left } else { next }
+        out = out.mul(r.pace().on(r.advance(b.root, part, 1.0, since), part))
+        loop p in b.presses { r.words[p.word as i64] += part }
+        let t = r.trace
+        if t != null { t.time += part }
+        since += part
+        left -= part
+    }
+    out.turn = out.turn.normalize()
+    return Went { by: out, changes, stuck }
+}
+
+/// On by `dt` seconds with the numbers that `drive` has now. It must be of the type that the graph was bound to. By no time,
+/// what the numbers ask for is done all the same.
+up fn Run.step[D](r: *Run, drive: *D, dt: f64) -> Went {
+    assert(type_info(D) == r.of.drive)
+    return r.on(drive as ^u8, dt)
+}
+
+// ---------------------------------------------------------------------------
+// The pose
+// ---------------------------------------------------------------------------
+
+fn Run.carry(r: *Run, u: *graph.Unit, out: *pose.Pose, dt: f64) {
+    let i = u.carry as i64
+    let c = &r.carries[i]
+    // One that was not seen in the last pose has nothing to carry on.
+    if r.seen[i] != r.count - 1 { c.forget() }
+    r.seen[i] = r.count
+    if r.next[i] >= 0.0 {
+        c.change(r.next[i])
+        r.next[i] = -1.0
+    }
+    c.apply(out, dt, null)
+}
+
+fn Run.draw(r: *Run, at: i32, out: *pose.Pose, dt: f64) {
+    if at < 0 {
+        out.rest(r.of.rig)
+        return
+    }
+    let u = &r.of.units[at as i64]
+    let w = u.word as i64
+    match u.sort {
+        Clip => {
+            let c = r.of.clips[u.clip as i64]
+            c.pose(if u.round { value.Wrap.Round.place(r.words[w + TIME], c.long) } else { r.words[w + TIME] }, out)
+        }
+        Scrub => {
+            let c = r.of.clips[u.clip as i64]
+            c.pose(math.clamp(r.value(u.read[0]), 0.0, 1.0) * c.long, out)
+        }
+        Line | Plane | Mix => {
+            let used = r.room.used
+            let mine = r.room.take()
+            mine.count = out.count
+            if u.group >= 0 {
+                r.group(u).pose(mine, out)
+                r.room.back(used)
+                return
+            }
+            var s = if u.sort == graph.Sort.Mix { space.Share { point: [0; 3], weight: [0.0; 3] } } else { r.shares(u) }
+            let all = if u.sort == graph.Sort.Mix { r.sum(u) } else { 0.0 }
+            var so_far = 0.0 as f32
+            loop i in 0..u.kids as i64 {
+                let k = if u.sort == graph.Sort.Mix { r.part(u, i, all) as f32 } else { part_of(&s, i) }
+                if !(k > 0.0) { continue }
+                so_far += k
+                if so_far == k { r.draw(r.of.kids[u.kid as i64 + i].unit, out, dt) } else {
+                    r.draw(r.of.kids[u.kid as i64 + i].unit, mine, dt)
+                    mix.blend(out, mine, k / so_far, null, out)
+                }
+            }
+            r.room.back(used)
+        }
+        Pick | Machine => {
+            r.draw(r.of.kids[u.kid as i64 + r.words[w + NOW] as i64].unit, out, dt)
+            r.carry(u, out, dt)
+        }
+        Slot => {
+            if r.words[w + CLIP] >= 0.0 { r.of.clips[r.words[w + CLIP] as i64].pose(r.words[w + TIME], out) } else { r.draw(if u.kids > 0 { r.of.kids[u.kid as i64].unit } else { -1 }, out, dt) }
+            r.carry(u, out, dt)
+        }
+        Stack | Keep => {
+            r.draw(r.of.kids[u.kid as i64].unit, out, dt)
+            loop i in 1..u.kids as i64 {
+                let k = &r.of.kids[u.kid as i64 + i]
+                let much = (math.clamp(r.value(k.read), 0.0, 1.0) * r.there(k.unit)) as f32
+                if !(much > 0.0) { continue }
+                let used = r.room.used
+                let mine = r.room.take()
+                mine.count = out.count
+                r.draw(k.unit, mine, dt)
+                match k.lay {
+                    Over => { mix.blend(out, mine, much, k.mask, out) }
+                    OverInModel => { mix.blend_in_model(r.of.rig, out, mine, much, k.mask, &r.turns, out) }
+                    Add => { mix.add(out, mine, much, k.mask, out) }
+                    AddInModel => { mix.add_in_model(r.of.rig, out, mine, much, k.mask, &r.turns, out) }
+                }
+                r.room.back(used)
+            }
+        }
+    }
+}
+
+/// The pose of where the run is, as many joints as the pose's `count` says. Once for each time that it is shown, after any
+/// number of steps. Before the first step it is at rest.
+up fn Run.pose(r: *Run, out: *pose.Pose) {
+    let dt = r.since
+    r.since = 0.0
+    r.count += 1
+    r.draw(if r.words[graph.BEGUN] != 0.0 { r.of.root } else { -1 }, out, dt)
+}
+
+// ---------------------------------------------------------------------------
+// What was passed
+// ---------------------------------------------------------------------------
+
+/// A mark that the last step passed, of which clip, how much of that was seen, and how many seconds after the step began.
+up type Event = { event: marker.Event, clip: *clip.Clip, weight: f32, after: f64 }
+
+/// A walk over the marks that the last step passed, clip by clip. None is lost, however long the step was or whatever changed
+/// in it.
+up type Events = { run: *Run, next: i64, marks: marker.Passed }
+
+up fn Run.events(r: *Run) -> Events {
+    let none: ?^marker.Marker = null
+    return Events { run: r, next: 0, marks: marker.passed(mem.view(none, 0), value.Step { from: 0.0, to: 0.0, long: 0.0 }) }
+}
+up fn Events.next(e: *Events) -> ?Event {
+    loop {
+        if e.next > 0 {
+            let h = e.run.heard.slice()[e.next - 1]
+            let found = e.marks.next()
+            if found != null {
+                return Event { event: found, clip: e.run.of.clips[h.clip as i64], weight: h.weight, after: h.since + if h.rate != 0.0 { (found.time - h.step.from) / h.rate } else { 0.0 } }
+            }
+        }
+        if e.next >= e.run.heard.len { return null }
+        let h = e.run.heard.slice()[e.next]
+        e.marks = e.run.of.clips[h.clip as i64].passed(h.step)
+        e.next += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// From code
+// ---------------------------------------------------------------------------
+
+/// How a slot plays a clip: from when, coming and going in so many seconds, how fast, and whether it goes round until it is
+/// stopped.
+up type Playing = { at: f64 = 0.0, fade: f64 = graph.FADE, speed: f64 = 1.0, round: bool = false }
+
+/// Plays a clip of `Bound.clips` in a slot (`Bound.slot`), in place of what plays there or of what is below. One that does not
+/// go round ends by itself.
+up fn Run.play(r: *Run, slot: i64, clip: i64, how: Playing) {
+    let u = &r.of.units[slot]
+    assert(u.sort == graph.Sort.Slot && r.of.clips[clip].fits(r.of.rig) && how.speed > 0.0 && how.fade >= 0.0)
+    let w = u.word as i64
+    let was = if r.words[w + SPEED] != 0.0 { r.words[w + CLIP] } else { -1.0 }
+    // With nothing below it and nothing there it comes in; else it takes over.
+    if u.kids > 0 || was >= 0.0 { r.change(u, slot as i32, was as i64, clip, -1, how.fade) } else {
+        r.words[w + SHARE] = 0.0
+        if u.carry >= 0 { r.next[u.carry as i64] = -1.0 }
+    }
+    r.words[w + RATE] = if how.fade > 0.0 { 1.0 / how.fade } else { 0.0 }
+    if !(how.fade > 0.0) { r.words[w + SHARE] = 1.0 }
+    r.words[w + TIME] = how.at
+    r.words[w + ON] = 0.0
+    r.words[w + CLIP] = clip as f64
+    r.words[w + SPEED] = how.speed
+    r.words[w + ROUND] = if how.round { 1.0 } else { 0.0 }
+    r.words[w + FADE] = how.fade
+}
+
+/// The clip that a slot plays, null for none.
+up fn Run.playing(r: *Run, slot: i64) -> ?i64 {
+    let w = r.of.units[slot].word as i64
+    return if r.words[w + SPEED] != 0.0 && r.words[w + CLIP] >= 0.0 { r.words[w + CLIP] as i64 } else { null }
+}
+
+/// What a slot plays goes out in so many seconds.
+up fn Run.stop(r: *Run, slot: i64, fade: f64) {
+    let u = &r.of.units[slot]
+    assert(u.sort == graph.Sort.Slot)
+    let w = u.word as i64
+    if r.playing(slot) == null { return }
+    if u.kids > 0 { r.change(u, slot as i32, r.words[w + CLIP] as i64, -1, -1, fade) }
+    if u.kids > 0 || !(fade > 0.0) { r.words[w + CLIP] = -1.0 } else { r.words[w + RATE] = -1.0 / fade }
+}
+
+/// The state a machine is in, by its name; also of one that is not seen now, as it was last.
+up fn Run.state(r: *Run, machine: i64) -> str {
+    let u = &r.of.units[machine]
+    assert(u.sort == graph.Sort.Machine)
+    return r.of.kids[u.kid as i64 + r.words[u.word as i64 + NOW] as i64].name
+}
+/// How many seconds it has been in it.
+up fn Run.state_for(r: *Run, machine: i64) -> f64 { return r.words[r.of.units[machine].word as i64 + SINCE] }
+
+// ---------------------------------------------------------------------------
+// Kept and put back
+// ---------------------------------------------------------------------------
+
+/// How many bytes `save` writes, the same for all runs of a graph.
+up fn Run.size(r: *Run) -> i64 { return (r.words.len + 1) * 8 }
+
+/// Writes all that later steps go by.
+up fn Run.save(r: *Run, out: []u8) {
+    assert(out.len >= r.size())
+    mem.copy_bytes(out.ptr, &r.of.id as ^u8, 8)
+    mem.copy_bytes(^out[8], r.words.ptr as ^u8, r.words.len * 8)
+}
+/// Puts it back; false, and nothing is changed, if it is of another graph, or of this one as it was before it was altered.
+up fn Run.load(r: *Run, from: []u8) -> bool {
+    if from.len < r.size() { return false }
+    var id = 0 as u64
+    mem.copy_bytes(&id as ^u8, from.ptr, 8)
+    if id != r.of.id { return false }
+    mem.copy_bytes(r.words.ptr as ^u8, ^from[8], r.words.len * 8)
+    r.heard.clear()
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.fmt
+test use std.rand
+test use std.testing
+test use kit.anim.clip.build
+test use kit.anim.graph.text
+test use kit.anim.lines
+test use kit.anim.rig.mask
+test use kit.anim.value.track
+test use kit.math.axes
+
+test type Stance = | Stand | Crouch
+test type Drive = { mana: i64 = 7, speed: f32 = 0.0, grounded: bool = true, jump: bool = false, hurt: f64 = 0.0, stance: Stance = Stance.Stand, aim: [2]f32 = [0.0; 2] }
+
+// All that the tests go by, in one memory.
+test type Set = { rig: rig.Rig, clips: []*clip.Clip, masks: []mask.Named, bound: ?*graph.Bound = null, memory: *mem.Arena }
+test fn Set.close(s: *Set) {
+    let b = s.bound
+    if b != null { b.free() }
+    loop c in s.clips { c.free() }
+    s.rig.free()
+    rig.disown(s.memory)
+}
+
+// Two joints beside each other, which clips turn by `a` and `b` all through, and a root that goes at `speed`.
+test fn Set.add(s: *Set, at: i64, name: str, long: f64, round: bool, a: f32, b: f32, speed: f64) {
+    var k = build.Keys.new(s.memory, &s.rig, name)
+    k.loops = round
+    k.long = long
+    let x: [3]f32 = [1.0, 0.0, 0.0]
+    k.turn(1 as rig.Joint, track.Key[quat.Quat[f32]] { time: 0.0, value: quat.Quat.about(x, a) })
+    k.turn(2 as rig.Joint, track.Key[quat.Quat[f32]] { time: 0.0, value: quat.Quat.about(x, b) })
+    k.place(0 as rig.Joint, track.Key[[3]f32] { time: 0.0, value: [0.0; 3] })
+    k.place(0 as rig.Joint, track.Key[[3]f32] { time: long, value: [0.0, 0.0, (long * speed) as f32] })
+    k.channel(0, track.Key[f32] { time: 0.0, value: 0.0 })
+    k.channel(0, track.Key[f32] { time: long, value: 1.0 })
+    k.mark(marker.Marker { name: "left", at: long * 0.25 })
+    k.mark(marker.Marker { name: "right", at: long * 0.75 })
+    k.mark(marker.Marker { name: "open", at: long * 0.5, long: long * 0.25 })
+    let made = k.clip(build.How { motion: build.Motion {} }, s.memory) catch { panic("no clip") }
+    s.clips[at] = mem.create[clip.Clip](s.memory)
+    s.clips[at].* = made.clip
+}
+test fn stage() -> *Set {
+    let m = rig.own(&testing.alloc)
+    var b = rig.Builder.new(m, axes.HOME)
+    let at = trs.Trs[f32] { at: [0.0, 1.0, 0.0], turn: quat.Quat.still[f32](), size: [1.0; 3] }
+    let root = b.joint("root", -1, trs.Trs[f32] { at: [0.0; 3], turn: quat.Quat.still[f32](), size: [1.0; 3] })
+    _ = b.joint("leg", root, at)
+    let arm = b.joint("arm", root, at)
+    _ = b.channel("part", 0.5)
+    let s = mem.create[Set](m)
+    s.bound = null
+    s.rig = b.finish(m) catch { panic("no rig") }
+    s.memory = m
+    s.clips = rig.many(m, 8, mem.create[clip.Clip](m))
+    s.add(0, "idle", 2.0, true, 0.0, 0.0, 0.0)
+    s.add(1, "walk", 1.0, true, 0.4, 0.4, 1.5)
+    s.add(2, "run", 0.6, true, 0.8, 0.8, 4.0)
+    s.add(3, "fall", 1.0, true, 1.0, 1.0, 0.0)
+    s.add(4, "land", 0.5, false, 0.2, 0.2, 0.0)
+    s.add(5, "wave", 1.0, false, 0.0, 1.2, 0.0)
+    s.add(6, "crouch", 1.0, true, -0.4, -0.4, 0.5)
+    s.add(7, "roll", 0.8, false, 1.5, 1.5, 3.0)
+    let up_ = mem.create[mask.Mask](m)
+    up_.* = mask.Mask.new(m, &s.rig, 0.0)
+    up_.branch(&s.rig, b.at(arm), 1.0)
+    s.masks = rig.many(m, 1, mask.Named { name: "upper", mask: up_ })
+    return s
+}
+
+test fn made(s: *Set, source: str, others: []*graph.Graph) -> *graph.Bound {
+    var bad = lines.Faults.new(s.memory)
+    defer bad.free()
+    let told = fn(bad: *lines.Faults) {
+        var out = fmt.StringBuilder.new(&testing.alloc)
+        bad.write(&out)
+        fmt.println("{}", out.as_str())
+        panic("a graph that should be right")
+    }
+    let g = mem.create[graph.Graph](s.memory)
+    g.* = text.read(source, s.memory, &bad) catch {
+        told(&bad)
+        g.*
+    }
+    let b = mem.create[graph.Bound](s.memory)
+    b.* = graph.bind[Drive](g, graph.Given { rig: &s.rig, clips: s.clips, masks: s.masks, graphs: others }, s.memory, &bad) catch {
+        told(&bad)
+        b.*
+    }
+    s.bound = b
+    return b
+}
+
+test let NONE: ?^*graph.Graph = null
+test let WALKER: str = "graph walker\nparam speed: number\nparam grounded: bool\nparam jump: bool\nparam stance: one of Stand Crouch\nline go by speed\n    0 idle\n    1.5 walk\n    4 run\n    sync left right\npick ground by stance\n    stand go\n    crouch crouch\nmachine body\n    state move = ground\n    state air = fall hold 0.1\n    state land = land\n    any -> air when not grounded fade 0.1\n    move -> air when rises jump within 0.15 fade 0.1\n    air -> land when grounded and for 0.3 fade 0.05\n    land -> move when after 0.8\nslot action\nstack all = body\n    over action mask upper\nout all\n"
+
+// How the leg and arm are turned.
+test fn angles(r: *Run, p: *pose.Pose) -> [2]f32 {
+    r.pose(p)
+    return [2.0 * math.asin(p.get(1 as rig.Joint).turn.x), 2.0 * math.asin(p.get(2 as rig.Joint).turn.x)]
+}
+
+test fn off(r: *Run, p: *pose.Pose, leg: f32, arm: f32) -> f32 {
+    let a = angles(r, p)
+    return math.max(math.abs(a[0] - leg), math.abs(a[1] - arm))
+}
+
+test "a walker goes from state to state, by the numbers and by time" {
+    let s = stage()
+    defer s.close()
+    let b = made(s, WALKER, mem.view(NONE, 0))
+    var r = Run.new(&testing.alloc, b)
+    defer r.free()
+    var p = pose.Pose.new(s.memory, &s.rig)
+    let body = b.machine("body")
+    let action = b.slot("action")
+    if body == null || action == null { panic("they are there") }
+    var d = Drive { speed: 1.5 }
+    var far = 0.0
+    loop _ in 0..60 { far += r.step(&d, 1.0 / 60.0).by.at.z }
+    assert(math.abs(far - 1.5) < 1e-3 && r.state(body) == "move" && off(&r, &p, 0.4, 0.4) < 1e-3)
+    // Faster by half of the way: 1.5 and 4 have the mean of both.
+    d.speed = 2.75
+    _ = r.step(&d, 0.0)
+    assert(off(&r, &p, 0.6, 0.6) < 2e-3)
+    // A press is remembered while it can do nothing yet, and used once.
+    d.jump = true
+    assert(r.step(&d, 0.01).changes == 1 && r.state(body) == "air")
+    d.jump = false
+    var (landed, moved) = (-1.0, -1.0)
+    var time = 0.01
+    loop _ in 0..100 {
+        _ = r.step(&d, 0.017)
+        time += 0.017
+        if r.state(body) == "land" && landed < 0.0 { landed = time - r.state_for(body) }
+        if r.state(body) == "move" && moved < 0.0 { moved = time - r.state_for(body) }
+    }
+    assert(math.abs(landed - 0.3) < 1e-7 && math.abs(moved - 0.7) < 1e-7)
+    d.stance = Stance.Crouch
+    loop _ in 0..60 { _ = r.step(&d, 1.0 / 60.0) }
+    assert(off(&r, &p, -0.4, -0.4) < 1e-3)
+    // An action over the upper body alone; it comes, stays and goes by itself.
+    r.play(action, 5, Playing { fade: 0.2 })
+    let on = r.playing(action)
+    assert(on != null && on == 5)
+    _ = r.step(&d, 0.5)
+    assert(off(&r, &p, -0.4, 1.2) < 1e-3)
+    _ = r.step(&d, 0.4)
+    let mid = angles(&r, &p)
+    assert(math.abs(mid[0] + 0.4) < 1e-3 && mid[1] > 0.0 && mid[1] < 0.8)
+    _ = r.step(&d, 0.1001)
+    assert(r.playing(action) == null && off(&r, &p, -0.4, -0.4) < 1e-3)
+}
+
+// The same half minute of play, cut into steps of `dt`; what the machine was in at each fiftieth of a second.
+test fn play_through(b: *graph.Bound, dt: f64, out: []u8) -> [3]f64 {
+    var r = Run.new(&testing.alloc, b)
+    defer r.free()
+    let body = b.machine("body")
+    if body == null { panic("it is there") }
+    let per = math.round(0.02 / dt) as i64
+    var (left, n, far) = (0, 0, 0.0)
+    loop i in 0..out.len {
+        let t = i as f64 * 0.02
+        // The numbers change with the picture, whatever the steps are.
+        let d = Drive { speed: (2.0 + 2.0 * math.sin(t)) as f32, grounded: math.fmod(t, 3.0) < 2.2, jump: math.fmod(t, 1.7) > 1.5, stance: if math.fmod(t, 9.0) > 7.0 { Stance.Crouch } else { Stance.Stand } }
+        loop _ in 0..per {
+            let went = r.step(&d, dt)
+            far += math.distance(went.by.at, [0.0; 3])
+            var walk = r.events()
+            loop e in walk {
+                if e.event.marker.name == "left" { left += 1 }
+                if e.event.what == marker.What.Moment { n += 1 }
+                assert(e.after >= -1e-9 && e.after <= dt + 1e-9 && e.weight > 0.0)
+            }
+        }
+        out[i] = r.state(body)[0]
+    }
+    return [left as f64, n as f64, far]
+}
+
+test "however time is cut into steps, the states and the marks are the same" {
+    let s = stage()
+    defer s.close()
+    let b = made(s, WALKER, mem.view(NONE, 0))
+    let (one, many) = (rig.many(s.memory, 1500, 0 as u8), rig.many(s.memory, 1500, 0 as u8))
+    let a = play_through(b, 0.02, one)
+    let c = play_through(b, 0.0025, many)
+    var kinds = 0
+    loop i in 0..one.len {
+        assert(one[i] == many[i])
+        if i > 0 && one[i] != one[i - 1] { kinds += 1 }
+    }
+    assert(kinds > 30 && a[0] == c[0] && a[1] == c[1] && a[0] > 15.0 && math.abs(a[2] - c[2]) < 1e-3 * a[2])
+}
+
+test "a run that is kept and put back goes on to the same bits" {
+    let s = stage()
+    defer s.close()
+    let b = made(s, WALKER, mem.view(NONE, 0))
+    var (r, q) = (Run.new(&testing.alloc, b), Run.new(&testing.alloc, b))
+    defer r.free()
+    defer q.free()
+    let action = b.slot("action")
+    if action == null { panic("it is there") }
+    var g = rand.Rng.new(5)
+    let all = rig.many(s.memory, 400, Drive {})
+    loop i in 0..all.len {
+        all[i] = Drive { speed: (g.next_f64() * 5.0) as f32, grounded: g.next_f64() > 0.05, jump: g.next_f64() > 0.8, stance: if g.next_f64() > 0.9 { Stance.Crouch } else { Stance.Stand } }
+    }
+    let kept = mem.alloc_array[u8](s.memory, r.size())[0..r.size()]
+    let go = fn(r: *Run, all: []Drive, slot: i64, from: i64, to: i64) -> f64 {
+        var sum = 0.0
+        loop i in from..to {
+            if i % 50 == 20 { r.play(slot, 5, Playing {}) }
+            let went = r.step(&all[i], 0.005 + (i % 7) as f64 * 0.006)
+            sum += went.by.at.z * (i + 1) as f64
+            var walk = r.events()
+            loop e in walk { sum += e.after + e.event.time }
+        }
+        return sum
+    }
+    _ = go(&r, all, action, 0, 130)
+    r.save(kept)
+    let first = go(&r, all, action, 130, 400)
+    let end = rig.kept(s.memory, r.words)
+    assert(r.load(kept) && go(&r, all, action, 130, 400) == first)
+    loop i in 0..end.len { assert(r.words[i] == end[i]) }
+    // And so does another run.
+    assert(q.load(kept) && go(&q, all, action, 130, 400) == first)
+    kept[0] ^= 1
+    assert(!q.load(kept) && !q.load(kept[0..10]) && r.size() < 700)
+}
+
+test "chance, mixes, planes, doors, slots over the whole body, and graphs in graphs" {
+    let s = stage()
+    defer s.close()
+    var bad = lines.Faults.new(s.memory)
+    defer bad.free()
+    let inner = mem.create[graph.Graph](s.memory)
+    inner.* = text.read("graph legs\nparam pace: number\nparam wish: bool\nmachine legs\n    state a = walk\n    state b = run\n    a -> b when pace > 2\n    b -> a when pace <= 2 at same\nout legs\n", s.memory, &bad) catch { panic("it is right") }
+    let source = "graph all\nparam speed: number\nparam jump: bool\nparam hurt: number\nparam aim: pair\npick fidget by chance again\n    3 land\n    1 wave\n    1 roll\nplane look by aim\n    0 0 idle\n    1 0 walk\n    0 1 run\nmix two\n    look by 1\n    fidget by hurt\nscrub door = roll by speed\nuse feet = legs with pace = speed, wish = jump\nslot whole = feet\nmachine top\n    state first = two\n    state second = whole\n    state third = door\n    first -> second when rises jump\n    second -> third when hurt > 3\nout top\n"
+    let b = made(s, source, [inner][..])
+    var r = Run.new(&testing.alloc, b)
+    defer r.free()
+    var seen = trace.Trace.new(&testing.alloc, b, 64)
+    defer seen.free()
+    r.trace = &seen
+    var p = pose.Pose.new(s.memory, &s.rig)
+    let (top, feet, whole) = (b.machine("top"), b.machine("feet.legs"), b.slot("whole"))
+    if top == null || feet == null || whole == null { panic("they are there") }
+    var d = Drive { aim: [0.25, 0.25] }
+    _ = r.step(&d, 0.0)
+    assert(off(&r, &p, 0.3, 0.3) < 2e-3)
+    // Another each time, all of them, the likelier more often.
+    var count = [0; 8]
+    var last = -1
+    loop i in 0..3000 {
+        _ = r.step(&d, 0.11)
+        loop back in 0..seen.count {
+            let c = seen.change(back)
+            if c == null || c.time < seen.time - 0.11 + 1e-9 { break }
+            assert(c.from != c.to)
+            count[c.to as i64] += 1
+        }
+    }
+    assert(count[0] > count[1] && count[0] > count[2] && count[1] > 50 && count[2] > 50)
+    // The other graph's machine.
+    d.jump = true
+    d.speed = 1.0
+    _ = r.step(&d, 0.1)
+    assert(r.state(top) == "second" && r.state(feet) == "a")
+    d.speed = 3.0
+    loop _ in 0..20 { _ = r.step(&d, 0.05) }
+    assert(r.state(feet) == "b" && math.abs(angles(&r, &p)[0] - 0.8) < 1e-2)
+    // What plays over the whole body moves the character, and then it goes on as it was.
+    r.play(whole, 7, Playing { fade: 0.0 })
+    let went = r.step(&d, 0.4)
+    assert(math.abs(went.by.at.z - 1.2) < 1e-3 && math.abs(angles(&r, &p)[0] - 1.5) < 1e-2)
+    _ = r.step(&d, 0.5)
+    assert(r.playing(whole) == null && math.abs(angles(&r, &p)[0] - 0.8) < 1e-2)
+    d.hurt = 4.0
+    d.speed = 0.5
+    _ = r.step(&d, 0.01)
+    assert(r.state(top) == "third")
+    loop _ in 0..30 { _ = r.step(&d, 0.05) }
+    r.pose(&p)
+    assert(math.abs(p.channels[0] - 0.5) < 1e-3)
+    var words = fmt.StringBuilder.new(s.memory)
+    seen.why("top", &words)
+    assert(words.as_str() == fmt.format(s.memory, "top: second to third at {:.3}, by hurt > 3\n", seen.time - r.state_for(top)))
+    words.clear()
+    seen.write(&words)
+    assert(words.len() > 1000)
+}
+
+test "a state of no length does not hang the game" {
+    let s = stage()
+    defer s.close()
+    let b = made(s, "graph g\nparam grounded: bool\nmachine m\n    state a = idle\n    state b = walk\n    a -> b when grounded\n    b -> a when grounded\nout m\n", mem.view(NONE, 0))
+    var r = Run.new(&testing.alloc, b)
+    defer r.free()
+    let went = r.step(&(Drive {}), 0.1)
+    assert(went.stuck && went.changes == 4)
+}
+
+test "what cannot be is told when it is bound, each with its line" {
+    let s = stage()
+    defer s.close()
+    let wrong = fn(s: *Set, source: str, want: str) {
+        var bad = lines.Faults.new(s.memory)
+        defer bad.free()
+        let g = mem.create[graph.Graph](s.memory)
+        g.* = text.read(source, s.memory, &bad) catch { panic("it can be read") }
+        var failed = false
+        let b = mem.create[graph.Bound](s.memory)
+        b.* = graph.bind[Drive](g, graph.Given { rig: &s.rig, clips: s.clips, masks: s.masks }, s.memory, &bad) catch {
+            failed = true
+            b.*
+        }
+        var out = fmt.StringBuilder.new(s.memory)
+        bad.write(&out)
+        if out.as_str() != want { fmt.println("{}", out.as_str()) }
+        assert(failed && out.as_str() == want)
+    }
+    wrong(s, "graph g\nparam sped: number\nparam jump: number\nparam stance: one of stand lie\nout idle\n", "2: Drive has no field of this name: sped\n3: jump is bool there, which is not a number\n4: the choice has no such case: lie\n")
+    wrong(s, "graph g\nparam speed: number\nparam aim: pair\nmachine m\n    state a = idel\n    state b = m\n    state c = clip walk\n    a -> b when speed and finished\n    a -> d when sped > 1\n    b -> a when aim > 1\nout m\n",
+        "5: neither a node nor a clip is called so: idel\n6: a node that holds itself: m\n8: this is no yes or no: speed\n9: no number of the graph is called so: sped\n9: no state is called so: d\n10: one part of it is to be named, as .x: aim\n7: no move leads to this state: c\n")
+    wrong(s, "graph g\nparam speed: number\nline a by speed\n    0 idle\n    0 land\nline b by speed\n    0 idle\n    1 land\n    sync\npick c\n    idle when finished\n    walk\nslot d\nstack e = a\n    over b mask lower\n    over c\n    over d\n    over f\nuse f = other\nstack g = e\n    over d\n    add slot2\nslot slot2\nstack h = d\n    over g\nout h\n",
+        "13: a slot with nothing below it can only be a row of a stack: d\n5: in the same place as another point: idle\n8: one that does not go round cannot keep step: land\n15: no mask is called so: lower\n11: only a machine's moves may ask for presses and for time\n13: a slot has one place in a graph: d\n19: no graph is called so: other\n")
+}

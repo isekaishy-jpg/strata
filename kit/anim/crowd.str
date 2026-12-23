@@ -1,0 +1,365 @@
+//! Many characters at once: who is posed in this frame and with how many joints, and what is shown in between.
+//!
+//!     var many = crowd.Crowd.new(alloc, &r, 1000)
+//!     // Each frame. First `step` all of them, on any threads; it is quick, and the game's rules hang on it.
+//!     many.plan(sizes, crowd.How { joints: 12_000.0 })                      // how large each is on the screen, 0 for one that is not seen
+//!     loop i in lo..hi { many.pose(i, &runs[i], &poses[i]) }              // a thread for each part
+//!
+//! **Those far away are posed every second frame, or every fourth or eighth, and with fewer joints** (`rig.lod`), so that the
+//! whole costs about what `joints` says. In between a character goes on from what was seen last to the pose it has now, so that
+//! nothing leaps when it is posed more often again or its joints come back.
+//!
+//! What that saves is what `runs` do to pose: solvers most of all. Of a character that only mixes a few clips the way from one
+//! pose to the other costs nearly as much as a pose.
+//!
+//! `runs` may be of `graph.run`, `player` or any type that has `pose(*pose.Pose)`. Each character's `pose` touches only its
+//! own, and `plan` is done before: **how the characters are divided among threads never changes a bit.** No clock is read, so
+//! that every machine plans alike; a program that has the time to spare says a larger number.
+//!
+//! Characters that do the same at the same time can have one pose: `share`.
+
+use std.math
+use std.mem
+use kit.anim.pose
+use kit.anim.pose.mix
+use kit.anim.rig
+
+up type How = {
+    /// About how many joints are posed in a frame, by all characters together.
+    joints: f64 = math.INF,
+    /// As large on the screen as this, in the measure of `sizes`, a character has every joint and every frame. At half of it,
+    /// it has the next level or every second frame, and so on by halves. If that is more than `joints`, all are taken for
+    /// smaller.
+    near: f32 = 0.25,
+    /// The most frames from one pose to the next: 1, 2, 4 or 8.
+    longest: i64 = 8,
+}
+
+// Over how many poses joints come and go.
+let FADE: i64 = 4
+
+up type One = {
+    /// Whether it is posed in this frame, with how many joints, and how many frames it is until the next.
+    due: bool = true,
+    count: i64 = 0,
+    every: i64 = 1,
+    /// Whether it is seen at all.
+    seen: bool = false,
+    // Since how many frames it goes from one pose to the other, and how much of the way it was when it was shown last.
+    since: i64 = 0,
+    was: f32 = 1.0,
+    // Joints that come or go do so over some poses: all before `low` are worked, those from there to `high` as much as `there`
+    // says and at rest for the remainder. The two are alike when none come or go.
+    low: i64 = 0,
+    high: i64 = 0,
+    there: f32 = 1.0,
+    // Which of the classes of sizes it is in.
+    class: i32 = 0,
+    // It has not been posed since it is seen.
+    new: bool = true,
+}
+
+up type Crowd = {
+    all: []One,
+    /// By how much smaller than given all were taken in the last plan: 1 when there was enough for all.
+    less: f32 = 1.0,
+    /// How many joints were posed by it.
+    posed: i64 = 0,
+    rig: *rig.Rig,
+    frame: i64 = 0,
+    // For each what was shown when it was posed last, and what it was posed as.
+    from: []pose.Pose,
+    to: []pose.Pose,
+    memory: *mem.Arena,
+}
+up fn Crowd.free(c: *Crowd) { rig.disown(c.memory) }
+
+up fn Crowd.new(alloc: mem.Allocator, r: *rig.Rig, n: i64) -> Crowd {
+    let m = rig.own(alloc)
+    let (from, to) = (mem.alloc_array[pose.Pose](m, math.max(n, 1)), mem.alloc_array[pose.Pose](m, math.max(n, 1)))
+    loop i in 0..n {
+        from[i] = pose.Pose.new(m, r)
+        to[i] = pose.Pose.new(m, r)
+    }
+    return Crowd { all: rig.many(m, n, One {}), rig: r, from: from[0..n], to: to[0..n], memory: m }
+}
+
+// The level and how often, for one so many halves smaller than near: first fewer joints, then fewer frames, in turn.
+fn share_of(r: *rig.Rig, halves: i64, longest: i64) -> (i64, i64) {
+    let level = math.min((halves + 1) / 2, r.levels.len - 1)
+    // What no level is left for goes to the frames.
+    let every = (1 as i64) << math.min(math.max(halves - level, 0), 3)
+    return (r.at(level), math.min(every, longest))
+}
+// Sizes are told apart by sixteenths of a halving, over twelve of them to both sides of `near`.
+let PARTS: i64 = 16
+let SIDE: i64 = 12
+// How many halves smaller than near a size of this class is, if all are taken for smaller by so many sixteenths.
+fn halves_of(class: i64, less: i64) -> i64 { return math.clamp((class + less) / PARTS - SIDE, 0, SIDE) }
+
+/// Says for all characters whether they are posed in the frame that comes. `sizes` has a number for each.
+up fn Crowd.plan(c: *Crowd, sizes: []f32, how: How) {
+    assert(sizes.len == c.all.len)
+    // How many there are of each class.
+    var many = [0; 2 * SIDE * PARTS + 1]
+    loop i, x in sizes {
+        if !(x > 0.0) { continue }
+        let class = math.clamp(math.floor((math.log2(how.near / x) + SIDE as f32) * PARTS as f32 + 1e-4), 0.0, (2 * SIDE * PARTS) as f32) as i64
+        c.all[i].class = class as i32
+        many[class] += 1
+    }
+    let cost = fn(r: *rig.Rig, many: []i64, less: i64, longest: i64) -> f64 {
+        var of = [0; SIDE + 1]
+        loop class, n in many { of[halves_of(class, less)] += n }
+        var sum = 0.0
+        loop h, n in of[..] {
+            let (count, every) = share_of(r, h, longest)
+            sum += n as f64 * count as f64 / every as f64
+        }
+        return sum
+    }
+    // The least by which all are taken for smaller so that it is enough.
+    var less = 0
+    if cost(c.rig, many[..], 0, how.longest) > how.joints {
+        var lo = 0
+        less = SIDE * PARTS
+        loop less - lo > 1 {
+            let mid = (lo + less) / 2
+            if cost(c.rig, many[..], mid, how.longest) > how.joints { lo = mid } else { less = mid }
+        }
+    }
+    c.less = math.exp2(-less as f32 / PARTS as f32)
+    c.frame += 1
+    c.posed = 0
+    loop i in 0..c.all.len {
+        let one = &c.all[i]
+        if !(sizes[i] > 0.0) {
+            one.seen = false
+            one.due = false
+            one.new = true
+            continue
+        }
+        let came = !one.seen
+        one.seen = true
+        let (count, every) = share_of(c.rig, halves_of(one.class as i64, less), how.longest)
+        one.since += 1
+        // Those alike take turns by their number. One that has just come, or is where it was going, does not wait for its turn.
+        one.due = came || one.since >= one.every || (c.frame + i) % every == 0
+        if one.due {
+            one.count = count
+            // Until its next turn.
+            one.every = every - (c.frame + i) % every
+            one.since = 0
+            c.posed += count
+        }
+    }
+}
+
+/// The pose to show of character `i` in this frame, from `run` if it is due. Of one that is not seen nothing is done. One that
+/// is posed every so many frames is that many behind.
+up fn Crowd.pose[R](c: *Crowd, i: i64, run: *R, out: *pose.Pose) {
+    let one = &c.all[i]
+    if !one.seen { return }
+    if one.due || one.new {
+        // On from what was shown: mostly the pose it went to, or somewhere on the way if it is its turn sooner than was
+        // thought.
+        if one.was < 1.0 { mix.blend(&c.from[i], &c.to[i], one.was, null, &c.from[i]) } else {
+            let last = c.to[i]
+            c.to[i] = c.from[i]
+            c.from[i] = last
+        }
+        let (from, to) = (&c.from[i], &c.to[i])
+        if one.new {
+            one.low = one.count
+            one.high = one.count
+        } else if one.low == one.high && one.count != one.high {
+            // Those that come were at rest.
+            one.there = if one.count > one.high { 0.0 } else { 1.0 }
+            one.low = math.min(one.count, one.high)
+            one.high = math.max(one.count, one.high)
+            if one.there == 0.0 { loop g in rig.groups(one.low)..rig.groups(one.high) { from.joints[g] = c.rig.rest[g] } }
+        }
+        to.count = one.high
+        run.pose(to)
+        if one.low != one.high {
+            one.there = math.clamp(one.there + (if one.count > one.low { 1.0 as f32 } else { -1.0 }) / FADE as f32, 0.0, 1.0)
+            loop j in rig.groups(one.low) * 8..one.high {
+                let j = j as rig.Joint
+                to.set(j, rig.one(c.rig.rest, j).lerp(to.get(j), one.there))
+            }
+        }
+        from.count = one.high
+        if one.new { from.copy(to) }
+        if one.there <= 0.0 { one.high = one.low } else if one.there >= 1.0 { one.low = one.high }
+        one.new = false
+    }
+    let k = math.min((one.since + 1) as f32 / one.every as f32, 1.0)
+    one.was = k
+    out.count = c.to[i].count
+    if k >= 1.0 { out.copy(&c.to[i]) } else { mix.blend(&c.from[i], &c.to[i], k, null, out) }
+}
+
+// ---------------------------------------------------------------------------
+// One pose for many
+// ---------------------------------------------------------------------------
+
+/// Finds those that have the same key, for a crowd that only walks and cheers: `first[i]` is the first that does what `i` does.
+/// Pose those that are their own first, and have the others drawn with the pose of theirs.
+up type Share = { first: []i32, slots: []i32, memory: *mem.Arena }
+up fn Share.free(s: *Share) { rig.disown(s.memory) }
+
+up fn Share.new(alloc: mem.Allocator, n: i64) -> Share {
+    let m = rig.own(alloc)
+    var size = 16
+    loop size < 2 * n { size *= 2 }
+    return Share { first: rig.many(m, n, 0 as i32), slots: rig.many(m, size, -1 as i32), memory: m }
+}
+
+/// The key of a clip, by its number, at a time, brought to one of `steps` places in it; and that time. All of one key take the
+/// pose of the clip at that time.
+up fn key(clip: i64, time: f64, long: f64, steps: i64) -> (u64, f64) {
+    let k = if long > 0.0 { math.floor((time / long - math.floor(time / long)) * steps as f64) as i64 % steps } else { 0 }
+    return ((clip as u64 + 1) << 32 | k as u64, long * k as f64 / steps as f64)
+}
+
+/// How many different keys there are. Those with key 0 are each their own.
+up fn Share.group(s: *Share, keys: []u64) -> i64 {
+    assert(keys.len == s.first.len)
+    loop i in 0..s.slots.len { s.slots[i] = -1 }
+    let mask = s.slots.len as u64 - 1
+    var count = 0
+    loop i, k in keys {
+        s.first[i] = i as i32
+        if k == 0 {
+            count += 1
+            continue
+        }
+        var at = (k *% 0x9E3779B97F4A7C15 >> 32) & mask
+        loop s.slots[at as i64] >= 0 && keys[s.slots[at as i64] as i64] != k { at = (at + 1) & mask }
+        if s.slots[at as i64] < 0 {
+            s.slots[at as i64] = i as i32
+            count += 1
+        } else { s.first[i] = s.slots[at as i64] }
+    }
+    return count
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+test use std.testing
+test use kit.math.axes
+test use kit.math.quat
+test use kit.anim.rig.lod
+test use kit.tests.anim_stage as stage
+
+// Someone whose every joint turns to and fro.
+test type Swing = { rig: *rig.Rig, time: f32 }
+test fn Swing.pose(s: *Swing, out: *pose.Pose) {
+    let count = out.count
+    out.rest(s.rig)
+    out.count = count
+    loop i in 0..count { rig.put_turn(out.joints, i as rig.Joint, rig.turn_of(s.rig.rest, i as rig.Joint).mul(quat.Quat.exp([0.5 * math.sin(s.time * 3.0 + i as f32), 0.0, 0.0])).normalize()) }
+}
+test fn small(m: *mem.Arena, s: *stage.Stage) -> rig.Rig { return lod.levels(&s.rig, lod.swings(&s.rig, m), [16, 8][..], [0 as rig.Joint][0..0], m) catch { panic("it is a rig") } }
+
+test "the whole keeps to what was said, near ones are posed whole and every frame" {
+    let m = rig.own(&testing.alloc)
+    defer rig.disown(m)
+    var s = stage.Stage.person(m, 3, 1.0, 1.0, axes.HOME)
+    defer s.rig.free()
+    var r = small(m, &s)
+    defer r.free()
+    var c = Crowd.new(&testing.alloc, &r, 1000)
+    defer c.free()
+    var g = rand.Rng.new(6)
+    let sizes = rig.many(m, 1000, 0.0 as f32)
+    loop i in 0..1000 { sizes[i] = if i < 5 { 0.9 } else if i % 7 == 0 { 0.0 } else { 0.3 / (1.0 + 30.0 * g.next_f64() as f32) } }
+    loop joints in [1500.0, 3000.0, 6000.0, 1e9][..] {
+        var sum = 0
+        loop f in 0..64 {
+            c.plan(sizes, How { joints })
+            // It takes some frames until all take turns.
+            if f < 8 { continue }
+            sum += c.posed
+            assert(c.posed as f64 <= joints * 1.15 + 40.0)
+            loop i in 0..1000 { assert(c.all[i].seen == (sizes[i] > 0.0) && (c.all[i].seen || !c.all[i].due)) }
+            if c.less > 0.3 { loop i in 0..5 { assert(c.all[i].due && c.all[i].count == 20) } }
+        }
+        // Nor is much left over, unless all have all.
+        assert(sum as f64 / 56.0 > joints * 0.7 || joints > 1e8 && c.less == 1.0)
+    }
+}
+
+test "nothing leaps when one comes near, goes far or loses joints, and any order of work gives the same bits" {
+    let m = rig.own(&testing.alloc)
+    defer rig.disown(m)
+    var s = stage.Stage.person(m, 3, 1.0, 1.0, axes.HOME)
+    defer s.rig.free()
+    var r = small(m, &s)
+    defer r.free()
+    let n = 40
+    var (one, two) = (Crowd.new(&testing.alloc, &r, n), Crowd.new(&testing.alloc, &r, n))
+    defer one.free()
+    defer two.free()
+    let (sizes, a, b, last) = (rig.many(m, n, 0.0 as f32), mem.alloc_array[pose.Pose](m, n), mem.alloc_array[pose.Pose](m, n), mem.alloc_array[pose.Pose](m, n))
+    loop i in 0..n {
+        a[i] = pose.Pose.new(m, &r)
+        b[i] = pose.Pose.new(m, &r)
+        last[i] = pose.Pose.new(m, &r)
+    }
+    loop f in 0..400 {
+        let time = f as f32 / 60.0
+        loop i in 0..n { sizes[i] = math.exp2(-3.0 + 3.0 * math.sin(time * (1.0 + i as f32 * 0.1))) }
+        one.plan(sizes, How {})
+        two.plan(sizes, How {})
+        loop i in 0..n {
+            var swing = Swing { rig: &r, time }
+            one.pose(i, &swing, &a[i])
+            var other = Swing { rig: &r, time }
+            two.pose(n - 1 - i, &other, &b[n - 1 - i])
+        }
+        loop i in 0..n {
+            assert(a[i].count == b[i].count)
+            loop j in 0..20 {
+                // What is not worked is at rest.
+                let is = if j < a[i].count { rig.turn_of(a[i].joints, j as rig.Joint) } else { rig.turn_of(r.rest, j as rig.Joint) }
+                if j < a[i].count { assert(is == rig.turn_of(b[i].joints, j as rig.Joint)) }
+                // Its own fastest is 0.025 a frame; the way to rest, over two frames or more, half a radian.
+                if f > 0 { assert(is.angle(rig.turn_of(last[i].joints, j as rig.Joint)) < (if j < 8 { 0.05 as f32 } else { 0.3 as f32 })) }
+                rig.put_turn(last[i].joints, j as rig.Joint, is)
+            }
+            if sizes[i] >= 0.25 && one.all[i].every == 1 && one.all[i].since == 0 {
+                var (swing, now) = (Swing { rig: &r, time }, pose.Pose.new(m, &r))
+                swing.pose(&now)
+                assert(now.get(5 as rig.Joint) == a[i].get(5 as rig.Joint))
+            }
+        }
+    }
+}
+
+test "those that do the same share a pose" {
+    let m = rig.own(&testing.alloc)
+    defer rig.disown(m)
+    var g = rand.Rng.new(1)
+    var s = Share.new(&testing.alloc, 500)
+    defer s.free()
+    let (keys, times) = (rig.many(m, 500, 0 as u64), rig.many(m, 500, 0.0))
+    loop i in 0..500 {
+        let time = g.next_f64() * 9.0
+        let (k, t) = key(i % 3, time, 1.5, 16)
+        keys[i] = if i < 4 { 0 } else { k }
+        times[i] = t
+        assert(t <= time - math.floor(time / 1.5) * 1.5 && t > time - math.floor(time / 1.5) * 1.5 - 1.5 / 16.0 - 1e-9)
+    }
+    let many = s.group(keys)
+    assert(many <= 4 + 48 && many > 40)
+    var own = 0
+    loop i, f in s.first {
+        assert(f as i64 <= i && s.first[f as i64] == f && (i < 4 || keys[f as i64] == keys[i] && times[f as i64] == times[i]))
+        if f as i64 == i { own += 1 }
+    }
+    assert(own == many)
+}

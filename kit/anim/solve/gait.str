@@ -1,0 +1,458 @@
+//! Legs that step without a clip: two, four, six, eight.
+//!
+//!     var legs = try gait.Gait.new(alloc, &r, body, legs[..])
+//!     // Each frame. `soon` is where the character will be as a step lands (`value/trajectory`).
+//!     let soon = way.at(how.seconds)
+//!     legs.asks(&b, stand, soon, how, rays[..])      // cast by the program, as those of `solve/foot`
+//!     legs.solve(&b, stand, soon, hits[..], how, dt)
+//!
+//! A foot stays where it stands until the body has gone too far from it, and then steps to where the body will be. **Where it
+//! would rather stand is where the pose has it**, so one still pose is enough for a spider, and a figure with an idle clip
+//! shuffles its feet round as it turns.
+//!
+//! Which legs go together follows from where they are: neighbours never do. So two legs walk, four trot, and of six or eight
+//! half are down. Set `group` for others.
+
+use std.math
+use std.mem
+use kit.math.quat
+use kit.math.shape
+use kit.math.spring
+use kit.math.trs
+use kit.anim.rig
+use kit.anim.solve
+use kit.anim.solve.foot
+use kit.anim.solve.two_bone
+
+up type How = {
+    /// How long a step takes. It is quicker for a body that goes so fast that the other legs could not wait as long, and up to
+    /// twice as quick when they wait already.
+    seconds: f64 = 0.25,
+    /// How far the body goes from a foot before it steps, in lengths of the leg, and how far it turns, in radians. When it
+    /// stands these are smaller by `tidy`, so that the feet come to rest under it.
+    far: f64 = 0.3,
+    turn: f64 = 0.5,
+    tidy: f64 = 0.35,
+    /// How high a foot is lifted, in lengths of the leg.
+    high: f64 = 0.12,
+    /// How far above and below a line reaches, the same way.
+    above: f64 = 0.7,
+    below: f64 = 0.7,
+    /// How far the hips may be brought down for a leg to reach, in the model's measure. Past that the foot comes off the
+    /// ground.
+    down: f64 = math.INF,
+    weight: f32 = 1.0,
+}
+
+up type Leg = {
+    bone: two_bone.TwoBone,
+    /// Legs of one number step together.
+    group: i32,
+    long: f32,
+    /// Where its ankle would rather be and how it is turned there, in the model; null for as the pose has it. For one whose
+    /// hips have been moved before.
+    rather: ?trs.Trs[f32] = null,
+    /// Whether it is in the air, and how much of its step is done.
+    flying: bool = false,
+    done: f64 = 0.0,
+    miss: f32 = 0.0,
+    // Where the sole is on the ground, how the character was turned there and the ground's tilt: as what it stands on has it,
+    // and that; or in the world, where the step began.
+    held: trs.Trs[f64],
+    on: trs.Trs[f64],
+    key: u64 = 0,
+    // How much it wants to step: 1 when it must. And where its ankle is to be.
+    want: f64 = 0.0,
+    goal: solve.Goal = solve.Goal {},
+}
+
+up type Gait = {
+    legs: []Leg,
+    hips: rig.Joint,
+    begun: bool = false,
+    // How far the hips are down for the legs to reach.
+    sunk: f64 = 0.0,
+    // Which part of `seconds` a step takes at this speed.
+    quick: f64 = 1.0,
+    // The group that stepped last, and how long the body has stood.
+    last: i32 = -1,
+    still: f64 = 0.0,
+    memory: *mem.Arena,
+}
+up fn Gait.free(g: *Gait) { rig.disown(g.memory) }
+
+/// Legs under `hips`, which come down where a leg would not reach.
+up fn Gait.new(alloc: mem.Allocator, r: *rig.Rig, hips: rig.Joint, legs: []foot.Leg) -> Gait ! solve.SolveErr {
+    if !solve.has(r, hips) { return err(solve.SolveErr.NotUnder("")) }
+    let m = rig.own(alloc)
+    var good = false
+    defer if !good { rig.disown(m) }
+    let made = mem.alloc_array[Leg](m, math.max(legs.len, 1))[0..legs.len]
+    let (right, ahead) = (r.axes.right.unit[f32](), r.axes.ahead.unit[f32]())
+    let still = trs.Trs.still[f64]()
+    loop i, l in legs {
+        let bone = try two_bone.TwoBone.new(r, two_bone.Limb { root: l.root, middle: l.middle, end: l.end, bends: l.bends })
+        if l.root == hips || !r.under(l.root, hips) { return err(solve.SolveErr.NotUnder(r.names[l.root as i64])) }
+        let (a, b, c) = (solve.at_rest(r, l.root).0, solve.at_rest(r, l.middle).0, solve.at_rest(r, l.end).0)
+        // On its side, how many are before it.
+        let side = math.dot(c, right) < 0.0
+        var before = 0
+        loop k, o in legs {
+            let e = solve.at_rest(r, o.end).0
+            if k != i && math.dot(e, right) < 0.0 == side && math.dot(e, ahead) > math.dot(c, ahead) { before += 1 }
+        }
+        made[i] = Leg { bone, group: ((before + (if side { 1 } else { 0 })) % 2) as i32, long: math.distance(a, b) + math.distance(b, c), held: still, on: still }
+    }
+    good = true
+    return ok(Gait { legs: made, hips, memory: m })
+}
+
+/// Forgets what came before: after a cut or a leap to another place.
+up fn Gait.reset(g: *Gait) {
+    g.begun = false
+    g.sunk = 0.0
+}
+
+fn wide(v: [3]f32) -> [3]f64 { return v as [3]f64 }
+fn acrossturn(q: quat.Quat[f32]) -> quat.Quat[f64] { return quat.Quat[f64] { x: q.x as f64, y: q.y as f64, z: q.z as f64, w: q.w as f64 } }
+
+fn near_turn(q: quat.Quat[f64]) -> quat.Quat[f32] { return quat.Quat[f32] { x: q.x as f32, y: q.y as f32, z: q.z as f32, w: q.w as f32 } }
+
+fn Leg.ankle(l: *Leg, b: *solve.Body) -> trs.Trs[f32] {
+    let r = l.rather
+    if r != null { return r }
+    return trs.Trs[f32] { at: b.at(l.bone.limb.end), turn: b.turn_of(l.bone.limb.end), size: [1.0; 3] }
+}
+
+// Below the ankle, on the level of the character's own ground: where the foot would rather be.
+fn Leg.home(l: *Leg, b: *solve.Body, stand: trs.Trs[f64], above: [3]f64) -> [3]f64 {
+    let at = wide(l.ankle(b).at)
+    return stand.apply(at - above * math.dot(at, above))
+}
+
+// Where it steps to: under where the body will be, and as much further as it goes on until the foot is under it.
+fn Leg.aim(l: *Leg, b: *solve.Body, stand: trs.Trs[f64], soon: trs.Trs[f64], above: [3]f64, how: *How, quick: f64) -> [3]f64 {
+    let way = soon.at - stand.at
+    let far = math.norm(way)
+    let most = how.far * 0.8 * l.long as f64 * stand.size.y
+    // As the step goes on there is less of that way left.
+    let left = (1.0 - math.min(l.done, 1.0)) * quick
+    let to = trs.Trs[f64] { at: stand.at + way * left, turn: stand.turn.slerp(soon.turn, left), size: stand.size }
+    return l.home(b, to, above) + (if far > most { way * (most / far) } else { way })
+}
+
+/// The line to cast for each foot, in the world: where it stands, or where it is stepping to.
+up fn Gait.asks(g: *Gait, b: *solve.Body, stand: trs.Trs[f64], soon: trs.Trs[f64], how: How, out: []shape.Line[f64, 3]) {
+    let own = b.rig.axes.above.unit[f64]()
+    let above = stand.turn.rotate(own)
+    loop i in 0..g.legs.len {
+        let l = &g.legs[i]
+        let at = if !g.begun { l.home(b, stand, own) } else if l.flying { l.aim(b, stand, soon, own, &how, g.quick) } else { l.on.mul(l.held).at }
+        let long = l.long as f64 * stand.size.y
+        out[i] = shape.Line[f64, 3] { from: at + above * (long * how.above), to: at - above * (long * how.below) }
+    }
+}
+
+/// Puts the feet where they stand or are on their way to, and the hips down where a leg would not reach. `hits` are what the
+/// lines met; where one met nothing the ground is level there.
+up fn Gait.solve(g: *Gait, b: *solve.Body, stand: trs.Trs[f64], soon: trs.Trs[f64], hits: []?foot.Hit, how: How, dt: f64) {
+    let own = b.rig.axes.above.unit[f64]()
+    let above = stand.turn.rotate(own)
+    let still = trs.Trs.still[f64]()
+    // The spot on the ground that a line met, for a character turned so.
+    let spot = fn(hit: ?foot.Hit, at: [3]f64, turn: quat.Quat[f64], above: [3]f64) -> trs.Trs[f64] {
+        if hit == null { return trs.Trs[f64] { at, turn, size: [1.0; 3] } }
+        return trs.Trs[f64] { at: hit.at, turn: quat.Quat.between(above, hit.normal).mul(turn).normalize(), size: [1.0; 3] }
+    }
+    let stands = fn(l: *Leg, hit: ?foot.Hit, at: trs.Trs[f64], still: trs.Trs[f64]) {
+        l.on = if hit != null { hit.on } else { still }
+        l.key = if hit != null { hit.key } else { 0 as u64 }
+        l.held = l.on.inverse().mul(at)
+        l.flying = false
+        l.done = 0.0
+        l.want = 0.0
+    }
+    if !g.begun { loop i in 0..g.legs.len { stands(&g.legs[i], hits[i], spot(hits[i], g.legs[i].home(b, stand, own), stand.turn, above), still) } }
+    g.begun = true
+
+    let goes = math.distance(soon.at, stand.at) + soon.turn.angle(stand.turn) * b.rig.height as f64 * 0.1
+    g.still = if goes < 1e-3 * b.rig.height as f64 * stand.size.y { g.still + dt } else { 0.0 }
+    let small = if g.still > how.seconds { how.tidy } else { 1.0 }
+    // How much of what a foot may be off by goes by in a step, by the slowest leg to give way; and how long a step takes, so
+    // that it is not much more than that.
+    var passing = soon.turn.angle(stand.turn) / how.turn
+    loop l in g.legs { passing = math.max(passing, math.distance(soon.at, stand.at) / (how.far * l.long as f64 * stand.size.y)) }
+    g.quick = if passing > 1.2 { 1.2 / passing } else { 1.0 }
+    let seconds = how.seconds * g.quick
+    // The others have to stand that long, so that the first go sooner the faster it goes.
+    let go = math.max(1.0 - passing * g.quick, 0.4)
+
+    // How much each wants to step.
+    var (flying, most, first, group) = (false, 0.0, 0.0, -1 as i32)
+    loop i in 0..g.legs.len {
+        let l = &g.legs[i]
+        if l.flying {
+            flying = true
+            continue
+        }
+        // What it stands on may have moved.
+        let hit = hits[i]
+        if hit != null && hit.key == l.key { l.on = hit.on }
+        let is = l.on.mul(l.held)
+        let off = is.at - l.home(b, stand, own)
+        let flat = off - above * math.dot(off, above)
+        let round = is.turn.conj().mul(stand.turn).twist(own).1
+        l.want = math.max(math.norm(flat) / (how.far * l.long as f64 * stand.size.y), 2.0 * math.atan2(math.norm([round.x, round.y, round.z]), math.abs(round.w)) / how.turn) / small
+        // Sooner, if it does not reach the ground any more. One that is under the body has nothing to gain by a step.
+        l.want *= 1.0 + l.miss as f64 / (0.06 * l.long as f64)
+        most = math.max(most, l.want)
+        // Those that went last stand back for the others, or a hurried leg would leave the rest behind.
+        let turn = if l.group == g.last { l.want * 0.5 } else { l.want }
+        if turn > first {
+            first = turn
+            group = l.group
+        }
+    }
+    if !flying && most >= go {
+        g.last = group
+        // Those that go with it and are some way off.
+        loop i in 0..g.legs.len {
+            let l = &g.legs[i]
+            if l.group != group || l.want < 0.4 * go { continue }
+            l.held = l.on.mul(l.held)
+            l.flying = true
+            l.done = 0.0
+        }
+    }
+
+    var down = 0.0
+    loop i in 0..g.legs.len {
+        let l = &g.legs[i]
+        let limb = &l.bone.limb
+        var is = still
+        if l.flying {
+            // Quicker, if others wait that must go too.
+            l.done += dt / math.max(seconds, 1e-6) * math.clamp(most, 1.0, 2.0)
+            let to = spot(hits[i], l.aim(b, stand, soon, own, &how, g.quick), stand.turn.slerp(soon.turn, (1.0 - math.min(l.done, 1.0)) * g.quick), above)
+            if l.done >= 1.0 {
+                stands(l, hits[i], to, still)
+                is = to
+            } else {
+                let k = l.done * l.done * (3.0 - 2.0 * l.done)
+                is = trs.Trs[f64] { at: l.held.at + (to.at - l.held.at) * k + above * (how.high * l.long as f64 * stand.size.y * 4.0 * l.done * (1.0 - l.done)), turn: l.held.turn.slerp(to.turn, k), size: [1.0; 3] }
+            }
+        } else { is = l.on.mul(l.held) }
+        // The ankle above it, turned with it, as the pose has it above its own ground.
+        let own_ankle = l.ankle(b)
+        let high = math.dot(wide(own_ankle.at), own) * stand.size.y
+        let ankle = is.at + is.turn.rotate(own * high)
+        l.goal = solve.Goal { at: stand.undo(ankle) as [3]f32, turn: near_turn(stand.turn.conj().mul(is.turn)).mul(own_ankle.turn).normalize(), place: how.weight, turned: how.weight }
+        let root = stand.apply(wide(b.at(limb.root)))
+        down = math.max(down, solve.lower(root - ankle, above, l.long as f64 * stand.size.y * 0.995))
+    }
+    if !(how.weight > 0.0) { return }
+    // Down at once, or a foot would come off the ground; up softly.
+    down = math.max(down, spring.damp(g.sunk, down, 0.06, dt))
+    g.sunk = down
+    if down > 0.0 { b.move(g.hips, b.at(g.hips) - (own as [3]f32) * (math.min(down / stand.size.y, how.down) as f32 * how.weight)) }
+    loop i in 0..g.legs.len { g.legs[i].miss = g.legs[i].bone.solve(b, &g.legs[i].goal, two_bone.How {}) }
+}
+
+/// Where a foot stands, or stood before its step, in the world.
+up fn Leg.stood(l: *Leg) -> trs.Trs[f64] { return if l.flying { l.held } else { l.on.mul(l.held) } }
+
+/// The ground as the feet feel it: the middle between them and the way out of it, in the world, for a body that tilts with its
+/// feet. Of two feet or of feet in a line only the middle says anything, and `above` comes back.
+up fn Gait.ground(g: *Gait, above: [3]f64) -> ([3]f64, [3]f64) {
+    var mid: [3]f64 = [0.0; 3]
+    loop i in 0..g.legs.len { mid += g.legs[i].stood().at / g.legs.len as f64 }
+    // Round the feet from one to the next, each triangle with the middle by its size.
+    var out: [3]f64 = [0.0; 3]
+    loop i in 0..g.legs.len {
+        loop k in i + 1..g.legs.len {
+            let (u, v) = (g.legs[i].stood().at - mid, g.legs[k].stood().at - mid)
+            let n = math.cross(u, v)
+            out += if math.dot(n, above) < 0.0 { -n } else { n }
+        }
+    }
+    let far = math.norm(out)
+    var across = 0.0
+    loop i in 0..g.legs.len { across = math.max(across, math.distance(g.legs[i].stood().at, mid)) }
+    return (mid, if g.legs.len > 2 && far > 0.05 * across * across { out / far } else { above })
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use kit.math.axes
+test use kit.anim.lines
+test use kit.anim.pose
+test use kit.anim.setup
+test use kit.anim.setup.orient
+test use kit.anim.setup.template
+test use kit.anim.value.trajectory
+
+// Hills, and a plate that goes aside where x is above 100.
+test fn ground(at: [3]f64, time: f64) -> foot.Hit {
+    let high = 0.05 * math.sin(at.x * 3.0) + 0.04 * math.cos(at.z * 2.0)
+    let n = math.normalize([-0.15 * math.cos(at.x * 3.0), 1.0, 0.08 * math.sin(at.z * 2.0)])
+    if at.x < 100.0 { return foot.Hit { at: [at.x, high, at.z], normal: n } }
+    return foot.Hit { at: [at.x, 0.0, at.z], normal: [0.0, 1.0, 0.0], on: trs.Trs[f64] { at: [time * 0.5, 0.0, 0.0], turn: quat.Quat.still[f64](), size: [1.0; 3] }, key: 9 }
+}
+
+test fn still_at(at: [3]f64) -> trs.Trs[f64] { return trs.Trs[f64] { at, turn: quat.Quat.still[f64](), size: [1.0; 3] } }
+test let NOTHING: ?foot.Hit = null
+
+test fn made(m: *mem.Arena, p: *template.Plan) -> *template.Made {
+    let x = mem.create[template.Made](m)
+    x.* = p.make(axes.HOME, orient.Rule {}, m) catch { panic("it is a rig") }
+    return x
+}
+test fn leg(r: *rig.Rig, names: [3]str) -> foot.Leg {
+    let of = fn(r: *rig.Rig, name: str) -> rig.Joint {
+        let j = r.find(name)
+        if j == null { panic("it is there") }
+        return j
+    }
+    return foot.Leg { root: of(r, names[0]), middle: of(r, names[1]), end: of(r, names[2]) }
+}
+
+test "a figure walks, turns and stops over hills with its clip standing still" {
+    let m = rig.own(&testing.alloc)
+    defer rig.disown(m)
+    var p = template.biped(m, template.Biped {})
+    defer p.free()
+    let x = made(m, &p)
+    defer x.rig.free()
+    let r = &x.rig
+    let hips = r.find("hips")
+    if hips == null { panic("it is there") }
+    loop rate in [30.0, 60.0, 144.0][..] {
+        var g = try Gait.new(m, r, hips, [leg(r, ["leftUpperLeg", "leftLowerLeg", "leftFoot"]), leg(r, ["rightUpperLeg", "rightLowerLeg", "rightFoot"])][..])
+        assert(g.legs[0].group != g.legs[1].group)
+        var (q, model) = (pose.Pose.new(m, r), pose.Model.new(m, r))
+        var b = solve.Body { rig: r, pose: &q, model: &model }
+        let how = How {}
+        var way = trajectory.Trajectory.new(m, trs.Trs[f64] { at: [0.0; 3], turn: quat.Quat.still[f64](), size: [1.0; 3] }, axes.HOME, 0.1, 4)
+        var (rays, hits) = ([shape.Line[f64, 3] { from: [0.0; 3], to: [0.0; 3] }; 2], [NOTHING; 2])
+        var was = [[0.0; 3]; 2]
+        var (steps, up_, both) = ([0; 2], [false; 2], 0)
+        loop i in 0..(rate * 9.0) as i64 {
+            let time = i as f64 / rate
+            // Ahead, then round on the spot, then standing.
+            if time < 4.0 { way.wish([0.0, 0.0, 1.0], quat.Quat.still[f64]()) } else if time < 7.0 { way.wish([0.0; 3], quat.Quat.about([0.0, 1.0, 0.0], 2.5)) }
+            way.step(way.next(1.0 / rate), 1.0 / rate)
+            q.rest(r)
+            b.renew()
+            let (stand, soon) = (way.now, way.at(how.seconds))
+            g.asks(&b, stand, soon, how, rays[..])
+            loop k in 0..2 { hits[k] = ground(rays[k].from, time) }
+            g.solve(&b, stand, soon, hits[..], how, 1.0 / rate)
+            var air = 0
+            loop k in 0..2 {
+                let l = &g.legs[k]
+                let at = stand.apply(b.at(l.bone.limb.end) as [3]f64)
+                if l.flying {
+                    air += 1
+                    if !up_[k] { steps[k] += 1 }
+                } else if !up_[k] && i > 0 {
+                    // What stands does not move.
+                    assert(math.distance(at, was[k]) < 2e-3)
+                }
+                assert(l.miss < 0.01)
+                // Never far from the hips.
+                assert(math.norm([at.x - stand.at.x, at.z - stand.at.z]) < 0.5)
+                up_[k] = l.flying
+                was[k] = at
+            }
+            both = math.max(both, air)
+        }
+        assert(both == 1 && steps[0] >= 6 && steps[0] <= 16 && math.abs(steps[0] - steps[1]) <= 2)
+        // At rest both feet are under it again.
+        loop k in 0..2 { assert(!g.legs[k].flying && g.legs[k].want < 1.0) }
+        g.free()
+    }
+}
+
+test "a plate carries a spider that stands on it, and half its legs carry one that walks" {
+    let m = rig.own(&testing.alloc)
+    defer rig.disown(m)
+    var p = template.spider(m, template.Spider {})
+    defer p.free()
+    let x = made(m, &p)
+    defer x.rig.free()
+    let r = &x.rig
+    var bad = lines.Faults.new(m)
+    defer bad.free()
+    var hero = setup.bind(&x.setup, r, m, &bad) catch { panic("its names are there") }
+    defer hero.free()
+    var legs = [foot.Leg { root: 0 as rig.Joint, middle: 0 as rig.Joint, end: 0 as rig.Joint }; 8]
+    var n = 0
+    loop s in x.setup.sections { if s.kind == "leg" {
+        legs[n] = hero.read("leg", s.name, legs[n], &bad)
+        n += 1
+    } }
+    assert(n == 8)
+    var g = try Gait.new(m, r, r.parent[legs[0].root as i64], legs[..])
+    defer g.free()
+    var count = 0
+    loop l in g.legs { count += l.group as i64 }
+    assert(count == 4)
+    var (q, model) = (pose.Pose.new(m, r), pose.Model.new(m, r))
+    var b = solve.Body { rig: r, pose: &q, model: &model }
+    b.renew()
+    // Standing on a plate that goes: the character is carried, and no foot steps or slides on it.
+    var (rays, hits) = ([shape.Line[f64, 3] { from: [0.0; 3], to: [0.0; 3] }; 8], [NOTHING; 8])
+    var first = [[0.0 as f32; 3]; 8]
+    loop i in 0..60 {
+        let time = i as f64 / 60.0
+        q.rest(r)
+        b.renew()
+        let stand = trs.Trs[f64] { at: [200.0 + time * 0.5, 0.0, 0.0], turn: quat.Quat.still[f64](), size: [1.0; 3] }
+        g.asks(&b, stand, stand, How {}, rays[..])
+        loop k in 0..8 { hits[k] = ground(rays[k].from, time) }
+        g.solve(&b, stand, stand, hits[..], How {}, 1.0 / 60.0)
+        loop k in 0..8 {
+            assert(!g.legs[k].flying)
+            if i == 0 { first[k] = b.at(legs[k].end) } else { assert(math.distance(first[k], b.at(legs[k].end)) < 1e-3) }
+        }
+    }
+    let (mid, out) = g.ground([0.0, 1.0, 0.0])
+    assert(math.abs(mid.y) < 1e-9 && out.y > 0.999)
+    // Off the plate and over the hills, round a bend: never more than four in the air, and what stands does not slide.
+    g.reset()
+    var (was, up_, steps) = ([[0.0; 3]; 8], [true; 8], [0; 8])
+    var (stand, last) = (still_at([0.0; 3]), 0.0 as f32)
+    loop i in 0..240 {
+        q.rest(r)
+        b.renew()
+        let on = fn(s: trs.Trs[f64], dt: f64) -> trs.Trs[f64] {
+            let turn = s.turn.mul(quat.Quat.about([0.0, 1.0, 0.0], 0.5 * dt)).normalize()
+            return trs.Trs[f64] { at: s.at + turn.rotate([0.0, 0.0, 0.8 * dt]), turn, size: s.size }
+        }
+        stand = on(stand, 1.0 / 60.0)
+        let soon = on(stand, 0.25)
+        g.asks(&b, stand, soon, How {}, rays[..])
+        loop k in 0..8 { hits[k] = ground(rays[k].from, 0.0) }
+        g.solve(&b, stand, soon, hits[..], How {}, 1.0 / 60.0)
+        var air = 0
+        loop k in 0..8 {
+            let l = &g.legs[k]
+            let at = stand.apply(b.at(l.bone.limb.end) as [3]f64)
+            if l.flying {
+                air += 1
+                if !up_[k] { steps[k] += 1 }
+            } else if !up_[k] { assert(math.distance(at, was[k]) < 5e-3) }
+            up_[k] = l.flying
+            was[k] = at
+        }
+        assert(air <= 4)
+        // The body does not hop.
+        let high = b.at(g.hips).y
+        if i > 0 { assert(math.abs(high - last) < 0.012) }
+        last = high
+    }
+    loop n in steps[..] { assert(n >= 4) }
+}

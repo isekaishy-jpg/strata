@@ -1,0 +1,231 @@
+//! The bodies of a character for physics, from its mesh: for each joint that is given a capsule or a box about what moves with
+//! it, and what it weighs.
+//!
+//!     let parts = try bodies.fit(alloc, &r, &r.skins[0], points, ties, more, bodies.person(&roles, &room), bodies.How {})
+//!     parts[3].limit = ...                                    // `setup/check.limits_from` finds them in clips
+//!     var doll = try ragdoll.Ragdoll.new(alloc, &r, parts)
+//!
+//! A point goes with the nearest joint above it that is given, so fingers are in the hand's box. A capsule is as thick as four
+//! fifths of its points are far from its middle: what stands out, a pocket or a loose sleeve, does not make it thicker.
+
+use std.math
+use std.mem
+use std.sort
+use std.vec
+use kit.math.matrix.small
+use kit.math.quat
+use kit.math.trs
+use kit.anim.rig
+use kit.anim.rig.humanoid
+use kit.anim.skin
+use kit.anim.solve
+use kit.anim.solve.ragdoll
+
+up type How = {
+    /// What all of them weigh together, shared out by their volumes.
+    mass: f32 = 70.0,
+    /// A part is a box when it is by so much wider than it is thick.
+    flat: f32 = 1.5,
+}
+
+/// The joints that a person's bodies are usually of, those there are; `out` has room for 15.
+up fn person(h: *humanoid.Humanoid, out: []rig.Joint) -> []rig.Joint {
+    var n = 0
+    loop role in [
+        humanoid.Role.Hips, humanoid.Role.Chest, humanoid.Role.Head, humanoid.Role.LeftUpperArm, humanoid.Role.LeftLowerArm, humanoid.Role.LeftHand, humanoid.Role.RightUpperArm,
+        humanoid.Role.RightLowerArm, humanoid.Role.RightHand, humanoid.Role.LeftUpperLeg, humanoid.Role.LeftLowerLeg, humanoid.Role.LeftFoot, humanoid.Role.RightUpperLeg, humanoid.Role.RightLowerLeg,
+        humanoid.Role.RightFoot,
+    ][..] {
+        let j = h.joints[role as i64]
+        if j as i64 < 0 { continue }
+        out[n] = j
+        n += 1
+    }
+    return out[0..n]
+}
+
+// The turn whose y goes along `y`, with x as near to `x` as can be.
+fn along(y: [3]f32, x: [3]f32) -> quat.Quat[f32] {
+    let b = math.normalize(y)
+    let side = x - b * math.dot(x, b)
+    let a = if math.norm(side) > 1e-4 { math.normalize(side) } else { solve.across(b) }
+    return quat.Quat.from_matrix([a, b, math.cross(a, b)]).normalize()
+}
+
+fn by_size(a: f32, b: f32) -> i64 { return if a < b { -1 } else if a > b { 1 } else { 0 } }
+
+// The least and the most of some numbers without the outermost of them.
+fn span(x: []f32, but: f64) -> (f32, f32) {
+    sort.quicksort(x, by_size)
+    let k = (x.len as f64 * but) as i64
+    return (x[k], x[x.len - 1 - k])
+}
+
+/// `joints` with those above before those below. One that no point goes with has a small ball. The result lies in `alloc`.
+up fn fit(alloc: mem.Allocator, r: *rig.Rig, bones: *rig.Skin, points: []skin.Point, ties: []skin.Tie, more: []skin.Tie, joints: []rig.Joint, how: How) -> []ragdoll.Part ! solve.SolveErr {
+    loop j in joints { if !solve.has(r, j) { return err(solve.SolveErr.NotUnder("")) } }
+    let scratch = rig.own(alloc)
+    defer rig.disown(scratch)
+    let n = r.count()
+    // For each joint which of those given it goes with, and how it stands.
+    let (by, at) = (rig.many(scratch, n, -1), rig.many(scratch, n, trs.Trs.still[f32]()))
+    loop i, j in joints { by[j as i64] = i }
+    loop j in 0..n {
+        let p = r.parent[j] as i64
+        let own = rig.one(r.rest, j as rig.Joint)
+        at[j] = if p >= 0 { at[p].mul(own) } else { own }
+        if by[j] < 0 && p >= 0 { by[j] = by[p] }
+    }
+    // The points of each, as its joint has them.
+    let (count, first) = (rig.many(scratch, joints.len, 0), rig.many(scratch, joints.len + 1, 0))
+    let of = rig.many(scratch, points.len, -1)
+    loop i in 0..points.len {
+        var (best, much) = (0 as u16, 0.0 as f32)
+        loop half in 0..if more.len > 0 { 2 } else { 1 } {
+            let t = if half == 0 { ties[i] } else { more[i] }
+            loop k in 0..4 {
+                if t.weights[k] > much {
+                    best = t.joints[k]
+                    much = t.weights[k]
+                }
+            }
+        }
+        if !(much > 0.0) || best as i64 >= bones.joints.len { continue }
+        of[i] = by[bones.joints[best as i64] as i64]
+        if of[i] >= 0 { count[of[i]] += 1 }
+    }
+    loop i in 0..joints.len { first[i + 1] = first[i] + count[i] }
+    let all = rig.many(scratch, first[joints.len], [0.0 as f32; 3])
+    loop i in 0..joints.len { count[i] = 0 }
+    loop i, p in points {
+        let body = of[i]
+        if body < 0 { continue }
+        // Through the joint it leans on most, which is the same at rest for all of them.
+        let t = ties[i]
+        var k = 0
+        loop q in 1..4 { if t.weights[q] > t.weights[k] { k = q } }
+        let one = t.joints[k] as i64
+        let m = &bones.bind[one]
+        let there = at[bones.joints[one] as i64].apply((m[0] * p.place.x + m[1] * p.place.y + m[2] * p.place.z + m[3]).xyz)
+        all[first[body] + count[body]] = at[joints[body] as i64].inverse().apply(there)
+        count[body] += 1
+    }
+
+    let out = rig.many(alloc, joints.len, ragdoll.Part { joint: 0, at: trs.Trs.still[f32](), shape: ragdoll.Shape.Capsule(0.0, 0.0), mass: 0.0 })
+    var volume = 0.0 as f32
+    loop i, j in joints {
+        let mine = all[first[i]..first[i + 1]]
+        out[i].joint = j
+        if mine.len < 8 {
+            let thick = math.max(r.height * 0.01, 1e-4)
+            out[i].shape = ragdoll.Shape.Capsule(thick, 0.0)
+            out[i].mass = thick * thick * thick * 4.0
+            volume += out[i].mass
+            continue
+        }
+        // Which way it lies: to the only one that hangs on it, or by its points.
+        var (below, one) = (0, [0.0 as f32; 3])
+        loop k in joints {
+            let p = r.parent[k as i64] as i64
+            if p >= 0 && by[p] == i && k != j {
+                below += 1
+                one = at[j as i64].inverse().apply(at[k as i64].at)
+            }
+        }
+        var middle: [3]f32 = [0.0; 3]
+        loop p in mine { middle += p / mine.len as f32 }
+        var spread: [3][3]f32 = [[0.0; 3]; 3]
+        loop p in mine { loop a in 0..3 { spread[a] += (p - middle) * (p[a] - middle[a]) } }
+        let ways = small.eigen_symmetric(spread).vectors
+        var (longest, wider) = (ways[0], ways[1])
+        if below == 1 && math.norm(one) > 1e-4 { longest = math.normalize(one) }
+        let turn = along(longest, wider)
+        let (x, y, z) = (rig.many(scratch, mine.len, 0.0 as f32), rig.many(scratch, mine.len, 0.0 as f32), rig.many(scratch, mine.len, 0.0 as f32))
+        loop k, p in mine {
+            let v = turn.conj().rotate(p)
+            x[k] = v.x
+            y[k] = v.y
+            z[k] = v.z
+        }
+        let ((ax, bx), (ay, by_), (az, bz)) = (span(x, 0.02), span(y, 0.01), span(z, 0.02))
+        let half: [3]f32 = [(bx - ax) / 2.0, (by_ - ay) / 2.0, (bz - az) / 2.0]
+        let mid: [3]f32 = [(bx + ax) / 2.0, (by_ + ay) / 2.0, (bz + az) / 2.0]
+        out[i].at = trs.Trs[f32] { at: turn.rotate(mid), turn, size: [1.0; 3] }
+        if math.max(half.x, half.z) > how.flat * math.min(half.x, half.z) {
+            out[i].shape = ragdoll.Shape.Box(half)
+            out[i].mass = half.x * half.y * half.z * 8.0
+        } else {
+            loop k, p in mine {
+                let v = turn.conj().rotate(p) - mid
+                x[k] = math.hypot(v.x, v.z)
+            }
+            sort.quicksort(x, by_size)
+            let thick = math.max(x[mine.len * 4 / 5], 1e-4)
+            let rest = math.max(half.y - thick, 0.0)
+            out[i].shape = ragdoll.Shape.Capsule(thick, rest)
+            out[i].mass = math.PI as f32 * thick * thick * (rest * 2.0 + thick * 4.0 / 3.0)
+        }
+        volume += out[i].mass
+    }
+    loop i in 0..out.len { out[i].mass *= how.mass / volume }
+    return ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use kit.math.axes
+test use kit.anim.setup.orient
+test use kit.anim.setup.template
+test use kit.anim.setup.weights
+test use kit.tests.anim_stage as stage
+
+test "a person's bodies are about its flesh, and weigh what it does" {
+    let m = rig.own(&testing.alloc)
+    defer rig.disown(m)
+    var plan = template.biped(m, template.Biped {})
+    defer plan.free()
+    var made = try plan.make(axes.HOME, orient.Rule {}, m)
+    defer made.rig.free()
+    var flesh = stage.Flesh.new(m)
+    flesh.person(&made.rig)
+    var w = try weights.bind(m, &made.rig, flesh.points.slice(), flesh.faces.slice(), weights.Want { cells: 96 })
+    defer w.free()
+    let points = rig.many(m, flesh.points.len, skin.Point { place: [0.0; 3] })
+    loop i, p in flesh.points.slice() { points[i].place = p }
+    let h = humanoid.guess(&made.rig, m)
+    var room = [0 as rig.Joint; 15]
+    let joints = person(&h, room[..])
+    assert(joints.len == 15)
+    let parts = try fit(m, &made.rig, &w.skin, points, w.ties, w.ties[0..0], joints, How {})
+    var mass = 0.0 as f32
+    loop p in parts {
+        mass += p.mass
+        assert(p.mass > 0.1 && p.mass < 40.0)
+    }
+    // How far each point stands out of all of them.
+    var (far, most) = (0, 0.0 as f32)
+    loop q in points {
+        var out = math.INF as f32
+        loop p in parts {
+            let (at, turn) = solve.at_rest(&made.rig, p.joint)
+            let v = turn.mul(p.at.turn).conj().rotate(q.place - at - turn.rotate(p.at.at))
+            out = math.min(out, match p.shape {
+                Capsule(thick, half) => math.norm([v.x, v.y - math.clamp(v.y, -half, half), v.z]) - thick
+                Box(half) => math.norm(math.max(math.abs(v) - half, 0.0))
+            })
+        }
+        if out > 0.02 { far += 1 }
+        most = math.max(most, out)
+    }
+    assert(far < points.len / 10 && most < 0.06)
+    assert(math.abs(mass - 70.0) < 1e-3)
+    // Left as right.
+    loop k in 3..6 { assert(math.abs(parts[k].mass - parts[k + 3].mass) < 0.1 * parts[k].mass) }
+    // It can be made, and each hangs where it should.
+    var doll = try ragdoll.Ragdoll.new(m, &made.rig, parts)
+    defer doll.free()
+    loop i, on in [-1, 0, 1, 1, 3, 4, 1, 6, 7, 0, 9, 10, 0, 12, 13][..] { assert(doll.hinges[i].on == on) }
+}

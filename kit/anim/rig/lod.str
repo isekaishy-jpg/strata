@@ -1,0 +1,203 @@
+//! Fewer joints for those far away.
+//!
+//!     let much = lod.swings(&r, alloc)                                    // how much each joint matters, by the bones alone
+//!     lod.leaning(&r, &r.skins[0], points, ties, more, much)              // or better: by how far the mesh goes with it
+//!     var small = try lod.levels(&r, much, [48, 24, 8][..], [head][..], alloc)
+//!     p.count = small.at(2)                                               // 24 joints are posed, blended and put in the model
+//!
+//! The rig that comes back has the same joints in another order: those that matter most first. Then a level is a number, and
+//! all else takes that many joints from the front. Do it once, before clips are made for the rig; `clip/edit`'s `on` brings
+//! over those that were.
+//!
+//! **A joint that is left out stands at rest in its parent.** A mesh that leans on it goes along with what is kept:
+//! `skin.at_level`. Joints are worked eight at a time, so that levels of whole eights are the best use.
+
+use std.math
+use std.mem
+use std.sort
+use kit.anim.rig
+use kit.anim.skin
+
+/// For each joint how much of the body swings with it, by the lengths of the bones: the hips all of it, a finger's end nothing.
+/// Helpers are nothing. What comes back is the allocator's.
+up fn swings(r: *rig.Rig, alloc: mem.Allocator) -> []f32 {
+    let out = rig.many(alloc, r.count(), 0.0 as f32)
+    var i = r.count() - 1
+    // A child comes after its parent.
+    loop i >= 0 {
+        let p = r.parent[i] as i64
+        if p >= 0 && r.uses[i] == rig.Use.Body { out[p] += out[i] + math.norm(rig.one(r.rest, i as rig.Joint).at) }
+        i -= 1
+    }
+    return out
+}
+
+/// Adds how much of a mesh swings with each joint: how far its points are from the joint, those that lean on it or on what
+/// stands in it.
+up fn leaning(r: *rig.Rig, bones: *rig.Skin, points: []skin.Point, ties: []skin.Tie, more: []skin.Tie, out: []f32) {
+    loop i, p in points {
+        loop half in 0..if more.len > 0 { 2 } else { 1 } {
+            let t = if half == 0 { ties[i] } else { more[i] }
+            loop k in 0..4 {
+                if !(t.weights[k] > 0.0) { continue }
+                let one = t.joints[k] as i64
+                // Where the point is as the joint at rest has it, and then as each above has it.
+                let m = &bones.bind[one]
+                var at = (m[0] * p.place.x + m[1] * p.place.y + m[2] * p.place.z + m[3]).xyz
+                var j = bones.joints[one] as i64
+                loop j >= 0 {
+                    out[j] += t.weights[k] * math.norm(at)
+                    at = rig.one(r.rest, j as rig.Joint).apply(at)
+                    j = r.parent[j] as i64
+                }
+            }
+        }
+    }
+}
+
+type Place = { joint: i32, much: f32 }
+
+/// The same figure with the joints that have most of `much` first, and as many levels as `most` has numbers and one: all
+/// joints, and then so many. Those of `keep` are in every level, and so is what they stand in: a hand that holds a lantern. A
+/// level is larger than asked if it must be for them.
+up fn levels(r: *rig.Rig, much: []f32, most: []i64, keep: []rig.Joint, alloc: mem.Allocator) -> rig.Rig ! rig.RigErr {
+    let scratch = rig.own(alloc)
+    defer rig.disown(scratch)
+    let n = r.count()
+    let all = rig.many(scratch, n, Place { joint: 0, much: 0.0 })
+    loop i in 0..n { all[i] = Place { joint: i as i32, much: if r.parent[i] as i64 < 0 { math.INF as f32 } else { much[i] } } }
+    loop j in keep { all[j as i64].much = math.INF as f32 }
+    // None matters less than what stands in it.
+    var kept = 0
+    var i = n - 1
+    loop i >= 0 {
+        let p = r.parent[i] as i64
+        if p >= 0 { all[p].much = math.max(all[p].much, all[i].much) }
+        if math.is_inf(all[i].much) { kept += 1 }
+        i -= 1
+    }
+    // Alike ones stay as they were, so that a parent is before its children.
+    sort.stable(all, fn(a: Place, b: Place) -> i64 { return if a.much > b.much { -1 } else if a.much < b.much { 1 } else { 0 } }, scratch)
+
+    var b = rig.Builder.new(scratch, r.axes)
+    let to = rig.many(scratch, n, 0)
+    loop x in all {
+        let j = x.joint as i64
+        let p = r.parent[j] as i64
+        let rest = rig.one(r.rest, j as rig.Joint)
+        to[j] = if r.uses[j] == rig.Use.Helper { b.helper(r.names[j], if p < 0 { -1 } else { to[p] }, rest) } else { b.joint(r.names[j], if p < 0 { -1 } else { to[p] }, rest) }
+    }
+    loop i, c in r.channels { _ = b.channel(c, r.channel_rest[i]) }
+    loop s in r.sockets { b.socket(s.name, to[s.joint as i64], s.at) }
+    loop s in r.skins {
+        let joints = rig.many(scratch, s.joints.len, 0)
+        loop i, j in s.joints { joints[i] = to[j as i64] }
+        b.skin(s.name, joints, s.bind)
+    }
+    var out = try b.finish(alloc)
+    let counts = rig.many(out.memory, most.len + 1, n as i32)
+    loop i, m in most { counts[i + 1] = math.clamp(m, kept, counts[i] as i64) as i32 }
+    out.levels = counts
+    return ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+test use std.testing
+test use kit.math.axes
+test use kit.math.quat
+test use kit.math.trs
+test use kit.anim.pose
+test use kit.anim.setup.orient
+test use kit.anim.setup.template
+test use kit.tests.anim_stage as stage
+
+test "what matters most comes first, what is kept is kept, and it is the same figure" {
+    let m = rig.own(&testing.alloc)
+    defer rig.disown(m)
+    var s = stage.Stage.person(m, 3, 1.0, 1.0, axes.HOME)
+    defer s.rig.free()
+    let much = swings(&s.rig, m)
+    let hand = s.rig.find("LeftHand")
+    if hand == null { panic("it is there") }
+    var r = try levels(&s.rig, much, [12, 8, 2][..], [hand][..], m)
+    defer r.free()
+    try r.check()
+    assert(r.at(0) == 20 && r.at(1) == 12 && r.at(2) == 8 && r.at(9) == r.at(3))
+    // Hips, spine, chest, shoulder, arm, forearm, hand.
+    assert(r.at(3) == 7)
+    loop i in 0..r.count() {
+        let j = s.rig.find(r.names[i])
+        if j == null { panic("all are there") }
+        let (p, q) = (r.parent[i] as i64, s.rig.parent[j as i64] as i64)
+        assert(p < i && (p < 0) == (q < 0) && (p < 0 || r.names[p] == s.rig.names[q]))
+        let (a, b) = (rig.one(r.rest, i as rig.Joint), rig.one(s.rig.rest, j))
+        assert(a.at == b.at && a.size == b.size && a.turn.angle(b.turn) < 1e-3)
+        if i < 7 { assert(j == hand || s.rig.under(hand, j)) }
+    }
+}
+
+test "a mesh at a level goes with what is kept, just as if the others stood at rest" {
+    let m = rig.own(&testing.alloc)
+    defer rig.disown(m)
+    var p = template.biped(m, template.Biped {})
+    defer p.free()
+    var made = try p.make(axes.HOME, orient.Rule {}, m)
+    defer made.rig.free()
+    let of = &made.rig
+    var f = stage.Flesh.new(m)
+    f.person(of)
+    let (points, ties) = (f.points.slice(), rig.many(m, f.points.len, skin.Tie {}))
+    loop i, name in f.of.slice() {
+        let j = of.find(name)
+        if j != null { ties[i] = skin.Tie { joints: [j as i64 as u16, 0, 0, 0], weights: [1.0, 0.0, 0.0, 0.0] } }
+    }
+    // A skin of all joints, whose rest is not the rig's: a forearm is turned.
+    let (joints, bind) = (rig.many(m, of.count(), 0 as rig.Joint), rig.many(m, of.count(), math.identity[f32, 4]()))
+    var (out, stood) = (pose.Pose.new(m, of), pose.Model.new(m, of))
+    let arm = of.find("leftLowerArm")
+    if arm == null { panic("it is there") }
+    out.set(arm, trs.Trs[f32] { at: out.get(arm).at, turn: quat.Quat.exp([0.5 as f32, 0.2, 0.9]), size: [1.0; 3] })
+    out.to_model(of, &stood)
+    loop i in 0..of.count() {
+        joints[i] = i as rig.Joint
+        bind[i] = math.inverse(stood.at[i])
+    }
+    let bones = rig.Skin { name: "body", joints, bind }
+    let much = rig.many(m, of.count(), 0.0 as f32)
+    let mesh = rig.many(m, points.len, skin.Point { place: [0.0; 3] })
+    loop i, p in points { mesh[i].place = p }
+    leaning(of, &bones, mesh, ties, ties[0..0], much)
+    // The hips swing all, a forearm less than its arm.
+    let hips = of.find("hips")
+    if hips == null { panic("it is there") }
+    assert(much[hips as i64] > much[arm as i64] && much[of.parent[arm as i64] as i64] > much[arm as i64] && much[arm as i64] > 0.0)
+    var r = try levels(of, much, [8][..], [0 as rig.Joint][0..0], m)
+    defer r.free()
+    var x = pose.Pose.new(m, &r)
+    var (all, few) = (pose.Model.new(m, &r), pose.Model.new(m, &r))
+    var g = rand.Rng.new(4)
+    // The first eight move, the rest are at rest.
+    loop i in 1..8 {
+        let j = i as rig.Joint
+        rig.put_turn(x.joints, j, rig.turn_of(x.joints, j).mul(quat.Quat.exp(stage.some(&g) * 0.6)).normalize())
+    }
+    let renamed = rig.many(m, joints.len, 0 as rig.Joint)
+    loop i in 0..joints.len {
+        let j = r.find(of.names[i])
+        if j == null { panic("it is there") }
+        renamed[i] = j
+    }
+    let whole = rig.Skin { name: "body", joints: renamed, bind }
+    let less = skin.at_level(&r, &whole, 1, m)
+    x.to_model(&r, &all)
+    x.count = r.at(1)
+    x.to_model(&r, &few)
+    let (a, b) = (rig.many(m, joints.len, math.identity[f32, 4]()), rig.many(m, joints.len, math.identity[f32, 4]()))
+    all.palette_columns(&whole, a)
+    few.palette_columns(&less, b)
+    loop i in 0..joints.len { loop c in 0..4 { assert(math.distance(a[i][c], b[i][c]) < 1e-4) } }
+}

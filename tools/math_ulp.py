@@ -374,22 +374,24 @@ def time_program(module, alias, crt):
               '    if sink == 12345.678 { io.println("!") }', "}", "fn main() {",
               "    var sink = 0.0", "    var t = time.Stopwatch.start()"]
     starts = {"ln": "0.5", "log2": "0.5", "log10": "0.5", "acosh": "1.1", "pow": "1.1", "fast_ln": "0.5", "fast_pow": "1.1"}
+    # 2,000,000 steps from 0.1 end at 2.7, and these are of numbers up to 1.
+    steps = {"asin": "0.0000004", "acos": "0.0000004", "atanh": "0.0000004"}
     extra = {2: ", 0.75", 3: ", 0.75, 0.5"}
     for name, width, args, _ in FUNCTIONS:
-        base = name.replace("_f64", "")
-        targets = [(name, f"{alias}.{callee(name)}")]
+        base = callee(name)
+        targets = [(name, f"{alias}.{base}")]
         if crt and name in CRT:
             targets.append(("crt_" + name, CRT[name]))
         for label, fn in targets:
             t32 = width == 32 and not label.startswith("crt_")
             ty = "f32" if t32 else "f64"
             v = "v_" + label
-            start_at = starts.get(base, "0.1")
+            start_at, step = starts.get(base, "0.1"), steps.get(base, "0.0000013")
             more = extra.get(args, "").replace("0.75", "0.75" if not t32 else "0.75 as f32").replace("0.5", "0.5" if not t32 else "0.5 as f32")
             if args == 2 and base in ("pow", "fast_pow"):
                 more = ", 2.5" if not t32 else ", 2.5 as f32"
             lines += ["    t.reset()", f"    var {v}: {ty} = {start_at}",
-                      f"    loop i in 0..N {{ sink = sink + ({fn}({v}{more}) as f64); {v} = {v} + 0.0000013 }}",
+                      f"    loop i in 0..N {{ sink = sink + ({fn}({v}{more}) as f64); {v} = {v} + {step} }}",
                       f'    report("{label}", t.elapsed_ns(), sink)']
     lines.append("}")
     return "\n".join(lines) + "\n"

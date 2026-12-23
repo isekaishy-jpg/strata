@@ -1,0 +1,100 @@
+//! Two eyes: for a screen that shows each its own picture, and for a headset.
+//!
+//!     let eyes = pair.on_screen(pose, 0.063, 2.0, wide)         // 2 metres ahead both see the same place of the screen
+//!     let (glass, wide) = pair.by_angles(l, r, t, b, 0.05)      // a headset's four angles for one eye
+//!     left = pair.at_eye(head, eye_place, eye_turn)  left.lens = glass
+//!
+//! Then each is a pose like any other. What neither sees is left out at once by `pair.both`.
+
+use std.math
+use kit.math.quat
+use kit.camera.lens
+use kit.camera.pose
+
+/// The left and the right eye, `apart` from each other, for a screen on which what is `far` ahead has no depth: nearer it stands
+/// before the screen, further behind it. Neither eye is turned, which would tilt what is high and low.
+up fn on_screen(p: pose.Pose, apart: f64, far: f64, wide: f64) -> [2]pose.Pose {
+    var out = [p, p]
+    let across = 2.0 * p.lens.half(wide) * wide * if p.lens.kind == lens.Kind.Deep { far } else { 1.0 }
+    loop i, side in [-0.5, 0.5][..] {
+        out[i].at = p.at + p.step([side * apart, 0.0, 0.0])
+        if p.lens.kind == lens.Kind.Deep { out[i].lens.shift = p.lens.shift - [side * apart / across, 0.0] }
+    }
+    return out
+}
+
+/// One eye of a headset by its four angles, to the left, right, up and down, as OpenXR gives them: those to the left and down
+/// are below 0. And how many times as wide as high the picture is, which is to be given to `Pose.view`, whatever shape the
+/// texture has.
+up fn by_angles(left: f64, right: f64, above: f64, below: f64, near: f64) -> (lens.Lens, f64) {
+    let (l, r, t, b) = (math.tan(left), math.tan(right), math.tan(above), math.tan(below))
+    let wide = (r - l) / (t - b)
+    var out = lens.high(math.atan((t - b) * 0.5) * 2.0)
+    out.near = near
+    out.planned = wide
+    out.shift = [(l + r) * 0.5 / (r - l), (t + b) * 0.5 / (t - b)]
+    return (out, wide)
+}
+
+/// The eye that is at `place` and turned by `turn` in the head, whose pose is `head`: to the right, above and ahead, and turned as
+/// the head's own axes have it.
+up fn at_eye(head: pose.Pose, place: [3]f64, turn: quat.Quat[f64]) -> pose.Pose {
+    var out = head
+    out.at = head.at + head.step(place)
+    out.turn = head.turn.mul(turn).normalize()
+    return out
+}
+
+/// One pose that sees all that two do which are turned alike and stand side by side, and as little more as may be: for leaving
+/// things out once and not twice. With its shape.
+up fn both(left: *pose.Pose, right: *pose.Pose, wide: f64) -> (pose.Pose, f64) {
+    let (a, b) = (left.lens.edges(wide), right.lens.edges(wide))
+    let e = [math.min(a[0], b[0]), math.max(a[1], b[1]), math.min(a[2], b[2]), math.max(a[3], b[3])]
+    let apart = math.distance(left.at, right.at)
+    // Where the left one's left side and the right one's right side meet, behind them.
+    let back = apart / (e[1] - e[0])
+    var out = left.*
+    out.at = left.at + left.step([-e[0] * back, 0.0, -back])
+    out.lens.field = math.atan((e[3] - e[2]) * 0.5) * 2.0
+    out.lens.keep = lens.Keep.High
+    out.lens.shift = [(e[0] + e[1]) * 0.5 / (e[1] - e[0]), (e[2] + e[3]) * 0.5 / (e[3] - e[2])]
+    out.lens.near = left.lens.near + back
+    out.lens.far = left.lens.far + back
+    out.reach = left.reach + back
+    return (out, (e[1] - e[0]) / (e[3] - e[2]))
+}
+
+test fn must(p: ?[3]f64) -> [3]f64 {
+    if p == null { panic("behind") }
+    return p
+}
+
+test "no depth at the screen, and one that sees what both do" {
+    let head = pose.at([1.0, 2.0, 3.0]).looking([4.0, 3.0, 9.0])
+    let size = [1600.0, 1000.0]
+    let eyes = on_screen(head, 0.064, 2.0, 1.6)
+    let place = head.from_screen([300.0, 200.0], 2.0, size)
+    let (a, b) = (must(eyes[0].on_screen(place, size)), must(eyes[1].on_screen(place, size)))
+    assert(math.distance(a.xy, [300.0, 200.0]) < 1e-9 && math.distance(b.xy, a.xy) < 1e-9)
+    // Nearer, the left eye sees it further to the right.
+    let near = head.from_screen([300.0, 200.0], 1.0, size)
+    assert(must(eyes[0].on_screen(near, size)).x > must(eyes[1].on_screen(near, size)).x + 10.0)
+    let (one, wide) = both(&eyes[0], &eyes[1], 1.6)
+    loop p in eyes[..] {
+        loop corner in [[0.0, 0.0], [1600.0, 0.0], [1600.0, 1000.0], [0.0, 1000.0]][..] {
+            loop far in [0.1, 3.0, 1000.0][..] {
+                let q = must(one.on_screen(p.from_screen(corner, far, size), [wide, 1.0]))
+                assert(q.x > -1e-9 && q.x < wide + 1e-9 && q.y > -1e-9 && q.y < 1.0 + 1e-9 && q.z >= one.lens.near - 1e-9)
+            }
+        }
+    }
+}
+
+test "a headset's angles are its edges" {
+    let (l, wide) = by_angles(-0.9, 0.7, 0.8, -0.95, 0.05)
+    let e = l.edges(wide)
+    loop i, a in [-0.9, 0.7, -0.95, 0.8][..] { assert(math.abs(e[i] - math.tan(a)) < 1e-14) }
+    let head = pose.at([0.0; 3])
+    // The right in glTF's axes is -x.
+    assert(at_eye(head, [0.03, 0.0, 0.0], quat.Quat.still[f64]()).at.x < 0.0)
+}

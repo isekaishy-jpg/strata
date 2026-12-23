@@ -1,0 +1,196 @@
+//! A camera of two dimensions: a flat game, a map, a canvas, a plot. The middle of the picture, how much of the world is seen
+//! from top to bottom, and a turn.
+//!
+//!     var cam = flat.Flat { at: hero, height: 12.0 }
+//!     cam.zoom(1.2, mouse, size)                       // larger, what is under the pointer staying there
+//!     let place = cam.to_world(mouse, size)
+//!     let mats = cam.view(view.VULKAN, width / height)
+//!
+//! Following is in `kit.camera.flat.window`, keeping to a room in `kit.camera.bounds`, and going far in
+//! `kit.camera.flat.flight`. Pixels are from the left and from the top.
+
+use std.math
+use kit.math.shape
+use kit.math.view
+use kit.camera.touch
+
+up type Flat = {
+    at: [2]f64 = [0.0; 2],
+    height: f64 = 10.0,
+    /// Radians, from x to y in the world: the picture turns the other way.
+    turn: f64 = 0.0,
+    /// Whether y goes down the screen, as in many games and all drawings of pages.
+    y_down: bool = false,
+}
+
+/// For the graphics card: the matrix takes places less `at`, as `f32`, so that nothing trembles far out.
+up type View = { whole: [4][4]f32, at: [2]f64 }
+
+/// Whether it can show anything.
+up fn Flat.sound(c: *Flat) -> bool {
+    return math.all(math.is_finite(c.at)) && c.height > 0.0 && math.is_finite(c.height) && math.is_finite(c.turn)
+}
+
+// The world's step for one to the right on the screen, and for one up.
+fn Flat.sides(c: *Flat) -> ([2]f64, [2]f64) {
+    let (s, k) = math.sin_cos(c.turn)
+    return ([k, s], if c.y_down { [s, -k] } else { [-s, k] })
+}
+
+/// How long a pixel is in the world.
+up fn Flat.pixel(c: *Flat, size: [2]f64) -> f64 { return c.height / size.y }
+
+/// From the middle to the sides, on a screen `wide` times as wide as high.
+up fn Flat.half(c: *Flat, wide: f64) -> [2]f64 { return [c.height * wide * 0.5, c.height * 0.5] }
+
+/// The place of the world under a pixel.
+up fn Flat.to_world(c: *Flat, pixel: [2]f64, size: [2]f64) -> [2]f64 {
+    let (x, y) = c.sides()
+    let v = (pixel - size * 0.5) * c.pixel(size)
+    return c.at + x * v.x - y * v.y
+}
+
+/// The pixel a place of the world is at.
+up fn Flat.to_screen(c: *Flat, place: [2]f64, size: [2]f64) -> [2]f64 {
+    let (x, y) = c.sides()
+    let v = place - c.at
+    return size * 0.5 + [math.dot(v, x), -math.dot(v, y)] / c.pixel(size)
+}
+
+/// Matrices for places [x, y, z], z from 0 to 1 being the depth, 0 in front.
+up fn Flat.view(c: *Flat, clip: view.Clip, wide: f64) -> View {
+    let (x, y) = c.sides()
+    let h = c.half(wide)
+    let lens = view.orthographic(clip, -h.x, h.x, -h.y, h.y, 0.0, 1.0)
+    let whole = math.mul(lens, [[x.x, y.x, 0.0, 0.0], [x.y, y.y, 0.0, 0.0], [0.0, 0.0, -1.0, 0.0], [0.0, 0.0, 0.0, 1.0]])
+    return View { whole: [whole[0] as [4]f32, whole[1] as [4]f32, whole[2] as [4]f32, whole[3] as [4]f32], at: c.at }
+}
+
+/// All that may be seen, along the world's axes: for leaving out the rest.
+up fn Flat.box(c: *Flat, wide: f64) -> shape.Box[f64, 2] {
+    let (x, y) = c.sides()
+    let h = c.half(wide)
+    let reach = math.abs(x) * h.x + math.abs(y) * h.y
+    return shape.Box[f64, 2] { lo: c.at - reach, hi: c.at + reach }
+}
+
+/// Moved so that the world goes with the pointer, so many pixels to the right and down.
+up fn Flat.slide(c: *Flat, by: [2]f64, size: [2]f64) {
+    if !math.all(math.is_finite(by)) { return }
+    let (x, y) = c.sides()
+    c.at += (y * by.y - x * by.x) * c.pixel(size)
+}
+
+/// All `by` times as large, what is under `pixel` staying there.
+up fn Flat.zoom(c: *Flat, by: f64, pixel: [2]f64, size: [2]f64) {
+    if !(by > 0.0) || math.is_inf(by) { return }
+    let place = c.to_world(pixel, size)
+    c.at = place + (c.at - place) / by
+    c.height /= by
+}
+
+/// The picture turned with the clock by `by`, what is under `pixel` staying there.
+up fn Flat.spin(c: *Flat, by: f64, pixel: [2]f64, size: [2]f64) {
+    if !math.is_finite(by) { return }
+    let place = c.to_world(pixel, size)
+    c.turn = math.fmod(c.turn + if c.y_down { -by } else { by }, math.TAU)
+    c.at += place - c.to_world(pixel, size)
+}
+
+/// As fingers moved: what is under each stays under it.
+up fn Flat.touch(c: *Flat, t: touch.Touch, size: [2]f64) {
+    c.slide(t.to - t.from, size)
+    c.zoom(t.by, t.to, size)
+    c.spin(t.turn, t.to, size)
+}
+
+/// The nearest height at which a length of the world is a power of two pixels, counted from `one` pixels: for tiles, each
+/// level of which is twice as fine as the last.
+up fn Flat.stepped(c: *Flat, one: f64, size: [2]f64) -> f64 {
+    return size.y / (one * math.exp2(math.round(math.log2(size.y / c.height / one))))
+}
+
+/// A box of the world in sight, as large as may be, with so many pixels free round it.
+up fn Flat.fit(c: *Flat, b: shape.Box[f64, 2], margin: f64, size: [2]f64) {
+    let room = math.max(size - 2.0 * margin, 1.0)
+    let half = (b.hi - b.lo) * 0.5
+    let (x, y) = c.sides()
+    let need = [math.dot(math.abs(x), half), math.dot(math.abs(y), half)] * 2.0
+    let each = math.max_element(need / room)
+    if !(each > 0.0) || math.is_inf(each) { return }
+    c.at = (b.lo + b.hi) * 0.5
+    c.height = each * size.y
+}
+
+/// For art drawn in pixels of `texel` lengths: the camera at the nearest whole pixel of it, and how many of its pixels, to the
+/// right and up in the world, that is short by. Draw at the first, then move the finished picture by the second: slow
+/// scrolling is even, and nothing in the art shimmers.
+up fn Flat.at_pixels(c: Flat, texel: f64) -> (Flat, [2]f64) {
+    var out = c
+    out.at = [math.round(c.at.x / texel), math.round(c.at.y / texel)] * texel
+    return (out, (c.at - out.at) / texel)
+}
+
+/// As a layer behind or before the world sees it, one that moves by `share` as much: 0 is the sky, 1 the world itself, 2 leaves
+/// close by. At `from` all layers lie as they were drawn.
+up fn Flat.layer(c: Flat, share: f64, from: [2]f64) -> Flat {
+    var out = c
+    out.at = from + (c.at - from) * share
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test let SIZE = [1200.0, 800.0]
+
+test "the pointer keeps what is under it, y up or down, turned or not" {
+    loop k in 0..4 {
+        var c = Flat { at: [3.0, -7.0], height: 20.0, turn: if k >= 2 { 0.4 } else { 0.0 }, y_down: k % 2 == 1 }
+        let (pixel, place) = ([200.0, 650.0], c.to_world([200.0, 650.0], SIZE))
+        assert(math.distance(c.to_screen(place, SIZE), pixel) < 1e-10)
+        c.zoom(2.5, pixel, SIZE)
+        c.spin(0.7, pixel, SIZE)
+        assert(math.distance(c.to_screen(place, SIZE), pixel) < 1e-10 && c.height == 8.0)
+        c.slide([30.0, 40.0], SIZE)
+        assert(math.distance(c.to_screen(place, SIZE), [230.0, 690.0]) < 1e-10)
+        // Two fingers.
+        let (a, b) = ([[300.0, 300.0], [500.0, 420.0]], [[340.0, 280.0], [470.0, 600.0]])
+        let (p, q) = (c.to_world(a[0], SIZE), c.to_world(a[1], SIZE))
+        c.touch(touch.of(a[..], b[..]), SIZE)
+        assert(math.distance(c.to_screen(p, SIZE), b[0]) < 1e-9 && math.distance(c.to_screen(q, SIZE), b[1]) < 1e-9)
+        // The matrix says the same.
+        loop clip in [view.VULKAN, view.OPENGL][..] {
+            let v = c.view(clip, 1.5)
+            let e = view.to_screen(clip, v.whole, [(p.x - v.at.x) as f32, (p.y - v.at.y) as f32, 0.5], SIZE as [2]f32)
+            if e == null { panic("nowhere") }
+            assert(math.distance([e.x as f64, e.y as f64], b[0]) < 1e-3)
+        }
+        let box = c.box(1.5)
+        loop corner in [[0.0, 0.0], [1200.0, 0.0], [1200.0, 800.0], [0.0, 800.0]][..] {
+            let w = c.to_world(corner, SIZE)
+            assert(math.all(math.ge(w, box.lo - 1e-12)) && math.all(math.le(w, box.hi + 1e-12)))
+        }
+        c.fit(shape.Box[f64, 2] { lo: [0.0, 0.0], hi: [30.0, 10.0] }, 50.0, SIZE)
+        var most = 0.0
+        loop corner in [[0.0, 0.0], [30.0, 0.0], [30.0, 10.0], [0.0, 10.0]][..] {
+            most = math.max(most, math.max_element(math.abs(c.to_screen(corner, SIZE) - SIZE * 0.5) - (SIZE * 0.5 - 50.0)))
+        }
+        assert(math.abs(most) < 1e-9)
+    }
+}
+
+test "pixels, layers, steps, and hard ones" {
+    let c = Flat { at: [3.13, 2.0], height: 9.0 }
+    let (d, left) = c.at_pixels(0.0625)
+    assert(d.at == [3.125, 2.0] && math.abs(left.x - 0.08) < 1e-12 && math.abs(left.y) < 1e-15)
+    assert(c.layer(0.0, [1.0, 1.0]).at == [1.0, 1.0] && c.layer(1.0, [1.0, 1.0]).at == c.at)
+    assert(c.stepped(1.0, SIZE) == 12.5)
+    var e = c
+    e.zoom(0.0, [0.0; 2], SIZE)
+    e.zoom(math.NAN, [0.0; 2], SIZE)
+    e.slide([math.INF, 0.0], SIZE)
+    e.spin(math.NAN, [0.0; 2], SIZE)
+    assert(e == c && c.sound())
+}

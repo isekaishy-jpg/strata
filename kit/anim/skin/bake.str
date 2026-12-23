@@ -1,0 +1,173 @@
+//! Clips as textures, for crowds that are drawn without any pose worked out: the graphics card reads where each is.
+//!
+//!     var baked = bake.clips(alloc, &r, &r.skins[0], [&walk, &run, &wave][..], 30.0)
+//!     // One texture of `baked.wide` by `baked.high`, four floats a texel, neither filtered nor with smaller copies.
+//!     let row = baked.strips[1].at(time)                                  // for each character and frame: two rows and how far between
+//!
+//! A row is a frame, and three texels in it are a joint: the rows of its matrix, as `Model.palette` gives them. In the shader:
+//!
+//!     vec4 row(int joint, int k) {
+//!         return mix(texelFetch(baked, ivec2(joint * 3 + k, a), 0), texelFetch(baked, ivec2(joint * 3 + k, b), 0), between);
+//!     }
+//!     // for each of the four joints that a point leans on, by weight: dot(row(joint, k), vec4(place, 1)) is x, y and z for k 0, 1, 2
+//!
+//! To go from one clip to another, read the rows of both and mix those too. Matrices are mixed number by number, which shrinks
+//! a limb between poses that are far apart: bake at 30 frames a second and it is not seen.
+//!
+//! `points` does the same for the points themselves: for a mesh so small that its joints are dearer than its points, and for
+//! cloth and fluids that another program made.
+
+use std.math
+use std.mem
+use kit.anim.clip
+use kit.anim.pose
+use kit.anim.rig
+use kit.anim.skin
+
+/// Where a clip is in the texture.
+up type Strip = { name: str, first: i64, count: i64, long: f64, loops: bool, rows: i64 = 1 }
+
+/// Two rows, and how far from the first to the second: with points, whose frames may take several rows, the first of each.
+up type At = { a: i64, b: i64, between: f32 }
+
+up fn Strip.at(s: *Strip, time: f64) -> At {
+    if s.count < 2 || !(s.long > 0.0) { return At { a: s.first, b: s.first, between: 0.0 } }
+    let t = if s.loops { time / s.long - math.floor(time / s.long) } else { math.clamp(time / s.long, 0.0, 1.0) }
+    let f = t * (s.count - 1) as f64
+    let i = math.clamp(math.floor(f) as i64, 0, s.count - 2)
+    return At { a: s.first + i * s.rows, b: s.first + (i + 1) * s.rows, between: (f - i as f64) as f32 }
+}
+
+up type Baked = {
+    wide: i64,
+    high: i64,
+    /// Row after row.
+    texels: [][4]f32,
+    strips: []Strip,
+    memory: *mem.Arena,
+}
+up fn Baked.free(b: *Baked) { rig.disown(b.memory) }
+
+/// The palettes of some clips of a rig for one skin, `rate` frames a second, their first frame and their last among them.
+up fn clips(alloc: mem.Allocator, r: *rig.Rig, bones: *rig.Skin, all: []*clip.Clip, rate: f64) -> Baked {
+    let m = rig.own(alloc)
+    let scratch = rig.own(alloc)
+    defer rig.disown(scratch)
+    let strips = rig.many(m, all.len, Strip { name: "", first: 0, count: 1, long: 0.0, loops: false })
+    var high = 0
+    loop i, c in all {
+        assert(c.fits(r))
+        let count = if c.long > 0.0 { math.max(math.ceil(c.long * rate - 1e-6) as i64, 1) + 1 } else { 1 }
+        strips[i] = Strip { name: rig.kept_text(m, c.name), first: high, count, long: c.long, loops: c.loops }
+        high += count
+    }
+    let wide = bones.joints.len * 3
+    let texels = rig.many(m, wide * high, [0.0 as f32; 4])
+    var (p, model) = (pose.Pose.new(scratch, r), pose.Model.new(scratch, r))
+    let palette = rig.many(scratch, bones.joints.len, [[0.0 as f32; 4]; 3])
+    loop i, s in strips {
+        loop f in 0..s.count {
+            // The last frame of one that goes round is a hair before its end, or it would be the first.
+            all[i].pose(s.long * math.min(f as f64 / math.max(s.count - 1, 1) as f64, if s.loops { 1.0 - 1e-12 } else { 1.0 }), &p)
+            p.to_model(r, &model)
+            model.palette(bones, palette)
+            loop j in 0..bones.joints.len { loop k in 0..3 { texels[(s.first + f) * wide + j * 3 + k] = palette[j][k] } }
+        }
+    }
+    return Baked { wide, high, texels, strips, memory: m }
+}
+
+/// The palette at a time, as the graphics card has it: for a test of what is seen, and for drawing without one.
+up fn Baked.palette(b: *Baked, at: At, out: [][3][4]f32) {
+    loop j in 0..b.wide / 3 { loop k in 0..3 { out[j][k] = b.texels[at.a * b.wide + j * 3 + k] * (1.0 - at.between) + b.texels[at.b * b.wide + j * 3 + k] * at.between } }
+}
+
+/// Points as they are frame by frame over `long` seconds, all frames of the same points. Two texels are a point: its place, and
+/// its normal. A texture is no wider than `widest`, which must be even: a frame that has more points takes several rows
+/// (`Strip.rows`), and point `i` is at `2 * i % wide` in row `2 * i / wide` of its frame.
+up fn points(alloc: mem.Allocator, name: str, frames: [][]skin.Point, long: f64, loops: bool, widest: i64) -> Baked {
+    assert(frames.len > 0 && widest >= 2 && widest % 2 == 0)
+    let m = rig.own(alloc)
+    let n = frames[0].len
+    let wide = math.max(math.min(n * 2, widest), 2)
+    let rows = math.max((n * 2 + wide - 1) / wide, 1)
+    let texels = rig.many(m, wide * rows * frames.len, [0.0 as f32; 4])
+    loop f, all in frames {
+        assert(all.len == n)
+        loop i, p in all {
+            let at = f * rows * wide + i * 2
+            texels[at] = [p.place.x, p.place.y, p.place.z, 1.0]
+            texels[at + 1] = [p.normal.x, p.normal.y, p.normal.z, 0.0]
+        }
+    }
+    let strips = rig.many(m, 1, Strip { name: rig.kept_text(m, name), first: 0, count: frames.len, long, loops, rows })
+    return Baked { wide, high: rows * frames.len, texels, strips, memory: m }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use kit.math.axes
+test use kit.math.quat
+test use kit.anim.clip.build
+test use kit.tests.anim_stage as stage
+
+test fn wave(m: *mem.Arena, s: *stage.Stage, name: str, long: f64, loops: bool) -> clip.Clip {
+    var k = build.Keys.new(m, &s.rig, name)
+    defer k.free()
+    k.loops = loops
+    let arm = 1 as rig.Joint
+    let own = rig.turn_of(s.rig.rest, arm)
+    loop i in 0..61 {
+        s.pose.rest(&s.rig)
+        let t = i as f64 / 60.0
+        rig.put_turn(s.pose.joints, arm, own.mul(quat.Quat.exp([math.sin(t * math.TAU) as f32, 0.3, 0.0])).normalize())
+        k.record(&s.pose, t * long)
+    }
+    return (k.clip(build.How { rate: 60.0 }, m) catch { panic("a clip") }).clip
+}
+
+test "what is read from the texture is what the clip gives" {
+    let m = rig.own(&testing.alloc)
+    defer rig.disown(m)
+    var s = stage.Stage.chain(m, 6, [1.0; 3])
+    defer s.rig.free()
+    var (a, b) = (wave(m, &s, "wave", 1.0, true), wave(m, &s, "once", 0.73, false))
+    defer a.free()
+    defer b.free()
+    let n = s.rig.count()
+    let (joints, bind) = (rig.many(m, n, 0 as rig.Joint), rig.many(m, n, math.identity[f32, 4]()))
+    loop i in 0..n { joints[i] = i as rig.Joint }
+    let bones = rig.Skin { name: "all", joints, bind }
+    var baked = clips(&testing.alloc, &s.rig, &bones, [&a, &b][..], 30.0)
+    defer baked.free()
+    assert(baked.wide == n * 3 && baked.high == 31 + 23 && baked.strips[1].first == 31 && baked.strips[1].name == "once")
+    let (got, want) = (rig.many(m, n, [[0.0 as f32; 4]; 3]), rig.many(m, n, [[0.0 as f32; 4]; 3]))
+    loop i in 0..200 {
+        let (c, strip) = if i % 2 == 0 { (&a, &baked.strips[0]) } else { (&b, &baked.strips[1]) }
+        let time = i as f64 * 0.0171 - 0.4
+        baked.palette(strip.at(time), got)
+        c.pose(c.wrap().place(time, c.long), &s.pose)
+        s.pose.to_model(&s.rig, &s.model)
+        s.model.palette(&bones, want)
+        loop j in 0..n { loop k in 0..3 { assert(math.distance(got[j][k], want[j][k]) < 0.02) } }
+    }
+}
+
+test "points in more rows than one" {
+    let m = rig.own(&testing.alloc)
+    defer rig.disown(m)
+    let frames = mem.alloc_array[[]skin.Point](m, 5)
+    loop f in 0..5 {
+        frames[f] = rig.many(m, 11, skin.Point { place: [0.0; 3] })
+        loop i in 0..11 { frames[f][i] = skin.Point { place: [i as f32, f as f32, 0.0], normal: [0.0, 0.0, 1.0] } }
+    }
+    var baked = points(&testing.alloc, "cloth", frames[0..5], 2.0, false, 8)
+    defer baked.free()
+    assert(baked.wide == 8 && baked.high == 15 && baked.strips[0].rows == 3)
+    let at = baked.strips[0].at(1.25)
+    assert(at.a == 6 && at.b == 9 && math.abs(at.between - 0.5) < 1e-6)
+    loop i in 0..11 { assert(baked.texels[(at.b + 2 * i / 8) * 8 + 2 * i % 8] == [i as f32, 3.0, 0.0, 1.0]) }
+}

@@ -1,0 +1,116 @@
+//! Flat figures: pieces of paper on joints. The joints, clips, blends and solvers are those of any rig, whose joints lie in one
+//! plane. What such a figure has besides is here: which of its pictures a piece shows, and which piece is in front.
+//!
+//!     let paper = cutout.Cutout { pieces: [
+//!         cutout.Piece { name: "hand", joint: hand, pictures: [OPEN, FIST][..], shown: 0, front: 3.0 },
+//!         ...
+//!     ][..] }
+//!     let seen = paper.lay(&model, p.channels, worn, room)     // from the back to the front
+//!     loop one in seen { draw(one.picture, one.at) }
+//!
+//! Clips change picture and order by channels, which a marked key changes at once (`value.track`'s `Hold`). Whole sets of
+//! pictures are clothes, or another figure on the same joints. Pictures are the caller's, and here only numbers. A piece that
+//! bends is a mesh with `kit.anim.skin`.
+
+use std.math
+use std.mem
+use kit.math.trs
+use kit.anim.pose
+use kit.anim.rig
+
+let NONE = [0]
+
+up type Piece = {
+    name: str = "",
+    joint: rig.Joint,
+    /// How the picture lies in the joint.
+    at: trs.Trs[f32],
+    /// What it can show.
+    pictures: []i64 = NONE[0..0],
+    /// The channel that says which of them, the nearest whole number; one that is not there shows nothing. Without it, -1, the
+    /// first.
+    shown: i64 = -1,
+    /// The higher the nearer to who looks; those of one height as they are in the list.
+    front: f32 = 0.0,
+    /// A channel that is added to it, or -1.
+    raised: i64 = -1,
+}
+
+/// Other pictures for some pieces: a coat, a hat, another figure's all.
+up type Set = {
+    name: str = "",
+    /// For each piece, in the order of the pieces, its pictures; empty for what the set leaves as it is.
+    pictures: [][]i64,
+}
+
+up type Cutout = { pieces: []Piece, sets: ?[]Set = null }
+
+up type Laid = { piece: i64, picture: i64, at: [4][4]f32, front: f32 }
+
+/// What is seen of a figure in a pose, from the back to the front, in `out`, which has room for all pieces. `worn` are the sets
+/// it wears, by their numbers; of several for one piece the last holds.
+up fn Cutout.lay(c: *Cutout, m: *pose.Model, channels: []f32, worn: []i64, out: []Laid) -> []Laid {
+    assert(out.len >= c.pieces.len)
+    var n = 0
+    loop i, p in c.pieces {
+        var from = p.pictures
+        let sets = c.sets
+        if sets != null { loop w in worn { if i < sets[w].pictures.len && sets[w].pictures[i].len > 0 { from = sets[w].pictures[i] } } }
+        let which = if p.shown < 0 { 0.0 as f32 } else { math.round(channels[p.shown]) }
+        if !(which >= 0.0 && which < from.len as f32) { continue }
+        let front = p.front + if p.raised < 0 { 0.0 as f32 } else { channels[p.raised] }
+        // To its place, behind what is before it in the list and as high.
+        var at = n
+        loop at > 0 && out[at - 1].front > front {
+            out[at] = out[at - 1]
+            at -= 1
+        }
+        out[at] = Laid { piece: i, picture: from[which as i64], at: math.mul(m.at[p.joint as i64], p.at.to_matrix()), front }
+        n += 1
+    }
+    return out[0..n]
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use kit.math.axes
+test use kit.math.quat
+
+test "pieces come from back to front, change their pictures in steps, and wear what is over the rest" {
+    let still = trs.Trs[f32] { at: [0.0, 1.0, 0.0], turn: quat.Quat.still[f32](), size: [1.0; 3] }
+    var b = rig.Builder.new(&testing.alloc, axes.HOME)
+    defer b.free()
+    let body = b.joint("body", -1, still)
+    _ = b.joint("arm", body, still)
+    _ = b.channel("hand", 0.0)
+    _ = b.channel("arm in front", 0.0)
+    var r = b.finish(&testing.alloc) catch { panic("no rig") }
+    defer r.free()
+    var (p, m) = (pose.Pose.new(&testing.alloc, &r), pose.Model.new(&testing.alloc, &r))
+    defer p.free(&testing.alloc)
+    defer m.free(&testing.alloc)
+    p.to_model(&r, &m)
+    let (one, two, three, coat, nothing) = ([10], [20, 21], [30], [90], [0])
+    let pieces = [
+        Piece { name: "arm", joint: 1 as rig.Joint, at: still, pictures: two[..], shown: 0, front: 1.0, raised: 1 }, Piece { name: "body", joint: 0 as rig.Joint, at: still, pictures: one[..], front: 2.0 },
+        Piece { name: "badge", joint: 0 as rig.Joint, at: still, pictures: three[..], front: 2.0 },
+    ]
+    let sets = [Set { name: "coat", pictures: [nothing[0..0], coat[..]][..] }]
+    let paper = Cutout { pieces: pieces[..], sets: sets[..] }
+    var room = [Laid { piece: 0, picture: 0, at: math.identity[f32, 4](), front: 0.0 }; 3]
+    let nobody = nothing[0..0]
+    let a = paper.lay(&m, p.channels, nobody, room[..])
+    assert(a.len == 3 && a[0].picture == 20 && a[1].picture == 10 && a[2].picture == 30 && a[0].at[3].xyz == [0.0 as f32, 3.0, 0.0])
+    p.channels[0] = 1.0
+    p.channels[1] = 5.0
+    let c = paper.lay(&m, p.channels, [0][..], room[..])
+    assert(c.len == 3 && c[0].picture == 90 && c[1].picture == 30 && c[2].picture == 21)
+    // A picture that is not there is not seen.
+    p.channels[0] = 2.0
+    let d = paper.lay(&m, p.channels, nobody, room[..])
+    p.channels[0] = -1.0
+    assert(d.len == 2 && d[0].picture == 10 && paper.lay(&m, p.channels, nobody, room[..]).len == 2)
+}

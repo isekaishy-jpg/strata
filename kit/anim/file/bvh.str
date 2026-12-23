@@ -1,0 +1,422 @@
+//! Captured motion as BVH files have it, read and written.
+//!
+//!     let made = try bvh.read(text, bvh.How { axes: centimetres }, alloc)       // made.rig, made.clip
+//!     defer made.free()
+//!     var map = retarget.Map.guess(alloc, &made.rig, &ours)                     // and on to our own (`clip.edit`'s `on_other`)
+//!
+//! A joint's three angles may stand in any order, and joints other than the root may have places too, which take the place of
+//! their offset. What the bones end at, `End Site`, are sockets named after their joint, `Head_end`. The file says neither its
+//! axes nor its lengths: they are taken to be the kits' own, ahead +Z, up +Y and metres, unless `How` says otherwise;
+//! `rig.into` and `clip.into` make others of them. The motion stays in the joints: `clip.edit`'s `take_way` takes the whole's
+//! way out.
+
+use std.fmt
+use std.math
+use std.mem
+use std.num
+use std.vec
+use kit.math.axes
+use kit.math.euler
+use kit.math.quat
+use kit.math.trs
+use kit.anim.clip
+use kit.anim.clip.build
+use kit.anim.pose
+use kit.anim.rig
+use kit.anim.value.marker
+
+/// Why it is no BVH, and on which line.
+up type BvhErr =
+    /// Another word belongs there: which.
+    | Wrong(i64, str)
+    | NotNumber(i64)
+    /// Fewer numbers than frames and channels.
+    | TooShort(i64)
+    /// Without a joint, a name or a frame, or with more than is sensible.
+    | Broken(i64)
+    /// The joints or the motion that it has do not hold together.
+    | NoRig(rig.RigErr)
+    | NoClip(clip.ClipErr)
+
+up type How = {
+    /// The file's axes and lengths: `metre` is 100 where it is in centimetres.
+    axes: axes.Axes = axes.HOME,
+    name: str = "motion",
+    loops: bool = false,
+}
+
+up type Made = { rig: rig.Rig, clip: clip.Clip }
+up fn Made.free(m: *Made) {
+    m.clip.free()
+    m.rig.free()
+}
+
+type Words = { text: str, at: i64 = 0, line: i64 = 1 }
+
+// The next word, or "" at the end.
+fn Words.next(w: *Words) -> str {
+    let s = ^w.text[..]
+    loop w.at < s.len && s[w.at] <= 32 {
+        if s[w.at] == '\n' { w.line += 1 }
+        w.at += 1
+    }
+    let from = w.at
+    loop w.at < s.len && s[w.at] > 32 { w.at += 1 }
+    return w.text[from..w.at]
+}
+
+// The rest of the line, without the blanks round it: a joint's name may have some within.
+fn Words.rest(w: *Words) -> str {
+    let s = ^w.text[..]
+    var from = w.at
+    loop w.at < s.len && s[w.at] != '\n' { w.at += 1 }
+    var to = w.at
+    loop from < to && s[from] <= 32 { from += 1 }
+    loop to > from && s[to - 1] <= 32 { to -= 1 }
+    // A brace may stand on the same line.
+    if to > from && s[to - 1] == '{' {
+        w.at = to - 1
+        to -= 1
+        loop to > from && s[to - 1] <= 32 { to -= 1 }
+    }
+    return w.text[from..to]
+}
+
+fn same(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len { if (a[i] | 32) != (b[i] | 32) { return false } }
+    return true
+}
+fn Words.want(w: *Words, word: str) -> void ! BvhErr { return if same(w.next(), word) { ok() } else { err(BvhErr.Wrong(w.line, word)) } }
+fn Words.number(w: *Words) -> f64 ! BvhErr {
+    let x = num.parse_f64(w.next()) catch { return err(BvhErr.NotNumber(w.line)) }
+    return if math.is_finite(x) { ok(x) } else { err(BvhErr.NotNumber(w.line)) }
+}
+fn Words.three(w: *Words) -> [3]f64 ! BvhErr { return ok([try w.number(), try w.number(), try w.number()]) }
+
+// Which number of a joint each of its channels is: 0 to 2 a place, 3 to 5 an angle.
+type Bone = { parent: i64, offset: [3]f64, count: i64, what: [6]u8 }
+
+let MOST: i64 = 10000
+
+/// A rig and its motion. The rig's rest is the file's, with no joint turned. Two joints of one name are told apart by a number
+/// after the second, `Hand_2`.
+up fn read(text: str, how: How, alloc: mem.Allocator) -> Made ! BvhErr {
+    let scratch = rig.own(alloc)
+    defer rig.disown(scratch)
+    if !how.axes.sound() { return err(BvhErr.NoRig(rig.RigErr.BadAxes)) }
+    var w = Words { text }
+    var bones = vec.Vec.new[Bone](scratch)
+    var names = vec.Vec.new[str](scratch)
+    var open = vec.Vec.new[i64](scratch)
+    var b = rig.Builder.new(scratch, how.axes)
+    defer b.free()
+    let place = fn(at: [3]f64) -> trs.Trs[f32] { return trs.Trs[f32] { at: at as [3]f32, turn: quat.Quat.still[f32](), size: [1.0; 3] } }
+
+    try w.want("HIERARCHY")
+    loop {
+        let word = w.next()
+        if word == "}" {
+            if open.pop() == null { return err(BvhErr.Wrong(w.line, "ROOT")) }
+            continue
+        }
+        let over = if open.len > 0 { open.slice()[open.len - 1] } else { -1 }
+        if same(word, "MOTION") {
+            if over >= 0 { return err(BvhErr.Wrong(w.line, "}")) }
+            break
+        }
+        if same(word, "End") && over >= 0 {
+            try w.want("Site")
+            try w.want("{")
+            try w.want("OFFSET")
+            let at = try w.three()
+            try w.want("}")
+            b.socket(fmt.format(scratch, "{}_end", names.slice()[over]), over, place(at))
+            continue
+        }
+        if !same(word, if over < 0 { "ROOT" } else { "JOINT" }) { return err(BvhErr.Wrong(w.line, if over < 0 { "ROOT" } else { "JOINT" })) }
+        var name = w.rest()
+        if name.len == 0 || bones.len >= MOST { return err(BvhErr.Broken(w.line)) }
+        let first = name
+        var times = 1
+        loop {
+            var taken = false
+            loop n in names.slice() { taken = taken || n == name }
+            if !taken { break }
+            times += 1
+            name = fmt.format(scratch, "{}_{}", first, times)
+        }
+        try w.want("{")
+        try w.want("OFFSET")
+        var bone = Bone { parent: over, offset: try w.three(), count: 0, what: [0; 6] }
+        try w.want("CHANNELS")
+        let count = try w.number()
+        if !(count >= 0.0 && count <= 6.0) || count != math.floor(count) { return err(BvhErr.Broken(w.line)) }
+        bone.count = count as i64
+        loop c in 0..bone.count {
+            let word = w.next()
+            var found = -1
+            loop i, x in ["Xposition", "Yposition", "Zposition", "Xrotation", "Yrotation", "Zrotation"][..] { if same(word, x) { found = i } }
+            loop i in 0..c { if bone.what[i] as i64 == found { found = -1 } }
+            if found < 0 { return err(BvhErr.Wrong(w.line, "Xrotation")) }
+            bone.what[c] = found as u8
+        }
+        open.push(b.joint(name, over, place(bone.offset)))
+        names.push(name)
+        bones.push(bone)
+    }
+    if bones.len == 0 { return err(BvhErr.Broken(w.line)) }
+
+    try w.want("Frames:")
+    let frames = try w.number()
+    try w.want("Frame")
+    try w.want("Time:")
+    let step = try w.number()
+    // Each number takes a byte and a blank at least, so what the file says it has is not believed beyond that.
+    var wide = 0
+    loop x in bones.slice() { wide += x.count }
+    if !(frames >= 1.0) || frames != math.floor(frames) || !(step >= 0.0) || step == 0.0 && frames > 1.0 { return err(BvhErr.Broken(w.line)) }
+    if frames * wide as f64 * 2.0 > (text.len - w.at) as f64 + 2.0 || frames > 1e8 { return err(BvhErr.TooShort(w.line)) }
+
+    var r = b.finish(alloc) catch |e| { return err(BvhErr.NoRig(e)) }
+    var done = false
+    defer if !done { r.free() }
+    let n = frames as i64
+    let poses = mem.alloc_array[pose.Pose](scratch, n)
+    let turn = math.PI / 180.0
+    loop f in 0..n {
+        poses[f] = pose.Pose.new(scratch, &r)
+        loop i, x in bones.slice() {
+            var at = x.offset
+            var q = quat.Quat.still[f64]()
+            loop c in 0..x.count {
+                let word = w.next()
+                if word.len == 0 { return err(BvhErr.TooShort(w.line)) }
+                let v = num.parse_f64(word) catch { return err(BvhErr.NotNumber(w.line)) }
+                if !math.is_finite(v) { return err(BvhErr.NotNumber(w.line)) }
+                let k = x.what[c] as i64
+                if k < 3 { at[k] = v } else {
+                    // Each about the joint's own axis as those before it have left it.
+                    let (s, z) = (math.sin(v * turn * 0.5), math.cos(v * turn * 0.5))
+                    q = match k {
+                        3 => quat.Quat[f64] { x: q.x * z + q.w * s, y: q.y * z + q.z * s, z: q.z * z - q.y * s, w: q.w * z - q.x * s }
+                        4 => quat.Quat[f64] { x: q.x * z - q.z * s, y: q.y * z + q.w * s, z: q.z * z + q.x * s, w: q.w * z - q.y * s }
+                        _ => quat.Quat[f64] { x: q.x * z + q.y * s, y: q.y * z - q.x * s, z: q.z * z + q.w * s, w: q.w * z - q.z * s }
+                    }
+                }
+            }
+            let own = q.normalize()
+            poses[f].set(b.at(i), trs.Trs[f32] { at: at as [3]f32, turn: quat.Quat[f32] { x: own.x as f32, y: own.y as f32, z: own.z as f32, w: own.w as f32 }, size: [1.0; 3] })
+        }
+    }
+    var all = build.Frames {
+        name: how.name, rig: &r, long: step * (n - 1) as f64, loops: how.loops && n > 1, poses: poses[0..n], way: rig.many(scratch, 0, trs.Trs.still[f32]()), cuts: rig.many(scratch, 0, 0 as i32),
+        lines: mem.alloc_array[clip.Line](scratch, 1)[0..0], quiet: r.channel_rest, markers: mem.alloc_array[marker.Marker](scratch, 1)[0..0],
+    }
+    var c = all.lay(alloc)
+    c.check(&r) catch |e| {
+        c.free()
+        return err(BvhErr.NoClip(e))
+    }
+    done = true
+    return ok(Made { rig: r, clip: c })
+}
+
+/// A clip as a BVH file, at its own rate, its way put back into the joints that have no parent. Scales have no place in one.
+/// The bones are written in the rig's axes and lengths, with angles in the order z, x, y, which most readers expect; joints
+/// whose places move have places too.
+up fn write(c: *clip.Clip, r: *rig.Rig, out: *fmt.StringBuilder) {
+    assert(c.fits(r))
+    let scratch = rig.own(&mem.heap)
+    defer rig.disown(scratch)
+    let count = r.count()
+    var p = pose.Pose.new(scratch, r)
+    var (rest, m) = (pose.Model.new(scratch, r), pose.Model.new(scratch, r))
+    p.to_model(r, &rest)
+    let frames = c.count as i64
+    let when = fn(c: *clip.Clip, f: i64) -> f64 {
+        let n = c.count as i64
+        return if n < 2 { 0.0 } else if f == n - 1 { c.long * (1.0 - 1e-12) } else { c.long * f as f64 / (n - 1) as f64 }
+    }
+    // Which joints' places move on their parents.
+    let moves = rig.many(scratch, count, false)
+    loop f in 0..frames {
+        c.pose(when(c, f), &p)
+        loop j in 0..count { if math.distance(p.get(j as rig.Joint).at, rig.one(r.rest, j as rig.Joint).at) > r.height * 1e-5 { moves[j] = true } }
+    }
+
+    // The joints in the order of a walk down each limb, which is how they nest.
+    out.push_str("HIERARCHY\n")
+    let order = rig.many(scratch, count, 0)
+    let deep = rig.many(scratch, count, 0)
+    var many = 0
+    var stack = vec.Vec.new[i64](scratch)
+    loop k in 0..count { if r.parent[count - 1 - k] as i64 < 0 { stack.push(count - 1 - k) } }
+    loop {
+        let j = stack.pop()
+        if j == null { break }
+        order[many] = j
+        many += 1
+        loop k in 0..count {
+            if r.parent[count - 1 - k] as i64 != j { continue }
+            stack.push(count - 1 - k)
+            deep[count - 1 - k] = deep[j] + 1
+        }
+    }
+    let tabs = fn(out: *fmt.StringBuilder, n: i64) { loop _ in 0..n { out.push_byte('\t') } }
+    loop i, j in order {
+        let over = r.parent[j] as i64
+        let depth = deep[j]
+        tabs(out, depth)
+        fmt.write(out, "{} {}\n", if over < 0 { "ROOT" } else { "JOINT" }, r.names[j])
+        tabs(out, depth)
+        out.push_str("{\n")
+        let at = if over < 0 { rest.at[j][3].xyz } else { rest.at[j][3].xyz - rest.at[over][3].xyz }
+        tabs(out, depth + 1)
+        fmt.write(out, "OFFSET {:.6} {:.6} {:.6}\n", at.x, at.y, at.z)
+        tabs(out, depth + 1)
+        out.push_str(if over < 0 || moves[j] { "CHANNELS 6 Xposition Yposition Zposition Zrotation Xrotation Yrotation\n" } else { "CHANNELS 3 Zrotation Xrotation Yrotation\n" })
+        let next = if i + 1 < count { deep[order[i + 1]] } else { 0 }
+        if next <= depth {
+            // A bone needs an end: its socket, or as far on as it is from its parent.
+            var end = at
+            loop s in r.sockets { if s.joint as i64 == j { end = rest.turn[j].rotate(s.at.at) } }
+            tabs(out, depth + 1)
+            out.push_str("End Site\n")
+            tabs(out, depth + 1)
+            out.push_str("{\n")
+            tabs(out, depth + 2)
+            fmt.write(out, "OFFSET {:.6} {:.6} {:.6}\n", end.x, end.y, end.z)
+            tabs(out, depth + 1)
+            out.push_str("}\n")
+            loop d in 0..depth - next + 1 {
+                tabs(out, depth - d)
+                out.push_str("}\n")
+            }
+        }
+    }
+
+    fmt.write(out, "MOTION\nFrames: {}\nFrame Time: {:.8}\n", frames, if frames > 1 { c.long / (frames - 1) as f64 } else { 1.0 / 30.0 })
+    let angle = rig.many(scratch, count, [0.0; 3])
+    let by = rig.many(scratch, count, quat.Quat.still[f64]())
+    let double = fn(q: quat.Quat[f32]) -> quat.Quat[f64] { return quat.Quat[f64] { x: q.x as f64, y: q.y as f64, z: q.z as f64, w: q.w as f64 } }
+    loop f in 0..frames {
+        c.pose(when(c, f), &p)
+        let way = if frames > 1 { c.gone_to(c.long * f as f64 / (frames - 1) as f64) } else { trs.Trs.still[f64]() }
+        p.to_model(r, &m)
+        loop i, j in order {
+            // How far it has turned from its rest, which in the file is no turn at all.
+            let over = r.parent[j] as i64
+            by[j] = way.turn.mul(double(m.turn[j])).mul(double(rest.turn[j]).conj()).normalize()
+            let own = if over < 0 { by[j] } else { by[over].conj().mul(by[j]).normalize() }
+            angle[j] = euler.from_quat_near(euler.Order.Zxy, own, angle[j])
+            if i > 0 { out.push_byte(' ') }
+            if over < 0 || moves[j] {
+                let here = way.apply(m.at[j][3].xyz as [3]f64)
+                let at = if over < 0 { here } else { by[over].conj().rotate(here - way.apply(m.at[over][3].xyz as [3]f64)) }
+                fmt.write(out, "{:.6} {:.6} {:.6} ", at.x, at.y, at.z)
+            }
+            let k = 180.0 / math.PI
+            fmt.write(out, "{:.6} {:.6} {:.6}", angle[j][0] * k, angle[j][1] * k, angle[j][2] * k)
+        }
+        out.push_byte('\n')
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use std.rand
+test use kit.tests.anim_stage as stage
+
+test let SMALL: str = "HIERARCHY\r\nROOT Hips\r\n{\r\n  OFFSET 0 90 0\r\n  CHANNELS 6 Xposition Yposition Zposition Zrotation Xrotation Yrotation\r\n  JOINT Left Leg {\r\n    OFFSET 10 0 0\r\n    CHANNELS 3 Yrotation Zrotation Xrotation\r\n    End Site\r\n    {\r\n      OFFSET 0 -45.5 0\r\n    }\r\n  }\r\n  JOINT Left Leg\r\n  {\r\n    OFFSET -10 0 0\r\n    CHANNELS 0\r\n    End Site { OFFSET 0 -40 1e1 }\r\n  }\r\n}\r\nMOTION\r\nFrames: 2\r\nFrame Time: 0.5\r\n0 90 0 0 0 0 0 0 0\r\n1 91 2 90 0 0 90 90 0\r\n"
+
+test "a file by hand is read as its letters say" {
+    var cm = axes.HOME
+    cm.metre = 100.0
+    var made = read(SMALL, How { axes: cm, name: "try" }, &testing.alloc) catch { panic("it is right") }
+    defer made.free()
+    let r = &made.rig
+    assert(r.count() == 3 && r.names[0] == "Hips" && r.find("Left Leg") != null && r.find("Left Leg_2") != null && r.socket("Left Leg_end") != null && r.sockets.len == 2)
+    assert(made.clip.long == 0.5 && made.clip.count == 2)
+    var p = pose.Pose.new(&testing.alloc, r)
+    defer p.free(&testing.alloc)
+    var m = pose.Model.new(&testing.alloc, r)
+    defer m.free(&testing.alloc)
+    made.clip.pose(0.5, &p)
+    p.to_model(r, &m)
+    let j = r.find("Left Leg")
+    let s = r.socket("Left Leg_end")
+    if j == null || s == null { panic("there") }
+    // Hips turned a quarter about z: what was to the side is up. The leg then a quarter about y and one about its own z.
+    assert(math.distance(m.at[j as i64][3].xyz, [1.0, 101.0, 2.0]) < 1e-3)
+    let end = m.socket(&r.sockets[s])[3].xyz
+    // -y by z becomes +x, by y -z, and by the hips' z stays.
+    assert(math.distance(end, [1.0, 101.0, 2.0 - 45.5]) < 1e-2)
+}
+
+test "what is written is read again and does the same" {
+    loop seed in 0..3 {
+        var s = stage.Stage.person(&testing.alloc, seed as u64, 1.0, 1.0, axes.HOME)
+        defer s.free()
+        var g = rand.Rng.new(5)
+        var k = build.Keys.new(&testing.alloc, &s.rig, "shaken")
+        defer k.free()
+        loop i in 0..12 {
+            s.shake(&g, 1.2)
+            var hips = s.pose.get(0 as rig.Joint)
+            hips.at += stage.some(&g)
+            s.pose.set(0 as rig.Joint, hips)
+            k.record(&s.pose, i as f64 / 24.0)
+        }
+        let made = k.clip(build.How { rate: 24.0, motion: build.Motion {} }, &testing.alloc) catch { panic("a clip") }
+        var c = made.clip
+        defer c.free()
+        var out = fmt.StringBuilder.new(&testing.alloc)
+        defer out.free()
+        write(&c, &s.rig, &out)
+        var again = read(out.as_str(), How {}, &testing.alloc) catch |e| { panic(match e { BvhErr.Wrong(_, w) => w, _ => "it is right" }) }
+        defer again.free()
+        assert(again.clip.count == c.count && math.abs(again.clip.long - c.long) < 1e-6)
+        var (p, m) = (pose.Pose.new(&testing.alloc, &again.rig), pose.Model.new(&testing.alloc, &again.rig))
+        defer p.free(&testing.alloc)
+        defer m.free(&testing.alloc)
+        loop i in 0..12 {
+            let t = i as f64 / 24.0 * 0.9999999
+            c.pose(t, &s.pose)
+            s.pose.to_model(&s.rig, &s.model)
+            let way = c.gone_to(t)
+            again.clip.pose(t, &p)
+            p.to_model(&again.rig, &m)
+            loop j, name in s.rig.names {
+                let o = again.rig.find(name)
+                if o == null { panic("each is there") }
+                assert(math.distance(way.apply(s.model.at[j][3].xyz as [3]f64) as [3]f32, m.at[o as i64][3].xyz) < 3e-4)
+            }
+        }
+    }
+}
+
+test "what is no BVH is refused, and no file brings it down" {
+    let line = fn(text: str) -> i64 {
+        var m = read(text, How {}, &testing.alloc) catch |e| { return match e { BvhErr.Wrong(n, _) => n, BvhErr.NotNumber(n) => n, BvhErr.TooShort(n) => n, BvhErr.Broken(n) => n, _ => 0 } }
+        m.free()
+        return -1
+    }
+    assert(line("") == 1 && line("HIERARCHY\nMOTION\n") == 2 && line("HIERARCHY\nROOT a\n{\nOFFSET 0 0 x") == 4)
+    assert(line("HIERARCHY\nROOT a\n{\nOFFSET 0 0 0\nCHANNELS 2 Xrotation Xrotation") == 5)
+    assert(line("HIERARCHY\nROOT a\n{\nOFFSET 0 0 0\nCHANNELS 1 Xrotation\n}\nMOTION\nFrames: 90000000\nFrame Time: 0.1\n1 2 3") == 9)
+    // A byte changed here and there.
+    var g = rand.Rng.new(11)
+    let bytes = rig.kept(&testing.alloc, ^SMALL[..])
+    defer mem.free_array(&testing.alloc, bytes.ptr, bytes.len)
+    loop _ in 0..4000 {
+        rig.copy(bytes, ^SMALL[..])
+        loop _ in 0..3 { bytes[(g.next_f64() * bytes.len as f64) as i64] = "0 9-.e{}\nRJ"[(g.next_f64() * 11.0) as i64] }
+        var m = read(bytes as str, How {}, &testing.alloc) catch { continue }
+        assert(match m.clip.check(&m.rig) { ok() => true, _ => false } && match m.rig.check() { ok() => true, _ => false })
+        m.free()
+    }
+}

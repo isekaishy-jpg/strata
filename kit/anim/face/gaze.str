@@ -1,0 +1,344 @@
+//! Eyes that look at something, stray a little as eyes do, and blink.
+//!
+//!     var look = gaze.Gaze.new(&r, gaze.eyes(&r, head, left, right), seed)
+//!     // Each frame, after the body and before what hangs from it:
+//!     _ = turn.solve(&b, look.asks(&b, ball, 0.3), aim.How {}, dt)      // `solve.aim`: what is too far for eyes the head does
+//!     look.solve(&b, ball, gaze.How {}, dt)
+//!     weights[blink] = look.blink                                       // a `face.Face`'s, and `left`, `right`, `up`, `down` for one whose
+//!                                                                       // eyes are channels
+//!
+//! Each eye looks at the thing itself, so what is near is looked at with both. Eyes do not glide from one thing to the next:
+//! they jump, faster than anything they follow, and then are on it, however the head moves.
+//!
+//! When it strays and blinks comes from the seed: the same again, whatever the frame rate.
+
+use std.math
+use std.rand
+use kit.math.axes
+use kit.math.quat
+use kit.anim.rig
+use kit.anim.solve
+
+/// Something that is so many radians to a side turns the eye by `gives`, or is that weight of a channel; what is nearer, by as
+/// much less, and what is further by no more.
+up type Range = { reach: f32, gives: f32 }
+
+up type Eyes = {
+    head: rig.Joint,
+    /// Null for eyes that are channels.
+    left: ?rig.Joint = null,
+    right: ?rig.Joint = null,
+    /// Between the eyes, as the head has it.
+    from: [3]f32 = [0.0; 3],
+    /// To the nose, away from it, up and down.
+    inner: Range = Range { reach: 0.6, gives: 0.6 },
+    outer: Range = Range { reach: 0.6, gives: 0.6 },
+    above: Range = Range { reach: 0.45, gives: 0.45 },
+    below: Range = Range { reach: 0.5, gives: 0.5 },
+}
+
+/// Of a head with eyes that are joints, a person's as to how far they go. Without them give `from`, and set what `gives` are
+/// the weights.
+up fn eyes(r: *rig.Rig, head: rig.Joint, left: ?rig.Joint, right: ?rig.Joint) -> Eyes {
+    var e = Eyes { head, left, right }
+    if left != null && right != null {
+        let (a, b, (at, turn)) = (solve.at_rest(r, left).0, solve.at_rest(r, right).0, solve.at_rest(r, head))
+        e.from = turn.conj().rotate((a + b) * 0.5 - at)
+    }
+    return e
+}
+
+up type How = {
+    weight: f32 = 1.0,
+    /// Radians a second, in a jump.
+    quick: f32 = 9.0,
+    /// How far it strays from what it looks at, in radians, and how long it stays there, in the mean of many times.
+    stray: f32 = 0.025,
+    stay: f64 = 0.8,
+    /// The same when there is nothing to look at.
+    idle: f32 = 0.12,
+    /// How often it blinks, in seconds from one to the next in the mean; 0 for never. And from how far a jump it blinks in any
+    /// case.
+    blinks: f64 = 4.0,
+    jump: f32 = 0.5,
+    /// What is further round than this is behind, and not looked at.
+    behind: f32 = 2.0,
+}
+
+// How long an eye takes to shut, stays so, and opens again.
+let SHUTS: f64 = 0.07
+let SHUT: f64 = 0.04
+let OPENS: f64 = 0.16
+// No two blinks begin nearer than this.
+let APART: f64 = 0.5
+
+up type Gaze = {
+    eyes: Eyes,
+    /// How far the eyes are shut.
+    blink: f32 = 0.0,
+    /// How far they look to each side, by `gives`.
+    left: f32 = 0.0,
+    right: f32 = 0.0,
+    up_way: f32 = 0.0,
+    down: f32 = 0.0,
+    rng: rand.Rng,
+    // Where it looks as the head has it, to the right and up, in radians, and one part of how far away that is.
+    now: [3]f32 = [0.0; 3],
+    begun: bool = false,
+    // Where it strays to, a part to each side, until when.
+    off: [2]f32 = [0.0; 2],
+    left_over: f64 = 0.0,
+    // How long until it blinks, and since it last did.
+    until: f64 = 1.0,
+    since: f64 = 1.0,
+    jumps: bool = false,
+    right_way: [3]f32,
+    above: [3]f32,
+    ahead: [3]f32,
+}
+
+up fn Gaze.new(r: *rig.Rig, e: Eyes, seed: u64) -> Gaze {
+    assert(solve.has(r, e.head))
+    var g = Gaze { eyes: e, rng: rand.Rng.new(seed), right_way: r.axes.right.unit[f32](), above: r.axes.above.unit[f32](), ahead: r.axes.ahead.unit[f32]() }
+    g.until = 1.0 + g.rng.next_f64() * 2.0
+    return g
+}
+/// Looks at the next thing without a jump: for one that was put somewhere else.
+up fn Gaze.reset(g: *Gaze) { g.begun = false }
+
+// How the head has been turned in the model since rest, and where it looks from.
+fn Gaze.frame(g: *Gaze, b: *solve.Body) -> (quat.Quat[f32], [3]f32) {
+    let head = g.eyes.head
+    let (_, rest) = solve.at_rest(b.rig, head)
+    return (b.turn_of(head).mul(rest.conj()), b.at(head) + b.turn_of(head).rotate(g.eyes.from))
+}
+// How far to the right and up a way is, as the head has it.
+fn Gaze.angles(g: *Gaze, v: [3]f32) -> [2]f32 {
+    let (x, y, z) = (math.dot(v, g.right_way), math.dot(v, g.above), math.dot(v, g.ahead))
+    return [math.atan2(x, z), math.atan2(y, math.sqrt(x * x + z * z))]
+}
+fn Gaze.way(g: *Gaze, a: [2]f32) -> [3]f32 { return (g.right_way * math.sin(a.x) + g.ahead * math.cos(a.x)) * math.cos(a.y) + g.above * math.sin(a.y) }
+
+/// Where the head is to look so that the eyes need to turn by no more than `ease` radians to see a place: for `solve.aim`,
+/// before `solve`.
+up fn Gaze.asks(g: *Gaze, b: *solve.Body, at: [3]f32, ease: f32) -> [3]f32 {
+    let (turned, from) = g.frame(b)
+    let to = turned.conj().rotate(at - from)
+    let far = math.max(math.norm(to), 1e-3)
+    let a = g.angles(to)
+    let angle = math.sqrt(a.x * a.x + a.y * a.y)
+    let part = if angle > ease { 1.0 - ease / angle } else { 0.0 }
+    return from + turned.rotate(g.way(a * part)) * far
+}
+
+// Uneven times whose mean is as asked, none very short or very long.
+fn Gaze.wait(g: *Gaze, mean: f64) -> f64 { return mean * (0.3 + math.min(-math.ln(1.0 - g.rng.next_f64()), 4.0) * 0.72) }
+
+fn given(r: Range, x: f32) -> f32 { return r.gives * math.min(x / r.reach, 1.0) }
+
+/// Turns the eyes to a place in the model, null for nothing, `dt` seconds after the last time.
+up fn Gaze.solve(g: *Gaze, b: *solve.Body, at: ?[3]f32, how: How, dt: f64) {
+    let e = &g.eyes
+    let (turned, from) = g.frame(b)
+    var to: [3]f32 = [0.0; 3]
+    var there = false
+    if at != null {
+        let v = turned.conj().rotate(at - from)
+        let far = math.norm(v)
+        if far > 1e-4 {
+            let a = g.angles(v)
+            there = math.acos(math.clamp(math.dot(v, g.ahead) / far, -1.0, 1.0)) < how.behind
+            if there { to = [a.x, a.y, 1.0 / far] }
+        }
+    }
+    // It strays anew.
+    g.left_over -= dt
+    loop g.left_over <= 0.0 {
+        g.left_over += math.max(g.wait(how.stay), 0.05)
+        let (angle, far) = (g.rng.next_f64() * math.TAU, math.sqrt(g.rng.next_f64()))
+        g.off = [(math.cos(angle) * far) as f32, (math.sin(angle) * far * 0.6) as f32]
+    }
+    let stray = if there { how.stray } else { how.idle }
+    let side = math.max(e.inner.reach, e.outer.reach)
+    to = [math.clamp(to.x + g.off.x * stray, -side, side), math.clamp(to.y + g.off.y * stray, -e.below.reach, e.above.reach), to.z]
+    if !g.begun { g.now = to }
+    g.begun = true
+    let d = to - g.now
+    let far = math.sqrt(d.x * d.x + d.y * d.y)
+    // How many parts of the way it goes.
+    let most = how.quick * dt as f32
+    let part = if far > most { most / far } else { 1.0 as f32 }
+    let jumps = far > math.max(how.jump, most)
+    g.now = [g.now.x + d.x * part, g.now.y + d.y * part, g.now.z + d.z * part]
+
+    // Blinks.
+    g.since += dt
+    g.until -= dt
+    if how.blinks > 0.0 {
+        if jumps && !g.jumps && g.since > APART { g.until = math.min(g.until, 0.0) }
+        loop g.until <= 0.0 {
+            g.since = -g.until
+            g.until += math.max(g.wait(how.blinks), APART)
+        }
+    }
+    g.jumps = jumps
+    let t = g.since
+    let k = if t < SHUTS { t / SHUTS } else if t < SHUTS + SHUT { 1.0 } else { math.max(1.0 - (t - SHUTS - SHUT) / OPENS, 0.0) }
+    g.blink = (k * k * (3.0 - 2.0 * k)) as f32 * how.weight
+
+    let out = fn(g: *Gaze, a: [2]f32, left: bool) -> [2]f32 {
+        let e = &g.eyes
+        let inner = left == (a.x > 0.0)
+        let x = given(if inner { e.inner } else { e.outer }, math.abs(a.x))
+        let y = given(if a.y > 0.0 { e.above } else { e.below }, math.abs(a.y))
+        return [if a.x > 0.0 { x } else { -x }, if a.y > 0.0 { y } else { -y }]
+    }
+    // For channels both go alike, by how they go outwards.
+    let both = out(g, [g.now.x, g.now.y], g.now.x < 0.0)
+    g.left = math.max(-both.x, 0.0) * how.weight
+    g.right = math.max(both.x, 0.0) * how.weight
+    g.up_way = math.max(both.y, 0.0) * how.weight
+    g.down = math.max(-both.y, 0.0) * how.weight
+
+    // Each eye to the point that both look at.
+    let way = g.way([g.now.x, g.now.y])
+    let (about_up, about_right) = (math.dot(math.cross(g.above, g.ahead), g.right_way), math.dot(math.cross(g.right_way, g.ahead), g.above))
+    loop i, j in [e.left, e.right][..] {
+        if j == null { continue }
+        let own = turned.conj().rotate(b.at(j) - from)
+        let a = out(g, g.angles(way - own * g.now.z), i == 0)
+        let (_, rest) = solve.at_rest(b.rig, j)
+        let by = quat.Quat.about(g.above, a.x * about_up).mul(quat.Quat.about(g.right_way, a.y * about_right))
+        b.put(j, b.turn_of(j).slerp(turned.mul(by).mul(rest), how.weight).normalize())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use kit.math.trs
+test use kit.anim.pose
+test use kit.anim.solve.aim
+
+// A neck, a head and two eyes, each standing in turns of its own.
+test type Bust = { rig: rig.Rig, pose: pose.Pose, model: pose.Model }
+test fn bust(held: axes.Axes) -> Bust {
+    var b = rig.Builder.new(&testing.alloc, held)
+    defer b.free()
+    let (right, above, ahead) = (held.right.unit[f32](), held.above.unit[f32](), held.ahead.unit[f32]())
+    let put = fn(at: [3]f32, x: f32) -> trs.Trs[f32] { return trs.Trs[f32] { at, turn: quat.Quat.about([0.6 as f32, 0.0, 0.8], x), size: [1.0; 3] } }
+    let neck = b.joint("neck", -1, put(above * 1.4, 0.5))
+    let into = quat.Quat.about([0.6 as f32, 0.0, 0.8], 0.5).conj()
+    let head = b.joint("head", neck, put(into.rotate(above * 0.1), -1.2))
+    let on = quat.Quat.about([0.6 as f32, 0.0, 0.8], -0.7).conj()
+    _ = b.joint("left", head, put(on.rotate(ahead * 0.08 + above * 0.07 - right * 0.032), 0.9))
+    _ = b.joint("right", head, put(on.rotate(ahead * 0.08 + above * 0.07 + right * 0.032), 2.0))
+    var r = b.finish(&testing.alloc) catch { panic("a bust") }
+    return Bust { pose: pose.Pose.new(&testing.alloc, &r), model: pose.Model.new(&testing.alloc, &r), rig: r }
+}
+test fn Bust.free(x: *Bust) {
+    x.pose.free(&testing.alloc)
+    x.model.free(&testing.alloc)
+    x.rig.free()
+}
+test let HEAD: rig.Joint = 1 as rig.Joint
+test let LEFT: rig.Joint = 2 as rig.Joint
+test let RIGHT: rig.Joint = 3 as rig.Joint
+// How far an eye looks past a place.
+test fn past(x: *Bust, b: *solve.Body, eye: rig.Joint, at: [3]f32) -> f32 {
+    let (_, rest) = solve.at_rest(&x.rig, eye)
+    let way = b.turn_of(eye).mul(rest.conj()).rotate(x.rig.axes.ahead.unit[f32]())
+    return math.acos(math.clamp(math.dot(way, math.normalize(at - b.at(eye))), -1.0, 1.0))
+}
+
+test "both eyes are on what is near, however the head is held, and what is too far round the head does" {
+    let z_up = axes.Axes.of([1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0], 1.0)
+    let left_handed = axes.Axes.of([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], 1.0)
+    assert(z_up != null && left_handed != null)
+    loop held in [axes.HOME, z_up, left_handed][..] {
+        var x = bust(held)
+        defer x.free()
+        let (right, above, ahead) = (held.right.unit[f32](), held.above.unit[f32](), held.ahead.unit[f32]())
+        var g = Gaze.new(&x.rig, eyes(&x.rig, HEAD, LEFT, RIGHT), 5)
+        var turn = try aim.Aim.new(&testing.alloc, &x.rig, [0 as rig.Joint, HEAD][..], [0.4 as f32, 0.6][..])
+        defer turn.free(&testing.alloc)
+        turn.from = g.eyes.from
+        let how = How { stray: 0.0, blinks: 0.0 }
+        // Near enough that no eye is at its limit when the head leans too.
+        loop at in [above * 1.6 + ahead * 0.4, above * 1.5 + ahead * 0.5 + right * 0.12, above * 1.65 + ahead * 0.6 - right * 0.15][..] {
+            loop i in 0..60 {
+                x.pose.rest(&x.rig)
+                let lean = quat.Quat.about(right * 0.8 + above * 0.6, 0.15 * math.sin(i as f32 * 0.2))
+                var b = solve.Body { rig: &x.rig, pose: &x.pose, model: &x.model }
+                b.renew()
+                b.turn(HEAD, lean)
+                g.solve(&b, at, how, 1.0 / 60.0)
+                if i > 6 { assert(past(&x, &b, LEFT, at) < 2e-3 && past(&x, &b, RIGHT, at) < 2e-3) }
+            }
+        }
+        // Far to the right and up: not without the head.
+        let at = above * 2.3 + ahead * 0.5 + right * 1.6
+        loop with in [false, true][..] {
+            var (off, eye) = (0.0 as f32, 0.0 as f32)
+            loop i in 0..90 {
+                x.pose.rest(&x.rig)
+                var b = solve.Body { rig: &x.rig, pose: &x.pose, model: &x.model }
+                b.renew()
+                if with { _ = turn.solve(&b, g.asks(&b, at, 0.3), aim.How {}, 1.0 / 60.0) }
+                g.solve(&b, at, how, 1.0 / 60.0)
+                off = past(&x, &b, LEFT, at)
+                eye = math.sqrt(g.now.x * g.now.x + g.now.y * g.now.y)
+            }
+            assert(if with { off < 5e-3 && math.abs(eye - 0.3) < 0.03 } else { off > 0.3 })
+        }
+        assert(g.right > 0.0 && g.left == 0.0 && g.up_way > 0.0)
+        // What is behind is let go.
+        loop i in 0..30 {
+            x.pose.rest(&x.rig)
+            var b = solve.Body { rig: &x.rig, pose: &x.pose, model: &x.model }
+            b.renew()
+            g.solve(&b, above * 1.5 - ahead, How { stray: 0.0, idle: 0.0, blinks: 0.0 }, 1.0 / 60.0)
+        }
+        assert(g.right == 0.0 && g.left == 0.0)
+    }
+}
+
+test "it jumps no faster than eyes do, and strays and blinks by its seed at any frame rate" {
+    var x = bust(axes.HOME)
+    defer x.free()
+    var counts = [0; 3]
+    var where = [[0.0 as f32; 3]; 3]
+    loop k, rate in [30.0, 60.0, 240.0][..] {
+        var g = Gaze.new(&x.rig, eyes(&x.rig, HEAD, LEFT, RIGHT), 11)
+        var (was, shut) = ([0.0 as f32; 3], false)
+        loop i in 0..(60.0 * rate) as i64 {
+            x.pose.rest(&x.rig)
+            var b = solve.Body { rig: &x.rig, pose: &x.pose, model: &x.model }
+            b.renew()
+            // Now one thing and now another, seldom so far apart that it blinks for that.
+            let at: [3]f32 = if i as f64 / rate < 30.0 { [0.1, 1.6, 1.0] } else { [-0.3, 1.5, 1.0] }
+            g.solve(&b, at, How {}, 1.0 / rate)
+            if i > 0 { assert(math.hypot(g.now.x - was.x, g.now.y - was.y) < 9.01 / rate as f32) }
+            was = g.now
+            if g.blink > 0.6 && !shut { counts[k] += 1 }
+            shut = if shut { g.blink > 0.1 } else { g.blink > 0.6 }
+        }
+        where[k] = g.now
+    }
+    // About every four seconds.
+    assert(counts[0] >= 9 && counts[0] <= 22 && counts[1] == counts[0] && counts[2] == counts[0])
+    assert(math.distance(where[0], where[2]) < 1e-3 && math.distance(where[1], where[2]) < 1e-3)
+    // A long jump is blinked over.
+    var g = Gaze.new(&x.rig, eyes(&x.rig, HEAD, LEFT, RIGHT), 11)
+    var most = 0.0 as f32
+    loop i in 0..20 {
+        x.pose.rest(&x.rig)
+        var b = solve.Body { rig: &x.rig, pose: &x.pose, model: &x.model }
+        b.renew()
+        g.solve(&b, if i < 3 { [-0.6 as f32, 1.6, 1.0] } else { [0.6 as f32, 1.6, 1.0] }, How {}, 1.0 / 60.0)
+        most = math.max(most, g.blink)
+    }
+    assert(most > 0.9)
+}

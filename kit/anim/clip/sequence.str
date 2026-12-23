@@ -1,0 +1,281 @@
+//! Clips, or parts of them, one after another as one thing to play: draw, aim, loose; a reload whose middle comes again for
+//! each shell; a chain of blows of which the next comes only if it was asked for.
+//!
+//!     let reload = [
+//!         sequence.Part { name: "open", clip: &a, to: 0.6 },
+//!         sequence.Part { name: "shell", clip: &a, from: 0.6, to: 1.1, round: true },
+//!         sequence.Part { name: "close", clip: &a, from: 1.1 },
+//!     ]
+//!     var run = sequence.Run.new(reload[..])
+//!     if full { run.leave() }                                     // no more rounds: on to "close"
+//!     var left = dt
+//!     loop {
+//!         let went = run.step(&left)                              // a piece for each part the step was in
+//!         if went == null { break }
+//!         ...
+//!     }
+//!
+//! `kit.anim.player` does that loop. A part that ends goes on to the next in the list, or to the one `after` says; the last
+//! ends the whole. A single clip is a sequence of one.
+
+use std.math
+use kit.anim.clip
+use kit.anim.value
+
+up type Part = {
+    name: str = "",
+    clip: *clip.Clip,
+    /// The seconds of the clip it goes from and to; beyond its end is its end.
+    from: f64 = 0.0,
+    to: f64 = 1e18,
+    /// Whether it begins again when it ends, until it is left (`Run.leave`, `Run.go`).
+    round: bool = false,
+    /// The part that comes after: its place in the list. -1 is the next in it, and `sequence.END` none.
+    after: i64 = -1,
+    speed: f64 = 1.0,
+}
+
+/// What comes after the last.
+up let END: i64 = -2
+
+/// The first part that cannot be: whose times are no part of its clip, whose clip is of another rig than the first's, that
+/// leads to none there is, or that has no length and goes round. Null if all is well.
+up fn wrong(parts: []Part) -> ?i64 {
+    loop i, p in parts {
+        let to = math.min(p.to, p.clip.long)
+        if !(p.from >= 0.0 && p.from <= to && p.speed > 0.0) || math.is_inf(p.speed) || p.clip.rig != parts[0].clip.rig { return i }
+        if p.after < END || p.after >= parts.len || p.round && !(to > p.from) { return i }
+    }
+    return null
+}
+
+/// Of one step what lay in one part.
+up type Piece = {
+    clip: *clip.Clip,
+    part: i64,
+    /// In the clip's own time, for `Clip.motion` and `Clip.passed`.
+    step: value.Step,
+    /// Whether the part, or a round of it, began in it.
+    began: bool,
+}
+
+/// Where a sequence has got to: a small value, copied to be kept. The parts are the caller's and must last as long.
+up type Run = {
+    parts: []Part,
+    part: i64 = 0,
+    /// The place in the part's clip, in seconds; of a whole clip that goes round, counted on.
+    time: f64 = 0.0,
+    speed: f64 = 1.0,
+    /// Whether it has come to the end of the last part, where it stands.
+    done: bool = false,
+    begun: bool = false,
+    leaving: bool = false,
+    // What was asked for next, -1 for nothing.
+    asked: i64 = -1,
+}
+
+/// A run of one or more parts, which must be right (`wrong`).
+up fn Run.new(parts: []Part) -> Run {
+    assert(parts.len > 0 && wrong(parts) == null)
+    return Run { parts, time: parts[0].from }
+}
+
+fn Part.end(p: *Part) -> f64 { return math.min(p.to, p.clip.long) }
+
+// Whether it is a whole clip whose end and beginning are one moment, so that rounds are counted on as the clip counts them.
+fn Part.whole(p: *Part) -> bool { return p.round && p.clip.loops && p.from == 0.0 && p.to >= p.clip.long }
+
+/// The place of the part of this name, or null.
+up fn Run.find(r: *Run, name: str) -> ?i64 {
+    loop i, p in r.parts { if p.name == name { return i } }
+    return null
+}
+
+/// The clip that is playing, and its time.
+up fn Run.at(r: *Run) -> (*clip.Clip, f64) {
+    let p = &r.parts[r.part]
+    return (p.clip, if p.whole() { value.Wrap.Round.place(r.time, p.clip.long) } else { r.time })
+}
+
+/// The part that goes round goes no more after this round.
+up fn Run.leave(r: *Run) { r.leaving = true }
+
+/// When the part that plays, or its round, has ended, this one comes.
+up fn Run.go(r: *Run, part: i64) {
+    assert(part >= 0 && part < r.parts.len)
+    r.asked = part
+    r.leaving = true
+}
+
+/// From here on at once, from the beginning of the part.
+up fn Run.cut_to(r: *Run, part: i64) {
+    assert(part >= 0 && part < r.parts.len)
+    r.part = part
+    r.time = r.parts[part].from
+    r.begun = false
+    r.done = false
+    r.leaving = false
+    r.asked = -1
+}
+
+/// Seconds until it has all been played, or infinity where something goes round or parts lead to one another without end.
+up fn Run.left(r: *Run) -> f64 {
+    if r.done { return 0.0 }
+    var part = r.part
+    var sum = 0.0
+    var asked = r.asked
+    loop n in 0..r.parts.len + 2 {
+        let p = &r.parts[part]
+        if p.round && !(n == 0 && r.leaving) { return math.INF }
+        let from = if n > 0 { p.from } else if p.whole() { value.Wrap.Round.place(r.time, p.clip.long) } else { r.time }
+        sum += (p.end() - from) / (p.speed * r.speed)
+        let next = if asked >= 0 { asked } else if p.after == -1 { part + 1 } else { p.after }
+        asked = -1
+        if next == END || next >= r.parts.len { return sum }
+        part = next
+    }
+    return math.INF
+}
+
+/// On by as much of `left`, in seconds, as lies in one part, which is taken from it; null once none is left or the end has
+/// come. So a step that is longer than several parts passes through each.
+up fn Run.step(r: *Run, left: *f64) -> ?Piece {
+    if r.done || !(left.* > 0.0) || !math.is_finite(left.*) { return null }
+    let p = &r.parts[r.part]
+    let speed = p.speed * r.speed
+    let (from, first) = (r.time, !r.begun)
+    if !(speed > 0.0) {
+        left.* = 0.0
+        return null
+    }
+    r.begun = true
+    if p.whole() && !r.leaving {
+        r.time += left.* * speed
+        left.* = 0.0
+        return Piece { clip: p.clip, part: r.part, step: value.Step { from, to: r.time, first, long: p.clip.long, wrap: value.Wrap.Round }, began: first }
+    }
+    // Where this part or its round ends, as `time` counts.
+    let wrap = if p.whole() { value.Wrap.Round } else { value.Wrap.Once }
+    let end = if p.whole() { math.max(1.0, math.ceil(from / p.clip.long)) * p.clip.long } else { p.end() }
+    if from + left.* * speed < end {
+        r.time = from + left.* * speed
+        left.* = 0.0
+        return Piece { clip: p.clip, part: r.part, step: value.Step { from, to: r.time, first, long: p.clip.long, wrap }, began: first }
+    }
+    left.* = math.max(0.0, left.* - (end - from) / speed)
+    let piece = Piece { clip: p.clip, part: r.part, step: value.Step { from, to: end, first, long: p.clip.long, wrap }, began: first }
+    let next = if r.asked >= 0 { r.asked } else if p.round && !r.leaving { r.part } else if p.after == -1 { r.part + 1 } else { p.after }
+    if next == END || next >= r.parts.len {
+        r.time = if p.whole() { p.clip.long } else { end }
+        r.done = true
+        return piece
+    }
+    r.part = next
+    r.time = r.parts[next].from
+    r.begun = false
+    r.leaving = false
+    r.asked = -1
+    return piece
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use kit.anim.clip.build
+test use kit.anim.rig
+test use kit.anim.value.marker
+test use kit.math.axes
+test use kit.math.quat
+test use kit.math.trs
+
+test fn stick() -> rig.Rig {
+    var b = rig.Builder.new(&testing.alloc, axes.HOME)
+    defer b.free()
+    _ = b.joint("root", -1, trs.Trs[f32] { at: [0.0; 3], turn: quat.Quat.still[f32](), size: [1.0; 3] })
+    return b.finish(&testing.alloc) catch { panic("no rig") }
+}
+test fn some(r: *rig.Rig, long: f64, loops: bool) -> clip.Clip {
+    var k = build.Keys.new(&testing.alloc, r, "some")
+    defer k.free()
+    k.long = long
+    k.loops = loops
+    k.mark(marker.Marker { name: "start", at: 0.0 })
+    k.mark(marker.Marker { name: "half", at: long * 0.5 })
+    let made = k.clip(build.How {}, &testing.alloc) catch { panic("no clip") }
+    return made.clip
+}
+// Steps on, and counts the pieces, the marks passed and the time gone through.
+test fn all(r: *Run, dt: f64) -> (i64, i64, f64) {
+    var left = dt
+    var (pieces, marks, time) = (0, 0, 0.0)
+    loop {
+        let p = r.step(&left)
+        if p == null { break }
+        pieces += 1
+        time += p.step.to - p.step.from
+        var walk = p.clip.passed(p.step)
+        loop e in walk { marks += 1 }
+    }
+    return (pieces, marks, time)
+}
+
+test "in, round and round, and out when it is left, however time is cut up" {
+    var r = stick()
+    defer r.free()
+    var c = some(&r, 2.0, false)
+    defer c.free()
+    let parts = [Part { name: "open", clip: &c, to: 0.5 }, Part { name: "shell", clip: &c, from: 0.5, to: 1.5, round: true }, Part { name: "close", clip: &c, from: 1.5, speed: 2.0 }]
+    assert(wrong(parts[..]) == null)
+    loop dt in [0.01, 0.13, 0.9][..] {
+        var run = Run.new(parts[..])
+        assert(math.is_inf(run.left()))
+        var (time, half) = (0.0, 0)
+        loop time < 3.2 {
+            let (_, marks, went) = all(&run, dt)
+            time += went
+            half += marks
+        }
+        // At its beginning once, and at the middle once a round.
+        assert(run.part == 1 && half == 1 + math.floor(time - 0.5 + 0.5) as i64)
+        run.leave()
+        assert(run.left() < 1.26 && run.left() > 0.25)
+        let left = run.left()
+        assert(math.abs(all(&run, left - 0.001).2 - (left - 0.25) - 0.498) < 1e-9 && !run.done)
+        let (_, _, rest) = all(&run, 9.0)
+        assert(run.done && run.at().1 == 2.0 && math.abs(rest - 0.002) < 1e-9)
+        assert(all(&run, 1.0).0 == 0)
+    }
+}
+
+test "what is asked for comes next, a loop is left at its end, and what cannot be is told" {
+    var r = stick()
+    defer r.free()
+    var (walk, hit) = (some(&r, 1.0, true), some(&r, 0.4, false))
+    defer walk.free()
+    defer hit.free()
+    let parts = [Part { name: "walk", clip: &walk, round: true, after: END }, Part { name: "one", clip: &hit, after: 0 }, Part { name: "two", clip: &hit, after: 0 }]
+    var run = Run.new(parts[..])
+    // A whole clip that goes round is one piece, however many rounds the step has.
+    let (n, marks, _) = all(&run, 3.25)
+    assert(n == 1 && marks == 7 && run.time == 3.25 && run.at().1 == 0.25)
+    let two = run.find("two")
+    assert(two != null && two == 2)
+    run.go(2)
+    let (m, _, time) = all(&run, 0.8)
+    assert(m == 2 && math.abs(time - 0.8) < 1e-12 && run.part == 2 && math.abs(run.time - 0.05) < 1e-12)
+    run.go(1)
+    _ = all(&run, 0.5)
+    assert(run.part == 1)
+    // Neither says to go on, and so after the blow it is the walk again, which ends when it is left.
+    _ = all(&run, 1.0)
+    assert(run.part == 0)
+    run.cut_to(0)
+    run.leave()
+    assert(run.left() == 1.0)
+    _ = all(&run, 5.0)
+    assert(run.done)
+    let bad = fn(p: Part) -> bool { return wrong([p][..]) != null }
+    assert(bad(Part { clip: &hit, from: 0.5 }) && bad(Part { clip: &hit, speed: 0.0 }) && bad(Part { clip: &hit, after: 3 }) && bad(Part { clip: &hit, from: 0.4, round: true }))
+}

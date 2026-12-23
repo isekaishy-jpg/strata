@@ -117,14 +117,18 @@ impl Emit<'_> {
         self.out.push(Instr::BinOp { dst: d, op, lhs: l, rhs: r, ty: IrTy::I64, signed: false });
         d
     }
-    /// 1 when the run is mutant `k`, else 0; and point `p` marked reached.
-    fn switch(&mut self, g: &Globals, k: i64, p: i64) -> VReg {
+    /// 1 when the run is mutant `k`, else 0.
+    fn is_on(&mut self, g: &Globals, k: i64) -> VReg {
         let ga = self.reg();
         self.out.push(Instr::GlobalAddr { dst: ga, global_id: g.mutant });
         let m = self.reg();
         self.out.push(Instr::Load { dst: m, addr: ga, size: MemSize::B8, signed: true });
         let kv = self.int(k);
-        let on = self.bin(BinaryOp::Eq, m, kv);
+        self.bin(BinaryOp::Eq, m, kv)
+    }
+    /// The same, and point `p` marked reached.
+    fn switch(&mut self, g: &Globals, k: i64, p: i64) -> VReg {
+        let on = self.is_on(g, k);
         let ra = self.reg();
         self.out.push(Instr::GlobalAddr { dst: ra, global_id: g.table });
         let at = self.reg();
@@ -212,6 +216,70 @@ fn check_code(f: &strata::ir::IrFn, stops: &HashSet<usize>) -> (HashSet<VReg>, H
             return (values, branches);
         }
     }
+}
+
+/// Whether the program changes `op` as arithmetic, which a check has the operands and the result of.
+fn is_arithmetic(op: BinaryOp) -> bool {
+    matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul)
+}
+
+/// The arithmetic each check of `f` is of, by the block whose branch stops the program: what the
+/// branch's condition is made from, where that is a result and what it is the result of. A check
+/// is written for the operation as it was, and one changed is no mistake it should stop at.
+fn checked(f: &strata::ir::IrFn, stops: &HashSet<usize>) -> Vec<(usize, Vec<VReg>)> {
+    let mut made_by: HashMap<VReg, Vec<&Instr>> = HashMap::new();
+    for ins in f.blocks.iter().flat_map(|b| &b.instrs) {
+        if let Instr::BinOp { dst, .. } | Instr::Copy { dst, .. } = ins {
+            made_by.entry(*dst).or_default().push(ins);
+        }
+    }
+    let mut out = Vec::new();
+    for b in &f.blocks {
+        let Terminator::Branch { cond, then_bb, else_bb } = b.term else { continue };
+        if !stops.contains(&then_bb) && !stops.contains(&else_bb) {
+            continue;
+        }
+        let mut seen: HashSet<VReg> = HashSet::new();
+        let mut todo = vec![cond];
+        let mut results = Vec::new();
+        while let Some(v) = todo.pop() {
+            if !seen.insert(v) {
+                continue;
+            }
+            for ins in made_by.get(&v).into_iter().flatten() {
+                match ins {
+                    Instr::BinOp { op, lhs, rhs, .. } if is_arithmetic(*op) => results.push((v, *lhs, *rhs)),
+                    Instr::BinOp { lhs, rhs, .. } => todo.extend([*lhs, *rhs]),
+                    Instr::Copy { src, .. } => todo.push(*src),
+                    _ => {}
+                }
+            }
+        }
+        results.retain(|(_, l, r)| seen.contains(l) || seen.contains(r));
+        if !results.is_empty() {
+            out.push((b.id, results.into_iter().map(|r| r.0).collect()));
+        }
+    }
+    out
+}
+
+/// The values something besides the checks reads, `checking` being the checks' own: a number that is
+/// an operand of the program's is the program's, whatever check looks at it too.
+fn read_by_the_program(f: &strata::ir::IrFn, checking: &HashSet<VReg>) -> HashSet<VReg> {
+    let mut read = HashSet::new();
+    for ins in f.blocks.iter().flat_map(|b| &b.instrs) {
+        let own = match ins {
+            Instr::BinOp { dst, op, .. } => checking.contains(dst) && !is_arithmetic(*op),
+            Instr::Copy { dst, .. } => checking.contains(dst),
+            _ => false,
+        };
+        if !own {
+            strata::codegen::emit::for_each_use(ins, |v| {
+                read.insert(v);
+            });
+        }
+    }
+    read
 }
 
 /// The arithmetic the compiler made for `a[i]` and `a[lo..hi]` in `f` (BUG 260), recognised by its
@@ -352,6 +420,10 @@ pub fn pass(ir: &mut IrProgram, tested: &str, points: &Mutex<Vec<Point>>) {
             .collect();
         let (checking, check_branches) = check_code(f, &stops);
         let made = compiler_arith(f);
+        let checked = checked(f, &stops);
+        let programs = read_by_the_program(f, &checking);
+        // The mutant of each arithmetic operation changed, by its result.
+        let mut mutant_of: HashMap<VReg, i64> = HashMap::new();
         let name = strata_name(&f.name);
         let mut nth: HashMap<(u32, String), u32> = HashMap::new();
         let starts = starts(f);
@@ -370,10 +442,13 @@ pub fn pass(ir: &mut IrProgram, tested: &str, points: &Mutex<Vec<Point>>) {
                 match ins {
                     // The check's own comparisons are left; the arithmetic it checks is the program's.
                     Instr::BinOp { dst, op, lhs, rhs, ty: IrTy::I64, signed }
-                        if ours && changed(op).is_some() && shows(here.1, op) && !made.contains(&dst) && (!checking.contains(&dst) || matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul)) =>
+                        if ours && changed(op).is_some() && shows(here.1, op) && !made.contains(&dst) && (!checking.contains(&dst) || is_arithmetic(op)) =>
                     {
                         let alt = changed(op).unwrap();
                         let k = point_of(&mut found, &mut keys, &mut nth, Point { file: short.clone(), line: here.1, function: name.clone(), change: format!("`{}` became `{}`", op_text(op), op_text(alt)) });
+                        if is_arithmetic(op) {
+                            mutant_of.insert(dst, k);
+                        }
                         let o = e.reg();
                         e.out.push(Instr::BinOp { dst: o, op, lhs, rhs, ty: IrTy::I64, signed });
                         let m = e.reg();
@@ -387,7 +462,7 @@ pub fn pass(ir: &mut IrProgram, tested: &str, points: &Mutex<Vec<Point>>) {
                         e.out.push(Instr::BinOp { dst, op: BinaryOp::BitXor, lhs: o, rhs: y, ty: IrTy::I64, signed: false });
                     }
                     // A whole number the line writes, one more.
-                    Instr::ConstInt { dst, val } if ours && !checking.contains(&dst) && !made.contains(&dst) && val != i64::MAX && shows_number(here.1, val) => {
+                    Instr::ConstInt { dst, val } if ours && (!checking.contains(&dst) || programs.contains(&dst)) && !made.contains(&dst) && val != i64::MAX && shows_number(here.1, val) => {
                         let k = point_of(&mut found, &mut keys, &mut nth, Point { file: short.clone(), line: here.1, function: name.clone(), change: format!("`{val}` became `{}`", val + 1) });
                         let o = e.int(val);
                         let on = e.switch(&g, k, k - 1);
@@ -411,6 +486,28 @@ pub fn pass(ir: &mut IrProgram, tested: &str, points: &Mutex<Vec<Point>>) {
                 b.term = Terminator::Branch { cond: turned, then_bb, else_bb };
             }
             b.instrs = e.out;
+        }
+        // The check of an operation says nothing while that is the one changed.
+        for (id, results) in checked {
+            let changed: Vec<i64> = results.iter().filter_map(|r| mutant_of.get(r).copied()).collect();
+            let Some(b) = f.blocks.iter_mut().find(|b| b.id == id).filter(|_| !changed.is_empty()) else { continue };
+            let Terminator::Branch { cond, then_bb, else_bb } = b.term else { continue };
+            let mut e = Emit { vregs: &mut f.vreg_types, out: Vec::new() };
+            let zero = e.int(0);
+            let mut on = zero;
+            for k in changed {
+                let this = e.is_on(&g, k);
+                on = e.bin(BinaryOp::BitOr, on, this);
+            }
+            let truth = e.bin(BinaryOp::Ne, cond, zero);
+            let cond = if stops.contains(&then_bb) {
+                let off = e.bin(BinaryOp::Eq, on, zero);
+                e.bin(BinaryOp::BitAnd, truth, off)
+            } else {
+                e.bin(BinaryOp::BitOr, truth, on)
+            };
+            b.instrs.append(&mut e.out);
+            b.term = Terminator::Branch { cond, then_bb, else_bb };
         }
     }
     if found.is_empty() {
@@ -556,8 +653,9 @@ pub(crate) fn run_tests(exe: &Path, files: &str, root: &Path, temp: &Path, tests
         let mut current: Option<usize> = None;
         let mut ran: Vec<usize> = Vec::new();
         for line in out.split(|b| *b == b'\n') {
-            let Some(mark) = line.strip_prefix(&[2u8][..]) else { continue };
-            let text = String::from_utf8_lossy(mark);
+            // After whatever the test wrote and did not end the line of.
+            let Some(at) = line.iter().rposition(|b| *b == 2) else { continue };
+            let text = String::from_utf8_lossy(&line[at + 1..]);
             if let Some(n) = text.strip_prefix("T+").and_then(|n| n.trim().parse::<usize>().ok()) {
                 current = Some(n);
                 ran.push(n);

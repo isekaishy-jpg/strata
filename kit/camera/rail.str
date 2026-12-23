@@ -1,0 +1,289 @@
+//! Along a track: a camera set up at some stops, and all between them worked out. For a film, for a race seen from the side, for
+//! a corridor in which the camera keeps pace.
+//!
+//!     var track = rail.Rail.of(&mem.heap, [first, second, third][..], false)     // three poses
+//!     defer track.free()
+//!     let pose = track.at(ease.in_out(time / 8.0) * track.length())             // by time
+//!     let pose = beside.step(&track, hero, dt).looking(hero)                     // `Ride`: beside a subject
+//!
+//! How far along is in the world's lengths, so an even speed is one. The way bends as little as it can (`Spline.natural`),
+//! the turn goes over from stop to stop without a jolt, and so does the lens.
+
+use std.math
+use std.mem
+use kit.math.curve.spline
+use kit.math.quat
+use kit.math.spring
+use kit.camera.lens
+use kit.camera.pose
+
+// A piece from one stop to the next. The curve is measured once: how far it is to each sixteenth of it, and how fast the way goes
+// by its place there, so that a place is found from a distance by one cubic, within a millionth of the piece.
+type Piece = {
+    far: [17]f64,
+    pace: [17]f64,
+    // The turn as three, one after another: out of the first stop, over, and into the next.
+    out: [3]f64,
+    over: [3]f64,
+    into: [3]f64,
+}
+
+// The place on the piece that is `on` from its start.
+fn Piece.place(p: *Piece, on: f64) -> f64 {
+    var k = 0
+    loop step in [8, 4, 2, 1][..] { if on >= p.far[k + step] && k + step < 16 { k += step } }
+    let long = p.far[k + 1] - p.far[k]
+    if !(long > 0.0) { return k as f64 / 16.0 }
+    let u = math.clamp((on - p.far[k]) / long, 0.0, 1.0)
+    let v = 1.0 - u
+    // By how much of the sixteenth the place moves at both ends, for all of `long`.
+    let (a, b) = (long * 16.0 / p.pace[k], long * 16.0 / p.pace[k + 1])
+    return (k as f64 + u * u * (3.0 - 2.0 * u) + u * v * (a * v - b * u)) / 16.0
+}
+
+// And back: how far a place is from the start.
+fn Piece.distance(p: *Piece, place: f64) -> f64 {
+    let x = math.clamp(place, 0.0, 1.0) * 16.0
+    let k = math.min(15, math.floor(x) as i64)
+    let u = x - k as f64
+    let v = 1.0 - u
+    let long = p.far[k + 1] - p.far[k]
+    return p.far[k] + long * u * u * (3.0 - 2.0 * u) + u * v * (p.pace[k] * v - p.pace[k + 1] * u) / 16.0
+}
+
+up type Rail = {
+    line: spline.Spline[3],
+    stops: []pose.Pose,
+    pieces: []Piece,
+    alloc: mem.Allocator,
+}
+
+/// Through two stops or more, no two next to each other at one place; `closed` leads from the last to the first. Its own
+/// memory; the list is not kept.
+up fn Rail.of(alloc: mem.Allocator, stops: []pose.Pose, closed: bool) -> Rail {
+    let n = stops.len
+    assert(n >= 2)
+    let points = mem.alloc_array[[3]f64](alloc, n)
+    let spins = mem.alloc_array[[3]f64](alloc, n)
+    defer mem.free_array[[3]f64](alloc, spins, n)
+    let own = mem.alloc_array[pose.Pose](alloc, n)
+    loop i in 0..n {
+        assert(stops[i].sound() && stops[i].axes == stops[0].axes)
+        points[i] = stops[i].at
+        own[i] = stops[i]
+    }
+    let line = spline.Spline.natural(alloc, points[0..n], closed)
+    mem.free_array[[3]f64](alloc, points, n)
+    let count = line.curves.len
+    loop i in 0..n {
+        // The rates of the pieces before and after, the shorter one counting for more.
+        var (sum, whole) = ([0.0; 3], 0.0)
+        loop k in [i - 1, i][..] {
+            if !closed && (k < 0 || k >= count) { continue }
+            let j = (k + n) % n
+            let long = line.ends[j] - if j == 0 { 0.0 } else { line.ends[j - 1] }
+            let rate = stops[j].turn.conj().mul(stops[(j + 1) % n].turn).log() / long
+            sum += rate / long
+            whole += 1.0 / long
+        }
+        spins[i] = sum / whole
+    }
+    let pieces = mem.alloc_array[Piece](alloc, count)
+    loop i in 0..count {
+        let p = &pieces[i]
+        let c = &line.curves[i]
+        let long = line.ends[i] - if i == 0 { 0.0 } else { line.ends[i - 1] }
+        loop k in 0..17 {
+            let t = k as f64 / 16.0
+            p.far[k] = if k == 16 { long } else { c.distance(t) }
+            p.pace[k] = math.max(math.norm(c.tangent(t)), long * 1e-3)
+        }
+        // A cubic in turns, through two more between the stops' own.
+        let (a, b) = (stops[i].turn, stops[(i + 1) % n].turn)
+        let first = a.mul(quat.Quat.exp(spins[i] * (long / 3.0)))
+        let second = b.mul(quat.Quat.exp(spins[(i + 1) % n] * (-long / 3.0)))
+        p.out = a.conj().mul(first).log()
+        p.over = first.conj().mul(second).log()
+        p.into = second.conj().mul(b).log()
+    }
+    return Rail { line, stops: own[0..n], pieces: pieces[0..count], alloc }
+}
+
+up fn Rail.free(r: *Rail) {
+    r.line.free()
+    mem.free_array[pose.Pose](r.alloc, r.stops.ptr, r.stops.len)
+    mem.free_array[Piece](r.alloc, r.pieces.ptr, r.pieces.len)
+}
+
+/// How long the way is, all round where it is closed.
+up fn Rail.length(r: *Rail) -> f64 { return r.line.length() }
+
+/// How far along a stop is, from 0. One more than there are is the end of a closed one.
+up fn Rail.stop(r: *Rail, i: i64) -> f64 { return if i <= 0 { 0.0 } else { r.line.ends[math.min(i, r.line.ends.len) - 1] } }
+
+/// What is seen `far` along it; before the start and after the end, as there, and on a closed one round again.
+up fn Rail.at(r: *Rail, far: f64) -> pose.Pose {
+    if !math.is_finite(far) { return r.stops[0] }
+    let whole = r.length()
+    let on = if r.line.closed { far - whole * math.floor(far / whole) } else { math.clamp(far, 0.0, whole) }
+    var i = 0
+    var hi = r.pieces.len - 1
+    loop i < hi {
+        let middle = (i + hi) / 2
+        if r.line.ends[middle] < on { i = middle + 1 } else { hi = middle }
+    }
+    let start = r.stop(i)
+    let u = math.clamp((on - start) / (r.line.ends[i] - start), 0.0, 1.0)
+    let (v, gently) = (1.0 - u, u * u * (3.0 - 2.0 * u))
+    let (a, b, p) = (&r.stops[i], &r.stops[(i + 1) % r.stops.len], &r.pieces[i])
+    var out = a.*
+    out.at = r.line.curves[i].at(p.place(on - start))
+    out.turn = a.turn.mul(quat.Quat.exp(p.out * (1.0 - v * v * v))).mul(quat.Quat.exp(p.over * gently)).mul(quat.Quat.exp(p.into * (u * u * u))).normalize()
+    out.lens = a.lens.mix(b.lens, gently)
+    out.reach = lens.grown(a.reach, b.reach, gently)
+    out.cuts = 0
+    return out
+}
+
+/// Going beside a subject: to the place of the track that is nearest to it.
+up type Ride = {
+    /// How far ahead of that place, or behind.
+    lead: f64 = 0.0,
+    /// Seconds in which half of the way there is made, and the fastest it goes, in lengths a second.
+    half_life: f64 = 0.15,
+    fastest: f64 = math.INF,
+    /// How far along it is, on a closed track counting on.
+    far: spring.Spring[f64] = spring.Spring[f64] { at: 0.0, speed: 0.0, goal: 0.0 },
+    // The nearest place, as the line counts it, and how often it has been round.
+    place: f64 = 0.0,
+    laps: f64 = 0.0,
+    begun: bool = false,
+}
+
+/// The next step begins anew, at the nearest place of all.
+up fn Ride.cut(d: *Ride) { d.begun = false }
+
+/// `dt` later. The nearest place is looked for from where it was on, so that it does not leap over where the track passes close
+/// by itself; `cut` where it should.
+up fn Ride.step(d: *Ride, r: *Rail, subject: [3]f64, dt: f64) -> pose.Pose {
+    let (l, whole) = (&r.line, r.length())
+    let n = l.curves.len as f64
+    if !math.all(math.is_finite(subject)) { return r.at(d.far.at) }
+    if !d.begun {
+        d.place = l.nearest(subject)
+        d.laps = 0.0
+    } else {
+        var off = math.distance(l.at(d.place), subject)
+        loop _ in 0..8 {
+            // To the foot on the tangent, and half as far for as long as that is no nearer.
+            let way = l.tangent(d.place)
+            let long = math.dot(way, way)
+            if !(long > 0.0) { break }
+            var by = math.clamp(math.dot(subject - l.at(d.place), way) / long, -0.5, 0.5)
+            var nearer = false
+            loop _ in 0..12 {
+                let to = if l.closed { d.place + by } else { math.clamp(d.place + by, 0.0, n) }
+                let on = if to < 0.0 { to + n } else if to >= n && l.closed { to - n } else { to }
+                let now = math.distance(l.at(on), subject)
+                if now < off {
+                    nearer = off - now > 1e-9 * now
+                    d.laps += if to < 0.0 { -1.0 } else if to >= n && l.closed { 1.0 } else { 0.0 }
+                    d.place = on
+                    off = now
+                    break
+                }
+                by *= 0.5
+            }
+            if !nearer { break }
+        }
+    }
+    let i = math.clamp(math.floor(d.place) as i64, 0, l.curves.len - 1)
+    var goal = r.stop(i) + r.pieces[i].distance(d.place - i as f64) + d.laps * whole + d.lead
+    if !l.closed { goal = math.clamp(goal, 0.0, whole) }
+    if !d.begun {
+        d.begun = true
+        d.far = spring.Spring.at_rest(goal)
+    } else if dt > 0.0 && math.is_finite(dt) {
+        let before = d.far.at
+        _ = d.far.step(goal, spring.Soft { half_life: d.half_life }, dt)
+        let most = d.fastest * dt
+        if math.abs(d.far.at - before) > most {
+            d.far.at = before + math.copysign(most, d.far.at - before)
+            d.far.speed = math.copysign(d.fastest, d.far.speed)
+        }
+    }
+    return r.at(d.far.at)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test fn some() -> [5]pose.Pose {
+    var out = [pose.Pose {}; 5]
+    loop i in 0..5 {
+        let t = i as f64 * math.TAU / 5.0
+        out[i] = pose.at([math.cos(t) * 10.0, i as f64 * 0.7, math.sin(t) * 6.0]).looking([1.0, 0.0, 0.5 * i as f64])
+        out[i].lens.field = 0.5 + 0.1 * i as f64
+    }
+    return out
+}
+
+test "through its stops, evenly, and turning without a jolt, open and closed" {
+    let heap = &mem.heap
+    let stops = some()
+    loop closed in [false, true][..] {
+        var r = Rail.of(heap, stops[..], closed)
+        defer r.free()
+        loop i in 0..5 {
+            let p = r.at(r.stop(i))
+            assert(math.distance(p.at, stops[i].at) < 1e-9 && p.turn.angle(stops[i].turn) < 1e-7 && math.abs(p.lens.field - stops[i].lens.field) < 1e-9)
+        }
+        let whole = r.length()
+        let step = whole / 4000.0
+        var last = r.at(0.0)
+        var spin = [0.0; 3]
+        loop i in 1..4001 {
+            let p = r.at(i as f64 * step)
+            assert(math.abs(math.distance(p.at, last.at) / step - 1.0) < 1e-3)
+            let now = last.turn.conj().mul(p.turn).log() / step
+            if i > 1 { assert(math.distance(now, spin) < 0.01) }
+            spin = now
+            last = p
+        }
+        if closed { assert(math.distance(r.at(whole * 2.0 + 1.0).at, r.at(1.0).at) < 1e-9) } else { assert(r.at(1e9).at == stops[4].at) }
+        assert(r.at(math.NAN).sound())
+    }
+}
+
+test "beside a subject, twice round, and no leap where the track is close to itself" {
+    let heap = &mem.heap
+    let stops = some()
+    var r = Rail.of(heap, stops[..], true)
+    defer r.free()
+    var d = Ride { half_life: 0.0 }
+    loop i in 0..2001 {
+        let t = i as f64 * math.TAU / 1000.0
+        let hero = [math.cos(t) * 8.0, 0.0, math.sin(t) * 4.0]
+        let p = d.step(&r, hero, 0.01)
+        assert(math.distance(p.at, hero) <= math.distance(r.line.at(r.line.nearest(hero)), hero) + 1e-3)
+    }
+    assert(math.abs(d.far.at - 2.0 * r.length()) < 1.0)
+    // There and back again, a length apart.
+    let hair = [pose.at([0.0; 3]), pose.at([10.0, 0.0, 0.0]), pose.at([20.0, 0.0, 0.5]), pose.at([10.0, 0.0, 1.0]), pose.at([0.0, 0.0, 1.0])]
+    var h = Rail.of(heap, hair[..], false)
+    defer h.free()
+    var e = Ride { fastest: 5.0 }
+    loop i in 0..100 {
+        let x = i as f64 * 0.1
+        assert(e.step(&h, [x, 0.0, 2.0 - 0.03 * i as f64], 0.02).sound())
+    }
+    // It began on the way back and is still there.
+    assert(e.place > 2.0)
+    let before = e.far.at
+    _ = e.step(&h, [0.0, 0.0, 2.0], 0.1)
+    assert(math.abs(e.far.at - before) <= 0.5 + 1e-12)
+    let kept = e
+    _ = e.step(&h, [math.NAN; 3], 0.1)
+    assert(e == kept)
+}

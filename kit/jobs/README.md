@@ -1,6 +1,6 @@
 # `kit.jobs`: job runtime, parallel algorithms, thread pool and scratch memory
 
-Reference for Strata `v1.10.0`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/jobs/parallel.str`).
+Reference for Strata `v1.10.2`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/jobs/parallel.str`).
 
 | Module | What it is for |
 |---|---|

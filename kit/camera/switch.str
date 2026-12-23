@@ -1,0 +1,240 @@
+//! From one camera to another. Only the new one is stepped: the difference from what was shown last is kept, with its
+//! speed, and dies away. So the old camera may be gone, and changing one's mind on the way is the same call again.
+//!
+//!     if pressed { mode = Mode.Map  shown.over(0.6) }
+//!     let pose = match mode { Walk => walk(dt)  Map => map(dt) }
+//!     let seen = shown.step(pose, dt)                 // every frame, whether anything changes or not
+
+use std.math
+use kit.math.ease
+use kit.math.quat
+use kit.math.spring
+use kit.camera.lens
+use kit.camera.pose
+
+// What is let go of: a place, a turn as a vector, and the logarithms of a reach and of the picture's size.
+type Off = [8]f64
+
+up type Switch = {
+    /// What was shown last.
+    shown: pose.Pose = pose.Pose {},
+    /// How far apart the two may look, as a part of the nearer one's `reach`, and be taken to look at one thing: then it goes round
+    /// that, and not straight. 0 is always straight.
+    same: f64 = 0.5,
+    begun: bool = false,
+    // What is added to the cameras' own counts of cuts.
+    cuts: u32 = 0,
+    left: spring.Settle[Off] = spring.Settle[Off] { from: [0.0; 8], speed: [0.0; 8], seconds: 0.0, time: 0.0 },
+    // What was shown before that, and the seconds between: how it moved, which is only worked out when it is asked for. 0 for
+    // not known.
+    before: pose.Pose = pose.Pose {},
+    apart: f64 = 0.0,
+    // A switch that was asked for, and one of which only the first frame has been shown.
+    asked: ?f64 = null,
+    fresh: bool = false,
+    // Whether the difference is one about a subject both look at.
+    round: bool = false,
+    // The count of cuts that was given last.
+    given: u32 = 0,
+    // By a curve, from a pose that is kept.
+    by: ?ease.Ease = null,
+    old: pose.Pose = pose.Pose {},
+}
+
+/// From the next step on, over to another camera in so many seconds; sooner where the picture is already on its way there.
+up fn Switch.over(s: *Switch, seconds: f64) {
+    s.asked = math.max(0.0, seconds)
+    s.by = null
+}
+
+/// The same by a curve, from the last pose as it was left standing: for a film.
+up fn Switch.along(s: *Switch, curve: ease.Ease, seconds: f64) {
+    s.asked = math.max(0.0, seconds)
+    s.by = curve
+}
+
+/// The next pose is shown as it is, and counts as a cut.
+up fn Switch.cut(s: *Switch) { s.begun = false }
+
+/// Whether it is still on its way, and how far, from 0 to 1.
+up fn Switch.busy(s: *Switch) -> bool { return s.asked != null || s.fresh || s.left.busy() }
+up fn Switch.share(s: *Switch) -> f64 { return if s.asked != null || s.fresh { 0.0 } else { s.left.share() } }
+
+// How much is seen, by which a difference in lenses is held.
+fn size_of(p: *pose.Pose) -> f64 { return p.lens.half(p.lens.planned) }
+fn deep(p: *pose.Pose) -> bool { return p.lens.kind == lens.Kind.Deep }
+
+// `a` less `b`.
+fn off(a: *pose.Pose, b: *pose.Pose, round: bool) -> Off {
+    let place = if round { a.subject() - b.subject() } else { a.at - b.at }
+    let turn = b.turn.conj().mul(a.turn).log()
+    return [place.x, place.y, place.z, turn.x, turn.y, turn.z, math.ln(a.reach / b.reach), if deep(a) == deep(b) { math.ln(size_of(a) / size_of(b)) } else { 0.0 }]
+}
+
+// `b` with that difference laid over it.
+fn put(b: *pose.Pose, d: Off, round: bool) -> pose.Pose {
+    var out = b.*
+    out.turn = b.turn.mul(quat.Quat.exp([d[3], d[4], d[5]])).normalize()
+    out.reach = b.reach * math.exp(d[6])
+    out.at = if round { b.subject() + [d[0], d[1], d[2]] - out.ahead() * out.reach } else { b.at + [d[0], d[1], d[2]] }
+    if d[7] != 0.0 { out.lens = b.lens.zoomed(math.exp(-d[7])) }
+    return out
+}
+
+/// What to show, `dt` after the last: `to` itself, or on the way to it. A pose that is not sound is not taken, and the last
+/// one stays.
+up fn Switch.step(s: *Switch, to: pose.Pose, dt: f64) -> pose.Pose {
+    if !to.sound() { return s.shown }
+    if !s.begun {
+        let first = s.given == 0 && s.cuts == 0 && s.shown == pose.Pose {}
+        s.cuts = if first { 0 } else { s.shown.cuts +% 1 -% to.cuts }
+        s.begun = true
+        s.asked = null
+        s.fresh = false
+        s.left.time = s.left.seconds
+        s.apart = 0.0
+        s.given = to.cuts
+        s.shown = to
+        s.shown.cuts = to.cuts +% s.cuts
+        return s.shown
+    }
+    assert(to.axes == s.shown.axes)
+    let time = if dt > 0.0 && math.is_finite(dt) { dt } else { 0.0 }
+    // Where the picture would be now had nothing been asked.
+    var went = s.shown
+    if (s.asked != null || s.fresh) && s.apart > 0.0 { went = put(&s.shown, off(&s.shown, &s.before, false) * (time / s.apart), false) }
+    var out = to
+    let seconds = s.asked
+    if seconds != null {
+        // Another camera's own count of cuts is not a cut.
+        s.cuts = s.shown.cuts -% to.cuts
+        s.asked = null
+        s.fresh = false
+        if deep(&s.shown) != deep(&to) && s.by == null { s.by = ease.Ease.Smoother }
+        s.old = s.shown
+        s.left = spring.Settle.start([0.0; 8], [0.0; 8], seconds)
+        if s.by == null && seconds > 0.0 {
+            s.round = math.distance(s.shown.subject(), to.subject()) < s.same * math.min(s.shown.reach, to.reach)
+            s.left.from = off(&went, &to, s.round)
+            s.fresh = true
+            out = put(&to, s.left.from, s.round)
+        }
+    } else if s.fresh {
+        // Only now is it known how the new camera moves, and so how the difference does.
+        if time > 0.0 {
+            let speed = if to.cuts == s.given { (off(&went, &to, s.round) - s.left.from) / time } else { [0.0; 8] }
+            s.left = spring.Settle.start(s.left.from, speed, s.left.seconds)
+            s.fresh = false
+        }
+        out = put(&to, s.left.step(time), s.round)
+    } else if s.left.busy() {
+        let d = s.left.step(time)
+        if s.by == null && s.left.busy() { out = put(&to, d, s.round) }
+    }
+    let curve = s.by
+    if curve != null && s.left.busy() { out = pose.mix(s.old, to, curve.at(s.left.time / s.left.seconds)) }
+    out.cuts = to.cuts +% s.cuts
+    if time > 0.0 {
+        s.before = s.shown
+        s.apart = time
+    }
+    if out.cuts != s.shown.cuts { s.apart = 0.0 }
+    s.given = to.cuts
+    s.shown = out
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test fn hero(t: f64) -> [3]f64 { return [math.sin(t) * 2.0, 0.0, t * 5.0] }
+test fn behind(t: f64) -> pose.Pose { return pose.at(hero(t) + [0.0, 2.0, -5.0]).looking(hero(t) + [0.0, 1.5, 0.0]) }
+test fn beside(t: f64) -> pose.Pose {
+    var p = pose.at(hero(t) + [6.0, 1.0, 0.0]).looking(hero(t) + [0.0, 1.5, 0.0])
+    p.lens = lens.high(0.5)
+    p.cuts = 9
+    return p
+}
+
+// The greatest change of speed in one frame, and the furthest from the last frame's turn.
+test fn there_and_back(rate: i64) -> [2]f64 {
+    let dt = 1.0 / rate as f64
+    var s = Switch {}
+    var (last, speed, worst, spin) = (behind(0.0), [0.0; 3], 0.0, 0.0)
+    loop i in 0..rate * 6 {
+        let t = i as f64 * dt
+        if i == rate { s.over(1.0) }
+        if i == rate * 3 / 2 { s.over(0.7) }
+        let p = s.step(if i >= rate && i < rate * 3 / 2 { beside(t) } else { behind(t) }, dt)
+        assert(p.cuts == 0 && p.sound())
+        let v = (p.at - last.at) / dt
+        if i > 1 {
+            worst = math.max(worst, math.distance(v, speed))
+            spin = math.max(spin, p.turn.angle(last.turn))
+        }
+        // Never through the one both look at.
+        assert(math.distance(p.at, hero(t) + [0.0, 1.5, 0.0]) > 4.5)
+        last = p
+        speed = v
+        if i < rate || i > rate * 9 / 4 { assert(p == behind(t) && !s.busy()) }
+    }
+    return [worst, spin]
+}
+
+test "over and back again without a leap, both cameras moving" {
+    // What is smooth changes its speed half as much in half the time; a jolt stays one.
+    let (few, many) = (there_and_back(120), there_and_back(960))
+    assert(few.x < 1.5 && many.x < few.x / 6.0 && few.y < 0.05 && many.y < few.y / 6.0)
+}
+
+test "nothing moves at the moment of the change" {
+    var s = Switch {}
+    let dt = 1.0 / 60.0
+    var before = [0.0; 3]
+    loop i in 0..60 { before = s.step(behind(i as f64 * dt), dt).at }
+    s.over(0.5)
+    let first = s.step(beside(1.0), dt)
+    assert(math.distance(first.at, behind(1.0).at) < 2e-3 && first.turn.angle(behind(1.0).turn) < 1e-3)
+    assert(math.abs(first.lens.field - behind(1.0).lens.field) < 1e-12)
+    // A copy put back goes on with the same bits.
+    var copy = s
+    loop i in 61..100 { assert(s.step(beside(i as f64 * dt), dt) == copy.step(beside(i as f64 * dt), dt)) }
+}
+
+test "cuts are counted, and only those" {
+    var s = Switch {}
+    let dt = 0.01
+    assert(s.step(behind(0.0), dt).cuts == 0)
+    s.over(0.2)
+    loop i in 0..50 { assert(s.step(beside(i as f64 * dt), dt).cuts == 0) }
+    s.cut()
+    assert(s.step(behind(0.0), dt) == s.shown && s.shown.cuts == 1 && s.shown.at == behind(0.0).at)
+    // The camera's own.
+    var p = behind(0.01)
+    p.cuts = 1
+    assert(s.step(p, dt).cuts == 2 && s.step(p, dt).cuts == 2)
+}
+
+test "by a curve, to a view without perspective, at once, and hard ones" {
+    var s = Switch {}
+    let a = pose.at([0.0; 3]).looking([0.0, 0.0, 10.0])
+    var b = pose.at([4.0, 0.0, 0.0]).looking([4.0, 0.0, 200.0])
+    _ = s.step(a, 0.1)
+    s.along(ease.Ease.Linear, 1.0)
+    _ = s.step(b, 0.1)
+    loop _ in 0..5 { _ = s.step(b, 0.1) }
+    assert(math.abs(s.shown.at.x - 2.0) < 1e-12)
+    loop _ in 0..6 { _ = s.step(b, 0.1) }
+    assert(s.shown == b)
+    b.lens = lens.flat(12.0)
+    s.over(0.5)
+    loop _ in 0..4 { assert(s.step(b, 0.1).lens.kind == lens.Kind.Deep) }
+    loop _ in 0..3 { _ = s.step(b, 0.1) }
+    assert(s.shown == b)
+    s.over(0.0)
+    assert(s.step(a, 0.1).at == a.at)
+    var bad = a
+    bad.at.x = math.NAN
+    assert(s.step(bad, 0.1).at == a.at && s.step(b, math.NAN).at == b.at)
+}

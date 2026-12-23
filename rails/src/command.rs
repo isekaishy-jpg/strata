@@ -66,7 +66,7 @@ impl Check {
 
     pub fn about(self) -> &'static str {
         match self {
-            Check::Memory => "the program in an interpreter: every load, store and free against a live block, bytes read before written, leaks",
+            Check::Memory => "every load, store and free against a live block, bytes read before written, leaks",
             Check::Threads => "memory, with threads in an order from a seed: races, lock-order cycles, deadlocks",
             Check::Native => "the real program on rails' std: guard pages, handles and locks checked",
             Check::Static => "what can be seen without running: certain findings, and hints",

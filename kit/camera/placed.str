@@ -1,0 +1,264 @@
+//! Cameras that someone sets up in a level: on a stand, a track or a crane, watching something, live in a part of the level.
+//!
+//!     var runs = ...                                                       // one `Run` beside each, made with the level
+//!     now = placed.pick(level.cameras[..], hero, now)
+//!     if now != null { pose = runs[now].step(&level.cameras[now], hero, wide, dt) }
+//!     if now != before { shown.over(...) }                                 // its `seconds`
+//!
+//! `Placed` is numbers and choices and the stops of its track, with nothing in it that runs, for a level's file to hold and an
+//! editor to show. `from` puts one where the editor's own view is.
+
+use std.math
+use std.mem
+use kit.math.angle
+use kit.math.quat
+use kit.math.shape
+use kit.math.spring
+use kit.camera.frame.zone as frame
+use kit.camera.pose
+use kit.camera.rail
+use kit.camera.zone
+
+/// An arm on a foot: how long it is, and how far it turns to the side and tips up, from the least to the most, in radians
+/// from the way its `of` looks and from level.
+up type Crane = { long: f64 = 5.0, side: [2]f64 = [-3.141592653589793, 3.141592653589793], high: [2]f64 = [0.0, 1.2] }
+
+up type On =
+    /// Where `of` is.
+    | Stand
+    /// Stops, and whether it leads round from the last to the first. Its lens and turns are the stops'.
+    | Track([]pose.Pose, bool)
+    /// The foot where `of` is.
+    | Crane(Crane)
+
+up type Does =
+    /// As it was put. A program may move it itself, by `Run.far` along its track and by `Run.arm`.
+    | Stay
+    /// The same, turned to a point.
+    | Watch([3]f64)
+    /// Turned to the subject, and on a track or a crane going with it.
+    | Follow
+    /// Going with the subject and keeping its turn.
+    | Along
+
+up type Placed = {
+    /// Where it stands, how it is turned and its lens; `reach` is how far off it stays where it goes `Along` from a stand.
+    of: pose.Pose = pose.Pose {},
+    on: On = On.Stand,
+    does: Does = Does.Stay,
+    /// Where on the screen the subject is kept, how strictly, and how softly it turns.
+    keep: frame.Zone = frame.Zone {},
+    /// How far it may turn from the way it was put, to each side and up and down, in radians.
+    limits: [2]f64 = [3.141592653589793, 1.5707963267948966],
+    /// Seconds in which half of a way along the track, or of the arm's, is made.
+    half_life: f64 = 0.3,
+    /// Where the subject must be for it to be live, everywhere at first; which of several goes first, the highest; and the
+    /// seconds over which to go to it.
+    area: zone.Zone = zone.Zone { area: zone.Area.Box(shape.Box[f64, 3] { lo: [-math.INF; 3], hi: [math.INF; 3] }) },
+    order: f64 = 0.0,
+    seconds: f64 = 1.0,
+}
+
+/// One on a stand that sees what `p` does.
+up fn from(p: pose.Pose) -> Placed { return Placed { of: p } }
+
+/// Which one is live for a subject: of those whose area it is in the highest in `order`, and the first in the list of several.
+/// The one that is live already, `now`, goes on through the rim of its area and among its equals. Null for none.
+up fn pick(all: []Placed, subject: [3]f64, now: ?i64) -> ?i64 {
+    var best: ?i64 = null
+    var high = -math.INF
+    loop i in 0..all.len {
+        let (a, own) = (&all[i].area, now != null && now == i)
+        let live = if own { a.share(subject) > 0.0 } else { a.weight > 0.0 && a.outside(subject) <= 0.0 }
+        if live && (best == null || all[i].order > high || (own && all[i].order == high)) {
+            best = i
+            high = all[i].order
+        }
+    }
+    return best
+}
+
+/// What moves of a placed camera, and the memory of its track.
+up type Run = {
+    track: ?rail.Rail = null,
+    /// How far along its track it is.
+    ride: rail.Ride = rail.Ride {},
+    /// The angles of its arm, to the side and up.
+    arm: spring.Spring[[2]f64] = spring.Spring[[2]f64] { at: [0.0; 2], speed: [0.0; 2], goal: [0.0; 2] },
+    keep: frame.Zone = frame.Zone {},
+    /// Where a program has put it: along its track, and its arm.
+    far: f64 = 0.0,
+    put: [2]f64 = [0.0; 2],
+    begun: bool = false,
+}
+
+/// For a camera as it is now. Where its track is changed, another `Run`.
+up fn Run.of(alloc: mem.Allocator, p: *Placed) -> Run {
+    var out = Run { keep: p.keep }
+    match p.on {
+        Track(stops, closed) => { out.track = rail.Rail.of(alloc, stops, closed) }
+        Crane(c) => { out.put = [0.0, c.high.x] }
+        Stand => {}
+    }
+    return out
+}
+
+up fn Run.free(r: *Run) {
+    let has = r.track
+    if has != null {
+        var t: rail.Rail = has
+        t.free()
+    }
+    r.track = null
+}
+
+/// The next step begins anew: for one that goes live.
+up fn Run.cut(r: *Run) {
+    r.begun = false
+    r.ride.cut()
+    r.keep.cut()
+}
+
+/// What it sees, `dt` later. `wide` is the screen's shape.
+up fn Run.step(r: *Run, p: *Placed, subject: [3]f64, wide: f64, dt: f64) -> pose.Pose {
+    let goes = p.does == Does.Follow || p.does == Does.Along
+    let known = math.all(math.is_finite(subject))
+    var out = p.of
+    match p.on {
+        Stand => {}
+        Track(_, _) => {
+            let has = r.track
+            if has != null {
+                var t: rail.Rail = has
+                r.ride.half_life = p.half_life
+                out = if goes { r.ride.step(&t, subject, dt) } else { t.at(r.far) }
+            }
+        }
+        Crane(c) => {
+            let own = p.of.axes.aimed(p.of.turn)
+            var to = r.put
+            if goes && known {
+                let way = frame.level(p.of.axes, p.of.at, subject, [0.0, 0.0])
+                if way != null { to = [angle.wrap(way.x - own.x), way.y] }
+            }
+            to = [math.clamp(to.x, c.side.x, c.side.y), math.clamp(to.y, c.high.x, c.high.y)]
+            // An arm that goes all round goes the short way.
+            if c.side.y - c.side.x > 6.283 && r.begun { to = [r.arm.at.x + angle.wrap(to.x - r.arm.at.x), to.y] }
+            if !r.begun { r.arm = spring.Spring.at_rest(to) } else { _ = r.arm.step(to, spring.Soft { half_life: p.half_life }, dt) }
+            out.at = p.of.at + p.of.axes.aim(own.x + r.arm.at.x, r.arm.at.y, 0.0).rotate(p.of.axes.ahead.unit[f64]()) * c.long
+        }
+    }
+    r.begun = true
+    let place = match p.does {
+        Watch(point) => point
+        _ => subject
+    }
+    // What is set is the camera's; what moves is the run's.
+    let (angles, eye, begun) = (r.keep.angles, r.keep.eye, r.keep.begun)
+    r.keep = p.keep
+    r.keep.angles = angles
+    r.keep.eye = eye
+    r.keep.begun = begun
+    if p.does == Does.Stay || (p.does == Does.Along && p.on != On.Stand) { return out }
+    if p.does == Does.Along { return r.keep.move(out, subject, wide, dt) }
+    out = r.keep.turn(out, place, wide, dt)
+    if p.limits.x < math.PI || p.limits.y < math.PI * 0.5 {
+        let own = out.axes.aimed(p.of.turn)
+        let a = out.axes.aimed(out.turn)
+        let by = math.clamp([angle.wrap(a.x - own.x), a.y - own.y], -p.limits, p.limits)
+        out.turn = out.axes.aim(own.x + by.x, own.y + by.y, 0.0)
+        // It does not wind up beyond its limits.
+        r.keep.angles.at = [r.keep.angles.at.x + angle.wrap(own.x + by.x - r.keep.angles.at.x), own.y + by.y]
+    }
+    return out
+}
+
+/// Lines for an editor to draw, of which there are as many as it says: what is seen as far as `far` ahead (8), the arm (1), and
+/// the track with all the rest of `out`, which holds nine or more. `now` is what the camera sees.
+up fn Run.outline(r: *Run, p: *Placed, now: *pose.Pose, wide: f64, far: f64, out: []shape.Line[f64, 3]) -> i64 {
+    assert(out.len >= 9)
+    var corners = [[0.0; 3]; 4]
+    loop i, c in [[0.0, 0.0], [wide, 0.0], [wide, 1.0], [0.0, 1.0]][..] { corners[i] = now.from_screen(c, far, [wide, 1.0]) }
+    loop i in 0..4 {
+        out[i] = shape.Line[f64, 3] { from: now.at, to: corners[i] }
+        out[4 + i] = shape.Line[f64, 3] { from: corners[i], to: corners[(i + 1) % 4] }
+    }
+    let has = r.track
+    if has != null {
+        var t: rail.Rail = has
+        let n = out.len - 8
+        let last = t.line.curves.len as f64
+        loop i in 0..n {
+            out[8 + i] = shape.Line[f64, 3] { from: t.line.at(last * i as f64 / n as f64), to: t.line.at(last * (i + 1) as f64 / n as f64) }
+        }
+        return out.len
+    }
+    match p.on {
+        Crane(_) => {
+            out[8] = shape.Line[f64, 3] { from: p.of.at, to: now.at }
+            return 9
+        }
+        _ => { return 8 }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test let WIDE = 1.6
+test fn where(p: *pose.Pose, place: [3]f64) -> [2]f64 {
+    let q = p.on_screen(place, [WIDE, 1.0])
+    if q == null { panic("behind") }
+    return [q.x / WIDE, q.y]
+}
+
+test "every stand with everything it does" {
+    let heap = &mem.heap
+    let stops = [pose.at([-5.0, 2.0, 0.0]), pose.at([0.0, 2.5, -1.0]), pose.at([5.0, 2.0, 0.0])]
+    let hero = [3.0, 1.0, 12.0]
+    loop on in [On.Stand, On.Track(stops[..], false), On.Crane(Crane {})][..] {
+        loop does in [Does.Stay, Does.Watch([0.0, 1.0, 9.0]), Does.Follow, Does.Along][..] {
+            let c = Placed { of: pose.at([0.0, 2.0, 0.0]), on, does }
+            var r = Run.of(heap, &c)
+            defer r.free()
+            var p = pose.Pose {}
+            loop _ in 0..400 { p = r.step(&c, hero, WIDE, 0.01) }
+            assert(p.sound())
+            match does {
+                Watch(point) => { assert(math.distance(where(&p, point), [0.5, 0.5]) < 1e-9) }
+                Follow => { assert(math.distance(where(&p, hero), [0.5, 0.5]) < 0.06) }
+                _ => { assert(p.turn.angle(quat.Quat.still[f64]()) < 1e-6) }
+            }
+            if on == On.Stand && does == Does.Stay { assert(p == c.of) }
+            match on {
+                Crane(a) => { assert(math.abs(math.distance(p.at, c.of.at) - a.long) < 1e-12) }
+                Track(_, _) => { if does == Does.Follow { assert(p.at.x > 2.0) } }
+                _ => {}
+            }
+            var lines = [shape.Line[f64, 3] { from: [0.0; 3], to: [0.0; 3] }; 40]
+            let n = r.outline(&c, &p, WIDE, 3.0, lines[..])
+            assert(n == match on { Stand => 8 Track(_, _) => 40 Crane(_) => 9 })
+            assert(r.step(&c, [math.NAN; 3], WIDE, 0.01).sound())
+        }
+    }
+}
+
+test fn is(a: ?i64, b: i64) -> bool { return a != null && a == b }
+
+test "limits, and which one is live" {
+    let heap = &mem.heap
+    let c = Placed { of: pose.at([0.0; 3]), does: Does.Follow, limits: [0.5, 0.3] }
+    var r = Run.of(heap, &c)
+    var p = r.step(&c, [0.0, 0.0, 5.0], WIDE, 0.01)
+    loop _ in 0..300 { p = r.step(&c, [5.0, 5.0, 1.0], WIDE, 0.01) }
+    let a = p.axes.aimed(p.turn)
+    assert(math.abs(math.abs(a.x) - 0.5) < 1e-9 && math.abs(a.y - 0.3) < 1e-9)
+    var all = [Placed {}, Placed { order: 1.0 }, Placed { order: 1.0 }]
+    loop i in 1..3 { all[i].area.area = zone.Area.Ball(shape.Ball[f64, 3] { middle: [i as f64 * 10.0, 0.0, 0.0], radius: 6.0 }) }
+    assert(is(pick(all[..], [0.0; 3], null), 0) && is(pick(all[..], [8.0, 0.0, 0.0], 0), 1))
+    // In both, the one that is live stays; and on its rim still, on which it would not have begun.
+    assert(is(pick(all[..], [15.0, 0.0, 0.0], 2), 2) && is(pick(all[..], [15.0, 0.0, 0.0], null), 1))
+    assert(is(pick(all[..], [3.5, 0.0, 0.0], 1), 1) && is(pick(all[..], [3.5, 0.0, 0.0], 0), 0) && is(pick(all[..], [2.9, 0.0, 0.0], 1), 0))
+    assert(pick(all[1..3], [-50.0, 0.0, 0.0], 0) == null)
+}

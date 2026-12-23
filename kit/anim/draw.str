@@ -1,0 +1,189 @@
+//! What there is of a character besides its picture, as lines: bones, sockets, limits, goals and how far they were missed. For
+//! whoever builds one; the lines are drawn by the caller.
+//!
+//!     var pen = draw.Pen.new(room)                    // lines in memory of the caller's
+//!     pen.skeleton(&r, &model, 0x66ccff)
+//!     pen.aim(hand, goal, 0xffcc33)
+//!     loop l in pen.drawn() { ... l.from, l.to, l.color ... }
+//!
+//! It takes numbers, and knows neither solvers nor renderers.
+
+use std.math
+use kit.math.shape
+use kit.anim.pose
+use kit.anim.rig
+
+up type Line = { from: [3]f32, to: [3]f32, color: u32 }
+
+up type Pen = {
+    lines: []Line,
+    count: i64 = 0,
+    /// How many lines there was no room for.
+    lost: i64 = 0,
+    /// Put before all: where the character stands in the world.
+    at: [4][4]f32,
+}
+
+up fn Pen.new(lines: []Line) -> Pen { return Pen { lines, at: math.identity[f32, 4]() } }
+
+up fn Pen.drawn(p: *Pen) -> []Line { return p.lines[0..p.count] }
+
+/// All is drawn; begin again.
+up fn Pen.clear(p: *Pen) {
+    p.count = 0
+    p.lost = 0
+}
+
+up fn Pen.line(p: *Pen, from: [3]f32, to: [3]f32, color: u32) {
+    if p.count >= p.lines.len {
+        p.lost += 1
+        return
+    }
+    let put = fn(m: *[4][4]f32, v: [3]f32) -> [3]f32 { return (m[0] * v.x + m[1] * v.y + m[2] * v.z + m[3]).xyz }
+    p.lines[p.count] = Line { from: put(&p.at, from), to: put(&p.at, to), color }
+    p.count += 1
+}
+
+/// Three short lines through a place.
+up fn Pen.cross(p: *Pen, at: [3]f32, size: f32, color: u32) {
+    loop k in 0..3 {
+        var by: [3]f32 = [0.0; 3]
+        by[k] = size
+        p.line(at - by, at + by, color)
+    }
+}
+
+/// A joint's or a socket's own axes: x red, y green, z blue.
+up fn Pen.axes(p: *Pen, m: [4][4]f32, size: f32) {
+    loop k in 0..3 { p.line(m[3].xyz, (m[3] + math.normalize(m[k]) * size).xyz, 0xff0000 >> (k * 8) as u32) }
+}
+
+/// Places one after another: a path, or the way a joint went.
+up fn Pen.path(p: *Pen, places: [][3]f32, color: u32) { loop i in 1..places.len { p.line(places[i - 1], places[i], color) } }
+
+// Two directions square to one and to each other, all of length 1.
+fn square_to(way: [3]f32) -> ([3]f32, [3]f32) {
+    let off: [3]f32 = if math.abs(way.x) < 0.6 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] }
+    let a = math.normalize(math.cross(way, off))
+    return (a, math.cross(way, a))
+}
+
+/// A circle about `way`, which has length 1.
+up fn Pen.circle(p: *Pen, middle: [3]f32, way: [3]f32, radius: f32, color: u32) {
+    let (a, b) = square_to(way)
+    var last = middle + a * radius
+    loop i in 1..25 {
+        let (s, c) = (math.sin(i as f32 * (math.PI / 12.0) as f32), math.cos(i as f32 * (math.PI / 12.0) as f32))
+        let next = middle + (a * c + b * s) * radius
+        p.line(last, next, color)
+        last = next
+    }
+}
+
+up fn Pen.ball(p: *Pen, b: shape.Ball[f32, 3], color: u32) {
+    loop k in 0..3 {
+        var way: [3]f32 = [0.0; 3]
+        way[k] = 1.0
+        p.circle(b.middle, way, b.radius, color)
+    }
+}
+
+up fn Pen.capsule(p: *Pen, c: shape.Capsule[f32, 3], color: u32) {
+    p.ball(shape.Ball[f32, 3] { middle: c.from, radius: c.radius }, color)
+    p.ball(shape.Ball[f32, 3] { middle: c.to, radius: c.radius }, color)
+    let long = math.distance(c.from, c.to)
+    if !(long > 0.0) { return }
+    let (a, b) = square_to((c.to - c.from) / long)
+    loop by in [a, b, -a, -b][..] { p.line(c.from + by * c.radius, c.to + by * c.radius, color) }
+}
+
+up fn Pen.box(p: *Pen, b: shape.Box[f32, 3], color: u32) {
+    loop i in 0..8 {
+        let corner = fn(b: shape.Box[f32, 3], i: i64) -> [3]f32 { return [if (i & 1) != 0 { b.hi.x } else { b.lo.x }, if (i & 2) != 0 { b.hi.y } else { b.lo.y }, if (i & 4) != 0 { b.hi.z } else { b.lo.z }] }
+        loop k in 0..3 { if (i & (1 << k)) == 0 { p.line(corner(b, i), corner(b, i | (1 << k)), color) } }
+    }
+}
+
+/// A limit: how far a limb of this length may lean from `way`, which has length 1, in radians.
+up fn Pen.cone(p: *Pen, tip: [3]f32, way: [3]f32, angle: f32, long: f32, color: u32) {
+    let (a, b) = square_to(way)
+    let (s, c) = (math.sin(angle), math.cos(angle))
+    p.circle(tip + way * (c * long), way, math.abs(s) * long, color)
+    loop by in [a, b, -a, -b][..] { p.line(tip, tip + (way * c + by * s) * long, color) }
+}
+
+/// A goal, and a line to it from what was to get there: none if it did.
+up fn Pen.aim(p: *Pen, from: [3]f32, goal: [3]f32, color: u32) {
+    p.cross(goal, 0.03 * math.sqrt(math.dot(p.at[0].xyz, p.at[0].xyz)), color)
+    p.line(from, goal, color)
+}
+
+/// Each joint of the body as a bone to it from the one it stands in; helpers' in a third of the colour's strength.
+up fn Pen.skeleton(p: *Pen, r: *rig.Rig, m: *pose.Model, color: u32) {
+    loop j in 0..m.count {
+        let above = r.parent[j] as i64
+        if above < 0 { continue }
+        let faint = ((color >> 16 & 255) / 3) << 16 | ((color >> 8 & 255) / 3) << 8 | (color & 255) / 3
+        let (a, b) = (m.at[above][3].xyz, m.at[j][3].xyz)
+        let by = if r.uses[j] == rig.Use.Helper { faint } else { color }
+        let long = math.distance(a, b)
+        if !(long > 0.0) { continue }
+        // Broad near where it begins, so that one sees which end that is.
+        let (x, y) = square_to((b - a) / long)
+        let belly = a + (b - a) * 0.15
+        loop side in [x, y, -x, -y][..] {
+            p.line(a, belly + side * (long * 0.07), by)
+            p.line(belly + side * (long * 0.07), b, by)
+        }
+    }
+}
+
+/// The axes of each socket.
+up fn Pen.sockets(p: *Pen, r: *rig.Rig, m: *pose.Model, size: f32) { loop i in 0..r.sockets.len { p.axes(m.socket(&r.sockets[i]), size) } }
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use kit.math.axes
+test use kit.math.quat
+test use kit.math.trs
+
+test "lines stay in the room there is, and lie where what they show is" {
+    var lines = [Line { from: [0.0; 3], to: [0.0; 3], color: 0 }; 200]
+    var pen = Pen.new(lines[..])
+    pen.ball(shape.Ball[f32, 3] { middle: [1.0, 2.0, 3.0], radius: 0.5 }, 0xff)
+    assert(pen.count == 72)
+    loop l in pen.drawn() { assert(math.abs(math.distance(l.to, [1.0, 2.0, 3.0]) - 0.5) < 1e-5) }
+    pen.clear()
+    pen.cone([0.0; 3], [0.0, 1.0, 0.0], 0.5, 2.0, 0xff)
+    loop l in pen.drawn() { assert(math.abs(math.norm(l.to) - 2.0) < 1e-5 && math.abs(l.to.y - 2.0 * math.cos(0.5 as f32)) < 1e-5) }
+    pen.clear()
+    pen.box(shape.Box[f32, 3] { lo: [0.0; 3], hi: [1.0; 3] }, 0xff)
+    assert(pen.count == 12)
+    pen.clear()
+    pen.capsule(shape.Capsule[f32, 3] { from: [0.0; 3], to: [0.0, 1.0, 0.0], radius: 0.1 }, 0xff)
+    assert(pen.count == 148)
+    // Where the character stands goes before all.
+    pen.clear()
+    pen.at = trs.Trs[f32] { at: [5.0, 0.0, 0.0], turn: quat.Quat.still[f32](), size: [1.0; 3] }.to_matrix()
+    var b = rig.Builder.new(&testing.alloc, axes.HOME)
+    defer b.free()
+    let still = trs.Trs[f32] { at: [0.0, 1.0, 0.0], turn: quat.Quat.still[f32](), size: [1.0; 3] }
+    let root = b.joint("root", -1, still)
+    _ = b.joint("tip", root, still)
+    b.socket("hold", root, still)
+    var r = b.finish(&testing.alloc) catch { panic("no rig") }
+    defer r.free()
+    var (p, m) = (pose.Pose.new(&testing.alloc, &r), pose.Model.new(&testing.alloc, &r))
+    defer p.free(&testing.alloc)
+    defer m.free(&testing.alloc)
+    p.to_model(&r, &m)
+    pen.skeleton(&r, &m, 0xffffff)
+    assert(pen.count == 8 && pen.drawn()[1].to == [5.0 as f32, 2.0, 0.0] && pen.drawn()[0].from == [5.0 as f32, 1.0, 0.0])
+    pen.sockets(&r, &m, 0.1)
+    assert(pen.count == 11 && pen.drawn()[8].color == 0xff0000 && pen.drawn()[9].color == 0xff00 && pen.drawn()[10].color == 0xff)
+    loop _ in 0..300 { pen.aim([0.0; 3], [1.0, 0.0, 0.0], 1) }
+    assert(pen.count == 200 && pen.lost == 11 + 1200 - 200)
+}

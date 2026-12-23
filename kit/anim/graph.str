@@ -1,0 +1,959 @@
+//! What a character does, as data: states, blends, layers, and when it goes from one to another. Built once, checked, and
+//! shared by all who move so.
+//!
+//!     type Drive = { speed: f32, grounded: bool, jump: bool }     // the game's own record; it has more in it if it likes
+//!
+//!     var bad = lines.Faults.new(alloc)
+//!     let g = try text.read(source, alloc, &bad)                  // `graph.text`, or a `Graph` written out in code
+//!     let person = try graph.bind[Drive](&g, graph.Given { rig: &r, clips }, alloc, &bad)
+//!     var run = run.Run.new(alloc, &person)                       // `graph.run`: one of them
+//!     let went = run.step(&drive, dt)
+//!     run.pose(&out)
+//!
+//! A `Graph` has names in it only. `bind` finds the numbers in the record by their names, once, and the clips, and says all
+//! that it does not find or that cannot be, each with its line. After that nothing is looked for and nothing can be missing: a
+//! test that binds a game's graphs has tried their names.
+//!
+//! The graph, the clips and all else that is given must last as long as what is bound.
+
+use std.fmt
+use std.math
+use std.mem
+use std.reflect
+use std.vec
+use kit.anim.clip
+use kit.anim.clip.sync
+use kit.anim.lines
+use kit.anim.player
+use kit.anim.pose.space
+use kit.anim.rig
+use kit.anim.rig.mask
+
+// ---------------------------------------------------------------------------
+// A graph as it is written
+// ---------------------------------------------------------------------------
+
+/// Changes take so many seconds where nothing is said.
+up let FADE: f64 = 0.2
+
+up type Kind: u8 =
+    /// `f32` or `f64`.
+    | Number
+    /// `bool`.
+    | YesNo
+    /// `[2]f32`; its parts are `name.x` and `name.y`.
+    | Pair
+    /// `[3]f32`.
+    | Triple
+    /// A choice whose cases carry nothing.
+    | Choice
+
+/// A number of the game's.
+up type Param = { name: str, kind: Kind, options: ?[]str = null, line: i32 = 0, note: str = "" }
+
+/// How much, how fast, or where: always the same, or as a number of the game's has it (`speed`, `aim.x`; a yes is 1).
+up type Value = | Fixed(f32) | Of(str)
+
+/// Another node by its name, or a clip where no node is called so, or where `clip` says that a clip is meant.
+up type Ref = { name: str, clip: bool = false }
+
+up type Op: u8 = | Below | AtMost | Above | AtLeast | Equal | Other
+
+/// A piece of a condition. They stand as they are worked out: what `And`, `Or` and `Not` join comes before them.
+up type Test =
+    /// A number against another.
+    | Compare(str, Op, f32)
+    | Yes(str)
+    /// A choice is one of these.
+    | Is(str, []str)
+    /// It was no and is yes, now or at most so many seconds ago. Whoever acts upon it has used it up, for their machine.
+    | Rises(str, f64)
+    /// The clip has come to its end. One that goes round never does.
+    | Finished
+    /// So much of the clip has been played, 1 being all of it; more than 1 for one that goes round.
+    | After(f64)
+    /// The clip is in a span of this name.
+    | In(str)
+    /// The state has been on for so many seconds.
+    | For(f64)
+    | And
+    | Or
+    | Not
+
+/// A clip at a speed of its own. Whether it goes round is the clip's to say, unless it is said here.
+up type Play = { clip: str, speed: Value = Value.Fixed(1.0), round: ?bool = null }
+/// A clip at the place that a number gives, from 0 to 1: a door, a bow that is drawn.
+up type Scrub = { clip: str, by: Value }
+
+up type Point = { at: [2]f32, node: Ref, line: i32 = 0, note: str = "" }
+/// Nodes at points along one number, or on a plane by two (`pose.space`).
+up type Blend = {
+    by: [2]Value,
+    points: []Point,
+    /// The marks at which the clips keep step; empty: by parts of the whole; null: each goes by itself. Only clips keep step.
+    sync: ?[]str = null,
+    /// Half of a change of the numbers is taken after so many seconds.
+    smooth: f64 = 0.0,
+}
+
+up type By =
+    /// The way whose `option` a choice has.
+    | Option(str)
+    /// The first way whose `when` holds.
+    | First
+    /// By chance, as often as `weight` says, never the same twice running; and if it says so, once more when one has finished.
+    | Chance(bool)
+up type Way = { node: Ref, option: str = "", when: ?[]Test = null, weight: f32 = 1.0, line: i32 = 0, note: str = "" }
+/// One of several.
+up type Pick = { by: By, ways: []Way, fade: f64 = FADE }
+
+up type Part = { node: Ref, by: Value, line: i32 = 0, note: str = "" }
+
+/// A node laid over what is below it.
+up type Row = { lay: player.Lay, node: Ref, mask: str = "", by: Value = Value.Fixed(1.0), line: i32 = 0, note: str = "" }
+up type Stack = { base: Ref, rows: []Row }
+
+up type State = {
+    name: str,
+    node: Ref,
+    /// It is not left before so many seconds.
+    hold: f64 = 0.0,
+    line: i32 = 0,
+    note: str = "",
+}
+up type Start =
+    | Beginning
+    /// At such a part of its clip.
+    | At(f64)
+    /// At the part at which the state that is left was.
+    | Same
+up type Move = {
+    /// The states it leaves; empty for any but the one it leads to.
+    from: []str,
+    to: str,
+    when: []Test,
+    fade: f64 = FADE,
+    start: Start = Start.Beginning,
+    line: i32 = 0,
+    note: str = "",
+}
+/// States, the first of which it begins in. Of the moves that hold the first is taken, those that leave any state before the
+/// others.
+up type Machine = { states: []State, moves: []Move }
+
+/// Another graph, whose numbers go by those of this one: by the same names, or as `gives` says.
+up type Use = { graph: str, gives: []Give }
+up type Give = { name: str, from: str }
+
+up type What =
+    | Clip(Play)
+    | Scrub(Scrub)
+    | Line(Blend)
+    | Plane(Blend)
+    | Pick(Pick)
+    /// Several, each as much as its number says.
+    | Mix([]Part)
+    | Stack(Stack)
+    | Machine(Machine)
+    /// What code plays there (`Run.play`), or else what is below it. One with nothing below stands in a stack's row.
+    | Slot(?Ref)
+    | Use(Use)
+
+up type Node = { name: str, is: What, line: i32 = 0, note: str = "" }
+
+up type Graph = {
+    name: str,
+    params: []Param,
+    nodes: []Node,
+    out: Ref,
+    note: str = "",
+    /// Notes after the last node.
+    end: str = "",
+}
+
+// How tightly a joint of a condition binds.
+fn tight(t: *Test) -> i64 { return match t.* { Or => 1 And => 2 Not => 3 _ => 4 } }
+
+/// Words that are a name only in quotes.
+up let RESERVED = ["and", "any", "after", "by", "chance", "clip", "finished", "for", "in", "is", "not", "or", "rises", "state", "when"]
+
+/// A name as the text has it, in quotes where it needs them.
+up fn write_name(out: *fmt.StringBuilder, name: str) { lines.write_name(out, name, RESERVED[..]) }
+// The part whose last piece is at `end`, in brackets if it binds less than what it stands in. What comes back is where it
+// begins.
+fn first_of(tests: []Test, end: i64) -> i64 {
+    var (i, need) = (end, 1)
+    loop {
+        match tests[i] {
+            And | Or => { need += 1 }
+            Not => {}
+            _ => { need -= 1 }
+        }
+        if need <= 0 || i == 0 { return i }
+        i -= 1
+    }
+}
+fn write_part(out: *fmt.StringBuilder, tests: []Test, end: i64, within: i64) {
+    let t = &tests[end]
+    let mine = tight(t)
+    if mine < within { out.push_byte('(') }
+    match t.* {
+        And | Or => {
+            let middle = first_of(tests, end - 1) - 1
+            write_part(out, tests, middle, mine)
+            out.push_str(if mine == 1 { " or " } else { " and " })
+            // As it is read, the first two are joined first.
+            write_part(out, tests, end - 1, mine + 1)
+        }
+        Not => {
+            out.push_str("not ")
+            write_part(out, tests, end - 1, mine)
+        }
+        Compare(name, op, x) => {
+            write_name(out, name)
+            fmt.write(out, " {} {}", match op { Below => "<" AtMost => "<=" Above => ">" AtLeast => ">=" Equal => "==" Other => "!=" }, x)
+        }
+        Yes(name) => { write_name(out, name) }
+        Is(name, options) => {
+            write_name(out, name)
+            out.push_str(" is ")
+            loop i, o in options {
+                if i > 0 { out.push_str(" | ") }
+                write_name(out, o)
+            }
+        }
+        Rises(name, within_s) => {
+            out.push_str("rises ")
+            write_name(out, name)
+            if within_s > 0.0 { fmt.write(out, " within {}", within_s) }
+        }
+        Finished => { out.push_str("finished") }
+        After(x) => { fmt.write(out, "after {}", x) }
+        In(name) => {
+            out.push_str("in ")
+            write_name(out, name)
+        }
+        For(s) => { fmt.write(out, "for {}", s) }
+    }
+    if mine < within { out.push_byte(')') }
+}
+
+/// A condition in the words of `graph.text`.
+up fn write_test(out: *fmt.StringBuilder, tests: []Test) {
+    if tests.len > 0 { write_part(out, tests, tests.len - 1, 0) }
+}
+
+// ---------------------------------------------------------------------------
+// What is wrong
+// ---------------------------------------------------------------------------
+
+up type GraphErr =
+    /// What is in `lines.Faults`.
+    | Wrong
+
+// ---------------------------------------------------------------------------
+// A graph with all its names found
+// ---------------------------------------------------------------------------
+
+/// What a graph's names are looked for in. Clips are known by their own names.
+up type Given = {
+    rig: *rig.Rig,
+    clips: []*clip.Clip,
+    masks: ?[]mask.Named = null,
+    /// Those that a `use` may name.
+    graphs: ?[]*Graph = null,
+}
+
+// The rest of this part is what `graph.run` goes by. All is in lists, and a thing is its place in one.
+
+/// A number as a run finds it: one of its words, or the same always.
+up type Read = { word: i32, fixed: f32 }
+let NOUGHT: Read = Read { word: -1, fixed: 0.0 }
+up type Input = { name: str, kind: Kind, offset: i64, info: *reflect.TypeInfo, word: i32 }
+/// A yes or no that is waited for by a machine: its input's word, and the word of how long ago it rose.
+up type Press = { input: i32, word: i32 }
+
+up type Act: u8 = | Compare | Is | Rises | Finished | After | In | For | And | Or | Not
+up type Check = { act: Act, op: Op = Op.Below, word: i32 = 0, number: f64 = 0.0, of: u64 = 0, name: str = "" }
+
+up type Sort: u8 = | Clip | Scrub | Line | Plane | Keep | Pick | Mix | Stack | Machine | Slot
+
+/// One place in the graph, with words of its own in a run. A node that two others hold has two.
+up type Unit = {
+    sort: Sort,
+    name: str,
+    // Its first word in a run, and its first child and how many.
+    word: i32,
+    kid: i32 = 0,
+    kids: i32 = 0,
+    clip: i32 = -1,
+    round: bool = false,
+    read: [2]Read = [NOUGHT, NOUGHT],
+    smooth: f64 = 0.0,
+    fade: f64 = 0.0,
+    // Its `Inertia`, line, plane or group.
+    carry: i32 = -1,
+    table: i32 = -1,
+    group: i32 = -1,
+    // Whether it moves the character, and whether something is chosen anew when one has finished; or is chosen by chance at
+    // all.
+    leads: bool = false,
+    again: bool = false,
+    chance: bool = false,
+}
+
+
+/// What a unit holds: a point of a blend, a way, a part, a row, a state.
+up type Kid = {
+    unit: i32,
+    name: str = "",
+    read: Read = Read { word: -1, fixed: 1.0 },
+    mask: ?*mask.Mask = null,
+    lay: player.Lay = player.Lay.Over,
+    // Its condition; and of a state the moves out of it, in the order in which they are looked at.
+    check: [2]i32 = [0, 0],
+    out: [2]i32 = [0, 0],
+    hold: f64 = 0.0,
+}
+/// `to` counts from the machine's first state.
+up type Way_out = {
+    to: i32,
+    check: [2]i32,
+    fade: f64,
+    start: Start,
+    when: []Test,
+    /// Whether it asks for the clip that leads, and whether time alone may make it hold.
+    clip: bool,
+    timed: bool,
+}
+
+/// A graph found whole, for one rig and one record of the game's: it never changes, and any number of runs go by it.
+up type Bound = {
+    rig: *rig.Rig,
+    clips: []*clip.Clip,
+    name: str,
+    drive: *reflect.TypeInfo,
+    units: []Unit,
+    kids: []Kid,
+    outs: []Way_out,
+    checks: []Check,
+    inputs: []Input,
+    presses: []Press,
+    lines: []space.Line,
+    planes: []space.Plane,
+    groups: []sync.Group,
+    root: i32,
+    // How much a run needs: words, poses at one time, and changes under way.
+    words: i32,
+    poses: i32,
+    carries: i32,
+    // How many changes one step makes at most.
+    most: i32,
+    // The same for all bindings of one graph to one rig and record.
+    id: u64,
+    memory: *mem.Arena,
+}
+up fn Bound.free(b: *Bound) {
+    loop i in 0..b.groups.len { b.groups[i].free() }
+    rig.disown(b.memory)
+}
+
+/// The clip of a name, for `Run.play`; null if none has it.
+up fn Bound.clip(b: *Bound, name: str) -> ?i64 {
+    loop i, c in b.clips { if c.name == name { return i } }
+    return null
+}
+fn Bound.find(b: *Bound, name: str, sort: Sort) -> ?i64 {
+    loop i, u in b.units { if u.sort == sort && u.name == name { return i } }
+    return null
+}
+/// A slot or machine by its name. One in a graph that is used has the name of that node before it: `door.latch`.
+up fn Bound.slot(b: *Bound, name: str) -> ?i64 { return b.find(name, Sort.Slot) }
+up fn Bound.machine(b: *Bound, name: str) -> ?i64 { return b.find(name, Sort.Machine) }
+
+/// A word a run has before all others: whether it has begun; its count of throws; and an `inertia.Pace`.
+up let BEGUN: i64 = 0
+up let THROWS: i64 = 1
+up let PACE: i64 = 2
+up let FIRST: i64 = 16
+
+// One graph within the whole.
+type Scope = { graph: *Graph, prefix: str, inputs: []i32, busy: []bool }
+
+type Binder = {
+    given: *Given,
+    memory: *mem.Arena,
+    bad: *lines.Faults,
+    units: vec.Vec[Unit],
+    kids: vec.Vec[Kid],
+    outs: vec.Vec[Way_out],
+    checks: vec.Vec[Check],
+    inputs: vec.Vec[Input],
+    presses: vec.Vec[Press],
+    // Which machine each press is waited for by.
+    waits: vec.Vec[i32],
+    lines: vec.Vec[space.Line],
+    planes: vec.Vec[space.Plane],
+    groups: vec.Vec[sync.Group],
+    words: i32 = FIRST as i32,
+    carries: i32 = 0,
+    states: i32 = 0,
+}
+
+fn Binder.wrong(b: *Binder, line: i32, says: str, name: str) {
+    var s = fmt.StringBuilder.new(b.memory)
+    fmt.write(&s, "{}", says)
+    if name.len > 0 {
+        s.push_str(": ")
+        write_name(&s, name)
+    }
+    // A node held twice has its faults told once.
+    loop f in b.bad.all.slice() { if f.line == line && f.says == s.as_str() { return } }
+    b.bad.add(line, 0, s.as_str())
+}
+
+fn Binder.take(b: *Binder, n: i64) -> i32 {
+    let at = b.words
+    b.words += n as i32
+    return at
+}
+
+// The input that a name means, and which part of it, -1 for all.
+fn Binder.input(b: *Binder, s: *Scope, name: str, line: i32) -> (i32, i32) {
+    var (whole, part) = (name, -1 as i32)
+    loop pass in 0..2 {
+        loop i, p in s.graph.params { if p.name == whole { return (s.inputs[i], part) } }
+        // Else the last letter may name a part.
+        let n = name.len
+        if pass == 1 || n < 3 || name[n - 2] != '.' { break }
+        let c = name[n - 1]
+        if c < 'x' || c > 'z' { break }
+        part = (c - 'x') as i32
+        whole = name[0..n - 2]
+    }
+    b.wrong(line, "no number of the graph is called so", name)
+    return (-1, 0)
+}
+
+fn Binder.read(b: *Binder, s: *Scope, v: Value, line: i32) -> Read {
+    match v {
+        Fixed(x) => { return Read { word: -1, fixed: x } }
+        Of(name) => {
+            let (i, part) = b.input(s, name, line)
+            if i < 0 { return NOUGHT }
+            let of = &b.inputs.slice()[i as i64]
+            let parts = match of.kind { Pair => 2 Triple => 3 _ => 1 }
+            if of.kind == Kind.Choice || (if parts == 1 { part >= 0 } else { part < 0 || part as i64 >= parts }) {
+                b.wrong(line, if parts == 1 { "this is not a number" } else { "one part of it is to be named, as .x" }, name)
+                return NOUGHT
+            }
+            return Read { word: of.word + math.max(part, 0), fixed: 0.0 }
+        }
+    }
+}
+
+fn case_of(t: *reflect.TypeInfo, name: str) -> ?i64 {
+    loop i, v in t.variants { if v.name == name { return i } }
+    // `Crouch` in the program may be `crouch` in the graph.
+    loop i, v in t.variants {
+        var same = v.name.len == name.len
+        loop k in 0..math.min(v.name.len, name.len) { if (v.name[k] | 32) != (name[k] | 32) { same = false } }
+        if same { return i }
+    }
+    return null
+}
+
+// The condition's pieces put to the others; `machine` is -1 where there is none.
+fn Binder.condition(b: *Binder, s: *Scope, tests: []Test, machine: i32, line: i32) -> [2]i32 {
+    let from = b.checks.len
+    var depth = 0
+    loop t in tests {
+        let timed = match t { Rises(_, _) | Finished | After(_) | In(_) | For(_) => true _ => false }
+        if timed && machine < 0 { b.wrong(line, "only a machine's moves may ask for presses and for time", "") }
+        depth += match t { And | Or => -1 Not => 0 _ => 1 }
+        if depth < 1 {
+            b.wrong(line, "a condition that joins what is not there", "")
+            break
+        }
+        b.checks.push(match t {
+            And => Check { act: Act.And }
+            Or => Check { act: Act.Or }
+            Not => Check { act: Act.Not }
+            Finished => Check { act: Act.Finished }
+            After(x) => Check { act: Act.After, number: x }
+            For(x) => Check { act: Act.For, number: x }
+            In(name) => Check { act: Act.In, name }
+            Compare(name, op, x) => Check { act: Act.Compare, op, word: b.read(s, Value.Of(name), line).word, number: x as f64 }
+            Yes(name) => {
+                let (i, _) = b.input(s, name, line)
+                if i >= 0 && b.inputs.slice()[i as i64].kind != Kind.YesNo { b.wrong(line, "this is no yes or no", name) }
+                Check { act: Act.Compare, op: Op.Above, word: if i < 0 { 0 } else { b.inputs.slice()[i as i64].word }, number: 0.5 }
+            }
+            Is(name, options) => {
+                let (i, _) = b.input(s, name, line)
+                var c = Check { act: Act.Is }
+                if i >= 0 {
+                    let of = b.inputs.slice()[i as i64]
+                    c.word = of.word
+                    if of.kind != Kind.Choice { b.wrong(line, "this is no choice", name) } else {
+                        loop o in options {
+                            let k = case_of(of.info, o)
+                            if k == null { b.wrong(line, "the choice has no such case", o) } else { c.of |= (1 as u64) << (k as u64) }
+                        }
+                    }
+                }
+                c
+            }
+            Rises(name, within) => {
+                let (i, _) = b.input(s, name, line)
+                var c = Check { act: Act.Rises, number: within }
+                if i >= 0 {
+                    if b.inputs.slice()[i as i64].kind != Kind.YesNo { b.wrong(line, "this is no yes or no", name) }
+                    var at = -1
+                    loop k in 0..b.presses.len { if b.waits.slice()[k] == machine && b.presses.slice()[k].input == i { at = k } }
+                    if at < 0 {
+                        at = b.presses.len
+                        b.presses.push(Press { input: i, word: b.take(1) })
+                        b.waits.push(machine)
+                    }
+                    c.word = b.presses.slice()[at].word
+                }
+                c
+            }
+        })
+    }
+    if depth != 1 || tests.len == 0 { b.wrong(line, "a condition is missing", "") }
+    return [from as i32, b.checks.len as i32]
+}
+
+fn Binder.clip(b: *Binder, name: str, line: i32) -> i32 {
+    loop i, c in b.given.clips {
+        if c.name != name { continue }
+        if !c.fits(b.given.rig) { b.wrong(line, "a clip of another rig", name) }
+        return i as i32
+    }
+    b.wrong(line, "no clip is called so", name)
+    return -1
+}
+
+// The node a name means in its graph, or -1 for a clip.
+fn node_of(s: *Scope, r: Ref) -> i64 {
+    if !r.clip { loop i, n in s.graph.nodes { if n.name == r.name { return i } } }
+    return -1
+}
+
+fn Binder.unit(b: *Binder, u: Unit) -> i32 {
+    b.units.push(u)
+    return (b.units.len - 1) as i32
+}
+
+fn Binder.clip_unit(b: *Binder, name: str, speed: Read, round: ?bool, leads: bool, line: i32) -> i32 {
+    let c = b.clip(name, line)
+    let goes = if round != null { round } else { c >= 0 && b.given.clips[c as i64].loops }
+    let u = Unit { sort: Sort.Clip, name, word: b.take(2), clip: c, round: goes, leads }
+    let at = b.unit(u)
+    b.units.slice()[at as i64].read[0] = speed
+    return at
+}
+
+// Room for the children of a unit, side by side.
+fn Binder.room(b: *Binder, n: i64) -> i64 {
+    let at = b.kids.len
+    b.kids.resize(at + n, Kid { unit: -1 })
+    return at
+}
+
+fn right_kind(t: *reflect.TypeInfo, k: Kind) -> bool {
+    let of = t.elem
+    let floats = t.kind == reflect.Kind.Array && of != null && of.kind == reflect.Kind.Float && of.size == 4
+    return match k {
+        Number => t.kind == reflect.Kind.Float
+        YesNo => t.kind == reflect.Kind.Bool
+        Pair => floats && t.len == 2
+        Triple => floats && t.len == 3
+        Choice => {
+            var bare = t.kind == reflect.Kind.Choice && t.variants.len <= 64
+            loop v in t.variants { if v.fields.len > 0 { bare = false } }
+            bare
+        }
+    }
+}
+
+fn Binder.space_wrong(b: *Binder, n: *Node, d: *Blend, e: space.SpaceErr) {
+    match e {
+        InOnePlace(i, j) => { b.wrong(d.points[j].line, "in the same place as another point", d.points[i].node.name) }
+        NotFinite(i) => { b.wrong(d.points[i].line, "its place is no number", d.points[i].node.name) }
+        _ => { b.wrong(n.line, "its points span no plane", n.name) }
+    }
+}
+
+// A node holds others, whatever sort it is of.
+snode nodes {
+fn Binder.any_node(b: *Binder, s: *Scope, r: Ref, leads: bool, row: bool, line: i32) -> i32 {
+    let at = node_of(s, r)
+    if at < 0 {
+        // It says that it is no clip where it might have been either.
+        var known = false
+        loop c in b.given.clips { if c.name == r.name { known = true } }
+        if !known {
+            b.wrong(line, if r.clip { "no clip is called so" } else { "neither a node nor a clip is called so" }, r.name)
+            return -1
+        }
+        return b.clip_unit(r.name, Read { word: -1, fixed: 1.0 }, null, leads, line)
+    }
+    if s.busy[at] {
+        b.wrong(line, "a node that holds itself", r.name)
+        return -1
+    }
+    if b.units.len > 4096 {
+        if b.units.len == 4097 { b.wrong(line, "more than 4096 nodes, each counted wherever it is held", r.name) }
+        return -1
+    }
+    s.busy[at] = true
+    let out = b.node(s, &s.graph.nodes[at], leads, row)
+    s.busy[at] = false
+    return out
+}
+
+fn Binder.blend(b: *Binder, s: *Scope, n: *Node, name: str, d: *Blend, plane: bool, leads: bool) -> i32 {
+    if d.points.len == 0 {
+        b.wrong(n.line, "nothing to blend", n.name)
+        return -1
+    }
+    let a = b.memory
+    let keep = d.sync
+    let at = b.unit(Unit { sort: if plane { Sort.Plane } else { Sort.Line }, name, word: b.take(if keep != null { 5 } else { 2 }), smooth: math.max(d.smooth, 0.0), leads })
+    var reads = [b.read(s, d.by[0], n.line), NOUGHT]
+    if plane { reads[1] = b.read(s, d.by[1], n.line) }
+    b.units.slice()[at as i64].read = reads
+    let kid = b.room(d.points.len)
+    let (places, one) = (rig.many[[2]f32](a, d.points.len, [0.0; 2]), rig.many[f32](a, d.points.len, 0.0))
+    let clips = rig.many(a, d.points.len, b.given.clips[0])
+    var whole = true
+    loop i, p in d.points {
+        places[i] = p.at
+        one[i] = p.at.x
+        if keep == null {
+            b.kids.slice()[kid + i].unit = b.any_node(s, p.node, leads, false, p.line)
+            continue
+        }
+        if node_of(s, p.node) >= 0 {
+            b.wrong(p.line, "only clips can keep step", p.node.name)
+            whole = false
+            continue
+        }
+        let c = b.clip(p.node.name, p.line)
+        if c < 0 { whole = false } else { clips[i] = b.given.clips[c as i64] }
+        b.kids.slice()[kid + i].unit = c
+    }
+    let u = &b.units.slice()[at as i64]
+    u.kid = kid as i32
+    u.kids = d.points.len as i32
+    if plane {
+        u.table = b.planes.len as i32
+        b.planes.push(space.Plane.new(a, places) catch |e| {
+            b.space_wrong(n, d, e)
+            return -1
+        })
+    } else {
+        u.table = b.lines.len as i32
+        b.lines.push(space.Line.new(a, one) catch |e| {
+            b.space_wrong(n, d, e)
+            return -1
+        })
+    }
+    if keep != null && whole {
+        u.group = b.groups.len as i32
+        b.groups.push(sync.Group.new(a, clips, keep) catch |e| {
+            let (says, i) = match e {
+                Empty => ("nothing to blend", 0) OtherRig(i) => ("a clip of another rig", i) NotRound(i) => ("one that does not go round cannot keep step", i)
+                OtherMarks(i) => ("its marks are not those of the first, in their order", i)
+            }
+            b.wrong(d.points[i].line, says, d.points[i].node.name)
+            return -1
+        })
+    }
+    return at
+}
+fn Binder.machine(b: *Binder, s: *Scope, n: *Node, name: str, d: *Machine, leads: bool) -> i32 {
+    if d.states.len == 0 {
+        b.wrong(n.line, "a machine without states", n.name)
+        return -1
+    }
+    let at = b.unit(Unit { sort: Sort.Machine, name, word: b.take(2), carry: b.carries, leads })
+    b.carries += 1
+    b.states += d.states.len as i32
+    let kid = b.room(d.states.len)
+    loop i, x in d.states {
+        loop k in 0..i { if d.states[k].name == x.name { b.wrong(x.line, "two states of one name", x.name) } }
+        if x.name == "any" { b.wrong(x.line, "a state cannot be called so", x.name) }
+        let unit = b.any_node(s, x.node, leads, false, x.line)
+        b.kids.slice()[kid + i] = Kid { unit, name: x.name, hold: math.max(x.hold, 0.0) }
+    }
+    b.units.slice()[at as i64].kid = kid as i32
+    b.units.slice()[at as i64].kids = d.states.len as i32
+    let find = fn(d: *Machine, name: str) -> i64 {
+        loop i, x in d.states { if x.name == name { return i } }
+        return -1
+    }
+    // Each condition once, and a move for each state that it leaves.
+    let conditions = rig.many[[2]i32](b.memory, d.moves.len, [0, 0])
+    loop i, m in d.moves {
+        conditions[i] = b.condition(s, m.when, at, m.line)
+        if find(d, m.to) < 0 { b.wrong(m.line, "no state is called so", m.to) }
+        loop f in m.from { if find(d, f) < 0 { b.wrong(m.line, "no state is called so", f) } }
+        match m.start {
+            Start.At(x) => { if !(x >= 0.0 && x <= 1.0) { b.wrong(m.line, "a part of a clip is from 0 to 1", "") } }
+            _ => {}
+        }
+        if !(m.fade >= 0.0) { b.wrong(m.line, "no change takes less than no time", "") }
+    }
+    let met = rig.many(b.memory, d.states.len, false)
+    met[0] = true
+    loop i, x in d.states {
+        let from = b.outs.len
+        loop any in [true, false][..] {
+            loop k, m in d.moves {
+                if (m.from.len == 0) != any { continue }
+                var leaves = any && m.to != x.name
+                loop f in m.from { if f == x.name { leaves = true } }
+                if !leaves { continue }
+                var (of_clip, timed) = (m.start == Start.Same, false)
+                loop t in m.when {
+                    match t {
+                        Finished | After(_) | In(_) => {
+                            of_clip = true
+                            timed = true
+                        }
+                        Rises(_, _) | For(_) => { timed = true }
+                        _ => {}
+                    }
+                }
+                b.outs.push(Way_out { to: find(d, m.to) as i32, check: conditions[k], fade: m.fade, start: m.start, when: m.when, clip: of_clip, timed })
+            }
+        }
+        b.kids.slice()[kid + i].out = [from as i32, b.outs.len as i32]
+    }
+    // From the first on, as far as the moves lead.
+    loop _ in 0..d.states.len {
+        loop i in 0..d.states.len {
+            let out = b.kids.slice()[kid + i].out
+            if met[i] { loop k in out[0] as i64..out[1] as i64 { if b.outs.slice()[k].to >= 0 { met[b.outs.slice()[k].to as i64] = true } } }
+        }
+    }
+    loop i, x in d.states { if !met[i] { b.wrong(x.line, "no move leads to this state", x.name) } }
+    return at
+}
+
+fn Binder.pick(b: *Binder, s: *Scope, n: *Node, name: str, d: *Pick, leads: bool) -> i32 {
+    if d.ways.len == 0 {
+        b.wrong(n.line, "nothing to pick from", n.name)
+        return -1
+    }
+    var u = Unit { sort: Sort.Pick, name, word: b.take(1), fade: math.max(d.fade, 0.0), carry: b.carries, leads }
+    b.carries += 1
+    var by: ?Input = null
+    match d.by {
+        Option(p) => {
+            let (i, _) = b.input(s, p, n.line)
+            if i >= 0 {
+                by = b.inputs.slice()[i as i64]
+                if b.inputs.slice()[i as i64].kind != Kind.Choice { b.wrong(n.line, "this is no choice", p) }
+            }
+        }
+        First => {}
+        Chance(again) => {
+            u.chance = true
+            u.again = again
+        }
+    }
+    let at = b.unit(u)
+    let kid = b.room(d.ways.len)
+    loop i, w in d.ways {
+        var k = Kid { unit: b.any_node(s, w.node, leads, false, w.line), read: Read { word: -1, fixed: w.weight } }
+        if u.chance {
+            if !(w.weight > 0.0) || !math.is_finite(w.weight) { b.wrong(w.line, "a weight is above 0", w.node.name) }
+        } else if by != null {
+            // As a condition like any other.
+            let of = case_of(by.info, w.option)
+            if of == null { b.wrong(w.line, "the choice has no such case", w.option) }
+            let from = b.checks.len as i32
+            b.checks.push(Check { act: Act.Is, word: by.word, of: if of != null { (1 as u64) << (of as u64) } else { 0 } })
+            k.check = [from, from + 1]
+        } else {
+            let when = w.when
+            if when != null { k.check = b.condition(s, when, -1, w.line) }
+        }
+        b.kids.slice()[kid + i] = k
+    }
+    b.units.slice()[at as i64].kid = kid as i32
+    b.units.slice()[at as i64].kids = d.ways.len as i32
+    return at
+}
+
+fn Binder.node(b: *Binder, s: *Scope, n: *Node, leads: bool, row: bool) -> i32 {
+    let name = if s.prefix.len == 0 { n.name } else { fmt.format(b.memory, "{}.{}", s.prefix, n.name) }
+    match n.is {
+        Clip(d) => {
+            let at = b.clip_unit(d.clip, b.read(s, d.speed, n.line), d.round, leads, n.line)
+            b.units.slice()[at as i64].name = name
+            return at
+        }
+        Scrub(d) => {
+            let read = b.read(s, d.by, n.line)
+            let at = b.unit(Unit { sort: Sort.Scrub, name, word: 0, clip: b.clip(d.clip, n.line) })
+            b.units.slice()[at as i64].read[0] = read
+            return at
+        }
+        Line(d) => { return b.blend(s, n, name, &d, false, leads) }
+        Plane(d) => { return b.blend(s, n, name, &d, true, leads) }
+        Pick(d) => { return b.pick(s, n, name, &d, leads) }
+        Mix(parts) => {
+            if parts.len == 0 { b.wrong(n.line, "nothing to mix", n.name) }
+            let at = b.unit(Unit { sort: Sort.Mix, name, word: 0, leads })
+            let kid = b.room(parts.len)
+            loop i, p in parts {
+                let k = Kid { unit: b.any_node(s, p.node, leads, false, p.line), read: b.read(s, p.by, p.line) }
+                b.kids.slice()[kid + i] = k
+            }
+            b.units.slice()[at as i64].kid = kid as i32
+            b.units.slice()[at as i64].kids = parts.len as i32
+            return at
+        }
+        Stack(d) => {
+            let at = b.unit(Unit { sort: Sort.Stack, name, word: 0, leads })
+            let kid = b.room(d.rows.len + 1)
+            let base = b.any_node(s, d.base, leads, false, n.line)
+            b.kids.slice()[kid] = Kid { unit: base }
+            loop i, r in d.rows {
+                var k = Kid { unit: b.any_node(s, r.node, leads && r.mask.len == 0 && (r.lay == player.Lay.Over || r.lay == player.Lay.OverInModel), true, r.line), read: b.read(s, r.by, r.line), lay: r.lay }
+                if r.mask.len > 0 {
+                    let all = b.given.masks
+                    if all != null { loop m in all { if m.name == r.mask { k.mask = m.mask } } }
+                    if k.mask == null { b.wrong(r.line, "no mask is called so", r.mask) }
+                }
+                b.kids.slice()[kid + 1 + i] = k
+            }
+            b.units.slice()[at as i64].kid = kid as i32
+            b.units.slice()[at as i64].kids = (d.rows.len + 1) as i32
+            return at
+        }
+        Machine(d) => { return b.machine(s, n, name, &d, leads) }
+        Slot(below) => {
+            loop u in b.units.slice() { if u.sort == Sort.Slot && u.name == name { b.wrong(n.line, "a slot has one place in a graph", n.name) } }
+            if below == null && !row { b.wrong(n.line, "a slot with nothing below it can only be a row of a stack", n.name) }
+            let at = b.unit(Unit { sort: Sort.Slot, name, word: b.take(8), leads, carry: b.carries })
+            b.carries += 1
+            if below != null {
+                let kid = b.room(1)
+                let unit = b.any_node(s, below, leads, false, n.line)
+                b.kids.slice()[kid] = Kid { unit }
+                b.units.slice()[at as i64].kid = kid as i32
+                b.units.slice()[at as i64].kids = 1
+            }
+            return at
+        }
+        Use(d) => {
+            let all = b.given.graphs
+            var other: ?*Graph = null
+            if all != null { loop g in all { if g.name == d.graph { other = g } } }
+            if other == null {
+                b.wrong(n.line, "no graph is called so", d.graph)
+                return -1
+            }
+            if other == s.graph || b.units.len > 4096 {
+                b.wrong(n.line, "a graph that uses itself", d.graph)
+                return -1
+            }
+            // Its numbers are some of this one's.
+            let inputs = rig.many[i32](b.memory, other.params.len, -1)
+            loop i, p in other.params {
+                var from = p.name
+                loop x in d.gives { if x.name == p.name { from = x.from } }
+                let (k, part) = b.input(s, from, n.line)
+                if k < 0 { continue }
+                inputs[i] = k
+                if b.inputs.slice()[k as i64].kind != p.kind || part >= 0 { b.wrong(n.line, "the graph that is used wants another kind of number", p.name) }
+            }
+            loop x in d.gives {
+                var known = false
+                loop p in other.params { if p.name == x.name { known = true } }
+                if !known { b.wrong(n.line, "the graph that is used has no such number", x.name) }
+            }
+            var inner = Scope { graph: other, prefix: name, inputs, busy: rig.many(b.memory, other.nodes.len, false) }
+            return b.any_node(&inner, other.out, leads, row, n.line)
+        }
+    }
+}
+}
+
+// How many poses it takes to work one out, besides the one it goes to.
+fn Binder.need(b: *Binder, at: i32) -> i32 {
+    if at < 0 { return 0 }
+    let u = b.units.slice()[at as i64]
+    if u.group >= 0 { return 1 }
+    var most = 0 as i32
+    loop i in 0..u.kids as i64 {
+        let under = b.need(b.kids.slice()[u.kid as i64 + i].unit)
+        // Beside the first of several each has one of its own.
+        let own: i32 = match u.sort { Line | Plane | Mix => 1 Stack => { if i > 0 { 1 } else { 0 } } _ => 0 }
+        most = math.max(most, under + own)
+    }
+    return most
+}
+
+fn bound(g: *Graph, drive: *reflect.TypeInfo, given: Given, alloc: mem.Allocator, bad: *lines.Faults) -> Bound ! GraphErr {
+    let before = bad.all.len
+    let m = rig.own(alloc)
+    var hold = given
+    var b = Binder {
+        given: &hold, memory: m, bad, units: vec.Vec.new[Unit](m), kids: vec.Vec.new[Kid](m), outs: vec.Vec.new[Way_out](m), checks: vec.Vec.new[Check](m),
+        inputs: vec.Vec.new[Input](m), presses: vec.Vec.new[Press](m), waits: vec.Vec.new[i32](m), lines: vec.Vec.new[space.Line](m), planes: vec.Vec.new[space.Plane](m),
+        groups: vec.Vec.new[sync.Group](m),
+    }
+    if given.clips.len == 0 { bad.add(0, 0, "there are no clips") }
+    let inputs = rig.many[i32](m, g.params.len, 0)
+    loop i, p in g.params {
+        inputs[i] = i as i32
+        var found: ?*reflect.Field = null
+        loop k in 0..drive.fields.len { if drive.fields[k].name == p.name { found = &drive.fields[k] } }
+        let word = b.take(3)
+        loop k in 0..i { if g.params[k].name == p.name { b.wrong(p.line, "two numbers of one name", p.name) } }
+        if found == null {
+            b.wrong(p.line, fmt.format(m, "{} has no field of this name", drive.name), p.name)
+            b.inputs.push(Input { name: p.name, kind: p.kind, offset: 0, info: drive, word })
+            continue
+        }
+        b.inputs.push(Input { name: p.name, kind: p.kind, offset: found.offset, info: found.info, word })
+        if !right_kind(found.info, p.kind) || found.bit_width != 0 {
+            b.wrong(p.line, fmt.format(m, "{} is {} there, which is not {}", p.name, found.info.name, match p.kind { Number => "a number" YesNo => "a yes or no" Pair => "[2]f32" Triple => "[3]f32" Choice => "a choice that carries nothing" }), "")
+            continue
+        }
+        let options = p.options
+        if p.kind == Kind.Choice && options != null { loop o in options { if case_of(found.info, o) == null { b.wrong(p.line, "the choice has no such case", o) } } }
+    }
+    loop i, n in g.nodes { loop k in 0..i { if g.nodes[k].name == n.name { b.wrong(n.line, "two nodes of one name", n.name) } } }
+    var root = -1 as i32
+    // What is said of a thing that hangs on a number that is not there helps nobody.
+    if bad.all.len == before {
+        var top = Scope { graph: g, prefix: "", inputs, busy: rig.many(m, g.nodes.len, false) }
+        root = b.any_node(&top, g.out, true, false, 0)
+    }
+    if bad.all.len > before {
+        loop i in 0..b.groups.len { b.groups.slice()[i].free() }
+        rig.disown(m)
+        return err(GraphErr.Wrong)
+    }
+    // What must be the same for a saved run to be put back.
+    var id = given.rig.id
+    loop u in b.units.slice() { id = (id ^ (u.word as u64) ^ ((u.sort as u64) << 40) ^ ((u.kids as u64) << 48)) *% 0x100000001B3 }
+    let poses = b.need(root)
+    return ok(Bound {
+        rig: given.rig, clips: rig.kept(m, given.clips), name: g.name, drive, units: rig.kept(m, b.units.slice()), kids: rig.kept(m, b.kids.slice()), outs: rig.kept(m, b.outs.slice()),
+        checks: rig.kept(m, b.checks.slice()), inputs: rig.kept(m, b.inputs.slice()), presses: rig.kept(m, b.presses.slice()), lines: rig.kept(m, b.lines.slice()),
+        planes: rig.kept(m, b.planes.slice()), groups: rig.kept(m, b.groups.slice()), root, words: b.words, poses, carries: b.carries, most: math.max(b.states, 4), id, memory: m,
+    })
+}
+
+/// Bound to the record of numbers that `step` will be given, and to a rig and clips. All that is wrong is put to `bad`.
+up fn bind[D](g: *Graph, given: Given, alloc: mem.Allocator, bad: *lines.Faults) -> Bound ! GraphErr { return bound(g, type_info(D), given, alloc, bad) }

@@ -1,0 +1,398 @@
+//! In place of states: again and again, look through all the motion there is for the frame that best goes on from this pose to
+//! where the character is heading, and change to it (motion matching).
+//!
+//!     var who = matching.Matcher.new(alloc, &r, &library, clips[..])      // `matching.database` builds a library, a file keeps it
+//!     // Each frame:
+//!     way.wish(speed, facing)                                             // `value.trajectory`: where it is to go
+//!     let went = who.step(&way, dt)
+//!     let next = way.now.mul(went)                                        // or where a wall has it
+//!     way.step(next, dt)
+//!     who.pose(&out)                                                      // if it is seen
+//!
+//! What it goes by is a row of numbers for each frame of each clip: where the feet are and how fast, how fast the hips are,
+//! where the character is going. A search is for the row nearest to that of the frame that plays now, with the wished way in
+//! it. So **the pose is never asked**: `step` is quick and a character that nobody sees chooses as a seen one does.
+//!
+//! **Every row is looked at**, but for runs of 64 and of 16 frames that cannot have a better one, as a box about each says.
+//!
+//! **It finds only what there is.** A library of standing and walking alone stands for ever, for nothing in it leads from the
+//! one to the other: it needs starts, stops and turns as well. `costs` says for each of the wants why a frame was not taken.
+//!
+//! In a graph's slot it goes beside the graph, by the same steps, and says what to play:
+//!
+//!     _ = who.step(&way, dt)
+//!     if who.changed { play.play(slot, who.clip, run.Playing { at: who.last.from, fade: who.how.fade, round: clips[who.clip].loops }) }
+//!     let went = play.step(&drive, dt)
+//!
+//! With the weights of the way at 0 a search is by the pose alone: how to get up from the ground (`Query.be`), where to come
+//! into a run.
+
+use std.math
+use std.mem
+use kit.math.axes
+use kit.math.quat
+use kit.math.trs
+use kit.anim.clip
+use kit.anim.file.sanim
+use kit.anim.pose
+use kit.anim.pose.inertia
+use kit.anim.rig
+use kit.anim.solve
+use kit.anim.value
+use kit.anim.value.trajectory
+
+/// What a few numbers of a row are, all as the character has them that stands and faces as the clip has it then.
+up type What =
+    /// Where a joint is, and how fast it goes over the ground: three numbers each.
+    | Place(rig.Joint)
+    | Speed(rig.Joint)
+    /// Where it will be so many seconds later, and which way it will face: two numbers each, to the right and ahead. Below 0 is
+    /// before.
+    | Way(f64)
+    | Facing(f64)
+
+/// And how much they count in a query. 1 for all is a good beginning: numbers are brought to one spread.
+up type Want = { what: What, weight: f32 = 1.0 }
+
+up fn wide(w: What) -> i64 { return match w { Place(_) | Speed(_) => 3 Way(_) | Facing(_) => 2 } }
+
+/// What the papers go by: the feet, the hips' speed, and the way at a third of a second, two and three.
+up fn usual(hips: rig.Joint, left: rig.Joint, right: rig.Joint) -> [11]Want {
+    return [
+        Want { what: What.Place(left) }, Want { what: What.Place(right) }, Want { what: What.Speed(left) }, Want { what: What.Speed(right) }, Want { what: What.Speed(hips) },
+        Want { what: What.Way(0.33) }, Want { what: What.Way(0.67) }, Want { what: What.Way(1.0) }, Want { what: What.Facing(0.33) }, Want { what: What.Facing(0.67) }, Want { what: What.Facing(1.0) },
+    ]
+}
+
+up let NEAR: i64 = 16
+up let FAR: i64 = 64
+
+/// A clip's frames in the library.
+up type Strip = { name: str, first: i64, count: i64, long: f64, loops: bool }
+
+up type Library = {
+    /// Which rig its clips are for (`Rig.id`), its convention, and how many frames a second were taken.
+    rig: u64,
+    axes: axes.Axes,
+    rate: f64,
+    strips: []Strip,
+    /// What the numbers of a row are, one after another, and in eights how long a row is.
+    wants: []Want,
+    eights: i64,
+    /// For each number of a row its mean, and by what it was divided.
+    mean: []f32,
+    spread: []f32,
+    rows: [][8]f32,
+    /// For each frame the names that marks put on it, a bit for each of `names`, and the bit of `LATE`.
+    marks: []u32,
+    names: []str,
+    // The least and the most of each number in each run of 16 and of 64 rows, two rows each, and the marks of any of them.
+    near: [][8]f32,
+    far: [][8]f32,
+    near_marks: []u32,
+    far_marks: []u32,
+    memory: *mem.Arena,
+}
+up fn Library.free(l: *Library) { rig.disown(l.memory) }
+
+/// So near the end of a clip that does not go round that it is not worth going there.
+up let LATE: u32 = 0x80000000
+
+/// The frames there are.
+up fn Library.count(l: *Library) -> i64 { return l.marks.len }
+
+/// The bit of a mark's name; 0 for one that there is not.
+up fn Library.mark(l: *Library, name: str) -> u32 {
+    loop i, n in l.names { if n == name { return (1 as u32) << i } }
+    return 0
+}
+
+/// The frame of a clip at a time, and back.
+up fn Library.frame(l: *Library, clip: i64, time: f64) -> i64 {
+    let s = &l.strips[clip]
+    let i = math.round(time * l.rate) as i64
+    return s.first + (if s.loops { (i % s.count + s.count) % s.count } else { math.clamp(i, 0, s.count - 1) })
+}
+up fn Library.clip_of(l: *Library, frame: i64) -> i64 {
+    var (lo, hi) = (0, l.strips.len)
+    loop hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if l.strips[mid].first <= frame { lo = mid } else { hi = mid }
+    }
+    return lo
+}
+
+up fn Library.save(l: *Library, w: *sanim.Writer, name: str) { w.put("matching", name, l) }
+
+fn runs(n: i64, by: i64) -> i64 { return (n + by - 1) / by }
+
+// Whether nothing in it leads outside of it.
+fn Library.sound(l: *Library, r: *rig.Rig) -> bool {
+    let n = l.marks.len
+    if l.rig != r.id || !(l.rate > 0.0) || !math.is_finite(l.rate) || n == 0 || l.eights < 1 || l.names.len > 31 { return false }
+    var numbers = 0
+    loop w in l.wants {
+        let there = match w.what { Place(j) | Speed(j) => solve.has(r, j) Way(t) | Facing(t) => math.is_finite(t) }
+        if !there { return false }
+        numbers += wide(w.what)
+    }
+    if (numbers + 7) / 8 != l.eights || l.mean.len != l.eights * 8 || l.spread.len != l.eights * 8 || l.rows.len != n * l.eights { return false }
+    if l.near.len != runs(n, NEAR) * 2 * l.eights || l.far.len != runs(n, FAR) * 2 * l.eights || l.near_marks.len != runs(n, NEAR) || l.far_marks.len != runs(n, FAR) { return false }
+    var next = 0
+    loop s in l.strips {
+        if s.first != next || s.count < 1 || !(s.long >= 0.0) || !math.is_finite(s.long) { return false }
+        next += s.count
+    }
+    return next == n
+}
+
+/// Out of a file, checked against the rig. The file's bytes must last as long as it does.
+up fn load(b: *sanim.Box, name: str, r: *rig.Rig, alloc: mem.Allocator) -> Library ! sanim.SanimErr {
+    let i = try b.find("matching", name)
+    let memory = rig.own(alloc)
+    var l = b.get[Library](i, memory) catch |e| {
+        rig.disown(memory)
+        return err(e)
+    }
+    l.memory = memory
+    if !l.sound(r) {
+        rig.disown(memory)
+        return err(sanim.SanimErr.Broken(b.parts[i].name))
+    }
+    return ok(l)
+}
+
+// ---------------------------------------------------------------------------
+// What is looked for
+// ---------------------------------------------------------------------------
+
+/// A row that is looked for, and how much each number of it counts.
+up type Query = {
+    row: [][8]f32,
+    weights: [][8]f32,
+    /// Only frames with all of these marks, and with none of those.
+    only: u32 = 0,
+    never: u32 = LATE,
+}
+
+// Where the numbers of a want begin.
+fn Library.at(l: *Library, want: i64) -> i64 {
+    var at = 0
+    loop i in 0..want { at += wide(l.wants[i].what) }
+    return at
+}
+
+/// How much one of the library's wants counts, 0 for not at all.
+up fn Query.weigh(q: *Query, l: *Library, want: i64, weight: f32) {
+    let at = l.at(want)
+    loop k in at..at + wide(l.wants[want].what) { q.weights[k / 8][k % 8] = weight }
+}
+
+/// With the library's own weights.
+up fn Query.new(alloc: mem.Allocator, l: *Library) -> Query {
+    var q = Query { row: rig.many(alloc, l.eights, [0.0 as f32; 8]), weights: rig.many(alloc, l.eights, [0.0 as f32; 8]) }
+    loop i, w in l.wants { q.weigh(l, i, w.weight) }
+    return q
+}
+
+/// The numbers of one want, in the rig's lengths.
+up fn Query.set(q: *Query, l: *Library, want: i64, numbers: []f32) {
+    let at = l.at(want)
+    loop i, x in numbers { q.row[(at + i) / 8][(at + i) % 8] = (x - l.mean[at + i]) / l.spread[at + i] }
+}
+
+/// As a frame of the library is.
+up fn Query.take(q: *Query, l: *Library, frame: i64) { rig.copy(q.row, l.rows[frame * l.eights..(frame + 1) * l.eights]) }
+
+/// The way that is wished in place of the one that the row has.
+up fn Query.head(q: *Query, l: *Library, way: *trajectory.Trajectory) {
+    let (right, ahead) = (l.axes.right.unit[f64](), l.axes.ahead.unit[f64]())
+    loop i, w in l.wants {
+        match w.what {
+            Way(t) => {
+                let to = way.seen(t).at
+                q.set(l, i, [math.dot(to, right) as f32, math.dot(to, ahead) as f32][..])
+            }
+            Facing(t) => {
+                let to = way.seen(t).turn.rotate(ahead)
+                q.set(l, i, [math.dot(to, right) as f32, math.dot(to, ahead) as f32][..])
+            }
+            _ => {}
+        }
+    }
+}
+
+/// As a body is, wherever its pose is from: of one that a ragdoll left on the ground, say. Speeds are taken for 0. The way is
+/// left as it was.
+up fn Query.be(q: *Query, l: *Library, b: *solve.Body) {
+    loop i, w in l.wants {
+        match w.what {
+            Place(j) => {
+                let at = b.at(j)
+                q.set(l, i, [at.x, at.y, at.z][..])
+            }
+            Speed(_) => { q.set(l, i, [0.0 as f32, 0.0, 0.0][..]) }
+            _ => {}
+        }
+    }
+}
+
+/// How far a frame is from what is looked for: the squares of all differences by weight.
+up fn Library.cost(l: *Library, q: *Query, frame: i64) -> f32 {
+    var sum: [8]f32 = [0.0; 8]
+    loop k in 0..l.eights {
+        let d = l.rows[frame * l.eights + k] - q.row[k]
+        sum += d * d * q.weights[k]
+    }
+    return math.sum(sum)
+}
+
+/// The same for each of the library's wants: why it was chosen, or not.
+up fn Library.costs(l: *Library, q: *Query, frame: i64, out: []f32) {
+    var at = 0
+    loop i, w in l.wants {
+        out[i] = 0.0
+        loop k in at..at + wide(w.what) {
+            let d = l.rows[frame * l.eights + k / 8][k % 8] - q.row[k / 8][k % 8]
+            out[i] += d * d * q.weights[k / 8][k % 8]
+        }
+        at += wide(w.what)
+    }
+}
+
+/// `frame` is -1 where no frame is better than what was asked.
+up type Found = { frame: i64, cost: f32 }
+
+// The least that any row in a box may cost.
+fn least(boxes: [][8]f32, at: i64, q: *Query, eights: i64, below: f32) -> f32 {
+    var sum: [8]f32 = [0.0; 8]
+    loop k in 0..eights {
+        let x = q.row[k]
+        let d = math.max(math.max(boxes[at + 2 * k] - x, x - boxes[at + 2 * k + 1]), 0.0)
+        sum += d * d * q.weights[k]
+    }
+    return math.sum(sum)
+}
+
+/// The frame that costs least, and less than `below`. All of them are searched, in order; of two alike the first is taken.
+up fn Library.find(l: *Library, q: *Query, below: f32) -> Found {
+    let (n, eights) = (l.marks.len, l.eights)
+    var best = Found { frame: -1, cost: below }
+    var f = 0
+    loop f * FAR < n {
+        let marks = l.far_marks[f]
+        if (marks & q.only) == q.only && least(l.far, f * 2 * eights, q, eights, best.cost) < best.cost {
+            loop g in f * (FAR / NEAR)..math.min((f + 1) * (FAR / NEAR), l.near_marks.len) {
+                if (l.near_marks[g] & q.only) != q.only || !(least(l.near, g * 2 * eights, q, eights, best.cost) < best.cost) { continue }
+                loop i in g * NEAR..math.min((g + 1) * NEAR, n) {
+                    if (l.marks[i] & q.never) != 0 || (l.marks[i] & q.only) != q.only { continue }
+                    let cost = l.cost(q, i)
+                    if cost < best.cost { best = Found { frame: i, cost } }
+                }
+            }
+        }
+        f += 1
+    }
+    return best
+}
+
+// ---------------------------------------------------------------------------
+// By itself
+// ---------------------------------------------------------------------------
+
+up type How = {
+    /// How often it looks, in seconds. When the wish changes, call `Matcher.look` to have it look at once.
+    every: f64 = 0.1,
+    /// How long it goes from one motion to the other.
+    fade: f64 = 0.2,
+    /// It goes on as it is if nothing costs less than this part of what that does, so that it does not flutter.
+    stay: f32 = 0.9,
+    /// How near to where it is, in seconds of the same clip, it does not look: that is as good as going on.
+    around: f64 = 0.2,
+}
+
+up type Matcher = {
+    how: How = How {},
+    library: *Library,
+    clips: []*clip.Clip,
+    query: Query,
+    /// Which clip plays, and where in it.
+    clip: i64 = 0,
+    cursor: value.Cursor,
+    /// Of the last search: what it found, and what going on would have cost.
+    found: Found = Found { frame: -1, cost: 0.0 },
+    going: f32 = 0.0,
+    /// Whether the last step changed over.
+    changed: bool = false,
+    since: f64 = math.INF,
+    pace: inertia.Pace = inertia.Pace {},
+    carry: inertia.Inertia,
+    /// The last step of the clip, for its marks: `clips[clip].passed(last)`.
+    last: value.Step,
+    // How long since the last pose, and whether there was a change since then.
+    unseen: f64 = 0.0,
+    change: bool = false,
+    memory: *mem.Arena,
+}
+up fn Matcher.free(m: *Matcher) { rig.disown(m.memory) }
+
+/// `clips` are those that the library was built of, in the same order.
+up fn Matcher.new(alloc: mem.Allocator, r: *rig.Rig, l: *Library, clips: []*clip.Clip) -> Matcher {
+    assert(l.rig == r.id && clips.len == l.strips.len)
+    loop i, c in clips { assert(c.fits(r) && c.long == l.strips[i].long) }
+    let m = rig.own(alloc)
+    var cursor = clips[0].cursor()
+    let last = cursor.step(0.0)
+    return Matcher { library: l, clips: rig.kept(m, clips), query: Query.new(m, l), cursor, carry: inertia.Inertia.new(m, r), last, memory: m }
+}
+
+/// It looks for something better in the next step, however long ago the last time was.
+up fn Matcher.look(m: *Matcher) { m.since = math.INF }
+
+/// On by `dt`. `way` is where it is to go; what comes back is where to move the character by, as the clip has it.
+up fn Matcher.step(m: *Matcher, way: *trajectory.Trajectory, dt: f64) -> trs.Trs[f64] {
+    let l = m.library
+    m.since += dt
+    m.changed = false
+    let c = m.clips[m.clip]
+    let was = m.cursor.at()
+    let over = !c.loops && was >= c.long
+    if m.since >= m.how.every || over {
+        m.since = 0.0
+        let now = l.frame(m.clip, was)
+        m.query.take(l, now)
+        m.query.head(l, way)
+        // One that may not go on, for it is at its end or no longer wanted, takes the best there is.
+        let bad = over || (l.marks[now] & m.query.never) != 0 || (l.marks[now] & m.query.only) != m.query.only
+        m.going = l.cost(&m.query, now)
+        m.found = l.find(&m.query, if bad { math.INF as f32 } else { m.going * m.how.stay })
+        if m.found.frame >= 0 {
+            let to = l.clip_of(m.found.frame)
+            let time = (m.found.frame - l.strips[to].first) as f64 / l.rate
+            var off = math.abs(time - was)
+            if c.loops { off = math.min(off, c.long - off) }
+            if to != m.clip || off > m.how.around || over {
+                m.clip = to
+                m.cursor = m.clips[to].cursor()
+                m.cursor.put(time)
+                m.changed = true
+                m.change = true
+                m.pace.change(m.how.fade)
+            }
+        }
+    }
+    let on = m.clips[m.clip]
+    m.last = m.cursor.step(dt)
+    let went = on.motion(m.last)
+    m.unseen += dt
+    return m.pace.on(went, dt)
+}
+
+/// The pose of where it is.
+up fn Matcher.pose(m: *Matcher, out: *pose.Pose) {
+    m.clips[m.clip].pose(m.cursor.at(), out)
+    if m.change { m.carry.change(m.how.fade) }
+    m.change = false
+    m.carry.apply(out, m.unseen, null)
+    m.unseen = 0.0
+}

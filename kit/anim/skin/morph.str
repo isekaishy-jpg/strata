@@ -1,0 +1,207 @@
+//! Shapes: how a mesh is moved to smile, to blink, or to fill out a bent elbow, by how much of each there is.
+//!
+//!     var shapes = try morph.load(&file, 0, null, &r, alloc)      // or `morph.new`, from places of one's own
+//!     shapes.apply(p.channels, mesh.points, moved)         // each frame, and then `skin.deform(moved, ...)`
+//!
+//! A shape keeps only the points that it moves, so that one of an eyelid costs an eyelid; and one of which there is nothing is
+//! not touched. Shapes go before skinning, as in glTF.
+
+use std.math
+use std.mem
+use std.vec
+use kit.math.axes
+use kit.math.shape
+use kit.anim.rig
+use kit.anim.skin
+
+/// How far a point is moved.
+up type Move = { place: [3]f32, normal: [3]f32 = [0.0; 3], tangent: [3]f32 = [0.0; 3] }
+
+// So many moves one after another, for the points from `from` on.
+type Run = { from: i32, count: i32, moves: i32 }
+
+up type Shape = {
+    name: str,
+    /// Which of the numbers given to `apply` says how much of it there is.
+    channel: i64,
+    runs: []Run,
+    moves: []Move,
+}
+
+up type Shapes = { all: vec.Vec[Shape], memory: *mem.Arena }
+
+/// None yet.
+up fn Shapes.new(alloc: mem.Allocator) -> Shapes {
+    let memory = rig.own(alloc)
+    return Shapes { all: vec.Vec.new[Shape](memory), memory }
+}
+up fn Shapes.free(s: *Shapes) { rig.disown(s.memory) }
+
+fn still(m: Move) -> bool { return m.place == [0.0 as f32; 3] && m.normal == [0.0 as f32; 3] && m.tangent == [0.0 as f32; 3] }
+
+/// One more, from how far it moves each point of the mesh. `channel` is which of the numbers given to `apply` it goes by.
+up fn Shapes.add(s: *Shapes, name: str, channel: i64, moves: []Move) {
+    // A gap of two costs no more than a new run does.
+    let gap = 2
+    var (runs, count) = (0, 0)
+    loop pass in 0..2 {
+        // First to count, then to fill.
+        let made = rig.many(s.memory, if pass == 1 { runs } else { 0 }, Run { from: 0, count: 0, moves: 0 })
+        let kept = rig.many(s.memory, if pass == 1 { count } else { 0 }, Move { place: [0.0; 3] })
+        runs = 0
+        count = 0
+        var i = 0
+        loop i < moves.len {
+            if still(moves[i]) {
+                i += 1
+                continue
+            }
+            var (end, at) = (i + 1, i + 1)
+            loop at < moves.len && at - end <= gap {
+                if !still(moves[at]) { end = at + 1 }
+                at += 1
+            }
+            if pass == 1 {
+                made[runs] = Run { from: i as i32, count: (end - i) as i32, moves: count as i32 }
+                rig.copy(kept[count..count + end - i], moves[i..end])
+            }
+            runs += 1
+            count += end - i
+            i = end
+        }
+        if pass == 1 { s.all.push(Shape { name: rig.kept_text(s.memory, name), channel, runs: made, moves: kept }) }
+    }
+}
+
+/// The points with as much of each shape as `amounts` says at its channel (a pose's `channels`): in `out`, or, where there is
+/// nothing of any, `points` themselves. Normals are not of length 1 after it, which `skin.deform` sees to.
+up fn Shapes.apply(s: *Shapes, amounts: []f32, points: []skin.Point, out: []skin.Point) -> []skin.Point {
+    var any = false
+    loop one in s.all.slice() {
+        let w = if one.channel >= 0 && one.channel < amounts.len { amounts[one.channel] } else { 0.0 }
+        if w == 0.0 { continue }
+        if !any {
+            rig.copy(out, points)
+            any = true
+        }
+        loop r in one.runs {
+            let (to, from) = (out[r.from as i64..r.from as i64 + r.count as i64], one.moves[r.moves as i64..r.moves as i64 + r.count as i64])
+            loop i, m in from {
+                to[i].place += m.place * w
+                to[i].normal += m.normal * w
+                let t = to[i].tangent
+                to[i].tangent = [t.x + m.tangent.x * w, t.y + m.tangent.y * w, t.z + m.tangent.z * w, t.w]
+            }
+        }
+    }
+    return if any { out[0..points.len] } else { points }
+}
+
+/// Has bounds hold the mesh with any amounts from 0 to 1 of all shapes at once.
+up fn Shapes.widen(s: *Shapes, b: *skin.Bounds, ties: []skin.Tie, more: []skin.Tie, bones: *rig.Skin) {
+    loop one in s.all.slice() {
+        loop j in 0..b.boxes.len {
+            // How far the shape moves what leans on this joint, each way.
+            var by = shape.Box[f32, 3] { lo: [0.0; 3], hi: [0.0; 3] }
+            let m = &bones.bind[j]
+            loop r in one.runs {
+                loop k in 0..r.count as i64 {
+                    let i = r.from as i64 + k
+                    var leans = false
+                    loop e in 0..4 {
+                        if ties[i].joints[e] as i64 == j && ties[i].weights[e] > 0.0 { leans = true }
+                        if more.len > 0 && more[i].joints[e] as i64 == j && more[i].weights[e] > 0.0 { leans = true }
+                    }
+                    if !leans { continue }
+                    let d = one.moves[r.moves as i64 + k].place
+                    by = by.reach((m[0] * d.x + m[1] * d.y + m[2] * d.z).xyz)
+                }
+            }
+            if b.boxes[j].is_empty() { continue }
+            b.boxes[j].lo += by.lo
+            b.boxes[j].hi += by.hi
+        }
+    }
+}
+
+/// The shapes of a mesh from any reader of files, by the channels of the rig that it was loaded with; `to` as in `skin.load`.
+up fn load[M: skin.Meshes](from: *M, mesh: i64, to: ?axes.Axes, r: *rig.Rig, alloc: mem.Allocator) -> Shapes ! skin.SkinErr {
+    if mesh < 0 || mesh >= from.meshes() { return err(skin.SkinErr.BadMesh) }
+    let by = skin.across(from, to)
+    if by == null { return err(skin.SkinErr.BadAxes) }
+    let (_, _, _, count) = from.mesh_of(mesh)
+    let (points, _, _) = from.mesh_points(mesh)
+    var out = Shapes.new(alloc)
+    var scratch = mem.Arena.new(alloc)
+    defer scratch.destroy()
+    let moves = rig.many(&scratch, points.len, Move { place: [0.0; 3] })
+    loop i in 0..count {
+        let (name, places, normals, tangents) = from.mesh_shape(mesh, i)
+        let n = points.len
+        let channel = r.channel(name)
+        if places.len != n || normals.len != 0 && normals.len != n || tangents.len != 0 && tangents.len != n || channel == null {
+            out.free()
+            return err(if channel == null { skin.SkinErr.NoChannel(i) } else { skin.SkinErr.BadMesh })
+        }
+        loop k in 0..n {
+            moves[k] = Move {
+                place: by.place(places[k]), normal: if normals.len > 0 { by.direction(normals[k]) } else { [0.0; 3] },
+                tangent: if tangents.len > 0 { by.direction(tangents[k]) } else { [0.0; 3] },
+            }
+        }
+        out.add(name, channel, moves)
+    }
+    return ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+test use std.testing
+test use kit.math.quat
+test use kit.math.trs
+test use kit.anim.pose
+
+test "a shape moves its own points and no others, in the measure asked for, and bounds make room" {
+    var b = rig.Builder.new(&testing.alloc, axes.HOME)
+    defer b.free()
+    let still = trs.Trs[f32] { at: [0.0, 1.0, 0.0], turn: quat.Quat.about([0.0 as f32, 0.0, 1.0], 0.5), size: [1.0; 3] }
+    let root = b.joint("root", -1, still)
+    b.skin("all", [root][..], [math.inverse(still.to_matrix())][..])
+    var r = b.finish(&testing.alloc) catch { panic("no rig") }
+    defer r.free()
+    var g = rand.Rng.new(3)
+    var (points, ties, out, moves) = ([skin.Point { place: [0.0; 3] }; 50], [skin.Tie { weights: [1.0, 0.0, 0.0, 0.0] }; 50], [skin.Point { place: [0.0; 3] }; 50], [Move { place: [0.0; 3] }; 50])
+    loop i in 0..50 { points[i] = skin.Point { place: [g.next_f64() as f32, g.next_f64() as f32, g.next_f64() as f32], normal: [0.0, 1.0, 0.0], tangent: [1.0, 0.0, 0.0, -1.0] } }
+    var s = Shapes.new(&testing.alloc)
+    defer s.free()
+    loop i in [3, 4, 6, 20, 30, 49][..] { moves[i] = Move { place: [i as f32, 1.0, 0.0], normal: [0.0, 0.0, 1.0], tangent: [0.0, 1.0, 0.0] } }
+    s.add("first", 0, moves[..])
+    loop i in 0..50 { moves[i] = Move { place: [0.0, -1.0, 0.0] } }
+    s.add("second", 2, moves[..])
+    let first = s.all.slice()[0]
+    // 5 is taken along, being cheaper so.
+    assert(first.runs.len == 4 && first.moves.len == 7 && s.all.slice()[1].runs.len == 1)
+    // Nothing of any: the points themselves.
+    assert(s.apply([0.0 as f32, 1.0, 0.0][..], points[..], out[..]).ptr == points[..].ptr)
+    let moved = s.apply([0.5 as f32, 1.0, 0.25][..], points[..], out[..])
+    loop i in 0..50 {
+        let by: [3]f32 = if i == 3 || i == 4 || i == 6 || i == 20 || i == 30 || i == 49 { [i as f32 * 0.5, 0.25, 0.0] } else { [0.0, -0.25, 0.0] }
+        assert(math.distance(moved[i].place, points[i].place + by) < 1e-5 && moved[i].tangent.w == -1.0 && (moved[i].normal.z == 0.5) == (by.x != 0.0))
+    }
+    // Any measures at once stay within bounds made wider.
+    var (p, m) = (pose.Pose.new(&testing.alloc, &r), pose.Model.new(&testing.alloc, &r))
+    defer p.free(&testing.alloc)
+    defer m.free(&testing.alloc)
+    p.to_model(&r, &m)
+    let none = ties[0..0]
+    var bounds = skin.Bounds.new(&testing.alloc, points[..], ties[..], none, &r.skins[0])
+    defer bounds.free(&testing.alloc)
+    s.widen(&bounds, ties[..], none, &r.skins[0])
+    let box = bounds.at(&m, &r.skins[0])
+    loop amounts in [[1.0 as f32, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]][..] {
+        loop q in s.apply(amounts[..], points[..], out[..]) { assert(box.grow(1e-4).has(q.place)) }
+    }
+}

@@ -429,11 +429,11 @@ impl Body for TypedExpr {
     }
 }
 
-/// Whether running `body` may change the place `at`; `viewed` are the names something in the
-/// function has a pointer into.
-fn may_change(body: &dyn Body, at: &TypedExpr, viewed: &HashSet<String>) -> bool {
+/// Whether running `body` may change the variable `of`, or without one any memory that is not a
+/// variable's alone; `viewed` are the names something in the function has a pointer into.
+fn may_change(body: &dyn Body, of: Option<&str>, viewed: &HashSet<String>) -> bool {
     use TypedExprKind as K;
-    let own = part_of(at).filter(|name| !viewed.contains(*name));
+    let own = of.filter(|name| !viewed.contains(*name));
     let mut changed = false;
     body.visit(&mut |seen| {
         changed |= match (seen, own) {
@@ -463,7 +463,7 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
         let at = self.here();
         let match_pos = self.last_pos;
         let place = scrutinee.is_place();
-        let changes = |b: &mut Self, body: &dyn Body| place && may_change(body, scrutinee, &b.viewed);
+        let changes = |b: &mut Self, body: &dyn Body| place && may_change(body, part_of(scrutinee), &b.viewed);
         // A guard may run between two tests, so what it can change is copied first.
         let apart = arms.iter().filter_map(|a| a.guard.as_ref()).any(|g| changes(self, g));
         let whole = self.place_matched(scrutinee, arms.iter().any(|a| a.pattern.points_in()), apart);
@@ -472,8 +472,12 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
             // Read where it lies, if nothing changes that while the name is in use.
             let bindings = arm.pattern.bindings();
             let stays = bindings.iter().any(|b| b.ty.is_aggregate()) && (apart || !changes(self, &arm.body));
+            // What lies behind a pointer is no part of what is matched, nor of a copy of it.
+            let behind = arm.pattern.bound_behind();
+            let stays_behind = !behind.is_empty() && !may_change(&arm.body, None, &self.viewed);
             let mut scope = HashMap::default();
             for b in bindings {
+                let stays = if behind.contains(&b.name.as_str()) { stays_behind } else { stays };
                 let home = if stays && b.ty.is_aggregate() && !b.view && !self.viewed.contains(&b.name) { Home::At(self.new_vreg(IrTy::I64)) } else { self.home_of(b) };
                 scope.insert(b.name.clone(), (home, b.ty.clone()));
             }
@@ -771,6 +775,9 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
         self.set_term(Terminator::Jump(bb));
         self.cur_bb = bb;
         tree.known.insert(key, bb);
+        // Of anything else read by now, another way here may have read nothing.
+        let mut read = read;
+        read.retain(|p, _| of.contains(p));
         self.lower_rows(tree, rows, read, end);
     }
 

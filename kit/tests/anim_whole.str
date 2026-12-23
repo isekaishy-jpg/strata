@@ -1,0 +1,241 @@
+//! A character with everything, as a game has one: clips by a graph with an action from code, feet on hills, a look, a hand
+//! that reaches, a pouch that swings, a face that speaks, looks and blinks, a body that now and then goes limp, and a skin. For
+//! a long while with whatever input chance gives: every number stays one, the same seed gives the same, and once it is made no
+//! frame asks for memory.
+
+use std.math
+use std.mem
+use std.rand
+use std.testing
+use kit.math.axes
+use kit.math.quat
+use kit.math.shape
+use kit.math.trs
+use kit.anim.clip
+use kit.anim.clip.build
+use kit.anim.crowd
+use kit.anim.face
+use kit.anim.face.gaze
+use kit.anim.face.viseme
+use kit.anim.graph
+use kit.anim.graph.run
+use kit.anim.graph.text
+use kit.anim.lines
+use kit.anim.pose
+use kit.anim.rig
+use kit.anim.rig.mask
+use kit.anim.setup
+use kit.anim.skin
+use kit.anim.solve
+use kit.anim.solve.foot
+use kit.anim.solve.order
+use kit.anim.solve.ragdoll
+use kit.anim.value.marker
+use kit.anim.value.trajectory
+use kit.tests.anim_stage as stage
+
+// Gives what the heap does, and counts how often it was asked.
+type Counts = { asked: i64 = 0, given_back: i64 = 0 }
+fn Counts.alloc(c: *Counts, size: u64, align: u64) -> ?^u8 {
+    c.asked += 1
+    return testing.alloc.alloc(size, align)
+}
+fn Counts.resize(c: *Counts, p: ^u8, old: u64, new: u64, align: u64) -> bool { return testing.alloc.resize(p, old, new, align) }
+fn Counts.free(c: *Counts, p: ^u8, size: u64, align: u64) {
+    c.given_back += 1
+    testing.alloc.free(p, size, align)
+}
+
+let WALKER: str = r"graph walker
+param speed: number
+param jump: bool
+line go by speed smooth 0.1
+    0 stand
+    1.4 walk
+    4 run
+    sync left right
+machine body
+    state move = go
+    state air = leap
+    move -> air when rises jump fade 0.1
+    air -> move when finished or after 0.8 fade 0.15
+slot action
+stack all = body
+    over action mask upper
+out all
+"
+type Drive = { speed: f32, jump: bool }
+
+fn motion(m: *mem.Arena, s: *stage.Stage, name: str, long: f64, wide: f32, loops: bool) -> clip.Clip {
+    var k = build.Keys.new(m, &s.rig, name)
+    defer k.free()
+    k.loops = loops
+    loop i in 0..25 {
+        let turn = i as f64 / 24.0 * math.TAU
+        s.pose.rest(&s.rig)
+        var b = s.body()
+        b.renew()
+        loop n, j in [13, 16, 6, 10][..] { b.turn(j as i32 as rig.Joint, quat.Quat.about([1.0 as f32, 0.0, 0.0], wide * math.sin(turn + (if n == 0 || n == 3 { 0.0 } else { math.PI })) as f32)) }
+        loop n, j in [14, 17][..] { b.turn(j as i32 as rig.Joint, quat.Quat.about([1.0 as f32, 0.0, 0.0], wide * math.max(math.cos(turn + n as f64 * math.PI), 0.0) as f32)) }
+        k.record(&s.pose, i as f64 / 24.0 * long)
+    }
+    k.mark(marker.Marker { name: "left", at: 0.0 })
+    k.mark(marker.Marker { name: "right", at: long * 0.5 })
+    return (k.clip(build.How {}, m) catch { panic("a clip") }).clip
+}
+
+fn hill(x: f64, z: f64) -> f64 { return 0.08 * math.sin(x * 0.7) + 0.05 * math.cos(z * 0.9) }
+
+type Hero = { stage: stage.Stage, clips: [5]clip.Clip, bound: graph.Bound, guessed: setup.Setup, first: setup.Bound, solvers: order.Order, run: run.Run, face: face.Face, gaze: gaze.Gaze, doll: ragdoll.Ragdoll, way: trajectory.Trajectory, crowd: crowd.Crowd, memory: *mem.Arena, upper: mask.Mask }
+
+fn Hero.new(alloc: mem.Allocator, seed: u64) -> *Hero ! graph.GraphErr {
+    let m = rig.own(alloc)
+    let h = mem.create[Hero](m)
+    h.memory = m
+    h.stage = stage.Stage.person(m, seed, 1.0, 1.0, axes.HOME)
+    let s = &h.stage
+    h.clips = [motion(m, s, "stand", 2.0, 0.02, true), motion(m, s, "walk", 1.0, 0.5, true), motion(m, s, "run", 0.7, 0.8, true), motion(m, s, "leap", 0.6, 0.3, false), motion(m, s, "wave", 0.9, 0.7, false)]
+    var bad = lines.Faults.new(m)
+    defer bad.free()
+    let g = try text.read(WALKER, m, &bad)
+    h.upper = mask.Mask.new(m, &s.rig, 0.0)
+    h.upper.branch(&s.rig, 1 as rig.Joint, 1.0)
+    let clips = rig.many(m, 5, &h.clips[0])
+    loop i in 0..5 { clips[i] = &h.clips[i] }
+    h.bound = try graph.bind[Drive](&g, graph.Given { rig: &s.rig, clips, masks: [mask.Named { name: "upper", mask: &h.upper }][..] }, m, &bad)
+    h.run = run.Run.new(m, &h.bound)
+    h.guessed = setup.guess(&s.rig, m)
+    h.first = setup.bind(&h.guessed, &s.rig, m, &bad) catch { panic("a setup") }
+    h.solvers = order.Order.new(&h.first, m, true, &bad) catch { panic("solvers") }
+    let jaw = face.Move { joint: 4 as rig.Joint, by: trs.Trs[f32] { at: [0.0; 3], turn: quat.Quat.about([1.0 as f32, 0.0, 0.0], 0.05), size: [1.0; 3] } }
+    h.face = face.Face.new(m, &s.rig, face.VRM, jaw) catch { panic("a face") }
+    h.gaze = gaze.Gaze.new(&s.rig, gaze.Eyes { head: 4 as rig.Joint, from: [0.0, 0.08, 0.08] }, seed)
+    let parts = rig.many(m, 10, ragdoll.Part { joint: 0, at: trs.Trs[f32] { at: [0.0, 0.05, 0.0], turn: quat.Quat.still[f32](), size: [1.0; 3] }, shape: ragdoll.Shape.Capsule(0.1, 0.1), mass: 7.0 })
+    loop i, j in [0, 2, 4, 6, 7, 10, 11, 13, 14, 16][..] { parts[i].joint = j as i32 as rig.Joint }
+    h.doll = ragdoll.Ragdoll.new(m, &s.rig, parts) catch { panic("bodies") }
+    h.way = trajectory.Trajectory.new(m, trs.Trs.still[f64](), axes.HOME, 0.1, 8)
+    h.crowd = crowd.Crowd.new(m, &s.rig, 1)
+    return ok(h)
+}
+fn Hero.free(h: *Hero) {
+    h.crowd.free()
+    h.doll.free()
+    h.face.free()
+    h.solvers.free()
+    h.first.free()
+    h.run.free()
+    h.bound.free()
+    loop i in 0..5 { h.clips[i].free() }
+    h.stage.rig.free()
+    rig.disown(h.memory)
+}
+
+// A while of whatever comes, and a number that tells one from another.
+fn live(counts: *Counts, h: *Hero, frames: i64, seed: u64) -> u64 {
+    let s = &h.stage
+    var bits: u64 = 14695981039346656037
+    var (g, drive) = (rand.Rng.new(seed), Drive { speed: 0.0, jump: false })
+    let cues = [viseme.Cue { at: 0.0, mouth: viseme.Mouth.Sil }, viseme.Cue { at: 0.3, mouth: viseme.Mouth.Aa }, viseme.Cue { at: 0.5, mouth: viseme.Mouth.PP }, viseme.Cue { at: 0.6, mouth: viseme.Mouth.Oh }]
+    var said = viseme.Cues.new(h.memory, cues[..]) catch { panic("in order") }
+    var map = face.Map.new(h.memory, face.OCULUS, face.VRM) catch { panic("two sets") }
+    defer map.free()
+    let none = ragdoll.State { at: [0.0; 3], turn: quat.Quat.still[f64]() }
+    var (goals, all) = ([ragdoll.Goal { state: none, own: none.turn, held: true, force: 1.0 }; 10], [none; 10])
+    let nowhere: ?foot.Hit = null
+    var (rays, hits) = ([shape.Line[f64, 3] { from: [0.0; 3], to: [0.0; 3] }; 4], [nowhere; 4])
+    var (mouths, weights) = ([0.0 as f32; 15], [0.0 as f32; 18])
+    // The first pouch of skin that comes to hand: a point a joint.
+    let n = s.rig.count()
+    let (points, ties, bent, palette) = (rig.many(h.memory, n, skin.Point { place: [0.0, 0.1, 0.0], normal: [0.0, 0.0, 1.0] }), rig.many(h.memory, n, skin.Tie {}), rig.many(h.memory, n, skin.Point { place: [0.0; 3] }), rig.many(h.memory, n, math.identity[f32, 4]()))
+    loop i in 0..n { ties[i] = skin.Tie { joints: [i as u16, 0, 0, 0], weights: [1.0, 0.0, 0.0, 0.0] } }
+    let action = h.bound.slot("action")
+    assert(action != null)
+    var (time, limp, wish) = (0.0, 0, [0.0; 3])
+    var before = 0
+    loop f in 0..frames {
+        // By the second frame all is there that will ever be.
+        if f == 1 { before = counts.asked }
+        let dt = 1.0 / [30.0, 60.0, 60.0, 144.0, 240.0][g.next_range(0, 5)]
+        time += dt
+        if g.next_range(0, 40) == 0 { wish = [(g.next_f64() - 0.5) * 8.0, 0.0, (g.next_f64() - 0.5) * 8.0] }
+        drive.jump = g.next_range(0, 60) == 0
+        if g.next_range(0, 90) == 0 { h.run.play(action, 4, run.Playing {}) }
+        h.way.wish(wish, if math.norm(wish) > 0.5 { quat.Quat.between([0.0, 0.0, 1.0], math.normalize(wish)) } else { h.way.face })
+        let next = h.way.next(dt)
+        h.way.step(next, dt)
+        drive.speed = math.norm(h.way.speed.at) as f32
+        _ = h.run.step(&drive, dt)
+        var events = h.run.events()
+        loop e in events { bits = (bits ^ (e.after * 1e6) as i64 as u64) *% 1099511628211 }
+
+        h.crowd.plan([g.next_f64() as f32][..], crowd.How { joints: 20.0 })
+        h.crowd.pose(0, &h.run, &s.pose)
+        var b = s.body()
+        b.renew()
+        let at = h.way.now.at
+        let stand = trs.Trs[f64] { at: [at.x, hill(at.x, at.z), at.z], turn: h.way.now.turn, size: [1.0; 3] }
+
+        let look = [math.sin(time) as f32 * 2.0, 1.6 + math.cos(time * 0.7) as f32, 2.0]
+        h.solvers.asks(&b, stand, rays[0..2])
+        loop k in 0..2 {
+            let p = rays[k].from
+            hits[k] = if g.next_range(0, 50) == 0 { null } else { foot.Hit { at: [p.x, hill(p.x, p.z), p.z], normal: math.normalize([-0.056 * math.cos(p.x * 0.7), 1.0, 0.045 * math.sin(p.z * 0.9)]) } }
+        }
+        let arm = h.solvers.limb("left_arm")
+        assert(arm != null)
+        arm.goal = if math.sin(time * 1.3) > 0.5 { solve.Goal { at: [0.3, 1.3, 0.4], place: 0.7 } } else { null }
+        h.solvers.run(&b, order.Given { stand, hits: hits[0..2], look: h.gaze.asks(&b, look, 0.3) }, dt)
+
+        h.gaze.solve(&b, look, gaze.How {}, dt)
+        said.at(time - math.floor(time), viseme.How {}, mouths[..])
+        map.apply(mouths[..], weights[..])
+        weights[0] = (0.5 + 0.5 * math.sin(time)) as f32
+        weights[10] = h.gaze.blink
+        weights[15] = h.gaze.left
+        weights[16] = h.gaze.right
+        h.face.apply(weights[..], &s.pose)
+        b.renew()
+
+        if limp > 0 {
+            limp -= 1
+            if limp == 0 { h.doll.go(0, ragdoll.Way.Follow, 0.0) }
+        } else if g.next_range(0, 400) == 0 {
+            limp = g.next_range(10, 60)
+            h.doll.go(g.next_range(0, 10), if g.next_bool() { ragdoll.Way.Limp } else { ragdoll.Way.Force }, 0.7)
+        }
+        if g.next_range(0, 100) == 0 { h.doll.hit(g.next_range(0, 10), 0.8) }
+        h.doll.follow(&b, stand, dt, goals[..])
+        // Bodies that come after where they are to be.
+        loop i in 0..10 {
+            let to = goals[i].state
+            all[i] = if goals[i].held { to } else { ragdoll.State { at: all[i].at + (to.at - all[i].at) * 0.3 - [0.0, 0.01, 0.0], turn: all[i].turn.slerp(to.turn, 0.2).normalize() } }
+        }
+        h.doll.take(all[..], &b, stand)
+
+        loop j in 0..n { palette[j] = s.model.at[j] }
+        skin.deform(points, ties, ties[0..0], palette, bent)
+        loop j in 0..n {
+            let (own, p) = (s.pose.get(j as rig.Joint), bent[j].place)
+            assert(math.abs(quat.Quat.dot(own.turn, own.turn) - 1.0) < 1e-3 && math.all(math.is_finite(p)) && math.norm(p) < 5.0)
+            loop k in 0..3 { bits = (bits ^ math.f32_to_bits(p[k]) as u64) *% 1099511628211 }
+        }
+        loop k in 0..3 { assert(s.pose.channels[k] >= 0.0 && s.pose.channels[k] <= 1.0) }
+        bits = (bits ^ math.f32_to_bits(s.pose.channels[0]) as u64) *% 1099511628211
+    }
+    assert(counts.asked == before)
+    return bits
+}
+
+test "a character with everything lives through whatever comes, the same twice, and asks for no memory" {
+    var counts = Counts {}
+    loop seed in 1..4 {
+        var seen: [2]u64 = [0; 2]
+        loop twice in 0..2 {
+            let h = Hero.new(&counts, seed as u64) catch { panic("a hero") }
+            defer h.free()
+            seen[twice] = live(&counts, h, 4000, seed as u64 * 77)
+        }
+        assert(seen[0] == seen[1])
+    }
+    assert(counts.asked == counts.given_back)
+}

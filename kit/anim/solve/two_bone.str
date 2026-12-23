@@ -1,0 +1,311 @@
+//! An arm or a leg brought to a goal, exactly, by the law of cosines.
+//!
+//!     let arm = try two_bone.TwoBone.new(&r, two_bone.Limb { root: shoulder, middle: elbow, end: hand })
+//!     let miss = arm.solve(&b, &(solve.Goal { at: rail }), two_bone.How { hint: two_bone.Hint.Way([0.0, -1.0, 0.0]) })
+//!
+//! Joints may stand between the three, as those that share a twist do: they go with the bone they are on. A goal out of reach,
+//! on the root, or where the end is already is a case like any other. For more joints than three there is `solve/chain`.
+
+use std.math
+use kit.math.quat
+use kit.anim.pose
+use kit.anim.rig
+use kit.anim.solve
+
+/// The three joints of a limb.
+up type Limb = {
+    root: rig.Joint,
+    middle: rig.Joint,
+    end: rig.Joint,
+    /// Which way the middle one goes when the limb bends, in the model at rest. All 0 is as the limb is bent at rest, which it
+    /// must then be.
+    bends: [3]f32 = [0.0; 3],
+}
+
+/// Which way the middle joint is to go.
+up type Hint =
+    /// As the pose has it; where that is straight or bent the wrong way, as the limb bends at rest.
+    | Pose
+    /// Toward a place in the model: where a joint for it is, or a wall is not.
+    | At([3]f32)
+    /// That way in the model.
+    | Way([3]f32)
+
+up type How = {
+    hint: Hint = Hint.Pose,
+    /// Over which last part of its reach a limb slows down, so that it does not snap straight: 0.03 is much. It then ends a
+    /// little short.
+    soften: f32 = 0.0,
+    /// By which part of their length the bones may grow to reach further.
+    stretch: f32 = 0.0,
+}
+
+up type TwoBone = {
+    limb: Limb,
+    // The way the middle joint goes, in the axes of the root.
+    toward: [3]f32,
+}
+
+/// Below this part of its length, a limb's middle is as good as on the line from its root to its end.
+let STRAIGHT: f32 = 0.02
+
+// All that is moved along the limb, `k` times as far.
+fn TwoBone.grow(t: *TwoBone, b: *solve.Body, k: f32) {
+    var j = t.limb.end
+    loop j != t.limb.root {
+        var own = b.pose.get(j)
+        own.at = own.at * k
+        b.pose.set(j, own)
+        j = b.rig.parent[j as i64]
+    }
+    b.model.refresh(b.rig, b.pose, t.limb.root)
+}
+
+up fn TwoBone.new(r: *rig.Rig, of: Limb) -> TwoBone ! solve.SolveErr {
+    if !solve.has(r, of.root) || !solve.has(r, of.middle) || !solve.has(r, of.end) { return err(solve.SolveErr.NotUnder("")) }
+    let name = fn(r: *rig.Rig, j: rig.Joint) -> str { return r.names[j as i64] }
+    if of.middle == of.root || !r.under(of.middle, of.root) { return err(solve.SolveErr.NotUnder(name(r, of.middle))) }
+    if of.end == of.middle || !r.under(of.end, of.middle) { return err(solve.SolveErr.NotUnder(name(r, of.end))) }
+    let (root, turn) = solve.at_rest(r, of.root)
+    let (middle, _) = solve.at_rest(r, of.middle)
+    let (end, _) = solve.at_rest(r, of.end)
+    if solve.way(middle - root) == null { return err(solve.SolveErr.NoLength(name(r, of.middle))) }
+    if solve.way(end - middle) == null { return err(solve.SolveErr.NoLength(name(r, of.end))) }
+    let whole = solve.way(end - root)
+    let line = if whole != null { whole } else { math.normalize(middle - root) }
+    let given = of.bends != [0.0 as f32; 3]
+    let side = solve.square(if given { of.bends } else { middle - root }, line)
+    if math.norm(side) < (if given { 1e-6 } else { 1e-3 * (math.distance(root, middle) + math.distance(middle, end)) }) { return err(solve.SolveErr.Straight(name(r, of.middle))) }
+    return ok(TwoBone { limb: of, toward: turn.conj().rotate(math.normalize(side)) })
+}
+
+/// Brings the end of the limb to the goal, and turns it as the goal has it or leaves it turned as it is in the model. What
+/// comes back is how far the end is from the goal where all of the goal counts.
+up fn TwoBone.solve(t: *TwoBone, b: *solve.Body, goal: *solve.Goal, how: How) -> f32 {
+    let (root, middle, end) = (t.limb.root, t.limb.middle, t.limb.end)
+    let (p, q, s) = (b.pose, b.model, b.rig)
+    let (was_root, was_middle) = (rig.turn_of(p.joints, root), rig.turn_of(p.joints, middle))
+    let end_turn = b.turn_of(end)
+    var (miss, grown) = (0.0 as f32, 1.0 as f32)
+    let much = math.clamp(goal.place, 0.0, 1.0)
+    let end_to = if goal.turned > 0.0 { end_turn.slerp(goal.turn, math.min(goal.turned, 1.0)) } else { end_turn }
+    if much > 0.0 {
+        let space = b.space(root)
+        let to = space.place(goal.at)
+        let stiff = b.stiff(root, end)
+        // Once, unless a joint of the limb itself is scaled unevenly: what is under it is not stiff, so that it is looked at
+        // again.
+        loop round in 0..8 {
+            let (a, m, e) = (space.place(b.at(root)), space.place(b.at(middle)), space.place(b.at(end)))
+            let (above, below) = (math.distance(a, m), math.distance(m, e))
+            let long = above + below
+            if !(above > 0.0 && below > 0.0) { break }
+            let had = solve.way(e - a)
+            let line = if had != null { had } else { (m - a) / above }
+            let wanted = solve.way(to - a)
+            let far = math.distance(to, a)
+            let onto = if wanted != null && far > 1e-5 * long { wanted } else { line }
+
+            // How far the end goes along the way to the goal.
+            var reach = far
+            let ease = how.soften * long
+            if ease > 0.0 && far > long - ease { reach = long - ease * math.exp((long - ease - far) / ease) }
+            if how.stretch > 0.0 && far > math.min(reach, long) && round == 0 {
+                grown = math.min(far / math.min(reach, long), 1.0 + how.stretch)
+                t.grow(b, grown)
+                continue
+            }
+            // As far as a triangle can have it, and never quite straight, where it could go either way.
+            reach = math.clamp(reach, math.max(math.abs(above - below), 1e-4 * long), long * 0.999999)
+            if round > 0 && math.distance(e, a + onto * reach) < 1e-4 * long { break }
+
+            // Which way the middle one goes: the hinge of the limb is square to that and to the line.
+            let (root_turn, middle_turn) = (space.turned(b.turn_of(root)), space.turned(b.turn_of(middle)))
+            let own = math.normalize(space.way(b.turn_of(root).rotate(t.toward)))
+            let bent = solve.square(m - a, line) / long
+            let rest = math.normalize(solve.square(own, line) + solve.across(line) * 1e-6)
+            // Bent the wrong way a little, as a recorded knee is, is not bent; and nearly straight, more and more the limb's
+            // own way.
+            let side = bent - rest * math.min(math.dot(bent, rest), 0.0)
+            let pole = math.normalize(side + rest * math.max(STRAIGHT - math.norm(side), 0.0))
+            var next = quat.Quat.between(line, onto).rotate(pole)
+            let hinted = fn(next: [3]f32, v: [3]f32, onto: [3]f32) -> [3]f32 {
+                // One on the line itself says nothing.
+                let w = solve.square(v, onto)
+                return math.normalize(w + next * math.max(STRAIGHT - math.norm(w), 0.0))
+            }
+            match how.hint {
+                Pose => {}
+                At(x) => { next = hinted(next, (space.place(x) - a) / long, onto) }
+                Way(v) => { next = hinted(next, math.normalize(space.way(v)), onto) }
+            }
+
+            let c = math.clamp((above * above + reach * reach - below * below) / (2.0 * above * reach), -1.0, 1.0)
+            let knee = onto * (c * above) + next * (math.sqrt(1.0 - c * c) * above)
+            let (hinge, hinged) = (math.cross(pole, line), math.cross(next, onto))
+            let first = solve.frame((m - a) / above, hinge, knee / above, hinged)
+            let second = solve.frame((e - m) / below, hinge, (onto * reach - knee) / below, hinged)
+
+            // Both joints are turned in their parents and all under them is worked out once.
+            let over = first.mul(space.turned(q.turn[s.parent[middle as i64] as i64]))
+            rig.put_turn(p.joints, middle, space.own(b, middle, over, second.mul(middle_turn)))
+            rig.put_turn(p.joints, root, first.mul(root_turn).normalize())
+            if much >= 1.0 {
+                // The end as it was, or as it is asked for, so that it is not worked out twice.
+                let last = second.mul(space.turned(q.turn[s.parent[end as i64] as i64]))
+                rig.put_turn(p.joints, end, space.own(b, end, last, space.turned(end_to)))
+            }
+            q.refresh(s, p, root)
+            if stiff { break }
+        }
+        miss = math.distance(b.at(end), goal.at)
+        if much < 1.0 {
+            rig.put_turn(p.joints, root, was_root.nlerp(p.get(root).turn, much))
+            rig.put_turn(p.joints, middle, was_middle.nlerp(p.get(middle).turn, much))
+            if grown != 1.0 { t.grow(b, (1.0 + (grown - 1.0) * much) / grown) }
+            q.refresh(s, p, root)
+        }
+    }
+    if much > 0.0 && much < 1.0 || goal.turned > 0.0 && !(much > 0.0) { b.put(end, end_to) }
+    return miss
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+test use std.testing
+test use kit.tests.anim_stage as stage
+
+test "a limb reaches its goal under parents that are scaled, turned and mirrored, and its hinge stays one" {
+    let sizes = [[1.0 as f32, 1.0, 1.0], [0.01, 0.01, 0.01], [-1.0, 1.0, 1.0], [1.0, 1.6, 0.8], [-3.0, -3.0, 3.0]]
+    var g = rand.Rng.new(3)
+    loop size in sizes[..] {
+        var s = stage.Stage.arm(&testing.alloc, size)
+        defer s.free()
+        var b = s.body()
+        let limb = Limb { root: 1 as rig.Joint, middle: 3 as rig.Joint, end: 4 as rig.Joint }
+        let t = TwoBone.new(&s.rig, limb) catch { panic("it bends") }
+        loop i in 0..200 {
+            s.shake(&g, 0.5)
+            b.renew()
+            let root = b.at(limb.root)
+            let long = math.distance(root, b.at(limb.middle)) + math.distance(b.at(limb.middle), b.at(limb.end))
+            let before = b.turn_of(limb.end)
+            let to = s.out(limb.root, s.pose.get(limb.root).at + math.normalize(stage.some(&g)) * (0.3 + 0.7 * g.next_f64() as f32))
+            let way = stage.some(&g)
+            let by_way = i % 2 == 0
+            let miss = t.solve(&b, &(solve.Goal { at: to }), How { hint: if by_way { Hint.Way(way) } else { Hint.Pose } })
+            assert(miss < 2e-4 * long)
+            assert(b.turn_of(limb.end).angle(before) < 1e-2)
+            if by_way {
+                // The middle is on the side of the hint.
+                let line = math.normalize(to - root)
+                let off = solve.square(b.at(limb.middle) - root, line)
+                let on = solve.square(way, line)
+                if math.norm(off) > 0.05 * long && math.norm(on) > 0.1 { assert(math.dot(math.normalize(off), math.normalize(on)) > (if size.y == 1.6 { 0.5 } else { 0.99 })) }
+            }
+            // And the model is as the pose has it.
+            let end = b.at(limb.end)
+            b.renew()
+            assert(math.distance(end, b.at(limb.end)) < 1e-4 * long)
+        }
+    }
+}
+
+test "goals out of reach, on the root, and where the end is; softly, and stretched" {
+    var s = stage.Stage.arm(&testing.alloc, [1.0; 3])
+    defer s.free()
+    var b = s.body()
+    let limb = Limb { root: 1 as rig.Joint, middle: 3 as rig.Joint, end: 4 as rig.Joint }
+    let t = TwoBone.new(&s.rig, limb) catch { panic("it bends") }
+    let root = b.at(limb.root)
+    let at = b.at(limb.end)
+    let before = [b.pose.get(limb.root).turn, b.pose.get(limb.middle).turn]
+    // Where it is: nothing moves; and by none of the weight, not a bit of it.
+    assert(t.solve(&b, &(solve.Goal { at }), How {}) < 1e-5)
+    assert(before[0].angle(b.pose.get(limb.root).turn) < 2e-3 && before[1].angle(b.pose.get(limb.middle).turn) < 2e-3)
+    let kept = b.pose.get(limb.middle).turn
+    _ = t.solve(&b, &(solve.Goal { at: [9.0, 9.0, 9.0], place: 0.0 }), How {})
+    assert(kept == b.pose.get(limb.middle).turn)
+    // Out of reach it points there, as long as it is.
+    let long = math.distance(root, b.at(limb.middle)) + math.distance(b.at(limb.middle), at)
+    let away = root + [3.0 as f32, 0.0, 4.0]
+    let miss = t.solve(&b, &(solve.Goal { at: away }), How {})
+    assert(math.abs(miss - (5.0 - long)) < 1e-3 && math.dot(math.normalize(b.at(limb.end) - root), [0.6 as f32, 0.0, 0.8]) > 0.99999)
+    // On the root it is folded.
+    assert(math.is_finite(t.solve(&b, &(solve.Goal { at: root }), How {})) && math.distance(b.at(limb.end), root) < 0.11)
+    // Pulled out slowly it is never quite straight, and no step of the middle is large.
+    var last: f32 = -1.0
+    loop i in 0..200 {
+        let d = long * (0.8 + 0.4 * i as f32 / 200.0)
+        _ = t.solve(&b, &(solve.Goal { at: root + [0.0, 0.0, d] }), How { soften: 0.03 })
+        let now = math.norm(solve.square(b.at(limb.middle) - root, [0.0, 0.0, 1.0]))
+        assert(now > 0.0 && (last < 0.0 || math.abs(now - last) < 0.02 * long))
+        last = now
+    }
+    // And with room to grow it gets there.
+    let near = root + [0.0 as f32, 0.0, long * 1.15]
+    assert(t.solve(&b, &(solve.Goal { at: near }), How { stretch: 0.2 }) < 1e-3)
+    // Turned as the goal is.
+    let turn = quat.Quat.about([0.0 as f32, 1.0, 0.0], 0.7)
+    _ = t.solve(&b, &(solve.Goal { at: near, turn, turned: 1.0 }), How {})
+    assert(b.turn_of(limb.end).angle(turn) < 1e-3)
+}
+
+test "a limb that passes through straight does not turn over, and half the weight is halfway" {
+    var s = stage.Stage.arm(&testing.alloc, [1.0; 3])
+    defer s.free()
+    var b = s.body()
+    let limb = Limb { root: 1 as rig.Joint, middle: 3 as rig.Joint, end: 4 as rig.Joint }
+    let t = TwoBone.new(&s.rig, limb) catch { panic("it bends") }
+    let hinge = math.normalize(math.cross(b.at(limb.middle) - b.at(limb.root), b.at(limb.end) - b.at(limb.middle)))
+    let rest = b.turn_of(limb.middle)
+    var last = [0.0 as f32; 3]
+    loop i in 0..120 {
+        // Bent, straight, and a little the wrong way.
+        b.pose.rest(b.rig)
+        b.renew()
+        b.put(limb.middle, quat.Quat.about(hinge, 0.1 - i as f32 * 0.003 - stage.BEND).mul(rest))
+        _ = t.solve(&b, &(solve.Goal { at: b.at(limb.root) + [0.1, -0.5, 0.1] }), How {})
+        let now = b.at(limb.middle)
+        assert(i == 0 || math.distance(now, last) < 0.01)
+        last = now
+    }
+    b.pose.rest(b.rig)
+    b.renew()
+    let (from, to) = (b.at(limb.end), b.at(limb.root) + [0.1 as f32, -0.5, 0.1])
+    _ = t.solve(&b, &(solve.Goal { at: to, place: 0.5 }), How {})
+    let mid = b.at(limb.end)
+    assert(math.distance(mid, from) > 0.05 && math.distance(mid, to) > 0.05 && math.abs(math.distance(mid, from) - math.distance(mid, to)) < 0.5 * math.distance(from, to))
+}
+
+test "straightened under a mirror, it still bends its own way" {
+    loop size in [[1.0 as f32, 1.0, 1.0], [-1.0, 1.0, 1.0], [-0.01, -0.01, -0.01]][..] {
+        var s = stage.Stage.arm(&testing.alloc, size)
+        defer s.free()
+        var b = s.body()
+        let limb = Limb { root: 1 as rig.Joint, middle: 3 as rig.Joint, end: 4 as rig.Joint }
+        let t = TwoBone.new(&s.rig, limb) catch { panic("it bends") }
+        let (root, end) = (b.at(limb.root), b.at(limb.end))
+        let way = math.normalize(solve.square(b.at(limb.middle) - root, math.normalize(end - root)))
+        // Straight, by undoing the bend of its rest.
+        rig.put_turn(b.pose.joints, limb.middle, quat.Quat.still[f32]())
+        b.renew()
+        let to = root + (b.at(limb.end) - root) * 0.8
+        assert(t.solve(&b, &(solve.Goal { at: to }), How {}) < 1e-3)
+        assert(math.dot(math.normalize(solve.square(b.at(limb.middle) - root, math.normalize(to - root))), way) > 0.9)
+    }
+}
+
+test "what is no limb is refused" {
+    var s = stage.Stage.arm(&testing.alloc, [1.0; 3])
+    defer s.free()
+    let why = fn(r: *rig.Rig, a: i32, m: i32, e: i32) -> i64 {
+        _ = TwoBone.new(r, Limb { root: a as rig.Joint, middle: m as rig.Joint, end: e as rig.Joint }) catch |e| { return match e { NotUnder(_) => 1 NoLength(_) => 2 Straight(_) => 3 Uneven => 4 } }
+        return 0
+    }
+    assert(why(&s.rig, 1, 3, 4) == 0 && why(&s.rig, 3, 1, 4) == 1 && why(&s.rig, 1, 3, 3) == 1 && why(&s.rig, 1, 2, 3) == 3)
+    _ = TwoBone.new(&s.rig, Limb { root: 1 as rig.Joint, middle: 2 as rig.Joint, end: 3 as rig.Joint, bends: [0.0, 0.0, 1.0] }) catch { panic("it is said which way") }
+}

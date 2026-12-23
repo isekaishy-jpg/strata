@@ -20,7 +20,7 @@ use crate::opt::{count_defs, instr_def_any, mem_size_bytes};
 const WIDE: usize = 32;
 
 /// A loop that copies or clears: how a turn is tested, and what it does.
-struct CopyLoop {
+pub(crate) struct CopyLoop {
     header: BlockId,
     /// `index < limit` as the header asks it.
     test: Instr,
@@ -48,7 +48,7 @@ pub(crate) fn copy_loops(f: &mut IrFn) -> bool {
 
 /// The copying loop headed by block `h`: `h` asks `index < limit` and nothing more, and its one other
 /// block loads an item and stores it, or stores a 0, and adds 1 to the index.
-fn copy_loop_at(f: &IrFn, h: BlockId) -> Option<CopyLoop> {
+pub(crate) fn copy_loop_at(f: &IrFn, h: BlockId) -> Option<CopyLoop> {
     let header = &f.blocks[h];
     let Terminator::Branch { cond, then_bb: body, else_bb: after } = header.term else { return None };
     if body == h || after == body || after == h || !matches!(f.blocks[body].term, Terminator::Jump(t) if t == h) {
@@ -259,33 +259,79 @@ fn widen(f: &mut IrFn, c: CopyLoop) -> BlockId {
     instrs.push(Instr::Copy { dst: c.index, src: next });
     blocks.push(BasicBlock { id: turn, instrs, term: Terminator::Jump(wide) });
 
-    // The blocks from the header on move up. Whatever came to the loop comes to the new way in, but
-    // for the loop itself.
-    let body_goes_to_header = match f.blocks[at].term {
+    let body = match f.blocks[at].term {
         Terminator::Branch { then_bb, .. } => then_bb,
         _ => unreachable!("a loop's header asks"),
     };
+    put_before(f, vec![Before { header: at, inside: vec![body], blocks }]);
+    header
+}
+
+/// Added to the number a block of the function had, where a block put before a loop goes there.
+pub(crate) const OUTSIDE: usize = 1 << 40;
+
+/// Blocks to go before a loop, numbered from its header's number on.
+pub(crate) struct Before {
+    pub header: BlockId,
+    /// The loop's own blocks but the header.
+    pub inside: Vec<BlockId>,
+    pub blocks: Vec<BasicBlock>,
+}
+
+/// Put blocks before each of these loops, which are in the order of their headers. A header and what is
+/// after it move up by as many, and whatever came to the loop comes to the first of them, but for the
+/// loop's own blocks.
+pub(crate) fn put_before(f: &mut IrFn, all: Vec<Before>) {
+    // Where each block is then, and for a header where the blocks before it begin.
+    let mut added = 0;
+    let mut first: HashMap<BlockId, BlockId> = HashMap::default();
+    let mut loops = all.iter().peekable();
+    let place: Vec<BlockId> = (0..f.blocks.len())
+        .map(|b| {
+            if let Some(l) = loops.next_if(|l| l.header == b) {
+                first.insert(b, b + added);
+                added += l.blocks.len();
+            }
+            b + added
+        })
+        .collect();
+    let own: HashMap<BlockId, BlockId> = all.iter().flat_map(|l| l.inside.iter().map(|&b| (b, l.header))).collect();
     for b in &mut f.blocks {
-        let own = b.id == body_goes_to_header;
-        let moved = |t: &mut BlockId| {
-            if *t > at || (*t == at && own) {
-                *t += added;
-            }
-        };
-        match &mut b.term {
-            Terminator::Jump(t) => moved(t),
-            Terminator::Branch { then_bb, else_bb, .. } => {
-                moved(then_bb);
-                moved(else_bb);
-            }
-            _ => {}
-        }
+        let within = own.get(&b.id);
+        ways_mut(&mut b.term, |t| *t = first.get(t).copied().filter(|_| within != Some(t)).unwrap_or(place[*t]));
     }
-    f.blocks.splice(at..at, blocks);
+    let mut out = Vec::with_capacity(f.blocks.len() + added);
+    let mut all = all.into_iter().peekable();
+    for (id, b) in std::mem::take(&mut f.blocks).into_iter().enumerate() {
+        if let Some(l) = all.next_if(|l| l.header == id) {
+            let by = first[&id] - id;
+            out.extend(l.blocks.into_iter().map(|mut b| {
+                ways_mut(&mut b.term, |t| {
+                    *t = match t.checked_sub(OUTSIDE) {
+                        Some(t) => first.get(&t).copied().unwrap_or(place[t]),
+                        None => *t + by,
+                    }
+                });
+                b
+            }));
+        }
+        out.push(b);
+    }
+    f.blocks = out;
     for (i, b) in f.blocks.iter_mut().enumerate() {
         b.id = i;
     }
-    header
+}
+
+fn ways_mut(term: &mut Terminator, mut go: impl FnMut(&mut BlockId)) {
+    match term {
+        Terminator::Jump(t) => go(t),
+        Terminator::Branch { then_bb, else_bb, .. } => {
+            go(then_bb);
+            go(else_bb);
+        }
+        _ => {}
+    }
 }
 
 /// The address `v` names as another and a distance from it.
@@ -325,6 +371,7 @@ pub(crate) fn writes_memory(ins: &Instr) -> bool {
     matches!(
         ins,
         Instr::Store { .. }
+            | Instr::WideStore { .. }
             | Instr::MemCopy { .. }
             | Instr::MemZero { .. }
             | Instr::Call { .. }

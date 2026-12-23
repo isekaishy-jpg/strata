@@ -1,0 +1,92 @@
+//! What is sharp: from where to where, how blurred the rest is, going from one subject to another, and the field that follows a
+//! camera so that its subject stays as large.
+//!
+//!     let glass = focus.Glass { focal: 0.05, stop: 2.0 }                      // 50 mm at f/2, in metres
+//!     let sharp = glass.sharp(pull.step(pose.reach, dt))                       // from and to
+//!     let blur = glass.blur(sharpest, far) / film_high * screen_high           // pixels across
+//!
+//! Lengths are all in the world's own, the focal length too.
+
+use std.math
+use kit.math.spring
+use kit.camera.lens
+use kit.camera.pose
+
+/// A thin lens: its focal length, its opening (the number after `f/`), and how large a point may be on the film and still be
+/// called sharp: about a 1,500th of the film's diagonal.
+up type Glass = { focal: f64, stop: f64, point: f64 = 0.00003 }
+
+/// How far off it must be sharp for all to be so that is beyond: from half of that to infinity.
+up fn Glass.beyond(g: Glass) -> f64 { return g.focal * g.focal / (g.stop * g.point) + g.focal }
+
+/// From where to where all is sharp, for one at `distance`. The end may be infinity.
+up fn Glass.sharp(g: Glass, distance: f64) -> [2]f64 {
+    let h = g.beyond()
+    let s = math.max(distance, g.focal * 1.000001)
+    if math.is_inf(s) { return [h, math.INF] }
+    return [s * (h - g.focal) / (h + s - 2.0 * g.focal), if s < h { s * (h - g.focal) / (h - s) } else { math.INF }]
+}
+
+/// How large a point `far` away is on the film, being sharp at `distance`. By the film's height and the screen's, in pixels.
+up fn Glass.blur(g: Glass, distance: f64, far: f64) -> f64 {
+    let s = math.max(distance, g.focal * 1.000001)
+    // By how much nearer or further it is, as lenses count: one over the distance.
+    return g.focal * g.focal / g.stop * math.abs(1.0 / s - 1.0 / far) / (1.0 - g.focal / s)
+}
+
+/// Goes from one distance to another as a hand does that turns the ring: even in how blurred things are, so quickly far off
+/// and slowly close by.
+up type Pull = {
+    half_life: f64 = 0.15,
+    at: spring.Spring[f64] = spring.Spring[f64] { at: 0.0, speed: 0.0, goal: 0.0 },
+    begun: bool = false,
+}
+
+up fn Pull.cut(p: *Pull) { p.begun = false }
+
+/// The distance at which it is sharp `dt` later, on the way to `distance`, which may be infinity.
+up fn Pull.step(p: *Pull, distance: f64, dt: f64) -> f64 {
+    if distance > 0.0 {
+        if !p.begun {
+            p.begun = true
+            p.at = spring.Spring.at_rest(1.0 / distance)
+        } else { _ = p.at.step(1.0 / distance, spring.Soft { half_life: p.half_life }, dt) }
+    }
+    return if p.at.at > 0.0 { 1.0 / p.at.at } else { math.INF }
+}
+
+/// Moved ahead by `by`, or back, the field changing so that what is `reach` ahead stays as large while all behind it grows or
+/// shrinks: *Vertigo*'s. It stops short of the subject.
+up fn dolly(p: pose.Pose, by: f64) -> pose.Pose {
+    if p.lens.kind != lens.Kind.Deep || !math.is_finite(by) { return p }
+    var out = p
+    let go = math.min(by, p.reach * 0.99)
+    out.at = p.at + p.ahead() * go
+    out.reach = p.reach - go
+    out.lens = p.lens.zoomed(out.reach / p.reach)
+    return out
+}
+
+test "the usual tables, and a subject that stays as large" {
+    // 50 mm at f/8 on full frame, by a point of 0.03 mm: 10.47 m; at 3 m from 2.34 to 4.19 m.
+    let g = Glass { focal: 0.05, stop: 8.0 }
+    assert(math.abs(g.beyond() - 10.4667) < 1e-3)
+    let s = g.sharp(3.0)
+    assert(math.abs(s.x - 2.337) < 2e-3 && math.abs(s.y - 4.187) < 2e-3)
+    assert(math.is_inf(g.sharp(11.0).y) && math.abs(g.sharp(g.beyond()).x - g.beyond() * 0.5) < 1e-9 && g.sharp(math.INF).x == g.beyond())
+    // At its ends a point is just as large as it may be.
+    assert(math.abs(g.blur(3.0, s.x) - 0.00003) < 1e-12 && math.abs(g.blur(3.0, s.y) - 0.00003) < 1e-12 && g.blur(3.0, 3.0) == 0.0)
+    assert(g.blur(3.0, math.INF) > 0.00003)
+    var p = Pull {}
+    assert(p.step(2.0, 0.1) == 2.0)
+    let far = p.step(math.INF, 0.15)
+    assert(far > 2.0 && far < 4.0)
+    loop _ in 0..2000 { _ = p.step(1.0, 0.01) }
+    assert(math.abs(p.step(1.0, 0.01) - 1.0) < 1e-12)
+    let from = pose.Pose { reach: 5.0 }
+    let to = dolly(from, 3.0)
+    let place = [1.0, 0.5, 5.0]
+    let (a, b) = (from.on_screen(place, [1600.0, 900.0]), to.on_screen(place, [1600.0, 900.0]))
+    if a == null || b == null { panic("behind") }
+    assert(math.distance(a.xy, b.xy) < 1e-9 && to.lens.field > from.lens.field && dolly(from, 99.0).sound())
+}

@@ -1,0 +1,277 @@
+//! Where a thing has been and where it is heading: what a walk is chosen by, and what it leans and strides by.
+//!
+//!     var way = trajectory.Trajectory.new(alloc, start, axes.HOME, 0.1, 10)  // a tenth of a second between ten marks
+//!     // Each frame: what is wished, and then where it has got to.
+//!     way.wish(stick * 4.0, facing)
+//!     hero = way.next(dt)                     // or wherever walls let it go
+//!     way.step(hero, dt)
+//!     let soon = way.at(0.5)
+//!     let before = way.at(-0.3)
+//!
+//! **What is ahead is a sum, not a guess that is stepped**: speed goes to what is wished by a spring, so where it will be at
+//! any time has a formula, and `next` is that same formula. A thing that is moved by `next` goes exactly where was said, at any
+//! frame rate. One that a wall stops is seen to have stopped, and what is ahead starts anew from there.
+//!
+//! `follow` gives a path instead of a wish: a list of points, whoever found it.
+
+use std.math
+use std.mem
+use kit.math.axes
+use kit.math.quat
+use kit.math.spring
+use kit.math.trs
+use kit.anim.rig
+
+/// A place and a turn; the size is always 1.
+up type Spot = trs.Trs[f64]
+
+up type Trajectory = {
+    /// How soon speed and turn are half of what is wished.
+    quick: f64 = 0.15,
+    turning: f64 = 0.12,
+    /// Which way it faces, and which is above.
+    held: axes.Axes,
+    now: Spot,
+    /// How fast it goes, and how that changes.
+    speed: spring.Spring[[3]f64],
+    facing: spring.Turning,
+    wished: [3]f64 = [0.0; 3],
+    face: quat.Quat[f64],
+    // The path, borrowed; empty for none. How far along it is, and how fast it is to go.
+    path: [][3]f64,
+    pace: f64 = 0.0,
+    // Marks of where it was, `every` apart, going round; how many there are, the newest, and how long ago that was.
+    marks: []Spot,
+    every: f64,
+    count: i64 = 0,
+    newest: i64 = 0,
+    since: f64 = 0.0,
+}
+
+/// At rest at `start`. It remembers `marks` places, `every` seconds apart.
+up fn Trajectory.new(alloc: mem.Allocator, start: Spot, held: axes.Axes, every: f64, marks: i64) -> Trajectory {
+    assert(every > 0.0 && marks > 0)
+    return Trajectory {
+        held, now: start, speed: spring.Spring.at_rest([0.0; 3]), facing: spring.Turning.at_rest(start.turn), face: start.turn,
+        path: [[0.0; 3]][0..0], marks: rig.many(alloc, marks, start), every,
+    }
+}
+up fn Trajectory.free(t: *Trajectory, alloc: mem.Allocator) { mem.free_array(alloc, t.marks.ptr, t.marks.len) }
+
+/// Forgets what was: after a leap to another place.
+up fn Trajectory.reset(t: *Trajectory, start: Spot) {
+    t.now = start
+    t.speed = spring.Spring.at_rest([0.0; 3])
+    t.facing = spring.Turning.at_rest(start.turn)
+    t.face = start.turn
+    t.wished = [0.0; 3]
+    t.path = t.path[0..0]
+    t.count = 0
+    t.since = 0.0
+}
+
+/// The speed it is to come to and the way it is to face.
+up fn Trajectory.wish(t: *Trajectory, speed: [3]f64, face: quat.Quat[f64]) {
+    t.wished = speed
+    t.face = face
+    t.path = t.path[0..0]
+}
+
+/// The points of a path to go along at `pace`, facing along it. They are read for as long as it goes there. It stops at the
+/// last.
+up fn Trajectory.follow(t: *Trajectory, path: [][3]f64, pace: f64) {
+    t.path = path
+    t.pace = pace
+}
+
+// Where on the path is nearest: which piece, and how far along it; below 0 for one that has yet to come to its beginning.
+fn Trajectory.on(t: *Trajectory, at: [3]f64) -> (i64, f64) {
+    var (piece, along, least) = (0, 0.0, math.INF)
+    loop i in 0..t.path.len - 1 {
+        let v = t.path[i + 1] - t.path[i]
+        let k = math.clamp(math.dot(at - t.path[i], v) / math.max(math.dot(v, v), 1e-18), if i == 0 { -math.INF } else { 0.0 }, 1.0)
+        let far = math.distance(t.path[i] + v * k, at)
+        if far < least {
+            piece = i
+            along = k * math.norm(v)
+            least = far
+        }
+    }
+    return (piece, along)
+}
+
+// What it goes by, and how far: how much of a leap in speed is left after `dt`, and the way made by it.
+fn left(off: [3]f64, change: [3]f64, half_life: f64, dt: f64) -> [3]f64 {
+    if half_life <= 0.0 { return [0.0; 3] }
+    // As `kit.math.spring` has it.
+    let w = 1.6783469900166605 / half_life
+    let b = change + off * w
+    let e = math.exp(-w * dt)
+    return (off * w + b) * ((1.0 - e) / (w * w)) - b * (dt * e / w)
+}
+
+// Where and how it will be after `dt`: the place and turn, its speed and how that changes, and how it turns.
+type Then = { spot: Spot, speed: spring.Spring[[3]f64], facing: spring.Turning }
+
+fn Trajectory.then(t: *Trajectory, dt: f64) -> Then {
+    let quick = spring.Soft { half_life: t.quick }
+    let turning = spring.Soft { half_life: t.turning }
+    var (speed, facing) = (t.speed, t.facing)
+    if t.path.len == 0 {
+        let at = t.now.at + t.wished * dt + left(speed.at - t.wished, speed.speed, t.quick, dt)
+        // The wish is there at once, and does not come there evenly.
+        speed.goal = t.wished
+        facing.goal = t.face
+        _ = speed.step(t.wished, quick, dt)
+        _ = facing.step(t.face, turning, dt)
+        return Then { spot: Spot { at, turn: facing.at, size: [1.0; 3] }, speed, facing }
+    }
+    let line = fn(t: *Trajectory, i: i64) -> [3]f64 {
+        if t.path.len < 2 { return [0.0; 3] }
+        let v = t.path[i + 1] - t.path[i]
+        return v / math.max(math.norm(v), 1e-12)
+    }
+    let (piece, along) = t.on(t.now.at)
+    let first = line(t, piece)
+    // How fast it goes along the path counts there; what goes aside dies away with how far aside it is.
+    let (pace, change) = (math.dot(speed.at, first), math.dot(speed.speed, first))
+    var far = along + t.pace * dt + left([pace - t.pace, 0.0, 0.0], [change, 0.0, 0.0], t.quick, dt).x
+    var quicker = spring.Spring[f64] { at: pace, speed: change, goal: t.pace }
+    _ = quicker.step(t.pace, quick, dt)
+    var i = piece
+    loop i < t.path.len - 2 && far > math.distance(t.path[i], t.path[i + 1]) {
+        far -= math.distance(t.path[i], t.path[i + 1])
+        i += 1
+    }
+    let way = line(t, i)
+    let long = if t.path.len > 1 { math.distance(t.path[i], t.path[i + 1]) } else { 0.0 }
+    // At the end of it, it stands.
+    if far >= long { quicker = spring.Spring.at_rest(0.0) }
+    let on = t.path[i] + way * math.min(far, long)
+    var aside = spring.Spring[[3]f64] { at: t.now.at - t.path[piece] - first * along, speed: speed.at - first * pace, goal: [0.0; 3] }
+    _ = aside.step([0.0; 3], quick, dt)
+    let above = t.held.above.unit[f64]()
+    let flat = way - above * math.dot(way, above)
+    if math.norm(flat) > 1e-9 { facing.goal = t.held.facing(flat, above) }
+    _ = facing.step(facing.goal, turning, dt)
+    let now = way * quicker.at + aside.speed
+    return Then { spot: Spot { at: on + aside.at, turn: facing.at, size: [1.0; 3] }, speed: spring.Spring[[3]f64] { at: now, speed: way * quicker.speed, goal: now }, facing }
+}
+
+/// Where it goes in the next `dt`, for what is moved by this.
+up fn Trajectory.next(t: *Trajectory, dt: f64) -> Spot { return t.then(dt).spot }
+
+/// `dt` later it is at `is`, wherever that is: where `next` said, or where a wall or a push has it, which its speed then shows.
+up fn Trajectory.step(t: *Trajectory, is: Spot, dt: f64) {
+    if !(dt > 0.0) { return }
+    let then = t.then(dt)
+    // Marks at even times, wherever frames fall.
+    var past = t.every - t.since
+    if t.count == 0 {
+        t.marks[0] = t.now
+        t.count = 1
+        past = t.every
+    }
+    loop past <= dt {
+        let k = past / dt
+        t.newest = (t.newest + 1) % t.marks.len
+        t.marks[t.newest] = Spot { at: t.now.at + (is.at - t.now.at) * k, turn: t.now.turn.slerp(is.turn, k), size: [1.0; 3] }
+        t.count = math.min(t.count + 1, t.marks.len)
+        past += t.every
+    }
+    t.since = dt - (past - t.every)
+    t.speed = then.speed
+    t.speed.at += (is.at - then.spot.at) / dt
+    t.facing = then.facing
+    t.facing.spin += is.turn.mul(then.spot.turn.conj()).log() / dt
+    t.facing.at = is.turn
+    t.now = Spot { at: is.at, turn: is.turn, size: [1.0; 3] }
+}
+
+/// Where it was `-time` ago or will be in `time`, in seconds. Before its oldest mark it was there.
+up fn Trajectory.at(t: *Trajectory, time: f64) -> Spot {
+    if time > 0.0 { return t.next(time) }
+    let ago = -time
+    if t.count == 0 { return t.now }
+    let mark = fn(t: *Trajectory, k: i64) -> Spot { return t.marks[(t.newest - k + t.marks.len) % t.marks.len] }
+    let mix = fn(a: Spot, b: Spot, k: f64) -> Spot { return Spot { at: a.at + (b.at - a.at) * k, turn: a.turn.slerp(b.turn, k), size: [1.0; 3] } }
+    if ago <= t.since { return if t.since > 0.0 { mix(t.now, mark(t, 0), ago / t.since) } else { t.now } }
+    let back = (ago - t.since) / t.every
+    let k = math.floor(back) as i64
+    if k >= t.count - 1 { return mark(t, t.count - 1) }
+    return mix(mark(t, k), mark(t, k + 1), back - k as f64)
+}
+
+/// The same as it is seen from where the thing is and how it faces now: for `matching` and `solve/warp`.
+up fn Trajectory.seen(t: *Trajectory, time: f64) -> Spot { return t.now.inverse().mul(t.at(time)) }
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.testing
+
+test fn start() -> Spot { return Spot { at: [1.0, 0.0, 2.0], turn: quat.Quat.still[f64](), size: [1.0; 3] } }
+
+test "it goes where was said, at any frame rate, and remembers where it was" {
+    var t = Trajectory.new(&testing.alloc, start(), axes.HOME, 0.1, 10)
+    defer t.free(&testing.alloc)
+    let face = quat.Quat.about([0.0, 1.0, 0.0], 1.5)
+    t.wish([0.0, 0.0, 3.0], quat.Quat.still[f64]())
+    loop _ in 0..60 { t.step(t.next(1.0 / 60.0), 1.0 / 60.0) }
+    t.wish([4.0, 0.0, 0.0], face)
+    let was = t.now
+    let said = [t.at(0.25), t.at(0.5), t.at(1.0)]
+    loop rate in [30.0, 60.0, 144.0, 240.0][..] {
+        let from = t
+        var u = from
+        loop i, s in said[..] {
+            let n = (rate * [0.25, 0.25, 0.5][i]) as i64
+            loop _ in 0..n { u.step(u.next([0.25, 0.25, 0.5][i] / n as f64), [0.25, 0.25, 0.5][i] / n as f64) }
+            assert(math.distance(u.now.at, s.at) < 1e-9 && u.now.turn.angle(s.turn) < 1e-7)
+        }
+        // A second ago it was where it turned off. It has only ten marks, the oldest 0.9 s ago or a little more.
+        assert(math.distance(u.at(-0.5).at, said[1].at) < 0.02)
+        assert(math.distance(u.at(-100.0).at, was.at) < 0.45)
+    }
+    // Half of a leap in speed is done in the half-life.
+    assert(math.abs(t.then(t.quick).speed.at.x - 2.0) < 0.02)
+}
+
+test "a wall stops it, and it knows" {
+    var t = Trajectory.new(&testing.alloc, start(), axes.HOME, 0.1, 4)
+    defer t.free(&testing.alloc)
+    t.wish([3.0, 0.0, 1.0], quat.Quat.still[f64]())
+    loop _ in 0..120 {
+        var to = t.next(0.01)
+        to.at.x = math.min(to.at.x, 1.8)
+        t.step(to, 0.01)
+    }
+    // It pushes on, but does not get up speed in there.
+    assert(t.now.at.x == 1.8 && math.abs(t.speed.at.x) < 0.6 && math.abs(t.speed.at.z - 1.0) < 0.01)
+}
+
+test "along a path it goes round the corner, comes back to it from beside, and stops at its end" {
+    var t = Trajectory.new(&testing.alloc, start(), axes.HOME, 0.1, 4)
+    defer t.free(&testing.alloc)
+    let path = [[1.0, 0.0, 2.5], [1.0, 0.0, 5.0], [6.0, 0.0, 5.0]]
+    t.follow(path[..], 2.0)
+    var off = 0.0
+    var soon = t.at(0.4)
+    loop i in 0..400 {
+        if i % 40 == 0 {
+            // What was said a while ago came true: wholly on the straight, and nearly where it comes to the path or round the
+            // corner.
+            let far = math.distance(soon.at, t.now.at)
+            if i > 0 { assert(far < (if i == 320 || i == 360 { 1e-3 } else { 0.3 })) }
+            soon = t.at(0.4)
+        }
+        t.step(t.next(0.01), 0.01)
+        if i > 60 && t.now.at.z < 4.0 { off = math.max(off, math.abs(t.now.at.x - 1.0)) }
+    }
+    assert(off < 0.02 && t.now.at.x > 3.0 && math.abs(t.now.at.z - 5.0) < 0.02)
+    // It faces along x: ahead in HOME is z.
+    assert(t.now.turn.rotate([0.0, 0.0, 1.0]).x > 0.99)
+    loop _ in 0..300 { t.step(t.next(0.01), 0.01) }
+    assert(math.distance(t.now.at, path[2]) < 1e-3 && math.norm(t.speed.at) < 1e-6)
+}

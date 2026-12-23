@@ -1,0 +1,262 @@
+//! Every joint's own axes set by one rule: one along its bone, one ahead.
+//!
+//!     var t = orient.Turned.new(alloc, &r, orient.Rule {})
+//!     let walk = try t.clip(&old_walk, alloc)             // or `t.pose` for one pose
+//!     // `t.rig` stands as `r` does, and skins lie on it as before.
+//!
+//! Tools and hands leave joints' axes any way they like. Playing, solving and mirroring work with any; it matters to people who
+//! read or set turns as numbers, to a rig made by hand, and where **two figures are to share clips as they are**: rigs of one
+//! rest pose under one rule have the same axes, so the same turns mean the same.
+//!
+//! **What turns, and what does not.** The joints stay where they are and nothing looks different: a joint's rest, its
+//! children's places, sockets on it and matrices of skins go along. All that was written for the old axes must go too: clips by
+//! `clip`, poses by `pose`; a direction in a joint's own axes, as limits and constraints of a setup have, by `way`.
+
+use std.math
+use std.mem
+use kit.math.axes
+use kit.math.quat
+use kit.math.trs
+use kit.anim.clip
+use kit.anim.clip.edit
+use kit.anim.pose
+use kit.anim.rig
+use kit.anim.solve
+
+/// Which of a joint's axes goes along its bone, and which as nearly ahead as it can beside that: up, where the bone itself goes
+/// ahead, as a foot's does. The third is then what a knee or an elbow turns about.
+up type Rule = {
+    along: axes.Toward = axes.Toward.YPlus,
+    ahead: axes.Toward = axes.Toward.ZPlus,
+    /// Whether joints of the right side have all three the other way about, so that the same turns on both sides make both do
+    /// the same, as Unreal's do. Else each side's first goes along its bone.
+    opposite: bool = false,
+}
+
+up type Turned = {
+    rig: rig.Rig,
+    /// For each joint how its new axes are turned in its old ones.
+    by: []quat.Quat[f32],
+    alloc: mem.Allocator,
+}
+
+up fn Turned.free(t: *Turned) {
+    t.rig.free()
+    mem.free_array(t.alloc, t.by.ptr, t.by.len)
+}
+
+/// Which way each joint's bone goes in the model at rest: to its child, and where it has several, to that which goes on most
+/// nearly as the bone before does, or up; one without a child goes on as the one before. Null where nothing says.
+up fn bones(r: *rig.Rig, at: [][3]f32, out: []?[3]f32) {
+    let above = r.axes.above.unit[f32]()
+    loop i in 0..r.count() {
+        let p = r.parent[i] as i64
+        let before = if p >= 0 { solve.way(at[i] - at[p]) } else { null }
+        let on = if before != null { before } else { above }
+        var (best, most) = (-1, -2.0 as f32)
+        loop k in i + 1..r.count() {
+            if r.parent[k] as i64 != i || r.uses[k] == rig.Use.Helper { continue }
+            let v = solve.way(at[k] - at[i])
+            if v == null { continue }
+            let near = math.dot(v, on)
+            if near > most + 1e-4 {
+                best = k
+                most = near
+            }
+        }
+        out[i] = if best >= 0 { solve.way(at[best] - at[i]) } else { before }
+    }
+}
+
+// How a joint stands in its parent with the new axes, when it stood so with the old ones. A scale that is uneven goes to the
+// new
+/// axes as nearly as it can.
+up fn Turned.joint(t: *Turned, r: *rig.Rig, j: rig.Joint, was: trs.Trs[f32]) -> trs.Trs[f32] {
+    let by = t.by[j as i64]
+    var out = was
+    out.turn = was.turn.mul(by)
+    let p = r.parent[j as i64] as i64
+    if p >= 0 {
+        let above = t.by[p].conj()
+        out.at = above.rotate(was.at)
+        out.turn = above.mul(out.turn)
+    }
+    out.turn = out.turn.normalize()
+    if was.size.x != was.size.y || was.size.y != was.size.z {
+        let m = by.to_matrix()
+        if math.abs(by.w) < 1.0 { loop k in 0..3 { out.size[k] = math.norm(m[k] * was.size) } }
+    }
+    return out
+}
+
+/// The rig with its joints' axes by the rule. Helpers keep theirs, since a goal is turned as what it leads is; and so do joints
+/// that are scaled unevenly at rest, whose scale means something only along the axes it has.
+up fn Turned.new(alloc: mem.Allocator, r: *rig.Rig, rule: Rule) -> Turned {
+    assert(rule.along as i64 / 2 != rule.ahead as i64 / 2)
+    let n = r.count()
+    var out = Turned { rig: r.into(r.axes, alloc), by: rig.many(alloc, n, quat.Quat.still[f32]()), alloc }
+    let scratch = rig.own(alloc)
+    defer rig.disown(scratch)
+    let at = rig.many(scratch, n, [0.0 as f32; 3])
+    let turns = rig.many(scratch, n, quat.Quat.still[f32]())
+    loop i in 0..n {
+        let (a, q) = solve.at_rest(r, i as rig.Joint)
+        at[i] = a
+        turns[i] = q
+    }
+    let none: ?[3]f32 = null
+    let ways = rig.many(scratch, n, none)
+    bones(r, at, ways)
+    let (above, ahead, right) = (r.axes.above.unit[f32](), r.axes.ahead.unit[f32](), r.axes.right.unit[f32]())
+    let (own_along, own_ahead) = (rule.along.unit[f32](), rule.ahead.unit[f32]())
+    loop i in 0..n {
+        let size = rig.one(r.rest, i as rig.Joint).size
+        let v = ways[i]
+        if v == null || r.uses[i] == rig.Use.Helper || size.x != size.y || size.y != size.z { continue }
+        var along = v
+        var onto = if math.abs(math.dot(along, ahead)) < 0.8 { ahead } else { above }
+        // The other side's are this one's in a mirror, all three turned about, which makes no mirror of them again.
+        if rule.opposite && math.dot(at[i], right) > 1e-3 * r.height {
+            along = -along
+            onto = -onto
+        }
+        out.by[i] = turns[i].conj().mul(solve.frame(own_along, own_ahead, along, onto)).normalize()
+    }
+    loop i in 0..n {
+        let j = i as rig.Joint
+        rig.put(out.rig.rest, j, out.joint(r, j, rig.one(r.rest, j)))
+    }
+    loop k in 0..out.rig.sockets.len {
+        let s = &out.rig.sockets[k]
+        s.at = trs.Trs[f32] { at: [0.0; 3], turn: out.by[s.joint as i64].conj(), size: [1.0; 3] }.mul(s.at)
+    }
+    loop k in 0..out.rig.skins.len {
+        let s = &out.rig.skins[k]
+        loop i, j in s.joints { s.bind[i] = math.mul(trs.Trs[f32] { at: [0.0; 3], turn: out.by[j as i64].conj(), size: [1.0; 3] }.to_matrix(), s.bind[i]) }
+    }
+    return out
+}
+
+//// A pose of the old rig as one of the new.
+up fn Turned.pose(t: *Turned, r: *rig.Rig, from: *pose.Pose, out: *pose.Pose) {
+    if from != out { rig.copy(out.channels, from.channels) }
+    loop i in 0..r.count() { out.set(i as rig.Joint, t.joint(r, i as rig.Joint, from.get(i as rig.Joint))) }
+}
+
+/// A direction in a joint's old axes, in its new ones.
+up fn Turned.way(t: *Turned, j: rig.Joint, v: [3]f32) -> [3]f32 { return t.by[j as i64].conj().rotate(v) }
+
+/// A clip of the old rig as one of the new. The two rigs have one `id`, since only how they stand differs, so nothing else
+/// tells a clip that was forgotten.
+up fn Turned.clip(t: *Turned, r: *rig.Rig, c: *clip.Clip, alloc: mem.Allocator) -> clip.Clip ! clip.ClipErr {
+    var e = edit.open(alloc, c, r)
+    defer e.free()
+    loop i in 0..e.poses.len { t.pose(r, &e.poses[i], &e.poses[i]) }
+    e.rig = &t.rig
+    return e.clip(alloc)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+test use std.testing
+test use kit.anim.clip.build
+test use kit.tests.anim_stage as stage
+
+test "nothing looks different: joints, sockets and skins stand where they did, at rest and in any pose" {
+    var g = rand.Rng.new(5)
+    loop seed in 0..6 {
+        let s0 = stage.Stage.person(&testing.alloc, seed as u64 + 1, 1.0, 1.0, if seed % 2 == 0 { axes.HOME } else { axes.UNREAL })
+        var s = s0
+        defer s.free()
+        var t = Turned.new(&testing.alloc, &s.rig, Rule { opposite: seed > 3 })
+        defer t.free()
+        try t.rig.check()
+        var (p, m) = (pose.Pose.new(&testing.alloc, &t.rig), pose.Model.new(&testing.alloc, &t.rig))
+        defer p.free(&testing.alloc)
+        defer m.free(&testing.alloc)
+        loop round in 0..3 {
+            s.shake(&g, if round == 0 { 0.0 } else { 1.0 })
+            s.pose.to_model(&s.rig, &s.model)
+            t.pose(&s.rig, &s.pose, &p)
+            p.to_model(&t.rig, &m)
+            loop i in 0..s.rig.count() {
+                assert(math.distance(m.at[i][3].xyz, s.model.at[i][3].xyz) < 1e-4 * s.rig.height)
+                assert(m.turn[i].angle(s.model.turn[i].mul(t.by[i])) < 2e-3)
+            }
+            loop k in 0..s.rig.sockets.len { assert(math.distance(m.socket(&t.rig.sockets[k])[3].xyz, s.model.socket(&s.rig.sockets[k])[3].xyz) < 1e-4 * s.rig.height) }
+        }
+    }
+}
+
+test "the rule holds: along the bone and ahead, and the right side opposite if asked" {
+    loop to in 0..2 {
+        var s = stage.Stage.person(&testing.alloc, 7, 1.0, 1.0, if to == 0 { axes.HOME } else { axes.BLENDER })
+        defer s.free()
+        var t = Turned.new(&testing.alloc, &s.rig, Rule { along: axes.Toward.XPlus, ahead: axes.Toward.YPlus, opposite: to == 1 })
+        defer t.free()
+        let of = fn(t: *Turned, name: str) -> i64 {
+            let j = t.rig.find(name)
+            if j == null { panic("it is there") }
+            return j as i64
+        }
+        let (above, ahead, right) = (s.rig.axes.above.unit[f32](), s.rig.axes.ahead.unit[f32](), s.rig.axes.right.unit[f32]())
+        let x: [3]f32 = [1.0, 0.0, 0.0]
+        let y: [3]f32 = [0.0, 1.0, 0.0]
+        let turn = fn(t: *Turned, j: i64) -> quat.Quat[f32] { return solve.at_rest(&t.rig, j as rig.Joint).1 }
+        assert(math.dot(turn(&t, of(&t, "Spine")).rotate(x), above) > 0.99 && math.dot(turn(&t, of(&t, "Spine")).rotate(y), ahead) > 0.99)
+        let (l, r) = (turn(&t, of(&t, "LeftArm")), turn(&t, of(&t, "RightArm")))
+        let side: f32 = if to == 0 { 1.0 } else { -1.0 }
+        assert(math.dot(l.rotate(x), right) < -0.99 && math.dot(r.rotate(x), right) * side > 0.99 && math.dot(r.rotate(y), ahead) * side > 0.99)
+        // A leg goes down and has ahead in front of it.
+        assert(math.dot(turn(&t, of(&t, "LeftUpLeg")).rotate(x), above) < -0.98 && math.dot(turn(&t, of(&t, "LeftUpLeg")).rotate(y), ahead) > 0.98)
+    }
+}
+
+test "a skin, a socket and a clip go along" {
+    let m = rig.own(&testing.alloc)
+    defer rig.disown(m)
+    var g = rand.Rng.new(2)
+    var b = rig.Builder.new(&testing.alloc, axes.HOME)
+    defer b.free()
+    let q = fn(x: f32, y: f32, z: f32) -> quat.Quat[f32] { return quat.Quat.exp([x, y, z]) }
+    let hip = b.joint("hip", -1, stage.joint([0.0, 1.0, 0.0], q(0.3, 0.1, -0.7), [1.0; 3]))
+    let knee = b.joint("knee", hip, stage.joint([0.1, -0.4, 0.05], q(1.3, 0.1, 0.4), [1.0; 3]))
+    let foot = b.joint("foot", knee, stage.joint([0.2, 0.3, 0.05], q(-0.3, 1.1, 0.4), [1.0; 3]))
+    b.socket("spur", foot, stage.joint([0.02, 0.03, 0.05], q(-0.3, 0.1, 0.4), [1.0, 2.0, 1.0]))
+    let joints = [hip, knee, foot]
+    let binds = rig.many(m, 3, stage.joint([0.3, 0.2, 0.1], q(0.3, 0.2, 0.1), [1.0; 3]).to_matrix())
+    b.skin("skin", joints[..], binds)
+    var r = try b.finish(&testing.alloc)
+    defer r.free()
+    var t = Turned.new(&testing.alloc, &r, Rule {})
+    defer t.free()
+
+    var k = build.Keys.new(m, &r, "kick")
+    defer k.free()
+    var (p, own) = (pose.Pose.new(m, &r), pose.Pose.new(m, &r))
+    loop i in 0..11 {
+        loop j in 0..3 { rig.put_turn(p.joints, j as rig.Joint, quat.Quat.exp(stage.some(&g) * 0.2).mul(rig.turn_of(r.rest, j as rig.Joint)).normalize()) }
+        k.record(&p, i as f64 * 0.1)
+    }
+    var made = try k.clip(build.How { rate: 10.0 }, m)
+    defer made.clip.free()
+    var c = try t.clip(&r, &made.clip, m)
+    defer c.free()
+    var (a, z) = (pose.Model.new(m, &r), pose.Model.new(m, &r))
+    let row: [3][4]f32 = [[0.0; 4]; 3]
+    let (one, two) = (rig.many(m, 3, row), rig.many(m, 3, row))
+    loop i in 0..11 {
+        made.clip.pose(i as f64 * 0.1, &p)
+        p.to_model(&r, &a)
+        c.pose(i as f64 * 0.1, &own)
+        own.to_model(&t.rig, &z)
+        a.palette(&r.skins[0], one)
+        z.palette(&t.rig.skins[0], two)
+        loop j in 0..3 { loop w in 0..3 { assert(math.distance(one[j][w], two[j][w]) < 2e-3) } }
+        let (x, y) = (a.socket(&r.sockets[0]), z.socket(&t.rig.sockets[0]))
+        loop w in 0..4 { assert(math.distance(x[w], y[w]) < 2e-3) }
+    }
+}

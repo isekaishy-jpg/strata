@@ -1,0 +1,138 @@
+//! `kit.camera` joined to `kit.physics`, as a program does it: the eye of a real walker over lips, a ramp, stairs, under a low
+//! roof, on a lift; and the camera behind them in rooms, never in a wall.
+
+use std.math
+use std.mem
+use kit.camera.boom
+use kit.camera.chase
+use kit.camera.clear
+use kit.camera.eye.steady
+use kit.camera.look
+use kit.camera.pose
+use kit.physics.mesh as tm
+use kit.physics.pogo
+use kit.physics.world as pw
+
+// The two joins that a program writes.
+test fn free(bodies: []pw.Body, s: clear.Sweep) -> f64 {
+    let hit = pw.cast(bodies, pw.Capsule { radius: s.radius, half: 0.0 }, s.from, s.to - s.from, 0.0, 0.0, 0xffffffff)
+    return if hit == null { 1.0 } else { hit.fraction }
+}
+test fn feet(c: *pogo.Controller) -> steady.Feet {
+    let eye = c.eye_pos(0.58, 0.33)
+    return steady.Feet { eye, tall: eye.y - c.feet().y, grounded: c.grounded, jumped: c.jumped, lift: c.carrier.y }
+}
+
+test fn quad(m: *tm.TriMesh, x0: f64, x1: f64, y0: f64, y1: f64) {
+    m.add_triangle([x0, y0, -3.0], [x0, y0, 3.0], [x1, y1, 3.0])
+    m.add_triangle([x0, y0, -3.0], [x1, y1, 3.0], [x1, y1, -3.0])
+}
+
+test "over lips of up to 3 cm, waves, a ramp and stairs" {
+    var m = tm.TriMesh.new(&mem.heap)
+    defer m.free()
+    quad(&m, -16.0, -10.0, 0.0, 0.0)
+    let lips = [0.005, 0.0, 0.010, 0.0, 0.020, 0.0, 0.030, 0.0, 0.015, 0.0, 0.025, 0.0, 0.010, 0.0, 0.020, 0.0, 0.015, 0.0, 0.005, 0.0]
+    loop i in 0..20 { let x = -10.0 + i as f64 * 0.5 quad(&m, x, x + 0.5, lips[i], lips[i]) }
+    loop i in 0..8 { let x = i as f64 quad(&m, x, x + 1.0, 0.015 * math.sin(x * 2.1), 0.015 * math.sin((x + 1.0) * 2.1)) }
+    quad(&m, 8.0, 16.0, 0.0, 1.6)
+    loop i in 0..6 { let x = 16.0 + i as f64 * 0.5 quad(&m, x, x + 0.5, 1.75 + i as f64 * 0.15, 1.75 + i as f64 * 0.15) }
+    quad(&m, 19.0, 40.0, 2.5, 2.5)
+    assert(m.build())
+    let none = [pw.box([999.0; 3], [1000.0; 3])]
+    let dt = 1.0 / 120.0
+    var c = pogo.spawn([-14.0, 0.0, 0.0], pogo.Tuning {})
+    var s = steady.Steady {}
+    var (raw, still, before) = (0.0, 0.0, [0.0; 2])
+    loop i in 0..900 {
+        assert(c.tick_scene(none[0..0], null, &m, pogo.Input { wish: [1.0, 0.0, 0.0] }, dt))
+        let f = feet(&c)
+        let more = s.step(f, dt)
+        assert(math.abs(s.held) <= s.most)
+        let now = [f.eye.y, f.eye.y + more]
+        if c.center.x > -9.5 && c.center.x < 7.5 {
+            raw += (now.x - before.x) * (now.x - before.x)
+            still += (now.y - before.y) * (now.y - before.y)
+        }
+        before = now
+    }
+    // The controller's own spring takes the worst; of what is left in the eye's speed, more than half goes.
+    assert(c.center.x > 16.0 && still < raw * 0.5)
+}
+
+test "under a low roof the eye does not rise, and on a lift it goes along" {
+    let dt = 1.0 / 120.0
+    let hall = [pw.box([-4.0, -0.5, -3.0], [12.0, 0.0, 3.0]), pw.box([2.0, 1.55, -3.0], [6.0, 2.2, 3.0])]
+    var c = pogo.spawn([0.0; 3], pogo.Tuning {})
+    var s = steady.Steady {}
+    var under = 0
+    loop _ in 0..420 {
+        assert(c.tick(hall[..], pogo.Input { wish: [1.0, 0.0, 0.0], crouch: c.center.x < 3.5 }, dt))
+        let f = feet(&c)
+        let high = f.eye.y + s.step(f, dt)
+        if c.center.x > 3.6 && c.center.x < 5.5 {
+            under += 1
+            assert(c.crouching && high < 1.55 - 0.1)
+        }
+    }
+    assert(under > 20 && !c.crouching)
+    var lift = [pw.box([-3.0, -0.5, -3.0], [3.0, 0.0, 3.0])]
+    lift[0].velocity = [0.0, 1.2, 0.0]
+    c = pogo.spawn([0.0; 3], pogo.Tuning {})
+    s = steady.Steady {}
+    loop i in 0..180 {
+        assert(c.tick(lift[..], pogo.Input {}, dt))
+        pw.advance(lift[..], dt)
+        let more = s.step(feet(&c), dt)
+        if i > 30 { assert(math.abs(more) < 0.004) }
+    }
+    assert(c.center.y > 2.2)
+    // A jump goes through as it is.
+    let flat = [pw.box([-5.0, -0.5, -5.0], [5.0, 0.0, 5.0])]
+    c = pogo.spawn([0.0; 3], pogo.Tuning {})
+    s = steady.Steady {}
+    loop i in 0..160 {
+        assert(c.tick(flat[..], pogo.Input { jump: i == 30 }, dt))
+        let more = s.step(feet(&c), dt)
+        if !c.grounded { assert(math.abs(more) < 0.002) }
+    }
+}
+
+// How deep a ball is in any of them.
+test fn deep(bodies: []pw.Body, p: [3]f64, r: f64) -> f64 {
+    var worst = -math.INF
+    loop b in bodies { worst = math.max(worst, r - math.distance(p, math.clamp(p, b.lo, b.hi))) }
+    return worst
+}
+
+test "in a corridor of pillars, the eye never in a wall and always with the hero in sight" {
+    var hall = [pw.box([0.0; 3], [1.0; 3]); 20]
+    hall[0] = pw.box([-30.0, -1.0, -30.0], [30.0, 0.0, 60.0])
+    hall[1] = pw.box([-30.0, 2.6, -30.0], [30.0, 3.0, 60.0])
+    hall[2] = pw.box([-4.5, 0.0, -30.0], [-4.0, 3.0, 60.0])
+    hall[3] = pw.box([4.0, 0.0, -30.0], [4.5, 3.0, 60.0])
+    loop i in 4..20 {
+        let (x, z) = (if i % 2 == 0 { -1.6 } else { 1.6 }, i as f64 * 2.0 - 8.0)
+        hall[i] = pw.box([x - 0.1, 0.0, z - 0.1], [x + 0.1, 3.0, z + 0.1])
+    }
+    let dt = 1.0 / 120.0
+    var eyes = look.Look {}
+    var arm = boom.Boom {}
+    var car = chase.Chase {}
+    var keep = clear.Clear {}
+    var (near, far) = (0, 0)
+    loop i in 0..1500 {
+        let t = i as f64 * dt
+        let hero = [math.sin(t * 0.7) * 0.9, 0.0, t * 2.0]
+        eyes.move([math.sin(t * 1.3) * 9.0, math.cos(t * 0.9) * 1.5])
+        let p = arm.take(free(hall[..], arm.reach(free(hall[..], arm.step(hero, eyes.turn(), dt)))))
+        assert(p.sound() && deep(hall[..], p.at, 0.2) < 1e-6)
+        if p.reach < 1.0 { near += 1 } else { far += 1 }
+        // Nothing between the middle of the picture and the eye.
+        assert(free(hall[..], clear.Sweep { from: p.subject(), to: p.at, radius: 0.1 }) > 0.999)
+        let q = car.step(chase.Craft { at: hero, turn: eyes.turn(), going: [0.0, 0.0, 2.0] }, dt)
+        let r = keep.take(q, free(hall[..], keep.ask(&q, hero + [0.0, 1.0, 0.0], 1.6)), 0.0, dt)
+        assert(r.sound() && deep(hall[..], r.at, 0.19) < 1e-6)
+    }
+    assert(near > 0 && far > 1000)
+}

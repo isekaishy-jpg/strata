@@ -1,0 +1,226 @@
+//! Real lenses, which bend straight lines: to lay drawings over a camera's picture, to take the bend out, and to put it in.
+//!
+//!     let c = bend.Camera.of([fx, fy], [cx + 0.5, cy + 0.5], bend.Bend.Brown([k1, k2, k3], [0.0; 3], [p1, p2]))
+//!     let at = c.pixel(pose.seen(place))                 // where that camera has it, or null
+//!     let way = c.way(at)                                // and back: to the right, above, ahead
+//!
+//! The numbers are those that OpenCV, COLMAP and most others find. They count a pixel's middle as a whole number, where the
+//! kits count from its corner: so much is added above.
+
+use std.math
+use kit.camera.lens
+
+up type Bend =
+    | None
+    /// Brown and Conrady's: along the radius above and below a line (k1, k2, k3 and k4, k5, k6, which are mostly 0), and
+    /// sideways (p1, p2).
+    | Brown([3]f64, [3]f64, [2]f64)
+    /// Kannala and Brandt's, for fish eyes, which see half of all there is and more.
+    | Fish([4]f64)
+
+up type Camera = {
+    /// The focal length in pixels, across and down, and the pixel it looks along, from the left and the top.
+    focal: [2]f64,
+    middle: [2]f64,
+    bend: Bend = Bend.None,
+    /// How far out the bend is of use: beyond, its curve turns back, and one place on the picture would be two. As a length
+    /// at 1 ahead, and for `Fish` as an angle.
+    most: f64 = math.INF,
+}
+
+// Along the radius: by how much it is moved out, and how that changes, by the radius squared.
+fn radial(top: [3]f64, low: [3]f64, q: f64) -> (f64, f64) {
+    let n = 1.0 + q * (top[0] + q * (top[1] + q * top[2]))
+    let d = 1.0 + q * (low[0] + q * (low[1] + q * low[2]))
+    let dn = top[0] + q * (2.0 * top[1] + q * 3.0 * top[2])
+    let dd = low[0] + q * (2.0 * low[1] + q * 3.0 * low[2])
+    return (n / d, (dn * d - n * dd) / (d * d))
+}
+
+// The angle on the picture for one before the lens, and how that changes.
+fn fish(k: [4]f64, a: f64) -> (f64, f64) {
+    let q = a * a
+    return (a * (1.0 + q * (k[0] + q * (k[1] + q * (k[2] + q * k[3])))), 1.0 + q * (3.0 * k[0] + q * (5.0 * k[1] + q * (7.0 * k[2] + q * 9.0 * k[3]))))
+}
+
+// Whether the picture still goes outward at `r`.
+fn outward(b: Bend, r: f64) -> bool {
+    return match b {
+        None => true
+        Brown(top, low, _) => {
+            let (m, d) = radial(top, low, r * r)
+            m > 0.0 && m + 2.0 * r * r * d > 0.0
+        }
+        Fish(k) => fish(k, r).1 > 0.0
+    }
+}
+
+/// With `most` found out.
+up fn Camera.of(focal: [2]f64, middle: [2]f64, b: Bend) -> Camera {
+    var out = Camera { focal, middle, bend: b }
+    let end = match b {
+        None => 0.0
+        Brown(_, _, _) => 20.0
+        Fish(_) => math.PI
+    }
+    loop i in 1..2001 {
+        let r = end * i as f64 / 2000.0
+        if outward(b, r) { continue }
+        var (lo, hi) = (r - end / 2000.0, r)
+        loop _ in 0..50 {
+            let m = (lo + hi) * 0.5
+            if outward(b, m) { lo = m } else { hi = m }
+        }
+        out.most = lo
+        return out
+    }
+    if end == math.PI { out.most = end }
+    return out
+}
+
+/// The pixel at which something is seen that is so far to the right, above and ahead (`Pose.seen`). Null for what this lens
+/// cannot see.
+up fn Camera.pixel(c: *Camera, v: [3]f64) -> ?[2]f64 {
+    var at = [0.0; 2]
+    match c.bend {
+        Fish(k) => {
+            let side = math.hypot(v.x, v.y)
+            let a = math.atan2(side, v.z)
+            if !(a <= c.most) { return null }
+            // Straight ahead, as an angle is to its sine there.
+            let far = if side > 0.0 { fish(k, a).0 / side } else { 1.0 / v.z }
+            if !math.is_finite(far) { return null }
+            at = [v.x, -v.y] * far
+        }
+        None => {
+            if !(v.z > 0.0) { return null }
+            at = [v.x, -v.y] / v.z
+        }
+        Brown(top, low, p) => {
+            if !(v.z > 0.0) { return null }
+            let u = [v.x, -v.y] / v.z
+            let q = math.dot(u, u)
+            if !(math.sqrt(q) <= c.most) { return null }
+            let m = radial(top, low, q).0
+            let xy = 2.0 * u.x * u.y
+            at = u * m + [p.x * xy + p.y * (q + 2.0 * u.x * u.x), p.x * (q + 2.0 * u.y * u.y) + p.y * xy]
+        }
+    }
+    return at * c.focal + c.middle
+}
+
+/// Which way what is at a pixel lies: to the right, above and ahead, one long. Null for a pixel that nothing is seen at.
+up fn Camera.way(c: *Camera, pixel: [2]f64) -> ?[3]f64 {
+    let at = (pixel - c.middle) / c.focal
+    if !math.all(math.is_finite(at)) { return null }
+    match c.bend {
+        None => { return math.normalize([at.x, -at.y, 1.0]) }
+        Fish(k) => {
+            let far = math.norm(at)
+            if far == 0.0 { return [0.0, 0.0, 1.0] }
+            if far > fish(k, c.most).0 { return null }
+            // Between a too small angle and one too large.
+            var (lo, hi) = (0.0, c.most)
+            var a = math.min(far, c.most * 0.999)
+            loop _ in 0..60 {
+                let (f, d) = fish(k, a)
+                if f > far { hi = a } else { lo = a }
+                let to = a - (f - far) / d
+                let next = if to > lo && to < hi { to } else { (lo + hi) * 0.5 }
+                if math.abs(next - a) < 1e-15 { break }
+                a = next
+            }
+            let (s, z) = math.sin_cos(a)
+            return [at.x / far * s, -at.y / far * s, z]
+        }
+        Brown(top, low, p) => {
+            var u = at
+            loop i in 0..60 {
+                let q = math.dot(u, u)
+                let (m, d) = radial(top, low, q)
+                let xy = 2.0 * u.x * u.y
+                let miss = u * m + [p.x * xy + p.y * (q + 2.0 * u.x * u.x), p.x * (q + 2.0 * u.y * u.y) + p.y * xy] - at
+                let cross = xy * d + 2.0 * (p.x * u.x + p.y * u.y)
+                let a = m + 2.0 * u.x * u.x * d + 2.0 * p.x * u.y + 6.0 * p.y * u.x
+                let b = m + 2.0 * u.y * u.y * d + 6.0 * p.x * u.y + 2.0 * p.y * u.x
+                let det = a * b - cross * cross
+                if !(det > 1e-12) { return null }
+                let by = [b * miss.x - cross * miss.y, a * miss.y - cross * miss.x] / det
+                u -= by
+                if math.dot(by, by) < 1e-28 * (1.0 + math.dot(u, u)) {
+                    return if math.norm(u) <= c.most { math.normalize([u.x, -u.y, 1.0]) } else { null }
+                }
+            }
+            return null
+        }
+    }
+}
+
+/// A lens that sees all that this camera has on a picture of `size` pixels, and how many times as wide as high its own picture
+/// must be: draw with it, bend that, and no edge is empty. Null where a flat picture cannot hold it: a fish eye that sees to
+/// the side.
+up fn Camera.around(c: *Camera, size: [2]f64) -> ?(lens.Lens, f64) {
+    var (lo, hi) = ([math.INF; 2], [-math.INF; 2])
+    loop i in 0..257 {
+        let t = i as f64 / 256.0
+        loop p in [[t, 0.0], [t, 1.0], [0.0, t], [1.0, t]][..] {
+            let v = c.way(p * size)
+            if v == null || !(v.z > 0.01) { return null }
+            lo = math.min(lo, v.xy / v.z)
+            hi = math.max(hi, v.xy / v.z)
+        }
+    }
+    let whole = hi - lo
+    var out = lens.high(math.atan(whole.y * 0.5) * 2.0)
+    out.planned = whole.x / whole.y
+    out.shift = (lo + hi) * 0.5 / whole
+    return (out, whole.x / whole.y)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test let SIZE = [1280.0, 720.0]
+
+test "there and back, for each kind" {
+    let all = [
+        Camera.of([900.0, 890.0], [650.0, 350.0], Bend.None),
+        Camera.of([900.0, 890.0], [650.0, 350.0], Bend.Brown([-0.28, 0.09, -0.01], [0.0; 3], [0.001, -0.0007])),
+        Camera.of([900.0, 890.0], [650.0, 350.0], Bend.Brown([0.12, -0.02, 0.0], [0.05, 0.01, 0.002], [0.0, 0.0])),
+        Camera.of([330.0, 330.0], [640.0, 360.0], Bend.Fish([0.02, -0.006, 0.001, -0.00005])),
+    ]
+    loop i in 0..4 {
+        let c = &all[i]
+        loop x in 0..17 {
+            loop y in 0..10 {
+                let p = [x as f64 * 80.0, y as f64 * 80.0]
+                let v = c.way(p)
+                if v == null { panic("nothing there") }
+                let q = c.pixel(v * 7.0)
+                if q == null { panic("not seen") }
+                assert(math.distance(p, q) < 1e-8)
+            }
+        }
+        let r = c.around(SIZE)
+        if i == 3 { assert(r == null) } else {
+            if r == null { panic("none") }
+            let e = r.0.edges(r.1)
+            let v = c.way([0.0, 0.0])
+            if v == null { panic("none") }
+            assert(v.x / v.z >= e[0] - 1e-12 && v.y / v.z <= e[3] + 1e-12)
+        }
+    }
+}
+
+test "OpenCV's own numbers, and where the curve turns back" {
+    let c = Camera.of([500.0, 500.0], [320.0, 240.0], Bend.Brown([-0.2, 0.05, 0.0], [0.0; 3], [0.01, 0.02]))
+    // By its formula, by hand: x = 0.4, y = 0.2 (down), r2 = 0.2, along 0.962; sideways 0.0016 + 0.0104 and 0.0028 + 0.0032.
+    let p = c.pixel([0.8, -0.4, 2.0])
+    if p == null { panic("not seen") }
+    assert(math.distance(p, [320.0 + 500.0 * (0.4 * 0.962 + 0.012), 240.0 + 500.0 * (0.2 * 0.962 + 0.006)]) < 1e-9)
+    // 1 - 0.6 r2 has no root with 0.25 r4 added; without that it turns back at 1.29.
+    let d = Camera.of([500.0, 500.0], [320.0, 240.0], Bend.Brown([-0.2, 0.0, 0.0], [0.0; 3], [0.0; 2]))
+    assert(math.abs(d.most - math.sqrt(1.0 / 0.6)) < 1e-9 && d.pixel([2.0, 0.0, 1.0]) == null && d.way([9000.0, 0.0]) == null)
+    assert(d.pixel([0.0, 0.0, -1.0]) == null && d.pixel([math.NAN, 0.0, 1.0]) == null)
+}

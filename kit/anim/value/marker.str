@@ -1,0 +1,252 @@
+//! Moments and spans with names, on anything that has a time: a foot comes down, a door may be cut short, a sound begins.
+//!
+//!     loop e in marker.passed(marks, went) { if e.what == marker.What.Began && e.marker.name == "step" { ... } }
+//!
+//! `went` is a step of time (`value.Cursor.step`). What it passed is walked over, in the order it was passed, and nothing is
+//! stored: however many rounds a long step made, none is lost, and each is met once however time is cut up.
+//!
+//! A span is on from its beginning until just before its end, and `Began` and `Ended` are told where that changes: so they
+//! always come in turn, also where time turns back upon its very edge. `On` without a `Began` before it is a span in whose
+//! middle the time was put.
+
+use std.math
+use kit.anim.value
+
+up type Marker = {
+    name: str,
+    /// Seconds from the beginning of what it is on.
+    at: f64,
+    /// How long it lasts; 0 for a moment.
+    long: f64 = 0.0,
+    /// A number of the caller's: how loud, how strong.
+    number: f64 = 0.0,
+}
+
+up type What: u8 =
+    /// A moment was passed.
+    | Moment
+    /// A span was left.
+    | Ended
+    /// A span was come into. Backward that is by its end.
+    | Began
+    /// A span was on all through the step.
+    | On
+
+up type Event = {
+    marker: *Marker,
+    /// Which of the markers it is.
+    index: i64,
+    what: What,
+    /// When it was, as `Step.from` and `to` count. For `On` the step's end.
+    time: f64,
+}
+
+/// What one step passed; `next` gives one after another.
+up type Passed = {
+    markers: []Marker,
+    step: value.Step,
+    // The last that was given, by its time and its place among those of one time.
+    time: f64,
+    order: i64,
+    // The next to be looked at for `On`, once all others are given.
+    rest: i64 = 0,
+}
+
+/// The first that cannot be: whose numbers are none, or that is not all within 0 to `long`. Null if all is well.
+up fn wrong(markers: []Marker, long: f64) -> ?i64 {
+    loop i, m in markers { if !(m.at >= 0.0 && m.long >= 0.0 && m.at + m.long <= long) || !math.is_finite(m.number) { return i } }
+    return null
+}
+
+up fn passed(markers: []Marker, step: value.Step) -> Passed {
+    return Passed { markers, step, time: if step.to >= step.from { -math.INF } else { math.INF }, order: -1 }
+}
+
+// How long until all is as it was, 0 for never.
+fn round_of(s: *value.Step) -> f64 {
+    if !(s.long > 0.0) { return 0.0 }
+    return match s.wrap { Once => 0.0 Round => s.long Back => s.long * 2.0 }
+}
+
+// When in the step a moment comes that comes at `first` and in every `round` again: the first time at or after `after`, or
+// `beyond` it, the way the step goes. `opens` is whether it may be where the first step of all begins.
+fn comes(s: *value.Step, first: f64, round: f64, after: f64, beyond: bool, opens: bool, span: bool) -> ?f64 {
+    let forward = s.to >= s.from
+    let near = if round > 0.0 { math.floor((math.clamp(after, math.min(s.from, s.to), math.max(s.from, s.to)) - first) / round) } else { 0.0 }
+    loop k in 0..(if round > 0.0 { 4 } else { 1 }) {
+        let t = if round > 0.0 { first + (near + if forward { k as f64 - 1.0 } else { 2.0 - k as f64 }) * round } else { first }
+        // Backward a span changes as its edge is left behind, and a moment as it is come to.
+        let within = if t == s.from && s.first { opens }
+            else if forward { t > s.from && t <= s.to }
+            else if span { t <= s.from && t > s.to }
+            else { t < s.from && t >= s.to }
+        if within && (if forward { t > after } else { t < after } || t == after && !beyond) { return t }
+    }
+    return null
+}
+
+/// The next that was passed, or null when there is no more.
+up fn Passed.next(p: *Passed) -> ?Event {
+    let s = &p.step
+    let forward = s.to >= s.from
+    let round = round_of(s)
+    let ways = if round > 0.0 && s.wrap == value.Wrap.Back { 2 } else { 1 }
+    var best: ?Event = null
+    var time = 0.0
+    var order = 0
+    loop i, m in p.markers {
+        // Both ends of a span; a moment has one. By `Back` each comes there and back, and in between the ends change places.
+        loop end in 0..(if m.long > 0.0 { 2 } else { 1 }) {
+            loop way in 0..ways {
+                let on = if end == 0 { m.at } else { m.at + m.long }
+                // Where it turns there is one moment, not two.
+                if way == 1 && m.long == 0.0 && (on == 0.0 || on == s.long) { continue }
+                let what = if m.long == 0.0 { What.Moment } else if (end == 0) == ((way == 0) == forward) { What.Began } else { What.Ended }
+                // At one time spans end before others begin.
+                let rank = (what as i64 * p.markers.len + i) * 2 + way
+                // Nothing ends as it all begins, and what is at the end of a round is not at the beginning of the first.
+                let opens = what != What.Ended && !(m.long == 0.0 && s.wrap == value.Wrap.Round && on == if forward { s.long } else { 0.0 })
+                let t = comes(s, if way == 0 { on } else { round - on }, round, p.time, rank <= p.order, opens, m.long > 0.0)
+                if t == null { continue }
+                if best == null || t == time && rank < order || (if forward { t < time } else { t > time }) {
+                    best = Event { marker: &p.markers[i], index: i, what, time: t }
+                    time = t
+                    order = rank
+                }
+            }
+        }
+    }
+    if best != null {
+        p.time = time
+        p.order = order
+        return best
+    }
+    // Then the spans that it is in and of which it passed no end.
+    let here = s.wrap.place(s.to, s.long)
+    let back = ways == 2 && value.Wrap.Round.place(s.to, round) >= s.long
+    loop {
+        if p.rest >= p.markers.len { return null }
+        let m = &p.markers[p.rest]
+        p.rest += 1
+        let end = m.at + m.long
+        if m.long == 0.0 || !(if back { here > m.at && here <= end } else { here >= m.at && here < end }) { continue }
+        var met = false
+        loop on in [m.at, end][..] {
+            loop way in 0..ways {
+                if comes(s, if way == 0 { on } else { round - on }, round, if forward { -math.INF } else { math.INF }, false, true, true) != null { met = true }
+            }
+        }
+        if !met { return Event { marker: m, index: p.rest - 1, what: What.On, time: s.to } }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+
+test let MARKS = [Marker { name: "start", at: 0.0 }, Marker { name: "left", at: 0.25 }, Marker { name: "right", at: 0.75 }, Marker { name: "open", at: 0.5, long: 0.25 }, Marker { name: "end", at: 1.0 }]
+
+// All that a step passes, a letter each: moments small, spans in, on and out.
+test fn told(out: []u8, step: value.Step) -> str {
+    var p = passed(MARKS[..], step)
+    var n = 0
+    var last = step.from
+    loop {
+        let e = p.next()
+        if e == null { break }
+        out[n] = match e.what { Moment => e.marker.name[0] Began => '<' Ended => '>' On => '=' }
+        n += 1
+        assert(if step.to >= step.from { e.time >= last && e.time <= step.to } else { e.time <= last && e.time >= step.to })
+        last = e.time
+    }
+    return out[0..n] as str
+}
+
+test "moments and spans, in order, over rounds, there and back" {
+    var room: [256]u8 = [0; 256]
+    var c = value.Cursor { long: 1.0 }
+    assert(told(room[..], c.step(0.25)) == "sl")
+    assert(told(room[..], c.step(0.3)) == "<")
+    assert(told(room[..], c.step(0.1)) == "=")
+    assert(told(room[..], c.step(0.1)) == "r>")
+    assert(told(room[..], c.step(9.0)) == "e")
+    assert(told(room[..], c.step(9.0)) == "")
+    c.speed = -1.0
+    assert(told(room[..], c.step(9.0)) == "r<>ls")
+    // Two rounds and a half in one step. The end is the beginning, and both are met.
+    c = value.Cursor { long: 1.0, wrap: value.Wrap.Round }
+    assert(told(room[..], c.step(2.5)) == "sl<r>sel<r>sel<")
+    c = value.Cursor { long: 1.0, wrap: value.Wrap.Back }
+    assert(told(room[..], c.step(2.5)) == "sl<r>er<>lsl<")
+    c.speed = -1.0
+    assert(told(room[..], c.step(0.6)) == ">ls")
+    c.speed = 1.0
+    assert(told(room[..], c.step(0.8)) == "sl<" && told(room[..], c.step(0.0)) == "=")
+    c = value.Cursor { long: 1.0, wrap: value.Wrap.Round, speed: -1.0, time: 1.0 }
+    assert(told(room[..], c.step(1.0)) == "er<>lse")
+}
+
+test "each is met once, however time is cut up" {
+    var r = rand.Rng.new(7)
+    loop i in 0..300 {
+        let wrap = [value.Wrap.Once, value.Wrap.Round, value.Wrap.Back][i % 3]
+        let speed = if i % 2 == 0 { 1.0 } else { -1.0 }
+        var whole = value.Cursor { long: 1.0, wrap, speed, time: r.next_f64() * 4.0 }
+        var parts = whole
+        var (n, m) = (0, 0)
+        var p = passed(MARKS[..], whole.step(3.0))
+        loop {
+            let e = p.next()
+            if e == null { break }
+            if e.what != What.On { n += 1 }
+        }
+        var left = 3.0
+        loop {
+            if left <= 0.0 { break }
+            let dt = math.min(left, r.next_f64() * 0.2)
+            left -= dt
+            var q = passed(MARKS[..], parts.step(dt))
+            loop {
+                let e = q.next()
+                if e == null { break }
+                if e.what != What.On { m += 1 }
+            }
+        }
+        assert(n == m && n > (if i % 3 == 0 { -1 } else { 10 }))
+    }
+}
+
+test "a span begins and ends in turn, whichever way time goes" {
+    var r = rand.Rng.new(8)
+    let marks = [Marker { name: "a", at: 0.25, long: 0.5 }, Marker { name: "b", at: 0.0, long: 0.25 }, Marker { name: "c", at: 0.75, long: 0.25 }]
+    loop i in 0..60 {
+        var c = value.Cursor { long: 1.0, wrap: [value.Wrap.Once, value.Wrap.Round, value.Wrap.Back][i % 3] }
+        var on = [false; 3]
+        loop _ in 0..200 {
+            // Steps that often end on an edge.
+            c.speed = (r.next_u64() % 13) as f64 - 6.0
+            var p = passed(marks[..], c.step(0.125))
+            loop {
+                let e = p.next()
+                if e == null { break }
+                match e.what {
+                    Began => { assert(!on[e.index]) on[e.index] = true }
+                    Ended => { assert(on[e.index]) on[e.index] = false }
+                    On => { assert(on[e.index]) }
+                    Moment => { assert(false) }
+                }
+            }
+            // One of the three is always on, and at the end of what goes once, none.
+            let n = (on[0] as i64) + on[1] as i64 + on[2] as i64
+            assert(n == if c.wrap == value.Wrap.Once && c.at() == 1.0 { 0 } else { 1 })
+        }
+    }
+}
+
+test "what cannot be is found" {
+    assert(wrong(MARKS[..], 1.0) == null)
+    let w = wrong(MARKS[..], 0.9)
+    assert(w != null && w == 4)
+}

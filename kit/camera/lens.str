@@ -1,0 +1,203 @@
+//! What a camera sees of the world before it: how wide, from where to where, with perspective or without.
+//!
+//!     var l = lens.high(1.0)                      // an angle from bottom to top, in radians
+//!     let sniper = l.zoomed(4.0)                  // everything four times as large
+//!     let plan = lens.flat(20.0)                  // no perspective, 20 metres from bottom to top
+//!
+//! **An angle is no size**: half of it does not make things twice as large. What is mixed or multiplied here is the
+//! size of what is seen a metre ahead. Focal lengths and film are in `kit.camera.lens.film`.
+
+use std.math
+use kit.math.view
+
+/// `Deep` has perspective. `Flat` has none, and shows so many of the world's lengths from bottom to top.
+up type Kind = | Deep | Flat(f64)
+
+/// What stays as it was planned on a screen of another shape.
+up type Keep: u8 =
+    /// What is seen from bottom to top: a wider screen shows more at the sides.
+    | High
+    /// What is seen from side to side, as on a screen of the shape `planned`.
+    | Wide
+    /// All that a screen of the shape `planned` shows, and more on one of the two ways.
+    | All
+
+up type Lens = {
+    /// The angle from bottom to top, in radians. `Flat` does without.
+    field: f64 = 0.9599310885968813,
+    /// Nothing nearer than this is seen, in the world's lengths. Above 0; `Flat` allows less.
+    near: f64 = 0.1,
+    /// Nor further than this. For `Flat`, which cannot go on for ever, infinity is taken as 10,000 times its height.
+    far: f64 = math.INF,
+    kind: Kind = Kind.Deep,
+    keep: Keep = Keep.High,
+    /// How many times as wide as high the screen is that `field` was chosen on, where `keep` is not `High`.
+    planned: f64 = 1.7777777777777777,
+    /// The picture moved without turning, in parts of its own width and height: with `[0.0, 0.5]` what was at the upper
+    /// edge is in the middle. Upright walls stay upright.
+    shift: [2]f64 = [0.0; 2],
+}
+
+/// With perspective, `angle` radians from bottom to top.
+up fn high(angle: f64) -> Lens { return Lens { field: angle } }
+
+/// With perspective, `angle` radians from side to side on a screen `wide` times as wide as high.
+up fn wide(angle: f64, wide: f64) -> Lens { return Lens { field: view.fov_from_width(angle, wide), keep: Keep.Wide, planned: wide } }
+
+/// Without perspective, `height` of the world's lengths from bottom to top.
+up fn flat(height: f64) -> Lens { return Lens { kind: Kind.Flat(height), near: 0.0 } }
+
+/// Whether it can show anything: finite, above 0, and an angle below a half turn.
+up fn Lens.sound(l: *Lens) -> bool {
+    let size = match l.kind {
+        Deep => l.field > 0.0 && l.field < math.PI && l.near > 0.0
+        Flat(h) => h > 0.0 && math.is_finite(h) && math.is_finite(l.near)
+    }
+    return size && l.far > l.near && l.planned > 0.0 && math.is_finite(l.planned) && math.all(math.is_finite(l.shift))
+}
+
+/// How much is seen from the middle to the upper edge, a length of 1 ahead (`Flat`: anywhere), on a screen `wide`
+/// times as wide as high, but for `shift`.
+up fn Lens.half(l: *Lens, wide: f64) -> f64 {
+    let h = match l.kind {
+        Deep => math.tan(l.field * 0.5)
+        Flat(high) => high * 0.5
+    }
+    return match l.keep {
+        High => h
+        Wide => h * l.planned / wide
+        All => h * math.max(1.0, l.planned / wide)
+    }
+}
+
+/// The edges of what is seen a length of 1 ahead (`Flat`: anywhere): left, right, bottom and top.
+up fn Lens.edges(l: *Lens, wide: f64) -> [4]f64 {
+    let h = l.half(wide)
+    let w = h * wide
+    return [w * (l.shift.x * 2.0 - 1.0), w * (l.shift.x * 2.0 + 1.0), h * (l.shift.y * 2.0 - 1.0), h * (l.shift.y * 2.0 + 1.0)]
+}
+
+/// The matrix from what the eye sees to the screen (`kit.math.view`).
+up fn Lens.matrix(l: *Lens, clip: view.Clip, wide: f64) -> [4][4]f64 {
+    let e = l.edges(wide)
+    if l.kind == Kind.Deep {
+        return view.off_centre(clip, e[0] * l.near, e[1] * l.near, e[2] * l.near, e[3] * l.near, l.near, l.far)
+    }
+    return view.orthographic(clip, e[0], e[1], e[2], e[3], l.near, if math.is_inf(l.far) { l.near + (e[3] - e[2]) * 10000.0 } else { l.far })
+}
+
+/// All that is seen `by` times as large.
+up fn Lens.zoomed(l: Lens, by: f64) -> Lens {
+    var out = l
+    match l.kind {
+        Deep => { out.field = math.atan(math.tan(l.field * 0.5) / by) * 2.0 }
+        Flat(h) => { out.kind = Kind.Flat(h / by) }
+    }
+    return out
+}
+
+/// As it is on a screen `wide` times as wide as high, with nothing left to `keep`.
+up fn Lens.for_screen(l: Lens, wide: f64) -> Lens {
+    var out = l
+    let h = l.half(wide)
+    match l.kind {
+        Deep => { out.field = math.atan(h) * 2.0 }
+        Flat(_) => { out.kind = Kind.Flat(h * 2.0) }
+    }
+    out.keep = Keep.High
+    out.planned = wide
+    return out
+}
+
+/// `share` of the way from `a` to `b` by shares and not by differences: from 1 to 4 it is at 2 halfway.
+up fn grown(a: f64, b: f64, share: f64) -> f64 { return if a == b { a } else { a * math.pow(b / a, share) } }
+
+/// `share` of the way from this one, at 0, to another, at 1, things growing on the screen evenly. Both of one kind and one
+/// `keep`, or it leaps halfway: from perspective to none is `Pose.mix`'s.
+up fn Lens.mix(a: Lens, b: Lens, share: f64) -> Lens {
+    if a == b { return a }
+    let s = math.clamp(share, 0.0, 1.0)
+    var out = if s < 0.5 { a } else { b }
+    out.near = a.near * (1.0 - s) + b.near * s
+    out.far = if math.is_inf(a.far) || math.is_inf(b.far) { math.max(a.far, b.far) } else { a.far * (1.0 - s) + b.far * s }
+    out.shift = a.shift * (1.0 - s) + b.shift * s
+    match (a.kind, b.kind) {
+        (Flat(x), Flat(y)) => { out.kind = Kind.Flat(grown(x, y, s)) }
+        _ => { out.field = if a.field == b.field { a.field } else { math.atan(grown(math.tan(a.field * 0.5), math.tan(b.field * 0.5), s)) * 2.0 } }
+    }
+    return out
+}
+
+/// What shows only the part of the picture from `lo` to `hi`, which count from 0 at the left and the top to 1, on the
+/// whole of a screen: a tile of a large picture, or a box that was drawn on the screen. `wide` is the whole's shape; the
+/// part's is `wide * (hi.x - lo.x) / (hi.y - lo.y)`.
+up fn Lens.part(l: Lens, wide: f64, lo: [2]f64, hi: [2]f64) -> Lens {
+    let size = hi - lo
+    var out = l.for_screen(wide).zoomed(1.0 / size.y)
+    out.planned = wide * size.x / size.y
+    let middle = (lo + hi) * 0.5 - 0.5
+    out.shift = (l.shift + [middle.x, -middle.y]) / size
+    return out
+}
+
+/// How far the furthest corner of the nearest plane is from the eye: a ball so large that touches no wall leaves none cut
+/// open.
+up fn Lens.reach_of_near(l: *Lens, wide: f64) -> f64 {
+    let e = l.edges(wide)
+    let (x, y) = (math.max(math.abs(e[0]), math.abs(e[1])), math.max(math.abs(e[2]), math.abs(e[3])))
+    return if l.kind == Kind.Deep { l.near * math.sqrt(1.0 + x * x + y * y) } else { math.sqrt(l.near * l.near + x * x + y * y) }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test fn close(a: [4][4]f64, b: [4][4]f64, most: f64) -> bool {
+    loop i in 0..4 { if !math.all(math.le(math.abs(a[i] - b[i]), most)) { return false } }
+    return true
+}
+
+test "the matrices are those of kit.math.view" {
+    loop clip in [view.VULKAN, view.VULKAN.reversed(), view.OPENGL][..] {
+        let l = high(1.1)
+        assert(close(l.matrix(clip, 1.6), view.perspective(clip, 1.1, 1.6, 0.1, math.INF), 1e-15))
+        var f = flat(8.0)
+        f.far = 50.0
+        assert(close(f.matrix(clip, 2.0), view.orthographic(clip, -8.0, 8.0, -4.0, 4.0, 0.0, 50.0), 1e-15))
+        assert(math.is_finite(flat(8.0).matrix(clip, 2.0)[2].z))
+    }
+}
+
+test "what is kept on another screen" {
+    let l = wide(1.5, 1.5)
+    loop shape in [0.5, 1.0, 1.5, 3.0][..] {
+        // From side to side it is always the angle that was asked for.
+        assert(math.abs(math.atan(l.edges(shape)[1]) * 2.0 - 1.5) < 1e-14)
+        var all = l
+        all.keep = Keep.All
+        let e = all.edges(shape)
+        assert(e[1] >= math.tan(0.75) - 1e-14 && e[3] >= math.tan(0.75) / 1.5 - 1e-14)
+        assert(close(l.for_screen(shape).matrix(view.VULKAN, shape), l.matrix(view.VULKAN, shape), 1e-14))
+    }
+}
+
+test "larger, and a part" {
+    let l = high(1.0)
+    assert(math.abs(l.zoomed(4.0).half(1.0) * 4.0 - l.half(1.0)) < 1e-15)
+    // Four tiles lie where the whole's quarters do.
+    let part = l.part(2.0, [0.5, 0.0], [1.0, 0.5])
+    let (e, whole) = (part.edges(2.0), l.edges(2.0))
+    assert(math.distance(e, [0.0, whole[1], 0.0, whole[3]]) < 1e-14)
+    let tall = flat(10.0).part(2.0, [0.0, 0.0], [0.25, 1.0])
+    assert(math.distance(tall.edges(0.5), [-10.0, -5.0, -5.0, 5.0]) < 1e-14)
+    assert(part.part(2.0, [0.0, 0.0], [1.0, 1.0]).edges(2.0) == e)
+}
+
+test "the ball about the nearest plane, and what is refused" {
+    let l = high(math.PI / 2.0)
+    assert(math.abs(l.reach_of_near(1.0) - 0.1 * math.sqrt(3.0)) < 1e-15)
+    assert(l.sound() && flat(3.0).sound() && !high(0.0).sound() && !high(math.NAN).sound() && !flat(math.INF).sound())
+    var odd = l
+    odd.near = 0.0
+    assert(!odd.sound())
+}

@@ -1,0 +1,627 @@
+//! What a physics engine needs to know of a character and what it gives back: bodies to move by a pose, and a pose that lies as
+//! bodies do.
+//!
+//!     var doll = try ragdoll.Ragdoll.new(alloc, &r, parts)      // `setup.bodies` makes the parts from a mesh
+//!     // Each frame, with the pose made and in the model:
+//!     doll.follow(&b, stand, dt, goals)                         // where each body is to be, and how it is held there
+//!     step_physics(goals, states)                               // the caller's, by any engine
+//!     doll.take(states, &b, stand)                              // what physics has is laid over the pose
+//!     doll.go(chest, ragdoll.Way.Limp, 0.0)                     // when something happens
+//!
+//! **Nothing here steps any physics.** Places, turns, speeds and limits are plain numbers, in the world and in the rig's
+//! lengths, and `hinges` says where a body hangs on another.
+//!
+//! Each part of the body goes one of three ways: it follows the pose, and its body is put where that is; it is driven to the
+//! pose by a force and gives way; or it hangs limp. **No change jumps.** What lets go has the speed that the pose gave it, and
+//! what takes hold goes from how it was seen last to the pose in `How.fade` seconds.
+//!
+//! **Getting up**: `stand` says where a character is to stand so that a pose lies as the bodies do, and how far off it is even
+//! so. Of the poses that clips to get up begin with, the nearest is the one.
+
+use std.math
+use std.mem
+use kit.math.quat
+use kit.math.trs
+use kit.anim.pose
+use kit.anim.rig
+use kit.anim.solve
+use kit.anim.solve.limit
+
+/// A capsule's radius and half of the length between its middles, along the body's own y; or half of a box's sides.
+up type Shape =
+    | Capsule(f32, f32)
+    | Box([3]f32)
+
+/// A body that a joint moves: where it is as the joint has it, and how the joint is limited.
+up type Part = { joint: rig.Joint, at: trs.Trs[f32], shape: Shape, mass: f32, limit: ?limit.Limit = null }
+
+/// A body in the world: its middle, its turn, and how fast both go, in radians a second for the turn.
+up type State = { at: [3]f64, turn: quat.Quat[f64], speed: [3]f64 = [0.0; 3], spin: [3]f64 = [0.0; 3] }
+
+/// Where a body is to be. One that is `held` is put there, and goes there as fast as is said. The others go by themselves;
+/// `force`, 0 to 1, is how much of what drives there are to turn it to `own`, its turn as the body has it that it hangs on.
+up type Goal = { state: State, own: quat.Quat[f64], held: bool, force: f32 }
+
+up type Way: u8 = | Follow | Force | Limp
+
+/// Where a body hangs: on which other, -1 for none, and the joint as each of the two has it. At rest both are one place and one
+/// turn. The turn from the first to the second is what the joint does; `Part.limit` counts it from its own rest
+/// (`Ragdoll.bent`).
+up type Hinge = { on: i64, there: trs.Trs[f32], here: trs.Trs[f32] }
+
+up type How = {
+    /// How long it takes from what physics had to the pose.
+    fade: f64 = 0.3,
+    /// How long a force needs to be whole again after a hit.
+    mend: f64 = 0.8,
+}
+
+type Link = { way: Way = Way.Follow, since: f64 = math.INF, force: f32 = 1.0, most: f32 = 1.0 }
+
+up type Ragdoll = {
+    how: How = How {},
+    parts: []Part,
+    hinges: []Hinge,
+    // How each goes; and for each joint the body it goes with, and whether it only stands between two bodies.
+    links: []Link,
+    by: []i32,
+    between: []bool,
+    // Where the bodies were to be last, and whether that is known.
+    was: []State,
+    known: bool = false,
+    // The pose that was seen last, and what of it was seen when a part took hold; with the joints of bodies in the world.
+    seen: pose.Pose,
+    left: pose.Pose,
+    seen_at: []trs.Trs[f64],
+    left_at: []trs.Trs[f64],
+    memory: *mem.Arena,
+}
+up fn Ragdoll.free(d: *Ragdoll) { rig.disown(d.memory) }
+
+fn wide(t: trs.Trs[f32]) -> trs.Trs[f64] {
+    return trs.Trs[f64] { at: t.at as [3]f64, turn: quat.Quat[f64] { x: t.turn.x as f64, y: t.turn.y as f64, z: t.turn.z as f64, w: t.turn.w as f64 }.normalize(), size: [1.0; 3] }
+}
+fn small(q: quat.Quat[f64]) -> quat.Quat[f32] { return quat.Quat[f32] { x: q.x as f32, y: q.y as f32, z: q.z as f32, w: q.w as f32 } }
+
+/// `parts` with a body before those that hang on it; which that is the rig says.
+up fn Ragdoll.new(alloc: mem.Allocator, r: *rig.Rig, parts: []Part) -> Ragdoll ! solve.SolveErr {
+    let m = rig.own(alloc)
+    var good = false
+    defer if !good { rig.disown(m) }
+    let n = r.count()
+    let (by, between, hinges) = (rig.many(m, n, -1 as i32), rig.many(m, n, false), rig.many(m, parts.len, Hinge { on: -1, there: trs.Trs.still[f32](), here: trs.Trs.still[f32]() }))
+    loop i, p in parts {
+        if !solve.has(r, p.joint) || by[p.joint as i64] >= 0 { return err(solve.SolveErr.NotUnder("")) }
+        by[p.joint as i64] = i as i32
+    }
+    let rest = fn(r: *rig.Rig, j: rig.Joint) -> trs.Trs[f32] {
+        let (at, turn) = solve.at_rest(r, j)
+        return trs.Trs[f32] { at, turn, size: [1.0; 3] }
+    }
+    loop i, p in parts {
+        // Up to the one it hangs on.
+        var j = r.parent[p.joint as i64] as i64
+        loop j >= 0 && (by[j] < 0 || between[j]) { j = r.parent[j] as i64 }
+        hinges[i].here = p.at.inverse()
+        if j < 0 { continue }
+        let on = by[j] as i64
+        if on >= i { return err(solve.SolveErr.NotUnder(r.names[p.joint as i64])) }
+        hinges[i].on = on
+        hinges[i].there = rest(r, parts[on].joint).mul(parts[on].at).inverse().mul(rest(r, p.joint))
+        j = r.parent[p.joint as i64] as i64
+        loop by[j] < 0 || between[j] {
+            by[j] = i as i32
+            between[j] = true
+            j = r.parent[j] as i64
+        }
+    }
+    // The others go with the one they stand in.
+    loop j in 0..n { if by[j] < 0 && r.parent[j] >= 0 { by[j] = by[r.parent[j] as i64] } }
+    let none = State { at: [0.0; 3], turn: quat.Quat.still[f64]() }
+    let still = trs.Trs.still[f64]()
+    good = true
+    return ok(Ragdoll {
+        parts: rig.kept(m, parts), hinges, links: rig.many(m, parts.len, Link {}), by, between, was: rig.many(m, parts.len, none), seen: pose.Pose.new(m, r), left: pose.Pose.new(m, r),
+        seen_at: rig.many(m, parts.len, still), left_at: rig.many(m, parts.len, still), memory: m,
+    })
+}
+
+/// The body of a joint, or that it goes with; -1 for one above them all.
+up fn Ragdoll.of(d: *Ragdoll, j: rig.Joint) -> i64 { return d.by[j as i64] as i64 }
+
+/// For a character that is put somewhere else: nothing has a speed from before.
+up fn Ragdoll.reset(d: *Ragdoll) {
+    d.known = false
+    loop i in 0..d.links.len { d.links[i].since = math.INF }
+}
+
+up fn Ragdoll.way(d: *Ragdoll, body: i64) -> Way { return d.links[body].way }
+
+/// A body goes this way from now on, and all that hangs on it. `force` is for `Way.Force`.
+up fn Ragdoll.go(d: *Ragdoll, body: i64, way: Way, force: f32) {
+    loop i in body..d.parts.len {
+        var over = i
+        loop over > body { over = d.hinges[over].on }
+        if over != body { continue }
+        let l = &d.links[i]
+        l.most = if way == Way.Force { math.clamp(force, 0.0, 1.0) } else if way == Way.Follow { 1.0 } else { 0.0 }
+        if l.way == Way.Follow || l.force > l.most { l.force = l.most }
+        if l.way == way { continue }
+        // From one that physics has to the other nothing is to be faded.
+        if l.way == Way.Follow || way == Way.Follow { l.since = 0.0 }
+        l.way = way
+        if way != Way.Follow { continue }
+        l.force = 1.0
+        d.left_at[i] = d.seen_at[i]
+        loop j, b in d.by { if b as i64 == i { d.left.set(j as rig.Joint, d.seen.get(j as rig.Joint)) } }
+    }
+}
+
+/// A blow: bodies that are held by force let go by so much, 0 to 1, and those they hang together with by half as much for each
+/// hinge between.
+up fn Ragdoll.hit(d: *Ragdoll, body: i64, much: f32) {
+    loop i in 0..d.parts.len {
+        // How many hinges there are between the two. The one further on in the list is never above the other.
+        var (a, b, far) = (i, body, 0)
+        loop a != b && a >= 0 && b >= 0 {
+            if a > b { a = d.hinges[a].on } else { b = d.hinges[b].on }
+            far += 1
+        }
+        if a != b { continue }
+        if d.links[i].way == Way.Force { d.links[i].force *= 1.0 - math.clamp(much, 0.0, 1.0) * math.exp2(-far as f32) }
+    }
+}
+
+fn eased(since: f64, long: f64) -> f32 {
+    let k = if long > 0.0 { math.clamp(since / long, 0.0, 1.0) } else { 1.0 }
+    return (k * k * (3.0 - 2.0 * k)) as f32
+}
+
+/// Before the physics: brings what has just taken hold nearer to the pose, and says for each body where it is to be.
+up fn Ragdoll.follow(d: *Ragdoll, b: *solve.Body, stand: trs.Trs[f64], dt: f64, goals: []Goal) {
+    var changed = false
+    loop i in 0..d.links.len {
+        let l = &d.links[i]
+        l.since += dt
+        if l.way == Way.Force { l.force = math.min(l.force + (if d.how.mend > 0.0 { dt / d.how.mend } else { 1.0 }) as f32, l.most) }
+        changed = changed || l.way == Way.Follow && l.since < d.how.fade
+    }
+    if changed {
+        let own = stand.inverse()
+        loop j, i in d.by {
+            if i < 0 || d.links[i as i64].way != Way.Follow || d.links[i as i64].since >= d.how.fade { continue }
+            let k = eased(d.links[i as i64].since, d.how.fade)
+            let joint = j as rig.Joint
+            if d.hinges[i as i64].on < 0 && d.parts[i as i64].joint == joint {
+                // One that hangs on nothing goes back through the world.
+                let was = own.mul(d.left_at[i as i64])
+                let (at, turn) = (b.at(joint), b.turn_of(joint))
+                b.move(joint, (was.at as [3]f32) * (1.0 - k) + at * k)
+                b.put(joint, small(was.turn).slerp(turn, k).normalize())
+                continue
+            }
+            var t = b.pose.get(joint)
+            t.turn = d.left.get(joint).turn.slerp(t.turn, k).normalize()
+            b.pose.set(joint, t)
+            b.model.refresh(b.rig, b.pose, joint)
+        }
+    }
+    loop i, p in d.parts {
+        let there = stand.mul(wide(trs.Trs[f32] { at: b.at(p.joint) + b.turn_of(p.joint).rotate(p.at.at), turn: b.turn_of(p.joint).mul(p.at.turn), size: [1.0; 3] }))
+        var s = State { at: there.at, turn: there.turn.normalize() }
+        if d.known && dt > 0.0 {
+            s.speed = (s.at - d.was[i].at) / dt
+            s.spin = s.turn.mul(d.was[i].turn.conj()).log() / dt
+        }
+        d.was[i] = s
+        let on = d.hinges[i].on
+        goals[i] = Goal { state: s, own: if on < 0 { s.turn } else { d.was[on].turn.conj().mul(s.turn) }, held: d.links[i].way == Way.Follow, force: d.links[i].force }
+    }
+    d.known = true
+}
+
+// How a joint is turned in the model that is turned so in the one above it.
+fn turned_on(m: *pose.Model, above: i64, own: quat.Quat[f32]) -> quat.Quat[f32] { return m.turn[above].mul(if m.mirrored { pose.mirrored(own, m.flips[above]) } else { own }) }
+
+/// After the physics: lays the bodies that it has over the pose. Bones keep their lengths, whatever hinges gave: only a body
+/// that hangs on nothing has its place from there.
+up fn Ragdoll.take(d: *Ragdoll, states: []State, b: *solve.Body, stand: trs.Trs[f64]) {
+    let own = stand.inverse()
+    // From the root out, each by how the one above it has come to be turned; the places after that, all at once.
+    let turns = b.model.turn
+    var from = -1
+    loop j, i in d.by {
+        let joint = j as rig.Joint
+        let above = b.rig.parent[j] as i64
+        if i < 0 || d.links[i as i64].way == Way.Follow {
+            if from >= 0 && above >= 0 { turns[j] = turned_on(b.model, above, rig.turn_of(b.pose.joints, joint)) }
+            continue
+        }
+        if from < 0 { from = j }
+        let p = &d.parts[i as i64]
+        if p.joint == joint {
+            let s = &states[i as i64]
+            let t = own.mul(trs.Trs[f64] { at: s.at, turn: s.turn, size: [1.0; 3] }).mul(wide(p.at.inverse()))
+            if d.hinges[i as i64].on < 0 {
+                var root = b.pose.get(joint)
+                root.at = b.model.place_in_parent(b.rig, joint, t.at as [3]f32)
+                b.pose.set(joint, root)
+            }
+            turns[j] = small(t.turn).normalize()
+            rig.put_turn(b.pose.joints, joint, b.model.turn_in_parent(b.rig, joint, turns[j]))
+            continue
+        }
+        if d.between[j] {
+            // What stands between two bodies comes to rest, where the hinge is.
+            let to = rig.turn_of(b.pose.joints, joint).slerp(rig.turn_of(b.rig.rest, joint), eased(d.links[i as i64].since, d.how.fade)).normalize()
+            rig.put_turn(b.pose.joints, joint, to)
+        }
+        if above >= 0 { turns[j] = turned_on(b.model, above, rig.turn_of(b.pose.joints, joint)) }
+    }
+    if from >= 0 { b.renew() }
+    d.seen.copy(b.pose)
+    loop i, p in d.parts { d.seen_at[i] = stand.mul(wide(trs.Trs[f32] { at: b.at(p.joint), turn: b.turn_of(p.joint), size: [1.0; 3] })) }
+}
+
+/// How a joint is turned in the one above it by where two bodies are: the one it hangs on, and its own. What `Part.limit`
+/// clamps.
+up fn Ragdoll.bent(d: *Ragdoll, r: *rig.Rig, body: i64, on: quat.Quat[f64], own: quat.Quat[f64]) -> quat.Quat[f32] {
+    let h = &d.hinges[body]
+    let by = on.mul(wide(h.there).turn).conj().mul(own.mul(wide(h.here).turn))
+    return rig.turn_of(r.rest, d.parts[body].joint).mul(small(by)).normalize()
+}
+
+/// Where a character is to stand, upright, so that the pose that `b` has lies as the bodies do, and how far they are from it
+/// even so, in the mean by their masses. How high is as the bodies are; the ground may say it better.
+up fn Ragdoll.stand(d: *Ragdoll, states: []State, b: *solve.Body) -> (trs.Trs[f64], f64) {
+    let above = b.rig.axes.above.unit[f64]()
+    let place = fn(p: *Part, b: *solve.Body) -> [3]f64 { return (b.at(p.joint) + b.turn_of(p.joint).rotate(p.at.at)) as [3]f64 }
+    var (mass, here, there) = (0.0, [0.0; 3], [0.0; 3])
+    loop i in 0..d.parts.len {
+        let p = &d.parts[i]
+        mass += p.mass as f64
+        here += place(p, b) * p.mass as f64
+        there += states[i].at * p.mass as f64
+    }
+    here /= mass
+    there /= mass
+    // About the way up the turn that brings all of them nearest.
+    var (along, across) = (0.0, 0.0)
+    loop i in 0..d.parts.len {
+        let p = &d.parts[i]
+        let (x, y) = (place(p, b) - here, states[i].at - there)
+        along += (math.dot(x, y) - math.dot(x, above) * math.dot(y, above)) * p.mass as f64
+        across += math.dot(math.cross(x, y), above) * p.mass as f64
+    }
+    let turn = quat.Quat.about(above, math.atan2(across, along))
+    let out = trs.Trs[f64] { at: there - turn.rotate(here), turn, size: [1.0; 3] }
+    var off = 0.0
+    loop i in 0..d.parts.len {
+        let p = &d.parts[i]
+        let v = out.apply(place(p, b)) - states[i].at
+        off += math.dot(v, v) * p.mass as f64 / mass
+    }
+    return (out, math.sqrt(off))
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use kit.math.axes
+test use kit.anim.clip
+test use kit.anim.clip.build
+test use kit.anim.matching
+test use kit.anim.matching.database
+test use kit.tests.anim_stage as stage
+
+test let JOINTS: [15]i64 = [0, 2, 4, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+// Which joint, or which place from it, each bone goes to.
+test fn end_of(s: *stage.Stage, j: i64) -> [3]f32 {
+    let at = fn(s: *stage.Stage, j: i64) -> [3]f32 { return solve.at_rest(&s.rig, j as i32 as rig.Joint).0 }
+    return match j { 0 => at(s, 1) 2 => at(s, 3) 4 => at(s, 4) + [0.0, 0.18, 0.0] 8 => at(s, 8) + [0.15, 0.0, 0.0] 12 => at(s, 12) - [0.15, 0.0, 0.0] 15 | 18 => at(s, j) + [0.0, -0.03, 0.15] _ => at(s, j + 1) }
+}
+test fn parts_of(m: *mem.Arena, s: *stage.Stage) -> []Part {
+    let out = rig.many(m, 15, Part { joint: 0, at: trs.Trs.still[f32](), shape: Shape.Capsule(0.05, 0.1), mass: 3.0 })
+    loop i, j in JOINTS[..] {
+        let (at, turn) = solve.at_rest(&s.rig, j as i32 as rig.Joint)
+        let (own, end) = (turn.conj(), end_of(s, j))
+        let v = own.rotate(end - at)
+        let thick: f32 = if i < 2 { 0.11 } else if i == 2 { 0.09 } else { 0.045 }
+        out[i].joint = j as i32 as rig.Joint
+        out[i].at = trs.Trs[f32] { at: v * 0.5, turn: quat.Quat.between([0.0 as f32, 1.0, 0.0], math.normalize(v)), size: [1.0; 3] }
+        out[i].shape = Shape.Capsule(thick, math.max(math.norm(v) * 0.5 - thick * 0.5, 0.0))
+        out[i].mass = if i < 2 { 18.0 } else { 3.0 }
+        if i > 0 { out[i].limit = limit.Limit.cone(rig.turn_of(s.rig.rest, out[i].joint), v, 0.9, [-0.5, 0.5]) }
+    }
+    return out
+}
+
+// As little physics as does: bodies that hang together, fall, and lie on the ground at 0.
+test fn physics(d: *Ragdoll, r: *rig.Rig, goals: []Goal, all: []State, dt: f64) {
+    let (steps, h) = (12, dt / 12.0)
+    var old: [15]State = [State { at: [0.0; 3], turn: quat.Quat.still[f64]() }; 15]
+    let from = [all[0], all[1], all[2], all[3], all[4], all[5], all[6], all[7], all[8], all[9], all[10], all[11], all[12], all[13], all[14]]
+    // A push at a point of a body, and how light it is there.
+    let light = fn(p: *Part, held: bool, arm: [3]f64, way: [3]f64) -> f64 {
+        if held { return 0.0 }
+        let c = math.cross(arm, way)
+        return (1.0 + math.dot(c, c) / 0.02) / p.mass as f64
+    }
+    let push = fn(s: *State, p: *Part, held: bool, arm: [3]f64, by: [3]f64) {
+        if held { return }
+        s.at += by / p.mass as f64
+        s.turn = quat.Quat.exp(math.cross(arm, by) / (0.02 * p.mass as f64)).mul(s.turn).normalize()
+    }
+    loop step in 0..steps {
+        loop i in 0..all.len {
+            old[i] = all[i]
+            let (g, s) = (&goals[i], &all[i])
+            if g.held {
+                let k = (step + 1) as f64 / steps as f64
+                s.at = from[i].at + (g.state.at - from[i].at) * k
+                s.turn = from[i].turn.slerp(g.state.turn, k)
+                continue
+            }
+            s.speed.y -= 9.8 * h
+            let on = d.hinges[i].on
+            if g.force > 0.0 && on >= 0 {
+                let off = all[on].turn.mul(g.own).mul(s.turn.conj()).log()
+                s.spin += (off * 30.0 - s.spin) * math.min(g.force as f64, 1.0)
+            }
+            s.at += s.speed * h
+            s.turn = quat.Quat.exp(s.spin * h).mul(s.turn).normalize()
+        }
+        loop _ in 0..2 {
+            loop i, p in d.parts {
+                let (hinge, s) = (d.hinges[i], &all[i])
+                if hinge.on >= 0 {
+                    let (o, a, b) = (&all[hinge.on], all[hinge.on].turn.rotate(hinge.there.at as [3]f64), s.turn.rotate(hinge.here.at as [3]f64))
+                    let gap = o.at + a - s.at - b
+                    let far = math.norm(gap)
+                    if far > 1e-9 {
+                        let way = gap / far
+                        let w = light(&d.parts[hinge.on], goals[hinge.on].held, a, way) + light(&d.parts[i], goals[i].held, b, way)
+                        if w > 0.0 {
+                            push(s, &d.parts[i], goals[i].held, b, gap / w)
+                            push(o, &d.parts[hinge.on], goals[hinge.on].held, a, -gap / w)
+                        }
+                    }
+                    let l = p.limit
+                    if l != null && !goals[i].held {
+                        let q = d.bent(r, i, all[hinge.on].turn, s.turn)
+                        // What is over is turned back, by both alike.
+                        let back = l.clamp(q).mul(q.conj())
+                        let above = s.turn.mul(wide(hinge.here).turn).mul(wide(trs.Trs[f32] { at: [0.0; 3], turn: q, size: [1.0; 3] }).turn.conj())
+                        let v = above.rotate(wide(trs.Trs[f32] { at: [0.0; 3], turn: back, size: [1.0; 3] }).turn.log())
+                        let share = if goals[hinge.on].held { 1.0 } else { p.mass as f64 / (p.mass + d.parts[hinge.on].mass) as f64 }
+                        s.turn = quat.Quat.exp(v * share).mul(s.turn).normalize()
+                        if !goals[hinge.on].held { o.turn = quat.Quat.exp(-v * (1.0 - share)).mul(o.turn).normalize() }
+                    }
+                }
+                if goals[i].held { continue }
+                match p.shape {
+                    Capsule(thick, half) => {
+                        loop side in [-1.0, 1.0][..] {
+                            let arm = s.turn.rotate([0.0, half as f64 * side, 0.0]) - [0.0, thick as f64, 0.0]
+                            let deep = -(s.at.y + arm.y)
+                            if deep > 0.0 {
+                                // It does not slide.
+                                let was = old[i].at + old[i].turn.rotate(s.turn.conj().rotate(arm))
+                                let slid = was - (s.at + arm)
+                                let by = [slid.x, deep, slid.z]
+                                let far = math.norm(by)
+                                push(s, &d.parts[i], false, arm, by / light(&d.parts[i], false, arm, by / far))
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        loop i in 0..all.len {
+            if goals[i].held {
+                all[i].speed = goals[i].state.speed
+                all[i].spin = goals[i].state.spin
+                continue
+            }
+            all[i].speed = (all[i].at - old[i].at) / h * 0.999
+            all[i].spin = all[i].turn.mul(old[i].turn.conj()).log() / h * 0.995
+        }
+    }
+}
+
+test let STILL: State = State { at: [0.0; 3], turn: quat.Quat[f64] { x: 0.0, y: 0.0, z: 0.0, w: 1.0 } }
+
+// Walking about: arms and legs to and fro.
+test fn walk(s: *stage.Stage, time: f64) {
+    s.pose.rest(&s.rig)
+    var b = s.body()
+    b.renew()
+    let swing = 0.5 * math.sin(time * 6.0) as f32
+    loop k, j in [6, 10, 13, 16][..] { b.turn(j as i32 as rig.Joint, quat.Quat.about([1.0 as f32, 0.0, 0.0], if k == 0 || k == 3 { swing } else { -swing })) }
+}
+
+// The most that any joint has turned since the last pose.
+test fn turned(s: *stage.Stage, last: *pose.Pose) -> f32 {
+    var most = 0.0 as f32
+    loop j in 1..s.rig.count() { most = math.max(most, s.pose.get(j as rig.Joint).turn.angle(last.get(j as rig.Joint).turn)) }
+    last.copy(&s.pose)
+    return most
+}
+
+test "what follows is as the pose, and its bodies go as fast as that does" {
+    let m = rig.own(&testing.alloc)
+    defer rig.disown(m)
+    var s = stage.Stage.person(m, 3, 1.0, 1.0, axes.HOME)
+    defer s.rig.free()
+    var d = try Ragdoll.new(m, &s.rig, parts_of(m, &s))
+    defer d.free()
+    loop i, on in [-1, 0, 1, 1, 3, 4, 1, 6, 7, 0, 9, 10, 0, 12, 13][..] { assert(d.hinges[i].on == on) }
+    assert(d.of(1 as rig.Joint) == 1 && d.of(5 as rig.Joint) == 3 && d.of(19 as rig.Joint) == 0)
+    var (goals, last, copy) = ([Goal { state: STILL, own: STILL.turn, held: false, force: 0.0 }; 15], [STILL; 15], pose.Pose.new(m, &s.rig))
+    let dt = 1.0 / 60.0
+    loop f in 0..60 {
+        walk(&s, f as f64 * dt)
+        copy.copy(&s.pose)
+        var b = s.body()
+        let stand = trs.Trs[f64] { at: [1000.0 + f as f64 * 0.02, 0.0, 5.0], turn: quat.Quat.about([0.0, 1.0, 0.0], f as f64 * 0.01), size: [1.0; 3] }
+        d.follow(&b, stand, dt, goals[..])
+        loop i in 0..15 {
+            let g = &goals[i]
+            assert(g.held && g.force == 1.0)
+            if f == 0 { assert(g.state.speed == [0.0; 3]) } else {
+                assert(math.distance(last[i].at + g.state.speed * dt, g.state.at) < 1e-9 && quat.Quat.exp(g.state.spin * dt).mul(last[i].turn).angle(g.state.turn) < 1e-7)
+            }
+            last[i] = g.state
+            // Hinges hold, and each joint is bent as the pose has it where nothing stands between.
+            let h = d.hinges[i]
+            if h.on < 0 || d.between[s.rig.parent[d.parts[i].joint as i64] as i64] { continue }
+            assert(math.distance(last[h.on].at + last[h.on].turn.rotate(h.there.at as [3]f64), g.state.at + g.state.turn.rotate(h.here.at as [3]f64)) < 1e-5)
+            assert(d.bent(&s.rig, i, last[h.on].turn, g.state.turn).angle(s.pose.get(d.parts[i].joint).turn) < 1e-3)
+        }
+        d.take(last[..], &b, stand)
+        loop j in 0..s.rig.count() { assert(s.pose.get(j as rig.Joint) == copy.get(j as rig.Joint)) }
+    }
+}
+
+test "someone who walks goes limp, falls, lies, and gets up as he lies, without a jump" {
+    let m = rig.own(&testing.alloc)
+    defer rig.disown(m)
+    loop backward in [false, true][..] {
+        var s = stage.Stage.person(m, 3, 1.0, 1.0, axes.HOME)
+        defer s.rig.free()
+        var d = try Ragdoll.new(m, &s.rig, parts_of(m, &s))
+        defer d.free()
+        var (goals, all, last) = ([Goal { state: STILL, own: STILL.turn, held: false, force: 0.0 }; 15], [STILL; 15], pose.Pose.new(m, &s.rig))
+        let dt = 1.0 / 60.0
+        var stand = trs.Trs[f64] { at: [40.0, 0.0, 7.0], turn: quat.Quat.about([0.0, 1.0, 0.0], 0.8), size: [1.0; 3] }
+        let ahead = stand.turn.rotate([0.0, 0.0, if backward { -2.2 } else { 2.2 }])
+        var b = s.body()
+        loop f in 0..300 {
+            if f < 30 {
+                walk(&s, f as f64 * dt)
+                stand.at += ahead * dt
+            } else { walk(&s, 0.5) }
+            if f == 30 { d.go(0, Way.Limp, 0.0) }
+            d.follow(&b, stand, dt, goals[..])
+            if f == 0 { loop i in 0..15 { all[i] = goals[i].state } }
+            // A push at the chest, so that it is known to which side.
+            if f == 31 { loop i in 1..9 { all[i].speed += ahead * 0.7 } }
+            physics(&d, &s.rig, goals[..], all[..], dt)
+            d.take(all[..], &b, stand)
+            let most = turned(&s, &last)
+            if f > 0 && f < 31 { assert(most < 0.06) }
+            // What is seen is where the bodies are.
+            loop i, p in d.parts {
+                let is = stand.turn.mul(wide(trs.Trs[f32] { at: [0.0; 3], turn: b.turn_of(p.joint).mul(p.at.turn), size: [1.0; 3] }).turn)
+                assert(is.angle(all[i].turn) < 1e-3)
+            }
+            assert(math.distance(stand.apply((b.at(0 as rig.Joint) + b.turn_of(0 as rig.Joint).rotate(d.parts[0].at.at)) as [3]f64), all[0].at) < 1e-4)
+        }
+        // It lies: all of it low, and slow.
+        loop i in 0..15 { assert(all[i].at.y < 0.45 && all[i].at.y > 0.0 && math.norm(all[i].speed) < 0.5) }
+        loop i, p in d.parts {
+            let l = p.limit
+            if l != null {
+                let q = d.bent(&s.rig, i, all[d.hinges[i].on].turn, all[i].turn)
+                assert(l.clamp(q).angle(q) < 0.15)
+            }
+        }
+
+        // Two ways to get up: from the back, and from the front. Each begins lying and ends upright.
+        let rise = fn(s: *stage.Stage, face_up: bool, k: f32) {
+            s.pose.rest(&s.rig)
+            let (hips, turn) = (s.pose.get(0 as rig.Joint), quat.Quat.about([1.0 as f32, 0.0, 0.0], (if face_up { -1.5 } else { 1.5 }) * (1.0 - k)))
+            s.pose.set(0 as rig.Joint, trs.Trs[f32] { at: [0.0, 0.12 + 0.83 * k, 0.0], turn: turn.mul(hips.turn), size: [1.0; 3] })
+            var b = s.body()
+            b.renew()
+        }
+        var (clips, best, off) = (mem.alloc_array[clip.Clip](m, 2)[0..2], -1, [0.0; 2])
+        loop way in 0..2 {
+            var k = build.Keys.new(m, &s.rig, ["back", "front"][way])
+            defer k.free()
+            loop f in 0..31 {
+                rise(&s, way == 0, f as f32 / 30.0)
+                k.record(&s.pose, f as f64 / 30.0)
+            }
+            clips[way] = (k.clip(build.How { rate: 30.0 }, m) catch { panic("a clip") }).clip
+            clips[way].pose(0.0, &s.pose)
+            b.renew()
+            off[way] = d.stand(all[..], &b).1
+        }
+        defer clips[0].free()
+        defer clips[1].free()
+        best = if off[0] < off[1] { 0 } else { 1 }
+        // The chest says which side is up.
+        clips[best].pose(0.0, &s.pose)
+        b.renew()
+        stand = d.stand(all[..], &b).0
+        let chest = 2 as rig.Joint
+        let rest = solve.at_rest(&s.rig, chest).1
+        let up_side = all[1].turn.mul(wide(d.parts[1].at).turn.conj()).mul(wide(trs.Trs[f32] { at: [0.0; 3], turn: rest, size: [1.0; 3] }).turn.conj()).rotate([0.0, 0.0, 1.0]).y
+        assert(if best == 0 { up_side > 0.0 } else { up_side < 0.0 })
+        assert(best == (if backward { 0 } else { 1 }))
+        // A search by pose alone, in the stand that fits, finds the same.
+        var library = try database.build(m, &s.rig, [&clips[0], &clips[1]][..], [matching.Want { what: matching.What.Place(4) }, matching.Want { what: matching.What.Place(15) }, matching.Want { what: matching.What.Place(18) }, matching.Want { what: matching.What.Place(2) }][..], database.How {})
+        defer library.free()
+        var q = matching.Query.new(m, &library)
+        d.take(all[..], &b, stand)
+        q.be(&library, &b)
+        let found = library.find(&q, math.INF as f32)
+        assert(library.clip_of(found.frame) == best && found.frame - library.strips[best].first < 10)
+
+        d.go(0, Way.Follow, 0.0)
+        var was = b.at(4 as rig.Joint)
+        loop f in 0..90 {
+            clips[best].pose(math.min(math.max(f as f64 * dt - 0.3, 0.0), 1.0), &s.pose)
+            b.renew()
+            let head = b.at(4 as rig.Joint)
+            d.follow(&b, stand, dt, goals[..])
+            physics(&d, &s.rig, goals[..], all[..], dt)
+            d.take(all[..], &b, stand)
+            assert(turned(&s, &last) < 0.25 && math.distance(b.at(4 as rig.Joint), was) < 0.12)
+            was = b.at(4 as rig.Joint)
+            if f as f64 * dt > d.how.fade { assert(math.distance(head, was) < 1e-5) }
+        }
+        loop i in 0..15 { assert(goals[i].held && math.distance(goals[i].state.at, all[i].at) < 1e-9) }
+    }
+}
+
+test "one arm by itself hangs limp or is held by force, and a blow makes that give way for a while" {
+    let m = rig.own(&testing.alloc)
+    defer rig.disown(m)
+    var s = stage.Stage.person(m, 3, 1.0, 1.0, axes.HOME)
+    defer s.rig.free()
+    var parts = parts_of(m, &s)
+    // An arm that may hang.
+    parts[3].limit = null
+    var d = try Ragdoll.new(m, &s.rig, parts)
+    defer d.free()
+    var (goals, all, last, copy) = ([Goal { state: STILL, own: STILL.turn, held: false, force: 0.0 }; 15], [STILL; 15], pose.Pose.new(m, &s.rig), pose.Pose.new(m, &s.rig))
+    let (dt, stand) = (1.0 / 60.0, trs.Trs.still[f64]())
+    var b = s.body()
+    var (held, low, again) = (0.0 as f32, 0.0 as f32, 0.0 as f32)
+    loop f in 0..600 {
+        walk(&s, 0.0)
+        copy.copy(&s.pose)
+        if f == 20 { d.go(3, Way.Force, 1.0) }
+        if f == 100 { d.hit(4, 1.0) }
+        if f == 104 { assert(math.abs(goals[4].force - 5.0 / 48.0) < 0.03 && goals[3].force > 0.5 && goals[5].force > 0.5 && goals[2].held) }
+        if f == 200 { d.go(3, Way.Limp, 0.0) }
+        if f == 500 { d.go(3, Way.Follow, 0.0) }
+        d.follow(&b, stand, dt, goals[..])
+        if f == 0 { loop i in 0..15 { all[i] = goals[i].state } }
+        physics(&d, &s.rig, goals[..], all[..], dt)
+        d.take(all[..], &b, stand)
+        if f > 0 { assert(turned(&s, &last) < 0.35) } else { last.copy(&s.pose) }
+        // The rest of it does not notice.
+        loop j in 0..s.rig.count() { if d.of(j as rig.Joint) < 3 || d.of(j as rig.Joint) > 5 { assert(s.pose.get(j as rig.Joint) == copy.get(j as rig.Joint)) } }
+        let hand = b.at(8 as rig.Joint).y
+        if f == 99 { held = hand }
+        if f == 480 { low = hand }
+        if f == 599 { again = hand }
+    }
+    assert(held > 1.2 && low < 1.0 && math.abs(again - 1.41) < 1e-3)
+}

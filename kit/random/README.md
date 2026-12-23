@@ -1,6 +1,6 @@
 # `kit.random`: keyed randomness
 
-Reference for Strata `v1.10.0`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/random/bag.str`).
+Reference for Strata `v1.10.2`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/random/bag.str`).
 
 Keyed, counter-based hierarchical randomness and game-design fairness policies for Strata.
 

@@ -326,7 +326,10 @@ impl Sema<'_> {
         let mut args = vec![out];
         args.extend(message.iter().cloned());
         let call = Expr { kind: ExprKind::Call { callee: Box::new(field(&fmt, "write")), type_args: Vec::new(), args }, span };
-        self.check_expr(mod_id, &call, None, scopes, ret_ty, type_subst)
+        let known = self.narrowed.len();
+        let told = self.check_expr(mod_id, &call, None, scopes, ret_ty, type_subst);
+        self.narrowed.truncate(known);
+        told
     }
 
     /// `value` kept in a temporary by a statement added to `before`: what reads it again.

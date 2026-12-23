@@ -136,25 +136,11 @@ pub struct Host {
     /// test runner sends it), and how much it has read.
     pub stdin: Option<Vec<u8>>,
     stdin_at: usize,
+    /// What has been read of rails' own standard input, for each run of the program to read it from its
+    /// start.
+    pub heard: Rc<RefCell<Vec<u8>>>,
     /// Random bytes given so far, for an isolated program's, which are the same on every run.
     drawn: u64,
-}
-
-/// A path's parts, without `.` and with each `..` taking the part before it away.
-fn parts(path: &str) -> Vec<&str> {
-    let mut out: Vec<&str> = Vec::new();
-    for p in path.split(['\\', '/']) {
-        match p {
-            "" | "." => {}
-            ".." => {
-                if out.len() > 1 {
-                    out.pop();
-                }
-            }
-            p => out.push(p),
-        }
-    }
-    out
 }
 
 fn io_error(e: &std::io::Error) -> u32 {
@@ -186,7 +172,6 @@ impl Host {
     /// The world for a program: the host's, or with `isolate` an empty one. `program` is the
     /// path its executable would have, and `args` what follows it on its command line.
     pub fn new(isolate: bool, program: &str, args: &[String]) -> Host {
-        let quote = |a: &str| if a.is_empty() || a.contains([' ', '\t', '"']) { format!("\"{}\"", a.replace('"', "\\\"")) } else { a.to_string() };
         let (vars, cwd, exe_path) = if isolate {
             (Vec::new(), ISOLATED_DIR.to_string(), format!("{ISOLATED_DIR}\\{}", program.rsplit(['\\', '/']).next().unwrap_or(program)))
         } else {
@@ -194,10 +179,11 @@ impl Host {
             let exe = std::path::absolute(program).map(|p| p.display().to_string()).unwrap_or_else(|_| program.to_string());
             (std::env::vars().collect(), cwd, exe)
         };
-        let mut line = quote(&exe_path);
+        // A program's own name is read up to the next quote, whatever is in it.
+        let mut line = if exe_path.contains([' ', '\t']) { format!("\"{exe_path}\"") } else { exe_path.clone() };
         for a in args {
             line.push(' ');
-            line.push_str(&quote(a));
+            line.push_str(&crate::quoted(a));
         }
         let mut host = Host {
             isolate,
@@ -210,6 +196,7 @@ impl Host {
             waited_ms: 0,
             stdin: None,
             stdin_at: 0,
+            heard: Rc::default(),
             drawn: 0,
         };
         if isolate {
@@ -245,10 +232,15 @@ impl Host {
         if self.isolate {
             return Vec::new();
         }
-        let mut b = vec![0; n];
-        let got = std::io::stdin().read(&mut b).unwrap_or(0);
-        b.truncate(got);
-        b
+        let mut heard = self.heard.borrow_mut();
+        if self.stdin_at >= heard.len() {
+            let mut b = vec![0; n];
+            let got = std::io::stdin().read(&mut b).unwrap_or(0);
+            heard.extend_from_slice(&b[..got]);
+        }
+        let from = self.stdin_at;
+        self.stdin_at = (from + n).min(heard.len());
+        heard[from..self.stdin_at].to_vec()
     }
 
     /// `n` random bytes: the system's, or (isolated) fixed ones.
@@ -347,15 +339,29 @@ impl Host {
 
     // ------------------------------------------------------------------ paths
 
-    /// `path` made whole against the current directory, with `\\` between its parts.
+    /// `path` made whole against the current directory, as Windows makes it, and with no `\` after it
+    /// but a drive's.
     pub fn resolve(&self, path: &str) -> String {
-        let absolute = path.len() >= 2 && path.as_bytes()[1] == b':' || path.starts_with("\\\\");
-        let whole = if absolute { path.to_string() } else { format!("{}\\{}", self.cwd, path) };
-        parts(&whole).join("\\")
+        if path.is_empty() {
+            return String::new();
+        }
+        let whole = std::path::absolute(std::path::Path::new(&self.cwd).join(path)).map_or_else(|_| path.to_string(), |p| p.display().to_string());
+        let bare = whole.trim_end_matches('\\');
+        if bare.ends_with(':') { format!("{bare}\\") } else { bare.to_string() }
+    }
+
+    /// Whether `path` is a drive's own folder, which is in no other.
+    pub fn is_root(&self, path: &str) -> bool {
+        self.resolve(path).ends_with(":\\")
     }
 
     fn key(path: &str) -> String {
-        path.to_ascii_lowercase()
+        path.trim_end_matches('\\').to_ascii_lowercase()
+    }
+
+    /// Why nothing isolated is at `path`: it is not in its folder, or the folder is not there.
+    fn missing(&self, path: &str) -> u32 {
+        if self.memory.contains_key(&Self::key(Self::parent(path))) { err::FILE_NOT_FOUND } else { err::PATH_NOT_FOUND }
     }
 
     fn parent(path: &str) -> &str {
@@ -370,8 +376,7 @@ impl Host {
         if self.isolate {
             return match self.memory.get(&Self::key(&path)) {
                 Some(n) => Ok((n.data.is_none(), n.size())),
-                None if self.memory.contains_key(&Self::key(Self::parent(&path))) => Err(err::FILE_NOT_FOUND),
-                None => Err(err::PATH_NOT_FOUND),
+                None => Err(self.missing(&path)),
             };
         }
         std::fs::metadata(&path).map(|m| (m.is_dir(), m.len())).map_err(|e| io_error(&e))
@@ -522,7 +527,7 @@ impl Host {
         let path = self.resolve(path);
         if self.isolate {
             let key = Self::key(&path);
-            self.memory.get(&key).ok_or(err::FILE_NOT_FOUND)?.data.as_ref().ok_or(err::ACCESS_DENIED)?.may(&TAKING_AWAY)?;
+            self.memory.get(&key).ok_or_else(|| self.missing(&path))?.data.as_ref().ok_or(err::ACCESS_DENIED)?.may(&TAKING_AWAY)?;
             self.memory.remove(&key);
             return Ok(());
         }
@@ -556,7 +561,7 @@ impl Host {
             match self.memory.get(&key) {
                 Some(n) if n.data.is_none() => {}
                 Some(_) => return Err(err::ACCESS_DENIED),
-                None => return Err(err::FILE_NOT_FOUND),
+                None => return Err(self.missing(&path)),
             }
             let inside = format!("{key}\\");
             if self.memory.keys().any(|k| k.starts_with(&inside)) {
@@ -598,8 +603,20 @@ impl Host {
         let (from, to) = (self.resolve(from), self.resolve(to));
         if self.isolate {
             let (fk, tk) = (Self::key(&from), Self::key(&to));
-            if let Some(file) = &self.memory.get(&fk).ok_or(err::FILE_NOT_FOUND)?.data {
-                file.may(&TAKING_AWAY)?;
+            let inside = format!("{fk}\\");
+            match &self.memory.get(&fk).ok_or_else(|| self.missing(&from))?.data {
+                Some(file) => file.may(&TAKING_AWAY)?,
+                // A folder with a file open in it stays where it is, and none goes into itself.
+                None if tk.starts_with(&inside) => return Err(err::SHARING_VIOLATION),
+                None => {
+                    let open = |(k, n): (&String, &Node)| k.starts_with(&inside) && n.data.as_ref().is_some_and(|f| f.may(&REPLACING).is_err());
+                    if self.memory.iter().any(open) {
+                        return Err(err::ACCESS_DENIED);
+                    }
+                }
+            }
+            if self.memory.get(&Self::key(Self::parent(&to))).is_none_or(|n| n.data.is_some()) {
+                return Err(err::PATH_NOT_FOUND);
             }
             if fk != tk && let Some(there) = self.memory.get(&tk) {
                 match &there.data {
@@ -609,6 +626,12 @@ impl Host {
             }
             let mut node = self.memory.remove(&fk).unwrap();
             node.name = to.rsplit('\\').next().unwrap_or(&to).to_string();
+            // What is in a folder goes with it.
+            let within: Vec<String> = self.memory.keys().filter(|k| k.starts_with(&inside)).cloned().collect();
+            for k in within {
+                let there = self.memory.remove(&k).unwrap();
+                self.memory.insert(format!("{tk}\\{}", &k[inside.len()..]), there);
+            }
             self.memory.insert(tk, node);
             return Ok(());
         }
@@ -655,6 +678,12 @@ mod tests {
         assert_eq!(h.command_line, "C:\\rails\\p.exe \"a b\" c");
         assert!(h.var("PATH").is_none());
         assert_eq!(h.resolve("x\\..\\y.txt"), "C:\\rails\\y.txt");
+        assert_eq!(h.resolve("sub\\"), "C:\\rails\\sub");
+        assert_eq!(h.resolve("/top"), "C:\\top");
+        assert_eq!(h.resolve("d:/"), "d:\\");
+        assert_eq!(h.resolve("\\\\host\\share\\x\\..\\y"), "\\\\host\\share\\y");
+        assert_eq!(h.resolve("\\\\?\\C:\\x"), "\\\\?\\C:\\x");
+        assert_eq!(h.attributes("\\"), Ok((true, 0)));
         assert_eq!(h.attributes("y.txt"), Err(err::FILE_NOT_FOUND));
         const RW: u32 = 0xC000_0000;
         let mut f = h.open("y.txt", RW, 7, 2).ok().unwrap();
@@ -683,7 +712,15 @@ mod tests {
         assert_eq!(h.delete("sub\\z.txt"), Err(err::SHARING_VIOLATION));
         drop(alone);
         assert_eq!(h.open("y.txt", 0x8000_0000, 1, 3).err(), Some(err::FILE_NOT_FOUND));
-        h.set_cwd("sub").unwrap();
+        // What is in a folder goes with it, unless it is open.
+        assert_eq!(h.rename("sub", "nowhere\\sub", false), Err(err::PATH_NOT_FOUND));
+        assert_eq!(h.rename("sub", "sub\\sub", false), Err(err::SHARING_VIOLATION));
+        let inside = h.open("sub\\z.txt", 0x8000_0000, 7, 3).ok().unwrap();
+        assert_eq!(h.rename("sub", "other", false), Err(err::ACCESS_DENIED));
+        drop(inside);
+        h.rename("sub", "other", false).unwrap();
+        assert_eq!(h.attributes("sub\\z.txt"), Err(err::PATH_NOT_FOUND));
+        h.set_cwd("other").unwrap();
         assert_eq!(h.attributes("z.txt"), Ok((false, 5)));
         assert_eq!(h.open("missing\\q.txt", RW, 0, 2).err(), Some(err::PATH_NOT_FOUND));
         // The clock moves with the program and its waits only.

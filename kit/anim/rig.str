@@ -1,502 +1,587 @@
-//! Immutable hierarchical rigs, topological evaluation order, reusable Pose buffers,
-//! attachment sockets, and skinning matrix palettes (Stage 4).
+//! What can be moved: joints with names, each in its parent, how they stand at rest, and what hangs on them. It is built once,
+//! checked, and then only read, by any number of characters on any threads.
 //!
-//! Pure Strata, zero Win32/GPU/filesystem dependencies.
+//!     var b = rig.Builder.new(alloc, axes.HOME)
+//!     let hips = b.joint("hips", -1, stand)
+//!     let foot = b.joint("foot", hips, step)
+//!     _ = b.helper("foot_goal", -1, there)
+//!     let r = try b.finish(alloc)
+//!     let j = r.find("foot")
+//!
+//! **A joint is one number**, a `Joint`, and parents have lower ones than their children. Files and names are turned into it
+//! once, on loading. Joints lie eight side by side (`Eight`): joint `j` is place `j % 8` of group `j / 8`, and the places past
+//! the last joint hold what changes nothing, so no function has a loop for what is left over.
+//!
+//! **A rig carries its convention** (`kit.math.axes`), and `into` takes it to another. Turns in the model and lengths are in
+//! that. Poses are `f32`; where a character stands in the world is the caller's.
+//!
+//! A goal for a foot or a hand (an IK bone) is a joint too, a `Helper`: it is moved, blended and saved as any joint, and no
+//! skin may lean on it. Numbers that are animated along with the joints, as how far an eye is shut, are `channels`.
+
+use std.hash
 use std.math
-use kit.anim.math as am
-use kit.anim.clip as ac
 use std.mem
 use std.vec
-use std.map
+use kit.math.axes
+use kit.math.quat
+use kit.math.trs
+use kit.anim.file.sanim
 
-up type RigError: u8 =
-    | EmptyRig = 0
-    | InvalidParent = 1
-    | CycleDetected = 2
-    | NonFiniteTransform = 3
-    | SingularBindPose = 4
-    | InvalidJointIndex = 5
-    | InvalidSocket = 6
-    | DuplicateJointName = 7
+up type Joint = distinct i32
 
-up type Joint = {
-    name_off: i64 = 0,
-    name_len: i64 = 0,
-    parent: i32 = -1,       // parent index in eval order (-1 for root); always < self index
-    authored_id: i32 = 0,   // original authored index in RigBuilder
-    rest: am.Trs = am.Trs {},
-}
+/// A place, turn and scale of eight joints, each in its parent.
+up type Eight = trs.Trs[[8]f32]
 
-up type Socket = {
-    name_off: i64 = 0,
-    name_len: i64 = 0,
-    joint: i32 = 0,         // joint index in eval order
-    local: am.Trs = am.Trs {},
-}
+up type Use: u8 =
+    /// A part of the body, which skins may lean on.
+    | Body
+    /// A goal, a hint, a prop's place.
+    | Helper
 
-type BuilderJoint = {
-    name_off: i64 = 0,
-    name_len: i64 = 0,
-    parent_authored: i32 = -1,
-    rest: am.Trs = am.Trs {},
-    inv_bind: [4][4]f64 = math.identity[f64, 4](),
-    has_inv_bind: bool = false,
-}
+/// A place on a joint: a scabbard, a camera.
+up type Socket = { name: str, joint: Joint, at: trs.Trs[f32] }
 
-type BuilderSocket = {
-    name_off: i64 = 0,
-    name_len: i64 = 0,
-    joint_authored: i32 = 0,
-    local: am.Trs = am.Trs {},
-}
+/// What a mesh leans on: which joints, by the numbers its vertices use, and for each the matrix from the mesh at rest to it.
+up type Skin = { name: str, joints: []Joint, bind: [][4][4]f32 }
 
 up type Rig = {
-    alloc: mem.Allocator,
-    joints: vec.Vec[Joint],             // stored in topological eval order (parent < child)
-    authored_to_eval: vec.Vec[i32],     // authored_id -> eval index
-    skin_joints: vec.Vec[i32],          // skin palette index -> eval joint index
-    skin_inv_binds: vec.Vec[[4][4]f64],   // skin palette index -> inverse bind matrix
-    sockets: vec.Vec[Socket],
-    names: vec.Vec[u8],
+    names: []str,
+    /// Before its child; -1 for one that has none, of which there may be several.
+    parent: []Joint,
+    uses: []Use,
+    rest: []Eight,
+    channels: []str,
+    channel_rest: []f32,
+    sockets: []Socket,
+    skins: []Skin,
+    axes: axes.Axes,
+    /// From the lowest joint to the highest, at rest. Lengths that nobody set are parts of it. A metre where there is none.
+    height: f32,
+    /// How many joints there are at each level of detail, from the first, which has all (`rig.lod`).
+    levels: []i32,
+    /// Of the names, parents, channels and axes: what a clip was made for. Rigs that differ only in how they stand have the
+    /// same.
+    id: u64,
+    // The number each name's hash leads to, and -1 for none; and what all this lies in.
+    slots: []i32,
+    memory: *mem.Arena,
 }
 
-up fn Rig.destroy(self: *Rig) {
-    self.joints.free()
-    self.authored_to_eval.free()
-    self.skin_joints.free()
-    self.skin_inv_binds.free()
-    self.sockets.free()
-    self.names.free()
-}
+/// Why there is no rig. Each has the name of what it is about.
+up type RigErr =
+    | Empty
+    | TwoOfOneName(str)
+    /// A joint whose parent is no joint.
+    | NoParent(str)
+    /// A joint that is above itself.
+    | Loop(str)
+    /// A number that is none, or is infinite.
+    | NotFinite(str)
+    /// A scale of 0 along an axis, in which directions are lost.
+    | NoSize(str)
+    /// Four numbers that are no turn: not one long within a thousandth.
+    | NoTurn(str)
+    /// A skin that leans on a helper, or on what is no joint, or has not a matrix for each joint.
+    | BadSkin(str)
+    /// A socket on what is no joint.
+    | NoJoint(str)
+    | BadAxes
 
-up fn Rig.joint_count(self: *Rig) -> i64 {
-    return self.joints.len
-}
+/// Groups that hold so many joints.
+up fn groups(joints: i64) -> i64 { return (joints + 7) / 8 }
 
-up fn Rig.skin_count(self: *Rig) -> i64 {
-    return self.skin_joints.len
-}
-
-up fn Rig.socket_count(self: *Rig) -> i64 {
-    return self.sockets.len
-}
-
-up fn Rig.eval_index(self: *Rig, authored_id: i32) -> i32 {
-    if authored_id < 0 || authored_id as i64 >= self.authored_to_eval.len { return -1 }
-    return self.authored_to_eval.ptr[authored_id as i64]
-}
-
-up fn Rig.joint_name(self: *Rig, eval_idx: i32) -> str {
-    if eval_idx < 0 || eval_idx as i64 >= self.joints.len { return "" }
-    let j = self.joints.ptr[eval_idx as i64]
-    if j.name_len <= 0 { return "" }
-    return self.names.ptr[j.name_off..(j.name_off + j.name_len)] as str
-}
-
-up fn Rig.socket_name(self: *Rig, socket_idx: i32) -> str {
-    if socket_idx < 0 || socket_idx as i64 >= self.sockets.len { return "" }
-    let s = self.sockets.ptr[socket_idx as i64]
-    if s.name_len <= 0 { return "" }
-    return self.names.ptr[s.name_off..(s.name_off + s.name_len)] as str
-}
-
-/// Finds a joint's eval-order index by name, or -1 if not found.
-up fn Rig.find_joint(self: *Rig, name: str) -> i32 {
-    loop i in 0..self.joints.len {
-        if self.joint_name(i as i32) == name { return i as i32 }
-    }
-    return -1
-}
-
-/// Finds a socket index by name, or -1 if not found.
-up fn Rig.find_socket(self: *Rig, name: str) -> i32 {
-    loop i in 0..self.sockets.len {
-        if self.socket_name(i as i32) == name { return i as i32 }
-    }
-    return -1
-}
-
-// ===========================================================================
-// RigBuilder (offline construction & topological validation)
-// ===========================================================================
-
-up type RigBuilder = {
-    alloc: mem.Allocator,
-    joints: vec.Vec[BuilderJoint],
-    skin_authored: vec.Vec[i32],
-    sockets: vec.Vec[BuilderSocket],
-    names: vec.Vec[u8],
-}
-
-up fn RigBuilder.new(alloc: mem.Allocator) -> RigBuilder {
-    return RigBuilder {
-        alloc: alloc,
-        joints: vec.Vec.new[BuilderJoint](alloc),
-        skin_authored: vec.Vec.new[i32](alloc),
-        sockets: vec.Vec.new[BuilderSocket](alloc),
-        names: vec.Vec.new[u8](alloc),
+/// One joint out of its group, and into it.
+up fn one(all: []Eight, j: Joint) -> trs.Trs[f32] {
+    let g = &all[j as i64 / 8]
+    let i = j as i64 % 8
+    return trs.Trs[f32] {
+        at: [g.at[0][i], g.at[1][i], g.at[2][i]],
+        turn: quat.Quat[f32] { x: g.turn.x[i], y: g.turn.y[i], z: g.turn.z[i], w: g.turn.w[i] },
+        size: [g.size[0][i], g.size[1][i], g.size[2][i]],
     }
 }
-
-up fn RigBuilder.destroy(self: *RigBuilder) {
-    self.joints.free()
-    self.skin_authored.free()
-    self.sockets.free()
-    self.names.free()
+/// Its turn alone.
+up fn turn_of(all: []Eight, j: Joint) -> quat.Quat[f32] {
+    let t = &all[j as i64 / 8].turn
+    let i = j as i64 % 8
+    return quat.Quat[f32] { x: t.x[i], y: t.y[i], z: t.z[i], w: t.w[i] }
+}
+up fn put_turn(all: []Eight, j: Joint, to: quat.Quat[f32]) {
+    let t = &all[j as i64 / 8].turn
+    let i = j as i64 % 8
+    t.x[i] = to.x
+    t.y[i] = to.y
+    t.z[i] = to.z
+    t.w[i] = to.w
+}
+up fn put(all: []Eight, j: Joint, to: trs.Trs[f32]) {
+    let g = &all[j as i64 / 8]
+    let i = j as i64 % 8
+    loop k in 0..3 {
+        g.at[k][i] = to.at[k]
+        g.size[k][i] = to.size[k]
+    }
+    g.turn.x[i] = to.turn.x
+    g.turn.y[i] = to.turn.y
+    g.turn.z[i] = to.turn.z
+    g.turn.w[i] = to.turn.w
 }
 
-fn push_name(names: *vec.Vec[u8], s: str) -> i64 {
-    let off = names.len
-    loop i in 0..s.len { names.push(s[i]) }
-    return off
+/// Memory for what is made in one go and given back in one go, taken from `alloc`. It stays where it is as what lies in it is
+/// moved about.
+up fn own(alloc: mem.Allocator) -> *mem.Arena {
+    let memory = mem.create[mem.Arena](alloc)
+    memory.* = mem.Arena.new(alloc)
+    return memory
+}
+up fn disown(memory: *mem.Arena) {
+    let from = memory.backing
+    memory.destroy()
+    if from != null { mem.destroy(from, memory) }
 }
 
-/// Adds a joint in arbitrary authored order. `parent_authored` may be -1 (root) or any
-/// authored joint index, even one added later. Returns the new joint's authored index.
-up fn RigBuilder.add_joint(self: *RigBuilder, name: str, parent_authored: i32, rest: am.Trs) -> i32 {
-    let off = push_name(&self.names, name)
-    let id = self.joints.len as i32
-    self.joints.push(BuilderJoint {
-        name_off: off,
-        name_len: name.len,
-        parent_authored: parent_authored,
-        rest: rest,
-        inv_bind: math.identity[f64, 4](),
-        has_inv_bind: false,
-    })
-    return id
+/// `from` written over the first of `to`.
+up fn copy[T](to: []T, from: []T) {
+    assert(to.len >= from.len)
+    mem.move_bytes(to.ptr as ^u8, from.ptr as ^u8, from.len * sizeof(T))
 }
 
-/// Sets an explicit inverse bind matrix for an authored joint (for skinning where bind != rest).
-up fn RigBuilder.set_inv_bind(self: *RigBuilder, authored_id: i32, inv_bind: [4][4]f64) {
-    if authored_id < 0 || authored_id as i64 >= self.joints.len { return }
-    self.joints.ptr[authored_id as i64].inv_bind = inv_bind
-    self.joints.ptr[authored_id as i64].has_inv_bind = true
+/// A copy of `from` in the allocator's memory.
+up fn kept[T](alloc: mem.Allocator, from: []T) -> []T {
+    let to = mem.alloc_array[T](alloc, math.max(from.len, 1))
+    copy(to[0..from.len], from)
+    return to[0..from.len]
+}
+up fn kept_text(alloc: mem.Allocator, from: str) -> str { return kept(alloc, ^from[..]) as str }
+
+/// `n` of `x`.
+up fn many[T](alloc: mem.Allocator, n: i64, x: T) -> []T {
+    let to = mem.alloc_array[T](alloc, math.max(n, 1))
+    loop i in 0..n { to[i] = x }
+    return to[0..n]
 }
 
-/// Appends an authored joint to the ordered skin palette. If never called, all joints become
-/// skin joints in authored order.
-up fn RigBuilder.add_skin_joint(self: *RigBuilder, authored_id: i32) {
-    self.skin_authored.push(authored_id)
+/// Eights in memory that suits the widest instructions.
+up fn eights(alloc: mem.Allocator, n: i64) -> []Eight {
+    let room = alloc.alloc((math.max(n, 1) * sizeof(Eight)) as u64, 32)
+    if room == null { panic("out of memory: poses") }
+    let to = room as ^Eight
+    loop i in 0..n { to[i] = trs.Trs.still[[8]f32]() }
+    return to[0..n]
+}
+up fn free_eights(alloc: mem.Allocator, all: []Eight) { alloc.free(all.ptr as ^u8, (math.max(all.len, 1) * sizeof(Eight)) as u64, 32) }
+
+// ---------------------------------------------------------------------------
+// Building
+// ---------------------------------------------------------------------------
+
+type Part = { name: str, parent: i64, rest: trs.Trs[f32], of: Use }
+type Place = { name: str, joint: i64, at: trs.Trs[f32] }
+type Lean = { name: str, joints: []i64, bind: [][4][4]f32 }
+
+/// Joints, channels, sockets and skins in any order, to be made a `Rig`. The names and slices it is given stay the caller's and
+/// must last until `finish`, which copies them.
+up type Builder = {
+    axes: axes.Axes,
+    parts: vec.Vec[Part],
+    channels: vec.Vec[(str, f32)],
+    places: vec.Vec[Place],
+    leans: vec.Vec[Lean],
+    // For each joint as it was given its number in the rig, once that is made.
+    numbers: vec.Vec[Joint],
 }
 
-/// Adds a named attachment socket relative to `joint_authored`.
-up fn RigBuilder.add_socket(self: *RigBuilder, name: str, joint_authored: i32, local: am.Trs) {
-    let off = push_name(&self.names, name)
-    self.sockets.push(BuilderSocket {
-        name_off: off,
-        name_len: name.len,
-        joint_authored: joint_authored,
-        local: local,
-    })
+up fn Builder.new(alloc: mem.Allocator, held: axes.Axes) -> Builder {
+    return Builder { axes: held, parts: vec.Vec.new[Part](alloc), channels: vec.Vec.new[(str, f32)](alloc), places: vec.Vec.new[Place](alloc), leans: vec.Vec.new[Lean](alloc), numbers: vec.Vec.new[Joint](alloc) }
 }
 
-fn is_valid_trs(x: am.Trs) -> bool {
-    return am.is_finite_vec3(x.t) && am.is_finite_quat(x.r) && am.is_finite_vec3(x.s)
+up fn Builder.free(b: *Builder) {
+    b.parts.free()
+    b.channels.free()
+    b.places.free()
+    b.leans.free()
+    b.numbers.free()
 }
 
-/// Validates hierarchy (bounds, finiteness, acyclicity), computes topological evaluation order,
-/// and builds an immutable owned `Rig`.
-up fn RigBuilder.build(self: *RigBuilder, out_alloc: mem.Allocator) -> Rig ! RigError {
-    let n = self.joints.len
-    if n == 0 { return err(RigError.EmptyRig) }
+/// A joint, how it stands in its parent, and which that is, -1 for none: by the numbers this gives, counted from 0, also of one
+/// that is still to come.
+up fn Builder.joint(b: *Builder, name: str, parent: i64, rest: trs.Trs[f32]) -> i64 {
+    b.parts.push(Part { name, parent, rest, of: Use.Body })
+    return b.parts.len - 1
+}
 
-    var names=map.HashMap.new[str,bool](self.alloc); defer names.free()
-    // 1. Validate transforms, parents, and duplicate non-empty names.
+/// The same for a goal, a hint or a prop's place.
+up fn Builder.helper(b: *Builder, name: str, parent: i64, rest: trs.Trs[f32]) -> i64 {
+    b.parts.push(Part { name, parent, rest, of: Use.Helper })
+    return b.parts.len - 1
+}
+
+/// A number that is animated with the joints, and what it is at rest. Its place among the channels.
+up fn Builder.channel(b: *Builder, name: str, rest: f32) -> i64 {
+    b.channels.push((name, rest))
+    return b.channels.len - 1
+}
+
+up fn Builder.socket(b: *Builder, name: str, joint: i64, at: trs.Trs[f32]) { b.places.push(Place { name, joint, at }) }
+
+/// What a mesh leans on, as files have it: its joints, and for each the matrix from the mesh at rest to the joint, by columns.
+up fn Builder.skin(b: *Builder, name: str, joints: []i64, bind: [][4][4]f32) { b.leans.push(Lean { name, joints, bind }) }
+
+/// The number in the rig of what `joint` or `helper` gave, after `finish`.
+up fn Builder.at(b: *Builder, given: i64) -> Joint { return b.numbers.slice()[given] }
+
+// Whether every number is one, and the turn made one long; or what is wrong.
+fn put_right(name: str, a: *trs.Trs[f32]) -> void ! RigErr {
+    let q = a.turn
+    let long = q.dot(q)
+    if !math.all(math.is_finite(a.at)) || !math.all(math.is_finite(a.size)) || !math.is_finite(long) { return err(RigErr.NotFinite(name)) }
+    if a.size.x == 0.0 || a.size.y == 0.0 || a.size.z == 0.0 { return err(RigErr.NoSize(name)) }
+    if math.abs(math.sqrt(long) - 1.0) > 1e-3 { return err(RigErr.NoTurn(name)) }
+    a.turn = q.normalize()
+    return ok()
+}
+
+// Where a name is in the table, or the empty place it would be at.
+fn place_of(slots: []i32, names: []str, name: str) -> i64 {
+    var at = (hash.fnv1a_64(^name[..]) & (slots.len - 1) as u64) as i64
+    loop {
+        if slots[at] < 0 || names[slots[at]] == name { return at }
+        at = (at + 1) & (slots.len - 1)
+    }
+}
+
+fn table(alloc: mem.Allocator, names: []str) -> []i32 {
+    var most = 16
+    loop most < names.len * 2 { most *= 2 }
+    let slots = many[i32](alloc, most, -1)
+    loop i, name in names { slots[place_of(slots, names, name)] = i as i32 }
+    return slots
+}
+
+/// The joint of this name.
+up fn Rig.find(r: *Rig, name: str) -> ?Joint {
+    let i = r.slots[place_of(r.slots, r.names, name)]
+    return if i < 0 { null } else { i as Joint }
+}
+up fn Rig.channel(r: *Rig, name: str) -> ?i64 {
+    loop i, c in r.channels { if c == name { return i } }
+    return null
+}
+up fn Rig.socket(r: *Rig, name: str) -> ?i64 {
+    loop i, s in r.sockets { if s.name == name { return i } }
+    return null
+}
+
+/// How many joints it has, helpers too.
+up fn Rig.count(r: *Rig) -> i64 { return r.names.len }
+/// How many joints a level of detail has: a pose's `count`. 0 has all; past the last it is the last.
+up fn Rig.at(r: *Rig, level: i64) -> i64 { return r.levels[math.clamp(level, 0, r.levels.len - 1)] as i64 }
+
+/// Whether `above` is over `j`, however far, or is `j` itself.
+up fn Rig.under(r: *Rig, j: Joint, above: Joint) -> bool {
+    var at = j
+    loop {
+        if at == above { return true }
+        if (at as i64) < (above as i64) { return false }
+        at = r.parent[at as i64]
+    }
+}
+
+up fn Rig.free(r: *Rig) { disown(r.memory) }
+
+// Every joint in the model at rest.
+fn stands(r: *Rig, out: [][4][4]f32) {
+    loop i in 0..r.count() {
+        let m = one(r.rest, i as Joint).to_matrix()
+        let p = r.parent[i] as i64
+        out[i] = if p < 0 { m } else { math.mul(out[p], m) }
+    }
+}
+
+// What follows from the rest: the height and the id.
+fn finish_up(r: *Rig, alloc: mem.Allocator) {
+    let n = r.count()
+    let at = mem.alloc_array[[4][4]f32](alloc, math.max(n, 1))
+    stands(r, at[0..n])
+    let up_way = r.axes.above.unit[f32]()
+    var (lo, hi) = (math.INF as f32, -math.INF as f32)
     loop i in 0..n {
-        let j = self.joints.ptr[i]
-        if !is_valid_trs(j.rest) { return err(RigError.NonFiniteTransform) }
-        if j.has_inv_bind && !am.is_finite_mat4(j.inv_bind) { return err(RigError.NonFiniteTransform) }
-        if j.parent_authored < -1 || j.parent_authored as i64 >= n {
-            return err(RigError.InvalidParent)
-        }
-        if j.parent_authored as i64 == i { return err(RigError.CycleDetected) }
-        if j.name_len > 0 {
-            let ni = self.names.ptr[j.name_off..(j.name_off + j.name_len)] as str
-            if names.insert(ni,true)!=null {return err(RigError.DuplicateJointName)}
-        }
+        if r.uses[i] == Use.Helper { continue }
+        let high = math.dot(at[i][3].xyz, up_way)
+        lo = math.min(lo, high)
+        hi = math.max(hi, high)
     }
+    r.height = if hi > lo { hi - lo } else { r.axes.metre as f32 }
 
-    // 2. Topological sort (iterative parent walks followed by stable counting sort).
-    var placed = vec.Vec.new[i32](self.alloc)
-    defer placed.free()
-    loop _ in 0..n { placed.push(-1) }
-
-    var eval_to_authored = vec.Vec.new[i32](self.alloc)
-    defer eval_to_authored.free()
-
-    // Roots first (deterministic ascending authored order).
+    var h = hash.Fnv1a64.new()
+    let nothing = [0 as u8]
     loop i in 0..n {
-        if self.joints.ptr[i].parent_authored < 0 {
-            placed.ptr[i] = eval_to_authored.len as i32
-            eval_to_authored.push(i as i32)
-        }
+        h.update(^r.names[i][..])
+        h.update(nothing[..])
+        let p = r.parent[i] as i32
+        h.update([p as u8, (p >> 8) as u8, (p >> 16) as u8, (p >> 24) as u8][..])
     }
+    loop c in r.channels {
+        h.update(^c[..])
+        h.update(nothing[..])
+    }
+    h.update([r.axes.right as u8, r.axes.above as u8, r.axes.ahead as u8][..])
+    r.id = h.finish() ^ hash.of(&r.axes.metre)
+}
 
-    // Compute the pass in which each node would be placed by the original
-    // ascending scan, then counting-sort by pass to preserve evaluation IDs.
-    var work=mem.Arena.new(self.alloc);defer work.destroy()
-    let rounds=mem.alloc_array[i64](&work,n)
-    let offsets=mem.alloc_array[i64](&work,n+1)
-    let path=mem.alloc_array[i64](&work,n)
-    loop i in 0..n {rounds[i]=if placed.ptr[i]>=0 {0} else {-1};offsets[i]=0}
-    offsets[n]=0
+// Whether a skin leans on joints of the body, each with its matrix.
+fn check_skin(s: *Skin, uses: []Use) -> void ! RigErr {
+    if s.joints.len != s.bind.len { return err(RigErr.BadSkin(s.name)) }
+    loop i, j in s.joints {
+        if j as i64 < 0 || j as i64 >= uses.len || uses[j as i64] == Use.Helper { return err(RigErr.BadSkin(s.name)) }
+        loop c in s.bind[i][..] { if !math.all(math.is_finite(c)) { return err(RigErr.NotFinite(s.name)) } }
+    }
+    return ok()
+}
+
+/// Whether all of it holds together, as what `finish` gives does: for a rig that was read from a file.
+up fn Rig.check(r: *Rig) -> void ! RigErr {
+    let n = r.count()
+    if n == 0 { return err(RigErr.Empty) }
+    if !r.axes.sound() { return err(RigErr.BadAxes) }
+    if r.parent.len != n || r.uses.len != n || r.rest.len != groups(n) || r.channel_rest.len != r.channels.len { return err(RigErr.Empty) }
+    if r.levels.len == 0 || r.levels[0] as i64 != n { return err(RigErr.Empty) }
     loop i in 0..n {
-        if rounds[i]>=0 {continue}
-        var at=i;var depth=0
-        loop rounds[at]== -1 {
-            rounds[at]= -2; path[depth]=at;depth+=1
-            at=self.joints.ptr[at].parent_authored as i64
-        }
-        if rounds[at]== -2 {return err(RigError.CycleDetected)}
-        loop depth>0 {
-            depth-=1
-            let child=path[depth]
-            let pass=rounds[at]+(if rounds[at]==0 || child<at {1} else {0})
-            rounds[child]=pass;offsets[pass]+=1;at=child
-        }
+        let p = r.parent[i] as i64
+        if p < -1 { return err(RigErr.NoParent(r.names[i])) }
+        if p >= i { return err(RigErr.Loop(r.names[i])) }
+        var a = one(r.rest, i as Joint)
+        try put_right(r.names[i], &a)
+        let found = r.find(r.names[i])
+        if found == null || found != i as Joint { return err(RigErr.TwoOfOneName(r.names[i])) }
     }
-    var cursor=eval_to_authored.len
-    loop i in 1..n {let count=offsets[i];offsets[i]=cursor;cursor+=count}
-    eval_to_authored.reserve(n-eval_to_authored.len);eval_to_authored.len=n
+    loop i, c in r.channel_rest { if !math.is_finite(c) { return err(RigErr.NotFinite(r.channels[i])) } }
+    loop l in r.levels { if l < 0 || l as i64 > n { return err(RigErr.Empty) } }
+    loop s in r.sockets { if s.joint as i64 < 0 || s.joint as i64 >= n { return err(RigErr.NoJoint(s.name)) } }
+    loop i in 0..r.skins.len { try check_skin(&r.skins[i], r.uses) }
+    return ok()
+}
+
+/// The rig, or what was wrong. Joints keep the order they were given in, but that parents come first; `at` has the new numbers.
+/// Turns as good as one long are made it.
+up fn Builder.finish(b: *Builder, alloc: mem.Allocator) -> Rig ! RigErr {
+    let parts = b.parts.slice()
+    let n = parts.len
+    if n == 0 { return err(RigErr.Empty) }
+    if !b.axes.sound() { return err(RigErr.BadAxes) }
+    b.numbers.clear()
+    b.numbers.resize(n, -1 as Joint)
+    let numbers = b.numbers.slice()
+    loop p in parts { if p.parent < -1 || p.parent >= n { return err(RigErr.NoParent(p.name)) } }
+
+    let memory = own(alloc)
+    errdefer disown(memory)
+    let a: mem.Allocator = memory
+    let names = many[str](a, n, "")
+    let parent = many[Joint](a, n, -1 as Joint)
+    let uses = many[Use](a, n, Use.Body)
+    let rest = eights(a, groups(n))
+    // Each with those above it first.
+    var next = 0
     loop i in 0..n {
-        let pass=rounds[i]
-        if pass==0 {continue}
-        let pos=offsets[pass];offsets[pass]+=1
-        eval_to_authored.ptr[pos]=i as i32;placed.ptr[i]=pos as i32
-    }
-
-    // 3. Validate sockets and skin joint indices before allocating final Rig.
-    loop i in 0..self.sockets.len {
-        let s = self.sockets.ptr[i]
-        if s.joint_authored < 0 || s.joint_authored as i64 >= n { return err(RigError.InvalidSocket) }
-        if !is_valid_trs(s.local) { return err(RigError.NonFiniteTransform) }
-    }
-    loop i in 0..self.skin_authored.len {
-        let aid = self.skin_authored.ptr[i]
-        if aid < 0 || aid as i64 >= n { return err(RigError.InvalidJointIndex) }
-    }
-
-    // 4. Compute rest globals in eval order so missing inv_bind matrices can be derived.
-    var rest_globals = vec.Vec.new[[4][4]f64](self.alloc)
-    defer rest_globals.free()
-    loop e in 0..n {
-        let aid = eval_to_authored.ptr[e] as i64
-        let bj = self.joints.ptr[aid]
-        let lm = bj.rest.to_mat4()
-        let gm = if bj.parent_authored < 0 {
-            lm
-        } else {
-            let pe = placed.ptr[bj.parent_authored as i64] as i64
-            math.mul(rest_globals.ptr[pe], lm)
-        }
-        rest_globals.push(gm)
-    }
-
-    // 5. Build immutable output Rig.
-    var out = Rig {
-        alloc: out_alloc,
-        joints: vec.Vec.new[Joint](out_alloc),
-        authored_to_eval: vec.Vec.new[i32](out_alloc),
-        skin_joints: vec.Vec.new[i32](out_alloc),
-        skin_inv_binds: vec.Vec.new[[4][4]f64](out_alloc),
-        sockets: vec.Vec.new[Socket](out_alloc),
-        names: vec.Vec.new[u8](out_alloc),
-    }
-
-    loop i in 0..self.names.len { out.names.push(self.names.ptr[i]) }
-    loop i in 0..n { out.authored_to_eval.push(placed.ptr[i]) }
-
-    loop e in 0..n {
-        let aid = eval_to_authored.ptr[e]
-        let bj = self.joints.ptr[aid as i64]
-        let pe = if bj.parent_authored < 0 { -1 as i32 } else { placed.ptr[bj.parent_authored as i64] }
-        out.joints.push(Joint {
-            name_off: bj.name_off,
-            name_len: bj.name_len,
-            parent: pe,
-            authored_id: aid,
-            rest: am.Trs {
-                t: bj.rest.t,
-                r: bj.rest.r.normalize(),
-                s: bj.rest.s,
-            },
-        })
-    }
-
-    // Skin palette
-    let use_explicit = self.skin_authored.len > 0
-    let skin_len = if use_explicit { self.skin_authored.len } else { n }
-    loop s in 0..skin_len {
-        let aid = if use_explicit { self.skin_authored.ptr[s] } else { s as i32 }
-        let e = placed.ptr[aid as i64]
-        let bj = self.joints.ptr[aid as i64]
-        let ib = if bj.has_inv_bind {
-            bj.inv_bind
-        } else {
-            let inv = am.mat4_inverse(rest_globals.ptr[e as i64])
-            if inv == null {
-                out.destroy()
-                return err(RigError.SingularBindPose)
+        loop numbers[i] as i64 < 0 {
+            var at = i
+            var steps = 0
+            loop {
+                let p = parts[at].parent
+                if p < 0 || numbers[p] as i64 >= 0 { break }
+                at = p
+                steps += 1
+                if steps > n { return err(RigErr.Loop(parts[i].name)) }
             }
-            inv
+            let part = &parts[at]
+            var stand = part.rest
+            try put_right(part.name, &stand)
+            names[next] = kept_text(a, part.name)
+            if part.parent >= 0 { parent[next] = numbers[part.parent] }
+            uses[next] = part.of
+            put(rest, next as Joint, stand)
+            numbers[at] = next as Joint
+            next += 1
         }
-        out.skin_joints.push(e)
-        out.skin_inv_binds.push(ib)
     }
 
-    // Sockets
-    loop i in 0..self.sockets.len {
-        let bs = self.sockets.ptr[i]
-        out.sockets.push(Socket {
-            name_off: bs.name_off,
-            name_len: bs.name_len,
-            joint: placed.ptr[bs.joint_authored as i64],
-            local: am.Trs {
-                t: bs.local.t,
-                r: bs.local.r.normalize(),
-                s: bs.local.s,
-            },
-        })
+    let slots = table(a, names)
+    loop i, p in parts { if slots[place_of(slots, names, p.name)] != numbers[i] as i32 { return err(RigErr.TwoOfOneName(p.name)) } }
+    let channels = many[str](a, b.channels.len, "")
+    let channel_rest = many[f32](a, b.channels.len, 0.0)
+    loop i, c in b.channels.slice() {
+        if !math.is_finite(c.1) { return err(RigErr.NotFinite(c.0)) }
+        channels[i] = kept_text(a, c.0)
+        channel_rest[i] = c.1
     }
-
+    let sockets = mem.alloc_array[Socket](a, math.max(1, b.places.len))
+    loop i, s in b.places.slice() {
+        if s.joint < 0 || s.joint >= n { return err(RigErr.NoJoint(s.name)) }
+        var at = s.at
+        try put_right(s.name, &at)
+        sockets[i] = Socket { name: kept_text(a, s.name), joint: numbers[s.joint], at }
+    }
+    let skins = mem.alloc_array[Skin](a, math.max(1, b.leans.len))
+    loop i, s in b.leans.slice() {
+        let joints = many[Joint](a, s.joints.len, -1 as Joint)
+        loop k, j in s.joints {
+            if j < 0 || j >= n { return err(RigErr.BadSkin(s.name)) }
+            joints[k] = numbers[j]
+        }
+        let bind = kept(a, s.bind)
+        // What is wrong is said by the caller's own name: that of the rig goes with it.
+        let given = Skin { name: s.name, joints, bind }
+        try check_skin(&given, uses)
+        skins[i] = Skin { name: kept_text(a, s.name), joints, bind }
+    }
+    let levels = many[i32](a, 1, n as i32)
+    var out = Rig {
+        names, parent, uses, rest, channels, channel_rest, sockets: sockets[0..b.places.len], skins: skins[0..b.leans.len],
+        axes: b.axes, height: 0.0, levels, id: 0, slots, memory,
+    }
+    finish_up(&out, out.memory)
     return ok(out)
 }
 
-// ===========================================================================
-// Reusable Per-Instance Pose Buffer (zero allocations during evaluation)
-// ===========================================================================
-
-up type Pose = {
-    alloc: mem.Allocator,
-    local: vec.Vec[am.Trs],     // indexed by eval joint index
-    global: vec.Vec[[4][4]f64],   // indexed by eval joint index
-    dirty: vec.Vec[u8],         // 1 = local changed or ancestor dirty
-}
-
-/// Evaluates all global matrices in topological order (`global[i] = global[parent] * local[i]`).
-/// Exact affine multiplication preserves shear under rotated nonuniform parent scales.
-up fn Pose.eval_globals(self: *Pose, rig: *Rig) {
-    let n = rig.joints.len
-    loop i in 0..n {
-        let lm = self.local.ptr[i].to_mat4()
-        let p = rig.joints.ptr[i].parent
-        if p < 0 {
-            self.global.ptr[i] = lm
-        } else {
-            self.global.ptr[i] = math.mul(self.global.ptr[p as i64], lm)
-        }
-        self.dirty.ptr[i] = 0
+/// The same figure in another convention: every place, turn and matrix taken there. Clips go by `clip.into`, with the same
+/// axes.
+up fn Rig.into(r: *Rig, to: axes.Axes, alloc: mem.Allocator) -> Rig {
+    let across = axes.change(r.axes, to)
+    let memory = own(alloc)
+    let a: mem.Allocator = memory
+    let names = many[str](a, r.names.len, "")
+    loop i, s in r.names { names[i] = kept_text(a, s) }
+    let channels = many[str](a, r.channels.len, "")
+    loop i, s in r.channels { channels[i] = kept_text(a, s) }
+    let rest = eights(a, r.rest.len)
+    loop i, g in r.rest { rest[i] = across.trs(g) }
+    let sockets = kept(a, r.sockets)
+    loop i, s in r.sockets { sockets[i] = Socket { name: kept_text(a, s.name), joint: s.joint, at: across.trs(s.at) } }
+    let skins = kept(a, r.skins)
+    loop i, s in r.skins {
+        let bind = kept(a, s.bind)
+        loop k in 0..bind.len { bind[k] = across.matrix(bind[k]) }
+        skins[i] = Skin { name: kept_text(a, s.name), joints: kept(a, s.joints), bind }
     }
-}
-
-up fn Pose.new(alloc: mem.Allocator, rig: *Rig) -> Pose {
-    var p = Pose {
-        alloc: alloc,
-        local: vec.Vec.new[am.Trs](alloc),
-        global: vec.Vec.new[[4][4]f64](alloc),
-        dirty: vec.Vec.new[u8](alloc),
+    let levels = kept(a, r.levels)
+    var out = Rig {
+        names, parent: kept(a, r.parent), uses: kept(a, r.uses), rest, channels, channel_rest: kept(a, r.channel_rest), sockets, skins,
+        axes: to, height: 0.0, levels, id: 0, slots: kept(a, r.slots), memory,
     }
-    loop i in 0..rig.joints.len {
-        p.local.push(rig.joints.ptr[i].rest)
-        p.global.push(math.identity[f64, 4]())
-        p.dirty.push(1)
+    finish_up(&out, out.memory)
+    return out
+}
+
+/// Into a file, under a name.
+up fn Rig.save(r: *Rig, w: *sanim.Writer, name: str) { w.put("rig", name, r) }
+
+/// The rig of this name out of a file, checked. The file's bytes must last as long as it does.
+up fn load(b: *sanim.Box, name: str, alloc: mem.Allocator) -> Rig ! sanim.SanimErr {
+    let i = try b.find("rig", name)
+    let memory = own(alloc)
+    var r = b.get[Rig](i, memory) catch |e| {
+        disown(memory)
+        return err(e)
     }
-    p.eval_globals(rig)
-    return p
-}
-
-up fn Pose.destroy(self: *Pose) {
-    self.local.free()
-    self.global.free()
-    self.dirty.free()
-}
-
-up fn Pose.reset_to_rest(self: *Pose, rig: *Rig) {
-    let n = rig.joints.len
-    loop i in 0..n {
-        self.local.ptr[i] = rig.joints.ptr[i].rest
-        self.dirty.ptr[i] = 1
+    r.memory = memory
+    // What follows from the rest is worked out again and not believed.
+    r.slots = table(memory, r.names)
+    var good = true
+    r.check() catch { good = false }
+    if !good {
+        disown(memory)
+        return err(sanim.SanimErr.Broken(b.parts[i].name))
     }
+    finish_up(&r, memory)
+    return ok(r)
 }
 
-up fn Pose.set_local(self: *Pose, eval_idx: i32, trs: am.Trs) {
-    if eval_idx < 0 || eval_idx as i64 >= self.local.len { return }
-    self.local.ptr[eval_idx as i64] = trs
-    self.dirty.ptr[eval_idx as i64] = 1
-}
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
 
-up fn Pose.set_local_authored(self: *Pose, rig: *Rig, authored_id: i32, trs: am.Trs) {
-    let e = rig.eval_index(authored_id)
-    if e >= 0 { self.set_local(e, trs) }
-}
+test use std.testing
+test use std.rand
 
-/// Evaluates only dirty joints and their descendants. Returns the number of joints recomputed.
-up fn Pose.eval_dirty(self: *Pose, rig: *Rig) -> i64 {
-    let n = rig.joints.len
-    var count: i64 = 0
-    loop i in 0..n {
-        let p = rig.joints.ptr[i].parent
-        let is_dirty = self.dirty.ptr[i] != 0 || (p >= 0 && self.dirty.ptr[p as i64] != 0)
-        if is_dirty {
-            self.dirty.ptr[i] = 1
-            let lm = self.local.ptr[i].to_mat4()
-            if p < 0 {
-                self.global.ptr[i] = lm
-            } else {
-                self.global.ptr[i] = math.mul(self.global.ptr[p as i64], lm)
-            }
-            count += 1
+test fn stand(x: f32, y: f32, z: f32) -> trs.Trs[f32] { return trs.Trs[f32] { at: [x, y, z], turn: quat.Quat.still[f32](), size: [1.0; 3] } }
+test fn at(j: ?Joint) -> i64 { return if j == null { -1 } else { j as i64 } }
+test fn fault(b: *Builder) -> str {
+    var r = b.finish(&testing.alloc) catch |e| {
+        return match e {
+            Empty => "empty" BadAxes => "axes" TwoOfOneName(n) => n NoParent(n) => n Loop(n) => n NotFinite(n) => n NoSize(n) => n NoTurn(n) => n BadSkin(n) => n NoJoint(n) => n
         }
     }
-    loop i in 0..n { self.dirty.ptr[i] = 0 }
-    return count
+    r.free()
+    return "none"
 }
 
-/// Returns the world/model-space transform of `socket_idx`.
-up fn Pose.socket_global(self: *Pose, rig: *Rig, socket_idx: i32) -> [4][4]f64 {
-    if socket_idx < 0 || socket_idx as i64 >= rig.sockets.len { return math.identity[f64, 4]() }
-    let s = rig.sockets.ptr[socket_idx as i64]
-    return math.mul(self.global.ptr[s.joint as i64], s.local.to_mat4())
+test "joints in any order, and found again" {
+    var b = Builder.new(&testing.alloc, axes.HOME)
+    defer b.free()
+    let foot = b.joint("foot", 1, stand(0.0, -0.4, 0.0))
+    _ = b.joint("knee", 2, stand(0.0, -0.4, 0.0))
+    let hips = b.joint("hips", -1, stand(0.0, 0.9, 0.0))
+    let goal = b.helper("goal", -1, stand(0.0, 9.0, 0.0))
+    _ = b.channel("smile", 0.25)
+    b.socket("ankle", foot, stand(0.1, 0.0, 0.0))
+    b.skin("boot", [foot, hips][..], [math.identity[f32, 4](), math.identity[f32, 4]()][..])
+    var r = b.finish(&testing.alloc) catch { panic("no rig") }
+    defer r.free()
+    assert(r.names[0] == "hips" && r.names[1] == "knee" && r.names[2] == "foot" && r.names[3] == "goal")
+    assert(r.parent[2] == 1 as Joint && b.at(hips) == 0 as Joint && b.at(goal) == 3 as Joint)
+    assert(at(r.find("foot")) == 2 && at(r.find("toe")) == -1 && r.channel("smile") != null)
+    assert(math.abs(r.height - 0.8) < 1e-6 && r.uses[3] == Use.Helper)
+    assert(r.skins[0].joints[0] == 2 as Joint && r.sockets[0].joint == 2 as Joint)
+    assert(r.under(2 as Joint, 0 as Joint) && !r.under(3 as Joint, 0 as Joint) && one(r.rest, 2 as Joint).at.y == -0.4)
 }
 
-/// Computes `out[s] = mesh_global_inv * global[skin_joints[s]] * inv_bind[s]` into caller memory.
-/// Returns the number of palette entries written.
-up fn Pose.compute_skin_palette(self: *Pose, rig: *Rig, mesh_global_inv: [4][4]f64, out: [][4][4]f64) -> i64 {
-    let count = if rig.skin_joints.len < out.len { rig.skin_joints.len } else { out.len }
-    loop s in 0..count {
-        let j = rig.skin_joints.ptr[s] as i64
-        out[s] = math.mul(math.mul(mesh_global_inv, self.global.ptr[j]), rig.skin_inv_binds.ptr[s])
-    }
-    return count
-}
-
-/// Computes skin palette directly into column-major `[16]f32` matrices (glTF/Vulkan layout).
-up fn Pose.compute_skin_palette_col_f32(self: *Pose, rig: *Rig, mesh_global_inv: [4][4]f64, out: [][16]f32) -> i64 {
-    let count = if rig.skin_joints.len < out.len { rig.skin_joints.len } else { out.len }
-    loop s in 0..count {
-        let j = rig.skin_joints.ptr[s] as i64
-        let m = math.mul(math.mul(mesh_global_inv, self.global.ptr[j]), rig.skin_inv_binds.ptr[s])
-        out[s] = am.mat4_to_col_f32(m)
-    }
-    return count
-}
-
-/// Samples a `Clip` directly into `pose.local` (mapping clip `target` as authored joint index),
-/// resetting all unkeyed channels to `rig` rest values first, and marks affected joints dirty.
-up fn sample_clip_to_pose(clip: *ac.Clip, rig: *Rig, cursor: ?*ac.Cursor, t: f64, pose: *Pose) {
-    pose.reset_to_rest(rig)
-    var buf = [0.0; 4]
-    loop i in 0..clip.tracks.len {
-        let tr = clip.tracks.ptr[i]
-        let e = rig.eval_index(tr.target as i32)
-        if e < 0 { continue }
-        ac.eval_track(clip, i, t, cursor, &buf)
-        match tr.kind {
-            ac.ChannelKind.Translation => pose.local.ptr[e as i64].t = [buf[0], buf[1], buf[2]]
-            ac.ChannelKind.Rotation => pose.local.ptr[e as i64].r = am.quat(buf[0], buf[1], buf[2], buf[3]).normalize()
-            ac.ChannelKind.Scale => pose.local.ptr[e as i64].s = [buf[0], buf[1], buf[2]]
-            _ => {}
+test "what cannot be is refused by name" {
+    loop k in 0..9 {
+        var b = Builder.new(&testing.alloc, axes.HOME)
+        defer b.free()
+        let a = b.joint("a", -1, stand(0.0, 0.0, 0.0))
+        var bad = stand(0.0, 0.0, 0.0)
+        match k {
+            0 => { _ = b.joint("a", a, bad) }
+            1 => { _ = b.joint("b", 7, bad) }
+            2 => { _ = b.joint("b", 2, bad) _ = b.joint("c", 1, bad) }
+            3 => { bad.at.x = math.NAN _ = b.joint("b", a, bad) }
+            4 => { bad.size.y = 0.0 _ = b.joint("b", a, bad) }
+            5 => { bad.turn.w = 1.1 _ = b.joint("b", a, bad) }
+            6 => { b.skin("s", [b.helper("h", a, bad)][..], [math.identity[f32, 4]()][..]) }
+            7 => { b.skin("s", [a][..], [math.identity[f32, 4]()][0..0]) }
+            _ => { b.socket("p", 3, bad) }
         }
+        assert(fault(&b) == ["a", "b", "b", "b", "b", "b", "s", "s", "p"][k])
+    }
+    var none = Builder.new(&testing.alloc, axes.HOME)
+    assert(fault(&none) == "empty")
+}
+
+test "to another convention and back" {
+    var b = Builder.new(&testing.alloc, axes.HOME)
+    defer b.free()
+    var r = rand.Rng.new(3)
+    loop i in 0..20 {
+        let q = quat.Quat.exp([r.next_f64() as f32, r.next_f64() as f32, r.next_f64() as f32])
+        let names = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t"]
+        _ = b.joint(names[i], if i == 0 { -1 } else { i / 2 }, trs.Trs[f32] { at: [r.next_f64() as f32, 1.0, 0.25], turn: q, size: [1.0, 2.0, 1.5] })
+    }
+    var one_way = b.finish(&testing.alloc) catch { panic("no rig") }
+    defer one_way.free()
+    var there = one_way.into(axes.UNREAL, &testing.alloc)
+    defer there.free()
+    var back = there.into(axes.HOME, &testing.alloc)
+    defer back.free()
+    assert(there.id != one_way.id && back.id == one_way.id && math.abs(there.height - one_way.height * 100.0) < 1e-3)
+    let c = axes.change(axes.HOME, axes.UNREAL)
+    var (m, n) = ([math.identity[f32, 4](); 20], [math.identity[f32, 4](); 20])
+    stands(&one_way, m[..])
+    stands(&there, n[..])
+    loop i in 0..20 {
+        assert(math.distance(c.place(m[i][3].xyz), n[i][3].xyz) < 1e-2)
+        let (p, q) = (one(one_way.rest, i as Joint), one(back.rest, i as Joint))
+        assert(math.distance(p.at, q.at) < 1e-6 && p.turn == q.turn && p.size == q.size)
     }
 }

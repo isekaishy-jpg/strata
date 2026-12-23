@@ -43,7 +43,10 @@ const WHOLE: usize = usize::MAX;
 /// allocation.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Summary {
+    /// Of a function that may give an error, what it gives when all is well.
     result: Set,
+    /// And the error.
+    error: Set,
     /// The parameters through which it may store a fresh allocation: a local whose address
     /// is passed there comes to own memory, as one that was given it in its `let` does.
     fills: BTreeSet<usize>,
@@ -98,8 +101,10 @@ pub fn check(program: &TypedProgram) -> Result<(), Diagnostic> {
         if let Some(d) = fa.error {
             return Err(d);
         }
+        let outside = |s: &Set| s.iter().copied().filter(|o| !matches!(o, Origin::Local(_) | Origin::Owned(_))).collect();
         let s = Summary {
-            result: fa.result.iter().copied().filter(|o| !matches!(o, Origin::Local(_) | Origin::Owned(_))).collect(),
+            result: outside(&fa.result),
+            error: outside(&fa.result_error),
             fills: fa.fills.clone(),
         };
         if s != summaries[i] {
@@ -261,6 +266,16 @@ pub(crate) fn visit_expr(e: &TypedExpr, f: &mut dyn FnMut(Seen)) {
     }
 }
 
+/// What a value taken apart by a pattern may point into.
+enum Taken {
+    /// All of it as one.
+    Whole(Set),
+    /// Each field of one that is written out, by its bytes.
+    Fields(Vec<(usize, usize, Set)>),
+    /// Part of a local, from this byte of it on.
+    Local(usize, usize),
+}
+
 /// Whether a value of `ty` can hold an address.
 fn holds_pointer(ty: &Ty, types: &TypeTable) -> bool {
     match ty.base() {
@@ -295,10 +310,13 @@ struct FnAnalysis<'a> {
     local_names: Vec<String>,
     origins: Vec<Vec<(usize, usize, Set)>>,
     changed: bool,
-    /// What the function's result may point into.
+    /// What the function's result may point into, and its error.
     result: Set,
+    result_error: Set,
     /// The parameters through which it may store a fresh allocation.
     fills: BTreeSet<usize>,
+    /// The locals a `defer` names, which may free what they own when the function returns.
+    deferred: BTreeSet<usize>,
     error: Option<Diagnostic>,
     /// The position of the statement being looked at, for messages.
     at: Option<Span>,
@@ -326,7 +344,9 @@ impl<'a> FnAnalysis<'a> {
             origins: Vec::new(),
             changed: false,
             result: Set::new(),
+            result_error: Set::new(),
             fills: BTreeSet::new(),
+            deferred: BTreeSet::new(),
             error: None,
             at: None,
         };
@@ -367,15 +387,14 @@ impl<'a> FnAnalysis<'a> {
 
     /// The local `name` names here.
     fn local(&mut self, name: &str) -> usize {
-        for scope in self.scopes.iter().rev() {
-            if let Some((_, n)) = scope.iter().rev().find(|(held, _)| held == name) {
-                return *n;
-            }
-        }
-        match self.names.get(name) {
-            Some(&n) => n,
+        match self.in_scope(name).or_else(|| self.names.get(name).copied()) {
+            Some(n) => n,
             None => self.new_local(name),
         }
+    }
+
+    fn in_scope(&self, name: &str) -> Option<usize> {
+        self.scopes.iter().rev().find_map(|scope| scope.iter().rev().find(|(held, _)| held == name)).map(|x| x.1)
     }
 
     /// Work out every local's origins (flow-insensitive: until nothing changes).
@@ -469,13 +488,7 @@ impl<'a> FnAnalysis<'a> {
                 // A record written out keeps its fields apart.
                 // The value is read before the name is in scope: `let p = p` reads an outer `p`.
                 if let TypedExprKind::StructLit { fields, .. } = &init.kind {
-                    let mut parts = Vec::new();
-                    for (off, x) in fields {
-                        let v = self.eval(x);
-                        if holds_pointer(&x.ty, &self.program.types) {
-                            parts.push((*off, self.program.types.size_of(&x.ty), v));
-                        }
-                    }
+                    let parts = self.fields(fields);
                     let n = self.declare(name);
                     for (off, len, v) in parts {
                         self.add_range(n, off, len, &v);
@@ -488,7 +501,7 @@ impl<'a> FnAnalysis<'a> {
             }
             TypedStmt::LetPattern { pattern, init, .. } => {
                 let v = self.matched(init, std::iter::once(&**pattern));
-                self.bind_pattern(pattern, &v);
+                self.bind_taken(pattern, &v);
             }
             TypedStmt::Assign { target, value, .. } => {
                 let v = self.eval(value);
@@ -535,7 +548,7 @@ impl<'a> FnAnalysis<'a> {
                 let v = self.matched(scrutinee, arms.iter().map(|a| &a.pattern));
                 for a in arms {
                     self.scopes.push(Vec::new());
-                    self.bind_pattern(&a.pattern, &v);
+                    self.bind_taken(&a.pattern, &v);
                     if let Some(g) = &a.guard {
                         self.eval(g);
                     }
@@ -543,13 +556,23 @@ impl<'a> FnAnalysis<'a> {
                     self.scopes.pop();
                 }
             }
-            TypedStmt::Defer(s) | TypedStmt::ErrDefer(s) => self.visit_stmt(s),
+            TypedStmt::Defer(s) => {
+                visit_stmt(s, &mut |seen| {
+                    if let Seen::Expr(TypedExpr { kind: TypedExprKind::Local(name), .. }) = seen
+                        && let Some(n) = self.in_scope(name)
+                    {
+                        self.changed |= self.deferred.insert(n);
+                    }
+                });
+                self.visit_stmt(s)
+            }
+            TypedStmt::ErrDefer(s) => self.visit_stmt(s),
             TypedStmt::Block(b) => self.visit_block(b),
             TypedStmt::Return(Some(e)) => {
-                let v = self.eval(e);
-                for o in &v {
-                    self.result.insert(*o);
-                }
+                let (value, error) = self.eval_result(e);
+                self.result.extend(value.iter().copied());
+                self.result_error.extend(error.iter().copied());
+                let v = value.union(&error).copied().collect();
                 if holds_pointer(&self.f.ret, &self.program.types) {
                     self.check_leaving(&v, Leaving::Return);
                 }
@@ -561,8 +584,49 @@ impl<'a> FnAnalysis<'a> {
         }
     }
 
+    /// What each field written out may point into, by its bytes.
+    fn fields(&mut self, fields: &[(usize, TypedExpr)]) -> Vec<(usize, usize, Set)> {
+        let mut parts = Vec::new();
+        for (off, x) in fields {
+            let v = self.eval(x);
+            if holds_pointer(&x.ty, &self.program.types) {
+                parts.push((*off, self.program.types.size_of(&x.ty), v));
+            }
+        }
+        // A local that is itself one of the fields takes the memory it owns along, unless a `defer` may
+        // free it: what the other fields point into there is owned by whoever holds the record.
+        for (_, x) in fields {
+            if let TypedExprKind::Local(name) = &x.kind
+                && matches!(x.ty.base(), Ty::Struct(_) | Ty::Union(_) | Ty::Array { .. })
+                && let n = self.local(name)
+                && !self.deferred.contains(&n)
+            {
+                for (_, _, v) in &mut parts {
+                    if v.remove(&Origin::Owned(n)) {
+                        v.insert(Origin::Fresh);
+                    }
+                }
+            }
+        }
+        parts
+    }
+
     /// What the names of `patterns`, matched against `e`, may point into.
-    fn matched<'p>(&mut self, e: &TypedExpr, patterns: impl Iterator<Item = &'p TypedPattern> + Clone) -> Set {
+    fn matched<'p>(&mut self, e: &TypedExpr, patterns: impl Iterator<Item = &'p TypedPattern> + Clone) -> Taken {
+        // A pattern that takes a value apart by its fields and holds no place in it: each to its own.
+        if patterns.clone().any(|p| matches!(p, TypedPattern::Parts(_))) && !patterns.clone().any(|p| p.points_in()) {
+            if let TypedExprKind::StructLit { fields, .. } = &e.kind {
+                return Taken::Fields(self.fields(fields));
+            }
+            if let Some((n, off, _)) = self.path(e) {
+                self.eval(e);
+                return Taken::Local(n, off);
+            }
+        }
+        Taken::Whole(self.matched_whole(e, patterns))
+    }
+
+    fn matched_whole<'p>(&mut self, e: &TypedExpr, patterns: impl Iterator<Item = &'p TypedPattern> + Clone) -> Set {
         let mut v = self.eval(e);
         // Matched through the pointer, what is bound is what it points at.
         if patterns.clone().any(|p| matches!(p, TypedPattern::Through(_)))
@@ -577,6 +641,25 @@ impl<'a> FnAnalysis<'a> {
             v.extend(self.address(e));
         }
         v
+    }
+
+    fn bind_taken(&mut self, p: &TypedPattern, v: &Taken) {
+        let within = |fa: &Self, off: usize, len: usize| -> Set {
+            match v {
+                Taken::Whole(v) => v.clone(),
+                Taken::Fields(all) => all.iter().filter(|(o, l, _)| *o < off.saturating_add(len) && off < o + l).flat_map(|x| x.2.iter().copied()).collect(),
+                Taken::Local(n, at) => fa.read_range(*n, at + off, len),
+            }
+        };
+        if let (TypedPattern::Parts(parts), Taken::Fields(_) | Taken::Local(..)) = (p, v) {
+            for part in parts {
+                let v = within(self, part.off, self.program.types.size_of(&part.ty));
+                self.bind_pattern(&part.pattern, &v);
+            }
+        } else {
+            let v = within(self, 0, WHOLE);
+            self.bind_pattern(p, &v);
+        }
     }
 
     fn bind_pattern(&mut self, p: &TypedPattern, v: &Set) {
@@ -742,11 +825,17 @@ impl<'a> FnAnalysis<'a> {
         }
     }
 
-    /// A call to `id` with arguments of origins `args`: its summary in terms of them.
-    fn apply(&self, id: FnId, args: &[Set], ty: &Ty) -> Set {
-        let Some(&i) = self.by_id.get(&id) else { return Set::from([Origin::Fresh]) };
+    /// A call to `id` with arguments of origins `args`: its summary in terms of them, of the value it gives
+    /// and of its error.
+    fn apply(&self, id: FnId, args: &[Set], ty: &Ty) -> (Set, Set) {
+        let Some(&i) = self.by_id.get(&id) else { return (Set::from([Origin::Fresh]), Set::new()) };
+        let Summary { result, error, .. } = &self.summaries[i];
+        (self.in_terms_of(result, args, ty), self.in_terms_of(error, args, ty))
+    }
+
+    fn in_terms_of(&self, result: &Set, args: &[Set], ty: &Ty) -> Set {
         let mut out = Set::new();
-        for o in &self.summaries[i].result {
+        for o in result {
             match *o {
                 Origin::Param(k) => {
                     if let Some(a) = args.get(k) {
@@ -779,6 +868,50 @@ impl<'a> FnAnalysis<'a> {
         }
     }
 
+    /// What the value `e` holds when all is well may point into, and what its error may. Of one that is no
+    /// result there is no error.
+    fn eval_result(&mut self, e: &TypedExpr) -> (Set, Set) {
+        use TypedExprKind as K;
+        let Ty::ErrorUnion { ok, err } = e.ty.base() else { return (self.eval(e), Set::new()) };
+        let (value, error) = match &e.kind {
+            K::Ok(Some(x)) => (self.eval(x), Set::new()),
+            K::Err(x) => (Set::new(), self.eval(x)),
+            K::Call { .. } | K::InterfaceCall { .. } => self.call(e),
+            _ => {
+                let v = self.eval(e);
+                (v.clone(), v)
+            }
+        };
+        let keep = |v: Set, ty: &Ty| if holds_pointer(ty, &self.program.types) { v } else { Set::new() };
+        (keep(value, ok), keep(error, err))
+    }
+
+    /// A call: what it gives, and its error.
+    fn call(&mut self, e: &TypedExpr) -> (Set, Set) {
+        match &e.kind {
+            TypedExprKind::Call { fn_id, args } => {
+                let a: Vec<Set> = args.iter().map(|x| self.eval(x)).collect();
+                self.fill(*fn_id, &a);
+                self.apply(*fn_id, &a, &e.ty)
+            }
+            TypedExprKind::InterfaceCall { receiver, iface_id, method_idx, args, .. } => {
+                let mut a = vec![self.eval(receiver)];
+                a.extend(args.iter().map(|x| self.eval(x)));
+                let mut out = (Set::new(), Set::new());
+                if let Some(ids) = self.impls.get(&(*iface_id, *method_idx)) {
+                    for id in ids {
+                        self.fill(*id, &a);
+                        let (value, error) = self.apply(*id, &a, &e.ty);
+                        out.0.extend(value);
+                        out.1.extend(error);
+                    }
+                }
+                out
+            }
+            _ => unreachable!("a call"),
+        }
+    }
+
     fn eval_kind(&mut self, e: &TypedExpr) -> Set {
         use TypedExprKind as K;
         match &e.kind {
@@ -797,7 +930,14 @@ impl<'a> FnAnalysis<'a> {
                 v.insert(Origin::Fresh);
                 v
             }
-            K::OptWrap(x) | K::OptValue(x) | K::SlicePtr(x) | K::Cast { expr: x, .. } | K::Err(x) | K::Try(x)
+            // The error goes to the caller.
+            K::Try(x) => {
+                let (value, error) = self.eval_result(x);
+                self.result_error.extend(error.iter().copied());
+                self.check_leaving(&error, Leaving::Return);
+                value
+            }
+            K::OptWrap(x) | K::OptValue(x) | K::SlicePtr(x) | K::Cast { expr: x, .. } | K::Err(x)
             | K::Ok(Some(x)) | K::MakeInterface { data_ptr: x, .. } => self.eval(x),
             K::Unary { expr, .. } => self.eval(expr),
             K::OptHas(x) | K::SliceLen(x) => {
@@ -814,10 +954,10 @@ impl<'a> FnAnalysis<'a> {
                     l.union(&r).copied().collect()
                 }
             }
-            K::Call { fn_id, args } => {
-                let a: Vec<Set> = args.iter().map(|x| self.eval(x)).collect();
-                self.fill(*fn_id, &a);
-                self.apply(*fn_id, &a, &e.ty)
+            K::Call { .. } | K::InterfaceCall { .. } => {
+                let (mut value, error) = self.call(e);
+                value.extend(error);
+                value
             }
             K::CallExtern { args, .. } => {
                 args.iter().for_each(|x| {
@@ -831,18 +971,6 @@ impl<'a> FnAnalysis<'a> {
                 for x in args {
                     let a = self.eval(x);
                     out.extend(self.deep(&a, &e.ty));
-                }
-                out
-            }
-            K::InterfaceCall { receiver, iface_id, method_idx, args, .. } => {
-                let mut a = vec![self.eval(receiver)];
-                a.extend(args.iter().map(|x| self.eval(x)));
-                let mut out = Set::new();
-                if let Some(ids) = self.impls.get(&(*iface_id, *method_idx)) {
-                    for id in ids {
-                        self.fill(*id, &a);
-                        out.extend(self.apply(*id, &a, &e.ty));
-                    }
                 }
                 out
             }
@@ -879,14 +1007,7 @@ impl<'a> FnAnalysis<'a> {
             // Only a part that can hold an address carries one into the whole: an integer field
             // copied from a parameter does not make the record point at it.
             K::StructLit { fields, .. } | K::UnionLit { payloads: fields, .. } => {
-                let mut out = Set::new();
-                for (_, x) in fields {
-                    let v = self.eval(x);
-                    if holds_pointer(&x.ty, &self.program.types) {
-                        out.extend(v);
-                    }
-                }
-                out
+                self.fields(fields).into_iter().flat_map(|x| x.2).collect()
             }
             K::ArrayLit(xs) | K::Intrinsic { args: xs, .. } => {
                 let mut out = Set::new();
@@ -904,11 +1025,11 @@ impl<'a> FnAnalysis<'a> {
             }
             K::ArrayRepeat { val, .. } => self.eval(val),
             K::Catch { expr, err_binding, handler } => {
-                let mut out = self.eval(expr);
+                let (mut out, error) = self.eval_result(expr);
                 self.scopes.push(Vec::new());
                 if let Some((name, _)) = err_binding.as_deref() {
                     let n = self.declare(name);
-                    self.add(n, &out.clone());
+                    self.add(n, &error);
                 }
                 out.extend(self.block_value(handler));
                 self.scopes.pop();
@@ -925,7 +1046,7 @@ impl<'a> FnAnalysis<'a> {
                 let mut out = Set::new();
                 for a in arms {
                     self.scopes.push(Vec::new());
-                    self.bind_pattern(&a.pattern, &v);
+                    self.bind_taken(&a.pattern, &v);
                     if let Some(g) = &a.guard {
                         self.eval(g);
                     }

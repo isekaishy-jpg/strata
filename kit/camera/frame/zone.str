@@ -1,0 +1,217 @@
+//! A subject kept in a part of the screen: left alone while it moves within `free`, brought back softly beyond that, and never
+//! let past `edge`. By turning, for what is seen from a place, or by moving, for what is followed.
+//!
+//!     var keep = zone.Zone { at: [0.33, 0.5] }         // a third from the left
+//!     let pose = keep.turn(tripod, hero, wide, dt)     // the eye stays and turns
+//!     let pose = keep.move(behind, hero, wide, dt)     // it keeps its turn and its distance, `reach`, and goes along
+//!
+//! Places on the screen are parts of its width and height, from the left and from the top.
+
+use std.math
+use kit.math.axes
+use kit.math.spring
+use kit.camera.lens
+use kit.camera.pose
+
+up type Zone = {
+    /// Where on the screen it belongs.
+    at: [2]f64 = [0.5, 0.5],
+    /// From there to the sides of the part where nothing is done, and to where it never goes past, in parts of the screen.
+    free: [2]f64 = [0.05, 0.05],
+    edge: [2]f64 = [0.35, 0.35],
+    /// Seconds in which it is half brought back.
+    half_life: f64 = 0.12,
+    angles: spring.Spring[[2]f64] = spring.Spring[[2]f64] { at: [0.0; 2], speed: [0.0; 2], goal: [0.0; 2] },
+    eye: spring.Spring[[3]f64] = spring.Spring[[3]f64] { at: [0.0; 3], speed: [0.0; 3], goal: [0.0; 3] },
+    begun: bool = false,
+}
+
+up fn Zone.cut(z: *Zone) { z.begun = false }
+
+/// The angles to the right and up of a level camera at `eye` that sees `place` at `across`: to the right of the middle and
+/// above it, a length of 1 ahead. Null where no level one can: too far above or below.
+up fn level(a: axes.Axes, eye: [3]f64, place: [3]f64, across: [2]f64) -> ?[2]f64 {
+    let d = place - eye
+    let (x, y, z) = (math.dot(d, a.right.unit[f64]()), math.dot(d, a.above.unit[f64]()), math.dot(d, a.ahead.unit[f64]()))
+    let far = math.norm(d)
+    if !(far > 0.0) || !math.is_finite(far) { return null }
+    // The way to it as the camera has it, as long as `d`: its height is had by tipping, and the rest by turning.
+    let k = far / math.sqrt(1.0 + math.dot(across, across))
+    let (cx, cy) = (across.x * k, across.y * k)
+    let deep = math.hypot(cy, k)
+    if math.abs(y) > deep { return null }
+    let high = math.asin(y / deep) - math.atan2(cy, k)
+    let (s, c) = math.sin_cos(high)
+    return [math.atan2(x, z) - math.atan2(cx, k * c - cy * s), high]
+}
+
+// The place on the screen, in parts, as a slope from the middle; and back.
+fn slope(e: [4]f64, at: [2]f64) -> [2]f64 { return [e[0] + (e[1] - e[0]) * at.x, e[3] - (e[3] - e[2]) * at.y] }
+fn part(e: [4]f64, q: [2]f64) -> [2]f64 { return [(q.x - e[0]) / (e[1] - e[0]), (e[3] - q.y) / (e[3] - e[2])] }
+
+// `to` the short way round from `from`.
+fn unwound(from: f64, to: f64) -> f64 { return to - math.round((to - from) / math.TAU) * math.TAU }
+
+/// `p`, whose eye stays, turned so that `place` is where it belongs; always level. Its `reach` becomes the distance. `wide` is
+/// the screen's shape. The turn that `p` comes with is only taken at the start and by its axes.
+up fn Zone.turn(z: *Zone, p: pose.Pose, place: [3]f64, wide: f64, dt: f64) -> pose.Pose {
+    let e = p.lens.edges(wide)
+    var out = p
+    let goal = level(p.axes, p.at, place, slope(e, z.at))
+    if goal == null || p.lens.kind != lens.Kind.Deep { return p }
+    if !z.begun {
+        z.begun = true
+        z.angles = spring.Spring.at_rest(goal)
+    } else {
+        out.turn = p.axes.aim(z.angles.at.x, z.angles.at.y, 0.0)
+        let v = out.seen(place)
+        // Behind it, it is as far off as can be.
+        let now = if v.z > 1e-6 * math.norm(v) { part(e, v.xy / v.z) } else { [if v.x < 0.0 { -9.0 } else { 9.0 }, z.at.y] }
+        let soft = math.clamp(now, z.at - z.free, z.at + z.free)
+        var to = z.angles.at
+        if soft != now {
+            let b = level(p.axes, p.at, place, slope(e, soft))
+            if b != null { to = [unwound(to.x, b.x), b.y] }
+        }
+        _ = z.angles.step(to, spring.Soft { half_life: z.half_life }, dt)
+        out.turn = p.axes.aim(z.angles.at.x, z.angles.at.y, 0.0)
+        let w = out.seen(place)
+        let then = if w.z > 1e-6 * math.norm(w) { part(e, w.xy / w.z) } else { [if w.x < 0.0 { -9.0 } else { 9.0 }, z.at.y] }
+        let held = math.clamp(then, z.at - z.edge, z.at + z.edge)
+        if held != then {
+            let b = level(p.axes, p.at, place, slope(e, held))
+            if b != null { z.angles.at = [unwound(z.angles.at.x, b.x), b.y] }
+        }
+    }
+    out.turn = p.axes.aim(z.angles.at.x, z.angles.at.y, 0.0)
+    out.reach = math.max(1e-9, math.distance(p.at, place))
+    return out
+}
+
+/// `p`, whose turn stays, moved so that `place` is where it belongs and `reach` ahead. Where `p` stands is only taken at the
+/// start, and not even then: it begins in place.
+up fn Zone.move(z: *Zone, p: pose.Pose, place: [3]f64, wide: f64, dt: f64) -> pose.Pose {
+    if place - place != [0.0; 3] { return p }
+    let e = p.lens.edges(wide)
+    let k = if p.lens.kind == lens.Kind.Deep { p.reach } else { 1.0 }
+    var out = p
+    // The place from which it is seen so.
+    let q = slope(e, z.at) * k
+    let ideal = place - p.step([q.x, q.y, p.reach])
+    if !z.begun {
+        z.begun = true
+        z.eye = spring.Spring.at_rest(ideal)
+        out.at = ideal
+        return out
+    }
+    out.at = z.eye.at
+    let now = out.seen(place)
+    let soft = slope(e, math.clamp(part(e, now.xy / k), z.at - z.free, z.at + z.free)) * k
+    _ = z.eye.step(place - p.step([soft.x, soft.y, p.reach]), spring.Soft { half_life: z.half_life }, dt)
+    out.at = z.eye.at
+    let then = out.seen(place)
+    let deep = if p.lens.kind == lens.Kind.Deep { math.max(then.z, p.reach * 0.1) } else { 1.0 }
+    let at = part(e, then.xy / deep)
+    let held = math.clamp(at, z.at - z.edge, z.at + z.edge)
+    if held != at {
+        let w = slope(e, held) * deep
+        z.eye.at = place - p.step([w.x, w.y, then.z])
+    }
+    out.at = z.eye.at
+    return out
+}
+
+/// Where a subject will be in a moment: its speed found out and made smooth, so that a camera looks to where it goes.
+up type Ahead = {
+    /// How many seconds, how far at the most, and the half-life of its speed.
+    seconds: f64 = 0.3,
+    most: f64 = 3.0,
+    half_life: f64 = 0.2,
+    last: ?[3]f64 = null,
+    going: spring.Spring[[3]f64] = spring.Spring[[3]f64] { at: [0.0; 3], speed: [0.0; 3], goal: [0.0; 3] },
+}
+
+up fn Ahead.cut(a: *Ahead) {
+    a.last = null
+    a.going = spring.Spring.at_rest([0.0; 3])
+}
+
+/// The place to look at, the subject being at `at` now.
+up fn Ahead.step(a: *Ahead, at: [3]f64, dt: f64) -> [3]f64 {
+    if at - at != [0.0; 3] { return at }
+    let last = a.last
+    if last != null && dt > 0.0 { _ = a.going.step((at - last) / dt, spring.Soft { half_life: a.half_life }, dt) }
+    a.last = at
+    let way = a.going.at * a.seconds
+    let far = math.norm(way)
+    return at + if far > a.most { way * (a.most / far) } else { way }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use kit.math.quat
+test let WIDE = 1.6
+
+test fn where(p: *pose.Pose, place: [3]f64) -> [2]f64 {
+    let q = p.on_screen(place, [WIDE, 1.0])
+    if q == null { panic("behind") }
+    return [q.x / WIDE, q.y]
+}
+
+test "turning brings it where it belongs, exactly, level, in every convention" {
+    loop a in [axes.GLTF, axes.UNITY, axes.UNREAL, axes.BLENDER][..] {
+        loop k in 0..40 {
+            let place = [math.sin(k as f64) * 9.0, math.cos(k as f64 * 1.7) * 7.0, math.sin(k as f64 * 2.3) * 8.0]
+            var z = Zone { at: [0.3, 0.6] }
+            var p = pose.Pose { at: [0.1, 0.2, 0.3], axes: a }
+            p.lens.shift = [0.05, 0.1]
+            if level(a, p.at, place, [0.0, 0.0]) == null { continue }
+            let q = z.turn(p, place, WIDE, 0.0)
+            if q.turn == p.turn { continue }
+            assert(math.distance(where(&q, place), [0.3, 0.6]) < 1e-12 && math.abs(math.dot(q.right(), a.above.unit[f64]())) < 1e-15)
+        }
+    }
+}
+
+test "free within, softly beyond, never past the edge; by turning and by moving" {
+    loop kind in 0..2 {
+        var z = Zone { at: [0.4, 0.5], free: [0.1, 0.1], edge: [0.3, 0.3] }
+        let p = pose.Pose { at: [0.0; 3], reach: 10.0 }
+        let start = [0.0, 0.0, 10.0]
+        let first = if kind == 0 { z.turn(p, start, WIDE, 0.01) } else { z.move(p, start, WIDE, 0.01) }
+        assert(math.distance(where(&first, start), [0.4, 0.5]) < 1e-12)
+        // A little to the side: nothing moves.
+        let near = start + first.right() * 0.8
+        let same = if kind == 0 { z.turn(p, near, WIDE, 0.01) } else { z.move(p, near, WIDE, 0.01) }
+        assert(math.distance(same.at, first.at) < 1e-12 && same.turn.angle(first.turn) < 1e-12)
+        // A leap: at once within the edge, and then back into the free part and no further.
+        let far = start + first.right() * 9.0 + [0.0, 2.0, 0.0]
+        var last = if kind == 0 { z.turn(p, far, WIDE, 0.01) } else { z.move(p, far, WIDE, 0.01) }
+        assert(where(&last, far).x < 0.7 + 1e-9 && where(&last, far).x > 0.6)
+        loop _ in 0..400 { last = if kind == 0 { z.turn(p, far, WIDE, 0.01) } else { z.move(p, far, WIDE, 0.01) } }
+        assert(math.abs(where(&last, far).x - 0.5) < 0.01)
+        // Behind it: turned about, or gone back for.
+        let behind = [0.5, 0.0, -10.0]
+        loop _ in 0..400 { last = if kind == 0 { z.turn(p, behind, WIDE, 0.01) } else { z.move(p, behind, WIDE, 0.01) } }
+        assert(math.abs(where(&last, behind).x - 0.4) < 0.11)
+        assert((if kind == 0 { z.turn(p, [math.NAN; 3], WIDE, 0.01) } else { z.move(p, [math.NAN; 3], WIDE, 0.01) }) == p)
+    }
+}
+
+test "the same at every rate, and to where it goes" {
+    var end = [[0.0; 3]; 2]
+    loop k, rate in [30, 240][..] {
+        var z = Zone {}
+        var a = Ahead {}
+        var p = pose.Pose { reach: 10.0 }
+        loop i in 0..rate * 2 {
+            let t = i as f64 / rate as f64
+            end[k] = z.move(p, a.step([t * 5.0, 0.0, 10.0], 1.0 / rate as f64), WIDE, 1.0 / rate as f64).at - [t * 5.0, 0.0, 0.0]
+        }
+        assert(math.distance(a.step([5.0 * 2.0, 0.0, 10.0], 1.0 / rate as f64), [11.5, 0.0, 10.0]) < 0.02)
+    }
+    // A frame's way of 17 cm at 30 a second apart.
+    assert(math.distance(end[0], end[1]) < 0.03)
+}

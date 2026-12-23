@@ -1,0 +1,82 @@
+//! What is seen from one distance to another, cut out of all that a camera sees: for the shadows of a sun, drawn finely near
+//! by and coarsely far off.
+//!
+//!     let ends = slice.cuts(pose.lens.near, 200.0, 0.8, cuts[0..4])
+//!     let s = slice.sun(&pose, wide, near, far, sun_turn, 2048, 100.0)      // a pose that sees all of it from the sun
+//!
+//! As the camera moves and turns, a slice keeps its size and moves by whole texels, so that the edges of shadows do not crawl.
+
+use std.math
+use kit.math.quat
+use kit.camera.lens
+use kit.camera.pose
+
+/// Where each of so many slices ends, from `near` to `far`. `by_size` is how much they grow as things shrink on the screen, 1
+/// entirely, 0 for all of one length; 0.8 is usual.
+up fn cuts(near: f64, far: f64, by_size: f64, out: []f64) -> []f64 {
+    loop i in 0..out.len {
+        let u = (i + 1) as f64 / out.len as f64
+        out[i] = (near + (far - near) * u) * (1.0 - by_size) + near * math.pow(far / near, u) * by_size
+    }
+    out[out.len - 1] = far
+    return out
+}
+
+/// Its eight corners, those `from` ahead first, each four from the upper left with the clock.
+up fn corners(p: *pose.Pose, wide: f64, from: f64, to: f64) -> [8][3]f64 {
+    var out = [[0.0; 3]; 8]
+    loop i, c in [[0.0, 0.0], [wide, 0.0], [wide, 1.0], [0.0, 1.0]][..] {
+        out[i] = p.from_screen(c, from, [wide, 1.0])
+        out[4 + i] = p.from_screen(c, to, [wide, 1.0])
+    }
+    return out
+}
+
+/// The slice as a sun sees it, turned by `turn`, on a square of `texels` by `texels`; things up to `before` nearer to the sun
+/// throw shadows into it. A pose without perspective like any other: `view(clip, 1.0)`.
+up fn sun(p: *pose.Pose, wide: f64, from: f64, to: f64, turn: quat.Quat[f64], texels: i64, before: f64) -> pose.Pose {
+    // The smallest ball round the slice, whose size does not depend on how the camera is turned.
+    let e = p.lens.edges(wide)
+    let (x, y) = (math.max(math.abs(e[0]), math.abs(e[1])), math.max(math.abs(e[2]), math.abs(e[3])))
+    let k = x * x + y * y
+    let deep = p.lens.kind == lens.Kind.Deep
+    let z = if deep { math.min(to, (from + to) * 0.5 * (1.0 + k)) } else { (from + to) * 0.5 }
+    let radius = if deep { math.sqrt((to - z) * (to - z) + k * to * to) } else { math.sqrt((to - z) * (to - z) + k) }
+    // One texel to spare, for where it is moved to a whole one.
+    let texel = 2.0 * radius / (texels - 1) as f64
+    let high = texel * texels as f64
+    var out = pose.Pose { turn, axes: p.axes, cuts: p.cuts }
+    let v = out.seen(p.at + p.ahead() * z)
+    let to_ball = [math.round(v.x / texel) * texel, math.round(v.y / texel) * texel, v.z - radius - before]
+    out.at = out.step(to_ball)
+    out.lens = lens.flat(high)
+    out.lens.planned = 1.0
+    out.lens.far = 2.0 * radius + before
+    out.reach = radius + before
+    return out
+}
+
+test "a slice is all in the sun's picture, which keeps its size and goes by whole texels" {
+    var room = [0.0; 4]
+    let ends = cuts(0.1, 200.0, 0.8, room[..])
+    assert(ends[0] > 0.1 && ends[1] > ends[0] && ends[3] == 200.0 && cuts(1.0, 5.0, 0.0, room[..])[1] == 3.0)
+    let turn = quat.Quat.exp([1.0, 0.3, 0.2])
+    var p = pose.at([100.0, 20.0, -5.0])
+    let first = sun(&p, 1.6, 5.0, 30.0, turn, 1024, 50.0)
+    loop i in 0..300 {
+        p.at += [0.013, 0.002, 0.007]
+        p.turn = quat.Quat.exp([math.sin(i as f64) * 0.5, i as f64 * 0.1, 0.0])
+        let s = sun(&p, 1.6, 5.0, 30.0, turn, 1024, 50.0)
+        assert(s.lens == first.lens)
+        loop c in corners(&p, 1.6, 5.0, 30.0)[..] {
+            let q = s.on_screen(c, [1024.0, 1024.0])
+            if q == null { panic("not seen") }
+            assert(q.x >= 0.0 && q.x <= 1024.0 && q.y >= 0.0 && q.y <= 1024.0 && q.z >= 50.0 - 1e-9 && q.z <= s.lens.far + 1e-9)
+        }
+        // A thing that stands still is at the same place of a texel.
+        let (a, b) = (s.on_screen([110.0, 20.0, 0.0], [1024.0, 1024.0]), first.on_screen([110.0, 20.0, 0.0], [1024.0, 1024.0]))
+        if a == null || b == null { panic("not seen") }
+        let off = a.xy - b.xy
+        assert(math.distance(off, [math.round(off.x), math.round(off.y)]) < 1e-6)
+    }
+}

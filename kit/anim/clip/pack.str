@@ -1,0 +1,485 @@
+//! Fewer keys that say the same, and how far two motions are apart.
+//!
+//!     var few = try pack.thin(&captured, pack.Limit {}, alloc)      // few.keys, and how far off they are
+//!     defer few.keys.free()
+//!     let apart = pack.compare(&captured, &few.keys, &r, 0.0, 2.0, 60.0, pack.Limit {}, alloc)        // of two seconds, looked at 60 times in each
+//!
+//! **What is off is measured where it is seen**, in the model and a little way off each joint: a hip that is turned wrong by a
+//! degree puts a foot out by a hand's breadth, and a wrist by nothing. Captured motion has a key a frame for every joint; what
+//! is left of it is a few keys an editor can work with.
+
+use std.math
+use std.mem
+use std.vec
+use kit.math.quat
+use kit.math.trs
+use kit.anim.clip
+use kit.anim.clip.build
+use kit.anim.pose
+use kit.anim.rig
+use kit.anim.value
+use kit.anim.value.track
+
+/// How far off is near enough.
+up type Limit = {
+    /// In the rig's lengths; 0 for a 1,700th of its height, a millimetre for a person.
+    far: f64 = 0.0,
+    /// How far from the joint that is measured; 0 for a 50th of the height.
+    arm: f64 = 0.0,
+    /// For some joints a part of the limit, or a multiple. Of each joint, or empty.
+    parts: []f32 = [1.0 as f32][0..0],
+    /// Of a channel, as a part of the way from its least to its most.
+    channel: f64 = 0.002,
+}
+
+/// How far apart two motions are at the worst, in the rig's lengths; at which joint, and when. `over` is how many times what is
+/// allowed there that is, and it is the worst by this that is given.
+up type Apart = { off: f64, over: f64, joint: rig.Joint, time: f64 }
+
+/// Keys that are nearly those there were, and how near.
+up type Thinned = { keys: build.Keys, apart: Apart }
+
+fn limit_of(l: Limit, r: *rig.Rig) -> f64 { return if l.far > 0.0 { l.far } else { r.height as f64 / 1700.0 } }
+fn arm_of(l: Limit, r: *rig.Rig) -> f64 { return if l.arm > 0.0 { l.arm } else { r.height as f64 / 50.0 } }
+fn part_of(l: Limit, j: i64) -> f64 { return if j < l.parts.len { l.parts[j] as f64 } else { 1.0 } }
+
+// How far each joint of `have` is from where `want` has it, as many times what is allowed, where that is more than `most` says.
+fn hold_against(r: *rig.Rig, want: *pose.Model, have: *pose.Model, l: Limit, time: f64, worst: *Apart, most: []f64) {
+    let (limit, arm) = (limit_of(l, r), arm_of(l, r) as f32)
+    loop j in 0..r.count() {
+        let (a, b) = (&want.at[j], &have.at[j])
+        var turned = 0.0 as f32
+        loop axis in 0..3 {
+            let long = math.norm(a[axis].xyz)
+            if long > 0.0 { turned = math.max(turned, math.distance(a[axis].xyz, b[axis].xyz) / long) }
+        }
+        let off = (math.distance(a[3].xyz, b[3].xyz) + arm * turned) as f64
+        let over = off / (limit * part_of(l, j))
+        if j < most.len { most[j] = math.max(most[j], over) }
+        if over > worst.over { worst.* = Apart { off, over, joint: j as rig.Joint, time } }
+    }
+}
+
+/// What gives a pose at a time: `build.Keys`, `clip.Clip`.
+up type Posed = interface { fn pose(self, time: f64, out: *pose.Pose) }
+
+/// How far apart two motions of a rig are between two times, looked at `rate` times a second and at both ends. Clips whose way
+/// was taken out are compared without it. `alloc` is given back all it lends.
+up fn compare[A: Posed, B: Posed](a: *A, b: *B, r: *rig.Rig, from: f64, to: f64, rate: f64, l: Limit, alloc: mem.Allocator) -> Apart {
+    var memory = mem.Arena.new(alloc)
+    defer memory.destroy()
+    var p = pose.Pose.new(&memory, r)
+    var (want, have) = (pose.Model.new(&memory, r), pose.Model.new(&memory, r))
+    var worst = Apart { off: 0.0, over: 0.0, joint: 0 as rig.Joint, time: from }
+    let none = [0.0]
+    let n = math.max(1, math.ceil((to - from) * rate) as i64)
+    loop i in 0..n + 1 {
+        let time = math.lerp(from, to, i as f64 / n as f64)
+        a.pose(time, &p)
+        p.to_model(r, &want)
+        b.pose(time, &p)
+        p.to_model(r, &have)
+        hold_against(r, &want, &have, l, time, &worst, none[0..0])
+    }
+    return worst
+}
+
+// ---------------------------------------------------------------------------
+// One track
+// ---------------------------------------------------------------------------
+
+// What a track is at a moment: its first four numbers (a turn is told from others by `turn` below), and how fast they change as
+// it comes there and as it leaves. `held` where it stays so until the next and then jumps.
+type Moment = { time: f64, v: [4]f64, into: [4]f64 = [0.0; 4], out: [4]f64 = [0.0; 4], held: bool = false, bend: bool = false }
+
+// Seconds between moments where a key's way to the next is looked at, but no more than so many to a key.
+let SEEN: f64 = 1.0 / 60.0
+let MOST: i64 = 64
+// How many are looked at first between two far apart.
+let FEW: i64 = 16
+
+fn four[T](x: T) -> [4]f64 {
+    let all = value.numbers(x)
+    return [all[0], all[1], all[2], all[3]]
+}
+fn of_four[T](x: [4]f64) -> T {
+    var all = [0.0; 16]
+    loop i in 0..4 { all[i] = x[i] }
+    return value.of_numbers[T](all)
+}
+
+fn slope(a: *Moment, b: *Moment) -> [4]f64 { return (b.v - a.v) * (1.0 / (b.time - a.time)) }
+
+// A track as moments: its keys, and between two keys far apart as many as show the way.
+fn moments[T](keys: []track.Key[T], alloc: mem.Allocator) -> []Moment {
+    var n = 0
+    let between = fn(a: f64, b: f64, held: bool) -> i64 { return if held { 1 } else { math.clamp(math.ceil((b - a) / SEEN - 0.5) as i64, 1, MOST) } }
+    loop i in 1..keys.len { n += between(keys[i - 1].time, keys[i].time, keys[i - 1].way == track.Way.Hold) }
+    let out = mem.alloc_array[Moment](alloc, n + 1)[0..n + 1]
+    let all = track.Track[T] { keys }
+    n = 0
+    loop i, key in keys {
+        let last = i + 1 == keys.len
+        let held = !last && key.way == track.Way.Hold
+        let many = if last { 1 } else { between(key.time, keys[i + 1].time, held) }
+        loop k in 0..many {
+            let time = if k == 0 { key.time } else { math.lerp(key.time, keys[i + 1].time, k as f64 / many as f64) }
+            var v = four(if k == 0 { key.value } else { all.at(time) })
+            // Turns that follow one another keep one sign.
+            if value.is_turn[T]() && n > 0 && math.dot(v, out[n - 1].v) < 0.0 { v = -v }
+            // Where a way looked at closely meets another there may be a corner.
+            out[n] = Moment { time, v, held, bend: k == 0 && (many > 1 || i > 0 && out[n - 1].bend) }
+            n += 1
+        }
+        if many > 1 { out[n - 1].bend = true }
+    }
+    loop i in 0..n {
+        let m = &out[i]
+        let (left, right) = (i > 0 && !out[i - 1].held, i + 1 < n && !m.held)
+        // From two moments on each side, or from one.
+        if left {
+            m.into = slope(&out[i - 1], m)
+            if i > 1 && !out[i - 2].held {
+                let share = (m.time - out[i - 1].time) / (m.time - out[i - 2].time)
+                m.into += (m.into - slope(&out[i - 2], &out[i - 1])) * share
+            }
+        }
+        if right {
+            m.out = slope(m, &out[i + 1])
+            if i + 2 < n && !out[i + 1].held {
+                let share = (out[i + 1].time - m.time) / (out[i + 2].time - m.time)
+                m.out += (m.out - slope(&out[i + 1], &out[i + 2])) * share
+            }
+        }
+        if left && right && !m.bend {
+            let share = (m.time - out[i - 1].time) / (out[i + 1].time - out[i - 1].time)
+            m.into = slope(&out[i - 1], m) * (1.0 - share) + slope(m, &out[i + 1]) * share
+            m.out = m.into
+        }
+    }
+    return out
+}
+
+// A moment that is kept, and whether the way from it is a curve.
+type Kept = { at: i64, curve: bool = false }
+
+type Cut = { m: []Moment, turn: bool, limit: f64, keys: vec.Vec[Kept] }
+
+// Which moment between two is worst reached, straight and by a curve, and how far off; of every `step`th.
+fn worst_between(c: *Cut, a: i64, b: i64, step: i64) -> (i64, f64, i64, f64) {
+    let (p, q) = (&c.m[a], &c.m[b])
+    let long = q.time - p.time
+    let (out, into) = (p.out * long, q.into * long)
+    // Of two turns, how far apart, for the even way between them.
+    let away = if c.turn { math.acos(math.clamp(math.dot(p.v, q.v), -1.0, 1.0)) } else { 0.0 }
+    let small = away < 1e-4
+    let by = if small { 0.0 } else { 1.0 / math.sin(away) }
+    var (at_line, line, at_curve, curve) = (a + 1, 0.0, a + 1, 0.0)
+    var i = a + step
+    loop i < b {
+        let v = c.m[i].v
+        let s = (c.m[i].time - p.time) / long
+        let t = 1.0 - s
+        let straight = if small { p.v * t + q.v * s } else { p.v * (math.sin(t * away) * by) + q.v * (math.sin(s * away) * by) }
+        var bent = p.v * (t * t * (1.0 + 2.0 * s)) + q.v * (s * s * (3.0 - 2.0 * s)) + out * (s * t * t) - into * (s * s * t)
+        if c.turn { bent = bent * (1.0 / math.norm(bent)) }
+        let (one, two) = (straight - v, bent - v)
+        let (x, y) = (math.dot(one, one), math.dot(two, two))
+        if x > line {
+            line = x
+            at_line = i
+        }
+        if y > curve {
+            curve = y
+            at_curve = i
+        }
+        i += step
+    }
+    // Four numbers of a turn are half as far apart as the turn is.
+    let whole = if c.turn { 2.0 } else { 1.0 }
+    return (at_line, math.sqrt(line) * whole, at_curve, math.sqrt(curve) * whole)
+}
+
+// Keeps what is needed from moment `a` up to `b`, and `a` itself. Cut at the worst, or, where that has not got far in so many
+// cuts one inside the other, in the middle: so it takes n log n however the track is. Far apart, a few moments tell nearly
+// always that it will not do, and all are looked at only where they do not.
+fn cut(c: *Cut, a: i64, b: i64, left: i64) {
+    let step = if b - a > 2 * FEW { (b - a) / FEW } else { 1 }
+    var (at_line, line, at_curve, curve) = worst_between(c, a, b, step)
+    if step > 1 && (line <= c.limit || curve <= c.limit) {
+        let (i, x, k, y) = worst_between(c, a, b, 1)
+        at_line = i
+        line = x
+        at_curve = k
+        curve = y
+    }
+    // Whether the way itself, where nothing lies between, bends is not asked: moments are as close as it needs.
+    if line <= c.limit || curve <= c.limit {
+        c.keys.push(Kept { at: a, curve: line > c.limit })
+        return
+    }
+    let at = if left <= 0 { (a + b) / 2 } else if line < curve { at_line } else { at_curve }
+    cut(c, a, at, left - 1)
+    cut(c, at, b, left - 1)
+}
+
+// Leaves out, of those kept from the one numbered `first` on, each that turns out not to be needed: the way from the one before
+// it to the one after, or to `end`, is near enough without it.
+fn join(c: *Cut, first: i64, end: i64) {
+    let keys = c.keys.slice()
+    var n = first + 1
+    loop i in first + 1..keys.len {
+        let next = if i + 1 < keys.len { keys[i + 1].at } else { end }
+        let (_, line, _, curve) = worst_between(c, keys[n - 1].at, next, 1)
+        if line <= c.limit || curve <= c.limit {
+            keys[n - 1].curve = line > c.limit
+        } else {
+            keys[n] = keys[i]
+            n += 1
+        }
+    }
+    c.keys.len = n
+}
+
+/// Few keys that keep a track within `limit` of what it was: for a turn in radians, for others in their own measure. Of a
+/// track that never moves by more than half of that, one. Straight and curved ways are chosen as they fit, jumps are kept, and
+/// so are the first key and the last. It takes time as `n log n` for `n` keys. For a value of four numbers or fewer.
+up fn track_of[T](keys: []track.Key[T], limit: f64, alloc: mem.Allocator) -> vec.Vec[track.Key[T]] {
+    var out = vec.Vec.new[track.Key[T]](alloc)
+    if keys.len == 0 { return out }
+    var memory = mem.Arena.new(alloc)
+    defer memory.destroy()
+    let m = moments(keys, &memory)
+    let turn = value.is_turn[T]()
+    let off = fn(a: [4]f64, b: [4]f64, turn: bool) -> f64 { return math.distance(a, b) * if turn { 2.0 } else { 1.0 } }
+    var still = true
+    loop i in 1..m.len { if off(m[i].v, m[0].v, turn) > limit * 0.5 { still = false } }
+    if still {
+        out.push(track.Key[T] { time: keys[0].time, value: keys[0].value })
+        return out
+    }
+    var c = Cut { m, turn, limit, keys: vec.Vec.new[Kept](&memory) }
+    var from = 0
+    loop i in 0..m.len {
+        if !m[i].held && i + 1 < m.len { continue }
+        if i > from {
+            var deep = 4
+            loop (1 << (deep / 2)) < i - from { deep += 2 }
+            let first = c.keys.len
+            cut(&c, from, i, deep)
+            join(&c, first, i)
+        }
+        // What is held just as the one before it was says nothing.
+        let before = if c.keys.len > 0 { c.keys.slice()[c.keys.len - 1].at } else { i }
+        if !(m[i].held && i == from && m[before].held && before < i && off(m[before].v, m[i].v, turn) <= limit * 0.5) { c.keys.push(Kept { at: i }) }
+        from = i + 1
+    }
+    loop one in c.keys.slice() {
+        let k = &m[one.at]
+        let way = if k.held { track.Way.Hold } else if one.curve { track.Way.Curve } else { track.Way.Line }
+        out.push(track.Key[T] { time: k.time, value: of_four[T](k.v), way, into: of_four[T](k.into), out: of_four[T](k.out) })
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// All of them
+// ---------------------------------------------------------------------------
+
+fn again[T](to: *vec.Vec[track.Key[T]], from: *vec.Vec[track.Key[T]], limit: f64, alloc: mem.Allocator) {
+    to.free()
+    to.* = track_of(from.slice(), limit, alloc)
+}
+
+fn is_rest[T](keys: *vec.Vec[track.Key[T]], rest: T, near: f64) -> bool {
+    return keys.len == 1 && (math.distance(four(keys.slice()[0].value), four(rest)) < near || value.is_turn[T]() && math.distance(four(keys.slice()[0].value), -four(rest)) < near)
+}
+
+/// Few keys within the limit of those there are, seen in the model; for tracks of captured or sampled motion, or of any other
+/// kind. Each joint's tracks are allowed as much as they move of what hangs from them, and where errors along a limb add up to
+/// more, those above are held closer. `Thinned.apart.over` is 1 or less where the limit was kept, which is all but always. The
+/// names of the keys and markers are those of `k`, which are not copied.
+up fn thin(k: *build.Keys, l: Limit, alloc: mem.Allocator) -> Thinned ! clip.ClipErr {
+    try k.check()
+    if !(l.far >= 0.0 && l.arm >= 0.0 && l.channel >= 0.0) { return err(clip.ClipErr.Broken) }
+    let r = k.rig
+    let n = r.count()
+    var memory = mem.Arena.new(alloc)
+    defer memory.destroy()
+    let a: mem.Allocator = &memory
+    var out = build.Keys.new(alloc, r, k.name)
+    out.loops = k.loops
+    out.long = k.seconds()
+    loop m in k.markers.slice() { out.mark(m) }
+    loop i in 0..k.channels.len {
+        var (lo, hi) = (math.INF, -math.INF)
+        loop key in k.channels[i].slice() {
+            lo = math.min(lo, key.value as f64)
+            hi = math.max(hi, key.value as f64)
+        }
+        if k.channels[i].len > 0 { again(&out.channels[i], &k.channels[i], (hi - lo) * l.channel, alloc) }
+        if is_rest(&out.channels[i], r.channel_rest[i], 1e-7) { out.channels[i].len = 0 }
+    }
+    // For each joint: how far what hangs from it reaches, the least part allowed there, and how many tracks move it.
+    var p = pose.Pose.new(a, r)
+    var m = pose.Model.new(a, r)
+    p.to_model(r, &m)
+    let (reach, part, chain, over, share) = (rig.many(a, n, 0.0), rig.many(a, n, 1.0), rig.many(a, n, 1.0), rig.many(a, n, 0.0), rig.many(a, n, 1.0))
+    loop i in 0..n {
+        part[i] = part_of(l, i)
+        let above = r.parent[i] as i64
+        chain[i] = if above < 0 { 0.0 } else { chain[above] }
+        chain[i] += (if k.turns[i].len > 1 { 1.0 } else { 0.0 }) + (if k.places[i].len > 1 { 1.0 } else { 0.0 }) + (if k.sizes[i].len > 1 { 1.0 } else { 0.0 })
+        var j = above
+        loop {
+            if j < 0 { break }
+            reach[j] = math.max(reach[j], math.distance(m.at[i][3].xyz, m.at[j][3].xyz) as f64)
+            part[j] = math.min(part[j], part[i])
+            j = r.parent[j] as i64
+        }
+    }
+    // Errors that have nothing to do with each other add up as the root of how many there are; what adds up to more is seen
+    // below.
+    loop back in 0..n {
+        let i = n - 1 - back
+        let above = r.parent[i] as i64
+        if above >= 0 { chain[above] = math.max(chain[above], chain[i]) }
+        share[i] = 1.0 / math.sqrt(math.max(1.0, chain[i]))
+    }
+    let (limit, arm) = (limit_of(l, r), arm_of(l, r))
+    var (want, have) = (pose.Model.new(a, r), pose.Model.new(a, r))
+    let seen = math.max(1, math.ceil(out.long / SEEN) as i64)
+    let todo = rig.many(a, n, true)
+    var worst = Apart { off: 0.0, over: 0.0, joint: 0 as rig.Joint, time: 0.0 }
+    loop round in 0..12 {
+        loop i in 0..n {
+            if !todo[i] { continue }
+            let far = limit * part[i] * share[i]
+            let rest = rig.one(r.rest, i as rig.Joint)
+            again(&out.turns[i], &k.turns[i], far / (reach[i] + arm), alloc)
+            again(&out.places[i], &k.places[i], far, alloc)
+            again(&out.sizes[i], &k.sizes[i], far / (reach[i] + arm), alloc)
+            if is_rest(&out.turns[i], rest.turn, 1e-7) { out.turns[i].len = 0 }
+            if is_rest(&out.places[i], rest.at, 1e-7 * r.height as f64) { out.places[i].len = 0 }
+            if is_rest(&out.sizes[i], rest.size, 1e-7) { out.sizes[i].len = 0 }
+        }
+        worst = Apart { off: 0.0, over: 0.0, joint: 0 as rig.Joint, time: 0.0 }
+        loop i in 0..n { over[i] = 0.0 }
+        loop i in 0..seen + 1 {
+            let time = out.long * i as f64 / seen as f64
+            k.pose(time, &p)
+            p.to_model(r, &want)
+            out.pose(time, &p)
+            p.to_model(r, &have)
+            hold_against(r, &want, &have, l, time, &worst, over)
+        }
+        if worst.over <= 1.0 { break }
+        // What is above a joint that is too far off, and that joint, are held closer.
+        loop back in 0..n {
+            let i = n - 1 - back
+            let above = r.parent[i] as i64
+            if above >= 0 { over[above] = math.max(over[above], over[i]) }
+            todo[i] = over[i] > 1.0
+            if todo[i] { share[i] *= math.max(0.3, 0.9 / over[i]) }
+        }
+    }
+    return ok(Thinned { keys: out, apart: worst })
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use kit.math.axes
+
+test fn stand(x: f32, y: f32, z: f32) -> trs.Trs[f32] { return trs.Trs[f32] { at: [x, y, z], turn: quat.Quat.still[f32](), size: [1.0; 3] } }
+test fn about(x: f32, y: f32, z: f32, angle: f64) -> quat.Quat[f32] { return quat.Quat.about([x, y, z], angle as f32) }
+test fn arm() -> rig.Rig {
+    var b = rig.Builder.new(&testing.alloc, axes.HOME)
+    defer b.free()
+    var above = b.joint("a", -1, stand(0.0, 0.0, 0.0))
+    loop name in ["b", "c", "d", "e"][..] { above = b.joint(name, above, stand(0.0, 0.4, 0.0)) }
+    _ = b.channel("smile", 0.0)
+    return b.finish(&testing.alloc) catch { panic("no rig") }
+}
+
+test "a steady turn is two keys, a still track one, and jumps stay" {
+    var keys = vec.Vec.new[track.Key[quat.Quat[f32]]](&testing.alloc)
+    defer keys.free()
+    loop i in 0..3600 { keys.push(track.Key[quat.Quat[f32]] { time: i as f64 / 30.0, value: about(0.6, 0.0, 0.8, i as f64 * 0.0008) }) }
+    var few = track_of(keys.slice(), 1e-4, &testing.alloc)
+    defer few.free()
+    assert(few.len == 2 && few.slice()[1].time == keys.slice()[3599].time)
+    var steps = vec.Vec.new[track.Key[f32]](&testing.alloc)
+    defer steps.free()
+    loop i in 0..60 { steps.push(track.Key[f32] { time: i as f64, value: if i < 20 { 1.0 } else if i < 41 { 3.0 } else { 2.0 }, way: track.Way.Hold }) }
+    var jumps = track_of(steps.slice(), 0.01, &testing.alloc)
+    defer jumps.free()
+    let j = jumps.slice()
+    assert(j.len == 4 && j[1].time == 20.0 && j[2].time == 41.0 && j[1].way == track.Way.Hold && j[3].time == 59.0)
+    var one = track_of(steps.slice(), 10.0, &testing.alloc)
+    defer one.free()
+    assert(one.len == 1 && one.slice()[0].value == 1.0)
+}
+
+test "a wave takes few curves, and stays within the limit between its keys too" {
+    var keys = vec.Vec.new[track.Key[[3]f32]](&testing.alloc)
+    defer keys.free()
+    loop i in 0..301 {
+        let s = i as f64 / 60.0
+        keys.push(track.Key[[3]f32] { time: s, value: [math.sin(s * 3.0) as f32, math.cos(s * 2.0) as f32, s as f32] })
+    }
+    var few = track_of(keys.slice(), 1e-3, &testing.alloc)
+    defer few.free()
+    // By straight ways it would take 168.
+    assert(few.len <= 28)
+    let (a, b) = (track.Track[[3]f32] { keys: keys.slice() }, track.Track[[3]f32] { keys: few.slice() })
+    loop i in 0..1500 { assert(math.distance(a.at(i as f64 / 300.0), b.at(i as f64 / 300.0)) < 1.3e-3) }
+    // Corners stay where they are.
+    var saw = vec.Vec.new[track.Key[f32]](&testing.alloc)
+    defer saw.free()
+    loop i in 0..9 { saw.push(track.Key[f32] { time: i as f64 * 0.5, value: (i % 2) as f32 }) }
+    var same = track_of(saw.slice(), 1e-3, &testing.alloc)
+    defer same.free()
+    assert(same.len == 9)
+    loop i, key in same.slice() { assert(key.way == track.Way.Line && key.time == saw.slice()[i].time) }
+}
+
+test fn is_bad(got: Thinned ! clip.ClipErr) -> bool {
+    var t = got catch { return true }
+    t.keys.free()
+    return false
+}
+
+test "captured motion is thinned to within the limit in the model" {
+    var r = arm()
+    defer r.free()
+    var k = build.Keys.new(&testing.alloc, &r, "wave")
+    defer k.free()
+    loop i in 0..181 {
+        let s = i as f64 / 60.0
+        loop j in 0..5 { k.turn(j as rig.Joint, track.Key[quat.Quat[f32]] { time: s, value: about(0.0, 0.0, 1.0, 0.4 * math.sin(s * (2.0 + j as f64) + j as f64)) }) }
+        loop j in 0..5 { k.place(j as rig.Joint, track.Key[[3]f32] { time: s, value: if j == 0 { [s as f32, 0.0, 0.0] } else { [0.0, 0.4, 0.0] } }) }
+        k.channel(0, track.Key[f32] { time: s, value: math.min(1.0, s) as f32 })
+    }
+    var few = thin(&k, Limit {}, &testing.alloc) catch { panic("not thinned") }
+    defer few.keys.free()
+    assert(few.apart.over <= 1.0 && few.apart.over > 0.2)
+    var left = 0
+    loop j in 0..5 { left += few.keys.turns[j].len }
+    assert(left < 200 && few.keys.places[0].len == 2 && few.keys.places[1].len == 0 && few.keys.sizes[0].len == 0 && few.keys.channels[0].len == 3)
+    let apart = compare(&k, &few.keys, &r, 0.0, 3.0, 240.0, Limit {}, &testing.alloc)
+    assert(apart.over < 1.2 && apart.over > 0.2)
+    // A joint may be held closer, and what is above it is then too.
+    var closer = thin(&k, Limit { parts: [1.0 as f32, 1.0, 1.0, 1.0, 0.1][..] }, &testing.alloc) catch { panic("not thinned") }
+    defer closer.keys.free()
+    assert(closer.apart.over <= 1.0 && closer.keys.turns[0].len > few.keys.turns[0].len)
+    // The clips of the two are as near.
+    var (one, two) = (k.clip(build.How {}, &testing.alloc) catch { panic("") }, few.keys.clip(build.How {}, &testing.alloc) catch { panic("") })
+    defer one.clip.free()
+    defer two.clip.free()
+    assert(compare(&one.clip, &two.clip, &r, 0.0, 3.0, 60.0, Limit {}, &testing.alloc).over < 2.5)
+    k.turns[0].slice()[3].time = -1.0
+    assert(is_bad(thin(&k, Limit {}, &testing.alloc)))
+}

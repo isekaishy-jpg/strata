@@ -252,7 +252,7 @@ pub struct VariantDef {
     pub payload: Vec<TypeExpr>,
     pub span: Span,
     /// `A = 1`: the variant's value, for a choice whose variants carry nothing.
-    pub value: Option<i64>,
+    pub value: Option<i128>,
     /// `A = "a"`: the text the variant is spelled by outside the program, a `char` for each byte.
     pub text: Option<String>,
     /// Where what follows the `=` is written: the one, the other, or both (`A = (1, "a")`).
@@ -442,10 +442,10 @@ pub enum Pattern {
     Wildcard,
     /// A number or a character, and where it is written, for the formatter to keep its
     /// spelling (`'+'`, `0x80`).
-    Int(i64, Span),
+    Int(i128, Span),
     Range {
-        start: i64,
-        end: i64,
+        start: i128,
+        end: i128,
         /// Where each bound is written.
         start_span: Span,
         end_span: Span,

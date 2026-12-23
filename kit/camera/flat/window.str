@@ -1,0 +1,176 @@
+//! Following in two dimensions, so that the player sees where they are going and the world does not swim.
+//!
+//!     cam.at = follow.step(window.Subject { at: hero, going: speed, grounded }, cam.half(wide), dt)
+//!     cam.at = bounds.picture(cam.at, cam.half(wide), room, 0.0)
+//!
+//! What is followed moves freely in a box in the middle of the picture (`free`) and pushes it from there. The rest is chosen by
+//! numbers: looking ahead, keeping the height until a landing, never going back. The words are Itay Keren's (*Scroll Back*).
+
+use std.math
+use kit.math.spring
+
+/// Which way and how far the camera looks ahead of what it follows, to the side.
+up type Lead =
+    | None
+    /// By its speed: so many seconds of it, and at the most so far.
+    | Speed(f64, f64)
+    /// So far, the way it faces.
+    | Facing(f64)
+    /// So far to one of two sides. It goes over to the other only after what is followed has come back by the second number:
+    /// a step back does not swing the world.
+    | Sides(f64, f64)
+
+up type Subject = {
+    at: [2]f64,
+    /// Lengths a second.
+    going: [2]f64 = [0.0; 2],
+    /// More than 0 where it faces to more x, less where to less.
+    facing: f64 = 0.0,
+    /// Whether it stands. Only where `landing` is set.
+    grounded: bool = true,
+}
+
+up type Window = {
+    /// Half of the box in which what is followed moves nothing.
+    free: [2]f64 = [0.0, 0.0],
+    /// Half-lives, in seconds, of following to the side and up and down.
+    half_life: [2]f64 = [0.08, 0.12],
+    lead: Lead = Lead.None,
+    /// Seconds in which half of a change of the lead is made.
+    turning: f64 = 0.25,
+    /// Whether the height is followed only when it lands, and in the air only where it leaves the middle by `aloft`.
+    landing: bool = false,
+    aloft: f64 = 3.0,
+    /// Along x and y: 1 goes only to more, -1 only to less, 0 both ways. For games that scroll on and never back.
+    only: [2]f64 = [0.0; 2],
+    /// Along x and y: whether it is followed at all.
+    follows: [2]bool = [true; 2],
+    /// What is followed is never further from the middle than this share of the way to the side, however fast it goes.
+    keep: f64 = 0.85,
+    x: spring.Spring[f64] = spring.Spring[f64] { at: 0.0, speed: 0.0, goal: 0.0 },
+    y: spring.Spring[f64] = spring.Spring[f64] { at: 0.0, speed: 0.0, goal: 0.0 },
+    // Where the box is, the lead, and to which side it is and how far the subject has gone that way.
+    box: [2]f64 = [0.0; 2],
+    ahead: spring.Spring[f64] = spring.Spring[f64] { at: 0.0, speed: 0.0, goal: 0.0 },
+    side: f64 = 0.0,
+    furthest: f64 = 0.0,
+    begun: bool = false,
+}
+
+/// The next step begins anew, in the middle.
+up fn Window.cut(w: *Window) { w.begun = false }
+
+fn pushed(box: f64, at: f64, free: f64, only: f64) -> f64 {
+    let to = math.clamp(box, at - free, at + free)
+    return if only > 0.0 { math.max(box, to) } else if only < 0.0 { math.min(box, to) } else { to }
+}
+
+fn Window.lead_now(w: *Window, s: *Subject) -> f64 {
+    return match w.lead {
+        None => 0.0
+        Speed(seconds, most) => math.clamp(s.going.x * seconds, -most, most)
+        Facing(far) => if s.facing == 0.0 { w.ahead.goal } else { math.copysign(far, s.facing) }
+        Sides(far, back) => {
+            if w.side == 0.0 {
+                if s.going.x != 0.0 { w.side = math.copysign(1.0, s.going.x) w.furthest = s.at.x }
+            } else {
+                if (s.at.x - w.furthest) * w.side > 0.0 { w.furthest = s.at.x }
+                if (w.furthest - s.at.x) * w.side > back { w.side = -w.side w.furthest = s.at.x }
+            }
+            w.side * far
+        }
+    }
+}
+
+/// Where the middle of the picture is, `dt` later. `half` is from there to the picture's sides (`Flat.half`).
+up fn Window.step(w: *Window, s: Subject, half: [2]f64, dt: f64) -> [2]f64 {
+    if !math.all(math.is_finite(s.at)) || !math.all(math.is_finite(s.going)) { return [w.x.at, w.y.at] }
+    let lead = w.lead_now(&s)
+    if !w.begun {
+        w.begun = true
+        w.box = s.at
+        w.ahead = spring.Spring.at_rest(lead)
+        w.x = spring.Spring.at_rest(s.at.x + lead)
+        w.y = spring.Spring.at_rest(s.at.y)
+        w.furthest = s.at.x
+        return [w.x.at, w.y.at]
+    }
+    if !(dt > 0.0) || !math.is_finite(dt) { return [w.x.at, w.y.at] }
+    if w.follows[0] { w.box.x = pushed(w.box.x, s.at.x, w.free.x, w.only.x) }
+    if w.follows[1] {
+        if !w.landing || s.grounded { w.box.y = pushed(w.box.y, s.at.y, if w.landing { 0.0 } else { w.free.y }, w.only.y) } else {
+            w.box.y = pushed(w.box.y, s.at.y, w.aloft, w.only.y)
+        }
+    }
+    let ahead = w.ahead.step(lead, spring.Soft { half_life: w.turning }, dt)
+    let before = [w.x.at, w.y.at]
+    _ = w.x.step(w.box.x + ahead, spring.Soft { half_life: w.half_life.x }, dt)
+    _ = w.y.step(w.box.y, spring.Soft { half_life: w.half_life.y }, dt)
+    // Never out of the picture; and not the way it may not go.
+    let most = half * w.keep
+    if w.follows[0] { w.x.at = math.clamp(w.x.at, s.at.x - most.x, s.at.x + most.x) }
+    if w.follows[1] { w.y.at = math.clamp(w.y.at, s.at.y - most.y, s.at.y + most.y) }
+    if w.only.x != 0.0 && (w.x.at - before.x) * w.only.x < 0.0 { w.x.at = before.x }
+    if w.only.y != 0.0 && (w.y.at - before.y) * w.only.y < 0.0 { w.y.at = before.y }
+    return [w.x.at, w.y.at]
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test let HALF = [9.0, 5.0]
+
+test "free in the box, followed beyond it, never out of the picture, the same at every rate" {
+    var w = Window { free: [2.0, 1.0] }
+    _ = w.step(Subject { at: [0.0, 0.0] }, HALF, 0.01)
+    loop i in 0..100 { assert(w.step(Subject { at: [math.sin(i as f64) * 1.9, math.cos(i as f64) * 0.9] }, HALF, 0.01) == [0.0, 0.0]) }
+    var end = [[0.0; 2]; 2]
+    loop k, rate in [30, 240][..] {
+        var v = Window { free: [1.0, 1.0] }
+        loop i in 0..rate + 1 {
+            let t = i as f64 / rate as f64
+            end[k] = v.step(Subject { at: [t * 6.0, t * t] }, HALF, 1.0 / rate as f64)
+        }
+    }
+    assert(math.distance(end[0], end[1]) < 0.02)
+    // A dash of 200 lengths a second.
+    loop i in 0..60 {
+        let x = i as f64 * 200.0 / 60.0
+        assert(math.abs(w.step(Subject { at: [x, 0.0] }, HALF, 1.0 / 60.0).x - x) <= 9.0 * 0.85 + 1e-9)
+    }
+}
+
+test "a jump does not move the world, a landing does" {
+    var w = Window { landing: true }
+    _ = w.step(Subject { at: [0.0, 0.0] }, HALF, 0.01)
+    loop i in 0..100 { assert(w.step(Subject { at: [0.0, 2.9 * math.sin(i as f64 * 0.0314)], grounded: false }, HALF, 0.01).y == 0.0) }
+    loop _ in 0..300 { _ = w.step(Subject { at: [0.0, 2.0] }, HALF, 0.01) }
+    assert(math.abs(w.y.at - 2.0) < 1e-6)
+    loop _ in 0..300 { _ = w.step(Subject { at: [0.0, -4.0], grounded: false }, HALF, 0.01) }
+    assert(math.abs(w.y.at + 1.0) < 1e-6)
+}
+
+test "ahead by speed, by facing, by sides, and only on" {
+    loop lead in [Lead.Speed(0.5, 2.0), Lead.Facing(2.0), Lead.Sides(2.0, 1.0)][..] {
+        var w = Window { lead }
+        var x = 0.0
+        loop _ in 0..400 { x += 0.04 _ = w.step(Subject { at: [x, 0.0], going: [4.0, 0.0], facing: 1.0 }, HALF, 0.01) }
+        // Behind by the spring's lag, ahead by two.
+        assert(math.abs(w.x.at - x - 2.0 + 4.0 * 0.08 * 1.1916487) < 1e-3)
+        loop _ in 0..20 { x -= 0.04 _ = w.step(Subject { at: [x, 0.0], going: [-4.0, 0.0], facing: -1.0 }, HALF, 0.01) }
+        // Only the two sides are not yet moved by a step back.
+        assert((w.ahead.at > 1.99) == (w.side != 0.0))
+        loop _ in 0..400 { x -= 0.04 _ = w.step(Subject { at: [x, 0.0], going: [-4.0, 0.0], facing: -1.0 }, HALF, 0.01) }
+        assert(w.ahead.at < -1.99)
+    }
+    var w = Window { only: [1.0, 0.0] }
+    var last = 0.0
+    loop i in 0..500 {
+        let x = w.step(Subject { at: [math.sin(i as f64 * 0.05) * 5.0 + i as f64 * 0.01, 0.0] }, HALF, 0.02).x
+        assert(x >= last)
+        last = x
+    }
+    let kept = w
+    assert(w.step(Subject { at: [math.NAN, 0.0] }, HALF, 0.02).x == last && w == kept)
+}

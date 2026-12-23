@@ -1,0 +1,173 @@
+//! Out of walls. The kit knows no world: it asks how far a ball gets, and the program answers with whatever it has, from 0 to
+//! 1 of the way.
+//!
+//!     fn free(s: clear.Sweep) -> f64 {                             // with kit.physics
+//!         let hit = world.cast(bodies, world.Capsule { radius: s.radius, half: 0.0 }, s.from, s.to - s.from, 0.0, 0.0, WALLS)
+//!         return if hit == null { 1.0 } else { hit.fraction }
+//!     }
+//!
+//!     let ask = keep.ask(&wanted, hero, wide)                      // any pose, from what is followed to its eye
+//!     let shown = keep.take(wanted, free(ask), 0.0, dt)
+//!
+//! `hero` must be a place no wall is at, as the middle of somebody is: a ball that begins in a wall got 0. The world's ball should not see what is followed. `kit.camera.boom` does this by
+//! itself for a camera behind someone.
+
+use std.math
+use kit.math.spring
+use kit.camera.lens
+use kit.camera.pose
+
+/// A ball on its way from one place to another.
+up type Sweep = { from: [3]f64 = [0.0; 3], to: [3]f64 = [0.0; 3], radius: f64 = 0.0 }
+
+/// How far out something may be that goes in at once, unless told otherwise, and comes out again slowly: a camera's distance from its subject.
+up type Out = {
+    /// Seconds in which half of the way out again is done.
+    longer: f64 = 0.25,
+    /// Seconds in which half of the way in is done. 0 is at once, and the only one with which the eye is never in a wall: more is
+    /// for what may be seen through, as leaves.
+    sooner: f64 = 0.0,
+    /// Seconds for which something thin may hide the subject before the camera comes in for it: a lamp post one runs past.
+    /// Only where the way back is answered too (`Sweep.back`).
+    patience: f64 = 0.0,
+    /// How thick that may be, of the whole way, the ball counted in.
+    thin: f64 = 0.35,
+    far: f64 = 0.0,
+    begun: bool = false,
+    waited: f64 = 0.0,
+}
+
+/// The same way from its end, which says how thick what stopped it is: where the ball at the far end is free and gets nearly
+/// as far as the first was stopped, a post is between them and not a wall.
+up fn Sweep.back(s: Sweep) -> Sweep { return Sweep { from: s.to, to: s.from, radius: s.radius } }
+
+/// How far out it is `dt` later, if it wants to be `whole` away and `free` of that is free. `back` is the answer to the way
+/// back, or 0 where that was not asked. Never further than is free, but for something thin and with `sooner`.
+up fn Out.step(o: *Out, whole: f64, free: f64, back: f64, dt: f64) -> f64 {
+    let most = whole * if free >= 0.0 { math.min(1.0, free) } else { 0.0 }
+    let time = if dt > 0.0 { dt } else { 0.0 }
+    if !o.begun {
+        o.begun = true
+        o.far = most
+        o.waited = 0.0
+        return most
+    }
+    let thin = free < 1.0 && back > 0.0 && free + back > 1.0 - o.thin
+    o.waited = if thin { o.waited + time } else { 0.0 }
+    if thin && o.waited < o.patience {
+        o.far = math.min(o.far, whole)
+        return o.far
+    }
+    let half = if most <= o.far { o.sooner } else { o.longer }
+    o.far = if half > 0.0 { spring.damp(o.far, most, half, time) } else { most }
+    return o.far
+}
+
+up fn Out.cut(o: *Out) { o.begun = false }
+
+/// Keeps any pose clear of walls, between what is followed and where it wants to be.
+up type Clear = {
+    /// The ball, in metres; larger by itself where the nearest plane's corners need more.
+    radius: f64 = 0.2,
+    out: Out = Out {},
+    // Where the last way asked about began.
+    from: [3]f64 = [0.0; 3],
+    // Counts of cuts, so that one starts anew by itself.
+    cuts: u32 = 0,
+}
+
+/// The ball to be swept for a pose: that of `radius`, or one that holds the nearest plane on a screen `wide` times as wide as
+/// high, so that no wall is cut open.
+up fn ball(p: *pose.Pose, radius: f64, wide: f64) -> f64 {
+    let own = radius * p.axes.metre
+    return if p.lens.kind == lens.Kind.Deep { math.max(own, p.lens.reach_of_near(wide)) } else { own }
+}
+
+/// The way to ask about: from `from`, where what is followed is, to the eye. `wide` is the screen's shape.
+// Not from `p.subject()`: what is followed need not be in the middle of the picture, and what is there may be a wall.
+up fn Clear.ask(c: *Clear, p: *pose.Pose, from: [3]f64, wide: f64) -> Sweep {
+    c.from = if from - from == [0.0; 3] { from } else { p.subject() }
+    return Sweep { from: c.from, to: p.at, radius: ball(p, c.radius, wide) }
+}
+
+/// The pose, nearer to what is followed where the answer says so, which stays at its place in the picture. `free` is the
+/// answer to `ask`; `back` that to `ask(..).back()`, or 0. Its reach grows less by the same part, but is never quite 0.
+up fn Clear.take(c: *Clear, p: pose.Pose, free: f64, back: f64, dt: f64) -> pose.Pose {
+    if c.cuts != p.cuts { c.out.cut() }
+    c.cuts = p.cuts
+    let way = p.at - c.from
+    let whole = math.norm(way)
+    let far = c.out.step(whole, free, back, dt)
+    if far >= whole { return p }
+    var out = p
+    out.at = c.from + way * (far / whole)
+    out.reach = math.max(p.reach * (far / whole), 1e-3 * p.axes.metre)
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+// A wall without thickness across z at `z`, and a post along y at `z` of 10 cm: how much of the way is free.
+test fn wall(s: Sweep, z: f64) -> f64 {
+    let (a, b) = (s.from.z - z, s.to.z - z)
+    if math.abs(a) < s.radius { return 0.0 }
+    if a * b > 0.0 && math.abs(b) >= s.radius { return 1.0 }
+    return (math.abs(a) - s.radius) / math.abs(b - a)
+}
+
+test "in at once, out softly, never behind the wall" {
+    var c = Clear {}
+    let p = pose.at([0.0, 0.0, -5.0]).looking([0.0, 0.0, 0.0])
+    let ask = c.ask(&p, [0.0; 3], 1.6)
+    assert(ask.from == [0.0, 0.0, 0.0] && ask.to == p.at && ask.radius == 0.2)
+    let a = c.take(p, wall(ask, -3.0), 0.0, 0.01)
+    assert(math.abs(a.at.z + 2.8) < 1e-15 && math.abs(a.reach - 2.8) < 1e-15 && math.distance(a.subject(), p.subject()) < 1e-15)
+    var last = a.at.z
+    loop _ in 0..25 {
+        let z = c.take(p, 1.0, 0.0, 0.01).at.z
+        assert(z < last && z > -5.0)
+        last = z
+    }
+    assert(math.abs(last + 3.9) < 1e-12)
+    // Begun in a wall it stays with the subject, and a cut starts anew.
+    assert(c.take(p, 0.0, 0.0, 0.01).at == p.subject() && c.take(p, math.NAN, 0.0, 0.01).at == p.subject())
+    var q = p
+    q.cuts = 1
+    assert(c.take(q, 1.0, 0.0, 0.01).at == p.at)
+    // What is followed is off the middle, with a wall between it and what is there: it stays where it was in the picture.
+    var side = Clear {}
+    let hero = [1.5, -0.5, -0.5]
+    let r = side.take(p, wall(side.ask(&p, hero, 1.6), -3.0), 0.0, 0.01)
+    let (u, v) = (p.seen(hero), r.seen(hero))
+    assert(math.abs(r.at.z + 2.8) < 1e-15 && math.distance(u.xy / u.z, v.xy / v.z) < 1e-15)
+    assert(math.abs(r.reach / v.z - p.reach / u.z) < 1e-15 && r.turn == p.turn)
+    // A lens that needs a larger ball gets it.
+    var near = p
+    near.lens.near = 1.0
+    assert(c.ask(&near, [0.0; 3], 1.6).radius > 1.0)
+}
+
+test "in softly where that is asked for" {
+    var o = Out { sooner: 0.1 }
+    assert(o.step(5.0, 1.0, 0.0, 0.01) == 5.0)
+    loop _ in 0..10 { _ = o.step(5.0, 0.2, 0.0, 0.01) }
+    assert(math.abs(o.far - 3.0) < 1e-12)
+}
+
+test "a post is waited for, a wall is not" {
+    var c = Clear { out: Out { patience: 0.3 } }
+    let p = pose.at([0.0, 0.0, -5.0]).looking([0.0, 0.0, 0.0])
+    _ = c.take(p, 1.0, 1.0, 0.01)
+    let ask = c.ask(&p, [0.0; 3], 1.6)
+    let (free, back) = (wall(ask, -2.0), wall(ask.back(), -2.0))
+    loop i in 0..60 {
+        let z = c.take(p, free, back, 0.01).at.z
+        assert(if i < 28 { z == -5.0 } else { i < 31 || math.abs(z + 1.8) < 1e-12 })
+    }
+    // From the far end it gets nowhere: that is inside something.
+    var d = Clear { out: Out { patience: 0.3 } }
+    _ = d.take(p, 1.0, 1.0, 0.01)
+    assert(d.take(p, 0.36, 0.0, 0.01).at.z > -2.0)
+}

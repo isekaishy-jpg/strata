@@ -1,0 +1,536 @@
+//! Joints that go by other joints: a sword that both hands follow, helpers that share a forearm's twist, a lid that follows an
+//! eye.
+//!
+//!     var held = try constraint.Set.new(alloc, &r, [
+//!         constraint.Constraint { joint: helper, does: constraint.Does.Twist(constraint.Twist { to: hand, share: 0.5, axis }) },
+//!         constraint.Constraint { joint: sword, does: constraint.Does.Parent(constraint.Parent { of: hand }) },
+//!     ][..])
+//!     held.run(&b, dt)
+//!
+//! They run in an order in which none reads what a later one still changes, the order given where that leaves a choice; one
+//! that would have to wait for itself is refused. All of it is in the model's space unless it says otherwise.
+
+use std.math
+use std.mem
+use kit.math.quat
+use kit.math.trs
+use kit.anim.pose
+use kit.anim.rig
+use kit.anim.solve
+use kit.anim.value.path
+
+/// A joint that is not there.
+up let NONE: rig.Joint = -1 as rig.Joint
+
+/// Takes another joint's place, turn or size, by so much of each axis. `from_rest`: takes over how the other changed from its
+/// rest in its parent instead of where it is, which is right for two joints whose axes lie each its own way.
+up type Copy = { of: rig.Joint, place: [3]f32 = [0.0; 3], turn: [3]f32 = [0.0; 3], size: [3]f32 = [0.0; 3], from_rest: bool = false }
+
+/// Goes with another joint as though it stood in it, where it was in it at rest. With a second one, `Set.follow` goes from one
+/// to the other, and it stays where it is.
+up type Parent = { of: rig.Joint, or: rig.Joint = -1 as rig.Joint }
+
+/// Is turned about the bone, `axis` in its own axes at rest, between a twist at the bone's beginning, which it takes back, and
+/// one at its end: by `share` of the way. `from` is the bone, for one that stands in it; `to` is the joint at the end of it.
+up type Twist = { axis: [3]f32, share: f32, from: rig.Joint = -1 as rig.Joint, to: rig.Joint = -1 as rig.Joint }
+
+/// Points an axis of its own at another joint, by the shortest way from where it points at rest.
+up type Aim = { at: rig.Joint, axis: [3]f32 }
+
+/// Comes after where the pose has it: by a half-life, and no faster than so much a second, a place in the model's lengths and a
+/// turn in radians.
+up type Lag = { half_life: f64 = 0.0, fastest: f32 = math.INF as f32, spin: f32 = math.INF as f32 }
+
+/// Stays in a box, in the axes of a joint or of the model.
+up type Within = { lo: [3]f32, hi: [3]f32, of: rig.Joint = -1 as rig.Joint }
+
+/// Stays between two distances of a joint.
+up type Near = { of: rig.Joint, least: f32 = 0.0, most: f32 }
+
+/// Stays above a plane, and where it touches it, if it sticks, does not slide along it.
+up type Floor = { normal: [3]f32, offset: f32, sticks: bool = false }
+
+/// Reaches another joint by growing along an axis of its own, on which its bone is `long` in the model at rest. `volume` 1
+/// makes it as much thinner.
+up type Stretch = { to: rig.Joint, axis: [3]f32, long: f32, volume: f32 = 1.0 }
+
+/// Is turned about one of two points of its own instead of about where it stands, by which way it is turned from rest about
+/// `axis`: a foot that rolls on its toe one way and on its heel the other.
+up type Pivot = { axis: [3]f32, ahead: [3]f32, behind: [3]f32 }
+
+/// Stands on a curve that is in the model, so much of the way along as a channel says, and turned along it if asked.
+up type OnPath = { way: *path.Path, channel: i64, turned: bool = false }
+
+/// Between two joints, by so much of the way to the second.
+up type Between = { a: rig.Joint, b: rig.Joint, k: f32 = 0.5, place: bool = true, turned: bool = true }
+
+up type Does =
+    | Copy(Copy)
+    | Parent(Parent)
+    | Twist(Twist)
+    | Aim(Aim)
+    | Lag(Lag)
+    | Within(Within)
+    | Near(Near)
+    | Floor(Floor)
+    | Stretch(Stretch)
+    | Pivot(Pivot)
+    | OnPath(OnPath)
+    | Between(Between)
+
+/// One joint and what it does, by a weight, times a channel if there is one.
+up type Constraint = { joint: rig.Joint, does: Does, weight: f32 = 1.0, channel: i64 = -1 }
+
+up type ConstraintErr =
+    /// It goes by itself, or by what goes by it.
+    | Round(str)
+    /// It is not in the rig, or is not in the bone it shares the twist of.
+    | Wrong(str)
+
+// What one remembers.
+type Memory = {
+    // Where the joint is in its first and its second parent, and how far it has gone to the second.
+    held: [2]trs.Trs[f32],
+    second: bool,
+    // Where it was, for what comes later or sticks.
+    at: [3]f32,
+    turn: quat.Quat[f32],
+    begun: bool,
+    sticks: bool,
+}
+
+up type Set = {
+    /// In the order they run.
+    all: []Constraint,
+    // For each, which of those given it was; and what it remembers.
+    given: []i32,
+    memory: []Memory,
+    rests: []trs.Trs[f32],
+}
+
+// The joints it goes by, -1 for none.
+fn sources(d: Does) -> [2]rig.Joint {
+    return match d {
+        Copy(x) => [x.of, NONE]
+        Parent(x) => [x.of, x.or]
+        Twist(x) => [x.from, x.to]
+        Aim(x) => [x.at, NONE]
+        Lag(_) => [NONE, NONE]
+        Within(x) => [x.of, NONE]
+        Near(x) => [x.of, NONE]
+        Floor(_) => [NONE, NONE]
+        Stretch(x) => [x.to, NONE]
+        Pivot(_) => [NONE, NONE]
+        OnPath(_) => [NONE, NONE]
+        Between(x) => [x.a, x.b]
+    }
+}
+
+// Whether `second` must come after `first`: it stands on what that one moves, or goes by it.
+fn after(r: *rig.Rig, first: *Constraint, second: *Constraint) -> bool {
+    if second.joint != first.joint && r.under(second.joint, first.joint) { return true }
+    loop s in sources(second.does)[..] { if s as i64 >= 0 && (s == first.joint || r.under(s, first.joint)) { return true } }
+    return false
+}
+
+up fn Set.free(s: *Set, alloc: mem.Allocator) {
+    let n = s.all.len
+    mem.free_array(alloc, s.all.ptr, n)
+    mem.free_array(alloc, s.given.ptr, n)
+    mem.free_array(alloc, s.memory.ptr, n)
+    mem.free_array(alloc, s.rests.ptr, n)
+}
+
+up fn Set.new(alloc: mem.Allocator, r: *rig.Rig, all: []Constraint) -> Set ! ConstraintErr {
+    let n = all.len
+    loop i in 0..n {
+        let c = &all[i]
+        if (c.joint as i64) < 0 || c.joint as i64 >= r.count() { return err(ConstraintErr.Wrong("")) }
+        let name = r.names[c.joint as i64]
+        let twist = match c.does { Twist(_) => true _ => false }
+        loop s in sources(c.does)[..] {
+            if s as i64 >= r.count() || (c.channel >= r.channels.len) { return err(ConstraintErr.Wrong(name)) }
+            // By itself, or by what stands in it.
+            if s as i64 >= 0 && !twist && (s == c.joint || r.under(s, c.joint)) { return err(ConstraintErr.Round(name)) }
+        }
+        match c.does {
+            Twist(x) => { if x.from as i64 >= 0 && r.parent[c.joint as i64] != x.from { return err(ConstraintErr.Wrong(name)) } }
+            OnPath(x) => { if x.channel < 0 || x.channel >= r.channels.len { return err(ConstraintErr.Wrong(name)) } }
+            _ => {}
+        }
+    }
+    var s = Set {
+        all: mem.alloc_array[Constraint](alloc, n)[0..n], given: rig.many(alloc, n, -1 as i32), memory: mem.alloc_array[Memory](alloc, n)[0..n],
+        rests: mem.alloc_array[trs.Trs[f32]](alloc, n)[0..n],
+    }
+    // Always the first of those given that waits for none.
+    var taken = rig.many(alloc, n, false)
+    defer mem.free_array(alloc, taken.ptr, n)
+    loop k in 0..n {
+        var next = -1
+        loop i in 0..n {
+            if taken[i] { continue }
+            var waits = false
+            loop j in 0..n { if j != i && !taken[j] && after(r, &all[j], &all[i]) && (all[j].joint != all[i].joint || j < i) { waits = true } }
+            if !waits {
+                next = i
+                break
+            }
+        }
+        if next < 0 {
+            var name = ""
+            loop i in 0..n { if !taken[i] && name.len == 0 { name = r.names[all[i].joint as i64] } }
+            s.free(alloc)
+            return err(ConstraintErr.Round(name))
+        }
+        taken[next] = true
+        s.all[k] = all[next]
+        s.given[k] = next as i32
+        s.rests[k] = rig.one(r.rest, all[next].joint)
+        s.memory[k] = Memory { held: [trs.Trs.still[f32](); 2], second: false, at: [0.0; 3], turn: quat.Quat.still[f32](), begun: false, sticks: false }
+        match all[next].does {
+            Parent(p) => { loop side in 0..2 {
+                let of = if side == 0 { p.of } else { p.or }
+                if of as i64 >= 0 {
+                    let (at, turn) = solve.at_rest(r, all[next].joint)
+                    let (over, above) = solve.at_rest(r, of)
+                    s.memory[k].held[side] = trs.Trs[f32] { at: above.conj().rotate(at - over), turn: above.conj().mul(turn), size: [1.0; 3] }
+                }
+            } }
+            _ => {}
+        }
+    }
+    return ok(s)
+}
+/// Where in the order the one is that was given as number `i`: for its weight, and for `follow`.
+up fn Set.of(s: *Set, i: i64) -> i64 {
+    loop k, g in s.given { if g as i64 == i { return k } }
+    return -1
+}
+
+/// Forgets where things were: after a cut or a leap.
+up fn Set.reset(s: *Set) { loop i in 0..s.memory.len { s.memory[i].begun = false } }
+
+/// From now on the joint goes with the first or the second it can go with, and is held where it is in it now.
+up fn Set.follow(s: *Set, b: *solve.Body, k: i64, second: bool) {
+    let c = &s.all[k]
+    match c.does {
+        Parent(p) => {
+            let of = if second { p.or } else { p.of }
+            if of as i64 < 0 { return }
+            let above = b.turn_of(of).conj()
+            s.memory[k].second = second
+            s.memory[k].held[if second { 1 } else { 0 }] = trs.Trs[f32] { at: above.rotate(b.at(c.joint) - b.at(of)), turn: above.mul(b.turn_of(c.joint)), size: [1.0; 3] }
+        }
+        _ => {}
+    }
+}
+
+// Which way and how far a turn goes about an axis.
+fn twist_of(q: quat.Quat[f32], axis: [3]f32) -> f32 {
+    let v = q.x * axis.x + q.y * axis.y + q.z * axis.z
+    // Of the two numbers for one turn, that of less than half a turn.
+    return 2.0 * math.atan2(if q.w < 0.0 { -v } else { v }, math.abs(q.w))
+}
+
+/// Runs them all, `dt` seconds after the last time.
+up fn Set.run(s: *Set, b: *solve.Body, dt: f64) {
+    loop k in 0..s.all.len {
+        let c = &s.all[k]
+        var w = c.weight
+        if c.channel >= 0 { w *= b.pose.channels[c.channel] }
+        w = math.clamp(w, 0.0, 1.0)
+        let j = c.joint
+        let m = &s.memory[k]
+        if !(w > 0.0) {
+            m.begun = false
+            continue
+        }
+        let rest = s.rests[k]
+        let was = b.pose.get(j)
+        let (at, turn) = (b.at(j), b.turn_of(j))
+        // What it is to be: in the model, or in its parent if a kind works there.
+        var (to, turned, own, in_model) = (at, turn, was, true)
+        match c.does {
+            Copy(x) => {
+                let o = b.pose.get(x.of)
+                let base = rig.one(b.rig.rest, x.of)
+                own.size = was.size + (o.size / base.size * rest.size - was.size) * x.size
+                if x.from_rest {
+                    own.at = was.at + (rest.at + (o.at - base.at) - was.at) * x.place
+                    if x.turn != [0.0 as f32; 3] { own.turn = rest.turn.mul(quat.Quat.exp(base.turn.conj().mul(o.turn).log() * x.turn)) }
+                    in_model = false
+                } else {
+                    to = at + (b.at(x.of) - at) * x.place
+                    if x.turn != [0.0 as f32; 3] { turned = quat.Quat.exp(b.turn_of(x.of).mul(turn.conj()).log() * x.turn).mul(turn) }
+                }
+            }
+            Parent(x) => {
+                let of = if m.second { x.or } else { x.of }
+                let held = m.held[if m.second { 1 } else { 0 }]
+                to = b.at(of) + b.turn_of(of).rotate(held.at)
+                turned = b.turn_of(of).mul(held.turn)
+            }
+            Twist(x) => {
+                var angle: f32 = 0.0
+                if x.from as i64 >= 0 {
+                    // The bone's own twist about itself, seen in its axes.
+                    let axis = rest.turn.rotate(x.axis)
+                    angle -= twist_of(rig.one(b.rig.rest, x.from).turn.conj().mul(b.pose.get(x.from).turn), axis) * (1.0 - x.share)
+                }
+                if x.to as i64 >= 0 {
+                    // The end's, in the bone it stands in, whose axes the helper is in too.
+                    let base = rig.one(b.rig.rest, x.to).turn
+                    angle += twist_of(b.pose.get(x.to).turn.mul(base.conj()), rest.turn.rotate(x.axis)) * x.share
+                }
+                own.turn = rest.turn.mul(quat.Quat.about(x.axis, angle))
+                in_model = false
+            }
+            Aim(x) => {
+                // From rest, as though nothing had turned it.
+                let p = b.rig.parent[j as i64] as i64
+                let base = if p < 0 { rest.turn } else { b.model.turn[p].mul(if b.model.mirrored { pose.mirrored(rest.turn, b.model.flips[p]) } else { rest.turn }) }
+                let v = b.at(x.at) - at
+                if math.norm(v) > 0.0 { turned = quat.Quat.between(base.rotate(x.axis), v).mul(base) }
+            }
+            Lag(x) => {
+                if m.begun {
+                    let keep = if x.half_life > 0.0 { math.exp2(-dt / x.half_life) as f32 } else { 0.0 }
+                    let (off, spin) = (m.at - at, m.turn.mul(turn.conj()).log())
+                    to = at + off * keep
+                    turned = quat.Quat.exp(spin * keep).mul(turn)
+                    let (go, most) = (to - m.at, x.fastest * dt as f32)
+                    if math.norm(go) > most { to = m.at + go * (most / math.norm(go)) }
+                    let (round, widest) = (turned.mul(m.turn.conj()).log(), x.spin * dt as f32)
+                    if math.norm(round) > widest { turned = quat.Quat.exp(round * (widest / math.norm(round))).mul(m.turn) }
+                }
+                m.at = to
+                m.turn = turned.normalize()
+            }
+            Within(x) => {
+                if x.of as i64 >= 0 {
+                    let v = b.turn_of(x.of).conj().rotate(at - b.at(x.of))
+                    to = b.at(x.of) + b.turn_of(x.of).rotate(math.clamp(v, x.lo, x.hi))
+                } else { to = math.clamp(at, x.lo, x.hi) }
+            }
+            Near(x) => {
+                let v = at - b.at(x.of)
+                let far = math.norm(v)
+                if far > 0.0 { to = b.at(x.of) + v * (math.clamp(far, x.least, x.most) / far) }
+            }
+            Floor(x) => {
+                let deep = math.dot(at, x.normal) - x.offset
+                if deep < 0.0 {
+                    to = if x.sticks && m.sticks && m.begun { m.at } else { at - x.normal * deep }
+                    m.at = to
+                }
+                m.sticks = deep < 0.0
+            }
+            Stretch(x) => {
+                let v = b.at(x.to) - at
+                let far = math.norm(v)
+                if far > 0.0 && x.long > 0.0 {
+                    turned = quat.Quat.between(turn.rotate(x.axis), v).mul(turn)
+                    let grow = far / x.long
+                    let thin = math.pow(grow, -0.5 * x.volume)
+                    let a = math.abs(x.axis)
+                    own.size = rest.size * (a * grow + ([1.0 as f32; 3] - a) * thin)
+                }
+            }
+            Pivot(x) => {
+                let by = rest.turn.conj().mul(was.turn)
+                let point = if twist_of(by, x.axis) >= 0.0 { x.ahead } else { x.behind }
+                // The point stays where it would be were the joint not turned.
+                own.at = was.at + rest.turn.rotate(point * was.size) - was.turn.rotate(point * was.size)
+                in_model = false
+            }
+            OnPath(x) => {
+                let along = b.pose.channels[x.channel] as f64 * x.way.long
+                let stands = x.way.stance(along, b.rig.axes)
+                to = [stands.at.x as f32, stands.at.y as f32, stands.at.z as f32]
+                if x.turned { turned = quat.Quat[f32] { x: stands.turn.x as f32, y: stands.turn.y as f32, z: stands.turn.z as f32, w: stands.turn.w as f32 } }
+            }
+            Between(x) => {
+                if x.place { to = b.at(x.a) + (b.at(x.b) - b.at(x.a)) * x.k }
+                if x.turned { turned = b.turn_of(x.a).slerp(b.turn_of(x.b), x.k) }
+            }
+        }
+        m.begun = true
+        if in_model {
+            if to != at { own.at = b.model.place_in_parent(b.rig, j, to) }
+            if turned != turn { own.turn = b.model.turn_in_parent(b.rig, j, turned) }
+        }
+        if w < 1.0 {
+            own.at = was.at + (own.at - was.at) * w
+            own.turn = was.turn.slerp(own.turn, w)
+            own.size = was.size + (own.size - was.size) * w
+        }
+        if own != was {
+            b.pose.set(j, own)
+            b.model.refresh(b.rig, b.pose, j)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+test use std.testing
+test use kit.math.curve.spline
+test use kit.tests.anim_stage as stage
+
+test fn j(n: i64) -> rig.Joint { return n as rig.Joint }
+
+test "each does what it says, under turned, scaled and mirrored parents" {
+    let sizes = [[1.0 as f32, 1.0, 1.0], [0.01, 0.01, 0.01], [-2.0, 2.0, 2.0]]
+    var g = rand.Rng.new(12)
+    let x: [3]f32 = [1.0, 0.0, 0.0]
+    loop size in sizes[..] {
+        // Two arms side by side: 1 to 4 and 5 to 8.
+        var s = stage.Stage.arms(&testing.alloc, size)
+        defer s.free()
+        var b = s.body()
+        let one = fn(b: *solve.Body, s: *stage.Stage, c: Constraint) {
+            var set = Set.new(&testing.alloc, &s.rig, [c][..]) catch { panic("it is right") }
+            defer set.free(&testing.alloc)
+            set.run(b, 0.01)
+        }
+        loop _ in 0..50 {
+            s.shake(&g, 0.8)
+            b.renew()
+            one(&b, &s, Constraint { joint: j(4), does: Does.Copy(Copy { of: j(8), place: [1.0; 3], turn: [1.0; 3] }) })
+            assert(math.distance(b.at(j(4)), b.at(j(8))) < 2e-4 && b.turn_of(j(4)).angle(b.turn_of(j(8))) < 3e-3)
+            one(&b, &s, Constraint { joint: j(3), does: Does.Copy(Copy { of: j(7), turn: [1.0; 3], from_rest: true }) })
+            assert(b.pose.get(j(3)).turn.angle(b.pose.get(j(7)).turn) < 3e-3)
+            one(&b, &s, Constraint { joint: j(4), does: Does.Between(Between { a: j(5), b: j(7), k: 0.25 }) })
+            assert(math.distance(b.at(j(4)), b.at(j(5)) * 0.75 + b.at(j(7)) * 0.25) < 2e-4)
+            one(&b, &s, Constraint { joint: j(2), does: Does.Aim(Aim { at: j(8), axis: x }) })
+            assert(math.dot(math.normalize(b.at(j(8)) - b.at(j(2))), b.turn_of(j(2)).rotate(x)) > 0.99999)
+            one(&b, &s, Constraint { joint: j(4), does: Does.Near(Near { of: j(8), most: 0.1 }) })
+            assert(math.distance(b.at(j(4)), b.at(j(8))) < 0.1002)
+            one(&b, &s, Constraint { joint: j(4), does: Does.Within(Within { lo: [-0.05; 3], hi: [0.05; 3], of: j(1) }) })
+            assert(math.distance(b.at(j(4)), b.at(j(1))) < 0.09)
+            one(&b, &s, Constraint { joint: j(4), does: Does.Floor(Floor { normal: [0.0, 1.0, 0.0], offset: 5.0 }) })
+            assert(math.abs(b.at(j(4)).y - 5.0) < 2e-3)
+        }
+    }
+}
+
+test "a forearm's helpers share its twist, and one near the shoulder takes it back" {
+    var s = stage.Stage.arms(&testing.alloc, [1.0; 3])
+    defer s.free()
+    var b = s.body()
+    let x: [3]f32 = [1.0, 0.0, 0.0]
+    // The hand is turned about the lower arm; the joint within the upper arm stands for a helper of the shoulder.
+    let bone = b.pose.get(j(4)).turn
+    rig.put_turn(b.pose.joints, j(4), quat.Quat.about(x, 1.2).mul(bone))
+    rig.put_turn(b.pose.joints, j(1), b.pose.get(j(1)).turn.mul(quat.Quat.about(x, 0.8)))
+    b.renew()
+    var set = Set.new(&testing.alloc, &s.rig, [
+        Constraint { joint: j(9), does: Does.Twist(Twist { axis: x, share: 0.5, to: j(4) }) },
+        Constraint { joint: j(2), does: Does.Twist(Twist { axis: x, share: 0.25, from: j(1) }) },
+    ][..]) catch { panic("they are right") }
+    defer set.free(&testing.alloc)
+    set.run(&b, 0.01)
+    assert(math.abs(twist_of(b.pose.get(j(9)).turn, x) - 0.6) < 1e-3)
+    assert(math.abs(twist_of(b.pose.get(j(2)).turn, x) + 0.6) < 1e-3)
+}
+
+test "a prop goes from hand to hand and stays where it is; what is late comes late; a foot rolls on its two ends" {
+    var s = stage.Stage.arms(&testing.alloc, [1.0; 3])
+    defer s.free()
+    var b = s.body()
+    var g = rand.Rng.new(2)
+    var set = Set.new(&testing.alloc, &s.rig, [Constraint { joint: j(10), does: Does.Parent(Parent { of: j(4), or: j(8) }) }][..]) catch { panic("it is right") }
+    defer set.free(&testing.alloc)
+    s.shake(&g, 0.5)
+    b.renew()
+    set.run(&b, 0.01)
+    let (at, turn) = (b.at(j(10)), b.turn_of(j(10)))
+    set.follow(&b, 0, true)
+    set.run(&b, 0.01)
+    assert(math.distance(at, b.at(j(10))) < 1e-5 && turn.angle(b.turn_of(j(10))) < 1e-3)
+    let far = math.distance(b.at(j(8)), at)
+    s.shake(&g, 0.5)
+    b.renew()
+    set.run(&b, 0.01)
+    assert(math.abs(math.distance(b.at(j(8)), b.at(j(10))) - far) < 1e-4)
+
+    var late = Set.new(&testing.alloc, &s.rig, [Constraint { joint: j(10), does: Does.Lag(Lag { half_life: 0.1 }) }][..]) catch { panic("it is right") }
+    defer late.free(&testing.alloc)
+    b.pose.rest(b.rig)
+    b.renew()
+    late.run(&b, 0.05)
+    let from = b.at(j(10))
+    loop i in 0..2 {
+        b.pose.rest(b.rig)
+        b.renew()
+        b.move(j(10), from + [1.0, 0.0, 0.0])
+        late.run(&b, 0.05)
+    }
+    assert(math.abs(b.at(j(10)).x - from.x - 0.5) < 1e-3)
+
+    let foot = Pivot { axis: [1.0, 0.0, 0.0], ahead: [0.0, 0.0, 0.2], behind: [0.0, 0.0, -0.1] }
+    var roll = Set.new(&testing.alloc, &s.rig, [Constraint { joint: j(10), does: Does.Pivot(foot) }][..]) catch { panic("it is right") }
+    defer roll.free(&testing.alloc)
+    loop angle in [0.5 as f32, -0.5][..] {
+        b.pose.rest(b.rig)
+        b.renew()
+        let point = if angle > 0.0 { foot.ahead } else { foot.behind }
+        let still = b.at(j(10)) + b.turn_of(j(10)).rotate(point)
+        rig.put_turn(b.pose.joints, j(10), b.pose.get(j(10)).turn.mul(quat.Quat.about(foot.axis, angle)))
+        b.renew()
+        roll.run(&b, 0.01)
+        assert(math.distance(still, b.at(j(10)) + b.turn_of(j(10)).rotate(point)) < 1e-5)
+    }
+}
+
+test "a bone grows to its goal and keeps its volume; one goes along a curve; one sticks to the floor" {
+    var s = stage.Stage.arms(&testing.alloc, [1.0; 3])
+    defer s.free()
+    var b = s.body()
+    let grow = Constraint { joint: j(3), does: Does.Stretch(Stretch { to: j(8), axis: [1.0, 0.0, 0.0], long: 0.5 }) }
+    var set = Set.new(&testing.alloc, &s.rig, [grow][..]) catch { panic("it is right") }
+    defer set.free(&testing.alloc)
+    set.run(&b, 0.01)
+    let size = b.pose.get(j(3)).size
+    assert(math.distance(b.at(j(4)), b.at(j(8))) < 1e-4 && math.abs(size.x * size.y * size.z - 1.0) < 1e-4)
+
+    let points = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 1.0]]
+    var road = spline.Spline.through[3](&testing.alloc, points[..], false)
+    defer road.free()
+    var way = path.Path.new(&testing.alloc, &road, [0.0, 1.0, 0.0])
+    defer way.free(&testing.alloc)
+    var on = Set.new(&testing.alloc, &s.rig, [Constraint { joint: j(10), does: Does.OnPath(OnPath { way: &way, channel: 0, turned: true }) }][..]) catch { panic("it is right") }
+    defer on.free(&testing.alloc)
+    b.pose.channels[0] = 1.0
+    on.run(&b, 0.01)
+    assert(math.distance(b.at(j(10)), [1.0, 0.0, 1.0]) < 1e-4 && b.turn_of(j(10)).rotate([0.0 as f32, 0.0, 1.0]).z > 0.7)
+
+    var floor = Set.new(&testing.alloc, &s.rig, [Constraint { joint: j(10), does: Does.Floor(Floor { normal: [0.0, 1.0, 0.0], offset: 0.0, sticks: true }) }][..]) catch { panic("it is right") }
+    defer floor.free(&testing.alloc)
+    loop i in 0..5 {
+        b.move(j(10), [i as f32 * 0.1, -0.1, 0.0])
+        floor.run(&b, 0.01)
+        assert(math.distance(b.at(j(10)), [0.0, 0.0, 0.0]) < 1e-5)
+    }
+}
+
+test "they run in the order that needs nothing twice, and a ring of them is refused" {
+    var s = stage.Stage.arms(&testing.alloc, [1.0; 3])
+    defer s.free()
+    let copy = fn(to: i64, of: i64) -> Constraint { return Constraint { joint: j(to), does: Does.Copy(Copy { of: j(of), place: [1.0; 3] }) } }
+    // Given backwards: 10 goes by 8, which stands on 7, which goes by 4, which stands on 1, which goes by 0.
+    var set = Set.new(&testing.alloc, &s.rig, [copy(10, 8), copy(7, 4), copy(1, 0)][..]) catch { panic("it is right") }
+    defer set.free(&testing.alloc)
+    assert(set.of(2) == 0 && set.of(1) == 1 && set.of(0) == 2)
+    let refused = fn(r: *rig.Rig, all: []Constraint) -> bool {
+        var x = Set.new(&testing.alloc, r, all) catch { return true }
+        x.free(&testing.alloc)
+        return false
+    }
+    assert(refused(&s.rig, [copy(1, 8), copy(5, 4)][..]) && refused(&s.rig, [copy(1, 4)][..]) && refused(&s.rig, [copy(3, 3)][..]))
+    assert(!refused(&s.rig, [copy(4, 8), copy(4, 7)][..]))
+}

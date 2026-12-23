@@ -1,675 +1,508 @@
-//! Standalone Native Windows First-Person Camera Comparison Lab (`camera_lab.exe`).
-//! Zero dependency on Strata3D. Uses `kit.camera`, `kit.physics.pogo`, `kit.window.run`,
-//! `kit.pixelbuffer`, and `kit.media.codec.png`.
+//! Every camera of `kit.camera` in one small world, to be walked about in and felt.
 //!
-//! Modes:
-//!   camera_lab.exe          : interactive side-by-side Raw vs Stabilized Win32 comparison window
-//!                             [Tab] Split / Raw-A / Stab-B  [B] Bypass  [P] Pause  [N] Single-Tick
-//!                             [R] Reset  [T] Auto-Walk / Free WASD+Space+Ctrl+Q/E  [Esc] Quit
-//!   camera_lab.exe --export : exports CSV traces & PNG comparison plots under examples/out/camera/
-//!   camera_lab.exe --smoke  : real Win32 window smoke test exercising real events & clean shutdown
-use kit.camera.stabilize as st
-use kit.camera.baselines as bl
-use kit.camera.pogo_adapter as pa
-use kit.camera.clearance as cl
-use kit.camera.interpolate as interp
-use kit.media.codec.png
-use kit.physics.mesh as tm
-use kit.physics.pogo
-use kit.physics.world as pw
-use kit.pixelbuffer.buffer as pb
-use kit.pixelbuffer.presenter
-use kit.window.run
+//!     strata run examples/camera_lab.str                       // a window
+//!     strata run examples/camera_lab.str -- --check [folder]   // no window: each camera for two seconds, and a picture of each
+//!
+//! 1 to 0 and M choose a camera, going over softly; with Shift, a cut. WASD walks, Space jumps, C crouches, the mouse looks, the
+//! wheel zooms. B shakes, K kicks as a gun does, P takes all comfort away or gives it back. Escape ends it.
+//!
+//! What a program of its own needs of it is `free` and `feet`, which join the kit to `kit.physics`; and `Lab.camera`, where each
+//! camera is a few lines. The rest draws boxes.
+
 use std.env
+use std.fmt
 use std.fs
-use std.io
 use std.math
 use std.mem
 use std.vec
+use kit.camera.boom
+use kit.camera.bounds
+use kit.camera.chase
+use kit.camera.clear
+use kit.camera.comfort
+use kit.camera.eye.gait
+use kit.camera.eye.land
+use kit.camera.eye.steady
+use kit.camera.flat
+use kit.camera.flat.window
+use kit.camera.fly
+use kit.camera.frame.fit
+use kit.camera.frame.pair
+use kit.camera.ground
+use kit.camera.lens
+use kit.camera.look
+use kit.camera.nudge
+use kit.camera.orbit
+use kit.camera.placed
+use kit.camera.pose
+use kit.camera.rail
+use kit.camera.shake
+use kit.camera.shot
+use kit.camera.switch
+use kit.math.quat
+use kit.math.shape
+use kit.media.codec.png
+use kit.physics.pogo
+use kit.physics.world
+use kit.pixelbuffer.buffer
+use kit.pixelbuffer.presenter
+use kit.window.keys
+use kit.window.run
 
-let TAU: f64 = 6.283185307179586
+let TICK: f64 = 1.0 / 120.0
 
-fn pack_rgb(r: i32, g: i32, b: i32) -> u32 {
-    let cr = if r < 0 { 0 as i32 } else if r > 255 { 255 as i32 } else { r }
-    let cg = if g < 0 { 0 as i32 } else if g > 255 { 255 as i32 } else { g }
-    let cb = if b < 0 { 0 as i32 } else if b > 255 { 255 as i32 } else { b }
-    return ((cr as u32) << 16) | ((cg as u32) << 8) | (cb as u32)
+// ---------------------------------------------------------------------------
+// The two joins to kit.physics
+// ---------------------------------------------------------------------------
+
+/// How much of a camera's way is free, from 0 to 1.
+fn free(walls: []world.Body, s: clear.Sweep) -> f64 {
+    let hit = world.cast(walls, world.Capsule { radius: s.radius, half: 0.0 }, s.from, s.to - s.from, 0.0, 0.0, 0xffffffff)
+    return if hit == null { 1.0 } else { hit.fraction }
 }
 
-fn put_px(p: pb.Pixels, x: i32, y: i32, col: u32) {
-    let d = p.data
-    if d == null || x < 0 || y < 0 || x >= p.width || y >= p.height { return }
-    d[(y as i64) * (p.stride as i64) + (x as i64)] = col
+/// What a walker's feet did in a tick, for `eye.steady`.
+fn feet(c: *pogo.Controller) -> steady.Feet {
+    let eye = c.eye_pos(0.58, 0.33)
+    return steady.Feet { eye, tall: eye.y - c.feet().y, grounded: c.grounded, jumped: c.jumped, lift: c.carrier.y }
 }
 
-fn fill_rect(p: pb.Pixels, x0: i32, y0: i32, w: i32, h: i32, col: u32) {
-    let d = p.data
-    if d == null { return }
-    let xa = if x0 < 0 { 0 as i32 } else { x0 }
-    let ya = if y0 < 0 { 0 as i32 } else { y0 }
-    let xb = if x0 + w > p.width { p.width } else { x0 + w }
-    let yb = if y0 + h > p.height { p.height } else { y0 + h }
-    var y = ya
-    loop y < yb {
-        let row = (y as i64) * (p.stride as i64)
-        var x = xa
-        loop x < xb {
-            d[row + (x as i64)] = col
-            x += 1
+// ---------------------------------------------------------------------------
+// Drawing: flat faces and a depth for each pixel
+// ---------------------------------------------------------------------------
+
+type Canvas = { image: buffer.PixelBuffer, depth: vec.Vec[f32] }
+
+fn Canvas.begin(c: *Canvas, w: i32, h: i32) {
+    _ = c.image.resize(w, h)
+    c.image.pixels.clear(0x9fb8c8)
+    let n = w as i64 * h as i64
+    loop c.depth.len < n { c.depth.push(0.0) }
+    loop i in 0..n { c.depth.ptr[i] = -1e30 }
+}
+
+fn shaded(color: u32, light: f64) -> u32 {
+    var out: u32 = 0
+    loop shift in [16 as u32, 8, 0][..] { out = out | (((color >> shift) & 255) as f64 * light) as u32 << shift }
+    return out
+}
+
+// A flat face with four corners.
+fn Canvas.face(c: *Canvas, p: *pose.Pose, corners: [4][3]f64, color: u32) {
+    let data = c.image.pixels.data
+    if data == null { return }
+    let (w, h) = (c.image.pixels.width as i64, c.image.pixels.height as i64)
+    let deep = p.lens.kind == lens.Kind.Deep
+    var v = [[0.0; 3]; 4]
+    loop i in 0..4 { v[i] = p.seen(corners[i]) }
+    let across = math.cross(v[1] - v[0], v[3] - v[0])
+    let plane = math.dot(across, v[0])
+    // What is before the nearest plane is cut away.
+    var cut = [[0.0; 3]; 8]
+    var n = 0
+    loop i in 0..4 {
+        let (a, b) = (v[i], v[(i + 1) % 4])
+        if a.z >= p.lens.near { cut[n] = a n += 1 }
+        if (a.z >= p.lens.near) != (b.z >= p.lens.near) { cut[n] = a + (b - a) * ((p.lens.near - a.z) / (b.z - a.z)) n += 1 }
+    }
+    if n < 3 { return }
+    let e = p.lens.edges(w as f64 / h as f64)
+    let (sx, sy) = (w as f64 / (e[1] - e[0]), h as f64 / (e[3] - e[2]))
+    var q = [[0.0; 2]; 8]
+    var (top, low) = (math.INF, -math.INF)
+    loop i in 0..n {
+        let s = if deep { cut[i].xy / cut[i].z } else { cut[i].xy }
+        q[i] = [(s.x - e[0]) * sx, (e[3] - s.y) * sy]
+        top = math.min(top, q[i].y)
+        low = math.max(low, q[i].y)
+    }
+    // Nearer is more: one over the depth with perspective, less the depth without. Both go evenly over the screen.
+    let k = if deep { 1.0 / plane } else { -1.0 / across.z }
+    if !math.is_finite(k) { return }
+    let (dx, start) = if deep { (across.x * k, across.z * k) } else { (-across.x * k, plane * k) }
+    let dy = if deep { across.y * k } else { -across.y * k }
+    loop y in math.max(0, math.ceil(top - 0.5) as i64)..math.min(h, math.ceil(low - 0.5) as i64) {
+        let line = y as f64 + 0.5
+        var (left, right) = (math.INF, -math.INF)
+        loop i in 0..n {
+            let (a, b) = (q[i], q[(i + 1) % n])
+            if (a.y <= line) == (b.y <= line) { continue }
+            let x = a.x + (b.x - a.x) * ((line - a.y) / (b.y - a.y))
+            left = math.min(left, x)
+            right = math.max(right, x)
         }
-        y += 1
-    }
-}
-
-fn draw_line(p: pb.Pixels, x0_in: i32, y0_in: i32, x1_in: i32, y1_in: i32, col: u32, cx0: i32, cy0: i32, cx1: i32, cy1: i32) {
-    var x0 = x0_in; var y0 = y0_in
-    let x1 = x1_in; let y1 = y1_in
-    let dx = if x1 >= x0 { x1 - x0 } else { x0 - x1 }
-    let dy = if y1 >= y0 { y1 - y0 } else { y0 - y1 }
-    let sx = if x0 < x1 { 1 as i32 } else { -1 as i32 }
-    let sy = if y0 < y1 { 1 as i32 } else { -1 as i32 }
-    var err_v = dx - dy
-    var steps: i32 = 0
-    loop steps < 4096 {
-        if x0 >= cx0 && x0 < cx1 && y0 >= cy0 && y0 < cy1 { put_px(p, x0, y0, col) }
-        if x0 == x1 && y0 == y1 { break }
-        let e2 = err_v * 2
-        if e2 > -dy { err_v -= dy; x0 += sx }
-        if e2 < dx { err_v += dx; y0 += sy }
-        steps += 1
-    }
-}
-
-// Compact 3x5 bitmap font for clean plot & HUD labels
-fn glyph_bits(ch: u8) -> u32 {
-    if ch == ('0' as u8) { return 0b111_101_101_101_111 }
-    if ch == ('1' as u8) { return 0b010_110_010_010_111 }
-    if ch == ('2' as u8) { return 0b111_001_111_100_111 }
-    if ch == ('3' as u8) { return 0b111_001_111_001_111 }
-    if ch == ('4' as u8) { return 0b101_101_111_001_001 }
-    if ch == ('5' as u8) { return 0b111_100_111_001_111 }
-    if ch == ('6' as u8) { return 0b111_100_111_101_111 }
-    if ch == ('7' as u8) { return 0b111_001_001_010_010 }
-    if ch == ('8' as u8) { return 0b111_101_111_101_111 }
-    if ch == ('9' as u8) { return 0b111_101_111_001_111 }
-    if ch == ('-' as u8) { return 0b000_000_111_000_000 }
-    if ch == ('+' as u8) { return 0b000_010_111_010_000 }
-    if ch == ('.' as u8) { return 0b000_000_000_000_010 }
-    if ch == (':' as u8) { return 0b000_010_000_010_000 }
-    if ch == ('/' as u8) { return 0b001_001_010_100_100 }
-    if ch == ('A' as u8) { return 0b010_101_111_101_101 }
-    if ch == ('B' as u8) { return 0b110_101_110_101_110 }
-    if ch == ('C' as u8) { return 0b111_100_100_100_111 }
-    if ch == ('D' as u8) { return 0b110_101_101_101_110 }
-    if ch == ('E' as u8) { return 0b111_100_110_100_111 }
-    if ch == ('F' as u8) { return 0b111_100_110_100_100 }
-    if ch == ('G' as u8) { return 0b111_100_101_101_111 }
-    if ch == ('H' as u8) { return 0b101_101_111_101_101 }
-    if ch == ('I' as u8) { return 0b111_010_010_010_111 }
-    if ch == ('J' as u8) { return 0b001_001_001_101_111 }
-    if ch == ('K' as u8) { return 0b101_101_110_101_101 }
-    if ch == ('L' as u8) { return 0b100_100_100_100_111 }
-    if ch == ('M' as u8) { return 0b101_111_101_101_101 }
-    if ch == ('N' as u8) { return 0b111_101_101_101_101 }
-    if ch == ('O' as u8) { return 0b111_101_101_101_111 }
-    if ch == ('P' as u8) { return 0b111_101_111_100_100 }
-    if ch == ('R' as u8) { return 0b110_101_110_101_101 }
-    if ch == ('S' as u8) { return 0b111_100_111_001_111 }
-    if ch == ('T' as u8) { return 0b111_010_010_010_010 }
-    if ch == ('U' as u8) { return 0b101_101_101_101_111 }
-    if ch == ('V' as u8) { return 0b101_101_101_101_010 }
-    if ch == ('W' as u8) { return 0b101_101_101_111_101 }
-    if ch == ('X' as u8) { return 0b101_101_010_101_101 }
-    if ch == ('Y' as u8) { return 0b101_101_010_010_010 }
-    if ch == ('Z' as u8) { return 0b111_001_010_100_111 }
-    return 0
-}
-
-fn draw_text(p: pb.Pixels, x0: i32, y0: i32, s: str, scale: i32, col: u32) {
-    var x = x0
-    loop i in 0..s.len {
-        var ch = s[i]
-        if ch >= ('a' as u8) && ch <= ('z' as u8) { ch = ch - 32 }
-        let bits = glyph_bits(ch)
-        if bits != 0 {
-            loop row in 0..5 {
-                loop c in 0..3 {
-                    let bit = (bits >> (((4 - row) * 3 + (2 - c)) as u32)) & 1
-                    if bit != 0 {
-                        fill_rect(p, x + (c as i32) * scale, y0 + (row as i32) * scale, scale, scale, col)
-                    }
-                }
+        let from = math.max(0, math.ceil(math.max(left, 0.0) - 0.5) as i64)
+        let to = math.min(w, math.ceil(math.min(right, w as f64) - 0.5) as i64)
+        let row = y * c.image.pixels.stride as i64
+        var near = start + dy * (e[3] - line / sy) + dx * (e[0] + (from as f64 + 0.5) / sx)
+        loop x in from..to {
+            if near as f32 > c.depth.ptr[y * w + x] {
+                c.depth.ptr[y * w + x] = near as f32
+                data[row + x] = color
             }
-        }
-        x += 4 * scale
-    }
-}
-
-fn push_str(buf: *vec.Vec[u8], s: str) {
-    loop i in 0..s.len { buf.push(s[i]) }
-}
-
-fn push_i64(buf: *vec.Vec[u8], v_in: i64) {
-    var x = v_in
-    if x < 0 { buf.push('-' as u8); x = -x }
-    if x == 0 { buf.push('0' as u8); return }
-    var digs = [0 as u8; 24]
-    var n: i64 = 0
-    loop x > 0 { digs[n] = ('0' as u8) + ((x % 10) as u8); x /= 10; n += 1 }
-    loop n > 0 { n -= 1; buf.push(digs[n]) }
-}
-
-fn push_f64_mm(buf: *vec.Vec[u8], meters: f64) {
-    let tenths_mm = math.floor(meters * 10000.0 + 0.5) as i64
-    var x = tenths_mm
-    if x < 0 { buf.push('-' as u8); x = -x }
-    push_i64(buf, x / 10)
-    buf.push('.' as u8)
-    buf.push(('0' as u8) + ((x % 10) as u8))
-}
-
-fn save_png(alloc: mem.Allocator, p: pb.Pixels, path: str) -> bool {
-    let d = p.data
-    if d == null { return false }
-    let w = p.width as i64; let h = p.height as i64
-    var rgba = vec.Vec.new[u8](alloc); defer rgba.free()
-    rgba.reserve(w * h * 4)
-    loop y in 0..h {
-        loop x in 0..w {
-            let c = d[y * (p.stride as i64) + x]
-            rgba.push(((c >> 16) & 255) as u8)
-            rgba.push(((c >> 8) & 255) as u8)
-            rgba.push((c & 255) as u8)
-            rgba.push(255)
+            near += dx / sx
         }
     }
-    let enc = png.encode_rgba(w, h, rgba.ptr[0..rgba.len], alloc) catch { return false }
-    defer alloc.free(enc.ptr, enc.len as u64, 1)
-    fs.write_file(path, enc) catch { return false }
-    return true
 }
 
-// ===========================================================================
-// Shared Real Pogo Test Course (Mesh + Box Colliders)
-// ===========================================================================
-
-fn add_quad_y(mesh: *tm.TriMesh, x0: f64, x1: f64, z0: f64, z1: f64, y00: f64, y10: f64, y11: f64, y01: f64, flip_diag: bool) {
-    let a = [x0, y00, z0]; let b = [x0, y01, z1]
-    let c = [x1, y11, z1]; let d = [x1, y10, z0]
-    if !flip_diag {
-        mesh.add_triangle(a, b, c); mesh.add_triangle(a, c, d)
-    } else {
-        mesh.add_triangle(a, b, d); mesh.add_triangle(b, c, d)
-    }
-}
-
-fn build_course_mesh(alloc: mem.Allocator) -> tm.TriMesh {
-    var m = tm.TriMesh.new(alloc)
-    let z0 = -4.0; let z1 = 4.0
-    add_quad_y(&m, -16.0, -10.0, z0, z1, 0.0, 0.0, 0.0, 0.0, false)
-    let lips = [0.005, 0.0, 0.010, 0.0, 0.020, 0.0, 0.030, 0.0, 0.015, 0.0, 0.025, 0.0, 0.010, 0.0, 0.020, 0.0, 0.015, 0.0, 0.005, 0.0]
-    loop i in 0..20 {
-        let x0 = -10.0 + (i as f64) * 0.5
-        let y = lips[i]
-        add_quad_y(&m, x0, x0 + 0.5, z0, z1, y, y, y, y, (i % 2) == 1)
-    }
-    loop i in 0..8 {
-        let x0 = i as f64; let x1 = x0 + 1.0
-        let y0 = 0.015 * math.sin(x0 * 2.1); let y1 = 0.015 * math.sin(x1 * 2.1)
-        add_quad_y(&m, x0, x1, z0, z1, y0, y1, y1, y0, (i % 2) == 1)
-    }
-    add_quad_y(&m, 8.0, 16.0, z0, z1, 0.0, 1.6, 1.6, 0.0, false)
-    loop s in 0..6 {
-        let x0 = 16.0 + (s as f64) * 0.5
-        let y = 1.6 + ((s + 1) as f64) * 0.15
-        add_quad_y(&m, x0, x0 + 0.5, z0, z1, y, y, y, y, false)
-    }
-    add_quad_y(&m, 19.0, 32.0, z0, z1, 2.5, 2.5, 2.5, 2.5, false)
-    _ = m.build()
-    return m
-}
-
-// ===========================================================================
-// 3D Software Viewport Renderer (Raw vs Stabilized Side-by-Side)
-// ===========================================================================
-
-fn project_pt(pt: [3]f64, eye: [3]f64, yaw: f64, pitch: f64, cx: f64, cy: f64, focal: f64, out_x: *i32, out_y: *i32) -> bool {
-    let fwd = cl.forward_from_angles(yaw, pitch)
-    let right = [math.cos(yaw), 0.0, -math.sin(yaw)]
-    let up_v = math.normalize(math.cross(right, fwd))
-    let d = pt - eye
-    let vz = math.dot(d, fwd)
-    if vz <= 0.15 { return false }
-    let vx = math.dot(d, right)
-    let vy = math.dot(d, up_v)
-    out_x.* = (cx + (vx / vz) * focal) as i32
-    out_y.* = (cy - (vy / vz) * focal) as i32
-    return true
-}
-
-fn draw_seg3d(p: pb.Pixels, a: [3]f64, b: [3]f64, eye: [3]f64, yaw: f64, pitch: f64, x0: i32, y0: i32, w: i32, h: i32, col: u32) {
-    let cx = (x0 as f64) + (w as f64) * 0.5
-    let cy = (y0 as f64) + (h as f64) * 0.5
-    let focal = (h as f64) * 0.92
-    var ax: i32 = 0; var ay: i32 = 0; var bx: i32 = 0; var by: i32 = 0
-    if project_pt(a, eye, yaw, pitch, cx, cy, focal, &ax, &ay) &&
-       project_pt(b, eye, yaw, pitch, cx, cy, focal, &bx, &by) {
-        draw_line(p, ax, ay, bx, by, col, x0, y0, x0 + w, y0 + h)
-    }
-}
-
-fn render_view(p: pb.Pixels, eye: [3]f64, yaw: f64, pitch: f64, x0: i32, y0: i32, w: i32, h: i32, label: str, accent: u32) {
-    // Horizon line based on pitch
-    let hor_y = y0 + (h / 2) + ((math.tan(pitch) * (h as f64) * 0.92) as i32)
-    let sky_h = if hor_y < y0 { 0 as i32 } else if hor_y > y0 + h { h } else { hor_y - y0 }
-    fill_rect(p, x0, y0, w, sky_h, pack_rgb(28, 42, 62))
-    fill_rect(p, x0, y0 + sky_h, w, h - sky_h, pack_rgb(26, 31, 36))
-    if hor_y >= y0 && hor_y < y0 + h {
-        fill_rect(p, x0, hor_y, w, 2, pack_rgb(120, 155, 195)) // crisp horizon reference!
-    }
-
-    // 3D Floor Grid (1m cells around eye)
-    let gx0 = (math.floor(eye.x) as i32) - 4
-    let gx1 = gx0 + 34
-    let grid_col = pack_rgb(56, 70, 82)
-    let lip_col = pack_rgb(135, 110, 75)
-    var gx = gx0
-    loop gx <= gx1 {
-        let fx = gx as f64
-        let fy = if fx >= 8.0 && fx <= 16.0 { (fx - 8.0) * 0.2 } else if fx > 16.0 { 2.5 } else { 0.0 }
-        let col = if gx >= -10 && gx <= 0 { lip_col } else { grid_col }
-        draw_seg3d(p, [fx, fy, -4.0], [fx, fy, 4.0], eye, yaw, pitch, x0, y0, w, h, col)
-        gx += 1
-    }
-    var gz: i32 = -4
-    loop gz <= 4 {
-        let fz = gz as f64
-        draw_seg3d(p, [-16.0, 0.0, fz], [8.0, 0.0, fz], eye, yaw, pitch, x0, y0, w, h, grid_col)
-        draw_seg3d(p, [8.0, 0.0, fz], [16.0, 1.6, fz], eye, yaw, pitch, x0, y0, w, h, grid_col)
-        draw_seg3d(p, [19.0, 2.5, fz], [32.0, 2.5, fz], eye, yaw, pitch, x0, y0, w, h, grid_col)
-        gz += 1
-    }
-
-    // Upright depth reference pillars every 4m along both sides
-    let pil_col = pack_rgb(110, 175, 145)
-    var px: i32 = -12
-    loop px <= 30 {
-        let fx = px as f64
-        let base_y = if fx >= 8.0 && fx <= 16.0 { (fx - 8.0) * 0.2 } else if fx > 16.0 { 2.5 } else { 0.0 }
-        draw_seg3d(p, [fx, base_y, -3.5], [fx, base_y + 2.6, -3.5], eye, yaw, pitch, x0, y0, w, h, pil_col)
-        draw_seg3d(p, [fx, base_y, 3.5], [fx, base_y + 2.6, 3.5], eye, yaw, pitch, x0, y0, w, h, pil_col)
-        px += 4
-    }
-
-    // Distant aim reference target at x = 36, y = 1.7, z = 0 (makes 5mm vertical jitter obvious!)
-    let tgt_col = pack_rgb(245, 95, 85)
-    draw_seg3d(p, [36.0, 0.5, 0.0], [36.0, 3.2, 0.0], eye, yaw, pitch, x0, y0, w, h, tgt_col)
-    draw_seg3d(p, [36.0, 1.7, -1.2], [36.0, 1.7, 1.2], eye, yaw, pitch, x0, y0, w, h, tgt_col)
-
-    // Center crosshair
-    let mx = x0 + w / 2; let my = y0 + h / 2
-    fill_rect(p, mx - 8, my, 17, 1, pack_rgb(240, 245, 250))
-    fill_rect(p, mx, my - 8, 1, 17, pack_rgb(240, 245, 250))
-
-    // Label banner
-    fill_rect(p, x0 + 10, y0 + 10, 170, 24, pack_rgb(16, 20, 26))
-    fill_rect(p, x0 + 10, y0 + 10, 4, 24, accent)
-    draw_text(p, x0 + 20, y0 + 16, label, 2, pack_rgb(235, 242, 248))
-}
-
-fn draw_waveform_plot(
-    p: pb.Pixels, x0: i32, y0: i32, w: i32, h: i32,
-    raw_hist: []f64, stab_hist: []f64, count: i64, title: str, scale_mm: f64,
-) {
-    fill_rect(p, x0, y0, w, h, pack_rgb(15, 18, 24))
-    let mid_y = y0 + h / 2
-    fill_rect(p, x0, mid_y, w, 1, pack_rgb(65, 75, 90))
-    // +/- 40mm bound lines
-    let bound_px = ((40.0 / scale_mm) * ((h / 2 - 14) as f64)) as i32
-    if bound_px > 2 && bound_px < h / 2 {
-        fill_rect(p, x0, mid_y - bound_px, w, 1, pack_rgb(55, 45, 45))
-        fill_rect(p, x0, mid_y + bound_px, w, 1, pack_rgb(55, 45, 45))
-    }
-    draw_text(p, x0 + 10, y0 + 6, title, 2, pack_rgb(215, 225, 235))
-    if count < 2 { return }
-    let raw_c = pack_rgb(245, 175, 55)  // amber = raw
-    let stab_c = pack_rgb(65, 220, 245) // cyan = stabilized
-    let py_scale = ((h / 2 - 16) as f64) / scale_mm
-    loop i in 1..count {
-        let ax = x0 + ((i - 1) * ((w - 20) as i64) / (count - 1)) as i32 + 10
-        let bx = x0 + (i * ((w - 20) as i64) / (count - 1)) as i32 + 10
-        let ry0 = mid_y - ((raw_hist[i - 1] * 1000.0) * py_scale) as i32
-        let ry1 = mid_y - ((raw_hist[i] * 1000.0) * py_scale) as i32
-        let sy0 = mid_y - ((stab_hist[i - 1] * 1000.0) * py_scale) as i32
-        let sy1 = mid_y - ((stab_hist[i] * 1000.0) * py_scale) as i32
-        draw_line(p, ax, ry0, bx, ry1, raw_c, x0, y0, x0 + w, y0 + h)
-        draw_line(p, ax, sy0, bx, sy1, stab_c, x0, y0, x0 + w, y0 + h)
-    }
-}
-
-// ===========================================================================
-// Headless CSV & PNG Plot Exporter (--export)
-// ===========================================================================
-
-fn run_export(alloc: mem.Allocator) -> i64 {
-    _ = fs.mkdir_all("examples/out/camera")
-    let dt = 1.0 / 120.0
-
-    // 1. Synthetic trace: 10Hz 15mm ripple -> 1m climb + 10mm ripple -> 0.25m step -> jump
-    var cam = st.Stabilizer.new(st.Config.walking())
-    var lp = bl.LowPassBaseline { tau: 0.115 }
-    var csv = vec.Vec.new[u8](alloc); defer csv.free()
-    push_str(&csv, "tick,t_s,raw_y_mm,stab_y_mm,lowpass_y_mm,offset_mm,grounded\n")
-    var syn_raw = [0.0; 480]
-    var syn_stab = [0.0; 480]
-    loop k in 0..480 {
-        let t = (k as f64) * dt
-        var base_y = 1.7
-        var grd = true
-        var jmp = false
-        if k < 120 {
-            base_y = 1.7 + 0.015 * math.sin(TAU * 10.0 * t)
-        } else if k < 300 {
-            let tc = ((k - 120) as f64) * dt
-            base_y = 1.7 + 0.5 * tc + 0.010 * math.sin(TAU * 10.0 * tc)
-        } else if k < 360 {
-            base_y = 2.45 + 0.25 // sudden 0.25m step!
-        } else {
-            let tj = ((k - 360) as f64) * dt
-            base_y = math.max(2.70, 2.70 + 6.5 * tj - 11.0 * tj * tj)
-            grd = base_y <= 2.701
-            jmp = k == 360
+fn Canvas.turned(c: *Canvas, p: *pose.Pose, middle: [3]f64, half: [3]f64, turn: quat.Quat[f64], color: u32) {
+    loop axis in 0..3 {
+        let (u, v) = ((axis + 1) % 3, (axis + 2) % 3)
+        loop side in [-1.0, 1.0][..] {
+            var corners = [[0.0; 3]; 4]
+            loop i, s in [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]][..] {
+                var d = [0.0; 3]
+                d[axis] = half[axis] * side
+                d[u] = half[u] * s.x
+                d[v] = half[v] * s.y
+                corners[i] = middle + turn.rotate(d)
+            }
+            var normal = [0.0; 3]
+            normal[axis] = side
+            c.face(p, corners, shaded(color, 0.72 + 0.28 * math.dot(turn.rotate(normal), [0.36, 0.8, -0.48])))
         }
-        let raw = [t * 4.0, base_y, 0.0]
-        let res = cam.step(st.Sample { nominal_eye: raw, grounded: grd, jumped: jmp }, dt)
-        let lpp = lp.step(raw, dt)
-        syn_raw[k] = raw.y - 2.1
-        syn_stab[k] = res.eye.y - 2.1
-
-        push_i64(&csv, k); csv.push(',' as u8)
-        push_f64_mm(&csv, t * 0.001); csv.push(',' as u8)
-        push_f64_mm(&csv, raw.y); csv.push(',' as u8)
-        push_f64_mm(&csv, res.eye.y); csv.push(',' as u8)
-        push_f64_mm(&csv, lpp.y); csv.push(',' as u8)
-        push_f64_mm(&csv, res.offset_y); csv.push(',' as u8)
-        push_i64(&csv, if grd { 1 } else { 0 }); csv.push('\n' as u8)
     }
-    fs.write_file("examples/out/camera/trace_synthetic.csv", csv.ptr[0..csv.len]) catch { return 1 }
+}
 
-    // Save synthetic comparison plot PNG
-    var plot_buf = pb.PixelBuffer.new(alloc); defer plot_buf.free()
-    _ = plot_buf.resize(960, 360)
-    draw_waveform_plot(plot_buf.pixels, 0, 0, 960, 360, syn_raw[0..480], syn_stab[0..480], 480, "SYNTHETIC: AMBER RAW / CYAN STABILIZED", 1400.0)
-    if !save_png(alloc, plot_buf.pixels, "examples/out/camera/plot_synthetic.png") { return 2 }
+// ---------------------------------------------------------------------------
+// The lab
+// ---------------------------------------------------------------------------
 
-    // 2. Real Pogo route trace over lips, diagonal heightfield, ramp & stairs
-    var mesh = build_course_mesh(alloc); defer mesh.free()
-    var empty_b = [pw.box([999.0, 999.0, 999.0], [1000.0, 1000.0, 1000.0])]
-    var ctrl = pogo.spawn([-14.0, 0.0, 0.0], pogo.Tuning {})
-    var ad = pa.PogoAdapter.new(pa.EyeOffsets {})
-    var pcam = st.Stabilizer.new(st.Config.walking())
-    var pcsv = vec.Vec.new[u8](alloc); defer pcsv.free()
-    push_str(&pcsv, "tick,x_m,raw_y_mm,stab_y_mm,offset_mm,grounded\n")
-    var p_raw = [0.0; 480]
-    var p_stab = [0.0; 480]
-    loop k in 0..480 {
-        _ = ctrl.tick_scene(empty_b[0..0], null, &mesh, pogo.Input { wish: [1.0, 0.0, 0.0] }, dt)
-        let res = ad.step(&pcam, &ctrl, dt, k == 0)
-        p_raw[k] = res.raw_eye.y - 1.66
-        p_stab[k] = res.eye.y - 1.66
-        push_i64(&pcsv, k); pcsv.push(',' as u8)
-        push_f64_mm(&pcsv, res.raw_eye.x * 0.001); pcsv.push(',' as u8)
-        push_f64_mm(&pcsv, res.raw_eye.y); pcsv.push(',' as u8)
-        push_f64_mm(&pcsv, res.eye.y); pcsv.push(',' as u8)
-        push_f64_mm(&pcsv, res.offset_y); pcsv.push(',' as u8)
-        push_i64(&pcsv, if ctrl.grounded { 1 } else { 0 }); pcsv.push('\n' as u8)
+type Mode: u8 = | First | Third | Chase | Orbit | Fly | Ground | Rail | Crane | Lock | Shot | Flat
+
+let NAMES = ["1 first person: look, eye.steady, eye.gait, eye.land", "2 third person: look, boom", "3 behind it: chase, clear", "4 round it: orbit, frame.fit",
+    "5 free flight: fly", "6 from above: ground", "7 beside it: rail", "8 on a crane: placed", "9 locked on: frame.pair", "0 a waist shot: shot", "M a map: flat, flat.window, bounds"]
+
+type Lab = {
+    walls: [30]world.Body, tiles: i64 = 0, colors: [30]u32,
+    hero: pogo.Controller, before: [3]f64 = [0.0; 3], over: f64 = 0.0, time: f64 = 0.0, foe: [3]f64 = [0.0; 3],
+    eyes: look.Look = look.Look { side: 0.0 },
+    still: steady.Steady = steady.Steady {}, walk: gait.Gait = gait.Gait {}, body: land.Body = land.Body {},
+    arm: boom.Boom = boom.Boom {}, behind: chase.Chase = chase.Chase {}, walls_of: clear.Clear = clear.Clear {},
+    round: orbit.Orbit = orbit.Orbit {}, ghost: fly.Fly = fly.Fly { at: [0.0, 3.0, -8.0] }, above: ground.Ground = ground.Ground { far: 22.0 },
+    track: rail.Rail, ride: rail.Ride = rail.Ride {}, crane: placed.Placed, run: placed.Run, lock: pair.Lock = pair.Lock {},
+    map: flat.Flat = flat.Flat { height: 24.0 }, follow: window.Window = window.Window { free: [1.5, 1.0], lead: window.Lead.Speed(0.4, 3.0) },
+    shown: switch.Switch = switch.Switch {}, hit: shake.Shake = shake.Shake {}, taste: comfort.Comfort = comfort.Comfort {},
+    mode: Mode = Mode.First, size: [2]f64 = [1280.0, 720.0], last: pose.Pose = pose.Pose {},
+    // What the hands do: to the right and ahead, and what the mouse did since the last frame.
+    push: [2]f64 = [0.0; 2], jump: bool = false, crouch: bool = false, mouse: [2]f64 = [0.0; 2], wheel: f64 = 0.0,
+    canvas: Canvas, window: run.WindowId = 0,
+}
+
+fn Lab.new(alloc: mem.Allocator) -> Lab {
+    var walls = [world.box([-20.0, -1.0, -20.0], [20.0, 0.0, 40.0]); 30]
+    var colors = [0xb9a68c as u32; 30]
+    // A corridor of pillars with a roof, three steps, a block to jump on, a post, and walls about it all.
+    walls[1] = world.box([-3.0, 0.0, 4.0], [-2.7, 3.0, 20.0])
+    walls[2] = world.box([2.7, 0.0, 4.0], [3.0, 3.0, 20.0])
+    walls[3] = world.box([-3.0, 3.0, 8.0], [3.0, 3.2, 20.0])
+    loop i in 0..3 { walls[4 + i] = world.box([-3.0, 0.0, 24.0 + i as f64], [3.0, 0.17 * (i + 1) as f64, 25.0 + i as f64 * 1.0]) colors[4 + i] = 0x8c9a6e }
+    walls[7] = world.box([-3.0, 0.0, 27.0], [3.0, 0.51, 32.0])
+    walls[8] = world.box([-9.0, 0.0, 2.0], [-7.0, 0.8, 4.0])
+    walls[9] = world.box([6.0, 0.0, 0.0], [6.15, 4.0, 0.15])
+    loop i in 0..10 {
+        let x = if i % 2 == 0 { -1.6 } else { 1.6 }
+        walls[10 + i] = world.box([x - 0.15, 0.0, 5.0 + i as f64 * 1.5], [x + 0.15, 3.0, 5.3 + i as f64 * 1.5])
+        colors[10 + i] = 0xa05a48
     }
-    fs.write_file("examples/out/camera/trace_pogo.csv", pcsv.ptr[0..pcsv.len]) catch { return 3 }
-
-    draw_waveform_plot(plot_buf.pixels, 0, 0, 960, 360, p_raw[0..480], p_stab[0..480], 480, "REAL POGO LIPS: AMBER RAW / CYAN STAB", 60.0)
-    if !save_png(alloc, plot_buf.pixels, "examples/out/camera/plot_pogo.png") { return 4 }
-
-    // 3. Render one full side-by-side Camera Lab frame PNG
-    var lab_buf = pb.PixelBuffer.new(alloc); defer lab_buf.free()
-    _ = lab_buf.resize(1280, 720)
-    render_view(lab_buf.pixels, pcam.raw_eye, 1.5707963, -0.04, 0, 0, 639, 520, "RAW VIEW", pack_rgb(245, 175, 55))
-    fill_rect(lab_buf.pixels, 639, 0, 2, 520, pack_rgb(90, 100, 115))
-    render_view(lab_buf.pixels, pcam.eye, 1.5707963, -0.04, 641, 0, 639, 520, "STABILIZED", pack_rgb(65, 220, 245))
-    draw_waveform_plot(lab_buf.pixels, 0, 520, 1280, 200, p_raw[0..480], p_stab[0..480], 480, "OFFSET TRACE (AMBER RAW / CYAN STABILIZED)", 60.0)
-    if !save_png(alloc, lab_buf.pixels, "examples/out/camera/lab_frame.png") { return 5 }
-
-    io.println("CAMERA_EXPORT_OK files=5")
-    return 0
+    walls[20] = world.box([-20.5, 0.0, -20.0], [-20.0, 2.0, 40.0])
+    walls[21] = world.box([20.0, 0.0, -20.0], [20.5, 2.0, 40.0])
+    walls[22] = world.box([-20.0, 0.0, -20.5], [20.0, 2.0, -20.0])
+    walls[23] = world.box([-20.0, 0.0, 40.0], [20.0, 2.0, 40.5])
+    loop i in 24..30 { walls[i] = world.box([9.0 + (i % 3) as f64 * 3.0, 0.0, 6.0 + (i / 3) as f64], [10.0 + (i % 3) as f64 * 3.0, 1.0 + (i % 4) as f64, 7.0 + (i / 3) as f64]) colors[i] = 0x6f86a8 }
+    let stops = [pose.at([9.0, 2.5, -8.0]).looking([0.0, 1.0, -4.0]), pose.at([7.0, 2.2, 3.0]).looking([0.0, 1.0, 5.0]), pose.at([6.0, 4.5, 16.0]).looking([0.0, 1.0, 18.0]), pose.at([8.0, 3.0, 34.0]).looking([0.0, 1.0, 30.0])]
+    let crane = placed.Placed { of: pose.at([-12.0, 1.0, 0.0]), on: placed.On.Crane(placed.Crane { long: 6.0, high: [0.3, 1.2] }), does: placed.Does.Follow }
+    var out = Lab {
+        walls, colors, hero: pogo.spawn([0.0, 0.0, -6.0], pogo.Tuning {}), track: rail.Rail.of(alloc, stops[..], false), crane,
+        run: placed.Run.of(alloc, &crane), canvas: Canvas { image: buffer.PixelBuffer.new(alloc), depth: vec.Vec.new[f32](alloc) },
+    }
+    out.before = out.hero.center
+    out.map.at = out.hero.center.xz
+    // All of the world, seen as the camera round it is turned.
+    out.round.go(fit.box(out.round.pose(), shape.Box[f64, 3] { lo: [-20.0, 0.0, -20.0], hi: [20.0, 3.0, 40.0] }, out.size, fit.Margins {}))
+    return out
 }
 
-// ===========================================================================
-// Live Interactive Win32 Comparison App + Bounded --smoke
-// ===========================================================================
-
-type LabApp = {
-    alloc: mem.Allocator,
-    win: run.WindowId = 0,
-    buf: pb.PixelBuffer,
-    mesh: tm.TriMesh,
-    ctrl: pogo.Controller,
-    adapter: pa.PogoAdapter,
-    cam: st.Stabilizer,
-    raw_mot: interp.Motion = interp.Motion {},
-    stab_mot: interp.Motion = interp.Motion {},
-    yaw: f64 = 1.5707963, // facing +X down the course
-    pitch: f64 = -0.04,
-    view_mode: i32 = 0,   // 0 = split, 1 = fullscreen raw, 2 = fullscreen stabilized
-    auto_walk: bool = true,
-    paused: bool = false,
-    step_once: bool = false,
-    held_w: bool = false, held_s: bool = false, held_a: bool = false, held_d: bool = false,
-    held_jump: bool = false, held_crouch: bool = false, held_q: bool = false, held_e: bool = false,
-    accum: f64 = 0.0,
-    hist_raw: [240]f64 = [0.0; 240],
-    hist_stab: [240]f64 = [0.0; 240],
-    hist_n: i64 = 0,
-    smoke: bool = false,
-    smoke_frame: i32 = 0,
-    smoke_ok: bool = false,
+fn Lab.free(l: *Lab) {
+    l.track.free()
+    l.run.free()
+    l.canvas.image.free()
+    l.canvas.depth.free()
 }
 
-fn LabApp.reset_sim(self: *LabApp) {
-    self.ctrl = pogo.spawn([-14.0, 0.0, 0.0], pogo.Tuning {})
-    self.adapter.reset()
-    self.cam.reset()
-    self.raw_mot.cut()
-    self.stab_mot.cut()
-    self.hist_n = 0
+/// Who holds the camera moves it and not the walker.
+fn Lab.is_away(l: *Lab) -> bool { return l.mode == Mode.Orbit || l.mode == Mode.Fly || l.mode == Mode.Ground }
+
+/// The camera that is live, `dt` later: `at` is where the walker is between two ticks, `eye` the same for the eye.
+fn Lab.camera(l: *Lab, at: [3]f64, eye: [3]f64, dt: f64) -> pose.Pose {
+    let (walls, wide, going) = (l.walls[..], l.size.x / l.size.y, l.hero.velocity)
+    match l.mode {
+        First => {
+            let along = l.eyes.turn().conj().rotate(going)
+            // To the right is -x and ahead +z as the kits' home has it.
+            let felt = l.body.step([-along.x, along.y, along.z], l.hero.grounded, dt)
+            let bob = l.walk.step(math.norm(going.xz) * dt, l.hero.grounded, dt)
+            return (pose.Pose { at: eye, turn: l.eyes.turn() }).nudged(felt.add(bob).scaled(l.taste.bob).within(0.15, 0.0))
+        }
+        Third => {
+            l.arm.wide = wide
+            l.arm.going = going
+            l.arm.grounded = l.hero.grounded
+            l.arm.settings.length = math.clamp(l.arm.settings.length * math.pow(0.9, l.wheel), 1.0, 9.0)
+            return l.arm.take(free(walls, l.arm.reach(free(walls, l.arm.step(at, l.eyes.turn(), dt)))))
+        }
+        Chase => {
+            let turn = l.eyes.axes.aim(l.eyes.side, 0.0, 0.0)
+            let p = l.behind.step(chase.Craft { at, turn, going }, dt)
+            return l.walls_of.take(p, free(walls, l.walls_of.ask(&p, at + [0.0, 1.3, 0.0], wide)), 0.0, dt)
+        }
+        Orbit => {
+            l.round.turn(l.mouse, l.size)
+            l.round.slide([-l.push.x, l.push.y] * (600.0 * dt), l.size)
+            l.round.zoom(l.wheel, l.round.at)
+            return l.round.pose()
+        }
+        Fly => {
+            l.ghost.faster(l.wheel)
+            return l.ghost.go(l.eyes.turn(), [l.push.x, if l.jump { 1.0 } else { 0.0 }, l.push.y], dt)
+        }
+        Ground => {
+            l.above.push(l.push, dt)
+            l.above.turn(l.mouse, l.size)
+            l.above.zoom(l.wheel, l.size * 0.5, l.size)
+            return l.above.step(0.0, dt)
+        }
+        Rail => { return l.ride.step(&l.track, at, dt).looking(at) }
+        Crane => { return l.run.step(&l.crane, at, wide, dt) }
+        Lock => {
+            let p = l.lock.step(pose.Pose {}, at + [0.0, 1.3, 0.0], l.foe, wide, dt)
+            return l.walls_of.take(p, free(walls, l.walls_of.ask(&p, at + [0.0, 1.3, 0.0], wide)), 0.0, dt)
+        }
+        Shot => {
+            let who = shot.Who { feet: at, top: at + [0.0, 1.78, 0.0], facing: l.eyes.flat_ahead() }
+            let p = shot.Shot { side: shot.THREE_QUARTER, across: 0.4 }.of(who, pose.Pose {}, wide)
+            return l.walls_of.take(p, free(walls, l.walls_of.ask(&p, at + [0.0, 1.3, 0.0], wide)), 0.0, dt)
+        }
+        Flat => {
+            l.map.height = math.clamp(l.map.height * math.pow(0.9, l.wheel), 6.0, 70.0)
+            // Seen from above, with x to the left as the kits' home has it from its back: so the map's right is -x.
+            let who = window.Subject { at: [-at.x, at.z], going: [-going.x, going.z] }
+            l.map.at = bounds.picture(l.follow.step(who, l.map.half(wide), dt), l.map.half(wide), shape.Box[f64, 2] { lo: [-21.0, -21.0], hi: [21.0, 41.0] }, 1.0)
+            var p = pose.Pose { at: [-l.map.at.x, 50.0, l.map.at.y], turn: l.eyes.axes.aim(0.0, -math.PI * 0.5, 0.0), reach: 50.0 }
+            p.lens = lens.flat(l.map.height)
+            return p
+        }
+    }
 }
 
-fn lab_paint(ctx: *u8, target: run.PaintCanvas) {
-    let app = ctx as *LabApp
-    presenter.present(target, app.buf.pixels)
+/// One frame, `dt` after the last: the world in ticks, and the camera between two of them.
+fn Lab.frame(l: *Lab, dt: f64) {
+    l.eyes.move(l.mouse)
+    l.eyes.recover(dt)
+    l.over += dt
+    loop l.over >= TICK {
+        l.over -= TICK
+        l.time += TICK
+        l.before = l.hero.center
+        let push = if l.is_away() { [0.0; 2] } else { l.push }
+        let falling = -l.hero.velocity.y
+        _ = l.hero.tick(l.walls[..], pogo.Input { wish: l.eyes.walk(push), jump: l.jump && !l.is_away(), crouch: l.crouch }, TICK)
+        _ = l.still.step(feet(&l.hero), TICK)
+        if l.hero.landed { l.body.land(falling) }
+    }
+    l.foe = [math.sin(l.time * 0.5) * 6.0, 1.2, 6.0 + math.cos(l.time * 0.7) * 9.0]
+    // Between the last two ticks: the same share for the walker and for what `still` adds.
+    let part = l.over / TICK
+    let middle = l.before + (l.hero.center - l.before) * part
+    let at = middle + (l.hero.feet() - l.hero.center)
+    let eye = middle + (l.hero.eye_pos(0.58, 0.33) - l.hero.center) + [0.0, l.still.at(part), 0.0]
+    l.last = l.shown.step(l.camera(at, eye, dt), dt).nudged(l.hit.step(dt).scaled(l.taste.shake))
+    l.mouse = [0.0; 2]
+    l.wheel = 0.0
+
+    let p = &l.last
+    l.canvas.begin(l.size.x as i32, l.size.y as i32)
+    loop z in -10..20 {
+        loop x in -10..10 {
+            let (a, b) = (x as f64 * 2.0, z as f64 * 2.0)
+            l.canvas.face(p, [[a, 0.0, b], [a + 2.0, 0.0, b], [a + 2.0, 0.0, b + 2.0], [a, 0.0, b + 2.0]], if (x + z) % 2 == 0 { 0x7d8a72 } else { 0x74816a })
+        }
+    }
+    let still = quat.Quat.still[f64]()
+    loop i in 1..l.walls.len {
+        let b = &l.walls[i]
+        // From straight above a roof is in the way.
+        if i == 3 && (l.mode == Mode.Flat || l.mode == Mode.Ground) { continue }
+        l.canvas.turned(p, (b.lo + b.hi) * 0.5, (b.hi - b.lo) * 0.5, still, l.colors[i])
+    }
+    let turn = l.eyes.axes.aim(l.eyes.side, 0.0, 0.0)
+    // Not drawn by a camera that is in their head.
+    if math.distance(p.at, eye) > 0.6 {
+        let tall = eye.y - at.y
+        l.canvas.turned(p, at + [0.0, tall * 0.45, 0.0], [0.24, tall * 0.42, 0.15], turn, 0xd98a2b)
+        l.canvas.turned(p, at + [0.0, tall, 0.0], [0.12, 0.14, 0.13], turn, 0xf0c9a0)
+        l.canvas.turned(p, at + [0.0, tall, 0.0] + turn.rotate([0.0, 0.0, 0.15]), [0.03, 0.03, 0.04], turn, 0x503020)
+    }
+    l.canvas.turned(p, l.foe, [0.4, 0.4, 0.4], quat.Quat.exp([0.0, l.time, 0.0]), 0xb03050)
 }
 
-fn LabApp.ready(self: *LabApp, cx: *run.Context) {
-    self.win = cx.app.create_window(run.WindowConfig {
-        title: "Strata Camera Lab — [Tab] Split/A/B [B] Bypass [P] Pause [N] Tick [R] Reset [T] Auto/Free [Esc] Quit",
-        width: 1280, height: 720,
-    }) catch { cx.quit(); return }
-    _ = self.buf.resize(1280, 720)
-    _ = cx.app.set_paint_handler(self.win, lab_paint, self as *u8)
-    self.reset_sim()
+fn Lab.choose(l: *Lab, mode: Mode, cut: bool) {
+    if l.mode == mode { return }
+    // The hand goes on looking where the camera did, where it is the hand's.
+    if mode == Mode.First || mode == Mode.Third || mode == Mode.Fly { l.eyes.face(l.last.ahead()) }
+    if mode == Mode.Fly { l.ghost.at = l.last.at }
+    if mode == Mode.Ground { l.above.at = [l.hero.center.x, 0.0, l.hero.center.z] }
+    match mode {
+        Third => { l.arm.cut() }
+        Chase => {
+            l.behind.cut()
+            l.walls_of = clear.Clear {}
+        }
+        Shot => { l.walls_of = clear.Clear {} }
+        Rail => { l.ride.cut() }
+        Crane => { l.run.cut() }
+        Lock => {
+            l.lock.cut()
+            l.walls_of = clear.Clear {}
+        }
+        Flat => { l.follow.cut() }
+        _ => {}
+    }
+    l.mode = mode
+    if cut { l.shown.cut() } else { l.shown.over(0.7) }
 }
 
-fn LabApp.event(self: *LabApp, cx: *run.Context, ev: run.Event) {
+// ---------------------------------------------------------------------------
+// In a window
+// ---------------------------------------------------------------------------
+
+fn Lab.titled(l: *Lab, cx: *run.Context) { cx.app.set_title(l.window, NAMES[l.mode as i64]) }
+
+type Hands = { lab: *Lab }
+
+fn Hands.ready(h: *Hands, cx: *run.Context) {
+    let l = h.lab
+    l.window = cx.app.create_window(run.WindowConfig { title: "camera lab", width: 1280, height: 720 }) catch { cx.quit() return }
+    l.canvas.begin(1280, 720)
+    _ = presenter.attach(cx.app, l.window, &l.canvas.image)
+    _ = cx.app.set_raw_mouse(l.window, true)
+    cx.app.set_cursor_confined(l.window, true)
+    cx.app.set_cursor_visible(false)
+    l.titled(cx)
+}
+
+fn Hands.event(h: *Hands, cx: *run.Context, ev: run.Event) {
+    let l = h.lab
     match ev.kind {
-        run.EventKind.Resized(w, h) => {
-            if w > 0 && h > 0 { _ = self.buf.resize(w as i32, h as i32) }
+        run.EventKind.Resized(w, t) => { if w > 0 && t > 0 { l.size = [w as f64, t as f64] } }
+        run.EventKind.Focused(on) => {
+            cx.app.set_cursor_confined(l.window, on)
+            cx.app.set_cursor_visible(!on)
         }
-        run.EventKind.Focused(false) => {
-            self.held_w = false; self.held_s = false; self.held_a = false; self.held_d = false
-            self.held_jump = false; self.held_crouch = false; self.held_q = false; self.held_e = false
-        }
-        run.EventKind.KeyDown(k, _s, rep) => {
-            let ki = k as i64
-            if ki == 87 { self.held_w = true; return }
-            if ki == 83 { self.held_s = true; return }
-            if ki == 65 { self.held_a = true; return }
-            if ki == 68 { self.held_d = true; return }
-            if ki == 32 { self.held_jump = true; return }
-            if ki == 17 { self.held_crouch = true; return }
-            if ki == 81 { self.held_q = true; return }
-            if ki == 69 { self.held_e = true; return }
-            if rep { return }
-            if ki == 27 { cx.app.close_window(self.win); return }
-            if ki == 9 { self.view_mode = (self.view_mode + 1) % 3; return } // Tab
-            if ki == 66 { self.cam.config.enabled = !self.cam.config.enabled; return } // B bypass
-            if ki == 80 { self.paused = !self.paused; return } // P pause
-            if ki == 78 { self.step_once = true; return } // N single tick
-            if ki == 82 { self.reset_sim(); return } // R reset
-            if ki == 84 { self.auto_walk = !self.auto_walk; return } // T auto/free
-        }
-        run.EventKind.KeyUp(k, _s) => {
-            let ki = k as i64
-            if ki == 87 { self.held_w = false }
-            if ki == 83 { self.held_s = false }
-            if ki == 65 { self.held_a = false }
-            if ki == 68 { self.held_d = false }
-            if ki == 32 { self.held_jump = false }
-            if ki == 17 { self.held_crouch = false }
-            if ki == 81 { self.held_q = false }
-            if ki == 69 { self.held_e = false }
+        run.EventKind.RawMouseMotion(x, y) => { l.mouse += [x as f64, y as f64] }
+        run.EventKind.Wheel(_, y) => { l.wheel += y }
+        run.EventKind.KeyDown(k, _, again) => {
+            if again { return }
+            if k == keys.ESCAPE { cx.app.close_window(l.window) return }
+            if k == 66 as run.Key { l.hit.add(0.6) }
+            if k == 75 as run.Key { l.eyes.kick([0.004, 0.03]) }
+            if k == 80 as run.Key { l.taste = if l.taste == comfort.STILL { comfort.Comfort {} } else { comfort.STILL } }
+            let i = k as i64
+            let mode = Mode.from(if i >= 49 && i <= 57 { i - 49 } else if i == 48 { 9 } else if i == 77 { 10 } else { -1 })
+            if mode != null {
+                l.choose(mode, cx.app.key_down(keys.LSHIFT))
+                l.titled(cx)
+            }
         }
         _ => {}
     }
 }
 
-fn LabApp.step_sim_tick(self: *LabApp) {
-    let dt = 1.0 / 120.0
-    var empty_b = [pw.box([999.0, 999.0, 999.0], [1000.0, 1000.0, 1000.0])]
-    if self.cam.initialized {
-        self.raw_mot.capture(self.cam.raw_eye)
-        self.stab_mot.capture(self.cam.eye)
-    }
-    var wish = [0.0, 0.0, 0.0]
-    if self.auto_walk {
-        wish = [1.0, 0.0, 0.0]
-        if self.ctrl.center.x > 26.0 { self.reset_sim() }
-    } else {
-        let fwd = [math.sin(self.yaw), 0.0, math.cos(self.yaw)]
-        let rgt = [math.cos(self.yaw), 0.0, -math.sin(self.yaw)]
-        if self.held_w { wish = wish + fwd }
-        if self.held_s { wish = wish - fwd }
-        if self.held_d { wish = wish + rgt }
-        if self.held_a { wish = wish - rgt }
-        if self.held_q { self.yaw -= 1.8 * dt }
-        if self.held_e { self.yaw += 1.8 * dt }
-    }
-    let inp = pogo.Input { wish: wish, jump: self.held_jump, crouch: self.held_crouch }
-    _ = self.ctrl.tick_scene(empty_b[0..0], null, &self.mesh, inp, dt)
-    let res = self.adapter.step(&self.cam, &self.ctrl, dt, !self.cam.initialized)
-    if !self.raw_mot.valid {
-        self.raw_mot.capture(res.raw_eye)
-        self.stab_mot.capture(res.eye)
-    }
-    // Append to scrolling ring history (residual relative to smooth mean)
-    if self.hist_n < 240 {
-        self.hist_raw[self.hist_n] = res.raw_eye.y - 1.66
-        self.hist_stab[self.hist_n] = res.eye.y - 1.66
-        self.hist_n += 1
-    } else {
-        loop i in 1..240 {
-            self.hist_raw[i - 1] = self.hist_raw[i]
-            self.hist_stab[i - 1] = self.hist_stab[i]
-        }
-        self.hist_raw[239] = res.raw_eye.y - 1.66
-        self.hist_stab[239] = res.eye.y - 1.66
-    }
+fn held(cx: *run.Context, more: i64, less: i64) -> f64 {
+    let (a, b) = (cx.app.key_down(more as run.Key), cx.app.key_down(less as run.Key))
+    return if a == b { 0.0 } else if a { 1.0 } else { -1.0 }
 }
 
-fn LabApp.frame(self: *LabApp, cx: *run.Context) {
-    if self.smoke {
-        let f = self.smoke_frame
-        if f == 4 { self.event(cx, run.Event { window: self.win, mods: 0, kind: run.EventKind.KeyDown(9 as run.Key, 0, false) }) }
-        if f == 6 { self.event(cx, run.Event { window: self.win, mods: 0, kind: run.EventKind.KeyDown(66 as run.Key, 0, false) }) }
-        if f == 8 { self.event(cx, run.Event { window: self.win, mods: 0, kind: run.EventKind.KeyDown(66 as run.Key, 0, false) }) }
-        if f == 10 { self.event(cx, run.Event { window: self.win, mods: 0, kind: run.EventKind.KeyDown(80 as run.Key, 0, false) }) }
-        if f == 12 { self.event(cx, run.Event { window: self.win, mods: 0, kind: run.EventKind.KeyDown(78 as run.Key, 0, false) }) }
-        if f == 14 { self.event(cx, run.Event { window: self.win, mods: 0, kind: run.EventKind.KeyDown(80 as run.Key, 0, false) }) }
-        if f == 16 { self.event(cx, run.Event { window: self.win, mods: 0, kind: run.EventKind.Focused(false) }) }
-        if f == 18 { self.event(cx, run.Event { window: self.win, mods: 0, kind: run.EventKind.Resized(960, 540) }) }
-        if f == 20 { self.event(cx, run.Event { window: self.win, mods: 0, kind: run.EventKind.KeyDown(82 as run.Key, 0, false) }) }
-        if f >= 24 {
-            self.smoke_ok = self.buf.pixels.width == 960 && self.cam.ticks > 10
-            cx.app.close_window(self.win)
-            return
+fn Hands.frame(h: *Hands, cx: *run.Context) {
+    let l = h.lab
+    if !cx.app.window_alive(l.window) { return }
+    l.push = [held(cx, 68, 65), held(cx, 87, 83)]
+    l.jump = cx.app.key_down(keys.SPACE)
+    l.crouch = cx.app.key_down(67 as run.Key)
+    l.frame(math.min(cx.dt, 0.1))
+    cx.app.request_redraw(l.window)
+}
+
+// ---------------------------------------------------------------------------
+// Without one
+// ---------------------------------------------------------------------------
+
+fn save(alloc: mem.Allocator, p: buffer.Pixels, path: str) -> bool {
+    let d = p.data
+    if d == null { return false }
+    var bytes = vec.Vec.new[u8](alloc)
+    defer bytes.free()
+    loop y in 0..p.height as i64 {
+        loop x in 0..p.width as i64 {
+            let c = d[y * p.stride as i64 + x]
+            loop shift in [16 as u32, 8, 0][..] { bytes.push(((c >> shift) & 255) as u8) }
+            bytes.push(255)
         }
-        self.smoke_frame += 1
     }
+    let file = png.encode_rgba(p.width as i64, p.height as i64, bytes.slice(), alloc) catch { return false }
+    defer alloc.free(file.ptr, file.len as u64, 1)
+    fs.write_file(path, file) catch { return false }
+    return true
+}
 
-    let dt = 1.0 / 120.0
-    if !self.paused {
-        let fdt = if self.smoke { 1.0 / 30.0 } else if cx.dt > 0.0 && cx.dt < 0.05 { cx.dt } else { 1.0 / 60.0 }
-        self.accum += fdt
-        var steps: i32 = 0
-        loop self.accum >= dt && steps < 4 {
-            self.accum -= dt
-            self.step_sim_tick()
-            steps += 1
+// Each camera for two seconds with somebody walking. 0 if none leapt, and none that keeps out of walls was in one.
+fn check(l: *Lab, alloc: mem.Allocator, folder: ?str) -> i64 {
+    var wrong = 0
+    l.size = [960.0, 540.0]
+    loop m, name in NAMES[..] {
+        let mode = Mode.from(m)
+        if mode != null { l.choose(mode, m % 2 == 1) }
+        l.hero = pogo.spawn([0.0, 0.0, 2.0], pogo.Tuning {})
+        l.eyes.face([0.0, 0.0, 1.0])
+        var fine = true
+        loop i in 0..120 {
+            l.push = [0.0, if i % 40 >= 30 { 0.0 } else if l.is_away() { 0.1 } else { 1.0 }]
+            l.jump = i == 50
+            l.mouse = [math.sin(i as f64 * 0.1) * 6.0, 0.5]
+            l.wheel = if i == 20 { 1.0 } else { 0.0 }
+            if i == 70 { l.hit.add(0.5) }
+            let before = l.last
+            l.frame(1.0 / 60.0)
+            fine = fine && l.last.sound()
+            // No leap once one has gone over to another: half a metre a frame, and a twentieth of how far off it is, are more than
+            // any has reason for. Only toward what it looks at may it, by as much as it came nearer: something came between.
+            let most = 0.5 + l.last.reach * 0.05 + math.max(before.reach - l.last.reach, 0.0)
+            if i > 45 { fine = fine && math.distance(before.at, l.last.at) < most }
+            if (m <= 2 || m == 8 || m == 9) && i > 45 {
+                loop b in l.walls[..] { fine = fine && math.distance(l.last.at, math.clamp(l.last.at, b.lo, b.hi)) > 0.02 }
+            }
         }
-    } else if self.step_once {
-        self.step_once = false
-        self.step_sim_tick()
+        let p = l.last
+        fmt.println("{:<54} eye {:>7.2} {:>6.2} {:>7.2}, cuts {}{}", name, p.at.x, p.at.y, p.at.z, p.cuts, if fine { "" } else { "   WRONG" })
+        if !fine { wrong += 1 }
+        if folder != null {
+            let path = fmt.format(alloc, "{}/camera_{}.png", folder, m)
+            if !save(alloc, l.canvas.image.pixels, path) { fmt.println("cannot write {}", path) wrong += 1 }
+        }
     }
-
-    let alpha = math.clamp(self.accum / dt, 0.0, 1.0)
-    let disp_raw = self.raw_mot.sample(self.cam.raw_eye, alpha)
-    let disp_stab = self.stab_mot.sample(self.cam.eye, alpha)
-
-    let w = self.buf.pixels.width
-    let h = self.buf.pixels.height
-    let plot_h = if h > 260 { 160 as i32 } else { h / 3 }
-    let view_h = h - plot_h
-
-    if self.view_mode == 0 {
-        let half = w / 2
-        render_view(self.buf.pixels, disp_raw, self.yaw, self.pitch, 0, 0, half - 1, view_h, "RAW VIEW", pack_rgb(245, 175, 55))
-        fill_rect(self.buf.pixels, half - 1, 0, 2, view_h, pack_rgb(90, 100, 115))
-        let rlbl = if self.cam.config.enabled { "STABILIZED" } else { "BYPASSED" }
-        render_view(self.buf.pixels, disp_stab, self.yaw, self.pitch, half + 1, 0, w - half - 1, view_h, rlbl, pack_rgb(65, 220, 245))
-    } else if self.view_mode == 1 {
-        render_view(self.buf.pixels, disp_raw, self.yaw, self.pitch, 0, 0, w, view_h, "FULLSCREEN RAW", pack_rgb(245, 175, 55))
-    } else {
-        render_view(self.buf.pixels, disp_stab, self.yaw, self.pitch, 0, 0, w, view_h, "FULLSCREEN STAB", pack_rgb(65, 220, 245))
-    }
-    draw_waveform_plot(self.buf.pixels, 0, view_h, w, plot_h, self.hist_raw[0..240], self.hist_stab[0..240], self.hist_n, "SCROLLING TRACE (AMBER RAW / CYAN STABILIZED)", 60.0)
-    cx.app.request_redraw(self.win)
+    return if wrong > 0 { 1 } else { 0 }
 }
 
 up fn main() -> i64 {
-    let alloc = &mem.heap
-    var args = env.args(alloc); defer args.free()
-    var do_export = false
-    var do_smoke = false
-    loop i in 1..args.len {
-        if args.ptr[i] == "--export" { do_export = true }
-        if args.ptr[i] == "--smoke" { do_smoke = true }
-    }
-    if do_export { return run_export(alloc) }
-
-    var app = run.App.new(alloc) catch { return 1 }
+    var arena = mem.Arena.pages(4096)
+    defer arena.destroy()
+    let given = env.args(&arena)
+    var lab = Lab.new(&mem.heap)
+    defer lab.free()
+    if given.len > 1 && given.ptr[1] == "--check" { return check(&lab, &arena, if given.len > 2 { given.ptr[2] } else { null }) }
+    var app = run.App.new(&mem.heap) catch { return 1 }
     defer app.free()
-    var lab = LabApp {
-        alloc: alloc,
-        buf: pb.PixelBuffer.new(alloc),
-        mesh: build_course_mesh(alloc),
-        ctrl: pogo.spawn([-14.0, 0.0, 0.0], pogo.Tuning {}),
-        adapter: pa.PogoAdapter.new(pa.EyeOffsets {}),
-        cam: st.Stabilizer.new(st.Config.walking()),
-        smoke: do_smoke,
-    }
-    defer { lab.buf.free(); lab.mesh.free() }
-    run.run(app, &lab, run.ControlFlow.Poll)
-    if do_smoke {
-        if !lab.smoke_ok { io.println("CAMERA_LAB_SMOKE_FAIL"); return 2 }
-        io.print("CAMERA_LAB_SMOKE_OK frames="); io.print_i64(lab.smoke_frame as i64)
-        io.print(" ticks="); io.println_i64(lab.cam.ticks)
-    }
+    var hands = Hands { lab: &lab }
+    run.run(app, &hands, run.ControlFlow.Poll)
     return 0
 }

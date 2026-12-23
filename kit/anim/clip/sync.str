@@ -1,0 +1,434 @@
+//! Clips that are blended and keep step: walk, jog and run, whose left feet come down together.
+//!
+//!     let gaits = [&walk, &jog, &run]
+//!     var feet = try sync.Group.new(alloc, gaits[..], ["left", "right"][..])      // the marks to keep together
+//!     feet.share(pace.at(speed))                                                  // by `pose.space`, or `feet.weights[i] = ...`
+//!     feet.step(dt)
+//!     let went = feet.motion()
+//!     feet.pose(&room, &out)
+//!
+//! All stand at the same place between the same two marks. How fast that place goes on is what the clips would do each by
+//! itself, by weight. So a change of weights changes neither where a foot is nor, at once, how fast it goes. The clip of the
+//! most weight leads: its marks alone are told, one footstep and not two.
+//!
+//! Without marks they stand at the same part of each clip. Clips may have the marks several times over: a walk of two steps
+//! goes with one of four.
+
+use std.math
+use std.mem
+use kit.math.quat
+use kit.math.trs
+use kit.anim.clip
+use kit.anim.pose
+use kit.anim.pose.mix
+use kit.anim.pose.space
+use kit.anim.rig
+use kit.anim.value
+
+/// Why clips cannot keep step, with the one it is about: of another rig than the first, or that does not go round, or that has
+/// not the marks in the order in which the first has them.
+up type SyncErr =
+    | Empty
+    | OtherRig(i64)
+    | NotRound(i64)
+    | OtherMarks(i64)
+
+// For one clip: when each mark comes, from the first of the group's order on, the first again a round later at the end.
+type Beat = { from: i32, count: i32 }
+
+up type Group = {
+    clips: []*clip.Clip,
+    /// How much of each: the caller's, before `step`. What they add up to does not matter; 0 or less is none.
+    weights: []f32,
+    speed: f64 = 1.0,
+    // The place, counted in marks passed; and where the last step began, and whether it was the first of all.
+    at: f64 = 0.0,
+    before: f64 = 0.0,
+    first: bool = false,
+    begun: bool = false,
+    /// The clip whose marks are told.
+    leader: i64 = 0,
+    times: []f64,
+    beats: []Beat,
+    // After how many marks all clips are at their beginning together.
+    cycle: i64,
+    memory: *mem.Arena,
+}
+
+// The marks of a clip that are among those named, by the name's number and time, as many as there are.
+fn marks_of(c: *clip.Clip, names: []str, kinds: []i64, times: []f64) -> i64 {
+    var n = 0
+    loop m in c.markers {
+        if m.at >= c.long { continue }
+        loop k, name in names {
+            if m.name != name { continue }
+            // In the order of their times.
+            var i = n
+            loop i > 0 && times[i - 1] > m.at {
+                times[i] = times[i - 1]
+                kinds[i] = kinds[i - 1]
+                i -= 1
+            }
+            times[i] = m.at
+            kinds[i] = k
+            n += 1
+            break
+        }
+    }
+    return n
+}
+
+/// Clips of one rig that go round, kept together at the marks of these names, or, where there are none, by parts of the whole.
+/// All weight is with the first until it is set. The clips must last as long as the group.
+up fn Group.new(alloc: mem.Allocator, clips: []*clip.Clip, marks: []str) -> Group ! SyncErr {
+    if clips.len == 0 { return err(SyncErr.Empty) }
+    var room = 0
+    loop i, c in clips {
+        if c.rig != clips[0].rig { return err(SyncErr.OtherRig(i)) }
+        if !c.loops || !(c.long > 0.0) { return err(SyncErr.NotRound(i)) }
+        room = math.max(room, c.markers.len)
+    }
+    var scratch = mem.Arena.new(alloc)
+    defer scratch.destroy()
+    let (kinds, times) = (rig.many(&scratch, room, 0), rig.many(&scratch, room, 0.0))
+    let order = rig.many(&scratch, room, 0)
+    // The order of the marks: the first clip's, cut to the shortest part that it is made of over and over.
+    let count = marks_of(clips[0], marks, order, times)
+    var turn = count
+    loop n in 1..count {
+        if count % n != 0 { continue }
+        var same = true
+        loop i in n..count { if order[i] != order[i - n] { same = false } }
+        if same {
+            turn = n
+            break
+        }
+    }
+    let memory = rig.own(alloc)
+    let (beats, all) = (rig.many(memory, clips.len, Beat { from: 0, count: 0 }), rig.many(memory, clips.len * (room + 2), 0.0))
+    var used = 0
+    loop c, one in clips {
+        let n = marks_of(one, marks, kinds, times)
+        // The first of its marks from which on it goes as the order does.
+        var start = -1
+        if turn > 0 && n > 0 && n % turn == 0 {
+            loop s in 0..n {
+                var fits = true
+                loop i in 0..n { if kinds[(s + i) % n] != order[i % turn] { fits = false } }
+                if fits && start < 0 { start = s }
+            }
+        }
+        if turn > 0 && start < 0 {
+            rig.disown(memory)
+            return err(SyncErr.OtherMarks(c))
+        }
+        beats[c] = Beat { from: used as i32, count: math.max(n, 1) as i32 }
+        // Without marks a clip is one beat from its beginning.
+        if turn == 0 { beats[c].count = 1 }
+        loop i in 0..beats[c].count as i64 + 1 {
+            all[used] = if turn == 0 { i as f64 * one.long } else { times[(start + i) % n] + if start + i >= n { one.long } else { 0.0 } }
+            used += 1
+        }
+    }
+    var cycle = 1
+    loop b in beats {
+        var (x, y) = (cycle, b.count as i64)
+        loop y > 0 {
+            let rest = x % y
+            x = y
+            y = rest
+        }
+        cycle = cycle / x * b.count as i64
+    }
+    let weights = rig.many[f32](memory, clips.len, 0.0)
+    weights[0] = 1.0
+    return ok(Group { clips: rig.kept(memory, clips), weights, times: all, beats, cycle, memory })
+}
+up fn Group.free(g: *Group) { rig.disown(g.memory) }
+
+/// Another at its beginning with a place and weights of its own, which are all it takes from `alloc`. What does not change is
+/// the first one's, which must last as long, and only that one is freed.
+up fn Group.twin(g: *Group, alloc: mem.Allocator) -> Group {
+    var out = g.*
+    out.weights = rig.many[f32](alloc, g.weights.len, 0.0)
+    out.weights[0] = 1.0
+    out.at = 0.0
+    out.begun = false
+    out.leader = 0
+    return out
+}
+
+/// The weights as a line or plane of blends gives them, whose points are the clips by their places.
+up fn Group.share(g: *Group, s: space.Share) {
+    loop i in 0..g.weights.len { g.weights[i] = 0.0 }
+    loop i in 0..3 { if s.weight[i] > 0.0 { g.weights[s.point[i] as i64] += s.weight[i] } }
+}
+
+/// The time of a clip where the group is at a place, counted on over its rounds.
+up fn Group.time_of(g: *Group, i: i64, at: f64) -> f64 {
+    let b = g.beats[i]
+    let k = math.floor(at)
+    let round = math.floor(k / b.count as f64)
+    let j = b.from as i64 + (k - round * b.count as f64) as i64
+    return g.clips[i].long * round + g.times[j] + (g.times[j + 1] - g.times[j]) * (at - k)
+}
+
+fn Group.sum(g: *Group) -> f64 {
+    var sum = 0.0
+    loop w in g.weights { if w > 0.0 { sum += w as f64 } }
+    return sum
+}
+
+// How many seconds the marks at a place are apart, by weight.
+fn Group.beat(g: *Group, at: f64, sum: f64) -> f64 {
+    var long = 0.0
+    let k = math.floor(at) as i64
+    loop i, w in g.weights {
+        if !(w > 0.0) && sum > 0.0 || sum <= 0.0 && i != g.leader { continue }
+        let b = g.beats[i]
+        let j = b.from as i64 + math.mod_floor(k, b.count as i64)
+        long += (g.times[j + 1] - g.times[j]) * if sum > 0.0 { w as f64 / sum } else { 1.0 }
+    }
+    return long
+}
+
+/// On by `dt` seconds.
+up fn Group.step(g: *Group, dt: f64) {
+    let sum = g.sum()
+    // The leader stays until another has more.
+    loop i, w in g.weights { if w > g.weights[g.leader] { g.leader = i } }
+    g.before = g.at
+    g.first = !g.begun
+    g.begun = true
+    var left = dt * g.speed
+    if !(left > 0.0) || !math.is_finite(left) { return }
+    // Whole cycles at once, so that no step is long to work out.
+    var whole = 0.0
+    loop i in 0..g.cycle { whole += g.beat(i as f64, sum) }
+    let many = math.floor(left / whole)
+    g.at += many * g.cycle as f64
+    left -= many * whole
+    // Marks lie apart by other times after each: from one to the next, and then the rest.
+    loop {
+        let long = g.beat(g.at, sum)
+        let end = math.floor(g.at) + 1.0
+        let need = (end - g.at) * long
+        if left < need {
+            g.at += left / long
+            return
+        }
+        g.at = end
+        left -= need
+        if long <= 0.0 && left <= 0.0 { return }
+    }
+}
+
+/// The last step as one of its clips made it, for its marks and motion.
+up fn Group.step_of(g: *Group, i: i64) -> value.Step {
+    return value.Step { from: g.time_of(i, g.before), to: g.time_of(i, g.at), first: g.first, long: g.clips[i].long, wrap: value.Wrap.Round }
+}
+
+/// Where one of its clips is, from 0 to its length.
+up fn Group.time(g: *Group, i: i64) -> f64 { return value.Wrap.Round.place(g.time_of(i, g.at), g.clips[i].long) }
+
+/// The place, in marks, at which one of its clips is at a time, counted on over its rounds.
+up fn Group.place_of(g: *Group, i: i64, time: f64) -> f64 {
+    let b = g.beats[i]
+    let (long, first) = (g.clips[i].long, g.times[b.from as i64])
+    // From its first mark on: which round, then between which marks.
+    let round = math.floor((time - first) / long)
+    let t = time - long * round
+    var j = 0
+    loop j + 1 < b.count as i64 && g.times[b.from as i64 + j + 1] <= t { j += 1 }
+    let (a, z) = (g.times[b.from as i64 + j], g.times[b.from as i64 + j + 1])
+    return round * b.count as f64 + j as f64 + if z > a { math.clamp((t - a) / (z - a), 0.0, 1.0) } else { 0.0 }
+}
+
+/// How many seconds it is until the group comes to a place, as the weights are now; 0 when it has been there.
+up fn Group.until(g: *Group, place: f64) -> f64 {
+    if !(place > g.at) { return 0.0 }
+    let sum = g.sum()
+    var (at, out) = (g.at, 0.0)
+    let far = math.floor((place - at) / g.cycle as f64)
+    if far > 0.0 {
+        loop i in 0..g.cycle { out += g.beat(i as f64, sum) }
+        out *= far
+        at += far * g.cycle as f64
+    }
+    loop at < place {
+        let end = math.min(math.floor(at) + 1.0, place)
+        out += (end - at) * g.beat(at, sum)
+        at = end
+    }
+    return if g.speed > 0.0 { out / g.speed } else { math.INF }
+}
+
+/// How far the character went in the last step: as each clip has it, by weight.
+up fn Group.motion(g: *Group) -> trs.Trs[f64] {
+    let sum = g.sum()
+    if !(sum > 0.0) { return g.clips[g.leader].motion(g.step_of(g.leader)) }
+    var (at, spin) = ([0.0; 3], [0.0; 3])
+    loop i, w in g.weights {
+        // Most clips stay where they are.
+        if !(w > 0.0) || g.clips[i].way.len < 2 { continue }
+        let one = g.clips[i].motion(g.step_of(i))
+        at += one.at * (w as f64 / sum)
+        spin += one.turn.log() * (w as f64 / sum)
+    }
+    return trs.Trs[f64] { at, turn: quat.Quat.exp(spin), size: [1.0; 3] }
+}
+
+/// The blend of the clips where the group is. `room` is another pose, which is written over.
+up fn Group.pose(g: *Group, room: *pose.Pose, out: *pose.Pose) {
+    var so_far = 0.0 as f32
+    loop i, w in g.weights {
+        if !(w > 0.0) { continue }
+        let to = if so_far > 0.0 { room } else { out }
+        // What a clip does not move is at rest in it, so it says all of a pose.
+        to.count = out.count
+        g.clips[i].pose(g.time(i), to)
+        so_far += w
+        if to == room { mix.blend(out, room, w / so_far, null, out) }
+    }
+    if !(so_far > 0.0) { g.clips[g.leader].pose(g.time(g.leader), out) }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use kit.anim.clip.build
+test use kit.anim.value.marker
+test use kit.anim.value.track
+test use kit.math.axes
+
+test fn stick() -> rig.Rig {
+    var b = rig.Builder.new(&testing.alloc, axes.HOME)
+    defer b.free()
+    let root = b.joint("root", -1, trs.Trs[f32] { at: [0.0; 3], turn: quat.Quat.still[f32](), size: [1.0; 3] })
+    _ = b.joint("leg", root, trs.Trs[f32] { at: [0.0, 1.0, 0.0], turn: quat.Quat.still[f32](), size: [1.0; 3] })
+    return b.finish(&testing.alloc) catch { panic("no rig") }
+}
+// A gait of so many seconds and of so many steps, whose left foot comes down first at `left`, and that goes at `speed`; its leg
+// is ahead as the left foot comes down.
+test fn gait(r: *rig.Rig, long: f64, left: f64, steps: i64, speed: f64) -> clip.Clip {
+    var k = build.Keys.new(&testing.alloc, r, "gait")
+    defer k.free()
+    k.loops = true
+    let one = long / steps as f64
+    loop i in 0..steps { k.mark(marker.Marker { name: if i % 2 == 0 { "left" } else { "right" }, at: math.fmod(left + i as f64 * one, long) }) }
+    k.mark(marker.Marker { name: "breath", at: long * 0.9 })
+    loop i in 0..steps * 16 + 1 {
+        let time = i as f64 / (steps as f64 * 16.0) * long
+        let angle = 0.5 * math.cos((time - left) / one * math.PI)
+        k.turn(1 as rig.Joint, track.Key[quat.Quat[f32]] { time, value: quat.Quat.about([1.0 as f32, 0.0, 0.0], angle as f32) })
+    }
+    k.place(0 as rig.Joint, track.Key[[3]f32] { time: 0.0, value: [0.0; 3] })
+    k.place(0 as rig.Joint, track.Key[[3]f32] { time: long, value: [0.0, 0.0, (long * speed) as f32] })
+    let made = k.clip(build.How { motion: build.Motion {} }, &testing.alloc) catch { panic("no clip") }
+    return made.clip
+}
+
+test "feet stay together through every change of weight, and each step is told once" {
+    var r = stick()
+    defer r.free()
+    var (walk, run, long) = (gait(&r, 1.0, 0.2, 2, 1.4), gait(&r, 0.7, 0.6, 2, 4.0), gait(&r, 2.2, 0.1, 4, 1.0))
+    defer walk.free()
+    defer run.free()
+    defer long.free()
+    let clips = [&walk, &run, &long]
+    var g = Group.new(&testing.alloc, clips[..], ["left", "right"][..]) catch { panic("no group") }
+    defer g.free()
+    var (p, room, q) = (pose.Pose.new(&testing.alloc, &r), pose.Pose.new(&testing.alloc, &r), pose.Pose.new(&testing.alloc, &r))
+    defer p.free(&testing.alloc)
+    defer room.free(&testing.alloc)
+    defer q.free(&testing.alloc)
+    var (last, steps, lefts) = (0.0 as f32, 0, 0)
+    loop i in 0..600 {
+        let k = i as f64 / 600.0
+        g.weights[0] = math.max(0.0, 1.0 - 2.0 * k) as f32
+        g.weights[1] = (1.0 - math.abs(2.0 * k - 1.0)) as f32
+        g.weights[2] = math.max(0.0, 2.0 * k - 1.0) as f32
+        g.step(1.0 / 60.0)
+        // Each clip has its leg the same way, and so has the blend.
+        g.pose(&room, &p)
+        let turn = p.get(1 as rig.Joint).turn
+        loop c in 0..3 {
+            clips[c].pose(g.time(c), &q)
+            assert(q.get(1 as rig.Joint).turn.angle(turn) < 0.03)
+        }
+        let angle = 2.0 * math.asin(turn.x)
+        if i > 0 { assert(math.abs(angle - last) < 0.13) }
+        last = angle
+        var walk_ = clips[g.leader].passed(g.step_of(g.leader))
+        loop e in walk_ {
+            if e.marker.name == "breath" { continue }
+            steps += 1
+            if e.marker.name == "left" {
+                lefts += 1
+                assert(math.abs(angle) > 0.3)
+            }
+        }
+        let went = g.motion()
+        assert(went.at.z > 0.9 / 60.0 && went.at.z < 4.1 / 60.0)
+    }
+    // As many as there were halves of the way, and left and right in turn.
+    assert(steps == math.floor(g.at) as i64 + 1 && (lefts == steps / 2 || lefts == (steps + 1) / 2))
+}
+
+test "by itself a clip goes as it does alone, and what does not go together is refused" {
+    var r = stick()
+    defer r.free()
+    var (walk, run) = (gait(&r, 1.0, 0.2, 2, 1.4), gait(&r, 0.7, 0.6, 2, 4.0))
+    defer walk.free()
+    defer run.free()
+    var g = Group.new(&testing.alloc, [&walk, &run][..], ["left", "right"][..]) catch { panic("no group") }
+    defer g.free()
+    // It begins at the first mark.
+    loop _ in 0..90 { g.step(1.0 / 60.0) }
+    assert(math.abs(g.time(0) - 0.7) < 1e-9)
+    g.step(10.0)
+    assert(math.abs(g.time(0) - 0.7) < 1e-9 && math.abs(g.motion().at.z - 14.0) < 1e-4)
+    g.step(1e9)
+    assert(math.abs(g.time(0) - 0.7) < 1e-4)
+    // Without marks, by parts.
+    var h = Group.new(&testing.alloc, [&walk, &run][..], [""][0..0]) catch { panic("no group") }
+    defer h.free()
+    h.share(space.Share { point: [0, 1, 0], weight: [0.5, 0.5, 0.0] })
+    h.step(0.425)
+    assert(math.abs(h.time(0) - 0.5) < 1e-9 && math.abs(h.time(1) - 0.35) < 1e-9)
+    var odd = gait(&r, 1.0, 0.2, 1, 1.0)
+    defer odd.free()
+    let said = fn(clips: []*clip.Clip) -> i64 {
+        var g = Group.new(&testing.alloc, clips, ["left", "right"][..]) catch |e| { return match e { Empty => 1 OtherRig(i) => 10 + i NotRound(i) => 20 + i OtherMarks(i) => 30 + i } }
+        g.free()
+        return 0
+    }
+    assert(said([&walk, &run, &odd][..]) == 32 && said([&walk][0..0]) == 1)
+    odd.loops = false
+    assert(said([&odd][..]) == 20)
+}
+
+test "places and times go into each other, and it is known how long it takes to a place" {
+    var r = stick()
+    defer r.free()
+    var (walk, run) = (gait(&r, 1.0, 0.2, 2, 1.4), gait(&r, 0.7, 0.6, 4, 4.0))
+    defer walk.free()
+    defer run.free()
+    var g = Group.new(&testing.alloc, [&walk, &run][..], ["left", "right"][..]) catch { panic("no group") }
+    defer g.free()
+    g.weights[1] = 0.6
+    loop i in 0..200 {
+        let time = i as f64 * 0.037 - 1.0
+        loop c in 0..2 { assert(math.abs(g.time_of(c, g.place_of(c, time)) - time) < 1e-9) }
+    }
+    g.step(0.3)
+    loop far in [0.01, 0.4, 1.0, 3.7, 25.3][..] {
+        let goal = g.at + far
+        let need = g.until(goal)
+        g.step(need * 0.6)
+        g.step(need * 0.4)
+        assert(math.abs(g.at - goal) < 1e-9 && g.until(goal) < 1e-9 && g.until(goal - 1.0) == 0.0)
+    }
+}

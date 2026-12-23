@@ -1,0 +1,109 @@
+//! Why a character does what it does: what a run of a graph went through, kept as it goes.
+//!
+//!     var seen = trace.Trace.new(alloc, &person, 256)             // the last 256 changes
+//!     run.trace = &seen
+//!     ...
+//!     seen.why("body", &words)                                    // "body: land to move at 12.433, by finished"
+//!     seen.write(&words)                                          // all of it, with the numbers at each change
+//!
+//! A run without one only asks whether it has one.
+
+use std.fmt
+use std.mem
+use kit.anim.graph
+use kit.anim.rig
+
+/// A change: when, of which unit, from which of its children to which, and by which of the graph's moves, -1 for none. For a
+/// slot a child is a clip, and -1 what is below.
+up type Change = { time: f64, unit: i32, from: i32, to: i32, out: i32 }
+
+up type Trace = {
+    of: *graph.Bound,
+    /// Seconds since the first step.
+    time: f64 = 0.0,
+    /// How many changes there have been; the last of them are kept.
+    count: i64 = 0,
+    ring: []Change,
+    // The numbers at each.
+    numbers: []f64,
+    wide: i64,
+    memory: *mem.Arena,
+}
+
+up fn Trace.new(alloc: mem.Allocator, of: *graph.Bound, most: i64) -> Trace {
+    assert(most > 0)
+    let memory = rig.own(alloc)
+    let wide = of.inputs.len * 3
+    return Trace { of, ring: rig.many(memory, most, Change { time: 0.0, unit: 0, from: 0, to: 0, out: -1 }), numbers: rig.many(memory, most * wide, 0.0), wide, memory }
+}
+up fn Trace.free(t: *Trace) { rig.disown(t.memory) }
+
+/// The run's: a change, and its words.
+up fn Trace.put(t: *Trace, c: Change, words: []f64) {
+    let at = t.count % t.ring.len
+    t.ring[at] = c
+    rig.copy(t.numbers[at * t.wide..(at + 1) * t.wide], words[graph.FIRST..graph.FIRST + t.wide])
+    t.count += 1
+}
+
+/// The change `back` before the last, null if it is not kept.
+up fn Trace.change(t: *Trace, back: i64) -> ?*Change {
+    if back < 0 || back >= t.count || back >= t.ring.len { return null }
+    return &t.ring[(t.count - 1 - back) % t.ring.len]
+}
+
+fn Trace.child(t: *Trace, u: *graph.Unit, i: i32) -> str {
+    if u.sort == graph.Sort.Slot { return if i < 0 { "nothing" } else { t.of.clips[i as i64].name } }
+    if i < 0 { return "nothing" }
+    let k = &t.of.kids[(u.kid + i) as i64]
+    return if k.name.len > 0 || k.unit < 0 { k.name } else { t.of.units[k.unit as i64].name }
+}
+
+fn Trace.say(t: *Trace, c: *Change, out: *fmt.StringBuilder) {
+    let u = &t.of.units[c.unit as i64]
+    fmt.write(out, "{}: {} to {} at {:.3}", u.name, t.child(u, c.from), t.child(u, c.to), c.time)
+    if c.out >= 0 {
+        out.push_str(", by ")
+        graph.write_test(out, t.of.outs[c.out as i64].when)
+    }
+    out.push_byte('\n')
+}
+
+/// The last change of a machine, pick or slot by its name; nothing if it is not kept.
+up fn Trace.why(t: *Trace, name: str, out: *fmt.StringBuilder) {
+    var back = 0
+    loop {
+        let c = t.change(back)
+        if c == null { return }
+        if t.of.units[c.unit as i64].name == name {
+            t.say(c, out)
+            return
+        }
+        back += 1
+    }
+}
+
+/// All that is kept, the oldest first, each with the numbers that the game gave.
+up fn Trace.write(t: *Trace, out: *fmt.StringBuilder) {
+    var back = if t.count < t.ring.len { t.count } else { t.ring.len }
+    loop back > 0 {
+        back -= 1
+        let c = t.change(back)
+        if c == null { continue }
+        t.say(c, out)
+        let from = ((t.count - 1 - back) % t.ring.len) * t.wide
+        loop i, x in t.of.inputs {
+            let v = t.numbers[from + i * 3..]
+            out.push_str(if i == 0 { "    " } else { ", " })
+            out.push_str(x.name)
+            match x.kind {
+                Number => { fmt.write(out, " {}", v[0] as f32) }
+                YesNo => { out.push_str(if v[0] > 0.5 { " yes" } else { " no" }) }
+                Pair => { fmt.write(out, " {} {}", v[0] as f32, v[1] as f32) }
+                Triple => { fmt.write(out, " {} {} {}", v[0] as f32, v[1] as f32, v[2] as f32) }
+                Choice => { fmt.write(out, " {}", x.info.variants[v[0] as i64].name) }
+            }
+        }
+        if t.of.inputs.len > 0 { out.push_byte('\n') }
+    }
+}

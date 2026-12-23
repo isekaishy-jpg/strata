@@ -1,150 +1,516 @@
-//! Stage 12 — Release benchmarks across all 7 animation workloads with real timestamps,
-//! operation counts, checksums, and zero-allocation hot-path verification.
-use kit.anim.math as am
-use kit.anim.clip as ac
-use kit.anim.player as ap
-use kit.anim.rig as ar
-use kit.anim.skin as ask
-use kit.anim.blend as ab
-use kit.anim.ik as aik
-use kit.anim.bake as abk
-use std.io
+//! What the parts of `kit.anim` cost for a figure of 64 joints, in nanoseconds: the best of nine runs. Nothing here allocates
+//! while it runs.
+//!
+//!     strata build examples/anim_bench.str -o anim_bench.exe
+
+use std.fmt
 use std.math
 use std.mem
+use std.rand
 use std.time
-use std.vec
+use kit.math.axes
+use kit.math.shape
+use kit.math.quat
+use kit.math.trs
+use kit.anim.clip
+use kit.anim.clip.build
+use kit.anim.clip.pack
+use kit.anim.clip.sync
+use kit.anim.face
+use kit.anim.graph
+use kit.anim.graph.run
+use kit.anim.graph.text
+use kit.anim.lines
+use kit.anim.matching
+use kit.anim.matching.database
+use kit.anim.player
+use kit.anim.pose
+use kit.anim.pose.inertia
+use kit.anim.pose.mix
+use kit.anim.rig
+use kit.anim.rig.humanoid
+use kit.anim.rig.mask
+use kit.anim.rig.mirror
+use kit.anim.rig.retarget
+use kit.anim.setup
+use kit.anim.skin
+use kit.anim.skin.dual
+use kit.anim.solve
+use kit.anim.solve.body
+use kit.anim.solve.chain
+use kit.anim.solve.control
+use kit.anim.solve.driver
+use kit.anim.solve.foot
+use kit.anim.solve.gait
+use kit.anim.solve.order
+use kit.anim.solve.ragdoll
+use kit.anim.solve.spring as swing
+use kit.anim.solve.tracked
+use kit.anim.solve.two_bone
+use kit.anim.solve.warp
+use kit.anim.value.track
+use kit.tests.anim_stage as stage
 
-fn make_key_clip(alloc: mem.Allocator, nkeys: i64) -> ac.Clip {
-    var cb = ac.ClipBuilder.new(alloc, nkeys as u64)
-    var ts = vec.Vec.new[f64](alloc); defer ts.free()
-    var vs = vec.Vec.new[f64](alloc); defer vs.free()
-    loop i in 0..nkeys {
-        let u = if nkeys > 1 { (i as f64) / ((nkeys - 1) as f64) } else { 0.0 }
-        ts.push(u * 2.0)
-        vs.push(math.sin(u * 6.28318)); vs.push(math.cos(u * 6.28318)); vs.push(u)
+let JOINTS: i64 = 64
+
+// A figure: a spine with limbs, so that chains are as long as a person's.
+fn figure(alloc: mem.Allocator) -> rig.Rig {
+    var b = rig.Builder.new(alloc, axes.HOME)
+    defer b.free()
+    loop i in 0..JOINTS {
+        let parent = if i < 6 || i % 5 != 0 { i - 1 } else { i % 6 }
+        let name = mem.alloc_array[u8](alloc, 2)
+        name[0] = 'a' + (i / 26) as u8
+        name[1] = 'a' + (i % 26) as u8
+        _ = b.joint(name[0..2] as str, parent, trs.Trs[f32] { at: [0.02, 0.15, 0.01], turn: quat.Quat.still[f32](), size: [1.0; 3] })
     }
-    _ = cb.add_translation(0, ac.Interp.Linear, ts.ptr[0..ts.len], vs.ptr[0..vs.len])
-    cb.set_duration(2.0)
-    return cb.build() catch { return ac.Clip.new(alloc, 0) }
+    return b.finish(alloc) catch { panic("no rig") }
 }
 
-fn bench_sampling(alloc: mem.Allocator) {
-    let counts = [1 as i64, 16, 128, 1024]
-    let iters: i64 = 100000
-    var csum = 0.0
-    var buf = [0.0; 4]
-    loop ci in 0..4 {
-        let nk = counts[ci]
-        var c = make_key_clip(alloc, nk); defer c.free()
-        var cur = ac.Cursor.new(alloc); defer cur.free(); cur.prepare(&c)
-        let t0 = time.now_ns()
-        loop i in 0..iters {
-            let t = ((i % 2000) as f64) * 0.001
-            ac.eval_track(&c, 0, t, &cur, &buf)
-            csum += buf[0]
+// Every joint turns; every fourth moves too, if `places`.
+fn motion(alloc: mem.Allocator, r: *rig.Rig, shift: f64, places: bool) -> clip.Clip {
+    var k = build.Keys.new(alloc, r, "motion")
+    defer k.free()
+    loop j in 0..JOINTS {
+        loop i in 0..31 {
+            let time = i as f64 / 30.0
+            let s = math.sin(time * math.TAU + j as f64 * 0.3 + shift)
+            k.turn(j as rig.Joint, track.Key[quat.Quat[f32]] { time, value: quat.Quat.about([0.6 as f32, 0.0, 0.8], (0.3 * s) as f32) })
+            if places { k.place(j as rig.Joint, track.Key[[3]f32] { time, value: [0.02, 0.15 + 0.01 * s as f32, 0.01] }) }
         }
-        let dt_us = (time.now_ns() - t0) / 1000
-        io.print("BENCH_SAMPLE keys="); io.print_i64(nk)
-        io.print(" samples="); io.print_i64(iters)
-        io.print(" total_us="); io.print_i64(dt_us)
-        io.print(" ns_per_sample="); io.println_i64((dt_us * 1000) / iters)
     }
-    io.print("BENCH_SAMPLE_CSUM="); io.println_i64(csum as i64)
+    k.loops = true
+    let made = k.clip(build.How { rate: 30.0 }, alloc) catch { panic("no clip") }
+    return made.clip
 }
 
-fn bench_rig_eval(alloc: mem.Allocator) {
-    let jcounts = [32 as i64, 64, 128]
-    let insts = [1 as i64, 32, 128]
-    var csum = 0.0
-    loop ji in 0..3 {
-        let nj = jcounts[ji]
-        var rb = ar.RigBuilder.new(alloc); defer rb.destroy()
-        loop j in 0..nj {
-            let p: i32 = if j == 0 { -1 } else { (j - 1) as i32 }
-            _ = rb.add_joint("", p, am.Trs { t: [0.0, 0.1, 0.0], r: am.Quat.identity(), s: [1.0, 1.0, 1.0] })
-        }
-        var rig = rb.build(alloc) catch { return }; defer rig.destroy()
-        var pose = ar.Pose.new(alloc, &rig); defer pose.destroy()
+type Stage = { rig: rig.Rig, turns: clip.Clip, all: clip.Clip, a: pose.Pose, b: pose.Pose, model: pose.Model, out: pose.Pose, room: mix.Room, upper: mask.Mask, carry: inertia.Inertia }
 
-        loop ii in 0..3 {
-            let ni = insts[ii]
-            let frames: i64 = 200
-            let t0 = time.now_ns()
-            loop _ in 0..frames {
-                loop _ in 0..ni {
-                    pose.eval_globals(&rig)
-                    csum += pose.global.ptr[nj - 1][3][1]
+fn work(s: *Stage, kind: i64, i: i64) {
+    let time = i as f64 * 0.0137
+    match kind {
+        0 => { s.turns.pose(time, &s.a) }
+        1 => { s.all.pose(time, &s.a) }
+        2 => { s.a.to_model(&s.rig, &s.model) }
+        3 => { s.a.from_model(&s.rig, &s.model) }
+        4 => { mix.blend(&s.a, &s.b, 0.3, null, &s.out) }
+        5 => { mix.blend(&s.a, &s.b, 0.3, &s.upper, &s.out) }
+        6 => { mix.many([&s.a, &s.b, &s.a, &s.b][..], [0.1 as f32, 0.2, 0.3, 0.4][..], &s.out) }
+        7 => { mix.add(&s.a, &s.b, 0.3, null, &s.out) }
+        8 => { mix.blend_in_model(&s.rig, &s.a, &s.b, 0.3, &s.upper, &s.room, &s.out) }
+        9 => { s.carry.apply(&s.out, 0.01, null) }
+        _ => {
+            if i % 20 == 0 { s.carry.change(0.4) }
+            s.carry.apply(&s.out, 0.01, null)
+        }
+    }
+}
+
+// Thins one joint's turns at 30 a second for two minutes: steady, or a wave with a tremble smaller than the limit.
+// Milliseconds.
+fn thinning(alloc: mem.Allocator, wave: bool) -> f64 {
+    let keys = rig.many(alloc, 3600, track.Key[quat.Quat[f32]] { time: 0.0, value: quat.Quat.still[f32]() })
+    loop i in 0..3600 {
+        let time = i as f64 / 30.0
+        let angle = if wave { 0.5 * math.sin(time * 4.0) + 0.0001 * math.sin(i as f64 * 1.7) } else { time * 0.02 }
+        keys[i] = track.Key[quat.Quat[f32]] { time, value: quat.Quat.about([0.6 as f32, 0.0, 0.8], angle as f32) }
+    }
+    var best = math.INF
+    loop run in 0..9 {
+        let from = time.now_ns()
+        var few = pack.track_of(keys, 0.001, alloc)
+        best = math.min(best, (time.now_ns() - from) as f64 / 1e6)
+        few.free()
+    }
+    return best
+}
+
+// One character a frame: a step, its marks and its pose. A clip alone; three gaits in step; and with an arm's layer over them.
+fn character(alloc: mem.Allocator, r: *rig.Rig, c: *clip.Clip, kind: i64) -> f64 {
+    var memory = mem.Arena.new(alloc)
+    defer memory.destroy()
+    var hero = player.Player.new(&memory, r)
+    var out = pose.Pose.new(&memory, r)
+    var upper = mask.Mask.new(&memory, r, 0.0)
+    upper.branch(r, 20 as rig.Joint, 1.0)
+    var group = sync.Group.new(&memory, [c, c, c][..], [""][0..0]) catch { return 0.0 }
+    loop i in 0..3 { group.weights[i] = 0.3 }
+    let arm = hero.layer(player.How { mask: &upper })
+    if kind == 0 { hero.play(c, 0.0) } else { hero.play_group(&group, 0.0) }
+    if kind == 2 { arm.play(c, 0.0) }
+    var best = math.INF
+    loop run in 0..9 {
+        let from = time.now_ns()
+        loop i in 0..10000 {
+            _ = hero.step(0.01)
+            var told = hero.events()
+            loop e in told { hero.body.weight = e.weight }
+            hero.pose(&out)
+        }
+        best = math.min(best, (time.now_ns() - from) as f64 / 10000.0)
+    }
+    return best
+}
+
+type Drive = { speed: f32, grounded: bool, jump: bool }
+
+// The same character by a graph: three gaits in step, a machine of three states whose conditions are looked at, and an arm's
+// slot; the step alone, and with its marks and pose.
+fn by_graph(alloc: mem.Allocator, r: *rig.Rig, c: *clip.Clip, posed: bool) -> f64 {
+    var memory = mem.Arena.new(alloc)
+    defer memory.destroy()
+    var bad = lines.Faults.new(&memory)
+    let g = text.read("graph g\nparam speed: number\nparam grounded: bool\nparam jump: bool\nline go by speed smooth 0.1\n    0 motion\n    1 clip motion\n    2 clip motion\n    sync\nmachine body\n    state move = go\n    state air = motion\n    state land = motion\n    any -> air when not grounded\n    move -> air when rises jump within 0.15\n    air -> land when grounded and for 0.1\n    land -> move when after 0.8 or speed > 1\nslot action\nstack all = body\n    over action mask upper\nout all\n", &memory, &bad) catch { return 0.0 }
+    var upper = mask.Mask.new(&memory, r, 0.0)
+    upper.branch(r, 20 as rig.Joint, 1.0)
+    var masks = [mask.Named { name: "upper", mask: &upper }]
+    let b = graph.bind[Drive](&g, graph.Given { rig: r, clips: [c][..], masks: masks[..] }, &memory, &bad) catch { return 0.0 }
+    var hero = run.Run.new(&memory, &b)
+    var out = pose.Pose.new(&memory, r)
+    let arm = b.slot("action")
+    if arm != null { hero.play(arm, 0, run.Playing { round: true }) }
+    var d = Drive { speed: 0.7, grounded: true, jump: false }
+    var best = math.INF
+    loop _ in 0..9 {
+        let from = time.now_ns()
+        loop i in 0..10000 {
+            _ = hero.step(&d, 0.01)
+            if !posed { continue }
+            var told = hero.events()
+            loop e in told { d.speed = 0.7 + e.weight * 0.0 }
+            hero.pose(&out)
+        }
+        best = math.min(best, (time.now_ns() - from) as f64 / 10000.0)
+    }
+    return best
+}
+
+// A mesh of 4,000 points that lean on four joints each: ns a point, by matrices and by dual quaternions.
+fn skinning(alloc: mem.Allocator, twist: bool) -> f64 {
+    let n = 4000
+    let points = rig.many(alloc, n, skin.Point { place: [0.1, 0.2, 0.3], normal: [0.0, 1.0, 0.0], tangent: [1.0, 0.0, 0.0, 1.0] })
+    let out = rig.many(alloc, n, skin.Point { place: [0.0; 3] })
+    let ties = rig.many(alloc, n, skin.Tie {})
+    loop i in 0..n {
+        let j = (i / 80) as u16
+        ties[i] = skin.Tie { joints: [j, j + 1, j + 3, j + 7], weights: [0.4, 0.3, 0.2, 0.1] }
+    }
+    let palette = rig.many(alloc, 64, math.identity[f32, 4]())
+    let pairs = rig.many[[2][4]f32](alloc, 64, [[0.0, 0.0, 0.0, 1.0], [0.0, 0.1, 0.0, 0.0]])
+    let d = dual.Duals { pairs, left: palette, scaled: false, back: rig.many(alloc, 1, quat.Quat.still[f32]()), at: rig.many[[3]f32](alloc, 1, [0.0; 3]) }
+    var best = math.INF
+    loop run in 0..60 {
+        let from = time.now_ns()
+        if twist { dual.deform(points, ties, ties[0..0], &d, out) } else { skin.deform(points, ties, ties[0..0], palette, out) }
+        best = math.min(best, (time.now_ns() - from) as f64 / n as f64)
+    }
+    return best
+}
+
+// What solvers cost on a person of 20 joints, and what the person costs who only stands: ns, the best of nine.
+fn solving(alloc: mem.Allocator) -> [7]f64 {
+    var s = stage.Stage.person(alloc, 3, 1.0, 1.0, axes.HOME)
+    var other = stage.Stage.person(alloc, 5, 1.3, 1.2, axes.BLENDER)
+    var bad = lines.Faults.new(alloc)
+    let first = setup.guess(&s.rig, alloc)
+    var hero = setup.bind(&first, &s.rig, alloc, &bad) catch { return [0.0; 7] }
+    var o = order.Order.new(&hero, alloc, true, &bad) catch { return [0.0; 7] }
+    var m = mirror.Mirror.guess(alloc, &s.rig)
+    var out = pose.Pose.new(alloc, &s.rig)
+    var map = retarget.Map.guess(alloc, &s.rig, &other.rig)
+    var chained = stage.Stage.chain(alloc, 12, [1.0; 3])
+    var c = chain.Chain.new(alloc, &chained.rig, 1 as rig.Joint, 12 as rig.Joint) catch { return [0.0; 7] }
+    let arm = o.limb("left_arm")
+    var feet = o.feet
+    if feet == null || arm == null { return [0.0; 7] }
+    var (b, tail, there) = (s.body(), chained.body(), other.body())
+    let reach = b.at(arm.bone.limb.end) + [-0.2 as f32, -0.1, 0.25]
+    let ground = foot.Hit { at: [0.0, -0.05, 0.0], normal: [0.0, 1.0, 0.0] }
+    let hits: [2]?foot.Hit = [ground, ground]
+    var best = [math.INF; 7]
+    loop _ in 0..9 {
+        loop kind in 0..7 {
+            let body = if kind == 6 { &tail } else { &b }
+            let from = time.now_ns()
+            loop _ in 0..2000 {
+                body.pose.rest(body.rig)
+                body.renew()
+                match kind {
+                    1 => { _ = arm.bone.solve(&b, &(solve.Goal { at: reach }), two_bone.How {}) }
+                    2 => { feet.solve(&b, trs.Trs.still[f64](), hits[..], foot.How {}, 0.01) }
+                    3 => { _ = o.aims[0].aim.solve(&b, [1.0, 1.7, 2.0], o.aims[0].how, 0.01) }
+                    4 => { m.pose(b.pose, &out) }
+                    5 => { map.pose(b.pose, &there) }
+                    6 => { _ = c.solve(&tail, &(solve.Goal { at: tail.at(1 as rig.Joint) + [0.3 as f32, 0.4, 0.2] }), chain.How {}) }
+                    _ => {}
                 }
             }
-            let dt_us = (time.now_ns() - t0) / 1000
-            io.print("BENCH_RIG joints="); io.print_i64(nj)
-            io.print(" insts="); io.print_i64(ni)
-            io.print(" us_per_frame="); io.println_i64(dt_us / frames)
+            best[kind] = math.min(best[kind], (time.now_ns() - from) as f64 / 2000.0)
         }
     }
-    io.print("BENCH_RIG_CSUM="); io.println_i64(csum as i64)
+    return best
 }
 
-fn bench_skinning(alloc: mem.Allocator) {
-    let vcounts = [1000 as i64, 10000, 50000]
-    var pal = [
-        math.identity[f64, 4](),
-        am.Trs { t: [0.1, 0.2, 0.0], r: am.Quat.from_axis_angle([0.0, 0.0, 1.0], 0.5), s: [1.0, 1.0, 1.0] }.to_mat4(),
-        am.Trs { t: [-0.1, 0.4, 0.0], r: am.Quat.from_axis_angle([0.0, 1.0, 0.0], 0.3), s: [1.0, 1.0, 1.0] }.to_mat4(),
-        am.Trs { t: [0.0, 0.6, 0.1], r: am.Quat.from_axis_angle([1.0, 0.0, 0.0], 0.2), s: [1.0, 1.0, 1.0] }.to_mat4(),
+// What the solvers cost that take the whole body, without the pose and its model: ns, the best of nine.
+fn whole(alloc: mem.Allocator) -> [7]f64 ! solve.SolveErr {
+    var s = stage.Stage.person(alloc, 3, 1.0, 1.0, axes.HOME)
+    let (r, still) = (&s.rig, trs.Trs.still[f64]())
+    let j = fn(i: i64) -> rig.Joint { return i as rig.Joint }
+    let legs = [foot.Leg { root: j(13), middle: j(14), end: j(15), bends: [0.0, 0.0, 1.0] }, foot.Leg { root: j(16), middle: j(17), end: j(18), bends: [0.0, 0.0, 1.0] }]
+    let arms = [two_bone.Limb { root: j(6), middle: j(7), end: j(8), bends: [0.0, 0.0, -1.0] }, two_bone.Limb { root: j(10), middle: j(11), end: j(12), bends: [0.0, 0.0, -1.0] }]
+    var w = try warp.Warp.new(alloc, r, j(0), [j(1), j(2)][..], legs[..])
+    var t = try body.Tree.new(alloc, r, j(0), [j(8), j(12), j(15), j(18)][..])
+    var g = try gait.Gait.new(alloc, r, j(0), legs[..])
+    var roles = humanoid.guess(r, alloc)
+    var me = tracked.Tracked.new(alloc, r, &roles) catch { panic("it is a person") }
+    let knees = [two_bone.Limb { root: j(13), middle: j(14), end: j(15), bends: legs[0].bends }, two_bone.Limb { root: j(16), middle: j(17), end: j(18), bends: legs[1].bends }]
+    var c = control.Controls.new(alloc, r, [
+        control.Handle.of(j(0)), control.Handle.turns(j(2)), control.Handle.looks(j(4), [0.0, 0.0, 1.0]), control.Handle.arm(try two_bone.TwoBone.new(r, arms[0])), control.Handle.arm(try two_bone.TwoBone.new(r, arms[1])),
+        control.Handle.arm(try two_bone.TwoBone.new(r, knees[0])), control.Handle.arm(try two_bone.TwoBone.new(r, knees[1])),
+    ][..]) catch { panic("they do not go round") }
+    var b = s.body()
+    var known = [&s.pose; 5]
+    loop i in 0..5 {
+        known[i] = mem.create[pose.Pose](alloc)
+        known[i].* = pose.Pose.new(alloc, r)
+        rig.put_turn(known[i].joints, j(6), quat.Quat.exp([0.4 * i as f32, 0.2 * (i * i) as f32, 0.0]))
+    }
+    var by = driver.Poses.new(alloc, r, j(6), null, known[..], [j(5), j(7)][..], mem.alloc_array[i32](alloc, 1)[0..0]) catch { panic("they differ") }
+    var hung = stage.Stage.chain(alloc, 12, [1.0; 3])
+    var tail = hung.body()
+    let joints = rig.many(alloc, 12, j(0))
+    loop i in 0..12 { joints[i] = j(i + 1) }
+    var swings = try swing.Springs.new(alloc, &hung.rig, [swing.Strand { joints, against: rig.many(alloc, 1, 0 as i32)[0..0] }][..], [swing.Collider {}][0..0])
+    let none: ?foot.Hit = null
+    let hits = [none; 2]
+    var rays = [shape.Line[f64, 3] { from: [0.0; 3], to: [0.0; 3] }; 2]
+    let unseen: ?trs.Trs[f64] = null
+    var seen = [unseen; 6]
+    loop i, k in [4, 8, 12][..] {
+        let (at, turn) = solve.at_rest(r, j(k))
+        seen[i] = trs.Trs[f64] { at: at as [3]f64 + (if i > 0 { [0.0, 0.1, 0.25] } else { [0.0, -0.05, 0.0] }), turn: quat.Quat[f64] { x: turn.x as f64, y: turn.y as f64, z: turn.z as f64, w: turn.w as f64 }, size: [1.0; 3] }
+    }
+    var best = [math.INF; 7]
+    var nothing = math.INF
+    loop _ in 0..9 {
+        loop kind in -1..7 {
+            let held = if kind == 6 { &tail } else { &b }
+            let from = time.now_ns()
+            loop i in 0..1000 {
+                held.pose.rest(held.rig)
+                held.renew()
+                match kind {
+                    0 => { _ = w.solve(&b, warp.How { stride: 1.2, turn: 0.3 }) }
+                    1 => {
+                        var pulls = [body.Pull { joint: j(8), goal: solve.Goal { at: b.at(j(8)) + [0.0 as f32, -0.4, 0.4] } }, body.Pull { joint: j(12), goal: solve.Goal { at: b.at(j(12)) + [0.0 as f32, -0.4, 0.3] } }, body.Pull { joint: j(15), goal: b.goal(j(15), 1.0) }, body.Pull { joint: j(18), goal: b.goal(j(18), 1.0) }]
+                        _ = t.solve(&b, pulls[..], body.How {})
+                    }
+                    2 => {
+                        let stand = trs.Trs[f64] { at: [0.0, 0.0, i as f64 * 0.01], turn: still.turn, size: still.size }
+                        g.asks(&b, stand, stand, gait.How {}, rays[..])
+                        g.solve(&b, stand, stand, hits[..], gait.How {}, 0.01)
+                    }
+                    3 => {
+                        me.step(r, seen[..], 0.0, 0.01)
+                        me.asks(&b, rays[..])
+                        me.solve(&b, hits[..], 0.01)
+                    }
+                    4 => {
+                        c.read(&b)
+                        c.apply(&b)
+                    }
+                    5 => { by.run(b.pose) }
+                    6 => { swings.run(&tail, still, swing.How {}, 0.01) }
+                    _ => {}
+                }
+            }
+            let took = (time.now_ns() - from) as f64 / 1000.0
+            if kind < 0 { nothing = math.min(nothing, took) } else { best[kind] = math.min(best[kind], took) }
+        }
+    }
+    // The chain at rest is about as dear as the person: what is left out is the person's.
+    loop k in 0..7 { best[k] -= nothing }
+    return ok(best)
+}
+
+// Ten minutes of someone who goes about, faster and slower and round, as a library: how long it takes to build, in ms, what a
+// search costs from a frame with the way of another, and with every row looked at.
+fn matched(alloc: mem.Allocator) -> [4]f64 {
+    let memory = rig.own(alloc)
+    defer rig.disown(memory)
+    var s = stage.Stage.person(memory, 3, 1.0, 1.0, axes.HOME)
+    let hips = s.rig.rest[0].at
+    let clips = mem.alloc_array[clip.Clip](memory, 60)
+    let list = rig.many(memory, 60, &clips[0])
+    var g = rand.Rng.new(9)
+    loop c in 0..60 {
+        var k = build.Keys.new(memory, &s.rig, "about")
+        var (at, facing, phase) = ([0.0; 3], 0.0, g.next_f64() * 6.0)
+        var (speed, turning, to, round) = (1.0, 0.0, 1.0, 0.0)
+        loop i in 0..301 {
+            if i % 45 == 0 {
+                to = math.max(g.next_f64() * 5.0 - 1.0, 0.0)
+                round = (g.next_f64() - 0.5) * 4.0
+            }
+            speed += (to - speed) * 0.08
+            turning += (round - turning) * 0.08
+            facing += turning / 30.0
+            phase += (1.0 + speed) / 30.0 * 3.0
+            at += quat.Quat.about([0.0, 1.0, 0.0], facing).rotate([0.0, 0.0, speed / 30.0])
+            s.pose.rest(&s.rig)
+            let turn = quat.Quat.about([0.0 as f32, 1.0, 0.0], facing as f32)
+            var b = s.body()
+            b.renew()
+            loop side in 0..2 {
+                let swing = math.sin(phase + side as f64 * math.PI)
+                b.turn([13, 16][side] as rig.Joint, quat.Quat.about([1.0 as f32, 0.0, 0.0], (swing * 0.25 * speed) as f32))
+                b.turn([14, 17][side] as rig.Joint, quat.Quat.about([1.0 as f32, 0.0, 0.0], (math.max(math.cos(phase + side as f64 * math.PI), 0.0) * 0.3 * speed) as f32))
+            }
+            let root = s.pose.get(0 as rig.Joint)
+            s.pose.set(0 as rig.Joint, trs.Trs[f32] { at: turn.rotate(root.at) + (at as [3]f32), turn: turn.mul(root.turn).normalize(), size: [1.0; 3] })
+            k.record(&s.pose, i as f64 / 30.0)
+        }
+        clips[c] = (k.clip(build.How { rate: 30.0, motion: build.Motion {} }, memory) catch { return [0.0; 4] }).clip
+        list[c] = &clips[c]
+    }
+    let from = time.now_ns()
+    var l = database.build(memory, &s.rig, list, matching.usual(0 as rig.Joint, 15 as rig.Joint, 18 as rig.Joint)[..], database.How {}) catch { return [0.0; 4] }
+    let built = (time.now_ns() - from) as f64 / 1e6
+    let n = l.count()
+    var q = matching.Query.new(memory, &l)
+    var out = [n as f64, built, math.INF, math.INF]
+    var rows = mem.alloc_array[i32](memory, 512)
+    loop i in 0..512 { rows[i] = g.next_range(0, n) as i32 }
+    var sum = 0.0 as f32
+    loop _ in 0..9 {
+        loop every in 0..2 {
+            let from = time.now_ns()
+            loop i in 0..256 {
+                q.take(&l, rows[2 * i] as i64)
+                // The way's twelve numbers are the last.
+                loop x in 15..27 { q.row[x / 8][x % 8] = l.rows[rows[2 * i + 1] as i64 * l.eights + x / 8][x % 8] }
+                if every == 0 { sum += l.find(&q, l.cost(&q, rows[2 * i] as i64) * 0.9).cost } else {
+                    var best = math.INF as f32
+                    loop f in 0..n { best = math.min(best, l.cost(&q, f)) }
+                    sum += best
+                }
+            }
+            out[2 + every] = math.min(out[2 + every], (time.now_ns() - from) as f64 / 256.0)
+        }
+    }
+    return if sum > 0.0 { out } else { [0.0; 4] }
+}
+
+// A face of ARKit's 52 shapes with VRM's expressions: from a camera's weights to those, and those put on a pose.
+fn faces(alloc: mem.Allocator) -> [2]f64 ! face.FaceErr {
+    var memory = mem.Arena.new(alloc)
+    defer memory.destroy()
+    var b = rig.Builder.new(&memory, axes.HOME)
+    _ = b.joint("head", -1, trs.Trs.still[f32]())
+    let all = try face.shapes(face.ARKIT, &memory)
+    loop s in all { _ = b.channel(s.name, 0.0) }
+    var r = b.finish(&memory) catch { return ok([0.0; 2]) }
+    var (f, m, p) = (try face.Face.new(&memory, &r, face.VRM, null), try face.Map.new(&memory, face.ARKIT, face.VRM), pose.Pose.new(&memory, &r))
+    var (seen, out, best) = ([0.0 as f32; 52], [0.0 as f32; 18], [math.INF; 2])
+    loop _ in 0..9 {
+        loop k in 0..2 {
+            let from = time.now_ns()
+            loop i in 0..2000 {
+                if k == 0 {
+                    loop j in 0..52 { seen[j] = 0.5 + 0.5 * math.sin((i + j * j) as f32 * 0.1) }
+                    m.apply(seen[..], out[..])
+                } else {
+                    p.rest(&r)
+                    f.apply(out[..], &p)
+                }
+            }
+            best[k] = math.min(best[k], (time.now_ns() - from) as f64 / 2000.0)
+        }
+    }
+    return ok(best)
+}
+
+// Fifteen bodies of a person of 20 joints: where they are to be, and laid over the pose.
+fn bodies(alloc: mem.Allocator) -> [2]f64 ! solve.SolveErr {
+    var memory = mem.Arena.new(alloc)
+    defer memory.destroy()
+    var s = stage.Stage.person(&memory, 3, 1.0, 1.0, axes.HOME)
+    let parts = rig.many(&memory, 15, ragdoll.Part { joint: 0, at: trs.Trs[f32] { at: [0.0, 0.1, 0.0], turn: quat.Quat.still[f32](), size: [1.0; 3] }, shape: ragdoll.Shape.Capsule(0.1, 0.1), mass: 5.0 })
+    loop i, j in [0, 2, 4, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18][..] { parts[i].joint = j as i32 as rig.Joint }
+    var d = try ragdoll.Ragdoll.new(&memory, &s.rig, parts)
+    let none = ragdoll.State { at: [0.0; 3], turn: quat.Quat.still[f64]() }
+    var (goals, all, best) = ([ragdoll.Goal { state: none, own: none.turn, held: true, force: 1.0 }; 15], [none; 15], [math.INF; 2])
+    var b = s.body()
+    b.renew()
+    let stand = trs.Trs.still[f64]()
+    d.go(0, ragdoll.Way.Limp, 0.0)
+    loop _ in 0..9 {
+        loop k in 0..2 {
+            let from = time.now_ns()
+            loop i in 0..5000 { if k == 0 { d.follow(&b, stand, 0.01, goals[..]) } else { d.take(all[..], &b, stand) } }
+            best[k] = math.min(best[k], (time.now_ns() - from) as f64 / 5000.0)
+        }
+        loop i in 0..15 { all[i] = goals[i].state }
+    }
+    return ok(best)
+}
+
+fn main() {
+    var heap = mem.HeapAllocator.new()
+    var memory = mem.Arena.new(&heap)
+    defer memory.destroy()
+    let alloc: mem.Allocator = &memory
+    var r = figure(alloc)
+    var s = Stage {
+        turns: motion(alloc, &r, 0.0, false), all: motion(alloc, &r, 1.0, true), a: pose.Pose.new(alloc, &r), b: pose.Pose.new(alloc, &r),
+        model: pose.Model.new(alloc, &r), out: pose.Pose.new(alloc, &r), room: mix.Room.new(alloc, &r), upper: mask.Mask.new(alloc, &r, 0.0),
+        carry: inertia.Inertia.new(alloc, &r), rig: r,
+    }
+    s.upper.branch(&s.rig, 20 as rig.Joint, 1.0)
+    let names = [
+        "sample, turns", "sample, turns and places", "local to model", "model to local", "blend two", "blend two, by a mask", "blend four", "add",
+        "blend two in the model", "inertia, nothing changing", "inertia, in a change",
     ]
-    var empty_d = [ask.MorphDelta {}; 1]
-    var empty_w = [0.0; 1]
-    var csum = 0.0
-
-    loop vi in 0..3 {
-        let nv = vcounts[vi]
-        var src = vec.Vec.new[ask.SkinVertex](alloc); defer src.free()
-        var out = vec.Vec.new[ask.DeformedVertex](alloc); defer out.free()
-        loop i in 0..nv {
-            let f = (i as f64) * 0.001
-            src.push(ask.SkinVertex {
-                pos: [f, 1.0, -f],
-                normal: [0.0, 1.0, 0.0],
-                tangent: [1.0, 0.0, 0.0],
-                joints: [0 as u16, 1 as u16, 2 as u16, 3 as u16],
-                weights: [0.4 as f32, 0.3 as f32, 0.2 as f32, 0.1 as f32],
-            })
-            out.push(ask.DeformedVertex {})
+    loop kind, name in names[..] {
+        s.all.pose(0.3, &s.a)
+        s.turns.pose(0.7, &s.b)
+        s.a.to_model(&s.rig, &s.model)
+        var best = math.INF
+        loop run in 0..9 {
+            let from = time.now_ns()
+            loop i in 0..20000 { work(&s, kind, i) }
+            best = math.min(best, (time.now_ns() - from) as f64 / 20000.0)
         }
-        let iters: i64 = if nv >= 50000 { 5 } else { 20 }
-        let t0 = time.now_ns()
-        loop _ in 0..iters {
-            let b = ask.deform_mesh(src.ptr[0..nv], empty_d[0..0], empty_w[0..0], pal[0..4], out.ptr[0..nv])
-            csum += b.max.x + b.max.y
-        }
-        let dt_us = (time.now_ns() - t0) / 1000
-        io.print("BENCH_SKIN verts="); io.print_i64(nv)
-        io.print(" inf=4 us_per_mesh="); io.println_i64(dt_us / iters)
+        fmt.println("{:<28}{:>9.1}", name, best)
     }
-    io.print("BENCH_SKIN_CSUM="); io.println_i64(csum as i64)
-}
-
-fn bench_bake(alloc: mem.Allocator) {
-    var c = make_key_clip(alloc, 256); defer c.free()
-    let t0 = time.now_ns()
-    var raw = abk.bake_clip(alloc, &c, 0); defer raw.free()
-    var red = abk.reduce_clip(alloc, &c, abk.ReduceConfig {}) catch { return }
-    defer red.free()
-    var red_b = abk.bake_clip(alloc, &red, 1); defer red_b.free()
-    let dt_us = (time.now_ns() - t0) / 1000
-    io.print("BENCH_BAKE raw_bytes="); io.print_i64(raw.len)
-    io.print(" red_bytes="); io.print_i64(red_b.len)
-    io.print(" raw_keys="); io.print_i64(c.tracks.ptr[0].key_count)
-    io.print(" red_keys="); io.print_i64(red.tracks.ptr[0].key_count)
-    io.print(" total_us="); io.println_i64(dt_us)
-}
-
-up fn main() -> i64 {
-    let alloc = &mem.heap
-    bench_sampling(alloc)
-    bench_rig_eval(alloc)
-    bench_skinning(alloc)
-    bench_bake(alloc)
-    return 0
+    fmt.println("{:<28}{:>9.1}", "a character, one clip", character(alloc, &s.rig, &s.turns, 0))
+    fmt.println("{:<28}{:>9.1}", "three gaits in step", character(alloc, &s.rig, &s.turns, 1))
+    fmt.println("{:<28}{:>9.1}", "and an arm over them", character(alloc, &s.rig, &s.turns, 2))
+    fmt.println("{:<28}{:>9.1}", "by a graph, the step", by_graph(alloc, &s.rig, &s.turns, false))
+    fmt.println("{:<28}{:>9.1}", "by a graph, whole", by_graph(alloc, &s.rig, &s.turns, true))
+    let solved = solving(alloc)
+    loop k, name in ["20 joints at rest, in model", "and a limb", "and feet, legs and hips", "and a look by 3 joints", "and mirrored", "and on another person", "a chain of 12, with its own"][..] {
+        fmt.println("{:<28}{:>9.1}", name, solved[k])
+    }
+    let all = whole(alloc) catch { [0.0; 7] }
+    loop k, name in ["stride and turn warped", "a body to four goals", "a gait of two legs", "a body from three things", "seven handles, both ways", "a driver of five poses", "a hanging chain of 12"][..] {
+        fmt.println("{:<28}{:>9.1}", name, all[k])
+    }
+    let found = matched(alloc)
+    fmt.println("{:<28}{:>9.1}", "a library's frames", found[0])
+    fmt.println("{:<28}{:>9.2} ms", "to build it", found[1])
+    fmt.println("{:<28}{:>9.1}", "a search of it", found[2])
+    fmt.println("{:<28}{:>9.1}", "and with every row", found[3])
+    let doll = bodies(alloc) catch { [0.0; 2] }
+    fmt.println("{:<28}{:>9.1}", "15 bodies to follow", doll[0])
+    fmt.println("{:<28}{:>9.1}", "and taken back", doll[1])
+    let shown = faces(alloc) catch { [0.0; 2] }
+    fmt.println("{:<28}{:>9.1}", "52 shapes as 18 of VRM", shown[0])
+    fmt.println("{:<28}{:>9.1}", "and those on a pose", shown[1])
+    fmt.println("{:<28}{:>9.1}", "skin, a point", skinning(alloc, false))
+    fmt.println("{:<28}{:>9.1}", "dual quaternions, a point", skinning(alloc, true))
+    fmt.println("{:<28}{:>9.2} ms", "3,600 keys, steady", thinning(alloc, false))
+    fmt.println("{:<28}{:>9.2} ms", "3,600 keys, a wave", thinning(alloc, true))
+    fmt.println("{:<28}{:>9.1}", "bytes a frame, turns", s.turns.wide as f64 * 2.0)
+    fmt.println("{:<28}{:>9.1}", "bytes a frame, and places", s.all.wide as f64 * 2.0)
 }

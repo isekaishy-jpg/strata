@@ -1,0 +1,268 @@
+//! One walk for many: legs that reach further, hips that turn to the way it goes, feet on a slope, a lean into a turn; and a
+//! leap that ends where it must.
+//!
+//!     var w = try warp.Warp.new(alloc, &r, hips, spine[..], legs[..])
+//!     let more = w.solve(&b, warp.How { way: [0.0, 0.0, 1.0], stride: speed / clip_speed })
+//!     // What the legs could not do of it, playing faster does: `speed / clip_speed / more`.
+//!
+//! All of it is done to the pose of the moment, the legs once for all. It remembers nothing, so it may be asked with other
+//! numbers in any frame; that these change smoothly is the caller's to see to (`value/trajectory` gives such). `solve/foot`
+//! comes after it.
+//!
+//! `Reach` bends the way of the whole character instead, over a span of a clip: to a ledge, a chair, a partner. It is asked
+//! where the character is moved, in place of `clip.motion`. What it says goes by the time in the clip alone, and so is the same
+//! at any frame rate.
+
+use std.math
+use std.mem
+use kit.math.quat
+use kit.math.trs
+use kit.anim.clip
+use kit.anim.rig
+use kit.anim.solve
+use kit.anim.solve.foot
+use kit.anim.solve.two_bone
+
+up type How = {
+    /// The way it moves, in the model, one long, along which the legs reach; and how much further than they do, 1 being as they
+    /// are.
+    way: [3]f32 = [0.0; 3],
+    stride: f32 = 1.0,
+    /// Between which it is held, so that it does not look stretched.
+    stride_in: [2]f32 = [0.6, 1.4],
+    /// How far the hips and legs turn about the way up, in radians, so that a clip that goes ahead goes aside. The spine turns
+    /// back.
+    turn: f32 = 0.0,
+    /// The way out of the ground, in the model, one long; null where it is level.
+    ground: ?[3]f32 = null,
+    /// The whole body turned about where it stands, as `leaning` gives it. The feet stay.
+    lean: [3]f32 = [0.0; 3],
+}
+
+up type Warp = {
+    hips: rig.Joint,
+    /// From the hips up: those that turn back, equally.
+    spine: []rig.Joint,
+    legs: []two_bone.TwoBone,
+    // The leg's length, and where its foot is to be.
+    long: []f32,
+    goals: []solve.Goal,
+    memory: *mem.Arena,
+}
+
+up fn Warp.free(w: *Warp) { rig.disown(w.memory) }
+
+up fn Warp.new(alloc: mem.Allocator, r: *rig.Rig, hips: rig.Joint, spine: []rig.Joint, legs: []foot.Leg) -> Warp ! solve.SolveErr {
+    if !solve.has(r, hips) { return err(solve.SolveErr.NotUnder("")) }
+    loop j in spine { if !solve.has(r, j) || j == hips || !r.under(j, hips) { return err(solve.SolveErr.NotUnder(if solve.has(r, j) { r.names[j as i64] } else { "" })) } }
+    let m = rig.own(alloc)
+    var good = false
+    defer if !good { rig.disown(m) }
+    let made = mem.alloc_array[two_bone.TwoBone](m, math.max(legs.len, 1))[0..legs.len]
+    loop i, l in legs {
+        made[i] = try two_bone.TwoBone.new(r, two_bone.Limb { root: l.root, middle: l.middle, end: l.end, bends: l.bends })
+        if l.root == hips || !r.under(l.root, hips) { return err(solve.SolveErr.NotUnder(r.names[l.root as i64])) }
+    }
+    good = true
+    let long = rig.many(m, legs.len, 0.0 as f32)
+    loop i, l in legs {
+        let (a, b, c) = (solve.at_rest(r, l.root).0, solve.at_rest(r, l.middle).0, solve.at_rest(r, l.end).0)
+        long[i] = math.distance(a, b) + math.distance(b, c)
+    }
+    return ok(Warp { hips, spine: rig.kept(m, spine), legs: made, long, goals: rig.many(m, legs.len, solve.Goal { turned: 1.0 }), memory: m })
+}
+
+/// Does all that is asked of it. What comes back is how much further the legs reach, which is `stride` or as near to it as they
+/// go.
+up fn Warp.solve(w: *Warp, b: *solve.Body, how: How) -> f32 {
+    let above = b.rig.axes.above.unit[f32]()
+    let stride = math.clamp(how.stride, how.stride_in[0], how.stride_in[1])
+    if how.turn != 0.0 {
+        b.turn(w.hips, quat.Quat.about(above, how.turn))
+        loop j in w.spine { b.turn(j, quat.Quat.about(above, -how.turn / w.spine.len as f32)) }
+    }
+    let ground = how.ground
+    let leans = how.lean != [0.0 as f32; 3]
+    if stride == 1.0 && !leans && ground == null { return stride }
+
+    // Where the feet are to be.
+    let tilt = if ground != null { quat.Quat.between(above, ground) } else { quat.Quat.still[f32]() }
+    loop i in 0..w.legs.len {
+        let l = &w.legs[i].limb
+        var (at, turn) = (b.at(l.end), b.turn_of(l.end))
+        at += how.way * (math.dot(at - b.at(l.root), how.way) * (stride - 1.0))
+        if ground != null {
+            // As high above the slope as it was above the level.
+            let steep = math.dot(ground, above)
+            if steep > 0.1 { at -= above * (math.dot(solve.square(at, above), ground) / steep) }
+            turn = tilt.mul(turn)
+        }
+        w.goals[i].at = at
+        w.goals[i].turn = turn
+    }
+    if leans {
+        let by = quat.Quat.exp(how.lean)
+        let to = by.rotate(b.at(w.hips))
+        b.turn(w.hips, by)
+        b.move(w.hips, to)
+    }
+    // The hips come down as far as the leg that needs it most, no straighter than it was.
+    var down: f32 = 0.0
+    loop i in 0..w.legs.len {
+        let l = &w.legs[i].limb
+        let root = b.at(l.root)
+        down = math.max(down, solve.lower(root - w.goals[i].at, above, math.max(w.long[i] * 0.99, math.min(math.distance(root, b.at(l.end)), w.long[i] * 0.9999))))
+    }
+    if down > 0.0 { b.move(w.hips, b.at(w.hips) - above * down) }
+    loop i in 0..w.legs.len { _ = w.legs[i].solve(b, &w.goals[i], two_bone.How {}) }
+    return stride
+}
+
+/// How a body leans that changes its speed by `change`, a second in a second, in the model: ahead into a start, back into a
+/// stop, and into a turn, as far as it would fall over without; no further than `most` radians. `above` is the rig's, and
+/// `metre` how long one is in the model.
+up fn leaning(change: [3]f32, above: [3]f32, metre: f32, most: f32) -> [3]f32 {
+    let aside = solve.square(change, above) / (9.81 * metre)
+    let much = math.norm(aside)
+    if much < 1e-9 { return [0.0; 3] }
+    return math.cross(above, aside / much) * math.min(math.atan(much), most)
+}
+
+/// A span of a clip that ends somewhere else than it would. The character is at `start` as the span begins, and at `goal` as it
+/// ends.
+up type Reach = { clip: *clip.Clip, from: f64, to: f64, start: trs.Trs[f64], goal: trs.Trs[f64] }
+
+/// How much of what the end is off by has been made good. By how far the clip has gone, so that what stands does not slide; or,
+/// where it goes nowhere, by the time.
+fn Reach.share(r: *Reach, time: f64) -> f64 {
+    let (a, b) = (r.clip.distance(r.from), r.clip.distance(r.to))
+    if b - a > 1e-3 * math.norm(r.goal.at - r.start.at) && b - a > 0.0 { return math.clamp((r.clip.distance(time) - a) / (b - a), 0.0, 1.0) }
+    let t = math.clamp((time - r.from) / math.max(r.to - r.from, 1e-9), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+}
+
+/// Where the character is at a time of the clip. Before the span it is as the clip has it from there back, and after it goes on
+/// from the goal.
+up fn Reach.at(r: *Reach, time: f64) -> trs.Trs[f64] {
+    let way = fn(r: *Reach, from: f64, to: f64) -> trs.Trs[f64] { return r.clip.gone_to(from).inverse().mul(r.clip.gone_to(to)) }
+    if time >= r.to { return r.goal.mul(way(r, r.to, time)) }
+    var is = r.start.mul(way(r, r.from, time))
+    if time <= r.from { return is }
+    let end = r.start.mul(way(r, r.from, r.to))
+    let k = r.share(time)
+    is.at += (r.goal.at - end.at) * k
+    is.turn = quat.Quat.exp(r.goal.turn.mul(end.turn.conj()).log() * k).mul(is.turn).normalize()
+    return is
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use kit.anim.clip.build
+test use kit.math.axes
+test use kit.tests.anim_stage as stage
+
+test let LEFT: foot.Leg = foot.Leg { root: 2 as rig.Joint, middle: 3 as rig.Joint, end: 4 as rig.Joint, toe: 5 as rig.Joint }
+test let RIGHT: foot.Leg = foot.Leg { root: 6 as rig.Joint, middle: 7 as rig.Joint, end: 8 as rig.Joint, toe: 9 as rig.Joint }
+test let HIPS: rig.Joint = 1 as rig.Joint
+
+// Legs apart as in a step, the hips a little down.
+test fn stepping(b: *solve.Body, t: f32) {
+    b.pose.rest(b.rig)
+    b.renew()
+    b.move(HIPS, [0.0, 0.88, 0.0])
+    b.turn(2 as rig.Joint, quat.Quat.exp([-0.4 * t, 0.0, 0.0]))
+    b.turn(6 as rig.Joint, quat.Quat.exp([0.4 * t, 0.0, 0.0]))
+}
+
+test "feet go as much further as asked, stay on the slope, and stay when the body leans" {
+    var s = stage.Stage.legs(&testing.alloc)
+    defer s.free()
+    var b = s.body()
+    var w = try Warp.new(&testing.alloc, &s.rig, HIPS, [0 as rig.Joint][0..0], [LEFT, RIGHT][..])
+    defer w.free()
+    let above: [3]f32 = [0.0, 1.0, 0.0]
+    loop t in [-1.0 as f32, -0.3, 0.0, 0.6, 1.0][..] {
+        stepping(&b, t)
+        let was = [b.at(4 as rig.Joint), b.at(8 as rig.Joint)]
+        let turns = [b.turn_of(4 as rig.Joint), b.turn_of(8 as rig.Joint)]
+        assert(w.solve(&b, How { way: [0.0, 0.0, 1.0], stride: 1.3 }) == 1.3)
+        loop i, j in [4 as rig.Joint, 8 as rig.Joint][..] {
+            assert(math.distance(b.at(j), was[i] * [1.0 as f32, 1.0, 1.3]) < 1e-3)
+            assert(b.turn_of(j).angle(turns[i]) < 1e-3)
+        }
+        // More than looks right it does not do, and says so.
+        stepping(&b, t)
+        assert(w.solve(&b, How { way: [0.0, 0.0, 1.0], stride: 3.0 }) == 1.4)
+
+        // A slope that rises ahead by 0.3.
+        stepping(&b, t)
+        let out = math.normalize([0.0 as f32, 1.0, -0.3])
+        _ = w.solve(&b, How { ground: out })
+        loop i, j in [4 as rig.Joint, 8 as rig.Joint][..] {
+            let at = b.at(j)
+            assert(math.abs(at.y - (was[i].y + 0.3 * was[i].z)) < 1e-3 && math.abs(at.z - was[i].z) < 1e-3)
+            assert(math.distance(b.turn_of(j).rotate(above), quat.Quat.between(above, out).mul(turns[i]).rotate(above)) < 1e-3)
+        }
+
+        stepping(&b, t)
+        let lean = leaning([4.0, 0.0, 0.0], above, 1.0, 0.3)
+        _ = w.solve(&b, How { lean })
+        loop i, j in [4 as rig.Joint, 8 as rig.Joint][..] { assert(math.distance(b.at(j), was[i]) < 1e-3) }
+        assert(b.at(HIPS).x > 0.2)
+    }
+}
+
+test "the legs turn to one side and the back stays" {
+    var s = stage.Stage.person(&testing.alloc, 3, 1.8, 1.0, axes.HOME)
+    defer s.free()
+    let of = fn(s: *stage.Stage, name: str) -> rig.Joint {
+        let j = s.rig.find(name)
+        if j == null { panic("it is there") }
+        return j
+    }
+    let leg = foot.Leg { root: of(&s, "LeftUpLeg"), middle: of(&s, "LeftLeg"), end: of(&s, "LeftFoot"), bends: [0.0, 0.0, 1.0] }
+    var w = try Warp.new(&testing.alloc, &s.rig, of(&s, "Hips"), [of(&s, "Spine"), of(&s, "Chest")][..], [leg][..])
+    defer w.free()
+    var b = s.body()
+    b.renew()
+    let (head, hips) = (b.turn_of(of(&s, "Head")), b.turn_of(of(&s, "Hips")))
+    _ = w.solve(&b, How { turn: 0.7 })
+    assert(b.turn_of(of(&s, "Head")).angle(head) < 1e-3 && math.abs(b.turn_of(of(&s, "Hips")).angle(hips) - 0.7) < 1e-3)
+}
+
+test "a leap ends on the ledge, whatever the frame rate, and what stands does not slide" {
+    let m = rig.own(&testing.alloc)
+    defer rig.disown(m)
+    var s = stage.Stage.legs(m)
+    defer s.rig.free()
+    var k = build.Keys.new(m, &s.rig, "leap")
+    defer k.free()
+    // It stands, leaps two metres ahead in half a second, and stands.
+    loop i in 0..41 {
+        s.pose.rest(&s.rig)
+        let t = math.clamp((i as f64 * 0.05 - 0.5) / 0.5, 0.0, 1.0)
+        var root = s.pose.get(0 as rig.Joint)
+        root.at.z = (2.0 * t * t * (3.0 - 2.0 * t)) as f32
+        s.pose.set(0 as rig.Joint, root)
+        k.record(&s.pose, i as f64 * 0.05)
+    }
+    var c = (try k.clip(build.How { motion: build.Motion {} }, m)).clip
+    defer c.free()
+    let start = trs.Trs[f64] { at: [5.0, 0.0, 1.0], turn: quat.Quat.about([0.0, 1.0, 0.0], 1.0), size: [1.0; 3] }
+    let goal = trs.Trs[f64] { at: [7.5, 0.6, 2.0], turn: quat.Quat.about([0.0, 1.0, 0.0], 1.4), size: [1.0; 3] }
+    let r = Reach { clip: &c, from: 0.25, to: 1.5, start, goal }
+    assert(math.distance(r.at(0.25).at, start.at) < 1e-9 && math.distance(r.at(1.5).at, goal.at) < 1e-9 && r.at(1.5).turn.angle(goal.turn) < 1e-7)
+    // It has not begun to leap.
+    assert(math.distance(r.at(0.45).at, start.at) < 1e-3 && math.distance(r.at(1.1).at, goal.at) < 1e-3)
+    var (last, most) = (r.at(0.25).at, 0.0)
+    loop i in 1..251 {
+        let now = r.at(0.25 + i as f64 * 0.005).at
+        most = math.max(most, math.distance(now, last))
+        last = now
+    }
+    // It goes no more than half as fast again as over the same way evenly.
+    assert(most < 0.005 * math.distance(start.at, goal.at) / 0.5 * 1.6)
+}

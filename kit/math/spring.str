@@ -1,0 +1,300 @@
+//! What follows, what dies away, and what slides to a stop. Each is worked out exactly for the time that went by,
+//! so its path is the same at 30 steps a second as at 240.
+//!
+//!     var place = spring.Spring.at_rest(hero)
+//!     let soft = spring.Soft { half_life: 0.1 }
+//!     // Each frame:
+//!     let eye = place.step(hero, soft, dt)
+//!
+//! `T` is `f32` or `f64`, or an array of them (`[3]f64`); `Turning` is the same for a turn. **Half-lives are in
+//! seconds**: how long until half the way is done. The curve from 0 to 1 that looks like a spring is in `kit.math.ease`.
+
+use std.math
+use kit.math.quat
+
+/// How softly something follows.
+up type Soft = {
+    /// How long until half of a leap is made. 0 is at once.
+    half_life: f64,
+    /// By how much of a leap it goes too far before it comes back: 0 not at all, 0.1 by a tenth; below 1.
+    bounce: f64 = 0.0,
+    /// How much of the way it is behind a goal that moves evenly stays: 1 all, which is 1.19 half-lives of the
+    /// goal's speed without a bounce, and 0 none, for which it runs a little past the goal where that stops or turns.
+    lag: f64 = 1.0,
+}
+
+// Where something is that followed for `dt`: how far from the goal, and its speed. It was `off` from it, had the speed
+// `speed`, and the goal went at `goal`.
+fn followed[T](off: T, speed: T, goal: T, how: Soft, dt: f64) -> (T, T) {
+    if how.half_life <= 0.0 { return (off - off, goal) }
+    if how.bounce <= 0.0 {
+        // Without a bounce, half is done where (1 + k) exp(-k) is a half.
+        let w = 1.6783469900166605 / how.half_life
+        let behind = goal * quat.every[T](-2.0 / w * how.lag)
+        if w * dt > 700.0 { return (behind, goal) }
+        let a = off - behind
+        let b = speed - goal + a * quat.every[T](w)
+        let e = quat.every[T](math.exp(-w * dt))
+        let left = a + b * quat.every[T](dt)
+        return (behind + left * e, goal + (b - left * quat.every[T](w)) * e)
+    }
+    let l = math.ln(math.min(how.bounce, 0.999))
+    let hold = -l / math.sqrt(math.PI * math.PI + l * l)
+    // The time to half the way, times the frequency, by `hold`: within 3e-7 of the true one.
+    let half = 1.0471973195310358 + hold * (0.3954269742058706 + hold * (0.16139688133958596 + hold * (0.06405679452674214 +
+        hold * (0.006060141232329118 + hold * (0.020966044541013407 - hold * 0.01675738978056788)))))
+    let w = half / how.half_life
+    let (fade, swing) = (w * hold, w * math.sqrt(1.0 - hold * hold))
+    let behind = goal * quat.every[T](-2.0 * hold / w * how.lag)
+    if fade * dt > 700.0 { return (behind, goal) }
+    let a = off - behind
+    let b = (speed - goal + a * quat.every[T](fade)) / quat.every[T](swing)
+    let (s, c) = math.sin_cos(swing * dt)
+    let e = math.exp(-fade * dt)
+    let (es, ec) = (quat.every[T](s * e), quat.every[T](c * e))
+    let next = goal + (b * quat.every[T](swing) - a * quat.every[T](fade)) * ec - (a * quat.every[T](swing) + b * quat.every[T](fade)) * es
+    return (behind + a * ec + b * es, next)
+}
+
+// Whether every number of it is one.
+fn sound[T](x: T) -> bool { return x - x == quat.every[T](0.0) }
+
+/// Something that follows a goal, which may go anywhere at any time.
+up type Spring[T] = { at: T, speed: T, goal: T }
+
+up fn Spring.at_rest[T](at: T) -> Spring[T] { return Spring[T] { at, speed: at - at, goal: at } }
+
+/// `dt` later, the goal having come to `to` in a straight line since the last step. Nothing changes for a `dt` of 0 or
+/// less, or where `to` or `dt` is not a number.
+up fn Spring.step[T](s: *Spring[T], to: T, how: Soft, dt: f64) -> T {
+    if !(dt > 0.0) || !sound(to) { return s.at }
+    let (off, speed) = followed(s.at - s.goal, s.speed, (to - s.goal) / quat.every[T](dt), how, dt)
+    s.at = to + off
+    s.speed = speed
+    s.goal = to
+    return s.at
+}
+
+/// The whole of it moved, goal and all: where a world counts its places anew.
+up fn Spring.move[T](s: *Spring[T], by: T) {
+    s.at += by
+    s.goal += by
+}
+
+/// A `Spring` for a turn, which goes the short way.
+up type Turning = { at: quat.Quat[f64], spin: [3]f64, goal: quat.Quat[f64] }
+
+up fn Turning.at_rest(at: quat.Quat[f64]) -> Turning { return Turning { at, spin: [0.0; 3], goal: at } }
+
+/// As `Spring.step`, the goal having turned to `to` evenly.
+up fn Turning.step(s: *Turning, to: quat.Quat[f64], how: Soft, dt: f64) -> quat.Quat[f64] {
+    if !(dt > 0.0) || !math.is_finite(to.dot(to)) { return s.at }
+    let goal = to.mul(s.goal.conj()).log() / dt
+    let (off, spin) = followed(s.at.mul(s.goal.conj()).log(), s.spin, goal, how, dt)
+    s.at = quat.Quat.exp(off).mul(to).normalize()
+    s.spin = spin
+    s.goal = to
+    return s.at
+}
+
+/// `x` after `dt` on its way to `to`, half of which is done in every `half_life`: what `x += (to - x) * 0.1` a frame is
+/// meant to be. For a goal that rests or leaps; behind one that moves, a `Spring` has the same path at every rate.
+up fn damp[T](x: T, to: T, half_life: f64, dt: f64) -> T {
+    if !(half_life > 0.0) { return to }
+    return to + (x - to) * quat.every[T](math.exp2(-dt / half_life))
+}
+
+/// A difference that dies away: from what it is, at the speed it has, to nothing in a given time, without a jolt at
+/// either end. Laid over a new thing it hides the leap from an old one, which need not be kept.
+up type Settle[T] = { from: T, speed: T, seconds: f64, time: f64 }
+
+// How many bytes each number of a `T` takes.
+fn width_of[T]() -> i64 {
+    let of = type_info(T).elem
+    return if of == null { sizeof(T) } else { of.size }
+}
+// Two of them taken as directions: how much of one is in the other.
+fn along[T](a: T, b: T) -> f64 {
+    let each = a * b
+    let width = sizeof(T) / width_of[T]()
+    var sum = 0.0
+    loop i in 0..width { sum += if width_of[T]() == 4 { (&each as ^f32)[i] as f64 } else { (&each as ^f64)[i] } }
+    return sum
+}
+
+/// To nothing in `seconds`; sooner where it is already on its way there so fast that it would go past.
+up fn Settle.start[T](from: T, speed: T, seconds: f64) -> Settle[T] {
+    let (size, nearing) = (along(from, from), -along(from, speed))
+    // The curve below stays on its side of 0 for up to 2.5 times the way at that speed.
+    let long = if nearing > 0.0 { math.min(seconds, 2.5 * size / nearing) } else { seconds }
+    return Settle[T] { from, speed, seconds: if long > 0.0 { long } else { 0.0 }, time: 0.0 }
+}
+
+/// What is left of it now.
+up fn Settle.at[T](s: *Settle[T]) -> T {
+    if s.time >= s.seconds { return s.from - s.from }
+    let u = quat.every[T](s.time / s.seconds)
+    let (x, v) = (s.from, s.speed * quat.every[T](s.seconds))
+    // The fifth-degree curve that starts so, and ends at 0 with neither speed nor force.
+    let (c3, c4, c5) = (x * -10.0 - v * 6.0, x * 15.0 + v * 8.0, x * -6.0 - v * 3.0)
+    return x + (v + (c3 + (c4 + c5 * u) * u) * (u * u)) * u
+}
+
+/// What is left of it `dt` later.
+up fn Settle.step[T](s: *Settle[T], dt: f64) -> T {
+    if dt > 0.0 { s.time += dt }
+    return s.at()
+}
+
+up fn Settle.busy[T](s: *Settle[T]) -> bool { return s.time < s.seconds }
+
+/// From 0 where it starts to 1 where it is gone, gently at both ends, for what fades along with it.
+up fn Settle.share[T](s: *Settle[T]) -> f64 {
+    if s.time >= s.seconds { return 1.0 }
+    let u = s.time / s.seconds
+    return u * u * u * (u * (u * 6.0 - 15.0) + 10.0)
+}
+
+/// A flick that slides to a stop: its speed halves in every `half_life`. To have it stop at one of several marks,
+/// take the mark nearest to where it would (`rest`) and go on with a `Spring` that has its speed.
+up type Throw[T] = { speed: T, half_life: f64 }
+
+/// How far it goes in `dt`.
+up fn Throw.step[T](t: *Throw[T], dt: f64) -> T {
+    if !(dt > 0.0) { return t.speed - t.speed }
+    let left = math.exp2(-dt / t.half_life)
+    let way = t.speed * quat.every[T](t.half_life / math.LN2 * (1.0 - left))
+    t.speed *= quat.every[T](left)
+    return way
+}
+
+/// How far it would still go.
+up fn Throw.rest[T](t: *Throw[T]) -> T { return t.speed * quat.every[T](t.half_life / math.LN2) }
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test fn near(a: f64, b: f64, most: f64) -> bool { return math.abs(a - b) <= most }
+
+test fn corner(i: f64) -> [2]f64 { return [math.sin(i * 0.7) * 3.0, i * 0.2] }
+
+test "half the way is done in the half-life, and it goes too far by its bounce" {
+    loop bounce in [0.0, 0.02, 0.1, 0.25, 0.5, 0.9][..] {
+        let how = Soft { half_life: 0.2, bounce }
+        var s = Spring.at_rest(0.0)
+        s.goal = 1.0
+        assert(near(s.step(1.0, how, 0.2), 0.5, 1e-6))
+        var most = 0.0
+        loop _ in 0..4000 { most = math.max(most, s.step(1.0, how, 0.001)) }
+        assert(near(most, 1.0 + bounce, 1e-4))
+    }
+}
+
+test "the path does not depend on the steps, and solves the spring's equation" {
+    let hows = [Soft { half_life: 0.1 }, Soft { half_life: 0.3, bounce: 0.2 }, Soft { half_life: 0.1, lag: 0.0 }]
+    loop how in hows[..] {
+        var end: [5]f64 = [0.0; 5]
+        loop k, rate in [30, 60, 120, 240, 1920][..] {
+            var s = Spring.at_rest([0.0, 0.0])
+            // The goal goes from corner to corner, each a thirtieth of a second apart.
+            loop i in 0..rate {
+                let t = (i + 1) as f64 * 30.0 / rate as f64
+                let (n, part) = (math.floor(t), t - math.floor(t))
+                _ = s.step(corner(n) + (corner(n + 1.0) - corner(n)) * part, how, 1.0 / rate as f64)
+            }
+            end[k] = s.at.x
+        }
+        loop k in 1..5 { assert(near(end[k], end[0], 1e-11)) }
+    }
+    // Force is what a spring and its damper give: checked by differences.
+    let how = Soft { half_life: 0.2 }
+    let w = 1.6783469900166605 / 0.2
+    var s = Spring[f64] { at: 1.0, speed: -3.0, goal: 0.0 }
+    loop _ in 0..50 {
+        let before = s
+        _ = s.step(0.0, how, 1e-5)
+        let force = (s.speed - before.speed) / 1e-5
+        let (x, v) = ((s.at + before.at) * 0.5, (s.speed + before.speed) * 0.5)
+        assert(near(force, -w * w * x - 2.0 * w * v, 1e-5))
+    }
+}
+
+test "behind an even goal by the lag that is said, or by none" {
+    loop how in [Soft { half_life: 0.1 }, Soft { half_life: 0.1, lag: 0.0 }, Soft { half_life: 0.1, bounce: 0.1, lag: 0.0 }][..] {
+        var s = Spring.at_rest(0.0)
+        var goal = 0.0
+        loop _ in 0..600 {
+            goal += 5.0 / 60.0
+            _ = s.step(goal, how, 1.0 / 60.0)
+        }
+        assert(near(goal - s.at, if how.lag == 0.0 { 0.0 } else { 5.0 * 0.1 * 1.1916487 }, 1e-7))
+    }
+}
+
+test "hard steps" {
+    let how = Soft { half_life: 0.1 }
+    var s = Spring.at_rest([1.0, 2.0, 3.0])
+    let before = s
+    _ = s.step([math.NAN, 0.0, 0.0], how, 0.1)
+    _ = s.step([math.INF, 0.0, 0.0], how, 0.1)
+    _ = s.step([5.0, 0.0, 0.0], how, 0.0)
+    _ = s.step([5.0, 0.0, 0.0], how, -1.0)
+    _ = s.step([5.0, 0.0, 0.0], how, math.NAN)
+    assert(s == before)
+    // An hour, for ever, at once, and an f32.
+    loop dt in [3600.0, 1e300, math.INF][..] {
+        loop h in [how, Soft { half_life: 0.1, bounce: 0.3 }][..] {
+            var t = Spring.at_rest(1.0)
+            assert(near(t.step(2.0, h, dt), 2.0, 1e-3) && math.is_finite(t.speed))
+        }
+    }
+    assert(s.step([5.0, 0.0, 0.0], Soft { half_life: 0.0 }, 0.01) == [5.0, 0.0, 0.0])
+    var small = Spring.at_rest(0.0 as f32)
+    loop _ in 0..200 { _ = small.step(1.0, how, 0.01) }
+    assert(math.abs(small.at - 1.0) < 1e-6)
+}
+
+test "a turn follows as a number does" {
+    let axis = math.normalize([1.0, 2.0, -0.5])
+    let how = Soft { half_life: 0.1, bounce: 0.1 }
+    var (q, x) = (Turning.at_rest(quat.Quat.still[f64]()), Spring.at_rest(0.0))
+    loop i in 0..400 {
+        let to = if i < 200 { 0.8 } else { 0.8 - 0.01 * (i - 200) as f64 }
+        let a = q.step(quat.Quat.about(axis, to), how, 1.0 / 90.0)
+        let b = x.step(to, how, 1.0 / 90.0)
+        assert(a.angle(quat.Quat.about(axis, b)) < 1e-12)
+    }
+    // The other sign is the same turn.
+    var r = Turning.at_rest(quat.Quat.still[f64]())
+    let far = quat.Quat.about(axis, 0.5)
+    loop _ in 0..2 { _ = r.step(quat.Quat[f64] { x: -far.x, y: -far.y, z: -far.z, w: -far.w }, how, 100.0) }
+    assert(r.at.angle(far) < 1e-12)
+}
+
+test "a difference dies away without a jolt and does not go past" {
+    loop v in [0.0, 4.0, -4.0, -40.0][..] {
+        var s = Settle.start(1.0, v, 0.5)
+        var (x, speed) = (1.0, v)
+        loop s.busy() {
+            let next = s.step(1e-4)
+            let now = (next - x) / 1e-4
+            assert(math.abs(now - speed) < math.abs(v) * 0.02 + 0.01 && next >= -1e-12)
+            x = next
+            speed = now
+        }
+        assert(s.at() == 0.0 && s.share() == 1.0 && near(speed, 0.0, 1e-3))
+    }
+    var none = Settle.start([0.0, 0.0], [0.0, 0.0], 1.0)
+    assert(none.step(0.3) == [0.0, 0.0])
+    assert(Settle.start(1.0, 0.0, 0.0).busy() == false)
+}
+
+test "a flick goes as far as it said" {
+    var t = Throw[[2]f64] { speed: [3.0, -8.0], half_life: 0.2 }
+    let far = t.rest()
+    var at = [0.0; 2]
+    loop i in 0..300 { at += t.step(if i % 2 == 0 { 0.01 } else { 0.05 }) }
+    assert(math.distance(at, far) < 1e-9)
+    assert(near(damp(0.0, 8.0, 0.5, 1.0), 6.0, 1e-15) && near(damp(damp(0.0, 8.0, 0.5, 0.4), 8.0, 0.5, 0.6), 6.0, 1e-14))
+}

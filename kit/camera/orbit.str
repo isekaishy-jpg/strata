@@ -1,0 +1,319 @@
+//! Round a point: for a viewer of models, an editor, a globe.
+//!
+//!     // As the program's own keys and buttons have it, in pixels and steps of the wheel:
+//!     if turning { round.turn(moved, size) }
+//!     if sliding { round.slide(moved, size) }
+//!     if wheel != 0.0 { round.zoom(wheel, round.under(mouse, size)) }
+//!     let pose = shown.step(round.pose(), dt)
+//!
+//! What is under the pointer goes with it. To go somewhere softly, `go` and `Switch.over`: this one is always where it was
+//! told to be, at once.
+
+use std.math
+use kit.math.quat
+use kit.math.spring
+use kit.camera.lens
+use kit.camera.pose
+
+/// From where a thing is seen, the thing facing ahead.
+up type From: u8 = | Front | Back | Left | Right | Above | Below
+
+up type Orbit = {
+    /// The point, and how far off the eye is.
+    at: [3]f64 = [0.0; 3],
+    reach: f64 = 5.0,
+    /// The angles it looks along, to the right and up, while `level`; and the turn, where it is not.
+    side: f64 = 0.5,
+    high: f64 = -0.4,
+    free: quat.Quat[f64] = quat.Quat[f64] { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+    level: bool = true,
+    /// The rest of the pose: its lens, and the world's `axes`.
+    of: pose.Pose = pose.Pose {},
+    /// The angles up and down it may have. Without an end it goes over the top and stands on its head, as an editor may.
+    least: f64 = -1.5707963267948966,
+    most: f64 = 1.5707963267948966,
+    /// How near and how far it may be.
+    closest: f64 = 0.001,
+    furthest: f64 = 1e9,
+    /// Whether zooming in at the nearest goes on past the point, pushing it ahead.
+    through: bool = false,
+    /// How many half turns a drag from the top of the screen to the bottom makes, and by how much a step of the wheel zooms.
+    speed: f64 = 1.0,
+    step: f64 = 1.15,
+    /// The radius of a globe whose middle `at` is: then a drag moves what is under it by the pointer's way, and it zooms by the
+    /// height above it. 0 for none.
+    globe: f64 = 0.0,
+    /// What goes on after a flick, in pixels a second: turning and sliding.
+    spin: spring.Throw[[2]f64] = spring.Throw[[2]f64] { speed: [0.0; 2], half_life: 0.12 },
+    drift: spring.Throw[[2]f64] = spring.Throw[[2]f64] { speed: [0.0; 2], half_life: 0.12 },
+    // Whether it stood on its head when it was last grasped.
+    over: bool = false,
+}
+
+fn Orbit.turned(o: *Orbit) -> quat.Quat[f64] { return if o.level { o.of.axes.aim(o.side, o.high, 0.0) } else { o.free } }
+
+/// What it sees now.
+up fn Orbit.pose(o: *Orbit) -> pose.Pose {
+    var p = o.of
+    p.turn = o.turned()
+    p.reach = o.reach
+    p.at = o.at - p.ahead() * o.reach
+    match p.lens.kind {
+        Deep => {}
+        Flat(high) => {
+            // There is no before and behind the eye: all is seen that is no further from the point than 1,000 pictures.
+            let all = 1000.0 * math.max(high, o.reach)
+            p.lens.near = o.reach - all
+            p.lens.far = o.reach + all
+        }
+    }
+    return p
+}
+
+/// The place under a pixel at the point's distance, for `zoom` and `about`. What a ray truly meets there is better, where it
+/// is known.
+up fn Orbit.under(o: *Orbit, pixel: [2]f64, size: [2]f64) -> [3]f64 {
+    let p = o.pose()
+    return p.from_screen(pixel, o.reach, size)
+}
+
+/// A button has gone down: what flew stands still, and right stays right until the next time, though it go over the top.
+up fn Orbit.grasp(o: *Orbit) {
+    o.over = math.cos(o.high) < 0.0
+    o.spin.speed = [0.0; 2]
+    o.drift.speed = [0.0; 2]
+}
+
+/// Turned by a drag of so many pixels to the right and down.
+up fn Orbit.turn(o: *Orbit, by: [2]f64, size: [2]f64) {
+    if !math.all(math.is_finite(by)) { return }
+    let each = if o.globe > 0.0 {
+        let p = o.pose()
+        p.pixel(math.max(o.reach - o.globe, 0.0), size) / o.globe
+    } else { math.PI / size.y * o.speed }
+    let a = by * each
+    if o.level {
+        o.side = math.fmod(o.side + if o.over { -a.x } else { a.x }, math.TAU)
+        o.high = math.clamp(o.high - a.y, o.least, o.most)
+        if math.abs(o.high) > math.TAU { o.high = math.fmod(o.high, math.TAU) }
+    } else {
+        o.free = o.free.mul(o.of.axes.aim(a.x, -a.y, 0.0)).normalize()
+    }
+}
+
+// A pixel as a place on a ball that fills the screen, to the right, up and toward the eye; beyond its rim on a bowl round it.
+fn on_ball(pixel: [2]f64, size: [2]f64) -> [3]f64 {
+    let v = [pixel.x - size.x * 0.5, size.y * 0.5 - pixel.y] / (math.min(size.x, size.y) * 0.5)
+    let far = math.dot(v, v)
+    return [v.x, v.y, if far < 0.5 { math.sqrt(1.0 - far) } else { 0.5 / math.sqrt(far) }]
+}
+
+/// Turned as a ball is that the pointer holds, from one pixel to another: also about the way it looks, by a drag round the
+/// rim. From then on it is not `level`.
+up fn Orbit.roll(o: *Orbit, from: [2]f64, to: [2]f64, size: [2]f64) {
+    if !math.all(math.is_finite(from)) || !math.all(math.is_finite(to)) { return }
+    let p = o.pose()
+    let (a, b) = (on_ball(from, size), on_ball(to, size))
+    // The world's own places of both, seen from the point: the ball turns the one to the other, and the eye the other way.
+    let q = quat.Quat.between(p.step([a.x, a.y, -a.z]), p.step([b.x, b.y, -b.z]))
+    o.free = q.conj().mul(p.turn).normalize()
+    o.level = false
+}
+
+/// Level again, looking the same way.
+up fn Orbit.stand(o: *Orbit) {
+    let a = o.of.axes.aimed(o.turned())
+    o.side = a.x
+    o.high = math.clamp(a.y, o.least, o.most)
+    o.level = true
+}
+
+/// Any of `turn` and `roll` done about another place than the point, that place staying where it is on the screen: `before` is
+/// the pose from before it.
+up fn Orbit.about(o: *Orbit, before: *pose.Pose, place: [3]f64) {
+    let p = o.pose()
+    let seen = before.seen(place)
+    o.at += place - (p.at + p.step(seen))
+}
+
+/// Moved so that what is at the point's distance goes with the pointer, so many pixels to the right and down.
+up fn Orbit.slide(o: *Orbit, by: [2]f64, size: [2]f64) {
+    if !math.all(math.is_finite(by)) || o.globe > 0.0 { return }
+    let p = o.pose()
+    let each = p.pixel(o.reach, size)
+    o.at += p.step([-by.x * each, by.y * each, 0.0])
+}
+
+/// Nearer by so many steps of the wheel, or further, `toward` staying where it is on the screen. Each step is a share of the
+/// distance: as fine near as far.
+up fn Orbit.zoom(o: *Orbit, steps: f64, toward: [3]f64) {
+    if !math.is_finite(steps) || !math.all(math.is_finite(toward)) { return }
+    let want = math.pow(o.step, -steps)
+    if o.globe > 0.0 {
+        o.reach = math.clamp(o.globe + (o.reach - o.globe) * want, o.globe + o.closest, o.furthest)
+        return
+    }
+    let reach = math.clamp(o.reach * want, o.closest, o.furthest)
+    let by = reach / o.reach
+    if o.through && want < by {
+        // The point is as near as it may be: it and the eye go on together, by what is missing.
+        o.at += math.normalize(toward - o.pose().at) * (o.reach * (by - want))
+    }
+    o.at = toward + (o.at - toward) * by
+    o.reach = reach
+    match o.of.lens.kind {
+        Deep => {}
+        Flat(high) => { o.of.lens.kind = lens.Kind.Flat(high * by) }
+    }
+}
+
+/// A box drawn on the screen from one pixel to another becomes the whole view.
+up fn Orbit.window(o: *Orbit, from: [2]f64, to: [2]f64, size: [2]f64) {
+    let part = math.max_element(math.abs(to - from) / size)
+    if !(part > 0.0) || part > 1.0 { return }
+    let place = o.under((from + to) * 0.5, size)
+    o.at = place
+    o.zoom(-math.ln(part) / math.ln(o.step), place)
+}
+
+/// One of six views along the axes. The point and the distance stay.
+up fn Orbit.see(o: *Orbit, from: From) {
+    let (side, high) = match from {
+        Front => (math.PI, 0.0)
+        Back => (0.0, 0.0)
+        Left => (math.PI * 0.5, 0.0)
+        Right => (-math.PI * 0.5, 0.0)
+        Above => (0.0, -math.PI * 0.5)
+        Below => (0.0, math.PI * 0.5)
+    }
+    o.side = side
+    o.high = high
+    o.level = true
+}
+
+/// Any pose taken for its own, at once: what `frame.fit` gives, a view that was saved. Level, if this is.
+up fn Orbit.go(o: *Orbit, p: pose.Pose) {
+    if !p.sound() { return }
+    o.of = p
+    o.at = p.subject()
+    o.reach = p.reach
+    o.free = p.turn
+    if o.level {
+        o.level = false
+        o.stand()
+    }
+}
+
+/// Each frame, where flicks go on: a button that turned or slid was let go at `spin.speed` or `drift.speed` pixels a second.
+/// Whether it still moves, so that a program that draws only what changes may rest.
+up fn Orbit.glide(o: *Orbit, size: [2]f64, dt: f64) -> bool {
+    let (a, b) = (o.spin.step(dt), o.drift.step(dt))
+    if a != [0.0; 2] { o.turn(a, size) }
+    if b != [0.0; 2] { o.slide(b, size) }
+    // Slower than a pixel a second is still.
+    if math.norm(o.spin.speed) < 1.0 { o.spin.speed = [0.0; 2] }
+    if math.norm(o.drift.speed) < 1.0 { o.drift.speed = [0.0; 2] }
+    return o.spin.speed != [0.0; 2] || o.drift.speed != [0.0; 2]
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use kit.math.axes
+test let SIZE = [1600.0, 900.0]
+
+test fn see(o: *Orbit, place: [3]f64) -> [2]f64 {
+    let p = o.pose()
+    let q = p.on_screen(place, SIZE)
+    if q == null { panic("behind") }
+    return q.xy
+}
+
+test "what is under the pointer goes with it" {
+    loop kind in 0..2 {
+        var o = Orbit { at: [1.0, 2.0, 3.0], reach: 7.0 }
+        if kind == 1 { o.of.lens = lens.flat(5.0) }
+        let place = o.under([300.0, 200.0], SIZE)
+        o.slide([50.0, -20.0], SIZE)
+        assert(math.distance(see(&o, place), [350.0, 180.0]) < 1e-9)
+        let far = math.distance(o.at, place)
+        o.zoom(3.0, place)
+        assert(math.distance(see(&o, place), [350.0, 180.0]) < 1e-9 && math.abs(math.distance(o.at, place) - far / 1.520875) < 1e-12)
+        // Something behind the plane too, where it is known.
+        let other = place + [0.3, -1.0, 2.0]
+        let there = see(&o, other)
+        o.zoom(-2.0, other)
+        assert(math.distance(see(&o, other), there) < 1e-9)
+        // Turned about a place that stays.
+        let before = o.pose()
+        let was = see(&o, other)
+        o.turn([120.0, 60.0], SIZE)
+        o.about(&before, other)
+        assert(math.distance(see(&o, other), was) < 1e-9)
+        o.window([400.0, 300.0], [800.0, 525.0], SIZE)
+        assert(o.pose().sound())
+    }
+}
+
+test "a drag to the right turns the near side to the right, in every convention" {
+    loop a in [axes.GLTF, axes.UNITY, axes.UNREAL, axes.BLENDER][..] {
+        var o = Orbit {}
+        o.of.axes = a
+        let near = o.at - o.pose().ahead()
+        o.turn([10.0, 5.0], SIZE)
+        let q = see(&o, near)
+        assert(q.x > 800.0 && q.y > 450.0)
+        // And so rolled as a ball.
+        let close = o.at - o.pose().ahead()
+        o.roll([800.0, 450.0], [820.0, 460.0], SIZE)
+        assert(see(&o, close).x > 800.0 && see(&o, close).y > 450.0 && !o.level)
+        o.stand()
+        assert(math.abs(math.dot(o.pose().right(), a.above.unit[f64]())) < 1e-15)
+        o.see(From.Front)
+        assert(math.distance(o.pose().ahead(), -a.ahead.unit[f64]()) < 1e-15)
+        o.see(From.Right)
+        assert(math.dot(o.pose().at - o.at, a.right.unit[f64]()) > 4.99)
+    }
+}
+
+test "over the top right stays right while it is held" {
+    var o = Orbit { least: -math.INF, most: math.INF, side: 0.0, high: -1.4 }
+    o.grasp()
+    o.turn([0.0, 200.0], SIZE)
+    assert(math.cos(o.high) < 0.0)
+    let side = o.side
+    o.turn([10.0, 0.0], SIZE)
+    assert(o.side > side)
+    o.grasp()
+    let near = o.at - o.pose().ahead()
+    o.turn([10.0, 0.0], SIZE)
+    assert(see(&o, near).x > 800.0)
+}
+
+test "a globe goes with the pointer, and a flick ends" {
+    var o = Orbit { globe: 6371000.0, reach: 6372000.0, side: 0.0, high: 0.0 }
+    let place = o.at - o.pose().ahead() * o.globe
+    o.turn([100.0, 0.0], SIZE)
+    assert(math.distance(see(&o, place), [900.0, 450.0]) < 0.01)
+    o.zoom(5.0, place)
+    assert(math.abs(o.reach - o.globe - 1000.0 / math.pow(1.15, 5.0)) < 1e-6)
+    var f = Orbit {}
+    f.spin.speed = [900.0, 0.0]
+    let side = f.side
+    var count = 0
+    loop f.glide(SIZE, 0.01) { count += 1 }
+    assert(count > 50 && count < 200 && math.abs(f.side - side - 900.0 * 0.12 / math.LN2 * math.PI / 900.0) < 1e-3)
+    // Past the point, and a pose that is taken.
+    var t = Orbit { through: true, reach: 0.5, closest: 0.4 }
+    let eye = t.pose().at
+    let to = t.at
+    t.zoom(5.0, to)
+    assert(t.reach == 0.4 && math.dot(t.at - to, t.pose().ahead()) > 0.0)
+    let p = pose.at([1.0, 2.0, 3.0]).looking([4.0, 4.0, 4.0])
+    t.go(p)
+    assert(math.distance(t.pose().at, p.at) < 1e-14 && t.pose().turn.angle(p.turn) < 1e-14 && eye != p.at)
+    t.zoom(math.NAN, to)
+    t.turn([math.NAN, 0.0], SIZE)
+    assert(t.pose().sound())
+}

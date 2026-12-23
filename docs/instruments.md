@@ -2,11 +2,15 @@
 
 [Strata](../README.md) · [kit.synth](../kit/synth/README.md)
 
-The format of an instrument, how a score uses one, and the tools that edit them. Written for Strata `v1.10.0`.
+The format of an instrument, how a score uses one, and the tools that edit them. Written for Strata `v1.10.2`.
 
 A playable sound lives in a directory. Copy the whole directory to move its voices, processing, controls and assets. The score binds to the ID inside the manifest, so renaming a directory or changing the display name preserves the binding.
 
 See [Playing and authoring performer instruments](performer.md) for bass and vocal sources, sample maps, articulations, vocoding and keyed mix processing.
+
+## The recordings
+
+The WAV files under `kit/synth/factory`, some 85 MB, are not kept in the repository. In a fresh clone the 30 instruments made of synthesis alone load, and the 22 that play a recording do not: `Library.scan` of the whole folder fails, Audio Studio says what is missing and ends, and the tests that need a recording are skipped. Put the files back under the same names to have them. Some can be made again: `strata run examples/instrument_assets.str`, `examples/performer_assets.str` and `examples/audio_studio/assets.str` write the synthesized ones. The `SOURCES.md` or `ORIGINS.md` beside a recorded instrument names the takes it was cut from and their terms, and goes wherever the files go.
 
 ## Native editor
 

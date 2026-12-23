@@ -12,7 +12,7 @@
 //! exact engine's to say, and the replay of such a run asks for it.
 //!
 //! With `threads` (M339) the pass also turns on rails' race checks (`rails_race`): each access of
-//! the heap and of the program's writable data is checked against the last write and read of its
+//! the heap and of the program's writable data is checked against the last write and two reads of its
 //! 8 bytes by other threads, as ThreadSanitizer checks, and each atomic releases into or acquires
 //! from its address as its order asks; `std.sync`'s locks, events, threads started and joined do
 //! the same in rails' own `sync`. Its own code is not checked for races: it reads a lock's owner
@@ -39,6 +39,9 @@ pub fn pass_threads(ir: &mut IrProgram) {
 }
 
 fn pass_with(ir: &mut IrProgram, threads: bool) {
+    // What fences pass on goes by relaxed atomics: those are followed where the program has a fence.
+    let is_fence = |i: &Instr| matches!(i, Instr::Intrinsic { op: Intrinsic::Fence { .. }, .. });
+    let fences = threads && ir.functions.iter().any(|f| f.blocks.iter().any(|b| b.instrs.iter().any(is_fence)));
     let find = |suffix: &str| ir.functions.iter().find(|f| f.name.ends_with(suffix)).map(|f| (f.id, f.name.clone()));
     // Where the program's `main` returns, rails' heap says what was never freed (BUG 356).
     let leaks = find("_rails_leaks").map(|(id, _)| id);
@@ -64,6 +67,10 @@ fn pass_with(ir: &mut IrProgram, threads: bool) {
             Some((check, release, acquire, sync))
         }
         // Without rails' race checks the memory checks still go in.
+        _ => None,
+    };
+    let fenced = match (find("_rails_race_passes"), find("_rails_race_seen"), find("_rails_race_fence_in"), find("_rails_race_fence_out")) {
+        (Some((passes, _)), Some((seen, _)), Some((fence_in, _)), Some((fence_out, _))) if fences => Some((passes, seen, fence_in, fence_out)),
         _ => None,
     };
     // Rails' own heap and checks are not checked: they are what checks. `std.mem`'s copies and
@@ -94,6 +101,8 @@ fn pass_with(ir: &mut IrProgram, threads: bool) {
         .filter_map(|e| match e.name.as_str() {
             "AcquireSRWLockExclusive" | "AcquireSRWLockShared" | "TryAcquireSRWLockExclusive" | "TryAcquireSRWLockShared" | "EnterCriticalSection" | "TryEnterCriticalSection" => Some((e.id, 0, false, true)),
             "ReleaseSRWLockExclusive" | "ReleaseSRWLockShared" | "LeaveCriticalSection" | "SetEvent" | "ReleaseSemaphore" | "ReleaseMutex" | "WakeByAddressSingle" | "WakeByAddressAll" => Some((e.id, 0, true, false)),
+            "InitOnceBeginInitialize" => Some((e.id, 0, false, true)),
+            "InitOnceComplete" => Some((e.id, 0, true, false)),
             "WaitForSingleObject" | "WaitForSingleObjectEx" | "WaitOnAddress" => Some((e.id, 0, false, true)),
             "SleepConditionVariableSRW" | "SleepConditionVariableCS" => Some((e.id, 1, true, true)),
             _ => None,
@@ -154,6 +163,16 @@ fn pass_with(ir: &mut IrProgram, threads: bool) {
                         out.push(call(zero, vec![args[0].0, args[1].0]));
                         race_check(&mut out, types, args[0].0, args[1].0, true);
                     }
+                    Instr::Intrinsic { op: Intrinsic::Fence { order }, .. } if races.is_some() && fenced.is_some() => {
+                        let (_, _, fence_in, fence_out) = fenced.unwrap();
+                        // Taking in first, what it passes on is all it knows after it.
+                        if order.acquires() {
+                            out.push(call(fence_in, Vec::new()));
+                        }
+                        if order.releases() {
+                            out.push(call(fence_out, Vec::new()));
+                        }
+                    }
                     // An atomic synchronises as its order asks: a release before it, an acquire
                     // after it.
                     Instr::Intrinsic { op, args, .. } if races.is_some() && !args.is_empty() => {
@@ -164,6 +183,15 @@ fn pass_with(ir: &mut IrProgram, threads: bool) {
                             Intrinsic::AtomicXchg { order, .. } | Intrinsic::AtomicCas { order, .. } | Intrinsic::AtomicFetch { order, .. } => (order.releases(), order.acquires()),
                             _ => (false, false),
                         };
+                        if let Some((passes, seen, ..)) = fenced {
+                            let rmw = matches!(op, Intrinsic::AtomicXchg { .. } | Intrinsic::AtomicCas { .. } | Intrinsic::AtomicFetch { .. });
+                            if !releases && (rmw || matches!(op, Intrinsic::AtomicStore { .. })) {
+                                out.push(call(passes, vec![args[0]]));
+                            }
+                            if !acquires && (rmw || matches!(op, Intrinsic::AtomicLoad { .. })) {
+                                after.push(call(seen, vec![args[0]]));
+                            }
+                        }
                         if releases {
                             out.push(call(*release, vec![args[0]]));
                         }

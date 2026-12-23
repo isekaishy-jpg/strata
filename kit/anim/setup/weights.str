@@ -1,0 +1,355 @@
+//! What each point of a mesh leans on, worked out from a mesh and a rig that stands in it.
+//!
+//!     var w = try weights.bind(alloc, &r, points, triangles, weights.Want {})
+//!     // `w.skin` for the rig, `w.ties` for the mesh; `w.outside` are bones that stand beside it.
+//!
+//! **How near a bone is, is measured through the inside of the mesh**, so a hand that hangs by a thigh is far from it. The mesh
+//! is cut into cells (`setup/cells`), which take it as it is: with holes, loose parts and faces that cross. From the cells of
+//! every bone distance is walked through the solid ones, and a point leans on the nearest bones, more on the nearer.
+//!
+//! A joint's bone is all that lies between it and those that hang from it; one with none goes on the way it came, to the end of
+//! the mesh. What lies on a bone beside its joints, as those that share a twist do, has the part of it from there on.
+//!
+//! **What is weak in it**: a gap narrower than a cell joins what it parts. `Want.cells` makes them smaller, and `Want.walls`
+//! are triangles through which nothing goes. `setup/check` finds points that lean on the other side, and `setup/paint` mends
+//! them.
+
+use std.math
+use std.mem
+use std.vec
+use kit.anim.rig
+use kit.anim.setup.cells
+use kit.anim.setup.orient
+use kit.anim.skin
+use kit.anim.solve
+
+up type Want = {
+    /// Cells along the mesh's longest side. A gap stays open that is about two of them wide: 1.5 cm in a person with these.
+    /// Half as many take a sixth of the time.
+    cells: i64 = 192,
+    /// How many joints a point leans on at the most, up to 4.
+    most: i64 = 4,
+    /// How fast a weight falls with the distance: by that to this power.
+    sharp: f32 = 4.0,
+    /// Triangles, in the mesh, that part what is on their two sides.
+    walls: ?[][3][3]f32 = null,
+    /// Joints that nothing is to lean on, besides helpers.
+    but: ?[]rig.Joint = null,
+}
+
+/// A bone that no part of is in the mesh, and which way the mesh is.
+up type Outside = { joint: rig.Joint, way: [3]f32 }
+up type Leaned = { ties: []skin.Tie, skin: rig.Skin, outside: []Outside, memory: *mem.Arena }
+up fn Leaned.free(l: *Leaned) { rig.disown(l.memory) }
+
+up type WeightErr =
+    /// No points or no triangles, a triangle of points that are not there, or a number that is none; by its number.
+    | BadMesh(i64)
+    /// No joint that could be leant on.
+    | NoBones
+
+// A part of a joint's bone.
+type Piece = { joint: i16, a: [3]f32, b: [3]f32 }
+
+fn far_from(p: *Piece, at: [3]f32) -> f32 {
+    let line = p.b - p.a
+    let long = math.dot(line, line)
+    return math.distance(at, p.a + (if long > 0.0 { line * math.clamp(math.dot(at - p.a, line) / long, 0.0, 1.0) } else { [0.0 as f32; 3] }))
+}
+
+// The bones of a rig in the cells of a mesh.
+fn pieces(r: *rig.Rig, c: *cells.Cells, but: ?[]rig.Joint, scratch: mem.Allocator, out: *vec.Vec[Piece]) {
+    let n = r.count()
+    let at = rig.many(scratch, n, [0.0 as f32; 3])
+    loop i in 0..n { at[i] = solve.at_rest(r, i as rig.Joint).0 }
+    let none: ?[3]f32 = null
+    let ways = rig.many(scratch, n, none)
+    orient.bones(r, at, ways)
+    let left_out = fn(r: *rig.Rig, but: ?[]rig.Joint, i: i64) -> bool {
+        if r.uses[i] == rig.Use.Helper { return true }
+        if but != null { loop j in but { if j as i64 == i { return true } } }
+        return false
+    }
+    // Which of a parent's children lie on the way to another of them, and how far along: -1 for none.
+    let on = rig.many(scratch, n, -1)
+    let along = rig.many(scratch, n, 0.0 as f32)
+    let holds = rig.many(scratch, n, false)
+    loop i in 0..n { if r.parent[i] as i64 >= 0 && !left_out(r, but, i) { holds[r.parent[i] as i64] = true } }
+    loop i in 0..n {
+        let p = r.parent[i] as i64
+        if p < 0 || holds[i] || left_out(r, but, i) { continue }
+        loop k in 0..n {
+            if k == i || r.parent[k] as i64 != p || left_out(r, but, k) { continue }
+            let line = at[k] - at[p]
+            let t = math.dot(at[i] - at[p], line) / math.max(math.dot(line, line), 1e-12)
+            if t > 0.02 && t < 0.98 && math.distance(at[i], at[p] + line * t) < 0.05 * math.norm(line) && (holds[k] || t < 1.0) {
+                on[i] = k
+                along[i] = t
+                break
+            }
+        }
+    }
+    loop i in 0..n {
+        if left_out(r, but, i) { continue }
+        let p = r.parent[i] as i64
+        if on[i] >= 0 {
+            // From here to the next that lies on it, or to its end.
+            var to: f32 = 1.0
+            loop k in 0..n { if on[k] == on[i] && along[k] > along[i] { to = math.min(to, along[k]) } }
+            let line = at[on[i]] - at[p]
+            out.push(Piece { joint: i as i16, a: at[i], b: at[p] + line * to })
+            continue
+        }
+        var some = false
+        loop k in 0..n {
+            if r.parent[k] as i64 != i || left_out(r, but, k) || on[k] >= 0 { continue }
+            some = true
+            var to: f32 = 1.0
+            loop q in 0..n { if on[q] == k { to = math.min(to, along[q]) } }
+            // The first joint of all, on the ground or between the feet, is no part of the body until it is in it.
+            if p < 0 && !c.has(at[i]) { continue }
+            out.push(Piece { joint: i as i16, a: at[i], b: at[i] + (at[k] - at[i]) * to })
+        }
+        if some { continue }
+        let way = ways[i]
+        let long = if p >= 0 { math.distance(at[i], at[p]) } else { 0.0 as f32 }
+        let far = if way != null { c.room(at[i], way, long * 2.0) } else { 0.0 as f32 }
+        out.push(Piece { joint: i as i16, a: at[i], b: if way != null { at[i] + way * far } else { at[i] } })
+    }
+}
+
+// Every joint in the mesh at rest.
+fn stands(r: *rig.Rig, alloc: mem.Allocator) -> [][4][4]f32 {
+    let out = rig.many(alloc, r.count(), math.identity[f32, 4]())
+    loop i in 0..r.count() {
+        let own = rig.one(r.rest, i as rig.Joint).to_matrix()
+        let p = r.parent[i] as i64
+        out[i] = if p < 0 { own } else { math.mul(out[p], own) }
+    }
+    return out
+}
+
+/// The weights of a mesh that lies about the rig as it stands at rest, in the same lengths and axes.
+up fn bind(alloc: mem.Allocator, r: *rig.Rig, points: [][3]f32, triangles: [][3]u32, want: Want) -> Leaned ! WeightErr {
+    if points.len == 0 || triangles.len == 0 { return err(WeightErr.BadMesh(-1)) }
+    loop i, p in points { if !math.all(math.is_finite(p)) { return err(WeightErr.BadMesh(i)) } }
+    loop i, t in triangles { if t.x as i64 >= points.len || t.y as i64 >= points.len || t.z as i64 >= points.len { return err(WeightErr.BadMesh(i)) } }
+    let scratch = rig.own(alloc)
+    defer rig.disown(scratch)
+    var c = cells.Cells.new(alloc, points, triangles, want.cells)
+    defer c.free()
+    let walls = want.walls
+    if walls != null { loop w in walls { c.wall(w) } }
+
+    var bones = vec.Vec.new[Piece](scratch)
+    pieces(r, &c, want.but, scratch, &bones)
+    if bones.len == 0 { return err(WeightErr.NoBones) }
+    let all = bones.slice()
+    var starts = vec.Vec.new[cells.Start](scratch)
+    var outside = vec.Vec.new[Outside](scratch)
+    // For each joint whether some of it is in the mesh.
+    let within = rig.many(scratch, r.count(), false)
+    loop i in 0..all.len {
+        let b = &all[i]
+        let n = math.ceil(math.distance(b.a, b.b) / (c.size * 0.5)) as i64 + 1
+        var last = -1
+        loop k in 0..n {
+            let p = b.a + (b.b - b.a) * (if n > 1 { k as f32 / (n - 1) as f32 } else { 0.0 })
+            let at = c.of(p)
+            if at == last || !c.has(p) { continue }
+            last = at
+            within[b.joint as i64] = true
+            starts.push(cells.Start { cell: at, start: b.joint, far: far_from(b, c.middle(at)) })
+        }
+    }
+    loop i in 0..all.len {
+        let b = &all[i]
+        let j = b.joint as i64
+        if within[j] { continue }
+        within[j] = true
+        let mid = (b.a + b.b) * 0.5
+        let at = c.nearest(mid)
+        if at < 0 { return err(WeightErr.BadMesh(-1)) }
+        starts.push(cells.Start { cell: at, start: b.joint, far: 0.0 })
+        outside.push(Outside { joint: j as i32 as rig.Joint, way: c.middle(at) - mid })
+    }
+    let box = c.size * math.norm([c.n.x as f32, c.n.y as f32, c.n.z as f32])
+    var ways = c.walk(alloc, starts.slice(), cells.KNOWN, box * 2.0)
+    defer ways.free()
+
+    let m = rig.own(alloc)
+    let ties = rig.many(m, points.len, skin.Tie {})
+    let most = math.clamp(want.most, 1, 4)
+    loop i, p in points {
+        var at = c.of(p)
+        if !c.solid(at) { at = c.nearest(p) }
+        // Of the cells about it, the shortest way to each start; the last few steps go straight.
+        var (who, far) = ([-1 as i16; 16], [math.INF as f32; 16])
+        var n = 0
+        loop z in -1..2 {
+            loop y in -1..2 {
+                loop x in -1..2 {
+                    let j = at + x + c.n.x * (y + c.n.y * z)
+                    if j < 0 || j >= c.kinds.len || !c.solid(j) { continue }
+                    let on = math.distance(c.middle(j), p)
+                    loop k in 0..cells.KNOWN {
+                        let s = ways.start[j][k]
+                        if s < 0 { break }
+                        var q = 0
+                        loop q < n && who[q] != s { q += 1 }
+                        if q == n {
+                            if n == 16 { continue }
+                            who[n] = s
+                            n += 1
+                        }
+                        far[q] = math.min(far[q], ways.far[j][k] + on)
+                    }
+                }
+            }
+        }
+        // A loose part without a bone in it, such as a buckle: there is no way through the inside, and straight ones count.
+        let loose = n == 0
+        if loose {
+            loop b in all {
+                var q = 0
+                loop q < n && who[q] != b.joint { q += 1 }
+                let off = far_from(&b, p)
+                if q < n { far[q] = math.min(far[q], off) } else {
+                    // The furthest makes room.
+                    if n < 16 { n += 1 } else {
+                        q = 0
+                        loop k in 1..16 { if far[k] > far[q] { q = k } }
+                        if far[q] <= off { continue }
+                    }
+                    who[q] = b.joint
+                    far[q] = off
+                }
+            }
+        }
+        var least = math.INF as f32
+        loop q in 0..n {
+            // A way through cells is up to a tenth longer than it is. Where the straight one is about as long nothing is
+            // between, and that counts, which goes smoothly from point to point.
+            var straight = math.INF as f32
+            loop b in all { if b.joint == who[q] { straight = math.min(straight, far_from(&b, p)) } }
+            let t = math.clamp((far[q] - straight * 1.1 - c.size) / (straight * 0.2 + c.size), 0.0, 1.0)
+            far[q] = math.max(straight + (far[q] - straight) * (t * t * (3.0 - 2.0 * t)), c.size * 0.05)
+            least = math.min(least, far[q])
+        }
+        var (joints, much) = ([0 as u16; 16], [0.0 as f32; 16])
+        loop q in 0..n {
+            joints[q] = who[q] as u16
+            much[q] = math.pow(least / far[q], want.sharp)
+            // So little is not seen, and only costs.
+            if much[q] < 0.02 { much[q] = 0.0 }
+        }
+        ties[i] = skin.keep(joints[0..n], much[0..n], most).first
+    }
+
+    // The skin has all joints that something leans on, and the ties go by its numbers.
+    let number = rig.many(scratch, r.count(), -1)
+    loop t in ties { loop k in 0..4 { if t.weights[k] > 0.0 { number[t.joints[k] as i64] = 0 } } }
+    var joints = vec.Vec.new[rig.Joint](scratch)
+    loop i in 0..r.count() {
+        if number[i] < 0 { continue }
+        number[i] = joints.len
+        joints.push(i as rig.Joint)
+    }
+    let binds = rig.many(m, joints.len, math.identity[f32, 4]())
+    let there = stands(r, scratch)
+    loop i, j in joints.slice() { binds[i] = math.inverse(there[j as i64]) }
+    loop i in 0..ties.len { loop k in 0..4 { ties[i].joints[k] = if ties[i].weights[k] > 0.0 { number[ties[i].joints[k] as i64] as u16 } else { 0 as u16 } } }
+    return ok(Leaned { ties, skin: rig.Skin { name: "mesh", joints: rig.kept(m, joints.slice()), bind: binds }, outside: rig.kept(m, outside.slice()), memory: m })
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.fmt
+test use std.str as text
+test use std.testing
+test use kit.math.axes
+test use kit.anim.setup.template
+test use kit.tests.anim_stage as stage
+
+test "every part of a person leans on its own bones, and a hand by the thigh does not lean on that" {
+    let m = rig.own(&testing.alloc)
+    defer rig.disown(m)
+    var p = template.biped(m, template.Biped { fingers: 0, twists: 2 })
+    defer p.free()
+    // The arms hang down beside the legs, a finger's breadth away.
+    loop side in ["left", "right"][..] {
+        let x: f32 = if side == "left" { 1.0 } else { -1.0 }
+        loop i, name in ["UpperArm", "LowerArm", "LowerArm_twist_1", "LowerArm_twist_2", "Hand"][..] {
+            let b = p.find(fmt.format(m, "{}{}", side, name))
+            if b != null { b.at = [x * 0.24, 1.4 - [0.0, 0.28, 0.38, 0.48, 0.53][i] as f32, 0.0] }
+        }
+    }
+    var made = try p.make(axes.HOME, orient.Rule {}, m)
+    defer made.rig.free()
+    let r = &made.rig
+    var body = stage.Flesh.new(m)
+    body.person(r)
+    var w = try bind(&testing.alloc, r, body.points.slice(), body.faces.slice(), Want {})
+    defer w.free()
+    assert(w.outside.len == 0)
+    var (right, all) = (0, 0)
+    loop i, t in w.ties {
+        var sum: f32 = 0.0
+        loop k in 0..4 { sum += t.weights[k] }
+        assert(math.abs(sum - 1.0) < 1e-4)
+        all += 1
+        let own = body.of.slice()[i]
+        let bone = r.find(own)
+        if bone == null { panic("it was made about one") }
+        // The forearm's points are shared out among the joints that take its twist, which hang from it.
+        let first = w.skin.joints[t.joints[0] as i64]
+        let named = r.names[first as i64]
+        if first == bone || text.contains(named, "_twist_") && r.parent[first as i64] == bone { right += 1 } else {
+            // Where bones meet a point may be the neighbour's, and no one else's. The neck and the shoulders meet at the
+            // chest's end; the two legs do not meet, though they hang from one joint.
+            let sided = fn(name: str) -> bool { return text.starts_with(name, "left") || text.starts_with(name, "right") }
+            let meet = r.parent[first as i64] == r.parent[bone as i64] && !(sided(own) && sided(named))
+            let next = r.parent[first as i64] == bone || r.parent[bone as i64] == first || meet
+            if !next { fmt.println("{} leans on {}", own, named) }
+            assert(next)
+        }
+        // A hand has nothing of a leg, nor a leg of a hand.
+        loop k in 0..4 {
+            if !(t.weights[k] > 0.0) { continue }
+            let to = r.names[w.skin.joints[t.joints[k] as i64] as i64]
+            if own == "leftHand" { assert(to != "leftUpperLeg" && to != "hips") }
+            if own == "leftUpperLeg" { assert(to != "leftHand" && to != "leftLowerArm") }
+        }
+    }
+    assert(right as f64 > 0.85 * all as f64)
+}
+
+test "a buckle beside the body leans on what is nearest, and what cannot be is told" {
+    let m = rig.own(&testing.alloc)
+    defer rig.disown(m)
+    var p = template.biped(m, template.Biped { fingers: 0 })
+    // A bone far from all flesh.
+    p.bone("Tail", "hips", [0.0, 1.0, -0.6])
+    defer p.free()
+    var made = try p.make(axes.HOME, orient.Rule {}, m)
+    defer made.rig.free()
+    let r = &made.rig
+    var body = stage.Flesh.new(m)
+    body.person(r)
+    let first = body.points.len
+    let knee = r.find("leftLowerLeg")
+    if knee == null { panic("it is there") }
+    let at = solve.at_rest(r, knee).0
+    stage.put_box(&body.points, &body.faces, at + [0.12, -0.23, 0.0], at + [0.15, -0.2, 0.03])
+    var w = try bind(&testing.alloc, r, body.points.slice(), body.faces.slice(), Want {})
+    defer w.free()
+    loop t in w.ties[first..] { assert(t.weights[0] > 0.7 && r.names[w.skin.joints[t.joints[0] as i64] as i64] == "leftLowerLeg") }
+    assert(w.outside.len == 1 && r.names[w.outside[0].joint as i64] == "Tail" && w.outside[0].way.z > 0.3)
+    let bad = bind(&testing.alloc, r, body.points.slice(), [[0 as u32, 1, 99999]][..], Want {})
+    match bad {
+        ok(_) => assert(false),
+        err(e) => assert(e == WeightErr.BadMesh(0)),
+    }
+}

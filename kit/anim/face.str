@@ -1,0 +1,538 @@
+//! Expressions by name: a smile, a shut eye, the mouth of an "oh", each some of the rig's channels and joints, added up on a
+//! pose.
+//!
+//!     var f = try face.Face.new(alloc, &r, face.VRM, null)      // what of a set the rig can show; `setup.avatar` has what its file says
+//!     let smile = f.find("happy")
+//!     // Each frame, on the pose that is made:
+//!     weights[smile] = 0.6
+//!     f.apply(weights, &out)
+//!
+//! Three sets of names are known: the 52 of ARKit that cameras give and many models have, the expressions of VRM, and the 15
+//! mouths of Oculus. Every shape of the last two is written down once as a mixture of ARKit's, and all else follows from that:
+//! how a model that has only ARKit's shapes smiles, and by `Map` how what a camera saw is shown by a model that has only VRM's.
+//!
+//! **A set is a text**, a line for each shape: its name, then how much of which of ARKit's it is, both sides where a name says
+//! none. Those here are a beginning; an artist's own is a text like them.
+
+use std.math
+use std.mem
+use std.num
+use std.vec
+use kit.math.quat
+use kit.math.trs
+use kit.anim.pose
+use kit.anim.rig
+use kit.anim.solve
+
+/// Each is itself: a shape with nothing after its name is ARKit's of that name, or nothing at all.
+up let ARKIT: str = r"
+eyeBlinkLeft
+eyeLookDownLeft
+eyeLookInLeft
+eyeLookOutLeft
+eyeLookUpLeft
+eyeSquintLeft
+eyeWideLeft
+eyeBlinkRight
+eyeLookDownRight
+eyeLookInRight
+eyeLookOutRight
+eyeLookUpRight
+eyeSquintRight
+eyeWideRight
+jawForward
+jawLeft
+jawRight
+jawOpen
+mouthClose
+mouthFunnel
+mouthPucker
+mouthLeft
+mouthRight
+mouthSmileLeft
+mouthSmileRight
+mouthFrownLeft
+mouthFrownRight
+mouthDimpleLeft
+mouthDimpleRight
+mouthStretchLeft
+mouthStretchRight
+mouthRollLower
+mouthRollUpper
+mouthShrugLower
+mouthShrugUpper
+mouthPressLeft
+mouthPressRight
+mouthLowerDownLeft
+mouthLowerDownRight
+mouthUpperUpLeft
+mouthUpperUpRight
+browDownLeft
+browDownRight
+browInnerUp
+browOuterUpLeft
+browOuterUpRight
+cheekPuff
+cheekSquintLeft
+cheekSquintRight
+noseSneerLeft
+noseSneerRight
+tongueOut
+"
+
+up let VRM: str = r"
+happy       mouthSmile 0.8  cheekSquint 0.5  eyeSquint 0.3
+angry       browDown 1      eyeSquint 0.4    mouthFrown 0.3  noseSneer 0.4  mouthPress 0.3
+sad         browInnerUp 1   mouthFrown 0.7   mouthShrugLower 0.3
+relaxed     mouthSmile 0.3  eyeBlink 0.3     browInnerUp 0.1
+surprised   browInnerUp 0.8 browOuterUp 1    eyeWide 0.9     jawOpen 0.3
+aa          jawOpen 0.7     mouthLowerDown 0.3  mouthUpperUp 0.2
+ih          jawOpen 0.2     mouthStretch 0.3    mouthLowerDown 0.4  mouthUpperUp 0.3
+ou          mouthPucker 0.8 mouthFunnel 0.3     jawOpen 0.1
+ee          mouthStretch 0.6  mouthSmile 0.2    mouthLowerDown 0.3  jawOpen 0.1
+oh          mouthFunnel 0.7 jawOpen 0.4
+blink       eyeBlink 1
+blinkLeft   eyeBlinkLeft 1
+blinkRight  eyeBlinkRight 1
+lookUp      eyeLookUp 1
+lookDown    eyeLookDown 1
+lookLeft    eyeLookOutLeft 1  eyeLookInRight 1
+lookRight   eyeLookInLeft 1   eyeLookOutRight 1
+neutral
+"
+
+up let OCULUS: str = r"
+sil
+PP    mouthPress 0.6    mouthRollLower 0.3   mouthRollUpper 0.3
+FF    mouthRollLower 0.7  mouthUpperUp 0.4   jawOpen 0.05
+TH    tongueOut 0.4     jawOpen 0.15         mouthLowerDown 0.2  mouthUpperUp 0.1
+DD    jawOpen 0.15      mouthLowerDown 0.4   mouthUpperUp 0.1
+kk    jawOpen 0.25      mouthLowerDown 0.2   mouthStretch 0.1
+CH    mouthFunnel 0.5   mouthShrugUpper 0.3  mouthLowerDown 0.3
+SS    mouthStretch 0.5  mouthLowerDown 0.4   mouthUpperUp 0.2
+nn    jawOpen 0.1       mouthLowerDown 0.2   mouthStretch 0.1    mouthShrugUpper 0.1
+RR    mouthPucker 0.3   mouthFunnel 0.3      jawOpen 0.1
+aa    jawOpen 0.7       mouthLowerDown 0.3   mouthUpperUp 0.2
+E     jawOpen 0.35      mouthStretch 0.3     mouthLowerDown 0.3  mouthSmile 0.1
+ih    jawOpen 0.2       mouthStretch 0.3     mouthLowerDown 0.4  mouthUpperUp 0.3
+oh    mouthFunnel 0.7   jawOpen 0.4
+ou    mouthPucker 0.8   mouthFunnel 0.3      jawOpen 0.1
+"
+
+up type FaceErr =
+    /// A name that a set's shapes are made of and ARKit does not have, or a number that is none.
+    | Unknown(str)
+    /// The name of an expression that moves a channel or a joint which the rig does not have.
+    | NotThere(str)
+    /// More than 64 shapes to map to.
+    | TooMany
+
+/// How many shapes ARKit has.
+up let FINE: i64 = 52
+
+let MOST: i64 = 64
+
+/// A shape's name, and how much of each of ARKit's it is.
+up type Shape = { name: str, of: [FINE]f32 }
+
+// A name with what tells nothing taken off: small letters and digits of what is after its last dot, and its side in full.
+fn plain(name: str, room: *[96]u8) -> str {
+    var (from, end, side) = (0, name.len, "")
+    if end > 2 && (name[end - 2] == '_' || name[end - 2] == '.' || name[end - 2] == '-' || name[end - 2] == ' ') {
+        let c = name[end - 1] | 32
+        if c == 'l' { side = "left" } else if c == 'r' { side = "right" }
+        if side.len > 0 { end -= 2 }
+    }
+    loop i in 0..end { if name[i] == '.' { from = i + 1 } }
+    var n = 0
+    loop c in name[from..end] {
+        let small = if c >= 'A' && c <= 'Z' { c | 32 } else { c }
+        if (small >= 'a' && small <= 'z' || small >= '0' && small <= '9') && n < 90 {
+            room[n] = small
+            n += 1
+        }
+    }
+    loop c in side {
+        room[n] = c
+        n += 1
+    }
+    return room[0..n] as str
+}
+
+/// Whether two names are of one thing, however tools write them: `eyeBlinkLeft`, `EyeBlink_L`, `blendShape1.eyeBlink_L`.
+up fn alike(a: str, b: str) -> bool {
+    var (x, y) = ([0 as u8; 96], [0 as u8; 96])
+    return plain(a, &x) == plain(b, &y)
+}
+
+fn blank(c: u8) -> bool { return c == ' ' || c == '\t' || c == '\r' }
+
+/// A set's shapes, in the order of its lines. The names stay the text's.
+up fn shapes(set: str, alloc: mem.Allocator) -> []Shape ! FaceErr {
+    // ARKit's names, each on its line.
+    var fine = ["" ; FINE]
+    var (k, i) = (0, 1)
+    loop i < ARKIT.len {
+        var end = i
+        loop ARKIT[end] != '\n' { end += 1 }
+        fine[k] = ARKIT[i..end]
+        k += 1
+        i = end + 1
+    }
+    var count = 0
+    loop at in 0..set.len { if !blank(set[at]) && set[at] != '\n' && (at == 0 || set[at - 1] == '\n') { count += 1 } }
+    let out = rig.many(alloc, count, Shape { name: "", of: [0.0; FINE] })
+    var good = false
+    defer if !good { mem.free_array(alloc, out.ptr, math.max(count, 1)) }
+    var (n, at) = (-1, 0)
+    // Whose number is next.
+    var what = ""
+    loop at < set.len {
+        if set[at] == '\n' || blank(set[at]) {
+            at += 1
+            continue
+        }
+        let from = at
+        loop at < set.len && set[at] != '\n' && !blank(set[at]) { at += 1 }
+        let word = set[from..at]
+        if from == 0 || set[from - 1] == '\n' {
+            if what.len > 0 { return err(FaceErr.Unknown(what)) }
+            n += 1
+            out[n].name = word
+            // Alone on its line.
+            var rest = at
+            loop rest < set.len && blank(set[rest]) { rest += 1 }
+            if rest == set.len || set[rest] == '\n' { loop f, name in fine[..] { if name == word { out[n].of[f] = 1.0 } } }
+            continue
+        }
+        if n < 0 { return err(FaceErr.Unknown(word)) }
+        if what.len == 0 {
+            what = word
+            continue
+        }
+        let much = num.parse_f32(word) catch { return err(FaceErr.Unknown(word)) }
+        var found = false
+        loop f, name in fine[..] {
+            if name == what || name.len > what.len && name[0..what.len] == what && (name[what.len..] == "Left" || name[what.len..] == "Right") {
+                out[n].of[f] = much
+                found = true
+            }
+        }
+        if !found { return err(FaceErr.Unknown(what)) }
+        what = ""
+    }
+    if what.len > 0 { return err(FaceErr.Unknown(what)) }
+    good = true
+    return ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// From one set to another
+// ---------------------------------------------------------------------------
+
+/// Weights of one set's shapes as those of another's.
+up type Map = { from: []Shape, to: []Shape, together: []f32, memory: *mem.Arena }
+
+up fn Map.new(alloc: mem.Allocator, from: str, to: str) -> Map ! FaceErr {
+    let m = rig.own(alloc)
+    var good = false
+    defer if !good { rig.disown(m) }
+    let (a, b) = (try shapes(from, m), try shapes(to, m))
+    if b.len > MOST { return err(FaceErr.TooMany) }
+    // How much each two of them have in common.
+    let together = rig.many(m, b.len * b.len, 0.0 as f32)
+    loop i, x in b { loop j, y in b { loop k in 0..FINE { together[i * b.len + j] += x.of[k] * y.of[k] } } }
+    good = true
+    return ok(Map { from: a, to: b, together, memory: m })
+}
+up fn Map.free(m: *Map) { rig.disown(m.memory) }
+
+/// The weights, each from 0 to 1, that come nearest to what the others show, by few shapes where few will do: both eyes shut
+/// are a blink, and not one of each side.
+up fn Map.apply(m: *Map, weights: []f32, out: []f32) {
+    var fine: [FINE]f32 = [0.0; FINE]
+    loop i, s in m.from { if weights[i] != 0.0 { loop k in 0..FINE { fine[k] += s.of[k] * weights[i] } } }
+    loop k in 0..FINE { fine[k] = math.clamp(fine[k], 0.0, 1.0) }
+    let n = m.to.len
+    // How much of each shape is in what is still to be shown.
+    var left: [MOST]f32 = [0.0; MOST]
+    loop i, s in m.to {
+        out[i] = 0.0
+        loop k in 0..FINE { left[i] += s.of[k] * fine[k] }
+    }
+    // Again and again the one that brings it nearest.
+    loop _ in 0..4 * MOST {
+        var (best, by, most) = (-1, 0.0 as f32, 1e-6 as f32)
+        loop i in 0..n {
+            let own = m.together[i * n + i]
+            if !(own > 0.0) { continue }
+            let d = math.clamp(out[i] + left[i] / own, 0.0, 1.0) - out[i]
+            let gain = d * (2.0 * left[i] - d * own)
+            // Of two alike the first.
+            if gain > most * 1.0001 {
+                best = i
+                by = d
+                most = gain
+            }
+        }
+        if best < 0 { break }
+        out[best] += by
+        loop j in 0..n { left[j] -= m.together[best * n + j] * by }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// On a rig
+// ---------------------------------------------------------------------------
+
+/// What an expression adds to a channel at a weight of 1.
+up type Part = { channel: i64, much: f32 }
+/// How far it turns and shifts a joint in its own axes: a jaw that is a bone.
+up type Move = { joint: rig.Joint, by: trs.Trs[f32] }
+
+let NO_MOVES: [1]Move = [Move { joint: 0, by: trs.Trs[f32] { at: [0.0; 3], turn: quat.Quat[f32] { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }, size: [1.0; 3] } }]
+
+/// What an expression does to those of another region while it is seen: nothing, leaves them what it does not take itself, or
+/// stops them.
+up type Hold: u8 = | None | Blend | Block
+up type Region: u8 = | Free | Blink | Gaze | Mouth
+
+up type Expression = {
+    name: str,
+    parts: []Part,
+    moves: []Move = NO_MOVES[0..0],
+    /// Seen whole or not at all, from a weight of a half on.
+    whole: bool = false,
+    region: Region = Region.Free,
+    /// Shut eyes do not blink again, and a grin does not speak.
+    blink: Hold = Hold.None,
+    gaze: Hold = Hold.None,
+    mouth: Hold = Hold.None,
+}
+
+/// Which region an expression is of by its name in any of the three sets.
+up fn region(name: str) -> Region {
+    var room = [0 as u8; 96]
+    let s = plain(name, &room)
+    let begins = fn(s: str, with: str) -> bool { return s.len >= with.len && s[0..with.len] == with }
+    if begins(s, "blink") || begins(s, "eyeblink") { return Region.Blink }
+    if begins(s, "look") || begins(s, "eyelook") { return Region.Gaze }
+    if begins(s, "mouth") || begins(s, "jaw") || begins(s, "tongue") { return Region.Mouth }
+    loop w in ["aa", "ih", "ou", "ee", "oh", "e", "pp", "ff", "th", "dd", "kk", "ch", "ss", "nn", "rr", "sil"][..] { if s == w { return Region.Mouth } }
+    return Region.Free
+}
+
+up type Face = { all: []Expression, memory: *mem.Arena }
+up fn Face.free(f: *Face) { rig.disown(f.memory) }
+
+/// Of expressions that somebody made; they are kept.
+up fn Face.of(alloc: mem.Allocator, r: *rig.Rig, all: []Expression) -> Face ! FaceErr {
+    let m = rig.own(alloc)
+    var good = false
+    defer if !good { rig.disown(m) }
+    let out = rig.kept(m, all)
+    loop i, e in all {
+        loop p in e.parts { if p.channel < 0 || p.channel >= r.channels.len || !math.is_finite(p.much) { return err(FaceErr.NotThere(e.name)) } }
+        loop p in e.moves { if !solve.has(r, p.joint) { return err(FaceErr.NotThere(e.name)) } }
+        out[i].name = rig.kept_text(m, e.name)
+        out[i].parts = rig.kept(m, e.parts)
+        out[i].moves = rig.kept(m, e.moves)
+    }
+    good = true
+    return ok(Face { all: out, memory: m })
+}
+
+fn channel(r: *rig.Rig, name: str) -> i64 {
+    loop i, c in r.channels { if alike(c, name) { return i } }
+    return -1
+}
+
+/// All of a set, each by the rig's channel of that name, and if there is none by those of ARKit's shapes that there are. What
+/// the rig has nothing for is there too and does nothing (`Face.shows`). `jaw` is how far a jaw that is a joint goes to be
+/// open, for a rig that has no channel for it.
+up fn Face.new(alloc: mem.Allocator, r: *rig.Rig, set: str, jaw: ?Move) -> Face ! FaceErr {
+    let scratch = rig.own(alloc)
+    defer rig.disown(scratch)
+    let (wants, fine) = (try shapes(set, scratch), try shapes(ARKIT, scratch))
+    var channels = [-1; FINE]
+    loop k, f in fine { channels[k] = channel(r, f.name) }
+    let all = rig.many(scratch, wants.len, Expression { name: "", parts: rig.many(scratch, 0, Part { channel: 0, much: 0.0 }) })
+    loop i, s in wants {
+        var parts = vec.Vec.new[Part](scratch)
+        all[i].name = s.name
+        all[i].region = region(s.name)
+        let whole = channel(r, s.name)
+        if whole >= 0 { parts.push(Part { channel: whole, much: 1.0 }) } else {
+            loop k, much in s.of[0..FINE] {
+                if much == 0.0 { continue }
+                if channels[k] >= 0 { parts.push(Part { channel: channels[k], much }) } else if jaw != null && fine[k].name == "jawOpen" {
+                    let still = trs.Trs.still[f32]()
+                    all[i].moves = rig.many(scratch, 1, Move { joint: jaw.joint, by: trs.Trs[f32] { at: jaw.by.at * much, turn: still.turn.slerp(jaw.by.turn, much), size: [1.0; 3] } })
+                }
+            }
+        }
+        all[i].parts = rig.kept(scratch, parts.slice())
+    }
+    return Face.of(alloc, r, all)
+}
+
+up fn Face.find(f: *Face, name: str) -> ?i64 {
+    loop i, e in f.all { if alike(e.name, name) { return i } }
+    return null
+}
+/// Whether it does anything on this rig.
+up fn Face.shows(f: *Face, i: i64) -> bool { return f.all[i].parts.len > 0 || f.all[i].moves.len > 0 }
+
+/// Adds the expressions by their weights, one for each, from 0 to 1. A channel stays within 0 and 1, or where the pose had it
+/// if that was beyond.
+up fn Face.apply(f: *Face, weights: []f32, out: *pose.Pose) {
+    // What is left to each region.
+    var left: [4]f32 = [1.0; 4]
+    let value = fn(e: *Expression, w: f32) -> f32 {
+        let x = math.clamp(w, 0.0, 1.0)
+        return if e.whole { if x > 0.5 { 1.0 } else { 0.0 } } else { x }
+    }
+    loop i, e in f.all {
+        let w = value(&f.all[i], weights[i])
+        if !(w > 0.0) { continue }
+        loop k, h in [e.blink, e.gaze, e.mouth][..] {
+            // No region holds back itself.
+            if e.region as i64 == k + 1 { continue }
+            if h == Hold.Block { left[k + 1] = 0.0 } else if h == Hold.Blend { left[k + 1] -= w }
+        }
+    }
+    loop i, e in f.all {
+        let w = value(&f.all[i], math.clamp(weights[i], 0.0, 1.0) * math.max(left[e.region as i64], 0.0))
+        if !(w > 0.0) { continue }
+        loop p in e.parts {
+            let was = out.channels[p.channel]
+            out.channels[p.channel] = math.clamp(was + p.much * w, math.min(was, 0.0), math.max(was, 1.0))
+        }
+        loop p in e.moves {
+            var t = out.get(p.joint)
+            t.at += t.turn.rotate(p.by.at * w)
+            t.turn = t.turn.mul(quat.Quat.still[f32]().slerp(p.by.turn, w)).normalize()
+            out.set(p.joint, t)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use kit.math.axes
+
+// A head with a jaw, and channels of these names.
+test fn head(names: []str) -> rig.Rig {
+    var b = rig.Builder.new(&testing.alloc, axes.HOME)
+    defer b.free()
+    let h = b.joint("head", -1, trs.Trs.still[f32]())
+    _ = b.joint("jaw", h, trs.Trs[f32] { at: [0.0, -0.05, 0.02], turn: quat.Quat.about([0.0 as f32, 1.0, 0.0], 0.5), size: [1.0; 3] })
+    loop n in names { _ = b.channel(n, 0.0) }
+    return b.finish(&testing.alloc) catch { panic("a head") }
+}
+test fn wrong(set: str) -> str {
+    let all = shapes(set, &testing.alloc) catch |e| { return match e { Unknown(s) => s _ => "?" } }
+    mem.free_array(&testing.alloc, all.ptr, all.len)
+    return ""
+}
+
+test fn refuses(r: *rig.Rig, all: []Expression) -> bool {
+    var f = Face.of(&testing.alloc, r, all) catch { return true }
+    f.free()
+    return false
+}
+
+test "names are known however a tool writes them, and a set that is wrong says where" {
+    loop w in ["eyeBlinkLeft", "EyeBlink_L", "blendShape1.eyeBlink_L", "eye_blink_left", "eyeBlink.L", "EYEBLINK-l"][..] { assert(alike(w, "eyeBlinkLeft")) }
+    assert(!alike("eyeBlink_R", "eyeBlinkLeft") && !alike("eyeBlink", "eyeBlinkLeft"))
+    assert(wrong("a jawOpen 1\nb jawOpn 0.5") == "jawOpn" && wrong("a jawOpen x") == "x" && wrong("a jawOpen") == "jawOpen" && wrong("a\nb") == "" && wrong(" a 1") == "a")
+    var all = try shapes(ARKIT, &testing.alloc)
+    defer mem.free_array(&testing.alloc, all.ptr, all.len)
+    assert(all.len == FINE)
+    loop i, s in all { loop k in 0..FINE { assert(s.of[k] == (if i == k { 1.0 } else { 0.0 })) } }
+    var few = try shapes(OCULUS, &testing.alloc)
+    defer mem.free_array(&testing.alloc, few.ptr, few.len)
+    assert(few.len == 15 && few[0].name == "sil" && few[14].name == "ou")
+}
+
+test "from the coarse to the fine and back each is itself, and both eyes shut are a blink" {
+    loop set in [VRM, OCULUS][..] {
+        var (there, back) = (try Map.new(&testing.alloc, set, ARKIT), try Map.new(&testing.alloc, ARKIT, set))
+        defer there.free()
+        defer back.free()
+        loop i, s in there.from {
+            var (a, fine, b) = ([0.0 as f32; 32], [0.0 as f32; FINE], [0.0 as f32; 32])
+            a[i] = 0.7
+            there.apply(a[..], fine[..])
+            loop k in 0..FINE { assert(math.abs(fine[k] - s.of[k] * 0.7) < 1e-5) }
+            back.apply(fine[..], b[..])
+            if s.name == "sil" || s.name == "neutral" { a[i] = 0.0 }
+            loop k in 0..there.from.len { assert(math.abs(a[k] - b[k]) < 0.002) }
+            var shown = [0.0 as f32; FINE]
+            there.apply(b[..], shown[..])
+            loop k in 0..FINE { assert(math.abs(shown[k] - fine[k]) < 0.005) }
+        }
+    }
+    // Whatever a camera gives, weights are weights.
+    var m = try Map.new(&testing.alloc, ARKIT, VRM)
+    defer m.free()
+    var (all, out) = ([1.0 as f32; FINE], [0.0 as f32; 18])
+    m.apply(all[..], out[..])
+    loop x in out[..] { assert(x >= 0.0 && x <= 1.0) }
+    // An "ah" is one for both.
+    var n = try Map.new(&testing.alloc, OCULUS, VRM)
+    defer n.free()
+    var w = [0.0 as f32; 15]
+    w[10] = 1.0
+    n.apply(w[..], out[..])
+    assert(out[5] > 0.99)
+}
+
+test "a rig shows what it has by its own names, and the rest by the finer shapes" {
+    var r = head(["mouthSmile_L", "mouthSmile_R", "Blink", "body"][..])
+    defer r.free()
+    let open = Move { joint: 1 as rig.Joint, by: trs.Trs[f32] { at: [0.0, 0.0, -0.01], turn: quat.Quat.about([1.0 as f32, 0.0, 0.0], 0.4), size: [1.0; 3] } }
+    var f = try Face.new(&testing.alloc, &r, VRM, open)
+    defer f.free()
+    var p = pose.Pose.new(&testing.alloc, &r)
+    defer p.free(&testing.alloc)
+    var w = [0.0 as f32; 18]
+    let at = fn(f: *Face, s: str) -> i64 {
+        let i = f.find(s)
+        return if i == null { -1 } else { i }
+    }
+    assert(at(&f, "happy") == 0 && f.shows(at(&f, "blink")) && !f.shows(at(&f, "blinkLeft")) && !f.shows(at(&f, "neutral")) && at(&f, "Oh") == 9)
+    w[0] = 0.5
+    w[at(&f, "blink")] = 1.5
+    w[at(&f, "aa")] = 1.0
+    p.channels[3] = 1.7
+    f.apply(w[..], &p)
+    assert(math.abs(p.channels[0] - 0.4) < 1e-6 && math.abs(p.channels[1] - 0.4) < 1e-6 && p.channels[2] == 1.0 && p.channels[3] == 1.7)
+    // The jaw by seven tenths, from as it stands.
+    let rest = rig.turn_of(r.rest, 1 as rig.Joint)
+    assert(math.abs(p.get(1 as rig.Joint).turn.angle(rest) - 0.28) < 1e-4)
+}
+
+test "one that shuts the eyes holds back the blink, and no region holds back itself" {
+    var r = head(["a", "b", "c"][..])
+    defer r.free()
+    let parts = [Part { channel: 0, much: 1.0 }, Part { channel: 1, much: 1.0 }, Part { channel: 2, much: 1.0 }]
+    var made = [
+        Expression { name: "grin", parts: parts[0..1], blink: Hold.Blend, mouth: Hold.Block }, Expression { name: "blink", parts: parts[1..2], region: Region.Blink, blink: Hold.Block },
+        Expression { name: "aa", parts: parts[2..3], region: Region.Mouth, whole: true },
+    ]
+    var f = try Face.of(&testing.alloc, &r, made[..])
+    defer f.free()
+    var p = pose.Pose.new(&testing.alloc, &r)
+    defer p.free(&testing.alloc)
+    f.apply([0.25 as f32, 1.0, 0.8][..], &p)
+    assert(p.channels[0] == 0.25 && p.channels[1] == 0.75 && p.channels[2] == 0.0)
+    p.rest(&r)
+    f.apply([0.0 as f32, 1.0, 0.6][..], &p)
+    assert(p.channels[1] == 1.0 && p.channels[2] == 1.0)
+    made[0].parts = [Part { channel: 7, much: 1.0 }][..]
+    assert(refuses(&r, made[..]))
+}

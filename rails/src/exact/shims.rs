@@ -586,12 +586,13 @@ impl Machine<'_> {
                 let w = name.ends_with('W');
                 let pattern = if w { self.wide(arg(0))? } else { self.narrow(arg(0))? };
                 let (dir, glob) = pattern.rsplit_once(['\\', '/']).map_or((".", pattern.as_str()), |(d, g)| (d, g));
-                let dir = if dir.is_empty() { "\\" } else { dir };
+                // The folder of `\*` and of `C:\*` is the root, and not the current folder of a drive.
+                let dir = &if dir.is_empty() || dir.ends_with(':') { format!("{dir}\\") } else { dir.to_string() };
                 match self.host.list(dir) {
                     Ok(list) => {
                         let mut found: Vec<(String, bool, u64)> = Vec::new();
                         // A folder other than a drive's root lists itself and its parent first.
-                        if self.host.resolve(dir).contains('\\') {
+                        if !self.host.is_root(dir) {
                             found.push((".".into(), true, 0));
                             found.push(("..".into(), true, 0));
                         }

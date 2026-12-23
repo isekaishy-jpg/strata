@@ -201,6 +201,8 @@ pub fn check(file: &Path, tests: bool) -> Result<Outcome, String> {
     }
     let file_of = |f: &TypedFn| f.file.clone();
     let mut surface: HashMap<String, Surface> = HashMap::new();
+    // A generic function's instances are one function of the file's.
+    let mut counted: HashSet<(String, String)> = HashSet::new();
     for f in &program.functions {
         if !own(&f.file) {
             continue;
@@ -208,7 +210,10 @@ pub fn check(file: &Path, tests: bool) -> Result<Outcome, String> {
         let sf = short(&file_of(f));
         dropped_values(&mut ctx, f, &sf);
         let mut scopes: Vec<HashSet<String>> = vec![f.params.iter().map(|(n, _)| n.clone()).collect()];
-        walk_block(&mut ctx, &f.body, &sf, 0, &mut scopes, surface.entry(sf.clone()).or_default());
+        let mut again = Surface::default();
+        let first = counted.insert((f.file.clone(), readable(&f.name)));
+        let sum = if first { surface.entry(sf.clone()).or_default() } else { &mut again };
+        walk_block(&mut ctx, &f.body, &sf, 0, &mut scopes, sum);
     }
     shared_globals(&mut ctx, &own);
     expected_panics(&mut ctx, &own);
@@ -389,10 +394,14 @@ fn uses_in_stmt(ctx: &Ctx, s: &TypedStmt, name: &str, sid: StructId, u: &mut Use
     }
 }
 
-/// Whether statement `s` can leave the function: a `return`, or an error passed on by `try`.
-fn leaves(s: &TypedStmt) -> bool {
-    if matches!(s, TypedStmt::Return(_)) {
-        return true;
+/// Whether statement `s` can leave the function: a `return`, or an error passed on by `try`. With
+/// `errors_free` an `errdefer` does what is owed where an error leaves, and those do not count.
+fn leaves(s: &TypedStmt, errors_free: bool) -> bool {
+    if let TypedStmt::Return(value) = s {
+        return !(errors_free && value.as_ref().is_some_and(|v| matches!(v.kind, TypedExprKind::Err(_))));
+    }
+    if errors_free {
+        return stmt_parts(s).1.into_iter().any(|b| b.stmts.iter().any(|s| leaves(s, true)));
     }
     let mut found = false;
     any_stmt(s, &mut |e| {
@@ -405,7 +414,7 @@ fn leaves(s: &TypedStmt) -> bool {
         return true;
     }
     let (_, bs) = stmt_parts(s);
-    bs.into_iter().any(|b| b.stmts.iter().any(leaves))
+    bs.into_iter().any(|b| b.stmts.iter().any(|s| leaves(s, false)))
 }
 
 /// Whether the call that makes a value is given an arena to make it in: `env.args(&arena)`,
@@ -455,6 +464,7 @@ fn dropped_values(ctx: &mut Ctx, f: &TypedFn, file: &str) {
             }
             let (mut deferred, mut freed, mut escaped) = (false, false, false);
             let mut left_at: Option<usize> = None;
+            let mut errors_free = false;
             for (j, later) in b.stmts.iter().enumerate().skip(i + 1) {
                 let mut u = Uses::default();
                 uses_in_stmt(ctx, later, name, *sid, &mut u);
@@ -463,16 +473,16 @@ fn dropped_values(ctx: &mut Ctx, f: &TypedFn, file: &str) {
                     break;
                 }
                 if u.freed {
-                    if matches!(later, TypedStmt::Defer(_)) {
-                        deferred = true;
-                    } else if !matches!(later, TypedStmt::ErrDefer(_)) {
-                        freed = true;
+                    match later {
+                        TypedStmt::Defer(_) => deferred = true,
+                        TypedStmt::ErrDefer(_) => errors_free = true,
+                        _ => freed = true,
                     }
                     if deferred || freed {
                         break;
                     }
                 }
-                if left_at.is_none() && leaves(later) {
+                if left_at.is_none() && leaves(later, errors_free) {
                     left_at = Some(line_of(b, j));
                 }
             }
@@ -675,7 +685,8 @@ fn shared_globals(ctx: &mut Ctx, own: &dyn Fn(&str) -> bool) {
         return;
     }
     let threaded = reach(p, &entries);
-    let lock_fns: HashSet<FnId> = p.functions.iter().filter(|f| readable(&f.name) == "Mutex.lock").map(|f| f.id).collect();
+    let takes = ["Mutex.lock", "Mutex.try_lock", "RwLock.lock", "RwLock.try_lock", "Once.begin"];
+    let lock_fns: HashSet<FnId> = p.functions.iter().filter(|f| takes.contains(&readable(&f.name).as_str())).map(|f| f.id).collect();
     // Writes in threaded code that takes no lock; reads anywhere else.
     let mut written: HashMap<usize, (String, usize, String)> = HashMap::new();
     let mut atomic: HashSet<usize> = HashSet::new();

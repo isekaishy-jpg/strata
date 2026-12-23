@@ -1,0 +1,185 @@
+//! What mends a pose after it is blended: a hand on a rail, feet on a slope, eyes on a ball. Each solver is a module of
+//! `solve/`; here is what they all work on and are given.
+//!
+//!     p.to_model(&r, &m)
+//!     var b = solve.Body { rig: &r, pose: &p, model: &m }
+//!     let miss = arm.solve(&b, &(solve.Goal { at: rail }), two_bone.How {})
+//!
+//! The pose and the model are both right after each solver, so the next sees what the last one did. A solver looks at its
+//! joints when it is made and not each frame, and allocates nothing after that.
+//!
+//! **Joints are turned through the turns, never by taking one from a matrix**, so a goal is met whatever scales, turns and
+//! mirrors stand above.
+
+use std.math
+use kit.math.quat
+use kit.math.trs
+use kit.anim.pose
+use kit.anim.rig
+
+up type SolveErr =
+    /// One of its joints is not under the one before; without a name where it is in no rig.
+    | NotUnder(str)
+    /// Two of its joints lie in one place, or a direction it was given has no length.
+    | NoLength(str)
+    /// The limb is straight at rest, and it was not said which way it bends.
+    | Straight(str)
+    /// Lists that go together are not of one length, or are empty.
+    | Uneven
+
+/// A pose being mended, and the same in the model. `Pose.to_model` is done before the first solver.
+up type Body = { rig: *rig.Rig, pose: *pose.Pose, model: *pose.Model }
+
+/// Where something is to be and how it is to be turned, in the model, and how much of either: 0 leaves it as the pose has it.
+up type Goal = { at: [3]f32 = [0.0; 3], turn: quat.Quat[f32] = quat.Quat[f32] { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }, place: f32 = 1.0, turned: f32 = 0.0 }
+
+up fn Body.at(b: *Body, j: rig.Joint) -> [3]f32 { return b.model.at[j as i64][3].xyz }
+up fn Body.turn_of(b: *Body, j: rig.Joint) -> quat.Quat[f32] { return b.model.turn[j as i64] }
+
+/// A joint as a goal, with its turn: a bone that a clip moves for a hand to follow.
+up fn Body.goal(b: *Body, j: rig.Joint, much: f32) -> Goal { return Goal { at: b.at(j), turn: b.turn_of(j), place: much, turned: much } }
+
+/// All of the model worked out from the pose again.
+up fn Body.renew(b: *Body) { b.pose.to_model(b.rig, b.model) }
+
+/// Turns a joint as given in the model, and what stands in it with it.
+up fn Body.put(b: *Body, j: rig.Joint, turn: quat.Quat[f32]) {
+    rig.put_turn(b.pose.joints, j, b.model.turn_in_parent(b.rig, j, turn))
+    b.model.refresh(b.rig, b.pose, j)
+}
+/// Turns a joint about where it is, by a turn of the model's space.
+up fn Body.turn(b: *Body, j: rig.Joint, by: quat.Quat[f32]) { b.put(j, by.mul(b.turn_of(j))) }
+
+/// Moves a joint to a place in the model, and what stands in it with it.
+up fn Body.move(b: *Body, j: rig.Joint, to: [3]f32) {
+    var own = b.pose.get(j)
+    own.at = b.model.place_in_parent(b.rig, j, to)
+    b.pose.set(j, own)
+    b.model.refresh(b.rig, b.pose, j)
+}
+
+/// The space that a joint is turned in: its parent's. What stands in it is stiff there, whatever is scaled above, so that is
+/// where a limb is worked out.
+up type Space = {
+    // The rows that take what is less `at` into it; how it is turned in the model, and which axes it mirrors.
+    into: [3][3]f32,
+    at: [3]f32,
+    turn: quat.Quat[f32],
+    flips: u8,
+}
+
+/// The space of a joint's parent; the model's own where there is none, or where it is scaled to nothing.
+up fn Body.space(b: *Body, j: rig.Joint) -> Space {
+    let p = b.rig.parent[j as i64] as i64
+    var s = Space { into: math.identity[f32, 3](), at: [0.0; 3], turn: quat.Quat.still[f32](), flips: 0 }
+    if p < 0 { return s }
+    let a = &b.model.at[p]
+    let (x, y, z) = (a[0].xyz, a[1].xyz, a[2].xyz)
+    let size = math.dot(x, math.cross(y, z))
+    if size == 0.0 { return s }
+    s.into = [math.cross(y, z) / size, math.cross(z, x) / size, math.cross(x, y) / size]
+    s.at = a[3].xyz
+    s.turn = b.model.turn[p]
+    if b.model.mirrored { s.flips = b.model.flips[p] }
+    return s
+}
+up fn Space.way(s: *Space, v: [3]f32) -> [3]f32 { return [math.dot(s.into[0], v), math.dot(s.into[1], v), math.dot(s.into[2], v)] }
+up fn Space.place(s: *Space, at: [3]f32) -> [3]f32 { return s.way(at - s.at) }
+/// How something that is turned so in the model is turned here.
+up fn Space.turned(s: *Space, turn: quat.Quat[f32]) -> quat.Quat[f32] {
+    let q = s.turn.conj().mul(turn)
+    return if s.flips != 0 { pose.mirrored(q, s.flips) } else { q }
+}
+/// How a joint is turned in its own parent, both as they are to be turned here.
+up fn Space.own(s: *Space, b: *Body, j: rig.Joint, above: quat.Quat[f32], turn: quat.Quat[f32]) -> quat.Quat[f32] {
+    let q = above.conj().mul(turn).normalize()
+    let p = b.rig.parent[j as i64] as i64
+    let flips = if b.model.mirrored && p >= 0 { b.model.flips[p] ^ s.flips } else { 0 as u8 }
+    return if flips != 0 { pose.mirrored(q, flips) } else { q }
+}
+
+/// How it is then turned here, when it is turned so in its own parent.
+up fn Space.under(s: *Space, b: *Body, j: rig.Joint, above: quat.Quat[f32], own: quat.Quat[f32]) -> quat.Quat[f32] {
+    let p = b.rig.parent[j as i64] as i64
+    let flips = if b.model.mirrored && p >= 0 { b.model.flips[p] ^ s.flips } else { 0 as u8 }
+    return above.mul(if flips != 0 { pose.mirrored(own, flips) } else { own })
+}
+
+/// Whether what is under `from` down to `to` turns as one piece in the space of `from`: no joint on the way is scaled unevenly.
+up fn Body.stiff(b: *Body, from: rig.Joint, to: rig.Joint) -> bool {
+    var j = to
+    loop j != from {
+        j = b.rig.parent[j as i64]
+        let e = &b.pose.joints[j as i64 / 8].size
+        let k = j as i64 % 8
+        if e[0][k] != e[1][k] || e[1][k] != e[2][k] { return false }
+    }
+    return true
+}
+
+/// `v` made one long; null where it has no length to speak of.
+up fn way(v: [3]f32) -> ?[3]f32 {
+    let long = math.norm(v)
+    return if long > 1e-12 && math.is_finite(long) { v / long } else { null }
+}
+/// What of `v` is square to `n`, one long.
+up fn square(v: [3]f32, n: [3]f32) -> [3]f32 { return v - n * math.dot(v, n) }
+
+/// Some way square to `n`.
+up fn across(n: [3]f32) -> [3]f32 {
+    let a = math.abs(n)
+    let v: [3]f32 = if a.x <= a.y && a.x <= a.z { [1.0, 0.0, 0.0] } else if a.y <= a.z { [0.0, 1.0, 0.0] } else { [0.0, 0.0, 1.0] }
+    return math.normalize(math.cross(n, v))
+}
+
+/// The turn that takes the way `from` to `to`, both one long, and what of `side` is square to the first to what of `onto` is
+/// square to the second. A hinge so stays a hinge. Neither side may lie along its way.
+up fn frame(from: [3]f32, side: [3]f32, to: [3]f32, onto: [3]f32) -> quat.Quat[f32] {
+    // Both ways, their sides and what is square to both, multiplied out: no angle is needed.
+    let (a, c) = (math.normalize(square(side, from)), math.normalize(square(onto, to)))
+    let (b, d) = (math.cross(from, a), math.cross(to, c))
+    return quat.Quat.from_matrix([to * from.x + c * a.x + d * b.x, to * from.y + c * a.y + d * b.y, to * from.z + c * a.z + d * b.z])
+}
+
+/// How far down, against `above`, the end of a limb must come that lies `v` from what it is to reach, for that to be within `reach` of it;
+/// or as far as brings it nearest.
+up fn lower[T](v: [3]T, above: [3]T, reach: T) -> T {
+    let over = math.dot(v, v) - reach * reach
+    if over <= 0.0 { return 0.0 }
+    let on = math.dot(v, above)
+    return math.max(if on * on > over { on - math.sqrt(on * on - over) } else { on }, 0.0)
+}
+
+/// Whether it is one of the rig's.
+up fn has(r: *rig.Rig, j: rig.Joint) -> bool { return j as i64 >= 0 && j as i64 < r.count() }
+
+/// The joints from `from` to `to`, both among them, put into `out` in order; how many there are, whether or not all found room.
+/// 0 where `to` is not under `from`.
+up fn between(r: *rig.Rig, from: rig.Joint, to: rig.Joint, out: []rig.Joint) -> i64 {
+    if !has(r, from) || !has(r, to) { return 0 }
+    var (n, j) = (1, to)
+    loop j != from {
+        j = r.parent[j as i64]
+        if j as i64 < 0 { return 0 }
+        n += 1
+    }
+    j = to
+    loop i in 0..n {
+        if n - 1 - i < out.len { out[n - 1 - i] = j }
+        j = r.parent[j as i64]
+    }
+    return n
+}
+
+/// Where a joint is and how it is turned in the model when the rig is at rest.
+up fn at_rest(r: *rig.Rig, j: rig.Joint) -> ([3]f32, quat.Quat[f32]) {
+    let own = rig.one(r.rest, j)
+    var (at, turn, p) = (own.at, own.turn, r.parent[j as i64] as i64)
+    loop p >= 0 {
+        let x = rig.one(r.rest, p as rig.Joint)
+        at = x.apply(at)
+        turn = x.turn.mul(pose.mirrored(turn, pose.flips_of(x.size)))
+        p = r.parent[p] as i64
+    }
+    return (at, turn.normalize())
+}

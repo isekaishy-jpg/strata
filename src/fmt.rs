@@ -1379,7 +1379,7 @@ impl Formatter {
 
     /// A pattern's number or character as the source spells it: `'+'` stays a character and
     /// `0x80` stays hex. A character is written from its byte, as one in an expression is.
-    fn fmt_pattern_value(&mut self, v: i64, span: Span) {
+    fn fmt_pattern_value(&mut self, v: i128, span: Span) {
         let text: String = self.src.get(span.start()..span.end()).unwrap_or("").chars().filter(|c| !c.is_whitespace()).collect();
         if text.starts_with('\'')
             && let Ok(byte) = u8::try_from(v)

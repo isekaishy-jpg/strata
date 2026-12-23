@@ -1,0 +1,228 @@
+//! What the tests of `kit.anim.solve` stand on: small rigs under any scale, shaken poses.
+
+use std.math
+use std.mem
+use std.rand
+use std.vec
+use kit.math.axes
+use kit.math.quat
+use kit.math.trs
+use kit.anim.pose
+use kit.anim.rig
+use kit.anim.solve
+
+/// How far the arm's middle is bent at rest.
+up let BEND: f32 = 0.3
+
+up type Stage = { rig: rig.Rig, pose: pose.Pose, model: pose.Model, alloc: mem.Allocator }
+
+up fn some(g: *rand.Rng) -> [3]f32 { return [g.next_f64() as f32 * 2.0 - 1.0, g.next_f64() as f32 * 2.0 - 1.0, g.next_f64() as f32 * 2.0 - 1.0] }
+
+up fn joint(at: [3]f32, turn: quat.Quat[f32], size: [3]f32) -> trs.Trs[f32] { return trs.Trs[f32] { at, turn, size } }
+
+up fn Stage.of(alloc: mem.Allocator, b: *rig.Builder) -> Stage {
+    let r = b.finish(alloc) catch { panic("a rig that should be right") }
+    b.free()
+    var s = Stage { rig: r, pose: pose.Pose.new(alloc, &r), model: pose.Model.new(alloc, &r), alloc }
+    s.pose.to_model(&s.rig, &s.model)
+    return s
+}
+up fn Stage.free(s: *Stage) {
+    s.pose.free(s.alloc)
+    s.model.free(s.alloc)
+    s.rig.free()
+}
+up fn Stage.body(s: *Stage) -> solve.Body { return solve.Body { rig: &s.rig, pose: &s.pose, model: &s.model } }
+
+/// A place in a joint's parent, in the model.
+up fn Stage.out(s: *Stage, j: rig.Joint, at: [3]f32) -> [3]f32 {
+    let m = &s.model.at[s.rig.parent[j as i64] as i64]
+    return m[0].xyz * at.x + m[1].xyz * at.y + m[2].xyz * at.z + m[3].xyz
+}
+
+/// Every joint turned from rest by up to `most` about each axis.
+up fn Stage.shake(s: *Stage, g: *rand.Rng, most: f32) {
+    s.pose.rest(&s.rig)
+    loop i in 1..s.rig.count() {
+        let j = i as rig.Joint
+        rig.put_turn(s.pose.joints, j, s.pose.get(j).turn.mul(quat.Quat.exp(some(g) * most)).normalize())
+    }
+}
+
+/// 0 a root that is turned and scaled by `size`, 1 a shoulder, 2 a joint within the upper arm, 3 an elbow bent by `BEND`, 4 a
+/// hand, 5 a finger. Each has its axes its own way.
+up fn Stage.arm(alloc: mem.Allocator, size: [3]f32) -> Stage {
+    var b = rig.Builder.new(alloc, axes.HOME)
+    let q = fn(x: f32, y: f32, z: f32) -> quat.Quat[f32] { return quat.Quat.exp([x, y, z]) }
+    let root = b.joint("root", -1, joint([0.1, 0.2, 0.3], q(1.2, 0.3, -0.4), size))
+    let shoulder = b.joint("shoulder", root, joint([0.2, 1.0, 0.1], q(0.4, -0.8, 0.9), [1.0; 3]))
+    // The upper arm goes 0.6 along x, the lower 0.5 along the elbow's x.
+    let part = b.joint("part", shoulder, joint([0.3, 0.0, 0.0], q(0.0, 0.0, 0.0), [1.0; 3]))
+    let elbow = b.joint("elbow", part, joint([0.3, 0.0, 0.0], q(0.0, 0.0, BEND), [1.0; 3]))
+    let hand = b.joint("hand", elbow, joint([0.5, 0.0, 0.0], q(0.3, 1.0, -0.2), [1.0; 3]))
+    _ = b.joint("finger", hand, joint([0.1, 0.02, 0.0], q(0.0, 0.2, 0.0), [1.0; 3]))
+    return Stage.of(alloc, &b)
+}
+
+/// A place in the model, as a joint's parent has it.
+up fn Stage.within(s: *Stage, j: rig.Joint, at: [3]f32) -> [3]f32 { return s.model.place_in_parent(&s.rig, j, at) }
+
+/// 0 a root scaled by `size`, and `n` joints on one another a tenth apart along y, each turned a little about it.
+up fn Stage.chain(alloc: mem.Allocator, n: i64, size: [3]f32) -> Stage {
+    var b = rig.Builder.new(alloc, axes.HOME)
+    var last = b.joint("root", -1, joint([0.1, 0.2, 0.3], quat.Quat.exp([1.2 as f32, 0.3, -0.4]), size))
+    loop i in 0..n {
+        last = b.joint("abcdefghijklmnopqrstuvwxyz"[i..i + 1], last, joint(if i == 0 { [0.2, 0.5, 0.0] } else { [0.0, 0.1, 0.0] }, quat.Quat.exp([0.0 as f32, 0.4, 0.0]), [1.0; 3]))
+    }
+    return Stage.of(alloc, &b)
+}
+
+/// 0 a root, 1 hips, then for the left and the right: a leg, a shin, a foot and a toe (2 to 5 and 6 to 9). A leg is 0.86 long
+/// and nearly straight.
+up fn Stage.legs(alloc: mem.Allocator) -> Stage {
+    var b = rig.Builder.new(alloc, axes.HOME)
+    let still = quat.Quat.still[f32]()
+    let root = b.joint("root", -1, joint([0.0; 3], still, [1.0; 3]))
+    let hips = b.joint("hips", root, joint([0.0, 0.94, 0.0], still, [1.0; 3]))
+    let names = [["leg_l", "shin_l", "foot_l", "toe_l"], ["leg_r", "shin_r", "foot_r", "toe_r"]]
+    loop i in 0..2 {
+        let side: f32 = if i == 0 { 0.1 } else { -0.1 }
+        let leg = b.joint(names[i][0], hips, joint([side, 0.0, 0.0], quat.Quat.exp([-0.1 as f32, 0.0, 0.0]), [1.0; 3]))
+        let shin = b.joint(names[i][1], leg, joint([0.0, -0.43, 0.0], quat.Quat.exp([0.2 as f32, 0.0, 0.0]), [1.0; 3]))
+        let foot = b.joint(names[i][2], shin, joint([0.0, -0.43, 0.0], quat.Quat.exp([-0.1 as f32, 0.0, 0.0]), [1.0; 3]))
+        _ = b.joint(names[i][3], foot, joint([0.0, -0.06, 0.13], still, [1.0; 3]))
+    }
+    return Stage.of(alloc, &b)
+}
+
+/// Two arms on a root scaled by `size`, 1 to 4 and 5 to 8, each as `arm`'s without its finger; 9 a helper in the first elbow,
+/// 10 a prop in the root; and one channel, `way`.
+up fn Stage.arms(alloc: mem.Allocator, size: [3]f32) -> Stage {
+    var b = rig.Builder.new(alloc, axes.HOME)
+    let q = fn(x: f32, y: f32, z: f32) -> quat.Quat[f32] { return quat.Quat.exp([x, y, z]) }
+    let root = b.joint("root", -1, joint([0.0; 3], q(0.0, 0.0, 0.0), size))
+    let names = [["a1", "a2", "a3", "a4"], ["b1", "b2", "b3", "b4"]]
+    var elbow = root
+    loop i in 0..2 {
+        let one = b.joint(names[i][0], root, joint([if i == 0 { 0.3 } else { -0.3 }, 1.0, 0.1], q(0.4, -0.8, 0.9), [1.0; 3]))
+        let two = b.joint(names[i][1], one, joint([0.3, 0.0, 0.0], q(0.0, 0.0, 0.0), [1.0; 3]))
+        let three = b.joint(names[i][2], two, joint([0.3, 0.0, 0.0], q(0.0, 0.0, BEND), [1.0; 3]))
+        _ = b.joint(names[i][3], three, joint([0.5, 0.0, 0.0], q(0.3, 0.1, -0.2), [1.0; 3]))
+        if i == 0 { elbow = three }
+    }
+    _ = b.joint("helper", elbow, joint([0.25, 0.0, 0.0], q(0.0, 0.0, 0.0), [1.0; 3]))
+    _ = b.joint("prop", root, joint([0.0, 0.5, 0.5], q(0.0, 0.0, 0.0), [1.0; 3]))
+    _ = b.channel("way", 0.0)
+    return Stage.of(alloc, &b)
+}
+
+/// The joints of `person`, by number.
+up let PEOPLE: [20]str = ["Hips", "Spine", "Chest", "Neck", "Head", "LeftShoulder", "LeftArm", "LeftForeArm", "LeftHand", "RightShoulder", "RightArm", "RightForeArm", "RightHand", "LeftUpLeg", "LeftLeg", "LeftFoot", "RightUpLeg", "RightLeg", "RightFoot", "LeftPouch"]
+let PARENTS: [20]i64 = [-1, 0, 1, 2, 3, 2, 5, 6, 7, 2, 9, 10, 11, 0, 13, 14, 0, 16, 17, 0]
+
+/// Where they stand, the left ones and the middle: arms out to the sides, slightly bent; `tall` and `wide` times as large as a
+/// person.
+fn stands(i: i64, tall: f32, wide: f32) -> [3]f32 {
+    let right = i >= 9 && i <= 12 || i >= 16 && i <= 18
+    let k = if i >= 9 && i <= 12 { i - 4 } else if i >= 16 && i <= 18 { i - 3 } else { i }
+    let p: [3]f32 = match k {
+        0 => [0.0, 0.95, 0.0] 1 => [0.0, 1.1, 0.0] 2 => [0.0, 1.3, 0.0] 3 => [0.0, 1.5, 0.0] 4 => [0.0, 1.6, 0.02]
+        5 => [0.05, 1.42, 0.0] 6 => [0.18, 1.42, 0.0] 7 => [0.45, 1.41, -0.02] 8 => [0.7, 1.41, 0.02]
+        13 => [0.1, 0.9, 0.0] 14 => [0.11, 0.5, 0.02] 15 => [0.11, 0.08, 0.0]
+        _ => [0.15, 0.9, 0.1]
+    }
+    return [if right { -p.x * wide } else { p.x * wide }, p.y * tall, p.z]
+}
+
+/// A person whose joints have each its own axes, by chance (`seed` 0: all as the model's).
+up fn Stage.person(alloc: mem.Allocator, seed: u64, tall: f32, wide: f32, held: axes.Axes) -> Stage {
+    var g = rand.Rng.new(seed)
+    var b = rig.Builder.new(alloc, axes.HOME)
+    var turns = [quat.Quat.still[f32](); 20]
+    loop i in 0..20 {
+        if seed != 0 { turns[i] = quat.Quat.exp(some(&g) * 2.0) }
+        let p = PARENTS[i]
+        let (over, above) = if p < 0 { ([0.0 as f32; 3], quat.Quat.still[f32]()) } else { (stands(p, tall, wide), turns[p]) }
+        _ = b.joint(PEOPLE[i], p, joint(above.conj().rotate(stands(i, tall, wide) - over), above.conj().mul(turns[i]).normalize(), [1.0; 3]))
+    }
+    _ = b.channel("blink_left", 0.0)
+    _ = b.channel("jaw", 0.0)
+    _ = b.channel("blink_right", 0.0)
+    var s = Stage.of(alloc, &b)
+    if held != axes.HOME {
+        let r = s.rig.into(held, alloc)
+        s.free()
+        s = Stage { rig: r, pose: pose.Pose.new(alloc, &r), model: pose.Model.new(alloc, &r), alloc }
+        s.pose.to_model(&s.rig, &s.model)
+    }
+    return s
+}
+
+/// A box as twelve triangles, its corners added to `points`.
+up fn put_box(points: *vec.Vec[[3]f32], triangles: *vec.Vec[[3]u32], lo: [3]f32, hi: [3]f32) {
+    let first = points.len as u32
+    loop i in 0..8 { points.push([if (i & 1) != 0 { hi.x } else { lo.x }, if (i & 2) != 0 { hi.y } else { lo.y }, if (i & 4) != 0 { hi.z } else { lo.z }]) }
+    let faces: [12][3]u32 = [[0, 2, 1], [1, 2, 3], [4, 5, 6], [5, 7, 6], [0, 1, 4], [1, 5, 4], [2, 6, 3], [3, 6, 7], [0, 4, 2], [2, 4, 6], [1, 3, 5], [3, 7, 5]]
+    loop f in faces[..] { triangles.push(f + first) }
+}
+
+/// A mesh made of tubes about bones, each point with the name of the one it was made about.
+up type Flesh = { points: vec.Vec[[3]f32], faces: vec.Vec[[3]u32], of: vec.Vec[str] }
+up fn Flesh.new(alloc: mem.Allocator) -> Flesh { return Flesh { points: vec.Vec.new[[3]f32](alloc), faces: vec.Vec.new[[3]u32](alloc), of: vec.Vec.new[str](alloc) } }
+
+/// A closed tube from `a` to `b`, as thick as said at each end, with rings about 2 cm apart of 16 points.
+up fn Flesh.tube(f: *Flesh, name: str, a: [3]f32, b: [3]f32, ra: f32, rb: f32) {
+    let way = math.normalize(b - a)
+    let side = solve.across(way)
+    let other = math.cross(way, side)
+    let rings = math.max(math.ceil(math.distance(a, b) / 0.02) as i64, 1) + 1
+    let first = f.points.len as u32
+    loop i in 0..rings {
+        let t = i as f32 / (rings - 1) as f32
+        loop k in 0..16 {
+            let (s, c) = math.sin_cos(k as f32 / 16.0 * 6.2831855)
+            f.points.push(a + (b - a) * t + (side * c + other * s) * (ra + (rb - ra) * t))
+            f.of.push(name)
+        }
+    }
+    let at = fn(i: i64, k: i64) -> u32 { return (i * 16 + k % 16) as u32 }
+    loop i in 0..rings - 1 {
+        loop k in 0..16 {
+            f.faces.push([at(i, k), at(i, k + 1), at(i + 1, k)] + first)
+            f.faces.push([at(i, k + 1), at(i + 1, k + 1), at(i + 1, k)] + first)
+        }
+    }
+    loop k in 1..15 {
+        f.faces.push([at(0, 0), at(0, k + 1), at(0, k)] + first)
+        f.faces.push([at(rings - 1, 0), at(rings - 1, k), at(rings - 1, k + 1)] + first)
+    }
+}
+
+/// Flesh for a person of `setup/template` as it stands, with VRM's names: a trunk, a neck and a head, arms and legs.
+up fn Flesh.person(f: *Flesh, r: *rig.Rig) {
+    let at = fn(r: *rig.Rig, name: str) -> [3]f32 {
+        let j = r.find(name)
+        if j == null { panic("a person has it") }
+        return solve.at_rest(r, j).0
+    }
+    f.tube("hips", at(r, "hips") - [0.0, 0.08, 0.0], at(r, "spine"), 0.13, 0.12)
+    f.tube("spine", at(r, "spine"), at(r, "chest"), 0.12, 0.12)
+    f.tube("chest", at(r, "chest"), at(r, "upperChest"), 0.12, 0.13)
+    f.tube("upperChest", at(r, "upperChest"), at(r, "neck"), 0.13, 0.06)
+    f.tube("neck", at(r, "neck"), at(r, "head"), 0.05, 0.05)
+    f.tube("head", at(r, "head"), at(r, "head") + [0.0, 0.2, 0.0], 0.09, 0.07)
+    loop side in 0..2 {
+        let names = if side == 0 { ["leftUpperArm", "leftLowerArm", "leftHand", "leftUpperLeg", "leftLowerLeg", "leftFoot", "leftToes"] } else { ["rightUpperArm", "rightLowerArm", "rightHand", "rightUpperLeg", "rightLowerLeg", "rightFoot", "rightToes"] }
+        let (arm, elbow, wrist) = (at(r, names[0]), at(r, names[1]), at(r, names[2]))
+        let shoulder = if side == 0 { "leftShoulder" } else { "rightShoulder" }
+        f.tube(shoulder, at(r, shoulder), arm, 0.06, 0.05)
+        f.tube(names[0], arm, elbow, 0.045, 0.04)
+        f.tube(names[1], elbow, wrist, 0.04, 0.03)
+        f.tube(names[2], wrist, wrist + math.normalize(wrist - elbow) * 0.17, 0.03, 0.02)
+        let (leg, knee, ankle, toe) = (at(r, names[3]), at(r, names[4]), at(r, names[5]), at(r, names[6]))
+        f.tube(names[3], leg, knee, 0.08, 0.055)
+        f.tube(names[4], knee, ankle, 0.055, 0.04)
+        f.tube(names[5], ankle - [0.0, 0.02, 0.03], toe + [0.0, 0.015, 0.0], 0.04, 0.03)
+        f.tube(names[6], toe + [0.0, 0.015, 0.0], toe + [0.0, 0.01, 0.07], 0.03, 0.02)
+    }
+}

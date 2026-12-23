@@ -93,4 +93,4 @@ Browse [all examples](examples/), the [standard library](std/) or the [kits](kit
 | Use a kit | [What each kit holds](REFERENCE.md#8-first-party-kits-kit) · [Instruments](docs/instruments.md) · [Performer sources](docs/performer.md) · [Production](docs/studio.md) |
 | Explore the compiler | [Compiler source](src/) · [Compiler examples in Strata](docs/compiler-examples.md) · [How the tooling is built](docs/tooling.md) · [Graphs, not built](docs/graphs.md) |
 
-To work on the compiler, run `cargo test --release` from the repository root. See the [roadmap](ROADMAP.md) and [bug log](BUGS.md) for ongoing work and known issues.
+To work on the compiler, run `cargo test --release` from the repository root: it covers the compiler, the language and `std`. The kits have tests of their own: run `strata test --both` in `kit`, or `strata test --profile audio` there for one area ([toolchain guide](docs/toolchain.md)). See the [roadmap](ROADMAP.md) and [bug log](BUGS.md) for ongoing work and known issues.

@@ -1,0 +1,187 @@
+//! Two subjects at two places of the screen, worked out and not searched for: a talk, a duel, an opponent one is locked on
+//! to. The camera is always level.
+//!
+//!     // From the side, one a third from the left, the other a third from the right:
+//!     let p = pair.seen(of, a, b, [0.33, 0.45], [0.67, 0.45], -math.PI / 2.0, wide)
+//!     // From behind the one, the other beyond:
+//!     let q = lock.step(of, hero, foe, wide, dt)
+//!
+//! Places on the screen are parts of its width and height, from the left and from the top.
+
+use std.math
+use kit.math.angle
+use kit.math.spring
+use kit.camera.pose
+
+fn slope(e: [4]f64, at: [2]f64) -> [2]f64 { return [e[0] + (e[1] - e[0]) * at.x, e[3] - (e[3] - e[2]) * at.y] }
+
+// How the way from a to b goes to the right, up and ahead, counted from the world's own.
+fn way(p: *pose.Pose, a: [3]f64, b: [3]f64) -> [3]f64 {
+    let d = b - a
+    return [math.dot(d, p.axes.right.unit[f64]()), math.dot(d, p.axes.above.unit[f64]()), math.dot(d, p.axes.ahead.unit[f64]())]
+}
+
+// The two depths at which `d.x` is had, and `far2` is the square of the rest: the roots of a square. For each: depth of a, of b.
+fn depths(a: [2]f64, b: [2]f64, dx: f64, far2: f64) -> ?[2][2]f64 {
+    // zb b.x - za a.x = dx: the one with the larger factor by the other, `z = m + n t`.
+    let by_a = math.abs(b.x) >= math.abs(a.x)
+    let (own, other) = (if by_a { b.x } else { -a.x }, if by_a { -a.x } else { b.x })
+    if math.abs(own) < 1e-9 { return null }
+    let (m, n) = (dx / own, -other / own)
+    // With t for the other depth, up and ahead of the way are lines in it.
+    let (za, zb) = if by_a { ([0.0, 1.0], [m, n]) } else { ([m, n], [0.0, 1.0]) }
+    let up_way = zb * b.y - za * a.y
+    let on = zb - za
+    let (q2, q1, q0) = (up_way.y * up_way.y + on.y * on.y, up_way.x * up_way.y + on.x * on.y, up_way.x * up_way.x + on.x * on.x - far2)
+    let root = q1 * q1 - q2 * q0
+    if !(q2 > 0.0) || !(root >= 0.0) { return null }
+    let r = math.sqrt(root)
+    let (s, t) = ((-q1 - r) / q2, (-q1 + r) / q2)
+    return [[za.x + za.y * s, zb.x + zb.y * s], [za.x + za.y * t, zb.x + zb.y * t]]
+}
+
+// How far up it looks if what is `up_way` above and `on` ahead for it is `high` above for the world; the one nearer to level.
+fn tipped(up_way: f64, on: f64, high: f64) -> f64 {
+    let far = math.hypot(up_way, on)
+    if !(far > 0.0) { return 0.0 }
+    let (s, t) = (math.asin(math.clamp(high / far, -1.0, 1.0)), math.atan2(up_way, on))
+    let (p, q) = (angle.wrap(s - t), angle.wrap(math.PI - s - t))
+    return if math.abs(p) <= math.abs(q) { p } else { q }
+}
+
+/// `of` where `a` is seen at `at_a` and `b` at `at_b`, looking `round` to the right of the way from `a` to `b`: 0 along it, half
+/// a turn back, and between them from the one side or the other. Null where no level camera sees them so from there.
+/// Its `reach` is to the middle of the two.
+up fn seen(of: pose.Pose, a: [3]f64, b: [3]f64, at_a: [2]f64, at_b: [2]f64, round: f64, wide: f64) -> ?pose.Pose {
+    let e = of.lens.edges(wide)
+    let (sa, sb) = (slope(e, at_a), slope(e, at_b))
+    let d = way(&of, a, b)
+    if !(math.dot(d, d) > 0.0) || !math.all(math.is_finite(d)) { return null }
+    let side = math.atan2(d.x, d.z) + round
+    let (s, c) = math.sin_cos(side)
+    // The way as one has it who looks along `side`, level.
+    let (dx, dz) = (d.x * c - d.z * s, d.x * s + d.z * c)
+    let two = depths(sa, sb, dx, d.y * d.y + dz * dz)
+    if two == null { return null }
+    var best: ?pose.Pose = null
+    var least = math.INF
+    loop z in two[..] {
+        if !(z.x > 0.0 && z.y > 0.0) { continue }
+        let (up_way, on) = (z.y * sb.y - z.x * sa.y, z.y - z.x)
+        // Both its height and its depth must come out, so it is told by both.
+        let high = angle.wrap(math.atan2(d.y, dz) - math.atan2(up_way, on))
+        if math.abs(high) > math.PI * 0.5 || math.abs(high) >= least { continue }
+        least = math.abs(high)
+        var p = of
+        p.turn = of.axes.aim(side, high, 0.0)
+        p.at = a - p.step([sa.x * z.x, sa.y * z.x, z.x])
+        p.reach = (z.x + z.y) * 0.5
+        best = p
+    }
+    return best
+}
+
+/// From behind one and past them to another: over the shoulder of a player at the opponent they are locked on to.
+up type Lock = {
+    /// Where the one in front is on the screen, and the one beyond.
+    near_at: [2]f64 = [0.38, 0.62],
+    far_at: [2]f64 = [0.56, 0.4],
+    /// How far ahead of the eye the one in front is.
+    far: f64 = 3.5,
+    /// Seconds in which half of a turn is made; and the distance between the two, along the ground, below which it is made ever
+    /// more slowly, so that the camera does not whirl round as they pass each other.
+    half_life: f64 = 0.08,
+    close: f64 = 2.5,
+    // The way to the one beyond: its angles to the side and up.
+    along: [2]f64 = [0.0; 2],
+    begun: bool = false,
+}
+
+up fn Lock.cut(l: *Lock) { l.begun = false }
+
+/// `dt` later: `of` behind `near` with `beyond` in sight. The one in front is always where `near_at` says; the other is, but for
+/// the softness, and for one so near that no camera could have both.
+up fn Lock.step(l: *Lock, of: pose.Pose, near: [3]f64, beyond: [3]f64, wide: f64, dt: f64) -> pose.Pose {
+    let d = way(&of, near, beyond)
+    let flat = math.hypot(d.x, d.z)
+    if !math.is_finite(flat + d.y) { return of }
+    let to = [if flat > 0.0 { math.atan2(d.x, d.z) } else { l.along.x }, math.atan2(d.y, math.max(flat, l.close))]
+    if !l.begun { l.along = to l.begun = true } else if dt > 0.0 {
+        let slow = math.max(1.0, l.close / math.max(flat, 1e-6))
+        let left = [angle.wrap(l.along.x - to.x), l.along.y - to.y]
+        let h = l.half_life * slow * slow
+        l.along = [angle.wrap(to.x + spring.damp(left.x, 0.0, h, dt)), to.y + spring.damp(left.y, 0.0, h, dt)]
+    }
+    let e = of.lens.edges(wide)
+    let (sa, sb) = (slope(e, l.near_at), slope(e, l.far_at))
+    let gap = math.max(math.hypot(flat, d.y), l.close)
+    // The depth of the one beyond, so that the two are `gap` apart: again the root of a square.
+    let (ca, cb) = ([sa.x, sa.y, 1.0] * l.far, [sb.x, sb.y, 1.0])
+    let (q2, q1, q0) = (math.dot(cb, cb), -math.dot(ca, cb), math.dot(ca, ca) - gap * gap)
+    let zb = (-q1 + math.sqrt(math.max(0.0, q1 * q1 - q2 * q0))) / q2
+    let v = cb * zb - ca
+    let high = tipped(v.y, v.z, math.sin(l.along.y) * math.norm(v))
+    let (s, c) = math.sin_cos(high)
+    var p = of
+    p.turn = of.axes.aim(l.along.x - math.atan2(v.x, v.z * c - v.y * s), high, 0.0)
+    p.at = near - p.step(ca)
+    p.reach = l.far
+    return p
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+test use kit.math.axes
+test let WIDE = 1.7777777777777777
+
+test fn where(p: *pose.Pose, place: [3]f64) -> [2]f64 {
+    let q = p.on_screen(place, [WIDE, 1.0])
+    if q == null { panic("behind") }
+    return [q.x / WIDE, q.y]
+}
+
+test "two at two places, level, wherever there is such a view, in every convention" {
+    var g = rand.Rng.new(9)
+    var found = 0
+    loop i in 0..2000 {
+        let of = pose.Pose { axes: [axes.GLTF, axes.UNITY, axes.UNREAL, axes.BLENDER][i % 4] }
+        let to = axes.change(axes.HOME, of.axes)
+        let a = to.place([g.next_f64(), 1.2 + g.next_f64() * 0.6, g.next_f64()])
+        let b = to.place([2.0 + g.next_f64() * 3.0, 1.2 + g.next_f64() * 0.6, g.next_f64() * 2.0])
+        // From a side on which the first is on the left.
+        let is = seen(of, a, b, [0.3, 0.4], [0.7, 0.45], -0.4 - g.next_f64() * 2.0, WIDE)
+        if is == null { continue }
+        let p: pose.Pose = is
+        found += 1
+        assert(math.distance(where(&p, a), [0.3, 0.4]) < 1e-9 && math.distance(where(&p, b), [0.7, 0.45]) < 1e-9)
+        assert(math.abs(math.dot(p.right(), of.axes.above.unit[f64]())) < 1e-14 && math.dot(p.above(), of.axes.above.unit[f64]()) > 0.0)
+    }
+    assert(found > 1800)
+    // From the other side the first cannot be on the left.
+    assert(seen(pose.Pose {}, [0.0; 3], [3.0, 0.0, 0.0], [0.3, 0.5], [0.7, 0.5], math.PI / 2.0, WIDE) == null)
+    assert(seen(pose.Pose {}, [0.0; 3], [0.0; 3], [0.3, 0.5], [0.7, 0.5], 1.0, WIDE) == null)
+}
+
+test "over the shoulder, and no whirl as they pass" {
+    var l = Lock {}
+    let of = pose.Pose {}
+    let p = l.step(of, [0.0; 3], [1.0, 2.0, 9.0], WIDE, 0.01)
+    assert(math.distance(where(&p, [0.0; 3]), l.near_at) < 1e-12 && math.distance(where(&p, [1.0, 2.0, 9.0]), l.far_at) < 1e-9)
+    assert(math.abs(math.dot(p.right(), [0.0, 1.0, 0.0])) < 1e-15)
+    // The foe runs past at 6 m/s, a hand's breadth off.
+    var last = p
+    var most = 0.0
+    loop i in 0..600 {
+        let foe = [0.1, 0.0, 9.0 - i as f64 * 0.05]
+        let q = l.step(of, [0.0; 3], foe, WIDE, 1.0 / 120.0)
+        most = math.max(most, q.turn.angle(last.turn) * 120.0)
+        assert(q.sound() && math.distance(where(&q, [0.0; 3]), l.near_at) < 1e-9)
+        last = q
+    }
+    // By itself the way to the foe turns at 60 radians a second.
+    assert(most < 10.0)
+    assert(l.step(of, [math.NAN; 3], [0.0; 3], WIDE, 0.01) == of && l.step(of, [0.0; 3], [0.0; 3], WIDE, 0.01).sound())
+}

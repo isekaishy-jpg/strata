@@ -1,0 +1,466 @@
+//! Feet that stand where they stand: on slopes, on steps, on what moves and turns.
+//!
+//!     var feet = try foot.Feet.new(alloc, &r, hips, [left, right][..])
+//!     // Each frame, after the pose and its model:
+//!     feet.asks(&b, stand, rays[..])                 // a line for each foot, in the world
+//!     // The program casts them in its own physics, and says what each met:
+//!     hits[0] = foot.Hit { at, normal, on: platform }
+//!     feet.solve(&b, stand, hits[..], foot.How {}, dt)
+//!
+//! `stand` is where the character is in the world: its model's place, turn and size. The rig stands on height 0 of its model.
+//!
+//! While a foot is planted its sole does not move on what it stands on, wherever the clip and the character take it: the heel,
+//! or, as the foot rolls on, the toe. When it is planted is known from the clip (`Foot.say`, from a mark with a length or a
+//! channel); where that says nothing, from how low and how slow the foot is. Taking hold and letting go never jump: what a foot
+//! is off by dies away.
+
+use std.math
+use std.mem
+use kit.math.quat
+use kit.math.shape
+use kit.math.spring
+use kit.math.trs
+use kit.anim.rig
+use kit.anim.solve
+use kit.anim.solve.two_bone
+
+/// The joints of a leg, `end` being the ankle; `toe` is the ball of the foot, and -1 where there is none.
+up type Leg = { root: rig.Joint, middle: rig.Joint, end: rig.Joint, toe: rig.Joint = -1 as rig.Joint, bends: [3]f32 = [0.0; 3] }
+
+/// What a clip says of a foot.
+up type Say: u8 = | Nothing | Down | Lifted
+
+/// What the line of a foot met: where, the way out of it, and what that belongs to, by its place in the world now and a number
+/// of its own. A foot is carried by it.
+up type Hit = {
+    at: [3]f64,
+    normal: [3]f64,
+    on: trs.Trs[f64] = trs.Trs[f64] { at: [0.0; 3], turn: quat.Quat[f64] { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }, size: [1.0; 3] },
+    key: u64 = 0,
+}
+
+up type How = {
+    weight: f32 = 1.0,
+    /// How long until half is gone of what a foot is off by when it takes hold or lets go; of the ground's rise under a lifted
+    /// foot; and of how far the hips come down.
+    settle: f64 = 0.05,
+    rise: f64 = 0.05,
+    sink: f64 = 0.08,
+    /// How far a planted foot may be from where the clip has it, in lengths of the leg, and turned from it, in radians, before
+    /// it steps over.
+    most: f64 = 0.4,
+    turn: f64 = 0.8,
+    /// How far a foot tilts to the ground, in radians.
+    tilt: f64 = 0.6,
+    /// Where nothing is said of it, a foot lower than this and slower is planted: in lengths of the leg, and those a second.
+    low: f64 = 0.06,
+    slow: f64 = 0.35,
+    /// How far above and below its foot a line reaches, in lengths of the leg.
+    above: f64 = 0.5,
+    below: f64 = 0.6,
+}
+
+up type Foot = {
+    bone: two_bone.TwoBone,
+    toe: rig.Joint,
+    /// The heel and the toe on the ground, from the ankle in its own axes.
+    sole: [2][3]f32,
+    /// Which way it points, in the same axes.
+    ahead: [3]f32,
+    /// How long the leg is, stretched out.
+    long: f32,
+    /// What the clip says, set by the program before each `solve`.
+    say: Say = Say.Nothing,
+    /// Whether it is planted, on its toe or its heel; and whether in the last step it was let go because it was too far away.
+    planted: bool = false,
+    on_toe: bool = false,
+    slipped: bool = false,
+    /// How far the ankle was from where it was to be, in the model, for the leg being too short.
+    miss: f32 = 0.0,
+    // Where the ankle is to be, in the model.
+    goal: solve.Goal = solve.Goal {},
+    // The still point and the way of the foot, as what it stands on has them; and that.
+    held: [3]f64 = [0.0; 3],
+    way: [3]f64 = [0.0; 3],
+    key: u64 = 0,
+    last_held: [3]f64 = [0.0; 3],
+    // What it is off by: its place, and about which axis and how far it is turned.
+    off: spring.Spring[[3]f64] = spring.Spring[[3]f64] { at: [0.0; 3], speed: [0.0; 3], goal: [0.0; 3] },
+    turned: spring.Spring[[3]f64] = spring.Spring[[3]f64] { at: [0.0; 3], speed: [0.0; 3], goal: [0.0; 3] },
+    // The ground under it above the character's, and its tilt.
+    rise: spring.Spring[f64] = spring.Spring[f64] { at: 0.0, speed: 0.0, goal: 0.0 },
+    tilt: spring.Spring[[3]f64] = spring.Spring[[3]f64] { at: [0.0; 3], speed: [0.0; 3], goal: [0.0; 3] },
+    // Where the clip had both points in the world, to know how fast they go.
+    was: [2][3]f64 = [[0.0; 3]; 2],
+}
+
+up type Feet = {
+    feet: []Foot,
+    hips: rig.Joint,
+    // How far down the hips are, in the world; and whether anything came before.
+    down: spring.Spring[f64] = spring.Spring[f64] { at: 0.0, speed: 0.0, goal: 0.0 },
+    begun: bool = false,
+}
+
+up fn Feet.new(alloc: mem.Allocator, r: *rig.Rig, hips: rig.Joint, legs: []Leg) -> Feet ! solve.SolveErr {
+    if !solve.has(r, hips) { return err(solve.SolveErr.NotUnder("")) }
+    var feet = mem.alloc_array[Foot](alloc, legs.len)[0..legs.len]
+    let above = r.axes.above.unit[f32]()
+    loop i, l in legs {
+        let bone = two_bone.TwoBone.new(r, two_bone.Limb { root: l.root, middle: l.middle, end: l.end, bends: l.bends }) catch |e| {
+            mem.free_array(alloc, feet.ptr, legs.len)
+            return err(e)
+        }
+        if l.root == hips || !r.under(l.root, hips) {
+            mem.free_array(alloc, feet.ptr, legs.len)
+            return err(solve.SolveErr.NotUnder(r.names[l.root as i64]))
+        }
+        let (ankle, turn) = solve.at_rest(r, l.end)
+        let (root, _) = solve.at_rest(r, l.root)
+        let (middle, _) = solve.at_rest(r, l.middle)
+        let under = ankle - above * math.dot(ankle, above)
+        var sole = [under - ankle, under - ankle]
+        if l.toe as i64 >= 0 {
+            let (toe, _) = solve.at_rest(r, l.toe)
+            sole[1] = toe - above * math.dot(toe, above) - ankle
+            // The heel is as far behind the ankle as a third of the way to the ball.
+            sole[0] = under - ankle - solve.square(toe - ankle, above) * 0.33
+        }
+        feet[i] = Foot { bone, toe: l.toe, sole: [turn.conj().rotate(sole[0]), turn.conj().rotate(sole[1])], ahead: turn.conj().rotate(r.axes.ahead.unit[f32]()), long: math.distance(root, middle) + math.distance(middle, ankle) }
+    }
+    return ok(Feet { feet, hips })
+}
+up fn Feet.free(f: *Feet, alloc: mem.Allocator) { mem.free_array(alloc, f.feet.ptr, f.feet.len) }
+
+/// Forgets what came before: after a cut or a leap to another place.
+up fn Feet.reset(f: *Feet) {
+    f.begun = false
+    loop i in 0..f.feet.len { f.feet[i].planted = false }
+}
+
+fn wide(v: [3]f32) -> [3]f64 { return [v.x as f64, v.y as f64, v.z as f64] }
+fn near(v: [3]f64) -> [3]f32 { return [v.x as f32, v.y as f32, v.z as f32] }
+fn wide_turn(q: quat.Quat[f32]) -> quat.Quat[f64] { return quat.Quat[f64] { x: q.x as f64, y: q.y as f64, z: q.z as f64, w: q.w as f64 } }
+fn flat(v: [3]f64, n: [3]f64) -> [3]f64 { return v - n * math.dot(v, n) }
+
+// The heel or the toe in the world, as the pose has it.
+fn Foot.point(t: *Foot, b: *solve.Body, stand: trs.Trs[f64], toe: bool) -> [3]f64 {
+    let j = t.bone.limb.end
+    return stand.apply(wide(b.at(j) + b.turn_of(j).rotate(if toe { t.sole[1] } else { t.sole[0] })))
+}
+
+/// The line to cast for each foot, in the world, from above it to below: a planted one's where it stands and a lifted one's
+/// where the clip has it.
+up fn Feet.asks(f: *Feet, b: *solve.Body, stand: trs.Trs[f64], how: How, out: []shape.Line[f64, 3]) {
+    let above = stand.turn.rotate(b.rig.axes.above.unit[f64]())
+    loop i in 0..f.feet.len {
+        let t = &f.feet[i]
+        let mid = (t.point(b, stand, false) + t.point(b, stand, true)) * 0.5
+        let long = t.long as f64 * stand.size.y
+        let at = if t.planted { t.last_held } else { flat(mid - stand.at, above) + stand.at }
+        out[i] = shape.Line[f64, 3] { from: at + above * (long * how.above), to: at - above * (long * how.below) }
+    }
+}
+
+// A foot in the world: its ankle and how it is turned.
+type Stance = { at: [3]f64, turn: quat.Quat[f64] }
+
+// What a step knows of a foot: the clip's stance and sole points, which way is up, the tilt it has, and what is under it.
+type Now = { clip: Stance, points: [2][3]f64, above: [3]f64, lift: f64, tilt: quat.Quat[f64], ground: Hit }
+
+// The way it points along the ground, one long.
+fn Foot.heading(t: *Foot, turn: quat.Quat[f64], above: [3]f64) -> [3]f64 {
+    let v = flat(turn.rotate(wide(t.ahead)), above)
+    return v / math.max(math.norm(v), 1e-9)
+}
+
+// Where the clip has it, on the ground that is there.
+fn lifted(n: *Now) -> Stance {
+    let mid = (n.points[0] + n.points[1]) * 0.5
+    return Stance { at: mid + n.above * n.lift + n.tilt.rotate(n.clip.at - mid), turn: n.tilt.mul(n.clip.turn) }
+}
+
+// How it is turned about the way up to point as it did when it was planted.
+fn Foot.back(t: *Foot, n: *Now) -> f64 {
+    let (is, was) = (t.heading(n.clip.turn, n.above), n.ground.on.turn.rotate(t.way))
+    return math.atan2(math.dot(math.cross(is, was), n.above), math.dot(is, was))
+}
+
+// Where it is with its still point held: rolled as the clip rolls it.
+fn Foot.stood(t: *Foot, n: *Now) -> Stance {
+    let by = n.tilt.mul(quat.Quat.about(n.above, t.back(n)))
+    let still = n.points[if t.on_toe { 1 } else { 0 }]
+    return Stance { at: n.ground.on.apply(t.held) - by.rotate(still - n.clip.at), turn: by.mul(n.clip.turn) }
+}
+
+// Takes hold where the foot is when it stands so.
+fn Foot.plant(t: *Foot, n: *Now, so: Stance, toe: bool) {
+    let by = so.turn.mul(n.clip.turn.conj())
+    var p = so.at + by.rotate(n.points[if toe { 1 } else { 0 }] - n.clip.at)
+    // Down onto the ground.
+    let steep = math.dot(n.above, n.ground.normal)
+    if steep > 0.05 { p = p - n.above * (math.dot(p - n.ground.at, n.ground.normal) / steep) }
+    t.planted = true
+    t.on_toe = toe
+    t.key = n.ground.key
+    t.held = n.ground.on.undo(p)
+    t.way = n.ground.on.turn.conj().rotate(t.heading(so.turn, n.above))
+}
+
+/// Puts the feet where they are to be, the hips as far down as the lowest needs, and the legs between. `hits` are what the
+/// lines met, null for one that met nothing.
+up fn Feet.solve(f: *Feet, b: *solve.Body, stand: trs.Trs[f64], hits: []?Hit, how: How, dt: f64) {
+    let above = stand.turn.rotate(b.rig.axes.above.unit[f64]())
+    let zero = [0.0; 3]
+    var (need, must) = (0.0, 0.0)
+    loop i in 0..f.feet.len {
+        let t = &f.feet[i]
+        let long = t.long as f64 * stand.size.y
+        let end = t.bone.limb.end
+        let points = [t.point(b, stand, false), t.point(b, stand, true)]
+        let high = [math.dot(points[0] - stand.at, above), math.dot(points[1] - stand.at, above)]
+        let least = math.min(high[0], high[1])
+        let hit = hits[i]
+        let ground = if hit != null { hit } else { Hit { at: stand.at, normal: above } }
+
+        // The ground, softly, since a line may pass over an edge.
+        let lift = if hit != null { math.dot(ground.at - stand.at, above) } else { 0.0 }
+        let to_ground = quat.Quat.between(above, ground.normal).log()
+        let steep = math.norm(to_ground)
+        let nearly = math.clamp(1.0 - least / (0.25 * long), 0.0, 1.0)
+        let tilt = to_ground * (nearly * (if steep > how.tilt { how.tilt / steep } else { 1.0 }))
+        if !f.begun {
+            t.rise = spring.Spring.at_rest(lift)
+            t.tilt = spring.Spring.at_rest(tilt)
+            t.off = spring.Spring.at_rest(zero)
+            t.turned = spring.Spring.at_rest(zero)
+        }
+        _ = t.rise.step(lift, spring.Soft { half_life: how.rise }, dt)
+        _ = t.tilt.step(tilt, spring.Soft { half_life: how.rise }, dt)
+        _ = t.off.step(zero, spring.Soft { half_life: how.settle }, dt)
+        _ = t.turned.step(zero, spring.Soft { half_life: how.settle }, dt)
+        var n = Now {
+            clip: Stance { at: stand.apply(wide(b.at(end))), turn: stand.turn.mul(wide_turn(b.turn_of(end))) }, points, above, lift: t.rise.at,
+            tilt: quat.Quat.exp(t.tilt.at), ground,
+        }
+
+        // Whether it is to stand.
+        let slack = if t.planted { 1.5 } else { 1.0 }
+        let low = if high[1] < high[0] { 1 } else { 0 }
+        let slow = !f.begun || !(dt > 0.0) || math.distance(points[low], t.was[low]) < how.slow * slack * long * dt
+        let down = hit != null && match t.say { Down => true Lifted => false Nothing => least < how.low * slack * long && slow }
+
+        // As it was going to be shown; and then, if that changes, as it is to be from now on and what it is off by.
+        let was = if t.planted { t.stood(&n) } else { lifted(&n) }
+        let shown = Stance { at: was.at + t.off.at, turn: quat.Quat.exp(t.turned.at).mul(was.turn).normalize() }
+        var changed = false
+        t.slipped = false
+        // The other end of the sole is the still one once it is clearly lower.
+        let toe = if t.planted && math.abs(high[1] - high[0]) < 0.01 * long { t.on_toe } else { high[1] < high[0] }
+        if t.planted {
+            let there = lifted(&n)
+            let still = there.at + n.tilt.rotate(points[if t.on_toe { 1 } else { 0 }] - n.clip.at)
+            let away = flat(ground.on.apply(t.held) - still, above)
+            if !down {
+                t.planted = false
+                changed = true
+            } else if t.key != ground.key || math.norm(away) > how.most * long || math.abs(t.back(&n)) > how.turn {
+                t.slipped = t.key == ground.key
+                t.plant(&n, there, toe)
+                changed = true
+            } else if toe != t.on_toe { t.plant(&n, was, toe) }
+        } else if down {
+            // Where it is seen, if that is where it is meant to be, so that it does not slide at all.
+            t.plant(&n, if math.norm(t.off.at) < 0.1 * long { shown } else { was }, toe)
+            changed = true
+        }
+        let to = if t.planted { t.stood(&n) } else { lifted(&n) }
+        if changed && f.begun {
+            t.off = spring.Spring.at_rest(shown.at - to.at)
+            t.turned = spring.Spring.at_rest(shown.turn.mul(to.turn.conj()).normalize().log())
+        }
+        let now = Stance { at: to.at + t.off.at, turn: quat.Quat.exp(t.turned.at).mul(to.turn).normalize() }
+        if t.planted { t.last_held = ground.on.apply(t.held) }
+        t.was = points
+        let turn = stand.turn.conj().mul(now.turn).normalize()
+        t.goal = solve.Goal { at: near(stand.undo(now.at)), turn: quat.Quat[f32] { x: turn.x as f32, y: turn.y as f32, z: turn.z as f32, w: turn.w as f32 }, place: how.weight, turned: how.weight }
+
+        // How far its leg must come down to reach there, no further out than the clip has it anyway.
+        let root = stand.apply(wide(b.at(t.bone.limb.root)))
+        let far = math.distance(root, n.clip.at)
+        need = math.max(need, solve.lower(root - now.at, above, math.max(long * 0.99, far)) * (if t.planted { 1.0 } else { nearly }))
+        // What is stood on is reached whatever the hips would rather.
+        if t.planted { must = math.max(must, solve.lower(root - now.at, above, math.max(long * 0.9999, far))) }
+    }
+    if !f.begun { f.down = spring.Spring.at_rest(need) }
+    // Without lagging behind: a leg that is running out of reach would pull its foot along.
+    let down = math.max(f.down.step(need, spring.Soft { half_life: how.sink, lag: 0.0 }, dt), must)
+    f.begun = true
+    if !(how.weight > 0.0) { return }
+    if math.abs(down) > 1e-9 { b.move(f.hips, b.at(f.hips) - b.rig.axes.above.unit[f32]() * ((down / stand.size.y) as f32 * how.weight)) }
+    loop i in 0..f.feet.len {
+        let t = &f.feet[i]
+        t.miss = t.bone.solve(b, &t.goal, two_bone.How {})
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use kit.tests.anim_stage as stage
+
+test let LEFT: Leg = Leg { root: 2 as rig.Joint, middle: 3 as rig.Joint, end: 4 as rig.Joint, toe: 5 as rig.Joint }
+test let RIGHT: Leg = Leg { root: 6 as rig.Joint, middle: 7 as rig.Joint, end: 8 as rig.Joint, toe: 9 as rig.Joint }
+
+// A walk of a metre a second as a clip would have it: a foot is down for the first six tenths of its second, flat, then rolls
+// onto its toe, and swings.
+test fn walk(b: *solve.Body, f: *Feet, time: f64) {
+    b.pose.rest(b.rig)
+    b.renew()
+    b.move(f.hips, [0.0, 0.92, 0.0])
+    loop i in 0..2 {
+        let t = &f.feet[i]
+        let at = time + i as f64 * 0.5
+        let k = at - math.floor(at)
+        let side = if i == 0 { 0.1 } else { -0.1 }
+        let swing = math.clamp((k - 0.6) / 0.4, 0.0, 1.0)
+        let ahead = if k < 0.6 { 0.3 - k } else { -0.3 + 0.6 * swing * swing * (3.0 - 2.0 * swing) }
+        let pitch = if k < 0.4 { 0.0 } else if k < 0.6 { (k - 0.4) * 2.0 } else { 0.4 * (1.0 - swing) }
+        // While it rolls, its toe is the still point.
+        let (s, c) = math.sin_cos(pitch)
+        let lift = 0.08 * math.sin(swing * math.PI)
+        let ankle = [side, 0.08 * c + 0.13 * s + lift, ahead + 0.13 - 0.13 * c + 0.08 * s]
+        _ = t.bone.solve(b, &(solve.Goal { at: near(ankle), turn: quat.Quat.about([1.0 as f32, 0.0, 0.0], pitch as f32), turned: 1.0 }), two_bone.How {})
+    }
+}
+
+// The steps, the furthest a planted sole moved in one on what it stands on, and the most that a foot moved.
+test type Seen = { steps: i64, slid: f64, leap: f64, miss: f32 }
+
+test fn go(speed: f64, says: bool, dt: f64, ground: fn([3]f64, f64) -> Hit) -> Seen {
+    var s = stage.Stage.legs(&testing.alloc)
+    defer s.free()
+    var b = s.body()
+    var f = Feet.new(&testing.alloc, &s.rig, 1 as rig.Joint, [LEFT, RIGHT][..]) catch { panic("they are legs") }
+    defer f.free(&testing.alloc)
+    var seen = Seen { steps: 0, slid: 0.0, leap: 0.0, miss: 0.0 }
+    var was = [[[0.0; 3]; 3]; 2]
+    var (planted, on_toe) = ([false; 2], [false; 2])
+    var rays = [shape.Line[f64, 3] { from: [0.0; 3], to: [0.0; 3] }; 2]
+    var stand = trs.Trs.still[f64]()
+    loop i in 0..(6.0 / dt) as i64 {
+        let time = i as f64 * dt
+        stand.at.z = speed * time
+        stand.at.y = ground(stand.at, time).at.y
+        walk(&b, &f, time)
+        f.asks(&b, stand, How {}, rays[..])
+        var hits = [ground(rays[0].from, time), ground(rays[1].from, time)]
+        var given: [2]?Hit = [hits[0], hits[1]]
+        loop k in 0..2 {
+            let at = time + k as f64 * 0.5
+            f.feet[k].say = if !says { Say.Nothing } else if at - math.floor(at) < 0.6 { Say.Down } else { Say.Lifted }
+        }
+        f.solve(&b, stand, given[..], How {}, dt)
+        loop k in 0..2 {
+            let t = &f.feet[k]
+            let on = hits[k].on
+            let still = on.undo(t.point(&b, stand, t.on_toe))
+            let ankle = stand.apply(wide(b.at(t.bone.limb.end)))
+            if i > 0 {
+                // It comes to rest over a few steps where it was off when it took hold.
+                if t.planted && planted[k] && on_toe[k] == t.on_toe && math.norm(t.off.at) < 1e-4 { seen.slid = math.max(seen.slid, math.distance(still, was[k][0])) }
+                seen.leap = math.max(seen.leap, math.distance(ankle, was[k][1]))
+                if t.planted && !planted[k] { seen.steps += 1 }
+                if t.planted { seen.miss = math.max(seen.miss, t.miss) }
+            }
+            was[k][0] = still
+            was[k][1] = ankle
+            planted[k] = t.planted
+            on_toe[k] = t.on_toe
+        }
+    }
+    return seen
+}
+
+test "planted feet do not slide though the character goes faster than its clip, and nothing leaps" {
+    let level = fn(p: [3]f64, time: f64) -> Hit { return Hit { at: [p.x, 0.0, p.z], normal: [0.0, 1.0, 0.0] } }
+    loop speed in [1.0, 1.2, 0.85][..] {
+        let a = go(speed, true, 1.0 / 60.0, level)
+        // A swinging foot goes at up to 3.5 m/s here, 6 cm a step.
+        assert(a.steps >= 11 && a.steps <= 13 && a.slid < 4e-4 && a.leap < 0.11 && a.miss < 0.03)
+        let c = go(speed, false, 1.0 / 60.0, level)
+        assert(c.steps >= 10 && c.steps <= 14 && c.slid < 4e-4 && c.leap < 0.11)
+    }
+    let fine = go(1.2, true, 1.0 / 240.0, level)
+    assert(fine.slid < 2e-4 && fine.leap < 0.03)
+}
+
+test "up a slope, over steps, and on a platform that goes and turns" {
+    let slope = fn(p: [3]f64, time: f64) -> Hit { return Hit { at: [p.x, p.z * 0.25, p.z], normal: [0.0, 0.9701425, -0.24253563] } }
+    let a = go(1.0, true, 1.0 / 60.0, slope)
+    assert(a.slid < 4e-4 && a.leap < 0.12 && a.miss < 0.03)
+    let steps = fn(p: [3]f64, time: f64) -> Hit { return Hit { at: [p.x, math.floor(p.z / 0.35) * 0.12, p.z], normal: [0.0, 1.0, 0.0] } }
+    let c = go(1.0, true, 1.0 / 60.0, steps)
+    assert(c.slid < 4e-4 && c.leap < 0.2)
+    let platform = fn(p: [3]f64, time: f64) -> Hit {
+        return Hit { at: [p.x, 0.0, p.z], normal: [0.0, 1.0, 0.0], on: trs.Trs[f64] { at: [time * 0.5, 0.0, 0.0], turn: quat.Quat.about([0.0, 1.0, 0.0], time * 0.3), size: [1.0; 3] } }
+    }
+    let d = go(1.0, true, 1.0 / 60.0, platform)
+    assert(d.slid < 4e-4 && d.leap < 0.12)
+}
+
+test "standing on a slope across, the hips come down for the lower foot and both soles lie on it" {
+    var s = stage.Stage.legs(&testing.alloc)
+    defer s.free()
+    var b = s.body()
+    var f = Feet.new(&testing.alloc, &s.rig, 1 as rig.Joint, [LEFT, RIGHT][..]) catch { panic("they are legs") }
+    defer f.free(&testing.alloc)
+    let ground = fn(p: [3]f64) -> Hit { return Hit { at: [p.x, p.x * 0.5, p.z], normal: [-0.4472136, 0.8944272, 0.0] } }
+    var rays = [shape.Line[f64, 3] { from: [0.0; 3], to: [0.0; 3] }; 2]
+    let stand = trs.Trs.still[f64]()
+    f.asks(&b, stand, How {}, rays[..])
+    let hits: [2]?Hit = [ground(rays[0].from), ground(rays[1].from)]
+    f.solve(&b, stand, hits[..], How {}, 0.0)
+    assert(b.at(f.hips).y < 0.92 && b.at(f.hips).y > 0.86)
+    loop i in 0..2 {
+        loop toe in [false, true][..] {
+            let p = f.feet[i].point(&b, stand, toe)
+            assert(math.abs(p.y - p.x * 0.5) < 2e-3)
+        }
+    }
+    // A foot over nothing stays where the clip has it.
+    b.pose.rest(b.rig)
+    b.renew()
+    let was = b.at(4 as rig.Joint)
+    f.reset()
+    let none: [2]?Hit = [null, null]
+    f.solve(&b, stand, none[..], How {}, 0.0)
+    assert(!f.feet[0].planted && math.distance(b.at(4 as rig.Joint), was) < 1e-3)
+}
+
+test "carried too far it steps over, and says so" {
+    var s = stage.Stage.legs(&testing.alloc)
+    defer s.free()
+    var b = s.body()
+    var f = Feet.new(&testing.alloc, &s.rig, 1 as rig.Joint, [LEFT, RIGHT][..]) catch { panic("they are legs") }
+    defer f.free(&testing.alloc)
+    var (slips, last) = (0, [0.0; 3])
+    loop i in 0..300 {
+        b.pose.rest(b.rig)
+        b.renew()
+        var stand = trs.Trs.still[f64]()
+        stand.at.x = i as f64 * 0.005
+        f.feet[0].say = Say.Down
+        f.feet[1].say = Say.Down
+        let hit = Hit { at: stand.at, normal: [0.0, 1.0, 0.0] }
+        let hits: [2]?Hit = [hit, hit]
+        f.solve(&b, stand, hits[..], How {}, 0.01)
+        if f.feet[0].slipped { slips += 1 }
+        let now = stand.apply(wide(b.at(4 as rig.Joint)))
+        assert(i == 0 || math.distance(now, last) < 0.06)
+        last = now
+    }
+    assert(slips >= 3 && slips <= 5)
+}

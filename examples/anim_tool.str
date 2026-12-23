@@ -1,163 +1,147 @@
-//! Offline CLI clip baker, validator, inspector, sampler, and comparator (Stage 10).
+//! Rigs and clips in the kit's own file, from the command line.
 //!
-//! Usage:
-//!   anim_tool bake <out.sanim> [--reduce]
-//!   anim_tool validate <in.sanim>
-//!   anim_tool inspect <in.sanim>
-//!   anim_tool sample <in.sanim> <time>
-//!   anim_tool compare <a.sanim> <b.sanim>
-use kit.anim.math as am
-use kit.anim.clip as ac
-use kit.anim.bake as abk
+//!     anim_tool crane <out.sanim> [millimetres]        a small rig and clip, as near to its keys as said
+//!     anim_tool bvh <in.bvh> <out.sanim> [per metre]   captured motion, the file's lengths to a metre
+//!     anim_tool info <in.sanim>                        what is in it, checked
+//!     anim_tool sample <in.sanim> <seconds>            where each joint of its first clip is
+//!     anim_tool compare <a.sanim> <b.sanim>            how far apart their first clips are
+use kit.anim.clip
+use kit.anim.clip.build
+use kit.anim.clip.pack
+use kit.anim.file.bvh
+use kit.anim.file.sanim
+use kit.anim.pose
+use kit.anim.rig
+use kit.anim.value.track
+use kit.math.axes
+use kit.math.quat
+use kit.math.trs
 use std.env
+use std.fmt
 use std.fs
 use std.io
 use std.math
 use std.mem
-use std.vec
+use std.num
 
-fn parse_f64_simple(s: str) -> f64 {
-    var sign = 1.0
-    var i: i64 = 0
-    if i < s.len && s[i] == '-' { sign = -1.0; i += 1 }
-    var whole = 0.0
-    loop i < s.len && s[i] >= '0' && s[i] <= '9' {
-        whole = whole * 10.0 + ((s[i] - '0') as f64)
-        i += 1
+fn fail(what: str, which: str) -> i64 {
+    fmt.println("{}: {}", what, which)
+    return 1
+}
+
+fn save(r: *rig.Rig, c: *clip.Clip, path: str, alloc: mem.Allocator) -> i64 {
+    var w = sanim.Writer.new(alloc)
+    defer w.free()
+    r.save(&w, "rig")
+    c.save(&w)
+    let bytes = w.finish()
+    _ = fs.write_file(path, bytes) catch { return fail("cannot write", path) }
+    fmt.println("{}: {} bytes, {} joints, {} frames in {:.3} s", path, bytes.len, r.count(), c.count, c.long)
+    return 0
+}
+
+fn crane(path: str, millimetres: f64, alloc: mem.Allocator) -> i64 {
+    var b = rig.Builder.new(alloc, axes.HOME)
+    let at = fn(y: f32, z: f32) -> trs.Trs[f32] { return trs.Trs[f32] { at: [0.0, y, z], turn: quat.Quat.still[f32](), size: [1.0; 3] } }
+    let mast = b.joint("mast", -1, at(0.5, 0.0))
+    let jib = b.joint("jib", mast, at(2.0, 0.0))
+    _ = b.joint("tip", jib, at(0.0, 3.0))
+    var r = b.finish(alloc) catch { return fail("no rig", path) }
+    var k = build.Keys.new(alloc, &r, "swing")
+    loop i in 0..9 {
+        let t = i as f64 * 0.25
+        k.turn(0 as rig.Joint, track.Key[quat.Quat[f32]] { time: t, value: quat.Quat.about([0.0 as f32, 1.0, 0.0], math.sin(t * math.PI) as f32), way: track.Way.Curve })
+        k.turn(1 as rig.Joint, track.Key[quat.Quat[f32]] { time: t, value: quat.Quat.about([1.0 as f32, 0.0, 0.0], -0.3 * t as f32), way: track.Way.Curve })
     }
-    var frac = 0.0
-    var scale = 0.1
-    if i < s.len && s[i] == '.' {
-        i += 1
-        loop i < s.len && s[i] >= '0' && s[i] <= '9' {
-            frac += ((s[i] - '0') as f64) * scale
-            scale *= 0.1
-            i += 1
+    track.smooth(k.turns[0].slice(), false)
+    track.smooth(k.turns[1].slice(), false)
+    var made = k.clip(build.How { limit: millimetres / 1000.0, most: 960.0 }, alloc) catch { return fail("no clip", path) }
+    fmt.println("{:.4} mm off at the worst, at {:.3} s", made.off * 1000.0, made.time)
+    return save(&r, &made.clip, path, alloc)
+}
+
+fn from_bvh(path: str, to: str, units: f64, alloc: mem.Allocator) -> i64 {
+    let text = fs.read_text(path, alloc) catch { return fail("cannot read", path) }
+    var held = axes.HOME
+    held.metre = units
+    var made = bvh.read(text, bvh.How { axes: held }, alloc) catch |e| {
+        match e {
+            bvh.BvhErr.Wrong(line, word) => { fmt.println("{}:{}: here belongs {}", path, line, word) }
+            bvh.BvhErr.NotNumber(line) => { fmt.println("{}:{}: this is no number", path, line) }
+            bvh.BvhErr.TooShort(line) => { fmt.println("{}:{}: fewer numbers than it says", path, line) }
+            bvh.BvhErr.Broken(line) => { fmt.println("{}:{}: this cannot be", path, line) }
+            _ => { fmt.println("{}: it does not hold together", path) }
         }
-    }
-    return sign * (whole + frac)
-}
-
-/// Builds a deterministic multi-track crane fixture clip (65 keys per animated track + constant track + markers).
-fn build_fixture_clip(alloc: mem.Allocator) -> ac.Clip {
-    var cb = ac.ClipBuilder.new(alloc, 1001)
-    var ts = vec.Vec.new[f64](alloc); defer ts.free()
-    var pos_v = vec.Vec.new[f64](alloc); defer pos_v.free()
-    var rot_v = vec.Vec.new[f64](alloc); defer rot_v.free()
-    var const_v = vec.Vec.new[f64](alloc); defer const_v.free()
-
-    loop i in 0..65 {
-        let u = (i as f64) / 64.0
-        let t = u * 2.0
-        ts.push(t)
-        // Smooth linear + gentle sine lift
-        pos_v.push(u * 2.0)
-        pos_v.push(0.5 + 0.25 * math.sin(u * am.PI))
-        pos_v.push(0.0)
-        let q = am.Quat.from_axis_angle([0.0, 1.0, 0.0], u * am.PI * 0.5)
-        rot_v.push(q.x); rot_v.push(q.y); rot_v.push(q.z); rot_v.push(q.w)
-        // Constant scale track (1, 1, 1) across all 65 keys -> folds to 1 key on --reduce!
-        const_v.push(1.0); const_v.push(1.0); const_v.push(1.0)
-    }
-    _ = cb.add_translation(0, ac.Interp.Linear, ts.ptr[0..ts.len], pos_v.ptr[0..pos_v.len])
-    _ = cb.add_rotation(1, ac.Interp.Linear, ts.ptr[0..ts.len], rot_v.ptr[0..rot_v.len])
-    _ = cb.add_scale(2, ac.Interp.Linear, ts.ptr[0..ts.len], const_v.ptr[0..const_v.len])
-    _ = cb.add_marker(1, 10, 0.0, "start")
-    _ = cb.add_marker(2, 20, 1.0, "midpoint")
-    _ = cb.add_marker(3, 30, 2.0, "end")
-    cb.set_duration(2.0)
-    return cb.build() catch { return ac.Clip.new(alloc, 0) }
-}
-
-up fn main() -> i64 {
-    let alloc = &mem.heap
-    var argv = env.args(alloc)
-    defer env.free_args(&argv, alloc)
-    let argc = argv.len
-    if argc < 3 {
-        io.println("usage: anim_tool <bake|validate|inspect|sample|compare> <path> [arg]")
         return 1
     }
-    let cmd = argv.ptr[1]
-    let path1 = argv.ptr[2]
+    var r = made.rig.into(axes.HOME, alloc)
+    var c = made.clip.into(&made.rig, &r, alloc)
+    return save(&r, &c, to, alloc)
+}
 
-    if cmd == "bake" {
-        var do_reduce = false
-        if argc >= 4 && argv.ptr[3] == "--reduce" { do_reduce = true }
-        var clip = build_fixture_clip(alloc)
-        defer clip.free()
-        var bytes = if do_reduce {
-            var red = abk.reduce_clip(alloc, &clip, abk.ReduceConfig {}) catch {
-                io.println("error: the clip cannot be thinned")
-                return 3
-            }
-            defer red.free()
-            abk.bake_clip(alloc, &red, 1)
-        } else {
-            abk.bake_clip(alloc, &clip, 0)
-        }
-        defer bytes.free()
-        fs.write_file(path1, bytes.ptr[0..bytes.len]) catch {
-            io.println("error: failed to write output"); return 2
-        }
-        io.print("baked bytes="); io.println_i64(bytes.len)
-        return 0
+type Both = { rig: rig.Rig, clip: clip.Clip }
+
+// The first rig and clip of a file.
+fn load(path: str, alloc: mem.Allocator) -> ?Both {
+    let bytes = fs.read_file(path, alloc) catch { return null }
+    var box = sanim.open(bytes, alloc) catch { return null }
+    var (which, what) = ("", "")
+    loop p in box.parts {
+        if p.kind == "rig" && which == "" { which = p.name }
+        if p.kind == "clip" && what == "" { what = p.name }
     }
+    var r = rig.load(&box, which, alloc) catch { return null }
+    let c = clip.load(&box, what, &r, alloc) catch { return null }
+    return Both { rig: r, clip: c }
+}
 
-    let raw = fs.read_file(path1, alloc) catch {
-        io.println("error: cannot read input file")
+fn number(args: []str, i: i64, other: f64) -> f64 { return if i < args.len { num.parse_f64(args[i]) catch { math.NAN } } else { other } }
+
+fn main() -> i64 {
+    var memory = mem.Arena.new(&mem.heap)
+    defer memory.destroy()
+    let alloc: mem.Allocator = &memory
+    var given = env.args(alloc)
+    let args = given.slice()
+    let what = if args.len > 2 { args[1] } else { "" }
+    if what == "crane" {
+        let limit = number(args, 3, 1.0)
+        return if limit > 0.0 { crane(args[2], limit, alloc) } else { fail("no length", args[3]) }
+    }
+    if what == "bvh" && args.len > 3 {
+        let units = number(args, 4, 1.0)
+        return if units > 0.0 { from_bvh(args[2], args[3], units, alloc) } else { fail("no length", args[4]) }
+    }
+    if what == "" || what != "info" && args.len < 4 {
+        io.println("usage: anim_tool crane <out> [mm] | bvh <in> <out> [per metre] | info <in> | sample <in> <seconds> | compare <a> <b>")
         return 2
     }
-    defer alloc.free(raw.ptr, raw.len as u64, 1)
-
-    var clip = abk.load_clip(alloc, raw) catch {
-        io.println("error: invalid or corrupt .sanim file")
-        return 3
-    }
-    defer clip.free()
-
-    if cmd == "validate" {
-        io.println("VALID")
-        return 0
-    }
-    if cmd == "inspect" {
-        var total_keys: i64 = 0
-        loop i in 0..clip.tracks.len { total_keys += clip.tracks.ptr[i].key_count }
-        io.print("version="); io.println_i64(abk.SANIM_VERSION as i64)
-        io.print("bytes="); io.println_i64(raw.len)
-        io.print("tracks="); io.println_i64(clip.tracks.len)
-        io.print("keys="); io.println_i64(total_keys)
-        io.print("markers="); io.println_i64(clip.markers.len)
-        io.print("duration_ms="); io.println_i64((clip.duration * 1000.0) as i64)
-        return 0
-    }
-    if cmd == "sample" {
-        let t = if argc >= 4 { parse_f64_simple(argv.ptr[3]) } else { 0.0 }
-        var buf = [0.0; 4]
-        loop ti in 0..clip.tracks.len {
-            ac.eval_track(&clip, ti, t, null, &buf)
-            io.print("track "); io.print_i64(ti); io.print(" v0_milli="); io.println_i64((buf[0] * 1000.0) as i64)
+    var it = load(args[2], alloc)
+    if it == null { return fail("no rig and clip in", args[2]) }
+    let (r, c) = (&it.rig, &it.clip)
+    match what {
+        "info" => {
+            fmt.println("{}: {} joints, {} channels, {:.3} high", args[2], r.count(), r.channels.len, r.height)
+            fmt.println("{}: {:.3} s, {} frames, {} marks, {} bytes{}", c.name, c.long, c.count, c.markers.len, c.bytes(), if c.loops { ", goes round" } else { "" })
         }
-        return 0
-    }
-    if cmd == "compare" {
-        if argc < 4 { io.println("usage: anim_tool compare <a.sanim> <b.sanim>"); return 1 }
-        let raw2 = fs.read_file(argv.ptr[3], alloc) catch {
-            io.println("error: cannot read second file"); return 2
+        "sample" => {
+            let t = number(args, 3, 0.0)
+            var p = pose.Pose.new(alloc, r)
+            var m = pose.Model.new(alloc, r)
+            c.pose(t, &p)
+            p.to_model(r, &m)
+            loop i, name in r.names {
+                let at = m.at[i][3].xyz
+                fmt.println("{} {:.4} {:.4} {:.4}", name, at.x, at.y, at.z)
+            }
         }
-        defer alloc.free(raw2.ptr, raw2.len as u64, 1)
-        var clip2 = abk.load_clip(alloc, raw2) catch {
-            io.println("error: invalid second .sanim"); return 3
+        "compare" => {
+            var other = load(args[3], alloc)
+            if other == null || !other.clip.fits(r) { return fail("no clip of the same rig in", args[3]) }
+            let a = pack.compare(c, &other.clip, r, 0.0, math.min(c.long, other.clip.long), 240.0, pack.Limit {}, alloc)
+            fmt.println("{:.4} mm apart at the worst, {} at {:.3} s", a.off * 1000.0, r.names[a.joint as i64], a.time)
         }
-        defer clip2.free()
-        let st = abk.compare_clips(&clip, &clip2, 65)
-        io.print("keys_a="); io.print_i64(st.keys_a)
-        io.print(" keys_b="); io.print_i64(st.keys_b)
-        io.print(" max_pos_um="); io.print_i64((st.max_pos_err * 1000000.0) as i64)
-        io.print(" max_rot_mrad="); io.println_i64((st.max_rot_err_rad * 1000.0) as i64)
-        return 0
+        _ => { return fail("no such thing to do", what) }
     }
-
-    io.println("error: unknown command")
-    return 1
+    return 0
 }

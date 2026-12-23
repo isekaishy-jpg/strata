@@ -1,0 +1,81 @@
+//! How bright a picture comes out: from a camera's settings, or by what is seen.
+//!
+//!     let bright = exposure.scale(exposure.ev(2.8, 1.0 / 50.0, 400.0))       // light in cd/m2 times this is 1 for white
+//!     let bright = exposure.scale(meter.step(mean_light, dt))                 // eyes that get used to the dark
+//!
+//! All goes by EV100, the exposure value at a sensitivity of 100: one more is half the light. Noon is about 15, a lit room 7, a
+//! street at night 3.
+
+use std.math
+use kit.math.spring
+
+/// From the opening (the number after `f/`), the seconds the shutter is open, and the sensitivity (ISO).
+up fn ev(stop: f64, seconds: f64, iso: f64) -> f64 { return math.log2(stop * stop / seconds * 100.0 / iso) }
+
+/// The seconds of a turning shutter open for so many degrees, at so many pictures a second: 180 at 24 is a 48th.
+up fn seconds(degrees: f64, rate: f64) -> f64 { return degrees / 360.0 / rate }
+
+/// What light, in candela for each square metre, is multiplied by, so that the brightest that is not yet lost is 1. After ISO
+/// 12232's saturation, for a lens that lets 0.65 through, as is usual.
+up fn scale(ev100: f64) -> f64 { return math.exp2(-ev100) / 1.2 }
+
+/// The exposure value at which a surface so bright comes out as a grey between black and white, as a light meter has it
+/// (its constant being 12.5).
+up fn for_light(light: f64) -> f64 { return math.log2(light * 8.0) }
+
+/// The mean light of a picture by how many of its pixels are how bright, without the darkest and the brightest: `counts` go
+/// evenly, by their exposure values, from `least` to `most`; of all pixels, by brightness, only those from the share `from` to
+/// the share `to` count. 0 where there are none.
+up fn mean(counts: []u32, least: f64, most: f64, from: f64, to: f64) -> f64 {
+    var whole = 0.0
+    loop c in counts { whole += c as f64 }
+    let (low, high) = (whole * from, whole * to)
+    var (sum, taken, past) = (0.0, 0.0, 0.0)
+    loop i, c in counts {
+        let part = math.max(0.0, math.min(past + c as f64, high) - math.max(past, low))
+        sum += part * (least + (most - least) * (i as f64 + 0.5) / counts.len as f64)
+        taken += part
+        past += c as f64
+    }
+    return if taken > 0.0 { math.exp2(sum / taken) / 8.0 } else { 0.0 }
+}
+
+/// Goes to what the light asks for, as eyes do: sooner to the bright than to the dark.
+up type Meter = {
+    /// The seconds in which half of the difference is made up, in exposure values.
+    to_bright: f64 = 0.25,
+    to_dark: f64 = 1.0,
+    /// The darkest and the brightest it goes to.
+    least: f64 = -2.0,
+    most: f64 = 16.0,
+    /// How much brighter than a meter would have it, in exposure values.
+    more: f64 = 0.0,
+    now: ?f64 = null,
+}
+
+/// The exposure value `dt` later, the picture's mean light being `light`. At once in the first step and after `now` is null.
+up fn Meter.step(m: *Meter, light: f64, dt: f64) -> f64 {
+    let now = m.now
+    let known = light >= 0.0 && math.is_finite(light)
+    if !known { return if now == null { m.least } else { now } }
+    let to = math.clamp(if light > 0.0 { for_light(light) - m.more } else { m.least }, m.least, m.most)
+    let out = if now == null { to } else if dt > 0.0 { spring.damp(now, to, if to > now { m.to_bright } else { m.to_dark }, dt) } else { now }
+    m.now = out
+    return out
+}
+
+test "sunny sixteen, and a meter" {
+    // f/16 and a hundredth at 100: between 14 and 15.
+    assert(math.abs(ev(16.0, 0.01, 100.0) - 14.6439) < 1e-3 && ev(1.0, 1.0, 100.0) == 0.0 && ev(1.0, 1.0, 200.0) == -1.0)
+    assert(math.abs(seconds(180.0, 24.0) - 1.0 / 48.0) < 1e-15 && math.abs(scale(0.0) - 1.0 / 1.2) < 1e-15)
+    // Metered, any light comes out the same.
+    assert(math.abs(scale(for_light(4000.0)) * 4000.0 - scale(for_light(0.5)) * 0.5) < 1e-15)
+    var m = Meter {}
+    assert(m.step(4000.0, 0.1) == for_light(4000.0))
+    let a = m.step(1.0, 1.0)
+    assert(math.abs(a - (for_light(4000.0) + 3.0) * 0.5) < 1e-12)
+    assert(m.step(math.NAN, 1.0) == a && m.step(0.0, 1e9) == -2.0)
+    // One that is far too bright does not count.
+    assert(math.abs(for_light(mean([0 as u32, 10, 0, 1][..], 0.0, 4.0, 0.0, 0.9)) - 1.5) < 1e-12)
+    assert(mean([0 as u32, 0][..], 0.0, 1.0, 0.0, 1.0) == 0.0)
+}

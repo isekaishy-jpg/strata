@@ -1,0 +1,642 @@
+//! What is wrong with a character that no error tells of: a rig that faces the other way, a vertex on the wrong arm, a foot
+//! that slides, two solvers at one joint.
+//!
+//!     var c = check.Check.new(alloc, &r, &roles)
+//!     c.rig()
+//!     c.skin(&r.skins[0], points, ties, more, triangles)
+//!     c.solvers(&solvers)
+//!     c.clips(walks[..], &hero, &solvers)
+//!     c.write(&out)                       // or go through `c.faults`
+//!
+//! **A fault here is a guess at a mistake, with its number**: how much it is off by, for a person to look at. What cannot be
+//! used at all is refused where it is made. A rig that is meant to be so may be told off for nothing: a bone of no length is a
+//! mistake in one and a trick in another.
+
+use std.fmt
+use std.math
+use std.mem
+use std.vec
+use kit.math.quat
+use kit.math.shape
+use kit.math.trs
+use kit.anim.clip
+use kit.anim.pose
+use kit.anim.rig
+use kit.anim.rig.humanoid
+use kit.anim.rig.mirror
+use kit.anim.setup
+use kit.anim.skin
+use kit.anim.solve
+use kit.anim.solve.limit
+use kit.anim.solve.order
+use kit.anim.solve.spring
+
+up type Kind: u8 =
+    /// The head is not up, the toes are not ahead or left is not on the left, as the rig's `axes` say; or a person is of a
+    /// height that none is, in metres.
+    | Stance
+    /// What is named as of the left stands on the right, and the other way: the model looks behind it, where the rig's `axes`
+    /// say ahead is. How many joints there are of it. A glTF file is told of it by `Document.backward`.
+    | Reversed
+    | Height
+    /// A joint is scaled at rest and has others in it: they are scaled too.
+    | Scaled
+    /// A joint and its pair have axes that are neither alike nor opposite, in radians.
+    | Uneven
+    /// A joint is where the one it hangs from is.
+    | NoLength
+    /// A joint is so far outside of all that leans on it, in lengths of that.
+    | Outside
+    /// Points that lean on nothing; that lean on a joint of the other side, by how much; and that lean on quite another than
+    /// the next point, by how much of 1. `at` is the point, and `much` for the first how many there are.
+    | Loose
+    | WrongSide
+    | Jump
+    /// A loop's end is so far from its beginning, in the rig's lengths. `at` is the joint's frame.
+    | Open
+    /// A planted foot slides so far, in the rig's lengths.
+    | Slides
+    /// A marker that others of its group have.
+    | Lacks
+    /// A joint turns so far from one frame to the next, in radians.
+    | Fast
+    /// A goal's or a hint's place at rest: so far from its joint, and behind its limb.
+    | Drifted
+    | Behind
+    /// A limb's goal is so many times as far as it reaches.
+    | OutOfReach
+    /// A limit that a clip breaks, by so many radians.
+    | Breaks
+    /// A strand is so deep in a collider at rest.
+    | Through
+    /// Two solvers turn one joint.
+    | Shared
+
+/// `who` is a joint, `what` the clip, the skin or the solver it is about; either may be "". `at` is a point or a frame, -1 for
+/// none.
+up type Fault = { kind: Kind, who: str = "", what: str = "", at: i64 = -1, much: f64 = 0.0 }
+
+up type Check = {
+    r: *rig.Rig,
+    roles: humanoid.Humanoid,
+    faults: vec.Vec[Fault],
+    // Where each joint is at rest and how it is turned.
+    at: [][3]f32,
+    turn: []quat.Quat[f32],
+    pairs: []rig.Joint,
+    memory: *mem.Arena,
+}
+
+/// `roles` says which joint is what: `humanoid.guess`, or what a setup has. What is no person has none, and less is looked at.
+up fn Check.new(alloc: mem.Allocator, r: *rig.Rig, roles: *humanoid.Humanoid) -> Check {
+    let m = rig.own(alloc)
+    let n = r.count()
+    let at = rig.many(m, n, [0.0 as f32; 3])
+    let turn = rig.many(m, n, quat.Quat.still[f32]())
+    loop i in 0..n {
+        let (a, q) = solve.at_rest(r, i as rig.Joint)
+        at[i] = a
+        turn[i] = q
+    }
+    let pairs = mirror.Mirror.guess(m, r).pairs
+    return Check { r, roles: roles.*, faults: vec.Vec.new[Fault](m), at, turn, pairs, memory: m }
+}
+up fn Check.free(c: *Check) { rig.disown(c.memory) }
+
+fn tell(c: *Check, kind: Kind, j: i64, what: str, at: i64, much: f64) {
+    c.faults.push(Fault { kind, who: if j >= 0 { rig.kept_text(c.memory, c.r.names[j]) } else { "" }, what: rig.kept_text(c.memory, what), at, much })
+}
+
+fn name_of(k: Kind) -> str {
+    loop v in type_info(Kind).variants { if v.tag == k as i64 { return v.name } }
+    return ""
+}
+
+/// A line for each fault.
+up fn Check.write(c: *Check, out: *fmt.StringBuilder) {
+    loop f in c.faults.slice() {
+        out.push_str(name_of(f.kind))
+        if f.who.len > 0 { fmt.write(out, " {}", f.who) }
+        if f.what.len > 0 { fmt.write(out, ", {}", f.what) }
+        if f.at >= 0 { fmt.write(out, ", at {}", f.at) }
+        if f.much != 0.0 { fmt.write(out, ": {:.3}", f.much) }
+        out.push_byte('\n')
+    }
+}
+/// How many there are of a kind.
+up fn Check.count(c: *Check, k: Kind) -> i64 {
+    var n = 0
+    loop f in c.faults.slice() { if f.kind == k { n += 1 } }
+    return n
+}
+
+// ---------------------------------------------------------------------------
+// The rig
+// ---------------------------------------------------------------------------
+
+/// The rig by itself.
+up fn Check.rig(c: *Check) {
+    let r = c.r
+    let (above, ahead, right) = (r.axes.above.unit[f32](), r.axes.ahead.unit[f32](), r.axes.right.unit[f32]())
+    let (hips, head) = (c.roles.of(humanoid.Role.Hips), c.roles.of(humanoid.Role.Head))
+    if hips != null && head != null {
+        if math.dot(c.at[head as i64] - c.at[hips as i64], above) < 0.5 * math.distance(c.at[head as i64], c.at[hips as i64]) { tell(c, Kind.Stance, head as i64, "", -1, 0.0) }
+        let tall = r.height as f64 / r.axes.metre
+        if tall < 0.3 || tall > 4.0 { tell(c, Kind.Height, -1, "", -1, tall) }
+    }
+    loop left in [humanoid.Role.LeftFoot, humanoid.Role.LeftHand, humanoid.Role.LeftUpperLeg][..] {
+        let (a, b) = (c.roles.of(left), c.roles.of(left.other()))
+        if a != null && b != null && math.dot(c.at[b as i64] - c.at[a as i64], right) < 0.0 { tell(c, Kind.Stance, a as i64, "", -1, 0.0) }
+    }
+    // Of any creature, by its names.
+    var (as_named, against) = (0, 0)
+    loop i in 0..r.count() {
+        let out = math.dot(c.at[i], right) * humanoid.side(r.names[i]) as f32
+        if out > 0.01 * r.height { as_named += 1 }
+        if out < -0.01 * r.height { against += 1 }
+    }
+    if against > 1 && against > 3 * as_named { tell(c, Kind.Reversed, -1, "", -1, against as f64) }
+    loop side in 0..2 {
+        let (foot, toes) = (if side == 0 { humanoid.Role.LeftFoot } else { humanoid.Role.RightFoot }, if side == 0 { humanoid.Role.LeftToes } else { humanoid.Role.RightToes })
+        let (a, b) = (c.roles.of(foot), c.roles.of(toes))
+        if a != null && b != null && math.dot(c.at[b as i64] - c.at[a as i64], ahead) < 0.0 { tell(c, Kind.Stance, b as i64, "", -1, 0.0) }
+    }
+    loop i in 0..r.count() {
+        let own = rig.one(r.rest, i as rig.Joint)
+        let p = r.parent[i] as i64
+        if r.uses[i] == rig.Use.Helper { continue }
+        if p >= 0 && math.distance(c.at[i], c.at[p]) < 1e-4 * r.height { tell(c, Kind.NoLength, i, "", -1, 0.0) }
+        let most = math.max(math.max(math.abs(own.size.x - 1.0), math.abs(own.size.y - 1.0)), math.abs(own.size.z - 1.0))
+        var holds = false
+        loop k in i + 1..r.count() { if r.parent[k] as i64 == i { holds = true } }
+        if most > 1e-3 && holds { tell(c, Kind.Scaled, i, "", -1, most as f64) }
+        // A pair's axes in a mirror are the same ones, or all three the other way, or some of them: a quarter turn is none.
+        let j = c.pairs[i] as i64
+        if j <= i { continue }
+        let side = right
+        var worst: f32 = 0.0
+        loop k in 0..3 {
+            let v = c.turn[i].rotate([if k == 0 { 1.0 } else { 0.0 }, if k == 1 { 1.0 } else { 0.0 }, if k == 2 { 1.0 } else { 0.0 }])
+            let w = c.turn[j].rotate([if k == 0 { 1.0 } else { 0.0 }, if k == 1 { 1.0 } else { 0.0 }, if k == 2 { 1.0 } else { 0.0 }])
+            let there = v - side * (2.0 * math.dot(v, side))
+            worst = math.max(worst, math.acos(math.clamp(math.abs(math.dot(there, w)), 0.0, 1.0)))
+        }
+        if worst > 0.1 { tell(c, Kind.Uneven, i, r.names[j], -1, worst as f64) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A mesh
+// ---------------------------------------------------------------------------
+
+/// A mesh at rest and what it leans on: `skin.check` has been asked first. `triangles` may be empty; then no points are next to
+/// one another. Of each kind the worst point of each joint is told.
+up fn Check.skin(c: *Check, s: *rig.Skin, points: []skin.Point, ties: []skin.Tie, more: []skin.Tie, triangles: [][3]u32) {
+    let scratch = rig.own(c.memory)
+    defer rig.disown(scratch)
+    let n = s.joints.len
+    let right = c.r.axes.right.unit[f32]()
+    // The mesh at rest is where the joints' matrices take it.
+    let at = rig.many(scratch, points.len, [0.0 as f32; 3])
+    let bones = rig.many(scratch, n, math.identity[f32, 4]())
+    loop i, j in s.joints { bones[i] = math.mul(trs.Trs[f32] { at: c.at[j as i64], turn: c.turn[j as i64], size: [1.0; 3] }.to_matrix(), s.bind[i]) }
+    let empty = shape.Box.none[f32, 3]()
+    let boxes = rig.many(scratch, n, empty)
+    let (worst, which) = (rig.many(scratch, n, 0.0 as f32), rig.many(scratch, n, -1))
+    var loose = 0
+    var last = -1
+    loop i in 0..points.len {
+        var sum: f32 = 0.0
+        var place: [3]f32 = [0.0; 3]
+        loop k in 0..8 {
+            if k >= 4 && more.len == 0 { break }
+            let t = if k < 4 { ties[i] } else { more[i] }
+            let (b, w) = (t.joints[k % 4] as i64, t.weights[k % 4])
+            if !(w > 0.0) { continue }
+            let m = &bones[b]
+            let p = points[i].place
+            place += (m[0].xyz * p.x + m[1].xyz * p.y + m[2].xyz * p.z + m[3].xyz) * w
+            sum += w
+        }
+        if !(sum > 1e-3) {
+            loose += 1
+            last = i
+            continue
+        }
+        at[i] = place / sum
+        loop k in 0..8 {
+            if k >= 4 && more.len == 0 { break }
+            let t = if k < 4 { ties[i] } else { more[i] }
+            let (b, w) = (t.joints[k % 4] as i64, t.weights[k % 4])
+            if !(w > 0.0) { continue }
+            if w > 0.3 { boxes[b] = boxes[b].reach(at[i]) }
+            // On the left and leaning on what has a pair that is on the left too.
+            let j = s.joints[b] as i64
+            let pair = c.pairs[j] as i64
+            if pair < 0 || pair == j { continue }
+            let (here, own) = (math.dot(at[i], right), math.dot(c.at[j], right))
+            // About the middle, as between the legs, a point leans on both. It is wrong where it leans more on the far one than
+            // on its own, and at all where it is as far over as the joint is out.
+            var near: f32 = 0.0
+            loop q in 0..4 { if s.joints[ties[i].joints[q] as i64] as i64 == pair { near += ties[i].weights[q] } }
+            if more.len > 0 { loop q in 0..4 { if s.joints[more[i].joints[q] as i64] as i64 == pair { near += more[i].weights[q] } } }
+            let over = math.abs(here) > (if w > near { 0.02 * c.r.height } else { math.max(0.05 * c.r.height, math.abs(own)) })
+            if here * own < 0.0 && over && w > 0.05 && w > worst[b] {
+                worst[b] = w
+                which[b] = i
+            }
+        }
+    }
+    if loose > 0 { tell(c, Kind.Loose, -1, s.name, last, loose as f64) }
+    loop b in 0..n {
+        if which[b] >= 0 { tell(c, Kind.WrongSide, s.joints[b] as i64, s.name, which[b], worst[b] as f64) }
+        let box = boxes[b]
+        if box.is_empty() { continue }
+        let j = s.joints[b] as i64
+        let long = math.distance(box.lo, box.hi)
+        let out = math.norm(math.max(math.max(box.lo - c.at[j], c.at[j] - box.hi), [0.0 as f32; 3]))
+        if out > 0.25 * long && out > 0.02 * c.r.height { tell(c, Kind.Outside, j, s.name, -1, (out / math.max(long, 1e-9)) as f64) }
+    }
+    // Along an edge, how much of the weight went to other joints.
+    let weight = fn(t: *skin.Tie, b: u16) -> f32 {
+        var w: f32 = 0.0
+        loop k in 0..4 { if t.joints[k] == b { w += t.weights[k] } }
+        return w
+    }
+    if more.len > 0 { return }
+    loop b in 0..n {
+        worst[b] = 0.0
+        which[b] = -1
+    }
+    loop t in triangles {
+        loop k in 0..3 {
+            let (i, j) = (t[k] as i64, t[(k + 1) % 3] as i64)
+            var (stays, first_of) = (0.0 as f32, math.min(ties[i].joints[0], ties[j].joints[0]) as i64)
+            loop q in 0..4 { stays += math.min(ties[i].weights[q], weight(&ties[j], ties[i].joints[q])) }
+            let jump = 1.0 - stays
+            if jump > 0.75 && jump > worst[first_of] {
+                worst[first_of] = jump
+                which[first_of] = i
+            }
+        }
+    }
+    loop b in 0..n { if which[b] >= 0 { tell(c, Kind.Jump, s.joints[b] as i64, s.name, which[b], worst[b] as f64) } }
+}
+
+// ---------------------------------------------------------------------------
+// Solvers and clips
+// ---------------------------------------------------------------------------
+
+// The limb, from its root, reaches so far; and how far its goal is.
+fn reach(b: *solve.Body, root: rig.Joint, middle: rig.Joint, end: rig.Joint, goal: rig.Joint) -> f32 {
+    return math.distance(b.at(goal), b.at(root)) / math.max(math.distance(b.at(root), b.at(middle)) + math.distance(b.at(middle), b.at(end)), 1e-9)
+}
+
+/// The solvers of a setup, at rest. (Rows that nobody reads `Bound.unread` tells.)
+up fn Check.solvers(c: *Check, o: *order.Order) {
+    let r = c.r
+    let scratch = rig.own(c.memory)
+    defer rig.disown(scratch)
+    var (p, m) = (pose.Pose.new(scratch, r), pose.Model.new(scratch, r))
+    var b = solve.Body { rig: r, pose: &p, model: &m }
+    b.renew()
+    // Who turns each joint first.
+    let owners = rig.many(scratch, r.count(), "")
+    let claim = fn(c: *Check, owners: []str, j: rig.Joint, by: str) {
+        let i = j as i64
+        if owners[i].len > 0 && owners[i] != by { tell(c, Kind.Shared, i, fmt.format(c.memory, "{} and {}", owners[i], by), -1, 0.0) } else { owners[i] = by }
+    }
+    loop i in 0..o.limbs.len {
+        let l = &o.limbs[i]
+        let x = &l.bone.limb
+        claim(c, owners, x.root, l.name)
+        claim(c, owners, x.middle, l.name)
+        if l.follow.goal as i64 >= 0 {
+            let off = math.distance(b.at(l.follow.goal), b.at(x.end))
+            if off > 0.02 * r.height { tell(c, Kind.Drifted, l.follow.goal as i64, l.name, -1, off as f64) }
+        }
+        if l.follow.toward as i64 >= 0 {
+            let line = solve.way(b.at(x.end) - b.at(x.root))
+            if line != null {
+                let bend = solve.square(b.at(x.middle) - b.at(x.root), line)
+                if math.norm(bend) > 1e-4 * r.height && math.dot(solve.square(b.at(l.follow.toward) - b.at(x.root), line), bend) < 0.0 { tell(c, Kind.Behind, l.follow.toward as i64, l.name, -1, 0.0) }
+            }
+        }
+    }
+    let feet = o.feet
+    if feet != null {
+        loop f in feet.feet {
+            claim(c, owners, f.bone.limb.root, "feet")
+            claim(c, owners, f.bone.limb.middle, "feet")
+        }
+    }
+    loop x in o.chains { loop j in x.chain.joints[0..x.chain.joints.len - 1] { claim(c, owners, j, x.name) } }
+    loop x in o.aims { loop j in x.aim.joints { claim(c, owners, j, x.name) } }
+    loop x in o.body.all { claim(c, owners, x.joint, "a constraint") }
+    if o.springs != null {
+        let s = &o.springs as *spring.Springs
+        loop k in 0..s.weights.len {
+            loop i in 0..r.count() { if s.turns(k, i as rig.Joint) { claim(c, owners, i as rig.Joint, "a spring") } }
+            let (j, deep) = s.deepest(&b, k)
+            if deep > 0.005 * r.height { tell(c, Kind.Through, j as i64, "a spring", -1, deep as f64) }
+        }
+    }
+}
+
+/// Clips that belong together, such as a walk in four directions: each by itself, and markers that some have and others lack. A
+/// span called as a leg of the setup is one in which that foot is planted.
+up fn Check.clips(c: *Check, all: []*clip.Clip, hero: ?*setup.Bound, o: ?*order.Order) {
+    let r = c.r
+    let scratch = rig.own(c.memory)
+    defer rig.disown(scratch)
+    let (a, b) = (mem.create[pose.Pose](scratch), mem.create[pose.Pose](scratch))
+    a.* = pose.Pose.new(scratch, r)
+    b.* = pose.Pose.new(scratch, r)
+    let (m, end) = (mem.create[pose.Model](scratch), mem.create[pose.Model](scratch))
+    m.* = pose.Model.new(scratch, r)
+    end.* = pose.Model.new(scratch, r)
+    let above = r.axes.above.unit[f32]()
+    // For each joint, how it is worst in this clip and in which frame.
+    let (fast, fast_at) = (rig.many(scratch, r.count(), 0.0 as f32), rig.many(scratch, r.count(), -1))
+    let (over, over_at) = (rig.many(scratch, r.count(), 0.0 as f32), rig.many(scratch, r.count(), -1))
+    loop x in all {
+        rig.copy(fast, rig.many(scratch, r.count(), 0.0 as f32))
+        rig.copy(over, fast)
+        x.pose(0.0, a)
+        a.to_model(r, m)
+        // The last frame of a loop, and not the first of the next round.
+        let whole = x.long * (1.0 - 1e-12)
+        x.pose(whole, b)
+        b.to_model(r, end)
+        if x.loops {
+            var (far, which) = (0.0 as f32, 0)
+            loop i in 0..r.count() {
+                let off = math.distance(m.at[i][3].xyz, end.at[i][3].xyz)
+                if off > far {
+                    far = off
+                    which = i
+                }
+            }
+            if far > 0.01 * r.height { tell(c, Kind.Open, which, x.name, -1, far as f64) }
+        }
+        let every = if x.count > 1 { x.long / (x.count - 1) as f64 } else { 0.0 }
+        var near: f32 = 0.0
+        var (near_at, near_who) = (-1, -1)
+        loop k in 0..x.count as i64 {
+            x.pose(math.min(k as f64 * every, whole), b)
+            if k > 0 {
+                loop i in 0..r.count() {
+                    let turned = b.get(i as rig.Joint).turn.angle(a.get(i as rig.Joint).turn)
+                    if turned > fast[i] {
+                        fast[i] = turned
+                        fast_at[i] = k
+                    }
+                }
+            }
+            if hero != null {
+                loop i in 0..r.count() {
+                    let l = hero.limits[i]
+                    if l == null { continue }
+                    let own = b.get(i as rig.Joint).turn
+                    let off = (&(l as limit.Limit)).clamp(own).angle(own)
+                    if off > over[i] {
+                        over[i] = off
+                        over_at[i] = k
+                    }
+                }
+            }
+            if o != null {
+                b.to_model(r, m)
+                let body = solve.Body { rig: r, pose: b, model: m }
+                loop l in o.limbs {
+                    if l.follow.goal as i64 < 0 { continue }
+                    let y = &l.bone.limb
+                    let much = reach(&body, y.root, y.middle, y.end, l.follow.goal)
+                    if much > near {
+                        near = much
+                        near_at = k
+                        near_who = l.follow.goal as i64
+                    }
+                }
+            }
+            rig.copy(a.joints, b.joints)
+        }
+        loop i in 0..r.count() {
+            if fast[i] > 1.5 { tell(c, Kind.Fast, i, x.name, fast_at[i], fast[i] as f64) }
+            if over[i] > 0.1 { tell(c, Kind.Breaks, i, x.name, over_at[i], over[i] as f64) }
+        }
+        if near > 1.02 { tell(c, Kind.OutOfReach, near_who, x.name, near_at, near as f64) }
+        if hero == null { continue }
+        loop k in x.markers {
+            let s = hero.setup.find("leg", k.name)
+            if s == null || k.long <= 0.0 { continue }
+            var foot: ?rig.Joint = null
+            loop row in s.rows { if row.key.text == "end" && row.values.len == 1 { foot = r.find(row.values[0].text) } }
+            if foot == null { continue }
+            var (from, most) = ([0.0; 3], 0.0)
+            let n = math.max(math.ceil(k.long / math.max(every, 1e-3)) as i64, 1)
+            loop q in 0..n + 1 {
+                var t = k.at + k.long * q as f64 / n as f64
+                // A span may go on over the end of a loop, one round further.
+                var round = trs.Trs.still[f64]()
+                if t > x.long && x.loops {
+                    t -= x.long
+                    round = x.gone_to(x.long)
+                }
+                x.pose(math.min(t, whole), b)
+                b.to_model(r, m)
+                let way = round.mul(x.gone_to(math.min(t, x.long)))
+                let here = way.apply(m.at[foot as i64][3].xyz as [3]f64)
+                if q == 0 { from = here }
+                let v = here - from
+                most = math.max(most, math.norm(v - (above as [3]f64) * math.dot(v, above as [3]f64)))
+            }
+            if most > 0.02 * r.height as f64 { tell(c, Kind.Slides, foot as i64, x.name, math.round(k.at / math.max(every, 1e-9)) as i64, most) }
+        }
+    }
+    // What one has the others should have too.
+    loop x in all {
+        loop y in all {
+            loop k in y.markers {
+                var has = false
+                loop own in x.markers { if own.name == k.name { has = true } }
+                loop f in c.faults.slice() { if f.kind == Kind.Lacks && f.what == x.name && f.who == k.name { has = true } }
+                if !has { c.faults.push(Fault { kind: Kind.Lacks, who: rig.kept_text(c.memory, k.name), what: rig.kept_text(c.memory, x.name) }) }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use kit.math.axes
+test use kit.anim.clip.build
+test use kit.anim.lines
+test use kit.anim.setup.orient
+test use kit.anim.setup.template
+test use kit.anim.value.marker
+
+// A person with a setup, and more of it if asked.
+test type Hero = { made: template.Made, hero: setup.Bound, o: order.Order }
+test fn Hero.new(m: *mem.Arena, more: str) -> *Hero {
+    let h = mem.create[Hero](m)
+    var p = template.biped(m, template.Biped { goals: true })
+    p.text.push_str(more)
+    h.made = p.make(axes.HOME, orient.Rule {}, m) catch { panic("it is a rig") }
+    p.free()
+    var bad = lines.Faults.new(m)
+    defer bad.free()
+    h.hero = setup.bind(&h.made.setup, &h.made.rig, m, &bad) catch { panic("its names are there") }
+    h.o = order.Order.new(&h.hero, m, true, &bad) catch { panic("its solvers can be made") }
+    return h
+}
+test fn Hero.free(h: *Hero) {
+    h.o.free()
+    h.hero.free()
+    h.made.rig.free()
+}
+test fn told(c: *Check) -> str {
+    var out = fmt.StringBuilder.new(c.memory)
+    c.write(&out)
+    return rig.kept_text(c.memory, out.as_str())
+}
+test fn number_of(r: *rig.Rig, name: str) -> rig.Joint {
+    let j = r.find(name)
+    if j == null { panic("it is there") }
+    return j
+}
+
+test "a good person has no faults, and one that is made badly has each told by its joint" {
+    let m = rig.own(&testing.alloc)
+    defer rig.disown(m)
+    var h = Hero.new(m, "")
+    defer h.free()
+    let r = &h.made.rig
+    var c = Check.new(m, r, &h.hero.roles)
+    c.rig()
+    c.solvers(&h.o)
+    assert(told(&c) == "")
+    c.free()
+
+    let change = fn(r: *rig.Rig, name: str, at: [3]f32, size: f32, by: [3]f32) {
+        let j = number_of(r, name)
+        var own = rig.one(r.rest, j)
+        own.at += at
+        own.size *= size
+        own.turn = own.turn.mul(quat.Quat.exp(by)).normalize()
+        rig.put(r.rest, j, own)
+    }
+    change(r, "leftHand", [0.0; 3], 2.0, [0.0; 3])
+    change(r, "rightToes", [0.0; 3], 1.0, [0.0, 0.8, 0.0])
+    // The arms go down with it, and their goals do not.
+    change(r, "chest", -rig.one(r.rest, number_of(r, "chest")).at, 1.0, [0.0; 3])
+    change(r, "LeftHandGoal", [0.2, 0.0, 0.0], 1.0, [0.0; 3])
+    change(r, "RightElbowHint", [0.0, 0.0, 2.0], 1.0, [0.0; 3])
+    var d = Check.new(m, r, &h.hero.roles)
+    d.rig()
+    d.solvers(&h.o)
+    let want = "NoLength chest\nScaled leftHand: 1.000\nUneven leftToes, rightToes: 0.800\nDrifted LeftHandGoal, left_arm: 0.235\nDrifted RightHandGoal, right_arm: 0.123\nBehind RightElbowHint, right_arm\n"
+    if told(&d) != want { fmt.println("{}", told(&d)) }
+    assert(told(&d) == want)
+    // Said to look the other way, it stands wrong.
+    r.axes = axes.Axes { right: axes.Toward.XPlus, above: axes.Toward.YPlus, ahead: axes.Toward.ZMinus, metre: 100.0 }
+    d.faults.clear()
+    d.rig()
+    assert(d.count(Kind.Stance) == 5 && d.count(Kind.Height) == 1 && d.count(Kind.Reversed) == 1)
+    d.free()
+}
+
+test "solvers at one joint, and a strand in what it should stay out of" {
+    let m = rig.own(&testing.alloc)
+    defer rig.disown(m)
+    var h = Hero.new(m, "\ncollider belly\n    joint hips\n    radius 0.5\n\nspring arm\n    joints leftLowerArm leftHand\n    meets belly\n\nspring leg\n    joints rightFoot rightToes\n    meets belly\n    radius 0.6\n")
+    defer h.free()
+    var c = Check.new(m, &h.made.rig, &h.hero.roles)
+    defer c.free()
+    c.solvers(&h.o)
+    assert(c.count(Kind.Shared) == 1 && c.count(Kind.Through) == 1 && c.faults.slice()[0].who == "leftLowerArm" && c.faults.slice()[1].who == "rightFoot")
+}
+
+test "points on the wrong side, on nothing, and torn from the next" {
+    let m = rig.own(&testing.alloc)
+    defer rig.disown(m)
+    var h = Hero.new(m, "")
+    defer h.free()
+    let r = &h.made.rig
+    // A ball of points about the ends of both arms, each on its own hand.
+    let (left, right) = (number_of(r, "leftHand"), number_of(r, "rightHand"))
+    let binds = rig.many(m, 2, math.identity[f32, 4]())
+    let all = [left, right]
+    loop i, j in all[..] {
+        let (at, turn) = solve.at_rest(r, j)
+        binds[i] = trs.Trs[f32] { at, turn, size: [1.0; 3] }.inverse().to_matrix()
+    }
+    let s = rig.Skin { name: "gloves", joints: all[..], bind: binds }
+    let points = rig.many(m, 16, skin.Point { place: [0.0; 3] })
+    let ties = rig.many(m, 16, skin.Tie { weights: [1.0, 0.0, 0.0, 0.0] })
+    loop i in 0..16 {
+        let at = solve.at_rest(r, all[i / 8]).0
+        points[i].place = at + [if (i & 1) != 0 { 0.05 } else { -0.05 }, if (i & 2) != 0 { 0.05 } else { -0.05 }, if (i & 4) != 0 { 0.05 } else { -0.05 }]
+        ties[i].joints[0] = (i / 8) as u16
+    }
+    let faces: [2][3]u32 = [[0, 1, 2], [2, 1, 3]]
+    var c = Check.new(m, r, &h.hero.roles)
+    defer c.free()
+    c.skin(&s, points, ties, ties[0..0], faces[..])
+    assert(told(&c) == "")
+    ties[3].joints[0] = 1
+    ties[9].weights[0] = 0.0
+    c.skin(&s, points, ties, ties[0..0], faces[..])
+    assert(c.count(Kind.Loose) == 1 && c.count(Kind.WrongSide) == 1 && c.count(Kind.Jump) == 1 && c.faults.len == 3)
+    loop f in c.faults.slice() { if f.kind == Kind.WrongSide { assert(f.who == "rightHand" && f.at == 3 && f.much == 1.0) } }
+}
+
+test "a loop that does not close, a foot that slides, a leap, a limit and a goal out of reach" {
+    let m = rig.own(&testing.alloc)
+    defer rig.disown(m)
+    var h = Hero.new(m, "\nlimit neck\n    cone 10deg\n")
+    defer h.free()
+    let r = &h.made.rig
+    var p = pose.Pose.new(m, r)
+    let make = fn(m: *mem.Arena, r: *rig.Rig, name: str, p: *pose.Pose, what: i64) -> *clip.Clip {
+        var k = build.Keys.new(m, r, name)
+        k.loops = true
+        loop i in 0..11 {
+            p.rest(r)
+            let t = i as f32 / 10.0
+            let turn = fn(r: *rig.Rig, p: *pose.Pose, name: str, by: [3]f32) { rig.put_turn(p.joints, number_of(r, name), rig.turn_of(r.rest, number_of(r, name)).mul(quat.Quat.exp(by)).normalize()) }
+            if what == 1 {
+                turn(r, p, "leftUpperLeg", [t * 0.4, 0.0, 0.0])
+                turn(r, p, "neck", [0.5 * math.sin(t * 6.2831855), 0.0, 0.0])
+                if i == 4 { turn(r, p, "rightHand", [2.0, 0.0, 0.0]) }
+                var goal = rig.one(r.rest, number_of(r, "LeftHandGoal"))
+                goal.at.x += 3.0 * math.sin(t * 6.2831855)
+                p.set(number_of(r, "LeftHandGoal"), goal)
+            }
+            k.record(p, i as f64 * 0.1)
+        }
+        k.mark(marker.Marker { name: "left", at: 0.2, long: 0.5 })
+        if what == 0 { k.mark(marker.Marker { name: "step", at: 0.1 }) }
+        let c = mem.create[clip.Clip](m)
+        c.* = (k.clip(build.How { rate: 10.0 }, m) catch { panic("it is a clip") }).clip
+        k.free()
+        return c
+    }
+    let (good, wrong) = (make(m, r, "good", &p, 0), make(m, r, "wrong", &p, 1))
+    var c = Check.new(m, r, &h.hero.roles)
+    defer c.free()
+    c.clips([good][..], &h.hero, &h.o)
+    assert(told(&c) == "")
+    c.clips([good, wrong][..], &h.hero, &h.o)
+    loop k in [Kind.Open, Kind.Slides, Kind.Breaks, Kind.OutOfReach, Kind.Lacks][..] {
+        if c.count(k) != 1 { fmt.println("{}", told(&c)) }
+        assert(c.count(k) == 1)
+    }
+    // There and back.
+    assert(c.count(Kind.Fast) == 1 && c.faults.len == 6)
+    good.free()
+    wrong.free()
+}

@@ -1,0 +1,777 @@
+//! A graph as text, to be written by hand, by a tool, and compared line by line.
+//!
+//!     graph person
+//!
+//!     param speed: number
+//!     param grounded: bool
+//!     param jump: bool
+//!     param aim: pair
+//!     param stance: one of stand crouch
+//!
+//!     line walk by speed smooth 0.1
+//!         0 idle
+//!         1.4 walking
+//!         4.5 running
+//!         sync left right
+//!
+//!     plane look by aim
+//!         -1 0 look_left
+//!         0 0 look_ahead
+//!         1 0 look_right
+//!         0 1 look_up
+//!
+//!     pick ground by stance
+//!         stand walk
+//!         crouch crouching
+//!
+//!     machine body
+//!         state move = ground
+//!         state air = fall hold 0.1
+//!         state land = landing
+//!         any -> air when not grounded fade 0.1
+//!         air -> land when grounded fade 0.05
+//!         land -> move when finished or speed > 1
+//!         move -> air when rises jump within 0.15
+//!
+//!     slot action
+//!
+//!     stack all = body
+//!         over action mask upper
+//!         add look by 1
+//!
+//!     out all
+//!
+//! A line that begins with a space belongs to the last that did not. `#` begins a note, which stays with what follows it. A
+//! name of other than letters, digits, `_` and `.`, or one that is a word of this language, is written in quotes. A name means
+//! a node if there is one, else a clip; `clip run` is the clip in any case.
+//!
+//! The other nodes: `clip fast = running speed 1.5 round` (or `once`), `scrub door = opening by gap`, `mix faces` with rows
+//! `smile by joy`, `pick fidget by chance` (or `by chance again`) with rows `2 scratch`, `pick mood` with rows `limp when hurt
+//! > 0.5` and a last `walk`, `use legs = quadruped with pace = speed`. Rows of a stack are `over`, `over_in_model`, `add` and
+//! `add_in_model`. A move may say where the next state begins: `at 0.5`, or `at same` for the part at which the last one was.
+//!
+//! **There is one form.** What `write` writes, `read` reads, and written again it is the same text.
+
+use std.fmt
+use std.math
+use std.mem
+use std.num
+use std.vec
+use kit.anim.graph
+use kit.anim.lines
+use kit.anim.player
+use kit.anim.rig
+
+type Reader = {
+    memory: mem.Allocator,
+    bad: *lines.Faults,
+    // The line that is read: its pieces, and the next of them.
+    line: i32 = 0,
+    tokens: vec.Vec[lines.Token],
+    at: i64 = 0,
+    // The notes since the last line that was one; and whether something is wrong with this line, so that no more is said of it.
+    note: fmt.StringBuilder,
+    lost: bool = false,
+}
+
+fn Reader.wrong(r: *Reader, says: str) {
+    if r.lost { return }
+    r.lost = true
+    let t = r.tokens.slice()
+    let column = if r.at < t.len { t[r.at].column } else if t.len > 0 { t[t.len - 1].column + t[t.len - 1].text.len as i32 } else { 1 }
+    r.bad.add(r.line, column, if r.at < t.len { fmt.format(r.memory, "{}, and not {}", says, t[r.at].text) } else { says })
+}
+
+// A line's pieces.
+fn Reader.cut(r: *Reader, line: str) {
+    r.at = 0
+    r.lost = !lines.cut(line, r.line, r.memory, &r.tokens, &r.note, r.bad)
+}
+
+fn Reader.more(r: *Reader) -> bool { return r.at < r.tokens.len }
+fn Reader.peek(r: *Reader, word: str) -> bool {
+    if !r.more() { return false }
+    let t = &r.tokens.slice()[r.at]
+    return !t.quoted && t.text == word
+}
+fn Reader.word(r: *Reader, word: str) -> bool {
+    let is = r.peek(word)
+    if is { r.at += 1 }
+    return is
+}
+fn Reader.expect(r: *Reader, word: str) { if !r.word(word) { r.wrong(fmt.format(r.memory, "{} belongs here", word)) } }
+
+fn Reader.name(r: *Reader, what: str) -> str {
+    let t = r.tokens.slice()
+    if r.at >= t.len || !t[r.at].quoted && (!lines.in_name(t[r.at].text[0]) || t[r.at].text[0] >= '0' && t[r.at].text[0] <= '9') {
+        r.wrong(what)
+        return ""
+    }
+    if !t[r.at].quoted {
+        loop w in graph.RESERVED[..] {
+            if w == t[r.at].text {
+                r.wrong(fmt.format(r.memory, "{} (if this is one, it is to be in quotes)", what))
+                return ""
+            }
+        }
+    }
+    r.at += 1
+    return t[r.at - 1].text
+}
+
+fn Reader.is_number(r: *Reader) -> bool {
+    if !r.more() { return false }
+    let t = r.tokens.slice()[r.at]
+    return !t.quoted && (t.text[0] >= '0' && t.text[0] <= '9' || t.text[0] == '-' && t.text.len > 1 || t.text[0] == '.')
+}
+fn Reader.number(r: *Reader) -> f64 {
+    if r.is_number() {
+        let x = num.parse_f64(r.tokens.slice()[r.at].text) catch { math.NAN }
+        if math.is_finite(x) {
+            r.at += 1
+            return x
+        }
+    }
+    r.wrong("a number belongs here")
+    return 0.0
+}
+
+fn Reader.value(r: *Reader) -> graph.Value {
+    if r.is_number() { return graph.Value.Fixed(r.number() as f32) }
+    return graph.Value.Of(r.name("a number, or one of the graph's by its name, belongs here"))
+}
+fn Reader.ref(r: *Reader) -> graph.Ref {
+    let clip = r.word("clip")
+    return graph.Ref { name: r.name("the name of a node or clip belongs here"), clip }
+}
+fn Reader.end(r: *Reader) { if r.more() { r.wrong("the line should end here") } }
+
+fn Reader.noted(r: *Reader) -> str {
+    let s = rig.kept_text(r.memory, r.note.as_str())
+    r.note.clear()
+    return s
+}
+
+// A condition: what is joined comes before what joins it.
+snode conditions {
+    fn Reader.one(r: *Reader, out: *vec.Vec[graph.Test]) {
+        if r.word("(") {
+            r.either(out)
+            r.expect(")")
+            return
+        }
+        if r.word("not") {
+            r.one(out)
+            out.push(graph.Test.Not)
+            return
+        }
+        if r.word("finished") {
+            out.push(graph.Test.Finished)
+            return
+        }
+        if r.word("after") {
+            out.push(graph.Test.After(r.number()))
+            return
+        }
+        if r.word("for") {
+            out.push(graph.Test.For(r.number()))
+            return
+        }
+        if r.word("in") {
+            out.push(graph.Test.In(r.name("the name of a span belongs here")))
+            return
+        }
+        if r.word("rises") {
+            let name = r.name("the name of a yes or no belongs here")
+            let within = if r.word("within") { r.number() } else { 0.0 }
+            out.push(graph.Test.Rises(name, within))
+            return
+        }
+        let name = r.name("a condition belongs here")
+        if r.word("is") {
+            var options = vec.Vec.new[str](r.memory)
+            loop {
+                options.push(r.name("a case of the choice belongs here"))
+                if !r.word("|") { break }
+            }
+            out.push(graph.Test.Is(name, rig.kept(r.memory, options.slice())))
+            return
+        }
+        let signs = ["<", "<=", ">", ">=", "==", "!="]
+        let ops = [graph.Op.Below, graph.Op.AtMost, graph.Op.Above, graph.Op.AtLeast, graph.Op.Equal, graph.Op.Other]
+        loop i, s in signs[..] {
+            if r.word(s) {
+                out.push(graph.Test.Compare(name, ops[i], r.number() as f32))
+                return
+            }
+        }
+        out.push(graph.Test.Yes(name))
+    }
+    fn Reader.both(r: *Reader, out: *vec.Vec[graph.Test]) {
+        r.one(out)
+        loop r.word("and") {
+            r.one(out)
+            out.push(graph.Test.And)
+        }
+    }
+    fn Reader.either(r: *Reader, out: *vec.Vec[graph.Test]) {
+        r.both(out)
+        loop r.word("or") {
+            r.both(out)
+            out.push(graph.Test.Or)
+        }
+    }
+}
+fn Reader.when(r: *Reader) -> []graph.Test {
+    var out = vec.Vec.new[graph.Test](r.memory)
+    r.either(&out)
+    return rig.kept(r.memory, out.slice())
+}
+
+// The rows of the node that is read, of whatever sort it is.
+type Rows = {
+    points: vec.Vec[graph.Point],
+    marks: vec.Vec[str],
+    sync: bool = false,
+    ways: vec.Vec[graph.Way],
+    parts: vec.Vec[graph.Part],
+    rows: vec.Vec[graph.Row],
+    states: vec.Vec[graph.State],
+    moves: vec.Vec[graph.Move],
+}
+
+// The rows go into the last node, whose head was read when there were none.
+fn Reader.close(r: *Reader, rows: *Rows, nodes: *vec.Vec[graph.Node]) {
+    let n = &nodes.slice()[nodes.len - 1]
+    let m = r.memory
+    match n.is {
+        Line(b) | Plane(b) => {
+            var d = b
+            d.points = rig.kept(m, rows.points.slice())
+            if rows.sync { d.sync = rig.kept(m, rows.marks.slice()) }
+            n.is = match n.is { Line(_) => graph.What.Line(d) _ => graph.What.Plane(d) }
+        }
+        Pick(b) => {
+            var d = b
+            d.ways = rig.kept(m, rows.ways.slice())
+            n.is = graph.What.Pick(d)
+        }
+        Mix(_) => { n.is = graph.What.Mix(rig.kept(m, rows.parts.slice())) }
+        Stack(b) => { n.is = graph.What.Stack(graph.Stack { base: b.base, rows: rig.kept(m, rows.rows.slice()) }) }
+        Machine(_) => { n.is = graph.What.Machine(graph.Machine { states: rig.kept(m, rows.states.slice()), moves: rig.kept(m, rows.moves.slice()) }) }
+        _ => {}
+    }
+    rows.points.clear()
+    rows.marks.clear()
+    rows.sync = false
+    rows.ways.clear()
+    rows.parts.clear()
+    rows.rows.clear()
+    rows.states.clear()
+    rows.moves.clear()
+}
+
+// A row of the node `n`.
+fn Reader.row(r: *Reader, rows: *Rows, n: *graph.Node) {
+    let (line, note) = (r.line, r.noted())
+    match n.is {
+        Line(_) | Plane(_) => {
+            if r.word("sync") {
+                rows.sync = true
+                loop r.more() && !r.lost { rows.marks.push(r.name("the name of a mark belongs here")) }
+                return
+            }
+            let x = r.number() as f32
+            let y = match n.is { Plane(_) => r.number() as f32 _ => 0.0 }
+            rows.points.push(graph.Point { at: [x, y], node: r.ref(), line, note })
+        }
+        Pick(p) => {
+            var w = graph.Way { node: graph.Ref { name: "" }, line, note }
+            match p.by {
+                Option(_) => { w.option = r.name("a case of the choice belongs here") }
+                Chance(_) => { w.weight = r.number() as f32 }
+                First => {}
+            }
+            w.node = r.ref()
+            if r.word("when") { match p.by { First => { w.when = r.when() } _ => { r.wrong("only a pick by nothing has conditions") } } }
+            rows.ways.push(w)
+        }
+        Mix(_) => {
+            let node = r.ref()
+            r.expect("by")
+            rows.parts.push(graph.Part { node, by: r.value(), line, note })
+        }
+        Stack(_) => {
+            var lay = player.Lay.Over
+            if r.word("over_in_model") { lay = player.Lay.OverInModel } else if r.word("add") { lay = player.Lay.Add } else if r.word("add_in_model") { lay = player.Lay.AddInModel } else {
+                if !r.word("over") { r.wrong("over, over_in_model, add or add_in_model belongs here") }
+            }
+            var x = graph.Row { lay, node: r.ref(), line, note }
+            if r.word("mask") { x.mask = r.name("the name of a mask belongs here") }
+            if r.word("by") { x.by = r.value() }
+            rows.rows.push(x)
+        }
+        Machine(_) => {
+            if r.word("state") {
+                let name = r.name("the state's name belongs here")
+                r.expect("=")
+                var x = graph.State { name, node: r.ref(), line, note }
+                if r.word("hold") { x.hold = r.number() }
+                rows.states.push(x)
+                return
+            }
+            var from = vec.Vec.new[str](r.memory)
+            if !r.word("any") {
+                loop {
+                    from.push(r.name("state, any, or the name of a state belongs here"))
+                    if !r.word(",") { break }
+                }
+            }
+            r.expect("->")
+            let to = r.name("the name of a state belongs here")
+            r.expect("when")
+            var x = graph.Move { from: rig.kept(r.memory, from.slice()), to, when: r.when(), line, note }
+            if r.word("fade") { x.fade = r.number() }
+            if r.word("at") { x.start = if r.word("same") { graph.Start.Same } else { graph.Start.At(r.number()) } }
+            rows.moves.push(x)
+        }
+        _ => { r.wrong("this node has no rows") }
+    }
+}
+
+// A line that is no row, and no `graph`, `param` or `out`.
+fn Reader.head(r: *Reader, sort: str) -> ?graph.What {
+    let name_of_plane = fn(v: graph.Value, r: *Reader) -> [2]graph.Value {
+        return match v { Of(s) => [graph.Value.Of(fmt.format(r.memory, "{}.x", s)), graph.Value.Of(fmt.format(r.memory, "{}.y", s))] x => [x, x] }
+    }
+    if sort == "clip" {
+        r.expect("=")
+        var d = graph.Play { clip: r.name("the name of a clip belongs here") }
+        if r.word("speed") { d.speed = r.value() }
+        if r.word("round") { d.round = true } else if r.word("once") { d.round = false }
+        return graph.What.Clip(d)
+    }
+    if sort == "scrub" {
+        r.expect("=")
+        let clip = r.name("the name of a clip belongs here")
+        r.expect("by")
+        return graph.What.Scrub(graph.Scrub { clip, by: r.value() })
+    }
+    if sort == "line" || sort == "plane" {
+        r.expect("by")
+        let v = r.value()
+        var by = [v, graph.Value.Fixed(0.0)]
+        if sort == "plane" { by = if r.word(",") { [v, r.value()] } else { name_of_plane(v, r) } }
+        var d = graph.Blend { by, points: [graph.Point { at: [0.0; 2], node: graph.Ref { name: "" } }][0..0] }
+        if r.word("smooth") { d.smooth = r.number() }
+        return if sort == "line" { graph.What.Line(d) } else { graph.What.Plane(d) }
+    }
+    if sort == "pick" {
+        var by = graph.By.First
+        if r.word("by") { by = if r.word("chance") { graph.By.Chance(r.word("again")) } else { graph.By.Option(r.name("a choice, or chance, belongs here")) } }
+        var d = graph.Pick { by, ways: [graph.Way { node: graph.Ref { name: "" } }][0..0] }
+        if r.word("fade") { d.fade = r.number() }
+        return graph.What.Pick(d)
+    }
+    if sort == "mix" { return graph.What.Mix([graph.Part { node: graph.Ref { name: "" }, by: graph.Value.Fixed(0.0) }][0..0]) }
+    if sort == "stack" {
+        r.expect("=")
+        return graph.What.Stack(graph.Stack { base: r.ref(), rows: [graph.Row { lay: player.Lay.Over, node: graph.Ref { name: "" } }][0..0] })
+    }
+    if sort == "machine" {
+        return graph.What.Machine(graph.Machine {
+            states: [graph.State { name: "", node: graph.Ref { name: "" } }][0..0], moves: [graph.Move { from: [""][0..0], to: "", when: [graph.Test.Finished][0..0] }][0..0],
+        })
+    }
+    if sort == "slot" { return graph.What.Slot(if r.word("=") { r.ref() } else { null }) }
+    if sort == "use" {
+        r.expect("=")
+        let name = r.name("the name of a graph belongs here")
+        var gives = vec.Vec.new[graph.Give](r.memory)
+        if r.word("with") {
+            loop {
+                let to = r.name("the name of one of its numbers belongs here")
+                r.expect("=")
+                gives.push(graph.Give { name: to, from: r.name("the name of one of the graph's numbers belongs here") })
+                if !r.word(",") { break }
+            }
+        }
+        return graph.What.Use(graph.Use { graph: name, gives: rig.kept(r.memory, gives.slice()) })
+    }
+    return null
+}
+
+/// Reads a graph. All that is not as it should be is put to `bad`, each with line and column. The graph lies in `alloc`'s
+/// memory, best an arena, and holds nothing of `source`.
+up fn read(source: str, alloc: mem.Allocator, bad: *lines.Faults) -> graph.Graph ! graph.GraphErr {
+    let text = rig.kept_text(alloc, source)
+    let before = bad.all.len
+    let scratch = rig.own(alloc)
+    defer rig.disown(scratch)
+    var r = Reader { memory: alloc, bad, tokens: vec.Vec.new[lines.Token](scratch), note: fmt.StringBuilder.new(scratch) }
+    var rows = Rows {
+        points: vec.Vec.new[graph.Point](scratch), marks: vec.Vec.new[str](scratch), ways: vec.Vec.new[graph.Way](scratch), parts: vec.Vec.new[graph.Part](scratch),
+        rows: vec.Vec.new[graph.Row](scratch), states: vec.Vec.new[graph.State](scratch), moves: vec.Vec.new[graph.Move](scratch),
+    }
+    var params = vec.Vec.new[graph.Param](scratch)
+    var nodes = vec.Vec.new[graph.Node](scratch)
+    var (name, note) = ("", "")
+    var out: ?graph.Ref = null
+    // Whether the rows that come belong to a node.
+    var open = false
+    var at = 0
+    loop at < text.len {
+        var end = at
+        loop end < text.len && text[end] != '\n' { end += 1 }
+        let line = text[at..end]
+        at = end + 1
+        r.line += 1
+        r.cut(line)
+        if r.tokens.len == 0 { continue }
+        if line[0] == ' ' || line[0] == '\t' {
+            if !open {
+                r.wrong("a row that belongs to nothing")
+                continue
+            }
+            r.row(&rows, &nodes.slice()[nodes.len - 1])
+            r.end()
+            continue
+        }
+        if open { r.close(&rows, &nodes) }
+        open = false
+        let sort = r.tokens.slice()[0].text
+        if sort == "out" {
+            r.at = 1
+            if out != null { r.wrong("a second out") }
+            out = r.ref()
+            r.end()
+            continue
+        }
+        let mine = r.noted()
+        if sort == "graph" {
+            r.at = 1
+            name = r.name("the graph's name belongs here")
+            note = mine
+            r.end()
+            continue
+        }
+        if sort == "param" {
+            r.at = 1
+            var p = graph.Param { name: r.name("the number's name belongs here"), kind: graph.Kind.Number, line: r.line, note: mine }
+            r.expect(":")
+            if r.word("bool") { p.kind = graph.Kind.YesNo } else if r.word("pair") { p.kind = graph.Kind.Pair } else if r.word("triple") { p.kind = graph.Kind.Triple } else if r.word("one") {
+                p.kind = graph.Kind.Choice
+                r.expect("of")
+                var options = vec.Vec.new[str](alloc)
+                loop {
+                    options.push(r.name("a case of the choice belongs here"))
+                    if !r.more() || r.lost { break }
+                }
+                p.options = rig.kept(alloc, options.slice())
+            } else if !r.word("number") { r.wrong("number, bool, pair, triple or one of belongs here") }
+            r.end()
+            params.push(p)
+            continue
+        }
+        loop k in ["clip", "scrub", "line", "plane", "pick", "mix", "stack", "machine", "slot", "use"][..] {
+            if sort != k { continue }
+            r.at = 1
+            let n = r.name("the node's name belongs here")
+            let what = r.head(sort)
+            r.end()
+            if what != null {
+                nodes.push(graph.Node { name: n, is: what, line: r.line, note: mine })
+                open = true
+            }
+        }
+        if !open {
+            r.at = 0
+            r.wrong("graph, param, out or a sort of node belongs here")
+        }
+    }
+    if open { r.close(&rows, &nodes) }
+    let end = r.noted()
+    if out == null && bad.all.len == before { bad.add(r.line, 0, "the graph has no out") }
+    if bad.all.len > before { return err(graph.GraphErr.Wrong) }
+    let last = if out != null { graph.Ref { name: rig.kept_text(alloc, out.name), clip: out.clip } } else { graph.Ref { name: "" } }
+    return ok(graph.Graph {
+        name: rig.kept_text(alloc, name), params: rig.kept(alloc, params.slice()), nodes: rig.kept(alloc, nodes.slice()), out: last, note: rig.kept_text(alloc, note),
+        end: rig.kept_text(alloc, end),
+    })
+}
+
+fn write_note(out: *fmt.StringBuilder, note: str, before: str) {
+    if note.len == 0 { return }
+    var from = 0
+    loop i in 0..note.len + 1 {
+        if i < note.len && note[i] != '\n' { continue }
+        fmt.write(out, "{}#{}\n", before, note[from..i])
+        from = i + 1
+    }
+}
+fn write_value(out: *fmt.StringBuilder, v: graph.Value) { match v { Fixed(x) => { fmt.write(out, "{}", x) } Of(name) => { graph.write_name(out, name) } } }
+fn write_ref(out: *fmt.StringBuilder, r: graph.Ref) {
+    if r.clip { out.push_str("clip ") }
+    graph.write_name(out, r.name)
+}
+
+fn write_node(out: *fmt.StringBuilder, n: *graph.Node) {
+    let head = fn(out: *fmt.StringBuilder, sort: str, name: str) {
+        out.push_str(sort)
+        out.push_byte(' ')
+        graph.write_name(out, name)
+    }
+    write_note(out, n.note, "")
+    match n.is {
+        Clip(d) => {
+            head(out, "clip", n.name)
+            out.push_str(" = ")
+            graph.write_name(out, d.clip)
+            if d.speed != graph.Value.Fixed(1.0) {
+                out.push_str(" speed ")
+                write_value(out, d.speed)
+            }
+            let round = d.round
+            if round != null { out.push_str(if round { " round" } else { " once" }) }
+            out.push_byte('\n')
+        }
+        Scrub(d) => {
+            head(out, "scrub", n.name)
+            out.push_str(" = ")
+            graph.write_name(out, d.clip)
+            out.push_str(" by ")
+            write_value(out, d.by)
+            out.push_byte('\n')
+        }
+        Line(d) | Plane(d) => {
+            let plane = match n.is { Plane(_) => true _ => false }
+            head(out, if plane { "plane" } else { "line" }, n.name)
+            out.push_str(" by ")
+            var whole: ?str = null
+            if plane {
+                match d.by[0] {
+                    Of(a) => { match d.by[1] {
+                        Of(b) => { if a.len > 2 && b.len == a.len && a[0..a.len - 2] == b[0..b.len - 2] && a[a.len - 2..] == ".x" && b[b.len - 2..] == ".y" { whole = a[0..a.len - 2] } }
+                        _ => {}
+                    } }
+                    _ => {}
+                }
+            }
+            if whole != null { graph.write_name(out, whole) } else {
+                write_value(out, d.by[0])
+                if plane {
+                    out.push_str(", ")
+                    write_value(out, d.by[1])
+                }
+            }
+            if d.smooth > 0.0 { fmt.write(out, " smooth {}", d.smooth) }
+            out.push_byte('\n')
+            loop p in d.points {
+                write_note(out, p.note, "    ")
+                fmt.write(out, "    {} ", p.at.x)
+                if plane { fmt.write(out, "{} ", p.at.y) }
+                write_ref(out, p.node)
+                out.push_byte('\n')
+            }
+            let sync = d.sync
+            if sync != null {
+                out.push_str("    sync")
+                loop m in sync {
+                    out.push_byte(' ')
+                    graph.write_name(out, m)
+                }
+                out.push_byte('\n')
+            }
+        }
+        Pick(d) => {
+            head(out, "pick", n.name)
+            match d.by {
+                Option(p) => {
+                    out.push_str(" by ")
+                    graph.write_name(out, p)
+                }
+                Chance(again) => { out.push_str(if again { " by chance again" } else { " by chance" }) }
+                First => {}
+            }
+            if d.fade != graph.FADE { fmt.write(out, " fade {}", d.fade) }
+            out.push_byte('\n')
+            loop w in d.ways {
+                write_note(out, w.note, "    ")
+                out.push_str("    ")
+                match d.by {
+                    Option(_) => {
+                        graph.write_name(out, w.option)
+                        out.push_byte(' ')
+                    }
+                    Chance(_) => { fmt.write(out, "{} ", w.weight) }
+                    First => {}
+                }
+                write_ref(out, w.node)
+                let when = w.when
+                if when != null {
+                    out.push_str(" when ")
+                    graph.write_test(out, when)
+                }
+                out.push_byte('\n')
+            }
+        }
+        Mix(parts) => {
+            head(out, "mix", n.name)
+            out.push_byte('\n')
+            loop p in parts {
+                write_note(out, p.note, "    ")
+                out.push_str("    ")
+                write_ref(out, p.node)
+                out.push_str(" by ")
+                write_value(out, p.by)
+                out.push_byte('\n')
+            }
+        }
+        Stack(d) => {
+            head(out, "stack", n.name)
+            out.push_str(" = ")
+            write_ref(out, d.base)
+            out.push_byte('\n')
+            loop x in d.rows {
+                write_note(out, x.note, "    ")
+                fmt.write(out, "    {} ", match x.lay { Over => "over" OverInModel => "over_in_model" Add => "add" AddInModel => "add_in_model" })
+                write_ref(out, x.node)
+                if x.mask.len > 0 {
+                    out.push_str(" mask ")
+                    graph.write_name(out, x.mask)
+                }
+                if x.by != graph.Value.Fixed(1.0) {
+                    out.push_str(" by ")
+                    write_value(out, x.by)
+                }
+                out.push_byte('\n')
+            }
+        }
+        Machine(d) => {
+            head(out, "machine", n.name)
+            out.push_byte('\n')
+            loop s in d.states {
+                write_note(out, s.note, "    ")
+                out.push_str("    ")
+                head(out, "state", s.name)
+                out.push_str(" = ")
+                write_ref(out, s.node)
+                if s.hold > 0.0 { fmt.write(out, " hold {}", s.hold) }
+                out.push_byte('\n')
+            }
+            loop m in d.moves {
+                write_note(out, m.note, "    ")
+                out.push_str("    ")
+                if m.from.len == 0 { out.push_str("any") }
+                loop i, f in m.from {
+                    if i > 0 { out.push_str(", ") }
+                    graph.write_name(out, f)
+                }
+                out.push_str(" -> ")
+                graph.write_name(out, m.to)
+                out.push_str(" when ")
+                graph.write_test(out, m.when)
+                if m.fade != graph.FADE { fmt.write(out, " fade {}", m.fade) }
+                match m.start { Beginning => {} At(x) => { fmt.write(out, " at {}", x) } Same => { out.push_str(" at same") } }
+                out.push_byte('\n')
+            }
+        }
+        Slot(below) => {
+            head(out, "slot", n.name)
+            if below != null {
+                out.push_str(" = ")
+                write_ref(out, below)
+            }
+            out.push_byte('\n')
+        }
+        Use(d) => {
+            head(out, "use", n.name)
+            out.push_str(" = ")
+            graph.write_name(out, d.graph)
+            loop i, x in d.gives {
+                out.push_str(if i == 0 { " with " } else { ", " })
+                graph.write_name(out, x.name)
+                out.push_str(" = ")
+                graph.write_name(out, x.from)
+            }
+            out.push_byte('\n')
+        }
+    }
+}
+
+/// The graph's text.
+up fn write(g: *graph.Graph, out: *fmt.StringBuilder) {
+    write_note(out, g.note, "")
+    out.push_str("graph ")
+    graph.write_name(out, g.name)
+    out.push_str("\n\n")
+    loop p in g.params {
+        write_note(out, p.note, "")
+        out.push_str("param ")
+        graph.write_name(out, p.name)
+        out.push_str(match p.kind { Number => ": number" YesNo => ": bool" Pair => ": pair" Triple => ": triple" Choice => ": one of" })
+        let options = p.options
+        if p.kind == graph.Kind.Choice && options != null {
+            loop o in options {
+                out.push_byte(' ')
+                graph.write_name(out, o)
+            }
+        }
+        out.push_byte('\n')
+    }
+    if g.params.len > 0 { out.push_byte('\n') }
+    loop i in 0..g.nodes.len {
+        write_node(out, &g.nodes[i])
+        out.push_byte('\n')
+    }
+    write_note(out, g.end, "")
+    out.push_str("out ")
+    write_ref(out, g.out)
+    out.push_byte('\n')
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.testing
+
+test let PERSON: str = "# Who walks about.\n# Two lines.\ngraph person\n\nparam speed: number\nparam grounded: bool\n# Pressed this frame.\nparam jump: bool\nparam aim: pair\nparam stance: one of stand crouch\n\nline walk by speed smooth 0.1\n    0 idle\n    # A brisk one.\n    1.4 walking\n    4.5 \"mixamo.com|Run\"\n    sync left right\n\nplane look by aim\n    -1 0 look_left\n    1 0 look_right\n    0 0.001 look_up\n\nplane other by speed, aim.y\n    0 0 a\n\npick ground by stance fade 0.3\n    stand walk\n    crouch clip walk\n\npick fidget by chance again\n    2 scratch\n    0.5 yawn\n\npick mood\n    limp when speed > 0.5 and not (grounded or jump) or stance is stand | crouch\n    walk\n\nmix faces\n    smile by speed\n    frown by 0.25\n\nclip fast = walking speed speed once\n\nscrub door = opening by aim.x\n\nuse legs = quadruped with pace = speed, up = jump\n\nmachine body\n    state move = ground\n    state air = fall hold 0.1\n    state land = \"for\"\n    any -> air when not grounded fade 0.1\n    air -> land when grounded and speed <= 3 fade 0.05 at 0.5\n    # The last.\n    land, air -> move when finished or after 0.8 and in open or for 2 at same\n    move -> air when rises jump within 0.15\n\nslot action\n\nslot whole = body\n\nstack all = whole\n    over action mask upper\n    add_in_model look by aim.x\n\n# At the end.\nout all\n"
+
+test "what is written is read, and written again it is the same text" {
+    var memory = mem.Arena.new(&testing.alloc)
+    defer memory.destroy()
+    var bad = lines.Faults.new(&memory)
+    defer bad.free()
+    let g = read(PERSON, &memory, &bad) catch {
+        var s = fmt.StringBuilder.new(&memory)
+        bad.write(&s)
+        fmt.println("{}", s.as_str())
+        assert(false)
+        return
+    }
+    var out = fmt.StringBuilder.new(&memory)
+    write(&g, &out)
+    if out.as_str() != PERSON { fmt.println("{}", out.as_str()) }
+    assert(out.as_str() == PERSON)
+    assert(g.params.len == 5 && g.nodes.len == 14 && g.out.name == "all")
+}
+
+test "each thing that is wrong is told, with its line and column" {
+    var memory = mem.Arena.new(&testing.alloc)
+    defer memory.destroy()
+    var bad = lines.Faults.new(&memory)
+    defer bad.free()
+    let source = "graph g\nparam speed: nmber\n    0 idle\nline walk by\n    0 when\n    x idle\nmachine m\n    state a = b c\n    a -> when finished\n    a -> b when speed >\n    a -> b when (finished\nfoo bar\nclip \"open = x\nout a\nout b\n"
+    var failed = false
+    _ = read(source, &memory, &bad) catch {
+        failed = true
+        graph.Graph { name: "", params: [graph.Param { name: "", kind: graph.Kind.Number }][0..0], nodes: [graph.Node { name: "", is: graph.What.Slot(null) }][0..0], out: graph.Ref { name: "" } }
+    }
+    var out = fmt.StringBuilder.new(&memory)
+    bad.write(&out)
+    assert(failed)
+    let want = "2:14: number, bool, pair, triple or one of belongs here, and not nmber\n3:5: a row that belongs to nothing, and not 0\n4:13: a number, or one of the graph's by its name, belongs here\n5:7: the name of a node or clip belongs here (if this is one, it is to be in quotes), and not when\n6:5: a number belongs here, and not x\n8:17: the line should end here, and not c\n9:10: the name of a state belongs here (if this is one, it is to be in quotes), and not when\n10:24: a number belongs here\n11:26: ) belongs here\n12:1: graph, param, out or a sort of node belongs here, and not foo\n13:6: quotes that do not end\n15:5: a second out, and not b\n"
+    if out.as_str() != want { fmt.println("{}", out.as_str()) }
+    assert(out.as_str() == want)
+}

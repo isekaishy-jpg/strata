@@ -1,0 +1,567 @@
+//! Rigs made by numbers: a person, a beast, a bird, a spider, and parts to put together into what there is no word for.
+//!
+//!     var p = template.biped(alloc, template.Biped { tall: 1.8, fingers: 4 })
+//!     p.tail("tail", "Hips", [0.0, 0.95, -0.12], [0.0, 0.5, -0.7], 6)     // a person with a tail
+//!     defer p.free()
+//!     var made = try p.make(axes.HOME, orient.Rule {}, alloc)              // `made.rig` and `made.setup`
+//!
+//! A `Plan` is bones by name, where each stands in the model, in metres, with left at +x, up at +y and ahead at +z, and beside
+//! them the sections of a setup: legs that plant, a head that looks, a tail that swings. Every part adds both, so whatever is
+//! put together has its solvers. The numbers are those of a usual figure; `setup/fit` moves the bones into a mesh.
+//!
+//! **Knees and elbows are bent a little at rest**, so that nobody has to say which way they go.
+
+use std.fmt
+use std.math
+use std.mem
+use std.str as text
+use std.vec
+use kit.math.axes
+use kit.math.quat
+use kit.math.trs
+use kit.anim.lines
+use kit.anim.rig
+use kit.anim.rig.humanoid
+use kit.anim.setup
+use kit.anim.setup.orient
+use kit.anim.solve
+
+/// A bone's name, that of the one it hangs from, "" for none, and where it stands in the model.
+up type Bone = { name: str, above: str, at: [3]f32, of: rig.Use }
+up type Plan = {
+    bones: vec.Vec[Bone],
+    /// Sections of a setup, as they are written.
+    text: fmt.StringBuilder,
+    /// Which bone is what in a person, "" for none.
+    roles: [66]str,
+    memory: *mem.Arena,
+}
+up type Made = { rig: rig.Rig, setup: setup.Setup }
+
+up fn Plan.new(alloc: mem.Allocator) -> Plan {
+    let m = rig.own(alloc)
+    return Plan { bones: vec.Vec.new[Bone](m), text: fmt.StringBuilder.new(m), roles: [""; 66], memory: m }
+}
+up fn Plan.free(p: *Plan) { rig.disown(p.memory) }
+
+/// Adds a bone. It hangs from one that is there already.
+up fn Plan.bone(p: *Plan, name: str, above: str, at: [3]f32) { p.bones.push(Bone { name: rig.kept_text(p.memory, name), above: rig.kept_text(p.memory, above), at, of: rig.Use.Body }) }
+/// A goal or a hint.
+up fn Plan.helper(p: *Plan, name: str, above: str, at: [3]f32) { p.bones.push(Bone { name: rig.kept_text(p.memory, name), above: rig.kept_text(p.memory, above), at, of: rig.Use.Helper }) }
+
+up fn Plan.find(p: *Plan, name: str) -> ?*Bone {
+    loop i in 0..p.bones.len { if p.bones.slice()[i].name == name { return &p.bones.slice()[i] } }
+    return null
+}
+/// Where a bone stands; the middle of the ground for one that is not there.
+up fn Plan.at(p: *Plan, name: str) -> [3]f32 {
+    let b = p.find(name)
+    return if b == null { [0.0; 3] } else { b.at }
+}
+
+fn name_of(p: *Plan, name: str, i: i64) -> str { return fmt.format(p.memory, "{}_{}", name, i + 1) }
+fn say(p: *Plan, name: str) {
+    p.text.push_byte(' ')
+    lines.write_name(&p.text, name, [""][0..0])
+}
+
+/// `n` bones in a line, `name_1` and on, the first at `from` and the last at `to`, hanging from `above`.
+up fn Plan.line(p: *Plan, name: str, above: str, from: [3]f32, to: [3]f32, n: i64) {
+    loop i in 0..n { p.bone(name_of(p, name, i), if i == 0 { above } else { name_of(p, name, i - 1) }, from + (to - from) * (if n > 1 { i as f32 / (n - 1) as f32 } else { 0.0 })) }
+}
+
+/// A line of bones that swings: a tail, an ear, a braid. The last only says where it ends.
+up fn Plan.tail(p: *Plan, name: str, above: str, from: [3]f32, to: [3]f32, n: i64) {
+    p.line(name, above, from, to, n)
+    fmt.write(&p.text, "\nspring {}\n    joints", name)
+    loop i in 0..n { say(p, name_of(p, name, i)) }
+    p.text.push_str("\n    stiffness 0.8\n    gravity 0.1\n    drag 0.3\n")
+}
+
+/// A leg that plants its foot: the hip, the knee, the ankle and the ball of the foot, called `name_upper`, `_lower`, `_foot`
+/// and `_toe`.
+up fn Plan.leg(p: *Plan, name: str, above: str, hip: [3]f32, knee: [3]f32, ankle: [3]f32, ball: [3]f32) {
+    let parts = ["upper", "lower", "foot", "toe"]
+    var last = above
+    loop i, at in [hip, knee, ankle, ball][..] {
+        let own = fmt.format(p.memory, "{}_{}", name, parts[i])
+        p.bone(own, last, at)
+        last = own
+    }
+    fmt.write(&p.text, "\nleg {}\n    root {}_upper\n    middle {}_lower\n    end {}_foot\n    toe {}_toe\n", name, name, name, name, name)
+}
+
+/// The hips that feet may lower, once all legs are there.
+up fn Plan.feet(p: *Plan, hips: str) {
+    p.text.push_str("\nfeet\n    hips")
+    say(p, hips)
+    p.text.push_byte('\n')
+}
+
+/// A wing that a goal can take somewhere: the shoulder, the elbow, the wrist and the tip, called `name_upper`, `_lower`,
+/// `_hand` and `_tip`, with `feathers` bones along the hand and the lower arm, each of which reaches back by `deep`.
+up fn Plan.wing(p: *Plan, name: str, above: str, shoulder: [3]f32, elbow: [3]f32, wrist: [3]f32, tip: [3]f32, feathers: i64, deep: f32) {
+    let parts = ["upper", "lower", "hand", "tip"]
+    var last = above
+    loop i, at in [shoulder, elbow, wrist, tip][..] {
+        let own = fmt.format(p.memory, "{}_{}", name, parts[i])
+        p.bone(own, last, at)
+        last = own
+    }
+    loop i in 0..feathers {
+        let t = 2.0 * (i as f32 + 0.5) / feathers as f32
+        let (from, to, on) = if t < 1.0 { (elbow, wrist, "lower") } else { (wrist, tip, "hand") }
+        let at = from + (to - from) * (if t < 1.0 { t } else { t - 1.0 })
+        let own = fmt.format(p.memory, "{}_feather_{}", name, i + 1)
+        p.bone(own, fmt.format(p.memory, "{}_{}", name, on), at)
+        p.bone(fmt.format(p.memory, "{}_end", own), own, at - [0.0, 0.0, deep])
+    }
+    fmt.write(&p.text, "\nlimb {}\n    root {}_upper\n    middle {}_lower\n    end {}_hand\n", name, name, name, name)
+}
+
+/// Goals for a person's hands and feet, and hints ahead of the knees and behind the elbows, `tall` being how tall they are.
+up fn Plan.goals(p: *Plan, tall: f32) {
+    let root = if p.bones.len > 0 && p.roles[humanoid.Role.Hips as i64] != p.bones.slice()[0].name { p.bones.slice()[0].name } else { "" }
+    loop side in 0..2 {
+        let pairs = [
+            (humanoid.Role.LeftFootGoal, humanoid.Role.LeftFoot, 0.0 as f32), (humanoid.Role.LeftKneeHint, humanoid.Role.LeftLowerLeg, 0.25 as f32),
+            (humanoid.Role.LeftHandGoal, humanoid.Role.LeftHand, 0.0 as f32), (humanoid.Role.LeftElbowHint, humanoid.Role.LeftLowerArm, -0.25 as f32),
+        ]
+        loop pair in pairs[..] {
+            let (goal, of, ahead) = pair
+            let (g, o) = if side == 0 { (goal, of) } else { (goal.other(), of.other()) }
+            if p.roles[o as i64].len == 0 { continue }
+            loop v in type_info(humanoid.Role).variants { if v.tag == g as i64 { p.roles[g as i64] = v.name } }
+            p.helper(p.roles[g as i64], root, p.at(p.roles[o as i64]) + [0.0, 0.0, ahead * tall])
+        }
+    }
+}
+
+/// What looks: the `n` bones of a line, a neck's, and the head on them, each with a greater part than the one before.
+up fn Plan.looks(p: *Plan, neck: str, n: i64, head: str) {
+    p.text.push_str("\naim look\n    joints")
+    loop i in 0..n { say(p, name_of(p, neck, i)) }
+    say(p, head)
+    p.text.push_str("\n    shares")
+    loop i in 0..n + 1 { fmt.write(&p.text, " {:.2}", (i + 1) as f32 * 2.0 / ((n + 1) * (n + 2)) as f32) }
+    p.text.push_str("\n    level 0.8\n")
+}
+
+/// Another plan as a part of this one: its first bone hangs from `above` and stands at `at`, all of it `big` times as large.
+/// All its names get `prefix` before them.
+up fn Plan.join(p: *Plan, other: *Plan, above: str, at: [3]f32, big: f32, prefix: str) {
+    if other.bones.len == 0 { return }
+    let from = other.bones.slice()[0].at
+    let called = fn(p: *Plan, prefix: str, name: str) -> str { return fmt.format(p.memory, "{}{}", prefix, name) }
+    loop b in other.bones.slice() { p.bones.push(Bone { name: called(p, prefix, b.name), above: if b.above.len == 0 { rig.kept_text(p.memory, above) } else { called(p, prefix, b.above) }, at: at + (b.at - from) * big, of: b.of }) }
+    // Its sections, with every name that is a bone's changed, and each section's own.
+    let scratch = rig.own(p.memory)
+    defer rig.disown(scratch)
+    var bad = lines.Faults.new(scratch)
+    defer bad.free()
+    let own = setup.read(fmt.format(scratch, "setup part\n{}", other.text.as_str()), scratch, &bad) catch { panic("a plan whose sections cannot be read") }
+    let lowered = text.contains(p.text.as_str(), "\nfeet\n")
+    loop s in own.sections {
+        // One body has its hips lowered, that of the first.
+        if s.kind == "feet" && lowered { continue }
+        fmt.write(&p.text, "\n{}", s.kind)
+        if s.name.len > 0 { say(p, fmt.format(scratch, "{}{}", prefix, s.name)) }
+        p.text.push_byte('\n')
+        loop r in s.rows {
+            fmt.write(&p.text, "    {}", r.key.text)
+            loop v in r.values { if other.find(v.text) != null { say(p, fmt.format(scratch, "{}{}", prefix, v.text)) } else if v.quoted { say(p, v.text) } else { fmt.write(&p.text, " {}", v.text) } }
+            p.text.push_byte('\n')
+        }
+    }
+}
+
+/// The rig, in any convention, its joints' axes by a rule; and its setup.
+up fn Plan.make(p: *Plan, held: axes.Axes, rule: orient.Rule, alloc: mem.Allocator) -> Made ! rig.RigErr {
+    let scratch = rig.own(alloc)
+    defer rig.disown(scratch)
+    var b = rig.Builder.new(scratch, axes.HOME)
+    let bones = p.bones.slice()
+    loop i, x in bones {
+        var above = -1
+        loop k in 0..i { if bones[k].name == x.above { above = k } }
+        if above < 0 && x.above.len > 0 { return err(rig.RigErr.NoParent(x.name)) }
+        let rest = trs.Trs[f32] { at: if above < 0 { x.at } else { x.at - bones[above].at }, turn: quat.Quat.still[f32](), size: [1.0; 3] }
+        _ = if x.of == rig.Use.Helper { b.helper(x.name, above, rest) } else { b.joint(x.name, above, rest) }
+    }
+    var plain = try b.finish(scratch)
+    defer plain.free()
+    var there = plain.into(held, scratch)
+    defer there.free()
+    var turned = orient.Turned.new(alloc, &there, rule)
+    mem.free_array(alloc, turned.by.ptr, turned.by.len)
+    let r = turned.rig
+
+    var all = fmt.StringBuilder.new(scratch)
+    var h = humanoid.Humanoid {}
+    var some = false
+    loop i, name in p.roles[..] {
+        if name.len == 0 { continue }
+        let j = r.find(name)
+        if j != null {
+            h.joints[i] = j
+            some = true
+        }
+    }
+    if some {
+        var first = setup.of_roles(&r, &h, scratch)
+        first.name = "template"
+        setup.write(&first, &all)
+    } else { all.push_str("setup template\n") }
+    all.push_str(p.text.as_str())
+    var bad = lines.Faults.new(scratch)
+    defer bad.free()
+    let own = setup.read(all.as_str(), alloc, &bad) catch { panic("a plan whose sections cannot be read") }
+    return ok(Made { rig: r, setup: own })
+}
+
+// ---------------------------------------------------------------------------
+// Figures
+// ---------------------------------------------------------------------------
+
+/// A person, standing with arms out to the sides.
+up type Biped = {
+    /// From the ground to the top of the head, in metres.
+    tall: f32 = 1.75,
+    /// How many joints there are between the hips and the neck, 1 to 3; how many fingers, the thumb first; and how many joints
+    /// share out the twist of each lower arm.
+    spine: i64 = 3,
+    fingers: i64 = 5,
+    twists: i64 = 0,
+    toes: bool = true,
+    /// A joint on the ground under it all, which takes the whole's way.
+    root: bool = true,
+    /// Goals for hands and feet, hints for elbows and knees.
+    goals: bool = false,
+    names: humanoid.Habit = humanoid.Habit.Vrm,
+}
+
+fn put(p: *Plan, r: humanoid.Role, above: ?humanoid.Role, at: [3]f32, names: humanoid.Habit) {
+    var name = r.called(names, p.memory)
+    // What a habit has no word for is called as it is called here.
+    if name.len == 0 { loop v in type_info(humanoid.Role).variants { if v.tag == r as i64 { name = v.name } } }
+    let on = if above == null { "" } else { p.roles[above as i64] }
+    p.bone(name, if on.len > 0 { on } else if p.bones.len > 0 { p.bones.slice()[0].name } else { "" }, at)
+    p.roles[r as i64] = name
+}
+
+up fn biped(alloc: mem.Allocator, how: Biped) -> Plan {
+    var p = Plan.new(alloc)
+    let h = how.tall
+    let n = how.names
+    if how.root { p.bone("Root", "", [0.0; 3]) }
+    put(&p, humanoid.Role.Hips, null, [0.0, 0.53 * h, 0.0], n)
+    var top = humanoid.Role.Hips
+    loop i, r in [humanoid.Role.Spine, humanoid.Role.Chest, humanoid.Role.UpperChest][0..math.clamp(how.spine, 1, 3)] {
+        put(&p, r, top, [0.0, [0.585, 0.655, 0.725][i] as f32 * h, 0.0], n)
+        top = r
+    }
+    put(&p, humanoid.Role.Neck, top, [0.0, 0.83 * h, 0.0], n)
+    put(&p, humanoid.Role.Head, humanoid.Role.Neck, [0.0, 0.875 * h, 0.01 * h], n)
+    loop side in 0..2 {
+        let x: f32 = if side == 0 { h } else { -h }
+        let of = fn(side: i64, r: humanoid.Role) -> humanoid.Role { return if side == 0 { r } else { r.other() } }
+        put(&p, of(side, humanoid.Role.LeftShoulder), top, [0.02 * x, 0.81 * h, 0.0], n)
+        put(&p, of(side, humanoid.Role.LeftUpperArm), of(side, humanoid.Role.LeftShoulder), [0.105 * x, 0.81 * h, 0.0], n)
+        let wrist: [3]f32 = [0.41 * x, 0.81 * h, 0.0]
+        put(&p, of(side, humanoid.Role.LeftLowerArm), of(side, humanoid.Role.LeftUpperArm), [0.265 * x, 0.81 * h, -0.005 * h], n)
+        put(&p, of(side, humanoid.Role.LeftHand), of(side, humanoid.Role.LeftLowerArm), wrist, n)
+        let arm = p.roles[of(side, humanoid.Role.LeftLowerArm) as i64]
+        loop k in 0..how.twists {
+            let from = p.at(arm)
+            p.bone(fmt.format(p.memory, "{}_twist_{}", arm, k + 1), arm, from + (wrist - from) * ((k + 1) as f32 / how.twists as f32 * 0.8))
+        }
+        // The thumb goes ahead and out, the others straight on; the middle one is the longest.
+        loop f in 0..math.clamp(how.fingers, 0, 5) {
+            var last = of(side, humanoid.Role.LeftHand)
+            let long = [0.8, 0.95, 1.0, 0.95, 0.8][f] as f32 * h
+            loop k in 0..3 {
+                let r = humanoid.Role.from(humanoid.Role.LeftThumbMetacarpal as i64 + f * 3 + k)
+                if r == null { break }
+                let on = [[0.0, 0.026, 0.044][k], [0.0, 0.022, 0.036][k]][if f == 0 { 0 } else { 1 }] as f32 * long
+                let across = if f == 0 { 0.012 * h + on * 0.7 } else { (0.013 - 0.0095 * (f - 1) as f32) * h }
+                let out = if f == 0 { 0.008 * h + on * 0.7 } else { 0.05 * long + on }
+                put(&p, of(side, r), last, wrist + [if side == 0 { out } else { -out }, 0.0, across], n)
+                last = of(side, r)
+            }
+        }
+        put(&p, of(side, humanoid.Role.LeftUpperLeg), humanoid.Role.Hips, [0.052 * x, 0.515 * h, 0.0], n)
+        put(&p, of(side, humanoid.Role.LeftLowerLeg), of(side, humanoid.Role.LeftUpperLeg), [0.052 * x, 0.28 * h, 0.008 * h], n)
+        put(&p, of(side, humanoid.Role.LeftFoot), of(side, humanoid.Role.LeftLowerLeg), [0.052 * x, 0.045 * h, -0.012 * h], n)
+        if how.toes { put(&p, of(side, humanoid.Role.LeftToes), of(side, humanoid.Role.LeftFoot), [0.052 * x, 0.01 * h, 0.07 * h], n) }
+    }
+    if how.goals { p.goals(h) }
+    return p
+}
+
+/// A beast on four legs, standing.
+up type Quadruped = {
+    /// From the ground to its shoulders, and from those to the hips, in metres.
+    tall: f32 = 0.6,
+    long: f32 = 0.65,
+    /// Joints between the hips and the shoulders, in the neck, and in the tail.
+    spine: i64 = 3,
+    neck: i64 = 2,
+    tail: i64 = 5,
+    ears: bool = true,
+}
+
+up fn quadruped(alloc: mem.Allocator, how: Quadruped) -> Plan {
+    var p = Plan.new(alloc)
+    let (h, l) = (how.tall, how.long)
+    let (n, m) = (math.max(how.spine, 1), math.max(how.neck, 1))
+    p.bone("root", "", [0.0; 3])
+    let hips: [3]f32 = [0.0, 0.92 * h, -0.5 * l]
+    p.bone("hips", "root", hips)
+    let chest: [3]f32 = [0.0, 0.9 * h, 0.42 * l]
+    p.line("spine", "hips", hips + (chest - hips) / (n + 1) as f32, chest, n)
+    let top = name_of(&p, "spine", n - 1)
+    let neck: [3]f32 = [0.0, 1.0 * h, 0.58 * l]
+    let head: [3]f32 = [0.0, 1.35 * h, 0.58 * l + 0.35 * h]
+    p.line("neck", top, neck, neck + (head - neck) * ((m - 1) as f32 / m as f32), m)
+    p.bone("head", name_of(&p, "neck", m - 1), head)
+    p.bone("jaw", "head", head + [0.0, -0.05 * h, 0.05 * h])
+    loop side in 0..2 {
+        let x: f32 = if side == 0 { 0.16 * h } else { -0.16 * h }
+        let word = if side == 0 { "left" } else { "right" }
+        // The front knee bends ahead as a wrist does, under an elbow at the chest; the back one as ours, over a heel in the
+        // air.
+        let front = fmt.format(p.memory, "front_{}", word)
+        let blade = fmt.format(p.memory, "{}_blade", front)
+        p.bone(blade, top, [0.7 * x, 0.95 * h, 0.5 * l])
+        p.leg(front, blade, [x, 0.7 * h, 0.58 * l], [x, 0.52 * h, 0.42 * l], [x, 0.1 * h, 0.46 * l], [x, 0.02 * h, 0.46 * l + 0.08 * h])
+        p.leg(fmt.format(p.memory, "back_{}", word), "hips", [x, 0.85 * h, -0.52 * l], [x, 0.52 * h, -0.42 * l], [x, 0.24 * h, -0.62 * l], [x, 0.02 * h, -0.55 * l])
+        if how.ears { p.tail(fmt.format(p.memory, "ear_{}", word), "head", head + [0.5 * x, 0.12 * h, 0.0], head + [0.8 * x, 0.32 * h, -0.02 * h], 3) }
+    }
+    p.feet("hips")
+    p.looks("neck", m, "head")
+    if how.tail > 1 { p.tail("tail", "hips", hips + [0.0, 0.0, -0.08 * l], hips + [0.0, -0.45 * h, -0.45 * l], how.tail) }
+    return p
+}
+
+/// A bird, standing with its wings spread.
+up type Bird = {
+    /// From the ground to the back, and from tip to tip of the wings, in metres.
+    tall: f32 = 0.25,
+    wide: f32 = 0.9,
+    neck: i64 = 3,
+    /// Feathers that a wing has bones for.
+    feathers: i64 = 4,
+}
+
+up fn bird(alloc: mem.Allocator, how: Bird) -> Plan {
+    var p = Plan.new(alloc)
+    let (h, w) = (how.tall, how.wide * 0.5)
+    let m = math.max(how.neck, 1)
+    p.bone("root", "", [0.0; 3])
+    p.bone("hips", "root", [0.0, 0.8 * h, -0.1 * h])
+    p.bone("chest", "hips", [0.0, 0.9 * h, 0.25 * h])
+    let neck: [3]f32 = [0.0, 1.0 * h, 0.4 * h]
+    let head: [3]f32 = [0.0, 1.45 * h, 0.55 * h]
+    p.line("neck", "chest", neck, neck + (head - neck) * ((m - 1) as f32 / m as f32), m)
+    p.bone("head", name_of(&p, "neck", m - 1), head)
+    p.bone("tail", "hips", [0.0, 0.75 * h, -0.4 * h])
+    p.bone("tail_end", "tail", [0.0, 0.7 * h, -0.9 * h])
+    loop side in 0..2 {
+        let s: f32 = if side == 0 { 1.0 } else { -1.0 }
+        let word = if side == 0 { "left" } else { "right" }
+        p.leg(fmt.format(p.memory, "leg_{}", word), "hips", [s * 0.12 * h, 0.7 * h, 0.0], [s * 0.13 * h, 0.5 * h, 0.12 * h], [s * 0.13 * h, 0.25 * h, -0.08 * h], [s * 0.13 * h, 0.02 * h, 0.04 * h])
+        p.wing(fmt.format(p.memory, "wing_{}", word), "chest", [s * 0.12 * h, 0.95 * h, 0.2 * h], [s * w * 0.35, 1.0 * h, 0.05 * h], [s * w * 0.65, 1.0 * h, 0.15 * h], [s * w, 1.0 * h, 0.0], how.feathers, 0.7 * h)
+    }
+    p.feet("hips")
+    p.looks("neck", m, "head")
+    return p
+}
+
+/// What goes on many legs: a spider with 8, an insect with 6.
+up type Spider = {
+    legs: i64 = 8,
+    /// From the ground to the body, and from there out to a foot, in metres.
+    tall: f32 = 0.12,
+    wide: f32 = 0.3,
+}
+
+up fn spider(alloc: mem.Allocator, how: Spider) -> Plan {
+    var p = Plan.new(alloc)
+    let (h, w) = (how.tall, how.wide)
+    p.bone("root", "", [0.0; 3])
+    p.bone("body", "root", [0.0, h, 0.0])
+    p.bone("head", "body", [0.0, h, 0.2 * w])
+    p.bone("behind", "body", [0.0, 1.05 * h, -0.2 * w])
+    p.bone("behind_end", "behind", [0.0, 1.1 * h, -0.55 * w])
+    let pairs = math.max(how.legs / 2, 1)
+    loop i in 0..pairs * 2 {
+        let side: f32 = if i % 2 == 0 { 1.0 } else { -1.0 }
+        // From half ahead round to half behind.
+        let turn = (if pairs > 1 { (i / 2) as f32 / (pairs - 1) as f32 } else { 0.5 }) * 1.9 + 0.62
+        let (s, c) = math.sin_cos(turn)
+        let out: [3]f32 = [side * s, 0.0, c]
+        let at = fn(out: [3]f32, far: f32, high: f32) -> [3]f32 { return out * far + [0.0, high, 0.0] }
+        p.leg(fmt.format(p.memory, "leg_{}_{}", if i % 2 == 0 { "left" } else { "right" }, i / 2 + 1), "body", at(out, 0.12 * w, h), at(out, 0.5 * w, 2.0 * h), at(out, 0.9 * w, 0.3 * h), at(out, w, 0.02 * h))
+    }
+    p.feet("body")
+    return p
+}
+
+// ---------------------------------------------------------------------------
+// Goals
+// ---------------------------------------------------------------------------
+
+/// A rig with goals for its hands and feet and hints for its elbows and knees, for what it is a person's and has none: helpers
+/// called `LeftFootGoal` and so on, that stand where the joints they are for do at rest. They hang from the rig's first joint
+/// where that is no part of the person, or from nothing. Clips are brought onto it by `edit`'s `on`, and its `follow` moves the
+/// goals as their joints go.
+up fn with_goals(r: *rig.Rig, h: *humanoid.Humanoid, alloc: mem.Allocator) -> rig.Rig ! rig.RigErr {
+    let scratch = rig.own(alloc)
+    defer rig.disown(scratch)
+    var b = rig.Builder.new(scratch, r.axes)
+    loop i, name in r.names {
+        let (above, rest) = (r.parent[i] as i64, rig.one(r.rest, i as rig.Joint))
+        _ = if r.uses[i] == rig.Use.Helper { b.helper(name, above, rest) } else { b.joint(name, above, rest) }
+    }
+    loop i, c in r.channels { _ = b.channel(c, r.channel_rest[i]) }
+    loop x in r.sockets { b.socket(x.name, x.joint as i64, x.at) }
+    loop x in r.skins {
+        let joints = rig.many(scratch, x.joints.len, 0)
+        loop i, j in x.joints { joints[i] = j as i64 }
+        b.skin(x.name, joints, x.bind)
+    }
+    let on: i64 = if h.role_of(0 as rig.Joint) == null { 0 } else { -1 }
+    let (from, stood) = if on == 0 { solve.at_rest(r, 0 as rig.Joint) } else { ([0.0 as f32; 3], quat.Quat.still[f32]()) }
+    let size = if on == 0 { rig.one(r.rest, 0 as rig.Joint).size } else { [1.0 as f32; 3] }
+    loop v in type_info(humanoid.Role).variants {
+        let role = humanoid.Role.from(v.tag)
+        if role == null { continue }
+        if h.of(role) != null { continue }
+        let left = if role.side() > 0 { role.other() } else { role }
+        let same = fn(side: i64, l: humanoid.Role) -> humanoid.Role { return if side > 0 { l.other() } else { l } }
+        var (of, ahead) = (humanoid.Role.Hips, 0.0 as f32)
+        if left == humanoid.Role.LeftFootGoal { of = humanoid.Role.LeftFoot } else if left == humanoid.Role.LeftHandGoal { of = humanoid.Role.LeftHand } else if left == humanoid.Role.LeftKneeHint {
+            of = humanoid.Role.LeftLowerLeg
+            ahead = 0.25
+        } else if left == humanoid.Role.LeftElbowHint {
+            of = humanoid.Role.LeftLowerArm
+            ahead = -0.25
+        } else { continue }
+        let j = h.of(same(role.side(), of))
+        if j == null { continue }
+        let (at, turn) = solve.at_rest(r, j)
+        let place = at + r.axes.ahead.unit[f32]() * (ahead * r.height)
+        _ = b.helper(v.name, on, trs.Trs[f32] { at: stood.conj().rotate(place - from) / size, turn: stood.conj().mul(turn).normalize(), size: [1.0 as f32; 3] / size })
+    }
+    return b.finish(alloc)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use kit.anim.pose
+test use kit.anim.rig.mirror
+test use kit.anim.solve.foot
+test use kit.anim.solve.order
+
+// Everything it names can be made, and it stands on the ground when it runs.
+test fn stands(p: *Plan, held: axes.Axes, legs: i64) {
+    let m = rig.own(&testing.alloc)
+    defer rig.disown(m)
+    var made = p.make(held, orient.Rule {}, m) catch { panic("it is a rig") }
+    defer made.rig.free()
+    made.rig.check() catch { panic("a sound one") }
+    var bad = lines.Faults.new(m)
+    defer bad.free()
+    let told = fn(bad: *lines.Faults, m: mem.Allocator) {
+        var out = fmt.StringBuilder.new(m)
+        bad.write(&out)
+        fmt.println("{}", out.as_str())
+    }
+    var hero = setup.bind(&made.setup, &made.rig, m, &bad) catch {
+        told(&bad, m)
+        panic("its names are there")
+    }
+    defer hero.free()
+    var o = order.Order.new(&hero, m, true, &bad) catch {
+        told(&bad, m)
+        panic("its solvers can be made")
+    }
+    defer o.free()
+    assert(o.feet_count() == legs)
+    let r = &made.rig
+    var (stance, model) = (pose.Pose.new(m, r), pose.Model.new(m, r))
+    var b = solve.Body { rig: r, pose: &stance, model: &model }
+    let above = r.axes.above.unit[f32]()
+    let up_ = above as [3]f64
+    let hits = mem.alloc_array[?foot.Hit](m, legs)
+    // The ground is a little lower than it stands.
+    let low = 0.03 * r.height as f64
+    loop i in 0..legs { hits[i] = foot.Hit { at: up_ * -low, normal: up_ } }
+    b.renew()
+    let feet = o.feet
+    if feet == null { panic("it has feet") }
+    let was = b.at(feet.feet[0].bone.limb.end)
+    loop _ in 0..120 {
+        stance.rest(r)
+        b.renew()
+        o.run(&b, order.Given { hits: hits[0..legs] }, 1.0 / 60.0)
+    }
+    assert(math.abs(math.dot(b.at(feet.feet[0].bone.limb.end) - was, above) as f64 + low) < 0.2 * low)
+}
+
+test "a person, a beast, a bird and a spider stand on their feet, in any convention" {
+    loop held in [axes.HOME, axes.UNREAL][..] {
+        var a = biped(&testing.alloc, Biped { goals: true, twists: 2 })
+        defer a.free()
+        stands(&a, held, 2)
+        var b = quadruped(&testing.alloc, Quadruped {})
+        defer b.free()
+        stands(&b, held, 4)
+        var c = bird(&testing.alloc, Bird {})
+        defer c.free()
+        stands(&c, held, 2)
+        var d = spider(&testing.alloc, Spider {})
+        defer d.free()
+        stands(&d, held, 8)
+    }
+}
+
+test "a person is known by its names in every habit, has two like sides, and gets goals" {
+    let m = rig.own(&testing.alloc)
+    defer rig.disown(m)
+    loop names in humanoid.Habit {
+        var p = biped(m, Biped { names, tall: 1.8 })
+        defer p.free()
+        var made = p.make(axes.HOME, orient.Rule {}, m) catch { panic("it is a rig") }
+        defer made.rig.free()
+        let h = humanoid.guess(&made.rig, m)
+        assert(h.missing(m).len == 0)
+        loop i, name in p.roles[..] { if name.len > 0 { assert(h.joints[i] as i64 >= 0 && made.rig.names[h.joints[i] as i64] == name) } }
+        var pairs = mirror.Mirror.guess(m, &made.rig)
+        loop i in 0..made.rig.count() {
+            let (at, _) = solve.at_rest(&made.rig, i as rig.Joint)
+            let (other, _) = solve.at_rest(&made.rig, pairs.pairs[i])
+            assert(math.distance(at, [-other.x, other.y, other.z]) < 1e-5)
+        }
+        var more = with_goals(&made.rig, &h, m) catch { panic("it is a rig") }
+        defer more.free()
+        assert(more.count() == made.rig.count() + 8)
+        let (goal, foot_at) = (more.find("LeftFootGoal"), h.of(humanoid.Role.LeftFoot))
+        if goal == null || foot_at == null { panic("they are there") }
+        assert(math.distance(solve.at_rest(&more, goal).0, solve.at_rest(&made.rig, foot_at).0) < 1e-5 && more.uses[goal as i64] == rig.Use.Helper)
+    }
+}
+
+test "parts are put together: a person on a beast's body, and a tail" {
+    var a = quadruped(&testing.alloc, Quadruped { neck: 1, ears: false })
+    defer a.free()
+    var b = bird(&testing.alloc, Bird {})
+    defer b.free()
+    a.join(&b, "spine_3", [0.0, 0.8, 0.3], 2.0, "top_")
+    a.tail("whip", "head", [0.0, 0.9, 0.7], [0.0, 0.9, 1.2], 4)
+    stands(&a, axes.HOME, 6)
+    assert(a.find("top_wing_left_tip") != null && a.at("top_root") == [0.0 as f32, 0.8, 0.3] && math.abs(a.at("top_hips").y - (0.8 + 2.0 * 0.2)) < 1e-5)
+}

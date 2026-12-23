@@ -93,7 +93,27 @@ pub fn str_words(ty: &Ty, bytes: &[u8], at: usize, types: &crate::types::TypeTab
                 str_words(&f.ty, bytes, at + f.offset, types, out);
             }
         }
+        Ty::Union(_) | Ty::ErrorUnion { .. } => {
+            for (t, off) in carried(ty.base(), bytes, at, types) {
+                str_words(t, bytes, at + off, types, out);
+            }
+        }
         _ => {}
+    }
+}
+
+/// What the choice or the result of type `ty` at `bytes[at..]` carries, by its tag: the type of each
+/// thing, and where in the value it is.
+fn carried<'a>(ty: &'a Ty, bytes: &[u8], at: usize, types: &'a crate::types::TypeTable) -> Vec<(&'a Ty, usize)> {
+    let Some(value) = bytes.get(at..at + types.size_of(ty)) else { return Vec::new() };
+    let tag = types.tag_of_bytes(ty, value);
+    match ty {
+        Ty::Union(id) => {
+            let live = types.unions[*id].variants.iter().find(|v| v.tag == tag);
+            live.map_or(Vec::new(), |v| v.payload_tys.iter().zip(v.payload_offsets.iter().copied()).collect())
+        }
+        Ty::ErrorUnion { ok, err } => vec![(if tag == 0 { &**ok } else { &**err }, types.error_payload_offset(ty))],
+        _ => Vec::new(),
     }
 }
 
@@ -343,6 +363,11 @@ impl<'a> Machine<'a> {
             Ty::Struct(id) => {
                 for f in &types.structs[*id].fields {
                     self.seal_strings(&f.ty, bytes, at + f.offset);
+                }
+            }
+            Ty::Union(_) | Ty::ErrorUnion { .. } => {
+                for (t, off) in carried(ty.base(), bytes, at, types) {
+                    self.seal_strings(t, bytes, at + off);
                 }
             }
             _ => {}
@@ -862,19 +887,6 @@ fn is_comparison(op: BinaryOp) -> bool {
     matches!(op, BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge)
 }
 
-/// True if a value of type `ty` holds an address anywhere in it.
-fn holds_address(ty: &Ty, types: &crate::types::TypeTable) -> bool {
-    match ty.base() {
-        Ty::Ptr(_) | Ty::Row(_) | Ty::Slice(_) | Ty::Fn { .. } | Ty::Interface(_) => true,
-        Ty::Optional(inner) => holds_address(inner, types),
-        Ty::Array { elem, .. } => holds_address(elem, types),
-        Ty::Struct(id) => types.structs[*id].fields.iter().any(|f| holds_address(&f.ty, types)),
-        Ty::Union(id) => types.unions[*id].variants.iter().any(|v| v.payload_tys.iter().any(|t| holds_address(t, types))),
-        Ty::ErrorUnion { ok, err } => holds_address(ok, types) || holds_address(err, types),
-        _ => false,
-    }
-}
-
 /// The function a word of a compile-time value names, if it is a function's address.
 pub fn fn_of(word: u64) -> Option<FnId> {
     (word & TAG_MASK == FN_TAG).then_some((word & !TAG_MASK) as FnId)
@@ -907,16 +919,21 @@ pub fn fn_words(ty: &Ty, bytes: &[u8], at: usize, types: &crate::types::TypeTabl
                 fn_words(&f.ty, bytes, at + f.offset, types, out);
             }
         }
+        Ty::Union(_) | Ty::ErrorUnion { .. } => {
+            for (t, off) in carried(ty.base(), bytes, at, types) {
+                fn_words(t, bytes, at + off, types, out);
+            }
+        }
         _ => {}
     }
 }
 
 /// Whether the value of `ty` at `bytes[at..]` holds an address into compile-time memory, which a
 /// constant cannot keep. Every such address is at least `1 << 32` (region 0 is never handed
-/// out), so a null pointer, or the aligned pointer of an empty slice or `Vec`, is not one. A
-/// An interface value always is; so is any union payload that could be. A function's address
-/// is not one: it is the function's number under a mark, which the linker makes its address
-/// (`fn_words`).
+/// out), so a null pointer, or the aligned pointer of an empty slice or `Vec`, is not one. An
+/// interface value always is. A choice or a result holds what its tag says it carries. A function's
+/// address is not one: it is the function's number under a mark, which the linker makes its
+/// address (`fn_words`).
 fn value_holds_address(ty: &Ty, bytes: &[u8], at: usize, types: &crate::types::TypeTable) -> bool {
     let word = |o: usize| bytes.get(o..o + 8).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()));
     match ty.base() {
@@ -939,7 +956,7 @@ fn value_holds_address(ty: &Ty, bytes: &[u8], at: usize, types: &crate::types::T
             (0..*len).any(|i| value_holds_address(elem, bytes, at + i * size, types))
         }
         Ty::Struct(id) => types.structs[*id].fields.iter().any(|f| value_holds_address(&f.ty, bytes, at + f.offset, types)),
-        Ty::Union(_) | Ty::ErrorUnion { .. } => holds_address(ty, types),
+        Ty::Union(_) | Ty::ErrorUnion { .. } => carried(ty.base(), bytes, at, types).into_iter().any(|(t, off)| value_holds_address(t, bytes, at + off, types)),
         _ => false,
     }
 }

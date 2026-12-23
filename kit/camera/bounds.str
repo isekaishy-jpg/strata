@@ -1,0 +1,197 @@
+//! Kept in: a place in a box or a ball, all that is *seen* in a room or within an outline, an eye above the land.
+//!
+//! Most of this is one line of plain numbers, the same for the middle of a flat picture and for an eye in space. With
+//! `soft`, a length, it slows down over that much before the edge and never quite gets there, so that nothing stops dead;
+//! with 0 it goes to the edge and stands.
+
+use std.math
+use std.mem
+use kit.math.shape
+use kit.math.shape.boolean
+use kit.math.shape.nearest
+use kit.math.shape.polygon
+
+// `x` held below `most`: as it is until `soft` before it, and nearer and nearer from there.
+fn below(x: f64, most: f64, soft: f64) -> f64 {
+    let from = most - soft
+    if x <= from { return x }
+    return if soft > 0.0 { most - soft * math.exp((from - x) / soft) } else { most }
+}
+
+/// A number held between two. Where they are the wrong way round it is in the middle of them, and `soft` is never more than
+/// half the way between.
+up fn between(x: f64, lo: f64, hi: f64, soft: f64) -> f64 {
+    if !(lo < hi) { return (lo + hi) * 0.5 }
+    let s = math.min(soft, (hi - lo) * 0.5)
+    return if x > (lo + hi) * 0.5 { below(x, hi, s) } else { -below(-x, -lo, s) }
+}
+
+/// A place held in a box, in any number of directions.
+up fn in_box[N: i64](p: [N]f64, b: shape.Box[f64, N], soft: f64) -> [N]f64 {
+    var out = p
+    loop i in 0..N { out[i] = between(p[i], b.lo[i], b.hi[i], soft) }
+    return out
+}
+
+/// A place held in a ball, or in a circle.
+up fn in_ball[N: i64](p: [N]f64, b: shape.Ball[f64, N], soft: f64) -> [N]f64 {
+    let way = p - b.middle
+    let far = math.norm(way)
+    if !(far > 0.0) { return p }
+    return b.middle + way * (below(far, b.radius, math.min(soft, b.radius)) / far)
+}
+
+/// The middle of a flat picture such that all it shows is in a room: `half` is from its middle to its sides. Where the room is
+/// smaller than the picture, that way it stands in the room's middle.
+up fn picture(middle: [2]f64, half: [2]f64, room: shape.Box[f64, 2], soft: f64) -> [2]f64 {
+    return in_box(middle, shape.Box[f64, 2] { lo: room.lo + half, hi: room.hi - half }, soft)
+}
+
+/// A height held above the land's: `least` over it, and gently from `soft` higher on.
+up fn over(height: f64, land: f64, least: f64, soft: f64) -> f64 { return -below(-height, -(land + least), soft) }
+
+/// Outlines of a level within which all that a flat picture shows must stay: rooms with corners, a coast with islands. It
+/// owns memory, worked out anew when the picture's size or turn changes and not when it moves.
+up type Room = {
+    whole: polygon.Outlines[f64],
+    // Where the picture's middle may be, for a picture of `half` that is turned by `turn`, or a smaller one.
+    inner: polygon.Outlines[f64],
+    half: [2]f64,
+    turn: f64,
+    ready: bool,
+    alloc: mem.Allocator,
+}
+
+/// `outlines` are taken: outer ones to the left, from x to y, and what is cut out of them to the right.
+up fn Room.of(alloc: mem.Allocator, outlines: polygon.Outlines[f64]) -> Room {
+    return Room { whole: outlines, inner: polygon.Outlines.new[f64](alloc), half: [0.0; 2], turn: 0.0, ready: false, alloc }
+}
+
+/// A room of one outline, which goes round either way.
+up fn Room.ring(alloc: mem.Allocator, corners: [][2]f64) -> Room {
+    var o = polygon.Outlines.new[f64](alloc)
+    o.add(corners)
+    if polygon.area(corners) < 0.0 { polygon.reverse(o.ring(0)) }
+    return Room.of(alloc, o)
+}
+
+up fn Room.free(r: *Room) {
+    r.whole.free()
+    r.inner.free()
+}
+
+// Where the middle of a picture may be: where none of what is outside gets into it.
+fn Room.shrunk(r: *Room, half: [2]f64, turn: f64) -> polygon.Outlines[f64] {
+    let box = shape.Box.around(r.whole.points.slice()).grow(math.norm(half) * 4.0 + 1.0)
+    var all = polygon.Outlines.new[f64](r.alloc)
+    defer all.free()
+    let rim = [box.lo, [box.hi.x, box.lo.y], box.hi, [box.lo.x, box.hi.y]]
+    all.add(rim[..])
+    var outside = boolean.minus(r.alloc, &all, &r.whole, boolean.Way {})
+    defer outside.free()
+    var sheet = polygon.Outlines.new[f64](r.alloc)
+    defer sheet.free()
+    let (s, c) = math.sin_cos(turn)
+    let (x, y) = ([c * half.x, s * half.x], [-s * half.y, c * half.y])
+    let corners = [-x - y, x - y, x + y, -x + y]
+    sheet.add(corners[..])
+    var shut = boolean.swept(r.alloc, &outside, &sheet, boolean.Way {})
+    defer shut.free()
+    return boolean.minus(r.alloc, &r.whole, &shut, boolean.Way {})
+}
+
+/// The place nearest to `middle` from which a picture shows nothing outside, `half` from its middle to its sides and turned
+/// by `turn`, from x to y. Where no such picture fits anywhere, that for the largest of its shape that does. Where a neck is too
+/// narrow for it, it leaps from one part of the room to the other as `middle` passes: lay a spring over it.
+up fn Room.picture(r: *Room, middle: [2]f64, half: [2]f64, turn: f64) -> [2]f64 {
+    if !math.all(math.is_finite(middle)) || !math.all(math.is_finite(half)) || r.whole.points.len == 0 { return middle }
+    if !r.ready || r.half != half || r.turn != turn {
+        r.inner.free()
+        r.inner = r.shrunk(half, turn)
+        if r.inner.points.len == 0 {
+            var (lo, hi) = (0.0, 1.0)
+            loop _ in 0..8 {
+                let k = (lo + hi) * 0.5
+                var next = r.shrunk(half * k, turn)
+                if next.points.len > 0 {
+                    r.inner.free()
+                    r.inner = next
+                    lo = k
+                } else {
+                    next.free()
+                    hi = k
+                }
+            }
+        }
+        r.half = half
+        r.turn = turn
+        r.ready = true
+    }
+    if r.inner.points.len == 0 || r.inner.turns(middle) != 0 { return middle }
+    var (best, far) = (middle, math.INF)
+    loop i in 0..r.inner.len() {
+        let ring = r.inner.ring(i)
+        loop k in 0..ring.len {
+            let q = nearest.on_line(shape.Line[f64, 2] { from: ring[k], to: ring[if k + 1 < ring.len { k + 1 } else { 0 }] }, middle)
+            let d = math.distance(q, middle)
+            if d < far { best = q far = d }
+        }
+    }
+    return best
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+
+test "a number, a place, a height: held, softly or not" {
+    assert(between(5.0, 0.0, 3.0, 0.0) == 3.0 && between(-5.0, 0.0, 3.0, 0.0) == 0.0 && between(1.0, 0.0, 3.0, 1.0) == 1.0 && between(9.0, 3.0, 1.0, 0.0) == 2.0)
+    var last = between(-3.0, 0.0, 3.0, 1.0)
+    var slope = 0.0
+    loop i in 1..900 {
+        let now = between(-3.0 + i as f64 * 0.01, 0.0, 3.0, 1.0)
+        // It always goes on, never leaps, and does not kink.
+        assert(now >= last && now - last <= 0.0100001 && now > 0.0 && now < 3.0 && (i == 1 || math.abs(now - last - slope) < 2e-4))
+        slope = now - last
+        last = now
+    }
+    let ball = shape.Ball[f64, 3] { middle: [1.0, 0.0, 0.0], radius: 2.0 }
+    assert(in_ball([9.0, 0.0, 0.0], ball, 0.0) == [3.0, 0.0, 0.0] && in_ball([1.0, 0.0, 0.0], ball, 1.0) == [1.0, 0.0, 0.0])
+    assert(over(1.0, 5.0, 2.0, 0.0) == 7.0 && over(20.0, 5.0, 2.0, 3.0) == 20.0 && over(7.0, 5.0, 2.0, 1.0) > 7.0)
+    let room = shape.Box[f64, 2] { lo: [0.0, 0.0], hi: [10.0, 4.0] }
+    assert(picture([9.0, 0.0], [2.0, 3.0], room, 0.0) == [8.0, 2.0])
+}
+
+test "in a room with corners nothing outside is seen" {
+    // An L with a pillar.
+    let corners = [[0.0, 0.0], [20.0, 0.0], [20.0, 6.0], [8.0, 6.0], [8.0, 20.0], [0.0, 20.0]]
+    let pillar = [[13.0, 2.9], [13.0, 3.1], [13.2, 3.1], [13.2, 2.9]]
+    var o = polygon.Outlines.new[f64](&mem.heap)
+    o.add(corners[..])
+    o.add(pillar[..])
+    var r = Room.of(&mem.heap, o)
+    defer r.free()
+    var g = rand.Rng.new(3)
+    loop k in 0..4 {
+        let (half, turn) = ([1.0 + k as f64 * 0.2, 0.7], k as f64 * 0.3)
+        loop _ in 0..200 {
+            let want = [g.next_f64() * 30.0 - 5.0, g.next_f64() * 30.0 - 5.0]
+            let at = r.picture(want, half, turn)
+            // Every place of the picture is in the room.
+            let (s, c) = math.sin_cos(turn)
+            loop _ in 0..20 {
+                let (x, y) = ((g.next_f64() * 2.0 - 1.0) * half.x * 0.9999, (g.next_f64() * 2.0 - 1.0) * half.y * 0.9999)
+                assert(r.whole.turns(at + [x * c - y * s, x * s + y * c]) != 0)
+            }
+            // It stays where it may, and none that is nearer would do.
+            if r.inner.turns(want) != 0 { assert(at == want) }
+            let near = at + (want - at) * 0.01
+            assert(at == want || r.inner.turns(near) == 0)
+        }
+    }
+    // Too large for any place: the largest that fits.
+    let at = r.picture([4.0, 10.0], [40.0, 10.0], 0.0)
+    assert(at.x > 0.0 && at.x < 20.0 && at.y > 0.0 && at.y < 20.0)
+}

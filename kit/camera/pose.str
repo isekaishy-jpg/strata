@@ -1,0 +1,305 @@
+//! Where a camera is, how it is turned, and its lens: what every camera here gives and every effect takes.
+//!
+//!     let p = pose.at([0.0, 2.0, -5.0]).looking(hero)
+//!     let mats = p.view(view.VULKAN.reversed(), width / height)         // for the graphics card
+//!     let (from, along) = p.ray(mouse, [width, height])                 // for what is under the pointer
+//!
+//! A camera is held in the world as a figure is and looks ahead as a figure does, by its `axes`, the kits' home unless
+//! said. Places are `f64`. The matrices are `f32` and count from the eye: take `View.at` from a place before it becomes
+//! `f32` (`view.relative`), and nothing trembles far from the world's middle.
+
+use std.math
+use kit.math.axes
+use kit.math.quat
+use kit.math.trs
+use kit.math.view
+use kit.camera.lens
+use kit.camera.nudge
+
+up type Pose = {
+    at: [3]f64 = [0.0; 3],
+    turn: quat.Quat[f64] = quat.Quat[f64] { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+    lens: lens.Lens = lens.Lens {},
+    /// How far ahead lies what it looks at. What goes round a subject, mixes or focuses goes by it.
+    reach: f64 = 1.0,
+    /// Counts cuts. Where it differs from the last frame's, nothing that was kept of that frame is of use.
+    cuts: u32 = 0,
+    axes: axes.Axes = axes.HOME,
+}
+
+/// For the graphics card, by columns. The eye is at 0 in all of them.
+up type View = {
+    /// From the world, less `at`, to what the eye sees.
+    eye: [4][4]f32,
+    lens: [4][4]f32,
+    /// Both together: `lens` after `eye`.
+    whole: [4][4]f32,
+    at: [3]f64,
+}
+
+/// At a place, looking ahead.
+up fn at(place: [3]f64) -> Pose { return Pose { at: place } }
+
+/// Whether every number of it is one and its lens can show anything.
+up fn Pose.sound(p: *Pose) -> bool {
+    let long = p.turn.dot(p.turn)
+    return p.at - p.at == [0.0; 3] && math.abs(long - 1.0) < 1e-6 && p.reach > 0.0 && math.is_finite(p.reach) && p.lens.sound()
+}
+
+up fn Pose.ahead(p: *Pose) -> [3]f64 { return p.turn.rotate(p.axes.ahead.unit[f64]()) }
+up fn Pose.above(p: *Pose) -> [3]f64 { return p.turn.rotate(p.axes.above.unit[f64]()) }
+up fn Pose.right(p: *Pose) -> [3]f64 { return p.turn.rotate(p.axes.right.unit[f64]()) }
+
+/// The place `reach` ahead of it.
+up fn Pose.subject(p: *Pose) -> [3]f64 { return p.at + p.ahead() * p.reach }
+
+/// How far a place is to its right, above it and ahead of it.
+up fn Pose.seen(p: *Pose, place: [3]f64) -> [3]f64 {
+    let v = p.turn.conj().rotate(place - p.at)
+    return [math.dot(v, p.axes.right.unit[f64]()), math.dot(v, p.axes.above.unit[f64]()), math.dot(v, p.axes.ahead.unit[f64]())]
+}
+
+/// A step to its right, above and ahead as the world has it.
+up fn Pose.step(p: *Pose, by: [3]f64) -> [3]f64 {
+    return p.turn.rotate(p.axes.right.unit[f64]() * by.x + p.axes.above.unit[f64]() * by.y + p.axes.ahead.unit[f64]() * by.z)
+}
+
+/// Turned to look at a place, its head toward `above`; `reach` becomes the distance. From the place itself there is no way
+/// to look, and nothing changes.
+up fn Pose.looking_by(p: Pose, place: [3]f64, above: [3]f64) -> Pose {
+    let way = place - p.at
+    let far = math.norm(way)
+    if !(far > 0.0) || !math.is_finite(far) { return p }
+    var out = p
+    out.turn = p.axes.facing(way, above)
+    out.reach = far
+    return out
+}
+
+/// The same with its head toward the world's up.
+up fn Pose.looking(p: Pose, place: [3]f64) -> Pose { return p.looking_by(place, p.axes.above.unit[f64]()) }
+
+/// The matrices, for a screen `wide` times as wide as high.
+up fn Pose.view(p: *Pose, clip: view.Clip, wide: f64) -> View {
+    let eye = view.of(trs.Trs[f64] { at: [0.0; 3], turn: p.turn, size: [1.0; 3] }, p.axes)
+    let glass = p.lens.matrix(clip, wide)
+    let whole = math.mul(glass, eye)
+    var v = View { eye: [[0.0; 4]; 4], lens: [[0.0; 4]; 4], whole: [[0.0; 4]; 4], at: p.at }
+    loop i in 0..4 {
+        v.eye[i] = eye[i] as [4]f32
+        v.lens[i] = glass[i] as [4]f32
+        v.whole[i] = whole[i] as [4]f32
+    }
+    return v
+}
+
+/// Where a place is on a screen of `size` pixels: from the left, from the top, and how far ahead of the eye it is.
+/// Null for what is beside or behind an eye with perspective.
+up fn Pose.on_screen(p: *Pose, place: [3]f64, size: [2]f64) -> ?[3]f64 {
+    let v = p.seen(place)
+    let e = p.lens.edges(size.x / size.y)
+    let deep = p.lens.kind == lens.Kind.Deep
+    if deep && !(v.z > 0.0) { return null }
+    let q = if deep { v.xy / v.z } else { v.xy }
+    return [(q.x - e[0]) / (e[1] - e[0]) * size.x, (e[3] - q.y) / (e[3] - e[2]) * size.y, v.z]
+}
+
+/// The place under a pixel that is `far` ahead of the eye, counted along the way it looks as `on_screen` does.
+up fn Pose.from_screen(p: *Pose, pixel: [2]f64, far: f64, size: [2]f64) -> [3]f64 {
+    let e = p.lens.edges(size.x / size.y)
+    let q = [e[0] + (e[1] - e[0]) * pixel.x / size.x, e[3] - (e[3] - e[2]) * pixel.y / size.y]
+    let k = if p.lens.kind == lens.Kind.Deep { far } else { 1.0 }
+    return p.at + p.step([q.x * k, q.y * k, far])
+}
+
+/// What lies under a pixel: from where, and which way, one long. With perspective it starts in the eye.
+up fn Pose.ray(p: *Pose, pixel: [2]f64, size: [2]f64) -> ([3]f64, [3]f64) {
+    if p.lens.kind == lens.Kind.Deep { return (p.at, math.normalize(p.from_screen(pixel, 1.0, size) - p.at)) }
+    return (p.from_screen(pixel, 0.0, size), p.ahead())
+}
+
+/// How long a pixel is in the world, `far` ahead of the eye: what an editor's handles are multiplied by to keep their
+/// size on the screen.
+up fn Pose.pixel(p: *Pose, far: f64, size: [2]f64) -> f64 {
+    let each = 2.0 * p.lens.half(size.x / size.y) / size.y
+    return if p.lens.kind == lens.Kind.Deep { each * far } else { each }
+}
+
+/// With an effect laid over it. For what is shown, not for what is stepped next.
+up fn Pose.nudged(p: Pose, n: nudge.Nudge) -> Pose {
+    var out = p
+    if n.at != [0.0; 3] { out.at = p.at + p.step(n.at) }
+    if n.turn != [0.0; 3] { out.turn = p.turn.mul(p.axes.aim(n.turn.x, n.turn.y, n.turn.z)).normalize() }
+    if n.field != 0.0 { out.lens = p.lens.zoomed(1.0 / math.max(0.05, 1.0 + n.field)) }
+    return out
+}
+
+/// How fast it went since `before`, `dt` earlier: for an ear, and for blur. 0 over a cut.
+up fn Pose.speed(p: *Pose, before: *Pose, dt: f64) -> [3]f64 {
+    if p.cuts != before.cuts || !(dt > 0.0) { return [0.0; 3] }
+    return (p.at - before.at) / dt
+}
+
+// From a figure's way of looking to that of an eye which looks along -z with y above it.
+fn eye_turn(a: axes.Axes) -> quat.Quat[f64] { return axes.CAMERA.facing(a.ahead.unit[f64](), a.above.unit[f64]()) }
+
+/// A camera that looks along its own -z with +y above it, as glTF's, Blender's and OpenGL's do, standing at `place` and
+/// turned by `turn` in a world of `held`'s axes.
+up fn from_eye(place: [3]f64, turn: quat.Quat[f64], held: axes.Axes) -> Pose {
+    return Pose { at: place, turn: turn.mul(eye_turn(held).conj()), axes: held }
+}
+
+/// Its turn as such a camera has it.
+up fn Pose.to_eye(p: *Pose) -> quat.Quat[f64] { return p.turn.mul(eye_turn(p.axes)) }
+
+// From perspective, at 0, to none, at 1.
+fn melted(deep: *Pose, flat: *Pose, high: f64, start: Pose, middle: [3]f64, s: f64) -> Pose {
+    var out = start
+    let size = lens.grown(2.0 * deep.reach * math.tan(deep.lens.field * 0.5), high, s)
+    // A thousand times as far is as good as without.
+    out.reach = deep.reach / ((1.0 - s) * 0.999 + 0.001)
+    out.lens = deep.lens
+    out.lens.field = math.atan(size * 0.5 / out.reach) * 2.0
+    out.lens.near = math.max(deep.lens.near, out.reach * deep.lens.near / deep.reach)
+    out.lens.shift = deep.lens.shift * (1.0 - s) + flat.lens.shift * s
+    out.at = middle - out.ahead() * out.reach
+    return out
+}
+
+/// `share` of the way from `a`, at 0, to `b`, at 1, by the shorter turn, things growing on the screen evenly. The place
+/// goes in a straight line, or, the nearer to one another the two subjects are, round them. From perspective to none it
+/// goes far away while it narrows, the subject keeping its size. Both must have the same axes, and the same `keep`
+/// (`Lens.for_screen`), or the picture leaps halfway. A cut of either counts.
+up fn mix(a: Pose, b: Pose, share: f64) -> Pose {
+    assert(a.axes == b.axes)
+    let s = math.clamp(share, 0.0, 1.0)
+    let cuts = a.cuts +% b.cuts
+    var out = if s < 0.5 { a } else { b }
+    out.cuts = cuts
+    if !(s > 0.0 && s < 1.0) { return out }
+    out.turn = a.turn.slerp(b.turn, s)
+    let (from, to) = (a.subject(), b.subject())
+    let middle = from * (1.0 - s) + to * s
+    match (a.lens.kind, b.lens.kind) {
+        (Deep, Flat(high)) => { return melted(&a, &b, high, out, middle, s) }
+        (Flat(high), Deep) => { return melted(&b, &a, high, out, middle, 1.0 - s) }
+        _ => {}
+    }
+    out.lens = a.lens.mix(b.lens, s)
+    out.reach = lens.grown(a.reach, b.reach, s)
+    let straight = a.at * (1.0 - s) + b.at * s
+    // 1 where they look at one place, 0 where the places are as far apart as the nearer is off.
+    let off = math.clamp(math.distance(from, to) / math.min(a.reach, b.reach), 0.0, 1.0)
+    let one = 1.0 - off * off * (3.0 - 2.0 * off)
+    out.at = straight + (middle - out.ahead() * out.reach - straight) * one
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test let ALL = [axes.GLTF, axes.UNITY, axes.UNREAL, axes.BLENDER, axes.CAMERA]
+test let SIZE = [1600.0, 900.0]
+
+test fn must(p: ?[3]f64) -> [3]f64 {
+    if p == null { panic("not on the screen") }
+    return p
+}
+test fn near(a: [3]f64, b: [3]f64, most: f64) -> bool { return math.distance(a, b) <= most }
+
+test "the screen is that of the matrices, in every convention" {
+    loop a in ALL[..] {
+        var p = Pose { at: [3.0, -2.0, 7.0], axes: a }.looking([5.0, 1.0, -4.0])
+        loop flat in 0..2 {
+            if flat == 1 { p.lens = lens.flat(9.0) p.lens.far = 100.0 }
+            p.lens.shift = [0.1, -0.2]
+            let place = [4.0, 0.0, 1.0]
+            let q = must(p.on_screen(place, SIZE))
+            loop clip in [view.VULKAN.reversed(), view.OPENGL, view.DIRECT3D][..] {
+                let v = p.view(clip, SIZE.x / SIZE.y)
+                let e = view.to_screen(clip, v.whole, view.relative(place, v.at), SIZE as [2]f32)
+                if e == null { panic("behind") }
+                assert(math.distance([e.x as f64, e.y as f64], q.xy) < 1e-3)
+            }
+            assert(near(p.from_screen(q.xy, q.z, SIZE), place, 1e-13))
+            let (from, along) = p.ray(q.xy, SIZE)
+            assert(math.norm(math.cross(along, place - from)) < 1e-13 && math.dot(along, place - from) > 0.0)
+            // A step of one pixel's length goes one pixel.
+            let r = must(p.on_screen(place + p.right() * p.pixel(q.z, SIZE), SIZE))
+            assert(math.distance(r.xy - q.xy, [1.0, 0.0]) < 1e-10)
+            assert(near(p.at + p.step(p.seen(place)), place, 1e-13))
+        }
+        assert(near(p.subject(), [5.0, 1.0, -4.0], 1e-13) && math.dot(p.above(), a.above.unit[f64]()) > 0.0)
+        assert(math.abs(math.dot(p.right(), a.above.unit[f64]())) < 1e-15)
+        // What is to the right of the way is on the right.
+        assert(must(p.on_screen(p.subject() + p.right(), SIZE)).x > must(p.on_screen(p.subject(), SIZE)).x)
+        assert(from_eye(p.at, p.to_eye(), a).turn.angle(p.turn) < 1e-15)
+        assert(near(p.to_eye().rotate([0.0, 0.0, -1.0]), p.ahead(), 1e-15) && near(p.to_eye().rotate([0.0, 1.0, 0.0]), p.above(), 1e-15))
+    }
+}
+
+test "an effect turns to the right, up, and leans to the right" {
+    loop a in ALL[..] {
+        let p = Pose { axes: a }
+        let q = p.nudged(nudge.Nudge { at: [1.0, 2.0, 3.0], turn: [0.1, 0.0, 0.0] })
+        assert(near(p.seen(q.at), [1.0, 2.0, 3.0], 1e-15) && p.seen(q.at + q.ahead()).x > 1.0)
+        assert(p.seen(p.nudged(nudge.Nudge { turn: [0.0, 0.1, 0.0] }).ahead()).y > 0.0)
+        assert(p.seen(p.nudged(nudge.Nudge { turn: [0.0, 0.0, 0.1] }).above()).x > 0.0)
+        assert(math.abs(p.nudged(nudge.Nudge { field: 0.25 }).lens.half(1.0) / p.lens.half(1.0) - 1.25) < 1e-15)
+        assert(p.nudged(nudge.Nudge {}) == p)
+    }
+}
+
+test "between two: round one subject, and the same at the ends" {
+    let hero = [10.0, 1.0, 3.0]
+    let a = at([10.0, 1.0, -2.0]).looking(hero)
+    var b = at([18.0, 2.0, 3.0]).looking(hero)
+    b.lens = lens.high(0.4)
+    loop i in 0..11 {
+        let s = i as f64 / 10.0
+        let m = mix(a, b, s)
+        assert(near(m.subject(), hero, 1e-13) && m.sound())
+        // By shares: the same factor for each step.
+        assert(math.abs(math.distance(m.at, hero) - lens.grown(a.reach, b.reach, s)) < 1e-13)
+    }
+    assert(mix(a, b, 0.0).at == a.at && mix(a, b, 1.0).at == b.at)
+    // Looking elsewhere, straight.
+    let c = at([10.0, 1.0, 10.0]).looking([10.0, 1.0, 200.0])
+    assert(near(mix(a, c, 0.5).at, (a.at + c.at) * 0.5, 1e-13))
+    // No leap anywhere as two subjects part.
+    var last = mix(a, b, 0.5).at
+    loop i in 1..200 {
+        let now = mix(a, at(b.at).looking(hero + [0.0, 0.0, i as f64 * 0.05]), 0.5).at
+        assert(math.distance(now, last) < 0.2)
+        last = now
+    }
+}
+
+test "from perspective to none the subject keeps its size" {
+    let a = at([0.0, 0.0, -6.0]).looking([0.0, 0.0, 0.0])
+    var b = a
+    b.lens = lens.flat(2.0 * 6.0 * math.tan(a.lens.field * 0.5))
+    let edge = must(a.on_screen([0.0, 1.0, 0.0], SIZE)).y
+    loop i in 0..21 {
+        let m = mix(a, b, i as f64 / 20.0)
+        assert(math.abs(must(m.on_screen([0.0, 1.0, 0.0], SIZE)).y - edge) < 1e-9)
+        // What is behind grows until it is as large.
+        assert(near(mix(b, a, 1.0 - i as f64 / 20.0).at, m.at, 1e-9))
+    }
+    let (end, flat) = (mix(a, b, 0.999999), must(b.on_screen([0.0, 1.0, 5.0], SIZE)).y)
+    assert(math.abs(must(end.on_screen([0.0, 1.0, 5.0], SIZE)).y - flat) < 0.2)
+}
+
+test "what is no pose" {
+    let p = at([1.0, 2.0, 3.0])
+    assert(p.sound() && !at([math.NAN, 0.0, 0.0]).sound() && p.looking(p.at) == p && p.looking([math.INF, 0.0, 0.0]) == p)
+    var q = p
+    q.turn.w = 0.0
+    assert(!q.sound())
+    q = p
+    q.at.x = 2.0
+    assert(q.speed(&p, 0.5) == [2.0, 0.0, 0.0] && q.speed(&p, 0.0) == [0.0; 3])
+    q.cuts = 1
+    assert(q.speed(&p, 0.5) == [0.0; 3])
+}

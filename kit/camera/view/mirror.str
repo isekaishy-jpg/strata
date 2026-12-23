@@ -1,0 +1,130 @@
+//! The picture in a mirror, in still water, and through a door that leads elsewhere.
+//!
+//!     let seen = mirror.of(pose, water)                               // draw it, and show it with left and right changed
+//!     let mats = mirror.view(&seen, view.VULKAN, wide, water)          // with nothing before the plane
+//!
+//! The nearest plane is laid on the mirror's own, so that what stands between it and the eye behind it is not drawn; depth
+//! goes on to infinity as before, and is a little less exact.
+
+use std.math
+use kit.math.axes
+use kit.math.quat
+use kit.math.shape
+use kit.math.view
+use kit.camera.pose
+
+/// The eye behind the mirror. It is turned, not turned inside out: triangles wind as ever, and **its picture has left and right
+/// changed**. A pixel of the mirror at `x` from the left of the screen takes what this one has at `x` from the right.
+up fn of(p: pose.Pose, plane: shape.Plane[f64]) -> pose.Pose {
+    var out = p
+    out.at = p.at - plane.normal * (2.0 * plane.distance(p.at))
+    let (h, u) = (p.ahead(), p.above())
+    out.turn = p.axes.facing(h - plane.normal * (2.0 * math.dot(h, plane.normal)), u - plane.normal * (2.0 * math.dot(u, plane.normal)))
+    out.lens.shift = [-p.lens.shift.x, p.lens.shift.y]
+    return out
+}
+
+/// A door: where its middle is, and turned so that who comes out of it goes ahead.
+up type Door = { at: [3]f64, turn: quat.Quat[f64] }
+
+/// The eye that sees out of the door `to` what `p` sees when it looks into the door `from`.
+up fn through(p: pose.Pose, from: Door, to: Door) -> pose.Pose {
+    // Who goes in at the one comes out of the other: half a turn between them.
+    let by = to.turn.mul(p.axes.aim(math.PI, 0.0, 0.0)).mul(from.turn.conj()).normalize()
+    var out = p
+    out.at = to.at + by.rotate(p.at - from.at)
+    out.turn = by.mul(p.turn).normalize()
+    return out
+}
+
+/// The plane of a door, all that is out of it being before it.
+up fn Door.plane(d: Door, held: axes.Axes) -> shape.Plane[f64] { return shape.Plane.through(d.at, d.turn.rotate(held.ahead.unit[f64]())) }
+
+/// The matrices of `p` with its nearest plane laid on `plane`: only what is on the side its normal points to is drawn. The eye is
+/// to be on the other side; where it is not, the matrices are as ever.
+up fn view(p: *pose.Pose, clip: view.Clip, wide: f64, plane: shape.Plane[f64]) -> pose.View {
+    var v = p.view(clip, wide)
+    let off = plane.distance(p.at)
+    if !(off < 0.0) { return v }
+    // As the eye has it, which looks along -z.
+    let c = [math.dot(plane.normal, p.right()), math.dot(plane.normal, p.above()), -math.dot(plane.normal, p.ahead()), off]
+    var m = p.lens.matrix(clip, wide)
+    let back = view.inverse_lens(m)
+    let last = [m[0].w, m[1].w, m[2].w, m[3].w]
+    // The depth is 0 on the plane and grows by it; and nowhere in the picture is it more than the most, which the furthest
+    // corner says.
+    let end = if clip.depth == view.Depth.OneToZero { 0.0 } else { 1.0 }
+    var most = 0.0
+    loop corner in [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]][..] {
+        let q = math.mul(back, [corner.x, corner.y, end, 1.0])
+        most = math.max(most, math.dot(c, q) / math.dot(last, q))
+    }
+    if !(most > 0.0) { return v }
+    let row = c / most
+    loop i in 0..4 {
+        m[i].z = match clip.depth {
+            ZeroToOne => row[i]
+            OneToZero => last[i] - row[i]
+            MinusOneToOne => row[i] * 2.0 - last[i]
+        }
+    }
+    let eye = p.view(clip, wide).eye
+    loop i in 0..4 { v.lens[i] = m[i] as [4]f32 }
+    let e = [eye[0] as [4]f64, eye[1] as [4]f64, eye[2] as [4]f64, eye[3] as [4]f64]
+    let whole = math.mul(m, e)
+    loop i in 0..4 { v.whole[i] = whole[i] as [4]f32 }
+    return v
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test let SIZE = [1600.0, 900.0]
+test fn must(p: ?[3]f64) -> [3]f64 {
+    if p == null { panic("behind") }
+    return p
+}
+
+test "a thing in the mirror is where its image is, in every convention" {
+    loop a in [axes.GLTF, axes.UNITY, axes.UNREAL, axes.BLENDER][..] {
+        var p = pose.Pose { at: [1.0, 2.0, 3.0], axes: a }.looking([4.0, 0.5, -2.0])
+        p.lens.shift = [0.1, 0.05]
+        let plane = shape.Plane.through([4.0, 0.0, -2.0], math.normalize([-0.6, 0.3, 0.7]))
+        let q = of(p, plane)
+        let thing = [2.0, 1.0, 1.5]
+        let image = thing - plane.normal * (2.0 * plane.distance(thing))
+        let (x, y) = (must(p.on_screen(image, SIZE)), must(q.on_screen(thing, SIZE)))
+        assert(math.abs(x.x + y.x - 1600.0) < 1e-9 && math.abs(x.y - y.y) < 1e-9 && math.abs(x.z - y.z) < 1e-12)
+        // Before the mirror the depth is in its range, behind it not.
+        loop clip in [view.VULKAN, view.OPENGL, view.VULKAN.reversed()][..] {
+            loop flat in 0..2 {
+                var r = q
+                if flat == 1 { r.lens.far = 500.0 }
+                let m = view(&r, clip, 16.0 / 9.0, plane).whole
+                loop i in 0..200 {
+                    let far = 0.5 + i as f64 * 0.7
+                    let place = r.from_screen([(i * 37 % 1600) as f64, (i * 91 % 900) as f64], far, SIZE)
+                    let s = view.to_screen(clip, m, (place - r.at) as [3]f32, [1600.0 as f32, 900.0])
+                    if s == null { panic("behind") }
+                    let off = plane.distance(place)
+                    let depth = match clip.depth { ZeroToOne => s.z OneToZero => 1.0 - s.z MinusOneToOne => s.z * 0.5 + 0.5 }
+                    if math.abs(off) > 1e-3 { assert((depth > 0.0) == (off > 0.0)) }
+                    assert(depth < 1.0001)
+                }
+            }
+        }
+    }
+}
+
+test "through a door and back" {
+    let p = pose.at([0.0, 1.0, 0.0])
+    let from = Door { at: [0.0, 1.0, 5.0], turn: axes.HOME.aim(math.PI, 0.0, 0.0) }
+    let to = Door { at: [100.0, 1.0, 0.0], turn: axes.HOME.aim(-math.PI * 0.5, 0.0, 0.0) }
+    let q = through(p, from, to)
+    // Five before the one is five behind the other, and it looks out of it.
+    assert(math.distance(q.at, [95.0, 1.0, 0.0]) < 1e-13 && math.distance(q.ahead(), [1.0, 0.0, 0.0]) < 1e-15 && q.above().y > 0.999)
+    let back = through(q, to, from)
+    assert(math.distance(back.at, p.at) < 1e-12 && back.turn.angle(p.turn) < 1e-7)
+    assert(to.plane(axes.HOME).distance(q.at) < 0.0)
+}

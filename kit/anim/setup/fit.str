@@ -1,0 +1,562 @@
+//! A template placed in a mesh: a skeleton for a body that has none, from a few points.
+//!
+//!     var c = cells.Cells.new(alloc, points, triangles, 128)
+//!     let g = fit.guess(&c, fit.Points {})            // look it over, and put right what is wrong
+//!     try fit.person(&plan, &c, &g.points)
+//!     var made = try plan.make(axes.HOME, orient.Rule {}, alloc)
+//!
+//! The mesh stands as the plan does: y above, z ahead, x to its left, in the same lengths.
+//!
+//! **What is pinned goes to its pin and the rest follows.** Every other bone keeps its place by the line between two pins that
+//! it lies nearest to, turned, stretched and moved with that. So a tail with a pin at each end needs none between, and fingers
+//! go with the forearm. `place` knows nothing of people and does for any template; `person` makes pins of a chin, a groin,
+//! elbows and knees.
+//!
+//! What a mesh cannot tell is how a joint bends: a knee in the middle of a straight leg could go either way. There the
+//! template's own bend is kept.
+
+use std.math
+use std.mem
+use kit.math.quat
+use kit.anim.rig
+use kit.anim.rig.humanoid
+use kit.anim.setup.cells
+use kit.anim.setup.template
+
+/// Where a bone is to be. It is moved to the middle of the mesh there, so that a point on the skin will do, unless `middle` is
+/// false.
+up type Pin = { bone: str, at: [3]f32, middle: bool = true }
+
+up type FitErr =
+    /// The plan has no such bone, or it has two pins.
+    | BadPin(str)
+    /// A person's point that is on neither side.
+    | Missing(str)
+
+fn across(way: [3]f32, v: [3]f32) -> [3]f32 {
+    let far = math.dot(way, way)
+    return if far > 0.0 { v - way * (math.dot(v, way) / far) } else { v }
+}
+
+// How one line goes over into another: turned the short way and stretched.
+type Line = { turn: quat.Quat[f32], by: f32 }
+fn line(v: [3]f32, w: [3]f32) -> Line {
+    let (long, now) = (math.norm(v), math.norm(w))
+    if long < 1e-9 || now < 1e-9 { return Line { turn: quat.Quat.still[f32](), by: 1.0 } }
+    return Line { turn: quat.Quat.between(v / long, w / now), by: now / long }
+}
+
+/// Moves a plan's bones to where a mesh has them.
+up fn place(p: *template.Plan, c: *cells.Cells, pins: []Pin) -> void ! FitErr {
+    let scratch = rig.own(p.memory)
+    defer rig.disown(scratch)
+    let n = p.bones.len
+    let bones = p.bones.slice()
+    let (parent, pin, above) = (rig.many(scratch, n, -1), rig.many(scratch, n, -1), rig.many(scratch, n, -1))
+    let (old, new) = (rig.many(scratch, n, [0.0 as f32; 3]), rig.many(scratch, n, [0.0 as f32; 3]))
+    loop i in 0..n {
+        old[i] = bones[i].at
+        new[i] = old[i]
+        loop k in 0..i { if bones[k].name == bones[i].above { parent[i] = k } }
+        // The pinned bone above it that is nearest.
+        let q = parent[i]
+        if q >= 0 { above[i] = if pin[q] >= 0 { q } else { above[q] } }
+        loop k, x in pins {
+            if x.bone != bones[i].name { continue }
+            if pin[i] >= 0 { return err(FitErr.BadPin(x.bone)) }
+            pin[i] = k
+            new[i] = x.at
+        }
+    }
+    loop x in pins { if p.find(x.bone) == null { return err(FitErr.BadPin(x.bone)) } }
+
+    // Each pin to the middle, across the way to the next one, or from the one before.
+    let clicked = rig.kept(scratch, new)
+    loop i in 0..n {
+        if pin[i] < 0 || !pins[pin[i]].middle { continue }
+        var way: [3]f32 = [0.0; 3]
+        loop k in 0..n { if pin[k] >= 0 && above[k] == i && math.norm(clicked[k] - clicked[i]) > math.norm(way) { way = clicked[k] - clicked[i] } }
+        if math.norm(way) < 1e-6 && above[i] >= 0 { way = clicked[i] - clicked[above[i]] }
+        if math.norm(way) > 1e-6 { new[i] = c.centred(clicked[i], math.normalize(way), 0.5 * math.norm(way)) }
+    }
+    // What bends in the template bends as much at least, and to the same side.
+    loop i in 0..n {
+        if pin[i] < 0 || above[i] < 0 { continue }
+        let a = above[i]
+        loop k in 0..n {
+            if pin[k] < 0 || above[k] != i { continue }
+            let l = line(old[k] - old[a], new[k] - new[a])
+            let bend = across(old[k] - old[a], old[i] - old[a])
+            let much = math.norm(bend) * l.by
+            if much < 1e-6 { break }
+            let way = l.turn.rotate(math.normalize(bend))
+            let is = math.dot(across(new[k] - new[a], new[i] - new[a]), way)
+            if is < much { new[i] += way * (much - is) }
+            break
+        }
+    }
+
+    // A bone above all pins goes with the first of them.
+    var top = -1
+    loop i in 0..n { if top < 0 && pin[i] >= 0 { top = i } }
+    if top < 0 { return ok() }
+    let ground = c.lo.y + c.size
+    loop i in 0..n {
+        if pin[i] >= 0 { continue }
+        let a = if above[i] >= 0 { above[i] } else { top }
+        // The line that begins at `a` and that it lies nearest to; where none begins there, the one that ends there.
+        var (best, least) = (-1, math.INF as f32)
+        loop k in 0..n {
+            if pin[k] < 0 || above[k] != a { continue }
+            let v = old[k] - old[a]
+            let t = math.clamp(math.dot(old[i] - old[a], v) / math.max(math.dot(v, v), 1e-12), 0.0, 1.0)
+            let far = math.distance(old[i], old[a] + v * t)
+            if far < least {
+                best = k
+                least = far
+            }
+        }
+        let l = if best >= 0 { line(old[best] - old[a], new[best] - new[a]) } else if above[a] >= 0 { line(old[a] - old[above[a]], new[a] - new[above[a]]) } else { line([0.0; 3], [0.0; 3]) }
+        new[i] = new[a] + l.turn.rotate(old[i] - old[a]) * l.by
+        // What stood on the ground stands there again.
+        if math.abs(old[i].y) < 1e-6 { new[i].y = ground }
+        // Between two pins the bones that lead from one to the other lie in the middle too.
+        var leads = false
+        if best >= 0 {
+            var k = parent[best]
+            loop k >= 0 && k != a {
+                if k == i { leads = true }
+                k = parent[k]
+            }
+        }
+        if leads && above[i] >= 0 {
+            let way = new[best] - new[a]
+            new[i] = c.centred(new[i], math.normalize(way), 0.5 * math.norm(way))
+        }
+    }
+    loop i in 0..n { bones[i].at = new[i] }
+    return ok()
+}
+
+// ---------------------------------------------------------------------------
+// A person
+// ---------------------------------------------------------------------------
+
+/// Some places on or in a body, of pairs the left one first. One of a pair will do: the other is taken to be alike. The toes,
+/// where the foot bends, may be left out altogether.
+up type Points = {
+    chin: ?[3]f32 = null,
+    groin: ?[3]f32 = null,
+    elbow: [2]?[3]f32 = [null, null],
+    wrist: [2]?[3]f32 = [null, null],
+    knee: [2]?[3]f32 = [null, null],
+    ankle: [2]?[3]f32 = [null, null],
+    toe: [2]?[3]f32 = [null, null],
+}
+
+// How a person is made, in parts of the height; `setup/template` has the same.
+let CHIN: f32 = 0.87
+let GROIN: f32 = 0.475
+
+fn pair(x: [2]?[3]f32, middle: f32) -> ?[2][3]f32 {
+    let over = fn(p: [3]f32, middle: f32) -> [3]f32 { return [2.0 * middle - p.x, p.y, p.z] }
+    let (a, b) = (x[0], x[1])
+    if a != null { return if b != null { [a, b] } else { [a, over(a, middle)] } }
+    if b != null { return [over(b, middle), b] }
+    return null
+}
+
+/// Places a plan of a person, such as `template.biped` makes, by a person's points.
+up fn person(p: *template.Plan, c: *cells.Cells, x: *Points) -> void ! FitErr {
+    let (chin, groin) = (x.chin, x.groin)
+    if chin == null { return err(FitErr.Missing("chin")) }
+    if groin == null { return err(FitErr.Missing("groin")) }
+    let mid = (chin.x + groin.x) * 0.5
+    let (elbow, wrist, knee, ankle, toe) = (pair(x.elbow, mid), pair(x.wrist, mid), pair(x.knee, mid), pair(x.ankle, mid), pair(x.toe, mid))
+    if elbow == null { return err(FitErr.Missing("elbow")) }
+    if wrist == null { return err(FitErr.Missing("wrist")) }
+    if knee == null { return err(FitErr.Missing("knee")) }
+    if ankle == null { return err(FitErr.Missing("ankle")) }
+    let at = fn(p: *template.Plan, r: humanoid.Role) -> [3]f32 { return p.at(p.roles[r as i64]) }
+    let hips = at(p, humanoid.Role.Hips)
+    // How tall a body of the usual make would be with such a trunk, and how much of the plan's that is.
+    let tall = (chin.y - groin.y) / (CHIN - GROIN)
+    let by = tall / (hips.y / 0.53)
+
+    var pins: [16]Pin = [Pin { bone: "", at: [0.0; 3] }; 16]
+    var n = 0
+    let put = fn(p: *template.Plan, pins: *[16]Pin, n: *i64, r: humanoid.Role, at: [3]f32, middle: bool) {
+        let name = p.roles[r as i64]
+        if name.len == 0 { return }
+        pins[n.*] = Pin { bone: name, at, middle }
+        n.* += 1
+    }
+    let up_way: [3]f32 = [0.0, 1.0, 0.0]
+    let low = c.centred([mid, groin.y + (0.53 - GROIN) * tall, groin.z], up_way, 0.15 * tall)
+    put(p, &pins, &n, humanoid.Role.Hips, low, false)
+    // The head turns a little above the chin, in the middle of the neck.
+    put(p, &pins, &n, humanoid.Role.Head, c.centred([mid, chin.y + 0.005 * tall, chin.z], up_way, 0.12 * tall), false)
+    loop side in 0..2 {
+        let of = fn(side: i64, r: humanoid.Role) -> humanoid.Role { return if side == 0 { r } else { r.other() } }
+        // Where a limb begins no point on the skin tells. The plan does by the trunk; and the limb's own middle halfway there
+        // says which way it goes.
+        let root = fn(c: *cells.Cells, from: [3]f32, there: [3]f32, most: f32) -> [3]f32 {
+            let long = math.distance(from, there)
+            if long < 1e-6 { return there }
+            let half = c.centred((from + there) * 0.5, (there - from) / long, most)
+            return from + math.normalize(half - from) * long
+        }
+        let k = c.centred(knee[side], math.normalize(ankle[side] - knee[side] + [0.0, -1e-6, 0.0]), 0.08 * tall)
+        var leg = root(c, k, low + (at(p, of(side, humanoid.Role.LeftUpperLeg)) - hips) * by, 0.08 * tall)
+        // Thighs that touch are one to the cells, and their middle is too far in.
+        let out = if side == 0 { math.max(leg.x - mid, 0.035 * tall) } else { math.min(leg.x - mid, -0.035 * tall) }
+        leg.x = mid + out
+        let e = c.centred(elbow[side], math.normalize(wrist[side] - elbow[side] + [0.0, -1e-6, 0.0]), 0.06 * tall)
+        put(p, &pins, &n, of(side, humanoid.Role.LeftUpperArm), root(c, e, low + (at(p, of(side, humanoid.Role.LeftUpperArm)) - hips) * by, 0.05 * tall), false)
+        put(p, &pins, &n, of(side, humanoid.Role.LeftLowerArm), e, false)
+        put(p, &pins, &n, of(side, humanoid.Role.LeftHand), wrist[side], true)
+        put(p, &pins, &n, of(side, humanoid.Role.LeftUpperLeg), leg, false)
+        put(p, &pins, &n, of(side, humanoid.Role.LeftLowerLeg), k, false)
+        put(p, &pins, &n, of(side, humanoid.Role.LeftFoot), ankle[side], false)
+        // Feet are as long as the body says, and not as the shins do.
+        let ball = at(p, of(side, humanoid.Role.LeftToes)) - at(p, of(side, humanoid.Role.LeftFoot))
+        let there = ankle[side] + ball * by
+        put(p, &pins, &n, of(side, humanoid.Role.LeftToes), if toe != null { toe[side] } else { [there.x, math.max(there.y, c.lo.y + c.size), there.z] }, false)
+    }
+    return place(p, c, pins[0..n])
+}
+
+/// What a body's shape seems to say, and how sure that is, 0 to 1; 1 for what was given. A guess below a half is to be looked
+/// at.
+up type Guess = { points: Points, chin: f32, groin: f32, arms: f32, legs: f32 }
+
+/// Guesses the points that were not given, for a body that stands with its arms away from it: what is furthest from its middle,
+/// going through the inside, are the head, the hands and the feet. It looks for no face and no folds, so a hat, a skirt or a
+/// mane mislead it, and arms that are not one piece with the body it does not find.
+up fn guess(c: *cells.Cells, given: Points) -> Guess {
+    var g = Guess { points: given, chin: 0.0, groin: 0.0, arms: 0.0, legs: 0.0 }
+    let scratch = rig.own(c.memory)
+    defer rig.disown(scratch)
+    var (lo, hi, mean, count) = (math.INF as f32, -math.INF as f32, [0.0 as f32; 3], 0.0 as f32)
+    loop i in 0..c.kinds.len {
+        if !c.solid(i) { continue }
+        let p = c.middle(i)
+        lo = math.min(lo, p.y - c.size * 0.5)
+        hi = math.max(hi, p.y + c.size * 0.5)
+        mean += p
+        count += 1.0
+    }
+    if count == 0.0 { return g }
+    mean /= count
+    let tall = hi - lo
+    let mid = mean.x
+
+    // The five ends: each the furthest from the middle and from those there are.
+    let most = 4.0 * tall
+    var starts = [cells.Start { cell: c.nearest([mid, lo + 0.55 * tall, mean.z]), start: 0, far: 0.0 }; 6]
+    loop k in 1..6 {
+        var w = c.walk(scratch, starts[0..k], 1, most)
+        var far: f32 = -1.0
+        loop i in 0..c.kinds.len {
+            if w.start[i][0] >= 0 && w.far[i][0] > far {
+                far = w.far[i][0]
+                starts[k].cell = i
+            }
+        }
+        w.free()
+    }
+    var ends: [5][3]f32 = [[0.0; 3]; 5]
+    loop k in 0..5 { ends[k] = c.middle(starts[k + 1].cell) }
+    // The lowest two are the feet, and of the others the one in the middle is the head.
+    loop a in 0..2 { loop b in a + 1..5 { if ends[b].y < ends[a].y {
+        let x = ends[a]
+        ends[a] = ends[b]
+        ends[b] = x
+    } } }
+    loop b in 3..5 { if math.abs(ends[b].x - mid) < math.abs(ends[2].x - mid) {
+        let x = ends[2]
+        ends[2] = ends[b]
+        ends[b] = x
+    } }
+    // Of each pair the left one first.
+    loop a in [0, 3][..] { if ends[a].x < ends[a + 1].x {
+        let x = ends[a]
+        ends[a] = ends[a + 1]
+        ends[a + 1] = x
+    } }
+    let like = fn(a: [3]f32, b: [3]f32, mid: f32, tall: f32) -> f32 {
+        let off = math.distance(a, [2.0 * mid - b.x, b.y, b.z])
+        return if a.x > mid && b.x < mid { math.clamp(1.0 - off / (0.2 * tall), 0.0, 1.0) } else { 0.0 }
+    }
+
+    // The end of the head is somewhere on it; its middle is the middle of what is about there.
+    var (top, held) = ([0.0 as f32; 3], 0.0 as f32)
+    loop i in 0..c.kinds.len {
+        let p = c.middle(i)
+        if c.solid(i) && math.distance(p, ends[2]) < 0.12 * tall {
+            top += p
+            held += 1.0
+        }
+    }
+    top = top / math.max(held, 1.0)
+    g.chin = math.clamp(1.0 - math.abs(top.x - mid) / (0.08 * tall) - math.abs(hi - ends[2].y) / (0.2 * tall), 0.0, 1.0)
+    if given.chin != null { g.chin = 1.0 } else { g.points.chin = c.centred([top.x, hi - (1.0 - CHIN) * tall, top.z], [0.0, 1.0, 0.0], 0.1 * tall) }
+
+    // The lowest that is solid between the legs.
+    if given.groin != null { g.groin = 1.0 } else {
+        var low = lo + 0.2 * tall
+        loop low < hi {
+            var (sum, n) = (0.0 as f32, 0.0 as f32)
+            loop z in 0..c.n.z {
+                let i = c.at([c.whole(c.of([mid, low, mean.z])).x, c.whole(c.of([mid, low, mean.z])).y, z])
+                if c.solid(i) {
+                    sum += c.middle(i).z
+                    n += 1.0
+                }
+            }
+            if n > 0.0 {
+                g.points.groin = [mid, low, sum / n]
+                break
+            }
+            low += c.size * 0.5
+        }
+        g.groin = math.clamp(1.0 - math.abs((low - lo) / tall - GROIN) / 0.1, 0.0, 1.0)
+    }
+
+    g.arms = like(ends[3], ends[4], mid, tall)
+    g.legs = like(ends[0], ends[1], mid, tall)
+    // How far cells are from the ends of the hands; those as far as one another lie round about the arm.
+    var hands = c.walk(scratch, [cells.Start { cell: c.nearest(ends[3]), start: 0, far: 0.0 }, cells.Start { cell: c.nearest(ends[4]), start: 1, far: 0.0 }][..], 1, 0.4 * tall)
+    defer hands.free()
+    let ring = fn(c: *cells.Cells, w: *cells.Ways, side: i64, far: f32) -> ([3]f32, f32) {
+        var (sum, n) = ([0.0 as f32; 3], 0.0 as f32)
+        loop i in 0..c.kinds.len {
+            if w.start[i][0] as i64 == side && math.abs(w.far[i][0] - far) < 1.5 * c.size {
+                sum += c.middle(i)
+                n += 1.0
+            }
+        }
+        return (sum / math.max(n, 1.0), n)
+    }
+    // The wrists are where arms are thinnest, some way from the finger tips; both are looked at together, since they are alike.
+    var (far, least, at) = (0.106 * tall, math.INF as f32, 0.08 * tall)
+    loop at < 0.135 * tall {
+        let n = (ring(c, &hands, 0, at).1 + ring(c, &hands, 1, at).1) * (1.0 + math.abs(at / tall - 0.106) * 4.0)
+        if n < least {
+            least = n
+            far = at
+        }
+        at += c.size
+    }
+    loop side in 0..2 {
+        let sign: f32 = if side == 0 { 1.0 } else { -1.0 }
+        if given.wrist[0] == null && given.wrist[1] == null { g.points.wrist[side] = ring(c, &hands, side, far).0 }
+        if given.elbow[0] == null && given.elbow[1] == null { g.points.elbow[side] = ring(c, &hands, side, far + 0.145 * tall).0 }
+        // Legs stand, so a cut through them does.
+        let cut = fn(c: *cells.Cells, mid: f32, sign: f32, y: f32) -> ?[3]f32 {
+            var (sum, n) = ([0.0 as f32; 3], 0.0 as f32)
+            loop i in 0..c.kinds.len {
+                let p = c.middle(i)
+                if c.solid(i) && (p.x - mid) * sign > 0.0 && math.abs(p.y - y) <= c.size {
+                    sum += p
+                    n += 1.0
+                }
+            }
+            return if n > 0.0 { sum / n } else { null }
+        }
+        if given.knee[0] == null && given.knee[1] == null { g.points.knee[side] = cut(c, mid, sign, lo + 0.28 * tall) }
+        if given.ankle[0] == null && given.ankle[1] == null { g.points.ankle[side] = cut(c, mid, sign, lo + 0.07 * tall) }
+        let heel = g.points.ankle[side]
+        // Where the foot bends, if what is furthest is its toes and not its heel.
+        if given.toe[0] == null && given.toe[1] == null && heel != null && ends[side].z > heel.z + 0.03 * tall {
+            let tip = heel + (ends[side] - heel) * 0.65
+            g.points.toe[side] = [tip.x, lo + 0.01 * tall, tip.z]
+        }
+    }
+    return g
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use std.fmt
+test use kit.math.axes
+test use kit.anim.pose
+test use kit.anim.rig.retarget
+test use kit.anim.setup.check
+test use kit.anim.setup.orient
+test use kit.anim.setup.paint
+test use kit.anim.setup.weights
+test use kit.anim.skin
+test use kit.anim.solve
+test use kit.tests.anim_stage as stage
+
+// A person who is not made as the template is: longer legs, wider, and arms held `down` from straight out.
+test type Body = { made: template.Made, flesh: stage.Flesh, c: cells.Cells }
+test fn body(m: *mem.Arena, down: f32, wide: f32) -> Body {
+    var p = template.biped(m, template.Biped { tall: 1.6, toes: true })
+    let turn = quat.Quat.exp([0.0 as f32, 0.0, -down])
+    loop i in 0..p.bones.len {
+        let b = &p.bones.slice()[i]
+        // Arms about the shoulder, then legs a tenth longer.
+        let side: f32 = if b.at.x > 0.0 { 1.0 } else { -1.0 }
+        let joint: [3]f32 = [0.105 * 1.6 * side, 0.81 * 1.6, 0.0]
+        if math.abs(b.at.x) > 0.1 * 1.6 && b.at.y > 1.0 { b.at = joint + (if side > 0.0 { turn } else { turn.conj() }).rotate(b.at - joint) }
+        b.at.y += if b.at.y > 0.5 { 0.12 } else { b.at.y * 0.24 }
+        b.at.x *= wide
+    }
+    let made = p.make(axes.HOME, orient.Rule {}, m) catch { panic("it is a rig") }
+    p.free()
+    var out = Body { made, flesh: stage.Flesh.new(m), c: cells.Cells { lo: [0.0; 3], size: 1.0, n: [1; 3], kinds: [cells.Kind.Outside][0..0], memory: m } }
+    out.flesh.person(&out.made.rig)
+    out.c = cells.Cells.new(m, out.flesh.points.slice(), out.flesh.faces.slice(), 128)
+    return out
+}
+test fn Body.free(b: *Body) {
+    b.c.free()
+    b.made.rig.free()
+}
+test fn is_at(r: *rig.Rig, name: str) -> [3]f32 {
+    let j = r.find(name)
+    if j == null { panic("it is there") }
+    return solve.at_rest(r, j).0
+}
+test let BONES = ["hips", "spine", "chest", "upperChest", "neck", "head", "leftUpperArm", "leftLowerArm", "leftHand", "rightUpperArm", "rightLowerArm", "rightHand", "leftUpperLeg", "leftLowerLeg", "leftFoot", "leftToes", "rightUpperLeg", "rightLowerLeg", "rightFoot"]
+
+test "a template goes into a body of another make, from points on its skin" {
+    let m = rig.own(&testing.alloc)
+    defer rig.disown(m)
+    loop down in [0.0 as f32, 0.7][..] {
+        var b = body(m, down, 1.1)
+        defer b.free()
+        let r = &b.made.rig
+        var p = template.biped(m, template.Biped {})
+        // Clicked on the front, 3 cm before the joint, on the left alone.
+        let ahead: [3]f32 = [0.0, 0.0, 0.03]
+        let head = is_at(r, "head")
+        try person(&p, &b.c, &Points {
+            chin: [0.0, head.y - 0.008, 0.05], groin: [0.0, is_at(r, "hips").y - 0.055 * 1.6, 0.0],
+            elbow: [is_at(r, "leftLowerArm") + ahead, null], wrist: [is_at(r, "leftHand") + ahead * 0.8, null],
+            knee: [is_at(r, "leftLowerLeg") + ahead, null], ankle: [is_at(r, "leftFoot") + ahead, null],
+        })
+        loop name in BONES[..] {
+            let off = math.distance(p.at(name), is_at(r, name))
+            if off > 0.05 { fmt.println("{} {}: {} off", down, name, off) }
+            assert(off <= 0.05)
+        }
+        // It still knows which way it bends.
+        let (hip, knee, ankle) = (p.at("leftUpperLeg"), p.at("leftLowerLeg"), p.at("leftFoot"))
+        assert(across(ankle - hip, knee - hip).z > 0.005)
+        p.free()
+    }
+}
+
+test "the points of a body are guessed, and what was given stays" {
+    let m = rig.own(&testing.alloc)
+    defer rig.disown(m)
+    var b = body(m, 0.6, 1.0)
+    defer b.free()
+    let r = &b.made.rig
+    let mine: [3]f32 = [0.001, 1.4, 0.06]
+    let g = guess(&b.c, Points { chin: mine })
+    let chin = g.points.chin
+    assert(chin != null && chin == mine && g.chin == 1.0)
+    // Its legs are a quarter longer than a usual body's, and it is less sure of them.
+    assert(g.groin > 0.5 && g.groin < 0.8 && g.arms > 0.9 && g.legs > 0.9)
+    let x = &g.points
+    let near = fn(r: *rig.Rig, name: str, at: ?[3]f32, most: f32) { assert(at != null && math.distance(at, is_at(r, name)) < most) }
+    near(r, "hips", x.groin, 0.1)
+    loop side in 0..2 {
+        let names = if side == 0 { ["leftLowerArm", "leftHand", "leftLowerLeg", "leftFoot", "leftToes"] } else { ["rightLowerArm", "rightHand", "rightLowerLeg", "rightFoot", "rightToes"] }
+        loop k, at in [x.elbow[side], x.wrist[side], x.knee[side], x.ankle[side], x.toe[side]][..] { near(r, names[k], at, 0.07) }
+    }
+}
+
+test "a mesh without a skeleton walks" {
+    let m = rig.own(&testing.alloc)
+    defer rig.disown(m)
+    var b = body(m, 0.7, 1.0)
+    defer b.free()
+    let points = b.flesh.points.slice()
+    let faces = b.flesh.faces.slice()
+    // All that is told is what it looks like. Its hands are mittens.
+    let g = guess(&b.c, Points {})
+    var p = template.biped(m, template.Biped { fingers: 0 })
+    defer p.free()
+    try person(&p, &b.c, &g.points)
+    var made = try p.make(axes.HOME, orient.Rule {}, m)
+    defer made.rig.free()
+    let r = &made.rig
+    var w = try weights.bind(m, r, points, faces, weights.Want {})
+    defer w.free()
+    var paint_ = paint.Paint.new(m, points, faces, w.ties, w.ties[0..0])
+    paint_.smooth(null, 3, 0.5)
+    paint_.write(4, w.ties, w.ties[0..0])
+    paint_.free()
+    let flat = rig.many(m, points.len, skin.Point { place: [0.0; 3] })
+    loop i, at in points { flat[i].place = at }
+    var h = humanoid.guess(r, m)
+    var c = check.Check.new(m, r, &h)
+    defer c.free()
+    c.rig()
+    c.skin(&w.skin, flat, w.ties, w.ties[0..0], faces)
+    if c.faults.len > 0 {
+        var out = fmt.StringBuilder.new(m)
+        c.write(&out)
+        fmt.println("{}", out.as_str())
+    }
+    assert(c.faults.len == 0)
+
+    // Another person's walk: legs and arms swing against one another, and the knee behind bends.
+    var other = template.biped(m, template.Biped { tall: 1.9 })
+    defer other.free()
+    var walker = try other.make(axes.HOME, orient.Rule {}, m)
+    defer walker.rig.free()
+    var map = retarget.Map.guess(m, &walker.rig, r)
+    defer map.free()
+    var (from, to) = (pose.Pose.new(m, &walker.rig), pose.Pose.new(m, r))
+    var model = pose.Model.new(m, r)
+    let bent = rig.many(m, points.len, skin.Point { place: [0.0; 3] })
+    let palette = rig.many(m, w.skin.joints.len, [[0.0 as f32; 4]; 4])
+    loop k in 0..16 {
+        let t = math.sin(k as f32 / 16.0 * 6.2831855)
+        from.rest(&walker.rig)
+        let turn = fn(r: *rig.Rig, p: *pose.Pose, name: str, by: f32) {
+            let j = r.find(name)
+            if j == null { panic("it is there") }
+            var x = p.get(j)
+            // About the way from side to side in the model, said in the parent's own axes.
+            x.turn = quat.Quat.exp(solve.at_rest(r, r.parent[j as i64]).1.conj().rotate([by, 0.0, 0.0])).mul(x.turn)
+            p.set(j, x)
+        }
+        turn(&walker.rig, &from, "leftUpperLeg", -0.5 * t)
+        turn(&walker.rig, &from, "rightUpperLeg", 0.5 * t)
+        turn(&walker.rig, &from, "leftLowerLeg", math.max(0.7 * -t, 0.0))
+        turn(&walker.rig, &from, "rightLowerLeg", math.max(0.7 * t, 0.0))
+        var on = solve.Body { rig: r, pose: &to, model: &model }
+        map.pose(&from, &on)
+        on.renew()
+        model.palette_columns(&w.skin, palette)
+        skin.deform(flat, w.ties, w.ties[0..0], palette, bent)
+        // No edge is torn or folded to nothing, and what was the left foot goes where the left leg does.
+        var worst: f32 = 1.0
+        loop f in faces {
+            loop q in 0..3 {
+                let (a, d) = (f[q] as i64, f[(q + 1) % 3] as i64)
+                worst = math.max(worst, math.distance(bent[a].place, bent[d].place) / math.max(math.distance(points[a], points[d]), 0.01))
+            }
+        }
+        assert(worst < 2.5)
+        var (left, right, n) = (0.0 as f32, 0.0 as f32, 0.0 as f32)
+        loop i, of in b.flesh.of.slice() {
+            if of == "leftFoot" {
+                left += bent[i].place.z - points[i].z
+                n += 1.0
+            }
+            if of == "rightFoot" { right += bent[i].place.z - points[i].z }
+        }
+        if math.abs(t) > 0.9 { assert(left / n * t > 0.2 && right / n * t < -0.2) }
+    }
+}

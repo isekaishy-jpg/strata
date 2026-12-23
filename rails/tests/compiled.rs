@@ -213,3 +213,369 @@ fn a_thread_never_joined_is_what_is_found_and_not_a_block_of_rails_own() {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// `text` run as a program by rails with `flags`, given `input`: its output, and its errors with the report.
+fn program(name: &str, text: &str, flags: &[&str], input: &str) -> (String, String) {
+    let dir = std::env::temp_dir().join(format!("strata_rails_program_{name}_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("p.str"), text).unwrap();
+    let mut child = Command::new(RAILS)
+        .args(flags)
+        .arg("p.str")
+        .current_dir(&dir)
+        .env("STRATA_HOME", home())
+        .env("STRATA_RAILS_COMPILER_BUILD", strata::BUILD)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(&mut child.stdin.take().unwrap(), input.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    let text = |b: &[u8]| String::from_utf8_lossy(b).replace("\r\n", "\n");
+    (text(&out.stdout), text(&out.stderr))
+}
+
+/// Whether a race is said to be found, in the words of either engine.
+fn a_race(err: &str) -> bool {
+    err.contains("with nothing ordering the two: a race") || err.contains("finding: the program races with thread")
+}
+
+/// BUG 530: what a release fence passes on by a relaxed store is read in order after an acquire fence.
+const FENCE: &str = r#"use std.sync
+use std.mem
+use std.atomic
+
+type Shared = { data: i64, flag: u32 }
+
+fn worker(p: *u8) -> u32 {
+    let s = p as *Shared
+    s.data = 42
+    atomic.fence(atomic.Order.Release)
+    atomic.store(&s.flag, 1 as u32, atomic.Order.Relaxed)
+    return 0
+}
+
+fn main() -> i64 {
+    let s = mem.create[Shared](&mem.heap)
+    s.data = 0
+    s.flag = 0
+    var t = sync.spawn(worker, s as *u8)
+    loop atomic.load(&s.flag, atomic.Order.Relaxed) == 0 {
+        atomic.spin_hint()
+    }
+    atomic.fence(atomic.Order.Acquire)
+    let got = s.data
+    t.join()
+    mem.destroy(&mem.heap, s)
+    return got
+}
+"#;
+
+#[test]
+fn fences_order_what_relaxed_atomics_publish() {
+    for flags in [&["--threads"][..], &["--threads", "--exact"]] {
+        let (_, err) = program("fence", FENCE, flags, "");
+        assert!(err.contains("the program ended with exit code 42") && !err.contains("finding"), "{flags:?}: {err}");
+        // Without the one or the other it is a race.
+        for (which, fence) in ["    atomic.fence(atomic.Order.Release)\n", "    atomic.fence(atomic.Order.Acquire)\n"].iter().enumerate() {
+            let (_, err) = program(&format!("fence_{which}"), &FENCE.replace(fence, ""), flags, "");
+            assert!(a_race(&err), "{flags:?} without {fence}: {err}");
+        }
+    }
+}
+
+/// BUG 531: a thread that starts a hundred others one after another, each joined before the next.
+const MANY: &str = r#"use std.sync
+use std.mem
+
+type Shared = { sum: i64 }
+
+fn one(p: *Shared) -> u32 {
+    p.sum += 1
+    return 0
+}
+
+fn boss(p: *Shared) -> u32 {
+    loop i in 0..100 {
+        p.sum += 1
+        var t = sync.spawn(one, p)
+        t.join()
+    }
+    return 0
+}
+
+fn main() -> i64 {
+    let s = mem.create[Shared](&mem.heap)
+    s.sum = 0
+    var t = sync.spawn(boss, s)
+    t.join()
+    let got = s.sum
+    mem.destroy(&mem.heap, s)
+    return got
+}
+"#;
+
+#[test]
+fn a_joined_threads_place_is_given_to_the_next() {
+    let (_, err) = program("many", MANY, &["--threads"], "");
+    assert!(err.contains("the program ended with exit code 200") && !err.contains("finding") && !err.contains("not checked"), "{err}");
+    // One that is not joined still races, however late it comes. (The block is kept, or the thread might
+    // be found to use it after it was freed.)
+    let late = MANY.replace("        t.join()\n    }\n    return 0", "        if i < 99 { t.join() }\n    }\n    p.sum += 1\n    return 0").replace("    mem.destroy(&mem.heap, s)\n", "");
+    assert_ne!(late, MANY);
+    let (_, err) = program("many_late", &late, &["--threads"], "");
+    assert!(err.contains("a race") || err.contains("without joining"), "{err}");
+    // More at once than there are places for is said.
+    let crowd = "use std.sync\n\nfn wait(e: *sync.Event) -> u32 {\n    e.wait()\n    return 0\n}\n\n\
+                 fn main() -> i64 {\n    var go = sync.Event.new(false)\n    var all: [70]sync.Thread = [sync.Thread { handle: null }; 70]\n    \
+                 loop i in 0..70 {\n        all[i] = sync.spawn(wait, &go)\n    }\n    go.set()\n    loop i in 0..70 {\n        all[i].join()\n    }\n    return 3\n}\n";
+    let (_, err) = program("crowd", crowd, &["--threads"], "");
+    assert!(err.contains("exit code 3") && err.contains("not checked: races once 64 threads were there at once") && !err.contains("finding"), "{err}");
+}
+
+/// BUG 532: reads a line of its input, and writes to both its outputs.
+const STREAMS: &str = r#"use std.io
+use std.mem
+
+fn main() -> i64 {
+    var a = mem.Arena.new(&mem.heap)
+    defer a.destroy()
+    let line = io.read_line(&a)
+    if line == null {
+        io.println("no input")
+    } else {
+        io.println("some input")
+    }
+    io.eprintln("said on errors")
+    return 0
+}
+"#;
+
+#[test]
+fn a_programs_input_and_outputs_are_its_own() {
+    for flags in [&["--memory"][..], &["--memory", "--exact"], &["--threads"], &["--threads", "--exact"], &["--native"]] {
+        let (out, err) = program("streams", STREAMS, flags, "hello\n");
+        assert_eq!(out, "some input\n", "{flags:?}: {err}");
+        assert!(err.starts_with("said on errors\nrails "), "{flags:?}: {err}");
+        // A report for tools is all there is.
+        let (out, _) = program("streams_json", STREAMS, &[flags, &["--json"]].concat(), "hello\n");
+        assert!(out.starts_with('{') && out.lines().count() == 1, "{flags:?}: {out}");
+    }
+    // What rails' own `std` says to it is not the program's.
+    let leaky = STREAMS.replace("    let line", "    let _ = mem.create[i64](&mem.heap)\n    let line").replace("io.eprintln(\"said on errors\")", "let _ = io.stderr.write_str(\"said on errors\")");
+    let (_, err) = program("streams_leak", &leaky, &["--memory"], "");
+    assert!(err.starts_with("said on errors") && !err.contains("rails leak") && err.contains("finding: a heap block of 8 bytes was never freed"), "{err}");
+}
+
+/// BUG 533: a program whose first order in turn reads the input has it in every other order too.
+const ASKS: &str = r#"use std.io
+use std.mem
+use std.sync
+
+fn nothing(p: *i64) -> u32 {
+    return 0
+}
+
+fn main() -> i64 {
+    var a = mem.Arena.new(&mem.heap)
+    defer a.destroy()
+    var x: i64 = 0
+    var t = sync.spawn(nothing, &x)
+    t.join()
+    if io.read_line(&a) == null {
+        let bad = mem.create[i64](&mem.heap)
+        mem.destroy(&mem.heap, bad)
+        return bad.*
+    }
+    return 7
+}
+"#;
+
+#[test]
+fn every_order_of_threads_reads_the_same_input() {
+    let (_, err) = program("asks", ASKS, &["--threads", "--exact"], "hello\n");
+    assert!(err.contains("the program ended with exit code 7") && err.contains("all clean"), "{err}");
+}
+
+/// BUG 534: more blocks than wait in quarantine, each written, each to come zeroed.
+const ZEROED: &str = r#"use std.mem
+
+fn main() -> i64 {
+    var bad: i64 = 0
+    loop i in 0..70000 {
+        let p = mem.heap_alloc(64)
+        loop k in 0..64 {
+            if p[k] != 0 { bad += 1 }
+            p[k] = 7
+        }
+        mem.heap_free(p)
+    }
+    return if bad == 0 { 5 as i64 } else { 6 as i64 }
+}
+"#;
+
+/// BUG 535: two threads that each make and free more blocks than wait in quarantine.
+const REUSED: &str = r#"use std.mem
+use std.sync
+
+fn churn(p: *i64) -> u32 {
+    loop i in 0..70000 {
+        let b = mem.create[i64](&mem.heap)
+        b.* = i
+        p.* += b.*
+        mem.destroy(&mem.heap, b)
+    }
+    return 0
+}
+
+fn main() -> i64 {
+    var x: i64 = 0
+    var y: i64 = 0
+    var a = sync.spawn(churn, &x)
+    var b = sync.spawn(churn, &y)
+    a.join()
+    b.join()
+    return if x == y { 5 as i64 } else { 6 as i64 }
+}
+"#;
+
+#[test]
+fn a_room_used_again_is_a_new_block() {
+    let (_, err) = program("zeroed", ZEROED, &["--memory"], "");
+    assert!(err.contains("the program ended with exit code 5"), "{err}");
+    let (_, err) = program("reused", REUSED, &["--threads"], "");
+    assert!(err.contains("the program ended with exit code 5") && !err.contains("finding"), "{err}");
+}
+
+#[test]
+fn two_threads_that_stop_the_program_at_once_are_told_one_at_a_time() {
+    // BUG 536: both free a block twice, as near to at once as can be; one message comes, whole.
+    let text = "use std.mem\nuse std.sync\nuse std.atomic\n\nvar go: u32 = 0\n\n\
+                fn twice(p: *i64) -> u32 {\n    let b = mem.alloc_bytes(&mem.heap, 24)\n    mem.free_array[u8](&mem.heap, b, 24)\n    \
+                loop atomic.load(&go, atomic.Order.Acquire) == 0 {\n    }\n    mem.free_array[u8](&mem.heap, b, 24)\n    return 0\n}\n\n\
+                fn main() -> i64 {\n    var x: i64 = 0\n    var a = sync.spawn(twice, &x)\n    var b = sync.spawn(twice, &x)\n    var c = sync.spawn(twice, &x)\n    \
+                atomic.store(&go, 1 as u32, atomic.Order.Release)\n    a.join()\n    b.join()\n    c.join()\n    return 0\n}\n";
+    for flags in [&["--memory"][..], &["--native"]] {
+        for _ in 0..5 {
+            let (_, err) = program("at_once", text, flags, "");
+            assert!(err.contains("finding: the program frees a heap block of 24 bytes a second time\n"), "{flags:?}: {err}");
+        }
+    }
+}
+
+/// BUG 537: a value that a `RwLock` keeps, and one set up through a `Once`.
+const GUARDED: [(&str, &str, &str); 2] = [("rw", r#"use std.sync
+
+type Book = { lock: sync.RwLock = sync.RwLock {}, once: sync.Once = sync.Once {}, a: i64 = 0, set: i64 = 0 }
+
+var book: Book = Book {}
+
+fn write(p: *i64) -> u32 {
+    loop i in 0..50 {
+        book.lock.lock()
+        book.a += 1
+        book.lock.unlock()
+    }
+    return 0
+}
+
+fn read(p: *i64) -> u32 {
+    loop i in 0..50 {
+        book.lock.lock_read()
+        p.* = book.a
+        book.lock.unlock_read()
+    }
+    return 0
+}
+
+fn main() -> i64 {
+    var x: i64 = 0
+    var y: i64 = 0
+    var a = sync.spawn(write, &x)
+    var b = sync.spawn(read, &y)
+    a.join()
+    b.join()
+    return 5
+}
+"#, "exit code 5"), ("once", r#"use std.sync
+
+type Book = { once: sync.Once = sync.Once {}, set: i64 = 0 }
+
+var book: Book = Book {}
+
+fn get(p: *i64) -> u32 {
+    if book.once.begin() {
+        book.set = 9
+        book.once.finish()
+    }
+    p.* = book.set
+    return 0
+}
+
+fn main() -> i64 {
+    var x: i64 = 0
+    var y: i64 = 0
+    var a = sync.spawn(get, &x)
+    var b = sync.spawn(get, &y)
+    a.join()
+    b.join()
+    return x + y
+}
+"#, "exit code 18")];
+
+#[test]
+fn a_reader_writer_lock_and_a_one_time_setup_order_what_they_keep() {
+    for flags in [&["--threads"][..], &["--threads", "--exact"]] {
+        for (name, text, ends) in GUARDED {
+            let (_, err) = program(name, text, flags, "");
+            assert!(err.contains(ends) && !err.contains("finding"), "{name} {flags:?}: {err}");
+        }
+        // Held only to read, a lock keeps no two writers apart.
+        let writes = GUARDED[0].1.replace("        book.lock.lock()", "        book.lock.lock_read()").replace("        book.lock.unlock()", "        book.lock.unlock_read()");
+        let (_, err) = program("rw_wrong", &writes, flags, "");
+        assert!(a_race(&err), "{flags:?}: {err}");
+    }
+}
+
+/// BUG 538: two pairs of locks, the second where the first was, taken in the other order.
+const ORDERS: &str = r#"use std.sync
+
+fn both(first: *sync.Mutex, second: *sync.Mutex) {
+    first.lock()
+    second.lock()
+    second.unlock()
+    first.unlock()
+}
+
+fn one() {
+    var pair: [2]sync.Mutex = [sync.Mutex {}; 2]
+    both(&pair[0], &pair[1])
+}
+
+fn two() {
+    var pair: [2]sync.Mutex = [sync.Mutex {}; 2]
+    both(&pair[1], &pair[0])
+}
+
+fn main() -> i64 {
+    var f = one
+    f()
+    f = two
+    f()
+    return 5
+}
+"#;
+
+#[test]
+fn a_lock_where_another_was_is_not_that_lock() {
+    for flags in [&["--native"][..], &["--threads"], &["--threads", "--exact"]] {
+        let (_, err) = program("order", ORDERS, flags, "");
+        assert!(err.contains("exit code 5") && !err.contains("finding"), "{flags:?}: {err}");
+        let one = ORDERS.replace("    both(&pair[0], &pair[1])", "    both(&pair[0], &pair[1])\n    both(&pair[1], &pair[0])");
+        let (_, err) = program("order_wrong", &one, flags, "");
+        assert!(err.contains("the other way round"), "{flags:?}: {err}");
+    }
+}

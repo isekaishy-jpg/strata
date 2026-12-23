@@ -1,0 +1,485 @@
+//! Poses put together: from one to another, by weight, over part of the body, and as a difference laid on top.
+//!
+//!     mix.blend(&walk, &run, 0.3, null, &out)                     // three tenths of the way
+//!     mix.blend(&walk, &wave, 1.0, &upper, &out)                  // the upper body from the second
+//!     mix.many([&a, &b, &c][..], [0.2, 0.5, 0.3][..], &out)
+//!     mix.add(&walk, &breath, 0.8, null, &out)                    // `breath` made by `mix.difference`
+//!
+//! **In its parent or in the model.** Blended each in its parent, an upper body swings with the hips it stands on. Where it is
+//! to keep the way it faces however the hips lean, as in aiming, `blend_in_model` and `add_in_model` are for it.
+//!
+//! `out` may be any of the poses that go in. Joints are worked up to the least `count` of those that go in, and nothing
+//! allocates.
+
+use std.math
+use std.mem
+use kit.math.quat
+use kit.anim.pose
+use kit.anim.rig
+use kit.anim.rig.mask
+
+type Turns = quat.Quat[[8]f32]
+type Turn = quat.Quat[f32]
+
+// One turn as a row, which is a quarter of the work of its four numbers one by one.
+type Four = [4]f32
+
+fn fewest(a: *pose.Pose, b: *pose.Pose, out: *pose.Pose) -> i64 {
+    out.count = math.min(a.count, b.count)
+    return rig.groups(out.count)
+}
+
+// Eight turns from `a` to `b` the short way round, not yet one long.
+fn towards(a: *Turns, b: *Turns, s: [8]f32, t: [8]f32) -> Turns {
+    let by = t * math.copysign(1.0, a.x * b.x + a.y * b.y + (a.z * b.z + a.w * b.w))
+    return Turns { x: a.x * s + b.x * by, y: a.y * s + b.y * by, z: a.z * s + b.z * by, w: a.w * s + b.w * by }
+}
+
+/// From `a` at 0 to `b` at 1, for each joint and channel by as much of `k` as the mask has there. Turns go the short way round.
+/// Where that is nothing it is `a`, to the bit.
+up fn blend(a: *pose.Pose, b: *pose.Pose, k: f32, m: ?*mask.Mask, out: *pose.Pose) {
+    let groups = fewest(a, b, out)
+    loop g in 0..groups {
+        let t = if m == null { [k; 8] } else { m.joints[g] * k }
+        let (p, q, o) = (&a.joints[g], &b.joints[g], &out.joints[g])
+        let none = math.eq(t, 0.0)
+        if math.all(none) {
+            if p != o { o.* = p.* }
+            continue
+        }
+        let s = 1.0 - t
+        // As `towards`, written out: called, its rows would go through memory, and all of this take half as long again.
+        let (px, py, pz, pw) = (&p.turn.x, &p.turn.y, &p.turn.z, &p.turn.w)
+        let by = t * math.copysign(1.0, px.* * q.turn.x + py.* * q.turn.y + (pz.* * q.turn.z + pw.* * q.turn.w))
+        let x = px.* * s + q.turn.x * by
+        let y = py.* * s + q.turn.y * by
+        let z = pz.* * s + q.turn.z * by
+        let w = pw.* * s + q.turn.w * by
+        let long = 1.0 / math.sqrt(x * x + y * y + (z * z + w * w))
+        if math.any(none) {
+            // What is not blended keeps its very numbers.
+            o.turn.x = math.select(none, px.*, x * long)
+            o.turn.y = math.select(none, py.*, y * long)
+            o.turn.z = math.select(none, pz.*, z * long)
+            o.turn.w = math.select(none, pw.*, w * long)
+        } else {
+            o.turn.x = x * long
+            o.turn.y = y * long
+            o.turn.z = z * long
+            o.turn.w = w * long
+        }
+        loop c in 0..3 {
+            o.at[c] = p.at[c] * s + q.at[c] * t
+            o.size[c] = p.size[c] * s + q.size[c] * t
+        }
+    }
+    loop i in 0..out.channels.len {
+        let t = if m == null { k } else { m.channels[i] * k }
+        out.channels[i] = a.channels[i] * (1.0 - t) + b.channels[i] * t
+    }
+}
+
+/// Several poses, each by its weight, whatever these add up to; those of 0 or less are not looked at. The order they come in
+/// changes nothing but the rounding: each turn is taken on the side of the heaviest pose's. Where no weight is over 0, it is
+/// the first pose.
+up fn many(poses: []*pose.Pose, weights: []f32, out: *pose.Pose) {
+    assert(poses.len == weights.len && poses.len > 0)
+    var (sum, heavy, used) = (0.0 as f32, 0, 0)
+    var count = poses[0].count
+    loop i, w in weights {
+        if w > weights[heavy] { heavy = i }
+        if !(w > 0.0) { continue }
+        sum += w
+        used += 1
+        count = math.min(count, poses[i].count)
+    }
+    if used < 2 || !(sum > 0.0) {
+        if poses[heavy] != out { out.copy(poses[heavy]) }
+        return
+    }
+    let whole = 1.0 / sum
+    let first = poses[heavy]
+    out.count = count
+    loop g in 0..rig.groups(count) {
+        let side = first.joints[g].turn
+        let w = [weights[heavy] * whole; 8]
+        var (x, y, z, r) = (side.x * w, side.y * w, side.z * w, side.w * w)
+        var at = [first.joints[g].at[0] * w, first.joints[g].at[1] * w, first.joints[g].at[2] * w]
+        var size = [first.joints[g].size[0] * w, first.joints[g].size[1] * w, first.joints[g].size[2] * w]
+        loop i, p in poses {
+            if i == heavy || !(weights[i] > 0.0) { continue }
+            let q = &p.joints[g]
+            let t = [weights[i] * whole; 8]
+            let by = math.copysign(t, side.x * q.turn.x + side.y * q.turn.y + (side.z * q.turn.z + side.w * q.turn.w))
+            x += q.turn.x * by
+            y += q.turn.y * by
+            z += q.turn.z * by
+            r += q.turn.w * by
+            loop c in 0..3 {
+                at[c] += q.at[c] * t
+                size[c] += q.size[c] * t
+            }
+        }
+        let long = 1.0 / math.sqrt(x * x + y * y + (z * z + r * r))
+        let o = &out.joints[g]
+        o.turn = Turns { x: x * long, y: y * long, z: z * long, w: r * long }
+        loop c in 0..3 {
+            o.at[c] = at[c]
+            o.size[c] = size[c]
+        }
+    }
+    loop c in 0..out.channels.len {
+        var v = 0.0 as f32
+        loop i, p in poses { if weights[i] > 0.0 { v += p.channels[c] * (weights[i] * whole) } }
+        out.channels[c] = v
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Differences
+// ---------------------------------------------------------------------------
+
+/// What is to be done to `from` to have `p`: turns after its own, places and channels added, scales times. For `add`. A scale
+/// of 0 in `from` leaves nothing to go by, and is taken for 1.
+up fn difference(p: *pose.Pose, from: *pose.Pose, out: *pose.Pose) {
+    loop g in 0..fewest(p, from, out) {
+        let (a, b, o) = (&p.joints[g], &from.joints[g], &out.joints[g])
+        o.turn = b.turn.conj().mul(a.turn)
+        loop c in 0..3 {
+            o.at[c] = a.at[c] - b.at[c]
+            o.size[c] = a.size[c] / math.select(math.eq(b.size[c], 0.0), 1.0, b.size[c])
+        }
+    }
+    loop i in 0..out.channels.len { out.channels[i] = p.channels[i] - from.channels[i] }
+}
+
+// A part of eight turns, from none.
+fn share(d: *Turns, t: [8]f32) -> Turns {
+    let none = Turns { x: [0.0; 8], y: [0.0; 8], z: [0.0; 8], w: [1.0; 8] }
+    return towards(&none, d, 1.0 - t, t).normalize()
+}
+
+fn add_channels(base: *pose.Pose, delta: *pose.Pose, k: f32, m: ?*mask.Mask, out: *pose.Pose) {
+    loop i in 0..out.channels.len { out.channels[i] = base.channels[i] + delta.channels[i] * if m == null { k } else { m.channels[i] * k } }
+}
+
+/// A difference laid on a pose, as much of it as `k` and the mask say.
+up fn add(base: *pose.Pose, delta: *pose.Pose, k: f32, m: ?*mask.Mask, out: *pose.Pose) {
+    loop g in 0..fewest(base, delta, out) {
+        let t = if m == null { [k; 8] } else { m.joints[g] * k }
+        let (p, d, o) = (&base.joints[g], &delta.joints[g], &out.joints[g])
+        if math.all(math.eq(t, 0.0)) {
+            if p != o { o.* = p.* }
+            continue
+        }
+        o.turn = p.turn.mul(share(&d.turn, t)).normalize()
+        loop c in 0..3 {
+            o.at[c] = p.at[c] + d.at[c] * t
+            o.size[c] = p.size[c] * (1.0 + (d.size[c] - 1.0) * t)
+        }
+    }
+    add_channels(base, delta, k, m, out)
+}
+
+// ---------------------------------------------------------------------------
+// In the model
+// ---------------------------------------------------------------------------
+
+/// Memory for what is worked in the model: one for each thread will do.
+up type Room = { one: []Four, two: []Four, flips: []u8 }
+
+up fn Room.new(alloc: mem.Allocator, r: *rig.Rig) -> Room {
+    let n = r.rest.len * 8
+    return Room { one: rig.many[Four](alloc, n, [0.0; 4]), two: rig.many[Four](alloc, n, [0.0; 4]), flips: rig.many[u8](alloc, n, 0) }
+}
+up fn Room.free(m: *Room, alloc: mem.Allocator) {
+    mem.free_array(alloc, m.one.ptr, math.max(m.one.len, 1))
+    mem.free_array(alloc, m.two.ptr, math.max(m.two.len, 1))
+    mem.free_array(alloc, m.flips.ptr, math.max(m.flips.len, 1))
+}
+
+fn four(p: *pose.Pose, i: i64) -> Four {
+    let t = &p.joints[i / 8].turn
+    let k = i % 8
+    return [t.x[k], t.y[k], t.z[k], t.w[k]]
+}
+fn put_four(p: *pose.Pose, i: i64, q: Four) {
+    let t = &p.joints[i / 8].turn
+    let k = i % 8
+    t.x[k] = q.x
+    t.y[k] = q.y
+    t.z[k] = q.z
+    t.w[k] = q.w
+}
+// As `Quat.mul`, `conj` and `nlerp` have it.
+fn times(a: Four, b: Four) -> Four {
+    return [a.w, a.z, -a.y, -a.x] * b.x + [-a.z, a.w, a.x, -a.y] * b.y + ([a.y, -a.x, a.w, -a.z] * b.z + a * b.w)
+}
+fn back(a: Four) -> Four { return a * [-1.0 as f32, -1.0, -1.0, 1.0] }
+fn one_long(a: Four) -> Four { return a * (1.0 / math.norm(a)) }
+fn between(a: Four, b: Four, k: f32) -> Four { return one_long(a * (1.0 - k) + b * math.copysign(k, math.dot(a, b))) }
+fn flipped(q: Four, flips: u8) -> Four {
+    let m = pose.mirrored(Turn { x: q.x, y: q.y, z: q.z, w: q.w }, flips)
+    return [m.x, m.y, m.z, m.w]
+}
+
+// How each joint is turned in the model. Says whether some scale is below 0, and then which axes are mirrored for what stands
+// in each joint.
+fn turns_of(r: *rig.Rig, p: *pose.Pose, out: []Four, flips: []u8) -> bool {
+    var least = [1.0 as f32; 8]
+    loop g in 0..rig.groups(p.count) { loop c in 0..3 { least = math.min(least, p.joints[g].size[c]) } }
+    let mirrors = !math.all(math.ge(least, 0.0))
+    loop i in 0..p.count {
+        let above = r.parent[i] as i64
+        let own = four(p, i)
+        if mirrors {
+            let size = p.get(i as rig.Joint).size
+            let mine = (if size.x < 0.0 { 1 as u8 } else { 0 }) | (if size.y < 0.0 { 2 as u8 } else { 0 }) | (if size.z < 0.0 { 4 as u8 } else { 0 })
+            flips[i] = mine ^ if above < 0 { 0 } else { flips[above] }
+            out[i] = if above < 0 { own } else { times(out[above], flipped(own, flips[above])) }
+        } else { out[i] = if above < 0 { own } else { times(out[above], own) } }
+    }
+    return mirrors
+}
+
+// One turn put in the model, and into its parent there from there.
+fn in_model(r: *rig.Rig, turns: []Four, i: i64, own: Four, flips: []u8, mirrors: bool) -> Four {
+    let above = r.parent[i] as i64
+    return if above < 0 { own } else { times(turns[above], if mirrors { flipped(own, flips[above]) } else { own }) }
+}
+fn in_parent(r: *rig.Rig, turns: []Four, i: i64, turn: Four, flips: []u8, mirrors: bool) -> Four {
+    let above = r.parent[i] as i64
+    if above < 0 { return turn }
+    let own = one_long(times(back(turns[above]), turn))
+    return if mirrors { flipped(own, flips[above]) } else { own }
+}
+
+/// `blend` with the turns blended in the model: where the mask has a joint wholly, it faces as it does in `b`, whatever its
+/// parents do in `a`. So a torso that aims is not swung about by the hips of the legs' walk. What the mask does not have keeps
+/// to its parent as in `a`. Places and scales are blended in the parent as ever.
+up fn blend_in_model(r: *rig.Rig, a: *pose.Pose, b: *pose.Pose, k: f32, m: ?*mask.Mask, room: *Room, out: *pose.Pose) {
+    let count = math.min(a.count, b.count)
+    _ = turns_of(r, b, room.two, room.flips)
+    let mirrors = turns_of(r, a, room.one, room.flips)
+    // The turns of `a` in its parents, which `out` may be about to lose, are left where nothing is blended.
+    blend(a, b, k, m, out)
+    let turns = room.one
+    loop i in 0..count {
+        let j = i as rig.Joint
+        let t = if m == null { k } else { m.of(j) * k }
+        if t == 0.0 {
+            // It is `a`'s own still, and goes along with its parent.
+            turns[i] = in_model(r, turns, i, four(out, i), room.flips, mirrors)
+            continue
+        }
+        turns[i] = between(turns[i], room.two[i], t)
+        put_four(out, i, in_parent(r, turns, i, turns[i], room.flips, mirrors))
+    }
+}
+
+/// `difference` with the turns in the model: how much otherwise each joint faces there, whatever its parents do. For
+/// `add_in_model`, and nothing else can use it.
+up fn difference_in_model(r: *rig.Rig, p: *pose.Pose, from: *pose.Pose, room: *Room, out: *pose.Pose) {
+    let count = math.min(p.count, from.count)
+    _ = turns_of(r, p, room.one, room.flips)
+    _ = turns_of(r, from, room.two, room.flips)
+    difference(p, from, out)
+    loop i in 0..count { put_four(out, i, one_long(times(room.one[i], back(room.two[i])))) }
+}
+
+/// A difference made by `difference_in_model` laid on a pose: each joint is turned in the model, so that what aims up aims up
+/// however the hips lean. What the mask does not have keeps to its parent.
+up fn add_in_model(r: *rig.Rig, base: *pose.Pose, delta: *pose.Pose, k: f32, m: ?*mask.Mask, room: *Room, out: *pose.Pose) {
+    let count = math.min(base.count, delta.count)
+    let mirrors = turns_of(r, base, room.one, room.flips)
+    loop g in 0..fewest(base, delta, out) {
+        let t = if m == null { [k; 8] } else { m.joints[g] * k }
+        let (p, d, o) = (&base.joints[g], &delta.joints[g], &out.joints[g])
+        if p != o { o.turn = p.turn }
+        loop c in 0..3 {
+            o.at[c] = p.at[c] + d.at[c] * t
+            o.size[c] = p.size[c] * (1.0 + (d.size[c] - 1.0) * t)
+        }
+    }
+    let turns = room.one
+    loop i in 0..count {
+        let j = i as rig.Joint
+        let t = if m == null { k } else { m.of(j) * k }
+        if t == 0.0 {
+            turns[i] = in_model(r, turns, i, four(out, i), room.flips, mirrors)
+            continue
+        }
+        turns[i] = one_long(times(between([0.0, 0.0, 0.0, 1.0], four(delta, i), t), turns[i]))
+        put_four(out, i, in_parent(r, turns, i, turns[i], room.flips, mirrors))
+    }
+    add_channels(base, delta, k, m, out)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use std.rand
+test use kit.math.axes
+test use kit.math.trs
+
+test let NAMES = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"]
+
+test fn any(g: *rand.Rng) -> trs.Trs[f32] {
+    let r = fn(g: *rand.Rng) -> f32 { return (g.next_f64() * 2.0 - 1.0) as f32 }
+    return trs.Trs[f32] { at: [r(g), r(g), r(g)], turn: (Turn { x: r(g), y: r(g), z: r(g), w: r(g) + 0.1 }).normalize(), size: [1.0 + 0.4 * r(g), 1.0 + 0.4 * r(g), 1.0 + 0.4 * r(g)] }
+}
+test type Stage = { rig: rig.Rig, a: pose.Pose, b: pose.Pose, c: pose.Pose, out: pose.Pose, room: Room }
+test fn stage(seed: u64, flip: bool) -> Stage {
+    var g = rand.Rng.new(seed)
+    var b = rig.Builder.new(&testing.alloc, axes.HOME)
+    defer b.free()
+    loop i, name in NAMES[..] { _ = b.joint(name, if i == 0 { -1 } else if i % 4 == 0 { i / 2 } else { i - 1 }, any(&g)) }
+    _ = b.channel("one", 0.0)
+    _ = b.channel("two", 0.5)
+    var r = b.finish(&testing.alloc) catch { panic("no rig") }
+    let make = fn(r: *rig.Rig, g: *rand.Rng, flip: bool) -> pose.Pose {
+        var p = pose.Pose.new(&testing.alloc, r)
+        loop i in 0..r.count() {
+            var a = any(g)
+            if flip && i % 5 == 1 { a.size.x = -a.size.x }
+            p.set(i as rig.Joint, a)
+        }
+        p.channels[0] = g.next_f64() as f32
+        p.channels[1] = g.next_f64() as f32
+        return p
+    }
+    let (x, y, z) = (make(&r, &g, flip), make(&r, &g, flip), make(&r, &g, flip))
+    return Stage { a: x, b: y, c: z, out: pose.Pose.new(&testing.alloc, &r), room: Room.new(&testing.alloc, &r), rig: r }
+}
+test fn Stage.free(s: *Stage) {
+    s.a.free(&testing.alloc)
+    s.b.free(&testing.alloc)
+    s.c.free(&testing.alloc)
+    s.out.free(&testing.alloc)
+    s.room.free(&testing.alloc)
+    s.rig.free()
+}
+// The furthest any number of two poses is apart, of the first `n` joints; turns that are opposite numbers are the same.
+test fn apart(a: *pose.Pose, b: *pose.Pose, n: i64) -> f32 {
+    var most = 0.0 as f32
+    loop i in 0..n {
+        let (x, y) = (a.get(i as rig.Joint), b.get(i as rig.Joint))
+        most = math.max(most, math.distance(x.at, y.at))
+        most = math.max(most, math.distance(x.size, y.size))
+        most = math.max(most, x.turn.angle(y.turn))
+    }
+    loop i in 0..a.channels.len { most = math.max(most, math.abs(a.channels[i] - b.channels[i])) }
+    return most
+}
+test fn same(a: *pose.Pose, b: *pose.Pose) -> bool {
+    loop i in 0..a.joints.len { if a.joints[i] != b.joints[i] { return false } }
+    return true
+}
+
+test "nothing of the second is the first to the bit, and a pose blended with itself is itself" {
+    var s = stage(3, false)
+    defer s.free()
+    let n = s.rig.count()
+    blend(&s.a, &s.b, 0.0, null, &s.out)
+    assert(same(&s.out, &s.a) && s.out.channels[0] == s.a.channels[0])
+    blend(&s.a, &s.b, 1.0, null, &s.out)
+    assert(apart(&s.out, &s.b, n) < 1e-3)
+    blend(&s.a, &s.a, 0.37, null, &s.out)
+    assert(apart(&s.out, &s.a, n) < 1e-3)
+    // By a mask, joint by joint, and into one of the two.
+    var m = mask.Mask.new(&testing.alloc, &s.rig, 0.0)
+    defer m.free(&testing.alloc)
+    m.joint(2 as rig.Joint, 1.0)
+    m.joint(3 as rig.Joint, 0.5)
+    m.channels[1] = 1.0
+    blend(&s.a, &s.b, 1.0, &m, &s.out)
+    loop i in 0..n {
+        let j = i as rig.Joint
+        let (o, a, b) = (s.out.get(j), s.a.get(j), s.b.get(j))
+        if i == 2 { assert(o.turn.angle(b.turn) < 1e-3 && math.distance(o.at, b.at) < 1e-6) } else if i == 3 {
+            assert(o.turn.angle(a.turn.nlerp(b.turn, 0.5)) < 1e-3 && math.distance(o.at, (a.at + b.at) * 0.5) < 1e-6)
+        } else { assert(o.turn == a.turn && o.at == a.at && o.size == a.size) }
+    }
+    assert(s.out.channels[0] == s.a.channels[0] && s.out.channels[1] == s.b.channels[1])
+    blend(&s.a, &s.b, 1.0, &m, &s.a)
+    assert(same(&s.a, &s.out))
+}
+
+test "many by weight, in any order, whatever they add up to" {
+    var s = stage(5, false)
+    defer s.free()
+    let n = s.rig.count()
+    many([&s.a, &s.b, &s.c][..], [0.2 as f32, 0.5, 0.3][..], &s.out)
+    var other = pose.Pose.new(&testing.alloc, &s.rig)
+    defer other.free(&testing.alloc)
+    many([&s.c, &s.a, &s.b][..], [3.0 as f32, 2.0, 5.0][..], &other)
+    assert(apart(&s.out, &other, n) < 1e-3)
+    // Two are `blend`; one is itself; and none is the first.
+    many([&s.a, &s.b][..], [3.0 as f32, 1.0][..], &s.out)
+    blend(&s.a, &s.b, 0.25, null, &other)
+    assert(apart(&s.out, &other, n) < 1e-3)
+    many([&s.a, &s.b][..], [0.0 as f32, 0.2][..], &s.out)
+    assert(same(&s.out, &s.b))
+    many([&s.a, &s.b][..], [0.0 as f32, -1.0][..], &s.out)
+    assert(same(&s.out, &s.a))
+}
+
+test "a difference taken and laid on again is the pose it was taken of, in the parent and in the model" {
+    loop flip in [false, true][..] {
+        var s = stage(9, flip)
+        defer s.free()
+        let n = s.rig.count()
+        var d = pose.Pose.new(&testing.alloc, &s.rig)
+        defer d.free(&testing.alloc)
+        difference(&s.a, &s.b, &d)
+        add(&s.b, &d, 1.0, null, &s.out)
+        assert(apart(&s.out, &s.a, n) < 2e-3)
+        add(&s.b, &d, 0.0, null, &s.out)
+        assert(same(&s.out, &s.b))
+        difference_in_model(&s.rig, &s.a, &s.b, &s.room, &d)
+        add_in_model(&s.rig, &s.b, &d, 1.0, null, &s.room, &s.out)
+        assert(apart(&s.out, &s.a, n) < 3e-3)
+        // Into itself.
+        add_in_model(&s.rig, &s.b, &d, 1.0, null, &s.room, &s.b)
+        assert(apart(&s.b, &s.a, n) < 3e-3)
+    }
+}
+
+test "in the model a limb faces as its layer does, however what it stands on is turned" {
+    loop flip in [false, true][..] {
+        var s = stage(11, flip)
+        defer s.free()
+        let n = s.rig.count()
+        var m = mask.Mask.new(&testing.alloc, &s.rig, 0.0)
+        defer m.free(&testing.alloc)
+        let from = 2 as rig.Joint
+        m.branch(&s.rig, from, 1.0)
+        // The scales are the same in both, so that the same axes are mirrored.
+        loop i in 0..n {
+            var a = s.b.get(i as rig.Joint)
+            a.size = s.a.get(i as rig.Joint).size
+            s.b.set(i as rig.Joint, a)
+        }
+        blend_in_model(&s.rig, &s.a, &s.b, 1.0, &m, &s.room, &s.out)
+        var (x, y, z) = (pose.Model.new(&testing.alloc, &s.rig), pose.Model.new(&testing.alloc, &s.rig), pose.Model.new(&testing.alloc, &s.rig))
+        defer x.free(&testing.alloc)
+        defer y.free(&testing.alloc)
+        defer z.free(&testing.alloc)
+        s.a.to_model(&s.rig, &x)
+        s.b.to_model(&s.rig, &y)
+        s.out.to_model(&s.rig, &z)
+        loop i in 0..n {
+            let want = if s.rig.under(i as rig.Joint, from) { y.turn[i] } else { x.turn[i] }
+            assert(z.turn[i].angle(want) < 3e-3)
+        }
+        // And what the mask has none of goes along with its parent.
+        m.joint(from, 0.0)
+        m.invert(&s.rig)
+        m.branch(&s.rig, from, 0.0)
+        m.joint(1 as rig.Joint, 1.0)
+        blend_in_model(&s.rig, &s.a, &s.b, 1.0, &m, &s.room, &s.out)
+        assert(s.out.get(from).turn == s.a.get(from).turn)
+    }
+}

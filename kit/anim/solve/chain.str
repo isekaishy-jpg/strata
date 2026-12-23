@@ -1,0 +1,298 @@
+//! Any number of joints brought to a goal, or laid along a curve: a tail, a spine, a tentacle, a rope, a train of trucks.
+//!
+//!     var tail = try chain.Chain.new(alloc, &r, first, last)
+//!     tail.limits[2] = limit.Limit.cone(rest, along, 0.4, [-0.1, 0.1])
+//!     let miss = tail.solve(&b, &(solve.Goal { at: fly }), chain.How {})
+//!     tail.along(&b, &way, 0.0, 1.0)
+//!
+//! The places are found by going from the goal back to the root and from the root to the goal in turn (FABRIK), and the turns
+//! from the places: each bone from where the pose has it the shortest way to where it must go, so that no twist comes of it.
+//! For a limb of two bones `solve/two_bone` is exact and far quicker.
+
+use std.math
+use std.mem
+use kit.math.quat
+use kit.anim.pose
+use kit.anim.rig
+use kit.anim.solve
+use kit.anim.solve.limit
+use kit.anim.value.path
+
+up type How = {
+    /// How often it goes back and forth at the most, and which part of its length is near enough.
+    rounds: i32 = 24,
+    near: f32 = 1e-3,
+}
+
+up type Chain = {
+    /// From the root to the end.
+    joints: []rig.Joint,
+    /// How far each may turn; null for one that may turn as it likes. The last joint has none: it is only where the goal is.
+    limits: []?limit.Limit,
+    // In the space of the root's parent: where the joints are, where they are to be, how they are turned, and each bone in its
+    // joint's axes; how the pose had them in their parents, and which axes those parents mirror.
+    at: [][3]f32,
+    to: [][3]f32,
+    turn: []quat.Quat[f32],
+    bone: [][3]f32,
+    own: []quat.Quat[f32],
+    flips: []u8,
+}
+
+up fn Chain.new(alloc: mem.Allocator, r: *rig.Rig, root: rig.Joint, end: rig.Joint) -> Chain ! solve.SolveErr {
+    let n = solve.between(r, root, end, [root][0..0])
+    if n < 2 { return err(solve.SolveErr.NotUnder(if solve.has(r, end) { r.names[end as i64] } else { "" })) }
+    let joints = rig.many(alloc, n, root)
+    _ = solve.between(r, root, end, joints)
+    let none: ?limit.Limit = null
+    let still = quat.Quat.still[f32]()
+    return ok(Chain {
+        joints, limits: rig.many(alloc, n, none), at: rig.many(alloc, n, [0.0 as f32; 3]), to: rig.many(alloc, n, [0.0 as f32; 3]),
+        turn: rig.many(alloc, n, still), bone: rig.many(alloc, n, [0.0 as f32; 3]), own: rig.many(alloc, n, still), flips: rig.many[u8](alloc, n, 0),
+    })
+}
+up fn Chain.free(c: *Chain, alloc: mem.Allocator) {
+    let n = c.joints.len
+    mem.free_array(alloc, c.joints.ptr, n)
+    mem.free_array(alloc, c.limits.ptr, n)
+    mem.free_array(alloc, c.at.ptr, n)
+    mem.free_array(alloc, c.to.ptr, n)
+    mem.free_array(alloc, c.turn.ptr, n)
+    mem.free_array(alloc, c.bone.ptr, n)
+    mem.free_array(alloc, c.own.ptr, n)
+    mem.free_array(alloc, c.flips.ptr, n)
+}
+
+// Where all is now. How long the chain is.
+fn Chain.look(c: *Chain, b: *solve.Body, space: *solve.Space) -> f32 {
+    var long: f32 = 0.0
+    loop i, j in c.joints {
+        c.at[i] = space.place(b.at(j))
+        c.turn[i] = space.turned(b.turn_of(j))
+        c.own[i] = b.pose.get(j).turn
+        c.flips[i] = if i > 0 && b.model.mirrored { b.model.flips[b.rig.parent[j as i64] as i64] ^ space.flips } else { 0 }
+        if i > 0 {
+            c.bone[i - 1] = c.turn[i - 1].conj().rotate(c.at[i] - c.at[i - 1])
+            long += math.distance(c.at[i], c.at[i - 1])
+        }
+    }
+    return long
+}
+
+// From the root on: each bone turned from where the pose has it, on what is before it, toward its place in `to`, as far as it
+// may.
+fn Chain.lay(c: *Chain) {
+    var above = quat.Quat.still[f32]()
+    loop i in 0..c.at.len - 1 {
+        let carried = above.mul(if c.flips[i] != 0 { pose.mirrored(c.own[i], c.flips[i]) } else { c.own[i] })
+        let want = c.to[i + 1] - c.at[i]
+        var turn = carried
+        if math.norm(want) > 0.0 && math.norm(c.bone[i]) > 0.0 { turn = quat.Quat.between(carried.rotate(c.bone[i]), want).mul(carried).normalize() }
+        let l = c.limits[i]
+        if l != null {
+            let own = above.conj().mul(turn)
+            let kept = l.clamp(if c.flips[i] != 0 { pose.mirrored(own, c.flips[i]) } else { own })
+            turn = above.mul(if c.flips[i] != 0 { pose.mirrored(kept, c.flips[i]) } else { kept })
+        }
+        c.turn[i] = turn
+        c.at[i + 1] = c.at[i] + turn.rotate(c.bone[i])
+        above = turn
+    }
+}
+
+// The turns as found put into the pose, by so much of the way.
+fn Chain.give(c: *Chain, b: *solve.Body, much: f32) {
+    var above = quat.Quat.still[f32]()
+    loop i in 0..c.at.len - 1 {
+        var own = above.conj().mul(c.turn[i])
+        if c.flips[i] != 0 { own = pose.mirrored(own, c.flips[i]) }
+        rig.put_turn(b.pose.joints, c.joints[i], if much < 1.0 { c.own[i].nlerp(own, much) } else { own.normalize() })
+        above = c.turn[i]
+    }
+    b.model.refresh(b.rig, b.pose, c.joints[0])
+}
+
+/// Brings the end to the goal, and turns it as the goal has it or leaves it turned as it is in the model. What comes back is
+/// how far the end is from the goal.
+up fn Chain.solve(c: *Chain, b: *solve.Body, goal: *solve.Goal, how: How) -> f32 {
+    let last = c.at.len - 1
+    let end = c.joints[last]
+    let end_turn = b.turn_of(end)
+    let much = math.clamp(goal.place, 0.0, 1.0)
+    if much > 0.0 {
+        var space = b.space(c.joints[0])
+        let to = space.place(goal.at)
+        let long = c.look(b, &space)
+        let root = c.at[0]
+        let line = to - root
+        let far = math.norm(line)
+        // On a straight line there is no telling which way to bend: a little to one side, then.
+        if far < long * 0.999 && last > 1 {
+            let n = if far > 1e-6 * long { line / far } else { math.normalize(c.at[last] - root + solve.across([1.0, 0.0, 0.0]) * (1e-6 * long)) }
+            var off: f32 = 0.0
+            loop i in 1..last { off = math.max(off, math.norm(solve.square(c.at[i] - root, n))) }
+            if off < 1e-3 * long { loop i in 1..last { c.at[i] = c.at[i] + solve.across(n) * (0.05 * long * math.sin(i as f32 / last as f32 * 3.1415927)) } }
+        }
+        loop _ in 0..how.rounds as i64 {
+            // Back from the goal, each joint as far from the next as its bone is long.
+            c.to[last] = to
+            var i = last - 1
+            loop i > 0 {
+                let long_ = math.norm(c.bone[i])
+                let v = solve.way(c.at[i] - c.to[i + 1])
+                c.to[i] = c.to[i + 1] + (if v != null { v } else { solve.across([1.0, 0.0, 0.0]) }) * long_
+                i -= 1
+            }
+            if far >= long {
+                // It can only point there.
+                var on: f32 = 0.0
+                loop k in 1..last {
+                    on += math.norm(c.bone[k - 1])
+                    c.to[k] = root + line * (on / far)
+                }
+            }
+            c.lay()
+            if math.distance(c.at[last], to) < how.near * long { break }
+        }
+        c.give(b, much)
+    }
+    if much > 0.0 || goal.turned > 0.0 { b.put(end, if goal.turned > 0.0 { end_turn.slerp(goal.turn, math.min(goal.turned, 1.0)) } else { end_turn }) }
+    return math.distance(b.at(end), goal.at)
+}
+
+/// Lays the joints on a curve that is in the model, the root `from` along it, each as far on as its bone is long; past its end
+/// straight on. The root is moved there and the others are turned.
+up fn Chain.along(c: *Chain, b: *solve.Body, way: *path.Path, from: f64, much: f32) {
+    if !(much > 0.0) { return }
+    let root = c.joints[0]
+    // Straight on where the curve is at its end.
+    let at = fn(way: *path.Path, d: f64) -> [3]f32 {
+        let small = way.long * 1e-4
+        let v = if way.way.closed { way.at(d - way.long * math.floor(d / way.long)) } else if d > way.long { way.at(way.long) + (way.at(way.long) - way.at(way.long - small)) * ((d - way.long) / small) } else if d < 0.0 { way.at(0.0) + (way.at(small) - way.at(0.0)) * (d / small) } else { way.at(d) }
+        return [v.x as f32, v.y as f32, v.z as f32]
+    }
+    b.move(root, b.at(root) + (at(way, from) - b.at(root)) * math.min(much, 1.0))
+    var space = b.space(root)
+    _ = c.look(b, &space)
+    var d = from
+    c.to[0] = space.place(at(way, from))
+    loop i in 0..c.at.len - 1 {
+        let long = math.norm(c.bone[i])
+        // In the model a bone may be of another length, as its parent is scaled.
+        let step = math.distance(b.at(c.joints[i]), b.at(c.joints[i + 1])) as f64
+        var (lo, hi) = (d, d + math.max(step, way.long * 1e-6))
+        loop _ in 0..32 {
+            if math.distance(space.place(at(way, hi)), c.to[i]) >= long { break }
+            lo = hi
+            hi += math.max(step * 0.25, way.long * 1e-6)
+        }
+        loop _ in 0..18 {
+            let mid = (lo + hi) * 0.5
+            if math.distance(space.place(at(way, mid)), c.to[i]) < long { lo = mid } else { hi = mid }
+        }
+        d = hi
+        c.to[i + 1] = space.place(at(way, d))
+    }
+    c.at[0] = c.to[0]
+    c.lay()
+    c.give(b, math.min(much, 1.0))
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+test use std.testing
+test use kit.math.curve.spline
+test use kit.tests.anim_stage as stage
+
+test "a chain reaches its goal under any scales, its bones as long as they were" {
+    let sizes = [[1.0 as f32, 1.0, 1.0], [0.01, 0.01, 0.01], [-1.0, 1.0, 1.0], [1.0, 1.6, 0.8]]
+    var g = rand.Rng.new(3)
+    loop size in sizes[..] {
+        var s = stage.Stage.chain(&testing.alloc, 8, size)
+        defer s.free()
+        var b = s.body()
+        var c = Chain.new(&testing.alloc, &s.rig, 1 as rig.Joint, 8 as rig.Joint) catch { panic("it is one") }
+        defer c.free(&testing.alloc)
+        let root = 1 as rig.Joint
+        var worst: f32 = 0.0
+        loop i in 0..200 {
+            s.shake(&g, 0.4)
+            b.renew()
+            let end = b.turn_of(8 as rig.Joint)
+            // Its seven bones are a tenth long.
+            let to = s.out(root, s.pose.get(root).at + math.normalize(stage.some(&g)) * (0.66 * g.next_f64() as f32))
+            let miss = c.solve(&b, &(solve.Goal { at: to }), How {})
+            worst = math.max(worst, math.distance(s.within(root, b.at(8 as rig.Joint)), s.within(root, to)))
+            assert(b.turn_of(8 as rig.Joint).angle(end) < 1e-2 && s.pose.get(5 as rig.Joint).at == rig.one(s.rig.rest, 5 as rig.Joint).at)
+            b.renew()
+            assert(math.abs(math.distance(b.at(8 as rig.Joint), to) - miss) < 1e-4)
+        }
+        assert(worst < 2e-3)
+    }
+}
+
+test "straight, out of reach, folded up, and with limits" {
+    var s = stage.Stage.chain(&testing.alloc, 8, [1.0; 3])
+    defer s.free()
+    var b = s.body()
+    var c = Chain.new(&testing.alloc, &s.rig, 1 as rig.Joint, 8 as rig.Joint) catch { panic("it is one") }
+    defer c.free(&testing.alloc)
+    let root = b.at(1 as rig.Joint)
+    let line = math.normalize(b.at(8 as rig.Joint) - root)
+    // Straight at rest, and pushed in along itself.
+    assert(c.solve(&b, &(solve.Goal { at: root + line * 0.4 }), How {}) < 1e-3)
+    b.pose.rest(b.rig)
+    b.renew()
+    assert(math.abs(c.solve(&b, &(solve.Goal { at: root + [3.0 as f32, 0.0, 4.0] }), How {}) - 4.3) < 1e-3)
+    assert(c.solve(&b, &(solve.Goal { at: root }), How { rounds: 60 }) < 2e-3)
+    // Each may turn by 0.35 alone, which its seven keep whether or not that is enough.
+    var g = rand.Rng.new(8)
+    loop i in 0..7 { c.limits[i] = limit.Limit.cone(rig.one(s.rig.rest, (i + 1) as rig.Joint).turn, [0.0, 1.0, 0.0], 0.35, [-0.05, 0.05]) }
+    var (far, worst) = (0, 0.0 as f32)
+    loop _ in 0..200 {
+        // Where some pose that they allow has the end.
+        let to = root + stage.some(&g)
+        b.pose.rest(b.rig)
+        loop i in 0..7 {
+            let j = (i + 1) as rig.Joint
+            let l = c.limits[i]
+            if l != null { rig.put_turn(s.pose.joints, j, l.clamp(s.pose.get(j).turn.mul(quat.Quat.exp([(to.x - root.x) * 0.3, 0.0, (to.z - root.z) * 0.3])))) }
+        }
+        b.renew()
+        let there = b.at(8 as rig.Joint)
+        b.pose.rest(b.rig)
+        b.renew()
+        let miss = c.solve(&b, &(solve.Goal { at: there }), How { rounds: 60 })
+        if miss > 5e-3 { far += 1 }
+        worst = math.max(worst, miss)
+        loop i in 1..8 {
+            let j = i as rig.Joint
+            assert(s.pose.get(j).turn.angle(rig.one(s.rig.rest, j).turn) < 0.36)
+        }
+    }
+    assert(far < 20 && worst < 0.03)
+}
+
+test "a chain lies on a curve, and goes straight on past its end" {
+    var s = stage.Stage.chain(&testing.alloc, 12, [0.5, 0.5, 0.5])
+    defer s.free()
+    var b = s.body()
+    var c = Chain.new(&testing.alloc, &s.rig, 1 as rig.Joint, 12 as rig.Joint) catch { panic("it is one") }
+    defer c.free(&testing.alloc)
+    let points = [[0.0, 0.0, 0.0], [0.2, 0.1, 0.0], [0.3, 0.1, 0.3], [0.1, 0.2, 0.4]]
+    var road = spline.Spline.through[3](&testing.alloc, points[..], false)
+    defer road.free()
+    var way = path.Path.new(&testing.alloc, &road, [0.0, 1.0, 0.0])
+    defer way.free(&testing.alloc)
+    c.along(&b, &way, 0.05, 1.0)
+    loop i in 1..13 {
+        let p = b.at(i as rig.Joint)
+        let v = [p.x as f64, p.y as f64, p.z as f64]
+        let off = math.distance(way.at(way.nearest(v)), v)
+        if i < 9 { assert(off < 1e-3) }
+        if i > 1 { assert(math.abs(math.distance(p, b.at((i - 1) as rig.Joint)) - 0.05) < 1e-4) }
+    }
+}

@@ -83,12 +83,40 @@ fn comparison_last(b: &mut crate::ir::BasicBlock, uses: &[usize]) {
     }
 }
 
+/// `c ? 0 : 1` is the opposite of the comparison `c`, which is written so where nothing else reads it.
+/// (Of floats only `==` and `!=` have one, since a NaN is neither less nor not less.)
+fn turned_answers(b: &mut crate::ir::BasicBlock, uses: &[usize]) {
+    let mut constant: HashMap<VReg, i64> = HashMap::default();
+    for k in 0..b.instrs.len() {
+        if let Instr::Select { cond, yes, no, .. } = b.instrs[k]
+            && let (Some(0), Some(1)) = (constant.get(&yes), constant.get(&no))
+            && uses[cond] == 1
+            && let Some(at) = b.instrs[..k].iter().rposition(|i| instr_def(i) == Some(cond))
+            && let Instr::BinOp { op, ty, .. } = &mut b.instrs[at]
+            && is_comparison(*op)
+            && (*ty == IrTy::I64 || matches!((&ty, &op), (IrTy::F32 | IrTy::F64, BinaryOp::Eq | BinaryOp::Ne)))
+        {
+            *op = opposite(*op);
+            let Instr::Select { yes, no, .. } = &mut b.instrs[k] else { unreachable!("the choice") };
+            std::mem::swap(yes, no);
+        }
+        if let Some(d) = instr_def(&b.instrs[k]) {
+            match b.instrs[k] {
+                Instr::ConstInt { val, .. } => constant.insert(d, val),
+                _ => constant.remove(&d),
+            };
+        }
+    }
+}
+
 /// A choice between two answers that are 1 or 0, where one way gives what settled it, is what `&&` and
 /// `||` make: `c ? x : c` (or `c ? x : 0`) is `c & x`, and `c ? c : x` (or `c ? 1 : x`) is `c | x`. No
 /// comparison is then made a value only to be tested again.
 fn and_or(f: &mut IrFn) {
     let truths = truths(f);
+    let uses = count_uses(f);
     for b in &mut f.blocks {
+        turned_answers(b, &uses);
         // What each value holds where it was last written in this block, if a constant, and what it is
         // a copy of.
         let mut constant: HashMap<VReg, i64> = HashMap::default();
@@ -100,6 +128,13 @@ fn and_or(f: &mut IrFn) {
             {
                 let is = |v: VReg| copy_of.get(&v).copied().unwrap_or(v);
                 let (yes, no) = (if is(yes) == is(cond) { cond } else { yes }, if is(no) == is(cond) { cond } else { no });
+                if let (Some(1), Some(0)) = (constant.get(&yes), constant.get(&no)) {
+                    *ins = Instr::Copy { dst, src: cond };
+                    copy_of.retain(|&k, &mut v| k != dst && v != dst);
+                    constant.remove(&dst);
+                    copy_of.insert(dst, copy_of.get(&cond).copied().unwrap_or(cond));
+                    continue;
+                }
                 let found = match (constant.get(&yes), constant.get(&no)) {
                     _ if no == cond && truths.contains(&yes) => Some((BinaryOp::BitAnd, yes)),
                     _ if yes == cond && truths.contains(&no) => Some((BinaryOp::BitOr, no)),
@@ -270,6 +305,54 @@ fn arm(f: &IrFn, place: &HashMap<BlockId, usize>, into: &[usize], to: BlockId, c
     (work <= ARM && out.len() <= 3 * ARM).then_some((out, end))
 }
 
+/// Whether `v` is how far a search has got that halves a length, moved on by the half in `arm` or not:
+///
+/// ```text
+/// loop len > 1 {
+///     let half = len >> 1
+///     if items[lo + half - 1] < key { lo += half }
+///     len -= half
+/// }
+/// ```
+///
+/// It turns as often whatever is found, and the next load waits for nothing but this one. A jump here is
+/// guessed wrong every other time, which costs more than the wait. (Where both ends of what is left are
+/// moved, the wait is for both and for how many turns there are, and the jump stays.)
+fn of_a_halving_search(f: &IrFn, at: usize, cond: VReg, v: VReg, arm: &[Instr]) -> bool {
+    let code = &f.blocks[at].instrs;
+    let made = |x: VReg| arm.iter().rev().chain(code.iter().rev()).find(|i| instr_def(i) == Some(x));
+    let sum = match made(v) {
+        Some(&Instr::Copy { src, .. }) => made(src),
+        other => other,
+    };
+    let Some(&Instr::BinOp { op: BinaryOp::Add, lhs, rhs, ty: IrTy::I64, .. }) = sum else { return false };
+    let half = if lhs == v { rhs } else if rhs == v { lhs } else { return false };
+    let Some(&Instr::ShrImm { src: len, shift: 1, .. }) = made(half) else { return false };
+    // The length is less the half in the next turn, and says whether there is one.
+    let all = || f.blocks.iter().flat_map(|b| &b.instrs);
+    let less = all().any(|i| match *i {
+        Instr::BinOp { dst, op: BinaryOp::Sub, lhs, rhs, .. } if (lhs, rhs) == (len, half) => {
+            dst == len || all().any(|c| matches!(*c, Instr::Copy { dst: to, src } if (to, src) == (len, dst)))
+        }
+        _ => false,
+    });
+    let asks = |c: VReg| all().any(|i| matches!(*i, Instr::BinOp { dst, op, lhs, rhs, .. } if dst == c && is_comparison(op) && (lhs == len) != (rhs == len)));
+    if !less || !f.blocks.iter().any(|b| matches!(b.term, Terminator::Branch { cond, .. } if asks(cond))) {
+        return false;
+    }
+    // What decides was loaded in this turn.
+    let mut from: HashSet<VReg> = HashSet::from_iter([cond]);
+    code.iter().rev().any(|i| {
+        let made = instr_def(i).is_some_and(|d| from.contains(&d));
+        if made {
+            for_each_use(i, |u| {
+                from.insert(u);
+            });
+        }
+        made && matches!(i, Instr::Load { .. })
+    })
+}
+
 /// How many blocks are looked through for a use of a value before it is taken to have one.
 const FAR: usize = 400;
 
@@ -359,18 +442,27 @@ fn choose(f: &mut IrFn, place: &HashMap<BlockId, usize>, into: &mut [usize], kno
     if after == f.blocks[at].id {
         return false;
     }
+    // 1 on one way and 0 on the other is the comparison's own answer, made a number: nothing is chosen,
+    // and it was not a jump where it was written.
+    let set = |arm: &Option<Vec<Instr>>, v: VReg| arm.iter().flatten().rev().find(|i| instr_def(i) == Some(v)).cloned();
+    let answer = |v: VReg| {
+        let ways = [set(&yes, v), set(&no, v)].map(|i| if let Some(Instr::ConstInt { val, .. }) = i { Some(val) } else { None });
+        matches!(ways, [Some(1), Some(0)] | [Some(0), Some(1)])
+    };
+    // Whether a value that goes to say where the next load is may be chosen all the same.
+    let may = |v: VReg| answer(v) || [&yes, &no].into_iter().flatten().any(|arm| of_a_halving_search(f, at, cond, v, arm));
     // What either arm writes that is read afterwards.
     for ins in yes.iter().chain(&no).flatten().take_while(|_| returned.is_none()) {
         let d = instr_def(ins).expect("what an arm may hold gives a value");
         if !chosen.contains(&d) && read_from(f, place, after, d) {
             // Two, where one arm alone has anything to do: past that a jump over them all costs less.
-            if known.addresses.contains(&d) || chosen.len() == if yes.is_none() || no.is_none() { 2 } else { 1 } {
+            if (known.addresses.contains(&d) && !may(d)) || chosen.len() == if yes.is_none() || no.is_none() { 2 } else { 1 } {
                 return false;
             }
             chosen.push(d);
         }
     }
-    if chosen.iter().any(|v| known.addresses.contains(v)) {
+    if chosen.iter().any(|&v| known.addresses.contains(&v) && !may(v)) {
         return false;
     }
     // The comparison that decides, where it is right here: the choice is then made by what it

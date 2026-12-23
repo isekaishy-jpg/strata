@@ -191,6 +191,7 @@ pub enum Instr {
     /// holds is worked (`TypeTable::worked_by_32`), and not 16.
     MemCopy { dst: VReg, src: VReg, size: usize, over: bool, by_32: bool },
     MemZero { dst: VReg, size: usize },
+    /// `imm` is a number of 32 bits with a sign, which is what the processor adds.
     AddImm { dst: VReg, src: VReg, imm: i64 },
     MulImm { dst: VReg, src: VReg, imm: i32 },
     /// `src / divisor`, or with `rem` `src % divisor`, for a divisor known when compiling.

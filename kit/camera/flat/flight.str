@@ -1,0 +1,149 @@
+//! From one view of a map to another far off: out, across and in again, by the way on which the picture seems to move least
+//! (van Wijk and Nuij, *Smooth and efficient zooming and panning*, 2003). It may be turned aside on the way.
+//!
+//!     fly.to(cam, home, 1.0)                          // from where it is and as fast as it goes
+//!     if fly.busy() { cam = fly.step(dt) }
+//!
+//! For a camera over a land as well (`kit.camera.ground`): a place and how far off it is seen from are all it knows.
+
+use std.math
+use kit.math.angle
+use kit.math.spring
+use kit.camera.flat
+
+up type Flight = {
+    from: flat.Flat = flat.Flat {},
+    goal: flat.Flat = flat.Flat {},
+    /// How much it goes out for the sake of going across: more flies higher. 1.41 is what most people found best.
+    high: f64 = 1.4142135623730951,
+    /// Seconds, at a `pace` of 1: that the shortest takes; that a turn takes for each radian, if that is longer than the way; and
+    /// in which the old way has died away for one that is turned aside.
+    least: f64 = 0.25,
+    turning: f64 = 0.6,
+    aside: f64 = 0.6,
+    seconds: f64 = 0.0,
+    time: f64 = 0.0,
+    // The way, as long as the picture seems to move; the first of its two numbers, and how far across.
+    long: f64 = 0.0,
+    start: f64 = 0.0,
+    across: f64 = 0.0,
+    // How it went before it was turned aside, by the second: across in heights, the logarithm of the height, and the turn.
+    old: spring.Settle[[4]f64] = spring.Settle[[4]f64] { from: [0.0; 4], speed: [0.0; 4], seconds: 0.0, time: 0.0 },
+    now: flat.Flat = flat.Flat {},
+    going: [4]f64 = [0.0; 4],
+}
+
+up fn Flight.busy(f: *Flight) -> bool { return f.time < f.seconds }
+
+/// Off to `goal`, from `from`. `pace` is how fast: 1 is calm, 2 twice as fast; the further, the longer it takes, though far less
+/// than in measure. Called on the way, it goes on from there without a jolt, `from` being what is shown.
+up fn Flight.to(f: *Flight, from: flat.Flat, goal: flat.Flat, pace: f64) {
+    let moving = f.busy() && f.now == from
+    f.from = from
+    f.goal = goal
+    f.goal.y_down = from.y_down
+    let (w0, w1, r2) = (from.height, goal.height, f.high * f.high)
+    let u = math.distance(from.at, goal.at)
+    f.across = u
+    if u < 1e-6 * math.min(w0, w1) {
+        f.across = 0.0
+        f.start = 0.0
+        f.long = math.abs(math.ln(w1 / w0)) / f.high
+    } else {
+        let grown = (w1 - w0) * (w1 + w0)
+        let b0 = (grown + r2 * r2 * u * u) / (2.0 * w0 * r2 * u)
+        let b1 = (grown - r2 * r2 * u * u) / (2.0 * w1 * r2 * u)
+        f.start = -math.asinh(b0)
+        f.long = (-math.asinh(b1) - f.start) / f.high
+    }
+    let round = math.abs(angle.difference(from.turn, goal.turn))
+    f.seconds = if from.sound() && goal.sound() && pace > 0.0 { math.max(math.max(f.long, round * f.turning), f.least) / pace } else { 0.0 }
+    f.time = 0.0
+    f.old = spring.Settle.start([0.0; 4], if moving { f.going } else { [0.0; 4] }, math.min(f.seconds, f.aside / pace))
+    f.now = from
+    if !moving { f.going = [0.0; 4] }
+}
+
+// The view on the way itself, `share` of it done.
+fn Flight.at(f: *Flight, share: f64) -> flat.Flat {
+    if share >= 1.0 { return f.goal }
+    var out = f.from
+    let s = share * f.long
+    if f.across == 0.0 {
+        out.at = f.from.at + (f.goal.at - f.from.at) * share
+        out.height = f.from.height * math.exp(math.copysign(f.high * s, f.goal.height - f.from.height))
+    } else {
+        let (r, high) = (f.start, f.high * s + f.start)
+        let u = f.from.height / (f.high * f.high) * (math.cosh(r) * math.tanh(high) - math.sinh(r))
+        out.at = f.from.at + (f.goal.at - f.from.at) * (u / f.across)
+        out.height = f.from.height * math.cosh(r) / math.cosh(high)
+    }
+    out.turn = angle.lerp(f.from.turn, f.goal.turn, share)
+    return out
+}
+
+/// `dt` later. At the end it is `goal`, to the bit.
+up fn Flight.step(f: *Flight, dt: f64) -> flat.Flat {
+    if !(dt > 0.0) || !math.is_finite(dt) { return f.now }
+    let before = f.now
+    f.time += dt
+    let u = math.min(1.0, f.time / math.max(f.seconds, 1e-12))
+    var out = f.at(u * u * u * (u * (u * 6.0 - 15.0) + 10.0))
+    let off = f.old.step(dt)
+    if off != [0.0; 4] {
+        out.at += [off[0], off[1]] * out.height
+        out.height *= math.exp(off[2])
+        out.turn = angle.wrap(out.turn + off[3])
+    }
+    let by = (out.at - before.at) / before.height
+    f.going = [by.x, by.y, math.ln(out.height / before.height), angle.difference(before.turn, out.turn)] / dt
+    f.now = out
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "it seems to move evenly, and arrives" {
+    let from = flat.Flat { at: [0.0, 0.0], height: 1.0 }
+    loop goal in [flat.Flat { at: [300.0, 400.0], height: 2.0, turn: 1.0 }, flat.Flat { height: 50.0 }, flat.Flat { at: [0.3, 0.0], height: 0.01 }][..] {
+        var f = Flight {}
+        f.to(from, goal, 1.0)
+        // Along the way itself: across by the height, and the height by itself, squared and added, is one everywhere.
+        var last = f.at(0.0)
+        assert(math.distance(last.at, from.at) < 1e-9 && math.abs(last.height - from.height) < 1e-12)
+        loop i in 1..1000 {
+            let now = f.at(i as f64 / 1000.0)
+            let w = math.sqrt(now.height * last.height)
+            let felt = math.hypot(math.distance(now.at, last.at) * f.high / w, math.ln(now.height / last.height) / f.high)
+            assert(math.abs(felt / (f.long / 1000.0) - 1.0) < 1e-3)
+            last = now
+        }
+        var most = 0.0
+        loop f.busy() { most = math.max(most, f.step(0.01).height) }
+        assert(f.now == goal && f.seconds < 14.0)
+        if goal.at.y > 1.0 { assert(most > 200.0) }
+    }
+}
+
+test "turned aside without a jolt" {
+    var f = Flight {}
+    f.to(flat.Flat { height: 1.0 }, flat.Flat { at: [100.0, 0.0], height: 1.0 }, 1.0)
+    let dt = 1.0 / 240.0
+    loop _ in 0..900 { _ = f.step(dt) }
+    let before = f.now
+    let speed = f.going
+    f.to(f.now, flat.Flat { at: [0.0, 80.0], height: 3.0 }, 1.0)
+    var last = speed
+    loop _ in 0..300 {
+        _ = f.step(dt)
+        assert(math.distance(f.going, last) < 0.2 && f.now.height > 0.0)
+        last = f.going
+    }
+    loop f.busy() { _ = f.step(dt) }
+    assert(f.now.at == [0.0, 80.0] && before.at.x > 1.0)
+    var none = Flight {}
+    none.to(flat.Flat { height: math.NAN }, flat.Flat {}, 1.0)
+    assert(!none.busy() && none.step(0.1) == flat.Flat {})
+}

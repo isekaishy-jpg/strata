@@ -1,0 +1,319 @@
+//! Changing from one motion to another without playing the old one on: a body that has begun to move goes on moving for a
+//! moment, and so is taken over.
+//!
+//!     var carry = inertia.Inertia.new(alloc, &r)
+//!     if jumped { carry.change(0.2) }             // from now on `now` is of another motion: be there in 0.2 s
+//!     carry.apply(&now, dt)                       // every frame, last of all that makes the pose
+//!
+//! What was shown last, and how fast it went, is kept and carried on, slower and slower, and blended out (dead blending, after
+//! Daniel Holden). So a change costs no second clip. A change in the midst of a change is like any other, since only what was
+//! shown counts; there may be one every frame. The pose is always between the new motion and where the old one was heading.
+
+use std.math
+use std.mem
+use kit.math.quat
+use kit.math.trs
+use kit.anim.pose
+use kit.anim.rig
+use kit.anim.rig.mask
+
+type Row = [8]f32
+
+// Of eight joints: how far they would yet turn, by the axis in the parent, and go; and the rate at which the speed of each
+// fades.
+type Speeds = { spin: [3]Row, move: [3]Row, spin_fade: [3]Row, move_fade: [3]Row }
+
+/// No body part turns faster than this, in radians a second, or goes faster than so many heights of the rig a second: a jump in
+/// the old motion is not carried on.
+let SPIN: f32 = 30.0
+let MOVE: f32 = 10.0
+
+// Half of a speed is gone after so many seconds: the least, where it leads away from the new motion, and the most.
+let SHORT: f32 = 0.05
+let LONG: f32 = 1.0
+
+/// The same for the way a character goes: at a change it goes over from one pace to the other.
+up type Pace = {
+    // How fast it went last, along and turning, and how fast before the change; and how much is left of the change, of how
+    // much.
+    now: [2][3]f64 = [[0.0; 3]; 2],
+    old: [2][3]f64 = [[0.0; 3]; 2],
+    left: f64 = 0.0,
+    long: f64 = 0.0,
+}
+
+/// From now on what is given is another motion's.
+up fn Pace.change(p: *Pace, seconds: f64) {
+    p.old = p.now
+    p.long = math.max(seconds, 0.0)
+    p.left = p.long
+}
+
+/// How far a character goes in `dt` seconds, above 0, in which the motion itself went by `went`. It comes to the same however
+/// time is cut.
+up fn Pace.on(p: *Pace, went: trs.Trs[f64], dt: f64) -> trs.Trs[f64] {
+    let new = [went.at / dt, went.turn.log() / dt]
+    p.now = new
+    if !(p.left > 0.0) { return went }
+    // The old one's share is `3 k k - 2 k k k`, k being what is left; and its mean over the step is this sum's difference.
+    let sum = fn(k: f64) -> f64 { return k * k * k * (1.0 - 0.5 * k) }
+    let from = p.left / p.long
+    p.left = math.max(p.left - dt, 0.0)
+    let to = p.left / p.long
+    let old = (sum(from) - sum(to)) * p.long / dt
+    let end = to * to * (3.0 - 2.0 * to)
+    loop i in 0..2 { p.now[i] = new[i] * (1.0 - end) + p.old[i] * end }
+    let turn = quat.Quat.exp((new[1] * (1.0 - old) + p.old[1] * old) * dt)
+    return trs.Trs[f64] { at: (new[0] * (1.0 - old) + p.old[0] * old) * dt, turn, size: [1.0; 3] }
+}
+
+up type Inertia = {
+    /// What was shown last, and before that.
+    shown: pose.Pose,
+    before: pose.Pose,
+    // Where the change began, and how fast that went.
+    from: pose.Pose,
+    speeds: []Speeds,
+    height: f32,
+    // Seconds between the two that were shown; how many poses there have been, up to two; and since the change and in all.
+    step: f64,
+    seen: i64,
+    time: f64,
+    long: f64,
+    // `change` was called, and `apply` not yet.
+    begun: bool,
+}
+
+up fn Inertia.new(alloc: mem.Allocator, r: *rig.Rig) -> Inertia {
+    let none = [[0.0 as f32; 8]; 3]
+    return Inertia {
+        shown: pose.Pose.new(alloc, r), before: pose.Pose.new(alloc, r), from: pose.Pose.new(alloc, r),
+        speeds: rig.many(alloc, r.rest.len, Speeds { spin: none, move: none, spin_fade: none, move_fade: none }),
+        height: r.height, step: 0.0, seen: 0, time: 0.0, long: 0.0, begun: false,
+    }
+}
+up fn Inertia.free(c: *Inertia, alloc: mem.Allocator) {
+    c.shown.free(alloc)
+    c.before.free(alloc)
+    c.from.free(alloc)
+    mem.free_array(alloc, c.speeds.ptr, math.max(c.speeds.len, 1))
+}
+
+/// From the next `apply` on the poses are of another motion, and `seconds` after it nothing is left of this one. 0 is a cut.
+/// Before anything was shown there is nothing to leave, and this does nothing.
+up fn Inertia.change(c: *Inertia, seconds: f64) {
+    if c.seen == 0 { return }
+    c.begun = true
+    c.long = if seconds > 0.0 { seconds } else { 0.0 }
+}
+
+/// Whether something of an old motion is still seen.
+up fn Inertia.busy(c: *Inertia) -> bool { return c.begun || c.time < c.long }
+
+/// Forgets what was shown: for a figure that is put somewhere else, or was not drawn for a while.
+up fn Inertia.forget(c: *Inertia) {
+    c.seen = 0
+    c.begun = false
+    c.time = c.long
+}
+
+// How fast a speed is to fade, for it to lead to what is `off` away: slower, the better it leads there.
+fn fade(off: Row, speed: Row) -> Row {
+    let quick = math.lt(math.abs(speed), 1e-6)
+    let half = math.clamp(off / math.select(quick, 1.0, speed), SHORT, LONG)
+    return math.LN2 as f32 / math.select(quick, SHORT, half)
+}
+
+// What part of the way it will go a thing has gone after a time, its speed fading: 1 - e^(-rate t), near enough and with no
+// more than a division.
+fn led(rate: Row, t: Row) -> Row {
+    let x = rate * t
+    return 1.0 - 1.0 / (1.0 + x * (1.0 + x * (0.48 + x * 0.235)))
+}
+
+fn held(v: [3]Row, most: f32) -> [3]Row {
+    let long = math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+    let by = math.min(1.0, most / math.max(long, 1e-12))
+    return [v[0] * by, v[1] * by, v[2] * by]
+}
+
+fn begin(c: *Inertia, to: *pose.Pose) {
+    c.begun = false
+    c.time = 0.0
+    c.from.copy(&c.shown)
+    let per = if c.seen > 1 && c.step > 0.0 { (1.0 / c.step) as f32 } else { 0.0 }
+    loop g in 0..rig.groups(c.from.count) {
+        let (a, b, n, s) = (&c.from.joints[g], &c.before.joints[g], &to.joints[g], &c.speeds[g])
+        // `log` takes a turn the short way round.
+        let spin = a.turn.mul(b.turn.conj()).log()
+        s.spin = held([spin[0] * per, spin[1] * per, spin[2] * per], SPIN)
+        s.move = held([(a.at[0] - b.at[0]) * per, (a.at[1] - b.at[1]) * per, (a.at[2] - b.at[2]) * per], MOVE * c.height)
+        let off = n.turn.mul(a.turn.conj()).log()
+        loop k in 0..3 {
+            s.spin_fade[k] = fade(off[k], s.spin[k])
+            s.move_fade[k] = fade(n.at[k] - a.at[k], s.move[k])
+            s.spin[k] = s.spin[k] / s.spin_fade[k]
+            s.move[k] = s.move[k] / s.move_fade[k]
+        }
+    }
+}
+
+// Eight turns by as much as `v` is long about it, from 0 to π, further being taken as π; within 3e-5 of one long.
+fn turned(v: [3]Row) -> quat.Quat[Row] {
+    // Of half the angle: its square, and by that its cosine and its sine over it.
+    let q = math.min((v[0] * v[0] + v[1] * v[1] + v[2] * v[2]) * 0.25, 2.4674)
+    let s = 0.5 * (1.0 + q * (-0.16666667 + q * (0.0083333310 + q * (-0.00019840874 + q * 2.7525562e-6))))
+    let w = 1.0 + q * (-0.5 + q * (0.041666642 + q * (-0.0013888397 + q * 2.4760495e-5)))
+    return quat.Quat[Row] { x: v[0] * s, y: v[1] * s, z: v[2] * s, w }
+}
+
+fn smooth(x: Row) -> Row { return x * x * (3.0 - 2.0 * x) }
+
+/// The pose of this frame, `dt` seconds after the last, made to follow on what was shown; it is written over. A joint whose
+/// share in `times` is less than 1 is there sooner, by that part of the time: hips early, hands late. Called every frame,
+/// whether anything changes or not, since what is shown must be known.
+up fn Inertia.apply(c: *Inertia, now: *pose.Pose, dt: f64, times: ?*mask.Mask) {
+    if c.begun { begin(c, now) }
+    if c.time < c.long {
+        c.time += math.max(dt, 0.0)
+        // So many steps that should add up to it may fall short by their rounding.
+        if c.time > c.long - 1e-9 { c.time = c.long }
+        let part = [(c.time / c.long) as f32; 8]
+        let t = [c.time as f32; 8]
+        loop g in 0..math.min(rig.groups(now.count), rig.groups(c.from.count)) {
+            let share = if times == null { part } else { math.min(1.0, part / math.max(times.joints[g], 1e-6)) }
+            let left = 1.0 - smooth(share)
+            if math.all(math.le(left, 0.0)) { continue }
+            let (o, a, s) = (&now.joints[g], &c.from.joints[g], &c.speeds[g])
+            let (x, y, z) = (s.spin[0] * led(s.spin_fade[0], t), s.spin[1] * led(s.spin_fade[1], t), s.spin[2] * led(s.spin_fade[2], t))
+            let (d, b, n, right) = (turned([x, y, z]), &a.turn, &o.turn, 1.0 - left)
+            // `d.mul(b)`
+            let old = quat.Quat[Row] {
+                x: d.w * b.x + d.x * b.w + (d.y * b.z - d.z * b.y),
+                y: d.w * b.y - d.x * b.z + (d.y * b.w + d.z * b.x),
+                z: d.w * b.z + d.x * b.y - (d.y * b.x - d.z * b.w),
+                w: d.w * b.w - d.x * b.x - (d.y * b.y + d.z * b.z),
+            }
+            let by = left * math.copysign(1.0, n.x * old.x + n.y * old.y + (n.z * old.z + n.w * old.w))
+            let (qx, qy, qz, qw) = (n.x * right + old.x * by, n.y * right + old.y * by, n.z * right + old.z * by, n.w * right + old.w * by)
+            let long = 1.0 / math.sqrt(qx * qx + qy * qy + (qz * qz + qw * qw))
+            n.x = qx * long
+            n.y = qy * long
+            n.z = qz * long
+            n.w = qw * long
+            loop k in 0..3 {
+                // Not `math.lerp`, which works a row one by one.
+                o.at[k] = o.at[k] * right + (a.at[k] + s.move[k] * led(s.move_fade[k], t)) * left
+                o.size[k] = o.size[k] * right + a.size[k] * left
+            }
+        }
+        let left = 1.0 - smooth(part)[0]
+        loop i in 0..now.channels.len { now.channels[i] = now.channels[i] * (1.0 - left) + c.from.channels[i] * left }
+    }
+    let older = c.before
+    c.before = c.shown
+    c.shown = older
+    c.shown.copy(now)
+    c.step = dt
+    c.seen = math.min(c.seen + 1, 2)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use kit.math.axes
+test use kit.math.trs
+
+test fn three() -> rig.Rig {
+    var b = rig.Builder.new(&testing.alloc, axes.HOME)
+    defer b.free()
+    let at = trs.Trs[f32] { at: [0.0, 1.0, 0.0], turn: quat.Quat.still[f32](), size: [1.0; 3] }
+    var above = b.joint("a", -1, at)
+    above = b.joint("b", above, at)
+    _ = b.joint("c", above, at)
+    _ = b.channel("smile", 0.0)
+    return b.finish(&testing.alloc) catch { panic("no rig") }
+}
+// Two motions: a swing and a stand.
+test fn motion(p: *pose.Pose, which: i64, time: f64) {
+    loop i in 0..3 {
+        let angle = if which == 0 { math.sin(time * 6.0 + i as f64) } else { 0.8 }
+        let ahead = if which == 0 { time as f32 } else { 0.0 }
+        p.set(i as rig.Joint, trs.Trs[f32] { at: [0.0, 1.0, ahead], turn: quat.Quat.about([1.0 as f32, 0.0, 0.0], angle as f32), size: [1.0; 3] })
+    }
+    p.channels[0] = which as f32
+}
+
+test "a change goes on from what was shown, never past where either leads, and is over in time" {
+    var r = three()
+    defer r.free()
+    var c = Inertia.new(&testing.alloc, &r)
+    defer c.free(&testing.alloc)
+    var (p, last) = (pose.Pose.new(&testing.alloc, &r), pose.Pose.new(&testing.alloc, &r))
+    defer p.free(&testing.alloc)
+    defer last.free(&testing.alloc)
+    let dt = 1.0 / 60.0
+    // Before anything was shown there is nothing to leave.
+    c.change(0.2)
+    assert(!c.busy())
+    var which = 0
+    var since = 1.0
+    loop i in 0..240 {
+        // Changes far apart, and some that cut others short.
+        if i == 60 || i == 120 || i == 124 || i == 126 || i == 200 {
+            which = 1 - which
+            c.change(0.2)
+            since = 0.0
+        }
+        motion(&p, which, i as f64 * dt)
+        c.apply(&p, dt, null)
+        since += dt
+        if i > 0 {
+            loop k in 0..3 {
+                let (a, b) = (last.get(k as rig.Joint), p.get(k as rig.Joint))
+                // Six radians a second is the most the swing does; to catch up it may be quicker, but it does not jump.
+                assert(a.turn.angle(b.turn) < 0.35)
+                assert(b.at.z >= -1e-4 && b.at.z <= 4.6)
+            }
+        }
+        last.copy(&p)
+        assert(c.busy() == (since < 0.2 - 1e-9))
+        if !c.busy() {
+            motion(&p, which, i as f64 * dt)
+            loop k in 0..3 { assert(last.get(k as rig.Joint) == p.get(k as rig.Joint)) }
+        }
+    }
+}
+
+test "it leaves at the speed it had, whatever the length of a frame, and hands may be late" {
+    var r = three()
+    defer r.free()
+    var ends = [0.0 as f32; 2]
+    loop round, dt in [1.0 / 30.0, 1.0 / 240.0][..] {
+        var c = Inertia.new(&testing.alloc, &r)
+        defer c.free(&testing.alloc)
+        var p = pose.Pose.new(&testing.alloc, &r)
+        defer p.free(&testing.alloc)
+        let half = math.round(0.5 / dt) as i64
+        loop i in 0..half {
+            motion(&p, 0, i as f64 * dt)
+            c.apply(&p, dt, null)
+        }
+        var m = mask.Mask.new(&testing.alloc, &r, 1.0)
+        defer m.free(&testing.alloc)
+        m.joint(0 as rig.Joint, 0.25)
+        c.change(0.4)
+        let before = c.shown.get(2 as rig.Joint).at.z
+        loop i in 0..math.round(0.1 / dt) as i64 {
+            motion(&p, 1, 0.0)
+            c.apply(&p, dt, &m)
+            // It went on at a metre a second, and so still does at first, though the new motion lies behind it.
+            if round == 1 && i == 1 { assert(p.get(2 as rig.Joint).at.z > before + 0.004) }
+        }
+        assert(p.get(0 as rig.Joint).at.z == 0.0 && p.get(1 as rig.Joint).at.z > 0.2)
+        ends[round] = p.get(2 as rig.Joint).at.z
+    }
+    assert(math.abs(ends[0] - ends[1]) < 0.03)
+}

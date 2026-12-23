@@ -243,11 +243,31 @@ fn declarations(text: &str) -> BTreeMap<String, String> {
     while i < lines.len() {
         let line = lines[i].trim_start();
         i += 1;
-        let Some(rest) = line.strip_prefix("up ") else { continue };
+        let Some(mut rest) = line.strip_prefix("up ") else { continue };
+        // What comes before the kind, `extern` and its DLL among it, is of the declaration and not its name.
+        while !["fn ", "let ", "var ", "type ", "use "].iter().any(|k| rest.starts_with(k)) {
+            let Some((_, after)) = rest.split_once(' ') else { break };
+            rest = after;
+        }
         let (kind, body) = rest.split_once(' ').unwrap_or((rest, ""));
         let name: String = body.chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '.').collect();
         let decl = match kind {
-            "fn" => line.trim_end_matches('{').trim_end().to_string(),
+            "fn" => {
+                // A long signature is several lines, to the one that closes it.
+                let mut whole = line.to_string();
+                if line.ends_with('(') {
+                    while i < lines.len() {
+                        let next = lines[i].trim();
+                        whole.push('\n');
+                        whole.push_str(next);
+                        i += 1;
+                        if next.starts_with(')') {
+                            break;
+                        }
+                    }
+                }
+                whole.trim_end_matches('{').trim_end().to_string()
+            }
             "let" | "var" => line.split(" = ").next().unwrap_or(line).to_string(),
             "type" => {
                 // The whole type: its fields or its choices are its interface too.
@@ -549,5 +569,18 @@ mod tests {
         assert!(breaking.iter().any(|b| b.contains("`up fn gone()` was removed")), "{breaking:?}");
         // A body or a constant's value is no part of the interface.
         assert!(!breaking.iter().any(|b| b.contains("len") || b.contains("LIMIT")), "{breaking:?}");
+    }
+
+    #[test]
+    fn a_long_signature_and_a_foreign_function_are_compared_whole() {
+        // BUG 540: of the first, only its first line was; of the others, only the last.
+        let old = "up fn wide(\n    a: i64,\n    b: i64,\n) -> i64 {\n    return a\n}\n\nup extern \"kernel32.dll\" fn Beep(a: u32, b: u32) -> i32\nup extern \"kernel32.dll\" fn Gone()\nup extern \"kernel32.dll\" fn Last()\n";
+        let new = "up fn wide(\n    a: i64,\n    b: f64,\n) -> i64 {\n    return a\n}\n\nup extern \"kernel32.dll\" fn Beep(a: u32) -> i32\nup extern \"kernel32.dll\" fn Last()\n";
+        let a = BTreeMap::from([("shapes".to_string(), declarations(old))]);
+        let b = BTreeMap::from([("shapes".to_string(), declarations(new))]);
+        let (breaking, added) = compare(&a, &b);
+        assert_eq!((breaking.len(), added), (3, 0), "{breaking:?}");
+        assert!(breaking.iter().any(|b| b.contains("`up fn wide( a: i64, b: i64, ) -> i64` became `up fn wide( a: i64, b: f64, ) -> i64`")), "{breaking:?}");
+        assert!(breaking.iter().any(|b| b.contains("fn Beep(a: u32) -> i32")) && breaking.iter().any(|b| b.contains("fn Gone()` was removed")), "{breaking:?}");
     }
 }

@@ -1,0 +1,195 @@
+//! Many things in order: a title that comes in letter by letter, a level's opening, a cutscene.
+//!
+//!     var t = timeline.Timeline.new(alloc)
+//!     let slide = t.add("slide", 0.4, timeline.When.At(0.0))
+//!     let fade = t.add("fade", 0.3, timeline.When.With(0.1))      // 0.1 s after the slide begins
+//!     let ring = t.add("ring", 0.0, timeline.When.After(0.2))     // a moment, 0.2 s after the fade has ended
+//!     var now = t.cursor()
+//!
+//!     let went = now.step(dt)
+//!     panel.x = value.mix(-300.0, 0.0, ease.Ease.OutBack.at(t.share(slide, now.at())))
+//!     var told = t.passed(went)
+//!     loop e in told { if e.what == marker.What.Moment { play(e.marker.name) } }
+//!
+//! It holds names, times and numbers, and does nothing itself: the caller takes a span for a tween, a clip (its time is
+//! `into`), a sound or another scene. So it can be saved, put to any time, and played backward (`now.speed = -1.0`). **To skip
+//! it** step by a length of time beyond its end: all that it had yet to tell is told, in order, and each `share` is 1.
+
+use std.hash
+use std.math
+use std.mem
+use std.vec
+use kit.anim.value
+use kit.anim.value.marker
+
+/// When a span begins. "The last" is the one added before it.
+up type When =
+    | At(f64)
+    /// So long after the last begins.
+    | With(f64)
+    /// So long after the last ends, or before if it is below 0.
+    | After(f64)
+    /// So long after all that there is has ended.
+    | AtEnd(f64)
+    /// So long after another begins, or ends, by its number.
+    | WithSpan(i64, f64)
+    | AfterSpan(i64, f64)
+
+up type Timeline = {
+    /// The spans, in the order in which they were added. They may be changed while it plays.
+    spans: vec.Vec[marker.Marker],
+    // The one that `With` and `After` mean.
+    last: i64 = -1,
+}
+
+up fn Timeline.new(alloc: mem.Allocator) -> Timeline { return Timeline { spans: vec.Vec.new[marker.Marker](alloc) } }
+up fn Timeline.free(t: *Timeline) { t.spans.free() }
+
+/// How long it all is: until the last end.
+up fn Timeline.long(t: *Timeline) -> f64 {
+    var end = 0.0
+    loop s in t.spans.slice() { end = math.max(end, s.at + s.long) }
+    return end
+}
+
+/// When a span would begin that is added so. Nothing begins before 0.
+up fn Timeline.when(t: *Timeline, w: When) -> f64 {
+    let all = t.spans.slice()
+    let begins = fn(all: []marker.Marker, i: i64) -> f64 { return if i < 0 { 0.0 } else { all[i].at } }
+    let ends = fn(all: []marker.Marker, i: i64) -> f64 { return if i < 0 { 0.0 } else { all[i].at + all[i].long } }
+    let at = match w {
+        At(s) => s With(s) => begins(all, t.last) + s After(s) => ends(all, t.last) + s AtEnd(s) => t.long() + s WithSpan(i, s) => begins(all, i) + s AfterSpan(i, s) => ends(all, i) + s
+    }
+    assert(math.is_finite(at))
+    return math.max(at, 0.0)
+}
+
+/// A span of so many seconds, 0 for a moment. Its number is what comes back: its place in `spans`. The name stays the caller's.
+up fn Timeline.add(t: *Timeline, name: str, long: f64, when: When) -> i64 {
+    assert(long >= 0.0 && math.is_finite(long))
+    t.spans.push(marker.Marker { name, at: t.when(when), long })
+    t.last = t.spans.len - 1
+    return t.last
+}
+
+/// All of another timeline in this one, under a span of its own as long as that is; what is added after it goes by that span.
+/// The other's spans follow it, the first of them next to it.
+up fn Timeline.include(t: *Timeline, name: str, other: *Timeline, when: When) -> i64 {
+    let whole = t.add(name, other.long(), when)
+    let from = t.spans.slice()[whole].at
+    loop i in 0..other.spans.len {
+        var s = other.spans.slice()[i]
+        s.at += from
+        t.spans.push(s)
+    }
+    return whole
+}
+
+/// A place in it, from its beginning. If spans are changed so that it is longer, `long` of the cursor is to be set again.
+up fn Timeline.cursor(t: *Timeline) -> value.Cursor { return value.Cursor { long: t.long() } }
+
+/// What a step of the cursor passed: a walk over the spans that began, ended or are on, and the moments (`value.marker`).
+up fn Timeline.passed(t: *Timeline, step: value.Step) -> marker.Passed { return marker.passed(t.spans.slice(), step) }
+
+/// How far a span is at a time: 0 before it, 1 after it. A moment has been, or not.
+up fn Timeline.share(t: *Timeline, span: i64, time: f64) -> f64 {
+    let s = &t.spans.slice()[span]
+    if !(s.long > 0.0) { return if time >= s.at { 1.0 } else { 0.0 } }
+    return math.clamp((time - s.at) / s.long, 0.0, 1.0)
+}
+
+/// How many seconds into a span a time is: below 0 before it. For what has a time of its own, as a clip.
+up fn Timeline.into(t: *Timeline, span: i64, time: f64) -> f64 { return time - t.spans.slice()[span].at }
+
+/// Which of a row begins first.
+up type From =
+    | First
+    | Last
+    | Middle
+    | Ends
+    /// In no order, the same for the same seed.
+    | Chance(u64)
+
+/// How long after the first of `n` things the one at `i` begins, where each is `by` after the one before: letters, cards,
+/// sparks.
+up fn stagger(i: i64, n: i64, by: f64, from: From) -> f64 {
+    let far = (n - 1) as f64 * 0.5
+    let off = math.abs(i as f64 - far)
+    return by * match from {
+        First => i as f64
+        Last => (n - 1 - i) as f64
+        // Of an even number the two in the middle are first.
+        Middle => off - if n % 2 == 0 { 0.5 } else { 0.0 }
+        Ends => far - off
+        Chance(seed) => {
+            // The place of each among all by what a hash gives it.
+            let mine = hash.of(&[seed, i as u64])
+            var before = 0
+            loop k in 0..n { if k != i && (hash.of(&[seed, k as u64]) < mine) { before += 1 } }
+            before as f64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.testing
+
+test "spans are where they were asked to be, and a skipped timeline tells all in order" {
+    var t = Timeline.new(&testing.alloc)
+    defer t.free()
+    let a = t.add("a", 1.0, When.At(0.5))
+    let b = t.add("b", 0.5, When.With(0.25))
+    let c = t.add("c", 0.0, When.After(0.25))
+    let d = t.add("d", 1.0, When.AfterSpan(a, -0.5))
+    let e = t.add("e", 0.5, When.AtEnd(0.0))
+    let f = t.add("f", 0.1, When.WithSpan(b, -9.0))
+    let all = t.spans.slice()
+    assert(all[a].at == 0.5 && all[b].at == 0.75 && all[c].at == 1.5 && all[d].at == 1.0 && all[e].at == 2.0 && all[f].at == 0.0 && t.long() == 2.5)
+    assert(t.share(d, 1.25) == 0.25 && t.share(d, 0.0) == 0.0 && t.share(d, 9.0) == 1.0 && t.share(c, 1.49) == 0.0 && t.share(c, 1.5) == 1.0 && t.into(d, 1.25) == 0.25)
+    var now = t.cursor()
+    _ = now.step(0.6)
+    // The rest at once: b, c, d, e begin; f ended before; a, b, d, e end; c is a moment.
+    var (told, last) = (0, 0.0)
+    var walk = t.passed(now.step(1e9))
+    loop ev in walk {
+        assert(ev.time >= last)
+        last = ev.time
+        told += 1
+    }
+    assert(told == 8 && now.done())
+    // Put to a time, and backward.
+    now.put(1.25)
+    now.speed = -1.0
+    var back = t.passed(now.step(0.6))
+    var ends = 0
+    loop ev in back { if ev.what == marker.What.Ended { ends += 1 } }
+    assert(ends == 2)
+}
+
+test "one in another, and rows that begin one after another" {
+    var inner = Timeline.new(&testing.alloc)
+    defer inner.free()
+    _ = inner.add("x", 1.0, When.At(0.0))
+    _ = inner.add("y", 1.0, When.After(0.0))
+    var t = Timeline.new(&testing.alloc)
+    defer t.free()
+    _ = t.add("first", 1.0, When.At(0.0))
+    let whole = t.include("scene", &inner, When.After(0.5))
+    let after = t.add("after", 1.0, When.After(0.0))
+    let all = t.spans.slice()
+    assert(all[whole].at == 1.5 && all[whole].long == 2.0 && all[whole + 2].at == 2.5 && all[after].at == 3.5 && t.long() == 4.5)
+    let row = fn(n: i64, from: From) -> [5]f64 {
+        var out = [-1.0; 5]
+        loop i in 0..n { out[i] = stagger(i, n, 0.5, from) }
+        return out
+    }
+    assert(row(5, From.First) == [0.0, 0.5, 1.0, 1.5, 2.0] && row(5, From.Last) == [2.0, 1.5, 1.0, 0.5, 0.0])
+    assert(row(5, From.Middle) == [1.0, 0.5, 0.0, 0.5, 1.0] && row(4, From.Middle) == [0.5, 0.0, 0.0, 0.5, -1.0] && row(5, From.Ends) == [0.0, 0.5, 1.0, 0.5, 0.0])
+    let some = row(5, From.Chance(7))
+    var sum = 0.0
+    loop x in some[..] { sum += x }
+    assert(sum == 5.0 && some == row(5, From.Chance(7)))
+}

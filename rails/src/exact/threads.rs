@@ -7,7 +7,9 @@
 //!
 //! When no thread can go on, the one whose wait has the nearest time limit has it run out, as if
 //! that much time had passed; with no time limit anywhere, every thread waits for another, and that
-//! is a deadlock, reported with what each waits for and where.
+//! is a deadlock, reported with what each waits for and where. While others do go on, a time limit
+//! runs out by how far they have come (`STEPS_A_MS`) and not by the clock, which is far ahead of a
+//! program run an instruction at a time.
 
 use std::collections::HashMap;
 
@@ -20,6 +22,8 @@ use super::race::{Order, Sync};
 
 /// Instructions a thread runs before the next thread that can go on runs.
 pub const QUANTUM: u64 = 20_000;
+/// Instructions that are a millisecond to a thread that waits: more than a processor needs one for.
+const STEPS_A_MS: u64 = 100_000;
 /// `WaitForSingleObject`'s answers.
 const WAIT_OBJECT_0: u64 = 0;
 const WAIT_TIMEOUT: u64 = 0x102;
@@ -54,6 +58,8 @@ pub struct Blocked {
     pub wait: Wait,
     /// When its time runs out (in `Host::millis`), if it can.
     pub deadline: Option<u64>,
+    /// The step at which it does though other threads go on.
+    pub last_step: Option<u64>,
     /// Where the call's result goes, and what it is when the wait ends as it hoped and when its
     /// time runs out.
     pub dst: Option<VReg>,
@@ -100,7 +106,8 @@ impl Machine<'_> {
     /// Stop this thread in the call it is making, until `wait` is over.
     pub(super) fn block(&mut self, wait: Wait, ms: u64, dst: Option<VReg>, done: u64, timed_out: u64) -> Stop {
         let deadline = (ms != INFINITE).then(|| self.host.millis(self.steps) + ms);
-        Stop::Block(Box::new(Blocked { wait, deadline, dst, done, timed_out, tail: self.in_tail.take() }))
+        let last_step = (ms != INFINITE).then(|| self.steps + ms * STEPS_A_MS);
+        Stop::Block(Box::new(Blocked { wait, deadline, last_step, dst, done, timed_out, tail: self.in_tail.take() }))
     }
 
     /// Whether the waiting thread `t` can go on, and with what result: taking the lock it waited
@@ -259,7 +266,7 @@ impl Machine<'_> {
                 // Woken, it takes the lock again before its wait returns, with 1.
                 b.wait = Wait::Lock(srw);
                 b.done = 1;
-                b.deadline = None;
+                (b.deadline, b.last_step) = (None, None);
             }
         }
     }
@@ -275,9 +282,45 @@ impl Machine<'_> {
         self.cur = t;
     }
 
+    /// Have the time limits run out of the waits that others have gone on past.
+    fn run_out(&mut self) {
+        for t in 0..self.threads.len() {
+            let State::Blocked(b) = &self.threads[t].state else { continue };
+            if b.last_step.is_none_or(|s| self.steps < s) || matches!(b.wait, Wait::Sleep) || self.can_go(t) {
+                continue;
+            }
+            let deadline = b.deadline;
+            // The clock is not behind what the thread was promised.
+            let now = self.host.millis(self.steps);
+            if let Some(d) = deadline.filter(|d| *d > now) {
+                self.host.wait(d - now);
+            }
+            if !self.time_out(t) {
+                let State::Blocked(b) = &mut self.threads[t].state else { unreachable!() };
+                (b.wait, b.done) = (Wait::Sleep, b.timed_out);
+            }
+        }
+    }
+
+    /// The time limit of thread `t`'s wait is over. Of a wait on a condition variable, which still takes
+    /// its lock again before it returns 0, true: it waits for that.
+    fn time_out(&mut self, t: usize) -> bool {
+        let State::Blocked(b) = &mut self.threads[t].state else { unreachable!() };
+        let Wait::Cond { cv, srw } = b.wait else { return false };
+        (b.deadline, b.last_step) = (None, None);
+        b.wait = Wait::Lock(srw);
+        b.done = b.timed_out;
+        self.threads[t].last_error = err::TIMEOUT;
+        if let Some(list) = self.conds.get_mut(&cv) {
+            list.retain(|w| *w != t);
+        }
+        true
+    }
+
     /// Choose the next thread to run and give it what its wait ended with; the end of the run when
     /// none can.
     pub(super) fn schedule(&mut self) -> Result<(), Stop> {
+        self.run_out();
         let n = self.threads.len();
         let chosen = self.race.as_ref().is_some_and(|r| !matches!(r.scheduler.order, Order::Turns));
         if chosen {
@@ -334,19 +377,11 @@ impl Machine<'_> {
             if deadline > now {
                 self.host.wait(deadline - now);
             }
-            let State::Blocked(b) = &mut self.threads[t].state else { unreachable!() };
-            let timed_out = b.timed_out;
-            b.deadline = None;
-            if let Wait::Cond { cv, srw } = b.wait {
-                // Its time out, it still takes the lock again before its wait returns 0.
-                if let Some(list) = self.conds.get_mut(&cv) {
-                    list.retain(|w| *w != t);
-                }
-                b.wait = Wait::Lock(srw);
-                b.done = timed_out;
-                self.threads[t].last_error = err::TIMEOUT;
+            if self.time_out(t) {
                 return self.schedule();
             }
+            let State::Blocked(b) = &self.threads[t].state else { unreachable!() };
+            let timed_out = b.timed_out;
             return self.resume(t, timed_out);
         }
         Err(Stop::End(Box::new(End::Finding(self.deadlock()))))
@@ -470,7 +505,7 @@ impl Machine<'_> {
                     Some(super::shims::Handle::Semaphore) => Wait::Semaphore(h),
                     _ => return Err(Stop::Finding(format!("waits on handle {h:#x}, which is neither a thread nor an event"))),
                 };
-                let blocked = Blocked { wait: wait.clone(), deadline: None, dst, done: WAIT_OBJECT_0, timed_out: WAIT_TIMEOUT, tail: None };
+                let blocked = Blocked { wait: wait.clone(), deadline: None, last_step: None, dst, done: WAIT_OBJECT_0, timed_out: WAIT_TIMEOUT, tail: None };
                 self.threads[self.cur].state = State::Blocked(blocked);
                 let now = self.ready(self.cur);
                 self.threads[self.cur].state = State::Running;

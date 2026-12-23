@@ -1,0 +1,358 @@
+//! A mesh cut into small cells that know whether they are inside of it: what `setup/fit` and `setup/weights` walk through.
+//!
+//!     var c = cells.Cells.new(alloc, points, triangles, 128)
+//!     let there = c.solid(c.of([0.0, 1.2, 0.0]))
+//!
+//! **It takes meshes as they are**: with holes, in loose parts, with faces that cross. A cell is inside where lines along two
+//! of the three axes have come in through the surface more often than out, or less. So a neck that ends in a hole is open for
+//! one axis and not for the other two, and parts that lie in one another are one inside.
+//!
+//! A gap narrower than a cell is closed, and what it parts is joined.
+
+use std.math
+use std.mem
+use std.vec
+use kit.math.shape
+use kit.anim.rig
+
+up type Kind: u8 = | Outside | Skin | Inside
+
+up type Cells = {
+    lo: [3]f32,
+    /// How long a side of one is.
+    size: f32,
+    n: [3]i64,
+    kinds: []Kind,
+    memory: *mem.Arena,
+}
+
+up fn Cells.free(c: *Cells) { rig.disown(c.memory) }
+
+up fn Cells.at(c: *Cells, x: [3]i64) -> i64 { return x.x + c.n.x * (x.y + c.n.y * x.z) }
+/// Which cell a place is in; the nearest for one beside them all.
+up fn Cells.of(c: *Cells, p: [3]f32) -> i64 {
+    var x: [3]i64 = [0; 3]
+    loop k in 0..3 { x[k] = math.clamp(math.floor((p[k] - c.lo[k]) / c.size) as i64, 0, c.n[k] - 1) }
+    return c.at(x)
+}
+up fn Cells.whole(c: *Cells, i: i64) -> [3]i64 { return [i % c.n.x, i / c.n.x % c.n.y, i / (c.n.x * c.n.y)] }
+/// The middle of a cell.
+up fn Cells.middle(c: *Cells, i: i64) -> [3]f32 {
+    let x = c.whole(i)
+    return c.lo + ([x.x as f32, x.y as f32, x.z as f32] + 0.5) * c.size
+}
+up fn Cells.solid(c: *Cells, i: i64) -> bool { return c.kinds[i] != Kind.Outside }
+/// Whether a place is inside, or in a cell of the surface.
+up fn Cells.has(c: *Cells, p: [3]f32) -> bool {
+    loop k in 0..3 { if !(p[k] >= c.lo[k] && p[k] < c.lo[k] + c.n[k] as f32 * c.size) { return false } }
+    return c.solid(c.of(p))
+}
+
+// Whether a triangle touches a box about the origin that reaches `half` to each side: no line parts them along the box's axes,
+// the triangle's normal, or what is square to an edge of each.
+fn touches(a: [3]f32, b: [3]f32, d: [3]f32, half: f32) -> bool {
+    let lo = math.min(math.min(a, b), d)
+    let hi = math.max(math.max(a, b), d)
+    loop k in 0..3 { if lo[k] > half || hi[k] < -half { return false } }
+    let edges = [b - a, d - b, a - d]
+    let n = math.cross(edges[0], edges[1])
+    if math.abs(math.dot(n, a)) > half * math.sum(math.abs(n)) { return false }
+    loop e in edges[..] {
+        let ways: [3][3]f32 = [[0.0, -e.z, e.y], [e.z, 0.0, -e.x], [-e.y, e.x, 0.0]]
+        loop w in ways[..] {
+            let (p, q, r) = (math.dot(w, a), math.dot(w, b), math.dot(w, d))
+            let far = half * math.sum(math.abs(w))
+            if math.min(math.min(p, q), r) > far || math.max(math.max(p, q), r) < -far { return false }
+        }
+    }
+    return true
+}
+
+/// The cells of a mesh, `most` of them along its longest side.
+up fn Cells.new(alloc: mem.Allocator, points: [][3]f32, triangles: [][3]u32, most: i64) -> Cells {
+    let m = rig.own(alloc)
+    let box = shape.Box.around(points)
+    let long = box.hi - box.lo
+    let size = math.max(math.max(math.max(long.x, long.y), long.z) / math.max(most - 2, 1) as f32, 1e-9)
+    var n: [3]i64 = [0; 3]
+    // One cell of air all about.
+    loop k in 0..3 { n[k] = math.floor(long[k] / size) as i64 + 3 }
+    let lo = (box.lo + box.hi) * 0.5 - [n.x as f32, n.y as f32, n.z as f32] * (0.5 * size)
+    let count = n.x * n.y * n.z
+    var c = Cells { lo, size, n, kinds: rig.many(m, count, Kind.Outside), memory: m }
+    let scratch = rig.own(alloc)
+    defer rig.disown(scratch)
+
+    // Along each axis, one more or less where a line through the cells' middles goes through a triangle; added up from the
+    // beginning this is how many times it has come in.
+    let votes = rig.many(scratch, count, 0 as u8)
+    let turns = rig.many(scratch, count, 0 as i16)
+    loop axis in 0..3 {
+        let (u, v) = ((axis + 1) % 3, (axis + 2) % 3)
+        loop i in 0..count { turns[i] = 0 }
+        loop t in triangles {
+            let (a, b, d) = ((points[t[0] as i64] - lo) / size, (points[t[1] as i64] - lo) / size, (points[t[2] as i64] - lo) / size)
+            // Lines go a little beside the middles, so that none goes through an edge or a corner that two triangles share.
+            let (ou, ov) = (0.5 + 0.000371 as f32, 0.5 + 0.000713 as f32)
+            let area = (b[u] - a[u]) * (d[v] - a[v]) - (b[v] - a[v]) * (d[u] - a[u])
+            if area == 0.0 { continue }
+            let (u0, u1) = (math.min(math.min(a[u], b[u]), d[u]), math.max(math.max(a[u], b[u]), d[u]))
+            let (v0, v1) = (math.min(math.min(a[v], b[v]), d[v]), math.max(math.max(a[v], b[v]), d[v]))
+            loop x in math.max(math.ceil(u0 - ou) as i64, 0)..math.min(math.floor(u1 - ou) as i64 + 1, n[u]) {
+                loop y in math.max(math.ceil(v0 - ov) as i64, 0)..math.min(math.floor(v1 - ov) as i64 + 1, n[v]) {
+                    let (p, q) = (x as f32 + ou, y as f32 + ov)
+                    let ka = ((b[u] - p) * (d[v] - q) - (b[v] - q) * (d[u] - p)) / area
+                    let kb = ((d[u] - p) * (a[v] - q) - (d[v] - q) * (a[u] - p)) / area
+                    let kd = 1.0 - ka - kb
+                    if ka < 0.0 || kb < 0.0 || kd < 0.0 { continue }
+                    let deep = a[axis] * ka + b[axis] * kb + d[axis] * kd
+                    var at: [3]i64 = [0; 3]
+                    at[u] = x
+                    at[v] = y
+                    // The first cell whose middle is past it.
+                    at[axis] = math.clamp(math.ceil(deep - 0.5) as i64, 0, n[axis] - 1)
+                    turns[c.at(at)] += if area > 0.0 { 1 as i16 } else { -1 as i16 }
+                }
+            }
+        }
+        let step = [1, n.x, n.x * n.y][axis]
+        loop i in 0..count {
+            if c.whole(i)[axis] > 0 { turns[i] += turns[i - step] }
+            if turns[i] != 0 { votes[i] += 1 }
+        }
+    }
+    loop i in 0..count { if votes[i] >= 2 { c.kinds[i] = Kind.Inside } }
+
+    // Every cell that a triangle touches.
+    loop t in triangles {
+        let (a, b, d) = (points[t[0] as i64], points[t[1] as i64], points[t[2] as i64])
+        let (from, to) = (c.whole(c.of(math.min(math.min(a, b), d))), c.whole(c.of(math.max(math.max(a, b), d))))
+        loop z in from.z..to.z + 1 {
+            loop y in from.y..to.y + 1 {
+                loop x in from.x..to.x + 1 {
+                    let i = c.at([x, y, z])
+                    if c.kinds[i] == Kind.Skin { continue }
+                    let mid = c.middle(i)
+                    if touches(a - mid, b - mid, d - mid, size * 0.5) { c.kinds[i] = Kind.Skin }
+                }
+            }
+        }
+    }
+    return c
+}
+
+/// Makes every cell that a triangle touches one of the outside: a seam between what a gap narrower than a cell should part.
+up fn Cells.wall(c: *Cells, w: [3][3]f32) {
+    let (from, to) = (c.whole(c.of(math.min(math.min(w[0], w[1]), w[2]))), c.whole(c.of(math.max(math.max(w[0], w[1]), w[2]))))
+    loop z in from.z..to.z + 1 {
+        loop y in from.y..to.y + 1 {
+            loop x in from.x..to.x + 1 {
+                let i = c.at([x, y, z])
+                let mid = c.middle(i)
+                if touches(w[0] - mid, w[1] - mid, w[2] - mid, c.size * 0.5) { c.kinds[i] = Kind.Outside }
+            }
+        }
+    }
+}
+
+/// The solid cell nearest to a place, by its middle; -1 where there is none. It looks at more and more about it.
+up fn Cells.nearest(c: *Cells, p: [3]f32) -> i64 {
+    let from = c.whole(c.of(p))
+    var (best, least) = (-1, math.INF as f32)
+    let most = math.max(math.max(c.n.x, c.n.y), c.n.z)
+    loop r in 0..most {
+        // What is so many cells away is no nearer than that.
+        if best >= 0 && (r - 1) as f32 * c.size > least { break }
+        loop z in math.max(from.z - r, 0)..math.min(from.z + r + 1, c.n.z) {
+            loop y in math.max(from.y - r, 0)..math.min(from.y + r + 1, c.n.y) {
+                let side = math.abs(z - from.z) == r || math.abs(y - from.y) == r
+                var x = from.x - r
+                loop x <= from.x + r {
+                    if x >= 0 && x < c.n.x {
+                        let i = c.at([x, y, z])
+                        if c.solid(i) {
+                            let far = math.distance(c.middle(i), p)
+                            if far < least {
+                                best = i
+                                least = far
+                            }
+                        }
+                    }
+                    x += if side || r == 0 { 1 } else { 2 * r }
+                }
+            }
+        }
+    }
+    return best
+}
+
+/// How far one can go from a place along a way, one long, before one is outside; 0 from outside.
+up fn Cells.room(c: *Cells, from: [3]f32, way: [3]f32, most: f32) -> f32 {
+    let step = c.size * 0.5
+    var far: f32 = 0.0
+    loop far <= most && c.has(from + way * far) { far += step }
+    return math.max(far - step, 0.0)
+}
+
+/// The middle of what is solid about a place in the plane square to `way`: halfway between the walls along two lines, twice,
+/// from where it is. A place outside stays.
+up fn Cells.centred(c: *Cells, from: [3]f32, way: [3]f32, most: f32) -> [3]f32 {
+    var p = from
+    let a = math.abs(way)
+    let v: [3]f32 = if a.x <= a.y && a.x <= a.z { [1.0, 0.0, 0.0] } else if a.y <= a.z { [0.0, 1.0, 0.0] } else { [0.0, 0.0, 1.0] }
+    let side = math.normalize(math.cross(way, v))
+    let other = math.cross(way, side)
+    loop _ in 0..2 {
+        loop k in 0..2 {
+            let line = if k == 0 { side } else { other }
+            p += line * ((c.room(p, line, most) - c.room(p, -line, most)) * 0.5)
+        }
+    }
+    return p
+}
+
+// ---------------------------------------------------------------------------
+// Ways through the inside
+// ---------------------------------------------------------------------------
+
+/// How many starts a cell knows of, the nearest first.
+up let KNOWN: i64 = 4
+
+/// For each cell the nearest starts and how far they are through the inside. A start is a number of the caller's, -1 where
+/// there are fewer.
+up type Ways = { start: [][4]i16, far: [][4]f32, memory: *mem.Arena }
+up fn Ways.free(w: *Ways) { rig.disown(w.memory) }
+
+/// One cell that a start begins in, and how far it is from it there.
+up type Start = { cell: i64, start: i16, far: f32 }
+
+type Next = { far: f32, cell: i32, start: i16 }
+type Coming = { far: [4]f32 = [0.0; 4], start: [4]i16 = [-1; 4], next: i32 = 0 }
+// Whether this is the nearest from its start so far; it is remembered then.
+fn Coming.first(c: *Coming, start: i16, far: f32) -> bool {
+    loop k in 0..4 {
+        if c.start[k] != start { continue }
+        if c.far[k] <= far { return false }
+        c.far[k] = far
+        return true
+    }
+    c.start[c.next as i64] = start
+    c.far[c.next as i64] = far
+    c.next = (c.next + 1) % 4
+    return true
+}
+
+/// Walks from all starts at once through solid cells, over sides, edges and corners. Each cell takes the first `known` that
+/// come to it, so that the whole costs that many walks however many starts there are. What is further away than `most` is not
+/// reached.
+up fn Cells.walk(c: *Cells, alloc: mem.Allocator, starts: []Start, known: i64, most: f32) -> Ways {
+    let m = rig.own(alloc)
+    let w = Ways { start: rig.many(m, c.kinds.len, [-1 as i16; 4]), far: rig.many(m, c.kinds.len, [math.INF as f32; 4]), memory: m }
+    let scratch = rig.own(alloc)
+    defer rig.disown(scratch)
+    // What waits, by how far it is in cells. No step is shorter than a cell, so of what lies in one row none is a way to
+    // another, and a row need not be sorted: what came by a longer way than another is left out when its turn comes.
+    let rows = math.ceil(most / c.size) as i64 + 2
+    let waits = mem.alloc_array[vec.Vec[Next]](scratch, rows)
+    loop i in 0..rows { waits[i] = vec.Vec.new[Next](&mem.heap) }
+    defer loop i in 0..rows { waits[i].free() }
+    // What was sent to each cell last. It may forget, which costs a little and harms nothing.
+    let coming = rig.many(scratch, c.kinds.len, Coming {})
+    let row_of = fn(far: f32, size: f32) -> i64 { return math.floor(far / size) as i64 }
+    loop s in starts { if s.cell >= 0 && c.solid(s.cell) && s.far <= most && coming[s.cell].first(s.start, s.far) { waits[row_of(s.far, c.size)].push(Next { far: s.far, cell: s.cell as i32, start: s.start }) } }
+    let long = [c.size, c.size * math.sqrt(2.0) as f32, c.size * math.sqrt(3.0) as f32]
+    loop r in 0..rows {
+        var next = 0
+        loop next < waits[r].len {
+            let x = waits[r].slice()[next]
+            next += 1
+            let i = x.cell as i64
+            var (free, there) = (-1, false)
+            loop k in 0..known {
+                if w.start[i][k] == x.start { there = true }
+                if free < 0 && w.start[i][k] < 0 { free = k }
+            }
+            loop k in 0..4 { if coming[i].start[k] == x.start && coming[i].far[k] < x.far { there = true } }
+            if there || free < 0 { continue }
+            w.start[i][free] = x.start
+            w.far[i][free] = x.far
+            // Within a row a nearer one may come after.
+            var k = free
+            loop k > 0 && w.far[i][k - 1] > x.far {
+                w.start[i][k] = w.start[i][k - 1]
+                w.far[i][k] = w.far[i][k - 1]
+                w.start[i][k - 1] = x.start
+                w.far[i][k - 1] = x.far
+                k -= 1
+            }
+            // All of its neighbours lie within the box, since air is all about.
+            loop z in -1..2 {
+                loop y in -1..2 {
+                    loop q in -1..2 {
+                        let steps = q * q + y * y + z * z
+                        if steps == 0 { continue }
+                        let j = i + q + c.n.x * (y + c.n.y * z)
+                        if !c.solid(j) || w.start[j][known - 1] >= 0 { continue }
+                        let far = x.far + long[steps - 1]
+                        if far <= most && coming[j].first(x.start, far) { waits[row_of(far, c.size)].push(Next { far, cell: j as i32, start: x.start }) }
+                    }
+                }
+            }
+        }
+    }
+    return w
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use kit.tests.anim_stage as stage
+
+test "inside is inside: in a box, in two that cross, and in one whose lid is off" {
+    var (points, faces) = (vec.Vec.new[[3]f32](&testing.alloc), vec.Vec.new[[3]u32](&testing.alloc))
+    defer points.free()
+    defer faces.free()
+    stage.put_box(&points, &faces, [0.0, 0.0, 0.0], [1.0, 2.0, 1.0])
+    stage.put_box(&points, &faces, [0.5, 0.5, 0.5], [3.0, 1.0, 0.8])
+    loop lid in 0..2 {
+        // The first box without its side to +y.
+        if lid == 1 {
+            _ = faces.remove(7)
+            _ = faces.remove(6)
+        }
+        var c = Cells.new(&testing.alloc, points.slice(), faces.slice(), 40)
+        defer c.free()
+        var wrong = 0
+        loop i in 0..c.kinds.len {
+            let p = c.middle(i)
+            let near = c.size * 1.01
+            let in_one = fn(p: [3]f32, lo: [3]f32, hi: [3]f32, by: f32) -> bool { return p.x > lo.x + by && p.y > lo.y + by && p.z > lo.z + by && p.x < hi.x - by && p.y < hi.y - by && p.z < hi.z - by }
+            let deep = in_one(p, [0.0; 3], [1.0, 2.0, 1.0], near) || in_one(p, [0.5, 0.5, 0.5], [3.0, 1.0, 0.8], near)
+            let clear = !in_one(p, [0.0; 3], [1.0, 2.0, 1.0], -near) && !in_one(p, [0.5, 0.5, 0.5], [3.0, 1.0, 0.8], -near)
+            if deep && !c.solid(i) || clear && c.solid(i) { wrong += 1 }
+        }
+        assert(wrong == 0)
+        assert(math.distance(c.middle(c.nearest([5.0, 0.7, 0.6])), [3.0, 0.7, 0.6]) < 0.15)
+        assert(math.distance(c.centred([2.0, 0.6, 0.75], [1.0, 0.0, 0.0], 1.0), [2.0, 0.75, 0.65]) < 2.0 * c.size)
+    }
+}
+
+test "a way through the inside goes round a gap" {
+    // Two legs under a hip.
+    var (points, faces) = (vec.Vec.new[[3]f32](&testing.alloc), vec.Vec.new[[3]u32](&testing.alloc))
+    defer points.free()
+    defer faces.free()
+    stage.put_box(&points, &faces, [-0.5, 1.0, 0.0], [0.5, 1.4, 0.3])
+    stage.put_box(&points, &faces, [-0.5, 0.0, 0.0], [-0.1, 1.1, 0.3])
+    stage.put_box(&points, &faces, [0.1, 0.0, 0.0], [0.5, 1.1, 0.3])
+    var c = Cells.new(&testing.alloc, points.slice(), faces.slice(), 60)
+    defer c.free()
+    let (left, right) = (c.of([-0.12, 0.05, 0.15]), c.of([0.12, 0.05, 0.15]))
+    var w = c.walk(&testing.alloc, [Start { cell: left, start: 7, far: 0.0 }, Start { cell: c.of([0.3, 0.9, 0.15]), start: 3, far: 0.0 }][..], 2, 10.0)
+    defer w.free()
+    assert(w.start[left][0] == 7 && w.far[left][0] == 0.0 && w.start[right] == [3 as i16, 7, -1, -1])
+    // Up, over and down again, though the two are a hand apart. Along cells it is a little longer.
+    assert(w.far[right][1] > 1.9 && w.far[right][1] < 2.3)
+}

@@ -1,284 +1,530 @@
-//! Clip playback state machine, half-open marker crossing, bounded multi-loop advance,
-//! and snapshot save/restore (Stage 3).
+//! A character driven from code: what it does, said when it is to do it.
 //!
-//! Marker crossing convention:
-//! - Forward (`dir > 0`): fires markers in `(t_prev, t_cur]` (plus `t == 0` on initial start).
-//! - Reverse (`dir < 0`): fires markers in `[t_cur, t_prev)` (plus `t == duration` on initial reverse start).
-//! - `seek()` never emits gameplay markers.
-//! - Enormous `dt` values are bounded to `MAX_LOOPS_PER_STEP` event iterations while still
-//!   computing exact final clip phase via modulo and reporting any `dropped_events`.
-use kit.anim.clip
-use kit.anim.math as am
+//!     var hero = player.Player.new(alloc, &r)
+//!     let arms = hero.layer(player.How { mask: &upper })
+//!     hero.play(&idle, 0.0)
+//!
+//!     if ran { hero.play(&run, 0.2) }                     // be there in 0.2 s
+//!     if shot { arms.play(&reload, 0.1) }                 // over the upper body, and gone when it is done
+//!     let went = hero.step(dt)                            // where to move the character by
+//!     var told = hero.events()
+//!     loop e in told { ... }                              // every mark that the step passed
+//!     hero.pose(&out)
+//!
+//! Many games need no more: code is where they make up their minds. What a character does as data is `kit.anim.graph`.
+//!
+//! A layer plays a clip, or parts one after another (`clip.sequence`), or clips blended in step (`clip.sync`). What it did
+//! before is not played on but left behind (`pose.inertia`), so anything may be cut short at any time. Nothing allocates once
+//! the player is made and its layers are.
+
 use std.math
+use std.mem
+use std.vec
+use kit.math.quat
+use kit.math.trs
+use kit.anim.clip
+use kit.anim.clip.sequence
+use kit.anim.clip.sync
+use kit.anim.pose
+use kit.anim.pose.inertia
+use kit.anim.pose.mix
+use kit.anim.rig
+use kit.anim.rig.mask
+use kit.anim.value
+use kit.anim.value.marker
 
-up let MAX_LOOPS_PER_STEP: i64 = 64
+/// How a layer is laid on what is below it.
+up type Lay: u8 =
+    /// In its place, as far as the mask and weight go.
+    | Over
+    /// The same, facing in the model as the layer does, however the hips below lean.
+    | OverInModel
+    /// On top: its clips are differences (`pose.mix.difference`, `clip.edit`).
+    | Add
+    /// On top, by differences in the model.
+    | AddInModel
 
-up type WrapMode: u8 =
-    | Once = 0
-    | Loop = 1
-    | PingPong = 2
-
-up type FiredEvent = {
-    marker_id: u32 = 0,
-    payload: u32 = 0,
-    clip_time: f64 = 0.0,
-    loop_index: i64 = 0,
+up type How = {
+    lay: Lay = Lay.Over,
+    /// Which part of the body, or all. It must last as long as the player.
+    mask: ?*mask.Mask = null,
 }
 
-up type AdvanceResult = {
-    events_emitted: i64 = 0,
-    events_dropped: i64 = 0,
-    loops_crossed: i64 = 0,
-    finished: bool = false,
-    rejected: bool = false, // invalid state or unrepresentable advance, no writes
-}
-
-up type PlayerSnapshot = {
-    time: f64 = 0.0,
-    rate: f64 = 1.0,
-    direction: f64 = 1.0,
-    wrap: WrapMode = WrapMode.Loop,
+/// One thing playing.
+up type Layer = {
+    how: How,
+    /// How much of it is seen: the caller's, any time.
+    weight: f32 = 1.0,
+    /// How fast it plays.
+    speed: f64 = 1.0,
+    run: sequence.Run,
+    // A clip by itself is its only part.
+    only: [1]sequence.Part,
+    group: ?*sync.Group = null,
     playing: bool = false,
-    started: bool = false,
-    loop_count: i64 = 0,
+    // How far it has come in, from 0 to 1; how fast that changes, a second; and what it leaves with, in seconds.
+    share: f32 = 0.0,
+    fade: f32 = 0.0,
+    out: f64 = 0.0,
+    carry: inertia.Inertia,
+    // `Rig.id`.
+    of_rig: u64,
+    // The run before the last step, and that step, to tell its events from.
+    was: sequence.Run,
+    went: f64 = 0.0,
 }
+
+// What it plays from now on, whatever that is.
+fn Layer.begin(l: *Layer, seconds: f64) {
+    if l.playing && l.share > 0.0 {
+        l.carry.change(seconds)
+        // One that was on its way out comes in again.
+        l.fade = if seconds > 0.0 { (1.0 / seconds) as f32 } else { 0.0 }
+        if !(seconds > 0.0) { l.share = 1.0 }
+    } else {
+        l.carry.forget()
+        l.share = if seconds > 0.0 { 0.0 } else { 1.0 }
+        l.fade = if seconds > 0.0 { (1.0 / seconds) as f32 } else { 0.0 }
+    }
+    l.playing = true
+    l.out = math.max(seconds, 0.0)
+    l.went = 0.0
+}
+
+/// Changes to a clip over so many seconds, from its beginning. One that goes round does so until something else comes. Any
+/// other ends: a layer is then gone, over the same time, and the body itself stays in its last pose. It must be a clip of the
+/// player's rig (`Clip.fits`), here and below.
+up fn Layer.play(l: *Layer, c: *clip.Clip, seconds: f64) {
+    assert(c.rig == l.of_rig)
+    l.only[0] = sequence.Part { clip: c, round: c.loops }
+    l.group = null
+    // The list is in the layer itself, which stays where it is.
+    l.run = sequence.Run.new((&l.only as ^sequence.Part)[0..1])
+    l.was = l.run
+    l.begin(seconds)
+}
+
+/// Changes to parts that follow one another. They must be right (`sequence.wrong`) and last while they play. `run.go` and
+/// `run.leave` say how it goes on.
+up fn Layer.play_parts(l: *Layer, parts: []sequence.Part, seconds: f64) {
+    assert(parts.len > 0 && parts[0].clip.rig == l.of_rig)
+    l.group = null
+    l.run = sequence.Run.new(parts)
+    l.was = l.run
+    l.begin(seconds)
+}
+
+/// Changes to clips blended in step. Their weights are the caller's to set, each frame if need be. The layer steps the group,
+/// which must last while it plays, and be in one layer alone.
+up fn Layer.play_group(l: *Layer, g: *sync.Group, seconds: f64) {
+    assert(g.clips[0].rig == l.of_rig)
+    l.group = g
+    l.begin(seconds)
+}
+
+/// Goes out over so many seconds. The body itself does not.
+up fn Layer.stop(l: *Layer, seconds: f64) {
+    if !l.playing { return }
+    if !(seconds > 0.0) {
+        l.playing = false
+        l.share = 0.0
+        return
+    }
+    l.fade = (-1.0 / seconds) as f32
+}
+
+/// The clip that plays, of a group the one that leads; null for none.
+up fn Layer.now(l: *Layer) -> ?*clip.Clip {
+    if !l.playing { return null }
+    let g = l.group
+    return if g != null { g.clips[g.leader] } else { l.run.at().0 }
+}
+
+/// How far in that is, in seconds, from 0 to its length.
+up fn Layer.at(l: *Layer) -> f64 {
+    if !l.playing { return 0.0 }
+    let g = l.group
+    return if g != null { g.time(g.leader) } else { l.run.at().1 }
+}
+
+/// Whether nothing plays, or what does has come to its end.
+up fn Layer.done(l: *Layer) -> bool { return !l.playing || l.group == null && l.run.done }
 
 up type Player = {
-    time: f64 = 0.0,
-    rate: f64 = 1.0,
-    direction: f64 = 1.0, // +1 forward, -1 reverse (used by PingPong)
-    wrap: WrapMode = WrapMode.Loop,
-    playing: bool = false,
-    started: bool = false,
-    loop_count: i64 = 0,
+    rig: *rig.Rig,
+    /// The body itself: what plays with no mask below all layers. `Player.play` and others are this one's.
+    body: *Layer,
+    layers: vec.Vec[*Layer],
+    room: pose.Pose,
+    other: pose.Pose,
+    turns: mix.Room,
+    pace: inertia.Pace = inertia.Pace {},
+    // Seconds since the last pose.
+    since: f64,
+    alloc: mem.Allocator,
 }
 
-up fn Player.new(wrap: WrapMode) -> Player {
-    return Player { wrap: wrap }
+fn made(alloc: mem.Allocator, r: *rig.Rig, how: How) -> *Layer {
+    let l = mem.create[Layer](alloc)
+    // Nothing is played from before the first `play`, which puts a run there.
+    let none: ?^sequence.Part = null
+    let empty = sequence.Run { parts: mem.view(none, 0), done: true }
+    l.how = how
+    l.weight = 1.0
+    l.speed = 1.0
+    l.run = empty
+    l.was = empty
+    l.group = null
+    l.playing = false
+    l.share = 0.0
+    l.fade = 0.0
+    l.out = 0.0
+    l.went = 0.0
+    l.carry = inertia.Inertia.new(alloc, r)
+    l.of_rig = r.id
+    return l
 }
 
-up fn Player.play(p: *Player) {
-    p.playing = true
-}
-
-up fn Player.pause(p: *Player) {
-    p.playing = false
-}
-
-up fn Player.resume(p: *Player) {
-    p.playing = true
-}
-
-up fn Player.stop(p: *Player) {
-    p.playing = false
-    p.time = 0.0
-    p.direction = 1.0
-    p.started = false
-    p.loop_count = 0
-}
-
-up fn Player.restart(p: *Player) {
-    p.time = 0.0
-    p.direction = 1.0
-    p.started = false
-    p.loop_count = 0
-    p.playing = true
-}
-
-/// Pure seek: moves playhead to `t` clamped to `[0, duration]` without emitting any gameplay markers.
-up fn Player.seek(p: *Player, c: *clip.Clip, t: f64, cur: ?*clip.Cursor) {
-    if !am.is_finite(t) { return }
-    p.time = math.clamp(t, 0.0, math.max(0.0, c.duration))
-    p.started = true
-    if cur != null { cur.invalidate() }
-}
-
-up fn Player.snapshot(p: *Player) -> PlayerSnapshot {
-    return PlayerSnapshot {
-        time: p.time,
-        rate: p.rate,
-        direction: p.direction,
-        wrap: p.wrap,
-        playing: p.playing,
-        started: p.started,
-        loop_count: p.loop_count,
+up fn Player.new(alloc: mem.Allocator, r: *rig.Rig) -> Player {
+    return Player {
+        rig: r, body: made(alloc, r, How {}), layers: vec.Vec.new[*Layer](alloc), room: pose.Pose.new(alloc, r), other: pose.Pose.new(alloc, r),
+        turns: mix.Room.new(alloc, r), since: 0.0, alloc,
     }
 }
 
-up fn Player.restore(p: *Player, snap: PlayerSnapshot, cur: ?*clip.Cursor) {
-    p.time = snap.time
-    p.rate = snap.rate
-    p.direction = snap.direction
-    p.wrap = snap.wrap
-    p.playing = snap.playing
-    p.started = snap.started
-    p.loop_count = snap.loop_count
-    if cur != null { cur.invalidate() }
+fn unmade(alloc: mem.Allocator, l: *Layer) {
+    l.carry.free(alloc)
+    mem.destroy(alloc, l)
+}
+up fn Player.free(p: *Player) {
+    unmade(p.alloc, p.body)
+    loop l in p.layers.slice() { unmade(p.alloc, l) }
+    p.layers.free()
+    p.room.free(p.alloc)
+    p.other.free(p.alloc)
+    p.turns.free(p.alloc)
 }
 
-fn push_ev(out: []FiredEvent, res: *AdvanceResult, ev: FiredEvent) {
-    if res.events_emitted < out.len {
-        out[res.events_emitted] = ev
-        res.events_emitted += 1
+/// One more layer, over those there are. It stays where it is as long as the player, and plays nothing yet.
+up fn Player.layer(p: *Player, how: How) -> *Layer {
+    let l = made(p.alloc, p.rig, how)
+    p.layers.push(l)
+    return l
+}
+
+// The way the character went is left behind as its pose is.
+fn Player.leave(p: *Player, seconds: f64) { p.pace.change(if p.body.playing { seconds } else { 0.0 }) }
+
+/// Changes the body to a clip over so many seconds (`Layer.play`).
+up fn Player.play(p: *Player, c: *clip.Clip, seconds: f64) {
+    p.leave(seconds)
+    p.body.play(c, seconds)
+}
+up fn Player.play_parts(p: *Player, parts: []sequence.Part, seconds: f64) {
+    p.leave(seconds)
+    p.body.play_parts(parts, seconds)
+}
+up fn Player.play_group(p: *Player, g: *sync.Group, seconds: f64) {
+    p.leave(seconds)
+    p.body.play_group(g, seconds)
+}
+
+/// `Layer.now`, `at` and `done` of the body.
+up fn Player.now(p: *Player) -> ?*clip.Clip { return p.body.now() }
+up fn Player.at(p: *Player) -> f64 { return p.body.at() }
+up fn Player.done(p: *Player) -> bool { return p.body.done() }
+
+// A layer on by `dt`: how far it went, for the body.
+fn advance(l: *Layer, dt: f64, body: bool) -> trs.Trs[f64] {
+    var out = trs.Trs.still[f64]()
+    l.went = 0.0
+    if !l.playing { return out }
+    let by = dt * l.speed
+    let g = l.group
+    if g != null {
+        g.step(by)
+        if body { out = g.motion() }
     } else {
-        res.events_dropped += 1
+        l.was = l.run
+        l.went = by
+        var left = by
+        loop {
+            let went = l.run.step(&left)
+            if went == null { break }
+            if body { out = out.mul(went.clip.motion(went.step)) }
+        }
+        // It goes out as it ends, in the time in which it came, of which this step is the first.
+        let rest = l.run.left()
+        if !body && l.fade >= 0.0 && l.speed > 0.0 && rest <= l.out * l.speed { l.stop(rest / l.speed + dt) }
+    }
+    l.share = math.clamp(l.share + l.fade * dt as f32, 0.0, 1.0)
+    if l.fade > 0.0 && l.share >= 1.0 { l.fade = 0.0 }
+    // What it passed in this last step is still told.
+    if l.fade < 0.0 && l.share <= 0.0 { l.playing = false }
+    return out
+}
+
+/// On by `dt` seconds. What comes back is where to move the character by, as it had things where it stood: `at.mul(went)`,
+/// where `at` is its place in the world. At a change it goes over from one pace to the other in the time the change takes.
+up fn Player.step(p: *Player, dt: f64) -> trs.Trs[f64] {
+    if !(dt > 0.0) || !math.is_finite(dt) {
+        p.body.went = 0.0
+        loop l in p.layers.slice() { l.went = 0.0 }
+        return trs.Trs.still[f64]()
+    }
+    p.since += dt
+    let went = advance(p.body, dt, true)
+    loop l in p.layers.slice() { _ = advance(l, dt, false) }
+    return p.pace.on(went, dt)
+}
+
+fn sample(l: *Layer, room: *pose.Pose, out: *pose.Pose, dt: f64) {
+    let g = l.group
+    if g != null { g.pose(room, out) } else {
+        let (c, time) = l.run.at()
+        c.pose(time, out)
+    }
+    l.carry.apply(out, dt, null)
+}
+
+/// The pose of where the player is, all layers in it. Once for each time it is shown, after any number of steps. While the body
+/// plays nothing it is at rest.
+up fn Player.pose(p: *Player, out: *pose.Pose) {
+    let dt = p.since
+    p.since = 0.0
+    if p.body.playing { sample(p.body, &p.room, out, dt) } else { out.rest(p.rig) }
+    loop l in p.layers.slice() {
+        if !l.playing { continue }
+        p.other.rest(p.rig)
+        p.other.count = out.count
+        p.room.count = out.count
+        sample(l, &p.room, &p.other, dt)
+        let k = l.weight * l.share * l.share * (3.0 - 2.0 * l.share)
+        match l.how.lay {
+            Over => { mix.blend(out, &p.other, k, l.how.mask, out) }
+            OverInModel => { mix.blend_in_model(p.rig, out, &p.other, k, l.how.mask, &p.turns, out) }
+            Add => { mix.add(out, &p.other, k, l.how.mask, out) }
+            AddInModel => { mix.add_in_model(p.rig, out, &p.other, k, l.how.mask, &p.turns, out) }
+        }
     }
 }
 
-fn emit_forward(c: *clip.Clip, lo: f64, hi: f64, include_lo: bool, loop_idx: i64, out: []FiredEvent, res: *AdvanceResult) {
-    loop i in 0..c.markers.len {
-        let m = &c.markers.ptr[i]
-        let ok_lo = if include_lo { m.time >= lo - 1e-12 } else { m.time > lo + 1e-12 }
-        if ok_lo && m.time <= hi + 1e-12 {
-            push_ev(out, res, FiredEvent { marker_id: m.id, payload: m.payload, clip_time: m.time, loop_index: loop_idx })
+/// A mark that a step passed: of which clip and layer, and how much of the layer was seen.
+up type Event = { event: marker.Event, clip: *clip.Clip, layer: *Layer, weight: f32 }
+
+/// A walk over the marks that the last step passed, of the body and then of each layer; nothing is stored, and none is lost
+/// however long the step was. Of a group they are those of the clip that leads.
+up type Events = {
+    player: *Player,
+    // The next layer, -1 for the body; the steps of the one before; and the marks of one of them.
+    next: i64,
+    layer: *Layer,
+    run: sequence.Run,
+    left: f64,
+    clip: ?*clip.Clip,
+    marks: marker.Passed,
+}
+
+fn Events.enter(e: *Events, l: *Layer) {
+    e.layer = l
+    e.left = 0.0
+    e.clip = null
+    let g = l.group
+    if g != null {
+        // One that did not step has a step of no length, which passes nothing.
+        if !l.playing { return }
+        e.clip = g.clips[g.leader]
+        e.marks = g.clips[g.leader].passed(g.step_of(g.leader))
+        return
+    }
+    e.run = l.was
+    e.left = l.went
+}
+
+up fn Player.events(p: *Player) -> Events {
+    let none: ?^marker.Marker = null
+    var e = Events { player: p, next: 0, layer: p.body, run: p.body.was, left: 0.0, clip: null, marks: marker.passed(mem.view(none, 0), value.Step { from: 0.0, to: 0.0, long: 0.0 }) }
+    e.enter(p.body)
+    return e
+}
+
+up fn Events.next(e: *Events) -> ?Event {
+    loop {
+        let c = e.clip
+        if c != null {
+            let found = e.marks.next()
+            if found != null { return Event { event: found, clip: c, layer: e.layer, weight: e.layer.weight * e.layer.share } }
+            e.clip = null
         }
+        if e.left > 0.0 {
+            let piece = e.run.step(&e.left)
+            if piece != null {
+                e.clip = piece.clip
+                e.marks = piece.clip.passed(piece.step)
+                continue
+            }
+            e.left = 0.0
+        }
+        if e.next >= e.player.layers.len { return null }
+        e.enter(e.player.layers.slice()[e.next])
+        e.next += 1
     }
 }
 
-fn emit_reverse(c: *clip.Clip, hi: f64, lo: f64, include_hi: bool, loop_idx: i64, out: []FiredEvent, res: *AdvanceResult) {
-    var i = c.markers.len - 1
-    loop i >= 0 {
-        let m = &c.markers.ptr[i]
-        let ok_hi = if include_hi { m.time <= hi + 1e-12 } else { m.time < hi - 1e-12 }
-        if ok_hi && m.time >= lo - 1e-12 {
-            push_ev(out, res, FiredEvent { marker_id: m.id, payload: m.payload, clip_time: m.time, loop_index: loop_idx })
-        }
-        i -= 1
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use kit.anim.clip.build
+test use kit.anim.value.track
+test use kit.math.axes
+
+// A root, a leg and an arm, both of which stand in the root.
+test fn body() -> rig.Rig {
+    var b = rig.Builder.new(&testing.alloc, axes.HOME)
+    defer b.free()
+    let still = trs.Trs[f32] { at: [0.0; 3], turn: quat.Quat.still[f32](), size: [1.0; 3] }
+    let root = b.joint("root", -1, still)
+    _ = b.joint("leg", root, still)
+    _ = b.joint("arm", root, still)
+    return b.finish(&testing.alloc) catch { panic("no rig") }
+}
+// Leg and arm held at an angle about x, the root going ahead at a speed, a mark at the beginning, the middle and near the end.
+test fn held(r: *rig.Rig, name: str, long: f64, loops: bool, angle: f32, speed: f64) -> clip.Clip {
+    var k = build.Keys.new(&testing.alloc, r, name)
+    defer k.free()
+    k.long = long
+    k.loops = loops
+    k.mark(marker.Marker { name: "begin", at: 0.0 })
+    k.mark(marker.Marker { name: "middle", at: long * 0.5 })
+    k.mark(marker.Marker { name: "late", at: long * 0.99 })
+    loop j in 1..3 {
+        loop time in [0.0, long][..] { k.turn(j as rig.Joint, track.Key[quat.Quat[f32]] { time, value: quat.Quat.about([1.0 as f32, 0.0, 0.0], angle) }) }
     }
+    k.place(0 as rig.Joint, track.Key[[3]f32] { time: 0.0, value: [0.0; 3] })
+    k.place(0 as rig.Joint, track.Key[[3]f32] { time: long, value: [0.0, 0.0, (long * speed) as f32] })
+    let made = k.clip(build.How { motion: build.Motion {} }, &testing.alloc) catch { panic("no clip") }
+    return made.clip
+}
+test fn angle(p: *pose.Pose, j: i64) -> f32 { return 2.0 * math.asin(p.get(j as rig.Joint).turn.x) }
+
+test "a change starts where the body is, comes to its end in time, and so does the pace" {
+    var r = body()
+    defer r.free()
+    var (idle, run) = (held(&r, "idle", 2.0, true, 0.0, 0.0), held(&r, "run", 1.0, true, 1.0, 4.0))
+    defer idle.free()
+    defer run.free()
+    var (hero, out) = (Player.new(&testing.alloc, &r), pose.Pose.new(&testing.alloc, &r))
+    defer hero.free()
+    defer out.free(&testing.alloc)
+    assert(hero.now() == null && hero.done())
+    hero.play(&idle, 0.0)
+    loop _ in 0..30 {
+        _ = hero.step(1.0 / 60.0)
+        hero.pose(&out)
+    }
+    hero.play(&run, 0.2)
+    var (last, pace) = (0.0 as f32, 0.0)
+    loop i in 0..30 {
+        let went = hero.step(1.0 / 60.0)
+        hero.pose(&out)
+        let now = angle(&out, 1)
+        // Never back, and never a jump: neither of the limb nor of the pace.
+        assert(now > last - 1e-4 && now - last < 0.16 && went.at.z * 60.0 > pace - 1e-5 && went.at.z * 60.0 - pace < 0.6)
+        last = now
+        pace = went.at.z * 60.0
+        if i >= 13 { assert(math.abs(now - 1.0) < 1e-3 && math.abs(pace - 4.0) < 1e-4) }
+    }
+    let c = hero.now()
+    assert(c != null && c == &run && math.abs(hero.at() - 0.5) < 1e-9 && !hero.done())
+    // Cut short at once, and again before that is over, it still stands where it stood.
+    hero.play(&idle, 0.3)
+    _ = hero.step(0.1)
+    hero.pose(&out)
+    let mid = angle(&out, 1)
+    hero.play(&run, 0.3)
+    _ = hero.step(1e-6)
+    hero.pose(&out)
+    assert(math.abs(angle(&out, 1) - mid) < 1e-3)
+    // No time changes nothing, and passes nothing.
+    assert(hero.step(0.0).at == [0.0; 3])
+    var told = hero.events()
+    assert(told.next() == null)
 }
 
-/// Advances playback by `dt_sec` (caller-supplied simulation step), emitting crossed markers
-/// into caller-owned `out_events` with zero heap allocations.
-up fn Player.advance(p: *Player, c: *clip.Clip, dt_sec: f64, out_events: []FiredEvent) -> AdvanceResult {
-    var res = AdvanceResult {}
-    let dur = c.duration
-    let rejected = AdvanceResult { rejected: true }
-    if !am.is_finite(dt_sec) || dt_sec < 0.0 || !am.is_finite(p.rate) ||
-        !am.is_finite(dur) || !(p.time >= 0.0 && p.time <= dur) ||
-        math.abs(p.direction) != 1.0 || p.loop_count < 0 {
-        return rejected
+test "a layer moves its part of the body alone, comes, and is gone when it is done" {
+    var r = body()
+    defer r.free()
+    var (idle, reload) = (held(&r, "idle", 2.0, true, 0.0, 1.0), held(&r, "reload", 1.0, false, 0.8, 0.0))
+    defer idle.free()
+    defer reload.free()
+    var upper = mask.Mask.new(&testing.alloc, &r, 0.0)
+    defer upper.free(&testing.alloc)
+    upper.joint(2 as rig.Joint, 1.0)
+    var (hero, out) = (Player.new(&testing.alloc, &r), pose.Pose.new(&testing.alloc, &r))
+    defer hero.free()
+    defer out.free(&testing.alloc)
+    let arms = hero.layer(How { mask: &upper })
+    hero.play(&idle, 0.0)
+    arms.play(&reload, 0.1)
+    var (most, last, marks) = (0.0 as f32, 0.0 as f32, 0)
+    loop i in 0..70 {
+        let went = hero.step(1.0 / 60.0)
+        hero.pose(&out)
+        assert(math.abs(went.at.z - 1.0 / 60.0) < 1e-6 && math.abs(angle(&out, 1)) < 1e-6)
+        let now = angle(&out, 2)
+        assert(math.abs(now - last) < 0.25)
+        last = now
+        most = math.max(most, now)
+        var told = hero.events()
+        loop e in told { if e.layer == arms { marks += 1 } }
+        if i == 30 { assert(math.abs(now - 0.8) < 1e-4) }
     }
-    if !p.playing || dt_sec == 0.0 || p.rate == 0.0 { return res }
-    if dur <= 1e-12 {
-        if !p.started {
-            p.started = true
-            emit_forward(c, 0.0, 0.0, true, p.loop_count, out_events, &res)
-        }
-        if p.wrap == WrapMode.Once {
-            p.playing = false
-            res.finished = true
-        }
-        return res
-    }
+    assert(marks == 3 && arms.done() && arms.now() == null && last == 0.0 && math.abs(most - 0.8) < 1e-3)
+    // Longer than all of it, a step still tells each of its marks, and the body's.
+    arms.play(&reload, 0.0)
+    _ = hero.step(5.0)
+    var (own, bodys) = (0, 0)
+    var told = hero.events()
+    loop e in told { if e.layer == arms { own += 1 } else { bodys += 1 } }
+    assert(own == 3 && bodys >= 7 && arms.done())
+    // Stopped, it goes out; the body itself stays in the last pose of what does not go round.
+    arms.play(&reload, 0.0)
+    arms.stop(0.1)
+    _ = hero.step(0.2)
+    assert(arms.done())
+    hero.play(&reload, 0.0)
+    _ = hero.step(3.0)
+    hero.pose(&out)
+    assert(hero.done() && math.abs(angle(&out, 1) - 0.8) < 1e-4)
+}
 
-    var rem = math.abs(dt_sec * p.rate)
-    // Reject unrepresentable advances before mutating playback or writing events.
-    if !am.is_finite(rem) || rem <= 1e-12 { return rejected }
-    if p.wrap != WrapMode.Once {
-        let spans = rem / dur
-        if spans >= 4503599627370496.0 { return rejected }
-        let bound = spans as i64 + 3
-        let limit: i64 = 9223372036854775807
-        if p.loop_count > limit - bound || c.markers.len > limit / bound { return rejected }
+test "parts and clips in step play as a clip does" {
+    var r = body()
+    defer r.free()
+    var (walk, run) = (held(&r, "walk", 1.0, true, 0.2, 1.0), held(&r, "run", 0.5, true, 0.6, 3.0))
+    defer walk.free()
+    defer run.free()
+    var (hero, out) = (Player.new(&testing.alloc, &r), pose.Pose.new(&testing.alloc, &r))
+    defer hero.free()
+    defer out.free(&testing.alloc)
+    var gaits = sync.Group.new(&testing.alloc, [&walk, &run][..], ["begin", "middle"][..]) catch { panic("no group") }
+    defer gaits.free()
+    gaits.weights[1] = 1.0
+    hero.play_group(&gaits, 0.0)
+    var (gone, marks) = (0.0, 0)
+    loop _ in 0..60 {
+        gone += hero.step(1.0 / 60.0).at.z
+        var told = hero.events()
+        loop e in told { if e.event.marker.name != "late" { marks += 1 } }
     }
-    var eff_dir = if p.rate < 0.0 { -p.direction } else { p.direction }
-    var first_sub = !p.started
-    p.started = true
-
-    // Guard against enormous dt: fast-forward excess whole cycles via modulo, tracking dropped events
-    if p.wrap == WrapMode.Loop && rem > dur * (MAX_LOOPS_PER_STEP as f64) {
-        let skip_loops = math.floor(rem / dur) as i64 - MAX_LOOPS_PER_STEP
-        if skip_loops > 0 {
-            rem -= skip_loops as f64 * dur
-            p.loop_count += skip_loops
-            res.loops_crossed += skip_loops
-            res.events_dropped += skip_loops * c.markers.len
-        }
-    } else if p.wrap == WrapMode.PingPong && rem > 2.0 * dur * (MAX_LOOPS_PER_STEP as f64) {
-        let period = 2.0 * dur
-        let skip_cycles = math.floor(rem / period) as i64 - MAX_LOOPS_PER_STEP
-        if skip_cycles > 0 {
-            rem -= skip_cycles as f64 * period
-            p.loop_count += skip_cycles * 2
-            res.loops_crossed += skip_cycles * 2
-            // Endpoints fire once per round trip, interior markers twice.
-            var per_cycle = c.markers.len
-            loop i in 0..c.markers.len {
-                let t = c.markers.ptr[i].time
-                if t > 1e-12 && t < dur - 1e-12 { per_cycle += 1 }
-            }
-            res.events_dropped += skip_cycles * per_cycle
-        }
-    }
-
-    var guard: i64 = MAX_LOOPS_PER_STEP * 2 + 4
-    loop rem > 1e-12 && guard > 0 {
-        guard -= 1
-        if eff_dir > 0.0 {
-            let to_end = dur - p.time
-            if rem < to_end - 1e-12 {
-                let next_t = p.time + rem
-                emit_forward(c, p.time, next_t, first_sub, p.loop_count, out_events, &res)
-                p.time = next_t
-                rem = 0.0
-                first_sub = false
-            } else {
-                emit_forward(c, p.time, dur, first_sub, p.loop_count, out_events, &res)
-                rem -= to_end
-                first_sub = false
-                if p.wrap == WrapMode.Once {
-                    p.time = dur
-                    p.playing = false
-                    res.finished = true
-                    break
-                } else if p.wrap == WrapMode.Loop {
-                    p.time = 0.0
-                    p.loop_count += 1
-                    res.loops_crossed += 1
-                    if rem <= 1e-12 {
-                        emit_forward(c, 0.0, 0.0, true, p.loop_count, out_events, &res)
-                    } else { first_sub = true }
-                } else {
-                    p.time = dur
-                    eff_dir = -1.0
-                    p.direction = -p.direction
-                    p.loop_count += 1
-                    res.loops_crossed += 1
-                }
-            }
-        } else {
-            let to_zero = p.time
-            if rem < to_zero - 1e-12 {
-                let next_t = p.time - rem
-                emit_reverse(c, p.time, next_t, first_sub, p.loop_count, out_events, &res)
-                p.time = next_t
-                rem = 0.0
-                first_sub = false
-            } else {
-                emit_reverse(c, p.time, 0.0, first_sub, p.loop_count, out_events, &res)
-                rem -= to_zero
-                first_sub = false
-                if p.wrap == WrapMode.Once {
-                    p.time = 0.0
-                    p.playing = false
-                    res.finished = true
-                    break
-                } else if p.wrap == WrapMode.Loop {
-                    p.time = dur
-                    p.loop_count += 1
-                    res.loops_crossed += 1
-                    if rem <= 1e-12 {
-                        emit_reverse(c, dur, dur, true, p.loop_count, out_events, &res)
-                    } else { first_sub = true }
-                } else {
-                    p.time = 0.0
-                    eff_dir = 1.0
-                    p.direction = -p.direction
-                    p.loop_count += 1
-                    res.loops_crossed += 1
-                }
-            }
-        }
-    }
-    return res
+    hero.pose(&out)
+    // Halves of a step of 0.5 s and one of 0.25 s: a round takes 0.75 s, and in it the way is the mean of both clips'.
+    assert(math.abs(gone - 1.25 / 0.75) < 1e-3 && marks == 3 && math.abs(angle(&out, 1) - 0.4) < 1e-3)
+    let parts = [sequence.Part { clip: &walk, to: 0.5 }, sequence.Part { clip: &run, to: 0.25 }]
+    hero.play_parts(parts[..], 0.0)
+    gone = 0.0
+    loop _ in 0..60 { gone += hero.step(1.0 / 60.0).at.z }
+    assert(hero.done() && math.abs(gone - 1.25) < 1e-4)
 }

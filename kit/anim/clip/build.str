@@ -1,0 +1,793 @@
+//! Clips made from keys: those of a file, of an editor, or poses recorded as they were played.
+//!
+//!     var k = build.Keys.new(alloc, &r, "wave")
+//!     k.turn(arm, track.Key[quat.Quat[f32]] { time: 0.0, value: down })
+//!     k.turn(arm, track.Key[quat.Quat[f32]] { time: 0.4, value: raised, way: track.Way.Curve })
+//!     k.mark(marker.Marker { name: "hello", at: 0.4 })
+//!     let made = try k.clip(build.How {}, alloc)          // made.clip, and how far off it is
+//!
+//! **The frame rate is found.** Where all keys lie evenly, as they do in what a tool exported at 24 or 48 a second, the frames
+//! lie on them, so that no corner between two keys is cut; else it begins at 30. It is doubled while the clip is further from
+//! its keys than it may be, seen where it is seen, at points off the joints in the model. So a hip counts through to the foot.
+//! `Built` says how far off it is, and where and when.
+
+use std.math
+use std.mem
+use std.vec
+use kit.math.quat
+use kit.math.trs
+use kit.anim.clip
+use kit.anim.pose
+use kit.anim.rig
+use kit.anim.value
+use kit.anim.value.marker
+use kit.anim.value.track
+
+type Turn = quat.Quat[f32]
+
+/// The motion of a rig as it is authored: for each joint's turn, place and scale keys at any times, and for each channel. What
+/// has none is at rest. An editor works on these, and may look at them as they are by `pose`.
+up type Keys = {
+    name: str,
+    rig: *rig.Rig,
+    loops: bool = false,
+    /// Seconds, where that is more than to the last key.
+    long: f64 = 0.0,
+    turns: []vec.Vec[track.Key[Turn]],
+    places: []vec.Vec[track.Key[[3]f32]],
+    sizes: []vec.Vec[track.Key[[3]f32]],
+    channels: []vec.Vec[track.Key[f32]],
+    markers: vec.Vec[marker.Marker],
+    alloc: mem.Allocator,
+}
+
+/// What of the root's way is taken out of the joints and kept as the clip's own (`Clip.motion`).
+up type Motion = {
+    /// Whose way it is: the root's, or the hips'.
+    joint: rig.Joint = 0 as rig.Joint,
+    /// Along the ground, up and down, and turning about the way up.
+    along: bool = true,
+    up_way: bool = false,
+    turn: bool = true,
+    /// All of its movement and turning, whatever the others say.
+    whole: bool = false,
+}
+
+up type How = {
+    /// Frames a second; 0 to find it.
+    rate: f64 = 0.0,
+    /// No more than so many.
+    most: f64 = 120.0,
+    /// How far off it may be, in the rig's lengths; 0 for a 1,700th of the rig's height, a millimetre for a person. A
+    /// foot swinging in a walk is that far off its curve between frames at 60 a second, and four times as far at 30.
+    limit: f64 = 0.0,
+    /// How far from the joint that is measured; 0 for a 50th of the height.
+    arm: f64 = 0.0,
+    /// For some joints a part of the limit, or a multiple: a finger on a trigger 0.1. Of each joint, or empty.
+    parts: []f32 = [1.0 as f32][0..0],
+    motion: ?Motion = null,
+}
+
+/// The clip, its worst error in the rig's lengths, and at which joint and when that is. `near` is whether it is within the
+/// limit: `How.most` or a rate that was given may have kept it from that.
+up type Built = { clip: clip.Clip, off: f64, joint: rig.Joint, time: f64, near: bool = true }
+
+fn lists[T](alloc: mem.Allocator, n: i64) -> []vec.Vec[T] { return rig.many(alloc, n, vec.Vec.new[T](alloc)) }
+
+up fn Keys.new(alloc: mem.Allocator, r: *rig.Rig, name: str) -> Keys {
+    let n = r.count()
+    return Keys {
+        name, rig: r, turns: lists[track.Key[Turn]](alloc, n), places: lists[track.Key[[3]f32]](alloc, n), sizes: lists[track.Key[[3]f32]](alloc, n),
+        channels: lists[track.Key[f32]](alloc, r.channels.len), markers: vec.Vec.new[marker.Marker](alloc), alloc,
+    }
+}
+
+fn let_go[T](alloc: mem.Allocator, all: []vec.Vec[T]) {
+    loop i in 0..all.len { all[i].free() }
+    mem.free_array(alloc, all.ptr, math.max(all.len, 1))
+}
+up fn Keys.free(k: *Keys) {
+    let_go(k.alloc, k.turns)
+    let_go(k.alloc, k.places)
+    let_go(k.alloc, k.sizes)
+    let_go(k.alloc, k.channels)
+    k.markers.free()
+}
+
+/// One more key, later than those there are.
+up fn Keys.turn(k: *Keys, j: rig.Joint, key: track.Key[Turn]) { k.turns[j as i64].push(key) }
+up fn Keys.place(k: *Keys, j: rig.Joint, key: track.Key[[3]f32]) { k.places[j as i64].push(key) }
+up fn Keys.size(k: *Keys, j: rig.Joint, key: track.Key[[3]f32]) { k.sizes[j as i64].push(key) }
+up fn Keys.channel(k: *Keys, i: i64, key: track.Key[f32]) { k.channels[i].push(key) }
+up fn Keys.mark(k: *Keys, m: marker.Marker) { k.markers.push(m) }
+
+/// A whole pose as keys at a time: what was played, solved, captured or simulated.
+up fn Keys.record(k: *Keys, p: *pose.Pose, time: f64) {
+    loop i in 0..k.rig.count() {
+        let a = p.get(i as rig.Joint)
+        k.turns[i].push(track.Key[Turn] { time, value: a.turn })
+        k.places[i].push(track.Key[[3]f32] { time, value: a.at })
+        k.sizes[i].push(track.Key[[3]f32] { time, value: a.size })
+    }
+    loop i in 0..k.channels.len { k.channels[i].push(track.Key[f32] { time, value: p.channels[i] }) }
+}
+
+fn at[T](keys: *vec.Vec[track.Key[T]], time: f64, rest: T) -> T {
+    return if keys.len == 0 { rest } else { (track.Track[T] { keys: keys.slice() }).at(time) }
+}
+
+/// As the keys have it at a time, whatever a clip would make of them. The keys must be sound (`check`).
+up fn Keys.pose(k: *Keys, time: f64, out: *pose.Pose) {
+    loop i in 0..k.rig.count() {
+        let j = i as rig.Joint
+        let rest = rig.one(k.rig.rest, j)
+        out.set(j, trs.Trs[f32] { at: at(&k.places[i], time, rest.at), turn: at(&k.turns[i], time, rest.turn), size: at(&k.sizes[i], time, rest.size) })
+    }
+    loop i in 0..k.channels.len { out.channels[i] = at(&k.channels[i], time, k.rig.channel_rest[i]) }
+}
+
+fn sound[T](keys: *vec.Vec[track.Key[T]], name: str) -> void ! clip.ClipErr {
+    if keys.len == 0 { return ok() }
+    let all = keys.slice()
+    if all[0].time < 0.0 { return err(clip.ClipErr.BadKey(name, 0)) }
+    let bad = track.wrong(all)
+    if bad != null { return err(clip.ClipErr.BadKey(name, bad)) }
+    return ok()
+}
+
+fn last[T](all: []vec.Vec[track.Key[T]], so_far: f64) -> f64 {
+    var most = so_far
+    loop i in 0..all.len { if all[i].len > 0 { most = math.max(most, all[i].slice()[all[i].len - 1].time) } }
+    return most
+}
+
+/// Seconds: to the last key, or `long` if that is more.
+up fn Keys.seconds(k: *Keys) -> f64 { return last(k.channels, last(k.sizes, last(k.places, last(k.turns, k.long)))) }
+
+/// Whether they can be made a clip.
+up fn Keys.check(k: *Keys) -> void ! clip.ClipErr {
+    if !math.is_finite(k.long) || k.long < 0.0 { return err(clip.ClipErr.Broken) }
+    loop i, name in k.rig.names {
+        try sound(&k.turns[i], name)
+        try sound(&k.places[i], name)
+        try sound(&k.sizes[i], name)
+        loop n, key in k.turns[i].slice() {
+            let long = key.value.dot(key.value)
+            if !(math.abs(math.sqrt(long) - 1.0) < 1e-2) { return err(clip.ClipErr.BadKey(name, n)) }
+        }
+    }
+    loop i, name in k.rig.channels { try sound(&k.channels[i], name) }
+    let marks = k.markers.slice()
+    let bad = marker.wrong(marks, k.seconds())
+    if bad != null { return err(clip.ClipErr.BadMark(marks[bad].name)) }
+    return ok()
+}
+
+// ---------------------------------------------------------------------------
+// The way of the whole
+// ---------------------------------------------------------------------------
+
+// Where the whole has gone, from where the joint was in the model at first to where it is.
+fn way_of(r: *rig.Rig, m: Motion, first: trs.Trs[f32], now: trs.Trs[f32]) -> trs.Trs[f32] {
+    let turned = now.turn.mul(first.turn.conj()).normalize()
+    var out = trs.Trs.still[f32]()
+    if m.whole {
+        out.turn = turned
+        out.at = now.at - turned.rotate(first.at)
+        return out
+    }
+    let above = r.axes.above.unit[f32]()
+    if m.turn { out.turn = turned.twist(above).1 }
+    // Of the places only what is taken out: level, upright, or both.
+    let part = fn(v: [3]f32, above: [3]f32, m: Motion) -> [3]f32 {
+        let high = above * math.dot(v, above)
+        return (if m.along { v - high } else { [0.0; 3] }) + (if m.up_way { high } else { [0.0; 3] })
+    }
+    if m.along || m.up_way { out.at = part(now.at, above, m) - out.turn.rotate(part(first.at, above, m)) }
+    return out
+}
+
+// The whole put back by as much: the joint itself, and all else that does not stand in it, but not those above it, which stay.
+fn put_back(r: *rig.Rig, m: *pose.Model, p: *pose.Pose, joint: rig.Joint, way: trs.Trs[f32]) {
+    let back = way.inverse()
+    loop i in 0..r.count() {
+        let above = r.parent[i]
+        let over = i != joint as i64 && r.under(joint, i as rig.Joint)
+        if over || !(above as i64 < 0 || above != joint && r.under(joint, above)) { continue }
+        let j = i as rig.Joint
+        var a = p.get(j)
+        a.at = m.place_in_parent(r, j, back.apply(m.at[i][3].xyz))
+        a.turn = m.turn_in_parent(r, j, back.turn.mul(m.turn[i]))
+        p.set(j, a)
+    }
+}
+
+fn stands(m: *pose.Model, j: rig.Joint) -> trs.Trs[f32] { return trs.Trs[f32] { at: m.at[j as i64][3].xyz, turn: m.turn[j as i64], size: [1.0; 3] } }
+
+// ---------------------------------------------------------------------------
+// Frames
+// ---------------------------------------------------------------------------
+
+/// A clip's frames as whole poses, evenly spaced, before they are made small: `lay` makes the clip of them. Whoever has poses
+/// at hand and no keys may fill one in; `clip/edit` works on them.
+up type Frames = {
+    name: str,
+    rig: *rig.Rig,
+    /// Seconds from the first to the last.
+    long: f64,
+    loops: bool = false,
+    poses: []pose.Pose,
+    /// Where the whole has gone by each, or empty.
+    way: []trs.Trs[f32],
+    /// Frames that are held until the next.
+    cuts: []i32,
+    lines: []clip.Line,
+    /// What a channel is that has no line.
+    quiet: []f32,
+    markers: []marker.Marker,
+}
+
+// A key that is held until the next is right at its own time, though a frame's time may be rounded to just before.
+let NUDGE: f64 = 1e-9
+
+fn opposite(q: Turn) -> Turn { return Turn { x: -q.x, y: -q.y, z: -q.z, w: -q.w } }
+
+/// Takes the root's way out of the joints and keeps it as the clip's own. `m` is room for the work.
+up fn Frames.take_way(f: *Frames, motion: Motion, m: *pose.Model) {
+    var first = trs.Trs.still[f32]()
+    loop i in 0..f.poses.len {
+        f.poses[i].to_model(f.rig, m)
+        if i == 0 { first = stands(m, motion.joint) }
+        f.way[i] = way_of(f.rig, motion, first, stands(m, motion.joint))
+        // Turns that follow one another keep one sign.
+        if i > 0 && f.way[i - 1].turn.dot(f.way[i].turn) < 0.0 { f.way[i].turn = opposite(f.way[i].turn) }
+        put_back(f.rig, m, &f.poses[i], motion.joint, f.way[i])
+    }
+}
+
+fn frames_of(k: *Keys, count: i64, long: f64, how: *How, m: *pose.Model, alloc: mem.Allocator) -> Frames {
+    let poses = mem.alloc_array[pose.Pose](alloc, count)
+    loop i in 0..count {
+        poses[i] = pose.Pose.new(alloc, k.rig)
+        k.pose((if count > 1 { long * i as f64 / (count - 1) as f64 } else { 0.0 }) + NUDGE, &poses[i])
+    }
+    let lines = mem.alloc_array[clip.Line](alloc, math.max(1, k.channels.len))
+    var many = 0
+    loop i in 0..k.channels.len {
+        if k.channels[i].len == 0 { continue }
+        lines[many] = clip.Line { channel: i as i32, track: track.Track[f32] { keys: k.channels[i].slice() } }
+        many += 1
+    }
+    let motion = how.motion
+    var f = Frames {
+        name: k.name, rig: k.rig, long, loops: k.loops, poses: poses[0..count], way: rig.many(alloc, if motion == null { 0 } else { count }, trs.Trs.still[f32]()),
+        cuts: rig.many[i32](alloc, 0, 0), lines: lines[0..many], quiet: k.rig.channel_rest, markers: k.markers.slice(),
+    }
+    if motion != null { f.take_way(motion, m) }
+    return f
+}
+
+fn small(x: f32) -> i16 { return math.clamp(math.round(x), -32767.0, 32767.0) as i16 }
+
+// Eight numbers of every frame as 16 bits of the way from their least to their most.
+fn pack(f: *Frames, group: i64, k: i64, sizes: bool, to: []i16, wide: i64, range: *clip.Range) {
+    var (lo, hi) = ([math.INF as f32; 8], [-math.INF as f32; 8])
+    loop i in 0..f.poses.len {
+        let v = if sizes { f.poses[i].joints[group].size[k] } else { f.poses[i].joints[group].at[k] }
+        lo = math.min(lo, v)
+        hi = math.max(hi, v)
+    }
+    range.base[k] = lo * 0.5 + hi * 0.5
+    range.step[k] = (hi * 0.5 - lo * 0.5) / 32767.0
+    loop i in 0..f.poses.len {
+        let v = if sizes { f.poses[i].joints[group].size[k] } else { f.poses[i].joints[group].at[k] }
+        loop l in 0..8 { to[i * wide + l] = if range.step[k][l] > 0.0 { small((v[l] - range.base[k][l]) / range.step[k][l]) } else { 0 } }
+    }
+}
+
+/// The clip of the frames. A joint that moves by less than its numbers can say is taken to be still.
+up fn Frames.lay(f: *Frames, alloc: mem.Allocator) -> clip.Clip {
+    let memory = rig.own(alloc)
+    let a: mem.Allocator = memory
+    let groups = f.rig.rest.len
+    let rows = mem.alloc_array[clip.Row](a, groups)
+    var (n, wide, ranges) = (0, 0, 0)
+    loop i in 0..f.poses.len {
+        if i == 0 { continue }
+        loop g in 0..groups {
+            let q = &f.poses[i].joints[g].turn
+            let p = &f.poses[i - 1].joints[g].turn
+            let away = math.lt(p.x * q.x + p.y * q.y + (p.z * q.z + p.w * q.w), 0.0)
+            q.x = math.select(away, -q.x, q.x)
+            q.y = math.select(away, -q.y, q.y)
+            q.z = math.select(away, -q.z, q.z)
+            q.w = math.select(away, -q.w, q.w)
+        }
+    }
+    let least = [f.rig.height * 1e-6; 8]
+    loop g in 0..groups {
+        let o = &f.poses[0].joints[g]
+        var (turn, place, size) = (false, false, false)
+        loop i in 1..f.poses.len {
+            let p = &f.poses[i].joints[g]
+            loop c in 0..3 {
+                if !math.all(math.le(math.abs(p.at[c] - o.at[c]), least)) { place = true }
+                if !math.all(math.le(math.abs(p.size[c] - o.size[c]), 1e-6)) { size = true }
+            }
+            let (x, y, z, w) = (p.turn.x - o.turn.x, p.turn.y - o.turn.y, p.turn.z - o.turn.z, p.turn.w - o.turn.w)
+            if !math.all(math.le(x * x + y * y + (z * z + w * w), 1e-10)) { turn = true }
+        }
+        if !(turn || place || size) { continue }
+        let moves = if size { clip.Moves.All } else if place { clip.Moves.TurnPlace } else { clip.Moves.Turn }
+        rows[n] = clip.Row { group: g as i32, at: wide as i32, range: ranges as i32, moves }
+        n += 1
+        wide += match moves { Turn => 32 TurnPlace => 56 All => 80 }
+        ranges += match moves { Turn => 0 TurnPlace => 1 All => 2 }
+    }
+    let range = rig.many(a, ranges, clip.Range { base: [[0.0; 8]; 3], step: [[0.0; 8]; 3] })
+    let frames = rig.many[i16](a, f.poses.len * wide, 0)
+    loop row in rows[0..n] {
+        let to = frames[row.at as i64..]
+        let g = row.group as i64
+        loop i in 0..f.poses.len {
+            let q = &f.poses[i].joints[g].turn
+            loop l in 0..8 {
+                to[i * wide + l] = small(q.x[l] * 32767.0)
+                to[i * wide + 8 + l] = small(q.y[l] * 32767.0)
+                to[i * wide + 16 + l] = small(q.z[l] * 32767.0)
+                to[i * wide + 24 + l] = small(q.w[l] * 32767.0)
+            }
+        }
+        if row.moves == clip.Moves.Turn { continue }
+        loop c in 0..3 { pack(f, g, c, false, to[32 + c * 8..], wide, &range[row.range as i64]) }
+        if row.moves == clip.Moves.TurnPlace { continue }
+        loop c in 0..3 { pack(f, g, c, true, to[56 + c * 8..], wide, &range[row.range as i64 + 1]) }
+    }
+    let still = rig.eights(a, groups)
+    rig.copy(still, f.poses[0].joints)
+
+    let gone = rig.many[f32](a, f.way.len, 0.0)
+    loop i in 1..f.way.len { gone[i] = gone[i - 1] + math.distance(f.way[i].at, f.way[i - 1].at) }
+    return clip.Clip {
+        name: rig.kept_text(a, f.name), rig: f.rig.id, long: f.long, count: f.poses.len as i32, loops: f.loops, rows: rows[0..n], still, quiet: rig.kept(a, f.quiet), ranges: range, frames, wide: wide as i32,
+        channels: clip.kept_lines(a, f.lines), markers: clip.kept_marks(a, f.markers), way: rig.kept(a, f.way), gone, cuts: rig.kept(a, f.cuts), memory,
+    }
+}
+
+// Counts the held keys that change within each frame's time to the next; of so many tracks that move.
+fn count_steps[T](all: []vec.Vec[track.Key[T]], long: f64, steps: []i32) -> i32 {
+    var moving = 0 as i32
+    loop i in 0..all.len {
+        let keys = all[i].slice()
+        if keys.len > 1 { moving += 1 }
+        loop n in 0..keys.len {
+            if n == 0 || keys[n - 1].way != track.Way.Hold { continue }
+            // The frame before the change.
+            let at = math.ceil(keys[n].time / long * steps.len as f64 - 1e-6) as i64 - 1
+            if at >= 0 && at < steps.len { steps[at] += 1 }
+        }
+    }
+    return moving
+}
+
+// How far the clip is from the keys, at the points between its frames too.
+fn measure(k: *Keys, c: *clip.Clip, how: *How, steps: []i32, alloc: mem.Allocator) -> (f64, f64, rig.Joint, f64) {
+    let (r, motion) = (k.rig, how.motion)
+    var p = pose.Pose.new(alloc, r)
+    var (want, have) = (pose.Model.new(alloc, r), pose.Model.new(alloc, r))
+    let arm = (if how.arm > 0.0 { how.arm } else { r.height as f64 / 50.0 }) as f32
+    var (worst, off, joint, when) = (0.0, 0.0, 0 as rig.Joint, 0.0)
+    let parts = math.max(1, (c.count as i64 - 1) * 4)
+    loop i in 0..parts + 1 {
+        // Where something is held and then changes, the change takes a frame, and that is no fault.
+        if c.count > 1 {
+            let f = math.min(i / 4, c.count as i64 - 2)
+            if steps[f] > 0 && i % 4 != 0 { continue }
+        }
+        let time = c.long * i as f64 / parts as f64
+        k.pose(time + NUDGE, &p)
+        p.to_model(r, &want)
+        c.pose(if i == parts && c.loops { c.long * (1.0 - 1e-12) } else { time }, &p)
+        p.to_model(r, &have)
+        let gone = c.gone_to(time)
+        let way = trs.Trs[f32] { at: gone.at as [3]f32, turn: Turn { x: gone.turn.x as f32, y: gone.turn.y as f32, z: gone.turn.z as f32, w: gone.turn.w as f32 }, size: [1.0; 3] }
+        loop j in 0..r.count() {
+            // What is over the joint whose way it is goes along with the whole.
+            if motion != null && motion.joint != j as rig.Joint && r.under(motion.joint, j as rig.Joint) { continue }
+            let (a, b) = (&want.at[j], &have.at[j])
+            var turned = 0.0 as f32
+            loop axis in 0..3 {
+                let long = math.norm(a[axis].xyz)
+                if long > 0.0 { turned = math.max(turned, math.distance(a[axis].xyz, way.turn.rotate(b[axis].xyz)) / long) }
+            }
+            let far = (math.distance(a[3].xyz, way.apply(b[3].xyz)) + arm * turned) as f64
+            let counted = far / if j < how.parts.len { how.parts[j] as f64 } else { 1.0 }
+            if counted > worst {
+                worst = counted
+                off = far
+                joint = j as rig.Joint
+                when = time
+            }
+        }
+    }
+    return (worst, off, joint, when)
+}
+
+// The least time between two keys of one thing.
+fn least_gap[T](all: []vec.Vec[track.Key[T]], least: f64) -> f64 {
+    var gap = least
+    loop i in 0..all.len {
+        let keys = all[i].slice()
+        loop n in 1..keys.len { if keys[n].time > keys[n - 1].time { gap = math.min(gap, keys[n].time - keys[n - 1].time) } }
+    }
+    return gap
+}
+// Whether every key is where a frame is. Files have times as `f32`, so a thousandth of a frame is let pass.
+fn all_on[T](all: []vec.Vec[track.Key[T]], rate: f64) -> bool {
+    loop i in 0..all.len {
+        loop key in all[i].slice() {
+            let at = key.time * rate
+            if math.abs(at - math.round(at)) > 1e-3 + at * 3e-7 { return false }
+        }
+    }
+    return true
+}
+// The rate to begin at: the keys' own, if they lie evenly, halved or doubled to be from 24 to 48. Not less, since what is held
+// and then changes takes a frame for it.
+fn first_rate(k: *Keys, long: f64) -> f64 {
+    let gap = least_gap(k.turns, least_gap(k.places, least_gap(k.sizes, least_gap(k.channels, math.INF))))
+    if !(gap < long * 1.5) { return 30.0 }
+    // Keys that were thinned are two and three frames apart and never one.
+    loop parts in 1..7 {
+        let rate = math.round(long * parts as f64 / gap) / long
+        if !(rate > 0.0) || rate > 1000.0 { break }
+        if !(all_on(k.turns, rate) && all_on(k.places, rate) && all_on(k.sizes, rate) && all_on(k.channels, rate)) { continue }
+        var first = rate
+        loop first >= 48.0 { first *= 0.5 }
+        loop first < 24.0 - 1e-6 { first *= 2.0 }
+        return first
+    }
+    return 30.0
+}
+
+/// The clip that these keys are, and how far it is from them. `alloc` holds the clip and, while it is made, all else.
+up fn Keys.clip(k: *Keys, how: How, alloc: mem.Allocator) -> Built ! clip.ClipErr {
+    try k.check()
+    if !(how.rate >= 0.0 && how.most > 0.0 && how.limit >= 0.0) || math.is_inf(how.rate) { return err(clip.ClipErr.Broken) }
+    let long = k.seconds()
+    let limit = if how.limit > 0.0 { how.limit } else { k.rig.height as f64 / 1700.0 }
+    var rate = if how.rate > 0.0 { how.rate } else { math.min(first_rate(k, long), how.most) }
+    var memory = mem.Arena.new(alloc)
+    defer memory.destroy()
+    loop {
+        memory.reset()
+        let a: mem.Allocator = &memory
+        let count = if long > 0.0 { math.max(2, math.ceil(long * rate - 1e-6) as i64 + 1) } else { 1 }
+        var m = pose.Model.new(a, k.rig)
+        var frames = frames_of(k, count, long, &how, &m, a)
+        let steps = rig.many[i32](a, count - 1, 0)
+        var moving = 0 as i32
+        if count > 1 { moving = count_steps(k.turns, long, steps) + count_steps(k.places, long, steps) + count_steps(k.sizes, long, steps) }
+        // Where all that moves changes at once, it is a cut.
+        let cuts = rig.many[i32](a, count, 0)
+        var n = 0
+        loop i, s in steps {
+            if s > 0 && s >= moving {
+                cuts[n] = i as i32
+                n += 1
+            }
+        }
+        frames.cuts = cuts[0..n]
+        var c = frames.lay(alloc)
+        let (worst, off, joint, time) = measure(k, &c, &how, steps, a)
+        if how.rate > 0.0 || worst <= limit || rate >= how.most || long == 0.0 { return ok(Built { clip: c, off, joint, time, near: worst <= limit }) }
+        c.free()
+        rate = math.min(rate * 2.0, how.most)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use std.hash
+test use kit.math.axes
+test use kit.anim.file.sanim
+
+test fn stand(x: f32, y: f32, z: f32) -> trs.Trs[f32] { return trs.Trs[f32] { at: [x, y, z], turn: quat.Quat.still[f32](), size: [1.0; 3] } }
+test fn about(x: f32, y: f32, z: f32, angle: f64) -> Turn { return quat.Quat.about([x, y, z], angle as f32) }
+
+// A walker of twelve joints: root, hips, two legs of three, spine, head, two arms.
+test fn walker() -> rig.Rig {
+    var b = rig.Builder.new(&testing.alloc, axes.HOME)
+    defer b.free()
+    let root = b.joint("root", -1, stand(0.0, 0.0, 0.0))
+    let hips = b.joint("hips", root, stand(0.0, 0.9, 0.0))
+    loop side in [-1.0 as f32, 1.0][..] {
+        let names = if side < 0.0 { ["leg_r", "shin_r", "foot_r"] } else { ["leg_l", "shin_l", "foot_l"] }
+        let leg = b.joint(names[0], hips, stand(side * 0.1, 0.0, 0.0))
+        let shin = b.joint(names[1], leg, stand(0.0, -0.42, 0.0))
+        _ = b.joint(names[2], shin, stand(0.0, -0.42, 0.0))
+    }
+    let spine = b.joint("spine", hips, stand(0.0, 0.3, 0.0))
+    _ = b.joint("head", spine, stand(0.0, 0.4, 0.0))
+    _ = b.joint("arm_r", spine, stand(-0.2, 0.3, 0.0))
+    _ = b.joint("arm_l", spine, stand(0.2, 0.3, 0.0))
+    _ = b.channel("smile", 0.0)
+    return b.finish(&testing.alloc) catch { panic("no rig") }
+}
+test fn joint(r: *rig.Rig, name: str) -> rig.Joint {
+    let j = r.find(name)
+    if j == null { panic("no joint") }
+    return j
+}
+
+// Walks a second: 1.4 metres ahead, turning by half a radian, its legs and arms swinging.
+test fn walk(r: *rig.Rig, of: str) -> Keys {
+    var k = Keys.new(&testing.alloc, r, "walk")
+    loop i in 0..9 {
+        let time = i as f64 / 8.0
+        let s = math.sin(time * math.TAU)
+        k.place(joint(r, of), track.Key[[3]f32] { time, value: [0.1 * time as f32, if of == "hips" { 0.9 + 0.02 * s as f32 } else { 0.0 }, 1.4 * time as f32], way: track.Way.Curve })
+        k.turn(joint(r, of), track.Key[Turn] { time, value: about(0.0, 1.0, 0.0, 0.5 * time), way: track.Way.Line })
+        k.turn(joint(r, "leg_l"), track.Key[Turn] { time, value: about(1.0, 0.0, 0.0, 0.6 * s) })
+        k.turn(joint(r, "leg_r"), track.Key[Turn] { time, value: about(1.0, 0.0, 0.0, -0.6 * s) })
+        k.turn(joint(r, "arm_r"), track.Key[Turn] { time, value: about(1.0, 0.0, 0.0, 0.4 * s) })
+    }
+    track.smooth(k.places[joint(r, of) as i64].slice(), false)
+    track.smooth(k.turns[joint(r, "leg_l") as i64].slice(), true)
+    track.smooth(k.turns[joint(r, "leg_r") as i64].slice(), true)
+    k.channel(0, track.Key[f32] { time: 0.2, value: 0.0 })
+    k.channel(0, track.Key[f32] { time: 0.7, value: 1.0 })
+    k.mark(marker.Marker { name: "left", at: 0.25 })
+    k.mark(marker.Marker { name: "right", at: 0.75 })
+    k.loops = true
+    return k
+}
+test fn built(k: *Keys, how: How) -> Built { return k.clip(how, &testing.alloc) catch { panic("no clip") } }
+
+test "a clip is as near to its keys as it says" {
+    var r = walker()
+    defer r.free()
+    var k = walk(&r, "root")
+    defer k.free()
+    var b = built(&k, How {})
+    defer b.clip.free()
+    let c = &b.clip
+    assert(b.off <= r.height as f64 / 1700.0 && c.rate() == 80.0 && c.long == 1.0)
+    c.check(&r) catch { assert(false) }
+    // One group of eight and one of four; only the first has a place that moves.
+    assert(c.rows.len == 2 && c.rows[0].moves == clip.Moves.TurnPlace && c.rows[1].moves == clip.Moves.Turn)
+    var (p, q) = (pose.Pose.new(&testing.alloc, &r), pose.Pose.new(&testing.alloc, &r))
+    defer p.free(&testing.alloc)
+    defer q.free(&testing.alloc)
+    loop i in 0..100 {
+        let time = i as f64 * 0.0099
+        c.pose(time, &p)
+        k.pose(time, &q)
+        loop j in 0..r.count() {
+            let (x, y) = (p.get(j as rig.Joint), q.get(j as rig.Joint))
+            assert(math.distance(x.at, y.at) < 3e-4 && x.turn.angle(y.turn) < 1e-2 && x.size == y.size)
+        }
+        assert(p.channels[0] == q.channels[0])
+        // Round again, the same bits.
+        c.pose(time + 0.0, &q)
+        loop j in 0..r.count() { assert(p.get(j as rig.Joint) == q.get(j as rig.Joint)) }
+    }
+    // Few enough joints worked, and the others are left.
+    p.rest(&r)
+    p.count = 8
+    c.pose(0.3, &p)
+    assert(p.get(8 as rig.Joint) == rig.one(r.rest, 8 as rig.Joint) && p.get(2 as rig.Joint) != rig.one(r.rest, 2 as rig.Joint))
+}
+
+test "the way of the whole is taken out, and put with the pose it is all there" {
+    var r = walker()
+    defer r.free()
+    loop of in ["root", "hips"][..] {
+        var k = walk(&r, of)
+        defer k.free()
+        var b = built(&k, How { motion: Motion { joint: joint(&r, of) } })
+        defer b.clip.free()
+        let c = &b.clip
+        assert(b.off < 1e-3 && math.abs(c.distance(1.0) - 1.4) < 0.02 && math.abs(c.speed() - 1.4) < 0.02)
+        var p = pose.Pose.new(&testing.alloc, &r)
+        defer p.free(&testing.alloc)
+        var (m, n) = (pose.Model.new(&testing.alloc, &r), pose.Model.new(&testing.alloc, &r))
+        defer m.free(&testing.alloc)
+        defer n.free(&testing.alloc)
+        loop i in 0..50 {
+            let time = i as f64 * 0.0199
+            c.pose(time, &p)
+            // Over one spot, and what is above the joint is not moved.
+            if of == "hips" { assert(p.get(0 as rig.Joint) == rig.one(r.rest, 0 as rig.Joint)) }
+            p.to_model(&r, &m)
+            let at = m.at[joint(&r, of) as i64][3]
+            assert(math.abs(at.x) < 1e-4 && math.abs(at.z) < 1e-4)
+            k.pose(time, &p)
+            p.to_model(&r, &n)
+            let way = c.gone_to(time)
+            loop j in 1..r.count() { assert(math.distance(way.apply(m.at[j][3].xyz as [3]f64), n.at[j][3].xyz as [3]f64) < 1e-3) }
+        }
+        // Small steps and one long one, over rounds, and back again.
+        var cursor = c.cursor()
+        var world = trs.Trs.still[f64]()
+        loop i in 0..70 { world = world.mul(c.motion(cursor.step(0.0371 * (1 + i % 3) as f64))) }
+        var once = c.cursor()
+        let whole = c.motion(once.step(cursor.time))
+        assert(math.distance(world.at, whole.at) < 1e-5 && world.turn.angle(whole.turn) < 1e-5)
+        once.speed = -1.0
+        let home = whole.mul(c.motion(once.step(once.time)))
+        assert(math.norm(home.at) < 1e-9 && c.rate() >= 30.0)
+        loop d in [0.0, 0.3, 1.0, 1.3][..] { assert(math.abs(c.distance(c.time_at(d)) - d) < 1e-6) }
+        assert(c.time_at(99.0) == 1.0)
+    }
+}
+
+test "held keys change within a frame, and a cut is no blend" {
+    var r = walker()
+    defer r.free()
+    var k = Keys.new(&testing.alloc, &r, "blink")
+    defer k.free()
+    loop i in 0..4 {
+        k.turn(3 as rig.Joint, track.Key[Turn] { time: i as f64 * 0.25, value: about(1.0, 0.0, 0.0, i as f64), way: track.Way.Hold })
+        k.place(1 as rig.Joint, track.Key[[3]f32] { time: i as f64 * 0.25, value: [i as f32, 0.0, 0.0], way: track.Way.Hold })
+    }
+    var b = built(&k, How { rate: 40.0 })
+    defer b.clip.free()
+    assert(b.clip.cuts.len == 3 && b.off < 1e-3)
+    var p = pose.Pose.new(&testing.alloc, &r)
+    defer p.free(&testing.alloc)
+    b.clip.pose(0.2499, &p)
+    assert(math.abs(p.get(1 as rig.Joint).at.x) < 1e-3)
+    b.clip.pose(0.2501, &p)
+    assert(math.abs(p.get(1 as rig.Joint).at.x - 1.0) < 1e-3 && p.get(3 as rig.Joint).turn.angle(about(1.0, 0.0, 0.0, 1.0)) < 1e-3)
+}
+
+test "frames lie on the keys where those lie evenly, thinned or not and in times of `f32`" {
+    var r = walker()
+    defer r.free()
+    let knee = joint(&r, "leg_l")
+    loop rate in [24.0, 48.0, 25.0, 12.0][..] {
+        var k = Keys.new(&testing.alloc, &r, "kick")
+        defer k.free()
+        // A leg thrown out by 34 degrees from one key to the next, and keys left out.
+        loop i in 0..25 {
+            if i % 5 == 1 || i % 7 == 2 { continue }
+            k.turn(knee, track.Key[Turn] { time: (i as f64 / rate) as f32 as f64, value: about(1.0, 0.0, 0.0, if i % 4 < 2 { 0.0 } else { 0.6 }) })
+        }
+        var b = built(&k, How {})
+        defer b.clip.free()
+        assert(b.near && b.off < 1e-3 && math.abs(b.clip.rate() - math.max(rate, 24.0)) < 1e-3)
+    }
+}
+
+test "what was played becomes a clip; and in another convention it is the same" {
+    var r = walker()
+    defer r.free()
+    var k = walk(&r, "root")
+    defer k.free()
+    var b = built(&k, How { motion: Motion { joint: 0 as rig.Joint } })
+    defer b.clip.free()
+    var p = pose.Pose.new(&testing.alloc, &r)
+    defer p.free(&testing.alloc)
+    var again = Keys.new(&testing.alloc, &r, "again")
+    defer again.free()
+    loop i in 0..31 {
+        b.clip.pose(math.min(i as f64 / 30.0, 1.0 - 1e-9), &p)
+        again.record(&p, i as f64 / 30.0)
+    }
+    var d = built(&again, How {})
+    defer d.clip.free()
+    assert(d.off < 1e-3)
+
+    var there = r.into(axes.UNREAL, &testing.alloc)
+    defer there.free()
+    var c = b.clip.into(&r, &there, &testing.alloc)
+    defer c.free()
+    c.check(&there) catch { assert(false) }
+    assert(!c.fits(&r))
+    let across = axes.change(axes.HOME, axes.UNREAL)
+    var q = pose.Pose.new(&testing.alloc, &there)
+    defer q.free(&testing.alloc)
+    loop i in 0..20 {
+        let time = i as f64 * 0.049
+        b.clip.pose(time, &p)
+        c.pose(time, &q)
+        loop j in 0..r.count() {
+            let (x, y) = (across.trs(p.get(j as rig.Joint)), q.get(j as rig.Joint))
+            assert(math.distance(x.at, y.at) < 1e-3 && x.turn == y.turn && x.size == y.size)
+        }
+        let (x, y) = (across.trs(b.clip.gone_to(time)), c.gone_to(time))
+        assert(math.distance(x.at, y.at) < 1e-4 && x.turn.angle(y.turn) < 1e-6)
+    }
+}
+
+test "what cannot be is refused, by joint and key" {
+    var r = walker()
+    defer r.free()
+    loop i in 0..5 {
+        var k = Keys.new(&testing.alloc, &r, "bad")
+        defer k.free()
+        k.turn(3 as rig.Joint, track.Key[Turn] { time: 0.5, value: about(1.0, 0.0, 0.0, 0.0) })
+        match i {
+            0 => { k.turn(3 as rig.Joint, track.Key[Turn] { time: 0.5, value: about(1.0, 0.0, 0.0, 0.0) }) }
+            1 => { k.place(3 as rig.Joint, track.Key[[3]f32] { time: -0.5, value: [0.0; 3] }) }
+            2 => { k.channel(0, track.Key[f32] { time: 0.0, value: math.NAN }) }
+            3 => { k.turn(3 as rig.Joint, track.Key[Turn] { time: 1.5, value: Turn { x: 0.0, y: 0.0, z: 0.0, w: 0.5 } }) }
+            _ => { k.mark(marker.Marker { name: "late", at: 0.6 }) }
+        }
+        var said = "none"
+        var which = 0
+        k.check() catch |e| { match e { BadKey(n, w) => { said = n which = w } BadMark(n) => { said = n } _ => {} } }
+        assert(said == ["shin_r", "shin_r", "smile", "shin_r", "late"][i] && which == [1, 0, 0, 1, 0][i])
+    }
+}
+
+test "a rig and its clip out of a file are what went in, and one made to deceive does no harm" {
+    var r = walker()
+    defer r.free()
+    var k = walk(&r, "root")
+    defer k.free()
+    var b = built(&k, How { motion: Motion { joint: 0 as rig.Joint } })
+    defer b.clip.free()
+    var w = sanim.Writer.new(&testing.alloc)
+    defer w.free()
+    r.save(&w, "walker")
+    b.clip.save(&w)
+    let file = w.finish()
+    var (p, q) = (pose.Pose.new(&testing.alloc, &r), pose.Pose.new(&testing.alloc, &r))
+    defer p.free(&testing.alloc)
+    defer q.free(&testing.alloc)
+    {
+        var box = sanim.open(file, &testing.alloc) catch { panic("not opened") }
+        defer box.free()
+        var s = rig.load(&box, "walker", &testing.alloc) catch { panic("no rig") }
+        defer s.free()
+        var c = clip.load(&box, "walk", &s, &testing.alloc) catch { panic("no clip") }
+        defer c.free()
+        assert(s.id == r.id && s.height == r.height && c.markers[1].name == "right")
+        loop i in 0..30 {
+            b.clip.pose(i as f64 * 0.033, &p)
+            c.pose(i as f64 * 0.033, &q)
+            loop j in 0..r.count() { assert(p.get(j as rig.Joint) == q.get(j as rig.Joint)) }
+            assert(p.channels[0] == q.channels[0] && b.clip.gone_to(i as f64 * 0.033) == c.gone_to(i as f64 * 0.033))
+        }
+    }
+    // A byte changed here and there, with the check made right again: refused, or good enough to be played.
+    var played = 0
+    loop i in 0..file.len / 7 {
+        let at = 40 + i * 7
+        if at >= file.len { break }
+        let was = file[at]
+        file[at] = was ^ [0xff as u8, 0x01, 0x80][i % 3]
+        (^file[8] as *u64).* = hash.xxhash64(file[16..], 0)
+        var box = sanim.open(file, &testing.alloc) catch {
+            file[at] = was
+            continue
+        }
+        var s = rig.load(&box, "walker", &testing.alloc) catch {
+            box.free()
+            file[at] = was
+            continue
+        }
+        var c = clip.load(&box, "walk", &s, &testing.alloc) catch {
+            s.free()
+            box.free()
+            file[at] = was
+            continue
+        }
+        if s.count() == r.count() && s.channels.len == r.channels.len {
+            c.pose(0.37, &p)
+            loop j in 0..s.count() { assert(p.get(j as rig.Joint).turn.angle(p.get(j as rig.Joint).turn) < 1e-2) }
+            _ = c.gone_to(0.4)
+            played += 1
+        }
+        c.free()
+        s.free()
+        box.free()
+        file[at] = was
+    }
+    assert(played > 0)
+}

@@ -1,0 +1,646 @@
+//! What hangs from a body and swings: hair, ears, tails, straps, the hem of a coat.
+//!
+//!     var s = try spring.Springs.new(alloc, &r, [spring.Strand { joints: ponytail[..], stiffness: [1.2 as f32][..] }][..], heads[..])
+//!     s.run(&b, stand, spring.How {}, dt)                      // each frame, last of the solvers
+//!
+//! **A strand is joints one after another**, each bone of which swings about the one before: it is drawn back to where the pose
+//! has it, falls, is slowed, and stays out of colliders. The names and what they mean are those of VRM's spring bones, so
+//! numbers from such a file look here as they do there. The last joint only says where the last bone ends, unless `tip` gives
+//! it an end of its own.
+//!
+//! **A frame is one step**, and a long one is several, none over a sixtieth of a second. How much speed is lost and gained in a
+//! step follows its length, so that at any frame rate it comes to nearly the same, and at 60 to just what VRM says. All is kept
+//! in the character's own space, so it is as exact far out in a world as in the middle, and grows with the character.
+//!
+//! What a pose does with the joints is kept: the strand swings about that. It is not cloth, and strands do not meet.
+
+use std.math
+use std.mem
+use std.vec
+use kit.math.quat
+use kit.math.trs
+use kit.anim.pose
+use kit.anim.rig
+use kit.anim.solve
+use kit.anim.solve.limit
+
+/// Something that strands do not go through, on a joint, in that joint's own axes and lengths; with -1 for the joint, in the
+/// model. A ball about `at`; with `to`, all that is as near to the line from `at` to there; with `normal`, all behind the
+/// plane through `at`. `inside` turns a ball or a line about: strands stay in it.
+up type Collider = { joint: rig.Joint = -1 as rig.Joint, at: [3]f32 = [0.0; 3], to: ?[3]f32 = null, normal: ?[3]f32 = null, radius: f32 = 0.0, inside: bool = false }
+
+let ONE = [1.0 as f32]
+let NONE = [0.0 as f32]
+let SOME = [0.4 as f32]
+
+/// Where a list has one number it is for all of its bones; else it has one for each, and the last goes on.
+up type Strand = {
+    /// From the joint that swings first to the one at the end, each somewhere under the one before.
+    joints: []rig.Joint,
+    /// Where the last joint ends, in its own axes: then it swings too. An earring has one joint and a tip.
+    tip: ?[3]f32 = null,
+    /// How strongly it is drawn to where the pose has it, and how strongly it is pulled `down`: how much speed it gains in each
+    /// sixtieth of a second, in metres a second.
+    stiffness: []f32 = ONE[..],
+    gravity: []f32 = NONE[..],
+    /// How much of its speed it loses in each sixtieth of a second, from 0 to 1.
+    drag: []f32 = SOME[..],
+    /// How thick it is for colliders, in the rig's lengths.
+    radius: []f32 = NONE[..],
+    /// Which way it is pulled, in the world; null for down.
+    down: ?[3]f32 = null,
+    /// Which joint it swings in, -1 for the world: what that does moves the strand along and does not swing it.
+    center: rig.Joint = -1 as rig.Joint,
+    /// Which colliders it meets, by their numbers.
+    against: []i32,
+    weight: f32 = 1.0,
+}
+
+up type How = {
+    /// How long a step may be, in seconds, and how many there may be in a frame: of a longer one the rest is left out.
+    step: f64 = 1.0 / 60.0,
+    most: i64 = 4,
+    /// A character that has gone further than this in one frame was put there, in metres; or has turned further, in radians.
+    /// Its strands are then taken along as they are. `reset` lays them to rest.
+    leap: f64 = 1.5,
+    turned: f64 = 1.5,
+    /// Blows all along, in the world, as `gravity` pulls.
+    wind: [3]f32 = [0.0; 3],
+}
+
+// One bone: from `joint` to `end`, or to `tip` in its axes where that is -1. What it remembers is in the model, as the
+// character stood when it was last run.
+type Bone = {
+    joint: rig.Joint,
+    end: rig.Joint,
+    tip: [3]f32,
+    stiffness: f32,
+    gravity: f32,
+    keep: f32,
+    radius: f32,
+    // Where its end is, and how fast it goes, a second.
+    tail: [3]f32 = [0.0; 3],
+    speed: [3]f32 = [0.0; 3],
+    // Of the step that is being taken: how much speed is kept, and what of a pull is gained.
+    kept: f32 = 1.0,
+    gain: f32 = 0.0,
+    // Where the pose had it, from its beginning: in the last frame and in this.
+    was: [3]f32 = [0.0; 3],
+    is: [3]f32 = [0.0; 3],
+    long: f32 = 0.0,
+}
+
+// A strand as it runs. `head` is where it began in the last frame.
+type Swing = { bones: []Bone, down: ?[3]f32, center: rig.Joint, against: []i32, begun: bool = false, head: [3]f32 = [0.0; 3], at: [3]f32 = [0.0; 3], turn: quat.Quat[f32] = quat.Quat[f32] { x: 0.0, y: 0.0, z: 0.0, w: 1.0 } }
+
+// A collider in the model.
+type Thing = { a: [3]f32, b: [3]f32, radius: f32, plane: bool, inside: bool }
+
+up type Springs = {
+    colliders: []Collider,
+    /// For each strand how much of what it does is shown: 0 leaves it to the pose, costs nothing and forgets.
+    weights: []f32,
+    /// For each joint how far it may turn, null for as far as it likes.
+    limits: []?limit.Limit,
+    // The rest is kept between frames.
+    swings: []Swing,
+    things: []Thing,
+    stand: trs.Trs[f64],
+    begun: bool = false,
+    memory: *mem.Arena,
+}
+
+up fn Springs.free(s: *Springs) { rig.disown(s.memory) }
+
+/// Strands on a rig. Those that stand on others come after them.
+up fn Springs.new(alloc: mem.Allocator, r: *rig.Rig, strands: []Strand, colliders: []Collider) -> Springs ! solve.SolveErr {
+    let nobody: ?limit.Limit = null
+    loop c in colliders { if c.joint as i64 != -1 && !solve.has(r, c.joint) { return err(solve.SolveErr.NotUnder("")) } }
+    loop x in strands {
+        if x.joints.len < (if x.tip != null { 1 } else { 2 }) || x.stiffness.len == 0 || x.gravity.len == 0 || x.drag.len == 0 || x.radius.len == 0 { return err(solve.SolveErr.Uneven) }
+        loop i, j in x.joints {
+            if !solve.has(r, j) { return err(solve.SolveErr.NotUnder("")) }
+            if i > 0 && (j == x.joints[i - 1] || !r.under(j, x.joints[i - 1])) { return err(solve.SolveErr.NotUnder(r.names[j as i64])) }
+        }
+        if x.center as i64 != -1 && !solve.has(r, x.center) { return err(solve.SolveErr.NotUnder("")) }
+        loop i in x.against { if i as i64 < 0 || i as i64 >= colliders.len { return err(solve.SolveErr.Uneven) } }
+    }
+    let m = rig.own(alloc)
+    let swings = mem.alloc_array[Swing](m, math.max(strands.len, 1))
+    let weights = rig.many(m, strands.len, 1.0 as f32)
+    let of = fn(all: []f32, i: i64) -> f32 { return all[math.min(i, all.len - 1)] }
+    loop k in 0..strands.len {
+        let x = &strands[k]
+        let tip = x.tip
+        let n = if tip != null { x.joints.len } else { x.joints.len - 1 }
+        let bones = mem.alloc_array[Bone](m, n)
+        loop i in 0..n {
+            bones[i] = Bone { joint: x.joints[i], end: if i + 1 < x.joints.len { x.joints[i + 1] } else { -1 as rig.Joint }, tip: if tip != null { tip } else { [0.0; 3] }, stiffness: of(x.stiffness, i), gravity: of(x.gravity, i), keep: 1.0 - math.clamp(of(x.drag, i), 0.0, 1.0), radius: of(x.radius, i) }
+        }
+        var down: ?[3]f32 = null
+        let given = x.down
+        if given != null { down = solve.way(given) } else { down = -r.axes.above.unit[f32]() }
+        swings[k] = Swing { bones: bones[0..n], down, center: x.center, against: rig.kept(m, x.against) }
+        weights[k] = x.weight
+    }
+    return ok(Springs {
+        colliders: rig.kept(m, colliders), weights, limits: rig.many(m, r.count(), nobody), swings: swings[0..strands.len],
+        things: mem.alloc_array[Thing](m, math.max(colliders.len, 1))[0..colliders.len], stand: trs.Trs.still[f64](), memory: m,
+    })
+}
+
+/// The strands that everything under `root` makes, each to the end of a branch, all as `like` is: hair that is many joints.
+up fn under(alloc: mem.Allocator, r: *rig.Rig, root: rig.Joint, like: Strand) -> []Strand {
+    let scratch = rig.own(alloc)
+    defer rig.disown(scratch)
+    let n = r.count()
+    let gone = rig.many(scratch, n, false)
+    var all = vec.Vec.new[Strand](scratch)
+    var joints = vec.Vec.new[rig.Joint](scratch)
+    joints.push(root)
+    // From the front, so that what stands on a strand comes after it.
+    loop i in root as i64 + 1..n + 1 {
+        if i < n && (gone[i] || !r.under(i as rig.Joint, root)) { continue }
+        // On by first children to an end.
+        var at = i
+        loop at < n {
+            joints.push(at as rig.Joint)
+            gone[at] = true
+            var next = at + 1
+            loop next < n && r.parent[next] as i64 != at { next += 1 }
+            at = next
+        }
+        if joints.len > 1 || like.tip != null && joints.len > 0 {
+            var x = like
+            x.joints = rig.kept(alloc, joints.slice())
+            all.push(x)
+        }
+        joints.clear()
+    }
+    return rig.kept(alloc, all.slice())
+}
+
+/// Forgets how they swung: the next step begins with them where the pose has them.
+up fn Springs.reset(s: *Springs) {
+    s.begun = false
+    loop i in 0..s.swings.len { s.swings[i].begun = false }
+}
+
+// Where a bone ends.
+fn end_of(b: *solve.Body, x: *Bone) -> [3]f32 {
+    if x.end as i64 >= 0 { return b.at(x.end) }
+    let m = &b.model.at[x.joint as i64]
+    return m[0].xyz * x.tip.x + m[1].xyz * x.tip.y + m[2].xyz * x.tip.z + m[3].xyz
+}
+
+// Where the colliders are now.
+fn put_things(s: *Springs, b: *solve.Body) {
+    loop i in 0..s.colliders.len {
+        let c = &s.colliders[i]
+        let j = c.joint as i64
+        let m = if j < 0 { math.identity[f32, 4]() } else { b.model.at[j] }
+        let place = fn(m: *[4][4]f32, p: [3]f32) -> [3]f32 { return m[0].xyz * p.x + m[1].xyz * p.y + m[2].xyz * p.z + m[3].xyz }
+        let a = place(&m, c.at)
+        let (to, normal) = (c.to, c.normal)
+        var (other, plane) = (a, false)
+        if to != null { other = place(&m, to) }
+        if normal != null {
+            // Square to what lies in the plane, which a scale does not keep.
+            let (x, y, z) = (m[0].xyz, m[1].xyz, m[2].xyz)
+            let flip: f32 = if math.dot(x, math.cross(y, z)) < 0.0 { -1.0 } else { 1.0 }
+            let n = solve.way((math.cross(y, z) * normal.x + math.cross(z, x) * normal.y + math.cross(x, y) * normal.z) * flip)
+            if n != null {
+                other = n
+                plane = true
+            }
+        }
+        s.things[i] = Thing { a, b: other, radius: c.radius * math.norm(m[0].xyz), plane, inside: c.inside }
+    }
+}
+
+// How far and which way a ball is to go to be out of a thing, or stay in it.
+fn pushed(t: *Thing, p: [3]f32, radius: f32) -> [3]f32 {
+    if t.plane {
+        let high = math.dot(p - t.a, t.b) - radius
+        return if high < 0.0 { t.b * -high } else { [0.0; 3] }
+    }
+    let line = t.b - t.a
+    let long = math.dot(line, line)
+    let v = p - t.a - (if long > 0.0 { line * math.clamp(math.dot(p - t.a, line) / long, 0.0, 1.0) } else { [0.0 as f32; 3] })
+    let far = math.norm(v)
+    if t.inside {
+        let more = far + radius - t.radius
+        return if more > 0.0 && far > 0.0 { v * (-math.min(more, far) / far) } else { [0.0; 3] }
+    }
+    let less = t.radius + radius - far
+    return if less > 0.0 && far > 0.0 { v * (less / far) } else { [0.0; 3] }
+}
+
+/// Which bone of a strand is deepest in what it meets, as the pose has it, by its joint, and how deep: for a rig that is being
+/// made. -1 and 0 where none is in anything.
+up fn Springs.deepest(s: *Springs, b: *solve.Body, strand: i64) -> (rig.Joint, f32) {
+    put_things(s, b)
+    var (which, most) = (-1 as rig.Joint, 0.0 as f32)
+    let w = &s.swings[strand]
+    loop i in 0..w.bones.len {
+        let x = &w.bones[i]
+        loop a in w.against {
+            let far = math.norm(pushed(&s.things[a], end_of(b, x), x.radius))
+            if far > most {
+                which = x.joint
+                most = far
+            }
+        }
+    }
+    return (which, most)
+}
+/// Whether a strand turns this joint.
+up fn Springs.turns(s: *Springs, strand: i64, j: rig.Joint) -> bool {
+    let w = &s.swings[strand]
+    loop i in 0..w.bones.len { if w.bones[i].joint == j { return true } }
+    return false
+}
+
+// What was, as it is seen from where the character stands now.
+fn carry(w: *Swing, m: *[4][3]f32) {
+    let turn = fn(m: *[4][3]f32, v: [3]f32) -> [3]f32 { return m[0] * v.x + m[1] * v.y + m[2] * v.z }
+    w.head = turn(m, w.head) + m[3]
+    loop i in 0..w.bones.len {
+        let x = &w.bones[i]
+        x.tail = turn(m, x.tail) + m[3]
+        x.speed = turn(m, x.speed)
+        x.was = turn(m, x.was)
+    }
+}
+
+// Turns a bone no further than its joint may: the turn of all that the swing has done down to it.
+fn limited(s: *Springs, b: *solve.Body, x: *Bone, before: quat.Quat[f32], by: quat.Quat[f32]) -> quat.Quat[f32] {
+    let j = x.joint as i64
+    let l = s.limits[j]
+    if l == null { return by }
+    let p = b.rig.parent[j] as i64
+    let above = if p < 0 { quat.Quat.still[f32]() } else { before.mul(b.model.turn[p]) }
+    let own = (&(l as limit.Limit)).clamp(b.model.turn_under(b.rig, x.joint, above, by.mul(b.model.turn[j])))
+    let there = above.mul(if p >= 0 && b.model.mirrored { pose.mirrored(own, b.model.flips[p]) } else { own })
+    return there.mul(b.model.turn[j].conj()).normalize()
+}
+
+/// Runs them all, `dt` seconds after the last time. `stand` is how the character stands in the world, in lengths and axes of
+/// the rig's; in a ship or a train, in that, if its going is not to be felt.
+up fn Springs.run(s: *Springs, b: *solve.Body, stand: trs.Trs[f64], how: How, dt: f64) {
+    if s.swings.len == 0 || !(dt >= 0.0) || !math.all(math.is_finite(stand.at)) { return }
+    var n = math.max(math.ceil(dt / how.step - 1e-6), 0.0) as i64
+    var h = if n > 0 { dt / n as f64 } else { 0.0 }
+    if n > how.most {
+        n = how.most
+        h = how.step
+    }
+    let sixtieths = (h * 60.0) as f32
+
+    // How the character went since: everything that is remembered goes the other way.
+    var (moved, went) = (math.identity[f32, 4](), [[1.0 as f32, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0; 3]])
+    let old = s.stand
+    let far = math.distance(stand.at, old.at) / b.rig.axes.metre
+    let same = !s.begun || far > how.leap || stand.turn.angle(old.turn) > how.turned || stand.at == old.at && stand.size == old.size && math.abs(stand.turn.dot(old.turn)) > 1.0 - 1e-14
+    if !same {
+        let from = stand.undo(old.at)
+        loop k in 0..3 { went[k] = (stand.undo(old.apply([if k == 0 { 1.0 } else { 0.0 }, if k == 1 { 1.0 } else { 0.0 }, if k == 2 { 1.0 } else { 0.0 }])) - from) as [3]f32 }
+        went[3] = from as [3]f32
+    }
+    s.stand = stand
+    s.begun = true
+    let inward = stand.turn.conj()
+    let wind = inward.rotate(how.wind as [3]f64) as [3]f32
+    put_things(s, b)
+
+    loop k in 0..s.swings.len {
+        let w = &s.swings[k]
+        let much = math.clamp(s.weights[k], 0.0, 1.0)
+        if !(much > 0.0) {
+            w.begun = false
+            continue
+        }
+        let head = b.at(w.bones[0].joint)
+        loop i in 0..w.bones.len {
+            let x = &w.bones[i]
+            x.is = end_of(b, x) - b.at(x.joint)
+            x.long = math.norm(x.is)
+        }
+        let c = w.center
+        if !w.begun {
+            w.begun = true
+            w.head = head
+            loop i in 0..w.bones.len {
+                let x = &w.bones[i]
+                x.tail = end_of(b, x)
+                x.speed = [0.0; 3]
+                x.was = x.is
+            }
+        } else if c as i64 >= 0 {
+            // Seen from the joint it swings in, nothing went.
+            let by = b.turn_of(c).mul(w.turn.conj())
+            let m = by.to_matrix()
+            var along = [m[0], m[1], m[2], b.at(c) - by.rotate(w.at)]
+            carry(w, &along)
+        } else if !same { carry(w, &went) }
+        if c as i64 >= 0 {
+            w.at = b.at(c)
+            w.turn = b.turn_of(c)
+        }
+
+        let given = w.down
+        var pull = wind
+        let down: [3]f32 = if given != null { inward.rotate(given as [3]f64) as [3]f32 } else { [0.0; 3] }
+        // In a sixtieth `keep` of the speed stays and a sixtieth of the pull comes to it. In a step of another length, what
+        // makes so many of them one after another the same.
+        loop i in 0..w.bones.len {
+            let x = &w.bones[i]
+            x.kept = if math.abs(sixtieths - 1.0) < 1e-4 { x.keep } else { math.pow(x.keep, sixtieths) }
+            x.gain = b.rig.axes.metre as f32 * (if x.keep < 1.0 { (1.0 - x.kept) / (1.0 - x.keep) } else { sixtieths })
+        }
+        loop step in 0..n {
+            // Where the pose has it goes evenly over the frame.
+            let t = (step + 1) as f32 / n as f32
+            var (q, at) = (quat.Quat.still[f32](), w.head + (head - w.head) * t)
+            loop i in 0..w.bones.len {
+                let x = &w.bones[i]
+                let to = q.rotate(x.was + (x.is - x.was) * t)
+                let long = math.norm(to)
+                if !(long > 0.0) { continue }
+                let rest = to / long
+                var next = x.tail + (x.speed * x.kept + (rest * x.stiffness + down * x.gravity + pull) * x.gain) * h as f32
+                var way = solve.way(next - at)
+                next = at + (if way != null { way } else { rest }) * x.long
+                loop a in w.against {
+                    let out = pushed(&s.things[a], next, x.radius)
+                    if out == [0.0 as f32; 3] { continue }
+                    way = solve.way(next + out - at)
+                    if way != null { next = at + way * x.long }
+                }
+                var off = next - at
+                var by = quat.Quat.between(rest, off / math.max(x.long, 1e-12)).mul(q)
+                if s.limits[x.joint as i64] != null {
+                    by = limited(s, b, x, q, by)
+                    off = by.rotate(x.was + (x.is - x.was) * t) * (x.long / long)
+                    next = at + off
+                }
+                x.speed = (next - x.tail) / h as f32
+                x.tail = next
+                q = by
+                at = next
+            }
+        }
+        // Put on the joints of the pose.
+        var q = quat.Quat.still[f32]()
+        var at = head
+        loop i in 0..w.bones.len {
+            let x = &w.bones[i]
+            x.was = x.is
+            let rest = solve.way(q.rotate(x.is))
+            if rest == null { continue }
+            var to = solve.way(x.tail - at)
+            at = x.tail
+            if to != null && much < 1.0 { to = solve.way(rest * (1.0 - much) + to * much) }
+            let by = if to != null { quat.Quat.between(rest, to).mul(q) } else { q }
+            let p = b.rig.parent[x.joint as i64] as i64
+            let above = if p < 0 { quat.Quat.still[f32]() } else { q.mul(b.model.turn[p]) }
+            rig.put_turn(b.pose.joints, x.joint, b.model.turn_under(b.rig, x.joint, above, by.mul(b.model.turn[x.joint as i64]).normalize()))
+            q = by
+        }
+        w.head = head
+        b.model.refresh(b.rig, b.pose, w.bones[0].joint)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test use std.rand
+test use std.fmt
+test use std.testing
+test use kit.math.axes
+test use kit.tests.anim_stage as stage
+
+// Joints 1 to 6 of a chain, and nothing they meet.
+test let HAIR = [1 as rig.Joint, 2 as rig.Joint, 3 as rig.Joint, 4 as rig.Joint, 5 as rig.Joint, 6 as rig.Joint]
+test let NOTHING = [0 as i32]
+test fn hair(stiffness: []f32, gravity: []f32, against: []i32) -> Strand { return Strand { joints: HAIR[..], stiffness, gravity, against } }
+test fn refused(r: *rig.Rig, strand: Strand, colliders: []Collider) -> bool {
+    var x = Springs.new(&testing.alloc, r, [strand][..], colliders) catch { return true }
+    x.free()
+    return false
+}
+// How the character stands after `t` seconds of running about.
+test fn about(t: f64) -> trs.Trs[f64] {
+    return trs.Trs[f64] { at: [1000.0 + math.sin(t * 3.0) * 0.8, 0.1 * math.sin(t * 9.0), math.cos(t * 2.0)], turn: quat.Quat.exp([0.0, math.sin(t * 2.5), 0.0]), size: [1.0; 3] }
+}
+
+test "it goes as VRM says, worked out plainly in the world" {
+    var s = stage.Stage.chain(&testing.alloc, 6, [1.0; 3])
+    defer s.free()
+    var b = s.body()
+    var x = try Springs.new(&testing.alloc, &s.rig, [hair([1.3 as f32, 0.7][..], [0.4 as f32][..], NOTHING[..])][..], [Collider { joint: 0 as rig.Joint, at: [0.25, 0.75, 0.05], radius: 0.12 }][..])
+    defer x.free()
+    var (tail, before) = ([[0.0; 3]; 5], [[0.0; 3]; 5])
+    var hit = false
+    loop frame in 0..240 {
+        let stand = about(frame as f64 / 60.0)
+        s.pose.rest(&s.rig)
+        s.pose.set(1 as rig.Joint, trs.Trs[f32] { at: s.pose.get(1 as rig.Joint).at, turn: quat.Quat.exp([math.sin(frame as f32 * 0.1) * 0.3, 0.0, 0.0]), size: [1.0; 3] })
+        b.renew()
+        // The formula of the standard, from the pose without springs, everything in the world.
+        let ball = stand.apply(s.out(1 as rig.Joint, [0.25, 0.75, 0.05]) as [3]f64)
+        var (q, at) = (quat.Quat.still[f64](), stand.apply(b.at(1 as rig.Joint) as [3]f64))
+        loop i in 0..5 {
+            let bone = stand.turn.rotate((b.at(HAIR[i + 1]) - b.at(HAIR[i])) as [3]f64)
+            if frame == 0 {
+                tail[i] = stand.apply(b.at(HAIR[i + 1]) as [3]f64)
+                before[i] = tail[i]
+            }
+            let long = math.norm(bone)
+            let rest = q.rotate(bone) / long
+            var next = tail[i] + (tail[i] - before[i]) * 0.6 + rest * ((if i == 0 { 1.3 } else { 0.7 }) / 60.0) + [0.0, -0.4 / 60.0, 0.0]
+            next = at + math.normalize(next - at) * long
+            if math.distance(next, ball) < 0.12 {
+                hit = true
+                next = ball + math.normalize(next - ball) * 0.12
+                next = at + math.normalize(next - at) * long
+            }
+            before[i] = tail[i]
+            tail[i] = next
+            q = quat.Quat.between(rest, (next - at) / long).mul(q)
+            at = next
+        }
+        x.run(&b, stand, How {}, 1.0 / 60.0)
+        loop i in 0..5 { assert(math.distance(stand.apply(b.at(HAIR[i + 1]) as [3]f64), tail[i]) < 2e-4) }
+    }
+    assert(hit)
+}
+
+test "at any frame rate it comes to the same, and it never is in what it meets" {
+    let at_rate = fn(rate: f64, meets: i64, out: *[3][3]f32) {
+        var s = stage.Stage.chain(&testing.alloc, 6, [1.0; 3])
+        defer s.free()
+        var b = s.body()
+        let all = [0 as i32, 1, 2]
+        let things = [
+            Collider { joint: 0 as rig.Joint, at: [0.3, 0.8, 0.1], radius: 0.1 }, Collider { at: [-0.5, 0.35, 0.6], to: [0.6, 0.35, 0.6], radius: 0.05 },
+            Collider { at: [0.0, 0.2, 0.0], normal: [0.0, 1.0, 0.0] },
+        ]
+        var strand = hair([0.5 as f32][..], [2.0 as f32][..], all[0..meets])
+        strand.radius = [0.01 as f32][..]
+        var x = Springs.new(&testing.alloc, &s.rig, [strand][..], things[..]) catch { unreachable() }
+        defer x.free()
+        var (t, seen) = (0.0, 0)
+        loop t < 3.0 {
+            t += 1.0 / rate
+            s.pose.rest(&s.rig)
+            b.renew()
+            x.run(&b, about(t), How {}, 1.0 / rate)
+            loop i in 1..6 {
+                let p = b.at(HAIR[i])
+                assert(math.all(math.is_finite(p)))
+                loop k in 0..meets { assert(t < 0.5 || math.norm(pushed(&x.things[k], p, 0.01)) < 0.02) }
+            }
+            // Its lengths are kept, whatever it does.
+            loop i in 0..5 { assert(math.abs(math.distance(b.at(HAIR[i]), b.at(HAIR[i + 1])) - 0.1) < 1e-4) }
+            if seen < 3 && t >= seen as f64 + 1.0 - 1e-9 {
+                out[seen] = b.at(6 as rig.Joint)
+                seen += 1
+            }
+        }
+        assert(seen == 3)
+    }
+    var (plain, other) = ([[0.0 as f32; 3]; 3], [[0.0 as f32; 3]; 3])
+    at_rate(60.0, 0, &plain)
+    loop rate in [30.0, 144.0, 240.0][..] {
+        at_rate(rate, 0, &other)
+        loop i in 0..3 { assert(math.distance(other[i], plain[i]) < 0.02) }
+        // What it lies on has no friction, so where it slides to is its own affair.
+        at_rate(rate, 3, &other)
+    }
+}
+
+test "a leap takes it along, a joint it swings in does, and what is mirrored swings as in a mirror" {
+    var s = stage.Stage.chain(&testing.alloc, 6, [1.0; 3])
+    defer s.free()
+    var b = s.body()
+    var x = try Springs.new(&testing.alloc, &s.rig, [hair([1.0 as f32][..], [1.0 as f32][..], NOTHING[0..0])][..], [Collider {}][0..0])
+    defer x.free()
+    var stand = trs.Trs.still[f64]()
+    let run = fn(s: *stage.Stage, b: *solve.Body, x: *Springs, stand: trs.Trs[f64]) -> [3]f32 {
+        s.pose.rest(&s.rig)
+        b.renew()
+        x.run(b, stand, How {}, 1.0 / 60.0)
+        return b.at(6 as rig.Joint)
+    }
+    loop _ in 0..300 { _ = run(&s, &b, &x, stand) }
+    let still = run(&s, &b, &x, stand)
+    stand.at = [500.0, 3.0, -20.0]
+    assert(math.distance(run(&s, &b, &x, stand), still) < 1e-4)
+    // A step is felt.
+    stand.at.x += 0.3
+    assert(math.distance(run(&s, &b, &x, stand), still) > 0.02)
+
+    // The hips go up and down; what swings in them knows nothing of it.
+    var own = hair([1.0 as f32][..], [1.0 as f32][..], NOTHING[0..0])
+    own.center = 0 as rig.Joint
+    var y = try Springs.new(&testing.alloc, &s.rig, [own][..], [Collider {}][0..0])
+    defer y.free()
+    var first = [0.0 as f32; 3]
+    loop i in 0..400 {
+        s.pose.rest(&s.rig)
+        var root = s.pose.get(0 as rig.Joint)
+        root.at.y += math.sin(i as f32) * 0.3
+        s.pose.set(0 as rig.Joint, root)
+        b.renew()
+        y.run(&b, trs.Trs.still[f64](), How {}, 1.0 / 60.0)
+        let from = b.at(6 as rig.Joint) - b.at(0 as rig.Joint)
+        if i == 300 { first = from }
+        if i > 300 { assert(math.distance(from, first) < 1e-3) }
+    }
+
+    // The same rig under a scale that turns x about.
+    var l = stage.Stage.chain(&testing.alloc, 6, [1.0; 3])
+    defer l.free()
+    var r = stage.Stage.chain(&testing.alloc, 6, [1.0; 3])
+    defer r.free()
+    var (lb, rb) = (l.body(), r.body())
+    var lx = try Springs.new(&testing.alloc, &l.rig, [hair([1.0 as f32][..], [1.0 as f32][..], NOTHING[0..0])][..], [Collider {}][0..0])
+    defer lx.free()
+    var rx = try Springs.new(&testing.alloc, &r.rig, [hair([1.0 as f32][..], [1.0 as f32][..], NOTHING[0..0])][..], [Collider {}][0..0])
+    defer rx.free()
+    loop i in 0..200 {
+        let t = i as f32 / 60.0
+        l.pose.rest(&l.rig)
+        r.pose.rest(&r.rig)
+        l.pose.set(0 as rig.Joint, trs.Trs[f32] { at: [0.0; 3], turn: quat.Quat.exp([0.0 as f32, math.sin(t * 4.0), 0.0]), size: [1.0; 3] })
+        r.pose.set(0 as rig.Joint, trs.Trs[f32] { at: [0.0; 3], turn: quat.Quat.exp([0.0 as f32, -math.sin(t * 4.0), 0.0]), size: [-1.0, 1.0, 1.0] })
+        lb.renew()
+        rb.renew()
+        lx.run(&lb, trs.Trs.still[f64](), How {}, 1.0 / 60.0)
+        rx.run(&rb, trs.Trs.still[f64](), How {}, 1.0 / 60.0)
+        let (p, q) = (lb.at(6 as rig.Joint), rb.at(6 as rig.Joint))
+        assert(math.distance(p, [-q.x, q.y, q.z]) < 1e-3)
+    }
+}
+
+test "limits hold, a weight of 0 leaves the pose, and what cannot be is refused" {
+    var s = stage.Stage.chain(&testing.alloc, 6, [1.0; 3])
+    defer s.free()
+    var b = s.body()
+    var x = try Springs.new(&testing.alloc, &s.rig, [hair([0.1 as f32][..], [3.0 as f32][..], NOTHING[0..0])][..], [Collider {}][0..0])
+    defer x.free()
+    loop j in HAIR[0..5] { x.limits[j as i64] = limit.Limit.cone(rig.one(s.rig.rest, j).turn, [0.0, 1.0, 0.0], 0.2, [-0.1, 0.1]) }
+    loop i in 0..200 {
+        s.pose.rest(&s.rig)
+        b.renew()
+        x.run(&b, about(i as f64 / 60.0), How {}, 1.0 / 60.0)
+        loop j in HAIR[0..5] { assert(s.pose.get(j).turn.angle(rig.one(s.rig.rest, j).turn) < 0.2 + 0.04) }
+    }
+    x.weights[0] = 0.0
+    s.pose.rest(&s.rig)
+    b.renew()
+    x.run(&b, about(4.0), How {}, 1.0 / 60.0)
+    loop j in HAIR[..] { assert(s.pose.get(j).turn == rig.one(s.rig.rest, j).turn) }
+
+    let bad = [2 as rig.Joint, 1 as rig.Joint]
+    var strand = hair([1.0 as f32][..], [1.0 as f32][..], NOTHING[..])
+    assert(refused(&s.rig, strand, [Collider {}][0..0]))
+    strand.joints = bad[..]
+    assert(refused(&s.rig, strand, [Collider {}][..]))
+}
+
+test "all that is under a joint makes a strand for each branch, and a tip swings by itself" {
+    let m = rig.own(&testing.alloc)
+    defer rig.disown(m)
+    var s = stage.Stage.person(&testing.alloc, 0, 1.0, 1.0, axes.HOME)
+    defer s.free()
+    let chest = s.rig.find("Chest")
+    if chest == null { panic("it is there") }
+    let all = under(m, &s.rig, chest, hair([1.0 as f32][..], [1.0 as f32][..], NOTHING[0..0]))
+    var said = fmt.StringBuilder.new(m)
+    loop x in all {
+        loop j in x.joints { fmt.write(&said, "{} ", s.rig.names[j as i64]) }
+        said.push_str("/ ")
+    }
+    assert(said.as_str() == "Chest Neck Head / LeftShoulder LeftArm LeftForeArm LeftHand / RightShoulder RightArm RightForeArm RightHand / ")
+
+    let pouch = s.rig.find("LeftPouch")
+    if pouch == null { panic("it is there") }
+    var one = hair([0.0 as f32][..], [1.0 as f32][..], NOTHING[0..0])
+    one.tip = [0.1, 0.0, 0.0]
+    let own = under(m, &s.rig, pouch, one)
+    assert(own.len == 1 && own[0].joints.len == 1)
+    var x = try Springs.new(&testing.alloc, &s.rig, own, [Collider {}][0..0])
+    defer x.free()
+    var b = s.body()
+    loop _ in 0..600 {
+        s.pose.rest(&s.rig)
+        b.renew()
+        x.run(&b, trs.Trs.still[f64](), How {}, 1.0 / 60.0)
+    }
+    // It hangs straight down.
+    assert(math.distance(b.turn_of(pouch).rotate([1.0 as f32, 0.0, 0.0]), [0.0, -1.0, 0.0]) < 1e-2)
+}
