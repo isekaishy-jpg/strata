@@ -7143,7 +7143,7 @@ fn test_cli_version_flag() {
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(stdout.trim(), format!("strata {}", env!("CARGO_PKG_VERSION")));
-    assert_eq!(env!("CARGO_PKG_VERSION"), "1.10.2");
+    assert_eq!(env!("CARGO_PKG_VERSION"), "1.10.3");
 }
 
 #[test]
@@ -18572,6 +18572,30 @@ fn test_pointers_are_never_null() {
         ("checked_already", "    let a: ?i64 = 3\n    if a == null { return 1 }\n    if a != null { return 2 }\n", "`a` was checked already: it holds a value here, so it is never null"),
     ] {
         let code = format!("up fn main() -> i64 {{\n{body}    return 0\n}}\n");
+        let msg = check_snippet_error(name, &code);
+        assert!(msg.contains(expected), "{name}: {msg}");
+    }
+    // A module-level `let` is narrowed by a check of it; a `var`, which any function may write, is not, nor is a
+    // field, nor one that a variable's check has the name of.
+    for (name, body, expected) in [
+        ("module_let_unchecked", "    let v = N + 1\n", "requires integer or float operands, found ?i64"),
+        ("module_let_wrong_way", "    if N == null { return want(N) }\n", "expected i64, found ?i64"),
+        ("module_let_or", "    if A == null || N != null { return want(N) }\n", "expected i64, found ?i64"),
+        ("module_let_other_check", "    if A != null { return want(N) }\n", "expected i64, found ?i64"),
+        ("module_let_after", "    if A != null { }\n    return want(A)\n", "expected i64, found ?i64"),
+        ("module_let_hidden", "    if A == null { return 1 }\n    let A: ?i64 = null\n    return want(A)\n", "expected i64, found ?i64"),
+        ("module_let_hiding", "    if true {\n        let N: ?i64 = 4\n        if N == null { return 1 }\n    }\n    return want(N)\n", "expected i64, found ?i64"),
+        ("module_let_deep", "    if D == null { return 1 }\n    return want(D)\n", "expected i64, found ?i64"),
+        ("module_let_field", "    if R.v == null { return 1 }\n    return want(R.v)\n", "expected i64, found ?i64"),
+        ("module_var", "    if G == null { return 1 }\n    return want(G)\n", "expected i64, found ?i64"),
+        ("module_let_twice", "    if A == null { return 1 }\n    if A == null { return 2 }\n", "`A` was checked already: it holds a value here, so it is never null"),
+        ("module_let_call", "    return F(1)\n", "it is a `?fn`; check it for `null` before calling it"),
+        ("module_var_call", "    return H(1)\n", "it is a `?fn`; take it into a `let` and check that for `null` before calling it"),
+        ("module_let_index", "    let c = S[0]\n", "which may be null; check it first (`if X == null { return }`)"),
+    ] {
+        let code = format!(
+            "type Rec = {{ v: ?i64 }}\nlet A: ?i64 = 5\nlet N: ?i64 = null\nlet D: ??i64 = 5\nlet R = Rec {{ v: 5 }}\nlet S: ?str = \"a\"\nvar G: ?i64 = 5\nlet F: ?fn(i64) -> i64 = null\nvar H: ?fn(i64) -> i64 = null\nfn want(x: i64) -> i64 {{ return x }}\nup fn main() -> i64 {{\n{body}    return 0\n}}\n"
+        );
         let msg = check_snippet_error(name, &code);
         assert!(msg.contains(expected), "{name}: {msg}");
     }

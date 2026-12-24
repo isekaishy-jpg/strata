@@ -1,0 +1,409 @@
+//! The last seconds of a sound that goes on, all channels, for as many as want to hear them, each at its own place: what a
+//! microphone keeps, and what the speakers played for the one who takes the echo out. One thread adds, any may read, and none
+//! waits.
+//!
+//!     var p = past.Past.new(alloc, 2, 48000)                  // two channels, at least so many frames
+//!     p.add(rows, n)                                          // or p.add(null, n): silence
+//!     if p.copy(at, n, out) { ... }                           // frames `at` to `at + n`, unless they are gone
+//!
+//!     var l = past.Late.new(alloc, 2, 48000, 0.02)
+//!     l.fill(&p, rows, n)                                     // the next, a little behind what comes in, for one with another clock
+//!
+//! Two that come in by clocks of their own are brought together by the times at which they came: `line` says when a frame was,
+//! and `Beside` reads what another heard at a time.
+
+use std.atomic
+use std.math
+use std.mem
+use std.time
+use block
+use resample
+
+/// When which frame came in, all but the unevenness taken away: frame `frame` at `ns`, by `std.time.now_ns`, and `each` for
+/// one.
+up type Line = { frame: f64, ns: f64, each: f64 }
+
+up type Past = {
+    alloc: mem.Allocator,
+    channels: i64,
+    // A row a channel, a power of two long. `written` frames came in so far, and up to `claimed` may be being written.
+    rows: [block.CHANNELS]^f32,
+    long: i64,
+    written: i64,
+    claimed: i64,
+    // When what came, and for how many seconds that has been watched. The others get it as bits, whole when `turn` is even and
+    // the same before and after.
+    now: Line,
+    turn: i64,
+    said: [3]i64,
+    sure: f64,
+    // By how much one comes too late or too early as a rule, in nanoseconds.
+    usual: f64,
+}
+up fn Line.at(l: Line, ns: f64) -> f64 { return l.frame + (ns - l.ns) / l.each }
+up fn Line.when(l: Line, frame: f64) -> f64 { return l.ns + (frame - l.frame) * l.each }
+
+/// `rate` is what it is said to be: what it is by the clock is found out.
+up fn Past.new(alloc: mem.Allocator, channels: i64, rate: i64, least: i64) -> Past {
+    var p = Past { alloc, channels, rows: [0 as ^f32; block.CHANNELS], long: 1024, written: 0, claimed: 0, now: Line { frame: 0.0, ns: 0.0, each: 1e9 / rate as f64 }, turn: 0, said: [0; 3], sure: 0.0, usual: 1e6 }
+    loop p.long < least { p.long *= 2 }
+    loop c in 0..channels {
+        p.rows[c] = mem.alloc_array[f32](alloc, p.long)
+        mem.zero_bytes(p.rows[c] as ^u8, p.long * 4)
+    }
+    return p
+}
+up fn Past.free(p: *Past) {
+    loop c in 0..p.channels { mem.free_array[f32](p.alloc, p.rows[c], p.long) }
+    p.channels = 0
+}
+/// How many frames there ever were.
+up fn Past.count(p: *Past) -> i64 { return atomic.load(&p.written, atomic.Order.SeqCst) }
+/// The first that is still there for a while: some that are there are about to go.
+up fn Past.first(p: *Past) -> i64 { return math.max(atomic.load(&p.claimed, atomic.Order.SeqCst) - p.long + p.long / 8, 0) }
+
+/// `n` frames from frame `at` on; false if they are not all still there.
+up fn Past.copy(p: *Past, at: i64, n: i64, out: []^f32) -> bool {
+    if at < atomic.load(&p.claimed, atomic.Order.SeqCst) - p.long || at < 0 || n > p.long { return false }
+    let from = at & (p.long - 1)
+    let first = math.min(n, p.long - from)
+    loop c in 0..out.len {
+        mem.copy_bytes(out[c] as ^u8, ^p.rows[c][from] as ^u8, first * 4)
+        mem.copy_bytes(^out[c][first] as ^u8, p.rows[c] as ^u8, (n - first) * 4)
+    }
+    // What was written meanwhile may be in it.
+    return at >= atomic.load(&p.claimed, atomic.Order.SeqCst) - p.long
+}
+/// Which frame came when; null in the first half a second. Any thread may ask.
+up fn Past.line(p: *Past) -> ?Line {
+    loop {
+        let turn = atomic.load(&p.turn, atomic.Order.SeqCst)
+        if turn == 0 { return null }
+        var bits: [3]i64 = [0; 3]
+        loop i in 0..3 { bits[i] = atomic.load(&p.said[i], atomic.Order.SeqCst) }
+        if (turn & 1) == 0 && turn == atomic.load(&p.turn, atomic.Order.SeqCst) { return (&bits as *Line).* }
+    }
+    return null
+}
+// The last of `n` frames came at `ns`. A loop of the second order, wide at first, and narrower the longer it goes on.
+fn Past.mark(p: *Past, n: i64, ns: f64) {
+    var l = p.now
+    let long = n as f64 * l.each * 1e-9
+    let should = l.when(p.written as f64)
+    var off = ns - should
+    // Nothing for a while, or a moment that is far away: it begins again.
+    if p.sure == 0.0 || math.abs(off) > 1e8 {
+        l.frame = p.written as f64
+        l.ns = ns
+        p.sure = 1e-9
+        if p.turn != 0 { atomic.store(&p.turn, 0, atomic.Order.SeqCst) }
+        p.now = l
+        return
+    }
+    // One that wakes much later than it does as a rule is not to pull at it.
+    if p.sure > 2.0 { off = math.clamp(off, -3.0 * p.usual, 3.0 * p.usual) }
+    p.usual += (math.abs(off) - p.usual) * math.min(long, 1.0)
+    p.sure += long
+    let much = math.min(math.TAU * math.clamp(1.0 / p.sure, 0.01, 1.0) * long, 0.5)
+    l.frame = p.written as f64
+    l.ns = should + 1.4142 * much * off
+    l.each += much * much * off / n as f64
+    p.now = l
+    if p.sure < 0.5 { return }
+    let was = p.turn
+    atomic.store(&p.turn, was + 1, atomic.Order.SeqCst)
+    let bits = (&l as *[3]i64).*
+    loop i in 0..3 { atomic.store(&p.said[i], bits[i], atomic.Order.SeqCst) }
+    atomic.store(&p.turn, was + 2, atomic.Order.SeqCst)
+}
+
+/// The same, for one who knows when the last of them came.
+up fn Past.add_at(p: *Past, from: ?[]^f32, n: i64, ns: i64) {
+    if n <= 0 { return }
+    let was = p.written
+    atomic.store(&p.claimed, was + n, atomic.Order.SeqCst)
+    // Of more than fits the last counts.
+    let skip = math.max(n - p.long, 0)
+    let at = (was + skip) & (p.long - 1)
+    let some = n - skip
+    let first = math.min(some, p.long - at)
+    loop c in 0..p.channels {
+        if from != null {
+            mem.copy_bytes(^p.rows[c][at] as ^u8, ^from[c][skip] as ^u8, first * 4)
+            mem.copy_bytes(p.rows[c] as ^u8, ^from[c][skip + first] as ^u8, (some - first) * 4)
+        } else {
+            mem.zero_bytes(^p.rows[c][at] as ^u8, first * 4)
+            mem.zero_bytes(p.rows[c] as ^u8, (some - first) * 4)
+        }
+    }
+    atomic.store(&p.written, was + n, atomic.Order.SeqCst)
+    p.mark(n, ns as f64)
+}
+/// `n` more frames, or silence, which came just now.
+up fn Past.add(p: *Past, from: ?[]^f32, n: i64) { p.add_at(from, n, time.now_ns()) }
+
+// ---------------------------------------------------------------------------
+// By another clock
+
+/// Reads what comes in a little behind it, for one who listens, and goes by the least bit faster or slower to stay there: two
+/// clocks are never quite alike, and in an hour that is a third of a second.
+up type Late = {
+    alloc: mem.Allocator,
+    rate: i64,
+    channels: i64,
+    kernels: resample.Kernels,
+    // From frame `base` on, by so many frames for each that is asked for.
+    place: resample.Place,
+    base: i64,
+    begun: bool,
+    // How far behind it is to be, and is on average, in frames.
+    goal: f64,
+    behind: f64,
+    rows: [block.CHANNELS]^f32,
+    room: i64,
+}
+
+/// It begins `behind` seconds behind, and lies further back by itself if that is not enough.
+up fn Late.new(alloc: mem.Allocator, channels: i64, rate: i64, behind: f64) -> Late {
+    var l = Late {
+        alloc, rate, channels, kernels: resample.Kernels.new(alloc, resample.Points.Sixteen), place: resample.Place { at: 0 }, base: 0,
+        begun: false, goal: behind * rate as f64, behind: 0.0, rows: [0 as ^f32; block.CHANNELS],
+        room: 2048 + 4 * resample.REACH,
+    }
+    loop c in 0..channels { l.rows[c] = mem.alloc_array[f32](alloc, l.room) }
+    return l
+}
+up fn Late.free(l: *Late) {
+    l.kernels.free(l.alloc)
+    loop c in 0..l.channels { mem.free_array[f32](l.alloc, l.rows[c], l.room) }
+}
+/// Where it is again when it is heard again is near the end, as ever.
+up fn Late.again(l: *Late) { l.begun = false }
+/// The next `frames`, for as many channels as there are rows. Silence, as long as not enough came in.
+up fn Late.fill(l: *Late, p: *Past, rows: []^f32, frames: i64) {
+    let w = p.count()
+    let reach = resample.REACH
+    var i = 0
+    loop i < frames {
+        let n = math.min(frames - i, 1024)
+        let end = (l.place.at + l.place.step * n >> 32) + l.base
+        let here = (l.place.at >> 32) + l.base
+        // Too near what comes, or not there any more, or left behind: silence until there is enough, and then from where it is
+        // to be.
+        let dry = end + reach + 1 > w
+        let late = here < w - p.long + reach || (w as f64 - here as f64) > l.goal * 4.0 + l.rate as f64 * 0.1
+        if !l.begun || dry || late {
+            if l.begun && dry { l.goal = math.min(l.goal * 1.25, l.rate as f64 * 0.25) }
+            let from = w - l.goal as i64
+            let need = n + reach + 1
+            l.begun = from > reach && l.goal as i64 >= need
+            if !l.begun && from > reach { l.goal = need as f64 * 1.25 }
+            l.place = resample.Place { at: 0 }
+            l.base = from
+            l.behind = l.goal
+            loop c in 0..rows.len { mem.zero_bytes(^rows[c][i] as ^u8, n * 4) }
+            i += n
+            continue
+        }
+        let first = here - reach
+        let many = end - first + reach + 1
+        if !p.copy(first, many, l.rows[0..rows.len]) {
+            l.begun = false
+            continue
+        }
+        var last = l.place
+        loop c in 0..rows.len {
+            var at = l.place
+            at.at -= first - l.base << 32
+            l.kernels.read(l.kernels.set_for(at.step), l.rows[c], &at, rows[c][i..i + n])
+            last = at
+        }
+        // A place holds no more than 12 hours, so it is counted from a frame that comes along.
+        l.place = last
+        l.base = first
+        // What comes in comes in lumps, so the way behind is taken over a second or so; and made up for over some.
+        let now = (w - l.base) as f64 - l.place.at as f64 / 4294967296.0 + (frames - i - n) as f64
+        l.behind += (now - l.behind) * math.min(n as f64 / l.rate as f64, 1.0)
+        let off = (l.behind - l.goal) / l.rate as f64
+        l.place.step = resample.step_of(1.0 + math.clamp(off * 0.2, -0.002, 0.002))
+        i += n
+    }
+}
+
+/// Reads what another heard at a time, for one who puts two sounds beside each other to a part of a frame, whatever the clocks
+/// do.
+up type Beside = {
+    alloc: mem.Allocator,
+    rate: i64,
+    channels: i64,
+    kernels: resample.Kernels,
+    place: resample.Place,
+    base: i64,
+    ratio: f64,
+    begun: bool,
+    // How far before the time that is asked for it reads, in frames.
+    behind: f64,
+    rows: [block.CHANNELS]^f32,
+    room: i64,
+}
+/// `rate` is that of what is kept, and `to` that at which it is asked for. It reads what was `behind` seconds before the time
+/// it is given, and what was still before that if that did not come in yet.
+up fn Beside.new(alloc: mem.Allocator, channels: i64, rate: i64, to: i64, behind: f64) -> Beside {
+    let ratio = rate as f64 / to as f64
+    var l = Beside {
+        alloc, rate, channels, kernels: resample.Kernels.new(alloc, resample.Points.Sixteen), place: resample.Place { at: 0 }, base: 0, ratio, begun: false,
+        behind: behind * rate as f64, rows: [0 as ^f32; block.CHANNELS], room: math.ceil(1024.0 * ratio * 1.01) as i64 + 16 + 2 * resample.REACH,
+    }
+    loop c in 0..channels { l.rows[c] = mem.alloc_array[f32](alloc, l.room) }
+    return l
+}
+up fn Beside.free(l: *Beside) {
+    l.kernels.free(l.alloc)
+    loop c in 0..l.channels { mem.free_array[f32](l.alloc, l.rows[c], l.room) }
+}
+up fn Beside.again(l: *Beside) { l.begun = false }
+/// `frames` for as many channels as there are rows, 1,024 at the most. The first is that of the time `when`, in nanoseconds;
+/// null is for one who goes by the very clock by which it comes in, and gets one after the other. Silence, as long as there is
+/// none.
+up fn Beside.fill(l: *Beside, p: *Past, rows: []^f32, frames: i64, when: ?f64) {
+    let (w, reach) = (p.count(), resample.REACH)
+    loop c in 0..rows.len { mem.zero_bytes(rows[c] as ^u8, frames * 4) }
+    var (from, to) = (0.0, 0.0)
+    if when != null {
+        let line = p.line()
+        if line == null {
+            l.begun = false
+            return
+        }
+        from = line.at(when) - l.behind
+        to = line.at(when + frames as f64 * 1e9 * l.ratio / l.rate as f64) - l.behind
+    } else if !l.begun {
+        // It is asked right after something came in, or right before.
+        from = w as f64 - l.behind
+        to = from + frames as f64 * l.ratio
+    }
+    let here = l.base as f64 + l.place.at as f64 / 4294967296.0
+    if l.begun && when == null { to = here + frames as f64 * l.ratio }
+    var step = (to - here) / (frames as f64 * l.ratio)
+    if !l.begun || math.abs(step - 1.0) > 0.005 {
+        // Somewhere else than it was: nothing glides there.
+        let at = math.floor(from) as i64
+        l.base = at
+        l.place = resample.Place { at: ((from - at as f64) * 4294967296.0) as i64 }
+        l.begun = true
+        step = (to - from) / (frames as f64 * l.ratio)
+    }
+    l.place.step = resample.step_of(l.ratio * step)
+    let first = (l.place.at >> 32) + l.base - reach
+    let end = (l.place.at + l.place.step * frames >> 32) + l.base
+    if end + reach + 1 > w {
+        // That is still to come.
+        l.behind = math.min(l.behind + (end + reach + 1 - w) as f64 + l.rate as f64 * 0.002, l.rate as f64 * 0.5)
+        l.begun = false
+        return
+    }
+    if first < 0 || !p.copy(first, end - first + reach + 1, l.rows[0..rows.len]) {
+        l.begun = false
+        return
+    }
+    var last = l.place
+    loop c in 0..rows.len {
+        var at = l.place
+        at.at -= first - l.base << 32
+        l.kernels.read(l.kernels.set_for(at.step), l.rows[c], &at, rows[c][0..frames])
+        last = at
+    }
+    l.place = last
+    l.base = first
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test "what is gone is said to be gone, and the rest is as it came" {
+    var p = Past.new(&mem.heap, 2, 48000, 1000)
+    defer p.free()
+    assert(p.long == 1024)
+    var (a, b) = ([0.0 as f32; 700], [0.0 as f32; 700])
+    let rows = [^a[0], ^b[0]]
+    var at = 0
+    loop n in [10, 700, 700, 333][..] {
+        loop i in 0..n {
+            a[i] = (at + i) as f32
+            b[i] = -a[i]
+        }
+        p.add(rows[..], n)
+        at += n
+    }
+    p.add(null, 5)
+    assert(p.count() == 1748 && !p.copy(723, 10, rows[..]) && p.copy(724, 700, rows[..]))
+    loop i in 0..700 { assert(a[i] == (724 + i) as f32 && b[i] == -a[i]) }
+    assert(p.copy(1740, 8, rows[..]) && a[2] == 1742.0 && a[3] == 0.0 && a[7] == 0.0)
+}
+
+test "one that listens stays where it is to be, whatever its clock" {
+    var p = Past.new(&mem.heap, 1, 48000, 48000)
+    defer p.free()
+    // Kept by a clock that is 100 millionths too fast, in lumps of 480.
+    var l = Late.new(&mem.heap, 1, 48000, 0.03)
+    defer l.free()
+    var (x, y) = ([0.0 as f32; 480], [0.0 as f32; 128])
+    let (from, rows) = ([^x[0]], [^y[0]])
+    var (came, asked) = (0, 0)
+    var (least, most) = (1e9, 0.0)
+    loop asked < 48000 * 120 {
+        loop came as f64 < asked as f64 * 1.0001 {
+            p.add_at(from[..], 480, came)
+            came += 480
+        }
+        l.fill(&p, rows[..], 128)
+        asked += 128
+        if asked < 48000 * 60 { continue }
+        let behind = came as f64 - (l.base as f64 + l.place.at as f64 / 4294967296.0)
+        least = math.min(least, behind)
+        most = math.max(most, behind)
+    }
+    // The lumps are 480, and it has moved by little more.
+    assert(least > 500.0 && most < 3000.0 && most - least < 800.0)
+}
+
+test "two by clocks of their own lie beside each other to a part of a frame" {
+    var p = Past.new(&mem.heap, 1, 48000, 48000)
+    defer p.free()
+    var b = Beside.new(&mem.heap, 1, 48000, 44100, 0.015)
+    defer b.free()
+    // A clock that is 80 millionths too fast; and whoever adds wakes up to half a millisecond late, and now and then nine.
+    let each = 1e9 / 48000.0 / 1.00008
+    var (x, y) = ([0.0 as f32; 480], [0.0 as f32; 441])
+    let (from, rows) = ([^x[0]], [^y[0]])
+    let tone = fn(ns: f64) -> f64 { return math.sin(ns * 1e-9 * 3000.0) }
+    var (came, seed) = (0, 1 as u32)
+    var (worst, last, most) = (0.0, 0.0, 0.0)
+    loop turn in 1..4000 {
+        // Each time as many as fit in 10 ms of the true time.
+        let now = turn as f64 * 1e7
+        loop (came + 480) as f64 * each <= now {
+            seed = seed *% 1664525 +% 1013904223
+            loop i in 0..480 { x[i] = tone((came + i) as f64 * each) as f32 }
+            came += 480
+            let late = (seed >> 8) as f64 / 16777216.0 * 5e5 + (if (seed >> 12) % 97 == 0 { 9e6 } else { 0.0 })
+            p.add_at(from[..], 480, (came as f64 * each + late) as i64)
+        }
+        b.fill(&p, rows[..], 441, now - 2e7)
+        if turn < 2000 { continue }
+        // Where it is by the true clock, against where it was asked to be: off by how late they wake, and the same all the
+        // time.
+        let at = (b.base as f64 + b.place.at as f64 / 4294967296.0) * each
+        let off = (at - (now - 2e7 + 1e7 - 0.015e9)) * 48e-6
+        if turn % 100 == 0 {
+            if turn > 2000 { most = math.max(most, math.abs(off - last)) }
+            last = off
+        }
+        loop i in 0..441 { worst = math.max(worst, math.abs(y[i] as f64 - tone(at - (441 - i) as f64 * 1e9 / 44100.0))) }
+    }
+    // In a second it moves by less than half a frame, though they wake 24 late, and what is read is what was there.
+    assert(most < 0.5 && worst < 0.01 && math.abs(last) < 40.0)
+    let line = p.line()
+    // and the clock is known to two millionths.
+    assert(line != null && math.abs(line.each / each - 1.0) < 2e-6)
+}

@@ -7,11 +7,11 @@ use std.math as m
 use kit.synth.sampler as sm
 use kit.synth.core as d
 use kit.synth.values as v
-use kit.dsp.warp
-use kit.audio.stream_pool
+use kit.audio.block
+use kit.synth.disk
 use kit.synth.assets
-use kit.dsp.recording as rec
-use kit.dsp.chain as fx
+use kit.synth.insert as fx
+use kit.synth.take
 use project
 use score
 
@@ -34,7 +34,7 @@ type Play = {
 
 up type Tape = {
     frozen_mask: i64 = 0,
-    pool: ?*stream_pool.Pool = null,
+    pool: ?*disk.Pool = null,
     alloc: mem.Allocator,
     sources: vec.Vec[Source],
     events: vec.Vec[Play],
@@ -82,18 +82,14 @@ up fn Tape.load(self: *Tape, doc: *project.Document, song: *score.Score, offline
                 return issue.fail(i + 1, "Missing recorded take")
             }
             let pcm = if size > 8388608 && !offline && q.stretch == 0 {
-                if self.pool == null {
-                    self.pool = stream_pool.create(a)
-                }
+                if self.pool == null { self.pool = disk.create(a) }
                 let pool = self.pool
-                if pool == null {
-                    return false
-                }
+                if pool == null { return false }
                 let file = pool.acquire(path, assets.digest(&temp, path))
                 if file == null {
                     return issue.fail(i + 1, "Cannot prepare streaming recording")
                 }
-                sm.SampleData { alloc: a, stream: file, frames: file.frames, channels: file.ch, sample_rate: file.sr }
+                sm.SampleData.of(a, file)
             } else if size > 8388608 { sm.SampleData.disk_file(a, path, true) catch {
                 return issue.fail(i + 1, "Cannot stream recording")
             } } else { sm.SampleData.load(a, path) catch {
@@ -112,13 +108,13 @@ up fn Tape.load(self: *Tape, doc: *project.Document, song: *score.Score, offline
         var rate = pcm.sample_rate as f64 / self.rate as f64
         if q.stretch > 0 {
             let original = pcm
-            let extract = rec.edit(a, original, rec.Edit { first: q.offset, end: q.offset + q.frames }, fx.Recipe {}, self.rate)
+            let extract = take.edit(a, original, take.Edit { first: q.offset, end: q.offset + q.frames }, fx.Recipe {}, self.rate)
             if extract == null {
                 return issue.fail(i + 1, "Cannot extract warp source")
             }
             var part: sm.SampleData = extract
             defer part.free()
-            var map = warp.Map { rhythm: q.stretch == 2 }
+            var map = take.Map { }
             if q.anchors < 0 || q.anchors > 16 {
                 return issue.fail(i + 1, "Too many region anchors")
             }
@@ -148,52 +144,53 @@ up fn Tape.load(self: *Tape, doc: *project.Document, song: *score.Score, offline
     return true
 }
 
-up fn Tape.mix(self: *Tape, bus: ^d.Stereo, frame: i64) {
+/// Adds what is on the tape from this frame on to the buses, a block's worth.
+up fn Tape.mix(self: *Tape, bus: *[16]block.Block, from: i64) {
+    let frames = bus[0].frames
     loop i in 0..self.events.len {
         let e = &self.events.ptr[i]
-        if (self.frozen_mask & 1 << e.region.track) != 0 { continue }
-        if frame < e.first || frame >= e.end {
-            if frame >= e.first - 8192 && frame < e.first && (frame & 255) == 0 {
-                let disk = self.sources.ptr[e.source].pcm.stream
-                if disk != null {
-                    disk.request(e.region.offset)
-                }
-            }
+        let q = &e.region
+        if (self.frozen_mask & 1 << q.track) != 0 { continue }
+        let src = &self.sources.ptr[e.source].pcm
+        let stream = src.stream
+        let (first, last) = (m.max(from, e.first), m.min(from + frames, e.end))
+        if first >= last {
+            if stream != null && from < e.first && from >= e.first - 8192 { stream.request(e.reader, q.offset) }
             continue
         }
-        let src = &self.sources.ptr[e.source].pcm
-        let q = &e.region
-        var t = (frame - e.first) as f64 * e.rate
-        if t >= q.frames as f64 {
-            if !q.repeat {
+        let (l, r) = (bus[q.track].row(0), bus[q.track].row(1))
+        let (data, wide) = (src.samples, src.channels)
+        loop frame in first..last {
+            let at = frame - e.first
+            var t = at as f64 * e.rate
+            if t >= q.frames as f64 {
+                if !q.repeat { break }
+                t -= m.floor(t / q.frames as f64) * q.frames as f64
+            }
+            var gain = q.gain
+            if q.fade_in > 0 && at < q.fade_in { gain *= m.sin(0.5 * d.PI * at as f64 / q.fade_in as f64) }
+            if q.fade_out > 0 && e.end - frame <= q.fade_out { gain *= m.sin(0.5 * d.PI * (e.end - 1 - frame) as f64 / q.fade_out as f64) }
+            if data != null && e.rate == 1.0 {
+                let k = (q.offset + t as i64) * wide
+                l[frame - from] += gain as f32 * data[k]
+                r[frame - from] += gain as f32 * data[k + wide - 1]
                 continue
             }
-            t -= m.floor(t / q.frames as f64) * q.frames as f64
-        }
-        let stream = src.stream
-        if stream != null {
-            stream.follow(e.reader, q.offset + t as i64, e.rate, q.offset, q.offset + q.frames, q.repeat)
-        }
-        var y = src.slice(q.offset as f64 + t, e.rate, 2, q.offset, q.offset + q.frames, q.repeat)
-        if stream != null {
-            if !stream.ready(q.offset + t as i64) {
-                e.fade = m.max(0.0, e.fade - 0.015625)
-                y = e.held
-            } else {
-                e.fade = m.min(1.0, e.fade + 0.015625)
-                e.held = y
+            if stream != null { stream.follow(e.reader, q.offset + t as i64, e.rate, q.offset, q.offset + q.frames, q.repeat) }
+            var y = src.slice(q.offset as f64 + t, e.rate, 2, q.offset, q.offset + q.frames, q.repeat)
+            if stream != null {
+                // What the disk is late with is faded out, and in again.
+                if stream.ready(q.offset + t as i64) {
+                    e.fade = m.min(1.0, e.fade + 0.015625)
+                    e.held = y
+                } else {
+                    e.fade = m.max(0.0, e.fade - 0.015625)
+                    y = e.held
+                }
+                gain *= e.fade
             }
-            y.l *= e.fade
-            y.r *= e.fade
+            l[frame - from] += (gain * y.l) as f32
+            r[frame - from] += (gain * y.r) as f32
         }
-        var gain = q.gain
-        if q.fade_in > 0 && frame - e.first < q.fade_in {
-            gain *= m.sin(0.5 * d.PI * (frame - e.first) as f64 / q.fade_in as f64)
-        }
-        if q.fade_out > 0 && e.end - frame <= q.fade_out {
-            gain *= m.sin(0.5 * d.PI * (e.end - 1 - frame) as f64 / q.fade_out as f64)
-        }
-        bus[q.track].l += gain * y.l
-        bus[q.track].r += gain * y.r
     }
 }

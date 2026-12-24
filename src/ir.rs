@@ -878,7 +878,9 @@ struct FnBuilder<'b, 'a> {
     sret_vreg: Option<VReg>,
     /// For a function compiled in a foreign convention, how its result leaves.
     foreign_ret: Option<RetPass>,
-    /// Stack of variable scopes: where each name is, and its type.
+    /// Stack of variable scopes: where each name is, and its type. A block has one, and one more
+    /// after each `defer` in it, so that what a deferred statement may name is the scopes there
+    /// were when it was come to (BUG 553).
     var_scopes: Vec<HashMap<String, (Home, Ty)>>,
     /// Stack of defer scopes (parallel to lexical blocks)
     /// The deferred statements of each open scope, innermost last, each marked true if it is
@@ -2098,8 +2100,9 @@ fn assign_root(target: &TypedExpr) -> AssignRoot<'_> {
 /// What is done as a scope ends.
 #[derive(Clone)]
 enum AtEnd {
-    /// A deferred statement.
-    Run(Box<TypedStmt>),
+    /// A deferred statement, and how many scopes there were where it stands: it is lowered at each
+    /// way out, and names there what it named here, whatever has the same name since.
+    Run(Box<TypedStmt>, usize),
     /// A `let` or a parameter compared with the copy kept of it.
     Held(Held),
 }
@@ -2356,9 +2359,31 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
 
     fn lower_at_end(&mut self, what: &AtEnd) {
         match what {
-            AtEnd::Run(st) => self.lower_stmt(st),
+            AtEnd::Run(st, scopes) => {
+                let since = self.var_scopes.split_off(*scopes);
+                self.lower_in_scope(|b| b.lower_stmt(st));
+                self.var_scopes.extend(since);
+            }
             AtEnd::Held(held) => self.check_held(held),
         }
+    }
+
+    /// Lower what `inside` does in a scope of its own, and then what was deferred in it.
+    fn lower_in_scope(&mut self, inside: impl FnOnce(&mut Self)) {
+        let scopes = self.var_scopes.len();
+        self.var_scopes.push(HashMap::default());
+        self.defer_scopes.push(Vec::new());
+        inside(self);
+        self.emit_scope_end_defers(self.defer_scopes.len() - 1);
+        self.defer_scopes.pop();
+        self.var_scopes.truncate(scopes);
+    }
+
+    /// Keep `st` for the ways out of the innermost scope.
+    fn defer(&mut self, st: &TypedStmt, error_only: bool) {
+        let scopes = self.var_scopes.len();
+        self.defer_scopes.last_mut().unwrap().push((AtEnd::Run(Box::new(st.clone()), scopes), error_only));
+        self.var_scopes.push(HashMap::default());
     }
 
     /// In a build with checks, for a `let` or a parameter just given its value: keep a copy of it
@@ -2511,22 +2536,15 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
     }
 
     fn lower_block(&mut self, block: &TypedBlock) {
-        self.var_scopes.push(HashMap::default());
-        self.defer_scopes.push(Vec::new());
-        let depth = self.defer_scopes.len() - 1;
-
-        for (i, st) in block.stmts.iter().enumerate() {
-            if self.is_terminated() {
-                break;
+        self.lower_in_scope(|b| {
+            for (i, st) in block.stmts.iter().enumerate() {
+                if b.is_terminated() {
+                    break;
+                }
+                b.mark_statement(block, i);
+                b.lower_stmt(st);
             }
-            self.mark_statement(block, i);
-            self.lower_stmt(st);
-        }
-
-        self.emit_scope_end_defers(depth);
-
-        self.defer_scopes.pop();
-        self.var_scopes.pop();
+        });
     }
 
     /// Lower a block expression: its statements in a scope of their own, then its value
@@ -2534,6 +2552,7 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
     /// statement leaves (`return`, `break`), the rest is lowered into blocks nothing reaches,
     /// so that every variable the value names is still declared.
     fn lower_expr_block<T>(&mut self, body: &TypedBlock, value: impl FnOnce(&mut Self) -> T) -> T {
+        let scopes = self.var_scopes.len();
         self.var_scopes.push(HashMap::default());
         self.defer_scopes.push(Vec::new());
         let depth = self.defer_scopes.len() - 1;
@@ -2550,7 +2569,7 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
         let out = value(self);
         self.emit_scope_end_defers(depth);
         self.defer_scopes.pop();
-        self.var_scopes.pop();
+        self.var_scopes.truncate(scopes);
         out
     }
 
@@ -2710,10 +2729,10 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
                 self.lower_match(scrutinee, arms);
             }
             TypedStmt::Defer(inner) => {
-                self.defer_scopes.last_mut().unwrap().push((AtEnd::Run(inner.clone()), false));
+                self.defer(inner, false);
             }
             TypedStmt::ErrDefer(inner) => {
-                self.defer_scopes.last_mut().unwrap().push((AtEnd::Run(inner.clone()), true));
+                self.defer(inner, true);
             }
             TypedStmt::Return(opt_e) => {
                 if let (Some(e), Some(rp @ (RetPass::Bytes(_) | RetPass::Hidden { .. }))) = (opt_e, self.foreign_ret) {
@@ -6171,6 +6190,7 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
         self.set_term(Terminator::Jump(merge_bb));
 
         self.cur_bb = err_bb;
+        let scopes = self.var_scopes.len();
         self.var_scopes.push(HashMap::default());
         if let Some((name, bty)) = err_binding {
             let bsize = self.lowerer.prog.types.size_of(bty);
@@ -6196,7 +6216,7 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
             self.lower_stmt(st);
         }
         self.close_handler_scope(depth);
-        self.var_scopes.pop();
+        self.var_scopes.truncate(scopes);
         if !self.is_terminated() {
             self.set_term(Terminator::Jump(merge_bb));
         }

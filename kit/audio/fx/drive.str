@@ -1,0 +1,382 @@
+//! Distortion, from a little warmth to rubble: a `mixer.Effect`.
+//!
+//!     try guitar.insert(drive.Drive.new(alloc, drive.Settings { drive: units.db(24.0) }, 4, oversample.Way.Straight), -1)
+//!     try m.main.insert(drive.Drive.new(alloc, drive.tape(), 2, oversample.Way.Straight), -1)
+//!
+//! Bending a sound makes tones above the highest there is, which fold back as wrong ones. Here it is bent at a higher rate, and
+//! each frame gets the mean of the curve between the one before and itself, not its height there. Both together leave little of
+//! them.
+//!
+//! What is as loud as can be comes out as loud: `drive` makes the rest louder, and all of it richer.
+
+use std.math
+use std.mem
+use kit.audio.block
+use kit.audio.filter
+use kit.audio.fx
+use kit.audio.oversample
+use kit.audio.param
+
+/// How many heights there are, as so many bits make, and how often a second there is another.
+up type Crush = { bits: f32 = 8.0, hz: f32 = 11025.0 }
+up type Shape =
+    /// Bends early and never quite reaches the end: valves, tape, a loudspeaker.
+    | Soft
+    /// Straight, and then cut off: a transistor, a converter that is full.
+    | Hard
+    /// What would go too far comes back again, over and over: bells and metal out of plain tones.
+    | Fold
+    /// The lower half goes up as well: an octave above.
+    | Octave
+    /// Few heights, and not many a second: old games. Here the wrong tones are the point, and stay.
+    | Crush(Crush)
+
+up type Settings = {
+    shape: Shape = Shape.Soft,
+    /// How much louder the sound goes in.
+    drive: f32 = 4.0,
+    /// Moves it off the middle, 0.0 to 1.0, so that its upper half is bent sooner. That adds the even tones, an octave above
+    /// and so on, as one valve does.
+    bias: f32 = 0.0,
+    /// What is done to it before and after. As they stand, nothing.
+    before: filter.Band = filter.Band { },
+    after: filter.Band = filter.Band { },
+    /// What all is multiplied with in the end.
+    gain: f32 = 1.0,
+    mix: f32 = 1.0,
+}
+
+/// A little, for a whole mix: high tones are bent sooner than low ones, as on tape.
+up fn tape() -> Settings {
+    return Settings {
+        drive: 1.4, bias: 0.05,
+        before: filter.Band { shape: filter.Shape.HighShelf, hz: 4000.0, gain: 2.0 },
+        after: filter.Band { shape: filter.Shape.HighShelf, hz: 4000.0, gain: 0.5 },
+    }
+}
+/// One valve, for a voice or a bass.
+up fn valve() -> Settings { return Settings { drive: 2.5, bias: 0.4 } }
+
+let MANY = block.FRAMES * 8
+
+type Kept = { last: f32 = 0.0, held: f32 = 0.0, turn: f32 = 1.0 }
+
+up type Drive = {
+    alloc: mem.Allocator,
+    dial: param.Dial[Settings],
+    times: i64,
+    way: oversample.Way,
+    over: oversample.Over,
+    dry: fx.Dry,
+    // With `Now` high tones come a little later than low ones. What is mixed with it goes the same way, or some would go out;
+    // `along` is how much of it does, for one that is not mixed at all stays as it is.
+    beside: oversample.Over,
+    along: f32,
+    before: filter.Filter,
+    after: filter.Filter,
+    dc: filter.Dc,
+    kept: [block.CHANNELS]Kept,
+    // The gains before and after it that the last block ended with.
+    push: f32,
+    gain: f32,
+    fresh: bool,
+    // For so long nobody heard it that it was not worked out.
+    idle: bool,
+}
+
+/// `times` is how much higher the rate is it is worked out at: 2, 4 or 8. Two are enough for a little; four for much. With
+/// `Straight` it is some 35 frames late, with `Now` it is not, for what is played by hand.
+up fn Drive.new(alloc: mem.Allocator, how: Settings, times: i64, way: oversample.Way) -> *Drive {
+    let d = mem.create[Drive](alloc)
+    d.* = Drive {
+        alloc, dial: param.Dial.at(how), times, way, over: oversample.Over.new(alloc, times, 1, way), dry: fx.Dry.new(alloc, block.MONO, 48000, 0), beside: oversample.Over.new(alloc, times, 1, way), along: 0.0,
+        before: filter.Filter { }, after: filter.Filter { }, dc: filter.Dc { }, kept: [Kept { }; block.CHANNELS], push: 1.0, gain: 1.0, fresh: true, idle: false,
+    }
+    return d
+}
+up fn Drive.prepare(d: *Drive, rate: i64, layout: block.Layout) -> void ! block.Err {
+    d.over.free()
+    d.over = oversample.Over.new(d.alloc, d.times, layout.channels, d.way)
+    d.beside.free()
+    d.beside = oversample.Over.new(d.alloc, d.times, layout.channels, d.way)
+    d.dry.free()
+    d.dry = fx.Dry.new(d.alloc, layout, rate, d.over.delay())
+    return ok()
+}
+
+type Row = [8]f32
+fn root(x: Row) -> Row { return math.sqrt(x * x + 1.0) }
+// The mean of |x| on the way from `p` to `q`.
+fn mean_abs(p: Row, q: Row) -> Row {
+    let m = math.abs(p + q)
+    let s = math.max(m, math.abs(q - p)) + 1e-30
+    return (m * m + s * s) / (s * 4.0)
+}
+// The sine of `x` half turns.
+fn sine(x: Row) -> Row {
+    let r = x - math.floor(x * 0.5 + 0.5) * 2.0
+    let a = math.abs(r)
+    let t = math.min(a, 1.0 - a)
+    let u = t * t
+    let y = t * (((((u * -0.00737043 + 0.0821458866) * u - 0.59926453) * u + 2.55016404) * u - 5.16771278) * u + 3.14159265)
+    return math.copysign(y, r)
+}
+
+// The mean of the curve on the way from each number to the next: `from[i]` to `from[i + 1]`. Each is written so that nothing
+// gets lost when both are nearly the same.
+fn soft(a: Row, b: Row) -> Row { return (a + b) / (root(a) + root(b)) }
+fn hard(a: Row, b: Row) -> Row { return (mean_abs(a + 1.0, b + 1.0) - mean_abs(a - 1.0, b - 1.0)) * 0.5 }
+fn fold(a: Row, b: Row) -> Row {
+    // Never quite nothing, so that the sine of it over it is 1 there.
+    let half = math.abs(b - a) * 0.25 + 1e-20
+    return sine((a + b) * 0.25) * (sine(half) / (half * 3.14159265))
+}
+fn octave(a: Row, b: Row) -> Row {
+    let (ra, rb, s) = (root(a), root(b), math.abs(a) + math.abs(b))
+    // 1 where both are on the same side.
+    let same = math.copysign([0.5 as f32; 8], a * b) + 0.5
+    return same * (s / (ra + rb)) + (1.0 - same) * ((a * a / (ra + 1.0) + b * b / (rb + 1.0)) / (s + 1e-30))
+}
+fn bend(from: ^f32, to: ^f32, n: i64, f: fn(Row, Row) -> Row) {
+    var i = 0
+    // `from` has room for some more.
+    loop i < n {
+        let y = f((^from[i] as *[8]f32).*, (^from[i + 1] as *[8]f32).*)
+        if i + 8 <= n { (^to[i] as *[8]f32).* = y } else { loop k in i..n { to[k] = y[k - i] } }
+        i += 8
+    }
+}
+// Where the curve is at one number.
+fn at(shape: Shape, x: f32) -> f32 {
+    let r: Row = [x; 8]
+    return match shape {
+        Soft => soft(r, r)[0]
+        Hard => hard(r, r)[0]
+        Fold => fold(r, r)[0]
+        Octave => octave(r, r)[0]
+        Crush(_) => x
+    }
+}
+// What brings a sound that is as loud as can be back to that.
+fn back(shape: Shape, push: f32, bias: f32) -> f32 {
+    let most = match shape {
+        Crush(_) => push
+        Fold => if push >= 1.0 { 1.0 as f32 } else { at(shape, push) }
+        Octave => at(shape, push)
+        _ => (at(shape, bias + push) - at(shape, bias - push)) * 0.5
+    }
+    return 1.0 / math.max(most, 1e-6)
+}
+
+// Has what `dry` kept go the way of the rest, and the more of it the longer there was something to mix it with.
+fn Drive.align(d: *Drive, frames: i64, mix: f32) {
+    let (first, last) = (d.along, if mix > 0.0 { 1.0 as f32 } else { 0.0 })
+    d.along = last
+    if d.way != oversample.Way.Now || d.dry.from == 1.0 && mix == 1.0 { return }
+    var same: [block.FRAMES]f32 = [0.0; block.FRAMES]
+    loop c in 0..d.dry.was.layout.channels {
+        let row = d.dry.was.row(c)
+        if first != last { mem.copy_bytes(same[..].ptr as ^u8, row.ptr as ^u8, frames * 4) }
+        let _ = d.beside.raise(c, row)
+        d.beside.lower(c, row)
+        if first != last { loop i in 0..frames { row[i] = same[i] + (row[i] - same[i]) * (first + (last - first) * (i + 1) as f32 / frames as f32) } }
+    }
+}
+
+up fn Drive.run(d: *Drive, b: *block.Block, key: ?*block.Block) {
+    let _ = d.dial.next(b.frames as f64 / b.rate as f64)
+    let s = &d.dial.now
+    if s.mix == 0.0 && (d.fresh || d.dry.from == 0.0) {
+        d.idle = true
+        d.dry.keep(b, 0.0)
+        d.dry.mix(b, 0.0)
+        return
+    }
+    if d.idle {
+        d.over.reset()
+        d.beside.reset()
+        d.before.reset()
+        d.after.reset()
+        d.dc = filter.Dc { }
+        d.fresh = true
+        d.idle = false
+        d.along = 0.0
+    }
+    let bias = math.clamp(s.bias, 0.0, 1.0)
+    let push = math.clamp(s.drive, 0.0, 10000.0)
+    let gain = s.gain * back(s.shape, push, bias)
+    if d.fresh {
+        if d.dry.fresh { d.along = 1.0 }
+        d.push = push
+        d.gain = gain
+        loop c in 0..block.CHANNELS { d.kept[c] = Kept { last: bias } }
+        d.fresh = false
+    }
+    d.dry.keep(b, s.mix)
+    d.align(b.frames, s.mix)
+    d.before.run(b, s.before)
+    b.scale(d.push, push)
+    d.push = push
+    var room: [MANY + 16]f32 = [0.0; MANY + 16]
+    let less = at(s.shape, bias)
+    loop c in 0..b.layout.channels {
+        let k = &d.kept[c]
+        let row = b.row(c)
+        let more = d.over.raise(c, row)
+        let (n, p, r) = (more.len, more.ptr, room[..].ptr)
+        match s.shape {
+            Crush(x) => {
+                let steps = math.exp2(math.clamp(x.bits, 1.0, 24.0) - 1.0)
+                let step = math.clamp(x.hz, 1.0, 1e9) / (b.rate * d.times) as f32
+                loop i in 0..n {
+                    k.turn += step
+                    if k.turn >= 1.0 {
+                        k.turn = if step >= 1.0 { 1.0 } else { k.turn - 1.0 }
+                        k.held = math.round(math.clamp(p[i], -1.0, 1.0) * steps) / steps
+                    }
+                    p[i] = k.held
+                }
+            }
+            _ => {
+                r[0] = k.last
+                loop i in 0..n { r[i + 1] = p[i] + bias }
+                loop i in n + 1..n + 9 { r[i] = 0.0 }
+                k.last = r[n]
+                match s.shape {
+                    Hard => { bend(r, p, n, hard) }
+                    Fold => { bend(r, p, n, fold) }
+                    Octave => { bend(r, p, n, octave) }
+                    _ => { bend(r, p, n, soft) }
+                }
+                if less != 0.0 { loop i in 0..n { p[i] -= less } }
+            }
+        }
+        d.over.lower(c, row)
+    }
+    b.scale(d.gain, gain)
+    d.gain = gain
+    // One that is bent to one side has a middle elsewhere.
+    let even = match s.shape {
+        Octave => false
+        _ => bias == 0.0
+    }
+    if !even { d.dc.run(b) }
+    d.after.run(b, s.after)
+    d.dry.mix(b, s.mix)
+}
+up fn Drive.latency(d: *Drive) -> i64 { return d.over.delay() }
+up fn Drive.tail(d: *Drive) -> f64 { return d.dial.now.before.tail() + d.dial.now.after.tail() + 0.5 }
+up fn Drive.clear(d: *Drive) {
+    d.dial.settle()
+    d.over.reset()
+    d.beside.reset()
+    d.dry.clear()
+    d.before.reset()
+    d.after.reset()
+    d.dc = filter.Dc { }
+    d.fresh = true
+}
+up fn Drive.free(d: *Drive) {
+    d.over.free()
+    d.beside.free()
+    d.dry.free()
+    mem.destroy(d.alloc, d)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test use kit.audio.fx.laws
+test use kit.audio.mixer
+test use kit.audio.units
+
+test "it keeps the laws, bent any way" {
+    laws.hold(fn(a: mem.Allocator) -> mixer.Effect { return Drive.new(a, valve(), 2, oversample.Way.Straight) }, laws.Laws { cut: 0.00001 })
+    laws.hold(fn(a: mem.Allocator) -> mixer.Effect { return Drive.new(a, Settings { shape: Shape.Octave, mix: 0.5 }, 4, oversample.Way.Straight) }, laws.Laws { cut: 0.00001 })
+    laws.hold(fn(a: mem.Allocator) -> mixer.Effect { return Drive.new(a, Settings { shape: Shape.Crush(Crush { }) }, 2, oversample.Way.Now) }, laws.Laws { cut: 0.00001 })
+}
+
+// A tone of `turns` rounds a tenth of a second goes in as loud as can be. How loud what comes out is, and, as a part of that,
+// what of it is no multiple of the tone, below 20,000 a second.
+fn wrong(s: Settings, times: i64, turns: i64) -> (f64, f64) {
+    let d = Drive.new(&mem.heap, s, times, oversample.Way.Straight)
+    defer d.free()
+    d.prepare(48000, block.MONO) catch { panic("unreachable") }
+    var b = block.Block.new(&mem.heap, block.MONO, 48000)
+    defer b.free(&mem.heap)
+    var x: [4800]f32 = [0.0; 4800]
+    var at = -48000
+    loop at < 4800 {
+        b.frames = 100
+        loop i in 0..100 { b.row(0)[i] = math.sin(((at + i + 48000) * turns % 4800) as f64 * math.TAU / 4800.0) as f32 }
+        d.run(&b, null)
+        if at >= 0 { loop i in 0..100 { x[at + i] = b.look(0)[i] } }
+        at += 100
+    }
+    var table: [4800]f64 = [0.0; 4800]
+    loop i in 0..4800 { table[i] = math.sin(i as f64 * math.TAU / 4800.0) }
+    var (all, bad) = (0.0, 0.0)
+    loop i in 0..4800 { all += x[i] as f64 * x[i] as f64 }
+    loop k in 1..2000 {
+        if k % turns == 0 { continue }
+        var (re, im) = (0.0, 0.0)
+        loop i in 0..4800 {
+            re += x[i] as f64 * table[(i * k + 1200) % 4800]
+            im += x[i] as f64 * table[i * k % 4800]
+        }
+        bad += (re * re + im * im) / 2400.0
+    }
+    return (math.sqrt(all / 4800.0), math.sqrt(bad / all))
+}
+
+test "it stays as loud, and little folds back" {
+    // The tone is 4,010 a second; 24 dB are a lot. The last of each is what it was found to be, and a little.
+    loop part in [
+        (Shape.Soft, 16.0, 0.0, 4, -65.0), (Shape.Hard, 16.0, 0.0, 4, -65.0), (Shape.Fold, 16.0, 0.0, 4, -60.0), (Shape.Soft, 16.0, 0.4, 2, -42.0),
+        (Shape.Soft, 2.0, 0.4, 2, -100.0), (Shape.Octave, 1.0, 0.0, 4, -68.0),
+    ][..] {
+        let (loud, bad) = wrong(Settings { shape: part.0, drive: part.1 as f32, bias: part.2 as f32 }, part.3, 401)
+        assert(loud > 0.2 && loud < 1.05 && units.to_db(bad) < part.4)
+    }
+}
+
+test "crushed, it has as few heights as it is told" {
+    let d = Drive.new(&mem.heap, Settings { shape: Shape.Crush(Crush { bits: 3.0, hz: 100.0 }), drive: 1.0 }, 2, oversample.Way.Straight)
+    defer d.free()
+    try d.prepare(48000, block.MONO)
+    var b = block.Block.new(&mem.heap, block.MONO, 48000)
+    defer b.free(&mem.heap)
+    var good = 0
+    loop turn in 0..200 {
+        loop i in 0..128 { b.row(0)[i] = math.sin((turn * 128 + i) as f64 * 0.001) as f32 }
+        d.run(&b, null)
+        loop i in 0..128 { if math.abs(b.look(0)[i] * 4.0 - math.round(b.look(0)[i] * 4.0)) < 0.001 { good += 1 } }
+    }
+    // All but those beside a step.
+    assert(good > 200 * 128 * 8 / 10)
+}
+
+test "half of it and half as it was stay in step, also when it is never late" {
+    // So quiet that nothing bends: then every tone is to come out as loud as a low one does.
+    loop way in [oversample.Way.Straight, oversample.Way.Now][..] {
+        var low = 0.0
+        loop hz in [300.0, 3000.0, 9000.0, 15000.0][..] {
+            let d = Drive.new(&mem.heap, Settings { drive: 1.0, mix: 0.5 }, 2, way)
+            defer d.free()
+            try d.prepare(48000, block.MONO)
+            var b = block.Block.new(&mem.heap, block.MONO, 48000)
+            defer b.free(&mem.heap)
+            var (went, came) = (0.0, 0.0)
+            loop turn in 0..100 {
+                b.frames = 128
+                loop i in 0..128 { b.row(0)[i] = (0.001 * math.sin((turn * 128 + i) as f64 * hz * math.TAU / 48000.0)) as f32 }
+                if turn >= 50 { loop x in b.look(0) { went += x as f64 * x as f64 } }
+                d.run(&b, null)
+                if turn >= 50 { loop x in b.look(0) { came += x as f64 * x as f64 } }
+            }
+            let loud = units.to_db(math.sqrt(came / went))
+            if hz == 300.0 { low = loud }
+            assert(math.abs(loud - low) < 1.2)
+        }
+    }
+}

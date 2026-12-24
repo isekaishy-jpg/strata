@@ -11,8 +11,20 @@
 //! - Reusable `AutoLane` (stepped, linear, smooth segments) and `MixSnapshot` crossfading.
 //! - Sample-aligned additive pre-master stem export (`< 1e-5` float residual vs pre-master).
 
-use kit.dsp.chain as dsp
 use std.mem
+use kit.audio.block
+use kit.audio.delay
+use kit.audio.filter
+use kit.audio.fx.compressor
+use kit.audio.fx.drive
+use kit.audio.fx.echo
+use kit.audio.fx.equalizer
+use kit.audio.fx.limiter
+use kit.audio.fx.reverb
+use kit.audio.mixer
+use kit.audio.oversample
+use kit.audio.units
+use kit.synth.insert as dsp
 use std.math as m
 use timeline
 use kit.synth.core as sc
@@ -150,21 +162,98 @@ up type StripMeter = {
     gr_db: f64 = 0.0, // current compressor gain reduction in dB (<= 0.0)
 }
 
+// An effect whose amount is a number of the strip's, told to it when it changed.
+type Bent = { effect: *drive.Drive, amount: f64 = 0.0, how: fn(f64) -> drive.Settings }
+fn Bent.new(a: mem.Allocator, how: fn(f64) -> drive.Settings) -> Bent { return Bent { effect: drive.Drive.new(a, how(0.0), 2, oversample.Way.Now), how } }
+fn Bent.run(x: *Bent, b: *block.Block, amount: f64, fresh: bool) {
+    if amount != x.amount { sfx.turn(x.effect, x.how(amount), 0.005, fresh) }
+    x.amount = amount
+    x.effect.run(b, null)
+}
+type Crushed = { bits: f64 = 16.0, div: i64 = 1, mix: f64 = 0.0 }
+fn Crushed.settings(x: Crushed, sr: i64) -> drive.Settings {
+    return drive.Settings { shape: drive.Shape.Crush(drive.Crush { bits: sc.clamp(x.bits, 2.0, 16.0) as f32, hz: (sr as f64 / m.clamp(x.div, 1, 32) as f64) as f32 }), drive: 1.0, mix: sc.clamp(x.mix, 0.0, 1.0) as f32 }
+}
+
+// From two channels to two; it goes evenly from the last to the next.
+type Place = { now: [4]f32 = [0.0; 4], fresh: bool = true }
+fn Place.run(p: *Place, b: *block.Block, to: [4]f32) {
+    if p.fresh { p.now = to }
+    p.fresh = false
+    let was = p.now
+    p.now = to
+    if b.silent { return }
+    if was[1] == 0.0 && was[2] == 0.0 && to[1] == 0.0 && to[2] == 0.0 {
+        block.scale(b.row(0), was[0], to[0])
+        block.scale(b.row(1), was[3], to[3])
+        return
+    }
+    let (l, r) = (b.rows[0], b.rows[1])
+    let part = 1.0 / b.frames as f32
+    let eight: [8]f32 = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
+    var i = 0
+    // A block has room for some more than its frames.
+    loop i < b.frames {
+        let t = (eight + i as f32) * part
+        let (x, y) = ((^l[i] as *[8]f32).*, (^r[i] as *[8]f32).*)
+        (^l[i] as *[8]f32).* = x * (t * (to[0] - was[0]) + was[0]) + y * (t * (to[1] - was[1]) + was[1])
+        (^r[i] as *[8]f32).* = x * (t * (to[2] - was[2]) + was[2]) + y * (t * (to[3] - was[3]) + was[3])
+        i += 8
+    }
+}
+
+fn squares(row: []f32) -> f64 {
+    var sum: [8]f32 = [0.0; 8]
+    var i = 0
+    loop i + 8 <= row.len {
+        let x = (^row.ptr[i] as *[8]f32).*
+        sum = m.fma(x, x, sum)
+        i += 8
+    }
+    var all = m.sum(sum) as f64
+    loop j in i..row.len { all += (row[j] * row[j]) as f64 }
+    return all
+}
+// How the meters fall in a block of so many frames.
+type Falling = { frames: i64 = 0, peak: f64 = 1.0, rms: f64 = 1.0, fader: f64 = 1.0 }
+fn StripMeter.see(x: *StripMeter, b: *block.Block, f: *Falling) {
+    x.peak_l *= f.peak
+    x.peak_r *= f.peak
+    x.rms_l *= f.rms
+    x.rms_r *= f.rms
+    if b.silent { return }
+    let (l, r) = (b.look(0), b.look(1))
+    x.peak_l = m.max(x.peak_l, block.peak(l) as f64)
+    x.peak_r = m.max(x.peak_r, block.peak(r) as f64)
+    x.rms_l += squares(l) / b.frames as f64 * (1.0 - f.rms)
+    x.rms_r += squares(r) / b.frames as f64 * (1.0 - f.rms)
+}
+
 type StripRuntime = {
-    align: studio.Delay = studio.Delay {},
-    delay: i64 = 0,
-    eq: sfx.StereoEq = sfx.StereoEq {},
-    hpf_l: sc.Svf = sc.Svf {},
-    hpf_r: sc.Svf = sc.Svf {},
-    lpf_l: sc.Svf = sc.Svf {},
-    lpf_r: sc.Svf = sc.Svf {},
-    crusher: sfx.BitCrusher = sfx.BitCrusher {},
-    comp: sfx.Compressor = sfx.Compressor {},
+    eq: *equalizer.Equalizer,
+    eq_now: sfx.Eq = sfx.Eq { },
+    hpf: filter.Filter = filter.Filter { },
+    lpf: filter.Filter = filter.Filter { },
+    warm: Bent,
+    diode: Bent,
+    crush: *drive.Drive,
+    crushed: Crushed = Crushed { },
+    comp: *compressor.Compressor,
+    press: studio.Press = studio.Press { },
+    desk: ?*studio.Desk = null,
+    // The insert's input waits for its key; all strips' output for the slowest; and for the master, its own way and the print.
+    key_input: delay.Later,
+    wait: delay.Later,
+    route: delay.Later,
+    tap: delay.Later,
+    // What others hear as their key, if they do: after the inserts, and after the wait.
+    keyed: bool = false,
+    insert_key: block.Block,
+    det: block.Block,
     fader_lin: f64 = 1.0,
-    meter: StripMeter = StripMeter {},
-    key_input: dsp.Alignment = dsp.Alignment {},
-    insert_key: f64 = 0.0,
-    det_level: f64 = 0.0, // instantaneous post-trim / pre-fader detector amplitude
+    place: Place = Place { },
+    sent: [4]f32 = [-1.0; 4],
+    meter: StripMeter = StripMeter { },
 }
 
 up type GroupConfig = {
@@ -206,44 +295,80 @@ up fn db_to_fader(db: f64) -> f64 {
     return sc.db_to_lin(db)
 }
 
+type Group = {
+    warm: Bent,
+    comp: *compressor.Compressor,
+    press: studio.Press = studio.Press { },
+    sum: block.Block,
+    tap: delay.Later,
+    gain: f32 = -1.0,
+}
+// Once nothing has come for longer than it rings, a return is not worked out.
+type Return = { effect: mixer.Effect, wait: delay.Later, tap: delay.Later, sum: block.Block, quiet: i64 = 0, asleep: bool = true, gain: f32 = -1.0 }
+fn Return.run(r: *Return, rate: i64) {
+    if r.sum.silent {
+        if r.asleep { return }
+        r.quiet += r.sum.frames
+        if r.quiet as f64 > r.effect.tail() * rate as f64 {
+            r.asleep = true
+            r.effect.clear()
+            return
+        }
+    } else {
+        r.quiet = 0
+        r.asleep = false
+    }
+    r.effect.run(&r.sum, null)
+}
+type Made = {
+    groups: [4]Group,
+    returns: [4]Return,
+    room: *reverb.Reverb, hall: *reverb.Reverb, echoes: *echo.Echo,
+    room_now: sfx.Room, hall_now: sfx.Room, delay_now: sfx.Delay,
+    hall_low: filter.Filter = filter.Filter { },
+    limit: *limiter.Limiter,
+    // In its place when it is off.
+    late: delay.Later,
+    dc: filter.Dc = filter.Dc { },
+    limited: bool = true,
+    fader: f32 = -1.0,
+    pfl: block.Block,
+    // For `process_sample`.
+    ins: [16]block.Block,
+    one: block.Block,
+    monitor: block.Block,
+}
+
 up type Mixer = {
-    smooth_rate: f64 = 0.0,
-    smooth_gain: f64 = 0.0,
+    falling: Falling = Falling { },
     ret_fx:[4]?*dsp.Chain=[null;4],
     effects:?*dsp.Chain=null,
     bank: perf.Bank = perf.Bank {},
     latency_frames: i64 = 0,
-    compensation:[36]dsp.Alignment=[dsp.Alignment{};36],
     // Synchronous pre-master taps, after group dynamics or return processing.
-    // Residual delay from each print point to the master output.
-    tap_delay: [24]dsp.Alignment = [dsp.Alignment {};24],
-    return_print: [4]sc.Stereo = [sc.Stereo {};4],
-    strip_tap: [16]sc.Stereo = [sc.Stereo {};16],
-    group_tap: [4]sc.Stereo = [sc.Stereo {};4],
-    return_tap: [4]sc.Stereo = [sc.Stereo {};4],
+    strip_tap: [16]block.Block,
+    group_tap: [4]block.Block,
+    return_tap: [4]block.Block,
+    return_print: [4]block.Block,
     sr: i64 = 48000,
     strips: [16]StripConfig = [StripConfig {}; 16],
-    rt: [16]StripRuntime = [StripRuntime {}; 16],
+    rt: [16]StripRuntime,
     groups: [4]GroupConfig = [GroupConfig {}; 4],
-    group_comp: [4]sfx.Compressor = [sfx.Compressor {}; 4],
     group_meter: [4]StripMeter = [StripMeter {}; 4],
     // 4 shared stereo returns: 0=ShortRoom, 1=Hall, 2=TempoDelay, 3=ParallelDrive
-    ret_room: sfx.StereoReverb,
-    ret_hall: sfx.StereoReverb,
-    ret_delay: sfx.StereoDelay,
-    ret_hpf_l: sc.Svf = sc.Svf {},
-    ret_hpf_r: sc.Svf = sc.Svf {},
+    ret_room: sfx.Room = sfx.Room { decay: 0.52, damp: 0.45, width: 0.85 },
+    ret_hall: sfx.Room = sfx.Room { decay: 0.84, damp: 0.34, width: 1.05 },
+    ret_delay: sfx.Delay = sfx.Delay { time_l_s: 0.30, time_r_s: 0.45, feedback: 0.38, damp: 0.42 },
     ret_gain: [4]f64 = [1.0, 1.0, 1.0, 0.35],
     ret_solo_safe: [4]bool = [true, true, true, true],
     // Master bus & separate Monitor bus
     master_fader_db: f64 = 0.0,
     master_limiter_on: bool = true,
-    master_limiter: sfx.SafetyLimiter = sfx.SafetyLimiter {},
-    master_dc_l: sc.DcBlocker = sc.DcBlocker {},
-    master_dc_r: sc.DcBlocker = sc.DcBlocker {},
     master_meter: StripMeter = StripMeter {},
     monitor: MonitorConfig = MonitorConfig {},
     frame_cursor: i64 = 0,
+    // Nothing has gone through it yet: whatever it is turned to it is at once.
+    fresh: bool = true,
     // Compiled deterministic processing order (sidechain sources before dependents!)
     strip_order: [16]i64 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
     group_order: [4]i64 = [0, 1, 2, 3],
@@ -252,22 +377,61 @@ up type Mixer = {
     stem_include_returns: bool = true,
     stem_only_returns: bool = false,
     alloc: mem.Allocator,
+    made: Made,
+}
+
+fn later(a: mem.Allocator, frames: i64) -> delay.Later { return delay.Later.new(a, block.STEREO, frames) }
+// Another wait, if it is another.
+fn again(l: *delay.Later, a: mem.Allocator, frames: i64) {
+    if l.frames == frames {
+        l.clear()
+        return
+    }
+    l.free()
+    l.* = later(a, frames)
+}
+fn four[T](a: mem.Allocator, sr: i64, f: fn(mem.Allocator, i64) -> T) -> [4]T { return [f(a, sr), f(a, sr), f(a, sr), f(a, sr)] }
+fn sixteen[T](a: mem.Allocator, sr: i64, f: fn(mem.Allocator, i64) -> T) -> [16]T {
+    return [f(a, sr), f(a, sr), f(a, sr), f(a, sr), f(a, sr), f(a, sr), f(a, sr), f(a, sr), f(a, sr), f(a, sr), f(a, sr), f(a, sr), f(a, sr), f(a, sr), f(a, sr), f(a, sr)]
+}
+fn pair(a: mem.Allocator, sr: i64) -> block.Block { return block.Block.new(a, block.STEREO, sr) }
+fn ready(e: mixer.Effect, sr: i64) { e.prepare(sr, block.STEREO) catch { panic("kit.music.mix: an effect refused two channels") } }
+fn strip(a: mem.Allocator, sr: i64) -> StripRuntime {
+    let rt = StripRuntime {
+        eq: equalizer.Equalizer.new(a, sfx.Eq { }.settings()), warm: Bent.new(a, sfx.warm), diode: Bent.new(a, sfx.diode), crush: drive.Drive.new(a, Crushed { }.settings(sr), 2, oversample.Way.Now),
+        comp: compressor.Compressor.new(a, sfx.pressed(studio.Press { }), 0.0), key_input: later(a, 0), wait: later(a, 0), route: later(a, 0), tap: later(a, 0), insert_key: pair(a, sr), det: pair(a, sr),
+    }
+    ready(rt.eq, sr)
+    ready(rt.warm.effect, sr)
+    ready(rt.diode.effect, sr)
+    ready(rt.crush, sr)
+    ready(rt.comp, sr)
+    return rt
+}
+fn group(a: mem.Allocator, sr: i64) -> Group {
+    let g = Group { warm: Bent.new(a, sfx.warm), comp: compressor.Compressor.new(a, sfx.pressed(studio.Press { }), 0.0), sum: pair(a, sr), tap: later(a, 0) }
+    ready(g.warm.effect, sr)
+    ready(g.comp, sr)
+    return g
+}
+fn back(a: mem.Allocator, sr: i64, e: mixer.Effect) -> Return {
+    ready(e, sr)
+    return Return { effect: e, wait: later(a, 0), tap: later(a, 0), sum: pair(a, sr) }
 }
 
 up fn Mixer.init(alloc: mem.Allocator, sr: i64) -> Mixer {
-    var rm = sfx.StereoReverb.init(alloc, sr)
-    rm.decay = 0.52; rm.damp = 0.45; rm.mix = 1.0; rm.wet_only = true; rm.width = 0.85
-    var hl = sfx.StereoReverb.init(alloc, sr)
-    hl.decay = 0.84; hl.damp = 0.34; hl.mix = 1.0; hl.wet_only = true; hl.width = 1.05
-    var dl = sfx.StereoDelay.init(alloc, sr, 2.0)
-    dl.time_l_s = 0.30; dl.time_r_s = 0.45; dl.feedback = 0.38; dl.damp = 0.42; dl.mix = 1.0; dl.wet_only = true; dl.ping_pong = true
-
+    let (room, hall) = (sfx.Room { decay: 0.52, damp: 0.45, width: 0.85 }, sfx.Room { decay: 0.84, damp: 0.34, width: 1.05 })
+    let times = sfx.Delay { time_l_s: 0.30, time_r_s: 0.45, feedback: 0.38, damp: 0.42 }
+    let (r0, r1, r2) = (reverb.Reverb.new(alloc, room.settings(), 15.0), reverb.Reverb.new(alloc, hall.settings(), 15.0), echo.Echo.new(alloc, times.settings(), 2.0))
+    let limit = limiter.Limiter.new(alloc, limiter.Settings { }, limiter.AHEAD)
+    ready(limit, sr)
     var mx = Mixer {
-        sr: sr,
-        ret_room: rm,
-        ret_hall: hl,
-        ret_delay: dl,
-        alloc: alloc,
+        sr: sr, alloc: alloc, rt: sixteen(alloc, sr, strip), strip_tap: sixteen(alloc, sr, pair), group_tap: four(alloc, sr, pair), return_tap: four(alloc, sr, pair), return_print: four(alloc, sr, pair),
+        made: Made {
+            groups: four(alloc, sr, group), returns: [back(alloc, sr, r0), back(alloc, sr, r1), back(alloc, sr, r2), back(alloc, sr, drive.Drive.new(alloc, sfx.warm(2.5), 2, oversample.Way.Now))],
+            room: r0, hall: r1, echoes: r2, room_now: room, hall_now: hall, delay_now: times, limit, late: later(alloc, limit.latency()), pfl: pair(alloc, sr),
+            ins: sixteen(alloc, sr, pair), one: pair(alloc, sr), monitor: pair(alloc, sr),
+        },
     }
     loop i in 0..MAX_STRIPS { mx.strips[i].id = i }
     mx.groups[0].name = "Drums"
@@ -278,52 +442,110 @@ up fn Mixer.init(alloc: mem.Allocator, sr: i64) -> Mixer {
 }
 
 up fn Mixer.free(self: *Mixer) {
-    loop i in 0..MAX_STRIPS { self.rt[i].key_input.resize(self.alloc, 0) }
-    loop i in 0..24 {self.tap_delay[i].resize(self.alloc,0)}
-    loop i in 0..36 {self.compensation[i].resize(self.alloc,0)}
-    self.ret_room.free()
-    self.ret_hall.free()
-    self.ret_delay.free()
+    let (a, x) = (self.alloc, &self.made)
+    loop i in 0..MAX_STRIPS {
+        let rt = &self.rt[i]
+        rt.eq.free()
+        rt.warm.effect.free()
+        rt.diode.effect.free()
+        rt.crush.free()
+        rt.comp.free()
+        let desk = rt.desk
+        if desk != null { desk.free() }
+        rt.key_input.free()
+        rt.wait.free()
+        rt.route.free()
+        rt.tap.free()
+        rt.insert_key.free(a)
+        rt.det.free(a)
+        self.strip_tap[i].free(a)
+        x.ins[i].free(a)
+    }
+    loop i in 0..4 {
+        let (g, r) = (&x.groups[i], &x.returns[i])
+        g.warm.effect.free()
+        g.comp.free()
+        g.sum.free(a)
+        g.tap.free()
+        r.effect.free()
+        r.wait.free()
+        r.tap.free()
+        r.sum.free(a)
+        self.group_tap[i].free(a)
+        self.return_tap[i].free(a)
+        self.return_print[i].free(a)
+    }
+    x.limit.free()
+    x.late.free()
+    x.pfl.free(a)
+    x.one.free(a)
+    x.monitor.free(a)
+}
+
+// The levels are where they are to be, and need not go there.
+fn Mixer.settle(self: *Mixer) {
+    loop i in 0..MAX_STRIPS {
+        let rt = &self.rt[i]
+        rt.fader_lin = db_to_fader(self.strips[i].fader_db)
+        rt.place.fresh = true
+        rt.sent = [-1.0; 4]
+    }
+    loop i in 0..4 {
+        self.made.groups[i].gain = -1.0
+        self.made.returns[i].gain = -1.0
+    }
+    self.made.fader = -1.0
+    self.fresh = true
 }
 
 up fn Mixer.clear_state(self: *Mixer) {
-    loop i in 0..24 {self.tap_delay[i].clear()}
-    loop i in 0..36 {self.compensation[i].clear()}
-    let master=self.effects;if master!=null{master.clear()}
-    loop i in 0..16{let chain=self.strips[i].effects;if chain!=null{chain.clear()}}
-    loop i in 0..4{let chain=self.groups[i].effects;if chain!=null{chain.clear()}}
-    loop i in 0..4{let chain=self.ret_fx[i];if chain!=null{chain.clear()}}
-    self.ret_room.clear()
-    self.ret_hall.clear()
-    self.ret_delay.clear()
-    self.ret_hpf_l.reset()
-    self.ret_hpf_r.reset()
-    self.master_meter = StripMeter {}
-    self.master_limiter.gain = 1.0
-    self.master_dc_l = sc.DcBlocker {}
-    self.master_dc_r = sc.DcBlocker {}
+    let x = &self.made
+    let master = self.effects
+    if master != null { master.clear() }
+    loop i in 0..16 {
+        let rt = &self.rt[i]
+        let chain = self.strips[i].effects
+        if chain != null { chain.clear() }
+        let desk = rt.desk
+        if desk != null { desk.clear() }
+        rt.eq.clear()
+        rt.hpf.reset()
+        rt.lpf.reset()
+        rt.warm.effect.clear()
+        rt.diode.effect.clear()
+        rt.crush.clear()
+        rt.comp.clear()
+        rt.key_input.clear()
+        rt.wait.clear()
+        rt.route.clear()
+        rt.tap.clear()
+        rt.insert_key.clear()
+        rt.det.clear()
+        rt.meter = StripMeter { }
+        self.strip_tap[i].clear()
+    }
+    loop i in 0..4 {
+        let chain = self.groups[i].effects
+        if chain != null { chain.clear() }
+        let end = self.ret_fx[i]
+        if end != null { end.clear() }
+        let (g, r) = (&x.groups[i], &x.returns[i])
+        g.warm.effect.clear()
+        g.comp.clear()
+        g.tap.clear()
+        self.group_meter[i] = StripMeter { }
+        r.effect.clear()
+        r.wait.clear()
+        r.tap.clear()
+        r.asleep = true
+    }
+    x.hall_low.reset()
+    x.limit.clear()
+    x.late.clear()
+    x.dc = filter.Dc { }
+    self.master_meter = StripMeter { }
     self.frame_cursor = 0
-    loop i in 0..MAX_STRIPS {
-        self.rt[i].align = studio.Delay {}
-        let rack = self.strips[i].insert
-        if rack != null { rack.clear() }
-        self.rt[i].eq.clear()
-        self.rt[i].fader_lin = db_to_fader(self.strips[i].fader_db)
-        self.rt[i].hpf_l.reset()
-        self.rt[i].hpf_r.reset()
-        self.rt[i].lpf_l.reset()
-        self.rt[i].lpf_r.reset()
-        self.rt[i].crusher.reset()
-        self.rt[i].comp.env = 0.0
-        self.rt[i].key_input.clear()
-        self.rt[i].insert_key = 0.0
-        self.rt[i].det_level = 0.0
-        self.rt[i].meter = StripMeter {}
-    }
-    loop g in 0..MAX_GROUPS {
-        self.group_comp[g].env = 0.0
-        self.group_meter[g] = StripMeter {}
-    }
+    self.settle()
 }
 
 /// Compile routing off-callback: validates group/sidechain IDs, detects cycles across
@@ -387,14 +609,19 @@ up fn Mixer.compile_routing(self: *Mixer) -> void ! MixErr {
     loop order in 0..MAX_STRIPS {
         let i = self.strip_order[order]
         let insert=self.strips[i].insert
+        let old = self.rt[i].desk
+        if old != null { old.free() }
+        self.rt[i].desk = null
         if insert!=null && self.strips[i].active {
             if insert.factor!=1 && insert.factor!=2 && insert.factor!=4 {return err(MixErr.InvalidRoute)}
             loop j in 0..i {
                 if self.strips[j].active && self.strips[j].insert==insert {return err(MixErr.InvalidRoute)}
             }
+            self.rt[i].desk = studio.Desk.new(self.alloc, insert.*, self.sr)
         }
         let chain=self.strips[i].effects
-        let lag=(if insert!=null {studio.latency(insert.factor)}else{0})+(if chain!=null {chain.latency}else{0})
+        let desk = self.rt[i].desk
+        let lag=(if desk!=null {desk.latency}else{0})+(if chain!=null {chain.latency}else{0})
         if self.strips[i].active {
             let source = self.strips[i].sidechain_strip
             if source >= 0 && chain != null && chain.uses_key() {
@@ -405,29 +632,15 @@ up fn Mixer.compile_routing(self: *Mixer) -> void ! MixErr {
         }
     }
 
-    // 3. Configure per-strip EQ, compressor, and smooth fader initial gain
-    let sr_f = self.sr as f64
+    // 3. Waits, and who is a key
     loop s in 0..MAX_STRIPS {
-        let cfg = &self.strips[s]
-        self.rt[s].key_input.resize(self.alloc, wait[s])
-        self.rt[s].insert_key = 0.0
-        self.rt[s].det_level = 0.0
-        self.rt[s].delay = self.latency_frames - arrival[s]
-        self.compensation[s].resize(self.alloc,if cfg.active {self.rt[s].delay}else{0})
-        self.rt[s].eq.configure(sr_f, 110.0, cfg.eq_low_db, cfg.eq_mid_hz, 1.1, cfg.eq_mid_db, 6500.0, cfg.eq_hi_db)
-        self.rt[s].comp.enabled = cfg.comp_enabled
-        self.rt[s].comp.threshold_db = cfg.comp_threshold_db
-        self.rt[s].comp.ratio = cfg.comp_ratio
-        self.rt[s].comp.attack_s = cfg.comp_attack_s
-        self.rt[s].comp.release_s = cfg.comp_release_s
-        self.rt[s].comp.makeup_db = cfg.comp_makeup_db
-        self.rt[s].fader_lin = db_to_fader(cfg.fader_db)
+        let rt = &self.rt[s]
+        again(&rt.key_input, self.alloc, wait[s])
+        again(&rt.wait, self.alloc, if self.strips[s].active { self.latency_frames - arrival[s] } else { 0 })
+        rt.keyed = false
+        loop other in 0..MAX_STRIPS { if self.strips[other].sidechain_strip == s { rt.keyed = true } }
     }
-    loop g in 0..MAX_GROUPS {
-        self.group_comp[g].enabled = self.groups[g].comp_enabled
-        self.group_comp[g].threshold_db = self.groups[g].comp_threshold_db
-        self.group_comp[g].ratio = self.groups[g].comp_ratio
-    }
+    self.settle()
     // Strips reach sends together. Delay each group input by the difference
     // between its downstream path and the longest path to the master.
     var paths=[0;4]
@@ -439,22 +652,21 @@ up fn Mixer.compile_routing(self: *Mixer) -> void ! MixErr {
         let chain=self.groups[g].effects
         paths[g]=(if chain!=null {chain.latency}else{0})+(if parent>=0 {paths[parent]}else{0})
         if paths[g]>longest {longest=paths[g]}
-        self.compensation[32+g].resize(self.alloc,0)
     }
     loop i in 0..16 {
         let g=self.strips[i].group_idx
-        self.compensation[i+16].resize(self.alloc,if self.strips[i].active {longest-(if g>=0 {paths[g]}else{0})}else{0})
+        again(&self.rt[i].route, self.alloc, if self.strips[i].active {longest-(if g>=0 {paths[g]}else{0})}else{0})
     }
-    loop i in 0..4 {let r=self.ret_fx[i];self.compensation[32+i].resize(self.alloc,longest-(if r!=null{r.latency}else{0}))}
+    loop i in 0..4 {let r=self.ret_fx[i];again(&self.made.returns[i].wait, self.alloc, longest-(if r!=null{r.latency}else{0}))}
     let master=self.effects
-    let final_delay=if master!=null {master.latency}else{0}
+    let final_delay=(if master!=null {master.latency}else{0})+self.made.limit.latency()
     loop i in 0..16 {
-        self.tap_delay[i].resize(self.alloc,if self.strips[i].active {longest+final_delay}else{0})
+        again(&self.rt[i].tap, self.alloc, if self.strips[i].active {longest+final_delay}else{0})
     }
     loop g in 0..4 {
         let parent=self.groups[g].parent_group
-        self.tap_delay[16+g].resize(self.alloc,final_delay+(if parent>=0 {paths[parent]}else{0}))
-        self.tap_delay[20+g].resize(self.alloc,final_delay)
+        again(&self.made.groups[g].tap, self.alloc, final_delay+(if parent>=0 {paths[parent]}else{0}))
+        again(&self.made.returns[g].tap, self.alloc, final_delay)
     }
     self.latency_frames+=longest+final_delay
     return ok()
@@ -476,233 +688,218 @@ up fn Mixer.demand(self:*Mixer)->i64{
     return mask
 }
 
-/// Process one stereo sample across all 16 input strips (`inputs[0..16]`), groups, returns,
-/// and master bus. Writes the recorded master sample to `out_master` and the independent
-/// monitor audition sample to `out_monitor` (optional). Zero heap allocations!
-up fn Mixer.process_sample(self: *Mixer, inputs: ^sc.Stereo, out_master: *sc.Stereo, out_monitor: ?*sc.Stereo) {
-    let sr_f = self.sr as f64
-    if self.smooth_rate != sr_f {
-        self.smooth_rate = sr_f
-        self.smooth_gain = 1.0 - m.exp(-1.0 / (0.008 * sr_f))
+fn ease(b: *block.Block, last: *f32, to: f32) {
+    let from = if last.* < 0.0 { to } else { last.* }
+    last.* = to
+    b.scale(from, to)
+}
+fn copy(to: *block.Block, from: *block.Block) {
+    to.frames = from.frames
+    to.clear()
+    to.add(from, 1.0, 1.0)
+}
+fn press(c: *compressor.Compressor, now: *studio.Press, to: studio.Press, fresh: bool) {
+    if to == now.* { return }
+    sfx.turn(c, sfx.pressed(to), 0.005, fresh)
+    now.* = to
+}
+
+// A strip's own sound, before its fader: in place.
+fn Mixer.strip(self: *Mixer, s: i64, x: *block.Block) {
+    let (cfg, rt) = (&self.strips[s], &self.rt[s])
+    let trim = ((if cfg.trim_db == 0.0 { 1.0 } else { sc.db_to_lin(cfg.trim_db) }) * (if cfg.polarity_invert { -1.0 } else { 1.0 })) as f32
+    x.scale(trim, trim)
+    if cfg.hpf_hz > 15.0 { rt.hpf.run(x, filter.Band { shape: filter.Shape.HighPass, hz: cfg.hpf_hz as f32 }) }
+    let eq = sfx.Eq { low_hz: 110.0, low_db: cfg.eq_low_db, mid_hz: cfg.eq_mid_hz, mid_q: 1.1, mid_db: cfg.eq_mid_db, hi_hz: 6500.0, hi_db: cfg.eq_hi_db }
+    if !(eq.plain() && rt.eq_now.plain()) {
+        if eq != rt.eq_now { sfx.turn(rt.eq, eq.settings(), 0.005, self.fresh) }
+        rt.eq.run(x, null)
     }
-    let fader_smooth = self.smooth_gain
-
-    // Check if any strip is soloed (solo-in-place)
-    var any_solo = false
-    loop s in 0..MAX_STRIPS {
-        if self.strips[s].active && self.strips[s].solo { any_solo = true; break }
+    rt.eq_now = eq
+    rt.warm.run(x, cfg.drive, self.fresh)
+    rt.diode.run(x, if cfg.drive_lane.count > 0 { cfg.drive_lane.eval(self.frame_cursor) } else { cfg.diode_drive }, self.fresh)
+    let crushed = Crushed { bits: cfg.crush_bits, div: cfg.crush_div, mix: cfg.crush_mix }
+    if crushed.mix > 0.0 || rt.crushed.mix > 0.0 {
+        if crushed != rt.crushed { sfx.turn(rt.crush, crushed.settings(self.sr), 0.0, self.fresh) }
+        rt.crushed = crushed
+        rt.crush.run(x, null)
     }
+    let low = if cfg.lpf_lane.count > 0 { cfg.lpf_lane.eval(self.frame_cursor) } else { cfg.post_lpf_hz }
+    if low > 25.0 { rt.lpf.run(x, filter.Band { shape: filter.Shape.LowPass, hz: low as f32, q: cfg.post_lpf_q as f32 }) }
 
-    var solo_groups=0
-    loop g in 0..4{if self.groups[g].solo{solo_groups=solo_groups | (1<<g)}}
-    var grp_bus: [4]sc.Stereo = [sc.Stereo {}; 4]
-    var ret_in: [4]sc.Stereo = [sc.Stereo {}; 4]
-    var master_dry = sc.Stereo {}
-    var pfl_sig = sc.Stereo {}
-
-    // 1. Process strips in topological order (sidechain detectors BEFORE dependents!)
-    loop oi in 0..MAX_STRIPS {
-        let s = self.strip_order[oi]
-        self.strip_tap[s]=sc.Stereo {}
-        let cfg = &self.strips[s]
-        if !cfg.active { continue }
-        let rt = &self.rt[s]
-
-        // Trim + polarity
-        let trim = (if cfg.trim_db==0.0 {1.0} else {sc.db_to_lin(cfg.trim_db)}) * (if cfg.polarity_invert { -1.0 } else { 1.0 })
-        var sig = sc.Stereo { l: inputs[s].l * trim, r: inputs[s].r * trim }
-
-        // Optional HPF (e.g. 105 Hz on RelayTeeth so sub stays uncluttered)
-        if cfg.hpf_hz > 15.0 {
-            sig.l = rt.hpf_l.process(sig.l, cfg.hpf_hz, 0.707, sr_f, sc.FilterMode.Highpass)
-            sig.r = rt.hpf_r.process(sig.r, cfg.hpf_hz, 0.707, sr_f, sc.FilterMode.Highpass)
-        }
-        // Strip EQ, Saturation, Asymmetric Diode Clipper, BitCrusher & Post-Distortion Tone LPF!
-        sig = rt.eq.process(sig)
-        if cfg.drive > 0.001 { sig = sfx.saturate(sig, cfg.drive) }
-        let d_drv = if cfg.drive_lane.count > 0 { cfg.drive_lane.eval(self.frame_cursor) } else { cfg.diode_drive }
-        if d_drv > 0.001 { sig = sfx.diode_clip(sig, d_drv) }
-        if cfg.crush_mix > 0.001 { sig = rt.crusher.process(sig, cfg.crush_bits, cfg.crush_div, cfg.crush_mix) }
-        let p_lpf = if cfg.lpf_lane.count > 0 { cfg.lpf_lane.eval(self.frame_cursor) } else { cfg.post_lpf_hz }
-        if p_lpf > 25.0 {
-            sig.l = rt.lpf_l.process(sig.l, p_lpf, cfg.post_lpf_q, sr_f, sc.FilterMode.Lowpass)
-            sig.r = rt.lpf_r.process(sig.r, p_lpf, cfg.post_lpf_q, sr_f, sc.FilterMode.Lowpass)
-        }
-
-        let chain=cfg.effects
-        if chain != null {
-            if rt.key_input.n > 0 { sig = rt.key_input.tick(sig) }
-            let key = if cfg.sidechain_strip >= 0 { self.rt[cfg.sidechain_strip].insert_key } else { -1.0 }
-            sig = chain.tick(sig, key)
-        }
-        let rack=cfg.insert
-        if rack!=null {sig=rack.process(sig,sr_f)}
-        rt.insert_key = m.max(m.abs(sig.l), m.abs(sig.r))
-        if rt.delay>0 {sig=self.compensation[s].tick(sig)}
-
-        // Capture detector level BEFORE mute/fader so silent triggers & soloed bass work!
-        rt.det_level = m.max(m.abs(sig.l), m.abs(sig.r))
-
-        // External-keyed or self-keyed Compressor
-        if cfg.comp_enabled {
-            let det = if cfg.sidechain_strip >= 0 { self.rt[cfg.sidechain_strip].det_level } else { -1.0 }
-            let pre_pk = m.max(m.abs(sig.l), m.abs(sig.r))
-            sig = rt.comp.process(sig, det, sr_f)
-            let post_pk = m.max(m.abs(sig.l), m.abs(sig.r))
-            rt.meter.gr_db = if pre_pk > 1.0e-7 { sc.lin_to_db(post_pk / pre_pk) } else { 0.0 }
-        } else {
-            rt.meter.gr_db = 0.0
-        }
-
-        // Capture PFL monitor tap (pre-fader, pre-mute)
-        if self.monitor.pfl_strip == s { pfl_sig = sig }
-
-        // Stem isolation mask (keeps sidechains & detectors 100% active while muting audible contribution!)
-        let audible_in_stem = !self.stem_only_returns && ((self.stem_strip_mask < 0) || ((self.stem_strip_mask & (1 << s)) != 0))
-        var muted = cfg.mute || cfg.silent_key_only || (any_solo && !cfg.solo && !cfg.solo_safe)
-        if solo_groups!=0 && !cfg.solo_safe{
-            var group=cfg.group_idx
-            var keep=false
-            loop hop in 0..4{
-                if group<0{break}
-                if (solo_groups & (1<<group))!=0{keep=true;break}
-                group=self.groups[group].parent_group
-            }
-            if !keep{muted=true}
-        }
-
-        // Pre-fader aux sends (active even when fader is at -inf, respect solo isolation and silent keys)
-        if !muted {
-            loop r in 0..MAX_RETURNS {
-                if cfg.send_pre[r] && cfg.send_lvl[r] > 1.0e-5 {
-                    ret_in[r].l += sig.l * cfg.send_lvl[r]
-                    ret_in[r].r += sig.r * cfg.send_lvl[r]
-                }
-            }
-        }
-
-        // Smooth fader + width + balance/pan
-        let target_f = db_to_fader(cfg.fader_db)
-        rt.fader_lin += (target_f - rt.fader_lin) * fader_smooth
-        if target_f == 0.0 && rt.fader_lin < 1.0e-6 { rt.fader_lin = 0.0 }
-        var post = sc.Stereo { l: sig.l * rt.fader_lin, r: sig.r * rt.fader_lin }
-        if m.abs(cfg.width - 1.0) > 0.001 { post = sfx.stereo_widen(post, cfg.width) }
-        if m.abs(cfg.pan) > 0.001 {
-            let pg = sc.pan_gains(cfg.pan)
-            post.l *= pg.l * 1.41421356
-            post.r *= pg.r * 1.41421356
-        }
-
-        // Update live strip meters (peak hold with gentle decay + RMS)
-        let al = m.abs(post.l)
-        let ar = m.abs(post.r)
-        rt.meter.peak_l = m.max(al, rt.meter.peak_l * 0.9995)
-        rt.meter.peak_r = m.max(ar, rt.meter.peak_r * 0.9995)
-        rt.meter.rms_l = rt.meter.rms_l * 0.995 + (post.l * post.l) * 0.005
-        rt.meter.rms_r = rt.meter.rms_r * 0.995 + (post.r * post.r) * 0.005
-
-        // Muted time must still drain both delay lines.
-        let print_in=if muted {sc.Stereo {}} else {post}
-        let routed=self.compensation[16+s].tick(print_in)
-        self.strip_tap[s]=self.tap_delay[s].tick(print_in)
-        if !muted {
-            // Post-fader aux sends (with optional continuous automation lane!)
-            loop r in 0..MAX_RETURNS {
-                if !cfg.send_pre[r] {
-                    let slvl = if cfg.send_lane.count > 0 && r == cfg.send_lane_target {
-                        cfg.send_lane.eval(self.frame_cursor)
-                    } else {
-                        cfg.send_lvl[r]
-                    }
-                    if slvl > 1.0e-5 {
-                        ret_in[r].l += post.l * slvl
-                        ret_in[r].r += post.r * slvl
-                    }
-                }
-            }
-            if audible_in_stem {
-                if cfg.group_idx >= 0 {
-                    grp_bus[cfg.group_idx].l += routed.l
-                    grp_bus[cfg.group_idx].r += routed.r
-                } else {
-                    master_dry.l += routed.l
-                    master_dry.r += routed.r
-                }
-            }
-        }
+    let chain = cfg.effects
+    if chain != null {
+        rt.key_input.run(x)
+        chain.run(x, if cfg.sidechain_strip >= 0 { &self.rt[cfg.sidechain_strip].insert_key } else { null })
     }
-
-    // 2. Process subgroups in topological order
-    loop oi in 0..MAX_GROUPS {
-        let g = self.group_order[oi]
-        let gcfg = self.groups[g]
-        var gs = if gcfg.mute {sc.Stereo {}} else {grp_bus[g]}
-        let chain=gcfg.effects;if chain!=null{gs=chain.tick(gs,-1.0)}
-        if gcfg.drive > 0.001 { gs = sfx.saturate(gs, gcfg.drive) }
-        if gcfg.comp_enabled { gs = self.group_comp[g].process(gs, -1.0, sr_f) }
-        let gf = db_to_fader(gcfg.fader_db)
-        gs.l *= gf; gs.r *= gf
-        if gcfg.mute { gs = sc.Stereo {} }
-        self.group_tap[g]=self.tap_delay[16+g].tick(gs)
-        self.group_meter[g].peak_l = m.max(m.abs(gs.l), self.group_meter[g].peak_l * 0.9995)
-        self.group_meter[g].peak_r = m.max(m.abs(gs.r), self.group_meter[g].peak_r * 0.9995)
-        if gcfg.parent_group >= 0 {
-            grp_bus[gcfg.parent_group].l += gs.l
-            grp_bus[gcfg.parent_group].r += gs.r
-        } else {
-            master_dry.l += gs.l
-            master_dry.r += gs.r
-        }
+    let (desk, rack) = (rt.desk, cfg.insert)
+    if desk != null && rack != null {
+        desk.set(rack)
+        desk.run(x)
     }
-
-    // 3. Process 4 shared 100%-wet stereo returns (with 120 Hz HPF on reverb returns to keep low end clean!)
-    loop i in 0..4 {ret_in[i]=self.compensation[32+i].tick(ret_in[i])}
-    var wet = sc.Stereo {}
-    let r0 = self.ret_room.process(ret_in[0])
-    let r1_raw = self.ret_hall.process(ret_in[1])
-    let r1 = sc.Stereo {
-        l: self.ret_hpf_l.process(r1_raw.l, 120.0, 0.707, sr_f, sc.FilterMode.Highpass),
-        r: self.ret_hpf_r.process(r1_raw.r, 120.0, 0.707, sr_f, sc.FilterMode.Highpass),
+    if rt.keyed { copy(&rt.insert_key, x) }
+    rt.wait.run(x)
+    // Before mute and fader, so that a key nobody hears works.
+    if rt.keyed { copy(&rt.det, x) }
+    rt.meter.gr_db = 0.0
+    if cfg.comp_enabled {
+        press(rt.comp, &rt.press, studio.Press { threshold_db: cfg.comp_threshold_db, ratio: cfg.comp_ratio, attack_s: cfg.comp_attack_s, release_s: cfg.comp_release_s, makeup_db: cfg.comp_makeup_db }, self.fresh)
+        rt.comp.run(x, if cfg.sidechain_strip >= 0 { &self.rt[cfg.sidechain_strip].det } else { null })
+        rt.meter.gr_db = units.to_db(rt.comp.held.get() as f64)
     }
-    let r2 = self.ret_delay.process(ret_in[2])
-    let r3 = sfx.saturate(ret_in[3], 2.5)
-    self.return_tap=[r0,r1,r2,r3]
+}
+// Whether mutes and solos leave nothing of it.
+fn Mixer.silences(self: *Mixer, s: i64, solo: bool, groups: i64) -> bool {
+    let cfg = &self.strips[s]
+    if cfg.mute || cfg.silent_key_only || (solo && !cfg.solo && !cfg.solo_safe) { return true }
+    if groups == 0 || cfg.solo_safe { return false }
+    var g = cfg.group_idx
+    loop _ in 0..4 {
+        if g < 0 { break }
+        if (groups & (1 << g)) != 0 { return false }
+        g = self.groups[g].parent_group
+    }
+    return true
+}
+fn Mixer.send(self: *Mixer, s: i64, r: i64, x: *block.Block, level: f64) {
+    let last = &self.rt[s].sent[r]
+    let to = if level > 1.0e-5 { level as f32 } else { 0.0 }
+    self.made.returns[r].sum.add(x, if last.* < 0.0 { to } else { last.* }, to)
+    last.* = to
+}
+
+/// One block of all 16 strips, the groups, the returns and the master. `inputs` are 16 of two channels, which are changed;
+/// `out` says how many frames. `monitor` is what the one at the desk hears, which changes nothing of `out`.
+up fn Mixer.run(self: *Mixer, inputs: ^block.Block, out: *block.Block, monitor: ?*block.Block) {
+    let (n, x, fall) = (out.frames, &self.made, &self.falling)
+    if fall.frames != n {
+        fall.* = Falling { frames: n, peak: m.pow(0.9995, n as f64), rms: m.pow(0.995, n as f64), fader: m.exp(-n as f64 / (0.008 * self.sr as f64)) }
+    }
+    var (solo, solo_groups) = (false, 0)
+    loop s in 0..MAX_STRIPS { if self.strips[s].active && self.strips[s].solo { solo = true } }
+    loop g in 0..4 { if self.groups[g].solo { solo_groups = solo_groups | (1 << g) } }
+    out.clear()
     loop i in 0..4 {
-        let r=self.ret_fx[i]
-        if r!=null {self.return_tap[i]=r.tick(self.return_tap[i],-1.0)}
-        let send=sc.Stereo {l:self.return_tap[i].l*self.ret_gain[i],r:self.return_tap[i].r*self.ret_gain[i]}
-        self.return_print[i]=self.tap_delay[20+i].tick(send)
-        if self.stem_include_returns {
-            wet.l+=send.l
-            wet.r+=send.r
-        }
+        x.groups[i].sum.frames = n
+        x.groups[i].sum.clear()
+        x.returns[i].sum.frames = n
+        x.returns[i].sum.clear()
     }
 
-    // 4. Master sum + optional nonlinear safety limiter (kept separate from pre-master additive stems!)
-    let mf = db_to_fader(self.master_fader_db)
-    var m_out = sc.Stereo { l: (master_dry.l + wet.l) * mf, r: (master_dry.r + wet.r) * mf }
-    let master=self.effects;if master!=null{m_out=master.tick(m_out,-1.0)}
+    // Those that are a key come before those that listen to them.
+    loop order in 0..MAX_STRIPS {
+        let s = self.strip_order[order]
+        let (cfg, rt, b) = (&self.strips[s], &self.rt[s], &inputs[s])
+        let tap = &self.strip_tap[s]
+        if !cfg.active {
+            tap.frames = n
+            tap.clear()
+            continue
+        }
+        assert(b.frames == n)
+        self.strip(s, b)
+        if self.monitor.pfl_strip == s { copy(&x.pfl, b) }
+        let muted = self.silences(s, solo, solo_groups)
+        if !muted { loop r in 0..MAX_RETURNS { if cfg.send_pre[r] { self.send(s, r, b, cfg.send_lvl[r]) } } }
+
+        let target = db_to_fader(cfg.fader_db)
+        rt.fader_lin = target + (rt.fader_lin - target) * fall.fader
+        if m.abs(rt.fader_lin - target) < 1.0e-6 { rt.fader_lin = target }
+        let wide = sc.clamp(cfg.width, 0.0, 2.0)
+        let sides = if m.abs(cfg.pan) > 0.001 { sc.pan_gains(cfg.pan) } else { sc.Stereo { l: 0.70710678, r: 0.70710678 } }
+        let (l, r) = (sides.l * 1.41421356 * rt.fader_lin, sides.r * 1.41421356 * rt.fader_lin)
+        let (own, other) = (0.5 * (1.0 + wide), 0.5 * (1.0 - wide))
+        rt.place.run(b, [(l * own) as f32, (l * other) as f32, (r * other) as f32, (r * own) as f32])
+        rt.meter.see(b, fall)
+        // Muted time must still drain both waits.
+        if muted { b.clear() }
+        copy(tap, b)
+        rt.tap.run(tap)
+        if !muted {
+            loop r in 0..MAX_RETURNS {
+                if cfg.send_pre[r] { continue }
+                self.send(s, r, b, if cfg.send_lane.count > 0 && r == cfg.send_lane_target { cfg.send_lane.eval(self.frame_cursor) } else { cfg.send_lvl[r] })
+            }
+        }
+        rt.route.run(b)
+        let heard = !self.stem_only_returns && (self.stem_strip_mask < 0 || (self.stem_strip_mask & (1 << s)) != 0)
+        if !muted && heard { (if cfg.group_idx >= 0 { &x.groups[cfg.group_idx].sum } else { out }).add(b, 1.0, 1.0) }
+    }
+
+    loop order in 0..MAX_GROUPS {
+        let i = self.group_order[order]
+        let (cfg, g) = (&self.groups[i], &x.groups[i])
+        let b = &g.sum
+        if cfg.mute { b.clear() }
+        let chain = cfg.effects
+        if chain != null { chain.run(b, null) }
+        g.warm.run(b, cfg.drive, self.fresh)
+        if cfg.comp_enabled {
+            press(g.comp, &g.press, studio.Press { threshold_db: cfg.comp_threshold_db, ratio: cfg.comp_ratio }, self.fresh)
+            g.comp.run(b, null)
+        }
+        ease(b, &g.gain, db_to_fader(cfg.fader_db) as f32)
+        if cfg.mute { b.clear() }
+        copy(&self.group_tap[i], b)
+        g.tap.run(&self.group_tap[i])
+        self.group_meter[i].see(b, fall)
+        (if cfg.parent_group >= 0 { &x.groups[cfg.parent_group].sum } else { out }).add(b, 1.0, 1.0)
+    }
+
+    if self.ret_room != x.room_now { sfx.turn(x.room, self.ret_room.settings(), 0.05, self.fresh) }
+    if self.ret_hall != x.hall_now { sfx.turn(x.hall, self.ret_hall.settings(), 0.05, self.fresh) }
+    if self.ret_delay != x.delay_now { sfx.turn(x.echoes, self.ret_delay.settings(), 0.05, self.fresh) }
+    x.room_now = self.ret_room
+    x.hall_now = self.ret_hall
+    x.delay_now = self.ret_delay
+    loop i in 0..4 {
+        let r = &x.returns[i]
+        let b = &r.sum
+        r.wait.run(b)
+        r.run(self.sr)
+        if i == 1 && !b.silent { x.hall_low.run(b, filter.Band { shape: filter.Shape.HighPass, hz: 120.0 }) }
+        let chain = self.ret_fx[i]
+        if chain != null { chain.run(b, null) }
+        copy(&self.return_tap[i], b)
+        ease(b, &r.gain, self.ret_gain[i] as f32)
+        copy(&self.return_print[i], b)
+        r.tap.run(&self.return_print[i])
+        if self.stem_include_returns { out.add(b, 1.0, 1.0) }
+    }
+
+    ease(out, &x.fader, db_to_fader(self.master_fader_db) as f32)
+    let master = self.effects
+    if master != null { master.run(out, null) }
     if self.master_limiter_on {
-        m_out.l = self.master_dc_l.process(m_out.l)
-        m_out.r = self.master_dc_r.process(m_out.r)
-        m_out = self.master_limiter.process(m_out, sr_f)
+        if !x.limited { x.limit.clear() }
+        x.dc.run(out)
+        x.limit.run(out, null)
+    } else { x.late.run(out) }
+    x.limited = self.master_limiter_on
+    self.master_meter.see(out, fall)
+    if monitor != null {
+        copy(monitor, if self.monitor.pfl_strip >= 0 { &x.pfl } else { out })
+        let gain = (sc.db_to_lin(self.monitor.gain_db) * (if self.monitor.dim { sc.db_to_lin(-18.0) } else { 1.0 })) as f32
+        monitor.scale(gain, gain)
+        if self.monitor.mono_fold { Place { }.run(monitor, [0.5; 4]) }
     }
-    self.master_meter.peak_l = m.max(m.abs(m_out.l), self.master_meter.peak_l * 0.9995)
-    self.master_meter.peak_r = m.max(m.abs(m_out.r), self.master_meter.peak_r * 0.9995)
-    out_master.* = m_out
-
-    // 5. Independent Monitor Tap (never alters `out_master`!)
-    if out_monitor != null {
-        var mon = if self.monitor.pfl_strip >= 0 { pfl_sig } else { m_out }
-        let mg = sc.db_to_lin(self.monitor.gain_db) * (if self.monitor.dim { sc.db_to_lin(-18.0) } else { 1.0 })
-        mon.l *= mg; mon.r *= mg
-        if self.monitor.mono_fold {
-            let mid = 0.5 * (mon.l + mon.r)
-            mon.l = mid; mon.r = mid
-        }
-        out_monitor.* = mon
+    self.frame_cursor += n
+    self.fresh = false
+}
+/// One frame, for whoever goes frame by frame: many times dearer than blocks.
+up fn Mixer.process_sample(self: *Mixer, inputs: ^sc.Stereo, out_master: *sc.Stereo, out_monitor: ?*sc.Stereo) {
+    let x = &self.made
+    loop i in 0..16 {
+        let b = &x.ins[i]
+        b.frames = 1
+        b.row(0)[0] = inputs[i].l as f32
+        b.row(1)[0] = inputs[i].r as f32
+        b.silent = inputs[i].l == 0.0 && inputs[i].r == 0.0
     }
-    self.frame_cursor += 1
+    x.one.frames = 1
+    self.run(^x.ins[0], &x.one, if out_monitor != null { &x.monitor } else { null })
+    out_master.* = sc.Stereo { l: x.one.rows[0][0] as f64, r: x.one.rows[1][0] as f64 }
+    if out_monitor != null { out_monitor.* = sc.Stereo { l: x.monitor.rows[0][0] as f64, r: x.monitor.rows[1][0] as f64 } }
 }
 
 // -----------------------------------------------------------------------------
@@ -725,13 +922,18 @@ up fn render_score_checked(alloc: mem.Allocator, sc_in: *score.Score, mx: *Mixer
     defer plan.free()
     mx.clear_state()
     let out=mem.alloc_array[f32](alloc,total_f*2)
-    var ins=[sc.Stereo{};16]
-    var m_s=sc.Stereo{}
-    loop f in 0..total_f+mx.latency_frames {
-        let _=plan.tick(mx.bank,^ins[0],true)
-        mx.process_sample(^ins[0], &m_s, null)
-        let w=f-mx.latency_frames
-        if w>=0 {out[w*2]=m_s.l as f32; out[w*2+1]=m_s.r as f32}
+    var to = pair(alloc, sr)
+    defer to.free(alloc)
+    var w = -mx.latency_frames
+    loop w < total_f {
+        to.frames = m.min(block.FRAMES, total_f - w)
+        plan.feed(mx.bank, &mx.made.ins, to.frames, true)
+        mx.run(^mx.made.ins[0], &to, null)
+        loop i in m.max(-w, 0)..to.frames {
+            out[(w + i) * 2] = to.rows[0][i]
+            out[(w + i) * 2 + 1] = to.rows[1][i]
+        }
+        w += to.frames
     }
     return ok(out)
 }

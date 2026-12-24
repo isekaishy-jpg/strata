@@ -1,0 +1,195 @@
+//! Tones and noise from nothing: for tests, for synthesizers, for a sound that is not made yet.
+//!
+//!     var t = tone.Wave { shape: tone.Shape.Saw, hz: 220.0 }
+//!     t.fill(row, 48000)                                      // each block, and on from there in the next
+
+use std.math
+
+/// The shape of one round of a tone, from -1 to 1.
+up type Shape: u8 =
+    | Sine
+    /// Up evenly, and down at once.
+    | Saw
+    /// Up for `width` of the round, and down for the rest.
+    | Square
+    /// Up and down evenly.
+    | Triangle
+
+/// A tone that goes on for ever. The steps in it are rounded off by as much as the rate asks for, so that a high one has next to
+/// no tones that do not belong to it.
+up type Wave = {
+    shape: Shape = Shape.Sine,
+    /// Below half the rate.
+    hz: f32 = 440.0,
+    gain: f32 = 1.0,
+    width: f32 = 0.5,
+    /// Where in its round it is, 0 to 1.
+    at: f64 = 0.0,
+    // Where `hz` was at the end of the last block, below 0 before the first; and the triangle so far.
+    from: f32 = -1.0,
+    sum: f32 = 0.0,
+}
+
+// How far a step from up to down at 0 is from one that has no tones too high, near it: over a frame on both sides. `t` is in
+// rounds and `d` a frame.
+fn step(t: f32, d: f32) -> f32 {
+    if t < d {
+        let x = t / d
+        return x + x - x * x - 1.0
+    }
+    if t > 1.0 - d {
+        let x = (t - 1.0) / d
+        return x * x + x + x + 1.0
+    }
+    return 0.0
+}
+
+/// Writes the next frames, `hz` going evenly from where it was. For the audio thread.
+up fn Wave.fill(w: *Wave, out: []f32, rate: i64) {
+    let n = out.len
+    if n == 0 { return }
+    let top = rate as f32 * 0.499
+    let to = if math.is_finite(w.hz) { math.clamp(w.hz, 0.0, top) } else { 0.0 }
+    if w.from < 0.0 {
+        w.from = to
+        // A triangle begins at its bottom.
+        w.sum = -1.0
+    }
+    var d = w.from as f64 / rate as f64
+    let more = (to - w.from) as f64 / rate as f64 / n as f64
+    let width = math.clamp(w.width, 0.01, 0.99)
+    var (at, sum) = (w.at, w.sum)
+    loop i in 0..n {
+        let (t, s) = (at as f32, d as f32)
+        let x = match w.shape {
+            Sine => math.sin(at * math.TAU) as f32
+            Saw => 2.0 * t - 1.0 - step(t, s)
+            _ => {
+                let wide = if w.shape == Shape.Triangle { 0.5 as f32 } else { width }
+                let there = if t >= wide { t - wide } else { t - wide + 1.0 }
+                (if t < wide { 1.0 as f32 } else { -1.0 }) + step(t, s) - step(there, s)
+            }
+        }
+        if w.shape == Shape.Triangle {
+            // A square added up, which leaks a little so that no mistake stays.
+            out[i] = sum * w.gain
+            sum = sum * (1.0 - s * 0.01) + 4.0 * s * x
+        } else {
+            out[i] = x * w.gain
+        }
+        at += d
+        d += more
+        if at >= 1.0 { at -= 1.0 }
+    }
+    w.at = at
+    w.sum = sum
+    w.from = to
+}
+
+/// What noise is made of.
+up type Colour: u8 =
+    /// As much in each tone.
+    | White
+    /// As much in each octave, as ears have it even: 3 dB an octave down.
+    | Pink
+    /// 6 dB an octave down: surf and far thunder.
+    | Brown
+
+/// Noise, the same for the same seed.
+up type Noise = {
+    colour: Colour = Colour.White,
+    gain: f32 = 1.0,
+    seed: u64 = 1,
+    // What colours it.
+    kept: [7]f32 = [0.0; 7],
+}
+
+/// Writes the next frames, from -1 to 1. For the audio thread.
+up fn Noise.fill(w: *Noise, out: []f32) {
+    var (s, k) = (w.seed, w.kept)
+    loop i in 0..out.len {
+        // SplitMix: any seed will do.
+        s = s +% 0x9E3779B97F4A7C15
+        var z = (s ^ (s >> 30)) *% 0xBF58476D1CE4E5B9
+        z = (z ^ (z >> 27)) *% 0x94D049BB133111EB
+        let x = ((z ^ (z >> 31)) >> 40) as i64 as f32 * 1.1920929e-7 - 1.0
+        out[i] = w.gain * match w.colour {
+            White => x
+            Pink => {
+                // Kellet's sum of seven, within 0.05 dB of the line from 9 Hz on at 44,100 a second.
+                k[0] = 0.99886 * k[0] + x * 0.0555179
+                k[1] = 0.99332 * k[1] + x * 0.0750759
+                k[2] = 0.969 * k[2] + x * 0.153852
+                k[3] = 0.8665 * k[3] + x * 0.3104856
+                k[4] = 0.55 * k[4] + x * 0.5329522
+                k[5] = -0.7616 * k[5] - x * 0.016898
+                let sum = k[0] + k[1] + k[2] + k[3] + k[4] + k[5] + k[6] + x * 0.5362
+                k[6] = x * 0.115926
+                math.clamp(sum * 0.11, -1.0, 1.0)
+            }
+            Brown => {
+                k[0] = (k[0] + x * 0.02) * 0.9980392
+                math.clamp(k[0] * 3.5, -1.0, 1.0)
+            }
+        }
+    }
+    w.seed = s
+    w.kept = k
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+fn power(x: []f32, hz: f64) -> f64 {
+    var (a, b) = (0.0, 0.0)
+    loop i in 0..x.len {
+        let w = math.TAU * hz * i as f64 / 48000.0
+        a += x[i] as f64 * math.cos(w)
+        b += x[i] as f64 * math.sin(w)
+    }
+    return (a * a + b * b) * 4.0 / (x.len * x.len) as f64
+}
+var ROOM: [48000]f32 = [0.0; 48000]
+
+test "each shape has its own tones, and next to none besides" {
+    let x = ROOM[0..48000]
+    // The parts of the 1st, 2nd and 3rd tone: saw 2/pi n, square 4/pi n odd, triangle 8/pi² n² odd.
+    let wants = [[1.0, 0.0, 0.0], [0.6366, 0.3183, 0.2122], [1.2732, 0.0, 0.4244], [0.8106, 0.0, 0.0901]]
+    loop i, shape in [Shape.Sine, Shape.Saw, Shape.Square, Shape.Triangle][..] {
+        var w = Wave { shape, hz: 440.0 }
+        loop at in 0..375 { w.fill(x[at * 128..at * 128 + 128], 48000) }
+        loop n in 0..3 { assert(math.abs(math.sqrt(power(x, 440.0 * (n + 1) as f64)) - wants[i][n]) < 0.01) }
+        loop v in x { assert(math.abs(v) < 1.02) }
+        // High up, what folds back below the tone itself.
+        w = Wave { shape, hz: 3000.0 + 7.0 }
+        loop at in 0..375 { w.fill(x[at * 128..at * 128 + 128], 48000) }
+        loop k in 8..24 {
+            let back = math.abs(48000 - 3007 * k)
+            if back < 2900 { assert(10.0 * math.log10(power(x, back as f64) + 1e-30) < -40.0) }
+        }
+    }
+}
+
+test "noise falls by its colour, and is the same for the same seed" {
+    let x = ROOM[0..48000]
+    loop i, colour in [Colour.White, Colour.Pink, Colour.Brown][..] {
+        var n = Noise { colour, seed: 5 }
+        n.fill(x)
+        // The power around 200 Hz, and around 3,200, four octaves up.
+        var (low, high, mean) = (0.0, 0.0, 0.0)
+        loop k in 0..100 {
+            low += power(x, (150 + k) as f64)
+            high += power(x, (3150 + k) as f64)
+        }
+        let fall = 10.0 * math.log10(low / high)
+        assert(math.abs(fall - [0.0, 12.0, 24.0][i]) < 3.0)
+        loop v in x {
+            assert(v >= -1.0 && v <= 1.0)
+            mean += v as f64
+        }
+        assert(math.abs(mean / 48000.0) < 0.1)
+        var (again, few) = (Noise { colour, seed: 5 }, [0.0 as f32; 64])
+        again.fill(few[..])
+        loop k in 0..64 { assert(few[k] == x[k]) }
+    }
+}

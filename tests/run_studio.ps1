@@ -14,8 +14,7 @@ try {
     Invoke-StudioCheck @('test', 'kit/strata.toml', '--profile', 'studio', '--no-cache')
     # Exercise endpoint scheduling, device recovery and mixer races without
     # playing tones on the user's speakers or opening any capture device.
-    Invoke-StudioCheck @('test', 'kit/tests/audio_engine.str', 'engine with a device', '--both', '--no-cache')
-    Invoke-StudioCheck @('test', 'kit/tests/audio_device.str', 'null backend', '--both', '--no-cache')
+    Invoke-StudioCheck @('test', 'kit/audio/speakers.str', '--both', '--no-cache')
     foreach ($file in 'performer_assets','audio_studio/src/main','audio_studio/assets','audio_studio/profile','instrument_render','instrument_assets','synth_lab','kit_sessions','audio3_black_relay','cyber_neon_acid','cyber_chrome_alley') {
         Invoke-StudioCheck @('check', "examples/$file.str")
     }

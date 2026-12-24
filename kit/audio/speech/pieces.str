@@ -1,0 +1,177 @@
+//! Sound taken apart into its tones, 20 ms at a time, and put together again: what `speech.noise`, `speech.echo` and `speech.detect`
+//! itself stand on, and any effect that changes single tones while it plays.
+//!
+//!     var p = pieces.Pieces.new(alloc, rate, channels)
+//!     p.run(&block, &mine, fn(m: *Mine, p: *pieces.Pieces) {
+//!         loop c in 0..p.channels { ... p.re(c)[i] *= gain ... }          // `half` tones, `each` Hz apart
+//!     })
+//!
+//! What comes out is what went in, `late()` frames later, but for what the function changed. It is called a hundred times a
+//! second, however the blocks lie.
+
+use std.math
+use std.mem
+use kit.audio.block
+use kit.math.fourier
+
+up type Pieces = {
+    alloc: mem.Allocator,
+    channels: i64,
+    /// How many frames are taken apart at a time, how many further the next ones begin, and how many tones there are.
+    size: i64,
+    hop: i64,
+    half: i64,
+    /// By how many Hz two tones lie apart.
+    each: f64,
+    plan: fourier.Real[f32],
+    room: ^f32,
+    many: i64,
+    // How much of the next hop is there.
+    at: i64,
+}
+
+fn Pieces.window(p: *Pieces) -> []f32 { return p.room[0..p.size] }
+fn Pieces.row(p: *Pieces) -> []f32 { return p.room[p.size..2 * p.size] }
+// What came in last and what goes out next, for a channel.
+fn Pieces.comes(p: *Pieces, c: i64) -> []f32 { return p.room[(2 + 2 * c) * p.size..(3 + 2 * c) * p.size] }
+fn Pieces.goes(p: *Pieces, c: i64) -> []f32 { return p.room[(3 + 2 * c) * p.size..(4 + 2 * c) * p.size] }
+/// The tones of a channel, in two parts. Power 1.0 is a full tone's, all in one.
+up fn Pieces.re(p: *Pieces, c: i64) -> []f32 {
+    let from = (2 + 2 * p.channels) * p.size + 2 * c * p.half
+    return p.room[from..from + p.half]
+}
+up fn Pieces.im(p: *Pieces, c: i64) -> []f32 {
+    let from = (2 + 2 * p.channels) * p.size + (2 * c + 1) * p.half
+    return p.room[from..from + p.half]
+}
+
+up fn Pieces.new(alloc: mem.Allocator, rate: i64, channels: i64) -> Pieces {
+    let hop = math.max(rate / 100, 8)
+    let (size, half) = (hop * 2, hop + 1)
+    let many = (2 + 2 * channels) * size + 2 * channels * half
+    let room = mem.alloc_array[f32](alloc, many)
+    loop i in 0..many { room[i] = 0.0 }
+    // Used twice, before and after, the halves of two neighbours come to 1.
+    loop i in 0..size { room[i] = math.sin(math.PI * (i as f64 + 0.5) / size as f64) as f32 }
+    return Pieces { alloc, channels, size, hop, half, each: rate as f64 / size as f64, plan: fourier.Real.new[f32](alloc, size), room, many, at: 0 }
+}
+up fn Pieces.free(p: *Pieces) {
+    p.plan.free()
+    mem.free_array[f32](p.alloc, p.room, p.many)
+}
+up fn Pieces.clear(p: *Pieces) {
+    loop i in p.size..p.many { p.room[i] = 0.0 }
+    p.at = 0
+}
+up fn Pieces.late(p: *Pieces) -> i64 { return p.size }
+
+// A full tone has a quarter of `size` in a line, by the window.
+fn Pieces.scale(p: *Pieces) -> f32 { return (math.PI / p.size as f64) as f32 }
+
+fn Pieces.apart(p: *Pieces) {
+    let (w, x) = (p.window(), p.row())
+    loop c in 0..p.channels {
+        let from = p.comes(c)
+        loop i in 0..p.size { x[i] = from[i] * w[i] }
+        let (re, im, by) = (p.re(c), p.im(c), p.scale())
+        p.plan.forward(x, re, im)
+        loop i in 0..p.half {
+            re[i] *= by
+            im[i] *= by
+        }
+        mem.copy_bytes(from.ptr as ^u8, ^from[p.hop] as ^u8, p.hop * 4)
+    }
+}
+fn Pieces.together(p: *Pieces) {
+    let (w, x) = (p.window(), p.row())
+    loop c in 0..p.channels {
+        let (to, by) = (p.goes(c), 1.0 / p.scale())
+        p.plan.back(p.re(c), p.im(c), x)
+        mem.copy_bytes(to.ptr as ^u8, ^to[p.hop] as ^u8, p.hop * 4)
+        loop i in 0..p.hop {
+            to[i] += x[i] * w[i] * by
+            to[p.hop + i] = x[p.hop + i] * w[p.hop + i] * by
+        }
+    }
+}
+
+/// The 10 ms that came last, as a function that is called `before` they are taken apart may change them.
+up fn Pieces.fresh(p: *Pieces, c: i64) -> []f32 { return p.comes(c)[p.hop..p.size] }
+fn nothing[C](with: *C, p: *Pieces) { }
+up fn Pieces.run_after[C](p: *Pieces, b: *block.Block, with: *C, before: fn(*C, *Pieces), f: fn(*C, *Pieces)) {
+    var from = 0
+    loop from < b.frames {
+        let k = math.min(p.hop - p.at, b.frames - from)
+        loop c in 0..p.channels {
+            let (row, comes, goes) = (b.row(c), p.comes(c), p.goes(c))
+            loop i in 0..k {
+                let x = row[from + i]
+                row[from + i] = goes[p.at + i]
+                comes[p.hop + p.at + i] = x
+            }
+        }
+        p.at += k
+        from += k
+        if p.at < p.hop { continue }
+        p.at = 0
+        before(with, p)
+        p.apart()
+        f(with, p)
+        p.together()
+    }
+}
+/// A block through it, in its place, of as many channels as it has.
+up fn Pieces.run[C](p: *Pieces, b: *block.Block, with: *C, f: fn(*C, *Pieces)) { p.run_after(b, with, nothing[C], f) }
+/// The same for what is only looked at: `row` stays as it is, and what the function changes is of no matter. For one channel.
+up fn Pieces.look[C](p: *Pieces, row: []f32, with: *C, f: fn(*C, *Pieces)) {
+    var from = 0
+    loop from < row.len {
+        let k = math.min(p.hop - p.at, row.len - from)
+        let comes = p.comes(0)
+        loop i in 0..k { comes[p.hop + p.at + i] = row[from + i] }
+        p.at += k
+        from += k
+        if p.at < p.hop { continue }
+        p.at = 0
+        p.apart()
+        f(with, p)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+
+test "what is not changed comes out as it was, late by what it says, and a full tone is 1" {
+    loop rate in [48000, 44100, 16000][..] {
+        var p = Pieces.new(&mem.heap, rate, 2)
+        defer p.free()
+        var b = block.Block.new(&mem.heap, block.STEREO, rate)
+        defer b.free(&mem.heap)
+        var heard: [2]f32 = [0.0; 2]
+        let wave = fn(i: i64, c: i64) -> f32 { return if i < 0 { 0.0 } else { (math.sin(i as f64 * 0.09 * (c + 1) as f64) * 0.5 + math.sin(i as f64 * 1.3) * 0.2) as f32 } }
+        var at = 0
+        var turn = 0
+        loop at < 6000 {
+            b.frames = [128, 1, 77, 128, 30][turn % 5]
+            loop c in 0..2 { loop i in 0..b.frames { b.row(c)[i] = wave(at + i, c) } }
+            p.run(&b, &heard, fn(h: *[2]f32, p: *Pieces) { h[0] += 1.0 })
+            loop c in 0..2 { loop i in 0..b.frames { assert(math.abs(b.row(c)[i] - wave(at + i - p.late(), c)) < 2e-6) } }
+            at += b.frames
+            turn += 1
+        }
+        assert(heard[0] == (at / p.hop) as f32)
+        // A tone that lies on a line.
+        var one = Pieces.new(&mem.heap, rate, 1)
+        defer one.free()
+        var row: [1000]f32 = [0.0; 1000]
+        loop k in 0..4 {
+            loop i in 0..1000 { row[i] = math.sin(math.TAU * 20.0 * (k * 1000 + i) as f64 / one.size as f64) as f32 }
+            one.look(row[..], &heard, fn(h: *[2]f32, p: *Pieces) {
+                h[1] = 0.0
+                loop i in 0..p.half { h[1] = math.max(h[1], p.re(0)[i] * p.re(0)[i] + p.im(0)[i] * p.im(0)[i]) }
+            })
+        }
+        assert(math.abs(heard[1] - 1.0) < 0.02)
+    }
+}

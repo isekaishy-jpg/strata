@@ -1,0 +1,487 @@
+//! Two ears for headphones: what comes from somewhere is heard from there, beside, behind and above.
+//!
+//!     let two = try ears.Ears.new(alloc)
+//!     let s = try speakers.open(alloc, speakers.Setup { mix: mixer.Setup { ears: two } })
+//!                                                             // on, if the device is on a head
+//!     s.wear(true)                                            // for a menu: it is, though it calls itself a speaker
+//!
+//! A head, and the shape of the ears, change a sound by where it comes from: how much later the far ear has it, how much
+//! duller, and which tones each ear folds away. Here each channel of a voice goes through two filters of 48 points, one for
+//! each ear, by its direction, and then into its bus as any other does.
+//!
+//! The ears are those of KEMAR, a dummy with the measures of a grown person, as they were measured at the University of York.
+//! Everybody has others. Most people hear left and right and far to the side as with their own, and mix up front and back now
+//! and then, until something moves. A table of another head goes in by `load`; `tools/ears.py` makes one.
+//!
+//! What has no place, or more than two channels, is heard as it was made. Nearer than a metre the two ears are not equally far
+//! from it, which is what a whisper is known by. What has a size comes from all of that at once.
+//!
+//! The table has 43 KB, and is in a program only if it calls `Ears.new`. Its licence is Apache 2.0, whose text and whose names
+//! are in `kit/audio/LICENCES.txt`: a program that is given to others brings them.
+
+use std.math
+use std.mem
+use kit.audio.block
+use kit.audio.space
+
+let KEMAR: []u8 = embed("ears.bin")
+
+// How many frames later the far ear is at the most, at 48 kHz, and at which rate there is a table without conversion.
+let LATE = 34
+let OWN = 48000
+// So many times as fast at the most.
+let FAST = 4
+// Between two frames a sound is moved in sixteenths of one, by eight points, the fourth of which is the frame itself.
+let PARTS = 16
+let WIDE = 8
+let MIDDLE = 3
+// Half a head, and how far away it was measured from, in metres.
+let HALF: f32 = 0.0875
+let MEASURED: f32 = 1.2
+
+up type Ears = {
+    alloc: mem.Allocator,
+    bytes: []u8,
+    /// How many directions a side of the table has, and how many points each filter.
+    side: i64,
+    points: i64,
+    // The table at the mixer's rate, a row for each direction; how late each is, in frames; how many points a filter has once
+    // it is moved between frames; and how many frames of what was before are kept.
+    rows: []f32,
+    late: []f32,
+    own: i64,
+    long: i64,
+    past: i64,
+    rate: i64,
+    parts: [PARTS][WIDE]f32,
+}
+
+fn number(b: []u8, at: i64) -> i64 { return b[at] as i64 | b[at + 1] as i64 << 8 }
+
+// What lies between frames, `reach` of them to each side.
+fn sinc(x: f64, reach: f64) -> f64 {
+    if math.abs(x) >= reach { return 0.0 }
+    let w = 0.5 + 0.5 * math.cos(math.PI * x / reach)
+    return if math.abs(x) < 1e-9 { 1.0 } else { math.sin(math.PI * x) / (math.PI * x) * math.sqrt(w) }
+}
+/// Others', as `tools/ears.py` writes them. `bytes` must stay as long as these do.
+up fn Ears.load(alloc: mem.Allocator, bytes: []u8) -> *Ears ! block.Err {
+    if bytes.len < 12 || bytes[0..4] as str != "EARS" { return err(block.Err.Unknown) }
+    let (side, points) = (number(bytes, 4), number(bytes, 6))
+    if side < 3 || side > 101 || side % 2 == 0 || points < 8 || points > 128 || points % 8 != 0 || number(bytes, 8) != OWN { return err(block.Err.Unsupported) }
+    if bytes.len != 12 + side * side * (points + 1) * 2 { return err(block.Err.Broken(12)) }
+    loop i in 0..side * side { if number(bytes, 12 + i * (points + 1) * 2) > (LATE - 1) * 256 { return err(block.Err.Broken(12 + i * (points + 1) * 2)) } }
+    let e = mem.create[Ears](alloc)
+    e.* = Ears { alloc, bytes, side, points, rows: (0 as ^f32)[0..0], late: (0 as ^f32)[0..0], own: 0, long: 0, past: 0, rate: 0, parts: [[0.0; WIDE]; PARTS] }
+    loop part in 0..PARTS {
+        var sum = 0.0
+        loop pass in 0..2 { loop i in 0..WIDE {
+            let y = sinc(i as f64 - MIDDLE as f64 - part as f64 / PARTS as f64, 4.0)
+            if pass == 0 { sum += y } else { e.parts[part][i] = (y / sum) as f32 }
+        } }
+    }
+    return ok(e)
+}
+/// KEMAR's. One serves any number of mixers, as long as all have the same rate: that of the first.
+up fn Ears.new(alloc: mem.Allocator) -> *Ears ! block.Err { return Ears.load(alloc, KEMAR) }
+/// After the mixers that have them.
+up fn Ears.free(e: *Ears) {
+    if e.rows.len > 0 { mem.free_array[f32](e.alloc, e.rows.ptr, e.rows.len) }
+    if e.late.len > 0 { mem.free_array[f32](e.alloc, e.late.ptr, e.late.len) }
+    mem.destroy(e.alloc, e)
+}
+
+
+/// See `space.Ears`. Up to 192 kHz; `block.Err.Unsupported` beyond, and `block.Err.Refused` for another rate than before, since
+/// somebody may be hearing by them.
+up fn Ears.prepare(e: *Ears, rate: i64) -> void ! block.Err {
+    if rate > OWN * FAST || rate < 8000 { return err(block.Err.Unsupported) }
+    if e.rate == rate { return ok() }
+    if e.rate != 0 { return err(block.Err.Refused) }
+    let (n, by) = (e.side * e.side, rate as f64 / OWN as f64)
+    // By another rate a filter begins a little before its first point.
+    let before = if rate == OWN { 0.0 } else { math.ceil(8.0 * math.max(by, 1.0)) }
+    e.own = (math.ceil(e.points as f64 * by + 2.0 * before) as i64 + 7) / 8 * 8
+    e.long = e.own + WIDE
+    e.past = e.long + (LATE as f64 * math.max(by, 1.0)) as i64
+    e.rate = rate
+    e.rows = mem.alloc_array[f32](e.alloc, n * e.own)[0..n * e.own]
+    e.late = mem.alloc_array[f32](e.alloc, n)[0..n]
+    // Below 48 kHz what would be above half of the rate goes.
+    let cut = math.min(by, 1.0)
+    loop i in 0..n {
+        let at = 12 + i * (e.points + 1) * 2
+        e.late[i] = (number(e.bytes, at) as f64 / 256.0 * by) as f32
+        let row = e.rows[i * e.own..(i + 1) * e.own]
+        loop k in 0..e.own {
+            if rate == OWN {
+                row[k] = (number(e.bytes, at + 2 + 2 * k) as i16) as f32 / 8192.0
+                continue
+            }
+            let x = (k as f64 - before) / by
+            var y = 0.0
+            loop j in math.max((x - 8.0 / cut) as i64, 0)..math.min((x + 8.0 / cut) as i64 + 2, e.points) {
+                y += (number(e.bytes, at + 2 + 2 * j) as i16) as f64 / 8192.0 * sinc((x - j as f64) * cut, 8.0)
+            }
+            row[k] = (y * cut / by) as f32
+        }
+    }
+    return ok()
+}
+// What was, with room after it for what comes; for each ear its filter then and now; and room for making two.
+fn Ears.filters(e: *Ears) -> i64 { return e.past + block.FRAMES + 32 }
+/// See `space.Ears`.
+up fn Ears.floats(e: *Ears) -> i64 { return e.filters() + 4 * e.long + 2 * e.own }
+
+// ---------------------------------------------------------------------------
+// Which filter
+
+// The three directions of the table about a way, and how much of each. The sphere is an octahedron whose lower four sides are
+// folded out about the upper four, up in the middle of a square, ahead at the middle of its lower edge.
+type Three = { at: [3]i64, much: [3]f32 }
+fn Ears.about(e: *Ears, way: [3]f32) -> Three {
+    let sum = math.abs(way[0]) + math.abs(way[1]) + math.abs(way[2])
+    let (x, y, z) = (way[0] / sum, way[1] / sum, way[2] / sum)
+    let one = fn(x: f32) -> f32 { return if x >= 0.0 { 1.0 } else { -1.0 } }
+    let (u, v) = if y < 0.0 { ((1.0 - math.abs(z)) * one(x), (1.0 - math.abs(x)) * one(z)) } else { (x, z) }
+    let half = e.side / 2
+    let (a, b) = ((u + 1.0) * half as f32, (v + 1.0) * half as f32)
+    let i = math.clamp(a as i64, 0, e.side - 2)
+    let j = math.clamp(b as i64, 0, e.side - 2)
+    let (s, t) = (math.clamp(a - i as f32, 0.0, 1.0), math.clamp(b - j as f32, 0.0, 1.0))
+    let o = j * e.side + i
+    // Each small square is cut in two, so that the cuts go round the middle.
+    if (i >= half) == (j >= half) {
+        if s + t <= 1.0 { return Three { at: [o, o + 1, o + e.side], much: [1.0 - s - t, s, t] } }
+        return Three { at: [o + e.side + 1, o + e.side, o + 1], much: [s + t - 1.0, 1.0 - s, 1.0 - t] }
+    }
+    if s >= t { return Three { at: [o + 1, o, o + e.side + 1], much: [s - t, 1.0 - s, t] } }
+    return Three { at: [o + e.side, o, o + e.side + 1], much: [t - s, 1.0 - t, s] }
+}
+
+// How much louder deep tones are on a hard ball than where there is none, by how large it is against how far the sound is from
+// its middle, and by the angle between that and the place on it.
+fn on_ball(x: f32, c: f32) -> f32 {
+    let s = math.sqrt(math.max(1.0 - 2.0 * x * c + x * x, 0.0))
+    let l = if c > 0.9999 { -math.ln(1.0 - x) } else { math.ln((x - c + s) / (1.0 - c)) }
+    return 2.0 / s - l / x
+}
+
+// Adds to `sum` what the left ear has of a sound from there, and gives how late it is.
+fn Ears.one(e: *Ears, way: [3]f32, far: f32, much: f32, sum: ^f32) -> f32 {
+    let t = e.about(way)
+    let late = e.late[t.at[0]] * t.much[0] + e.late[t.at[1]] * t.much[1] + e.late[t.at[2]] * t.much[2]
+    var (g, from) = (much, t)
+    if far < MEASURED {
+        // As this ear sees it, it is elsewhere, and nearer or farther than from the middle of the head.
+        let d = math.max(far, 0.15)
+        g *= on_ball(HALF / d, -way[0]) / on_ball(HALF / MEASURED, -way[0])
+        let q = [way[0] * d + HALF, way[1] * d, way[2] * d]
+        // Where the line from the ear through it comes to as far as was measured.
+        let (qq, b) = (math.dot(q, q), -q[0] * HALF)
+        let k = (-b + math.sqrt(b * b + qq * (MEASURED * MEASURED - HALF * HALF))) / qq
+        from = e.about([q[0] * k - HALF, q[1] * k, q[2] * k])
+    }
+    let (a, b, c) = (^e.rows[from.at[0] * e.own], ^e.rows[from.at[1] * e.own], ^e.rows[from.at[2] * e.own])
+    let (x, y, z) = (from.much[0] * g, from.much[1] * g, from.much[2] * g)
+    var i = 0
+    loop i < e.own {
+        let to = ^sum[i] as *[8]f32
+        to.* = to.* + (^a[i] as *[8]f32).* * x + (^b[i] as *[8]f32).* * y + (^c[i] as *[8]f32).* * z
+        i += 8
+    }
+    return late * much
+}
+
+// From where up to which it is a point, and from how many places it comes otherwise.
+let POINT: f32 = 0.12
+let PLACES = 5
+
+/// See `space.Ears`.
+up fn Ears.aim(e: *Ears, w: *space.Worn, way: [3]f32, far: f32, wide: f32) {
+    let d = way - w.way
+    // By less than a hundredth of a degree, or a thousandth of how far it is, nothing changes.
+    if w.known && math.dot(d, d) < 1e-8 && (far == w.far || (far >= MEASURED && w.far >= MEASURED) || math.abs(far - w.far) < 0.001 * far) && (wide == w.wide || (wide < POINT && w.wide < POINT) || math.abs(wide - w.wide) < 0.001) {
+        w.moved = false
+        return
+    }
+    w.way = way
+    w.far = far
+    w.wide = wide
+    let row = w.row.ptr
+    let was = ^row[e.filters()]
+    let now = ^was[2 * e.long]
+    let (sum, single) = (^was[4 * e.long], ^was[4 * e.long + e.own])
+    mem.copy_bytes(was as ^u8, now as ^u8, 2 * e.long * 4)
+    w.late[0] = w.late[1]
+    // One that has no direction is all around.
+    let nowhere = !(math.dot(way, way) > 0.0)
+    loop ear in 0..2 {
+        // The right ear hears what the left one would if left were right.
+        let side = [if ear == 0 { way[0] } else { -way[0] }, way[1], way[2]]
+        mem.zero_bytes(sum as ^u8, e.own * 4)
+        var late: f32 = 0.0
+        if wide < POINT && !nowhere {
+            late = e.one(side, far, 1.0, sum)
+        } else {
+            // Of all these at once some tones would go, since they are not alike; so it is made as loud as they are.
+            var all: f32 = 0.0
+            loop i in 0..PLACES {
+                let off = (if nowhere { math.PI as f32 } else { wide }) * (2 * i - PLACES + 1) as f32 / PLACES as f32
+                let (c, s) = (math.cos(off), math.sin(off))
+                let to = if nowhere { [s, 0.0, c] } else { [side[0] * c + side[2] * s, side[1], side[2] * c - side[0] * s] }
+                mem.zero_bytes(single as ^u8, e.own * 4)
+                late += e.one(to, if nowhere { MEASURED } else { far }, 1.0 / PLACES as f32, single)
+                loop k in 0..e.own {
+                    all += single[k] * single[k]
+                    sum[k] += single[k]
+                }
+            }
+            var has: f32 = 0.0
+            loop k in 0..e.own { has += sum[k] * sum[k] }
+            let by = if has > 0.0 { math.sqrt(all * PLACES as f32 / has) } else { 0.0 }
+            loop k in 0..e.own { sum[k] *= by }
+        }
+        let at = (late * PARTS as f32 + 0.5) as i64
+        w.late[1][ear] = at / PARTS
+        // Moved between the frames, by what is left of how late it is.
+        let to = ^now[ear * e.long]
+        mem.zero_bytes(to as ^u8, e.long * 4)
+        let part = &e.parts[at % PARTS]
+        loop j in 0..WIDE {
+            let g = part[j]
+            if g == 0.0 { continue }
+            var i = 0
+            loop i < e.own {
+                let o = ^to[i + j] as *[8]f32
+                o.* = o.* + (^sum[i] as *[8]f32).* * g
+                i += 8
+            }
+        }
+    }
+    w.moved = w.known
+    if w.known { return }
+    mem.zero_bytes(row as ^u8, e.filters() * 4)
+    w.known = true
+}
+
+// `n` frames of what one ear hears: `x` is where the first of them is in what was given, once it is as late as it is there.
+fn filtered(x: ^f32, h: ^f32, long: i64, n: i64, out: ^f32) {
+    var i = 0
+    loop i < n {
+        var a: [8]f32 = [0.0; 8]
+        var b: [8]f32 = [0.0; 8]
+        var c: [8]f32 = [0.0; 8]
+        var d: [8]f32 = [0.0; 8]
+        loop k in 0..long {
+            let (g, p) = (h[k], ^x[i - k])
+            a = a + (^p[0] as *[8]f32).* * g
+            b = b + (^p[8] as *[8]f32).* * g
+            c = c + (^p[16] as *[8]f32).* * g
+            d = d + (^p[24] as *[8]f32).* * g
+        }
+        (^out[i] as *[8]f32).* = a
+        (^out[i + 8] as *[8]f32).* = b
+        (^out[i + 16] as *[8]f32).* = c
+        (^out[i + 24] as *[8]f32).* = d
+        i += 32
+    }
+}
+
+/// See `space.Ears`.
+up fn Ears.run(e: *Ears, w: *space.Worn, row: []f32, left: []f32, right: []f32, first: f32, last: f32) {
+    let (n, past) = (row.len, e.past)
+    let (x, filters) = (w.row.ptr, ^w.row[e.filters()])
+    mem.copy_bytes(^x[past] as ^u8, row.ptr as ^u8, n * 4)
+    var out: [block.FRAMES + 32]f32 = [0.0; block.FRAMES + 32]
+    loop ear in 0..2 {
+        let to = (if ear == 0 { left } else { right })[0..n]
+        if w.moved {
+            filtered(^x[past - w.late[0][ear]], ^filters[ear * e.long], e.long, n, ^out[0])
+            block.add(to, out[0..n], first, 0.0)
+        }
+        filtered(^x[past - w.late[1][ear]], ^filters[(2 + ear) * e.long], e.long, n, ^out[0])
+        block.add(to, out[0..n], if w.moved { 0.0 } else { first }, last)
+    }
+    mem.move_bytes(x as ^u8, ^x[n] as ^u8, past * 4)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test use kit.audio.mixer
+test use kit.audio.sound
+test use kit.audio.units
+
+test fn worn(e: *Ears) -> space.Worn {
+    let n = e.floats()
+    return space.Worn { row: mem.alloc_array[f32](&mem.heap, n)[0..n] }
+}
+test fn put_off(w: *space.Worn) { mem.free_array[f32](&mem.heap, w.row.ptr, w.row.len) }
+// What both ears have of one frame of 1.0 from there, 512 frames.
+test fn ping(e: *Ears, way: [3]f32, far: f32, wide: f32) -> [2][512]f32 {
+    var w = worn(e)
+    defer put_off(&w)
+    var out: [2][512]f32 = [[0.0; 512]; 2]
+    var row: [128]f32 = [0.0; 128]
+    row[0] = 1.0
+    loop turn in 0..4 {
+        e.aim(&w, way, far, wide)
+        e.run(&w, row[..], out[0][turn * 128..(turn + 1) * 128], out[1][turn * 128..(turn + 1) * 128], 1.0, 1.0)
+        row[0] = 0.0
+    }
+    return out
+}
+// How much power there is at `hz`, and how late it is there, in frames.
+test fn tone(x: []f32, hz: f64, rate: i64) -> (f64, f64) {
+    let one = fn(x: []f32, turn: f64) -> (f64, f64) {
+        var (c, s) = (0.0, 0.0)
+        loop i in 0..x.len {
+            c += x[i] as f64 * math.cos(turn * i as f64)
+            s += x[i] as f64 * math.sin(turn * i as f64)
+        }
+        return (c, s)
+    }
+    let turn = math.TAU * hz / rate as f64
+    let (c, s) = one(x, turn)
+    let (c1, s1) = one(x, turn * 1.01)
+    var d = math.atan2(s1, c1) - math.atan2(s, c)
+    if d < -math.PI { d += math.TAU }
+    if d > math.PI { d -= math.TAU }
+    return (c * c + s * s, d / (turn * 0.01))
+}
+
+test "how late each ear is, at any rate" {
+    loop rate in [48000, 44100, 96000, 192000, 24000][..] {
+        let e = try Ears.new(&mem.heap)
+        defer e.free()
+        try e.prepare(rate)
+        try e.prepare(rate)
+        // Not to another, while one may be hearing by it.
+        var no = false
+        e.prepare(rate + 1000) catch |why| { no = rate == 192000 || why == block.Err.Refused }
+        assert(no)
+        // From the left the right ear has it 0.7 to 0.9 ms later at 500 Hz, and from ahead both at once.
+        let x = ping(e, [-1.0, 0.0, 0.0], 2.0, 0.0)
+        let (p0, t0) = tone(x[0][..], 600.0, rate)
+        let (p1, t1) = tone(x[1][..], 600.0, rate)
+        assert((t1 - t0) / rate as f64 > 0.0006 && (t1 - t0) / rate as f64 < 0.00095)
+        assert(p0 > 2.0 * p1)
+        let y = ping(e, [0.0, 0.0, 1.0], 2.0, 0.0)
+        loop k in 0..512 { assert(y[0][k] == y[1][k]) }
+        // As loud at each of them.
+        let (a, _) = tone(y[0][..], 1000.0, rate)
+        assert(math.abs(units.to_db(math.sqrt(a))) < 4.0)
+    }
+}
+
+test "near, wide, and all around" {
+    let e = try Ears.new(&mem.heap)
+    defer e.free()
+    try e.prepare(48000)
+    let apart = fn(e: *Ears, far: f32) -> f64 {
+        let x = ping(e, [1.0, 0.0, 0.0], far, 0.0)
+        let (l, _) = tone(x[0][..], 250.0, 48000)
+        let (r, _) = tone(x[1][..], 250.0, 48000)
+        return units.to_db(math.sqrt(r / l))
+    }
+    // Deep tones are nearly alike from afar, and not at 20 cm, where a ball says 10 dB more.
+    let (far, near) = (apart(e, 5.0), apart(e, 0.2))
+    assert(far > 0.0 && far < 5.0 && near > far + 8.0 && near < far + 13.0)
+    // Without a way, or all around, both hear the same, as loud as from ahead.
+    let ahead = ping(e, [0.0, 0.0, 1.0], 2.0, 0.0)
+    loop turn in 0..2 {
+        let x = if turn == 0 { ping(e, [0.0; 3], 0.0, 3.0) } else { ping(e, [0.0, 0.0, 1.0], 2.0, math.PI as f32) }
+        var (a, b, c) = (0.0, 0.0, 0.0)
+        loop k in 0..512 {
+            a += x[0][k] as f64 * x[0][k] as f64
+            b += (x[0][k] - x[1][k]) as f64 * (x[0][k] - x[1][k]) as f64
+            c += ahead[0][k] as f64 * ahead[0][k] as f64
+        }
+        assert(b < 1e-6 * a && math.abs(units.to_db(math.sqrt(a / c))) < 3.0)
+    }
+}
+
+test "what goes round the head does so without a step" {
+    let e = try Ears.new(&mem.heap)
+    defer e.free()
+    try e.prepare(48000)
+    var w = worn(e)
+    defer put_off(&w)
+    var row: [128]f32 = [0.0; 128]
+    var last: [2][2]f32 = [[0.0; 2]; 2]
+    var most: f32 = 0.0
+    // A deep tone, twice round in a second, over the head and under it, near and far.
+    loop turn in 0..750 {
+        let a = turn as f32 * 0.0335
+        let b = math.sin(a * 0.37) * 1.5
+        e.aim(&w, [math.sin(a) * math.cos(b), math.sin(b), math.cos(a) * math.cos(b)], 1.0 + 0.85 * math.sin(a * 0.21), 0.6 + 0.6 * math.sin(a * 0.13))
+        loop i in 0..128 { row[i] = math.sin((turn * 128 + i) as f64 * 0.02) as f32 }
+        var out: [2][128]f32 = [[0.0; 128]; 2]
+        e.run(&w, row[..], out[0][..], out[1][..], 1.0, 1.0)
+        loop c in 0..2 { loop i in 0..128 {
+            // How much it bends: 0.0004 for this tone alone.
+            if turn > 2 { most = math.max(most, math.abs(out[c][i] - 2.0 * last[c][1] + last[c][0])) }
+            last[c][0] = last[c][1]
+            last[c][1] = out[c][i]
+        } }
+    }
+    assert(most < 0.004)
+}
+
+test "in the mix: places by ears, on and off, and what has none as it was" {
+    let e = try Ears.new(&mem.heap)
+    defer e.free()
+    var x: [48000]f32 = [0.0; 48000]
+    loop i in 0..48000 { x[i] = math.sin(i as f64 * 0.05) as f32 * 0.25 }
+    var s = sound.of(&mem.heap, [x[..]][..], 48000, sound.Hold.Float)
+    defer s.free()
+    // With ears, without, and with ears that are not worn.
+    var last: [3][]f32 = [(0 as ^f32)[0..0]; 3]
+    defer loop r in last[..] { mem.free_array[f32](&mem.heap, r.ptr, r.len) }
+    loop k in 0..3 {
+        let m = try mixer.Mixer.new(&mem.heap, mixer.Setup { ears: if k == 1 { null } else { e } })
+        defer m.free()
+        if k == 2 { m.wear(false) }
+        m.listen(space.Listener { ahead: [0.0, 0.0, -1.0], above: [0.0, 1.0, 0.0] })
+        let air = space.Fall { air: 0.0 }
+        let _ = m.play(&s, mixer.Play { place: space.Place { at: [0.7, 0.0, -0.7], fall: &air } })
+        let out = mem.alloc_array[f32](&mem.heap, 2 * 24000)[0..2 * 24000]
+        m.render(out[0..2 * 12000])
+        // Over to the other, and to what the others are from the beginning.
+        if k != 1 { m.wear(k == 2) }
+        m.render(out[2 * 12000..2 * 24000])
+        last[k] = out
+        loop i in 2..24000 { loop c in 0..2 { if i > 300 { assert(math.abs(out[2 * i + c] - 2.0 * out[2 * i - 2 + c] + out[2 * i - 4 + c]) < 0.003) } } }
+    }
+    let (a, b, c) = (last[0], last[1], last[2])
+    var (l, r) = (0.0, 0.0)
+    loop i in 2000..12000 {
+        // Not worn it is, to the bit, what it is without.
+        assert(b[2 * i] == c[2 * i] && b[2 * i + 1] == c[2 * i + 1])
+        l += a[2 * i] as f64 * a[2 * i] as f64
+        r += a[2 * i + 1] as f64 * a[2 * i + 1] as f64
+        let j = i + 11500
+        if i < 11000 { assert(a[2 * j] == b[2 * j] && a[2 * j + 1] == b[2 * j + 1]) }
+    }
+    assert(r > 1.2 * l && l > 0.0)
+}
+
+test "a table that is none is refused" {
+    var bad: [44000]u8 = [0; 44000]
+    mem.copy_bytes(^bad[0], KEMAR.ptr, KEMAR.len)
+    let why = fn(b: []u8) -> ?block.Err {
+        let e = Ears.load(&mem.heap, b) catch |x| { return x }
+        e.free()
+        return null
+    }
+    assert(why(bad[0..KEMAR.len]) == null)
+    assert(why(bad[0..10]) != null && why(bad[0..KEMAR.len - 2]) != null)
+    bad[13] = 0x7F
+    assert(why(bad[0..KEMAR.len]) != null)
+    bad[13] = 0
+    bad[4] = 22
+    assert(why(bad[0..KEMAR.len]) != null)
+    bad[0] = 0
+    assert(why(bad[0..KEMAR.len]) != null)
+}

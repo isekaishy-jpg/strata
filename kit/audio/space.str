@@ -1,0 +1,964 @@
+//! Sound in a world: where it is, who hears it, and what lies between.
+//!
+//!     m.listen(space.Listener { at: head, ahead: looks, above: [0.0, 1.0, 0.0] })
+//!     let v = m.play(&river, mixer.Play { place: space.Place { shape: space.Shape.Line(bends), fall: &far_off } })
+//!     m.place(v, space.Place { at: car.at, moves: car.speed })            // every frame of the game, for what moves
+//!     m.muffle(v, space.through(0.8), 0.2)                                // a door has shut
+//!
+//! Here is what these calls take, and what is worked out from it; the calls are the mixer's. Until the first `Mixer.listen` a
+//! place says nothing: all is heard as if it had none.
+//!
+//! All places, ways and distances are in the units of the world, which `mixer.Setup.axes` tells of. What is given anew is gone
+//! to evenly, over the time since it was last given, so 60 times a second is often enough. A sound's pitch follows `moves`
+//! alone, which is units a second: what is put elsewhere does not whistle.
+
+use std.math
+use std.mem
+use kit.audio.block
+use kit.audio.param
+use kit.math.axes
+use kit.math.quat
+
+// ---------------------------------------------------------------------------
+// What is asked for
+
+/// A point of a curve that was drawn: how loud a sound is at a distance.
+up type Point = { far: f32, gain: f32 }
+/// How a sound gets quieter between `Fall.near`, where it has all its strength, and `Fall.far`, where nothing is left.
+up type Curve =
+    /// As in the open: half at twice the distance. It is brought down a little everywhere, so that it ends at `far`.
+    | Inverse
+    | Linear
+    /// Linear, and that squared: soft at the far end.
+    | Square
+    /// Evenly in decibels, down to -80.
+    | Decibels
+    /// As drawn, straight between its points, which go from near to far. `near` and `far` then say nothing.
+    | By([]Point)
+/// What sounds one way more than others. Angles are from the middle, `Place.ahead`, in radians: all of it up to `inner`, and
+/// from `outer` on `gain`, with the high tones by `high` weaker still.
+up type Cone = { inner: f32 = 0.8, outer: f32 = 2.0, gain: f32 = 0.3, high: f32 = 0.5 }
+
+/// How sounds of a kind fall off. One serves any number of voices; it is not copied, must stay as long as they do, and may be
+/// changed under them.
+up type Fall = {
+    near: f32 = 1.0,
+    far: f32 = 100.0,
+    curve: Curve = Curve.Inverse,
+    cone: ?Cone = null,
+    /// How much the air takes from high tones: 1.0 is that of a mild day, 0.0 none.
+    air: f32 = 1.0,
+    /// How much of the change of pitch is heard that comes of moving.
+    doppler: f32 = 1.0,
+    /// How much of a sound's own left and right stays, whatever its direction: 1.0 is as if it had no place but a distance.
+    blend: f32 = 0.0,
+    /// How much of the fall, in decibels, a voice's sends have too. With 0.5 what is far is mostly heard by its room; with 1.0
+    /// the room falls off with it.
+    sends: f32 = 0.5,
+}
+
+/// A box about `Place.at`: how far it goes from there along each of its own axes, and how it is turned.
+up type Box = { half: [3]f32, turn: quat.Quat[f32] = quat.Quat[f32] { x: 0.0, y: 0.0, z: 0.0, w: 1.0 } }
+/// What is no point. Its places are as seen from `Place.at`, and the lists must stay as long as the voice does. How loud it is
+/// goes by its nearest place, and where it is heard from by all of it, what is near counting most: so walking along a river
+/// does not make it jump, and it is one voice.
+up type Shape =
+    /// A ball of `Place.size`: a point, if that is 0.
+    | Ball
+    /// A river, a road: from each place to the next.
+    | Line([][3]f32)
+    | Box(Box)
+    /// A crowd, a row of machines.
+    | Points([][3]f32)
+
+/// A room of `space/rooms`: where a sound is, or who listens.
+up type Room = distinct i32
+/// None: it is heard straight, from everywhere.
+up let NOWHERE: Room = 0 as Room
+
+up type Place = {
+    at: [3]f32 = [0.0; 3],
+    /// How it moves, in units a second: for its pitch.
+    moves: [3]f32 = [0.0; 3],
+    /// Where it looks, for `Fall.cone`; nowhere if all are 0.
+    ahead: [3]f32 = [0.0; 3],
+    /// `null` is `Fall { }`.
+    fall: ?*Fall = null,
+    /// How far it goes round `at` or round its shape. Nearer than that it is all around, and beyond as wide as it is seen.
+    size: f32 = 0.0,
+    shape: Shape = Shape.Ball,
+    /// `at`, `moves` and `ahead` are as the listener sees them, along the world's axes: what one holds in one's hand.
+    follows: bool = false,
+    room: Room = 0 as Room,
+}
+
+/// Who hears. `ahead` and `above` need be neither of length 1 nor quite at right angles.
+up type Listener = {
+    at: [3]f32 = [0.0; 3],
+    moves: [3]f32 = [0.0; 3],
+    ahead: [3]f32,
+    above: [3]f32,
+    gain: f32 = 1.0,
+    room: Room = 0 as Room,
+}
+/// How many may listen at once.
+up let LISTENERS = 4
+
+/// What stands between: the gain of all, that of high tones besides, and that of what goes to the voice's sends.
+up type Muffle = { gain: f32 = 1.0, high: f32 = 1.0, send: f32 = 1.0 }
+/// Shut in, behind a wall or a door, from 0.0 to 1.0: both the straight way and the one by the room.
+up fn through(much: f32) -> Muffle {
+    let x = math.clamp(much, 0.0, 1.0)
+    return Muffle { gain: 1.0 - 0.75 * x, high: math.pow(0.03 as f32, x), send: 1.0 - 0.8 * x }
+}
+/// Behind a pillar or a corner, from 0.0 to 1.0: only the straight way. The room is heard as before.
+up fn around(much: f32) -> Muffle {
+    let x = math.clamp(much, 0.0, 1.0)
+    return Muffle { gain: 1.0 - 0.5 * x, high: math.pow(0.12 as f32, x) }
+}
+
+// ---------------------------------------------------------------------------
+// How much, by how far
+
+/// How loud something is at this distance, from 0.0 to 1.0.
+up fn Fall.at(f: *Fall, far: f32) -> f32 {
+    let (a, z) = (math.max(f.near, 1e-6), math.max(f.far, f.near * 1.0001))
+    match f.curve {
+        By(points) => {
+            if points.len == 0 { return 1.0 }
+            var last = points[0]
+            loop p in points {
+                if far < p.far { return if p.far > last.far { last.gain + (p.gain - last.gain) * (far - last.far) / (p.far - last.far) } else { p.gain } }
+                last = p
+            }
+            return last.gain
+        }
+        _ => {}
+    }
+    if far <= a { return 1.0 }
+    if far >= z { return 0.0 }
+    let left = (z - far) / (z - a)
+    return match f.curve {
+        Inverse => (a / far - a / z) / (1.0 - a / z)
+        Linear => left
+        Square => left * left
+        Decibels => math.pow(10.0 as f32, (left - 1.0) * 4.0)
+        By(_) => 1.0
+    }
+}
+
+// The air takes 44 dB a kilometre at 5 kHz (ISO 9613-1, 20 degrees, half damp). One filter of 12 dB an octave that takes as
+// much there takes what air does elsewhere within a decibel, up to 8 kHz and 100 m; and so one filter does for all that dulls.
+let AIR = 0.0442
+let HIGH_HZ = 5000.0
+/// Where a low-pass of 12 dB an octave begins that leaves so much of 5 kHz.
+up fn dull(high: f32) -> f32 {
+    let h = math.clamp(high as f64, 0.0001, 0.9999)
+    return (HIGH_HZ / math.sqrt(math.sqrt(1.0 / (h * h) - 1.0))) as f32
+}
+
+// ---------------------------------------------------------------------------
+// Where it is seen, and how wide
+
+// The way there, of length 1; how far its nearest place is; and half the angle it covers.
+type Seen = { way: [3]f32, far: f32, wide: f32 }
+let RIGHT_ANGLE: f32 = 1.5707964
+let ALL_ROUND: f32 = 3.1415927
+
+// What pulls from all of it, each place by how near it is: its middle direction is the pull's, and how wide it is shows in how
+// much of the pulling cancels out.
+type Pull = { sum: [3]f32 = [0.0; 3], all: f32 = 0.0, far: f32 = 1e30 }
+// A line's, which is that of a thread with a charge. `soft` keeps it from having no end on the line itself.
+fn Pull.line(p: *Pull, a: [3]f32, b: [3]f32, soft: f32) {
+    let (d, long) = (b - a, math.norm(b - a))
+    if long < 1e-6 { return }
+    let t = d * (1.0 / long)
+    let (s0, s1) = (math.dot(a, t), math.dot(b, t))
+    let foot = a - t * s0
+    let hh = math.dot(foot, foot) + soft * soft
+    let h = math.sqrt(hh)
+    let (r0, r1) = (math.sqrt(hh + s0 * s0), math.sqrt(hh + s1 * s1))
+    p.sum = p.sum + foot * ((s1 / r1 - s0 / r0) / hh) + t * (1.0 / r0 - 1.0 / r1)
+    p.all += (math.atan(s1 / h) - math.atan(s0 / h)) / h
+    p.far = math.min(p.far, math.norm(a + t * math.clamp(-s0, 0.0, long)))
+}
+fn Pull.point(p: *Pull, a: [3]f32, soft: f32) {
+    let dd = math.dot(a, a)
+    let by = 1.0 / (dd + soft * soft)
+    p.sum = p.sum + a * (by * math.sqrt(by))
+    p.all += by
+    p.far = math.min(p.far, math.sqrt(dd))
+}
+fn Pull.seen(p: *Pull, size: f32) -> Seen {
+    let n = math.norm(p.sum)
+    if !(p.all > 0.0) || !(n > 0.0) { return Seen { way: [0.0; 3], far: 0.0, wide: ALL_ROUND } }
+    // An arc of half the angle w pulls by sin(w) / w of what it would in one place.
+    let lost = 1.0 - math.min(n / p.all, 1.0)
+    return Seen { way: p.sum * (1.0 / n), far: math.max(p.far - size, 0.0), wide: math.min(math.sqrt(6.0 * lost) * (1.0 + 0.2826 * lost), ALL_ROUND) }
+}
+
+// `head` is how large a head is: nearer than that, nothing is a point.
+fn see(p: *Place, from: [3]f32, head: f32) -> Seen {
+    let to = p.at - from
+    let soft = math.max(p.size, head)
+    var pull = Pull { }
+    match p.shape {
+        Ball => {
+            let d = math.norm(to)
+            if d < 1e-6 { return Seen { way: [0.0; 3], far: 0.0, wide: ALL_ROUND } }
+            let wide = if d > soft { math.asin(soft / d) } else { RIGHT_ANGLE * (2.0 - d / soft) }
+            return Seen { way: to * (1.0 / d), far: math.max(d - p.size, 0.0), wide }
+        }
+        Line(places) => {
+            loop i in 1..places.len { pull.line(to + places[i - 1], to + places[i], soft) }
+            if places.len == 1 { pull.point(to + places[0], soft) }
+        }
+        Points(places) => { loop q in places { pull.point(to + q, soft) } }
+        Box(b) => {
+            // As the box sees it.
+            let me = b.turn.conj().rotate(-to)
+            var (near, deep) = (me, 0.0 as f32)
+            loop i in 0..3 {
+                near[i] = math.clamp(me[i], -b.half[i], b.half[i])
+                deep = math.max(deep, math.abs(me[i]) / math.max(b.half[i], 1e-6))
+            }
+            if deep < 1.0 {
+                // In it, the nearest side is what one came through, and all sides are around.
+                var side: [3]f32 = [0.0; 3]
+                loop i in 0..3 {
+                    let x = me[i] / math.max(b.half[i], 1e-6)
+                    let x2 = x * x
+                    side[i] = -x * x2 * x2 * x2
+                }
+                let n = math.norm(side)
+                return Seen { way: if n > 0.0 { b.turn.rotate(side * (1.0 / n)) } else { [0.0; 3] }, far: 0.0, wide: RIGHT_ANGLE * (2.0 - deep) }
+            }
+            // From outside it is as wide as three lines are that cross in its nearest place, each from side to side.
+            loop i in 0..3 {
+                var (a, z) = (near, near)
+                a[i] = -b.half[i]
+                z[i] = b.half[i]
+                pull.line(b.turn.rotate(a - me), b.turn.rotate(z - me), soft)
+            }
+            pull.point(b.turn.rotate(near - me), soft)
+        }
+    }
+    return pull.seen(p.size)
+}
+
+// ---------------------------------------------------------------------------
+// Speakers
+
+// Those at the height of the ears, or those above, by their angle from ahead to the right, each up to the next one.
+type Ring = { many: i64 = 0, angle: [block.CHANNELS + 1]f32 = [0.0; block.CHANNELS + 1], channel: [block.CHANNELS]i64 = [0; block.CHANNELS] }
+
+fn angle_of(speaker: u32, l: *block.Layout) -> ?(f32, bool) {
+    let has = fn(l: *block.Layout, x: u32) -> bool { return (l.mask & x) != 0 }
+    let sides = has(l, block.SIDE_LEFT | block.SIDE_RIGHT)
+    let backs = has(l, block.BACK_LEFT | block.BACK_RIGHT | block.BACK_CENTRE)
+    // With nothing beside or behind, the two in front stand for all of their side.
+    let front: f32 = if sides || backs { 30.0 } else { 90.0 }
+    let side: f32 = if backs { 90.0 } else { 110.0 }
+    let back: f32 = if sides { 150.0 } else { 130.0 }
+    return match speaker {
+        block.LEFT => (-front, false)
+        block.RIGHT => (front, false)
+        block.CENTRE => (0.0, false)
+        block.LEFT_OF_CENTRE => (-0.5 * front, false)
+        block.RIGHT_OF_CENTRE => (0.5 * front, false)
+        block.SIDE_LEFT => (-side, false)
+        block.SIDE_RIGHT => (side, false)
+        block.BACK_LEFT => (-back, false)
+        block.BACK_RIGHT => (back, false)
+        block.BACK_CENTRE => (180.0, false)
+        block.TOP_LEFT => (-45.0, true)
+        block.TOP_RIGHT => (45.0, true)
+        block.TOP_CENTRE => (0.0, true)
+        block.TOP_BACK_LEFT => (-135.0, true)
+        block.TOP_BACK_RIGHT => (135.0, true)
+        block.TOP_BACK_CENTRE => (180.0, true)
+        _ => null
+    }
+}
+fn Ring.add(r: *Ring, angle: f32, channel: i64) {
+    var i = r.many
+    loop i > 0 && r.angle[i - 1] > angle {
+        r.angle[i] = r.angle[i - 1]
+        r.channel[i] = r.channel[i - 1]
+        i -= 1
+    }
+    r.angle[i] = angle
+    r.channel[i] = channel
+    r.many += 1
+}
+
+// Between two speakers the power goes over as the square of a cosine does: how much the first has at `t`, and all of that up
+// to `t`.
+fn share(t: f32) -> f32 {
+    let c = math.cos(t * RIGHT_ANGLE)
+    return c * c
+}
+fn shared(t: f32) -> f32 { return 0.5 * t + math.sin(t * ALL_ROUND) * 0.15915494 }
+
+// Lays `much` power on the ring, evenly over the arc of half the angle `wide` about `angle`.
+fn Ring.lay(r: *Ring, angle: f32, wide: f32, much: f32, out: *[block.CHANNELS]f32) {
+    if r.many == 0 || much <= 0.0 { return }
+    if r.many == 1 {
+        out[r.channel[0]] += much
+        return
+    }
+    let round = 2.0 * ALL_ROUND
+    if wide < 0.03 {
+        var a = angle
+        if a < r.angle[0] { a += round }
+        var i = 0
+        loop i < r.many - 1 && a >= r.angle[i + 1] { i += 1 }
+        let s = share((a - r.angle[i]) / (r.angle[i + 1] - r.angle[i]))
+        out[r.channel[i]] += much * s
+        out[r.channel[(i + 1) % r.many]] += much * (1.0 - s)
+        return
+    }
+    let w = math.min(wide, ALL_ROUND)
+    let by = much / (2.0 * w)
+    loop i in 0..r.many {
+        let (from, long) = (r.angle[i], r.angle[i + 1] - r.angle[i])
+        // The arc may reach this pair the other way round too.
+        loop turn in -1..2 {
+            let mid = angle + turn as f32 * round
+            let (a, z) = (math.max((mid - w - from) / long, 0.0), math.min((mid + w - from) / long, 1.0))
+            if z <= a { continue }
+            let first = shared(z) - shared(a)
+            out[r.channel[i]] += by * long * first
+            out[r.channel[(i + 1) % r.many]] += by * long * (z - a - first)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Two ears on headphones
+
+/// What `Ears` keep of one channel of a voice. Whoever has it makes `row` as long as `Ears.floats` says, and sets `known` to
+/// `false` whenever there was a gap: then nothing of what was before is heard.
+up type Worn = {
+    row: []f32 = (0 as ^f32)[0..0],
+    known: bool = false,
+    // Whether it is heard from elsewhere at the end of these frames than at their beginning; how late each ear is then and now;
+    // and what it was last aimed at.
+    moved: bool = false,
+    late: [2][2]i64 = [[0; 2]; 2],
+    way: [3]f32 = [0.0; 3],
+    far: f32 = 0.0,
+    wide: f32 = 0.0,
+}
+/// What headphones need to let a sound come from somewhere: what each ear hears of each direction. `space/ears` has them, for
+/// `mixer.Setup.ears`.
+up type Ears = interface {
+    /// For a mixer of this rate. It is called when nothing is played by them yet.
+    fn prepare(rate: i64) -> void ! block.Err
+    fn floats() -> i64
+    /// Where a channel is heard from at the end of the next frames: which way as right, up and ahead, of length 1; how far, in
+    /// metres; and half the angle it covers.
+    fn aim(w: *Worn, way: [3]f32, far: f32, wide: f32)
+    /// Adds what each ear hears of no more than `block.FRAMES` frames, by a gain that goes from `first` to `last`.
+    fn run(w: *Worn, row: []f32, left: []f32, right: []f32, first: f32, last: f32)
+}
+
+// ---------------------------------------------------------------------------
+// What the mixer works with
+
+// Goes evenly from one to another over some frames.
+fn part(left: i64, n: i64) -> f32 { return if n >= left { 1.0 } else { n as f32 / left as f32 } }
+// How long to go to what is given anew: as long as the last lasted, if they come one after another.
+fn time_for(since: i64, rate: i64) -> i64 { return if since > rate / 15 { block.FRAMES * 2 } else { math.max(since, block.FRAMES) } }
+
+type Ear = { now: Listener, to: Listener, left: i64, given: i64 }
+
+/// The listeners and the speakers of a mixer.
+up type Space = {
+    axes: axes.Axes,
+    layout: block.Layout,
+    rate: i64,
+    ears: [LISTENERS]Ear,
+    many: i64,
+    // Counts up with each change of a listener.
+    /// See `worn`.
+    turn: i64,
+    ring: Ring,
+    above: Ring,
+    // The channel straight up, or -1; how much power all of them have together; and whether nothing is behind.
+    top: i64,
+    full: f32,
+    flat: bool,
+    // The world's own three ways, which a listener that stands still has; how fast sound is; and how large a head.
+    own: [3][3]f32,
+    fast: f32,
+    head: f32,
+    /// How much of it all goes by `Ears`: 0.0 none, 1.0 all of it. Whoever changes it adds 1 to `turn`.
+    worn: f32,
+}
+
+up fn Space.of(a: axes.Axes, layout: block.Layout, rate: i64) -> Space {
+    let metre = a.metre as f32
+    let own = [a.right.unit[f32](), a.above.unit[f32](), a.ahead.unit[f32]()]
+    let none = Listener { ahead: own[2], above: own[1] }
+    var s = Space {
+        axes: a, layout, rate, ears: [Ear { now: none, to: none, left: 0, given: -1 << 40 }; LISTENERS], many: 1, turn: 1, ring: Ring { }, above: Ring { },
+        top: -1, full: if layout.channels == 1 { 1.0 } else { 2.0 }, flat: true, own, fast: 343.0 * metre, head: 0.1 * metre, worn: 0.0,
+    }
+    loop c in 0..layout.channels {
+        let speaker = layout.speaker(c)
+        if speaker == block.TOP { s.top = c }
+        let at = angle_of(speaker, &s.layout)
+        if at == null { continue }
+        if at.1 { s.above.add(at.0 * math.PI as f32 / 180.0, c) } else { s.ring.add(at.0 * math.PI as f32 / 180.0, c) }
+        if math.abs(at.0) > 91.0 { s.flat = false }
+    }
+    // One for no speaker in particular gives all to its first two.
+    if s.ring.many == 0 { loop c in 0..math.min(layout.channels, 2) { s.ring.add((c * 2 - 1) as f32 * RIGHT_ANGLE, c) } }
+    loop r in [&s.ring, &s.above][..] { if r.many > 0 { r.angle[r.many] = r.angle[0] + 2.0 * ALL_ROUND } }
+    return s
+}
+
+/// New listeners, at this frame of the mixer's.
+up fn Space.listen(s: *Space, to: []Listener, frame: i64) {
+    let n = math.clamp(to.len, 1, LISTENERS)
+    loop i in 0..math.min(n, to.len) {
+        let e = &s.ears[i]
+        if i >= s.many || e.given < 0 { e.now = to[i] }
+        e.to = to[i]
+        e.left = time_for(frame - e.given, s.rate)
+        e.given = frame
+    }
+    s.many = n
+    s.turn += 1
+}
+/// Goes on by `n` frames, after which it is what `Spot.hear` goes by.
+up fn Space.next(s: *Space, n: i64) {
+    loop i in 0..s.many {
+        let e = &s.ears[i]
+        if e.left <= 0 { continue }
+        let t = part(e.left, n)
+        e.left -= n
+        s.turn += 1
+        if t == 1.0 {
+            e.now = e.to
+            continue
+        }
+        e.now.at = e.now.at + (e.to.at - e.now.at) * t
+        e.now.moves = e.now.moves + (e.to.moves - e.now.moves) * t
+        e.now.ahead = e.now.ahead + (e.to.ahead - e.now.ahead) * t
+        e.now.above = e.now.above + (e.to.above - e.now.above) * t
+        e.now.gain += (e.to.gain - e.now.gain) * t
+    }
+}
+
+/// How a voice is heard: a gain from each of its channels to each speaker, with its distance in it.
+up type Heard = {
+    gains: [2][block.CHANNELS]f32 = [[0.0; block.CHANNELS]; 2],
+    /// How loud all of it is, and how loud what goes to its sends; what is left of 5 kHz; and its pitch.
+    gain: f32 = 0.0,
+    send: f32 = 0.0,
+    high: f32 = 1.0,
+    pitch: f32 = 1.0,
+    /// How far it is, and which way for who listens: to the right, up and ahead, of length 1.
+    far: f32 = 0.0,
+    way: [3]f32 = [0.0, 0.0, 1.0],
+    /// Half the angle that each of its channels covers.
+    wide: f32 = 0.0,
+    /// How much of it goes by `Ears`; the gain of each channel there, and of what `Fall.blend` leaves as it was made.
+    worn: f32 = 0.0,
+    by_ears: f32 = 0.0,
+    kept: f32 = 0.0,
+}
+
+/// All that a voice needs for its place.
+up type Spot = {
+    now: Place,
+    to: Place,
+    left: i64,
+    given: i64,
+    // By which turn of the listeners `heard` was worked out, and by which of them.
+    turn: i64,
+    ear: i64,
+    gain: param.Ramp,
+    high: param.Ramp,
+    send: param.Ramp,
+    // By how much it is heard from elsewhere than it is, and what is lost on that way.
+    aside: [3]f32,
+    aside_to: [3]f32,
+    aside_left: i64,
+    lost: [3]param.Ramp,
+    channels: i64,
+    // What its channels would be without a place: `Fold.usual`.
+    plain: [2][block.CHANNELS]f32,
+    /// How it was heard at the end of the last block, and how at that of this one.
+    was: Heard,
+    heard: Heard,
+    /// Whether anything was worked out yet.
+    known: bool,
+    /// Not heard yet, or not lately: it has nothing to come from.
+    fresh: bool,
+}
+
+up fn Spot.of(at: Place, channels: i64, plain: *block.Fold) -> Spot {
+    var s = Spot {
+        now: at, to: at, left: 0, given: -1 << 40, turn: 0, ear: 0, gain: param.Ramp.at(1.0), high: param.Ramp.at(1.0), send: param.Ramp.at(1.0),
+        aside: [0.0; 3], aside_to: [0.0; 3], aside_left: 0, lost: [param.Ramp.at(1.0); 3],
+        channels: math.min(channels, 2), plain: [[0.0; block.CHANNELS]; 2], was: Heard { }, heard: Heard { }, known: false, fresh: true,
+    }
+    loop f in 0..s.channels { loop t in 0..plain.to.channels { s.plain[f][t] = plain.gains[t][f] } }
+    return s
+}
+fn good(p: *Place) -> bool {
+    return math.is_finite(math.dot(p.at, p.at)) && math.is_finite(math.dot(p.moves, p.moves)) && math.is_finite(math.dot(p.ahead, p.ahead)) && math.is_finite(p.size)
+}
+/// Whether all its numbers are numbers.
+up fn Place.sound(p: *Place) -> bool { return good(p) }
+
+/// Another place, at this frame of the mixer's.
+up fn Spot.place(p: *Spot, to: Place, frame: i64, rate: i64) {
+    let at = p.now
+    p.now = to
+    p.to = to
+    p.turn = 0
+    if at.follows == to.follows && !p.fresh {
+        p.now.at = at.at
+        p.now.moves = at.moves
+        p.now.ahead = at.ahead
+        p.now.size = at.size
+        p.left = time_for(frame - p.given, rate)
+    }
+    p.given = frame
+}
+up fn Spot.muffle(p: *Spot, to: Muffle, frames: i64) {
+    let _ = p.gain.go(math.max(to.gain, 0.0), frames, param.Curve.Straight)
+    let _ = p.high.go(math.clamp(to.high, 0.0, 1.0), frames, param.Curve.Straight)
+    let _ = p.send.go(math.max(to.send, 0.0), frames, param.Curve.Straight)
+    p.turn = 0
+}
+/// It is heard from so far beside where it is, with this lost on the way, on top of what stands between: for `space/rooms`.
+up fn Spot.detour(p: *Spot, by: [3]f32, lost: Muffle, frames: i64) {
+    p.aside_to = by
+    p.aside_left = if p.fresh { 0 } else { frames }
+    if p.fresh { p.aside = by }
+    loop i, to in [lost.gain, lost.high, lost.send][..] { if p.fresh { p.lost[i].put(to) } else { let _ = p.lost[i].go(to, frames, param.Curve.Straight) } }
+    p.turn = 0
+}
+fn Spot.next(p: *Spot, n: i64) {
+    if p.aside_left > 0 {
+        p.aside = p.aside + (p.aside_to - p.aside) * part(p.aside_left, n)
+        p.aside_left -= n
+        loop i in 0..3 { let _ = p.lost[i].next(n) }
+        p.turn = 0
+    }
+    if p.gain.moving() || p.high.moving() || p.send.moving() {
+        let _ = p.gain.next(n)
+        let _ = p.high.next(n)
+        let _ = p.send.next(n)
+        p.turn = 0
+    }
+    if p.left <= 0 { return }
+    let t = part(p.left, n)
+    p.left -= n
+    p.turn = 0
+    if t == 1.0 {
+        p.now = p.to
+        return
+    }
+    p.now.at = p.now.at + (p.to.at - p.now.at) * t
+    p.now.moves = p.now.moves + (p.to.moves - p.now.moves) * t
+    p.now.ahead = p.now.ahead + (p.to.ahead - p.now.ahead) * t
+    p.now.size += (p.to.size - p.now.size) * t
+}
+
+let PLAIN: Fall = Fall { }
+
+// What one listener hears of it, but for the direction: gain with distance and cone, that of the sends, and what is left of 5
+// kHz.
+type Loud = { seen: Seen, gain: f32, send: f32, high: f32 }
+fn Space.loud(s: *Space, p: *Place, ear: i64) -> Loud {
+    let e = &s.ears[ear].now
+    let seen = if p.follows { see(p, [0.0; 3], s.head) } else { see(p, e.at, s.head) }
+    var plain = PLAIN
+    let given = p.fall
+    let f = if given != null { given } else { &plain }
+    let by_far = f.at(seen.far)
+    var (gain, high) = (1.0 as f32, 1.0 as f32)
+    let cone = f.cone
+    let looks = math.norm(p.ahead)
+    if cone != null && looks > 0.0 && seen.wide < ALL_ROUND {
+        let off = math.acos(math.clamp(-math.dot(p.ahead, seen.way) / looks, -1.0, 1.0))
+        let t = math.clamp((off - cone.inner) / math.max(cone.outer - cone.inner, 1e-4), 0.0, 1.0)
+        gain = 1.0 + (cone.gain - 1.0) * t
+        high = 1.0 + (cone.high - 1.0) * t
+    }
+    if f.air > 0.0 { high *= math.pow(10.0 as f32, -(f.air * AIR as f32 * 0.05) * seen.far / s.axes.metre as f32) }
+    let send = if by_far > 0.0 { math.pow(by_far, math.clamp(f.sends, 0.0, 4.0)) } else { 0.0 }
+    return Loud { seen, gain: gain * by_far * e.gain, send: gain * send * e.gain, high }
+}
+// By the one of them who hears it loudest; who did so already is preferred a little.
+fn Space.loudest(s: *Space, p: *Place, was: i64) -> (Loud, i64) {
+    var (best, at) = (s.loud(p, 0), 0)
+    if s.many == 1 { return (best, 0) }
+    loop i in 1..s.many {
+        let x = s.loud(p, i)
+        let (mine, theirs) = (x.gain * (if i == was { 1.12 } else { 1.0 }), best.gain * (if at == was { 1.12 } else { 1.0 }))
+        if mine > theirs || (mine == 0.0 && theirs == 0.0 && x.seen.far < best.seen.far) {
+            best = x
+            at = i
+        }
+    }
+    return (best, at)
+}
+
+/// How loud something at this place is heard, and how far away it is.
+up fn Space.ask(s: *Space, p: *Place) -> (f32, f32) {
+    if !good(p) { return (0.0, 0.0) }
+    let (l, _) = s.loudest(p, -1)
+    return (math.max(l.gain, l.send), l.seen.far)
+}
+
+// Power on each speaker for a way as the listener sees it: right, up, ahead.
+fn Space.lay(s: *Space, way: [3]f32, off: f32, wide: f32, much: f32, out: *[block.CHANNELS]f32) {
+    let flat = math.sqrt(way[0] * way[0] + way[2] * way[2])
+    let angle = (if flat > 0.0 { math.atan2(way[0], way[2]) } else { 0.0 as f32 }) + off
+    // Into one turn, since a wide one may lie beyond it.
+    let a = if angle > ALL_ROUND { angle - 2.0 * ALL_ROUND } else if angle < -ALL_ROUND { angle + 2.0 * ALL_ROUND } else { angle }
+    // What is steeply above or below has hardly a side: it goes to all of a ring.
+    let steep = ALL_ROUND * (1.0 - flat)
+    if s.above.many == 0 && s.top < 0 {
+        s.ring.lay(a, wide + steep, much, out)
+        return
+    }
+    // The ring above is half a right angle up. How much is on it, over all heights that the sound covers.
+    let high = math.atan2(way[1], flat)
+    let up_to = fn(high: f32) -> f32 { return 1.0 - share(math.clamp(high / (0.5 * RIGHT_ANGLE), 0.0, 1.0)) }
+    var t = up_to(high)
+    if wide >= 0.03 {
+        let w = math.min(wide, RIGHT_ANGLE)
+        t = (up_to(high - w) + 4.0 * up_to(high - 0.5 * w) + 2.0 * t + 4.0 * up_to(high + 0.5 * w) + up_to(high + w)) / 12.0
+    }
+    s.ring.lay(a, if way[1] < 0.0 { wide + steep } else { wide }, much * (1.0 - t), out)
+    var above = much * t
+    if s.top >= 0 {
+        let one = if s.above.many == 0 { 1.0 as f32 } else { 1.0 - share(math.clamp(high / (0.5 * RIGHT_ANGLE) - 1.0, 0.0, 1.0)) }
+        out[s.top] += above * one
+        above *= 1.0 - one
+    }
+    s.above.lay(a, wide + ALL_ROUND * (1.0 - math.min(flat * 1.41421356, 1.0)), above, out)
+}
+
+/// Right, above and ahead of one who listens, in the world, each of length 1.
+up fn Space.head_of(s: *Space, ear: i64) -> [3][3]f32 {
+    let e = &s.ears[ear].now
+    let ahead = math.normalize(e.ahead)
+    let hand = s.axes.right_handed()
+    let right = math.normalize(if hand { math.cross(ahead, e.above) } else { math.cross(e.above, ahead) })
+    return [right, if hand { math.cross(right, ahead) } else { math.cross(ahead, right) }, ahead]
+}
+// A way as right, up and ahead of one who listens.
+fn Space.from_head(s: *Space, w: [3]f32, ear: i64, follows: bool) -> [3]f32 {
+    if follows { return [math.dot(w, s.own[0]), math.dot(w, s.own[1]), math.dot(w, s.own[2])] }
+    let h = s.head_of(ear)
+    let way = [math.dot(w, h[0]), math.dot(w, h[1]), math.dot(w, h[2])]
+    return if math.is_finite(math.dot(way, way)) { way } else { [0.0; 3] }
+}
+/// Who listens first, where he is by now.
+up fn Space.first(s: *Space) -> Listener { return s.ears[0].now }
+/// How loud something at this place is for the first who listens, by its distance and where it looks, and what is left of 5
+/// kHz.
+up fn Space.falls(s: *Space, at: *Place) -> (f32, f32) {
+    let l = s.loud(at, 0)
+    return (l.gain, l.high)
+}
+/// How much of something at this place comes from each speaker for the first who listens, as gains with the power 1 for all
+/// distances; and how far it is.
+up fn Space.toward(s: *Space, at: *Place) -> ([block.CHANNELS]f32, f32) {
+    let seen = see(at, if at.follows { [0.0; 3] } else { s.ears[0].now.at }, s.head)
+    var out: [block.CHANNELS]f32 = [0.0; block.CHANNELS]
+    s.lay(s.from_head(seen.way, 0, at.follows), 0.0, seen.wide, 1.0, &out)
+    loop c in 0..block.CHANNELS { out[c] = math.sqrt(out[c]) }
+    return (out, seen.far)
+}
+/// The same for a way as right, up and ahead of the head.
+up fn Space.speakers(s: *Space, way: [3]f32) -> [block.CHANNELS]f32 {
+    var out: [block.CHANNELS]f32 = [0.0; block.CHANNELS]
+    s.lay(way, 0.0, 0.0, 1.0, &out)
+    loop c in 0..block.CHANNELS { out[c] = math.sqrt(out[c]) }
+    return out
+}
+
+/// Goes on by `n` frames and works out in `heard` how it is heard at their end. `false` if nothing has changed.
+up fn Spot.hear(p: *Spot, s: *Space, n: i64) -> bool {
+    p.next(n)
+    p.was = p.heard
+    if p.turn == s.turn { return false }
+    p.turn = s.turn
+    var place = p.now
+    if !place.follows { place.at = place.at + p.aside }
+    let at = &place
+    let (l, ear) = s.loudest(at, p.ear)
+    p.ear = ear
+    let e = &s.ears[ear].now
+    let muffled = p.gain.now * p.lost[0].now
+    let h = &p.heard
+    h.far = l.seen.far
+    h.gain = l.gain * muffled
+    h.send = l.send * p.send.now * p.lost[2].now
+    h.high = l.high * p.high.now * p.lost[1].now
+    let given = at.fall
+    let (doppler, blend) = if given != null { (given.doppler, math.clamp(given.blend, 0.0, 1.0)) } else { (1.0 as f32, 0.0 as f32) }
+
+    let w = l.seen.way
+    let way = s.from_head(w, ear, at.follows)
+    h.way = way
+
+    // Both ways of moving along the line between them.
+    h.pitch = 1.0
+    if doppler != 0.0 {
+        let theirs = math.dot(at.moves, w) * doppler
+        let mine = if at.follows { 0.0 as f32 } else { math.dot(e.moves, w) * doppler }
+        h.pitch = math.clamp((s.fast + mine) / math.max(s.fast + theirs, s.fast * 0.1), 0.5, 2.0)
+    }
+    // Two speakers in front cannot say what is behind: it is a little duller.
+    if s.flat && s.layout.channels > 1 && way[2] < 0.0 { h.high *= 1.0 + 0.25 * (1.0 - s.worn) * way[2] * math.max(1.0 - l.seen.wide / RIGHT_ANGLE, 0.0) }
+
+    let c = p.channels
+    h.wide = if c == 2 { 0.5 * l.seen.wide } else { l.seen.wide }
+    h.worn = s.worn
+    // A channel in front has as much power on two ears as on two speakers.
+    h.by_ears = s.worn * math.sqrt((1.0 - blend) * s.full * 0.5 / c as f32) * h.gain
+    h.kept = s.worn * math.sqrt(blend) * h.gain
+    loop f in 0..c {
+        var out: [block.CHANNELS]f32 = [0.0; block.CHANNELS]
+        // Of two channels each has its half of what is covered.
+        let off = if c == 1 { 0.0 as f32 } else if f == 0 { -h.wide } else { h.wide }
+        s.lay(way, off, h.wide, s.full * (1.0 - blend) / c as f32, &out)
+        loop t in 0..s.layout.channels {
+            var x = out[t]
+            if blend > 0.0 { x += blend * p.plain[f][t] * p.plain[f][t] }
+            h.gains[f][t] = if x > 0.0 { math.sqrt(x) * h.gain } else { 0.0 }
+        }
+    }
+    if p.fresh {
+        p.was = h.*
+        p.fresh = false
+    }
+    return true
+}
+/// Aims what each channel's ears have at where it is at the end of these frames.
+up fn Spot.aim(p: *Spot, s: *Space, ears: Ears, worn: *[2]Worn) {
+    let h = &p.heard
+    let far = h.far / s.axes.metre as f32
+    if p.channels == 1 {
+        ears.aim(&worn[0], h.way, far, h.wide)
+        return
+    }
+    // To the left by half of what is covered, and to the right.
+    let (a, z) = (math.cos(h.wide), math.sin(h.wide))
+    ears.aim(&worn[0], [h.way[0] * a - h.way[2] * z, h.way[1], h.way[2] * a + h.way[0] * z], far, h.wide)
+    ears.aim(&worn[1], [h.way[0] * a + h.way[2] * z, h.way[1], h.way[2] * a - h.way[0] * z], far, h.wide)
+}
+/// The gain from its channel `f` to the speaker `t`, without what goes by ears.
+up fn Spot.straight(p: *Spot, h: *Heard, f: i64, t: i64) -> f32 {
+    if h.worn == 0.0 { return h.gains[f][t] }
+    return h.gains[f][t] * (1.0 - h.worn) + h.kept * p.plain[f][t]
+}
+/// The same for one that is not heard: only how loud it is.
+up fn Spot.wait(p: *Spot, s: *Space, n: i64) {
+    p.next(n)
+    p.fresh = true
+    if p.turn == s.turn { return }
+    var place = p.now
+    if !place.follows { place.at = place.at + p.aside }
+    let (l, ear) = s.loudest(&place, p.ear)
+    p.ear = ear
+    p.heard.far = l.seen.far
+    p.heard.gain = l.gain * p.gain.now * p.lost[0].now
+    p.heard.send = l.send * p.send.now * p.lost[2].now
+    // The rest is still to be done.
+    p.turn = 0
+}
+
+/// The world's middle is another: what was at `by` is now at 0. Nothing of it is heard.
+up fn Space.shift(s: *Space, by: [3]f32) {
+    loop i in 0..LISTENERS {
+        s.ears[i].now.at = s.ears[i].now.at - by
+        s.ears[i].to.at = s.ears[i].to.at - by
+    }
+}
+up fn Spot.shift(p: *Spot, by: [3]f32) {
+    if p.now.follows { return }
+    p.now.at = p.now.at - by
+    p.to.at = p.to.at - by
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+let HERE = Listener { ahead: [0.0, 0.0, -1.0], above: [0.0, 1.0, 0.0] }
+
+// How a mono sound at a place is heard.
+fn heard(layout: block.Layout, at: Place) -> Heard {
+    var s = Space.of(axes.CAMERA, layout, 48000)
+    s.listen([HERE][..], 0)
+    let f = block.Fold.usual(block.MONO, layout)
+    var p = Spot.of(at, 1, &f)
+    let _ = p.hear(&s, 128)
+    return p.heard
+}
+fn power(h: *Heard) -> f32 {
+    var all: f32 = 0.0
+    loop c in 0..block.CHANNELS { all += h.gains[0][c] * h.gains[0][c] }
+    return all
+}
+
+test "each speaker is heard from where it stands, and all ways are as loud" {
+    loop layout in [block.STEREO, block.QUAD, block.FIVE_ONE, block.SEVEN_ONE, block.SEVEN_ONE_FOUR][..] {
+        loop i in 0..200 {
+            let (a, b) = (i as f32 * 0.7, i as f32 * 0.31 - 1.57)
+            let way = [math.sin(a) * math.cos(b), math.sin(b), -math.cos(a) * math.cos(b)]
+            loop size in [0.0, 0.3, 2.0][..] {
+                let h = heard(layout, Place { at: way, size: size as f32 })
+                assert(math.abs(power(&h) - 2.0) < 0.001)
+                // Never the low one.
+                if layout.channels > 4 { assert(h.gains[0][3] == 0.0) }
+            }
+        }
+    }
+    // A head is no point, so a little goes to those beside. Ahead is the centre; right is the right side; up there on the left
+    // behind is that one.
+    assert(heard(block.SEVEN_ONE, Place { at: [0.0, 0.0, -1.0] }).gains[0][2] > 1.38)
+    assert(heard(block.SEVEN_ONE, Place { at: [1.0, 0.0, 0.0] }).gains[0][7] > 1.38)
+    assert(heard(block.SEVEN_ONE_FOUR, Place { at: [-0.5, 0.7071, 0.5] }).gains[0][10] > 1.38)
+    // From straight above, all above are as loud.
+    let h = heard(block.SEVEN_ONE_FOUR, Place { at: [0.0, 1.0, 0.0] })
+    loop c in 8..12 { assert(math.abs(h.gains[0][c] - 0.70710678) < 0.001) }
+    let two = heard(block.STEREO, Place { at: [0.0, 0.0, -1.0] })
+    assert(math.abs(two.gains[0][0] - 1.0) < 0.001 && math.abs(two.gains[0][1] - 1.0) < 0.001)
+}
+
+test "going round and through is without a jump" {
+    loop layout in [block.STEREO, block.FIVE_ONE, block.SEVEN_ONE_FOUR][..] {
+        loop size in [0.0, 0.5][..] {
+            var last = heard(layout, Place { at: [0.0, 0.3, -2.0], size: size as f32 })
+            loop i in 1..2001 {
+                let a = i as f32 * 0.0031415927
+                // First round the head, and then through it.
+                let at = if i <= 1000 { [math.sin(a * 2.0) * 2.0, 0.3, -math.cos(a * 2.0) * 2.0] } else { [0.05, 0.05, -2.0 + (i - 1000) as f32 * 0.004] }
+                let h = heard(layout, Place { at, size: size as f32 })
+                if i != 1001 { loop c in 0..layout.channels { assert(math.abs(h.gains[0][c] - last.gains[0][c]) < 0.09) } }
+                last = h
+            }
+        }
+    }
+}
+
+test "how it falls off" {
+    let f = Fall { near: 2.0, far: 50.0 }
+    assert(f.at(1.0) == 1.0 && f.at(50.0) == 0.0)
+    assert(math.abs(f.at(4.0) - 0.4791667) < 0.00001)
+    let drawn = [Point { far: 0.0, gain: 0.5 }, Point { far: 10.0, gain: 1.0 }, Point { far: 20.0, gain: 0.0 }]
+    let g = Fall { curve: Curve.By(drawn[..]) }
+    assert(g.at(5.0) == 0.75 && g.at(15.0) == 0.5 && g.at(99.0) == 0.0)
+    loop c in [Curve.Inverse, Curve.Linear, Curve.Square, Curve.Decibels][..] {
+        let x = Fall { curve: c }
+        var last: f32 = 1.0
+        loop d in 1..110 {
+            let y = x.at(d as f32)
+            assert(y <= last && y >= 0.0)
+            last = y
+        }
+    }
+}
+
+test "a cone, the air, and what stands between" {
+    let f = Fall { cone: Cone { inner: 0.5, outer: 1.5, gain: 0.2 }, air: 0.0, far: 1000.0, curve: Curve.Linear }
+    let to = heard(block.STEREO, Place { at: [0.0, 0.0, -1.0], ahead: [0.0, 0.0, 2.0], fall: &f })
+    let away = heard(block.STEREO, Place { at: [0.0, 0.0, -1.0], ahead: [0.0, 0.0, -2.0], fall: &f })
+    assert(math.abs(to.gain - 1.0) < 0.001 && math.abs(away.gain - 0.2) < 0.001 && away.high == 0.5)
+    let air = Fall { far: 1e6 }
+    let far = heard(block.STEREO, Place { at: [0.0, 0.0, -100.0], fall: &air })
+    // 4.4 dB in 100 m.
+    assert(math.abs(far.high - 0.601) < 0.002)
+    assert(math.abs(dull(0.70710678) - 5000.0) < 1.0)
+    let shut = through(1.0)
+    assert(shut.gain == 0.25 && shut.high < 0.031 && around(1.0).send == 1.0 && through(0.0).high == 1.0)
+}
+
+test "what comes is higher and what goes is lower" {
+    let near = Place { at: [0.0, 0.0, -10.0], moves: [0.0, 0.0, 34.3] }
+    let away = Place { at: [0.0, 0.0, -10.0], moves: [0.0, 0.0, -34.3] }
+    let by = Place { at: [0.0, 0.0, -10.0], moves: [34.3, 0.0, 0.0] }
+    assert(math.abs(heard(block.STEREO, near).pitch - 1.1111) < 0.0002)
+    assert(math.abs(heard(block.STEREO, away).pitch - 0.9091) < 0.0002)
+    assert(heard(block.STEREO, by).pitch == 1.0)
+    // One octave is the most.
+    assert(heard(block.STEREO, Place { at: [0.0, 0.0, -10.0], moves: [0.0, 0.0, 400.0] }).pitch == 2.0)
+}
+
+// What all of a shape pulls, by many small pieces.
+fn slowly(a: [3]f32, b: [3]f32) -> Seen {
+    var p = Pull { }
+    loop i in 0..20000 { p.point(a + (b - a) * ((i as f32 + 0.5) / 20000.0), 0.0) }
+    return p.seen(0.0)
+}
+
+test "a river is where its near parts are, and as wide as it is seen" {
+    let bends = [[-30.0 as f32, 0.0, -5.0], [40.0, 0.0, -5.0]]
+    var p = Place { shape: Shape.Line(bends[..]) }
+    loop x in [-20.0, 0.0, 33.0, 60.0][..] {
+        let me = [x as f32, 0.0, 0.0]
+        let (quick, slow) = (see(&p, me, 0.01), slowly(bends[0] - me, bends[1] - me))
+        assert(math.dot(quick.way, slow.way) > 0.9999)
+        assert(math.abs(quick.wide - slow.wide) < 0.01 && math.abs(quick.far - slow.far) < 0.01)
+    }
+    // Walking along it, it goes along.
+    let s = see(&p, [5.0, 0.0, 0.0], 0.1)
+    assert(math.abs(s.way[0]) < 0.1 && s.way[2] < -0.99 && math.abs(s.far - 5.0) < 0.001 && s.wide > 1.0)
+    // In a box it is all around, and from afar the box is a point.
+    p = Place { at: [0.0, 0.0, -10.0], shape: Shape.Box(Box { half: [3.0, 2.0, 1.0] }) }
+    assert(see(&p, [0.0, 0.0, -10.0], 0.1).wide == ALL_ROUND && see(&p, [1.0, 0.0, -10.0], 0.1).far == 0.0)
+    let far = see(&p, [0.0, 0.0, 200.0], 0.1)
+    assert(far.wide < 0.05 && math.abs(far.far - 209.0) < 0.01 && far.way[2] < -0.999)
+}
+
+test "it is the same in every world" {
+    // To the right and ahead, half a turn up, 3 metres away, in each world's own numbers.
+    loop a in [axes.CAMERA, axes.UNITY, axes.UNREAL, axes.BLENDER, axes.GLTF][..] {
+        let (right, above, ahead) = (a.right.unit[f32](), a.above.unit[f32](), a.ahead.unit[f32]())
+        let m = a.metre as f32
+        var s = Space.of(a, block.SEVEN_ONE_FOUR, 48000)
+        s.listen([Listener { at: ahead * m, ahead, above }][..], 0)
+        let f = block.Fold.usual(block.MONO, block.SEVEN_ONE_FOUR)
+        let way = right * 2.0 + above * 1.0 + ahead * 2.0
+        let fall = Fall { near: m, far: 100.0 * m }
+        var p = Spot.of(Place { at: (way + ahead) * m, moves: way * (-10.0 * m), fall: &fall }, 1, &f)
+        let _ = p.hear(&s, 128)
+        var c = Space.of(axes.CAMERA, block.SEVEN_ONE_FOUR, 48000)
+        c.listen([HERE][..], 0)
+        var q = Spot.of(Place { at: [2.0, 1.0, -2.0], moves: [-20.0, -10.0, 20.0] }, 1, &f)
+        let _ = q.hear(&c, 128)
+        assert(math.abs(p.heard.pitch - q.heard.pitch) < 0.0001 && math.abs(p.heard.high - q.heard.high) < 0.0001)
+        loop k in 0..12 { assert(math.abs(p.heard.gains[0][k] - q.heard.gains[0][k]) < 0.0001) }
+        // In the hand, whoever holds it stands and looks where they will.
+        var hand = Spot.of(Place { at: way * m, fall: &fall, follows: true }, 1, &f)
+        let _ = hand.hear(&s, 128)
+        loop k in 0..12 { assert(math.abs(hand.heard.gains[0][k] - q.heard.gains[0][k]) < 0.0001) }
+    }
+}
+
+test "of several who listen the nearest does, and moving the world changes nothing" {
+    var s = Space.of(axes.CAMERA, block.STEREO, 48000)
+    s.listen([HERE, Listener { at: [50.0, 0.0, 0.0], ahead: [0.0, 0.0, -1.0], above: [0.0, 1.0, 0.0] }][..], 0)
+    let f = block.Fold.usual(block.STEREO, block.STEREO)
+    var p = Spot.of(Place { at: [45.0, 0.0, 0.0] }, 2, &f)
+    let _ = p.hear(&s, 128)
+    assert(math.abs(p.heard.far - 5.0) < 0.001 && p.heard.gains[0][0] > p.heard.gains[0][1])
+    let was = p.heard
+    s.shift([1000.0, 0.0, 0.0])
+    p.shift([1000.0, 0.0, 0.0])
+    p.turn = 0
+    let _ = p.hear(&s, 128)
+    loop c in 0..2 { assert(math.abs(p.heard.gains[0][c] - was.gains[0][c]) < 0.0001) }
+}

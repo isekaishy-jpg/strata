@@ -1,0 +1,665 @@
+//! Takes out of a microphone what the speakers play, so that whoever is at the other end does not hear themselves: for a chat
+//! without headphones. A `mixer.Effect`, for one voice's way or, by `talk`, together with all else.
+//!
+//!     let tap = echo.Tap.new(alloc)
+//!     try speakers.mix.main.insert(tap, -1)                   // last of all: it keeps what is heard, and changes nothing
+//!     let e = echo.Echo.new(alloc, echo.Settings { }, echo.Setup { of: tap })
+//!     try microphone_bus.insert(e, -1)                        // first of all, before anything that changes how loud it is
+//!
+//! It learns the way from the speakers to the microphone, room and all, by a long filter, and subtracts what must have come by
+//! it. That takes a second or two of somebody speaking there, and goes on for good, for people move. What the filter leaves, as
+//! speakers bend what they play, is then lowered tone by tone; the voice near the microphone stays.
+//!
+//! The two devices have clocks of their own. Whoever reads the microphone says of each block when it came in, and by that they
+//! are brought together to a part of a frame:
+//!
+//!     loop {
+//!         let when = mic.time()
+//!         if mic.read(&b) == 0 { break }
+//!         e.at(when)
+//!         e.run(&b, null)
+//!     }
+//!
+//! Without `at` the microphone is taken to go by the speakers' own clock, as it does within a mixer. Where there is no `Tap`,
+//! what is played comes as `key`, at the same rate and frame by frame.
+//!
+//! The filter is Soo and Pang's, in parts; how fast it learns follows from how much of what is left is echo (Valin).
+
+use std.math
+use std.mem
+use kit.audio.block
+use kit.audio.fx
+use kit.audio.param
+use kit.audio.past
+use kit.audio.speech.noise
+use kit.audio.speech.pieces
+use kit.math.fourier
+use kit.math.fourier.convolve
+
+// ---------------------------------------------------------------------------
+// What the speakers play
+
+/// A `mixer.Effect` that changes nothing and keeps the last second for those who take the echo out, in any thread. They have to
+/// be gone before it is.
+up type Tap = { alloc: mem.Allocator, rate: i64, fold: block.Fold, side: block.Block, past: past.Past }
+
+up fn Tap.new(alloc: mem.Allocator) -> *Tap {
+    let t = mem.create[Tap](alloc)
+    t.* = Tap { alloc, rate: 0, fold: block.Fold.usual(block.STEREO, block.STEREO), side: block.Block.new(alloc, block.STEREO, 48000), past: past.Past.new(alloc, 0, 48000, 0) }
+    return t
+}
+up fn Tap.prepare(t: *Tap, rate: i64, layout: block.Layout) -> void ! block.Err {
+    t.rate = rate
+    t.fold = block.Fold.usual(layout, block.STEREO)
+    t.past.free()
+    t.past = past.Past.new(t.alloc, 2, rate, rate)
+    return ok()
+}
+up fn Tap.run(t: *Tap, b: *block.Block, key: ?*block.Block) {
+    if b.silent {
+        t.past.add(null, b.frames)
+        return
+    }
+    t.fold.rows(b.rows[0..b.layout.channels], t.side.rows[0..2], b.frames)
+    t.past.add(t.side.rows[0..2], b.frames)
+}
+up fn Tap.latency(t: *Tap) -> i64 { return 0 }
+up fn Tap.tail(t: *Tap) -> f64 { return 0.0 }
+up fn Tap.clear(t: *Tap) { }
+up fn Tap.free(t: *Tap) {
+    t.past.free()
+    t.side.free(t.alloc)
+    mem.destroy(t.alloc, t)
+}
+
+// ---------------------------------------------------------------------------
+// The filter
+
+// Highs are brought up before, and down again after: they are weak in all that is played, and would be learnt last.
+let TILT: f32 = 0.9
+// Next to nothing, as a sample: a step of 16 bits.
+let STEP = 1.0 / 32768.0
+
+/// What `Echo` is made from. It stays.
+up type Setup = {
+    /// What the speakers play. Without one it is the `key`.
+    of: ?*Tap = null,
+    /// How long the way of the echo may be, with the room and what the two devices hold: 0.05 to 1.0. More learns slower.
+    seconds: f64 = 0.2,
+}
+up type Settings = {
+    /// What is left of the echo that the filter did not get, as a gain.
+    keep: f32 = 0.02,
+    /// What is left of the room's noise, as in `speech.noise`, which is then not needed: 1.0 is all of it.
+    noise: f32 = 1.0,
+}
+
+// The filter of one microphone channel.
+type One = {
+    alloc: mem.Allocator,
+    room: ^f32,
+    many: i64,
+    // The parts of the filter that learns, and of the one that is heard; after each other, `span` numbers each.
+    learns: ^f32,
+    heard: ^f32,
+    // How much of a step each part gets, and its power.
+    share: ^f32,
+    size: ^f32,
+    // Means over time of the powers of what is left and of the guess.
+    left: ^f32,
+    guess: ^f32,
+    // By which step each tone goes.
+    pace: ^f32,
+    // The guess in 10 ms, for the lowering after.
+    out: ^f32,
+    look: pieces.Pieces,
+    both: f64,
+    own: f64,
+    sum: f64,
+    knows: bool,
+    turn: i64,
+    // How much better the learning one is: over a short and a longer time, and how much that wavers.
+    better: [2]f64,
+    wavers: [2]f64,
+    wrong: i64,
+    was_in: f32,
+    was_out: f32,
+    leak: f64,
+}
+
+up type Echo = {
+    alloc: mem.Allocator,
+    how: Setup,
+    dial: param.Dial[Settings],
+    /// The gain of the last hundredth of a second, filter and all, for whoever draws it.
+    held: fx.Shown,
+    pieces: pieces.Pieces,
+    lower: noise.Lower,
+    beside: ?*past.Beside,
+    // When the next frame came in, by `std.time.now_ns`.
+    when: ?f64,
+    // The other sound: `sides` channels, `parts` hops of 10 ms.
+    sides: i64,
+    parts: i64,
+    half: i64,
+    fold: block.Fold,
+    room: ^f32,
+    many: i64,
+    // What came and was not used yet, by side; the last two hops; and their tones, `parts` times.
+    waits: ^f32,
+    wait_room: i64,
+    waiting: i64,
+    rows: ^f32,
+    tones: ^f32,
+    power: ^f32,
+    // Rows for the work.
+    x: ^f32,
+    y: ^f32,
+    z: ^f32,
+    // The power of the guess in the newest 10 ms, and what of it may be left.
+    fresh: ^f32,
+    other: ^f32,
+    newest: i64,
+    still: i64,
+    was: [2]f32,
+    ones: ^One,
+    channels: i64,
+}
+
+fn One.clear(o: *One, parts: i64) {
+    loop i in 0..o.many { o.room[i] = 0.0 }
+    // At first the early parts get more, for that is where most of it is.
+    var (x, sum) = (0.7, 0.0)
+    let less = math.exp(-2.4 / parts as f64)
+    loop j in 0..parts {
+        o.share[j] = x as f32
+        sum += x
+        x *= less
+    }
+    loop j in 0..parts { o.share[j] *= (0.8 / sum) as f32 }
+    o.look.clear()
+    o.both = 0.0
+    o.own = 0.0
+    o.sum = 0.0
+    o.knows = false
+    o.turn = 0
+    o.better = [0.0; 2]
+    o.wavers = [0.0; 2]
+    o.wrong = 0
+    o.was_in = 0.0
+    o.was_out = 0.0
+    o.leak = 1.0
+}
+fn One.new(alloc: mem.Allocator, rate: i64, parts: i64, sides: i64) -> One {
+    let look = pieces.Pieces.new(alloc, rate, 1)
+    let (half, span) = (look.half, 2 * look.half * sides)
+    let many = 2 * parts * span + 2 * parts + 3 * half + look.hop
+    let room = mem.alloc_array[f32](alloc, many)
+    let after = ^room[2 * parts * span]
+    var o = One {
+        alloc, room, many, learns: room, heard: ^room[parts * span], share: after, size: ^after[parts], left: ^after[2 * parts], guess: ^after[2 * parts + half],
+        pace: ^after[2 * parts + 2 * half], out: ^after[2 * parts + 3 * half], look, both: 0.0, own: 0.0, sum: 0.0, knows: false, turn: 0,
+        better: [0.0; 2], wavers: [0.0; 2], wrong: 0, was_in: 0.0, was_out: 0.0, leak: 1.0,
+    }
+    o.clear(parts)
+    return o
+}
+fn One.free(o: *One) {
+    mem.free_array[f32](o.alloc, o.room, o.many)
+    o.look.free()
+}
+
+up fn Echo.new(alloc: mem.Allocator, how: Settings, setup: Setup) -> *Echo {
+    let e = mem.create[Echo](alloc)
+    mem.zero_bytes(e as ^u8, sizeof(Echo))
+    e.alloc = alloc
+    e.how = setup
+    e.dial = param.Dial.at(how)
+    e.held = fx.Shown { }
+    return e
+}
+fn Echo.drop(e: *Echo) {
+    if e.many == 0 { return }
+    loop c in 0..e.channels { (^e.ones[c] as *One).free() }
+    mem.free_array[One](e.alloc, e.ones, e.channels)
+    mem.free_array[f32](e.alloc, e.room, e.many)
+    e.pieces.free()
+    e.lower.free()
+    let beside = e.beside
+    if beside != null {
+        beside.free()
+        mem.destroy(e.alloc, beside)
+    }
+    e.beside = null
+    e.many = 0
+}
+up fn Echo.clear(e: *Echo) {
+    e.dial.settle()
+    if e.many == 0 { return }
+    e.pieces.clear()
+    e.lower.clear()
+    loop i in 0..e.many { e.room[i] = 0.0 }
+    e.waiting = 0
+    e.newest = 0
+    e.still = e.parts + 1
+    e.was = [0.0; 2]
+    loop c in 0..e.channels { (^e.ones[c] as *One).clear(e.parts) }
+    let beside = e.beside
+    if beside != null { beside.again() }
+    e.when = null
+}
+/// `Err.Refused` if the `Tap` it goes by is in no mixer yet.
+up fn Echo.prepare(e: *Echo, rate: i64, layout: block.Layout) -> void ! block.Err {
+    e.drop()
+    let tap = e.how.of
+    if tap != null {
+        if tap.rate == 0 { return err(block.Err.Refused) }
+        let beside = mem.create[past.Beside](e.alloc)
+        beside.* = past.Beside.new(e.alloc, 2, tap.rate, rate, 0.012)
+        e.beside = beside
+    }
+    e.pieces = pieces.Pieces.new(e.alloc, rate, layout.channels)
+    e.lower = noise.Lower.new(e.alloc, e.pieces.half)
+    e.sides = if tap != null { 2 } else { math.min(layout.channels, 2) }
+    e.fold = block.Fold.usual(layout, if e.sides == 2 { block.STEREO } else { block.MONO })
+    let (size, half) = (e.pieces.size, e.pieces.half)
+    e.half = half
+    e.parts = math.ceil(math.clamp(e.how.seconds, 0.05, 1.0) * rate as f64 / e.pieces.hop as f64) as i64
+    e.wait_room = e.pieces.hop + block.FRAMES
+    let span = 2 * half
+    e.many = e.sides * (e.wait_room + size + e.parts * span) + 3 * half + size + 2 * span
+    e.room = mem.alloc_array[f32](e.alloc, e.many)
+    e.waits = e.room
+    e.rows = ^e.waits[e.sides * e.wait_room]
+    e.tones = ^e.rows[e.sides * size]
+    e.power = ^e.tones[e.sides * e.parts * span]
+    e.other = ^e.power[half]
+    e.fresh = ^e.other[half]
+    e.x = ^e.fresh[half]
+    e.y = ^e.x[size]
+    e.z = ^e.y[span]
+    e.channels = layout.channels
+    e.ones = mem.alloc_array[One](e.alloc, e.channels)
+    loop c in 0..e.channels { e.ones[c] = One.new(e.alloc, rate, e.parts, e.sides) }
+    e.clear()
+    return ok()
+}
+up fn Echo.free(e: *Echo) {
+    e.drop()
+    mem.destroy(e.alloc, e)
+}
+up fn Echo.latency(e: *Echo) -> i64 { return e.pieces.late() }
+up fn Echo.tail(e: *Echo) -> f64 { return 0.0 }
+
+// Adds `by` times the product of `b` and `a`'s mirror to `to`, and says how much power that has then.
+fn add_mirrored(a: ^f32, b: ^f32, by: ^f32, share: f32, to: ^f32, half: i64) -> f32 {
+    let (a_im, b_im, to_im) = (^a[half], ^b[half], ^to[half])
+    var sums: [8]f32 = [0.0; 8]
+    var i = 0
+    loop i + 8 <= half {
+        let (x, y, v, w) = ((^a[i] as *[8]f32).*, (^a_im[i] as *[8]f32).*, (^b[i] as *[8]f32).*, (^b_im[i] as *[8]f32).*)
+        let g = (^by[i] as *[8]f32).* * share
+        let re = (^to[i] as *[8]f32).* + (x * v + y * w) * g
+        let im = (^to_im[i] as *[8]f32).* + (x * w - y * v) * g
+        (^to[i] as *[8]f32).* = re
+        (^to_im[i] as *[8]f32).* = im
+        sums = sums + re * re + im * im
+        i += 8
+    }
+    var sum: f32 = 0.0
+    loop k in 0..8 { sum += sums[k] }
+    loop i < half {
+        let g = by[i] * share
+        to[i] += (a[i] * b[i] + a_im[i] * b_im[i]) * g
+        to_im[i] += (a[i] * b_im[i] - a_im[i] * b[i]) * g
+        sum += to[i] * to[i] + to_im[i] * to_im[i]
+        i += 1
+    }
+    return sum
+}
+
+// What a filter makes of the other sound, for the newest 10 ms: the second half of `x`.
+fn Echo.guess(e: *Echo, filter: ^f32) {
+    let (half, span) = (e.half, 2 * e.half)
+    loop i in 0..span { e.y[i] = 0.0 }
+    loop j in 0..e.parts {
+        let at = (e.newest + j) % e.parts
+        loop k in 0..e.sides { convolve.add_products[f32](^e.tones[(at * e.sides + k) * span], ^filter[(j * e.sides + k) * span], e.y, half, half) }
+    }
+    e.pieces.plan.back(e.y[0..half], e.y[half..span], e.x[0..e.pieces.size])
+}
+
+// The next 10 ms of the other sound.
+fn Echo.other_side(e: *Echo) {
+    let (hop, size, half, span) = (e.pieces.hop, e.pieces.size, e.half, 2 * e.half)
+    e.newest = (e.newest + e.parts - 1) % e.parts
+    let slow = 0.35 / e.parts as f32
+    let least = (size as f64 * STEP * size as f64 * STEP) as f32
+    loop i in 0..half { e.power[i] = e.power[i] * (1.0 - slow) + least }
+    var most: f32 = 0.0
+    loop k in 0..e.sides {
+        let (row, came) = (^e.rows[k * size], ^e.waits[k * e.wait_room])
+        mem.copy_bytes(row as ^u8, ^row[hop] as ^u8, hop * 4)
+        var was = e.was[k]
+        loop i in 0..hop {
+            row[hop + i] = came[i] - TILT * was
+            was = came[i]
+        }
+        e.was[k] = was
+        most = math.max(most, block.peak(row[hop..size]))
+        mem.move_bytes(came as ^u8, ^came[hop] as ^u8, (e.waiting - hop) * 4)
+        let to = ^e.tones[(e.newest * e.sides + k) * span]
+        e.pieces.plan.forward(row[0..size], to[0..half], to[half..span])
+        loop i in 0..half { e.power[i] += slow * (to[i] * to[i] + to[half + i] * to[half + i]) }
+    }
+    e.waiting -= hop
+    e.still = if most > 0.0 { 0 } else { e.still + 1 }
+}
+
+// Takes the guess out of one channel's newest 10 ms, and learns from what is left.
+fn Echo.take(e: *Echo, o: *One, row: []f32) {
+    let (hop, size, half, span) = (e.pieces.hop, e.pieces.size, e.half, 2 * e.half)
+    let x = e.x[0..size]
+    var (d, heard, new) = (e.z[0..hop], ^e.z[hop], x[hop..size])
+    var over = false
+    var was = o.was_in
+    var all = 0.0
+    loop i in 0..hop {
+        d[i] = row[i] - TILT * was
+        was = row[i]
+        all += d[i] as f64 * d[i] as f64
+        if math.abs(row[i]) >= 0.99 { over = true }
+    }
+    o.was_in = was
+    e.guess(o.heard)
+    var left_heard = 0.0
+    loop i in 0..hop {
+        heard[i] = new[i]
+        left_heard += (d[i] - new[i]) as f64 * (d[i] - new[i]) as f64
+    }
+    e.guess(o.learns)
+    let tiny = STEP * STEP
+    var (left, apart) = (0.0, 10.0 * tiny)
+    loop i in 0..hop {
+        left += (d[i] - new[i]) as f64 * (d[i] - new[i]) as f64
+        apart += (heard[i] - new[i]) as f64 * (heard[i] - new[i]) as f64
+    }
+    // Whether the one that learns is better by more than chance (Speex' way with two filters).
+    let gain = left_heard - left
+    let sure = left_heard * apart
+    o.better = [0.6 * o.better[0] + 0.4 * gain, 0.85 * o.better[1] + 0.15 * gain]
+    o.wavers = [0.36 * o.wavers[0] + 0.16 * sure, 0.7225 * o.wavers[1] + 0.0225 * sure]
+    let square = fn(x: f64) -> f64 { return x * math.abs(x) }
+    let bytes = e.parts * e.sides * span * 4
+    if square(gain) > sure || square(o.better[0]) > 0.5 * o.wavers[0] || square(o.better[1]) > 0.25 * o.wavers[1] {
+        o.better = [0.0; 2]
+        o.wavers = [0.0; 2]
+        mem.copy_bytes(o.heard as ^u8, o.learns as ^u8, bytes)
+        // From one to the other over these 10 ms.
+        loop i in 0..hop {
+            let t = (i as f64 + 0.5) / hop as f64
+            heard[i] += (new[i] - heard[i]) * (t * t * (3.0 - 2.0 * t)) as f32
+        }
+    } else if square(gain) < -4.0 * sure || square(o.better[0]) < -4.0 * o.wavers[0] || square(o.better[1]) < -4.0 * o.wavers[1] {
+        // Somebody spoke, and it learnt nonsense.
+        o.better = [0.0; 2]
+        o.wavers = [0.0; 2]
+        mem.copy_bytes(o.learns as ^u8, o.heard as ^u8, bytes)
+        loop i in 0..hop { new[i] = heard[i] }
+        left = left_heard
+    }
+    was = o.was_out
+    loop i in 0..hop {
+        let y = d[i] - heard[i] + TILT * was
+        was = y
+        o.out[i] = row[i] - y
+        row[i] = y
+    }
+    o.was_out = was
+
+    if !math.is_finite(left) || !math.is_finite(was) || !math.is_finite(all) {
+        o.clear(e.parts)
+        loop i in 0..hop { row[i] = 0.0 }
+        return
+    }
+    // What makes it louder for half a second begins again.
+    o.wrong = if left_heard > all + hop as f64 * 1e4 * tiny { o.wrong + 1 } else { 0 }
+    if o.wrong >= 50 {
+        o.clear(e.parts)
+        return
+    }
+    o.look.look(o.out[0..hop], e, fn(e: *Echo, p: *pieces.Pieces) {
+        let (re, im) = (p.re(0), p.im(0))
+        loop i in 0..p.half { e.fresh[i] += re[i] * re[i] + im[i] * im[i] }
+    })
+
+    // How much of what is left goes up and down with the guess: that is how much of it is echo still.
+    left = math.max(left, hop as f64 * 100.0 * tiny)
+    var (own, both) = (0.0, 0.0)
+    loop i in 0..hop {
+        own += new[i] as f64 * new[i] as f64
+        both += new[i] as f64 * (d[i] - new[i]) as f64
+        x[i] = 0.0
+    }
+    let (g_re, g_im) = (e.y[0..half], e.y[half..span])
+    // The guess's tones, of this 10 ms alone.
+    e.pieces.plan.forward(x, g_re, g_im)
+    loop i in 0..hop { new[i] = d[i] - new[i] }
+    let (l_re, l_im) = (e.z[0..half], e.z[half..span])
+    e.pieces.plan.forward(x, l_re, l_im)
+    let unit = (size as f64 * STEP * size as f64 * STEP) as f32
+    var (together, alone) = (0.0, 0.0)
+    loop i in 0..half {
+        let (l, g) = (l_re[i] * l_re[i] + l_im[i] * l_im[i], g_re[i] * g_re[i] + g_im[i] * g_im[i])
+        let (dl, dg) = (l - o.left[i], g - o.guess[i])
+        together += dl as f64 * dg as f64
+        alone += dg as f64 * dg as f64
+        o.left[i] = 0.99 * o.left[i] + 0.01 * l
+        o.guess[i] = 0.99 * o.guess[i] + 0.01 * g
+    }
+    alone = math.sqrt(alone)
+    together = if alone > 0.0 { together / alone } else { 0.0 }
+    let much = math.min(0.02 * own, 0.005 * left) / left
+    o.both = (1.0 - much) * o.both + much * together
+    o.own = math.max((1.0 - much) * o.own + much * alone, unit as f64)
+    o.both = math.clamp(o.both, 0.005 * o.own, o.own)
+    o.leak = o.both / o.own
+
+    // By that each tone gets its step.
+    var came = 0.0
+    loop k in 0..e.sides { loop i in hop..size { came += e.rows[k * size + i] as f64 * e.rows[k * size + i] as f64 } }
+    if !o.knows && o.sum > e.parts as f64 && o.leak > 0.03 { o.knows = true }
+    if o.knows {
+        var rate = (0.0001 * came + 3.0 * o.leak * own) / left
+        rate = math.clamp(rate, both * both / (1.0 + left * own), 0.5)
+        loop i in 0..half {
+            let l = l_re[i] * l_re[i] + l_im[i] * l_im[i] + unit
+            let r = math.min(o.leak as f32 * (g_re[i] * g_re[i] + g_im[i] * g_im[i]), 0.5 * l)
+            o.pace[i] = (0.7 * r + 0.3 * rate as f32 * l) / (l * (e.power[i] + 10.0 * unit))
+        }
+    } else {
+        let rate = if came > hop as f64 * 1000.0 * tiny { math.min(0.25 * came, 0.25 * left) / left } else { 0.0 }
+        o.sum += rate
+        loop i in 0..half { o.pace[i] = rate as f32 / (e.power[i] + 10.0 * unit) }
+    }
+    if over || e.still > 0 { return }
+    var (sum, most) = (1.0, 0.0)
+    loop j in 0..e.parts {
+        let at = (e.newest + j) % e.parts
+        var power = 1.0
+        loop k in 0..e.sides {
+            power += add_mirrored(^e.tones[(at * e.sides + k) * span], e.z, o.pace, o.share[j], ^o.learns[(j * e.sides + k) * span], half) as f64
+        }
+        o.size[j] = math.sqrt(power) as f32
+        most = math.max(most, o.size[j] as f64)
+    }
+    if o.knows {
+        // A part that has much of the echo learns quicker.
+        loop j in 0..e.parts { sum += o.size[j] as f64 + 0.1 * most }
+        loop j in 0..e.parts { o.share[j] = (0.99 * (o.size[j] as f64 + 0.1 * most) / sum) as f32 }
+    }
+    // Each part is a filter of 10 ms and nothing behind that: seen to for the first part every time, and for the others in
+    // turn.
+    o.turn = if o.turn + 1 >= e.parts { 1 } else { o.turn + 1 }
+    loop j in [0, o.turn][..] {
+        if j >= e.parts || (j == 0 && o.turn == 0) { continue }
+        loop k in 0..e.sides {
+            let part = ^o.learns[(j * e.sides + k) * span]
+            e.pieces.plan.back(part[0..half], part[half..span], x)
+            loop i in hop..size { x[i] = 0.0 }
+            e.pieces.plan.forward(x, part[0..half], part[half..span])
+        }
+    }
+}
+
+/// When the first frame of the next block came in, as `Microphone.time` says.
+up fn Echo.at(e: *Echo, ns: ?f64) { e.when = ns }
+up fn Echo.run(e: *Echo, b: *block.Block, key: ?*block.Block) {
+    let _ = e.dial.next(b.frames as f64 / b.rate as f64)
+    if e.many == 0 { return }
+    let n = b.frames
+    var to: [2]^f32 = [^e.waits[e.waiting], ^e.waits[(e.sides - 1) * e.wait_room + e.waiting]]
+    let tap = e.how.of
+    if tap != null {
+        let beside = e.beside
+        if beside != null { beside.fill(&tap.past, to[..], n, e.when) }
+        let when = e.when
+        if when != null { e.when = when + n as f64 * 1e9 / b.rate as f64 }
+    } else if key != null && !key.silent { e.fold.rows(key.rows[0..key.layout.channels], to[0..e.sides], n) } else {
+        loop k in 0..e.sides { mem.zero_bytes(to[k] as ^u8, n * 4) }
+    }
+    e.waiting += n
+    e.pieces.run_after(b, e, fn(e: *Echo, p: *pieces.Pieces) {
+        e.other_side()
+        loop i in 0..e.half { e.fresh[i] = 0.0 }
+        loop c in 0..p.channels {
+            let o = ^e.ones[c] as *One
+            let row = p.fresh(c)
+            if e.still > e.parts {
+                // There is nothing that could come back.
+                o.was_in = row[p.hop - 1]
+                o.was_out = row[p.hop - 1]
+                loop i in 0..p.hop { o.out[i] = 0.0 }
+                o.look.look(o.out[0..p.hop], e, fn(e: *Echo, p: *pieces.Pieces) { })
+                continue
+            }
+            e.take(o, row)
+        }
+    }, fn(e: *Echo, p: *pieces.Pieces) {
+        let how = &e.dial.now
+        // How much of the guess is left behind, at the worst.
+        var leak = 0.0
+        loop c in 0..p.channels { leak = math.max(leak, e.ones[c].leak) }
+        leak = if leak > 0.5 { 1.0 } else { leak * 2.0 }
+        loop i in 0..e.half { e.other[i] = math.max(0.6 * e.other[i], leak as f32 * e.fresh[i]) }
+        e.held.put(e.lower.run(p, math.clamp(how.noise, 0.0, 1.0), e.other[0..e.half], math.clamp(how.keep, 0.0, 1.0)))
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test use kit.audio.fx.laws
+test use kit.audio.mixer
+
+test "it keeps the laws" {
+    laws.hold(fn(a: mem.Allocator) -> mixer.Effect { return Echo.new(a, Settings { }, Setup { seconds: 0.06 }) }, laws.Laws { key: true, cut: 0.0001 })
+}
+
+// Something like speech, at any moment: thirty tones that each come and go, all louder together in words. `who` makes it
+// another.
+test fn talk(t: f64, who: i64) -> f64 {
+    if t < 0.0 { return 0.0 }
+    var x = 0.0
+    loop k in 0..30 {
+        let hz = 130.0 + 113.0 * k as f64 + 17.0 * who as f64
+        let loud = math.max(math.sin(t * (3.0 + 0.37 * k as f64) + (k * (who + 2)) as f64), 0.0)
+        x += loud * math.sin(math.TAU * hz * t + k as f64 * k as f64)
+    }
+    return x * 0.02 * math.max(math.sin(t * 7.0 + who as f64), 0.0)
+}
+
+test "the echo goes, whoever speaks near stays, and nothing is learnt wrong meanwhile" {
+    let rate = 16000
+    let e = Echo.new(&mem.heap, Settings { }, Setup { })
+    defer e.free()
+    try e.prepare(rate, block.MONO)
+    var (b, key) = (block.Block.new(&mem.heap, block.MONO, rate), block.Block.new(&mem.heap, block.MONO, rate))
+    defer b.free(&mem.heap)
+    defer key.free(&mem.heap)
+    // How much of the echo came, and how much of what is not the near voice was left: while it is learnt, once it is, with the
+    // voice, and again after it.
+    var (came, left, voice) = ([0.0; 4], [0.0; 4], 0.0)
+    let part = fn(t: f64) -> i64 { return if t < 4.0 { 0 } else if t < 6.0 { 1 } else if t < 8.0 { 2 } else { 3 } }
+    let echo_of = fn(t: f64) -> f64 { return 0.4 * talk(t - 0.02, 0) - 0.25 * talk(t - 0.033, 0) + 0.15 * talk(t - 0.071, 0) + 0.08 * talk(t - 0.124, 0) }
+    let near = fn(t: f64) -> f64 { return if t < 6.0 || t > 8.0 { 0.0 } else { talk(t, 5) } }
+    loop at in 0..rate * 10 / 128 {
+        loop i in 0..128 {
+            let t = (at * 128 + i) as f64 / rate as f64
+            key.row(0)[i] = talk(t, 0) as f32
+            b.row(0)[i] = (echo_of(t) + near(t)) as f32
+        }
+        e.run(&b, &key)
+        loop i in 0..128 {
+            let t = (at * 128 + i - e.latency()) as f64 / rate as f64
+            if t < 0.0 { continue }
+            came[part(t)] += echo_of(t) * echo_of(t)
+            left[part(t)] += math.pow(b.look(0)[i] as f64 - near(t), 2.0)
+            voice += near(t) * near(t)
+        }
+    }
+    // By more than 24 decibels when it knows, of tones that come and go one by one, which is hard to learn from; and while both
+    // speak what is wrong lies 14 below the voice.
+    assert(left[0] < came[0] * 0.2 && left[1] < came[1] * 0.004 && left[2] < voice * 0.04 && left[3] < came[3] * 0.004)
+}
+
+test "of two devices with clocks of their own, by a tap" {
+    let (rate, other) = (16000, 48000)
+    let tap = Tap.new(&mem.heap)
+    defer tap.free()
+    let e = Echo.new(&mem.heap, Settings { }, Setup { of: tap })
+    defer e.free()
+    // It has to be in a mixer first.
+    var early = false
+    e.prepare(rate, block.MONO) catch |why| { early = why == block.Err.Refused }
+    assert(early)
+    try tap.prepare(other, block.STEREO)
+    try e.prepare(rate, block.MONO)
+    var (b, far) = (block.Block.new(&mem.heap, block.MONO, rate), block.Block.new(&mem.heap, block.STEREO, other))
+    defer b.free(&mem.heap)
+    defer far.free(&mem.heap)
+    // The speakers' clock is 60 millionths too fast. What is made is heard 40 ms later, and comes in in 10 ms at a time.
+    let fast = other as f64 * 1.00006
+    var made = 0
+    var (came, left) = (0.0, 0.0)
+    loop at in 0..rate * 14 / 160 {
+        let now = (at + 1) as f64 * 0.01
+        loop made as f64 / fast < now {
+            loop turn in 0..5 {
+                far.frames = 96
+                loop i in 0..96 {
+                    far.row(0)[i] = talk((made + i) as f64 / fast, 0) as f32
+                    far.row(1)[i] = far.row(0)[i]
+                }
+                let rows = [far.rows[0], far.rows[1]]
+                tap.past.add_at(rows[..], 96, ((made + 96) as f64 / fast * 1e9) as i64 + 1000000000)
+                made += 96
+            }
+        }
+        loop half in 0..2 {
+            let first = at * 160 + half * 80
+            let echo_of = fn(t: f64) -> f64 { return 0.4 * talk(t - 0.04, 0) + 0.2 * talk(t - 0.052, 0) }
+            b.frames = 80
+            loop i in 0..80 { b.row(0)[i] = echo_of((first + i) as f64 / 16000.0) as f32 }
+            e.at((first as f64 / 16000.0 + 1.0) * 1e9)
+            e.run(&b, null)
+            loop i in 0..80 {
+                let t = (first + i - e.latency()) as f64 / 16000.0
+                if t < 6.0 { continue }
+                came += echo_of(t) * echo_of(t)
+                left += b.look(0)[i] as f64 * b.look(0)[i] as f64
+            }
+        }
+    }
+    assert(left < came * 0.003)
+}

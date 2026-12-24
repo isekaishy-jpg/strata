@@ -1,0 +1,166 @@
+//! Cuts a sound into bands with effects of their own, and puts them together again: a `mixer.Effect`. With a compressor in each
+//! it is a "multiband compressor".
+//!
+//!     let s = try split.Split.new(alloc, [150.0, 3000.0][..])
+//!     s.add(0, compressor.Compressor.new(alloc, compressor.Settings { ratio: 2.0 }, 0.0))
+//!     s.add(2, drive.Drive.new(alloc, drive.Settings { }))
+//!     try m.main.insert(s, -1)
+//!
+//! Without effects the bands add up to the sound again, as loud at every tone, only turned.
+
+use std.math
+use std.mem
+use std.vec
+use kit.audio.block
+use kit.audio.delay
+use kit.audio.filter
+use kit.audio.mixer
+use kit.audio.param
+
+/// Where it is cut, in rising order; and how loud each band comes out.
+up type Settings = {
+    cuts_hz: [filter.BANDS - 1]f32 = [100.0; filter.BANDS - 1],
+    gains: [filter.BANDS]f32 = [1.0; filter.BANDS],
+}
+
+up type Split = {
+    alloc: mem.Allocator,
+    dial: param.Dial[Settings],
+    bands: i64,
+    chains: [filter.BANDS]vec.Vec[mixer.Effect],
+    cross: filter.Cross,
+    rooms: [filter.BANDS]block.Block,
+    // Those whose effects are quicker than the slowest wait for it.
+    waits: [filter.BANDS]delay.Later,
+    gains: [filter.BANDS]f32,
+    late: i64,
+}
+
+/// One to four cuts make two to five bands. `Refused` if there are fewer or more, or if they do not rise.
+up fn Split.new(alloc: mem.Allocator, cuts: []f64) -> *Split ! block.Err {
+    if cuts.len < 1 || cuts.len >= filter.BANDS { return err(block.Err.Refused) }
+    var how = Settings { }
+    loop i in 0..cuts.len {
+        if !(cuts[i] > (if i > 0 { cuts[i - 1] } else { 0.0 })) { return err(block.Err.Refused) }
+        how.cuts_hz[i] = cuts[i] as f32
+    }
+    let none = block.Block.new(alloc, block.MONO, 48000)
+    let s = mem.create[Split](alloc)
+    s.* = Split {
+        alloc, dial: param.Dial.at(how), bands: cuts.len + 1, chains: [vec.Vec.new[mixer.Effect](alloc); filter.BANDS], cross: filter.Cross { },
+        rooms: [none; filter.BANDS], waits: [delay.Later.new(alloc, block.MONO, 0); filter.BANDS], gains: [1.0; filter.BANDS], late: 0,
+    }
+    loop i in 1..filter.BANDS {
+        s.rooms[i] = block.Block.new(alloc, block.MONO, 48000)
+        s.waits[i] = delay.Later.new(alloc, block.MONO, 0)
+    }
+    return ok(s)
+}
+/// Puts an effect into a band, 0 being the lowest, after those that are there. Before the split itself is inserted anywhere;
+/// from then on it is the split's, which frees it.
+up fn Split.add(s: *Split, band: i64, e: mixer.Effect) { s.chains[band].push(e) }
+
+up fn Split.prepare(s: *Split, rate: i64, layout: block.Layout) -> void ! block.Err {
+    var each: [filter.BANDS]i64 = [0; filter.BANDS]
+    s.late = 0
+    loop i in 0..s.bands {
+        loop e in s.chains[i].slice() {
+            try e.prepare(rate, layout)
+            each[i] += e.latency()
+        }
+        s.late = math.max(s.late, each[i])
+    }
+    loop i in 0..s.bands {
+        s.rooms[i].free(s.alloc)
+        s.rooms[i] = block.Block.new(s.alloc, layout, rate)
+        s.waits[i].free()
+        s.waits[i] = delay.Later.new(s.alloc, layout, s.late - each[i])
+    }
+    return ok()
+}
+up fn Split.run(s: *Split, b: *block.Block, key: ?*block.Block) {
+    let _ = s.dial.next(b.frames as f64 / b.rate as f64)
+    let how = &s.dial.now
+    s.cross.run(b, how.cuts_hz[0..s.bands - 1], s.rooms[0..s.bands])
+    b.clear()
+    loop i in 0..s.bands {
+        let x = &s.rooms[i]
+        loop e in s.chains[i].slice() { e.run(x, key) }
+        s.waits[i].run(x)
+        b.add(x, s.gains[i], how.gains[i])
+        s.gains[i] = how.gains[i]
+    }
+}
+up fn Split.latency(s: *Split) -> i64 { return s.late }
+up fn Split.tail(s: *Split) -> f64 {
+    var most = 0.0
+    loop i in 0..s.bands {
+        var all = 0.0
+        loop e in s.chains[i].slice() { all += e.tail() }
+        most = math.max(most, all)
+    }
+    return most + 4.0 * filter.Band { shape: filter.Shape.LowPass, hz: s.dial.now.cuts_hz[0] }.tail()
+}
+up fn Split.clear(s: *Split) {
+    s.dial.settle()
+    s.cross = filter.Cross { }
+    loop i in 0..s.bands {
+        loop e in s.chains[i].slice() { e.clear() }
+        s.waits[i].clear()
+        s.gains[i] = s.dial.now.gains[i]
+    }
+}
+up fn Split.free(s: *Split) {
+    loop i in 0..filter.BANDS {
+        loop e in s.chains[i].slice() { e.free() }
+        s.chains[i].free()
+        s.rooms[i].free(s.alloc)
+        s.waits[i].free()
+    }
+    mem.destroy(s.alloc, s)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test use kit.audio.fx.compressor
+test use kit.audio.fx.laws
+test use kit.audio.units
+
+test "it keeps the laws, with bands of different delay" {
+    laws.hold(fn(a: mem.Allocator) -> mixer.Effect {
+        let s = Split.new(a, [200.0, 2500.0][..]) catch { panic("unreachable") }
+        s.add(0, compressor.Compressor.new(a, compressor.Settings { }, 0.004))
+        s.add(2, compressor.Compressor.new(a, compressor.Settings { }, 0.0))
+        return s
+    }, laws.Laws { cut: 0.0001 })
+}
+
+test "bands add up, and each has its own" {
+    let s = try Split.new(&mem.heap, [300.0, 3000.0][..])
+    defer s.free()
+    s.add(0, compressor.Compressor.new(&mem.heap, compressor.Settings { above: units.db(-30.0), ratio: 1e6, knee: 0.0, attack: 0.001 }, 0.003))
+    try s.prepare(48000, block.STEREO)
+    assert(s.latency() == 144)
+    var b = block.Block.new(&mem.heap, block.STEREO, 48000)
+    defer b.free(&mem.heap)
+    loop hz in [60.0, 300.0, 1000.0, 3000.0, 9000.0][..] {
+        s.clear()
+        var most: f32 = 0.0
+        loop turn in 0..300 {
+            loop i in 0..128 {
+                b.row(0)[i] = math.sin((turn * 128 + i) as f64 * hz * math.TAU / 48000.0) as f32 * 0.5
+                b.row(1)[i] = b.look(0)[i]
+            }
+            s.run(&b, null)
+            if turn > 200 { most = math.max(most, b.peak()) }
+        }
+        if hz == 60.0 { assert(most < 0.05) }
+        if hz >= 1000.0 { assert(math.abs(most - 0.5) < 0.01) }
+    }
+    let _ = Split.new(&mem.heap, [300.0, 200.0][..]) catch |e| {
+        assert(e == block.Err.Refused)
+        return
+    }
+    assert(false)
+}

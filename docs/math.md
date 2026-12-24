@@ -2,7 +2,7 @@
 
 [Strata](../README.md) · [Language reference](../REFERENCE.md) · [Specification](../SPEC.md) · [Benchmarks](benchmarks.md)
 
-What Strata's numbers, vectors and matrices do, and every function there is for them, as built in Strata `v1.10.2`. The functions are in `std.math`, those for a number's bits in `std.bits`, and those over slices in `std.vmath`. Each function's own comment has its details; `strata doc` shows them.
+What Strata's numbers, vectors and matrices do, and every function there is for them, as built in Strata `v1.10.3`. The functions are in `std.math`, those for a number's bits in `std.bits`, and those over slices in `std.vmath`. Each function's own comment has its details; `strata doc` shows them.
 
 ~~~strata
 use std.fmt

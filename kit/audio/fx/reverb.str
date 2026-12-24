@@ -1,0 +1,715 @@
+//! A room made by rule: a `mixer.Effect`. For one that was recorded, see `kit.audio.fx.convolution`.
+//!
+//!     let r = reverb.Reverb.new(alloc, reverb.hall(), 60.0)
+//!     try music.insert(r, -1)
+//!     r.dial.set(reverb.room(), 1.5)                          // and the hall shrinks to a room
+//!
+//! Sixteen lines feed each other through a matrix that leaves all of their power, so that how long a sound lives is only what
+//! the filters in them take away: `seconds` is true. Four steps of short lines before them make it dense from the start.
+//! Sustained sounds come out about as loud as they go in, however long it rings.
+
+use std.math
+use std.mem
+use kit.audio.block
+use kit.audio.delay
+use kit.audio.filter
+use kit.audio.fx
+use kit.audio.param
+use kit.audio.units
+
+/// For `Settings.seconds`: what is in it stays.
+up let FOREVER: f32 = 1e9
+
+up type Settings = {
+    /// How long a sound takes to be 60 dB down.
+    seconds: f32 = 1.8,
+    /// What part of that the tones above `high_hz` take, and those below `low_hz`.
+    high: f32 = 0.45,
+    high_hz: f32 = 5000.0,
+    low: f32 = 1.1,
+    low_hz: f32 = 200.0,
+    /// How long the place is, in metres: how far apart what comes back is.
+    size: f32 = 18.0,
+    /// How long nothing comes, in seconds, up to 0.25.
+    before: f32 = 0.01,
+    /// How loud the first walls are, one by one, and how loud all that follows.
+    early: f32 = 0.5,
+    late: f32 = 1.0,
+    /// How far apart left and right are: 0.0 is the same on both.
+    width: f32 = 1.0,
+    /// How fast the lines turn into each other, 0.0 to 1.0, so that no tone stands out. It takes nothing from `seconds`.
+    moving: f32 = 0.3,
+    mix: f32 = 0.3,
+}
+
+up fn room() -> Settings { return Settings { seconds: 0.5, high: 0.6, size: 6.0, before: 0.002, early: 0.8 } }
+up fn hall() -> Settings { return Settings { seconds: 2.2, size: 38.0, before: 0.02, early: 0.4 } }
+up fn church() -> Settings { return Settings { seconds: 5.5, high: 0.3, high_hz: 3500.0, low: 1.2, size: 55.0, before: 0.03, early: 0.25 } }
+/// Not a room: a sheet of steel, bright and dense.
+up fn plate() -> Settings { return Settings { seconds: 1.6, high: 0.8, high_hz: 7000.0, low: 0.8, size: 9.0, before: 0.0, early: 0.0, moving: 0.5 } }
+up fn cave() -> Settings { return Settings { seconds: 3.5, high: 0.25, high_hz: 2500.0, low: 1.3, size: 30.0, before: 0.015, early: 0.8 } }
+up fn tunnel() -> Settings { return Settings { seconds: 2.8, high: 0.35, high_hz: 3000.0, size: 14.0, before: 0.005, early: 1.0, width: 0.6 } }
+
+/// A place as games' files of old have it, by I3DL2's and EFX' names; gains are factors, times seconds.
+up type Old = {
+    density: f32 = 1.0, diffusion: f32 = 1.0, gain: f32 = 0.32, gain_hf: f32 = 0.89, decay_time: f32 = 1.49, decay_hf_ratio: f32 = 0.83,
+    decay_lf_ratio: f32 = 1.0, reflections_gain: f32 = 0.05, reflections_delay: f32 = 0.007, late_reverb_gain: f32 = 1.26, late_reverb_delay: f32 = 0.011,
+    hf_reference: f32 = 5000.0, lf_reference: f32 = 250.0,
+}
+/// Near enough to start from; `mix` is 1.0, since such a place gets what is sent to it.
+up fn old(o: Old) -> Settings {
+    return Settings {
+        seconds: math.clamp(o.decay_time, 0.1, 20.0), high: math.clamp(o.decay_hf_ratio, 0.1, 2.0), high_hz: o.hf_reference,
+        low: math.clamp(o.decay_lf_ratio, 0.1, 2.0), low_hz: o.lf_reference,
+        // There it is a density, which stands for how large it is.
+        size: 5.0 + 35.0 * math.clamp(o.density, 0.0, 1.0),
+        before: o.reflections_delay, early: o.gain * math.min(o.reflections_gain, 3.2), late: o.gain * math.min(o.late_reverb_gain, 10.0), mix: 1.0,
+    }
+}
+
+let LINES = 16
+let STEPS = 4
+let STRIKES = 14
+// How many frames lines go evenly for.
+let STEP = 32
+let SLACK = 24
+
+type Row = [8]f32
+// Eight frames of each line.
+type Rows = [LINES]Row
+
+// Rings beside each other. After its end each begins again for a few frames, so that no reading goes round.
+type Rings = { alloc: mem.Allocator, room: ^f32, many: i64, mask: i64 }
+fn Rings.new(alloc: mem.Allocator, many: i64, longest: i64) -> Rings {
+    var size = 256
+    loop size < longest + 64 { size *= 2 }
+    let room = mem.alloc_array[f32](alloc, (size + SLACK) * many)
+    let r = Rings { alloc, room, many, mask: size - 1 }
+    mem.zero_bytes(room as ^u8, (size + SLACK) * many * 4)
+    return r
+}
+fn Rings.free(r: *Rings) { mem.free_array[f32](r.alloc, r.room, (r.mask + 1 + SLACK) * r.many) }
+fn Rings.clear(r: *Rings) { mem.zero_bytes(r.room as ^u8, (r.mask + 1 + SLACK) * r.many * 4) }
+fn Rings.line(r: *Rings, i: i64) -> ^f32 { return ^r.room[i * (r.mask + 1 + SLACK)] }
+// Eight frames from `at` on. Those that are not known yet are written over by the next.
+fn Rings.write(r: *Rings, i: i64, at: i64, x: Row) {
+    let (p, k, size) = (r.line(i), at & r.mask, r.mask + 1)
+    (^p[k] as *[8]f32).* = x
+    if k >= SLACK && k + 8 <= size { return }
+    loop j in 0..8 {
+        let m = (k + j) & r.mask
+        p[m] = x[j]
+        if m < SLACK { p[size + m] = x[j] }
+    }
+}
+
+// Each row becomes a sum of all with signs of its own: Hadamard's matrix, in two steps of four. They are together four times as
+// loud after it, which is made up for where a line is read.
+fn blend(x: ^Row) {
+    loop i in 0..4 {
+        let (a, b, c, d) = (x[4 * i], x[4 * i + 1], x[4 * i + 2], x[4 * i + 3])
+        let (e, f, g, h) = (a + b, a - b, c + d, c - d)
+        x[4 * i] = e + g
+        x[4 * i + 1] = f + h
+        x[4 * i + 2] = e - g
+        x[4 * i + 3] = f - h
+    }
+    loop i in 0..4 {
+        let (a, b, c, d) = (x[i], x[i + 4], x[i + 8], x[i + 12])
+        let (e, f, g, h) = (a + b, a - b, c + d, c - d)
+        x[i] = e + g
+        x[i + 4] = f + h
+        x[i + 8] = e - g
+        x[i + 12] = f - h
+    }
+}
+// The sign of line `i` in row `k` of that matrix.
+fn sign(k: i64, i: i64) -> f32 {
+    var (x, odd) = (k & i, false)
+    loop x != 0 {
+        odd = !odd
+        x &= x - 1
+    }
+    return if odd { -1.0 } else { 1.0 }
+}
+// Which row each channel goes in and out by, so that no two are alike.
+let WAYS: [LINES]i64 = [3, 5, 9, 6, 10, 12, 7, 11, 13, 14, 15, 1, 2, 4, 8, 0]
+
+// What a line does to its sound each round, for low, middle and high tones.
+type Fades = { low: [2]Row, mid: [2]Row, high: [2]Row }
+
+type Strike = { late: f32 = 0.0, left: f32 = 0.0, right: f32 = 0.0 }
+
+// The short lines: all in one ring, each beginning where the one before it ends, so that one reads next to where another
+// writes, and only as much memory is gone through as they are long together.
+type Shorts = { alloc: mem.Allocator, room: ^f32, most: i64, size: i64, spot: i64, writes: [STEPS * LINES]i64, reads: [STEPS * LINES]i64 }
+
+up type Reverb = {
+    alloc: mem.Allocator,
+    dial: param.Dial[Settings],
+    widest: f64,
+    rate: i64,
+    layout: block.Layout,
+    dry: fx.Dry,
+    // What came: all channels as one, for the first walls, and each by itself, for the time before what follows.
+    first: delay.Line,
+    before: []delay.Line,
+    steps: Shorts,
+    lines: Rings,
+    // Frames written to all of them.
+    at: i64,
+    // How late each line is, in frames, and where it goes to within `left`.
+    now: [LINES]f64,
+    to: [LINES]f64,
+    left: i64,
+    // How long each is to be.
+    long: [LINES]f64,
+    // How far each line and the one eight after it have turned into each other: the cosine and sine now and at the end of these
+    // `STEP` frames, and those of how far they turn in as many.
+    turn: [4]Row,
+    each: [2]Row,
+    // The sign of each channel in each line.
+    ways: [block.CHANNELS][LINES]f32,
+    fades: Fades,
+    lows: [2]Row,
+    highs: [2]Row,
+    strikes: [STRIKES]Strike,
+    // How the last block ended.
+    gap: f64,
+    early: f32,
+    late: f32,
+    width: f32,
+    ready: bool,
+}
+
+// Metres are crossed so fast, in seconds.
+let SOUND = 1.0 / 343.0
+// How late line `i` of a step is.
+fn short(step: i64, i: i64, size: f64, rate: i64) -> i64 {
+    let long = size * SOUND * 0.42 / (1 << step) as f64 * rate as f64
+    let j = (i * 13 + step * 7) % LINES
+    // Somewhere within its sixteenth.
+    return 8 + math.round((j as f64 + 0.5 + 0.47 * math.sin((j * 7 + step * 5) as f64 * 1.7)) / LINES as f64 * long) as i64
+}
+// Lays the lines out for a place of `size` metres.
+fn Shorts.lay(x: *Shorts, size: f64, rate: i64) {
+    var at = 0
+    loop i in 0..STEPS * LINES {
+        x.writes[i] = -at
+        at += short(i / LINES, i % LINES, size, rate)
+        x.reads[i] = -at
+        at += 8
+    }
+    x.size = at
+    x.spot = 0
+}
+fn Shorts.new(alloc: mem.Allocator, size: f64, rate: i64) -> Shorts {
+    var most = 8
+    loop i in 0..STEPS * LINES { most += short(i / LINES, i % LINES, size, rate) + 8 }
+    var x = Shorts { alloc, room: mem.alloc_array[f32](alloc, most), most, size: 0, spot: 0, writes: [0; STEPS * LINES], reads: [0; STEPS * LINES] }
+    mem.zero_bytes(x.room as ^u8, most * 4)
+    x.lay(size, rate)
+    return x
+}
+/// `widest` is the largest `size` there will be, in metres, up to 200: that much is remembered.
+up fn Reverb.new(alloc: mem.Allocator, how: Settings, widest: f64) -> *Reverb {
+    let r = mem.create[Reverb](alloc)
+    mem.zero_bytes(r as ^u8, sizeof(Reverb))
+    r.alloc = alloc
+    r.dial = param.Dial.at(how)
+    r.widest = math.clamp(widest, 2.0, 200.0)
+    r.rate = 48000
+    r.layout = block.MONO
+    r.dry = fx.Dry.new(alloc, block.MONO, 48000, 0)
+    r.first = delay.Line.new(alloc, 1)
+    r.before = mem.alloc_array[delay.Line](alloc, block.CHANNELS)[0..0]
+    r.steps = Shorts.new(alloc, 1.0, 48000)
+    r.lines = Rings.new(alloc, 1, 1)
+    loop c in 0..block.CHANNELS { loop i in 0..LINES { r.ways[c][i] = sign(WAYS[c], i) } }
+    return r
+}
+fn Shorts.free(x: *Shorts) { mem.free_array[f32](x.alloc, x.room, x.most) }
+fn Reverb.drop(r: *Reverb) {
+    r.dry.free()
+    r.first.free()
+    loop c in 0..r.before.len { r.before[c].free() }
+    r.before = r.before.ptr[0..0]
+    r.steps.free()
+    r.lines.free()
+}
+let LONG = 1.75
+let BEFORE = 0.25
+fn Shorts.clear(x: *Shorts) { mem.zero_bytes(x.room as ^u8, x.most * 4) }
+up fn Reverb.clear(r: *Reverb) {
+    r.dial.settle()
+    r.dry.clear()
+    r.first.clear()
+    loop c in 0..r.before.len { r.before[c].clear() }
+    r.steps.clear()
+    r.lines.clear()
+    r.at = 0
+    r.left = 0
+    r.lows = [[0.0; 8]; 2]
+    r.highs = [[0.0; 8]; 2]
+    r.ready = false
+}
+up fn Reverb.prepare(r: *Reverb, rate: i64, layout: block.Layout) -> void ! block.Err {
+    r.drop()
+    let f = rate as f64
+    r.rate = rate
+    r.layout = layout
+    r.dry = fx.Dry.new(r.alloc, layout, rate, 0)
+    r.first = delay.Line.new(r.alloc, ((r.widest * SOUND * 4.0 + BEFORE) * f) as i64 + 16)
+    r.before = r.before.ptr[0..layout.channels]
+    loop c in 0..layout.channels { r.before[c] = delay.Line.new(r.alloc, (BEFORE * f) as i64 + 16) }
+    r.steps = Shorts.new(r.alloc, r.widest, rate)
+    r.lines = Rings.new(r.alloc, LINES, (r.widest * SOUND * LONG * f) as i64 + 256)
+    r.clear()
+    return ok()
+}
+
+// How long line `i` is for a place of so many metres: evenly spread, by ratio, from 0.45 to 1.55 times as long as it takes to
+// go through, and none a simple part of another.
+fn length(i: i64, size: f64, rate: i64) -> f64 {
+    let part = (i as f64 + 0.37 * math.sin(i as f64 * 2.4)) / LINES as f64
+    return math.max(math.round(size * SOUND * rate as f64 * 0.45 * math.pow(3.45, part)), 48.0)
+}
+
+// The filters and the first walls. What it gives back is how loud what follows is.
+fn Reverb.tune(r: *Reverb, s: *Settings) -> f32 {
+    let f = r.rate as f64
+    let size = math.clamp(s.size as f64, 1.0, r.widest)
+    let seconds = math.max(s.seconds as f64, 0.01)
+    let still = s.seconds >= FOREVER
+    var lost = 0.0
+    loop i in 0..LINES {
+        let long = length(i, size, r.rate) / f
+        let each = fn(seconds: f64, long: f64) -> f64 { return math.pow(0.001, long / math.max(seconds, 0.001)) }
+        let mid = each(seconds, long)
+        lost += 1.0 - mid * mid
+        let (k, j) = (i / 8, i % 8)
+        r.fades.mid[k][j] = if still { 1.0 } else { mid as f32 }
+        r.fades.low[k][j] = if still { 1.0 } else { each(seconds * s.low as f64, long) as f32 }
+        r.fades.high[k][j] = if still { 1.0 } else { each(seconds * s.high as f64, long) as f32 }
+    }
+    // As loud as what came: the longer it rings, the more of it lies over each other.
+    let late = s.late * (if still { 0.1 } else { math.sqrt(lost / LINES as f64) }) as f32
+
+    // The first walls: the images of where the sound is in a box, seen from where one hears it. Farther is later and quieter.
+    let (x, y, z) = (size, size * 0.68, size * 0.4)
+    let (sx, sy, sz) = (0.31, 0.62, 0.42)
+    let (hx, hy, hz) = (0.64, 0.41, 0.38)
+    var found: [27]Strike = [Strike { }; 27]
+    var many = 0
+    let once = math.sqrt((sx - hx) * (sx - hx) * x * x + (sy - hy) * (sy - hy) * y * y + (sz - hz) * (sz - hz) * z * z)
+    loop i in -1..2 { loop j in -1..2 { loop k in -1..2 {
+        if i == 0 && j == 0 && k == 0 { continue }
+        // Into the box beside this one, the other way round.
+        let over = fn(way: i64, at: f64) -> f64 { return if way == 0 { at } else if way < 0 { -at } else { 2.0 - at } }
+        let (dx, dy, dz) = ((over(i, sx) - hx) * x, (over(j, sy) - hy) * y, (over(k, sz) - hz) * z)
+        let far = math.sqrt(dx * dx + dy * dy + dz * dz)
+        let walls = math.abs(i) + math.abs(j) + math.abs(k)
+        let gain = once / far * math.pow(0.8, walls as f64) * (if walls % 2 == 1 { -1.0 } else { 1.0 })
+        let side = dy / far
+        found[many] = Strike {
+            late: ((far - once) * SOUND * f) as f32, left: (gain * math.sqrt(0.5 - 0.5 * side)) as f32, right: (gain * math.sqrt(0.5 + 0.5 * side)) as f32,
+        }
+        many += 1
+    } } }
+    loop n in 0..STRIKES {
+        var best = n
+        loop m in n + 1..many { if found[m].late < found[best].late { best = m } }
+        let a = found[best]
+        found[best] = found[n]
+        found[n] = a
+        r.strikes[n] = Strike { late: math.round(math.max(a.late, 0.0)), left: a.left, right: a.right }
+    }
+    loop i in 0..LINES { r.long[i] = length(i, size, r.rate) }
+    let fast = math.clamp(s.moving as f64, 0.0, 1.0) * STEP as f64 / f
+    loop j in 0..8 {
+        // Each at a pace of its own, up to two turns a second, every second the other way.
+        let far = fast * (0.6 + 0.2 * j as f64) * (if j % 2 == 0 { math.TAU } else { -math.TAU })
+        r.each[0][j] = math.cos(far) as f32
+        r.each[1][j] = math.sin(far) as f32
+    }
+    return late
+}
+
+// Where the lines go to in the next `STEP` frames.
+fn Reverb.aim(r: *Reverb) {
+    let (c, q, ec, eq) = (r.turn[2], r.turn[3], r.each[0], r.each[1])
+    let (c1, q1) = (c * ec - q * eq, c * eq + q * ec)
+    // Back to a length of one, from which it hardly strays.
+    let by = 1.5 - (c1 * c1 + q1 * q1) * 0.5
+    r.turn[0] = c
+    r.turn[1] = q
+    r.turn[2] = c1 * by
+    r.turn[3] = q1 * by
+    loop i in 0..LINES {
+        // No faster than an eighth, which is two semitones: a hall takes a second to become a room.
+        r.to[i] = r.now[i] + math.clamp(r.long[i] - r.now[i], -4.0, 4.0)
+    }
+    r.left = STEP
+}
+
+// Puts eight frames into line `i` and gives the eight that come out.
+fn Shorts.pass(x: *Shorts, i: i64, v: Row) -> Row {
+    var (w, r) = (x.spot + x.writes[i], x.spot + x.reads[i])
+    if w < 0 { w += x.size }
+    if r < 0 { r += x.size }
+    (^x.room[w] as *[8]f32).* = v
+    // After its end the ring begins again for eight frames.
+    if w < 8 || w + 8 > x.size {
+        loop j in 0..8 {
+            let m = if w + j >= x.size { w + j - x.size } else { w + j }
+            x.room[m] = v[j]
+            if m < 8 { x.room[x.size + m] = v[j] }
+        }
+    }
+    return (^x.room[r] as *[8]f32).*
+}
+
+// Eight frames of a line.
+fn Rings.read(r: *Rings, i: i64, at: i64) -> Row { return (^r.line(i)[at & r.mask] as *[8]f32).* }
+// The same from its delay on, which grows by `slope` a frame.
+fn Rings.glide(r: *Rings, i: i64, at: i64, late: f64, slope: f64) -> Row {
+    let p = r.line(i)
+    let whole = math.floor(late)
+    let x = ^p[(at - whole as i64 - 2) & r.mask]
+    // The curve through the four around (Lagrange's), `t` after the second.
+    let t = [0.0 as f32, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0] * (-slope) as f32 + (1.0 - (late - whole)) as f32
+    let (a, b, c, d) = ((^x[0] as *[8]f32).*, (^x[1] as *[8]f32).*, (^x[2] as *[8]f32).*, (^x[3] as *[8]f32).*)
+    let (tp, tm, t2) = (t + 1.0, t - 1.0, t - 2.0)
+    return b * tp * tm * t2 * 0.5 - c * tp * t * t2 * 0.5 + (d * tp * t * tm - a * t * tm * t2) * 0.16666667
+}
+
+// The first walls, on two channels.
+fn Reverb.walls(r: *Reverb, by: *[STRIKES]Strike, n: i64, gap0: f64, gap: f64, g0: f32, g1: f32, l: []f32, q: []f32) {
+    var row: [block.FRAMES]f32 = [0.0; block.FRAMES]
+    loop i in 0..STRIKES {
+        let x = by[i]
+        r.first.read(row[0..n], gap0 + x.late as f64, gap + x.late as f64, if gap0 == gap { delay.Between.Nearest } else { delay.Between.Four })
+        block.add(l, row[0..n], x.left * g0, x.left * g1)
+        block.add(q, row[0..n], x.right * g0, x.right * g1)
+    }
+}
+
+up fn Reverb.run(r: *Reverb, b: *block.Block, key: ?*block.Block) {
+    let new = r.dial.next(b.frames as f64 / b.rate as f64)
+    let s = &r.dial.now
+    let (n, w, f) = (b.frames, b.layout.channels, r.rate as f64)
+    let gap = math.round(math.clamp(s.before as f64, 0.0, BEFORE) * f)
+    let bass = r.layout.channel(block.LOW)
+    let low = if bass != null && w > 1 { bass } else { -1 }
+    var was = r.strikes
+    let again = new || !r.ready
+    let late = if again { r.tune(s) } else { r.late }
+    if !r.ready {
+        // What makes it dense is as large as the place is in the beginning, and stays so.
+        r.steps.lay(math.clamp(s.size as f64, 2.0, r.widest), r.rate)
+        r.now = r.long
+        r.turn[2] = [1.0; 8]
+        r.turn[3] = [0.0; 8]
+        r.aim()
+        r.gap = gap
+        r.early = s.early
+        r.late = late
+        r.width = s.width
+        was = r.strikes
+        r.ready = true
+    }
+    r.dry.keep(b, s.mix)
+
+    // What came, all channels but the bass. Each row has room for eight more, since eight frames are always done together.
+    var one: [block.CHANNELS][block.FRAMES + 8]f32 = [[0.0; block.FRAMES + 8]; block.CHANNELS]
+    var all: [block.FRAMES]f32 = [0.0; block.FRAMES]
+    let part = 1.0 / math.sqrt((if low >= 0 { w - 1 } else { w }) as f32)
+    loop c in 0..w {
+        if c == low { continue }
+        block.add(all[0..n], b.look(c), part, part)
+        r.before[c].write(b.look(c))
+        r.before[c].read(one[c][0..n], r.gap, gap, if r.gap == gap { delay.Between.Nearest } else { delay.Between.Four })
+    }
+    r.first.write(all[0..n])
+
+    var out: [block.CHANNELS][block.FRAMES + 8]f32 = [[0.0; block.FRAMES + 8]; block.CHANNELS]
+    let step = 1.0 / f
+    let (to_high, to_low) = (filter.part_of(1.0 / (math.TAU * math.max(s.high_hz as f64, 1.0)), step), filter.part_of(1.0 / (math.TAU * math.max(s.low_hz as f64, 1.0)), step))
+    let (fade, ends) = (&r.fades, [r.fades.mid[0] - r.fades.high[0], r.fades.mid[1] - r.fades.high[1]])
+    let begins = [r.fades.low[0] - r.fades.mid[0], r.fades.low[1] - r.fades.mid[1]]
+    var i = 0
+    loop i < n {
+        if r.left == 0 { r.aim() }
+        let k = math.min(math.min(8, n - i), r.left)
+
+        // Each channel into all lines, and through the short ones: from step to step sixteen times as dense.
+        var x: Rows = [[0.0; 8]; LINES]
+        loop c in 0..w {
+            if c == low { continue }
+            let y = (^one[c][i] as *[8]f32).* * part
+            loop j in 0..LINES { x[j] = x[j] + y * r.ways[c][j] }
+        }
+        loop m in 0..STEPS {
+            loop j in 0..LINES { x[j] = r.steps.pass(m * LINES + j, x[j]) * 0.25 }
+            blend(^x[0])
+        }
+
+        // What comes out of the long ones.
+        var y: Rows = [[0.0; 8]; LINES]
+        loop j in 0..LINES {
+            let slope = (r.to[j] - r.now[j]) / r.left as f64
+            // Once a line is as long as it should be, that is a whole number of frames.
+            if slope == 0.0 {
+                y[j] = r.lines.read(j, r.at - r.now[j] as i64) * 0.25
+            } else {
+                y[j] = r.lines.glide(j, r.at, r.now[j], slope) * 0.25
+                r.now[j] = if k == r.left { r.to[j] } else { r.now[j] + slope * k as f64 }
+            }
+        }
+        // High and low tones live shorter or longer: for that the lines lie beside each other, frame by frame.
+        loop h in 0..2 {
+            let t = ^y[h * 8] as *[8]Row
+            t.* = math.transpose(t.*)
+            let (mid, end, begin) = (fade.high[h], ends[h], begins[h])
+            var (hi, lo) = (r.highs[h], r.lows[h])
+            loop j in 0..k {
+                let v = t[j]
+                hi += (v - hi) * to_high
+                lo += (v - lo) * to_low
+                t[j] = v * mid + hi * end + lo * begin
+            }
+            r.highs[h] = hi
+            r.lows[h] = lo
+            t.* = math.transpose(t.*)
+        }
+        // Each pair turned a little further: that takes nothing away, as reading between two frames would.
+        let ramp = ([0.0 as f32, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0] + (STEP - r.left) as f32) * (1.0 / STEP as f32)
+        let (c0, s0, c1, s1) = (r.turn[0], r.turn[1], r.turn[2], r.turn[3])
+        loop j in 0..8 {
+            let (c, q) = (ramp * (c1[j] - c0[j]) + c0[j], ramp * (s1[j] - s0[j]) + s0[j])
+            let (a, d) = (y[j], y[j + 8])
+            y[j] = a * c - d * q
+            y[j + 8] = a * q + d * c
+        }
+        blend(^y[0])
+        loop j in 0..LINES {
+            y[j] = y[j] + x[j]
+            r.lines.write(j, r.at, y[j])
+        }
+        // Heard is what goes into the lines, which is there as soon as it is dense, not only once it has gone through one.
+        loop c in 0..w {
+            if c == low { continue }
+            var sum: Row = [0.0; 8]
+            loop j in 0..LINES { sum += y[j] * r.ways[(c + 8) % block.CHANNELS][j] }
+            (^out[c][i] as *[8]f32).* = sum * 0.25
+        }
+        r.at += k
+        r.steps.spot += k
+        if r.steps.spot >= r.steps.size { r.steps.spot -= r.steps.size }
+        r.left -= k
+        i += k
+    }
+    loop h in 0..2 {
+        r.highs[h] = filter.rest(r.highs[h])
+        r.lows[h] = filter.rest(r.lows[h])
+    }
+
+    loop c in 0..w { block.scale(out[c][0..n], r.late, late) }
+    // Then the first walls, on the left and the right.
+    if r.early != 0.0 || s.early != 0.0 {
+        var (l, q) = ([0.0 as f32; block.FRAMES], [0.0 as f32; block.FRAMES])
+        if again {
+            r.walls(&was, n, r.gap, gap, r.early, 0.0, l[0..n], q[0..n])
+            r.walls(&r.strikes, n, r.gap, gap, 0.0, s.early, l[0..n], q[0..n])
+        } else {
+            r.walls(&r.strikes, n, r.gap, gap, r.early, s.early, l[0..n], q[0..n])
+        }
+        if w == 1 {
+            block.add(out[0][0..n], l[0..n], 0.70710678, 0.70710678)
+            block.add(out[0][0..n], q[0..n], 0.70710678, 0.70710678)
+        } else {
+            block.add(out[0][0..n], l[0..n], 1.0, 1.0)
+            block.add(out[1][0..n], q[0..n], 1.0, 1.0)
+        }
+    }
+    if w >= 2 && (r.width != 1.0 || s.width != 1.0) {
+        let by = (s.width - r.width) / n as f32
+        loop j in 0..n {
+            let (m, d) = ((out[0][j] + out[1][j]) * 0.5, (out[0][j] - out[1][j]) * 0.5 * (r.width + by * j as f32))
+            out[0][j] = m + d
+            out[1][j] = m - d
+        }
+    }
+    loop c in 0..w { mem.copy_bytes(b.row(c).ptr as ^u8, ^out[c][0] as ^u8, n * 4) }
+    r.gap = gap
+    r.early = s.early
+    r.late = late
+    r.width = s.width
+    r.dry.mix(b, s.mix)
+}
+up fn Reverb.latency(r: *Reverb) -> i64 { return 0 }
+up fn Reverb.tail(r: *Reverb) -> f64 {
+    let s = &r.dial.now
+    if s.seconds >= FOREVER { return 1e18 }
+    let longest = math.max(math.max(s.low, s.high), 1.0) as f64 * math.max(s.seconds as f64, 0.01)
+    return longest * 5.0 / 3.0 + s.before as f64 + s.size as f64 * SOUND * 4.0 + 0.05
+}
+up fn Reverb.free(r: *Reverb) {
+    r.drop()
+    mem.free_array[delay.Line](r.alloc, r.before.ptr, block.CHANNELS)
+    mem.destroy(r.alloc, r)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test use kit.audio.fx.laws
+test use kit.audio.mixer
+
+test "it keeps the laws" {
+    laws.hold(fn(a: mem.Allocator) -> mixer.Effect { return Reverb.new(a, Settings { seconds: 0.4, size: 12.0 }, 30.0) }, laws.Laws { cut: 0.002 })
+    laws.hold(fn(a: mem.Allocator) -> mixer.Effect { return Reverb.new(a, Settings { seconds: 0.3, moving: 0.0, width: 0.5, before: 0.03, mix: 1.0 }, 20.0) }, laws.Laws { cut: 0.00001 })
+}
+
+// What a blow becomes, left and right, 4 seconds at 48,000.
+type Heard = { rows: [2][]f32 }
+fn blow(s: Settings) -> Heard {
+    let r = Reverb.new(&mem.heap, s, 60.0)
+    defer r.free()
+    r.prepare(48000, block.STEREO) catch { panic("unreachable") }
+    let h = Heard { rows: [mem.alloc_array[f32](&mem.heap, 192000)[0..192000], mem.alloc_array[f32](&mem.heap, 192000)[0..192000]] }
+    var b = block.Block.new(&mem.heap, block.STEREO, 48000)
+    defer b.free(&mem.heap)
+    loop turn in 0..1500 {
+        b.clear()
+        if turn == 0 {
+            b.row(0)[0] = 1.0
+            b.row(1)[0] = 1.0
+        }
+        r.run(&b, null)
+        loop c in 0..2 { mem.copy_bytes(^h.rows[c][turn * 128] as ^u8, b.look(c).ptr as ^u8, 512) }
+    }
+    return h
+}
+fn Heard.free(h: *Heard) { loop c in 0..2 { mem.free_array[f32](&mem.heap, h.rows[c].ptr, 192000) } }
+
+// How long it takes to be 60 dB down, by how it falls from -5 to -35 of what is still to come (Schroeder's way).
+fn lives(row: []f32) -> f64 {
+    var all = 0.0
+    loop x in row { all += x as f64 * x as f64 }
+    var (left, first, last) = (all, -1, -1)
+    loop i in 0..row.len {
+        left -= row[i] as f64 * row[i] as f64
+        if first < 0 && left < all * 0.31622777 { first = i }
+        if last < 0 && left < all * 0.00031622777 {
+            last = i
+            break
+        }
+    }
+    return (last - first) as f64 / 48000.0 * 2.0
+}
+
+test "it lives as long as it says, small or large" {
+    loop part in [(0.4, 5.0), (1.0, 20.0), (2.5, 12.0), (3.0, 50.0)][..] {
+        var h = blow(Settings { seconds: part.0 as f32, size: part.1 as f32, high: 1.0, low: 1.0, early: 0.0, moving: 1.0, mix: 1.0 })
+        defer h.free()
+        loop c in 0..2 { assert(math.abs(lives(h.rows[c]) / part.0 - 1.0) < 0.02) }
+    }
+}
+
+test "high tones die sooner by as much as it says, and both sides differ" {
+    var h = blow(Settings { seconds: 2.0, high: 0.5, high_hz: 2000.0, low: 1.0, size: 15.0, early: 0.0, mix: 1.0 })
+    defer h.free()
+    // Left and right have as much, and nothing in common.
+    var (l, q, both) = (0.0, 0.0, 0.0)
+    loop i in 0..192000 {
+        let (x, y) = (h.rows[0][i] as f64, h.rows[1][i] as f64)
+        l += x * x
+        q += y * y
+        both += x * y
+    }
+    assert(math.abs(l / q - 1.0) < 0.3 && math.abs(both) < 0.15 * math.sqrt(l * q))
+    // Only the high ones, twice filtered.
+    var b = block.Block.new(&mem.heap, block.MONO, 48000)
+    defer b.free(&mem.heap)
+    var high = filter.Filter { }
+    loop turn in 0..1500 {
+        mem.copy_bytes(b.row(0).ptr as ^u8, ^h.rows[0][turn * 128] as ^u8, 512)
+        high.run(&b, filter.Band { shape: filter.Shape.HighPass, hz: 9000.0, slope: 48 })
+        mem.copy_bytes(^h.rows[0][turn * 128] as ^u8, b.look(0).ptr as ^u8, 512)
+    }
+    assert(math.abs(lives(h.rows[0]) - 1.0) < 0.12)
+}
+
+test "noise comes out as loud as it went in, and what is frozen stays" {
+    loop seconds in [0.5, 3.0][..] {
+        let r = Reverb.new(&mem.heap, Settings { seconds: seconds as f32, high: 1.0, low: 1.0, early: 0.0, mix: 1.0 }, 60.0)
+        defer r.free()
+        try r.prepare(48000, block.STEREO)
+        var b = block.Block.new(&mem.heap, block.STEREO, 48000)
+        defer b.free(&mem.heap)
+        var (x, given, came) = (5 as u64, 0.0, 0.0)
+        loop turn in 0..3000 {
+            loop c in 0..2 {
+                loop i in 0..128 {
+                    x = x *% 6364136223846793005 +% 1442695040888963407
+                    b.row(c)[i] = ((x >> 40) as f64 / 8388608.0 - 1.0) as f32 * 0.3
+                }
+                if turn >= 1500 { loop i in 0..128 { given += b.look(c)[i] as f64 * b.look(c)[i] as f64 } }
+            }
+            r.run(&b, null)
+            if turn >= 1500 { loop c in 0..2 { loop i in 0..128 { came += b.look(c)[i] as f64 * b.look(c)[i] as f64 } } }
+        }
+        assert(math.abs(units.to_db(math.sqrt(came / given))) < 1.0)
+        if seconds == 3.0 {
+            var s = r.dial.now
+            s.seconds = FOREVER
+            r.dial.set(s, 0.0)
+            var (then, now) = (0.0, 0.0)
+            // For half a minute.
+            loop turn in 0..12000 {
+                b.clear()
+                r.run(&b, null)
+                if turn >= 400 && turn < 800 { loop i in 0..128 { then += b.look(0)[i] as f64 * b.look(0)[i] as f64 } }
+                if turn >= 11600 { loop i in 0..128 { now += b.look(0)[i] as f64 * b.look(0)[i] as f64 } }
+            }
+            assert(then > 0.0 && math.abs(units.to_db(math.sqrt(now / then))) < 0.2)
+        }
+    }
+}
+
+test "it begins at once and is soon as dense as noise" {
+    var h = blow(Settings { seconds: 2.2, high: 1.0, low: 1.0, size: 38.0, before: 0.0, early: 0.0, mix: 1.0 })
+    defer h.free()
+    var first = 0
+    loop math.abs(h.rows[0][first]) < 0.0001 { first += 1 }
+    assert(first < 480)
+    // An eighth of a second later. Of noise, 0.317 lies farther out than it does on the average.
+    let row = h.rows[0][5760..7680]
+    var (all, out) = (0.0, 0)
+    loop x in row { all += x as f64 * x as f64 }
+    let mean = math.sqrt(all / row.len as f64)
+    loop x in row { if math.abs(x as f64) > mean { out += 1 } }
+    assert(math.abs(out as f64 / row.len as f64 / 0.317 - 1.0) < 0.15)
+}
+
+test "the bass channel and what is above are served too" {
+    let r = Reverb.new(&mem.heap, Settings { size: 10.0, mix: 1.0 }, 20.0)
+    defer r.free()
+    try r.prepare(48000, block.SEVEN_ONE_FOUR)
+    var b = block.Block.new(&mem.heap, block.SEVEN_ONE_FOUR, 48000)
+    defer b.free(&mem.heap)
+    var heard: [12]f32 = [0.0; 12]
+    loop turn in 0..200 {
+        b.clear()
+        if turn == 0 { b.row(4)[0] = 1.0 }
+        r.run(&b, null)
+        loop c in 0..12 { heard[c] = math.max(heard[c], block.peak(b.look(c))) }
+    }
+    loop c in 0..12 { assert((heard[c] > 0.001) == (c != 3)) }
+}
+
+test "a place of an old file" {
+    let s = old(Old { decay_time: 2.9, decay_hf_ratio: 0.59, reflections_delay: 0.02 })
+    assert(s.seconds == 2.9 && s.high == 0.59 && s.before == 0.02 && s.mix == 1.0 && s.size == 40.0)
+}

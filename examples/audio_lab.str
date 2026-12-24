@@ -1,0 +1,663 @@
+//! What `kit.audio` does with sounds in a world, in one small place, to be walked about in and heard. Seen from above.
+//!
+//!     strata run examples/audio_lab.str                        // a window; headphones or speakers of any layout
+//!     strata run examples/audio_lab.str -- --above             // the same on Dolby Atmos or Windows Sonic, if Windows has it on
+//!     strata run examples/audio_lab.str -- --check [file.wav]  // neither: a walk of forty seconds, looked at by numbers, and kept
+//!     strata run examples/audio_lab.str -- --worn [file.wav]   // the same for headphones
+//!
+//! WASD walks and the mouse turns. E opens and shuts the door that is nearest, Space shoots, Q calls. To hear what each part
+//! does, switch it off and on again:
+//!
+//!     1 the rooms' answers    2 what stands between    3 echoes off near walls    4 loud things push quiet ones away
+//!     5 the change of pitch of what moves              6 with --above: single sounds by themselves, past the mix
+//!     7 headphones: places by what each ear hears of them. It begins as Windows says what is plugged in, and it is often wrong
+//!     M the music goes on to its other part            N its drums               H ears that ring, for as long as it is on
+//!
+//! The title says what is on. Escape ends it.
+//!
+//! What a program of its own needs of it is `Lab.new`, where the mix is built, and `Lab.hear`, which tells it once a frame
+//! where all is; and `between`, which answers what the rooms ask, from walls that only the program knows. The rest makes sounds
+//! and draws.
+
+use std.env
+use std.fmt
+use std.math
+use std.mem
+use kit.audio.block
+use kit.audio.codec.wav
+use kit.audio.device
+use kit.audio.device.spatial
+use kit.audio.fx.equalizer
+use kit.audio.filter
+use kit.audio.fx.limiter
+use kit.audio.fx.reverb
+use kit.audio.mixer
+use kit.audio.mixer.snapshot
+use kit.audio.mixer.window
+use kit.audio.sound
+use kit.audio.space
+use kit.audio.space.ears
+use kit.audio.space.rooms
+use kit.audio.speakers
+use kit.audio.stream
+use kit.audio.track
+use kit.audio.units
+use kit.pixelbuffer.buffer
+use kit.pixelbuffer.presenter
+use kit.window.keys
+use kit.window.run
+
+// ---------------------------------------------------------------------------
+// The place, in metres: x to the right, z towards the bottom of the picture
+// ---------------------------------------------------------------------------
+
+type Wall = { a: [2]f32, b: [2]f32 }
+
+// A yard with a hut in it; behind it a hall, and beside that a chapel. The gaps are doors.
+let WALLS = [
+    Wall { a: [-7.0, 0.0], b: [-0.8, 0.0] }, Wall { a: [0.8, 0.0], b: [21.0, 0.0] }, Wall { a: [-7.0, -13.0], b: [21.0, -13.0] },
+    Wall { a: [-7.0, -13.0], b: [-7.0, 0.0] }, Wall { a: [7.0, -13.0], b: [7.0, -7.0] }, Wall { a: [7.0, -5.4], b: [7.0, 0.0] },
+    Wall { a: [21.0, -13.0], b: [21.0, 0.0] },
+    Wall { a: [-14.0, 7.0], b: [-10.0, 7.0] }, Wall { a: [-14.0, 11.0], b: [-10.0, 11.0] }, Wall { a: [-14.0, 7.0], b: [-14.0, 11.0] },
+    Wall { a: [-10.0, 7.0], b: [-10.0, 11.0] },
+]
+let RIVER: [4][3]f32 = [[-30.0, 0.0, 19.0], [-8.0, 0.0, 17.0], [8.0, 0.0, 21.0], [30.0, 0.0, 18.0]]
+let DOORS: [2][2]f32 = [[0.0, 0.0], [7.0, -6.2]]
+let TREES: [4][3]f32 = [[-12.0, 6.0, 9.0], [10.0, 7.0, 8.0], [3.0, 8.0, 15.0], [-20.0, 5.0, 2.0]]
+let EAR: f32 = 1.7
+let WHITE: u32 = 0xe8e4da
+
+// Where a line from `a` to `b` meets a wall: how far along it, from 0 to 1, or null.
+fn meets(a: [2]f32, b: [2]f32, w: Wall) -> ?f32 {
+    let (d, e) = (b - a, w.b - w.a)
+    let cross = d.x * e.y - d.y * e.x
+    if math.abs(cross) < 1e-6 { return null }
+    let f = w.a - a
+    let (t, u) = ((f.x * e.y - f.y * e.x) / cross, (f.x * d.y - f.y * d.x) / cross)
+    return if t > 0.0 && t < 1.0 && u >= 0.0 && u <= 1.0 { t } else { null }
+}
+
+/// What the rooms ask: what stands between two places, and where the walls near who listens are.
+fn between(q: *rooms.Question) {
+    let a: [2]f32 = [q.from.x, q.from.z]
+    let b: [2]f32 = [q.to.x, q.to.z]
+    if !q.wall {
+        // Three lines side by side, so that a corner hides something bit by bit.
+        let d = b - a
+        let long = math.max(math.sqrt(d.x * d.x + d.y * d.y), 0.001)
+        let side: [2]f32 = [-d.y / long * 0.5, d.x / long * 0.5]
+        var hidden: f32 = 0.0
+        loop k in -1..2 {
+            loop w in WALLS[..] {
+                if meets(a + side * k as f32, b, w) != null {
+                    hidden += 1.0 / 3.0
+                    break
+                }
+            }
+        }
+        q.blocked = hidden
+        return
+    }
+    var nearest: f32 = 2.0
+    loop w in WALLS[..] {
+        let t = meets(a, b, w)
+        if t == null || t > nearest { continue }
+        nearest = t
+        let e = w.b - w.a
+        let long = math.sqrt(e.x * e.x + e.y * e.y)
+        var out: [3]f32 = [-e.y / long, 0.0, e.x / long]
+        if out.x * (b - a).x + out.z * (b - a).y > 0.0 { out = -out }
+        q.hit = true
+        q.at = q.from + (q.to - q.from) * t
+        q.facing = out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sounds, made here so that no file is needed
+// ---------------------------------------------------------------------------
+
+fn chance(seed: *u32) -> f64 {
+    seed.* = seed.* *% 1664525 +% 1013904223
+    return (seed.* >> 8) as f64 / 8388608.0 - 1.0
+}
+// `f` gets the time, and noise that is new for every frame and noise that has been made dull.
+fn made(alloc: mem.Allocator, seconds: f64, f: fn(f64, f64, f64) -> f64) -> sound.Sound {
+    let n = (seconds * 48000.0) as i64
+    let row = mem.alloc_array[f32](alloc, n)
+    defer mem.free_array[f32](alloc, row, n)
+    var (seed, dull) = (7 as u32, 0.0)
+    loop i in 0..n {
+        let x = chance(&seed)
+        dull += (x - dull) * 0.06
+        row[i] = f(i as f64 / 48000.0, x, dull * 4.0) as f32
+    }
+    return sound.of(alloc, [row[0..n]][..], 48000, sound.Hold.Short)
+}
+// The same, and it goes round without a seam: its end lies over its beginning.
+fn endless(alloc: mem.Allocator, seconds: f64, f: fn(f64, f64, f64) -> f64) -> sound.Sound {
+    var s = made(alloc, seconds + 0.5, f)
+    var r = s.raw(alloc)
+    defer r.free()
+    s.free()
+    let (row, n) = (r.row(0), (seconds * 48000.0) as i64)
+    loop i in 0..24000 {
+        let t = (i as f64 / 24000.0 * math.PI * 0.5)
+        row[i] = (row[i] as f64 * math.sin(t) + row[n + i] as f64 * math.cos(t)) as f32
+    }
+    return sound.of(alloc, [row[0..n]][..], 48000, sound.Hold.Short)
+}
+fn tone(t: f64, note: f64) -> f64 { return math.sin(math.TAU * 440.0 * math.exp2((note - 69.0) / 12.0) * t) }
+
+// One note after another, each `each` long and ringing on; none begins after `end`.
+fn plucked(t: f64, each: f64, notes: [8]f64, end: f64) -> f64 {
+    var y = 0.0
+    let now = math.floor(t / each) as i64
+    loop k in math.max(now - 3, 0)..now + 1 {
+        let begun = k as f64 * each
+        if begun >= end - 0.01 { continue }
+        let s = t - begun
+        let note = notes[k % 8]
+        y += (tone(s, note) + 0.4 * tone(s, note + 12.0) * math.exp(-s * 6.0)) * math.exp(-s * 3.5) * math.min(s * 300.0, 1.0)
+    }
+    return y * 0.22 * math.min(math.max((end + 0.9 - t) * 20.0, 0.0), 1.0)
+}
+
+type Sounds = { bird: sound.Sound, river: sound.Sound, car: sound.Sound, bell: sound.Sound, drop: sound.Sound, step: sound.Sound, stone: sound.Sound, shot: sound.Sound, call: sound.Sound, choir: sound.Sound, calm: sound.Sound, quick: sound.Sound, drums: sound.Sound }
+
+fn Sounds.new(a: mem.Allocator) -> Sounds {
+    return Sounds {
+        bird: made(a, 0.7, fn(t: f64, x: f64, dull: f64) -> f64 {
+            let at = math.fmod(t, 0.23)
+            return math.sin(math.TAU * (3100.0 * at + 2600.0 * at * at * 4.0)) * math.exp(-at * 22.0) * math.min(at * 400.0, 1.0) * 0.5
+        }),
+        river: endless(a, 7.0, fn(t: f64, x: f64, dull: f64) -> f64 { return dull * (0.5 + 0.2 * math.sin(t * 2.7) * math.sin(t * 1.1)) + x * 0.03 }),
+        car: endless(a, 2.0, fn(t: f64, x: f64, dull: f64) -> f64 {
+            var y = 0.0
+            loop k in 1..9 { y += math.sin(math.TAU * 55.0 * k as f64 * t) / k as f64 }
+            return y * 0.25 + dull * 0.2
+        }),
+        bell: made(a, 4.0, fn(t: f64, x: f64, dull: f64) -> f64 {
+            return (tone(t, 72.0) * math.exp(-t * 1.2) + tone(t, 88.0) * 0.6 * math.exp(-t * 2.0) + tone(t, 96.3) * 0.4 * math.exp(-t * 4.0)) * 0.35 * math.min(t * 900.0, 1.0)
+        }),
+        drop: made(a, 0.25, fn(t: f64, x: f64, dull: f64) -> f64 { return math.sin(math.TAU * (900.0 * t + 2600.0 * t * t)) * math.exp(-t * 28.0) * math.min(t * 900.0, 1.0) * 0.6 }),
+        step: made(a, 0.12, fn(t: f64, x: f64, dull: f64) -> f64 { return dull * math.exp(-t * 45.0) * math.min(t * 900.0, 1.0) * 0.8 }),
+        stone: made(a, 0.12, fn(t: f64, x: f64, dull: f64) -> f64 { return (x * 0.25 * math.exp(-t * 130.0) + math.sin(t * 1500.0) * 0.3 * math.exp(-t * 60.0)) * math.min(t * 2000.0, 1.0) }),
+        shot: made(a, 1.2, fn(t: f64, x: f64, dull: f64) -> f64 { return math.clamp((x * math.exp(-t * 40.0) + dull * math.exp(-t * 6.0)) * 1.6, -0.95, 0.95) * math.min(t * 5000.0, 1.0) }),
+        call: made(a, 0.9, fn(t: f64, x: f64, dull: f64) -> f64 {
+            let hz = if t < 0.4 { 220.0 } else { 175.0 }
+            var y = 0.0
+            loop k in 1..14 {
+                let at = hz * k as f64
+                y += math.sin(math.TAU * at * t) * (1.0 / (1.0 + math.pow((at - 700.0) / 180.0, 2.0)) + 0.6 / (1.0 + math.pow((at - 1200.0) / 200.0, 2.0)))
+            }
+            return y * 0.25 * math.min(t * 40.0, 1.0) * math.min((0.9 - t) * 12.0, 1.0)
+        }),
+        choir: endless(a, 8.0, fn(t: f64, x: f64, dull: f64) -> f64 {
+            let slow = 0.6 + 0.4 * math.sin(math.TAU * t / 8.0)
+            return (tone(t, 57.0) + tone(t * 1.002, 57.0) + tone(t, 64.0) * slow + tone(t * 0.998, 64.0) + tone(t, 69.0) * (1.0 - slow * 0.5)) * 0.09
+        }),
+        // Two bars of four at 96, two of four at 128, and drums for the first.
+        calm: made(a, 6.0, fn(t: f64, x: f64, dull: f64) -> f64 { return plucked(t, 0.3125, [57.0, 64.0, 69.0, 72.0, 71.0, 69.0, 64.0, 60.0], 5.0) }),
+        quick: made(a, 4.75, fn(t: f64, x: f64, dull: f64) -> f64 { return plucked(t, 0.234375, [45.0, 57.0, 52.0, 57.0, 48.0, 60.0, 55.0, 60.0], 3.75) }),
+        drums: made(a, 6.0, fn(t: f64, x: f64, dull: f64) -> f64 {
+            let (beat, half) = (math.fmod(t, 1.25), math.fmod(t, 0.3125))
+            if t >= 5.0 { return 0.0 }
+            return math.sin(math.TAU * 50.0 * beat + 5.0 * (1.0 - math.exp(-beat * 40.0))) * math.exp(-beat * 9.0) * 0.5 + x * math.exp(-half * 90.0) * 0.12
+        }),
+    }
+}
+fn Sounds.free(s: *Sounds) {
+    loop one in [&s.bird, &s.river, &s.car, &s.bell, &s.drop, &s.step, &s.stone, &s.shot, &s.call, &s.choir, &s.calm, &s.quick, &s.drums][..] { one.free() }
+}
+
+// ---------------------------------------------------------------------------
+// The mix
+// ---------------------------------------------------------------------------
+
+type On = { rooms: bool = true, hidden: bool = true, echoes: bool = true, ear: bool = true, doppler: bool = true, objects: bool = false, ringing: bool = false, drums: bool = false, quick: bool = false }
+
+type Lab = {
+    alloc: mem.Allocator,
+    m: *mixer.Mixer,
+    s: Sounds,
+    on: On,
+    world: *mixer.Bus,
+    music: *mixer.Bus,
+    // What a room answers with: the hall's, the chapel's.
+    halls: [2]*mixer.Bus,
+    dull: *equalizer.Equalizer,
+    r: *rooms.Rooms,
+    where_: [3]space.Room,
+    gates: [2]rooms.Gate,
+    open: [2]bool,
+    ear: *window.Ear,
+    ringing: *snapshot.Snapshot,
+    readers: *stream.Readers,
+    song: *track.Track,
+    parts: [2]track.Piece,
+    drums: track.Layer,
+    river: mixer.Voice,
+    // Who listens, and what moves.
+    at: [2]f32,
+    faces: f32,
+    push: [2]f32,
+    walked: f32,
+    time: f64,
+    car: mixer.Voice,
+    next_bird: f64,
+    next_drop: f64,
+    next_bell: f64,
+    seed: u32,
+    falls: [3]space.Fall,
+    window: run.WindowId,
+    picture: buffer.PixelBuffer,
+    size: [2]i32,
+}
+
+// Which room something is in: 0 outside, 1 the hall, 2 the chapel.
+fn room_of(at: [2]f32) -> i64 {
+    if at.y > 0.0 || at.y < -13.0 || at.x < -7.0 || at.x > 21.0 { return 0 }
+    return if at.x < 7.0 { 1 } else { 2 }
+}
+
+fn Lab.head(l: *Lab) -> space.Listener {
+    return space.Listener {
+        at: [l.at.x, EAR, l.at.y], ahead: [math.sin(l.faces), 0.0, -math.cos(l.faces)], above: [0.0, 1.0, 0.0], moves: [l.push.x * 3.0, 0.0, l.push.y * 3.0],
+        room: if l.on.rooms { l.where_[room_of(l.at)] } else { space.NOWHERE },
+    }
+}
+// Round the hut, at up to thirteen metres a second.
+fn Lab.car_at(l: *Lab) -> space.Place {
+    let t = l.time * 0.55
+    let (x, z) = (math.cos(t) * 24.0, 8.0 + math.sin(t) * 6.0)
+    return space.Place {
+        at: [x as f32, 0.6, z as f32], moves: [(-math.sin(t) * 24.0 * 0.55) as f32, 0.0, (math.cos(t) * 6.0 * 0.55) as f32],
+        size: 1.5, fall: if l.on.doppler { &l.falls[1] } else { &l.falls[2] },
+    }
+}
+
+fn Lab.new(alloc: mem.Allocator, m: *mixer.Mixer, waits: bool) -> *Lab ! block.Err {
+    let l = mem.create[Lab](alloc)
+    mem.zero_bytes(l as ^u8, sizeof(Lab))
+    l.alloc = alloc
+    l.m = m
+    l.on = On { }
+    l.s = Sounds.new(alloc)
+    l.seed = 11
+    l.at = [2.0, 6.0]
+    l.picture = buffer.PixelBuffer.new(alloc)
+
+    l.world = try m.bus("world", null)
+    l.music = try m.bus("music", null)
+    l.music.gain(units.db(-9.0), 0.0)
+    // Each room is a bus of its own with a reverb, as large and as hard as the room is.
+    l.halls = [try m.bus("hall", l.world), try m.bus("chapel", l.world)]
+    try l.halls[0].insert(reverb.Reverb.new(alloc, rooms.from_size([14.0, 5.0, 13.0], 0.2), 40.0), -1)
+    var stone = rooms.from_size([14.0, 9.0, 13.0], 0.04)
+    stone.high = 0.35
+    try l.halls[1].insert(reverb.Reverb.new(alloc, stone, 40.0), -1)
+    l.r = try rooms.new(m, rooms.Setup { echoes: 4 })
+    l.where_ = [try l.r.add(rooms.Room { }), try l.r.add(rooms.Room { bus: l.halls[0], wet: 0.25 }), try l.r.add(rooms.Room { bus: l.halls[1], wet: 0.4 })]
+    l.gates = [
+        try l.r.door(l.where_[0], l.where_[1], rooms.Door { at: [0.0, 1.1, 0.0], half: [0.8, 1.1, 0.15] }),
+        try l.r.door(l.where_[1], l.where_[2], rooms.Door { at: [7.0, 1.1, -6.2], half: [0.15, 1.1, 0.8] }),
+    ]
+    l.open = [true, true]
+    l.ear = try window.new(m, l.world, window.Window { })
+
+    // Ears that ring: all is dull and far, and it comes back as it was.
+    l.dull = equalizer.Equalizer.new(alloc, equalizer.Settings { })
+    try l.world.insert(l.dull, -1)
+    l.ringing = snapshot.new(m, 0)
+    var muffled = equalizer.Settings { }
+    muffled.bands[0] = filter.Band { shape: filter.Shape.LowPass, hz: 500.0 }
+    l.ringing.dial(&l.dull.dial, muffled)
+    l.ringing.gain(l.music, units.db(-24.0))
+
+    l.readers = try stream.Readers.new(alloc, stream.Setup { waits })
+    l.song = track.Track.new(m, l.readers, l.music)
+    l.parts = [
+        try l.song.part_of(&l.s.calm, track.Part { bpm: 96.0, bars: 2, tail: 1.0 }), try l.song.part_of(&l.s.quick, track.Part { bpm: 128.0, bars: 2, tail: 1.0 }),
+    ]
+    l.drums = try l.song.layer_of(l.parts[0], &l.s.drums, 0.0)
+    l.song.go(l.parts[0])
+    l.falls = [space.Fall { near: 1.5, far: 60.0 }, space.Fall { near: 3.0, far: 80.0 }, space.Fall { near: 2.0, far: 60.0, doppler: 0.0 }]
+
+    m.listen(l.head())
+    // What sounds all the time.
+    let forever = mixer.Again.Always
+    l.river = m.play(&l.s.river, mixer.Play { bus: l.world, repeat: forever, loudness: 62.0, gain: 0.7, place: space.Place { shape: space.Shape.Line(RIVER[..]), size: 2.0, fall: &l.falls[1] } })
+    let _ = m.play(&l.s.choir, mixer.Play { bus: l.world, repeat: forever, loudness: 66.0, place: space.Place { at: [17.0, 2.0, -9.0], size: 2.0, fall: &l.falls[0], room: l.where_[2] } })
+    l.car = m.play(&l.s.car, mixer.Play { bus: l.world, repeat: forever, loudness: 74.0, gain: 0.8, place: l.car_at() })
+    return ok(l)
+}
+// While the mixer is still there; the sounds and `Lab` itself go after it, by `forget`.
+fn Lab.free(l: *Lab) {
+    l.song.free()
+    l.readers.free()
+    l.r.free()
+}
+fn Lab.forget(l: *Lab) {
+    l.picture.free()
+    l.s.free()
+    mem.destroy(l.alloc, l)
+}
+
+fn Lab.once(l: *Lab, s: *sound.Sound, at: [3]f32, loud: f64, gain: f32) {
+    let pitch = 1.0 + chance(&l.seed) as f32 * 0.06
+    let place = space.Place { at, fall: &l.falls[0], room: if l.on.rooms { l.where_[room_of([at.x, at.z])] } else { space.NOWHERE } }
+    let _ = l.m.play(s, mixer.Play { bus: l.world, loudness: loud, gain, pitch, place, object: l.on.objects })
+}
+
+/// Once a frame: what began since the last, where all is, and what stands between.
+fn Lab.hear(l: *Lab, dt: f64) {
+    l.time += dt
+    // Walking, but not through walls.
+    let long = math.sqrt(l.push.x * l.push.x + l.push.y * l.push.y)
+    if long > 0.0 {
+        let step = l.push * (3.0 * dt as f32 / long)
+        var free = true
+        loop w in WALLS[..] { if meets(l.at, l.at + step * 1.5 + l.push * (0.25 / long), w) != null { free = false } }
+        loop d, open in l.open[..] {
+            let door = DOORS[d]
+            let half: [2]f32 = if d == 0 { [0.8, 0.0] } else { [0.0, 0.8] }
+            if !open && meets(l.at, l.at + step * 1.5 + l.push * (0.25 / long), Wall { a: door - half, b: door + half }) != null { free = false }
+        }
+        if free {
+            l.at += step
+            l.walked += 3.0 * dt as f32
+            if l.walked > 0.75 {
+                l.walked = 0.0
+                l.once(if room_of(l.at) == 2 { &l.s.stone } else { &l.s.step }, [l.at.x, 0.0, l.at.y], 50.0, 0.7)
+            }
+        }
+    }
+    if l.time > l.next_bird {
+        l.next_bird = l.time + 1.6 + chance(&l.seed)
+        let k = (chance(&l.seed) * 1.99 + 2.0) as i64
+        l.once(&l.s.bird, TREES[k], 64.0, 0.6)
+    }
+    if l.time > l.next_drop {
+        l.next_drop = l.time + 1.1 + chance(&l.seed) * 0.7
+        l.once(&l.s.drop, [10.0, 3.0, -10.5], 55.0, 0.7)
+    }
+    if l.time > l.next_bell {
+        l.next_bell = l.time + 5.0
+        l.once(&l.s.bell, [-4.0, 2.0, -9.0], 68.0, 0.6)
+    }
+    // All of it on one frame, so that nobody hears a head that has turned with places that have not.
+    l.m.begin(0.0)
+    l.m.listen(l.head())
+    let _ = l.m.place(l.car, l.car_at())
+    l.m.go()
+    if l.on.rooms || l.on.hidden || l.on.echoes {
+        let asked = l.r.asks(12)
+        loop i in 0..asked.len {
+            if (asked[i].wall && l.on.echoes) || (!asked[i].wall && l.on.hidden) { between(&asked[i]) }
+        }
+        l.r.look()
+    }
+    l.song.tend()
+}
+
+fn Lab.key(l: *Lab, k: i64) {
+    let on = &l.on
+    match k {
+        49 => {
+            on.rooms = !on.rooms
+            loop b in l.halls[..] { b.mute(!on.rooms) }
+        }
+        50 => { on.hidden = !on.hidden }
+        51 => { on.echoes = !on.echoes }
+        52 => {
+            on.ear = !on.ear
+            l.ear.how.width = if on.ear { 40.0 } else { 200.0 }
+        }
+        53 => { on.doppler = !on.doppler }
+        54 => { on.objects = !on.objects }
+        72 => {
+            on.ringing = !on.ringing
+            l.ringing.weight(if on.ringing { 1.0 } else { 0.0 }, if on.ringing { 0.1 } else { 2.5 })
+        }
+        77 => {
+            on.quick = !on.quick
+            l.song.go(l.parts[if on.quick { 1 } else { 0 }])
+        }
+        78 => {
+            on.drums = !on.drums
+            l.song.gain(l.drums, if on.drums { 1.0 } else { 0.0 }, 0.5)
+        }
+        69 => {
+            let d = if math.distance(l.at, DOORS[0]) < math.distance(l.at, DOORS[1]) { 0 } else { 1 }
+            l.open[d] = !l.open[d]
+            l.r.open(l.gates[d], if l.open[d] { 1.0 } else { 0.0 })
+        }
+        32 => { l.once(&l.s.shot, [l.at.x + math.sin(l.faces) * 0.6, 1.5, l.at.y - math.cos(l.faces) * 0.6], 130.0, 1.0) }
+        81 => { l.once(&l.s.call, [l.at.x, EAR, l.at.y + 0.05], 75.0, 0.9) }
+        _ => { }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Seen
+// ---------------------------------------------------------------------------
+
+let SCALE: f32 = 20.0
+
+fn Lab.sized(l: *Lab, wide: i32, high: i32) {
+    l.size = [wide, high]
+    _ = l.picture.resize(wide, high)
+}
+fn Lab.dot(l: *Lab, at: [2]f32, half: f32, color: u32) {
+    let (x, y) = (l.size.x as f32 * 0.5 + (at.x - 3.0) * SCALE, l.size.y as f32 * 0.5 + (at.y - 4.0) * SCALE)
+    let h = half * SCALE
+    l.picture.pixels.fill_rect((x - h) as i32, (y - h) as i32, (x + h) as i32 + 1, (y + h) as i32 + 1, color)
+}
+fn Lab.line(l: *Lab, a: [2]f32, b: [2]f32, half: f32, color: u32) {
+    let n = math.ceil(math.distance(a, b) / math.max(half, 0.05)) as i64 + 1
+    loop i in 0..n + 1 { l.dot(a + (b - a) * (i as f32 / n as f32), half, color) }
+}
+fn Lab.draw(l: *Lab) {
+    l.picture.pixels.fill_rect(0, 0, l.size.x, l.size.y, 0x2c3a2e)
+    l.line([-0.5, -6.5], [14.5, -6.5], 6.5, 0x3a332c)
+    loop i in 0..RIVER.len - 1 { l.line([RIVER[i].x, RIVER[i].z], [RIVER[i + 1].x, RIVER[i + 1].z], 1.0, 0x2f5a78) }
+    loop w in WALLS[..] { l.line(w.a, w.b, 0.12, 0x9a8f80) }
+    loop d in 0..2 {
+        let half: [2]f32 = if d == 0 { [0.8, 0.0] } else { [0.0, 0.8] }
+        if !l.open[d] { l.line(DOORS[d] - half, DOORS[d] + half, 0.1, 0xb87333) }
+    }
+    // What the mixer has: the louder, the larger; dark is what is not heard.
+    var i: i64 = 0
+    loop {
+        let v = l.m.next_placed(&i)
+        if v == null { break }
+        match v.place.shape {
+            Ball => { l.dot([v.place.at.x, v.place.at.z], 0.15 + math.min(v.weight * 4.0, 0.5), if v.heard { 0xf0b040 } else { 0x705a30 }) }
+            _ => { }
+        }
+    }
+    l.dot(l.at, 0.25, WHITE)
+    l.line(l.at, l.at + [math.sin(l.faces) * 0.9, -math.cos(l.faces) * 0.9], 0.08, WHITE)
+}
+
+// ---------------------------------------------------------------------------
+// In a window
+// ---------------------------------------------------------------------------
+
+type Hands = { lab: *Lab, out: *speakers.Speakers, above: ?*spatial.Spatial }
+
+fn Hands.is_above(h: *Hands) -> bool {
+    let a = h.above
+    return a != null && a.is_on()
+}
+fn Hands.titled(h: *Hands, cx: *run.Context) {
+    let on = &h.lab.on
+    var room = mem.Arena.new(h.lab.alloc)
+    defer room.destroy()
+    let state = h.out.state()
+    cx.app.set_title(h.lab.window, fmt.format(&room, "audio lab{}{}{}{}{}{}{}{}{}{}{}", if on.rooms { " | 1 rooms" } else { "" }, if on.hidden { " | 2 walls" } else { "" },
+        if on.echoes { " | 3 echoes" } else { "" }, if on.ear { " | 4 loud before quiet" } else { "" }, if on.doppler { " | 5 pitch" } else { "" },
+        if on.objects { " | 6 objects" } else { "" }, if h.out.worn() { " | 7 headphones" } else { "" }, if on.quick { " | M" } else { "" }, if on.drums { " | N drums" } else { "" }, if on.ringing { " | H ringing" } else { "" },
+        if h.is_above() { "   (spatial sound)" } else if state == speakers.State.Playing { "" } else { "   (no device)" }))
+}
+fn Hands.ready(h: *Hands, cx: *run.Context) {
+    let l = h.lab
+    l.window = cx.app.create_window(run.WindowConfig { title: "audio lab", width: 1280, height: 720 }) catch { cx.quit() return }
+    l.sized(1280, 720)
+    _ = presenter.attach(cx.app, l.window, &l.picture)
+    _ = cx.app.set_raw_mouse(l.window, true)
+    cx.app.set_cursor_confined(l.window, true)
+    cx.app.set_cursor_visible(false)
+    h.titled(cx)
+}
+fn Hands.event(h: *Hands, cx: *run.Context, ev: run.Event) {
+    let l = h.lab
+    match ev.kind {
+        run.EventKind.Resized(w, t) => { if w > 0 && t > 0 { l.sized(w as i32, t as i32) } }
+        run.EventKind.Focused(on) => {
+            cx.app.set_cursor_confined(l.window, on)
+            cx.app.set_cursor_visible(!on)
+        }
+        run.EventKind.RawMouseMotion(x, _) => { l.faces = math.fmod(l.faces + x as f32 * 0.004, math.TAU as f32) }
+        run.EventKind.KeyDown(k, _, again) => {
+            if again { return }
+            if k == keys.ESCAPE { cx.app.close_window(l.window) return }
+            if k == 55 { h.out.wear(!h.out.worn()) } else { l.key(k as i64) }
+            h.titled(cx)
+        }
+        _ => {}
+    }
+}
+fn held(cx: *run.Context, more: i64, less: i64) -> f32 {
+    let (a, b) = (cx.app.key_down(more as run.Key), cx.app.key_down(less as run.Key))
+    return if a == b { 0.0 } else if a { 1.0 } else { -1.0 }
+}
+fn Hands.frame(h: *Hands, cx: *run.Context) {
+    let l = h.lab
+    if !cx.app.window_alive(l.window) { return }
+    let (along, aside) = (held(cx, 87, 83), held(cx, 68, 65))
+    let (s, c) = (math.sin(l.faces), math.cos(l.faces))
+    l.push = [s * along + c * aside, -c * along + s * aside]
+    l.hear(math.min(cx.dt, 0.1))
+    l.draw()
+    if h.out.changed() { h.titled(cx) }
+    cx.app.request_redraw(l.window)
+}
+
+// ---------------------------------------------------------------------------
+// Without one
+// ---------------------------------------------------------------------------
+
+type Stop = { at: [2]f32, key: i64 }
+// From the yard into the hall and the chapel, the door shut behind, and back. At each stop a key is pressed.
+let WALK = [
+    Stop { at: [0.0, 2.0], key: 81 }, Stop { at: [0.0, -3.0], key: 81 }, Stop { at: [4.0, -6.2], key: 78 }, Stop { at: [9.0, -6.2], key: 69 },
+    Stop { at: [14.0, -8.0], key: 81 }, Stop { at: [15.0, -5.0], key: 32 }, Stop { at: [9.0, -6.2], key: 69 }, Stop { at: [2.0, -6.2], key: 77 },
+    Stop { at: [0.0, -2.0], key: 72 }, Stop { at: [0.0, 5.0], key: 72 }, Stop { at: [-8.0, 5.0], key: 32 }, Stop { at: [-8.0, 13.0], key: 81 },
+]
+
+fn wrong(what: str, much: f64) -> i64 {
+    fmt.println("WRONG: {} ({:.3})", what, much)
+    return 1
+}
+fn check(alloc: mem.Allocator, worn: bool, path: ?str) -> i64 ! block.Err {
+    let two = try ears.Ears.new(alloc)
+    defer two.free()
+    let m = try mixer.Mixer.new(alloc, mixer.Setup { ears: two })
+    m.wear(worn)
+    // As `speakers` has it.
+    try m.main.insert(limiter.Limiter.new(alloc, limiter.Settings { }, limiter.AHEAD), -1)
+    let l = try Lab.new(alloc, m, true)
+    defer {
+        l.free()
+        m.free()
+        l.forget()
+    }
+    var out: ?*wav.Out = null
+    if path != null { out = try wav.create(alloc, path, wav.Save { rate: 48000, layout: block.STEREO }) }
+    defer { if out != null { out.free() } }
+    var b = block.Block.new(alloc, block.STEREO, 48000)
+    defer b.free(alloc)
+    // 800 frames at a time: sixty pictures a second.
+    var row = [0.0 as f32; 1600]
+    var (left, right) = ([0.0 as f32; 800], [0.0 as f32; 800])
+    var (stop, wrongs, peak) = (0, 0, 0.0 as f32)
+    var (yard, chapel) = (0.0 as f32, 0.0 as f32)
+    var shut = 0
+    loop i in 0..2700 {
+        if stop < WALK.len {
+            let to = WALK[stop].at - l.at
+            let far = math.distance(WALK[stop].at, l.at)
+            if far < 0.1 {
+                l.key(WALK[stop].key)
+                stop += 1
+            } else {
+                l.push = to * (1.0 / far)
+                l.faces = math.atan2(to.x, -to.y)
+            }
+        } else { l.push = [0.0; 2] }
+        l.hear(1.0 / 60.0)
+        m.render(row[..])
+        loop k in 0..800 {
+            left[k] = row[2 * k]
+            right[k] = row[2 * k + 1]
+            if !math.is_finite(left[k]) || !math.is_finite(right[k]) { return ok(wrong("not a number", i as f64)) }
+            peak = math.max(peak, math.max(math.abs(left[k]), math.abs(right[k])))
+        }
+        if out != null { try out.write([^left[0], ^right[0]][..], 800) }
+        if i == 60 { yard = m.weight(l.river) }
+        if room_of(l.at) == 2 && !l.open[1] {
+            shut += 1
+            if shut == 60 { chapel = m.weight(l.river) }
+        }
+    }
+    if stop != WALK.len { wrongs += wrong("the walk was not walked", stop as f64) }
+    if !(yard > 0.0 && chapel < yard * 0.25) { wrongs += wrong("the river is heard behind two walls", (chapel / yard) as f64) }
+    if peak > 1.0 { wrongs += wrong("too loud", peak as f64) }
+    if l.song.missed() != 0 { wrongs += wrong("the music came too late", l.song.missed() as f64) }
+    if out != null { try out.finish() }
+    fmt.println("loudest {:.1} dB; the river in the yard {:.1} dB, in the chapel {:.1} dB; {}", units.to_db(peak as f64), units.to_db(yard as f64), units.to_db(chapel as f64), if wrongs == 0 { "all well" } else { "not well" })
+    return ok(wrongs)
+}
+
+fn play(alloc: mem.Allocator, high: bool) -> void ! block.Err {
+    let two = try ears.Ears.new(alloc)
+    defer two.free()
+    var above: ?*spatial.Spatial = null
+    var how = speakers.Setup { mix: mixer.Setup { ears: two } }
+    if high {
+        let a = try spatial.Spatial.new(alloc, spatial.Setup { })
+        above = a
+        how = speakers.Setup { rate: 48000, layout: block.SEVEN_ONE_FOUR, machine: a, objects: a, mix: how.mix }
+    }
+    let out = try speakers.open(alloc, how)
+    let lab = try Lab.new(alloc, out.mix, false)
+    defer {
+        lab.free()
+        out.free()
+        lab.forget()
+    }
+    var app = run.App.new(alloc) catch { return err(block.Err.Failed) }
+    defer app.free()
+    var hands = Hands { lab, out, above }
+    run.run(app, &hands, run.ControlFlow.Poll)
+    return ok()
+}
+
+up fn main() -> i64 {
+    var arena = mem.Arena.pages(4096)
+    defer arena.destroy()
+    let given = env.args(&arena)
+    if given.len > 1 && (given.ptr[1] == "--check" || given.ptr[1] == "--worn") {
+        return check(&mem.heap, given.ptr[1] == "--worn", if given.len > 2 { given.ptr[2] } else { null }) catch |e| {
+            fmt.println("failed: {}", e.text())
+            return 1
+        }
+    }
+    play(&mem.heap, given.len > 1 && given.ptr[1] == "--above") catch |e| {
+        fmt.println("no sound: {}", e.text())
+        return 1
+    }
+    return 0
+}

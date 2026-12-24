@@ -1,6 +1,6 @@
 # `kit.nav`: 3D navigation
 
-Reference for Strata `v1.10.2`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/nav/bake.str`).
+Reference for Strata `v1.10.3`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/nav/bake.str`).
 
 Navigation meshes over many levels, path planning, following and crowds, with no window, GPU, file access or global state. Metres, seconds, Y up, XZ horizontal.
 

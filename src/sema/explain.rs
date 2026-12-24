@@ -247,7 +247,7 @@ impl Sema<'_> {
         let message = if message.is_empty() { None } else { Some(self.assert_message(mod_id, message, scopes, ret_ty, type_subst)?) };
         // A failed assert stops the program, so what follows runs only when the
         // condition held: `assert(p != null)` narrows `p` like `if p == null { panic }`.
-        self.assume(cond, true, scopes);
+        self.assume(mod_id, cond, true, scopes);
         let Some(lines) = self.assert_helper(mod_id) else {
             // A module of `std`: the plain message.
             if message.is_some() {

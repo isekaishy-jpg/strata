@@ -1,0 +1,437 @@
+//! A place, a loudspeaker or a body that was recorded, put on another sound: a `mixer.Effect`.
+//!
+//!     let hall = try sound.load(alloc, "hall.wav")            // a blow in the hall, and what the hall made of it
+//!     defer hall.free()                                       // may go at once: it is copied
+//!     try voices.insert(convolution.Convolution.new(alloc, &hall, convolution.Shape { }, convolution.Settings { }), -1)
+//!
+//! It is not late. The beginning of the recording is worked out in blocks of 128 frames and the rest in blocks of 1,024 and
+//! 4,096, whose work is laid out over the blocks between, so that the dearest block of a long hall takes three times as long as
+//! the usual one.
+//!
+//! A recording of one channel is laid on each channel; one of two on left and right; one of four, for a sound of two, is left
+//! to left, left to right, right to left and right to right.
+
+use std.math
+use std.mem
+use kit.audio.block
+use kit.audio.filter
+use kit.audio.fx
+use kit.audio.param
+use kit.audio.resample
+use kit.audio.sound
+use kit.math.fourier
+use kit.math.fourier.convolve
+
+/// What is made of the recording. It cannot be turned while it sounds: for another, insert another.
+up type Shape = {
+    /// How long nothing comes before it, in seconds: a larger room.
+    before: f64 = 0.0,
+    /// How much of its beginning is left out: the blow itself, or silence.
+    skip: f64 = 0.0,
+    /// How long it is at most, and over how long it fades out there.
+    seconds: f64 = 20.0,
+    fade: f64 = 0.05,
+    /// How many times as long and as low it is made: above 1.0 a larger place.
+    stretch: f64 = 1.0,
+    /// Noise comes out as loud as it goes in. Otherwise it is as loud as it was recorded.
+    even: bool = true,
+}
+up type Settings = {
+    gain: f32 = 1.0,
+    /// What is done to it afterwards. As it stands, nothing.
+    after: filter.Band = filter.Band { },
+    mix: f32 = 0.3,
+}
+
+// One way through: of a channel that goes in, by a row of the recording, to one that comes out.
+type Path = { from: i64, row: i64, to: i64 }
+
+// How long a transform takes, counted in products of as many numbers.
+let DEAR = 30
+
+// The parts of the recording from `2 * size` on, `size` frames each. What comes in is gathered until there are so many frames;
+// while the next ones come they are worked out, a little each 128 frames, and while the ones after those come they are heard.
+type Stage = {
+    alloc: mem.Allocator,
+    size: i64,
+    parts: i64,
+    ins: i64,
+    outs: i64,
+    paths: []Path,
+    plan: fourier.Real[f32],
+    room: []f32,
+    // Where in `room` begin: the spectra of the recording, of what came, and of what goes out; the last three blocks of what
+    // came; the two of what goes out; and room to work in.
+    spectra: i64,
+    came: i64,
+    sums: i64,
+    past: i64,
+    out: i64,
+    work: i64,
+    // How far the block that comes is, which of the three it is, which of the two is heard, and which spectrum is the newest.
+    at: i64,
+    slot: i64,
+    heard: i64,
+    newest: i64,
+    // What of the work is done.
+    job: i64,
+    spent: i64,
+}
+fn Stage.bins(s: *Stage) -> i64 { return s.size + 1 }
+fn Stage.row(s: *Stage, at: i64, i: i64, long: i64) -> []f32 { return s.room[at + i * long..at + (i + 1) * long] }
+
+fn Stage.jobs(s: *Stage) -> i64 { return s.ins + s.paths.len * s.parts + s.outs }
+// `rows` is the whole recording, of which it takes from `2 * size` up to `end`.
+fn Stage.new(alloc: mem.Allocator, rows: [][]f32, end: i64, size: i64, ins: i64, outs: i64, paths: []Path) -> *Stage {
+    let parts = (end - 2 * size + size - 1) / size
+    let b = 2 * (size + 1)
+    let spectra = 0
+    let came = spectra + rows.len * parts * b
+    let sums = came + ins * parts * b
+    let past = sums + outs * b
+    let out = past + ins * 3 * size
+    let work = out + outs * 2 * size
+    let all = work + 2 * size
+    let s = mem.create[Stage](alloc)
+    let room = mem.alloc_array[f32](alloc, all)
+    mem.zero_bytes(room as ^u8, all * 4)
+    s.* = Stage {
+        alloc, size, parts, ins, outs, paths, plan: fourier.Real.new[f32](alloc, 2 * size), room: room[0..all], spectra, came, sums, past, out, work,
+        at: 0, slot: 0, heard: 0, newest: 0, job: 0, spent: 0,
+    }
+    loop r in 0..rows.len {
+        loop p in 0..parts {
+            let first = (p + 2) * size
+            let piece = s.room[work..work + 2 * size]
+            loop i in 0..2 * size { piece[i] = if i < size && first + i < math.min(end, rows[r].len) { rows[r][first + i] } else { 0.0 } }
+            let to = s.row(spectra, r * parts + p, b)
+            s.plan.forward(piece, to[0..size + 1], to[size + 1..])
+        }
+    }
+    s.job = s.jobs()
+    return s
+}
+fn Stage.free(s: *Stage) {
+    s.plan.free()
+    mem.free_array[f32](s.alloc, s.room.ptr, s.room.len)
+    mem.destroy(s.alloc, s)
+}
+fn Stage.clear(s: *Stage) {
+    mem.zero_bytes(^s.room[s.came] as ^u8, (s.room.len - s.came) * 4)
+    s.at = 0
+    s.slot = 0
+    s.heard = 0
+    s.newest = 0
+    s.job = s.jobs()
+    s.spent = 0
+}
+
+// Goes on with the work until `part` of `of` is done.
+fn Stage.go(s: *Stage, part: i64, of: i64) {
+    let (b, bins, size) = (2 * s.bins(), s.bins(), s.size)
+    let products = s.paths.len * s.parts
+    let all = (s.ins + s.outs) * DEAR + products
+    let work = s.room[s.work..s.work + 2 * size]
+    loop s.job < s.jobs() && s.spent * of < all * part {
+        let j = s.job
+        if j < s.ins {
+            // The two blocks before the one that comes now.
+            let past = s.row(s.past, j, 3 * size)
+            let (old, new) = ((s.slot + 1) % 3, (s.slot + 2) % 3)
+            mem.copy_bytes(work.ptr as ^u8, ^past[old * size] as ^u8, size * 4)
+            mem.copy_bytes(^work[size] as ^u8, ^past[new * size] as ^u8, size * 4)
+            let to = s.row(s.came, j * s.parts + s.newest, b)
+            s.plan.forward(work, to[0..bins], to[bins..])
+            s.spent += DEAR
+        } else if j < s.ins + products {
+            let (p, k) = ((j - s.ins) / s.parts, (j - s.ins) % s.parts)
+            let way = s.paths[p]
+            let sum = s.row(s.sums, way.to, b)
+            let came = s.row(s.came, way.from * s.parts + (s.newest - k + s.parts) % s.parts, b)
+            convolve.add_products(came.ptr, s.row(s.spectra, way.row * s.parts + k, b).ptr, sum.ptr, bins, bins)
+            s.spent += 1
+        } else {
+            let c = j - s.ins - products
+            let sum = s.row(s.sums, c, b)
+            s.plan.back(sum[0..bins], sum[bins..], work)
+            mem.copy_bytes(^s.row(s.out, 2 * c + 1 - s.heard, size)[0] as ^u8, ^work[size] as ^u8, size * 4)
+            mem.zero_bytes(sum.ptr as ^u8, b * 4)
+            s.spent += DEAR
+        }
+        s.job += 1
+    }
+}
+
+// Takes `n` frames of `from`, and adds what it has for them to `to`.
+fn Stage.run(s: *Stage, from: []^f32, to: []^f32, n: i64) {
+    var i = 0
+    loop i < n {
+        let k = math.min(n - i, block.FRAMES - s.at % block.FRAMES)
+        loop c in 0..s.ins { mem.copy_bytes(^s.row(s.past, c, 3 * s.size)[s.slot * s.size + s.at] as ^u8, ^from[c][i] as ^u8, k * 4) }
+        loop c in 0..s.outs { block.add(to[c][i..i + k], s.row(s.out, 2 * c + s.heard, s.size)[s.at..s.at + k], 1.0, 1.0) }
+        s.at += k
+        i += k
+        if s.at % block.FRAMES != 0 { continue }
+        if s.at == s.size {
+            // What was worked out is heard from now on, and what came is there to be worked out.
+            s.go(1, 1)
+            s.at = 0
+            s.slot = (s.slot + 1) % 3
+            s.heard = 1 - s.heard
+            s.newest = (s.newest + 1) % s.parts
+            s.job = 0
+            s.spent = 0
+        }
+        s.go(s.at / block.FRAMES + 1, s.size / block.FRAMES)
+    }
+}
+
+up type Convolution = {
+    alloc: mem.Allocator,
+    dial: param.Dial[Settings],
+    shape: Shape,
+    // The recording as it came.
+    rows: []^f32,
+    frames: i64,
+    rate: i64,
+    paths: []Path,
+    heads: []convolve.Filter[f32],
+    stages: [2]?*Stage,
+    outs: i64,
+    dry: fx.Dry,
+    after: filter.Filter,
+    seconds: f64,
+    gain: f32,
+}
+
+/// The recording is copied.
+up fn Convolution.new(alloc: mem.Allocator, recorded: *sound.Sound, shape: Shape, how: Settings) -> *Convolution {
+    let e = mem.create[Convolution](alloc)
+    let w = math.min(recorded.layout.channels, block.CHANNELS)
+    let rows = mem.alloc_array[^f32](alloc, w)[0..w]
+    let n = math.max(recorded.frames, 1)
+    loop c in 0..w {
+        rows[c] = mem.alloc_array[f32](alloc, n)
+        rows[c][0] = 0.0
+    }
+    var b = block.Block.new(alloc, recorded.layout, recorded.rate)
+    defer b.free(alloc)
+    var at = 0
+    loop at < recorded.frames {
+        b.frames = math.min(block.FRAMES, recorded.frames - at)
+        let _ = recorded.read(at, &b)
+        loop c in 0..w { mem.copy_bytes(^rows[c][at] as ^u8, b.look(c).ptr as ^u8, b.frames * 4) }
+        at += b.frames
+    }
+    e.* = Convolution {
+        alloc, dial: param.Dial.at(how), shape, rows, frames: n, rate: recorded.rate, paths: mem.alloc_array[Path](alloc, block.CHANNELS * 2)[0..0],
+        heads: mem.alloc_array[convolve.Filter[f32]](alloc, block.CHANNELS * 2)[0..0], stages: [null, null], outs: 1,
+        dry: fx.Dry.new(alloc, block.MONO, 48000, 0), after: filter.Filter { }, seconds: 0.0, gain: how.gain,
+    }
+    return e
+}
+fn Convolution.drop(e: *Convolution) {
+    e.dry.free()
+    loop i in 0..e.heads.len { e.heads[i].free() }
+    e.heads = e.heads.ptr[0..0]
+    loop i in 0..2 {
+        let s = e.stages[i]
+        if s != null { s.free() }
+        e.stages[i] = null
+    }
+}
+
+// The recording at `rate`, as its shape says, in memory of its own.
+fn Convolution.shaped(e: *Convolution, c: i64, rate: i64) -> []f32 {
+    let from = math.clamp(math.round(e.shape.skip * e.rate as f64) as i64, 0, e.frames - 1)
+    let speed = math.round(e.rate as f64 / math.clamp(e.shape.stretch, 0.1, 10.0)) as i64
+    let row = resample.whole(e.alloc, e.rows[c][from..e.frames], 1, speed, rate)
+    let gap = math.round(math.clamp(e.shape.before, 0.0, 10.0) * rate as f64) as i64
+    let most = math.max(math.round(math.clamp(e.shape.seconds, 0.0, 60.0) * rate as f64) as i64, 1)
+    let n = math.min(row.len, most)
+    let out = mem.alloc_array[f32](e.alloc, gap + n)[0..gap + n]
+    loop i in 0..gap { out[i] = 0.0 }
+    let fade = if row.len > most { math.clamp(math.round(e.shape.fade * rate as f64) as i64, 1, n) } else { 0 }
+    loop i in 0..n {
+        // Down along a cosine.
+        let left = n - i
+        let g = if left <= fade { 0.5 - 0.5 * math.cos(math.PI * left as f64 / (fade + 1) as f64) } else { 1.0 }
+        out[gap + i] = row[i] * g as f32
+    }
+    mem.free_array[f32](e.alloc, row.ptr, row.len)
+    return out
+}
+
+let SMALL = 1024
+let LARGE = 4096
+
+up fn Convolution.prepare(e: *Convolution, rate: i64, layout: block.Layout) -> void ! block.Err {
+    e.drop()
+    e.dry = fx.Dry.new(e.alloc, layout, rate, 0)
+    let (w, has) = (layout.channels, e.rows.len)
+    e.outs = w
+    // Which row lies between which channels.
+    let crossed = has == 4 && w == 2
+    e.paths = e.paths.ptr[0..if crossed { 4 } else { w }]
+    loop i in 0..e.paths.len { e.paths[i] = if crossed { Path { from: i / 2, row: i, to: i % 2 } } else { Path { from: i, row: i % has, to: i } } }
+
+    var room: [block.CHANNELS][]f32 = [e.rows[0][0..0]; block.CHANNELS]
+    let rows = room[0..has]
+    loop c in 0..has { rows[c] = e.shaped(c, rate) }
+    let n = rows[0].len
+    if e.shape.even {
+        var all = 0.0
+        loop p in e.paths { loop i in 0..n { all += rows[p.row][i] as f64 * rows[p.row][i] as f64 } }
+        let by = if all > 0.0 { (1.0 / math.sqrt(all / w as f64)) as f32 } else { 0.0 }
+        loop c in 0..has { loop i in 0..n { rows[c][i] *= by } }
+    }
+    e.seconds = n as f64 / rate as f64
+
+    // The beginning, and what follows. The longest blocks are worth it only where there is much for them.
+    let large = n > 4 * LARGE
+    let first = math.min(n, if n > 3 * SMALL { 2 * SMALL } else { n })
+    e.heads = e.heads.ptr[0..e.paths.len]
+    loop i in 0..e.paths.len { e.heads[i] = convolve.Filter.new[f32](e.alloc, rows[e.paths[i].row][0..first], block.FRAMES) }
+    if first < n { e.stages[0] = Stage.new(e.alloc, rows, if large { 2 * LARGE } else { n }, SMALL, w, w, e.paths) }
+    if large { e.stages[1] = Stage.new(e.alloc, rows, n, LARGE, w, w, e.paths) }
+    loop c in 0..has { mem.free_array[f32](e.alloc, rows[c].ptr, rows[c].len) }
+    return ok()
+}
+
+up fn Convolution.run(e: *Convolution, b: *block.Block, key: ?*block.Block) {
+    let _ = e.dial.next(b.frames as f64 / b.rate as f64)
+    let s = &e.dial.now
+    let (n, w) = (b.frames, e.outs)
+    e.dry.keep(b, s.mix)
+    var out: [block.CHANNELS][block.FRAMES]f32 = [[0.0; block.FRAMES]; block.CHANNELS]
+    var (from, to) = ([b.rows[0]; block.CHANNELS], [b.rows[0]; block.CHANNELS])
+    loop c in 0..w {
+        from[c] = b.look(c).ptr
+        to[c] = ^out[c][0]
+    }
+    loop i in 0..e.paths.len {
+        var row: [block.FRAMES]f32 = [0.0; block.FRAMES]
+        e.heads[i].run(b.look(e.paths[i].from), row[0..n])
+        let sum = to[e.paths[i].to]
+        loop k in 0..n { sum[k] += row[k] }
+    }
+    loop i in 0..2 {
+        let stage = e.stages[i]
+        if stage != null { stage.run(from[0..w], to[0..w], n) }
+    }
+    loop c in 0..w { mem.copy_bytes(b.row(c).ptr as ^u8, to[c] as ^u8, n * 4) }
+    e.after.run(b, s.after)
+    b.scale(e.gain, s.gain)
+    e.gain = s.gain
+    e.dry.mix(b, s.mix)
+}
+up fn Convolution.latency(e: *Convolution) -> i64 { return 0 }
+up fn Convolution.tail(e: *Convolution) -> f64 { return e.seconds + e.dial.now.after.tail() + 0.001 }
+up fn Convolution.clear(e: *Convolution) {
+    e.dial.settle()
+    e.dry.clear()
+    e.after.reset()
+    e.gain = e.dial.now.gain
+    loop i in 0..e.heads.len { e.heads[i].clear() }
+    loop i in 0..2 {
+        let s = e.stages[i]
+        if s != null { s.clear() }
+    }
+}
+up fn Convolution.free(e: *Convolution) {
+    e.drop()
+    loop c in 0..e.rows.len { mem.free_array[f32](e.alloc, e.rows[c], e.frames) }
+    mem.free_array[^f32](e.alloc, e.rows.ptr, e.rows.len)
+    mem.free_array[Path](e.alloc, e.paths.ptr, block.CHANNELS * 2)
+    mem.free_array[convolve.Filter[f32]](e.alloc, e.heads.ptr, block.CHANNELS * 2)
+    mem.destroy(e.alloc, e)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test use kit.audio.fx.laws
+test use kit.audio.mixer
+
+// A recording of noise that dies away.
+fn blow(alloc: mem.Allocator, channels: i64, frames: i64) -> sound.Sound {
+    let all = mem.alloc_array[f32](alloc, channels * frames)
+    defer mem.free_array[f32](alloc, all, channels * frames)
+    var rows: [4][]f32 = [all[0..0]; 4]
+    var x: u64 = 99
+    loop c in 0..channels {
+        rows[c] = all[c * frames..(c + 1) * frames]
+        loop i in 0..frames {
+            x = x *% 6364136223846793005 +% 1442695040888963407
+            rows[c][i] = ((x >> 40) as f64 / 8388608.0 - 1.0) as f32 * math.exp(-4.0 * i as f64 / frames as f64) as f32
+        }
+    }
+    return sound.of(alloc, rows[0..channels], 48000, sound.Hold.Float)
+}
+
+test "it keeps the laws, short and long" {
+    laws.hold(fn(a: mem.Allocator) -> mixer.Effect {
+        var s = blow(&mem.heap, 1, 900)
+        defer s.free()
+        return Convolution.new(a, &s, Shape { }, Settings { mix: 1.0 })
+    }, laws.Laws { cut: 0.00001 })
+    laws.hold(fn(a: mem.Allocator) -> mixer.Effect {
+        var s = blow(&mem.heap, 2, 40000)
+        defer s.free()
+        return Convolution.new(a, &s, Shape { before: 0.01, seconds: 0.7, stretch: 1.1 }, Settings { })
+    }, laws.Laws { cut: 0.00001 })
+}
+
+test "it is what the sums themselves give, on each way" {
+    loop frames in [100, 3000, 5000, 60000][..] {
+        var ir = blow(&mem.heap, 4, frames)
+        defer ir.free()
+        let e = Convolution.new(&mem.heap, &ir, Shape { even: false }, Settings { mix: 1.0 })
+        defer e.free()
+        try e.prepare(48000, block.STEREO)
+        var b = block.Block.new(&mem.heap, block.STEREO, 48000)
+        defer b.free(&mem.heap)
+        // Some single frames go in, so that few sums are enough.
+        let ins = [(0, 0, 1.0), (77, 1, -0.5), (1500, 0, 0.7), (9000, 1, 0.9)]
+        var at = 0
+        loop at < frames + 9200 {
+            b.frames = 1 + (at * 7) % 128
+            b.clear()
+            loop x in ins[..] { if x.0 >= at && x.0 < at + b.frames { b.row(x.1)[x.0 - at] = x.2 as f32 } }
+            e.run(&b, null)
+            loop c in 0..2 {
+                loop i in 0..b.frames {
+                    var want = 0.0
+                    loop x in ins[..] {
+                        let k = at + i - x.0
+                        if k >= 0 && k < frames { want += x.2 * ir.floats(2 * x.1 + c)[k] as f64 }
+                    }
+                    assert(math.abs(b.look(c)[i] as f64 - want) < 0.000003)
+                }
+            }
+            at += b.frames
+        }
+    }
+}
+
+test "noise comes out as loud as it went in" {
+    var ir = blow(&mem.heap, 1, 20000)
+    defer ir.free()
+    let e = Convolution.new(&mem.heap, &ir, Shape { }, Settings { mix: 1.0 })
+    defer e.free()
+    try e.prepare(48000, block.MONO)
+    var b = block.Block.new(&mem.heap, block.MONO, 48000)
+    defer b.free(&mem.heap)
+    var (x, in_, out) = (5 as u64, 0.0, 0.0)
+    loop turn in 0..1000 {
+        let row = b.row(0)
+        loop i in 0..128 {
+            x = x *% 6364136223846793005 +% 1442695040888963407
+            row[i] = ((x >> 40) as f64 / 8388608.0 - 1.0) as f32
+            if turn > 200 { in_ += row[i] as f64 * row[i] as f64 }
+        }
+        e.run(&b, null)
+        if turn > 200 { loop i in 0..128 { out += row[i] as f64 * row[i] as f64 } }
+    }
+    assert(math.abs(out / in_ - 1.0) < 0.15)
+}

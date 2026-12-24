@@ -1,0 +1,128 @@
+//! Records from the microphone, or what the computer plays, into a take for the sampler.
+
+use std.mem
+use kit.audio.block
+use kit.audio.device
+use kit.audio.microphone
+use kit.audio.mixer
+use kit.audio.speakers
+use kit.synth.sampler as sm
+
+up type Recorder = {
+    /// Set while it records.
+    mic: ?*microphone.Microphone = null,
+    // Where the input is heard, in the second mode.
+    out: ?*speakers.Speakers = null,
+    voice: mixer.Voice = mixer.NONE,
+    /// 0 is the microphone, 1 the same and heard at once, 2 what the computer plays.
+    mode: i64 = 0,
+    /// Which device of `choose`, or -1, the usual one.
+    index: i64 = -1,
+    label: [512]u8 = [0; 512],
+    label_len: i64 = 0,
+    id: [1024]u8 = [0; 1024],
+    id_len: i64 = 0,
+    channels: i64 = 2,
+    seconds: f64 = 0.0,
+    /// Whether it is heard, in the second mode.
+    monitor: bool = false,
+    /// How many frames of the beginning are left out.
+    trim: i64 = 0,
+    /// Where something went lost, in the last one.
+    gaps: i64 = 0,
+}
+
+up fn Recorder.position(self: *Recorder) -> i64 {
+    let mic = self.mic
+    return if mic == null { 0 } else { (mic.recorded() * 48000.0 + 0.5) as i64 }
+}
+up fn Recorder.full(self: *Recorder) -> bool {
+    let mic = self.mic
+    return mic != null && mic.recorded() >= self.seconds
+}
+
+/// The usual device again.
+up fn Recorder.forget(self: *Recorder) {
+    self.index = -1
+    self.label_len = 0
+    self.id_len = 0
+}
+/// The next device, and after the last the usual one. It is found again by what it is, not by its number, so that pulling one
+/// out never changes which is recorded.
+up fn Recorder.choose(self: *Recorder) {
+    if self.mic != null { return }
+    let next = self.index + 1
+    self.forget()
+    var list = (if self.mode == 2 { speakers.devices(&mem.heap) } else { microphone.devices(&mem.heap) }) catch { return }
+    defer list.free()
+    if next >= list.all.len { return }
+    let x = &list.all.ptr[next]
+    if x.name.len > 512 || x.id.len > 1024 { return }
+    mem.copy_bytes(^self.label[0], x.name.ptr, x.name.len)
+    mem.copy_bytes(^self.id[0], x.id.ptr, x.id.len)
+    self.label_len = x.name.len
+    self.id_len = x.id.len
+    self.index = next
+}
+
+/// Whether the input is heard, in the second mode.
+up fn Recorder.listen(self: *Recorder, on: bool) {
+    self.monitor = on
+    let out = self.out
+    if out != null { let _ = out.mix.gain(self.voice, if on { 0.5 } else { 0.0 }, 0.02) }
+}
+
+fn Recorder.stop(self: *Recorder) {
+    // Who listens goes first.
+    let out = self.out
+    if out != null { out.free() }
+    self.out = null
+    let mic = self.mic
+    if mic != null { mic.free() }
+    self.mic = null
+}
+up fn Recorder.free(self: *Recorder) { self.stop() }
+
+/// For so many seconds at most.
+up fn Recorder.start(self: *Recorder, seconds: f64) -> bool {
+    self.stop()
+    let id = self.id[0..self.id_len] as str
+    let of = if self.mode == 2 { device.Place.Heard(id) } else { device.Place.Microphone(id) }
+    let mic = microphone.open(&mem.heap, microphone.Setup { of, rate: 48000, layout: if self.channels == 1 { block.MONO } else { block.STEREO }, use_: device.Use.Music }) catch { return false }
+    self.mic = mic
+    self.seconds = seconds
+    self.gaps = 0
+    mic.record(&mem.heap, seconds, 0.0) catch {
+        self.stop()
+        return false
+    }
+    // Not to be heard is no reason not to record.
+    if self.mode == 1 {
+        let out = speakers.open(&mem.heap, speakers.Setup { delay: device.Delay.Least }) catch { return true }
+        self.voice = out.mix.play_from(mic.listen(), mixer.Play { gain: if self.monitor { 0.5 } else { 0.0 } })
+        self.out = out
+    }
+    return true
+}
+
+/// Ends it. `null` if nothing came in.
+up fn Recorder.finish(self: *Recorder, alloc: mem.Allocator) -> ?sm.SampleData {
+    defer self.stop()
+    let mic = self.mic
+    if mic == null { return null }
+    var all = mic.finish() catch { return null }
+    defer all.free()
+    self.gaps = all.tags.markers.len
+    var raw = all.raw(alloc)
+    defer raw.free()
+    let (n, w) = (raw.frames - self.trim, raw.layout.channels)
+    if n < 1 || self.trim < 0 { return null }
+    let data = sm.SampleData.init_zeros(alloc, n, w, 48000)
+    let p = data.samples
+    if p == null { return null }
+    loop c in 0..w {
+        let row = raw.row(c)
+        loop i in 0..n { p[i * w + c] = row[i + self.trim] }
+    }
+    return data
+}

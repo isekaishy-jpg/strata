@@ -1,0 +1,589 @@
+//! A recording at work: cut, cleaned, sent through effects, measured and written, for whoever keeps sounds as
+//! `sampler.SampleData`. `kit.audio.sound` does the work; this has the words of the studio's files.
+//!
+//!     let better = take.edit(alloc, &voice, take.Edit { first: 4800, hum: 50.0, fade_out: 480 }, insert.Recipe { }, 48000)
+//!     let stats = take.analyze(alloc, pcm, frames, true)
+//!     let fine = take.write(alloc, "voice.wav", pcm, frames, 48000, 24)
+//!
+//! What it is given stays as it was. All that comes out has two channels. Not for the thread that renders.
+
+use std.fmt
+use std.fs
+use std.math
+use std.mem
+use std.str as s
+use std.time
+use std.vec
+use kit.audio.block
+use kit.audio.codec.wav
+use kit.audio.fx.convolution
+use kit.audio.measure.level
+use kit.audio.measure.loudness
+use kit.audio.resample
+use kit.audio.sound
+use kit.audio.sound.edit as cut
+use kit.audio.sound.repair
+use kit.audio.sound.stretch
+use kit.audio.units
+use kit.math.fourier
+use core
+use insert
+use sampler as sm
+use values as v
+
+let LONGEST = 67108864
+
+// ---------------------------------------------------------------------------
+// From one kind of recording to the other
+
+/// Frames of a recording, laid open. `Refused` are frames that it does not have.
+up fn open(alloc: mem.Allocator, from: *sm.SampleData, first: i64, frames: i64) -> sound.Raw ! block.Err {
+    if first < 0 || frames < 1 || first + frames > from.frames || from.channels < 1 || from.channels > 2 { return err(block.Err.Refused) }
+    var r = sound.Raw.new(alloc, from.sample_rate, block.STEREO, frames)
+    let (l, x) = (r.row(0), r.row(1))
+    let (p, file) = (from.samples, from.stream)
+    if p != null {
+        let c = from.channels
+        loop i in 0..frames {
+            l[i] = p[(first + i) * c]
+            x[i] = p[(first + i) * c + c - 1]
+        }
+        return ok(r)
+    }
+    if file == null || !file.pages.readers.waits {
+        r.free()
+        return err(block.Err.Refused)
+    }
+    let rows = [l.ptr, x.ptr]
+    let _ = file.pages.copy(first, rows[0..from.channels], frames)
+    if from.channels == 1 { mem.copy_bytes(x.ptr as ^u8, l.ptr as ^u8, frames * 4) }
+    return ok(r)
+}
+/// The other way.
+up fn close(alloc: mem.Allocator, r: *sound.Raw) -> sm.SampleData {
+    let out = sm.SampleData.init_zeros(alloc, r.frames, 2, r.rate)
+    let p = out.samples
+    if p != null {
+        let (a, b) = (r.row(0), r.row(1))
+        loop i in 0..r.frames {
+            p[2 * i] = a[i]
+            p[2 * i + 1] = b[i]
+        }
+    }
+    return out
+}
+// Two rows of a woven recording, in one piece of memory.
+fn rows_of(alloc: mem.Allocator, p: ^f32, n: i64) -> [2][]f32 {
+    let room = mem.alloc_array[f32](alloc, 2 * n)
+    loop i in 0..n {
+        room[i] = p[2 * i]
+        room[n + i] = p[2 * i + 1]
+    }
+    return [room[0..n], room[n..2 * n]]
+}
+
+// ---------------------------------------------------------------------------
+// Editing
+
+up type Edit = {
+    /// From where to where, in frames; -1 is the end.
+    first: i64 = 0,
+    end: i64 = -1,
+    reverse: bool = false,
+    fade_in: i64 = 0,
+    fade_out: i64 = 0,
+    /// Takes away what is not sound but an offset.
+    dc: bool = false,
+    /// Up or down to full scale, and `gain_db` then.
+    normalize: bool = false,
+    gain_db: f64 = 0.0,
+    /// Where nothing but the noise is heard: the first of the part itself, or from `noise_first` on. A 23rd of a second at least.
+    noise_first: i64 = -1,
+    noise_frames: i64 = 0,
+    /// How much of the noise goes, 0.0 to 1.0, and between which tones.
+    reduction: f64 = 0.0,
+    band_low: f64 = 0.0,
+    band_high: f64 = 24000.0,
+    /// Gives what was taken away instead, to hear whether it is nothing but noise.
+    removed: bool = false,
+    /// Takes clicks away; less than 0.5 takes fainter ones too.
+    click: f64 = 0.0,
+    /// The mains' tone, in hertz, which goes with those above it.
+    hum: f64 = 0.0,
+    /// What the effects still make after its end: 0 is cut off, 1 lasts for `seconds`, 2 as long as it can be heard, 3 is laid
+    /// over its beginning, for a loop.
+    tail: i64 = 0,
+    seconds: f64 = 4.0,
+    // In the files, and without a meaning now: the best is always done.
+    protect: f64 = 0.0,
+    quality: i64 = 3,
+}
+
+fn Edit.valid(e: *Edit) -> bool {
+    return e.gain_db >= -96.0 && e.gain_db <= 48.0 && e.tail >= 0 && e.tail <= 3 && e.seconds >= 0.0 && e.seconds <= 60.0 && e.click >= 0.0 && e.click <= 2.0 && e.hum >= 0.0 && e.hum <= 400.0 && e.band_high >= e.band_low && e.reduction >= 0.0 && e.reduction <= 1.0
+}
+
+// The noise is learnt from what is put before the sound, and goes again.
+fn denoise(r: *sound.Raw, input: *sm.SampleData, e: *Edit) -> void ! block.Err {
+    let (n, rate) = (e.noise_frames, r.rate as f64)
+    let how = repair.Noise { from: 0.0, to: n as f64 / rate, keep: (1.0 - e.reduction) as f32, low_hz: e.band_low as f32, high_hz: e.band_high as f32 }
+    if e.noise_first < 0 {
+        if n > r.frames { return err(block.Err.Refused) }
+        return repair.noise(r, how)
+    }
+    if input.sample_rate != r.rate { return err(block.Err.Refused) }
+    var all = try open(r.alloc, input, e.noise_first, n)
+    let own = r.frames
+    defer all.free()
+    try cut.join(&all, r, 0.0)
+    try repair.noise(&all, how)
+    loop c in 0..2 { mem.copy_bytes(r.row(c).ptr as ^u8, ^all.row(c).ptr[n] as ^u8, own * 4) }
+    return ok()
+}
+
+// Through the effects, so that nothing comes later than it went in; and the tail as `e` says.
+fn through(r: *sound.Raw, recipe: insert.Recipe, e: *Edit) -> void ! block.Err {
+    let f = insert.prepare(r.alloc, recipe, r.rate)
+    if f == null { return if recipe.n == 0 { ok() } else { err(block.Err.Refused) } }
+    defer f.free()
+    let n = r.frames
+    let all = n + if e.tail == 0 { 0 } else { (e.seconds * r.rate as f64) as i64 }
+    if all > LONGEST { return err(block.Err.NoRoom) }
+    var out = sound.Raw.new(r.alloc, r.rate, block.STEREO, all)
+    var b = block.Block.new(r.alloc, block.STEREO, r.rate)
+    defer b.free(r.alloc)
+    var (at, last) = (0, n)
+    loop at < all + f.latency {
+        b.frames = math.min(block.FRAMES, all + f.latency - at)
+        b.clear()
+        let has = math.clamp(n - at, 0, b.frames)
+        if has > 0 { loop c in 0..2 { mem.copy_bytes(b.row(c).ptr as ^u8, ^r.row(c).ptr[at] as ^u8, has * 4) } }
+        f.run(&b, null)
+        loop c in 0..2 {
+            let (from, to) = (b.look(c), out.row(c))
+            loop i in 0..b.frames {
+                let j = at + i - f.latency
+                if j < 0 { continue }
+                to[j] = from[i]
+                if j >= n && math.abs(from[i]) > 0.0000015 { last = math.max(last, j + 1) }
+            }
+        }
+        at += b.frames
+    }
+    if e.tail == 3 { loop c in 0..2 { loop j in n..all { out.row(c)[j % n] += out.row(c)[j] } } }
+    out.frames = if e.tail == 2 { last } else if e.tail == 3 { n } else { all }
+    r.take(out)
+    return ok()
+}
+
+fn work(alloc: mem.Allocator, input: *sm.SampleData, e: *Edit, recipe: insert.Recipe, sr: i64) -> sm.SampleData ! block.Err {
+    let end = if e.end < 0 { input.frames } else { e.end }
+    if !e.valid() || end <= e.first || sr < 8000 || sr > 384000 || input.sample_rate < 1 { return err(block.Err.Refused) }
+    var r = try open(alloc, input, e.first, end - e.first)
+    defer r.free()
+    if input.sample_rate != sr {
+        let n = ((end - e.first) as f64 * sr as f64 / input.sample_rate as f64) as i64
+        if n < 1 || n > LONGEST { return err(block.Err.Refused) }
+        var other = sound.Raw.new(alloc, sr, block.STEREO, n)
+        loop c in 0..2 {
+            let row = resample.whole(alloc, r.row(c), 1, input.sample_rate, sr)
+            mem.copy_bytes(other.row(c).ptr as ^u8, row.ptr as ^u8, math.min(n, row.len) * 4)
+            mem.free_array[f32](alloc, row.ptr, row.len)
+        }
+        r.take(other)
+    }
+    let n = r.frames
+    if e.reverse {
+        loop c in 0..2 {
+            let row = r.row(c)
+            loop i in 0..n / 2 {
+                let x = row[i]
+                row[i] = row[n - 1 - i]
+                row[n - 1 - i] = x
+            }
+        }
+    }
+    let kept = if e.removed { mem.alloc_array[f32](alloc, 2 * n) } else { r.row(0).ptr }
+    defer { if e.removed { mem.free_array[f32](alloc, kept, 2 * n) } }
+    if e.removed { loop c in 0..2 { mem.copy_bytes(^kept[c * n] as ^u8, r.row(c).ptr as ^u8, n * 4) } }
+    if e.click > 0.0 { repair.clicks(&r, repair.Clicks { much: (12.0 + 16.0 * e.click) as f32 }) }
+    if e.hum > 0.0 { repair.hum(&r, repair.Hum { hz: e.hum as f32 }) }
+    if e.reduction > 0.0 { try denoise(&r, input, e) }
+    if e.removed { loop c in 0..2 { loop i in 0..n { r.row(c)[i] = kept[c * n + i] - r.row(c)[i] } } }
+    if e.dc { repair.mean(&r) }
+    if recipe.n > 0 || e.tail == 1 {
+        if recipe.n == 0 {
+            // Only longer.
+            let all = n + (e.seconds * sr as f64) as i64
+            if all > LONGEST { return err(block.Err.NoRoom) }
+            var longer = sound.Raw.new(alloc, sr, block.STEREO, all)
+            loop c in 0..2 { mem.copy_bytes(longer.row(c).ptr as ^u8, r.row(c).ptr as ^u8, n * 4) }
+            r.take(longer)
+        } else { try through(&r, recipe, e) }
+    }
+    let all = r.frames
+    var peak: f32 = 0.0
+    loop c in 0..2 {
+        let row = r.row(c)
+        loop i in 0..math.min(e.fade_in, all) { row[i] *= core.smoothstep(i as f64 / e.fade_in as f64) as f32 }
+        loop i in 0..math.min(e.fade_out, all) { row[all - 1 - i] *= core.smoothstep(i as f64 / e.fade_out as f64) as f32 }
+        peak = math.max(peak, block.peak(row))
+    }
+    let gain = units.db(e.gain_db) / (if e.normalize && peak > 1e-8 { peak } else { 1.0 as f32 })
+    loop c in 0..2 { block.scale(r.row(c), gain, gain) }
+    return ok(close(alloc, &r))
+}
+/// Another recording at `sr` frames a second: a part of `input`, cleaned, then through `recipe`. `null` is one that cannot be
+/// made: a part that is not there, a number out of its range, or a file that other threads read.
+up fn edit(alloc: mem.Allocator, input: *sm.SampleData, e: Edit, recipe: insert.Recipe, sr: i64) -> ?sm.SampleData {
+    var how = e
+    return work(alloc, input, &how, recipe, sr) catch { return null }
+}
+
+// ---------------------------------------------------------------------------
+// Longer and shorter
+
+/// Which frame goes where, both in frames, and evenly between: at most 128, from (0, 0) on.
+up type Map = {
+    anchors: [128]stretch.Anchor = [stretch.Anchor { from: 0.0, to: 0.0 }; 128],
+    count: i64 = 1,
+    /// One voice or instrument that plays one note at a time, and words.
+    speech: bool = false,
+}
+/// `false` for one that is not after the last, or more than four times as far from it as it was, or as near.
+up fn Map.add(self: *Map, source: i64, dest: i64) -> bool {
+    if self.count >= 128 { return false }
+    let last = self.anchors[self.count - 1]
+    let (n, w) = (source as f64 - last.from, dest as f64 - last.to)
+    if n <= 0.0 || w <= 0.0 || n > 4.0 * w || w > 4.0 * n { return false }
+    self.anchors[self.count] = stretch.Anchor { from: source as f64, to: dest as f64 }
+    self.count += 1
+    return true
+}
+/// As long as the last anchor says.
+up fn Map.render(self: *Map, alloc: mem.Allocator, src: *sm.SampleData) -> ?sm.SampleData {
+    let end = self.anchors[self.count - 1]
+    let (n, rate) = (end.to as i64, src.sample_rate as f64)
+    if self.count < 2 || end.from as i64 > src.frames || n < 64 || n > LONGEST { return null }
+    var r = open(alloc, src, 0, end.from as i64) catch { return null }
+    defer r.free()
+    var marks = self.anchors
+    loop i in 0..self.count {
+        marks[i].from /= rate
+        marks[i].to /= rate
+    }
+    stretch.along(&r, marks[1..self.count], stretch.Setup { kind: if self.speech { stretch.Kind.Speech } else { stretch.Kind.Music } }) catch { return null }
+    // A frame more or less, by rounding.
+    let out = sm.SampleData.init_zeros(alloc, n, 2, src.sample_rate)
+    let p = out.samples
+    if p == null { return null }
+    let (a, b) = (r.row(0), r.row(1))
+    loop i in 0..math.min(n, r.frames) {
+        p[2 * i] = a[i]
+        p[2 * i + 1] = b[i]
+    }
+    return out
+}
+up fn longer(alloc: mem.Allocator, src: *sm.SampleData, ratio: f64, speech: bool) -> ?sm.SampleData {
+    var map = Map { speech }
+    if !(ratio >= 0.25 && ratio <= 4.0) || !map.add(src.frames, (ratio * src.frames as f64 + 0.5) as i64) { return null }
+    return map.render(alloc, src)
+}
+
+/// In the room, or through the box, that the file at `path` was recorded in; as loud as it was, and longer by what the room
+/// makes.
+up fn placed(alloc: mem.Allocator, path: str, src: *sm.SampleData) -> ?sm.SampleData {
+    var room = sound.load_as(alloc, path, sound.Load { }) catch { return null }
+    defer room.free()
+    var r = open(alloc, src, 0, src.frames) catch { return null }
+    defer r.free()
+    let e = convolution.Convolution.new(alloc, &room, convolution.Shape { }, convolution.Settings { mix: 1.0 })
+    defer e.free()
+    cut.through(&r, e, room.seconds()) catch { return null }
+    return close(alloc, &r)
+}
+
+// ---------------------------------------------------------------------------
+// Measuring
+
+up type Stats = {
+    /// How many frames are beyond full scale, and how many are no numbers.
+    overs: i64 = 0,
+    invalid: i64 = 0,
+    /// As factors: the furthest, between the frames too, and of both sides together.
+    peak: f64 = 0.0,
+    true_peak: f64 = 0.0,
+    mono_peak: f64 = 0.0,
+    rms: f64 = 0.0,
+    lufs: f64 = -240.0,
+    /// 1.0 is the same on both sides, -1.0 the opposite.
+    correlation: f64 = 0.0,
+}
+/// Of two woven channels at 48 kHz. `between` asks for the peaks between the frames, which takes longer.
+up fn analyze(alloc: mem.Allocator, p: ^f32, n: i64, between: bool) -> Stats {
+    var st = Stats { }
+    if n < 1 { return st }
+    let rows = rows_of(alloc, p, n)
+    defer mem.free_array[f32](alloc, rows[0].ptr, 2 * n)
+    var (l, r, lr) = (0.0, 0.0, 0.0)
+    loop i in 0..n {
+        let (x, y) = (rows[0][i], rows[1][i])
+        if !math.is_finite(x) || !math.is_finite(y) {
+            st.invalid += 1
+            rows[0][i] = 0.0
+            rows[1][i] = 0.0
+            continue
+        }
+        let far = math.max(math.abs(x), math.abs(y)) as f64
+        if far > 1.0 { st.overs += 1 }
+        st.peak = math.max(st.peak, far)
+        st.mono_peak = math.max(st.mono_peak, 0.5 * math.abs(x + y) as f64)
+        l += (x * x) as f64
+        r += (y * y) as f64
+        lr += (x * y) as f64
+    }
+    st.rms = math.sqrt((l + r) / (2.0 * n as f64))
+    if l * r > 0.0 { st.correlation = lr / math.sqrt(l * r) }
+    st.true_peak = if between { math.max(st.peak, level.true_peak(rows[..]) as f64) } else { st.peak }
+    let whole = loudness.of(alloc, rows[..], 48000, block.STEREO).whole
+    if whole > loudness.SILENT { st.lufs = whole }
+    return st
+}
+
+/// How loud a piece is to be.
+up type Target = {
+    enabled: bool = false,
+    lufs: f64 = -14.0,
+    /// What no peak goes beyond, in decibels, even if it stays quieter then.
+    ceiling: f64 = -1.0,
+    mono: bool = false,
+}
+/// By one gain for all of it, in its place; and measures it.
+up fn master(alloc: mem.Allocator, p: ^f32, n: i64, target: Target) -> Stats {
+    if target.mono {
+        loop i in 0..n {
+            let x = (p[2 * i] + p[2 * i + 1]) * 0.5
+            p[2 * i] = x
+            p[2 * i + 1] = x
+        }
+    }
+    var st = analyze(alloc, p, n, true)
+    if !target.enabled || st.invalid != 0 || st.true_peak <= 1e-9 { return st }
+    let by = if st.lufs <= -200.0 { 0.0 } else { math.clamp(target.lufs - st.lufs, -96.0, 40.0) }
+    let gain = math.min(units.db(by), units.db(target.ceiling) / st.true_peak as f32)
+    block.scale(p[0..2 * n], gain, gain)
+    return analyze(alloc, p, n, true)
+}
+
+/// How a filter's settings change each tone, and how it does in fact, in decibels: 160 tones from 20 Hz to 20 kHz.
+up type Response = {
+    spec: insert.Spec = insert.Spec { },
+    predicted: [160]f64 = [0.0; 160],
+    measured: [160]f64 = [0.0; 160],
+    ready: bool = false,
+}
+/// `false` for an effect that is no filter.
+up fn Response.update(self: *Response, alloc: mem.Allocator, p: insert.Spec) -> bool {
+    let was = self.spec
+    if self.ready && was.kind == p.kind && was.a == p.a && was.b == p.b && was.q == p.q && was.wet == p.wet && was.bypass == p.bypass && was.placement == p.placement { return true }
+    if p.kind != 3 && p.kind != 20 && p.kind != 21 { return false }
+    var recipe = insert.Recipe { }
+    if !recipe.add(p) { return false }
+    let f = insert.prepare(alloc, recipe, 48000)
+    if f == null { return false }
+    defer f.free()
+    let n = 16384
+    let half = n / 2 + 1
+    let room = mem.alloc_array[f32](alloc, n + 2 * half)
+    defer mem.free_array[f32](alloc, room, n + 2 * half)
+    let (row, re, im) = (room[0..n], room[n..n + half], room[n + half..n + 2 * half])
+    var b = block.Block.new(alloc, block.STEREO, 48000)
+    defer b.free(alloc)
+    var at = 0
+    loop at < n {
+        b.frames = math.min(block.FRAMES, n - at)
+        b.clear()
+        if at == 0 {
+            b.row(0)[0] = 1.0
+            b.row(1)[0] = if p.placement == 2 { -1.0 } else { 1.0 }
+        }
+        f.run(&b, null)
+        mem.copy_bytes(row[at..].ptr as ^u8, b.look(0).ptr as ^u8, b.frames * 4)
+        at += b.frames
+    }
+    var plan = fourier.Real.new[f32](alloc, n)
+    defer plan.free()
+    plan.forward(row, re, im)
+    loop j in 0..160 {
+        let bin = math.round(20.0 * math.pow(1000.0, j as f64 / 159.0) * n as f64 / 48000.0) as i64
+        self.predicted[j] = core.lin_to_db(insert.magnitude(p, bin as f64 * 48000.0 / n as f64, 48000.0))
+        self.measured[j] = core.lin_to_db(math.sqrt(re[bin] * re[bin] + im[bin] * im[bin]) as f64)
+    }
+    self.ready = true
+    self.spec = p
+    return true
+}
+
+/// Of 1,024 frames, or `n` and silence: 512 numbers from 0 Hz to half the rate, where a sine is as far as it goes.
+up fn spectrum(alloc: mem.Allocator, p: ^f32, n: i64, bins: ^f64) {
+    var (row, re, im) = ([0.0 as f32; 1024], [0.0 as f32; 513], [0.0 as f32; 513])
+    loop i in 0..math.min(n, 1024) { row[i] = (0.5 - 0.5 * math.cos(math.TAU * i as f64 / 1024.0)) as f32 * p[i] }
+    var plan = fourier.Real.new[f32](alloc, 1024)
+    defer plan.free()
+    plan.forward(row[..], re[..], im[..])
+    loop i in 0..512 { bins[i] = math.sqrt(re[i] * re[i] + im[i] * im[i]) as f64 / 256.0 }
+}
+
+// ---------------------------------------------------------------------------
+// Files
+
+/// The file `stage`, whole, put in the place of `path`. A file just written, or the one it takes the place of, may be held for
+/// a moment by a program that looks at every new one, a virus scanner or an index: it is tried again for up to a quarter of a
+/// second (BUG 405).
+up fn publish(stage: str, path: str) -> void ! fs.FsErr {
+    var wait: u32 = 1
+    loop {
+        var refused: ?fs.FsErr = null
+        fs.rename_file(stage, path) catch |e| { refused = e }
+        match refused {
+            null => return ok()
+            Denied if wait < 256 => time.sleep_ms(wait)
+            e => return err(e)
+        }
+        wait *= 2
+    }
+}
+/// Writes more of two woven channels. `false` if there is something that is no number, or it cannot be written.
+up fn push(out: *wav.Out, p: ^f32, n: i64) -> bool {
+    var room: [2][512]f32 = [[0.0; 512]; 2]
+    let rows = [room[0][..].ptr, room[1][..].ptr]
+    var at = 0
+    loop at < n {
+        let k = math.min(n - at, 512)
+        loop i in 0..k {
+            let (x, y) = (p[2 * (at + i)], p[2 * (at + i) + 1])
+            if !math.is_finite(x) || !math.is_finite(y) { return false }
+            rows[0][i] = x
+            rows[1][i] = y
+        }
+        out.write(rows[..], k) catch { return false }
+        at += k
+    }
+    return true
+}
+/// A WAV of two woven channels, of 16 or 24 bits, or 32-bit floats. It is there whole, or as it was before.
+up fn write(alloc: mem.Allocator, path: str, p: ^f32, n: i64, sr: i64, bits: i64) -> bool {
+    if (bits != 16 && bits != 24 && bits != 32) || n < 1 || n > 268435450 || sr < 8000 || sr > 384000 { return false }
+    var temp = mem.Arena.new(alloc)
+    defer temp.destroy()
+    let stage = fmt.format(&temp, "{}.writing", path)
+    var fine = false
+    defer { if !fine { let _ = fs.delete_file(stage) } }
+    let how = wav.Save { rate: sr, layout: block.STEREO, as_: if bits == 16 { wav.As.Int16 } else if bits == 24 { wav.As.Int24 } else { wav.As.Float } }
+    let out = wav.create(alloc, stage, how) catch { return false }
+    var done = push(out, p, n)
+    if done { out.finish() catch { done = false } }
+    out.free()
+    if !done { return false }
+    publish(stage, path) catch { return false }
+    fine = true
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Edits kept in a file
+
+up type Step = {
+    settings: Edit = Edit { },
+    post: insert.Recipe = insert.Recipe { },
+    /// How many times as long it becomes afterwards.
+    stretch: f64 = 1.0,
+    speech: bool = false,
+}
+up type List = { steps: vec.Vec[Step] }
+up fn List.init(alloc: mem.Allocator) -> List { return List { steps: vec.Vec.new[Step](alloc) } }
+up fn List.free(self: *List) { self.steps.free() }
+/// All steps, one after another; `null` if there is none, or one cannot be done.
+up fn List.render(self: *List, alloc: mem.Allocator, input: *sm.SampleData) -> ?sm.SampleData {
+    if self.steps.len == 0 { return null }
+    var now = sm.SampleData { alloc }
+    var src = input
+    var fine = false
+    defer { if !fine { now.free() } }
+    loop step in self.steps.slice() {
+        let made = edit(alloc, src, step.settings, step.post, src.sample_rate)
+        if made == null { return null }
+        now.free()
+        now = made
+        if step.stretch != 1.0 {
+            let other = longer(alloc, &now, step.stretch, step.speech)
+            if other == null { return null }
+            now.free()
+            now = other
+        }
+        src = &now
+    }
+    fine = true
+    return now
+}
+/// Reads what `List.save` wrote; `null` if it is anything else.
+up fn load(alloc: mem.Allocator, path: str) -> ?List {
+    var temp = mem.Arena.new(alloc)
+    defer temp.destroy()
+    let text = fs.read_text(path, &temp) catch { return null }
+    var list = List.init(alloc)
+    var fine = false
+    defer { if !fine { list.free() } }
+    var it = s.lines(text)
+    let first = it.next()
+    if first == null || first != "SEDIT 1" { return null }
+    loop {
+        let row = it.next()
+        if row == null { break }
+        let line: str = row
+        if line.len == 0 { continue }
+        var t = [""; 26]
+        let n = v.split(line, 44, ^t[0], 26)
+        if n == 23 && t[0] == "edit" {
+            if list.steps.len >= 128 { return null }
+            // The last was 1 for what has a rhythm, which needs no word any more.
+            var x = [0.0; 23]
+            loop j in 1..23 {
+                let q = v.number(t[j])
+                if q == null || !(q >= -1000000000.0 && q <= 1000000000.0) { return null }
+                x[j] = q
+            }
+            let e = Edit {
+                first: x[1] as i64, end: x[2] as i64, reverse: x[3] != 0.0, fade_in: x[4] as i64, fade_out: x[5] as i64, dc: x[6] != 0.0, normalize: x[7] != 0.0, gain_db: x[8], noise_first: x[9] as i64, noise_frames: x[10] as i64, reduction: x[11],
+                removed: x[12] != 0.0, click: x[13], hum: x[14], band_low: x[15], band_high: x[16], protect: x[17], quality: x[18] as i64, tail: x[19] as i64, seconds: x[20],
+            }
+            if e.first < 0 || e.quality < 0 || e.quality > 3 || x[21] < 0.25 || x[21] > 4.0 { return null }
+            list.steps.push(Step { settings: e, stretch: x[21], speech: x[22] == 2.0 })
+        } else if list.steps.len == 0 || !list.steps.ptr[list.steps.len - 1].post.parse(^t[0], n) {
+            return null
+        }
+    }
+    if list.steps.len < 1 { return null }
+    fine = true
+    return list
+}
+fn put(out: *vec.Vec[u8], x: str) { out.extend(x.ptr[0..x.len]) }
+/// `false` if it cannot be written, or read again as it was: then the old one stays.
+up fn List.save(self: *List, alloc: mem.Allocator, path: str) -> bool {
+    var temp = mem.Arena.new(alloc)
+    defer temp.destroy()
+    let bit = fn(x: bool) -> i64 { return if x { 1 } else { 0 } }
+    var out = vec.Vec.new[u8](&temp)
+    put(&out, "SEDIT 1\n")
+    loop i in 0..self.steps.len {
+        let step = &self.steps.ptr[i]
+        let e = &step.settings
+        put(&out, fmt.format(&temp, "edit,{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n", e.first, e.end, bit(e.reverse), e.fade_in, e.fade_out, bit(e.dc), bit(e.normalize), e.gain_db, e.noise_first, e.noise_frames, e.reduction, bit(e.removed), e.click, e.hum, e.band_low, e.band_high, e.protect, e.quality, e.tail, e.seconds, step.stretch, 2 * bit(step.speech)))
+        loop j in 0..step.post.n { put(&out, insert.describe_row(&temp, step.post.slots[j])) }
+    }
+    let stage = fmt.format(&temp, "{}.writing", path)
+    let n = fs.write_file(stage, out.slice()) catch { return false }
+    if n != out.len || load(&temp, stage) == null { return false }
+    publish(stage, path) catch { return false }
+    return true
+}

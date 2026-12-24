@@ -1,0 +1,157 @@
+//! Holes that wander through a sound: a `mixer.Effect`.
+//!
+//!     try piano.insert(phaser.Phaser.new(alloc, phaser.Settings { hz: 0.2 }), -1)
+//!
+//! Filters that only turn the tones, each by another amount, are laid over the sound itself; where the two are against each
+//! other there is a hole, one for every two of them.
+
+use std.math
+use std.mem
+use kit.audio.block
+use kit.audio.filter
+use kit.audio.fx
+use kit.audio.param
+
+up let STAGES = 12
+let STEP = 16
+let LANES = (block.CHANNELS + 7) / 8
+
+up type Settings = {
+    /// How many filters, 2 to 12.
+    stages: i64 = 6,
+    /// Where they are at the lowest, and how many octaves they go up from there.
+    from_hz: f32 = 250.0,
+    octaves: f32 = 3.0,
+    /// Rounds a second.
+    hz: f32 = 0.3,
+    form: fx.Form = fx.Form.Sine,
+    /// How much of it goes in again, -0.95 to 0.95: it makes the tones between the holes stand out.
+    again: f32 = 0.4,
+    /// By what part of a round each channel is later than the one before it.
+    apart: f32 = 0.15,
+    /// At 0.5 the holes are deepest. At 1.0 there are none, and the tones only go up and down a little.
+    mix: f32 = 0.5,
+}
+
+type Eight = { stages: [STAGES][8]f32 = [[0.0; 8]; STAGES], last: [8]f32 = [0.0; 8], now: [8]f32 = [0.0; 8], to: [8]f32 = [0.0; 8] }
+
+up type Phaser = { alloc: mem.Allocator, dial: param.Dial[Settings], dry: fx.Dry, swing: fx.Swing, left: i64, lanes: [LANES]Eight, again: f32, fresh: bool }
+up fn Phaser.new(alloc: mem.Allocator, how: Settings) -> *Phaser {
+    let p = mem.create[Phaser](alloc)
+    p.* = Phaser { alloc, dial: param.Dial.at(how), dry: fx.Dry.new(alloc, block.MONO, 48000, 0), swing: fx.Swing { }, left: 0, lanes: [Eight { }; LANES], again: 0.0, fresh: true }
+    return p
+}
+up fn Phaser.prepare(p: *Phaser, rate: i64, layout: block.Layout) -> void ! block.Err {
+    p.dry.free()
+    p.dry = fx.Dry.new(p.alloc, layout, rate, 0)
+    return ok()
+}
+up fn Phaser.run(p: *Phaser, b: *block.Block, key: ?*block.Block) {
+    let _ = p.dial.next(b.frames as f64 / b.rate as f64)
+    let s = &p.dial.now
+    let (w, stages) = (b.layout.channels, math.clamp(s.stages, 2, STAGES))
+    let again = math.clamp(s.again, -0.95, 0.95)
+    let (start, _) = p.swing.next(s.hz, b.frames, b.rate)
+    p.dry.keep(b, s.mix)
+    var at = 0
+    loop at < b.frames {
+        if p.left == 0 {
+            p.left = STEP
+            loop c in 0..w {
+                let turn = start + (at + STEP) as f64 * s.hz as f64 / b.rate as f64 + s.apart as f64 * c as f64
+                let hz = s.from_hz as f64 * math.exp2(s.octaves as f64 * (0.5 + 0.5 * s.form.at(turn)))
+                let t = math.tan(math.PI * math.clamp(hz / b.rate as f64, 0.0001, 0.49))
+                p.lanes[c / 8].to[c % 8] = ((t - 1.0) / (t + 1.0)) as f32
+            }
+            if p.fresh {
+                loop k in 0..LANES { p.lanes[k].now = p.lanes[k].to }
+                p.fresh = false
+            }
+        }
+        let n = math.min(p.left, b.frames - at)
+        loop k in 0..(w + 7) / 8 {
+            let e = &p.lanes[k]
+            let many = math.min(8, w - k * 8)
+            let step = (e.to - e.now) / p.left as f32
+            var (a, last, st) = (e.now, e.last, e.stages)
+            var rows: [8]^f32 = [b.row(k * 8).ptr; 8]
+            loop c in 1..many { rows[c] = b.row(k * 8 + c).ptr }
+            var all: [8]f32 = [0.0; 8]
+            loop i in at..at + n {
+                // `all` is reached channel by channel and so lies in memory; `x` is not, and stays out of it.
+                loop c in 0..many { all[c] = rows[c][i] }
+                a += step
+                var x = all + last * again
+                loop j in 0..stages {
+                    // In one go each, since every one of them waits for the one before it.
+                    let y = math.fma(a, x, st[j])
+                    st[j] = math.fma(-a, y, x)
+                    x = y
+                }
+                last = x
+                all = x
+                loop c in 0..many { rows[c][i] = all[c] }
+            }
+            e.now = a
+            e.last = last
+            e.stages = st
+        }
+        at += n
+        p.left -= n
+    }
+    loop k in 0..(w + 7) / 8 {
+        let e = &p.lanes[k]
+        loop j in 0..STAGES { e.stages[j] = filter.rest(e.stages[j]) }
+        e.last = filter.rest(e.last)
+    }
+    p.dry.mix(b, s.mix)
+}
+up fn Phaser.latency(p: *Phaser) -> i64 { return 0 }
+up fn Phaser.tail(p: *Phaser) -> f64 {
+    let s = &p.dial.now
+    // A round through all of them takes the lowest tones longest.
+    let once = s.stages as f64 / (math.PI * math.max(s.from_hz as f64, 10.0))
+    return once * (3.0 + fx.rounds(math.min(math.abs(s.again) as f64, 0.95)) * 1.5) + 0.02
+}
+up fn Phaser.clear(p: *Phaser) {
+    p.dial.settle()
+    p.dry.clear()
+    p.swing = fx.Swing { }
+    p.lanes = [Eight { }; LANES]
+    p.left = 0
+    p.fresh = true
+}
+up fn Phaser.free(p: *Phaser) {
+    p.dry.free()
+    mem.destroy(p.alloc, p)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test use kit.audio.fx.laws
+test use kit.audio.mixer
+
+test "it keeps the laws" {
+    laws.hold(fn(a: mem.Allocator) -> mixer.Effect { return Phaser.new(a, Settings { hz: 3.0 }) }, laws.Laws { cut: 0.0001 })
+    laws.hold(fn(a: mem.Allocator) -> mixer.Effect { return Phaser.new(a, Settings { stages: 12, again: -0.8, form: fx.Form.Triangle }) }, laws.Laws { cut: 0.0001 })
+}
+
+test "it standing still, there is a hole for every two of its filters, and between them all is there" {
+    let p = Phaser.new(&mem.heap, Settings { stages: 4, from_hz: 1000.0, octaves: 0.0, again: 0.0 })
+    defer p.free()
+    try p.prepare(48000, block.MONO)
+    var b = block.Block.new(&mem.heap, block.MONO, 48000)
+    defer b.free(&mem.heap)
+    // Each turns by a quarter at 1,000, less below and more above: half a turn in all at about 414, and one and a half at
+    // 2,390.
+    loop part in [(414.2, 0.01), (1000.0, 0.99), (2390.0, 0.03), (20.0, 0.95)][..] {
+        var most: f32 = 0.0
+        loop turn in 0..200 {
+            loop i in 0..128 { b.row(0)[i] = math.sin((turn * 128 + i) as f64 * part.0 * math.TAU / 48000.0) as f32 }
+            p.run(&b, null)
+            if turn > 100 { most = math.max(most, b.peak()) }
+        }
+        assert(if part.1 < 0.5 { most < part.1 as f32 } else { most > part.1 as f32 })
+    }
+}

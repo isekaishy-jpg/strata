@@ -1,0 +1,194 @@
+//! Four bits a number: a quarter of 16-bit sound, and hardly any work to unpack. IMA's and Microsoft's, as WAV files hold them,
+//! in pieces that each stand alone.
+//!
+//!     let frames = adpcm.ima_frames(piece.len, channels)
+//!     adpcm.ima_read(piece, rows)                             // -> 16-bit whole numbers, a row a channel
+
+use std.math
+
+// How far a step goes, and how the four bits before it move it.
+let STEPS: [89]i16 = [
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143,
+    157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552,
+    1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487,
+    12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+]
+let TURNS: [8]i64 = [-1, -1, -1, -1, 2, 4, 6, 8]
+
+// What a step and four bits add, and the step after them: worked out once, when compiling.
+fn moves() -> [89 * 16]i32 {
+    var out: [89 * 16]i32 = [0; 89 * 16]
+    loop i in 0..89 {
+        loop n in 0..16 {
+            let s = STEPS[i] as i64
+            var d = s >> 3
+            if (n & 1) != 0 { d += s >> 2 }
+            if (n & 2) != 0 { d += s >> 1 }
+            if (n & 4) != 0 { d += s }
+            if (n & 8) != 0 { d = -d }
+            var next = i + TURNS[n & 7]
+            if next < 0 { next = 0 }
+            if next > 88 { next = 88 }
+            out[i * 16 + n] = (d * 256 + next) as i32
+        }
+    }
+    return out
+}
+let MOVES: [89 * 16]i32 = moves()
+
+fn word(b: []u8, at: i64) -> i64 { return ((b[at] as i64 | (b[at + 1] as i64) << 8) << 48) >> 48 }
+
+/// How many frames an IMA piece of so many bytes holds.
+up fn ima_frames(bytes: i64, channels: i64) -> i64 {
+    let rest = bytes - 4 * channels
+    return if rest < 0 { 0 } else { rest / (4 * channels) * 8 + 1 }
+}
+
+/// Unpacks an IMA piece of a WAV file, a row of `ima_frames` for each channel. Whatever the bytes are, it ends well.
+up fn ima_read(piece: []u8, rows: []^i16) {
+    let w = rows.len
+    let n = ima_frames(piece.len, w)
+    if n == 0 { return }
+    let (table, groups) = (MOVES[..].ptr, (n - 1) / 8)
+    loop c in 0..w {
+        var x = word(piece, c * 4)
+        var index = math.min(piece[c * 4 + 2] as i64, 88)
+        let out = rows[c]
+        out[0] = x as i16
+        var (o, at) = (1, 4 * w + 4 * c)
+        loop g in 0..groups {
+            loop b in 0..4 {
+                let two = piece.ptr[at + b] as i64
+                let m = table[index * 16 + (two & 15)] as i64
+                x = math.clamp(x + (m >> 8), -32768, 32767)
+                out[o] = x as i16
+                let k = table[(m & 255) * 16 + (two >> 4)] as i64
+                x = math.clamp(x + (k >> 8), -32768, 32767)
+                out[o + 1] = x as i16
+                index = k & 255
+                o += 2
+            }
+            at += 4 * w
+        }
+    }
+}
+
+/// Packs `ima_frames(out.len, rows.len)` frames into a piece. `index` keeps for each channel how loud it was, from one piece to
+/// the next: 0 at first.
+up fn ima_write(rows: []^i16, index: []i64, out: []u8) {
+    let w = rows.len
+    let n = ima_frames(out.len, w)
+    if n == 0 { return }
+    loop c in 0..w {
+        var x = rows[c][0] as i64
+        var at = math.clamp(index[c], 0, 88)
+        // The first piece begins at a step that fits what comes.
+        if at == 0 && n > 1 {
+            let far = math.abs(rows[c][1] as i64 - x)
+            loop at < 88 && STEPS[at] as i64 < far { at += 1 }
+        }
+        out[c * 4] = (x & 255) as u8
+        out[c * 4 + 1] = ((x >> 8) & 255) as u8
+        out[c * 4 + 2] = at as u8
+        out[c * 4 + 3] = 0
+        loop i in 1..n {
+            let want = rows[c][i] as i64 - x
+            var (s, bits, left) = (STEPS[at] as i64, 0, math.abs(want))
+            if want < 0 { bits = 8 }
+            loop b in [4, 2, 1][..] {
+                if left >= s {
+                    bits |= b
+                    left -= s
+                }
+                s >>= 1
+            }
+            let m = MOVES[at * 16 + bits] as i64
+            x = math.clamp(x + (m >> 8), -32768, 32767)
+            at = m & 255
+            let (group, k) = ((i - 1) / 8, (i - 1) % 8)
+            let to = 4 * w + group * 4 * w + 4 * c + k / 2
+            out[to] = if k % 2 == 0 { bits as u8 } else { out[to] | (bits << 4) as u8 }
+        }
+        index[c] = at
+    }
+}
+
+let TURN: [16]i64 = [230, 230, 230, 230, 307, 409, 512, 614, 768, 614, 512, 409, 307, 230, 230, 230]
+/// What the seven usual ways of Microsoft's kind take of the two numbers before, in 1/256.
+up let MS_WAYS: [7][2]i64 = [[256, 0], [512, -256], [0, 0], [192, 64], [240, 0], [460, -208], [392, -232]]
+
+/// How many frames a piece of Microsoft's kind of so many bytes holds.
+up fn ms_frames(bytes: i64, channels: i64) -> i64 {
+    let rest = bytes - 7 * channels
+    return if rest < 0 { 0 } else { rest * 2 / channels + 2 }
+}
+
+/// Unpacks a piece of Microsoft's kind, of one or two channels.
+up fn ms_read(piece: []u8, ways: [][2]i64, rows: []^i16) {
+    let w = rows.len
+    let n = ms_frames(piece.len, w)
+    if n == 0 || w > 2 { return }
+    var (step, one, two) = ([0; 2], [0; 2], [0; 2])
+    var way: [2][2]i64 = [[0; 2]; 2]
+    loop c in 0..w {
+        let which = piece[c] as i64
+        way[c] = if which < ways.len { ways[which] } else { [0; 2] }
+        step[c] = word(piece, w + 2 * c)
+        one[c] = word(piece, 3 * w + 2 * c)
+        two[c] = word(piece, 5 * w + 2 * c)
+        rows[c][0] = two[c] as i16
+        rows[c][1] = one[c] as i16
+    }
+    loop i in 0..(n - 2) * w {
+        let b = piece[7 * w + i / 2] as i64
+        let bits = if i % 2 == 0 { b >> 4 } else { b & 15 }
+        let c = i % w
+        let by = if bits >= 8 { bits - 16 } else { bits }
+        let guess = (one[c] * way[c][0] + two[c] * way[c][1]) >> 8
+        let x = math.clamp(guess + by * step[c], -32768, 32767)
+        two[c] = one[c]
+        one[c] = x
+        // Held within what a file can say, so that nothing it says runs away.
+        step[c] = math.clamp(TURN[bits] * step[c] / 256, 16, 1 << 30)
+        rows[c][2 + i / w] = x as i16
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test "packed and unpacked, a tone is within what four bits can do" {
+    loop w in [1, 2, 3][..] {
+        var room: [6][505]i16 = [[0; 505]; 6]
+        var (from, to) = ([room[0][..].ptr; 3], [room[3][..].ptr; 3])
+        loop c in 0..3 {
+            from[c] = room[c][..].ptr
+            to[c] = room[c + 3][..].ptr
+        }
+        var (index, piece) = ([0; 3], [0 as u8; 256 * 3])
+        let long = 256 * w
+        assert(ima_frames(long, w) == 505)
+        loop turn in 0..5 {
+            loop c in 0..w { loop i in 0..505 { room[c][i] = (math.sin((turn * 505 + i) as f64 * 0.05 * (c + 1) as f64) * 12000.0) as i16 } }
+            ima_write(from[0..w], index[0..w], piece[0..long])
+            ima_read(piece[0..long], to[0..w])
+            var wrong = 0.0
+            loop c in 0..w { loop i in 0..505 { wrong += math.pow((room[c][i] as i64 - room[c + 3][i] as i64) as f64, 2.0) } }
+            assert(math.sqrt(wrong / (505 * w) as f64) < 260.0)
+        }
+    }
+}
+
+test "any bytes at all are unpacked without harm" {
+    var (seed, piece, room) = (9 as u32, [0 as u8; 300], [[0 as i16; 700]; 2])
+    var rows = [room[0][..].ptr, room[1][..].ptr]
+    loop turn in 0..3000 {
+        loop i in 0..300 {
+            seed = seed *% 1664525 +% 1013904223
+            piece[i] = (seed >> 20) as u8
+        }
+        let w = 1 + turn % 2
+        ima_read(piece[0..turn % 300], rows[0..w])
+        ms_read(piece[0..turn % 300], MS_WAYS[..], rows[0..w])
+    }
+}

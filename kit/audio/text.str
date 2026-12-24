@@ -1,0 +1,601 @@
+//! Settings as words, for files that people write: any record or choice, by the names of its fields and without a line of code
+//! for it.
+//!
+//!     compressor { above -18 dB ratio 3 attack 10 ms release 200 ms }
+//!     fade { start 0.01 end 0.3 }
+//!     reverse
+//!
+//!     let all = [Edit.Fade(Fade { }), Edit.Reverse]            // one of each, as it is when nothing is said
+//!     let e = try text.read(&words, all[..], alloc)            // the next of them
+//!     text.write(&out, &e, all[..])                            // what is not as in `all`
+//!
+//! A name is written small, with `_` or without. A number may have a unit: `dB` makes a factor of it, `ms` and `s` seconds, `st` of semitones a ratio of pitches,
+//! `Hz` and `kHz` hertz, `%` a hundredth. A row is `[a b c]`, a text stands in quotes unless it is one word, what may be
+//! missing is `none`, and `#` begins a remark. Lines mean nothing in between, nor do `,` and `;`. A choice that holds several
+//! records has one pair of braces for all of them. What is written is the same every time, and gives the same bits when it is
+//! read.
+
+use std.math
+use std.mem
+use std.num
+use std.reflect
+use std.vec
+
+up type What =
+    /// No such name here.
+    | NoName
+    /// A number, a word, a bracket is missing here, or is one too many.
+    | NotHere
+    /// A number that does not fit there.
+    | NoFit
+    /// A name that stands for something already.
+    | Twice
+    /// It would lead back to where it comes from.
+    | Circle
+    /// It is as it should be, but whoever was to do it could not.
+    | Failed
+
+/// What is wrong with a text, and where.
+up type Wrong = {
+    line: i64,
+    /// The word itself, out of the text that was read; empty at its end.
+    word: str,
+    what: What,
+    /// What was being read: its names are what would do.
+    of: ?*reflect.TypeInfo,
+    /// Whose names would do too.
+    also: ?*reflect.TypeInfo = null,
+}
+fn whole(out: *vec.Vec[u8], x: i64) {
+    var (digits, n, left) = ([0 as u8; 20], 0, x)
+    if x < 0 { out.push('-') }
+    loop {
+        digits[n] = (math.abs(left % 10) + 48) as u8
+        n += 1
+        left /= 10
+        if left == 0 { break }
+    }
+    loop k in 0..n { out.push(digits[n - 1 - k]) }
+}
+
+fn small(c: u8) -> u8 { return if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+// A name as it is written: `LowShelf` as `low_shelf`, and `end_` as `end`.
+fn name(out: *vec.Vec[u8], s: str) {
+    loop i in 0..s.len {
+        let c = s[i]
+        if c == '_' && i == s.len - 1 { return }
+        if i > 0 && c >= 'A' && c <= 'Z' && s[i - 1] != '_' && !(s[i - 1] >= 'A' && s[i - 1] <= 'Z') { out.push('_') }
+        out.push(small(c))
+    }
+}
+/// A line for people: `line 3: there is no "treshold"; it can be: above, ratio, ...`.
+up fn Wrong.text(w: Wrong, alloc: mem.Allocator) -> str {
+    var out = vec.Vec.new[u8](alloc)
+    defer out.free()
+    let say = fn(out: *vec.Vec[u8], s: str) { out.extend(^s[..]) }
+    say(&out, "line ")
+    whole(&out, w.line)
+    say(&out, match w.what { NoName => ": there is no \"" NoFit => ": out of range: \"" Twice => ": there already is a \"" Circle => ": this would go round in a circle: \"" Failed => ": this could not be done: \"" NotHere => if w.word.len > 0 { ": not expected here: \"" } else { ": something is missing at the end" } })
+    if w.word.len > 0 || w.what != What.NotHere {
+        say(&out, w.word)
+        say(&out, "\"")
+    }
+    var n = 0
+    loop i in 0..2 {
+        let of = if i == 0 { w.also } else { w.of }
+        if of == null { continue }
+        loop k in 0..of.fields.len + of.variants.len {
+            say(&out, if n == 0 { "; it can be: " } else { ", " })
+            name(&out, if k < of.fields.len { of.fields[k].name } else { of.variants[k - of.fields.len].name })
+            n += 1
+        }
+    }
+    let kept = mem.alloc_array[u8](alloc, out.len)
+    mem.copy_bytes(kept, out.slice().ptr, out.len)
+    return kept[0..out.len] as str
+}
+
+// ---------------------------------------------------------------------------
+// Words
+
+/// A text that is being read, word by word.
+up type Words = { text: str, at: i64 = 0, line: i64 = 1 }
+
+fn Words.skip(w: *Words) {
+    loop w.at < w.text.len {
+        let c = w.text[w.at]
+        if c == '\n' { w.line += 1 }
+        if c == '#' {
+            loop w.at < w.text.len && w.text[w.at] != '\n' { w.at += 1 }
+            continue
+        }
+        if c > 32 && c != ',' && c != ';' { return }
+        w.at += 1
+    }
+}
+fn letter(c: u8) -> bool { return c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c >= 128 }
+// Whether a text can stand without quotes.
+fn plain(s: str) -> bool {
+    if s.len == 0 || s[0] >= '0' && s[0] <= '9' || s == "none" { return false }
+    loop c in ^s[..] { if !letter(c) { return false } }
+    return true
+}
+/// The next word, or bracket, or text in quotes with its quotes, without going past it. Empty at the end.
+up fn Words.look(w: *Words) -> str {
+    w.skip()
+    let from = w.at
+    if from >= w.text.len { return "" }
+    var to = from + 1
+    let c = w.text[from]
+    if c == '"' {
+        loop to < w.text.len && w.text[to] != '"' { to += if w.text[to] == '\\' && to + 1 < w.text.len { 2 } else { 1 } }
+        return w.text[from..if to < w.text.len { to + 1 } else { to }]
+    }
+    let number = c == '-' || c == '+' || c == '.' || c >= '0' && c <= '9'
+    if number {
+        // Up to its unit, if that is written close to it.
+        loop to < w.text.len {
+            let d = w.text[to]
+            let power = (d == 'e' || d == 'E') && to + 1 < w.text.len && (w.text[to + 1] == '-' || w.text[to + 1] == '+' || w.text[to + 1] >= '0' && w.text[to + 1] <= '9')
+            if power {
+                to += 2
+            } else if d == '.' && !(to + 1 < w.text.len && w.text[to + 1] == '.') || d >= '0' && d <= '9' {
+                to += 1
+            } else {
+                break
+            }
+        }
+        // "-inf", or a name that begins with a digit.
+        if to == from + 1 && !(c >= '0' && c <= '9') { loop to < w.text.len && letter(w.text[to]) { to += 1 } }
+        return w.text[from..to]
+    }
+    if letter(c) { loop to < w.text.len && letter(w.text[to]) { to += 1 } }
+    return w.text[from..to]
+}
+/// The next word, and past it.
+up fn Words.next(w: *Words) -> str {
+    let x = w.look()
+    w.at += x.len
+    return x
+}
+/// Says that this is wrong at the line where the reading is.
+up fn Words.wrong(w: *Words, word: str, what: What, of: ?*reflect.TypeInfo) -> Wrong { return Wrong { line: w.line, word, what, of } }
+/// Past `word`, if it is the next.
+up fn Words.pass(w: *Words, word: str) -> bool {
+    if w.look() != word { return false }
+    w.at += word.len
+    return true
+}
+
+/// Whether two names are the same, `LowShelf` being `low_shelf`.
+up fn same(a: str, b: str) -> bool {
+    var (i, j) = (0, 0)
+    loop {
+        loop i < a.len && a[i] == '_' { i += 1 }
+        loop j < b.len && b[j] == '_' { j += 1 }
+        if i == a.len || j == b.len { return i == a.len && j == b.len }
+        if small(a[i]) != small(b[j]) { return false }
+        i += 1
+        j += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reading
+
+/// A number with its unit, and past it.
+up fn Words.number(w: *Words) -> f64 ! Wrong {
+    let word = w.next()
+    var x = num.parse_f64(word) catch { return err(w.wrong(word, What.NotHere, null)) }
+    let unit = w.look()
+    let known = match unit {
+        "dB" => {
+            x = math.pow(10.0, x / 20.0)
+            true
+        }
+        "ms" => {
+            x /= 1000.0
+            true
+        }
+        "st" => {
+            x = math.exp2(x / 12.0)
+            true
+        }
+        "kHz" => {
+            x *= 1000.0
+            true
+        }
+        "%" => {
+            x /= 100.0
+            true
+        }
+        "s" => true
+        "Hz" => true
+        _ => false
+    }
+    if known { w.at += unit.len }
+    return ok(x)
+}
+
+/// A text, in quotes or a single word without, and past it. It comes from `alloc`.
+up fn Words.name(w: *Words, alloc: mem.Allocator) -> str ! Wrong {
+    let word = w.look()
+    let quoted = word.len >= 2 && word[0] == '"' && word[word.len - 1] == '"'
+    if !quoted && !plain(word) { return err(w.wrong(word, What.NotHere, null)) }
+    w.at += word.len
+    let room = mem.alloc_array[u8](alloc, word.len)
+    var (i, n) = (if quoted { 1 } else { 0 }, 0)
+    let end = if quoted { word.len - 1 } else { word.len }
+    loop i < end {
+        let slash = quoted && word[i] == '\\'
+        if slash { i += 1 }
+        room[n] = if slash && word[i] == 'n' { '\n' } else { word[i] }
+        n += 1
+        i += 1
+    }
+    return ok(room[0..n] as str)
+}
+
+fn place(p: *u8, by: i64) -> *u8 { return (p as i64 + by) as *u8 }
+fn put_whole(p: *u8, size: i64, x: i64) {
+    match size {
+        1 => { p.* = (x & 0xFF) as u8 }
+        2 => { (p as *u16).* = (x & 0xFFFF) as u16 }
+        4 => { (p as *u32).* = (x & 0xFFFFFFFF) as u32 }
+        _ => { (p as *i64).* = x }
+    }
+}
+
+// Whether a choice's kind holds two records or more, and nothing else.
+fn several(v: *reflect.Variant) -> bool {
+    loop k in 0..v.fields.len { if v.fields[k].info.kind != reflect.Kind.Record { return false } }
+    return v.fields.len > 1
+}
+
+snode reading {
+    // The fields of `of`, or of the records that a kind of a choice holds.
+    fn fields(w: *Words, p: *u8, of: *reflect.TypeInfo, kind: ?*reflect.Variant, alloc: mem.Allocator) -> void ! Wrong {
+        if !w.pass("{") { return err(w.wrong(w.look(), What.NotHere, null)) }
+        loop !w.pass("}") {
+            let word = w.next()
+            var found = false
+            loop r in 0..if kind != null { kind.fields.len } else { 1 } {
+                let (info, from) = if kind != null { (kind.fields[r].info, kind.fields[r].offset) } else { (of, 0) }
+                loop k in 0..info.fields.len {
+                    let f = &info.fields[k]
+                    if found || !same(f.name, word) { continue }
+                    found = true
+                    try value(w, place(p, from + f.offset), f.info, alloc)
+                }
+            }
+            if !found { return err(w.wrong(word, if word.len > 0 { What.NoName } else { What.NotHere }, if kind != null { kind.fields[0].info } else { of })) }
+        }
+        return ok()
+    }
+
+    // Reads into what is there already: what is not said stays.
+    fn value(w: *Words, p: *u8, of: *reflect.TypeInfo, alloc: mem.Allocator) -> void ! Wrong {
+        let word = w.look()
+        if of == type_info(str) {
+            (p as *str).* = try w.name(alloc)
+            return ok()
+        }
+        match of.kind {
+            Bool => {
+                if word != "true" && word != "false" { return err(w.wrong(word, What.NotHere, null)) }
+                w.at += word.len
+                p.* = if word == "true" { 1 } else { 0 }
+            }
+            Float => {
+                let x = try w.number()
+                if of.size == 4 { (p as *f32).* = x as f32 } else { (p as *f64).* = x }
+            }
+            Int | Uint => {
+                let x = try w.number()
+                let bits = of.size * 8 - (if of.kind == reflect.Kind.Int { 1 } else { 0 })
+                let most = math.exp2(math.min(bits, 63) as f64)
+                if x != math.floor(x) || !(x < most) || x < (if of.kind == reflect.Kind.Int { -most } else { 0.0 }) { return err(w.wrong(word, What.NoFit, null)) }
+                put_whole(p, of.size, x as i64)
+            }
+            Record => { return fields(w, p, of, null, alloc) }
+            Array => {
+                let e = of.elem
+                if e == null || !w.pass("[") { return err(w.wrong(word, What.NotHere, null)) }
+                var i = 0
+                loop !w.pass("]") {
+                    if i == of.len { return err(w.wrong(w.look(), What.NotHere, null)) }
+                    try value(w, place(p, i * e.size), e, alloc)
+                    i += 1
+                }
+            }
+            Optional => {
+                let e = of.elem
+                if e == null || of.flag_at < 0 { return err(w.wrong(word, What.NotHere, null)) }
+                if w.pass("none") {
+                    place(p, of.flag_at).* = 0
+                    return ok()
+                }
+                if place(p, of.flag_at).* == 0 { mem.zero_bytes(p as ^u8, e.size) }
+                try value(w, p, e, alloc)
+                place(p, of.flag_at).* = 1
+            }
+            Choice => {
+                var found = -1
+                loop k in 0..of.variants.len { if same(of.variants[k].name, word) { found = k } }
+                if found < 0 { return err(w.wrong(word, if word.len > 0 { What.NoName } else { What.NotHere }, of)) }
+                w.at += word.len
+                let v = &of.variants[found]
+                // Another one than is there has nothing said before.
+                let now = reflect.Any { ptr: p, info: of }.variant()
+                if now == null || now.tag != v.tag {
+                    mem.zero_bytes(p as ^u8, of.size)
+                    put_whole(p, of.tag_size, v.tag)
+                }
+                if several(v) { return fields(w, p, of, v, alloc) }
+                loop k in 0..v.fields.len { try value(w, place(p, v.fields[k].offset), v.fields[k].info, alloc) }
+            }
+            _ => { return err(w.wrong(word, What.NotHere, of)) }
+        }
+        return ok()
+    }
+}
+
+/// Reads the fields of a record, `{ ... }`, into `into`: what is not said stays as it is. Texts in it come from
+/// `alloc`.
+up fn read_into[T](w: *Words, into: *T, alloc: mem.Allocator) -> void ! Wrong { return value(w, into as *u8, type_info(T), alloc) }
+
+/// Reads a choice: its name, and what it holds. `all` has one of each kind, from which it begins.
+up fn read[T](w: *Words, all: []T, alloc: mem.Allocator) -> T ! Wrong {
+    let (word, of) = (w.look(), type_info(T))
+    loop k in 0..all.len {
+        let v = reflect.of(&all[k]).variant()
+        if v == null || !same(v.name, word) { continue }
+        var x = all[k]
+        try value(w, (&x) as *u8, of, alloc)
+        return ok(x)
+    }
+    return err(w.wrong(word, if word.len > 0 { What.NoName } else { What.NotHere }, of))
+}
+
+// ---------------------------------------------------------------------------
+// Writing
+
+/// Writes a text as `Words.name` reads it.
+up fn write_name(out: *vec.Vec[u8], s: str) {
+    if plain(s) {
+        out.extend(^s[..])
+        return
+    }
+    out.push('"')
+    loop c in ^s[..] {
+        if c == '"' || c == '\\' { out.push('\\') }
+        if c == '\n' {
+            out.push('\\')
+            out.push('n')
+        } else {
+            out.push(c)
+        }
+    }
+    out.push('"')
+}
+
+snode writing {
+    fn alike(a: reflect.Any, b: reflect.Any) -> bool {
+        let text = a.text()
+        if text != null {
+            let other = b.text()
+            return other != null && other == text
+        }
+        let (x, y) = (a.float(), b.float())
+        // By bits, so that -0.0 is written.
+        if x != null && y != null { return x == y && (x != 0.0 || 1.0 / x == 1.0 / y) }
+        let (i, j) = (a.int(), b.int())
+        if i != null && j != null { return i == j }
+        match a.info.kind {
+            Record => {
+                loop k in 0..a.info.fields.len { if !alike(a.field(&a.info.fields[k]), b.field(&a.info.fields[k])) { return false } }
+            }
+            Array => {
+                loop k in 0..a.len() {
+                    let (p, q) = (a.element(k), b.element(k))
+                    if p != null && q != null && !alike(p, q) { return false }
+                }
+            }
+            Optional => {
+                let (p, q) = (a.target(), b.target())
+                if p == null || q == null { return p == null && q == null }
+                return alike(p, q)
+            }
+            Choice => {
+                let (p, q) = (a.variant(), b.variant())
+                if p == null || q == null || p.tag != q.tag { return false }
+                loop k in 0..p.fields.len { if !alike(a.field(&p.fields[k]), b.field(&p.fields[k])) { return false } }
+            }
+            _ => { return false }
+        }
+        return true
+    }
+
+    fn put_fields(out: *vec.Vec[u8], a: reflect.Any, usual: ?reflect.Any) {
+        loop k in 0..a.info.fields.len {
+            let f = &a.info.fields[k]
+            let u: ?reflect.Any = if usual != null { usual.field(f) } else { null }
+            if u != null && alike(a.field(f), u) { continue }
+            out.push(' ')
+            name(out, f.name)
+            out.push(' ')
+            put(out, a.field(f), u)
+        }
+    }
+
+    fn put(out: *vec.Vec[u8], a: reflect.Any, usual: ?reflect.Any) {
+        let text = a.text()
+        if text != null {
+            write_name(out, text)
+            return
+        }
+        var buf: [330]u8 = [0; 330]
+        match a.info.kind {
+            Bool => { out.extend(^(if a.ptr.* != 0 { "true" } else { "false" })[..]) }
+            Float => { out.extend(^(if a.info.size == 4 { num.format_f32((a.ptr as *f32).*, buf[..]) } else { num.format_f64((a.ptr as *f64).*, buf[..]) })[..]) }
+            Int | Uint => {
+                let x = a.int()
+                if x != null { whole(out, x) }
+            }
+            Record => {
+                out.push('{')
+                put_fields(out, a, usual)
+                out.extend(^" }"[..])
+            }
+            Array => {
+                out.push('[')
+                loop k in 0..a.len() {
+                    if k > 0 { out.push(' ') }
+                    let e = a.element(k)
+                    let u: ?reflect.Any = if usual != null { usual.element(k) } else { null }
+                    if e != null { put(out, e, u) }
+                }
+                out.push(']')
+            }
+            Optional => {
+                let t = a.target()
+                if t == null { out.extend(^"none"[..]) } else { put(out, t, null) }
+            }
+            Choice => {
+                let v = a.variant()
+                if v == null { return }
+                name(out, v.name)
+                var u: ?reflect.Variant = null
+                if usual != null {
+                    let q = usual.variant()
+                    if q != null && q.tag == v.tag { u = q.* }
+                }
+                if several(v) {
+                    out.extend(^" {"[..])
+                    loop k in 0..v.fields.len { put_fields(out, a.field(&v.fields[k]), if usual != null && u != null { usual.field(&v.fields[k]) } else { null }) }
+                    out.extend(^" }"[..])
+                    return
+                }
+                loop k in 0..v.fields.len {
+                    let f = &v.fields[k]
+                    out.push(' ')
+                    put(out, a.field(f), if usual != null && u != null { usual.field(f) } else { null })
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Writes a record's fields, but for those that are as in `usual`.
+up fn write_from[T](out: *vec.Vec[u8], x: *T, usual: *T) { put(out, reflect.of(x), reflect.of(usual)) }
+/// Writes a choice by its name, and of what it holds that which is not as in its own of `all`.
+up fn write[T](out: *vec.Vec[u8], x: *T, all: []T) {
+    let v = reflect.of(x).variant()
+    loop k in 0..all.len {
+        let u = reflect.of(&all[k]).variant()
+        if u != null && v != null && u.tag == v.tag {
+            put(out, reflect.of(x), reflect.of(&all[k]))
+            return
+        }
+    }
+    put(out, reflect.of(x), null)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test use kit.audio.filter
+test use kit.audio.fx.compressor
+test use kit.audio.fx.dynamic
+test use kit.audio.fx.echo
+
+test type Side = | Left | FarRight
+test type Whole = { level: f32 = 0.5, end_: f64 = 2.0, many: i32 = 3, on: bool = true, side: Side = Side.Left, maybe: ?f64 = null, row: [3]f32 = [1.0; 3], word: str = "a" }
+test type Thing =
+    | Plain
+    | Gain(f32)
+    | Pair(f32, i64)
+    | Whole(Whole)
+
+test "words are read as they are meant, and written the same" {
+    var arena = mem.Arena.pages(65536)
+    defer arena.destroy()
+    let all = [Thing.Plain, Thing.Gain(1.0), Thing.Pair(1.0, 2), Thing.Whole(Whole { })]
+    let text = "plain gain -6 dB  # a remark { \n pair 25%, 7; whole { end 250ms many -4 on false side far_right maybe 2.5 row [0.5 2 kHz] word \"x \\\"y\\\"\" }\nWhole{Level 1e-3}"
+    var w = Words { text }
+    assert((try read(&w, all[..], &arena)) == Thing.Plain)
+    let g = try read(&w, all[..], &arena)
+    match g { Gain(x) => { assert(math.abs(x - 0.5011872) < 1e-6) } _ => { assert(false) } }
+    let p = try read(&w, all[..], &arena)
+    match p {
+        Pair(x, n) => { assert(x == 0.25 && n == 7) }
+        _ => { assert(false) }
+    }
+    let h = try read(&w, all[..], &arena)
+    match h {
+        Whole(x) => {
+            assert(x.level == 0.5 && x.end_ == 0.25 && x.many == -4 && !x.on && x.side == Side.FarRight && x.word == "x \"y\"")
+            let maybe = x.maybe
+            assert(maybe != null && maybe == 2.5 && x.row[0] == 0.5 && x.row[1] == 2000.0 && x.row[2] == 1.0)
+        }
+        _ => { assert(false) }
+    }
+    let last = try read(&w, all[..], &arena)
+    assert(w.look() == "")
+    var out = vec.Vec.new[u8](&arena)
+    loop x in [g, p, h, last][..] {
+        write(&out, &x, all[..])
+        out.push('\n')
+    }
+    let made = out.slice() as str
+    assert(made == "gain 0.5011872\npair 0.25 7\nwhole { end 0.25 many -4 on false side far_right maybe 2.5 row [0.5 2000 1] word \"x \\\"y\\\"\" }\nwhole { level 0.001 }\n")
+    var again = Words { text: made }
+    loop x in [g, p, h, last][..] { assert((try read(&again, all[..], &arena)) == x) }
+}
+
+test "effects' settings go through words and back to the same bits" {
+    var arena = mem.Arena.pages(65536)
+    defer arena.destroy()
+    var out = vec.Vec.new[u8](&arena)
+    var c = compressor.Settings { above: 0.1234567, ratio: 7.3, apart: true }
+    c.ear = filter.Band { shape: filter.Shape.HighPass, hz: 123.4, slope: 24 }
+    write_from(&out, &c, &compressor.Settings { })
+    let s = dynamic.sibilants()
+    write_from(&out, &s, &dynamic.Settings { })
+    let e = echo.Settings { seconds: 0.1 }
+    write_from(&out, &e, &echo.Settings { })
+    var w = Words { text: out.slice() as str }
+    var c2 = compressor.Settings { }
+    var s2 = dynamic.Settings { }
+    var e2 = echo.Settings { }
+    try read_into(&w, &c2, &arena)
+    try read_into(&w, &s2, &arena)
+    try read_into(&w, &e2, &arena)
+    assert(c2 == c && s2 == s && e2 == e && w.look() == "")
+}
+
+test "what is wrong is told by its line, with what would do" {
+    var arena = mem.Arena.pages(65536)
+    defer arena.destroy()
+    let all = [Thing.Plain, Thing.Gain(1.0), Thing.Pair(1.0, 2), Thing.Whole(Whole { })]
+    loop pair in [
+        ["\n\nplane", "line 3: there is no \"plane\"; it can be: plain, gain, pair, whole"],
+        ["whole {\n lebel 1 }", "line 2: there is no \"lebel\"; it can be: level, end, many, on, side, maybe, row, word"],
+        ["whole { side up }", "line 1: there is no \"up\"; it can be: left, far_right"],
+        ["gain loud", "line 1: not expected here: \"loud\""],
+        ["whole { many 2.5 }", "line 1: out of range: \"2.5\""],
+        ["whole { many 5000000000 }", "line 1: out of range: \"5000000000\""],
+        ["whole { row [1 2 3 4] }", "line 1: not expected here: \"4\""],
+        ["whole { level 1", "line 1: something is missing at the end; it can be: level, end, many, on, side, maybe, row, word"],
+        ["whole { word \"a }", "line 1: not expected here: \"\"a }\""],
+        ["pair 1", "line 1: something is missing at the end"],
+    ][..] {
+        var w = Words { text: pair[0] }
+        let _ = read(&w, all[..], &arena) catch |e| {
+            assert(e.text(&arena) == pair[1])
+            continue
+        }
+        assert(false)
+    }
+}

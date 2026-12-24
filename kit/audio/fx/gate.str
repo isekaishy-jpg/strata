@@ -1,0 +1,170 @@
+//! Lets through only what is loud enough: a `mixer.Effect`. With a `ratio` it is an expander, which only pushes what is quiet
+//! further down.
+//!
+//!     let g = gate.Gate.new(alloc, gate.Settings { open: units.db(-38.0), close: units.db(-44.0) }, 0.002)
+//!     try microphone.insert(g, -1)
+//!
+//! It opens above `open` and closes below `close`, so that a sound that lies about there does not flutter.
+
+use std.math
+use std.mem
+use kit.audio.block
+use kit.audio.delay
+use kit.audio.filter
+use kit.audio.fx
+use kit.audio.param
+use kit.audio.units
+
+up type Settings = {
+    /// How loud a sound has to be to open it, and how quiet to close it, as gains.
+    open: f32 = 0.01,
+    close: f32 = 0.005,
+    /// While it is closed, for each decibel below `open` so many less come out. As it stands all goes down by `most`.
+    ratio: f32 = 1e6,
+    /// By how many decibels it goes down when it is closed.
+    most: f32 = 80.0,
+    /// How soon it is 63% of the way open, in seconds, and closed.
+    attack: f32 = 0.001,
+    release: f32 = 0.1,
+    /// How long it stays open when the sound has gone.
+    hold: f32 = 0.05,
+    /// What it hears of the sound it goes by. As it stands, all.
+    ear: filter.Band = filter.Band { },
+}
+
+up type Gate = {
+    alloc: mem.Allocator,
+    dial: param.Dial[Settings],
+    /// The least gain of the last block, for whoever draws it.
+    held: fx.Shown,
+    ahead: f64,
+    frames: i64,
+    later: delay.Later,
+    side: block.Block,
+    ear: filter.Filter,
+    follow: filter.Follow,
+    open: bool,
+    wait: i64,
+    // By how many decibels it is down.
+    now: f32,
+}
+
+/// `ahead` is how many seconds it hears a sound before that comes out, 0.0 to 0.02: with a few thousandths no beginning is cut.
+/// By so much all is later, for good.
+up fn Gate.new(alloc: mem.Allocator, how: Settings, ahead: f64) -> *Gate {
+    let g = mem.create[Gate](alloc)
+    g.* = Gate {
+        alloc, dial: param.Dial.at(how), held: fx.Shown { }, ahead: math.clamp(ahead, 0.0, 0.02), frames: 0, later: delay.Later.new(alloc, block.MONO, 0),
+        side: block.Block.new(alloc, block.MONO, 48000), ear: filter.Filter { }, follow: filter.Follow { }, open: false, wait: 0, now: 200.0,
+    }
+    return g
+}
+up fn Gate.prepare(g: *Gate, rate: i64, layout: block.Layout) -> void ! block.Err {
+    g.frames = math.round(g.ahead * rate as f64) as i64
+    g.later.free()
+    g.later = delay.Later.new(g.alloc, layout, g.frames)
+    g.side.free(g.alloc)
+    g.side = block.Block.new(g.alloc, layout, rate)
+    return ok()
+}
+up fn Gate.run(g: *Gate, b: *block.Block, key: ?*block.Block) {
+    let _ = g.dial.next(b.frames as f64 / b.rate as f64)
+    let s = &g.dial.now
+    let (n, w) = (b.frames, b.layout.channels)
+    let from: *block.Block = if key != null { key } else { b }
+    g.side.frames = n
+    g.side.silent = from.silent
+    loop k in 0..w { mem.copy_bytes(g.side.rows[k] as ^u8, from.rows[k] as ^u8, n * 4) }
+    g.ear.run(&g.side, s.ear)
+    var row: [block.FRAMES]f32 = [0.0; block.FRAMES]
+    // Up at once, and down slowly enough that a low tone does not close it between two of its tops.
+    g.follow.run(&g.side, filter.Follows { attack: 0.0, release: 0.01 }, row[..])
+    units.row_to_db(row[0..n])
+    let (open, close) = (units.to_db(s.open as f64) as f32, units.to_db(math.min(s.close, s.open) as f64) as f32)
+    let (ratio, most) = (math.max(s.ratio, 1.0) - 1.0, math.clamp(s.most, 0.0, 200.0))
+    let step = 1.0 / b.rate as f64
+    let (attack, release) = (filter.part_of(s.attack as f64, step), filter.part_of(s.release as f64, step))
+    let hold = (math.max(s.hold, 0.0) as f64 * b.rate as f64) as i64
+    var (is, wait, now) = (g.open, g.wait, math.min(g.now, most))
+    loop i in 0..n {
+        let x = row[i]
+        if x >= open {
+            is = true
+            wait = hold
+        } else if x < close {
+            if wait > 0 { wait -= 1 } else { is = false }
+        }
+        let to = if is { 0.0 as f32 } else { math.clamp((open - x) * ratio, 0.0, most) }
+        now += (to - now) * (if to < now { attack } else { release })
+        row[i] = -now
+    }
+    g.open = is
+    g.wait = wait
+    g.now = if now < 1e-4 { 0.0 } else { now }
+    units.row_from_db(row[0..n])
+    if g.now == 0.0 && is { loop i in 0..n { if row[i] > 0.99998 { row[i] = 1.0 } } }
+    var least: f32 = 1.0
+    loop i in 0..n { least = math.min(least, row[i]) }
+    g.held.put(least)
+    g.later.run(b)
+    if b.silent { return }
+    loop k in 0..w {
+        let to = b.row(k)
+        loop i in 0..n { to[i] *= row[i] }
+    }
+}
+up fn Gate.latency(g: *Gate) -> i64 { return g.frames }
+up fn Gate.tail(g: *Gate) -> f64 { return 0.0 }
+up fn Gate.clear(g: *Gate) {
+    g.dial.settle()
+    g.later.clear()
+    g.ear.reset()
+    g.follow = filter.Follow { }
+    g.open = false
+    g.wait = 0
+    g.now = 200.0
+}
+up fn Gate.free(g: *Gate) {
+    g.later.free()
+    g.side.free(g.alloc)
+    mem.destroy(g.alloc, g)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test use kit.audio.fx.laws
+test use kit.audio.mixer
+
+test "it keeps the laws" {
+    laws.hold(fn(a: mem.Allocator) -> mixer.Effect { return Gate.new(a, Settings { open: 0.2, close: 0.1 }, 0.0) }, laws.Laws { cut: 0.00002 })
+    laws.hold(fn(a: mem.Allocator) -> mixer.Effect { return Gate.new(a, Settings { open: 0.2, close: 0.1, ratio: 2.0 }, 0.003) }, laws.Laws { key: true, cut: 0.00002 })
+}
+
+test "loud goes through with its bits, quiet does not, and between it stays as it was" {
+    let g = Gate.new(&mem.heap, Settings { open: units.db(-20.0), close: units.db(-30.0), hold: 0.01, release: 0.01 }, 0.0)
+    defer g.free()
+    try g.prepare(48000, block.MONO)
+    var b = block.Block.new(&mem.heap, block.MONO, 48000)
+    defer b.free(&mem.heap)
+    var at = 0
+    // Each for a quarter of a second: how loud it is, and whether that comes out.
+    loop part in [(-25.0, false), (-10.0, true), (-25.0, true), (-40.0, false), (-25.0, false), (-19.0, true)][..] {
+        let x = units.db(part.0)
+        var most: f32 = 0.0
+        loop turn in 0..100 {
+            var was: [128]f32 = [0.0; 128]
+            loop i in 0..128 {
+                was[i] = math.sin((at + i) as f64 * 0.3) as f32 * x
+                b.row(0)[i] = was[i]
+            }
+            at += 128
+            g.run(&b, null)
+            if turn > 60 {
+                most = math.max(most, b.peak())
+                if part.1 { loop i in 0..128 { assert(b.look(0)[i] == was[i]) } }
+            }
+        }
+        assert(part.1 || most < x * 0.0002)
+    }
+}

@@ -1,0 +1,452 @@
+//! All sounds of a folder, by name.
+//!
+//!     let sounds = try bank.Bank.open(alloc, "sounds", bank.Setup { readers, mixer: m })
+//!     defer sounds.free()
+//!     let door = sounds.get("house/door")                     // sounds/house/door.wav, or whatever kind it is
+//!     if door != null { let _ = m.play(door, mixer.Play { }) }
+//!     var step = vary.of(sounds.like("steps/stone_*"), 1)
+//!     ...
+//!     let _ = sounds.look()                                   // once a second, say, while one works on them
+//!
+//! A name is the file's path within the folder, with `/`, without what follows the last dot. With `Setup.readers` the files are
+//! loaded behind the program's back, and what is asked for before it is there is waited for; without, `open` returns when all
+//! are there.
+//!
+//! What cannot be read is no reason not to open the others: `failures` tells of it.
+//!
+//! A `*Sound` from here is good as long as the bank is, also when its file is read anew.
+//!
+//! One thread uses it, and any thread the sounds.
+
+use std.fmt
+use std.fs
+use std.mem
+use std.str as text
+use std.time
+use std.vec
+use kit.audio.block
+use kit.audio.codec
+use kit.audio.codec.any
+use kit.audio.codec.wav
+use kit.audio.mixer
+use kit.audio.sound
+use kit.audio.stream
+
+up type Setup = {
+    /// How each is loaded.
+    load: sound.Load = sound.Load { },
+    /// Whose threads load them.
+    readers: ?*stream.Readers = null,
+    /// Who plays them, so that voices go on when a file is read anew, and are ended before the bank is freed. It has to be
+    /// there longer than the bank.
+    mixer: ?*mixer.Mixer = null,
+}
+
+/// A file that could not be read.
+up type Failure = { path: str, why: block.Err }
+
+type Item = {
+    name: str,
+    // Empty for one that was added.
+    path: str,
+    // `null` until it was read once.
+    sound: ?*sound.Sound,
+    loading: ?*stream.Loading,
+    why: ?block.Err,
+    // When the file was written that it is of.
+    written: i64,
+}
+
+up type Bank = {
+    alloc: mem.Allocator,
+    folder: str,
+    how: Setup,
+    // By name.
+    items: vec.Vec[*Item],
+    // What changed sounds were, as long as a voice has them.
+    old: vec.Vec[*sound.Sound],
+    // Names, and lists that were given out.
+    words: mem.Arena,
+    failed: vec.Vec[Failure],
+}
+
+// Where a name is, or would be.
+fn Bank.place(b: *Bank, name: str) -> (i64, bool) {
+    let all = b.items.slice()
+    var (low, high) = (0, all.len)
+    loop low < high {
+        let mid = (low + high) / 2
+        if text.compare(all[mid].name, name) < 0 { low = mid + 1 } else { high = mid }
+    }
+    return (low, low < all.len && all[low].name == name)
+}
+
+// What was read takes its place, or why it could not be.
+fn Bank.settle(b: *Bank, x: *Item, s: sound.Sound) {
+    x.why = null
+    let now = x.sound
+    let p = mem.create[sound.Sound](b.alloc)
+    p.* = s
+    if now == null {
+        x.sound = p
+        return
+    }
+    let m = b.how.mixer
+    if m != null {
+        m.renew(now, s, p)
+    } else {
+        p.* = now.*
+        now.* = s
+    }
+    b.old.push(p)
+}
+fn Bank.fail(b: *Bank, x: *Item, e: block.Err) {
+    x.why = e
+    // It is tried again when one looks.
+    x.written = 0
+}
+// Has what is on its way, if it is there already or `now`.
+fn Bank.fetch(b: *Bank, x: *Item, now: bool) -> bool {
+    let l = x.loading
+    if l == null || !(now || l.over()) { return false }
+    x.loading = null
+    let s = l.take() catch |e| {
+        b.fail(x, e)
+        return true
+    }
+    b.settle(x, s)
+    return true
+}
+// Begins to read a file, or reads it.
+fn Bank.read(b: *Bank, x: *Item) {
+    x.written = fs.modified(x.path) catch { 0 }
+    let r = b.how.readers
+    if r != null {
+        x.loading = r.load(x.path, b.how.load)
+        return
+    }
+    let s = sound.load_as(b.alloc, x.path, b.how.load) catch |e| {
+        b.fail(x, e)
+        return
+    }
+    b.settle(x, s)
+}
+fn kept(s: str, a: mem.Allocator) -> str {
+    let to = mem.alloc_array[u8](a, s.len + 1)
+    loop i in 0..s.len { to[i] = s[i] }
+    return to[0..s.len] as str
+}
+// Files that are not known yet. Of two of the same name the first is it.
+fn Bank.seek_out(b: *Bank) -> i64 ! block.Err {
+    var room = mem.Arena.pages(65536)
+    defer room.destroy()
+    if !fs.is_dir(b.folder) { return err(block.Err.NotFound) }
+    let all = fs.walk_dir(b.folder, &room) catch { return err(block.Err.Failed) }
+    var n = 0
+    loop f in all.slice() {
+        if f.is_dir || !any.named(f.rel_path) { continue }
+        let name = f.rel_path
+        var end = name.len
+        loop name[end - 1] != '.' { end -= 1 }
+        let to = mem.alloc_array[u8](&room, end)
+        loop i in 0..end - 1 { to[i] = if name[i] == '\\' { '/' } else { name[i] } }
+        let short = to[0..end - 1] as str
+        let (at, known) = b.place(short)
+        if known { continue }
+        let x = mem.create[Item](b.alloc)
+        x.* = Item { name: kept(short, &b.words), path: kept(f.path, &b.words), sound: null, loading: null, why: null, written: 0 }
+        b.items.insert(at, x)
+        n += 1
+        b.read(x)
+    }
+    return ok(n)
+}
+
+/// Every file below `folder` that is one of a kind that is read here, by its ending. `NotFound` if there is no such folder.
+up fn Bank.open(alloc: mem.Allocator, folder: str, how: Setup) -> *Bank ! block.Err {
+    let b = mem.create[Bank](alloc)
+    b.* = Bank {
+        alloc, folder, how, items: vec.Vec.new[*Item](alloc), old: vec.Vec.new[*sound.Sound](alloc), words: mem.Arena.pages(4096),
+        failed: vec.Vec.new[Failure](alloc),
+    }
+    b.folder = kept(folder, &b.words)
+    let _ = b.seek_out() catch |e| {
+        b.words.destroy()
+        mem.destroy(alloc, b)
+        return err(e)
+    }
+    return ok(b)
+}
+/// One without a folder, for what is given to it by `add`.
+up fn Bank.new(alloc: mem.Allocator, how: Setup) -> *Bank {
+    let b = mem.create[Bank](alloc)
+    b.* = Bank {
+        alloc, folder: "", how, items: vec.Vec.new[*Item](alloc), old: vec.Vec.new[*sound.Sound](alloc), words: mem.Arena.pages(4096),
+        failed: vec.Vec.new[Failure](alloc),
+    }
+    return b
+}
+
+// Whether a name is like `with`, in which `*` is any letters or none, and `?` is one.
+fn fits(name: str, with: str) -> bool {
+    var (i, k, star, from) = (0, 0, -1, 0)
+    loop i < name.len {
+        if k < with.len && (with[k] == '?' || (with[k] == name[i] && with[k] != '*')) {
+            i += 1
+            k += 1
+        } else if k < with.len && with[k] == '*' {
+            star = k
+            from = i
+            k += 1
+        } else if star >= 0 {
+            from += 1
+            i = from
+            k = star + 1
+        } else {
+            return false
+        }
+    }
+    loop k < with.len && with[k] == '*' { k += 1 }
+    return k == with.len
+}
+
+/// The sound of this name, or `null` if there is none, or if it cannot be read.
+up fn Bank.get(b: *Bank, name: str) -> ?*sound.Sound {
+    let (at, known) = b.place(name)
+    if !known { return null }
+    let x = b.items.slice()[at]
+    if x.sound == null { let _ = b.fetch(x, true) }
+    return x.sound
+}
+/// All whose names are like this, by name: `*` is any letters or none, `/` among them, and `?` is one. The list is there as
+/// long as the bank.
+up fn Bank.like(b: *Bank, names: str) -> []*sound.Sound {
+    var n = 0
+    loop x in b.items.slice() {
+        if !fits(x.name, names) { continue }
+        if x.sound == null { let _ = b.fetch(x, true) }
+        if x.sound != null { n += 1 }
+    }
+    let list = mem.alloc_array[*sound.Sound](&b.words, n + 1)
+    var i = 0
+    loop x in b.items.slice() {
+        let s = x.sound
+        if s != null && fits(x.name, names) {
+            list[i] = s
+            i += 1
+        }
+    }
+    return list[0..n]
+}
+/// Their names, those that cannot be read among them. The list is there as long as the bank.
+up fn Bank.names(b: *Bank) -> []str {
+    let list = mem.alloc_array[str](&b.words, b.items.len + 1)
+    loop i, x in b.items.slice() { list[i] = x.name }
+    return list[0..b.items.len]
+}
+/// How many there are, and how many of them are not read yet: for a bar that fills.
+up fn Bank.count(b: *Bank) -> (i64, i64) {
+    var n = 0
+    loop x in b.items.slice() {
+        let l = x.loading
+        if l != null && !l.over() { n += 1 }
+    }
+    return (b.items.len, n)
+}
+/// What cannot be read, and why. The list is good until the next call; those that are still on their way are not in it.
+up fn Bank.failures(b: *Bank) -> []Failure {
+    b.failed.clear()
+    loop x in b.items.slice() {
+        if x.sound == null { let _ = b.fetch(x, false) }
+        let e = x.why
+        if e != null { b.failed.push(Failure { path: x.path, why: e }) }
+    }
+    return b.failed.slice()
+}
+
+/// Gives a sound a name: one that was made, or that comes from elsewhere. It is the bank's from here on. If there is one of
+/// this name already, it becomes this.
+up fn Bank.add(b: *Bank, name: str, s: sound.Sound) -> *sound.Sound {
+    let (at, known) = b.place(name)
+    if known {
+        let x = b.items.slice()[at]
+        if x.sound == null { let _ = b.fetch(x, true) }
+        b.settle(x, s)
+    } else {
+        let x = mem.create[Item](b.alloc)
+        x.* = Item { name: kept(name, &b.words), path: "", sound: null, loading: null, why: null, written: 0 }
+        b.items.insert(at, x)
+        b.settle(x, s)
+    }
+    let now = b.items.slice()[at].sound
+    if now == null { panic("kit.audio.bank: unreachable") }
+    return now
+}
+
+/// Looks whether files have come or were written since, and reads those: how many sounds are new. Voices that play one go on
+/// with what it was, and that is freed at a later look, when none does; without `Setup.mixer`, with the bank. With
+/// `Setup.readers` it does not wait: what it finds changed is counted by a later look. A file that is gone stays as it was.
+///
+/// It asks Windows about every file: for a thousand, some milliseconds.
+up fn Bank.look(b: *Bank) -> i64 {
+    let m = b.how.mixer
+    if m != null {
+        var i = 0
+        loop i < b.old.len {
+            let s = b.old.slice()[i]
+            if m.uses(s) {
+                i += 1
+                continue
+            }
+            let _ = b.old.swap_remove(i)
+            s.free()
+            mem.destroy(b.alloc, s)
+        }
+    }
+    var n = 0
+    loop x in b.items.slice() {
+        if x.loading != null {
+            if b.fetch(x, false) && x.why == null { n += 1 }
+            continue
+        }
+        if x.path.len == 0 { continue }
+        let t = fs.modified(x.path) catch { continue }
+        if t == x.written { continue }
+        b.read(x)
+        if x.loading == null && x.why == null { n += 1 }
+    }
+    if b.folder.len > 0 {
+        let more = b.seek_out() catch { 0 }
+        if b.how.readers == null { n += more }
+    }
+    return n
+}
+
+/// With all its sounds. Voices that play them are ended before, if it knows the mixer; without, they have to be over.
+up fn Bank.free(b: *Bank) {
+    let m = b.how.mixer
+    loop x in b.items.slice() {
+        let (l, s) = (x.loading, x.sound)
+        if l != null { l.free() }
+        if s != null { b.old.push(s) }
+        mem.destroy(b.alloc, x)
+    }
+    loop s in b.old.slice() {
+        if m != null { m.forget(s) }
+        s.free()
+        mem.destroy(b.alloc, s)
+    }
+    b.items.free()
+    b.old.free()
+    b.failed.free()
+    b.words.destroy()
+    mem.destroy(b.alloc, b)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+
+test "names are like others" {
+    assert(fits("a/stone_1", "a/stone_*") && fits("stone", "stone*") && fits("stone_12", "*_??") && fits("aXbXc", "a*X*c") && fits("", "*"))
+    assert(!fits("stone_1", "stone_") && !fits("stone_1", "one*") && !fits("stone", "stone?") && !fits("abc", "a*d") && !fits("a", ""))
+}
+
+type Folder = { path: str, words: mem.Arena }
+fn folder(name: str) -> Folder {
+    var f = Folder { path: "", words: mem.Arena.pages(4096) }
+    f.path = fmt.format(&f.words, "{}/strata_bank_{}_{}", fs.temp_dir(&f.words) catch { "." }, name, time.now_ns())
+    fs.mkdir_all(fmt.format(&f.words, "{}/steps", f.path)) catch { panic("no folder for a test") }
+    return f
+}
+fn Folder.at(f: *Folder, name: str) -> str { return fmt.format(&f.words, "{}/{}", f.path, name) }
+// A file of `frames` frames that are all `x`.
+fn Folder.put(f: *Folder, name: str, frames: i64, x: f32) {
+    let row = mem.alloc_array[f32](&mem.heap, frames)
+    defer mem.free_array[f32](&mem.heap, row, frames)
+    loop i in 0..frames { row[i] = x }
+    let w = wav.create(&mem.heap, f.at(name), wav.Save { rate: 48000, layout: block.MONO }) catch { panic("a test file cannot be written") }
+    defer w.free()
+    w.write([row][..], frames) catch { panic("a test file cannot be written") }
+    w.finish() catch { panic("a test file cannot be written") }
+}
+fn Folder.gone(f: *Folder) {
+    fs.remove_dir_all(f.path, &f.words) catch { }
+    f.words.destroy()
+}
+fn long(s: ?*sound.Sound) -> i64 { return if s != null { s.frames } else { -1 } }
+
+fn whole(readers: ?*stream.Readers, f: *Folder) {
+    f.put("steps/stone_1.wav", 100, 0.1)
+    f.put("steps/stone_2.wav", 200, 0.1)
+    f.put("steps/wood_1.wav", 300, 0.1)
+    f.put("door.wav", 48000, 0.25)
+    let _ = fs.write_file(f.at("notes.txt"), ^"nothing to hear"[..]) catch { 0 }
+    let _ = fs.write_file(f.at("bad.wav"), ^"RIFF, or so it says"[..]) catch { 0 }
+    let m = mixer.Mixer.new(&mem.heap, mixer.Setup { }) catch { panic("no mixer") }
+    defer m.free()
+    let b = Bank.open(&mem.heap, f.path, Setup { readers, mixer: m }) catch { panic("no bank") }
+    defer b.free()
+    let stones = b.like("steps/stone_*")
+    assert(stones.len == 2 && stones[0].frames == 100 && stones[1].frames == 200 && b.like("*").len == 4)
+    assert(long(b.get("steps/wood_1")) == 300 && b.get("steps/wood") == null && b.get("notes") == null && b.get("bad") == null)
+    let bad = b.failures()
+    assert(bad.len == 1 && text.ends_with(bad[0].path, "bad.wav"))
+    let names = b.names()
+    assert(names.len == 5 && names[0] == "bad" && names[4] == "steps/wood_1" && b.count() == (5, 0))
+    let door = b.get("door")
+    if door == null { panic("no door") }
+    let v = m.play(door, mixer.Play { })
+    var out: [2560]f32 = [0.0; 2560]
+    m.render(out[..])
+    let before = out[2558]
+    // One is written again, one is mended, one comes. The clock by which files are dated may be slow.
+    time.sleep_ms(20)
+    f.put("door.wav", 1000, 0.5)
+    f.put("bad.wav", 50, 0.5)
+    f.put("steps/new.wav", 70, 0.5)
+    // The three may come in any order, and threads that read take their time.
+    loop i in 0..500 {
+        let _ = b.look()
+        if long(b.get("bad")) == 50 && long(b.get("steps/new")) == 70 && door.frames == 1000 { break }
+        time.sleep_ms(2)
+    }
+    assert(long(b.get("bad")) == 50 && long(b.get("steps/new")) == 70 && door.frames == 1000 && b.failures().len == 0)
+    m.render(out[..])
+    assert(out[2558] == before && before > 0.1 && m.state(v) == mixer.State.Playing && b.old.len == 1)
+    let _ = m.play(door, mixer.Play { })
+    m.render(out[..])
+    assert(out[1000] > before * 2.5)
+    let _ = m.stop(v, 0.0)
+    m.render(out[..])
+    m.render(out[..])
+    assert(b.look() == 0 && b.old.len == 0)
+    // One of the program's own.
+    let made = b.add("made", sound.of(&mem.heap, [[0.5 as f32; 40][..]][..], 48000, sound.Hold.Float))
+    assert(b.get("made") == made && made.frames == 40)
+    assert(b.add("made", sound.of(&mem.heap, [[0.5 as f32; 80][..]][..], 48000, sound.Hold.Float)) == made && made.frames == 80)
+    let _ = m.play(made, mixer.Play { repeat: mixer.Again.Always })
+}
+
+test "a folder is a bank, and what changes in it is heard" {
+    var f = folder("a")
+    defer f.gone()
+    whole(null, &f)
+}
+test "the same with threads that read" {
+    var f = folder("b")
+    defer f.gone()
+    let r = try stream.Readers.new(&mem.heap, stream.Setup { threads: 2 })
+    defer r.free()
+    whole(r, &f)
+}
+test "a folder that is not there is no bank, and one can do without" {
+    let b = Bank.new(&mem.heap, Setup { })
+    defer b.free()
+    assert(b.get("x") == null && b.look() == 0 && b.like("*").len == 0)
+    let _ = Bank.open(&mem.heap, "C:/nowhere/at/all", Setup { }) catch |e| {
+        assert(e == block.Err.NotFound)
+        return
+    }
+    assert(false)
+}

@@ -1,0 +1,430 @@
+//! How loud a sound is to people, as broadcasters and streaming services measure it: ITU-R BS.1770, with the times, gates and
+//! the range of EBU R 128.
+//!
+//!     let l = loudness.Loudness.new(alloc)
+//!     try speakers.mixer.main().insert(l, -1)                  // it changes nothing
+//!     ...
+//!     let r = l.read()                                         // r.whole: a game aims at about -23, a phone at -16
+//!
+//!     let r = loudness.of(alloc, rows, 48000, block.STEREO)    // of a whole piece
+//!
+//! All loudness is in LUFS: decibels below full scale, weighted as ears hear. One channel counts as one speaker: played by two
+//! it is 3 louder.
+
+use std.atomic
+use std.math
+use std.mem
+use kit.audio.block
+use kit.audio.units
+use level
+
+up let SILENT: f64 = -144.0
+/// All in LUFS, and -144 where there was nothing.
+up type Reading = {
+    /// Of the last 0.4 seconds, and the loudest that ever was.
+    moment: f64 = SILENT,
+    most: f64 = SILENT,
+    /// Of the last 3 seconds, and the loudest that ever was.
+    short: f64 = SILENT,
+    most_short: f64 = SILENT,
+    /// Of all there was, what is far quieter than the rest left out. This is what is meant by "the" loudness of a piece.
+    whole: f64 = SILENT,
+    /// How far soft and loud parts are apart, in decibels: 5 for pop, 20 for a film.
+    range: f64 = 0.0,
+    /// The furthest from 0 that any channel got, between the frames too, as a factor: 1.0 is full scale.
+    peak: f32 = 0.0,
+}
+
+// A power in LUFS.
+fn lufs(power: f64) -> f64 { return math.max(units.to_db(math.sqrt(power)) - 0.691, SILENT) }
+
+// ---------------------------------------------------------------------------
+// What ears make of it: highs up by 4 dB, for the head, and what is below 40 Hz away
+
+// Two filters after each other, for four channels at once.
+type Weight = { b: [3]f64, a: [2]f64, c: [2]f64 }
+fn Weight.of(rate: i64) -> Weight {
+    // The standard gives numbers for 48,000 only; these are the analog filters that they come from.
+    var k = math.tan(math.PI * 1681.974450955533 / rate as f64)
+    var by = 0.7071752369554196
+    let (high, band) = (math.pow(10.0, 3.999843853973347 / 20.0), math.pow(10.0, 3.999843853973347 / 20.0 * 0.4996667741545416))
+    var n = 1.0 + k / by + k * k
+    let b = [(high + band * k / by + k * k) / n, 2.0 * (k * k - high) / n, (high - band * k / by + k * k) / n]
+    let a = [2.0 * (k * k - 1.0) / n, (1.0 - k / by + k * k) / n]
+    k = math.tan(math.PI * 38.13547087602444 / rate as f64)
+    by = 0.5003270373238773
+    n = 1.0 + k / by + k * k
+    return Weight { b, a, c: [2.0 * (k * k - 1.0) / n, (1.0 - k / by + k * k) / n] }
+}
+type Four = { s: [4][4]f64 = [[0.0; 4]; 4] }
+// The sum of the squares of what comes out, by channel.
+fn Four.run(f: *Four, w: *Weight, rows: [4]^f32, from: i64, n: i64) -> [4]f64 {
+    var (s0, s1, s2, s3) = (f.s[0], f.s[1], f.s[2], f.s[3])
+    let (b0, b1, b2, a1, a2, c1, c2) = (w.b[0], w.b[1], w.b[2], w.a[0], w.a[1], w.c[0], w.c[1])
+    var sum = [0.0 as f64; 4]
+    loop i in from..from + n {
+        let x = [rows[0][i] as f64, rows[1][i] as f64, rows[2][i] as f64, rows[3][i] as f64]
+        let y = x * b0 + s0
+        s0 = x * b1 - y * a1 + s1
+        s1 = x * b2 - y * a2
+        let z = y + s2
+        s2 = s3 - y * 2.0 - z * c1
+        s3 = y - z * c2
+        sum = sum + z * z
+    }
+    f.s = [s0, s1, s2, s3]
+    return sum
+}
+
+// What a channel counts: those beside one more, the low one nothing.
+fn counts(l: block.Layout, c: i64) -> f64 {
+    let at = l.speaker(c)
+    if at == block.LOW { return 0.0 }
+    if at == block.SIDE_LEFT || at == block.SIDE_RIGHT { return 1.41 }
+    // Without any beside, those behind stand there.
+    if (at == block.BACK_LEFT || at == block.BACK_RIGHT) && (l.mask & (block.SIDE_LEFT | block.SIDE_RIGHT)) == 0 { return 1.41 }
+    return 1.0
+}
+
+// ---------------------------------------------------------------------------
+// How often it was how loud: from -70 to 30, a tenth apart
+
+let STEPS = 1000
+type Heap = { many: [STEPS]i64 = [0; STEPS], sum: [STEPS]f64 = [0.0; STEPS], all: i64 = 0, power: f64 = 0.0 }
+// What is below -70 is left out.
+fn Heap.add(h: *Heap, power: f64) {
+    let at = lufs(power)
+    if at < -70.0 { return }
+    let k = math.min(((at + 70.0) * 10.0) as i64, STEPS - 1)
+    h.many[k] += 1
+    h.sum[k] += power
+    h.all += 1
+    h.power += power
+}
+// The mean of those that are no more than so much quieter than the mean of all; how many they are, and from which step on.
+fn Heap.gated(h: *Heap, down: f64) -> (f64, i64, i64) {
+    if h.all == 0 { return (0.0, 0, 0) }
+    let gate = h.power / h.all as f64 * down
+    let first = math.clamp(((lufs(gate) + 70.0) * 10.0) as i64, 0, STEPS - 1)
+    var (sum, many, from) = (0.0, 0, first)
+    // At the very step it is its mean that counts.
+    if h.many[first] > 0 && h.sum[first] < gate * h.many[first] as f64 { from += 1 }
+    loop k in from..STEPS {
+        sum += h.sum[k]
+        many += h.many[k]
+    }
+    return (if many > 0 { sum / many as f64 } else { 0.0 }, many, from)
+}
+// How loud the one is that so many are below.
+fn Heap.place(h: *Heap, from: i64, below: f64) -> f64 {
+    var seen = 0
+    loop k in from..STEPS {
+        seen += h.many[k]
+        if seen as f64 > below { return lufs(h.sum[k] / h.many[k] as f64) }
+    }
+    return SILENT
+}
+
+// ---------------------------------------------------------------------------
+// The meter
+
+// Tenths of a second: 3 seconds of them.
+let TENTHS = 30
+
+/// A `mixer.Effect` that changes nothing, and can be asked how loud it was, by one thread. It keeps the same memory however long
+/// it runs.
+up type Loudness = {
+    alloc: mem.Allocator,
+    rate: i64,
+    layout: block.Layout,
+    weight: Weight,
+    count: [block.CHANNELS]f64,
+    fours: [block.CHANNELS / 4]Four,
+    peaks: level.Peaks,
+    quiet: i64,
+    // The tenth of a second that is being heard: how many of them there were, its frames so far, and its power.
+    tenth: i64,
+    // Frames since the beginning of a second, for rates that ten does not go into.
+    in_second: i64,
+    now: f64,
+    power: [TENTHS]f64,
+    long: [TENTHS]i64,
+    moments: Heap,
+    shorts: Heap,
+    // What is read, and whether it is to begin anew.
+    said: [7]i64,
+    anew: i32,
+}
+
+fn bits(x: f64) -> i64 {
+    var y = x
+    return (&y as *i64).*
+}
+fn number(x: i64) -> f64 {
+    var y = x
+    return (&y as *f64).*
+}
+fn Loudness.say(l: *Loudness, which: i64, x: f64, most: bool) {
+    if most && x <= number(l.said[which]) { return }
+    atomic.store(&l.said[which], bits(x), atomic.Order.Relaxed)
+}
+
+up fn Loudness.clear(l: *Loudness) {
+    l.fours = [Four { }; block.CHANNELS / 4]
+    l.peaks = level.Peaks { }
+    l.quiet = 0
+    l.tenth = 0
+    l.in_second = 0
+    l.now = 0.0
+    l.moments = Heap { }
+    l.shorts = Heap { }
+    loop i in 0..5 { l.say(i, SILENT, false) }
+    l.say(5, 0.0, false)
+    l.say(6, 0.0, false)
+}
+up fn Loudness.new(alloc: mem.Allocator) -> *Loudness {
+    let l = mem.create[Loudness](alloc)
+    mem.zero_bytes(l as ^u8, sizeof(Loudness))
+    l.alloc = alloc
+    l.clear()
+    return l
+}
+up fn Loudness.free(l: *Loudness) { mem.destroy(l.alloc, l) }
+up fn Loudness.prepare(l: *Loudness, rate: i64, layout: block.Layout) -> void ! block.Err {
+    if rate < 4000 { return err(block.Err.Unsupported) }
+    l.rate = rate
+    l.layout = layout
+    l.weight = Weight.of(rate)
+    l.count = [0.0; block.CHANNELS]
+    loop c in 0..layout.channels { l.count[c] = counts(layout, c) }
+    l.clear()
+    return ok()
+}
+up fn Loudness.latency(l: *Loudness) -> i64 { return 0 }
+up fn Loudness.tail(l: *Loudness) -> f64 { return 0.0 }
+
+// The mean power of the last so many tenths.
+fn Loudness.mean(l: *Loudness, tenths: i64) -> f64 {
+    var (sum, frames) = (0.0, 0)
+    loop k in 0..tenths {
+        let i = (l.tenth - 1 - k) % TENTHS
+        sum += l.power[i]
+        frames += l.long[i]
+    }
+    return sum / frames as f64
+}
+// A tenth of a second is over.
+fn Loudness.turn(l: *Loudness, frames: i64) {
+    let i = l.tenth % TENTHS
+    l.power[i] = l.now
+    l.long[i] = frames
+    l.now = 0.0
+    l.tenth += 1
+    if l.tenth < 4 { return }
+    let moment = l.mean(4)
+    l.moments.add(moment)
+    l.say(0, lufs(moment), false)
+    l.say(1, lufs(moment), true)
+    let (whole, _, _) = l.moments.gated(0.1)
+    l.say(4, lufs(whole), false)
+    if l.tenth < TENTHS { return }
+    let short = l.mean(TENTHS)
+    l.shorts.add(short)
+    l.say(2, lufs(short), false)
+    l.say(3, lufs(short), true)
+    let (_, many, from) = l.shorts.gated(0.01)
+    if many > 0 {
+        let last = (many - 1) as f64
+        l.say(5, l.shorts.place(from, last * 0.95) - l.shorts.place(from, last * 0.1), false)
+    }
+}
+
+up fn Loudness.run(l: *Loudness, b: *block.Block, key: ?*block.Block) {
+    if atomic.load(&l.anew, atomic.Order.Relaxed) != 0 && atomic.exchange(&l.anew, 0, atomic.Order.AcqRel) != 0 { l.clear() }
+    let c = b.layout.channels
+    l.quiet = if b.silent { l.quiet + b.frames } else { 0 }
+    // A second after the last sound the filters are empty.
+    let still = l.quiet > l.rate
+    if still && l.quiet - b.frames <= l.rate { l.fours = [Four { }; block.CHANNELS / 4] }
+    if !still {
+        var out: [block.FRAMES]f32 = [0.0; block.FRAMES]
+        l.peaks.run(b, out[..])
+        l.say(6, block.peak(out[0..b.frames]) as f64, true)
+    }
+    var at = 0
+    loop at < b.frames {
+        // The end of this tenth, counted in the second.
+        let which = l.tenth % 10
+        let (start, end) = (which * l.rate / 10, (which + 1) * l.rate / 10)
+        let n = math.min(b.frames - at, end - l.in_second)
+        var k = 0
+        loop k < c && !still {
+            var rows = [b.look(k).ptr; 4]
+            loop j in 1..4 { if k + j < c { rows[j] = b.look(k + j).ptr } }
+            let sum = l.fours[k / 4].run(&l.weight, rows, at, n)
+            loop j in 0..math.min(4, c - k) { l.now += sum[j] * l.count[k + j] }
+            k += 4
+        }
+        at += n
+        l.in_second += n
+        if l.in_second == end {
+            if end == l.rate { l.in_second = 0 }
+            l.turn(end - start)
+        }
+    }
+}
+
+up fn Loudness.read(l: *Loudness) -> Reading {
+    var x: [7]f64 = [0.0; 7]
+    loop i in 0..7 { x[i] = number(atomic.load(&l.said[i], atomic.Order.Relaxed)) }
+    return Reading { moment: x[0], most: x[1], short: x[2], most_short: x[3], whole: x[4], range: x[5], peak: x[6] as f32 }
+}
+/// Begins anew with the next block, as if nothing had been heard: for the next piece. By any thread.
+up fn Loudness.restart(l: *Loudness) { atomic.store(&l.anew, 1, atomic.Order.Release) }
+
+/// Of a whole piece, whose rows are all as long as the first. What is shorter than 0.4 seconds is taken as it is.
+up fn of(alloc: mem.Allocator, rows: [][]f32, rate: i64, layout: block.Layout) -> Reading {
+    assert(rows.len == layout.channels)
+    let l = Loudness.new(alloc)
+    defer l.free()
+    l.prepare(rate, layout) catch { return Reading { } }
+    var b = block.Block.new(alloc, layout, rate)
+    defer b.free(alloc)
+    let frames = rows[0].len
+    var (at, sum) = (0, 0.0)
+    // Beyond the end, for the peak that comes late, it is quiet.
+    loop at < frames + level.LATE {
+        b.frames = if at < frames { math.min(frames - at, block.FRAMES) } else { level.LATE }
+        loop c in 0..layout.channels {
+            let to = b.row(c)
+            loop i in 0..b.frames { to[i] = if at < frames { rows[c][at + i] } else { 0.0 } }
+        }
+        l.run(&b, null)
+        at += b.frames
+    }
+    var r = l.read()
+    if l.tenth < 4 {
+        sum = l.now
+        loop k in 0..l.tenth { sum += l.power[k] }
+        r.whole = lufs(sum / math.max(frames, 1) as f64)
+        r.moment = r.whole
+        r.most = r.whole
+    }
+    return r
+}
+
+// ---------------------------------------------------------------------------
+// Tests. The sounds and what they are to give are those of EBU Tech 3341 and 3342.
+
+test use kit.audio.fx.laws
+test use kit.audio.mixer
+
+// Tones of 1,000 Hz, each so loud (in decibels below full scale) and so long, in all channels alike or by `each`.
+test type Part = { db: f64, seconds: f64 }
+test fn hear(l: *Loudness, layout: block.Layout, rate: i64, parts: []Part, each: ?[]f64) -> Reading {
+    l.prepare(rate, layout) catch { panic("") }
+    var b = block.Block.new(&mem.heap, layout, rate)
+    defer b.free(&mem.heap)
+    var (n, sine, by) = (0, 0.0, 0.0)
+    // Turned on from frame to frame, since a sine each would take long.
+    let (turn, side) = (math.cos(math.TAU * 1000.0 / rate as f64), math.sin(math.TAU * 1000.0 / rate as f64))
+    by = 1.0
+    loop part in parts {
+        let gain = math.pow(10.0, part.db / 20.0)
+        var left = math.round(part.seconds * rate as f64) as i64
+        loop left > 0 {
+            b.frames = math.min(left, block.FRAMES)
+            loop i in 0..b.frames {
+                b.row(0)[i] = (sine * gain) as f32
+                let was = sine
+                sine = sine * turn + by * side
+                by = by * turn - was * side
+            }
+            loop c in 0..layout.channels {
+                let k = layout.channels - 1 - c
+                let own = if each != null { math.pow(10.0, each[k] / 20.0) as f32 } else { 1.0 }
+                let (to, from) = (b.row(k), b.row(0))
+                loop i in 0..b.frames { to[i] = from[i] * own }
+            }
+            l.run(&b, null)
+            left -= b.frames
+            n += b.frames
+        }
+    }
+    return l.read()
+}
+test fn near(x: f64, y: f64) -> bool { return math.abs(x - y) < 0.1 }
+
+test "EBU Tech 3341: how loud" {
+    let l = Loudness.new(&mem.heap)
+    defer l.free()
+    loop rate in [48000, 44100, 96000, 11025][..] {
+        let r = hear(l, block.STEREO, rate, [Part { db: -23.0, seconds: 8.0 }][..], null)
+        assert(near(r.moment, -23.0) && near(r.short, -23.0) && near(r.whole, -23.0) && near(r.most, -23.0) && r.range < 0.1)
+    }
+    var r = hear(l, block.STEREO, 48000, [Part { db: -33.0, seconds: 20.0 }][..], null)
+    assert(near(r.moment, -33.0) && near(r.short, -33.0) && near(r.whole, -33.0))
+    r = hear(l, block.STEREO, 48000, [Part { db: -36.0, seconds: 10.0 }, Part { db: -23.0, seconds: 60.0 }, Part { db: -36.0, seconds: 10.0 }][..], null)
+    assert(near(r.whole, -23.0))
+    r = hear(l, block.STEREO, 48000, [
+        Part { db: -72.0, seconds: 10.0 }, Part { db: -36.0, seconds: 10.0 }, Part { db: -23.0, seconds: 60.0 },
+        Part { db: -36.0, seconds: 10.0 }, Part { db: -72.0, seconds: 10.0 },
+    ][..], null)
+    assert(near(r.whole, -23.0))
+    r = hear(l, block.STEREO, 48000, [Part { db: -26.0, seconds: 20.0 }, Part { db: -20.0, seconds: 20.1 }, Part { db: -26.0, seconds: 20.0 }][..], null)
+    assert(near(r.whole, -23.0))
+    // Left, right, centre, low, and the two beside. The low one is not heard.
+    r = hear(l, block.FIVE_ONE, 48000, [Part { db: 0.0, seconds: 20.0 }][..], [-28.0, -28.0, -24.0, -10.0, -30.0, -30.0][..])
+    assert(near(r.whole, -23.0))
+}
+
+test "EBU Tech 3341: the last moments" {
+    let l = Loudness.new(&mem.heap)
+    defer l.free()
+    var parts: [10]Part = [Part { db: -20.0, seconds: 1.34 }; 10]
+    loop i in 0..5 { parts[2 * i + 1] = Part { db: -30.0, seconds: 1.66 } }
+    var r = hear(l, block.STEREO, 48000, parts[..], null)
+    assert(near(r.short, -23.0) && near(r.most_short, -23.0))
+    var quick: [50]Part = [Part { db: -20.0, seconds: 0.18 }; 50]
+    loop i in 0..25 { quick[2 * i + 1] = Part { db: -30.0, seconds: 0.22 } }
+    r = hear(l, block.STEREO, 48000, quick[..], null)
+    assert(near(r.moment, -23.0) && near(r.most, -23.0))
+}
+
+test "EBU Tech 3342: soft and loud" {
+    let l = Loudness.new(&mem.heap)
+    defer l.free()
+    loop pair in [[-20.0, -30.0, 10.0], [-20.0, -15.0, 5.0], [-40.0, -20.0, 20.0]][..] {
+        let r = hear(l, block.STEREO, 48000, [Part { db: pair[0], seconds: 20.0 }, Part { db: pair[1], seconds: 20.0 }][..], null)
+        assert(math.abs(r.range - pair[2]) < 1.0)
+    }
+    let r = hear(l, block.STEREO, 48000, [
+        Part { db: -50.0, seconds: 20.0 }, Part { db: -35.0, seconds: 20.0 }, Part { db: -20.0, seconds: 20.0 },
+        Part { db: -35.0, seconds: 20.0 }, Part { db: -50.0, seconds: 20.0 },
+    ][..], null)
+    assert(math.abs(r.range - 15.0) < 1.0)
+}
+
+test "a whole piece, a short one, and none" {
+    var row: [9600]f32 = [0.0; 9600]
+    loop i in 0..9600 { row[i] = (math.sin(i as f64 * 1000.0 * math.TAU / 48000.0) * 0.1) as f32 }
+    // Shorter than a moment: as loud as a long one would be, 23 being for two channels.
+    let r = of(&mem.heap, [row[..]][..], 48000, block.MONO)
+    assert(math.abs(r.whole - -23.0) < 0.2 && math.abs(r.peak - 0.1) < 0.001)
+    let none = of(&mem.heap, [row[0..0], row[0..0]][..], 48000, block.STEREO)
+    assert(none.whole < -143.0 && none.peak == 0.0)
+}
+
+test "a meter of loudness keeps the laws, and begins anew" {
+    laws.hold(fn(a: mem.Allocator) -> mixer.Effect { return Loudness.new(a) }, laws.Laws { plain: true, cut: 0.0 })
+    let l = Loudness.new(&mem.heap)
+    defer l.free()
+    assert(hear(l, block.STEREO, 48000, [Part { db: -10.0, seconds: 1.0 }][..], null).whole > -11.0)
+    l.restart()
+    var b = block.Block.new(&mem.heap, block.STEREO, 48000)
+    defer b.free(&mem.heap)
+    b.clear()
+    loop i in 0..1000 { l.run(&b, null) }
+    let r = l.read()
+    assert(r.whole < -143.0 && r.peak == 0.0 && r.moment < -143.0)
+}

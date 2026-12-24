@@ -1,7 +1,8 @@
 //! Offline bridge from scores or preprinted club buses to the general mixer.
 //! Preallocate every destination and use one destination per tap.
 use std.mem
-use kit.synth.core as d
+use std.math as m
+use kit.audio.block
 use kit.synth.club as c
 use player
 use performance
@@ -37,10 +38,13 @@ up fn Print.bind_club(self: *Print, s: *c.Session) {
     self.inputs[6] = &s.air
 }
 
-fn save(dest: ?*c.Bus, i: i64, v: d.Stereo) {
-    if dest != null && i < dest.n {
-        dest.a[2 * i] = v.l as f32
-        dest.a[2 * i + 1] = v.r as f32
+// The block at `at`, which can begin before the first frame and end after the last.
+fn save(dest: ?*c.Bus, at: i64, from: *block.Block) {
+    if dest == null { return }
+    let (l, r) = (from.look(0), from.look(1))
+    loop i in m.max(-at, 0)..m.min(from.frames, dest.n - at) {
+        dest.a[2 * (at + i)] = l[i]
+        dest.a[2 * (at + i) + 1] = r[i]
     }
 }
 
@@ -57,30 +61,39 @@ up fn Print.render(self: *Print, mixer: *mix.Mixer, dest: c.Bus) -> void ! mix.M
         return err(e)
     }
     mixer.clear_state()
-    var ins = [d.Stereo {}; 16]
-    var out = d.Stereo {}
-    loop i in 0..dest.n + mixer.latency_frames {
+    let heap = &mem.heap
+    var ins = [block.Block.new(heap, block.STEREO, 48000); 16]
+    loop j in 1..16 { ins[j] = block.Block.new(heap, block.STEREO, 48000) }
+    var out = block.Block.new(heap, block.STEREO, 48000)
+    defer {
+        loop j in 0..16 { ins[j].free(heap) }
+        out.free(heap)
+    }
+    var first = 0
+    var whole = dest
+    loop first < dest.n + mixer.latency_frames {
+        let n = m.min(block.FRAMES, dest.n + mixer.latency_frames - first)
+        out.frames = n
         loop j in 0..16 {
+            ins[j].frames = n
+            ins[j].clear()
             let b = self.inputs[j]
-            ins[j] = d.Stereo {}
-            if b != null && i < b.n {
-                ins[j] = d.Stereo { l: b.a[i * 2] as f64, r: b.a[i * 2 + 1] as f64 }
+            if b == null || first >= b.n { continue }
+            let (l, r) = (ins[j].row(0), ins[j].row(1))
+            loop i in 0..m.min(n, b.n - first) {
+                l[i] = b.a[2 * (first + i)]
+                r[i] = b.a[2 * (first + i) + 1]
             }
         }
-        mixer.process_sample(^ins[0], &out, null)
-        let at = i - mixer.latency_frames
-        if at < 0 {
-            continue
-        }
-        dest.a[at * 2] = out.l as f32
-        dest.a[at * 2 + 1] = out.r as f32
-        loop j in 0..16 {
-            save(self.strips[j], at, mixer.strip_tap[j])
-        }
+        mixer.run(^ins[0], &out, null)
+        let at = first - mixer.latency_frames
+        save(&whole, at, &out)
+        loop j in 0..16 { save(self.strips[j], at, &mixer.strip_tap[j]) }
         loop j in 0..4 {
-            save(self.groups[j], at, mixer.group_tap[j])
-            save(self.returns[j], at, mixer.return_print[j])
+            save(self.groups[j], at, &mixer.group_tap[j])
+            save(self.returns[j], at, &mixer.return_print[j])
         }
+        first += n
     }
     return ok()
 }

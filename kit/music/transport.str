@@ -5,10 +5,10 @@ use std.sync
 use std.mem
 use std.math as m
 use std.vec
-use kit.audio.core as audio
+use kit.audio.block
 use kit.synth.core as d
 use kit.synth.values as v
-use kit.dsp.chain as fx
+use kit.synth.insert as fx
 use project as doc
 use mix
 use score
@@ -27,6 +27,9 @@ type Ride = {
 up type Player = {
     alloc: mem.Allocator,
     bank: perf.Bank,
+    /// What `next` rendered, for each bus and for the ears.
+    bus: [16]block.Block,
+    out: block.Block,
     tape: media.Tape,
     plan: timeline.Plan,
     console: mix.Mixer,
@@ -50,6 +53,8 @@ up type Player = {
     faults: i64 = 0,
     routing_ns: i64 = 0,
     primed: bool = false,
+    // How many frames since it was primed or placed: blocks end where this is a multiple of theirs, whoever asks for how many.
+    turned: i64 = 0,
     loop_start: i64 = 0,
     loop_end: i64 = 0,
     passes: i64 = 0,
@@ -62,6 +67,8 @@ up type Player = {
 
 up fn Player.free(self: *Player) {
     let a = self.alloc
+    loop i in 0..16 { self.bus[i].free(a) }
+    self.out.free(a)
     loop i in 0..25 {
         let f = self.chains[i]
         if f != null {
@@ -169,6 +176,12 @@ fn Player.add(self: *Player, x: doc.Point, frame: i64) -> bool {
     return true
 }
 
+fn buses(a: mem.Allocator, sr: i64) -> [16]block.Block {
+    var all = [block.Block.new(a, block.STEREO, sr); 16]
+    loop i in 1..16 { all[i] = block.Block.new(a, block.STEREO, sr) }
+    return all
+}
+
 up fn prepare_mode(a: mem.Allocator, p: *doc.Document, bank: perf.Bank, sr: i64, issue: *v.Problem, offline: bool) -> ?*Player {
     issue.* = v.Problem {}
     if sr < 8000 || sr > 384000 {
@@ -188,7 +201,7 @@ up fn prepare_mode(a: mem.Allocator, p: *doc.Document, bank: perf.Bank, sr: i64,
     }
     let len = song.tick_to_frame(p.duration_ticks(&song), sr)
     let t = mem.create[Player](a)
-    t.* = Player { tape: media.Tape.init(a, sr), alloc: a, bank: bank, plan: plan, console: mix.Mixer.init(a, sr), rides: vec.Vec.new[Ride](a), sections: vec.Vec.new[i64](a), length: len, tail: (p.tail * sr as f64) as i64 }
+    t.* = Player { bus: buses(a, sr), out: block.Block.new(a, block.STEREO, sr), tape: media.Tape.init(a, sr), alloc: a, bank: bank, plan: plan, console: mix.Mixer.init(a, sr), rides: vec.Vec.new[Ride](a), sections: vec.Vec.new[i64](a), length: len, tail: (p.tail * sr as f64) as i64 }
     var done = false
     defer {
         if !done {
@@ -320,7 +333,9 @@ fn Player.ride(self: *Player, reset: bool, frame: i64) {
         } else {
             let f = self.chains[a.bus]
             if f != null {
-                let spec = &f.recipe.slots[a.slot]
+                var spec = f.recipe.slots[a.slot]
+                let was = if a.param == 0 { spec.a } else if a.param == 1 { spec.b } else { spec.wet }
+                if was == value { continue }
                 if a.param == 0 {
                     spec.a = value
                 } else if a.param == 1 {
@@ -328,6 +343,7 @@ fn Player.ride(self: *Player, reset: bool, frame: i64) {
                 } else {
                     spec.wet = value
                 }
+                let _ = f.set(a.slot, spec)
             }
         }
     }
@@ -398,73 +414,82 @@ up fn Player.locate(self: *Player, target: i64, policy: i64) -> bool {
 }
 
 // The source stage owns the plan, tape and transport cursor. The mixer
-// receives the frame that produced each sample, including tempo changes.
-fn Player.sources(self: *Player, bus: ^d.Stereo) {
+// receives the place that produced each block, including tempo changes.
+fn Player.sources(self: *Player, bus: *[16]block.Block, n: i64) {
     if !self.playing {
-        let _ = self.plan.monitor(self.bank,bus)
+        self.plan.monitor(self.bank, n)
+        loop i in 0..16 {
+            bus[i].frames = n
+            bus[i].clear()
+            if i < self.plan.count { bus[i].add(self.plan.out(i), 1.0, 1.0) }
+        }
         return
     }
-    let _ = self.plan.tick(self.bank, bus, self.position < self.length)
-    if self.playing && self.tape.events.len > 0 && self.position < self.length {
-        self.tape.mix(bus, self.position)
-    }
-    if self.frozen_mask != 0 && self.playing && self.position >= 0 && self.position < self.length + self.tail + self.console.latency_frames {
-        loop i in 0..16 {
-            let data = self.frozen[i]
-            if data != null {
-                // The cache already includes the scheduled instrument and
-                // tape. Add it to any live keyboard input before the strip.
-                bus[i].l += data[2 * self.position] as f64
-                bus[i].r += data[2 * self.position + 1] as f64
-            }
+    let within = self.position < self.length
+    self.plan.feed(self.bank, bus, n, within)
+    if within && self.tape.events.len > 0 { self.tape.mix(bus, self.position) }
+    let end = self.length + self.tail + self.console.latency_frames
+    if self.frozen_mask == 0 || self.position < 0 || self.position >= end { return }
+    loop i in 0..16 {
+        let data = self.frozen[i]
+        if data == null { continue }
+        // The cache already includes the scheduled instrument and
+        // tape. Add it to any live keyboard input before the strip.
+        let (l, r) = (bus[i].row(0), bus[i].row(1))
+        loop j in 0..m.min(n, end - self.position) {
+            l[j] += data[2 * (self.position + j)]
+            r[j] += data[2 * (self.position + j) + 1]
         }
     }
 }
 
-fn Player.mix_frame(self: *Player, bus: ^d.Stereo, frame: i64, cursor: i64, bpm: f64, sampled: bool) -> d.Stereo {
-    if self.playing && frame % 16 == 0 {
-        self.ride(false, frame)
+fn Player.mixed(self: *Player, bus: ^block.Block, out: *block.Block, position: i64, bpm: f64) {
+    if self.playing { self.ride(false, position) }
+    let mark = if self.plan.profile { time.now_ns() } else { 0 }
+    loop i in 0..25 {
+        let chain = self.chains[i]
+        if chain != null { chain.bpm = bpm }
     }
-    var out = d.Stereo {}
-    let mark = if sampled { time.now_ns() } else { 0 }
-    if cursor % 16 == 0 {
-        loop i in 0..25 {
-            let chain = self.chains[i]
-            if chain != null {
-                chain.bpm = bpm
-            }
+    self.console.run(bus, out, null)
+    if self.plan.profile { self.routing_ns += (time.now_ns() - mark) / out.frames }
+    let stem = if self.stem >= 0 && self.stem < 16 { &self.console.strip_tap[self.stem] } else if self.stem >= 16 && self.stem < 20 { &self.console.group_tap[self.stem - 16] } else if self.stem >= 21 && self.stem <= 24 { &self.console.return_print[self.stem - 21] } else { out }
+    if stem != out {
+        out.clear()
+        out.add(stem, 1.0, 1.0)
+    }
+    let n = out.frames
+    let (l, r) = (out.row(0), out.row(1))
+    if !out.finite() {
+        loop i in 0..n {
+            if m.is_finite(l[i]) && m.is_finite(r[i]) { continue }
+            self.faults += 1
+            l[i] = 0.0
+            r[i] = 0.0
         }
-    }
-    self.console.process_sample(bus, &out, null)
-    if sampled {
-        self.routing_ns += time.now_ns() - mark
-    }
-    if self.stem >= 0 && self.stem < 16 {
-        out = self.console.strip_tap[self.stem]
-    } else if self.stem >= 16 && self.stem < 20 {
-        out = self.console.group_tap[self.stem - 16]
-    } else if self.stem >= 21 && self.stem <= 24 {
-        let k = self.stem - 21
-        out = self.console.return_print[k]
-    }
-    if !d.is_finite(out.l) || !d.is_finite(out.r) {
-        self.faults += 1
-        return d.Stereo {}
     }
     if self.fade_left > 0 && self.fade_frames > 0 {
-        let blend = self.fade_left as f64 / self.fade_frames as f64
-        out.l += (self.origin.l - out.l) * blend
-        out.r += (self.origin.r - out.r) * blend
-        self.fade_left -= 1
+        loop i in 0..m.min(n, self.fade_left) {
+            let blend = (self.fade_left - i) as f32 / self.fade_frames as f32
+            l[i] += (self.origin.l as f32 - l[i]) * blend
+            r[i] += (self.origin.r as f32 - r[i]) * blend
+        }
+        self.fade_left = m.max(self.fade_left - n, 0)
     }
-    self.previous = out
-    return out
+    self.previous = d.Stereo { l: l[n - 1] as f64, r: r[n - 1] as f64 }
 }
 
-fn Player.step(self: *Player) -> d.Stereo {
+// How many frames there are until something happens.
+fn Player.until(self: *Player, most: i64) -> i64 {
+    var n = m.min(most, block.FRAMES - self.turned % block.FRAMES)
+    if !self.playing { return n }
+    if self.pending >= 0 { n = m.min(n, m.max(self.boundary - self.position, 1)) }
+    if self.looping && self.loop_end > self.loop_start { n = m.min(n, m.max(self.loop_end - self.position, 1)) }
+    return if self.position < self.length { m.min(n, self.length - self.position) } else { n }
+}
+
+fn Player.piece(self: *Player, most: i64) -> i64 {
     if self.playing && self.pending >= 0 && self.position >= self.boundary {
-        let target = self.sections.ptr[self.pending]
-        let _ = self.jump(target, self.jump_policy)
+        let _ = self.jump(self.sections.ptr[self.pending], self.jump_policy)
     }
     if self.playing && self.looping && self.loop_end > self.loop_start && self.position >= self.loop_end {
         self.passes += 1
@@ -474,43 +499,52 @@ fn Player.step(self: *Player) -> d.Stereo {
         if self.looping {
             self.passes += 1
             self.rewind_sources(false)
-        } else if self.position == self.length {
-            self.plan.panic_keys()
-        }
+        } else if self.position == self.length { self.plan.panic_keys() }
     }
-    var bus = [d.Stereo {}; 16]
-    if self.position % 32 == 0 && self.playing {
-        self.plan.demand = self.console.demand()
-    }
-    let cursor = self.plan.frame
-    self.sources(^bus[0])
-    let sampled = self.plan.profile && (cursor + self.plan.monitor_frames) % 64 == 0
-    let out = self.mix_frame(^bus[0], self.position, cursor, self.plan.tempos.ptr[self.plan.tempo].bpm, sampled)
-    if self.playing { self.position += 1 }
-    return out
+    let n = self.until(most)
+    if self.playing { self.plan.demand = self.console.demand() }
+    self.sources(&self.bus, n)
+    self.out.frames = n
+    self.mixed(^self.bus[0], &self.out, self.position, self.plan.tempos.ptr[self.plan.tempo].bpm)
+    self.turned += n
+    if self.playing { self.position += n }
+    return n
+}
+fn Player.pass(self: *Player, frames: i64) {
+    var left = frames
+    loop left > 0 { left -= self.piece(left) }
 }
 
-/// Offline or parked renderer. Replay reconstructs DSP, tied notes and controllers exactly.
+/// Offline or parked renderer. All before `frame` is played unheard, so that notes, effects and controllers are where they would
+/// be: but for the last bits, since what moves does so once a block, and the blocks begin elsewhere.
 up fn Player.seek(self: *Player, frame: i64) -> bool {
     if frame < 0 || frame >= self.length {
         return false
     }
     self.restart(true)
-    loop i in 0..frame + self.console.latency_frames {
-        let _ = self.step()
-    }
+    self.pass(self.console.latency_frames)
+    self.turned = 0
+    self.pass(frame)
     self.primed = true
     return true
 }
 
-up fn Player.tick(self: *Player) -> d.Stereo {
+/// Renders on, at most so many frames, and up to where something happens: how many there are is returned. They are in `out`
+/// then, and the same ones in `plan.tap` and in the console's taps.
+up fn Player.next(self: *Player, most: i64) -> i64 {
     if !self.primed && self.playing {
         self.primed = true
-        loop i in 0..self.console.latency_frames {
-            let _ = self.step()
-        }
+        self.turned = 0
+        self.pass(self.console.latency_frames)
+        self.turned = 0
     }
-    return self.step()
+    return self.piece(most)
+}
+
+/// One frame, for whoever goes frame by frame: many times dearer than blocks.
+up fn Player.tick(self: *Player) -> d.Stereo {
+    let _ = self.next(1)
+    return d.Stereo { l: self.out.rows[0][0] as f64, r: self.out.rows[1][0] as f64 }
 }
 
 up fn Player.channels(self: *Player) -> i64 {
@@ -525,32 +559,41 @@ up fn Player.total_frames(self: *Player) -> i64 {
     return if self.looping { -1 } else { self.length + self.tail }
 }
 
-up fn Player.reset_to(self: *Player, frame: i64) -> void ! audio.AudioErr {
+up fn Player.reset_to(self: *Player, frame: i64) -> void ! block.Err {
     if frame != 0 {
-        return err(audio.AudioErr.InvalidArgs)
+        return err(block.Err.Refused)
     }
     self.restart(true)
     return ok()
 }
 
 up fn Player.render_frames(self: *Player, out: ?^f32, n: i64, start: i64) {
-    loop i in 0..n {
-        let y = self.tick()
+    var at = 0
+    loop at < n {
+        let k = self.next(n - at)
         if out != null {
-            out[2 * i] = y.l as f32
-            out[2 * i + 1] = y.r as f32
+            let (l, r) = (self.out.look(0), self.out.look(1))
+            loop i in 0..k {
+                out[2 * (at + i)] = l[i]
+                out[2 * (at + i) + 1] = r[i]
+            }
         }
+        at += k
     }
 }
 
-type Packet = {
-    bus: [16]d.Stereo = [d.Stereo { }; 16],
-    tap: d.Stereo = d.Stereo { },
-    output: d.Stereo = d.Stereo { },
-    cursor: i64 = 0,
+/// A block on its way from the sources to the mixer.
+up type Packet = {
+    bus: [16]block.Block,
+    /// What `plan.tap` was, and what is heard.
+    tap: block.Block,
+    out: block.Block,
+    position: i64 = 0,
     tempo: f64 = 0.0,
+    last: bool = false,
 }
 
+let AHEAD = 256
 /// Optional worker for buffered producers. Never invoke on the device
 /// callback. Keep this object at a stable address from begin through free.
 /// Commands and structural edits can run only between completed blocks.
@@ -558,36 +601,40 @@ up type Pipeline = {
     worker: sync.Thread = sync.Thread { handle: null },
     queue: sync.Semaphore = sync.Semaphore { },
     done: sync.Event = sync.Event { auto_reset: true },
+    alloc: ?mem.Allocator = null,
     player: ?*Player = null,
-    first: i64 = 0,
-    frames: [256]Packet = [Packet { }; 256],
+    /// What `render` made: `count` blocks, one after another, of 256 frames together.
+    blocks: [3]?*Packet = [null; 3],
+    count: i64 = 0,
 }
 
 fn mix_worker(arg: *u8) -> u32 {
     let work = arg as *Pipeline
-    var offset = 0
+    var at = 0
     loop {
         work.queue.acquire()
-        let p = work.player
-        if p == null { break }
-        loop j in offset..offset + 64 {
-            let frame = &work.frames[j]
-            let sampled = p.plan.profile && (frame.cursor + p.plan.monitor_frames) % 64 == 0
-            frame.output = p.mix_frame(^frame.bus[0], work.first + j, frame.cursor, frame.tempo, sampled)
-        }
-        offset += 64
-        if offset == 256 {
-            offset = 0
+        let (p, x) = (work.player, work.blocks[at])
+        if p == null || x == null { break }
+        p.mixed(^x.bus[0], &x.out, x.position, x.tempo)
+        at += 1
+        // Whoever waits may fill the blocks again at once.
+        if x.last {
+            at = 0
             work.done.set()
         }
     }
     return 0
 }
 
-up fn Pipeline.begin(self: *Pipeline) -> bool {
-    if self.worker.handle == null {
-        self.worker = sync.spawn(mix_worker, self as *u8)
+up fn Pipeline.begin(self: *Pipeline, a: mem.Allocator, sr: i64) -> bool {
+    if self.worker.handle != null { return true }
+    self.alloc = a
+    loop i in 0..3 {
+        let x = mem.create[Packet](a)
+        x.* = Packet { bus: buses(a, sr), tap: block.Block.new(a, block.STEREO, sr), out: block.Block.new(a, block.STEREO, sr) }
+        self.blocks[i] = x
     }
+    self.worker = sync.spawn(mix_worker, self as *u8)
     return self.worker.handle != null
 }
 
@@ -598,30 +645,44 @@ up fn Pipeline.free(self: *Pipeline) {
         self.worker.join()
         self.worker.handle = null
     }
+    let a = self.alloc
+    if a == null { return }
+    loop i in 0..3 {
+        let x = self.blocks[i]
+        if x == null { continue }
+        loop j in 0..16 { x.bus[j].free(a) }
+        x.tap.free(a)
+        x.out.free(a)
+        mem.destroy[Packet](a, x)
+        self.blocks[i] = null
+    }
 }
 
-/// A jump, loop edge or priming pass can reset both stages. Return false
-/// before touching either stage so the caller can use ordinary tick().
+/// The next 256 frames, in `blocks`. A jump, loop edge or priming pass can reset both stages: then it returns `false`
+/// before touching either of them, so that the caller can use `next`.
 up fn Pipeline.render(self: *Pipeline, p: *Player) -> bool {
     if self.worker.handle == null || !p.playing || !p.primed || !p.plan.primed { return false }
-    let end = p.position + 256
+    let end = p.position + AHEAD
     if end > p.length || p.pending >= 0 && end > p.boundary || p.looping && p.loop_end > p.loop_start && end > p.loop_end { return false }
     self.player = p
-    self.first = p.position
+    self.count = 0
     // Controls which affect demand are fixed between producer commands.
-    // Respect the same 32-frame update boundary as the scalar player.
-    let demand = p.console.demand()
-    loop group in 0..4 {
-        loop k in 0..64 {
-            let frame = &self.frames[group * 64 + k]
-            frame.bus = [d.Stereo { }; 16]
-            frame.cursor = p.plan.frame
-            if p.position % 32 == 0 { p.plan.demand = demand }
-            p.sources(^frame.bus[0])
-            frame.tempo = p.plan.tempos.ptr[p.plan.tempo].bpm
-            frame.tap = p.plan.tap
-            p.position += 1
-        }
+    p.plan.demand = p.console.demand()
+    loop p.position < end {
+        let x = self.blocks[self.count]
+        if x == null { break }
+        let n = m.min(end - p.position, block.FRAMES - p.turned % block.FRAMES)
+        x.position = p.position
+        p.sources(&x.bus, n)
+        x.tempo = p.plan.tempos.ptr[p.plan.tempo].bpm
+        x.out.frames = n
+        x.tap.frames = n
+        x.tap.clear()
+        x.tap.add(&p.plan.tap, 1.0, 1.0)
+        p.position += n
+        p.turned += n
+        x.last = p.position >= end
+        self.count += 1
         self.queue.release(1)
     }
     self.done.wait()

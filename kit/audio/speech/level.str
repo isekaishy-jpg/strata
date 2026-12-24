@@ -1,0 +1,160 @@
+//! Brings every voice to the same loudness, whoever is near the microphone and whoever sits far from it. A `mixer.Effect`.
+//!
+//!     let l = level.Level.new(alloc, level.Settings { })
+//!     try microphone_bus.insert(l, -1)                        // after `speech.noise`
+//!
+//! It listens to what is speech, and only to that: in the pauses it stays where it is, so that the room does not swell up. It
+//! moves slowly, for somebody who gets louder means it. Only what would go beyond `top` is taken back at once.
+
+use std.math
+use std.mem
+use kit.audio.block
+use kit.audio.fx
+use kit.audio.fx.limiter
+use kit.audio.measure.loudness
+use kit.audio.param
+use kit.audio.speech.detect
+use kit.audio.units
+
+up type Settings = {
+    /// How loud a voice comes out, in LUFS.
+    loud: f32 = -20.0,
+    /// By how many decibels it is raised at the most, and lowered.
+    up_to: f32 = 24.0,
+    down_to: f32 = 20.0,
+    /// By how many decibels a second it moves, once it knows the voice; four times that in the first three seconds of speech.
+    pace: f32 = 6.0,
+    /// No sample comes out above this.
+    top: f32 = 0.89,
+}
+
+up type Level = {
+    alloc: mem.Allocator,
+    dial: param.Dial[Settings],
+    /// The gain just now, for whoever draws it.
+    held: fx.Shown,
+    sense: ?*detect.Sense,
+    meter: *loudness.Loudness,
+    top: *limiter.Limiter,
+    // How loud the voice is, in LUFS, and over how many seconds of speech that is known.
+    voice: f64,
+    known: f64,
+    // The gain in decibels.
+    now: f32,
+}
+
+up fn Level.new(alloc: mem.Allocator, how: Settings) -> *Level {
+    let l = mem.create[Level](alloc)
+    l.* = Level {
+        alloc, dial: param.Dial.at(how), held: fx.Shown { }, sense: null, meter: loudness.Loudness.new(alloc),
+        top: limiter.Limiter.new(alloc, limiter.Settings { most: how.top }, limiter.AHEAD), voice: 0.0, known: 0.0, now: 0.0,
+    }
+    return l
+}
+fn Level.drop(l: *Level) {
+    let s = l.sense
+    if s == null { return }
+    s.free()
+    mem.destroy(l.alloc, s)
+    l.sense = null
+}
+/// `Err.Refused` for a rate below 3,000.
+up fn Level.prepare(l: *Level, rate: i64, layout: block.Layout) -> void ! block.Err {
+    let new = try detect.Sense.new(l.alloc, rate, detect.Settings { hold: 0.1 })
+    l.drop()
+    let s = mem.create[detect.Sense](l.alloc)
+    s.* = new
+    l.sense = s
+    try l.meter.prepare(rate, layout)
+    return l.top.prepare(rate, layout)
+}
+up fn Level.run(l: *Level, b: *block.Block, key: ?*block.Block) {
+    let long = b.frames as f64 / b.rate as f64
+    let _ = l.dial.next(long)
+    let how = &l.dial.now
+    l.meter.run(b, null)
+    let s = l.sense
+    if s == null { return }
+    s.take(b)
+    let x = l.meter.read().moment
+    // Not the ends of words, which are quieter than the voice is.
+    if s.speaks() && x > -70.0 && (l.known < 0.4 || x > l.voice - 8.0) {
+        l.known = math.min(l.known + long, 3.0)
+        l.voice += (x - l.voice) * long / l.known
+    }
+    let from = l.now
+    // Half a second is needed to know how loud somebody is.
+    if s.speaks() && l.known >= 0.4 {
+        let to = math.clamp(how.loud - l.voice as f32, -math.max(how.down_to, 0.0), math.max(how.up_to, 0.0))
+        // Somebody it has only just met is brought there soon.
+        let step = math.max(how.pace, 0.0) * long as f32 * (if l.known < 3.0 { 4.0 } else { 1.0 })
+        l.now += math.clamp(to - l.now, -step, step)
+    }
+    let (first, last) = (units.db(from as f64), units.db(l.now as f64))
+    l.held.put(last)
+    if !b.silent && !(from == 0.0 && l.now == 0.0) { b.scale(first, last) }
+    l.top.dial.set(limiter.Settings { most: how.top }, 0.0)
+    l.top.run(b, null)
+}
+up fn Level.latency(l: *Level) -> i64 { return l.top.latency() }
+up fn Level.tail(l: *Level) -> f64 { return 0.0 }
+up fn Level.clear(l: *Level) {
+    l.dial.settle()
+    let s = l.sense
+    if s != null { s.clear() }
+    l.meter.clear()
+    l.top.clear()
+    l.voice = 0.0
+    l.known = 0.0
+    l.now = 0.0
+}
+up fn Level.free(l: *Level) {
+    l.drop()
+    l.meter.free()
+    l.top.free()
+    mem.destroy(l.alloc, l)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test use kit.audio.fx.laws
+test use kit.audio.mixer
+
+test "it keeps the laws" {
+    laws.hold(fn(a: mem.Allocator) -> mixer.Effect { return Level.new(a, Settings { }) }, laws.Laws { cut: 0.001 })
+}
+
+test "near or far, a voice comes out as loud, and the room stays down between words" {
+    loop near in [0.03, 0.3, 2.0][..] {
+        let l = Level.new(&mem.heap, Settings { })
+        defer l.free()
+        try l.prepare(48000, block.STEREO)
+        let after = loudness.Loudness.new(&mem.heap)
+        defer after.free()
+        try after.prepare(48000, block.STEREO)
+        var b = block.Block.new(&mem.heap, block.STEREO, 48000)
+        defer b.free(&mem.heap)
+        b.frames = 128
+        var held: f32 = 0.0
+        loop at in 0..375 * 14 {
+            let t = at as f64 * 128.0 / 48000.0
+            // Speech for ten seconds, then a noise that goes on.
+            loop i in 0..128 {
+                let k = at * 128 + i
+                var x = 0.0
+                if t < 10.0 && k % 19200 < 14400 { loop n in 1..12 { x += math.sin(k as f64 * 0.0157 * n as f64) / (1.0 + math.abs(n as f64 - 5.0)) * 0.2 } }
+                b.row(0)[i] = (x * near + math.sin(k as f64 * k as f64 * 0.37) * 0.0002) as f32
+                b.row(1)[i] = b.row(0)[i]
+            }
+            l.run(&b, null)
+            assert(b.peak() <= 0.8901)
+            if at == 375 * 5 { after.restart() }
+            if at < 375 * 10 { after.run(&b, null) }
+            if at == 375 * 11 { held = l.held.get() }
+        }
+        assert(math.abs(after.read().whole + 20.0) < 1.0)
+        // In the pause it did nothing.
+        assert(l.held.get() == held)
+    }
+}

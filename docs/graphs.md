@@ -13,11 +13,11 @@ A **graph module** is a file marked as one: instead of being read in order, it s
 | The `snode`s hold | The wired graph is |
 |---|---|
 | functions that call each other | a structural graph of code |
-| processing steps with inputs and outputs (as the audio kit's nodes are today, by hand) | a dataflow graph |
+| processing steps with inputs and outputs (as the audio kit's buses are today, by hand) | a dataflow graph |
 | state and handlers for events | a state machine, or an event-driven system |
 | work that waits on input or I/O | concurrent work, run by a scheduler (below) |
 
-The audio kit already builds such a graph by hand: [`kit/audio/graph.str`](../kit/audio/graph.str) has nodes, connections between their buses, and `snode pull` walking upstream. A graph module makes that structure something the language knows.
+The audio kit already builds such a graph by hand: the buses of [`kit/audio/mixer.str`](../kit/audio/mixer.str) go into one another, with sends and effects between them, and are put in order whenever something is joined. A graph module makes that structure something the language knows.
 
 ## Wires
 

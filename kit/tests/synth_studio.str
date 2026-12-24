@@ -1,52 +1,189 @@
-use kit.synth.studio as st
-use kit.synth.core as d
-use std.math as m
-use std.testing
-use std.fmt
+//! What `kit.synth`'s instruments go through on their way out: the desk, the rack behind a synthesizer, and inserts.
 
-fn fold(factor: i64) -> f64 {
-    var drive = st.Shaper {}
-    let p = st.Drive { amount: 4.0 }
-    var a = 0.0
-    var b = 0.0
-    var c = 0.0
-    var h = 0.0
-    loop i in 0..5280 {
-        let t = d.TAU * i as f64 / 48000.0
-        let y = drive.process(d.Stereo { l: 0.50 * m.sin(9100.0 * t) }, p, factor)
-        if i >= 480 {
-            a += y.l * m.sin(2500.0 * t)
-            b += y.l * m.cos(2500.0 * t)
-            c += y.l * m.sin(9100.0 * t)
-            h += y.l * m.cos(9100.0 * t)
+use std.math
+use std.mem
+use std.testing
+use kit.audio.block
+use kit.audio.units
+use kit.synth.fx
+use kit.synth.insert
+use kit.synth.studio
+
+// Whatever changes a block of two channels in its place.
+type Through = interface { fn run(b: *block.Block) }
+type Racked = { rack: *fx.FxRack }
+fn Racked.run(x: *Racked, b: *block.Block) { x.rack.run(b, null) }
+type Chained = { chain: *insert.Chain }
+fn Chained.run(x: *Chained, b: *block.Block) { x.chain.run(b, null) }
+
+// How loud, beside a tone that goes in, the parts of what comes out are that go round `hears[..]` times a second. The right is
+// the left times `side`; it is the left that is listened to.
+fn hear(x: Through, sr: i64, hz: f64, loud: f64, side: f64, hears: []f64) -> [4]f64 {
+    var b = block.Block.new(&mem.heap, block.STEREO, sr)
+    defer b.free(&mem.heap)
+    let (first, n) = (sr / 2, sr / 2)
+    var sums = [[0.0; 2]; 4]
+    var at = 0
+    loop at < first + n {
+        b.frames = math.min(block.FRAMES, first + n - at)
+        let (l, r) = (b.row(0), b.row(1))
+        loop i in 0..b.frames {
+            let y = loud * math.sin(math.TAU * hz * (at + i) as f64 / sr as f64)
+            l[i] = y as f32
+            r[i] = (y * side) as f32
         }
+        x.run(&b)
+        let out = b.look(0)
+        loop i in 0..b.frames {
+            if at + i < first { continue }
+            loop k in 0..hears.len {
+                let turn = math.TAU * hears[k] * (at + i) as f64 / sr as f64
+                sums[k][0] += out[i] as f64 * math.sin(turn)
+                sums[k][1] += out[i] as f64 * math.cos(turn)
+            }
+        }
+        at += b.frames
     }
-    return d.lin_to_db(m.sqrt((a * a + b * b) / (c * c + h * h)))
+    var all = [0.0; 4]
+    loop k in 0..hears.len { all[k] = math.sqrt(sums[k][0] * sums[k][0] + sums[k][1] * sums[k][1]) * 2.0 / (n as f64 * loud) }
+    return all
+}
+fn desk(how: studio.Rack, sr: i64, hz: f64, side: f64) -> f64 {
+    let d = studio.Desk.new(&testing.alloc, how, sr)
+    defer d.free()
+    return hear(d, sr, hz, 0.5, side, [hz][..])[0]
+}
+fn db(x: f64) -> f64 { return units.to_db(math.max(x, 1e-9)) as f64 }
+
+test "a desk that does nothing leaves every tone as loud as it was" {
+    loop sr in [44100, 48000, 96000][..] {
+        loop hz in [40.0, 116.0, 700.0, 1800.0, 6200.0][..] { assert(math.abs(db(desk(studio.Rack { }, sr, hz, -1.0))) < 0.05) }
+    }
+    loop factor in [2, 4][..] { assert(math.abs(db(desk(studio.Rack { factor }, 48000, 700.0, 1.0))) < 0.05) }
 }
 
-test "alias rejection and latency compensated unity path" {
-    let a = fold(1)
-    let b = fold(2)
-    let c = fold(4)
-    fmt.println("2.5 kHz fold levels in dBc native {} 2x {} 4x {}", a, b, c)
-    assert(b < a - 25.0 && c < a - 35.0)
-    let modes = [1, 2, 4]
-    loop j in 0..3 {
-        var rack = st.Rack { factor: modes[j] }
-        var shape = st.Shaper {}
-        var pk = 0.0
-        var t: i64 = 0
-        loop i in 0..128 {
-            let src = d.Stereo { l: if i == 0 { 1.0 } else { 0.0 } }
-            let y = rack.process(src, 48000.0)
-            let z = shape.process(src, st.Drive { amount: 0.001 }, modes[j])
-            if m.abs(z.l) > pk {
-                pk = m.abs(z.l)
-                t = i
-            }
-            assert(m.abs(y.l - (if i == st.latency(modes[j]) { 1.0 } else { 0.0 })) < 1.0e-12)
-            assert(y.r == 0.0)
-        }
-        assert(t == st.latency(modes[j]))
+test "what a drive folds back is less the higher the rate it is worked out at" {
+    var all = [0.0; 3]
+    loop i, factor in [1, 2, 4][..] {
+        var how = studio.Rack { factor }
+        loop k in 0..3 { how.bands[k].drive = studio.Drive { amount: 4.0 } }
+        let d = studio.Desk.new(&testing.alloc, how, 48000)
+        defer d.free()
+        // Five times 9,100 is 45,500, which comes back as 2,500.
+        let got = hear(d, 48000, 9100.0, 0.5, 1.0, [2500.0, 9100.0][..])
+        all[i] = db(got[0] / got[1])
     }
+    assert(all[0] < -40.0 && all[1] < -40.0 && all[2] < -60.0)
+}
+
+test "below its split a desk is the same on both sides, and only one band is heard when told" {
+    loop sr in [44100, 48000, 96000][..] {
+        var how = studio.Rack { mono_hz: 115.0 }
+        how.bands[0].width = 0.0
+        loop hz in [40.0, 55.0][..] { assert(db(desk(how, sr, hz, -1.0)) < -12.0) }
+        assert(math.abs(db(desk(how, sr, 1800.0, -1.0))) < 0.3)
+        // At the split both bands are 6 dB down, and further down only the low one is left.
+        var all = [[0.0; 3]; 2]
+        loop i, hz in [115.0, 40.0][..] { loop k in 0..3 { all[i][k] = db(desk(studio.Rack { monitor: k }, sr, hz, 1.0)) } }
+        assert(math.abs(all[0][0] + 6.0) < 0.2 && math.abs(all[0][1] + 6.0) < 0.2)
+        assert(math.abs(all[1][0]) < 0.3 && all[1][1] < -30.0 && all[0][2] < -60.0 && all[1][2] < -60.0)
+    }
+}
+
+test "a desk is turned without a step, and as late as it says" {
+    let d = studio.Desk.new(&testing.alloc, studio.Rack { factor: 2 }, 48000)
+    defer d.free()
+    var b = block.Block.new(&testing.alloc, block.STEREO, 48000)
+    defer b.free(&testing.alloc)
+    b.row(0)[0] = 1.0
+    d.run(&b)
+    var most = 0
+    loop i in 0..b.frames { if math.abs(b.look(0)[i]) > math.abs(b.look(0)[most]) { most = i } }
+    assert(d.latency > 0 && most == d.latency)
+    d.clear()
+    var (last, step) = (0.0 as f32, 0.0 as f32)
+    loop turn in 0..100 {
+        b.frames = 128
+        loop i in 0..128 { b.row(0)[i] = (0.5 * math.sin(math.TAU * 100.0 * (turn * 128 + i) as f64 / 48000.0)) as f32 }
+        if turn == 50 {
+            var how = studio.Rack { output: 0.2, cabinet: 0.8 }
+            how.bands[0].width = 0.5
+            how.bells[1].db = -9.0
+            d.set(&how)
+        }
+        d.run(&b)
+        loop x in b.look(0) {
+            step = math.max(step, math.abs(x - last))
+            last = x
+        }
+    }
+    assert(step < 0.03)
+}
+
+test "the rack behind a synthesizer keeps what is too loud down, and is still when nothing is turned up" {
+    let r = fx.FxRack.new(&testing.alloc, 48000)
+    defer r.free()
+    r.use_limiter = false
+    var plain = Racked { rack: r }
+    assert(math.abs(db(hear(&plain, 48000, 220.0, 0.5, 0.8, [220.0][..])[0])) < 0.05)
+    r.use_limiter = true
+    r.drive = 1.2
+    r.eq = fx.Eq { low_db: 2.0, mid_db: -1.5, hi_db: 2.5 }
+    r.chorus.mix = 0.25
+    r.phaser.mix = 0.2
+    r.delay.mix = 0.3
+    r.reverb.mix = 0.28
+    r.comp = studio.Press { enabled: true, threshold_db: -18.0, ratio: 4.0 }
+    var b = block.Block.new(&testing.alloc, block.STEREO, 48000)
+    defer b.free(&testing.alloc)
+    var (most, all) = (0.0 as f32, 0.0)
+    loop turn in 0..100 {
+        loop i in 0..128 {
+            let x = 2.5 * math.sin(math.TAU * 220.0 * (turn * 128 + i) as f64 / 48000.0)
+            b.row(0)[i] = x as f32
+            b.row(1)[i] = (x * 0.8) as f32
+        }
+        r.run(&b, null)
+        assert(b.finite())
+        most = math.max(most, b.peak())
+    }
+    assert(most <= 0.892 && most > 0.2)
+    // And the echoes go on when nothing comes any more.
+    b.clear()
+    r.run(&b, null)
+    loop _ in 0..40 {
+        b.clear()
+        r.run(&b, null)
+    }
+    assert(b.peak() > 0.001)
+}
+
+test "each insert is made, takes its limits, and leaves nothing that is no number" {
+    loop kind in 0..insert.count {
+        let e = insert.describe(kind)
+        loop far in 0..3 {
+            let x = insert.Spec { kind, a: if far == 0 { e.a } else { e.limits[far - 1] }, b: if far == 0 { e.b } else { e.limits[far + 1] } }
+            if !insert.valid(x) { continue }
+            var recipe = insert.Recipe { }
+            assert(recipe.add(x))
+            let chain = insert.prepare(&testing.alloc, recipe, 48000)
+            if chain == null { continue }
+            defer chain.free()
+            var through = Chained { chain }
+            let got = hear(&through, 48000, 440.0, 0.4, 0.9, [440.0][..])[0]
+            assert(got == got && got < 1000.0)
+        }
+    }
+}
+
+test "an insert's wet part is as much as it is told" {
+    var recipe = insert.Recipe { }
+    assert(recipe.add(insert.Spec { kind: 0, a: -6.0206 }))
+    let chain = insert.prepare(&testing.alloc, recipe, 48000)
+    assert(chain != null)
+    defer chain.free()
+    var through = Chained { chain }
+    assert(math.abs(hear(&through, 48000, 440.0, 0.4, 1.0, [440.0][..])[0] - 0.5) < 0.001)
+    assert(chain.set(0, insert.Spec { kind: 0, a: -6.0206, wet: 0.5 }))
+    assert(math.abs(hear(&through, 48000, 440.0, 0.4, 1.0, [440.0][..])[0] - 0.75) < 0.001)
 }

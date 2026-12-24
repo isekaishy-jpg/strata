@@ -1,0 +1,159 @@
+//! What effects are made of, beside filters and delays: the sound as it was, to mix with what became of it, and slow waves.
+//!
+//! An effect is a record with the methods of `mixer.Effect`. All in `kit/audio/fx` have the same form: `Settings`, a plain
+//! value that is good as it stands, a `param.Dial` of it, which any one thread turns while the sound runs, and `run`:
+//!
+//!     let e = try echo.Echo.new(alloc, echo.Settings { seconds: 0.35 })
+//!     try music.insert(e, -1)                                 // the bus frees it
+//!     e.dial.set(echo.Settings { seconds: 0.35, back: 0.7 }, 2.0)     // there in two seconds
+//!
+//! Without a mixer it is `prepare`, once, and then `run` for each block. What holds for all of them is in `kit.audio.fx.laws`,
+//! which can be asked about one's own.
+
+use std.atomic
+use std.math
+use std.mem
+use block
+use delay
+
+/// The sound as it came, held back as long as the effect takes, so that the two fit together.
+up type Dry = { alloc: mem.Allocator, was: block.Block, later: delay.Later, from: f32, fresh: bool }
+
+/// For an effect whose `latency` is `late`.
+up fn Dry.new(alloc: mem.Allocator, layout: block.Layout, rate: i64, late: i64) -> Dry {
+    return Dry { alloc, was: block.Block.new(alloc, layout, rate), later: delay.Later.new(alloc, layout, late), from: 1.0, fresh: true }
+}
+up fn Dry.free(d: *Dry) {
+    d.was.free(d.alloc)
+    d.later.free()
+}
+up fn Dry.clear(d: *Dry) {
+    d.later.clear()
+    d.fresh = true
+}
+/// Before the effect changes the block. `mix` is how much of the effect there is to be at the end of it, 0.0 to 1.0.
+up fn Dry.keep(d: *Dry, b: *block.Block, mix: f32) {
+    if d.fresh { d.from = mix }
+    d.fresh = false
+    // Nobody will hear it, and nothing has to be remembered.
+    if d.later.frames == 0 && d.from == 1.0 && mix == 1.0 { return }
+    d.was.frames = b.frames
+    d.was.silent = b.silent
+    loop c in 0..b.layout.channels { mem.copy_bytes(d.was.rows[c] as ^u8, b.rows[c] as ^u8, b.frames * 4) }
+    d.later.run(&d.was)
+}
+/// After it.
+up fn Dry.mix(d: *Dry, b: *block.Block, mix: f32) {
+    let first = d.from
+    d.from = mix
+    if first == 1.0 && mix == 1.0 { return }
+    b.scale(first, mix)
+    b.add(&d.was, 1.0 - first, 1.0 - mix)
+}
+
+/// How often something goes round until it is 100 dB down, when so much of it is left each time: for the `tail` of what goes
+/// round. From 1.0 on that is for ever.
+up fn rounds(left: f64) -> f64 { return if left >= 0.9999 { 1e18 } else if left > 0.0 { -16.609640474436812 / math.log2(left) } else { 0.0 } }
+
+/// A number the audio thread shows to others, such as how much a compressor holds back.
+up type Shown = { bits: i32 = 0x3F800000 }
+up fn Shown.put(s: *Shown, x: f32) {
+    var y = x
+    atomic.store(&s.bits, (&y as *i32).*, atomic.Order.Relaxed)
+}
+/// From any thread. 1.0 as long as nothing was put.
+up fn Shown.get(s: *Shown) -> f32 {
+    var y = atomic.load(&s.bits, atomic.Order.Relaxed)
+    return (&y as *f32).*
+}
+
+/// The form of a slow wave.
+up type Form: u8 =
+    | Sine
+    | Triangle
+    /// Up evenly, and down at once.
+    | Rise
+    /// Down evenly, and up at once.
+    | Fall
+    /// High for half of the time.
+    | Square
+    /// To another height each round, smoothly; for ever the same ones.
+    | Drift
+
+/// Somewhere between -1 and 1 for each round.
+fn height(round: i64) -> f64 {
+    var x = (round as u64 +% 1) *% 0x9E3779B97F4A7C15
+    x = (x ^ x >> 30) *% 0xBF58476D1CE4E5B9
+    x = (x ^ x >> 27) *% 0x94D049BB133111EB
+    return ((x ^ x >> 31) >> 11) as f64 * 2.220446049250313e-16 - 1.0
+}
+/// The height, from -1 to 1, after so many rounds.
+up fn Form.at(f: Form, rounds: f64) -> f64 {
+    let whole = math.floor(rounds)
+    let t = rounds - whole
+    return match f {
+        Sine => math.sin(t * math.TAU)
+        Triangle => if t < 0.25 { t * 4.0 } else if t < 0.75 { 2.0 - t * 4.0 } else { t * 4.0 - 4.0 }
+        Rise => t * 2.0 - 1.0
+        Fall => 1.0 - t * 2.0
+        Square => if t < 0.5 { 1.0 } else { -1.0 }
+        Drift => {
+            let (a, b) = (height(whole as i64), height(whole as i64 + 1))
+            a + (b - a) * t * t * (3.0 - 2.0 * t)
+        }
+    }
+}
+
+/// How far a slow wave has come, in rounds.
+up type Swing = { at: f64 = 0.0 }
+/// On by a block: where it is at its beginning and at its end.
+up fn Swing.next(s: *Swing, hz: f32, frames: i64, rate: i64) -> (f64, f64) {
+    let from = s.at
+    let to = from + (if math.is_finite(hz) { math.clamp(hz as f64, 0.0, 1000.0) } else { 0.0 }) * frames as f64 / rate as f64
+    // `Drift` counts rounds, so they are only let go after very many.
+    s.at = if to > 1e9 { to - 1e9 } else { to }
+    return (from, to)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test "the sound as it was fits what became of it" {
+    var d = Dry.new(&mem.heap, block.MONO, 48000, 150)
+    defer d.free()
+    var late = delay.Later.new(&mem.heap, block.MONO, 150)
+    defer late.free()
+    var b = block.Block.new(&mem.heap, block.MONO, 48000)
+    defer b.free(&mem.heap)
+    // Something that only takes its time: half of each is the sound.
+    var at = 0
+    loop turn in 0..40 {
+        b.frames = 1 + (turn * 37) % 128
+        loop i in 0..b.frames { b.row(0)[i] = math.sin((at + i) as f64 * 0.05) as f32 }
+        d.keep(&b, 0.5)
+        late.run(&b)
+        d.mix(&b, 0.5)
+        loop i in 0..b.frames {
+            let want: f32 = if at + i < 150 { 0.0 } else { math.sin((at + i - 150) as f64 * 0.05) as f32 }
+            assert(math.abs(b.look(0)[i] - want) < 1e-6)
+        }
+        at += b.frames
+    }
+}
+
+test "slow waves keep within 1, and drift goes on from where it was" {
+    loop f in [Form.Sine, Form.Triangle, Form.Rise, Form.Fall, Form.Square, Form.Drift][..] {
+        var (low, high) = (1.0, -1.0)
+        loop i in 0..100000 {
+            let x = f.at(i as f64 * 0.01)
+            low = math.min(low, x)
+            high = math.max(high, x)
+        }
+        assert(low >= -1.0 && low < -0.95 && high <= 1.0 && high > 0.95)
+    }
+    loop i in 1..100 { assert(math.abs(Form.Drift.at(i as f64) - Form.Drift.at(i as f64 - 1e-6)) < 1e-6) }
+    var s = Swing { }
+    let (a, b) = s.next(2.0, 128, 48000)
+    let (c, _) = s.next(2.0, 128, 48000)
+    assert(a == 0.0 && b == c && math.abs(b - 256.0 / 48000.0) < 1e-12)
+}

@@ -1,0 +1,782 @@
+//! A sound held in memory, ready to be played by any number of voices at once.
+//!
+//!     let step = try sound.load(alloc, "steps/gravel_03.flac")
+//!     defer step.free()
+//!
+//! Whatever file it came from, it is a row of numbers for each channel, at the rate the file has or one that is asked for. What
+//! is long (music, ambience) is better streamed: see `stream`.
+
+use std.math
+use std.mem
+use block
+use codec
+use codec.any
+use codec.qoa
+test use codec.wav
+use resample
+
+// ---------------------------------------------------------------------------
+// The sound
+
+/// How the numbers are held.
+up type Hold: u8 =
+    /// `Short` for files of up to 16 bits, else `Float`.
+    | AsFound
+    /// 16 bits: half as much memory, and no slower. What a file has more of is rounded, with dither.
+    | Short
+    /// 32 bits.
+    | Float
+    /// 3.6 bits, packed as in a QOA file: a fifth of `Short`. It is unpacked while it plays, which costs a voice about 9 ns a
+    /// frame more, and it has a little noise that follows the sound, 30 to 45 dB below it. For thousands of steps and words.
+    | Small
+
+/// What to make of a file on the way. As it stands, nothing.
+up type Load = {
+    hold: Hold = Hold.AsFound,
+    /// Frames a second, if they are to be others than the file's. At the mixer's rate, a sound that is played at its own speed
+    /// costs next to nothing.
+    rate: i64 = 0,
+    /// Other channels: one, for a sound that has a place in the world.
+    layout: ?block.Layout = null,
+    /// What is repeated instead of what the file says, in frames of the file. Where the rate is changed as well, its ends are
+    /// moved to the nearest whole frames, which a very short one would be out of tune by.
+    repeat: ?codec.Repeat = null,
+    /// Only a part of it, in seconds. What is repeated and what is marked move along.
+    start: f64 = 0.0,
+    seconds: f64 = 1e18,
+    /// Whether a file that says how loud it is (ReplayGain) sets `gain` by that.
+    level: bool = false,
+}
+
+/// Only read from once it is made, by any threads.
+up type Sound = {
+    alloc: mem.Allocator,
+    rate: i64,
+    layout: block.Layout,
+    frames: i64,
+    /// What is repeated by a voice that is not told otherwise.
+    repeat: ?codec.Repeat,
+    /// What each voice's own gain is multiplied with.
+    gain: f32,
+    /// What the file said: words, pictures, and marks, in frames of the sound.
+    tags: codec.Tags,
+    /// How it is held, and never `AsFound`.
+    held: Hold,
+    // The rows, each `step` bytes from the one before, and then two bytes for each `PART` frames: how loud it gets in them, and
+    // from them on.
+    data: ^u8,
+    step: i64,
+    bytes: i64,
+    loud: ^u8,
+}
+
+/// Frames for which it is known how loud they get.
+up let PART = 1024
+
+/// A channel of a sound that is held as `Short`.
+up fn Sound.shorts(s: *Sound, channel: i64) -> ^i16 {
+    assert(s.held == Hold.Short)
+    return ^s.data[channel * s.step] as ^i16
+}
+/// A channel of one that is held as `Float`.
+up fn Sound.floats(s: *Sound, channel: i64) -> ^f32 {
+    assert(s.held == Hold.Float)
+    return ^s.data[channel * s.step] as ^f32
+}
+
+// ---------------------------------------------------------------------------
+// Packed ones
+
+// A channel of a `Small` sound is its slices, eight bytes each, and then what foretells the next number as it is at every 32nd
+// of them, so that one gets to any place without unpacking more than 640 frames.
+let MARKS = 32
+fn slices_of(frames: i64) -> i64 { return (frames + qoa.SLICE - 1) / qoa.SLICE }
+fn small_step(frames: i64) -> i64 {
+    let n = slices_of(frames)
+    return (n * 8 + (n + MARKS - 1) / MARKS * sizeof(qoa.Teller) + 31) / 32 * 32
+}
+
+// A place that is read on from: the slices before `next` are kept, back to `from` or as many as there is room for.
+let KEPT = 4
+type Spool = { next: i64 = 0, from: i64 = 0, teller: qoa.Teller = qoa.Teller { }, kept: [KEPT * qoa.SLICE]i16 = [0; KEPT * qoa.SLICE] }
+/// Where one channel of a `Small` sound is read, by one reader. It keeps two places, so that a repeat's end and its beginning
+/// do not cost anything where they meet.
+up type Reel = { spools: [2]Spool = [Spool { }; 2], last: i64 = 0 }
+
+/// So many frames of a channel from `at` on, all of which must be in the sound.
+up fn Reel.read(r: *Reel, s: *Sound, channel: i64, at: i64, out: []i16) {
+    let slices = ^s.data[channel * s.step] as ^u64
+    let first = at / qoa.SLICE
+    var which = -1
+    loop k in 0..2 {
+        let p = &r.spools[k ^ r.last]
+        // It has it still, or gets there sooner than from a mark.
+        let near = first <= p.next || first / MARKS == p.next / MARKS
+        if which < 0 && p.next > p.from && first >= math.max(p.from, p.next - KEPT) && near { which = k ^ r.last }
+    }
+    if which < 0 {
+        which = 1 - r.last
+        let p = &r.spools[which]
+        let mark = first / MARKS
+        p.teller = (^slices[slices_of(s.frames)] as ^qoa.Teller)[mark]
+        p.from = mark * MARKS
+        p.next = p.from
+    }
+    r.last = which
+    let p = &r.spools[which]
+    var i = 0
+    loop i < out.len {
+        let (slice, inside) = ((at + i) / qoa.SLICE, (at + i) % qoa.SLICE)
+        loop p.next <= slice {
+            qoa.unpack(slices[p.next], &p.teller, ^p.kept[(p.next % KEPT) * qoa.SLICE], 1)
+            p.next += 1
+        }
+        let n = math.min(qoa.SLICE - inside, out.len - i)
+        let from = ^p.kept[(slice % KEPT) * qoa.SLICE + inside]
+        loop k in 0..n { out[i + k] = from[k] }
+        i += n
+    }
+}
+
+up fn Sound.seconds(s: *Sound) -> f64 { return s.frames as f64 / s.rate as f64 }
+/// Where the mark of this name is, in seconds.
+up fn Sound.marker(s: *Sound, name: str) -> ?f64 {
+    let m = s.tags.marker(name)
+    if m == null { return null }
+    return m as f64 / s.rate as f64
+}
+
+/// No voice may be playing it any more: `Mixer.forget` sees to that.
+up fn Sound.free(s: *Sound) {
+    if s.bytes > 0 { s.alloc.free(s.data, s.bytes as u64, 32) }
+    s.tags.free()
+}
+
+// How loud, as a byte: in half decibels, 240 being full scale, rounded up; 0 is nothing at all.
+fn loud_byte(peak: f32) -> u8 {
+    if peak <= 0.0 { return 0 }
+    return math.clamp(math.ceil(240.0 + 40.0 * math.log10(peak as f64)), 1.0, 255.0) as u8
+}
+fn gains() -> [256]f32 {
+    var out: [256]f32 = [0.0; 256]
+    loop i in 1..256 { out[i] = math.pow(10.0, (i - 240) as f64 / 40.0) as f32 }
+    return out
+}
+let GAINS: [256]f32 = gains()
+
+/// The loudest there is around a frame, or a little above: over the `PART` frames that it is one of. For what is before the
+/// sound or after it, 0.
+up fn Sound.loud_at(s: *Sound, frame: i64) -> f32 {
+    if frame < 0 || frame >= s.frames { return 0.0 }
+    return GAINS[s.loud[frame / PART * 2]]
+}
+/// The loudest there is from a frame to the end, or a little above.
+up fn Sound.loud_from(s: *Sound, frame: i64) -> f32 {
+    if frame >= s.frames { return 0.0 }
+    return GAINS[s.loud[math.max(frame, 0) / PART * 2 + 1]]
+}
+
+/// `b` filled from `frame` on, with silence after the end: how many frames there were.
+up fn Sound.read(s: *Sound, frame: i64, b: *block.Block) -> i64 {
+    assert(b.layout.channels == s.layout.channels && frame >= 0)
+    let n = math.clamp(s.frames - frame, 0, b.frames)
+    loop c in 0..s.layout.channels {
+        let to = b.row(c)
+        if s.held == Hold.Float {
+            mem.copy_bytes(to.ptr as ^u8, ^s.floats(c)[frame] as ^u8, n * 4)
+        } else {
+            var some: [block.FRAMES]i16 = [0; block.FRAMES]
+            if s.held == Hold.Small && n > 0 {
+                var reel = Reel { }
+                reel.read(s, c, frame, some[0..n])
+            }
+            let from = if s.held == Hold.Small { some[..].ptr } else { ^s.shorts(c)[frame] }
+            loop i in 0..n { to[i] = from[i] as f32 * 3.0517578125e-5 }
+        }
+        loop i in n..b.frames { to[i] = 0.0 }
+    }
+    b.silent = n == 0
+    return n
+}
+
+// ---------------------------------------------------------------------------
+// Repeats
+
+/// Which passes of a repeat are played, and which one is on. The way from any frame that is played, before, in or after the
+/// repeat, to the one it is in the sound.
+up type Turns = {
+    // Nothing is repeated when `passes` is 0. The last pass goes on to the sound's end.
+    from: i64 = 0,
+    to: i64 = 0,
+    passes: i64 = 0,
+    both_ways: bool = false,
+    done: i64 = 0,
+}
+/// For a voice that begins at frame `start` of a sound of so many `frames`.
+up fn Turns.of(r: ?codec.Repeat, start: i64, frames: i64) -> Turns {
+    if r == null { return Turns { } }
+    let to = math.min(r.to, frames)
+    if r.from < 0 || to <= r.from || start >= to || r.times < 2 { return Turns { } }
+    // There and back is one time, and the last ends there.
+    let passes = if r.both_ways && r.times < codec.FOREVER / 2 { r.times * 2 - 1 } else { r.times }
+    return Turns { from: r.from, to, passes, both_ways: r.both_ways }
+}
+/// Whether the frames from `first` to before `end` are those of the sound, one after another.
+up fn Turns.straight(t: *Turns, first: i64, end: i64, frames: i64) -> bool {
+    if t.passes == 0 { return first >= 0 && end <= frames }
+    if t.both_ways && (t.done & 1) == 1 { return false }
+    return first >= (if t.done > 0 { t.from } else { 0 }) && end <= (if t.done >= t.passes - 1 { frames } else { t.to })
+}
+/// Frame `i`, as counted in the pass that is on: which one of the sound it is, or -1 for silence; how many there are with it
+/// that follow in the same way; and whether that is backwards.
+up fn Turns.spot(t: *Turns, i: i64, frames: i64) -> (i64, i64, bool) {
+    var (at, d) = (i, t.done)
+    let long = t.to - t.from
+    if t.passes > 0 {
+        if at >= t.to && d < t.passes - 1 {
+            let n = math.min((at - t.to) / long + 1, t.passes - 1 - d)
+            at -= n * long
+            d += n
+        } else if at < t.from && d > 0 {
+            let n = math.min((t.from - at - 1) / long + 1, d)
+            at += n * long
+            d -= n
+        }
+    }
+    if at < 0 { return (-1, -at, false) }
+    if at >= frames { return (-1, codec.FOREVER, false) }
+    if t.passes == 0 { return (at, frames - at, false) }
+    if t.both_ways && (d & 1) == 1 { return (t.from + t.to - 1 - at, t.to - at, true) }
+    // In front of the repeat, up to where it begins; in it, up to where it ends; in the last pass, to the end of all.
+    return (at, (if d >= t.passes - 1 { frames } else { t.to }) - at, false)
+}
+/// Frames as they are played, from `first` on, into `out`: silence before the sound and after it, and round and round in it.
+up fn Turns.lay[T](t: *Turns, row: ^T, frames: i64, first: i64, out: []T) {
+    var i = 0
+    loop i < out.len {
+        let (at, many, back) = t.spot(first + i, frames)
+        let n = math.min(many, out.len - i)
+        if at < 0 {
+            mem.zero_bytes(^out[i] as ^u8, n * sizeof(T))
+        } else if back {
+            loop k in 0..n { out[i + k] = row[at - k] }
+        } else {
+            mem.copy_bytes(^out[i] as ^u8, ^row[at] as ^u8, n * sizeof(T))
+        }
+        i += n
+    }
+}
+/// The same of a channel of a `Small` sound.
+up fn Turns.unpack(t: *Turns, reel: *Reel, s: *Sound, channel: i64, first: i64, out: []i16) {
+    var i = 0
+    loop i < out.len {
+        let (at, many, back) = t.spot(first + i, s.frames)
+        let n = math.min(many, out.len - i)
+        if at < 0 {
+            loop k in 0..n { out[i + k] = 0 }
+        } else if back {
+            reel.read(s, channel, at - n + 1, out[i..i + n])
+            loop k in 0..n / 2 {
+                let x = out[i + k]
+                out[i + k] = out[i + n - 1 - k]
+                out[i + n - 1 - k] = x
+            }
+        } else {
+            reel.read(s, channel, at, out[i..i + n])
+        }
+        i += n
+    }
+}
+/// Goes back to the beginning of the repeat once a place has come to its end, as often as is due.
+up fn Turns.pass(t: *Turns, at: *i64) {
+    if t.passes == 0 || at.* >> 32 < t.to || t.done >= t.passes - 1 { return }
+    let long = t.to - t.from
+    let n = math.min(((at.* >> 32) - t.to) / long + 1, t.passes - 1 - t.done)
+    at.* -= n * long << 32
+    t.done += n
+}
+
+// ---------------------------------------------------------------------------
+// Making one
+
+let EACH = 4096
+
+// Rows that grow, for sounds that do not say how long they are.
+type Grow = {
+    alloc: mem.Allocator,
+    short: bool,
+    channels: i64,
+    room: i64,
+    have: i64,
+    step: i64,
+    data: ^u8,
+    dither: [block.CHANNELS]codec.Round,
+}
+
+fn wide(short: bool, room: i64) -> i64 { return (room * (if short { 2 } else { 4 }) + 31) / 32 * 32 }
+fn room_for(alloc: mem.Allocator, bytes: i64) -> ^u8 {
+    let p = alloc.alloc(bytes as u64, 32)
+    if p == null { panic("kit.audio.sound: no memory") }
+    return p
+}
+fn Grow.size(g: *Grow) -> u64 { return math.max(g.step * g.channels, 32) as u64 }
+fn Grow.of(alloc: mem.Allocator, short: bool, channels: i64, room: i64) -> Grow {
+    // Up to a slice more, for those that are packed.
+    let step = wide(short, room + qoa.SLICE)
+    let data = room_for(alloc, math.max(step * channels, 32))
+    var g = Grow { alloc, short, channels, room, have: 0, step, data, dither: [codec.Round { }; block.CHANNELS] }
+    loop c in 0..channels { g.dither[c].seed = (c * 7919 + 1) as u32 }
+    return g
+}
+fn Grow.free(g: *Grow) { g.alloc.free(g.data, g.size(), 32) }
+// `n` more frames, each channel's from `rows[c]` on.
+fn Grow.add(g: *Grow, rows: []^f32, n: i64) {
+    if g.have + n > g.room {
+        var more = Grow.of(g.alloc, g.short, g.channels, math.max(g.have + n, g.room * 2))
+        loop c in 0..g.channels { mem.copy_bytes(^more.data[c * more.step], ^g.data[c * g.step], g.have * (if g.short { 2 } else { 4 })) }
+        g.free()
+        g.data = more.data
+        g.step = more.step
+        g.room = more.room
+    }
+    var whole: [EACH]i32 = [0; EACH]
+    loop c in 0..g.channels {
+        let to = ^g.data[c * g.step]
+        if !g.short {
+            mem.copy_bytes(^to[g.have * 4], rows[c] as ^u8, n * 4)
+            continue
+        }
+        let out = ^(to as ^i16)[g.have]
+        var i = 0
+        loop i < n {
+            let m = math.min(n - i, EACH)
+            g.dither[c].run(^rows[c][i], m, 16, whole[..].ptr)
+            loop k in 0..m { out[i + k] = whole[k] as i16 }
+            i += m
+        }
+    }
+    g.have += n
+}
+
+// The sound of what was gathered: as long as it is, and knowing how loud it is where.
+fn Grow.done(g: *Grow, rate: i64, layout: block.Layout, tags: codec.Tags, small: bool) -> Sound {
+    let parts = (g.have + PART - 1) / PART
+    let step = if small { small_step(g.have) } else { wide(g.short, g.have) }
+    let bytes = math.max(step * g.channels + parts * 2, 32)
+    let data = room_for(g.alloc, bytes)
+    loop c in 0..g.channels {
+        if !small {
+            mem.copy_bytes(^data[c * step], ^g.data[c * g.step], g.have * (if g.short { 2 } else { 4 }))
+            continue
+        }
+        // There is room for a last slice that goes past the end.
+        let (from, slices, many) = (^g.data[c * g.step] as ^i16, ^data[c * step] as ^u64, slices_of(g.have))
+        loop i in g.have..many * qoa.SLICE { from[i] = 0 }
+        var (teller, size) = (qoa.Teller { }, 0)
+        loop k in 0..many {
+            if k % MARKS == 0 { (^slices[many] as ^qoa.Teller)[k / MARKS] = teller }
+            slices[k] = qoa.pack(^from[k * qoa.SLICE], 1, &teller, &size)
+        }
+    }
+    let s = Sound {
+        alloc: g.alloc, rate, layout, frames: g.have, repeat: null, gain: 1.0, tags, data, step, bytes,
+        held: if small { Hold.Small } else if g.short { Hold.Short } else { Hold.Float },
+        loud: ^data[step * g.channels],
+    }
+    var after: u8 = 0
+    loop k in 0..parts {
+        let p = parts - 1 - k
+        let (from, end) = (p * PART, math.min((p + 1) * PART, g.have))
+        var most: f32 = 0.0
+        loop c in 0..g.channels {
+            if g.short {
+                let row = ^g.data[c * g.step] as ^i16
+                var m: i32 = 0
+                loop i in from..end { m = math.max(m, math.abs(row[i] as i32)) }
+                most = math.max(most, m as f32 * 3.0517578125e-5)
+            } else {
+                most = math.max(most, block.peak((^g.data[c * g.step] as ^f32)[from..end]))
+            }
+        }
+        let b = loud_byte(most)
+        after = math.max(after, b)
+        s.loud[p * 2] = b
+        s.loud[p * 2 + 1] = after
+    }
+    g.free()
+    return s
+}
+
+// The frames of `r`, no more than `most`, as the sound is to have them.
+fn gather(alloc: mem.Allocator, r: codec.Reader, g: *Grow, said: codec.Info, layout: block.Layout, rate: i64, most: i64) -> void ! block.Err {
+    let (from, to) = (said.layout.channels, layout.channels)
+    let folds = layout != said.layout
+    var left = most
+    let room = mem.alloc_array[f32](alloc, EACH * (from + to))
+    defer mem.free_array[f32](alloc, room, EACH * (from + to))
+    var rows: [block.CHANNELS]^f32 = [room; block.CHANNELS]
+    var out: [block.CHANNELS]^f32 = [room; block.CHANNELS]
+    loop c in 0..from { rows[c] = ^room[c * EACH] }
+    loop c in 0..to { out[c] = if folds { ^room[(from + c) * EACH] } else { rows[c] } }
+    let fold = block.Fold.usual(said.layout, layout)
+
+    if rate == said.rate {
+        loop left > 0 {
+            let n = try r.read(rows[0..from], math.min(left, EACH))
+            if n == 0 { break }
+            if folds { fold.rows(rows[0..from], out[0..to], n) }
+            g.add(out[0..to], n)
+            left -= n
+        }
+    } else {
+        var c = resample.Converter.new(alloc, said.rate, rate, to)
+        defer c.free()
+        // The numbers woven, as they go in, and as they come out.
+        let woven = mem.alloc_array[f32](alloc, EACH * to * 2)
+        defer mem.free_array[f32](alloc, woven, EACH * to * 2)
+        let (into, made) = (woven[0..EACH * to], woven[EACH * to..EACH * to * 2])
+        var (have, given, over) = (0, 0, false)
+        loop {
+            if given == have && !over {
+                have = try r.read(rows[0..from], math.min(left, EACH))
+                given = 0
+                left -= have
+                if have == 0 {
+                    over = true
+                    c.end()
+                }
+                if folds { fold.rows(rows[0..from], out[0..to], have) }
+                loop k in 0..to { loop i in 0..have { into[i * to + k] = out[k][i] } }
+            }
+            let (took, n) = c.run(into[given * to..have * to], made)
+            given += took
+            if n == 0 && over { break }
+            loop k in 0..to { loop i in 0..n { out[k][i] = made[i * to + k] } }
+            g.add(out[0..to], n)
+        }
+    }
+    return ok()
+}
+
+/// Of anything that reads: all of it, or what `how` says. The reader stays the caller's. A sound that breaks off with an error
+/// is none.
+up fn build(alloc: mem.Allocator, r: codec.Reader, how: Load) -> Sound ! block.Err {
+    let said = r.info()
+    let asked = how.layout
+    let layout = if asked != null { asked } else { said.layout }
+    let rate = if how.rate > 0 { how.rate } else { said.rate }
+    let (from, to) = (said.layout.channels, layout.channels)
+    if from > block.CHANNELS || to > block.CHANNELS || rate > said.rate * 32 || said.rate > rate * 32 { return err(block.Err.Unsupported) }
+    // Which frames of the file.
+    let start = math.round(math.max(how.start, 0.0) * said.rate as f64) as i64
+    var left = math.min(how.seconds * said.rate as f64, 4e18) as i64
+    let all = said.frames
+    if all != null { left = math.min(left, math.max(all - start, 0)) }
+    if start > 0 { try r.seek(start) }
+
+    let short = match how.hold { Hold.AsFound => said.bits <= 16, Hold.Float => false, _ => true }
+    let expected = if left < 1 << 40 { left } else { said.rate * 10 }
+    var g = Grow.of(alloc, short, to, (expected as f64 * (rate as f64 / said.rate as f64)) as i64 + EACH)
+    gather(alloc, r, &g, said, layout, rate, left) catch |e| {
+        g.free()
+        return err(e)
+    }
+
+    // What the file says, moved to where it is now.
+    let moved = fn(frame: i64, start: i64, by: f64) -> i64 { return math.round((frame - start) as f64 * by) as i64 }
+    let by = rate as f64 / said.rate as f64
+    var tags = codec.Tags.new(alloc)
+    let old = r.tags()
+    loop t in old.tags.slice() { tags.add(t.name, ^t.value[..]) }
+    loop p in old.pictures.slice() { tags.picture(p.kind, ^p.what[..], p.bytes) }
+    loop m in old.markers.slice() {
+        let at = moved(m.at, start, by)
+        if at >= 0 && at <= g.have { tags.mark(at, moved(m.long, 0, by), ^m.name[..]) }
+    }
+    var s = g.done(rate, layout, tags, how.hold == Hold.Small)
+    var again = if how.repeat != null { how.repeat } else { said.repeat }
+    if again != null {
+        let (a, b) = (moved(again.from, start, by), math.min(moved(again.to, start, by), s.frames))
+        if a >= 0 && b > a { s.repeat = codec.Repeat { from: a, to: b, times: again.times, both_ways: again.both_ways } }
+    }
+    if how.level { s.gain = old.level() }
+    return ok(s)
+}
+
+/// All of a file, of any kind that `codec.any` knows, as `how` says.
+up fn load_as(alloc: mem.Allocator, path: str, how: Load) -> Sound ! block.Err {
+    let r = try any.open(alloc, path)
+    defer r.free()
+    return build(alloc, r, how)
+}
+/// The same, as it is.
+up fn load(alloc: mem.Allocator, path: str) -> Sound ! block.Err { return load_as(alloc, path, Load { }) }
+/// The same for a file that is in memory, as `embed` gives it. It is not needed afterwards.
+up fn load_bytes(alloc: mem.Allocator, b: []u8, how: Load) -> Sound ! block.Err {
+    let r = try any.open_bytes(alloc, b)
+    defer r.free()
+    return build(alloc, r, how)
+}
+/// Of numbers one has made: a row for each channel, all as long. They are copied.
+up fn of(alloc: mem.Allocator, rows: [][]f32, rate: i64, hold: Hold) -> Sound {
+    let n = rows[0].len
+    assert(rate > 0 && rows.len >= 1 && rows.len <= block.CHANNELS)
+    var g = Grow.of(alloc, hold == Hold.Short || hold == Hold.Small, rows.len, n)
+    var from: [block.CHANNELS]^f32 = [rows[0].ptr; block.CHANNELS]
+    loop c in 0..rows.len {
+        assert(rows[c].len == n)
+        from[c] = rows[c].ptr
+    }
+    g.add(from[0..rows.len], n)
+    return g.done(rate, block.Layout.of(rows.len), codec.Tags.new(alloc), hold == Hold.Small)
+}
+
+// ---------------------------------------------------------------------------
+// One that is worked on
+
+/// A sound laid open: floats, a row for each channel, which `sound.edit`, `stretch` and `repair` change. `Sound.raw` opens one, and
+/// `Raw.sound` makes a sound of it.
+up type Raw = {
+    alloc: mem.Allocator,
+    rate: i64,
+    layout: block.Layout,
+    frames: i64,
+    repeat: ?codec.Repeat,
+    tags: codec.Tags,
+    // The rows, each `room` numbers from the one before.
+    data: ^f32,
+    room: i64,
+}
+/// One of nothing but silence.
+up fn Raw.new(alloc: mem.Allocator, rate: i64, layout: block.Layout, frames: i64) -> Raw {
+    assert(rate > 0 && frames >= 0 && layout.channels >= 1 && layout.channels <= block.CHANNELS)
+    let room = (frames + 15) / 8 * 8
+    let data = room_for(alloc, room * layout.channels * 4)
+    mem.zero_bytes(data, room * layout.channels * 4)
+    return Raw { alloc, rate, layout, frames, repeat: null, tags: codec.Tags.new(alloc), data: data as ^f32, room }
+}
+up fn Raw.free(r: *Raw) {
+    r.alloc.free(r.data as ^u8, (r.room * r.layout.channels * 4) as u64, 32)
+    r.tags.free()
+}
+up fn Raw.row(r: *Raw, channel: i64) -> []f32 {
+    assert(channel >= 0 && channel < r.layout.channels)
+    return r.data[channel * r.room..channel * r.room + r.frames]
+}
+/// All rows, of which the first `layout.channels` are some.
+up fn Raw.rows(r: *Raw) -> [block.CHANNELS][]f32 {
+    var out: [block.CHANNELS][]f32 = [r.row(0); block.CHANNELS]
+    loop c in 1..r.layout.channels { out[c] = r.row(c) }
+    return out
+}
+/// Takes over the numbers of `from`, their rate and how they are laid out, and frees its own. What is repeated and what is said
+/// stays as it was here.
+up fn Raw.take(r: *Raw, from: Raw) {
+    r.alloc.free(r.data as ^u8, (r.room * r.layout.channels * 4) as u64, 32)
+    var f = from
+    f.tags.free()
+    r.rate = f.rate
+    r.layout = f.layout
+    r.frames = f.frames
+    r.data = f.data
+    r.room = f.room
+}
+/// A sound of it, with what it says and repeats. `AsFound` is `Short`.
+up fn Raw.sound(r: *Raw, alloc: mem.Allocator, hold: Hold) -> Sound {
+    var g = Grow.of(alloc, hold != Hold.Float, r.layout.channels, r.frames)
+    var from: [block.CHANNELS]^f32 = [r.data; block.CHANNELS]
+    loop c in 0..r.layout.channels { from[c] = ^r.data[c * r.room] }
+    g.add(from[0..r.layout.channels], r.frames)
+    var s = g.done(r.rate, r.layout, r.tags.clone(alloc), hold == Hold.Small)
+    s.repeat = r.repeat
+    return s
+}
+/// The sound as it is heard, with its `gain`, opened to be worked on.
+up fn Sound.raw(s: *Sound, alloc: mem.Allocator) -> Raw {
+    var r = Raw.new(alloc, s.rate, s.layout, s.frames)
+    r.repeat = s.repeat
+    r.tags.free()
+    r.tags = s.tags.clone(alloc)
+    loop c in 0..s.layout.channels {
+        let to = r.row(c)
+        if s.held == Hold.Float {
+            mem.copy_bytes(to.ptr as ^u8, s.floats(c) as ^u8, s.frames * 4)
+        } else if s.held == Hold.Short {
+            let from = s.shorts(c)
+            loop i in 0..s.frames { to[i] = from[i] as f32 * 3.0517578125e-5 }
+        } else {
+            var (reel, some, at) = (Reel { }, [0 as i16; 1024], 0)
+            loop at < s.frames {
+                let n = math.min(s.frames - at, 1024)
+                reel.read(s, c, at, some[0..n])
+                loop i in 0..n { to[at + i] = some[i] as f32 * 3.0517578125e-5 }
+                at += n
+            }
+        }
+        if s.gain != 1.0 { block.scale(to, s.gain, s.gain) }
+    }
+    return r
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test "a sound is opened and closed again as it was" {
+    var rows: [2][5000]f32 = [[0.0; 5000]; 2]
+    loop i in 0..5000 {
+        rows[0][i] = (i * 37 % 20001 - 10000) as f32 / 32768.0
+        rows[1][i] = -rows[0][i] * 0.5
+    }
+    loop hold in [Hold.Short, Hold.Float, Hold.Small][..] {
+        var s = of(&mem.heap, [rows[0][..], rows[1][..]][..], 32000, hold)
+        defer s.free()
+        s.repeat = codec.Repeat { from: 10, to: 3000 }
+        s.tags.add("title", ^"x"[..])
+        var r = s.raw(&mem.heap)
+        defer r.free()
+        var again = r.sound(&mem.heap, if hold == Hold.Small { Hold.Short } else { hold })
+        defer again.free()
+        let (title, turns) = (again.tags.find("TITLE"), again.repeat)
+        assert(again.frames == 5000 && again.rate == 32000 && turns != null && turns.to == 3000 && title != null && title == "x")
+        let (a, b) = (block.Block.new(&mem.heap, block.STEREO, 32000), block.Block.new(&mem.heap, block.STEREO, 32000))
+        var (x, y) = (a, b)
+        defer {
+            x.free(&mem.heap)
+            y.free(&mem.heap)
+        }
+        loop at in 0..39 {
+            let _ = s.read(at * 128, &x)
+            let _ = again.read(at * 128, &y)
+            loop c in 0..2 { loop i in 0..128 { assert(x.look(c)[i] == y.look(c)[i]) } }
+        }
+    }
+}
+
+test "a repeat is gone round, there and back, and left" {
+    var row: [10]f32 = [0.0; 10]
+    loop i in 0..10 { row[i] = i as f32 }
+    let seen = fn(t: *Turns, row: ^f32, first: i64, want: []i64) {
+        var out: [32]f32 = [0.0; 32]
+        t.lay(row, 10, first, out[0..want.len])
+        loop i, w in want { assert(out[i] as i64 == w) }
+    }
+    var t = Turns.of(codec.Repeat { from: 3, to: 6 }, 0, 10)
+    seen(&t, row[..].ptr, -2, [0, 0, 0, 1, 2, 3, 4, 5, 3, 4, 5, 3, 4, 5, 3][..])
+    var at = 13 << 32
+    t.pass(&at)
+    assert(at == 4 << 32 && t.done == 3)
+    // What is behind it now is the end of the repeat.
+    seen(&t, row[..].ptr, 1, [4, 5, 3, 4, 5, 3][..])
+    assert(t.straight(3, 6, 10) && !t.straight(2, 6, 10) && !t.straight(3, 7, 10))
+    // Twice, and on to the end.
+    t = Turns.of(codec.Repeat { from: 3, to: 6, times: 2 }, 0, 10)
+    seen(&t, row[..].ptr, 2, [2, 3, 4, 5, 3, 4, 5, 6, 7, 8, 9, 0, 0][..])
+    at = 7 << 32
+    t.pass(&at)
+    assert(at == 4 << 32 && t.done == 1 && t.straight(3, 10, 10))
+    at = 8 << 32
+    t.pass(&at)
+    assert(at == 8 << 32)
+    t = Turns.of(codec.Repeat { from: 3, to: 6, times: 2, both_ways: true }, 0, 10)
+    seen(&t, row[..].ptr, 2, [2, 3, 4, 5, 5, 4, 3, 3, 4, 5, 6, 7][..])
+    at = 6 << 32
+    t.pass(&at)
+    assert(!t.straight(3, 6, 10))
+    seen(&t, row[..].ptr, 2, [5, 5, 4, 3, 3, 4, 5, 6][..])
+    // One frame alone, and one that begins after it.
+    t = Turns.of(codec.Repeat { from: 9, to: 10 }, 0, 10)
+    seen(&t, row[..].ptr, 8, [8, 9, 9, 9, 9][..])
+    assert(Turns.of(codec.Repeat { from: 3, to: 6 }, 7, 10).passes == 0)
+}
+
+fn at_mark(s: *Sound) -> f64 {
+    let m = s.marker("hit")
+    return if m != null { m } else { -1.0 }
+}
+
+test "a file becomes the sound that is asked for" {
+    // A second of a tone at 24,000, with a repeat and a mark, as a file of 16 bits.
+    var x: [24000]f32 = [0.0; 24000]
+    loop i in 0..24000 { x[i] = math.round(math.sin(i as f32 * 0.1) * 16384.0) / 32768.0 }
+    var tags = codec.Tags.new(&mem.heap)
+    defer tags.free()
+    tags.mark(12000, 0, ^"hit"[..])
+    tags.add("REPLAYGAIN_TRACK_GAIN", ^"-6.02 dB"[..])
+    var file = codec.Bytes.new(&mem.heap)
+    let how = wav.Save { rate: 24000, layout: block.MONO, repeat: codec.Repeat { from: 6000, to: 18000 }, tags: &tags }
+    let w = try wav.write_to(&mem.heap, &file, how)
+    try w.write([x[..].ptr][..], 24000)
+    try w.finish()
+    w.free()
+    defer file.drop()
+
+    var s = try load_bytes(&mem.heap, file.all(), Load { })
+    assert(s.held == Hold.Short && s.frames == 24000 && s.rate == 24000 && s.gain == 1.0)
+    loop i in 0..24000 { assert(s.shorts(0)[i] as f32 / 32768.0 == x[i]) }
+    let r = s.repeat
+    assert(r != null && r == codec.Repeat { from: 6000, to: 18000 })
+    assert(at_mark(&s) == 0.5)
+    assert(s.loud_at(5000) >= 0.5 && s.loud_at(5000) < 0.54 && s.loud_at(24000) == 0.0 && s.loud_from(-5) == s.loud_from(0))
+    s.free()
+
+    // The second half of it, at twice the rate, on two channels, as floats.
+    s = try load_bytes(&mem.heap, file.all(), Load { hold: Hold.Float, rate: 48000, layout: block.STEREO, start: 0.25, seconds: 0.5 })
+    defer s.free()
+    assert(s.held == Hold.Float && s.frames == 24000 && s.layout == block.STEREO)
+    let r2 = s.repeat
+    assert(r2 != null && r2 == codec.Repeat { from: 0, to: 24000 })
+    assert(at_mark(&s) == 0.25)
+    loop i in 200..5000 { assert(math.abs(s.floats(1)[i] - math.sin((6000.0 + i as f32 * 0.5) * 0.1) * 0.5) < 0.0005) }
+    var b = block.Block.new(&mem.heap, block.STEREO, 48000)
+    defer b.free(&mem.heap)
+    assert(s.read(24000 - 28, &b) == 28 && b.row(0)[27] == s.floats(0)[23999] && b.row(1)[28] == 0.0 && !b.silent)
+    assert(s.read(24000, &b) == 0 && b.silent)
+}
+
+test "what is quiet is known" {
+    var x: [5000]f32 = [0.0; 5000]
+    x[1500] = 0.9
+    x[4000] = -0.001
+    var s = of(&mem.heap, [x[..]][..], 48000, Hold.Float)
+    defer s.free()
+    assert(s.loud_at(0) == 0.0 && s.loud_at(1024) >= 0.9 && s.loud_at(1024) < 0.96 && s.loud_at(2048) == 0.0)
+    assert(s.loud_from(2048) >= 0.001 && s.loud_from(2048) < 0.0011 && s.loud_from(4096) == 0.0)
+}
+
+test "a small one is a fifth as large, and any part of it is the same whichever way it is come to" {
+    var x: [20013]f32 = [0.0; 20013]
+    loop i in 0..20013 { x[i] = math.sin(i as f32 * 0.03) * 0.5 + math.sin(i as f32 * 0.41) * 0.1 }
+    var s = of(&mem.heap, [x[..], x[..]][..], 48000, Hold.Small)
+    defer s.free()
+    var short = of(&mem.heap, [x[..], x[..]][..], 48000, Hold.Short)
+    defer short.free()
+    assert(s.held == Hold.Small && s.frames == 20013 && s.bytes * 43 < short.bytes * 10)
+    let both = mem.alloc_array[i16](&mem.heap, 40026)
+    defer mem.free_array[i16](&mem.heap, both, 40026)
+    var reels: [2]Reel = [Reel { }; 2]
+    loop c in 0..2 { reels[c].read(&s, c, 0, both[c * 20013..(c + 1) * 20013]) }
+    let all = ^both[20013]
+    var off: f64 = 0.0
+    loop i in 0..20013 { off += math.pow(all[i] as f64 / 32768.0 - x[i] as f64, 2.0) }
+    assert(off / 20013.0 < 0.13 * 0.0001)
+    // From anywhere, back and forth, as a repeat goes, and in one go.
+    var seed: u32 = 3
+    var out: [300]i16 = [0; 300]
+    loop turn in 0..3000 {
+        seed = seed *% 1664525 +% 1013904223
+        let r = (seed >> 4) as i64
+        let at = if turn % 3 == 0 { r % 19700 } else if turn % 3 == 1 { 15000 + turn } else { 200 + turn }
+        let n = 1 + r % 300
+        let c = r / 300 % 2
+        reels[c].read(&s, c, at, out[0..n])
+        loop i in 0..n { assert(out[i] == both[c * 20013 + at + i]) }
+    }
+    var b = block.Block.new(&mem.heap, block.STEREO, 48000)
+    defer b.free(&mem.heap)
+    assert(s.read(19990, &b) == 23 && b.row(1)[22] == all[20012] as f32 / 32768.0 && b.row(0)[23] == 0.0)
+    var t = Turns.of(codec.Repeat { from: 700, to: 1000, both_ways: true }, 0, s.frames)
+    var (a, c) = ([0 as i16; 900], [0 as i16; 900])
+    t.lay(all, s.frames, 600, a[..])
+    t.unpack(&reels[1], &s, 1, 600, c[..])
+    loop i in 0..900 { assert(a[i] == c[i]) }
+}

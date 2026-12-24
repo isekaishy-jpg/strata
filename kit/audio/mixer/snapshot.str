@@ -1,0 +1,229 @@
+//! How the whole mix should be for a while: paused, under water, wounded, while someone speaks.
+//!
+//!     let paused = snapshot.new(m, 0)
+//!     paused.gain(music, units.db(-20.0))
+//!     paused.gain(steps, 0.0)
+//!     paused.dial(&eq.dial, equalizer.Settings { ... })       // an effect of the mix, which stays as long as this
+//!
+//!     paused.weight(1.0, 0.8)                                 // there within 0.8 s
+//!     paused.weight(0.0, 2.0)                                 // and back
+//!
+//! What it does not name it leaves alone, and nothing is lost: it lies over what was asked for by hand, which goes on below it and is
+//! what comes back. Several may hold at once, each by its weight, and none has to know of the others: that of the higher rank
+//! lies on top. A weight of 0.3 is a third of the way.
+
+use std.atomic
+use std.math
+use std.mem
+use kit.audio.block
+use kit.audio.mixer
+use kit.audio.param
+test use std.testing
+test use kit.audio.codec
+test use kit.audio.fx.sweep
+test use kit.audio.sound
+
+type Do = | Gain(*mixer.Bus, f32) | Pitch(*mixer.Bus, f32) | Send(*mixer.Bus, *mixer.Bus, f32) | Dial(param.Layer)
+type Part = { next: ?*Part, do_: Do }
+
+up type Snapshot = {
+    m: *mixer.Mixer,
+    // Only ever grows, at its front, so that the thread that renders may go through it at any time.
+    parts: ?*Part,
+    much: param.Ramp,
+}
+
+/// The mixer calls these.
+up fn Snapshot.told(s: *Snapshot, value: f32, frames: i64) { let _ = s.much.go(value, math.max(frames, block.FRAMES), param.Curve.Straight) }
+up fn Snapshot.turn(s: *Snapshot, m: *mixer.Mixer, frames: i64) {
+    let w = s.much.next(frames).1
+    var at = atomic.load(&s.parts, atomic.Order.Acquire)
+    loop at != null {
+        let p: *Part = at
+        match p.do_ {
+            Gain(b, to) => { b.lay_gain(to, w) }
+            Pitch(b, to) => { b.lay_pitch(to, w) }
+            Send(b, into, gain) => { b.lay_send(into, gain, w) }
+            Dial(l) => { m.lay_dial(l, 1.0, w) }
+        }
+        at = p.next
+    }
+}
+up fn Snapshot.free(s: *Snapshot) {
+    let alloc = s.m.alloc
+    var at = s.parts
+    loop at != null {
+        let p: *Part = at
+        match p.do_ {
+            Gain(b, _) => { b.unkeep() }
+            Pitch(b, _) => { b.unkeep() }
+            Send(b, into, _) => {
+                b.unkeep()
+                into.unkeep()
+            }
+            Dial(l) => { l.free() }
+        }
+        at = p.next
+        mem.destroy(alloc, p)
+    }
+    mem.destroy(alloc, s)
+}
+
+/// A snapshot of this mixer, with nothing in it and a weight of 0. The mixer frees it with itself.
+up fn new(m: *mixer.Mixer, rank: i64) -> *Snapshot {
+    let s = mem.create[Snapshot](m.alloc)
+    s.* = Snapshot { m, parts: null, much: param.Ramp.at(0.0) }
+    m.hand(s, rank)
+    return s
+}
+fn Snapshot.add(s: *Snapshot, do_: Do) {
+    let p = mem.create[Part](s.m.alloc)
+    p.* = Part { next: s.parts, do_ }
+    atomic.store(&s.parts, p, atomic.Order.Release)
+}
+
+/// The gain that a bus should have. Asked twice of one bus, both hold, one after the other.
+up fn Snapshot.gain(s: *Snapshot, b: *mixer.Bus, to: f32) {
+    b.keep()
+    s.add(Do.Gain(b, if math.is_finite(to) { to } else { 1.0 }))
+}
+/// How fast it should go.
+up fn Snapshot.pitch(s: *Snapshot, b: *mixer.Bus, to: f32) {
+    b.keep()
+    s.add(Do.Pitch(b, if math.is_finite(to) { math.max(to, 0.0) } else { 1.0 }))
+}
+/// How much of one bus another should get, as `Bus.send` has it, which has to have been before.
+up fn Snapshot.send(s: *Snapshot, from: *mixer.Bus, to: *mixer.Bus, gain: f32) {
+    from.keep()
+    to.keep()
+    s.add(Do.Send(from, to, if math.is_finite(gain) { gain } else { 0.0 }))
+}
+/// What an effect's settings should be. The effect has to stay in its bus as long as the snapshot.
+up fn Snapshot.dial[S](s: *Snapshot, d: *param.Dial[S], to: S) { s.add(Do.Dial(d.layer(s.m.alloc, to, to))) }
+
+/// How much of it holds, from 0.0 to 1.0, reached over so many seconds. `Mixer.begin` may give it a time.
+up fn Snapshot.weight(s: *Snapshot, to: f32, over: f64) { if math.is_finite(to) { s.m.tell_hand(s, math.clamp(to, 0.0, 1.0), over) } }
+
+/// Lets go of the mix within 5 ms, wherever it was, and is gone. Nobody may use it any more.
+up fn Snapshot.end(s: *Snapshot) { s.m.let_go(s) }
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test fn even(alloc: mem.Allocator) -> sound.Sound {
+    var x: [4800]f32 = [0.5; 4800]
+    var s = sound.of(alloc, [x[..]][..], 48000, sound.Hold.Float)
+    s.repeat = codec.Repeat { from: 0, to: 4800 }
+    return s
+}
+// So many seconds of `m`: where its left ends, and its steepest step.
+test fn on(m: *mixer.Mixer, seconds: f64) -> (f32, f32) {
+    var out: [512]f32 = [0.0; 512]
+    var (last, step) = (-1.0 as f32, 0.0 as f32)
+    loop _ in 0..(seconds * 48000.0 / 256.0 + 0.5) as i64 {
+        m.render(out[..])
+        loop i in 0..256 {
+            if last >= 0.0 { step = math.max(step, math.abs(out[i * 2] - last)) }
+            last = out[i * 2]
+        }
+    }
+    return (last, step)
+}
+test fn near(a: f32, b: f32) -> bool { return math.abs(a - b) < 1e-5 }
+
+test "it goes there and back to what is right by then, and one on top of another" {
+    let m = try mixer.Mixer.new(&testing.alloc, mixer.Setup { })
+    defer m.free()
+    var s = even(&testing.alloc)
+    defer s.free()
+    let b = try m.bus("music", null)
+    let _ = m.play(&s, mixer.Play { bus: b })
+    let (paused, wounded) = (new(m, 1), new(m, 0))
+    paused.gain(b, 0.1)
+    wounded.gain(b, 0.5)
+    wounded.pitch(b, 0.5)
+    assert(near(on(m, 0.1).0, 0.5))
+    paused.weight(1.0, 0.5)
+    let (half, _) = on(m, 0.25)
+    assert(math.abs(half - 0.275) < 0.003)
+    let (all, step) = on(m, 0.3)
+    assert(near(all, 0.05) && step < 0.0001)
+    // Asked meanwhile, what lies below is there afterwards.
+    b.gain(0.8, 0.0)
+    assert(near(on(m, 0.1).0, 0.05))
+    wounded.weight(1.0, 0.0)
+    assert(near(on(m, 0.1).0, 0.05))
+    paused.weight(0.0, 0.1)
+    assert(near(on(m, 0.2).0, 0.25))
+    // Half of it: between 0.8 and 0.5.
+    wounded.weight(0.5, 0.1)
+    assert(near(on(m, 0.2).0, 0.325))
+    wounded.weight(0.0, 0.1)
+    assert(near(on(m, 0.2).0, 0.4))
+    // One that ends lets go softly, at any time.
+    paused.weight(1.0, 0.0)
+    let _ = on(m, 0.1)
+    paused.end()
+    let (after, soft) = on(m, 0.1)
+    assert(near(after, 0.4) && soft < 0.01)
+}
+
+test "it moves what is sent, and an effect's settings, and may be there longer than a bus" {
+    let m = try mixer.Mixer.new(&testing.alloc, mixer.Setup { })
+    defer m.free()
+    var s = even(&testing.alloc)
+    defer s.free()
+    let (dry, wet) = (try m.bus("dry", null), try m.bus("wet", null))
+    try dry.send(wet, 0.0, 0.0, mixer.Tap.After)
+    let how = sweep.Settings { by: sweep.By.Hand, hand: 0.0 }
+    let e = sweep.Sweep.new(&testing.alloc, how)
+    try dry.insert(e, -1)
+    let _ = m.play(&s, mixer.Play { bus: dry })
+    let water = new(m, 0)
+    var under = how
+    under.hand = 1.0
+    water.send(dry, wet, 1.0)
+    water.dial(&e.dial, under)
+    assert(near(on(m, 0.2).0, 0.5) && e.dial.now.hand == 0.0)
+    water.weight(1.0, 0.1)
+    assert(near(on(m, 0.3).0, 1.0) && e.dial.now.hand == 1.0)
+    water.weight(0.25, 0.1)
+    assert(near(on(m, 0.3).0, 0.625) && near(e.dial.now.hand, 0.25))
+    // Set by hand below it.
+    under.hand = 0.4
+    e.dial.set(under, 0.0)
+    let _ = on(m, 0.1)
+    assert(near(e.dial.now.hand, 0.55))
+    water.weight(0.0, 0.0)
+    assert(near(on(m, 0.1).0, 0.5) && near(e.dial.now.hand, 0.4))
+    water.weight(1.0, 0.0)
+    m.drop(wet)
+    assert(near(on(m, 0.2).0, 0.5))
+    let _ = m.now()
+}
+
+test "one that has no weight changes no bit" {
+    var out: [2][9600]f32 = [[0.0; 9600]; 2]
+    loop k in 0..2 {
+        let m = try mixer.Mixer.new(&testing.alloc, mixer.Setup { })
+        defer m.free()
+        var x: [3000]f32 = [0.0; 3000]
+        loop i in 0..3000 { x[i] = math.sin(i as f32 * 0.031) }
+        var s = sound.of(&testing.alloc, [x[..]][..], 44100, sound.Hold.Float)
+        defer s.free()
+        let b = try m.bus("b", null)
+        if k == 1 {
+            let p = new(m, 0)
+            p.gain(b, 0.0)
+            p.pitch(b, 2.0)
+        }
+        let v = m.play(&s, mixer.Play { bus: b, pitch: 0.7, pan: 0.3 })
+        b.gain(0.3, 0.05)
+        b.pitch(1.4, 0.03)
+        m.begin(0.0213)
+        m.gain(v, 0.2, 0.01)
+        m.go()
+        m.render(out[k][..])
+    }
+    loop i in 0..9600 { assert(out[0][i] == out[1][i]) }
+}

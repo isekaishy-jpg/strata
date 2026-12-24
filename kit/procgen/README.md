@@ -1,6 +1,6 @@
 # `kit.procgen`: noise, sampling and heightmaps
 
-Reference for Strata `v1.10.2`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/procgen/heightmap.str`).
+Reference for Strata `v1.10.3`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/procgen/heightmap.str`).
 
 Deterministic, with no OS dependency and explicit allocators; noise and shaping allocate nothing.
 

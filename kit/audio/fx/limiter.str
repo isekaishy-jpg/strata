@@ -1,0 +1,277 @@
+//! Nothing gets louder than a mark: a `mixer.Effect`, for the end of a mix.
+//!
+//!     let l = limiter.Limiter.new(alloc, limiter.Settings { most: units.db(-1.0), gain: units.db(3.0) }, limiter.AHEAD)
+//!     try m.main.insert(l, -1)
+//!
+//! It hears the sound a little before that comes out. For each frame it knows the gain that the loudest within that time needs,
+//! and goes there evenly, so it is down when the peak comes, never past the mark, and without a corner that could be heard.
+//! What gets too far only between the frames counts as well, as it does in what a device makes of them.
+//!
+//! What stays below the mark comes out with its own bits.
+
+use std.math
+use std.mem
+use kit.audio.block
+use kit.audio.delay
+use kit.audio.filter
+use kit.audio.fx
+use kit.audio.measure.level
+use kit.audio.param
+
+/// How far it hears ahead when nobody says otherwise, in seconds.
+up let AHEAD = 0.0015
+
+up type Settings = {
+    /// How far the sound may get, as a gain: a decibel below full, which is what stations and shops ask for.
+    most: f32 = 0.8912509,
+    /// What the sound is multiplied with before.
+    gain: f32 = 1.0,
+    /// How soon it is 63% of the way back after a peak, in seconds. After a loud stretch it takes ten times as long, so that
+    /// the sound does not pump.
+    release: f32 = 0.06,
+    /// Whether what lies between the frames counts.
+    between: bool = true,
+}
+
+// Gains as whole numbers, so that adding and taking away again leaves nothing behind.
+let ONE = 1 << 30
+
+// The mean of the last `long`.
+type Box = { ring: []i32, long: i64, at: i64, sum: i64, part: f64 }
+fn Box.new(alloc: mem.Allocator, long: i64) -> Box {
+    let ring = mem.alloc_array[i32](alloc, long)[0..long]
+    loop i in 0..long { ring[i] = ONE as i32 }
+    return Box { ring, long, at: 0, sum: long * ONE, part: 1.0 / long as f64 }
+}
+fn Box.next(b: *Box, new: i32) -> i32 {
+    b.sum += (new - b.ring[b.at]) as i64
+    b.ring[b.at] = new
+    b.at += 1
+    if b.at == b.long { b.at = 0 }
+    // Down, so that it is never more than it should be. A division would take longer than all else here.
+    let x = (b.sum as f64 * b.part) as i64
+    return (if x * b.long > b.sum { x - 1 } else if (x + 1) * b.long <= b.sum { x + 1 } else { x }) as i32
+}
+
+type Waiting = { gain: f32, until: i64 }
+
+up type Limiter = {
+    alloc: mem.Allocator,
+    dial: param.Dial[Settings],
+    /// The least gain of the last block, for whoever draws it.
+    held: fx.Shown,
+    ahead: f64,
+    // Frames it hears ahead, without what finding peaks takes.
+    frames: i64,
+    later: delay.Later,
+    peaks: level.Peaks,
+    before: [block.CHANNELS][level.LATE]f32,
+    // The gains that are asked for within the time ahead and are less than all that came after them: a ring.
+    line: []Waiting,
+    mask: i64,
+    first: i64,
+    last: i64,
+    now: i64,
+    one: Box,
+    two: Box,
+    gain: f32,
+    // Where it has been in the last half second or so.
+    usual: f32,
+    pushed: f32,
+}
+
+/// `ahead` is from 0.0005 to 0.02: by so much, and eight frames, all is later. `AHEAD` is a good one.
+up fn Limiter.new(alloc: mem.Allocator, how: Settings, ahead: f64) -> *Limiter {
+    let l = mem.create[Limiter](alloc)
+    l.* = Limiter {
+        alloc, dial: param.Dial.at(how), held: fx.Shown { }, ahead: math.clamp(ahead, 0.0005, 0.02), frames: 0, later: delay.Later.new(alloc, block.MONO, 0),
+        peaks: level.Peaks { }, before: [[0.0; level.LATE]; block.CHANNELS], line: mem.alloc_array[Waiting](alloc, 1)[0..1], mask: 0, first: 0, last: 0, now: 0,
+        one: Box.new(alloc, 1), two: Box.new(alloc, 1), gain: 1.0, usual: 1.0, pushed: how.gain,
+    }
+    return l
+}
+fn Limiter.drop(l: *Limiter) {
+    l.later.free()
+    mem.free_array[Waiting](l.alloc, l.line.ptr, l.line.len)
+    mem.free_array[i32](l.alloc, l.one.ring.ptr, l.one.ring.len)
+    mem.free_array[i32](l.alloc, l.two.ring.ptr, l.two.ring.len)
+}
+up fn Limiter.prepare(l: *Limiter, rate: i64, layout: block.Layout) -> void ! block.Err {
+    l.drop()
+    l.frames = math.max(math.round(l.ahead * rate as f64) as i64, 8)
+    l.later = delay.Later.new(l.alloc, layout, l.frames + level.LATE)
+    var room = 16
+    loop room < l.frames + 2 { room *= 2 }
+    l.line = mem.alloc_array[Waiting](l.alloc, room)[0..room]
+    l.mask = room - 1
+    // Two of them one after the other reach as far as both together, less one.
+    let half = l.frames / 2
+    l.one = Box.new(l.alloc, half + 1)
+    l.two = Box.new(l.alloc, l.frames - half + 1)
+    return ok()
+}
+
+// From how far the sound gets in each frame to its gain.
+fn Limiter.work(l: *Limiter, row: []f32, s: *Settings, rate: i64) {
+    let step = 1.0 / rate as f64
+    let most = math.clamp(s.most, 1e-6, 1e6)
+    let (quick, slow) = (filter.part_of(s.release as f64, step), filter.part_of(s.release as f64 * 10.0, step))
+    var (gain, usual) = (l.gain, l.usual)
+    // Nothing to do, nothing on its way, and nothing left of before.
+    if gain == 1.0 && l.one.sum == l.one.long * ONE && l.two.sum == l.two.long * ONE && block.peak(row) <= most {
+        loop l.first < l.last && l.line[l.first & l.mask].until < l.now + row.len { l.first += 1 }
+        if l.first == l.last || l.line[l.first & l.mask].gain == 1.0 {
+            l.now += row.len
+            l.first = l.last
+            loop i in 0..row.len { row[i] = 1.0 }
+            l.usual = if usual > 0.999999 { 1.0 } else { usual + (1.0 - usual) * filter.part_of(s.release as f64 * 10.0, row.len as f64 * step) }
+            return
+        }
+    }
+    loop i in 0..row.len {
+        let x = row[i]
+        let need: f32 = if x > most { most / x } else { 1.0 }
+        // Those that ask for no less than this one no longer matter: it stays longer.
+        loop l.last > l.first && l.line[(l.last - 1) & l.mask].gain >= need { l.last -= 1 }
+        l.line[l.last & l.mask] = Waiting { gain: need, until: l.now + l.frames }
+        l.last += 1
+        if l.line[l.first & l.mask].until < l.now { l.first += 1 }
+        l.now += 1
+        let least = l.line[l.first & l.mask].gain
+        if least <= gain {
+            gain = least
+        } else {
+            gain += (least - gain) * (if gain < usual { quick } else { slow })
+            if gain > 0.999999 { gain = math.min(least, 1.0) }
+        }
+        usual += (gain - usual) * slow
+        row[i] = l.two.next(l.one.next((gain * 1073741824.0) as i32)) as f32 * 9.313225746154785e-10
+    }
+    l.gain = gain
+    l.usual = usual
+}
+
+up fn Limiter.run(l: *Limiter, b: *block.Block, key: ?*block.Block) {
+    let _ = l.dial.next(b.frames as f64 / b.rate as f64)
+    let s = &l.dial.now
+    let (n, w) = (b.frames, b.layout.channels)
+    b.scale(l.pushed, s.gain)
+    l.pushed = s.gain
+    var row: [block.FRAMES]f32 = [0.0; block.FRAMES]
+    loop k in 0..w {
+        let from = b.look(k)
+        if s.between {
+            l.peaks.one(k, from, row[..])
+        } else {
+            // As late as the others.
+            loop i in 0..n { row[i] = math.max(row[i], math.abs(if i < level.LATE { l.before[k][i] } else { from[i - level.LATE] })) }
+        }
+        var next = l.before[k]
+        loop i in 0..level.LATE { next[i] = if n + i < level.LATE { l.before[k][n + i] } else { from[n + i - level.LATE] } }
+        l.before[k] = next
+    }
+    // What is no number, or too much for one, asks for silence.
+    loop i in 0..n { if !(row[i] < 1e30) { row[i] = 1e30 } }
+    l.work(row[0..n], s, b.rate)
+    var least: f32 = 1.0
+    loop i in 0..n { least = math.min(least, row[i]) }
+    l.held.put(least)
+    l.later.run(b)
+    if b.silent || least == 1.0 { return }
+    loop k in 0..w {
+        let to = b.row(k)
+        loop i in 0..n { to[i] *= row[i] }
+    }
+}
+up fn Limiter.latency(l: *Limiter) -> i64 { return l.frames + level.LATE }
+up fn Limiter.tail(l: *Limiter) -> f64 { return 0.0 }
+up fn Limiter.clear(l: *Limiter) {
+    l.dial.settle()
+    l.later.clear()
+    l.peaks = level.Peaks { }
+    l.before = [[0.0; level.LATE]; block.CHANNELS]
+    l.first = 0
+    l.last = 0
+    l.now = 0
+    loop x in [&l.one, &l.two][..] {
+        loop i in 0..x.long { x.ring[i] = ONE as i32 }
+        x.at = 0
+        x.sum = x.long * ONE
+    }
+    l.gain = 1.0
+    l.usual = 1.0
+    l.pushed = l.dial.now.gain
+}
+up fn Limiter.free(l: *Limiter) {
+    l.drop()
+    mem.destroy(l.alloc, l)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test use kit.audio.fx.laws
+test use kit.audio.mixer
+test use kit.audio.units
+
+test "it keeps the laws, and below the mark the bits" {
+    laws.hold(fn(a: mem.Allocator) -> mixer.Effect { return Limiter.new(a, Settings { most: 0.3 }, AHEAD) }, laws.Laws { })
+    laws.hold(fn(a: mem.Allocator) -> mixer.Effect { return Limiter.new(a, Settings { most: 0.2, between: false }, 0.005) }, laws.Laws { })
+    laws.hold(fn(a: mem.Allocator) -> mixer.Effect { return Limiter.new(a, Settings { most: 2.0 }, AHEAD) }, laws.Laws { plain: true, cut: 0.0 })
+}
+
+// Sounds that are hard to hold: each frame by its number.
+fn hard(kind: i64, i: i64) -> f32 {
+    var x = i as u64 *% 0x9E3779B97F4A7C15
+    x = (x ^ x >> 30) *% 0xBF58476D1CE4E5B9
+    let noise = (x >> 40) as f64 / 8388608.0 - 1.0
+    return match kind {
+        // Noise that comes and goes.
+        0 => noise * (if i / 700 % 3 == 0 { 4.0 } else { 0.3 })
+        // Blows.
+        1 => if i % 997 < 3 { 20.0 } else { math.sin(i as f64 * 0.01) * 0.5 }
+        // A quarter of the rate, met beside its tops.
+        2 => math.sin((i as f64 * 0.5 + 0.25) * math.PI) * (1.0 + i as f64 / 5000.0)
+        // Steps between both ends, which get further between frames than any other.
+        3 => if ((x >> 50) & 1) == 0 { 1.5 } else { -1.5 }
+        // Slowly up.
+        _ => math.sin(i as f64 * 0.2) * i as f64 / 10000.0
+    } as f32
+}
+
+test "nothing passes the mark, at the frames never and between them by a hundredth of a decibel" {
+    let most = units.db(-1.0)
+    loop ahead in [0.0005, AHEAD, 0.01][..] {
+        let l = Limiter.new(&mem.heap, Settings { most }, ahead)
+        defer l.free()
+        try l.prepare(48000, block.STEREO)
+        var b = block.Block.new(&mem.heap, block.STEREO, 48000)
+        defer b.free(&mem.heap)
+        let out = mem.alloc_array[f32](&mem.heap, 51200)
+        defer mem.free_array[f32](&mem.heap, out, 51200)
+        loop kind in 0..5 {
+            l.clear()
+            loop turn in 0..400 {
+                loop i in 0..128 {
+                    b.row(0)[i] = hard(kind, turn * 128 + i)
+                    b.row(1)[i] = b.row(0)[i] * 0.1
+                }
+                l.run(&b, null)
+                loop i in 0..128 {
+                    out[turn * 128 + i] = b.look(0)[i]
+                    // Both sides by the same.
+                    assert(math.abs(b.look(1)[i] * 10.0 - b.look(0)[i]) < 0.00001)
+                }
+            }
+            assert(block.peak(out[0..51200]) <= most * 1.0000002)
+            // A sound that is cut off rings between its frames by that alone.
+            loop i in 0..500 {
+                out[i] *= i as f32 / 500.0
+                out[51199 - i] *= i as f32 / 500.0
+            }
+            // And not further down than it has to be.
+            let far = units.to_db(level.true_peak([out[0..51200]][..]) as f64)
+            assert(far < -0.99 && far > -1.2)
+        }
+    }
+}

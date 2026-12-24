@@ -1,0 +1,1005 @@
+//! Ogg Vorbis files: what most games have their music in.
+//!
+//!     let v = try vorbis.open(alloc, try codec.file(alloc, "theme.ogg"))          // a codec.Reader
+//!
+//! Read is all that the [specification](https://www.xiph.org/vorbis/doc/Vorbis_I_spec.html) allows, both kinds of floors among
+//! it, and several files in a row as one, as long as they have the same rate and channels. Exactly the frames come out that
+//! went in, and any of them is gone to exactly. After a damaged page there is silence until the next that tells its time.
+
+use std.bits
+use std.math
+use std.mem
+use std.sort
+use std.vec
+use kit.audio.block
+use kit.audio.codec
+use kit.math.fourier.cosine
+use ogg
+use tags
+
+// ---------------------------------------------------------------------------
+// Bits, the lowest first
+
+// Eight bytes behind the end can be read, and are nought.
+type Bits = { p: ^u8, at: i64, end: i64 }
+fn Bits.see(b: *Bits) -> u64 { return if b.at < b.end { (^b.p[b.at >> 3] as ^u64)[0] >> (b.at & 7) as u64 } else { 0 } }
+fn Bits.take(b: *Bits, n: i64) -> i64 {
+    let x = b.see() & ((1 as u64 << n as u64) - 1)
+    b.at += n
+    return x as i64
+}
+fn Bits.over(b: *Bits) -> bool { return b.at > b.end }
+
+// How many bits a number has.
+fn wide(x: i64) -> i64 { return if x > 0 { 64 - bits.clz(x as u64) } else { 0 } }
+
+// ---------------------------------------------------------------------------
+// Codebooks
+
+let QUICK = 10
+type Book = {
+    dims: i64,
+    entries: i64,
+    // For the next ten bits: the entry times 64 and its length, or -1 if it is longer or none.
+    quick: ^i32,
+    // The longer ones, by their bits from the highest on.
+    codes: ^u32,
+    which: ^i32,
+    longs: ^u8,
+    many: i64,
+    // What each entry stands for, `dims` numbers each; none if there is nothing to look up.
+    values: ^f32,
+    looks: bool,
+}
+
+// The entry whose code comes next, or -1.
+fn Book.next(k: *Book, b: *Bits) -> i64 {
+    let x = b.see()
+    let q = k.quick[x as i64 & ((1 << QUICK) - 1)]
+    if q >= 0 {
+        b.at += q as i64 & 63
+        return q as i64 >> 6
+    }
+    if k.many == 0 {
+        b.at = b.end + 1
+        return -1
+    }
+    let code = bits.reverse(x as u32)
+    var (low, high) = (0, k.many)
+    loop high - low > 1 {
+        let mid = (low + high) / 2
+        if k.codes[mid] <= code { low = mid } else { high = mid }
+    }
+    let long = k.longs[low] as i64
+    if (code ^ k.codes[low]) >> (32 - long) as u32 != 0 {
+        b.at = b.end + 1
+        return -1
+    }
+    b.at += long
+    return k.which[low] as i64
+}
+
+fn unpacked(x: i64) -> f64 {
+    let m = (x & 0x1FFFFF) as f64
+    return (if (x >> 31) != 0 { -m } else { m }) * math.pow(2.0, ((x >> 21 & 0x3FF) - 788) as f64)
+}
+// The largest whole number whose `dims`th power is no more than `entries`.
+fn root(entries: i64, dims: i64) -> i64 {
+    var r = 0
+    loop {
+        var (p, k) = (1, 0)
+        loop k < dims && p <= entries {
+            p *= r + 1
+            k += 1
+        }
+        if p > entries { return r }
+        r += 1
+        // With one entry any number would do.
+        if r >= entries { return r }
+    }
+}
+
+let BROKEN = block.Err.Broken(0)
+
+fn book(a: mem.Allocator, b: *Bits, room: *i64) -> Book ! block.Err {
+    if b.take(24) != 0x564342 { return err(BROKEN) }
+    let (dims, entries) = (b.take(16), b.take(24))
+    if entries == 0 || b.over() { return err(BROKEN) }
+    room.* -= entries
+    if room.* < 0 { return err(block.Err.Unsupported) }
+    let longs = mem.alloc_array[u8](a, entries)
+    if b.take(1) == 1 {
+        var (i, long) = (0, b.take(5) + 1)
+        loop i < entries {
+            let n = b.take(wide(entries - i))
+            if n > entries - i || long > 32 || b.over() { return err(BROKEN) }
+            loop k in i..i + n { longs[k] = long as u8 }
+            i += n
+            long += 1
+        }
+    } else {
+        let sparse = b.take(1) == 1
+        loop i in 0..entries { longs[i] = if sparse && b.take(1) == 0 { 0 } else { (b.take(5) + 1) as u8 } }
+        if b.over() { return err(BROKEN) }
+    }
+
+    // Each entry gets the lowest code that is free, by its length.
+    var (longer, used) = (0, 0)
+    loop i in 0..entries {
+        if longs[i] as i64 > QUICK { longer += 1 }
+        if longs[i] > 0 { used += 1 }
+    }
+    let quick = mem.alloc_array[i32](a, 1 << QUICK)
+    loop i in 0..1 << QUICK { quick[i] = -1 }
+    let (codes, which, long_of) = (mem.alloc_array[u32](a, longer + 1), mem.alloc_array[i32](a, longer + 1), mem.alloc_array[u8](a, longer + 1))
+    let sorted = mem.alloc_array[i64](a, longer + 1)
+    var (free, many, first) = ([0 as u32; 33], 0, true)
+    loop i in 0..entries {
+        let z = longs[i] as i64
+        if z == 0 { continue }
+        var code: u32 = 0
+        if first {
+            loop k in 1..z + 1 { free[k] = 1 as u32 << (32 - k) as u32 }
+            first = false
+        } else {
+            var y = z
+            loop y > 0 && free[y] == 0 { y -= 1 }
+            if y == 0 { return err(BROKEN) }
+            code = free[y]
+            free[y] = 0
+            loop k in y + 1..z + 1 { free[k] = code + (1 as u32 << (32 - k) as u32) }
+        }
+        if z <= QUICK {
+            var at = bits.reverse(code) as i64
+            loop at < 1 << QUICK {
+                quick[at] = (i << 6 | z) as i32
+                at += 1 << z
+            }
+        } else {
+            // They come in no order: put into one below.
+            sorted[many] = (code as i64) << 24 | i
+            many += 1
+        }
+    }
+    sort.quicksort(sorted[0..many], fn(x: i64, y: i64) -> i64 { return x - y })
+    loop i in 0..many {
+        let e = sorted[i] & 0xFFFFFF
+        codes[i] = (sorted[i] >> 24) as u32
+        which[i] = e as i32
+        long_of[i] = longs[e]
+    }
+    // One that is alone is told by any bit.
+    if used == 1 {
+        loop i in 0..entries { if longs[i] == 1 { loop k in 0..1 << QUICK { quick[k] = (i << 6 | 1) as i32 } } }
+    }
+
+    var out = Book { dims, entries, quick, codes, which, longs: long_of, many, values: quick as ^f32, looks: false }
+    let kind = b.take(4)
+    if kind == 0 { return ok(out) }
+    if kind > 2 || dims == 0 { return err(BROKEN) }
+    let (least, step, size, adds) = (unpacked(b.take(32)), unpacked(b.take(32)), b.take(4) + 1, b.take(1) == 1)
+    let n = if kind == 1 { root(entries, dims) } else { entries * dims }
+    room.* -= entries * dims + n
+    if room.* < 0 { return err(block.Err.Unsupported) }
+    let lot = mem.alloc_array[f32](a, n + 1)
+    loop i in 0..n { lot[i] = b.take(size) as f32 }
+    if b.over() { return err(BROKEN) }
+    out.values = mem.alloc_array[f32](a, entries * dims)
+    out.looks = true
+    loop i in 0..entries {
+        var (last, by) = (0.0 as f64, 1)
+        loop k in 0..dims {
+            let from = if kind == 1 { (i / by) % n } else { i * dims + k }
+            let x = lot[from] as f64 * step + least + last
+            out.values[i * dims + k] = x as f32
+            if adds { last = x }
+            // Past the entries' number it stays 0.
+            by = math.min(by * math.max(n, 1), 1 << 40)
+        }
+    }
+    return ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Floors: the rough shape of a spectrum
+
+let POINTS = 65
+type Zero = { order: i64, rate: i64, map: i64, bits_: i64, down: i64, books: [16]i64, many: i64 }
+type One = {
+    parts: i64, class_of: [32]i64, dims: [16]i64, subs: [16]i64, master: [16]i64, books: [16][8]i64,
+    times: i64, many: i64, x: [POINTS + 1]i64, order: [POINTS + 1]i64, low: [POINTS + 1]i64, high: [POINTS + 1]i64,
+}
+type Floor = | Zero(*Zero) | One(*One)
+
+// From 140 dB down to nothing, in 256 steps.
+fn steps() -> [256]f32 {
+    var out: [256]f32 = [0.0; 256]
+    loop i in 0..256 { out[i] = math.pow(10.0, (i - 255) as f64 * (140.0 / 256.0) / 20.0) as f32 }
+    return out
+}
+let STEPS: [256]f32 = steps()
+
+fn floor_of(a: mem.Allocator, b: *Bits, books: []Book) -> Floor ! block.Err {
+    let kind = b.take(16)
+    if kind == 0 {
+        let z = mem.create[Zero](a)
+        z.* = Zero { order: b.take(8), rate: b.take(16), map: b.take(16), bits_: b.take(6), down: b.take(8), books: [0; 16], many: b.take(4) + 1 }
+        loop i in 0..z.many {
+            z.books[i] = b.take(8)
+            if z.books[i] >= books.len || !books[z.books[i]].looks { return err(BROKEN) }
+        }
+        if z.order < 1 || z.rate < 1 || z.map < 1 || b.over() { return err(BROKEN) }
+        return ok(Floor.Zero(z))
+    }
+    if kind != 1 { return err(BROKEN) }
+    let f = mem.create[One](a)
+    mem.zero_bytes(f as ^u8, sizeof(One))
+    f.parts = b.take(5)
+    var classes = 0
+    loop i in 0..f.parts {
+        f.class_of[i] = b.take(4)
+        classes = math.max(classes, f.class_of[i] + 1)
+    }
+    loop c in 0..classes {
+        f.dims[c] = b.take(3) + 1
+        f.subs[c] = b.take(2)
+        if f.subs[c] > 0 {
+            f.master[c] = b.take(8)
+            if f.master[c] >= books.len { return err(BROKEN) }
+        }
+        loop k in 0..1 << f.subs[c] {
+            f.books[c][k] = b.take(8) - 1
+            if f.books[c][k] >= books.len { return err(BROKEN) }
+        }
+    }
+    f.times = b.take(2) + 1
+    let size = b.take(4)
+    f.x[1] = 1 << size
+    f.many = 2
+    loop i in 0..f.parts {
+        loop k in 0..f.dims[f.class_of[i]] {
+            if f.many >= POINTS { return err(BROKEN) }
+            f.x[f.many] = b.take(size)
+            f.many += 1
+        }
+    }
+    if b.over() { return err(BROKEN) }
+    loop i in 0..f.many {
+        var at = i
+        loop at > 0 && f.x[f.order[at - 1]] > f.x[i] {
+            f.order[at] = f.order[at - 1]
+            at -= 1
+        }
+        f.order[at] = i
+        // The nearest of those before it on each side.
+        f.low[i] = 0
+        f.high[i] = 1
+        loop k in 0..i {
+            if f.x[k] == f.x[i] { return err(BROKEN) }
+            if i < 2 { continue }
+            if f.x[k] < f.x[i] && f.x[k] > f.x[f.low[i]] { f.low[i] = k }
+            if f.x[k] > f.x[i] && f.x[k] < f.x[f.high[i]] { f.high[i] = k }
+        }
+    }
+    return ok(Floor.One(f))
+}
+
+// What is read of a floor before the rest: whether there is any, and its points.
+type Shape = { any: bool, y: [POINTS + 1]i64, much: i64, told: [256 + 16]f32 }
+
+fn One.read(f: *One, b: *Bits, books: []Book, s: *Shape) {
+    s.any = false
+    if b.take(1) == 0 || b.over() { return }
+    let range = match f.times { 1 => 256 2 => 128 3 => 86 _ => 64 }
+    let size = wide(range - 1)
+    s.y[0] = b.take(size)
+    s.y[1] = b.take(size)
+    var at = 2
+    loop i in 0..f.parts {
+        let c = f.class_of[i]
+        let sub = f.subs[c]
+        var x = 0
+        if sub > 0 {
+            x = books[f.master[c]].next(b)
+            if x < 0 { return }
+        }
+        loop k in 0..f.dims[c] {
+            let which = f.books[c][x & ((1 << sub) - 1)]
+            x = x >> sub
+            var y = 0
+            if which >= 0 {
+                y = books[which].next(b)
+                if y < 0 { return }
+            }
+            s.y[at] = y
+            at += 1
+        }
+    }
+    if b.over() { return }
+    s.any = true
+}
+fn between(x0: i64, y0: i64, x1: i64, y1: i64, x: i64) -> i64 {
+    let d = y1 - y0
+    let off = math.abs(d) * (x - x0) / (x1 - x0)
+    return if d < 0 { y0 - off } else { y0 + off }
+}
+// Multiplies the `n` numbers of a spectrum with it.
+fn One.shape(f: *One, s: *Shape, row: ^f32, n: i64) {
+    let range = match f.times { 1 => 256 2 => 128 3 => 86 _ => 64 }
+    var (y, used) = ([0; POINTS + 1], [false; POINTS + 1])
+    y[0] = s.y[0]
+    y[1] = s.y[1]
+    used[0] = true
+    used[1] = true
+    loop i in 2..f.many {
+        let (l, h) = (f.low[i], f.high[i])
+        let told = between(f.x[l], y[l], f.x[h], y[h], f.x[i])
+        let (v, above) = (s.y[i], range - told)
+        let room = 2 * math.min(above, told)
+        if v == 0 {
+            y[i] = told
+            continue
+        }
+        used[l] = true
+        used[h] = true
+        used[i] = true
+        y[i] = if v >= room { if above > told { v } else { range - 1 - v } } else if (v & 1) == 1 { told - (v + 1) / 2 } else { told + v / 2 }
+    }
+    var (x0, y0) = (0, math.clamp(y[0] * f.times, 0, 255))
+    loop k in 1..f.many {
+        let i = f.order[k]
+        if !used[i] { continue }
+        let (x1, y1) = (f.x[i], math.clamp(y[i] * f.times, 0, 255))
+        // A line in whole steps.
+        let (dx, dy) = (x1 - x0, y1 - y0)
+        let base = dy / dx
+        let more = math.abs(dy) - math.abs(base) * dx
+        let turn = if dy < 0 { base - 1 } else { base + 1 }
+        var (at, wrong) = (y0, 0)
+        loop x in x0..math.min(x1, n) {
+            row[x] *= STEPS[at]
+            wrong += more
+            if wrong >= dx {
+                wrong -= dx
+                at += turn
+            } else {
+                at += base
+            }
+        }
+        x0 = x1
+        y0 = y1
+    }
+    loop x in x0..n { row[x] *= STEPS[y0] }
+}
+
+fn Zero.read(f: *Zero, b: *Bits, books: []Book, s: *Shape) {
+    s.any = false
+    s.much = b.take(f.bits_)
+    if s.much == 0 || b.over() { return }
+    let which = b.take(wide(f.many))
+    if which >= f.many { return }
+    let k = &books[f.books[which]]
+    var (at, last) = (0, 0.0 as f32)
+    loop at < f.order {
+        let e = k.next(b)
+        if e < 0 || b.over() { return }
+        let from = at
+        loop j in 0..k.dims {
+            if at >= f.order { break }
+            s.told[at] = k.values[e * k.dims + j] + last
+            at += 1
+        }
+        if at == from { return }
+        last = s.told[at - 1]
+    }
+    s.any = true
+}
+fn bark(x: f64) -> f64 { return 13.1 * math.atan(0.00074 * x) + 2.24 * math.atan(0.0000000185 * x * x) + 0.0001 * x }
+fn Zero.shape(f: *Zero, s: *Shape, row: ^f32, n: i64) {
+    var turns: [256]f64 = [0.0; 256]
+    loop i in 0..f.order { turns[i] = 2.0 * math.cos(s.told[i] as f64) }
+    var (was, times) = (-1, 0.0 as f32)
+    let all = ((1 as u64 << f.bits_ as u64) - 1) as f64
+    loop i in 0..n {
+        let m = math.min(math.floor(bark(f.rate as f64 * i as f64 / (2 * n) as f64) * f.map as f64 / bark(0.5 * f.rate as f64)) as i64, f.map - 1)
+        if m != was {
+            was = m
+            let w = 2.0 * math.cos(math.PI * m as f64 / f.map as f64)
+            var (p, q) = (0.5 as f64, 0.5 as f64)
+            var j = 0
+            loop j + 1 < f.order {
+                q *= turns[j] - w
+                p *= turns[j + 1] - w
+                j += 2
+            }
+            if (f.order & 1) == 1 {
+                q *= turns[j] - w
+                p = p * p * (4.0 - w * w)
+                q = q * q
+            } else {
+                p = p * p * (2.0 - w)
+                q = q * q * (2.0 + w)
+            }
+            times = math.exp(0.11512925464970228 * (s.much as f64 * f.down as f64 / (all * math.sqrt(p + q)) - f.down as f64)) as f32
+        }
+        row[i] *= times
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Residues: what is left once the shape is taken away
+
+type Residue = { kind: i64, begin: i64, end: i64, size: i64, classes: i64, master: i64, books: ^[8]i64 }
+
+fn residue_of(a: mem.Allocator, b: *Bits, books: []Book) -> Residue ! block.Err {
+    let kind = b.take(16)
+    if kind > 2 { return err(BROKEN) }
+    var r = Residue { kind, begin: b.take(24), end: b.take(24), size: b.take(24) + 1, classes: b.take(6) + 1, master: b.take(8), books: mem.alloc_array[[8]i64](a, 64) }
+    if r.end < r.begin || r.master >= books.len || books[r.master].dims == 0 { return err(BROKEN) }
+    var has: [64]i64 = [0; 64]
+    loop i in 0..r.classes {
+        has[i] = b.take(3)
+        if b.take(1) == 1 { has[i] = has[i] | b.take(5) << 3 }
+    }
+    loop i in 0..r.classes {
+        loop k in 0..8 {
+            r.books[i][k] = -1
+            if (has[i] >> k & 1) == 0 { continue }
+            let which = b.take(8)
+            if which >= books.len || !books[which].looks { return err(BROKEN) }
+            r.books[i][k] = which
+        }
+    }
+    return if b.over() { err(BROKEN) } else { ok(r) }
+}
+
+// Adds a part of `n` numbers from `out` on, `step` apart in turns as kind 0 has them, or one after another. `false` at the end
+// of the packet.
+fn Book.spread(k: *Book, b: *Bits, out: ^f32, n: i64, turns: bool) -> bool {
+    let d = k.dims
+    if turns {
+        let step = n / d
+        loop i in 0..step {
+            let e = k.next(b)
+            if e < 0 || b.at > b.end { return false }
+            let v = ^k.values[e * d]
+            loop j in 0..d { out[i + j * step] += v[j] }
+        }
+        return true
+    }
+    var i = 0
+    loop i + d <= n {
+        let e = k.next(b)
+        if e < 0 || b.at > b.end { return false }
+        let v = ^k.values[e * d]
+        loop j in 0..d { out[i + j] += v[j] }
+        i += d
+    }
+    return true
+}
+
+// The numbers of some channels, those that have any. `classes` has room for a number a part and channel.
+fn Residue.read(r: *Residue, b: *Bits, books: []Book, rows: []^f32, has: []bool, n: i64, classes: ^u8) {
+    let (begin, end) = (math.min(r.begin, n), math.min(r.end, n))
+    let master = &books[r.master]
+    let each = master.dims
+    let parts = (end - begin) / r.size
+    if parts == 0 { return }
+    loop pass in 0..8 {
+        var part = 0
+        loop part < parts {
+            if pass == 0 {
+                loop c in 0..rows.len {
+                    if !has[c] { continue }
+                    var x = master.next(b)
+                    if x < 0 || b.over() { return }
+                    loop i in 0..each {
+                        let to = part + each - 1 - i
+                        if to < parts { classes[c * parts + to] = (x % r.classes) as u8 }
+                        x /= r.classes
+                    }
+                }
+            }
+            loop i in part..math.min(part + each, parts) {
+                loop c in 0..rows.len {
+                    if !has[c] { continue }
+                    let which = r.books[classes[c * parts + i]][pass]
+                    if which >= 0 && !books[which].spread(b, ^rows[c][begin + i * r.size], r.size, r.kind == 0) { return }
+                }
+            }
+            part += each
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The whole setup
+
+type Mapping = { steps: i64, from: [256]u8, to: [256]u8, sub: [256]u8, subs: i64, floors: [16]i64, residues: [16]i64 }
+type Mode = { long: bool, mapping: i64 }
+type Setup = { books: []Book, floors: []Floor, residues: []Residue, mappings: []Mapping, modes: []Mode }
+
+// Memory for one stream's tables: some million numbers, which no encoder comes near.
+let ENOUGH = 1 << 23
+
+fn setup_of(a: mem.Allocator, b: *Bits, channels: i64) -> Setup ! block.Err {
+    var room = ENOUGH
+    var n = b.take(8) + 1
+    let books = mem.alloc_array[Book](a, n)[0..n]
+    loop i in 0..n { books[i] = try book(a, b, &room) }
+    loop i in 0..b.take(6) + 1 { if b.take(16) != 0 { return err(BROKEN) } }
+    n = b.take(6) + 1
+    let floors = mem.alloc_array[Floor](a, n)[0..n]
+    loop i in 0..n { floors[i] = try floor_of(a, b, books) }
+    n = b.take(6) + 1
+    let residues = mem.alloc_array[Residue](a, n)[0..n]
+    loop i in 0..n { residues[i] = try residue_of(a, b, books) }
+    n = b.take(6) + 1
+    let mappings = mem.alloc_array[Mapping](a, n)[0..n]
+    loop i in 0..n {
+        let m = &mappings[i]
+        mem.zero_bytes(m as ^u8, sizeof(Mapping))
+        if b.take(16) != 0 { return err(BROKEN) }
+        m.subs = if b.take(1) == 1 { b.take(4) + 1 } else { 1 }
+        if b.take(1) == 1 {
+            m.steps = b.take(8) + 1
+            let size = wide(channels - 1)
+            loop k in 0..m.steps {
+                let (x, y) = (b.take(size), b.take(size))
+                if x >= channels || y >= channels || x == y { return err(BROKEN) }
+                m.from[k] = x as u8
+                m.to[k] = y as u8
+            }
+        }
+        if b.take(2) != 0 { return err(BROKEN) }
+        if m.subs > 1 {
+            loop c in 0..channels {
+                m.sub[c] = b.take(4) as u8
+                if m.sub[c] as i64 >= m.subs { return err(BROKEN) }
+            }
+        }
+        loop k in 0..m.subs {
+            let _ = b.take(8)
+            m.floors[k] = b.take(8)
+            m.residues[k] = b.take(8)
+            if m.floors[k] >= floors.len || m.residues[k] >= residues.len { return err(BROKEN) }
+        }
+    }
+    n = b.take(6) + 1
+    let modes = mem.alloc_array[Mode](a, n)[0..n]
+    loop i in 0..n {
+        let long = b.take(1) == 1
+        if b.take(32) != 0 { return err(BROKEN) }
+        modes[i] = Mode { long, mapping: b.take(8) }
+        if modes[i].mapping >= mappings.len { return err(BROKEN) }
+    }
+    if b.take(1) != 1 || b.over() { return err(BROKEN) }
+    return ok(Setup { books, floors, residues, mappings, modes })
+}
+
+// ---------------------------------------------------------------------------
+// The file
+
+up type Vorbis = {
+    alloc: mem.Allocator,
+    pages: ogg.Ogg,
+    notes: codec.Tags,
+    said: codec.Info,
+    links: vec.Vec[ogg.Link],
+    link: i64,
+    // The tables of the link that is open.
+    arena: mem.Arena,
+    setup: Setup,
+    sizes: [2]i64,
+    plans: [2]cosine.Plan[f32],
+    planned: [2]bool,
+    windows: ^f32,
+    // A packet, with room behind it.
+    room: ^u8,
+    room_long: i64,
+    // For each channel: its spectrum, the numbers that come of it, and the half of the last that waits for its neighbour.
+    lines: ^f32,
+    lines_long: i64,
+    big: i64,
+    shapes: ^Shape,
+    // How large the last block was, 0 for none.
+    last: i64,
+    // Frames that are ready, from `ready` on, and which of the link's own count the first of them is; -1 while that is not
+    // known.
+    ready: ^f32,
+    have: i64,
+    used: i64,
+    time: i64,
+    order: [block.CHANNELS]i64,
+    at: i64,
+}
+
+fn Vorbis.row(v: *Vorbis, c: i64, k: i64) -> ^f32 { return ^v.lines[(c * 4 + k) * v.big] }
+
+fn Vorbis.shut(v: *Vorbis) {
+    loop i in 0..2 { if v.planned[i] { v.plans[i].free() } }
+    v.planned = [false, false]
+    if v.lines_long > 0 { mem.free_array[f32](v.alloc, v.lines, v.lines_long) }
+    v.lines_long = 0
+    v.arena.reset()
+}
+up fn Vorbis.free(v: *Vorbis) {
+    v.shut()
+    v.arena.destroy()
+    if v.room_long > 0 { mem.free_array[u8](v.alloc, v.room, v.room_long) }
+    v.links.free()
+    v.notes.free()
+    v.pages.free()
+    mem.destroy(v.alloc, v)
+}
+
+// The packet's bytes with room behind them.
+fn Vorbis.hold(v: *Vorbis, b: []u8) -> Bits {
+    if v.room_long < b.len + 8 {
+        if v.room_long > 0 { mem.free_array[u8](v.alloc, v.room, v.room_long) }
+        v.room_long = b.len * 2 + 1024
+        v.room = mem.alloc_array[u8](v.alloc, v.room_long)
+    }
+    mem.copy_bytes(v.room, b.ptr, b.len)
+    mem.zero_bytes(^v.room[b.len], 8)
+    return Bits { p: v.room, at: 0, end: b.len * 8 }
+}
+fn named(b: []u8, kind: u8) -> bool {
+    if b.len < 7 || b[0] != kind { return false }
+    loop i in 0..6 { if b[1 + i] != "vorbis"[i] { return false } }
+    return true
+}
+
+// Opens the link that begins at `from`: its three heads. It says of itself what it is, and which is its stream.
+up fn Vorbis.enter(v: *Vorbis, from: i64, end: i64, words: bool) -> codec.Info ! block.Err {
+    v.shut()
+    let o = &v.pages
+    o.end = end
+    o.go(from)
+    // The first of the streams that begin here that is one.
+    o.serial = -1
+    var at = from
+    loop {
+        let p = try o.find(at, end)
+        if p == null || !p.first { return err(block.Err.Unknown) }
+        o.go(p.at)
+        o.serial = p.serial
+        let one = try o.next()
+        if one != null && named(one.bytes, 1) { break }
+        at = p.at + p.long
+    }
+    o.go(at)
+    let first = try o.next()
+    if first == null || first.bytes.len < 30 { return err(block.Err.Broken(at)) }
+    var b = v.hold(first.bytes)
+    b.at = 56
+    let version = b.take(32)
+    let (channels, rate) = (b.take(8), b.take(32))
+    b.at += 96
+    let (small, large) = (b.take(4), b.take(4))
+    if version != 0 || channels < 1 || rate < 1 || small < 6 || large > 13 || small > large || b.take(1) != 1 { return err(block.Err.Broken(at)) }
+    if channels > block.CHANNELS { return err(block.Err.Unsupported) }
+    v.sizes = [1 << small, 1 << large]
+
+    let second = try o.next()
+    if second == null || !named(second.bytes, 3) { return err(block.Err.Broken(at)) }
+    if words { tags.comments(&v.notes, second.bytes[7..]) }
+    let third = try o.next()
+    if third == null || !named(third.bytes, 5) { return err(block.Err.Broken(at)) }
+    b = v.hold(third.bytes)
+    b.at = 56
+    v.setup = setup_of(&v.arena, &b, channels) catch |e| { return err(if e == BROKEN { block.Err.Broken(at) } else { e }) }
+
+    v.big = v.sizes[1]
+    v.lines_long = (channels * 5 + 1) * v.big
+    v.lines = mem.alloc_array[f32](v.alloc, v.lines_long)
+    v.ready = ^v.lines[channels * 4 * v.big]
+    v.shapes = mem.alloc_array[Shape](&v.arena, channels)
+    v.windows = mem.alloc_array[f32](&v.arena, v.big)
+    loop k in 0..2 {
+        v.plans[k] = cosine.Plan.new[f32](v.alloc, v.sizes[k] / 2)
+        v.planned[k] = true
+        // The rising half for each size: the smaller first.
+        let half = v.sizes[k] / 2
+        let w = ^v.windows[k * v.big / 2]
+        loop i in 0..half {
+            let s = math.sin((i as f64 + 0.5) / half as f64 * math.PI * 0.5)
+            w[i] = math.sin(math.PI * 0.5 * s * s) as f32
+        }
+    }
+    v.last = 0
+    v.have = 0
+    v.used = 0
+    v.time = -1
+    return ok(codec.Info { format: codec.Format.Vorbis, rate, layout: block.Layout.of(channels), frames: null, bits: 16, floats: false, repeat: null })
+}
+
+// How large the block of a packet is, or 0 if it is none with sound.
+fn Vorbis.size_of(v: *Vorbis, b: *Bits) -> (i64, i64) {
+    if b.take(1) != 0 { return (0, 0) }
+    let m = b.take(wide(v.setup.modes.len - 1))
+    if m >= v.setup.modes.len || b.over() { return (0, 0) }
+    return (if v.setup.modes[m].long { v.sizes[1] } else { v.sizes[0] }, m)
+}
+
+// Makes the frames of a packet, which lie in `ready` then.
+fn Vorbis.make(v: *Vorbis, bytes: []u8) {
+    v.have = 0
+    v.used = 0
+    var b = v.hold(bytes)
+    let (n, mode) = v.size_of(&b)
+    if n == 0 { return }
+    let s = &v.setup
+    let long = s.modes[mode].long
+    if long { b.at += 2 }
+    let m = &s.mappings[s.modes[mode].mapping]
+    let (channels, half) = (v.said.layout.channels, n / 2)
+
+    var has: [block.CHANNELS]bool = [false; block.CHANNELS]
+    loop c in 0..channels {
+        let shape = &v.shapes[c]
+        match s.floors[m.floors[m.sub[c]]] {
+            Zero(f) => { f.read(&b, s.books, shape) }
+            One(f) => { f.read(&b, s.books, shape) }
+        }
+        has[c] = shape.any
+        mem.zero_bytes(v.row(c, 0) as ^u8, half * 4)
+    }
+    // Two that go together need each other.
+    loop k in 0..m.steps {
+        let (x, y) = (m.from[k] as i64, m.to[k] as i64)
+        if has[x] || has[y] {
+            has[x] = true
+            has[y] = true
+        }
+    }
+    loop k in 0..m.subs {
+        var (rows, some, many, any) = ([v.lines; block.CHANNELS], [false; block.CHANNELS], 0, false)
+        loop c in 0..channels {
+            if m.sub[c] as i64 != k { continue }
+            rows[many] = v.row(c, 0)
+            some[many] = has[c]
+            any = any || has[c]
+            many += 1
+        }
+        if !any { continue }
+        let r = &s.residues[m.residues[k]]
+        // Which class each part has: no more parts than numbers.
+        let classes = v.row(0, 1) as ^u8
+        if r.kind < 2 || many == 1 {
+            r.read(&b, s.books, rows[0..many], some[0..many], half, classes)
+            continue
+        }
+        // All channels woven into one, as long as they are together. It takes the room of their next rows.
+        let woven = v.ready
+        mem.zero_bytes(woven as ^u8, half * many * 4)
+        r.read(&b, s.books, [woven][..], [true][..], half * many, classes)
+        if many == 2 {
+            let (x, y) = (rows[0], rows[1])
+            loop i in 0..half {
+                x[i] = woven[2 * i]
+                y[i] = woven[2 * i + 1]
+            }
+        } else {
+            loop c in 0..many { loop i in 0..half { rows[c][i] = woven[i * many + c] } }
+        }
+    }
+    // Pairs, that were written as the larger of two and what is between them.
+    loop q in 0..m.steps {
+        let k = m.steps - 1 - q
+        let (x, y) = (v.row(m.from[k] as i64, 0), v.row(m.to[k] as i64, 0))
+        if !has[m.from[k]] { continue }
+        loop i in 0..half {
+            let (a, d) = (x[i], y[i])
+            let less = if (a > 0.0) == (d > 0.0) { a - d } else { a + d }
+            x[i] = if d > 0.0 { a } else { less }
+            y[i] = if d > 0.0 { less } else { a }
+        }
+    }
+
+    let (was, which) = (v.last, if long { 1 } else { 0 })
+    let over = math.min(was, n) / 2
+    // Where they meet: in the middle of the half of each.
+    let (a, z) = (was / 4 - over / 2, half / 2 - over / 2)
+    let w = ^v.windows[(if over == v.sizes[1] / 2 { v.big / 2 } else { 0 })]
+    loop c in 0..channels {
+        let (line, all, tail) = (v.row(c, 0), v.row(c, 1), v.row(c, 3))
+        if has[c] {
+            match s.floors[m.floors[m.sub[c]]] {
+                Zero(f) => { if v.shapes[c].any { f.shape(&v.shapes[c], line, half) } else { mem.zero_bytes(line as ^u8, half * 4) } }
+                One(f) => { if v.shapes[c].any { f.shape(&v.shapes[c], line, half) } else { mem.zero_bytes(line as ^u8, half * 4) } }
+            }
+            let by = half as f32 * 0.5
+            loop i in 0..half { line[i] *= by }
+            v.plans[which].unlapped(line[0..half], all[0..n])
+        } else {
+            mem.zero_bytes(all as ^u8, n * 4)
+        }
+        if was > 0 {
+            let out = ^v.ready[v.order[c] * v.big]
+            mem.copy_bytes(out as ^u8, tail as ^u8, a * 4)
+            let (to, t, x) = (^out[a], ^tail[a], ^all[z])
+            loop i in 0..over { to[i] = t[i] * w[over - 1 - i] + x[i] * w[i] }
+            mem.copy_bytes(^out[a + over] as ^u8, ^all[z + over] as ^u8, (half - z - over) * 4)
+        }
+        mem.copy_bytes(tail as ^u8, ^all[half] as ^u8, half * 4)
+    }
+    if was > 0 { v.have = was / 4 + n / 4 }
+    v.last = n
+}
+
+// Finds where the sound of the open link begins and how long it is, once its heads are read.
+up fn Vorbis.measure(v: *Vorbis, l: *ogg.Link) -> void ! block.Err {
+    let o = &v.pages
+    let page = o.page
+    l.serial = o.serial
+    l.data = if page != null { page.at + page.long } else { l.end }
+    // What comes before the first time that is told.
+    var (sum, was) = (0, 0)
+    loop {
+        let p = try o.next()
+        if p == null { break }
+        var b = Bits { p: v.room, at: 0, end: 0 }
+        if p.bytes.len > 0 { b = v.hold(p.bytes[0..math.min(p.bytes.len, 8)]) }
+        let (n, _) = v.size_of(&b)
+        if n > 0 {
+            if was > 0 { sum += was / 4 + n / 4 }
+            was = n
+        }
+        if p.time < 0 { continue }
+        l.zero = p.time - sum
+        // A last page that says less than there is cuts the end, and not the beginning.
+        if p.last { l.zero = math.max(l.zero, 0) }
+        break
+    }
+    let last = try o.last_page(l.serial, l.data, l.end)
+    l.frames = if last != null { math.max(last.time - math.max(l.zero, 0), 0) } else { 0 }
+    return ok()
+}
+
+// Goes to where the frames just before `time`, as the link counts, are made.
+fn Vorbis.wind(v: *Vorbis, l: *ogg.Link, time: i64) -> void ! block.Err {
+    let o = &v.pages
+    v.last = 0
+    v.have = 0
+    v.used = 0
+    v.time = math.min(l.zero, time)
+    // From the page before the one before: the last packet of that tells the time, and is whole.
+    let near = try o.before(l.serial, l.data, l.end, time)
+    if near != null {
+        let far = try o.before(l.serial, l.data, near.at, near.time)
+        if far != null {
+            o.go(far.at)
+            v.time = -1
+            return ok()
+        }
+    }
+    o.go(l.data)
+    v.time = l.zero
+    return ok()
+}
+up fn Vorbis.seek(v: *Vorbis, frame: i64) -> void ! block.Err {
+    let links = v.links.slice()
+    let all = links[links.len - 1].first + links[links.len - 1].frames
+    v.at = math.clamp(frame, 0, all)
+    if v.at == all { return ok() }
+    var i = 0
+    loop i < links.len - 1 && v.at >= links[i + 1].first { i += 1 }
+    let l = &links[i]
+    if i != v.link {
+        v.link = -1
+        let _ = try v.enter(l.from, l.end, false)
+        v.pages.serial = l.serial
+        v.link = i
+    } else {
+        // It may lie just ahead, or be there already.
+        let time = v.at - l.first + math.max(l.zero, 0)
+        if v.time >= 0 && time >= v.time && time < v.time + v.have { return ok() }
+    }
+    return v.wind(l, v.at - l.first + math.max(l.zero, 0))
+}
+fn Vorbis.parse(v: *Vorbis) -> void ! block.Err {
+    v.said = try v.pages.chain(v as ogg.Kind, &v.links)
+    v.order = ogg.order(v.said.layout.channels)
+    v.said.repeat = tags.repeat(&v.notes, v.said.frames)
+    v.link = -1
+    return v.seek(0)
+}
+
+/// `from` belongs to it from here on, whether it can be read or not.
+up fn open(alloc: mem.Allocator, from: codec.From) -> *Vorbis ! block.Err {
+    let v = mem.create[Vorbis](alloc)
+    mem.zero_bytes(v as ^u8, sizeof(Vorbis))
+    v.alloc = alloc
+    v.pages = ogg.Ogg.new(alloc, from)
+    v.notes = codec.Tags.new(alloc)
+    v.links = vec.Vec.new[ogg.Link](alloc)
+    v.arena = mem.Arena.new(alloc)
+    v.parse() catch |e| {
+        v.free()
+        return err(e)
+    }
+    return ok(v)
+}
+up fn Vorbis.info(v: *Vorbis) -> codec.Info { return v.said }
+up fn Vorbis.tags(v: *Vorbis) -> *codec.Tags { return &v.notes }
+
+
+
+// The next frames that are ready: from which place in `ready` on, and how many; as silence, if the place is below 0.
+fn Vorbis.more(v: *Vorbis) -> (i64, i64) ! block.Err {
+    let l = &v.links.slice()[v.link]
+    let time = v.at - l.first + math.max(l.zero, 0)
+    let left = l.frames - (v.at - l.first)
+    loop {
+        if v.time >= 0 && v.have > 0 {
+            if v.time > time { return ok((-1, math.min(v.time - time, left))) }
+            if time < v.time + v.have { return ok((time - v.time, math.min(v.time + v.have - time, left))) }
+        }
+        let p = try v.pages.next()
+        // It says that there is more than there is.
+        if p == null { return ok((-1, left)) }
+        // Some was lost, and nobody knows how much until the next time is told.
+        if p.gap {
+            v.last = 0
+            v.time = -1
+            v.have = 0
+        }
+        let after = if v.time >= 0 { v.time + v.have } else { -1 }
+        v.make(p.bytes)
+        v.time = after
+        if p.time >= 0 && !p.last && after != p.time - v.have { v.time = math.max(p.time - v.have, 0) }
+        if p.time >= 0 && p.last && after < 0 { v.time = math.max(p.time - v.have, 0) }
+    }
+}
+
+up fn Vorbis.read(v: *Vorbis, rows: []^f32, frames: i64) -> i64 ! block.Err {
+    assert(rows.len == v.said.layout.channels)
+    let links = v.links.slice()
+    let all = links[links.len - 1].first + links[links.len - 1].frames
+    var done = 0
+    loop done < frames && v.at < all {
+        let l = &links[math.max(v.link, 0)]
+        if v.link < 0 || v.at >= l.first + l.frames || v.at < l.first { v.seek(v.at) catch |e| { return if done > 0 { ok(done) } else { err(e) } } }
+        let (from, many) = v.more() catch |e| { return if done > 0 { ok(done) } else { err(e) } }
+        let n = math.min(many, frames - done)
+        loop c in 0..rows.len {
+            let to = ^rows[c][done] as ^u8
+            if from < 0 { mem.zero_bytes(to, n * 4) } else { mem.copy_bytes(to, ^v.ready[c * v.big + from] as ^u8, n * 4) }
+        }
+        done += n
+        v.at += n
+    }
+    return ok(done)
+}
+
+// ---------------------------------------------------------------------------
+// Tests. Against another reader's numbers: `kit/tests/audio_files.str`.
+
+test "a floor of the old kind is what the formula says" {
+    loop order in [7, 8][..] {
+        let f = Zero { order, rate: 44100, map: 64, bits_: 6, down: 100, books: [0; 16], many: 1 }
+        var s = Shape { any: true, y: [0; POINTS + 1], much: 40, told: [0.0; 256 + 16] }
+        loop i in 0..order { s.told[i] = (i as f32 + 0.7) * 3.0 / order as f32 }
+        var row: [128]f32 = [1.0; 128]
+        f.shape(&s, ^row[0], 128)
+        loop i in 0..128 {
+            let m = math.min(math.floor(bark(44100.0 * i as f64 / 256.0) * 64.0 / bark(22050.0)) as i64, 63)
+            let w = math.cos(math.PI * m as f64 / 64.0)
+            var (p, q) = (1.0 as f64, 1.0 as f64)
+            loop j in 0..order {
+                let d = 4.0 * math.pow(math.cos(s.told[j] as f64) - w, 2.0)
+                if (j & 1) == 1 { p *= d } else { q *= d }
+            }
+            if order == 7 {
+                p *= 1.0 - w * w
+                q *= 0.25
+            } else {
+                p *= (1.0 - w) * 0.5
+                q *= (1.0 + w) * 0.5
+            }
+            let want = math.exp(0.11512925 * (40.0 * 100.0 / (63.0 * math.sqrt(p + q)) - 100.0))
+            assert(math.abs(row[i] as f64 / want - 1.0) < 1e-4)
+        }
+    }
+}

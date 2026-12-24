@@ -1,0 +1,106 @@
+//! Loudness that comes and goes in slow waves, or goes from side to side: a `mixer.Effect`.
+//!
+//!     try organ.insert(tremolo.Tremolo.new(alloc, tremolo.Settings { hz: 6.0, depth: 0.4 }), -1)
+//!     let around = tremolo.Settings { hz: 0.3, depth: 1.0, apart: 0.5 }       // left while the right is down, and back
+
+use std.math
+use std.mem
+use kit.audio.block
+use kit.audio.fx
+use kit.audio.param
+
+let STEP = 16
+
+up type Settings = {
+    form: fx.Form = fx.Form.Sine,
+    /// Rounds a second.
+    hz: f32 = 5.0,
+    /// How far down it goes: at 1.0 to nothing.
+    depth: f32 = 0.5,
+    /// By what part of a round each channel is later than the one before it.
+    apart: f32 = 0.0,
+    /// Where in its round it begins.
+    from: f32 = 0.0,
+}
+
+up type Tremolo = { alloc: mem.Allocator, dial: param.Dial[Settings], swing: fx.Swing, left: i64, now: [block.CHANNELS]f32, to: [block.CHANNELS]f32, fresh: bool }
+
+up fn Tremolo.new(alloc: mem.Allocator, how: Settings) -> *Tremolo {
+    let t = mem.create[Tremolo](alloc)
+    t.* = Tremolo { alloc, dial: param.Dial.at(how), swing: fx.Swing { }, left: 0, now: [1.0; block.CHANNELS], to: [1.0; block.CHANNELS], fresh: true }
+    return t
+}
+up fn Tremolo.prepare(t: *Tremolo, rate: i64, layout: block.Layout) -> void ! block.Err { return ok() }
+up fn Tremolo.run(t: *Tremolo, b: *block.Block, key: ?*block.Block) {
+    let _ = t.dial.next(b.frames as f64 / b.rate as f64)
+    let s = &t.dial.now
+    let (start, _) = t.swing.next(s.hz, b.frames, b.rate)
+    let depth = math.clamp(s.depth, 0.0, 1.0)
+    // From full to nothing it takes two thousandths of a second at least, so that `Square` does not click.
+    let most = STEP as f32 / (0.002 * b.rate as f32)
+    var at = 0
+    loop at < b.frames {
+        if t.left == 0 {
+            t.left = STEP
+            loop c in 0..b.layout.channels {
+                let round = start + (at + STEP) as f64 * s.hz as f64 / b.rate as f64 + s.from as f64 - s.apart as f64 * c as f64
+                let to = 1.0 - depth * (0.5 - 0.5 * s.form.at(round) as f32)
+                if t.fresh { t.now[c] = to }
+                t.to[c] = t.now[c] + math.clamp(to - t.now[c], -most, most)
+            }
+            t.fresh = false
+        }
+        let n = math.min(t.left, b.frames - at)
+        loop c in 0..b.layout.channels {
+            let last = t.now[c] + (t.to[c] - t.now[c]) * n as f32 / t.left as f32
+            if !b.silent { block.scale(b.row(c)[at..at + n], t.now[c], last) }
+            t.now[c] = last
+        }
+        at += n
+        t.left -= n
+    }
+}
+up fn Tremolo.latency(t: *Tremolo) -> i64 { return 0 }
+up fn Tremolo.tail(t: *Tremolo) -> f64 { return 0.0 }
+up fn Tremolo.clear(t: *Tremolo) {
+    t.dial.settle()
+    t.swing = fx.Swing { }
+    t.left = 0
+    t.fresh = true
+}
+up fn Tremolo.free(t: *Tremolo) { mem.destroy(t.alloc, t) }
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test use kit.audio.fx.laws
+test use kit.audio.mixer
+
+test "it keeps the laws, and without depth the bits" {
+    laws.hold(fn(a: mem.Allocator) -> mixer.Effect { return Tremolo.new(a, Settings { apart: 0.5, depth: 1.0 }) }, laws.Laws { cut: 0.00001 })
+    laws.hold(fn(a: mem.Allocator) -> mixer.Effect { return Tremolo.new(a, Settings { depth: 0.0 }) }, laws.Laws { plain: true, cut: 0.0 })
+}
+
+test "down once a round, one side while the other is up, and without a click" {
+    let t = Tremolo.new(&mem.heap, Settings { form: fx.Form.Square, hz: 10.0, depth: 1.0, apart: 0.5 })
+    defer t.free()
+    try t.prepare(48000, block.STEREO)
+    var b = block.Block.new(&mem.heap, block.STEREO, 48000)
+    defer b.free(&mem.heap)
+    var last: f32 = 1.0
+    loop turn in 0..375 {
+        loop i in 0..128 {
+            b.row(0)[i] = 1.0
+            b.row(1)[i] = 1.0
+        }
+        t.run(&b, null)
+        loop i in 0..128 {
+            let x = b.look(0)[i]
+            assert(math.abs(x + b.look(1)[i] - 1.0) < 1e-5 && (turn == 0 || math.abs(x - last) < 0.0105))
+            last = x
+            let part = (turn * 128 + i) % 4800
+            if part > 200 && part < 2300 { assert(x > 0.9999) }
+            if part > 2600 && part < 4700 { assert(x < 0.0001) }
+        }
+    }
+}

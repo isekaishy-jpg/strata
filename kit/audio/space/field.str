@@ -1,0 +1,345 @@
+//! Recordings of a whole surrounding, made with a microphone that hears all directions: rain in a wood, a street, a stadium.
+//! They stay where they are while the head turns.
+//!
+//!     let file = try readers.open("ambience/wood.wav")            // four, nine or sixteen channels
+//!     let wood = try field.Field.new(alloc, m, file, field.Settings { })
+//!     let v = m.play_from(wood, mixer.Play { repeat: mixer.Again.Always })
+//!     ...
+//!     m.forget_source(wood)
+//!     wood.free()
+//!     file.free()
+//!
+//! The channels are ambisonics as *ambiX* has them, which is what microphones, editors and video sites give today: in the order
+//! ACN, sized SN3D, of the first, second or third order. Two more behind them are a stereo sound that turns with the head, as
+//! video sites use it for a voice or music. The higher the order, the more exactly one hears where things are.
+//!
+//! It is a `mixer.Source` around another, and gives the mixer's own speakers. To each of 48 places, evenly all around and fixed
+//! to the world, belongs what the recording holds from there, and each is heard as any point is: so it is the same to two
+//! speakers as to twelve, and no direction is much louder than another.
+
+use std.math
+use std.mem
+use kit.audio.block
+use kit.audio.mixer
+use kit.audio.param
+use kit.audio.space
+use kit.math.quat
+
+up type Settings = {
+    /// How the recording's front, which is the way the axes of the mixer look, is turned in the world.
+    turn: quat.Quat[f32] = quat.Quat[f32] { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+    /// Whether it turns with the head instead.
+    follows: bool = false,
+}
+
+// How many places there are around, and the most a recording has.
+let AROUND = 48
+let MOST = 16
+type Matrix = { gains: [MOST][block.CHANNELS]f32 = [[0.0; block.CHANNELS]; MOST] }
+
+// The places: one, and what the 24 turns of a cube make of it, and all that in a mirror, so that left and right are alike. With
+// these numbers sums over them are exact up to the 7th power (McLaren's design, as Hardin and Sloane give it), and third order
+// against itself needs 6.
+fn places() -> [AROUND][3]f32 {
+    let p: [3]f32 = [0.866246818107820, 0.422518653761111, 0.266635401516704]
+    var (out, at) = ([[0.0 as f32; 3]; AROUND], 0)
+    loop first in 0..3 {
+        loop swap in 0..2 {
+            loop signs in 0..8 {
+                var v: [3]f32 = [p[first], p[(first + 1) % 3], p[(first + 2) % 3]]
+                if swap == 1 { v = [v[1], v[0], v[2]] }
+                let (a, b, c) = ((signs & 1) != 0, (signs & 2) != 0, (signs & 4) != 0)
+                out[at] = [if a { -v[0] } else { v[0] }, if b { -v[1] } else { v[1] }, if c { -v[2] } else { v[2] }]
+                at += 1
+            }
+        }
+    }
+    return out
+}
+
+/// How much of each channel something from this way has: `[ahead, left, above]`, of length 1. For making fields, and for tests.
+up fn heard_from(way: [3]f32) -> [16]f32 {
+    let (x, y, z) = (way[0], way[1], way[2])
+    return [
+        1.0,
+        y, z, x,
+        1.7320508 * x * y, 1.7320508 * y * z, 0.5 * (3.0 * z * z - 1.0), 1.7320508 * x * z, 0.8660254 * (x * x - y * y),
+        0.7905694 * y * (3.0 * x * x - y * y), 3.8729833 * x * y * z, 0.6123724 * y * (5.0 * z * z - 1.0), 0.5 * z * (5.0 * z * z - 3.0),
+        0.6123724 * x * (5.0 * z * z - 1.0), 1.9364917 * z * (x * x - y * y), 0.7905694 * x * (x * x - 3.0 * y * y),
+    ]
+}
+// By how much each order is held back, so that what comes from one side is least heard from the other.
+fn held(order: i64) -> [4]f32 {
+    return match order {
+        1 => [1.0, 0.577, 0.0, 0.0]
+        2 => [1.0, 0.775, 0.4, 0.0]
+        _ => [1.0, 0.861, 0.612, 0.305]
+    }
+}
+let ORDER_OF: [16]i64 = [0, 1, 1, 1, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3]
+
+up type Field = {
+    alloc: mem.Allocator,
+    m: *mixer.Mixer,
+    from: mixer.Source,
+    dial: param.Dial[Settings],
+    order: i64,
+    // Whether two channels more are to be heard as they are.
+    plain: bool,
+    // The places, and what belongs to each of a channel.
+    places: [AROUND][3]f32,
+    parts: [AROUND][16]f32,
+    now: Matrix,
+    // For which head, turned how, it is.
+    head: [3][3]f32,
+    turned: Settings,
+    fresh: bool,
+    // Who listens while nobody was named.
+    nobody: space.Space,
+    room: ^f32,
+}
+
+/// `from` stays the caller's, and is only this field's while it is played. `Err.Unsupported` if it has none of the numbers of
+/// channels that a field has: 4, 9 or 16, and 6 or 11 with a stereo sound.
+up fn Field.new(alloc: mem.Allocator, m: *mixer.Mixer, from: mixer.Source, how: Settings) -> *Field ! block.Err {
+    let n = from.layout().channels
+    let order = if n == 4 || n == 6 { 1 } else if n == 9 || n == 11 { 2 } else if n == 16 { 3 } else { 0 }
+    if order == 0 { return err(block.Err.Unsupported) }
+    let f = mem.create[Field](alloc)
+    f.* = Field {
+        alloc, m, from, dial: param.Dial.at(how), order, plain: n == 6 || n == 11, places: places(), parts: [[0.0; 16]; AROUND], now: Matrix { },
+        head: [[0.0; 3]; 3], turned: how, fresh: true, nobody: space.Space.of(m.axes, m.layout, m.rate), room: mem.alloc_array[f32](alloc, MOST * (block.FRAMES + 16)),
+    }
+    let less = held(order)
+    loop k in 0..AROUND {
+        let all = heard_from(f.places[k])
+        loop c in 0..(order + 1) * (order + 1) { f.parts[k][c] = all[c] * less[ORDER_OF[c]] * (2 * ORDER_OF[c] + 1) as f32 / AROUND as f32 }
+    }
+    return ok(f)
+}
+/// Not before its voice is over, or `Mixer.forget_source` was called.
+up fn Field.free(f: *Field) {
+    mem.free_array[f32](f.alloc, f.room, MOST * (block.FRAMES + 16))
+    mem.destroy(f.alloc, f)
+}
+
+// What each speaker gets of each channel, for a head and a turn.
+fn Field.matrix(f: *Field, s: *space.Space, how: *Settings, head: [3][3]f32) -> Matrix {
+    var out = Matrix { }
+    let a = &s.axes
+    let (right, above, ahead) = (a.right.unit[f32](), a.above.unit[f32](), a.ahead.unit[f32]())
+    let turn = how.turn.normalize()
+    let many = (f.order + 1) * (f.order + 1)
+    loop k in 0..AROUND {
+        let p = f.places[k]
+        // In the world: ambiX looks along x, has y on the left and z above.
+        let w = turn.rotate(ahead * p[0] - right * p[1] + above * p[2])
+        let g = s.speakers([math.dot(w, head[0]), math.dot(w, head[1]), math.dot(w, head[2])])
+        loop c in 0..many { out.gains[c] = out.gains[c] + g * f.parts[k][c] }
+    }
+    // As loud as a point is, on the average over all the ways it may come from.
+    var power: f32 = 0.0
+    loop c in 0..many { power += math.dot(out.gains[c], out.gains[c]) / (2 * ORDER_OF[c] + 1) as f32 }
+    // Two speakers have the power 2 for a point ahead, as a voice without a place has.
+    let by = math.sqrt((if s.layout.channels == 1 { 1.0 as f32 } else { 2.0 }) / math.max(power, 1e-9))
+    loop c in 0..many { out.gains[c] = out.gains[c] * by }
+    if f.plain {
+        let (l, r) = (s.layout.channel(block.LEFT), s.layout.channel(block.RIGHT))
+        if l != null && r != null {
+            out.gains[many][l] = 1.0
+            out.gains[many + 1][r] = 1.0
+        } else {
+            out.gains[many][0] = 0.5
+            out.gains[many + 1][0] = 0.5
+        }
+    }
+    return out
+}
+
+// The matrix for what is so just now, if it is another one.
+fn Field.turn(f: *Field, n: i64) -> ?Matrix {
+    let _ = f.dial.next(n as f64 / f.from.rate() as f64)
+    let how = &f.dial.now
+    let here = f.m.space_now()
+    let s = if here != null { here } else { &f.nobody }
+    let own = [s.axes.right.unit[f32](), s.axes.above.unit[f32](), s.axes.ahead.unit[f32]()]
+    let head = if how.follows { own } else { s.head_of(0) }
+    if !f.fresh && head == f.head && how.* == f.turned { return null }
+    if !math.is_finite(math.dot(head[0], head[0]) + math.dot(head[2], head[2])) { return null }
+    f.head = head
+    f.turned = how.*
+    return f.matrix(s, how, head)
+}
+
+up fn Field.rate(f: *Field) -> i64 { return f.from.rate() }
+up fn Field.layout(f: *Field) -> block.Layout { return f.m.layout }
+up fn Field.fill(f: *Field, rows: []^f32, frames: i64) -> i64 {
+    let (w, many) = (f.m.layout.channels, f.from.layout().channels)
+    var mine: [MOST]^f32 = [f.room; MOST]
+    loop c in 0..MOST { mine[c] = ^f.room[c * (block.FRAMES + 16)] }
+    loop c in 0..w { mem.zero_bytes(rows[c] as ^u8, frames * 4) }
+    var at = 0
+    loop at < frames {
+        let n = math.min(frames - at, block.FRAMES)
+        let got = f.from.fill(mine[0..many], n)
+        let next = f.turn(n)
+        let to = if next != null { next } else { f.now }
+        if f.fresh { f.now = to }
+        f.fresh = false
+        loop c in 0..many {
+            loop k in 0..w {
+                let (x, y) = (f.now.gains[c][k], to.gains[c][k])
+                if x != 0.0 || y != 0.0 { block.add(rows[k][at..at + got], mine[c][0..got], x, y) }
+            }
+        }
+        f.now = to
+        at += got
+        if got < n { break }
+    }
+    return at
+}
+up fn Field.skip(f: *Field, frames: i64) -> i64 { return f.from.skip(frames) }
+up fn Field.loud(f: *Field) -> f32 { return f.from.loud() }
+up fn Field.tape(f: *Field) -> ?mixer.Tape { return f.from.tape() }
+
+// ---------------------------------------------------------------------------
+// Tests
+
+// A tone that comes from one way, for good.
+type Far = { parts: [16]f32, channels: i64, at: i64 = 0 }
+fn Far.rate(f: *Far) -> i64 { return 48000 }
+fn Far.layout(f: *Far) -> block.Layout { return block.Layout { channels: f.channels, mask: 0 } }
+fn Far.fill(f: *Far, rows: []^f32, frames: i64) -> i64 {
+    loop i in 0..frames {
+        let x = math.sin((f.at + i) as f32 * math.TAU as f32 / 96.0) * 0.25
+        loop c in 0..f.channels { rows[c][i] = f.parts[c] * x }
+    }
+    f.at += frames
+    return frames
+}
+fn Far.skip(f: *Far, frames: i64) -> i64 {
+    f.at += frames
+    return frames
+}
+fn Far.loud(f: *Far) -> f32 { return 0.25 }
+fn Far.tape(f: *Far) -> ?mixer.Tape { return null }
+
+// How loud each speaker is, after so many frames.
+fn heard(m: *mixer.Mixer, frames: i64) -> [16]f32 {
+    let w = m.layout.channels
+    let x = mem.alloc_array[f32](&mem.heap, frames * w)
+    defer mem.free_array[f32](&mem.heap, x, frames * w)
+    m.render(x[0..frames * w])
+    var most: [16]f32 = [0.0; 16]
+    loop i in frames - 480..frames { loop c in 0..w { most[c] = math.max(most[c], math.abs(x[w * i + c])) } }
+    return most
+}
+let EARS = space.Listener { ahead: [0.0, 0.0, -1.0], above: [0.0, 1.0, 0.0] }
+
+test "the 48 places measure all three orders exactly" {
+    let at = places()
+    loop a in 0..16 {
+        loop b in 0..16 {
+            var sum: f64 = 0.0
+            loop k in 0..AROUND { sum += heard_from(at[k])[a] as f64 * heard_from(at[k])[b] as f64 / 48.0 }
+            assert(math.abs(sum - (if a == b { 1.0 / (2 * ORDER_OF[a] + 1) as f64 } else { 0.0 })) < 1e-6)
+        }
+    }
+}
+
+test "what a field holds comes from where it was, whichever way one looks" {
+    loop order in 1..4 {
+        let m = try mixer.Mixer.new(&mem.heap, mixer.Setup { layout: block.SEVEN_ONE_FOUR })
+        defer m.free()
+        m.listen(EARS)
+        // From the left, and level.
+        var from = Far { parts: heard_from([0.0, 1.0, 0.0]), channels: (order + 1) * (order + 1) }
+        let f = try Field.new(&mem.heap, m, &from, Settings { })
+        defer f.free()
+        let _ = m.play_from(f, mixer.Play { })
+        let side = fn(m: *mixer.Mixer, x: [16]f32, a: u32) -> f32 {
+            let c = m.layout.channel(a)
+            return if c != null { x[c] } else { 0.0 }
+        }
+        let left = heard(m, 4800)
+        assert(side(m, left, block.SIDE_LEFT) > side(m, left, block.SIDE_RIGHT) * (if order == 1 { 2.0 } else { 6.0 }) && side(m, left, block.LOW) == 0.0)
+        // Looking to the left, it is ahead: as loud on both sides.
+        m.listen(space.Listener { ahead: [-1.0, 0.0, 0.0], above: [0.0, 1.0, 0.0] })
+        let ahead = heard(m, 9600)
+        assert(math.abs(side(m, ahead, block.LEFT) - side(m, ahead, block.RIGHT)) < 0.01 && side(m, ahead, block.LEFT) > side(m, ahead, block.BACK_LEFT) * 1.5)
+        // It may turn along, and be turned itself.
+        f.dial.set(Settings { follows: true }, 0.0)
+        let along = heard(m, 9600)
+        loop c in 0..12 { assert(math.abs(along[c] - left[c]) < 0.002) }
+        m.forget_source(f)
+    }
+}
+
+test "no direction is much louder than another, to two speakers or to twelve" {
+    loop layout in [block.STEREO, block.FIVE_ONE, block.SEVEN_ONE_FOUR][..] {
+        let m = try mixer.Mixer.new(&mem.heap, mixer.Setup { layout })
+        defer m.free()
+        var from = Far { parts: [0.0; 16], channels: 16 }
+        let f = try Field.new(&mem.heap, m, &from, Settings { })
+        defer f.free()
+        let s = &f.nobody
+        let a = f.matrix(s, &Settings { }, s.head_of(0))
+        var (least, most) = (1e9 as f32, 0.0 as f32)
+        loop i in 0..72 {
+            let t = i as f32 * math.TAU as f32 / 72.0
+            let parts = heard_from([math.cos(t), math.sin(t), 0.0])
+            var row: [block.CHANNELS]f32 = [0.0; block.CHANNELS]
+            loop c in 0..16 { row = row + a.gains[c] * parts[c] }
+            let power = math.dot(row, row)
+            least = math.min(least, power)
+            most = math.max(most, power)
+        }
+        // 0.8 decibels between the loudest and the quietest to two, 2.1 to 5.1, whose speakers stand close together ahead and
+        // wide apart behind; and as loud as a voice ahead is, which has 2.0.
+        assert(most / least < 1.7 && most < 2.4 && least > 1.4)
+    }
+}
+
+test "two channels more are left and right, and other numbers are no field" {
+    let m = try mixer.Mixer.new(&mem.heap, mixer.Setup { })
+    defer m.free()
+    var from = Far { parts: [0.0; 16], channels: 6 }
+    from.parts[5] = 1.0
+    let f = try Field.new(&mem.heap, m, &from, Settings { })
+    defer f.free()
+    let _ = m.play_from(f, mixer.Play { })
+    let x = heard(m, 4800)
+    assert(x[0] == 0.0 && math.abs(x[1] - 0.25) < 0.001)
+    m.forget_source(f)
+    from.channels = 5
+    var failed = false
+    let _ = Field.new(&mem.heap, m, &from, Settings { }) catch {
+        failed = true
+        f
+    }
+    assert(failed)
+}
+
+test "a head that turns does not click" {
+    let m = try mixer.Mixer.new(&mem.heap, mixer.Setup { })
+    defer m.free()
+    var from = Far { parts: heard_from([0.6, 0.64, 0.48]), channels: 16 }
+    let f = try Field.new(&mem.heap, m, &from, Settings { })
+    defer f.free()
+    let _ = m.play_from(f, mixer.Play { })
+    let _ = heard(m, 4800)
+    var out: [1600]f32 = [0.0; 1600]
+    var (last, most) = (0.0 as f32, 0.0 as f32)
+    loop turn in 0..120 {
+        let a = turn as f32 * 0.1
+        m.listen(space.Listener { ahead: [math.sin(a), 0.0, -math.cos(a)], above: [0.0, 1.0, 0.0] })
+        m.render(out[..])
+        loop i in 0..800 {
+            if turn > 0 || i > 0 { most = math.max(most, math.abs(out[2 * i] - last)) }
+            last = out[2 * i]
+        }
+    }
+    // A tone of 500 Hz at twice this strength goes no further in a frame.
+    assert(most < 0.25 * 1.6 * math.TAU as f32 / 96.0)
+    m.forget_source(f)
+}

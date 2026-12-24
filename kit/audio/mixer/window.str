@@ -1,0 +1,173 @@
+//! Loud things that make room for themselves, as the ear does it: beside a shot nobody hears steps, and in silence a step is
+//! plain. Games know it as HDR audio.
+//!
+//!     let ear = try window.new(m, world, window.Window { })
+//!     m.play(&shot, mixer.Play { bus: world, loudness: 130.0 })   // as loud as it is out there, in decibels
+//!     m.play(&step, mixer.Play { bus: world, loudness: 50.0 })
+//!
+//! What a designer says is how loud things are, and not how loud they should be mixed. The loudest thing that is heard just
+//! now, with its distance and gains, sets the upper edge of the window: it comes out as loud as can be. All else lies as many
+//! decibels below it as it is less loud, down to the lower edge, below which it is not heard and takes no room from others.
+//! The edge follows louder things at once and comes down slowly, so the ear is dull for a while after a blast.
+//!
+//! It holds for voices of its bus, and of buses that go into it, that have a `Play.loudness`; others stay as they are. All
+//! sounds should be about equally loud as files: `sound.edit.loudness` makes them so.
+
+use std.atomic
+use std.math
+use std.mem
+use kit.audio.block
+use kit.audio.mixer
+use kit.audio.units
+test use std.testing
+test use kit.audio.codec
+test use kit.audio.sound
+
+up type Window = {
+    /// How far below the loudest something may lie and be heard, in decibels. Over the last 6 of them it goes out. Less is a
+    /// clearer mix, more a truer one: 30 for a television at night, 60 for a cinema.
+    width: f32 = 40.0,
+    /// The upper edge is never below this: what is quieter than that stays quiet when nothing else is heard.
+    least: f32 = 70.0,
+    /// By how many decibels a second it comes down.
+    fall: f32 = 20.0,
+}
+
+up type Ear = {
+    m: *mixer.Mixer,
+    bus: *mixer.Bus,
+    how: Window,
+    top: f32,
+    // The bits of `top`, for others to read.
+    shown: i32,
+}
+
+// How soon the edge follows something louder.
+let RISE = 0.003
+let EDGE: f32 = 6.0
+
+/// The mixer calls these.
+up fn Ear.told(e: *Ear, value: f32, frames: i64) { }
+up fn Ear.turn(e: *Ear, m: *mixer.Mixer, frames: i64) {
+    let seconds = frames as f64 / m.rate as f64
+    var most = e.how.least
+    var i = 0
+    loop {
+        let v = m.next_lent(&i)
+        if v == null { break }
+        let loud = v.loudness()
+        if loud == null || !v.within(e.bus) { continue }
+        // As it is at this place of its sound, so that a blast's long end does not hold the window up.
+        let x = v.carries() * v.swells()
+        if x > 1e-6 { most = math.max(most, loud + units.to_db(x as f64) as f32) }
+    }
+    if most > e.top {
+        e.top += (most - e.top) * (1.0 - math.exp(-seconds / RISE)) as f32
+    } else {
+        e.top = math.max(most, e.top - e.how.fall * seconds as f32)
+    }
+    var top = e.top
+    atomic.store(&e.shown, (&top as *i32).*, atomic.Order.Relaxed)
+    i = 0
+    loop {
+        let v = m.next_lent(&i)
+        if v == null { break }
+        let loud = v.loudness()
+        if loud == null || !v.within(e.bus) { continue }
+        let x = v.carries()
+        if x <= 1e-6 { continue }
+        let own = units.to_db(x as f64) as f32
+        // Where it lies below the edge, and what is still to be done to bring it there: its own gains are at work already.
+        let lies = math.min(loud + own - top, 0.0)
+        let seen = math.clamp((lies + e.how.width) / EDGE, 0.0, 1.0)
+        v.times(if seen > 0.0 { units.db((lies - own) as f64) * seen } else { 0.0 }, 1.0)
+    }
+}
+up fn Ear.free(e: *Ear) {
+    e.bus.unkeep()
+    mem.destroy(e.m.alloc, e)
+}
+
+/// Whether an ear can be made of it.
+up fn Window.right(w: Window) -> bool { return w.width >= EDGE && math.is_finite(w.width) && math.is_finite(w.least) && w.fall > 0.0 && math.is_finite(w.fall) }
+
+/// Gives a bus such an ear. The mixer frees it with itself. `Err.Refused` if the window is narrower than 6 dB.
+up fn new(m: *mixer.Mixer, b: *mixer.Bus, how: Window) -> *Ear ! block.Err {
+    if !how.right() { return err(block.Err.Refused) }
+    let e = mem.create[Ear](m.alloc)
+    b.keep()
+    var top = how.least
+    e.* = Ear { m, bus: b, how, top, shown: (&top as *i32).* }
+    m.hand(e, 1000000)
+    return ok(e)
+}
+/// Where the upper edge is, in the decibels of `Play.loudness`.
+up fn Ear.edge(e: *Ear) -> f32 {
+    var x = atomic.load(&e.shown, atomic.Order.Relaxed)
+    return (&x as *f32).*
+}
+/// Lets go of the mix within 5 ms, and is gone. Nobody may use it any more.
+up fn Ear.end(e: *Ear) { e.m.let_go(e) }
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test fn even(alloc: mem.Allocator, x: f32) -> sound.Sound {
+    var row: [4800]f32 = [x; 4800]
+    var s = sound.of(alloc, [row[..]][..], 48000, sound.Hold.Float)
+    s.repeat = codec.Repeat { from: 0, to: 4800 }
+    return s
+}
+// So many seconds of `m`: where its left ends, and its steepest step.
+test fn on(m: *mixer.Mixer, seconds: f64) -> (f32, f32) {
+    var out: [512]f32 = [0.0; 512]
+    var (last, step) = (-1.0 as f32, 0.0 as f32)
+    loop _ in 0..(seconds * 48000.0 / 256.0 + 0.5) as i64 {
+        m.render(out[..])
+        loop i in 0..256 {
+            if last >= 0.0 { step = math.max(step, math.abs(out[i * 2] - last)) }
+            last = out[i * 2]
+        }
+    }
+    return (last, step)
+}
+test fn lies(x: f32, db: f64) -> bool { return math.abs(units.to_db(x as f64) - db) < 0.05 }
+
+test "a loud thing covers quiet ones and gives them back slowly" {
+    let m = try mixer.Mixer.new(&testing.alloc, mixer.Setup { })
+    defer m.free()
+    var (one, none) = (even(&testing.alloc, 1.0), even(&testing.alloc, 0.0))
+    defer one.free()
+    defer none.free()
+    let (world, feet) = (try m.bus("world", null), try m.bus("menu", null))
+    let steps = try m.bus("steps", world)
+    let ear = try new(m, world, Window { width: 40.0, least: 60.0, fall: 20.0 })
+    let step = m.play(&one, mixer.Play { bus: steps, loudness: 50.0 })
+    // Alone it lies 10 below what is loud in silence.
+    assert(lies(on(m, 0.1).0, -10.0) && ear.edge() == 60.0)
+    // Something of 80 covers it down to 30 below, and is heard as loud as can be.
+    let talk = m.play(&one, mixer.Play { bus: world, loudness: 80.0 })
+    let (both, steep) = on(m, 0.1)
+    assert(lies(both - units.db(-30.0), 0.0) && math.abs(ear.edge() - 80.0) < 0.01)
+    // Twice as far, it is 6 less, and so all else comes up by as much; it itself stays, for nothing is louder.
+    let _ = m.gain(talk, 0.5, 0.0)
+    let _ = on(m, 1.0)
+    let (nearer, _) = on(m, 0.1)
+    assert(math.abs(ear.edge() - 73.98) < 0.05 && lies(nearer - units.db(-23.98), 0.0))
+    // A shot: neither is heard, and both give their room away.
+    let shot = m.play(&one, mixer.Play { bus: world, loudness: 130.0 })
+    assert(lies(on(m, 0.2).0, 0.0) && m.state(step) == mixer.State.Unheard)
+    // Afterwards the ear gets better by 20 dB a second.
+    let _ = m.stop(shot, 0.0)
+    let _ = on(m, 1.0)
+    assert(math.abs(ear.edge() - 110.0) < 1.0)
+    let (_, soft) = on(m, 3.0)
+    assert(math.abs(ear.edge() - 73.98) < 0.05 && soft < 0.01 && m.state(step) == mixer.State.Playing)
+    // What says nothing of its loudness, or is elsewhere, is as it is.
+    let _ = m.stop(talk, 0.0)
+    let _ = m.stop(step, 0.0)
+    let _ = on(m, 0.1)
+    let _ = m.play(&one, mixer.Play { bus: world, gain: 0.25 })
+    let _ = m.play(&one, mixer.Play { bus: feet, gain: 0.25, loudness: 10.0 })
+    assert(lies(on(m, 0.1).0, units.to_db(0.5)) && steep < 1.0)
+}

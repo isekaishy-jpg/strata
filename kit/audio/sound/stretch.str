@@ -1,0 +1,979 @@
+//! Longer or shorter without another pitch, higher or lower without another length, or both.
+//!
+//!     stretch.run(&raw, stretch.Setup { long: 1.25 })                                     // a quarter longer
+//!     stretch.run(&raw, stretch.Setup { pitch: units.semitones(-3.0) as f64 })            // three semitones down
+//!     stretch.along(&raw, [stretch.Anchor { from: 1.02, to: 1.0 }][..], stretch.Setup { }) // this beat goes there
+//!
+//!     let p = stretch.Player.new(alloc, &song, stretch.Setup { })                         // a `mixer.Source`
+//!     p.set(0.5, 1.0, 0.2)                                                                // half as fast, in 0.2 s
+//!
+//! Two ways. `Music` takes a sound apart into its tones, every 20 ms, and sets them together again closer or farther apart,
+//! each going on where it was. Which phase a tone gets it is told by the loudest thing near it: itself a moment ago if it rang
+//! then, or its neighbour if all of them just began. So chords stay clear and attacks stay sharp, whichever they are. `Speech`
+//! cuts out pieces of 20 ms and lays them over each other where they fit: for one voice at a time, a fifth of the work. Left as
+//! it is, a sound comes out of either as it went in.
+//!
+//! Told after "Phase Vocoder Done Right" (Prusa and Holighaus, 2017), with Puckette's way of telling a tone's next phase, which
+//! needs no guess at how high it is and goes at any speed, backward and standing still too; and WSOLA (Verhelst and Roelands,
+//! 1993).
+
+use std.math
+use std.mem
+use kit.audio.block
+use kit.audio.codec
+use kit.audio.mixer
+use kit.audio.param
+use kit.audio.resample
+use kit.audio.sound
+use kit.audio.units
+use kit.math.fourier
+
+up type Kind: u8 =
+    /// Anything: songs, chords, drums, noise.
+    | Music
+    /// One voice or one instrument that plays one note at a time. A piece lies up to 8 ms from its place, where it fits.
+    | Speech
+
+up type Setup = {
+    /// How many times as long, from 0.05 to 100.
+    long: f64 = 1.0,
+    /// As a ratio, from 0.25 to 4.
+    pitch: f64 = 1.0,
+    kind: Kind = Kind.Music,
+    /// Whether what makes a voice that voice, its vowels and its size, stays where it is while its pitch goes. For `Music`.
+    vowels: bool = false,
+}
+
+/// What is stretched.
+up type Input = interface {
+    /// Frames from any place, before its beginning and past its end too, where it is quiet.
+    fn read(from: i64, rows: []^f32, frames: i64)
+    /// Which frame is to be heard so many frames from now.
+    fn place(ahead: f64) -> f64
+}
+
+// ---------------------------------------------------------------------------
+// The two ways
+
+// 100 dB in steps of 0.75, and a few for what is summed.
+let LEVELS = 144
+
+// What makes a hop of sound from any place of the input. All memory is taken at the beginning.
+type Engine = {
+    alloc: mem.Allocator,
+    kind: Kind,
+    channels: i64,
+    // A window is `n` long, and one begins each `hop`.
+    n: i64,
+    hop: i64,
+    // The window, and what is not done yet of what comes out, a row a channel.
+    w: ^f32,
+    sum: ^f32,
+    first: bool,
+    last: i64,
+    // What is read, a row a channel.
+    x: ^f32,
+    rows: [block.CHANNELS]^f32,
+
+    // Speech: how far around a place is looked, and all channels as one.
+    around: i64,
+    here: ^f32,
+    then: ^f32,
+
+    // Music. Bins of what is heard now, a hop before that, and of the window before, a row a channel.
+    plan: fourier.Real[f32],
+    bins: i64,
+    re: ^f32,
+    im: ^f32,
+    was_re: ^f32,
+    was_im: ^f32,
+    old_re: ^f32,
+    old_im: ^f32,
+    // How loud each bin is and was, and by how much its phase is turned, as cosine and sine.
+    loud: ^f32,
+    old_loud: ^f32,
+    c: ^f32,
+    s: ^f32,
+    // Those whose neighbours in time or pitch are not told yet, `k` for the bin now, `k + bins` a window before: a chain for
+    // each level, from `heads` on. `top` is the loudest that may have one, and `base` is what level 0 is.
+    next_: ^i32,
+    heads: [LEVELS]i32,
+    top: i64,
+    base: i64,
+    done: ^bool,
+    vowels: bool,
+    env: ^f32,
+    room: ^u8,
+    bytes: i64,
+}
+
+fn Engine.new(alloc: mem.Allocator, how: Setup, rate: i64, channels: i64) -> *Engine {
+    var n = 256
+    loop n * 16 < rate { n *= 2 }
+    var hop = n / 4
+    if how.kind == Kind.Speech {
+        hop = rate / 800 * 8
+        n = hop * 2
+    }
+    let around = rate / 125
+    let bins = n / 2 + 1
+    let music = how.kind == Kind.Music
+    // All of it in one piece, each row on a multiple of 32 bytes.
+    let row = (n + 2 * around + 23) / 8 * 8
+    let bin = (bins + 15) / 8 * 8
+    let bytes = (n + 8) * 4 + channels * 2 * row * 4 + (if music { channels * 6 * bin * 4 + 6 * bin * 4 + 2 * bin * 4 + bin * 4 } else { 3 * row * 4 })
+    let room = alloc.alloc(bytes as u64, 32)
+    if room == null { panic("kit.audio.stretch: no memory") }
+    mem.zero_bytes(room, bytes)
+    var at = 0
+    let part = fn(room: ^u8, at: *i64, numbers: i64) -> ^f32 {
+        let p = ^room[at.*] as ^f32
+        at.* += numbers * 4
+        return p
+    }
+    let e = mem.create[Engine](alloc)
+    e.alloc = alloc
+    e.kind = how.kind
+    e.channels = channels
+    e.n = n
+    e.hop = hop
+    e.around = around
+    e.bins = bins
+    e.vowels = how.vowels && music
+    e.room = room
+    e.bytes = bytes
+    e.w = part(room, &at, n / 8 * 8 + 8)
+    e.sum = part(room, &at, channels * row)
+    e.x = part(room, &at, channels * row)
+    loop c in 0..block.CHANNELS { e.rows[c] = if c < channels { ^e.x[c * row] } else { e.x } }
+    if music {
+        e.plan = fourier.Real.new[f32](alloc, n)
+        e.re = part(room, &at, channels * bin)
+        e.im = part(room, &at, channels * bin)
+        e.was_re = part(room, &at, channels * bin)
+        e.was_im = part(room, &at, channels * bin)
+        e.old_re = part(room, &at, channels * bin)
+        e.old_im = part(room, &at, channels * bin)
+        e.loud = part(room, &at, bin)
+        e.old_loud = part(room, &at, bin)
+        e.c = part(room, &at, bin)
+        e.s = part(room, &at, bin)
+        e.env = part(room, &at, 2 * bin)
+        e.next_ = part(room, &at, 2 * bin) as ^i32
+        e.done = part(room, &at, bin) as ^bool
+        // Twice, before and after, and four over each other: together they come to 1.
+        loop i in 0..n { e.w[i] = ((0.5 - 0.5 * math.cos(math.TAU * i as f64 / n as f64)) / math.sqrt(1.5)) as f32 }
+    } else {
+        e.here = part(room, &at, row)
+        e.then = part(room, &at, row)
+        loop i in 0..n { e.w[i] = (0.5 - 0.5 * math.cos(math.TAU * i as f64 / n as f64)) as f32 }
+    }
+    e.first = true
+    e.last = 0
+    return e
+}
+fn Engine.free(e: *Engine) {
+    if e.kind == Kind.Music { e.plan.free() }
+    e.alloc.free(e.room, e.bytes as u64, 32)
+    mem.destroy(e.alloc, e)
+}
+fn Engine.row(e: *Engine) -> i64 { return (e.n + 2 * e.around + 23) / 8 * 8 }
+fn Engine.bin(e: *Engine) -> i64 { return (e.bins + 15) / 8 * 8 }
+// As if nothing had come out yet.
+fn Engine.clear(e: *Engine) {
+    mem.zero_bytes(e.sum as ^u8, e.channels * e.row() * 4)
+    e.first = true
+}
+
+fn eight(p: ^f32) -> *[8]f32 { return p as *[8]f32 }
+// `n` is a multiple of 8, and so in the next.
+fn window(x: ^f32, w: ^f32, n: i64) {
+    var i = 0
+    loop i < n {
+        eight(^x[i]).* = eight(^x[i]).* * eight(^w[i]).*
+        i += 8
+    }
+}
+fn lay(sum: ^f32, x: ^f32, w: ^f32, n: i64) {
+    var i = 0
+    loop i < n {
+        eight(^sum[i]).* = eight(^sum[i]).* + eight(^x[i]).* * eight(^w[i]).*
+        i += 8
+    }
+}
+
+// The bins of the window around the frame `at`.
+fn Engine.bins_at(e: *Engine, from: Input, at: i64, re: ^f32, im: ^f32) {
+    let (n, bin) = (e.n, e.bin())
+    from.read(at - n / 2, e.rows[0..e.channels], n)
+    loop c in 0..e.channels {
+        let x = e.rows[c][0..n]
+        window(x.ptr, e.w, n)
+        e.plan.forward(x, re[c * bin..c * bin + e.bins], im[c * bin..c * bin + e.bins])
+    }
+}
+
+
+// For eight pairs of neighbours at once: the cosine and sine of `by` times the angle of (x, y), to 0.0001. An angle near half a
+// turn counts as none: that would be an attack at the window's end, where nothing is heard, and is two side lobes of one tone,
+// which are turned alike.
+fn lean(x: [8]f32, y: [8]f32, by: f32) -> ([8]f32, [8]f32) {
+    let (u, v) = (math.abs(x), math.abs(y))
+    let a = math.min(u, v) / (math.max(u, v) + 1e-30)
+    let q = a * a
+    var t = (((((0.0208351 * q - 0.085133) * q + 0.180141) * q - 0.3302995) * q + 0.999866) * a) * 0.31830989
+    t = math.select(math.gt(v, u), 0.5 - t, t)
+    t = math.select(math.lt(x, [0.0 as f32; 8]), 1.0 - t, t)
+    t *= math.clamp((1.0 - t) * 2.5, [0.0 as f32; 8], [1.0 as f32; 8]) * by
+    // In half turns: the whole ones change the sign, the rest is less than a quarter.
+    let whole = math.floor(t + 0.5)
+    let f = t - whole
+    let g = f * f
+    let sign = 1.0 - 2.0 * (whole - 2.0 * math.floor(whole * 0.5))
+    let c = ((((0.2146 * g - 1.33422) * g + 4.05871) * g - 4.9348) * g + 1.0) * sign
+    let s = ((((0.0784 * g - 0.598958) * g + 2.550156) * g - 5.167713) * g + 3.1415927) * f * sign
+    return (c, math.select(math.lt(y, [0.0 as f32; 8]), -s, s))
+}
+
+// How loud something is in steps of 0.75 dB, above what counts as nothing.
+fn Engine.level(e: *Engine, who: i64) -> i64 {
+    let bits = if who < e.bins { ^e.loud[who] } else { ^e.old_loud[who - e.bins] }
+    return math.clamp(((bits as ^i32)[0] >> 21) as i64 - e.base, 0, LEVELS - 1)
+}
+// The loudest first. Those within a step of each other come in any order, which nobody hears, and so none has to be moved.
+fn Engine.push(e: *Engine, who: i64) {
+    let l = e.level(who)
+    e.next_[who] = e.heads[l]
+    e.heads[l] = who as i32
+    e.top = math.max(e.top, l)
+}
+fn Engine.pop(e: *Engine) -> i64 {
+    loop e.top >= 0 && e.heads[e.top] < 0 { e.top -= 1 }
+    if e.top < 0 { return -1 }
+    let who = e.heads[e.top] as i64
+    e.heads[e.top] = e.next_[who]
+    return who
+}
+
+// By how much each bin is turned. What goes on turns as it did, and by what its phase was at the window before less what it was
+// a hop ago: so it goes on from there by as much as it does in the sound itself. What begins turns with its neighbour, and by
+// as much more as the time around it is `longer`.
+fn Engine.turn(e: *Engine, longer: f64) {
+    let (bins, bin) = (e.bins, e.bin())
+    let (c, s) = (e.c, e.s)
+    // What each would be if it went on.
+    var k = 0
+    loop k < bins {
+        var (x, y) = ([0.0 as f32; 8], [0.0 as f32; 8])
+        loop ch in 0..e.channels {
+            let i = ch * bin + k
+            let (a, b, u, v) = (eight(^e.old_re[i]).*, eight(^e.old_im[i]).*, eight(^e.was_re[i]).*, eight(^e.was_im[i]).*)
+            x += a * u + b * v
+            y += b * u - a * v
+        }
+        let (p, q) = (eight(^c[k]), eight(^s[k]))
+        let (u, v) = (p.* * x - q.* * y, p.* * y + q.* * x)
+        let long = u * u + v * v
+        let (some, by) = (math.gt(long, [1e-30 as f32; 8]), 1.0 / math.sqrt(long + 1e-36))
+        p.* = math.select(some, u * by, p.*)
+        q.* = math.select(some, v * by, q.*)
+        k += 8
+    }
+    if longer == 1.0 { return }
+    // How far from the middle of the window what two neighbours have in common lies: `lean` has it for each bin and the next.
+    // Counted from the window's first frame, as the bins are, that would be half a turn more: hence the minus.
+    let (p, q) = (e.env, ^e.env[bin])
+    k = 0
+    loop k < bins {
+        var (x, y) = ([0.0 as f32; 8], [0.0 as f32; 8])
+        loop ch in 0..e.channels {
+            let i = ch * bin + k
+            let (a, b, u, v) = (eight(^e.re[i + 1]).*, eight(^e.im[i + 1]).*, eight(^e.re[i]).*, eight(^e.im[i]).*)
+            x -= a * u + b * v
+            y -= b * u - a * v
+        }
+        let (co, si) = lean(x, y, (longer - 1.0) as f32)
+        eight(^p[k]).* = co
+        eight(^q[k]).* = si
+        k += 8
+    }
+    var most: f32 = 0.0
+    loop i in 0..bins { most = math.max(most, math.max(e.loud[i], e.old_loud[i])) }
+    // What is 100 dB below the loudest goes on, whatever it is.
+    var least = [most * 1e-10]
+    e.base = ((least[..].ptr as ^i32)[0] >> 21) as i64
+    e.top = -1
+    loop l in 0..LEVELS { e.heads[l] = -1 }
+    var left = 0
+    loop i in 0..bins {
+        e.done[i] = e.loud[i] <= least[0]
+        if !e.done[i] {
+            left += 1
+            e.push(i + bins)
+        }
+    }
+    loop left > 0 {
+        let who = e.pop()
+        if who < 0 { break }
+        if who >= bins {
+            // It rang before: it goes on.
+            let i = who - bins
+            if !e.done[i] {
+                e.done[i] = true
+                left -= 1
+                e.push(i)
+            }
+            continue
+        }
+        let (u, v) = (c[who], s[who])
+        if who > 0 && !e.done[who - 1] {
+            let (co, si) = (p[who - 1], q[who - 1])
+            c[who - 1] = u * co + v * si
+            s[who - 1] = v * co - u * si
+            e.done[who - 1] = true
+            left -= 1
+            e.push(who - 1)
+        }
+        if who + 1 < bins && !e.done[who + 1] {
+            let (co, si) = (p[who], q[who])
+            c[who + 1] = u * co - v * si
+            s[who + 1] = u * si + v * co
+            e.done[who + 1] = true
+            left -= 1
+            e.push(who + 1)
+        }
+    }
+}
+
+// Shifts what is loud around each pitch, so that it lies right when all is played `pitch` times as fast.
+fn Engine.shape(e: *Engine, pitch: f64) {
+    let (n, bins, bin) = (e.n, e.bins, e.bin())
+    // The logarithm smoothed: only what changes slowly from one pitch to the next is left.
+    let (env, flat) = (e.env[0..bins], e.env[bin..bin + bins])
+    var most: f32 = 0.0
+    loop k in 0..bins { most = math.max(most, e.loud[k]) }
+    if most <= 1e-12 { return }
+    loop k in 0..bins {
+        env[k] = e.loud[k] + most * 1e-8
+        flat[k] = 0.0
+    }
+    units.row_to_db(env)
+    let x = e.rows[0][0..n]
+    e.plan.back(env, flat, x)
+    // A voice's own tones show as a peak at the time between two of its pulses, here from 2 to 14 ms. All that lies well before
+    // that is its vowel.
+    let ms = n / 85
+    var pulse = 2 * ms
+    loop i in 2 * ms..14 * ms { if x[i] > x[pulse] { pulse = i } }
+    let (from, to) = (pulse * 4 / 10, pulse * 8 / 10)
+    loop i in 1..n / 2 + 1 {
+        let part = math.clamp((i - from) as f64 / (to - from) as f64, 0.0, 1.0)
+        let by = (0.5 + 0.5 * math.cos(math.PI * part)) as f32
+        x[i] *= by
+        if i < n / 2 { x[n - i] *= by }
+    }
+    e.plan.forward(x, env, flat)
+    loop k in 0..bins {
+        let at = math.min(k as f64 * pitch, (bins - 1) as f64)
+        let i = math.min(at as i64, bins - 2)
+        let there = env[i] + (env[i + 1] - env[i]) * (at - i as f64) as f32
+        // `loud` is a square, so its decibels count twice.
+        flat[k] = math.clamp((there - env[k]) * 0.5, -40.0, 40.0)
+    }
+    units.row_from_db(flat)
+    loop c in 0..e.channels {
+        loop k in 0..bins {
+            e.re[c * bin + k] *= flat[k]
+            e.im[c * bin + k] *= flat[k]
+        }
+    }
+}
+
+fn Engine.music(e: *Engine, from: Input, at: i64, pitch: f64) {
+    let (n, bins, bin) = (e.n, e.bins, e.bin())
+    if !e.first {
+        if at - e.hop == e.last {
+            mem.copy_bytes(e.was_re as ^u8, e.old_re as ^u8, e.channels * bin * 4)
+            mem.copy_bytes(e.was_im as ^u8, e.old_im as ^u8, e.channels * bin * 4)
+        } else {
+            e.bins_at(from, at - e.hop, e.was_re, e.was_im)
+        }
+    }
+    e.bins_at(from, at, e.re, e.im)
+    var k = 0
+    loop k < bins {
+        var sum = [0.0 as f32; 8]
+        loop c in 0..e.channels {
+            let (x, y) = (eight(^e.re[c * bin + k]).*, eight(^e.im[c * bin + k]).*)
+            sum += x * x + y * y
+        }
+        eight(^e.loud[k]).* = sum
+        k += 8
+    }
+    if e.first {
+        loop k in 0..bins {
+            e.c[k] = 1.0
+            e.s[k] = 0.0
+        }
+    } else {
+        // Where it all but stands still an attack would come out far from its window.
+        let far = at - e.last
+        e.turn(if far == 0 { 1.0 } else { math.clamp(e.hop as f64 / far as f64, -4.0, 4.0) })
+    }
+    mem.copy_bytes(e.old_re as ^u8, e.re as ^u8, e.channels * bin * 4)
+    mem.copy_bytes(e.old_im as ^u8, e.im as ^u8, e.channels * bin * 4)
+    mem.copy_bytes(e.old_loud as ^u8, e.loud as ^u8, bin * 4)
+    if e.vowels && pitch != 1.0 { e.shape(pitch) }
+    loop c in 0..e.channels {
+        let (re, im) = (e.re[c * bin..c * bin + bins], e.im[c * bin..c * bin + bins])
+        k = 0
+        loop k < bins {
+            let (x, y, u, v) = (eight(^re[k]).*, eight(^im[k]).*, eight(^e.c[k]).*, eight(^e.s[k]).*)
+            eight(^re[k]).* = x * u - y * v
+            eight(^im[k]).* = x * v + y * u
+            k += 8
+        }
+        let (x, sum) = (e.rows[c][0..n], ^e.sum[c * e.row()])
+        e.plan.back(re, im, x)
+        lay(sum, x.ptr, e.w, n)
+    }
+}
+
+// What two rows give multiplied, added up.
+fn likeness(a: ^f32, b: ^f32, n: i64) -> f32 {
+    var (sum, i) = ([0.0 as f32; 8], 0)
+    loop i + 8 <= n {
+        sum += (^a[i] as *[8]f32).* * (^b[i] as *[8]f32).*
+        i += 8
+    }
+    return math.sum(sum)
+}
+fn Engine.speech(e: *Engine, from: Input, at: i64) {
+    let (n, hop, around) = (e.n, e.hop, e.around)
+    var best = at - hop
+    if !e.first {
+        // What the last piece would have gone on with, and what there is around the place, all channels as one.
+        from.read(e.last + hop, e.rows[0..e.channels], hop)
+        loop i in 0..hop { e.then[i] = 0.0 }
+        loop c in 0..e.channels { block.add(e.then[0..hop], e.rows[c][0..hop], 1.0, 1.0) }
+        let all = hop + 2 * around
+        from.read(at - hop - around, e.rows[0..e.channels], all)
+        loop i in 0..all { e.here[i] = 0.0 }
+        loop c in 0..e.channels { block.add(e.here[0..all], e.rows[c][0..all], 1.0, 1.0) }
+        // Every fourth place, then those beside the best. Farther off is a little worse.
+        let loud = likeness(e.then, e.then, hop)
+        var (most, found) = (-1e30 as f32, around)
+        loop fine in [false, true][..] {
+            var k = if fine { math.max(found - 3, 0) } else { 0 }
+            let to = if fine { math.min(found + 3, 2 * around) } else { 2 * around }
+            loop k <= to {
+                let own = likeness(^e.here[k], ^e.here[k], hop)
+                let far = (k - around) as f32 / around as f32
+                let like = likeness(e.then, ^e.here[k], hop) / math.sqrt(own * loud + 1e-12) - 0.02 * far * far
+                if like > most {
+                    most = like
+                    found = k
+                }
+                k += if fine { 1 } else { 4 }
+            }
+        }
+        best = at - hop - around + found
+        // Just where it would have gone on is best of all.
+        let on = e.last + hop
+        if math.abs(on - (at - hop)) <= around / 8 { best = on }
+    }
+    e.last = best
+    from.read(best, e.rows[0..e.channels], n)
+    loop c in 0..e.channels {
+        let (x, sum) = (e.rows[c], ^e.sum[c * e.row()])
+        lay(sum, x, e.w, n)
+    }
+}
+
+// The next `hop` frames, from what lies around the frame `at`: it is heard `n / 2` frames after the first of them.
+fn Engine.next(e: *Engine, from: Input, at: i64, pitch: f64, out: []^f32) {
+    if e.kind == Kind.Music {
+        e.music(from, at, pitch)
+        e.last = at
+    } else {
+        e.speech(from, at)
+    }
+    e.first = false
+    let (n, hop) = (e.n, e.hop)
+    loop c in 0..e.channels {
+        let sum = ^e.sum[c * e.row()]
+        mem.copy_bytes(out[c] as ^u8, sum as ^u8, hop * 4)
+        mem.move_bytes(sum as ^u8, ^sum[hop] as ^u8, (n - hop) * 4)
+        mem.zero_bytes(^sum[n - hop] as ^u8, hop * 4)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// With a pitch
+
+// Stretched by so much more as the pitch goes up, and then read as much faster.
+let MOST = 4.0
+let STEP = 128
+
+/// Gives an `Input` at its places and at a pitch, as many frames at a time as one likes. For what plays or changes sound; to
+/// change a whole one there is `run`.
+up type Line = {
+    engine: *Engine,
+    weights: resample.Kernels,
+    // What is stretched and not read yet, a row a channel of `long`, `have` of it filled, and where it is read.
+    made: ^f32,
+    long: i64,
+    have: i64,
+    at: resample.Place,
+    fresh: bool,
+}
+up fn Line.new(alloc: mem.Allocator, how: Setup, rate: i64, channels: i64, points: resample.Points) -> Line {
+    let engine = Engine.new(alloc, how, rate, channels)
+    let long = (2 * resample.REACH + (STEP as f64 * MOST) as i64 + engine.hop + engine.n + 16) / 8 * 8
+    return Line {
+        engine, weights: resample.Kernels.new(alloc, points), made: mem.alloc_array[f32](alloc, long * channels), long, have: 0,
+        at: resample.Place { at: 0 }, fresh: true,
+    }
+}
+up fn Line.free(l: *Line) {
+    let alloc = l.engine.alloc
+    mem.free_array[f32](alloc, l.made, l.long * l.engine.channels)
+    l.weights.free(alloc)
+    l.engine.free()
+}
+/// Begins anew: what comes next goes on from nothing.
+up fn Line.clear(l: *Line) { l.fresh = true }
+/// How many frames after the one that is heard next are read at most, if there are 128 of them at a time, it goes no faster than
+/// it was made, and the pitch is `lowest` or any above.
+up fn Line.ahead(l: *Line, lowest: f64) -> i64 {
+    let e = l.engine
+    let more = if e.kind == Kind.Speech { e.around } else { 0 }
+    return e.n / 2 + more + STEP + math.ceil((e.n / 2 + resample.REACH + 2) as f64 / math.min(lowest, 1.0)) as i64
+}
+
+// A hop more. What it makes is heard as far from now as it lies behind the place that is read, at that speed.
+fn Line.more(l: *Line, from: Input, pitch: f64) {
+    let e = l.engine
+    var out: [block.CHANNELS]^f32 = [l.made; block.CHANNELS]
+    loop c in 0..e.channels { out[c] = ^l.made[c * l.long + l.have] }
+    let ahead = (l.have + e.n / 2) as f64 - l.at.at as f64 / 4294967296.0
+    e.next(from, math.round(from.place(ahead / pitch)) as i64, pitch, out[0..e.channels])
+    l.have += e.hop
+}
+/// The next frames.
+up fn Line.read(l: *Line, from: Input, pitch: f64, rows: []^f32, frames: i64) {
+    let (e, reach) = (l.engine, resample.REACH)
+    let step = resample.step_of(math.clamp(pitch, 1.0 / MOST, MOST))
+    let ratio = step as f64 / 4294967296.0
+    if l.fresh {
+        l.fresh = false
+        e.clear()
+        l.have = 0
+        // As far before the first as the windows of what is heard reach.
+        l.at = resample.Place { at: (reach + e.n - e.hop) << 32 }
+        loop l.have < e.n - e.hop { l.more(from, ratio) }
+    }
+    var done = 0
+    loop done < frames {
+        let n = math.min(frames - done, STEP)
+        // What is behind is let go of, so that there is room for what is needed.
+        let behind = (l.at.at >> 32) - reach
+        if behind > 0 {
+            loop c in 0..e.channels {
+                let row = ^l.made[c * l.long]
+                mem.move_bytes(row as ^u8, ^row[behind] as ^u8, (l.have - behind) * 4)
+            }
+            l.have -= behind
+            l.at.at -= behind << 32
+        }
+        let need = ((l.at.at + step * n) >> 32) + reach + 1
+        loop l.have < need { l.more(from, ratio) }
+        l.at.step = step
+        let after = l.at.at + step * n
+        loop c in 0..e.channels {
+            let (row, to) = (^l.made[c * l.long], ^rows[c][done])
+            if step == resample.ONE && (l.at.at & 0xFFFFFFFF) == 0 {
+                mem.copy_bytes(to as ^u8, ^row[l.at.at >> 32] as ^u8, n * 4)
+            } else {
+                var p = l.at
+                l.weights.read(l.weights.set_for(step), row, &p, to[0..n])
+            }
+        }
+        l.at.at = after
+        done += n
+    }
+}
+
+// ---------------------------------------------------------------------------
+// All of a sound
+
+/// This place of the sound goes to that one, both in seconds.
+up type Anchor = { from: f64, to: f64 }
+
+type Whole = { rows: [block.CHANNELS][]f32, marks: []Anchor, out: i64 }
+fn Whole.read(w: *Whole, from: i64, rows: []^f32, frames: i64) {
+    let all = w.rows[0].len
+    let (a, b) = (math.clamp(-from, 0, frames), math.clamp(all - from, 0, frames))
+    loop c in 0..rows.len {
+        if a > 0 { mem.zero_bytes(rows[c] as ^u8, a * 4) }
+        if b > a { mem.copy_bytes(^rows[c][a] as ^u8, ^w.rows[c][from + a] as ^u8, (b - a) * 4) }
+        if b < frames { mem.zero_bytes(^rows[c][math.max(a, b)] as ^u8, (frames - math.max(a, b)) * 4) }
+    }
+}
+// From one side of the anchors to the other, evenly between two of them.
+fn across(marks: []Anchor, at: f64, back: bool) -> f64 {
+    var k = 1
+    loop k < marks.len - 1 && at >= (if back { marks[k].to } else { marks[k].from }) { k += 1 }
+    let (a, b) = (marks[k - 1], marks[k])
+    return if back { a.from + (at - a.to) * (b.from - a.from) / (b.to - a.to) } else { a.to + (at - a.from) * (b.to - a.to) / (b.from - a.from) }
+}
+fn Whole.place(w: *Whole, ahead: f64) -> f64 { return across(w.marks, w.out as f64 + ahead, true) }
+
+/// Stretched so that every anchor's place goes to where it says, and evenly between them; from the last on it is as long as it
+/// was. `long` does not count, unless there are none. What is repeated and marked moves along. `Err.Refused` where two anchors
+/// go the wrong way, or are more than a hundred times as far apart as they were, or as near.
+up fn along(r: *sound.Raw, anchors: []Anchor, how: Setup) -> void ! block.Err {
+    if !(how.pitch >= 1.0 / MOST && how.pitch <= MOST) || !(how.long >= 0.01 && how.long <= 100.0) { return err(block.Err.Refused) }
+    let (rate, alloc) = (r.rate as f64, r.alloc)
+    let room = mem.alloc_array[Anchor](alloc, anchors.len + 2)
+    defer mem.free_array[Anchor](alloc, room, anchors.len + 2)
+    room[0] = Anchor { from: 0.0, to: 0.0 }
+    var n = 1
+    loop a in anchors {
+        let (b, last) = (Anchor { from: a.from * rate, to: a.to * rate }, room[n - 1])
+        if b.from == 0.0 && b.to == 0.0 { continue }
+        let (x, y) = (b.from - last.from, b.to - last.to)
+        if !(x >= 1.0 && y >= 1.0 && x <= y * 100.0 && y <= x * 100.0) { return err(block.Err.Refused) }
+        room[n] = b
+        n += 1
+    }
+    let last = room[n - 1]
+    // At least a frame, so that there is a way on beyond the end.
+    let rest = math.max(r.frames as f64 - last.from, 1.0)
+    room[n] = Anchor { from: last.from + rest, to: last.to + rest * (if anchors.len == 0 { how.long } else { 1.0 }) }
+    let marks = room[0..n + 1]
+    let frames = math.round(across(marks, r.frames as f64, false)) as i64
+
+    var from = Whole { rows: r.rows(), marks, out: 0 }
+    var line = Line.new(alloc, how, r.rate, r.layout.channels, resample.Points.ThirtyTwo)
+    defer line.free()
+    let new = sound.Raw.new(alloc, r.rate, r.layout, frames)
+    loop from.out < frames {
+        let some = math.min(frames - from.out, STEP)
+        var to: [block.CHANNELS]^f32 = [new.data; block.CHANNELS]
+        loop c in 0..r.layout.channels { to[c] = ^new.data[c * new.room + from.out] }
+        line.read(&from, how.pitch, to[0..r.layout.channels], some)
+        from.out += some
+    }
+    let turns = r.repeat
+    if turns != null {
+        var t = turns
+        t.from = math.round(across(marks, t.from as f64, false)) as i64
+        t.to = math.min(math.round(across(marks, t.to as f64, false)) as i64, frames)
+        r.repeat = t
+    }
+    let said = r.tags.markers.slice()
+    loop k in 0..said.len {
+        let end = math.round(across(marks, (said[k].at + said[k].long) as f64, false)) as i64
+        said[k].at = math.round(across(marks, said[k].at as f64, false)) as i64
+        said[k].long = end - said[k].at
+    }
+    r.take(new)
+    return ok()
+}
+/// All of it by the same.
+up fn run(r: *sound.Raw, how: Setup) -> void ! block.Err {
+    let none = [Anchor { from: 0.0, to: 0.0 }]
+    return along(r, none[0..0], how)
+}
+
+// ---------------------------------------------------------------------------
+// While it plays
+
+type Way = { speed: f64, pitch: f64 }
+
+/// A sound played at any speed and pitch, each for itself: a `mixer.Source`. It repeats as the sound does, or as the voice is
+/// told. Its beginning costs four times what a hop does.
+up type Player = {
+    alloc: mem.Allocator,
+    s: *sound.Sound,
+    line: Line,
+    way: param.Dial[Way],
+    // Where in the pass that is on it is, and how far it goes a frame.
+    at: f64,
+    speed: f64,
+    turns: sound.Turns,
+    reel: [block.CHANNELS]sound.Reel,
+}
+/// The sound must be there for as long as this is. It begins with `how.long` and `how.pitch`.
+up fn Player.new(alloc: mem.Allocator, s: *sound.Sound, how: Setup) -> *Player {
+    let p = mem.create[Player](alloc)
+    let first = Way { speed: 1.0 / math.clamp(how.long, 0.01, 100.0), pitch: math.clamp(how.pitch, 1.0 / MOST, MOST) }
+    p.* = Player {
+        alloc, s, line: Line.new(alloc, how, s.rate, s.layout.channels, resample.Points.Sixteen), way: param.Dial.at(first), at: 0.0,
+        speed: first.speed, turns: sound.Turns.of(s.repeat, 0, s.frames), reel: [sound.Reel { }; block.CHANNELS],
+    }
+    return p
+}
+/// Once no voice plays it any more.
+up fn Player.free(p: *Player) {
+    p.line.free()
+    mem.destroy(p.alloc, p)
+}
+/// Goes to this speed and pitch over so many seconds. Speed 1.0 is as made, 0.0 stands still; pitch is a ratio from 0.25 to 4.
+/// From any one thread at a time.
+up fn Player.set(p: *Player, speed: f64, pitch: f64, over: f64) {
+    if !math.is_finite(speed) || !math.is_finite(pitch) { return }
+    p.way.set(Way { speed: math.clamp(speed, 0.0, 100.0), pitch: math.clamp(pitch, 1.0 / MOST, MOST) }, over)
+}
+
+fn Player.read(p: *Player, from: i64, rows: []^f32, frames: i64) {
+    let s = p.s
+    loop c in 0..rows.len {
+        if s.held == sound.Hold.Float {
+            p.turns.lay(s.floats(c), s.frames, from, rows[c][0..frames])
+        } else {
+            var (some, at) = ([0 as i16; 512], 0)
+            loop at < frames {
+                let n = math.min(frames - at, 512)
+                if s.held == sound.Hold.Small {
+                    p.turns.unpack(&p.reel[c], s, c, from + at, some[0..n])
+                } else {
+                    p.turns.lay(s.shorts(c), s.frames, from + at, some[0..n])
+                }
+                let to = ^rows[c][at]
+                loop i in 0..n { to[i] = some[i] as f32 * 3.0517578125e-5 }
+                at += n
+            }
+        }
+    }
+}
+
+type From = { p: *Player }
+fn From.read(f: *From, from: i64, rows: []^f32, frames: i64) { f.p.read(from, rows, frames) }
+fn From.place(f: *From, ahead: f64) -> f64 { return f.p.at + ahead * f.p.speed }
+
+up fn Player.rate(p: *Player) -> i64 { return p.s.rate }
+up fn Player.layout(p: *Player) -> block.Layout { return p.s.layout }
+// Whether this is the last pass, which goes on to the end.
+fn Player.final(p: *Player) -> bool { return p.turns.passes == 0 || p.turns.done >= p.turns.passes - 1 }
+fn Player.on(p: *Player, by: f64) {
+    p.at += by
+    let t = &p.turns
+    if !p.final() && p.at >= t.to as f64 {
+        let was = t.done
+        var at = (p.at as i64) << 32
+        t.pass(&at)
+        let back = (t.done - was) * (t.to - t.from)
+        p.at -= back as f64
+        p.line.engine.last -= back
+    }
+}
+up fn Player.fill(p: *Player, rows: []^f32, frames: i64) -> i64 {
+    var from = From { p }
+    var done = 0
+    loop done < frames {
+        let n = math.min(frames - done, STEP)
+        let _ = p.way.next(n as f64 / p.s.rate as f64)
+        p.speed = p.way.now.speed
+        if p.final() && p.at >= p.s.frames as f64 { return done }
+        var to: [block.CHANNELS]^f32 = [rows[0]; block.CHANNELS]
+        loop c in 0..rows.len { to[c] = ^rows[c][done] }
+        p.line.read(&from, p.way.now.pitch, to[0..rows.len], n)
+        p.on(n as f64 * p.speed)
+        done += n
+    }
+    return done
+}
+up fn Player.skip(p: *Player, frames: i64) -> i64 {
+    var done = 0
+    loop done < frames {
+        let n = math.min(frames - done, STEP)
+        let _ = p.way.next(n as f64 / p.s.rate as f64)
+        p.speed = p.way.now.speed
+        if p.final() && p.at >= p.s.frames as f64 { break }
+        p.on(n as f64 * p.speed)
+        done += n
+    }
+    if done > 0 { p.line.clear() }
+    return done
+}
+up fn Player.loud(p: *Player) -> f32 {
+    let (at, _, _) = p.turns.spot(p.at as i64, p.s.frames)
+    return if at < 0 { 0.0 } else { p.s.loud_at(at) }
+}
+up fn Player.ready(p: *Player, frame: i64) -> bool { return true }
+up fn Player.seek(p: *Player, frame: i64) {
+    p.at = frame as f64
+    p.turns.done = 0
+    if p.turns.passes > 0 && frame >= p.turns.to { p.turns.passes = 0 }
+    p.line.clear()
+}
+up fn Player.repeat(p: *Player, how: mixer.Again) { p.turns = sound.Turns.of(how.of(p.s.repeat, p.s.frames), p.at as i64, p.s.frames) }
+up fn Player.finish(p: *Player) {
+    let t = &p.turns
+    if t.passes > 0 { t.passes = t.done + (if t.both_ways && (t.done & 1) == 1 { 2 } else { 1 }) }
+}
+up fn Player.place(p: *Player, ago: i64) -> i64 {
+    let (at, _, _) = p.turns.spot(math.floor(p.at - ago as f64 * p.speed) as i64, p.s.frames)
+    return at
+}
+up fn Player.tags(p: *Player) -> ?*codec.Tags { return &p.s.tags }
+up fn Player.tape(p: *Player) -> ?mixer.Tape { return p }
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test use kit.math.fourier
+
+test fn tones(rate: i64, layout: block.Layout, frames: i64, hz: []f64) -> sound.Raw {
+    let r = sound.Raw.new(&mem.heap, rate, layout, frames)
+    var x = r
+    loop c in 0..layout.channels { loop i in 0..frames { loop h in hz { x.row(c)[i] += (0.2 * math.sin(math.TAU * h * i as f64 / rate as f64 + c as f64)) as f32 } } }
+    return r
+}
+// How much of a row is not those tones, in decibels below them.
+test fn beside(row: []f32, rate: f64, hz: []f64) -> f64 {
+    let n = row.len
+    let left = mem.alloc_array[f64](&mem.heap, n)[0..n]
+    defer mem.free_array[f64](&mem.heap, left.ptr, n)
+    var (all, rest) = (0.0, 0.0)
+    loop i in 0..n {
+        let w = 0.5 - 0.5 * math.cos(math.TAU * (i as f64 + 0.5) / n as f64)
+        left[i] = row[i] as f64 * w
+        all += left[i] * left[i]
+    }
+    loop h in hz {
+        // The best fit of the tone under the same window, twice for what the tones have in common.
+        loop _ in 0..3 {
+            var (a, b, cc, ss, cs) = (0.0, 0.0, 0.0, 0.0, 0.0)
+            loop i in 0..n {
+                let w = 0.5 - 0.5 * math.cos(math.TAU * (i as f64 + 0.5) / n as f64)
+                let (c, s) = (w * math.cos(math.TAU * h * i as f64 / rate), w * math.sin(math.TAU * h * i as f64 / rate))
+                a += left[i] * c
+                b += left[i] * s
+                cc += c * c
+                ss += s * s
+                cs += c * s
+            }
+            let d = cc * ss - cs * cs
+            let (p, q) = ((a * ss - b * cs) / d, (b * cc - a * cs) / d)
+            loop i in 0..n {
+                let w = 0.5 - 0.5 * math.cos(math.TAU * (i as f64 + 0.5) / n as f64)
+                left[i] -= w * (p * math.cos(math.TAU * h * i as f64 / rate) + q * math.sin(math.TAU * h * i as f64 / rate))
+            }
+        }
+    }
+    loop x in left { rest += x * x }
+    return 10.0 * math.log10(rest / all)
+}
+
+test "a sound that is left as it is stays as it is" {
+    loop kind in [Kind.Music, Kind.Speech][..] {
+        var (a, b) = (tones(48000, block.STEREO, 20000, [300.0, 1234.5][..]), tones(48000, block.STEREO, 20000, [300.0, 1234.5][..]))
+        defer {
+            a.free()
+            b.free()
+        }
+        try run(&b, Setup { kind })
+        assert(b.frames == a.frames)
+        loop c in 0..2 { loop i in 0..20000 { assert(math.abs(a.row(c)[i] - b.row(c)[i]) < 2e-6) } }
+    }
+}
+
+test "tones stay tones, at any length and pitch" {
+    loop long in [0.6, 1.3, 2.7][..] {
+        loop pitch in [1.0, 0.75, 1.5][..] {
+            var r = tones(48000, block.STEREO, 60000, [220.0, 277.18, 1500.0][..])
+            defer r.free()
+            try run(&r, Setup { long, pitch })
+            assert(r.frames == math.round(60000.0 * long) as i64)
+            let new = beside(r.row(0)[8000..24000], 48000.0, [220.0 * pitch, 277.18 * pitch, 1500.0 * pitch][..])
+            assert(new < -35.0)
+        }
+    }
+}
+
+test "a voice keeps its vowels if it shall" {
+    // Pulses, 100 a second, through something that rings at 1,000 Hz.
+    var v = sound.Raw.new(&mem.heap, 48000, block.MONO, 72000)
+    defer v.free()
+    var (a, b) = (0.0, 0.0)
+    loop i in 0..72000 {
+        let y = (if i % 480 == 0 { 0.5 } else { 0.0 }) + 2.0 * 0.99 * math.cos(math.TAU * 1000.0 / 48000.0) * a - 0.99 * 0.99 * b
+        v.row(0)[i] = y as f32
+        b = a
+        a = y
+    }
+    var s = v.sound(&mem.heap, sound.Hold.Float)
+    defer s.free()
+    loop vowels in [false, true][..] {
+        var r = s.raw(&mem.heap)
+        defer r.free()
+        try run(&r, Setup { pitch: 1.5, vowels })
+        let (old, new) = (beside(r.row(0)[20000..40000], 48000.0, [1050.0][..]), beside(r.row(0)[20000..40000], 48000.0, [1500.0][..]))
+        // The less is left beside a tone the louder it is.
+        assert((old < new) == vowels)
+    }
+}
+
+test "an attack stays where it belongs, and as short" {
+    var r = sound.Raw.new(&mem.heap, 48000, block.MONO, 48000)
+    defer r.free()
+    loop k in 0..4 { loop i in 0..200 { r.row(0)[6000 + k * 12000 + i] = (0.8 * math.sin(i as f64 * 0.7) * math.exp(-i as f64 / 40.0)) as f32 } }
+    try run(&r, Setup { long: 1.5 })
+    loop k in 0..4 {
+        let at = 9000 + k * 18000
+        var (near, all) = (0.0, 0.0)
+        loop i in at - 6000..at + 6000 {
+            let x = r.row(0)[i] as f64
+            all += x * x
+            if i >= at - 120 && i < at + 400 { near += x * x }
+        }
+        assert(near > 0.85 * all)
+    }
+}
+
+test "anchors go where they are told, and marks with them" {
+    var r = tones(48000, block.MONO, 96000, [440.0][..])
+    defer r.free()
+    r.repeat = codec.Repeat { from: 48000, to: 96000 }
+    r.tags.mark(24000, 1000, ^"beat"[..])
+    try along(&r, [Anchor { from: 0.5, to: 0.75 }, Anchor { from: 1.0, to: 1.0 }][..], Setup { })
+    let turns = r.repeat
+    assert(r.frames == 96000 && turns != null && turns.from == 48000 && turns.to == 96000)
+    assert(r.tags.markers.slice()[0].at == 36000 && r.tags.markers.slice()[0].long == 500)
+    along(&r, [Anchor { from: 0.5, to: 0.75 }, Anchor { from: 1.0, to: 0.7 }][..], Setup { }) catch |e| {
+        assert(e == block.Err.Refused)
+        return
+    }
+    assert(false)
+}
+
+test "one that plays goes at its speed, stands, and goes round" {
+    var r = tones(48000, block.STEREO, 48000, [440.0][..])
+    defer r.free()
+    r.repeat = codec.Repeat { from: 12000, to: 36000, times: 3 }
+    var s = r.sound(&mem.heap, sound.Hold.Short)
+    defer s.free()
+    let p = Player.new(&mem.heap, &s, Setup { long: 2.0 })
+    defer p.free()
+    let new = sound.Raw.new(&mem.heap, 48000, block.STEREO, 200000)
+    var out = new
+    defer out.free()
+    var at = 0
+    loop at < 200000 {
+        let n = p.fill([^out.data[at], ^out.data[out.room + at]][..], math.min(200000 - at, 1000))
+        at += n
+        if n == 0 { break }
+    }
+    // Twice as long: to 36,000, twice more from 12,000, and on to the end.
+    assert(at == 192000 && p.place(0) == -1)
+    // The tone does not fit the repeat, so between the seams.
+    assert(beside(out.row(0)[4000..20000], 48000.0, [440.0][..]) < -50.0)
+    p.seek(10000)
+    p.set(0.0, 2.0, 0.0)
+    loop k in 0..20 { let _ = p.fill([^out.data[k * 1000], ^out.data[out.room + k * 1000]][..], 1000) }
+    assert(p.place(0) == 10000)
+    assert(beside(out.row(0)[4000..20000], 48000.0, [880.0][..]) < -50.0)
+}

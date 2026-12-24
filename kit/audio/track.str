@@ -1,0 +1,913 @@
+//! Recorded music that follows a game: parts that go over into each other on the beat, and layers that come and go over them.
+//!
+//!     let t = track.Track.new(m, readers, music)              // a `kit.audio.stream.Readers`, and the bus it goes to
+//!     let calm = try t.part("calm.ogg", track.Part { bpm: 92.0, bars: 16, tail: 2.0 })
+//!     let drums = try t.layer(calm, "calm_drums.ogg", 0.0)    // not heard yet
+//!     let fight = try t.part("fight.ogg", track.Part { bpm: 140.0, bars: 8, tail: 1.5 })
+//!     t.way(calm, fight, track.Way { on: track.On.Bar, fade: 0.05 })
+//!
+//!     t.go(calm)
+//!     t.tend()                                                // each frame of the game
+//!
+//!     t.gain(drums, 1.0, 2.0)
+//!     t.go(fight)                                             // at the next bar
+//!     let _ = t.sting(&won, track.Sting { on: track.On.Beat })
+//!
+//! **A part** is a file whose bars are counted: after its last bar it begins anew, or the next part does, on the frame. What
+//! rings on in the file after that bar is its tail, and lies over what comes next. What stands in the file before the first
+//! bar, a pickup, lies over what was before.
+//!
+//! **A way** says when a part may be left, where the other is entered, and what is played between: one from this part to that,
+//! else one from here to anywhere, else one from anywhere to there, else one for all.
+//!
+//! What changes is settled a sixth of a second before it is heard, and until then `go` may be asked for something else. All
+//! files that could come next are open already; the threads of the `Readers` see to that. `tend` has to be called at least ten
+//! times a second. `clock` has the beats, for what is to move with the music. One thread at a time may use a track.
+
+use std.math
+use std.mem
+use std.sync
+use std.atomic
+use std.vec
+use block
+use clock
+use codec
+use mixer
+use sound
+use stream
+test use std.fmt
+test use std.fs
+test use std.testing
+test use std.time
+test use codec.wav
+
+up type Piece = distinct i64
+up type Layer = distinct i64
+/// No part: `go` to it is to fall silent, and what `now` says when nothing is played.
+up let NONE = -1 as Piece
+
+up type Part = {
+    /// Quarter notes a minute, and how many notes of which kind a bar has.
+    bpm: f64 = 120.0,
+    beats: i64 = 4,
+    of: i64 = 4,
+    /// How many bars there are until it begins anew; 0 is as long as the file is, less `before` and `tail`.
+    bars: i64 = 0,
+    /// Where in the file the first bar begins, in seconds: what stands before it is heard before it.
+    before: f64 = 0.0,
+    /// For how many seconds what comes after the last bar may ring on.
+    tail: f64 = 0.0,
+    gain: f32 = 1.0,
+    /// How often it is played; 0 is until something else is asked for. After that comes `then`, or silence.
+    times: i64 = 0,
+    then: Piece = NONE,
+}
+/// When a part may be left.
+up type On =
+    /// As soon as can be.
+    | Now
+    | Beat
+    | Bar
+    /// Every so many of its bars, counted from its first.
+    | Bars(i64)
+    /// Where its file, or its sound, has a marker of this name.
+    | Mark(str)
+    /// After its last bar, so that its tail is heard.
+    | End
+/// Where the other one is entered.
+up type Into =
+    | Start
+    /// At as many beats as the one that is left has gone: for the same music in another dress.
+    | Same
+    | Mark(str)
+up type Way = {
+    on: On = On.Bar,
+    into: Into = Into.Start,
+    /// A part that is played once between the two.
+    by: Piece = NONE,
+    /// Over how many seconds the one goes, from where it is left on, and the other comes. It is 5 ms at least.
+    fade: f64 = 0.0,
+    rise: f64 = 0.0,
+}
+up type Sting = { on: On = On.Beat, gain: f32 = 1.0, bus: ?*mixer.Bus = null }
+/// How many layers a part may have, itself among them.
+up let LAYERS = 16
+/// Where a track is, for a saved game. The parts have to be made in the same order again.
+up type Place = { piece: i64 = -1, seconds: f64 = 0.0, gains: [LAYERS]f32 = [1.0; LAYERS] }
+
+
+// How long before it is heard a change is settled; how soon at the earliest something can be heard; and how long the shortest
+// fade is.
+let SETTLED = 0.16
+let SOON = 0.02
+let SHORT = 0.005
+
+type Mark = { name: str, at: f64 }
+type Lay = { path: str, sound: ?*sound.Sound, gain: f32 }
+// Open files, one for each layer that has one.
+type Set = { of: [LAYERS]?*stream.Stream }
+type Rec = {
+    how: Part,
+    // From its first bar to where it begins anew, in seconds.
+    long: f64,
+    lays: vec.Vec[Lay],
+    marks: vec.Vec[Mark],
+    // The next to be played, if it is there; and whether somebody is at it.
+    ready: ?*Set,
+    wants: bool,
+    failed: ?block.Err,
+    // When it was last asked for, on the mixer's clock.
+    tried: f64,
+}
+type Rule = { from: Piece, to: Piece, how: Way }
+type Playing = {
+    piece: i64,
+    set: ?*Set,
+    voices: [LAYERS]mixer.Voice,
+    many: i64,
+    // When its first bar was, or would have been, and when its last one ends, on the mixer's clock.
+    start: f64,
+    end: f64,
+    // Which time it is that it is played in a row.
+    pass: i64,
+    // What comes after it whatever is asked for: the part that a bridge leads to.
+    leads: Piece,
+    into: Into,
+    rise: f64,
+    // Whether it was told when to end.
+    left: bool,
+}
+
+up type Track = {
+    alloc: mem.Allocator,
+    m: *mixer.Mixer,
+    r: *stream.Readers,
+    bus: *mixer.Bus,
+    /// The beats of what is played, by the mixer's seconds: `clock.at(out.heard())`.
+    clock: clock.Clock,
+    names: mem.Arena,
+    recs: vec.Vec[*Rec],
+    rules: vec.Vec[Rule],
+    playing: vec.Vec[*Playing],
+    // Where to go, if anywhere.
+    asked: bool,
+    to: Piece,
+    // Whether it could have gone already, but that a file was not open.
+    waited: bool,
+    late: i64,
+    // Songs one after the other.
+    songs: vec.Vec[Piece],
+    song: i64,
+    shuffled: bool,
+    seed: u64,
+    // Held while `ready` and `wants` are looked at.
+    lock: sync.Mutex,
+    wants: i32,
+}
+
+fn Track.rec(t: *Track, p: Piece) -> *Rec { return t.recs.slice()[p as i64] }
+fn Part.quarter(p: Part) -> f64 { return 60.0 / p.bpm }
+fn Part.beat(p: Part) -> f64 { return p.quarter() * 4.0 / p.of as f64 }
+fn Part.bar(p: Part) -> f64 { return p.beat() * p.beats as f64 }
+
+fn Set.free(s: *Set, alloc: mem.Allocator) {
+    loop i in 0..LAYERS {
+        let x = s.of[i]
+        if x != null { x.free() }
+    }
+    mem.destroy(alloc, s)
+}
+// All files of a part. The part must not get layers meanwhile.
+fn Track.open(t: *Track, x: *Rec) -> *Set ! block.Err {
+    let s = mem.create[Set](t.alloc)
+    s.* = Set { of: [null; LAYERS] }
+    loop i in 0..x.lays.len {
+        // Not all of it is read: how loud it is may be changed meanwhile.
+        let l = &x.lays.slice()[i]
+        if l.sound != null { continue }
+        s.of[i] = t.r.open(l.path) catch |e| {
+            s.free(t.alloc)
+            return err(e)
+        }
+    }
+    return ok(s)
+}
+
+/// The threads of the `Readers` call these.
+up fn Track.hunger(t: *Track) -> f32 { return if atomic.load(&t.wants, atomic.Order.Acquire) > 0 { 0.4 } else { 0.0 } }
+up fn Track.feed(t: *Track) {
+    t.lock.lock()
+    var who: ?*Rec = null
+    loop x in t.recs.slice() { if x.wants { who = x } }
+    t.lock.unlock()
+    if who == null { return }
+    let set = t.open(who) catch |e| {
+        t.lock.lock()
+        who.failed = e
+        who.wants = false
+        let _ = atomic.fetch_add(&t.wants, -1, atomic.Order.AcqRel)
+        t.lock.unlock()
+        return
+    }
+    t.lock.lock()
+    who.ready = set
+    who.wants = false
+    let _ = atomic.fetch_add(&t.wants, -1, atomic.Order.AcqRel)
+    t.lock.unlock()
+}
+// Has the files of a part opened, if they are not.
+fn Track.want(t: *Track, x: *Rec) {
+    t.lock.lock()
+    // One that could not be opened is tried again a second later.
+    let now = t.m.now()
+    let new = x.ready == null && !x.wants && (x.failed == null || now - x.tried >= 1.0)
+    if new {
+        x.tried = now
+        x.failed = null
+        x.wants = true
+        let _ = atomic.fetch_add(&t.wants, 1, atomic.Order.AcqRel)
+    }
+    t.lock.unlock()
+    if !new { return }
+    // Without threads it is done here and now.
+    if t.r.many == 0 { t.feed() } else { t.r.wake() }
+}
+fn Track.take(t: *Track, x: *Rec) -> ?*Set {
+    t.lock.lock()
+    defer t.lock.unlock()
+    let s = x.ready
+    x.ready = null
+    return s
+}
+fn Track.is_ready(t: *Track, p: Piece) -> bool {
+    let x = t.rec(p)
+    t.lock.lock()
+    let there = x.ready != null
+    t.lock.unlock()
+    if !there { t.want(x) }
+    return there
+}
+
+// ---------------------------------------------------------------------------
+// What there is
+
+/// A track that plays into this bus, `main` for `null`. `readers` read its files.
+up fn Track.new(m: *mixer.Mixer, readers: *stream.Readers, bus: ?*mixer.Bus) -> *Track {
+    let alloc = m.alloc
+    let t = mem.create[Track](alloc)
+    t.* = Track {
+        alloc, m, r: readers, bus: if bus != null { bus } else { m.main }, clock: clock.Clock.new(alloc, clock.Tempo { }), names: mem.Arena.new(alloc),
+        recs: vec.Vec.new[*Rec](alloc), rules: vec.Vec.new[Rule](alloc), playing: vec.Vec.new[*Playing](alloc), asked: false, to: NONE, waited: false, late: 0,
+        songs: vec.Vec.new[Piece](alloc), song: 0, shuffled: false, seed: 1, lock: sync.Mutex { }, wants: 0,
+    }
+    t.bus.keep()
+    readers.join(t)
+    return t
+}
+
+fn Track.name(t: *Track, s: str) -> str {
+    let to = mem.alloc_array[u8](&t.names, math.max(s.len, 1))
+    mem.copy_bytes(to, s.ptr, s.len)
+    return to[0..s.len] as str
+}
+fn Track.add(t: *Track, l: Lay, how: Part) -> Piece ! block.Err {
+    if !(how.bpm > 0.0 && how.bpm < 1e5) || how.beats < 1 || how.of < 1 || how.bars < 0 || !(how.before >= 0.0 && how.tail >= 0.0) { return err(block.Err.Refused) }
+    let x = mem.create[Rec](t.alloc)
+    x.* = Rec { how, long: how.bars as f64 * how.bar(), lays: vec.Vec.new[Lay](t.alloc), marks: vec.Vec.new[Mark](t.alloc), ready: null, wants: false, failed: null, tried: 0.0 }
+    x.lays.push(l)
+    let drop = fn(t: *Track, x: *Rec) {
+        x.lays.free()
+        x.marks.free()
+        mem.destroy(t.alloc, x)
+    }
+    let set = t.open(x) catch |e| {
+        drop(t, x)
+        return err(e)
+    }
+    var seconds: ?f64 = null
+    let (file, held) = (set.of[0], l.sound)
+    if file != null {
+        seconds = file.seconds()
+        let tags = file.tags()
+        if tags != null { loop k in tags.markers.slice() { x.marks.push(Mark { name: t.name(k.name), at: k.at as f64 / file.info.rate as f64 }) } }
+    }
+    if held != null {
+        seconds = held.seconds()
+        loop k in held.tags.markers.slice() { x.marks.push(Mark { name: t.name(k.name), at: k.at as f64 / held.rate as f64 }) }
+    }
+    if x.long == 0.0 && seconds != null { x.long = seconds - how.before - how.tail }
+    // Shorter than it takes to settle what comes after it, or without an end.
+    if !(x.long >= SOON * 2.0) {
+        set.free(t.alloc)
+        drop(t, x)
+        return err(block.Err.Refused)
+    }
+    x.ready = set
+    t.lock.lock()
+    t.recs.push(x)
+    t.lock.unlock()
+    return ok((t.recs.len - 1) as Piece)
+}
+/// A part out of a file, which is opened here and now. `Err.Refused` for a tempo or bars that cannot be, a part of less than 40
+/// ms, or one without `bars` whose file does not say how long it is.
+up fn Track.part(t: *Track, path: str, how: Part) -> Piece ! block.Err { return t.add(Lay { path: t.name(path), sound: null, gain: 1.0 }, how) }
+/// A part out of a sound in memory, which stays the caller's and has to stay as long as the track.
+up fn Track.part_of(t: *Track, s: *sound.Sound, how: Part) -> Piece ! block.Err { return t.add(Lay { path: "", sound: s, gain: 1.0 }, how) }
+
+fn Track.lay(t: *Track, p: Piece, l: Lay) -> Layer ! block.Err {
+    let x = t.rec(p)
+    if x.lays.len == LAYERS { return err(block.Err.NoRoom) }
+    // Once this is back, nobody opens anything.
+    t.r.part(t)
+    defer t.r.join(t)
+    x.lays.push(l)
+    let old = x.ready
+    x.ready = t.open(x) catch |e| {
+        let _ = x.lays.pop()
+        return err(e)
+    }
+    if old != null { old.free(t.alloc) }
+    return ok((p as i64 * LAYERS + x.lays.len - 1) as Layer)
+}
+/// Another file that is played with a part, from the same frame on and never apart from it, as loud as `gain`. A playing that
+/// goes on already does without. Up to `LAYERS`, else `NoRoom`.
+up fn Track.layer(t: *Track, p: Piece, path: str, gain: f32) -> Layer ! block.Err { return t.lay(p, Lay { path: t.name(path), sound: null, gain }) }
+up fn Track.layer_of(t: *Track, p: Piece, s: *sound.Sound, gain: f32) -> Layer ! block.Err { return t.lay(p, Lay { path: "", sound: s, gain }) }
+/// The part itself as a layer, for `gain`.
+up fn first(p: Piece) -> Layer { return (p as i64 * LAYERS) as Layer }
+
+/// How to get from one part to another; `NONE` is any. Said again, it holds in place of what was said before.
+up fn Track.way(t: *Track, from: Piece, to: Piece, how: Way) {
+    let mine = Rule { from, to, how }
+    // The names in it have to stay.
+    var kept = mine
+    match how.on { Mark(s) => { kept.how.on = On.Mark(t.name(s)) } _ => { } }
+    match how.into { Mark(s) => { kept.how.into = Into.Mark(t.name(s)) } _ => { } }
+    loop i in 0..t.rules.len {
+        let r = &t.rules.slice()[i]
+        if r.from == from && r.to == to {
+            r.* = kept
+            return
+        }
+    }
+    t.rules.push(kept)
+}
+fn Track.way_of(t: *Track, from: Piece, to: Piece) -> Way {
+    loop pair in [[from, to], [from, NONE], [NONE, to], [NONE, NONE]][..] {
+        loop r in t.rules.slice() { if r.from == pair[0] && r.to == pair[1] { return r.how } }
+    }
+    return Way { }
+}
+
+/// How loud a layer is, now and whenever it is played, reached over so many seconds.
+up fn Track.gain(t: *Track, l: Layer, to: f32, over: f64) {
+    let (p, i) = (l as i64 / LAYERS, l as i64 % LAYERS)
+    let x = t.recs.slice()[p]
+    if !math.is_finite(to) { return }
+    x.lays.slice()[i].gain = to
+    t.m.begin(0.0)
+    loop q in t.playing.slice() { if q.piece == p && i < q.many { let _ = t.m.gain(q.voices[i], to * x.how.gain, over) } }
+    t.m.go()
+}
+
+// ---------------------------------------------------------------------------
+// Going
+
+/// From here to there, when and how the way between them says. Asked again before that, only the last counts. Nothing playing,
+/// it begins at once. `NONE` is silence.
+up fn Track.go(t: *Track, to: Piece) {
+    t.songs.clear()
+    t.asked = true
+    t.to = to
+    t.waited = false
+    if to != NONE { let _ = t.is_ready(to) }
+}
+fn Track.next_song(t: *Track) -> Piece {
+    let n = t.songs.len
+    let s = t.songs.slice()
+    t.song += 1
+    if t.song == n || (t.song == 0 && t.shuffled) {
+        t.song = 0
+        let last = s[n - 1]
+        if t.shuffled {
+            loop i in 0..n - 1 {
+                t.seed = t.seed *% 6364136223846793005 +% 1442695040888963407
+                let k = i + ((t.seed >> 33) % (n - i) as u64) as i64
+                let x = s[i]
+                s[i] = s[k]
+                s[k] = x
+            }
+            if n > 1 && s[0] == last {
+                s[0] = s[n - 1]
+                s[n - 1] = last
+            }
+        }
+    }
+    return s[t.song]
+}
+// What was asked for begins: of a list, the one after it is next.
+fn Track.begun(t: *Track) {
+    t.asked = false
+    if t.songs.len > 0 { let _ = t.is_ready(t.next_song()) }
+}
+/// Songs one after the other and round again, each after the last bar of the one before it: with a `tail` as long as `rise`
+/// and `fade` of their way they go over into each other. Shuffled, all are played before one comes again, and none twice in
+/// a row. It begins as `go` does, and ends with the next `go`.
+up fn Track.list(t: *Track, songs: []Piece, shuffled: bool, seed: u64) {
+    if songs.len == 0 { return }
+    t.go(NONE)
+    t.songs.extend(songs)
+    t.song = -1
+    t.shuffled = shuffled
+    t.seed = seed
+    t.to = t.next_song()
+    let _ = t.is_ready(t.to)
+}
+
+// The first of `on` from `time` on in what is played, or -1.0 if there is none until it ends.
+fn Track.when(t: *Track, q: *Playing, on: On, time: f64) -> f64 {
+    let x = t.recs.slice()[q.piece]
+    match on {
+        Now => { return math.max(time, q.start) }
+        End => { return q.end }
+        Mark(name) => {
+            var best = -1.0
+            loop k in x.marks.slice() {
+                let at = q.start + k.at - x.how.before
+                if k.name == name && at >= time && at <= q.end + 1e-9 && (best < 0.0 || at < best) { best = at }
+            }
+            return best
+        }
+        _ => { }
+    }
+    let step = match on { Bar => x.how.bar() Bars(n) => x.how.bar() * math.max(n, 1) as f64 _ => x.how.beat() }
+    let at = q.start + math.ceil((time - q.start) / step - 1e-9) * step
+    // Where it begins anew is a beat and a bar too.
+    return if at > q.end - 1e-9 { q.end } else { math.max(at, q.start) }
+}
+
+// Has a part begin so that `offset` seconds after its first bar are heard at `at`.
+fn Track.play(t: *Track, p: Piece, at: f64, offset: f64, rise: f64) -> *Playing {
+    let (m, x) = (t.m, t.rec(p))
+    let set = t.take(x)
+    let q = mem.create[Playing](t.alloc)
+    let start = at - offset
+    q.* = Playing { piece: p as i64, set, voices: [mixer.NONE; LAYERS], many: x.lays.len, start, end: start + x.long, pass: 1, leads: NONE, into: Into.Start, rise: 0.0, left: false }
+    m.begin(0.0)
+    // What stands before the first bar is heard before `at`, as far as there is time for it.
+    let first_ = if offset > 0.0 { at } else { math.max(at - x.how.before, math.min(m.asks_for() + SOON, at)) }
+    loop i, l in x.lays.slice() {
+        let how = mixer.Play { bus: t.bus, at: first_, from: x.how.before + first_ - start, gain: l.gain * x.how.gain, fade: rise, repeat: mixer.Again.Never, unheard: mixer.Unheard.Carry }
+        let (held, file) = (l.sound, if set != null { set.of[i] } else { null })
+        if held != null { q.voices[i] = m.play(held, how) } else if file != null { q.voices[i] = m.play_from(file, how) }
+    }
+    m.go()
+    t.playing.push(q)
+    // The next time it is played it takes other files.
+    t.want(x)
+    let c = &t.clock
+    c.forget(at - 30.0)
+    if c.at(at).bpm == 0.0 { c.start(at) }
+    c.tempo(at, x.how.bpm, 0.0)
+    c.enter(at, x.how.beats, x.how.of, offset / x.how.quarter())
+    return q
+}
+// Ends what is played, over so many seconds from `at` on.
+fn Track.leave(t: *Track, q: *Playing, at: f64, over: f64) {
+    if q.left { return }
+    q.left = true
+    t.m.begin(at)
+    loop i in 0..q.many { let _ = t.m.stop(q.voices[i], math.max(over, SHORT)) }
+    t.m.go()
+}
+fn Track.offset(t: *Track, q: ?*Playing, at: f64, to: Piece, into: Into) -> f64 {
+    let x = t.rec(to)
+    match into {
+        Start => { return 0.0 }
+        Same => {
+            if q == null { return 0.0 }
+            let gone = math.max((at - q.start) / t.recs.slice()[q.piece].how.quarter() * x.how.quarter(), 0.0)
+            let o = gone - math.floor(gone / x.long + 1e-9) * x.long
+            return if o < 1e-6 { 0.0 } else { o }
+        }
+        Mark(name) => {
+            loop k in x.marks.slice() { if k.name == name && k.at >= x.how.before { return math.min(k.at - x.how.before, x.long * 0.999) } }
+            return 0.0
+        }
+    }
+}
+
+// What comes at the end of `q` if nothing is asked for: that part, and which time it is.
+fn Track.after(t: *Track, q: *Playing) -> (Piece, i64) {
+    if q.leads != NONE { return (q.leads, 1) }
+    if t.songs.len > 0 { return (t.songs.slice()[t.song], 0) }
+    let x = t.recs.slice()[q.piece]
+    if x.how.times == 0 || q.pass < x.how.times { return (q.piece as Piece, q.pass + 1) }
+    return (x.how.then, 1)
+}
+
+// Goes a step, if one is due: whether another may be.
+fn Track.step(t: *Track) -> bool {
+    let now = t.m.asks_for()
+    if t.playing.len == 0 {
+        if !t.asked { return false }
+        t.asked = t.to != NONE
+        if !t.asked || !t.is_ready(t.to) { return false }
+        let x = t.rec(t.to)
+        t.begun()
+        let _ = t.play(t.to, now + SOON + x.how.before, 0.0, t.way_of(NONE, t.to).rise)
+        return true
+    }
+    let q = t.playing.slice()[t.playing.len - 1]
+    // It has ended, and nothing was to come.
+    if q.left && now > q.end {
+        if !t.asked { return false }
+        t.asked = false
+        if t.to == NONE || !t.is_ready(t.to) {
+            t.asked = t.to != NONE
+            return false
+        }
+        t.begun()
+        let _ = t.play(t.to, now + SOON + t.rec(t.to).how.before, 0.0, t.way_of(NONE, t.to).rise)
+        return true
+    }
+    // A bridge is played to its end.
+    if t.asked && q.leads == NONE {
+        let way = t.way_of(q.piece as Piece, t.to)
+        let next = if way.by != NONE { way.by } else { t.to }
+        let before = if next != NONE { t.rec(next).how.before } else { 0.0 }
+        let at = t.when(q, way.on, now + SOON)
+        let is_end = math.abs(at - q.end) < 1e-6
+        // At its end this has to be settled before what would come by itself is.
+        let own = if is_end && !q.left { t.after(q).0 } else { NONE }
+        let lead = math.max(before, if own != NONE { t.rec(own).how.before } else { 0.0 })
+        if at >= 0.0 && at - lead - now < SETTLED {
+            let there = next == NONE || t.is_ready(next)
+            if there {
+                t.begun()
+                if !is_end || way.fade > 0.0 || next == NONE { t.leave(q, if is_end && next == NONE && way.fade == 0.0 { at + t.recs.slice()[q.piece].how.tail } else { at }, way.fade) } else { t.leave(q, at + t.recs.slice()[q.piece].how.tail, SHORT) }
+                if next == NONE {
+                    q.end = at
+                    t.clock.stop(at)
+                    return false
+                }
+                let new = t.play(next, at, if way.by != NONE { 0.0 } else { t.offset(q, at, t.to, way.into) }, way.rise)
+                if way.by != NONE {
+                    new.leads = t.to
+                    new.into = way.into
+                    new.rise = way.rise
+                    let _ = t.is_ready(t.to)
+                }
+                return true
+            }
+            // It goes on until its file is open.
+            if !t.waited {
+                t.waited = true
+                t.late += 1
+            }
+        }
+    }
+    if q.left { return false }
+    let (next, pass) = t.after(q)
+    if q.end - (if next != NONE { t.rec(next).how.before } else { 0.0 }) - now >= SETTLED { return false }
+    let x = t.recs.slice()[q.piece]
+    if next == NONE {
+        t.leave(q, q.end + x.how.tail, SHORT)
+        t.clock.stop(q.end)
+        return false
+    }
+    if !t.is_ready(next) {
+        if q.end > now + SOON { return false }
+        // Too late for its frame: it comes as soon as it can.
+        t.late += 1
+        q.end = now + SETTLED
+        return false
+    }
+    let way = t.way_of(q.piece as Piece, next)
+    let song = t.songs.len > 0 && q.leads == NONE
+    t.leave(q, if song && way.fade > 0.0 { q.end } else { q.end + x.how.tail }, if song { way.fade } else { SHORT })
+    let new = t.play(next, q.end, if q.leads != NONE { t.offset(null, q.end, next, q.into) } else { 0.0 }, if q.leads != NONE { q.rise } else if song { way.rise } else { 0.0 })
+    new.pass = pass
+    if song { let _ = t.is_ready(t.next_song()) }
+    return true
+}
+
+/// Does what is due: to be called each frame of a game, at least ten times a second, and before each block of what is rendered
+/// to a file.
+up fn Track.tend(t: *Track) {
+    loop _ in 0..8 { if !t.step() { break } }
+    // Those that are over give their files back.
+    var i = 0
+    loop i < t.playing.len {
+        let q = t.playing.slice()[i]
+        var over = q.left
+        loop k in 0..q.many { if over && q.voices[k] != mixer.NONE && t.m.state(q.voices[k]) != mixer.State.Over { over = false } }
+        if !over || (i == t.playing.len - 1 && t.m.now() < q.end) {
+            i += 1
+            continue
+        }
+        let set = q.set
+        if set != null { set.free(t.alloc) }
+        mem.destroy(t.alloc, q)
+        let _ = t.playing.remove(i)
+    }
+}
+/// Ends all at once, over so many seconds, whatever the ways say.
+up fn Track.stop(t: *Track, over: f64) {
+    t.asked = false
+    t.songs.clear()
+    let now = t.m.asks_for()
+    loop q in t.playing.slice() {
+        q.left = false
+        t.leave(q, 0.0, over)
+        q.end = math.min(q.end, now)
+        q.leads = NONE
+    }
+    t.clock.stop(now)
+}
+
+/// Plays a sound over it, on the next beat or whatever `on` says; at once if nothing plays. `On.Mark` and `On.End` are those of
+/// the part.
+up fn Track.sting(t: *Track, s: *sound.Sound, how: Sting) -> mixer.Voice {
+    let now = t.m.asks_for() + SOON
+    var at = now
+    loop q in t.playing.slice() {
+        if now >= q.start - 1e-9 && now < q.end {
+            let x = t.when(q, how.on, now)
+            at = if x >= 0.0 { x } else { q.end }
+        }
+    }
+    return t.m.play(s, mixer.Play { bus: if how.bus != null { how.bus } else { t.bus }, gain: how.gain, at })
+}
+
+/// Which part is heard at a time of the mixer's clock, `out.heard()` or `m.now()`; `NONE` if none.
+up fn Track.now(t: *Track, time: f64) -> Piece {
+    var p = NONE
+    loop q in t.playing.slice() { if time >= q.start && time < q.end { p = q.piece as Piece } }
+    return p
+}
+/// Where it is, to go on there after `restore`.
+up fn Track.place(t: *Track) -> Place {
+    let now = t.m.now()
+    var p = Place { }
+    loop q in t.playing.slice() {
+        if now < q.start || now >= q.end { continue }
+        p.piece = q.piece
+        p.seconds = now - q.start
+        loop i, l in t.recs.slice()[q.piece].lays.slice() { p.gains[i] = l.gain }
+    }
+    return p
+}
+/// Ends what is played and goes on where it was, as soon as can be. `false` if there is no such part.
+up fn Track.restore(t: *Track, p: Place) -> bool {
+    t.stop(SHORT)
+    if p.piece < 0 { return true }
+    if p.piece >= t.recs.len || !(p.seconds >= 0.0) { return false }
+    let x = t.recs.slice()[p.piece]
+    loop i in 0..x.lays.len { x.lays.slice()[i].gain = p.gains[i] }
+    if !t.is_ready(p.piece as Piece) {
+        // It is played anyway, a little later, from its first bar.
+        t.go(p.piece as Piece)
+        return true
+    }
+    let _ = t.play(p.piece as Piece, t.m.asks_for() + SOON, math.min(p.seconds, x.long * 0.999), SHORT)
+    return true
+}
+/// How often a change came later than it should have because a file was not open in time.
+up fn Track.missed(t: *Track) -> i64 { return t.late }
+/// Why the files of a part cannot be opened any more, if so: what was played goes on, and they are tried again each second.
+up fn Track.broken(t: *Track, p: Piece) -> ?block.Err {
+    t.lock.lock()
+    defer t.lock.unlock()
+    return t.rec(p).failed
+}
+
+/// Before the mixer and the readers. It is silent at once.
+up fn Track.free(t: *Track) {
+    let alloc = t.alloc
+    t.r.part(t)
+    loop q in t.playing.slice() {
+        let set = q.set
+        loop i in 0..q.many { let _ = t.m.stop(q.voices[i], 0.0) }
+        if set != null {
+            loop i in 0..LAYERS {
+                let s = set.of[i]
+                if s != null { t.m.forget_source(s) }
+            }
+            set.free(alloc)
+        }
+        mem.destroy(alloc, q)
+    }
+    loop x in t.recs.slice() {
+        let set = x.ready
+        if set != null { set.free(alloc) }
+        x.lays.free()
+        x.marks.free()
+        mem.destroy(alloc, x)
+    }
+    t.bus.unkeep()
+    t.playing.free()
+    t.recs.free()
+    t.rules.free()
+    t.songs.free()
+    t.clock.free()
+    t.names.destroy()
+    mem.destroy(alloc, t)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+// A sound of so many seconds: a click of `x` at `at`, and silence.
+test fn click(alloc: mem.Allocator, x: f32, at: f64, seconds: f64) -> sound.Sound {
+    let n = math.round(seconds * 48000.0) as i64
+    let row = mem.alloc_array[f32](alloc, n)[0..n]
+    defer mem.free_array[f32](alloc, row.ptr, n)
+    loop i in 0..n { row[i] = 0.0 }
+    row[math.round(at * 48000.0) as i64] = x
+    return sound.of(alloc, [row][..], 48000, sound.Hold.Float)
+}
+test type Heard = { at: i64, x: f32 }
+// Renders so many seconds as a game does, a frame of 480 at a time, and notes every click.
+test fn run(t: *Track, seconds: f64, clicks: *vec.Vec[Heard]) {
+    var out: [960]f32 = [0.0; 960]
+    loop _ in 0..math.round(seconds * 100.0) as i64 {
+        t.tend()
+        let from = math.round(t.m.now() * 48000.0) as i64 - t.m.ready
+        t.m.render(out[..])
+        loop i in 0..480 { if math.abs(out[i * 2]) > 1e-4 { clicks.push(Heard { at: from + i, x: out[i * 2] }) } }
+    }
+}
+test fn is(h: Heard, at: f64, x: f64) -> bool { return h.at == math.round(at * 48000.0) as i64 && math.abs(h.x as f64 - x) < 1e-3 }
+
+test "parts begin anew and follow each other on their frames, with what rings on and what comes before" {
+    let m = try mixer.Mixer.new(&testing.alloc, mixer.Setup { })
+    defer m.free()
+    let r = try stream.Readers.new(&testing.alloc, stream.Setup { threads: 0 })
+    defer r.free()
+    // Two bars of 1.5 s, and its tail has a click; the other has half a second before its first bar, with a click in it.
+    var calm = click(&testing.alloc, 0.1, 0.0, 3.5)
+    var ring = click(&testing.alloc, 0.05, 3.25, 3.5)
+    var fight = click(&testing.alloc, 0.2, 0.5, 1.7)
+    var pickup = click(&testing.alloc, 0.02, 0.25, 1.7)
+    defer calm.free()
+    defer ring.free()
+    defer fight.free()
+    defer pickup.free()
+    let t = Track.new(m, r, null)
+    defer t.free()
+    let a = try t.part_of(&calm, Part { bpm: 160.0, bars: 2, tail: 0.5 })
+    let tail_ = try t.layer_of(a, &ring, 1.0)
+    let b = try t.part_of(&fight, Part { bpm: 150.0, beats: 3, bars: 1, before: 0.5 })
+    let _ = try t.layer_of(b, &pickup, 1.0)
+    var c = vec.Vec.new[Heard](&testing.alloc)
+    defer c.free()
+    t.go(a)
+    run(t, 7.0, &c)
+    // It began a fiftieth in; and again after 3 seconds and 6, each time with the tail of the one before it.
+    let s = c.slice()
+    let zero = s[0].at as f64 / 48000.0
+    assert(zero < 0.03 && c.len == 5 && is(s[1], zero + 3.0, 0.1) && is(s[2], zero + 3.25, 0.05) && is(s[3], zero + 6.0, 0.1) && is(s[4], zero + 6.25, 0.05))
+    assert(t.now(m.now()) == a && t.clock.at(zero + 6.0).bar == 4 && t.clock.at(zero + 6.4).beat == 1)
+    // At the next bar, which is at 7.5: no tail then, but what stands before the other one.
+    c.clear()
+    t.gain(tail_, 0.0, 0.0)
+    t.go(b)
+    run(t, 3.0, &c)
+    assert(is(c.slice()[0], zero + 7.25, 0.02) && is(c.slice()[1], zero + 7.5, 0.2) && is(c.slice()[2], zero + 8.45, 0.02) && is(c.slice()[3], zero + 8.7, 0.2) && t.now(m.now()) == b)
+    assert(math.abs(t.clock.at(zero + 7.7).bpm - 150.0) < 1e-6 && t.clock.at(zero + 7.7).beat == 0 && t.clock.at(zero + 8.0).beat == 1)
+    // Back after its last bar, and then to silence, for which nothing is cut off.
+    t.way(b, NONE, Way { on: On.End })
+    t.go(NONE)
+    c.clear()
+    run(t, 3.0, &c)
+    assert(c.len <= 2 && t.now(m.now()) == NONE && t.playing.len == 0 && t.missed() == 0)
+}
+
+test "a bridge, the same place in another dress, and a change of mind" {
+    let m = try mixer.Mixer.new(&testing.alloc, mixer.Setup { })
+    defer m.free()
+    let r = try stream.Readers.new(&testing.alloc, stream.Setup { threads: 0 })
+    defer r.free()
+    var sounds = [click(&testing.alloc, 0.1, 1.0, 4.0), click(&testing.alloc, 0.2, 1.0, 4.0), click(&testing.alloc, 0.4, 0.0, 1.0), click(&testing.alloc, 0.8, 1.25, 2.0)]
+    defer { loop i in 0..4 { sounds[i].free() } }
+    let t = Track.new(m, r, null)
+    defer t.free()
+    // 120 a minute, a bar of 2 s; the last one is as fast again, so that the same beats take half the time.
+    let one = try t.part_of(&sounds[0], Part { bars: 2 })
+    let two = try t.part_of(&sounds[1], Part { })
+    let over = try t.part_of(&sounds[2], Part { beats: 2, bars: 1 })
+    let fast = try t.part_of(&sounds[3], Part { bpm: 240.0 })
+    t.way(one, two, Way { by: over })
+    t.way(NONE, fast, Way { on: On.Beat, into: Into.Same })
+    var c = vec.Vec.new[Heard](&testing.alloc)
+    defer c.free()
+    t.go(one)
+    run(t, 1.5, &c)
+    let zero = c.slice()[0].at as f64 / 48000.0 - 1.0
+    // First there, then elsewhere, both before the bar: only the last counts.
+    t.go(fast)
+    t.go(two)
+    c.clear()
+    run(t, 4.0, &c)
+    // The bridge at 2, and the other at 3, whose click is a second in.
+    assert(c.len == 2 && is(c.slice()[0], zero + 2.0, 0.4) && is(c.slice()[1], zero + 4.0, 0.2))
+    // At 5.5 it is five beats into it, and the next is the sixth; the click stands at the tenth of a half beat: 1.25 s are five
+    // beats of the fast one.
+    t.go(fast)
+    c.clear()
+    run(t, 2.5, &c)
+    assert(c.len == 1 && is(c.slice()[0], zero + 6.0 + (2.0 - 1.5) + 1.25, 0.8))
+    // Where it is, and on from there.
+    let was = t.place()
+    assert(was.piece == fast as i64)
+    t.stop(0.0)
+    run(t, 1.0, &c)
+    assert(t.now(m.now()) == NONE && t.restore(was))
+    run(t, 0.1, &c)
+    assert(t.now(m.now()) == fast && math.abs(t.place().seconds - was.seconds - 0.08) < 0.01)
+    // A sting on the next beat of it, a quarter of a second each.
+    c.clear()
+    let _ = t.sting(&sounds[2], Sting { gain: 0.5 })
+    run(t, 0.3, &c)
+    assert(c.slice()[0].x == 0.2 && t.clock.at(c.slice()[0].at as f64 / 48000.0).part < 1e-3)
+}
+
+test "songs come one after the other, each file open in time, and all are given back" {
+    let m = try mixer.Mixer.new(&testing.alloc, mixer.Setup { })
+    defer m.free()
+    let r = try stream.Readers.new(&testing.alloc, stream.Setup { })
+    defer r.free()
+    var words = mem.Arena.pages(4096)
+    defer words.destroy()
+    let folder = fmt.format(&words, "{}/strata_track_{}", fs.temp_dir(&words) catch { "." }, time.now_ns())
+    try fs.mkdir_all(folder)
+    defer { fs.remove_dir_all(folder, &words) catch { } }
+    var names = ["", "", ""]
+    loop i in 0..3 {
+        names[i] = fmt.format(&words, "{}/{}.wav", folder, i)
+        var s = click(&testing.alloc, 0.1 * (i + 1) as f32, 0.0, 1.0 + 0.25 * i as f64)
+        defer s.free()
+        let row = s.floats(0)
+        let w = try wav.create(&testing.alloc, names[i], wav.Save { rate: 48000, layout: block.MONO })
+        defer w.free()
+        try w.write([row][..], s.frames)
+        try w.finish()
+    }
+    let t = Track.new(m, r, null)
+    defer t.free()
+    var songs = [NONE, NONE, NONE]
+    loop i in 0..3 { songs[i] = try t.part(names[i], Part { }) }
+    t.list(songs[..], true, 5)
+    var c = vec.Vec.new[Heard](&testing.alloc)
+    defer c.free()
+    // As fast as the threads can open them, and no faster.
+    var spins = 0
+    loop c.len < 13 && spins < 4000 {
+        run(t, 0.1, &c)
+        spins += 1
+        loop atomic.load(&t.wants, atomic.Order.Acquire) > 0 { time.sleep_ms(1) }
+    }
+    let s = c.slice()
+    var seen = [0, 0, 0]
+    loop i in 0..12 {
+        let k = math.round(s[i].x * 10.0) as i64 - 1
+        seen[k] += 1
+        // Each begins just where the one before it ends.
+        assert(s[i + 1].at - s[i].at == 48000 + 12000 * k && math.round(s[i + 1].x * 10.0) as i64 - 1 != k)
+    }
+    assert(seen[0] == 4 && seen[1] == 4 && seen[2] == 4 && t.missed() == 0 && t.playing.len <= 2)
+    let _ = t.part("track_nothing.wav", Part { }) catch |e| {
+        assert(e == block.Err.NotFound)
+        return
+    }
+    assert(false)
+}
+
+test "after an hour it is still on its frame" {
+    let m = try mixer.Mixer.new(&testing.alloc, mixer.Setup { })
+    defer m.free()
+    let r = try stream.Readers.new(&testing.alloc, stream.Setup { threads: 0 })
+    defer r.free()
+    var s = click(&testing.alloc, 0.5, 0.0, 16.0)
+    defer s.free()
+    let t = Track.new(m, r, null)
+    defer t.free()
+    t.go(try t.part_of(&s, Part { bpm: 133.7, bars: 8, tail: 1.0 }))
+    let long = 32.0 * 60.0 / 133.7
+    var out: [9600]f32 = [0.0; 9600]
+    var (frame, found, zero) = (0, 0, 0)
+    loop frame < 48000 * 3600 {
+        t.tend()
+        m.render(out[..])
+        loop i in 0..4800 {
+            if out[i * 2] > 0.1 {
+                if found == 0 { zero = frame + i }
+                assert(math.abs(frame + i - zero - math.round(found as f64 * long * 48000.0) as i64) <= 1)
+                found += 1
+            }
+        }
+        frame += 4800
+    }
+    assert(found == (3600.0 / long) as i64 + 1)
+}

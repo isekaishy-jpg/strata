@@ -1,0 +1,809 @@
+//! How long the parts of `kit.audio` take, each beside a mark that it is to stay under. Run it built for release, on a quiet
+//! machine:
+//!
+//!     strata run examples/audio_bench.str
+//!
+//! Each line is nanoseconds a frame, the best of five runs. Files that are named after it are read whole, each in milliseconds
+//! for a minute of their sound.
+use kit.audio.speech.detect
+use kit.audio.speech.arrive
+use kit.audio.speech.echo as echo_out
+use kit.audio.speech.level as evener
+use kit.audio.speech.noise as quieter
+use kit.audio.block
+use kit.audio.codec
+use kit.audio.codec.any
+use kit.audio.codec.opus
+use kit.audio.codec.opus_write
+use kit.audio.codec.wav
+use kit.audio.delay
+use kit.audio.filter
+use kit.audio.filter.ladder
+use kit.audio.fx.body
+use kit.audio.fx.chorus
+use kit.audio.fx.compressor
+use kit.audio.fx.convolution
+use kit.audio.fx.drive
+use kit.audio.fx.dynamic
+use kit.audio.fx.echo
+use kit.audio.fx.equalizer
+use kit.audio.fx.gate
+use kit.audio.fx.limiter
+use kit.audio.fx.phaser
+use kit.audio.fx.pitch
+use kit.audio.fx.reverb
+use kit.audio.fx.shift
+use kit.audio.fx.split
+use kit.audio.fx.sweep
+use kit.audio.fx.transient
+use kit.audio.fx.tremolo
+use kit.audio.fx.vocoder
+use kit.audio.fx.width
+use kit.audio.measure.beat
+use kit.audio.measure.loudness
+use kit.audio.measure.pitch as notes
+use kit.audio.measure.spectrum
+use kit.audio.mixer
+use kit.audio.oversample
+use kit.audio.resample
+use kit.audio.sound
+use kit.audio.sound.overview
+use kit.audio.sound.repair
+use kit.audio.sound.stretch
+use kit.audio.space
+use kit.audio.space.ears
+use kit.audio.space.field
+use kit.audio.space.rooms
+use kit.audio.stream
+use kit.audio.tone
+use kit.audio.track
+use std.env
+use std.fmt
+use std.fs
+use std.math
+use std.mem
+use std.time
+
+let ROUNDS = 8000
+
+fn begin() -> i64 { return time.now_ns() }
+fn took(from: i64, frames: i64, best: *f64) { best.* = math.min(best.*, (time.now_ns() - from) as f64 / frames as f64) }
+fn say(name: str, ns: f64, mark: f64) {
+    fmt.println("{:<52} {:>8.2}   mark {:>7.2}{}", name, ns, mark, if ns > mark { "   OVER" } else { "" })
+}
+
+fn blocks(alloc: mem.Allocator) {
+    var (one, two, twelve) = (block.Block.new(alloc, block.MONO, 48000), block.Block.new(alloc, block.STEREO, 48000), block.Block.new(alloc, block.SEVEN_ONE_FOUR, 48000))
+    defer one.free(alloc)
+    defer two.free(alloc)
+    defer twelve.free(alloc)
+    loop i in 0..block.FRAMES { one.row(0)[i] = math.sin(i as f64) as f32 * 0.001 }
+    let up_ = block.Fold.usual(block.MONO, block.STEREO)
+    let down = block.Fold.usual(block.SEVEN_ONE_FOUR, block.STEREO)
+    var out: [256]f32 = [0.0; 256]
+    var (a, b, c) = (1e9, 1e9, 1e9)
+    loop i in 0..12 { twelve.row(i)[0] = 0.1 }
+    let frames = ROUNDS * block.FRAMES
+    loop again in 0..5 {
+        var t = begin()
+        loop i in 0..ROUNDS { up_.add(&one, &two, 0.5, 0.5001) }
+        took(t, frames, &a)
+        t = begin()
+        loop i in 0..ROUNDS { block.weave(&two, out[..]) }
+        took(t, frames, &b)
+        t = begin()
+        loop i in 0..ROUNDS { down.add(&twelve, &two, 0.0001, 0.0001) }
+        took(t, frames, &c)
+        two.clear()
+    }
+    say("one channel into two, under a ramp", a, 0.5)
+    say("two channels woven for the device", b, 0.8)
+    say("twelve channels folded into two", c, 2.0)
+}
+
+fn voices(alloc: mem.Allocator) {
+    let n = 96000
+    let (from, short) = (mem.alloc_array[f32](alloc, n), mem.alloc_array[i16](alloc, n))
+    loop i in 0..n {
+        from[i] = math.sin(i as f64 * 0.1) as f32
+        short[i] = (from[i] * 32000.0) as i16
+    }
+    var (l, r) = ([0.0 as f32; block.FRAMES], [0.0 as f32; block.FRAMES])
+    let blocks = 500
+    let names = ["a voice at another pitch, 16 points", "the same, 32 points"]
+    let marks = [5.0, 8.0]
+    loop which, points in [resample.Points.Sixteen, resample.Points.ThirtyTwo][..] {
+        var k = resample.Kernels.new(alloc, points)
+        defer k.free(alloc)
+        var (a, b, c) = (1e9, 1e9, 1e9)
+        loop again in 0..5 {
+            let start = resample.Place { at: resample.REACH << 32, step: resample.step_of(1.19) }
+            var p = start
+            var t = begin()
+            loop i in 0..blocks { k.read(0, from, &p, l[..]) }
+            took(t, blocks * block.FRAMES, &a)
+            p = start
+            t = begin()
+            loop i in 0..blocks { k.read(0, short, &p, l[..]) }
+            took(t, blocks * block.FRAMES, &b)
+            p = start
+            t = begin()
+            loop i in 0..blocks { k.read_two(0, from, from, &p, l[..], r[..]) }
+            took(t, blocks * block.FRAMES, &c)
+        }
+        say(names[which], a, marks[which])
+        if which == 0 {
+            say("the same, of 16-bit numbers", b, 5.0)
+            say("the same, two channels", c, 6.5)
+        }
+    }
+    let t = begin()
+    var k = resample.Kernels.new(alloc, resample.Points.Sixteen)
+    let ms = (time.now_ns() - t) as f64 * 1e-6
+    k.free(alloc)
+    say("the weights of a mixer, once, ms", ms, 4.0)
+    let u = begin()
+    var c = resample.Converter.new(alloc, 44100, 48000, 2)
+    defer c.free()
+    say("a converter from 44,100 to 48,000, once, ms", (time.now_ns() - u) as f64 * 1e-6, 2.0)
+    let out = mem.alloc_array[f32](alloc, n * 2)
+    var best = 1e9
+    loop again in 0..5 {
+        let t = begin()
+        let (_, made) = c.run(from[0..n], out[0..n * 2])
+        took(t, made, &best)
+    }
+    say("two channels by it", best, 16.0)
+}
+
+// What `f` takes for a block, the best of five runs, as nanoseconds a frame.
+fn time_of[C](c: *C, f: fn(*C, i64)) -> f64 {
+    var best = 1e9
+    loop again in 0..5 {
+        let t = begin()
+        loop i in 0..ROUNDS / 4 { f(c, i) }
+        took(t, ROUNDS / 4 * block.FRAMES, &best)
+    }
+    return best
+}
+
+type Bed = {
+    b: block.Block, eight: block.Block,
+    // What the blocks are filled with before each turn: what goes through a filter again and again dies away.
+    sound: [block.FRAMES]f32 = [0.0; block.FRAMES],
+    f: filter.Filter = filter.Filter { }, e: filter.Eight = filter.Eight { }, l: ladder.Ladder = ladder.Ladder { },
+    two: oversample.Over, now: oversample.Over, line: delay.Line,
+    wave: tone.Wave = tone.Wave { shape: tone.Shape.Saw, gain: 0.5 }, noise: tone.Noise = tone.Noise { colour: tone.Colour.Pink },
+}
+fn Bed.fill(c: *Bed, b: *block.Block) {
+    loop k in 0..b.layout.channels { mem.copy_bytes(b.row(k).ptr as ^u8, c.sound[..].ptr as ^u8, block.FRAMES * 4) }
+}
+fn low(hz: f32) -> filter.Band { return filter.Band { shape: filter.Shape.LowPass, hz } }
+
+fn grounds(alloc: mem.Allocator) {
+    let c = mem.create[Bed](alloc)
+    c.* = Bed {
+        b: block.Block.new(alloc, block.STEREO, 48000), eight: block.Block.new(alloc, block.SEVEN_ONE, 48000),
+        two: oversample.Over.new(alloc, 4, 1, oversample.Way.Straight), now: oversample.Over.new(alloc, 4, 1, oversample.Way.Now), line: delay.Line.new(alloc, 4000),
+    }
+    loop f in 0..block.FRAMES { c.sound[f] = math.sin(f as f64) as f32 }
+    say("a filter on two channels", time_of(c, fn(c: *Bed, i: i64) {
+        c.fill(&c.b)
+        c.f.run(&c.b, low(20000.0))
+    }), 6.0)
+    say("the same, moving", time_of(c, fn(c: *Bed, i: i64) {
+        c.fill(&c.b)
+        c.f.run(&c.b, low((19000 + i % 2) as f32))
+    }), 12.0)
+    say("eight voices' filters at once", time_of(c, fn(c: *Bed, i: i64) {
+        c.fill(&c.eight)
+        var rows: [8]^f32 = [c.eight.rows[0]; 8]
+        loop k in 0..8 { rows[k] = c.eight.rows[k] }
+        c.e.run(rows, block.FRAMES, [low(20000.0); 8], 48000)
+    }), 16.0)
+    say("a ladder", time_of(c, fn(c: *Bed, i: i64) {
+        c.fill(&c.b)
+        c.l.run(c.b.row(0), ladder.Turn { hz: 9000.0, ring: 0.5 }, 48000)
+    }), 28.0)
+    say("four times the rate and back, straight", time_of(c, fn(c: *Bed, i: i64) {
+        let _ = c.two.raise(0, c.b.row(0))
+        c.two.lower(0, c.b.row(0))
+    }), 25.0)
+    say("the same, now", time_of(c, fn(c: *Bed, i: i64) {
+        let _ = c.now.raise(0, c.b.row(0))
+        c.now.lower(0, c.b.row(0))
+    }), 60.0)
+    say("a delay that moves, written and read", time_of(c, fn(c: *Bed, i: i64) {
+        c.line.write(c.b.row(0))
+        c.line.read(c.b.row(1), 300.0, 301.0, delay.Between.Four)
+    }), 5.0)
+    say("a saw", time_of(c, fn(c: *Bed, i: i64) { c.wave.fill(c.b.row(0), 48000) }), 8.0)
+    say("pink noise", time_of(c, fn(c: *Bed, i: i64) { c.noise.fill(c.b.row(0)) }), 8.0)
+}
+
+// How long a second of a mixer takes, in nanoseconds.
+fn second(m: *mixer.Mixer) -> f64 {
+    var out: [256]f32 = [0.0; 256]
+    var best = 1e30
+    loop round in 0..5 {
+        let from = begin()
+        loop i in 0..375 { m.render(out[..]) }
+        took(from, 1, &best)
+    }
+    return best
+}
+fn mixing(alloc: mem.Allocator) {
+    let x = mem.alloc_array[f32](alloc, 96000)
+    defer mem.free_array[f32](alloc, x, 96000)
+    loop i in 0..96000 { x[i] = math.sin(i as f32 * 0.03) * 0.5 }
+    var one = sound.of(alloc, [x[0..96000]][..], 48000, sound.Hold.Short)
+    var two = sound.of(alloc, [x[0..96000], x[0..96000]][..], 48000, sound.Hold.Float)
+    defer one.free()
+    defer two.free()
+    let packing = begin()
+    var small = sound.of(alloc, [x[0..96000]][..], 48000, sound.Hold.Small)
+    var best = 1e30
+    took(packing, 96000, &best)
+    say("packing a sound small, a frame", best, 150.0)
+    defer small.free()
+    loop way in 0..7 {
+        let m = mixer.Mixer.new(alloc, mixer.Setup { heard: 256 }) catch { return }
+        defer m.free()
+        if way == 0 {
+            say("a block of nothing, ns", second(m) / 375.0, 100.0)
+            let b = m.bus("b", null) catch { return }
+            let from = begin()
+            loop i in 0..100000 {
+                b.gain(1.0, 0.0)
+                if i % 64 == 63 { m.render([0.0 as f32; 256][..]) }
+            }
+            var best = 1e30
+            took(from, 100000, &best)
+            say("an order, from the asking to its being done, ns", best, 100.0)
+            continue
+        }
+        loop i in 0..if way == 4 { 1000 } else { 256 } {
+            let how = mixer.Play { repeat: mixer.Again.Always, pan: (i % 9) as f32 * 0.2 - 0.8, gain: if way == 4 { 0.00001 } else { 0.01 }, pitch: if way == 2 || way == 6 { 0.7 + (i % 32) as f32 * 0.02 } else { 1.0 } }
+            let _ = m.play(if way == 3 { &two } else if way > 4 { &small } else { &one }, how)
+        }
+        m.render([0.0 as f32; 2560][..])
+        let names = ["", "256 voices as they are, % of a core", "256 at other pitches, % of a core", "256 of two channels as they are, % of a core", "1,000 unheard, % of a core", "256 small ones as they are, % of a core", "256 small ones at other pitches, % of a core"]
+        let marks = [0.0, 2.0, 9.0, 2.5, 0.5, 16.0, 22.0]
+        say(names[way], second(m) / 1e7, marks[way])
+    }
+}
+
+// Voices with a place, still, and all moved or the head turned sixty times a second; and many too far to be heard.
+fn placed(alloc: mem.Allocator) {
+    let x = mem.alloc_array[f32](alloc, 96000)
+    defer mem.free_array[f32](alloc, x, 96000)
+    loop i in 0..96000 { x[i] = math.sin(i as f32 * 0.03) * 0.5 }
+    var one = sound.of(alloc, [x[0..96000]][..], 48000, sound.Hold.Short)
+    defer one.free()
+    let names = ["256 with a place, that stand still, % of a core", "256 with a place, that move, % of a core", "the same to twelve speakers, % of a core", "256 while the head turns, % of a core", "1,000 out of reach that move, % of a core", "256 on headphones, that stand still, % of a core", "256 on headphones while the head turns, % of a core"]
+    let marks = [5.0, 9.0, 12.0, 8.0, 5.0, 16.0, 24.0]
+    let two = ears.Ears.new(alloc) catch { return }
+    defer two.free()
+    loop way in 0..7 {
+        let m = mixer.Mixer.new(alloc, mixer.Setup { heard: 256, layout: if way == 2 { block.SEVEN_ONE_FOUR } else { block.STEREO }, ears: if way > 4 { two } else { null } }) catch { return }
+        defer m.free()
+        let ear = space.Listener { ahead: [0.0, 0.0, -1.0], above: [0.0, 1.0, 0.0] }
+        m.listen(ear)
+        let fall = space.Fall { far: if way == 4 { 10.0 } else { 1000.0 } }
+        let many = if way == 4 { 1000 } else { 256 }
+        let voices = mem.alloc_array[mixer.Voice](alloc, many)
+        defer mem.free_array[mixer.Voice](alloc, voices, many)
+        let at = fn(i: i64) -> [3]f32 { return [(i % 16) as f32 * 4.0 - 30.0, (i % 3) as f32, -20.0 - (i / 16) as f32 * 3.0] }
+        loop i in 0..many { voices[i] = m.play(&one, mixer.Play { repeat: mixer.Again.Always, gain: 0.05, unheard: mixer.Unheard.Carry, place: space.Place { at: at(i), fall: &fall } }) }
+        let out = mem.alloc_array[f32](alloc, 128 * 12)
+        defer mem.free_array[f32](alloc, out, 128 * 12)
+        loop i in 0..20 { m.render(out[0..128 * m.layout.channels]) }
+        var best = 1e30
+        loop round in 0..5 {
+            var all = 0
+            loop i in 0..375 {
+                if i % 6 == 0 && (way == 1 || way == 2 || way == 4) {
+                    loop k in 0..many {
+                        let a = at(k)
+                        let _ = m.place(voices[k], space.Place { at: [a[0] + i as f32 * 0.01, a[1], a[2]], fall: &fall })
+                    }
+                }
+                if i % 6 == 0 && (way == 3 || way == 6) { m.listen(space.Listener { ahead: [math.sin(i as f32 * 0.01), 0.0, -math.cos(i as f32 * 0.01)], above: [0.0, 1.0, 0.0] }) }
+                let from = begin()
+                m.render(out[0..128 * m.layout.channels])
+                all += time.now_ns() - from
+            }
+            best = math.min(best, all as f64)
+        }
+        say(names[way], best / 1e7, marks[way])
+    }
+}
+
+// Eight voices thrown back by six walls, and what the rooms' own work takes for 256 voices in twenty rooms.
+fn housed(alloc: mem.Allocator) {
+    var bare = 0.0
+    let x = mem.alloc_array[f32](alloc, 96000)
+    defer mem.free_array[f32](alloc, x, 96000)
+    loop i in 0..96000 { x[i] = math.sin(i as f32 * 0.03) * 0.5 }
+    var one = sound.of(alloc, [x[0..96000]][..], 48000, sound.Hold.Short)
+    defer one.free()
+    loop way in 0..3 {
+        let m = mixer.Mixer.new(alloc, mixer.Setup { heard: 256 }) catch { return }
+        defer m.free()
+        let r = rooms.new(m, rooms.Setup { echoes: if way == 1 { 8 } else { 0 } }) catch { return }
+        defer r.free()
+        var last = space.NOWHERE
+        loop i in 0..20 {
+            let next = r.add(rooms.Room { }) catch { return }
+            if i > 0 { let _ = r.door(last, next, rooms.Door { at: [i as f32 * 10.0, 0.0, 0.0], half: [0.1, 1.0, 0.5] }) catch { return } }
+            last = next
+        }
+        m.listen(space.Listener { ahead: [0.0, 0.0, -1.0], above: [0.0, 1.0, 0.0], room: 1 as space.Room })
+        loop i in 0..if way == 2 { 256 } else { 8 } {
+            let k = if way == 2 { i % 20 } else { 0 }
+            let _ = m.play(&one, mixer.Play { repeat: mixer.Again.Always, gain: 0.05, place: space.Place { at: [k as f32 * 10.0 + 5.0, 0.0, i as f32 * 0.1 - 2.0], room: (k + 1) as i32 as space.Room } })
+        }
+        var out: [256]f32 = [0.0; 256]
+        var best = 1e30
+        loop round in 0..5 {
+            var (sounding, looking) = (0, 0)
+            loop i in 0..375 {
+                if i % 6 == 0 {
+                    let from = begin()
+                    let asked = r.asks(8)
+                    loop k in 0..asked.len {
+                        let q = &asked[k]
+                        if !q.wall { continue }
+                        q.hit = true
+                        q.at = q.from + (q.to - q.from) * 0.5
+                        q.facing = q.from - q.to
+                    }
+                    r.look()
+                    looking += time.now_ns() - from
+                }
+                let from = begin()
+                m.render(out[..])
+                sounding += time.now_ns() - from
+            }
+            best = math.min(best, (if way == 2 { looking } else { sounding }) as f64)
+        }
+        if way == 0 { bare = best } else if way == 1 { say("48 echoes off walls, % of a core", (best - bare) / 1e7, 2.0) } else { say("256 voices in twenty rooms, a look, us", best / 63.0 / 1e3, 150.0) }
+    }
+}
+
+// A recording of a surrounding, of the third order, while the head turns.
+type Tones = { row: ^f32, at: i64 = 0 }
+fn Tones.rate(t: *Tones) -> i64 { return 48000 }
+fn Tones.layout(t: *Tones) -> block.Layout { return block.Layout { channels: 16, mask: 0 } }
+fn Tones.fill(t: *Tones, rows: []^f32, frames: i64) -> i64 {
+    loop c in 0..16 { mem.copy_bytes(rows[c] as ^u8, t.row as ^u8, frames * 4) }
+    return frames
+}
+fn Tones.skip(t: *Tones, frames: i64) -> i64 { return frames }
+fn Tones.loud(t: *Tones) -> f32 { return 0.5 }
+fn Tones.tape(t: *Tones) -> ?mixer.Tape { return null }
+fn surrounding(alloc: mem.Allocator) {
+    var x: [2048]f32 = [0.0; 2048]
+    loop i in 0..2048 { x[i] = math.sin(i as f32 * 0.03) * 0.1 }
+    loop way in 0..2 {
+        let m = mixer.Mixer.new(alloc, mixer.Setup { layout: if way == 0 { block.STEREO } else { block.SEVEN_ONE_FOUR } }) catch { return }
+        defer m.free()
+        var from = Tones { row: ^x[0] }
+        let f = field.Field.new(alloc, m, &from, field.Settings { }) catch { return }
+        defer f.free()
+        let _ = m.play_from(f, mixer.Play { })
+        let out = mem.alloc_array[f32](alloc, 128 * 12)
+        defer mem.free_array[f32](alloc, out, 128 * 12)
+        var best = 1e30
+        loop round in 0..5 {
+            let from = begin()
+            loop i in 0..375 {
+                let a = (round * 375 + i) as f32 * 0.003
+                if i % 6 == 0 { m.listen(space.Listener { ahead: [math.sin(a), 0.0, -math.cos(a)], above: [0.0, 1.0, 0.0] }) }
+                m.render(out[0..128 * m.layout.channels])
+            }
+            took(from, 1, &best)
+        }
+        say(if way == 0 { "a field of 16 channels, % of a core" } else { "the same to twelve speakers, % of a core" }, best / 1e7, if way == 0 { 0.3 } else { 0.8 })
+        m.forget_source(f)
+    }
+}
+
+// What an effect takes for a frame of two channels.
+type Under = { e: mixer.Effect, b: block.Block, sound: [block.FRAMES]f32 }
+fn effect(alloc: mem.Allocator, name: str, e: mixer.Effect, mark: f64) {
+    e.prepare(48000, block.STEREO) catch { return }
+    var u = Under { e, b: block.Block.new(alloc, block.STEREO, 48000), sound: [0.0; block.FRAMES] }
+    defer u.b.free(alloc)
+    loop i in 0..block.FRAMES { u.sound[i] = math.sin(i as f64 * 0.4) as f32 * 0.7 }
+    say(name, time_of(&u, fn(u: *Under, i: i64) {
+        loop c in 0..2 { mem.copy_bytes(u.b.row(c).ptr as ^u8, u.sound[..].ptr as ^u8, block.FRAMES * 4) }
+        u.e.run(&u.b, null)
+    }), mark)
+    e.free()
+}
+// Recorded rooms, and how much longer than the others the dearest block of 128 frames takes: the best of some rounds of each.
+fn recorded(alloc: mem.Allocator) {
+    let n = 240000
+    let rows = [mem.alloc_array[f32](alloc, n)[0..n], mem.alloc_array[f32](alloc, n)[0..n]]
+    loop i in 0..n {
+        let x = math.exp(-6.0 * i as f64 / n as f64)
+        rows[0][i] = (math.sin((i * i) as f64 * 0.37) * x) as f32
+        rows[1][i] = (math.sin((i * i) as f64 * 0.71) * x) as f32
+    }
+    defer { loop c in 0..2 { mem.free_array[f32](alloc, rows[c].ptr, n) } }
+    var room = sound.of(alloc, rows[..], 48000, sound.Hold.Float)
+    defer room.free()
+    loop part in [("a cabinet of 0.05 s", 0.05, 100.0), ("a room of 0.5 s", 0.5, 100.0), ("a hall of 3 s", 3.0, 150.0)][..] {
+        let shape = convolution.Shape { seconds: part.1 }
+        effect(alloc, part.0, convolution.Convolution.new(alloc, &room, shape, convolution.Settings { }), part.2)
+        let e = convolution.Convolution.new(alloc, &room, shape, convolution.Settings { })
+        defer e.free()
+        e.prepare(48000, block.STEREO) catch { return }
+        var b = block.Block.new(alloc, block.STEREO, 48000)
+        defer b.free(alloc)
+        var best: [64]f64 = [1e18; 64]
+        loop turn in 0..64 * 60 {
+            loop c in 0..2 {
+                let row = b.row(c)
+                loop i in 0..block.FRAMES { row[i] = math.sin(i as f64 * 0.4) as f32 }
+            }
+            let t = time.now_ns()
+            e.run(&b, null)
+            best[turn % 64] = math.min(best[turn % 64], (time.now_ns() - t) as f64)
+        }
+        var (all, most) = (0.0, 0.0)
+        loop x in best[..] {
+            all += x / 64.0
+            most = math.max(most, x)
+        }
+        say("    its dearest block, of the usual one", most / all, 4.0)
+    }
+}
+fn effects(alloc: mem.Allocator) {
+    var four = equalizer.Settings { }
+    loop i in 0..4 { four.bands[i] = filter.Band { hz: 200.0 * (i * i + 1) as f32, gain: 1.5 } }
+    effect(alloc, "equalizer, four bands", equalizer.Equalizer.new(alloc, four), 20.0)
+    effect(alloc, "compressor", compressor.Compressor.new(alloc, compressor.Settings { }, 0.0), 15.0)
+    effect(alloc, "gate", gate.Gate.new(alloc, gate.Settings { }, 0.002), 15.0)
+    effect(alloc, "limiter, at work", limiter.Limiter.new(alloc, limiter.Settings { most: 0.3 }, limiter.AHEAD), 28.0)
+    effect(alloc, "limiter, at rest", limiter.Limiter.new(alloc, limiter.Settings { }, limiter.AHEAD), 20.0)
+    effect(alloc, "sibilants, one band that moves", dynamic.Dynamic.new(alloc, dynamic.sibilants()), 25.0)
+    effect(alloc, "sweep", sweep.Sweep.new(alloc, sweep.Settings { }), 25.0)
+    effect(alloc, "transient", transient.Transient.new(alloc, transient.Settings { attack: 0.5, body: 0.5 }), 25.0)
+    let three = split.Split.new(alloc, [200.0, 2500.0][..]) catch { return }
+    loop i in 0..3 { three.add(i, compressor.Compressor.new(alloc, compressor.Settings { }, 0.0)) }
+    effect(alloc, "split in three, each with a compressor", three, 100.0)
+    effect(alloc, "width, with the lows in the middle", width.Width.new(alloc, width.Settings { width: 1.4, mono_hz: 120.0 }), 15.0)
+    effect(alloc, "tremolo", tremolo.Tremolo.new(alloc, tremolo.Settings { }), 6.0)
+    effect(alloc, "drive, at twice the rate", drive.Drive.new(alloc, drive.tape(), 2, oversample.Way.Straight), 50.0)
+    effect(alloc, "drive, at four times the rate", drive.Drive.new(alloc, drive.Settings { }, 4, oversample.Way.Straight), 70.0)
+    effect(alloc, "echo", echo.Echo.new(alloc, echo.Settings { }, 1.0), 20.0)
+    effect(alloc, "chorus of two", chorus.Chorus.new(alloc, chorus.Settings { }), 20.0)
+    effect(alloc, "chorus of six", chorus.Chorus.new(alloc, chorus.ensemble()), 50.0)
+    effect(alloc, "phaser of six", phaser.Phaser.new(alloc, phaser.Settings { }), 30.0)
+    effect(alloc, "shift", shift.Shift.new(alloc, shift.Settings { hz: 5.0 }), 30.0)
+    effect(alloc, "body of 24 tones", body.Body.new(alloc, body.Settings { }), 25.0)
+    effect(alloc, "vocoder of 16 bands", vocoder.Vocoder.new(alloc, vocoder.Settings { }), 100.0)
+    effect(alloc, "reverb, a hall", reverb.Reverb.new(alloc, reverb.hall(), 60.0), 120.0)
+    effect(alloc, "reverb without its first walls", reverb.Reverb.new(alloc, reverb.plate(), 60.0), 100.0)
+    effect(alloc, "pitch, music", pitch.Pitch.new(alloc, pitch.Settings { ratio: 1.3 }, pitch.Setup { }), 250.0)
+    effect(alloc, "pitch, speech", pitch.Pitch.new(alloc, pitch.Settings { ratio: 1.3 }, pitch.Setup { kind: stretch.Kind.Speech }), 100.0)
+    effect(alloc, "loudness", loudness.Loudness.new(alloc), 25.0)
+    let bands = spectrum.Spectrum.new(alloc, spectrum.Setup { }) catch { return }
+    effect(alloc, "spectrum", bands, 25.0)
+    recorded(alloc)
+}
+
+// What tools do to a whole sound, a stereo frame each: ten seconds of tones with a little noise.
+fn offline(alloc: mem.Allocator) {
+    let n = 480000
+    let made = sound.Raw.new(alloc, 48000, block.STEREO, n)
+    var r = made
+    defer r.free()
+    var seed: u32 = 1
+    loop i in 0..n {
+        seed = seed *% 1664525 +% 1013904223
+        let x = (0.2 * math.sin(i as f64 * 0.031) + 0.1 * math.sin(i as f64 * 0.21)) as f32 + ((seed >> 16) as f32 / 65536.0 - 0.5) * 0.01
+        r.row(0)[i] = x
+        r.row(1)[i] = -x * 0.5
+    }
+    var s = r.sound(alloc, sound.Hold.Float)
+    defer s.free()
+    let steps = [
+        ("stretched by 1.3, music", fn(r: *sound.Raw) { stretch.run(r, stretch.Setup { long: 1.3 }) catch { } }, 350.0),
+        ("stretched by 1.3, speech", fn(r: *sound.Raw) { stretch.run(r, stretch.Setup { long: 1.3, kind: stretch.Kind.Speech }) catch { } }, 150.0),
+        ("clicks looked for", fn(r: *sound.Raw) { repair.clicks(r, repair.Clicks { }) }, 800.0),
+        ("noise taken out", fn(r: *sound.Raw) { repair.noise(r, repair.Noise { }) catch { } }, 200.0),
+        ("hum taken out", fn(r: *sound.Raw) { repair.hum(r, repair.Hum { }) }, 100.0),
+    ]
+    loop step in steps[..] {
+        var best = 1e18
+        loop _ in 0..3 {
+            var x = s.raw(alloc)
+            defer x.free()
+            let t = begin()
+            step.1(&x)
+            took(t, n, &best)
+        }
+        say(step.0, best, step.2)
+    }
+    var best = 1e18
+    var o = overview.of(alloc, &s)
+    defer o.free()
+    loop _ in 0..5 {
+        let t = begin()
+        var p = overview.of(alloc, &s)
+        took(t, n, &best)
+        p.free()
+    }
+    say("an overview made", best, 10.0)
+    best = 1e18
+    var out: [1200]overview.Look = [overview.Look { }; 1200]
+    loop _ in 0..20 {
+        let t = begin()
+        o.look(0, 1000.0, 470000.0, out[..])
+        took(t, 1200, &best)
+    }
+    say("    a column of it looked up", best, 200.0)
+}
+
+// What a stream costs the thread that renders, beside a sound in memory.
+fn streams(alloc: mem.Allocator) {
+    let r = stream.Readers.new(alloc, stream.Setup { }) catch { return }
+    defer r.free()
+    let x = mem.alloc_array[f32](alloc, 480000)
+    defer mem.free_array[f32](alloc, x, 480000)
+    loop i in 0..480000 { x[i] = math.sin(i as f32 * 0.03) * 0.5 }
+    var file = codec.Bytes.new(alloc)
+    defer file.drop()
+    let w = wav.write_to(alloc, &file, wav.Save { rate: 48000, layout: block.STEREO }) catch { return }
+    w.write([x, x][..], 480000) catch { return }
+    w.finish() catch { return }
+    w.free()
+    let m = mixer.Mixer.new(alloc, mixer.Setup { }) catch { return }
+    defer m.free()
+    var songs: [32]?*stream.Stream = [null; 32]
+    loop i in 0..32 {
+        let from = wav.open(alloc, codec.memory(alloc, file.all())) catch { return }
+        let song = r.open_from(from) catch { return }
+        let _ = m.play_from(song, mixer.Play { repeat: mixer.Again.Always, gain: 0.02 })
+        songs[i] = song
+    }
+    // In the time it takes to be heard, so that they are read as they would be.
+    var out: [256]f32 = [0.0; 256]
+    var (spent, late) = (0, 0.0)
+    loop i in 0..100 {
+        let from = begin()
+        loop k in 0..4 { m.render(out[..]) }
+        spent += time.now_ns() - from
+        time.sleep_ms(10)
+    }
+    loop song in songs[..] {
+        if song != null {
+            late += song.waited()
+            m.forget_source(song)
+            song.free()
+        }
+    }
+    say("32 streams of two channels, % of a core", spent as f64 / (100.0 * 512.0 / 48000.0) / 1e7, 1.0)
+    say("  seconds they were late", late, 0.0)
+}
+
+// How long the whole of a file takes, for a minute of it.
+fn file(alloc: mem.Allocator, path: str) {
+    let bytes = fs.read_file(path, alloc) catch {
+        fmt.println("{}: cannot be read", path)
+        return
+    }
+    defer mem.free_array[u8](alloc, bytes.ptr, bytes.len)
+    let b = block.Block.new(alloc, block.Layout.of(block.CHANNELS), 48000)
+    defer b.free(alloc)
+    var best = 1e30
+    var frames = 0
+    var rate = 0
+    loop round in 0..5 {
+        let from = begin()
+        let r = any.open_bytes(alloc, bytes) catch |e| {
+            fmt.println("{}: {}", path, block.Err.text(e))
+            return
+        }
+        defer r.free()
+        rate = r.info().rate
+        frames = 0
+        loop {
+            let n = r.read(b.rows[0..r.info().layout.channels], block.FRAMES) catch |e| {
+                fmt.println("{}: {}", path, block.Err.text(e))
+                return
+            }
+            if n == 0 { break }
+            frames += n
+        }
+        took(from, 1, &best)
+    }
+    fmt.println("{:<52} {:>8.2} ms a minute", path, best / 1e6 / (frames as f64 / rate as f64 / 60.0))
+}
+
+// What a program asks while it plays, in microseconds each time, and music that follows it.
+fn listening(alloc: mem.Allocator) {
+    let p = notes.Pitch.new(alloc, notes.Setup { }) catch { return }
+    defer p.free()
+    let l = beat.Live.new(alloc, beat.Setup { }) catch { return }
+    defer l.free()
+    effect(alloc, "what is heard, put down for a measure", beat.Live.new(alloc, beat.Setup { }) catch { return }, 2.0)
+    var b = block.Block.new(alloc, block.STEREO, 48000)
+    defer b.free(alloc)
+    var (note, beats, most, looks) = (0, 0, 0, 0)
+    // Twenty seconds of a click each half second, and sixty pictures in each.
+    loop k in 0..7500 {
+        loop i in 0..block.FRAMES {
+            let at = k * block.FRAMES + i
+            b.row(0)[i] = (math.sin(at as f64 * 0.03) * math.exp((at % 24000) as f64 * -0.0005)) as f32
+        }
+        mem.copy_bytes(b.row(1).ptr as ^u8, b.row(0).ptr as ^u8, block.FRAMES * 4)
+        b.silent = false
+        p.run(&b, null)
+        l.run(&b, null)
+        if k % 6 != 0 { continue }
+        var t = begin()
+        let _ = p.read()
+        note += begin() - t
+        t = begin()
+        let _ = l.read(0.0)
+        beats += begin() - t
+        most = math.max(most, begin() - t)
+        looks += 1
+    }
+    say("which note it is, us for each look", note as f64 / looks as f64 / 1000.0, 150.0)
+    say("what beats, us for each picture", beats as f64 / looks as f64 / 1000.0, 40.0)
+    say("  the dearest of them", most as f64 / 1000.0, 1500.0)
+    // A minute of music.
+    let n = 48000 * 60
+    let row = mem.alloc_array[f32](alloc, n)
+    defer mem.free_array[f32](alloc, row, n)
+    loop i in 0..n { row[i] = (math.sin(i as f64 * 0.03) * math.exp((i % 24000) as f64 * -0.0005)) as f32 }
+    let t = begin()
+    var f = beat.Finder.new(alloc, beat.Setup { }, 48000) catch { return }
+    defer f.free()
+    f.feed(row[0..n])
+    var found = f.done()
+    found.free()
+    say("the beats of a minute, ms", (begin() - t) as f64 / 1e6, 60.0)
+    // A track of two layers that goes round each second.
+    let m = mixer.Mixer.new(alloc, mixer.Setup { }) catch { return }
+    defer m.free()
+    let r = stream.Readers.new(alloc, stream.Setup { threads: 0 }) catch { return }
+    defer r.free()
+    var s = sound.of(alloc, [row[0..n]][..], 48000, sound.Hold.Float)
+    defer s.free()
+    let song = track.Track.new(m, r, null)
+    defer song.free()
+    let part = song.part_of(&s, track.Part { beats: 2, bars: 1, tail: 0.5 }) catch { return }
+    let _ = song.layer_of(part, &s, 0.0) catch { return }
+    song.go(part)
+    var spent = 0
+    loop _ in 0..7500 {
+        let from = begin()
+        song.tend()
+        spent += begin() - from
+        var out: [256]f32 = [0.0; 256]
+        m.render(out[..])
+    }
+    say("music that follows, us for each picture", spent as f64 / 7500.0 / 1000.0, 2.0)
+}
+
+// Samples of 16 bits, for what comes over a network.
+type Plain = { none: i64 }
+fn Plain.rate(p: *Plain) -> i64 { return 48000 }
+fn Plain.layout(p: *Plain) -> block.Layout { return block.MONO }
+fn Plain.decode(p: *Plain, packet: []u8, rows: []^f32, frames: i64) -> bool {
+    loop i in 0..frames { rows[0][i] = math.sin(i as f64 * 0.0393) as f32 * 0.2 }
+    return true
+}
+fn Plain.before(p: *Plain, next: []u8, rows: []^f32, frames: i64) -> bool { return false }
+fn Plain.lost(p: *Plain, rows: []^f32, frames: i64) -> bool { return false }
+
+fn talking(alloc: mem.Allocator) {
+    effect(alloc, "whether somebody speaks", detect.Speech.new(alloc, detect.Settings { }), 25.0)
+    effect(alloc, "the room taken from behind a voice", quieter.Noise.new(alloc, quieter.Settings { }), 90.0)
+    effect(alloc, "a voice as loud as it should be", evener.Level.new(alloc, evener.Settings { }), 90.0)
+    // One microphone and one speaker, which is what a laptop has, and with two.
+    loop layout in [block.MONO, block.STEREO][..] {
+        let e = echo_out.Echo.new(alloc, echo_out.Settings { }, echo_out.Setup { })
+        defer e.free()
+        e.prepare(48000, layout) catch { return }
+        var (b, key) = (block.Block.new(alloc, layout, 48000), block.Block.new(alloc, layout, 48000))
+        defer b.free(alloc)
+        defer key.free(alloc)
+        var (spent, seed) = (0, 1 as u32)
+        loop k in 0..3750 {
+            loop i in 0..block.FRAMES {
+                seed = seed *% 1664525 +% 1013904223
+                let x = ((seed >> 8) as f64 / 8388608.0 - 1.0) as f32 * 0.2
+                loop c in 0..layout.channels {
+                    key.row(c)[i] = if c == 0 { x } else { -x * x }
+                    b.row(c)[i] = key.row(0)[i] * 0.3
+                }
+            }
+            let t = begin()
+            e.run(&b, &key)
+            spent += begin() - t
+        }
+        let of = if layout.channels == 1 { "echo taken out, % of a core" } else { "  of two speakers, by two microphones, %" }
+        say(of, spent as f64 / 1e9 / 10.0 * 100.0, if layout.channels == 1 { 2.0 } else { 6.0 })
+    }
+    var p = Plain { none: 0 }
+    let a = arrive.Arrive.new(alloc, &p, arrive.Setup { })
+    defer a.free()
+    var row: [128]f32 = [0.0; 128]
+    let (rows, some) = ([^row[0]], [1 as u8, 2])
+    var (spent, sent) = (0, 0)
+    loop k in 0..7500 {
+        loop sent * 960 < k * 128 {
+            if sent % 20 != 7 { a.arrived_at(sent, some[..], false, false, sent * 20000000) }
+            sent += 1
+        }
+        let t = begin()
+        let _ = a.fill(rows[..], 128)
+        spent += begin() - t
+    }
+    say("a voice from a network, us a block", spent as f64 / 7500.0 / 1000.0, 2.0)
+}
+
+// Opus, 20 ms at a time: a voice of one channel, and music of two.
+fn packed(alloc: mem.Allocator) {
+    loop channels in 1..3 {
+        let e = opus_write.Encoder.new(alloc, channels, opus_write.Setup { bits: if channels == 1 { 32000 } else { 128000 } })
+        defer e.free()
+        let d = opus.Decoder.new(alloc, channels)
+        defer d.free()
+        var row: [2][960]f32 = [[0.0; 960]; 2]
+        var out: [opus_write.LARGE]u8 = [0; opus_write.LARGE]
+        var (there, back) = (1e30, 1e30)
+        loop round in 0..5 {
+            var (a, b, seed) = (0, 0, 7 as u32)
+            loop k in 0..100 {
+                loop i in 0..960 {
+                    let t = (k * 960 + i) as f64 / 48000.0
+                    seed = seed *% 1664525 +% 1013904223
+                    let x = math.sin(t * 1400.0) * 0.2 * math.exp(-4.0 * math.fmod(t, 0.4)) + math.sin(t * 6000.0) * 0.05 + ((seed >> 8) as f64 / 8388608.0 - 1.0) * 0.02
+                    row[0][i] = x as f32
+                    row[1][i] = (x * 0.6 + math.sin(t * 900.0) * 0.1) as f32
+                }
+                let rows = [^row[0][0], ^row[1][0]]
+                let t = begin()
+                let n = e.put(rows[0..channels], out[..])
+                a += begin() - t
+                let u = begin()
+                let _ = d.decode(out[0..n], rows[0..channels], 960)
+                b += begin() - u
+            }
+            there = math.min(there, a as f64 / 96000.0)
+            back = math.min(back, b as f64 / 96000.0)
+        }
+        say(if channels == 1 { "Opus, a voice at 32 kbit/s, written" } else { "Opus, music at 128 kbit/s, written" }, there, if channels == 1 { 130.0 } else { 250.0 })
+        say("  and read", back, if channels == 1 { 40.0 } else { 80.0 })
+    }
+}
+
+fn main() -> i32 {
+    let words = env.args(&mem.heap)
+    if words.len > 1 {
+        loop path in words.slice()[1..] { file(&mem.heap, path) }
+        return 0
+    }
+    blocks(&mem.heap)
+    voices(&mem.heap)
+    grounds(&mem.heap)
+    mixing(&mem.heap)
+    placed(&mem.heap)
+    housed(&mem.heap)
+    surrounding(&mem.heap)
+    streams(&mem.heap)
+    effects(&mem.heap)
+    offline(&mem.heap)
+    listening(&mem.heap)
+    talking(&mem.heap)
+    packed(&mem.heap)
+    return 0
+}

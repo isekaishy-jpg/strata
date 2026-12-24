@@ -1534,5 +1534,56 @@ Found in a full review for bugs and plain performance problems, 2026-12-11
 - [ ] **547.** **`strata rails --threads` missed a race between a reader and `x += 1`, by which of them came first** *(found when a new test failed 3 times in 12)*: the compiled engine kept one read of each 8 bytes, and the read that `x += 1` begins with took the place of the other thread's, so the write after it was compared with its own. Two reads are kept now.
   - *Note:* found 2026-12-23.
 
-- [ ] **548.** **The address of a record is refused where an optional interface is expected** *(good code refused)*: with `type Shape = interface { fn name(self) -> str }` and a `q` that has it, `var s: ?Shape = null` then `s = &q` says "assignment type mismatch: expected ?Shape, found *Sq"; an argument, a record's field and an item of an array are refused alike. `let one: Shape = &q` and then `s = one` is taken, and so is `ok(&q)` for a `Shape ! E`. A `T` is accepted where a `?T` is expected (SPEC.md, *Optional values*), and `&q` where a `Shape` is.
+- [x] **548.** **The address of a record is refused where an optional interface is expected** *(good code refused)*: with `type Shape = interface { fn name(self) -> str }` and a `q` that has it, `var s: ?Shape = null` then `s = &q` says "assignment type mismatch: expected ?Shape, found *Sq"; an argument, a record's field and an item of an array are refused alike. `let one: Shape = &q` and then `s = one` is taken, and so is `ok(&q)` for a `Shape ! E`. A `T` is accepted where a `?T` is expected (SPEC.md, *Optional values*), and `&q` where a `Shape` is.
   - *Note:* found 2026-12-23, trying the newer parts of the language against the older. Way round it: a `let` of the interface's type first.
+  - *Note:* fixed, 2026-12-24, with 554, whose cause it shares: the checker asked whether an interface was expected, and an optional one is not one. Test: "the address of what has an interface's functions, where the interface may be missing" in `tests/optional_values.str`.
+
+- [ ] **549.** **`strata rails --threads` finds a race between two threads that use different numbers in the same 8 bytes** *(found building `kit.audio.stream`)*: a ring of `i32` that one thread writes and another reads up to a count that is stored with `Release` and loaded with `Acquire`: "reads memory that thread 1 wrote, with nothing ordering the two: a race", when one thread is at item 7 and the other at item 6. The same ring of `i64` is clean. The compiled engine notes accesses by 8 bytes, it seems, and not which of them. `kit.audio.mixer` keeps such a ring as `i64` for that reason.
+  - *Note:* found 2026-12-23, with the build of 11:52.
+
+- [ ] **550.** **`strata rails --threads --exact`, and with `--seed`, finds a race where a plain write follows an `Acquire` load of the same location** *(found building `kit.audio.stream`)*: one thread does `atomic.store(&end.next, x, Release)`; the other loads `head.next` with `Acquire`, sees `x`, and then writes `old.next = null`, plainly, to what it has just read, as every line of one producer and one consumer does when it gives a node back: "races with thread 4: it writes byte 0 of ..., which thread 4 wrote in main, with nothing ordering the two". With every seed. The compiled engine finds it clean. It looks as if the store's own write counts as one after what the store publishes.
+  - *Note:* found 2026-12-23, with the build of 11:52. So `kit.audio`'s threads can only be checked by the compiled engine, without `--seed`.
+
+- [ ] **551.** **`mem.note_test_input` sets a plain global from any thread** *(found by `strata rails --threads` on `kit.audio.bank`)*: `test_run`, which says whether `strata test` runs the program, is asked for once and kept, with a plain write; two threads that both open files, or read variables, race for it. Both write the same number, so nothing goes wrong with it on x86-64, but every test in which two threads read files has a finding under the rails. `atomic.load` and `atomic.store`, `Relaxed`, are enough.
+  - *Note:* found 2026-12-23.
+
+- [x] **552.** **A variable that only a small inner loop reads and writes loses its value from one turn of the outer loop to the next, in release** *(found building `kit.audio.codec.opus_write`)*. The program computes wrong numbers without a word; `--debug` is right:
+  ```
+  var z = 0
+  var out: [8]i64 = [0; 8]
+  loop i in 0..4 {
+      loop k in 0..2 {
+          z += 1
+          out[2 * i + k] = z
+      }
+  }
+  // out[7] is 2, and should be 8
+  ```
+  `unroll_small_loops_fn` (`src/opt.rs`) writes a value back after the unrolled turns only if it is used outside the inner loop's header and body. `z` is not, but the inner body itself reads it before writing it, the next time it is come to. It takes a loop of up to 8 known turns and 24 instructions inside another, and a variable that is set before the outer one and read nowhere but in the inner: the memory of a filter, a counter, a running state.
+  - *Potential solution:* also write back every value that `body` reads before it writes it. In a copy of the compiler with that change (`live_out` is `used_outside(v, header, body) || carried.contains(&v)`, `carried` collected in one walk over the body with `collect_used_vregs` and `instr_def_any`) this program and the kits' tests are right; for a loop that is not inside another the copies are dead and go.
+  - *Note:* found 2026-12-24, with 1.10.2, the build of 2026-12-23 11:52.
+  - *Note:* fixed, 2026-12-24: what a turn reads before it writes it is written back too (`read_first`, `src/opt.rs`), but for the counter, which is set anew each time. The other pass that writes turns out, `unroll_known_loops_fn`, keeps such values under their own name and was right. In the code since the first import. 3000 made-up programs of loops in loops give what an interpreter of their own says, in both builds; of 400 of the same kind, 6 were wrong before. Test: "a small loop goes on from where it was the last time round" in `tests/loops.str`.
+
+- [x] **553.** **A `defer` that runs on a way out of an inner scope takes that scope's variables for its own** *(found building `kit.audio.talk`'s test)*, in both builds and without a word:
+  ```
+  let e = 42
+  defer say(e)                        // `say(x: i64)` prints x
+  if true {
+      let e = 7
+      if e == 7 { return }            // prints 7, and should print 42
+  }
+  ```
+  With `let _ = f() catch |e| { return }` instead it gets the error, read as whatever the `defer` thinks it is: `defer e.free()` then frees what no one made, and the program crashes in `free` or later. It looks as if what is deferred is lowered anew at each way out, by names, with the names of that place.
+  - *Potential solution:* lower a deferred statement with the scope that stood where the `defer` stands: keep that scope's names (or how many there were) with it, and put them in place while it is lowered.
+  - *Note:* found 2026-12-24, with 1.10.2. A search of `kit`, `std`, `examples`, `rails` and `tests` for a deferred name that an inner scope with a way out has again found no other place that it would harm.
+  - *Note:* fixed, 2026-12-24. It reached further than was written here: the statement also took a variable declared after it in its own scope (`let e = 42`, `defer say(e)`, `let e = 7`), with no way out in between, so that keeping the number of scopes, as proposed, would not have been enough. A `defer` now closes the names there are: what is declared after it goes into a scope of names of its own, and those are put aside while the statement is lowered (`src/ir.rs`). A `defer` straight in a `defer` (`defer defer f()`) was dropped without a word, and runs. 1500 made-up programs with deferred statements, handlers and names used again give what the interpreter says, in both builds. Tests: `tests/deferred.str`.
+
+- [x] **554.** **`!x` is refused where a `?bool` is expected** *(good code refused; found building `kit.audio.speakers`)*: with `fn take(x: ?bool)` and a `bool` `a`, `take(a)` is fine and `take(!a)` says "unary '!' requires bool operand"; so do `let c: ?bool = !a` and `return !a` in a function that gives a `?bool`.
+  - *Potential solution:* the operand of `!` seems to be checked with `?bool` as what is expected of it; it should be checked with `bool`, and the outcome then be made optional.
+  - *Note:* found 2026-12-24, with 1.10.2. Around it: `let on = !a`, and `take(on)`.
+  - *Note:* fixed, 2026-12-24. `~x` was refused alike, and every operator, and numbers such as `2.5` for an `f32`, where a `??T` was expected: what is expected was taken out of one `?` only, and for some expressions only. Every operator is now read as the `T`, out of however many. Test: "an operator's answer, where it may be missing" in `tests/optional_values.str`.
+
+- [x] **555.** **A check against `null` does not narrow a module-level `let`** *(good code refused; found by the user)*: SPEC.md says narrowing "applies to locals, parameters and module-level `let`s". With `let LIMIT: ?i64 = 7`, `if LIMIT == null { return 0 }` and then `x * LIMIT` is refused, "found ?i64"; so are the uses after every other check (`!= null`, `&&`, `||`, `loop`, `assert`), a `let` of another module (`conf.LIMIT`), a call of a `?fn` one, and a `let` whose value is worked out from one (`let B = if A != null { A + 1 } else { 0 }`).
+  - *Potential solution:* `Sema::assume` keeps what a check shows only of a name it finds among the function's variables, and passes over any other. Keep it of a module-level `let` too, by the name it is written with, where no variable in reach has that name, and use it where the `let` is read or called. A module-level `var` stays as it is: any function or thread may write it.
+  - *Note:* found 2026-12-24. Around it: copy it into a local, and check that.
+  - *Note:* fixed, 2026-12-24, as above. A second check of one that is known to be there is refused as a local's is ("was checked already"), and what is said of an unchecked one no longer asks for a local. Tests: the three on a module-level `let` in `tests/optional_values.str`, and what is still refused in `tests/integration.rs`.

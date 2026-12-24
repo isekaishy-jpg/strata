@@ -1,0 +1,53 @@
+//! What was heard last, for whoever measures it: the thread that renders puts it down, another one reads it, and neither waits
+//! for the other. All channels are put together into one row. `measure.spectrum`, `measure.pitch` and `measure.beat` hear by
+//! it.
+
+use std.atomic
+use std.mem
+use kit.audio.block
+
+/// One thread adds, and any may read.
+up type Ring = {
+    alloc: mem.Allocator,
+    // The frames as bits, so that each is read whole; twice as many as may be asked for, so that there is time to read them.
+    bits: ^i32,
+    room: i64,
+    put: i64,
+}
+
+/// For reading up to `most` frames at once.
+up fn Ring.new(alloc: mem.Allocator, most: i64) -> Ring {
+    var room = 64
+    loop room < most * 2 { room *= 2 }
+    var r = Ring { alloc, bits: mem.alloc_array[i32](alloc, room), room, put: 0 }
+    loop i in 0..room { r.bits[i] = 0 }
+    return r
+}
+up fn Ring.free(r: *Ring) { mem.free_array[i32](r.alloc, r.bits, r.room) }
+/// As if all before had been silence.
+up fn Ring.clear(r: *Ring) { loop i in 0..r.room { atomic.store(^r.bits[i] as *i32, 0, atomic.Order.Relaxed) } }
+
+/// The next frames. Channels that are alike come to what one of them is.
+up fn Ring.add(r: *Ring, b: *block.Block) {
+    var mix: [block.FRAMES]f32 = [0.0; block.FRAMES]
+    let c = b.layout.channels
+    if !b.silent { loop k in 0..c { block.add(mix[0..b.frames], b.look(k), 1.0, 1.0) } }
+    let by = 1.0 / c as f32
+    let (put, mask) = (r.put, r.room - 1)
+    loop i in 0..b.frames {
+        var x = mix[i] * by
+        atomic.store(^r.bits[(put + i) & mask] as *i32, (&x as *i32).*, atomic.Order.Relaxed)
+    }
+    atomic.store(&r.put, put + b.frames, atomic.Order.Release)
+}
+/// How many frames there ever were.
+up fn Ring.count(r: *Ring) -> i64 { return atomic.load(&r.put, atomic.Order.Acquire) }
+/// Those before frame `end`, which was a `count` a moment ago, as many as `out` has room for; silence is what lies before the
+/// first.
+up fn Ring.read(r: *Ring, end: i64, out: []f32) {
+    let mask = r.room - 1
+    loop i in 0..out.len {
+        var x = atomic.load(^r.bits[(end - out.len + i) & mask] as *i32, atomic.Order.Relaxed)
+        out[i] = (&x as *f32).*
+    }
+}

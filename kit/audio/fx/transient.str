@@ -1,0 +1,125 @@
+//! Raises or lowers how sounds begin, and what follows: a `mixer.Effect`. For drums that should snap, or a room that is too
+//! much.
+//!
+//!     try drums.insert(transient.Transient.new(alloc, transient.Settings { attack: 0.6, body: -0.4 }), -1)
+//!
+//! It goes by the difference of a quick and a slow ear, and so not by how loud the sound is: soft strokes change as hard ones
+//! do.
+
+use std.math
+use std.mem
+use kit.audio.block
+use kit.audio.filter
+use kit.audio.fx
+use kit.audio.param
+use kit.audio.units
+
+up type Settings = {
+    /// How much more, from -1.0 to 1.0, there is of the beginnings, and of what follows them.
+    attack: f32 = 0.0,
+    body: f32 = 0.0,
+    /// How long a beginning lasts, in seconds, and what follows.
+    begins: f32 = 0.02,
+    follows: f32 = 0.4,
+    /// The most that it changes, in decibels.
+    most: f32 = 15.0,
+}
+
+up type Transient = {
+    alloc: mem.Allocator,
+    dial: param.Dial[Settings],
+    /// The gain of the last frame, for whoever draws it.
+    held: fx.Shown,
+    // Quick up and quick down; slow up; slow down.
+    ears: [3]filter.Follow,
+    now: f32,
+}
+up fn Transient.new(alloc: mem.Allocator, how: Settings) -> *Transient {
+    let t = mem.create[Transient](alloc)
+    t.* = Transient { alloc, dial: param.Dial.at(how), held: fx.Shown { }, ears: [filter.Follow { }; 3], now: 0.0 }
+    return t
+}
+up fn Transient.prepare(t: *Transient, rate: i64, layout: block.Layout) -> void ! block.Err { return ok() }
+up fn Transient.run(t: *Transient, b: *block.Block, key: ?*block.Block) {
+    let _ = t.dial.next(b.frames as f64 / b.rate as f64)
+    let s = &t.dial.now
+    let n = b.frames
+    if s.attack == 0.0 && s.body == 0.0 && t.now == 0.0 { return }
+    let from: *block.Block = if key != null { key } else { b }
+    var rows: [3][block.FRAMES]f32 = [[0.0; block.FRAMES]; 3]
+    let hows = [
+        filter.Follows { attack: 0.0005, release: 0.03 }, filter.Follows { attack: s.begins, release: 0.03 },
+        filter.Follows { attack: 0.0005, release: s.follows },
+    ]
+    loop k in 0..3 {
+        t.ears[k].run(from, hows[k], rows[k][..])
+        // What is next to nothing has no beginning.
+        loop i in 0..n { rows[k][i] += 0.0001 }
+        units.row_to_db(rows[k][0..n])
+    }
+    let (attack, body, most) = (math.clamp(s.attack, -1.0, 1.0), math.clamp(s.body, -1.0, 1.0), math.clamp(s.most, 0.0, 40.0))
+    let part = filter.part_of(0.001, 1.0 / b.rate as f64)
+    var now = t.now
+    loop i in 0..n {
+        let to = attack * math.max(rows[0][i] - rows[1][i], 0.0) + body * math.max(rows[2][i] - rows[0][i], 0.0)
+        now += (math.clamp(to, -most, most) - now) * part
+        rows[0][i] = now
+    }
+    t.now = if math.abs(now) < 1e-4 { 0.0 } else { now }
+    units.row_from_db(rows[0][0..n])
+    t.held.put(rows[0][n - 1])
+    if b.silent { return }
+    loop c in 0..b.layout.channels {
+        let row = b.row(c)
+        loop i in 0..n { row[i] *= rows[0][i] }
+    }
+}
+up fn Transient.latency(t: *Transient) -> i64 { return 0 }
+up fn Transient.tail(t: *Transient) -> f64 { return 0.0 }
+up fn Transient.clear(t: *Transient) {
+    t.dial.settle()
+    t.ears = [filter.Follow { }; 3]
+    t.now = 0.0
+}
+up fn Transient.free(t: *Transient) { mem.destroy(t.alloc, t) }
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test use kit.audio.fx.laws
+test use kit.audio.mixer
+
+test "it keeps the laws, and at rest the bits" {
+    laws.hold(fn(a: mem.Allocator) -> mixer.Effect { return Transient.new(a, Settings { attack: 0.8, body: -0.5 }) }, laws.Laws { cut: 0.0001 })
+    laws.hold(fn(a: mem.Allocator) -> mixer.Effect { return Transient.new(a, Settings { }) }, laws.Laws { plain: true, cut: 0.0 })
+}
+
+test "beginnings are raised and the rest is not, whether loud or soft" {
+    loop loud in [0.5, 0.02][..] {
+        let t = Transient.new(&mem.heap, Settings { attack: 1.0, body: -1.0 })
+        defer t.free()
+        try t.prepare(48000, block.MONO)
+        var b = block.Block.new(&mem.heap, block.MONO, 48000)
+        defer b.free(&mem.heap)
+        // A stroke that dies away, once a second: after 5 ms, and after 300.
+        var (early, late) = (0.0, 0.0)
+        loop turn in 0..750 {
+            var was: [128]f32 = [0.0; 128]
+            loop i in 0..128 {
+                let at = (turn * 128 + i) % 48000
+                was[i] = (math.sin(at as f64 * 0.5) * math.exp(-at as f64 / 9600.0) * loud) as f32
+                b.row(0)[i] = was[i]
+            }
+            t.run(&b, null)
+            loop i in 0..128 {
+                let at = (turn * 128 + i) % 48000
+                if turn > 375 && math.abs(was[i]) > loud as f32 * 0.03 {
+                    let more = units.to_db((b.look(0)[i] / was[i]) as f64)
+                    if at > 200 && at < 280 { early = math.max(early, more) }
+                    if at > 14000 && at < 14400 { late = math.min(late, more) }
+                }
+            }
+        }
+        assert(early > 5.0 && late < -3.0)
+    }
+}

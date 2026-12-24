@@ -1,0 +1,1387 @@
+//! Writes Opus: files, and packets by themselves.
+//!
+//!     let o = try opus_write.create(alloc, "song.opus", opus_write.Save { rate: 48000, layout: block.STEREO, bits: 96000 })
+//!     defer o.free()
+//!     try o.write(rows, frames)                   // as often as one likes
+//!     try o.finish()
+//!
+//!     let e = opus_write.Encoder.new(alloc, 1, opus_write.Setup { bits: 24000 })         // a talk.Encoder: 20 ms a packet
+//!
+//! Music sounds like the original to most from 96000 bits a second on, a voice from 32000 on. Of the two halves that Opus has,
+//! only the one for music is written, by which a voice at less than 24000 sounds worse than it could; it is the one with the
+//! shorter delay. What is written, every reader of Opus reads.
+//!
+//! How the bits are spent follows the reference, whose licence is in `kit/audio/LICENCES.txt`.
+
+use std.math
+use std.mem
+use std.vec
+test use std.testing
+use kit.math.fourier.cosine
+use kit.audio.block
+use kit.audio.codec
+use kit.audio.resample
+use celt
+use flac_write
+use ogg
+use range
+test use opus
+
+let BANDS = celt.BANDS
+let SHORT = celt.SHORT
+let MOST = celt.MOST
+let LAP = celt.LAP
+let RATE = 48000
+let TINY: f32 = 1.0e-15
+/// How many frames later than what is given what is read comes out.
+up let DELAY = celt.LAP
+/// How many bytes a packet has at the most.
+up let LARGE = 1276
+// How far back what repeats is looked for, and the shortest that is.
+let FAR = 1024
+let NEAR = 15
+
+/// How the bits are spread over time.
+up type Hold: u8 =
+    /// Each frame gets what it needs, a hard one twice as many as others: for files.
+    | Free
+    /// The same, but never for long: for networks, which send as much in every moment.
+    | Bounded
+    /// Every packet has the same size.
+    | Even
+
+up type Setup = {
+    /// How many bits a second has, for all channels: from 6000 to 510000. It may be changed at any time, as may `loss`.
+    bits: i64 = 64000,
+    hold: Hold = Hold.Bounded,
+    /// How many frames a packet has: 120, 240, 480 or 960. Shorter ones need more bits.
+    frames: i64 = 960,
+    /// How many of a hundred packets get lost: the more, the less one leans on those before.
+    loss: i64 = 0,
+}
+
+/// What was heard just before, for deciding about the next frame.
+type Memory = {
+    comb: celt.Comb,
+    // Which shape the comb gets next, how the pulses were smeared, and by what both are decided.
+    taps: i64,
+    how: i64,
+    calm: i64,
+    high: i64,
+    // How much the loudness changed since it stood by itself.
+    drift: f32,
+    coded: i64,
+    cross: i64,
+    // Bits saved as both channels are alike; how loud it is over a longer time.
+    alike: f32,
+    level: f32,
+    sudden: i64,
+    // The loudest of the last lap.
+    peak: f32,
+    // Bits not used, or used too many; what is taken off for it; and of how many frames that is an average.
+    spare: i64,
+    off: i64,
+    trend: i64,
+    count: i64,
+}
+
+/// One stream of one or two channels: gives a packet for every so many frames. With one channel and 960 frames it is a
+/// `talk.Encoder`.
+up type Encoder = {
+    alloc: mem.Allocator,
+    channels: i64,
+    how: Setup,
+    /// The state of the coder after the last frame, by which it can be compared with a reader's.
+    state: i64,
+    lm: i64,
+    // Only the lowest bands: for a channel of effects.
+    deep: bool,
+    long: cosine.Plan[f32],
+    short: cosine.Plan[f32],
+    coder: range.Coder,
+    bands: celt.Bands,
+    // How loud each band is for the reader, and by how much that is wrong.
+    now: celt.Loud,
+    missed: celt.Loud,
+    m: Memory,
+    flat: [2]f32,
+    emphasis: [2]f32,
+    // The sound before the comb, with what came before it; after it, with the last lap; its lines; and their shapes.
+    plain: [2][FAR + MOST]f32,
+    combed: [2][LAP + MOST]f32,
+    lines: [2 * MOST]f32,
+    shapes: [2 * MOST]f32,
+    row: [MOST]f32,
+}
+
+/// As if nothing had been written.
+up fn Encoder.clear(e: *Encoder) {
+    e.state = 0
+    e.now = [[0.0; BANDS]; 2]
+    e.missed = [[0.0; BANDS]; 2]
+    e.m = Memory {
+        comb: celt.Comb { period: NEAR, gain: 0.0, taps: 0 }, taps: 0, how: 2, calm: 256, high: 0, drift: 1.0, coded: 0, cross: 0,
+        alike: 0.0, level: 0.0, sudden: 0, peak: 0.0, spare: 0, off: 0, trend: 0, count: 0,
+    }
+    e.flat = [0.0, 0.0]
+    e.emphasis = [0.0, 0.0]
+    mem.zero_bytes(^e.plain[0][0] as ^u8, sizeof([2][FAR + MOST]f32))
+    mem.zero_bytes(^e.combed[0][0] as ^u8, sizeof([2][LAP + MOST]f32))
+}
+up fn Encoder.new(alloc: mem.Allocator, channels: i64, how: Setup) -> *Encoder {
+    assert(channels == 1 || channels == 2)
+    var lm = 0
+    loop SHORT << lm < how.frames && lm < 3 { lm += 1 }
+    assert(SHORT << lm == how.frames)
+    let e = mem.create[Encoder](alloc)
+    mem.zero_bytes(e as ^u8, sizeof(Encoder))
+    e.alloc = alloc
+    e.channels = channels
+    e.how = how
+    e.lm = lm
+    e.long = cosine.Plan.new[f32](alloc, how.frames)
+    e.short = cosine.Plan.new[f32](alloc, SHORT)
+    e.clear()
+    return e
+}
+up fn Encoder.free(e: *Encoder) {
+    e.long.free()
+    e.short.free()
+    mem.destroy(e.alloc, e)
+}
+up fn Encoder.rate(e: *Encoder) -> i64 { return RATE }
+
+// ---------------------------------------------------------------------------
+// The sound
+
+// Takes a frame in: without what does not move, the low made as loud as the high, 32768 for full. `side` is how much of the
+// difference of both channels is kept. Gives back the loudest.
+fn Encoder.take(e: *Encoder, rows: []^f32, side: f32) -> f32 {
+    let n = SHORT << e.lm
+    var (peak, late) = (0.0 as f32, 0.0 as f32)
+    loop c in 0..e.channels {
+        let (from, to) = (rows[c], ^e.plain[c][FAR])
+        var still = e.flat[c]
+        loop i in 0..n {
+            var x = from[i] * 32768.0
+            // Neither of these is a sound; one of them would never leave again.
+            if !(math.abs(x) <= 65536.0) { x = if x > 0.0 { 65536.0 as f32 } else if x < 0.0 { -65536.0 } else { 0.0 } }
+            to[i] = x - still
+            still += 0.00039375 * (x - still)
+        }
+        e.flat[c] = if math.abs(still) < 1.0e-20 { 0.0 } else { still }
+    }
+    if e.channels == 2 && side < 1.0 {
+        let (l, r) = (^e.plain[0][FAR], ^e.plain[1][FAR])
+        loop i in 0..n {
+            let d = 0.5 * (1.0 - side) * (l[i] - r[i])
+            l[i] -= d
+            r[i] += d
+        }
+    }
+    loop c in 0..e.channels {
+        let x = ^e.plain[c][FAR]
+        var m = e.emphasis[c]
+        loop i in 0..n {
+            let v = x[i]
+            let a = math.abs(v)
+            if i < n - LAP { peak = math.max(peak, a) } else { late = math.max(late, a) }
+            x[i] = v - m
+            m = celt.PRE * v
+        }
+        e.emphasis[c] = m
+    }
+    peak = math.max(peak, math.max(late, e.m.peak))
+    e.m.peak = late
+    return peak
+}
+
+// How much `x` is like `y`.
+fn likeness(xy: f32, xx: f32, yy: f32) -> f32 { return xy / math.sqrt(1.0 + xx * yy) }
+let CHECKS: [16]i64 = [0, 0, 3, 2, 3, 2, 5, 2, 3, 2, 3, 2, 5, 2, 3, 2]
+// What repeats after so long may do so after a half or a third of it as well. `x` is halved, `n` long, and what came before
+// lies before it.
+fn undoubled(x: ^f32, frames: i64, found: i64, last: celt.Comb) -> celt.Comb {
+    let (most, least, n) = (FAR / 2, NEAR / 2, frames / 2)
+    let was = last.period / 2
+    let from = math.min(found / 2, most - 1)
+    let xx = celt.dot(x, x, n)
+    // How much is in the row that begins so many before.
+    var sums: [FAR / 2 + 1]f32 = [0.0; FAR / 2 + 1]
+    sums[0] = xx
+    var sum = xx
+    loop i in 1..most + 1 {
+        sum += x[-i] * x[-i] - x[n - i] * x[n - i]
+        sums[i] = math.max(0.0, sum)
+    }
+    var best = from
+    var (xy, yy) = (celt.dot(x, ^x[-from], n), sums[from])
+    let first = likeness(xy, xx, yy)
+    var g = first
+    loop k in 2..16 {
+        let one = (2 * from + k) / (2 * k)
+        if one < least { break }
+        let two = if k == 2 { if one + from > most { from } else { from + one } } else { (2 * CHECKS[k] * from + k) / (2 * k) }
+        let both = 0.5 * (celt.dot(x, ^x[-one], n) + celt.dot(x, ^x[-two], n))
+        let all = 0.5 * (sums[one] + sums[two])
+        let v = likeness(both, xx, all)
+        let far = math.abs(one - was)
+        let more = if far <= 1 { last.gain } else if far <= 2 && 5 * k * k < from { 0.5 * last.gain } else { 0.0 as f32 }
+        // The shorter, the easier it is by chance.
+        let limit = if one < 3 * least { math.max(0.4, 0.85 * first - more) } else { math.max(0.3, 0.7 * first - more) }
+        if v > limit {
+            xy = both
+            yy = all
+            best = one
+            g = v
+        }
+    }
+    xy = math.max(0.0, xy)
+    g = math.min(g, if yy <= xy { 1.0 as f32 } else { xy / (yy + 1.0) })
+    let (a, b, c) = (celt.dot(x, ^x[1 - best], n), celt.dot(x, ^x[-best], n), celt.dot(x, ^x[-1 - best], n))
+    let lean = if c - a > 0.7 * (b - a) { 1 } else if a - c > 0.7 * (b - c) { -1 } else { 0 }
+    return celt.Comb { period: math.max(2 * best + lean, NEAR), gain: g, taps: 0 }
+}
+
+// Takes out what repeats, which the reader puts back: then there is less between the tones of a voice. Gives back how, with
+// `gain` 0 for not at all, and its step.
+fn Encoder.comb(e: *Encoder, search: bool, bytes: i64) -> (celt.Comb, i64) {
+    let n = SHORT << e.lm
+    let was = e.m.comb
+    var new = celt.Comb { period: NEAR, gain: 0.0, taps: 0 }
+    var step = 0
+    if search {
+        var half: [(FAR + MOST) / 2]f32 = [0.0; (FAR + MOST) / 2]
+        let rows = [^e.plain[0][0], ^e.plain[1][0]]
+        celt.halved(rows[0..e.channels], ^half[0], FAR + n)
+        let far = FAR - celt.alike(^half[FAR / 2], ^half[0], n, FAR - 3 * NEAR)
+        new = undoubled(^half[FAR / 2], n, far, was)
+        new.period = math.min(new.period, FAR - 2)
+        new.gain *= 0.7
+        if e.how.loss > 2 { new.gain *= 0.5 }
+        if e.how.loss > 4 { new.gain *= 0.5 }
+        if e.how.loss > 8 { new.gain = 0.0 }
+    }
+    var limit = 0.2 as f32
+    if math.abs(new.period - was.period) * 10 > new.period { limit += 0.2 }
+    if bytes < 25 { limit += 0.1 }
+    if bytes < 35 { limit += 0.1 }
+    if was.gain > 0.4 { limit -= 0.1 }
+    if was.gain > 0.55 { limit -= 0.1 }
+    if new.gain < math.max(limit, 0.2) { new.gain = 0.0 } else {
+        if math.abs(new.gain - was.gain) < 0.1 { new.gain = was.gain }
+        step = math.clamp(math.floor(0.5 + new.gain * 32.0 / 3.0) as i64 - 1, 0, 7)
+        new.gain = 0.09375 * (step + 1) as f32
+    }
+    new.taps = e.m.taps
+    loop c in 0..e.channels {
+        let (x, y) = (^e.plain[c][0], ^e.combed[c][0])
+        mem.move_bytes(y as ^u8, ^y[n] as ^u8, LAP * 4)
+        let less = fn(c: celt.Comb) -> celt.Comb { return celt.Comb { period: c.period, gain: -c.gain, taps: c.taps } }
+        celt.combed(^y[LAP], ^x[FAR], n, less(was), less(new), LAP)
+        mem.move_bytes(x as ^u8, ^x[n] as ^u8, FAR * 4)
+    }
+    return (new, step)
+}
+
+// Whether something begins in this frame that must not be heard before it does; in which channel; and how much so.
+type Sudden = { yes: bool, channel: i64, much: f32 }
+let HIDDEN: [128]u8 = [
+    255, 255, 156, 110, 86, 70, 59, 51, 45, 40, 37, 33, 31, 28, 26, 25, 23, 22, 21, 20, 19, 18, 17, 16, 16, 15, 15, 14, 13,
+    13, 12, 12, 12, 12, 11, 11, 11, 10, 10, 10, 9, 9, 9, 9, 9, 9, 8, 8, 8, 8, 8, 7, 7, 7, 7, 7, 7, 6, 6, 6, 6, 6, 6, 6, 6, 6,
+    6, 6, 6, 6, 6, 6, 6, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+    4, 4, 4, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 2,
+]
+fn Encoder.sudden(e: *Encoder) -> Sudden {
+    let n = (SHORT << e.lm) + LAP
+    let half = n / 2
+    var room: [(MOST + LAP) / 2]f32 = [0.0; (MOST + LAP) / 2]
+    var (most, channel) = (0, 0)
+    loop c in 0..e.channels {
+        let x = ^e.combed[c][0]
+        var (a, b, high, sum) = (0.0 as f32, 0.0 as f32, 0.0 as f32, 0.0 as f32)
+        // The energy of the higher tones, two at a time, as it is heard: it rises at once and dies away slowly.
+        loop i in 0..half {
+            var pair = 0.0 as f32
+            loop k in 0..2 {
+                let (v, was) = (x[2 * i + k], a)
+                pair += (a + v) * (a + v)
+                a = a - v + 0.5 * b
+                b = v - was
+            }
+            if i < 6 { pair = 0.0 }
+            sum += pair
+            high = pair + 0.9375 * high
+            room[i] = 0.0625 * high
+        }
+        // And a little before it.
+        var peak = 0.0 as f32
+        high = 0.0
+        var i = half - 1
+        loop i >= 0 {
+            high = room[i] + 0.875 * high
+            room[i] = 0.125 * high
+            peak = math.max(peak, room[i])
+            i -= 1
+        }
+        let mean = math.sqrt(sum * peak * 0.5 * half as f32)
+        let by = 64.0 * half as f32 / (TINY + mean)
+        var bare = 0
+        i = 12
+        loop i < half - 5 {
+            bare += HIDDEN[math.min(127.0, by * (room[i] + TINY)) as i64] as i64
+            i += 4
+        }
+        bare = 64 * bare * 4 / (6 * (half - 17))
+        if bare > most {
+            most = bare
+            channel = c
+        }
+    }
+    let over = math.max(0.0, math.sqrt((27 * most) as f32) - 42.0)
+    return Sudden { yes: most > 200, channel, much: math.sqrt(math.max(0.0, 0.0069 * math.min(163.0, over) - 0.139)) }
+}
+
+// The lines of a frame, as one block or as short ones that lie across each other.
+fn Encoder.transform(e: *Encoder, short: bool, channels: i64) {
+    let n = SHORT << e.lm
+    let (blocks, each) = if short { (1 << e.lm, SHORT) } else { (1, n) }
+    let plan = if short { &e.short } else { &e.long }
+    let y = ^e.row[0]
+    let by = -2.0 / each as f32
+    let half = LAP / 2
+    loop c in 0..e.channels {
+        loop b in 0..blocks {
+            let x = ^e.combed[c][b * each]
+            // The first lap is folded into its second half and the last into its first, so that with the next block's both
+            // come out as they were.
+            loop i in 0..half {
+                let (up_, down) = (celt.SLOPE[half + i], celt.SLOPE[half - 1 - i])
+                y[each - 1 - i] = by * (up_ * x[half + i] - down * x[half - 1 - i])
+                y[half - 1 - i] = by * (celt.SLOPE[i] * x[each + LAP - 1 - i] + celt.SLOPE[LAP - 1 - i] * x[each + i])
+            }
+            loop i in half..each - half { y[each - 1 - i] = by * x[half + i] }
+            plan.fourth(e.row[0..each])
+            let to = ^e.lines[c * MOST + b]
+            loop j in 0..each { to[j * blocks] = y[j] }
+        }
+    }
+    if e.channels == 2 && channels == 1 { loop i in 0..n { e.lines[i] = 0.5 * (e.lines[i] + e.lines[MOST + i]) } }
+}
+// How loud the bands are, as they are and in powers of two; `more` is added to these.
+fn Encoder.measure(e: *Encoder, channels: i64, end: i64, more: f32, loud: *celt.Loud, log: *celt.Loud) {
+    loop c in 0..channels {
+        loop i in 0..end {
+            let x = ^e.lines[c * MOST + (celt.EDGES[i] << e.lm)]
+            let v = math.sqrt(1.0e-27 + celt.dot(x, x, (celt.EDGES[i + 1] - celt.EDGES[i]) << e.lm))
+            loud[c][i] = v
+            log[c][i] = math.log2(v) - celt.MEANS[i] + more
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deciding
+
+// What it was, unless `x` is clearly beyond.
+fn settled(x: i64, limits: []i64, slack: []i64, was: i64) -> i64 {
+    var i = 0
+    loop i < limits.len && x >= limits[i] { i += 1 }
+    if i > was && x < limits[was] + slack[was] { return was }
+    if i < was && x > limits[was - 1] - slack[was - 1] { return was }
+    return i
+}
+
+// By a short frame's bands whether something begins after all: more of them are louder than can be foretold.
+fn risen(new: *celt.Loud, old: *celt.Loud, channels: i64, end: i64) -> bool {
+    var wide: [BANDS]f32 = [0.0; BANDS]
+    loop i in 0..end {
+        wide[i] = if channels == 2 { math.max(old[0][i], old[1][i]) } else { old[0][i] }
+        if i > 0 { wide[i] = math.max(wide[i], wide[i - 1] - 1.0) }
+    }
+    var i = end - 2
+    loop i >= 0 {
+        wide[i] = math.max(wide[i], wide[i + 1] - 1.0)
+        i -= 1
+    }
+    var sum = 0.0 as f32
+    loop c in 0..channels { loop j in 2..end - 1 { sum += math.max(0.0, math.max(0.0, new[c][j]) - math.max(0.0, wide[j])) } }
+    return sum > (channels * (end - 3)) as f32
+}
+
+fn middle_of_3(x: ^f32) -> f32 { return math.max(math.min(x[0], x[1]), math.min(math.max(x[0], x[1]), x[2])) }
+fn middle_of_5(x: ^f32) -> f32 {
+    let (a, b) = (math.min(x[0], x[1]), math.max(x[0], x[1]))
+    let (c, d) = (math.min(x[3], x[4]), math.max(x[3], x[4]))
+    // Neither the least of the four nor the most.
+    let three = [math.max(a, c), math.min(b, d), x[2]]
+    return middle_of_3(^three[0])
+}
+
+// Which bands stand out and get more: how many steps, and in all in eighths of a bit; how much each matters for the choice
+// of time or pitch, and for the smearing; and how far the loudest is above what nobody hears.
+type Marks = { steps: [BANDS]i64, sum: i64, matters: [BANDS]i64, weight: [BANDS]i64, depth: f32 }
+fn marked(log: *celt.Loud, fine: *celt.Loud, old: *celt.Loud, channels: i64, end: i64, lm: i64, short: bool, hold: Hold, bytes: i64) -> Marks {
+    var out = Marks { steps: [0; BANDS], sum: 0, matters: [13; BANDS], weight: [0; BANDS], depth: -31.9 }
+    var floor: [BANDS]f32 = [0.0; BANDS]
+    var hides: [BANDS]f32 = [0.0; BANDS]
+    loop i in 0..end {
+        floor[i] = 0.0625 * celt.DEEP[i] as f32 - 14.5 - celt.MEANS[i] + 0.0062 * ((i + 5) * (i + 5)) as f32
+        hides[i] = (if channels == 2 { math.max(log[0][i], log[1][i]) } else { log[0][i] }) - floor[i]
+        out.depth = math.max(out.depth, hides[i])
+    }
+    let own = hides
+    loop i in 1..end { hides[i] = math.max(hides[i], hides[i - 1] - 2.0) }
+    var j = end - 2
+    loop j >= 0 {
+        hides[j] = math.max(hides[j], hides[j + 1] - 3.0)
+        j -= 1
+    }
+    loop i in 0..end {
+        let over = own[i] - math.max(math.max(0.0, out.depth - 12.0), hides[i])
+        out.weight[i] = 32 >> math.clamp(-(math.floor(0.5 + over) as i64), 0, 5)
+    }
+    if bytes < 30 + 5 * lm { return out }
+
+    // What goes along under the bands, over which some stick out.
+    var under: celt.Loud = [[0.0; BANDS]; 2]
+    loop c in 0..channels {
+        var x = fine[c]
+        if lm == 0 { loop i in 0..math.min(8, end) { x[i] = math.max(x[i], old[c][i]) } }
+        let f = ^under[c][0]
+        f[0] = x[0]
+        var last = 0
+        loop i in 1..end {
+            if x[i] > x[i - 1] + 0.5 { last = i }
+            f[i] = math.min(f[i - 1] + 1.5, x[i])
+        }
+        var i = last - 1
+        loop i >= 0 {
+            f[i] = math.min(f[i], math.min(f[i + 1] + 2.0, x[i]))
+            i -= 1
+        }
+        loop k in 2..end - 2 { f[k] = math.max(f[k], middle_of_5(^x[k - 2]) - 1.0) }
+        let (low, high) = (middle_of_3(^x[0]) - 1.0, middle_of_3(^x[end - 3]) - 1.0)
+        loop k in 0..2 {
+            f[k] = math.max(f[k], low)
+            f[end - 2 + k] = math.max(f[end - 2 + k], high)
+        }
+        loop k in 0..end { f[k] = math.max(f[k], floor[k]) }
+    }
+    loop i in 0..end {
+        var over = 0.0 as f32
+        if channels == 2 {
+            // One channel hides the other.
+            under[1][i] = math.max(under[1][i], under[0][i] - 4.0)
+            under[0][i] = math.max(under[0][i], under[1][i] - 4.0)
+            over = 0.5 * (math.max(0.0, log[0][i] - under[0][i]) + math.max(0.0, log[1][i] - under[1][i]))
+        } else { over = math.max(0.0, log[0][i] - under[0][i]) }
+        out.matters[i] = math.floor(0.5 + 13.0 * math.exp2(math.min(over, 4.0))) as i64
+        if hold != Hold.Free && !short { over *= 0.5 }
+        if i < 8 { over *= 2.0 }
+        if i >= 12 { over *= 0.5 }
+        over = math.min(over, 4.0)
+        let width = channels * (celt.EDGES[i + 1] - celt.EDGES[i]) << lm
+        var (steps, bits) = (0, 0)
+        if width < 6 {
+            steps = over as i64
+            bits = steps * width << 3
+        } else if width > 48 {
+            steps = (over * 8.0) as i64
+            bits = (steps * width << 3) / 8
+        } else {
+            steps = (over * width as f32 / 6.0) as i64
+            bits = steps * 6 << 3
+        }
+        if (hold == Hold.Even || (hold == Hold.Bounded && !short)) && (out.sum + bits) >> 6 > 2 * bytes / 3 {
+            let cap = (2 * bytes / 3) << 6
+            out.steps[i] = cap - out.sum
+            out.sum = cap
+            break
+        }
+        out.steps[i] = steps
+        out.sum += bits
+    }
+    return out
+}
+
+// Which bands are written finer in time, or in pitch, than the others: a way through them of least cost. `own` gets which of
+// the two that `change_of` gives for the choice that comes back.
+fn Encoder.changes(e: *Encoder, end: i64, short: bool, s: Sudden, bytes: i64, matters: [BANDS]i64, own: *[BANDS]i64) -> i64 {
+    let lm = e.lm
+    let slow = math.max(80, 20480 / bytes + 2)
+    let lean = 0.04 * math.max(-0.25, 0.5 - s.much)
+    var wish: [BANDS]i64 = [0; BANDS]
+    var a: [176]f32 = [0.0; 176]
+    let sum = fn(x: ^f32, n: i64, by: f32) -> f32 {
+        var s = 0.0 as f32
+        loop i in 0..n { s += math.abs(x[i]) }
+        return s + by * s
+    }
+    loop i in 0..end {
+        let wide = celt.EDGES[i + 1] - celt.EDGES[i]
+        let n = wide << lm
+        let x = ^e.shapes[s.channel * MOST + (celt.EDGES[i] << lm)]
+        mem.copy_bytes(^a[0] as ^u8, x as ^u8, n * 4)
+        // The smaller the sum the more lies in a few lines.
+        var least = sum(^a[0], n, if short { lm as f32 * lean } else { 0.0 as f32 })
+        var best = 0
+        if short && wide > 1 {
+            var b = a
+            celt.paired(^b[0], n >> lm, 1 << lm)
+            let v = sum(^b[0], n, (lm + 1) as f32 * lean)
+            if v < least {
+                least = v
+                best = -1
+            }
+        }
+        loop k in 0..(if short || wide == 1 { lm } else { lm + 1 }) {
+            celt.paired(^a[0], n >> k, 1 << k)
+            let v = sum(^a[0], n, (if short { lm - k - 1 } else { k + 1 }) as f32 * lean)
+            if v < least {
+                least = v
+                best = k + 1
+            }
+        }
+        wish[i] = if short { 2 * best } else { -2 * best }
+        if wide == 1 && (wish[i] == 0 || wish[i] == -2 * lm) { wish[i] -= 1 }
+    }
+    var ways: [2][BANDS][2]i64 = [[[0; 2]; BANDS]; 2]
+    var costs: [2]i64 = [0, 0]
+    var ends: [2]i64 = [0, 0]
+    loop choice in 0..2 {
+        let to = [2 * celt.change_of(lm, short, choice, 0), 2 * celt.change_of(lm, short, choice, 1)]
+        var (p, q) = (matters[0] * math.abs(wish[0] - to[0]), matters[0] * math.abs(wish[0] - to[1]) + (if short { 0 } else { slow }))
+        loop i in 1..end {
+            let (stay, back) = (p, q + slow)
+            let (go, keep) = (p + slow, q)
+            ways[choice][i] = [if stay < back { 0 } else { 1 }, if go < keep { 0 } else { 1 }]
+            p = math.min(stay, back) + matters[i] * math.abs(wish[i] - to[0])
+            q = math.min(go, keep) + matters[i] * math.abs(wish[i] - to[1])
+        }
+        costs[choice] = math.min(p, q)
+        ends[choice] = if p < q { 0 } else { 1 }
+    }
+    let choice = if short && costs[1] < costs[0] { 1 } else { 0 }
+    var at = ends[choice]
+    var i = end - 1
+    loop i >= 0 {
+        own[i] = at
+        at = ways[choice][i][at]
+        i -= 1
+    }
+    return choice
+}
+
+// How much the pulses are smeared: the more a band is all alike, the less it may sound of single tones. With `also` it is
+// decided too which shape the next comb has.
+fn Encoder.smeared(e: *Encoder, end: i64, channels: i64, weight: [BANDS]i64, also: bool) -> i64 {
+    let m = &e.m
+    if (celt.EDGES[end] - celt.EDGES[end - 1]) << e.lm <= 8 { return 0 }
+    var (sum, all, high) = (0, 0, 0)
+    loop c in 0..channels {
+        loop i in 0..end {
+            let n = (celt.EDGES[i + 1] - celt.EDGES[i]) << e.lm
+            if n <= 8 { continue }
+            let x = ^e.shapes[c * MOST + (celt.EDGES[i] << e.lm)]
+            var many: [3]i64 = [0, 0, 0]
+            let by = n as f32
+            loop j in 0..n {
+                let v = x[j] * x[j] * by
+                if v < 0.25 { many[0] += 1 }
+                if v < 0.0625 { many[1] += 1 }
+                if v < 0.015625 { many[2] += 1 }
+            }
+            if i > BANDS - 4 { high += 32 * (many[1] + many[0]) / n }
+            loop k in 0..3 { if 2 * many[k] >= n { sum += weight[i] } }
+            all += weight[i]
+        }
+    }
+    if also {
+        if high > 0 { high /= channels * (4 - BANDS + end) }
+        m.high = (m.high + high) >> 1
+        high = m.high + (if m.taps == 2 { 4 } else if m.taps == 0 { -4 } else { 0 })
+        m.taps = if high > 22 { 2 } else if high > 18 { 1 } else { 0 }
+    }
+    m.calm = ((sum << 8) / math.max(all, 1) + m.calm) >> 1
+    let x = (3 * m.calm + (((3 - m.how) << 7) + 64) + 2) >> 2
+    return if x < 80 { 3 } else if x < 256 { 2 } else if x < 384 { 1 } else { 0 }
+}
+
+// Whether left and right take fewer bits than middle and side.
+fn Encoder.parted(e: *Encoder) -> bool {
+    var (apart, joined) = (TINY, TINY)
+    let n = celt.EDGES[13] << e.lm
+    loop j in 0..n {
+        let (l, r) = (e.shapes[j], e.shapes[MOST + j])
+        apart += math.abs(l) + math.abs(r)
+        joined += math.abs(l + r) + math.abs(l - r)
+    }
+    return (2 * n + (if e.lm <= 1 { 5 } else { 13 })) as f32 * 0.707107 * joined > (2 * n) as f32 * apart
+}
+
+// Whether the low bands get more bits or the high ones.
+fn Encoder.trim(e: *Encoder, log: *celt.Loud, channels: i64, end: i64, much: f32, rate: i64) -> i64 {
+    var t = if rate < 64000 { 4.0 as f32 } else if rate < 80000 { 4.0 + ((rate - 64000) >> 10) as f32 / 16.0 } else { 5.0 }
+    if channels == 2 {
+        let like = fn(e: *Encoder, i: i64) -> f32 {
+            let at = celt.EDGES[i] << e.lm
+            return celt.dot(^e.shapes[at], ^e.shapes[MOST + at], (celt.EDGES[i + 1] - celt.EDGES[i]) << e.lm)
+        }
+        var sum = 0.0 as f32
+        loop i in 0..8 { sum += like(e, i) }
+        sum = math.min(1.0, math.abs(sum / 8.0))
+        var least = sum
+        loop i in 8..e.m.cross { least = math.min(least, math.abs(like(e, i))) }
+        let x = math.log2(1.001 - sum * sum)
+        let y = math.max(0.5 * x, math.log2(1.001 - least * least))
+        t += math.max(-4.0, 0.75 * x)
+        e.m.alike = math.min(e.m.alike + 0.25, -0.5 * y)
+    }
+    var slant = 0.0 as f32
+    loop c in 0..channels { loop i in 0..end - 1 { slant += log[c][i] * (2 + 2 * i - end) as f32 } }
+    slant /= (channels * (end - 1)) as f32
+    t -= math.clamp((slant + 1.0) / 6.0, -2.0, 2.0) + 2.0 * much
+    return math.clamp(math.floor(0.5 + t) as i64, 0, 10)
+}
+
+// How many eighths of a bit a frame should have, that on the average has `base`.
+fn Encoder.wants(e: *Encoder, base: i64, channels: i64, marks: *Marks, much: f32, louder: f32, rate: i64) -> i64 {
+    let m = &e.m
+    let coded = if m.coded > 0 { m.coded } else { BANDS }
+    let cross = math.min(m.cross, coded)
+    var lines = celt.EDGES[coded] << e.lm
+    var x = base
+    if channels == 2 {
+        lines += celt.EDGES[cross] << e.lm
+        let sides = (celt.EDGES[cross] << e.lm) - cross
+        let most = 0.8 * sides as f32 / lines as f32
+        x -= math.min(most * x as f32, (math.min(m.alike, 1.0) - 0.1) * (sides << 3) as f32) as i64
+    }
+    x += marks.sum - (19 << e.lm)
+    x += ((much - 0.044) * x as f32) as i64
+    // No more than makes it as good as can be heard.
+    let deep = ((channels * (celt.EDGES[BANDS - 2] << e.lm) << 3) as f32 * marks.depth) as i64
+    x = math.min(x, math.max(deep, x >> 2))
+    if e.how.hold == Hold.Bounded { x = base + (0.67 * (x - base) as f32) as i64 }
+    if much < 0.2 { x += (louder * 0.0000031 * math.clamp(96000 - rate, 0, 32000) as f32 * x as f32) as i64 }
+    return math.min(2 * base, x)
+}
+
+// ---------------------------------------------------------------------------
+// Writing
+
+// How loud the bands are, in steps from what the last frame and the band below foretell; `alone`, from the band below only.
+// `e` gets what the reader will have, `missed` what is wrong with it. Gives back by how many steps there was no room.
+fn coarse(c: *range.Coder, want: *celt.Loud, e: *celt.Loud, missed: *celt.Loud, alone: bool, channels: i64, end: i64, lm: i64, fall: f32) -> i64 {
+    let bits = c.size * 8
+    if c.tell() + 3 <= bits { c.put_bit(alone, 3) }
+    let (again, below) = if alone { (0.0 as f32, celt.BELOW_ALONE) } else { (celt.AGAIN[lm], celt.BELOW[lm]) }
+    var before: [2]f32 = [0.0, 0.0]
+    var bad = 0
+    loop i in 0..end {
+        let (none, rarer) = celt.odds(lm, alone, i)
+        loop k in 0..channels {
+            let (x, old) = (want[k][i], math.max(-9.0, e[k][i]))
+            let f = x - again * old - before[k]
+            var q = math.floor(0.5 + f) as i64
+            // Nothing dies away faster than this.
+            let least = math.max(-28.0, e[k][i]) - fall
+            if q < 0 && x < least { q = math.min(0, q + (least - x) as i64) }
+            let wish = q
+            let left = bits - c.tell()
+            if i > 0 {
+                let rest = left - 3 * channels * (end - i)
+                if rest < 24 { q = math.min(1, q) }
+                if rest < 16 { q = math.max(-1, q) }
+            }
+            if left >= 15 { q = celt.put_step(c, q, none, rarer) } else if left >= 2 {
+                q = math.clamp(q, -1, 1)
+                c.put_pick(if q < 0 { -2 * q - 1 } else { 2 * q }, ^celt.FEW[0], 2)
+            } else if left >= 1 {
+                q = math.clamp(q, -1, 0)
+                c.put_bit(q < 0, 1)
+            } else { q = -1 }
+            missed[k][i] = f - q as f32
+            bad += math.abs(wish - q)
+            e[k][i] = again * old + before[k] + q as f32
+            before[k] += (1.0 - below) * q as f32
+        }
+    }
+    return bad
+}
+// The same, both ways, and what is shorter stays.
+fn Encoder.loudness(e: *Encoder, c: *range.Coder, want: *celt.Loud, missed: *celt.Loud, channels: i64, end: i64, bytes: i64) {
+    var far = 0.0 as f32
+    loop k in 0..channels { loop i in 0..end { far += (want[k][i] - e.now[k][i]) * (want[k][i] - e.now[k][i]) } }
+    far = math.min(200.0, far / 64.0)
+    let fall = if end > 10 { math.min(16.0, 0.125 * bytes as f32) } else { 16.0 as f32 }
+    // One that stands alone ends what a lost packet did.
+    let safe = ((c.size * 8) as f32 * e.m.drift * e.how.loss as f32 / (channels * 512) as f32) as i64
+    let start = c.*
+    var (now, wrong) = (e.now, missed.*)
+    var bytes_: [1280]u8 = [0; 1280]
+    var (bad, told, after) = (0, 0, start)
+    let both = c.tell() + 3 <= c.size * 8
+    if both {
+        bad = coarse(c, want, &now, &wrong, true, channels, end, e.lm, fall)
+        told = c.tell_eighths()
+        after = c.*
+        mem.copy_bytes(^bytes_[0], ^c.p[start.front], after.front - start.front)
+        c.* = start
+    }
+    let other = coarse(c, want, &e.now, missed, false, channels, end, e.lm, fall)
+    if both && (bad < other || (bad == other && c.tell_eighths() + safe > told)) {
+        c.* = after
+        mem.copy_bytes(^c.p[start.front], ^bytes_[0], after.front - start.front)
+        e.now = now
+        missed.* = wrong
+        e.m.drift = far
+    } else { e.m.drift = celt.AGAIN[e.lm] * celt.AGAIN[e.lm] * e.m.drift + far }
+}
+fn Encoder.corrected(e: *Encoder, missed: *celt.Loud, k: i64, i: i64, by: f32) {
+    e.now[k][i] += by
+    missed[k][i] -= by
+}
+
+// How many bytes the frame has of `room`, whose first `told` eighths of a bit are used and of which `boost` are promised.
+fn Encoder.sized(e: *Encoder, room: i64, rate: i64, wants: i64, told: i64, boost: i64, silent: bool) -> i64 {
+    let m = &e.m
+    let least = ((told + boost + 63) >> 6) + 2
+    let want = wants + told
+    var bytes = math.min(math.max(least, (want + 32) >> 6), room)
+    if silent { bytes = 2 }
+    if e.how.hold == Hold.Bounded {
+        // What is spent too much or too little is made good over the next second or so.
+        m.count = math.min(m.count + 1, 970)
+        let part = if m.count < 970 { 1.0 / (m.count + 20) as f32 } else { 0.001 as f32 }
+        let over = if silent { 0 } else { want - rate }
+        m.spare += (bytes << 6) - rate
+        m.trend += (part * ((over << (3 - e.lm)) - m.off - m.trend) as f32) as i64
+        m.off = -m.trend
+        if m.spare < 0 {
+            if !silent { bytes += -m.spare / 64 }
+            m.spare = 0
+        }
+    }
+    return math.min(bytes, room)
+}
+
+// Which band is the last, and how much of the sides is kept, at so many bits a second.
+fn reach(rate: i64) -> i64 { return if rate < 9000 { 13 } else if rate < 11000 { 17 } else if rate < 12000 { 19 } else { BANDS } }
+
+/// A packet of the next `how.frames` frames into `out`, which has room for `LARGE`: how many bytes it has.
+up fn Encoder.put(e: *Encoder, rows: []^f32, out: []u8) -> i64 {
+    let (lm, m, hold) = (e.lm, &e.m, e.how.hold)
+    let n = SHORT << lm
+    let bits = math.clamp(e.how.bits, 6000, 510000)
+    // What a frame costs before there is any sound in it is more for short ones.
+    let extra = fn(channels: i64, lm: i64) -> i64 { return (40 * channels + 20) * ((400 >> lm) - 50) }
+    var channels = e.channels
+    if channels == 2 && bits - extra(2, lm) < 18000 { channels = 1 }
+    var room = math.min(LARGE - 1, out.len - 1)
+    // In eighths of a bit.
+    let rate = bits * n / 6000
+    if hold == Hold.Even { room = math.clamp((bits * n + 192000) / 384000 - 1, 2, room) }
+    var spend = if hold == Hold.Even { room } else { rate >> 6 }
+    let equal = math.min(room * 400 << (3 - lm), bits) - extra(channels, lm)
+    let end = if e.deep { 13 } else { reach(equal) }
+    if hold == Hold.Bounded { room = math.min(room, math.max(2, (2 * rate - m.spare) >> 6)) }
+    let kind = if end <= 13 { 0 } else if end <= 17 { 1 } else if end <= 19 { 2 } else { 3 }
+    out[0] = (0x80 | kind << 5 | lm << 3 | (if channels == 2 { 4 } else { 0 })) as u8
+    let c = &e.coder
+    e.coder = range.Coder.writes(out[1..1 + room])
+
+    let side = if equal >= 32000 { 1.0 as f32 } else { math.max(0.0, 1.0 - 0.125 * (32000 - equal) as f32 / (math.max(equal, 14001) - 14000) as f32) }
+    let silent = e.take(rows, side) <= 32768.0 / 16777216.0
+    c.put_bit(silent, 15)
+    if silent {
+        if hold != Hold.Even {
+            room = 2
+            spend = 2
+            c.shrink(2)
+        }
+        c.spent += room * 8 - c.tell()
+    }
+    var total = room * 8
+
+    let (comb, step) = e.comb(room > 12 * channels && !silent, room)
+    if comb.gain == 0.0 { if c.tell() + 16 <= total { c.put_bit(false, 1) } } else {
+        c.put_bit(true, 1)
+        let octave = range.wide(comb.period + 1) - 5
+        c.put_among(octave, 6)
+        c.put_raw(comb.period + 1 - (16 << octave), 4 + octave)
+        c.put_raw(step, 3)
+        c.put_pick(comb.taps, ^celt.TAPS[0], 2)
+    }
+
+    var sudden = e.sudden()
+    if e.channels == 2 && channels == 1 { sudden.channel = 0 }
+    let choose = lm > 0 && c.tell() + 3 <= total
+    var short = choose && sudden.yes
+    var loud: celt.Loud = [[0.0; BANDS]; 2]
+    var log: celt.Loud = [[0.0; BANDS]; 2]
+    var fine: celt.Loud = [[0.0; BANDS]; 2]
+    let more = 0.5 * lm as f32
+    if short {
+        e.transform(false, channels)
+        e.measure(channels, end, more, &loud, &fine)
+    }
+    e.transform(short, channels)
+    e.measure(channels, end, 0.0, &loud, &log)
+    if !short { fine = log }
+    // How much louder it is than usual.
+    var (follow, mean) = (-10.0 as f32, 0.0 as f32)
+    loop i in 0..end {
+        follow = follow - 1.0
+        loop k in 0..channels { follow = math.max(follow, log[k][i] - (if short { more } else { 0.0 as f32 })) }
+        mean += follow
+    }
+    let louder = math.clamp(mean / end as f32 - m.level, -1.5, 3.0)
+    m.level += 0.02 * louder
+    if choose && !short && risen(&log, &e.now, channels, end) {
+        short = true
+        e.transform(true, channels)
+        e.measure(channels, end, 0.0, &loud, &log)
+        loop k in 0..channels { loop i in 0..end { fine[k][i] += more } }
+        sudden.much = 0.2
+    }
+    if choose { c.put_bit(short, 3) }
+    loop k in 0..channels {
+        loop i in 0..end {
+            let g = 1.0 / (1.0e-27 + loud[k][i])
+            loop j in celt.EDGES[i] << lm..celt.EDGES[i + 1] << lm { e.shapes[k * MOST + j] = e.lines[k * MOST + j] * g }
+        }
+    }
+
+    let marks = marked(&log, &fine, &e.now, channels, end, lm, short, hold, spend)
+    var p = celt.Plan { first: 0, end, lm, short, how: 2, change: [0; BANDS], total: 0, seed: e.state as u32, plain: false }
+    var choice = 0
+    if spend >= 15 * channels { choice = e.changes(end, short, sudden, spend, marks.matters, &p.change) } else if short {
+        loop i in 0..end { p.change[i] = 1 }
+    }
+    // What was wrong last time is wrong the same way again, unless it is counted against it.
+    if channels == 1 && e.channels == 2 { loop i in 0..BANDS { e.now[0][i] = math.max(e.now[0][i], e.now[1][i]) } }
+    loop k in 0..channels { loop i in 0..end { if math.abs(log[k][i] - e.now[k][i]) < 2.0 { log[k][i] -= 0.25 * e.missed[k][i] } } }
+    var missed: celt.Loud = [[0.0; BANDS]; 2]
+    e.loudness(c, &log, &missed, channels, end, room)
+
+    var told = c.tell()
+    var odd = if short { 2 } else { 4 }
+    let chosen = lm > 0 && told + odd + 1 <= total
+    let limit = if chosen { total - 1 } else { total }
+    var (was, any) = (0, 0)
+    loop i in 0..end {
+        if told + odd <= limit {
+            c.put_bit(p.change[i] != was, odd)
+            told = c.tell()
+            was = p.change[i]
+            any |= was
+        } else { p.change[i] = was }
+        odd = if short { 4 } else { 5 }
+    }
+    if chosen && celt.change_of(lm, short, 0, any) != celt.change_of(lm, short, 1, any) { c.put_bit(choice == 1, 1) } else { choice = 0 }
+    loop i in 0..end { p.change[i] = celt.change_of(lm, short, choice, p.change[i]) }
+    if c.tell() + 4 <= total {
+        m.how = if short || room < 10 * channels { 2 } else { e.smeared(end, channels, marks.weight, comb.gain > 0.0) }
+        c.put_pick(m.how, ^celt.SPREADS[0], 5)
+        p.how = m.how
+    }
+
+    let cap = celt.caps(lm, channels)
+    var given: [BANDS]i64 = [0; BANDS]
+    var likely = 6
+    total <<= 3
+    var boost = 0
+    told = c.tell_eighths()
+    loop i in 0..end {
+        let width = channels * (celt.EDGES[i + 1] - celt.EDGES[i]) << lm
+        let size = math.min(width << 3, math.max(48, width))
+        var (o, j) = (likely, 0)
+        loop told + (o << 3) < total - boost && given[i] < cap[i] {
+            let set = j < marks.steps[i]
+            c.put_bit(set, o)
+            told = c.tell_eighths()
+            if !set { break }
+            given[i] += size
+            boost += size
+            o = 1
+            j += 1
+        }
+        if j > 0 { likely = math.max(2, likely - 1) }
+    }
+    var s = celt.Share { shape: [0; BANDS], fine: [0; BANDS], late: [false; BANDS], coded: 0, cross: 0, dual: false, over: 0 }
+    if channels == 2 {
+        s.dual = lm > 0 && e.parted()
+        let limits = [1, 2, 3, 4, 5, 6, 7, 8, 16, 24, 36, 44, 50, 56, 62, 67, 72, 79, 88, 106, 134]
+        let slack = [1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 3, 3, 4, 5, 6, 8, 8]
+        m.cross = math.min(end, settled(equal / 1000, limits[..], slack[..], m.cross))
+        s.cross = m.cross
+    }
+    var trim = 5
+    if told + 48 <= total - boost {
+        trim = e.trim(&log, channels, end, sudden.much, equal)
+        c.put_pick(trim, ^celt.TRIMS[0], 7)
+        told = c.tell_eighths()
+    }
+    if hold != Hold.Even {
+        room = math.min(room, 1275 >> (3 - lm))
+        var base = rate - ((40 * channels + 20) << 3)
+        if hold == Hold.Bounded { base += m.off >> (3 - lm) }
+        room = e.sized(room, rate, e.wants(base, channels, &marks, sudden.much, louder, equal), told, boost, silent)
+        c.shrink(room)
+    }
+
+    var left = (room * 8 << 3) - c.tell_eighths() - 1
+    let keep = if short && lm >= 2 && left >= (lm + 2) << 3 { 8 } else { 0 }
+    left -= keep
+    celt.share[true](c, &s, 0, end, given, cap, trim, left, channels, lm, m.coded, end - 1)
+    if channels == 2 { m.cross = s.cross }
+    m.coded = if m.coded > 0 { math.clamp(s.coded, m.coded - 1, m.coded + 1) } else { s.coded }
+    loop i in 0..end {
+        let f = s.fine[i]
+        if f <= 0 { continue }
+        loop k in 0..channels {
+            let q = math.clamp(math.floor((missed[k][i] + 0.5) * (1 << f) as f32) as i64, 0, (1 << f) - 1)
+            c.put_raw(q, f)
+            e.corrected(&missed, k, i, celt.finer(q, f))
+        }
+    }
+    var masks: [BANDS][2]i64 = [[0; 2]; BANDS]
+    p.total = (room * 8 << 3) - keep
+    e.bands.c = c
+    celt.bands[true](&e.bands, &p, &s, ^e.shapes[0], if channels == 2 { ^e.shapes[MOST] } else { 0 as ^f32 }, ^masks[0], ^loud[0][0], true)
+    if keep > 0 { c.put_raw(if m.sudden < 2 { 1 } else { 0 }, 1) }
+    // What bits are left halve what is wrong with the loudness.
+    var rest = room * 8 - c.tell()
+    loop late in [false, true][..] {
+        loop i in 0..end {
+            if rest < channels { break }
+            if s.fine[i] >= 8 || s.late[i] != late { continue }
+            loop k in 0..channels {
+                let q = if missed[k][i] < 0.0 { 0 } else { 1 }
+                c.put_raw(q, 1)
+                e.corrected(&missed, k, i, (q as f32 - 0.5) / (2 << s.fine[i]) as f32)
+                rest -= 1
+            }
+        }
+    }
+
+    e.missed = [[0.0; BANDS]; 2]
+    loop k in 0..channels {
+        loop i in 0..BANDS {
+            if i < end { e.missed[k][i] = math.clamp(missed[k][i], -0.5, 0.5) } else { e.now[k][i] = 0.0 }
+            if silent { e.now[k][i] = celt.QUIET }
+        }
+    }
+    if channels == 1 { e.now[1] = e.now[0] }
+    m.comb = comb
+    m.sudden = if short || !choose { m.sudden + 1 } else { 0 }
+    c.finish()
+    assert(!c.broken)
+    e.state = c.rng
+    return room + 1
+}
+/// For `talk`: the same of one row.
+up fn Encoder.encode(e: *Encoder, row: []f32, out: []u8) -> i64 {
+    assert(e.channels == 1 && row.len == e.how.frames)
+    return e.put([row.ptr][..], out)
+}
+
+// ---------------------------------------------------------------------------
+// Files
+
+up type Save = {
+    /// Any other than 48000 is made into that, which is all that Opus has.
+    rate: i64,
+    layout: block.Layout,
+    /// How many bits a second has, for all channels; 0 for 48000 a channel.
+    bits: i64 = 0,
+    hold: Hold = Hold.Free,
+    /// Its places are counted in frames of `rate`.
+    repeat: ?codec.Repeat = null,
+    /// Written when the file is begun, but for the pictures, which are left out.
+    tags: ?*codec.Tags = null,
+    /// The number of the stream. Files that are to be put one after the other into one need different ones.
+    serial: u32 = 1,
+}
+let TAKE = 512
+/// A `codec.Writer` of an Opus file.
+up type Out = {
+    alloc: mem.Allocator,
+    to: codec.To,
+    how: Save,
+    // One stream for each pair of channels and each single one, and which channels it has.
+    ones: [block.CHANNELS]*Encoder,
+    from: [block.CHANNELS][2]i64,
+    streams: i64,
+    pairs: i64,
+    turn: ?*resample.Converter,
+    // A row of 960 a channel, of which `have` are filled; and room for turning the rate, woven.
+    rows: ^f32,
+    have: i64,
+    woven: ^f32,
+    // The page that is being filled; where in the file it goes; and how many frames are given and written.
+    lengths: vec.Vec[u8],
+    body: vec.Vec[u8],
+    at: i64,
+    number: i64,
+    since: i64,
+    given: i64,
+    time: i64,
+}
+// How the streams of 3 to 8 channels lie: which of all their channels each of the file's is.
+let LIES: [48]u8 = [
+    0, 2, 1, 0, 0, 0, 0, 0, 0, 1, 2, 3, 0, 0, 0, 0, 0, 4, 1, 2, 3, 0, 0, 0, 0, 4, 1, 2, 3, 5, 0, 0, 0, 4, 1, 2, 3, 5, 6, 0, 0, 6,
+    1, 2, 3, 4, 5, 7,
+]
+
+fn Out.page(o: *Out, time: i64, kind: u8) -> void ! block.Err {
+    var b = vec.Vec.new[u8](o.alloc)
+    defer b.free()
+    ogg.page_of(o.alloc, o.lengths.slice(), o.body.slice(), o.how.serial, o.number, time, kind, &b)
+    try o.to.put(o.at, b.slice())
+    o.at += b.len
+    o.number += 1
+    o.lengths.clear()
+    o.body.clear()
+    return ok()
+}
+// A packet of the head, on pages of its own.
+fn Out.head(o: *Out, b: []u8, first: u8) -> void ! block.Err {
+    var (at, kind) = (0, first)
+    loop {
+        loop o.lengths.len < 255 && at <= b.len {
+            let n = math.min(255, b.len - at)
+            o.lengths.push(n as u8)
+            o.body.extend(b[at..at + n])
+            at += 255
+        }
+        let done = at > b.len
+        try o.page(if done { 0 } else { -1 }, kind)
+        if done { return ok() }
+        kind = 1
+    }
+}
+fn Out.begin(o: *Out) -> void ! block.Err {
+    let channels = o.how.layout.channels
+    var h: [21 + block.CHANNELS]u8 = [0; 21 + block.CHANNELS]
+    mem.copy_bytes(^h[0], ^"OpusHead"[0], 8)
+    h[8] = 1
+    h[9] = channels as u8
+    h[10] = DELAY as u8
+    loop i in 0..4 { h[12 + i] = ((o.how.rate >> (8 * i)) & 0xFF) as u8 }
+    var long = 19
+    if channels > 2 {
+        h[18] = if o.pairs > 0 { 1 } else { 255 }
+        h[19] = o.streams as u8
+        h[20] = o.pairs as u8
+        loop c in 0..channels { h[21 + c] = if o.pairs > 0 { LIES[(channels - 3) * 8 + c] } else { c as u8 } }
+        long = 21 + channels
+    }
+    try o.head(h[0..long], 2)
+    var b = codec.Bytes.new(o.alloc)
+    defer b.drop()
+    try b.put(0, ^"OpusTags"[..])
+    // Who reads it counts in frames of 48000 a second.
+    var again: ?codec.Repeat = null
+    let told = o.how.repeat
+    if told != null {
+        var r = told
+        r.from = (told.from * RATE + o.how.rate / 2) / o.how.rate
+        r.to = (told.to * RATE + o.how.rate / 2) / o.how.rate
+        again = r
+    }
+    flac_write.comments(o.alloc, o.how.tags, again, &b)
+    return o.head(b.all(), 0)
+}
+
+up fn Out.free(o: *Out) {
+    let c = o.how.layout.channels
+    loop i in 0..o.streams { o.ones[i].free() }
+    let t = o.turn
+    if t != null {
+        t.free()
+        mem.destroy(o.alloc, t)
+    }
+    mem.free_array[f32](o.alloc, o.rows, c * MOST)
+    mem.free_array[f32](o.alloc, o.woven, 2 * c * TAKE)
+    o.lengths.free()
+    o.body.free()
+    o.to.free()
+    mem.destroy(o.alloc, o)
+}
+/// `to` belongs to it from here on. `Err.Unsupported` for more than 16 channels, or a rate below 1500 or above 1000000.
+up fn write_to(alloc: mem.Allocator, to: codec.To, how: Save) -> *Out ! block.Err {
+    let c = how.layout.channels
+    if c < 1 || c > block.CHANNELS || how.rate < 1500 || how.rate > 1000000 {
+        to.free()
+        return err(block.Err.Unsupported)
+    }
+    // Speakers that are not the usual ones have no place in such a file: then each channel goes for itself.
+    let usual = c <= 8 && how.layout == block.Layout.of(c)
+    let pairs = if c == 2 { 1 } else if c < 3 || !usual { 0 } else if c == 8 { 3 } else { (c - 1) / 2 }
+    let deep = usual && c >= 6
+    let o = mem.create[Out](alloc)
+    let first = Encoder.new(alloc, if pairs > 0 { 2 } else { 1 }, Setup { })
+    o.* = Out {
+        alloc, to, how, ones: [first; block.CHANNELS], from: [[0; 2]; block.CHANNELS], streams: c - pairs, pairs, turn: null,
+        rows: mem.alloc_array[f32](alloc, c * MOST), have: 0, woven: mem.alloc_array[f32](alloc, 2 * c * TAKE),
+        lengths: vec.Vec.new[u8](alloc), body: vec.Vec.new[u8](alloc), at: 0, number: 0, since: 0, given: 0, time: 0,
+    }
+    if how.rate != RATE {
+        let t = mem.create[resample.Converter](alloc)
+        t.* = resample.Converter.new(alloc, how.rate, RATE, c)
+        o.turn = t
+    }
+    // A pair gets twice as much as a single channel, and that of the effects an eighth.
+    let bits = if how.bits > 0 { how.bits } else { 48000 * c }
+    let all = 8 * c - (if deep { 7 } else { 0 })
+    let order = ogg.order(if usual { c } else { 1 })
+    loop s in 0..o.streams {
+        if s > 0 { o.ones[s] = Encoder.new(alloc, if s < pairs { 2 } else { 1 }, Setup { }) }
+        let one = o.ones[s]
+        one.deep = deep && s == o.streams - 1
+        one.how = Setup { bits: bits * (if one.deep { 1 } else { 8 * one.channels }) / all, hold: how.hold }
+        loop k in 0..one.channels {
+            let which = if s < pairs { 2 * s + k } else { pairs + s }
+            loop x in 0..c { if (if c > 2 && usual { LIES[(c - 3) * 8 + x] as i64 } else { x }) == which { o.from[s][k] = order[x] } }
+        }
+    }
+    o.begin() catch |e| {
+        o.free()
+        return err(e)
+    }
+    return ok(o)
+}
+/// A new file at `path`.
+up fn create(alloc: mem.Allocator, path: str, how: Save) -> *Out ! block.Err { return write_to(alloc, try codec.new_file(alloc, path), how) }
+
+// Writes the frames there are.
+fn Out.piece(o: *Out) -> void ! block.Err {
+    var b: [(LARGE + 2) * block.CHANNELS]u8 = [0; (LARGE + 2) * block.CHANNELS]
+    var n = 0
+    loop s in 0..o.streams {
+        let rows = [^o.rows[o.from[s][0] * MOST], ^o.rows[o.from[s][1] * MOST]]
+        // All but the last say how long they are.
+        let told = s < o.streams - 1
+        let room = if told { 2 } else { 0 }
+        let long = o.ones[s].put(rows[0..o.ones[s].channels], b[n + room..n + room + LARGE])
+        if !told {
+            n += long
+            continue
+        }
+        b[n] = b[n + 2]
+        let x = long - 1
+        if x < 252 {
+            b[n + 1] = x as u8
+            mem.move_bytes(^b[n + 2], ^b[n + 3], x)
+            n += long + 1
+        } else {
+            b[n + 1] = (252 + (x & 3)) as u8
+            b[n + 2] = ((x - 252) >> 2) as u8
+            n += long + 2
+        }
+    }
+    // A page is about a second long.
+    if o.lengths.len + n / 255 + 1 > 255 || o.time - o.since >= RATE {
+        try o.page(o.time, 0)
+        o.since = o.time
+    }
+    loop _ in 0..n / 255 { o.lengths.push(255) }
+    o.lengths.push((n % 255) as u8)
+    o.body.extend(b[0..n])
+    o.time += MOST
+    o.have = 0
+    return ok()
+}
+fn Out.turned(o: *Out, from: []f32) -> void ! block.Err {
+    let c = o.how.layout.channels
+    let t = o.turn
+    if t == null { return ok() }
+    let out = ^o.woven[c * TAKE]
+    var at = 0
+    loop {
+        let (took, made) = t.run(from[at * c..], out[0..math.min(TAKE, MOST - o.have) * c])
+        at += took
+        loop k in 0..c { loop i in 0..made { o.rows[k * MOST + o.have + i] = out[i * c + k] } }
+        o.have += made
+        o.given += made
+        if o.have == MOST { try o.piece() } else if made == 0 && at * c == from.len { return ok() }
+    }
+}
+
+up fn Out.write(o: *Out, rows: []^f32, frames: i64) -> void ! block.Err {
+    let c = o.how.layout.channels
+    assert(rows.len == c)
+    var done = 0
+    loop done < frames {
+        if o.turn != null {
+            let n = math.min(frames - done, TAKE)
+            loop k in 0..c { loop i in 0..n { o.woven[i * c + k] = rows[k][done + i] } }
+            try o.turned(o.woven[0..n * c])
+            done += n
+            continue
+        }
+        let n = math.min(frames - done, MOST - o.have)
+        loop k in 0..c { mem.copy_bytes(^o.rows[k * MOST + o.have] as ^u8, ^rows[k][done] as ^u8, n * 4) }
+        o.have += n
+        o.given += n
+        done += n
+        if o.have == MOST { try o.piece() }
+    }
+    return ok()
+}
+up fn Out.finish(o: *Out) -> void ! block.Err {
+    let t = o.turn
+    if t != null {
+        t.end()
+        try o.turned(o.woven[0..0])
+    }
+    loop o.time < o.given + DELAY {
+        // What came last goes on backwards and fades: an end cut off would be heard before it.
+        loop k in 0..o.how.layout.channels {
+            let x = ^o.rows[k * MOST]
+            loop i in o.have..MOST {
+                let j = 2 * o.have - 1 - i
+                x[i] = if j >= 0 { x[j] * (MOST - i) as f32 / (MOST - o.have) as f32 } else { 0.0 }
+            }
+        }
+        try o.piece()
+    }
+    return o.page(o.given + DELAY, 4)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+// A tone, another in each channel.
+test fn tone(c: i64, i: i64, rate: i64) -> f32 { return 0.25 * math.sin(math.TAU * (300 + 170 * c) as f64 * i as f64 / rate as f64) as f32 }
+// How far below `x` the difference between it and `y` lies, in dB.
+test fn below(x: ^f32, y: ^f32, n: i64) -> f64 {
+    var (a, b) = (1.0e-20, 1.0e-20)
+    loop i in 0..n {
+        let d = (x[i] - y[i]) as f64
+        a += x[i] as f64 * x[i] as f64
+        b += d * d
+    }
+    return 10.0 * math.log10(a / b)
+}
+
+test "a reader ends every packet in the writer's state, and has what was written, later by DELAY" {
+    let a = &testing.alloc
+    let each = 24000
+    let room = mem.alloc_array[f32](a, 4 * each)
+    defer mem.free_array[f32](a, room, 4 * each)
+    let kinds: [9][4]i64 = [
+        // bits, how they are held, frames, and what the tone must lie above the rest: 41 dB at the most, as what takes out
+        // the still part moves it a little
+        [128000, 0, 960, 34], [64000, 1, 960, 26], [48000, 2, 960, 24], [96000, 0, 480, 26], [128000, 1, 240, 22],
+        [160000, 2, 120, 15], [510000, 0, 960, 38], [12000, 1, 960, 2], [6000, 0, 120, -20],
+    ]
+    loop kind in kinds[..] {
+        loop channels in 1..3 {
+            let n = kind[2]
+            let hold = if kind[1] == 0 { Hold.Free } else if kind[1] == 1 { Hold.Bounded } else { Hold.Even }
+            let e = Encoder.new(a, channels, Setup { bits: kind[0], hold, frames: n })
+            defer e.free()
+            let d = opus.Decoder.new(a, channels)
+            defer d.free()
+            loop c in 0..2 { loop i in 0..each { room[c * each + i] = tone(c, i, RATE) } }
+            var b: [LARGE]u8 = [0; LARGE]
+            var (at, sum, most) = (0, 0, 0)
+            loop at + n <= each {
+                let from = [^room[at], ^room[each + at]]
+                let to = [^room[2 * each + at], ^room[3 * each + at]]
+                let long = e.put(from[0..channels], b[..])
+                assert(d.decode(b[0..long], to[0..channels], n) && d.state == e.state)
+                sum += long
+                most = math.max(most, long)
+                if hold == Hold.Even { assert(long == math.max(3, (kind[0] * n + 192000) / 384000)) }
+                at += n
+            }
+            // Never more than two frames' worth at once, and in all no more than was said.
+            if hold == Hold.Bounded { assert(most <= kind[0] * n / 192000 + 2 && sum <= (kind[0] * at / 384000) * 21 / 20 + 40) }
+            loop c in 0..channels { assert(below(^room[c * each + 4800], ^room[(2 + c) * each + 4800 + DELAY], at - 4800 - DELAY) > kind[3] as f64) }
+        }
+    }
+}
+
+test "silence takes three bytes, and what is no sound does no harm" {
+    let e = Encoder.new(&testing.alloc, 1, Setup { bits: 32000 })
+    defer e.free()
+    let d = opus.Decoder.new(&testing.alloc, 1)
+    defer d.free()
+    var x: [960]f32 = [0.0; 960]
+    var y: [960]f32 = [0.0; 960]
+    var b: [LARGE]u8 = [0; LARGE]
+    loop i in 0..4 { assert(e.encode(x[..], b[..]) == 3) }
+    loop i in 0..960 { x[i] = if i % 3 == 0 { math.NAN as f32 } else if i % 3 == 1 { math.INF as f32 } else { -1.0e30 } }
+    loop i in 0..3 {
+        let long = e.encode(x[..], b[..])
+        assert(d.decode(b[0..long], [^y[0]][..], 960) && d.state == e.state)
+    }
+    loop i in 0..960 { x[i] = 0.0 }
+    var long = 0
+    loop i in 0..400 {
+        long = e.encode(x[..], b[..])
+        assert(d.decode(b[0..long], [^y[0]][..], 960) && d.state == e.state)
+    }
+    assert(long == 3 && math.abs(y[500]) < 1.0e-4)
+}
+
+test "files: any number of channels, any rate, as many frames as went in, and the words" {
+    let a = &testing.alloc
+    let frames = 21000
+    let room = mem.alloc_array[f32](a, 12 * 24000)
+    defer mem.free_array[f32](a, room, 12 * 24000)
+    loop kind in [[1, 48000], [2, 44100], [3, 48000], [5, 48000], [6, 48000], [8, 32000], [10, 48000], [2, 96000]][..] {
+        let (channels, rate) = (kind[0], kind[1])
+        var words = codec.Tags.new(a)
+        defer words.free()
+        words.add("TITLE", ^"A name"[..])
+        var bytes = codec.Bytes.new(a)
+        defer bytes.drop()
+        let layout = if channels > 8 { block.Layout { channels, mask: 0 } } else { block.Layout.of(channels) }
+        let o = write_to(a, &bytes, Save { rate, layout, bits: 96000 * channels, repeat: codec.Repeat { from: 100, to: 2000 }, tags: &words }) catch { panic("not begun") }
+        defer o.free()
+        var rows: [10][700]f32 = [[0.0; 700]; 10]
+        var give: [10]^f32 = [^rows[0][0]; 10]
+        loop c in 1..10 { give[c] = ^rows[c][0] }
+        var at = 0
+        loop at < frames {
+            let n = math.min(700, frames - at)
+            loop c in 0..channels { loop i in 0..n { rows[c][i] = tone(if channels >= 6 && channels <= 8 && c == 3 { -1 } else { c }, at + i, rate) } }
+            o.write(give[0..channels], n) catch { panic("not written") }
+            at += n
+        }
+        o.finish() catch { panic("not finished") }
+        let r = opus.open(a, codec.memory(a, bytes.all())) catch { panic("not read") }
+        defer r.free()
+        let told = r.info().frames
+        let want = (frames * RATE + rate - 1) / rate
+        assert(told != null && told == want && r.info().layout == layout)
+        let (name, again) = (r.tags().find("title"), r.info().repeat)
+        assert(name != null && name == "A name")
+        assert(again != null && again.from == (100 * RATE + rate / 2) / rate && again.to == (2000 * RATE + rate / 2) / rate)
+        var out: [10]^f32 = [^room[0]; 10]
+        loop c in 1..10 { out[c] = ^room[c * 24000] }
+        let some = math.min(want, 24000)
+        assert((r.read(out[0..channels], some) catch { 0 }) == some)
+        loop c in 0..channels {
+            let which = if channels >= 6 && channels <= 8 && c == 3 { -1 } else { c }
+            loop i in 0..24000 { room[11 * 24000 + i] = tone(which, i, RATE) }
+            assert(below(^room[11 * 24000 + 2000], ^out[c][2000], some - 2200) > (if which < 0 { 18.0 } else { 25.0 }))
+        }
+    }
+    // Nothing at all is a file too.
+    var none = codec.Bytes.new(a)
+    defer none.drop()
+    let o = write_to(a, &none, Save { rate: 48000, layout: block.STEREO }) catch { return }
+    defer o.free()
+    o.finish() catch { panic("not finished") }
+    let r = opus.open(a, codec.memory(a, none.all())) catch { panic("not read") }
+    defer r.free()
+    let told = r.info().frames
+    assert(told != null && told == 0)
+}

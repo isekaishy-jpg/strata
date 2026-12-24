@@ -1,4 +1,4 @@
-"""Generate the FLAC fixtures for tests/audio_codecs.str.
+"""Generate the FLAC fixtures for tests/audio_files.str.
 
 Two sources of FLAC files:
   * libsndfile (via soundfile): ordinary encoder output, an independent encoder.

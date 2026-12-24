@@ -1,0 +1,154 @@
+//! The synthesizers' ladder: four stages in a row, and what comes out at the end taken from what goes in. It rings, sings by
+//! itself at the end of its range, and softens what is loud.
+//!
+//!     var l = ladder.Ladder { }
+//!     l.run(row, ladder.Turn { hz: 700.0, ring: 0.6 }, rate)              // each block, wherever `hz` is by then
+
+use std.math
+
+/// Where the sound is taken out.
+up type Out: u8 =
+    /// After four stages: 24 dB an octave.
+    | Low
+    /// After two: 12 dB an octave.
+    | Soft
+    /// Only what is around `hz`, 12 dB an octave each way.
+    | Band
+    /// Only what is above, 24 dB an octave.
+    | High
+
+/// How it is turned: a plain value.
+up type Turn = {
+    /// Where the stages begin, kept between 5 Hz and 0.45 of the rate.
+    hz: f32 = 1000.0,
+    /// How much it rings: from 1.0 on it sings a tone at `hz` by itself. Up to 1.2.
+    ring: f32 = 0.0,
+    /// How hard the sound is pushed into it: at 1.0 a full one is softened a little, below it is left clean.
+    drive: f32 = 1.0,
+    /// How much of the lows, which ringing takes away, is given back: 0.0 as the first ones were, 1.0 all.
+    body: f32 = 0.5,
+    out: Out = Out.Low,
+}
+
+/// The state of one. It needs no making: `Ladder { }`.
+up type Ladder = { s: [4]f32 = [0.0; 4], g: f32 = 0.0, r: f32 = 0.0, push: f32 = 0.0, fresh: bool = true }
+
+// A curve that bends as valves do, and never gives more than 1.
+fn soft(x: f32) -> f32 {
+    let y = math.clamp(x, -3.0, 3.0)
+    return y * (27.0 + y * y) / (27.0 + 9.0 * y * y)
+}
+fn held(x: f32, low: f32, high: f32, other: f32) -> f32 { return if math.is_finite(x) { math.clamp(x, low, high) } else { other } }
+
+/// Runs a row through it in place, from where it was to `to`.
+up fn Ladder.run(l: *Ladder, row: []f32, to: Turn, rate: i64) {
+    let hz = held(to.hz, 5.0, rate as f32 * 0.45, 1000.0)
+    let t = math.tan(math.PI * hz as f64 / rate as f64) as f32
+    let (g1, r1) = (t / (1.0 + t), held(to.ring, 0.0, 1.2, 0.0) * 4.0)
+    let drive = held(to.drive, 0.001, 100.0, 1.0)
+    let push1 = drive * (1.0 + r1 * held(to.body, 0.0, 1.0, 0.0))
+    if l.fresh {
+        l.g = g1
+        l.r = r1
+        l.push = push1
+        l.fresh = false
+    }
+    let n = row.len
+    if n == 0 { return }
+    let by = 1.0 as f32 / n as f32
+    let (dg, dr, dp) = ((g1 - l.g) * by, (r1 - l.r) * by, (push1 - l.push) * by)
+    var (g, r, push) = (l.g, l.r, l.push)
+    var (a, b, c, d) = (l.s[0], l.s[1], l.s[2], l.s[3])
+    let (p, back) = (row.ptr, 1.0 / drive)
+    let (m0, m1, m2, m3, m4) = match to.out {
+        Low => (0.0 as f32, 0.0 as f32, 0.0 as f32, 0.0 as f32, 1.0 as f32)
+        Soft => (0.0, 0.0, 1.0, 0.0, 0.0)
+        Band => (0.0, 2.0, -2.0, 0.0, 0.0)
+        High => (1.0, -4.0, 6.0, -4.0, 1.0)
+    }
+    loop i in 0..n {
+        g += dg
+        r += dr
+        push += dp
+        // Each stage gives a power of `g` of what goes in, and something that is known already from the states: so what goes
+        // in, which needs the last of them, is found first.
+        let h = 1.0 - g
+        let g2 = g * g
+        let (g3, g4) = (g2 * g, g2 * g2)
+        let (ha, hb, hc, hd) = (h * a, h * b, h * c, h * d)
+        let (t2, t3, t4) = (g * ha + hb, (g2 * ha + g * hb) + hc, (g3 * ha + g2 * hb) + (g * hc + hd))
+        let u = soft((p[i] * push - r * t4) * (1.0 / (1.0 + r * g4)))
+        let (y1, y2, y3, y4) = (g * u + ha, g2 * u + t2, g3 * u + t3, g4 * u + t4)
+        a = 2.0 * y1 - a
+        b = 2.0 * y2 - b
+        c = 2.0 * y3 - c
+        d = 2.0 * y4 - d
+        p[i] = (m0 * u + m1 * y1 + m2 * y2 + m3 * y3 + m4 * y4) * back
+    }
+    l.g = g1
+    l.r = r1
+    l.push = push1
+    loop i, x in [a, b, c, d][..] { l.s[i] = if math.abs(x) < 1e-20 { 0.0 } else { x } }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+fn loud(hz: f64, to: Turn, gain: f64) -> f64 {
+    var l = Ladder { }
+    var (re, im) = (0.0, 0.0)
+    loop turn in 0..750 {
+        var row: [128]f32 = [0.0; 128]
+        loop i in 0..128 { row[i] = (math.sin(math.TAU * hz * (turn * 128 + i) as f64 / 48000.0) * gain) as f32 }
+        l.run(row[..], to, 48000)
+        if turn >= 375 {
+            loop i in 0..128 {
+                let w = math.TAU * hz * (turn * 128 + i) as f64 / 48000.0
+                re += row[i] as f64 * math.sin(w)
+                im += row[i] as f64 * math.cos(w)
+            }
+        }
+    }
+    return math.sqrt(re * re + im * im) / 24000.0 / gain
+}
+
+test "quiet and without ringing it is four stages in a row" {
+    loop hz in [100.0, 1000.0, 5000.0][..] {
+        // Each stage with the trapezoid's rule.
+        let w = math.tan(math.PI * hz / 48000.0) / math.tan(math.PI * 1000.0 / 48000.0)
+        let (one, up_) = (1.0 / math.sqrt(1.0 + w * w), w / math.sqrt(1.0 + w * w))
+        let wants = [one * one * one * one, one * one, 2.0 * one * up_, up_ * up_ * up_ * up_]
+        loop i, out in [Out.Low, Out.Soft, Out.Band, Out.High][..] {
+            assert(math.abs(loud(hz, Turn { out }, 0.001) - wants[i]) < 1e-3)
+        }
+    }
+}
+
+test "it rings at `hz`, sings by itself from 1.0 on, and never runs away" {
+    assert(loud(1000.0, Turn { ring: 0.9 }, 0.001) > 1.0 && loud(1000.0, Turn { ring: 0.9 }, 0.001) > 4.0 * loud(400.0, Turn { ring: 0.9 }, 0.001))
+    var l = Ladder { }
+    var (last, ups, peak) = (0.0 as f32, 0, 0.0 as f32)
+    loop turn in 0..750 {
+        var row: [128]f32 = [0.0; 128]
+        if turn == 0 { row[0] = 0.01 }
+        l.run(row[..], Turn { hz: 440.0, ring: 1.05 }, 48000)
+        loop x in row[..] {
+            if turn >= 375 {
+                if last < 0.0 && x >= 0.0 { ups += 1 }
+                peak = math.max(peak, math.abs(x))
+            }
+            last = x
+        }
+    }
+    // A second of it, a few tones flat as they are when they soften.
+    assert(ups > 415 && ups <= 441 && peak > 0.05 && peak < 1.5)
+    var seed: u32 = 7
+    loop turn in 0..3000 {
+        seed = seed *% 1664525 +% 1013904223
+        let r = (seed >> 8) as f32 / 16777216.0
+        var row: [128]f32 = [0.0; 128]
+        loop i in 0..128 { row[i] = if i % 11 < 5 { 4.0 } else { -4.0 } }
+        l.run(row[..], Turn { hz: math.exp2(r * 15.0), ring: 1.2 * r, drive: 1.0 }, 48000)
+        loop x in row[..] { assert(math.abs(x) < 20.0) }
+    }
+}

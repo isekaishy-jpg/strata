@@ -3942,6 +3942,9 @@ impl<'lint> Sema<'lint> {
             TypedExprKind::Local(n) => format!(
                 "`{n}` is a `{ty}`, which may be null; check it first (`if {n} == null {{ return }}`, or `if {n} != null {{ ... }}`)"
             ),
+            TypedExprKind::Global(g) if !self.globals[*g].mutable => {
+                format!("this is a `{ty}`, which may be null; check it first (`if X == null {{ return }}`)")
+            }
             _ => format!("this is a `{ty}`, which may be null; put it in a local and check it first (`if x == null {{ return }}`)"),
         };
         self.err(mod_id, span, msg)
@@ -3960,6 +3963,45 @@ impl<'lint> Sema<'lint> {
     /// a value through.
     fn narrow_levels(&self, name: &str, depth: usize) -> usize {
         self.narrowed.iter().rev().find(|n| n.name == name && n.depth == depth).map_or(0, |n| n.levels)
+    }
+
+    /// Where what a check shows of `name` is kept, and its type: a variable's scope, or the outermost for a
+    /// module-level `let`, `name` or `module.name`, which no variable in reach has the name of then. A `var` there
+    /// is not kept: any function may write it.
+    fn narrowed_at(&self, mod_id: ModuleId, name: &str, scopes: &[HashMap<String, LocalVar>]) -> Option<(usize, Ty)> {
+        let first = name.split('.').next().unwrap_or(name);
+        if let Some(depth) = scopes.iter().rposition(|s| s.contains_key(first)) {
+            return (first == name).then(|| (depth, scopes[depth][name].ty.clone()));
+        }
+        let env = &self.mod_envs[mod_id];
+        let sym = match name.split_once('.') {
+            Some((module, name)) => self.mod_envs[*env.imports.get(module)?].up_exports.get(name),
+            None => env.symbols.get(name),
+        };
+        match sym {
+            Some(Symbol::Global(gid, ty)) if !self.globals[*gid].mutable => Some((0, ty.clone())),
+            _ => None,
+        }
+    }
+
+    /// Whether a check has shown the variable or module-level `let` `name` to hold a value.
+    fn is_narrowed(&self, mod_id: ModuleId, name: &str, scopes: &[HashMap<String, LocalVar>]) -> bool {
+        !self.narrowed.is_empty()
+            && self.narrowed_at(mod_id, name, scopes).is_some_and(|(depth, _)| self.narrow_levels(name, depth) > 0)
+    }
+
+    /// `te`, which reads the variable or module-level `let` `name`, as the value it is known to hold.
+    fn as_narrowed(&self, mod_id: ModuleId, name: &str, mut te: TypedExpr, scopes: &[HashMap<String, LocalVar>]) -> TypedExpr {
+        if self.no_narrowing || self.narrowed.is_empty() || !matches!(te.ty, Ty::Optional(_)) {
+            return te;
+        }
+        let Some((depth, _)) = self.narrowed_at(mod_id, name, scopes) else { return te };
+        for _ in 0..self.narrow_levels(name, depth) {
+            if let Ty::Optional(inner) = te.ty.clone() {
+                te = TypedExpr { ty: *inner, kind: TypedExprKind::OptValue(Box::new(te)) };
+            }
+        }
+        te
     }
 
     /// How many levels each variable declared in a scope below `outer` is known to hold a
@@ -3994,13 +4036,14 @@ impl<'lint> Sema<'lint> {
     fn narrowing_facts(cond: &Expr, when: bool, out: &mut Vec<String>) {
         match &cond.kind {
             ExprKind::Binary { op: op @ (BinaryOp::Eq | BinaryOp::Ne), left, right, .. } => {
-                let name = match (&left.kind, &right.kind) {
-                    (ExprKind::Ident(n), ExprKind::Null) | (ExprKind::Null, ExprKind::Ident(n)) => n,
+                let of = match (&left.kind, &right.kind) {
+                    (_, ExprKind::Null) => left,
+                    (ExprKind::Null, _) => right,
                     _ => return,
                 };
                 // `x != null` holds when true, `x == null` when false.
                 if (*op == BinaryOp::Ne) == when {
-                    out.push(name.clone());
+                    out.extend(name_checked(of));
                 }
             }
             ExprKind::Unary { op: UnaryOp::Not, expr } => Self::narrowing_facts(expr, !when, out),
@@ -4027,7 +4070,7 @@ impl<'lint> Sema<'lint> {
     }
 
     /// Add what `cond` shows when it is `when`; gives the length to truncate back to.
-    fn assume(&mut self, cond: &Expr, when: bool, scopes: &[HashMap<String, LocalVar>]) -> usize {
+    fn assume(&mut self, mod_id: ModuleId, cond: &Expr, when: bool, scopes: &[HashMap<String, LocalVar>]) -> usize {
         let mark = self.narrowed.len();
         let mut names = Vec::new();
         Self::narrowing_facts(cond, when, &mut names);
@@ -4035,9 +4078,8 @@ impl<'lint> Sema<'lint> {
             if self.addr_taken.contains(&name) {
                 continue;
             }
-            let Some(depth) = scopes.iter().rposition(|s| s.contains_key(&name)) else { continue };
+            let Some((depth, mut ty)) = self.narrowed_at(mod_id, &name, scopes) else { continue };
             let levels = self.narrow_levels(&name, depth);
-            let mut ty = scopes[depth][&name].ty.clone();
             for _ in 0..levels {
                 if let Ty::Optional(inner) = ty {
                     ty = *inner;
@@ -4704,7 +4746,7 @@ impl<'lint> Sema<'lint> {
                 // One the type parameters rule out only has its names looked up.
                 let always = self.settled(mod_id, cond, &tc, scopes, type_subst);
                 let before: Vec<usize> = self.narrowed.iter().map(|n| n.levels).collect();
-                let mark = self.assume(cond, true, scopes);
+                let mark = self.assume(mod_id, cond, true, scopes);
                 let tb = match always {
                     Some(false) => self.untaken_block(mod_id, then_block, scopes, type_subst).map(|()| TypedBlock::made(Vec::new())),
                     _ => self.check_block(mod_id, then_block, scopes, ret_ty, type_subst, in_loop),
@@ -4716,7 +4758,7 @@ impl<'lint> Sema<'lint> {
                 for (n, &l) in self.narrowed.iter_mut().zip(&before) {
                     n.levels = l;
                 }
-                let mark = self.assume(cond, false, scopes);
+                let mark = self.assume(mod_id, cond, false, scopes);
                 let (eb, else_exit) = match else_branch {
                     None => (Ok(None), self.known_levels(scopes.len())),
                     Some(b) if always == Some(true) => (self.untaken_else(mod_id, b, scopes, type_subst).map(|()| None), HashMap::default()),
@@ -4924,7 +4966,7 @@ impl<'lint> Sema<'lint> {
                 self.loop_labels.push(label.clone());
                 self.loop_broken.push(false);
                 let mark = match cond {
-                    Some(c) => self.assume(c, true, scopes),
+                    Some(c) => self.assume(mod_id, c, true, scopes),
                     None => self.narrowed.len(),
                 };
                 let tb_res = self.check_block(mod_id, body, scopes, ret_ty, type_subst, true);
@@ -5181,18 +5223,24 @@ impl<'lint> Sema<'lint> {
                 return Ok(self.prechecked.swap_remove(i).1);
             }
         }
-        // Where a `?T` is expected, a number, a tuple, an array, a negation or an operator (none of which can
+        // Where a `?T` is expected (or a `??T`), a number, a tuple, an array or an operator (none of which can
         // make a `?T`) is read as the `T`, and a function named as a value is made the `T` it
         // is wrapped into (a foreign convention's thunk); the `?T` holding it follows below.
-        let hint = match expected {
-            Some(Ty::Optional(inner))
-                if (matches!(**inner, Ty::Fn { .. }) && !matches!(expr.kind, ExprKind::Null))
+        let held = expected.map(|mut t| {
+            while let Ty::Optional(inner) = t {
+                t = inner;
+            }
+            t
+        });
+        let hint = match held {
+            Some(held)
+                if (matches!(held, Ty::Fn { .. }) && !matches!(expr.kind, ExprKind::Null))
                     || matches!(expr.kind, ExprKind::Int(_) | ExprKind::UInt(_) | ExprKind::Float(_) | ExprKind::Str(_))
                     || matches!(expr.kind, ExprKind::TupleLit(_) | ExprKind::ArrayLit(_) | ExprKind::ArrayRepeat { .. })
-                    || (inner.is_numeric() && self.takes_its_type(mod_id, expr, scopes))
-                    || matches!(expr.kind, ExprKind::Unary { op: UnaryOp::Neg, .. } | ExprKind::Binary { .. }) =>
+                    || (held.is_numeric() && self.takes_its_type(mod_id, expr, scopes))
+                    || matches!(expr.kind, ExprKind::Unary { .. } | ExprKind::Binary { .. }) =>
             {
-                Some(&**inner)
+                Some(held)
             }
             _ => expected,
         };
@@ -5224,24 +5272,22 @@ impl<'lint> Sema<'lint> {
         if let Some(lint) = self.snode_lint {
             lint.typed(mod_id, expr.span, &te.ty);
         }
-        // A `T` is accepted where a `?T` is expected: the `?T` holding it.
-        if let Some(exp @ Ty::Optional(_)) = expected {
-            return Ok(Self::wrap_optional(te, exp));
-        }
-        if let Some(Ty::Interface(iid)) = expected
-            && let Ty::Ptr(inner) = te.ty.clone() {
-                let method_fn_ids =
-                    self.resolve_interface_impl(mod_id, expr.span, &inner, *iid)?;
-                return Ok(TypedExpr {
+        // The address of what has an interface's functions is accepted where the interface is expected.
+        let te = match (held, &te.ty) {
+            (Some(Ty::Interface(iid)), Ty::Ptr(of)) => {
+                let method_fn_ids = self.resolve_interface_impl(mod_id, expr.span, &of.clone(), *iid)?;
+                TypedExpr {
                     ty: Ty::Interface(*iid),
-                    kind: TypedExprKind::MakeInterface {
-                        data_ptr: Box::new(te),
-                        iface_id: *iid,
-                        method_fn_ids,
-                    },
-                });
+                    kind: TypedExprKind::MakeInterface { data_ptr: Box::new(te), iface_id: *iid, method_fn_ids },
+                }
             }
-        Ok(te)
+            _ => te,
+        };
+        // A `T` is accepted where a `?T` is expected: the `?T` holding it.
+        Ok(match expected {
+            Some(exp @ Ty::Optional(_)) => Self::wrap_optional(te, exp),
+            _ => te,
+        })
     }
 
     /// An index or an end of a slice, which may be of any integer type: a number is an `i64`, and a `match`
@@ -5591,18 +5637,9 @@ impl<'lint> Sema<'lint> {
             }
             ExprKind::Ident(name) => {
                 if let Some(lty) = Self::mark_var_used(scopes, name) {
-                    let mut te = TypedExpr { ty: lty, kind: TypedExprKind::Local(name.clone()) };
+                    let te = TypedExpr { ty: lty, kind: TypedExprKind::Local(name.clone()) };
                     // A `?T` known to hold a value is that value.
-                    if !self.no_narrowing
-                        && let Some(depth) = scopes.iter().rposition(|s| s.contains_key(name))
-                    {
-                        for _ in 0..self.narrow_levels(name, depth) {
-                            if let Ty::Optional(inner) = te.ty.clone() {
-                                te = TypedExpr { ty: *inner, kind: TypedExprKind::OptValue(Box::new(te)) };
-                            }
-                        }
-                    }
-                    return Ok(te);
+                    return Ok(self.as_narrowed(mod_id, name, te, scopes));
                 }
                 // A value generic parameter is its value in this instance.
                 if let Some(Ty::Value(v, vty)) = type_subst.get(name) {
@@ -5622,7 +5659,10 @@ impl<'lint> Sema<'lint> {
                     }
                 };
                 match sym {
-                    Symbol::Global(gid, ty) => self.global_value(mod_id, expr.span, name, gid, ty, expected),
+                    Symbol::Global(gid, ty) => {
+                        let te = self.global_value(mod_id, expr.span, name, gid, ty, expected)?;
+                        Ok(self.as_narrowed(mod_id, name, te, scopes))
+                    }
                     Symbol::Fn(fid) => Ok(self.fn_value(fid, expected)),
                     Symbol::Extern(eid) => Ok(self.extern_value(eid)),
                     sym @ Symbol::GenericFn { .. } => self.named_fn_value(mod_id, sym, name, None, expected, type_subst, expr.span),
@@ -5706,9 +5746,8 @@ impl<'lint> Sema<'lint> {
                             });
                         }
                         // A `?T` variable that a check has narrowed holds a value here.
-                        if let ExprKind::Ident(name) = &other.kind
-                            && let Some(depth) = scopes.iter().rposition(|sc| sc.contains_key(name))
-                            && self.narrow_levels(name, depth) > 0
+                        if let Some(name) = name_checked(other)
+                            && self.is_narrowed(mod_id, &name, scopes)
                         {
                             return Err(self.err(
                                 mod_id,
@@ -5768,7 +5807,7 @@ impl<'lint> Sema<'lint> {
                         self.untaken_expr(mod_id, right, scopes, type_subst)?;
                         return Ok(TypedExpr { ty: Ty::Bool, kind: TypedExprKind::Bool(*op == BinaryOp::Or) });
                     }
-                    let mark = self.assume(left, *op == BinaryOp::And, scopes);
+                    let mark = self.assume(mod_id, left, *op == BinaryOp::And, scopes);
                     let tr = self.check_expr(mod_id, right, Some(&tl.ty), scopes, ret_ty, type_subst);
                     self.narrowed.truncate(mark);
                     (tl, tr?)
@@ -6311,7 +6350,9 @@ impl<'lint> Sema<'lint> {
                             let sym = self.lookup_up_export(mod_id, target_mod, name, expr.span)?;
                             match sym {
                                 Symbol::Global(gid, gty) => {
-                                    return self.global_value(mod_id, expr.span, &format!("{bname}.{name}"), gid, gty, expected);
+                                    let path = format!("{bname}.{name}");
+                                    let te = self.global_value(mod_id, expr.span, &path, gid, gty, expected)?;
+                                    return Ok(self.as_narrowed(mod_id, &path, te, scopes));
                                 }
                                 Symbol::Fn(fid) => {
                                     return Ok(self.fn_value(fid, expected));
@@ -7029,7 +7070,7 @@ impl<'lint> Sema<'lint> {
                     self.untaken_expr(mod_id, other, scopes, type_subst)?;
                     // The first side's type is offered to a number or a `null` in the other, as ever.
                     let first = if taken || expected.is_some() { None } else { self.would_be(mod_id, other, scopes, ret_ty, type_subst) };
-                    let mark = self.assume(cond, taken, scopes);
+                    let mark = self.assume(mod_id, cond, taken, scopes);
                     let as_first = first.and_then(|ty| {
                         let warned = self.warnings.len();
                         let read = self.try_reading(scopes, |sema, scopes| sema.check_expr(mod_id, it, Some(&ty), scopes, ret_ty, type_subst));
@@ -7045,11 +7086,11 @@ impl<'lint> Sema<'lint> {
                     self.narrowed.truncate(mark);
                     return it;
                 }
-                let mark = self.assume(cond, true, scopes);
+                let mark = self.assume(mod_id, cond, true, scopes);
                 let tt = self.check_expr(mod_id, then_expr, expected, scopes, ret_ty, type_subst);
                 self.narrowed.truncate(mark);
                 let tt = tt?;
-                let mark = self.assume(cond, false, scopes);
+                let mark = self.assume(mod_id, cond, false, scopes);
                 let te = self.check_expr(mod_id, else_expr, Some(&tt.ty), scopes, ret_ty, type_subst);
                 self.narrowed.truncate(mark);
                 let te = te?;
@@ -7310,8 +7351,9 @@ impl<'lint> Sema<'lint> {
         match &callee.kind {
             // Direct call: `foo(a, b)` or `foo[T](a, b)`, OR indirect call on local fn variable `f(a, b)`
             ExprKind::Ident(name) => {
-                // A local holding a function, as narrowed: a `?fn` must be checked first.
-                if scopes.iter().any(|s| s.contains_key(name)) {
+                // A local holding a function, as narrowed: a `?fn` must be checked first. So is a module-level
+                // `let` that a check has shown to hold one.
+                if scopes.iter().any(|s| s.contains_key(name)) || self.is_narrowed(mod_id, name, scopes) {
                     let local = self.check_expr(mod_id, callee, None, scopes, ret_ty, type_subst)?;
                     let local = self.unchecked_use(mod_id, callee.span, local)?;
                     if let Ty::Fn { params, ret, variadic, .. } = local.ty.clone() {
@@ -7343,6 +7385,16 @@ impl<'lint> Sema<'lint> {
                 if let ExprKind::Ident(m_alias) = &base.kind
                     && Self::lookup_var(scopes, m_alias).is_none() {
                         if let Some(&target_mod) = self.mod_envs[mod_id].imports.get(m_alias) {
+                            if self.is_narrowed(mod_id, &format!("{m_alias}.{name}"), scopes) {
+                                let held = self.check_expr(mod_id, callee, None, scopes, ret_ty, type_subst)?;
+                                if let Ty::Fn { params, ret, variadic, .. } = held.ty.clone() {
+                                    self.no_type_args(mod_id, type_args)?;
+                                    let args = self.check_fn_value_args(
+                                        mod_id, &params, variadic, args, scopes, ret_ty, type_subst, span,
+                                    )?;
+                                    return Ok(TypedExpr { ty: *ret, kind: TypedExprKind::CallIndirect { callee: Box::new(held), args } });
+                                }
+                            }
                             let sym = self.lookup_up_export(mod_id, target_mod, name, callee.span)?;
                             return self.finish_symbol_call(
                                 mod_id,
@@ -8786,8 +8838,9 @@ impl<'lint> Sema<'lint> {
                     kind: TypedExprKind::CallIndirect { callee: Box::new(TypedExpr { ty: gty, kind: TypedExprKind::Global(gid) }), args: typed_args },
                 })
             }
-            Symbol::Global(_, gty) if matches!(gty.base(), Ty::Optional(inner) if matches!(inner.base(), Ty::Fn { .. })) => {
-                Err(self.err(mod_id, span, "this may hold no function: it is a `?fn`; take it into a `let` and check that for `null` before calling it"))
+            Symbol::Global(gid, gty) if matches!(gty.base(), Ty::Optional(inner) if matches!(inner.base(), Ty::Fn { .. })) => {
+                let check = if self.globals[gid].mutable { "take it into a `let` and check that" } else { "check it" };
+                Err(self.err(mod_id, span, format!("this may hold no function: it is a `?fn`; {check} for `null` before calling it")))
             }
             _ => Err(self.err(mod_id, span, "symbol is not a function")),
         }
@@ -9509,6 +9562,18 @@ fn at_its_place(e: TypedExpr) -> TypedExpr {
     let ty = e.ty.clone();
     let there = TypedExpr { ty: Ty::Ptr(Box::new(ty.clone())), kind: TypedExprKind::AddrOf(Box::new(e)) };
     TypedExpr { ty, kind: TypedExprKind::Deref(Box::new(there)) }
+}
+
+/// What a check of `e` against `null` may be kept of: `x`, or `module.NAME`, as written.
+fn name_checked(e: &Expr) -> Option<String> {
+    match &e.kind {
+        ExprKind::Ident(n) => Some(n.clone()),
+        ExprKind::Field { base, name } => match &base.kind {
+            ExprKind::Ident(module) => Some(format!("{module}.{name}")),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// The variable `e` is, or is a part of.

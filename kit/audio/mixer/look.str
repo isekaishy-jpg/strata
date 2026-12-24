@@ -1,0 +1,218 @@
+//! What a mix is doing, and why something is not heard: for a window that shows it, for a log, for whoever looks for a sound.
+//!
+//!     var seen = look.View.new(alloc, m)
+//!     defer seen.free()
+//!     seen.look()                                             // as often as one likes, from any thread
+//!     fmt.println("{}", seen.text(alloc))
+//!
+//!     now 12.48 s, 3 voices, busy 2% (at most 4%)
+//!     bus main -8.1 dB, peak -2.0
+//!       limiter took 0.4 dB
+//!     bus music -14.2 dB, peak -6.3
+//!     voice 1048577 in music: playing, 11.20 s in, -14.0 dB
+//!     voice 2097154 in main: unheard, too quiet, 0.31 s in, -91.2 dB, 210.0 away
+//!
+//! Looking makes the mixer measure its buses, effects and itself, which costs it some per cent more from then on.
+
+use std.atomic
+use std.fmt
+use std.math
+use std.mem
+use std.vec
+use kit.audio.block
+use kit.audio.mixer
+use kit.audio.sound
+use kit.audio.units
+test use std.str as s
+test use std.testing
+test use kit.audio.codec
+test use kit.audio.fx.compressor
+test use kit.audio.space
+
+up type Why: u8 =
+    /// It is heard.
+    | Heard
+    /// It has yet to begin, at its time or as soon as its file is read.
+    | Waiting
+    /// It is paused, or a bus on its way is.
+    | Paused
+    /// At the end nobody would hear it: by its gain, its distance, what a bus or a `mixer.window` makes of it, or because its
+    /// sound is quiet there.
+    | TooQuiet
+    /// `Setup.heard` others are louder or matter more.
+    | TooMany
+    /// A bus on its way is muted, or another one is alone.
+    | Muted
+
+up type One = {
+    voice: mixer.Voice,
+    tag: u64,
+    /// `null` for a `Source`.
+    sound: ?*sound.Sound,
+    bus: *mixer.Bus,
+    why: Why,
+    /// Seconds into its sound.
+    at: f64,
+    /// What a full tone in its sound would come to at the end, times how loud the sound is just there: by this it is told who
+    /// is heard.
+    loud: f32,
+    /// How far from who listens, or -1.0 if it has no place.
+    far: f32,
+}
+up type Work = {
+    effect: mixer.Effect,
+    /// How many times as loud it made its bus in the last block.
+    took: f32,
+}
+up type Line = {
+    bus: *mixer.Bus,
+    /// Its loudest channel in the last block.
+    peak: f32,
+    power: f32,
+    muted: bool,
+    /// Its effects are `works[first..first + effects]`.
+    first: i64,
+    effects: i64,
+}
+
+/// What was there at the last `look`. It holds buses and sounds by their addresses, which are only good as long as they are.
+up type View = {
+    alloc: mem.Allocator,
+    m: *mixer.Mixer,
+    now: f64,
+    voices: vec.Vec[One],
+    buses: vec.Vec[Line],
+    works: vec.Vec[Work],
+    /// What part of the time that a block lasts it took to make it: the last, and the longest since `look` was called before.
+    busy: f32,
+    busiest: f32,
+}
+
+up fn View.new(alloc: mem.Allocator, m: *mixer.Mixer) -> View {
+    return View { alloc, m, now: 0.0, voices: vec.Vec.new[One](alloc), buses: vec.Vec.new[Line](alloc), works: vec.Vec.new[Work](alloc), busy: 0.0, busiest: 0.0 }
+}
+up fn View.free(v: *View) {
+    v.voices.free()
+    v.buses.free()
+    v.works.free()
+}
+
+fn number(p: *i32) -> f32 {
+    var bits = atomic.load(p, atomic.Order.Relaxed)
+    return (&bits as *f32).*
+}
+
+/// Looks anew. The numbers are those of the last block; of a mixer that is not rendered they stay as they are.
+up fn View.look(v: *View) {
+    let m = v.m
+    v.voices.clear()
+    v.buses.clear()
+    v.works.clear()
+    atomic.store(&m.timed, 1, atomic.Order.Relaxed)
+    v.busy = number(&m.busy)
+    v.busiest = number(&m.busiest)
+    atomic.store(&m.busiest, 0, atomic.Order.Relaxed)
+    // Nobody else asks for anything meanwhile, so nothing is freed.
+    m.begin(0.0)
+    defer m.go()
+    v.now = m.now()
+    loop b in m.buses.slice() {
+        if b.dropped { continue }
+        let l = b.level()
+        var (peak, power) = (0.0 as f32, 0.0 as f32)
+        loop c in 0..m.layout.channels {
+            peak = math.max(peak, l.peak[c])
+            power += l.power[c] / m.layout.channels as f32
+        }
+        v.buses.push(Line { bus: b, peak, power, muted: !b.open, first: v.works.len, effects: 0 })
+        loop x in b.chain.slice() { if !x.leaving { v.works.push(Work { effect: x.e, took: if x.took == 0 { 1.0 } else { number(&x.took) } }) } }
+        let last = v.buses.len - 1
+        v.buses.slice()[last].effects = v.works.len - v.buses.slice()[last].first
+    }
+    loop i in 0..m.slots.len {
+        let s = &m.slots[i]
+        if s.free { continue }
+        let state = atomic.load(&s.state, atomic.Order.Acquire)
+        if state == mixer.State.Over as i32 { continue }
+        var why = Why.Heard
+        if state == mixer.State.Waiting as i32 { why = Why.Waiting }
+        if state == mixer.State.Paused as i32 || s.into.flow.now == 0.0 { why = Why.Paused }
+        if state == mixer.State.Unheard as i32 { why = if !s.into.open { Why.Muted } else if atomic.load(&s.crowded, atomic.Order.Relaxed) != 0 { Why.TooMany } else { Why.TooQuiet } }
+        v.voices.push(One {
+            voice: s.name as mixer.Voice, tag: s.tag, sound: s.sound, bus: s.into, why, loud: number(&s.loud),
+            at: atomic.load(&s.shown, atomic.Order.Relaxed) as f64 / 256.0 / (s.ratio * m.rate as f64), far: if s.told != null { number(&s.away) } else { -1.0 },
+        })
+    }
+}
+
+/// It as lines, as they stand at the top of this module. The text is the caller's.
+up fn View.text(v: *View, alloc: mem.Allocator) -> str {
+    var room = mem.Arena.new(alloc)
+    defer room.destroy()
+    var out = vec.Vec.new[u8](alloc)
+    defer out.free()
+    let say = fn(out: *vec.Vec[u8], s: str) { out.extend(^s[..]) }
+    say(&out, fmt.format(&room, "now {:.2} s, {} voices, busy {:.0}% (at most {:.0}%)\n", v.now, v.voices.len, v.busy * 100.0, v.busiest * 100.0))
+    loop l in v.buses.slice() {
+        say(&out, fmt.format(&room, "bus {} {:.1} dB, peak {:.1}{}\n", l.bus.name, units.to_db(l.power as f64) * 0.5, units.to_db(l.peak as f64), if l.muted { ", muted" } else { "" }))
+        loop i, x in v.works.slice()[l.first..l.first + l.effects] { if x.took != 1.0 { say(&out, fmt.format(&room, "  effect {} took {:.1} dB\n", i, -units.to_db(x.took as f64))) } }
+    }
+    loop x in v.voices.slice() {
+        let why = match x.why { Heard => "playing" Waiting => "waiting" Paused => "paused" TooQuiet => "unheard, too quiet" TooMany => "unheard, too many are louder" Muted => "unheard, its bus is muted" }
+        say(&out, fmt.format(&room, "voice {} in {}: {}, {:.2} s in, {:.1} dB", x.voice as u64, if x.bus.name.len > 0 { x.bus.name } else { "one of its own" }, why, x.at, units.to_db(x.loud as f64)))
+        if x.tag != 0 { say(&out, fmt.format(&room, ", tag {}", x.tag)) }
+        if x.far >= 0.0 { say(&out, fmt.format(&room, ", {:.1} away", x.far)) }
+        say(&out, "\n")
+    }
+    let kept = mem.alloc_array[u8](alloc, out.len)
+    mem.copy_bytes(kept, out.slice().ptr, out.len)
+    return kept[0..out.len] as str
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test "it says what is heard and why the rest is not" {
+    let m = try mixer.Mixer.new(&testing.alloc, mixer.Setup { heard: 2 })
+    defer m.free()
+    var row: [4800]f32 = [0.0; 4800]
+    loop i in 0..4800 { row[i] = math.sin(i as f32 * 0.1) }
+    var one = sound.of(&testing.alloc, [row[..]][..], 48000, sound.Hold.Float)
+    defer one.free()
+    one.repeat = codec.Repeat { from: 0, to: 4800 }
+    let (music, menu) = (try m.bus("music", null), try m.bus("menu", null))
+    let press = compressor.Compressor.new(&testing.alloc, compressor.Settings { above: 0.1, ratio: 20.0 }, 0.0)
+    try music.insert(press, -1)
+    menu.mute(true)
+    m.listen(space.Listener { ahead: [0.0, 0.0, -1.0], above: [0.0, 1.0, 0.0] })
+    let how = mixer.Play { bus: music, unheard: mixer.Unheard.Carry }
+    let play = fn(m: *mixer.Mixer, s: *sound.Sound, how: mixer.Play, gain: f32, tag: u64) -> mixer.Voice {
+        var h = how
+        h.gain = gain
+        h.tag = tag
+        return m.play(s, h)
+    }
+    let _ = play(m, &one, how, 1.0, 1)
+    let _ = play(m, &one, how, 0.9, 2)
+    let _ = play(m, &one, how, 0.5, 3)
+    let _ = play(m, &one, how, 0.00001, 4)
+    let _ = m.play(&one, mixer.Play { bus: menu, tag: 5, unheard: mixer.Unheard.Carry })
+    let still = play(m, &one, how, 1.0, 6)
+    let _ = m.pause(still, 0.0)
+    let _ = m.play(&one, mixer.Play { at: 5.0, tag: 7 })
+    let _ = m.play(&one, mixer.Play { place: space.Place { at: [0.0, 0.0, -3.0] }, tag: 8, unheard: mixer.Unheard.Never })
+    var v = View.new(&testing.alloc, m)
+    defer v.free()
+    v.look()
+    var out: [48000]f32 = [0.0; 48000]
+    m.render(out[..])
+    v.look()
+    let want = [Why.Heard, Why.TooMany, Why.TooMany, Why.TooQuiet, Why.Muted, Why.Paused, Why.Waiting, Why.Heard]
+    assert(v.voices.len == 8 && v.buses.len == 3 && v.works.len == 1 && math.abs(v.now - 0.5) < 0.003 && v.busiest >= v.busy && v.busy > 0.0)
+    loop x in v.voices.slice() { assert(x.why == want[(x.tag - 1) as i64] && (x.far >= 0.0) == (x.tag == 8)) }
+    let l = &v.buses.slice()[1]
+    assert(l.bus == music && l.effects == 1 && v.works.slice()[0].took < 0.4 && l.peak > 0.05 && l.peak < 0.5 && l.power < l.peak * l.peak)
+    let words = v.text(&testing.alloc)
+    defer mem.free_array[u8](&testing.alloc, words.ptr, words.len)
+    assert(s.contains(words, "in music: unheard, too many are louder") && s.contains(words, "bus menu") && s.contains(words, ", muted") && s.contains(words, "3.0 away"))
+}

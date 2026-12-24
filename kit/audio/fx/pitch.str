@@ -1,0 +1,168 @@
+//! Another pitch while it plays: a `mixer.Effect`.
+//!
+//!     let p = pitch.Pitch.new(alloc, pitch.Settings { ratio: units.semitones(-5.0) as f32 }, pitch.Setup { kind: stretch.Kind.Speech })
+//!     try monsters.insert(p, -1)
+//!     p.dial.set(pitch.Settings { ratio: 1.5 }, 0.5)
+//!
+//! How, and which way is for what, says `sound.stretch`, whose work it is. What comes out is late: a pitch lower than it was
+//! has to know what comes, and tones have to be heard for a while to be told from each other. A sound whose pitch and speed may
+//! go together, as a tape's, needs none of this: that is `Play.pitch`.
+
+use std.math
+use std.mem
+use kit.audio.block
+use kit.audio.fx
+use kit.audio.param
+use kit.audio.resample
+use kit.audio.sound.stretch
+
+up type Settings = {
+    /// 2.0 is an octave up. No lower than `Setup.lowest`, and up to 4.
+    ratio: f32 = 1.0,
+    mix: f32 = 1.0,
+}
+/// What cannot be changed any more, as how late it is depends on it.
+up type Setup = {
+    /// `Music` is 133 ms late at a `lowest` of 0.5 and a rate of 48,000, and `Speech` 43.
+    kind: stretch.Kind = stretch.Kind.Music,
+    /// Vowels stay as they are, so a voice goes up or down and is still the same person's.
+    vowels: bool = false,
+    /// The lowest ratio there will be, from 0.25 to 1.0. The higher, the less late: `Speech` is 32 ms late at 1.0.
+    lowest: f32 = 0.5,
+}
+
+up type Pitch = {
+    alloc: mem.Allocator,
+    dial: param.Dial[Settings],
+    how: Setup,
+    line: ?*stretch.Line,
+    // What came in, a row a channel of `mask + 1` frames, and how many there were.
+    past: ^f32,
+    mask: i64,
+    count: i64,
+    channels: i64,
+    late: i64,
+    dry: fx.Dry,
+}
+up fn Pitch.new(alloc: mem.Allocator, first: Settings, how: Setup) -> *Pitch {
+    let p = mem.create[Pitch](alloc)
+    p.alloc = alloc
+    p.dial = param.Dial.at(first)
+    p.how = how
+    p.how.lowest = math.clamp(how.lowest, 0.25, 1.0)
+    p.line = null
+    return p
+}
+up fn Pitch.clear(p: *Pitch) {
+    p.dial.settle()
+    mem.zero_bytes(p.past as ^u8, (p.mask + 1) * p.channels * 4)
+    p.count = 0
+    p.dry.clear()
+    let line = p.line
+    if line != null { line.clear() }
+}
+up fn Pitch.prepare(p: *Pitch, rate: i64, layout: block.Layout) -> void ! block.Err {
+    let line = mem.create[stretch.Line](p.alloc)
+    line.* = stretch.Line.new(p.alloc, stretch.Setup { kind: p.how.kind, vowels: p.how.vowels }, rate, layout.channels, resample.Points.Sixteen)
+    p.line = line
+    p.late = line.ahead(p.how.lowest as f64)
+    var long = 1024
+    loop long < 3 * p.late { long *= 2 }
+    p.mask = long - 1
+    p.channels = layout.channels
+    p.past = mem.alloc_array[f32](p.alloc, long * p.channels)
+    p.dry = fx.Dry.new(p.alloc, layout, rate, p.late)
+    p.clear()
+    return ok()
+}
+fn Pitch.done(p: *Pitch) {
+    let line = p.line
+    if line == null { return }
+    line.free()
+    mem.destroy(p.alloc, line)
+    mem.free_array[f32](p.alloc, p.past, (p.mask + 1) * p.channels)
+    p.dry.free()
+    p.line = null
+}
+up fn Pitch.free(p: *Pitch) {
+    p.done()
+    mem.destroy(p.alloc, p)
+}
+up fn Pitch.latency(p: *Pitch) -> i64 { return p.late }
+up fn Pitch.tail(p: *Pitch) -> f64 { return 0.0 }
+
+// What came in, as the stretcher asks for it. `now` is the frame that is heard next.
+type Past = { p: *Pitch, now: i64 }
+fn Past.read(f: *Past, from: i64, rows: []^f32, frames: i64) {
+    let p = f.p
+    // Before the first there was nothing, and what has not come yet is never asked for.
+    assert(from + frames <= p.count && p.count - from <= p.mask + 1)
+    loop c in 0..rows.len {
+        let row = ^p.past[c * (p.mask + 1)]
+        let at = from & p.mask
+        let first = math.min(frames, p.mask + 1 - at)
+        mem.copy_bytes(rows[c] as ^u8, ^row[at] as ^u8, first * 4)
+        mem.copy_bytes(^rows[c][first] as ^u8, row as ^u8, (frames - first) * 4)
+    }
+}
+fn Past.place(f: *Past, ahead: f64) -> f64 { return f.now as f64 + ahead }
+
+up fn Pitch.run(p: *Pitch, b: *block.Block, key: ?*block.Block) {
+    let _ = p.dial.next(b.frames as f64 / b.rate as f64)
+    let how = p.dial.now
+    p.dry.keep(b, how.mix)
+    loop c in 0..p.channels {
+        let (row, from) = (^p.past[c * (p.mask + 1)], b.look(c))
+        loop i in 0..b.frames { row[(p.count + i) & p.mask] = from[i] }
+    }
+    p.count += b.frames
+    var past = Past { p, now: p.count - b.frames - p.late }
+    var rows: [block.CHANNELS]^f32 = [b.rows[0]; block.CHANNELS]
+    loop c in 0..p.channels { rows[c] = b.row(c).ptr }
+    let line = p.line
+    if line != null { line.read(&past, math.max(how.ratio, p.how.lowest) as f64, rows[0..p.channels], b.frames) }
+    p.dry.mix(b, how.mix)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test use kit.audio.fx.laws
+test use kit.audio.mixer
+
+test "it keeps the laws" {
+    laws.hold(fn(a: mem.Allocator) -> mixer.Effect { return Pitch.new(a, Settings { ratio: 1.5 }, Setup { }) }, laws.Laws { cut: 0.001 })
+    laws.hold(fn(a: mem.Allocator) -> mixer.Effect { return Pitch.new(a, Settings { ratio: 0.8, mix: 0.5 }, Setup { kind: stretch.Kind.Speech, lowest: 0.8 }) }, laws.Laws { cut: 0.001 })
+    laws.hold(fn(a: mem.Allocator) -> mixer.Effect { return Pitch.new(a, Settings { }, Setup { kind: stretch.Kind.Speech }) }, laws.Laws { cut: 0.0 })
+}
+
+test "it is as late as it says, at any pitch" {
+    loop kind in [stretch.Kind.Music, stretch.Kind.Speech][..] {
+        loop ratio in [0.5, 0.7, 1.0, 1.9][..] {
+            let p = Pitch.new(&mem.heap, Settings { ratio: ratio as f32 }, Setup { kind })
+            defer p.free()
+            try p.prepare(48000, block.MONO)
+            // As its text has it.
+            assert((p.latency() + 24) / 48 == (if kind == stretch.Kind.Music { 133 } else { 43 }))
+            var b = block.Block.new(&mem.heap, block.MONO, 48000)
+            defer b.free(&mem.heap)
+            // Half a second of a tone from 0.5 s on: its middle is where it was.
+            var (sum, at) = (0.0, 0.0)
+            loop k in 0..800 {
+                b.frames = 100
+                loop i in 0..100 {
+                    let t = (k * 100 + i) as f64 / 48000.0
+                    b.row(0)[i] = if t >= 0.5 && t < 1.0 { (0.5 * math.sin(t * math.TAU * 500.0)) as f32 } else { 0.0 }
+                }
+                p.run(&b, null)
+                loop i in 0..100 {
+                    let x = b.look(0)[i] as f64
+                    sum += x * x
+                    at += x * x * (k * 100 + i - p.latency()) as f64 / 48000.0
+                }
+            }
+            // `Speech` lays its pieces where they fit.
+            assert(math.abs(at / sum - 0.75) < (if kind == stretch.Kind.Music { 0.002 } else { 0.008 }))
+        }
+    }
+}

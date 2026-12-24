@@ -1,4 +1,4 @@
-"""Generate the WAV/AIFF/W64/RF64 fixtures for tests/audio_codecs.str.
+"""Generate the WAV/AIFF/W64/RF64 fixtures for tests/audio_files.str.
 
 Containers and sample formats come from two sources:
   * libsndfile (via soundfile): PCM u8/16/24/32, float, double, A-law, mu-law, MS ADPCM,

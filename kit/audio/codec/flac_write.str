@@ -1,0 +1,815 @@
+//! Writes FLAC files: sound without loss, at about half the size of WAV.
+//!
+//!     let o = try flac_write.create(alloc, "take_3.flac", flac_write.Save { rate: 48000, layout: block.STEREO, bits: 24 })
+//!     try o.write(rows, frames)                               // a codec.Writer
+//!     try o.finish()
+//!     o.free()
+//!
+//! Each piece of a channel is foretold from the numbers before it, and what is missing is written in as few bits as it takes.
+//! What `level` changes is only how long is looked for a good way to foretell: whatever it is, what is read is what was
+//! written.
+
+use std.bits
+use std.math
+use std.mem
+use kit.audio.block
+use kit.audio.codec
+use flac
+
+up type Save = {
+    rate: i64,
+    layout: block.Layout,
+    /// From 8 to 24. Floats are rounded to them, with dither if they do not fit.
+    bits: i64 = 16,
+    /// From 0, the quickest, to 8, the smallest: a few percent lie between, and five times the time.
+    level: i64 = 5,
+    repeat: ?codec.Repeat = null,
+    /// Written when the file is begun.
+    tags: ?*codec.Tags = null,
+}
+
+// How each level looks: the frames of a piece, how far back it foretells from (0 for the fixed ways alone), whether two
+// channels are tried as their mean and difference (always, or by a guess), into how many parts the bits' lengths are cut at
+// most (as a power of two), and how many ways of looking at a piece are tried.
+type How = { frames: i64, order: i64, both: bool, tries: bool, cuts: i64, views: i64 }
+let LEVELS: [9]How = [
+    How { frames: 1152, order: 0, both: false, tries: false, cuts: 3, views: 0 },
+    How { frames: 1152, order: 0, both: true, tries: false, cuts: 3, views: 0 },
+    How { frames: 1152, order: 0, both: true, tries: true, cuts: 3, views: 0 },
+    How { frames: 4096, order: 6, both: false, tries: false, cuts: 4, views: 1 },
+    How { frames: 4096, order: 8, both: true, tries: false, cuts: 4, views: 1 },
+    How { frames: 4096, order: 8, both: true, tries: true, cuts: 5, views: 1 },
+    How { frames: 4096, order: 8, both: true, tries: true, cuts: 6, views: 2 },
+    How { frames: 4096, order: 12, both: true, tries: true, cuts: 6, views: 2 },
+    How { frames: 4096, order: 12, both: true, tries: true, cuts: 6, views: 4 },
+]
+let MOST = 4096
+let ORDER = 12
+let CUTS = 6
+
+// ---------------------------------------------------------------------------
+// The sum of all the numbers, by which a file is known to be whole (MD5)
+
+type Md5 = { state: [4]u32, room: [64]u8, have: i64, long: i64 }
+fn md5_new() -> Md5 { return Md5 { state: [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476], room: [0; 64], have: 0, long: 0 } }
+fn sines() -> [64]u32 {
+    var out: [64]u32 = [0; 64]
+    loop i in 0..64 { out[i] = (math.abs(math.sin((i + 1) as f64)) * 4294967296.0) as i64 as u32 }
+    return out
+}
+let SINES: [64]u32 = sines()
+let TURNS: [16]u32 = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21]
+fn Md5.piece(m: *Md5, p: ^u8) {
+    let x = p as ^u32
+    var (a, b, c, d) = (m.state[0], m.state[1], m.state[2], m.state[3])
+    loop round in 0..4 {
+        loop k in 0..16 {
+            let i = round * 16 + k
+            let (f, g) = match round {
+                0 => ((b & c) | (~b & d), k)
+                1 => ((d & b) | (~d & c), (5 * k + 1) & 15)
+                2 => (b ^ c ^ d, (3 * k + 5) & 15)
+                _ => (c ^ (b | ~d), (7 * k) & 15)
+            }
+            let sum = a +% f +% SINES[i] +% x[g]
+            let by = TURNS[round * 4 + (k & 3)]
+            a = d
+            d = c
+            c = b
+            b = b +% bits.rotl(sum, by)
+        }
+    }
+    m.state = [m.state[0] +% a, m.state[1] +% b, m.state[2] +% c, m.state[3] +% d]
+}
+fn Md5.add(m: *Md5, b: []u8) {
+    m.long += b.len
+    var at = 0
+    loop at < b.len {
+        if m.have == 0 && b.len - at >= 64 {
+            m.piece(^b[at])
+            at += 64
+            continue
+        }
+        let n = math.min(64 - m.have, b.len - at)
+        mem.copy_bytes(^m.room[m.have], ^b[at], n)
+        m.have += n
+        at += n
+        if m.have == 64 {
+            m.piece(^m.room[0])
+            m.have = 0
+        }
+    }
+}
+fn Md5.done(m: *Md5) -> [16]u8 {
+    let long = m.long * 8
+    var end: [72]u8 = [0; 72]
+    end[0] = 0x80
+    let n = 1 + ((119 - m.have) & 63)
+    loop i in 0..8 { end[n + i] = ((long >> (8 * i)) & 0xFF) as u8 }
+    m.add(end[0..n + 8])
+    var out: [16]u8 = [0; 16]
+    loop i in 0..16 { out[i] = ((m.state[i / 4] >> (8 * (i as u32 & 3))) & 0xFF) as u8 }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Bits, the highest first
+
+type Bits = { p: ^u8, at: i64, held: u64, many: i64 }
+// The lowest `n` bits of `x`, up to 32.
+fn Bits.put(b: *Bits, x: i64, n: i64) {
+    b.held = b.held << n | (x as u64 & ((1 as u64 << n) - 1))
+    b.many += n
+    if b.many < 32 { return }
+    b.many -= 32
+    let w = bits.swap_bytes(b.held >> b.many << 32) as u32
+    (^b.p[b.at] as ^u32)[0] = w
+    b.at += 4
+}
+// As many noughts, and a one.
+fn Bits.count(b: *Bits, n: i64) {
+    var left = n
+    loop left > 31 {
+        b.put(0, 31)
+        left -= 31
+    }
+    b.put(1, left + 1)
+}
+fn Bits.end(b: *Bits) {
+    if (b.many & 7) != 0 { b.put(0, 8 - (b.many & 7)) }
+    loop b.many > 0 {
+        b.many -= 8
+        b.p[b.at] = ((b.held >> b.many) & 0xFF) as u8
+        b.at += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// How a piece of a channel is best told
+
+let FIXED: [5][4]i32 = [[0, 0, 0, 0], [1, 0, 0, 0], [2, -1, 0, 0], [3, -3, 1, 0], [4, -6, 4, -1]]
+
+type Kind: u8 = | Same | AsIs | Fixed | Told
+type Way = {
+    kind: Kind = Kind.AsIs,
+    order: i64 = 0,
+    weights: [ORDER]i32 = [0; ORDER],
+    down: i64 = 0,
+    fine: i64 = 0,
+    // Into how many parts it is cut, as a power of two, and the bits of the lowest part of a number in each.
+    cuts: i64 = 0,
+    low: [1 << CUTS]u8 = [0; 1 << CUTS],
+    // Bits that all numbers have at their end and are nought.
+    spare: i64 = 0,
+    // How many bits it comes to.
+    cost: i64 = 0,
+}
+
+// What is missing where the numbers before foretell each: `out[order..n]`.
+fn missing(x: ^i32, n: i64, w: *[ORDER]i32, order: i64, down: i64, wide: bool, out: ^i32) {
+    var i = order
+    if !wide {
+        // It all fits in 32 bits. The first ones to an even start, then eight at a time.
+        loop i + 8 <= n {
+            var sum: [8]i32 = [0; 8]
+            loop k in 0..order { sum = sum +% (^x[i - 1 - k] as *[8]i32).* *% w[k] }
+            (^out[i] as *[8]i32).* = (^x[i] as *[8]i32).* -% (sum >> down as i32)
+            i += 8
+        }
+    }
+    loop i < n {
+        var sum = 0
+        loop k in 0..order { sum += x[i - 1 - k] as i64 * w[k] as i64 }
+        out[i] = (x[i] as i64 - (sum >> down)) as i32
+        i += 1
+    }
+}
+
+// The best cut of `r[order..n]`, and what it comes to in bits.
+fn cut(r: ^i32, n: i64, order: i64, most: i64, way: *Way) -> i64 {
+    var cuts = most
+    loop cuts > 0 && ((n & ((1 << cuts) - 1)) != 0 || n >> cuts <= order) { cuts -= 1 }
+    var sums: [1 << CUTS]i64 = [0; 1 << CUTS]
+    let each = n >> cuts
+    loop p in 0..1 << cuts {
+        var i = math.max(p * each, order)
+        let end = (p + 1) * each
+        // The numbers as they are written: the sign last.
+        var (sum, eight) = (0, [0 as i64; 4])
+        loop i + 4 <= end {
+            let x = (^r[i] as *[4]i32).* as [4]i64
+            eight = eight + ((x << 1) ^ (x >> 63))
+            i += 4
+        }
+        loop i < end {
+            let x = r[i] as i64
+            sum += (x << 1) ^ (x >> 63)
+            i += 1
+        }
+        sums[p] = sum + eight[0] + eight[1] + eight[2] + eight[3]
+    }
+    var best = 0x7FFFFFFFFFFFFFFF
+    loop {
+        var (all, low) = (4 + 2, [0 as u8; 1 << CUTS])
+        let part = n >> cuts
+        loop p in 0..1 << cuts {
+            let many = part - (if p == 0 { order } else { 0 })
+            // About how many bits, with `k` low ones to each: the sum above them is all but half a step for each number.
+            var (least, k) = (0x7FFFFFFFFFFFFFFF, 0)
+            if sums[p] > many { k = math.max(63 - bits.clz((sums[p] / math.max(many, 1)) as u64) as i64 - 1, 0) }
+            loop q in k..math.min(k + 3, 31) {
+                let c = many * (q + 1) + (if q == 0 { sums[p] } else { math.max((sums[p] - ((many << q) - many) / 2) >> q, 0) })
+                if c < least {
+                    least = c
+                    low[p] = q as u8
+                }
+            }
+            all += least + 5
+        }
+        if all < best {
+            best = all
+            way.cuts = cuts
+            way.low = low
+        }
+        if cuts == 0 { break }
+        cuts -= 1
+        loop p in 0..1 << cuts { sums[p] = sums[2 * p] + sums[2 * p + 1] }
+    }
+    return best
+}
+
+type Scratch = { x: ^i32, r: ^i32, best: ^i32, seen: ^f64 }
+
+// The best way for `n` numbers of `size` bits. What is missing by it is in `s.best`.
+fn look(s: *Scratch, from: ^i32, n: i64, size: i64, how: *How, windows: ^f32) -> Way {
+    var way = Way { cost: n * size + 8 }
+    let x = s.x
+    // Those that end in noughts, as 16 bits in 24 do, are made shorter first.
+    var (any, same) = (0 as i32, true)
+    loop i in 0..n {
+        any = any | from[i]
+        same = same && from[i] == from[0]
+    }
+    if same { return Way { kind: Kind.Same, cost: size + 8 } }
+    let spare = bits.ctz(any as u32) as i64
+    loop i in 0..n { x[i] = from[i] >> spare as i32 }
+    let bits_ = size - spare
+    way.cost = n * bits_ + 8 + spare
+    way.spare = spare
+
+    let give = fn(s: *Scratch, w: Way, n: i64, how: *How, wide: bool, way: *Way, head: i64) {
+        var new = w
+        missing(s.x, n, &new.weights, new.order, new.down, wide, s.r)
+        new.cost = head + cut(s.r, n, new.order, how.cuts, &new)
+        if new.cost < way.cost {
+            way.* = new
+            let t = s.r
+            s.r = s.best
+            s.best = t
+        }
+    }
+
+    // The fixed ways: by the sum of what each of them leaves.
+    if n > 4 {
+        var sums: [5]f64 = [0.0; 5]
+        var (a, b, c, d) = (x[3] as i64, (x[3] - x[2]) as i64, x[3] as i64 - 2 * x[2] as i64 + x[1] as i64, x[3] as i64 - 3 * x[2] as i64 + 3 * x[1] as i64 - x[0] as i64)
+        loop i in 4..n {
+            let e0 = x[i] as i64
+            let e1 = e0 - a
+            let e2 = e1 - b
+            let e3 = e2 - c
+            let e4 = e3 - d
+            sums[0] += math.abs(e0) as f64
+            sums[1] += math.abs(e1) as f64
+            sums[2] += math.abs(e2) as f64
+            sums[3] += math.abs(e3) as f64
+            sums[4] += math.abs(e4) as f64
+            a = e0
+            b = e1
+            c = e2
+            d = e3
+        }
+        var o = 0
+        loop i in 1..5 { if sums[i] < sums[o] { o = i } }
+        var w = Way { kind: Kind.Fixed, order: o, spare }
+        loop k in 0..o { w.weights[k] = FIXED[o][k] }
+        give(s, w, n, how, bits_ + 4 > 31, &way, 8 + spare + o * bits_)
+    }
+    if how.order == 0 || n < 64 { return way }
+
+    loop view in 0..how.views {
+        // The piece as a whole, or a part of it that counts more, faded at both sides.
+        let window = ^windows[view * MOST]
+        let order = math.min(how.order, n - 1)
+        loop i in 0..n { s.seen[i] = x[i] as f64 * window[i] as f64 }
+        var r: [ORDER + 1]f64 = [0.0; ORDER + 1]
+        loop k in 0..order + 1 {
+            var (sum, i, one) = ([0.0 as f64; 8], k, 0.0 as f64)
+            loop i + 8 <= n {
+                sum = sum + (^s.seen[i] as *[8]f64).* * (^s.seen[i - k] as *[8]f64).*
+                i += 8
+            }
+            loop i < n {
+                one += s.seen[i] * s.seen[i - k]
+                i += 1
+            }
+            loop j in 0..8 { one += sum[j] }
+            r[k] = one
+        }
+        if !(r[0] > 0.0) { continue }
+        // By Levinson and Durbin: the weights for each order, and what they leave.
+        var (lpc, left) = ([[0.0 as f64; ORDER]; ORDER], r[0])
+        var (best, least) = (0, 1e300 as f64)
+        // Finer weights for more bits, as far as sums stay in 32 where they do.
+        let fine = if bits_ <= 16 { math.min(14, 31 - bits_ - 4 + 1) } else { 14 }
+        loop i in 0..order {
+            var k = r[i + 1]
+            loop j in 0..i { k -= lpc[i - 1][j] * r[i - j] }
+            k /= left
+            if !math.is_finite(k) { break }
+            loop j in 0..i { lpc[i][j] = lpc[i - 1][j] - k * lpc[i - 1][i - 1 - j] }
+            lpc[i][i] = k
+            left *= 1.0 - k * k
+            if !(left > 0.0) { left = 1e-30 }
+            // What a number takes, on the average, for something that is spread as sound is.
+            let each = math.max(0.5 * math.log2(0.5 * 0.4804530139182014 * left / n as f64), 0.0)
+            let cost = each * (n - i - 1) as f64 + ((i + 1) * (bits_ + fine)) as f64
+            if cost < least {
+                least = cost
+                best = i + 1
+            }
+        }
+        if best == 0 { continue }
+        // Rounded so that the errors of rounding do not add up.
+        var top: f64 = 0.0
+        loop j in 0..best { top = math.max(top, math.abs(lpc[best - 1][j])) }
+        if !(top > 0.0) { continue }
+        let down = math.clamp(fine - 1 - (math.floor(math.log2(top)) as i64 + 1), 0, 15)
+        var (w, off, heavy) = (Way { kind: Kind.Told, order: best, down, fine, spare }, 0.0 as f64, 0)
+        let edge = 1 << (fine - 1)
+        loop j in 0..best {
+            off += lpc[best - 1][j] * (1 << down) as f64
+            let q = math.clamp(math.round(off) as i64, -edge, edge - 1)
+            off -= q as f64
+            w.weights[j] = q as i32
+            heavy += math.abs(q)
+        }
+        // Whether a sum can go beyond 32 bits.
+        let wide = heavy >= 1 << (32 - bits_)
+        give(s, w, n, how, wide, &way, 8 + spare + best * (bits_ + fine) + 9)
+    }
+    return way
+}
+
+fn tell(b: *Bits, s: *Scratch, from: ^i32, n: i64, size: i64, w: *Way) {
+    let kind = match w.kind { Same => 0 AsIs => 1 Fixed => 8 + w.order Told => 32 + w.order - 1 }
+    b.put(kind << 1 | (if w.spare > 0 && w.kind != Kind.Same { 1 } else { 0 }), 8)
+    if w.kind == Kind.Same {
+        b.put(from[0] as i64, size)
+        return
+    }
+    if w.spare > 0 { b.count(w.spare - 1) }
+    let each = size - w.spare
+    loop i in 0..if w.kind == Kind.AsIs { n } else { w.order } { b.put((from[i] >> w.spare as i32) as i64, each) }
+    if w.kind == Kind.AsIs { return }
+    if w.kind == Kind.Told {
+        b.put(w.fine - 1, 4)
+        b.put(w.down, 5)
+        loop k in 0..w.order { b.put(w.weights[k] as i64, w.fine) }
+    }
+    // Four bits tell of up to 14 low ones, five of up to 30.
+    var large = false
+    loop p in 0..1 << w.cuts { large = large || w.low[p] > 14 }
+    b.put(if large { 1 } else { 0 }, 2)
+    b.put(w.cuts, 4)
+    let part = n >> w.cuts
+    loop p in 0..1 << w.cuts {
+        let k = w.low[p] as i64
+        b.put(k, if large { 5 } else { 4 })
+        loop i in math.max(p * part, w.order)..(p + 1) * part {
+            let r = s.best[i] as i64
+            let x = (r << 1) ^ (r >> 63)
+            let q = x >> k
+            if q + k < 31 { b.put(1 << k | (x & ((1 << k) - 1)), q + 1 + k) } else {
+                b.count(q)
+                b.put(x, k)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The file
+
+up type Out = {
+    alloc: mem.Allocator,
+    to: codec.To,
+    how: Save,
+    level: How,
+    // Numbers that are not a whole piece yet, a row a channel, and then the mean and the difference of two.
+    rows: ^i32,
+    have: i64,
+    // One for each of the ways that are tried at once, with rows of its own.
+    scratch: [4]Scratch,
+    room: ^i32,
+    seen: ^f64,
+    windows: ^f32,
+    round: [8]codec.Round,
+    sum: Md5,
+    woven: ^u8,
+    buf: ^u8,
+    buf_long: i64,
+    at: i64,
+    frames: i64,
+    pieces: i64,
+    least: i64,
+    most: i64,
+}
+
+// A piece of four fades: flat with short fades, the first and the last two thirds, and one that is all fade.
+fn view(which: i64, n: i64, out: ^f32) {
+    let (from, long, fade) = match which { 0 => (0, n, 0.25) 1 => (0, n * 2 / 3, 0.25) 2 => (n / 3, n - n / 3, 0.25) _ => (0, n, 0.5) }
+    let edge = math.max(fade * long as f64, 1.0)
+    loop i in 0..n {
+        let x = i - from
+        out[i] = 0.0
+        if x < 0 || x >= long { continue }
+        let near = math.min(x as f64 + 0.5, long as f64 - x as f64 - 0.5)
+        out[i] = if near >= edge { 1.0 } else { (0.5 - 0.5 * math.cos(math.PI * near / edge)) as f32 }
+    }
+}
+
+let SIZES: [25]i64 = [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 4, 0, 0, 0, 5, 0, 0, 0, 6]
+fn rate_code(rate: i64) -> i64 {
+    return match rate {
+        88200 => 1 176400 => 2 192000 => 3 8000 => 4 16000 => 5 22050 => 6 24000 => 7 32000 => 8 44100 => 9 48000 => 10 96000 => 11
+        _ => 0
+    }
+}
+
+fn Out.head(o: *Out, sum: [16]u8) -> void ! block.Err {
+    var room: [48]u8 = [0; 48]
+    var b = Bits { p: ^room[0], at: 0, held: 0, many: 0 }
+    b.put(0x664C6143, 32)
+    b.put(0, 8)
+    b.put(34, 24)
+    b.put(o.level.frames, 16)
+    b.put(o.level.frames, 16)
+    b.put(o.least, 24)
+    b.put(o.most, 24)
+    b.put(o.how.rate, 20)
+    b.put(o.how.layout.channels - 1, 3)
+    b.put(o.how.bits - 1, 5)
+    b.put(o.frames >> 32, 4)
+    b.put(o.frames & 0xFFFFFFFF, 32)
+    loop i in 0..16 { b.put(sum[i] as i64, 8) }
+    b.end()
+    return o.to.put(0, room[0..42])
+}
+
+fn little(b: *codec.Bytes, x: i64) {
+    var w: [4]u8 = [0; 4]
+    loop i in 0..4 { w[i] = ((x >> (8 * i)) & 0xFF) as u8 }
+    b.put(b.all().len, w[..]) catch { }
+}
+fn large(b: *codec.Bytes, x: i64) {
+    var w: [4]u8 = [0; 4]
+    loop i in 0..4 { w[i] = ((x >> (24 - 8 * i)) & 0xFF) as u8 }
+    b.put(b.all().len, w[..]) catch { }
+}
+fn words(b: *codec.Bytes, x: str) { b.put(b.all().len, ^x[..]) catch { } }
+// A number as people write it.
+fn digits(b: *codec.Bytes, x: i64) {
+    var (w, at, left) = ([0 as u8; 20], 20, x)
+    loop {
+        at -= 1
+        w[at] = (48 + left % 10) as u8
+        left /= 10
+        if left == 0 { break }
+    }
+    b.put(b.all().len, w[at..20]) catch { }
+}
+
+/// The words of a file as Vorbis comments, which FLAC and Opus have: who wrote it, the tags, the repeat and the marks.
+up fn comments(alloc: mem.Allocator, t: ?*codec.Tags, again: ?codec.Repeat, b: *codec.Bytes) {
+    let maker = "Strata"
+    little(b, maker.len)
+    words(b, maker)
+    let at = b.all().len
+    little(b, 0)
+    var many = 0
+    if t != null {
+        loop x in t.tags.slice() {
+            little(b, x.name.len + 1 + x.value.len)
+            words(b, x.name)
+            words(b, "=")
+            words(b, x.value)
+            many += 1
+        }
+    }
+    if again != null {
+        // As most players and engines look for it.
+        loop which in 0..2 {
+            let name = if which == 0 { "LOOPSTART=" } else { "LOOPLENGTH=" }
+            var n = codec.Bytes.new(alloc)
+            digits(&n, if which == 0 { again.from } else { again.to - again.from })
+            little(b, name.len + n.all().len)
+            words(b, name)
+            b.put(b.all().len, n.all()) catch { }
+            n.drop()
+            many += 1
+        }
+    }
+    let all = b.all()
+    loop i in 0..4 { all[at + i] = ((many >> (8 * i)) & 0xFF) as u8 }
+}
+
+fn Out.begin(o: *Out) -> void ! block.Err {
+    let t = o.how.tags
+    let again = o.how.repeat
+    var pictures = 0
+    if t != null { pictures = t.pictures.slice().len }
+    try o.head([0; 16])
+    var b = codec.Bytes.new(o.alloc)
+    defer b.drop()
+    large(&b, 0)
+    comments(o.alloc, t, again, &b)
+    let long = b.all().len - 4
+    if long > 0xFFFFFF { return err(block.Err.NoRoom) }
+    let first = b.all()
+    first[0] = if pictures == 0 { 0x84 } else { 0x04 }
+    loop i in 1..4 { first[i] = ((long >> (24 - 8 * i)) & 0xFF) as u8 }
+    if t != null {
+        loop i, p in t.pictures.slice() {
+            let size = 32 + p.kind.len + p.what.len + p.bytes.len
+            if size > 0xFFFFFF { return err(block.Err.NoRoom) }
+            large(&b, (if i == pictures - 1 { 0x86 } else { 0x06 }) << 24 | size)
+            // The front of a cover; and how large it is, is said by the picture itself.
+            large(&b, 3)
+            large(&b, p.kind.len)
+            words(&b, p.kind)
+            large(&b, p.what.len)
+            words(&b, p.what)
+            loop k in 0..4 { large(&b, 0) }
+            large(&b, p.bytes.len)
+            try b.put(b.all().len, p.bytes)
+        }
+    }
+    try o.to.put(42, b.all())
+    o.at = 42 + b.all().len
+    return ok()
+}
+
+up fn Out.free(o: *Out) {
+    let c = o.how.layout.channels
+    mem.free_array[i32](o.alloc, o.rows, (c + 2) * MOST)
+    mem.free_array[i32](o.alloc, o.room, 9 * (MOST + 16))
+    mem.free_array[f64](o.alloc, o.seen, MOST + 16)
+    mem.free_array[f32](o.alloc, o.windows, 4 * MOST)
+    mem.free_array[u8](o.alloc, o.woven, MOST * c * 3)
+    mem.free_array[u8](o.alloc, o.buf, o.buf_long)
+    o.to.free()
+    mem.destroy(o.alloc, o)
+}
+/// `to` belongs to it from here on. `Err.Unsupported` for more than eight channels, others than 8 to 24 bits, or a rate of more
+/// than 20 bits.
+up fn write_to(alloc: mem.Allocator, to: codec.To, how: Save) -> *Out ! block.Err {
+    let c = how.layout.channels
+    if c < 1 || c > 8 || how.bits < 8 || how.bits > 24 || how.rate < 1 || how.rate > 0xFFFFF {
+        to.free()
+        return err(block.Err.Unsupported)
+    }
+    let level = LEVELS[math.clamp(how.level, 0, 8)]
+    let o = mem.create[Out](alloc)
+    let room = mem.alloc_array[i32](alloc, 9 * (MOST + 16))
+    let seen = mem.alloc_array[f64](alloc, MOST + 16)
+    let row = fn(room: ^i32, k: i64) -> ^i32 { return ^room[k * (MOST + 16)] }
+    var scratch: [4]Scratch = [Scratch { x: room, r: room, best: room, seen }; 4]
+    loop k in 0..4 {
+        scratch[k].r = row(room, 1 + 2 * k)
+        scratch[k].best = row(room, 2 + 2 * k)
+    }
+    // As it is, each number and some more; twice, since two channels are written in the end as whichever way is less.
+    let long = MOST * c * 5 + 1024
+    o.* = Out {
+        alloc, to, how, level, rows: mem.alloc_array[i32](alloc, (c + 2) * MOST), have: 0, scratch, room, seen,
+        windows: mem.alloc_array[f32](alloc, 4 * MOST), round: [codec.Round { }; 8], sum: md5_new(), woven: mem.alloc_array[u8](alloc, MOST * c * 3),
+        buf: mem.alloc_array[u8](alloc, long), buf_long: long, at: 0, frames: 0, pieces: 0, least: 0xFFFFFF, most: 0,
+    }
+    loop i in 0..8 { o.round[i].seed = (i * 7919 + 1) as u32 }
+    loop k in 0..level.views { view(k, level.frames, ^o.windows[k * MOST]) }
+    o.begin() catch |e| {
+        o.free()
+        return err(e)
+    }
+    return ok(o)
+}
+/// A new file at `path`.
+up fn create(alloc: mem.Allocator, path: str, how: Save) -> *Out ! block.Err { return write_to(alloc, try codec.new_file(alloc, path), how) }
+
+fn Out.piece(o: *Out) -> void ! block.Err {
+    let (c, n) = (o.how.layout.channels, o.have)
+    if n == 0 { return ok() }
+    let size = o.how.bits
+    // The sum is over the numbers as they lie in a WAV.
+    let wide = (size + 7) / 8
+    if wide == 2 {
+        let w = o.woven as ^i16
+        loop k in 0..c {
+            let from = ^o.rows[k * MOST]
+            loop i in 0..n { w[i * c + k] = from[i] as i16 }
+        }
+    } else {
+        loop k in 0..c { loop i in 0..n { loop j in 0..wide { o.woven[(i * c + k) * wide + j] = ((o.rows[k * MOST + i] >> (8 * j as i32)) & 0xFF) as u8 } } }
+    }
+    o.sum.add(o.woven[0..n * c * wide])
+
+    // A last piece that is shorter is looked at as it is.
+    if n < o.level.frames { loop k in 0..o.level.views { view(k, n, ^o.windows[k * MOST]) } }
+    let row = fn(rows: ^i32, k: i64) -> ^i32 { return ^rows[k * MOST] }
+    // Two channels: left and right, left and difference, difference and right, mean and difference.
+    var how = 0
+    var ways: [4]Way = [Way { }; 4]
+    let tries = c == 2 && o.level.tries
+    if c == 2 && o.level.both {
+        let (l, r, mid, side) = (row(o.rows, 0), row(o.rows, 1), row(o.rows, 2), row(o.rows, 3))
+        loop i in 0..n {
+            mid[i] = (l[i] + r[i]) >> 1
+            side[i] = l[i] - r[i]
+        }
+        var costs: [4]f64 = [0.0; 4]
+        loop k in 0..4 {
+            let x = row(o.rows, k)
+            if tries {
+                ways[k] = look(&o.scratch[k], x, n, size + (if k == 3 { 1 } else { 0 }), &o.level, o.windows)
+                costs[k] = ways[k].cost as f64
+                continue
+            }
+            // By a guess: how large its second differences are.
+            var sum = 0
+            loop i in 2..n { sum += math.abs(x[i] - 2 * x[i - 1] + x[i - 2]) as i64 }
+            costs[k] = math.log2(sum as f64 / n as f64 + 1.0)
+        }
+        let all = [costs[0] + costs[1], costs[0] + costs[3], costs[3] + costs[1], costs[2] + costs[3]]
+        loop k in 1..4 { if all[k] < all[how] { how = k } }
+    }
+    var b = Bits { p: o.buf, at: 0, held: 0, many: 0 }
+    b.put(0xFFF8, 16)
+    let code = rate_code(o.how.rate)
+    // How many frames, in 16 bits further on, unless it is one of the usual.
+    let long = if n == 4096 { 12 } else if n == 1152 { 3 } else { 7 }
+    b.put(long, 4)
+    b.put(code, 4)
+    b.put((if c == 2 && how > 0 { 7 + how } else { c - 1 }), 4)
+    b.put(SIZES[size], 3)
+    b.put(0, 1)
+    // Which piece it is, as UTF-8 has it.
+    let x = o.pieces
+    if x < 0x80 { b.put(x, 8) } else {
+        var more = 1
+        loop x >> (5 * more + 6) != 0 { more += 1 }
+        b.put(((0xFF00 >> (more + 1)) & 0xFF) | (x >> (6 * more)), 8)
+        loop k in 0..more { b.put(0x80 | ((x >> (6 * (more - 1 - k))) & 0x3F), 8) }
+    }
+    if long == 7 { b.put(n - 1, 16) }
+    // Its own sum, over what is written so far.
+    var early = b
+    early.end()
+    b.put(flac.sum8(o.buf[0..early.at]), 8)
+
+    if c == 2 {
+        let from: [4][2]i64 = [[0, 1], [0, 3], [3, 1], [2, 3]]
+        loop k in 0..2 {
+            let which = from[how][k]
+            let (r, wide) = (row(o.rows, which), size + (if which == 3 { 1 } else { 0 }))
+            if !tries { ways[which] = look(&o.scratch[which], r, n, wide, &o.level, o.windows) }
+            tell(&b, &o.scratch[which], r, n, wide, &ways[which])
+        }
+    } else {
+        loop k in 0..c {
+            let r = row(o.rows, k)
+            let w = look(&o.scratch[0], r, n, size, &o.level, o.windows)
+            tell(&b, &o.scratch[0], r, n, size, &w)
+        }
+    }
+    b.end()
+    let sum = flac.sum16(o.buf[0..b.at])
+    b.put(sum, 16)
+    b.end()
+    try o.to.put(o.at, o.buf[0..b.at])
+    o.at += b.at
+    o.least = math.min(o.least, b.at)
+    o.most = math.max(o.most, b.at)
+    o.frames += n
+    o.pieces += 1
+    o.have = 0
+    return ok()
+}
+
+up fn Out.write(o: *Out, rows: []^f32, frames: i64) -> void ! block.Err {
+    assert(rows.len == o.how.layout.channels)
+    var done = 0
+    loop done < frames {
+        let n = math.min(frames - done, o.level.frames - o.have)
+        loop c in 0..rows.len { o.round[c].run(^rows[c][done], n, o.how.bits, ^o.rows[c * MOST + o.have]) }
+        o.have += n
+        done += n
+        if o.have == o.level.frames { try o.piece() }
+    }
+    return ok()
+}
+up fn Out.finish(o: *Out) -> void ! block.Err {
+    try o.piece()
+    if o.pieces == 0 { o.least = 0 }
+    return o.head(o.sum.done())
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test "the sum is the one that everybody has" {
+    var m = md5_new()
+    m.add(^"The quick brown fox jumps over the lazy dog"[..])
+    let a = m.done()
+    assert(a[0] == 0x9E && a[1] == 0x10 && a[2] == 0x7D && a[15] == 0xD6)
+    m = md5_new()
+    assert(m.done()[0] == 0xD4)
+}
+
+test "what is written is read back bit for bit, whatever it is" {
+    let room = mem.alloc_array[f32](&mem.heap, 8 * 9000 * 2)
+    defer mem.free_array[f32](&mem.heap, room, 8 * 9000 * 2)
+    loop level in 0..9 {
+        loop kind in 0..7 {
+            let bits_ = if kind == 6 { 24 } else if kind == 5 { 8 } else { 16 }
+            let c = if kind == 4 { 3 } else if kind == 3 { 1 } else { 2 }
+            let frames = [9000, 4096, 1, 33, 5000, 1153, 8192][kind]
+            var (rows, back) = ([room; 8], [room; 8])
+            var seed: u32 = 77
+            let full = (1 << (bits_ - 1)) as f32
+            loop k in 0..c {
+                rows[k] = ^room[k * 9000]
+                back[k] = ^room[(8 + k) * 9000]
+                loop i in 0..frames {
+                    seed = seed *% 1664525 +% 1013904223
+                    let noise = (seed >> 16) as f32 / 32768.0 - 1.0
+                    let x = match kind {
+                        // A tone and some noise; noise as loud as can be; a hum with silence; steps of 256; loud and square.
+                        1 => noise
+                        2 => 0.25
+                        4 => if i < 2000 { 0.0 } else { math.sin(i as f32 * 0.01) * 0.9 }
+                        6 => math.floor(noise * 16.0 + math.sin(i as f32 * 0.02) * 60.0) / 128.0
+                        5 => if (i / 50) % 2 == 0 { -1.0 } else { 0.99 }
+                        _ => math.sin(i as f32 * (0.05 + k as f32 * 0.001)) * 0.6 + noise * 0.01
+                    }
+                    rows[k][i] = math.round(x * full * 0.999) / full
+                }
+            }
+            var file = codec.Bytes.new(&mem.heap)
+            defer file.drop()
+            let o = try write_to(&mem.heap, &file, Save { rate: if kind == 0 { 44100 } else { 12345 }, layout: block.Layout.of(c), bits: bits_, level })
+            defer o.free()
+            // In pieces of any length.
+            var at = 0
+            loop at < frames {
+                let n = math.min(frames - at, 700 + at / 3)
+                var some = rows
+                loop k in 0..c { some[k] = ^rows[k][at] }
+                try o.write(some[0..c], n)
+                at += n
+            }
+            try o.finish()
+            let f = try flac.open(&mem.heap, codec.memory(&mem.heap, file.all()))
+            defer f.free()
+            let said = f.info()
+            let all = said.frames
+            assert(all != null && all == frames && said.bits == bits_ && said.rate == o.how.rate)
+            assert((try f.read(back[0..c], 9000)) == frames)
+            loop k in 0..c { loop i in 0..frames { assert(rows[k][i] == back[k][i]) } }
+            // The noise alone is nine of the sixteen bits.
+            if kind == 0 { assert(file.all().len < frames * c * 2 * (if level < 3 { 75 } else { 65 }) / 100) }
+        }
+    }
+}
+
+test "words, pictures and the repeat go along" {
+    var t = codec.Tags.new(&mem.heap)
+    defer t.free()
+    t.add("TITLE", ^"Dröhnen"[..])
+    t.add("BPM", ^"92"[..])
+    t.picture("image/png", ^"front"[..], ^"not really one"[..])
+    var file = codec.Bytes.new(&mem.heap)
+    defer file.drop()
+    let o = try write_to(&mem.heap, &file, Save { rate: 48000, layout: block.MONO, tags: &t, repeat: codec.Repeat { from: 100, to: 900 } })
+    defer o.free()
+    var x: [1000]f32 = [0.0; 1000]
+    try o.write([x[..].ptr][..], 1000)
+    try o.finish()
+    let f = try flac.open(&mem.heap, codec.memory(&mem.heap, file.all()))
+    defer f.free()
+    let title = f.tags().find("title")
+    let again = f.info().repeat
+    assert(title != null && title == "Dröhnen" && again != null && again.from == 100 && again.to == 900)
+    let p = f.tags().pictures.slice()
+    assert(p.len == 1 && p[0].kind == "image/png" && p[0].bytes.len == 14)
+}

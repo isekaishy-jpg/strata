@@ -1,0 +1,698 @@
+//! Opus: what voices go over networks as, and the smallest files of music. Its files, and its packets by themselves.
+//!
+//!     let o = try opus.open(alloc, try codec.file(alloc, "talk.opus"))            // a codec.Reader
+//!
+//!     let d = opus.Decoder.new(alloc, 1)                                          // an arrive.Decoder, for packets of 20 ms
+//!     let a = arrive.Arrive.new(alloc, d, arrive.Setup { })
+//!
+//! All of it is read: both halves, `silk` for voices and `celt` for the rest, and going between them; what a packet says again
+//! of the one before; several streams side by side, up to 7.1 and beyond; and several files in a row as one, as long as they
+//! have the same channels. What comes out has 48000 frames a second, whatever went in. The official test vectors pass, and the
+//! coder ends each of their packets in the state that they say.
+//!
+//! After the RFC 6716, 7845 and 8251 and their reference, whose licence is in `kit/audio/LICENCES.txt`.
+
+use std.math
+use std.mem
+use std.vec
+test use std.testing
+use kit.audio.block
+use kit.audio.codec
+use celt
+use ogg
+use range
+use silk
+use tags
+
+/// The only rate that comes out.
+up let RATE = 48000
+/// How many frames a packet has at the most: 120 ms.
+up let LONGEST = 5760
+
+// ---------------------------------------------------------------------------
+// Packets
+
+/// What a packet is cut into: one frame or several of one length.
+up type Cut = {
+    bytes: []u8,
+    /// How long each frame is, and how many channels it has.
+    each: i64,
+    channels: i64,
+    many: i64,
+    at: [48]i64,
+    long: [48]i64,
+    /// How much of the bytes it took.
+    end: i64,
+}
+
+fn each_of(head: u8) -> i64 {
+    let (x, k) = (head as i64 >> 3, head as i64 >> 3 & 3)
+    if x >= 16 { return 120 << k }
+    if x >= 12 { return 480 << (k & 1) }
+    return if k == 3 { 2880 } else { 480 << k }
+}
+// How long the next frame is, and how many bytes said it; -1 if there are none.
+fn sized(b: []u8, at: i64) -> (i64, i64) {
+    if at >= b.len { return (-1, 0) }
+    let x = b[at] as i64
+    if x < 252 { return (x, 1) }
+    if at + 1 >= b.len { return (-1, 0) }
+    return (4 * b[at + 1] as i64 + x, 2)
+}
+/// Cuts a packet up, or `null` for what is none. `told`: it says itself how long it is, as all but the last of several streams do.
+up fn cut(b: []u8, told: bool) -> ?Cut {
+    if b.len < 1 { return null }
+    var c = Cut { bytes: b, each: each_of(b[0]), channels: if (b[0] & 4) != 0 { 2 } else { 1 }, many: 1, at: [0; 48], long: [0; 48], end: 0 }
+    var (at, end, same) = (1, b.len, true)
+    var pad = 0
+    match b[0] & 3 {
+        0 => {}
+        1 => c.many = 2
+        2 => {
+            c.many = 2
+            same = false
+        }
+        _ => {
+            if b.len < 2 { return null }
+            c.many = b[1] as i64 & 63
+            same = (b[1] & 0x80) == 0
+            at = 2
+            if c.many < 1 || c.each * c.many > LONGEST { return null }
+            if (b[1] & 0x40) != 0 {
+                loop {
+                    if at >= b.len { return null }
+                    let p = b[at] as i64
+                    at += 1
+                    pad += math.min(p, 254)
+                    if p < 255 { break }
+                }
+            }
+            end -= pad
+        }
+    }
+    if at > end { return null }
+    let last = c.many - 1
+    if !same {
+        loop i in 0..last {
+            let (n, took) = sized(b[0..end], at)
+            if n < 0 { return null }
+            c.long[i] = n
+            at += took
+        }
+    }
+    if told {
+        let (n, took) = sized(b[0..end], at)
+        if n < 0 { return null }
+        at += took
+        c.long[last] = n
+        if same { loop i in 0..last { c.long[i] = n } }
+    } else if same {
+        if (end - at) % c.many != 0 { return null }
+        loop i in 0..c.many { c.long[i] = (end - at) / c.many }
+    } else {
+        c.long[last] = end - at
+        loop i in 0..last { c.long[last] -= c.long[i] }
+    }
+    loop i in 0..c.many {
+        c.at[i] = at
+        if c.long[i] < 0 || c.long[i] > 1275 { return null }
+        at += c.long[i]
+        if at > end { return null }
+    }
+    c.end = at + pad
+    return c
+}
+
+// ---------------------------------------------------------------------------
+// One stream
+
+// Which halves a frame is made of.
+type Mode: u8 = | None | Voice | Both | Music
+
+type Room = [2][240]f32
+/// One stream of one or two channels, whatever the packets have: an `arrive.Decoder`.
+up type Decoder = {
+    alloc: mem.Allocator,
+    channels: i64,
+    celt: *celt.Reader,
+    silk: *silk.Reader,
+    mode: Mode,
+    // How many channels the last packet had, up to which band it went, and which rate the lower half had.
+    inside: i64,
+    end: i64,
+    khz: i64,
+    // How long its frames were: what is missing goes on in such.
+    each: i64,
+    // The last frame had music at its end already.
+    doubled: bool,
+    // Rows for making a frame.
+    low: [2][2880]i16,
+    last: Room,
+    extra: Room,
+    /// The state of the coder after the last frame, by which two readers can be compared.
+    state: i64,
+}
+
+/// As if nothing had been read: before going on elsewhere in a stream.
+up fn Decoder.clear(d: *Decoder) {
+    d.celt.clear()
+    d.silk.clear()
+    d.mode = Mode.None
+    d.inside = d.channels
+    d.end = celt.BANDS
+    d.khz = 16
+    d.each = 120
+    d.doubled = false
+    d.state = 0
+}
+up fn Decoder.new(alloc: mem.Allocator, channels: i64) -> *Decoder {
+    let d = mem.create[Decoder](alloc)
+    d.alloc = alloc
+    d.channels = channels
+    d.celt = celt.Reader.new(alloc, channels)
+    d.silk = mem.create[silk.Reader](alloc)
+    mem.zero_bytes(d.silk as ^u8, sizeof(silk.Reader))
+    d.silk.start(channels)
+    d.clear()
+    return d
+}
+up fn Decoder.free(d: *Decoder) {
+    d.celt.free()
+    mem.destroy(d.alloc, d.silk)
+    mem.destroy(d.alloc, d)
+}
+up fn Decoder.rate(d: *Decoder) -> i64 { return RATE }
+up fn Decoder.layout(d: *Decoder) -> block.Layout { return block.Layout.of(d.channels) }
+
+type Pair = [2]^f32
+fn on(p: Pair, n: i64) -> Pair { return [^p[0][n], ^p[1][n]] }
+fn pair_of(r: *Room) -> Pair { return [^r[0][0], ^r[1][0]] }
+
+// From one to the other in 2.5 ms.
+fn faded(from: Pair, to: Pair, out: Pair, channels: i64) {
+    loop c in 0..channels {
+        loop i in 0..120 {
+            let w = celt.SLOPE[i] * celt.SLOPE[i]
+            out[c][i] = w * to[c][i] + (1.0 - w) * from[c][i]
+        }
+    }
+}
+
+// The lower half, of `size` frames, into `low`; and that added to what is there.
+fn Decoder.voice(d: *Decoder, c: *range.Coder, what: silk.Packet, size: i64) {
+    let rows = &d.low
+    d.silk.expect(d.khz, d.inside, math.max(size / 48, 10))
+    var at = 0
+    loop at < size { at += d.silk.read(c, what, at == 0, [^rows[0][at], ^rows[1][at]][0..d.channels]) }
+}
+fn Decoder.lower(d: *Decoder, size: i64, out: Pair) {
+    loop k in 0..d.channels {
+        let (to, x) = (out[k], ^d.low[k][0])
+        loop i in 0..size { to[i] += x[i] as f32 * (1.0 / 32768.0) }
+    }
+}
+
+// Goes on for `size` frames without a packet.
+fn Decoder.gap(d: *Decoder, size: i64, out: Pair) {
+    d.state = 0
+    let mode = if d.doubled { Mode.Music } else { d.mode }
+    var at = 0
+    loop at < size {
+        var n = math.min(math.min(size - at, d.each), 960)
+        let to = on(out, at)
+        if mode == Mode.None { loop c in 0..d.channels { mem.zero_bytes(to[c] as ^u8, n * 4) } } else {
+            if n > 480 && n < 960 { n = 480 } else if mode != Mode.Voice && n > 240 && n < 480 { n = 240 }
+            if mode == Mode.Voice { loop c in 0..d.channels { mem.zero_bytes(to[c] as ^u8, n * 4) } } else {
+                let lm = if n >= 960 { 3 } else if n >= 480 { 2 } else if n >= 240 { 1 } else { 0 }
+                d.celt.lose(if mode == Mode.Both { 17 } else { 0 }, d.end, lm, to[..][0..d.channels])
+            }
+            if mode != Mode.Music {
+                var none: [1]u8 = [0]
+                var c = range.Coder.reads(none[0..0])
+                d.voice(&c, silk.Packet.Lost, n)
+                d.lower(n, to)
+            }
+            d.mode = mode
+            d.doubled = false
+        }
+        at += n
+    }
+}
+
+// One frame. `again` is what a packet says of the one before.
+fn Decoder.frame(d: *Decoder, b: []u8, head: u8, size: i64, again: bool, out: Pair) -> bool {
+    if b.len <= 1 {
+        d.gap(size, out)
+        return true
+    }
+    let kind = head as i64 >> 3
+    let mode = if kind >= 16 { Mode.Music } else if kind >= 12 { Mode.Both } else { Mode.Voice }
+    let inside = if (head & 4) != 0 { 2 } else { 1 }
+    var c = range.Coder.reads(b)
+    var fine = true
+    let channels = d.channels
+    let rows = out[..][0..channels]
+    // From one kind to the other the last goes on for 5 ms, and the new comes in under it.
+    var goes = d.mode != Mode.None && ((mode == Mode.Music && d.mode != Mode.Music && !d.doubled) || (mode != Mode.Music && d.mode == Mode.Music))
+    let last = pair_of(&d.last)
+    let short = math.min(240, size)
+    if goes && mode == Mode.Music { d.gap(short, last) }
+
+    d.inside = inside
+    if mode != Mode.Music {
+        if d.mode == Mode.Music { d.silk.clear() }
+        d.khz = if mode == Mode.Both || kind >= 8 { 16 } else if kind >= 4 { 12 } else { 8 }
+    }
+    // The voice is read first, but what is above it says where it goes.
+    if mode != Mode.Music { d.voice(&c, if again { silk.Packet.Twice } else { silk.Packet.Here }, size) }
+    // At a change there may be 5 ms of music on top.
+    var (more, before) = (0, false)
+    if !again && mode != Mode.Music && c.tell() + 17 + (if mode == Mode.Both { 20 } else { 0 }) <= 8 * b.len {
+        if mode == Mode.Voice || c.bit(12) {
+            before = c.bit(1)
+            more = if mode == Mode.Both { c.among(256) + 2 } else { b.len - (c.tell() + 7) / 8 }
+            if (b.len - more) * 8 < c.tell() {
+                more = 0
+                before = false
+                c.size = 0
+            } else { c.size -= more }
+        }
+    }
+    let left = c.size
+    if more > 0 { goes = false }
+    if goes && mode != Mode.Music { d.gap(short, last) }
+    d.inside = inside
+    let width = if kind >= 16 { kind >> 2 & 3 } else if kind >= 14 { 3 } else if kind >= 12 { 2 } else { math.min(kind >> 2, 1) }
+    d.end = [13, 17, 19, 21][width]
+    let extra = pair_of(&d.extra)
+    var other = 0
+    if more > 0 && before {
+        var e = range.Coder.reads(b[left..left + more])
+        if more > 1 { let _ = d.celt.read(&e, inside, 0, d.end, 1, extra[..][0..channels]) } else { d.celt.lose(0, d.end, 1, extra[..][0..channels]) }
+        other = d.celt.rng
+    }
+    if mode != Mode.Voice {
+        if mode != d.mode && d.mode != Mode.None && !d.doubled { d.celt.clear() }
+        let lm = if size >= 960 { 3 } else if size >= 480 { 2 } else if size >= 240 { 1 } else { 0 }
+        let first = if mode == Mode.Both { 17 } else { 0 }
+        if again || left <= 1 { d.celt.lose(first, d.end, lm, rows) } else { fine = d.celt.read(&c, inside, first, d.end, lm, rows) }
+    } else {
+        loop k in 0..channels { mem.zero_bytes(out[k] as ^u8, size * 4) }
+        if d.mode == Mode.Both && !(more > 0 && before && d.doubled) {
+            // The upper half fades out.
+            let still = [0xFF as u8, 0xFF]
+            var e = range.Coder.reads(still[..])
+            let _ = d.celt.read(&e, inside, 0, d.end, 0, rows)
+        }
+    }
+    if mode != Mode.Music { d.lower(size, out) }
+    if more > 0 && !before {
+        d.celt.clear()
+        var e = range.Coder.reads(b[left..left + more])
+        if more > 1 { let _ = d.celt.read(&e, inside, 0, d.end, 1, extra[..][0..channels]) } else { d.celt.lose(0, d.end, 1, extra[..][0..channels]) }
+        other = d.celt.rng
+        let tail = on(out, size - 120)
+        faded(tail, on(extra, 120), tail, channels)
+    }
+    if more > 0 && before && (d.mode != Mode.Voice || d.doubled) {
+        loop k in 0..channels { mem.copy_bytes(out[k] as ^u8, extra[k] as ^u8, 480) }
+        let next = on(out, 120)
+        faded(on(extra, 120), next, next, channels)
+    }
+    if goes {
+        if size >= 240 {
+            loop k in 0..channels { mem.copy_bytes(out[k] as ^u8, last[k] as ^u8, 480) }
+            let next = on(out, 120)
+            faded(on(last, 120), next, next, channels)
+        } else { faded(last, out, out, channels) }
+    }
+    d.state = if left > 1 { c.rng ^ other } else { 0 }
+    d.mode = mode
+    d.doubled = more > 0 && !before
+    return fine
+}
+
+fn Decoder.pair(d: *Decoder, rows: []^f32) -> Pair { return [rows[0], rows[math.min(1, d.channels - 1)]] }
+
+/// Puts the sound of a packet that is cut up into `rows`, at least `each * many` frames each. False if some of it is broken;
+/// there is something in all of them then too.
+up fn Decoder.put(d: *Decoder, c: Cut, rows: []^f32) -> bool {
+    var fine = true
+    let to = d.pair(rows)
+    d.each = c.each
+    loop i in 0..c.many { fine = d.frame(c.bytes[c.at[i]..c.at[i] + c.long[i]], c.bytes[0], c.each, false, on(to, i * c.each)) && fine }
+    return fine
+}
+/// The sound of a packet, which must be of exactly so many frames.
+up fn Decoder.decode(d: *Decoder, packet: []u8, rows: []^f32, frames: i64) -> bool {
+    let c = cut(packet, false)
+    if c == null || c.each * c.many != frames { return false }
+    return d.put(c, rows)
+}
+/// What was in the packet before `next`, if that says so, as those for voices do when they are asked to.
+up fn Decoder.before(d: *Decoder, next: []u8, rows: []^f32, frames: i64) -> bool {
+    let c = cut(next, false)
+    if c == null || c.each > frames || next[0] >= 0x80 || d.mode == Mode.Music { return false }
+    // Whether it does is among its first bits: for each channel one for each 20 ms, and then this.
+    if c.long[0] < 1 { return false }
+    let turns = math.max(1, c.each / 960)
+    let bits = c.bytes[c.at[0]] as i64
+    if (bits >> (7 - turns) & 1) == 0 && !(c.channels == 2 && (bits >> math.max(6 - 2 * turns, 0) & 1) == 1) { return false }
+    let to = d.pair(rows)
+    if frames > c.each { d.gap(frames - c.each, to) }
+    d.each = c.each
+    return d.frame(c.bytes[c.at[0]..c.at[0] + c.long[0]], next[0], c.each, true, on(to, frames - c.each))
+}
+/// Goes on from what was there last, more and more softly. `frames` is a multiple of 120.
+up fn Decoder.lost(d: *Decoder, rows: []^f32, frames: i64) -> bool {
+    assert(frames % 120 == 0)
+    if d.mode == Mode.None { return false }
+    d.gap(frames, d.pair(rows))
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Files
+
+// So much is read before the place one goes to, as each frame is told by what the last was: the difference to reading from the
+// beginning falls to a sixteenth with every 80 ms, which RFC 7845 asks for, and is below 16 bits after these 320.
+let EARLY = 15360
+// The numbers of a file say nothing of a channel that is to stay silent.
+let STILL = 255
+
+/// A file being read: a `codec.Reader`. Its frames are counted from the first that is to be heard, as the file says. After
+/// `seek` they are the same frames, and their numbers those of a reader that came from the beginning to about 0.00001.
+up type Opus = {
+    alloc: mem.Allocator,
+    pages: ogg.Ogg,
+    notes: codec.Tags,
+    said: codec.Info,
+    links: vec.Vec[ogg.Link],
+    link: i64,
+    // What the head of the link says: how many frames to leave out at the beginning, how much louder, and of which stream each
+    // channel is.
+    skip: i64,
+    gain: f32,
+    streams: i64,
+    pairs: i64,
+    map: [block.CHANNELS]i64,
+    ones: [block.CHANNELS]?*Decoder,
+    // A packet's frames, for each channel, and those of one stream. The first is the one of time `time`, as the pages count,
+    // -1 while that is not known.
+    ready: ^f32,
+    ready_long: i64,
+    have: i64,
+    time: i64,
+    at: i64,
+}
+
+fn Opus.shut(v: *Opus) {
+    loop i in 0..block.CHANNELS {
+        let d = v.ones[i]
+        if d != null { d.free() }
+        v.ones[i] = null
+    }
+    if v.ready_long > 0 { mem.free_array[f32](v.alloc, v.ready, v.ready_long) }
+    v.ready_long = 0
+}
+up fn Opus.free(v: *Opus) {
+    v.shut()
+    v.links.free()
+    v.notes.free()
+    v.pages.free()
+    mem.destroy(v.alloc, v)
+}
+
+fn named(b: []u8, name: str) -> bool { return b.len >= 8 && b[0..8] as str == name }
+/// Whether a stream that begins with this packet is one.
+up fn begins(b: []u8) -> bool { return named(b, "OpusHead") }
+
+/// For `Ogg.chain`.
+up fn Opus.enter(v: *Opus, from: i64, end: i64, words: bool) -> codec.Info ! block.Err {
+    v.shut()
+    let o = &v.pages
+    o.end = end
+    o.go(from)
+    // The first of the streams that begin here that is one.
+    o.serial = -1
+    var at = from
+    loop {
+        let p = try o.find(at, end)
+        if p == null || !p.first { return err(block.Err.Unknown) }
+        o.go(p.at)
+        o.serial = p.serial
+        let one = try o.next()
+        if one != null && begins(one.bytes) { break }
+        at = p.at + p.long
+    }
+    o.go(at)
+    let first = try o.next()
+    if first == null || first.bytes.len < 19 { return err(block.Err.Broken(at)) }
+    let b = first.bytes
+    if b[8] > 15 { return err(block.Err.Unsupported) }
+    let channels = b[9] as i64
+    let family = b[18] as i64
+    v.skip = codec.number(b, 10, 2, false)
+    v.gain = math.exp2(codec.number(b, 16, 2, false) as i16 as f32 * 6.48814081e-4)
+    if channels < 1 { return err(block.Err.Broken(at)) }
+    if channels > block.CHANNELS || (family > 2 && family != 255) { return err(block.Err.Unsupported) }
+    if family == 0 {
+        if channels > 2 { return err(block.Err.Broken(at)) }
+        v.streams = 1
+        v.pairs = channels - 1
+        v.map[0] = 0
+        v.map[1] = 1
+    } else {
+        if b.len < 21 + channels || (family == 1 && channels > 8) { return err(block.Err.Broken(at)) }
+        v.streams = b[19] as i64
+        v.pairs = b[20] as i64
+        if v.streams < 1 || v.pairs > v.streams || v.streams + v.pairs > 255 { return err(block.Err.Broken(at)) }
+        if v.streams > block.CHANNELS { return err(block.Err.Unsupported) }
+        loop c in 0..channels {
+            v.map[c] = b[21 + c] as i64
+            if v.map[c] != STILL && v.map[c] >= v.streams + v.pairs { return err(block.Err.Broken(at)) }
+        }
+    }
+    let second = try o.next()
+    if second == null || !named(second.bytes, "OpusTags") { return err(block.Err.Broken(at)) }
+    if words { tags.comments(&v.notes, second.bytes[8..]) }
+
+    loop i in 0..v.streams { v.ones[i] = Decoder.new(v.alloc, if i < v.pairs { 2 } else { 1 }) }
+    v.ready_long = (channels + 2) * LONGEST
+    v.ready = mem.alloc_array[f32](v.alloc, v.ready_long)
+    v.have = 0
+    v.time = -1
+    // The channels of families 2 and 255 stand for no speakers.
+    let layout = if family < 2 || channels <= 2 { block.Layout.of(channels) } else { block.Layout { channels, mask: 0 } }
+    return ok(codec.Info { format: codec.Format.Opus, rate: RATE, layout, frames: null, bits: 16, floats: false, repeat: null })
+}
+
+// How long a packet lasts, 0 for none.
+fn lasts(b: []u8) -> i64 {
+    if b.len < 1 { return 0 }
+    let many = match b[0] & 3 {
+        0 => 1
+        3 => if b.len > 1 { b[1] as i64 & 63 } else { 0 }
+        _ => 2
+    }
+    let all = many * each_of(b[0])
+    return if all <= LONGEST { all } else { 0 }
+}
+
+/// For `Ogg.chain`.
+up fn Opus.measure(v: *Opus, l: *ogg.Link) -> void ! block.Err {
+    let o = &v.pages
+    let page = o.page
+    l.serial = o.serial
+    l.data = if page != null { page.at + page.long } else { l.end }
+    var sum = 0
+    loop {
+        let p = try o.next()
+        if p == null { break }
+        sum += lasts(p.bytes)
+        if p.time < 0 { continue }
+        // A last page that says less than there is cuts the end. Any other that does is wrong.
+        l.zero = math.max(p.time - sum, 0)
+        break
+    }
+    let last = try o.last_page(l.serial, l.data, l.end)
+    l.frames = if last != null { math.max(last.time - l.zero - v.skip, 0) } else { 0 }
+    return ok()
+}
+
+// Makes the frames of a packet.
+fn Opus.make(v: *Opus, bytes: []u8) {
+    v.have = 0
+    let channels = v.said.layout.channels
+    let spare = [^v.ready[channels * LONGEST], ^v.ready[(channels + 1) * LONGEST]]
+    let order = if v.said.layout.mask == 0 { ogg.order(1) } else { ogg.order(channels) }
+    var (rest, long) = (bytes, 0)
+    loop i in 0..v.streams {
+        let (c, d) = (cut(rest, i < v.streams - 1), v.ones[i])
+        if c == null || d == null { return }
+        if i == 0 { long = c.each * c.many }
+        if c.each * c.many != long { return }
+        let wide = d.channels
+        let _ = d.put(c, spare[0..wide])
+        let first = if i < v.pairs { 2 * i } else { i + v.pairs }
+        loop k in 0..channels {
+            let which = v.map[k] - first
+            if v.map[k] == STILL || which < 0 || which >= wide { continue }
+            let (to, x) = (^v.ready[order[k] * LONGEST], spare[which])
+            loop n in 0..long { to[n] = x[n] * v.gain }
+        }
+        rest = rest[c.end..]
+    }
+    loop k in 0..channels { if v.map[k] == STILL { mem.zero_bytes(^v.ready[order[k] * LONGEST] as ^u8, long * 4) } }
+    v.have = long
+}
+
+// Goes to where the frames from `time` on, as the pages count, can be made.
+fn Opus.wind(v: *Opus, l: *ogg.Link, time: i64) -> void ! block.Err {
+    let o = &v.pages
+    loop i in 0..v.streams {
+        let d = v.ones[i]
+        if d != null { d.clear() }
+    }
+    v.have = 0
+    // The last packet of a page tells the time, and what follows is made.
+    let near = try o.before(l.serial, l.data, l.end, time - EARLY)
+    if near != null {
+        o.go(near.at)
+        loop {
+            let p = try o.next()
+            if p == null { break }
+            if p.time >= 0 {
+                v.time = p.time
+                return ok()
+            }
+        }
+    }
+    o.go(l.data)
+    v.time = l.zero
+    return ok()
+}
+up fn Opus.seek(v: *Opus, frame: i64) -> void ! block.Err {
+    let links = v.links.slice()
+    let all = links[links.len - 1].first + links[links.len - 1].frames
+    v.at = math.clamp(frame, 0, all)
+    if v.at == all { return ok() }
+    var i = 0
+    loop i < links.len - 1 && v.at >= links[i + 1].first { i += 1 }
+    let l = &links[i]
+    if i != v.link {
+        v.link = -1
+        let _ = try v.enter(l.from, l.end, false)
+        v.pages.serial = l.serial
+        v.link = i
+    }
+    let time = v.at - l.first + l.zero + v.skip
+    // It may be there already.
+    if v.time >= 0 && time >= v.time && time < v.time + v.have { return ok() }
+    return v.wind(l, time)
+}
+fn Opus.parse(v: *Opus) -> void ! block.Err {
+    v.said = try v.pages.chain(v as ogg.Kind, &v.links)
+    v.said.repeat = tags.repeat(&v.notes, v.said.frames)
+    v.link = -1
+    return v.seek(0)
+}
+/// `from` belongs to it from here on, whether it can be read or not.
+up fn open(alloc: mem.Allocator, from: codec.From) -> *Opus ! block.Err {
+    let v = mem.create[Opus](alloc)
+    mem.zero_bytes(v as ^u8, sizeof(Opus))
+    v.alloc = alloc
+    v.pages = ogg.Ogg.new(alloc, from)
+    v.notes = codec.Tags.new(alloc)
+    v.links = vec.Vec.new[ogg.Link](alloc)
+    v.parse() catch |e| {
+        v.free()
+        return err(e)
+    }
+    return ok(v)
+}
+up fn Opus.info(v: *Opus) -> codec.Info { return v.said }
+up fn Opus.tags(v: *Opus) -> *codec.Tags { return &v.notes }
+
+// The next frames that are ready: from which place in `ready` on, and how many; as silence, if the place is below 0.
+fn Opus.more(v: *Opus) -> (i64, i64) ! block.Err {
+    let l = &v.links.slice()[v.link]
+    let time = v.at - l.first + l.zero + v.skip
+    let left = l.frames - (v.at - l.first)
+    loop {
+        if v.time >= 0 && v.have > 0 {
+            if v.time > time { return ok((-1, math.min(v.time - time, left))) }
+            if time < v.time + v.have { return ok((time - v.time, math.min(v.time + v.have - time, left))) }
+        }
+        let p = try v.pages.next()
+        // It says that there is more than there is.
+        if p == null { return ok((-1, left)) }
+        // Some was lost, and nobody knows how much until the next time is told.
+        let after = if v.time >= 0 && !p.gap { v.time + v.have } else { -1 }
+        v.make(p.bytes)
+        v.time = after
+        if p.time >= 0 && (after < 0 || (!p.last && after != p.time - v.have)) { v.time = math.max(p.time - v.have, 0) }
+    }
+}
+up fn Opus.read(v: *Opus, rows: []^f32, frames: i64) -> i64 ! block.Err {
+    assert(rows.len == v.said.layout.channels)
+    let links = v.links.slice()
+    let all = links[links.len - 1].first + links[links.len - 1].frames
+    var done = 0
+    loop done < frames && v.at < all {
+        let l = &links[math.max(v.link, 0)]
+        if v.link < 0 || v.at >= l.first + l.frames || v.at < l.first { v.seek(v.at) catch |e| { return if done > 0 { ok(done) } else { err(e) } } }
+        let (from, many) = v.more() catch |e| { return if done > 0 { ok(done) } else { err(e) } }
+        let n = math.min(many, frames - done)
+        loop c in 0..rows.len {
+            let to = ^rows[c][done] as ^u8
+            if from < 0 { mem.zero_bytes(to, n * 4) } else { mem.copy_bytes(to, ^v.ready[c * LONGEST + from] as ^u8, n * 4) }
+        }
+        done += n
+        v.at += n
+    }
+    return ok(done)
+}
+
+// ---------------------------------------------------------------------------
+// Tests. Against another reader's numbers: `kit/tests/audio_files.str`.
+
+test "packets are cut as they say, and what says too much is none" {
+    // One frame of 20 ms; two of 10; two of their own lengths; three with padding, and three of their own lengths.
+    var a: [4]u8 = [31 << 3, 1, 2, 3]
+    let one = cut(a[..], false)
+    assert(one != null && one.many == 1 && one.each == 960 && one.channels == 1 && one.at[0] == 1 && one.long[0] == 3 && one.end == 4)
+    a = [30 << 3 | 5, 1, 2, 3]
+    assert(cut(a[..], false) == null && cut(a[0..3], false) != null)
+    let b: [6]u8 = [16 << 3 | 2, 1, 9, 8, 7, 6]
+    let two = cut(b[..], false)
+    assert(two != null && two.each == 120 && two.long[0] == 1 && two.long[1] == 3 && two.at[1] == 3)
+    let c: [9]u8 = [3, 0x43, 2, 1, 2, 3, 0, 0, 0]
+    assert(cut(c[..], false) == null)
+    let d: [8]u8 = [3, 0x43, 2, 1, 2, 3, 0, 0]
+    let three = cut(d[..], false)
+    assert(three != null && three.many == 3 && three.each == 480 && three.long[2] == 1 && three.end == 8)
+    let e: [7]u8 = [3, 0x83, 1, 2, 5, 6, 7]
+    let own = cut(e[..], false)
+    assert(own != null && own.long[0] == 1 && own.long[1] == 2 && own.long[2] == 0)
+    // Longer than 120 ms, no frames, and a length that is not there.
+    let f: [2]u8 = [3 << 3 | 3, 3]
+    let g: [2]u8 = [3, 0]
+    let h: [2]u8 = [2, 252]
+    assert(cut(f[..], false) == null && cut(g[..], false) == null && cut(h[..], false) == null && cut(a[0..0], false) == null)
+    // One that says itself how long it is, with others behind it.
+    let i: [5]u8 = [31 << 3, 2, 7, 7, 99]
+    let told = cut(i[..], true)
+    assert(told != null && told.long[0] == 2 && told.at[0] == 2 && told.end == 4)
+}
+
+test "a frame of 0xFF is silence, and goes on as such" {
+    let d = Decoder.new(&testing.alloc, 2)
+    defer d.free()
+    var room: [2][960]f32 = [[1.0; 960]; 2]
+    let rows = [^room[0][0], ^room[1][0]]
+    assert(!d.lost(rows[..], 960))
+    let p: [3]u8 = [31 << 3 | 4, 0xFF, 0xFF]
+    assert(d.decode(p[..], rows[..], 960) && !d.decode(p[..], rows[..], 480) && d.lost(rows[..], 960))
+    loop r in 0..2 { loop i in 0..960 { assert(math.abs(room[r][i]) < 1e-6) } }
+}

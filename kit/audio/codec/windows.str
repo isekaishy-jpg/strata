@@ -1,0 +1,667 @@
+//! What Windows can read and this kit does not: M4A with AAC or ALAC, bare AAC, WMA, and the sound of MP4, WMV and other films.
+//!
+//!     let r = try windows.open(alloc, try codec.file(alloc, "memo.m4a"))          // a codec.Reader
+//!     let s = try sound.build(alloc, r, sound.Load {})
+//!
+//! Nothing here is reached by `any.open` or `sound.load`: it is asked for by name. Which kinds there are is up to the machine:
+//! the N editions of Windows have none before the Media Feature Pack is installed, which is `Err.NoCodec`.
+//!
+//! **How long a file is it does not know**, as `Info.frames` says: what Windows tells is off by some frames. What an encoder
+//! put before and after the sound, up to some thousand frames, is left in. **Seeks** are to the frame. M4A and MP4 keep exact
+//! times, and a jump in them takes some 3 ms. The others do not, and are read from the beginning whenever it goes back.
+
+use std.atomic
+use std.dynlib
+use std.math
+use std.mem
+use std.sync
+use std.utf8
+use kit.audio.block
+use kit.audio.codec
+
+extern "combase.dll" fn CoIncrementMTAUsage(cookie: *?*u8) -> i32
+extern "combase.dll" fn CoDecrementMTAUsage(cookie: ?*u8) -> i32
+extern "ole32.dll" fn CoCreateInstance(what: *Guid, outer: ?*u8, where_: u32, as_what: *Guid, out: *?*u8) -> i32
+extern "ole32.dll" fn CoTaskMemFree(p: ?^u8)
+extern "ole32.dll" fn PropVariantClear(p: *Property) -> i32
+extern "propsys.dll" fn PropVariantToStringAlloc(p: *Property, out: *?^u16) -> i32
+
+// ---------------------------------------------------------------------------
+// Windows' interfaces: each object begins with where its table of functions is
+
+type Guid = { a: u32, b: u16, c: u16, d: [8]u8 }
+type Key = { of: Guid, id: u32 }
+
+fn sound_kind(a: u32) -> Guid { return Guid { a, b: 0, c: 0x10, d: [0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71] } }
+let AUDIO: Guid = sound_kind(0x73647561)
+let FLOAT: Guid = sound_kind(3)
+let KIND = Guid { a: 0x48EBA18E, b: 0xF8C9, c: 0x4687, d: [0xBF, 0x11, 0x0A, 0x74, 0xC9, 0xF9, 0x6A, 0x8F] }
+let VARIETY = Guid { a: 0xF7E34C9A, b: 0x42E8, c: 0x4714, d: [0xB7, 0x4B, 0xCB, 0x29, 0xD7, 0x2C, 0x35, 0xE5] }
+let CHANNELS = Guid { a: 0x37E48BF5, b: 0x645E, c: 0x4C5B, d: [0x89, 0xDE, 0xAD, 0xA9, 0xE2, 0x9B, 0x69, 0x6A] }
+let RATE = Guid { a: 0x5FAEEAE7, b: 0x0290, c: 0x4C31, d: [0x9E, 0x8A, 0xC5, 0x34, 0xF6, 0x8D, 0x9D, 0xBA] }
+let MASK = Guid { a: 0x55FB5765, b: 0x644A, c: 0x4CAF, d: [0x84, 0x79, 0x93, 0x89, 0x83, 0xBB, 0x15, 0x88] }
+let BITS = Guid { a: 0xF2DEB57F, b: 0x40FA, c: 0x4764, d: [0xAA, 0x33, 0xED, 0x4F, 0x2D, 0x1F, 0xF6, 0x69] }
+let MIME = Guid { a: 0xFC358289, b: 0x3CB6, c: 0x460C, d: [0xA4, 0x24, 0xB6, 0x68, 0x12, 0x60, 0x37, 0x5A] }
+// Who in Windows finds what a file says of itself: for M4A and films, for WMA, and for bare AAC.
+let TELLS_MP4 = Guid { a: 0xF81B1B56, b: 0x7613, c: 0x4EE4, d: [0xBC, 0x05, 0x1F, 0xAB, 0x5D, 0xE5, 0xC0, 0x7E] }
+let TELLS_WMA = Guid { a: 0xAEB16279, b: 0xB750, c: 0x48F1, d: [0x85, 0x86, 0x97, 0x95, 0x60, 0x60, 0x17, 0x5A] }
+let TELLS_AAC = Guid { a: 0x80009818, b: 0xF38F, c: 0x4AF1, d: [0x87, 0xB5, 0xEA, 0xDA, 0xB9, 0x43, 0x3E, 0x58] }
+let TOLD = Guid { a: 0xB824B49D, b: 0x22AC, c: 0x4161, d: [0xAC, 0x8A, 0x99, 0x16, 0xE8, 0xFA, 0x3F, 0x7F] }
+let STORE = Guid { a: 0x886D8EEB, b: 0x8CF2, c: 0x4446, d: [0x8D, 0x02, 0xCD, 0xBA, 0x1D, 0xBD, 0xCF, 0x99] }
+let ANY_TIME = Guid { a: 0, b: 0, c: 0, d: [0; 8] }
+let UNKNOWN = Guid { a: 0, b: 0, c: 0, d: [0xC0, 0, 0, 0, 0, 0, 0, 0x46] }
+let IN_TURN = Guid { a: 0x0C733A30, b: 0x2A1C, c: 0x11CE, d: [0xAD, 0xE5, 0, 0xAA, 0, 0x44, 0x77, 0x3D] }
+let STREAM = Guid { a: 0x0C, b: 0, c: 0, d: [0xC0, 0, 0, 0, 0, 0, 0, 0x46] }
+let AGILE = Guid { a: 0x94EA2B94, b: 0xE9CC, c: 0x49E0, d: [0xC0, 0xFF, 0xEE, 0x64, 0xCA, 0x8F, 0x5B, 0x90] }
+let ATTRIBUTES = Guid { a: 0x2CD2D921, b: 0xC447, c: 0x44A7, d: [0xA1, 0x3C, 0x4A, 0xDA, 0xBF, 0xC2, 0x47, 0xE3] }
+
+// A value, as Windows gives it: what kind, and then the value, or how long it is and where.
+type Property = { kind: u16, none: [3]u16, a: u64, b: ?^u8 }
+let WHOLE: u16 = 20
+
+// What Windows calls the things that files say of themselves.
+fn paper(id: u32) -> Key { return Key { of: Guid { a: 0xF29F85E0, b: 0x4FF9, c: 0x1068, d: [0xAB, 0x91, 0x08, 0, 0x2B, 0x27, 0xB3, 0xD9] }, id } }
+fn music(id: u32) -> Key { return Key { of: Guid { a: 0x56A3372E, b: 0xCE9C, c: 0x11D2, d: [0x9F, 0x0E, 0, 0x60, 0x97, 0xC6, 0x86, 0xF6] }, id } }
+type Word = { name: str, key: Key }
+let WORDS: [9]Word = [
+    Word { name: "TITLE", key: paper(2) }, Word { name: "ARTIST", key: music(2) }, Word { name: "COMMENT", key: paper(6) },
+    Word { name: "ALBUM", key: music(4) }, Word { name: "DATE", key: music(5) }, Word { name: "TRACKNUMBER", key: music(7) },
+    Word { name: "GENRE", key: music(11) }, Word { name: "ALBUMARTIST", key: music(13) }, Word { name: "BPM", key: music(35) },
+]
+
+type AnyDoes = {
+    ask: extern com fn(*u8, *Guid, *?*u8) -> i32,
+    keep: extern com fn(*u8) -> u32,
+    release: extern com fn(*u8) -> u32,
+}
+type Any = { does: *AnyDoes }
+// `IMFAttributes`, which a type of sound is and a stream of bytes can be asked for.
+type NotesDoes = {
+    any: AnyDoes,
+    others: [4]u64,
+    number: extern com fn(*u8, *Guid, *u32) -> i32,
+    others2: [13]u64,
+    set_number: extern com fn(*u8, *Guid, u32) -> i32,
+    others3: [2]u64,
+    set_kind: extern com fn(*u8, *Guid, *Guid) -> i32,
+    set_text: extern com fn(*u8, *Guid, ^u16) -> i32,
+}
+type Notes = { does: *NotesDoes }
+type SourceDoes = {
+    any: AnyDoes,
+    chosen: extern com fn(*u8, u32, *i32) -> i32,
+    choose: extern com fn(*u8, u32, i32) -> i32,
+    native: extern com fn(*u8, u32, u32, *?*Notes) -> i32,
+    kind: extern com fn(*u8, u32, *?*Notes) -> i32,
+    set_kind: extern com fn(*u8, u32, ?*u32, *Notes) -> i32,
+    go: extern com fn(*u8, *Guid, *Property) -> i32,
+    next: extern com fn(*u8, u32, u32, ?*u32, *u32, *i64, *?*Sample) -> i32,
+    flush: extern com fn(*u8, u32) -> i32,
+}
+type Source = { does: *SourceDoes }
+type SampleDoes = { any: AnyDoes, others: [38]u64, whole: extern com fn(*u8, *?*Buffer) -> i32 }
+type Sample = { does: *SampleDoes }
+type ToldDoes = { any: AnyDoes, from: extern com fn(*u8, *u8, u32) -> i32 }
+type Told = { does: *ToldDoes }
+type StoreDoes = { any: AnyDoes, others: [2]u64, get: extern com fn(*u8, *Key, *Property) -> i32 }
+type Store = { does: *StoreDoes }
+type BufferDoes = {
+    any: AnyDoes,
+    lock: extern com fn(*u8, *?^u8, ?*u32, *u32) -> i32,
+    unlock: extern com fn(*u8) -> i32,
+}
+type Buffer = { does: *BufferDoes }
+
+let NOTHING: [1]f32 = [0.0]
+let FIRST: u32 = 0xFFFFFFFD
+let ALL: u32 = 0xFFFFFFFE
+
+fn release(p: ?*u8) {
+    if p == null { return }
+    let _ = (p as *Any).does.release(p)
+}
+fn same(a: *Guid, b: *Guid) -> bool { return a.* == b.* }
+
+// ---------------------------------------------------------------------------
+// The bytes, as Windows wants them: an `IStream`
+
+type PipeDoes = {
+    any: AnyDoes,
+    read: extern com fn(*u8, ^u8, u32, ?*u32) -> i32,
+    write: extern com fn(*u8, ^u8, u32, ?*u32) -> i32,
+    seek: extern com fn(*u8, i64, u32, ?*i64) -> i32,
+    resize: extern com fn(*u8, u64) -> i32,
+    copy: extern com fn(*u8, *u8, u64, ?*u64, ?*u64) -> i32,
+    commit: extern com fn(*u8, u32) -> i32,
+    revert: extern com fn(*u8) -> i32,
+    lock: extern com fn(*u8, u64, u64, u32) -> i32,
+    unlock: extern com fn(*u8, u64, u64, u32) -> i32,
+    about: extern com fn(*u8, *About, u32) -> i32,
+    clone: extern com fn(*u8, *?*u8) -> i32,
+}
+type About = { name: ?^u16, kind: u32, size: u64, times: [3]u64, mode: u32, locks: u32, class: Guid, state: u32, none: u32 }
+
+// Windows reads from threads of its own, and may still hold on to it when the reader is long gone. So it is counted, lies in
+// the process' own memory, and only gives up the bytes when it is closed.
+type Pipe = { does: *PipeDoes, table: PipeDoes, many: i32, lock: sync.Mutex, from: codec.From, shut: bool, at: i64, long: i64 }
+
+let NO: i32 = 0x80004001 as i32
+let FAILED: i32 = 0x80004005 as i32
+
+fn pipe_ask(p: *u8, what: *Guid, out: *?*u8) -> i32 {
+    if same(what, &UNKNOWN) || same(what, &IN_TURN) || same(what, &STREAM) || same(what, &AGILE) {
+        let _ = atomic.fetch_add(&(p as *Pipe).many, 1, atomic.Order.Relaxed)
+        out.* = p
+        return 0
+    }
+    out.* = null
+    return 0x80004002 as i32
+}
+fn pipe_keep(p: *u8) -> u32 { return (atomic.fetch_add(&(p as *Pipe).many, 1, atomic.Order.Relaxed) + 1) as u32 }
+fn pipe_release(p: *u8) -> u32 {
+    let left = atomic.fetch_sub(&(p as *Pipe).many, 1, atomic.Order.AcqRel) - 1
+    if left == 0 { mem.destroy(&mem.heap, p as *Pipe) }
+    return left as u32
+}
+fn pipe_read(p: *u8, to: ^u8, n: u32, got: ?*u32) -> i32 {
+    let s = p as *Pipe
+    s.lock.lock()
+    defer s.lock.unlock()
+    if got != null { got.* = 0 }
+    if s.shut { return FAILED }
+    let made = s.from.read(s.at, to[0..n as i64]) catch { return FAILED }
+    s.at += made
+    if got != null { got.* = made as u32 }
+    return if made < n as i64 { 1 } else { 0 }
+}
+fn pipe_write(p: *u8, from: ^u8, n: u32, got: ?*u32) -> i32 { return NO }
+fn pipe_seek(p: *u8, by: i64, whence: u32, now: ?*i64) -> i32 {
+    let s = p as *Pipe
+    s.lock.lock()
+    defer s.lock.unlock()
+    let at = by + match whence { 0 => 0 1 => s.at _ => s.long }
+    if at < 0 || whence > 2 { return 0x80030001 as i32 }
+    s.at = at
+    if now != null { now.* = at }
+    return 0
+}
+fn pipe_resize(p: *u8, n: u64) -> i32 { return NO }
+fn pipe_copy(p: *u8, to: *u8, n: u64, a: ?*u64, b: ?*u64) -> i32 { return NO }
+fn pipe_commit(p: *u8, how: u32) -> i32 { return 0 }
+fn pipe_revert(p: *u8) -> i32 { return NO }
+fn pipe_lock(p: *u8, at: u64, n: u64, how: u32) -> i32 { return NO }
+fn pipe_about(p: *u8, out: *About, how: u32) -> i32 {
+    out.* = About { name: null, kind: 2, size: (p as *Pipe).long as u64, times: [0; 3], mode: 0, locks: 0, class: ANY_TIME, state: 0, none: 0 }
+    return 0
+}
+fn pipe_clone(p: *u8, out: *?*u8) -> i32 {
+    out.* = null
+    return NO
+}
+fn pipe(from: codec.From) -> *Pipe {
+    let p = mem.create[Pipe](&mem.heap)
+    p.* = Pipe {
+        does: &p.table, table: PipeDoes {
+            any: AnyDoes { ask: pipe_ask, keep: pipe_keep, release: pipe_release }, read: pipe_read, write: pipe_write, seek: pipe_seek,
+            resize: pipe_resize, copy: pipe_copy, commit: pipe_commit, revert: pipe_revert, lock: pipe_lock, unlock: pipe_lock,
+            about: pipe_about, clone: pipe_clone,
+        },
+        many: 1, lock: sync.Mutex { }, from, shut: false, at: 0, long: from.size(),
+    }
+    return p
+}
+fn Pipe.close(p: *Pipe) {
+    p.lock.lock()
+    p.shut = true
+    p.lock.unlock()
+    let _ = pipe_release(p as *u8)
+}
+
+// ---------------------------------------------------------------------------
+// The file
+
+// Media Foundation, found when it is asked for: a program that was bound to it would not even start where it is missing. It is
+// never let go again, since its threads may still be about.
+type Calls = {
+    start: extern fn(u32, u32) -> i32,
+    stop: extern fn() -> i32,
+    kind: extern fn(*?*Notes) -> i32,
+    bytes: extern fn(*u8, *?*u8) -> i32,
+    source: extern fn(*u8, ?*u8, *?*Source) -> i32,
+}
+fn calls() -> Calls ! dynlib.DynErr {
+    let (a, b) = (try dynlib.open("mfplat.dll"), try dynlib.open("mfreadwrite.dll"))
+    return ok(Calls {
+        start: (try a.sym("MFStartup")) as extern fn(u32, u32) -> i32,
+        stop: (try a.sym("MFShutdown")) as extern fn() -> i32,
+        kind: (try a.sym("MFCreateMediaType")) as extern fn(*?*Notes) -> i32,
+        bytes: (try a.sym("MFCreateMFByteStreamOnStream")) as extern fn(*u8, *?*u8) -> i32,
+        source: (try b.sym("MFCreateSourceReaderFromByteStream")) as extern fn(*u8, ?*u8, *?*Source) -> i32,
+    })
+}
+
+up type Windows = {
+    alloc: mem.Allocator,
+    calls: ?Calls,
+    cookie: ?*u8,
+    from: codec.From,
+    pipe: ?*Pipe,
+    bytes: ?*u8,
+    source: ?*Source,
+    notes: codec.Tags,
+    said: codec.Info,
+    // Whether the file's times are good to the frame.
+    exact: bool,
+    // Whether it is AAC without anything around it.
+    bare: bool,
+    // Whether `said` holds, and nothing may come that is otherwise.
+    settled: bool,
+    // What Windows made last, held until it is used up: `have` frames, of which the first is `time`.
+    buffer: ?*Buffer,
+    made: ^f32,
+    have: i64,
+    time: i64,
+    // Set by a seek: the next one's own time counts, and not how many there were.
+    lost: bool,
+    ended: bool,
+    // The time the file gives its first frame.
+    first: i64,
+    at: i64,
+}
+
+fn Windows.let_go(w: *Windows) {
+    let b = w.buffer
+    if b != null {
+        let _ = b.does.unlock(b as *u8)
+        release(b as *u8)
+    }
+    w.buffer = null
+    w.time += w.have
+    w.have = 0
+}
+fn Windows.leave(w: *Windows) {
+    w.let_go()
+    release(w.source as ?*u8)
+    release(w.bytes)
+    w.source = null
+    w.bytes = null
+    let p = w.pipe
+    if p != null { p.close() }
+    w.pipe = null
+}
+up fn Windows.free(w: *Windows) {
+    w.leave()
+    w.from.free()
+    let c = w.calls
+    if c != null { let _ = c.stop() }
+    if w.cookie != null { let _ = CoDecrementMTAUsage(w.cookie) }
+    w.notes.free()
+    mem.destroy(w.alloc, w)
+}
+
+fn why(h: i32) -> block.Err {
+    return match h as u32 {
+        // No reader for such bytes, and none for this kind of stream.
+        0xC00D36C4 => block.Err.Unknown
+        0xC00D36B3 => block.Err.Unknown
+        0xC00D5212 => block.Err.NoCodec
+        0xC00D36B4 => block.Err.Unsupported
+        0xC00D3E98 => block.Err.Unsupported
+        _ => block.Err.Failed
+    }
+}
+
+fn number(n: *Notes, what: *Guid) -> i64 {
+    var x: u32 = 0
+    return if n.does.number(n as *u8, what, &x) >= 0 { x as i64 } else { 0 }
+}
+// What kind of sound comes, which some files only tell once they are read.
+fn Windows.look(w: *Windows) -> void ! block.Err {
+    let s = w.source
+    if s == null { return err(block.Err.Failed) }
+    var k: ?*Notes = null
+    let h = s.does.kind(s as *u8, FIRST, &k)
+    let kind = k
+    if h < 0 || kind == null { return err(why(h)) }
+    defer release(kind as *u8)
+    let (channels, rate, mask) = (number(kind, &CHANNELS), number(kind, &RATE), number(kind, &MASK))
+    if channels < 1 || channels > block.CHANNELS || rate < 1 { return err(block.Err.Unsupported) }
+    let layout = if mask != 0 { block.Layout { channels, mask: mask as u32 } } else { block.Layout.of(channels) }
+    let was = w.said
+    if w.settled && (was.rate != rate || was.layout.channels != channels) { return err(block.Err.Unsupported) }
+    if !w.settled {
+        w.said.rate = rate
+        w.said.layout = layout
+    }
+    return ok()
+}
+
+// How far ahead it is read on instead of sought; how much before a frame it is gone to at first; and how much of that has to be
+// made before the frame itself is right.
+let NEAR = 32768
+let EARLY = 8192
+let WARM = 4096
+
+// The next that Windows makes. `false` at the end.
+fn Windows.more(w: *Windows) -> bool ! block.Err {
+    w.let_go()
+    let s = w.source
+    if s == null || w.ended { return ok(false) }
+    loop {
+        var (flags, stamp) = (0 as u32, 0)
+        var next: ?*Sample = null
+        let h = s.does.next(s as *u8, FIRST, 0, null, &flags, &stamp, &next)
+        let one = next
+        if h < 0 || (flags & 1) != 0 {
+            release(one as ?*u8)
+            return err(if h < 0 { why(h) } else { block.Err.Failed })
+        }
+        if one == null {
+            if (flags & 2) != 0 {
+                w.ended = true
+                return ok(false)
+            }
+            continue
+        }
+        // The kind has changed.
+        if (flags & 0x20) != 0 {
+            w.look() catch |e| {
+                release(one as *u8)
+                return err(e)
+            }
+        }
+        var b: ?*Buffer = null
+        let _ = one.does.whole(one as *u8, &b)
+        release(one as *u8)
+        let buffer = b
+        if buffer == null { return err(block.Err.Failed) }
+        var at: ?^u8 = null
+        var n: u32 = 0
+        let _ = buffer.does.lock(buffer as *u8, &at, null, &n)
+        w.buffer = buffer
+        let from = at
+        if from == null { return err(block.Err.Failed) }
+        w.made = from as ^f32
+        w.have = n as i64 / 4 / w.said.layout.channels
+        // A time that is no whole number of frames was rounded to something else.
+        let told = stamp as f64 * w.said.rate as f64 / 1e7
+        let time = math.round(told) as i64 - w.first
+        if math.abs(told - math.round(told)) > w.said.rate as f64 * 1.5e-7 || !w.lost && w.settled && time != w.time { w.exact = false }
+        if w.lost { w.time = time }
+        w.lost = false
+        if w.have > 0 { return ok(true) }
+        w.let_go()
+    }
+}
+
+// What a stream of bytes is to be called where Windows does not find out by itself: bare AAC.
+fn name(bytes: *u8) {
+    var n: ?*u8 = null
+    let _ = (bytes as *Any).does.ask(bytes, &ATTRIBUTES, &n)
+    let notes = n
+    if notes == null { return }
+    let mime = "audio/aac"
+    var wide: [16]u16 = [0; 16]
+    loop i in 0..mime.len { wide[i] = mime[i] as u16 }
+    let _ = (notes as *Notes).does.set_text(notes, &MIME, ^wide[0])
+    release(notes)
+}
+
+// A new source over the same bytes, of which nothing was asked yet.
+fn Windows.reach(w: *Windows) -> *Source ! block.Err {
+    w.leave()
+    w.ended = false
+    let c = w.calls
+    if c == null { return err(block.Err.NoCodec) }
+    let p = pipe(w.from)
+    w.pipe = p
+    var h = c.bytes(p as *u8, &w.bytes)
+    let bytes = w.bytes
+    if h < 0 || bytes == null { return err(block.Err.Failed) }
+    if w.bare { name(bytes) }
+    h = c.source(bytes, null, &w.source)
+    let s = w.source
+    if h < 0 || s == null { return err(why(h)) }
+    // Only the first sound there is: no picture, no other tongue.
+    let _ = s.does.choose(s as *u8, ALL, 0)
+    h = s.does.choose(s as *u8, FIRST, 1)
+    if h < 0 { return err(why(h)) }
+
+    var k: ?*Notes = null
+    h = c.kind(&k)
+    let kind = k
+    if h < 0 || kind == null { return err(block.Err.Failed) }
+    let _ = kind.does.set_kind(kind as *u8, &KIND, &AUDIO)
+    let _ = kind.does.set_kind(kind as *u8, &VARIETY, &FLOAT)
+    h = s.does.set_kind(s as *u8, FIRST, null, kind)
+    release(kind as *u8)
+    return if h < 0 { err(why(h)) } else { ok(s) }
+}
+
+// Windows' reader gets stuck for ever now and then, if it is sent elsewhere while it still reads ahead: once in some thousand
+// times, whatever the kind of file, and emptying it first is no help. So one that was read from is never sent anywhere, and
+// each jump has a new one.
+fn Windows.go(w: *Windows, frame: i64) -> void ! block.Err {
+    let s = try w.reach()
+    w.time = 0
+    w.lost = frame > 0
+    if frame <= 0 { return ok() }
+    var p = Property { kind: WHOLE, none: [0; 3], a: ((frame + w.first) as f64 * 1e7 / w.said.rate as f64) as u64, b: null }
+    let h = s.does.go(s as *u8, &ANY_TIME, &p)
+    return if h < 0 { err(why(h)) } else { ok() }
+}
+
+/// Goes to a frame. Past the end nothing is read any more; how far that is this cannot know.
+up fn Windows.seek(w: *Windows, frame: i64) -> void ! block.Err {
+    w.at = math.max(frame, 0)
+    // Not far ahead it is read up to.
+    if w.at >= w.time && (!w.exact || w.at - w.time < NEAR) { return ok() }
+    var early = EARLY
+    loop w.exact && w.at > early {
+        try w.go(w.at - early)
+        // Where it lands is up to Windows, and what comes first is not right yet: each part needs the one before.
+        if (try w.more()) && w.exact && w.time <= w.at - WARM { return ok() }
+        early *= 4
+    }
+    return w.go(0)
+}
+
+up fn Windows.read(w: *Windows, rows: []^f32, frames: i64) -> i64 ! block.Err {
+    let c = w.said.layout.channels
+    assert(rows.len == c)
+    var done = 0
+    loop done < frames {
+        if w.time + w.have <= w.at {
+            let more = w.more() catch |e| { return if done > 0 { ok(done) } else { err(e) } }
+            if !more { break }
+            continue
+        }
+        let from = w.at - w.time
+        let n = math.min(w.have - from, frames - done)
+        loop k in 0..c {
+            let (to, x) = (^rows[k][done], ^w.made[from * c + k])
+            if c == 2 { loop i in 0..n { to[i] = x[2 * i] } } else { loop i in 0..n { to[i] = x[c * i] } }
+        }
+        done += n
+        w.at += n
+    }
+    return ok(done)
+}
+up fn Windows.info(w: *Windows) -> codec.Info { return w.said }
+/// Title, artist and what else Windows' own explorer shows. It gives no pictures.
+up fn Windows.tags(w: *Windows) -> *codec.Tags { return &w.notes }
+
+// What the file says of itself. That Windows cannot tell is no reason not to play it.
+fn Windows.words(w: *Windows, who: *Guid) {
+    let bytes = pipe(w.from)
+    defer bytes.close()
+    var p: ?*u8 = null
+    let _ = CoCreateInstance(who, null, 1, &TOLD, &p)
+    let told = p
+    if told == null { return }
+    defer release(told)
+    if (told as *Told).does.from(told, bytes as *u8, 0) < 0 { return }
+    p = null
+    let _ = (told as *Any).does.ask(told, &STORE, &p)
+    let store = p
+    if store == null { return }
+    defer release(store)
+    loop i in 0..WORDS.len {
+        let word = &WORDS[i]
+        var v = Property { kind: 0, none: [0; 3], a: 0, b: null }
+        if (store as *Store).does.get(store, &word.key, &v) < 0 { continue }
+        var text: ?^u16 = null
+        if v.kind != 0 && PropVariantToStringAlloc(&v, &text) >= 0 {
+            let t = text
+            if t != null {
+                var long = 0
+                loop t[long] != 0 { long += 1 }
+                let made = utf8.from_wide(t, long, w.alloc)
+                w.notes.add(word.name, ^made[..])
+                // It has a nought behind it.
+                mem.free_array[u8](w.alloc, made.ptr, made.len + 1)
+                CoTaskMemFree(t as ^u8)
+            }
+        }
+        let _ = PropVariantClear(&v)
+    }
+}
+
+fn Windows.begin(w: *Windows) -> void ! block.Err {
+    var head: [16]u8 = [0; 16]
+    let n = try w.from.read(0, head[..])
+    // Films' and phones' files count in frames.
+    w.exact = n >= 8 && head[4] == 'f' && head[5] == 't' && head[6] == 'y' && head[7] == 'p'
+    w.bare = n >= 2 && head[0] == 0xFF && (head[1] & 0xF6) == 0xF0
+    let _ = CoIncrementMTAUsage(&w.cookie)
+    let c = calls() catch { return err(block.Err.NoCodec) }
+    if c.start(0x20070, 1) < 0 { return err(block.Err.NoCodec) }
+    w.calls = c
+
+    let s = try w.reach()
+    var k: ?*Notes = null
+    let _ = s.does.native(s as *u8, FIRST, 0, &k)
+    let native = k
+    if native != null {
+        let bits = number(native, &BITS)
+        if bits > 0 { w.said.bits = bits }
+        release(native as *u8)
+    }
+    try w.look()
+    if w.bare {
+        w.words(&TELLS_AAC)
+    } else if w.exact {
+        w.words(&TELLS_MP4)
+    } else if n >= 4 && codec.number(head[..], 0, 4, true) == 0x3026B275 {
+        w.words(&TELLS_WMA)
+    }
+    // The first part is made at once: only then is the kind certain, and what the first time is.
+    w.lost = true
+    let _ = try w.more()
+    w.first = w.time
+    w.time = 0
+    w.settled = true
+    return ok()
+}
+
+/// `from` belongs to it from here on, whether it can be read or not. `Err.Unknown` is what Windows does not know,
+/// `Err.NoCodec` what it knows and has nothing to read with. It may be used from any thread, and one at a time.
+up fn open(alloc: mem.Allocator, from: codec.From) -> *Windows ! block.Err {
+    let w = mem.create[Windows](alloc)
+    w.* = Windows {
+        alloc, calls: null, cookie: null, from, pipe: null, bytes: null, source: null, notes: codec.Tags.new(alloc),
+        said: codec.Info { format: codec.Format.Windows, rate: 0, layout: block.STEREO, frames: null, bits: 16, floats: false, repeat: null },
+        exact: false, bare: false, settled: false, buffer: null, made: ^NOTHING[0], have: 0, time: 0, lost: false, ended: false, first: 0, at: 0,
+    }
+    w.begin() catch |e| {
+        w.free()
+        return err(e)
+    }
+    return ok(w)
+}
+
+// ---------------------------------------------------------------------------
+// Tests. The files are made by `kit/tests/fixtures/audio/gen_windows.py`.
+
+test use std.fs
+test use std.testing
+
+// Where Windows has nothing to read with, there is nothing to test.
+fn opened(alloc: mem.Allocator, path: str) -> ?*Windows {
+    return open(alloc, codec.file(alloc, path) catch { panic("a test file is missing") }) catch |e| {
+        assert(e == block.Err.NoCodec)
+        return null
+    }
+}
+// The number that the files were made from.
+fn made_of(i: i64, c: i64) -> f64 {
+    let x = if c == 0 { math.abs((i * 7) % 2400 - 1200) * 10 - 6000 } else { (math.abs((i * 5) % 3600 - 1800) - 900) * (i / 240) }
+    // Python's `//` goes down.
+    return (if c == 0 { x } else { math.div_floor(x, 20) }) as f64 / 32768.0
+}
+
+test "what Windows reads is what was written, and any frame is found" {
+    let files = [
+        "tests/fixtures/audio/win_aac.m4a", "tests/fixtures/audio/win_alac.m4a", "tests/fixtures/audio/win_wma.wma",
+        "tests/fixtures/audio/win_aac.aac",
+    ]
+    loop k in 0..files.len {
+        let w = opened(&testing.alloc, files[k])
+        if w == null { return }
+        defer w.free()
+        assert(w.info().rate == 48000 && w.info().layout == block.STEREO && w.info().frames == null)
+        // Only two of them have a name.
+        if k == 0 || k == 2 {
+            loop pair in [["TITLE", "Glühwurm"], [if k == 0 { "ARTIST" } else { "ALBUMARTIST" }, "Nobody"], ["ALBUM", "Fixtures"], ["DATE", "2026"], ["TRACKNUMBER", "7"]][..] {
+                let has = w.tags().find(pair[0])
+                assert(has != null && has == pair[1])
+            }
+        }
+        var whole: [2][32768]f32 = [[0.0; 32768]; 2]
+        let all = try w.read([^whole[0][0], ^whole[1][0]][..], 32768)
+        assert(all >= 24000 && all < 32768)
+        loop c in 0..2 {
+            var (wrong, most) = (0.0 as f64, 0.0 as f64)
+            // AAC's first part has none before it, and fades in.
+            loop i in (if k == 1 { 0 } else { 1024 })..24000 {
+                let d = math.abs(whole[c][i] as f64 - made_of(i, c))
+                wrong += d * d
+                most = math.max(most, d)
+            }
+            assert(if k == 1 { most == 0.0 } else { math.sqrt(wrong / 24000.0) < 0.002 })
+        }
+        var some: [2][900]f32 = [[0.0; 900]; 2]
+        var seed: u32 = 5
+        loop turn in 0..40 {
+            seed = seed *% 1664525 +% 1013904223
+            let at = (seed >> 1) as i64 % (all + 100)
+            try w.seek(at)
+            let n = try w.read([^some[0][0], ^some[1][0]][..], 1 + turn * 20)
+            assert(n == math.clamp(all - at, 0, 1 + turn * 20))
+            loop c in 0..2 { loop i in 0..n { assert(some[c][i] == whole[c][at + i]) } }
+        }
+    }
+}
+
+test "what is no sound is refused, and a file that is cut ends" {
+    let w = open(&testing.alloc, codec.memory(&testing.alloc, ^"no sound at all, whichever way it is looked at"[..])) catch |e| {
+        assert(e == block.Err.Unknown || e == block.Err.NoCodec)
+        var arena = mem.Arena.pages(65536)
+        defer arena.destroy()
+        let bytes = fs.read_file("tests/fixtures/audio/win_aac.aac", &arena) catch { panic("a test file is missing") }
+        if e == block.Err.NoCodec { return }
+        let cut = try open(&testing.alloc, codec.memory(&testing.alloc, bytes[0..bytes.len / 2]))
+        defer cut.free()
+        var room: [2][512]f32 = [[0.0; 512]; 2]
+        var sum = 0
+        loop {
+            let n = cut.read([^room[0][0], ^room[1][0]][..], 512) catch { break }
+            if n == 0 { break }
+            sum += n
+        }
+        assert(sum > 8000 && sum < 16000)
+        return
+    }
+    w.free()
+    assert(false)
+}

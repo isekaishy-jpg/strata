@@ -1,0 +1,512 @@
+//! What all sound files have in common: where their bytes come from and go to, what they say about themselves, and how they are
+//! read and written. The kinds are in `kit.audio.codec.wav`, `flac`, `mp3` and so on; `kit.audio.codec.any` finds out which
+//! one it is. `kit.audio.sound` is what most programs want instead.
+//!
+//!     let r = try any.open(alloc, "song.flac")                // a Reader
+//!     defer r.free()
+//!     let made = try r.read(b.rows[0..r.info().layout.channels], 128)
+
+use std.fs
+use std.math
+use std.mem
+use std.str
+use std.utf8
+use std.vec
+use block
+
+// ---------------------------------------------------------------------------
+// Where bytes are
+
+/// Bytes that can be read at any place: a file, memory, or a part of a pack of one's own.
+up type From = interface {
+    fn size() -> i64
+    /// Fills `out` from the byte `at` on. Fewer than asked for means the end.
+    fn read(at: i64, out: []u8) -> i64 ! block.Err
+    /// All of them, if they lie in memory anyway.
+    fn whole() -> ?[]u8
+    fn free()
+}
+/// Where bytes go, at any place: what is beyond the end makes it longer.
+up type To = interface {
+    fn put(at: i64, bytes: []u8) -> void ! block.Err
+    fn free()
+}
+
+type Held = { alloc: mem.Allocator, bytes: []u8 }
+fn Held.size(h: *Held) -> i64 { return h.bytes.len }
+fn Held.whole(h: *Held) -> ?[]u8 { return h.bytes }
+fn Held.free(h: *Held) { mem.destroy(h.alloc, h) }
+fn Held.read(h: *Held, at: i64, out: []u8) -> i64 ! block.Err {
+    if at < 0 || at >= h.bytes.len { return ok(0) }
+    let n = if h.bytes.len - at < out.len { h.bytes.len - at } else { out.len }
+    mem.copy_bytes(out.ptr, ^h.bytes.ptr[at], n)
+    return ok(n)
+}
+/// Bytes in memory, which stay the caller's and must stay as long as it is read.
+up fn memory(alloc: mem.Allocator, bytes: []u8) -> From {
+    let h = mem.create[Held](alloc)
+    h.* = Held { alloc, bytes }
+    return h
+}
+
+type Opened = { alloc: mem.Allocator, file: fs.File, long: i64, at: i64 }
+fn Opened.size(o: *Opened) -> i64 { return o.long }
+fn Opened.whole(o: *Opened) -> ?[]u8 { return null }
+fn Opened.free(o: *Opened) {
+    o.file.close()
+    mem.destroy(o.alloc, o)
+}
+fn Opened.read(o: *Opened, at: i64, out: []u8) -> i64 ! block.Err {
+    if at < 0 || at >= o.long { return ok(0) }
+    if o.at != at { o.at = o.file.seek(at, fs.Seek.Start) catch { return err(block.Err.Failed) } }
+    var got = 0
+    loop got < out.len {
+        let n = o.file.read(out[got..]) catch { return err(block.Err.Failed) }
+        if n == 0 { break }
+        got += n
+    }
+    o.at += got
+    return ok(got)
+}
+
+fn why(e: fs.FsErr) -> block.Err {
+    return match e {
+        NotFound => block.Err.NotFound
+        Denied => block.Err.Denied
+        _ => block.Err.Failed
+    }
+}
+/// A file, held open until it is freed.
+up fn file(alloc: mem.Allocator, path: str) -> From ! block.Err {
+    let f = fs.open(path, fs.Open.Read) catch |e| { return err(why(e)) }
+    let long = f.size() catch {
+        f.close()
+        return err(block.Err.Failed)
+    }
+    let o = mem.create[Opened](alloc)
+    o.* = Opened { alloc, file: f, long, at: 0 }
+    return ok(o)
+}
+
+type Written = { alloc: mem.Allocator, file: fs.File, at: i64 }
+fn Written.free(w: *Written) {
+    w.file.close()
+    mem.destroy(w.alloc, w)
+}
+fn Written.put(w: *Written, at: i64, bytes: []u8) -> void ! block.Err {
+    if w.at != at { w.at = w.file.seek(at, fs.Seek.Start) catch { return err(block.Err.Failed) } }
+    w.file.write(bytes) catch { return err(block.Err.Failed) }
+    w.at += bytes.len
+    return ok()
+}
+/// A new file, or an old one emptied.
+up fn new_file(alloc: mem.Allocator, path: str) -> To ! block.Err {
+    let f = fs.open(path, fs.Open.Write) catch |e| { return err(why(e)) }
+    let w = mem.create[Written](alloc)
+    w.* = Written { alloc, file: f, at: 0 }
+    return ok(w)
+}
+
+/// Bytes that grow in memory: what is written to it is in `bytes`. Its owner frees it, and not who writes.
+up type Bytes = { bytes: vec.Vec[u8] }
+up fn Bytes.new(alloc: mem.Allocator) -> Bytes { return Bytes { bytes: vec.Vec.new[u8](alloc) } }
+/// All that was written so far.
+up fn Bytes.all(b: *Bytes) -> []u8 { return b.bytes.slice() }
+up fn Bytes.drop(b: *Bytes) { b.bytes.free() }
+up fn Bytes.free(b: *Bytes) { }
+up fn Bytes.put(b: *Bytes, at: i64, bytes: []u8) -> void ! block.Err {
+    loop b.bytes.len < at { b.bytes.push(0) }
+    let over = if b.bytes.len - at < bytes.len { b.bytes.len - at } else { bytes.len }
+    if over > 0 { mem.copy_bytes(^b.bytes.slice().ptr[at], bytes.ptr, over) }
+    if over < bytes.len { b.bytes.extend(bytes[over..]) }
+    return ok()
+}
+
+// ---------------------------------------------------------------------------
+// Going through bytes
+
+let WINDOW = 65536
+
+/// A place in some bytes, for whoever takes a file apart: what is around it is held in memory.
+up type In = {
+    alloc: mem.Allocator,
+    from: From,
+    /// The next byte.
+    at: i64,
+    /// Where the bytes end.
+    long: i64,
+    // What is held: `have` bytes from `start` on.
+    buf: ^u8,
+    start: i64,
+    have: i64,
+    own: bool,
+}
+/// `from` belongs to it from here on.
+up fn In.new(alloc: mem.Allocator, from: From) -> In {
+    let all = from.whole()
+    if all != null { return In { alloc, from, at: 0, long: all.len, buf: all.ptr, start: 0, have: all.len, own: false } }
+    return In { alloc, from, at: 0, long: from.size(), buf: mem.alloc_array[u8](alloc, WINDOW), start: 0, have: 0, own: true }
+}
+up fn In.free(n: *In) {
+    if n.own { mem.free_array[u8](n.alloc, n.buf, WINDOW) }
+    n.from.free()
+}
+up fn In.left(n: *In) -> i64 { return if n.at < n.long { n.long - n.at } else { 0 } }
+
+/// The next `n` bytes, 65,536 at most, without going past them: fewer if there are no more. They stay until the next call.
+up fn In.look(n: *In, many: i64) -> []u8 ! block.Err {
+    let left = n.left()
+    let want = if many < left { many } else { left }
+    if want <= 0 { return ok(n.buf[0..0]) }
+    if n.at >= n.start && n.at + want <= n.start + n.have { return ok(n.buf[n.at - n.start..n.at - n.start + want]) }
+    assert(want <= WINDOW)
+    // What is held of it already goes to the front.
+    var kept = 0
+    if n.at >= n.start && n.at < n.start + n.have {
+        kept = n.start + n.have - n.at
+        mem.move_bytes(n.buf, ^n.buf[n.at - n.start], kept)
+    }
+    n.start = n.at
+    n.have = kept
+    let got = try n.from.read(n.at + kept, n.buf[kept..WINDOW])
+    n.have += got
+    return ok(n.buf[0..if n.have < want { n.have } else { want }])
+}
+/// The next `n` bytes, 65,536 at most, and past them. That there are fewer is an error that says where.
+up fn In.take(n: *In, many: i64) -> []u8 ! block.Err {
+    let b = try n.look(many)
+    if b.len < many { return err(block.Err.Broken(n.at)) }
+    n.at += many
+    return ok(b)
+}
+/// The number of so many bytes at `at`.
+up fn number(b: []u8, at: i64, bytes: i64, big: bool) -> i64 {
+    var x: u64 = 0
+    loop i in 0..bytes { x = (x << 8) | b[at + (if big { i } else { bytes - 1 - i })] as u64 }
+    return x as i64
+}
+/// The same with a sign.
+up fn signed(b: []u8, at: i64, bytes: i64, big: bool) -> i64 {
+    let up_ = 64 - bytes * 8
+    return (number(b, at, bytes, big) << up_) >> up_
+}
+
+up fn In.byte(n: *In) -> i64 ! block.Err {
+    let b = try n.take(1)
+    return ok(b[0] as i64)
+}
+/// A whole number of so many bytes, up to 8, the lowest first, or the highest first with `big`.
+up fn In.number(n: *In, bytes: i64, big: bool) -> i64 ! block.Err {
+    let b = try n.take(bytes)
+    return ok(number(b, 0, bytes, big))
+}
+
+// ---------------------------------------------------------------------------
+// What a file says
+
+up type Format: u8 = | Wav | Aiff | Flac | Mp3 | Vorbis | Opus | Qoa | Windows
+
+/// For ever, as `Repeat.times`.
+up let FOREVER: i64 = 0x7FFFFFFFFFFFFFFF
+
+/// A part of a sound that is played over and over.
+up type Repeat = {
+    /// Its first frame, and the first after it.
+    from: i64,
+    to: i64,
+    /// How often it is played; then the sound goes on to its end.
+    times: i64 = FOREVER,
+    /// Forward, backward, forward.
+    both_ways: bool = false,
+}
+
+up type Info = {
+    format: Format,
+    rate: i64,
+    layout: block.Layout,
+    /// Exactly how many there are, `null` if the file does not say and it would have to be read to know.
+    frames: ?i64,
+    /// Of each number in the file: what it was made from, for those that keep no numbers.
+    bits: i64,
+    /// Whether they are floats.
+    floats: bool,
+    repeat: ?Repeat,
+}
+
+/// A name for a place, or for a stretch of `long` frames.
+up type Marker = { at: i64, long: i64 = 0, name: str }
+/// Something a file says about itself.
+up type Tag = { name: str, value: str }
+/// A picture as the bytes it is, a JPEG or PNG mostly.
+up type Picture = { kind: str, what: str, bytes: []u8 }
+
+/// All that a file says beside its sound. Tags are called what Vorbis' comments call them, whatever the file: `TITLE`,
+/// `ARTIST`, `ALBUM`, `ALBUMARTIST`, `TRACKNUMBER`, `DATE`, `GENRE`, `COMMENT`, `BPM`, `REPLAYGAIN_TRACK_GAIN` and so on. Those
+/// that have no such name keep their own.
+up type Tags = {
+    alloc: mem.Allocator,
+    tags: vec.Vec[Tag],
+    markers: vec.Vec[Marker],
+    pictures: vec.Vec[Picture],
+}
+up fn Tags.new(alloc: mem.Allocator) -> Tags { return Tags { alloc, tags: vec.Vec.new[Tag](alloc), markers: vec.Vec.new[Marker](alloc), pictures: vec.Vec.new[Picture](alloc) } }
+up fn Tags.free(t: *Tags) {
+    loop x in t.tags.slice() {
+        mem.free_array[u8](t.alloc, x.name.ptr, x.name.len)
+        mem.free_array[u8](t.alloc, x.value.ptr, x.value.len)
+    }
+    loop x in t.markers.slice() { mem.free_array[u8](t.alloc, x.name.ptr, x.name.len) }
+    loop x in t.pictures.slice() {
+        mem.free_array[u8](t.alloc, x.kind.ptr, x.kind.len)
+        mem.free_array[u8](t.alloc, x.what.ptr, x.what.len)
+        mem.free_array[u8](t.alloc, x.bytes.ptr, x.bytes.len)
+    }
+    t.tags.free()
+    t.markers.free()
+    t.pictures.free()
+}
+
+fn Tags.copy(t: *Tags, s: []u8) -> []u8 {
+    let p = mem.alloc_array[u8](t.alloc, s.len)
+    mem.copy_bytes(p, s.ptr, s.len)
+    return p[0..s.len]
+}
+// Text up to its first nought and without the blanks around it. What is not UTF-8 is taken for Windows' western letters.
+fn Tags.text(t: *Tags, s: []u8) -> str {
+    var (from, to) = (0, 0)
+    loop to < s.len && s[to] != 0 { to += 1 }
+    loop from < to && s[from] <= 32 { from += 1 }
+    loop to > from && s[to - 1] <= 32 { to -= 1 }
+    let part = s[from..to]
+    if utf8.is_valid(part) { return t.copy(part) as str }
+    var out = vec.Vec.new[u8](t.alloc)
+    defer out.free()
+    loop b in part {
+        if b < 128 {
+            out.push(b)
+        } else {
+            out.push(0xC0 | b >> 6)
+            out.push(0x80 | b & 0x3F)
+        }
+    }
+    return t.copy(out.slice()) as str
+}
+fn upper(c: u8) -> u8 { return if c >= 'a' && c <= 'z' { c - 32 } else { c } }
+fn same(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len { if upper(a[i]) != upper(b[i]) { return false } }
+    return true
+}
+
+/// Adds a tag. An empty one is nothing said, and left out.
+up fn Tags.add(t: *Tags, name: str, value: []u8) {
+    let text = t.text(value)
+    if text.len == 0 {
+        mem.free_array[u8](t.alloc, text.ptr, text.len)
+        return
+    }
+    let n = t.copy(^name[..])
+    loop i in 0..n.len { n[i] = upper(n[i]) }
+    t.tags.push(Tag { name: n as str, value: text })
+}
+up fn Tags.mark(t: *Tags, at: i64, long: i64, name: []u8) { t.markers.push(Marker { at, long, name: t.text(name) }) }
+/// Takes the marker `i` out, and the others keep their order.
+up fn Tags.unmark(t: *Tags, i: i64) {
+    let gone = t.markers.remove(i)
+    mem.free_array[u8](t.alloc, gone.name.ptr, gone.name.len)
+}
+up fn Tags.picture(t: *Tags, kind: str, what: []u8, bytes: []u8) {
+    t.pictures.push(Picture { kind: t.copy(^kind[..]) as str, what: t.text(what), bytes: t.copy(bytes) })
+}
+/// All of them once more, in memory of its own.
+up fn Tags.clone(t: *Tags, alloc: mem.Allocator) -> Tags {
+    var n = Tags.new(alloc)
+    loop x in t.tags.slice() { n.add(x.name, ^x.value[..]) }
+    loop x in t.markers.slice() { n.mark(x.at, x.long, ^x.name[..]) }
+    loop x in t.pictures.slice() { n.picture(x.kind, ^x.what[..], x.bytes) }
+    return n
+}
+/// The first tag of that name, in capitals or not.
+up fn Tags.find(t: *Tags, name: str) -> ?str {
+    loop x in t.tags.slice() { if same(x.name, name) { return x.value } }
+    return null
+}
+/// The frame of a marker.
+up fn Tags.marker(t: *Tags, name: str) -> ?i64 {
+    loop x in t.markers.slice() { if same(x.name, name) { return x.at } }
+    return null
+}
+// The number that a tag like "-6.48 dB" begins with. `std.num` reads any number to its last bit, for which it brings 15 KB of
+// tables into every program that opens a file; here a thousandth is enough.
+fn decibels(s: str) -> f64 {
+    var (whole, below, i) = (0.0, 0.0, 0)
+    if s.len > 0 && (s[0] == '+' || s[0] == '-') { i = 1 }
+    loop i < s.len && ((s[i] >= '0' && s[i] <= '9') || (s[i] == '.' && below == 0.0)) {
+        if s[i] == '.' { below = 1.0 } else {
+            whole = whole * 10.0 + (s[i] - '0') as f64
+            below *= 10.0
+        }
+        i += 1
+    }
+    let x = whole / math.max(below, 1.0)
+    return if s.len > 0 && s[0] == '-' { -x } else { x }
+}
+/// How loud the file says it is to be played (ReplayGain, or Opus' word for it), as a gain: 1.0 if it says nothing.
+up fn Tags.level(t: *Tags) -> f32 {
+    let r = t.find("REPLAYGAIN_TRACK_GAIN")
+    if r != null {
+        let db = decibels(r)
+        return math.pow(10.0, math.clamp(db, -60.0, 20.0) / 20.0) as f32
+    }
+    // Opus' is meant for 5 dB less than the other.
+    let o = t.find("R128_TRACK_GAIN")
+    if o != null {
+        let q = str.parse_i64(o) catch { return 1.0 }
+        return math.pow(10.0, math.clamp(q as f64 / 256.0 + 5.0, -60.0, 20.0) / 20.0) as f32
+    }
+    return 1.0
+}
+
+// ---------------------------------------------------------------------------
+// Reading and writing
+
+/// A sound file being read. Whatever its kind, it gives exactly the frames that went into it, from -1 to 1, its channels in the
+/// order of `block.Layout`.
+up type Reader = interface {
+    fn info() -> Info
+    /// The next frames, a row for each channel: how many there were, fewer than asked for only at the end. A broken file gives
+    /// what comes before the break, and then the error.
+    fn read(rows: []^f32, frames: i64) -> i64 ! block.Err
+    /// Goes to a frame, exactly. Past the end is the end.
+    fn seek(frame: i64) -> void ! block.Err
+    fn tags() -> *Tags
+    /// Frees all, the bytes it is read from too.
+    fn free()
+}
+
+/// A sound file being written. What is beyond 1 is cut.
+up type Writer = interface {
+    fn write(rows: []^f32, frames: i64) -> void ! block.Err
+    /// Writes what is left and what only the end knows. After it only `free`.
+    fn finish() -> void ! block.Err
+    fn free()
+}
+
+/// Makes 16-bit or other whole numbers of floats. What they cannot hold becomes a faint even noise and not a buzz (dither, by
+/// the difference of two draws); numbers that they do hold, as those that were read from such a file, stay as they are.
+up type Round = { seed: u32 = 1 }
+
+/// Whole numbers of `bits` bits, from 8 to 24, of `n` floats.
+up fn Round.run(r: *Round, from: ^f32, n: i64, bits: i64, out: ^i32) {
+    let full = (1 << (bits - 1)) as f32
+    var exact = true
+    loop i in 0..n {
+        let x = from[i] * full
+        if x != x as i32 as f32 {
+            exact = false
+            break
+        }
+    }
+    let (low, high) = (-full, full - 1.0)
+    var s = r.seed
+    loop i in 0..n {
+        var x = from[i] * full
+        if !(x > low) {
+            // What is no number is 0.
+            x = if x <= low { low } else { 0.0 }
+        } else if !exact {
+            let a = (s >> 16) as i32
+            s = s *% 1664525 +% 1013904223
+            let b = (s >> 16) as i32
+            x += (a - b) as f32 * 1.52587890625e-5
+        }
+        x = if x < low { low } else if x > high { high } else { x }
+        out[i] = (if x < 0.0 { x - 0.5 } else { x + 0.5 }) as i32
+    }
+    r.seed = s
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test "bytes are read in windows as they are in memory" {
+    let alloc = &mem.heap
+    let n = 200000
+    let bytes = mem.alloc_array[u8](alloc, n)[0..n]
+    defer mem.free_array[u8](alloc, bytes.ptr, n)
+    loop i in 0..n { bytes[i] = (i * 31 >> 3) as u8 }
+    let path = "codec_window_test.tmp"
+    let to = new_file(alloc, path) catch { panic("no file") }
+    to.put(1000, bytes[1000..]) catch { panic("no file") }
+    to.put(0, bytes[0..1000]) catch { panic("no file") }
+    to.free()
+    defer {
+        let _ = fs.delete_file(path)
+    }
+    var a = In.new(alloc, memory(alloc, bytes))
+    defer a.free()
+    var b = In.new(alloc, file(alloc, path) catch { panic("no file") })
+    defer b.free()
+    assert(b.long == n)
+    var seed: u32 = 3
+    loop turn in 0..2000 {
+        seed = seed *% 1664525 +% 1013904223
+        let at = (seed >> 8) as i64 % (n + 100)
+        let many = (seed >> 4) as i64 % 3000
+        if turn % 3 == 0 {
+            a.at = at
+            b.at = at
+        }
+        let (x, y) = (a.look(many) catch { panic("x") }, b.look(many) catch { panic("y") })
+        assert(x.len == y.len)
+        loop i in 0..x.len { assert(x[i] == y[i]) }
+        a.at += x.len
+        b.at += y.len
+    }
+    a.at = n - 3
+    let e = a.take(4) catch |e| {
+        assert(e == block.Err.Broken(n - 3))
+        return
+    }
+    assert(false)
+}
+
+test "a tag's decibels" {
+    loop c in [("-6.48 dB", -6.48), ("+3", 3.0), ("12.50dB", 12.5), (".5", 0.5), ("", 0.0), ("-", 0.0), ("loud", 0.0), ("1.2.3", 1.2)][..] {
+        assert(math.abs(decibels(c.0) - c.1) < 1e-9)
+    }
+}
+test "tags are found by any case, cleaned, and put into UTF-8" {
+    var t = Tags.new(&mem.heap)
+    defer t.free()
+    t.add("title", "  A song \0 junk")
+    t.add("Artist", [0x42 as u8, 0x6A, 0xF6, 0x72, 0x6B][..])
+    t.add("ALBUM", " ")
+    t.mark(50, 0, "intro")
+    let (a, b) = (t.find("TITLE"), t.find("artist"))
+    assert(a != null && a == "A song")
+    assert(b != null && b == "Björk")
+    assert(t.find("album") == null && t.tags.len == 2)
+    let m = t.marker("Intro")
+    assert(m != null && m == 50)
+}
+
+test "rounding keeps what fits, and what does not becomes even noise around it" {
+    var (r, x, out) = (Round { }, [0.0 as f32; 1000], [0 as i32; 1000])
+    loop i in 0..1000 { x[i] = (i * 65 - 32768) as f32 / 32768.0 }
+    r.run(x[..].ptr, 1000, 16, out[..].ptr)
+    loop i in 0..1000 { assert(out[i] as i64 == i * 65 - 32768) }
+    x = [100.25 / 32768.0; 1000]
+    r.run(x[..].ptr, 1000, 16, out[..].ptr)
+    var sum = 0
+    loop v in out[..] {
+        assert(v >= 99 && v <= 102)
+        sum += v as i64
+    }
+    assert(sum > 100150 && sum < 100350)
+    x[0] = 5.0
+    x[1] = -5.0
+    x[2] = (0.0 / 0.0) as f32
+    r.run(x[..].ptr, 3, 24, out[..].ptr)
+    assert(out[0] == 8388607 && out[1] == -8388608 && out[2] == 0)
+}

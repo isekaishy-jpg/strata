@@ -1,406 +1,349 @@
-//! A tick clock that advances with the audio engine's frames. NOT part of the miniaudio port:
-//! one of the "basics every game audio layer wants" built on top of it. It lets a caller say
-//! "start this sound in 4 ticks" and get the engine frame at which that is, exactly.
+//! Beats and bars: when the next one is, and which one is heard now.
 //!
-//! # What a tick is
+//!     var beat = clock.Clock.new(alloc, clock.Tempo { bpm: 124.0 })
+//!     defer beat.free()
+//!     beat.start(m.now() + 0.1)
+//!     m.play(&crash, mixer.Play { at: beat.next(m.now(), clock.Every.Bar) })
+//!     beat.tempo(beat.next(m.now(), clock.Every.Bar), 140.0, 4.0)     // from the next bar on, faster within four beats
 //!
-//! The clock is configured with a tick rate, one of
-//!   * `clock_new_frames_per_tick(sample_rate, n, start)`: 1 tick = `n` frames;
-//!   * `clock_new_ticks_per_second(sample_rate, num, den, start)`: `num/den` ticks a second;
-//!   * `clock_new_bpm(sample_rate, bpm, start)`: one tick per beat.
-//! and a speed multiplier (`set_speed`, 1.0 normal, 0.5 half, 0 stalled), and can be paused.
-//! Position is exact: it is kept as whole ticks plus a remainder in units of
-//! `1 / (den * 65536)` tick, in integers, so with a fixed speed `frame -> tick` and
-//! `tick -> frame` never drift whatever the block sizes. The speed is held in 1/65536 steps,
-//! so 0.5, 1.5, 2, 0.25 and so on are exact (0.1 is rounded to the nearest step).
+//!     let now = beat.at(out.heard())                          // bar, beat and part of a beat, for what is to move with it
 //!
-//! # Threads
+//! It is a map from seconds to beats and back, and no thing that runs: nothing has to be called, and any clock will do whose
+//! seconds go on, a mixer's above all. All is worked out from where the tempo last changed and never added up, so the
+//! hundred-thousandth bar is on its frame like the first.
 //!
-//! The AUDIO THREAD calls `process(frames)` once per block. `mixer.str` has the callback to
-//! hand to `EngineConfig.on_process` (the engine calls it after every block, with the frames
-//! the block produced, which is also what advances the engine's own clock, so the two stay
-//! in step; create the clock with `start_frame` = the engine's time at that moment, normally
-//! 0). `process` takes pending control commands, advances the position and publishes a snapshot
-//! with a few atomic stores. It never allocates, waits or does I/O.
-//!
-//! CONTROL THREADS call `set_speed`, `pause`, `resume` (commands are posted through a
-//! wait-free mailbox, `tween.Mail`, and applied at the start of the next block, so they are at
-//! most a block late) and the conversions. The conversions read a consistent snapshot with a
-//! sequence counter (the audio thread is the only writer and never waits; a reader retries a
-//! few instructions at most and gives up with `Timeout` after a bounded spin). A snapshot uses the
-//! speed and pause state that the control side asked for last, so a schedule worked out right after
-//! `set_speed` already uses the new speed (up to the one block that the command may still need).
-//! `now_tick` and `now_frame` are single atomic loads.
-//!
-//! # Conversions
-//!
-//! With the clock at (frame F, tick T, remainder R), running at speed S:
-//!   * `tick_at_frame(f)`: the whole ticks reached at frame `f` (`f` before F gives T);
-//!   * `frame_at_tick(t)`: the first frame at which the clock has reached tick `t`
-//!     (`F` if it already has); `CLOCK_NEVER` (-1) if it is paused or stalled and `t` is ahead;
-//!   * `ticks_to_frames(n)`: frames that `n` ticks last at the current speed, rounded up;
-//!   * `frames_to_ticks(n)`: whole ticks in `n` frames at the current speed.
-//! `tick_at_frame(frame_at_tick(t)) == t` for every reachable `t` ahead of the clock, and
-//! `frame_at_tick(tick_at_frame(f)) <= f` with equality at tick boundaries. The mapping is the
-//! straight line from the clock's present position: it assumes the speed does not change
-//! again. A schedule that was worked out before a later `set_speed` or `pause` is not
-//! recomputed; schedule again after changing the speed if that matters.
-//!
-//! Limits: the rate as frames-per-tick must reduce to a numerator below 2^24 and a denominator
-//! below 2^30, and the speed is at most 256. Inside them nothing overflows: the audio side
-//! works in `i64` in steps that cannot overflow, the control side in 128-bit.
+//! A tempo is in quarter notes a minute, whatever the bar is made of, and a quarter note is `TICKS` ticks. One thread at a time
+//! may use a clock.
 
-use std.mem
 use std.math
-use std.u128
-use core
-use tween
-use std.atomic
+use std.mem
+use std.vec
+test use std.testing
+test use kit.audio.codec
+test use kit.audio.mixer
+test use kit.audio.sound
 
-extern "kernel32.dll" fn SwitchToThread() -> i32
+/// Ticks of a quarter note: it can be cut into 2, 3, 4, 5, 6, 8, 10, 12, 16, 32 or 64.
+up let TICKS = 960
+/// What `next` says when a clock stands: it is later than anything.
+up let NEVER = 1e12
 
-/// Returned by `frame_at_tick` when the tick will not be reached (paused or stalled).
-up let CLOCK_NEVER: i64 = -1
-
-/// Speed is in units of 1/`SPEED_ONE`.
-up let SPEED_ONE: i64 = 65536
-
-let MAX_SPEED_Q: i64 = 16777216
-let MAX_NUM: i64 = 16777216
-let MAX_DEN: i64 = 1073741824
-
-fn load(p: *i64) -> i64 {
-    return atomic.load(p, atomic.Order.SeqCst)
+up type Tempo = {
+    /// Quarter notes a minute.
+    bpm: f64 = 120.0,
+    /// A bar is so many notes of that kind: 3 and 4 for a waltz, 7 and 8 for seven eighths. The kind is what counts as a beat.
+    beats: i64 = 4,
+    of: i64 = 4,
+}
+up type Every =
+    | Beat
+    | Bar
+    /// Every so many bars, counted from the first one.
+    | Bars(i64)
+    /// Every so many ticks, counted from the start.
+    | Ticks(i64)
+/// A place in time as musicians tell it, but that they count from 1: the first bar and its first beat are 0 here.
+up type Where = {
+    bar: i64,
+    beat: i64,
+    /// How much of that beat is over, from 0.0 to below 1.0: what throbs with the music hangs on this.
+    part: f64,
+    /// Ticks since the start.
+    tick: f64,
+    /// Quarter notes a minute just there; 0 while it stands.
+    bpm: f64,
 }
 
-fn xchg(p: *i64, v: i64) -> i64 {
-    loop {
-        let old = atomic.load(p, atomic.Order.SeqCst)
-        if atomic.compare_exchange(p, old, v, atomic.Order.SeqCst) == old { return old }
-    }
-}
-
-fn spin_lock(p: *i64) {
-    var spins: i64 = 0
-    loop {
-        if atomic.compare_exchange(p, 0, 1, atomic.Order.SeqCst) == 0 { return }
-        spins += 1
-        if spins > 100 { let _ = SwitchToThread() }
-    }
-}
-
-// ---------------------------------------------------------------------------------
-// Exact conversions (128-bit, control side)
-
-/// `a * b / c` rounded down or up; `NEVER` when the result does not fit. `a`, `b` >= 0, `c` > 0.
-fn muldiv(a: i64, b: i64, c: i64, round_up: bool) -> i64 {
-    let prod = u128.U128.mul_u64(a as u64, b as u64)
-    let (q, r) = prod.divmod(u128.U128.from_u64(c as u64))
-    if q.hi != 0 || q.lo > 9223372036854775807 { return CLOCK_NEVER }
-    var v = q.lo as i64
-    if round_up && !r.is_zero() {
-        if v == 9223372036854775807 { return CLOCK_NEVER }
-        v += 1
-    }
-    return v
-}
-
-/// Frames that `ticks` ticks last at `speed_q`, rounded up. `CLOCK_NEVER` at speed 0.
-/// `num/den` is the tick rate in ticks per frame at speed 1. A negative count gives the
-/// negative of the conversion of its magnitude.
-up fn ticks_to_frames_at(num: i64, den: i64, speed_q: i64, ticks: i64) -> i64 {
-    if speed_q <= 0 { return CLOCK_NEVER }
-    if ticks < 0 { return 0 - ticks_to_frames_at(num, den, speed_q, 0 - ticks) }
-    return muldiv(ticks, den * SPEED_ONE, num * speed_q, true)
-}
-
-/// Whole ticks in `frames` frames at `speed_q`.
-up fn frames_to_ticks_at(num: i64, den: i64, speed_q: i64, frames: i64) -> i64 {
-    if speed_q <= 0 { return 0 }
-    if frames < 0 { return 0 - frames_to_ticks_at(num, den, speed_q, 0 - frames) }
-    return muldiv(frames, num * speed_q, den * SPEED_ONE, false)
-}
-
-// ---------------------------------------------------------------------------------
-// A snapshot: the clock's position, and the conversions that start from it
-
-up type ClockSnap = {
-    /// The clock's frame, whole ticks and remainder (in 1/(`den` * 65536) tick).
-    frame: i64,
-    tick: i64,
-    rem: i64,
-    speed_q: i64,
-    running: bool,
-    /// Ticks per frame at speed 1, in lowest terms.
-    num: i64,
-    den: i64,
-}
-
-up fn ClockSnap.tick_at_frame(self: *ClockSnap, f: i64) -> i64 {
-    let n = self.num * self.speed_q
-    if f <= self.frame || !self.running || n <= 0 { return self.tick }
-    let d = self.den * SPEED_ONE
-    let total = (u128.U128.mul_u64((f - self.frame) as u64, n as u64)).add(u128.U128.from_u64(self.rem as u64))
-    let (q, _) = total.divmod(u128.U128.from_u64(d as u64))
-    return self.tick + (q.lo as i64)
-}
-
-up fn ClockSnap.frame_at_tick(self: *ClockSnap, t: i64) -> i64 {
-    if t <= self.tick { return self.frame }
-    let n = self.num * self.speed_q
-    if !self.running || n <= 0 { return CLOCK_NEVER }
-    let d = self.den * SPEED_ONE
-    // Frames needed: ceil(((t - tick) * d - rem) / n).
-    let need = (u128.U128.mul_u64((t - self.tick) as u64, d as u64)).sub(u128.U128.from_u64(self.rem as u64))
-    let (q, r) = need.divmod(u128.U128.from_u64(n as u64))
-    if q.hi != 0 || q.lo > 4611686018427387904 { return CLOCK_NEVER }
-    var delta = q.lo as i64
-    if !r.is_zero() { delta += 1 }
-    return self.frame + delta
-}
-
-up fn ClockSnap.ticks_to_frames(self: *ClockSnap, ticks: i64) -> i64 {
-    return ticks_to_frames_at(self.num, self.den, self.speed_q, ticks)
-}
-
-up fn ClockSnap.frames_to_ticks(self: *ClockSnap, frames: i64) -> i64 {
-    return frames_to_ticks_at(self.num, self.den, self.speed_q, frames)
-}
-
-// ---------------------------------------------------------------------------------
-// The clock
+// From `time` on, where it is at `tick`, it goes from so many ticks a second to so many within `long` seconds, and so on.
+type Piece = { time: f64, tick: f64, from: f64, to: f64, long: f64 }
+// From `tick` on, where a bar is `gone` ticks old already, which is seldom.
+type Meter = { tick: f64, gone: f64 = 0.0, bar: i64, beats: i64, of: i64 }
 
 up type Clock = {
-    /// Where the clock and its mailbox live.
-    alloc: mem.Allocator,
-    sample_rate: i64,
-    /// Ticks per frame at speed 1: `num / den`, in lowest terms.
-    num: i64,
-    den: i64,
-    mail: tween.Mail,
-
-    // Audio thread only.
-    frame: i64,
-    tick: i64,
-    rem: i64,
-    speed_q: i64,
-    running: i64,
-
-    // Control side: what was asked for last, and a lock among control threads (the audio
-    // thread never takes it).
-    c_speed_q: i64,
-    c_running: i64,
-    ctl_lock: i64,
-
-    // Published by the audio thread, guarded by the sequence counter `seq`.
-    seq: i64,
-    p_frame: i64,
-    p_tick: i64,
-    p_rem: i64,
-    p_speed: i64,
-    p_running: i64,
+    // In the order of time; at least one of each.
+    pieces: vec.Vec[Piece],
+    meters: vec.Vec[Meter],
+    // What it goes at when it goes, in ticks a second.
+    pace: f64,
 }
 
-fn clock_make(alloc: mem.Allocator, sample_rate: i64, num_in: i64, den_in: i64, start_frame: i64) -> *Clock ! core.AudioErr {
-    if sample_rate <= 0 || num_in <= 0 || den_in <= 0 || start_frame < 0 { return err(core.AudioErr.InvalidArgs) }
-    let g = math.gcd(num_in, den_in)
-    let num = num_in / g
-    let den = den_in / g
-    if num > MAX_NUM || den > MAX_DEN { return err(core.AudioErr.InvalidArgs) }
-    let c = mem.create[Clock](alloc)
-    let m = tween.Mail.new(alloc, 2) catch |e| {
-        mem.destroy[Clock](alloc, c)
-        return err(e)
+fn right(x: Tempo) -> Tempo {
+    return Tempo { bpm: if x.bpm > 0.0 && x.bpm < 1e5 { x.bpm } else { 120.0 }, beats: math.clamp(x.beats, 1, 1024), of: if x.of >= 1 && x.of <= 64 { x.of } else { 4 } }
+}
+/// A clock that stands at its first bar. A tempo that is none is taken as 120.
+up fn Clock.new(alloc: mem.Allocator, how: Tempo) -> Clock {
+    let x = right(how)
+    var c = Clock { pieces: vec.Vec.new[Piece](alloc), meters: vec.Vec.new[Meter](alloc), pace: x.bpm * TICKS as f64 / 60.0 }
+    c.pieces.push(Piece { time: 0.0, tick: 0.0, from: 0.0, to: 0.0, long: 0.0 })
+    c.meters.push(Meter { tick: 0.0, bar: 0, beats: x.beats, of: x.of })
+    return c
+}
+up fn Clock.free(c: *Clock) {
+    c.pieces.free()
+    c.meters.free()
+}
+
+fn Piece.tick_at(p: *Piece, time: f64) -> f64 {
+    let t = math.max(time - p.time, 0.0)
+    if t < p.long { return p.tick + p.from * t + (p.to - p.from) * t * t / (2.0 * p.long) }
+    return p.tick + (p.from + p.to) * 0.5 * p.long + p.to * (t - p.long)
+}
+fn Piece.pace_at(p: *Piece, time: f64) -> f64 {
+    let t = math.max(time - p.time, 0.0)
+    return if t < p.long { p.from + (p.to - p.from) * t / p.long } else { p.to }
+}
+// The first that `tick` is reached, if it is not before the piece.
+fn Piece.time_at(p: *Piece, tick: f64) -> f64 {
+    let d = tick - p.tick
+    if d <= 0.0 { return p.time }
+    let all = (p.from + p.to) * 0.5 * p.long
+    if d < all {
+        // The root that keeps its digits however little the tempo changes.
+        return p.time + 2.0 * d / (p.from + math.sqrt(math.max(p.from * p.from + 2.0 * (p.to - p.from) / p.long * d, 0.0)))
     }
-    c.alloc = alloc
-    c.sample_rate = sample_rate
-    c.num = num
-    c.den = den
-    c.mail = m
-    c.frame = start_frame
-    c.tick = 0
-    c.rem = 0
-    c.speed_q = SPEED_ONE
-    c.running = 1
-    c.c_speed_q = SPEED_ONE
-    c.c_running = 1
-    c.ctl_lock = 0
-    c.seq = 0
-    c.p_frame = start_frame
-    c.p_tick = 0
-    c.p_rem = 0
-    c.p_speed = SPEED_ONE
-    c.p_running = 1
-    return ok(c)
+    return if p.to > 0.0 { p.time + p.long + (d - all) / p.to } else { NEVER }
 }
 
-/// A clock where 1 tick is `frames` frames, made from `alloc`. `start_frame` is the engine time
-/// it starts at.
-up fn clock_new_frames_per_tick(alloc: mem.Allocator, sample_rate: i64, frames: i64, start_frame: i64) -> *Clock ! core.AudioErr {
-    return clock_make(alloc, sample_rate, 1, frames, start_frame)
+// The piece that holds at a time, and the meter that holds at a tick.
+fn Clock.piece(c: *Clock, time: f64) -> *Piece {
+    let all = c.pieces.slice()
+    var i = all.len - 1
+    loop i > 0 && all[i].time > time { i -= 1 }
+    return &all[i]
+}
+fn Clock.meter_at(c: *Clock, tick: f64) -> i64 {
+    let all = c.meters.slice()
+    var i = all.len - 1
+    // What was worked out may be less by a hair.
+    loop i > 0 && all[i].tick > tick + 1e-6 { i -= 1 }
+    return i
+}
+fn Meter.beat(m: Meter) -> f64 { return (TICKS * 4) as f64 / m.of as f64 }
+
+/// How many ticks went by at a time.
+up fn Clock.tick_at(c: *Clock, time: f64) -> f64 { return c.piece(time).tick_at(time) }
+// From `time` on all is new: what was to come after it is forgotten.
+fn Clock.cut(c: *Clock, time: f64, from: f64, to: f64, long: f64) {
+    let p = Piece { time, tick: c.tick_at(time), from, to, long }
+    loop c.pieces.len > 1 && c.pieces.slice()[c.pieces.len - 1].time >= time { let _ = c.pieces.pop() }
+    loop c.meters.len > 1 && c.meters.slice()[c.meters.len - 1].tick > p.tick + 1e-6 { let _ = c.meters.pop() }
+    if c.pieces.slice()[c.pieces.len - 1].time >= time { c.pieces.slice()[c.pieces.len - 1] = p } else { c.pieces.push(p) }
 }
 
-/// A clock of `tps_num / tps_den` ticks per second.
-up fn clock_new_ticks_per_second(alloc: mem.Allocator, sample_rate: i64, tps_num: i64, tps_den: i64, start_frame: i64) -> *Clock ! core.AudioErr {
-    if tps_den <= 0 || sample_rate <= 0 { return err(core.AudioErr.InvalidArgs) }
-    return clock_make(alloc, sample_rate, tps_num, tps_den * sample_rate, start_frame)
-}
-
-/// A clock of one tick per beat at `bpm` beats a minute.
-up fn clock_new_bpm(alloc: mem.Allocator, sample_rate: i64, bpm: i64, start_frame: i64) -> *Clock ! core.AudioErr {
-    return clock_new_ticks_per_second(alloc, sample_rate, bpm, 60, start_frame)
-}
-
-/// Release the clock. The audio thread must no longer call `process`.
-up fn Clock.free(self: *Clock) {
-    self.mail.free()
-    mem.destroy[Clock](self.alloc, self)
-}
-
-// --- audio thread -----------------------------------------------------------------
-
-fn Clock.publish(self: *Clock) {
-    let _ = atomic.fetch_add(&self.seq, 1, atomic.Order.SeqCst)
-    let _ = xchg(&self.p_frame, self.frame)
-    let _ = xchg(&self.p_tick, self.tick)
-    let _ = xchg(&self.p_rem, self.rem)
-    let _ = xchg(&self.p_speed, self.speed_q)
-    let _ = xchg(&self.p_running, self.running)
-    let _ = atomic.fetch_add(&self.seq, 1, atomic.Order.SeqCst)
-}
-
-/// AUDIO THREAD. Take pending commands, then advance by `frames` engine frames (0 is fine: an
-/// idle engine). Allocates nothing and never waits.
-up fn Clock.process(self: *Clock, frames: i64) {
-    var w: [2]i64 = [0, 0]
-    if self.mail.take(^w[0]) {
-        self.speed_q = w[0]
-        self.running = w[1]
+// The first time from `time` on that it goes past a tick. One that stands on it has yet to.
+fn Clock.comes(c: *Clock, tick: f64, time: f64) -> f64 {
+    let all = c.pieces.slice()
+    loop i in 0..all.len {
+        let p = &all[i]
+        let end = if i + 1 < all.len { all[i + 1].time } else { NEVER }
+        if end <= time || (p.from == 0.0 && p.to == 0.0) { continue }
+        let t = p.time_at(tick)
+        if t <= end { return math.max(t, time) }
     }
-    if frames > 0 {
-        self.frame += frames
-        if self.running != 0 && self.speed_q > 0 {
-            let n = self.num * self.speed_q
-            let d = self.den * SPEED_ONE
-            let max_step = 4611686018427387904 / n
-            var left = frames
-            loop left > 0 {
-                var step = left
-                if step > max_step { step = max_step }
-                self.rem += step * n
-                self.tick += self.rem / d
-                self.rem = self.rem % d
-                left -= step
-            }
-        }
+    return NEVER
+}
+/// The first time that so many ticks went by, or `NEVER`.
+up fn Clock.time_of(c: *Clock, tick: f64) -> f64 { return c.comes(tick, -NEVER) }
+
+/// Goes on from where it stands, at that time and at the tempo it had. Whatever was to come after that time is forgotten, as
+/// with all that changes a clock.
+up fn Clock.start(c: *Clock, at: f64) { c.cut(at, c.pace, c.pace, 0.0) }
+/// Stands from that time on.
+up fn Clock.stop(c: *Clock, at: f64) { c.cut(at, 0.0, 0.0, 0.0) }
+/// Another tempo from that time on, reached evenly while so many quarter notes go by. A clock that stands goes at it when it is
+/// started.
+up fn Clock.tempo(c: *Clock, at: f64, bpm: f64, over: f64) {
+    let to = right(Tempo { bpm }).bpm * TICKS as f64 / 60.0
+    let now = c.piece(at).pace_at(at)
+    c.pace = to
+    if now == 0.0 { return }
+    c.cut(at, now, to, if over > 0.0 { over * TICKS as f64 / ((now + to) * 0.5) } else { 0.0 })
+}
+/// Another bar from that time on, of which so many quarter notes are over then: for music that is entered in its midst.
+up fn Clock.enter(c: *Clock, at: f64, beats: i64, of: i64, gone: f64) {
+    let x = right(Tempo { beats, of })
+    let tick = c.tick_at(at)
+    let old = c.meters.slice()[c.meter_at(tick)]
+    // A bar that is cut short counts as one.
+    var new = Meter { tick, bar: old.bar + math.ceil((tick - old.tick + old.gone) / (old.beat() * old.beats as f64) - 1e-6) as i64, beats: x.beats, of: x.of }
+    let bar = new.beat() * new.beats as f64
+    let into = gone * TICKS as f64
+    if into > 0.0 && math.is_finite(into) { new.gone = into - math.floor(into / bar + 1e-9) * bar }
+    loop c.meters.len > 0 && c.meters.slice()[c.meters.len - 1].tick >= tick - 1e-6 { let _ = c.meters.pop() }
+    c.meters.push(new)
+}
+/// Another bar from that time on, which is where its first one begins, wherever in a bar that is.
+up fn Clock.bars(c: *Clock, at: f64, beats: i64, of: i64) { c.enter(at, beats, of, 0.0) }
+/// Follows beats that were found in a recording that begins at `at`: `times` are theirs, in seconds from its beginning, one
+/// after the other, and the bar begins with the `first` of them. After the last it goes on as fast as it was. Two at least.
+up fn Clock.follow(c: *Clock, at: f64, times: []f64, first: i64) {
+    if times.len < 2 { return }
+    let beat = c.meters.slice()[c.meter_at(c.tick_at(at))].beat()
+    c.cut(at, 0.0, 0.0, 0.0)
+    let from = c.pieces.slice()[c.pieces.len - 1].tick
+    loop i in 0..times.len - 1 {
+        let (t, long) = (at + times[i], times[i + 1] - times[i])
+        if !(long > 0.0) { continue }
+        c.pieces.push(Piece { time: t, tick: from + i as f64 * beat, from: beat / long, to: beat / long, long: 0.0 })
+        c.pace = beat / long
     }
-    self.publish()
+    let old = c.meters.slice()[c.meters.len - 1]
+    let start = from + math.clamp(first, 0, times.len - 1) as f64 * beat
+    c.meters.push(Meter { tick: start, bar: old.bar + math.ceil((start - old.tick + old.gone) / (beat * old.beats as f64) - 1e-6) as i64, beats: old.beats, of: old.of })
+}
+/// Forgets all that lies before a time, but for where it is then: for one whose tempo changes for hours.
+up fn Clock.forget(c: *Clock, before: f64) {
+    loop c.pieces.len > 1 && c.pieces.slice()[1].time <= before { let _ = c.pieces.remove(0) }
+    let tick = c.pieces.slice()[0].tick
+    loop c.meters.len > 1 && c.meters.slice()[1].tick <= tick { let _ = c.meters.remove(0) }
 }
 
-// --- any thread -------------------------------------------------------------------
-
-/// Whole ticks as of the end of the last block. One atomic load.
-up fn Clock.now_tick(self: *Clock) -> i64 {
-    return load(&self.p_tick)
-}
-
-/// The clock's frame as of the end of the last block. One atomic load.
-up fn Clock.now_frame(self: *Clock) -> i64 {
-    return load(&self.p_frame)
-}
-
-/// A consistent snapshot of the position, with the speed and pause state the control side
-/// asked for last. `Timeout` if the audio thread stayed in the middle of a publish for the
-/// whole bounded spin (it cannot unless it is stopped there).
-up fn Clock.snapshot(self: *Clock) -> ClockSnap ! core.AudioErr {
-    var tries: i64 = 0
+/// The first of them that is not before `time`: for `mixer.Play.at` and `mixer.Mixer.begin`. `NEVER` if it stands.
+up fn Clock.next(c: *Clock, time: f64, every: Every) -> f64 {
+    let now = c.tick_at(time)
+    var i = c.meter_at(now)
     loop {
-        let s1 = load(&self.seq)
-        if (s1 & 1) == 0 {
-            let f = load(&self.p_frame)
-            let t = load(&self.p_tick)
-            let r = load(&self.p_rem)
-            if load(&self.seq) == s1 {
-                spin_lock(&self.ctl_lock)
-                let sq = self.c_speed_q
-                let run = self.c_running
-                let _ = xchg(&self.ctl_lock, 0)
-                return ok(ClockSnap { frame: f, tick: t, rem: r, speed_q: sq, running: run != 0, num: self.num, den: self.den })
-            }
+        let x = c.meters.slice()[i]
+        let bar = x.beat() * x.beats as f64
+        let zero = x.tick - x.gone
+        let (from, step) = match every {
+            Beat => (zero, x.beat())
+            Bar => (zero, bar)
+            Bars(n) => (zero - (x.bar % math.max(n, 1)) as f64 * bar, math.max(n, 1) as f64 * bar)
+            Ticks(n) => (0.0, math.max(n, 1) as f64)
         }
-        tries += 1
-        if tries > 200000 { return err(core.AudioErr.Timeout) }
-        if tries > 100 { let _ = SwitchToThread() }
+        // A hair less, for `now` was worked out.
+        let tick = from + math.ceil((math.max(now, x.tick) - from) / step - 1e-9) * step
+        if i + 1 == c.meters.len || tick < c.meters.slice()[i + 1].tick + 1e-6 { return c.comes(tick, time) }
+        i += 1
     }
 }
-
-up fn Clock.tick_at_frame(self: *Clock, frame: i64) -> i64 ! core.AudioErr {
-    var s = try self.snapshot()
-    return ok(s.tick_at_frame(frame))
+/// How many seconds one of them lasts, from `time` on: for an echo that goes with the music. `NEVER` if it stands.
+up fn Clock.long(c: *Clock, time: f64, every: Every) -> f64 {
+    let x = c.meters.slice()[c.meter_at(c.tick_at(time))]
+    let n = match every { Beat => x.beat() Bar => x.beat() * x.beats as f64 Bars(n) => x.beat() * (x.beats * n) as f64 Ticks(n) => n as f64 }
+    let t = c.comes(c.tick_at(time) + n, time)
+    return if t >= NEVER { NEVER } else { t - time }
+}
+up fn Clock.at(c: *Clock, time: f64) -> Where {
+    let p = c.piece(time)
+    let tick = p.tick_at(time)
+    let x = c.meters.slice()[c.meter_at(tick)]
+    // What is nearer to a beat than any frame is, is on it.
+    let beats = (tick - x.tick + x.gone) / x.beat() + 1e-9
+    let whole = math.max(math.floor(beats), 0.0)
+    return Where { bar: x.bar + whole as i64 / x.beats, beat: whole as i64 % x.beats, part: math.clamp(beats - whole, 0.0, 1.0), tick, bpm: p.pace_at(time) * 60.0 / TICKS as f64 }
 }
 
-up fn Clock.frame_at_tick(self: *Clock, tick: i64) -> i64 ! core.AudioErr {
-    var s = try self.snapshot()
-    return ok(s.frame_at_tick(tick))
+// ---------------------------------------------------------------------------
+// Tests
+
+test fn near(a: f64, b: f64) -> bool { return math.abs(a - b) < 1e-9 }
+
+test "every bar is on its frame, after a day as at first" {
+    var c = Clock.new(&testing.alloc, Tempo { bpm: 124.0 })
+    defer c.free()
+    assert(c.next(0.0, Every.Bar) == NEVER && c.at(5.0).bpm == 0.0)
+    c.start(0.25)
+    assert(c.next(0.0, Every.Beat) == 0.25)
+    // A bar is 240 / 124 seconds: as whole numbers, 480 * 48,000 / 248 frames, to the nearest.
+    loop bar in [0, 1, 7, 1000, 44639][..] {
+        let want = (bar * 240 * 48000 * 2 + 124) / 248 + 12000
+        let t = 0.25 + bar as f64 * 240.0 / 124.0
+        let got = c.next(t - 0.001, Every.Bar)
+        assert(math.round(got * 48000.0) as i64 == want)
+        // And from its own time on it is itself, and not the next.
+        assert(math.round(c.next(got, Every.Bar) * 48000.0) as i64 == want)
+        let w = c.at(got)
+        assert(w.bar == bar && w.beat == 0 && w.part < 1e-6)
+        assert(c.at(got + 60.0 / 124.0 * 2.5).beat == 2 && math.abs(c.at(got + 60.0 / 124.0 * 2.5).part - 0.5) < 1e-6)
+    }
+    assert(near(c.long(1.0, Every.Beat), 60.0 / 124.0) && near(c.long(1.0, Every.Bars(2)), 480.0 / 124.0) && near(c.long(1.0, Every.Ticks(480)), 30.0 / 124.0))
+    let four = c.next(3.0, Every.Bars(4))
+    assert(c.at(four).bar == 4 && near(c.next(3.0, Every.Ticks(1)), c.time_of(math.ceil(c.tick_at(3.0)))))
 }
 
-/// Frames that `ticks` ticks last at the speed last asked for, rounded up; `CLOCK_NEVER` at 0.
-up fn Clock.ticks_to_frames(self: *Clock, ticks: i64) -> i64 {
-    spin_lock(&self.ctl_lock)
-    let sq = self.c_speed_q
-    let _ = xchg(&self.ctl_lock, 0)
-    return ticks_to_frames_at(self.num, self.den, sq, ticks)
+test "it stands, goes on, and gets faster within its beats" {
+    var c = Clock.new(&testing.alloc, Tempo { bpm: 120.0, beats: 3 })
+    defer c.free()
+    c.start(0.0)
+    c.stop(1.25)
+    assert(c.at(9.0).beat == 2 && math.abs(c.at(9.0).part - 0.5) < 1e-6 && c.next(2.0, Every.Beat) == NEVER && c.at(9.0).bpm == 0.0)
+    c.start(10.0)
+    // Half a beat was left of that bar.
+    assert(near(c.next(5.0, Every.Bar), 10.25) && c.at(10.25).bar == 1)
+    // From 120 to 240 in four beats: they last as long as at 180.
+    c.tempo(10.25, 240.0, 4.0)
+    assert(near(c.time_of(c.tick_at(10.25) + 4.0 * 960.0), 10.25 + 4.0 / 3.0) && near(c.at(10.25 + 2.0 / 3.0).bpm, 180.0) && near(c.at(20.0).bpm, 240.0))
+    // There and back, wherever it is.
+    var x = 3.0
+    loop tick in [100.0, 2400.0, 2401.0, 2880.0, 3000.0, 5555.5, 6720.0, 99999.0][..] {
+        let t = c.time_of(tick)
+        assert(t >= x - 3.0 && math.abs(c.tick_at(t) - tick) < 1e-6)
+        x = t
+    }
+    // What was to come is forgotten when something is asked for before it.
+    c.tempo(10.25, 60.0, 0.0)
+    assert(near(c.at(20.0).bpm, 60.0) && c.pieces.len == 4)
+    c.forget(15.0)
+    assert(c.pieces.len == 1 && near(c.at(20.0).bpm, 60.0) && c.at(10.25 + 3.0).bar == 2)
 }
 
-/// Whole ticks in `frames` frames at the speed last asked for.
-up fn Clock.frames_to_ticks(self: *Clock, frames: i64) -> i64 {
-    spin_lock(&self.ctl_lock)
-    let sq = self.c_speed_q
-    let _ = xchg(&self.ctl_lock, 0)
-    return frames_to_ticks_at(self.num, self.den, sq, frames)
+test "bars of other kinds, and beats that somebody played" {
+    var c = Clock.new(&testing.alloc, Tempo { bpm: 120.0 })
+    defer c.free()
+    c.start(0.0)
+    // Two bars of four quarters, then of seven eighths.
+    c.bars(4.0, 7, 8)
+    assert(near(c.next(2.1, Every.Bar), 4.0) && near(c.next(4.1, Every.Bar), 5.75) && near(c.next(4.1, Every.Beat), 4.25))
+    assert(c.at(5.76).bar == 3 && c.at(5.7).beat == 6 && near(c.next(4.1, Every.Bars(2)), c.time_of(960.0 * 8.0 + 3360.0 * 2.0)))
+    // A band that hurries, with one beat before the first bar.
+    let times = [0.5, 1.0, 1.48, 1.95, 2.41, 2.86][..]
+    c.bars(10.0, 4, 4)
+    c.follow(10.0, times, 1)
+    loop i, t in times { if i > 0 { assert(near(c.next(10.0 + t - 0.1, Every.Beat), 10.0 + t)) } }
+    let first = c.at(11.0)
+    assert(first.beat == 0 && c.at(12.86).bar == first.bar + 1 && c.at(12.86).beat == 0 && near(c.next(13.0, Every.Beat), 13.31))
 }
 
-fn Clock.post(self: *Clock) {
-    var w: [2]i64 = [self.c_speed_q, self.c_running]
-    self.mail.post(^w[0])
+test "what is played on the beat is there on its frame" {
+    let m = try mixer.Mixer.new(&testing.alloc, mixer.Setup { rate: 44100 })
+    defer m.free()
+    var row: [64]f32 = [0.0; 64]
+    row[0] = 0.5
+    var tick = sound.of(&testing.alloc, [row[..]][..], 44100, sound.Hold.Float)
+    defer tick.free()
+    var c = Clock.new(&testing.alloc, Tempo { bpm: 133.7 })
+    defer c.free()
+    c.start(0.05)
+    var (out, frame, found, asked) = ([0.0 as f32; 1470], 0, 0, 0.0)
+    loop _ in 0..600 {
+        // As a game does it: whatever comes within the next tenth.
+        let t = c.next(math.max(asked, m.now()), Every.Beat)
+        if t < m.now() + 0.1 {
+            let _ = m.play(&tick, mixer.Play { at: t })
+            asked = t + 0.01
+        }
+        m.render(out[..])
+        loop i in 0..735 {
+            if out[i * 2] != 0.0 {
+                assert(frame + i == math.round((0.05 + found as f64 * 60.0 / 133.7) * 44100.0) as i64)
+                found += 1
+            }
+        }
+        frame += 735
+    }
+    assert(found == 23)
 }
 
-/// The speed in 1/65536 steps (65536 is normal speed). 0 to 2^24.
-up fn Clock.set_speed_q(self: *Clock, speed_q: i64) -> void ! core.AudioErr {
-    if speed_q < 0 || speed_q > MAX_SPEED_Q { return err(core.AudioErr.InvalidArgs) }
-    spin_lock(&self.ctl_lock)
-    self.c_speed_q = speed_q
-    self.post()
-    let _ = xchg(&self.ctl_lock, 0)
-    return ok()
-}
-
-/// The speed multiplier, rounded to 1/65536: 1.0 normal, 0.5 half speed, 0 stalled. 0 to 256.
-up fn Clock.set_speed(self: *Clock, speed: f64) -> void ! core.AudioErr {
-    if !(speed >= 0.0) || speed > 256.0 { return err(core.AudioErr.InvalidArgs) }
-    return self.set_speed_q(math.round(speed * 65536.0) as i64)
-}
-
-up fn Clock.pause(self: *Clock) {
-    spin_lock(&self.ctl_lock)
-    self.c_running = 0
-    self.post()
-    let _ = xchg(&self.ctl_lock, 0)
-}
-
-up fn Clock.resume(self: *Clock) {
-    spin_lock(&self.ctl_lock)
-    self.c_running = 1
-    self.post()
-    let _ = xchg(&self.ctl_lock, 0)
-}
-
-/// True unless `pause` was the last of pause and resume. Control side.
-up fn Clock.is_running(self: *Clock) -> bool {
-    return load(&self.c_running) != 0
-}
-
-/// The speed last asked for, in 1/65536 steps.
-up fn Clock.get_speed_q(self: *Clock) -> i64 {
-    return load(&self.c_speed_q)
+test "a bar entered in its midst" {
+    var c = Clock.new(&testing.alloc, Tempo { })
+    defer c.free()
+    c.start(1.0)
+    // Two and a half bars later, five quarters and a bit into something in three: the third quarter is under way.
+    c.enter(6.0, 3, 4, 5.25)
+    let w = c.at(6.0)
+    assert(w.bar == 3 && w.beat == 2 && math.abs(w.part - 0.25) < 1e-6)
+    assert(math.abs(c.next(6.0, Every.Beat) - 6.375) < 1e-9 && math.abs(c.next(6.0, Every.Bar) - 6.375) < 1e-9 && c.at(6.375).bar == 4)
+    assert(math.abs(c.next(6.4, Every.Bars(2)) - (6.375 + 1.5 * (4 % 2) as f64 + 3.0)) < 1e-9)
 }

@@ -1,0 +1,202 @@
+//! Up to sixteen bands that raise, lower or cut tones: a `mixer.Effect`.
+//!
+//!     var s = equalizer.Settings { }
+//!     s.bands[0] = filter.Band { shape: filter.Shape.HighPass, hz: 90.0, slope: 24 }
+//!     s.bands[1] = filter.Band { hz: 3200.0, q: 1.4, gain: units.db(-4.0) }
+//!     let e = equalizer.Equalizer.new(alloc, s)
+//!     try voices.insert(e, -1)
+//!     ...
+//!     let db = units.to_db(s.at(3200.0, 48000.0))             // to draw its curve
+//!
+//! A band as it stands, `filter.Band { }`, does nothing and costs nothing. There is no delay, so steep bands turn tones near
+//! them, as all such equalizers do.
+
+use std.math
+use std.mem
+use kit.audio.block
+use kit.audio.filter
+use kit.audio.param
+
+/// How many bands there are.
+up let BANDS = 16
+
+/// What of a sound of two channels a band works on.
+up type Of: u8 =
+    /// Every channel, however many there are.
+    | All
+    /// What both channels have: their half sum. More than two channels are left as they are.
+    | Middle
+    /// What they differ in: their half difference.
+    | Side
+
+up type Settings = {
+    bands: [BANDS]filter.Band = [filter.Band { }; BANDS],
+    of: [BANDS]Of = [Of.All; BANDS],
+}
+
+/// What the bands for all channels, or for the middle, make of a tone of `hz`, as a factor.
+up fn Settings.at(s: *Settings, hz: f64, rate: f64) -> f64 {
+    var all = 1.0
+    loop i in 0..BANDS {
+        if s.bands[i].plain() || s.of[i] == Of.Side { continue }
+        let (gain, _) = s.bands[i].at(hz, rate)
+        all *= gain
+    }
+    return all
+}
+
+up type Equalizer = {
+    alloc: mem.Allocator,
+    dial: param.Dial[Settings],
+    filters: [BANDS]filter.Filter,
+    // Whether a band did anything in the last block: it may be on its way to doing nothing.
+    // One row, for `Middle` and `Side`: before and after.
+    one: block.Block,
+    tail: f64,
+}
+
+// How long the longest of them rings.
+fn Equalizer.measure(e: *Equalizer) {
+    e.tail = 0.0
+    loop b in e.dial.now.bands[..] { if !b.plain() { e.tail += b.tail() } }
+}
+up fn Equalizer.new(alloc: mem.Allocator, how: Settings) -> *Equalizer {
+    let e = mem.create[Equalizer](alloc)
+    e.* = Equalizer {
+        alloc, dial: param.Dial.at(how), filters: [filter.Filter { }; BANDS], one: block.Block.new(alloc, block.MONO, 48000),
+        tail: 0.0,
+    }
+    e.measure()
+    return e
+}
+up fn Equalizer.prepare(e: *Equalizer, rate: i64, layout: block.Layout) -> void ! block.Err {
+    e.one.rate = rate
+    return ok()
+}
+// A band on half the sum of two channels, or half the difference.
+fn Equalizer.part(e: *Equalizer, i: i64, b: *block.Block, sign: f32) {
+    let (n, l, r) = (b.frames, b.row(0), b.row(1))
+    e.one.frames = n
+    let x = e.one.row(0)
+    var was: [block.FRAMES]f32 = [0.0; block.FRAMES]
+    loop k in 0..n {
+        x[k] = (l[k] + r[k] * sign) * 0.5
+        was[k] = x[k]
+    }
+    e.filters[i].run(&e.one, e.dial.now.bands[i])
+    loop k in 0..n {
+        let more = x[k] - was[k]
+        l[k] += more
+        r[k] += more * sign
+    }
+}
+up fn Equalizer.run(e: *Equalizer, b: *block.Block, key: ?*block.Block) {
+    if e.dial.next(b.frames as f64 / b.rate as f64) { e.measure() }
+    let s = &e.dial.now
+    loop i in 0..BANDS {
+        // One that is plain and was so before costs nothing.
+        if s.of[i] == Of.All || s.bands[i].plain() && e.filters[i].used == 0 {
+            e.filters[i].run(b, s.bands[i])
+        } else if b.layout.channels == 2 && !b.silent {
+            e.part(i, b, if s.of[i] == Of.Middle { 1.0 } else { -1.0 })
+        }
+    }
+}
+up fn Equalizer.latency(e: *Equalizer) -> i64 { return 0 }
+up fn Equalizer.tail(e: *Equalizer) -> f64 { return e.tail }
+up fn Equalizer.clear(e: *Equalizer) {
+    e.dial.settle()
+    loop i in 0..BANDS { e.filters[i].reset() }
+}
+up fn Equalizer.free(e: *Equalizer) {
+    e.one.free(e.alloc)
+    mem.destroy(e.alloc, e)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test use std.testing
+test use kit.audio.fx.laws
+test use kit.audio.mixer
+test use kit.audio.units
+
+fn some() -> Settings {
+    var s = Settings { }
+    s.bands[0] = filter.Band { shape: filter.Shape.HighPass, hz: 90.0, slope: 24 }
+    s.bands[3] = filter.Band { hz: 1200.0, q: 1.4, gain: 0.5 }
+    s.bands[4] = filter.Band { shape: filter.Shape.HighShelf, hz: 5000.0, gain: 2.0 }
+    s.bands[5] = filter.Band { hz: 700.0, q: 2.0, gain: 3.0 }
+    s.of[4] = Of.Side
+    s.of[5] = Of.Middle
+    return s
+}
+
+test "it keeps the laws, and at rest the bits" {
+    laws.hold(fn(a: mem.Allocator) -> mixer.Effect { return Equalizer.new(a, some()) }, laws.Laws { cut: 0.00001 })
+    laws.hold(fn(a: mem.Allocator) -> mixer.Effect { return Equalizer.new(a, Settings { }) }, laws.Laws { cut: 0.0, plain: true })
+}
+
+test "each band does what its curve says, to what it is for" {
+    var s = some()
+    s.bands[0] = filter.Band { }
+    let e = Equalizer.new(&mem.heap, s)
+    defer e.free()
+    try e.prepare(48000, block.STEREO)
+    var b = block.Block.new(&mem.heap, block.STEREO, 48000)
+    defer b.free(&mem.heap)
+    loop hz in [300.0, 700.0, 1200.0, 9000.0][..] {
+        loop side in 0..2 {
+            var most: f32 = 0.0
+            loop turn in 0..300 {
+                loop i in 0..128 {
+                    let x = math.sin((turn * 128 + i) as f64 * hz * math.TAU / 48000.0) as f32 * 0.1
+                    b.row(0)[i] = x
+                    b.row(1)[i] = if side == 1 { -x } else { x }
+                }
+                e.run(&b, null)
+                if turn > 200 { most = math.max(most, b.peak()) }
+            }
+            var want = s.at(hz, 48000.0)
+            if side == 1 {
+                let (one, _) = s.bands[3].at(hz, 48000.0)
+                let (two, _) = s.bands[4].at(hz, 48000.0)
+                want = one * two
+            }
+            assert(math.abs(most as f64 * 10.0 - want) < 0.02 * want)
+        }
+    }
+    // To rest without a click, and then it is not there.
+    e.dial.set(Settings { }, 0.05)
+    loop turn in 0..100 { e.run(&b, null) }
+    b.row(0)[7] = 0.123
+    e.run(&b, null)
+    assert(b.look(0)[7] == 0.123 && e.tail() == 0.0)
+}
+
+test "a band that comes while a sound goes on, and goes again, makes no step" {
+    loop of in [Of.All, Of.Middle][..] {
+        let e = Equalizer.new(&testing.alloc, Settings { })
+        defer e.free()
+        try e.prepare(48000, block.STEREO)
+        var b = block.Block.new(&testing.alloc, block.STEREO, 48000)
+        defer b.free(&testing.alloc)
+        var (last, step) = (0.0 as f32, 0.0 as f32)
+        loop turn in 0..100 {
+            loop c in 0..2 { loop i in 0..128 { b.row(c)[i] = (0.5 * math.sin(math.TAU * 100.0 * (turn * 128 + i) as f64 / 48000.0)) as f32 } }
+            if turn == 50 || turn == 80 {
+                var how = Settings { }
+                how.of[2] = of
+                if turn == 50 { how.bands[2] = filter.Band { hz: 1000.0, gain: 0.3 } } else { how.bands[2] = filter.Band { hz: 1000.0 } }
+                e.dial.set(how, 0.005)
+            }
+            e.run(&b, null)
+            loop x in b.look(0) {
+                step = math.max(step, math.abs(x - last))
+                last = x
+            }
+        }
+        // The tone itself moves by 0.0066 at the most.
+        assert(step < 0.008)
+    }
+}

@@ -1,0 +1,160 @@
+//! How loud and how high, as people write them: decibels, cents, semitones and notes. Everywhere in the kit a gain is a factor
+//! and a pitch a ratio, 1.0 being a sound as it is, so these stand where a number is written down.
+//!
+//!     mixer.Play { gain: units.db(-6.0), pitch: units.semitones(3.0) }
+//!     let hz = units.note(60.0, 440.0)                        // the C in the middle: 261.6
+//!     let scale = units.Tuning.just(60, 261.6)
+
+use std.math
+
+/// The gain of so many decibels: 0 is 1.0, -6 about half, 6 about twice. At -144 or below, and of what is no number, it is 0.
+up fn db(x: f64) -> f32 {
+    if !(x > -144.0) { return 0.0 }
+    return math.exp(x * 0.11512925464970229) as f32
+}
+/// The decibels of a gain; -144 for 0 and all that is less than that.
+up fn to_db(gain: f64) -> f64 {
+    let g = math.abs(gain)
+    if !(g > 6.3095734448019325e-8) { return -144.0 }
+    return math.ln(g) * 8.685889638065037
+}
+
+// A row in eights, and what is left over in a copy. `f` gives eight for eight.
+fn eights(row: []f32, f: fn(*[8]f32)) {
+    var i = 0
+    loop i + 8 <= row.len {
+        f(^row[i] as *[8]f32)
+        i += 8
+    }
+    if i == row.len { return }
+    var rest: [8]f32 = [1.0; 8]
+    loop k in i..row.len { rest[k - i] = row[k] }
+    f(&rest)
+    loop k in i..row.len { row[k] = rest[k - i] }
+}
+/// Makes decibels of a row of gains, none of them below 0, to 0.0001 of one; -760 of 0. For the audio thread: half a nanosecond
+/// each.
+up fn row_to_db(row: []f32) {
+    eights(row, fn(x: *[8]f32) {
+        let bits = (x as *[8]i32).*
+        let f = (bits & 0x7FFFFF) as [8]f32 * 1.1920929e-7
+        let p = (((((f * -0.0258411228 + 0.121797919) * f - 0.27792007) * f + 0.457547099) * f - 0.718144435) * f + 1.44254494) * f
+        x.* = ((bits >> 23) as [8]f32 - 127.0 + p) * 6.0205999
+    })
+}
+/// Makes gains of a row of decibels, to 0.0001 of one; what is below -750 is nearly 0.
+up fn row_from_db(row: []f32) {
+    eights(row, fn(x: *[8]f32) {
+        let t = math.clamp(x.* * 0.16609640, [-126.0 as f32; 8], [126.0 as f32; 8])
+        let whole = math.floor(t)
+        let f = t - whole
+        let p = ((((f * 0.00189646 + 0.0089428) * f + 0.0558663) * f + 0.240153) * f + 0.693153) * f + 1.0
+        (x as *[8]i32).* = (whole as [8]i32 + 127) << 23
+        x.* = x.* * p
+    })
+}
+
+/// The ratio of so many hundredths of a semitone.
+up fn cents(x: f64) -> f64 { return math.exp2(x / 1200.0) }
+/// The ratio of so many semitones: 12 is 2.0, an octave.
+up fn semitones(x: f64) -> f64 { return math.exp2(x / 12.0) }
+/// How many semitones a ratio is. It must be above 0.
+up fn to_semitones(ratio: f64) -> f64 { return math.log2(ratio) * 12.0 }
+
+/// The tones a second of a note, by MIDI's numbers: 69 is the A that is `a4` (440 mostly), 60 the C below it.
+up fn note(number: f64, a4: f64) -> f64 { return a4 * semitones(number - 69.0) }
+/// Which note, in parts of one, so many tones a second are. `hz` must be above 0.
+up fn note_of(hz: f64, a4: f64) -> f64 { return 69.0 + to_semitones(hz / a4) }
+
+/// How the notes of a scale are tuned: a place in cents for each step, and how far on the scale begins again.
+up type Tuning = {
+    /// The note that is exactly `hz_there`.
+    from: i64,
+    hz_there: f64,
+    /// How many steps there are before it begins again, at most 128.
+    steps: i64,
+    /// How far on that is: 1200 cents, an octave, for nearly all.
+    round: f64 = 1200.0,
+    /// Where each step is above the first.
+    cents: [128]f64 = [0.0; 128],
+}
+
+fn Tuning.by_ratios(from: i64, hz: f64, ratios: [12]f64) -> Tuning {
+    var t = Tuning { from, hz_there: hz, steps: 12 }
+    loop i, r in ratios[..] { t.cents[i] = math.log2(r) * 1200.0 }
+    return t
+}
+/// So many equal steps to an octave, from 1 to 128: 12 is what pianos have.
+up fn Tuning.equal(steps: i64, a4: f64) -> Tuning {
+    let n = math.clamp(steps, 1, 128)
+    var t = Tuning { from: 69, hz_there: a4, steps: n }
+    loop i in 0..n { t.cents[i] = 1200.0 * i as f64 / n as f64 }
+    return t
+}
+/// Pure thirds and fifths above `from`, and only there.
+up fn Tuning.just(from: i64, hz: f64) -> Tuning {
+    return Tuning.by_ratios(from, hz, [
+        1.0, 16.0 / 15.0, 9.0 / 8.0, 6.0 / 5.0, 5.0 / 4.0, 4.0 / 3.0,
+        45.0 / 32.0, 3.0 / 2.0, 8.0 / 5.0, 5.0 / 3.0, 9.0 / 5.0, 15.0 / 8.0,
+    ])
+}
+/// Pure fifths all the way round, as Pythagoras has it.
+up fn Tuning.pythagorean(from: i64, hz: f64) -> Tuning {
+    return Tuning.by_ratios(from, hz, [
+        1.0, 256.0 / 243.0, 9.0 / 8.0, 32.0 / 27.0, 81.0 / 64.0, 4.0 / 3.0,
+        729.0 / 512.0, 3.0 / 2.0, 128.0 / 81.0, 27.0 / 16.0, 16.0 / 9.0, 243.0 / 128.0,
+    ])
+}
+/// The tones a second of a note, above or below `from`.
+up fn Tuning.hz(t: *Tuning, number: i64) -> f64 {
+    let far = number - t.from
+    var (rounds, step) = (far / t.steps, far % t.steps)
+    if step < 0 {
+        step += t.steps
+        rounds -= 1
+    }
+    return t.hz_there * cents(rounds as f64 * t.round + t.cents[step])
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+fn near(a: f64, b: f64, by: f64) -> bool { return math.abs(a - b) <= by }
+
+test "decibels there and back" {
+    assert(db(0.0) == 1.0 && near(db(-6.0) as f64, 0.5011872, 1e-7) && near(db(20.0) as f64, 10.0, 1e-6))
+    assert(db(-144.0) == 0.0 && db(-1e300) == 0.0 && db(0.0 / 0.0) == 0.0 && to_db(0.0) == -144.0)
+    loop i in -143..40 { assert(near(to_db(db(i as f64) as f64), i as f64, 1e-5)) }
+    assert(near(to_db(-0.5), -6.0206, 1e-4))
+}
+
+test "rows of decibels are what one is" {
+    var row: [21]f32 = [0.0; 21]
+    loop i in 0..21 { row[i] = db(i as f64 * 7.3 - 110.0) }
+    row_to_db(row[..])
+    loop i in 0..21 { assert(near(row[i] as f64, i as f64 * 7.3 - 110.0, 2e-4)) }
+    row_from_db(row[..])
+    loop i in 0..21 { assert(near(to_db(row[i] as f64), i as f64 * 7.3 - 110.0, 4e-4)) }
+    var none: [3]f32 = [0.0, 1.0, 2.0]
+    row_to_db(none[..])
+    assert(none[0] < -700.0 && near(none[1] as f64, 0.0, 1e-5) && near(none[2] as f64, 6.0206, 1e-4))
+    row_from_db(none[..])
+    assert(none[0] < 1e-30 && near(none[1] as f64, 1.0, 1e-5))
+}
+
+test "notes there and back" {
+    assert(semitones(12.0) == 2.0 && near(cents(100.0), semitones(1.0), 1e-12))
+    assert(near(note(60.0, 440.0), 261.6255653, 1e-6) && note(69.0, 442.0) == 442.0)
+    loop i in 0..128 { assert(near(note_of(note(i as f64, 440.0), 440.0), i as f64, 1e-9)) }
+}
+
+test "tunings go on above and below" {
+    var even = Tuning.equal(12, 440.0)
+    loop i in 0..128 { assert(near(even.hz(i), note(i as f64, 440.0), 1e-8)) }
+    var pure = Tuning.just(60, 256.0)
+    assert(near(pure.hz(67), 384.0, 1e-9) && near(pure.hz(72), 512.0, 1e-9) && near(pure.hz(55), 192.0, 1e-9))
+    var old = Tuning.pythagorean(60, 256.0)
+    assert(near(old.hz(64), 324.0, 1e-9))
+    var many = Tuning.equal(19, 440.0)
+    assert(near(many.hz(69 + 19), 880.0, 1e-9))
+}

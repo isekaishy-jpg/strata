@@ -1,0 +1,401 @@
+//! People who talk to each other: from a microphone to packets, and from packets to a voice in the mix. How packets travel is
+//! the caller's: they may be lost, come late, twice, and in any order.
+//!
+//!     let encoder = opus_write.Encoder.new(alloc, 1, opus_write.Setup { bits: 32000, loss: 5 })
+//!     let mouth = try talk.Mouth.new(alloc, mic, encoder, talk.Setup { of: tap })
+//!     loop {                                                  // often: a packet is 20 ms, and there is none while nobody speaks
+//!         let p = mouth.packet(buf[..])
+//!         if p == null { break }
+//!         net.send(p)
+//!     }
+//!
+//!     let friend = talk.Friend.new(alloc, opus.Decoder.new(alloc, 1), arrive.Setup { })
+//!     let v = m.play_from(friend.voice(), mixer.Play { bus: voices, place: their_head, unheard: mixer.Unheard.Never })
+//!     friend.arrived(packet)                                  // from any thread
+//!
+//! The mouth takes out the echo of the speakers and the room, and brings every voice to one loudness: `speech.echo`,
+//! `speech.noise`, `speech.level`. Whoever wants it otherwise puts those together, for this is no more than they. The friend is
+//! `speech.arrive`.
+//!
+//! A packet is two bytes before what the encoder made: 14 bits of its number, that is its time, and one each that say that it
+//! is the last for now, and that it was held back.
+
+use std.math
+use std.mem
+use std.sync
+use std.time
+use block
+use microphone
+use mixer
+use kit.audio.speech.detect
+use kit.audio.speech.arrive
+use kit.audio.speech.echo
+use kit.audio.speech.level
+use kit.audio.speech.noise
+use kit.audio.units
+
+/// What makes packets out of sound, of one channel.
+up type Encoder = interface {
+    fn rate() -> i64
+    /// A packet of these frames, 20 ms of them: how many bytes it has, 0 if it could not be made.
+    fn encode(row: []f32, out: []u8) -> i64
+}
+
+/// For how long a packet lasts, in seconds.
+up let SECONDS = 0.02
+let HEAD = 2
+/// How much room a packet needs at the most.
+up let LARGE = 1275 + HEAD
+let NUMBERS = 1 << 14
+// How many packets are sent at once when it is known that somebody speaks: a word may begin with a sound that has no pitch, by
+// which it is known, for some 80 ms.
+let HELD = 5
+
+up type Setup = {
+    /// What the speakers play, if the microphone hears them. Without one there is no echo to be taken out: headphones.
+    of: ?*echo.Tap = null,
+    /// What is left of the room's noise, as a gain: 1.0 is all.
+    noise: f32 = 0.1,
+    /// How loud it is sent, in LUFS. `null` leaves it as it is spoken.
+    loud: ?f32 = -20.0,
+    /// Whether packets come also while nobody speaks: for a singer, or a button that is held.
+    always: bool = false,
+    speech: detect.Settings = detect.Settings { },
+}
+
+up type Mouth = {
+    alloc: mem.Allocator,
+    how: Setup,
+    mic: *microphone.Microphone,
+    encoder: Encoder,
+    echo: ?*echo.Echo,
+    noise: ?*noise.Noise,
+    level: ?*level.Level,
+    sense: detect.Sense,
+    from: block.Block,
+    one: block.Block,
+    fold: block.Fold,
+    // The packets that are not sent yet, in a ring: the one that is being filled, and those before it.
+    rows: ^f32,
+    each: i64,
+    have: i64,
+    number: i64,
+    sent: i64,
+    saying: bool,
+    shut: bool,
+}
+
+fn Mouth.begin(m: *Mouth, rate: i64) -> void ! block.Err {
+    if m.how.of != null {
+        let e = echo.Echo.new(m.alloc, echo.Settings { noise: m.how.noise }, echo.Setup { of: m.how.of })
+        m.echo = e
+        try e.prepare(rate, block.MONO)
+    } else if m.how.noise < 1.0 {
+        let n = noise.Noise.new(m.alloc, noise.Settings { keep: m.how.noise })
+        m.noise = n
+        try n.prepare(rate, block.MONO)
+    }
+    let loud = m.how.loud
+    if loud != null {
+        let l = level.Level.new(m.alloc, level.Settings { loud })
+        m.level = l
+        try l.prepare(rate, block.MONO)
+    }
+    return ok()
+}
+up fn Mouth.free(m: *Mouth) {
+    let (e, n, l) = (m.echo, m.noise, m.level)
+    if e != null { e.free() }
+    if n != null { n.free() }
+    if l != null { l.free() }
+    m.sense.free()
+    m.from.free(m.alloc)
+    m.one.free(m.alloc)
+    mem.free_array[f32](m.alloc, m.rows, m.each * (HELD + 1))
+    mem.destroy(m.alloc, m)
+}
+/// `Err.Unsupported` if the microphone does not have the encoder's rate: `microphone.Setup.rate` sees to that. Both outlive it,
+/// and nobody else may `read` the microphone.
+up fn Mouth.new(alloc: mem.Allocator, mic: *microphone.Microphone, encoder: Encoder, how: Setup) -> *Mouth ! block.Err {
+    let rate = encoder.rate()
+    if mic.rate != rate { return err(block.Err.Unsupported) }
+    let sense = try detect.Sense.new(alloc, rate, how.speech)
+    let m = mem.create[Mouth](alloc)
+    let each = math.round(SECONDS * rate as f64) as i64
+    m.* = Mouth {
+        alloc, how, mic, encoder, echo: null, noise: null, level: null, sense, from: block.Block.new(alloc, mic.layout, rate),
+        one: block.Block.new(alloc, block.MONO, rate), fold: block.Fold.usual(mic.layout, block.MONO),
+        rows: mem.alloc_array[f32](alloc, each * (HELD + 1)), each, have: 0, number: 0, sent: -1, saying: false, shut: false,
+    }
+    m.begin(rate) catch |why| {
+        m.free()
+        return err(why)
+    }
+    return ok(m)
+}
+/// Whether it says something just now: what is sent.
+up fn Mouth.speaks(m: *Mouth) -> bool { return m.saying }
+/// Sends nothing, and goes on listening, so that it still knows the room and the echo when it is opened again.
+up fn Mouth.shut(m: *Mouth, on: bool) { m.shut = on }
+
+fn Mouth.row(m: *Mouth, number: i64) -> []f32 {
+    let at = number % (HELD + 1)
+    return m.rows[at * m.each..(at + 1) * m.each]
+}
+fn Mouth.pack(m: *Mouth, number: i64, last: bool, out: []u8) -> ?[]u8 {
+    let n = m.encoder.encode(m.row(number), out[HEAD..out.len])
+    m.sent = number
+    if n <= 0 { return null }
+    let head = number % NUMBERS | (if last { 1 << 14 } else { 0 }) | (if number < m.number - 1 { 1 << 15 } else { 0 })
+    out[0] = (head & 255) as u8
+    out[1] = (head >> 8) as u8
+    return out[0..HEAD + n]
+}
+
+/// The next packet, in `out`, which has room for `LARGE` bytes; null if there is none now. Often enough that none has to wait
+/// long.
+up fn Mouth.packet(m: *Mouth, out: []u8) -> ?[]u8 {
+    assert(out.len >= LARGE)
+    loop {
+        // What was held back is sent first, one at a time.
+        if m.saying && m.sent < m.number - 1 {
+            let p = m.pack(m.sent + 1, false, out)
+            if p != null { return p }
+            continue
+        }
+        let when = m.mic.time()
+        // No more than what fills this packet.
+        let n = m.mic.read_some(&m.from, m.each - m.have)
+        if n == 0 { return null }
+        m.one.frames = n
+        m.one.clear()
+        m.fold.add(&m.from, &m.one, 1.0, 1.0)
+        let (e, s, l) = (m.echo, m.noise, m.level)
+        if e != null {
+            e.at(when)
+            e.run(&m.one, null)
+        }
+        if s != null { s.run(&m.one, null) }
+        m.sense.take(&m.one)
+        if l != null { l.run(&m.one, null) }
+        mem.copy_bytes(^m.row(m.number)[m.have] as ^u8, m.one.look(0).ptr as ^u8, n * 4)
+        m.have += n
+        if m.have < m.each { continue }
+        m.have = 0
+        m.number += 1
+        let says = (m.how.always || m.sense.speaks()) && !m.shut
+        if says && !m.saying { m.sent = math.max(m.sent, m.number - 1 - HELD) }
+        if !says && m.saying {
+            m.saying = false
+            let p = m.pack(m.number - 1, true, out)
+            if p != null { return p }
+        }
+        m.saying = says
+    }
+    return null
+}
+
+// ---------------------------------------------------------------------------
+// The other one
+
+up type Friend = {
+    alloc: mem.Allocator,
+    come: *arrive.Arrive,
+    lock: sync.Mutex,
+    // The last number, and when it came.
+    number: i64,
+    ns: i64,
+}
+/// The decoder is the caller's, and outlives it.
+up fn Friend.new(alloc: mem.Allocator, decoder: arrive.Decoder, how: arrive.Setup) -> *Friend {
+    let f = mem.create[Friend](alloc)
+    mem.zero_bytes(f as ^u8, sizeof(Friend))
+    f.alloc = alloc
+    var s = how
+    s.seconds = SECONDS
+    f.come = arrive.Arrive.new(alloc, decoder, s)
+    f.lock.init()
+    f.number = -1
+    return f
+}
+/// After its voice is over.
+up fn Friend.free(f: *Friend) {
+    f.come.free()
+    mem.destroy(f.alloc, f)
+}
+/// What a mixer plays, by one voice.
+up fn Friend.voice(f: *Friend) -> mixer.Source { return f.come }
+up fn Friend.speaks(f: *Friend) -> bool { return f.come.speaks() }
+up fn Friend.quality(f: *Friend) -> arrive.Quality { return f.come.quality() }
+
+/// The same, for one who knows when it came.
+up fn Friend.arrived_at(f: *Friend, packet: []u8, ns: i64) {
+    if packet.len <= HEAD { return }
+    let head = packet[0] as i64 | (packet[1] as i64 << 8)
+    let short = head & (NUMBERS - 1)
+    f.lock.lock()
+    defer f.lock.unlock()
+    if f.number < 0 {
+        f.number = NUMBERS + short
+        f.ns = ns
+    }
+    // The number goes round every five and a half minutes: it is the one nearest to what the clock says.
+    let about = f.number + math.max(math.round((ns - f.ns) as f64 / (SECONDS * 1e9)) as i64, 0)
+    var number = about - about % NUMBERS + short
+    if number > about + NUMBERS / 2 { number -= NUMBERS } else if number < about - NUMBERS / 2 { number += NUMBERS }
+    // One that is late does not turn the clock back; one that is far off is of an end that began anew.
+    if number > f.number || number < f.number - 1000 {
+        f.number = number
+        f.ns = ns
+    }
+    f.come.arrived_at(number, packet[HEAD..packet.len], (head >> 14 & 1) != 0, (head >> 15) != 0, ns)
+}
+/// A packet has come. Any thread may say so; what is no packet is left out.
+up fn Friend.arrived(f: *Friend, packet: []u8) { f.arrived_at(packet, time.now_ns()) }
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test use device
+test use kit.audio.device.none
+test use kit.audio.codec.opus
+test use kit.audio.codec.opus_write
+
+// Every fourth sample of 16 bits, and back: a packet of 480 bytes.
+test type Plain = { packets: i64 }
+test fn Plain.rate(p: *Plain) -> i64 { return 48000 }
+test fn Plain.layout(p: *Plain) -> block.Layout { return block.MONO }
+test fn Plain.encode(p: *Plain, row: []f32, out: []u8) -> i64 {
+    loop i in 0..row.len / 4 {
+        let x = math.round((row[4 * i] as f64 + row[4 * i + 1] as f64 + row[4 * i + 2] as f64 + row[4 * i + 3] as f64) * 0.25 * 32767.0) as i32
+        out[2 * i] = (x & 255) as u8
+        out[2 * i + 1] = (x >> 8 & 255) as u8
+    }
+    p.packets += 1
+    return row.len / 2
+}
+test fn Plain.decode(p: *Plain, packet: []u8, rows: []^f32, frames: i64) -> bool {
+    if packet.len != frames / 2 { return false }
+    loop i in 0..frames {
+        let k = i / 4
+        rows[0][i] = (packet[2 * k] as i32 | (packet[2 * k + 1] as i8 as i32 << 8)) as f32 / 32768.0
+    }
+    return true
+}
+test fn Plain.before(p: *Plain, next: []u8, rows: []^f32, frames: i64) -> bool { return false }
+test fn Plain.lost(p: *Plain, rows: []^f32, frames: i64) -> bool { return false }
+
+// The room, always a little of it; and somebody who speaks, in words, from the first to the third second, and in the fifth.
+test fn room(i: i64, channel: i64) -> f32 {
+    let t = i as f64 / 48000.0
+    var x = math.sin((i * i % 100003) as f64) * 0.0005
+    if (t > 1.0 && t < 3.0) || (t > 5.0 && t < 6.0) {
+        let word = math.max(math.sin(t * 15.0), 0.0)
+        loop k in 1..12 { x += math.sin(math.TAU * 130.0 * k as f64 * t + (k * k) as f64) / (1.0 + math.abs(k as f64 - 4.0)) * 0.04 * word }
+    }
+    return x as f32
+}
+
+// Gives back how many packets were sent, and how many bytes.
+test fn talked(encoder: Encoder, decoder: arrive.Decoder) -> (i64, i64) ! block.Err {
+    let n = none.new(&mem.heap, 48000, block.MONO)
+    n.hears = room
+    let mic = try microphone.open(&mem.heap, microphone.Setup { machine: n })
+    let mouth = try Mouth.new(&mem.heap, mic, encoder, Setup { })
+    let friend = Friend.new(&mem.heap, decoder, arrive.Setup { })
+    var (buf, row) = ([0 as u8; LARGE], [0.0 as f32; 128])
+    let rows = [^row[0]]
+    let voice = friend.voice()
+    var (numbers, helds, lasts, spoke, sum) = (0, 0, 0, 0, 0)
+    var (power, quiet) = (0.0, 0.0)
+    // The time of the network, and what it keeps back to mix it up.
+    var later: [LARGE]u8 = [0; LARGE]
+    var kept = 0
+    loop turn in 0..700 {
+        assert(n.run(480))
+        let ns = 1000000000 + turn * 10000000
+        loop {
+            let got = mouth.packet(buf[..])
+            if got == null { break }
+            numbers += 1
+            sum += got.len
+            if (got[1] & 0x80) != 0 { helds += 1 }
+            if (got[1] & 0x40) != 0 { lasts += 1 }
+            if numbers % 23 == 7 { continue }
+            if numbers % 11 == 5 {
+                kept = got.len
+                loop i in 0..got.len { later[i] = got[i] }
+                continue
+            }
+            friend.arrived_at(got, ns)
+            if kept > 0 { friend.arrived_at(later[0..kept], ns) }
+            kept = 0
+            if numbers % 7 == 0 { friend.arrived_at(got, ns) }
+        }
+        loop _ in 0..(turn + 1) * 15 / 4 - turn * 15 / 4 {
+            assert(voice.fill(rows[..], 128) == 128)
+            let t = turn as f64 * 0.01
+            loop i in 0..128 {
+                let x = row[i] as f64 * row[i] as f64
+                if t > 2.0 && t < 2.9 { power += x / 43200.0 } else if t > 4.0 && t < 4.9 { quiet += x }
+            }
+        }
+        if friend.speaks() { spoke += 1 }
+    }
+    // Sent only while somebody spoke, with a third of a second after; twice begun, with four held back each time, and twice
+    // ended.
+    assert(numbers > 150 && numbers < 215 && helds == 8 && lasts == 2)
+    assert(spoke > 290 && spoke < 430)
+    // As loud as it was asked to be, more or less, and nothing at all between.
+    assert(math.abs(units.to_db(math.sqrt(power)) + 20.0) < 5.0 && quiet == 0.0)
+    friend.free()
+    mouth.free()
+    mic.free()
+    return ok((numbers, sum))
+}
+
+test "from one microphone to the other's ear, by packets that are lost, doubled and mixed up" {
+    var p = Plain { packets: 0 }
+    let (packets, _) = try talked(&p, &p)
+    assert(p.packets == packets)
+    // The same by Opus, which has a sixth of the bytes, and for what is lost something like it.
+    let e = opus_write.Encoder.new(&mem.heap, 1, opus_write.Setup { bits: 32000 })
+    defer e.free()
+    let d = opus.Decoder.new(&mem.heap, 1)
+    defer d.free()
+    let (many, bytes) = try talked(e, d)
+    assert(many == packets && bytes < many * (32000 / 400 + 4))
+    // One whose rate is another is refused.
+    let m = none.new(&mem.heap, 44100, block.MONO)
+    let other = try microphone.open(&mem.heap, microphone.Setup { machine: m })
+    defer other.free()
+    let _ = Mouth.new(&mem.heap, other, &p, Setup { }) catch |why| {
+        assert(why == block.Err.Unsupported)
+        return
+    }
+    assert(false)
+}
+
+test "numbers go round, and an end that begins anew is followed" {
+    var p = Plain { packets: 0 }
+    let f = Friend.new(&mem.heap, &p, arrive.Setup { })
+    defer f.free()
+    var bytes: [HEAD + 480]u8 = [0; HEAD + 480]
+    var row: [128]f32 = [0.0; 128]
+    let rows = [^row[0]]
+    var heard = 0
+    loop k in 0..600 {
+        // From shortly before the end of all numbers; after 300 from another one altogether.
+        let number = if k < 300 { NUMBERS - 100 + k } else { 7000 + k }
+        bytes[0] = (number % NUMBERS & 255) as u8
+        bytes[1] = (number % NUMBERS >> 8) as u8
+        loop i in 0..240 { bytes[HEAD + 2 * i + 1] = 32 }
+        f.arrived_at(bytes[..], k * 20000000)
+        loop _ in 0..(k + 1) * 15 / 2 - k * 15 / 2 {
+            let _ = f.voice().fill(rows[..], 128)
+            if row[64] > 0.2 { heard += 1 }
+        }
+    }
+    // Of 4,500 blocks: some at the beginning, and a few hundredths of a second where it changed.
+    assert(heard > 4380)
+}

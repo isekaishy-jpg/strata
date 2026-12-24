@@ -1,0 +1,200 @@
+//! Up to four bands that are raised or lowered only while they are loud, or while they are not: a `mixer.Effect`. An equalizer
+//! that moves by itself.
+//!
+//!     try voices.insert(dynamic.Dynamic.new(alloc, dynamic.sibilants()), -1)      // the sharp S gets softer
+//!     let d = dynamic.Dynamic.new(alloc, dynamic.Settings { })
+//!     var s = dynamic.Settings { }
+//!     s.bands[0] = dynamic.Band { hz: 250.0, q: 1.0, above: units.db(-24.0), ratio: 3.0 }    // what booms, when it does
+//!
+//! Each band hears only the tones that it changes. Its gain is worked out every 32 frames and goes evenly between.
+
+use std.math
+use std.mem
+use kit.audio.block
+use kit.audio.filter
+use kit.audio.fx
+use kit.audio.param
+use kit.audio.units
+
+/// How many bands there are.
+up let BANDS = 4
+let STEP = 32
+
+up type Way: u8 =
+    /// It gets quieter when it is louder than `above`.
+    | Down
+    /// It gets louder when it is louder than `above`.
+    | Up
+    /// It gets quieter when it is quieter than `above`: noise that nothing covers.
+    | Under
+
+up type Band = {
+    /// `Bell`, `LowShelf` or `HighShelf`: what is changed, and heard.
+    shape: filter.Shape = filter.Shape.Bell,
+    hz: f32 = 1000.0,
+    q: f32 = 0.70710678,
+    way: Way = Way.Down,
+    /// From how loud on, as a gain.
+    above: f32 = 0.125,
+    /// `Down`: so many decibels more become one. `Up` and `Under`: so many decibels more, or less, for one. 1.0 changes
+    /// nothing.
+    ratio: f32 = 1.0,
+    /// The most that it changes, in decibels.
+    most: f32 = 12.0,
+    /// In seconds.
+    attack: f32 = 0.005,
+    release: f32 = 0.08,
+}
+up type Settings = { bands: [BANDS]Band = [Band { }; BANDS] }
+
+/// For voices whose S and T are too sharp.
+up fn sibilants() -> Settings {
+    var s = Settings { }
+    s.bands[0] = Band { shape: filter.Shape.HighShelf, hz: 6000.0, above: units.db(-32.0), ratio: 4.0, most: 9.0, attack: 0.001, release: 0.04 }
+    return s
+}
+
+type Part = { ear: filter.Filter = filter.Filter { }, filter: filter.Filter = filter.Filter { }, follow: filter.Follow = filter.Follow { }, db: f32 = 0.0, busy: bool = false }
+
+up type Dynamic = {
+    alloc: mem.Allocator,
+    dial: param.Dial[Settings],
+    /// The gain of each band just now, for whoever draws it.
+    held: [BANDS]fx.Shown,
+    parts: [BANDS]Part,
+    side: block.Block,
+    // How many frames until the gains are worked out again.
+    left: i64,
+    tail: f64,
+}
+up fn Dynamic.new(alloc: mem.Allocator, how: Settings) -> *Dynamic {
+    let d = mem.create[Dynamic](alloc)
+    d.* = Dynamic {
+        alloc, dial: param.Dial.at(how), held: [fx.Shown { }; BANDS], parts: [Part { }; BANDS], side: block.Block.new(alloc, block.MONO, 48000), left: STEP,
+        tail: 0.0,
+    }
+    return d
+}
+up fn Dynamic.prepare(d: *Dynamic, rate: i64, layout: block.Layout) -> void ! block.Err {
+    d.side.free(d.alloc)
+    d.side = block.Block.new(d.alloc, layout, rate)
+    return ok()
+}
+// What a band listens to.
+fn ear(b: Band) -> filter.Band {
+    return match b.shape {
+        LowShelf | LowPass => filter.Band { shape: filter.Shape.LowPass, hz: b.hz }
+        HighShelf | HighPass => filter.Band { shape: filter.Shape.HighPass, hz: b.hz }
+        _ => filter.Band { shape: filter.Shape.BandPass, hz: b.hz, q: b.q }
+    }
+}
+// How many decibels are done to what is so loud.
+fn change(b: Band, loud: f32) -> f32 {
+    let past = (units.to_db(loud as f64) - units.to_db(b.above as f64)) as f32
+    let (ratio, most) = (math.max(b.ratio, 1.0), math.clamp(b.most, 0.0, 60.0))
+    return match b.way {
+        Down => -math.min(math.max(past, 0.0) * (1.0 - 1.0 / ratio), most)
+        Up => math.min(math.max(past, 0.0) * (ratio - 1.0), most)
+        Under => -math.min(math.max(-past, 0.0) * (ratio - 1.0), most)
+    }
+}
+up fn Dynamic.run(d: *Dynamic, b: *block.Block, key: ?*block.Block) {
+    let _ = d.dial.next(b.frames as f64 / b.rate as f64)
+    let s = &d.dial.now
+    let from: *block.Block = if key != null { key } else { b }
+    var used = false
+    d.tail = 0.0
+    loop i in 0..BANDS { used = used || s.bands[i].ratio > 1.0 || d.parts[i].busy }
+    if !used {
+        d.left = STEP
+        return
+    }
+    var at = 0
+    let w = b.layout.channels
+    loop at < b.frames {
+        let n = math.min(d.left, b.frames - at)
+        // Windows on both.
+        var (some, heard) = (b.*, from.*)
+        some.frames = n
+        loop c in 0..w {
+            some.rows[c] = ^b.rows[c][at]
+            heard.rows[c] = ^from.rows[c][at]
+        }
+        loop i in 0..BANDS {
+            let (x, p) = (s.bands[i], &d.parts[i])
+            if x.ratio <= 1.0 && !p.busy { continue }
+            p.busy = true
+            var out: [STEP]f32 = [0.0; STEP]
+            d.side.frames = n
+            d.side.silent = heard.silent
+            loop c in 0..w { mem.copy_bytes(d.side.rows[c] as ^u8, heard.rows[c] as ^u8, n * 4) }
+            p.ear.run(&d.side, ear(x))
+            p.follow.run(&d.side, filter.Follows { attack: x.attack, release: x.release }, out[0..n])
+            let gain = units.db(p.db as f64)
+            d.held[i].put(gain)
+            let how = filter.Band { shape: x.shape, hz: x.hz, q: x.q, gain }
+            p.filter.run(&some, how)
+            d.tail = math.max(d.tail, how.tail())
+        }
+        b.silent = b.silent && some.silent
+        at += n
+        d.left -= n
+        if d.left == 0 {
+            d.left = STEP
+            loop i in 0..BANDS {
+                let p = &d.parts[i]
+                if !p.busy { continue }
+                p.db = change(s.bands[i], p.follow.now)
+                if s.bands[i].ratio <= 1.0 && p.db == 0.0 { p.* = Part { } }
+            }
+        }
+    }
+}
+up fn Dynamic.latency(d: *Dynamic) -> i64 { return 0 }
+up fn Dynamic.tail(d: *Dynamic) -> f64 { return d.tail }
+up fn Dynamic.clear(d: *Dynamic) {
+    d.dial.settle()
+    d.parts = [Part { }; BANDS]
+    d.left = STEP
+}
+up fn Dynamic.free(d: *Dynamic) {
+    d.side.free(d.alloc)
+    mem.destroy(d.alloc, d)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test use kit.audio.fx.laws
+test use kit.audio.mixer
+
+test "it keeps the laws, and at rest the bits" {
+    laws.hold(fn(a: mem.Allocator) -> mixer.Effect { return Dynamic.new(a, sibilants()) }, laws.Laws { cut: 0.03 })
+    laws.hold(fn(a: mem.Allocator) -> mixer.Effect { return Dynamic.new(a, Settings { }) }, laws.Laws { plain: true, cut: 0.0 })
+}
+
+test "a band moves for its own tones only, and as far as the ratio says, to a decibel" {
+    loop part in [(Way.Down, 0.5, -9.0), (Way.Up, 0.5, 12.0), (Way.Under, 0.01, -12.0), (Way.Under, 0.5, 0.0)][..] {
+        var s = Settings { }
+        s.bands[2] = Band { hz: 2000.0, q: 1.0, way: part.0, above: units.db(-18.0), ratio: 4.0 }
+        let d = Dynamic.new(&mem.heap, s)
+        defer d.free()
+        try d.prepare(48000, block.STEREO)
+        var b = block.Block.new(&mem.heap, block.STEREO, 48000)
+        defer b.free(&mem.heap)
+        loop hz in [2000.0, 60.0][..] {
+            let x = part.1 as f32
+            var most: f32 = 0.0
+            loop turn in 0..400 {
+                loop i in 0..128 {
+                    b.row(0)[i] = math.sin((turn * 128 + i) as f64 * hz * math.TAU / 48000.0) as f32 * x
+                    b.row(1)[i] = b.look(0)[i]
+                }
+                d.run(&b, null)
+                if turn > 300 { most = math.max(most, b.peak()) }
+            }
+            let db = units.to_db((most / x) as f64)
+            if hz == 60.0 { assert(math.abs(db) < 0.3) } else { assert(math.abs(db - part.2) < 1.0) }
+        }
+    }
+}

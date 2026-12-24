@@ -1,0 +1,260 @@
+//! A sound device that is not there: a clock, and levers for a test to pull. It plays into a list, and records what it is told.
+//!
+//!     let n = none.new(&testing.alloc, 48000, block.STEREO)
+//!     let s = try speakers.open(&testing.alloc, speakers.Setup { machine: n })
+//!     n.run(4800)                                             // a tenth of a second goes by, at once
+//!     n.lose()                                                // somebody pulls the plug
+//!     n.back(44100, block.SEVEN_ONE)                          // and puts in another
+//!
+//! It answers to the name "none". Its time goes on only by `run`, turn by turn, and each time it waits until whoever plays has
+//! done his part: what comes out is the same at each run of a test, however busy the machine is.
+
+use std.math
+use std.mem
+use std.sync
+use std.time
+use std.vec
+use kit.audio.block
+use kit.audio.device
+
+up type None = {
+    alloc: mem.Allocator,
+    lock: sync.Mutex,
+    // Something changed, for whoever waits on either side.
+    moved: sync.Cond,
+    /// What it will say when it is opened.
+    has: device.Opened,
+    /// Whether there is one at all, and what `open` says if not.
+    there: bool,
+    refuses: block.Err,
+    /// All it was given, frame after frame, by whichever device it was. Empty it with `clear`.
+    heard: vec.Vec[f32],
+    /// What its microphone hears: at a frame, on a channel.
+    hears: fn(i64, i64) -> f32,
+    /// How often it was opened.
+    opened: i64,
+    /// What was asked for at last.
+    asked: device.Open,
+    // The clock, and what was given or taken so far, in frames since it was opened.
+    clock: i64,
+    done: i64,
+    room_for: vec.Vec[u8],
+    is_open: bool,
+    running: bool,
+    records: bool,
+    called: bool,
+    said: device.News,
+}
+
+fn nothing(frame: i64, channel: i64) -> f32 { return 0.0 }
+
+/// One that is there, and works at this rate, by turns of 10 ms with two of them ready.
+up fn new(alloc: mem.Allocator, rate: i64, layout: block.Layout) -> *None {
+    let n = mem.create[None](alloc)
+    n.* = None {
+        alloc, lock: sync.Mutex { }, moved: sync.Cond { }, has: device.Opened { rate, layout, turn: rate / 100, room: rate / 50 }, there: true,
+        refuses: block.Err.NoDevice, heard: vec.Vec.new[f32](alloc), hears: nothing, opened: 0,
+        asked: device.Open { place: device.Place.Speakers("") }, clock: 0, done: 0, room_for: vec.Vec.new[u8](alloc), is_open: false,
+        running: false, records: false, called: false, said: device.News { },
+    }
+    return n
+}
+
+// Whether whoever plays or records has done all there is to do.
+fn None.idle(n: *None) -> bool { return !n.is_open || !n.running || (if n.records { n.done >= n.clock } else { n.done >= n.clock + n.has.room }) }
+
+/// Lets so many frames go by. `false` if nobody took part within two seconds of one turn.
+up fn None.run(n: *None, frames: i64) -> bool {
+    n.lock.lock()
+    defer n.lock.unlock()
+    var left = frames
+    loop {
+        let until = time.now_ns() + 2000000000
+        loop !n.idle() || !n.is_open || !n.running {
+            if time.now_ns() > until { return false }
+            let _ = n.moved.wait_ms(&n.lock, 20)
+        }
+        if left <= 0 { return true }
+        let step = math.min(left, n.has.turn)
+        n.clock += step
+        left -= step
+        n.moved.broadcast()
+    }
+    return true
+}
+/// Lets as many frames go by as are there, up to so many, and waits for nobody: for when it may be closed meanwhile.
+up fn None.slip(n: *None, frames: i64) {
+    n.lock.lock()
+    defer n.lock.unlock()
+    if !n.is_open || !n.running { return }
+    n.clock = math.max(n.clock, math.min(n.clock + frames, n.done))
+    n.moved.broadcast()
+}
+/// It goes away, and there is none.
+up fn None.lose(n: *None) {
+    n.lock.lock()
+    defer n.lock.unlock()
+    n.there = false
+    n.said.lost = true
+    n.said.any = true
+    n.moved.broadcast()
+}
+/// There is one, of this kind, and it is the usual one now.
+up fn None.back(n: *None, rate: i64, layout: block.Layout) {
+    n.lock.lock()
+    defer n.lock.unlock()
+    n.there = true
+    n.has.rate = rate
+    n.has.layout = layout
+    n.has.turn = rate / 100
+    n.has.room = rate / 50
+    n.said.usual = true
+    n.said.any = true
+    n.moved.broadcast()
+}
+
+/// See `device.Machine`, from here on.
+up fn None.open(n: *None, how: *device.Open) -> device.Opened ! block.Err {
+    n.lock.lock()
+    defer n.lock.unlock()
+    n.is_open = false
+    n.running = false
+    n.asked = how.*
+    n.said.lost = false
+    n.said.usual = false
+    let id = match how.place { Speakers(x) => x, Microphone(x) => x, Heard(x) => x, _ => "" }
+    if id.len > 0 && id != "none" { return err(block.Err.NotFound) }
+    if !n.there { return err(n.refuses) }
+    n.is_open = true
+    n.opened += 1
+    n.clock = 0
+    n.done = 0
+    n.records = match how.place { Speakers(_) => false, _ => true }
+    // As Windows does, it converts to any rate that is asked for.
+    var has = n.has
+    if how.rate > 0 {
+        has.rate = how.rate
+        has.turn = how.rate / 100
+        has.room = how.rate / 50
+        n.has = has
+    }
+    n.moved.broadcast()
+    return ok(has)
+}
+up fn None.close(n: *None) {
+    n.lock.lock()
+    defer n.lock.unlock()
+    n.is_open = false
+    n.running = false
+    n.moved.broadcast()
+}
+up fn None.start(n: *None) -> void ! block.Err {
+    n.lock.lock()
+    defer n.lock.unlock()
+    if !n.is_open { return err(block.Err.NoDevice) }
+    n.running = true
+    n.moved.broadcast()
+    return ok()
+}
+up fn None.stop(n: *None) {
+    n.lock.lock()
+    defer n.lock.unlock()
+    n.running = false
+    n.moved.broadcast()
+}
+up fn None.wait(n: *None, ms: i64) -> device.Woke {
+    n.lock.lock()
+    defer n.lock.unlock()
+    let until = time.now_ns() + ms * 1000000
+    loop {
+        if n.called || n.said.lost || n.said.usual || n.said.any {
+            n.called = false
+            return device.Woke.Called
+        }
+        if n.is_open && n.running && !n.idle() { return device.Woke.Due }
+        let left = (until - time.now_ns()) / 1000000
+        if left <= 0 { return device.Woke.Nothing }
+        let _ = n.moved.wait_ms(&n.lock, left as u32)
+    }
+    return device.Woke.Nothing
+}
+up fn None.wake(n: *None) {
+    n.lock.lock()
+    defer n.lock.unlock()
+    n.called = true
+    n.moved.broadcast()
+}
+up fn None.news(n: *None) -> device.News {
+    n.lock.lock()
+    defer n.lock.unlock()
+    let said = n.said
+    n.said = device.News { }
+    return said
+}
+
+up fn None.room(n: *None) -> i64 ! block.Err {
+    n.lock.lock()
+    defer n.lock.unlock()
+    if !n.there { return err(block.Err.DeviceLost) }
+    return ok(n.clock + n.has.room - n.done)
+}
+up fn None.give(n: *None, frames: i64) -> ^u8 ! block.Err {
+    n.lock.lock()
+    defer n.lock.unlock()
+    if !n.there { return err(block.Err.DeviceLost) }
+    let bytes = frames * n.has.layout.channels * n.has.numbers.bytes()
+    loop n.room_for.len < bytes { n.room_for.push(0) }
+    return ok(n.room_for.slice().ptr)
+}
+up fn None.given(n: *None, frames: i64, silent: bool) -> void ! block.Err {
+    n.lock.lock()
+    defer n.lock.unlock()
+    if !n.there { return err(block.Err.DeviceLost) }
+    let p = n.room_for.slice().ptr
+    loop i in 0..frames * n.has.layout.channels {
+        let x = match n.has.numbers {
+            Float => (p as ^f32)[i]
+            Short => (p as ^i16)[i] as f32 / 32768.0
+            Three => ((p[i * 3] as i32) << 8 | (p[i * 3 + 1] as i32) << 16 | (p[i * 3 + 2] as i32) << 24) as f32 / 2147483648.0
+            Whole => (p as ^i32)[i] as f32 / 2147483648.0
+        }
+        n.heard.push(if silent { 0.0 } else { x })
+    }
+    n.done += frames
+    n.moved.broadcast()
+    return ok()
+}
+up fn None.played(n: *None) -> ?device.Played {
+    n.lock.lock()
+    defer n.lock.unlock()
+    return device.Played { frames: n.clock, ns: time.now_ns() }
+}
+up fn None.take(n: *None) -> device.Packet ! block.Err {
+    n.lock.lock()
+    defer n.lock.unlock()
+    if !n.there { return err(block.Err.DeviceLost) }
+    let frames = math.min(n.clock - n.done, n.has.turn)
+    if frames <= 0 { return ok(device.Packet { }) }
+    let c = n.has.layout.channels
+    loop n.room_for.len < frames * c * 4 { n.room_for.push(0) }
+    let x = n.room_for.slice().ptr as ^f32
+    loop i in 0..frames * c { x[i] = n.hears(n.done + i / c, i % c) }
+    return ok(device.Packet { at: n.room_for.slice().ptr, frames, ns: time.now_ns() })
+}
+up fn None.taken(n: *None, frames: i64) -> void ! block.Err {
+    n.lock.lock()
+    defer n.lock.unlock()
+    n.done += frames
+    n.moved.broadcast()
+    return ok()
+}
+up fn None.list(n: *None, alloc: mem.Allocator, way: device.Way) -> device.List ! block.Err {
+    var l = device.List.new(alloc)
+    if n.there { l.add(device.Info { id: "none", name: "None", kind: device.Kind.Other, usual: true, rate: n.has.rate, layout: n.has.layout }) }
+    return ok(l)
+}
+up fn None.free(n: *None) {
+    n.heard.free()
+    n.room_for.free()
+    mem.destroy(n.alloc, n)
+}

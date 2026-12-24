@@ -1,0 +1,212 @@
+//! One of several sounds each time, and none of them quite like the one before: steps, hits, shots.
+//!
+//!     let one = try sound.load(alloc, "steps/stone_1.wav", sound.Load { })
+//!     ...
+//!     var stones = [&one, &two, &three]
+//!     var steps = vary.of(stones[..], 1)
+//!     steps.pitch = units.semitones(1.5)                      // up to so much higher or lower
+//!     steps.gain = units.db(2.0)                              // louder or quieter
+//!     let v = steps.play(m, mixer.Play { bus: feet })
+//!
+//! It draws from its seed alone, so the same calls sound the same each time. The list and the weights stay the caller's, and are
+//! read with each call.
+
+use std.math
+use std.mem
+use mixer
+use sound
+use units
+
+/// Which one is next.
+up type Order: u8 =
+    /// All of them before one comes again, in an order drawn anew each time; and never the same twice running.
+    | Shuffled
+    /// Any one, by the weights; twice running too.
+    | Chance
+    /// The first, the second, and so on, and round.
+    | InTurn
+
+let WORDS = 4
+
+up type Vary = {
+    of: []*sound.Sound,
+    order: Order = Order.Shuffled,
+    /// How much more often one comes than others, for `Chance`. Those that have none count 1.
+    weights: ?[]f32 = null,
+    /// The most that it is played faster or slower by, and louder or quieter, as factors: 1.0 is not at all. What is drawn is even
+    /// in semitones and in decibels.
+    pitch: f64 = 1.0,
+    gain: f32 = 1.0,
+    seed: u64 = 0,
+    // Which of the first 256 have been in this round; how many; and the last one.
+    been: [WORDS]u64 = [0; WORDS],
+    many: i64 = 0,
+    last: i64 = -1,
+}
+/// Of these sounds, shuffled, and each as it is.
+up fn of(sounds: []*sound.Sound, seed: u64) -> Vary { return Vary { of: sounds, seed } }
+
+/// A number from 0.0 to below 1.0, the next out of its seed.
+up fn Vary.draw(v: *Vary) -> f64 {
+    v.seed = v.seed +% 0x9E3779B97F4A7C15
+    var x = v.seed
+    x = (x ^ (x >> 30)) *% 0xBF58476D1CE4E5B9
+    x = (x ^ (x >> 27)) *% 0x94D049BB133111EB
+    x = x ^ (x >> 31)
+    return (x >> 11) as f64 / 9007199254740992.0
+}
+fn Vary.shuffled(v: *Vary, n: i64) -> i64 {
+    // Of more than can be noted, any but the last one.
+    if n > WORDS * 64 {
+        let k = (v.draw() * (n - 1) as f64) as i64
+        return if v.last >= 0 && k >= v.last { k + 1 } else { k }
+    }
+    if v.many >= n {
+        v.many = 0
+        v.been = [0; WORDS]
+    }
+    // Not the last one again at once, though a new round begins.
+    let not = if v.many == 0 && n > 1 { v.last } else { -1 }
+    var left = (v.draw() * (n - v.many - (if not >= 0 && not < n { 1 } else { 0 })) as f64) as i64
+    loop i in 0..n {
+        if i == not || (v.been[i / 64] >> (i & 63) as u64 & 1) == 1 { continue }
+        if left == 0 {
+            v.been[i / 64] |= 1 << (i & 63) as u64
+            v.many += 1
+            return i
+        }
+        left -= 1
+    }
+    return 0
+}
+fn Vary.weighed(v: *Vary, n: i64) -> i64 {
+    let w = v.weights
+    let of_ = fn(w: ?[]f32, i: i64) -> f64 { return if w != null && i < w.len { math.max(w[i], 0.0) as f64 } else { 1.0 } }
+    var sum = 0.0
+    loop i in 0..n { sum += of_(w, i) }
+    var x = v.draw() * sum
+    var last = 0
+    loop i in 0..n {
+        let k = of_(w, i)
+        if k > 0.0 {
+            last = i
+            if x < k { return i }
+        }
+        x -= k
+    }
+    return last
+}
+
+/// Which one is next, by its place in the list.
+up fn Vary.pick(v: *Vary) -> i64 {
+    let n = v.of.len
+    assert(n > 0)
+    let i = match v.order {
+        Shuffled => v.shuffled(n)
+        Chance => v.weighed(n)
+        InTurn => (v.last + 1) % n
+    }
+    v.last = i
+    return i
+}
+/// The next one.
+up fn Vary.next(v: *Vary) -> *sound.Sound { return v.of[v.pick()] }
+/// `how`, with a pitch and a gain that differ by what is drawn.
+up fn Vary.change(v: *Vary, how: mixer.Play) -> mixer.Play {
+    var p = how
+    let (a, b) = (v.draw() * 2.0 - 1.0, v.draw() * 2.0 - 1.0)
+    if v.pitch != 1.0 { p.pitch *= math.pow(v.pitch, a) as f32 }
+    if v.gain != 1.0 { p.gain *= math.pow(v.gain as f64, b) as f32 }
+    return p
+}
+/// Plays the next one: `NONE` if the list is empty, or a limit is against it.
+up fn Vary.play(v: *Vary, m: *mixer.Mixer, how: mixer.Play) -> mixer.Voice {
+    if v.of.len == 0 { return mixer.NONE }
+    let s = v.next()
+    return m.play(s, v.change(how))
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+fn some() -> sound.Sound {
+    var x: [64]f32 = [0.5; 64]
+    return sound.of(&mem.heap, [x[..]][..], 48000, sound.Hold.Float)
+}
+
+test "shuffled: all before one comes again, and never one twice running" {
+    var s = some()
+    defer s.free()
+    loop n in [1, 2, 3, 7, 64, 65, 256, 300][..] {
+        let list = mem.alloc_array[*sound.Sound](&mem.heap, n)
+        defer mem.free_array[*sound.Sound](&mem.heap, list, n)
+        loop i in 0..n { list[i] = &s }
+        var v = of(list[0..n], 5)
+        var last = -1
+        loop round in 0..20 {
+            var been: [300]i64 = [0; 300]
+            loop i in 0..n {
+                let k = v.pick()
+                assert(k >= 0 && k < n && (k != last || n == 1))
+                been[k] += 1
+                last = k
+            }
+            if n <= 256 { loop i in 0..n { assert(been[i] == 1) } }
+        }
+    }
+}
+
+test "shuffled is even: each comes first as often as another" {
+    var s = some()
+    defer s.free()
+    var list = [&s, &s, &s, &s]
+    var v = of(list[..], 9)
+    var first: [4]i64 = [0; 4]
+    var pairs: [16]i64 = [0; 16]
+    loop i in 0..40000 {
+        let a = v.pick()
+        first[a] += 1
+        let b = v.pick()
+        let _ = v.pick()
+        let _ = v.pick()
+        pairs[a * 4 + b] += 1
+    }
+    loop i in 0..4 {
+        assert(math.abs(first[i] - 10000) < 400)
+        loop k in 0..4 { assert(if i == k { pairs[i * 4 + k] == 0 } else { math.abs(pairs[i * 4 + k] - 3333) < 300 }) }
+    }
+}
+
+test "chance goes by the weights, turn goes round, and the same seed gives the same" {
+    var s = some()
+    defer s.free()
+    var list = [&s, &s, &s]
+    var w: [2]f32 = [2.0, 0.0]
+    var v = Vary { of: list[..], order: Order.Chance, weights: w[..], seed: 1 }
+    var n: [3]i64 = [0; 3]
+    loop i in 0..30000 { n[v.pick()] += 1 }
+    assert(n[1] == 0 && math.abs(n[0] - 20000) < 400)
+    v.order = Order.InTurn
+    let a = v.pick()
+    assert(v.pick() == (a + 1) % 3 && v.pick() == (a + 2) % 3 && v.pick() == a)
+
+    var (x, y) = (of(list[..], 77), of(list[..], 77))
+    x.pitch = units.semitones(2.0)
+    y.pitch = x.pitch
+    x.gain = units.db(3.0)
+    y.gain = x.gain
+    var (low, high) = (10.0 as f32, 0.0 as f32)
+    loop i in 0..2000 {
+        let (p, q) = (x.change(mixer.Play { gain: 0.5, pan: 0.25 }), y.change(mixer.Play { gain: 0.5, pan: 0.25 }))
+        assert(p.pitch == q.pitch && p.gain == q.gain && p.pan == 0.25 && x.pick() == y.pick())
+        low = math.min(low, p.pitch)
+        high = math.max(high, p.pitch)
+        assert(p.gain >= 0.5 / x.gain - 1e-6 && p.gain <= 0.5 * x.gain + 1e-6)
+    }
+    assert(math.abs(low * high - 1.0) < 0.002 && math.abs(high as f64 - x.pitch) < 0.001)
+    let m = try mixer.Mixer.new(&mem.heap, mixer.Setup { })
+    defer m.free()
+    assert(x.play(m, mixer.Play { }) != mixer.NONE)
+    x.of = list[0..0]
+    assert(x.play(m, mixer.Play { }) == mixer.NONE)
+}

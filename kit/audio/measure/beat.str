@@ -1,0 +1,786 @@
+//! Where something strikes in a recording, how fast it goes, and where its beats are.
+//!
+//!     var b = try beat.of(alloc, &song, beat.Setup { })                     // a whole sound, some 2,000 times as fast as it plays
+//!     defer b.free()
+//!     clock.follow(start, b.times.slice(), b.first(4))        // a `kit.audio.clock` that goes with it
+//!
+//!     let l = try beat.Live.new(alloc, beat.Setup { })        // or while it plays, whatever it is
+//!     try music.insert(l, -1)                                 // it changes nothing
+//!     ...
+//!     let now = l.read(m.now())                               // for each picture
+//!     if now.struck > 0.0 { flash(now.struck) }
+//!
+//! A strike is where many tones get louder at once, more than they did just before. The tempo is the one at which the strikes
+//! fit themselves best, laid over themselves later; and the beats are the way through them that is even and yet meets the
+//! most (Ellis' way). It is meant for music that has a beat. Whether a song goes at 80 or at 160 nobody can tell from
+//! its sound for certain: `low`, `high` and `about` say what is meant.
+
+use std.math
+use std.mem
+use std.vec
+use kit.audio.block
+use kit.audio.measure.ring
+use kit.audio.measure.spectrum
+use kit.audio.sound
+test use kit.audio.clock
+test use kit.audio.fx.laws
+test use kit.audio.mixer
+test use kit.audio.units
+
+up type Setup = {
+    /// Between how many beats a minute it looks, and what is likelier than others, all else being equal.
+    low: f64 = 60.0,
+    high: f64 = 200.0,
+    about: f64 = 120.0,
+}
+up type Strike = {
+    /// In seconds, right by some 5 ms.
+    at: f64,
+    /// 1.0 for one out of silence, as hard as they come; most are from 0.1 to 0.5.
+    hard: f32,
+}
+up type Beats = {
+    /// Beats a minute; 0 if there are none.
+    bpm: f64,
+    /// How well it fits, from 0.0 to 1.0. Below 0.1 it is most likely nothing with a beat.
+    sure: f32,
+    /// Whether one tempo is kept from end to end, as by a machine. The beats are then as even as that.
+    steady: bool,
+    /// The beats, in seconds.
+    times: vec.Vec[f64],
+    strikes: vec.Vec[Strike],
+    // How hard the bass strikes at each beat.
+    bass: vec.Vec[f32],
+}
+up fn Beats.free(b: *Beats) {
+    b.times.free()
+    b.strikes.free()
+    b.bass.free()
+}
+/// Which of the beats begins a bar of so many, from 0 on: the one where the bass strikes most, for `Clock.follow`. It is a
+/// guess, a good one where a bass drum or a bass says so.
+up fn Beats.first(b: *Beats, beats: i64) -> i64 {
+    var (best, most) = (0, -1.0 as f32)
+    loop k in 0..math.max(beats, 1) {
+        var sum: f32 = 0.0
+        var i = k
+        loop i < b.bass.len {
+            sum += b.bass.slice()[i]
+            i += beats
+        }
+        if sum > most {
+            most = sum
+            best = k
+        }
+    }
+    return best
+}
+
+// ---------------------------------------------------------------------------
+// How much gets louder, a hundred times a second
+
+let BANDS = 24
+// A strike this strong out of silence is a hard one: all bands from nothing to full.
+let HARD: f32 = 60.0
+
+type Ear = {
+    look: spectrum.Look,
+    hop: i64,
+    rate: i64,
+    before: [BANDS]f32,
+    // Up to which band it is bass.
+    low: i64,
+    // In all, and of the bass.
+    rise: vec.Vec[f32],
+    bass: vec.Vec[f32],
+}
+fn Ear.new(alloc: mem.Allocator, rate: i64) -> Ear ! block.Err {
+    if rate < 8000 { return err(block.Err.Refused) }
+    // Some 21 ms.
+    var size = 64
+    loop size * 3 < rate / 32 { size *= 2 }
+    var look = try spectrum.Look.new(alloc, spectrum.Setup { size, bands: spectrum.Bands.Ear(BANDS) }, rate)
+    var low = 1
+    loop low < BANDS && look.hz(low) < 160.0 { low += 1 }
+    return ok(Ear { look, hop: rate / 100, rate, before: [0.0; BANDS], low, rise: vec.Vec.new[f32](alloc), bass: vec.Vec.new[f32](alloc) })
+}
+fn Ear.free(e: *Ear) {
+    e.look.free()
+    e.rise.free()
+    e.bass.free()
+}
+fn Ear.size(e: *Ear) -> i64 { return e.look.setup.size }
+fn Ear.each(e: *Ear) -> f64 { return e.rate as f64 / e.hop as f64 }
+// When, in seconds, what the piece `i` tells of was: it ends with frame `(i + 1) * hop`, and what is struck shows most
+// when it is in the middle of the window.
+fn Ear.time(e: *Ear, i: f64) -> f64 { return ((i + 1.0) * e.hop as f64 - e.size() as f64 * 0.5) / e.rate as f64 }
+fn Ear.take(e: *Ear, row: []f32) {
+    var now: [BANDS]f32 = [0.0; BANDS]
+    e.look.power(row, now[..])
+    var (all, bass) = (0.0 as f32, 0.0 as f32)
+    loop i in 0..BANDS {
+        // Between how loud it is and how loud it seems.
+        let x = math.ln(1.0 + 100.0 * math.sqrt(now[i])) as f32
+        let up_ = math.max(x - e.before[i], 0.0)
+        all += up_
+        if i < e.low { bass += up_ }
+        e.before[i] = x
+    }
+    e.rise.push(all)
+    e.bass.push(bass)
+}
+
+// ---------------------------------------------------------------------------
+// Strikes
+
+// How much more of a strike `rise[i]` is than what is usual just before it, or 0. It looks three pieces ahead.
+fn strike(rise: []f32, i: i64) -> f32 {
+    let v = rise[i]
+    if v < 0.05 * HARD { return 0.0 }
+    loop k in math.max(i - 3, 0)..math.min(i + 4, rise.len) { if rise[k] > v || (rise[k] == v && k < i) { return 0.0 } }
+    var near: [40]f32 = [0.0; 40]
+    var n = 0
+    loop k in math.max(i - 32, 0)..math.min(i + 4, rise.len) {
+        // Put where it belongs.
+        var at = n
+        loop at > 0 && near[at - 1] > rise[k] {
+            near[at] = near[at - 1]
+            at -= 1
+        }
+        near[at] = rise[k]
+        n += 1
+    }
+    let middle = near[n / 2]
+    var off: f32 = 0.0
+    loop k in 0..n / 2 { off += middle - near[k] }
+    let usual = middle + 5.0 * off / math.max(n / 2, 1) as f32
+    return if v > usual && v - middle > 0.05 * HARD { v - middle } else { 0.0 }
+}
+// Where between its neighbours the top of `x[i]` is.
+fn tip(x: []f32, i: i64) -> f64 {
+    if i < 1 || i + 1 >= x.len { return i as f64 }
+    let (a, b, c) = (x[i - 1], x[i], x[i + 1])
+    let bend = a - 2.0 * b + c
+    return i as f64 + (if bend < 0.0 { math.clamp(0.5 * (a - c) / bend, -0.5, 0.5) as f64 } else { 0.0 })
+}
+
+// ---------------------------------------------------------------------------
+// Tempo and beats
+
+// Which part of what a free way meets even beats have to meet. Of machines' music they meet 0.9, or 0.65 where it is all beside
+// the beat; of beats that wander 0.3, and of noise 0.55.
+let EVEN = 0.6
+
+type Fit = { period: f64, sure: f64 }
+
+// What of `rise` stands out of the second around it, so that its power is 1.0.
+fn stand_out(rise: []f32, each: f64, out: []f32) {
+    let wide = math.max((each * 0.5) as i64, 1)
+    var sum = 0.0
+    var power = 0.0
+    loop k in 0..math.min(wide, rise.len) { sum += rise[k] as f64 }
+    loop i in 0..rise.len {
+        if i + wide < rise.len { sum += rise[i + wide] as f64 }
+        if i - wide - 1 >= 0 { sum -= rise[i - wide - 1] as f64 }
+        let n = math.min(i + wide + 1, rise.len) - math.max(i - wide, 0)
+        out[i] = math.max(rise[i] as f64 - sum / n as f64, 0.0) as f32
+        power += out[i] as f64 * out[i] as f64
+    }
+    let by = if power > 1e-9 { math.sqrt(rise.len as f64 / power) as f32 } else { 0.0 as f32 }
+    loop i in 0..out.len { out[i] *= by }
+}
+// The best of a few neighbours.
+fn near(r: []f64, at: i64, wide: i64) -> f64 {
+    var best = 0.0
+    loop k in math.max(at - wide, 0)..math.min(at + wide + 1, r.len) { best = math.max(best, r[k]) }
+    return best
+}
+// After how many pieces it fits itself best.
+fn tempo(alloc: mem.Allocator, x: []f32, each: f64, how: Setup, narrow: f64) -> Fit {
+    let (from, to) = (math.max((each * 60.0 / how.high) as i64, 2), (each * 60.0 / how.low) as i64 + 1)
+    let most = math.min(to * 4 + 3, x.len / 2)
+    if most <= to { return Fit { period: 0.0, sure: 0.0 } }
+    let r = mem.alloc_array[f64](alloc, most)[0..most]
+    defer mem.free_array[f64](alloc, r.ptr, r.len)
+    var mean = 0.0
+    loop v in x { mean += v as f64 / x.len as f64 }
+    loop k in 0..most {
+        var sum: f32 = 0.0
+        let (a, b) = (x[0..x.len - k], x[k..x.len])
+        loop i in 0..a.len { sum += a[i] * b[i] }
+        // Without what they have in common only because nothing is below zero.
+        r[k] = sum as f64 / a.len as f64 - mean * mean
+    }
+    if !(r[0] > 1e-9) { return Fit { period: 0.0, sure: 0.0 } }
+    var (best, at) = (0.0, 0)
+    loop k in from..to + 1 {
+        let off = math.log2(each * 60.0 / k as f64 / how.about) / narrow
+        // One whose double and fourfold fit too is a beat, and not a part of one.
+        let s = math.exp(-0.5 * off * off) * (near(r, k, 0) + 0.5 * near(r, 2 * k, 1) + 0.25 * near(r, 4 * k, 2))
+        if s > best {
+            best = s
+            at = k
+        }
+    }
+    if at == 0 { return Fit { period: 0.0, sure: 0.0 } }
+    // Over four of them it is known four times as well.
+    var (period, times) = (at as f64, 1.0)
+    loop _ in 0..2 {
+        let goal = math.round(period * times * 2.0) as i64
+        if goal + 3 >= most { break }
+        var top = goal
+        loop k in goal - 2..goal + 3 { if r[k] > r[top] { top = k } }
+        let (a, b, c) = (r[top - 1], r[top], r[top + 1])
+        let bend = a - 2.0 * b + c
+        if !(bend < 0.0 && b > 0.0) { break }
+        times *= 2.0
+        period = (top as f64 + math.clamp(0.5 * (a - c) / bend, -0.5, 0.5)) / times
+    }
+    return Fit { period, sure: math.clamp(near(r, at, 1) / r[0], 0.0, 1.0) }
+}
+
+// What a beat at `i` meets: one that is a piece off counts too.
+fn met(x: []f32, i: i64) -> f32 {
+    var own = x[i]
+    if i > 0 { own += 0.5 * x[i - 1] }
+    if i + 1 < x.len { own += 0.5 * x[i + 1] }
+    return own
+}
+
+// Beats as even as a machine's: of all that begin anywhere and go at up to a sixty-fourth more or less than `period`, those
+// that meet the most. Up to 512 of them in the middle of a recording are looked at.
+type Grid = { from: f64, step: f64, meets: f64 }
+fn grid(x: []f32, period: f64) -> Grid {
+    let n = math.min(x.len, (period * 512.0) as i64)
+    let first = (x.len - n) / 2
+    let many = math.max(n as f64 / period, 1.0)
+    // So that the last one moves by one piece from each to the next.
+    let fine = math.ceil(many / 64.0 * period) as i64
+    var best = Grid { from: 0.0, step: period, meets: -1.0 }
+    loop s in -fine..fine + 1 {
+        let step = period + s as f64 / many
+        loop f in 0..math.ceil(step) as i64 {
+            var (at, sum, k) = (f as f64, 0.0 as f32, 0)
+            loop at < n as f64 - 0.5 {
+                sum += x[first + (at + 0.5) as i64]
+                at += step
+                k += 1
+            }
+            let mean = sum as f64 / math.max(k, 1) as f64
+            if mean > best.meets { best = Grid { from: (first + f) as f64, step, meets: mean } }
+        }
+    }
+    return best
+}
+
+// The even way through `x` that meets the most of it, as pieces.
+fn way(alloc: mem.Allocator, x: []f32, period: f64, out: *vec.Vec[i64]) {
+    let n = x.len
+    let best = mem.alloc_array[f64](alloc, n)[0..n]
+    let from = mem.alloc_array[i64](alloc, n)[0..n]
+    defer mem.free_array[f64](alloc, best.ptr, n)
+    defer mem.free_array[i64](alloc, from.ptr, n)
+    let (least, most) = (math.max(math.round(period * 0.5) as i64, 1), math.round(period * 2.0) as i64)
+    let cost = mem.alloc_array[f64](alloc, most + 1)[0..most + 1]
+    defer mem.free_array[f64](alloc, cost.ptr, most + 1)
+    loop k in 0..most + 1 {
+        let l = math.ln(math.max(k, 1) as f64 / period)
+        cost[k] = 100.0 * l * l
+    }
+    loop i in 0..n {
+        let own = met(x, i) as f64
+        var (top, who) = (0.0, -1)
+        loop k in least..math.min(most, i) + 1 {
+            let s = best[i - k] - cost[k]
+            if s > top {
+                top = s
+                who = i - k
+            }
+        }
+        best[i] = own + top
+        from[i] = who
+    }
+    out.clear()
+    var at = math.max(n - math.round(period) as i64, 0)
+    loop i in at..n { if best[i] > best[at] { at = i } }
+    loop at >= 0 {
+        out.push(at)
+        at = from[at]
+    }
+    let all = out.slice()
+    loop i in 0..all.len / 2 {
+        let k = all[i]
+        all[i] = all[all.len - 1 - i]
+        all[all.len - 1 - i] = k
+    }
+}
+
+// Even beats, some `step` apart, that go through most of `t`: when one of them is, how far off those are that it goes through,
+// and which part of all they are. Which beat each is comes from where it lies, so one too many or too few in a break does no
+// harm.
+type Line = { from: f64, step: f64, off: f64, kept: f64 }
+fn line(t: []f64, step: f64) -> Line {
+    var l = Line { from: 0.0, step, off: 1e9, kept: 0.0 }
+    if t.len < 3 { return l }
+    // Where in a step most of them lie.
+    var (c, s) = (0.0, 0.0)
+    loop v in t {
+        c += math.cos(math.TAU * v / step)
+        s += math.sin(math.TAU * v / step)
+    }
+    // From the middle on, so that a step that is a little wrong is the least wrong at both ends.
+    let middle = t[t.len / 2]
+    let on = math.atan2(s, c) / math.TAU * step
+    l.from = on + math.round((middle - on) / step) * step
+    var far = step * 0.25
+    loop turn in 0..6 {
+        var (n, sx, sy, sxx, sxy) = (0.0, 0.0, 0.0, 0.0, 0.0)
+        loop v in t {
+            let x = math.round((v - l.from) / l.step)
+            let y = v - l.from
+            if math.abs(y - x * l.step) > far { continue }
+            n += 1.0
+            sx += x
+            sy += y
+            sxx += x * x
+            sxy += x * y
+        }
+        let d = n * sxx - sx * sx
+        if n < 3.0 || !(d > 0.0) { return Line { from: 0.0, step, off: 1e9, kept: 0.0 } }
+        l.step = (n * sxy - sx * sy) / d
+        l.from += (sy - l.step * sx) / n
+        var (sum, m) = (0.0, 0.0)
+        loop v in t {
+            let o = v - l.from - math.round((v - l.from) / l.step) * l.step
+            if math.abs(o) <= far {
+                sum += o * o
+                m += 1.0
+            }
+        }
+        l.off = math.sqrt(sum / math.max(m, 1.0))
+        l.kept = m / t.len as f64
+        far = math.max(2.5 * l.off, 0.01)
+    }
+    return l
+}
+
+// All of it. `narrow` is by how many octaves a tempo may be off `about` before it is a good deal less likely.
+fn Ear.beats(e: *Ear, alloc: mem.Allocator, how: Setup, narrow: f64, out: *Beats) {
+    out.times.clear()
+    out.bass.clear()
+    out.bpm = 0.0
+    out.sure = 0.0
+    out.steady = false
+    let (rise, each) = (e.rise.slice(), e.each())
+    if (rise.len as f64) < each * 2.0 { return }
+    let x = mem.alloc_array[f32](alloc, rise.len)[0..rise.len]
+    defer mem.free_array[f32](alloc, x.ptr, rise.len)
+    stand_out(rise, each, x)
+    let fit = tempo(alloc, x, each, how, narrow)
+    if fit.period == 0.0 { return }
+    var at = vec.Vec.new[i64](alloc)
+    defer at.free()
+    way(alloc, x, fit.period, &at)
+    // Most music is made by a machine, or by people who hear one. Its beats are even, and where it strikes before or after them
+    // the way above goes astray; so if even ones meet nearly as much, those they are.
+    let soft = mem.alloc_array[f32](alloc, rise.len)[0..rise.len]
+    defer mem.free_array[f32](alloc, soft.ptr, rise.len)
+    loop i in 0..rise.len { soft[i] = met(x, i) }
+    let g = grid(soft, fit.period)
+    var meets = 0.0
+    loop i in at.slice() { meets += soft[i] as f64 / at.len as f64 }
+    if g.meets > EVEN * meets {
+        at.clear()
+        var k = g.from - math.floor(g.from / g.step) * g.step
+        loop k < rise.len as f64 - 0.5 {
+            at.push((k + 0.5) as i64)
+            k += g.step
+        }
+    }
+    // Beats before the first strike and after the last are made up.
+    var mean = 0.0
+    let hit = fn(x: []f32, i: i64) -> f64 { return math.max(x[i], math.max(x[math.max(i - 1, 0)], x[math.min(i + 1, x.len - 1)])) as f64 }
+    loop i in at.slice() { mean += hit(x, i) / at.len as f64 }
+    var (a, b) = (0, at.len)
+    loop a < b && hit(x, at.slice()[a]) < 0.25 * mean { a += 1 }
+    loop b > a && hit(x, at.slice()[b - 1]) < 0.25 * mean { b -= 1 }
+    if b - a < 3 { return }
+    loop i in at.slice()[a..b] {
+        var k = i
+        loop j in math.max(i - 1, 0)..math.min(i + 2, x.len) { if x[j] > x[k] { k = j } }
+        out.times.push(e.time(tip(x, k)))
+    }
+    out.sure = fit.sure as f32
+    let t = out.times.slice()
+    let (begin, end) = (t[0], t[t.len - 1])
+    let l = line(t, fit.period / each)
+    out.steady = l.off < 0.012 && l.kept > 0.7
+    if out.steady {
+        out.bpm = 60.0 / l.step
+        out.times.clear()
+        var k = math.round((begin - l.from) / l.step)
+        loop l.from + k * l.step < end + 0.5 * l.step {
+            out.times.push(l.from + k * l.step)
+            k += 1.0
+        }
+    } else {
+        out.bpm = 60.0 * (t.len - 1) as f64 / (end - begin)
+    }
+    loop v in out.times.slice() {
+        let i = math.clamp(math.round((v - e.time(0.0)) * each) as i64, 0, e.bass.len - 1)
+        out.bass.push(math.max(e.bass.slice()[i], math.max(e.bass.slice()[math.max(i - 1, 0)], e.bass.slice()[math.min(i + 1, e.bass.len - 1)])))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Whole recordings
+
+/// For a recording that comes in pieces: `feed` them, and `done` says what is in it.
+up type Finder = { alloc: mem.Allocator, how: Setup, ear: Ear, row: ^f32, have: i64 }
+
+fn right(how: Setup) -> bool { return how.low >= 20.0 && how.high > how.low && how.high <= 1000.0 && how.about > 0.0 && how.about < 1e6 }
+/// `Err.Refused` for a tempo below 20 or above 1,000, or a rate below 8,000.
+up fn Finder.new(alloc: mem.Allocator, how: Setup, rate: i64) -> Finder ! block.Err {
+    if !right(how) { return err(block.Err.Refused) }
+    var ear = try Ear.new(alloc, rate)
+    let n = ear.size()
+    let row = mem.alloc_array[f32](alloc, n)
+    loop i in 0..n { row[i] = 0.0 }
+    return ok(Finder { alloc, how, ear, row, have: 0 })
+}
+up fn Finder.free(f: *Finder) {
+    mem.free_array[f32](f.alloc, f.row, f.ear.size())
+    f.ear.free()
+}
+/// The next frames of one channel, as many as there are.
+up fn Finder.feed(f: *Finder, row: []f32) {
+    let (n, hop) = (f.ear.size(), f.ear.hop)
+    var at = 0
+    loop at < row.len {
+        // The row holds the last `n` frames but for the `have` that are gone already.
+        let k = math.min(hop - f.have, row.len - at)
+        let to = f.row[0..n]
+        loop i in 0..k { to[n - hop + f.have + i] = row[at + i] }
+        f.have += k
+        at += k
+        if f.have == hop {
+            f.ear.take(to)
+            loop i in 0..n - hop { to[i] = to[i + hop] }
+            f.have = 0
+        }
+    }
+}
+up fn Finder.done(f: *Finder) -> Beats {
+    // What strikes at the very end is seen only once it has gone through the window.
+    let nothing: [256]f32 = [0.0; 256]
+    var left = f.ear.size()
+    loop left > 0 {
+        f.feed(nothing[0..math.min(left, 256)])
+        left -= 256
+    }
+    let a = f.alloc
+    var b = Beats { bpm: 0.0, sure: 0.0, steady: false, times: vec.Vec.new[f64](a), strikes: vec.Vec.new[Strike](a), bass: vec.Vec.new[f32](a) }
+    let rise = f.ear.rise.slice()
+    loop i in 0..rise.len {
+        let hard = strike(rise, i)
+        if hard > 0.0 { b.strikes.push(Strike { at: math.max(f.ear.time(tip(rise, i)), 0.0), hard: math.min(hard / HARD, 1.0) }) }
+    }
+    f.ear.beats(a, f.how, 1.0, &b)
+    return b
+}
+
+/// What is in a whole sound. One whose tempo changes for good is better taken in pieces: it may wander by a tenth.
+up fn of(alloc: mem.Allocator, s: *sound.Sound, how: Setup) -> Beats ! block.Err {
+    var f = try Finder.new(alloc, how, s.rate)
+    defer f.free()
+    var b = block.Block.new(alloc, s.layout, s.rate)
+    defer b.free(alloc)
+    var at = 0
+    loop at < s.frames {
+        let n = s.read(at, &b)
+        var mix: [block.FRAMES]f32 = [0.0; block.FRAMES]
+        loop c in 0..s.layout.channels { block.add(mix[0..b.frames], b.look(c), 1.0, 1.0) }
+        let by = 1.0 / s.layout.channels as f32
+        loop i in 0..b.frames { mix[i] *= by }
+        f.feed(mix[0..n])
+        at += n
+    }
+    return ok(f.done())
+}
+
+// ---------------------------------------------------------------------------
+// While it plays
+
+up type Now = {
+    /// The hardest strike since the last `read`, 0.0 if there was none. It is told some 60 ms after it was played.
+    struck: f32 = 0.0,
+    /// 0 until three seconds were heard, and while there is no beat.
+    bpm: f64 = 0.0,
+    sure: f32 = 0.0,
+    /// The beats around `now`, by the clock it was given.
+    last: f64 = 0.0,
+    next: f64 = 0.0,
+}
+
+// So many pieces are looked at for the tempo, and it is worked out anew after so many.
+let HOLD = 800
+let ANEW = 50
+
+/// A `mixer.Effect` that changes nothing, and can be asked by one thread what beats there. All channels are put together.
+up type Live = {
+    alloc: mem.Allocator,
+    how: Setup,
+    heard: ring.Ring,
+    ear: Ear,
+    piece: ^f32,
+    // How many pieces were taken, how many of them `ear` no longer holds, and when the beats were looked for last.
+    taken: i64,
+    gone: i64,
+    fresh: i64,
+    found: Beats,
+    // A beat, in seconds since the start, and how long each takes.
+    at: f64,
+    step: f64,
+}
+
+up fn Live.new(alloc: mem.Allocator, how: Setup) -> *Live ! block.Err {
+    if !right(how) { return err(block.Err.Refused) }
+    var ear = try Ear.new(alloc, 48000)
+    let l = mem.create[Live](alloc)
+    l.* = Live {
+        alloc, how, heard: ring.Ring.new(alloc, 32768), ear, piece: mem.alloc_array[f32](alloc, ear.size()), taken: 0, gone: 0, fresh: 0,
+        found: Beats { bpm: 0.0, sure: 0.0, steady: false, times: vec.Vec.new[f64](alloc), strikes: vec.Vec.new[Strike](alloc), bass: vec.Vec.new[f32](alloc) },
+        at: 0.0, step: 0.0,
+    }
+    return ok(l)
+}
+up fn Live.free(l: *Live) {
+    mem.free_array[f32](l.alloc, l.piece, l.ear.size())
+    l.ear.free()
+    l.heard.free()
+    l.found.free()
+    mem.destroy(l.alloc, l)
+}
+up fn Live.prepare(l: *Live, rate: i64, layout: block.Layout) -> void ! block.Err {
+    if rate != l.ear.rate {
+        var ear = try Ear.new(l.alloc, rate)
+        mem.free_array[f32](l.alloc, l.piece, l.ear.size())
+        l.ear.free()
+        l.ear = ear
+        l.piece = mem.alloc_array[f32](l.alloc, ear.size())
+        l.taken = l.heard.count() / ear.hop
+        l.gone = l.taken
+    }
+    l.heard.clear()
+    return ok()
+}
+up fn Live.latency(l: *Live) -> i64 { return 0 }
+up fn Live.tail(l: *Live) -> f64 { return 0.0 }
+up fn Live.clear(l: *Live) { l.heard.clear() }
+up fn Live.run(l: *Live, b: *block.Block, key: ?*block.Block) { l.heard.add(b) }
+
+fn drop(v: *vec.Vec[f32], n: i64) {
+    let s = v.slice()
+    loop i in n..s.len { s[i - n] = s[i] }
+    loop _ in 0..n { let _ = v.pop() }
+}
+/// What beats. `now` is the time of what is rendered by any clock, as `mixer.Mixer.now` says it. To be asked a few times a
+/// second at least: what is longer ago than half a second is missed.
+up fn Live.read(l: *Live, now: f64) -> Now {
+    let count = l.heard.count()
+    let e = &l.ear
+    let ends = count / e.hop
+    var out = Now { }
+    let oldest = (count - 32768 + e.size()) / e.hop + 1
+    let n = e.size()
+    loop l.taken < ends {
+        l.taken += 1
+        if l.taken < oldest {
+            e.rise.push(0.0)
+            e.bass.push(0.0)
+        } else {
+            l.heard.read(l.taken * e.hop, l.piece[0..n])
+            e.take(l.piece[0..n])
+        }
+        // The piece that three have come after.
+        let rise = e.rise.slice()
+        if rise.len > 3 { out.struck = math.max(out.struck, math.min(strike(rise, rise.len - 4) / HARD, 1.0)) }
+        if rise.len >= HOLD + 200 {
+            drop(&e.rise, 200)
+            drop(&e.bass, 200)
+            l.gone += 200
+        }
+    }
+    if l.taken - l.fresh >= ANEW && e.rise.len >= 300 {
+        l.fresh = l.taken
+        // Once it has a tempo it does not jump to its double for a bar.
+        var how = l.how
+        let held = l.found.bpm > 0.0 && l.found.sure > 0.15
+        if held { how.about = l.found.bpm }
+        e.beats(l.alloc, how, if held { 0.3 } else { 1.0 }, &l.found)
+        let t = l.found.times.slice()
+        if l.found.bpm > 0.0 {
+            l.at = t[t.len - 1] + (l.gone * e.hop) as f64 / e.rate as f64
+            l.step = 60.0 / l.found.bpm
+        }
+    }
+    if l.found.bpm > 0.0 {
+        out.bpm = l.found.bpm
+        out.sure = l.found.sure
+        // By its own clock it is `count` frames now.
+        let off = now - count as f64 / e.rate as f64
+        out.last = l.at + off + math.floor((now - off - l.at) / l.step) * l.step
+        out.next = out.last + l.step
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+// A drum box: a bass drum on the first and third beat, a snare on the others, a hat on each half, over a chord and noise.
+test type Box = { bpm: f64, seconds: f64, off: f64, drift: f64, room: ^f32, frames: i64, early: bool = false }
+test fn Box.beat(x: *Box, k: f64) -> f64 { return x.off + k * 60.0 / x.bpm + x.drift * math.sin(k * 0.1) }
+test fn Box.make(x: *Box) {
+    x.frames = (x.seconds * 48000.0) as i64
+    x.room = mem.alloc_array[f32](&mem.heap, x.frames)
+    var seed: u32 = 11
+    loop i in 0..x.frames {
+        let t = i as f64 / 48000.0
+        x.room[i] = (0.04 * (math.sin(t * 1382.0) + math.sin(t * 1742.0) + math.sin(t * 2071.0))) as f32
+    }
+    var k = 0
+    loop x.beat(k as f64 * 0.5) < x.seconds - 0.2 {
+        let kind = k % 8
+        // The second snare comes a sixteenth before its beat, and so does the next bass drum but one.
+        let soon = if x.early && (kind == 6 || k % 16 == 12) { 0.25 } else { 0.0 }
+        let from = math.round(x.beat(k as f64 * 0.5 - soon) * 48000.0) as i64
+        let long = 16000
+        loop i in 0..math.min(long, x.frames - from) {
+            let t = i as f64 / 48000.0
+            seed = seed *% 1664525 +% 1013904223
+            let noise = (seed >> 8) as f64 / 8388608.0 - 1.0
+            var y = 0.1 * noise * math.exp(-t * 90.0)
+            if kind == 0 || kind == 4 { y += 0.6 * math.sin(math.TAU * (50.0 * t + 3.0 * (1.0 - math.exp(-t * 40.0)))) * math.exp(-t * 14.0) }
+            if kind == 2 || kind == 6 { y += 0.25 * noise * math.exp(-t * 25.0) }
+            x.room[from + i] += (y * (1.0 - i as f64 / long as f64)) as f32
+        }
+        k += 1
+    }
+}
+test fn Box.free(x: *Box) { mem.free_array[f32](&mem.heap, x.room, x.frames) }
+
+test "the tempo is right to a thousandth, and the beats to 5 ms" {
+    loop bpm in [72.0, 93.7, 120.0, 128.0, 143.21, 174.0][..] {
+        var x = Box { bpm, seconds: 24.0, off: 0.31, drift: 0.0, room: 16 as ^f32, frames: 0 }
+        x.make()
+        defer x.free()
+        var f = try Finder.new(&mem.heap, Setup { about: if bpm > 150.0 { 160.0 } else { 110.0 } }, 48000)
+        defer f.free()
+        f.feed(x.room[0..x.frames])
+        var b = f.done()
+        defer b.free()
+        assert(math.abs(b.bpm / bpm - 1.0) < 0.001 && b.steady && b.sure > 0.2)
+        let t = b.times.slice()
+        assert(t.len >= (23.0 * bpm / 60.0) as i64 - 2)
+        let first = math.round((t[0] - x.off) * bpm / 60.0)
+        loop i in 0..t.len { assert(math.abs(t[i] - x.beat(first + i as f64)) < 0.005) }
+        // The bass drum begins a half of the bar.
+        assert((b.first(4) + first as i64) % 2 == 0)
+                var c = clock.Clock.new(&mem.heap, clock.Tempo { })
+        defer c.free()
+        c.follow(1.0, t, 0)
+        assert(math.abs(c.at(1.0 + t[4] + 0.001).part) < 0.02 && math.abs(c.at(5.0).bpm - bpm) < 0.2)
+        // Each half beat was struck, and next to nothing else.
+        var hits = 0
+        loop s in b.strikes.slice() {
+            let half = (s.at - x.off) * bpm / 30.0
+            if math.abs(half - math.round(half)) * 30.0 / bpm < 0.010 { hits += 1 }
+        }
+        assert(hits as f64 > 0.9 * 23.0 * bpm / 30.0 && hits as f64 > 0.93 * b.strikes.len as f64)
+    }
+}
+
+test "strikes beside the beat do not draw it after them" {
+    var x = Box { bpm: 104.0, seconds: 60.0, off: 0.2, drift: 0.0, room: 16 as ^f32, frames: 0, early: true }
+    x.make()
+    defer x.free()
+    var f = try Finder.new(&mem.heap, Setup { }, 48000)
+    defer f.free()
+    f.feed(x.room[0..x.frames])
+    var b = f.done()
+    defer b.free()
+    assert(b.steady && math.abs(b.bpm - 104.0) < 0.05)
+    loop at in b.times.slice() {
+        let k = (at - x.off) * 104.0 / 60.0
+        assert(math.abs(k - math.round(k)) * 60.0 / 104.0 < 0.008)
+    }
+}
+
+test "beats that wander are followed, and what has none is not sure" {
+    var x = Box { bpm: 110.0, seconds: 40.0, off: 0.2, drift: 0.25, room: 16 as ^f32, frames: 0 }
+    x.make()
+    defer x.free()
+    var f = try Finder.new(&mem.heap, Setup { }, 48000)
+    defer f.free()
+    f.feed(x.room[0..x.frames])
+    var b = f.done()
+    defer b.free()
+    assert(!b.steady && math.abs(b.bpm - 110.0) < 2.0)
+    let t = b.times.slice()
+    var near_ = 0
+    var k = 0
+    loop at in t {
+        loop x.beat(k as f64 + 0.5) < at { k += 1 }
+        if math.abs(x.beat(k as f64) - at) < 0.015 { near_ += 1 }
+    }
+    assert(near_ as f64 > 0.95 * t.len as f64)
+    // Noise.
+    var seed: u32 = 5
+    loop i in 0..x.frames {
+        seed = seed *% 1664525 +% 1013904223
+        x.room[i] = 0.2 * ((seed >> 8) as f32 / 8388608.0 - 1.0)
+    }
+    var g = try Finder.new(&mem.heap, Setup { }, 48000)
+    defer g.free()
+    g.feed(x.room[0..x.frames])
+    var none_ = g.done()
+    defer none_.free()
+    assert(none_.sure < 0.12 && none_.strikes.len < 12)
+    var h = try Finder.new(&mem.heap, Setup { }, 44100)
+    defer h.free()
+    var nothing = h.done()
+    defer nothing.free()
+    assert(nothing.bpm == 0.0 && nothing.times.len == 0 && nothing.first(4) == 0)
+}
+
+test "while it plays the next beat is known" {
+    laws.hold(fn(a: mem.Allocator) -> mixer.Effect { return Live.new(a, Setup { }) catch { panic("refused") } }, laws.Laws { })
+    var x = Box { bpm: 126.0, seconds: 15.0, off: 0.4, drift: 0.0, room: 16 as ^f32, frames: 0 }
+    x.make()
+    defer x.free()
+    let l = try Live.new(&mem.heap, Setup { })
+    defer l.free()
+    try l.prepare(48000, block.MONO)
+    var b = block.Block.new(&mem.heap, block.MONO, 48000)
+    defer b.free(&mem.heap)
+    var (at, struck, looks) = (0, 0, 0)
+    loop at + 128 <= x.frames {
+        mem.copy_bytes(b.row(0).ptr as ^u8, ^x.room[at] as ^u8, 512)
+        b.silent = false
+        l.run(&b, null)
+        at += 128
+        // As pictures come. The clock is one that was a hundred seconds along.
+        if at / 800 == (at - 128) / 800 { continue }
+        let t = at as f64 / 48000.0
+        let now = l.read(100.0 + t)
+        if now.struck > 0.0 { struck += 1 }
+        if t > 6.0 {
+            looks += 1
+            let k = (now.next - 100.0 - x.off) * 126.0 / 60.0
+            assert(math.abs(now.bpm - 126.0) < 0.5 && now.last <= 100.0 + t + 1e-9 && now.next > 100.0 + t - 1e-9)
+            assert(math.abs(k - math.round(k)) * 60.0 / 126.0 < 0.012)
+        }
+    }
+    assert(looks > 400 && struck > 50 && struck < 70)
+}

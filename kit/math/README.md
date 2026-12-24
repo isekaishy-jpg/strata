@@ -1,6 +1,6 @@
 # `kit.math`: mathematics
 
-Reference for Strata `v1.10.0`: what the kit holds and what it expects of its caller. For signatures, bounds and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/math/quat.str`).
+Reference for Strata `v1.10.3`: what the kit holds and what it expects of its caller. For signatures, bounds and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/math/quat.str`).
 
 The kit starts where `std.math` and `std.vmath` end. Vectors and matrices up to 4 a side are `std.math`'s: a place is a `[3]f32` or `[3]f64`, a matrix a `[4][4]f32`, and the kit adds no type for them.
 

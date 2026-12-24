@@ -1,0 +1,230 @@
+//! Whether somebody speaks: for a chat that sends nothing while nobody does, for a face that lights up, for music that steps
+//! back.
+//!
+//!     let s = try detect.Speech.new(alloc, detect.Settings { })
+//!     try microphone_bus.insert(s, -1)                        // it changes nothing
+//!     ...
+//!     if s.speaks() { show_that_he_speaks() }
+//!
+//! It goes by three things: that there is more than the room's noise, which it learns by itself, where a voice has its tones;
+//! that a good deal of it repeats itself as vowels do, a hundred to four hundred times a second; and that both last a little.
+//! So a knock, a key or a fan is no speech. Singing is, and so are most instruments that play alone: whoever wants to tell
+//! those apart needs a trained network, which this kit has none of.
+//!
+//! What else is done with speech is in `speech.*`: `noise`, `echo`, `level`, `arrive`; and `kit.audio.talk` is all of it
+//! together.
+
+use std.atomic
+use std.math
+use std.mem
+use kit.audio.block
+use kit.audio.measure.pitch
+use kit.audio.speech.floor
+use kit.audio.speech.pieces
+use kit.audio.units
+
+up type Settings = {
+    /// By how many decibels a voice has to be above the room. Less hears more, and more that is none.
+    above: f32 = 6.0,
+    /// For how many seconds it still counts as speaking after the last sound: the gaps between words are not to be cut out.
+    hold: f64 = 0.35,
+}
+
+/// The same for a row of one's own.
+up type Sense = {
+    how: Settings,
+    pieces: pieces.Pieces,
+    floor: floor.Floor,
+    pitch: pitch.Look,
+    // The last frames, for the pitch.
+    past: ^f32,
+    power: ^f32,
+    alloc: mem.Allocator,
+    // How many of the last pieces had a voice's pitch, and for how many it still counts.
+    votes: f32,
+    left: i64,
+    on: bool,
+    // By how many decibels it is above the room.
+    more: f32,
+}
+
+up fn Sense.new(alloc: mem.Allocator, rate: i64, how: Settings) -> Sense ! block.Err {
+    let look = try pitch.Look.new(alloc, pitch.Setup { low: 75.0, high: 500.0, floor: -70.0 }, rate)
+    let p = pieces.Pieces.new(alloc, rate, 1)
+    var s = Sense { how, pieces: p, floor: floor.Floor.new(alloc, p.half), pitch: look, past: mem.alloc_array[f32](alloc, look.size), power: mem.alloc_array[f32](alloc, p.half), alloc, votes: 0.0, left: 0, on: false, more: 0.0 }
+    loop i in 0..look.size { s.past[i] = 0.0 }
+    return ok(s)
+}
+up fn Sense.free(s: *Sense) {
+    mem.free_array[f32](s.alloc, s.past, s.pitch.size)
+    mem.free_array[f32](s.alloc, s.power, s.pieces.half)
+    s.pieces.free()
+    s.floor.free()
+    s.pitch.free()
+}
+up fn Sense.clear(s: *Sense) {
+    s.pieces.clear()
+    s.floor.clear()
+    loop i in 0..s.pitch.size { s.past[i] = 0.0 }
+    s.votes = 0.0
+    s.left = 0
+    s.on = false
+    s.more = 0.0
+}
+
+// Ten milliseconds.
+fn judge(s: *Sense, p: *pieces.Pieces) {
+    let (re, im, power) = (p.re(0), p.im(0), s.power[0..p.half])
+    loop i in 0..p.half { power[i] = re[i] * re[i] + im[i] * im[i] }
+    s.floor.take(power)
+    // Where a voice is strongest.
+    let (from, to) = ((150.0 / p.each) as i64 + 1, math.min((4000.0 / p.each) as i64 + 1, p.half))
+    var (all, room) = (0.0 as f32, 1e-10 as f32)
+    loop i in from..to {
+        all += power[i]
+        room += s.floor.noise()[i]
+    }
+    s.more = units.to_db(math.sqrt((all / room) as f64)) as f32
+    let more = s.more > s.how.above
+    // Which pitch it has is asked only if it matters.
+    let is_tone = more && s.pitch.at(s.past[0..s.pitch.size]).sure > 0.6
+    s.votes = 0.75 * s.votes + (if is_tone { 0.25 } else { 0.0 })
+    if s.votes > 0.55 { s.on = true }
+    if s.on && (is_tone || (more && s.left > 0)) {
+        // Sounds without a pitch prolong it, but not for ever.
+        s.left = if is_tone { (s.how.hold * 100.0) as i64 + 1 } else { s.left - 1 + (if s.votes > 0.1 { 1 } else { 0 }) }
+    } else if s.left > 0 { s.left -= 1 }
+    if s.left <= 0 { s.on = false }
+}
+/// The next frames of one channel, however many.
+up fn Sense.feed(s: *Sense, row: []f32) {
+    var from = 0
+    loop from < row.len {
+        // So that the past is up to date whenever ten milliseconds are full.
+        let k = math.min(math.min(s.pieces.hop - s.pieces.at, row.len - from), s.pitch.size)
+        let size = s.pitch.size
+        mem.move_bytes(s.past as ^u8, ^s.past[k] as ^u8, (size - k) * 4)
+        mem.copy_bytes(^s.past[size - k] as ^u8, ^row[from] as ^u8, k * 4)
+        s.pieces.look(row[from..from + k], s, judge)
+        from += k
+    }
+}
+/// The next block, all its channels put together.
+up fn Sense.take(s: *Sense, b: *block.Block) {
+    var mix: [block.FRAMES]f32 = [0.0; block.FRAMES]
+    let c = b.layout.channels
+    if !b.silent { loop k in 0..c { block.add(mix[0..b.frames], b.look(k), 1.0 / c as f32, 1.0 / c as f32) } }
+    s.feed(mix[0..b.frames])
+}
+/// Whether somebody spoke at the end of what it was fed.
+up fn Sense.speaks(s: *Sense) -> bool { return s.on }
+
+// ---------------------------------------------------------------------------
+// As an effect
+
+/// A `mixer.Effect` that changes nothing. All channels are put together.
+up type Speech = { alloc: mem.Allocator, how: Settings, sense: ?*Sense, on: i32 }
+
+up fn Speech.new(alloc: mem.Allocator, how: Settings) -> *Speech {
+    let s = mem.create[Speech](alloc)
+    s.* = Speech { alloc, how, sense: null, on: 0 }
+    return s
+}
+/// `Err.Refused` for a rate below 3,000.
+up fn Speech.prepare(s: *Speech, rate: i64, layout: block.Layout) -> void ! block.Err {
+    let new = try Sense.new(s.alloc, rate, s.how)
+    let old = s.sense
+    if old != null {
+        old.free()
+        old.* = new
+    } else {
+        let one = mem.create[Sense](s.alloc)
+        one.* = new
+        s.sense = one
+    }
+    atomic.store(&s.on, 0, atomic.Order.Relaxed)
+    return ok()
+}
+up fn Speech.run(s: *Speech, b: *block.Block, key: ?*block.Block) {
+    let one = s.sense
+    if one == null { return }
+    one.take(b)
+    atomic.store(&s.on, if one.on { 1 } else { 0 }, atomic.Order.Relaxed)
+}
+/// Whether somebody speaks just now. Any thread may ask.
+up fn Speech.speaks(s: *Speech) -> bool { return atomic.load(&s.on, atomic.Order.Relaxed) != 0 }
+up fn Speech.latency(s: *Speech) -> i64 { return 0 }
+up fn Speech.tail(s: *Speech) -> f64 { return s.how.hold + 0.1 }
+up fn Speech.clear(s: *Speech) {
+    let one = s.sense
+    if one != null { one.clear() }
+    atomic.store(&s.on, 0, atomic.Order.Relaxed)
+}
+up fn Speech.free(s: *Speech) {
+    let one = s.sense
+    if one != null {
+        one.free()
+        mem.destroy(s.alloc, one)
+    }
+    mem.destroy(s.alloc, s)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+// Something like a voice: a buzz at 120 Hz with the tones of an open vowel, in words of 300 ms with 100 ms between them.
+test fn vowel(t: f64) -> f32 {
+    var x = 0.0
+    if math.floor(t / 0.4) * 0.4 + 0.3 < t { return 0.0 }
+    loop k in 1..30 {
+        let at = k as f64 * 120.0
+        let loud = 1.0 / (1.0 + math.pow((at - 700.0) / 150.0, 2.0)) + 0.6 / (1.0 + math.pow((at - 1200.0) / 200.0, 2.0)) + 0.03
+        x += loud * math.sin(math.TAU * k as f64 * (120.0 * t - 10.0 / 9.0 / math.TAU * math.cos(t * 9.0)))
+    }
+    return (x * 0.05) as f32
+}
+
+test "a voice is speech; noise, knocks and silence are not" {
+    loop rate in [48000, 16000][..] {
+        let e = Speech.new(&mem.heap, Settings { })
+        defer e.free()
+        try e.prepare(rate, block.STEREO)
+        var b = block.Block.new(&mem.heap, block.STEREO, rate)
+        defer b.free(&mem.heap)
+        b.frames = block.FRAMES
+        b.silent = false
+        var seed: u32 = 5
+        var (yes, no, voiced, others) = (0, 0, 0, 0)
+        loop at in 0..rate * 8 / block.FRAMES {
+            loop i in 0..block.FRAMES {
+                let t = (at * block.FRAMES + i) as f64 / rate as f64
+                seed = seed *% 1664525 +% 1013904223
+                var x = ((seed >> 8) as f64 / 8388608.0 - 1.0) as f32 * 0.01
+                // Two seconds of the room, two of a voice, two of the room again, and then knocks, four a second.
+                if t >= 2.0 && t < 4.0 { x += vowel(t - 2.0) }
+                if t >= 6.0 { x *= 1.0 + 60.0 * math.exp(-60.0 * math.fmod(t, 0.25)) as f32 }
+                b.row(0)[i] = x
+                b.row(1)[i] = x
+            }
+            e.run(&b, null)
+            let t = (at * block.FRAMES) as f64 / rate as f64
+            if t > 2.2 && t < 4.0 {
+                voiced += 1
+                if e.speaks() { yes += 1 }
+            } else if (t > 0.1 && t < 2.0) || t > 4.5 {
+                others += 1
+                if e.speaks() { no += 1 }
+            }
+        }
+        assert(yes == voiced && no == 0 && others > 0)
+        e.clear()
+        assert(!e.speaks())
+    }
+}
+
+test use kit.audio.fx.laws
+test use kit.audio.mixer
+
+test "it keeps the laws, and what goes through it stays as it is" {
+    laws.hold(fn(a: mem.Allocator) -> mixer.Effect { return Speech.new(a, Settings { }) }, laws.Laws { cut: 0.0, plain: true })
+}

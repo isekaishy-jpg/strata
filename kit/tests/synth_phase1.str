@@ -1,22 +1,12 @@
-//! Phase 1 verification: `kit.synth` DataSource bridge + `kit.audio.engine` integration.
-//!
-//! Tests:
-//! 1. Variable block-size bit-exactness (1, 7, 63, 128, 257, 1024, irregular).
-//! 2. `read(null, n)` forward-skip parity and exact 64-bit cursor.
-//! 3. 44.1 kHz & 48 kHz, mono & stereo F32, finite length & seek(0) repeatability.
-//! 4. Zero heap allocations during `read()` via counting allocator.
-//! 5. Full `kit.audio.engine` (`no_device`) mix: 4-bar Soundings streaming synth +
-//!    continuous ungated oscillator + positional mono effect + normal AudioBuffer sound.
+//! What plays through `kit.synth.source`: in pieces of any length, over its end, back again, and in the mixer beside other
+//! sounds, where nothing is allocated.
 
 use std.mem
 use std.math as m
 use std.testing
-use kit.audio.core as acore
-use kit.audio.source as asource
-use kit.audio.source_base as sb
-use kit.audio.audio_buffer as abuf
-use kit.audio.engine as eng
-use kit.audio.spatial as spatial
+use kit.audio.block
+use kit.audio.mixer
+use kit.audio.sound
 use kit.synth.core as sc
 use kit.synth.source as ssrc
 
@@ -57,8 +47,8 @@ type MonoPing = {
 fn MonoPing.channels(self: *MonoPing) -> i64 { return 1 }
 fn MonoPing.sample_rate(self: *MonoPing) -> i64 { return self.sr }
 fn MonoPing.total_frames(self: *MonoPing) -> i64 { return self.total }
-fn MonoPing.reset_to(self: *MonoPing, frame: i64) -> void ! acore.AudioErr {
-    if frame < 0 || frame > self.total { return err(acore.AudioErr.InvalidArgs) }
+fn MonoPing.reset_to(self: *MonoPing, frame: i64) -> void ! block.Err {
+    if frame < 0 || frame > self.total { return err(block.Err.Refused) }
     return ok()
 }
 fn MonoPing.render_frames(self: *MonoPing, out: ?^f32, frames: i64, start_frame: i64) {
@@ -83,8 +73,8 @@ type Soundings4Bar = {
 fn Soundings4Bar.channels(self: *Soundings4Bar) -> i64 { return 2 }
 fn Soundings4Bar.sample_rate(self: *Soundings4Bar) -> i64 { return self.sr }
 fn Soundings4Bar.total_frames(self: *Soundings4Bar) -> i64 { return self.total }
-fn Soundings4Bar.reset_to(self: *Soundings4Bar, frame: i64) -> void ! acore.AudioErr {
-    if frame < 0 || frame > self.total { return err(acore.AudioErr.InvalidArgs) }
+fn Soundings4Bar.reset_to(self: *Soundings4Bar, frame: i64) -> void ! block.Err {
+    if frame < 0 || frame > self.total { return err(block.Err.Refused) }
     return ok()
 }
 
@@ -159,176 +149,92 @@ fn Soundings4Bar.render_frames(self: *Soundings4Bar, out: ?^f32, frames: i64, st
     }
 }
 
-test "phase1 variable block size invariance" {
-    let total: i64 = 4096
-    let ref_buf = mem.alloc_array[f32](&mem.heap, total * 2)
-    defer mem.free_array[f32](&mem.heap, ref_buf, total * 2)
-    let cmp_buf = mem.alloc_array[f32](&mem.heap, total * 2)
-    defer mem.free_array[f32](&mem.heap, cmp_buf, total * 2)
-
-    var osc_ref = ssrc.DroneOsc.init(2, 48000, 146.83238, 0.35, total)
-    var src_ref = try ssrc.SynthSource.init(&osc_ref)
-    let nref = try src_ref.read(ref_buf as ^u8, total)
-    assert(nref == total)
-
-    let sizes = [1, 7, 63, 128, 257, 1024]
-    loop si in 0..6 {
-        let bs = sizes[si]
-        var osc = ssrc.DroneOsc.init(2, 48000, 146.83238, 0.35, total)
-        var src = try ssrc.SynthSource.init(&osc)
-        var pos: i64 = 0
-        loop pos < total {
-            var want = bs
-            if pos + want > total { want = total - pos }
-            let n = try src.read(^cmp_buf[pos * 2] as ^u8, want)
-            assert(n == want)
-            pos += n
-        }
-        let cur = try src.cursor()
-        assert(cur == total)
-        loop i in 0..(total * 2) {
-            assert(f32_bits(ref_buf[i]) == f32_bits(cmp_buf[i]))
-        }
+// `n` frames of a renderer as a source, asked for in pieces of these lengths, a row a channel.
+fn heard(r: ssrc.Renderer, sizes: []i64, rows: [2]^f32, n: i64) -> i64 {
+    var h = ssrc.Heard.of(r)
+    var (at, i) = (0, 0)
+    loop at < n {
+        let want = m.min(sizes[i % sizes.len], n - at)
+        let part = [^rows[0][at], ^rows[1][at]]
+        let got = h.fill(part[0..r.channels()], want)
+        at += got
+        i += 1
+        if got < want { break }
     }
+    return at
+}
 
-    // Irregular prime-step sequence
-    var osc_irr = ssrc.DroneOsc.init(2, 48000, 146.83238, 0.35, total)
-    var src_irr = try ssrc.SynthSource.init(&osc_irr)
-    let steps = [3, 19, 1, 131, 47, 509, 7, 257]
-    var pos: i64 = 0
-    var si: i64 = 0
-    loop pos < total {
-        var want = steps[si % 8]
-        if pos + want > total { want = total - pos }
-        let n = try src_irr.read(^cmp_buf[pos * 2] as ^u8, want)
-        assert(n == want)
-        pos += n
-        si += 1
-    }
-    loop i in 0..(total * 2) {
-        assert(f32_bits(ref_buf[i]) == f32_bits(cmp_buf[i]))
+test "a renderer sounds the same in whatever pieces it is asked for" {
+    let total = 4096
+    let room = mem.alloc_array[f32](&testing.alloc, total * 4)
+    defer mem.free_array[f32](&testing.alloc, room, total * 4)
+    let (one, two) = ([room, ^room[total]], [^room[total * 2], ^room[total * 3]])
+    var osc = ssrc.DroneOsc.init(2, 48000, 146.83238, 0.35, total)
+    assert(heard(&osc, [total][..], one, total) == total)
+    loop sizes in [[1, 1], [7, 7], [63, 128], [257, 1024], [3, 19]][..] {
+        var other = ssrc.DroneOsc.init(2, 48000, 146.83238, 0.35, total)
+        assert(heard(&other, sizes[..], two, total) == total)
+        loop c in 0..2 { loop i in 0..total { assert(f32_bits(one[c][i]) == f32_bits(two[c][i])) } }
     }
 }
 
-test "phase1 read(null) parity, seek, finite AtEnd and sample rates" {
-    let total: i64 = 2048
-    let skip: i64 = 777
-    let tail = total - skip
-    let full = mem.alloc_array[f32](&mem.heap, total * 2)
-    defer mem.free_array[f32](&mem.heap, full, total * 2)
-    let after_null = mem.alloc_array[f32](&mem.heap, tail * 2)
-    defer mem.free_array[f32](&mem.heap, after_null, tail * 2)
-
-    // 44.1 kHz stereo
-    var o1 = ssrc.DroneOsc.init(2, 44100, 220.0, 0.3, total)
-    var s1 = try ssrc.SynthSource.init(&o1)
-    let n1 = try s1.read(full as ^u8, total)
-    assert(n1 == total)
-    // Next read at end returns AtEnd
-    var hit_end = false
-    let _ = s1.read(full as ^u8, 64) catch |e| {
-        if e == acore.AudioErr.AtEnd { hit_end = true }
-        0
-    }
-    assert(hit_end)
-
-    // Seek back to 0 and skip via read(null, skip), then read tail
-    try s1.seek(0)
-    let cur0 = try s1.cursor()
-    assert(cur0 == 0)
-    let ns = try s1.read(null, skip)
-    assert(ns == skip)
-    let cur1 = try s1.cursor()
-    assert(cur1 == skip)
-    let nt = try s1.read(after_null as ^u8, tail)
-    assert(nt == tail)
-    loop i in 0..(tail * 2) {
-        assert(f32_bits(full[(skip * 2) + i]) == f32_bits(after_null[i]))
-    }
-
-    // Mono 48 kHz
-    var mp = MonoPing { sr: 48000, total: 1024, freq_hz: 660.0 }
-    var sm = try ssrc.SynthSource.init(&mp)
-    assert(sm.channels() == 1)
-    assert(sm.sample_rate() == 48000)
-    assert(sm.format() == acore.Format.F32)
-    let len_m = try sm.length()
-    assert(len_m == 1024)
+test "a renderer ends, goes back, and is passed over without being heard" {
+    let (total, skip) = (2048, 777)
+    let room = mem.alloc_array[f32](&testing.alloc, total * 4)
+    defer mem.free_array[f32](&testing.alloc, room, total * 4)
+    let (full, tail) = ([room, ^room[total]], [^room[total * 2], ^room[total * 3]])
+    var osc = ssrc.DroneOsc.init(2, 44100, 220.0, 0.3, total)
+    var h = ssrc.Heard.of(&osc)
+    assert(h.rate() == 44100 && h.layout().channels == 2)
+    // More than there is brings what there is.
+    assert(h.fill(full[..], total + 64) == total && h.fill(full[..], 64) == 0)
+    h.seek(0)
+    assert(h.place(0) == 0 && h.fill(full[..], total) == total)
+    h.seek(0)
+    assert(h.skip(skip) == skip && h.place(0) == skip && h.fill(tail[..], total) == total - skip)
+    loop c in 0..2 { loop i in 0..total - skip { assert(f32_bits(full[c][skip + i]) == f32_bits(tail[c][i])) } }
+    var ping = MonoPing { sr: 48000, total: 1024, freq_hz: 660.0 }
+    var one = ssrc.Heard.of(&ping)
+    assert(one.layout().channels == 1 && one.rate() == 48000)
 }
 
-test "phase1 engine integration with zero callback allocations" {
+test "synths beside a sound in the mixer, with nothing allocated while they play" {
     var ca = CountAlloc { inner: &testing.alloc }
     let alloc: mem.Allocator = &ca
+    let x = try mixer.Mixer.new(alloc, mixer.Setup { })
+    defer x.free()
 
-    var cfg = eng.EngineConfig.init()
-    cfg.no_device = true
-    cfg.channels = 2
-    cfg.sample_rate = 48000
-    let engine = try eng.engine_init(alloc, cfg)
-    defer { engine.uninit() catch {} }
-
-    // 1) Streaming 4-bar Soundings synth source
-    var s4 = Soundings4Bar { sr: 48000, total: 96000 } // 2 seconds in unit test
-    var ds_s4 = try ssrc.SynthSource.init(&s4)
-    var sb_s4 = try sb.new(alloc, &ds_s4)
-    defer sb_s4.free()
-    let snd_s4 = try eng.sound_init_from_data_source(engine, &sb_s4, eng.SOUND_FLAG_NO_SPATIALIZATION, null)
-    defer { snd_s4.uninit() catch {} }
-
-    // 2) Continuous ungated oscillator (infinite stream)
+    // A piece, a tone without an end, a ping on the right, and a sound held in memory.
+    var s4 = Soundings4Bar { sr: 48000, total: 96000 }
     var drone = ssrc.DroneOsc.init(2, 48000, 73.41619, 0.08, -1)
-    var ds_dr = try ssrc.SynthSource.init(&drone)
-    var sb_dr = try sb.new(alloc, &ds_dr)
-    defer sb_dr.free()
-    let snd_dr = try eng.sound_init_from_data_source(engine, &sb_dr, eng.SOUND_FLAG_NO_SPATIALIZATION, null)
-    defer { snd_dr.uninit() catch {} }
-
-    // 3) Positional mono procedural effect (panned right at x = +2.5)
     var ping = MonoPing { sr: 48000, total: 48000, freq_hz: 1046.5 }
-    var ds_pg = try ssrc.SynthSource.init(&ping)
-    var sb_pg = try sb.new(alloc, &ds_pg)
-    defer sb_pg.free()
-    let snd_pg = try eng.sound_init_from_data_source(engine, &sb_pg, 0, null)
-    defer { snd_pg.uninit() catch {} }
-    snd_pg.set_position(2.5, 0.0, -1.0)
-
-    // 4) Ordinary AudioBuffer sound mixed alongside the synth sources
-    let ab_frames: i64 = 4800
-    let ab_data = mem.alloc_array[f32](&mem.heap, ab_frames * 2)
-    defer mem.free_array[f32](&mem.heap, ab_data, ab_frames * 2)
-    loop i in 0..ab_frames {
+    var one = ssrc.Heard.of(&s4)
+    var two = ssrc.Heard.of(&drone)
+    var three = ssrc.Heard.of(&ping)
+    let row = mem.alloc_array[f32](&mem.heap, 4800)
+    defer mem.free_array[f32](&mem.heap, row, 4800)
+    loop i in 0..4800 {
         let t = (i as f64) / 48000.0
-        let v = (0.12 * m.exp(-15.0 * t) * m.sin(sc.TAU * 523.25 * t)) as f32
-        ab_data[i * 2] = v
-        ab_data[i * 2 + 1] = v
+        row[i] = (0.12 * m.exp(-15.0 * t) * m.sin(sc.TAU * 523.25 * t)) as f32
     }
-    var bref = abuf.BufferRef.ref(acore.Format.F32, 2, ab_data as ^u8, ab_frames)
-    var sb_ab = try sb.new(alloc, &bref)
-    defer sb_ab.free()
-    let snd_ab = try eng.sound_init_from_data_source(engine, &sb_ab, eng.SOUND_FLAG_NO_SPATIALIZATION, null)
-    defer { snd_ab.uninit() catch {} }
-
-    try snd_s4.start()
-    try snd_dr.start()
-    try snd_pg.start()
-    try snd_ab.start()
+    var bell = sound.of(alloc, [row[0..4800]][..], 48000, sound.Hold.Float)
+    defer bell.free()
+    let _ = x.play_from(&one, mixer.Play { })
+    let _ = x.play_from(&two, mixer.Play { })
+    let _ = x.play_from(&three, mixer.Play { pan: 0.8 })
+    let _ = x.play(&bell, mixer.Play { })
 
     let out_frames: i64 = 48000 // 1 second
     let out = mem.alloc_array[f32](&mem.heap, out_frames * 2)
     defer mem.free_array[f32](&mem.heap, out, out_frames * 2)
-
-    // Snapshot allocation count BEFORE audio render loop!
     let allocs_before = ca.alloc_count
     var rendered: i64 = 0
     loop rendered < out_frames {
-        var step: i64 = 256
-        if rendered + step > out_frames { step = out_frames - rendered }
-        let n = engine.read_pcm_frames(^out[rendered * 2], step)
-        assert(n == step)
-        rendered += n
+        let step = m.min(256, out_frames - rendered)
+        x.render(out[rendered * 2..(rendered + step) * 2])
+        rendered += step
     }
-    let allocs_after = ca.alloc_count
-    assert(allocs_after == allocs_before)
+    assert(ca.alloc_count == allocs_before)
 
     let stats = ssrc.analyze_f32(out, out_frames, 2, 48000)
     assert(stats.nan_count == 0)

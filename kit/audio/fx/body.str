@@ -1,0 +1,198 @@
+//! Strings, tubes, bars and plates that ring along when a sound strikes them: a `mixer.Effect`.
+//!
+//!     let b = body.Body.new(alloc, body.Settings { kind: body.Kind.Bar, hz: 440.0, seconds: 2.0 })
+//!     try taps.insert(b, -1)                                  // a tap on a table becomes a glockenspiel
+//!
+//! Each is a row of tones of its own, that die away one sooner than another. Where they lie is what tells wood from metal and a
+//! pipe from a string; how long they last is what tells a stick from a bell.
+
+use std.math
+use std.mem
+use kit.audio.block
+use kit.audio.filter
+use kit.audio.fx
+use kit.audio.param
+
+/// The most tones there are.
+up let TONES = 32
+let ROWS = TONES / 8
+
+/// Where the tones lie above the first.
+up type Kind: u8 =
+    /// At all multiples; with `stiff` ever further above them, as of thick wire.
+    | String
+    /// A pipe closed at one end: at the odd ones.
+    | Tube
+    /// Free at both ends: 1, 2.76, 5.40, 8.93.
+    | Bar
+    /// A sheet, longer than it is wide: many, and close together.
+    | Plate
+
+up type Settings = {
+    kind: Kind = Kind.String,
+    /// The lowest tone.
+    hz: f32 = 110.0,
+    /// How long that takes to be 60 dB down, in seconds.
+    seconds: f32 = 1.5,
+    /// How much sooner the high ones are gone: 0.0 is as late, and 1.0 as wood is.
+    damp: f32 = 0.4,
+    /// Where it is struck, from 0.0, its end, to 0.5, its middle. Tones that do not move there are not heard.
+    strike: f32 = 0.18,
+    /// 0.0 to 1.0: how far the tones of a string lie above where they should.
+    stiff: f32 = 0.0,
+    /// How many tones there are, up to `TONES`.
+    tones: i64 = 24,
+    gain: f32 = 1.0,
+    mix: f32 = 1.0,
+}
+
+type Bells = { c: [ROWS][8]f32 = [[0.0; 8]; ROWS], s: [ROWS][8]f32 = [[0.0; 8]; ROWS], g: [ROWS][8]f32 = [[0.0; 8]; ROWS], rows: i64 = 0 }
+type State = { re: [ROWS][8]f32 = [[0.0; 8]; ROWS], im: [ROWS][8]f32 = [[0.0; 8]; ROWS] }
+
+/// Where the tone `k`, from 0, of such a thing lies, as a multiple of the first.
+up fn Kind.ratio(kind: Kind, k: i64, stiff: f64) -> f64 {
+    let n = (k + 1) as f64
+    return match kind {
+        String => n * math.sqrt((1.0 + stiff * 0.02 * n * n) / (1.0 + stiff * 0.02))
+        Tube => 2.0 * n - 1.0
+        // By the length of a bar's waves: 3.0112, 5, 7, 9, each squared.
+        Bar => {
+            let m = if k == 0 { 3.0112 } else { 2.0 * n + 1.0 }
+            m * m / 9.06732544
+        }
+        // Waves both ways of one that is 1.6 times as long as wide, in rising order as near as makes no matter.
+        Plate => {
+            let (across, along) = (1 + k / 6, 1 + k % 6)
+            (across as f64 * across as f64 * 2.56 + (along * along) as f64) / 3.56
+        }
+    }
+}
+
+fn bells(how: *Settings, rate: i64) -> Bells {
+    var b = Bells { }
+    let many = math.clamp(how.tones, 1, TONES)
+    b.rows = (many + 7) / 8
+    var all = 0.0
+    let first = math.max(how.hz as f64, 1.0)
+    loop k in 0..many {
+        let times = how.kind.ratio(k, math.clamp(how.stiff as f64, 0.0, 1.0))
+        let hz = first * times
+        if hz > rate as f64 * 0.45 { continue }
+        let a = math.sin(math.PI * (k + 1) as f64 * math.clamp(how.strike as f64, 0.0, 1.0))
+        // 60 dB are a factor of a thousand.
+        let long = math.max(how.seconds as f64, 0.001) / math.pow(times, math.max(how.damp as f64, 0.0))
+        let r = math.exp(-6.907755278982137 / (long * rate as f64))
+        b.c[k / 8][k % 8] = (r * math.cos(math.TAU * hz / rate as f64)) as f32
+        b.s[k / 8][k % 8] = (r * math.sin(math.TAU * hz / rate as f64)) as f32
+        // So that noise comes out as loud however long it rings.
+        b.g[k / 8][k % 8] = (a * math.sqrt(2.0 * (1.0 - r * r))) as f32
+        all += a * a
+    }
+    let by = (1.0 / math.sqrt(math.max(all, 0.01))) as f32
+    loop i in 0..ROWS { b.g[i] = b.g[i] * by }
+    return b
+}
+
+up type Body = { alloc: mem.Allocator, dial: param.Dial[Settings], dry: fx.Dry, bells: Bells, states: [block.CHANNELS]State, rate: i64, gain: f32, fresh: bool }
+up fn Body.new(alloc: mem.Allocator, how: Settings) -> *Body {
+    let e = mem.create[Body](alloc)
+    e.* = Body {
+        alloc, dial: param.Dial.at(how), dry: fx.Dry.new(alloc, block.MONO, 48000, 0), bells: Bells { }, states: [State { }; block.CHANNELS], rate: 48000,
+        gain: how.gain, fresh: true,
+    }
+    return e
+}
+up fn Body.prepare(e: *Body, rate: i64, layout: block.Layout) -> void ! block.Err {
+    e.dry.free()
+    e.dry = fx.Dry.new(e.alloc, layout, rate, 0)
+    e.rate = rate
+    e.fresh = true
+    return ok()
+}
+up fn Body.run(e: *Body, b: *block.Block, key: ?*block.Block) {
+    let new = e.dial.next(b.frames as f64 / b.rate as f64)
+    let s = &e.dial.now
+    // Another tone goes on from where the old one is, so it is taken at once.
+    if new || e.fresh { e.bells = bells(s, e.rate) }
+    e.fresh = false
+    e.dry.keep(b, s.mix)
+    let bells = &e.bells
+    let n = b.frames
+    loop c in 0..b.layout.channels {
+        let row = b.row(c)
+        var out: [block.FRAMES]f32 = [0.0; block.FRAMES]
+        loop k in 0..bells.rows {
+            let (bc, bs, bg) = (bells.c[k], bells.s[k], bells.g[k])
+            var (re, im) = (e.states[c].re[k], e.states[c].im[k])
+            loop i in 0..n {
+                let x = re * bc - im * bs + bg * row[i]
+                im = re * bs + im * bc
+                re = x
+                out[i] += math.sum(im)
+            }
+            e.states[c].re[k] = filter.rest(re)
+            e.states[c].im[k] = filter.rest(im)
+        }
+        loop i in 0..n { row[i] = out[i] }
+    }
+    b.scale(e.gain, s.gain)
+    e.gain = s.gain
+    e.dry.mix(b, s.mix)
+}
+up fn Body.latency(e: *Body) -> i64 { return 0 }
+up fn Body.tail(e: *Body) -> f64 { return math.max(e.dial.now.seconds as f64, 0.0) * 5.0 / 3.0 + 0.01 }
+up fn Body.clear(e: *Body) {
+    e.dial.settle()
+    e.dry.clear()
+    e.states = [State { }; block.CHANNELS]
+    e.gain = e.dial.now.gain
+    e.fresh = true
+}
+up fn Body.free(e: *Body) {
+    e.dry.free()
+    mem.destroy(e.alloc, e)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test use kit.audio.fx.laws
+test use kit.audio.mixer
+test use kit.audio.units
+
+test "it keeps the laws, whatever it is" {
+    laws.hold(fn(a: mem.Allocator) -> mixer.Effect { return Body.new(a, Settings { seconds: 0.5 }) }, laws.Laws { cut: 0.00001 })
+    laws.hold(fn(a: mem.Allocator) -> mixer.Effect { return Body.new(a, Settings { kind: Kind.Plate, seconds: 0.4, tones: 32, mix: 0.4 }) }, laws.Laws { cut: 0.00001 })
+}
+
+test "struck, it rings at its tone and is 60 dB down when it says" {
+    loop kind in [Kind.String, Kind.Tube, Kind.Bar][..] {
+        let e = Body.new(&mem.heap, Settings { kind, hz: 500.0, seconds: 0.5, damp: 0.0 })
+        defer e.free()
+        try e.prepare(48000, block.MONO)
+        var b = block.Block.new(&mem.heap, block.MONO, 48000)
+        defer b.free(&mem.heap)
+        var x: [48000]f32 = [0.0; 48000]
+        b.frames = 100
+        loop turn in 0..480 {
+            b.clear()
+            if turn == 0 { b.row(0)[0] = 1.0 }
+            e.run(&b, null)
+            loop i in 0..100 { x[turn * 100 + i] = b.look(0)[i] }
+        }
+        let (early, late) = (block.peak(x[480..4800]), block.peak(x[24480..28800]))
+        assert(math.abs(units.to_db((late / early) as f64) + 60.0) < 0.5)
+        // The tones it has, and one it has not.
+        let second = 500.0 * kind.ratio(1, 0.0)
+        assert(tone_in(x[..], 500.0) > 20.0 * tone_in(x[..], 620.0) && tone_in(x[..], second) > 20.0 * tone_in(x[..], second * 1.2))
+    }
+}
+fn tone_in(x: []f32, hz: f64) -> f64 {
+    var (re, im) = (0.0, 0.0)
+    loop i in 0..x.len {
+        let turn = math.fmod(i as f64 * hz, 48000.0) * math.TAU / 48000.0
+        re += x[i] as f64 * math.cos(turn)
+        im += x[i] as f64 * math.sin(turn)
+    }
+    return math.hypot(re, im)
+}

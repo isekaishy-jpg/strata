@@ -1,0 +1,207 @@
+//! A sound some time later: the ground of echoes, choruses, flangers and rooms.
+//!
+//!     var line = delay.Line.new(alloc, 48000)                 // a second at 48,000 a second
+//!     line.write(row)                                         // each block
+//!     line.read(out, from, to)                                // what was `from` frames ago, on its way to `to`
+
+use std.math
+use std.mem
+use block
+
+/// What a delay between two whole frames is made of.
+up type Between: u8 =
+    /// The four frames around: for a delay that moves. The highest tones get a little quieter.
+    | Four
+    /// The nearest frame: for a delay that stands still.
+    | Nearest
+
+/// A row of frames that remembers so many.
+up type Line = {
+    alloc: mem.Allocator,
+    room: ^f32,
+    // A power of two, less one. After that many frames the first few stand again, so that no reading need go round.
+    mask: i64,
+    // Frames written.
+    at: i64,
+}
+
+let AGAIN = 16
+
+/// It remembers `frames` and a block more.
+up fn Line.new(alloc: mem.Allocator, frames: i64) -> Line {
+    assert(frames >= 1)
+    var size = 256
+    loop size < frames + block.FRAMES + 8 { size *= 2 }
+    let room = mem.alloc_array[f32](alloc, size + AGAIN)
+    mem.zero_bytes(room as ^u8, (size + AGAIN) * 4)
+    return Line { alloc, room, mask: size - 1, at: 0 }
+}
+up fn Line.free(l: *Line) { mem.free_array[f32](l.alloc, l.room, l.mask + 1 + AGAIN) }
+/// Forgets all.
+up fn Line.clear(l: *Line) { mem.zero_bytes(l.room as ^u8, (l.mask + 1 + AGAIN) * 4) }
+/// The longest delay that can be read after a block was written, in frames.
+up fn Line.longest(l: *Line) -> i64 { return l.mask + 1 - block.FRAMES - 8 }
+
+/// Writes the next frames, `block.FRAMES` at most.
+up fn Line.write(l: *Line, row: []f32) {
+    assert(row.len <= block.FRAMES)
+    let (first, n) = (l.at & l.mask, row.len)
+    let one = math.min(n, l.mask + 1 - first)
+    mem.copy_bytes(^l.room[first] as ^u8, row.ptr as ^u8, one * 4)
+    if n > one { mem.copy_bytes(l.room as ^u8, ^row.ptr[one] as ^u8, (n - one) * 4) }
+    if first < AGAIN || n > one { mem.copy_bytes(^l.room[l.mask + 1] as ^u8, l.room as ^u8, AGAIN * 4) }
+    l.at += n
+}
+
+// `n` frames, of which the first is `now - from` and the last nearly `now + n - to`.
+fn Line.fetch(l: *Line, out: []f32, now: i64, from: f64, to: f64, how: Between) {
+    let (n, p, mask, o) = (out.len, l.room, l.mask, out.ptr)
+    let still = from == to
+    if still && (how == Between.Nearest || from == math.floor(from)) {
+        let first = now - math.round(from) as i64
+        var i = 0
+        loop i + 8 <= n {
+            (^o[i] as *[8]f32).* = (^p[(first + i) & mask] as *[8]f32).*
+            i += 8
+        }
+        loop i < n {
+            o[i] = p[(first + i) & mask]
+            i += 1
+        }
+        return
+    }
+    // The place moves by a little more or less than a frame each frame: in 32 bits of one.
+    var at = (now << 32) - math.round(from * 4294967296.0) as i64
+    let step = (1 << 32) - math.round((to - from) * 4294967296.0 / n as f64) as i64
+    var i = 0
+    let slow = (step - (1 << 32)) as f64 * 2.3283064365386963e-10
+    let steps = [0.0 as f32, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0] * slow as f32
+    loop i < n {
+        // Mostly eight of them lie one beside the other, each as far between its two as the one before it, and a little.
+        let first = ((at >> 32) - 1) & mask
+        if i + 8 <= n && ((at + 7 * step) >> 32) - (at >> 32) == 7 && first + 11 <= mask + 1 + AGAIN {
+            let t = steps + (at & 0xFFFFFFFF) as f32 * 2.3283064e-10
+            let (a, b, c, d) = ((^p[first] as *[8]f32).*, (^p[first + 1] as *[8]f32).*, (^p[first + 2] as *[8]f32).*, (^p[first + 3] as *[8]f32).*)
+            let (tp, tm, t2) = (t + 1.0, t - 1.0, t - 2.0)
+            (^o[i] as *[8]f32).* = b * tp * tm * t2 * 0.5 - c * tp * t * t2 * 0.5 + (d * tp * t * tm - a * t * tm * t2) * 0.16666667
+            at += 8 * step
+            i += 8
+            continue
+        }
+        let x = ^p[first]
+        let t = (at & 0xFFFFFFFF) as f32 * 2.3283064e-10
+        // The curve through the four (Lagrange's).
+        let (a, b, c, d) = (x[0], x[1], x[2], x[3])
+        let (tm, t2) = (t - 1.0, t - 2.0)
+        o[i] = b * (t + 1.0) * tm * t2 * 0.5 - c * (t + 1.0) * t * t2 * 0.5 + (d * (t + 1.0) * t * tm - a * t * tm * t2) * 0.16666667
+        at += step
+        i += 1
+    }
+}
+
+/// Of the block last written, as long as `out`: what came `from` frames before its first, going evenly to `to` frames before
+/// the first after it. Delays are from 2, or from 0 if whole and still, to `longest`.
+up fn Line.read(l: *Line, out: []f32, from: f64, to: f64, how: Between) {
+    let most = l.longest() as f64
+    l.fetch(out, l.at - out.len, math.clamp(from, 0.0, most), math.clamp(to, 0.0, most), how)
+}
+
+/// The same for the block that is to be written next, so that what is read can go into it again: an echo. It can only be of
+/// what is there, so no delay may be shorter than `out.len + 2`.
+up fn Line.ahead(l: *Line, out: []f32, from: f64, to: f64, how: Between) {
+    let (least, most) = ((out.len + 2) as f64, l.longest() as f64)
+    l.fetch(out, l.at, math.clamp(from, least, most), math.clamp(to, least, most), how)
+}
+
+/// Holds a whole sound back by the same number of frames: what has to wait for something that looks ahead.
+up type Later = { alloc: mem.Allocator, lines: []Line, frames: i64, quiet: i64 }
+up fn Later.new(alloc: mem.Allocator, layout: block.Layout, frames: i64) -> Later {
+    let n = if frames > 0 { layout.channels } else { 0 }
+    let lines = mem.alloc_array[Line](alloc, math.max(n, 1))[0..n]
+    loop i in 0..n { lines[i] = Line.new(alloc, frames) }
+    return Later { alloc, lines, frames, quiet: frames }
+}
+up fn Later.free(l: *Later) {
+    loop i in 0..l.lines.len { l.lines[i].free() }
+    mem.free_array[Line](l.alloc, l.lines.ptr, math.max(l.lines.len, 1))
+}
+up fn Later.clear(l: *Later) {
+    loop i in 0..l.lines.len { l.lines[i].clear() }
+    l.quiet = l.frames
+}
+/// Puts what came `frames` ago in the place of what is in the block.
+up fn Later.run(l: *Later, b: *block.Block) {
+    if l.lines.len == 0 { return }
+    l.quiet = if b.silent { l.quiet + b.frames } else { 0 }
+    loop c in 0..l.lines.len {
+        l.lines[c].write(b.look(c))
+        l.lines[c].read(b.look(c), l.frames as f64, l.frames as f64, Between.Nearest)
+    }
+    b.silent = l.quiet >= l.frames + b.frames
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test "what was written comes later, over the end of the ring too" {
+    var l = Line.new(&mem.heap, 1000)
+    defer l.free()
+    var at = 0
+    loop turn in 0..200 {
+        var row: [100]f32 = [0.0; 100]
+        loop i in 0..100 { row[i] = (at + i + 1) as f32 }
+        l.write(row[..])
+        loop back in [0, 1, 7, 500, 1000][..] {
+            var out: [100]f32 = [0.0; 100]
+            l.read(out[..], back as f64, back as f64, Between.Nearest)
+            loop i in 0..100 { assert(out[i] == math.max(0, at + i + 1 - back) as f32) }
+        }
+        at += 100
+        if at > 200 {
+            var out: [50]f32 = [0.0; 50]
+            l.ahead(out[..], 52.0, 52.0, Between.Four)
+            loop i in 0..50 { assert(out[i] == (at + i + 1 - 52) as f32) }
+        }
+    }
+}
+
+test "between frames, and while it moves, a tone stays one" {
+    var l = Line.new(&mem.heap, 1000)
+    defer l.free()
+    let f = fn(t: f64) -> f64 { return math.sin(t * 0.13) }
+    var at = 0
+    loop turn in 0..100 {
+        var row: [128]f32 = [0.0; 128]
+        loop i in 0..128 { row[i] = f((at + i) as f64) as f32 }
+        l.write(row[..])
+        if turn > 10 {
+            var out: [128]f32 = [0.0; 128]
+            l.read(out[..], 333.25, 333.25, Between.Four)
+            loop i in 0..128 { assert(math.abs(out[i] as f64 - f((at + i) as f64 - 333.25)) < 1e-4) }
+            l.read(out[..], 300.0, 364.0, Between.Four)
+            loop i in 0..128 { assert(math.abs(out[i] as f64 - f(at as f64 + i as f64 * 0.5 - 300.0)) < 1e-4) }
+        }
+        at += 128
+    }
+}
+
+test "a block that is held back is silent when all of it is" {
+    var l = Later.new(&mem.heap, block.STEREO, 200)
+    defer l.free()
+    var b = block.Block.new(&mem.heap, block.STEREO, 48000)
+    defer b.free(&mem.heap)
+    b.frames = 100
+    b.row(0)[5] = 1.0
+    b.row(1)[99] = 2.0
+    l.run(&b)
+    assert(!b.silent && b.peak() == 0.0)
+    b.clear()
+    l.run(&b)
+    assert(!b.silent)
+    b.clear()
+    l.run(&b)
+    assert(b.look(0)[5] == 1.0 && b.look(1)[99] == 2.0)
+    b.clear()
+    l.run(&b)
+    assert(b.silent && b.peak() == 0.0)
+}

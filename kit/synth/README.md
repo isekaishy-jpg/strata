@@ -1,6 +1,6 @@
 # `kit.synth`: synthesizers, samplers, instruments and effects
 
-Reference for Strata `v1.10.2`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/synth/archive.str`).
+Reference for Strata `v1.10.3`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/synth/archive.str`).
 
 Sound made and shaped in Strata, with nothing allocated while it renders. It does not use `kit.music`, which plays scores through it.
 
@@ -25,6 +25,7 @@ Sound made and shaped in Strata, with nothing allocated while it renders. It doe
 | Samples | |
 |---|---|
 | `sampler`, `sample_data`, `sample_map` | `SampleData` (resident, streamed or paged), `SampleBank` regions, round robin and loops |
+| `disk`, `sinc` | Long recordings read from the disk by many voices, and a sound at any place between its frames |
 | `granular` | `GranularEngine`, at most 128 grains, with live capture |
 | `mapping` | Pitch and zone checks of recorded takes |
 
@@ -36,36 +37,41 @@ Sound made and shaped in Strata, with nothing allocated while it renders. It doe
 
 | Processing and output | |
 |---|---|
-| `fx` | Equalizer, delay, chorus, phaser, reverb, compressor, limiter and `FxRack` |
-| `studio` | Multiband drive, compression, dynamic equalizer and transients, reporting their latency |
+| `fx` | `FxRack`: equalizer, delay, chorus, phaser, reverb, compressor and limiter of `kit.audio.fx`, set by plain numbers |
+| `studio` | `Desk`: an instrument's bands, drive, cabinet and bells, from the settings its file writes |
+| `insert` | Effects in a row as files write them, a line each: `Recipe` holds them, `Chain` runs them |
+| `take` | A recording cut, cleaned, stretched, measured and written |
+| `material` | A bore or string and a body of six tones, for one voice |
 | `graph` | A patch of modules compiled to a plan; a new plan fades in over the old |
-| `source` | `SynthSource`, a synthesizer as a `kit.audio` data source; `AudioStats` |
+| `source` | `Heard`, a synthesizer as a `kit.audio` source; `AudioStats` |
 | `club`, `deep` | Offline tracks in sixteenths at 48 kHz |
 | `sfx`, `terminal_sfx` | Impacts by material, ambience, and machinery |
 
 ## Play one through `kit.audio`
 
 ```strata
-use kit.audio.engine as eng
-use kit.audio.source_base as sb
+use kit.audio.block
+use kit.audio.mixer
+use kit.audio.speakers
 use kit.synth.core as sc
 use kit.synth.engines as seng
 use kit.synth.source as ssrc
+use std.mem
 
-// Off the audio thread. synth, src and base stay where they are while snd lives.
-var synth = seng.PolySynth.init(alloc, 48000, 32)
-var src = ssrc.SynthSource.init(&synth) catch { return }
-var base = sb.new(alloc, &src) catch { return }
-let snd = eng.sound_init_from_data_source(engine, &base, eng.SOUND_FLAG_NO_SPATIALIZATION, null) catch { return }
-snd.start() catch {}
+up fn once() -> void ! block.Err {
+    let alloc = &mem.heap
+    let out = try speakers.open(alloc, speakers.Setup { })
+    // Last made, first freed: `synth` and `heard` stay where they are while they sound.
+    var synth = seng.PolySynth.init(alloc, 48000, 32)
+    defer synth.free()
+    defer out.free()
+    var heard = ssrc.Heard.of(&synth)
+    let _ = out.mix.play_from(&heard, mixer.Play { })
 
-// From another thread, only through the ring: never call render_frames while it plays.
-let _ = synth.cmd_ring.push(sc.SynthCmd { kind: sc.CmdKind.NoteOn, a: 69, x: 0.85, y: 0.0 })
-
-// Last made, first freed.
-snd.uninit() catch {}
-base.free()
-synth.free()
+    // From here only through the ring: never call `render_frames` while it plays.
+    let _ = synth.cmd_ring.push(sc.SynthCmd { kind: sc.CmdKind.NoteOn, a: 69, x: 0.85, y: 0.0 })
+    return ok()
+}
 ```
 
 ## Offline, with `club`

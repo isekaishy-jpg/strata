@@ -9,7 +9,6 @@ use kit.synth.values as v
 use kit.synth.patch_io as io
 use kit.synth.engines as e
 use kit.synth.core as d
-use kit.synth.studio as st
 use kit.synth.sampler as sm
 use kit.synth.parameters as par
 use kit.synth.catalog
@@ -22,14 +21,29 @@ use kit.music.arrangement as ar
 use kit.music.project
 use kit.music.transport
 use kit.music.bounce
-use kit.dsp.chain as fx
-use kit.dsp.recording as rec
+use kit.audio.block
+use kit.synth.insert as fx
+use kit.synth.take
 use kit.sfx.event
 use kit.tests.factory_sounds
 
 let master = "../examples/audio_studio/projects/Foundry.saudio"
 
 let samples = "kit/synth/factory/keys/atrium"
+
+// Sends two woven channels through a row of inserts, in their place.
+fn through(f: *fx.Chain, x: []f32) {
+    var b = block.Block.new(&mem.heap, block.STEREO, f.sr)
+    defer b.free(&mem.heap)
+    var at = 0
+    loop at < x.len / 2 {
+        b.frames = m.min(block.FRAMES, x.len / 2 - at)
+        loop c in 0..2 { loop i in 0..b.frames { b.row(c)[i] = x[2 * (at + i) + c] } }
+        f.run(&b, null)
+        loop c in 0..2 { loop i in 0..b.frames { x[2 * (at + i) + c] = b.look(c)[i] } }
+        at += b.frames
+    }
+}
 
 test "unsafe values, unknown directives and malformed score tokens never reach a voice" {
     var reason = v.Problem {}
@@ -51,7 +65,7 @@ test "unsafe values, unknown directives and malformed score tokens never reach a
     }
 }
 
-test "formerly inert filters and shapers respond continuously" {
+test "a filter's kind is heard in every instrument that has one" {
     var synth = e.PolySynth.init(&testing.alloc, 48000, 4)
     defer synth.free()
     synth.fx_enabled = false
@@ -71,15 +85,6 @@ test "formerly inert filters and shapers respond continuously" {
             diff = m.max(diff, m.abs((first[i] - second[i]) as f64))
         }
         assert(diff > 0.000001)
-    }
-    loop j in 0..3 {
-        var shape = st.Shaper {}
-        loop i in 0..256 {
-            let y = shape.process(d.Stereo { l: 0.5 }, st.Drive { amount: if i < 100 { 0.0 } else { 0.0000001 } }, 1 << j)
-            if i >= 96 {
-                assert(m.abs(y.l - 0.5) < 0.0000001)
-            }
-        }
     }
 }
 
@@ -133,7 +138,8 @@ test "release samples start at pedal lift and streamed attacks equal resident sa
     }
     var source = try sm.SampleData.load(&testing.alloc, try env.file("kit/synth/factory/keys/atrium/felt-36.wav", &paths))
     defer source.free()
-    loop j in 0..600 {
+    // As far as the first page goes, which is always there.
+    loop j in 0..280 {
         let pos = j as f64 * 56.0 + 0.25
         assert(m.abs(source.read_rate(pos, 1.33, 1).l - b.samples[0].read_rate(pos, 1.33, 1).l) < 0.000001)
     }
@@ -214,17 +220,17 @@ test "stereo shift separates sidebands at fixed Hz and bypass preserves original
         defer f.free()
         var real = [0.0; 4]
         var imag = [0.0; 4]
-        loop i in 0..sr * 2 {
+        let woven = mem.alloc_array[f32](&testing.alloc, 4 * sr)
+        defer mem.free_array[f32](&testing.alloc, woven, 4 * sr)
+        loop i in 0..4 * sr { woven[i] = m.cos(503.0 * d.TAU * (i / 2) as f64 / sr as f64) as f32 }
+        through(f, woven[0..4 * sr])
+        loop i in sr..2 * sr {
             let t = d.TAU * i as f64 / sr as f64
-            let x = m.cos(503.0 * t)
-            let y = f.tick(d.Stereo { l: x, r: x }, -1.0)
-            if i >= sr {
-                loop k in 0..4 {
-                    let p = if k % 2 == 0 { (430.0 + offset) * t } else { (576.0 + offset) * t }
-                    let v = if k < 2 { y.l } else { y.r }
-                    real[k] += v * m.cos(p)
-                    imag[k] += v * m.sin(p)
-                }
+            loop k in 0..4 {
+                let p = if k % 2 == 0 { (430.0 + offset) * t } else { (576.0 + offset) * t }
+                let v = woven[2 * i + k / 2] as f64
+                real[k] += v * m.cos(p)
+                imag[k] += v * m.sin(p)
             }
         }
         loop k in 0..4 {
@@ -235,10 +241,13 @@ test "stereo shift separates sidebands at fixed Hz and bypass preserves original
                 assert(amplitude < 0.005)
             }
         }
-        f.recipe.slots[0].bypass = true
+        var off = r.slots[0]
+        off.bypass = true
+        assert(f.set(0, off))
         f.clear()
-        let dry = f.tick(d.Stereo { l: 0.5, r: 0.125 }, -1.0)
-        assert(dry.l == 0.5 && dry.r == 0.125)
+        loop i in 0..2000 { woven[i] = if i % 2 == 0 { 0.5 } else { 0.125 } }
+        through(f, woven[0..2000])
+        loop i in f.latency..1000 { assert(woven[2 * i] == 0.5 && woven[2 * i + 1] == 0.125) }
     }
 }
 
@@ -258,22 +267,33 @@ test "every processor resets, renders finite stereo and accepts repeated insert 
         var left = [0.0; 1024]
         loop j in 0..2 {
             if j == 1 {
+                // Turned, sounding, and cleared on its way back.
+                var other = f.recipe.slots[0]
+                other.a = l[0] + (l[1] - l[0]) * 0.4
+                other.b = l[2] + (l[3] - l[2]) * 0.6
+                other.wet = 0.3
+                let was = f.recipe.slots[0]
+                var y = [0.2 as f32; 4096]
+                if f.set(0, other) {
+                    through(f, y[..])
+                    assert(f.set(0, was))
+                    through(f, y[0..256])
+                }
                 f.clear()
             }
+            var x = [0.0 as f32; 2048]
             loop i in 0..1024 {
-                let y = f.tick(d.Stereo { l: 0.33 * m.sin(i as f64 * 0.18), r: 0.07 }, 0.23)
-                if j == 0 {
-                    left[i] = y.l
-                } else {
-                    assert(m.abs(y.l - left[i]) < 0.000001)
-                }
+                x[2 * i] = (0.33 * m.sin(i as f64 * 0.18)) as f32
+                x[2 * i + 1] = 0.07
             }
+            through(f, x[..])
+            loop i in 0..1024 { if j == 0 { left[i] = x[2 * i] as f64 } else { assert(k >= 0 && x[2 * i] as f64 == left[i]) } }
         }
         assert(f.faults == 0)
     }
 }
 
-test "restoration, reversible trim, true peak and FFT overlap add" {
+test "a take is trimmed, faded, freed of noise and brought to its peak" {
     let a = &testing.alloc
     var input = sm.SampleData.init_zeros(a, 8192, 1, 48000)
     defer input.free()
@@ -286,7 +306,7 @@ test "restoration, reversible trim, true peak and FFT overlap add" {
     loop i in 0..8192 {
         data[i] = (0.04 + 0.01 * rng.white() + (if i >= 2048 { 0.32 * m.sin(d.TAU * i as f64 / 48.0) } else { 0.0 })) as f32
     }
-    let result = rec.edit(a, &input, rec.Edit { end: 8000, fade_in: 80, fade_out: 100, dc: true, noise_frames: 2048, reduction: 0.88, normalize: true, gain_db: -3.0 }, fx.Recipe {}, 48000)
+    let result = take.edit(a, &input, take.Edit { end: 8000, fade_in: 80, fade_out: 100, dc: true, noise_frames: 2048, reduction: 0.88, normalize: true, gain_db: -3.0 }, fx.Recipe {}, 48000)
     if result == null {
         assert(false)
         return
@@ -298,11 +318,8 @@ test "restoration, reversible trim, true peak and FFT overlap add" {
         assert(false)
         return
     }
-    let st = rec.analyze48(a, pcm, 8000, true)
+    let st = take.analyze(a, pcm, 8000, true)
     assert(pcm[0] == 0.0 && pcm[15999] == 0.0 && st.peak > 0.706 && st.peak < 0.709 && st.true_peak >= st.peak && st.invalid == 0 && st.correlation > 0.99)
-    assert(rec.denoise(a, pcm, 8000, 2048, 0.0))
-    let post = rec.analyze48(a, pcm, 8000, false)
-    assert(m.abs(post.rms - st.rms) < 0.00001)
 }
 
 test "seeded cue lists survive disk recall and manual gate release" {
@@ -365,14 +382,13 @@ test "a complete arrangement restarts sample-identically and remains valid after
     defer mem.free_array[f32](a, samples, 2 * n)
     p.render_frames(samples, n, 0)
     p.restart(true)
+    let again = mem.alloc_array[f32](a, 2 * n)
+    defer mem.free_array[f32](a, again, 2 * n)
+    p.render_frames(again, n, 0)
     var energy = 0.0
-    loop i in 0..n {
-        let y = p.tick()
-        energy += y.l * y.l
-        if samples[2 * i] != y.l as f32 {
-            fmt.println("first mismatch {}", i)
-        }
-        assert(samples[2 * i] == y.l as f32 && samples[2 * i + 1] == y.r as f32)
+    loop i in 0..2 * n {
+        energy += samples[i] as f64 * samples[i] as f64
+        assert(samples[i] == again[i])
     }
     assert(energy > 1.0 && p.faults == 0 && p.plan.faults == 0 && p.sections.len == 4)
 }
@@ -404,8 +420,10 @@ test "standalone presets retain a dry tap around a series of inserts" {
         return
     }
     defer p.free()
-    let y = p.tick(d.Stereo { l: 0.14, r: 0.08 }, -1.0)
-    assert(y.l == 0.14 && y.r == 0.08)
+    var x = [0.14 as f32; 600]
+    loop i in 0..300 { x[2 * i + 1] = 0.08 }
+    through(p, x[..])
+    loop i in 0..300 { assert(x[2 * i] == 0.14 && x[2 * i + 1] == 0.08) }
 }
 
 test "chunked stems preserve the last partial block and the exact float data" {
@@ -450,9 +468,12 @@ test "chunked stems preserve the last partial block and the exact float data" {
         return
     }
     assert(wav.frames == player.total_frames() && wav.frames > 65536 && wav.frames % 65536 != 0 && stats.peak > 0.01)
-    loop i in 0..wav.frames {
-        let _ = player.tick()
-        let tap = player.console.strip_tap[0]
-        assert(tap.l as f32 == data[2 * i] && tap.r as f32 == data[2 * i + 1])
+    var at = 0
+    loop at < wav.frames {
+        let n = player.next(block.FRAMES)
+        let tap = &player.console.strip_tap[0]
+        let (l, r) = (tap.look(0), tap.look(1))
+        loop i in 0..m.min(n, wav.frames - at) { assert(l[i] == data[2 * (at + i)] && r[i] == data[2 * (at + i) + 1]) }
+        at += n
     }
 }

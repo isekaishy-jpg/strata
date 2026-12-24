@@ -1,0 +1,357 @@
+//! At twice, four or eight times the rate and back: for whatever bends a sound, as distortion does. That makes tones above the
+//! highest there is, which fold back as wrong ones; at a higher rate they have room, and are taken out on the way back.
+//!
+//!     var o = oversample.Over.new(alloc, 4, 2, oversample.Way.Straight)
+//!     let more = o.raise(channel, b.row(channel))                // four times as many
+//!     loop i in 0..more.len { more[i] = bend(more[i]) }
+//!     o.lower(channel, b.row(channel))                         // and back, over what was there
+
+use std.math
+use std.mem
+use block
+
+/// How the tones that are too high are taken out.
+up type Way: u8 =
+    /// All tones are as late, 33 to 39 frames (`delay`): whatever goes with it can be made as late. 85 dB down.
+    | Straight
+    /// Hardly late, the high tones by some frames more than the low. For what is played by hand. 80 dB down.
+    | Now
+
+// One doubling, of `Straight`: every other weight of a windowed sinc is 0, one is a half, and the rest are the same from both
+// ends. `reach` is how far they go from the middle, in frames of the higher rate, an odd number.
+let LONG = 32
+type Half = { w: [LONG]f32, taps: i64, reach: i64 }
+
+fn bessel(x: f64) -> f64 {
+    var (sum, term, k) = (1.0, 1.0, 1.0)
+    loop term > sum * 1e-12 {
+        term *= x * x * 0.25 / (k * k)
+        sum += term
+        k += 1.0
+    }
+    return sum
+}
+fn half_of(taps: i64) -> Half {
+    var h = Half { w: [0.0; LONG], taps, reach: taps - 1 }
+    var sum = 0.0
+    var w: [LONG]f64 = [0.0; LONG]
+    loop i in 0..taps {
+        let x = (2 * i - h.reach) as f64
+        let r = x / (h.reach + 1) as f64
+        w[i] = math.sin(math.PI * x * 0.5) / (math.PI * x) * bessel(8.3 * math.sqrt(1.0 - r * r)) / bessel(8.3)
+        sum += w[i]
+    }
+    // What goes with the half in the middle.
+    loop i in 0..taps { h.w[i] = (w[i] * 0.5 / sum) as f32 }
+    return h
+}
+
+// The weights of `Now`, by the closed form for elliptic half-band filters (Valenzuela and Constantinides): `n` of them, for a
+// way from kept to gone of `wide`, a part of the higher rate.
+fn passes(wide: f64, n: i64) -> [8]f32 {
+    let t = math.tan((1.0 - wide * 2.0) * math.PI / 4.0)
+    let k = t * t
+    let root = math.sqrt(math.sqrt(1.0 - k * k))
+    let e = 0.5 * (1.0 - root) / (1.0 + root)
+    let e4 = e * e * e * e
+    let q = e * (1.0 + e4 * (2.0 + e4 * (15.0 + 150.0 * e4)))
+    let order = (n * 2 + 1) as f64
+    var out: [8]f32 = [0.0; 8]
+    loop i in 0..n {
+        let c = (i + 1) as f64
+        var (num, den, sign) = (0.0, 0.5, 1.0)
+        loop j in 0..6 { num += math.pow(q, (j * (j + 1)) as f64) * math.sin((2 * j + 1) as f64 * c * math.PI / order) * (if j % 2 == 0 { 1.0 } else { -1.0 }) }
+        loop j in 1..6 { den += math.pow(q, (j * j) as f64) * math.cos(2.0 * j as f64 * c * math.PI / order) * (if j % 2 == 0 { 1.0 } else { -1.0 }) }
+        let w = num * math.sqrt(math.sqrt(q)) / den
+        let ww = w * w
+        let x = math.sqrt((1.0 - ww * k) * (1.0 - ww / k)) / (1.0 + ww)
+        out[i] = ((1.0 - x) / (1.0 + x)) as f32
+    }
+    return out
+}
+
+// What each doubling keeps of a channel: for `Straight` the frames before, for `Now` the two states of each pass.
+type Kept = {
+    before: [LONG]f32 = [0.0; LONG],
+    late: [LONG]f32 = [0.0; LONG],
+    x: [2][8]f32 = [[0.0; 8]; 2],
+    y: [2][8]f32 = [[0.0; 8]; 2],
+}
+
+/// One, for some channels, in memory of its own.
+up type Over = {
+    alloc: mem.Allocator,
+    times: i64,
+    channels: i64,
+    way: Way,
+    halves: [3]Half,
+    weights: [3][8]f32,
+    counts: [3]i64,
+    // For each channel three doublings up and three down.
+    kept: ^Kept,
+    // A row to work in for each channel, and one more.
+    rows: ^f32,
+    // What makes the way there and back a whole number of frames, at the highest rate.
+    pad: i64,
+    pads: ^[8]f32,
+}
+
+let SPARE = 2 * LONG
+
+/// `times` is 2, 4 or 8. Blocks are up to `block.FRAMES` long.
+up fn Over.new(alloc: mem.Allocator, times: i64, channels: i64, way: Way) -> Over {
+    assert((times == 2 || times == 4 || times == 8) && channels >= 1)
+    let long = block.FRAMES * times + SPARE
+    var o = Over {
+        alloc, times, channels, way,
+        // The first has the least room between the highest tone that is kept and the lowest that folds back onto one.
+        halves: [half_of(32), half_of(12), half_of(8)],
+        weights: [passes(0.04, 7), passes(0.2, 4), passes(0.3, 3)],
+        counts: [7, 4, 3],
+        kept: mem.alloc_array[Kept](alloc, channels * 6),
+        rows: mem.alloc_array[f32](alloc, long * (channels + 1)),
+        pad: 0,
+        pads: mem.alloc_array[[8]f32](alloc, channels),
+    }
+    if way == Way.Straight {
+        // Each doubling is `reach` of its own frames late, there and back.
+        var (all, at) = (0, times)
+        var stage = 0
+        loop at > 1 {
+            at /= 2
+            all += 2 * o.halves[stage].reach * at
+            stage += 1
+        }
+        o.pad = (times - all % times) % times
+    }
+    loop i in 0..channels * 6 { o.kept[i] = Kept { } }
+    loop i in 0..channels { o.pads[i] = [0.0; 8] }
+    return o
+}
+up fn Over.free(o: *Over) {
+    mem.free_array[Kept](o.alloc, o.kept, o.channels * 6)
+    mem.free_array[f32](o.alloc, o.rows, (block.FRAMES * o.times + SPARE) * (o.channels + 1))
+    mem.free_array[[8]f32](o.alloc, o.pads, o.channels)
+}
+/// As if nothing had gone through it yet.
+up fn Over.reset(o: *Over) {
+    loop i in 0..o.channels * 6 { o.kept[i] = Kept { } }
+    loop i in 0..o.channels { o.pads[i] = [0.0; 8] }
+}
+
+/// How many frames later a sound comes back by `lower`, all in all. For `Now` it is 0, though it is a little.
+up fn Over.delay(o: *Over) -> i64 {
+    if o.way == Way.Now { return 0 }
+    var (all, at, stage) = (o.pad, o.times, 0)
+    loop at > 1 {
+        at /= 2
+        all += 2 * o.halves[stage].reach * at
+        stage += 1
+    }
+    return all / o.times
+}
+
+fn eight(p: ^f32) -> [8]f32 { return (p as *[8]f32).* }
+
+// Eight frames of what the weights make: they are the same from both ends, so two frames share one, and two weights a step.
+fn weigh(h: *Half, p: ^f32) -> [8]f32 {
+    var sum: [8]f32 = [0.0; 8]
+    let last = h.taps - 1
+    var j = 0
+    loop j < h.taps / 2 {
+        sum += (eight(^p[j]) + eight(^p[last - j])) * h.w[j] + (eight(^p[j + 1]) + eight(^p[last - j - 1])) * h.w[j + 1]
+        j += 2
+    }
+    return sum
+}
+
+// `n` frames of `from` become twice as many at `to`.
+fn double(h: *Half, k: *Kept, from: ^f32, n: i64, to: ^f32) {
+    var x: [block.FRAMES * 4 + LONG]f32 = [0.0; block.FRAMES * 4 + LONG]
+    let taps = h.taps
+    let before = taps - 1
+    let p = x[..].ptr
+    loop i in 0..before { p[i] = k.before[i] }
+    mem.copy_bytes(^p[before] as ^u8, from as ^u8, n * 4)
+    // The middle weight falls on a frame that is there, the others between.
+    let mid = before - taps / 2
+    var i = 0
+    loop i < n {
+        let sum = weigh(h, ^p[i]) * 2.0
+        let some = math.min(8, n - i)
+        loop f in 0..some {
+            to[2 * (i + f)] = sum[f]
+            to[2 * (i + f) + 1] = p[i + f + mid + 1]
+        }
+        i += 8
+    }
+    loop i in 0..before { k.before[i] = p[n + i] }
+}
+// `2 n` frames of `from` become `n` at `to`.
+fn halve(h: *Half, k: *Kept, from: ^f32, n: i64, to: ^f32) {
+    var x: [block.FRAMES * 4 + LONG]f32 = [0.0; block.FRAMES * 4 + LONG]
+    var y: [block.FRAMES * 4 + LONG]f32 = [0.0; block.FRAMES * 4 + LONG]
+    let taps = h.taps
+    let (p, q) = (x[..].ptr, y[..].ptr)
+    let before = taps - 1
+    loop i in 0..before { p[i] = k.before[i] }
+    loop i in 0..taps / 2 { q[i] = k.late[i] }
+    loop i in 0..n {
+        p[before + i] = from[2 * i]
+        q[taps / 2 + i] = from[2 * i + 1]
+    }
+    var i = 0
+    loop i < n {
+        let sum = eight(^q[i]) * 0.5 + weigh(h, ^p[i])
+        let some = math.min(8, n - i)
+        loop f in 0..some { to[i + f] = sum[f] }
+        i += 8
+    }
+    loop i in 0..before { k.before[i] = p[n + i] }
+    loop i in 0..taps / 2 { k.late[i] = q[n + i] }
+}
+
+// The passes of `Now`: every other one is for one half of the frames.
+fn through(w: *[8]f32, many: i64, k: *Kept, side: i64, from: f32) -> f32 {
+    var (x, i) = (from, side)
+    loop i < many {
+        let y = (x - k.y[side][i]) * w[i] + k.x[side][i]
+        k.x[side][i] = x
+        k.y[side][i] = if math.abs(y) < 1e-20 { 0.0 } else { y }
+        x = y
+        i += 2
+    }
+    return x
+}
+
+/// The frames of a channel at the higher rate: `row.len * times`, which stay until its next `raise`, to be changed as one likes.
+up fn Over.raise(o: *Over, channel: i64, row: []f32) -> []f32 {
+    let n = row.len
+    assert(channel >= 0 && channel < o.channels && n <= block.FRAMES)
+    let long = block.FRAMES * o.times + SPARE
+    let (out, spare) = (^o.rows[channel * long], ^o.rows[o.channels * long])
+    var (many, stage, from) = (n, 0, row.ptr)
+    // It must end in `out`: it goes back and forth between the two rows.
+    let stages = if o.times == 8 { 3 } else if o.times == 4 { 2 } else { 1 }
+    loop stage < stages {
+        let to = if (stages - stage) % 2 == 1 { out } else { spare }
+        let k = &o.kept[channel * 6 + stage]
+        if o.way == Way.Straight {
+            double(&o.halves[stage], k, from, many, to)
+        } else {
+            let (w, c) = (&o.weights[stage], o.counts[stage])
+            loop i in 0..many {
+                let x = from[i]
+                to[2 * i] = through(w, c, k, 0, x)
+                to[2 * i + 1] = through(w, c, k, 1, x)
+            }
+        }
+        from = to
+        many *= 2
+        stage += 1
+    }
+    return out[0..many]
+}
+
+/// Back again, from what `raise` gave and was changed since, into `row`, which is as long as it was.
+up fn Over.lower(o: *Over, channel: i64, row: []f32) {
+    let n = row.len
+    assert(channel >= 0 && channel < o.channels && n <= block.FRAMES)
+    let long = block.FRAMES * o.times + SPARE
+    let x = ^o.rows[channel * long]
+    var many = n * o.times
+    if o.pad > 0 {
+        // Some frames later, by moving all.
+        let pad = &o.pads[channel]
+        var kept: [8]f32 = [0.0; 8]
+        loop i in 0..o.pad { kept[i] = x[many - o.pad + i] }
+        mem.move_bytes(^x[o.pad] as ^u8, x as ^u8, (many - o.pad) * 4)
+        loop i in 0..o.pad { x[i] = pad[i] }
+        pad.* = kept
+    }
+    var stage = if o.times == 8 { 3 } else if o.times == 4 { 2 } else { 1 }
+    loop stage > 0 {
+        stage -= 1
+        many /= 2
+        let k = &o.kept[channel * 6 + 3 + stage]
+        let to = if stage == 0 { row.ptr } else { x }
+        if o.way == Way.Straight {
+            halve(&o.halves[stage], k, x, many, to)
+        } else {
+            let (w, c) = (&o.weights[stage], o.counts[stage])
+            loop i in 0..many {
+                // The later of the two takes the way that is a frame shorter.
+                to[i] = (through(w, c, k, 0, x[2 * i + 1]) + through(w, c, k, 1, x[2 * i])) * 0.5
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+// A tone up, changed or not, and down again: what comes out, a second long, after a while.
+fn there_and_back(o: *Over, hz: f64, bent: bool, out: []f32) {
+    var at = -4096
+    loop at < out.len {
+        var row: [128]f32 = [0.0; 128]
+        let n = math.min(if at < 0 { 128 } else { 100 }, out.len - at)
+        loop i in 0..n { row[i] = (0.9 * math.sin(math.TAU * hz * (at + i) as f64 / 48000.0)) as f32 }
+        let more = o.raise(0, row[0..n])
+        if bent { loop i in 0..more.len { more[i] = more[i] - more[i] * more[i] * more[i] * 0.33 } }
+        o.lower(0, row[0..n])
+        if at >= 0 { loop i in 0..n { out[at + i] = row[i] } }
+        at += n
+    }
+}
+// What of `x` is none of the tones `hz` and three times it, in decibels.
+fn rest(x: []f32, hz: f64) -> f64 {
+    var all = 0.0
+    loop v in x { all += (v * v) as f64 }
+    loop t in [hz, hz * 3.0][..] {
+        if t >= 24000.0 { continue }
+        var (a, b) = (0.0, 0.0)
+        loop i in 0..x.len {
+            let w = math.TAU * t * i as f64 / 48000.0
+            a += x[i] as f64 * math.sin(w)
+            b += x[i] as f64 * math.cos(w)
+        }
+        all -= (a * a + b * b) * 2.0 / x.len as f64
+    }
+    return 10.0 * math.log10(math.max(all, 1e-12) / x.len as f64 * 2.0)
+}
+
+test "there and back is the sound again, as much later as it says" {
+    let alloc = &mem.heap
+    let out = mem.alloc_array[f32](alloc, 48000)[0..48000]
+    defer mem.free_array[f32](alloc, out.ptr, 48000)
+    loop times in [2, 4, 8][..] {
+        var o = Over.new(alloc, times, 1, Way.Straight)
+        defer o.free()
+        assert(o.delay() >= 31 && o.delay() <= 39)
+        loop hz in [100.0, 5000.0, 19000.0][..] {
+            there_and_back(&o, hz, false, out)
+            loop i in 0..4800 {
+                let want = 0.9 * math.sin(math.TAU * hz * (i - o.delay()) as f64 / 48000.0)
+                assert(math.abs(out[i] as f64 - want) < 1e-3)
+            }
+        }
+    }
+}
+
+test "tones that bending makes too high do not come back" {
+    let alloc = &mem.heap
+    let out = mem.alloc_array[f32](alloc, 48000)[0..48000]
+    defer mem.free_array[f32](alloc, out.ptr, 48000)
+    loop way in [Way.Straight, Way.Now][..] {
+        loop times in [2, 4, 8][..] {
+            var o = Over.new(alloc, times, 1, way)
+            defer o.free()
+            // Three times 13 kHz is 39, which at a rate of 48 would be 9.
+            there_and_back(&o, 13000.0, true, out)
+            assert(rest(out, 13000.0) < -78.0)
+            there_and_back(&o, 3000.0, true, out)
+            assert(rest(out, 3000.0) < -78.0)
+        }
+    }
+}

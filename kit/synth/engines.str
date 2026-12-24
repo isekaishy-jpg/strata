@@ -1,7 +1,7 @@
 //! Compatibility API and polyphonic voice allocator. DSP lives in voice.str.
 use std.math as m
 use std.mem
-use kit.audio.core as acore
+use kit.audio.block
 use core
 use fx
 use sampler
@@ -67,7 +67,9 @@ up type PolySynth = {
     sustain_down: bool = false,
     master_gain: f64 = 1.0,
     fx_enabled: bool = true,
-    rack: fx.FxRack,
+    rack: *fx.FxRack,
+    // What goes through the rack.
+    wet: block.Block,
     wt_a: core.WaveFrame,
     wt_b: core.WaveFrame,
     sample_bank: ?*sampler.SampleBank = null,
@@ -111,7 +113,7 @@ up fn PolySynth.init(alloc: mem.Allocator, sample_rate: i64, max_voices: i64) ->
     wta.build_harmonics(amps_a[0..6], ph0[0..6])
     wtb.build_harmonics(amps_b[0..12], ph0[0..12])
 
-    return PolySynth { fades: mem.alloc_array[Fade](alloc, MAX_VOICES), held: mem.alloc_array[Held](alloc, 256), sr: sample_rate, ch: 2, max_voices: mv, voices: vbuf, active_patch: preset_by_index(0), tuning: core.Tuning.equal(12, 440.0), rack: fx.FxRack.init(alloc, sample_rate), wt_a: wta, wt_b: wtb, cmd_ring: core.CmdRing.init(alloc), alloc: alloc }
+    return PolySynth { fades: mem.alloc_array[Fade](alloc, MAX_VOICES), held: mem.alloc_array[Held](alloc, 256), sr: sample_rate, ch: 2, max_voices: mv, voices: vbuf, active_patch: preset_by_index(0), tuning: core.Tuning.equal(12, 440.0), rack: fx.FxRack.new(alloc, sample_rate), wet: block.Block.new(alloc, block.STEREO, sample_rate), wt_a: wta, wt_b: wtb, cmd_ring: core.CmdRing.init(alloc), alloc: alloc }
 }
 
 up fn PolySynth.free(self: *PolySynth) {
@@ -124,6 +126,7 @@ up fn PolySynth.free(self: *PolySynth) {
         self.fading = 0
     }
     self.rack.free()
+    self.wet.free(self.alloc)
     self.wt_a.free()
     self.wt_b.free()
     self.cmd_ring.free()
@@ -820,7 +823,7 @@ fn PolySynth.dispatch_due_pending(self: *PolySynth, cur_frame: i64) {
     self.pending_count = write
 }
 
-// `source.Renderer` implementation for direct `kit.audio.engine` playback!
+// What `source.Renderer` asks for
 
 up fn PolySynth.channels(self: *PolySynth) -> i64 {
     return self.ch
@@ -834,9 +837,9 @@ up fn PolySynth.total_frames(self: *PolySynth) -> i64 {
     return self.total_len
 }
 
-up fn PolySynth.reset_to(self: *PolySynth, frame: i64) -> void ! acore.AudioErr {
+up fn PolySynth.reset_to(self: *PolySynth, frame: i64) -> void ! block.Err {
     if frame != 0 {
-        return err(acore.AudioErr.NotImplemented)
+        return err(block.Err.Unsupported)
     }
     self.pending_count = 0
     self.reset()
@@ -855,9 +858,16 @@ up fn PolySynth.render_frames(self: *PolySynth, out: ?^f32, frames: i64, start_f
     var pb_ratio = if self.pitch_bend_semi == 0.0 { 1.0 } else { m.pow(2.0, self.pitch_bend_semi / 12.0) }
     var blk_pl = 0.0
     var blk_pr = 0.0
+    let wet = &self.wet
+    var done = 0
 
-    loop i in 0..frames {
-        let cur_f = start_frame + i
+    loop done < frames {
+    let some = m.min(frames - done, block.FRAMES)
+    wet.frames = some
+    wet.silent = false
+    let (left, right) = (wet.row(0), wet.row(1))
+    loop i in 0..some {
+        let cur_f = start_frame + done + i
         if self.pending_count > 0 && self.next_due <= cur_f {
             self.dispatch_due_pending(cur_f)
             pb_ratio = if self.pitch_bend_semi == 0.0 { 1.0 } else { m.pow(2.0, self.pitch_bend_semi / 12.0) }
@@ -879,24 +889,28 @@ up fn PolySynth.render_frames(self: *PolySynth, out: ?^f32, frames: i64, start_f
             mix_r += fading.r
         }
         self.active_voice_count = act
-        var st = core.Stereo { l: mix_l * self.master_gain, r: mix_r * self.master_gain }
-        if self.fx_enabled {
-            st = self.rack.process(st, -1.0)
-        }
-        let al = m.abs(st.l)
-        let ar = m.abs(st.r)
+        left[i] = (mix_l * self.master_gain) as f32
+        right[i] = (mix_r * self.master_gain) as f32
+    }
+    if self.fx_enabled { self.rack.run(wet, null) }
+    loop i in 0..some {
+        let (l, r) = (left[i], right[i])
+        let al = m.abs(l as f64)
+        let ar = m.abs(r as f64)
         if al > blk_pl {
             blk_pl = al
         }
         if ar > blk_pr {
             blk_pr = ar
         }
-        self.scope_buf[self.scope_wr & 511] = st.l as f32
+        self.scope_buf[self.scope_wr & 511] = l
         self.scope_wr += 1
         if out != null {
-            out[i * 2] = st.l as f32
-            out[i * 2 + 1] = st.r as f32
+            out[(done + i) * 2] = l
+            out[(done + i) * 2 + 1] = r
         }
+    }
+    done += some
     }
     self.meter_peak_l = blk_pl as f32
     self.meter_peak_r = blk_pr as f32

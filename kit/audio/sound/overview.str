@@ -1,0 +1,314 @@
+//! A sound as a picture shows it: how far down and up it goes and how strong it is, for any stretch and at any width at once.
+//!
+//!     let o = overview.of(alloc, &song)
+//!     o.look(0, from, to, columns[..])                        // one channel of a view that is `columns.len` wide
+//!
+//!     let kept = o.bytes(alloc)                               // to lie beside the file
+//!     let again = try overview.open(alloc, kept)
+//!
+//! For every 256 frames it keeps the least, the greatest and the mean of the squares, for every 16 of those one more, and so
+//! on: 1.5 MB for an hour of stereo. What a column shows is put together of the longest that fit, so an hour is drawn as
+//! quickly as a second. While a file is read or recorded `Maker` takes its frames as they come.
+
+use std.math
+use std.mem
+use std.vec
+use kit.audio.block
+use kit.audio.codec
+use kit.audio.sound
+
+/// How many frames the shortest parts have. Columns of fewer are better drawn from the sound itself.
+up let PART = 256
+// How many parts make one of the next level, and how many levels there may be.
+let NEXT = 16
+let LEVELS = 12
+
+/// What is in some frames.
+up type Look = {
+    /// How far down it goes, and how far up.
+    low: f32 = 0.0,
+    high: f32 = 0.0,
+    /// The root of the mean of the squares: how strong it is.
+    strong: f32 = 0.0,
+}
+// To an 8,192nd, rounded outward, up to 4 times full scale.
+type Part = { low: i16, high: i16, strong: u16 }
+
+up type Overview = {
+    alloc: mem.Allocator,
+    frames: i64,
+    rate: i64,
+    channels: i64,
+    // Where each level begins in `parts`, one part of each channel after another, and how many it has for a channel.
+    starts: [LEVELS]i64,
+    counts: [LEVELS]i64,
+    levels: i64,
+    parts: ^Part,
+    many: i64,
+}
+up fn Overview.free(o: *Overview) { mem.free_array[Part](o.alloc, o.parts, o.many) }
+
+// Where all lies, for so many frames.
+fn Overview.lay(o: *Overview) {
+    var (n, at) = ((o.frames + PART - 1) / PART, 0)
+    o.levels = 0
+    loop o.levels < LEVELS && n > 0 {
+        o.starts[o.levels] = at
+        o.counts[o.levels] = n
+        at += n * o.channels
+        o.levels += 1
+        if n == 1 { break }
+        n = (n + NEXT - 1) / NEXT
+    }
+    o.many = at
+}
+
+// What several parts make, `squares` being the sum of the squares of all their frames.
+type Sum = { low: i64 = 32767, high: i64 = -32768, squares: f64 = 0.0, frames: i64 = 0 }
+fn Sum.add(s: *Sum, p: Part, frames: i64) {
+    s.low = math.min(s.low, p.low as i64)
+    s.high = math.max(s.high, p.high as i64)
+    s.squares += p.strong as f64 * p.strong as f64 * frames as f64
+    s.frames += frames
+}
+fn Sum.strong(s: *Sum) -> f64 { return math.sqrt(s.squares / math.max(s.frames, 1) as f64) }
+
+/// How much of the frames from `from` to before `to` goes into each of `out.len` columns, all as wide. A column is right to
+/// `PART` frames. Before the sound and after it there is nothing.
+up fn Overview.look(o: *Overview, channel: i64, from: f64, to: f64, out: []Look) {
+    assert(channel >= 0 && channel < o.channels)
+    let wide = (to - from) / math.max(out.len, 1) as f64
+    let all = if o.levels > 0 { o.counts[0] } else { 0 }
+    loop i in 0..out.len {
+        let (a, b) = (from + wide * i as f64, from + wide * (i + 1) as f64)
+        out[i] = Look { }
+        if !(b > 0.0) || !(a < o.frames as f64) { continue }
+        // In parts of the first level: what is at least touched.
+        var at = math.max(math.floor(a / PART as f64), 0.0) as i64
+        let end = math.min(math.max(math.ceil(b / PART as f64), at as f64 + 1.0), all as f64) as i64
+        var sum = Sum { }
+        loop at < end {
+            // The longest that begins here and does not go beyond.
+            var (level, long) = (0, 1)
+            loop level + 1 < o.levels && at % (long * NEXT) == 0 && at + long * NEXT <= end {
+                level += 1
+                long *= NEXT
+            }
+            sum.add(o.parts[o.starts[level] + at / long * o.channels + channel], math.min(long * PART, o.frames - at * PART))
+            at += long
+        }
+        out[i] = Look { low: sum.low as f32 / 8192.0, high: sum.high as f32 / 8192.0, strong: (sum.strong() / 16384.0) as f32 }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Making one
+
+/// Takes a sound's frames as they come.
+up type Maker = {
+    alloc: mem.Allocator,
+    channels: i64,
+    first: vec.Vec[Part],
+    frames: i64,
+    // The part that is not full yet.
+    low: [block.CHANNELS]f32,
+    high: [block.CHANNELS]f32,
+    squares: [block.CHANNELS]f32,
+}
+up fn Maker.new(alloc: mem.Allocator, channels: i64) -> Maker {
+    assert(channels >= 1 && channels <= block.CHANNELS)
+    let none = [0.0 as f32; block.CHANNELS]
+    return Maker { alloc, channels, first: vec.Vec.new[Part](alloc), frames: 0, low: none, high: none, squares: none }
+}
+/// If nothing is to become of it; else `done`.
+up fn Maker.free(m: *Maker) { m.first.free() }
+fn Maker.close(m: *Maker, frames: i64) {
+    loop c in 0..m.channels {
+        let (low, high) = (math.floor(math.clamp(m.low[c], -4.0, 3.999) * 8192.0), math.ceil(math.clamp(m.high[c], -4.0, 3.999) * 8192.0))
+        let strong = math.round(math.min(math.sqrt(m.squares[c] / frames as f32), 3.999) * 16384.0)
+        m.first.push(Part { low: low as i16, high: high as i16, strong: strong as u16 })
+        m.low[c] = 0.0
+        m.high[c] = 0.0
+        m.squares[c] = 0.0
+    }
+}
+/// The next `n` frames, a row a channel.
+up fn Maker.add(m: *Maker, rows: []^f32, n: i64) {
+    assert(rows.len == m.channels)
+    var at = 0
+    loop at < n {
+        let some = math.min(n - at, PART - m.frames % PART)
+        // A part that begins takes its first frame for both, so that one that never comes to 0 is shown as that.
+        let begins = m.frames % PART == 0
+        loop c in 0..m.channels {
+            let row = ^rows[c][at]
+            if begins {
+                m.low[c] = row[0]
+                m.high[c] = row[0]
+            }
+            var (low, high, sum) = ([m.low[c]; 8], [m.high[c]; 8], [0.0 as f32; 8])
+            var i = 0
+            loop i + 8 <= some {
+                let x = (^row[i] as *[8]f32).*
+                low = math.min(low, x)
+                high = math.max(high, x)
+                sum += x * x
+                i += 8
+            }
+            var (l, h, s) = (m.low[c], m.high[c], math.sum(sum))
+            loop k in 0..8 {
+                l = math.min(l, low[k])
+                h = math.max(h, high[k])
+            }
+            loop i < some {
+                l = math.min(l, row[i])
+                h = math.max(h, row[i])
+                s += row[i] * row[i]
+                i += 1
+            }
+            m.low[c] = l
+            m.high[c] = h
+            m.squares[c] += s
+        }
+        m.frames += some
+        at += some
+        if m.frames % PART == 0 { m.close(PART) }
+    }
+}
+/// All of it. The maker is used up.
+up fn Maker.done(m: *Maker, rate: i64) -> Overview {
+    if m.frames % PART != 0 { m.close(m.frames % PART) }
+    var o = Overview { alloc: m.alloc, frames: m.frames, rate, channels: m.channels, starts: [0; LEVELS], counts: [0; LEVELS], levels: 0, parts: m.first.slice().ptr, many: 0 }
+    o.lay()
+    o.parts = mem.alloc_array[Part](m.alloc, o.many)
+    mem.copy_bytes(o.parts as ^u8, m.first.slice().ptr as ^u8, m.first.len * sizeof(Part))
+    m.first.free()
+    var long = PART
+    loop level in 1..o.levels {
+        loop i in 0..o.counts[level] {
+            loop c in 0..o.channels {
+                var sum = Sum { }
+                loop k in i * NEXT..math.min((i + 1) * NEXT, o.counts[level - 1]) {
+                    sum.add(o.parts[o.starts[level - 1] + k * o.channels + c], math.min(long, o.frames - k * long))
+                }
+                o.parts[o.starts[level] + i * o.channels + c] = Part { low: sum.low as i16, high: sum.high as i16, strong: math.round(sum.strong()) as u16 }
+            }
+        }
+        long *= NEXT
+    }
+    return o
+}
+/// Of a sound that is there, as it is held: its `gain` does not count.
+up fn of(alloc: mem.Allocator, s: *sound.Sound) -> Overview {
+    var (m, b) = (Maker.new(alloc, s.layout.channels), block.Block.new(alloc, s.layout, s.rate))
+    defer b.free(alloc)
+    var at = 0
+    loop at < s.frames {
+        let n = s.read(at, &b)
+        m.add(b.rows[0..s.layout.channels], n)
+        at += n
+    }
+    return m.done(s.rate)
+}
+
+// ---------------------------------------------------------------------------
+// Kept
+
+let MARK = 0x31574F53
+/// All of it as bytes, from `alloc`.
+up fn Overview.bytes(o: *Overview, alloc: mem.Allocator) -> []u8 {
+    let long = 32 + o.many * sizeof(Part)
+    let out = mem.alloc_array[u8](alloc, long)
+    loop pair in [[0, MARK], [8, o.frames], [16, o.rate], [24, o.channels]][..] {
+        loop k in 0..8 { out[pair[0] + k] = ((pair[1] >> (8 * k)) & 0xFF) as u8 }
+    }
+    mem.copy_bytes(^out[32], o.parts as ^u8, long - 32)
+    return out[0..long]
+}
+/// Of what `bytes` gave. `Err.Unknown` if it is anything else.
+up fn open(alloc: mem.Allocator, bytes: []u8) -> Overview ! block.Err {
+    if bytes.len < 32 || codec.number(bytes, 0, 8, false) != MARK { return err(block.Err.Unknown) }
+    let (frames, rate, channels) = (codec.number(bytes, 8, 8, false), codec.number(bytes, 16, 8, false), codec.number(bytes, 24, 8, false))
+    // No more frames than there can be bytes for, before anything is worked out with them.
+    if frames < 0 || frames > bytes.len * PART || rate < 1 || channels < 1 || channels > block.CHANNELS { return err(block.Err.Unknown) }
+    var o = Overview { alloc, frames, rate, channels, starts: [0; LEVELS], counts: [0; LEVELS], levels: 0, parts: ^bytes[0] as ^Part, many: 0 }
+    o.lay()
+    if bytes.len != 32 + o.many * sizeof(Part) { return err(block.Err.Unknown) }
+    o.parts = mem.alloc_array[Part](alloc, o.many)
+    mem.copy_bytes(o.parts as ^u8, ^bytes[0..][32], bytes.len - 32)
+    return ok(o)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test "a view shows what is there, however wide it is" {
+    let n = 400000
+    var r = sound.Raw.new(&mem.heap, 48000, block.STEREO, n)
+    defer r.free()
+    loop i in 0..n {
+        r.row(0)[i] = (math.sin(i as f64 * 0.05) * (i as f64 / n as f64)) as f32
+        r.row(1)[i] = 0.25
+    }
+    r.row(0)[300000] = 1.5
+    var s = r.sound(&mem.heap, sound.Hold.Float)
+    defer s.free()
+    var o = of(&mem.heap, &s)
+    defer o.free()
+    loop view in [[0.0, 400000.0], [100000.0, 356000.0], [299000.0, 301000.0], [-50000.0, 450000.0]][..] {
+        var out: [100]Look = [Look { }; 100]
+        o.look(0, view[0], view[1], out[..])
+        let wide = (view[1] - view[0]) / 100.0
+        loop k in 0..100 {
+            // By hand, over the parts it touches.
+            let from = math.max(math.floor((view[0] + wide * k as f64) / 256.0), 0.0) as i64 * 256
+            let to = math.min(math.max(math.ceil((view[0] + wide * (k + 1) as f64) / 256.0) as i64 * 256, from + 256), n)
+            var (low, high, sum) = (0.0 as f32, 0.0 as f32, 0.0)
+            if view[0] + wide * (k + 1) as f64 > 0.0 && view[0] + wide * k as f64 < n as f64 {
+                low = 9.0
+                high = -9.0
+                loop i in from..to {
+                    low = math.min(low, r.row(0)[i])
+                    high = math.max(high, r.row(0)[i])
+                    sum += r.row(0)[i] as f64 * r.row(0)[i] as f64
+                }
+                sum = math.sqrt(sum / (to - from) as f64)
+            }
+            assert(out[k].low <= low && out[k].low > low - 0.0002 && out[k].high >= high && out[k].high < high + 0.0002)
+            assert(math.abs(out[k].strong as f64 - sum) < 0.0003)
+        }
+    }
+    var one: [1]Look = [Look { }]
+    o.look(1, 0.0, 400000.0, one[..])
+    assert(one[0] == Look { low: 0.25, high: 0.25, strong: 0.25 })
+}
+
+test "it can be kept, and nothing else is taken for one" {
+    var r = sound.Raw.new(&mem.heap, 44100, block.MONO, 70001)
+    defer r.free()
+    loop i in 0..70001 { r.row(0)[i] = math.sin(i as f64 * 0.01) as f32 }
+    var s = r.sound(&mem.heap, sound.Hold.Short)
+    defer s.free()
+    var o = of(&mem.heap, &s)
+    defer o.free()
+    let kept = o.bytes(&mem.heap)
+    defer mem.free_array[u8](&mem.heap, kept.ptr, kept.len)
+    var p = try open(&mem.heap, kept)
+    defer p.free()
+    assert(p.frames == 70001 && p.rate == 44100 && p.channels == 1)
+    var (a, b) = ([Look { }; 33], [Look { }; 33])
+    o.look(0, 5.0, 70000.0, a[..])
+    p.look(0, 5.0, 70000.0, b[..])
+    assert(a == b)
+    loop cut in [0, 10, 32, 100, kept.len - 1][..] {
+        var q = open(&mem.heap, kept[0..cut]) catch { continue }
+        q.free()
+        assert(false)
+    }
+    // Nothing at all is a sound too.
+    var none = Maker.new(&mem.heap, 2)
+    var e = none.done(48000)
+    defer e.free()
+    e.look(0, 0.0, 100.0, a[..])
+    assert(a[3] == Look { })
+}

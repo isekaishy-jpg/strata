@@ -13,10 +13,10 @@ use std.windows.Win32.UI.WindowsAndMessaging as wm
 use kit.media.codec.png
 use kit.window.run
 use kit.ui.workbench as ui
-use kit.audio.source_base as sb
-use kit.audio.engine as eng
-use kit.audio.device as endpoint
-use kit.audio.job
+use kit.audio.block
+use kit.audio.device
+use kit.audio.mixer
+use kit.audio.speakers
 use kit.synth.source
 use kit.synth.catalog
 use kit.synth.sampler as sm
@@ -28,7 +28,7 @@ use kit.music.project
 use kit.music.performance as perf
 use kit.sfx.event as sound
 use kit.synth.core as d
-use kit.dsp.chain as fx
+use kit.synth.insert as fx
 use host
 use session
 use panel
@@ -327,8 +327,7 @@ fn Window.frame(self: *Window, cx: *run.Context) {
             rendering.free()
             w.render_job = null
         }
-        let recording = h.recorder.device
-        if recording != null && (recording.is_lost() || h.recorder.position() >= h.recorder.total) {
+        if h.recorder.full() {
             w.device_take()
         }
         if h.port.handle != null && i % 30 == 0 {
@@ -352,38 +351,17 @@ fn window(w: *session.Studio, smoke: bool, probe: bool, full: bool) -> i64 {
     win.view.octave = w.base
     actions.page(&win.view, w, if w.mode == 1 { 2 } else { 0 })
     defer win.painter.free()
-    var src = source.SynthSource.init(h) catch {
-        return 12
-    }
-    var base = sb.new(&mem.heap, &src) catch {
-        return 13
-    }
-    defer base.free()
-    var device: ?*eng.Engine = null
-    var stream: ?*eng.Sound = null
+    var heard = source.Heard.of(h)
+    var out: ?*speakers.Speakers = null
     defer {
-        let snd = stream
-        if snd != null {
-            snd.uninit() catch {
-            }
-        }
-        let driver = device
-        if driver != null {
-            driver.uninit() catch {
-            }
-        }
+        let playing = out
+        if playing != null { playing.free() }
     }
     if !smoke {
-        var cfg = eng.EngineConfig.init()
-        cfg.wasapi_usage = endpoint.WasapiUsage.ProAudio
-        cfg.channels = 2
-        cfg.sample_rate = 48000
-        let driver: ?*eng.Engine = eng.engine_init(&mem.heap, cfg) catch null
-        if driver != null {
-            device = driver
-            let snd: ?*eng.Sound = eng.sound_init_from_data_source(driver, &base, eng.SOUND_FLAG_NO_SPATIALIZATION, null) catch null
-            if snd != null {
-                stream = snd
+        let opened: ?*speakers.Speakers = speakers.open(&mem.heap, speakers.Setup { rate: 48000, layout: block.STEREO, use_: device.Use.Music }) catch null
+        if opened != null {
+            out = opened
+            if opened.state() == speakers.State.Playing {
                 if probe {
                     h.trace = true
                     h.volume = 0.0
@@ -394,11 +372,9 @@ fn window(w: *session.Studio, smoke: bool, probe: bool, full: bool) -> i64 {
                 }
                 let prime = if probe && w.mode == 0 { 4352 } else { 1536 }
                 loop a.load(&h.tail, a.Order.Acquire) < prime {
-                    job.sleep_ms(1)
+                    time.sleep_ms(1)
                 }
-                snd.start() catch {
-                    return 15
-                }
+                if opened.mix.play_from(&heard, mixer.Play { unheard: mixer.Unheard.Never }) == mixer.NONE { return 15 }
                 win.view.device = true
             }
         }
@@ -416,11 +392,11 @@ fn window(w: *session.Studio, smoke: bool, probe: bool, full: bool) -> i64 {
             loop pass in 0..runs {
                 let offset = if pass == 0 { 0 } else if pass == 1 { length / 3 } else { length * 4 / 5 }
                 let delay = offset - (time.now_ns() - started) / 1000000
-                if delay > 0 { job.sleep_ms(delay) }
+                if delay > 0 { time.sleep_ms(delay as u32) }
                 if pass == 0 { a.store(&h.probe_start, time.now_ns(), a.Order.Release) }
                 loop i in 0..8 {
                     h.key(track, key + i, true, 0.8)
-                    job.sleep_ms(180)
+                    time.sleep_ms(180)
                     if i == 3 {
                         // Exercise the same parked handoff as an editor
                         // action, including a nested track selection.
@@ -429,13 +405,13 @@ fn window(w: *session.Studio, smoke: bool, probe: bool, full: bool) -> i64 {
                         h.resume()
                     }
                     h.key(track, key + i, false, 0.0)
-                    job.sleep_ms(120)
+                    time.sleep_ms(120)
                 }
             }
             let rest = length - (time.now_ns() - started) / 1000000
-            if rest > 0 { job.sleep_ms(rest) }
+            if rest > 0 { time.sleep_ms(rest as u32) }
         } else {
-            job.sleep_ms(if full { h.music.length / 48 + 1200 } else { 4000 })
+            time.sleep_ms((if full { h.music.length / 48 + 1200 } else { 4000 }) as u32)
         }
         fmt.println("Device read {} frames. Underruns {}", a.load(&h.head, a.Order.Acquire), a.load(&h.underruns, a.Order.Acquire))
         h.snapshot(&w.monitor)

@@ -7,8 +7,9 @@ use kit.synth.core as d
 use kit.synth.club as c
 use kit.synth.performer as ps
 use kit.synth.phonetics as ph
-use kit.dsp.vocoder as vc
-use kit.dsp.recording as rec
+use kit.audio.block
+use kit.audio.fx.vocoder
+use kit.synth.take
 
 fn print_take(k: i64, file: str) -> bool {
     let n = if k < 4 { 21200 } else if k < 6 { 8700 } else if k < 8 { 57600 } else { 96000 }
@@ -21,9 +22,14 @@ fn print_take(k: i64, file: str) -> bool {
     var vox = ph.Throat {}
     var word = ph.Syllable { onset: if k == 6 { 2 } else { 5 }, from_v: if k == 6 { 4 } else { 0 }, to_v: if k == 6 { 0 } else { 2 }, coda: 7, breath: 0.21, change: 0.175, glide: 0.24 }
     var carrier = d.Osc {}
-    var band = vc.Bank {}
-    if !band.prepare(48000.0, 0.004, 0.045) {
-        return false
+    let band = vocoder.Vocoder.new(&mem.heap, vocoder.Settings { attack: 0.004, release: 0.045, shift: 1.08, hiss: 0.78, gain: 0.4 })
+    defer band.free()
+    band.prepare(48000, block.MONO) catch { return false }
+    // What sounds, and what speaks.
+    var (sings, speaks) = (block.Block.new(&mem.heap, block.MONO, 48000), block.Block.new(&mem.heap, block.MONO, 48000))
+    defer {
+        sings.free(&mem.heap)
+        speaks.free(&mem.heap)
     }
     var line = [0.0 as f32; 2048]
     var play = ps.State {}
@@ -50,11 +56,21 @@ fn print_take(k: i64, file: str) -> bool {
             let scrape = air.process(dust, if k == 4 { 3240.0 } else { 5310.0 }, 1.31, sr, d.FilterMode.Bandpass)
             y = m.exp(-t * 49.0) * (scrape + 0.39 * c.s(365.0 * t + 0.1 * c.s(571.0 * t)))
         } else if k < 8 {
-            let hz = 220.0 * (1.0 + 0.0062 * c.s(t * 5.18) - 0.032 * m.exp(-t * 37.0))
-            let breath = vox.tick(&word, hz, sr, t, dust, 0.81, 1.0, false, t > 0.79)
-            let x = carrier.next(d.OscShape.Saw, hz * 0.5, sr, 0.5)
-            let robotic = band.tick(breath, x, 1.08, 0.78, false)
-            y = if k == 6 { breath } else { 0.81 * robotic + 0.2 * breath }
+            let j = i % block.FRAMES
+            if j == 0 {
+                sings.frames = m.min(block.FRAMES, n - i)
+                speaks.frames = sings.frames
+                let (tone, voice) = (sings.row(0), speaks.row(0))
+                loop q in 0..sings.frames {
+                    let at = (i + q) as f64 / sr
+                    let hz = 220.0 * (1.0 + 0.0062 * c.s(at * 5.18) - 0.032 * m.exp(-at * 37.0))
+                    voice[q] = vox.tick(&word, hz, sr, at, if q == 0 { dust } else { noise.white() }, 0.81, 1.0, false, at > 0.79) as f32
+                    tone[q] = carrier.next(d.OscShape.Saw, hz * 0.5, sr, 0.5) as f32
+                }
+                if k == 7 { band.run(&sings, &speaks) }
+            }
+            let breath = speaks.look(0)[j] as f64
+            y = if k == 6 { breath } else { 0.81 * d.soft_clip(sings.look(0)[j] as f64) + 0.2 * breath }
             y *= d.smoothstep((1.06 - t) * 7.0)
         } else {
             let shift = if k == 8 { 0.0 } else { 0.22 }
@@ -70,7 +86,7 @@ fn print_take(k: i64, file: str) -> bool {
     loop i in 0..2 * n {
         p[i] *= (0.87 / peak) as f32
     }
-    return rec.write(&mem.heap, file, p, n, 48000, 24)
+    return take.write(&mem.heap, file, p, n, 48000, 24)
 }
 
 // Print four half-second vocal cuts in one file. Their root keys in the
@@ -90,7 +106,7 @@ fn reel() -> bool {
         }
     }
     x.render(&a, a.sky)
-    return rec.write(&mem.heap, "kit/synth/factory/voice/cipher/reel.wav", a.sky.a, 96000, 48000, 24)
+    return take.write(&mem.heap, "kit/synth/factory/voice/cipher/reel.wav", a.sky.a, 96000, 48000, 24)
 }
 
 up fn main() -> i64 {

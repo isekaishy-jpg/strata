@@ -1,505 +1,610 @@
-//! Linear resampling (`ma_linear_resampler`, `ma_resampler`) and the frame-count
-//! helpers that go with it (`ma_gcf_u32`, `ma_calculate_frame_count_after_resampling`).
+//! A sound at another speed, or at another number of frames a second.
 //!
-//! Ported from miniaudio 0.11.26 ("Resampling"). The only algorithm is miniaudio's
-//! built-in linear one: two cached input frames are interpolated at a fractional time,
-//! with a low-pass filter on the input (down-sampling) or output (up-sampling) side when
-//! the rates differ. A custom backend vtable is out of scope.
+//!     let k = resample.Kernels.new(alloc, resample.Points.Sixteen)        // once, for all voices
+//!     var p = resample.Place { at: 0, step: resample.step_of(1.5) }       // a fifth up
+//!     k.read(k.set_for(p.step), row, &p, out)                             // each block, on the audio thread
 //!
-//! Frames are raw pointers (`*u8`) in the resampler's format, `F32` or `S16`. The
-//! `process_pcm_frames` calls take in/out frame counts by pointer, as miniaudio does:
-//! on entry the frames available and wanted, on return the frames consumed and made.
-//! A null input is read as silence; a null output skips forward, running the input
-//! through the filter state but producing nothing.
+//!     let new = resample.whole(alloc, frames, 2, 44100, 48000)            // all of a sound at once
 //!
-//! The low-pass filter is `filter.Lpf` (`ma_lpf`): one first-order stage if the order is
-//! odd, then second-order Butterworth stages.
-//!
-//! Differences from miniaudio:
-//! - miniaudio's `lpf1` and `biquad` `clear_cache` miss state: `lpf1` zeroes its
-//!   coefficient instead of its history, and `biquad` only clears channel 0. Here
-//!   `reset` clears the history of every channel and leaves the coefficients alone.
-//! - Rate arithmetic is done in 64 bits. miniaudio does it in 32, where
-//!   `oldRateTimeFract * newSampleRateOut` can wrap for very high rates.
+//! Between two frames a sound is what a windowed sinc makes of the frames around: `Kernels` for any speed, which may change
+//! on the way, and `Converter` from one fixed rate to another, better still and in step with it for ever.
 
+use std.math
 use std.mem
-use core
-use util
-use filter
 
-// ---------------------------------------------------------------------------------
-// Helpers.
+/// How many frames beyond either end of what is read `Kernels.read` may touch. They must be there: silence, or what the sound
+/// goes on with.
+up let REACH = 64
+/// One frame, as places and steps count.
+up let ONE: i64 = 1 << 32
 
-/// Greatest common factor, Euclid's algorithm (`ma_gcf_u32`).
-up fn gcf_u32(a: i64, b: i64) -> i64 {
-    var x = a
-    var y = b
+/// How many frames around each place are weighed, and by it how far below a tone, of any up to 16 kHz at a rate of 48, is what
+/// is wrong with it. Fewer than sixteen would be no quicker. A frame of one channel on an i5-9600K:
+up type Points: u8 =
+    /// -82 dB. 4 ns.
+    | Sixteen
+    /// -100 dB. 7 ns.
+    | ThirtyTwo
+
+/// Where in a sound something is, and how fast it goes: in frames, with 32 bits for the part of one. `step` is `ONE` for a
+/// sound as it is; `turn` is added to it after each frame, for a pitch on its way to another. A step is wrong by less than a
+/// frame in 50 hours.
+up type Place = { at: i64, step: i64 = 1 << 32, turn: i64 = 0 }
+
+/// The step for a ratio: 1.0 as it is, 2.0 an octave up. From 0 to 1,000.
+up fn step_of(ratio: f64) -> i64 { return math.round(math.clamp(ratio, 0.0, 1000.0) * 4294967296.0) as i64 }
+
+// The curve of Kaiser's window.
+fn bessel(x: f64) -> f64 {
+    var (sum, term, k) = (1.0, 1.0, 1.0)
+    let h = x * x * 0.25
+    loop term > sum * 1e-12 {
+        term *= h / (k * k)
+        sum += term
+        k += 1.0
+    }
+    return sum
+}
+// `taps` weights for a place the part `f` of a frame past the one at `taps / 2 - 1`. `cut` is where they end, 1.0 being the
+// highest tone there is. They add up to 1.
+fn weigh(out: ^f32, taps: i64, f: f64, cut: f64, beta: f64) {
+    var w: [512]f64 = [0.0; 512]
+    var sum = 0.0
+    let half = taps as f64 / 2.0
+    let most = bessel(beta)
+    loop i in 0..taps {
+        let x = (i - taps / 2 + 1) as f64 - f
+        let r = x / half
+        if r * r >= 1.0 { continue }
+        let sinc = if x == 0.0 { cut } else { math.sin(math.PI * x * cut) / (math.PI * x) }
+        w[i] = sinc * bessel(beta * math.sqrt(1.0 - r * r)) / most
+        sum += w[i]
+    }
+    loop i in 0..taps { out[i] = (w[i] / sum) as f32 }
+}
+
+let SETS = 7
+type Set = { taps: i64, w: ^f32 }
+
+/// Weights for any speed. Made once and only read from then on, by any number of voices on any threads.
+up type Kernels = {
+    sets: [SETS]Set,
+    // There are `1 << bits` rows of weights from one frame to the next, each followed by the way from it to the one after.
+    bits: i64,
+    room: ^u8,
+    bytes: u64,
+    points: Points,
+}
+
+/// Half a megabyte at `Sixteen`, and some milliseconds of work.
+up fn Kernels.new(alloc: mem.Allocator, points: Points) -> Kernels {
+    let (base, bits, beta, wide) = match points {
+        Sixteen => (16, 7, 8.0, 0.92)
+        ThirtyTwo => (32, 8, 9.5, 0.95)
+    }
+    let rows = 1 << bits
+    var taps: [SETS]i64 = [0; SETS]
+    var all = 0
+    loop s in 0..SETS {
+        let cut = math.exp2(-(s as f64) / 3.0)
+        taps[s] = math.min((math.ceil(base as f64 / cut - 0.5) as i64 + 15) / 16 * 16, 2 * REACH)
+        all += taps[s] * 2 * rows
+    }
+    let bytes = (all * 4) as u64
+    let room = alloc.alloc(bytes, 32)
+    if room == null { panic("kit.audio.resample: no memory") }
+    var k = Kernels { sets: [Set { taps: 0, w: room as ^f32 }; SETS], bits, room, bytes, points }
+    var at = room as ^f32
+    loop s in 0..SETS {
+        let n = taps[s]
+        let cut = wide * math.exp2(-(s as f64) / 3.0)
+        k.sets[s] = Set { taps: n, w: at }
+        // The last row is the first one a frame on.
+        var next: [2 * REACH]f32 = [0.0; 2 * REACH]
+        weigh(next[0..].ptr, n, 1.0, cut, beta)
+        var r = rows - 1
+        loop r >= 0 {
+            let row = ^at[r * 2 * n]
+            weigh(row, n, r as f64 / rows as f64, cut, beta)
+            loop i in 0..n {
+                row[n + i] = next[i] - row[i]
+                next[i] = row[i]
+            }
+            r -= 1
+        }
+        at = ^at[2 * n * rows]
+    }
+    return k
+}
+up fn Kernels.free(k: *Kernels, alloc: mem.Allocator) { alloc.free(k.room, k.bytes, 32) }
+
+/// Which weights a speed takes. Going up, what would come out above the highest tone there is must be left out, so there are
+/// seven sets for up to two octaves, each a third of an octave lower than the last. Beyond two octaves a little folds back.
+/// Whoever glides from one to another reads a block by both, and goes over.
+up fn Kernels.set_for(k: *Kernels, step: i64) -> i64 {
+    // Where a third of an octave is 0.4 behind: up to there it folds back only above 20 kHz of 24.
+    let past: [SETS - 1]f64 = [1.0969, 1.3820, 1.7411, 2.1937, 2.7639, 3.4822]
+    let r = step as f64 * 2.3283064365386963e-10
+    var s = 0
+    loop s < SETS - 1 && r > past[s] { s += 1 }
+    return s
+}
+
+/// How many frames before and after a place these weights touch: `REACH` at most.
+up fn Kernels.reach(k: *Kernels, set: i64) -> i64 { return k.sets[set].taps / 2 }
+
+fn eight[T](p: ^T) -> [8]f32 { return (p as *[8]T).* as [8]f32 }
+// What a whole number must be multiplied by to be a fraction of full scale.
+fn full[T]() -> f32 { return if sizeof(T) == 2 { 3.0517578e-5 } else { 1.0 } }
+
+// The sum of each of eight rows, all at once: turned about, they are eight rows to add up.
+fn sums(m: *[8][8]f32) -> [8]f32 {
+    let t = math.transpose(m.*)
+    return ((t[0] + t[1]) + (t[2] + t[3])) + ((t[4] + t[5]) + (t[6] + t[7]))
+}
+// Puts `n` of eight numbers, or all of them, at `to`.
+fn put(x: [8]f32, to: ^f32, n: i64) {
+    if n == 8 {
+        (to as *[8]f32).* = x
+        return
+    }
+    loop i in 0..n { to[i] = x[i] }
+}
+
+/// Reads `out.len` frames from `p` on and moves it past them. `from` is frame 0 of a row of `f32`, or of `i16`, which come out
+/// from -1 to 1. It touches up to `REACH` frames before and after the places it is at. For the audio thread.
+up fn Kernels.read[T](k: *Kernels, set: i64, from: ^T, p: *Place, out: []f32) {
+    let (w, taps, n, to) = (k.sets[set].w, k.sets[set].taps, out.len, out.ptr)
+    var (at, step) = (p.at, p.step)
+    let turn = p.turn
+    let down = 32 - k.bits
+    let part = full[T]() / (1 << down) as f32
+    let one = full[T]()
+    let rest = (1 << down) - 1
+    let rows = (1 << k.bits) - 1
+    // Eight frames at a time: what each weighs, then all their sums.
+    var m: [8][8]f32 = [[0.0; 8]; 8]
+    var i = 0
+    loop i < n {
+        let some = math.min(8, n - i)
+        if taps == 16 {
+            loop f in 0..some {
+                let x = ^from[(at >> 32) - 7]
+                let row = ^w[((at >> down) & rows) * 32]
+                let t = (at & rest) as i32 as f32 * part
+                m[f] = eight(x) * (eight(row) * one + eight(^row[16]) * t) + eight(^x[8]) * (eight(^row[8]) * one + eight(^row[24]) * t)
+                at += step
+                step += turn
+            }
+        } else {
+            loop f in 0..some {
+                let x = ^from[(at >> 32) - taps / 2 + 1]
+                let row = ^w[((at >> down) & rows) * 2 * taps]
+                let t = (at & rest) as i32 as f32 * part
+                var sum: [8]f32 = [0.0; 8]
+                var j = 0
+                loop j < taps {
+                    let (g, h) = (^row[j], ^row[taps + j])
+                    sum += eight(^x[j]) * (eight(g) * one + eight(h) * t) + eight(^x[j + 8]) * (eight(^g[8]) * one + eight(^h[8]) * t)
+                    j += 16
+                }
+                m[f] = sum
+                at += step
+                step += turn
+            }
+        }
+        put(sums(&m), ^to[i], some)
+        i += 8
+    }
+    p.at = at
+    p.step = step
+}
+
+/// Two rows at once by the same weights, for less than reading each.
+up fn Kernels.read_two[T](k: *Kernels, set: i64, left: ^T, right: ^T, p: *Place, l: []f32, r: []f32) {
+    assert(l.len == r.len)
+    let (w, taps, n) = (k.sets[set].w, k.sets[set].taps, l.len)
+    var (at, step) = (p.at, p.step)
+    let turn = p.turn
+    let down = 32 - k.bits
+    let part = full[T]() / (1 << down) as f32
+    let one = full[T]()
+    let rest = (1 << down) - 1
+    let rows = (1 << k.bits) - 1
+    var a: [8][8]f32 = [[0.0; 8]; 8]
+    var b: [8][8]f32 = [[0.0; 8]; 8]
+    var i = 0
+    loop i < n {
+        let some = math.min(8, n - i)
+        if taps == 16 {
+            loop f in 0..some {
+                let (x, y) = (^left[(at >> 32) - 7], ^right[(at >> 32) - 7])
+                let row = ^w[((at >> down) & rows) * 32]
+                let t = (at & rest) as i32 as f32 * part
+                let (u, v) = (eight(row) * one + eight(^row[16]) * t, eight(^row[8]) * one + eight(^row[24]) * t)
+                a[f] = eight(x) * u + eight(^x[8]) * v
+                b[f] = eight(y) * u + eight(^y[8]) * v
+                at += step
+                step += turn
+            }
+        } else {
+            loop f in 0..some {
+                let back = (at >> 32) - taps / 2 + 1
+                let (x, y) = (^left[back], ^right[back])
+                let row = ^w[((at >> down) & rows) * 2 * taps]
+                let t = (at & rest) as i32 as f32 * part
+                var (sa, sb) = ([0.0 as f32; 8], [0.0 as f32; 8])
+                var j = 0
+                loop j < taps {
+                    let (g, h) = (^row[j], ^row[taps + j])
+                    let (u, v) = (eight(g) * one + eight(h) * t, eight(^g[8]) * one + eight(^h[8]) * t)
+                    sa += eight(^x[j]) * u + eight(^x[j + 8]) * v
+                    sb += eight(^y[j]) * u + eight(^y[j + 8]) * v
+                    j += 16
+                }
+                a[f] = sa
+                b[f] = sb
+                at += step
+                step += turn
+            }
+        }
+        put(sums(&a), ^l.ptr[i], some)
+        put(sums(&b), ^r.ptr[i], some)
+        i += 8
+    }
+    p.at = at
+    p.step = step
+}
+
+// ---------------------------------------------------------------------------
+// From one rate to another
+
+// How many frames a converter takes in at a time.
+let TAKE = 512
+// The most rows of weights one keeps.
+let ROWS = 640
+
+/// From one number of frames a second to another, block by block, for as long as one likes: it counts in whole numbers and
+/// never drifts. What it makes begins where the sound began, not some frames later. Tones up to 0.9 of the lower rate's
+/// highest come through as they were, 95 dB above whatever is wrong with them; what folds back lies above that too.
+up type Converter = {
+    alloc: mem.Allocator,
+    channels: i64,
+    // Both rates, by what divides them.
+    from: i64,
+    to: i64,
+    taps: i64,
+    // Rows from one frame to the next, and whether every place falls on one.
+    rows: i64,
+    even: bool,
+    w: ^f32,
+    // A row a channel of `taps + TAKE` frames, of which `have` are filled. The next place is `at` frames and `part / to` of one
+    // on from the middle of the weights.
+    past: ^f32,
+    have: i64,
+    at: i64,
+    part: i64,
+    // Frames taken and made, and whether nothing more comes.
+    took: i64,
+    made: i64,
+    over: bool,
+}
+
+fn shared(a: i64, b: i64) -> i64 {
+    var (x, y) = (a, b)
     loop y != 0 {
-        let t = x
+        let r = x % y
         x = y
-        y = t % x
+        y = r
     }
     return x
 }
 
-/// How many frames `frame_count_in` frames at `rate_in` come out as at `rate_out`
-/// (`ma_calculate_frame_count_after_resampling`). Note the argument order: the output
-/// rate comes first.
-up fn calculate_frame_count_after_resampling(rate_out: i64, rate_in: i64, frame_count_in: i64) -> i64 {
-    if rate_in == 0 || rate_out == 0 || frame_count_in == 0 { return 0 }
-    if rate_out == rate_in { return frame_count_in }
-    var out = (frame_count_in * rate_out) / rate_in
-    let from_frac = (out * (rate_in / rate_out)) / rate_out
-    let prelim = (out * (rate_in % rate_out)) + from_frac
-    if prelim <= frame_count_in { out += 1 }
+/// As if nothing had been read yet.
+up fn Converter.reset(c: *Converter) {
+    c.have = c.taps / 2 - 1
+    loop i in 0..(c.taps + TAKE) * c.channels { c.past[i] = 0.0 }
+    c.at = 0
+    c.part = 0
+    c.took = 0
+    c.made = 0
+    c.over = false
+}
+
+/// Both rates from 100 to 1,000,000, no more than 32 times apart.
+up fn Converter.new(alloc: mem.Allocator, from: i64, to: i64, channels: i64) -> Converter {
+    assert(from >= 100 && to >= 100 && from <= 1000000 && to <= 1000000 && channels >= 1)
+    assert(from <= to * 32 && to <= from * 32)
+    let by = shared(from, to)
+    let (f, t) = (from / by, to / by)
+    // Going down the weights reach further, by as much as the tones they keep are lower.
+    let low = math.min(1.0, t as f64 / f as f64)
+    let taps = math.min((math.ceil(64.0 / low) as i64 + 15) / 16 * 16, 512)
+    let even = t <= ROWS
+    let rows = if even { t } else { 256 }
+    let w = mem.alloc_array[f32](alloc, taps * (rows + 1))
+    // Half the way down is at the highest tone there is: the way is 0.19 of the band, so it is whole up to 0.9 of it.
+    loop r in 0..rows + 1 { weigh(^w[r * taps], taps, r as f64 / rows as f64, low, 9.5) }
+    let past = mem.alloc_array[f32](alloc, (taps + TAKE) * channels)
+    var c = Converter { alloc, channels, from: f, to: t, taps, rows, even, w, past, have: 0, at: 0, part: 0, took: 0, made: 0, over: false }
+    c.reset()
+    return c
+}
+up fn Converter.free(c: *Converter) {
+    mem.free_array[f32](c.alloc, c.w, c.taps * (c.rows + 1))
+    mem.free_array[f32](c.alloc, c.past, (c.taps + TAKE) * c.channels)
+}
+/// How many frames so many become: all whose place is before the end.
+up fn Converter.frames(c: *Converter, frames: i64) -> i64 { return (frames * c.to + c.from - 1) / c.from }
+
+/// Says that no more frames come. What is still in it comes out by `run` with nothing.
+up fn Converter.end(c: *Converter) { c.over = true }
+
+/// Takes frames from `from` and makes some in `out`, both with their channels woven, until the one is empty or the other full:
+/// says how many it took and made. What is left over is to be given again. After `end`, 0 made is the end.
+up fn Converter.run(c: *Converter, from: []f32, out: []f32) -> (i64, i64) {
+    let (w, long, taps) = (c.channels, c.taps + TAKE, c.taps)
+    let (offered, room) = (from.len / w, out.len / w)
+    let (whole, more) = (c.from / c.to, c.from % c.to)
+    var (took, made) = (0, 0)
+    var m: [8][8]f32 = [[0.0; 8]; 8]
+    loop {
+        // As much as there is into the rows.
+        let n = math.min(offered - took, long - c.have)
+        if n > 0 {
+            loop ch in 0..w {
+                let row = ^c.past[ch * long + c.have]
+                let x = ^from.ptr[took * w + ch]
+                loop i in 0..n { row[i] = x[i * w] }
+            }
+            c.have += n
+            took += n
+            c.took += n
+        } else if c.over && c.have < long {
+            // Silence after the end, as much as the last frames reach for.
+            loop ch in 0..w { loop i in c.have..long { c.past[ch * long + i] = 0.0 } }
+            c.have = long
+        }
+        var most = room - made
+        if c.over { most = math.min(most, c.frames(c.took) - c.made) }
+        // Out of them, for as long as the weights lie on what is there.
+        var (at, part, done) = (c.at, c.part, 0)
+        let last = c.have - taps
+        let to_row = c.rows as f64 / c.to as f64
+        loop done < most && at <= last {
+            // Eight places, then each channel at all of them.
+            var places: [8]i64 = [0; 8]
+            var rows: [8]i64 = [0; 8]
+            var parts: [8]f32 = [0.0; 8]
+            var n = 0
+            loop n < 8 && done + n < most && at <= last {
+                places[n] = at
+                if c.even {
+                    rows[n] = part * taps
+                } else {
+                    let f = part as f64 * to_row
+                    rows[n] = f as i64 * taps
+                    parts[n] = (f - math.floor(f)) as f32
+                }
+                n += 1
+                part += more
+                at += whole
+                if part >= c.to {
+                    part -= c.to
+                    at += 1
+                }
+            }
+            loop ch in 0..w {
+                let past = ^c.past[ch * long]
+                loop f in 0..n {
+                    let (x, row) = (^past[places[f]], ^c.w[rows[f]])
+                    var sum: [8]f32 = [0.0; 8]
+                    var j = 0
+                    if c.even {
+                        loop j < taps {
+                            sum += eight(^x[j]) * eight(^row[j]) + eight(^x[j + 8]) * eight(^row[j + 8])
+                            j += 16
+                        }
+                    } else {
+                        let t = parts[f]
+                        loop j < taps {
+                            let (u, v) = (eight(^row[j]), eight(^row[j + 8]))
+                            sum += eight(^x[j]) * (u + (eight(^row[taps + j]) - u) * t) + eight(^x[j + 8]) * (v + (eight(^row[taps + j + 8]) - v) * t)
+                            j += 16
+                        }
+                    }
+                    m[f] = sum
+                }
+                let y = sums(&m)
+                let to = ^out.ptr[(made + done) * w + ch]
+                loop f in 0..n { to[f * w] = y[f] }
+            }
+            done += n
+        }
+        c.part = part
+        made += done
+        c.made += done
+        // What is behind goes, and the rest to the front.
+        let gone = math.min(at, c.have)
+        if gone > 0 {
+            loop ch in 0..w { mem.move_bytes(^c.past[ch * long] as ^u8, ^c.past[ch * long + gone] as ^u8, (c.have - gone) * 4) }
+            c.have -= gone
+            at -= gone
+        }
+        c.at = at
+        if done == 0 && (took == offered || made == room) { return (took, made) }
+        if made == room { return (took, made) }
+    }
+}
+
+/// All of a sound at once, its channels woven, in memory of its own: `out.len` numbers of `mem.alloc_array[f32]`.
+up fn whole(alloc: mem.Allocator, from: []f32, channels: i64, rate: i64, to: i64) -> []f32 {
+    var c = Converter.new(alloc, rate, to, channels)
+    defer c.free()
+    let n = c.frames(from.len / channels) * channels
+    let out = mem.alloc_array[f32](alloc, n)[0..n]
+    let (took, made) = c.run(from, out)
+    c.end()
+    let _ = c.run(from[took * channels..], out[made * channels..])
     return out
 }
 
-/// `MA_DEFAULT_RESAMPLER_LPF_ORDER`.
-up let DEFAULT_RESAMPLER_LPF_ORDER: i64 = 4
+// ---------------------------------------------------------------------------
+// Tests
 
-/// Run one frame of `channels` samples through the filter, in place. An order 0 filter
-/// does nothing, so it is skipped.
-fn lpf_frame(l: *filter.Lpf, order: i64, p: *u8) {
-    if order == 0 { return }
-    l.process_frame(p)
-}
-
-// ---------------------------------------------------------------------------------
-// The linear resampler.
-
-/// `ma_linear_resampler_config`. `format` must be `F32` or `S16`.
-up type LinearResamplerConfig = {
-    format: core.Format,
-    channels: i64,
-    sample_rate_in: i64,
-    sample_rate_out: i64,
-    lpf_order: i64 = 4,
-    lpf_nyquist_factor: f64 = 1.0,
-}
-
-up fn LinearResamplerConfig.init(format: core.Format, channels: i64, sample_rate_in: i64, sample_rate_out: i64) -> LinearResamplerConfig {
-    return LinearResamplerConfig {
-        format: format,
-        channels: channels,
-        sample_rate_in: sample_rate_in,
-        sample_rate_out: sample_rate_out,
-        lpf_order: DEFAULT_RESAMPLER_LPF_ORDER,
-        lpf_nyquist_factor: 1.0,
+// What is left of `x` when the tone `hz` is taken out of it, and the tone, both in decibels below a full one. `hz` is a whole
+// number and `x` a second long, so that all tones stand apart.
+fn wrong(x: []f32, hz: f64, rate: f64) -> (f64, f64) {
+    let n = x.len
+    var (a, b, all) = (0.0, 0.0, 0.0)
+    loop i in 0..n {
+        let w = 2.0 * math.PI * hz * i as f64 / rate
+        a += x[i] as f64 * math.sin(w) * 2.0 / n as f64
+        b += x[i] as f64 * math.cos(w) * 2.0 / n as f64
     }
-}
-
-/// `ma_linear_resampler`. Call `free` when done. `sample_rate_in` and `sample_rate_out`
-/// hold the rates divided by their greatest common factor.
-up type LinearResampler = {
-    fmt: core.Format,
-    channels: i64,
-    sample_rate_in: i64,
-    sample_rate_out: i64,
-    lpf_order: i64,
-    lpf_nyquist_factor: f64,
-    in_advance_int: i64,
-    in_advance_frac: i64,
-    in_time_int: i64,
-    in_time_frac: i64,
-    /// The two cached input frames, `channels` floats or 16-bit samples each.
-    x0: ?^u8,
-    x1: ?^u8,
-    lpf: filter.Lpf,
-    // Two frames from `alloc`: the last input frame and the one before it.
-    mem: ?^u8,
-    alloc: mem.Allocator,
-}
-
-// `x1` of a `LinearResampler` whose `x1` is set: using one without is a bug.
-fn x1_of(owner: *LinearResampler) -> ^u8 {
-    let p = owner.x1
-    if p == null {
-        panic("a LinearResampler used without its x1")
+    loop i in 0..n {
+        let w = 2.0 * math.PI * hz * i as f64 / rate
+        let d = x[i] as f64 - a * math.sin(w) - b * math.cos(w)
+        all += d * d
     }
-    return p
+    return (10.0 * math.log10(all / n as f64 * 2.0 + 1e-30), 10.0 * math.log10(a * a + b * b + 1e-30))
 }
+fn tone(out: []f32, hz: f64, rate: f64) { loop i in 0..out.len { out[i] = math.sin(2.0 * math.PI * hz * i as f64 / rate) as f32 } }
 
-// `x0` of a `LinearResampler` whose `x0` is set: using one without is a bug.
-fn x0_of(owner: *LinearResampler) -> ^u8 {
-    let p = owner.x0
-    if p == null {
-        panic("a LinearResampler used without its x0")
-    }
-    return p
-}
-
-fn LinearResampler.adjust_timer_for_new_rate(self: *LinearResampler, old_rate_out: i64, new_rate_out: i64) {
-    // The old time advance is based on the old rate; rebase it to the new one.
-    let whole = self.in_time_frac / old_rate_out
-    let fract = self.in_time_frac % old_rate_out
-    self.in_time_frac = whole * new_rate_out + (fract * new_rate_out) / old_rate_out
-    // Make sure the fractional part is less than the output sample rate.
-    self.in_time_int += self.in_time_frac / self.sample_rate_out
-    self.in_time_frac = self.in_time_frac % self.sample_rate_out
-}
-
-fn LinearResampler.set_rate_internal(self: *LinearResampler, rate_in: i64, rate_out: i64) -> void ! core.AudioErr {
-    if rate_in <= 0 || rate_out <= 0 { return err(core.AudioErr.InvalidArgs) }
-    let old_rate_out = self.sample_rate_out
-    self.sample_rate_in = rate_in
-    self.sample_rate_out = rate_out
-
-    // Simplify the sample rate.
-    let g = gcf_u32(self.sample_rate_in, self.sample_rate_out)
-    self.sample_rate_in = self.sample_rate_in / g
-    self.sample_rate_out = self.sample_rate_out / g
-
-    if self.lpf_order > filter.MAX_FILTER_ORDER { return err(core.AudioErr.InvalidArgs) }
-
-    var lpf_rate = self.sample_rate_in
-    var lpf_min = self.sample_rate_out
-    if self.sample_rate_out > self.sample_rate_in {
-        lpf_rate = self.sample_rate_out
-        lpf_min = self.sample_rate_in
-    }
-    let cutoff = ((lpf_min as f64) * 0.5) * self.lpf_nyquist_factor
-    try self.lpf.reinit(filter.LpfConfig.init(self.fmt, self.channels, lpf_rate, cutoff, self.lpf_order))
-
-    self.in_advance_int = self.sample_rate_in / self.sample_rate_out
-    self.in_advance_frac = self.sample_rate_in % self.sample_rate_out
-
-    // Our timer was based on the old rate. Rebase it.
-    self.adjust_timer_for_new_rate(old_rate_out, self.sample_rate_out)
-    return ok()
-}
-
-up fn LinearResampler.free(self: *LinearResampler) {
-    self.lpf.free()
-    util.aligned_free(self.alloc, self.mem, core.bytes_per_frame(self.fmt, self.channels) * 2, util.SIMD_ALIGNMENT)
-    self.mem = null
-    self.x0 = null
-    self.x1 = null
-}
-
-/// Create a resampler (`ma_linear_resampler_init`), its filter and frames from `alloc`.
-up fn LinearResampler.init(alloc: mem.Allocator, cfg: *LinearResamplerConfig) -> LinearResampler ! core.AudioErr {
-    if cfg.format != core.Format.F32 && cfg.format != core.Format.S16 { return err(core.AudioErr.InvalidArgs) }
-    if cfg.channels <= 0 { return err(core.AudioErr.InvalidArgs) }
-    if cfg.sample_rate_in <= 0 || cfg.sample_rate_out <= 0 { return err(core.AudioErr.InvalidArgs) }
-    if cfg.lpf_order < 0 || cfg.lpf_order > filter.MAX_FILTER_ORDER { return err(core.AudioErr.InvalidArgs) }
-
-    // Created with the given rates; `set_rate_internal` below reinitialises it with the
-    // rates divided by their greatest common factor.
-    var lpf_rate = cfg.sample_rate_in
-    var lpf_min = cfg.sample_rate_out
-    if cfg.sample_rate_out > cfg.sample_rate_in {
-        lpf_rate = cfg.sample_rate_out
-        lpf_min = cfg.sample_rate_in
-    }
-    let lpf = try filter.Lpf.init(alloc, filter.LpfConfig.init(cfg.format, cfg.channels, lpf_rate, ((lpf_min as f64) * 0.5) * cfg.lpf_nyquist_factor, cfg.lpf_order))
-    let frame_bytes = core.bytes_per_frame(cfg.format, cfg.channels)
-    let frames = util.aligned_alloc(alloc, frame_bytes * 2, util.SIMD_ALIGNMENT)
-    var r = LinearResampler {
-        fmt: cfg.format,
-        channels: cfg.channels,
-        sample_rate_in: cfg.sample_rate_in,
-        sample_rate_out: cfg.sample_rate_out,
-        lpf_order: cfg.lpf_order,
-        lpf_nyquist_factor: cfg.lpf_nyquist_factor,
-        in_advance_int: 0,
-        in_advance_frac: 0,
-        in_time_int: 0,
-        in_time_frac: 0,
-        x0: frames,
-        x1: util.offset_frames(frames, 1, cfg.format, cfg.channels),
-        lpf: lpf,
-        mem: frames,
-        alloc: alloc,
-    }
-    r.set_rate_internal(cfg.sample_rate_in, cfg.sample_rate_out) catch |e| {
-        r.free()
-        return err(e)
-    }
-    // One, to force an input sample to always be loaded for the first output frame.
-    r.in_time_int = 1
-    r.in_time_frac = 0
-    return ok(r)
-}
-
-fn LinearResampler.advance(self: *LinearResampler) {
-    self.in_time_int += self.in_advance_int
-    self.in_time_frac += self.in_advance_frac
-    if self.in_time_frac >= self.sample_rate_out {
-        self.in_time_frac -= self.sample_rate_out
-        self.in_time_int += 1
-    }
-}
-
-fn LinearResampler.process_f32(self: *LinearResampler, frames_in: ?^u8, in_count: i64, frames_out: ?^u8, out_count: i64) -> (i64, i64) {
-    let fin = frames_in as ?^f32
-    let fout = frames_out as ?^f32
-    let x0 = x0_of(self) as ^f32
-    let x1 = x1_of(self) as ^f32
-    let ch = self.channels
-    let down = self.sample_rate_in > self.sample_rate_out
-    let filt = self.sample_rate_in != self.sample_rate_out
-    var done_in: i64 = 0
-    var done_out: i64 = 0
-    var pin: i64 = 0
-    var pout: i64 = 0
-    loop done_out < out_count {
-        // Load the buffers. Down-sampling runs every input sample through the filter.
-        loop self.in_time_int > 0 && in_count > done_in {
-            loop c in 0..ch {
-                x0[c] = x1[c]
-                if fin != null {
-                    x1[c] = fin[pin * ch + c]
-                } else {
-                    x1[c] = 0.0
-                }
-            }
-            if fin != null { pin += 1 }
-            if down && filt { lpf_frame(&self.lpf, self.lpf_order, &x1[0] as *u8) }
-            done_in += 1
-            self.in_time_int -= 1
+test "a tone read faster is a higher tone, and what is wrong with it is as far down as is said" {
+    let alloc = &mem.heap
+    let n = 48000
+    let (from, out) = (mem.alloc_array[f32](alloc, n * 2), mem.alloc_array[f32](alloc, n))
+    defer mem.free_array[f32](alloc, from, n * 2)
+    defer mem.free_array[f32](alloc, out, n)
+    loop i, points in [Points.Sixteen, Points.ThirtyTwo][..] {
+        var k = Kernels.new(alloc, points)
+        defer k.free(alloc)
+        let most = [-82.0, -100.0][i]
+        loop hz in [400.0, 2000.0, 6000.0, 12000.0, 16000.0][..] {
+            tone(from[0..n * 2], hz, 48000.0)
+            // Three semitones up, near enough for whole tones: 1.19.
+            var p = Place { at: REACH << 32, step: step_of(1.19) }
+            k.read(0, from, &p, out[0..n])
+            let (left, kept) = wrong(out[0..n], hz * 1.19, 48000.0)
+            assert(left < most && kept > -0.15)
         }
-        if self.in_time_int > 0 { break }
+    }
+}
 
-        // The frames are loaded: generate the next output frame.
-        if fout != null {
-            let a: f32 = (self.in_time_frac as f32) / (self.sample_rate_out as f32)
-            loop c in 0..ch {
-                let x = x0[c]
-                let y = x1[c]
-                let r0 = y - x
-                let r1 = r0 * a
-                fout[pout * ch + c] = x + r1
-            }
-            if !down && filt { lpf_frame(&self.lpf, self.lpf_order, &fout[pout * ch] as *u8) }
-            pout += 1
+test "going up, what is too high is left out" {
+    let alloc = &mem.heap
+    let n = 48000
+    let (from, out) = (mem.alloc_array[f32](alloc, n * 5), mem.alloc_array[f32](alloc, n))
+    defer mem.free_array[f32](alloc, from, n * 5)
+    defer mem.free_array[f32](alloc, out, n)
+    var k = Kernels.new(alloc, Points.Sixteen)
+    defer k.free(alloc)
+    loop ratio in [1.5, 2.0, 3.0, 4.0][..] {
+        let step = step_of(ratio)
+        let set = k.set_for(step)
+        // One that would be 30 kHz.
+        tone(from[0..n * 5], math.round(30000.0 / ratio), 48000.0)
+        var p = Place { at: REACH << 32, step }
+        k.read(set, from, &p, out[0..n])
+        var all = 0.0
+        loop i in 0..n { all += (out[i] * out[i]) as f64 }
+        assert(10.0 * math.log10(all / n as f64 * 2.0 + 1e-30) < -75.0)
+        // And one that is 5 kHz is kept.
+        tone(from[0..n * 5], math.round(5000.0 / ratio), 48000.0)
+        p = Place { at: REACH << 32, step }
+        k.read(set, from, &p, out[0..n])
+        let (left, kept) = wrong(out[0..n], math.round(5000.0 / ratio) * ratio, 48000.0)
+        assert(left < -80.0 && kept > -0.1)
+    }
+    assert(k.set_for(ONE) == 0 && k.set_for(0) == 0 && k.set_for(step_of(2.0)) == 3 && k.set_for(step_of(100.0)) == 6)
+}
+
+test "two rows, shorts, a turning step and a cut block all give the same" {
+    let alloc = &mem.heap
+    var a: [900]f32 = [0.0; 900]
+    var b: [900]f32 = [0.0; 900]
+    var s: [900]i16 = [0; 900]
+    loop i in 0..900 {
+        s[i] = ((i * 7919) % 20011 - 10000) as i16
+        a[i] = s[i] as f32 / 32768.0
+        b[i] = math.cos(i as f64 * 0.1) as f32
+    }
+    let (pa, pb, ps) = (a[..].ptr, b[..].ptr, s[..].ptr)
+    loop points in [Points.Sixteen, Points.ThirtyTwo][..] {
+        var k = Kernels.new(alloc, points)
+        defer k.free(alloc)
+        loop set in 0..SETS {
+            let start = Place { at: (REACH << 32) + 123456789, step: step_of(1.3), turn: 100000 }
+            var one: [256]f32 = [0.0; 256]
+            var two: [256]f32 = [0.0; 256]
+            var three: [256]f32 = [0.0; 256]
+            var (p, q, r, t) = (start, start, start, start)
+            k.read(set, pa, &p, one[..])
+            k.read(set, pa, &q, two[0..77])
+            k.read(set, pa, &q, two[77..])
+            assert(one == two && p == q)
+            k.read(set, ps, &t, two[..])
+            loop i in 0..256 { assert(math.abs(one[i] - two[i]) < 1e-6) }
+            k.read_two(set, pa, pb, &r, two[..], three[..])
+            assert(r == p)
+            loop i in 0..256 { assert(math.abs(one[i] - two[i]) < 1e-6) }
+            q = start
+            k.read(set, pb, &q, two[..])
+            loop i in 0..256 { assert(math.abs(three[i] - two[i]) < 1e-6) }
         }
-        done_out += 1
-        self.advance()
     }
-    return (done_in, done_out)
 }
 
-fn LinearResampler.process_s16(self: *LinearResampler, frames_in: ?^u8, in_count: i64, frames_out: ?^u8, out_count: i64) -> (i64, i64) {
-    let fin = frames_in as ?^i16
-    let fout = frames_out as ?^i16
-    let x0 = x0_of(self) as ^i16
-    let x1 = x1_of(self) as ^i16
-    let ch = self.channels
-    let down = self.sample_rate_in > self.sample_rate_out
-    let filt = self.sample_rate_in != self.sample_rate_out
-    var done_in: i64 = 0
-    var done_out: i64 = 0
-    var pin: i64 = 0
-    var pout: i64 = 0
-    loop done_out < out_count {
-        loop self.in_time_int > 0 && in_count > done_in {
-            loop c in 0..ch {
-                x0[c] = x1[c]
-                if fin != null {
-                    x1[c] = fin[pin * ch + c]
-                } else {
-                    x1[c] = 0
-                }
+test "from one rate to another a tone stays itself, in its place" {
+    let alloc = &mem.heap
+    loop pair in [(44100, 48000), (48000, 44100), (96000, 48000), (22050, 48000), (48000, 16000), (44100, 47999), (8000, 48000)][..] {
+        let (from, to) = pair
+        let x = mem.alloc_array[f32](alloc, from + 4000)[0..from + 4000]
+        defer mem.free_array[f32](alloc, x.ptr, x.len)
+        let top = 0.45 * math.min(from, to) as f64
+        loop hz in [100.0, math.round(top * 0.5), math.floor(top)][..] {
+            tone(x, hz, from as f64)
+            let y = whole(alloc, x, 1, from, to)
+            defer mem.free_array[f32](alloc, y.ptr, y.len)
+            // Past the beginning, where a tone that starts from nothing is no tone.
+            let skip = to / 100
+            var (worst, i) = (0.0, skip)
+            loop i < to {
+                worst = math.max(worst, math.abs(y[i] as f64 - math.sin(2.0 * math.PI * hz * i as f64 / to as f64)))
+                i += 1
             }
-            if fin != null { pin += 1 }
-            if down && filt { lpf_frame(&self.lpf, self.lpf_order, &x1[0] as *u8) }
-            done_in += 1
-            self.in_time_int -= 1
+            assert(worst < 1e-3)
         }
-        if self.in_time_int > 0 { break }
+    }
+}
 
-        if fout != null {
-            // 12-bit fixed point interpolation.
-            let a = (self.in_time_frac << 12) / self.sample_rate_out
-            loop c in 0..ch {
-                let x = x0[c] as i64
-                let y = x1[c] as i64
-                let b = x * ((1 << 12) - a)
-                let cc = y * a
-                fout[pout * ch + c] = ((b + cc) >> 12) as i16
+test "a converter gives the same however it is fed, and as many as it says" {
+    let alloc = &mem.heap
+    var x: [3000]f32 = [0.0; 3000]
+    loop i in 0..3000 { x[i] = math.sin(i as f64 * 0.37) as f32 }
+    loop w in [1, 2, 3][..] {
+        loop pair in [(44100, 48000), (48000, 32000), (48000, 47999)][..] {
+            let (from, to) = pair
+            let all = whole(alloc, x[..], w, from, to)
+            defer mem.free_array[f32](alloc, all.ptr, all.len)
+            var c = Converter.new(alloc, from, to, w)
+            defer c.free()
+            assert(all.len == c.frames(3000 / w) * w)
+            var (i, o, turn) = (0, 0, 0)
+            loop {
+                let give = math.min(3000 / w - i, turn * 37 % 101)
+                if i == 3000 / w { c.end() }
+                var out: [90]f32 = [0.0; 90]
+                let room = (turn * 13 % 29 + 1) * w
+                let (took, made) = c.run(x[i * w..(i + give) * w], out[0..room])
+                loop k in 0..made * w { assert(out[k] == all[o * w + k]) }
+                i += took
+                o += made
+                turn += 1
+                if c.over && made == 0 { break }
             }
-            if !down && filt { lpf_frame(&self.lpf, self.lpf_order, &fout[pout * ch] as *u8) }
-            pout += 1
+            assert(o * w == all.len)
         }
-        done_out += 1
-        self.advance()
     }
-    return (done_in, done_out)
-}
-
-/// Resample (`ma_linear_resampler_process_pcm_frames`). On entry `in_frames` is the
-/// number of input frames at `frames_in` and `out_frames` the number of output frames
-/// wanted; on return they are the input frames consumed and output frames produced.
-/// Fewer output frames than asked for means the input ran out. A null `frames_in` reads
-/// silence; a null `frames_out` seeks.
-up fn LinearResampler.process_pcm_frames(self: *LinearResampler, frames_in: ?^u8, in_frames: ?*i64, frames_out: ?^u8, out_frames: ?*i64) -> void ! core.AudioErr {
-    if in_frames == null || out_frames == null { return err(core.AudioErr.InvalidArgs) }
-    var r = (0, 0)
-    if self.fmt == core.Format.S16 {
-        r = self.process_s16(frames_in, in_frames.*, frames_out, out_frames.*)
-    } else {
-        r = self.process_f32(frames_in, in_frames.*, frames_out, out_frames.*)
-    }
-    in_frames.* = r.0
-    out_frames.* = r.1
-    return ok()
-}
-
-/// Change the rates, keeping the cached frames and filter history
-/// (`ma_linear_resampler_set_rate`).
-up fn LinearResampler.set_rate(self: *LinearResampler, sample_rate_in: i64, sample_rate_out: i64) -> void ! core.AudioErr {
-    return self.set_rate_internal(sample_rate_in, sample_rate_out)
-}
-
-/// Set the rate as `ratio` = in / out, at a resolution of a millionth
-/// (`ma_linear_resampler_set_rate_ratio`).
-up fn LinearResampler.set_rate_ratio(self: *LinearResampler, ratio: f32) -> void ! core.AudioErr {
-    if ratio <= 0.0 { return err(core.AudioErr.InvalidArgs) }
-    let n = (ratio * 1000000.0) as i64
-    if n == 0 { return err(core.AudioErr.InvalidArgs) }
-    return self.set_rate(n, 1000000)
-}
-
-/// Input latency in frames (`ma_linear_resampler_get_input_latency`).
-up fn LinearResampler.get_input_latency(self: *LinearResampler) -> i64 {
-    return 1 + self.lpf.get_latency()
-}
-
-up fn LinearResampler.get_output_latency(self: *LinearResampler) -> i64 {
-    return self.get_input_latency() * self.sample_rate_out / self.sample_rate_in
-}
-
-/// Input frames needed, beyond what is cached, to produce `output_frames` frames
-/// (`ma_linear_resampler_get_required_input_frame_count`).
-up fn LinearResampler.get_required_input_frame_count(self: *LinearResampler, output_frames: i64) -> i64 {
-    if output_frames == 0 { return 0 }
-    // Any whole input frames are consumed before the first output frame is generated.
-    var n = self.in_time_int
-    let rest = output_frames - 1
-    // The rest of the output frames can be calculated in constant time.
-    n += rest * self.in_advance_int
-    n += (self.in_time_frac + (rest * self.in_advance_frac)) / self.sample_rate_out
-    return n
-}
-
-/// Output frames that consuming `input_frames` frames produces
-/// (`ma_linear_resampler_get_expected_output_frame_count`).
-up fn LinearResampler.get_expected_output_frame_count(self: *LinearResampler, input_frames: i64) -> i64 {
-    // The preliminary count is exactly right or one too small; it is one too small when
-    // the input holds enough whole frames for one more.
-    var out = (input_frames * self.sample_rate_out) / self.sample_rate_in
-    let from_frac = (self.in_time_frac + out * self.in_advance_frac) / self.sample_rate_out
-    let prelim = (self.in_time_int + out * self.in_advance_int) + from_frac
-    if prelim <= input_frames { out += 1 }
-    return out
-}
-
-/// Clear the timer and every cached frame (`ma_linear_resampler_reset`).
-up fn LinearResampler.reset(self: *LinearResampler) {
-    // One, to force an input sample to always be loaded for the first output frame.
-    self.in_time_int = 1
-    self.in_time_frac = 0
-    let n = core.bytes_per_frame(self.fmt, self.channels) * 2
-    loop i in 0..n { x0_of(self)[i] = 0 }
-    self.lpf.clear_cache()
-}
-
-// ---------------------------------------------------------------------------------
-// The resampler (`ma_resampler`): the linear backend behind miniaudio's backend
-// interface.
-
-/// `ma_resample_algorithm`. Only the built-in linear one exists here.
-up type ResampleAlgorithm = | Linear
-
-/// `ma_resampler_config`. `format` must be `F32` or `S16`.
-up type ResamplerConfig = {
-    format: core.Format,
-    channels: i64,
-    sample_rate_in: i64,
-    sample_rate_out: i64,
-    algorithm: ResampleAlgorithm = ResampleAlgorithm.Linear,
-    /// `linear.lpfOrder`.
-    lpf_order: i64 = 4,
-}
-
-up fn ResamplerConfig.init(format: core.Format, channels: i64, sample_rate_in: i64, sample_rate_out: i64, algorithm: ResampleAlgorithm) -> ResamplerConfig {
-    return ResamplerConfig {
-        format: format,
-        channels: channels,
-        sample_rate_in: sample_rate_in,
-        sample_rate_out: sample_rate_out,
-        algorithm: algorithm,
-        lpf_order: DEFAULT_RESAMPLER_LPF_ORDER,
-    }
-}
-
-/// `ma_resampler`. `sample_rate_in` and `sample_rate_out` are the rates as given, not
-/// divided by their greatest common factor (`linear` keeps those).
-up type Resampler = {
-    format: core.Format,
-    channels: i64,
-    sample_rate_in: i64,
-    sample_rate_out: i64,
-    linear: LinearResampler,
-}
-
-/// A resampler for `cfg`, its memory from `alloc`.
-up fn Resampler.init(alloc: mem.Allocator, cfg: *ResamplerConfig) -> Resampler ! core.AudioErr {
-    var lc = LinearResamplerConfig.init(cfg.format, cfg.channels, cfg.sample_rate_in, cfg.sample_rate_out)
-    lc.lpf_order = cfg.lpf_order
-    let lin = try LinearResampler.init(alloc, &lc)
-    return ok(Resampler {
-        format: cfg.format,
-        channels: cfg.channels,
-        sample_rate_in: cfg.sample_rate_in,
-        sample_rate_out: cfg.sample_rate_out,
-        linear: lin,
-    })
-}
-
-up fn Resampler.free(self: *Resampler) {
-    self.linear.free()
-}
-
-/// `ma_resampler_process_pcm_frames`; counts as for `LinearResampler.process_pcm_frames`.
-up fn Resampler.process_pcm_frames(self: *Resampler, frames_in: ?^u8, in_frames: *i64, frames_out: ?^u8, out_frames: *i64) -> void ! core.AudioErr {
-    return self.linear.process_pcm_frames(frames_in, in_frames, frames_out, out_frames)
-}
-
-up fn Resampler.set_rate(self: *Resampler, sample_rate_in: i64, sample_rate_out: i64) -> void ! core.AudioErr {
-    if sample_rate_in <= 0 || sample_rate_out <= 0 { return err(core.AudioErr.InvalidArgs) }
-    try self.linear.set_rate(sample_rate_in, sample_rate_out)
-    self.sample_rate_in = sample_rate_in
-    self.sample_rate_out = sample_rate_out
-    return ok()
-}
-
-/// Set the rate as `ratio` = in / out, at a resolution of a thousandth
-/// (`ma_resampler_set_rate_ratio`).
-up fn Resampler.set_rate_ratio(self: *Resampler, ratio: f32) -> void ! core.AudioErr {
-    if ratio <= 0.0 { return err(core.AudioErr.InvalidArgs) }
-    let n = (ratio * 1000.0) as i64
-    if n == 0 { return err(core.AudioErr.InvalidArgs) }
-    return self.set_rate(n, 1000)
-}
-
-up fn Resampler.get_input_latency(self: *Resampler) -> i64 {
-    return self.linear.get_input_latency()
-}
-
-up fn Resampler.get_output_latency(self: *Resampler) -> i64 {
-    return self.linear.get_output_latency()
-}
-
-up fn Resampler.get_required_input_frame_count(self: *Resampler, output_frames: i64) -> i64 {
-    return self.linear.get_required_input_frame_count(output_frames)
-}
-
-up fn Resampler.get_expected_output_frame_count(self: *Resampler, input_frames: i64) -> i64 {
-    return self.linear.get_expected_output_frame_count(input_frames)
-}
-
-up fn Resampler.reset(self: *Resampler) {
-    self.linear.reset()
 }

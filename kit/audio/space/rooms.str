@@ -1,0 +1,907 @@
+//! Rooms, the doors between them, and the walls about who listens.
+//!
+//!     let r = try rooms.new(m, rooms.Setup { })
+//!     let hall = try r.add(rooms.Room { bus: hall_bus, wet: 0.3 })            // a bus with a reverb on it
+//!     let yard = try r.add(rooms.Room { })
+//!     let gate = try r.door(hall, yard, rooms.Door { at: [4.0, 1.2, 0.0], half: [0.1, 1.2, 0.8] })
+//!     m.play(&bell, mixer.Play { place: space.Place { at: up_there, room: hall } })
+//!
+//!     m.listen(space.Listener { at: head, ahead: looks, above: up, room: yard })      // every frame of the game
+//!     r.open(gate, 0.4)
+//!     let asked = r.asks(8)
+//!     loop i in 0..asked.len { asked[i].blocked = world.hits(asked[i].from, asked[i].to) }
+//!     r.look()
+//!
+//! What sounds in another room is heard from the door that it comes through, from as far away as the whole way is long, and the
+//! duller the more it bends. Its room answers it, and is heard through that door too; and so does the room one is in.
+//!
+//! It knows nothing of the world's walls and imports nothing that does. It asks: for the voices that are heard, those first
+//! that were not asked for longest, what lies between. Whoever knows answers, exactly or roughly, all or some. Without answers
+//! nothing is between.
+//!
+//! All of it is for one thread, the one that plays. Where several listen, rooms and doors go by the first.
+
+use std.math
+use std.mem
+use std.vec
+use kit.audio.block
+use kit.audio.delay
+use kit.audio.filter
+use kit.audio.fx.reverb
+use kit.audio.mixer
+use kit.audio.param
+use kit.audio.sound
+use kit.audio.space
+use kit.math.quat
+test use std.testing
+
+up type Setup = {
+    /// What a wall leaves of what is behind it, where no way by doors is louder.
+    walls: space.Muffle = space.Muffle { gain: 0.2, high: 0.03, send: 0.15 },
+    /// Over how many seconds an answer, a door or another way is gone to.
+    over: f64 = 0.1,
+    /// How many voices are thrown back by the walls near who listens, the loudest: up to 8. Each of them costs about as much as
+    /// six voices, so it is 0 unless asked for.
+    echoes: i64 = 0,
+    /// How far such a wall may be, and which bus its echoes go into: `null` is `main`.
+    reach: f32 = 30.0,
+    into: ?*mixer.Bus = null,
+}
+up type Room = {
+    /// The bus with its reverb, that takes what is sent to it, and how much is. The rooms put an effect at its end, for the
+    /// doors it is heard through; it stays the caller's, and must outlive them.
+    bus: ?*mixer.Bus = null,
+    wet: f32 = 0.3,
+}
+/// An opening between two rooms: a box about `at`, as thick as the wall. Standing in it, one hears both rooms.
+up type Door = {
+    at: [3]f32,
+    /// How far it goes from there along each of its own axes, and how it is turned.
+    half: [3]f32,
+    turn: quat.Quat[f32] = quat.Quat[f32] { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+    /// 0.0 is shut, 1.0 open.
+    open: f32 = 1.0,
+    /// What it leaves when it is shut.
+    shut: space.Muffle = space.Muffle { gain: 0.3, high: 0.06, send: 0.2 },
+}
+/// The number of a door, by which it is opened and shut.
+up type Gate = distinct i32
+
+/// Something the rooms would like to know.
+up type Question = {
+    /// What lies between these two?
+    from: [3]f32,
+    to: [3]f32,
+    /// The answer for a voice: 0.0 nothing, 1.0 it is quite hidden. Half a corner is 0.5; several lines may be tried and their
+    /// mean given.
+    blocked: f32 = 0.0,
+    /// Whether it is a wall that is asked for. Then the answer is whether there is one, where, which way it faces, and how much
+    /// it gives back: all, and what of the high tones.
+    wall: bool = false,
+    hit: bool = false,
+    at: [3]f32 = [0.0; 3],
+    facing: [3]f32 = [0.0; 3],
+    gives: f32 = 0.7,
+    high: f32 = 0.7,
+    // Whose it is.
+    about: i64 = 0,
+    voice: mixer.Voice = 0 as mixer.Voice,
+}
+
+// ---------------------------------------------------------------------------
+// The end of a room's bus: all around for who is in it, from its door for who is not
+
+type Heard = { around: f32 = 1.0, there: [block.CHANNELS]f32 = [0.0; block.CHANNELS], high: f32 = 1.0 }
+type Portal = {
+    alloc: mem.Allocator,
+    dial: param.Dial[Heard],
+    was: Heard,
+    low: i64,
+    one: block.Block,
+    dull: filter.Filter,
+    fresh: bool,
+}
+fn Portal.new(alloc: mem.Allocator, how: Heard) -> *Portal {
+    let p = mem.create[Portal](alloc)
+    p.* = Portal { alloc, dial: param.Dial.at(how), was: how, low: -1, one: block.Block.new(alloc, block.MONO, 48000), dull: filter.Filter { }, fresh: true }
+    return p
+}
+fn Portal.prepare(p: *Portal, rate: i64, layout: block.Layout) -> void ! block.Err {
+    p.one.rate = rate
+    let low = layout.channel(block.LOW)
+    p.low = if low != null && layout.channels > 1 { low } else { -1 }
+    return ok()
+}
+fn Portal.run(p: *Portal, b: *block.Block, key: ?*block.Block) {
+    let _ = p.dial.next(b.frames as f64 / b.rate as f64)
+    let to = &p.dial.now
+    if p.fresh { p.was = to.* }
+    p.fresh = false
+    let (w, n) = (b.layout.channels, b.frames)
+    var any = false
+    loop c in 0..w { if p.was.there[c] != 0.0 || to.there[c] != 0.0 { any = true } }
+    if any {
+        // All of it as one, from there.
+        p.one.frames = n
+        p.one.clear()
+        let part = 1.0 / math.sqrt((if p.low >= 0 { w - 1 } else { w }) as f32)
+        loop c in 0..w { if c != p.low { block.add(p.one.row(0), b.look(c), part, part) } }
+        if to.high < 0.99 || p.was.high < 0.99 { p.dull.run(&p.one, filter.Band { shape: filter.Shape.LowPass, hz: math.min(space.dull(to.high), b.rate as f32 * 0.45) }) }
+    }
+    b.scale(p.was.around, to.around)
+    if any { loop c in 0..w { if p.was.there[c] != 0.0 || to.there[c] != 0.0 { block.add(b.row(c), p.one.look(0), p.was.there[c], to.there[c]) } } }
+    p.was = to.*
+}
+fn Portal.latency(p: *Portal) -> i64 { return 0 }
+fn Portal.tail(p: *Portal) -> f64 { return 0.01 }
+fn Portal.clear(p: *Portal) {
+    p.dull.reset()
+    p.fresh = true
+}
+fn Portal.free(p: *Portal) {
+    p.one.free(p.alloc)
+    mem.destroy(p.alloc, p)
+}
+
+// ---------------------------------------------------------------------------
+// One voice thrown back by up to six walls
+
+let WALLS = 6
+type Tap = { gains: [block.CHANNELS]f32 = [0.0; block.CHANNELS], late: f32 = 0.0, high: f32 = 1.0 }
+type Taps = { taps: [WALLS]Tap = [Tap { }; WALLS] }
+type Thrower = {
+    alloc: mem.Allocator,
+    dial: param.Dial[Taps],
+    now: Taps,
+    left: i64,
+    line: delay.Line,
+    longest: f64,
+    lows: [WALLS]filter.OnePole,
+    rate: i64,
+    fresh: bool,
+}
+fn Thrower.new(alloc: mem.Allocator, longest: f64) -> *Thrower {
+    let t = mem.create[Thrower](alloc)
+    t.* = Thrower { alloc, dial: param.Dial.at(Taps { }), now: Taps { }, left: 0, line: delay.Line.new(alloc, 1), longest, lows: [filter.OnePole { }; WALLS], rate: 48000, fresh: true }
+    return t
+}
+fn Thrower.prepare(t: *Thrower, rate: i64, layout: block.Layout) -> void ! block.Err {
+    t.line.free()
+    t.line = delay.Line.new(t.alloc, (t.longest * rate as f64) as i64 + 16)
+    t.rate = rate
+    return ok()
+}
+fn Thrower.run(t: *Thrower, b: *block.Block, key: ?*block.Block) {
+    let (n, w) = (b.frames, b.layout.channels)
+    t.line.write(b.look(0))
+    b.clear()
+    // It is told sixty times a second, and goes from one to the next in as long.
+    if t.dial.next(n as f64 / t.rate as f64) { t.left = if t.fresh { 0 } else { t.rate / 50 } }
+    let to = &t.dial.now
+    let part = if t.left <= n { 1.0 as f32 } else { n as f32 / t.left as f32 }
+    t.left = math.max(t.left - n, 0)
+    t.fresh = false
+    loop i in 0..WALLS {
+        let (x, y) = (&t.now.taps[i], &to.taps[i])
+        let was = x.*
+        // One that was silent does not come from where another was.
+        var loud: f32 = 0.0
+        loop c in 0..w { loud += was.gains[c] }
+        x.late = if loud == 0.0 { y.late } else { was.late + (y.late - was.late) * part }
+        x.high = was.high + (y.high - was.high) * part
+        x.gains = was.gains + (y.gains - was.gains) * part
+        var next: f32 = 0.0
+        loop c in 0..w { next += x.gains[c] }
+        if loud == 0.0 && next == 0.0 { continue }
+        var row: [block.FRAMES]f32 = [0.0; block.FRAMES]
+        t.line.read(row[0..n], (if loud == 0.0 { x.late } else { was.late }) as f64 * t.rate as f64, x.late as f64 * t.rate as f64, delay.Between.Four)
+        // One pole that leaves as much of 5 kHz.
+        let h = math.clamp(x.high as f64, 0.01, 0.999)
+        let by = filter.part_of(math.sqrt(1.0 / (h * h) - 1.0) / (math.TAU * 5000.0), 1.0 / t.rate as f64)
+        var low = t.lows[i]
+        loop k in 0..n { row[k] = low.next(row[k], by) }
+        t.lows[i] = low
+        loop c in 0..w { if was.gains[c] != 0.0 || x.gains[c] != 0.0 { block.add(b.row(c), row[0..n], was.gains[c], x.gains[c]) } }
+    }
+}
+fn Thrower.latency(t: *Thrower) -> i64 { return 0 }
+fn Thrower.tail(t: *Thrower) -> f64 { return t.longest + 0.01 }
+fn Thrower.clear(t: *Thrower) {
+    t.line.clear()
+    t.lows = [filter.OnePole { }; WALLS]
+    t.fresh = true
+}
+fn Thrower.free(t: *Thrower) {
+    t.line.free()
+    mem.destroy(t.alloc, t)
+}
+
+// ---------------------------------------------------------------------------
+// The rooms
+
+type Place = { room: Room, portal: ?*Portal, was: Heard }
+type Opening = { a: space.Room, b: space.Room, door: Door }
+// How one gets from who listens into a room by a door: how far, by which door first, from where the last piece came, and what
+// is lost on the way.
+type Reach = { far: f32, cost: f32, first: i64, came: [3]f32, lost: space.Muffle, known: bool, done: bool }
+// What is known of a voice, by its number in the mixer.
+type Known = {
+    voice: mixer.Voice = 0 as mixer.Voice,
+    blocked: f32 = 0.0,
+    asked: i64 = 0,
+    // What the mixer was told last.
+    by: [3]f32 = [0.0; 3],
+    lost: space.Muffle = space.Muffle { },
+    own: ?*mixer.Bus = null,
+    here: ?*mixer.Bus = null,
+    wet: [2]f32 = [0.0; 2],
+    echo: i64 = -1,
+}
+type Wall = { hit: bool = false, at: [3]f32 = [0.0; 3], facing: [3]f32 = [0.0; 3], gives: f32 = 0.0, high: f32 = 0.0, asked: i64 = 0 }
+type Echo = { bus: *mixer.Bus, thrower: *Thrower, voice: mixer.Voice }
+let ECHOES = 8
+
+up type Rooms = {
+    m: *mixer.Mixer,
+    how: Setup,
+    rooms: vec.Vec[Place],
+    doors: vec.Vec[Opening],
+    ways: vec.Vec[Reach],
+    known: vec.Vec[Known],
+    questions: vec.Vec[Question],
+    walls: [WALLS]Wall,
+    echoes: vec.Vec[Echo],
+    turn: i64,
+}
+
+/// Voices stay where they were last heard from, and the rooms' buses are heard all around again.
+up fn Rooms.free(r: *Rooms) {
+    loop p in r.rooms.slice() {
+        let (b, x) = (p.room.bus, p.portal)
+        if b != null && x != null { b.remove(x) }
+    }
+    loop e in r.echoes.slice() { r.m.drop(e.bus) }
+    let alloc = r.m.alloc
+    r.rooms.free()
+    r.doors.free()
+    r.ways.free()
+    r.known.free()
+    r.questions.free()
+    r.echoes.free()
+    mem.destroy(alloc, r)
+}
+/// Rooms for this mixer, whose memory they take. The mixer must outlive them.
+up fn new(m: *mixer.Mixer, how: Setup) -> *Rooms ! block.Err {
+    let r = mem.create[Rooms](m.alloc)
+    r.* = Rooms {
+        m, how, rooms: vec.Vec.new[Place](m.alloc), doors: vec.Vec.new[Opening](m.alloc), ways: vec.Vec.new[Reach](m.alloc),
+        known: vec.Vec.new[Known](m.alloc), questions: vec.Vec.new[Question](m.alloc), walls: [Wall { }; WALLS], echoes: vec.Vec.new[Echo](m.alloc), turn: 1,
+    }
+    loop i in 0..math.clamp(how.echoes, 0, ECHOES) {
+        let b = m.bus("echoes", how.into) catch |e| {
+            r.free()
+            return err(e)
+        }
+        // To the wall and back, and that at the slowest.
+        let t = Thrower.new(m.alloc, 2.0 * how.reach as f64 / (m.axes.metre * 343.0) + 0.02)
+        b.plain(true)
+        b.insert(t, -1) catch |e| {
+            r.free()
+            return err(e)
+        }
+        r.echoes.push(Echo { bus: b, thrower: t, voice: mixer.NONE })
+    }
+    return ok(r)
+}
+
+/// A room more. `Err.Refused` if the bus is another room's.
+up fn Rooms.add(r: *Rooms, how: Room) -> space.Room ! block.Err {
+    let b = how.bus
+    var portal: ?*Portal = null
+    if b != null {
+        loop p in r.rooms.slice() {
+            let other = p.room.bus
+            if other != null && other == b { return err(block.Err.Refused) }
+        }
+        let p = Portal.new(r.m.alloc, Heard { })
+        try b.insert(p, -1)
+        portal = p
+    }
+    r.rooms.push(Place { room: how, portal, was: Heard { } })
+    return ok(r.rooms.len as i32 as space.Room)
+}
+fn Rooms.at(r: *Rooms, room: space.Room) -> ?*Place {
+    let i = room as i32 as i64 - 1
+    return if i >= 0 && i < r.rooms.len { &r.rooms.slice()[i] } else { null }
+}
+/// How much of what sounds in a room its reverb gets.
+up fn Rooms.wet(r: *Rooms, room: space.Room, to: f32) {
+    let p = r.at(room)
+    if p != null { p.room.wet = to }
+}
+/// `Err.Refused` if one of the two is no room, or both are the same.
+up fn Rooms.door(r: *Rooms, a: space.Room, b: space.Room, how: Door) -> Gate ! block.Err {
+    if a == b || r.at(a) == null || r.at(b) == null { return err(block.Err.Refused) }
+    r.doors.push(Opening { a, b, door: how })
+    return ok((r.doors.len - 1) as i32 as Gate)
+}
+/// How far a door is open, from 0.0 to 1.0.
+up fn Rooms.open(r: *Rooms, door: Gate, to: f32) {
+    let i = door as i32 as i64
+    if i >= 0 && i < r.doors.len { r.doors.slice()[i].door.open = math.clamp(to, 0.0, 1.0) }
+}
+/// Another place for a door: of a ship, a lift.
+up fn Rooms.move_door(r: *Rooms, door: Gate, at: [3]f32, turn: quat.Quat[f32]) {
+    let i = door as i32 as i64
+    if i < 0 || i >= r.doors.len { return }
+    let d = &r.doors.slice()[i].door
+    d.at = at
+    d.turn = turn
+}
+
+fn both(a: space.Muffle, b: space.Muffle) -> space.Muffle { return space.Muffle { gain: a.gain * b.gain, high: a.high * b.high, send: a.send * b.send } }
+fn between(a: space.Muffle, b: space.Muffle, t: f32) -> space.Muffle {
+    return space.Muffle { gain: a.gain + (b.gain - a.gain) * t, high: a.high + (b.high - a.high) * t, send: a.send + (b.send - a.send) * t }
+}
+// A narrow gap lets much more through than its part of the door.
+fn Door.leaves(d: *Door) -> space.Muffle { return between(d.shut, space.Muffle { }, math.sqrt(math.clamp(d.open, 0.0, 1.0))) }
+// What goes round a corner: hidden as far as it bends, up to three quarters of a right angle twice over.
+fn bent(a: [3]f32, b: [3]f32) -> space.Muffle {
+    let n = math.norm(a) * math.norm(b)
+    if !(n > 1e-9) { return space.Muffle { } }
+    return space.around(math.acos(math.clamp(math.dot(a, b) / n, -1.0, 1.0)) / 2.3561945)
+}
+// Where the shortest way from one to the other goes through it: the place in it that is nearest to the line between them.
+fn Door.crossed(d: *Door, a: [3]f32, b: [3]f32) -> [3]f32 {
+    // As the door sees it: about its middle, along its axes.
+    let to = d.turn.conj()
+    let from = to.rotate(a - d.at)
+    let line = to.rotate(b - a)
+    let long = 1.0 / math.max(math.dot(line, line), 1e-9)
+    var q: [3]f32 = [0.0; 3]
+    loop i in 0..6 { q = math.clamp(from + line * math.clamp(math.dot(q - from, line) * long, 0.0, 1.0), -d.half, d.half) }
+    return d.at + d.turn.rotate(q)
+}
+
+// The ways from who listens into all rooms: the shortest, where a shut door counts as a detour.
+fn Rooms.walk(r: *Rooms, from: *space.Listener) {
+    let doors = r.doors.slice()
+    r.ways.len = 0
+    loop o in doors {
+        loop side in 0..2 {
+            let inner = if side == 0 { o.a } else { o.b }
+            // From that side to the other, that is.
+            let way = o.door.at - from.at
+            let far = math.norm(way)
+            let first = inner == from.room
+            r.ways.push(Reach {
+                far, cost: far + (1.0 - o.door.open) * 10.0 * r.m.axes.metre as f32, first: r.ways.len / 2, came: way, lost: o.door.leaves(), known: first, done: false,
+            })
+        }
+    }
+    let ways = r.ways.slice()
+    loop {
+        var at = -1
+        loop i in 0..ways.len { if ways[i].known && !ways[i].done && (at < 0 || ways[i].cost < ways[at].cost) { at = i } }
+        if at < 0 { return }
+        let w = &ways[at]
+        w.done = true
+        let here = doors[at / 2]
+        let room = if at % 2 == 0 { here.b } else { here.a }
+        if room == from.room { continue }
+        loop k in 0..ways.len {
+            let o = doors[k / 2]
+            if k / 2 == at / 2 || (if k % 2 == 0 { o.a } else { o.b }) != room || ways[k].done { continue }
+            let step = o.door.at - here.door.at
+            let far = math.norm(step)
+            let cost = w.cost + far + (1.0 - o.door.open) * 10.0 * r.m.axes.metre as f32
+            if ways[k].known && ways[k].cost <= cost { continue }
+            ways[k] = Reach { far: w.far + far, cost, first: w.first, came: step, lost: both(both(w.lost, o.door.leaves()), bent(w.came, step)), known: true, done: false }
+        }
+    }
+}
+// The best of the ways into a room, to a place in it.
+fn Rooms.way_into(r: *Rooms, room: space.Room, at: ?[3]f32) -> i64 {
+    var (best, least) = (-1, 1e30 as f32)
+    let (ways, doors) = (r.ways.slice(), r.doors.slice())
+    loop i in 0..ways.len {
+        let (w, o) = (&ways[i], &doors[i / 2])
+        if (if i % 2 == 0 { o.b } else { o.a }) != room || !w.known { continue }
+        let cost = w.cost + (if at != null { math.norm(at - o.door.at) } else { 0.0 as f32 })
+        if cost < least {
+            least = cost
+            best = i
+        }
+    }
+    return best
+}
+
+// From where something in another room is heard, as a place beside its own, and what is lost.
+fn Rooms.detour(r: *Rooms, from: *space.Listener, p: *space.Place) -> ([3]f32, space.Muffle) {
+    let straight = math.max(math.norm(p.at - from.at), 1e-3)
+    let none: [3]f32 = [0.0; 3]
+    let i = r.way_into(p.room, p.at)
+    if i < 0 { return (none, r.how.walls) }
+    let w = &r.ways.slice()[i]
+    let (last, first) = (&r.doors.slice()[i / 2].door, &r.doors.slice()[w.first].door)
+    var (far, lost, q) = (0.0 as f32, w.lost, none)
+    if w.first == i / 2 {
+        q = last.crossed(from.at, p.at)
+        far = math.norm(q - from.at) + math.norm(p.at - q)
+        lost = both(lost, bent(q - from.at, p.at - q))
+    } else {
+        q = first.crossed(from.at, last.at)
+        far = w.far - math.norm(first.at - from.at) + math.norm(q - from.at) + math.norm(p.at - last.at)
+        lost = both(lost, bent(w.came, p.at - last.at))
+    }
+    if lost.gain / math.max(far, 1e-3) < r.how.walls.gain / straight { return (none, r.how.walls) }
+    // Near the opening its own direction says ever less, and that of the sound itself ever more.
+    let near = math.norm(q - from.at)
+    let t = math.clamp(near / (0.5 * r.m.axes.metre as f32), 0.0, 1.0)
+    let ahead = (if near > 1e-4 { (q - from.at) * (t / near) } else { none }) + (p.at - from.at) * ((1.0 - t) / straight)
+    let n = math.norm(ahead)
+    if !(n > 1e-4) { return (none, lost) }
+    return (from.at + ahead * (far / n) - p.at, lost)
+}
+
+fn same(a: space.Muffle, b: space.Muffle) -> bool {
+    return math.abs(a.gain - b.gain) < 0.002 && math.abs(a.high - b.high) < 0.002 && math.abs(a.send - b.send) < 0.002
+}
+
+// So much of a voice into the bus of a room, if that is not so already. `which` is for its own room or for the one one is in.
+fn Rooms.give(r: *Rooms, k: *Known, which: i64, to: ?*mixer.Bus, wet: f32, over: f64) {
+    let was = if which == 0 { k.own } else { k.here }
+    if was != null && (to == null || to != was) {
+        let _ = r.m.send(k.voice, was, 0.0, over)
+        k.wet[which] = 0.0
+    }
+    if which == 0 { k.own = to } else { k.here = to }
+    if to == null || math.abs(wet - k.wet[which]) < 0.002 { return }
+    k.wet[which] = wet
+    let _ = r.m.send(k.voice, to, wet, over)
+}
+
+// How a room's own bus is heard from here.
+fn Rooms.seen_from(r: *Rooms, s: *space.Space, from: *space.Listener, room: space.Room) -> Heard {
+    if from.room == space.NOWHERE || room == from.room { return Heard { } }
+    var h = Heard { around: 0.0 }
+    let i = r.way_into(room, null)
+    if i < 0 { return h }
+    let w = r.ways.slice()[i]
+    let d = &r.doors.slice()[w.first].door
+    let (gains, near) = s.toward(&space.Place { at: d.at, shape: space.Shape.Box(space.Box { half: d.half, turn: d.turn }) })
+    // An opening as large as this one is all there is of the room close by, and a point from afar.
+    let wide = math.norm(d.half)
+    let far = near + w.far - math.norm(d.at - from.at)
+    let gain = w.lost.gain * wide / (wide + math.max(far, 0.0))
+    h.there = gains * gain
+    h.high = w.lost.high
+    return h
+}
+
+// The loudest voices that are in the open, or in the room one is in, each with an echo that is free.
+fn Rooms.throw(r: *Rooms, s: *space.Space, from: *space.Listener, loud: *[ECHOES]mixer.InPlace, many: i64) {
+    let echoes = r.echoes.slice()
+    loop i in 0..echoes.len {
+        var stays = false
+        loop k in 0..many { if loud[k].voice == echoes[i].voice { stays = true } }
+        if !stays && echoes[i].voice != mixer.NONE {
+            let _ = r.m.send(echoes[i].voice, echoes[i].bus, 0.0, 0.05)
+            echoes[i].voice = mixer.NONE
+        }
+    }
+    loop k in 0..many {
+        var at = -1
+        loop i in 0..echoes.len { if echoes[i].voice == loud[k].voice { at = i } }
+        if at < 0 {
+            loop i in 0..echoes.len { if at < 0 && echoes[i].voice == mixer.NONE { at = i } }
+            if at < 0 || !r.m.send(loud[k].voice, echoes[at].bus, 1.0, if loud[k].fresh { 0.0 } else { 0.05 }) { continue }
+            echoes[at].voice = loud[k].voice
+        }
+        let p = &loud[k].place
+        let straight = math.norm(p.at - from.at)
+        var taps = Taps { }
+        loop i, w in r.walls[..] {
+            if !w.hit { continue }
+            // A wall throws back what is on the same side as who listens.
+            let (mine, theirs) = (math.dot(from.at - w.at, w.facing), math.dot(p.at - w.at, w.facing))
+            if mine * theirs <= 0.0 { continue }
+            var image = p.*
+            image.at = p.at - w.facing * (2.0 * theirs)
+            image.ahead = p.ahead - w.facing * (2.0 * math.dot(p.ahead, w.facing))
+            let (gain, high) = s.falls(&image)
+            let (gains, _) = s.toward(&image)
+            let longer = math.norm(image.at - from.at) - straight
+            taps.taps[i] = Tap { gains: gains * (gain * w.gives * 1.41421356), late: math.max(longer, 0.0) / (343.0 * r.m.axes.metre as f32), high: high * w.high }
+        }
+        echoes[at].thrower.dial.set(taps, 0.0)
+    }
+}
+
+// Takes the answers of the last questions.
+fn Rooms.settle(r: *Rooms) {
+    loop q in r.questions.slice() {
+        if q.wall {
+            let w = &r.walls[q.about]
+            let n = math.norm(q.facing)
+            w.hit = q.hit && n > 0.0
+            if !w.hit { continue }
+            w.at = q.at
+            w.facing = q.facing * (1.0 / n)
+            w.gives = math.clamp(q.gives, 0.0, 1.0)
+            w.high = math.clamp(q.high, 0.0, 1.0)
+            continue
+        }
+        let k = &r.known.slice()[q.about]
+        if k.voice == q.voice { k.blocked = math.clamp(q.blocked, 0.0, 1.0) }
+    }
+    r.questions.len = 0
+}
+/// Once a frame of the game, after the voices and who listens have their places: works out from where all is heard, and tells
+/// the mixer what has changed.
+up fn Rooms.look(r: *Rooms) {
+    let m = r.m
+    r.settle()
+    m.begin(0.0)
+    defer m.go()
+    r.turn += 1
+    var s = m.space()
+    let from = s.first()
+    r.walk(&from)
+    let here = r.at(from.room)
+    var loud: [ECHOES]mixer.InPlace = [mixer.InPlace { voice: mixer.NONE, place: space.Place { }, weight: 0.0, heard: false, fresh: false }; ECHOES]
+    var (many, at) = (0, 0)
+    loop {
+        let found = m.next_placed(&at)
+        if found == null { break }
+        var p = found.place
+        if p.follows { continue }
+        let i = (found.voice as u64 & 0xFFFFF) as i64 - 1
+        loop r.known.len <= i { r.known.push(Known { }) }
+        let over = if found.fresh { 0.0 } else { r.how.over }
+        let k = &r.known.slice()[i]
+        if k.voice != found.voice { k.* = Known { voice: found.voice } }
+
+        let elsewhere = p.room != from.room && p.room != space.NOWHERE && from.room != space.NOWHERE
+        var (by, lost) = ([0.0 as f32; 3], space.Muffle { })
+        if elsewhere {
+            let (b, l) = r.detour(&from, &p)
+            by = b
+            lost = l
+        }
+        let own = r.at(p.room)
+        if own != null { r.give(k, 0, own.room.bus, own.room.wet, over) }
+        // The room one is in hears what comes in by the door.
+        if elsewhere && here != null { r.give(k, 1, here.room.bus, here.room.wet * lost.gain, over) } else { r.give(k, 1, null, 0.0, over) }
+        lost.send = 1.0
+        lost = both(lost, space.around(k.blocked))
+        if !same(lost, k.lost) || math.norm(by - k.by) > 0.001 * m.axes.metre as f32 {
+            k.lost = lost
+            k.by = by
+            let _ = m.detour(k.voice, by, lost, over)
+        }
+
+        if elsewhere || !found.heard || r.echoes.len == 0 { continue }
+        // The loudest so far, in order.
+        var j = math.min(many, r.echoes.len - 1)
+        if many == r.echoes.len && loud[j].weight >= found.weight { continue }
+        loop j > 0 && loud[j - 1].weight < found.weight {
+            loud[j] = loud[j - 1]
+            j -= 1
+        }
+        loud[j] = found
+        many = math.min(many + 1, r.echoes.len)
+    }
+    loop i in 0..r.rooms.len {
+        let p = &r.rooms.slice()[i]
+        let portal = p.portal
+        if portal == null { continue }
+        let h = r.seen_from(&s, &from, (i + 1) as i32 as space.Room)
+        if h == p.was { continue }
+        p.was = h
+        portal.dial.set(h, 0.05)
+    }
+    if r.echoes.len > 0 { r.throw(&s, &from, &loud, many) }
+}
+
+/// What the rooms would like to know, at most so many questions: first what was not asked for longest. The answers are written
+/// into them, and hold from the next `look` on. The list is the rooms' and is made anew by the next call.
+up fn Rooms.asks(r: *Rooms, most: i64) -> []Question {
+    r.settle()
+    r.questions.len = 0
+    if most <= 0 { return r.questions.slice() }
+    let m = r.m
+    var s = m.space()
+    let from = s.first()
+    m.begin(0.0)
+    defer m.go()
+    // One wall in each turn, if they are wanted.
+    if r.echoes.len > 0 {
+        var w = 0
+        loop i in 0..WALLS { if r.walls[i].asked < r.walls[w].asked { w = i } }
+        r.walls[w].asked = r.turn
+        let ways = [m.axes.ahead, m.axes.right, m.axes.above]
+        let way = ways[w % 3].unit[f32]() * (if w < 3 { 1.0 as f32 } else { -1.0 })
+        r.questions.push(Question { from: from.at, to: from.at + way * r.how.reach, wall: true, about: w })
+    }
+    var at = 0
+    loop {
+        let found = m.next_placed(&at)
+        if found == null { break }
+        let p = found.place
+        if !found.heard || p.follows { continue }
+        let i = (found.voice as u64 & 0xFFFFF) as i64 - 1
+        if i >= r.known.len || r.known.slice()[i].voice != found.voice { continue }
+        let k = &r.known.slice()[i]
+        // As far as one sees: up to the thing itself, or up to the door.
+        let q = Question { from: from.at, to: p.at + k.by, about: i, voice: found.voice, blocked: k.blocked }
+        if r.questions.len < most {
+            r.questions.push(q)
+            continue
+        }
+        // Instead of the one that was asked last.
+        let (all, known) = (r.questions.slice(), r.known.slice())
+        var (last, latest) = (-1, k.asked)
+        loop j in 0..all.len {
+            if !all[j].wall && known[all[j].about].asked > latest {
+                last = j
+                latest = known[all[j].about].asked
+            }
+        }
+        if last >= 0 { all[last] = q }
+    }
+    loop q in r.questions.slice() { if !q.wall { r.known.slice()[q.about].asked = r.turn } }
+    r.turn += 1
+    return r.questions.slice()
+}
+
+/// A reverb for a room of so many metres each way, by Sabine's rule. `soaks` is how much its walls take in, on the average:
+/// 0.02 for tiles and bare stone, 0.1 for plaster and wood, 0.3 for carpets and curtains.
+up fn from_size(metres: [3]f32, soaks: f32) -> reverb.Settings {
+    let (x, y, z) = (math.max(metres[0], 1.0), math.max(metres[1], 1.0), math.max(metres[2], 1.0))
+    let (volume, walls) = (x * y * z, 2.0 * (x * y + y * z + z * x))
+    let s = math.clamp(soaks, 0.01, 0.99)
+    let longest = math.max(x, math.max(y, z))
+    return reverb.Settings {
+        seconds: math.clamp(0.161 * volume / (walls * s + 0.004 * volume), 0.1, 20.0),
+        high: math.clamp(0.8 - s, 0.3, 0.8), size: longest, before: math.min(longest / 343.0 * 0.3, 0.05), early: 0.6, mix: 1.0,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+let AIR = space.Fall { far: 1000.0, air: 0.0, sends: 1.0 }
+let HEAD = space.Listener { ahead: [0.0, 0.0, -1.0], above: [0.0, 1.0, 0.0] }
+
+fn hum(n: i64, gain: f32) -> sound.Sound {
+    let x = mem.alloc_array[f32](&mem.heap, n)
+    defer mem.free_array[f32](&mem.heap, x, n)
+    loop i in 0..n { x[i] = math.sin(i as f32 * math.TAU as f32 / 96.0) * gain }
+    return sound.of(&mem.heap, [x[0..n]][..], 48000, sound.Hold.Float)
+}
+// How loud each side is in the last of so many frames.
+fn sides(m: *mixer.Mixer, frames: i64) -> [2]f32 {
+    let x = mem.alloc_array[f32](&mem.heap, frames * 2)
+    defer mem.free_array[f32](&mem.heap, x, frames * 2)
+    m.render(x[0..frames * 2])
+    var most: [2]f32 = [0.0; 2]
+    loop i in frames - 480..frames { loop c in 0..2 { most[c] = math.max(most[c], math.abs(x[2 * i + c])) } }
+    return most
+}
+fn power(x: [2]f32) -> f32 { return math.sqrt(math.dot(x, x)) }
+fn at_x(x: f32, z: f32) -> [3]f32 { return [x, 0.0, z] }
+
+// The hall lies ahead, z below -5; the yard is where one stands. Between them a door on the left.
+type Scene = { m: *mixer.Mixer, r: *Rooms, hall: space.Room, yard: space.Room, gate: Gate, wet: *mixer.Bus }
+fn scene(how: Setup) -> Scene ! block.Err {
+    let m = try mixer.Mixer.new(&mem.heap, mixer.Setup { })
+    let wet = try m.bus("hall", null)
+    let r = try new(m, how)
+    let hall = try r.add(Room { bus: wet, wet: 0.0 })
+    let yard = try r.add(Room { })
+    let gate = try r.door(hall, yard, Door { at: at_x(-6.0, -5.0), half: [0.5, 1.0, 0.1] })
+    var ear = HEAD
+    ear.room = yard
+    m.listen(ear)
+    return ok(Scene { m, r, hall, yard, gate, wet })
+}
+fn Scene.free(s: *Scene) {
+    s.r.free()
+    s.m.free()
+}
+
+test "what sounds in another room comes from the door, from as far as the way is long, or through the wall" {
+    var x = hum(96000, 0.5)
+    defer x.free()
+    var s = try scene(Setup { })
+    defer s.free()
+    // Ahead on the right, behind the wall.
+    let v = s.m.play(&x, mixer.Play { repeat: mixer.Again.Always, place: space.Place { at: at_x(3.0, -9.0), fall: &AIR, room: s.hall } })
+    s.r.look()
+    let door = sides(s.m, 9600)
+    assert(door[0] > door[1] * 2.0)
+    let far = s.m.distance(v)
+    // By the near edge of the door, that is.
+    let way = math.norm(at_x(-5.5, -5.0)) + math.norm(at_x(8.5, -4.0))
+    assert(math.abs(far - way) < 0.3)
+    // Half shut it is quieter; quite shut, the wall lets through more, and it is where it is.
+    s.r.open(s.gate, 0.3)
+    s.r.look()
+    let half = sides(s.m, 9600)
+    assert(power(half) < power(door) * 0.95 && half[0] > half[1] * 2.0)
+    s.r.open(s.gate, 0.0)
+    s.r.look()
+    let shut = sides(s.m, 9600)
+    assert(shut[1] > shut[0] && math.abs(s.m.distance(v) - math.norm(at_x(3.0, -9.0))) < 0.01)
+    // And in the same room nothing is between.
+    var ear = HEAD
+    ear.room = s.hall
+    s.m.listen(ear)
+    s.r.look()
+    let open = sides(s.m, 9600)
+    assert(power(open) > power(shut) * 3.0 && open[1] > open[0])
+}
+
+test "the shortest of the ways is taken, and a shut door is a detour" {
+    var x = hum(4800, 0.5)
+    defer x.free()
+    let m = try mixer.Mixer.new(&mem.heap, mixer.Setup { })
+    defer m.free()
+    let r = try new(m, Setup { walls: space.Muffle { gain: 0.0, high: 0.0, send: 0.0 } })
+    defer r.free()
+    // A row of five rooms along x, 10 m each, and one long passage beside them all.
+    var rooms: [6]space.Room = [space.NOWHERE; 6]
+    loop i in 0..6 { rooms[i] = try r.add(Room { }) }
+    var gates: [4]Gate = [0 as Gate; 4]
+    loop i in 0..4 { gates[i] = try r.door(rooms[i], rooms[i + 1], Door { at: at_x(10.0 * i as f32 + 5.0, 0.0), half: [0.1, 1.0, 0.5] }) }
+    let _ = try r.door(rooms[0], rooms[5], Door { at: at_x(0.0, 3.0), half: [0.5, 1.0, 0.1] })
+    let _ = try r.door(rooms[5], rooms[4], Door { at: at_x(40.0, 3.0), half: [0.5, 1.0, 0.1] })
+    let none = r.door(rooms[1], rooms[1], Door { at: [0.0; 3], half: [1.0; 3] }) catch { 99 as Gate }
+    assert(none == 99 as Gate)
+    var ear = HEAD
+    ear.room = rooms[0]
+    m.listen(ear)
+    let v = m.play(&x, mixer.Play { repeat: mixer.Again.Always, unheard: mixer.Unheard.Carry, place: space.Place { at: at_x(40.0, 0.0), fall: &AIR, room: rooms[4] } })
+    r.look()
+    let _ = sides(m, 9600)
+    assert(math.abs(m.distance(v) - 40.0) < 0.1)
+    // The passage is 46 m, less than the 40 and ten for a door that is shut.
+    r.open(gates[2], 0.0)
+    r.look()
+    let _ = sides(m, 9600)
+    assert(math.abs(m.distance(v) - 46.0) < 0.2)
+    // A ring of rooms is gone round once, and one without doors is not found.
+    let alone = try r.add(Room { })
+    assert(m.place(v, space.Place { at: at_x(40.0, 0.0), fall: &AIR, room: alone }))
+    r.look()
+    assert(power(sides(m, 9600)) < 1e-4)
+}
+
+test "a room is heard through its door, and all around by who is in it" {
+    var s = try scene(Setup { })
+    defer s.free()
+    s.r.wet(s.hall, 1.0)
+    // Its answer is a tone on both sides, of its own.
+    var x = hum(96000, 0.25)
+    defer x.free()
+    let _ = s.m.play(&x, mixer.Play { bus: s.wet, repeat: mixer.Again.Always })
+    s.r.look()
+    let out = sides(s.m, 9600)
+    assert(out[0] > out[1] * 2.0 && power(out) < 0.2)
+    var ear = HEAD
+    ear.room = s.hall
+    s.m.listen(ear)
+    s.r.look()
+    let within = sides(s.m, 9600)
+    assert(math.abs(within[0] - 0.25) < 0.002 && math.abs(within[1] - 0.25) < 0.002)
+    // The rooms gone, it is a bus like any other.
+    s.m.listen(HEAD)
+    s.r.look()
+    assert(math.abs(sides(s.m, 9600)[0] - 0.25) < 0.002)
+}
+
+test "one walks through a door and nothing jumps" {
+    var x = hum(96000, 0.5)
+    defer x.free()
+    var s = try scene(Setup { })
+    defer s.free()
+    let _ = s.m.play(&x, mixer.Play { repeat: mixer.Again.Always, place: space.Place { at: at_x(-6.0, -12.0), fall: &AIR, room: s.hall } })
+    var (last, most) = (0.0 as f32, 0.0 as f32)
+    loop i in 0..240 {
+        let z = -2.0 - i as f32 * 0.025
+        var ear = HEAD
+        ear.at = at_x(-6.0, z)
+        ear.room = if z > -5.0 { s.yard } else { s.hall }
+        s.m.listen(ear)
+        s.r.look()
+        let now = power(sides(s.m, 800))
+        if i > 20 { most = math.max(most, math.abs(now / last - 1.0)) }
+        last = now
+    }
+    assert(most < 0.03)
+}
+
+test "all that are heard are asked for in turn, and what is answered is heard" {
+    var x = hum(96000, 0.02)
+    defer x.free()
+    var s = try scene(Setup { })
+    defer s.free()
+    var v: [40]mixer.Voice = [mixer.NONE; 40]
+    loop i in 0..40 { v[i] = s.m.play(&x, mixer.Play { repeat: mixer.Again.Always, place: space.Place { at: at_x(i as f32 - 20.0, -3.0), room: s.yard } }) }
+    let _ = sides(s.m, 960)
+    s.r.look()
+    var asked: [40]i64 = [0; 40]
+    loop turn in 0..10 {
+        let q = s.r.asks(8)
+        assert(q.len == 8)
+        loop i in 0..q.len {
+            loop k in 0..40 { if q[i].voice == v[k] { asked[k] += 1 } }
+            q[i].blocked = 1.0
+        }
+        s.r.look()
+    }
+    loop k in 0..40 { assert(asked[k] == 2) }
+    let hidden = power(sides(s.m, 9600))
+    loop turn in 0..5 {
+        let q = s.r.asks(8)
+        loop i in 0..q.len { q[i].blocked = 0.0 }
+        s.r.look()
+    }
+    assert(power(sides(s.m, 9600)) > hidden * 1.3)
+    assert(s.r.asks(0).len == 0)
+}
+
+test "a wall throws back what sounds before it, as late, as loud and from where a mirror would show it" {
+    var one: [4800]f32 = [0.0; 4800]
+    one[0] = 1.0
+    var x = sound.of(&mem.heap, [one[..]][..], 48000, sound.Hold.Float)
+    defer x.free()
+    let m = try mixer.Mixer.new(&mem.heap, mixer.Setup { })
+    defer m.free()
+    m.listen(HEAD)
+    let r = try new(m, Setup { echoes: 8 })
+    defer r.free()
+    // One wall, 5 m to the right.
+    loop i in 0..6 {
+        let q = r.asks(4)
+        assert(q.len == 1 && q[0].wall)
+        let way = q[0].to
+        if way[0] > 1.0 {
+            q[0].hit = true
+            q[0].at = [5.0, 0.0, 0.0]
+            q[0].facing = [-2.0, 0.0, 0.0]
+            q[0].high = 1.0
+        }
+        r.look()
+    }
+    let _ = sides(m, 960)
+    let _ = m.play(&x, mixer.Play { place: space.Place { at: at_x(0.0, -2.0), fall: &AIR } })
+    r.look()
+    var out: [9600]f32 = [0.0; 9600]
+    m.render(out[..])
+    // The mirror shows it at [10, 0, -2].
+    let far = math.norm(at_x(10.0, -2.0))
+    let late = (far - 2.0) / 343.0 * 48000.0
+    var (at, first) = (0, 0)
+    loop i in 0..4800 {
+        if first == 0 && math.abs(out[2 * i]) > 0.1 { first = i }
+        if first > 0 && i > first + 200 && math.abs(out[2 * i + 1]) > math.abs(out[2 * at + 1]) || at == 0 && first > 0 && i == first + 200 { at = i }
+    }
+    assert(math.abs((at - first) as f32 - late) < 2.0)
+    var (left, right) = (0.0 as f32, 0.0 as f32)
+    loop i in at - 20..at + 20 {
+        left += out[2 * i]
+        right += out[2 * i + 1]
+    }
+    // As much as leaves the wall, over its way, with the straight one at 2 m as the measure.
+    var straight: f32 = 0.0
+    loop i in math.max(first - 20, 0)..first + 20 { straight += out[2 * i] }
+    let gain = math.sqrt((left * left + right * right) / (2.0 * straight * straight))
+    assert(right > left * 3.0 && math.abs(gain - 0.7 * 2.0 / far) < 0.02)
+}
+
+test "a large hard room rings long, a small soft one does not" {
+    let (hall, room) = (from_size([40.0, 15.0, 25.0], 0.15), from_size([4.0, 2.5, 5.0], 0.3))
+    assert(hall.seconds > 2.5 && hall.seconds < 6.0 && room.seconds < 0.4 && hall.before > room.before)
+}

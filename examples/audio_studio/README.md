@@ -63,8 +63,8 @@ The bundle directory must be new. Use `--bank folder` for an explicit library. T
 | Responsibility | Source |
 | --- | --- |
 | Voice and layer definitions | `docs/instruments.md`, `instrument.str`, `parameters.str`, `voice.str` |
-| Disk pages and rate conversion | `kit/audio/sample_stream.str`, `bandlimit.str`, `kit/synth/sampler.str` |
-| Processing and recording | `kit/dsp/chain.str`, `recording.str`, `material.str` |
+| Disk pages and rate conversion | `kit/audio/stream/pages.str`, `kit/synth/disk.str`, `sinc.str`, `sampler.str` |
+| Processing and recording | `kit/audio/fx`, `kit/synth/insert.str`, `take.str`, `material.str`, `studio.str` |
 | Production and events | `kit/music/project.str`, `transport.str`, `bounce.str`, `kit/sfx/event.str` |
 | Native host, document actions and drawing | `src/host.str`, `session.str`, `actions.str`, `panel.str`, `main.str` |
 | Game integration | Strata3D `engine/src/audio/music.str`, `procedural.str`, `tools/src/music_checks.str` |

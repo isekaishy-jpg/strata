@@ -1,0 +1,592 @@
+//! Sound as it passes through the kit: up to 128 frames at a time, a row of `f32` for each channel, full scale being 1.0.
+//! Also which speaker each channel is for, how few channels are made of many, and the errors of the whole kit.
+//!
+//!     var b = block.Block.new(alloc, block.STEREO, 48000)
+//!     defer b.free(alloc)
+//!     let left = b.row(0)                                     // to write: the block is no longer silent
+//!     loop i in 0..left.len { left[i] = wave(i) }
+//!     mixed.add(&b, 1.0, 0.5)                                 // on top of another, going from one gain to the other
+//!     block.weave(&mixed, out)                                // left, right, left, right, as devices and files have it
+//!
+//! Whatever makes or changes sound works on these (`kit.audio.mixer`'s `Source` and `Effect`).
+
+use std.math
+use std.mem
+
+/// How many frames a block holds at most: 2.7 ms at 48,000 a second.
+up let FRAMES = 128
+/// How many channels it holds at most.
+up let CHANNELS = 16
+// What a row has beyond its frames, so that eights may be read across its end.
+let SPARE = 16
+
+/// What can go wrong anywhere in the kit.
+up type Err =
+    /// There is no such file, sound, bus or device.
+    | NotFound
+    /// It is there, and may not be had.
+    | Denied
+    /// A file is damaged or cut short, and where: the byte.
+    | Broken(i64)
+    /// The bytes are of no kind that is known.
+    | Unknown
+    /// The kind is known, and this is something in it that is not read or done.
+    | Unsupported
+    /// What was asked for does not fit in what was set up.
+    | NoRoom
+    /// A number that makes no sense there: not finite, or out of its range.
+    | Refused
+    /// No device plays or records.
+    | NoDevice
+    /// The device went away.
+    | DeviceLost
+    /// Another program has it for itself.
+    | Busy
+    /// Reading or writing failed.
+    | Failed
+    /// This machine has nothing that reads it.
+    | NoCodec
+
+/// A line for people.
+up fn Err.text(e: Err) -> str {
+    return match e {
+        NotFound => "not found"
+        Denied => "access denied"
+        Broken(_) => "the file is damaged or cut short"
+        Unknown => "not a kind of sound that is known"
+        Unsupported => "this kind of sound is known, but not this variety of it"
+        NoRoom => "no room for more"
+        Refused => "a number that makes no sense there"
+        NoDevice => "no sound device"
+        DeviceLost => "the sound device went away"
+        Busy => "another program has the sound device for itself"
+        Failed => "reading or writing failed"
+        NoCodec => "this machine has nothing to read this kind of sound with"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Which channel is which
+
+/// Speakers, a bit for each, as Windows numbers them. A layout's channels come in the order of their bits.
+up let LEFT: u32 = 0x1
+up let RIGHT: u32 = 0x2
+up let CENTRE: u32 = 0x4
+up let LOW: u32 = 0x8
+up let BACK_LEFT: u32 = 0x10
+up let BACK_RIGHT: u32 = 0x20
+up let LEFT_OF_CENTRE: u32 = 0x40
+up let RIGHT_OF_CENTRE: u32 = 0x80
+up let BACK_CENTRE: u32 = 0x100
+up let SIDE_LEFT: u32 = 0x200
+up let SIDE_RIGHT: u32 = 0x400
+up let TOP: u32 = 0x800
+up let TOP_LEFT: u32 = 0x1000
+up let TOP_CENTRE: u32 = 0x2000
+up let TOP_RIGHT: u32 = 0x4000
+up let TOP_BACK_LEFT: u32 = 0x8000
+up let TOP_BACK_CENTRE: u32 = 0x10000
+up let TOP_BACK_RIGHT: u32 = 0x20000
+
+/// How many channels there are, and the speaker of each. Channels past those in `mask` are for no speaker in particular.
+up type Layout = { channels: i64, mask: u32 }
+
+up let MONO: Layout = Layout { channels: 1, mask: 0x4 }
+up let STEREO: Layout = Layout { channels: 2, mask: 0x3 }
+up let QUAD: Layout = Layout { channels: 4, mask: 0x33 }
+up let FIVE_ONE: Layout = Layout { channels: 6, mask: 0x60F }
+up let SEVEN_ONE: Layout = Layout { channels: 8, mask: 0x63F }
+/// Seven around, a low one, four overhead.
+up let SEVEN_ONE_FOUR: Layout = Layout { channels: 12, mask: 0x2D63F }
+
+/// The usual layout of so many channels; of a number that has none, one without speakers.
+up fn Layout.of(channels: i64) -> Layout {
+    return match channels {
+        1 => MONO
+        2 => STEREO
+        3 => Layout { channels: 3, mask: 0x7 }
+        4 => QUAD
+        5 => Layout { channels: 5, mask: 0x607 }
+        6 => FIVE_ONE
+        7 => Layout { channels: 7, mask: 0x70F }
+        8 => SEVEN_ONE
+        12 => SEVEN_ONE_FOUR
+        _ => Layout { channels, mask: 0 }
+    }
+}
+
+/// The speaker of a channel, one bit; 0 for none in particular.
+up fn Layout.speaker(l: Layout, channel: i64) -> u32 {
+    var left = l.mask
+    loop i in 0..channel { left &= left -% 1 }
+    return left & (0 -% left)
+}
+
+/// The channel of a speaker, or `null` where the layout has none.
+up fn Layout.channel(l: Layout, speaker: u32) -> ?i64 {
+    if (l.mask & speaker) == 0 { return null }
+    var (left, at) = (l.mask, 0)
+    loop (left & (0 -% left)) != speaker {
+        left &= left -% 1
+        at += 1
+    }
+    return if at < l.channels { at } else { null }
+}
+
+// ---------------------------------------------------------------------------
+// Rows
+
+/// Adds `from` to `to`, its gain going evenly from `first`, which the first frame has, to `last`, which the frame after the
+/// last would have. As many frames as `from` has.
+up fn add(to: []f32, from: []f32, first: f32, last: f32) {
+    let n = from.len
+    assert(to.len >= n)
+    let (p, q) = (to.ptr, from.ptr)
+    var i = 0
+    if first == last {
+        if first == 0.0 { return }
+        loop i + 8 <= n {
+            let out = ^p[i] as *[8]f32
+            out.* = out.* + (^q[i] as *[8]f32).* * first
+            i += 8
+        }
+        loop i < n {
+            p[i] += q[i] * first
+            i += 1
+        }
+        return
+    }
+    let step = (last - first) / n as f32
+    let steps: [8]f32 = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
+    loop i + 8 <= n {
+        let out = ^p[i] as *[8]f32
+        out.* = out.* + (^q[i] as *[8]f32).* * ((steps + i as f32) * step + first)
+        i += 8
+    }
+    loop i < n {
+        p[i] += q[i] * (i as f32 * step + first)
+        i += 1
+    }
+}
+
+/// Multiplies by a gain that goes evenly from `first` to `last`, as `add` has it.
+up fn scale(row: []f32, first: f32, last: f32) {
+    if first == 1.0 && last == 1.0 { return }
+    let (p, n) = (row.ptr, row.len)
+    let step = if n > 0 { (last - first) / n as f32 } else { 0.0 }
+    let steps: [8]f32 = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
+    var i = 0
+    loop i + 8 <= n {
+        let out = ^p[i] as *[8]f32
+        out.* = out.* * ((steps + i as f32) * step + first)
+        i += 8
+    }
+    loop i < n {
+        p[i] *= i as f32 * step + first
+        i += 1
+    }
+}
+
+/// The furthest from 0 that a row goes. One that has a number that is not finite gives one that is not.
+up fn peak(row: []f32) -> f32 {
+    var most: [8]f32 = [0.0; 8]
+    var bad: [8]f32 = [0.0; 8]
+    let (p, n) = (row.ptr, row.len)
+    var i = 0
+    loop i + 8 <= n {
+        let x = (^p[i] as *[8]f32).*
+        most = math.max(most, math.abs(x))
+        // 0 of any number, and not a number of what is none.
+        bad += x * 0.0
+        i += 8
+    }
+    var out = math.sum(bad)
+    loop k in 0..8 { out = math.max(out, most[k]) }
+    loop i < n {
+        out = math.max(out, math.abs(p[i])) + p[i] * 0.0
+        i += 1
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Blocks
+
+/// Some frames of sound. What makes one has it on the audio thread or anywhere else; it is only numbers.
+up type Block = {
+    /// How many frames of it count, from 1 to `FRAMES`.
+    frames: i64,
+    rate: i64,
+    layout: Layout,
+    /// Where each channel's frames are, one after another, on a multiple of 32 bytes. Those past `layout.channels` are none.
+    rows: [CHANNELS]^f32,
+    /// Whether all of it is known to be 0. It is 0 then: nothing need ask.
+    silent: bool,
+}
+
+/// One with room for all frames of each channel, silent.
+up fn Block.new(alloc: mem.Allocator, layout: Layout, rate: i64) -> Block {
+    assert(layout.channels >= 1 && layout.channels <= CHANNELS)
+    let row = FRAMES + SPARE
+    let room = mem.alloc_zeroed(alloc, (layout.channels * row * 4) as u64, 32)
+    if room == null { panic("kit.audio.block: no memory") }
+    let first = room as ^f32
+    var b = Block { frames: FRAMES, rate, layout, rows: [first; CHANNELS], silent: true }
+    loop c in 0..layout.channels { b.rows[c] = ^first[c * row] }
+    return b
+}
+/// Of one that `new` made, with the same allocator.
+up fn Block.free(b: *Block, alloc: mem.Allocator) {
+    alloc.free(b.rows[0] as ^u8, (b.layout.channels * (FRAMES + SPARE) * 4) as u64, 32)
+}
+
+/// A channel's frames, to be written: the block no longer counts as silent.
+up fn Block.row(b: *Block, channel: i64) -> []f32 {
+    assert(channel >= 0 && channel < b.layout.channels)
+    b.silent = false
+    return b.rows[channel][0..b.frames]
+}
+/// A channel's frames, to be read.
+up fn Block.look(b: *Block, channel: i64) -> []f32 {
+    assert(channel >= 0 && channel < b.layout.channels)
+    return b.rows[channel][0..b.frames]
+}
+
+/// Makes all of it 0.
+up fn Block.clear(b: *Block) {
+    if b.silent { return }
+    loop c in 0..b.layout.channels { mem.zero_bytes(b.rows[c] as ^u8, FRAMES * 4) }
+    b.silent = true
+}
+
+/// Adds another of the same layout and as many frames, its gain going from `first` to `last` over them.
+up fn Block.add(b: *Block, from: *Block, first: f32, last: f32) {
+    assert(from.layout.channels == b.layout.channels && from.frames == b.frames)
+    if from.silent || (first == 0.0 && last == 0.0) { return }
+    b.silent = false
+    loop c in 0..b.layout.channels { add(b.look(c), from.look(c), first, last) }
+}
+
+/// Multiplies all of it by a gain that goes from `first` to `last`.
+up fn Block.scale(b: *Block, first: f32, last: f32) {
+    if b.silent { return }
+    if first == 0.0 && last == 0.0 {
+        b.clear()
+        return
+    }
+    loop c in 0..b.layout.channels { scale(b.look(c), first, last) }
+}
+
+/// The mean of the squares of all channels.
+up fn Block.power(b: *Block) -> f32 {
+    if b.silent { return 0.0 }
+    var sum: f32 = 0.0
+    loop c in 0..b.layout.channels { loop x in b.look(c) { sum += x * x } }
+    return sum / (b.frames * b.layout.channels) as f32
+}
+/// The furthest from 0 that any channel goes; not finite where a number in it is not.
+up fn Block.peak(b: *Block) -> f32 {
+    if b.silent { return 0.0 }
+    var most: f32 = 0.0
+    loop c in 0..b.layout.channels { most = math.max(most, peak(b.look(c))) }
+    return most
+}
+/// Whether each number in it is one.
+up fn Block.finite(b: *Block) -> bool { return math.is_finite(b.peak()) }
+
+/// Its frames one after another, channel by channel within each, into `out`: `frames * channels` numbers.
+up fn weave(b: *Block, out: []f32) {
+    let (n, w) = (b.frames, b.layout.channels)
+    assert(out.len >= n * w)
+    let to = out.ptr
+    if w == 2 {
+        let (l, r) = (b.rows[0], b.rows[1])
+        loop i in 0..n {
+            to[2 * i] = l[i]
+            to[2 * i + 1] = r[i]
+        }
+        return
+    }
+    loop c in 0..w {
+        let row = b.rows[c]
+        loop i in 0..n { to[i * w + c] = row[i] }
+    }
+}
+/// The other way about: `frames * channels` numbers into the block's rows.
+up fn unweave(from: []f32, b: *Block) {
+    let (n, w) = (b.frames, b.layout.channels)
+    assert(from.len >= n * w)
+    b.silent = false
+    let p = from.ptr
+    loop c in 0..w {
+        let row = b.rows[c]
+        loop i in 0..n { row[i] = p[i * w + c] }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// From one layout to another
+
+type Kind: u8 = | Same | OneToTwo | TwoToOne | Any
+
+/// How the channels of one layout go into those of another: a gain for each pair.
+up type Fold = {
+    from: Layout,
+    to: Layout,
+    /// `gains[t][f]`: how much of channel `f` goes into channel `t`.
+    gains: [CHANNELS][CHANNELS]f32,
+    // Which loop does it.
+    kind: Kind,
+}
+
+// Where a speaker's sound goes when there is no such speaker: to one or two others, at a gain.
+fn stand_in(speaker: u32) -> (u32, u32, f32) {
+    let half: f32 = 0.70710678
+    return match speaker {
+        CENTRE => (LEFT, RIGHT, half)
+        LEFT_OF_CENTRE => (LEFT, 0, 1.0)
+        RIGHT_OF_CENTRE => (RIGHT, 0, 1.0)
+        SIDE_LEFT => (BACK_LEFT, 0, 1.0)
+        SIDE_RIGHT => (BACK_RIGHT, 0, 1.0)
+        BACK_LEFT => (SIDE_LEFT, 0, 1.0)
+        BACK_RIGHT => (SIDE_RIGHT, 0, 1.0)
+        BACK_CENTRE => (BACK_LEFT, BACK_RIGHT, half)
+        TOP_LEFT => (LEFT, 0, half)
+        TOP_RIGHT => (RIGHT, 0, half)
+        TOP_CENTRE => (LEFT, RIGHT, 0.5)
+        TOP => (LEFT, RIGHT, 0.5)
+        TOP_BACK_LEFT => (BACK_LEFT, 0, half)
+        TOP_BACK_RIGHT => (BACK_RIGHT, 0, half)
+        TOP_BACK_CENTRE => (BACK_LEFT, BACK_RIGHT, 0.5)
+        _ => (0, 0, 0.0)
+    }
+}
+
+fn Fold.give(f: *Fold, channel: i64, speaker: u32, gain: f32, deep: i64) {
+    if speaker == 0 || gain == 0.0 { return }
+    let at = f.to.channel(speaker)
+    if at != null {
+        f.gains[at][channel] += gain
+        return
+    }
+    // The sides and the back stand in for each other, and the front for both.
+    let half: f32 = 0.70710678
+    if deep > 0 && (speaker & (SIDE_LEFT | BACK_LEFT)) != 0 { return f.give(channel, LEFT, gain * half, deep) }
+    if deep > 0 && (speaker & (SIDE_RIGHT | BACK_RIGHT)) != 0 { return f.give(channel, RIGHT, gain * half, deep) }
+    if deep > 2 { return }
+    let (a, b, by) = stand_in(speaker)
+    f.give(channel, a, gain * by, deep + 1)
+    f.give(channel, b, gain * by, deep + 1)
+}
+
+fn Fold.know(f: *Fold) {
+    let g = &f.gains
+    f.kind = Kind.Any
+    if f.from.channels == 1 && f.to.channels == 2 && g[0][0] == g[1][0] { f.kind = Kind.OneToTwo }
+    if f.from.channels == 2 && f.to.channels == 1 { f.kind = Kind.TwoToOne }
+    if f.from.channels == f.to.channels {
+        var same = true
+        loop t in 0..f.to.channels {
+            loop c in 0..f.from.channels { if g[t][c] != (if t == c { 1.0 } else { 0.0 }) { same = false } }
+        }
+        if same { f.kind = Kind.Same }
+    }
+}
+
+/// The usual way. A channel whose speaker is there goes to it; others go to the nearest there are, centre, sides and back at
+/// -3 dB into the front, as ITU-R BS.775 has it, and the low channel nowhere. One channel goes to left and right as it is, and
+/// two become one by their mean. Channels for no speaker in particular go to those of the same number.
+up fn Fold.usual(from: Layout, to: Layout) -> Fold {
+    assert(from.channels <= CHANNELS && to.channels <= CHANNELS)
+    var f = Fold { from, to, gains: [[0.0; CHANNELS]; CHANNELS], kind: Kind.Any }
+    if from == to || from.mask == 0 || to.mask == 0 {
+        loop c in 0..math.min(from.channels, to.channels) { f.gains[c][c] = 1.0 }
+    } else if from.channels == 1 {
+        if to.channels == 1 { f.gains[0][0] = 1.0 }
+        if to.channels > 1 { loop c in 0..2 { f.gains[c][0] = 1.0 } }
+    } else if to.channels == 1 {
+        let two = Fold.usual(from, STEREO)
+        loop c in 0..from.channels { f.gains[0][c] = (two.gains[0][c] + two.gains[1][c]) * 0.5 }
+    } else {
+        loop c in 0..from.channels { f.give(c, from.speaker(c), 1.0, 0) }
+        // Sides and back that fall together would be too loud by as much as they have in common.
+        loop t in 0..to.channels {
+            let own = to.speaker(t)
+            let pair = if own == SIDE_LEFT { BACK_LEFT } else if own == SIDE_RIGHT { BACK_RIGHT } else if own == BACK_LEFT { SIDE_LEFT } else if own == BACK_RIGHT { SIDE_RIGHT } else { 0 }
+            if pair == 0 || (to.mask & pair) != 0 || (from.mask & own) == 0 || (from.mask & pair) == 0 { continue }
+            loop c in 0..from.channels { f.gains[t][c] *= 0.70710678 }
+        }
+    }
+    f.know()
+    return f
+}
+
+/// One's own: `gains` has a row for each channel of `to`, one after another, of a gain for each of `from`.
+up fn Fold.of(from: Layout, to: Layout, gains: []f32) -> Fold {
+    assert(gains.len == from.channels * to.channels && from.channels <= CHANNELS && to.channels <= CHANNELS)
+    var f = Fold { from, to, gains: [[0.0; CHANNELS]; CHANNELS], kind: Kind.Any }
+    loop t in 0..to.channels {
+        loop c in 0..from.channels { f.gains[t][c] = gains[t * from.channels + c] }
+    }
+    f.know()
+    return f
+}
+
+/// `frames` frames of rows that are in no block: what is in `to` is written over.
+up fn Fold.rows(f: *Fold, from: []^f32, to: []^f32, frames: i64) {
+    assert(from.len == f.from.channels && to.len == f.to.channels)
+    loop t in 0..to.len {
+        let row = to[t][0..frames]
+        loop i in 0..frames { row[i] = 0.0 }
+        loop c in 0..from.len {
+            let g = f.gains[t][c]
+            if g != 0.0 { add(row, from[c][0..frames], g, g) }
+        }
+    }
+}
+/// Adds `from`, folded, to `to`, the gain going from `first` to `last`.
+up fn Fold.add(f: *Fold, from: *Block, to: *Block, first: f32, last: f32) {
+    assert(from.layout.channels == f.from.channels && to.layout.channels == f.to.channels && from.frames == to.frames)
+    if from.silent || (first == 0.0 && last == 0.0) { return }
+    match f.kind {
+        Same => { to.add(from, first, last) }
+        OneToTwo => {
+            let g = f.gains[0][0]
+            to.silent = false
+            add(to.look(0), from.look(0), first * g, last * g)
+            add(to.look(1), from.look(0), first * g, last * g)
+        }
+        _ => {
+            to.silent = false
+            loop t in 0..f.to.channels {
+                loop c in 0..f.from.channels {
+                    let g = f.gains[t][c]
+                    if g != 0.0 { add(to.look(t), from.look(c), first * g, last * g) }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test "channels are Windows' speakers in the order of their bits" {
+    assert(SEVEN_ONE_FOUR.speaker(3) == LOW && SEVEN_ONE_FOUR.speaker(4) == BACK_LEFT && SEVEN_ONE_FOUR.speaker(6) == SIDE_LEFT)
+    assert(SEVEN_ONE_FOUR.speaker(11) == TOP_BACK_RIGHT && SEVEN_ONE_FOUR.speaker(12) == 0)
+    loop l in [MONO, STEREO, QUAD, FIVE_ONE, SEVEN_ONE, SEVEN_ONE_FOUR][..] {
+        assert(Layout.of(l.channels) == l)
+        loop c in 0..l.channels {
+            let back = l.channel(l.speaker(c))
+            assert(back != null && back == c)
+        }
+        assert(l.channel(TOP_CENTRE) == null)
+    }
+}
+
+test "adding goes from one gain to the other, over any number of frames, and touches no other" {
+    var a: [40]f32 = [1.0; 40]
+    var b: [40]f32 = [2.0; 40]
+    loop n in 0..33 {
+        a = [1.0; 40]
+        add(a[0..], b[0..n], 0.0, 1.0)
+        loop i in 0..40 {
+            let want = if i < n { 1.0 + 2.0 * i as f32 / n as f32 } else { 1.0 }
+            assert(math.abs(a[i] - want) < 1e-6)
+        }
+        a = [1.0; 40]
+        scale(a[0..n], 1.0, 3.0)
+        loop i in 0..40 { assert(math.abs(a[i] - (if i < n { 1.0 + 2.0 * i as f32 / n as f32 } else { 1.0 })) < 1e-6) }
+    }
+    // At gain 1 the bits are the sound's own.
+    a = [0.0; 40]
+    loop i in 0..40 { b[i] = math.sin(i as f64) as f32 }
+    add(a[0..], b[0..], 1.0, 1.0)
+    assert(a == b)
+}
+
+test "a peak is found wherever it is, and what is no number too" {
+    var row: [21]f32 = [0.25; 21]
+    loop i in 0..21 {
+        row[i] = -0.75
+        assert(peak(row[0..]) == 0.75)
+        row[i] = 0.0 / (row[i] - row[i])
+        assert(!math.is_finite(peak(row[0..])))
+        row[i] = 0.25
+    }
+}
+
+test "a block knows when it is silent" {
+    let alloc = &mem.heap
+    var (a, b) = (Block.new(alloc, STEREO, 48000), Block.new(alloc, STEREO, 48000))
+    defer a.free(alloc)
+    defer b.free(alloc)
+    assert(a.silent && a.peak() == 0.0)
+    b.add(&a, 1.0, 1.0)
+    assert(b.silent)
+    a.row(1)[7] = 0.5
+    assert(!a.silent)
+    b.add(&a, 1.0, 1.0)
+    assert(!b.silent && b.look(1)[7] == 0.5 && b.peak() == 0.5 && b.finite())
+    b.scale(0.0, 0.0)
+    assert(b.silent && b.look(1)[7] == 0.0)
+    assert(a.rows[0] as i64 % 32 == 0 && a.rows[1] as i64 % 32 == 0)
+}
+
+test "woven and unwoven again" {
+    let alloc = &mem.heap
+    loop l in [MONO, STEREO, FIVE_ONE, SEVEN_ONE_FOUR][..] {
+        var (a, b) = (Block.new(alloc, l, 48000), Block.new(alloc, l, 48000))
+        defer a.free(alloc)
+        defer b.free(alloc)
+        a.frames = 77
+        b.frames = 77
+        loop c in 0..l.channels { loop i in 0..77 { a.row(c)[i] = (c * 100 + i) as f32 } }
+        var out: [77 * 12]f32 = [0.0; 77 * 12]
+        weave(&a, out[0..])
+        assert(out[l.channels * 5 + l.channels - 1] == ((l.channels - 1) * 100 + 5) as f32)
+        unweave(out[0..], &b)
+        loop c in 0..l.channels { loop i in 0..77 { assert(b.look(c)[i] == a.look(c)[i]) } }
+    }
+}
+
+test "the usual folds" {
+    let half: f32 = 0.70710678
+    let up_ = Fold.usual(MONO, STEREO)
+    assert(up_.gains[0][0] == 1.0 && up_.gains[1][0] == 1.0)
+    let down = Fold.usual(STEREO, MONO)
+    assert(down.gains[0][0] == 0.5 && down.gains[0][1] == 0.5)
+    // Left, right, centre, low, side left, side right.
+    let two = Fold.usual(FIVE_ONE, STEREO)
+    assert(two.gains[0][0] == 1.0 && two.gains[0][1] == 0.0 && two.gains[0][2] == half && two.gains[0][3] == 0.0)
+    assert(two.gains[0][4] == half && two.gains[0][5] == 0.0 && two.gains[1][5] == half)
+    // The back goes to the sides, and together they are no louder.
+    let six = Fold.usual(SEVEN_ONE, FIVE_ONE)
+    assert(six.gains[4][4] == half && six.gains[4][6] == half && six.gains[0][4] == 0.0 && six.gains[3][3] == 1.0)
+    // Two channels on more speakers are in front.
+    let more = Fold.usual(STEREO, SEVEN_ONE_FOUR)
+    loop t in 0..12 { loop c in 0..2 { assert(more.gains[t][c] == (if t == c { 1.0 } else { 0.0 })) } }
+    // Nothing from overhead is lost.
+    let flat = Fold.usual(SEVEN_ONE_FOUR, STEREO)
+    loop c in 0..12 { if c != 3 { assert(flat.gains[0][c] + flat.gains[1][c] > 0.3) } }
+}
+
+test "each fold's loop gives what its gains say" {
+    let alloc = &mem.heap
+    let all = [MONO, STEREO, QUAD, FIVE_ONE, SEVEN_ONE, SEVEN_ONE_FOUR]
+    loop from in all[..] {
+        loop to in all[..] {
+            var f = Fold.usual(from, to)
+            var (a, b) = (Block.new(alloc, from, 48000), Block.new(alloc, to, 48000))
+            defer a.free(alloc)
+            defer b.free(alloc)
+            loop c in 0..from.channels { loop i in 0..FRAMES { a.row(c)[i] = (c + 1) as f32 } }
+            f.add(&a, &b, 1.0, 0.0)
+            loop t in 0..to.channels {
+                var want: f32 = 0.0
+                loop c in 0..from.channels { want += f.gains[t][c] * (c + 1) as f32 }
+                assert(math.abs(b.look(t)[0] - want) < 1e-5 && math.abs(b.look(t)[64] - want * 0.5) < 1e-5)
+            }
+        }
+    }
+}

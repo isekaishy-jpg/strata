@@ -1,100 +1,90 @@
-//! `kit.audio.source.DataSource` adapter and audio measurement utilities for `kit.synth`.
+//! What a synthesizer, a graph or a made sound is to whoever plays it, and measuring what comes out.
 //!
-//! Bridges any streaming synthesizer, modular graph, or procedural SFX renderer into
-//! `kit.audio.source_base.SourceBase` and `kit.audio.engine.Engine` with:
-//! - Zero allocations, locks, or file I/O in `read`.
-//! - Exact 64-bit frame cursor and sample-accurate block-size invariance.
-//! - `read(null, frames)` parity (advances internal DSP state identically to non-null reads).
-//! - Both finite (with release tail) and infinite streaming sources.
+//!     var heard = source.Heard.of(&synth)
+//!     let v = m.play_from(&heard, mixer.Play { })             // `m` is a `kit.audio.mixer`
+//!
+//! `render_frames` allocates nothing, waits for nothing, and makes the same whatever size the blocks have.
 
 use std.math as m
 use std.mem
 use std.fs
-use kit.audio.core as acore
-use kit.media.codec.wav
+use kit.audio.block
+use kit.audio.codec
+use kit.audio.mixer
+use kit.audio.codec.wav
 use core
 
 /// Structural interface implemented by any streaming DSP renderer.
 /// When `out` is null, the renderer MUST still advance its internal DSP state by `frames`
-/// frames without writing to memory (enabling bit-exact `read(null, n)` forward-skip parity).
+/// frames without writing to memory so that going past something leaves the same behind as playing it.
 up type Renderer = interface {
     fn render_frames(out: ?^f32, frames: i64, start_frame: i64)
-    fn reset_to(frame: i64) -> void ! acore.AudioErr
+    fn reset_to(frame: i64) -> void ! block.Err
     fn channels() -> i64
     fn sample_rate() -> i64
     /// Return >= 0 for finite length (in frames), or -1 for infinite/unknown length.
     fn total_frames() -> i64
 }
 
-/// A `kit.audio.source.DataSource` wrapper around any `Renderer`.
-/// Structurally satisfies `kit.audio.source.DataSource` so it can be passed directly to
-/// `kit.audio.source_base.new(alloc, &src)`.
-up type SynthSource = {
+// -----------------------------------------------------------------------------
+// Played by `kit.audio.mixer`
+
+/// A `Renderer` as a `mixer.Source`: `m.play_from(&heard, mixer.Play { })`.
+up type Heard = {
     renderer: Renderer,
-    cursor_frame: i64 = 0,
-    looping: bool = false,
+    at: i64 = 0,
+    // The loudest of the block before.
+    peak: f32 = 1.0,
+    woven: [4096]f32 = [0.0; 4096],
 }
-
-up fn SynthSource.init(r: Renderer) -> SynthSource ! acore.AudioErr {
-    if r.channels() <= 0 || r.channels() > 2 { return err(acore.AudioErr.InvalidArgs) }
-    if r.sample_rate() <= 0 { return err(acore.AudioErr.InvalidArgs) }
-    return ok(SynthSource {
-        renderer: r,
-        cursor_frame: 0,
-        looping: false,
-    })
+up fn Heard.of(r: Renderer) -> Heard {
+    assert(r.channels() >= 1 && r.channels() <= 2 && r.sample_rate() > 0)
+    return Heard { renderer: r }
 }
-
-up fn SynthSource.format(self: *SynthSource) -> acore.Format {
-    return acore.Format.F32
+up fn Heard.rate(h: *Heard) -> i64 { return h.renderer.sample_rate() }
+up fn Heard.layout(h: *Heard) -> block.Layout { return block.Layout.of(h.renderer.channels()) }
+fn Heard.left(h: *Heard, frames: i64) -> i64 {
+    let total = h.renderer.total_frames()
+    return if total < 0 { frames } else { m.clamp(total - h.at, 0, frames) }
 }
-
-up fn SynthSource.channels(self: *SynthSource) -> i64 {
-    return self.renderer.channels()
-}
-
-up fn SynthSource.sample_rate(self: *SynthSource) -> i64 {
-    return self.renderer.sample_rate()
-}
-
-up fn SynthSource.cursor(self: *SynthSource) -> i64 ! acore.AudioErr {
-    return ok(self.cursor_frame)
-}
-
-up fn SynthSource.length(self: *SynthSource) -> i64 ! acore.AudioErr {
-    let n = self.renderer.total_frames()
-    if n < 0 { return err(acore.AudioErr.NotImplemented) }
-    return ok(n)
-}
-
-up fn SynthSource.set_looping(self: *SynthSource, looping: bool) -> void ! acore.AudioErr {
-    self.looping = looping
-    return ok()
-}
-
-up fn SynthSource.seek(self: *SynthSource, frame: i64) -> void ! acore.AudioErr {
-    if frame < 0 { return err(acore.AudioErr.InvalidArgs) }
-    let total = self.renderer.total_frames()
-    if total >= 0 && frame > total { return err(acore.AudioErr.InvalidArgs) }
-    try self.renderer.reset_to(frame)
-    self.cursor_frame = frame
-    return ok()
-}
-
-up fn SynthSource.read(self: *SynthSource, out: ?^u8, frames: i64) -> i64 ! acore.AudioErr {
-    if frames <= 0 { return err(acore.AudioErr.InvalidArgs) }
-    let total = self.renderer.total_frames()
-    var want = frames
-    if total >= 0 {
-        let rem = total - self.cursor_frame
-        if rem <= 0 { return err(acore.AudioErr.AtEnd) }
-        if want > rem { want = rem }
+up fn Heard.fill(h: *Heard, rows: []^f32, frames: i64) -> i64 {
+    let c = rows.len
+    let all = h.left(frames)
+    var (done, most) = (0, 0.0 as f32)
+    loop done < all {
+        let n = m.min(all - done, 4096 / c)
+        h.renderer.render_frames(^h.woven[0], n, h.at)
+        loop k in 0..c {
+            loop i in 0..n {
+                let x = h.woven[i * c + k]
+                rows[k][done + i] = x
+                most = m.max(most, m.abs(x))
+            }
+        }
+        done += n
+        h.at += n
     }
-    let out_f32: ?^f32 = if out == null { null } else { out as ^f32 }
-    self.renderer.render_frames(out_f32, want, self.cursor_frame)
-    self.cursor_frame += want
-    return ok(want)
+    h.peak = most
+    return done
 }
+up fn Heard.skip(h: *Heard, frames: i64) -> i64 {
+    let n = h.left(frames)
+    if n > 0 { h.renderer.render_frames(null, n, h.at) }
+    h.at += n
+    return n
+}
+// It is there at once, if it is able to go there at all, and has neither repeats nor marks.
+up fn Heard.ready(h: *Heard, frame: i64) -> bool { return true }
+up fn Heard.repeat(h: *Heard, how: mixer.Again) { }
+up fn Heard.finish(h: *Heard) { }
+up fn Heard.place(h: *Heard, ago: i64) -> i64 { return h.at - ago }
+up fn Heard.tags(h: *Heard) -> ?*codec.Tags { return null }
+up fn Heard.seek(h: *Heard, frame: i64) {
+    h.renderer.reset_to(frame) catch { return }
+    h.at = frame
+}
+up fn Heard.loud(h: *Heard) -> f32 { return h.peak }
+up fn Heard.tape(h: *Heard) -> ?mixer.Tape { return h }
 
 // -----------------------------------------------------------------------------
 // Continuous ungated oscillator (Phase 1 proof & test utility, zero music deps)
@@ -127,8 +117,8 @@ up fn DroneOsc.channels(self: *DroneOsc) -> i64 { return self.ch }
 up fn DroneOsc.sample_rate(self: *DroneOsc) -> i64 { return self.sr }
 up fn DroneOsc.total_frames(self: *DroneOsc) -> i64 { return self.total }
 
-up fn DroneOsc.reset_to(self: *DroneOsc, frame: i64) -> void ! acore.AudioErr {
-    if frame < 0 { return err(acore.AudioErr.InvalidArgs) }
+up fn DroneOsc.reset_to(self: *DroneOsc, frame: i64) -> void ! block.Err {
+    if frame < 0 { return err(block.Err.Refused) }
     // Analytic phase recomputation for exact seek
     let t = (frame as f64) / (self.sr as f64)
     let p = self.freq_hz * t
@@ -282,11 +272,8 @@ up fn analyze_f32(buf: ^f32, frames: i64, channels: i64, sample_rate: i64) -> Au
 /// If `target_peak_dbfs < 0.0` and the buffer exceeds that peak, applies a single
 /// uniform gain reduction (no dynamic pumping or clipping) to hit `target_peak_dbfs`.
 /// Pass `target_peak_dbfs = 0.0` to write with unity gain (exact stem parity).
-up fn write_wav_f32(alloc: mem.Allocator, path: str, buf: ^f32, frames: i64, channels: i64, sample_rate: i64, target_peak_dbfs: f64) -> AudioStats ! acore.AudioErr {
+up fn write_wav_f32(alloc: mem.Allocator, path: str, buf: ^f32, frames: i64, channels: i64, sample_rate: i64, target_peak_dbfs: f64) -> AudioStats ! block.Err {
     let total = frames * channels
-    let pcm = mem.alloc_array[i16](alloc, total)
-    defer mem.free_array[i16](alloc, pcm, total)
-
     var gain = 1.0
     if target_peak_dbfs < 0.0 {
         var pk = 0.0
@@ -306,17 +293,20 @@ up fn write_wav_f32(alloc: mem.Allocator, path: str, buf: ^f32, frames: i64, cha
         var v = core.sanitize((buf[i] as f64) * gain)
         v = core.clamp(v, -1.0, 1.0)
         scaled[i] = v as f32
-        let s = (v * 32767.0) as i64
-        pcm[i] = s as i16
     }
 
     let stats = analyze_f32(scaled, frames, channels, sample_rate)
-    let bytes = wav.encode_pcm16(channels as u16, sample_rate as u32, pcm[0..total], alloc) catch {
-        return err(acore.AudioErr.Error)
+    let out = wav.create(alloc, path, wav.Save { rate: sample_rate, layout: block.Layout.of(channels) }) catch { return err(block.Err.Failed) }
+    defer out.free()
+    var room: [2][512]f32 = [[0.0; 512]; 2]
+    let rows = [room[0][..].ptr, room[1][..].ptr]
+    var at = 0
+    loop at < frames {
+        let n = m.min(512, frames - at)
+        loop i in 0..n { loop c in 0..channels { rows[c][i] = scaled[(at + i) * channels + c] } }
+        out.write(rows[0..channels], n) catch { return err(block.Err.Failed) }
+        at += n
     }
-    defer alloc.free(bytes.ptr, bytes.len as u64, 8)
-    let _ = fs.write_file(path, bytes) catch {
-        return err(acore.AudioErr.IoError)
-    }
+    out.finish() catch { return err(block.Err.Failed) }
     return ok(stats)
 }

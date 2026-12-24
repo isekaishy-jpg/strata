@@ -1,0 +1,338 @@
+//! Which tones a sound is made of, for drawing it, and for lights and worlds that move to it.
+//!
+//!     let s = try spectrum.Spectrum.new(alloc, spectrum.Setup { bands: spectrum.Bands.Thirds })
+//!     try music.insert(s, -1)                                 // it changes nothing
+//!     ...
+//!     var out: [64]f32 = [0.0; 64]
+//!     s.read(out[0..s.count()])                               // for each picture: decibels, band by band from the lowest
+//!     loop i in 0..s.count() { draw_bar(s.hz(i), out[i]) }
+//!
+//! A full tone reads 0 decibels in the band it is in, and a band of noise as much as its power is. The audio thread only puts
+//! down what it hears; the work is done by who reads. A `Look` is the same for a row of one's own.
+
+use std.math
+use std.mem
+use kit.audio.block
+use kit.audio.measure.ring
+use kit.audio.units
+use kit.math.fourier
+
+/// How the tones are put together.
+up type Bands =
+    /// Each apart, as the transform gives them: `size / 2 + 1`, all as wide.
+    | Lines
+    /// Thirds of an octave from 20 to 20,000 Hz, as measuring devices have them: 31.
+    | Thirds
+    /// So many to an octave, from 20 Hz on: 12 is one for each note.
+    | Octave(i64)
+    /// So many that lie as far apart to the ear (*mel*), to 16,000 Hz. Most lights and pictures look best with these.
+    | Ear(i64)
+
+/// What a piece is faded in and out with, before it is taken apart.
+up type Window: u8 =
+    /// Tones that lie near each other are told apart, and what is 60 dB below them is seen.
+    | Hann
+    /// Half as sharp, but nothing of a tone is left further away, down to 90 dB.
+    | Clean
+
+up type Setup = {
+    /// How many frames are looked at, a power of two: more tells low tones apart, fewer follows faster. 4,096 at 48,000 Hz
+    /// tells what is 20 Hz apart, and is 85 ms.
+    size: i64 = 4096,
+    bands: Bands = Bands.Ear(32),
+    window: Window = Window.Hann,
+    /// How fast a band that gets quieter falls, in decibels a second. 0 is at once.
+    fall: f32 = 40.0,
+    /// What is quieter counts as this.
+    floor: f32 = -90.0,
+}
+
+/// The most bands there are, but for `Lines`.
+up let MOST = 256
+
+fn mel(hz: f64) -> f64 { return 2595.0 * math.log10(1.0 + hz / 700.0) }
+fn from_mel(m: f64) -> f64 { return 700.0 * (math.pow(10.0, m / 2595.0) - 1.0) }
+
+// ---------------------------------------------------------------------------
+// One look
+
+/// Takes rows of `setup.size` frames apart.
+up type Look = {
+    alloc: mem.Allocator,
+    setup: Setup,
+    rate: i64,
+    plan: fourier.Real[f32],
+    // The window, the piece, and its two halves.
+    room: ^f32,
+    // Where each band begins and ends, in lines.
+    edges: [MOST + 1]f32,
+    many: i64,
+    // A tone lies in several lines; the highest of them is to say how loud it is.
+    tip: f32,
+}
+fn Look.lines(l: *Look) -> i64 { return l.setup.size / 2 + 1 }
+/// How many bands there are.
+up fn Look.count(l: *Look) -> i64 { return l.many }
+/// The middle of a band.
+up fn Look.hz(l: *Look, band: i64) -> f64 {
+    let line = l.rate as f64 / l.setup.size as f64
+    if l.setup.bands == Bands.Lines { return band as f64 * line }
+    return math.sqrt(math.max(l.edges[band] as f64, 0.25) * l.edges[band + 1] as f64) * line
+}
+
+/// `Err.Refused` for a size that is no power of two between 64 and 65,536, or for more than 256 bands or none.
+up fn Look.new(alloc: mem.Allocator, setup: Setup, rate: i64) -> Look ! block.Err {
+    let n = setup.size
+    if n < 64 || n > 65536 || (n & (n - 1)) != 0 || rate < 1 { return err(block.Err.Refused) }
+    var edges: [MOST + 1]f32 = [0.0; MOST + 1]
+    let line = rate as f64 / n as f64
+    let last = (n / 2) as f64 + 0.5
+    var many = n / 2 + 1
+    match setup.bands {
+        Lines => {}
+        Thirds => {
+            many = 31
+            loop i in 0..32 { edges[i] = math.min(1000.0 * math.pow(10.0, (i as f64 - 17.5) / 10.0) / line + 0.5, last + 0.5) as f32 }
+        }
+        Octave(each) => {
+            many = math.floor(math.log2(20000.0 / 20.0) * each as f64) as i64
+            if each < 1 || many > MOST { return err(block.Err.Refused) }
+            loop i in 0..many + 1 { edges[i] = math.min(20.0 * math.exp2(i as f64 / each as f64) / line + 0.5, last + 0.5) as f32 }
+        }
+        Ear(all) => {
+            many = all
+            if many < 1 || many > MOST { return err(block.Err.Refused) }
+            let top = mel(math.min(16000.0, rate as f64 * 0.5))
+            let low = mel(20.0)
+            loop i in 0..many + 1 { edges[i] = (from_mel(low + (top - low) * i as f64 / many as f64) / line + 0.5) as f32 }
+        }
+    }
+    let room = mem.alloc_array[f32](alloc, n * 3 + 2)
+    var (power, sum) = (0.0, 0.0)
+    loop i in 0..n {
+        let x = math.TAU * i as f64 / n as f64
+        let w = match setup.window {
+            Hann => 0.5 - 0.5 * math.cos(x)
+            Clean => 0.35875 - 0.48829 * math.cos(x) + 0.14128 * math.cos(2.0 * x) - 0.01168 * math.cos(3.0 * x)
+        }
+        room[i] = w as f32
+        power += w * w
+        sum += w
+    }
+    // So that a full tone comes to 1.0: its lines together have a quarter of the window's power times `n`.
+    let by = (2.0 / math.sqrt(power * n as f64)) as f32
+    loop i in 0..n { room[i] *= by }
+    return ok(Look { alloc, setup, rate, plan: fourier.Real.new[f32](alloc, n), room, edges, many, tip: (power * n as f64 / (sum * sum)) as f32 })
+}
+up fn Look.free(l: *Look) {
+    l.plan.free()
+    mem.free_array[f32](l.alloc, l.room, l.setup.size * 3 + 2)
+}
+
+/// The power of each band, 1.0 for a full tone, of `size` frames.
+up fn Look.power(l: *Look, row: []f32, out: []f32) {
+    let n = l.setup.size
+    assert(row.len == n && out.len == l.many)
+    let (w, x, re, im) = (l.room[0..n], l.room[n..2 * n], l.room[2 * n..2 * n + n / 2 + 1], l.room[2 * n + n / 2 + 1..3 * n + 2])
+    loop i in 0..n { x[i] = row[i] * w[i] }
+    l.plan.forward(x, re, im)
+    let lines = l.lines()
+    loop i in 0..lines { re[i] = re[i] * re[i] + im[i] * im[i] }
+    // The two ends are there once, all others twice.
+    re[0] *= 0.5
+    re[lines - 1] *= 0.5
+    if l.setup.bands == Bands.Lines {
+        loop i in 0..lines { out[i] = re[i] * l.tip }
+        return
+    }
+    loop b in 0..l.many {
+        let (from, to) = (l.edges[b], l.edges[b + 1])
+        var i = from as i64
+        var sum: f32 = 0.0
+        loop i < lines && (i as f32) < to {
+            // Of a line at an edge the part that is inside.
+            sum += re[i] * (math.min(to, (i + 1) as f32) - math.max(from, i as f32))
+            i += 1
+        }
+        out[b] = sum
+    }
+}
+/// The same in decibels, and no less than the setup's `floor`.
+up fn Look.at(l: *Look, row: []f32, out: []f32) {
+    l.power(row, out)
+    units.row_to_db(out)
+    // Of a power it is half as many as of a gain.
+    loop i in 0..out.len { out[i] = math.max(out[i] * 0.5, l.setup.floor) }
+}
+
+// ---------------------------------------------------------------------------
+// While it plays
+
+/// A `mixer.Effect` that changes nothing, and can be asked by one thread what is heard there. All channels are put together.
+up type Spectrum = {
+    alloc: mem.Allocator,
+    setup: Setup,
+    look: ?Look,
+    heard: ring.Ring,
+    rate: i64,
+    // The reader's.
+    piece: ^f32,
+    now: ^f32,
+    seen: i64,
+}
+
+up fn Spectrum.clear(s: *Spectrum) { s.heard.clear() }
+up fn Spectrum.new(alloc: mem.Allocator, setup: Setup) -> *Spectrum ! block.Err {
+    // Which bands there are hangs on the rate, but how many does not.
+    let look = try Look.new(alloc, setup, 48000)
+    let s = mem.create[Spectrum](alloc)
+    let n = setup.size
+    s.* = Spectrum {
+        alloc, setup, look, heard: ring.Ring.new(alloc, n), rate: 48000, piece: mem.alloc_array[f32](alloc, n),
+        now: mem.alloc_array[f32](alloc, look.many), seen: 0,
+    }
+    s.clear()
+    loop i in 0..look.many { s.now[i] = setup.floor }
+    return ok(s)
+}
+up fn Spectrum.count(s: *Spectrum) -> i64 {
+    var l = s.look
+    return if l != null { l.many } else { 0 }
+}
+up fn Spectrum.free(s: *Spectrum) {
+    let n = s.setup.size
+    s.heard.free()
+    mem.free_array[f32](s.alloc, s.piece, n)
+    mem.free_array[f32](s.alloc, s.now, s.count())
+    var l = s.look
+    if l != null { l.free() }
+    mem.destroy(s.alloc, s)
+}
+up fn Spectrum.hz(s: *Spectrum, band: i64) -> f64 {
+    var l = s.look
+    return if l != null { l.hz(band) } else { 0.0 }
+}
+up fn Spectrum.prepare(s: *Spectrum, rate: i64, layout: block.Layout) -> void ! block.Err {
+    if rate != s.rate {
+        let look = try Look.new(s.alloc, s.setup, rate)
+        var l = s.look
+        if l != null { l.free() }
+        s.look = look
+        s.rate = rate
+    }
+    s.clear()
+    return ok()
+}
+up fn Spectrum.latency(s: *Spectrum) -> i64 { return 0 }
+up fn Spectrum.tail(s: *Spectrum) -> f64 { return 0.0 }
+up fn Spectrum.run(s: *Spectrum, b: *block.Block, key: ?*block.Block) { s.heard.add(b) }
+
+/// How loud each band is, in decibels, `count()` of them. What gets louder does so at once, what gets quieter falls.
+up fn Spectrum.read(s: *Spectrum, out: []f32) {
+    let put = s.heard.count()
+    var l = s.look
+    if l == null { return }
+    assert(out.len == l.many)
+    let piece = s.piece[0..s.setup.size]
+    s.heard.read(put, piece)
+    l.at(piece, out)
+    let down = if s.setup.fall > 0.0 { s.setup.fall * (put - s.seen) as f32 / s.rate as f32 } else { 1e9 }
+    s.seen = put
+    loop i in 0..out.len {
+        out[i] = math.max(out[i], s.now[i] - down)
+        s.now[i] = out[i]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test use kit.audio.fx.laws
+test use kit.audio.mixer
+
+test fn sines(row: []f32, tones: []f64) {
+    loop i in 0..row.len {
+        row[i] = 0.0
+        loop hz in tones { row[i] += math.sin(i as f64 * hz * math.TAU / 48000.0) as f32 }
+    }
+}
+test fn best(out: []f32) -> i64 {
+    var at = 0
+    loop i in 1..out.len { if out[i] > out[at] { at = i } }
+    return at
+}
+
+test "a full tone reads 0 in its band, and nothing far away" {
+    var row: [4096]f32 = [0.0; 4096]
+    loop window in [Window.Hann, Window.Clean][..] {
+        loop bands in [Bands.Thirds, Bands.Octave(3), Bands.Ear(24), Bands.Lines][..] {
+            var l = try Look.new(&mem.heap, Setup { bands, window }, 48000)
+            defer l.free()
+            var out: [2049]f32 = [0.0; 2049]
+            let n = l.count()
+            loop hz in [997.0, 3150.0, 7999.0][..] {
+                sines(row[..], [hz][..])
+                l.at(row[..], out[0..n])
+                let at = best(out[0..n])
+                // Between two lines a tone is up to 1.4 dB less in each; near the edge of a band some of it lies in the next.
+                assert(out[at] > -3.1 && out[at] < 0.1)
+                assert(l.hz(at) / hz > 0.85 && l.hz(at) / hz < 1.18)
+                assert(out[0] < (if window == Window.Clean { -85.0 } else { -70.0 }))
+            }
+        }
+    }
+}
+
+test "noise has in each third as much more as it is wider" {
+    var l = try Look.new(&mem.heap, Setup { size: 32768, bands: Bands.Thirds }, 48000)
+    defer l.free()
+    let row = mem.alloc_array[f32](&mem.heap, 32768)
+    defer mem.free_array[f32](&mem.heap, row, 32768)
+    var seed: u32 = 3
+    var power = 0.0
+    loop i in 0..32768 {
+        seed = seed *% 1664525 +% 1013904223
+        row[i] = (seed >> 8) as f32 / 8388608.0 - 1.0
+        power += row[i] as f64 * row[i] as f64 / 32768.0
+    }
+    var out: [31]f32 = [0.0; 31]
+    l.power(row[0..32768], out[..])
+    var sum = 0.0
+    loop i in 0..31 {
+        sum += out[i] as f64
+        if i < 12 { continue }
+        let want = power * 2.0 * l.hz(i) * (math.pow(10.0, 0.05) - math.pow(10.0, -0.05)) / 24000.0
+        assert(math.abs(out[i] as f64 / want - 1.0) < 0.35)
+    }
+    // Of a full tone the power is a half, and reads 1.0.
+    assert(math.abs(sum / (power * 2.0 * 22387.0 / 24000.0) - 1.0) < 0.03)
+}
+
+test "it keeps the laws, follows, and falls" {
+    laws.hold(fn(a: mem.Allocator) -> mixer.Effect { return Spectrum.new(a, Setup { }) catch { panic("") } }, laws.Laws { plain: true, cut: 0.0 })
+    let s = try Spectrum.new(&mem.heap, Setup { size: 1024, bands: Bands.Thirds, fall: 100.0 })
+    defer s.free()
+    try s.prepare(44100, block.STEREO)
+    var b = block.Block.new(&mem.heap, block.STEREO, 44100)
+    defer b.free(&mem.heap)
+    var out: [31]f32 = [0.0; 31]
+    s.read(out[..])
+    assert(out[17] == -90.0)
+    var at = 0
+    loop turn in 0..100 {
+        loop i in 0..128 {
+            b.row(0)[i] = math.sin(at as f64 * 1000.0 * math.TAU / 44100.0) as f32
+            b.row(1)[i] = b.row(0)[i]
+            at += 1
+        }
+        s.run(&b, null)
+    }
+    s.read(out[..])
+    assert(best(out[..]) == 17 && out[17] > -1.0 && out[17] < 0.1)
+    b.clear()
+    // A tenth of a second of nothing: ten decibels.
+    loop turn in 0..34 { s.run(&b, null) }
+    let was = out[17]
+    s.read(out[..])
+    assert(math.abs(was - out[17] - 100.0 * 34.0 * 128.0 / 44100.0) < 0.01)
+}

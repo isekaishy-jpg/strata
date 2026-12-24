@@ -1,0 +1,175 @@
+//! Long recordings that stay on the disk, for the cursors of a sampler: `kit.audio.stream.pages`, read one place at a time.
+//!
+//!     let pool = disk.create(&mem.heap)                       // its own threads read
+//!     let f = pool.acquire("piano.wav", digest)               // once for each file, however often it is asked for
+//!     let me = f.reader()                                     // a voice's number, when it begins
+//!     f.follow(me, frame, rate, first, end, repeats)          // each frame
+//!     let y = f.read(place, rate, 2, first, end)
+//!
+//! `open` is a file by itself. Whoever renders to a file may wait: then it needs no thread, and all of it is there.
+
+use std.atomic
+use std.fmt
+use std.math
+use std.mem
+use std.vec
+use kit.audio.stream
+use kit.audio.stream.pages
+use sinc
+
+// How many voices are told from each other.
+let READERS = 64
+// After how many frames a voice says again where it is; and after how many such messages, by all voices, one is taken to be
+// over that has not come any more.
+let EVERY = 256
+let GONE = READERS * 4
+// Always there: about the first second.
+let FIRST = 32768
+
+up type File = {
+    pages: *pages.Pages,
+    frames: i64,
+    ch: i64,
+    sr: i64,
+    // Only a file by itself has threads, or none, of its own.
+    own: ?*stream.Readers,
+    alloc: mem.Allocator,
+    heads: [READERS]*pages.Head,
+    calls: [READERS]i64,
+    last: [READERS]i64,
+    said: i64,
+    next: i64,
+    refs: i64,
+}
+
+fn begin(alloc: mem.Allocator, r: *stream.Readers, path: str) -> ?*File {
+    let p = pages.open(r, path, pages.Setup { pages: 16 }) catch { return null }
+    let (n, c) = (p.frames, p.info.layout.channels)
+    let kept = if n < 1 || c > 2 || p.info.rate < 1000 { false } else {
+        var fine = true
+        p.keep(0, FIRST) catch { fine = false }
+        fine
+    }
+    if !kept {
+        p.free()
+        return null
+    }
+    let first = p.head(pages.Region { }) catch {
+        p.free()
+        return null
+    }
+    let f = mem.create[File](alloc)
+    f.* = File { pages: p, frames: n, ch: c, sr: p.info.rate, own: null, alloc, heads: [first; READERS], calls: [0; READERS], last: [0; READERS], said: 0, next: 0, refs: 1 }
+    // The same region again cannot be refused.
+    loop i in 1..READERS { f.heads[i] = p.head(pages.Region { }) catch { panic("kit.synth.disk: a second head") } }
+    return f
+}
+/// With `waits` only one voice's thread may read, and it waits. `null` is a file that cannot be read, or of more than two
+/// channels.
+up fn open(alloc: mem.Allocator, path: str, waits: bool) -> ?*File {
+    let r = stream.Readers.new(alloc, stream.Setup { waits }) catch { return null }
+    let f = begin(alloc, r, path)
+    if f == null {
+        r.free()
+        return null
+    }
+    f.own = r
+    return f
+}
+up fn File.retain(f: *File) { let _ = atomic.fetch_add(&f.refs, 1, atomic.Order.AcqRel) }
+/// Once for each time it was opened, acquired or retained.
+up fn File.free(f: *File) {
+    if atomic.fetch_sub(&f.refs, 1, atomic.Order.AcqRel) > 1 { return }
+    loop h in f.heads[..] { h.free() }
+    f.pages.free()
+    let own = f.own
+    if own != null { own.free() }
+    mem.destroy(f.alloc, f)
+}
+
+/// A number for one voice.
+up fn File.reader(f: *File) -> i64 { return atomic.fetch_add(&f.next, 1, atomic.Order.Relaxed) & (READERS - 1) }
+/// Has the pages brought that a voice comes to, forwards or, if `rate` is less than 0.0, backwards, between `first` and `end`.
+up fn File.follow(f: *File, reader: i64, frame: i64, rate: f64, first: i64, end: i64, repeats: bool) {
+    if reader < 0 || f.pages.readers.waits { return }
+    let calls = atomic.load(&f.calls[reader], atomic.Order.Relaxed)
+    atomic.store(&f.calls[reader], calls + 1, atomic.Order.Relaxed)
+    if calls % EVERY != 0 { return }
+    let h = f.heads[reader]
+    h.aim(if rate < 0.0 { math.max(frame - pages.PAGE, first) } else { frame })
+    if repeats {
+        let near = if rate < 0.0 { frame - first } else { end - frame }
+        if near < pages.PAGE * 2 { let _ = h.ready(if rate < 0.0 { math.max(end - pages.PAGE, first) } else { first }) }
+    }
+    let said = atomic.fetch_add(&f.said, 1, atomic.Order.Relaxed)
+    atomic.store(&f.last[reader], said, atomic.Order.Relaxed)
+    let other = said & (READERS - 1)
+    if said - atomic.load(&f.last[other], atomic.Order.Relaxed) > GONE { f.heads[other].rest() }
+}
+/// Has a place brought that a voice will begin at.
+up fn File.request(f: *File, reader: i64, frame: i64) { if reader >= 0 { let _ = f.heads[reader].ready(frame) } }
+/// Whether a place can be read.
+up fn File.ready(f: *File, frame: i64) -> bool { return f.pages.there(frame) }
+
+fn File.near(f: *File, rows: []^f32, first: i64, n: i64, pos: f64, rate: f64, quality: i64) -> sinc.Pair {
+    let _ = f.pages.copy(first, rows[0..f.ch], n)
+    return sinc.read_rows(rows[0], rows[f.ch - 1], n, 1, pos - first as f64, rate, quality, false)
+}
+/// A place between the frames, as if there were nothing but those from `first` to `end`.
+up fn File.read(f: *File, pos: f64, rate: f64, quality: i64, first: i64, end: i64) -> sinc.Pair {
+    if !(pos >= first as f64 && pos < end as f64 && first >= 0 && end <= f.frames) { return sinc.Pair { } }
+    let (i, reach) = (pos as i64, sinc.reach(rate, quality) + 1)
+    let (a, z) = (math.max(first, i - reach), math.min(end, i + reach + 1))
+    if z - a <= 56 {
+        var room: [2][56]f32 = [[0.0; 56]; 2]
+        let rows = [room[0][..].ptr, room[1][..].ptr]
+        return f.near(rows[..], a, z - a, pos, rate, quality)
+    }
+    var room: [2][520]f32 = [[0.0; 520]; 2]
+    let rows = [room[0][..].ptr, room[1][..].ptr]
+    return f.near(rows[..], a, z - a, pos, rate, quality)
+}
+
+// ---------------------------------------------------------------------------
+// Many files
+
+type Known = { digest: []u8, file: *File }
+/// Each file once, by what is in it. Used by one thread at a time; the files by any.
+up type Pool = { alloc: mem.Allocator, readers: ?*stream.Readers, known: vec.Vec[Known] }
+
+up fn create(alloc: mem.Allocator) -> *Pool {
+    let p = mem.create[Pool](alloc)
+    p.* = Pool { alloc, readers: null, known: vec.Vec.new[Known](alloc) }
+    return p
+}
+/// `digest` tells one file from another. Whoever gets one frees it.
+up fn Pool.acquire(p: *Pool, path: str, digest: str) -> ?*File {
+    if digest.len == 0 { return null }
+    loop x in p.known.slice() {
+        if (x.digest as str) == digest {
+            x.file.retain()
+            return x.file
+        }
+    }
+    if p.readers == null { p.readers = stream.Readers.new(p.alloc, stream.Setup { threads: 2 }) catch { return null } }
+    let r = p.readers
+    if r == null { return null }
+    let f = begin(p.alloc, r, path)
+    if f == null { return null }
+    let name = mem.alloc_array[u8](p.alloc, digest.len)[0..digest.len]
+    mem.copy_bytes(name.ptr, digest.ptr, digest.len)
+    p.known.push(Known { digest: name, file: f })
+    f.retain()
+    return f
+}
+/// All files that were acquired have to be freed before.
+up fn Pool.free(p: *Pool) {
+    loop x in p.known.slice() {
+        x.file.free()
+        mem.free_array[u8](p.alloc, x.digest.ptr, x.digest.len)
+    }
+    p.known.free()
+    let r = p.readers
+    if r != null { r.free() }
+    mem.destroy(p.alloc, p)
+}

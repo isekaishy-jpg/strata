@@ -2,7 +2,7 @@
 
 [Strata](../README.md) · [kit.synth](../kit/synth/README.md)
 
-The sources behind the performer instruments: what each plays like and how to write one. See [portable instruments](instruments.md) for the format around them. Written for Strata `v1.10.2`.
+The sources behind the performer instruments: what each plays like and how to write one. See [portable instruments](instruments.md) for the format around them. Written for Strata `v1.10.3`.
 
 The source in [performer.str](../kit/synth/performer.str) runs inside a normal instrument layer and also drives [music phrases](../kit/music/phrase.str). It shares the layer's pitch, note gate, filter, envelope, modulation and sends. The source supplies its own excitation, so ordinary subtractive oscillator controls such as oscillator mix do not configure these sounds. Existing manifests opt in by adding a single `perform` line to an `init.subtractive` layer.
 
@@ -68,7 +68,7 @@ Use one `kit.music.phrase.Line` per monophonic part in a 48 kHz club session. Se
 - Join, Slide, Hold, Tail and Fall can retain phase, envelopes, string or comb memory and filter state across a boundary. A gap larger than `bridge` forces a fresh strike. Slide uses the chosen glide time. Hold can evolve via `color` and `end_color`. Tail extends the release. Fall adds a downward bend.
 - Use `onset`, `vowel`, `into` and `coda` on individual notes to override a phrase's syllable. A value of −1 inherits the patch. Ties suppress a new consonant onset. See [the reel generator](../examples/performer_assets.str).
 - Render to a bus distinct from the optional separate fundamental on the session sub bus. Use `kit.music.focus.carve(target,key,settings)` to reduce a competing band when another part enters. For streaming call `Follower.prepare` once and `tick` on stereo frames. Depth is positive dB of maximum attenuation at the center. Threshold and full are linear key levels.
-- For a live two-input vocoder, call `kit.dsp.vocoder.Bank.prepare(rate,attack,release)`, then `tick(modulator,carrier,shift,clarity,freeze)`. Use one bank per output channel. Freeze holds the 16 analysis envelopes while the carrier keeps running. Clarity passes high-frequency detail from the modulator.
+- For a live two-input vocoder, put `kit.audio.fx.vocoder` on a bus with the modulator's bus as its key. `hold` keeps the bands as they are while the carrier goes on, `hiss` lets the modulator's sibilants through, `shift` moves the formants.
 
 ## Recorded instruments
 

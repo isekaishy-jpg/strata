@@ -1,0 +1,166 @@
+//! What every effect has to keep to, so that a mixer can rely on it. For the tests of whoever writes one:
+//!
+//!     test "my effect keeps the laws" {
+//!         laws.hold(fn(a: mem.Allocator) -> mixer.Effect { return Mine.new(a, Settings { }) }, laws.Laws { })
+//!     }
+//!
+//! `hold` stops the program where one is broken, and says which:
+//!
+//! - It takes no memory while it runs, and gives back all that it took.
+//! - The same comes out however the sound is cut into blocks, up to `cut`.
+//! - What goes out is made of numbers, however loud what comes in is, and is silent again after its `tail`.
+//! - After `clear` it is as it was in the beginning, to the bit.
+//! - It works with one channel, two, and twelve, at 44,100, 48,000 and 96,000 frames a second.
+//! - With `plain`, its settings leave the sound as it is: then the same bits come out, `latency` later.
+
+use std.fmt
+use std.math
+use std.mem
+use kit.audio.block
+use kit.audio.mixer
+
+up type Laws = {
+    /// By how much what comes out may differ when the sound is cut otherwise: some effects take their settings in steps.
+    cut: f32 = 1e-6,
+    plain: bool = false,
+    /// How long it is listened to after its tail, which must not be longer than ten seconds for this.
+    seconds: f64 = 0.5,
+    /// How quiet it has to be by then.
+    quiet: f32 = 0.0003,
+    /// Whether another sound is given to it as a key.
+    key: bool = false,
+}
+
+type Counting = { inner: mem.Allocator, taken: i64 = 0, given: i64 = 0, asked: i64 = 0 }
+fn Counting.alloc(c: *Counting, size: u64, align: u64) -> ?^u8 {
+    c.taken += size as i64
+    c.asked += 1
+    return c.inner.alloc(size, align)
+}
+fn Counting.free(c: *Counting, p: ^u8, size: u64, align: u64) {
+    c.given += size as i64
+    c.asked += 1
+    c.inner.free(p, size, align)
+}
+
+fn Counting.resize(c: *Counting, p: ^u8, size: u64, new_size: u64, align: u64) -> bool { return false }
+
+// A sound with everything in it: tones, noise, a blow, and silence.
+fn given(i: i64, c: i64, rate: i64) -> f32 {
+    let t = i as f64 / rate as f64
+    if t > 0.2 && t < 0.25 { return 0.0 }
+    var x = (i * 31 + c) as u64 *% 0x9E3779B97F4A7C15
+    x = (x ^ x >> 29) *% 0xBF58476D1CE4E5B9
+    let noise = ((x >> 40) as f64 / 16777216.0 - 0.5) * 0.2
+    let hit = if i % 6000 == 100 { 0.6 } else { 0.0 }
+    return (math.sin(t * 1382.3 * (c + 1) as f64) * 0.3 + math.sin(t * 31415.9) * 0.1 + noise + hit) as f32
+}
+
+type Heard = { rows: ^f32, frames: i64, layout: block.Layout }
+fn fill(b: *block.Block, at: i64, n: i64, until: i64, gain: f32) {
+    b.frames = n
+    b.clear()
+    if at >= until { return }
+    loop c in 0..b.layout.channels { loop i in 0..math.min(n, until - at) { b.row(c)[i] = given(at + i, c, b.rate) * gain } }
+}
+// Runs all of it, in blocks of `size`, or of all sizes when that is 0.
+fn listen(e: mixer.Effect, b: *block.Block, key: *block.Block, keyed: bool, frames: i64, until: i64, size: i64, gain: f32, out: ^f32) {
+    var (at, seed) = (0, 7 as u64)
+    loop at < frames {
+        seed = seed *% 6364136223846793005 +% 1442695040888963407
+        let n = math.min(frames - at, if size > 0 { size } else { 1 + (seed >> 57) as i64 })
+        fill(b, at, n, until, gain)
+        fill(key, at, n, until, gain * 0.5)
+        if keyed { e.run(b, key) } else { e.run(b, null) }
+        loop c in 0..b.layout.channels {
+            let row = b.look(c)
+            loop i in 0..n { out[c * frames + at + i] = row[i] }
+            // It says that it is silent only when it is.
+            if b.silent { loop i in 0..n { assert(row[i] == 0.0) } }
+        }
+        at += n
+    }
+}
+
+fn broken(law: str, layout: block.Layout, rate: i64) {
+    fmt.println("kit.audio.fx.laws: {}, with {} channels at {}", law, layout.channels, rate)
+    panic("an effect breaks a law")
+}
+
+fn hold_at(make: fn(mem.Allocator) -> mixer.Effect, how: Laws, layout: block.Layout, rate: i64) {
+    var count = Counting { inner: &mem.heap }
+    let e = make(&count)
+    e.prepare(rate, layout) catch { broken("it cannot be prepared", layout, rate) }
+    let (late, tail) = (e.latency(), math.min(e.tail(), 10.0))
+    let until = rate / 2
+    let frames = until + ((tail + how.seconds) * rate as f64) as i64 + late
+    let w = layout.channels
+    let out = mem.alloc_array[f32](&mem.heap, frames * w)
+    let other = mem.alloc_array[f32](&mem.heap, frames * w)
+    defer mem.free_array[f32](&mem.heap, out, frames * w)
+    defer mem.free_array[f32](&mem.heap, other, frames * w)
+    var (b, key) = (block.Block.new(&mem.heap, layout, rate), block.Block.new(&mem.heap, layout, rate))
+    defer b.free(&mem.heap)
+    defer key.free(&mem.heap)
+
+    let asked = count.asked
+    listen(e, &b, &key, how.key, frames, until, block.FRAMES, 1.0, out)
+    if count.asked != asked { broken("it takes or gives memory while it runs", layout, rate) }
+    let end = frames - (how.seconds * rate as f64) as i64 / 2
+    loop c in 0..w {
+        if !math.is_finite(block.peak(out[c * frames..(c + 1) * frames])) { broken("what comes out is no number", layout, rate) }
+        if e.tail() <= 10.0 && block.peak(out[c * frames + end..(c + 1) * frames]) > how.quiet { broken("it goes on after its tail", layout, rate) }
+        if how.plain {
+            loop i in 0..frames {
+                let want: f32 = if i < late || i - late >= until { 0.0 } else { given(i - late, c, rate) }
+                if out[c * frames + i] != want { broken("it changes the sound, and should not", layout, rate) }
+            }
+        }
+    }
+    e.clear()
+    listen(e, &b, &key, how.key, frames, until, block.FRAMES, 1.0, other)
+    loop i in 0..frames * w { if out[i] != other[i] { broken("it is not as in the beginning after clear", layout, rate) } }
+    e.clear()
+    listen(e, &b, &key, how.key, frames, until, 0, 1.0, other)
+    var worst: f32 = 0.0
+    loop i in 0..frames * w { worst = math.max(worst, math.abs(out[i] - other[i])) }
+    if worst > how.cut {
+        fmt.println("by up to {}", worst)
+        broken("it is another sound when it is cut otherwise", layout, rate)
+    }
+    // Very loud, and then the least there is.
+    e.clear()
+    listen(e, &b, &key, how.key, rate / 10, rate / 10, block.FRAMES, 1e6, other)
+    loop i in 0..rate / 10 * w { if !math.is_finite(other[i]) { broken("what is very loud makes what is no number", layout, rate) } }
+    listen(e, &b, &key, how.key, rate / 10, rate / 10, block.FRAMES, 1e-30, other)
+    if count.asked != asked { broken("it takes or gives memory while it runs", layout, rate) }
+    e.free()
+    if count.taken != count.given { broken("it does not give back what it took", layout, rate) }
+}
+
+/// Stops the program if what `make` gives breaks a law. Each is made anew, in the allocator it is given.
+up fn hold(make: fn(mem.Allocator) -> mixer.Effect, how: Laws) {
+    hold_at(make, how, block.STEREO, 48000)
+    hold_at(make, how, block.MONO, 44100)
+    hold_at(make, how, block.SEVEN_ONE_FOUR, 48000)
+    hold_at(make, how, block.STEREO, 96000)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+type Nothing = { alloc: mem.Allocator }
+fn Nothing.prepare(n: *Nothing, rate: i64, layout: block.Layout) -> void ! block.Err { return ok() }
+fn Nothing.run(n: *Nothing, b: *block.Block, key: ?*block.Block) { }
+fn Nothing.latency(n: *Nothing) -> i64 { return 0 }
+fn Nothing.tail(n: *Nothing) -> f64 { return 0.0 }
+fn Nothing.clear(n: *Nothing) { }
+fn Nothing.free(n: *Nothing) { mem.destroy(n.alloc, n) }
+
+test "what does nothing keeps them all" {
+    hold(fn(a: mem.Allocator) -> mixer.Effect {
+        let n = mem.create[Nothing](a)
+        n.* = Nothing { alloc: a }
+        return n
+    }, Laws { cut: 0.0, plain: true })
+}

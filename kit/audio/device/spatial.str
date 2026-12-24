@@ -1,0 +1,489 @@
+//! Speakers overhead and sounds with a place of their own: Dolby Atmos, DTS:X and Windows Sonic, on a receiver or on
+//! headphones, by the one door that Windows has for all of them.
+//!
+//!     let above = try spatial.Spatial.new(alloc, spatial.Setup { })
+//!     let s = try speakers.open(alloc, speakers.Setup {
+//!         rate: 48000, layout: block.SEVEN_ONE_FOUR, machine: above, objects: above,
+//!     })
+//!     s.mix.play(&shot, mixer.Play { place: space.Place { at: roof }, object: true })
+//!
+//! **The bed** is the mix: twelve speakers, four of them overhead, as `block.SEVEN_ONE_FOUR` has them. Nothing else in a
+//! program changes, and height is heard.
+//!
+//! **Objects** are single sounds that whoever renders them sets on the speakers there are, sharper than a bed can. There are 20
+//! on a receiver with Atmos and up to 128 on headphones, for all programs together. They go past the mix: see
+//! `mixer.Play.object`.
+//!
+//! The user chooses in Windows' settings for sound, and may change that at any time. Where none of this is switched on, or the
+//! device cannot do it, this is `device.windows`, as if it had not been asked for, and the mix is folded to the speakers there
+//! are. Going from one to the other is heard as a short gap, as when the device is changed.
+//!
+//! All of them work at 48,000 frames a second and take nothing else, so a mixer at another rate gets the plain door.
+
+use std.atomic
+use std.math
+use std.mem
+use kit.audio.block
+use kit.audio.device
+use kit.audio.device.windows
+
+/// The most objects there can be.
+up let MOST = 128
+// Room for each of them, in frames: a turn of the device's, what the mixer is ahead, and the limiter's delay.
+let ROOM = 4096
+let BED = 12
+// Before any frame: the device begins with some from before the mixer's first.
+let LONG_AGO = -1 << 40
+// Windows' numbers for the twelve, in the order of `block.SEVEN_ONE_FOUR`.
+let SEATS: [BED]i32 = [0x2, 0x4, 0x8, 0x10, 0x80, 0x100, 0x20, 0x40, 0x200, 0x400, 0x800, 0x1000]
+let ALL: i32 = 0x1FFE
+let DYNAMIC: i32 = 1
+
+up type Setup = {
+    /// How many objects are asked for at the most. Others that play at the same time have to do with what is left.
+    objects: i64 = 16,
+    /// Whether the bed goes by this door even where nothing of the kind is switched on. Windows then folds it itself.
+    always: bool = false,
+}
+
+let STREAM = windows.Guid { a: 0xBAB5F473, b: 0xB423, c: 0x477B, d: [0x85, 0xF5, 0xB5, 0xA3, 0x32, 0xA0, 0x41, 0x53] }
+
+type StreamDoes = {
+    any: windows.AnyDoes,
+    left: extern com fn(*u8, *u32) -> i32,
+    service: extern com fn(*u8, *windows.Guid, *?*u8) -> i32,
+    start: extern com fn(*u8) -> i32,
+    stop: extern com fn(*u8) -> i32,
+    reset: extern com fn(*u8) -> i32,
+    begin: extern com fn(*u8, *u32, *u32) -> i32,
+    end: extern com fn(*u8) -> i32,
+    object: extern com fn(*u8, i32, *?*u8) -> i32,
+}
+type Stream = { does: *StreamDoes }
+type ObjectDoes = {
+    any: windows.AnyDoes,
+    give: extern com fn(*u8, *?^u8, *u32) -> i32,
+    last: extern com fn(*u8, u32) -> i32,
+    active: extern com fn(*u8, *i32) -> i32,
+    kind: extern com fn(*u8, *i32) -> i32,
+    place: extern com fn(*u8, f32, f32, f32) -> i32,
+    volume: extern com fn(*u8, f32) -> i32,
+}
+type Object = { does: *ObjectDoes }
+// What a stream is asked for by, and how it is wrapped.
+type Ask = { form: *windows.Wave, seats: i32, least: u32, most: u32, use_: i32, event: ?*u8, notify: ?*u8 }
+type Blob = { kind: u16, none: [3]u16, bytes: u64, at: *Ask }
+
+type Single = {
+    row: ^f32,
+    // Up to which of the mixer's frames there is sound, and where it is.
+    until: i64,
+    at: [3]f32,
+    object: ?*Object,
+}
+
+/// A `device.Machine` for `speakers.Setup.machine`, and the `mixer.Objects` for its `objects`. It is freed with the speakers.
+up type Spatial = {
+    alloc: mem.Allocator,
+    how: Setup,
+    // What finds devices, says what became of them, and plays where there is nothing better.
+    plain: *windows.Windows,
+    client: ?*windows.Spatial,
+    stream: ?*Stream,
+    bed: [BED]?*Object,
+    woven: ^f32,
+    room: i64,
+    singles: [MOST]Single,
+    rows: ^f32,
+    // How many objects may be had, by Windows' word at the last turn; read by all.
+    many: i32,
+    // Whether the bed goes by this door; read by all.
+    on: i32,
+    // The mixer's frame that the next one given is of.
+    from: i64,
+    // Whether frames are due, and how many a turn has.
+    turn: bool,
+    due: i64,
+    running: bool,
+}
+
+up fn Spatial.new(alloc: mem.Allocator, how: Setup) -> *Spatial ! block.Err {
+    let plain = try windows.new(alloc)
+    let s = mem.create[Spatial](alloc)
+    mem.zero_bytes(s as ^u8, sizeof(Spatial))
+    s.alloc = alloc
+    s.how = Setup { objects: math.clamp(how.objects, 0, MOST), always: how.always }
+    s.plain = plain
+    let n = math.max(s.how.objects, 1) * ROOM
+    s.rows = mem.alloc_array[f32](alloc, n)
+    mem.zero_bytes(s.rows as ^u8, n * 4)
+    loop i in 0..MOST { s.singles[i] = Single { row: ^s.rows[if i < s.how.objects { i * ROOM } else { 0 }], until: LONG_AGO, at: [0.0; 3], object: null } }
+    return ok(s)
+}
+
+fn Spatial.part(s: *Spatial) {
+    atomic.store(&s.many, 0, atomic.Order.Relaxed)
+    atomic.store(&s.on, 0, atomic.Order.Relaxed)
+    loop i in 0..BED {
+        windows.release(s.bed[i] as ?*u8)
+        s.bed[i] = null
+    }
+    loop i in 0..MOST {
+        windows.release(s.singles[i].object as ?*u8)
+        s.singles[i].object = null
+    }
+    windows.release(s.stream as ?*u8)
+    windows.release(s.client as ?*u8)
+    s.stream = null
+    s.client = null
+    if s.room > 0 { mem.free_array[f32](s.alloc, s.woven, s.room) }
+    s.room = 0
+}
+up fn Spatial.stop(s: *Spatial) {
+    let st = s.stream
+    if st == null {
+        s.plain.stop()
+        return
+    }
+    if !s.running { return }
+    s.running = false
+    s.plain.lend(false)
+    let _ = st.does.stop(st as *u8)
+    let _ = st.does.reset(st as *u8)
+}
+up fn Spatial.close(s: *Spatial) {
+    s.stop()
+    s.part()
+    s.plain.close()
+}
+
+// By the door for speakers overhead.
+fn Spatial.begin(s: *Spatial, how: *device.Open) -> device.Opened ! block.Err {
+    if how.alone || (how.rate != 0 && how.rate != 48000) { return err(block.Err.Unsupported) }
+    let c = (try s.plain.reach(how, &windows.SPATIAL)) as *windows.Spatial
+    s.client = c
+    var most: u32 = 0
+    try windows.need(c.does.most(c as *u8, &most))
+    // None at all is that nothing of the kind is switched on.
+    if most == 0 && !s.how.always { return err(block.Err.Unsupported) }
+    var form = windows.Wave.of(48000, block.MONO, device.Numbers.Float, 32)
+    // They know only the short kind of telling it.
+    form.tag = 3
+    form.more = 0
+    try windows.need(c.does.fits(c as *u8, &form))
+    var frames: u32 = 0
+    try windows.need(c.does.frames(c as *u8, &form, &frames))
+    if frames == 0 { return err(block.Err.Failed) }
+    var ask = Ask {
+        form: &form, seats: ALL, least: 0, most: math.min(most, s.how.objects as u32), use_: match how.use_ { Game => 6 Music => 11 Speech => 9 Talk => 3 },
+        event: s.plain.event(), notify: null,
+    }
+    var blob = Blob { kind: 65, none: [0; 3], bytes: sizeof(Ask) as u64, at: &ask }
+    var out: ?*u8 = null
+    try windows.need(c.does.make(c as *u8, (&blob) as *u8, &STREAM, &out))
+    let made = out
+    if made == null { return err(block.Err.Failed) }
+    let st = made as *Stream
+    s.stream = st
+    loop i in 0..BED {
+        var one: ?*u8 = null
+        try windows.need(st.does.object(made, SEATS[i], &one))
+        s.bed[i] = one as ?*Object
+    }
+    s.room = frames as i64 * BED
+    s.woven = mem.alloc_array[f32](s.alloc, s.room)
+    var clock: ?*u8 = null
+    let _ = st.does.service(made, &windows.CLOCK, &clock)
+    s.plain.follow(clock, 48000)
+    atomic.store(&s.many, math.min(most as i64, s.how.objects) as i32, atomic.Order.Relaxed)
+    atomic.store(&s.on, 1, atomic.Order.Relaxed)
+    s.due = 0
+    return ok(device.Opened { rate: 48000, layout: block.SEVEN_ONE_FOUR, numbers: device.Numbers.Float, bits: 32, turn: frames as i64, room: frames as i64 })
+}
+/// See `device.Machine`; here as there.
+up fn Spatial.open(s: *Spatial, how: *device.Open) -> device.Opened ! block.Err {
+    s.close()
+    match how.place { Speakers(_) => { } _ => { return s.plain.open(how) } }
+    let has = s.begin(how) catch {
+        s.close()
+        return s.plain.open(how)
+    }
+    return ok(has)
+}
+
+/// Whether the bed goes by this door just now: any thread may ask, for a menu that says so.
+up fn Spatial.is_on(s: *Spatial) -> bool { return atomic.load(&s.on, atomic.Order.Relaxed) != 0 }
+
+up fn Spatial.start(s: *Spatial) -> void ! block.Err {
+    let st = s.stream
+    if st == null { return s.plain.start() }
+    if s.running { return ok() }
+    try windows.need(st.does.start(st as *u8))
+    s.running = true
+    s.turn = false
+    s.plain.lend(true)
+    return ok()
+}
+up fn Spatial.wait(s: *Spatial, ms: i64) -> device.Woke {
+    let woke = s.plain.wait(ms)
+    if woke == device.Woke.Due { s.turn = true }
+    return woke
+}
+up fn Spatial.wake(s: *Spatial) { s.plain.wake() }
+up fn Spatial.news(s: *Spatial) -> device.News { return s.plain.news() }
+up fn Spatial.played(s: *Spatial) -> ?device.Played { return s.plain.played() }
+up fn Spatial.take(s: *Spatial) -> device.Packet ! block.Err { return s.plain.take() }
+up fn Spatial.taken(s: *Spatial, frames: i64) -> void ! block.Err { return s.plain.taken(frames) }
+up fn Spatial.list(s: *Spatial, alloc: mem.Allocator, way: device.Way) -> device.List ! block.Err { return s.plain.list(alloc, way) }
+
+up fn Spatial.room(s: *Spatial) -> i64 ! block.Err {
+    let st = s.stream
+    if st == null { return s.plain.room() }
+    // It is asked once for each time it calls, and what it is given is for that turn.
+    if !s.turn || !s.running { return ok(0) }
+    s.turn = false
+    var (left, frames) = (0 as u32, 0 as u32)
+    try windows.need(st.does.begin(st as *u8, &left, &frames))
+    var ours = 0
+    loop i in 0..s.how.objects { if s.singles[i].object != null { ours += 1 } }
+    atomic.store(&s.many, math.min(left as i64 + ours, s.how.objects) as i32, atomic.Order.Relaxed)
+    s.due = math.min(frames as i64, s.room / BED)
+    if s.due == 0 { try windows.need(st.does.end(st as *u8)) }
+    return ok(s.due)
+}
+up fn Spatial.give(s: *Spatial, frames: i64) -> ^u8 ! block.Err {
+    if s.stream == null { return s.plain.give(frames) }
+    return if frames <= s.due { ok(s.woven as ^u8) } else { err(block.Err.Refused) }
+}
+
+// Where an object's numbers for this turn go: `null` if it wants none any more.
+fn Object.floats(o: *Object, frames: i64) -> ?^f32 {
+    var at: ?^u8 = null
+    var bytes: u32 = 0
+    if o.does.give(o as *u8, &at, &bytes) < 0 || (bytes as i64) < frames * 4 { return null }
+    return at as ?^f32
+}
+// The next frames of the single sounds, each to its object, which is taken and given back as it is needed.
+fn Spatial.give_singles(s: *Spatial, st: *Stream, frames: i64) {
+    loop i in 0..s.how.objects {
+        let x = &s.singles[i]
+        if x.object == null && x.until > s.from {
+            var one: ?*u8 = null
+            // There may be none left: another program was quicker. It is not heard, then, until the mixer has seen that.
+            if st.does.object(st as *u8, DYNAMIC, &one) >= 0 { x.object = one as ?*Object }
+        }
+        let o = x.object
+        if o != null {
+            let to = o.floats(frames)
+            // A tenth of a second after its last sound it may be another program's.
+            let over = x.until + 4800 < s.from
+            if to != null {
+                loop k in 0..frames { to[k] = x.row[(s.from + k) & (ROOM - 1)] }
+                let _ = o.does.place(o as *u8, x.at[0], x.at[1], x.at[2])
+            }
+            if to == null || over {
+                let _ = o.does.last(o as *u8, frames as u32)
+                windows.release(o as *u8)
+                x.object = null
+            }
+        }
+        if x.until > s.from { loop k in 0..frames { x.row[(s.from + k) & (ROOM - 1)] = 0.0 } }
+    }
+}
+up fn Spatial.given(s: *Spatial, frames: i64, silent: bool) -> void ! block.Err {
+    let st = s.stream
+    if st == null { return s.plain.given(frames, silent) }
+    loop c in 0..BED {
+        let o = s.bed[c]
+        if o == null { continue }
+        let to = o.floats(frames)
+        if to == null { return err(block.Err.DeviceLost) }
+        if silent { loop k in 0..frames { to[k] = 0.0 } } else { loop k in 0..frames { to[k] = s.woven[k * BED + c] } }
+    }
+    s.give_singles(st, frames)
+    s.from += frames
+    s.due = 0
+    return windows.need(st.does.end(st as *u8))
+}
+
+// ---------------------------------------------------------------------------
+// Single sounds, as `mixer.Objects`. But for `places`, which any may ask, it is called by the thread that renders.
+
+/// How many sounds may go by themselves just now.
+up fn Spatial.places(s: *Spatial) -> i64 { return atomic.load(&s.many, atomic.Order.Relaxed) as i64 }
+/// What sound `i` is from the mixer's frame `frame` on, and where: in metres from the listener, to the right, up and behind.
+up fn Spatial.put(s: *Spatial, i: i64, frame: i64, row: []f32, at: [3]f32) {
+    let x = &s.singles[i]
+    // Too late or far too early for the ring.
+    if frame < s.from || frame + row.len > s.from + ROOM { return }
+    loop k in 0..row.len { x.row[(frame + k) & (ROOM - 1)] = row[k] }
+    x.until = frame + row.len
+    x.at = at
+}
+/// Which of the mixer's frames the device is given next.
+up fn Spatial.next(s: *Spatial, frame: i64) {
+    if frame == s.from { return }
+    // It went on without a device meanwhile: what still lies there is of another time.
+    loop i in 0..s.how.objects { if s.singles[i].until > s.from { mem.zero_bytes(s.singles[i].row as ^u8, ROOM * 4) } }
+    s.from = frame
+}
+
+up fn Spatial.free(s: *Spatial) {
+    s.stop()
+    s.part()
+    s.plain.free()
+    mem.free_array[f32](s.alloc, s.rows, math.max(s.how.objects, 1) * ROOM)
+    mem.destroy(s.alloc, s)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test use std.time
+
+// Runs what there is for a third of a second, silent.
+test fn runs(s: *Spatial, has: device.Opened) -> i64 ! block.Err {
+    try s.start()
+    var (given, turns) = (0, 0)
+    let until = time.now_ns() + 2000000000
+    loop given < has.rate / 3 && time.now_ns() < until {
+        if s.wait(100) != device.Woke.Due { continue }
+        let n = try s.room()
+        if n == 0 { continue }
+        assert(n <= has.room)
+        let to = try s.give(n)
+        mem.zero_bytes(to, n * has.layout.channels * has.numbers.bytes())
+        // A sound of its own, as quiet as nothing.
+        s.next(given)
+        let none: [128]f32 = [0.0; 128]
+        s.put(0, given + 128, none[..], [1.0, 2.0, -3.0])
+        try s.given(n, false)
+        given += n
+        turns += 1
+        // Asked again in the same turn, it wants nothing.
+        if s.stream != null { assert(try s.room() == 0) }
+    }
+    let p = s.played()
+    if s.stream != null && p != null { assert(p.frames >= 0 && p.frames <= given) }
+    s.stop()
+    return ok(given)
+}
+
+test "the bed goes by Windows' door, or by the plain one" {
+    loop always in [true, false][..] {
+        let s = try Spatial.new(&mem.heap, Setup { objects: 4, always })
+        defer s.free()
+        loop turn in 0..2 {
+            // A machine without sound is no fault of this.
+            let has = s.open(&device.Open { place: device.Place.Speakers(""), rate: 48000 }) catch { return }
+            assert(s.is_on() == (s.stream != null))
+            if s.stream != null { assert(has.layout == block.SEVEN_ONE_FOUR && has.rate == 48000) }
+            assert(try runs(s, has) >= has.rate / 3)
+            // Anew, and at a rate that the door does not know.
+            s.close()
+        }
+        let other = s.open(&device.Open { place: device.Place.Speakers(""), rate: 44100 }) catch { return }
+        assert(s.stream == null && other.rate == 44100 && s.places() == 0)
+    }
+}
+
+// A door that is only pretended: what `begin`, `object` and an object do as Windows says they do.
+test type Doll = { does: *ObjectDoes, of: *Pretend, row: [480]f32, at: [3]f32, ended: i64, used: bool, seat: bool }
+test type Pretend = { does: *StreamDoes, left: u32, made: i64, freed: i64, objects: [2]Doll, table: ObjectDoes }
+test fn ask_no(p: *u8, what: *windows.Guid, out: *?*u8) -> i32 { return -1 }
+test fn keep(p: *u8) -> u32 { return 1 }
+test fn doll_release(p: *u8) -> u32 {
+    let d = p as *Doll
+    d.used = false
+    d.of.freed += 1
+    d.of.left += 1
+    return 0
+}
+test fn doll_give(p: *u8, at: *?^u8, bytes: *u32) -> i32 {
+    at.* = (^(p as *Doll).row[0]) as ^u8
+    bytes.* = 1920
+    return 0
+}
+test fn doll_last(p: *u8, frames: u32) -> i32 {
+    (p as *Doll).ended += 1
+    return 0
+}
+test fn doll_say(p: *u8, x: *i32) -> i32 { return 0 }
+test fn doll_place(p: *u8, x: f32, y: f32, z: f32) -> i32 {
+    (p as *Doll).at = [x, y, z]
+    return 0
+}
+test fn doll_volume(p: *u8, x: f32) -> i32 { return 0 }
+test fn door_left(p: *u8, n: *u32) -> i32 { return 0 }
+test fn door_service(p: *u8, what: *windows.Guid, out: *?*u8) -> i32 { return -1 }
+test fn door_do(p: *u8) -> i32 { return 0 }
+test fn door_begin(p: *u8, left: *u32, frames: *u32) -> i32 {
+    left.* = (p as *Pretend).left
+    frames.* = 480
+    return 0
+}
+test fn door_object(p: *u8, kind: i32, out: *?*u8) -> i32 {
+    let d = p as *Pretend
+    loop i in 0..2 {
+        let o = &d.objects[i]
+        if o.used || d.left == 0 { continue }
+        o.used = true
+        d.left -= 1
+        d.made += 1
+        out.* = o as *u8
+        return 0
+    }
+    return -1
+}
+
+test "a sound of its own goes to an object, frame by frame, which is given back when it is done" {
+    let s = Spatial.new(&mem.heap, Setup { objects: 4 }) catch { return }
+    var any = windows.AnyDoes { ask: ask_no, keep, release: keep }
+    var does = StreamDoes { any, left: door_left, service: door_service, start: door_do, stop: door_do, reset: door_do, begin: door_begin, end: door_do, object: door_object }
+    any.release = doll_release
+    let d = mem.create[Pretend](&mem.heap)
+    defer mem.destroy(&mem.heap, d)
+    mem.zero_bytes(d as ^u8, sizeof(Pretend))
+    d.does = &does
+    d.left = 2
+    d.table = ObjectDoes { any, give: doll_give, last: doll_last, active: doll_say, kind: doll_say, place: doll_place, volume: doll_volume }
+    loop i in 0..2 {
+        d.objects[i].does = &d.table
+        d.objects[i].of = d
+    }
+    s.stream = d as *u8 as *Stream
+    s.room = 480 * BED
+    s.woven = mem.alloc_array[f32](&mem.heap, s.room)
+    s.running = true
+    var made = 0
+    var seen = 0
+    loop turn in 0..40 {
+        let from = turn * 480
+        s.turn = true
+        assert(try s.room() == 480)
+        let _ = try s.give(480)
+        s.next(from - 80)
+        // The mixer goes by 128 and is ahead. The sound ends in the tenth turn.
+        loop made < from + 480 {
+            var row: [128]f32 = [0.0; 128]
+            loop k in 0..128 { row[k] = (made + k) as f32 }
+            if made < 4800 && s.places() > 0 { s.put(1, made, row[..], [1.0, 2.0, -3.0]) }
+            made += 128
+        }
+        try s.given(480, true)
+        if turn == 0 { assert(s.places() == 2 && d.made == 1) }
+        if !d.objects[0].used { continue }
+        assert(d.objects[0].at == [1.0 as f32, 2.0, -3.0])
+        loop k in 0..480 {
+            let f = from - 80 + k
+            let want = if f >= 0 && f < 4864 { f as f32 } else { 0.0 as f32 }
+            assert(d.objects[0].row[k] == want)
+            seen += 1
+        }
+    }
+    // Its last sound was in the eleventh turn, and a tenth of a second later it went.
+    assert(d.made == 1 && d.freed == 1 && d.objects[0].ended == 1 && seen > 18 * 480 && seen < 24 * 480 && s.places() == 2)
+    s.stream = null
+    s.running = false
+    s.free()
+}

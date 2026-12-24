@@ -1,0 +1,681 @@
+//! Sound that comes in: from a microphone, from all that the computer plays, or from one program.
+//!
+//!     let mic = try microphone.open(alloc, microphone.Setup { })
+//!     defer mic.free()
+//!     let n = mic.read(&b)                                    // the next frames, up to 128 of them, from any one thread
+//!
+//!     try mic.record(alloc, 10.0, 0.3)                        // up to 10 s, from 0.3 s ago
+//!     var take = try mic.finish()                             // a `sound.Sound`
+//!
+//!     let v = m.play_from(mic.listen(), mixer.Play { })       // heard as it comes: a guitar, a karaoke
+//!
+//! `Setup.of` says what is listened to: `device.Place.Heard("")` is all that the usual speakers play, `Program(id)` what one
+//! program does, and `AllBut(id)` all but that. The last two need Windows 10 of 2020 or later, and say `Err.Unsupported`
+//! before.
+//!
+//! **Time goes on.** It follows the usual device as `speakers` does. While there is none, and while a program that is listened
+//! to is silent, what comes in is silence, as long as it took: a recording of a minute is a minute long.
+//!
+//! **The past is kept**, `Setup.kept` seconds of it, for all who read, each at its own place: `read`, a recording, and one who
+//! listens. Who falls further behind loses what was longest ago, and `missed` says how much.
+
+use std.atomic
+use std.math
+use std.mem
+use std.sync
+use std.time
+use block
+use device
+use mixer
+use past
+use sound
+use kit.audio.device.windows
+test use kit.audio.device.none
+
+up type Setup = {
+    of: device.Place = device.Place.Microphone(""),
+    /// 0, and `null`, are as the device does. They stay, whatever device comes later.
+    rate: i64 = 0,
+    layout: ?block.Layout = null,
+    delay: device.Delay = device.Delay.Usual,
+    /// `Talk` takes the device that is for calls, and with it what Windows and its driver do there against echo and noise.
+    use_: device.Use = device.Use.Game,
+    /// As it is, without what the driver changes. For music and for measuring.
+    raw: bool = false,
+    /// How many seconds of the past are kept, from 0.1 to 600.
+    kept: f64 = 2.0,
+    /// Something else than Windows' devices. It is freed with this.
+    machine: ?device.Machine = null,
+}
+
+up type State: u8 =
+    | Hearing
+    /// There is no device just now, or the one that was asked for by name is away: silence comes in until it is back.
+    | Waiting
+
+type Want: u8 = | Nothing | Use | Record | Finish | Quit
+
+let ID = 256
+let AGAIN = 500
+// How many places where something went lost a recording notes.
+let GAPS = 64
+
+type Take = {
+    alloc: mem.Allocator,
+    rows: [block.CHANNELS]^f32,
+    room: i64,
+    // From where in what came in, and how much there is.
+    from: i64,
+    have: i64,
+    gaps: [GAPS]i64,
+    many: i64,
+}
+
+/// The microphone as a source for a mixer, which `listen` gives. It lies a little behind what comes in.
+up type Live = { m: *Microphone, late: ?*past.Late }
+
+up type Microphone = {
+    alloc: mem.Allocator,
+    rate: i64,
+    layout: block.Layout,
+    machine: device.Machine,
+    how: Setup,
+    thread: sync.Thread,
+    asking: sync.Mutex,
+    want: i32,
+    answered: sync.Event,
+    failed: ?block.Err,
+    next: [ID]u8,
+    next_long: i64,
+    state: i32,
+    changed: i32,
+
+    // The last seconds, or a little more.
+    ring: past.Past,
+    // The loudest since it was last asked, as the bits of an f32, and that of the latest frames.
+    peak: i32,
+    now_loud: i32,
+
+    // Where `read` is, and what it lost.
+    at: i64,
+    lost: i64,
+    live: Live,
+    // The recording, as whoever asks sees it, and as the thread does.
+    next_take: ?*Take,
+    taking: ?*Take,
+    taken_so_far: i64,
+
+    // The thread's.
+    id: [ID]u8,
+    id_long: i64,
+    is_open: bool,
+    quit: bool,
+    has: device.Opened,
+    listens: bool,
+    fold: block.Fold,
+    laid: [block.CHANNELS]^f32,
+    laid_long: i64,
+    // Up to which moment there is sound, by the clock.
+    until: i64,
+}
+
+/// Devices that record. Freed by `free`.
+up fn devices(alloc: mem.Allocator) -> device.List ! block.Err {
+    let w = try windows.new(alloc)
+    defer w.free()
+    return w.list(alloc, device.Way.In)
+}
+
+// `n` more frames, or silence.
+fn Microphone.add(m: *Microphone, from: ?[]^f32, n: i64) {
+    var most: f32 = 0.0
+    if from != null { loop c in 0..m.layout.channels { most = math.max(most, block.peak(from[c][0..n])) } }
+    m.ring.add(from, n)
+    atomic.store(&m.now_loud, (&most as *i32).*, atomic.Order.Relaxed)
+    // Floats from 0 on are in the order of their bits.
+    if (&most as *i32).* > atomic.load(&m.peak, atomic.Order.Relaxed) { atomic.store(&m.peak, (&most as *i32).*, atomic.Order.Relaxed) }
+}
+
+// ---------------------------------------------------------------------------
+// Heard as it comes
+
+up fn Live.rate(l: *Live) -> i64 { return l.m.rate }
+up fn Live.layout(l: *Live) -> block.Layout { return l.m.layout }
+up fn Live.loud(l: *Live) -> f32 {
+    var bits = atomic.load(&l.m.now_loud, atomic.Order.Relaxed)
+    return (&bits as *f32).*
+}
+/// It cannot go elsewhere.
+up fn Live.tape(l: *Live) -> ?mixer.Tape { return null }
+up fn Live.skip(l: *Live, frames: i64) -> i64 {
+    let late = l.late
+    if late != null { late.again() }
+    return frames
+}
+up fn Live.fill(l: *Live, rows: []^f32, frames: i64) -> i64 {
+    let late = l.late
+    if late == null { return 0 }
+    late.fill(&l.m.ring, rows, frames)
+    return frames
+}
+
+/// Gives it to a mixer: `m.play_from(mic.listen(), how)`. By one voice at a time, that must be over before `free`.
+up fn Microphone.listen(m: *Microphone) -> mixer.Source {
+    let l = &m.live
+    if l.late == null {
+        let late = mem.create[past.Late](m.alloc)
+        late.* = past.Late.new(m.alloc, m.layout.channels, m.rate, m.has.turn as f64 * 2.0 / m.rate as f64 + 0.0147)
+        l.late = late
+    }
+    let _ = l.skip(0)
+    return l
+}
+
+// ---------------------------------------------------------------------------
+// The thread that hears
+
+// What has come in since goes into the recording.
+fn Microphone.keep(m: *Microphone) {
+    let t = m.taking
+    if t == null { return }
+    loop t.have < t.room {
+        let n = math.min(math.min(t.room - t.have, m.ring.written - t.from - t.have), 4096)
+        if n <= 0 { break }
+        var to: [block.CHANNELS]^f32 = t.rows
+        loop c in 0..m.layout.channels { to[c] = ^t.rows[c][t.have] }
+        let _ = m.ring.copy(t.from + t.have, n, to[0..m.layout.channels])
+        t.have += n
+    }
+    atomic.store(&m.taken_so_far, t.have, atomic.Order.Release)
+}
+fn Microphone.gap(m: *Microphone) {
+    let t = m.taking
+    if t == null || t.many == GAPS || m.ring.written < t.from { return }
+    t.gaps[t.many] = m.ring.written - t.from
+    t.many += 1
+}
+// Silence up to that moment.
+fn Microphone.still(m: *Microphone, ns: i64) {
+    let n = math.min((ns - m.until) / 1000 * m.rate / 1000000, m.ring.long / 2)
+    if n <= 0 { return }
+    m.until += n * 1000000000 / m.rate
+    m.add(null, n)
+    m.keep()
+}
+
+// `n` frames as the device has them, into rows.
+fn Microphone.lay(m: *Microphone, at: ^u8, first: i64, n: i64) {
+    let d = m.has.layout.channels
+    loop c in 0..d {
+        let row = m.laid[c]
+        match m.has.numbers {
+            Float => {
+                let x = at as ^f32
+                loop i in 0..n { row[i] = x[(first + i) * d + c] }
+            }
+            Short => {
+                let x = at as ^i16
+                loop i in 0..n { row[i] = x[(first + i) * d + c] as f32 / 32768.0 }
+            }
+            Three => {
+                loop i in 0..n {
+                    let x = ^at[((first + i) * d + c) * 3]
+                    row[i] = ((x[0] as i32) << 8 | (x[1] as i32) << 16 | (x[2] as i32) << 24) as f32 / 2147483648.0
+                }
+            }
+            Whole => {
+                let x = at as ^i32
+                loop i in 0..n { row[i] = x[(first + i) * d + c] as f32 / 2147483648.0 }
+            }
+        }
+    }
+}
+fn Microphone.hear(m: *Microphone) -> void ! block.Err {
+    let c = m.layout.channels
+    loop {
+        let p = try m.machine.take()
+        if p.frames == 0 { return ok() }
+        // What went lost before it, or was silence that nobody said, is made up for.
+        if p.ns > 0 {
+            let off = p.ns - m.until
+            if (p.broken && off > 1000000) || (m.listens && off > 20000000) {
+                if p.broken { m.gap() }
+                m.still(p.ns)
+            }
+            m.until = p.ns
+        }
+        m.until += p.frames * 1000000000 / m.rate
+        let at = p.at
+        var i = 0
+        loop i < p.frames {
+            let n = math.min(p.frames - i, m.laid_long)
+            if p.silent || at == null {
+                m.add(null, n)
+            } else {
+                m.lay(at, i, n)
+                if m.has.layout == m.layout {
+                    m.add(m.laid[0..c], n)
+                } else {
+                    // The folded rows lie behind the ones that are read.
+                    var to: [block.CHANNELS]^f32 = m.laid
+                    loop k in 0..c { to[k] = ^m.laid[k][m.laid_long] }
+                    m.fold.rows(m.laid[0..m.has.layout.channels], to[0..c], n)
+                    m.add(to[0..c], n)
+                }
+            }
+            i += n
+        }
+        m.keep()
+        try m.machine.taken(p.frames)
+    }
+    return ok()
+}
+
+fn named(p: device.Place, id: str) -> device.Place {
+    return match p {
+        Microphone(_) => device.Place.Microphone(id)
+        Heard(_) => device.Place.Heard(id)
+        _ => p
+    }
+}
+fn Microphone.begin(m: *Microphone) -> void ! block.Err {
+    let id = m.id[0..m.id_long] as str
+    m.has = try m.machine.open(&device.Open { place: named(m.how.of, id), rate: m.how.rate, delay: m.how.delay, use_: m.how.use_, raw: m.how.raw })
+    m.is_open = true
+    return ok()
+}
+fn Microphone.sound(m: *Microphone) -> void ! block.Err {
+    if m.has.layout != m.layout { m.fold = block.Fold.usual(m.has.layout, m.layout) }
+    try m.machine.start()
+    atomic.store(&m.state, State.Hearing as i32, atomic.Order.Release)
+    return ok()
+}
+fn Microphone.drop(m: *Microphone) {
+    m.machine.stop()
+    m.machine.close()
+    m.is_open = false
+    atomic.store(&m.state, State.Waiting as i32, atomic.Order.Release)
+}
+fn Microphone.attempt(m: *Microphone) -> void ! block.Err {
+    m.begin() catch |x| {
+        m.drop()
+        return err(x)
+    }
+    m.sound() catch |x| {
+        m.drop()
+        return err(x)
+    }
+    return ok()
+}
+
+fn Microphone.orders(m: *Microphone) {
+    let want = atomic.load(&m.want, atomic.Order.Acquire)
+    if want == Want.Nothing as i32 { return }
+    var why: ?block.Err = null
+    if want == Want.Quit as i32 {
+        m.quit = true
+    } else if want == Want.Use as i32 {
+        let (id, long) = (m.id, m.id_long)
+        m.drop()
+        m.id = m.next
+        m.id_long = m.next_long
+        m.attempt() catch |x| { why = x }
+        if why != null && m.id_long > 0 {
+            m.id = id
+            m.id_long = long
+            m.attempt() catch { }
+        } else {
+            why = null
+        }
+    } else if want == Want.Record as i32 {
+        // How far back was asked for in `from`.
+        m.taking = m.next_take
+        let t = m.taking
+        if t != null { t.from = math.max(m.ring.written - math.min(t.from, m.ring.long * 3 / 4), 0) }
+        m.keep()
+    } else {
+        m.keep()
+        m.taking = null
+    }
+    m.failed = why
+    atomic.store(&m.want, Want.Nothing as i32, atomic.Order.Release)
+    m.answered.set()
+}
+
+fn first_time(m: *Microphone) -> void ! block.Err {
+    var why: ?block.Err = null
+    m.begin() catch |x| { why = x }
+    // Only that there is no device just now is no error.
+    if why != null && (m.id_long > 0 || why != block.Err.NoDevice) { return err(why) }
+    m.rate = if why != null && m.how.rate > 0 { m.how.rate } else { m.has.rate }
+    let layout = m.how.layout
+    m.layout = if layout != null { layout } else { m.has.layout }
+    m.how.rate = m.rate
+    m.ring = past.Past.new(m.alloc, m.layout.channels, m.rate, math.ceil(m.how.kept * m.rate as f64) as i64 + m.rate / 10)
+    if why == null { m.sound() catch { m.drop() } }
+    return ok()
+}
+
+fn hearing(m: *Microphone) -> u32 {
+    first_time(m) catch |x| {
+        m.machine.close()
+        m.failed = x
+        m.answered.set()
+        return 1
+    }
+    m.failed = null
+    m.until = time.now_ns()
+    m.answered.set()
+    var tried = time.now_ns()
+    loop {
+        m.orders()
+        if m.quit { break }
+        let news = m.machine.news()
+        if news.any { atomic.store(&m.changed, 1, atomic.Order.Release) }
+        let now = time.now_ns()
+        var again = !m.is_open && (news.any || now - tried > AGAIN * 1000000)
+        if m.is_open && (news.lost || (news.usual && m.id_long == 0)) {
+            m.drop()
+            m.gap()
+            again = true
+        }
+        if again {
+            tried = now
+            m.attempt() catch { }
+        }
+        if !m.is_open {
+            m.still(time.now_ns())
+            let _ = m.machine.wait(10)
+            continue
+        }
+        let _ = m.machine.wait(50)
+        m.hear() catch {
+            m.drop()
+            m.gap()
+            tried = 0
+        }
+        // While nobody plays, nothing comes of it: so much later than usual, it is silence.
+        if m.listens && time.now_ns() - m.until > 60000000 { m.still(time.now_ns() - 40000000) }
+    }
+    m.drop()
+    return 0
+}
+
+// ---------------------------------------------------------------------------
+// What a program calls
+
+fn Microphone.done(m: *Microphone) {
+    let alloc = m.alloc
+    m.machine.free()
+    if m.ring.long > 0 { m.ring.free() }
+    loop c in 0..block.CHANNELS { mem.free_array[f32](alloc, m.laid[c], m.laid_long * 2) }
+    let late = m.live.late
+    if late != null {
+        late.free()
+        mem.destroy(alloc, late)
+    }
+    mem.destroy(alloc, m)
+}
+
+/// Opens it. What comes in is kept from now on. `Err.Denied` if the user does not let programs hear.
+up fn open(alloc: mem.Allocator, how: Setup) -> *Microphone ! block.Err {
+    let id = match how.of { Microphone(x) => x, Heard(x) => x, Speakers(x) => x, _ => "" }
+    let speakers = match how.of { Speakers(_) => true, _ => false }
+    if speakers || id.len > ID || how.rate < 0 || how.rate > 1000000 || !(how.kept >= 0.1 && how.kept <= 600.0) { return err(block.Err.Refused) }
+    let given = how.machine
+    let machine: device.Machine = if given != null { given } else { (try windows.new(alloc)) as device.Machine }
+    let m = mem.create[Microphone](alloc)
+    mem.zero_bytes(m as ^u8, sizeof(Microphone))
+    m.alloc = alloc
+    m.machine = machine
+    m.how = how
+    m.answered = sync.Event.new(true)
+    m.id_long = id.len
+    loop i in 0..id.len { m.id[i] = id[i] }
+    m.has = device.Opened { }
+    m.layout = block.STEREO
+    m.listens = match how.of { Microphone(_) => false, _ => true }
+    m.laid_long = 512
+    loop c in 0..block.CHANNELS { m.laid[c] = mem.alloc_array[f32](alloc, m.laid_long * 2) }
+    m.fold = block.Fold.usual(block.STEREO, block.STEREO)
+    m.live.m = m
+    m.state = State.Waiting as i32
+    m.thread = sync.spawn(hearing, m)
+    m.answered.wait()
+    let why = m.failed
+    if why != null {
+        m.thread.join()
+        m.done()
+        return err(why)
+    }
+    return ok(m)
+}
+
+// The lock is held by who asks.
+fn Microphone.ask(m: *Microphone, want: Want) -> void ! block.Err {
+    atomic.store(&m.want, want as i32, atomic.Order.Release)
+    m.machine.wake()
+    m.answered.wait()
+    let why = m.failed
+    return if why != null { err(why) } else { ok() }
+}
+
+/// The same, but no more than `most`.
+up fn Microphone.read_some(m: *Microphone, b: *block.Block, most: i64) -> i64 {
+    assert(b.layout.channels == m.layout.channels)
+    loop {
+        let n = math.min(m.ring.count() - m.at, math.min(most, block.FRAMES))
+        b.frames = n
+        b.silent = false
+        if n <= 0 { return 0 }
+        if m.ring.copy(m.at, n, b.rows[0..m.layout.channels]) {
+            m.at += n
+            return n
+        }
+        // It was too late. A little further on than need be, or it would be too late again at once.
+        let next = m.ring.first()
+        m.lost += next - m.at
+        m.at = next
+    }
+    return 0
+}
+/// The next frames that came in, up to 128 of them, into `b`, whose rate and layout are to be the microphone's: how many there
+/// were. 0 is that there are none yet. By one thread at a time.
+up fn Microphone.read(m: *Microphone, b: *block.Block) -> i64 { return m.read_some(b, block.FRAMES) }
+/// When the frame that `read` gives next came in, by `std.time.now_ns`, all unevenness taken away; null in the first half a
+/// second. `speech.echo` puts what the speakers played beside it by that.
+up fn Microphone.time(m: *Microphone) -> ?f64 {
+    let line = m.ring.line()
+    return if line != null { line.when(m.at as f64) } else { null }
+}
+/// How many frames wait to be read, and how many were lost as `read` was not called for longer than the past is kept.
+up fn Microphone.waiting(m: *Microphone) -> i64 { return m.ring.count() - m.at }
+up fn Microphone.missed(m: *Microphone) -> i64 { return m.lost }
+/// Leaves out what waits: `read` goes on with what comes from now on, or from so many seconds ago, as far as they are kept.
+up fn Microphone.catch_up(m: *Microphone, ago: f64) {
+    let w = m.ring.count()
+    m.at = math.max(w - math.min(math.round(math.max(ago, 0.0) * m.rate as f64) as i64, m.ring.long * 3 / 4), 0)
+}
+
+/// The loudest since it was last asked, 1.0 being full scale: for a meter, or to see whether anybody speaks.
+up fn Microphone.loudest(m: *Microphone) -> f32 {
+    var x = atomic.exchange(&m.peak, 0, atomic.Order.AcqRel)
+    return (&x as *f32).*
+}
+
+/// Begins to record, for so many seconds at most, from `ago` seconds ago on as far as they are kept: whoever presses a key
+/// presses it late. One recording at a time: `Err.Busy`. Its memory is taken here, all of it.
+up fn Microphone.record(m: *Microphone, alloc: mem.Allocator, seconds: f64, ago: f64) -> void ! block.Err {
+    if !(seconds > 0.0 && seconds <= 86400.0 && ago >= 0.0) { return err(block.Err.Refused) }
+    m.asking.lock()
+    defer m.asking.unlock()
+    if m.next_take != null { return err(block.Err.Busy) }
+    let t = mem.create[Take](alloc)
+    let room = math.ceil(seconds * m.rate as f64) as i64
+    t.alloc = alloc
+    t.room = room
+    t.from = math.round(math.min(ago, 1000.0) * m.rate as f64) as i64
+    t.have = 0
+    t.many = 0
+    loop c in 0..m.layout.channels { t.rows[c] = mem.alloc_array[f32](alloc, room) }
+    atomic.store(&m.taken_so_far, 0, atomic.Order.Relaxed)
+    // The thread that hears looks at it only when asked.
+    m.next_take = t
+    return m.ask(Want.Record)
+}
+/// How many seconds the recording has.
+up fn Microphone.recorded(m: *Microphone) -> f64 { return atomic.load(&m.taken_so_far, atomic.Order.Acquire) as f64 / m.rate as f64 }
+/// Ends the recording and gives it, from the memory that `record` was given. Where something went lost, by a device that was
+/// changed or a computer too busy, there is a marker "lost". `Err.NotFound` if none was begun.
+up fn Microphone.finish(m: *Microphone) -> sound.Sound ! block.Err {
+    m.asking.lock()
+    defer m.asking.unlock()
+    let t = m.next_take
+    if t == null { return err(block.Err.NotFound) }
+    m.next_take = null
+    m.ask(Want.Finish) catch { }
+    var rows: [block.CHANNELS][]f32 = [t.rows[0][0..0]; block.CHANNELS]
+    let c = m.layout.channels
+    loop i in 0..c { rows[i] = t.rows[i][0..t.have] }
+    var s = sound.of(t.alloc, rows[0..c], m.rate, sound.Hold.Float)
+    s.layout = m.layout
+    loop i in 0..t.many { if t.gaps[i] < t.have { s.tags.mark(t.gaps[i], 0, "lost") } }
+    loop i in 0..c { mem.free_array[f32](t.alloc, t.rows[i], t.room) }
+    mem.destroy(t.alloc, t)
+    return ok(s)
+}
+
+/// Goes over to another device, by its id, or to whichever is the usual one, by "". If one that is named is not there, all
+/// stays as it was, and that is the error.
+up fn Microphone.choose(m: *Microphone, id: str) -> void ! block.Err {
+    if id.len > ID { return err(block.Err.NotFound) }
+    m.asking.lock()
+    defer m.asking.unlock()
+    loop i in 0..id.len { m.next[i] = id[i] }
+    m.next_long = id.len
+    return m.ask(Want.Use)
+}
+up fn Microphone.state(m: *Microphone) -> State { return if atomic.load(&m.state, atomic.Order.Acquire) == State.Hearing as i32 { State.Hearing } else { State.Waiting } }
+/// Whether devices came, went or changed since it was last asked, so that a list of them is no longer right.
+up fn Microphone.changed(m: *Microphone) -> bool { return atomic.exchange(&m.changed, 0, atomic.Order.AcqRel) != 0 }
+
+/// Ends it and frees all of it. A voice that listens must be over.
+up fn Microphone.free(m: *Microphone) {
+    m.asking.lock()
+    m.ask(Want.Quit) catch { }
+    m.asking.unlock()
+    m.thread.join()
+    let t = m.next_take
+    if t != null {
+        loop i in 0..m.layout.channels { mem.free_array[f32](t.alloc, t.rows[i], t.room) }
+        mem.destroy(t.alloc, t)
+    }
+    m.done()
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+fn count(frame: i64, channel: i64) -> f32 { return (frame % 40000) as f32 / 65536.0 + channel as f32 * 0.25 }
+fn tone(frame: i64, channel: i64) -> f32 { return math.sin(frame as f64 * 0.0628318530717958) as f32 * 0.5 }
+
+test "what comes in is read, recorded from before one asked, and lost by who comes late" {
+    let n = none.new(&mem.heap, 48000, block.STEREO)
+    n.hears = count
+    let m = try open(&mem.heap, Setup { machine: n, kept: 0.5 })
+    defer m.free()
+    assert(m.state() == State.Hearing && m.rate == 48000 && n.run(4800))
+    var b = block.Block.new(&mem.heap, block.STEREO, 48000)
+    defer b.free(&mem.heap)
+    var got = 0
+    loop {
+        let k = m.read(&b)
+        if k == 0 { break }
+        loop i in 0..k { assert(b.look(0)[i] == count(got + i, 0) && b.look(1)[i] == count(got + i, 1)) }
+        got += k
+    }
+    assert(got == 4800 && m.waiting() == 0 && m.loudest() > 0.3 && m.loudest() == 0.0)
+    // From a twentieth of a second ago, for a fifth.
+    try m.record(&mem.heap, 0.2, 0.05)
+    m.record(&mem.heap, 0.2, 0.05) catch |x| { assert(x == block.Err.Busy) }
+    assert(n.run(4800) && m.recorded() > 0.149 && n.run(9600))
+    var s = try m.finish()
+    defer s.free()
+    assert(s.frames == 9600 && s.layout == block.STEREO && s.tags.markers.len == 0)
+    loop i in 0..9600 { assert(s.floats(0)[i] == count(2400 + i, 0)) }
+    var none_begun = false
+    let _ = m.finish() catch |x| {
+        none_begun = x == block.Err.NotFound
+        s
+    }
+    assert(none_begun)
+    // Behind by more than is kept.
+    assert(n.run(48000))
+    let k = m.read(&b)
+    assert(k == 128 && m.missed() > 0 && b.look(0)[0] == count(4800 + m.missed(), 0))
+    m.catch_up(0.01)
+    assert(m.waiting() == 480)
+}
+
+test "a microphone goes and another comes: silence as long as that took, and a mark" {
+    let n = none.new(&mem.heap, 48000, block.STEREO)
+    n.hears = tone
+    let m = try open(&mem.heap, Setup { machine: n, layout: block.MONO })
+    defer m.free()
+    assert(n.run(960))
+    try m.record(&mem.heap, 3.0, 0.0)
+    assert(n.run(4800))
+    n.lose()
+    loop m.state() == State.Hearing { time.sleep_ms(1) }
+    time.sleep_ms(100)
+    n.back(44100, block.MONO)
+    assert(n.run(4800) && m.state() == State.Hearing && m.changed())
+    var s = try m.finish()
+    defer s.free()
+    let gap = s.frames - 9600
+    assert(s.layout == block.MONO && gap > 2400 && gap < 48000)
+    let at = s.marker("lost")
+    assert(at != null && at == 0.1)
+    loop i in 0..4800 { assert(math.abs(s.floats(0)[i] - tone(960 + i, 0)) < 1e-6 && math.abs(s.floats(0)[4800 + gap + i] - tone(i, 0)) < 1e-6) }
+    assert(block.peak(s.floats(0)[4800..4800 + gap]) == 0.0)
+}
+
+test "heard through a mixer whose clock is another, it neither runs dry nor falls behind" {
+    // The mixer's device is slower or faster by five in ten thousand, more than any two devices are apart.
+    loop off in [0, 1, -1][..] {
+        let n = none.new(&mem.heap, 48000, block.MONO)
+        n.hears = tone
+        let m = try open(&mem.heap, Setup { machine: n })
+        let mix = try mixer.Mixer.new(&mem.heap, mixer.Setup { layout: block.MONO })
+        assert(n.run(2400))
+        let v = mix.play_from(m.listen(), mixer.Play { })
+        var out: [512]f32 = [0.0; 512]
+        var (made, most, before) = (0, 0.0 as f32, 0.0 as f32)
+        loop i in 1..1500 {
+            assert(n.run(480))
+            let want = 480 * i + off * 480 * i / 2000
+            loop made < want {
+                let k = math.min(want - made, 512)
+                mix.render(out[0..k])
+                // After the first moment not one step is steeper than the tone.
+                if made > 9600 {
+                    most = math.max(most, math.abs(out[0] - before))
+                    loop j in 1..k { most = math.max(most, math.abs(out[j] - out[j - 1])) }
+                }
+                before = out[k - 1]
+                made += k
+            }
+        }
+        assert(most > 0.03 && most < 0.0325)
+        // Behind by about what it was to be: 20 ms and the way of the filter.
+        let late = m.live.late
+        if late == null { return }
+        let behind = m.ring.written - (late.base + (late.place.at >> 32))
+        assert(behind > 480 && behind < 2600)
+        let _ = mix.stop(v, 0.0)
+        loop i in 0..4 { mix.render(out[..]) }
+        assert(mix.state(v) == mixer.State.Over)
+        mix.free()
+        m.free()
+    }
+}

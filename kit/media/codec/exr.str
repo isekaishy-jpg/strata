@@ -1,13 +1,17 @@
 //! OpenEXR images: half and full float, in rows or tiles, with every compression of OpenEXR 2 and 3.
-//! Written plain or as ZIP. Not read: deep and multi-part files, subsampled channels, and files with
-//! none of the channels R, G, B, A and Y. Those give `Unsupported`, never a wrong picture.
+//! Written plain or as ZIP. One picture is read: of a file with several parts or layers the one that
+//! has the colours, of a deep file what is seen from the front. Brightness with two colour channels
+//! of a quarter the size (`Y`, `RY`, `BY`) becomes colour. A file without any of that gives
+//! `Unsupported`, never a wrong picture.
 use std.bin
 use std.math
 use std.mem
+use std.str as strings
 use std.vec
 use kit.compress.zlib
 use kit.media.codec.exr.b44
 use kit.media.codec.exr.block
+use kit.media.codec.exr.deep
 use kit.media.codec.exr.dwa
 use kit.media.codec.exr.piz
 use kit.media.raster
@@ -120,12 +124,23 @@ up fn encode(r: *raster.Raster, compress: bool, alloc: mem.Allocator) -> vec.Vec
 }
 
 type Header = {
-    width: i64 = 0, height: i64 = 0, top: i64 = 0,
-    compression: i64 = -1, count: i64 = 0, grey: bool = false, alpha: bool = false,
-    targets: [32]i64 = [-1; 32],
-    channels: [32]block.Channel = [block.Channel {}; 32],
+    width: i64 = 0, height: i64 = 0, left: i64 = 0, top: i64 = 0,
+    compression: i64 = -1, count: i64 = 0, alpha: bool = false,
+    // Whether the colours are brightness with two differences.
+    chroma: bool = false,
+    // For each channel which of R, G, B and A it is; 4 for all three colours, and -1 for none.
+    targets: [block.MOST]i64 = [-1; block.MOST],
+    channels: [block.MOST]block.Channel = [block.Channel {}; block.MOST],
     // The size of a tile, or 0 for rows.
     across: i64 = 0, down: i64 = 0,
+    // How much of the brightness each colour has.
+    weights: [3]f64 = [0.2126, 0.7152, 0.0722],
+    deep: bool = false,
+    // The channels of a deep file with the depths, or -1.
+    z: i64 = -1, back: i64 = -1,
+    // How many chunks the part has, its number, and where its table of them is.
+    chunks: i64 = 0, part: i64 = 0, several: bool = false,
+    title: str = "",
     start: i64 = 0,
 }
 
@@ -150,95 +165,314 @@ fn number(b: []u8, at: i64) -> i64 {
     return (v as i32) as i64
 }
 
-fn header(b: []u8) -> Header ! ExrErr {
-    var r = bin.Reader.new(b)
-    if try signed(&r) != 20000630 { return err(ExrErr.InvalidHeader) }
-    let version = try signed(&r)
-    if (version & 255) != 2 || (version & 0x1800) != 0 { return err(ExrErr.Unsupported) }
-    var h = Header {}
-    var x0: i64 = 0
+/// A name of a channel as its layer, with the point, and what is after that.
+fn layered(name: str) -> (str, str) {
+    var i = name.len
+    loop i > 0 && name[i - 1] != '.' { i -= 1 }
+    return (name[0..i], name[i..name.len])
+}
+
+fn has(h: *Header, layer: str, name: str) -> i64 {
+    loop c in 0..h.count {
+        let (l, last) = layered(h.channels[c].name)
+        if l == layer && last == name { return c }
+    }
+    return -1
+}
+
+/// Whether a layer has a name that renderers give the finished picture.
+fn finished(layer: str) -> bool {
+    loop word in ["combined", "beauty", "rgba"][..] {
+        loop i in 0..layer.len - word.len { if strings.eq_ignore_case(layer[i..i + word.len], word) { return true } }
+    }
+    return false
+}
+
+/// A picture in a file. A render has many: the finished one, and beside it depth, normals and so on.
+up type Layer = {
+    /// Its part, if that has a name, and its layer. Empty for the channels without a layer.
+    name: str = "",
+    part: i64 = 0,
+    /// What its channels begin with, with the point, or one channel by its whole name.
+    group: str = "", lone: str = "",
+    /// Whether it has colours, or X, Y and Z. A picture with neither is numbers.
+    colors: bool = false, directions: bool = false,
+    width: i64 = 0, height: i64 = 0,
+}
+
+/// Make a layer, or the one channel that is called `lone`, the picture.
+fn aim(h: *Header, group: str, lone: str) -> bool {
+    loop c in 0..h.count { h.targets[c] = -1 }
+    h.alpha = false
+    h.chroma = false
+    h.z = has(h, group, "Z")
+    h.back = has(h, group, "ZBack")
+    if h.z < 0 { h.z = has(h, "", "Z") }
+    if h.back < 0 { h.back = has(h, "", "ZBack") }
+    if lone.len > 0 {
+        loop c in 0..h.count { if h.channels[c].name == lone { h.targets[c] = 4; return true } }
+        return false
+    }
+    let alpha = has(h, group, "A")
+    var colours: i64 = 0
+    var others: i64 = 0
+    var only: i64 = -1
+    loop c in 0..h.count {
+        let (l, last) = layered(h.channels[c].name)
+        if l != group || c == alpha { continue }
+        others += 1
+        only = c
+        if last == "R" || last == "G" || last == "B" { colours += 1 }
+    }
+    let grey = has(h, group, "Y")
+    let x = has(h, group, "X")
+    // One number, whatever it is called, and with a layer of its own even if that is red.
+    if others == 0 {
+        if alpha < 0 { return false }
+        h.targets[alpha] = 4
+        return true
+    }
+    if alpha >= 0 { h.targets[alpha] = 3; h.alpha = true }
+    if others == 1 && (colours == 0 || group.len > 0) { h.targets[only] = 4; return true }
+    if colours > 0 {
+        loop i in 0..3 { let c = has(h, group, ["R", "G", "B"][i]); if c >= 0 { h.targets[c] = i } }
+    } else if x >= 0 && (grey >= 0 || has(h, group, "Z") >= 0) {
+        loop i in 0..3 { let c = has(h, group, ["X", "Y", "Z"][i]); if c >= 0 { h.targets[c] = i } }
+    } else if grey >= 0 {
+        let red = has(h, group, "RY")
+        let blue = has(h, group, "BY")
+        h.chroma = red >= 0 && blue >= 0
+        h.targets[grey] = if h.chroma { 1 } else { 4 }
+        if h.chroma { h.targets[red] = 0; h.targets[blue] = 2 }
+    } else {
+        // Such as U and V: as they come.
+        var n: i64 = 0
+        loop c in 0..h.count {
+            let (l, _) = layered(h.channels[c].name)
+            if l == group && c != alpha && n < 3 { h.targets[c] = n; n += 1 }
+        }
+    }
+    return true
+}
+
+/// The layers of one part, in the order of their channels.
+fn collect(h: *Header, title: str, out: *vec.Vec[Layer], a: mem.Allocator) {
+    let main = has(h, "", "R") >= 0 || has(h, "", "G") >= 0 || has(h, "", "B") >= 0
+    let grey = has(h, "", "Y") >= 0
+    let direction = !main && has(h, "", "X") >= 0 && (grey || has(h, "", "Z") >= 0)
+    loop c in 0..h.count {
+        let (group, last) = layered(h.channels[c].name)
+        var lone = ""
+        if group.len == 0 {
+            let colour = last == "R" || last == "G" || last == "B" || last == "A" && (main || grey || direction)
+            let bright = !main && (last == "Y" || last == "RY" || last == "BY")
+            let along = direction && (last == "X" || last == "Y" || last == "Z")
+            if h.deep && (last == "Z" || last == "ZBack") { continue }
+            if !colour && !bright && !along { lone = last }
+        }
+        var seen = false
+        loop i in 0..out.len {
+            let o = &out.slice()[i]
+            seen = seen || o.part == h.part && o.group == group && o.lone == lone
+        }
+        if seen { continue }
+        let inner = if lone.len > 0 { lone } else if group.len > 0 { group[0..group.len - 1] } else { "" }
+        // A part is often called like the layer in it.
+        let same = title.len == 0 || inner == title || strings.starts_with(inner, title) && inner[title.len] == '.' ||
+            strings.ends_with(title, inner) && (inner.len == 0 || title[title.len - inner.len - 1] == '.')
+        let name = if !same { strings.join([title, inner][..], ".", a) } else if title.len > inner.len { title } else { inner }
+        let red = has(h, group, "R") >= 0 && has(h, group, "G") >= 0 && has(h, group, "B") >= 0
+        let chroma = has(h, group, "RY") >= 0 && has(h, group, "BY") >= 0
+        out.push(Layer {
+            name, part: h.part, group, lone, width: h.width, height: h.height,
+            colors: lone.len == 0 && (red || chroma),
+            directions: lone.len == 0 && !red && has(h, group, "X") >= 0 && has(h, group, "Y") >= 0,
+        })
+    }
+}
+
+/// Choose the channels that are the picture. Gives how well they suit, and 0 if there are none.
+fn choose(h: *Header) -> i64 {
+    loop c in 0..h.count { h.targets[c] = -1 }
+    var best: i64 = 0
+    var layer = ""
+    loop c in 0..h.count {
+        let (l, last) = layered(h.channels[c].name)
+        let main = has(h, l, "R") >= 0 && has(h, l, "G") >= 0 && has(h, l, "B") >= 0
+        let direction = has(h, l, "X") >= 0 && has(h, l, "Z") >= 0
+        var suits: i64 = 0
+        if last == "R" || last == "G" || last == "B" {
+            suits = if l.len == 0 { 10 } else if main { 6 } else { 0 }
+            // What renderers call the finished picture.
+            if main && finished(l) { suits = 8 }
+        } else if last == "Y" { suits = if direction { 3 } else if l.len == 0 { 9 } else { 4 } }
+        if suits > best { best = suits; layer = l }
+    }
+    // One channel by itself is the picture, whatever it is called: depth, say.
+    if best == 0 {
+        if h.count != 1 { return 0 }
+        return if aim(h, layered(h.channels[0].name).0, "") { 2 } else { 0 }
+    }
+    _ = aim(h, layer, "")
+    return best
+}
+
+/// How much of the brightness each colour has, from where the colours and white are.
+fn weigh(h: *Header, at: *[8]f64) {
+    var x: [4]f64 = [0.0; 4]
+    var z: [4]f64 = [0.0; 4]
+    loop i in 0..4 {
+        if !(at[i * 2 + 1] > 0.0) { return }
+        x[i] = at[i * 2] / at[i * 2 + 1]
+        z[i] = (1.0 - at[i * 2] - at[i * 2 + 1]) / at[i * 2 + 1]
+    }
+    let area = (x[1] - x[0]) * (z[2] - z[0]) - (x[2] - x[0]) * (z[1] - z[0])
+    if !(math.abs(area) > 1.0e-9) { return }
+    let g = ((x[3] - x[0]) * (z[2] - z[0]) - (x[2] - x[0]) * (z[3] - z[0])) / area
+    let b = ((x[1] - x[0]) * (z[3] - z[0]) - (x[3] - x[0]) * (z[1] - z[0])) / area
+    if g > 0.0 && b >= 0.0 && g + b <= 1.0 { h.weights = [1.0 - g - b, g, b] }
+}
+
+/// One header, which ends with an empty name. Sizes that cannot be are for the caller to refuse.
+fn single(r: *bin.Reader, b: []u8, version: i64) -> Header ! ExrErr {
+    var h = Header { several: (version & 0x1000) != 0 }
+    var kind = ""
     loop {
-        let name = try text(&r, b)
+        let name = try text(r, b)
         if name.len == 0 { break }
-        _ = try text(&r, b)
-        let size = try signed(&r)
+        _ = try text(r, b)
+        let size = try signed(r)
         if size < 0 || size > b.len - r.pos { return err(ExrErr.InvalidHeader) }
         let end = r.pos + size
         if name == "channels" {
             loop {
-                let channel = try text(&r, b)
+                let channel = try text(r, b)
                 if channel.len == 0 { break }
-                if h.count >= 32 { return err(ExrErr.Unsupported) }
-                let kind = try signed(&r)
+                if h.count >= block.MOST { return err(ExrErr.Unsupported) }
+                let kind = try signed(r)
                 // The first byte says whether the numbers are light.
-                let even = (try signed(&r) & 255) != 0
-                let sx = try signed(&r)
-                let sy = try signed(&r)
-                if kind < 0 || kind > 2 || sx != 1 || sy != 1 { return err(ExrErr.Unsupported) }
-                let target: i64 = match channel {
-                    "R" => 0
-                    "G" => 1
-                    "B" => 2
-                    "A" => 3
-                    "Y" => 4
-                    _ => -1
-                }
-                if target == 3 { h.alpha = true }
-                if target == 4 { h.grey = true }
-                h.targets[h.count] = target
-                h.channels[h.count] = block.Channel { kind, linear: even, name: channel }
+                let even = (try signed(r) & 255) != 0
+                let across = try signed(r)
+                let down = try signed(r)
+                if kind < 0 || kind > 2 || across < 1 || down < 1 { return err(ExrErr.Unsupported) }
+                h.channels[h.count] = block.Channel { kind, linear: even, name: channel, across, down }
                 h.count += 1
             }
         }
         if name == "compression" && size == 1 { h.compression = b[r.pos] as i64 }
-        if name == "tiles" && size == 9 && (version & 0x200) != 0 {
-            h.across = try signed(&r)
-            h.down = try signed(&r)
+        if name == "type" { kind = b[r.pos..end] as str }
+        if name == "name" { h.title = b[r.pos..end] as str }
+        if name == "chunkCount" && size == 4 { h.chunks = try signed(r) }
+        if name == "tiles" && size == 9 {
+            h.across = try signed(r)
+            h.down = try signed(r)
             if h.across < 1 || h.down < 1 { return err(ExrErr.InvalidHeader) }
         }
         if name == "dataWindow" && size == 16 {
-            x0 = try signed(&r)
-            h.top = try signed(&r)
-            h.width = try signed(&r) - x0 + 1
-            h.height = try signed(&r) - h.top + 1
+            h.left = try signed(r)
+            h.top = try signed(r)
+            h.width = try signed(r) - h.left + 1
+            h.height = try signed(r) - h.top + 1
+        }
+        if name == "chromaticities" && size == 32 {
+            var at: [8]f64 = [0.0; 8]
+            loop i in 0..8 { at[i] = (r.read_f32_le() catch { return err(ExrErr.InvalidHeader) }) as f64 }
+            weigh(&h, &at)
         }
         r.pos = end
     }
-    if h.width < 1 || h.height < 1 || h.width > 16384 || h.height > 16384 || h.count == 0 { return err(ExrErr.InvalidHeader) }
-    if h.compression < 0 || h.compression > 9 { return err(ExrErr.Unsupported) }
-    if (version & 0x200) != 0 && h.across == 0 { return err(ExrErr.InvalidHeader) }
-    // One channel by itself is the picture, whatever it is called: depth, say.
-    if h.count == 1 && h.targets[0] < 0 { h.targets[0] = 4; h.grey = true }
-    var known = false
-    loop c in 0..h.count { if h.targets[c] >= 0 && h.targets[c] != 3 { known = true } }
-    if !known { return err(ExrErr.Unsupported) }
-    h.start = r.pos
+    h.deep = kind == "deepscanline" || kind == "deeptile"
+    let tiled = if h.several || h.deep { kind == "tiledimage" || kind == "deeptile" } else { (version & 0x200) != 0 }
+    if tiled && h.across == 0 { return err(ExrErr.InvalidHeader) }
+    if !tiled { h.across = 0; h.down = 0 }
     return ok(h)
+}
+
+/// Whether there is a picture of a size that can be, packed in a way that is known.
+fn sound(h: *Header) -> bool {
+    if h.width < 1 || h.height < 1 || h.width > 16384 || h.height > 16384 || h.count == 0 { return false }
+    if math.abs(h.left) > 0x3fffffff || math.abs(h.top) > 0x3fffffff { return false }
+    if h.compression < 0 || h.compression > (if h.deep { 3 } else { 9 }) { return false }
+    // Tiles and deep pictures have every sample.
+    loop c in 0..h.count {
+        if (h.deep || h.across > 0) && (h.channels[c].across > 1 || h.channels[c].down > 1) { return false }
+    }
+    return true
+}
+
+/// The header of the part with the picture, or with the layer that is wanted. All layers go into `out`.
+fn header(b: []u8, want: ?*Layer, out: ?*vec.Vec[Layer], a: mem.Allocator) -> Header ! ExrErr {
+    var r = bin.Reader.new(b)
+    if try signed(&r) != 20000630 { return err(ExrErr.InvalidHeader) }
+    let version = try signed(&r)
+    if (version & 255) != 2 || (version & ~0x1eff) != 0 { return err(ExrErr.Unsupported) }
+    var h = try single(&r, b, version)
+    let several = h.several
+    if !several && (h.width < 1 || h.height < 1 || h.count == 0) { return err(ExrErr.InvalidHeader) }
+    var best = h
+    var suits: i64 = 0
+    var before: i64 = 0
+    loop {
+        if several && (h.chunks < 1 || h.chunks > b.len) { return err(ExrErr.InvalidHeader) }
+        var now: i64 = 0
+        if sound(&h) {
+            if out != null { collect(&h, h.title, out, a) }
+            // A flat picture before a deep one of the same kind.
+            now = if want == null { choose(&h) * 2 - (if h.deep { 1 } else { 0 }) } else if want.part == h.part && aim(&h, want.group, want.lone) { 1 } else { 0 }
+        }
+        if now > suits {
+            suits = now
+            best = h
+            best.start = before * 8
+        }
+        if !several { break }
+        before += h.chunks
+        if r.pos >= b.len { return err(ExrErr.InvalidHeader) }
+        if b[r.pos] == 0 { r.pos += 1; break }
+        let part = h.part + 1
+        h = try single(&r, b, version)
+        h.part = part
+    }
+    if suits <= 0 { return err(ExrErr.Unsupported) }
+    best.start += r.pos
+    return ok(best)
+}
+
+/// Every picture in a file, with the names it has there. Fails if none of them can be read.
+up fn layers(b: []u8, a: mem.Allocator) -> vec.Vec[Layer] ! ExrErr {
+    var out = vec.Vec.new[Layer](a)
+    _ = header(b, null, &out, a) catch |e| { return if out.len > 0 { ok(out) } else { err(e) } }
+    return ok(out)
 }
 
 /// PXR24: each sample as its difference from the one before, the high bytes of a row first. Floats
 /// have lost their lowest byte.
 fn pxr24(b: []u8, k: *block.Block, out: ^u8) -> bool {
     var size: i64 = 0
-    loop c in 0..k.count { size += k.width * k.lines * (if k.channels[c].kind == 0 { 4 } else if k.channels[c].kind == 1 { 2 } else { 3 }) }
+    var to: [block.MOST]i64 = [0; block.MOST]
+    loop c in 0..k.count {
+        to[c] = k.offset(c)
+        size += k.wide(c) * k.high(c) * (if k.channels[c].kind == 0 { 4 } else if k.channels[c].kind == 1 { 2 } else { 3 })
+    }
     var plain = zlib.decompress_exact(b, size, &mem.heap) catch { return false }
     defer plain.free()
     var from: i64 = 0
-    var to: i64 = 0
-    loop _ in 0..k.lines {
+    loop y in k.top..k.top + k.lines {
         loop c in 0..k.count {
+            if y % k.channels[c].down != 0 { continue }
             let kind = k.channels[c].kind
             let kept: i64 = if kind == 0 { 4 } else if kind == 1 { 2 } else { 3 }
             let each = k.bytes(c)
+            let wide = k.wide(c)
             var v: i64 = 0
-            loop x in 0..k.width {
+            loop x in 0..wide {
                 var d: i64 = 0
-                loop j in 0..kept { d = d | (plain.ptr[from + j * k.width + x] as i64 << ((each - 1 - j) * 8)) }
+                loop j in 0..kept { d = d | (plain.ptr[from + j * wide + x] as i64 << ((each - 1 - j) * 8)) }
                 v = (v + d) & 0xffffffff
-                loop j in 0..each { out[to + j] = ((v >> (j * 8)) & 255) as u8 }
-                to += each
+                loop j in 0..each { out[to[c] + j] = ((v >> (j * 8)) & 255) as u8 }
+                to[c] += each
             }
-            from += kept * k.width
+            from += kept * wide
         }
     }
     return true
@@ -247,12 +481,14 @@ fn pxr24(b: []u8, k: *block.Block, out: ^u8) -> bool {
 /// Rows that are compressed together, by the number of the compression.
 let ROWS: [10]i64 = [1, 1, 1, 16, 32, 16, 32, 32, 32, 256]
 
-fn expand(how: i64, b: []u8, k: *block.Block, light: ^u16, out: ^u8, total: i64) -> bool {
-    if how == 4 { return piz.expand(b, k, out) }
-    if how == 5 { return pxr24(b, k, out) }
-    if how == 6 || how == 7 { return b44.expand(b, k, out) }
-    if how >= 8 { return dwa.expand(b, k, light, out) }
-    if how == 0 { return false }
+/// Bytes that were packed without regard for what they are. `out` has room for twice as many.
+fn unpack(how: i64, b: []u8, out: ^u8, total: i64) -> bool {
+    if b.len == total {
+        // What would have grown is left as it is.
+        mem.copy_bytes(out, b.ptr, total)
+        return true
+    }
+    if how == 0 || b.len > total { return false }
     let mixed = ^out[total]
     if how == 1 {
         if !block.unrun(b, mixed, total) { return false }
@@ -265,20 +501,87 @@ fn expand(how: i64, b: []u8, k: *block.Block, light: ^u16, out: ^u8, total: i64)
     return true
 }
 
-/// Decode to linear RGBA in F32. A luminance picture fills all three colours. Alpha that is not in
-/// the file is 1. Channels of other names are passed over. Of a picture in several sizes, the full one.
-up fn decode(b: []u8, alloc: mem.Allocator) -> raster.Raster ! ExrErr {
-    let h = try header(b)
+/// A chunk of a flat picture, to planes. `out` has room for three times as much.
+fn expand(how: i64, b: []u8, k: *block.Block, light: ^u16, out: ^u8, total: i64) -> bool {
+    if b.len > total { return false }
+    if b.len < total && how >= 4 {
+        if how == 4 { return piz.expand(b, k, out) }
+        if how == 5 { return pxr24(b, k, out) }
+        if how == 6 || how == 7 { return b44.expand(b, k, out) }
+        return dwa.expand(b, k, light, out)
+    }
+    let rows = ^out[total]
+    if !unpack(how, b, rows, total) { return false }
+    block.unweave(rows, k, out)
+    return true
+}
+
+/// A chunk of a deep picture, whose three lengths are at `at`. `out` is where its first pixel goes.
+fn sample(b: []u8, at: i64, h: *Header, k: *block.Block, out: ^f32) -> bool {
+    var sizes: [3]i64 = [0; 3]
+    loop i in 0..3 {
+        let v = bin.at[u64](b, at + i * 8)
+        if v == null || v > 0x7fffffff { return false }
+        sizes[i] = v as i64
+    }
+    let body = at + 24
+    let wanted = k.width * k.lines * 4
+    if sizes[0] + sizes[1] > b.len - body { return false }
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    let table = mem.alloc_bytes(&arena, wanted * 2)
+    // OpenEXR writes the table of a tile at the edge as long as that of a whole one, if it is not packed.
+    if !unpack(h.compression, b[body..body + math.min(sizes[0], wanted)], table, wanted) { return false }
+    let many = deep.total(k, table as ^u32)
+    if many < 0 || many * deep.each(k) != sizes[2] { return false }
+    // Deflate makes at most 1032 bytes of one.
+    if sizes[2] > sizes[1] * 1032 + 64 { return false }
+    let data = mem.alloc_bytes(&arena, sizes[2] * 2 + 8)
+    if !unpack(h.compression, b[body + sizes[0]..body + sizes[0] + sizes[1]], data, sizes[2]) { return false }
+    deep.flatten(k, table as ^u32, data, ^h.targets[0], h.z, h.back, out, h.width, &arena)
+    return true
+}
+
+/// Fill in a channel that has fewer samples than the picture has pixels, evenly from one to the next.
+fn spread(h: *Header, c: i64, plane: ^f32, out: ^f32) {
+    let k = &h.channels[c]
+    let wide = block.kept(h.left, h.width, k.across)
+    let high = block.kept(h.top, h.height, k.down)
+    if wide < 1 || high < 1 { return }
+    // The number of the first sample, from 0 on.
+    let left = block.whole(h.left + k.across - 1, k.across)
+    let top = block.whole(h.top + k.down - 1, k.down)
+    loop y in 0..h.height {
+        let v = block.whole(h.top + y, k.down)
+        let fy = (h.top + y - v * k.down) as f64 / k.down as f64
+        let y0 = math.clamp(v - top, 0, high - 1) * wide
+        let y1 = math.clamp(v - top + 1, 0, high - 1) * wide
+        loop x in 0..h.width {
+            let u = block.whole(h.left + x, k.across)
+            let fx = (h.left + x - u * k.across) as f64 / k.across as f64
+            let x0 = math.clamp(u - left, 0, wide - 1)
+            let x1 = math.clamp(u - left + 1, 0, wide - 1)
+            let a = plane[y0 + x0] as f64 * (1.0 - fx) + plane[y0 + x1] as f64 * fx
+            let b = plane[y1 + x0] as f64 * (1.0 - fx) + plane[y1 + x1] as f64 * fx
+            let to = (y * h.width + x) * 4
+            let value = (a * (1.0 - fy) + b * fy) as f32
+            if h.targets[c] < 4 { out[to + h.targets[c]] = value } else { loop j in 0..3 { out[to + j] = value } }
+        }
+    }
+}
+
+fn build(b: []u8, h: *Header, alloc: mem.Allocator) -> raster.Raster ! ExrErr {
     let tiled = h.across > 0
     let wide = if tiled { math.min(h.across, h.width) } else { h.width }
     let rows = math.min(if tiled { h.down } else { ROWS[h.compression] }, h.height)
     let columns = (h.width + wide - 1) / wide
     let chunks = (h.height + rows - 1) / rows * columns
-    // A chunk says where it is, and how long it is.
+    // A chunk says which part it is of, if there are several, where it is, and how long it is.
     let head: i64 = if tiled { 20 } else { 8 }
-    if h.start + chunks * (8 + head) > b.len { return err(ExrErr.Corrupt) }
+    let extra: i64 = if h.several { 4 } else { 0 }
+    if h.start + chunks * (8 + extra + head) > b.len || h.several && chunks > h.chunks { return err(ExrErr.Corrupt) }
     var part = block.Block { width: wide, lines: rows, count: h.count, channels: h.channels }
-    let most = part.offset(h.count) * rows
+    let most = wide * rows * deep.each(&part)
     let count = h.width * h.height * 4
     let memory = alloc.alloc((count * 4) as u64, 8)
     if memory == null { return err(ExrErr.Allocation) }
@@ -286,15 +589,30 @@ up fn decode(b: []u8, alloc: mem.Allocator) -> raster.Raster ! ExrErr {
     errdefer alloc.free(raw, (count * 4) as u64, 8)
     let out = raw as ^f32
     loop i in 0..count { out[i] = if (i & 3) == 3 { 1.0 } else { 0.0 } }
-    let work = mem.alloc_bytes(&mem.heap, most * 2)
-    defer mem.heap.free(work, (most * 2) as u64, 8)
-    let light = mem.alloc_bytes(&mem.heap, 131072) as ^u16
-    defer mem.heap.free(light as ^u8, 131072, 8)
+    var room = mem.Arena.new(&mem.heap)
+    defer room.destroy()
+    // Channels with fewer samples, until all of them are there.
+    var planes: [block.MOST]?^f32 = [null; block.MOST]
+    loop c in 0..h.count {
+        if h.targets[c] < 0 || h.channels[c].across == 1 && h.channels[c].down == 1 { continue }
+        let size = block.kept(h.left, h.width, h.channels[c].across) * block.kept(h.top, h.height, h.channels[c].down) * 4
+        let plane = mem.alloc_bytes(&room, size + 8)
+        mem.zero_bytes(plane, size + 8)
+        planes[c] = plane as ^f32
+    }
+    let scratch = if h.deep { 8 } else { most * 3 }
+    let held = mem.heap.alloc(scratch as u64, 8)
+    if held == null { return err(ExrErr.Allocation) }
+    let work: ^u8 = held
+    defer mem.heap.free(work, scratch as u64, 8)
+    let light = mem.alloc_bytes(&room, 131072) as ^u16
     if h.compression >= 8 { dwa.curve(light) }
     loop i in 0..chunks {
         let offset = bin.at[u64](b, h.start + i * 8)
-        if offset == null || offset > (b.len - head) as u64 { return err(ExrErr.Corrupt) }
-        let at = offset as i64
+        if offset == null || offset > (b.len - head - extra) as u64 { return err(ExrErr.Corrupt) }
+        var at = offset as i64
+        if h.several && number(b, at) != h.part { return err(ExrErr.Corrupt) }
+        at += extra
         var left: i64 = 0
         var first = number(b, at) - h.top
         if tiled {
@@ -304,35 +622,74 @@ up fn decode(b: []u8, alloc: mem.Allocator) -> raster.Raster ! ExrErr {
             left = x * wide
             first = y * rows
         }
-        let size = number(b, at + head - 4)
-        if first < 0 || first >= h.height || first % rows != 0 || size < 0 || size > b.len - at - head { return err(ExrErr.Corrupt) }
+        if first < 0 || first >= h.height || first % rows != 0 { return err(ExrErr.Corrupt) }
         part.width = math.min(wide, h.width - left)
         part.lines = math.min(rows, h.height - first)
-        let total = part.offset(h.count) * part.lines
-        let body = b[at + head..at + head + size]
-        // What would have grown is left as it is.
-        if size == total {
-            mem.copy_bytes(work, body.ptr, total)
-        } else if size > total || !expand(h.compression, body, &part, light, work, total) { return err(ExrErr.Corrupt) }
+        part.left = h.left + left
+        part.top = h.top + first
+        if h.deep {
+            if !sample(b, at + head - 4, h, &part, ^out[(first * h.width + left) * 4]) { return err(ExrErr.Corrupt) }
+            continue
+        }
+        let size = number(b, at + head - 4)
+        if size < 0 || size > b.len - at - head { return err(ExrErr.Corrupt) }
+        if !expand(h.compression, b[at + head..at + head + size], &part, light, work, part.offset(h.count)) { return err(ExrErr.Corrupt) }
         var from: i64 = 0
-        loop y in first..first + part.lines {
-            loop c in 0..h.count {
-                let target = h.targets[c]
-                let kind = h.channels[c].kind
-                let bytes = part.bytes(c)
-                if target >= 0 {
-                    loop x in 0..part.width {
-                        let p = ^work[from + x * bytes]
-                        let v = if kind == 0 { ((p as *u32).*) as f32 } else if kind == 1 { raster.from_half((p as *u16).*) } else { (p as *f32).* }
-                        let to = (y * h.width + left + x) * 4
+        loop c in 0..h.count {
+            let target = h.targets[c]
+            let kind = h.channels[c].kind
+            let bytes = part.bytes(c)
+            let across = part.wide(c)
+            let down = part.high(c)
+            let plane = planes[c]
+            if plane != null {
+                // Where the rows of this block are among all of the channel.
+                let before = block.kept(h.top, first, h.channels[c].down) * across
+                loop j in 0..across * down { plane[before + j] = deep.value(^work[from + j * bytes], kind) }
+            } else if target >= 0 {
+                loop y in 0..down {
+                    loop x in 0..across {
+                        let v = deep.value(^work[from + (y * across + x) * bytes], kind)
+                        let to = ((first + y) * h.width + left + x) * 4
                         if target < 4 { out[to + target] = v } else { loop j in 0..3 { out[to + j] = v } }
                     }
                 }
-                from += part.width * bytes
             }
+            from += across * down * bytes
+        }
+    }
+    loop c in 0..h.count {
+        let plane = planes[c]
+        if plane != null { spread(h, c, plane, out) }
+    }
+    if h.chroma {
+        loop i in 0..h.width * h.height {
+            let p = ^out[i * 4]
+            let y = p[1] as f64
+            let red = (p[0] as f64 + 1.0) * y
+            let blue = (p[2] as f64 + 1.0) * y
+            p[0] = red as f32
+            p[1] = ((y - red * h.weights[0] - blue * h.weights[2]) / h.weights[1]) as f32
+            p[2] = blue as f32
         }
     }
     return ok(raster.Raster { width: h.width, height: h.height, channels: 4, depth: raster.Depth.F32, data: raw[0..count * 4] })
+}
+
+/// Decode to linear RGBA in F32. A luminance picture fills all three colours. Alpha that is not in
+/// the file is 1. Of several parts and layers it is the first without a name, or else the one that
+/// is called combined, beauty or rgba, or else the first with colours; then brightness, and then
+/// directions (X, Y and Z). Of a picture in several sizes, the full one.
+up fn decode(b: []u8, alloc: mem.Allocator) -> raster.Raster ! ExrErr {
+    var h = try header(b, null, null, alloc)
+    return build(b, &h, alloc)
+}
+
+/// Decode one of `layers` in the same way. Directions are X, Y and Z in place of the colours, and what
+/// is only a number fills all three.
+up fn decode_layer(b: []u8, layer: *Layer, alloc: mem.Allocator) -> raster.Raster ! ExrErr {
+    var h = try header(b, layer, null, alloc)
+    return build(b, &h, alloc)
 }
 
 test "exr gives back halves and floats, plain and zipped" {
@@ -393,4 +750,55 @@ test "pictures from other software, and what damage does to them" {
             _ = decode(file, &room) catch { continue }
         }
     }
+}
+
+test "parts, layers, colours with fewer samples, and deep pictures" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    let files = [samples.CHROMA, samples.PARTS, samples.DEEP]
+    loop i in 0..3 {
+        let file = try codec.base64_decode(files[i], &arena)
+        let r = try decode(file, &arena)
+        assert(r.width == 24 && r.height == 24)
+        let p = r.data.ptr as ^f32
+        loop y in 0..24 {
+            loop x in 0..24 {
+                var want: [4]f64 = [(x / 8) as f64 * 0.5, (y / 6) as f64 * 0.25 + 0.25, ((x + y) / 12) as f64 * 2.0, 1.0]
+                let more = (1 + y / 6) as f64
+                if i == 0 { want = [0.5 * more, 0.25 * more, more, 1.0] }
+                // Something half clear is in front of it.
+                if i == 2 { loop c in 0..4 { want[c] = if x + y == 0 { 0.0 } else { want[c] * 0.5 + (if c < 3 { 0.25 } else { 0.5 }) } } }
+                loop c in 0..4 { assert(math.abs(p[(y * 24 + x) * 4 + c] as f64 - want[c]) < 0.00001) }
+            }
+        }
+        loop at in 0..file.len {
+            let was = file[at]
+            file[at] = was ^ 0x55
+            var room = mem.Arena.new(&mem.heap)
+            defer room.destroy()
+            defer file[at] = was
+            _ = decode(file, &room) catch { continue }
+        }
+    }
+}
+
+test "every layer has a name, and can be read by itself" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    let file = try codec.base64_decode(samples.PARTS, &arena)
+    let all = try layers(file, &arena)
+    let names = ["depth.Z", "picture.View.Combined", "picture.View.Mist", "mask"]
+    assert(all.len == names.len)
+    loop i in 0..names.len {
+        assert(all.ptr[i].name == names[i])
+        let r = try decode_layer(file, &all.ptr[i], &arena)
+        assert(r.width == all.ptr[i].width && r.height == all.ptr[i].height)
+    }
+    // The one that is taken without a choice.
+    let best = try decode(file, &arena)
+    let same = try decode_layer(file, &all.ptr[1], &arena)
+    assert(best.data as str == same.data as str)
+    assert(all.ptr[1].colors && !all.ptr[2].colors)
+    _ = decode_layer(file, &Layer { part: 9 }, &arena) catch { return }
+    panic("a layer that is not there was read")
 }

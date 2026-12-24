@@ -1,1042 +1,722 @@
-//! Filters: biquad, low/high/band-pass (first order, second order and cascaded higher
-//! order), notch, peaking EQ and low/high shelves. Ported from miniaudio 0.11.26
-//! (`ma_biquad`, `ma_lpf1/2/lpf`, `ma_hpf1/2/hpf`, `ma_bpf2/bpf`, `ma_notch2`,
-//! `ma_peak2`, `ma_loshelf2`, `ma_hishelf2`; miniaudio.h 47340-50561).
+//! Filters, and what follows how loud a sound is.
 //!
-//! Every filter works on `f32` and `s16` (as miniaudio does), each with its own
-//! processing path: `f32` in single precision, `s16` in 18.14 fixed point. Any channel
-//! count; channels are filtered independently and interleaved. Processing may be in
-//! place (`out == inp`).
+//!     var f = filter.Filter { }
+//!     f.run(&b, filter.Band { shape: filter.Shape.LowPass, hz: 800.0 })      // each block, wherever `hz` is by then
 //!
-//! THREADING. Rule: nothing on the audio thread allocates or blocks.
-//!   * `process` is the audio-thread call. It never allocates and takes no lock.
-//!   * `reinit` may be called from ONE other thread while `process` runs. It allocates
-//!     nothing and does not touch the filter's delay-line state, so the output stays
-//!     continuous (that is what a miniaudio reinit is for). The new coefficients are
-//!     written to the idle half of a double buffer and published with one atomic flip;
-//!     `process` reads the published set once per call, so a block is never filtered
-//!     with half-old, half-new coefficients. A cascade is flipped stage by stage, so a
-//!     single block may see stage 1 updated and stage 2 not yet. Several threads calling
-//!     `reinit` at once must serialise themselves, and two reinits inside one `process`
-//!     call can tear. Each coefficient is one atomic word, written and read `Relaxed`, so
-//!     that tear is a mix of old and new values and never a data race.
-//!   * `clear_cache` writes the delay-line state: call it from the audio thread or while
-//!     `process` is not running.
-//!   * `init` and `free` allocate and free: never concurrently with anything else.
-//!
-//! Deviations from miniaudio: `clear_cache` clears the state of every channel (miniaudio
-//! clears channel 0 of a biquad only, and for `lpf1` clears the coefficient instead of
-//! the state); `sample_rate <= 0` is `InvalidArgs` (miniaudio divides by zero).
+//! There is one filter, the state-variable one with the trapezoid's rule. It has every shape of the usual "cookbook" and the
+//! same curves, stays whole however quickly it is moved, and is right at 20 Hz in 32-bit numbers. `kit.audio.filter.ladder` is
+//! the synthesizers' own.
 
-use std.mem
 use std.math
-use core
-use std.atomic
+use std.mem
+use block
+use units
 
-/// `MA_MAX_FILTER_ORDER`.
-up let MAX_FILTER_ORDER: i64 = 8
+/// What a band does to the tones around `hz`.
+up type Shape: u8 =
+    /// Those above go.
+    | LowPass
+    /// Those below go.
+    | HighPass
+    /// Those on both sides go; `hz` itself is as loud as it was.
+    | BandPass
+    /// `hz` goes.
+    | Notch
+    /// All stay as loud, and those around `hz` come later: for phasers.
+    | AllPass
+    /// Those around `hz` get `gain`.
+    | Bell
+    /// Those below get `gain`.
+    | LowShelf
+    /// Those above get `gain`.
+    | HighShelf
 
-/// `MA_BIQUAD_FIXED_POINT_SHIFT`: the `s16` paths use 18.14 fixed point.
-let FP_SHIFT: i64 = 14
-let FP_ONE: i64 = 16384
-
-// The published coefficient slot: stored `Release` after its words are written, loaded
-// `Acquire` before they are read, so a slot is read only once it is whole.
-fn load(p: *i64) -> i64 {
-    return atomic.load(p, atomic.Order.Acquire)
+/// One band of a filter: a plain value.
+up type Band = {
+    shape: Shape = Shape.Bell,
+    /// Kept between 1 Hz and 0.49 of the rate.
+    hz: f32 = 1000.0,
+    /// How narrow it is; for `LowPass` and `HighPass` how much it rings, 0.7071 being level up to `hz`. From 0.05 to 100.
+    q: f32 = 0.70710678,
+    /// What `Bell` and the shelves give, as a factor.
+    gain: f32 = 1.0,
+    /// How quickly `LowPass` and `HighPass` go down, in decibels an octave: 6 to 96 by sixes. The others do not look at it.
+    slope: i64 = 12,
 }
 
-fn store(p: *i64, v: i64) {
-    atomic.store(p, v, atomic.Order.Release)
+// How many sections the steepest takes.
+let MOST = 8
+
+// A section: how far its two states go toward each other, and how much of the sound, the band and the low come out.
+type Section = { g: f32 = 0.0, k: f32 = 2.0, m0: f32 = 1.0, m1: f32 = 0.0, m2: f32 = 0.0 }
+
+fn Band.sections(b: Band) -> i64 {
+    if b.shape != Shape.LowPass && b.shape != Shape.HighPass { return 1 }
+    return (math.clamp(b.slope, 6, 96) / 6 + 1) / 2
 }
 
-// Coefficient word `i` of the slot at `p`, written and read atomically (`Relaxed`): `reinit`
-// may write a slot `process` is reading when two reinits fall inside one `process` call, and
-// an atomic word makes that the documented tear instead of a data race.
-fn put_word(p: *u8, i: i64, bits: u32) {
-    atomic.store(((p as i64) + i * 4) as *u32, bits, atomic.Order.Relaxed)
+// The section `at` of a band. All values are held where they make sense, so whatever comes in, what comes out is stable.
+fn Band.section(b: Band, at: i64, rate: f64) -> Section {
+    let hz = if math.is_finite(b.hz) { math.clamp(b.hz as f64, 1.0, rate * 0.49) } else { 1000.0 }
+    let q = if math.is_finite(b.q) { math.clamp(b.q as f64, 0.05, 100.0) } else { 0.70710678 }
+    let gain = if math.is_finite(b.gain) { math.clamp(b.gain as f64, 1e-4, 1e4) } else { 1.0 }
+    var g = math.tan(math.PI * hz / rate)
+    var k = 1.0 / q
+    var (m0, m1, m2) = (1.0, 0.0, 0.0)
+    match b.shape {
+        LowPass | HighPass => {
+            // Butterworth's, of as many poles as the slope has sixes: the last pair rings most, and `q` is about that one.
+            let poles = math.clamp(b.slope, 6, 96) / 6
+            let first = poles % 2 == 1 && at == 0
+            if first {
+                // One pole: two in one place, and one of them taken back.
+                k = 2.0
+            } else {
+                let i = if poles % 2 == 1 { at as f64 } else { at as f64 + 0.5 }
+                k = 2.0 * math.cos(math.PI * i / poles as f64)
+                if at == b.sections() - 1 { k *= 0.70710678 / q }
+            }
+            if b.shape == Shape.LowPass {
+                m0 = 0.0
+                m1 = if first { 1.0 } else { 0.0 }
+                m2 = 1.0
+            } else {
+                m1 = if first { 1.0 - k } else { -k }
+                m2 = -1.0
+            }
+        }
+        BandPass => {
+            m0 = 0.0
+            m1 = k
+        }
+        Notch => { m1 = -k }
+        AllPass => { m1 = -2.0 * k }
+        Bell => {
+            let a = math.sqrt(gain)
+            k = 1.0 / (q * a)
+            m1 = k * (gain - 1.0)
+        }
+        LowShelf => {
+            let a = math.sqrt(gain)
+            g /= math.sqrt(a)
+            m1 = k * (a - 1.0)
+            m2 = gain - 1.0
+        }
+        HighShelf => {
+            let a = math.sqrt(gain)
+            g *= math.sqrt(a)
+            m0 = gain
+            m1 = k * (1.0 - a) * a
+            m2 = 1.0 - gain
+        }
+    }
+    return Section { g: g as f32, k: k as f32, m0: m0 as f32, m1: m1 as f32, m2: m2 as f32 }
 }
 
-fn word(p: *u8, i: i64) -> u32 {
-    return atomic.load(((p as i64) + i * 4) as *u32, atomic.Order.Relaxed)
+/// What a band does to a tone of `hz`: how loud it leaves it, as a factor, and how far it turns it, in radians.
+up fn Band.at(b: Band, hz: f64, rate: f64) -> (f64, f64) {
+    var (gain, turn) = (1.0, 0.0)
+    let w = math.tan(math.PI * math.clamp(hz, 0.0, rate * 0.4999) / rate)
+    loop i in 0..b.sections() {
+        let s = b.section(i, rate)
+        let x = w / s.g as f64
+        // Above, m0 (1 - x² + kx i) + m1 x i + m2; below, 1 - x² + kx i.
+        let (re, im) = (1.0 - x * x, s.k as f64 * x)
+        let (ur, ui) = (s.m0 as f64 * re + s.m2 as f64, s.m0 as f64 * im + s.m1 as f64 * x)
+        gain *= math.sqrt((ur * ur + ui * ui) / (re * re + im * im))
+        turn += math.atan2(ui, ur) - math.atan2(im, re)
+    }
+    return (gain, turn)
 }
 
-fn put_f32(p: *u8, i: i64, v: f32) {
-    put_word(p, i, math.f32_to_bits(v))
+// ---------------------------------------------------------------------------
+// Eight side by side
+
+/// One section for each of eight sounds, side by side, for less than three times what one takes: a filter for each of eight
+/// voices, or for eight channels.
+up type Eight = {
+    g: [8]f32 = [0.0; 8],
+    k: [8]f32 = [2.0; 8],
+    m0: [8]f32 = [1.0; 8],
+    m1: [8]f32 = [0.0; 8],
+    m2: [8]f32 = [0.0; 8],
+    s1: [8]f32 = [0.0; 8],
+    s2: [8]f32 = [0.0; 8],
+    fresh: [8]bool = [true; 8],
 }
 
-fn get_f32(p: *u8, i: i64) -> f32 {
-    return math.f32_from_bits(word(p, i))
+// Below this a state is taken for 0. What dies away would come to numbers that a processor is a hundred times as slow with.
+let NOTHING: f32 = 1e-20
+fn floor_of(x: f32) -> f32 { return if math.abs(x) < NOTHING { 0.0 } else { x } }
+
+/// What is next to nothing, as nothing: for what a filter or an echo keeps, once a block. Numbers that die away for ever get so
+/// small that a processor is a hundred times as slow with them.
+up fn rest(x: [8]f32) -> [8]f32 { return (x + 1e-12) - 1e-12 }
+
+// `n` frames of each row, from what `e` has to what the arguments say.
+fn Eight.go(e: *Eight, rows: [8]^f32, n: i64, g: [8]f32, k: [8]f32, m0: [8]f32, m1: [8]f32, m2: [8]f32) {
+    let still = e.g == g && e.k == k && e.m0 == m0 && e.m1 == m1 && e.m2 == m2
+    let by = 1.0 as f32 / n as f32
+    let (dg, dk) = ((g - e.g) * by, (k - e.k) * by)
+    let (d0, d1, d2) = ((m0 - e.m0) * by, (m1 - e.m1) * by * 0.5, (m2 - e.m2) * by * 0.5)
+    var (ng, nk, n0, n1, n2) = (e.g, e.k, e.m0, e.m1, e.m2)
+    var (s1, s2) = (e.s1, e.s2)
+    var d = ng * 2.0 / (ng * (ng + nk) + 1.0)
+    var (r, e2) = (d * (ng + nk), d * ng)
+    n1 = n1 * 0.5
+    n2 = n2 * 0.5
+    var x: [8][8]f32 = [[0.0; 8]; 8]
+    var i = 0
+    loop i < n {
+        let some = math.min(8, n - i)
+        if some == 8 {
+            loop c in 0..8 { x[c] = (^rows[c][i] as *[8]f32).* }
+        } else {
+            loop c in 0..8 { loop f in 0..some { x[c][f] = rows[c][i + f] } }
+        }
+        x = math.transpose(x)
+        if still {
+            loop f in 0..some {
+                let v = x[f] - s2
+                let (t1, t2) = (s1 + (d * v - r * s1), s2 + (d * s1 + e2 * v))
+                x[f] = n0 * x[f] + (n1 * (s1 + t1) + n2 * (s2 + t2))
+                s1 = t1
+                s2 = t2
+            }
+        } else {
+            loop f in 0..some {
+                ng += dg
+                nk += dk
+                n0 += d0
+                n1 += d1
+                n2 += d2
+                d = ng * 2.0 / (ng * (ng + nk) + 1.0)
+                r = d * (ng + nk)
+                e2 = d * ng
+                let v = x[f] - s2
+                let (t1, t2) = (s1 + (d * v - r * s1), s2 + (d * s1 + e2 * v))
+                x[f] = n0 * x[f] + (n1 * (s1 + t1) + n2 * (s2 + t2))
+                s1 = t1
+                s2 = t2
+            }
+        }
+        x = math.transpose(x)
+        if some == 8 {
+            loop c in 0..8 { (^rows[c][i] as *[8]f32).* = x[c] }
+        } else {
+            loop c in 0..8 { loop f in 0..some { rows[c][i + f] = x[c][f] } }
+        }
+        i += 8
+    }
+    e.s1 = rest(s1)
+    e.s2 = rest(s2)
+    e.g = g
+    e.k = k
+    e.m0 = m0
+    e.m1 = m1
+    e.m2 = m2
 }
 
-// A fixed-point coefficient, an `i32` held as its bits.
-fn put_fp(p: *u8, i: i64, v: i64) {
-    put_word(p, i, (v & 0xFFFFFFFF) as u32)
+/// Runs `frames` of each row through its own band, in place, each going from where it was to where `to` has it. Of a band only
+/// what 12 dB an octave do is done, whatever its slope. A row that is not wanted may be any that is there to be written.
+up fn Eight.run(e: *Eight, rows: [8]^f32, frames: i64, to: [8]Band, rate: i64) {
+    var (g, k, m0, m1, m2) = (e.g, e.k, e.m0, e.m1, e.m2)
+    loop c in 0..8 {
+        var b = to[c]
+        b.slope = 12
+        let s = b.section(0, rate as f64)
+        g[c] = s.g
+        k[c] = s.k
+        m0[c] = s.m0
+        m1[c] = s.m1
+        m2[c] = s.m2
+        if e.fresh[c] {
+            e.g[c] = s.g
+            e.k[c] = s.k
+            e.m0[c] = s.m0
+            e.m1[c] = s.m1
+            e.m2[c] = s.m2
+            e.fresh[c] = false
+        }
+    }
+    e.go(rows, frames, g, k, m0, m1, m2)
+}
+/// One of the eight as if it had heard nothing yet: for a voice that takes the place of another.
+up fn Eight.reset(e: *Eight, lane: i64) {
+    e.s1[lane] = 0.0
+    e.s2[lane] = 0.0
+    e.fresh[lane] = true
+}
+/// What one of the eight knows, for who does not always have the same one. As it stands, one that has heard nothing yet.
+up type Lane = { values: [7]f32 = [0.0; 7], fresh: bool = true }
+up fn Eight.take(e: *Eight, lane: i64) -> Lane {
+    return Lane { values: [e.g[lane], e.k[lane], e.m0[lane], e.m1[lane], e.m2[lane], e.s1[lane], e.s2[lane]], fresh: e.fresh[lane] }
+}
+up fn Eight.put(e: *Eight, lane: i64, x: *Lane) {
+    let v = &x.values
+    e.g[lane] = v[0]
+    e.k[lane] = v[1]
+    e.m0[lane] = v[2]
+    e.m1[lane] = v[3]
+    e.m2[lane] = v[4]
+    e.s1[lane] = v[5]
+    e.s2[lane] = v[6]
+    e.fresh[lane] = x.fresh
 }
 
-fn get_fp(p: *u8, i: i64) -> i64 {
-    let w = word(p, i) as i64
-    return if w >= 2147483648 { w - 4294967296 } else { w }
-}
+// ---------------------------------------------------------------------------
+// A filter
 
-fn float_to_fp(x: f64) -> i64 {
-    return (x * 16384.0) as i64
-}
-
-fn clamp_s16(y: i64) -> i64 {
-    if y < -32768 { return -32768 }
-    if y > 32767 { return 32767 }
-    return y
-}
-
-fn supported(f: core.Format) -> bool {
-    return match f {
-        core.Format.F32 | core.Format.S16 => true,
-        core.Format.U8 | core.Format.S24 | core.Format.S32 => false,
+// A section, frame by frame: with `v` how far the sound is from the second state, the first goes on by `d v - r s1` and the
+// second by `d s1 + e v`. What comes out is mixed of the sound and of the means of both states before and after. Each state
+// grows by a small step, so that nothing is lost at 20 Hz, and waits for four operations only.
+//
+// One section on one row or on two at once, of which the second may be the first again. `s` holds the states of the rows.
+fn pass(now: Section, to: Section, a: ^f32, b: ^f32, n: i64, s: *[4]f32) {
+    let two = a as i64 != b as i64
+    if now == to && two {
+        var s1: [4]f32 = [s[0], s[2], 0.0, 0.0]
+        var s2: [4]f32 = [s[1], s[3], 0.0, 0.0]
+        let d = to.g * 2.0 / (to.g * (to.g + to.k) + 1.0)
+        let (r, e, m0, m1, m2) = (d * (to.g + to.k), d * to.g, to.m0, to.m1 * 0.5, to.m2 * 0.5)
+        loop i in 0..n {
+            let x: [4]f32 = [a[i], b[i], 0.0, 0.0]
+            let v = x - s2
+            let (t1, t2) = (s1 + (v * d - s1 * r), s2 + (s1 * d + v * e))
+            let y = x * m0 + ((s1 + t1) * m1 + (s2 + t2) * m2)
+            s1 = t1
+            s2 = t2
+            a[i] = y[0]
+            b[i] = y[1]
+        }
+        s.* = [floor_of(s1[0]), floor_of(s2[0]), floor_of(s1[1]), floor_of(s2[1])]
+        return
+    }
+    let by = 1.0 as f32 / n as f32
+    let (dg, dk, d0, d1, d2) = ((to.g - now.g) * by, (to.k - now.k) * by, (to.m0 - now.m0) * by, (to.m1 - now.m1) * by * 0.5, (to.m2 - now.m2) * by * 0.5)
+    loop row in 0..(if two { 2 } else { 1 }) {
+        let p = if row == 0 { a } else { b }
+        var (s1, s2) = (s[2 * row], s[2 * row + 1])
+        var (g, k, m0, m1, m2) = (now.g, now.k, now.m0, now.m1 * 0.5, now.m2 * 0.5)
+        if now == to {
+            let d = g * 2.0 / (g * (g + k) + 1.0)
+            let (r, e) = (d * (g + k), d * g)
+            loop i in 0..n {
+                let x = p[i]
+                let v = x - s2
+                let (t1, t2) = (s1 + (d * v - r * s1), s2 + (d * s1 + e * v))
+                p[i] = m0 * x + (m1 * (s1 + t1) + m2 * (s2 + t2))
+                s1 = t1
+                s2 = t2
+            }
+        } else {
+            loop i in 0..n {
+                g += dg
+                k += dk
+                m0 += d0
+                m1 += d1
+                m2 += d2
+                let d = g * 2.0 / (g * (g + k) + 1.0)
+                let (r, e) = (d * (g + k), d * g)
+                let x = p[i]
+                let v = x - s2
+                let (t1, t2) = (s1 + (d * v - r * s1), s2 + (d * s1 + e * v))
+                p[i] = m0 * x + (m1 * (s1 + t1) + m2 * (s2 + t2))
+                s1 = t1
+                s2 = t2
+            }
+        }
+        s[2 * row] = floor_of(s1)
+        s[2 * row + 1] = floor_of(s2)
     }
 }
 
-fn is_f32(f: core.Format) -> bool {
-    return f == core.Format.F32
+/// One band, on as many channels as a block has. It needs no making: `Filter { }`.
+up type Filter = {
+    // Two states for each section of each channel.
+    states: [MOST][2 * block.CHANNELS]f32 = [[0.0; 2 * block.CHANNELS]; MOST],
+    now: [MOST]Section = [Section { }; MOST],
+    used: i64 = 0,
+    band: Band = Band { },
+    rate: i64 = 0,
 }
 
-fn copy_bytes(dst: ^u8, src: ^u8, n: i64) {
-    if dst == src || n <= 0 { return }
-    mem.copy_bytes(dst, src, n)
+/// As if it had heard nothing yet.
+up fn Filter.reset(f: *Filter) { f.* = Filter { } }
+
+// Whether it is one of those that a gain makes more or less of.
+fn Band.levels(b: Band) -> bool { return b.shape == Shape.Bell || b.shape == Shape.LowShelf || b.shape == Shape.HighShelf }
+/// Whether it leaves every sound as it is, to the bit: a `Bell` or a shelf whose gain is 1.0, as `Band { }` is.
+up fn Band.plain(b: Band) -> bool { return b.gain == 1.0 && b.levels() }
+/// Runs a block through it, going from where it was to `to` over the block. With another shape or slope than before it begins
+/// anew, which may be heard. A `plain` one costs nothing, and it goes from there and back without a step. For how long it goes
+/// on when the sound has stopped, see `tail`.
+up fn Filter.run(f: *Filter, b: *block.Block, to: Band) {
+    let rest = to.plain()
+    if f.used == 0 && (rest || f.rate == b.rate && to.levels()) {
+        // `rate` says that a sound has gone by. One that comes in then does so from a gain of 1.0, for it knows nothing of
+        // what was before, and that is only right as long as it adds nothing.
+        if rest {
+            if !b.silent { f.rate = b.rate }
+            return
+        }
+        f.band = to
+        f.band.gain = 1.0
+        f.used = to.sections()
+        loop i in 0..f.used { f.now[i] = f.band.section(i, b.rate as f64) }
+    }
+    let many = to.sections()
+    var goal = f.now
+    if b.rate != f.rate || to != f.band {
+        loop i in 0..many { goal[i] = to.section(i, b.rate as f64) }
+        if f.used != many || f.band.shape != to.shape || f.rate != b.rate {
+            f.reset()
+            f.now = goal
+            f.used = many
+            f.rate = b.rate
+        }
+        f.band = to
+    }
+    if b.silent {
+        // Nothing in, and nothing left in it.
+        var left = false
+        loop i in 0..many { loop c in 0..2 * b.layout.channels { if f.states[i][c] != 0.0 { left = true } } }
+        if !left {
+            f.now = goal
+            return
+        }
+        b.silent = false
+    }
+    let w = b.layout.channels
+    loop i in 0..many {
+        var c = 0
+        // Two at a time cost what one does. Past four, eight are quicker still, but no one filters that many voices here.
+        loop c < w {
+            let two = if c + 1 < w { c + 1 } else { c }
+            pass(f.now[i], goal[i], b.rows[c], b.rows[two], b.frames, ^f.states[i][2 * c] as *[4]f32)
+            c += 2
+        }
+        f.now[i] = goal[i]
+    }
+    if rest {
+        f.reset()
+        f.rate = b.rate
+    }
 }
 
-// Zeroed bytes from `alloc` for a filter's coefficients and delay lines, which start at rest.
-fn zeroed(alloc: mem.Allocator, size: i64) -> ^u8 {
-    let p = mem.alloc_zeroed(alloc, size as u64, 8)
-    if p == null { panic("out of memory: a filter's state could not be had") }
-    return p
+
+/// How many seconds until what is left in it is 100 dB down.
+up fn Band.tail(b: Band) -> f64 {
+    let q = if b.shape == Shape.Bell { b.q as f64 * math.sqrt(math.max(1.0, b.gain as f64)) } else { b.q as f64 }
+    return 11.5 * math.max(q, 0.5) * 2.0 / (math.TAU * math.max(b.hz as f64, 1.0)) * b.sections() as f64
 }
 
-fn frame_bytes(f: core.Format, ch: i64) -> i64 {
-    return core.bytes_per_frame(f, ch)
+// ---------------------------------------------------------------------------
+// Bands that add up
+
+/// The most bands a `Cross` makes.
+up let BANDS = 5
+
+/// Cuts a sound into two to five bands, 24 dB an octave each way, which added together are the sound again: as loud at every
+/// tone, only turned (Linkwitz and Riley's, with each band turned as the cuts it does not take part in turn the others).
+up type Cross = {
+    // For cut `i`: two sections down, two up, and what turns each of the bands below it.
+    down: [BANDS - 1][2]Filter = [[Filter { }; 2]; BANDS - 1],
+    over: [BANDS - 1][2]Filter = [[Filter { }; 2]; BANDS - 1],
+    turn: [BANDS - 1][BANDS - 2]Filter = [[Filter { }; BANDS - 2]; BANDS - 1],
 }
 
-// ---------------------------------------------------------------------------------
-// Biquad
-
-/// `ma_biquad_config`. Coefficients are normalised by `a0` when applied.
-up type BiquadConfig = {
-    format: core.Format,
-    channels: i64,
-    b0: f64,
-    b1: f64,
-    b2: f64,
-    a0: f64,
-    a1: f64,
-    a2: f64,
+/// Cuts `b` at each of `at`, one to four tones in rising order, into `at.len + 1` blocks like it. A cut may move.
+up fn Cross.run(x: *Cross, b: *block.Block, at: []f32, out: []block.Block) {
+    assert(at.len >= 1 && at.len < BANDS && out.len == at.len + 1)
+    let copy = fn(from: *block.Block, to: *block.Block) {
+        to.frames = from.frames
+        to.rate = from.rate
+        to.silent = from.silent
+        loop c in 0..from.layout.channels { mem.copy_bytes(to.rows[c] as ^u8, from.rows[c] as ^u8, from.frames * 4) }
+    }
+    copy(b, &out[0])
+    loop i in 0..at.len {
+        copy(&out[i], &out[i + 1])
+        let low = Band { shape: Shape.LowPass, hz: at[i] }
+        let high = Band { shape: Shape.HighPass, hz: at[i] }
+        loop s in 0..2 {
+            x.down[i][s].run(&out[i], low)
+            x.over[i][s].run(&out[i + 1], high)
+        }
+        loop lower in 0..i { x.turn[i][lower].run(&out[lower], Band { shape: Shape.AllPass, hz: at[i] }) }
+    }
 }
 
-up fn BiquadConfig.init(format: core.Format, channels: i64, b0: f64, b1: f64, b2: f64, a0: f64, a1: f64, a2: f64) -> BiquadConfig {
-    return BiquadConfig { format: format, channels: channels, b0: b0, b1: b1, b2: b2, a0: a0, a1: a1, a2: a2 }
+// ---------------------------------------------------------------------------
+// Small ones
+
+/// Goes toward what it is given, the quicker the further it is: 63% of the way in its time. For meters and slow controls.
+up type OnePole = { now: f32 = 0.0 }
+/// How much of the way is gone in each step of `step` seconds, for a time of `seconds`.
+up fn part_of(seconds: f64, step: f64) -> f32 { return if seconds > 0.0 { (1.0 - math.exp(-step / seconds)) as f32 } else { 1.0 } }
+up fn OnePole.next(o: *OnePole, x: f32, part: f32) -> f32 {
+    o.now += (x - o.now) * part
+    return o.now
 }
 
-/// Direct form 2 transposed biquad (`ma_biquad`). Coefficients: 2 slots of 5 words
-/// (`b0 b1 b2 a1 a2`, 4 bytes each: `f32`, or `i32` fixed point for `s16`).
-up type Biquad = {
-    fmt: core.Format,
-    ch: i64,
-    // `40 + 8 * ch` bytes from `alloc`: coefficients, then the two delay lines.
-    base: ?^u8,
-    alloc: mem.Allocator,
-    coef: ^u8,
-    r1: ^u8,
-    r2: ^u8,
-    cur: i64 = 0,
+/// Takes the mean out of a sound, which is no tone and only takes room: what lies below 5 Hz.
+up type Dc = { filter: Filter = Filter { } }
+up fn Dc.run(d: *Dc, b: *block.Block) { d.filter.run(b, Band { shape: Shape.HighPass, hz: 5.0, slope: 6 }) }
+
+/// How a `Follow` follows: all in seconds.
+up type Follows = {
+    /// How soon it is 63% of the way to something louder.
+    attack: f32 = 0.005,
+    /// How long it stays up before it goes down.
+    hold: f32 = 0.0,
+    /// How soon it is 63% of the way down to something quieter.
+    release: f32 = 0.1,
+    /// By the mean of the squares, as ears do, and not by peaks.
+    power: bool = false,
 }
 
-fn check_biquad_args(cfg: BiquadConfig) -> void ! core.AudioErr {
-    if cfg.channels <= 0 { return err(core.AudioErr.InvalidArgs) }
-    if cfg.a0 == 0.0 { return err(core.AudioErr.InvalidArgs) }
-    if !supported(cfg.format) { return err(core.AudioErr.InvalidArgs) }
-    return ok()
-}
+/// How loud a sound is from moment to moment: up by `attack`, down by `release`.
+up type Follow = { now: f32 = 0.0, wait: i64 = 0 }
 
-up fn Biquad.free(self: *Biquad) {
-    let base = self.base
-    if base != null { self.alloc.free(base, (40 + self.ch * 8) as u64, 8) }
-    self.base = null
-}
-
-fn Biquad.slot(self: *Biquad, s: i64) -> *u8 {
-    return ((self.coef as i64) + s * 20) as *u8
-}
-
-fn Biquad.write_coefficients(self: *Biquad, cfg: BiquadConfig) {
-    let next = 1 - load(&self.cur)
-    let p = self.slot(next)
-    if is_f32(cfg.format) {
-        put_f32(p, 0, (cfg.b0 / cfg.a0) as f32)
-        put_f32(p, 1, (cfg.b1 / cfg.a0) as f32)
-        put_f32(p, 2, (cfg.b2 / cfg.a0) as f32)
-        put_f32(p, 3, (cfg.a1 / cfg.a0) as f32)
-        put_f32(p, 4, (cfg.a2 / cfg.a0) as f32)
+/// Writes how loud each frame of the loudest channel is to `out`, a factor of full scale. `out` has room for a frame each.
+up fn Follow.run(f: *Follow, b: *block.Block, how: Follows, out: []f32) {
+    let n = b.frames
+    assert(out.len >= n)
+    let step = 1.0 / b.rate as f64
+    let (up_, down) = (part_of(how.attack as f64, step), part_of(how.release as f64, step))
+    let hold = (how.hold as f64 * b.rate as f64) as i64
+    let to = out.ptr
+    if b.silent {
+        loop i in 0..n { to[i] = 0.0 }
     } else {
-        put_fp(p, 0, float_to_fp(cfg.b0 / cfg.a0))
-        put_fp(p, 1, float_to_fp(cfg.b1 / cfg.a0))
-        put_fp(p, 2, float_to_fp(cfg.b2 / cfg.a0))
-        put_fp(p, 3, float_to_fp(cfg.a1 / cfg.a0))
-        put_fp(p, 4, float_to_fp(cfg.a2 / cfg.a0))
+        let first = b.rows[0]
+        loop i in 0..n { to[i] = math.abs(first[i]) }
+        loop c in 1..b.layout.channels {
+            let row = b.rows[c]
+            loop i in 0..n { to[i] = math.max(to[i], math.abs(row[i])) }
+        }
+        if how.power { loop i in 0..n { to[i] = to[i] * to[i] } }
     }
-    store(&self.cur, next)
-}
-
-/// `ma_biquad_init`, its state from `alloc`. `InvalidArgs` for zero channels, `a0 == 0` or a
-/// format other than `f32` / `s16`.
-up fn Biquad.init(alloc: mem.Allocator, cfg: BiquadConfig) -> Biquad ! core.AudioErr {
-    try check_biquad_args(cfg)
-    let ch = cfg.channels
-    let base = zeroed(alloc, 40 + ch * 8)
-    var bq = Biquad {
-        fmt: cfg.format,
-        ch: ch,
-        base: base,
-        alloc: alloc,
-        coef: base,
-        r1: ((base as i64) + 40) as ^u8,
-        r2: ((base as i64) + 40 + ch * 4) as ^u8,
-    }
-    bq.write_coefficients(cfg)
-    return ok(bq)
-}
-
-/// `ma_biquad_reinit`: new coefficients, same format and channel count. Keeps the filter
-/// state, allocates nothing, safe while `process` runs on another thread (see the module
-/// notes). `InvalidArgs` for `a0 == 0` or an unsupported format; `InvalidOperation` if
-/// the format or channel count differs from the one the filter was made with.
-up fn Biquad.reinit(self: *Biquad, cfg: BiquadConfig) -> void ! core.AudioErr {
-    if cfg.a0 == 0.0 { return err(core.AudioErr.InvalidArgs) }
-    if !supported(cfg.format) { return err(core.AudioErr.InvalidArgs) }
-    if self.fmt != cfg.format { return err(core.AudioErr.InvalidOperation) }
-    if self.ch != cfg.channels { return err(core.AudioErr.InvalidOperation) }
-    self.write_coefficients(cfg)
-    return ok()
-}
-
-/// Zero the delay-line state of every channel. Not for use while `process` runs on
-/// another thread.
-up fn Biquad.clear_cache(self: *Biquad) {
-    let n = self.ch * 4
+    var (now, wait) = (f.now, f.wait)
+    if how.power { now *= now }
     loop i in 0..n {
-        self.r1[i] = 0
-        self.r2[i] = 0
-    }
-}
-
-/// Filter `frames` frames (`ma_biquad_process_pcm_frames`). `out` may equal `inp`.
-up fn Biquad.process(self: *Biquad, out: ?^u8, inp: ?^u8, frames: i64) -> void ! core.AudioErr {
-    if out == null || inp == null || frames < 0 { return err(core.AudioErr.InvalidArgs) }
-    let ch = self.ch
-    let p = self.slot(load(&self.cur))
-    if is_f32(self.fmt) {
-        let b0 = get_f32(p, 0)
-        let b1 = get_f32(p, 1)
-        let b2 = get_f32(p, 2)
-        let a1 = get_f32(p, 3)
-        let a2 = get_f32(p, 4)
-        let r1p = self.r1 as ^f32
-        let r2p = self.r2 as ^f32
-        let x = inp as ^f32
-        let y = out as ^f32
-        loop n in 0..frames {
-            loop c in 0..ch {
-                var r1 = r1p[c]
-                var r2 = r2p[c]
-                let xv = x[n * ch + c]
-                let yv = b0 * xv + r1
-                r1 = b1 * xv - a1 * yv + r2
-                r2 = b2 * xv - a2 * yv
-                y[n * ch + c] = yv
-                r1p[c] = r1
-                r2p[c] = r2
-            }
-        }
-    } else {
-        let b0 = get_fp(p, 0)
-        let b1 = get_fp(p, 1)
-        let b2 = get_fp(p, 2)
-        let a1 = get_fp(p, 3)
-        let a2 = get_fp(p, 4)
-        let r1p = self.r1 as ^i32
-        let r2p = self.r2 as ^i32
-        let x = inp as ^i16
-        let y = out as ^i16
-        loop n in 0..frames {
-            loop c in 0..ch {
-                var r1 = r1p[c] as i64
-                var r2 = r2p[c] as i64
-                let xv = x[n * ch + c] as i64
-                let yv = (b0 * xv + r1) >> FP_SHIFT
-                r1 = b1 * xv - a1 * yv + r2
-                r2 = b2 * xv - a2 * yv
-                y[n * ch + c] = clamp_s16(yv) as i16
-                r1p[c] = r1 as i32
-                r2p[c] = r2 as i32
-            }
-        }
-    }
-    return ok()
-}
-
-/// One frame, in place, with no argument checks: the arithmetic of `process` for a single
-/// frame, for callers that filter frame by frame (the resampler). `p` is `ch` samples.
-up fn Biquad.process_frame(self: *Biquad, p: *u8) {
-    let ch = self.ch
-    // An acquire load, a plain `mov` on x86: the slot read is whole.
-    let k = self.slot(load(&self.cur))
-    if is_f32(self.fmt) {
-        let b0 = get_f32(k, 0)
-        let b1 = get_f32(k, 1)
-        let b2 = get_f32(k, 2)
-        let a1 = get_f32(k, 3)
-        let a2 = get_f32(k, 4)
-        let r1p = self.r1 as ^f32
-        let r2p = self.r2 as ^f32
-        let x = p as ^f32
-        loop c in 0..ch {
-            var r1 = r1p[c]
-            var r2 = r2p[c]
-            let xv = x[c]
-            let yv = b0 * xv + r1
-            r1 = b1 * xv - a1 * yv + r2
-            r2 = b2 * xv - a2 * yv
-            x[c] = yv
-            r1p[c] = r1
-            r2p[c] = r2
-        }
-    } else {
-        let b0 = get_fp(k, 0)
-        let b1 = get_fp(k, 1)
-        let b2 = get_fp(k, 2)
-        let a1 = get_fp(k, 3)
-        let a2 = get_fp(k, 4)
-        let r1p = self.r1 as ^i32
-        let r2p = self.r2 as ^i32
-        let x = p as ^i16
-        loop c in 0..ch {
-            var r1 = r1p[c] as i64
-            var r2 = r2p[c] as i64
-            let xv = x[c] as i64
-            let yv = (b0 * xv + r1) >> FP_SHIFT
-            r1 = b1 * xv - a1 * yv + r2
-            r2 = b2 * xv - a2 * yv
-            x[c] = clamp_s16(yv) as i16
-            r1p[c] = r1 as i32
-            r2p[c] = r2 as i32
-        }
-    }
-}
-
-/// `ma_biquad_get_latency`.
-up fn Biquad.get_latency(self: *Biquad) -> i64 {
-    return 2
-}
-
-// ---------------------------------------------------------------------------------
-// First order low / high pass: the shared one-pole section.
-
-type OnePole = {
-    fmt: core.Format,
-    ch: i64,
-    high: bool,
-    // `8 + 4 * ch` bytes from `alloc`: two coefficient slots, then the delay line.
-    base: ?^u8,
-    alloc: mem.Allocator,
-    coef: ?^u8,
-    r1: ?^u8,
-    cur: i64 = 0,
-}
-
-// The delay-line state of a one-pole filter that has its memory (the chain's unused
-// stage has none, and is never run).
-fn one_state(p: *OnePole) -> ^u8 {
-    let r = p.r1
-    if r == null {
-        panic("a OnePole used without its memory")
-    }
-    return r
-}
-
-fn OnePole.free(self: *OnePole) {
-    let base = self.base
-    if base != null { self.alloc.free(base, (8 + self.ch * 4) as u64, 8) }
-    self.base = null
-}
-
-fn OnePole.write(self: *OnePole, fc: f64, rate: i64) {
-    let a = math.exp(-2.0 * math.PI * fc / (rate as f64))
-    let next = 1 - load(&self.cur)
-    let slot = ((self.coef as i64) + next * 4) as *u8
-    if is_f32(self.fmt) {
-        put_f32(slot, 0, a as f32)
-    } else {
-        put_fp(slot, 0, float_to_fp(a))
-    }
-    store(&self.cur, next)
-}
-
-fn onepole_init(alloc: mem.Allocator, fmt: core.Format, ch: i64, rate: i64, fc: f64, high: bool) -> OnePole ! core.AudioErr {
-    if ch <= 0 || rate <= 0 { return err(core.AudioErr.InvalidArgs) }
-    if !supported(fmt) { return err(core.AudioErr.InvalidArgs) }
-    let base = zeroed(alloc, 8 + ch * 4)
-    var p = OnePole {
-        fmt: fmt,
-        ch: ch,
-        high: high,
-        base: base,
-        alloc: alloc,
-        coef: base,
-        r1: ((base as i64) + 8) as ^u8,
-    }
-    p.write(fc, rate)
-    return ok(p)
-}
-
-fn OnePole.reinit(self: *OnePole, fmt: core.Format, ch: i64, rate: i64, fc: f64) -> void ! core.AudioErr {
-    if rate <= 0 { return err(core.AudioErr.InvalidArgs) }
-    if !supported(fmt) { return err(core.AudioErr.InvalidArgs) }
-    if self.fmt != fmt { return err(core.AudioErr.InvalidOperation) }
-    if self.ch != ch { return err(core.AudioErr.InvalidOperation) }
-    self.write(fc, rate)
-    return ok()
-}
-
-fn OnePole.clear_cache(self: *OnePole) {
-    let n = self.ch * 4
-    loop i in 0..n { one_state(self)[i] = 0 }
-}
-
-fn OnePole.process(self: *OnePole, out: ?^u8, inp: ?^u8, frames: i64) -> void ! core.AudioErr {
-    if out == null || inp == null || frames < 0 { return err(core.AudioErr.InvalidArgs) }
-    let ch = self.ch
-    let slot = ((self.coef as i64) + load(&self.cur) * 4) as *u8
-    if is_f32(self.fmt) {
-        let a = get_f32(slot, 0)
-        let r1p = one_state(self) as ^f32
-        let x = inp as ^f32
-        let y = out as ^f32
-        if self.high {
-            loop n in 0..frames {
-                loop c in 0..ch {
-                    let r1 = r1p[c]
-                    let xv = x[n * ch + c]
-                    let yv = a * (xv + r1) - r1
-                    y[n * ch + c] = yv
-                    r1p[c] = yv
-                }
-            }
+        let x = to[i]
+        if x >= now {
+            now += (x - now) * up_
+            wait = hold
+        } else if wait > 0 {
+            wait -= 1
         } else {
-            loop n in 0..frames {
-                loop c in 0..ch {
-                    let r1 = r1p[c]
-                    let xv = x[n * ch + c]
-                    let yv = xv + a * (r1 - xv)
-                    y[n * ch + c] = yv
-                    r1p[c] = yv
-                }
+            now += (x - now) * down
+        }
+        to[i] = now
+    }
+    if how.power {
+        now = math.sqrt(now)
+        loop i in 0..n { to[i] = math.sqrt(to[i]) }
+    }
+    f.now = floor_of(now)
+    f.wait = wait
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+let ALL = [Shape.LowPass, Shape.HighPass, Shape.BandPass, Shape.Notch, Shape.AllPass, Shape.Bell, Shape.LowShelf, Shape.HighShelf]
+
+// How loud a tone comes out, and by how much it is turned, measured: it runs for a while, then for a second.
+fn measure(band: Band, hz: f64, rate: i64) -> (f64, f64) {
+    var b = block.Block.new(&mem.heap, block.MONO, rate)
+    defer b.free(&mem.heap)
+    var f = Filter { }
+    var (re, im, at) = (0.0, 0.0, -rate)
+    loop at < rate {
+        b.frames = math.min(block.FRAMES, if at < 0 { -at } else { rate - at })
+        let row = b.row(0)
+        loop i in 0..row.len { row[i] = math.sin(math.TAU * hz * (at + i) as f64 / rate as f64) as f32 }
+        f.run(&b, band)
+        if at >= 0 {
+            loop i in 0..row.len {
+                let w = math.TAU * hz * (at + i) as f64 / rate as f64
+                re += b.look(0)[i] as f64 * math.sin(w)
+                im += b.look(0)[i] as f64 * math.cos(w)
             }
         }
-    } else {
-        let stored = get_fp(slot, 0)
-        let r1p = one_state(self) as ^i32
-        let x = inp as ^i16
-        let y = out as ^i16
-        if self.high {
-            let a = FP_ONE - stored
-            let b = FP_ONE - a
-            loop n in 0..frames {
-                loop c in 0..ch {
-                    let r1 = r1p[c] as i64
-                    let xv = x[n * ch + c] as i64
-                    let yv = (b * xv - a * r1) >> FP_SHIFT
-                    y[n * ch + c] = yv as i16
-                    r1p[c] = yv as i32
-                }
-            }
-        } else {
-            let a = stored
-            let b = FP_ONE - a
-            loop n in 0..frames {
-                loop c in 0..ch {
-                    let r1 = r1p[c] as i64
-                    let xv = x[n * ch + c] as i64
-                    let yv = (b * xv + a * r1) >> FP_SHIFT
-                    y[n * ch + c] = yv as i16
-                    r1p[c] = yv as i32
+        at += b.frames
+    }
+    return (math.sqrt(re * re + im * im) * 2.0 / rate as f64, math.atan2(im, re))
+}
+
+// The curves of the "cookbook" (Bristow-Johnson), as they stand there.
+fn cookbook(b: Band, hz: f64, rate: f64) -> f64 {
+    let w0 = math.TAU * b.hz as f64 / rate
+    let (c, s) = (math.cos(w0), math.sin(w0))
+    let alpha = s / (2.0 * b.q as f64)
+    let a = math.sqrt(b.gain as f64)
+    let r = 2.0 * math.sqrt(a) * alpha
+    let (b0, b1, b2, a0, a1, a2) = match b.shape {
+        LowPass => ((1.0 - c) / 2.0, 1.0 - c, (1.0 - c) / 2.0, 1.0 + alpha, -2.0 * c, 1.0 - alpha)
+        HighPass => ((1.0 + c) / 2.0, -(1.0 + c), (1.0 + c) / 2.0, 1.0 + alpha, -2.0 * c, 1.0 - alpha)
+        BandPass => (alpha, 0.0, -alpha, 1.0 + alpha, -2.0 * c, 1.0 - alpha)
+        Notch => (1.0, -2.0 * c, 1.0, 1.0 + alpha, -2.0 * c, 1.0 - alpha)
+        AllPass => (1.0 - alpha, -2.0 * c, 1.0 + alpha, 1.0 + alpha, -2.0 * c, 1.0 - alpha)
+        Bell => (1.0 + alpha * a, -2.0 * c, 1.0 - alpha * a, 1.0 + alpha / a, -2.0 * c, 1.0 - alpha / a)
+        LowShelf => (a * ((a + 1.0) - (a - 1.0) * c + r), 2.0 * a * ((a - 1.0) - (a + 1.0) * c), a * ((a + 1.0) - (a - 1.0) * c - r), (a + 1.0) + (a - 1.0) * c + r, -2.0 * ((a - 1.0) + (a + 1.0) * c), (a + 1.0) + (a - 1.0) * c - r)
+        HighShelf => (a * ((a + 1.0) + (a - 1.0) * c + r), -2.0 * a * ((a - 1.0) + (a + 1.0) * c), a * ((a + 1.0) + (a - 1.0) * c - r), (a + 1.0) - (a - 1.0) * c + r, 2.0 * ((a - 1.0) - (a + 1.0) * c), (a + 1.0) - (a - 1.0) * c - r)
+    }
+    let w = math.TAU * hz / rate
+    let up_ = math.sqrt((b0 + b1 * math.cos(w) + b2 * math.cos(2.0 * w)) * (b0 + b1 * math.cos(w) + b2 * math.cos(2.0 * w)) + (b1 * math.sin(w) + b2 * math.sin(2.0 * w)) * (b1 * math.sin(w) + b2 * math.sin(2.0 * w)))
+    let down = math.sqrt((a0 + a1 * math.cos(w) + a2 * math.cos(2.0 * w)) * (a0 + a1 * math.cos(w) + a2 * math.cos(2.0 * w)) + (a1 * math.sin(w) + a2 * math.sin(2.0 * w)) * (a1 * math.sin(w) + a2 * math.sin(2.0 * w)))
+    return up_ / down
+}
+
+test "every shape has the cookbook's curve, at 200 tones" {
+    loop shape in ALL[..] {
+        loop hz in [50.0 as f32, 1000.0, 15000.0][..] {
+            loop q in [0.5 as f32, 4.0][..] {
+                let b = Band { shape, hz, q, gain: 3.0 }
+                loop i in 1..200 {
+                    let tone = 20.0 * math.pow(1100.0, i as f64 / 200.0)
+                    assert(math.abs(units.to_db(b.at(tone, 48000.0).0) - math.max(-144.0, units.to_db(cookbook(b, tone, 48000.0)))) < 0.01)
                 }
             }
         }
     }
-    return ok()
 }
 
-/// One frame, in place, with no argument checks (see `Biquad.process_frame`).
-fn OnePole.process_frame(self: *OnePole, p: *u8) {
-    let ch = self.ch
-    let slot = ((self.coef as i64) + load(&self.cur) * 4) as *u8
-    if is_f32(self.fmt) {
-        let a = get_f32(slot, 0)
-        let r1p = one_state(self) as ^f32
-        let x = p as ^f32
-        if self.high {
-            loop c in 0..ch {
-                let r1 = r1p[c]
-                let yv = a * (x[c] + r1) - r1
-                x[c] = yv
-                r1p[c] = yv
-            }
-        } else {
-            loop c in 0..ch {
-                let r1 = r1p[c]
-                let xv = x[c]
-                let yv = xv + a * (r1 - xv)
-                x[c] = yv
-                r1p[c] = yv
-            }
-        }
-    } else {
-        let stored = get_fp(slot, 0)
-        let r1p = one_state(self) as ^i32
-        let x = p as ^i16
-        if self.high {
-            let a = FP_ONE - stored
-            let b = FP_ONE - a
-            loop c in 0..ch {
-                let r1 = r1p[c] as i64
-                let yv = (b * (x[c] as i64) - a * r1) >> FP_SHIFT
-                x[c] = yv as i16
-                r1p[c] = yv as i32
-            }
-        } else {
-            let a = stored
-            let b = FP_ONE - a
-            loop c in 0..ch {
-                let r1 = r1p[c] as i64
-                let yv = (b * (x[c] as i64) + a * r1) >> FP_SHIFT
-                x[c] = yv as i16
-                r1p[c] = yv as i32
-            }
+test "a tone comes out as loud and as turned as `at` says" {
+    loop shape in ALL[..] {
+        loop hz in [30.0, 800.0, 11000.0][..] {
+            let b = Band { shape, hz: 900.0, q: 2.0, gain: 0.25 }
+            let ((gain, turn), (g, t)) = (measure(b, hz, 48000), b.at(hz, 48000.0))
+            assert(math.abs(gain - g) < 1e-3)
+            if g > 0.01 { assert(math.abs(math.sin((turn - t) * 0.5)) < 2e-3) }
         }
     }
 }
 
-// ---------------------------------------------------------------------------------
-// Coefficient formulas (the `*2__get_biquad_config` functions).
-
-fn lpf2_coeffs(fmt: core.Format, ch: i64, rate: i64, fc: f64, q: f64) -> BiquadConfig {
-    let w = 2.0 * math.PI * fc / (rate as f64)
-    let s = math.sin(w)
-    let c = math.cos(w)
-    let a = s / (2.0 * q)
-    return BiquadConfig { format: fmt, channels: ch, b0: (1.0 - c) / 2.0, b1: 1.0 - c, b2: (1.0 - c) / 2.0, a0: 1.0 + a, a1: -2.0 * c, a2: 1.0 - a }
-}
-
-fn hpf2_coeffs(fmt: core.Format, ch: i64, rate: i64, fc: f64, q: f64) -> BiquadConfig {
-    let w = 2.0 * math.PI * fc / (rate as f64)
-    let s = math.sin(w)
-    let c = math.cos(w)
-    let a = s / (2.0 * q)
-    return BiquadConfig { format: fmt, channels: ch, b0: (1.0 + c) / 2.0, b1: -(1.0 + c), b2: (1.0 + c) / 2.0, a0: 1.0 + a, a1: -2.0 * c, a2: 1.0 - a }
-}
-
-fn bpf2_coeffs(fmt: core.Format, ch: i64, rate: i64, fc: f64, q: f64) -> BiquadConfig {
-    let w = 2.0 * math.PI * fc / (rate as f64)
-    let s = math.sin(w)
-    let c = math.cos(w)
-    let a = s / (2.0 * q)
-    return BiquadConfig { format: fmt, channels: ch, b0: q * a, b1: 0.0, b2: -q * a, a0: 1.0 + a, a1: -2.0 * c, a2: 1.0 - a }
-}
-
-fn notch2_coeffs(fmt: core.Format, ch: i64, rate: i64, q: f64, freq: f64) -> BiquadConfig {
-    let w = 2.0 * math.PI * freq / (rate as f64)
-    let s = math.sin(w)
-    let c = math.cos(w)
-    let a = s / (2.0 * q)
-    return BiquadConfig { format: fmt, channels: ch, b0: 1.0, b1: -2.0 * c, b2: 1.0, a0: 1.0 + a, a1: -2.0 * c, a2: 1.0 - a }
-}
-
-fn peak2_coeffs(fmt: core.Format, ch: i64, rate: i64, gain_db: f64, q: f64, freq: f64) -> BiquadConfig {
-    let w = 2.0 * math.PI * freq / (rate as f64)
-    let s = math.sin(w)
-    let c = math.cos(w)
-    let a = s / (2.0 * q)
-    let amp = math.pow(10.0, gain_db / 40.0)
-    return BiquadConfig { format: fmt, channels: ch, b0: 1.0 + a * amp, b1: -2.0 * c, b2: 1.0 - a * amp, a0: 1.0 + a / amp, a1: -2.0 * c, a2: 1.0 - a / amp }
-}
-
-fn loshelf2_coeffs(fmt: core.Format, ch: i64, rate: i64, gain_db: f64, slope: f64, freq: f64) -> BiquadConfig {
-    let w = 2.0 * math.PI * freq / (rate as f64)
-    let s = math.sin(w)
-    let c = math.cos(w)
-    let amp = math.pow(10.0, gain_db / 40.0)
-    let a = s / 2.0 * math.sqrt((amp + 1.0 / amp) * (1.0 / slope - 1.0) + 2.0)
-    let sq = 2.0 * math.sqrt(amp) * a
-    return BiquadConfig {
-        format: fmt,
-        channels: ch,
-        b0: amp * ((amp + 1.0) - (amp - 1.0) * c + sq),
-        b1: 2.0 * amp * ((amp - 1.0) - (amp + 1.0) * c),
-        b2: amp * ((amp + 1.0) - (amp - 1.0) * c - sq),
-        a0: (amp + 1.0) + (amp - 1.0) * c + sq,
-        a1: -2.0 * ((amp - 1.0) + (amp + 1.0) * c),
-        a2: (amp + 1.0) + (amp - 1.0) * c - sq,
-    }
-}
-
-fn hishelf2_coeffs(fmt: core.Format, ch: i64, rate: i64, gain_db: f64, slope: f64, freq: f64) -> BiquadConfig {
-    let w = 2.0 * math.PI * freq / (rate as f64)
-    let s = math.sin(w)
-    let c = math.cos(w)
-    let amp = math.pow(10.0, gain_db / 40.0)
-    let a = s / 2.0 * math.sqrt((amp + 1.0 / amp) * (1.0 / slope - 1.0) + 2.0)
-    let sq = 2.0 * math.sqrt(amp) * a
-    return BiquadConfig {
-        format: fmt,
-        channels: ch,
-        b0: amp * ((amp + 1.0) + (amp - 1.0) * c + sq),
-        b1: -2.0 * amp * ((amp - 1.0) + (amp + 1.0) * c),
-        b2: amp * ((amp + 1.0) + (amp - 1.0) * c - sq),
-        a0: (amp + 1.0) - (amp - 1.0) * c + sq,
-        a1: 2.0 * ((amp - 1.0) - (amp + 1.0) * c),
-        a2: (amp + 1.0) - (amp - 1.0) * c - sq,
-    }
-}
-
-/// The default Q miniaudio substitutes for a Q of zero.
-up let DEFAULT_Q: f64 = 0.707107
-
-fn q_or_default(q: f64) -> f64 {
-    if q == 0.0 { return DEFAULT_Q }
-    return q
-}
-
-fn check_rate(rate: i64) -> void ! core.AudioErr {
-    if rate <= 0 { return err(core.AudioErr.InvalidArgs) }
-    return ok()
-}
-
-// ---------------------------------------------------------------------------------
-// First order public types.
-
-up type Lpf1Config = { format: core.Format, channels: i64, sample_rate: i64, cutoff_frequency: f64 }
-up type Hpf1Config = { format: core.Format, channels: i64, sample_rate: i64, cutoff_frequency: f64 }
-
-up fn Lpf1Config.init(format: core.Format, channels: i64, sample_rate: i64, cutoff_frequency: f64) -> Lpf1Config {
-    return Lpf1Config { format: format, channels: channels, sample_rate: sample_rate, cutoff_frequency: cutoff_frequency }
-}
-
-up fn Hpf1Config.init(format: core.Format, channels: i64, sample_rate: i64, cutoff_frequency: f64) -> Hpf1Config {
-    return Hpf1Config { format: format, channels: channels, sample_rate: sample_rate, cutoff_frequency: cutoff_frequency }
-}
-
-/// First order low-pass `y = x + a (y[-1] - x)`, `a = exp(-2 pi fc / rate)` (`ma_lpf1`).
-up type Lpf1 = { p: OnePole }
-/// First order high-pass (`ma_hpf1`).
-up type Hpf1 = { p: OnePole }
-
-up fn Lpf1.init(alloc: mem.Allocator, cfg: Lpf1Config) -> Lpf1 ! core.AudioErr {
-    let p = try onepole_init(alloc, cfg.format, cfg.channels, cfg.sample_rate, cfg.cutoff_frequency, false)
-    return ok(Lpf1 { p: p })
-}
-
-up fn Hpf1.init(alloc: mem.Allocator, cfg: Hpf1Config) -> Hpf1 ! core.AudioErr {
-    let p = try onepole_init(alloc, cfg.format, cfg.channels, cfg.sample_rate, cfg.cutoff_frequency, true)
-    return ok(Hpf1 { p: p })
-}
-
-up fn Lpf1.free(self: *Lpf1) { self.p.free() }
-up fn Hpf1.free(self: *Hpf1) { self.p.free() }
-up fn Lpf1.reinit(self: *Lpf1, cfg: Lpf1Config) -> void ! core.AudioErr {
-    return self.p.reinit(cfg.format, cfg.channels, cfg.sample_rate, cfg.cutoff_frequency)
-}
-up fn Hpf1.reinit(self: *Hpf1, cfg: Hpf1Config) -> void ! core.AudioErr {
-    return self.p.reinit(cfg.format, cfg.channels, cfg.sample_rate, cfg.cutoff_frequency)
-}
-up fn Lpf1.clear_cache(self: *Lpf1) { self.p.clear_cache() }
-up fn Hpf1.clear_cache(self: *Hpf1) { self.p.clear_cache() }
-up fn Lpf1.process(self: *Lpf1, out: ?^u8, inp: ?^u8, frames: i64) -> void ! core.AudioErr {
-    return self.p.process(out, inp, frames)
-}
-up fn Hpf1.process(self: *Hpf1, out: ?^u8, inp: ?^u8, frames: i64) -> void ! core.AudioErr {
-    return self.p.process(out, inp, frames)
-}
-up fn Lpf1.get_latency(self: *Lpf1) -> i64 { return 1 }
-up fn Hpf1.get_latency(self: *Hpf1) -> i64 { return 1 }
-
-// ---------------------------------------------------------------------------------
-// Second order public types: thin wrappers over `Biquad`.
-
-up type Lpf2Config = { format: core.Format, channels: i64, sample_rate: i64, cutoff_frequency: f64, q: f64 }
-up type Hpf2Config = { format: core.Format, channels: i64, sample_rate: i64, cutoff_frequency: f64, q: f64 }
-up type Bpf2Config = { format: core.Format, channels: i64, sample_rate: i64, cutoff_frequency: f64, q: f64 }
-up type Notch2Config = { format: core.Format, channels: i64, sample_rate: i64, q: f64, frequency: f64 }
-up type Peak2Config = { format: core.Format, channels: i64, sample_rate: i64, gain_db: f64, q: f64, frequency: f64 }
-up type Loshelf2Config = { format: core.Format, channels: i64, sample_rate: i64, gain_db: f64, shelf_slope: f64, frequency: f64 }
-up type Hishelf2Config = { format: core.Format, channels: i64, sample_rate: i64, gain_db: f64, shelf_slope: f64, frequency: f64 }
-
-/// A Q of zero becomes 0.707107, as in miniaudio.
-up fn Lpf2Config.init(format: core.Format, channels: i64, sample_rate: i64, cutoff_frequency: f64, q: f64) -> Lpf2Config {
-    return Lpf2Config { format: format, channels: channels, sample_rate: sample_rate, cutoff_frequency: cutoff_frequency, q: q_or_default(q) }
-}
-up fn Hpf2Config.init(format: core.Format, channels: i64, sample_rate: i64, cutoff_frequency: f64, q: f64) -> Hpf2Config {
-    return Hpf2Config { format: format, channels: channels, sample_rate: sample_rate, cutoff_frequency: cutoff_frequency, q: q_or_default(q) }
-}
-up fn Bpf2Config.init(format: core.Format, channels: i64, sample_rate: i64, cutoff_frequency: f64, q: f64) -> Bpf2Config {
-    return Bpf2Config { format: format, channels: channels, sample_rate: sample_rate, cutoff_frequency: cutoff_frequency, q: q_or_default(q) }
-}
-/// Note the argument order, as in miniaudio: `q` before `frequency`.
-up fn Notch2Config.init(format: core.Format, channels: i64, sample_rate: i64, q: f64, frequency: f64) -> Notch2Config {
-    return Notch2Config { format: format, channels: channels, sample_rate: sample_rate, q: q_or_default(q), frequency: frequency }
-}
-up fn Peak2Config.init(format: core.Format, channels: i64, sample_rate: i64, gain_db: f64, q: f64, frequency: f64) -> Peak2Config {
-    return Peak2Config { format: format, channels: channels, sample_rate: sample_rate, gain_db: gain_db, q: q_or_default(q), frequency: frequency }
-}
-up fn Loshelf2Config.init(format: core.Format, channels: i64, sample_rate: i64, gain_db: f64, shelf_slope: f64, frequency: f64) -> Loshelf2Config {
-    return Loshelf2Config { format: format, channels: channels, sample_rate: sample_rate, gain_db: gain_db, shelf_slope: shelf_slope, frequency: frequency }
-}
-up fn Hishelf2Config.init(format: core.Format, channels: i64, sample_rate: i64, gain_db: f64, shelf_slope: f64, frequency: f64) -> Hishelf2Config {
-    return Hishelf2Config { format: format, channels: channels, sample_rate: sample_rate, gain_db: gain_db, shelf_slope: shelf_slope, frequency: frequency }
-}
-
-up type Lpf2 = { bq: Biquad }
-up type Hpf2 = { bq: Biquad }
-up type Bpf2 = { bq: Biquad }
-up type Notch2 = { bq: Biquad }
-up type Peak2 = { bq: Biquad }
-up type Loshelf2 = { bq: Biquad }
-up type Hishelf2 = { bq: Biquad }
-
-up fn Lpf2.init(alloc: mem.Allocator, cfg: Lpf2Config) -> Lpf2 ! core.AudioErr {
-    try check_rate(cfg.sample_rate)
-    let bq = try Biquad.init(alloc, lpf2_coeffs(cfg.format, cfg.channels, cfg.sample_rate, cfg.cutoff_frequency, cfg.q))
-    return ok(Lpf2 { bq: bq })
-}
-up fn Hpf2.init(alloc: mem.Allocator, cfg: Hpf2Config) -> Hpf2 ! core.AudioErr {
-    try check_rate(cfg.sample_rate)
-    let bq = try Biquad.init(alloc, hpf2_coeffs(cfg.format, cfg.channels, cfg.sample_rate, cfg.cutoff_frequency, cfg.q))
-    return ok(Hpf2 { bq: bq })
-}
-up fn Bpf2.init(alloc: mem.Allocator, cfg: Bpf2Config) -> Bpf2 ! core.AudioErr {
-    try check_rate(cfg.sample_rate)
-    let bq = try Biquad.init(alloc, bpf2_coeffs(cfg.format, cfg.channels, cfg.sample_rate, cfg.cutoff_frequency, cfg.q))
-    return ok(Bpf2 { bq: bq })
-}
-up fn Notch2.init(alloc: mem.Allocator, cfg: Notch2Config) -> Notch2 ! core.AudioErr {
-    try check_rate(cfg.sample_rate)
-    let bq = try Biquad.init(alloc, notch2_coeffs(cfg.format, cfg.channels, cfg.sample_rate, cfg.q, cfg.frequency))
-    return ok(Notch2 { bq: bq })
-}
-up fn Peak2.init(alloc: mem.Allocator, cfg: Peak2Config) -> Peak2 ! core.AudioErr {
-    try check_rate(cfg.sample_rate)
-    let bq = try Biquad.init(alloc, peak2_coeffs(cfg.format, cfg.channels, cfg.sample_rate, cfg.gain_db, cfg.q, cfg.frequency))
-    return ok(Peak2 { bq: bq })
-}
-up fn Loshelf2.init(alloc: mem.Allocator, cfg: Loshelf2Config) -> Loshelf2 ! core.AudioErr {
-    try check_rate(cfg.sample_rate)
-    let bq = try Biquad.init(alloc, loshelf2_coeffs(cfg.format, cfg.channels, cfg.sample_rate, cfg.gain_db, cfg.shelf_slope, cfg.frequency))
-    return ok(Loshelf2 { bq: bq })
-}
-up fn Hishelf2.init(alloc: mem.Allocator, cfg: Hishelf2Config) -> Hishelf2 ! core.AudioErr {
-    try check_rate(cfg.sample_rate)
-    let bq = try Biquad.init(alloc, hishelf2_coeffs(cfg.format, cfg.channels, cfg.sample_rate, cfg.gain_db, cfg.shelf_slope, cfg.frequency))
-    return ok(Hishelf2 { bq: bq })
-}
-
-up fn Lpf2.reinit(self: *Lpf2, cfg: Lpf2Config) -> void ! core.AudioErr {
-    try check_rate(cfg.sample_rate)
-    return self.bq.reinit(lpf2_coeffs(cfg.format, cfg.channels, cfg.sample_rate, cfg.cutoff_frequency, cfg.q))
-}
-up fn Hpf2.reinit(self: *Hpf2, cfg: Hpf2Config) -> void ! core.AudioErr {
-    try check_rate(cfg.sample_rate)
-    return self.bq.reinit(hpf2_coeffs(cfg.format, cfg.channels, cfg.sample_rate, cfg.cutoff_frequency, cfg.q))
-}
-up fn Bpf2.reinit(self: *Bpf2, cfg: Bpf2Config) -> void ! core.AudioErr {
-    try check_rate(cfg.sample_rate)
-    return self.bq.reinit(bpf2_coeffs(cfg.format, cfg.channels, cfg.sample_rate, cfg.cutoff_frequency, cfg.q))
-}
-up fn Notch2.reinit(self: *Notch2, cfg: Notch2Config) -> void ! core.AudioErr {
-    try check_rate(cfg.sample_rate)
-    return self.bq.reinit(notch2_coeffs(cfg.format, cfg.channels, cfg.sample_rate, cfg.q, cfg.frequency))
-}
-up fn Peak2.reinit(self: *Peak2, cfg: Peak2Config) -> void ! core.AudioErr {
-    try check_rate(cfg.sample_rate)
-    return self.bq.reinit(peak2_coeffs(cfg.format, cfg.channels, cfg.sample_rate, cfg.gain_db, cfg.q, cfg.frequency))
-}
-up fn Loshelf2.reinit(self: *Loshelf2, cfg: Loshelf2Config) -> void ! core.AudioErr {
-    try check_rate(cfg.sample_rate)
-    return self.bq.reinit(loshelf2_coeffs(cfg.format, cfg.channels, cfg.sample_rate, cfg.gain_db, cfg.shelf_slope, cfg.frequency))
-}
-up fn Hishelf2.reinit(self: *Hishelf2, cfg: Hishelf2Config) -> void ! core.AudioErr {
-    try check_rate(cfg.sample_rate)
-    return self.bq.reinit(hishelf2_coeffs(cfg.format, cfg.channels, cfg.sample_rate, cfg.gain_db, cfg.shelf_slope, cfg.frequency))
-}
-
-up fn Lpf2.free(self: *Lpf2) { self.bq.free() }
-up fn Hpf2.free(self: *Hpf2) { self.bq.free() }
-up fn Bpf2.free(self: *Bpf2) { self.bq.free() }
-up fn Notch2.free(self: *Notch2) { self.bq.free() }
-up fn Peak2.free(self: *Peak2) { self.bq.free() }
-up fn Loshelf2.free(self: *Loshelf2) { self.bq.free() }
-up fn Hishelf2.free(self: *Hishelf2) { self.bq.free() }
-
-up fn Lpf2.clear_cache(self: *Lpf2) { self.bq.clear_cache() }
-up fn Hpf2.clear_cache(self: *Hpf2) { self.bq.clear_cache() }
-up fn Bpf2.clear_cache(self: *Bpf2) { self.bq.clear_cache() }
-up fn Notch2.clear_cache(self: *Notch2) { self.bq.clear_cache() }
-up fn Peak2.clear_cache(self: *Peak2) { self.bq.clear_cache() }
-up fn Loshelf2.clear_cache(self: *Loshelf2) { self.bq.clear_cache() }
-up fn Hishelf2.clear_cache(self: *Hishelf2) { self.bq.clear_cache() }
-
-up fn Lpf2.process(self: *Lpf2, out: ?^u8, inp: ?^u8, frames: i64) -> void ! core.AudioErr { return self.bq.process(out, inp, frames) }
-up fn Hpf2.process(self: *Hpf2, out: ?^u8, inp: ?^u8, frames: i64) -> void ! core.AudioErr { return self.bq.process(out, inp, frames) }
-up fn Bpf2.process(self: *Bpf2, out: ?^u8, inp: ?^u8, frames: i64) -> void ! core.AudioErr { return self.bq.process(out, inp, frames) }
-up fn Notch2.process(self: *Notch2, out: ?^u8, inp: ?^u8, frames: i64) -> void ! core.AudioErr { return self.bq.process(out, inp, frames) }
-up fn Peak2.process(self: *Peak2, out: ?^u8, inp: ?^u8, frames: i64) -> void ! core.AudioErr { return self.bq.process(out, inp, frames) }
-up fn Loshelf2.process(self: *Loshelf2, out: ?^u8, inp: ?^u8, frames: i64) -> void ! core.AudioErr { return self.bq.process(out, inp, frames) }
-up fn Hishelf2.process(self: *Hishelf2, out: ?^u8, inp: ?^u8, frames: i64) -> void ! core.AudioErr { return self.bq.process(out, inp, frames) }
-
-up fn Lpf2.get_latency(self: *Lpf2) -> i64 { return 2 }
-up fn Hpf2.get_latency(self: *Hpf2) -> i64 { return 2 }
-up fn Bpf2.get_latency(self: *Bpf2) -> i64 { return 2 }
-up fn Notch2.get_latency(self: *Notch2) -> i64 { return 2 }
-up fn Peak2.get_latency(self: *Peak2) -> i64 { return 2 }
-up fn Loshelf2.get_latency(self: *Loshelf2) -> i64 { return 2 }
-up fn Hishelf2.get_latency(self: *Hishelf2) -> i64 { return 2 }
-
-// ---------------------------------------------------------------------------------
-// Higher order: a first order section (odd orders) followed by `order / 2` second
-// order sections with Butterworth Q values (band-pass: fixed Q 0.707107, even only).
-
-let KIND_LPF: i64 = 0
-let KIND_HPF: i64 = 1
-let KIND_BPF: i64 = 2
-
-type Chain = {
-    kind: i64,
-    fmt: core.Format,
-    ch: i64,
-    rate: i64,
-    order: i64,
-    n1: i64,
-    n2: i64,
-    // The biquads `st` has room for, which `n2` counts up to as they are made.
-    cap2: i64,
-    one: OnePole,
-    // `n2` biquads from `alloc`.
-    st: ?^Biquad,
-    alloc: mem.Allocator,
-}
-
-// `st` of a `Chain` whose `st` is set: using one without is a bug.
-fn st_of(owner: *Chain) -> ^Biquad {
-    let p = owner.st
-    if p == null {
-        panic("a Chain used without its st")
-    }
-    return p
-}
-
-fn stage_coeffs(kind: i64, fmt: core.Format, ch: i64, rate: i64, fc: f64, q: f64) -> BiquadConfig {
-    if kind == KIND_LPF { return lpf2_coeffs(fmt, ch, rate, fc, q) }
-    if kind == KIND_HPF { return hpf2_coeffs(fmt, ch, rate, fc, q) }
-    return bpf2_coeffs(fmt, ch, rate, fc, q)
-}
-
-/// Q of second order stage `i`, so that the cascade is a Butterworth filter.
-fn stage_q(kind: i64, order: i64, odd: bool, i: i64) -> f64 {
-    if kind == KIND_BPF { return DEFAULT_Q }
-    var a: f64 = 0.0
-    if odd {
-        a = ((1 + i) as f64) * (math.PI / (order as f64))
-    } else {
-        a = ((1 + i * 2) as f64) * (math.PI / ((order * 2) as f64))
-    }
-    return 1.0 / (2.0 * math.cos(a))
-}
-
-fn chain_validate(kind: i64, fmt: core.Format, ch: i64, rate: i64, order: i64) -> void ! core.AudioErr {
-    if ch <= 0 { return err(core.AudioErr.InvalidArgs) }
-    if order < 0 || order > MAX_FILTER_ORDER { return err(core.AudioErr.InvalidArgs) }
-    if kind == KIND_BPF && (order & 1) != 0 { return err(core.AudioErr.InvalidArgs) }
-    if !supported(fmt) { return err(core.AudioErr.InvalidArgs) }
-    if rate <= 0 { return err(core.AudioErr.InvalidArgs) }
-    return ok()
-}
-
-fn chain_free(c: *Chain) {
-    if c.n1 == 1 { c.one.free() }
-    var k: i64 = 0
-    loop k < c.n2 {
-        st_of(c)[k].free()
-        k += 1
-    }
-    let st = c.st
-    if st != null { mem.free_array[Biquad](c.alloc, st, c.cap2) }
-    c.st = null
-    c.n1 = 0
-    c.n2 = 0
-}
-
-fn chain_init(alloc: mem.Allocator, kind: i64, fmt: core.Format, ch: i64, rate: i64, fc: f64, order: i64) -> Chain ! core.AudioErr {
-    try chain_validate(kind, fmt, ch, rate, order)
-    var n1: i64 = 0
-    var n2: i64 = order / 2
-    if kind != KIND_BPF { n1 = order % 2 }
-    var c = Chain { kind: kind, fmt: fmt, ch: ch, rate: rate, order: order, n1: 0, n2: 0, cap2: n2, one: OnePole { fmt: fmt, ch: ch, high: false, base: null, alloc: alloc, coef: null, r1: null }, st: null, alloc: alloc }
-    if n2 > 0 {
-        c.st = mem.alloc_array[Biquad](alloc, n2)
-    }
-    if n1 == 1 {
-        c.one = onepole_init(alloc, fmt, ch, rate, fc, kind == KIND_HPF) catch |e| {
-            chain_free(&c)
-            return err(e)
+test "slopes are what they say, and 3 dB down where they begin" {
+    loop i in 1..17 {
+        loop shape in [Shape.LowPass, Shape.HighPass][..] {
+            let b = Band { shape, hz: 1000.0, slope: i * 6 }
+            assert(math.abs(units.to_db(b.at(1000.0, 192000.0).0) + 3.0103) < 0.01)
+            let far = if shape == Shape.LowPass { 2000.0 } else { 500.0 }
+            let further = if shape == Shape.LowPass { 4000.0 } else { 250.0 }
+            let fall = b.at(far, 192000.0).0 / b.at(further, 192000.0).0
+            assert(math.abs(units.to_db(fall) - 6.02 * i as f64) < 1.1)
         }
-        c.n1 = 1
     }
-    var i: i64 = 0
-    loop i < n2 {
-        let q = stage_q(kind, order, n1 == 1, i)
-        let bq = Biquad.init(alloc, stage_coeffs(kind, fmt, ch, rate, fc, q)) catch |e| {
-            chain_free(&c)
-            return err(e)
+    let (gain, _) = measure(Band { shape: Shape.LowPass, hz: 1000.0, slope: 30 }, 1500.0, 48000)
+    assert(math.abs(gain - Band { shape: Shape.LowPass, hz: 1000.0, slope: 30 }.at(1500.0, 48000.0).0) < 1e-3)
+}
+
+test "at rest it gives the bits back, and it does the same on every channel and in eights" {
+    var (a, b) = (block.Block.new(&mem.heap, block.SEVEN_ONE, 48000), block.Block.new(&mem.heap, block.SEVEN_ONE, 48000))
+    defer a.free(&mem.heap)
+    defer b.free(&mem.heap)
+    var (f, e, flat) = (Filter { }, Eight { }, Filter { })
+    loop turn in 0..20 {
+        a.frames = if turn % 3 == 2 { 61 } else { 128 }
+        b.frames = a.frames
+        loop c in 0..8 { loop i in 0..a.frames { a.row(c)[i] = math.sin(((turn * 128 + i) * (c + 1)) as f64 * 0.01) as f32 } }
+        loop c in 0..8 { loop i in 0..a.frames { b.row(c)[i] = a.look(c)[i] } }
+        let band = Band { shape: Shape.LowPass, hz: (500 + turn * 100) as f32, q: 2.0 }
+        flat.run(&b, Band { hz: 300.0 })
+        loop c in 0..8 { loop i in 0..a.frames { assert(b.look(c)[i] == a.look(c)[i]) } }
+        f.run(&a, band)
+        var rows: [8]^f32 = [b.rows[0]; 8]
+        loop c in 0..8 { rows[c] = b.rows[c] }
+        e.run(rows, b.frames, [band; 8], 48000)
+        loop c in 0..8 { loop i in 0..a.frames { assert(math.abs(a.look(c)[i] - b.look(c)[i]) < 1e-5) } }
+    }
+}
+
+test "however wildly it is moved it stays whole" {
+    var b = block.Block.new(&mem.heap, block.STEREO, 48000)
+    defer b.free(&mem.heap)
+    var (f, seed) = (Filter { }, 1 as u32)
+    loop turn in 0..3000 {
+        seed = seed *% 1664525 +% 1013904223
+        let r = (seed >> 8) as f32 / 16777216.0
+        loop c in 0..2 { loop i in 0..128 { b.row(c)[i] = if i % 7 < 3 { 1.0 } else { -1.0 } } }
+        f.run(&b, Band { shape: Shape.LowPass, hz: math.exp2(r * 14.0 + 1.0), q: 0.3 + r * 20.0 })
+        assert(b.peak() < 200.0)
+    }
+    // Numbers that are none do nothing worse.
+    f.run(&b, Band { shape: Shape.LowPass, hz: (0.0 / 0.0) as f32, q: (1.0 / 0.0) as f32 })
+    assert(b.finite())
+}
+
+test "it dies away to nothing, in about the time it says" {
+    var b = block.Block.new(&mem.heap, block.MONO, 48000)
+    defer b.free(&mem.heap)
+    let band = Band { shape: Shape.BandPass, hz: 200.0, q: 20.0 }
+    var f = Filter { }
+    b.row(0)[0] = 1.0
+    var (quiet, over) = (0.0, 0)
+    loop i in 0..4000 {
+        f.run(&b, band)
+        if b.peak() > 1e-7 { quiet = i as f64 * 128.0 / 48000.0 }
+        if !b.silent { over = i }
+        b.clear()
+    }
+    assert(quiet > band.tail() * 0.3 && quiet < band.tail() * 2.0)
+    assert(over < 3000)
+}
+
+test "bands add up to what went in" {
+    let alloc = &mem.heap
+    var b = block.Block.new(alloc, block.MONO, 48000)
+    defer b.free(alloc)
+    var out: [5]block.Block = [b; 5]
+    loop i in 0..5 { out[i] = block.Block.new(alloc, block.MONO, 48000) }
+    defer loop i in 0..5 { out[i].free(alloc) }
+    let cuts: [4]f32 = [120.0, 700.0, 3000.0, 9000.0]
+    loop many in 1..5 {
+        // How loud each of some tones is when the bands are added, by the answer to one click.
+        let x = mem.create[Cross](alloc)
+        defer mem.destroy(alloc, x)
+        x.* = Cross { }
+        let tones = [50.0, 120.0, 400.0, 700.0, 1500.0, 3000.0, 6000.0, 9000.0, 15000.0]
+        var re: [9]f64 = [0.0; 9]
+        var im: [9]f64 = [0.0; 9]
+        loop turn in 0..200 {
+            b.clear()
+            if turn == 0 { b.row(0)[0] = 1.0 }
+            x.run(&b, cuts[0..many], out[0..many + 1])
+            loop i in 0..128 {
+                var sum = 0.0
+                loop k in 0..many + 1 { sum += out[k].look(0)[i] as f64 }
+                loop t in 0..9 {
+                    let w = math.TAU * tones[t] * (turn * 128 + i) as f64 / 48000.0
+                    re[t] += sum * math.cos(w)
+                    im[t] += sum * math.sin(w)
+                }
+            }
         }
-        st_of(&c)[i] = bq
-        c.n2 = i + 1
-        i += 1
-    }
-    return ok(c)
-}
-
-fn Chain.reinit(self: *Chain, fmt: core.Format, ch: i64, rate: i64, fc: f64, order: i64) -> void ! core.AudioErr {
-    if !supported(fmt) { return err(core.AudioErr.InvalidArgs) }
-    if self.fmt != fmt { return err(core.AudioErr.InvalidOperation) }
-    if self.ch != ch { return err(core.AudioErr.InvalidOperation) }
-    if order < 0 || order > MAX_FILTER_ORDER { return err(core.AudioErr.InvalidArgs) }
-    if self.kind == KIND_BPF && (order & 1) != 0 { return err(core.AudioErr.InvalidArgs) }
-    if rate <= 0 { return err(core.AudioErr.InvalidArgs) }
-    var n1: i64 = 0
-    let n2 = order / 2
-    if self.kind != KIND_BPF { n1 = order % 2 }
-    // The filter order can't change between reinits.
-    if n1 != self.n1 || n2 != self.n2 { return err(core.AudioErr.InvalidOperation) }
-    if n1 == 1 { try self.one.reinit(fmt, ch, rate, fc) }
-    var i: i64 = 0
-    loop i < n2 {
-        let q = stage_q(self.kind, order, n1 == 1, i)
-        try st_of(self)[i].reinit(stage_coeffs(self.kind, fmt, ch, rate, fc, q))
-        i += 1
-    }
-    self.rate = rate
-    self.order = order
-    return ok()
-}
-
-fn Chain.clear_cache(self: *Chain) {
-    if self.n1 == 1 { self.one.clear_cache() }
-    var i: i64 = 0
-    loop i < self.n2 {
-        st_of(self)[i].clear_cache()
-        i += 1
+        loop t in 0..9 { assert(math.abs(math.sqrt(re[t] * re[t] + im[t] * im[t]) - 1.0) < 2e-3) }
     }
 }
 
-fn Chain.process(self: *Chain, out: ?^u8, inp: ?^u8, frames: i64) -> void ! core.AudioErr {
-    if out == null || inp == null || frames < 0 { return err(core.AudioErr.InvalidArgs) }
-    copy_bytes(out, inp, frames * frame_bytes(self.fmt, self.ch))
-    if self.n1 == 1 { try self.one.process(out, out, frames) }
-    var i: i64 = 0
-    loop i < self.n2 {
-        try st_of(self)[i].process(out, out, frames)
-        i += 1
+test "following: up in its time, held, and down in its time" {
+    var b = block.Block.new(&mem.heap, block.STEREO, 48000)
+    defer b.free(&mem.heap)
+    let how = Follows { attack: 0.01, hold: 0.02, release: 0.05 }
+    var (f, out) = (Follow { }, [0.0 as f32; 12800])
+    loop turn in 0..100 {
+        b.clear()
+        if turn < 50 { loop i in 0..128 { b.row(1)[i] = -0.5 } }
+        f.run(&b, how, out[turn * 128..(turn + 1) * 128])
     }
-    return ok()
-}
-
-/// One frame, in place, with no argument checks.
-fn Chain.process_frame(self: *Chain, p: *u8) {
-    if self.n1 == 1 { self.one.process_frame(p) }
-    var i: i64 = 0
-    loop i < self.n2 {
-        st_of(self)[i].process_frame(p)
-        i += 1
+    // 63% after 480 frames; all of it by 6,400; held for 960 more; then 37% after 2,400.
+    assert(math.abs(out[480] - 0.316) < 2e-3 && out[6399] > 0.499 && out[6400 + 950] == out[6399])
+    assert(math.abs(out[6400 + 960 + 2400] - 0.184) < 2e-3)
+    // A sine's power is 0.7071 of its peak.
+    f = Follow { }
+    loop turn in 0..375 {
+        loop c in 0..2 { loop i in 0..128 { b.row(c)[i] = math.sin((turn * 128 + i) as f64 * 0.1) as f32 } }
+        f.run(&b, Follows { attack: 0.1, release: 0.1, power: true }, out[0..128])
     }
+    assert(math.abs(f.now - 0.7071) < 5e-3)
 }
-
-fn Chain.latency(self: *Chain) -> i64 {
-    return self.n2 * 2 + self.n1
-}
-
-/// Configs of the cascaded filters. `order` above `MAX_FILTER_ORDER` is `InvalidArgs`
-/// when initialised; `*_config_init` clamps it like miniaudio does.
-up type LpfConfig = { format: core.Format, channels: i64, sample_rate: i64, cutoff_frequency: f64, order: i64 }
-up type HpfConfig = { format: core.Format, channels: i64, sample_rate: i64, cutoff_frequency: f64, order: i64 }
-/// Band-pass: `order` must be even.
-up type BpfConfig = { format: core.Format, channels: i64, sample_rate: i64, cutoff_frequency: f64, order: i64 }
-
-fn clamp_order(o: i64) -> i64 {
-    if o > MAX_FILTER_ORDER { return MAX_FILTER_ORDER }
-    return o
-}
-
-up fn LpfConfig.init(format: core.Format, channels: i64, sample_rate: i64, cutoff_frequency: f64, order: i64) -> LpfConfig {
-    return LpfConfig { format: format, channels: channels, sample_rate: sample_rate, cutoff_frequency: cutoff_frequency, order: clamp_order(order) }
-}
-up fn HpfConfig.init(format: core.Format, channels: i64, sample_rate: i64, cutoff_frequency: f64, order: i64) -> HpfConfig {
-    return HpfConfig { format: format, channels: channels, sample_rate: sample_rate, cutoff_frequency: cutoff_frequency, order: clamp_order(order) }
-}
-up fn BpfConfig.init(format: core.Format, channels: i64, sample_rate: i64, cutoff_frequency: f64, order: i64) -> BpfConfig {
-    return BpfConfig { format: format, channels: channels, sample_rate: sample_rate, cutoff_frequency: cutoff_frequency, order: clamp_order(order) }
-}
-
-/// Low-pass of order 0..8 (`ma_lpf`): one first order section for odd orders plus
-/// `order / 2` biquads. `reinit` may change the cutoff but not the order.
-up type Lpf = { c: Chain }
-up type Hpf = { c: Chain }
-up type Bpf = { c: Chain }
-
-up fn Lpf.init(alloc: mem.Allocator, cfg: LpfConfig) -> Lpf ! core.AudioErr {
-    let c = try chain_init(alloc, KIND_LPF, cfg.format, cfg.channels, cfg.sample_rate, cfg.cutoff_frequency, cfg.order)
-    return ok(Lpf { c: c })
-}
-up fn Hpf.init(alloc: mem.Allocator, cfg: HpfConfig) -> Hpf ! core.AudioErr {
-    let c = try chain_init(alloc, KIND_HPF, cfg.format, cfg.channels, cfg.sample_rate, cfg.cutoff_frequency, cfg.order)
-    return ok(Hpf { c: c })
-}
-up fn Bpf.init(alloc: mem.Allocator, cfg: BpfConfig) -> Bpf ! core.AudioErr {
-    let c = try chain_init(alloc, KIND_BPF, cfg.format, cfg.channels, cfg.sample_rate, cfg.cutoff_frequency, cfg.order)
-    return ok(Bpf { c: c })
-}
-
-up fn Lpf.free(self: *Lpf) { chain_free(&self.c) }
-up fn Hpf.free(self: *Hpf) { chain_free(&self.c) }
-up fn Bpf.free(self: *Bpf) { chain_free(&self.c) }
-
-up fn Lpf.reinit(self: *Lpf, cfg: LpfConfig) -> void ! core.AudioErr {
-    return self.c.reinit(cfg.format, cfg.channels, cfg.sample_rate, cfg.cutoff_frequency, cfg.order)
-}
-up fn Hpf.reinit(self: *Hpf, cfg: HpfConfig) -> void ! core.AudioErr {
-    return self.c.reinit(cfg.format, cfg.channels, cfg.sample_rate, cfg.cutoff_frequency, cfg.order)
-}
-up fn Bpf.reinit(self: *Bpf, cfg: BpfConfig) -> void ! core.AudioErr {
-    return self.c.reinit(cfg.format, cfg.channels, cfg.sample_rate, cfg.cutoff_frequency, cfg.order)
-}
-
-up fn Lpf.clear_cache(self: *Lpf) { self.c.clear_cache() }
-up fn Hpf.clear_cache(self: *Hpf) { self.c.clear_cache() }
-up fn Bpf.clear_cache(self: *Bpf) { self.c.clear_cache() }
-
-up fn Lpf.process(self: *Lpf, out: ?^u8, inp: ?^u8, frames: i64) -> void ! core.AudioErr { return self.c.process(out, inp, frames) }
-/// Filter one frame in place, with no argument checks and no copy: the same arithmetic
-/// as `process(p, p, 1)`, for callers that go frame by frame.
-up fn Lpf.process_frame(self: *Lpf, p: *u8) { self.c.process_frame(p) }
-up fn Hpf.process(self: *Hpf, out: ?^u8, inp: ?^u8, frames: i64) -> void ! core.AudioErr { return self.c.process(out, inp, frames) }
-up fn Bpf.process(self: *Bpf, out: ?^u8, inp: ?^u8, frames: i64) -> void ! core.AudioErr { return self.c.process(out, inp, frames) }
-
-/// `ma_lpf_get_latency`: `2 * second_order_stages + first_order_stages`.
-up fn Lpf.get_latency(self: *Lpf) -> i64 { return self.c.latency() }
-up fn Hpf.get_latency(self: *Hpf) -> i64 { return self.c.latency() }
-up fn Bpf.get_latency(self: *Bpf) -> i64 { return self.c.latency() }

@@ -1,0 +1,112 @@
+//! Any file of sound, by its first bytes: names are not asked.
+//!
+//!     let r = try any.open(alloc, "music/theme.flac")
+//!     defer r.free()
+
+use std.mem
+use kit.audio.block
+use kit.audio.codec
+use wav
+use flac
+use mp3
+use qoa
+use vorbis
+use opus
+
+fn four(s: str) -> i64 { return codec.number(^s[..], 0, 4, true) }
+let RIFF = four("RIFF")
+let RIFX = four("RIFX")
+let RF64 = four("RF64")
+let BW64 = four("BW64")
+let W64 = four("riff")
+let FORM = four("FORM")
+let FLAC = four("fLaC")
+let QOA = four("qoaf")
+let OGG = four("OggS")
+
+// Which kind an Ogg file has in it, by the first packet of each stream; Vorbis if they do not say it here.
+fn in_ogg(b: []u8) -> codec.Format {
+    var at = 0
+    loop at + 27 <= b.len && codec.number(b, at, 4, true) == OGG && (b[at + 5] & 2) != 0 {
+        let body = at + 27 + b[at + 26] as i64
+        if body > b.len { break }
+        if opus.begins(b[body..]) { return codec.Format.Opus }
+        let lengths = b[at + 27..body]
+        at = body
+        loop n in lengths { at += n as i64 }
+    }
+    return codec.Format.Vorbis
+}
+/// Which kind of file begins with `b`, or `null` if it is none that is known. An ID3v2 before it is to be skipped first. For what
+/// is in an Ogg file it takes 36 bytes, and more if there is something beside it.
+up fn kind(b: []u8) -> ?codec.Format {
+    if b.len >= 4 {
+        let x = codec.number(b, 0, 4, true)
+        if x == RIFF || x == RIFX || x == RF64 || x == BW64 || x == W64 { return codec.Format.Wav }
+        if x == FORM { return codec.Format.Aiff }
+        if x == FLAC { return codec.Format.Flac }
+        if x == QOA { return codec.Format.Qoa }
+        if x == OGG { return in_ogg(b) }
+    }
+    // Eleven ones, and a layer. More of a frame than that only the reader can tell.
+    if b.len >= 2 && b[0] == 0xFF && (b[1] & 0xE0) == 0xE0 && (b[1] & 0x06) != 0 { return codec.Format.Mp3 }
+    return null
+}
+
+let NAMES = ["wav", "wave", "bwf", "w64", "rf64", "aif", "aiff", "aifc", "flac", "mp3", "mp2", "mp1", "qoa", "ogg", "oga", "opus"]
+
+/// Whether a file's name says that it is one of those that are read here: for finding them among others.
+up fn named(path: str) -> bool {
+    loop n in NAMES[..] {
+        let at = path.len - n.len
+        if at < 1 || path[at - 1] != '.' { continue }
+        var same = true
+        loop i in 0..n.len { same = same && (path[at + i] | 0x20) == (n[i] | 0x20) }
+        if same { return true }
+    }
+    return false
+}
+
+/// Reads whatever `from` has, which is the reader's from here on, whether it can be read or not. `Err.Unknown` is what no
+/// reader here knows.
+up fn open_from(alloc: mem.Allocator, from: codec.From) -> codec.Reader ! block.Err {
+    var head: [512]u8 = [0; 512]
+    var (at, n) = (0, 0)
+    loop {
+        n = from.read(at, head[..]) catch |e| {
+            from.free()
+            return err(e)
+        }
+        if n < 10 || head[0] != 'I' || head[1] != 'D' || head[2] != '3' { break }
+        at += 10 + ((head[6] as i64 & 127) << 21 | (head[7] as i64 & 127) << 14 | (head[8] as i64 & 127) << 7 | head[9] as i64 & 127)
+    }
+    let k = kind(head[0..n])
+    if k != null {
+        if k == codec.Format.Wav || k == codec.Format.Aiff { return ok(try wav.open(alloc, from)) }
+        if k == codec.Format.Flac { return ok(try flac.open(alloc, from)) }
+        if k == codec.Format.Qoa { return ok(try qoa.open(alloc, from)) }
+        if k == codec.Format.Vorbis { return ok(try vorbis.open(alloc, from)) }
+        if k == codec.Format.Opus { return ok(try opus.open(alloc, from)) }
+    }
+    // An MP3 may begin with anything.
+    return ok(try mp3.open(alloc, from))
+}
+/// Reads the file at `path`.
+up fn open(alloc: mem.Allocator, path: str) -> codec.Reader ! block.Err { return open_from(alloc, try codec.file(alloc, path)) }
+/// Reads a file that is in memory already, and has to stay there as long as the reader.
+up fn open_bytes(alloc: mem.Allocator, b: []u8) -> codec.Reader ! block.Err { return open_from(alloc, codec.memory(alloc, b)) }
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test "a kind is told by its first bytes, and what is none is refused" {
+    let (a, b, c) = (kind(^"fLaC..."[..]), kind(^"FORM"[..]), kind(^"\xFF\xFB\x90"[..]))
+    assert(a != null && a == codec.Format.Flac && b != null && b == codec.Format.Aiff && c != null && c == codec.Format.Mp3)
+    assert(kind(^"RIF"[..]) == null && kind(^""[..]) == null)
+    assert(named("a/b.WAV") && named("x.mp3") && !named("wav") && !named("a.wav.txt") && !named("awav") && !named(""))
+    let _ = open_bytes(&mem.heap, ^"no sound at all, whichever way it is looked at"[..]) catch |e| {
+        assert(e == block.Err.Unknown)
+        return
+    }
+    assert(false)
+}

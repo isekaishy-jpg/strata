@@ -1,0 +1,490 @@
+//! One name for all that is heard as one thing: a blast is a boom, debris a little later, and a tail if it is far.
+//!
+//!     let cues = cue.Cues.new(m, bank, desk, 1)   // a `kit.audio.bank`, and a `kit.audio.mixer.desk` or null
+//!     cues.apply(try fs.read_text(alloc, "cues.txt")) catch |e| { fmt.println("{}", e.text(alloc)) }
+//!     let tag = cues.play("blast", mixer.Play { place: here })
+//!     m.each(tag, mixer.Do.Stop(0.2))                         // all of it
+//!
+//! And `cues.txt`:
+//!
+//!     cue blast {
+//!         bus effects  send room -8 dB
+//!         limit { most 4 gap 50 ms }                          # of blasts, not of their sounds
+//!         fall { near 5 far 400 }
+//!         play "boom_*" { pitch_by 1 st gain_by 2 dB }        # one of these, another one each time
+//!         play "debris_*" { after 120 ms later 80 ms gain -6 dB chance 70% }
+//!         play tail { near 40 }                               # only from so far on
+//!         play ringing { when health to 0.2 }                 # only while that number is so low
+//!     }
+//!
+//! So what is heard when is a sound designer's file, and the program says only what happened. It draws from its seed alone, and
+//! the same calls sound the same each time.
+
+use std.atomic
+use std.math
+use std.mem
+use std.reflect
+use std.vec
+use mixer
+use mixer.limit
+use sound
+use space
+use text
+use vary
+test use std.testing
+test use bank
+test use codec
+test use mixer.desk
+test use units
+
+/// One of the sounds that a cue is made of, or one of several.
+up type Layer = {
+    /// How long after the cue it begins, and by how much more at most, drawn each time.
+    after: f64 = 0.0,
+    later: f64 = 0.0,
+    gain: f32 = 1.0,
+    pitch: f32 = 1.0,
+    /// By how much each differs at most, up and down, as factors: `kit.audio.vary`.
+    gain_by: f32 = 1.0,
+    pitch_by: f64 = 1.0,
+    /// Which of those that `like` finds.
+    order: vary.Order = vary.Order.Shuffled,
+    /// How often it is there at all.
+    chance: f64 = 1.0,
+    /// Only if the cue's place is at least so far from who listens, and less far than that. One without a place is at 0.
+    near: f32 = 0.0,
+    far: f32 = 1e30,
+    /// Only while this number of the `Table` is at least `from` and at most `to`.
+    when: str = "",
+    from: f64 = -1e300,
+    to: f64 = 1e300,
+    fade: f64 = 0.0,
+    repeat: mixer.Again = mixer.Again.AsMade,
+}
+up type Send = { to: str, gain: f32 = 1.0 }
+type One = { like: str, how: Layer, line: i64, of: vary.Vary }
+fn none[T]() -> []T { return (16 as ^T)[0..0] }
+type What = {
+    line: i64 = 0,
+    bus: str = "",
+    gain: f32 = 1.0,
+    pitch: f32 = 1.0,
+    key: f64 = 0.0,
+    loudness: ?f64 = null,
+    share: str = "",
+    limit: limit.Limit = limit.Limit { },
+    limited: bool = false,
+    fall: space.Fall = space.Fall { },
+    falls: bool = false,
+    sends: []Send = none[Send](),
+    layers: []One = none[One](),
+}
+
+/// Where sounds come from, by names that may have a `*`: a `kit.audio.bank.Bank` is one. What it gives stays as long as it.
+up type Sounds = interface { fn like(names: str) -> []*sound.Sound }
+/// Limits that several cues share, and numbers that they ask for: a `kit.audio.mixer.desk.Desk` is one.
+up type Table = interface {
+    fn limit(name: str) -> ?mixer.Gate
+    fn value(name: str) -> ?f64
+}
+
+/// It stays where it is, whatever is applied, until the `Cues` are freed; without a text it plays nothing.
+up type Cue = {
+    cues: *Cues,
+    name: str,
+    what: What,
+    own: ?*limit.Limiter,
+    draws: vary.Vary,
+}
+up type Cues = {
+    m: *mixer.Mixer,
+    from: Sounds,
+    table: ?Table,
+    seed: u64,
+    all: vec.Vec[*Cue],
+    // The names, and what the last text said.
+    names: mem.Arena,
+    room: ?*mem.Arena,
+}
+
+/// Before the mixer and what the sounds come from. Voices that play go on.
+up fn Cues.free(c: *Cues) {
+    let alloc = c.m.alloc
+    loop q in c.all.slice() {
+        let l = q.own
+        if l != null { l.free() }
+        mem.destroy(alloc, q)
+    }
+    c.all.free()
+    let room = c.room
+    if room != null {
+        room.destroy()
+        mem.destroy(alloc, room)
+    }
+    c.names.destroy()
+    mem.destroy(alloc, c)
+}
+/// The cue of this name, or `null`.
+up fn Cues.find(c: *Cues, name: str) -> ?*Cue {
+    loop q in c.all.slice() { if q.name == name { return q } }
+    return null
+}
+
+// Tags for cues that were given none: no two the same in this program, and far from any that people write.
+var tags: i64 = 0
+
+/// Plays it as `how` says besides: gains and pitches multiply, and a bus or a limit there takes the place of its own. Gives the
+/// tag that all of its voices have, `how.tag` if that is not 0; or 0 if nothing is played, as when a limit is against it.
+up fn Cue.play(q: *Cue, how: mixer.Play) -> u64 {
+    let (w, m, table) = (&q.what, q.cues.m, q.cues.table)
+    let tag = if how.tag != 0 { how.tag } else { 0xC0E0_0000_0000_0000 + atomic.fetch_add(&tags, 1, atomic.Order.Relaxed) as u64 }
+    var p = how
+    p.tag = tag
+    p.gain *= w.gain
+    p.pitch *= w.pitch
+    p.key += w.key
+    if p.loudness == null { p.loudness = w.loudness }
+    var far: f32 = 0.0
+    let there = how.place
+    if there != null {
+        var place: space.Place = there
+        if place.fall == null && w.falls { place.fall = &w.fall }
+        p.place = place
+        far = m.distance_to(place)
+    }
+    m.begin(how.at)
+    defer m.go()
+    if p.bus == null && w.bus.len > 0 { p.bus = m.find(w.bus) }
+    var gate = p.limit
+    if gate == null {
+        let own = q.own
+        if w.share.len > 0 && table != null { gate = table.limit(w.share) } else if own != null { gate = own }
+    }
+    let from = m.asks_for()
+    var some = false
+    loop i in 0..w.layers.len {
+        let x = &w.layers[i]
+        let l = &x.how
+        // Drawn whether it is needed or not, so that what comes after does not hang on it.
+        let (comes, late) = (q.draws.draw() < l.chance, q.draws.draw() * l.later)
+        if !comes || far < l.near || far >= l.far { continue }
+        if l.when.len > 0 && table != null {
+            let now = table.value(l.when)
+            if now == null || now < l.from || now > l.to { continue }
+        }
+        var one = p
+        // The first counts for all of them.
+        one.limit = if some { null } else { gate }
+        one.gain *= l.gain
+        one.pitch *= l.pitch
+        if l.after + late > 0.0 { one.at = from + l.after + late }
+        if l.fade > 0.0 { one.fade = l.fade }
+        if l.repeat != mixer.Again.AsMade { one.repeat = l.repeat }
+        let v = x.of.play(m, one)
+        if v == mixer.NONE {
+            if !some && gate != null { return 0 }
+            continue
+        }
+        some = true
+        loop s in w.sends {
+            let to = m.find(s.to)
+            if to != null { let _ = m.send(v, to, s.gain, 0.0) }
+        }
+    }
+    return if some { tag } else { 0 }
+}
+/// The same by name; 0 if there is none of this name.
+up fn Cues.play(c: *Cues, name: str, how: mixer.Play) -> u64 {
+    let q = c.find(name)
+    return if q != null { q.play(how) } else { 0 }
+}
+
+// ---------------------------------------------------------------------------
+// Text
+
+type InText = | Cue
+type InCue = | Bus | Gain | Pitch | Key | Loudness | Share | Limit | Fall | Send | Play
+
+fn wrong(line: i64, word: str, what: text.What) -> text.Wrong { return text.Wrong { line, word, what, of: null } }
+fn kept[T](room: *mem.Arena, v: *vec.Vec[T]) -> []T {
+    let to = mem.alloc_array[T](room, math.max(v.len, 1))
+    loop i in 0..v.len { to[i] = v.slice()[i] }
+    return to[0..v.len]
+}
+
+fn Cues.block(c: *Cues, w: *text.Words, room: *mem.Arena) -> What ! text.Wrong {
+    let (m, table) = (c.m, c.table)
+    var x = What { line: w.line }
+    var (sends, layers) = (vec.Vec.new[Send](room), vec.Vec.new[One](room))
+    if !w.pass("{") { return err(w.wrong(w.look(), text.What.NotHere, null)) }
+    loop !w.pass("}") {
+        let word = w.next()
+        let what = w.look()
+        match word {
+            "bus" => {
+                x.bus = try w.name(room)
+                if m.find(x.bus) == null { return err(w.wrong(what, text.What.NoName, null)) }
+            }
+            "gain" => { try text.read_into(w, &x.gain, room) }
+            "pitch" => { try text.read_into(w, &x.pitch, room) }
+            "key" => { try text.read_into(w, &x.key, room) }
+            "loudness" => { try text.read_into(w, &x.loudness, room) }
+            "share" => {
+                x.share = try w.name(room)
+                if table == null || table.limit(x.share) == null { return err(w.wrong(what, text.What.NoName, null)) }
+            }
+            "limit" => {
+                let line = w.line
+                x.limit.whole = true
+                x.limited = true
+                try text.read_into(w, &x.limit, room)
+                if x.limit.most < 1 || x.limit.each < 0 || !(x.limit.lower >= 0.0 && x.limit.gap >= 0.0) { return err(wrong(line, word, text.What.NoFit)) }
+            }
+            "fall" => {
+                x.falls = true
+                try text.read_into(w, &x.fall, room)
+            }
+            "send" => {
+                let to = try w.name(room)
+                if m.find(to) == null { return err(w.wrong(what, text.What.NoName, null)) }
+                var s = Send { to }
+                try text.read_into(w, &s.gain, room)
+                sends.push(s)
+            }
+            "play" => {
+                let line = w.line
+                let like = try w.name(room)
+                var how = Layer { }
+                if w.look() == "{" { try text.read_into(w, &how, room) }
+                let some = c.from.like(like)
+                if some.len == 0 { return err(wrong(line, what, text.What.NoName)) }
+                if how.when.len > 0 && (table == null || table.value(how.when) == null) { return err(wrong(line, how.when, text.What.NoName)) }
+                if !(how.after >= 0.0 && how.later >= 0.0) { return err(wrong(line, what, text.What.NoFit)) }
+                var of = vary.of(some, 0)
+                of.order = how.order
+                of.gain = how.gain_by
+                of.pitch = how.pitch_by
+                layers.push(One { like, how, line, of })
+            }
+            _ => { return err(w.wrong(word, if word.len > 0 { text.What.NoName } else { text.What.NotHere }, type_info(InCue))) }
+        }
+    }
+    x.sends = kept(room, &sends)
+    x.layers = kept(room, &layers)
+    return ok(x)
+}
+
+type Named = { name: str, what: What }
+
+fn Cues.read(c: *Cues, words: str, room: *mem.Arena) -> []Named ! text.Wrong {
+    var out = vec.Vec.new[Named](room)
+    var w = text.Words { text: words }
+    loop w.look().len > 0 {
+        if !w.pass("cue") { return err(w.wrong(w.look(), text.What.NoName, type_info(InText))) }
+        let word = w.look()
+        let name = try w.name(room)
+        loop o in out.slice() { if o.name == name { return err(w.wrong(word, text.What.Twice, null)) } }
+        out.push(Named { name, what: try c.block(&w, room) })
+    }
+    return ok(kept(room, &out))
+}
+
+fn seed_of(name: str, seed: u64, i: i64) -> u64 {
+    var h = seed ^ 0xCBF29CE484222325
+    loop b in ^name[..] { h = (h ^ b as u64) *% 0x100000001B3 }
+    return h +% i as u64 *% 0x9E3779B97F4A7C15
+}
+
+// The cue of this name, there or new.
+fn Cues.one_of(c: *Cues, name: str) -> *Cue {
+    let has = c.find(name)
+    if has != null { return has }
+    let own = mem.alloc_array[u8](&c.names, math.max(name.len, 1))
+    mem.copy_bytes(own, name.ptr, name.len)
+    let q = mem.create[Cue](c.m.alloc)
+    q.* = Cue { cues: c, name: own[0..name.len] as str, what: What { }, own: null, draws: vary.of(none[*sound.Sound](), seed_of(name, c.seed, 0)) }
+    c.all.push(q)
+    return q
+}
+
+/// Takes a text in place of the one before, while they play. If something is wrong with it, all stays as it was: a bus, a sound or
+/// a number that is not there counts, so the mix comes first. A word in the answer is out of `words`, or the name of a number.
+up fn Cues.apply(c: *Cues, words: str) -> void ! text.Wrong {
+    let alloc = c.m.alloc
+    let room = mem.create[mem.Arena](alloc)
+    room.* = mem.Arena.new(alloc)
+    let all = c.read(words, room) catch |e| {
+        var told = e
+        // Its word may be in what is freed here.
+        if told.word.len > 0 && !(told.word.ptr as u64 >= words.ptr as u64 && told.word.ptr as u64 < words.ptr as u64 + words.len as u64) { told.word = "when" }
+        room.destroy()
+        mem.destroy(alloc, room)
+        return err(told)
+    }
+    loop q in c.all.slice() { q.what = What { } }
+    loop x in all {
+        let to = c.one_of(x.name)
+        to.what = x.what
+        loop i in 0..to.what.layers.len { to.what.layers[i].of.seed = seed_of(x.name, c.seed, i + 1) }
+        let own = to.own
+        if x.what.limited {
+            if own != null { own.how = x.what.limit } else { to.own = limit.new(c.m, x.what.limit) catch { continue } }
+        }
+    }
+    // Those that lost their limit, or are gone themselves.
+    loop q in c.all.slice() {
+        let own = q.own
+        if own != null && !q.what.limited {
+            own.free()
+            q.own = null
+        }
+    }
+    let old = c.room
+    if old != null {
+        old.destroy()
+        mem.destroy(alloc, old)
+    }
+    c.room = room
+    return ok()
+}
+
+fn put[T](out: *vec.Vec[u8], before: str, x: *T, after: str) {
+    out.extend(^before[..])
+    text.write_from(out, x, x)
+    out.extend(^after[..])
+}
+/// The text of all of them, which `apply` makes the same of. It is the same text every time. It is the caller's.
+up fn Cues.text(c: *Cues, alloc: mem.Allocator) -> str {
+    var out = vec.Vec.new[u8](alloc)
+    defer out.free()
+    let say = fn(out: *vec.Vec[u8], s: str) { out.extend(^s[..]) }
+    let name = fn(out: *vec.Vec[u8], before: str, s: str) {
+        out.extend(^before[..])
+        text.write_name(out, s)
+        out.push('\n')
+    }
+    let one = What { }
+    loop k in 0..c.all.len {
+        let q = c.all.slice()[k]
+        let w = &q.what
+        if w.line == 0 { continue }
+        say(&out, "cue ")
+        text.write_name(&out, q.name)
+        say(&out, " {\n")
+        if w.bus.len > 0 { name(&out, "    bus ", w.bus) }
+        if w.gain != one.gain { put(&out, "    gain ", &w.gain, "\n") }
+        if w.pitch != one.pitch { put(&out, "    pitch ", &w.pitch, "\n") }
+        if w.key != one.key { put(&out, "    key ", &w.key, "\n") }
+        if w.loudness != null { put(&out, "    loudness ", &w.loudness, "\n") }
+        if w.share.len > 0 { name(&out, "    share ", w.share) }
+        if w.limited {
+            say(&out, "    limit ")
+            text.write_from(&out, &w.limit, &limit.Limit { whole: true })
+            say(&out, "\n")
+        }
+        if w.falls {
+            say(&out, "    fall ")
+            text.write_from(&out, &w.fall, &space.Fall { })
+            say(&out, "\n")
+        }
+        loop i in 0..w.sends.len {
+            say(&out, "    send ")
+            text.write_name(&out, w.sends[i].to)
+            put(&out, " ", &w.sends[i].gain, "\n")
+        }
+        loop i in 0..w.layers.len {
+            say(&out, "    play ")
+            text.write_name(&out, w.layers[i].like)
+            say(&out, " ")
+            text.write_from(&out, &w.layers[i].how, &Layer { })
+            say(&out, "\n")
+        }
+        say(&out, "}\n")
+    }
+    let to = mem.alloc_array[u8](alloc, math.max(out.len, 1))
+    mem.copy_bytes(to, out.slice().ptr, out.len)
+    return to[0..out.len] as str
+}
+
+/// Cues for this mixer, with none in it yet. All that is drawn comes of `seed`.
+up fn Cues.new(m: *mixer.Mixer, from: Sounds, table: ?Table, seed: u64) -> *Cues {
+    let c = mem.create[Cues](m.alloc)
+    c.* = Cues { m, from, table, seed, all: vec.Vec.new[*Cue](m.alloc), names: mem.Arena.new(m.alloc), room: null }
+    return c
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test fn even(alloc: mem.Allocator, x: f32, seconds: f64) -> sound.Sound {
+    let n = (seconds * 48000.0) as i64
+    let row = mem.alloc_array[f32](alloc, n)[0..n]
+    defer mem.free_array[f32](alloc, row.ptr, n)
+    loop i in 0..n { row[i] = x }
+    return sound.of(alloc, [row][..], 48000, sound.Hold.Float)
+}
+// The left of so many seconds, at their end.
+test fn on(m: *mixer.Mixer, seconds: f64) -> f32 {
+    var out: [512]f32 = [0.0; 512]
+    loop _ in 0..(seconds * 48000.0 / 256.0 + 0.5) as i64 { m.render(out[..]) }
+    return out[510]
+}
+test fn near(a: f32, b: f64) -> bool { return math.abs(a as f64 - b) < 1e-3 }
+
+test "a cue is its sounds, each at its time and only where it belongs, and goes as one" {
+    let m = try mixer.Mixer.new(&testing.alloc, mixer.Setup { })
+    defer m.free()
+    let b = bank.Bank.new(&testing.alloc, bank.Setup { })
+    defer b.free()
+    let _ = b.add("boom_1", even(&testing.alloc, 0.1, 1.0))
+    let _ = b.add("boom_2", even(&testing.alloc, 0.1, 1.0))
+    let _ = b.add("debris", even(&testing.alloc, 0.2, 1.0))
+    let _ = b.add("tail", even(&testing.alloc, 0.4, 1.0))
+    let d = desk.Desk.new(m, null)
+    defer d.free()
+    try d.apply("bus effects { gain 0.5 } bus room { } steer health { } limit few { most 1 over new }", 0.0)
+    let c = Cues.new(m, b, d, 1)
+    defer c.free()
+    let words = "cue blast {\n    bus effects\n    limit { most 1 }\n    fall { far 101 curve linear air 0 blend 1 }\n    send room 1\n    play \"boom_*\" { order in_turn }\n    play debris { after 0.2 }\n    play tail { near 40 }\n    play tail { when health to 0.2 }\n}\ncue beep {\n    share few\n    play tail { chance 0.5 }\n}\n"
+    try c.apply(words)
+    let same = c.text(&testing.alloc)
+    assert(same == words)
+    mem.free_array[u8](&testing.alloc, same.ptr, same.len)
+    assert(d.set("health", 1.0))
+    let one = c.play("blast", mixer.Play { })
+    // The bus halves it, and the room does not.
+    assert(one != 0 && near(on(m, 0.1), 0.15) && near(on(m, 0.2), 0.45))
+    // The next one takes its place, all of it; and the number has it have a tail.
+    assert(d.set("health", 0.1))
+    let two = c.play("blast", mixer.Play { gain: 0.5 })
+    assert(two != 0 && two != one && near(on(m, 0.1), 0.5 * 1.5 * 0.5))
+    m.each(two, mixer.Do.Stop(0.0))
+    assert(on(m, 0.3) == 0.0)
+    // Shared among all that say so.
+    var n = 0
+    loop _ in 0..40 {
+        let tag = c.play("beep", mixer.Play { })
+        if tag != 0 {
+            n += 1
+            assert(c.play("beep", mixer.Play { }) == 0)
+        }
+        m.each(tag, mixer.Do.Stop(0.0))
+        let _ = on(m, 0.1)
+    }
+    assert(n > 10 && n < 30 && c.play("nothing", mixer.Play { }) == 0)
+    // What is wrong changes nothing; and one that is gone is silent, but may be held on to.
+    let blast = c.find("blast")
+    assert(blast != null)
+    loop pair in [["\ncue a { play boum }", "line 2: there is no \"boum\""], ["cue a { bus x }", "line 1: there is no \"x\""], ["cue a { play tail { when y } }", "line 1: there is no \"when\""], ["cue a { pley }", "line 1: there is no \"pley\"; it can be: bus, gain, pitch, key, loudness, share, limit, fall, send, play"], ["cue a { } cue a { }", "line 1: there already is a \"a\""]][..] {
+        c.apply(pair[0]) catch |e| {
+            let said = e.text(&testing.alloc)
+            assert(said == pair[1])
+            mem.free_array[u8](&testing.alloc, said.ptr, said.len)
+            continue
+        }
+        assert(false)
+    }
+    assert(blast.what.layers.len == 4)
+    try c.apply("cue beep { play tail }")
+    assert(blast.play(mixer.Play { }) == 0 && c.play("beep", mixer.Play { }) != 0)
+}

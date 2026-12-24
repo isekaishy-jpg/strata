@@ -1,0 +1,694 @@
+//! A sound cut, faded, made louder, turned, stretched, repaired: for tools, offline.
+//!
+//!     let new = try edit.run(alloc, &take, [
+//!         edit.Edit.Trim(edit.Trim { }),
+//!         edit.Edit.Fade(edit.Fade { start: 0.005, end: 0.3 }),
+//!         edit.Edit.Loudness(edit.Loudness { target: -16.0 }),
+//!     ][..])
+//!
+//! What is wanted again for the next take may be written down, and read from a file:
+//!
+//!     trim { below -50 dB }
+//!     clicks {}
+//!     equalize { shape high_pass hz 80 }
+//!     fade { start 5 ms end 0.3 }
+//!     loudness { target -16 most -1 dB }
+//!
+//!     let steps = try edit.read(file, alloc)
+//!
+//! For several in a row, and for what has to do with another sound, there is `sound.Raw`: `apply` does one step to it, `join`
+//! puts one after another, `mix` one over another, `through` sends it through an effect, `seam` finds where it repeats best.
+//!
+//! All times are in seconds. Marks and what is repeated move along, and go with what they lie in.
+
+use std.math
+use std.mem
+use std.vec
+use kit.audio.block
+use kit.audio.codec
+use kit.audio.filter
+use kit.audio.fx.limiter
+use kit.audio.measure.loudness
+use kit.audio.mixer
+use kit.audio.param
+use kit.audio.resample
+use kit.audio.sound
+use kit.audio.sound.repair
+use kit.audio.sound.stretch
+use kit.audio.text
+
+/// From `from` to before `to`; below 0.0 counted from the end.
+up type Span = { from: f64 = 0.0, to: f64 = 1e18 }
+
+up type Cut = {
+    from: f64 = 0.0,
+    to: f64 = 0.0,
+    /// How long the one side goes over into the other: the ends meet without a click.
+    over: f64 = 0.005,
+}
+up type Trim = {
+    /// What is quieter than this at either end goes, as a factor.
+    below: f32 = 0.001,
+    /// How much of it is left before the first sound and after the last.
+    before: f64 = 0.002,
+    after: f64 = 0.05,
+}
+up type Fade = {
+    /// How long it takes to come and to go.
+    start: f64 = 0.0,
+    end: f64 = 0.0,
+    curve: param.Curve = param.Curve.Straight,
+}
+up type Gain = {
+    gain: f32 = 1.0,
+    from: f64 = 0.0,
+    to: f64 = 1e18,
+    /// How long it goes over to that at either end, unless that is where the sound begins or ends.
+    over: f64 = 0.005,
+}
+up type Quiet = { at: f64 = 0.0, seconds: f64 = 0.0 }
+up type Loudness = {
+    /// In LUFS: -23 for television, -16 for what is spoken, -14 for songs.
+    target: f64 = -16.0,
+    /// How far it may get at most, between the frames too, as a factor. Where the target would need more, a limiter holds it.
+    most: f32 = 0.8912509,
+}
+up type Loop = {
+    from: f64 = 0.0,
+    to: f64 = 1e18,
+    /// How far from `to` a better place is looked for.
+    around: f64 = 0.0,
+    /// How long the end goes over into what lies before `from`, so that no seam is heard.
+    over: f64 = 0.0,
+}
+
+/// One step. In words each is its name and what it holds, as `kit.audio.text` has it; what is not said is as it stands here.
+up type Edit =
+    /// Only this stays.
+    | Keep(Span)
+    /// This goes.
+    | Remove(Cut)
+    /// Silence comes in there.
+    | Quiet(Quiet)
+    | Trim(Trim)
+    | Fade(Fade)
+    | Gain(Gain)
+    /// As loud as it gets with its furthest frame at this factor.
+    | Peak(f32)
+    | Loudness(Loudness)
+    | Reverse
+    /// To so many channels, as loudspeakers would have it.
+    | Channels(i64)
+    /// To so many frames a second.
+    | Rate(i64)
+    | Equalize(filter.Band)
+    | Stretch(stretch.Setup)
+    | Mean
+    | Hum(repair.Hum)
+    | Clicks(repair.Clicks)
+    | Tops(repair.Tops)
+    | Noise(repair.Noise)
+    /// Which part is repeated.
+    | Repeat(Loop)
+
+// One of each, as it stands.
+fn usual() -> [19]Edit {
+    return [
+        Edit.Keep(Span { }), Edit.Remove(Cut { }), Edit.Quiet(Quiet { }), Edit.Trim(Trim { }), Edit.Fade(Fade { }), Edit.Gain(Gain { }),
+        Edit.Peak(1.0), Edit.Loudness(Loudness { }), Edit.Reverse, Edit.Channels(2), Edit.Rate(48000), Edit.Equalize(filter.Band { }),
+        Edit.Stretch(stretch.Setup { }), Edit.Mean, Edit.Hum(repair.Hum { }), Edit.Clicks(repair.Clicks { }), Edit.Tops(repair.Tops { }),
+        Edit.Noise(repair.Noise { }), Edit.Repeat(Loop { }),
+    ]
+}
+
+/// Steps out of a text.
+up fn read(words: str, alloc: mem.Allocator) -> []Edit ! text.Wrong {
+    let all = usual()
+    var (w, out) = (text.Words { text: words }, vec.Vec.new[Edit](alloc))
+    defer out.free()
+    loop w.look().len > 0 { out.push(try text.read(&w, all[..], alloc)) }
+    let kept = mem.alloc_array[Edit](alloc, math.max(out.len, 1))
+    loop i in 0..out.len { kept[i] = out.slice()[i] }
+    return ok(kept[0..out.len])
+}
+/// Steps as a text, one a line, which `read` makes the same of.
+up fn write(steps: []Edit, alloc: mem.Allocator) -> str {
+    let all = usual()
+    var out = vec.Vec.new[u8](alloc)
+    defer out.free()
+    loop i in 0..steps.len {
+        text.write(&out, &steps[i], all[..])
+        out.push('\n')
+    }
+    let kept = mem.alloc_array[u8](alloc, math.max(out.len, 1))
+    mem.copy_bytes(kept, out.slice().ptr, out.len)
+    return kept[0..out.len] as str
+}
+
+// ---------------------------------------------------------------------------
+// Places
+
+// The frame at so many seconds, from the end if that is below 0, and always one that is there.
+fn frame_at(r: *sound.Raw, seconds: f64) -> i64 {
+    let at = seconds * r.rate as f64
+    let from = if at < 0.0 { r.frames as f64 + at } else { at }
+    return math.round(math.clamp(from, 0.0, r.frames as f64)) as i64
+}
+fn frames_in(r: *sound.Raw, seconds: f64) -> i64 { return math.round(math.clamp(seconds, 0.0, 1e6) * r.rate as f64) as i64 }
+
+// Marks and the repeat, after the frames from `a` to before `b` have become `new`: what lay in them is gone if none are left.
+fn moved(r: *sound.Raw, a: i64, b: i64, new: i64) {
+    let by = new - (b - a)
+    let there = fn(at: i64, a: i64, b: i64, new: i64, by: i64) -> i64 { return if at >= b { at + by } else if at > a { math.min(at, a + new) } else { at } }
+    let turns = r.repeat
+    if turns != null {
+        var t = turns
+        t.from = there(t.from, a, b, new, by)
+        t.to = there(t.to, a, b, new, by)
+        r.repeat = if t.to > t.from { t } else { null }
+    }
+    var i = 0
+    loop i < r.tags.markers.len {
+        let m = &r.tags.markers.slice()[i]
+        let end = m.at + m.long
+        if m.at >= a && m.at < b && end <= b && new == 0 {
+            r.tags.unmark(i)
+            continue
+        }
+        m.at = there(m.at, a, b, new, by)
+        m.long = math.max(there(end, a, b, new, by) - m.at, 0)
+        i += 1
+    }
+}
+
+// Lays the beginning of `b` over the end of `a`, `n` frames of each channel, into `out`, and as loud all along: what is alike
+// in both adds up by itself, and what is not needs more of each.
+fn across(a: []^f32, b: []^f32, out: []^f32, n: i64) {
+    var (aa, bb, ab) = (1e-12, 1e-12, 0.0)
+    loop c in 0..a.len {
+        loop i in 0..n {
+            aa += a[c][i] as f64 * a[c][i] as f64
+            bb += b[c][i] as f64 * b[c][i] as f64
+            ab += a[c][i] as f64 * b[c][i] as f64
+        }
+    }
+    let alike = math.clamp(ab / math.sqrt(aa * bb), 0.0, 1.0)
+    loop i in 0..n {
+        let t = (i as f64 + 0.5) / n as f64
+        let y = t * t * (3.0 - 2.0 * t)
+        let x = 1.0 - y
+        let by = 1.0 / math.sqrt(x * x + y * y + 2.0 * alike * x * y)
+        let (p, q) = ((x * by) as f32, (y * by) as f32)
+        loop c in 0..a.len { out[c][i] = a[c][i] * p + b[c][i] * q }
+    }
+}
+
+// The rows from a frame on.
+fn from_frame(r: *sound.Raw, at: i64) -> [block.CHANNELS]^f32 {
+    var out: [block.CHANNELS]^f32 = [r.data; block.CHANNELS]
+    loop c in 0..r.layout.channels { out[c] = ^r.data[c * r.room + at] }
+    return out
+}
+fn copy(from: *sound.Raw, at: i64, to: *sound.Raw, there: i64, n: i64) {
+    let (a, b) = (from_frame(from, at), from_frame(to, there))
+    loop c in 0..from.layout.channels { mem.copy_bytes(b[c] as ^u8, a[c] as ^u8, math.max(n, 0) * 4) }
+}
+
+// ---------------------------------------------------------------------------
+// Steps
+
+fn remove(r: *sound.Raw, a: i64, b: i64, over: i64) {
+    if b <= a { return }
+    let w = r.layout.channels
+    var new = sound.Raw.new(r.alloc, r.rate, r.layout, r.frames - (b - a))
+    copy(r, 0, &new, 0, a)
+    copy(r, b, &new, a, r.frames - b)
+    // Around where they meet the one goes on under the other.
+    let half = math.min(over / 2, math.min(a, r.frames - b))
+    if half > 0 {
+        let (x, y, out) = (from_frame(r, a - half), from_frame(r, b - half), from_frame(&new, a - half))
+        across(x[0..w], y[0..w], out[0..w], half * 2)
+    }
+    r.take(new)
+    moved(r, a, b, 0)
+}
+fn trim(r: *sound.Raw, how: Trim) {
+    let limit = math.max(how.below, 0.0)
+    var (first, last) = (r.frames, 0)
+    loop c in 0..r.layout.channels {
+        let row = r.row(c)
+        var i = 0
+        loop i < first && math.abs(row[i]) <= limit { i += 1 }
+        first = math.min(first, i)
+        i = r.frames
+        loop i > last && math.abs(row[i - 1]) <= limit { i -= 1 }
+        last = math.max(last, i)
+    }
+    remove(r, math.min(last + frames_in(r, how.after), r.frames), r.frames, 0)
+    remove(r, 0, math.max(math.min(first, r.frames) - frames_in(r, how.before), 0), 0)
+}
+// A gain that goes from one to another over the frames from `a` to before `b`.
+fn go(r: *sound.Raw, a: i64, b: i64, from: f32, to: f32, curve: param.Curve) {
+    var ramp = param.Ramp.at(from)
+    let _ = ramp.go(to, math.max(b - a, 1), curve)
+    var at = a
+    loop at < b {
+        let n = math.min(b - at, 32)
+        let (x, y) = ramp.next(n)
+        loop c in 0..r.layout.channels { block.scale(r.row(c)[at..at + n], x, y) }
+        at += n
+    }
+}
+fn all_by(r: *sound.Raw, gain: f32) { loop c in 0..r.layout.channels { block.scale(r.row(c), gain, gain) } }
+fn finite(xs: []f64) -> bool {
+    loop x in xs { if !math.is_finite(x) { return false } }
+    return true
+}
+
+/// Sends it through an effect, which must not have been used and stays the caller's. What comes out late is moved back, and at
+/// most `tail` seconds of what goes on after the end are kept.
+up fn through(r: *sound.Raw, e: mixer.Effect, tail: f64) -> void ! block.Err {
+    try e.prepare(r.rate, r.layout)
+    let late = e.latency()
+    let more = frames_in(r, math.min(e.tail(), math.max(tail, 0.0)))
+    let new = sound.Raw.new(r.alloc, r.rate, r.layout, r.frames + more)
+    var (out, b) = (new, block.Block.new(r.alloc, r.layout, r.rate))
+    defer b.free(r.alloc)
+    var at = 0
+    loop at < r.frames + more + late {
+        // As long as there is sound none goes beyond its end.
+        let n = math.min(block.FRAMES, (if at < r.frames { r.frames } else { r.frames + more + late }) - at)
+        b.frames = n
+        loop c in 0..r.layout.channels {
+            let to = b.row(c)
+            if at < r.frames { mem.copy_bytes(to.ptr as ^u8, ^r.row(c)[at] as ^u8, n * 4) } else { mem.zero_bytes(to.ptr as ^u8, n * 4) }
+        }
+        e.run(&b, null)
+        let skip = math.clamp(late - at, 0, n)
+        if skip < n {
+            loop c in 0..r.layout.channels { mem.copy_bytes(^out.data[c * out.room + at + skip - late] as ^u8, ^b.look(c)[skip] as ^u8, (n - skip) * 4) }
+        }
+        at += n
+    }
+    r.take(out)
+    return ok()
+}
+
+fn measured(r: *sound.Raw) -> loudness.Reading {
+    var rows = r.rows()
+    return loudness.of(r.alloc, rows[0..r.layout.channels], r.rate, r.layout)
+}
+fn loud(r: *sound.Raw, how: Loudness) -> void ! block.Err {
+    let was = measured(r)
+    if !math.is_finite(how.target) || !(how.most > 0.0) { return err(block.Err.Refused) }
+    // Of silence nothing can be made.
+    if was.whole <= loudness.SILENT { return ok() }
+    let gain = math.pow(10.0, math.clamp(how.target - was.whole, -200.0, 200.0) / 20.0) as f32
+    if was.peak * gain <= how.most {
+        all_by(r, gain)
+        return ok()
+    }
+    // What is held back is missing from the loudness, so it takes a few tries. More than 12 dB is not made up for: such a
+    // target is for another sound.
+    var by = gain
+    loop k in 0..5 {
+        var t = sound.Raw.new(r.alloc, r.rate, r.layout, r.frames)
+        copy(r, 0, &t, 0, r.frames)
+        let l = limiter.Limiter.new(r.alloc, limiter.Settings { most: how.most, gain: by }, limiter.AHEAD)
+        defer l.free()
+        through(&t, l, 0.0) catch |e| {
+            t.free()
+            return err(e)
+        }
+        let off = how.target - measured(&t).whole
+        let next = math.min(by as f64 * math.pow(10.0, off / 20.0), gain as f64 * 4.0) as f32
+        if k == 4 || math.abs(off) < 0.05 || next == by {
+            r.take(t)
+            return ok()
+        }
+        t.free()
+        by = next
+    }
+    return ok()
+}
+
+/// Sets what is repeated: from `how.from` to the place near `how.to` where it goes over best, that is where what comes before
+/// and after is most like what is around `how.from`. Says how like, 1.0 being the same.
+up fn seam(r: *sound.Raw, how: Loop) -> f64 ! block.Err {
+    let (from, wish) = (frame_at(r, how.from), frame_at(r, how.to))
+    if wish - from < 2 { return err(block.Err.Refused) }
+    let (w, near) = (r.layout.channels, frames_in(r, how.around))
+    // 10 ms to either side, as far as there are any.
+    let half = r.rate / 100
+    let before = math.min(from, half)
+    let like = fn(r: *sound.Raw, a: i64, b: i64, n: i64) -> f64 {
+        var (aa, bb, ab) = (1e-12, 1e-12, 0.0)
+        loop c in 0..r.layout.channels {
+            let row = r.row(c)
+            loop i in 0..n {
+                aa += row[a + i] as f64 * row[a + i] as f64
+                bb += row[b + i] as f64 * row[b + i] as f64
+                ab += row[a + i] as f64 * row[b + i] as f64
+            }
+        }
+        // Alike and as loud.
+        return 2.0 * ab / (aa + bb)
+    }
+    var (best, to) = (-9.0, wish)
+    var at = math.max(wish - near, from + 2)
+    loop at <= math.min(wish + near, r.frames) {
+        // Beyond the end nothing can be compared: there what comes before it must do.
+        let after = math.min(math.min(half, r.frames - at), r.frames - from)
+        let x = if before + after > 0 { like(r, from - before, at - before, before + after) } else { 0.0 }
+        // Of those that are as good the nearest.
+        if x > best + 1e-9 || x > best - 1e-9 && math.abs(at - wish) < math.abs(to - wish) {
+            best = x
+            to = at
+        }
+        at += 1
+    }
+    let over = math.min(math.min(frames_in(r, how.over), from), to - from)
+    if over > 0 {
+        let (a, b, out) = (from_frame(r, to - over), from_frame(r, from - over), from_frame(r, to - over))
+        across(a[0..w], b[0..w], out[0..w], over)
+    }
+    let old = r.repeat
+    r.repeat = codec.Repeat { from, to, times: if old != null { old.times } else { codec.FOREVER } }
+    return ok(best)
+}
+
+/// Does one step.
+up fn apply(r: *sound.Raw, e: Edit) -> void ! block.Err {
+    match e {
+        Keep(s) => {
+            if !finite([s.from, s.to][..]) { return err(block.Err.Refused) }
+            let (a, b) = (frame_at(r, s.from), frame_at(r, s.to))
+            remove(r, math.max(a, b), r.frames, 0)
+            remove(r, 0, math.min(a, r.frames), 0)
+        }
+        Remove(s) => {
+            if !finite([s.from, s.to, s.over][..]) { return err(block.Err.Refused) }
+            remove(r, frame_at(r, s.from), frame_at(r, s.to), frames_in(r, s.over))
+        }
+        Quiet(q) => {
+            if !finite([q.at, q.seconds][..]) || q.seconds > 1e6 { return err(block.Err.Refused) }
+            let (at, n) = (frame_at(r, q.at), frames_in(r, q.seconds))
+            let made = sound.Raw.new(r.alloc, r.rate, r.layout, r.frames + n)
+            var new = made
+            copy(r, 0, &new, 0, at)
+            copy(r, at, &new, at + n, r.frames - at)
+            r.take(new)
+            moved(r, at, at, n)
+        }
+        Trim(t) => { trim(r, t) }
+        Fade(f) => {
+            if !finite([f.start, f.end][..]) { return err(block.Err.Refused) }
+            let (a, b) = (math.min(frames_in(r, f.start), r.frames), math.min(frames_in(r, f.end), r.frames))
+            go(r, 0, a, 0.0, 1.0, f.curve)
+            go(r, r.frames - b, r.frames, 1.0, 0.0, f.curve)
+        }
+        Gain(g) => {
+            if !finite([g.gain as f64, g.from, g.to, g.over][..]) { return err(block.Err.Refused) }
+            let (a, b) = (frame_at(r, g.from), frame_at(r, g.to))
+            if b <= a { return ok() }
+            let over = math.min(frames_in(r, g.over), (b - a) / 2)
+            let (first, last) = (if a == 0 { 0 } else { over }, if b == r.frames { 0 } else { over })
+            go(r, a, a + first, 1.0, g.gain, param.Curve.Straight)
+            loop c in 0..r.layout.channels { block.scale(r.row(c)[a + first..b - last], g.gain, g.gain) }
+            go(r, b - last, b, g.gain, 1.0, param.Curve.Straight)
+        }
+        Peak(x) => {
+            var most: f32 = 0.0
+            loop c in 0..r.layout.channels { most = math.max(most, block.peak(r.row(c))) }
+            if !math.is_finite(x) || !math.is_finite(most) { return err(block.Err.Refused) }
+            if most > 0.0 { all_by(r, x / most) }
+        }
+        Loudness(l) => { return loud(r, l) }
+        Reverse => {
+            loop c in 0..r.layout.channels {
+                let row = r.row(c)
+                loop i in 0..r.frames / 2 {
+                    let x = row[i]
+                    row[i] = row[r.frames - 1 - i]
+                    row[r.frames - 1 - i] = x
+                }
+            }
+            let turns = r.repeat
+            if turns != null { r.repeat = codec.Repeat { from: r.frames - turns.to, to: r.frames - turns.from, times: turns.times, both_ways: turns.both_ways } }
+            let marks = r.tags.markers.slice()
+            loop i in 0..marks.len { marks[i].at = r.frames - marks[i].at - marks[i].long }
+        }
+        Channels(n) => {
+            if n < 1 || n > block.CHANNELS { return err(block.Err.Refused) }
+            let to = block.Layout.of(n)
+            let made = sound.Raw.new(r.alloc, r.rate, to, r.frames)
+            var (new, f) = (made, block.Fold.usual(r.layout, to))
+            let (a, b) = (from_frame(r, 0), from_frame(&new, 0))
+            f.rows(a[0..r.layout.channels], b[0..n], r.frames)
+            r.take(new)
+        }
+        Rate(rate) => {
+            if rate < 100 || rate > 1000000 || rate > r.rate * 32 || r.rate > rate * 32 { return err(block.Err.Refused) }
+            if rate == r.rate { return ok() }
+            let frames = (r.frames * rate + r.rate - 1) / r.rate
+            let made = sound.Raw.new(r.alloc, rate, r.layout, frames)
+            var new = made
+            loop c in 0..r.layout.channels {
+                let row = resample.whole(r.alloc, r.row(c), 1, r.rate, rate)
+                mem.copy_bytes(new.row(c).ptr as ^u8, row.ptr as ^u8, math.min(row.len, frames) * 4)
+                mem.free_array[f32](r.alloc, row.ptr, row.len)
+            }
+            let by = rate as f64 / r.rate as f64
+            let turns = r.repeat
+            if turns != null {
+                var t = turns
+                t.from = math.round(t.from as f64 * by) as i64
+                t.to = math.min(math.round(t.to as f64 * by) as i64, frames)
+                r.repeat = t
+            }
+            let marks = r.tags.markers.slice()
+            loop i in 0..marks.len {
+                marks[i].at = math.round(marks[i].at as f64 * by) as i64
+                marks[i].long = math.round(marks[i].long as f64 * by) as i64
+            }
+            r.take(new)
+        }
+        Equalize(band) => {
+            var (f, b, at) = (filter.Filter { }, block.Block.new(r.alloc, r.layout, r.rate), 0)
+            defer b.free(r.alloc)
+            loop at < r.frames {
+                b.frames = math.min(r.frames - at, block.FRAMES)
+                loop c in 0..r.layout.channels { mem.copy_bytes(b.row(c).ptr as ^u8, ^r.row(c)[at] as ^u8, b.frames * 4) }
+                f.run(&b, band)
+                loop c in 0..r.layout.channels { mem.copy_bytes(^r.row(c)[at] as ^u8, b.look(c).ptr as ^u8, b.frames * 4) }
+                at += b.frames
+            }
+        }
+        Stretch(s) => { return stretch.run(r, s) }
+        Mean => { repair.mean(r) }
+        Hum(h) => { repair.hum(r, h) }
+        Clicks(k) => { repair.clicks(r, k) }
+        Tops(t) => { repair.tops(r, t) }
+        Noise(n) => { return repair.noise(r, n) }
+        Repeat(l) => {
+            if !finite([l.from, l.to, l.around, l.over][..]) { return err(block.Err.Refused) }
+            let _ = try seam(r, l)
+        }
+    }
+    return ok()
+}
+
+/// A new sound, `steps` one after another done to `s`, and held as that is.
+up fn run(alloc: mem.Allocator, s: *sound.Sound, steps: []Edit) -> sound.Sound ! block.Err {
+    var r = s.raw(alloc)
+    defer r.free()
+    loop e in steps { try apply(&r, e) }
+    return ok(r.sound(alloc, s.held))
+}
+
+// ---------------------------------------------------------------------------
+// With another
+
+/// Puts `b` after `a`, the last `over` seconds of the one going over into the first of the other. Both must be of the same rate
+/// and layout: `Edit.Rate` and `Edit.Channels` see to that. The marks of `b` come along.
+up fn join(a: *sound.Raw, b: *sound.Raw, over: f64) -> void ! block.Err {
+    if a.rate != b.rate || a.layout != b.layout || !math.is_finite(over) { return err(block.Err.Refused) }
+    let n = math.min(frames_in(a, over), math.min(a.frames, b.frames))
+    let (at, w) = (a.frames - n, a.layout.channels)
+    let made = sound.Raw.new(a.alloc, a.rate, a.layout, at + b.frames)
+    var new = made
+    copy(a, 0, &new, 0, at)
+    copy(b, n, &new, a.frames, b.frames - n)
+    let (x, y, out) = (from_frame(a, at), from_frame(b, 0), from_frame(&new, at))
+    if n > 0 { across(x[0..w], y[0..w], out[0..w], n) }
+    a.take(new)
+    loop m in b.tags.markers.slice() { a.tags.mark(at + m.at, m.long, ^m.name[..]) }
+    return ok()
+}
+/// Adds `b` to `a` from `at` seconds on, `gain` times as loud. `a` gets longer if need be.
+up fn mix(a: *sound.Raw, b: *sound.Raw, at: f64, gain: f32) -> void ! block.Err {
+    if a.rate != b.rate || a.layout != b.layout || !(at >= 0.0 && at < 1e6) || !math.is_finite(gain) { return err(block.Err.Refused) }
+    let from = frames_in(a, at)
+    if from + b.frames > a.frames {
+        let made = sound.Raw.new(a.alloc, a.rate, a.layout, from + b.frames)
+        var new = made
+        copy(a, 0, &new, 0, a.frames)
+        a.take(new)
+    }
+    loop c in 0..a.layout.channels { block.add(a.row(c)[from..from + b.frames], b.row(c), gain, gain) }
+    return ok()
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test use kit.audio.fx.reverb
+
+// Two seconds of a tone at 48,000 frames a second, a little silence around it, marks and a repeat.
+test fn take() -> sound.Raw {
+    let made = sound.Raw.new(&mem.heap, 48000, block.STEREO, 96000)
+    var r = made
+    loop i in 4800..91200 {
+        r.row(0)[i] = (0.3 * math.sin(i as f64 * 0.05)) as f32
+        r.row(1)[i] = (0.1 * math.sin(i as f64 * 0.03)) as f32
+    }
+    r.repeat = codec.Repeat { from: 24000, to: 72000, times: 3 }
+    r.tags.mark(9600, 0, ^"a"[..])
+    r.tags.mark(48000, 4800, ^"b"[..])
+    return r
+}
+
+test "a list goes through words and back" {
+    var arena = mem.Arena.pages(65536)
+    defer arena.destroy()
+    let words = "trim { below -50 dB }\nclicks {}\nequalize { shape high_pass hz 80 }\nfade { start 5 ms end 0.3 curve by out_cubic }\nloudness { target -16 most -1 dB }  # for what is spoken\nkeep { from 1 }\nstretch { long 1.5 kind speech }\nreverse mean rate 44.1 kHz channels 1 peak -1 dB"
+    let steps = try read(words, &arena)
+    assert(steps.len == 12)
+    let again = write(steps, &arena)
+    let twice = try read(again, &arena)
+    assert(twice.len == 12 && write(twice, &arena) == again)
+    loop i in 0..12 { assert(steps[i] == twice[i]) }
+    match steps[10] { Channels(n) => { assert(n == 1) } _ => { assert(false) } }
+    // All that is not said, and nothing that is.
+    let short = write([Edit.Fade(Fade { end: 0.5 }), Edit.Hum(repair.Hum { })][..], &arena)
+    assert(short == "fade { end 0.5 }\nhum { }\n")
+    let _ = read("fade { start 1 }\nfate { end 2 }", &arena) catch |e| {
+        assert(e.line == 2 && e.word == "fate")
+        return
+    }
+    assert(false)
+}
+
+test "cutting moves marks and the repeat along, and the length is right" {
+    var r = take()
+    defer r.free()
+    try apply(&r, Edit.Remove(Cut { from: 0.5, to: 0.75 }))
+    let turns = r.repeat
+    assert(r.frames == 84000 && turns != null && turns.from == 24000 && turns.to == 60000 && turns.times == 3)
+    assert(r.tags.markers.slice()[0].at == 9600 && r.tags.markers.slice()[1].at == 36000 && r.tags.markers.slice()[1].long == 4800)
+    // No step where they meet that is larger than a tone's own.
+    loop i in 23000..25000 { assert(math.abs(r.row(0)[i] - r.row(0)[i - 1]) < 0.016) }
+    try apply(&r, Edit.Quiet(Quiet { at: 0.1, seconds: 0.5 }))
+    assert(r.frames == 108000 && r.tags.markers.slice()[0].at == 33600 && r.row(0)[20000] == 0.0)
+    try apply(&r, Edit.Keep(Span { from: -1.0 }))
+    assert(r.frames == 48000 && r.tags.markers.len == 1 && r.tags.markers.slice()[0].at == 0)
+    try apply(&r, Edit.Keep(Span { from: 2.0 }))
+    assert(r.frames == 0 && r.repeat == null)
+    // One of nothing goes through all that does not ask for more.
+    loop e in [Edit.Trim(Trim { }), Edit.Fade(Fade { start: 1.0, end: 1.0 }), Edit.Peak(1.0), Edit.Loudness(Loudness { }), Edit.Reverse, Edit.Channels(1), Edit.Rate(44100), Edit.Equalize(filter.Band { }), Edit.Stretch(stretch.Setup { long: 2.0 }), Edit.Mean, Edit.Hum(repair.Hum { }), Edit.Clicks(repair.Clicks { }), Edit.Tops(repair.Tops { })][..] { try apply(&r, e) }
+    var s = r.sound(&mem.heap, sound.Hold.Short)
+    s.free()
+    assert(r.frames == 0 && r.rate == 44100 && r.layout.channels == 1)
+}
+
+test "trim, fades, gains, back to front" {
+    var r = take()
+    defer r.free()
+    try apply(&r, Edit.Trim(Trim { below: 0.0001, before: 0.0, after: 0.01 }))
+    assert(math.abs((r.frames - (86400 + 480)) as f64) < 5.0 && math.abs((r.tags.markers.slice()[0].at - 4800) as f64) < 3.0)
+    try apply(&r, Edit.Gain(Gain { gain: 0.5, from: 0.5, to: 1.0 }))
+    assert(math.abs(block.peak(r.row(0)[30000..40000]) - 0.15) < 0.001 && math.abs(block.peak(r.row(0)[60000..70000]) - 0.3) < 0.001)
+    try apply(&r, Edit.Fade(Fade { start: 0.1, end: 0.2, curve: param.Curve.Level }))
+    assert(r.row(0)[0] == 0.0 && block.peak(r.row(0)[2000..2800]) < 0.02 && math.abs(block.peak(r.row(0)[5000..6000]) - 0.3) < 0.001)
+    let n = r.frames
+    let was = r.row(0)[1000]
+    let turns = r.repeat
+    try apply(&r, Edit.Reverse)
+    let back = r.repeat
+    assert(r.row(0)[n - 1001] == was && turns != null && back != null && back.from == n - turns.to && back.to == n - turns.from)
+    try apply(&r, Edit.Peak(0.5))
+    assert(math.abs(block.peak(r.row(0)) - 0.5) < 1e-6)
+    apply(&r, Edit.Gain(Gain { gain: 1.0 / 0.0 as f32 })) catch |e| {
+        assert(e == block.Err.Refused)
+        return
+    }
+    assert(false)
+}
+
+test "as loud as asked, and never past the mark" {
+    loop target in [-30.0, -16.0, -10.0][..] {
+        var r = take()
+        defer r.free()
+        // Peaks that stand out.
+        loop k in 0..20 { r.row(0)[10000 + k * 4000] = 0.95 }
+        try apply(&r, Edit.Loudness(Loudness { target }))
+        let is_ = measured(&r)
+        assert(r.frames == 96000 && math.abs(is_.whole - target) < 0.1 && is_.peak < 0.8912509 * 1.005)
+    }
+}
+
+test "the best place to repeat is found" {
+    // A tone whose round is 125.66 frames.
+    var r = take()
+    defer r.free()
+    loop i in 0..96000 {
+        r.row(0)[i] = math.sin(i as f64 * 0.05) as f32
+        r.row(1)[i] = r.row(0)[i]
+    }
+    let like = try seam(&r, Loop { from: 0.5, to: 1.503, around: 0.01, over: 0.02 })
+    let turns = r.repeat
+    assert(like > 0.999 && turns != null && turns.from == 24000)
+    // How far that is from whole rounds.
+    let off = math.fmod((turns.to - 24000) as f64 * 0.05 / math.TAU + 0.5, 1.0) - 0.5
+    assert(math.abs(off) < 0.005)
+}
+
+test "one after another, one over another, and through an effect" {
+    var (a, b) = (take(), take())
+    defer {
+        a.free()
+        b.free()
+    }
+    try join(&a, &b, 0.05)
+    assert(a.frames == 96000 * 2 - 2400 && a.tags.markers.len == 4 && a.tags.markers.slice()[2].at == 93600 + 9600)
+    assert(a.row(0)[93600 + 20000] == b.row(0)[20000])
+    try mix(&a, &b, 3.0, 0.5)
+    assert(a.frames == 144000 + 96000 && a.row(1)[144000 + 60000] == b.row(1)[60000] * 0.5)
+    let room = reverb.Reverb.new(&mem.heap, reverb.Settings { seconds: 0.8, mix: 0.5 }, 1.0)
+    defer room.free()
+    try through(&b, room, 0.5)
+    assert(b.frames == 96000 + 24000 && block.peak(b.row(0)[96000..]) > 0.001)
+    // What the limiter gives late is where it was.
+    var c = take()
+    defer c.free()
+    let l = limiter.Limiter.new(&mem.heap, limiter.Settings { }, limiter.AHEAD)
+    defer l.free()
+    try through(&c, l, 1.0)
+    var d = take()
+    defer d.free()
+    assert(c.frames == 96000)
+    loop i in 0..96000 { assert(c.row(0)[i] == d.row(0)[i]) }
+}
+
+test "a whole list makes a new sound and leaves the old one" {
+    var arena = mem.Arena.pages(65536)
+    defer arena.destroy()
+    var r = take()
+    defer r.free()
+    var s = r.sound(&mem.heap, sound.Hold.Short)
+    defer s.free()
+    let steps = try read("trim {} fade { start 5 ms end 0.2 } rate 44100 channels 1 stretch { long 0.5 } loudness { target -20 }", &arena)
+    var n = try run(&mem.heap, &s, steps)
+    defer n.free()
+    assert(n.rate == 44100 && n.layout == block.MONO && math.abs(n.seconds() - (1.8 + 0.052) * 0.5) < 0.001 && s.frames == 96000)
+}

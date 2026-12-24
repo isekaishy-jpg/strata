@@ -1,0 +1,171 @@
+//! One sound as if by many, each a little late and never by the same: a `mixer.Effect`. With a shorter time and some of it back
+//! it is a flanger.
+//!
+//!     try guitar.insert(chorus.Chorus.new(alloc, chorus.Settings { }), -1)
+//!     try strings.insert(chorus.Chorus.new(alloc, chorus.ensemble()), -1)
+//!     try drums.insert(chorus.Chorus.new(alloc, chorus.flanger()), -1)
+
+use std.math
+use std.mem
+use kit.audio.block
+use kit.audio.delay
+use kit.audio.fx
+use kit.audio.param
+
+/// The most voices, and the longest time, in seconds.
+up let VOICES = 8
+up let LONGEST = 0.1
+// How many frames are done at once. What goes in again must be there already, so that needs short ones.
+let STEP = 32
+let SHORT = 16
+
+up type Settings = {
+    voices: i64 = 2,
+    /// How late they are at least, and by how much more at most, in seconds. No less than 34 frames, or 18 if
+    /// some of it goes in again.
+    seconds: f32 = 0.012,
+    depth: f32 = 0.004,
+    /// Rounds a second.
+    hz: f32 = 0.7,
+    form: fx.Form = fx.Form.Sine,
+    /// How much of it goes in again, -0.95 to 0.95: that makes it whistle, as a flanger does. Below 0.0 it sounds hollow.
+    again: f32 = 0.0,
+    /// By what part of a round each channel is later than the one before it: that makes it wide.
+    apart: f32 = 0.25,
+    mix: f32 = 0.5,
+}
+/// Six that hardly move: many strings out of one.
+up fn ensemble() -> Settings { return Settings { voices: 6, seconds: 0.014, depth: 0.003, hz: 0.45, form: fx.Form.Drift, apart: 0.5, mix: 0.7 } }
+/// The jet that passes.
+up fn flanger() -> Settings { return Settings { voices: 1, seconds: 0.0005, depth: 0.005, hz: 0.15, form: fx.Form.Triangle, again: 0.6, apart: 0.1 } }
+
+up type Chorus = {
+    alloc: mem.Allocator,
+    dial: param.Dial[Settings],
+    lines: []delay.Line,
+    dry: fx.Dry,
+    swing: fx.Swing,
+    left: i64,
+    now: [block.CHANNELS][VOICES]f64,
+    to: [block.CHANNELS][VOICES]f64,
+    // How many voices there were.
+    many: i64,
+}
+up fn Chorus.new(alloc: mem.Allocator, how: Settings) -> *Chorus {
+    let e = mem.create[Chorus](alloc)
+    e.* = Chorus {
+        alloc, dial: param.Dial.at(how), lines: mem.alloc_array[delay.Line](alloc, block.CHANNELS)[0..0], dry: fx.Dry.new(alloc, block.MONO, 48000, 0),
+        swing: fx.Swing { }, left: 0, now: [[0.0; VOICES]; block.CHANNELS], to: [[0.0; VOICES]; block.CHANNELS], many: 0,
+    }
+    return e
+}
+fn Chorus.drop(e: *Chorus) {
+    loop i in 0..e.lines.len { e.lines[i].free() }
+    e.lines = e.lines.ptr[0..0]
+    e.dry.free()
+}
+up fn Chorus.prepare(e: *Chorus, rate: i64, layout: block.Layout) -> void ! block.Err {
+    e.drop()
+    e.lines = e.lines.ptr[0..layout.channels]
+    loop i in 0..layout.channels { e.lines[i] = delay.Line.new(e.alloc, (LONGEST * rate as f64) as i64 + 8) }
+    e.dry = fx.Dry.new(e.alloc, layout, rate, 0)
+    return ok()
+}
+up fn Chorus.run(e: *Chorus, b: *block.Block, key: ?*block.Block) {
+    let _ = e.dial.next(b.frames as f64 / b.rate as f64)
+    let s = &e.dial.now
+    let (w, rate, many) = (b.layout.channels, b.rate as f64, math.clamp(s.voices, 1, VOICES))
+    let (start, _) = e.swing.next(s.hz, b.frames, b.rate)
+    e.dry.keep(b, s.mix)
+    let again = math.clamp(s.again, -0.95, 0.95)
+    let gain = (1.0 / math.sqrt(many as f64)) as f32
+    let long = if again == 0.0 { STEP } else { SHORT }
+    var at = 0
+    loop at < b.frames {
+        if e.left == 0 {
+            // Where each is to be after the next piece.
+            e.left = long
+            loop c in 0..w {
+                loop v in 0..many {
+                    let turn = start + (at + long) as f64 * s.hz as f64 / rate + v as f64 / many as f64 + s.apart as f64 * c as f64
+                    let far = (s.seconds as f64 + s.depth as f64 * (0.5 + 0.5 * s.form.at(turn))) * rate
+                    e.to[c][v] = math.clamp(far, (long + 2) as f64, LONGEST * rate)
+                    // One that comes in does so from where it will be.
+                    if v >= e.many { e.now[c][v] = e.to[c][v] }
+                }
+            }
+            e.many = many
+        }
+        let n = math.min(e.left, b.frames - at)
+        let part = n as f64 / e.left as f64
+        loop c in 0..w {
+            var sum: [STEP]f32 = [0.0; STEP]
+            var one: [STEP]f32 = [0.0; STEP]
+            loop v in 0..many {
+                let last = e.now[c][v] + (e.to[c][v] - e.now[c][v]) * part
+                e.lines[c].ahead(one[0..n], e.now[c][v], last, delay.Between.Four)
+                e.now[c][v] = last
+                loop i in 0..n { sum[i] += one[i] }
+            }
+            let row = b.row(c)[at..at + n]
+            loop i in 0..n { row[i] += sum[i] * gain * again }
+            e.lines[c].write(row)
+            loop i in 0..n { row[i] = sum[i] * gain }
+        }
+        at += n
+        e.left -= n
+    }
+    e.dry.mix(b, s.mix)
+}
+up fn Chorus.latency(e: *Chorus) -> i64 { return 0 }
+up fn Chorus.tail(e: *Chorus) -> f64 {
+    let s = &e.dial.now
+    // Several voices that go in again can add up.
+    let back = math.min(math.abs(s.again) as f64 * math.sqrt(s.voices as f64), 0.99)
+    return (fx.rounds(back) + 1.0) * (s.seconds + s.depth) as f64 + 0.01
+}
+up fn Chorus.clear(e: *Chorus) {
+    e.dial.settle()
+    loop i in 0..e.lines.len { e.lines[i].clear() }
+    e.dry.clear()
+    e.swing = fx.Swing { }
+    e.left = 0
+    e.many = 0
+}
+up fn Chorus.free(e: *Chorus) {
+    e.drop()
+    mem.free_array[delay.Line](e.alloc, e.lines.ptr, block.CHANNELS)
+    mem.destroy(e.alloc, e)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test use kit.audio.fx.laws
+test use kit.audio.mixer
+
+test "it keeps the laws, as a chorus, many, and a flanger" {
+    laws.hold(fn(a: mem.Allocator) -> mixer.Effect { return Chorus.new(a, Settings { hz: 5.0 }) }, laws.Laws { cut: 0.0001 })
+    laws.hold(fn(a: mem.Allocator) -> mixer.Effect { return Chorus.new(a, ensemble()) }, laws.Laws { cut: 0.0001 })
+    laws.hold(fn(a: mem.Allocator) -> mixer.Effect { return Chorus.new(a, flanger()) }, laws.Laws { cut: 0.0001 })
+}
+
+test "a voice is as late as it says, and moves as far" {
+    let e = Chorus.new(&mem.heap, Settings { voices: 1, seconds: 0.01, depth: 0.005, hz: 1.0, form: fx.Form.Triangle, mix: 1.0 })
+    defer e.free()
+    try e.prepare(48000, block.MONO)
+    var b = block.Block.new(&mem.heap, block.MONO, 48000)
+    defer b.free(&mem.heap)
+    // What goes in rises evenly, so what comes out says how late it is.
+    var (least, most) = (1e9, 0.0)
+    loop turn in 0..400 {
+        loop i in 0..128 { b.row(0)[i] = (turn * 128 + i) as f32 / 65536.0 }
+        e.run(&b, null)
+        if turn > 10 {
+            let late = (turn * 128 + 100) as f64 - b.look(0)[100] as f64 * 65536.0
+            least = math.min(least, late)
+            most = math.max(most, late)
+        }
+    }
+    assert(math.abs(least - 480.0) < 3.0 && math.abs(most - 720.0) < 3.0)
+}

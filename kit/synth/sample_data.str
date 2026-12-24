@@ -1,19 +1,17 @@
 //! Resident, streamed and paged sample data and bounded interpolation.
 use std.math as m
 use std.mem
-use std.fs
-use kit.audio.core as acore
-use kit.media.codec.wav
-use kit.audio.sample_stream as disk
-use kit.audio.bandlimit as sinc
-use kit.audio.decoder as decoder
+use kit.audio.block
+use kit.audio.codec.any
 use core
+use disk
+use sinc
 
 // -----------------------------------------------------------------------------
 // Immutable SampleData
 
 up type SampleData = {
-    stream:?*disk.Stream=null,
+    stream:?*disk.File=null,
     octaves:[6]?^f32=[null;6],
     levels:i64=0,
     samples: ?^f32 = null, // interleaved F32
@@ -47,62 +45,72 @@ up fn SampleData.free(self: *SampleData) {
     }
 }
 
-/// Load a PCM16 WAV file into immutable `SampleData`.
-up fn SampleData.load_wav(alloc: mem.Allocator, path: str) -> SampleData ! acore.AudioErr {
-    let bytes = fs.read_file(path, alloc) catch { return err(acore.AudioErr.DoesNotExist) }
-    defer alloc.free(bytes.ptr, (bytes.len+1) as u64, 8)
-    let dec = wav.decode_pcm16(bytes, alloc) catch { return err(acore.AudioErr.InvalidFile) }
-    let info = dec.0
-    let pcm = dec.1
-    defer alloc.free(pcm.ptr as ^u8, (pcm.len * 2) as u64, 8)
-    let ch = info.channels as i64
-    let sr = info.sample_rate as i64
-    if ch <= 0 || ch > 2 || sr <= 0 { return err(acore.AudioErr.FormatNotSupported) }
-    let frames = pcm.len / ch
-    let sd = SampleData.init_zeros(alloc, frames, ch, sr)
-    let dst = sd.samples
-    if dst != null {
-        loop i in 0..(frames * ch) {
-            dst[i] = (pcm[i] as f64 / 32768.0) as f32
+/// Reads a whole file of one or two channels, of any kind that `kit.audio` knows.
+up fn SampleData.load(alloc: mem.Allocator, path: str) -> SampleData ! block.Err {
+    let r = try any.open(alloc, path)
+    defer r.free()
+    let info = r.info()
+    let (c, most) = (info.layout.channels, 67108864)
+    if c > 2 || info.rate < 1000 { return err(block.Err.Unsupported) }
+    // Some do not say how long they are.
+    let said = info.frames
+    var room = if said != null { m.clamp(said, 1, most) } else { 65536 }
+    var made = SampleData.init_zeros(alloc, room, c, info.rate)
+    var part: [2][1024]f32 = [[0.0; 1024]; 2]
+    let rows = [part[0][..].ptr, part[1][..].ptr]
+    var at = 0
+    loop {
+        let n = r.read(rows[0..c], 1024) catch |e| {
+            // One that breaks off ends there.
+            if at > 0 { break }
+            made.free()
+            return err(e)
         }
+        if n == 0 { break }
+        if at + n > room {
+            if room >= most { break }
+            let more = m.min(room * 2, most)
+            var wider = SampleData.init_zeros(alloc, more, c, info.rate)
+            let (from, to) = (made.samples, wider.samples)
+            if from != null && to != null { mem.copy_bytes(to as ^u8, from as ^u8, at * c * 4) }
+            made.free()
+            made = wider
+            room = more
+        }
+        let to = made.samples
+        if to == null { break }
+        loop i in 0..m.min(n, room - at) {
+            loop k in 0..c {
+                if !core.is_finite(rows[k][i] as f64) {
+                    made.free()
+                    return err(block.Err.Broken(0))
+                }
+                to[(at + i) * c + k] = rows[k][i]
+            }
+        }
+        at = m.min(at + n, room)
     }
-    return ok(sd)
+    if at == 0 {
+        made.free()
+        return err(block.Err.Unknown)
+    }
+    if at < room {
+        // As long as what was read, and no longer: `free` goes by it.
+        let exact = SampleData.init_zeros(alloc, at, c, info.rate)
+        let (from, to) = (made.samples, exact.samples)
+        if from != null && to != null { mem.copy_bytes(to as ^u8, from as ^u8, at * c * 4) }
+        made.free()
+        return ok(exact)
+    }
+    return ok(made)
 }
-
-up fn SampleData.disk_file(alloc:mem.Allocator,path:str,offline:bool)->SampleData ! acore.AudioErr{
- let cache=disk.open_mode(alloc,path,offline)
- if cache==null{return err(acore.AudioErr.InvalidFile)}
- return ok(SampleData{alloc:alloc,stream:cache,frames:cache.frames,channels:cache.ch,sample_rate:cache.sr})
-}
-
-/// Use native decoder backends for compressed assets and additional WAV encodings.
-up fn SampleData.stream_file(alloc:mem.Allocator,path:str)->SampleData ! acore.AudioErr{
- return SampleData.disk_file(alloc,path,false)
-}
-up fn SampleData.load(alloc:mem.Allocator,path:str)->SampleData ! acore.AudioErr {
- let raw=fs.read_file(path,alloc) catch {return err(acore.AudioErr.DoesNotExist)}
- defer alloc.free(raw.ptr,(raw.len+1) as u64,8)
- var dec=decoder.open_memory(alloc,raw,decoder.Config.init(acore.Format.F32,0,0)) catch {return err(acore.AudioErr.InvalidFile)}
- defer dec.free()
- let n=dec.length() catch {return err(acore.AudioErr.InvalidFile)}
- let ch=dec.channels()
- if n<=0 || n>67108864 || ch<1 || ch>2 || dec.sample_rate()<1000{return err(acore.AudioErr.FormatNotSupported)}
- var sd=SampleData.init_zeros(alloc,n,ch,dec.sample_rate())
- let p=sd.samples
- if p!=null{
- var i:i64=0
- loop i<n{
- let got=dec.read(^p[i*ch] as ^u8,n-i) catch {break}
- if got<=0{break}
- i+=got
- }
- if i>0{
- loop j in 0..(i*ch){if !core.is_finite(p[j] as f64){sd.free();return err(acore.AudioErr.InvalidFile)}}
- return ok(sd)
- }
- }
- sd.free()
- return err(acore.AudioErr.InvalidFile)
+/// Of a file that is on the disk, which is freed with it.
+up fn SampleData.of(alloc: mem.Allocator, f: *disk.File) -> SampleData { return SampleData { alloc, stream: f, frames: f.frames, channels: f.ch, sample_rate: f.sr } }
+/// The same of a file that stays on the disk. `offline` is for one that may wait, and is the only one to read it.
+up fn SampleData.disk_file(alloc: mem.Allocator, path: str, offline: bool) -> SampleData ! block.Err {
+    let f = disk.open(alloc, path, offline)
+    if f == null { return err(block.Err.Unknown) }
+    return ok(SampleData.of(alloc, f))
 }
 
 /// Optional off-thread octave pyramid. Each level has half the data rate.

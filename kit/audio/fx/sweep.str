@@ -1,0 +1,179 @@
+//! A filter that moves: by itself in slow waves, by how loud the sound is ("wah"), or by hand. A `mixer.Effect`.
+//!
+//!     let s = sweep.Sweep.new(alloc, sweep.Settings { by: sweep.By.Loud, octaves: 3.0 })
+//!     try guitar.insert(s, -1)
+//!     let acid = sweep.Settings { filter: sweep.Kind.Ladder(ladder.Turn { hz: 200.0, ring: 0.8 }), octaves: 4.0, hz: 0.25 }
+
+use std.math
+use std.mem
+use kit.audio.block
+use kit.audio.filter
+use kit.audio.filter.ladder
+use kit.audio.fx
+use kit.audio.param
+
+let STEP = 32
+
+/// What moves it.
+up type By: u8 =
+    /// A slow wave of `form` and `hz`.
+    | Wave
+    /// How loud the sound is, or its key.
+    | Loud
+    /// `hand`.
+    | Hand
+
+/// What is moved, as it is at its lowest.
+up type Kind =
+    | Clean(filter.Band)
+    /// The one of old synthesizers.
+    | Ladder(ladder.Turn)
+
+up type Settings = {
+    filter: Kind = Kind.Clean(filter.Band { shape: filter.Shape.LowPass, hz: 400.0, q: 2.5 }),
+    /// How far up it goes. Below 0 it goes down.
+    octaves: f32 = 2.5,
+    by: By = By.Wave,
+    form: fx.Form = fx.Form.Sine,
+    /// Rounds a second of the wave.
+    hz: f32 = 0.4,
+    /// By what part of a round each channel's wave is later than that of the one before: 0.5 has two against each other.
+    apart: f32 = 0.0,
+    /// How much louder the sound is made before it is looked how loud it is: at 1.0 it is all the way up.
+    push: f32 = 2.0,
+    /// How soon it follows a sound that gets louder, or quieter, in seconds.
+    attack: f32 = 0.01,
+    release: f32 = 0.2,
+    /// 0.0 is down and 1.0 all the way up.
+    hand: f32 = 0.0,
+    mix: f32 = 1.0,
+}
+
+up type Sweep = {
+    alloc: mem.Allocator,
+    dial: param.Dial[Settings],
+    dry: fx.Dry,
+    swing: fx.Swing,
+    follow: filter.Follow,
+    clean: [block.CHANNELS]filter.Filter,
+    old: [block.CHANNELS]ladder.Ladder,
+    left: i64,
+    // Where each channel's filter is on its way to, 0 to 1.
+    to: [block.CHANNELS]f32,
+}
+up fn Sweep.new(alloc: mem.Allocator, how: Settings) -> *Sweep {
+    let s = mem.create[Sweep](alloc)
+    s.* = Sweep {
+        alloc, dial: param.Dial.at(how), dry: fx.Dry.new(alloc, block.MONO, 48000, 0), swing: fx.Swing { }, follow: filter.Follow { },
+        clean: [filter.Filter { }; block.CHANNELS], old: [ladder.Ladder { }; block.CHANNELS], left: 0, to: [0.0; block.CHANNELS],
+    }
+    return s
+}
+up fn Sweep.prepare(s: *Sweep, rate: i64, layout: block.Layout) -> void ! block.Err {
+    s.dry.free()
+    s.dry = fx.Dry.new(s.alloc, layout, rate, 0)
+    return ok()
+}
+up fn Sweep.run(s: *Sweep, b: *block.Block, key: ?*block.Block) {
+    let _ = s.dial.next(b.frames as f64 / b.rate as f64)
+    let how = &s.dial.now
+    let w = b.layout.channels
+    let from: *block.Block = if key != null { key } else { b }
+    var out: [block.FRAMES]f32 = [0.0; block.FRAMES]
+    if how.by == By.Loud { s.follow.run(from, filter.Follows { attack: how.attack, release: how.release }, out[..]) }
+    let (start, _) = s.swing.next(how.hz, b.frames, b.rate)
+    s.dry.keep(b, how.mix)
+    var at = 0
+    loop at < b.frames {
+        if s.left == 0 {
+            // Where it is to be after the next piece.
+            s.left = STEP
+            loop c in 0..w {
+                let turn = start + (at + STEP) as f64 * how.hz as f64 / b.rate as f64 + how.apart as f64 * c as f64
+                s.to[c] = match how.by {
+                    Wave => (how.form.at(turn) * 0.5 + 0.5) as f32
+                    Loud => math.min(out[at] * how.push, 1.0)
+                    Hand => math.clamp(how.hand, 0.0, 1.0)
+                }
+            }
+        }
+        let n = math.min(s.left, b.frames - at)
+        loop c in 0..w {
+            let up_ = math.exp2(how.octaves as f64 * s.to[c] as f64) as f32
+            match how.filter {
+                Clean(x) => {
+                    var one = b.*
+                    one.layout = block.MONO
+                    one.frames = n
+                    one.rows[0] = ^b.rows[c][at]
+                    var band = x
+                    band.hz *= up_
+                    s.clean[c].run(&one, band)
+                    b.silent = b.silent && one.silent
+                }
+                Ladder(x) => {
+                    var turn = x
+                    turn.hz *= up_
+                    s.old[c].run(b.row(c)[at..at + n], turn, b.rate)
+                }
+            }
+        }
+        at += n
+        s.left -= n
+    }
+    s.dry.mix(b, how.mix)
+}
+up fn Sweep.latency(s: *Sweep) -> i64 { return 0 }
+up fn Sweep.tail(s: *Sweep) -> f64 {
+    return match s.dial.now.filter {
+        Clean(b) => b.tail()
+        // One that sings by itself never ends.
+        Ladder(t) => if t.ring >= 0.98 { 1e18 } else { 2.0 / (math.max(t.hz as f64, 20.0) * (1.0 - t.ring as f64)) }
+    }
+}
+up fn Sweep.clear(s: *Sweep) {
+    s.dial.settle()
+    s.dry.clear()
+    s.swing = fx.Swing { }
+    s.follow = filter.Follow { }
+    s.clean = [filter.Filter { }; block.CHANNELS]
+    s.old = [ladder.Ladder { }; block.CHANNELS]
+    s.left = 0
+}
+up fn Sweep.free(s: *Sweep) {
+    s.dry.free()
+    mem.destroy(s.alloc, s)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test use kit.audio.fx.laws
+test use kit.audio.mixer
+
+test "it keeps the laws, whatever moves it" {
+    laws.hold(fn(a: mem.Allocator) -> mixer.Effect { return Sweep.new(a, Settings { hz: 3.0, apart: 0.25 }) }, laws.Laws { cut: 0.05 })
+    laws.hold(fn(a: mem.Allocator) -> mixer.Effect { return Sweep.new(a, Settings { by: By.Loud, mix: 0.7 }) }, laws.Laws { cut: 0.05, key: true })
+    laws.hold(fn(a: mem.Allocator) -> mixer.Effect {
+        return Sweep.new(a, Settings { filter: Kind.Ladder(ladder.Turn { hz: 200.0, ring: 0.7 }), octaves: 4.0 })
+    }, laws.Laws { cut: 0.05 })
+}
+
+test "by hand it is where it is put" {
+    let s = Sweep.new(&mem.heap, Settings { filter: Kind.Clean(filter.Band { shape: filter.Shape.LowPass, hz: 500.0, slope: 24 }), by: By.Hand, octaves: 4.0 })
+    defer s.free()
+    try s.prepare(48000, block.MONO)
+    var b = block.Block.new(&mem.heap, block.MONO, 48000)
+    defer b.free(&mem.heap)
+    loop hand in [0.0, 1.0][..] {
+        s.dial.set(Settings { filter: s.dial.now.filter, by: By.Hand, octaves: 4.0, hand: hand as f32 }, 0.0)
+        var most: f32 = 0.0
+        loop turn in 0..100 {
+            loop i in 0..128 { b.row(0)[i] = math.sin((turn * 128 + i) as f64 * 2000.0 * math.TAU / 48000.0) as f32 }
+            s.run(&b, null)
+            if turn > 50 { most = math.max(most, b.peak()) }
+        }
+        // Two octaves above, or two below.
+        assert(if hand == 0.0 { most < 0.005 } else { most > 0.98 })
+    }
+}

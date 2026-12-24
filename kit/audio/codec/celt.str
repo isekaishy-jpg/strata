@@ -1,0 +1,1775 @@
+//! What Opus calls CELT: music, and the upper half of voices, by a transform of 2.5 to 20 ms and 21 bands. `opus` and
+//! `opus_write` are what programs want; here is what both share, and the reading.
+//!
+//! How loud each band is, is said in steps; what is in it, by a few pulses that are turned to its length. A band with no bits
+//! left gets a faded copy of a lower one. After the RFC 6716 and 8251 and their reference, whose licence is in
+//! `kit/audio/LICENCES.txt`.
+
+use std.math
+use std.mem
+use kit.math.fourier.cosine
+use range
+
+up let BANDS = 21
+/// The first line of each band, for 2.5 ms.
+up let EDGES: [22]i64 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 28, 34, 40, 48, 60, 78, 100]
+/// How long a block is at the least, how many of them there are at the most, and how far one goes into the next.
+up let SHORT = 120
+up let MOST = 960
+up let LAP = 120
+/// The logarithm of each band's lines, in eighths.
+up let DEEP: [21]i64 = [0, 0, 0, 0, 0, 0, 0, 0, 8, 8, 8, 8, 16, 16, 16, 21, 21, 24, 29, 34, 36]
+/// How loud each band is on the average, in powers of two.
+up let MEANS: [21]f32 = [
+    6.4375, 6.25, 5.75, 5.3125, 5.0625, 4.8125, 4.5, 4.375, 4.875, 4.6875, 4.5625, 4.4375, 4.875, 4.625, 4.3125, 4.5, 4.375, 4.625,
+    4.75, 4.4375, 3.75,
+]
+// How many bits a band gets, in 1/32 a line, at eleven levels; the bits that so many pulses take, by band and length; and how
+// many it can use at the most.
+let ALLOCATION: [231]u8 = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 90, 80, 75, 69, 63, 56, 49, 40, 34, 29, 20, 18, 10, 0, 0,
+    0, 0, 0, 0, 0, 0, 110, 100, 90, 84, 78, 71, 65, 58, 51, 45, 39, 32, 26, 20, 12, 0, 0, 0, 0, 0, 0, 118, 110, 103, 93, 86,
+    80, 75, 70, 65, 59, 53, 47, 40, 31, 23, 15, 4, 0, 0, 0, 0, 126, 119, 112, 104, 95, 89, 83, 78, 72, 66, 60, 54, 47, 39, 32,
+    25, 17, 12, 1, 0, 0, 134, 127, 120, 114, 103, 97, 91, 85, 78, 72, 66, 60, 54, 47, 41, 35, 29, 23, 16, 10, 1, 144, 137,
+    130, 124, 113, 107, 101, 95, 88, 82, 76, 70, 64, 57, 51, 45, 39, 33, 26, 15, 1, 152, 145, 138, 132, 123, 117, 111, 105,
+    98, 92, 86, 80, 74, 67, 61, 55, 49, 43, 36, 20, 1, 162, 155, 148, 142, 133, 127, 121, 115, 108, 102, 96, 90, 84, 77, 71,
+    65, 59, 53, 46, 30, 1, 172, 165, 158, 152, 143, 137, 131, 125, 118, 112, 106, 100, 94, 87, 81, 75, 69, 63, 56, 45, 20,
+    200, 200, 200, 200, 200, 200, 200, 200, 198, 193, 188, 183, 178, 173, 168, 163, 158, 153, 148, 129, 104,
+]
+let CACHE_AT: [105]i16 = [
+    -1, -1, -1, -1, -1, -1, -1, -1, 0, 0, 0, 0, 41, 41, 41, 82, 82, 123, 164, 200, 222, 0, 0, 0, 0, 0, 0, 0, 0, 41, 41, 41,
+    41, 123, 123, 123, 164, 164, 240, 266, 283, 295, 41, 41, 41, 41, 41, 41, 41, 41, 123, 123, 123, 123, 240, 240, 240, 266,
+    266, 305, 318, 328, 336, 123, 123, 123, 123, 123, 123, 123, 123, 240, 240, 240, 240, 305, 305, 305, 318, 318, 343, 351,
+    358, 364, 240, 240, 240, 240, 240, 240, 240, 240, 305, 305, 305, 305, 343, 343, 343, 351, 351, 370, 376, 382, 387,
+]
+let CACHE: [392]u8 = [
+    40, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+    7, 40, 15, 23, 28, 31, 34, 36, 38, 39, 41, 42, 43, 44, 45, 46, 47, 47, 49, 50, 51, 52, 53, 54, 55, 55, 57, 58, 59, 60, 61,
+    62, 63, 63, 65, 66, 67, 68, 69, 70, 71, 71, 40, 20, 33, 41, 48, 53, 57, 61, 64, 66, 69, 71, 73, 75, 76, 78, 80, 82, 85,
+    87, 89, 91, 92, 94, 96, 98, 101, 103, 105, 107, 108, 110, 112, 114, 117, 119, 121, 123, 124, 126, 128, 40, 23, 39, 51, 60,
+    67, 73, 79, 83, 87, 91, 94, 97, 100, 102, 105, 107, 111, 115, 118, 121, 124, 126, 129, 131, 135, 139, 142, 145, 148, 150,
+    153, 155, 159, 163, 166, 169, 172, 174, 177, 179, 35, 28, 49, 65, 78, 89, 99, 107, 114, 120, 126, 132, 136, 141, 145, 149,
+    153, 159, 165, 171, 176, 180, 185, 189, 192, 199, 205, 211, 216, 220, 225, 229, 232, 239, 245, 251, 21, 33, 58, 79, 97,
+    112, 125, 137, 148, 157, 166, 174, 182, 189, 195, 201, 207, 217, 227, 235, 243, 251, 17, 35, 63, 86, 106, 123, 139, 152,
+    165, 177, 187, 197, 206, 214, 222, 230, 237, 250, 25, 31, 55, 75, 91, 105, 117, 128, 138, 146, 154, 161, 168, 174, 180,
+    185, 190, 200, 208, 215, 222, 229, 235, 240, 245, 255, 16, 36, 65, 89, 110, 128, 144, 159, 173, 185, 196, 207, 217, 226,
+    234, 242, 250, 11, 41, 74, 103, 128, 151, 172, 191, 209, 225, 241, 255, 9, 43, 79, 110, 138, 163, 186, 207, 227, 246, 12,
+    39, 71, 99, 123, 144, 164, 182, 198, 214, 228, 241, 253, 9, 44, 81, 113, 142, 168, 192, 214, 235, 255, 7, 49, 90, 127,
+    160, 191, 220, 247, 6, 51, 95, 134, 170, 203, 234, 7, 47, 87, 123, 155, 184, 212, 237, 6, 52, 97, 137, 174, 208, 240, 5,
+    57, 106, 151, 192, 231, 5, 59, 111, 158, 202, 243, 5, 55, 103, 147, 187, 224, 5, 60, 113, 161, 206, 248, 4, 65, 122, 175,
+    224, 4, 67, 127, 182, 234,
+]
+let CAPS: [168]u8 = [
+    224, 224, 224, 224, 224, 224, 224, 224, 160, 160, 160, 160, 185, 185, 185, 178, 178, 168, 134, 61, 37, 224, 224, 224, 224,
+    224, 224, 224, 224, 240, 240, 240, 240, 207, 207, 207, 198, 198, 183, 144, 66, 40, 160, 160, 160, 160, 160, 160, 160, 160,
+    185, 185, 185, 185, 193, 193, 193, 183, 183, 172, 138, 64, 38, 240, 240, 240, 240, 240, 240, 240, 240, 207, 207, 207, 207,
+    204, 204, 204, 193, 193, 180, 143, 66, 40, 185, 185, 185, 185, 185, 185, 185, 185, 193, 193, 193, 193, 193, 193, 193, 183,
+    183, 172, 138, 65, 39, 207, 207, 207, 207, 207, 207, 207, 207, 204, 204, 204, 204, 201, 201, 201, 188, 188, 176, 141, 66,
+    40, 193, 193, 193, 193, 193, 193, 193, 193, 193, 193, 193, 193, 194, 194, 194, 184, 184, 173, 139, 65, 39, 204, 204, 204,
+    204, 204, 204, 204, 204, 201, 201, 201, 201, 198, 198, 198, 187, 187, 175, 140, 66, 40,
+]
+// How likely each step of loudness is, and how fast that falls: by length, whether it stands alone, and band.
+let LIKELY: [336]u8 = [
+    72, 127, 65, 129, 66, 128, 65, 128, 64, 128, 62, 128, 64, 128, 64, 128, 92, 78, 92, 79, 92, 78, 90, 79, 116, 41, 115, 40,
+    114, 40, 132, 26, 132, 26, 145, 17, 161, 12, 176, 10, 177, 11, 24, 179, 48, 138, 54, 135, 54, 132, 53, 134, 56, 133, 55,
+    132, 55, 132, 61, 114, 70, 96, 74, 88, 75, 88, 87, 74, 89, 66, 91, 67, 100, 59, 108, 50, 120, 40, 122, 37, 97, 43, 78, 50,
+    83, 78, 84, 81, 88, 75, 86, 74, 87, 71, 90, 73, 93, 74, 93, 74, 109, 40, 114, 36, 117, 34, 117, 34, 143, 17, 145, 18, 146,
+    19, 162, 12, 165, 10, 178, 7, 189, 6, 190, 8, 177, 9, 23, 178, 54, 115, 63, 102, 66, 98, 69, 99, 74, 89, 71, 91, 73, 91,
+    78, 89, 86, 80, 92, 66, 93, 64, 102, 59, 103, 60, 104, 60, 117, 52, 123, 44, 138, 35, 133, 31, 97, 38, 77, 45, 61, 90, 93,
+    60, 105, 42, 107, 41, 110, 45, 116, 38, 113, 38, 112, 38, 124, 26, 132, 27, 136, 19, 140, 20, 155, 14, 159, 16, 158, 18,
+    170, 13, 177, 10, 187, 8, 192, 6, 175, 9, 159, 10, 21, 178, 59, 110, 71, 86, 75, 85, 84, 83, 91, 66, 88, 73, 87, 72, 92,
+    75, 98, 72, 105, 58, 107, 54, 115, 52, 114, 55, 112, 56, 129, 51, 132, 40, 150, 33, 140, 29, 98, 35, 77, 42, 42, 121, 96,
+    66, 108, 43, 111, 40, 117, 44, 123, 32, 120, 36, 119, 33, 127, 33, 134, 34, 139, 21, 147, 23, 152, 20, 158, 25, 154, 26,
+    166, 21, 173, 16, 184, 13, 184, 10, 150, 13, 139, 15, 22, 178, 63, 114, 74, 82, 84, 83, 92, 82, 103, 62, 96, 72, 96, 67,
+    101, 73, 107, 72, 113, 55, 118, 52, 125, 52, 118, 52, 117, 55, 135, 49, 137, 39, 157, 32, 145, 29, 97, 33, 77, 40,
+]
+
+fn slope() -> [LAP]f32 {
+    var w: [LAP]f32 = [0.0; LAP]
+    loop i in 0..LAP {
+        let s = math.sin(0.5 * math.PI * (i as f64 + 0.5) / LAP as f64)
+        w[i] = math.sin(0.5 * math.PI * s * s) as f32
+    }
+    return w
+}
+/// With which a block rises, and the one before it falls.
+up let SLOPE: [LAP]f32 = slope()
+
+// ---------------------------------------------------------------------------
+// Pulses, counted
+
+// In how many ways can `k` pulses with signs lie in `n` places? `V(n, k) = U(n, k) + U(n, k + 1)`, and of `U` those are kept
+// that fit in 32 bits: row `n` from its `n`th on, as `U(n, k) = U(k, n)`.
+let ROWS: [16]i64 = [0, 176, 351, 525, 698, 870, 1041, 1131, 1178, 1207, 1226, 1240, 1248, 1254, 1257, 1257]
+fn counted() -> [1272]u32 {
+    var out: [1272]u32 = [0; 1272]
+    var row: [178]u64 = [0; 178]
+    row[0] = 1
+    loop n in 0..15 {
+        if n > 0 {
+            // `U(n, k) = U(n - 1, k) + U(n, k - 1) + U(n - 1, k - 1)`; what is too large is not looked at.
+            var (before, left) = (row[0], 0 as u64)
+            row[0] = 0
+            loop k in 1..178 {
+                let old = row[k]
+                left = math.min(old + left + before, 1 as u64 << 40)
+                before = old
+                row[k] = left
+            }
+        }
+        let end = if n < 14 { ROWS[n + 1] + n + 1 } else { 1272 }
+        loop i in ROWS[n] + n..end { out[i] = row[i - ROWS[n]] as u32 }
+    }
+    return out
+}
+let COUNTED: [1272]u32 = counted()
+fn counts(n: i64, k: i64) -> i64 { return if n < k { COUNTED[ROWS[n] + k] as i64 } else { COUNTED[ROWS[k] + n] as i64 } }
+
+// Which way of all those is number `x`? Gives back the sum of squares.
+fn laid(from: i64, pulses: i64, number: i64, out: ^i32) -> i64 {
+    var (n, k, x, i, sum) = (from, pulses, number, 0, 0)
+    loop n > 2 {
+        var v = 0
+        if k >= n {
+            let row = ^COUNTED[ROWS[n]]
+            let p = row[k + 1] as i64
+            let minus = x >= p
+            if minus { x -= p }
+            let was = k
+            if row[n] as i64 > x {
+                k = n - 1
+                loop COUNTED[ROWS[k] + n] as i64 > x { k -= 1 }
+                x -= COUNTED[ROWS[k] + n] as i64
+            } else {
+                loop row[k] as i64 > x { k -= 1 }
+                x -= row[k] as i64
+            }
+            v = if minus { k - was } else { was - k }
+        } else {
+            let (p, q) = (COUNTED[ROWS[k] + n] as i64, COUNTED[ROWS[k + 1] + n] as i64)
+            if p <= x && x < q { x -= p } else {
+                let minus = x >= q
+                if minus { x -= q }
+                let was = k
+                k -= 1
+                loop COUNTED[ROWS[k] + n] as i64 > x { k -= 1 }
+                x -= COUNTED[ROWS[k] + n] as i64
+                v = if minus { k - was } else { was - k }
+            }
+        }
+        out[i] = v as i32
+        sum += v * v
+        i += 1
+        n -= 1
+    }
+    let minus = x >= 2 * k + 1
+    if minus { x -= 2 * k + 1 }
+    let was = k
+    k = (x + 1) >> 1
+    if k > 0 { x -= 2 * k - 1 }
+    let v = if minus { k - was } else { was - k }
+    out[i] = v as i32
+    out[i + 1] = (if x > 0 { -k } else { k }) as i32
+    return sum + v * v + k * k
+}
+// The other way: which number is this?
+fn numbered(n: i64, y: ^i32) -> i64 {
+    var j = n - 1
+    var x = if y[j] < 0 { 1 } else { 0 }
+    var k = math.abs(y[j] as i64)
+    loop j > 0 {
+        j -= 1
+        x += counts(n - j, k)
+        k += math.abs(y[j] as i64)
+        if y[j] < 0 { x += counts(n - j, k + 1) }
+    }
+    return x
+}
+
+// ---------------------------------------------------------------------------
+// Rows
+
+fn eight(p: ^f32, i: i64) -> ^[8]f32 { return ^p[i] as ^[8]f32 }
+/// The sum of the products.
+up fn dot(a: ^f32, b: ^f32, n: i64) -> f32 {
+    // Two sums at once, as each addition waits for the one before.
+    var sum: [8]f32 = [0.0; 8]
+    var other: [8]f32 = [0.0; 8]
+    var i = 0
+    loop i + 16 <= n {
+        sum = sum + eight(a, i)[0] * eight(b, i)[0]
+        other = other + eight(a, i + 8)[0] * eight(b, i + 8)[0]
+        i += 16
+    }
+    sum = sum + other
+    if i + 8 <= n {
+        sum = sum + eight(a, i)[0] * eight(b, i)[0]
+        i += 8
+    }
+    var s = 0.0 as f32
+    loop k in 0..8 { s += sum[k] }
+    loop i < n {
+        s += a[i] * b[i]
+        i += 1
+    }
+    return s
+}
+fn turned(x: ^f32, n: i64, far: i64, c: f32, s: f32) {
+    loop i in 0..n - far {
+        let (a, b) = (x[i], x[i + far])
+        x[i + far] = c * b + s * a
+        x[i] = c * a - s * b
+    }
+    var i = n - 2 * far - 1
+    loop i >= 0 {
+        let (a, b) = (x[i], x[i + far])
+        x[i + far] = c * b + s * a
+        x[i] = c * a - s * b
+        i -= 1
+    }
+}
+// Few pulses in many places sound like whistles: they are smeared over their neighbours, and before writing the other way.
+fn spread(x: ^f32, long: i64, back: bool, blocks: i64, k: i64, how: i64) {
+    if 2 * k >= long || how == 0 { return }
+    let gain = long as f32 / (long + (20 - 5 * how) * k) as f32
+    let turn = 0.5 * gain * gain * 1.5707963
+    let (c, s) = (math.cos(turn as f64) as f32, math.sin(turn as f64) as f32)
+    var far = 0
+    if long >= 8 * blocks {
+        far = 1
+        loop (far * far + far) * blocks + (blocks >> 2) < long { far += 1 }
+    }
+    let n = long / blocks
+    loop i in 0..blocks {
+        let p = ^x[i * n]
+        if back {
+            if far > 0 { turned(p, n, far, s, c) }
+            turned(p, n, 1, c, s)
+        } else {
+            turned(p, n, 1, c, -s)
+            if far > 0 { turned(p, n, far, s, -c) }
+        }
+    }
+}
+/// Gives a row the length `gain`.
+up fn made_long(x: ^f32, n: i64, gain: f32) {
+    let g = gain / math.sqrt(dot(x, x, n) + 1.0e-15)
+    loop i in 0..n { x[i] *= g }
+}
+/// The sum and the difference of neighbours: finer in time and coarser in pitch, or the other way.
+up fn paired(x: ^f32, n: i64, beside: i64) {
+    loop i in 0..beside {
+        loop j in 0..n / 2 {
+            let (a, b) = (x[beside * 2 * j + i] * 0.70710678, x[beside * (2 * j + 1) + i] * 0.70710678)
+            x[beside * 2 * j + i] = a + b
+            x[beside * (2 * j + 1) + i] = a - b
+        }
+    }
+}
+let ORDER: [30]i64 = [1, 0, 3, 0, 2, 1, 7, 0, 4, 3, 6, 1, 5, 2, 15, 0, 8, 7, 12, 3, 11, 4, 14, 1, 9, 6, 13, 2, 10, 5]
+// Short blocks lie across each other; here one after the other, by their time or by how fast they swing.
+fn apart(x: ^f32, n: i64, blocks: i64, swing: bool, room: ^f32) {
+    loop i in 0..blocks {
+        let to = (if swing { ORDER[blocks - 2 + i] } else { i }) * n
+        loop j in 0..n { room[to + j] = x[j * blocks + i] }
+    }
+    mem.copy_bytes(x as ^u8, room as ^u8, n * blocks * 4)
+}
+fn across(x: ^f32, n: i64, blocks: i64, swing: bool, room: ^f32) {
+    loop i in 0..blocks {
+        let from = (if swing { ORDER[blocks - 2 + i] } else { i }) * n
+        loop j in 0..n { room[j * blocks + i] = x[from + j] }
+    }
+    mem.copy_bytes(x as ^u8, room as ^u8, n * blocks * 4)
+}
+
+// ---------------------------------------------------------------------------
+// Who gets how many bits
+
+up type Share = {
+    /// Of each band, in eighths of a bit: for its shape; bits for its loudness, a channel; and whether it comes last when some
+    /// are left.
+    shape: [BANDS]i64,
+    fine: [BANDS]i64,
+    late: [BANDS]bool,
+    /// From this one on none has any.
+    coded: i64,
+    /// From this one on both channels have one shape.
+    cross: i64,
+    /// Left and right stand for themselves, and not for middle and side.
+    dual: bool,
+    over: i64,
+}
+let CROSSES: [24]i64 = [0, 8, 13, 16, 19, 21, 23, 24, 26, 27, 28, 29, 30, 31, 32, 32, 33, 34, 34, 35, 36, 36, 37, 37]
+
+/// The most that each band can use, in eighths of a bit.
+up fn caps(lm: i64, channels: i64) -> [BANDS]i64 {
+    var out: [BANDS]i64 = [0; BANDS]
+    loop i in 0..BANDS {
+        let n = (EDGES[i + 1] - EDGES[i]) << lm
+        out[i] = (CAPS[BANDS * (2 * lm + channels - 1) + i] as i64 + 64) * channels * n >> 2
+    }
+    return out
+}
+
+/// Shares `total` eighths of a bit out among the bands: reads, or writes, which of the last ones go without. `more` is what the
+/// writer gave some of them. When writing, `s.cross` and `s.dual` are what is wished, `was` how many bands had bits last time,
+/// and `width` the last that has something in it.
+up fn share[W: bool](
+    c: *range.Coder, s: *Share, first: i64, end: i64, more: [BANDS]i64, cap: [BANDS]i64, trim: i64, bits: i64, channels: i64, lm: i64,
+    was: i64, width: i64
+) {
+    var total = math.max(bits, 0)
+    let stereo = channels - 1
+    let skip = if total >= 8 { 8 } else { 0 }
+    total -= skip
+    var (crossed, dualled) = (0, 0)
+    if channels == 2 {
+        crossed = CROSSES[end - first]
+        if crossed > total { crossed = 0 } else {
+            total -= crossed
+            dualled = if total >= 8 { 8 } else { 0 }
+            total -= dualled
+        }
+    }
+    var least: [BANDS]i64 = [0; BANDS]
+    var tilt: [BANDS]i64 = [0; BANDS]
+    loop j in first..end {
+        let n = EDGES[j + 1] - EDGES[j]
+        least[j] = math.max(channels << 3, (3 * n << lm << 3) >> 4)
+        tilt[j] = channels * n * (trim - 5 - lm) * (end - j - 1) * (1 << (lm + 3)) >> 6
+        if n << lm == 1 { tilt[j] -= channels << 3 }
+    }
+    // The two levels between which it lies.
+    var (lo, hi) = (1, 10)
+    loop lo <= hi {
+        let mid = (lo + hi) >> 1
+        var (done, sum) = (false, 0)
+        var j = end
+        loop j > first {
+            j -= 1
+            var x = channels * (EDGES[j + 1] - EDGES[j]) * ALLOCATION[mid * BANDS + j] as i64 << lm >> 2
+            if x > 0 { x = math.max(0, x + tilt[j]) }
+            x += more[j]
+            if x >= least[j] || done {
+                done = true
+                sum += math.min(x, cap[j])
+            } else if x >= channels << 3 { sum += channels << 3 }
+        }
+        if sum > total { hi = mid - 1 } else { lo = mid + 1 }
+    }
+    hi = lo
+    lo -= 1
+    var from: [BANDS]i64 = [0; BANDS]
+    var rise: [BANDS]i64 = [0; BANDS]
+    var skip_from = first
+    loop j in first..end {
+        let n = EDGES[j + 1] - EDGES[j]
+        var a = channels * n * ALLOCATION[lo * BANDS + j] as i64 << lm >> 2
+        var b = if hi >= 11 { cap[j] } else { channels * n * ALLOCATION[hi * BANDS + j] as i64 << lm >> 2 }
+        if a > 0 { a = math.max(0, a + tilt[j]) }
+        if b > 0 { b = math.max(0, b + tilt[j]) }
+        if lo > 0 { a += more[j] }
+        b += more[j]
+        if more[j] > 0 { skip_from = j }
+        from[j] = a
+        rise[j] = math.max(0, b - a)
+    }
+    // And how far between them, in 64ths.
+    let floor = channels << 3
+    lo = 0
+    hi = 64
+    loop i in 0..6 {
+        let mid = (lo + hi) >> 1
+        var (done, sum) = (false, 0)
+        var j = end
+        loop j > first {
+            j -= 1
+            let x = from[j] + (mid * rise[j] >> 6)
+            if x >= least[j] || done {
+                done = true
+                sum += math.min(x, cap[j])
+            } else if x >= floor { sum += floor }
+        }
+        if sum > total { hi = mid } else { lo = mid }
+    }
+    var (sum, done) = (0, false)
+    var j = end
+    loop j > first {
+        j -= 1
+        var x = from[j] + (lo * rise[j] >> 6)
+        if x < least[j] && !done { x = if x >= floor { floor } else { 0 } } else { done = true }
+        x = math.min(x, cap[j])
+        s.shape[j] = x
+        sum += x
+    }
+    // The last ones may go without.
+    var coded = end
+    loop {
+        j = coded - 1
+        if j <= skip_from {
+            total += skip
+            break
+        }
+        let wide = EDGES[coded] - EDGES[first]
+        let each = (total - sum) / wide
+        let rest = math.max(total - sum - wide * each - (EDGES[j] - EDGES[first]), 0)
+        let width_of = EDGES[coded] - EDGES[j]
+        var x = s.shape[j] + each * width_of + rest
+        if x >= math.max(least[j], floor + 8) {
+            if W {
+                let deep = if coded > 17 { if j < was { 7 } else { 9 } } else { 0 }
+                let stay = coded <= first + 2 || (x > (deep * width_of << lm << 3) >> 4 && j <= width)
+                c.put_bit(stay, 1)
+                if stay { break }
+            } else if c.bit(1) { break }
+            sum += 8
+            x -= 8
+        }
+        sum -= s.shape[j] + crossed
+        if crossed > 0 { crossed = CROSSES[j - first] }
+        sum += crossed
+        if x >= floor {
+            sum += floor
+            s.shape[j] = floor
+        } else { s.shape[j] = 0 }
+        coded -= 1
+    }
+    s.coded = coded
+    if crossed > 0 {
+        if W {
+            s.cross = math.min(s.cross, coded)
+            c.put_among(s.cross - first, coded + 1 - first)
+        } else { s.cross = first + c.among(coded + 1 - first) }
+    } else { s.cross = 0 }
+    if s.cross <= first {
+        total += dualled
+        dualled = 0
+    }
+    if dualled > 0 { if W { c.put_bit(s.dual, 1) } else { s.dual = c.bit(1) } } else { s.dual = false }
+    // What is left goes to all alike.
+    var left = total - sum
+    let each = left / (EDGES[coded] - EDGES[first])
+    left -= (EDGES[coded] - EDGES[first]) * each
+    loop i in first..coded { s.shape[i] += each * (EDGES[i + 1] - EDGES[i]) }
+    loop i in first..coded {
+        let x = math.min(left, EDGES[i + 1] - EDGES[i])
+        s.shape[i] += x
+        left -= x
+    }
+    // And of each band's part, some for how loud it is.
+    var over = 0
+    loop i in first..coded {
+        let n = (EDGES[i + 1] - EDGES[i]) << lm
+        let x = s.shape[i] + over
+        var excess = 0
+        if n > 1 {
+            excess = math.max(x - cap[i], 0)
+            s.shape[i] = x - excess
+            let den = channels * n + (if channels == 2 && n > 2 && !s.dual && i < s.cross { 1 } else { 0 })
+            let deep = den * (DEEP[i] + (lm << 3))
+            var offset = (deep >> 1) - den * 21
+            if n == 2 { offset += den << 3 >> 2 }
+            if s.shape[i] + offset < den * 2 << 3 { offset += deep >> 2 } else if s.shape[i] + offset < den * 3 << 3 { offset += deep >> 3 }
+            var f = math.max(0, s.shape[i] + offset + (den << 2)) / den >> 3
+            if channels * f > s.shape[i] >> 3 { f = s.shape[i] >> stereo >> 3 }
+            f = math.min(f, 8)
+            s.fine[i] = f
+            s.late[i] = f * (den << 3) >= s.shape[i] + offset
+            s.shape[i] -= channels * f << 3
+        } else {
+            excess = math.max(0, x - (channels << 3))
+            s.shape[i] = x - excess
+            s.fine[i] = 0
+            s.late[i] = true
+        }
+        if excess > 0 {
+            let f = math.min(excess >> (stereo + 3), 8 - s.fine[i])
+            s.fine[i] += f
+            s.late[i] = f * channels << 3 >= excess - over
+            excess -= f * channels << 3
+        }
+        over = excess
+    }
+    s.over = over
+    loop i in coded..end {
+        s.fine[i] = s.shape[i] >> stereo >> 3
+        s.shape[i] = 0
+        s.late[i] = s.fine[i] < 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The shapes of the bands
+
+fn rounded(a: i64, b: i64) -> i64 { return (16384 + a * b) >> 15 }
+// Of an angle where 16384 is a right one: these must be the same to the last bit at both ends.
+fn cosine_of(x: i64) -> i64 {
+    let y = (4096 + x * x) >> 13
+    return 1 + (32767 - y) + rounded(y, -7651 + rounded(y, 8277 + rounded(-626, y)))
+}
+fn slant(side: i64, middle: i64) -> i64 {
+    let (a, b) = (range.wide(middle), range.wide(side))
+    let (c, s) = (middle << (15 - a), side << (15 - b))
+    return (b - a) * 2048 + rounded(s, rounded(s, -2597) + 7932) - rounded(c, rounded(c, -2597) + 7932)
+}
+let EIGHTS: [8]i64 = [16384, 17866, 19483, 21247, 23170, 25267, 27554, 30048]
+// In how many steps an angle is told.
+fn steps(n: i64, bits: i64, offset: i64, cap: i64, stereo: bool) -> i64 {
+    let m = if stereo && n == 2 { 2 * n - 2 } else { 2 * n - 1 }
+    let q = math.min(math.min(bits - cap - 32, (bits + m * offset) / m), 64)
+    return if q < 4 { 1 } else { ((EIGHTS[q & 7] >> (14 - (q >> 3))) + 1) >> 1 << 1 }
+}
+fn pulses(i: i64) -> i64 { return if i < 8 { i } else { (8 + (i & 7)) << ((i >> 3) - 1) } }
+fn random(seed: u32) -> u32 { return 1664525 *% seed +% 1013904223 }
+
+/// What goes through all bands of a frame.
+up type Bands = {
+    c: *range.Coder,
+    seed: u32,
+    /// Mono comes out: a side with its sign turned would only be lost.
+    plain: bool,
+    band: i64,
+    cross: i64,
+    how: i64,
+    change: i64,
+    left: i64,
+    // Writing: how loud the bands are, whether the shapes are wanted as the reader will have them, which way angles are
+    // rounded, and that a split is not to be so by little.
+    loud: ^f32,
+    again: bool,
+    way: i64,
+    careful: bool,
+    room: [176]f32,
+    faint: [176]f32,
+    laid: [184]i32,
+    near: [3][184]f32,
+    norm: [2][624]f32,
+}
+type Split = { turned: bool, middle: i64, side: i64, slant: i64, angle: i64, took: i64, bits: i64, fill: i64 }
+
+// The angle between two rows, with 16384 for a right one.
+fn angle_of(x: ^f32, y: ^f32, n: i64, stereo: bool) -> i64 {
+    var (m, s) = (1.0e-15 as f32, 1.0e-15 as f32)
+    if stereo {
+        loop i in 0..n {
+            let (a, b) = (x[i] + y[i], x[i] - y[i])
+            m += a * a
+            s += b * b
+        }
+    } else {
+        m += dot(x, x, n)
+        s += dot(y, y, n)
+    }
+    return math.floor(0.5 + 16384.0 * 0.63662 * math.atan2(math.sqrt(s), math.sqrt(m))) as i64
+}
+// One row for both channels, by how loud each is.
+fn melted(b: *Bands, x: ^f32, y: ^f32, n: i64) {
+    let (l, r) = (b.loud[b.band], b.loud[b.band + BANDS])
+    let norm = 1.0e-15 + math.sqrt(1.0e-15 + l * l + r * r)
+    let (p, q) = (l / norm, r / norm)
+    loop i in 0..n { x[i] = p * x[i] + q * y[i] }
+}
+// How far from the first half to the second, or from the middle to the side. In `s`: the bits there are and which blocks have
+// something in them, both of which it changes.
+fn angle[W: bool](b: *Bands, s: *Split, x: ^f32, y: ^f32, n: i64, blocks: i64, were: i64, lm: i64, stereo: bool) {
+    let c = b.c
+    let cap = DEEP[b.band] + (lm << 3)
+    let offset = (cap >> 1) - (if stereo && n == 2 { 16 } else { 4 })
+    let q = if stereo && b.band >= b.cross { 1 } else { steps(n, s.bits, offset, cap, stereo) }
+    var (t, over) = (0, false)
+    if W { t = angle_of(x, y, n, stereo) }
+    let before = c.tell_eighths()
+    if q > 1 {
+        let half = q >> 1
+        if W {
+            if !stereo || b.way == 0 {
+                t = (t * q + 8192) >> 14
+                if !stereo && b.careful && t > 0 && t < q {
+                    // Where one side would get no bits it is noise: better nothing at all.
+                    let whole = t * 16384 / q
+                    let far = rounded((n - 1) << 7, slant(cosine_of(16384 - whole), cosine_of(whole)))
+                    if far > s.bits { t = q } else if far < -s.bits { t = 0 }
+                }
+            } else {
+                let lean = if t > 8192 { 32767 / q } else { -32767 / q }
+                t = math.clamp((t * q + lean) >> 14, 0, q - 1) + (if b.way < 0 { 0 } else { 1 })
+            }
+        }
+        if stereo && n > 2 {
+            // Up to the middle three times as likely.
+            let (edge, total) = (3 * (half + 1), 3 * (half + 1) + half)
+            if !W {
+                let f = c.find(total)
+                t = if f < edge { f / 3 } else { half + 1 + f - edge }
+            }
+            let from = if t <= half { 3 * t } else { t - 1 - half + edge }
+            let to = if t <= half { 3 * t + 3 } else { t - half + edge }
+            if W { c.put(from, to, total) } else { c.took(from, to, total) }
+        } else if were > 1 || stereo {
+            if W { c.put_among(t, q + 1) } else { t = c.among(q + 1) }
+        } else {
+            // The nearer to the middle the likelier.
+            let total = (half + 1) * (half + 1)
+            if !W {
+                let f = c.find(total)
+                t = if f < half * (half + 1) >> 1 { (math.sqrt((8 * f + 1) as f64) as i64 - 1) >> 1 } else {
+                    (2 * (q + 1) - math.sqrt((8 * (total - f - 1) + 1) as f64) as i64) >> 1
+                }
+            }
+            let size = if t <= half { t + 1 } else { q + 1 - t }
+            let from = if t <= half { t * (t + 1) >> 1 } else { total - ((q + 1 - t) * (q + 2 - t) >> 1) }
+            if W { c.put(from, from + size, total) } else { c.took(from, from + size, total) }
+        }
+        t = t * 16384 / q
+        if W && stereo {
+            if t == 0 { melted(b, x, y, n) } else {
+                loop i in 0..n {
+                    let (l, r) = (0.70710678 * x[i], 0.70710678 * y[i])
+                    x[i] = l + r
+                    y[i] = r - l
+                }
+            }
+        }
+    } else if stereo {
+        if W {
+            over = t > 8192 && !b.plain
+            if over { loop i in 0..n { y[i] = -y[i] } }
+            melted(b, x, y, n)
+        }
+        if s.bits > 16 && b.left > 16 { if W { c.put_bit(over, 2) } else { over = c.bit(2) } } else { over = false }
+        if b.plain { over = false }
+        t = 0
+    }
+    s.took = c.tell_eighths() - before
+    s.bits -= s.took
+    s.turned = over
+    s.angle = t
+    let all = (1 << blocks) - 1
+    if t == 0 {
+        s.middle = 32767
+        s.side = 0
+        s.fill &= all
+        s.slant = -16384
+    } else if t == 16384 {
+        s.middle = 0
+        s.side = 32767
+        s.fill &= all << blocks
+        s.slant = 16384
+    } else {
+        s.middle = cosine_of(t)
+        s.side = cosine_of(16384 - t)
+        s.slant = rounded((n - 1) << 7, slant(s.side, s.middle))
+    }
+}
+
+// Puts `k` pulses where they are nearest to `x`, which has no signs afterwards. Gives back the sum of squares.
+fn search(b: *Bands, x: ^f32, out: ^i32, k: i64, n: i64) -> i64 {
+    let (pad, y, minus) = (^b.near[0][0], ^b.near[1][0], ^b.near[2][0])
+    loop i in 0..n {
+        minus[i] = x[i]
+        x[i] = math.abs(x[i])
+        pad[i] = x[i]
+        y[i] = 0.0
+        out[i] = 0
+    }
+    // Whole rows of eight, with places that nothing goes to.
+    let wide = (n + 7) & -8
+    loop i in n..wide {
+        pad[i] = -1.0e15
+        y[i] = 0.0
+    }
+    var (xy, yy, left) = (0.0 as f32, 0.0 as f32, k)
+    if k > n >> 1 {
+        var sum = 0.0 as f32
+        loop i in 0..n { sum += x[i] }
+        if !(sum > 1.0e-15 && sum < 64.0) {
+            pad[0] = 1.0
+            loop i in 1..n { pad[i] = 0.0 }
+            sum = 1.0
+        }
+        let by = (k as f32 + 0.8) / sum
+        loop i in 0..n {
+            let v = math.floor(by * pad[i])
+            out[i] = v as i32
+            yy += v * v
+            xy += pad[i] * v
+            y[i] = 2.0 * v
+            left -= v as i64
+        }
+    }
+    if left > n + 3 {
+        // Only for a row that is no sound.
+        let v = left as f32
+        yy += v * v + v * y[0]
+        out[0] += left as i32
+        left = 0
+    }
+    loop _ in 0..left {
+        yy += 1.0
+        // The largest of `(xy + x)^2 / (yy + y)`, eight at a time and then among those.
+        var best: [8]f32 = [-1.0; 8]
+        var where: [8]f32 = [0.0; 8]
+        var at: [8]f32 = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
+        var i = 0
+        loop i < wide {
+            let a = eight(pad, i)[0] + xy
+            // Below nought is what no place has.
+            let v = a * math.abs(a) / (eight(y, i)[0] + yy)
+            let more = math.gt(v, best)
+            best = math.select(more, v, best)
+            where = math.select(more, at, where)
+            at = at + 8.0
+            i += 8
+        }
+        var j = 0
+        loop q in 1..8 { if best[q] > best[j] { j = q } }
+        let p = where[j] as i64
+        xy += pad[p]
+        yy += y[p]
+        y[p] += 2.0
+        out[p] += 1
+    }
+    loop i in 0..n { if minus[i] < 0.0 { out[i] = -out[i] } }
+    return yy as i64
+}
+
+// A row by its pulses. Gives back which of the blocks have any.
+fn pulsed[W: bool](b: *Bands, x: ^f32, n: i64, k: i64, blocks: i64, gain: f32) -> i64 {
+    let c = b.c
+    let y = ^b.laid[0]
+    var sum = 0
+    let ways = counts(n, k) + counts(n, k + 1)
+    if W {
+        spread(x, n, false, blocks, k, b.how)
+        sum = search(b, x, y, k, n)
+        c.put_among(numbered(n, y), ways)
+    } else { sum = laid(n, k, c.among(ways), y) }
+    if !W || b.again {
+        let g = gain / math.sqrt(sum as f32)
+        loop i in 0..n { x[i] = g * y[i] as f32 }
+        spread(x, n, true, blocks, k, b.how)
+    }
+    if blocks <= 1 { return 1 }
+    var mask = 0
+    let each = n / blocks
+    loop i in 0..blocks {
+        var any = 0 as i32
+        loop j in 0..each { any |= y[i * each + j] }
+        if any != 0 { mask |= 1 << i }
+    }
+    return mask
+}
+
+let NONE = 0 as ^f32
+
+// Halves a row until its bits are few enough for one number.
+fn part[W: bool](b: *Bands, x: ^f32, size: i64, budget: i64, were: i64, low: ^f32, depth: i64, gain: f32, filled: i64) -> i64 {
+    let table = ^CACHE[CACHE_AT[(depth + 1) * BANDS + b.band] as i64]
+    let most = table[0] as i64
+    if depth >= 0 && budget > table[most] as i64 + 12 && size > 2 {
+        let n = size >> 1
+        let y = ^x[n]
+        let lm = depth - 1
+        let blocks = (were + 1) >> 1
+        var s = Split { turned: false, middle: 0, side: 0, slant: 0, angle: 0, took: 0, bits: budget, fill: if were == 1 { filled & 1 | filled << 1 } else { filled } }
+        angle[W](b, &s, x, y, n, blocks, were, lm, false)
+        let (m, r) = (s.middle as f32 / 32768.0, s.side as f32 / 32768.0)
+        var far = s.slant
+        // Of two times one hides the other, the later one more.
+        if were > 1 && (s.angle & 0x3fff) != 0 {
+            far = if s.angle > 8192 { far - (far >> (4 - lm)) } else { math.min(0, far + (n << 3 >> (5 - lm))) }
+        }
+        var first = math.max(0, math.min(s.bits, (s.bits - far) / 2))
+        var second = s.bits - first
+        b.left -= s.took
+        let next = if low != NONE { ^low[n] } else { NONE }
+        let before = b.left
+        // What the richer one does not use the other gets.
+        if first >= second {
+            var mask = part[W](b, x, n, first, blocks, low, lm, gain * m, s.fill)
+            let spare = first - (before - b.left)
+            if spare > 24 && s.angle != 0 { second += spare - 24 }
+            mask |= part[W](b, y, n, second, blocks, next, lm, gain * r, s.fill >> blocks) << (were >> 1)
+            return mask
+        }
+        var mask = part[W](b, y, n, second, blocks, next, lm, gain * r, s.fill >> blocks) << (were >> 1)
+        let spare = second - (before - b.left)
+        if spare > 24 && s.angle != 16384 { first += spare - 24 }
+        mask |= part[W](b, x, n, first, blocks, low, lm, gain * m, s.fill)
+        return mask
+    }
+    // How many pulses these bits are nearest to.
+    var (lo, hi) = (0, most)
+    let want = budget - 1
+    loop _ in 0..6 {
+        let mid = (lo + hi + 1) >> 1
+        if table[mid] as i64 >= want { hi = mid } else { lo = mid }
+    }
+    var q = if want - (if lo == 0 { -1 } else { table[lo] as i64 }) <= table[hi] as i64 - want { lo } else { hi }
+    var cost = if q == 0 { 0 } else { table[q] as i64 + 1 }
+    b.left -= cost
+    loop b.left < 0 && q > 0 {
+        b.left += cost
+        q -= 1
+        cost = if q == 0 { 0 } else { table[q] as i64 + 1 }
+        b.left -= cost
+    }
+    if q > 0 { return pulsed[W](b, x, size, pulses(q), were, gain) }
+    if W && !b.again { return 0 }
+    // Without any: a lower band again, or noise.
+    let all = (1 << were) - 1
+    let fill = filled & all
+    if fill == 0 {
+        mem.zero_bytes(x as ^u8, size * 4)
+        return 0
+    }
+    var seed = b.seed
+    if low == NONE {
+        loop i in 0..size {
+            seed = random(seed)
+            x[i] = (seed as i32 >> 20) as f32
+        }
+    } else {
+        loop i in 0..size {
+            seed = random(seed)
+            x[i] = low[i] + (if (seed & 0x8000) != 0 { 0.00390625 as f32 } else { -0.00390625 })
+        }
+    }
+    b.seed = seed
+    made_long(x, size, gain)
+    return if low == NONE { all } else { fill }
+}
+
+// One line: only its sign.
+fn single[W: bool](b: *Bands, x: ^f32, y: ^f32, out: ^f32) -> i64 {
+    loop i in 0..(if y != NONE { 2 } else { 1 }) {
+        let p = if i == 0 { x } else { y }
+        var minus = false
+        if b.left >= 8 {
+            if W {
+                minus = p[0] < 0.0
+                b.c.put_raw(if minus { 1 } else { 0 }, 1)
+            } else { minus = b.c.raw(1) == 1 }
+            b.left -= 8
+        }
+        if !W || b.again { p[0] = if minus { -1.0 as f32 } else { 1.0 } }
+    }
+    if out != NONE { out[0] = x[0] }
+    return 1
+}
+
+let JOINED: [16]i64 = [0, 1, 1, 1, 2, 3, 3, 3, 2, 3, 3, 3, 2, 3, 3, 3]
+let PARTED: [16]i64 = [0x00, 0x03, 0x0C, 0x0F, 0x30, 0x33, 0x3C, 0x3F, 0xC0, 0xC3, 0xCC, 0xCF, 0xF0, 0xF3, 0xFC, 0xFF]
+
+// A band of one channel, finer in time or in pitch if that was chosen.
+fn band[W: bool](b: *Bands, x: ^f32, n: i64, bits: i64, were: i64, from: ^f32, lm: i64, out: ^f32, gain: f32, filled: i64) -> i64 {
+    if n == 1 { return single[W](b, x, NONE, out) }
+    var (blocks, each, fill, low, change) = (were, n / were, filled, from, b.change)
+    let long = were == 1
+    let joins = math.max(change, 0)
+    if low != NONE && (joins > 0 || (each % 2 == 0 && change < 0) || were > 1) {
+        mem.copy_bytes(^b.faint[0] as ^u8, low as ^u8, n * 4)
+        low = ^b.faint[0]
+    }
+    loop k in 0..joins {
+        if W { paired(x, n >> k, 1 << k) }
+        if low != NONE { paired(low, n >> k, 1 << k) }
+        fill = JOINED[fill & 15] | JOINED[fill >> 4 & 15] << 2
+    }
+    blocks >>= joins
+    each <<= joins
+    var parts = 0
+    loop each % 2 == 0 && change < 0 {
+        if W { paired(x, each, blocks) }
+        if low != NONE { paired(low, each, blocks) }
+        fill |= fill << blocks
+        blocks <<= 1
+        each >>= 1
+        parts += 1
+        change += 1
+    }
+    if blocks > 1 {
+        if W { apart(x, each >> joins, blocks << joins, long, ^b.room[0]) }
+        if low != NONE { apart(low, each >> joins, blocks << joins, long, ^b.room[0]) }
+    }
+    var mask = part[W](b, x, n, bits, blocks, low, lm, gain, fill)
+    if W && !b.again { return mask }
+    if blocks > 1 { across(x, each >> joins, blocks << joins, long, ^b.room[0]) }
+    loop _ in 0..parts {
+        blocks >>= 1
+        each <<= 1
+        mask |= mask >> blocks
+        paired(x, each, blocks)
+    }
+    loop k in 0..joins {
+        mask = PARTED[mask & 15]
+        paired(x, n >> k, 1 << k)
+    }
+    blocks <<= joins
+    if out != NONE {
+        let g = math.sqrt(n as f32)
+        loop i in 0..n { out[i] = g * x[i] }
+    }
+    return mask & (1 << blocks) - 1
+}
+
+// A band of both channels, by their middle and side.
+fn both[W: bool](b: *Bands, x: ^f32, y: ^f32, n: i64, bits: i64, blocks: i64, low: ^f32, lm: i64, out: ^f32, filled: i64) -> i64 {
+    if n == 1 { return single[W](b, x, y, out) }
+    var s = Split { turned: false, middle: 0, side: 0, slant: 0, angle: 0, took: 0, bits, fill: filled }
+    angle[W](b, &s, x, y, n, blocks, blocks, lm, true)
+    let (m, r) = (s.middle as f32 / 32768.0, s.side as f32 / 32768.0)
+    var mask = 0
+    let again = !W || b.again
+    if n == 2 {
+        // The side stands across the middle: a sign says which way.
+        let second = if s.angle != 0 && s.angle != 16384 { 8 } else { 0 }
+        let (p, q) = if s.angle > 8192 { (y, x) } else { (x, y) }
+        b.left -= s.took + second
+        var minus = false
+        if second > 0 {
+            if W {
+                minus = p[0] * q[1] - p[1] * q[0] < 0.0
+                b.c.put_raw(if minus { 1 } else { 0 }, 1)
+            } else { minus = b.c.raw(1) == 1 }
+        }
+        mask = band[W](b, p, n, s.bits - second, blocks, low, lm, out, 1.0, filled)
+        let sign = if minus { -1.0 as f32 } else { 1.0 }
+        q[0] = -sign * p[1]
+        q[1] = sign * p[0]
+        if again {
+            loop i in 0..2 {
+                let (u, v) = (m * x[i], r * y[i])
+                x[i] = u - v
+                y[i] = u + v
+            }
+        }
+    } else {
+        var first = math.max(0, math.min(s.bits, (s.bits - s.slant) / 2))
+        var second = s.bits - first
+        b.left -= s.took
+        let before = b.left
+        if first >= second {
+            mask = band[W](b, x, n, first, blocks, low, lm, out, 1.0, s.fill)
+            let spare = first - (before - b.left)
+            if spare > 24 && s.angle != 0 { second += spare - 24 }
+            mask |= band[W](b, y, n, second, blocks, NONE, lm, NONE, r, s.fill >> blocks)
+        } else {
+            mask = band[W](b, y, n, second, blocks, NONE, lm, NONE, r, s.fill >> blocks)
+            let spare = second - (before - b.left)
+            if spare > 24 && s.angle != 16384 { first += spare - 24 }
+            mask |= band[W](b, x, n, first, blocks, low, lm, out, 1.0, s.fill)
+        }
+        if again {
+            let (cross, side) = (m * dot(y, x, n), dot(y, y, n))
+            let (l, g) = (m * m + side - 2.0 * cross, m * m + side + 2.0 * cross)
+            if g < 6.0e-4 || l < 6.0e-4 { mem.copy_bytes(y as ^u8, x as ^u8, n * 4) } else {
+                let (p, q) = (1.0 / math.sqrt(l), 1.0 / math.sqrt(g))
+                loop i in 0..n {
+                    let (u, v) = (m * x[i], y[i])
+                    x[i] = p * (u - v)
+                    y[i] = q * (u + v)
+                }
+            }
+        }
+    }
+    if again && s.turned { loop i in 0..n { y[i] = -y[i] } }
+    return mask
+}
+
+/// What `bands` is told of a frame.
+up type Plan = { first: i64, end: i64, lm: i64, short: bool, how: i64, change: [BANDS]i64, total: i64, seed: u32, plain: bool }
+
+// Two bands of a voice's upper half are not enough to copy from: some of the first goes twice.
+fn doubled(b: *Bands, first: i64, lm: i64, dual: bool) {
+    let n = (EDGES[first + 1] - EDGES[first]) << lm
+    let m = (EDGES[first + 2] - EDGES[first + 1]) << lm
+    loop c in 0..(if dual { 2 } else { 1 }) { mem.move_bytes(^b.norm[c][n] as ^u8, ^b.norm[c][2 * n - m] as ^u8, (m - n) * 4) }
+}
+
+// Writes a band with its angle rounded down and up, and keeps what is nearer.
+fn tried(b: *Bands, x: ^f32, y: ^f32, n: i64, bits: i64, blocks: i64, low: ^f32, lm: i64, out: ^f32, fill: i64, second: bool, first: i64) -> i64 {
+    let c = b.c
+    var rows: [6][176]f32 = [[0.0; 176]; 6]
+    var bytes: [1280]u8 = [0; 1280]
+    let size = n * 4
+    let (l, r) = (b.loud[b.band], b.loud[b.band + BANDS])
+    let (wl, wr) = (l + math.min(l, r) / 3.0, r + math.min(l, r) / 3.0)
+    let (was, seed, left) = (c.*, b.seed, b.left)
+    mem.copy_bytes(^rows[0][0] as ^u8, x as ^u8, size)
+    mem.copy_bytes(^rows[1][0] as ^u8, y as ^u8, size)
+    b.way = -1
+    let mask = both[true](b, x, y, n, bits, blocks, low, lm, out, fill)
+    let near = wl * dot(^rows[0][0], x, n) + wr * dot(^rows[1][0], y, n)
+    let (then, then_seed, then_left) = (c.*, b.seed, b.left)
+    mem.copy_bytes(^rows[2][0] as ^u8, x as ^u8, size)
+    mem.copy_bytes(^rows[3][0] as ^u8, y as ^u8, size)
+    if out != NONE { mem.copy_bytes(^rows[4][0] as ^u8, out as ^u8, size) }
+    let long = was.size - was.front
+    mem.copy_bytes(^bytes[0], ^c.p[was.front], long)
+    c.* = was
+    b.seed = seed
+    b.left = left
+    mem.copy_bytes(x as ^u8, ^rows[0][0] as ^u8, size)
+    mem.copy_bytes(y as ^u8, ^rows[1][0] as ^u8, size)
+    if second { doubled(b, first, lm, false) }
+    b.way = 1
+    let other = both[true](b, x, y, n, bits, blocks, low, lm, out, fill)
+    let next = wl * dot(^rows[0][0], x, n) + wr * dot(^rows[1][0], y, n)
+    b.way = 0
+    if near < next { return other }
+    c.* = then
+    b.seed = then_seed
+    b.left = then_left
+    mem.copy_bytes(x as ^u8, ^rows[2][0] as ^u8, size)
+    mem.copy_bytes(y as ^u8, ^rows[3][0] as ^u8, size)
+    if out != NONE { mem.copy_bytes(out as ^u8, ^rows[4][0] as ^u8, size) }
+    mem.copy_bytes(^c.p[was.front], ^bytes[0], long)
+    return mask
+}
+/// The shapes of all bands, each of length 1, from or to `x`, and `y` for a second channel. `masks` says of each which of its
+/// blocks have something in them. Writing, `loud` is how loud each band is, and with `careful` it is tried which way angles
+/// are better rounded.
+up fn bands[W: bool](b: *Bands, p: *Plan, s: *Share, x: ^f32, y: ^f32, masks: ^[2]i64, loud: ^f32, careful: bool) {
+    let c = b.c
+    let (lm, first) = (p.lm, p.first)
+    let blocks = if p.short { 1 << lm } else { 1 }
+    let base = EDGES[first] << lm
+    let try_both = W && careful && y != NONE && !s.dual
+    b.seed = p.seed
+    b.plain = p.plain
+    b.cross = s.cross
+    b.how = p.how
+    b.loud = loud
+    b.again = try_both
+    b.way = 0
+    b.careful = blocks > 1
+    var (balance, from, fresh, dual) = (s.over, 0, true, s.dual)
+    loop i in first..p.end {
+        let last = i == p.end - 1
+        let at = EDGES[i] << lm
+        let n = (EDGES[i + 1] - EDGES[i]) << lm
+        let (u, v) = (^x[at], if y != NONE { ^y[at] } else { NONE })
+        b.band = i
+        b.change = p.change[i]
+        let told = c.tell_eighths()
+        if i != first { balance -= told }
+        let left = p.total - told - 1
+        b.left = left
+        var bits = 0
+        if i < s.coded { bits = math.clamp(math.min(left + 1, s.shape[i] + balance / math.min(3, s.coded - i)), 0, 16383) }
+        // Which bands a band without bits is copied from.
+        if (!W || b.again) && (at - n >= base || i == first + 1) && (fresh || from == 0) { from = i }
+        if i == first + 1 { doubled(b, first, lm, dual) }
+        var (low, mask, side) = (-1, (1 << blocks) - 1, (1 << blocks) - 1)
+        if from != 0 && (p.how != 3 || blocks > 1 || p.change[i] < 0) {
+            low = math.max(0, (EDGES[from] << lm) - base - n)
+            var j = from - 1
+            loop EDGES[j] << lm > low + base { j -= 1 }
+            mask = 0
+            side = 0
+            loop {
+                mask |= masks[j][0]
+                side |= masks[j][1]
+                j += 1
+                if j >= from && (j >= i || EDGES[j] << lm >= low + base + n) { break }
+            }
+        }
+        if dual && i == s.cross {
+            dual = false
+            if !W || b.again { loop j in 0..at - base { b.norm[0][j] = 0.5 * (b.norm[0][j] + b.norm[1][j]) } }
+        }
+        let source = if low >= 0 { ^b.norm[0][low] } else { NONE }
+        let out = if last { NONE } else { ^b.norm[0][at - base] }
+        if dual {
+            let other = if low >= 0 { ^b.norm[1][low] } else { NONE }
+            mask = band[W](b, u, n, bits / 2, blocks, source, lm, out, 1.0, mask)
+            side = band[W](b, v, n, bits / 2, blocks, other, lm, if last { NONE } else { ^b.norm[1][at - base] }, 1.0, side)
+        } else {
+            if v == NONE { mask = band[W](b, u, n, bits, blocks, source, lm, out, 1.0, mask | side) } else if W && try_both && i < s.cross {
+                mask = tried(b, u, v, n, bits, blocks, source, lm, out, mask | side, i == first + 1, first)
+            } else { mask = both[W](b, u, v, n, bits, blocks, source, lm, out, mask | side) }
+            side = mask
+        }
+        masks[i] = [mask, side]
+        balance += s.shape[i] + told
+        fresh = bits > n << 3
+        b.careful = false
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// How loud the bands are
+
+/// Of both channels, in powers of two and less the `MEANS`.
+up type Loud = [2][BANDS]f32
+/// How much of the last block's is expected again, and how much of the band's below, by length.
+up let AGAIN: [4]f32 = [0.8984375, 0.796875, 0.6484375, 0.5]
+up let BELOW: [4]f32 = [0.920013427734375, 0.67999267578125, 0.3699951171875, 0.20001220703125]
+up let BELOW_ALONE: f32 = 0.149993896484375
+up let FEW: [3]u8 = [2, 1, 0]
+
+fn after(first: i64, fall: i64) -> i64 { return (32768 - 32 - first) * (16384 - fall) >> 15 }
+/// The odds of a step: that it is none, and how fast larger ones get rarer.
+up fn odds(lm: i64, alone: bool, i: i64) -> (i64, i64) {
+    let p = ^LIKELY[(lm * 2 + (if alone { 1 } else { 0 })) * 42 + 2 * math.min(i, 20)]
+    return (p[0] as i64 << 7, p[1] as i64 << 6)
+}
+// A whole number of which small ones are likely.
+fn stepped(c: *range.Coder, none: i64, fall: i64) -> i64 {
+    let f = c.find_bits(15)
+    var (x, from, size) = (0, 0, none)
+    if f >= none {
+        x = 1
+        from = none
+        size = after(none, fall) + 1
+        loop size > 1 && f >= from + 2 * size {
+            size *= 2
+            from += size
+            size = ((size - 2) * fall >> 15) + 1
+            x += 1
+        }
+        if size <= 1 {
+            let more = (f - from) >> 1
+            x += more
+            from += 2 * more
+        }
+        if f < from + size { x = -x } else { from += size }
+    }
+    c.took(from, math.min(from + size, 32768), 32768)
+    return x
+}
+/// Puts one down, and gives back which: one too large is made smaller.
+up fn put_step(c: *range.Coder, want: i64, none: i64, fall: i64) -> i64 {
+    var (x, from, size) = (want, 0, none)
+    if want != 0 {
+        let most = math.abs(want)
+        let sign = if want < 0 { 1 } else { 0 }
+        from = none
+        size = after(none, fall)
+        var i = 1
+        loop size > 0 && i < most {
+            size *= 2
+            from += size + 2
+            size = size * fall >> 15
+            i += 1
+        }
+        if size == 0 {
+            let more = math.min(most - i, ((32768 - from - sign) >> 1) - 1)
+            from += 2 * more + 1 - sign
+            size = math.min(1, 32768 - from)
+            x = if want < 0 { -(i + more) } else { i + more }
+        } else {
+            size += 1
+            if want > 0 { from += size }
+        }
+    }
+    c.put_bits(from, from + size, 15)
+    return x
+}
+
+fn coarse(c: *range.Coder, e: *Loud, p: *Plan, alone: bool, channels: i64) {
+    let bits = c.size * 8
+    let (again, below) = if alone { (0.0 as f32, BELOW_ALONE) } else { (AGAIN[p.lm], BELOW[p.lm]) }
+    var before: [2]f32 = [0.0, 0.0]
+    loop i in p.first..p.end {
+        let (none, fall) = odds(p.lm, alone, i)
+        loop k in 0..channels {
+            let left = bits - c.tell()
+            var x = -1
+            if left >= 15 { x = stepped(c, none, fall) } else if left >= 2 {
+                let y = c.pick(^FEW[0], 2)
+                x = if y % 2 == 1 { -(y >> 1) - 1 } else { y >> 1 }
+            } else if left >= 1 { x = if c.bit(1) { -1 } else { 0 } }
+            e[k][i] = math.max(e[k][i], -9.0) * again + before[k] + x as f32
+            before[k] += (1.0 - below) * x as f32
+        }
+    }
+}
+/// Of `1 << n` finer steps number `x`, from the middle.
+up fn finer(x: i64, n: i64) -> f32 { return (x as f32 + 0.5) / (1 << n) as f32 - 0.5 }
+fn fine(c: *range.Coder, e: *Loud, p: *Plan, s: *Share, channels: i64) {
+    loop i in p.first..p.end {
+        if s.fine[i] <= 0 { continue }
+        loop k in 0..channels { e[k][i] += finer(c.raw(s.fine[i]), s.fine[i]) }
+    }
+}
+fn finest(c: *range.Coder, e: *Loud, p: *Plan, s: *Share, channels: i64) {
+    var left = c.size * 8 - c.tell()
+    loop late in [false, true][..] {
+        loop i in p.first..p.end {
+            if left < channels { return }
+            if s.fine[i] >= 8 || s.late[i] != late { continue }
+            loop k in 0..channels {
+                e[k][i] += (c.raw(1) as f32 - 0.5) / (2 << s.fine[i]) as f32
+                left -= 1
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What both ends know of a frame
+
+/// How each band can be changed: by length, whether blocks are short, which of two choices, and the band's own.
+let CHANGES: [32]i64 = [
+    0, -1, 0, -1, 0, -1, 0, -1, 0, -1, 0, -2, 1, 0, 1, -1, 0, -2, 0, -3, 2, 0, 1, -1, 0, -2, 0, -3, 3, 0, 1, -1,
+]
+up fn change_of(lm: i64, short: bool, choice: i64, own: i64) -> i64 { return CHANGES[8 * lm + (if short { 4 } else { 0 }) + 2 * choice + own] }
+
+up let TRIMS: [11]u8 = [126, 124, 119, 109, 87, 41, 19, 9, 4, 2, 0]
+up let SPREADS: [4]u8 = [25, 23, 2, 0]
+up let TAPS: [3]u8 = [2, 1, 0]
+let COMBS: [9]f32 = [0.306640625, 0.2170410156, 0.1296386719, 0.4638671875, 0.2680664062, 0.0, 0.7998046875, 0.1000976562, 0.0]
+
+/// What repeats: how long it takes, how much of it, and which of three shapes.
+up type Comb = { period: i64, gain: f32, taps: i64 }
+
+/// Adds to each number those one period before, over the first `lap` more and more those of `to` and less those of `from`. `y`
+/// may be `x`, of which there must be 1026 before the first.
+up fn combed(y: ^f32, x: ^f32, n: i64, from: Comb, to: Comb, lap: i64) {
+    if from.gain == 0.0 && to.gain == 0.0 {
+        if y != x { mem.move_bytes(y as ^u8, x as ^u8, n * 4) }
+        return
+    }
+    let (s, t) = (math.max(from.period, 15), math.max(to.period, 15))
+    let (a, b) = (^COMBS[from.taps * 3], ^COMBS[to.taps * 3])
+    let (a0, a1, a2) = (from.gain * a[0], from.gain * a[1], from.gain * a[2])
+    let (b0, b1, b2) = (to.gain * b[0], to.gain * b[1], to.gain * b[2])
+    let same = from.gain == to.gain && s == t && from.taps == to.taps
+    let first = if same { 0 } else { lap }
+    loop i in 0..first {
+        let f = SLOPE[i] * SLOPE[i]
+        let (p, q) = (^x[i - s], ^x[i - t])
+        let old = a0 * p[0] + a1 * (p[1] + p[-1]) + a2 * (p[2] + p[-2])
+        let new = b0 * q[0] + b1 * (q[1] + q[-1]) + b2 * (q[2] + q[-2])
+        y[i] = x[i] + (1.0 - f) * old + f * new
+    }
+    if to.gain == 0.0 {
+        if y != x { mem.move_bytes(^y[first] as ^u8, ^x[first] as ^u8, (n - first) * 4) }
+        return
+    }
+    // The nearest that is read lies 13 back, so that eight at once are ready.
+    var i = first
+    loop i + 8 <= n {
+        let q = i - t
+        let v = eight(x, i)[0] + eight(x, q)[0] * b0 + (eight(x, q + 1)[0] + eight(x, q - 1)[0]) * b1 + (eight(x, q + 2)[0] + eight(x, q - 2)[0]) * b2
+        eight(y, i)[0] = v
+        i += 8
+    }
+    loop i < n {
+        let q = ^x[i - t]
+        y[i] = x[i] + b0 * q[0] + b1 * (q[1] + q[-1]) + b2 * (q[2] + q[-2])
+        i += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What repeats
+
+/// How a row is foretold from the numbers before: `n` factors out of its likeness with itself.
+fn foretell(out: ^f32, like: ^f32, n: i64) {
+    loop i in 0..n { out[i] = 0.0 }
+    var rest = like[0]
+    if rest <= 1.0e-10 { return }
+    loop i in 0..n {
+        var sum = like[i + 1]
+        loop j in 0..i { sum += out[j] * like[i - j] }
+        let r = -sum / rest
+        out[i] = r
+        loop j in 0..(i + 1) >> 1 {
+            let (a, b) = (out[j], out[i - 1 - j])
+            out[j] = a + r * b
+            out[i - 1 - j] = b + r * a
+        }
+        rest -= r * r * rest
+        if rest <= 0.001 * like[0] { return }
+    }
+}
+/// Both channels as one, half as fine and with what is loudest in it taken back. `out` gets `n / 2`.
+up fn halved(rows: []^f32, out: ^f32, n: i64) {
+    let half = n >> 1
+    loop c in 0..rows.len {
+        let x = rows[c]
+        if c == 0 { mem.zero_bytes(out as ^u8, half * 4) }
+        out[0] += 0.25 * x[1] + 0.5 * x[0]
+        loop i in 1..half { out[i] += 0.25 * (x[2 * i - 1] + x[2 * i + 1]) + 0.5 * x[2 * i] }
+    }
+    var like: [5]f32 = [0.0; 5]
+    loop k in 0..5 { like[k] = dot(^out[k], out, half - k) }
+    like[0] *= 1.0001
+    loop k in 1..5 { like[k] -= like[k] * (0.008 * k as f32) * (0.008 * k as f32) }
+    var f: [4]f32 = [0.0; 4]
+    foretell(^f[0], ^like[0], 4)
+    var by = 1.0 as f32
+    loop k in 0..4 {
+        by *= 0.9
+        f[k] *= by
+    }
+    let g: [5]f32 = [f[0] + 0.8, f[1] + 0.8 * f[0], f[2] + 0.8 * f[1], f[3] + 0.8 * f[2], 0.8 * f[3]]
+    var i = half - 1
+    loop i >= 5 {
+        let p = ^out[i]
+        p[0] += g[0] * p[-1] + g[1] * p[-2] + g[2] * p[-3] + g[3] * p[-4] + g[4] * p[-5]
+        i -= 1
+    }
+    loop i > 0 {
+        loop k in 0..i { out[i] += g[k] * out[i - 1 - k] }
+        i -= 1
+    }
+}
+// The two places where a row is most like what follows.
+fn likest(like: ^f32, y: ^f32, n: i64, many: i64) -> [2]i64 {
+    var out = [0, 1]
+    var num: [2]f32 = [-1.0, -1.0]
+    var den: [2]f32 = [0.0, 0.0]
+    var sum = 1.0 as f32
+    loop j in 0..n { sum += y[j] * y[j] }
+    loop i in 0..many {
+        if like[i] > 0.0 {
+            let x = like[i] * 1.0e-12
+            let v = x * x
+            if v * den[1] > num[1] * sum {
+                if v * den[0] > num[0] * sum {
+                    num = [v, num[0]]
+                    den = [sum, den[0]]
+                    out = [i, out[0]]
+                } else {
+                    num[1] = v
+                    den[1] = sum
+                    out[1] = i
+                }
+            }
+        }
+        sum = math.max(1.0, sum + y[i + n] * y[i + n] - y[i] * y[i])
+    }
+    return out
+}
+// Whether the best place is nearer to the one after, or the one before.
+fn leaning(a: f32, b: f32, c: f32) -> i64 { return if c - a > 0.7 * (b - a) { 1 } else if a - c > 0.7 * (b - c) { -1 } else { 0 } }
+/// How far on in `y` a row lies that is like `x`: out of `many`, both halved, `n` long before that.
+up fn alike(x: ^f32, y: ^f32, n: i64, many: i64) -> i64 {
+    var a: [512]f32 = [0.0; 512]
+    var b: [1024]f32 = [0.0; 1024]
+    var like: [512]f32 = [0.0; 512]
+    loop j in 0..n >> 2 { a[j] = x[2 * j] }
+    loop j in 0..(n + many) >> 2 { b[j] = y[2 * j] }
+    loop i in 0..many >> 2 { like[i] = dot(^a[0], ^b[i], n >> 2) }
+    let rough = likest(^like[0], ^b[0], n >> 2, many >> 2)
+    loop i in 0..many >> 1 {
+        like[i] = 0.0
+        if math.abs(i - 2 * rough[0]) > 2 && math.abs(i - 2 * rough[1]) > 2 { continue }
+        like[i] = math.max(-1.0, dot(x, ^y[i], n >> 1))
+    }
+    let best = likest(^like[0], y, n >> 1, many >> 1)[0]
+    if best <= 0 || best >= (many >> 1) - 1 { return 2 * best }
+    return 2 * best - leaning(like[best - 1], like[best], like[best + 1])
+}
+
+// ---------------------------------------------------------------------------
+// Reading
+
+// How many numbers of the past are kept, how many of them are looked at when a packet is missing, and by how many each is
+// foretold.
+let KEPT = 2048
+let LOOKED = 1024
+let ORDERS = 24
+up let PRE: f32 = 0.85000610
+up let QUIET: f32 = -28.0
+
+/// The state of one stream, of one or two channels.
+up type Reader = {
+    channels: i64,
+    alloc: mem.Allocator,
+    plans: [4]cosine.Plan[f32],
+    bands: Bands,
+    /// Its last state, by which the next frame's noise is made.
+    rng: i64,
+    now: Loud,
+    last: Loud,
+    older: Loud,
+    // The quietest there has been: noise of that is what is left when nothing comes any more.
+    ground: Loud,
+    // How long nothing has come, in 2.5 ms.
+    lost: i64,
+    period: i64,
+    // Nothing whose repeating could be continued.
+    fresh: bool,
+    folded: bool,
+    comb: Comb,
+    comb_before: Comb,
+    emphasis: [2]f32,
+    factors: [2][24]f32,
+    // What came out, before the last step, and the start of the next block.
+    past: [2][KEPT + LAP]f32,
+    lines: [2 * MOST]f32,
+    row: [MOST]f32,
+}
+
+/// As if nothing had been read.
+up fn Reader.clear(r: *Reader) {
+    let (channels, alloc, plans) = (r.channels, r.alloc, r.plans)
+    mem.zero_bytes(r as ^u8, sizeof(Reader))
+    r.channels = channels
+    r.alloc = alloc
+    r.plans = plans
+    loop c in 0..2 {
+        loop i in 0..BANDS {
+            r.last[c][i] = QUIET
+            r.older[c][i] = QUIET
+        }
+    }
+    r.fresh = true
+}
+up fn Reader.new(alloc: mem.Allocator, channels: i64) -> *Reader {
+    assert(channels == 1 || channels == 2)
+    let r = mem.create[Reader](alloc)
+    r.channels = channels
+    r.alloc = alloc
+    loop i in 0..4 { r.plans[i] = cosine.Plan.new[f32](alloc, SHORT << i) }
+    r.clear()
+    return r
+}
+up fn Reader.free(r: *Reader) {
+    loop i in 0..4 { r.plans[i].free() }
+    mem.destroy(r.alloc, r)
+}
+
+// Blocks that would have nothing in them get noise, not louder than what was before.
+fn filled(r: *Reader, p: *Plan, s: *Share, masks: ^[2]i64, channels: i64) {
+    var seed = r.bands.seed
+    let blocks = 1 << p.lm
+    loop i in p.first..p.end {
+        let n = EDGES[i + 1] - EDGES[i]
+        let deep = (1 + s.shape[i]) / n >> p.lm
+        let limit = 0.5 * math.exp2(-0.125 * deep as f32)
+        let each = 1.0 / math.sqrt((n << p.lm) as f32)
+        loop c in 0..channels {
+            var (one, two) = (r.last[c][i], r.older[c][i])
+            if channels == 1 {
+                one = math.max(one, r.last[1][i])
+                two = math.max(two, r.older[1][i])
+            }
+            var g = 2.0 * math.exp2(-math.max(0.0, r.now[c][i] - math.min(one, two)))
+            if p.lm == 3 { g *= 1.41421356 }
+            g = math.min(limit, g) * each
+            let x = ^r.lines[c * MOST + (EDGES[i] << p.lm)]
+            var some = false
+            loop k in 0..blocks {
+                if (masks[i][c] >> k & 1) == 1 { continue }
+                some = true
+                loop j in 0..n {
+                    seed = random(seed)
+                    x[(j << p.lm) + k] = if (seed & 0x8000) != 0 { g } else { -g }
+                }
+            }
+            if some { made_long(x, n << p.lm, 1.0) }
+        }
+    }
+}
+
+// Out of the shapes and how loud they are the sound, before the comb.
+fn sounded(r: *Reader, p: *Plan, channels: i64, silent: bool) {
+    let n = SHORT << p.lm
+    let blocks = if p.short { 1 << p.lm } else { 1 }
+    let (each, plan) = if p.short { (SHORT, &r.plans[0]) } else { (n, &r.plans[p.lm]) }
+    let end = if silent { 0 } else { EDGES[p.end] << p.lm }
+    loop c in 0..channels {
+        let x = ^r.lines[c * MOST]
+        if !silent {
+            mem.zero_bytes(x as ^u8, (EDGES[p.first] << p.lm) * 4)
+            loop i in p.first..p.end {
+                let g = math.exp2(math.min(32.0, r.now[c][i] + MEANS[i]))
+                loop j in EDGES[i] << p.lm..EDGES[i + 1] << p.lm { x[j] *= g }
+            }
+        }
+        mem.zero_bytes(^x[end] as ^u8, (n - end) * 4)
+    }
+    var made = channels
+    if channels == 2 && r.channels == 1 {
+        loop j in 0..n { r.lines[j] = 0.5 * (r.lines[j] + r.lines[MOST + j]) }
+        made = 1
+    }
+    let y = ^r.row[0]
+    loop c in 0..made {
+        let x = ^r.lines[c * MOST]
+        loop b in 0..blocks {
+            loop j in 0..each { y[j] = x[b + j * blocks] }
+            plan.fourth(r.row[0..each])
+            loop k in c..(if made == 1 { r.channels } else { c + 1 }) {
+                let out = ^r.past[k][KEPT - n + b * each]
+                loop j in 0..each { out[LAP / 2 + j] = -y[each - 1 - j] }
+                loop j in 0..LAP / 2 {
+                    let (old, new, rise, fall) = (out[j], out[LAP - 1 - j], SLOPE[j], SLOPE[LAP - 1 - j])
+                    out[j] = fall * old - rise * new
+                    out[LAP - 1 - j] = rise * old + fall * new
+                }
+            }
+        }
+    }
+}
+
+// After a gap what was continued has to be made into the first half of a block.
+fn folded(r: *Reader, n: i64) {
+    var t: [LAP]f32 = [0.0; LAP]
+    var (from, to) = (r.comb_before, r.comb)
+    from.gain = -from.gain
+    to.gain = -to.gain
+    loop c in 0..r.channels {
+        let x = ^r.past[c][KEPT - n]
+        combed(^t[0], x, LAP, from, to, 0)
+        loop i in 0..LAP / 2 { x[i] = SLOPE[i] * t[LAP - 1 - i] + SLOPE[LAP - 1 - i] * t[i] }
+    }
+}
+
+// The last step: what was made even for the coder gets its slope back. 32768 is full.
+fn given(r: *Reader, out: []^f32, n: i64) {
+    loop c in 0..r.channels {
+        let (x, y) = (^r.past[c][KEPT - n], out[c])
+        var m = r.emphasis[c]
+        loop i in 0..n {
+            let v = x[i] + 1.0e-30 + m
+            m = PRE * v
+            y[i] = v * (1.0 / 32768.0)
+        }
+        r.emphasis[c] = m
+    }
+}
+fn moved(r: *Reader, n: i64) { loop c in 0..r.channels { mem.move_bytes(^r.past[c][0] as ^u8, ^r.past[c][n] as ^u8, (KEPT - n + LAP) * 4) } }
+
+/// The next `SHORT << lm` frames when there is nothing to read: what was there goes on, more and more quietly, and after
+/// 100 ms as noise.
+up fn Reader.lose(r: *Reader, first: i64, end: i64, lm: i64, out: []^f32) {
+    let n = SHORT << lm
+    if r.lost >= 40 || first != 0 || r.fresh {
+        moved(r, n)
+        if r.folded { folded(r, n) }
+        let fall = if r.lost == 0 { 1.5 as f32 } else { 0.5 }
+        var seed = r.rng as u32
+        loop c in 0..r.channels {
+            loop i in first..end {
+                r.now[c][i] = math.max(r.ground[c][i], r.now[c][i] - fall)
+                let x = ^r.lines[c * MOST + (EDGES[i] << lm)]
+                let m = (EDGES[i + 1] - EDGES[i]) << lm
+                loop j in 0..m {
+                    seed = random(seed)
+                    x[j] = (seed as i32 >> 20) as f32
+                }
+                made_long(x, m, 1.0)
+            }
+        }
+        r.rng = seed as i64
+        var p = Plan { first, end, lm, short: false, how: 0, change: [0; BANDS], total: 0, seed, plain: false }
+        sounded(r, &p, r.channels, false)
+        r.folded = false
+        r.fresh = true
+    } else {
+        var fade = 0.8 as f32
+        if r.lost == 0 {
+            fade = 1.0
+            var half: [KEPT / 2]f32 = [0.0; KEPT / 2]
+            halved([^r.past[0][0], ^r.past[1][0]][0..r.channels], ^half[0], KEPT)
+            r.period = 720 - alike(^half[360], ^half[0], KEPT - 720, 620)
+        }
+        let period = r.period
+        let long = math.min(2 * period, LOOKED)
+        loop c in 0..r.channels {
+            let buf = ^r.past[c][0]
+            var own: [LOOKED + ORDERS]f32 = [0.0; LOOKED + ORDERS]
+            let e = ^own[ORDERS]
+            mem.copy_bytes(^own[0] as ^u8, ^buf[KEPT - LOOKED - ORDERS] as ^u8, (LOOKED + ORDERS) * 4)
+            let f = ^r.factors[c][0]
+            if r.lost == 0 {
+                var x: [LOOKED]f32 = [0.0; LOOKED]
+                mem.copy_bytes(^x[0] as ^u8, e as ^u8, LOOKED * 4)
+                loop i in 0..LAP {
+                    x[i] *= SLOPE[i]
+                    x[LOOKED - 1 - i] *= SLOPE[i]
+                }
+                var like: [ORDERS + 1]f32 = [0.0; ORDERS + 1]
+                loop k in 0..ORDERS + 1 { like[k] = dot(^x[k], ^x[0], LOOKED - k) }
+                like[0] *= 1.0001
+                loop k in 1..ORDERS + 1 { like[k] -= like[k] * 0.000064 * (k * k) as f32 }
+                foretell(f, ^like[0], ORDERS)
+            }
+            // What could not be foretold is repeated, and the rest made of it again.
+            var bare: [LOOKED]f32 = [0.0; LOOKED]
+            let from = LOOKED - long
+            loop i in from..LOOKED {
+                var sum = e[i]
+                loop k in 0..ORDERS { sum += f[k] * e[i - 1 - k] }
+                bare[i] = sum
+            }
+            let third = long >> 1
+            let (e1, e2) = (1.0 + dot(^bare[LOOKED - third], ^bare[LOOKED - third], third), 1.0 + dot(^bare[LOOKED - 2 * third], ^bare[LOOKED - 2 * third], third))
+            let fall = math.sqrt(math.min(e1, e2) / e2)
+            mem.move_bytes(buf as ^u8, ^buf[n] as ^u8, (KEPT - n) * 4)
+            let start = LOOKED - period
+            let to = ^buf[KEPT - n]
+            var (g, j, was) = (fade * fall, 0, 0.0 as f32)
+            loop i in 0..n + LAP {
+                if j >= period {
+                    j -= period
+                    g *= fall
+                }
+                to[i] = g * bare[start + j]
+                let v = buf[KEPT - LOOKED - n + start + j]
+                was += v * v
+                j += 1
+            }
+            var (is, wild) = (0.0 as f32, false)
+            loop i in 0..n + LAP {
+                var sum = to[i]
+                loop k in 0..ORDERS { sum -= f[k] * to[i - 1 - k] }
+                to[i] = sum
+                is += sum * sum
+            }
+            wild = !(was > 0.2 * is)
+            if wild { mem.zero_bytes(to as ^u8, (n + LAP) * 4) } else if was < is {
+                let ratio = math.sqrt((was + 1.0) / (is + 1.0))
+                loop i in 0..LAP { to[i] *= 1.0 - SLOPE[i] * (1.0 - ratio) }
+                loop i in LAP..n + LAP { to[i] *= ratio }
+            }
+        }
+        r.folded = true
+    }
+    r.lost = math.min(10000, r.lost + (1 << lm))
+    given(r, out, n)
+}
+
+/// The next `SHORT << lm` frames out of what `c` has left, for as many channels as were written; the bands from `first` to
+/// `end`. False for a packet that cannot be one.
+up fn Reader.read(r: *Reader, c: *range.Coder, channels: i64, first: i64, end: i64, lm: i64, out: []^f32) -> bool {
+    let n = SHORT << lm
+    if r.lost == 0 { r.fresh = false }
+    if channels == 1 { loop i in 0..BANDS { r.now[0][i] = math.max(r.now[0][i], r.now[1][i]) } }
+    var total = c.size * 8
+    var told = c.tell()
+    var silent = false
+    if told >= total { silent = true } else if told == 1 { silent = c.bit(15) }
+    if silent {
+        c.spent += total - c.tell()
+        told = total
+    }
+    var comb = Comb { period: 0, gain: 0.0, taps: 0 }
+    if first == 0 && told + 16 <= total {
+        if c.bit(1) {
+            let octave = c.among(6)
+            comb.period = (16 << octave) + c.raw(4 + octave) - 1
+            comb.gain = 0.09375 * (c.raw(3) + 1) as f32
+            if c.tell() + 2 <= total { comb.taps = c.pick(^TAPS[0], 2) }
+        }
+        told = c.tell()
+    }
+    var short = false
+    if lm > 0 && told + 3 <= total {
+        short = c.bit(3)
+        told = c.tell()
+    }
+    let alone = told + 3 <= total && c.bit(3)
+    if !alone && r.lost != 0 {
+        // What the writer goes on from is not known: rather too quiet.
+        let safe = if lm == 0 { 1.5 as f32 } else if lm == 1 { 0.5 } else { 0.0 }
+        let missing = math.min(10, r.lost >> lm)
+        loop k in 0..2 {
+            loop i in first..end {
+                let (a, b, d) = (r.now[k][i], r.last[k][i], r.older[k][i])
+                var x = math.min(math.min(a, b), d)
+                if a < math.max(b, d) { x = math.max(-20.0, a - math.max(0.0, (1 + missing) as f32 * math.max(b - a, 0.5 * (d - a)))) }
+                r.now[k][i] = x - safe
+            }
+        }
+    }
+    var p = Plan { first, end, lm, short, how: 2, change: [0; BANDS], total: 0, seed: r.rng as u32, plain: r.channels == 1 }
+    coarse(c, &r.now, &p, alone, channels)
+
+    told = c.tell()
+    var odd = if short { 2 } else { 4 }
+    let choose = lm > 0 && told + odd + 1 <= total
+    let limit = if choose { total - 1 } else { total }
+    var (now, any) = (0, 0)
+    loop i in first..end {
+        if told + odd <= limit {
+            if c.bit(odd) { now ^= 1 }
+            told = c.tell()
+            any |= now
+        }
+        p.change[i] = now
+        odd = if short { 4 } else { 5 }
+    }
+    let choice = if choose && change_of(lm, short, 0, any) != change_of(lm, short, 1, any) && c.bit(1) { 1 } else { 0 }
+    loop i in first..end { p.change[i] = change_of(lm, short, choice, p.change[i]) }
+    if c.tell() + 4 <= total { p.how = c.pick(^SPREADS[0], 5) }
+
+    let cap = caps(lm, channels)
+    var more: [BANDS]i64 = [0; BANDS]
+    var likely = 6
+    total <<= 3
+    told = c.tell_eighths()
+    loop i in first..end {
+        let width = channels * (EDGES[i + 1] - EDGES[i]) << lm
+        let step = math.min(width << 3, math.max(48, width))
+        var o = likely
+        loop told + (o << 3) < total && more[i] < cap[i] {
+            let set = c.bit(o)
+            told = c.tell_eighths()
+            if !set { break }
+            more[i] += step
+            total -= step
+            o = 1
+        }
+        if more[i] > 0 { likely = math.max(2, likely - 1) }
+    }
+    let trim = if told + 48 <= total { c.pick(^TRIMS[0], 7) } else { 5 }
+    var bits = (c.size * 8 << 3) - c.tell_eighths() - 1
+    let keep = if short && lm >= 2 && bits >= (lm + 2) << 3 { 8 } else { 0 }
+    bits -= keep
+    var s = Share { shape: [0; BANDS], fine: [0; BANDS], late: [false; BANDS], coded: 0, cross: 0, dual: false, over: 0 }
+    share[false](c, &s, first, end, more, cap, trim, bits, channels, lm, 0, 0)
+    fine(c, &r.now, &p, &s, channels)
+
+    moved(r, n)
+    var masks: [BANDS][2]i64 = [[0; 2]; BANDS]
+    p.total = (c.size * 8 << 3) - keep
+    r.bands.c = c
+    bands[false](&r.bands, &p, &s, ^r.lines[0], if channels == 2 { ^r.lines[MOST] } else { NONE }, ^masks[0], NONE, false)
+    let fill = keep > 0 && c.raw(1) == 1
+    finest(c, &r.now, &p, &s, channels)
+    if fill { filled(r, &p, &s, ^masks[0], channels) }
+    if silent { loop k in 0..channels { loop i in 0..BANDS { r.now[k][i] = QUIET } } }
+    if r.folded { folded(r, n) }
+    sounded(r, &p, channels, silent)
+    r.comb.period = math.max(r.comb.period, 15)
+    r.comb_before.period = math.max(r.comb_before.period, 15)
+    loop k in 0..r.channels {
+        let x = ^r.past[k][KEPT - n]
+        combed(x, x, SHORT, r.comb_before, r.comb, LAP)
+        if lm > 0 { combed(^x[SHORT], ^x[SHORT], n - SHORT, r.comb, comb, LAP) }
+    }
+    r.comb_before = if lm > 0 { comb } else { r.comb }
+    r.comb = comb
+
+    if channels == 1 { r.now[1] = r.now[0] }
+    let rise = math.min(160, r.lost + (1 << lm)) as f32 * 0.001
+    loop k in 0..2 {
+        loop i in 0..BANDS {
+            if short { r.last[k][i] = math.min(r.last[k][i], r.now[k][i]) } else {
+                r.older[k][i] = r.last[k][i]
+                r.last[k][i] = r.now[k][i]
+            }
+            r.ground[k][i] = math.min(r.ground[k][i] + rise, r.now[k][i])
+            if i < first || i >= end {
+                r.now[k][i] = 0.0
+                r.last[k][i] = QUIET
+                r.older[k][i] = QUIET
+            }
+        }
+    }
+    r.rng = c.rng
+    given(r, out, n)
+    r.lost = 0
+    r.folded = false
+    return c.tell() <= c.size * 8 && !c.broken
+}

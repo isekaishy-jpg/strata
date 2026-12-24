@@ -4,7 +4,9 @@ use std.math as m
 use kit.synth.club as c
 use kit.synth.core as d
 use kit.synth.sample_data as sm
-use kit.dsp.vocoder as voc
+use std.mem
+use kit.audio.block
+use kit.audio.fx.vocoder
 
 up type Double = {
     key: f64 = 48.0,
@@ -30,10 +32,15 @@ up fn place(a: *c.Session, out: c.Bus, t: f64, steps: f64, s: *sm.SampleData, x:
     if n < 2 {
         return false
     }
-    var lo = voc.Bank {}
-    var hi = voc.Bank {}
-    if !lo.prepare(48000.0, 0.003, x.decay) || !hi.prepare(48000.0, 0.004, x.decay * 0.84) {
-        return false
+    let heap = &mem.heap
+    let e = vocoder.Vocoder.new(heap, vocoder.Settings { attack: 0.0035, release: (x.decay * 0.92) as f32, shift: x.formant as f32, hiss: 0.12, gain: 0.4 })
+    defer e.free()
+    e.prepare(48000, block.STEREO) catch { return false }
+    // What sounds, a voice on each side, and what speaks.
+    var (sings, speaks) = (block.Block.new(heap, block.STEREO, 48000), block.Block.new(heap, block.STEREO, 48000))
+    defer {
+        sings.free(heap)
+        speaks.free(heap)
     }
     var left = d.Osc {}
     var right = d.Osc {}
@@ -43,21 +50,36 @@ up fn place(a: *c.Session, out: c.Bus, t: f64, steps: f64, s: *sm.SampleData, x:
     let f = d.pitch_to_hz(x.key)
     let g = d.pitch_to_hz(x.key + x.interval)
     let tail = m.min(3.0 * x.decay * 48000.0, (out.n - at - n) as f64) as i64
-    loop i in 0..n + tail {
-        var v = 0.0
-        if i < n {
-            let sample = s.read_rate(i as f64 * speed, speed, 1)
-            v = 0.5 * (sample.l + sample.r) * d.smoothstep(i as f64 / 112.0) * d.smoothstep((n - i) as f64 / 805.0)
+    var first = 0
+    loop first < n + tail {
+        let frames = m.min(block.FRAMES, n + tail - first)
+        sings.frames = frames
+        speaks.frames = frames
+        let (a0, a1, v0, v1) = (sings.row(0), sings.row(1), speaks.row(0), speaks.row(1))
+        loop j in 0..frames {
+            let i = first + j
+            var v = 0.0
+            if i < n {
+                let sample = s.read_rate(i as f64 * speed, speed, 1)
+                v = 0.5 * (sample.l + sample.r) * d.smoothstep(i as f64 / 112.0) * d.smoothstep((n - i) as f64 / 805.0)
+            }
+            let h = core.next(d.OscShape.Pulse, f * 2.006, 48000.0, 0.39)
+            a0[j] = (0.53 * (left.next(d.OscShape.Saw, f, 48000.0, 0.5) + 0.41 * h)) as f32
+            a1[j] = (0.48 * (right.next(d.OscShape.Saw, g, 48000.0, 0.5) + 0.29 * h)) as f32
+            v0[j] = v as f32
+            v1[j] = v as f32
         }
-        let h = core.next(d.OscShape.Pulse, f * 2.006, 48000.0, 0.39)
-        let a0 = left.next(d.OscShape.Saw, f, 48000.0, 0.5) + 0.41 * h
-        let a1 = right.next(d.OscShape.Saw, g, 48000.0, 0.5) + 0.29 * h
-        let l = lo.tick(v, 0.53 * a0, x.formant, 0.12, false)
-        let r = hi.tick(v, 0.48 * a1, x.formant, 0.12, false)
-        let fade = d.smoothstep((n + tail - i) as f64 / 625.0)
-        let diff = breath.process(l - r, 218.0, 0.74, 48000.0, d.FilterMode.Highpass) * x.width * 0.52
-        let center = v * x.direct + x.wet * 0.52 * clean.process(l + r, 234.0, 0.77, 48000.0, d.FilterMode.Highpass)
-        c.put(out, at + i, fade * (center + x.wet * diff), fade * (center - x.wet * diff))
+        e.run(&sings, &speaks)
+        let (y0, y1, dry) = (sings.look(0), sings.look(1), speaks.look(0))
+        loop j in 0..frames {
+            let i = first + j
+            let (l, r) = (d.soft_clip(y0[j] as f64), d.soft_clip(y1[j] as f64))
+            let fade = d.smoothstep((n + tail - i) as f64 / 625.0)
+            let diff = breath.process(l - r, 218.0, 0.74, 48000.0, d.FilterMode.Highpass) * x.width * 0.52
+            let center = dry[j] as f64 * x.direct + x.wet * 0.52 * clean.process(l + r, 234.0, 0.77, 48000.0, d.FilterMode.Highpass)
+            c.put(out, at + i, fade * (center + x.wet * diff), fade * (center - x.wet * diff))
+        }
+        first += frames
     }
     return true
 }

@@ -1,0 +1,278 @@
+//! How many of a kind may sound at once.
+//!
+//!     let shots = try limit.new(m, limit.Limit { most: 6, gap: 0.03 })
+//!     m.play(&shot, mixer.Play { limit: shots })
+//!
+//! Thirty shots at once are not heard as thirty, but as noise that covers all else. A limit counts the voices that were played
+//! with it, and one more has to wait for none: another gives way, over 20 ms, or it does not begin and `play` gives `NONE`.
+//! One limit may be for many sounds. A voice that waits for its time, or is not heard, counts like any.
+
+use std.math
+use std.mem
+use std.vec
+use kit.audio.block
+use kit.audio.mixer
+test use kit.audio.space
+use kit.audio.units
+use kit.audio.codec
+use kit.audio.sound
+
+/// Who gives way when there is one too many.
+up type Over: u8 =
+    /// The new one: it does not begin.
+    | New
+    | Oldest
+    /// The one that is least loud at the end; the new one, if it would be.
+    | Quietest
+    /// The one that is furthest from who listens, by its `Play.place`; the new one, if it would be. Those without a place are
+    /// nearest.
+    | Farthest
+    /// The one of the least `Play.key`, and of those the oldest; the new one, if its key is less than all.
+    | Least
+
+up type Limit = {
+    most: i64 = 8,
+    over: Over = Over.Oldest,
+    /// The least time between two beginnings, in seconds. What comes sooner does not begin.
+    gap: f64 = 0.0,
+    /// How many there may be of one `Play.tag`, as of one character, besides `most` of all; 0 is any number.
+    each: i64 = 0,
+    /// By how much every voice is made quieter with each that comes after it, as `units.db(-2.0)`: a crowd does not add up.
+    lower: f32 = 1.0,
+    /// Whether all voices go that have the `Play.tag` of the one that gives way, if that is not 0: what is heard as one thing
+    /// goes as one.
+    whole: bool = false,
+}
+
+type One = { voice: mixer.Voice, tag: u64, key: f64 }
+
+/// A limit in use. Its settings may be changed at any time by the thread that plays.
+up type Limiter = {
+    how: Limit,
+    m: *mixer.Mixer,
+    // From the oldest to the newest.
+    ones: vec.Vec[One],
+    // When the last began or will, and what the next is played with.
+    last: f64,
+    tag: u64,
+    key: f64,
+}
+
+/// A limit of this mixer, whose memory it takes. `Err.Refused` if it would let none sound.
+up fn new(m: *mixer.Mixer, how: Limit) -> *Limiter ! block.Err {
+    if how.most < 1 || how.each < 0 || !(how.lower >= 0.0 && how.gap >= 0.0) { return err(block.Err.Refused) }
+    let l = mem.create[Limiter](m.alloc)
+    l.* = Limiter { how, m, ones: vec.Vec.new[One](m.alloc), last: -1e18, tag: 0, key: 0.0 }
+    return ok(l)
+}
+/// Frees it. Voices that were played with it go on.
+up fn Limiter.free(l: *Limiter) {
+    let alloc = l.m.alloc
+    l.ones.free()
+    mem.destroy(alloc, l)
+}
+
+// Forgets those that are over.
+fn Limiter.sweep(l: *Limiter) {
+    var i = l.ones.len - 1
+    loop i >= 0 {
+        if l.m.state(l.ones.slice()[i].voice) == mixer.State.Over { let _ = l.ones.remove(i) }
+        i -= 1
+    }
+}
+/// How many it counts just now.
+up fn Limiter.count(l: *Limiter) -> i64 {
+    l.m.begin(0.0)
+    defer l.m.go()
+    l.sweep()
+    return l.ones.len
+}
+
+// Who of them all, or of those with one tag, is to go for a new one; -1 is the new one itself.
+fn Limiter.victim(l: *Limiter, tag: u64, any: bool, key: f64, loud: f32, far: f32) -> i64 {
+    var at = -1
+    var (quiet, least, most) = (loud, key, far)
+    loop i, x in l.ones.slice() {
+        if !any && x.tag != tag { continue }
+        match l.how.over {
+            New => {}
+            Oldest => { return i }
+            Quietest => {
+                let w = l.m.weight(x.voice)
+                if w < quiet || (at < 0 && w == quiet) {
+                    quiet = w
+                    at = i
+                }
+            }
+            Farthest => {
+                let d = l.m.distance(x.voice)
+                if d > most || (at < 0 && d == most) {
+                    most = d
+                    at = i
+                }
+            }
+            Least => {
+                if x.key < least || (at < 0 && x.key == least) {
+                    least = x.key
+                    at = i
+                }
+            }
+        }
+    }
+    return at
+}
+
+/// For the mixer, as `mixer.Gate` says.
+up fn Limiter.admit(l: *Limiter, m: *mixer.Mixer, how: *mixer.Play, loud: f32) -> bool {
+    assert(m == l.m)
+    let from = m.asks_for()
+    let start = if how.at > from { how.at } else { from }
+    if l.how.gap > 0.0 && start < l.last + l.how.gap && start > l.last - l.how.gap { return false }
+    l.sweep()
+    let place = how.place
+    let far = if place != null { m.distance_to(place) } else { 0.0 }
+    // At most one goes for `each`, and then `most` may be kept already.
+    loop any in [false, true][..] {
+        var n = 0
+        loop x in l.ones.slice() { if any || x.tag == how.tag { n += 1 } }
+        if n < (if any { l.how.most } else if l.how.each > 0 { l.how.each } else { n + 1 }) { continue }
+        let at = l.victim(how.tag, any, how.key, loud, far)
+        if at < 0 { return false }
+        // It goes when the new one begins, not before.
+        m.begin(start)
+        let x = l.ones.slice()[at]
+        if l.how.whole && x.tag != 0 { m.each(x.tag, mixer.Do.Stop(0.02)) } else { let _ = m.stop(x.voice, 0.02) }
+        m.go()
+        let _ = l.ones.remove(at)
+    }
+    l.last = start
+    l.tag = how.tag
+    l.key = how.key
+    return true
+}
+/// For the mixer, as `mixer.Gate` says.
+up fn Limiter.joined(l: *Limiter, v: mixer.Voice) {
+    if l.how.lower != 1.0 {
+        var g: f32 = 1.0
+        var i = l.ones.len - 1
+        l.m.begin(l.last)
+        loop i >= 0 {
+            g *= l.how.lower
+            let _ = l.m.trim(l.ones.slice()[i].voice, g, 0.05)
+            i -= 1
+        }
+        l.m.go()
+    }
+    l.ones.push(One { voice: v, tag: l.tag, key: l.key })
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+fn steady() -> sound.Sound {
+    var x: [4800]f32 = [0.5; 4800]
+    var s = sound.of(&mem.heap, [x[..]][..], 48000, sound.Hold.Float)
+    s.repeat = codec.Repeat { from: 0, to: 4800 }
+    return s
+}
+fn run(m: *mixer.Mixer, frames: i64) -> f32 {
+    var out: [2]f32 = [0.0; 2]
+    loop i in 0..frames { m.render(out[..]) }
+    return out[0]
+}
+
+test "one too many makes the right one go" {
+    var s = steady()
+    defer s.free()
+    loop way in 0..4 {
+        let m = try mixer.Mixer.new(&mem.heap, mixer.Setup { })
+        defer m.free()
+        let over = [Over.New, Over.Oldest, Over.Quietest, Over.Least][way]
+        let l = try new(m, Limit { most: 3, over })
+        defer l.free()
+        let a = m.play(&s, mixer.Play { limit: l, gain: 0.3, key: 1.0 })
+        let b = m.play(&s, mixer.Play { limit: l, gain: 0.1, key: 2.0 })
+        let c = m.play(&s, mixer.Play { limit: l, gain: 0.2 })
+        let _ = run(m, 1000)
+        let d = m.play(&s, mixer.Play { limit: l, gain: 0.4, key: 3.0 })
+        assert((d == mixer.NONE) == (over == Over.New))
+        let _ = run(m, 1500)
+        let gone = [mixer.NONE, a, b, c][way]
+        loop v in [a, b, c][..] { assert((m.state(v) == mixer.State.Over) == (v == gone)) }
+        assert(l.count() == 3)
+        // A new one that is less than all is the one that goes.
+        let e = m.play(&s, mixer.Play { limit: l, gain: 0.05, key: -9.0 })
+        assert((e != mixer.NONE) == (over == Over.Oldest))
+        // Room again.
+        if over == Over.New {
+            assert(m.stop(a, 0.0))
+            let _ = run(m, 500)
+            assert(m.play(&s, mixer.Play { limit: l }) != mixer.NONE)
+        }
+    }
+}
+
+test "beginnings keep their distance, tags are counted alone, and what comes before is lowered" {
+    var s = steady()
+    defer s.free()
+    let m = try mixer.Mixer.new(&mem.heap, mixer.Setup { })
+    defer m.free()
+    let gap = try new(m, Limit { gap: 0.03 })
+    defer gap.free()
+    assert(m.play(&s, mixer.Play { limit: gap }) != mixer.NONE && m.play(&s, mixer.Play { limit: gap, at: 0.02 }) == mixer.NONE)
+    assert(m.play(&s, mixer.Play { limit: gap, at: 0.04 }) != mixer.NONE && gap.count() == 2)
+    m.forget(&s)
+    let two = try new(m, Limit { most: 5, each: 2 })
+    defer two.free()
+    var v: [6]mixer.Voice = [mixer.NONE; 6]
+    loop i in 0..6 { v[i] = m.play(&s, mixer.Play { limit: two, tag: i as u64 % 2 + 1 }) }
+    let _ = run(m, 1500)
+    loop i in 0..6 { assert((m.state(v[i]) == mixer.State.Over) == (i < 2)) }
+    m.forget(&s)
+    let _ = run(m, 1)
+    let less = try new(m, Limit { lower: 0.5 })
+    defer less.free()
+    loop i in 0..3 { v[i] = m.play(&s, mixer.Play { limit: less, gain: 0.8 }) }
+    let g = run(m, 6000)
+    assert(g > 0.6999 && g < 0.7001)
+    // The program's own gain stays its own.
+    assert(m.gain(v[0], 0.4, 0.0))
+    let h = run(m, 500)
+    assert(h > 0.6499 && h < 0.6501)
+    let _ = new(m, Limit { most: 0 }) catch { return }
+    assert(false)
+}
+
+test "the one that gives way does so when the new one begins" {
+    var s = steady()
+    defer s.free()
+    let m = try mixer.Mixer.new(&mem.heap, mixer.Setup { })
+    defer m.free()
+    let l = try new(m, Limit { most: 1 })
+    defer l.free()
+    let a = m.play(&s, mixer.Play { limit: l })
+    let b = m.play(&s, mixer.Play { limit: l, at: 0.1 })
+    let _ = run(m, 4700)
+    assert(m.state(a) == mixer.State.Playing && m.state(b) == mixer.State.Waiting)
+    let _ = run(m, 1300)
+    assert(m.state(a) == mixer.State.Over && m.state(b) == mixer.State.Playing)
+}
+
+test "the farthest goes first" {
+    var s = sound.of(&mem.heap, [[0.5 as f32; 4800][..]][..], 48000, sound.Hold.Float)
+    defer s.free()
+    let m = try mixer.Mixer.new(&mem.heap, mixer.Setup { })
+    defer m.free()
+    m.listen(space.Listener { ahead: [0.0, 0.0, -1.0], above: [0.0, 1.0, 0.0] })
+    let l = try new(m, Limit { most: 2, over: Over.Farthest })
+    defer l.free()
+    let at = fn(m: *mixer.Mixer, s: *sound.Sound, l: *Limiter, x: f32) -> mixer.Voice { return m.play(s, mixer.Play { limit: l, place: space.Place { at: [x, 0.0, 0.0] } }) }
+    let (a, b) = (at(m, &s, l, 5.0), at(m, &s, l, 9.0))
+    var out: [512]f32 = [0.0; 512]
+    m.render(out[..])
+    // One further away does not begin, and a nearer one takes the place of the farthest.
+    assert(at(m, &s, l, 20.0) == mixer.NONE)
+    assert(at(m, &s, l, 7.0) != mixer.NONE)
+    loop i in 0..8 { m.render(out[..]) }
+    assert(m.state(a) == mixer.State.Playing && m.state(b) == mixer.State.Over && math.abs(m.distance(a) - 5.0) < 0.001)
+}

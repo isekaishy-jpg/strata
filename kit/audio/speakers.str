@@ -1,0 +1,911 @@
+//! A mixer that is heard.
+//!
+//!     let s = try speakers.open(alloc, speakers.Setup { })
+//!     defer s.free()
+//!     s.mix.play(&hit, mixer.Play { })
+//!
+//! All that sounds is `s.mix`'s, see `kit.audio.mixer`; this brings it to a device, from a thread of its own.
+//!
+//! **It follows.** The usual device is whichever Windows says it is. When that is pulled out, or another is chosen, sound goes
+//! on there, and the mixer's time goes on without a jump. When there is none, the mixer runs all the same, heard by nobody, so
+//! that a program that waits for a sound to end does not wait for ever, and goes on aloud as soon as a device comes. So a
+//! machine without sound is no error; only a device that was asked for by name and is not there is one.
+//!
+//! **Threads.** Everything here may be called by any thread. What changes the device waits until that is done, some hundredths
+//! of a second.
+
+use std.atomic
+use std.math
+use std.mem
+use std.sync
+use std.time
+use block
+use codec
+use device
+use mixer
+use param
+use kit.audio.device.none
+use kit.audio.device.windows
+use kit.audio.fx.limiter
+test use kit.audio.codec
+test use kit.audio.sound
+test use kit.audio.space
+
+up type Setup = {
+    /// Which device, by its `Info.id` from `devices`. "" is the usual one, whichever that is.
+    device: str = "",
+    /// What the mixer works at. 0, and `null`, are as the device does, which is best: nothing is converted. They stay as they
+    /// are then; another device is played to by conversion.
+    rate: i64 = 0,
+    layout: ?block.Layout = null,
+    delay: device.Delay = device.Delay.Usual,
+    /// The device for this program alone. Nobody else is heard, and nothing changes the numbers. `open` fails if it cannot be
+    /// had.
+    alone: bool = false,
+    use_: device.Use = device.Use.Game,
+    /// The mixer's own; its rate and layout are the above.
+    mix: mixer.Setup = mixer.Setup { },
+    /// At the very end, on what the device is given, nothing gets louder than a decibel below full, also between the frames:
+    /// see `kit.audio.fx.limiter`. Otherwise what is too loud is cut off, which rattles. What stays below comes out to the bit.
+    /// It costs a thousandth and a half of a second.
+    limiter: bool = true,
+    /// Something else than Windows' devices. It is freed with the speakers.
+    machine: ?device.Machine = null,
+    /// Who takes the sounds with `mixer.Play.object`: the same `device.spatial` that is the `machine`.
+    objects: ?mixer.Objects = null,
+}
+
+up type State: u8 =
+    | Playing
+    /// There is no device just now. It goes on when one comes.
+    | Waiting
+    /// The device that was asked for by name is away. It goes on when that comes back.
+    | Lost
+    /// By `sleep`.
+    | Asleep
+
+// What another thread wants of the one that plays.
+type Want: u8 = | Nothing | Use | Sleep | Wake | Quit
+
+let ID = 256
+// How long it takes to begin and to end without a click, and how long nothing may be heard from a device before it counts as
+// gone, in milliseconds.
+let SOFT = 5
+let DEAD = 2000
+// How often it is looked for a device while there is none, though nobody said that one came.
+let AGAIN = 500
+
+up type Speakers = {
+    alloc: mem.Allocator,
+    /// What is heard. It is freed with the speakers.
+    mix: *mixer.Mixer,
+    /// How much later than the device says it comes out, in seconds, as from a television: a player has to set it. `heard`
+    /// takes it into account.
+    offset: f64,
+    machine: device.Machine,
+    how: Setup,
+    thread: sync.Thread,
+
+    // One asks at a time, and waits for the answer.
+    asking: sync.Mutex,
+    want: i32,
+    answered: sync.Event,
+    failed: ?block.Err,
+    next: [ID]u8,
+    next_long: i64,
+
+    state: i32,
+    changed: i32,
+    // Which sound comes out when: at `line_ns` it is `line_at` (the bits of an f64), going on by `line_by` a nanosecond. An odd
+    // `line_turn` is that it is being written.
+    line_turn: i64,
+    line_at: i64,
+    line_ns: i64,
+    line_by: i64,
+    // The latest that `heard` said, as it never goes back.
+    told: i64,
+    // Whether the device is on a head, by what it says, and by what who uses it says: -1 is nothing.
+    head: i32,
+    says: i32,
+    // How often the device had nothing left.
+    gaps: i64,
+
+    // The rest is the thread's.
+    // What it wants when it has nothing.
+    empty: i64,
+    id: [ID]u8,
+    id_long: i64,
+    has: device.Opened,
+    is_open: bool,
+    asleep: bool,
+    quit: bool,
+    // How many frames the mixer gave, and had given when this device began.
+    given: i64,
+    began: i64,
+    level: param.Ramp,
+    // The line itself, in frames, and whether it is one yet.
+    at: f64,
+    at_ns: i64,
+    by: f64,
+    straight: bool,
+    // How much later all comes by the limiter, in seconds.
+    late: f64,
+    limiter: ?*limiter.Limiter,
+    // For devices of another layout, or that take no floats.
+    fold: block.Fold,
+    woven: ^f32,
+    room: i64,
+    a: block.Block,
+    b: block.Block,
+    whole: [512]i32,
+    round: codec.Round,
+}
+
+/// Devices that play. Freed by `free`.
+up fn devices(alloc: mem.Allocator) -> device.List ! block.Err {
+    let w = try windows.new(alloc)
+    defer w.free()
+    return w.list(alloc, device.Way.Out)
+}
+
+// ---------------------------------------------------------------------------
+// The thread that plays
+
+fn bits(x: f64) -> i64 {
+    var y = x
+    return (&y as *i64).*
+}
+fn number(x: i64) -> f64 {
+    var y = x
+    return (&y as *f64).*
+}
+
+fn Speakers.publish(s: *Speakers) {
+    let turn = s.line_turn
+    atomic.store(&s.line_turn, turn + 1, atomic.Order.SeqCst)
+    atomic.store(&s.line_at, bits(s.at / s.mix.rate as f64), atomic.Order.SeqCst)
+    atomic.store(&s.line_ns, s.at_ns, atomic.Order.SeqCst)
+    atomic.store(&s.line_by, bits(s.by), atomic.Order.SeqCst)
+    atomic.store(&s.line_turn, turn + 2, atomic.Order.SeqCst)
+}
+
+// The device says now and then how much it has played, a little early or late each time. Of that, an even line is made.
+fn Speakers.follow(s: *Speakers) {
+    let p = s.machine.played()
+    if p == null { return }
+    let is_at = (s.began + math.min(p.frames, s.given - s.began)) as f64
+    if p.frames <= 0 {
+        // It has not begun yet.
+        s.at = is_at
+        s.at_ns = p.ns
+        s.by = 0.0
+        s.straight = false
+        s.publish()
+        return
+    }
+    let past = (p.ns - s.at_ns) as f64 * 1e-9
+    let should = s.at + past * s.by * s.mix.rate as f64
+    let off = is_at - should
+    s.at_ns = p.ns
+    if !s.straight || math.abs(off) > s.mix.rate as f64 * 0.02 || past <= 0.0 {
+        s.at = is_at
+        s.by = 1.0
+        s.straight = true
+    } else {
+        s.at = should + off * 0.05
+        // Two clocks are never quite alike, but by less than this.
+        s.by = math.clamp(s.by + off / s.mix.rate as f64 * 0.02, 0.998, 1.002)
+    }
+    s.publish()
+}
+// Without a device, what is made is heard, by nobody, at once.
+fn Speakers.stand(s: *Speakers, by: f64) {
+    s.at = s.given as f64
+    s.at_ns = time.now_ns()
+    s.by = by
+    s.straight = false
+    s.publish()
+}
+
+// Puts `n` numbers into the device's memory, as it wants them.
+fn Speakers.put(s: *Speakers, from: ^f32, n: i64, to: ^u8) {
+    if s.has.numbers == device.Numbers.Float {
+        mem.copy_bytes(to, from as ^u8, n * 4)
+        return
+    }
+    let bits = math.min(math.min(s.has.bits, 24), s.has.numbers.bytes() * 8)
+    var i = 0
+    loop i < n {
+        let k = math.min(512, n - i)
+        s.round.run(^from[i], k, bits, ^s.whole[0])
+        match s.has.numbers {
+            Short => {
+                let t = ^to[i * 2] as ^i16
+                loop j in 0..k { t[j] = s.whole[j] as i16 }
+            }
+            Three => {
+                loop j in 0..k {
+                    let (x, t) = (s.whole[j], ^to[(i + j) * 3])
+                    t[0] = (x & 0xFF) as u8
+                    t[1] = (x >> 8 & 0xFF) as u8
+                    t[2] = (x >> 16 & 0xFF) as u8
+                }
+            }
+            _ => {
+                let t = ^to[i * 4] as ^i32
+                loop j in 0..k { t[j] = s.whole[j] << (32 - bits) as i32 }
+            }
+        }
+        i += k
+    }
+}
+
+// The next `n` frames into `out`, in the device's layout, rising or falling if the sound begins or ends. `out` may be `woven`
+// for up to `block.FRAMES`.
+fn Speakers.make(s: *Speakers, out: ^f32, n: i64) {
+    let (c, d, l) = (s.mix.layout.channels, s.has.layout.channels, s.limiter)
+    let same = s.has.layout == s.mix.layout
+    s.given += n
+    if same && l == null {
+        s.mix.render(out[0..n * c])
+    } else {
+        var i = 0
+        loop i < n {
+            let k = math.min(n - i, block.FRAMES)
+            s.mix.render(s.woven[0..k * c])
+            s.a.frames = k
+            block.unweave(s.woven[0..k * c], &s.a)
+            var b = &s.a
+            if !same {
+                b = &s.b
+                b.frames = k
+                b.clear()
+                s.fold.add(&s.a, b, 1.0, 1.0)
+                loop m in 0..d { let _ = b.row(m) }
+            }
+            // After the fold, which may add up more than there was.
+            if l != null { l.run(b, null) }
+            block.weave(b, out[i * d..(i + k) * d])
+            i += k
+        }
+    }
+    if !s.level.moving() && s.level.now == 1.0 { return }
+    let long = s.mix.rate * SOFT / 1000
+    var i = 0
+    loop i < n {
+        let k = math.min(math.min(32, n - i), long)
+        let (a, z) = s.level.next(k)
+        loop j in 0..k {
+            let g = a + (z - a) * j as f32 / k as f32
+            loop m in 0..d { out[(i + j) * d + m] *= g }
+        }
+        i += k
+    }
+}
+
+// As many frames as the device wants.
+fn Speakers.fill(s: *Speakers) -> void ! block.Err {
+    let n = try s.machine.room()
+    if n <= 0 { return ok() }
+    // The limiter gives what went into it a while ago.
+    let o = s.how.objects
+    if o != null { o.next(s.given - (if s.has.rate == s.mix.rate { math.round(s.late * s.mix.rate as f64) as i64 } else { 0 })) }
+    if s.empty == 0 {
+        s.empty = n
+    } else if n >= s.empty && s.has.room > s.has.turn {
+        let _ = atomic.fetch_add(&s.gaps, 1, atomic.Order.Relaxed)
+    }
+    let to = try s.machine.give(n)
+    if s.has.numbers == device.Numbers.Float {
+        s.make(to as ^f32, n)
+    } else {
+        let d = s.has.layout.channels
+        var i = 0
+        loop i < n {
+            let k = math.min(n - i, block.FRAMES)
+            s.make(s.woven, k)
+            s.put(s.woven, k * d, ^to[i * d * s.has.numbers.bytes()])
+            i += k
+        }
+    }
+    return s.machine.given(n, false)
+}
+
+/// Whether they are on somebody's head just now, as far as is known: whether `mixer.Setup.ears` are used, if there are any.
+up fn Speakers.worn(s: *Speakers) -> bool {
+    let x = atomic.load(&s.says, atomic.Order.Relaxed)
+    return (if x < 0 { atomic.load(&s.head, atomic.Order.Relaxed) } else { x }) != 0
+}
+/// Says that they are on somebody's head, or are not, whichever device it is; `null` leaves it to the device again, which is so
+/// from the start. Windows knows what is plugged in by its name for the socket, which is often just "Speakers", so a program
+/// with `mixer.Setup.ears` has this in its settings.
+up fn Speakers.wear(s: *Speakers, on: ?bool) {
+    let x: i32 = if on == null { -1 } else if on { 1 } else { 0 }
+    atomic.store(&s.says, x, atomic.Order.Relaxed)
+    s.mix.wear(s.worn())
+}
+
+fn Speakers.begin(s: *Speakers) -> void ! block.Err {
+    let has = try s.machine.open(&device.Open { place: device.Place.Speakers(s.id[0..s.id_long] as str), rate: s.how.rate, delay: s.how.delay, alone: s.how.alone, use_: s.how.use_ })
+    s.has = has
+    s.is_open = true
+    return ok()
+}
+// Lets it sound, once there is a mixer.
+fn Speakers.sound(s: *Speakers) -> void ! block.Err {
+    s.a.layout = s.mix.layout
+    s.b.layout = s.has.layout
+    atomic.store(&s.head, if s.has.head { 1 } else { 0 }, atomic.Order.Relaxed)
+    s.mix.wear(s.worn())
+    if s.has.layout != s.mix.layout { s.fold = block.Fold.usual(s.mix.layout, s.has.layout) }
+    let l = s.limiter
+    if l != null {
+        try l.prepare(s.mix.rate, s.has.layout)
+        l.clear()
+        // What it hears ahead comes first, or the sound would begin with a jump after so many frames of nothing.
+        s.level = param.Ramp.at(1.0)
+        var left = l.latency()
+        loop left > 0 {
+            let k = math.min(left, block.FRAMES)
+            s.make(s.woven, k)
+            left -= k
+        }
+    }
+    s.began = s.given
+    s.level = param.Ramp.at(0.0)
+    let _ = s.level.go(1.0, s.mix.rate * SOFT / 1000, param.Curve.Straight)
+    s.stand(0.0)
+    s.empty = 0
+    try s.fill()
+    try s.machine.start()
+    atomic.store(&s.state, State.Playing as i32, atomic.Order.Release)
+    return ok()
+}
+fn Speakers.drop(s: *Speakers) {
+    s.machine.stop()
+    s.machine.close()
+    s.is_open = false
+}
+// Down to nothing, and until that has been heard.
+fn Speakers.hush(s: *Speakers) {
+    if !s.is_open { return }
+    let _ = s.level.go(0.0, s.mix.rate * SOFT / 1000, param.Curve.Straight)
+    let until = time.now_ns() + 200000000
+    var end = 0
+    loop time.now_ns() < until {
+        s.fill() catch { break }
+        if !s.level.moving() && end == 0 { end = s.given }
+        let p = s.machine.played()
+        if end > 0 && (p == null || p.frames + s.began >= end) { break }
+        let _ = s.machine.wait(10)
+    }
+    s.drop()
+}
+
+fn Speakers.answer(s: *Speakers, why: ?block.Err) {
+    s.failed = why
+    atomic.store(&s.want, Want.Nothing as i32, atomic.Order.Release)
+    s.answered.set()
+}
+
+// Tries to open and to play. What was asked for by name and is not there is `Lost`.
+fn Speakers.attempt(s: *Speakers) -> void ! block.Err {
+    let named = s.id_long > 0
+    s.begin() catch |x| {
+        atomic.store(&s.state, (if named { State.Lost } else { State.Waiting }) as i32, atomic.Order.Release)
+        return err(x)
+    }
+    s.sound() catch |x| {
+        s.drop()
+        atomic.store(&s.state, (if named { State.Lost } else { State.Waiting }) as i32, atomic.Order.Release)
+        return err(x)
+    }
+    return ok()
+}
+
+fn Speakers.orders(s: *Speakers) {
+    let want = atomic.load(&s.want, atomic.Order.Acquire)
+    if want == Want.Nothing as i32 { return }
+    if want == Want.Quit as i32 {
+        s.hush()
+        s.quit = true
+        s.answer(null)
+    } else if want == Want.Sleep as i32 {
+        if !s.asleep {
+            s.hush()
+            s.asleep = true
+            s.stand(0.0)
+            s.mix.drive(false)
+            atomic.store(&s.state, State.Asleep as i32, atomic.Order.Release)
+        }
+        s.answer(null)
+    } else if want == Want.Wake as i32 {
+        if s.asleep {
+            s.asleep = false
+            s.mix.drive(true)
+            s.attempt() catch { s.stand(1.0) }
+        }
+        s.answer(null)
+    } else {
+        let (id, long) = (s.id, s.id_long)
+        s.hush()
+        s.id = s.next
+        s.id_long = s.next_long
+        if s.asleep {
+            s.answer(null)
+            return
+        }
+        var why: ?block.Err = null
+        s.attempt() catch |x| { why = x }
+        // The usual one may be away, but one with a name must be there: back to the one before.
+        if why != null && s.id_long > 0 {
+            s.id = id
+            s.id_long = long
+            s.attempt() catch { s.stand(1.0) }
+        } else {
+            if why != null { s.stand(1.0) }
+            why = null
+        }
+        s.answer(why)
+    }
+}
+
+fn first_time(s: *Speakers) -> void ! block.Err {
+    var why: ?block.Err = null
+    s.begin() catch |x| { why = x }
+    if why != null && (s.id_long > 0 || s.how.alone) { return err(why) }
+    var set = s.how.mix
+    let layout = s.how.layout
+    set.rate = s.has.rate
+    if why != null && s.how.rate > 0 { set.rate = s.how.rate }
+    set.layout = if layout != null { layout } else { s.has.layout }
+    s.mix = try mixer.Mixer.new(s.alloc, set)
+    if s.how.limiter {
+        let l = limiter.Limiter.new(s.alloc, limiter.Settings { }, limiter.AHEAD)
+        l.prepare(set.rate, set.layout) catch { }
+        s.late = l.latency() as f64 / set.rate as f64
+        s.limiter = l
+    }
+    s.mix.beside(s.how.objects)
+    // From now on every device is asked for this rate.
+    s.how.rate = set.rate
+    s.mix.drive(true)
+    if why == null { s.sound() catch |x| {
+        s.drop()
+        why = x
+    } }
+    if why != null {
+        atomic.store(&s.state, State.Waiting as i32, atomic.Order.Release)
+        s.stand(1.0)
+    }
+    return ok()
+}
+
+fn play(s: *Speakers) -> u32 {
+    first_time(s) catch |x| {
+        s.drop()
+        s.failed = x
+        s.answered.set()
+        return 1
+    }
+    s.failed = null
+    s.answered.set()
+    var tried = time.now_ns()
+    // When something was last heard from the device, and up to when the mixer has run without one.
+    var alive = tried
+    var ran = tried
+    loop {
+        let was = s.is_open
+        s.orders()
+        if s.quit { break }
+        let news = s.machine.news()
+        if news.any { atomic.store(&s.changed, 1, atomic.Order.Release) }
+        if s.asleep {
+            let _ = s.machine.wait(1000)
+            continue
+        }
+        let now = time.now_ns()
+        if s.is_open && !was { alive = now }
+        var again = !s.is_open && (news.any || now - tried > AGAIN * 1000000)
+        if s.is_open {
+            if news.lost {
+                s.drop()
+                again = true
+            } else if news.usual && s.id_long == 0 {
+                s.hush()
+                again = true
+            }
+        }
+        if again {
+            tried = now
+            s.attempt() catch { s.stand(1.0) }
+            alive = time.now_ns()
+        }
+        if !s.is_open {
+            if was || again { ran = time.now_ns() }
+            // Ten milliseconds at a time, as if there were a device.
+            let turn = s.mix.rate / 100
+            loop time.now_ns() - ran >= 10000000 {
+                var left = turn
+                loop left > 0 {
+                    let k = math.min(left, block.FRAMES)
+                    s.mix.render(s.woven[0..k * s.mix.layout.channels])
+                    s.given += k
+                    left -= k
+                }
+                ran += 10000000
+            }
+            s.stand(1.0)
+            let _ = s.machine.wait(10)
+            continue
+        }
+        let woke = s.machine.wait(100)
+        if woke == device.Woke.Due { alive = time.now_ns() }
+        var good = time.now_ns() - alive < DEAD * 1000000
+        s.fill() catch { good = false }
+        if good {
+            s.follow()
+        } else {
+            s.drop()
+            tried = time.now_ns()
+            s.attempt() catch { s.stand(1.0) }
+            alive = time.now_ns()
+            ran = alive
+        }
+    }
+    return 0
+}
+
+// ---------------------------------------------------------------------------
+// What a program calls
+
+fn Speakers.done(s: *Speakers) {
+    let alloc = s.alloc
+    s.machine.free()
+    let l = s.limiter
+    if l != null { l.free() }
+    mem.free_array[f32](alloc, s.woven, s.room)
+    // They were made for the most channels there are.
+    s.a.layout = block.Layout.of(block.CHANNELS)
+    s.b.layout = s.a.layout
+    s.a.free(alloc)
+    s.b.free(alloc)
+    mem.destroy(alloc, s)
+}
+
+/// Opens it, and lets it sound: what plays in `mix` is heard from now on.
+up fn open(alloc: mem.Allocator, how: Setup) -> *Speakers ! block.Err {
+    if how.device.len > ID || how.rate < 0 || how.rate > 1000000 { return err(block.Err.Refused) }
+    let given = how.machine
+    let machine: device.Machine = if given != null { given } else { (try windows.new(alloc)) as device.Machine }
+    let s = mem.create[Speakers](alloc)
+    mem.zero_bytes(s as ^u8, sizeof(Speakers))
+    let most = block.Layout.of(block.CHANNELS)
+    s.alloc = alloc
+    s.machine = machine
+    s.how = how
+    s.answered = sync.Event.new(true)
+    s.id_long = how.device.len
+    loop i in 0..how.device.len { s.id[i] = how.device[i] }
+    s.has = device.Opened { }
+    s.says = -1
+    s.level = param.Ramp.at(0.0)
+    s.room = block.FRAMES * block.CHANNELS
+    s.woven = mem.alloc_array[f32](alloc, s.room)
+    s.a = block.Block.new(alloc, most, 48000)
+    s.b = block.Block.new(alloc, most, 48000)
+    s.fold = block.Fold.usual(block.STEREO, block.STEREO)
+    s.round = codec.Round { }
+    s.thread = sync.spawn(play, s)
+    s.answered.wait()
+    let why = s.failed
+    if why != null {
+        s.thread.join()
+        s.done()
+        return err(why)
+    }
+    return ok(s)
+}
+
+fn Speakers.ask(s: *Speakers, want: Want, id: str) -> void ! block.Err {
+    s.asking.lock()
+    defer s.asking.unlock()
+    loop i in 0..id.len { s.next[i] = id[i] }
+    s.next_long = id.len
+    atomic.store(&s.want, want as i32, atomic.Order.Release)
+    s.machine.wake()
+    s.answered.wait()
+    let why = s.failed
+    return if why != null { err(why) } else { ok() }
+}
+
+/// Goes over to another device, or, by "", to whichever is the usual one. If one that is named is not there, all stays as it
+/// was, and that is the error.
+up fn Speakers.choose(s: *Speakers, id: str) -> void ! block.Err {
+    if id.len > ID { return err(block.Err.NotFound) }
+    return s.ask(Want.Use, id)
+}
+/// Falls silent, over 5 ms, and lets go of the device: a player that is paused, a program nobody looks at. The mixer's time
+/// stands still, and it may be asked all it can be asked.
+up fn Speakers.sleep(s: *Speakers) { s.ask(Want.Sleep, "") catch { } }
+/// Goes on where it fell silent.
+up fn Speakers.wake(s: *Speakers) { s.ask(Want.Wake, "") catch { } }
+
+up fn Speakers.state(s: *Speakers) -> State {
+    let x = atomic.load(&s.state, atomic.Order.Acquire)
+    return if x == State.Playing as i32 { State.Playing } else if x == State.Waiting as i32 { State.Waiting } else if x == State.Lost as i32 { State.Lost } else { State.Asleep }
+}
+/// Whether devices came, went or changed since it was last asked, so that a list of them is no longer right.
+up fn Speakers.changed(s: *Speakers) -> bool { return atomic.exchange(&s.changed, 0, atomic.Order.AcqRel) != 0 }
+
+/// The time of the mixer, as `mix.now` gives it, that comes out of the speakers at this moment. It is for all that has to go
+/// together with sound for an eye or a thumb: what is drawn, and when a key was pressed. It goes on evenly, not by blocks, and
+/// never back.
+up fn Speakers.heard(s: *Speakers) -> f64 {
+    var x = 0.0
+    loop {
+        let turn = atomic.load(&s.line_turn, atomic.Order.SeqCst)
+        let (at, ns, by) = (atomic.load(&s.line_at, atomic.Order.SeqCst), atomic.load(&s.line_ns, atomic.Order.SeqCst), atomic.load(&s.line_by, atomic.Order.SeqCst))
+        if (turn & 1) != 0 || atomic.load(&s.line_turn, atomic.Order.SeqCst) != turn { continue }
+        // If the thread that plays is held up, this does not run away from it.
+        let past = math.clamp((time.now_ns() - ns) as f64 * 1e-9, 0.0, 0.1)
+        x = number(at) + past * number(by) - s.late
+        break
+    }
+    x = math.clamp(x, 0.0, s.mix.now())
+    // Never back, whichever thread asked last.
+    loop {
+        let told = atomic.load(&s.told, atomic.Order.Acquire)
+        if number(told) >= x {
+            x = number(told)
+            break
+        }
+        if atomic.compare_exchange(&s.told, told, bits(x), atomic.Order.AcqRel) == told { break }
+    }
+    return x - s.offset
+}
+/// How often the device had nothing left to play because this machine was too late, which is heard as a click or a gap. Not
+/// known with `Setup.alone` or by `device.spatial`, which want all of their room filled each time.
+up fn Speakers.gaps(s: *Speakers) -> i64 { return atomic.load(&s.gaps, atomic.Order.Relaxed) }
+/// How long it is from the mixer to the ear just now, in seconds.
+up fn Speakers.delay(s: *Speakers) -> f64 { return s.mix.now() - s.heard() }
+
+/// Fades over 5 ms, ends, and frees all of it, `mix` too.
+up fn Speakers.free(s: *Speakers) {
+    s.ask(Want.Quit, "") catch { }
+    s.thread.join()
+    s.mix.free()
+    s.done()
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+fn tone(frame: i64) -> f32 { return math.sin(frame as f64 * 0.0628318530717958) as f32 * 0.5 }
+// The left side of all that a device was given.
+fn left_side(x: []f32, channels: i64, out: []f32) {
+    loop i in 0..out.len { out[i] = x[i * channels] }
+}
+
+test "what plays is what the device is given, and it is known when it is heard" {
+    let n = none.new(&mem.heap, 48000, block.STEREO)
+    let s = try open(&mem.heap, Setup { machine: n })
+    var x: [4800]f32 = [0.0; 4800]
+    loop i in 0..4800 { x[i] = tone(i) }
+    var one = sound.of(&mem.heap, [x[..]][..], 48000, sound.Hold.Float)
+    defer one.free()
+    assert(s.state() == State.Playing && n.run(480))
+    let v = s.mix.play(&one, mixer.Play { at: 0.1 })
+    var before = 0.0
+    loop i in 0..30 {
+        assert(n.run(480))
+        let h = s.heard()
+        // Two turns of 10 ms lie ready, the limiter has 1.7; and this clock runs faster than time does, which the line follows
+        // by 20 ms at most. The rest is for a machine that is busy.
+        assert(h >= before && s.mix.now() - h >= 0.0 && s.delay() < 0.08)
+        before = h
+    }
+    assert(before > 0.28 && s.mix.state(v) == mixer.State.Over)
+    loop i in 0..4800 { assert(n.heard.slice()[(4800 + i) * 2] == x[i] && n.heard.slice()[(4800 + i) * 2 + 1] == x[i]) }
+    s.offset = 0.05
+    assert(s.heard() < 0.29)
+    assert(s.gaps() == 0)
+    n.slip(4800)
+    assert(n.run(480) && s.gaps() == 1)
+    s.free()
+}
+
+fn opened(n: *none.None) -> i64 {
+    n.lock.lock()
+    defer n.lock.unlock()
+    return n.opened
+}
+
+test "a device goes and another comes, and time goes on" {
+    let n = none.new(&mem.heap, 48000, block.STEREO)
+    let s = try open(&mem.heap, Setup { machine: n, limiter: false })
+    var x: [48000]f32 = [0.0; 48000]
+    loop i in 0..48000 { x[i] = 0.25 }
+    var one = sound.of(&mem.heap, [x[..]][..], 48000, sound.Hold.Float)
+    defer one.free()
+    one.repeat = codec.Repeat { from: 0, to: 48000 }
+    let v = s.mix.play(&one, mixer.Play { })
+    assert(n.run(4800))
+    n.lose()
+    loop s.state() == State.Playing { time.sleep_ms(1) }
+    let (then, heard, from) = (s.mix.now(), s.heard(), time.now_ns())
+    // Nobody hears it, and it goes on, no faster than time does. (On a busy machine its thread may be let run late.)
+    loop (s.mix.now() < then + 0.08 || s.heard() < heard + 0.05) && time.now_ns() < from + 5000000000 { time.sleep_ms(1) }
+    let gone = s.mix.now() - then
+    assert(s.state() == State.Waiting && gone >= 0.08 && s.heard() >= heard + 0.05)
+    assert(gone < (time.now_ns() - from) as f64 / 1e9 + 0.3)
+    assert(s.mix.state(v) == mixer.State.Playing && s.changed() && !s.changed())
+    n.heard.clear()
+    n.back(44100, block.SEVEN_ONE)
+    assert(n.run(4800) && s.state() == State.Playing && opened(n) == 2)
+    // At the mixer's rate still, on the front of it, and it comes up evenly.
+    assert(n.asked.rate == 48000 && n.heard.len >= 4800 * 8)
+    let h = n.heard.slice()
+    assert(h[0] == 0.0 && h[120 * 8] > 0.12 && h[120 * 8] < 0.13 && h[1000 * 8] == 0.25 && h[1000 * 8 + 1] == 0.25 && h[1000 * 8 + 2] == 0.0)
+    // Another is chosen while this one still works: this one is let fade.
+    n.heard.clear()
+    n.back(48000, block.STEREO)
+    let until = time.now_ns() + 5000000000
+    loop opened(n) < 3 && time.now_ns() < until {
+        n.slip(48)
+        time.sleep_ms(1)
+    }
+    assert(opened(n) == 3 && n.run(4800))
+    s.mix.forget(&one)
+    s.free()
+}
+
+test "what is too loud is held at the mark, also when a fold adds it up" {
+    let n = none.new(&mem.heap, 48000, block.STEREO)
+    let s = try open(&mem.heap, Setup { machine: n, layout: block.SEVEN_ONE })
+    var x: [48000]f32 = [0.0; 48000]
+    loop i in 0..48000 { x[i] = tone(i) * 2.0 }
+    let row = x[..]
+    var one = sound.of(&mem.heap, [row, row, row, row, row, row, row, row][..], 48000, sound.Hold.Float)
+    defer one.free()
+    let _ = s.mix.play(&one, mixer.Play { gain: 2.0 })
+    assert(n.run(24000))
+    let most = block.peak(n.heard.slice())
+    assert(most <= 0.891251 && most > 0.85)
+    s.mix.forget(&one)
+    s.free()
+}
+
+test "it sleeps and wakes without a click, and time stands meanwhile" {
+    let n = none.new(&mem.heap, 48000, block.STEREO)
+    n.has.numbers = device.Numbers.Short
+    let s = try open(&mem.heap, Setup { machine: n, rate: 48000 })
+    var x: [4800]f32 = [0.0; 4800]
+    loop i in 0..4800 { x[i] = tone(i) }
+    var one = sound.of(&mem.heap, [x[..]][..], 48000, sound.Hold.Float)
+    defer one.free()
+    one.repeat = codec.Repeat { from: 0, to: 4800 }
+    assert(n.run(960))
+    let _ = s.mix.play(&one, mixer.Play { fade: 0.01 })
+    assert(n.run(4800))
+    let t = sync.spawn(asleep, s)
+    // The device goes on meanwhile, so that the end is played as it fades.
+    loop s.state() != State.Asleep {
+        n.slip(48)
+        time.sleep_ms(1)
+    }
+    t.join()
+    let now = s.mix.now()
+    time.sleep_ms(30)
+    assert(s.mix.now() == now && s.heard() <= now)
+    s.wake()
+    assert(n.run(4800) && s.state() == State.Playing && s.mix.now() > now)
+    var most: f32 = 0.0
+    let h = n.heard.slice()
+    loop i in 1..n.heard.len / 2 { most = math.max(most, math.abs(h[i * 2] - h[i * 2 - 2])) }
+    assert(most < 0.034)
+    // The sound may go while it sleeps, though nobody makes any then.
+    s.sleep()
+    s.mix.forget(&one)
+    s.free()
+}
+fn asleep(s: *Speakers) -> u32 {
+    s.sleep()
+    return 0
+}
+
+test "a device by name must be there, the usual one need not" {
+    let n = none.new(&mem.heap, 48000, block.STEREO)
+    let _ = open(&mem.heap, Setup { machine: n, device: "away" }) catch |x| {
+        assert(x == block.Err.NotFound)
+        let m = none.new(&mem.heap, 48000, block.STEREO)
+        m.there = false
+        let s = try open(&mem.heap, Setup { machine: m })
+        assert(s.state() == State.Waiting && s.mix.rate == 48000)
+        m.back(48000, block.STEREO)
+        assert(m.run(480) && s.state() == State.Playing)
+        s.choose("away") catch |y| { assert(y == block.Err.NotFound) }
+        assert(s.state() == State.Playing && s.id_long == 0)
+        try s.choose("none")
+        assert(s.id_long == 4)
+        m.lose()
+        loop s.state() == State.Playing { time.sleep_ms(1) }
+        assert(s.state() == State.Lost)
+        // The usual one will not do: it waits for its own.
+        m.back(48000, block.STEREO)
+        assert(m.run(480) && s.state() == State.Playing)
+        s.free()
+        return
+    }
+    assert(false)
+}
+
+// What goes past the mix, by the device's frames.
+type Beside = { row: [9600]f32, first: i64 }
+fn Beside.places(o: *Beside) -> i64 { return 4 }
+fn Beside.put(o: *Beside, i: i64, frame: i64, row: []f32, at: [3]f32) { loop k in 0..row.len { if frame + k < 9600 { o.row[frame + k] += row[k] } } }
+fn Beside.next(o: *Beside, frame: i64) { if o.first < 0 { o.first = frame } }
+
+test "a sound beside the mix is heard with it, to the frame" {
+    let n = none.new(&mem.heap, 48000, block.STEREO)
+    var o = Beside { row: [0.0; 9600], first: -1 }
+    let s = try open(&mem.heap, Setup { machine: n, objects: &o })
+    var x: [4800]f32 = [0.0; 4800]
+    loop i in 0..4800 { x[i] = tone(i) * 0.5 }
+    var one = sound.of(&mem.heap, [x[..]][..], 48000, sound.Hold.Float)
+    defer one.free()
+    s.mix.listen(space.Listener { ahead: [0.0, 0.0, -1.0], above: [0.0, 1.0, 0.0] })
+    let air = space.Fall { air: 0.0 }
+    let at = space.Place { at: [0.0, 0.0, -1.0], fall: &air }
+    s.mix.begin(0.05)
+    let _ = s.mix.play(&one, mixer.Play { place: at })
+    let _ = s.mix.play(&one, mixer.Play { place: at, object: true })
+    s.mix.go()
+    assert(n.run(9000))
+    // The device's first frame is the mixer's first, though the limiter took some before it.
+    assert(o.first == 0)
+    loop i in 0..8000 { assert(math.abs(n.heard.slice()[i * 2] * math.sqrt(2.0) as f32 - o.row[i]) < 1e-5) }
+    s.free()
+    assert(math.abs(o.row[2400 + 1025]) > 0.01)
+}
+
+test type Twice = { ran: i64 }
+test fn Twice.prepare(t: *Twice, rate: i64) -> void ! block.Err { return ok() }
+test fn Twice.floats(t: *Twice) -> i64 { return 1 }
+test fn Twice.aim(t: *Twice, w: *space.Worn, way: [3]f32, far: f32, wide: f32) { w.known = true }
+test fn Twice.run(t: *Twice, w: *space.Worn, row: []f32, left: []f32, right: []f32, first: f32, last: f32) { t.ran += 1 }
+
+test "ears are used when the device is on a head, or when it is said that it is" {
+    let n = none.new(&mem.heap, 48000, block.STEREO)
+    n.has.head = true
+    var t = Twice { ran: 0 }
+    let s = try open(&mem.heap, Setup { machine: n, mix: mixer.Setup { ears: &t } })
+    defer s.free()
+    assert(s.worn())
+    var row: [100]f32 = [0.1; 100]
+    var x = sound.of(&mem.heap, [row[..]][..], 48000, sound.Hold.Float)
+    defer x.free()
+    s.mix.listen(space.Listener { ahead: [0.0, 0.0, -1.0], above: [0.0, 1.0, 0.0] })
+    let _ = s.mix.play(&x, mixer.Play { repeat: mixer.Again.Always, place: space.Place { at: [0.0, 0.0, -1.0] } })
+    let runs = fn(n: *none.None, t: *Twice) -> bool {
+        // What changes is heard after what lay ready, and goes over in 20 ms.
+        assert(n.run(4800))
+        let was = atomic.load(&t.ran, atomic.Order.SeqCst)
+        assert(n.run(4800))
+        return atomic.load(&t.ran, atomic.Order.SeqCst) != was
+    }
+    assert(runs(n, &t))
+    s.wear(false)
+    assert(!s.worn() && !runs(n, &t))
+    s.wear(null)
+    assert(s.worn() && runs(n, &t))
+    // Another device, that is on no head.
+    n.lose()
+    n.has.head = false
+    n.back(48000, block.STEREO)
+    let until = time.now_ns() + 3000000000
+    loop s.worn() && time.now_ns() < until { time.sleep_ms(5) }
+    assert(!s.worn() && !runs(n, &t))
+    s.wear(true)
+    assert(s.worn() && runs(n, &t))
+}

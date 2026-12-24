@@ -1,0 +1,613 @@
+//! FLAC files: sound without loss, at about half the size of WAV. Read are all that the format allows, from 4 to 32 bits and up
+//! to eight channels, each frame checked by its sums.
+//!
+//!     let f = try flac.open(alloc, try codec.file(alloc, "song.flac"))        // a codec.Reader
+
+use std.bits
+use std.math
+use std.mem
+use std.str as text
+use kit.audio.block
+use kit.audio.codec
+use tags
+
+// ---------------------------------------------------------------------------
+// The sums
+
+fn table8() -> [256]u8 {
+    var out: [256]u8 = [0; 256]
+    loop i in 0..256 {
+        var c = i
+        loop k in 0..8 { c = if (c & 0x80) != 0 { (c << 1) ^ 0x07 } else { c << 1 } }
+        out[i] = c as u8
+    }
+    return out
+}
+let SUM8: [256]u8 = table8()
+// The sum of 16 bits, eight bytes at a time: a table for each of the eight.
+fn table16() -> [8 * 256]u16 {
+    var out: [8 * 256]u16 = [0; 8 * 256]
+    loop i in 0..256 {
+        var c = i << 8
+        loop k in 0..8 { c = if (c & 0x8000) != 0 { ((c << 1) ^ 0x8005) & 0xFFFF } else { (c << 1) & 0xFFFF } }
+        out[i] = c as u16
+    }
+    loop t in 1..8 {
+        loop i in 0..256 {
+            let c = out[(t - 1) * 256 + i] as i64
+            out[t * 256 + i] = (((c << 8) & 0xFFFF) ^ out[c >> 8] as i64) as u16
+        }
+    }
+    return out
+}
+let SUM16: [8 * 256]u16 = table16()
+
+/// The sum that ends each frame.
+up fn sum16(b: []u8) -> i64 {
+    let (t, p, n) = (SUM16[..].ptr, b.ptr, b.len)
+    var (c, i) = (0, 0)
+    loop i + 8 <= n {
+        let (x, y) = (c >> 8 ^ p[i] as i64, (c & 255) ^ p[i + 1] as i64)
+        let a = t[7 * 256 + x] ^ t[6 * 256 + y] ^ t[5 * 256 + p[i + 2] as i64] ^ t[4 * 256 + p[i + 3] as i64]
+        let b = t[3 * 256 + p[i + 4] as i64] ^ t[2 * 256 + p[i + 5] as i64] ^ t[256 + p[i + 6] as i64] ^ t[p[i + 7] as i64]
+        c = (a ^ b) as i64
+        i += 8
+    }
+    loop i < n {
+        c = ((c << 8) & 0xFFFF) ^ t[(c >> 8) ^ p[i] as i64] as i64
+        i += 1
+    }
+    return c
+}
+/// The sum that ends the beginning of each frame.
+up fn sum8(b: []u8) -> i64 {
+    var c = 0
+    loop x in b { c = SUM8[c ^ x as i64] as i64 }
+    return c
+}
+
+// ---------------------------------------------------------------------------
+// Bits
+
+// The highest first. There are always eight bytes more than are read, so that nothing need be asked while they are taken: only
+// at the end of a frame whether it went too far.
+type Bits = { p: ^u8, at: i64, end: i64 }
+
+// The next 57 bits and more, at the top.
+fn Bits.see(b: *Bits) -> u64 {
+    if b.at > b.end { return 0 }
+    return bits.swap_bytes((^b.p[b.at >> 3] as *u64).*) << (b.at & 7) as u64
+}
+// Up to 56 bits.
+fn Bits.take(b: *Bits, n: i64) -> i64 {
+    if n == 0 { return 0 }
+    let x = b.see() >> (64 - n) as u64
+    b.at += n
+    return x as i64
+}
+fn Bits.signed(b: *Bits, n: i64) -> i64 {
+    if n == 0 { return 0 }
+    let x = b.see() as i64 >> (64 - n)
+    b.at += n
+    return x
+}
+// How many noughts there are before the next one, and past it.
+fn Bits.noughts(b: *Bits) -> i64 {
+    var n = 0
+    loop {
+        let x = b.see()
+        if x != 0 {
+            let z = bits.clz(x)
+            b.at += z + 1
+            return n + z
+        }
+        n += 56
+        b.at += 56
+        if b.at > b.end { return n }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// One channel of a frame
+
+// `n` numbers in Rice codes of `k` bits: how many noughts, a one, and `k` bits more, the lowest of it all saying the sign.
+fn rice[T](b: *Bits, out: ^T, n: i64, k: i64) {
+    let (p, end) = (b.p, b.end)
+    var at = b.at
+    loop i in 0..n {
+        let x = if at <= end { bits.swap_bytes((^p[at >> 3] as *u64).*) << (at & 7) as u64 } else { 1 << 63 }
+        let z = bits.clz(x)
+        var v: i64 = 0
+        if z + 1 + k <= 57 {
+            // The one that ends the noughts is among them.
+            v = (x >> (63 - z - k) as u64) as i64 + ((z - 1) << k)
+            at += z + 1 + k
+        } else {
+            b.at = at
+            let high = b.noughts()
+            v = (high << k) | b.take(k)
+            at = b.at
+        }
+        out[i] = ((v >> 1) ^ -(v & 1)) as T
+    }
+    b.at = at
+}
+
+// What is left when a channel was foretold: `n - order` numbers from `out[order]` on, in parts that each have a code of their
+// own.
+fn residue[T](b: *Bits, out: ^T, n: i64, order: i64) -> bool {
+    let wide = b.take(2)
+    if wide > 1 { return false }
+    let parts = b.take(4)
+    let each = n >> parts
+    if each << parts != n || each < order { return false }
+    var at = order
+    loop part in 0..1 << parts {
+        let many = if part == 0 { each - order } else { each }
+        let k = b.take(4 + wide)
+        if k == (if wide == 0 { 15 } else { 31 }) {
+            let raw = b.take(5)
+            loop i in 0..many { out[at + i] = b.signed(raw) as T }
+        } else {
+            rice(b, ^out[at], many, k)
+        }
+        at += many
+        if b.at > b.end { return false }
+    }
+    return true
+}
+
+// Adds to what is left what the `order` numbers before foretell. The nearest one, which has only just been made, is added last,
+// so that each number waits for as little as can be.
+fn foretell[T](x: ^T, n: i64, w: ^i64, order: i64, down: i64) {
+    if order <= 4 {
+        let (a, b, c, d) = (w[0], if order > 1 { w[1] } else { 0 }, if order > 2 { w[2] } else { 0 }, if order > 3 { w[3] } else { 0 })
+        // Those that are not there are taken for the first, and count nothing.
+        let (q, r, s) = (math.min(2, order), math.min(3, order), order)
+        loop i in order..n {
+            let sum = ((x[i - s] as i64 *% d) +% (x[i - r] as i64 *% c)) +% (x[i - q] as i64 *% b) +% (x[i - 1] as i64 *% a)
+            x[i] = (x[i] as i64 +% (sum >> down)) as T
+        }
+        return
+    }
+    if order == 8 {
+        let (a, b, c, d) = (w[0], w[1], w[2], w[3])
+        let (e, f, g, h) = (w[4], w[5], w[6], w[7])
+        loop i in 8..n {
+            let far = ((x[i - 8] as i64 *% h) +% (x[i - 7] as i64 *% g)) +% ((x[i - 6] as i64 *% f) +% (x[i - 5] as i64 *% e))
+            let near = (far +% (x[i - 4] as i64 *% d)) +% ((x[i - 3] as i64 *% c) +% (x[i - 2] as i64 *% b))
+            x[i] = (x[i] as i64 +% ((near +% (x[i - 1] as i64 *% a)) >> down)) as T
+        }
+        return
+    }
+    let four = order / 4 * 4
+    loop i in order..n {
+        let y = ^x[i - order]
+        // From the furthest to the nearest: the weights the other way about.
+        var (sum, k) = (0, 0)
+        loop k < order - four {
+            sum = sum +% (y[k] as i64 *% w[order - 1 - k])
+            k += 1
+        }
+        loop k < order {
+            let v = ^w[order - 4 - k]
+            sum = sum +% (((y[k] as i64 *% v[3]) +% (y[k + 1] as i64 *% v[2])) +% (y[k + 2] as i64 *% v[1])) +% (y[k + 3] as i64 *% v[0])
+            k += 4
+        }
+        x[i] = (x[i] as i64 +% (sum >> down)) as T
+    }
+}
+
+let FIXED: [5][4]i64 = [[0, 0, 0, 0], [1, 0, 0, 0], [2, -1, 0, 0], [3, -3, 1, 0], [4, -6, 4, -1]]
+
+fn channel[T](b: *Bits, out: ^T, n: i64, size: i64) -> bool {
+    if b.take(1) != 0 { return false }
+    let kind = b.take(6)
+    var spare = 0
+    if b.take(1) == 1 { spare = b.noughts() + 1 }
+    let wide = size - spare
+    if wide < 1 { return false }
+    if kind == 0 {
+        let x = b.signed(wide) as T
+        loop i in 0..n { out[i] = x }
+    } else if kind == 1 {
+        loop i in 0..n { out[i] = b.signed(wide) as T }
+    } else if kind >= 8 && kind <= 12 {
+        let order = kind - 8
+        if order > n { return false }
+        loop i in 0..order { out[i] = b.signed(wide) as T }
+        if !residue(b, out, n, order) { return false }
+        if order > 0 {
+            var w = FIXED[order]
+            foretell(out, n, w[..].ptr, order, 0)
+        }
+    } else if kind >= 32 {
+        let order = kind - 31
+        if order > n { return false }
+        loop i in 0..order { out[i] = b.signed(wide) as T }
+        let fine = b.take(4) + 1
+        let down = b.signed(5)
+        if fine == 16 || down < 0 { return false }
+        var w: [32]i64 = [0; 32]
+        loop i in 0..order { w[i] = b.signed(fine) }
+        if !residue(b, out, n, order) { return false }
+        foretell(out, n, w[..].ptr, order, down)
+    } else {
+        return false
+    }
+    if spare > 0 { loop i in 0..n { out[i] = (out[i] as i64 << spare) as T } }
+    return b.at <= b.end
+}
+
+// ---------------------------------------------------------------------------
+// The file
+
+type Point = { frame: i64, at: i64 }
+// How a frame begins.
+type Head = { at: i64, long: i64, frames: i64, first: i64, channels: i64, how: i64, bits: i64 }
+
+/// A file being read: a `codec.Reader`.
+up type Flac = {
+    alloc: mem.Allocator,
+    src: codec.In,
+    said: codec.Info,
+    notes: codec.Tags,
+    // Where the sound begins, how many frames a frame of the file has at most, and how many bytes.
+    data: i64,
+    most: i64,
+    fat: i64,
+    points: []Point,
+    points_room: i64,
+    // The bytes of the file around `src.at`: `have` of them from `start` on, and eight noughts.
+    buf: ^u8,
+    room: i64,
+    start: i64,
+    have: i64,
+    // The frame that is open: a row a channel, of `i32`, or of `i64` for 32 bits, and which of the sound's frames they are.
+    rows: ^i64,
+    first: i64,
+    many: i64,
+    // The next frame of the sound that is asked for.
+    at: i64,
+}
+
+let RATES: [12]i64 = [0, 88200, 176400, 192000, 8000, 16000, 22050, 24000, 32000, 44100, 48000, 96000]
+let SIZES: [8]i64 = [0, 8, 12, 0, 16, 20, 24, 32]
+
+// Makes sure that `n` bytes from `at` are held, or as many as there are: how many.
+fn Flac.hold(f: *Flac, at: i64, n: i64) -> i64 ! block.Err {
+    if at < f.start || at + n > f.start + f.have {
+        var kept = 0
+        if at >= f.start && at < f.start + f.have {
+            kept = f.start + f.have - at
+            mem.move_bytes(f.buf, ^f.buf[at - f.start], kept)
+        }
+        f.start = at
+        f.have = kept
+        let got = try f.src.from.read(at + kept, f.buf[kept..f.room - 8])
+        f.have += got
+        mem.zero_bytes(^f.buf[f.have], 8)
+    }
+    return ok(math.min(n, f.start + f.have - at))
+}
+
+// The beginning of a frame at `at` of the file, or `null` if none is there.
+fn Flac.head(f: *Flac, at: i64) -> ?Head ! block.Err {
+    let n = try f.hold(at, 16)
+    if n < 6 { return ok(null) }
+    let p = ^f.buf[at - f.start]
+    if p[0] != 0xFF || (p[1] & 0xFE) != 0xF8 { return ok(null) }
+    let (long, rate, how, size) = (p[2] as i64 >> 4, p[2] as i64 & 15, p[3] as i64 >> 4, (p[3] as i64 >> 1) & 7)
+    if long == 0 || rate == 15 || how > 10 || size == 3 || (p[3] & 1) != 0 { return ok(null) }
+    // Which one it is, in the way UTF-8 has it, of up to 36 bits.
+    var x = p[4] as i64
+    var i = 5
+    if x >= 0xC0 {
+        if x == 0xFF { return ok(null) }
+        let more = bits.clz((x ^ 0xFF) as u8) - 1
+        x &= (0x3F >> more)
+        loop k in 0..more {
+            if (p[i] & 0xC0) != 0x80 { return ok(null) }
+            x = x << 6 | (p[i] & 0x3F) as i64
+            i += 1
+        }
+    } else if x >= 0x80 {
+        return ok(null)
+    }
+    var frames = 0
+    if long == 1 {
+        frames = 192
+    } else if long < 6 {
+        frames = 576 << (long - 2)
+    } else if long == 6 {
+        frames = p[i] as i64 + 1
+        i += 1
+    } else if long == 7 {
+        frames = (p[i] as i64 << 8 | p[i + 1] as i64) + 1
+        i += 2
+    } else {
+        frames = 256 << (long - 8)
+    }
+    if rate == 12 { i += 1 }
+    if rate == 13 || rate == 14 { i += 2 }
+    if i + 1 > n || sum8(p[0..i]) != p[i] as i64 { return ok(null) }
+    let channels = if how < 8 { how + 1 } else { 2 }
+    let of = if size == 0 { f.said.bits } else { SIZES[size] }
+    // What the file does not say of itself is not to be believed.
+    if channels != f.said.layout.channels || of != f.said.bits || frames > f.most { return ok(null) }
+    return ok(Head { at, long: i + 1, frames, first: if (p[1] & 1) == 1 { x } else { x * f.most }, channels, how, bits: of })
+}
+
+// Undoes what two channels were made into: one and the difference, or their mean and it.
+fn apart[T](l: ^T, r: ^T, n: i64, how: i64) {
+    var i = 0
+    if sizeof(T) == 4 {
+        loop i + 8 <= n {
+            let (a, b) = (^l[i] as *[8]i32, ^r[i] as *[8]i32)
+            if how == 8 {
+                b.* = a.* -% b.*
+            } else if how == 9 {
+                a.* = a.* +% b.*
+            } else {
+                let m = (a.* << 1) | (b.* & 1)
+                let s = b.*
+                a.* = (m +% s) >> 1
+                b.* = (m -% s) >> 1
+            }
+            i += 8
+        }
+    }
+    loop i < n {
+        let (a, b) = (l[i] as i64, r[i] as i64)
+        if how == 8 {
+            r[i] = (a -% b) as T
+        } else if how == 9 {
+            l[i] = (a +% b) as T
+        } else {
+            let m = (a << 1) | (b & 1)
+            l[i] = ((m +% b) >> 1) as T
+            r[i] = ((m -% b) >> 1) as T
+        }
+        i += 1
+    }
+}
+
+fn frame_of[T](f: *Flac, h: Head) -> i64 {
+    var b = Bits { p: ^f.buf[h.at - f.start], at: h.long * 8, end: (f.start + f.have - h.at) * 8 }
+    let rows = f.rows as ^T
+    loop c in 0..h.channels {
+        // The difference of two needs a bit more.
+        let more = if (h.how == 8 || h.how == 10) && c == 1 || h.how == 9 && c == 0 { 1 } else { 0 }
+        if !channel(&b, ^rows[c * f.most], h.frames, h.bits + more) { return -1 }
+    }
+    if h.how >= 8 { apart(rows, ^rows[f.most], h.frames, h.how) }
+    return (b.at + 7) / 8
+}
+
+// Opens the frame at `src.at` and goes past it. `false` is the end.
+fn Flac.next(f: *Flac) -> bool ! block.Err {
+    let at = f.src.at
+    f.many = 0
+    if at >= f.src.long { return ok(false) }
+    let h = try f.head(at)
+    if h == null {
+        // What others put at the end, an ID3v1 mostly, is no sound; and neither is anything once all frames are there.
+        let all = f.said.frames
+        if (all != null && f.at >= all) || f.src.long - at <= 128 { return ok(false) }
+        return err(block.Err.Broken(at))
+    }
+    let _ = try f.hold(at, f.fat)
+    let long = if h.bits < 32 { frame_of[i32](f, h) } else { frame_of[i64](f, h) }
+    if long < 0 || long + 2 > f.start + f.have - at { return err(block.Err.Broken(at)) }
+    let p = ^f.buf[at - f.start]
+    if sum16(p[0..long]) != (p[long] as i64 << 8 | p[long + 1] as i64) { return err(block.Err.Broken(at)) }
+    f.first = h.first
+    f.many = h.frames
+    f.src.at = at + long + 2
+    return ok(true)
+}
+
+fn Flac.parse(f: *Flac) -> void ! block.Err {
+    let n = &f.src
+    // Some put an ID3v2 before it.
+    let id = try n.look(10)
+    if id.len == 10 && id[0] == 'I' && id[1] == 'D' && id[2] == '3' {
+        n.at = 10 + ((id[6] as i64 & 127) << 21 | (id[7] as i64 & 127) << 14 | (id[8] as i64 & 127) << 7 | id[9] as i64 & 127)
+    }
+    let name = try n.look(4)
+    if name.len < 4 || name[0] != 'f' || name[1] != 'L' || name[2] != 'a' || name[3] != 'C' { return err(block.Err.Unknown) }
+    n.at += 4
+    var (last, first) = (false, true)
+    loop !last {
+        let at = n.at
+        let h = try n.number(4, true)
+        last = h >> 31 == 1
+        let (kind, long) = ((h >> 24) & 127, h & 0xFFFFFF)
+        let body = n.at
+        if first != (kind == 0) || long > n.left() { return err(block.Err.Broken(at)) }
+        first = false
+        if kind == 0 {
+            let b = try n.take(34)
+            let x = codec.number(b, 10, 8, true)
+            f.most = codec.number(b, 2, 2, true)
+            f.fat = codec.number(b, 7, 3, true)
+            f.said.rate = (x >> 44) & 0xFFFFF
+            let channels = ((x >> 41) & 7) + 1
+            f.said.bits = ((x >> 36) & 31) + 1
+            f.said.layout = block.Layout.of(channels)
+            let frames = x & 0xFFFFFFFFF
+            if frames > 0 { f.said.frames = frames }
+            if f.most < 16 || f.said.rate == 0 || f.said.bits < 4 { return err(block.Err.Broken(body)) }
+            // One that is no smaller than what it holds as it is has some bytes more.
+            let worst = f.most * channels * (f.said.bits + 1) / 8 + 64 + channels * 8
+            f.fat = if f.fat > 0 { math.min(f.fat, worst) } else { worst }
+        } else if kind == 3 && f.points.len == 0 {
+            let many = long / 18
+            let p = mem.alloc_array[Point](f.alloc, math.max(many, 1))
+            var k = 0
+            loop i in 0..many {
+                let b = try n.take(18)
+                let (frame, to) = (codec.number(b, 0, 8, true), codec.number(b, 8, 8, true))
+                // Room that was left for more says the most there is; what is out of order is nothing.
+                if frame < 0 || to < 0 || (k > 0 && (frame <= p[k - 1].frame || to <= p[k - 1].at)) { continue }
+                p[k] = Point { frame, at: to }
+                k += 1
+            }
+            f.points = p[0..k]
+            f.points_room = math.max(many, 1)
+        } else if (kind == 4 || kind == 6) && long > 0 {
+            // Words and pictures, which may be long.
+            let all = mem.alloc_array[u8](f.alloc, long)
+            defer mem.free_array[u8](f.alloc, all, long)
+            let got = try n.from.read(body, all[0..long])
+            if kind == 4 { tags.comments(&f.notes, all[0..got]) } else { tags.picture(&f.notes, all[0..got]) }
+        }
+        n.at = body + long
+    }
+    f.data = n.at
+    let mask = f.notes.find("WAVEFORMATEXTENSIBLE_CHANNEL_MASK")
+    if mask != null && mask.len > 2 {
+        let m = text.parse_hex(mask[2..]) catch { 0 }
+        if m > 0 { f.said.layout.mask = m as u32 }
+    }
+    f.said.repeat = tags.repeat(&f.notes, f.said.frames)
+    return ok()
+}
+
+up fn Flac.free(f: *Flac) {
+    if f.room > 0 {
+        mem.free_array[u8](f.alloc, f.buf, f.room)
+        mem.free_array[i64](f.alloc, f.rows, f.most * f.said.layout.channels)
+    }
+    if f.points_room > 0 { mem.free_array[Point](f.alloc, f.points.ptr, f.points_room) }
+    f.notes.free()
+    f.src.free()
+    mem.destroy(f.alloc, f)
+}
+
+/// Reads what the file says, of whatever `from` has. `from` is the reader's from here on, whether it can be read or not.
+up fn open(alloc: mem.Allocator, from: codec.From) -> *Flac ! block.Err {
+    let f = mem.create[Flac](alloc)
+    let src = codec.In.new(alloc, from)
+    f.* = Flac {
+        alloc, src, notes: codec.Tags.new(alloc),
+        said: codec.Info { format: codec.Format.Flac, rate: 0, layout: block.MONO, frames: null, bits: 0, floats: false, repeat: null },
+        data: 0, most: 0, fat: 0, points: (src.buf as ^Point)[0..0], points_room: 0, buf: src.buf, room: 0, start: 0, have: 0,
+        rows: src.buf as ^i64, first: 0, many: 0, at: 0,
+    }
+    f.parse() catch |e| {
+        f.free()
+        return err(e)
+    }
+    f.room = f.fat + 65536
+    f.buf = mem.alloc_array[u8](alloc, f.room)
+    f.rows = mem.alloc_array[i64](alloc, f.most * f.said.layout.channels)
+    f.src.at = f.data
+    return ok(f)
+}
+
+up fn Flac.info(f: *Flac) -> codec.Info { return f.said }
+up fn Flac.tags(f: *Flac) -> *codec.Tags { return &f.notes }
+
+up fn Flac.read(f: *Flac, rows: []^f32, frames: i64) -> i64 ! block.Err {
+    let c = f.said.layout.channels
+    assert(rows.len == c)
+    var done = 0
+    let scale = 1.0 as f32 / (1 << (f.said.bits - 1)) as f32
+    loop done < frames {
+        let inside = f.at - f.first
+        if f.many == 0 || inside >= f.many || inside < 0 {
+            let more = f.next() catch |e| { return if done > 0 { ok(done) } else { err(e) } }
+            if !more { break }
+            // One that is out of place cannot be what comes next.
+            if f.first > f.at || f.first + f.many <= f.at { return if done > 0 { ok(done) } else { err(block.Err.Broken(f.src.at)) } }
+            continue
+        }
+        var n = math.min(frames - done, f.many - inside)
+        // The last one may be filled up.
+        let all = f.said.frames
+        if all != null { n = math.min(n, all - f.at) }
+        if n <= 0 { break }
+        loop k in 0..c {
+            let to = ^rows[k][done]
+            if f.said.bits < 32 {
+                let from = ^(f.rows as ^i32)[k * f.most + inside]
+                var i = 0
+                loop i + 8 <= n {
+                    (^to[i] as *[8]f32).* = (^from[i] as *[8]i32).* as [8]f32 * scale
+                    i += 8
+                }
+                loop i < n {
+                    to[i] = from[i] as f32 * scale
+                    i += 1
+                }
+            } else {
+                let from = ^f.rows[k * f.most + inside]
+                loop i in 0..n { to[i] = (from[i] as f64 * scale as f64) as f32 }
+            }
+        }
+        done += n
+        f.at += n
+    }
+    return ok(done)
+}
+
+up fn Flac.seek(f: *Flac, frame: i64) -> void ! block.Err {
+    let all = f.said.frames
+    let to = if all != null { math.clamp(frame, 0, all) } else { math.max(frame, 0) }
+    f.at = to
+    // It may be in the one that is open.
+    if f.many > 0 && to >= f.first && to < f.first + f.many { return ok() }
+    f.many = 0
+    if all != null && to == all {
+        f.src.at = f.src.long
+        return ok()
+    }
+    // A frame that begins no later than it lies at `low` or after, and one that begins later at `high`.
+    var (low, high) = (f.data, f.src.long)
+    loop p in f.points {
+        if p.frame <= to && f.data + p.at < f.src.long { low = math.max(low, f.data + p.at) }
+        if p.frame > to {
+            high = math.min(high, f.data + p.at)
+            break
+        }
+    }
+    // Halving, until so little lies between that reading on is quicker.
+    loop high - low > 2 * f.fat {
+        let mid = low + (high - low) / 2
+        // The next beginning from there on that is one.
+        var at = mid
+        var found: ?Head = null
+        loop at < high && at < mid + 2 * f.fat {
+            let n = try f.hold(at, 4096)
+            if n < 6 { break }
+            var step = n
+            loop i in 0..n - 1 {
+                if f.buf[at - f.start + i] == 0xFF && (f.buf[at - f.start + i + 1] & 0xFE) == 0xF8 {
+                    step = i
+                    break
+                }
+            }
+            if step == n {
+                at += n - 1
+                continue
+            }
+            at += step
+            found = try f.head(at)
+            if found != null { break }
+            at += 1
+        }
+        if found != null && found.first <= to {
+            if found.at == low { break }
+            low = found.at
+        } else {
+            high = mid
+        }
+    }
+    f.src.at = low
+    loop {
+        let more = try f.next()
+        if !more { return ok() }
+        if f.first + f.many > to { return ok() }
+    }
+}

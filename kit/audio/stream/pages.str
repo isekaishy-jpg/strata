@@ -1,0 +1,894 @@
+//! Any place of one large file, by many voices at once: a sampler's gigabytes, of which little is in memory.
+//!
+//!     let piano = try pages.open(readers, "piano.wav", pages.Setup { })
+//!     defer piano.free()
+//!     try piano.keep(81000, 24000)                            // the first half second of a note, so that it can begin at once
+//!     let h = try piano.head(pages.Region { from: 81000, frames: 480000 })
+//!     let v = m.play_from(h, mixer.Play { pitch: 1.06 })
+//!     ...
+//!     m.forget_source(h)
+//!     h.free()
+//!
+//! The file is read by pages of 16,384 frames, of which `Setup.pages` are held for all voices together. `Readers`' threads
+//! bring those that a voice comes to, and before that where its repeat goes back to. What is kept by `keep` stays. A page that
+//! is not there in time is silent, faded in and out, the time goes on, and `Pages.waited` says how much it was.
+//!
+//! A `Head` is one voice's place: a `mixer.Source` with a `Tape`, which can be used again and again. Whoever reads at places of
+//! its own uses `Head.aim` to say where it will be, and `Pages.copy`.
+
+use std.atomic
+use std.math
+use std.mem
+use std.sync
+use std.time
+use std.vec
+use kit.audio.block
+use kit.audio.codec
+use kit.audio.codec.any
+use kit.audio.mixer
+use kit.audio.sound
+use kit.audio.stream
+
+/// Frames in a page.
+up let PAGE = 16384
+// Over this many frames sound comes and goes where a page is not there.
+let EASE = 64
+let LONG = 0x7FFFFFFF
+let NEVER = 1 << 40
+let LAST = 1 << 40
+// How much has to be there after a frame that is gone to, so that the next page can still come in time.
+let AFTER = PAGE / 2
+
+up type Setup = {
+    /// How many are held, from 4 to 65,536, besides what is kept. One of two channels is 128 KB, and a voice needs about four.
+    pages: i64 = 32,
+}
+
+/// A part of the file that is played as if it were a sound of its own.
+up type Region = {
+    from: i64 = 0,
+    /// 0 is to the end of the file.
+    frames: i64 = 0,
+    /// In frames of the region; `null` is none, whatever the file says.
+    repeat: ?codec.Repeat = null,
+}
+
+// A page's place in memory. `pins` is by how many it is being read, or -1 while it is being written.
+type Spot = { page: i64, pins: i32, age: i64, loud: i32 }
+type Kept = { from: i64, frames: i64, data: ^f32, loud: f32 }
+
+up type Pages = {
+    readers: *stream.Readers,
+    info: codec.Info,
+    /// How long the file is.
+    frames: i64,
+    from: codec.Reader,
+    // Where the reader is.
+    spot: i64,
+    kept: vec.Vec[Kept],
+    // For each page of the file which spot has it, counted from 1; the spots; and their rows, one after another.
+    where: ^i32,
+    many: i64,
+    spots: []Spot,
+    data: ^f32,
+    // The threads' that read, and of those who add heads.
+    guard: sync.Mutex,
+    heads: vec.Vec[*Head],
+    clock: i64,
+    late: i64,
+    failed: ?block.Err,
+}
+
+/// One voice's place in a file.
+up type Head = {
+    pages: *Pages,
+    region: Region,
+    turns: sound.Turns,
+    // The next frame, as the pass counts; and how it is known to those who read: that, the pass, or `LAST`, whether anything is
+    // needed, and the frame it is to go to next, or -1.
+    at: i64,
+    again: ?codec.Repeat,
+    shown: i64,
+    shown_done: i64,
+    active: i32,
+    goal: i64,
+    leave: bool,
+    // What sounded last, and how far it has come and gone.
+    held: [block.CHANNELS]f32,
+    ease: i64,
+    dry: bool,
+}
+
+fn Pages.channels(p: *Pages) -> i64 { return p.info.layout.channels }
+fn Pages.row(p: *Pages, spot: i64, channel: i64) -> ^f32 { return ^p.data[(spot * p.channels() + channel) * PAGE] }
+
+// The first kept part that ends after this frame.
+fn Pages.kept_after(p: *Pages, frame: i64) -> i64 {
+    let k = p.kept.slice()
+    var (low, high) = (0, k.len)
+    loop low < high {
+        let mid = (low + high) / 2
+        if k[mid].from + k[mid].frames <= frame { low = mid + 1 } else { high = mid }
+    }
+    return low
+}
+// The kept part that has it, or -1.
+fn Pages.kept_at(p: *Pages, frame: i64) -> i64 {
+    let k = p.kept_after(frame)
+    return if k < p.kept.len && p.kept.slice()[k].from <= frame { k } else { -1 }
+}
+/// Whether this frame can be read now; those before and after the file always can.
+up fn Pages.there(p: *Pages, frame: i64) -> bool {
+    return frame < 0 || frame >= p.frames || p.kept_at(frame) >= 0 || atomic.load(&p.where[frame / PAGE], atomic.Order.Acquire) != 0
+}
+
+// What is not there yet for a voice to go to this frame, or -1. What was kept is taken to be enough.
+fn Pages.missing(p: *Pages, frame: i64) -> i64 {
+    if p.kept_at(frame) >= 0 { return -1 }
+    if !p.there(frame) { return frame }
+    return if p.there(frame + AFTER) { -1 } else { frame + AFTER }
+}
+
+// Takes hold of the spot that has a page, or gives -1.
+fn Pages.hold(p: *Pages, page: i64) -> i64 {
+    let s = atomic.load(&p.where[page], atomic.Order.Acquire) as i64 - 1
+    if s < 0 { return -1 }
+    let x = &p.spots[s]
+    loop {
+        let n = atomic.load(&x.pins, atomic.Order.Relaxed)
+        if n < 0 { return -1 }
+        if atomic.compare_exchange(&x.pins, n, n + 1, atomic.Order.AcqRel) == n { break }
+    }
+    // It may have become another's before it was held.
+    if atomic.load(&x.page, atomic.Order.Acquire) == page { return s }
+    let _ = atomic.fetch_sub(&x.pins, 1, atomic.Order.Release)
+    return -1
+}
+fn Pages.let_go(p: *Pages, s: i64) {
+    let x = &p.spots[s]
+    atomic.store(&x.age, atomic.fetch_add(&p.clock, 1, atomic.Order.Relaxed), atomic.Order.Relaxed)
+    let _ = atomic.fetch_sub(&x.pins, 1, atomic.Order.Release)
+}
+
+// Copies frames that are one after another, up to where it is another page: how many, and whether they were there.
+fn Pages.some(p: *Pages, first: i64, frames: i64, rows: []^f32, to: i64) -> (i64, bool) {
+    if first < 0 || first >= p.frames {
+        let n = if first < 0 { math.min(-first, frames) } else { frames }
+        loop c in 0..rows.len { mem.zero_bytes(^rows[c][to] as ^u8, n * 4) }
+        return (n, true)
+    }
+    let k = p.kept_after(first)
+    if k < p.kept.len && p.kept.slice()[k].from <= first {
+        let x = &p.kept.slice()[k]
+        let n = math.min(frames, x.from + x.frames - first)
+        loop c in 0..rows.len { mem.copy_bytes(^rows[c][to] as ^u8, ^x.data[c * x.frames + first - x.from] as ^u8, n * 4) }
+        return (n, true)
+    }
+    let page = first / PAGE
+    var n = math.min(math.min(frames, (page + 1) * PAGE - first), p.frames - first)
+    let s = p.hold(page)
+    if s < 0 {
+        // What is kept may begin before the page ends.
+        return (if k < p.kept.len { math.min(n, p.kept.slice()[k].from - first) } else { n }, false)
+    }
+    loop c in 0..rows.len { mem.copy_bytes(^rows[c][to] as ^u8, ^p.row(s, c)[first - page * PAGE] as ^u8, n * 4) }
+    p.let_go(s)
+    return (n, true)
+}
+fn Pages.fail(p: *Pages, e: block.Err) {
+    p.guard.lock()
+    p.failed = e
+    p.guard.unlock()
+}
+// Reads frames of the file, one after another: how many there were.
+fn Pages.read(p: *Pages, first: i64, frames: i64, rows: []^f32) -> i64 {
+    if p.spot != first {
+        p.from.seek(first) catch |e| {
+            p.fail(e)
+            return 0
+        }
+        p.spot = first
+    }
+    var got = 0
+    var to: [block.CHANNELS]^f32 = [rows[0]; block.CHANNELS]
+    loop got < frames {
+        loop c in 0..rows.len { to[c] = ^rows[c][got] }
+        let n = p.from.read(to[0..rows.len], frames - got) catch |e| {
+            p.fail(e)
+            0
+        }
+        if n == 0 { break }
+        got += n
+        p.spot += n
+    }
+    loop c in 0..rows.len { mem.zero_bytes(^rows[c][got] as ^u8, (frames - got) * 4) }
+    return got
+}
+fn loudest(rows: []^f32, frames: i64) -> f32 {
+    var most: f32 = 0.0
+    loop c in 0..rows.len { most = math.max(most, block.peak(rows[c][0..frames])) }
+    return most
+}
+// Reads a page into a spot: `false` if somebody just now reads from that.
+fn Pages.bring(p: *Pages, page: i64, spot: i64) -> bool {
+    let x = &p.spots[spot]
+    if atomic.compare_exchange(&x.pins, 0, -1, atomic.Order.AcqRel) != 0 { return false }
+    if x.page >= 0 { atomic.store(&p.where[x.page], 0, atomic.Order.Release) }
+    atomic.store(&x.page, -1, atomic.Order.Release)
+    let c = p.channels()
+    var rows: [block.CHANNELS]^f32 = [p.data; block.CHANNELS]
+    loop k in 0..c { rows[k] = p.row(spot, k) }
+    let n = math.min(PAGE, p.frames - page * PAGE)
+    let _ = p.read(page * PAGE, n, rows[0..c])
+    var loud = loudest(rows[0..c], n)
+    atomic.store(&x.loud, (&loud as *i32).*, atomic.Order.Relaxed)
+    atomic.store(&x.age, atomic.fetch_add(&p.clock, 1, atomic.Order.Relaxed), atomic.Order.Relaxed)
+    atomic.store(&x.page, page, atomic.Order.Release)
+    atomic.store(&x.pins, 0, atomic.Order.Release)
+    atomic.store(&p.where[page], (spot + 1) as i32, atomic.Order.Release)
+    return true
+}
+// For `Setup.waits`: the page with this frame, here and now, in the place of the one that was read longest ago.
+fn Pages.fetch(p: *Pages, frame: i64) {
+    if p.there(frame) || p.failed != null { return }
+    var spot = 0
+    loop i in 1..p.spots.len { if p.spots[i].age < p.spots[spot].age { spot = i } }
+    let _ = p.bring(frame / PAGE, spot)
+}
+/// Frames of the file, from `first` on, a row a channel; silence where there are none, and where a page is not there. `false`
+/// if one was not. Any thread may, and it never waits, unless `stream.Setup.waits`: then only one may, and it is always there.
+up fn Pages.copy(p: *Pages, first: i64, rows: []^f32, frames: i64) -> bool {
+    var (i, all) = (0, true)
+    loop i < frames {
+        if p.readers.waits { p.fetch(first + i) }
+        let (n, there) = p.some(first + i, frames - i, rows, i)
+        if !there {
+            loop c in 0..rows.len { mem.zero_bytes(^rows[c][i] as ^u8, n * 4) }
+            all = false
+        }
+        i += n
+    }
+    return all
+}
+
+// ---------------------------------------------------------------------------
+// The threads that read
+
+// Where a head is, for those who read: they hold `guard`. The two numbers may be of two moments, and then the next time is
+// right.
+fn Head.way(h: *Head) -> (i64, sound.Turns) {
+    var t = sound.Turns.of(h.again, 0, h.region.frames)
+    if t.passes > 0 { t.done = math.clamp(atomic.load(&h.shown_done, atomic.Order.Relaxed), 0, t.passes - 1) }
+    return (atomic.load(&h.shown, atomic.Order.Relaxed), t)
+}
+// In how many frames a head comes to a page, if it does within `far`, and `NEVER` if not.
+fn Head.reaches(h: *Head, page: i64, far: i64) -> i64 {
+    if atomic.load(&h.active, atomic.Order.Acquire) == 0 { return NEVER }
+    var (i, t) = h.way()
+    var gone = 0
+    loop gone < far {
+        let (at, many, back) = t.spot(i, h.region.frames)
+        if at < 0 { return NEVER }
+        let n = math.min(many, far - gone)
+        let first = h.region.from + (if back { at - n + 1 } else { at })
+        let (low, high) = (page * PAGE, (page + 1) * PAGE)
+        if first < high && first + n > low {
+            if first >= low && !back { return gone }
+            let here = h.region.from + at
+            return gone + (if back { math.max(here - high + 1, 0) } else { math.max(low - here, 0) })
+        }
+        gone += n
+        i += n
+        // More of a short repeat brings nothing new.
+        if gone > PAGE * 2 + (t.to - t.from) * 2 && t.passes > 0 { return NEVER }
+    }
+    return NEVER
+}
+// How far ahead a head is looked after.
+fn Pages.far(p: *Pages) -> i64 { return math.max((p.readers.ahead * p.info.rate as f64 * 2.0) as i64, PAGE) }
+
+// The first of the heads that are to go to a page, or `NEVER`.
+fn Pages.goal_of(p: *Pages, page: i64) -> i64 {
+    loop i in 0..p.heads.len {
+        let h = p.heads.slice()[i]
+        let goal = atomic.load(&h.goal, atomic.Order.Acquire)
+        if goal < 0 { continue }
+        let first = h.region.from + goal
+        if first / PAGE == page || (first + AFTER) / PAGE == page { return i }
+    }
+    return NEVER
+}
+
+// The page that is missing soonest, in how many frames, and which spot is to give way for it; or -1.
+//
+// With too few pages for all, someone goes without, and it must not be everybody by turns: one that is needed at most a page
+// later than the missing one stays. Those that a head is to go to stay but for what is needed within a page, and for an earlier
+// head's, so that one after another gets all that it waits for.
+fn Pages.needed(p: *Pages) -> (i64, i64, i64) {
+    let far = p.far()
+    var (page, soon, goer) = (-1, NEVER, -1)
+    p.guard.lock()
+    defer p.guard.unlock()
+    loop k in 0..p.heads.len {
+        let h = p.heads.slice()[k]
+        let goal = atomic.load(&h.goal, atomic.Order.Acquire)
+        if goal >= 0 && soon > PAGE / 4 {
+            let miss = p.missing(h.region.from + goal)
+            if miss >= 0 {
+                page = miss / PAGE
+                soon = PAGE / 4
+                goer = k
+            }
+        }
+        if atomic.load(&h.active, atomic.Order.Acquire) == 0 { continue }
+        var (i, t) = h.way()
+        var gone = 0
+        // From page to page along its way.
+        loop gone < far && gone < soon {
+            let (at, many, back) = t.spot(i, h.region.frames)
+            if at < 0 { break }
+            let here = h.region.from + at
+            if !p.there(here) {
+                page = here / PAGE
+                soon = gone
+                goer = -1
+                break
+            }
+            let rest = if back { here % PAGE + 1 } else { PAGE - here % PAGE }
+            // What is kept may end within a page.
+            let k = p.kept_at(here)
+            var n = math.min(many, rest)
+            if k >= 0 {
+                let x = &p.kept.slice()[k]
+                n = math.min(n, if back { here - x.from + 1 } else { x.from + x.frames - here })
+            }
+            gone += n
+            i += n
+        }
+    }
+    if page < 0 { return (-1, NEVER, -1) }
+    var (spot, best, oldest) = (-1, soon + PAGE, NEVER << 20)
+    loop i in 0..p.spots.len {
+        let x = &p.spots[i]
+        if atomic.load(&x.pins, atomic.Order.Relaxed) != 0 { continue }
+        if x.page < 0 { return (page, soon, i) }
+        let goal = p.goal_of(x.page)
+        if goal < NEVER && (if goer >= 0 { goal <= goer } else { soon >= PAGE }) { continue }
+        var next = NEVER
+        loop h in p.heads.slice() { next = math.min(next, h.reaches(x.page, math.min(far, next))) }
+        let age = atomic.load(&x.age, atomic.Order.Relaxed)
+        if next > best || (next == best && age < oldest) {
+            best = next
+            oldest = age
+            spot = i
+        }
+    }
+    return (page, soon, spot)
+}
+up fn Pages.hunger(p: *Pages) -> f32 {
+    let (page, soon, spot) = p.needed()
+    if page < 0 || spot < 0 || p.failed != null { return 0.0 }
+    return 0.3 + 4.0 * (1.0 - soon as f32 / p.far() as f32)
+}
+up fn Pages.feed(p: *Pages) {
+    let (page, _, spot) = p.needed()
+    if page >= 0 && spot >= 0 { let _ = p.bring(page, spot) }
+}
+
+// ---------------------------------------------------------------------------
+// The file
+
+/// Of anything that reads, which is its own from here on, whether this goes well or not. A file that does not say how long it
+/// is is read through once.
+up fn open_from(r: *stream.Readers, from: codec.Reader, how: Setup) -> *Pages ! block.Err {
+    let info = from.info()
+    let c = info.layout.channels
+    if c < 1 || c > block.CHANNELS || how.pages < 4 || how.pages > 65536 {
+        from.free()
+        return err(if c < 1 || c > block.CHANNELS { block.Err.Unsupported } else { block.Err.Refused })
+    }
+    let a = r.alloc
+    let data = mem.alloc_array[f32](a, how.pages * c * PAGE)
+    var frames = 0
+    let said = info.frames
+    if said != null {
+        frames = said
+    } else {
+        var rows: [block.CHANNELS]^f32 = [data; block.CHANNELS]
+        loop k in 0..c { rows[k] = ^data[k * PAGE] }
+        loop {
+            // One that breaks off ends there.
+            let n = from.read(rows[0..c], PAGE) catch { 0 }
+            if n == 0 { break }
+            frames += n
+        }
+    }
+    if frames > LONG {
+        mem.free_array[f32](a, data, how.pages * c * PAGE)
+        from.free()
+        return err(block.Err.Unsupported)
+    }
+    let many = frames / PAGE + 1
+    let spots = mem.alloc_array[Spot](a, how.pages)[0..how.pages]
+    loop i in 0..spots.len { spots[i] = Spot { page: -1, pins: 0, age: 0, loud: 0 } }
+    let p = mem.create[Pages](a)
+    p.* = Pages {
+        readers: r, info, frames, from, spot: if said != null { 0 } else { frames }, kept: vec.Vec.new[Kept](a), where: mem.alloc_array[i32](a, many),
+        many, spots, data, guard: sync.Mutex { }, heads: vec.Vec.new[*Head](a), clock: 0, late: 0, failed: null,
+    }
+    mem.zero_bytes(p.where as ^u8, many * 4)
+    r.join(p)
+    return ok(p)
+}
+up fn open(r: *stream.Readers, path: str, how: Setup) -> *Pages ! block.Err { return open_from(r, try any.open(r.alloc, path), how) }
+
+/// Keeps a part of it in memory for good: the beginning of a region, which then can be played without waiting. It is read here
+/// and now. Nothing may play from the file yet.
+up fn Pages.keep(p: *Pages, from: i64, frames: i64) -> void ! block.Err {
+    let r = p.readers
+    // With the threads away, the reader is the caller's.
+    r.part(p)
+    defer r.join(p)
+    var (a, z) = (math.clamp(from, 0, p.frames), math.clamp(from + frames, 0, p.frames))
+    // Together with those that it touches.
+    var at = 0
+    loop at < p.kept.len && p.kept.slice()[at].from + p.kept.slice()[at].frames < a { at += 1 }
+    loop at < p.kept.len && p.kept.slice()[at].from <= z {
+        let x = p.kept.remove(at)
+        a = math.min(a, x.from)
+        z = math.max(z, x.from + x.frames)
+        mem.free_array[f32](r.alloc, x.data, x.frames * p.channels())
+    }
+    let n = z - a
+    if n <= 0 { return ok() }
+    let c = p.channels()
+    let data = mem.alloc_array[f32](r.alloc, n * c)
+    var rows: [block.CHANNELS]^f32 = [data; block.CHANNELS]
+    loop k in 0..c { rows[k] = ^data[k * n] }
+    let _ = p.read(a, n, rows[0..c])
+    p.kept.insert(at, Kept { from: a, frames: n, data, loud: loudest(rows[0..c], n) })
+    let e = p.failed
+    if e != null { return err(e) }
+    return ok()
+}
+/// For how many seconds, all voices together, pages were not there.
+up fn Pages.waited(p: *Pages) -> f64 { return atomic.load(&p.late, atomic.Order.Relaxed) as f64 / p.info.rate as f64 }
+/// What was wrong with a file that could not be read on: nothing more of it is.
+up fn Pages.broken(p: *Pages) -> ?block.Err {
+    p.guard.lock()
+    defer p.guard.unlock()
+    return p.failed
+}
+up fn Pages.tags(p: *Pages) -> *codec.Tags { return p.from.tags() }
+
+/// All its heads have to be freed before.
+up fn Pages.free(p: *Pages) {
+    assert(p.heads.len == 0)
+    let a = p.readers.alloc
+    p.readers.part(p)
+    p.from.free()
+    loop x in p.kept.slice() { mem.free_array[f32](a, x.data, x.frames * p.channels()) }
+    p.kept.free()
+    p.heads.free()
+    mem.free_array[i32](a, p.where, p.many)
+    mem.free_array[f32](a, p.data, p.spots.len * p.channels() * PAGE)
+    mem.free_array[Spot](a, p.spots.ptr, p.spots.len)
+    mem.destroy(a, p)
+}
+
+// ---------------------------------------------------------------------------
+// One voice
+
+/// A place for one voice. `Refused` is a region that is not in the file.
+up fn Pages.head(p: *Pages, region: Region) -> *Head ! block.Err {
+    var r = region
+    if r.frames == 0 { r.frames = p.frames - r.from }
+    if r.from < 0 || r.frames < 0 || r.from + r.frames > p.frames { return err(block.Err.Refused) }
+    let h = mem.create[Head](p.readers.alloc)
+    h.* = Head {
+        pages: p, region: r, turns: sound.Turns.of(r.repeat, 0, r.frames), at: 0, again: r.repeat, shown: 0, shown_done: 0, active: 0, goal: -1, leave: false,
+        held: [0.0; block.CHANNELS], ease: EASE, dry: false,
+    }
+    p.guard.lock()
+    p.heads.push(h)
+    p.guard.unlock()
+    return ok(h)
+}
+/// Its voice has to be over.
+up fn Head.free(h: *Head) {
+    let p = h.pages
+    p.guard.lock()
+    loop i in 0..p.heads.len {
+        if p.heads.slice()[i] == h {
+            let _ = p.heads.swap_remove(i)
+            break
+        }
+    }
+    p.guard.unlock()
+    mem.destroy(p.readers.alloc, h)
+}
+/// Another region, for the next voice. None may play it.
+up fn Head.move(h: *Head, region: Region) -> void ! block.Err {
+    let p = h.pages
+    var r = region
+    if r.frames == 0 { r.frames = p.frames - r.from }
+    if r.from < 0 || r.frames < 0 || r.from + r.frames > p.frames { return err(block.Err.Refused) }
+    p.guard.lock()
+    h.region = r
+    h.again = r.repeat
+    h.turns = sound.Turns.of(r.repeat, 0, r.frames)
+    h.at = 0
+    h.shown = 0
+    h.shown_done = 0
+    h.active = 0
+    h.goal = -1
+    p.guard.unlock()
+    return ok()
+}
+
+fn Head.show(h: *Head) {
+    atomic.store(&h.shown, h.at, atomic.Order.Relaxed)
+    atomic.store(&h.shown_done, if h.turns.done >= h.turns.passes - 1 { LAST } else { h.turns.done }, atomic.Order.Relaxed)
+}
+/// Says where it is, for whoever reads by `Pages.copy`: the pages from this frame of the region on are brought.
+up fn Head.aim(h: *Head, frame: i64) {
+    let before = h.at / PAGE
+    h.at = frame
+    h.show()
+    let was = atomic.exchange(&h.active, 1, atomic.Order.Release)
+    if was == 0 || frame / PAGE != before { h.pages.readers.wake() }
+}
+/// It needs nothing for now, and what `ready` asked for neither.
+up fn Head.rest(h: *Head) {
+    atomic.store(&h.goal, -1, atomic.Order.Release)
+    atomic.store(&h.active, 0, atomic.Order.Release)
+}
+
+up fn Head.rate(h: *Head) -> i64 { return h.pages.info.rate }
+up fn Head.layout(h: *Head) -> block.Layout { return h.pages.info.layout }
+// On by so many frames of the pass.
+fn Head.go(h: *Head, n: i64) {
+    var at = h.at + n << 32
+    h.turns.pass(&at)
+    h.at = at >> 32
+}
+fn Head.leaves(h: *Head) {
+    if !h.leave { return }
+    h.leave = false
+    let t = &h.turns
+    if t.passes > 0 { t.passes = math.min(t.passes, t.done + (if t.both_ways && (t.done & 1) == 1 { 2 } else { 1 })) }
+}
+up fn Head.fill(h: *Head, rows: []^f32, frames: i64) -> i64 {
+    let p = h.pages
+    h.leaves()
+    var i = 0
+    loop i < frames {
+        let (at, many, back) = h.turns.spot(h.at, h.region.frames)
+        if at < 0 { break }
+        let want = math.min(many, frames - i)
+        let here = h.region.from + at
+        var (n, there) = (0, true)
+        if back {
+            // One page's, read forwards and turned.
+            let first = math.max(math.max(here - want + 1, here / PAGE * PAGE), h.region.from)
+            n = here - first + 1
+            if p.readers.waits { p.fetch(first) }
+            var k = 0
+            loop k < n {
+                let (m, is) = p.some(first + k, n - k, rows, i + k)
+                there = there && is
+                k += m
+            }
+            loop c in 0..rows.len {
+                let row = ^rows[c][i]
+                loop k in 0..n / 2 {
+                    let x = row[k]
+                    row[k] = row[n - 1 - k]
+                    row[n - 1 - k] = x
+                }
+            }
+        } else {
+            if p.readers.waits { p.fetch(here) }
+            let (m, is) = p.some(here, want, rows, i)
+            n = m
+            there = is
+        }
+        if there {
+            if h.dry {
+                h.dry = false
+                h.ease = 0
+            }
+            if h.ease < EASE {
+                let e = math.min(EASE - h.ease, n)
+                loop c in 0..rows.len { loop k in 0..e { rows[c][i + k] *= (h.ease + k) as f32 / EASE as f32 } }
+                h.ease += e
+            }
+            loop c in 0..rows.len { h.held[c] = rows[c][i + n - 1] }
+        } else {
+            // From what sounded last to nothing.
+            if !h.dry {
+                h.dry = true
+                h.ease = 0
+            }
+            loop c in 0..rows.len {
+                loop k in 0..n {
+                    let e = h.ease + k
+                    rows[c][i + k] = if e < EASE { h.held[c] * (EASE - e) as f32 / EASE as f32 } else { 0.0 }
+                }
+            }
+            h.ease = math.min(h.ease + n, EASE)
+            let _ = atomic.fetch_add(&p.late, n, atomic.Order.Relaxed)
+            p.readers.wake()
+        }
+        i += n
+        h.go(n)
+    }
+    h.show()
+    if i < frames { h.rest() }
+    return i
+}
+up fn Head.skip(h: *Head, frames: i64) -> i64 {
+    h.leaves()
+    var i = 0
+    loop i < frames {
+        let (at, many, _) = h.turns.spot(h.at, h.region.frames)
+        if at < 0 { break }
+        let n = math.min(many, frames - i)
+        i += n
+        h.go(n)
+    }
+    h.show()
+    if i < frames { h.rest() }
+    return i
+}
+up fn Head.loud(h: *Head) -> f32 {
+    let p = h.pages
+    let (at, _, _) = h.turns.spot(h.at, h.region.frames)
+    if at < 0 { return 0.0 }
+    let here = h.region.from + at
+    let k = p.kept_at(here)
+    if k >= 0 { return p.kept.slice()[k].loud }
+    let s = atomic.load(&p.where[here / PAGE], atomic.Order.Acquire) as i64 - 1
+    if s < 0 { return 1.0 }
+    var x = atomic.load(&p.spots[s].loud, atomic.Order.Relaxed)
+    return (&x as *f32).*
+}
+up fn Head.ready(h: *Head, frame: i64) -> bool {
+    let p = h.pages
+    let here = h.region.from + math.min(frame, h.region.frames)
+    if p.readers.waits || p.missing(here) < 0 { return true }
+    if atomic.exchange(&h.goal, here - h.region.from, atomic.Order.AcqRel) != here - h.region.from { p.readers.wake() }
+    return false
+}
+up fn Head.seek(h: *Head, frame: i64) {
+    h.turns = sound.Turns.of(h.again, frame, h.region.frames)
+    h.leave = false
+    h.dry = false
+    h.ease = EASE
+    h.aim(frame)
+    atomic.store(&h.goal, -1, atomic.Order.Release)
+}
+up fn Head.repeat(h: *Head, how: mixer.Again) {
+    let p = h.pages
+    p.guard.lock()
+    h.again = how.of(h.region.repeat, h.region.frames)
+    p.guard.unlock()
+    h.turns = sound.Turns.of(h.again, 0, h.region.frames)
+    h.at = 0
+}
+up fn Head.finish(h: *Head) { h.leave = true }
+up fn Head.place(h: *Head, ago: i64) -> i64 {
+    var (at, t) = (h.at - ago, h.turns)
+    if t.passes > 0 && t.done > 0 && at < t.from {
+        at += t.to - t.from
+        t.done -= 1
+    }
+    let (x, _, _) = t.spot(at, h.region.frames)
+    return if x >= 0 { x } else { at }
+}
+/// The marks of the file are told by `Pages.tags`: a region has none of its own.
+up fn Head.tags(h: *Head) -> ?*codec.Tags { return null }
+up fn Head.tape(h: *Head) -> ?mixer.Tape { return h }
+
+// ---------------------------------------------------------------------------
+// Tests
+
+type Counted = { frames: i64, said: bool, at: i64, breaks: i64, reads: i64, tags: codec.Tags }
+fn counted(frames: i64) -> *Counted {
+    let c = mem.create[Counted](&mem.heap)
+    c.* = Counted { frames, said: true, at: 0, breaks: LONG, reads: 0, tags: codec.Tags.new(&mem.heap) }
+    return c
+}
+fn number(i: i64) -> f32 { return (i & 0xFFFFF) as f32 / 1048576.0 }
+fn Counted.info(c: *Counted) -> codec.Info {
+    return codec.Info { format: codec.Format.Wav, rate: 48000, layout: block.STEREO, frames: if c.said { c.frames } else { null }, bits: 32, floats: true, repeat: null }
+}
+fn Counted.read(c: *Counted, rows: []^f32, frames: i64) -> i64 ! block.Err {
+    let n = math.clamp(math.min(c.frames, c.breaks) - c.at, 0, math.min(frames, 1152))
+    if n == 0 && c.at >= c.breaks { return err(block.Err.Broken(c.at)) }
+    loop i in 0..n {
+        rows[0][i] = number(c.at + i)
+        rows[1][i] = -number(c.at + i)
+    }
+    c.at += n
+    c.reads += n
+    return ok(n)
+}
+fn Counted.seek(c: *Counted, frame: i64) -> void ! block.Err {
+    c.at = math.min(frame, c.frames)
+    return ok()
+}
+fn Counted.tags(c: *Counted) -> *codec.Tags { return &c.tags }
+fn Counted.free(c: *Counted) {
+    c.tags.free()
+    mem.destroy(&mem.heap, c)
+}
+
+// The same region in memory.
+fn copy_of(r: Region, all: i64) -> sound.Sound {
+    let n = if r.frames > 0 { r.frames } else { all - r.from }
+    let x = mem.alloc_array[f32](&mem.heap, n * 2)
+    defer mem.free_array[f32](&mem.heap, x, n * 2)
+    loop i in 0..n {
+        x[i] = number(r.from + i)
+        x[n + i] = -number(r.from + i)
+    }
+    var s = sound.of(&mem.heap, [x[0..n], x[n..n * 2]][..], 48000, sound.Hold.Float)
+    s.repeat = r.repeat
+    return s
+}
+
+test "every region is what it is from memory, however few pages there are" {
+    let r = try stream.Readers.new(&mem.heap, stream.Setup { waits: true })
+    defer r.free()
+    let c = counted(1000000)
+    c.said = false
+    let p = try open_from(r, c, Setup { pages: 4 })
+    defer p.free()
+    assert(p.frames == 1000000)
+    try p.keep(200000, 5000)
+    try p.keep(700000, 100)
+    try p.keep(700050, 400)
+    assert(p.kept.len == 2)
+    let regions = [
+        Region { }, Region { from: 200000, frames: 60000 }, Region { from: 700020, frames: 50000, repeat: codec.Repeat { from: 1000, to: 30000 } },
+        Region { from: 16000, frames: 3000, repeat: codec.Repeat { from: 300, to: 2900, times: 6, both_ways: true } }, Region { from: 990000 },
+        Region { from: 500000, frames: 40000, repeat: codec.Repeat { from: 0, to: 40000, times: 2 } },
+    ]
+    // All at once, against as many from memory, at different pitches.
+    let (m, n) = (try mixer.Mixer.new(&mem.heap, mixer.Setup { }), try mixer.Mixer.new(&mem.heap, mixer.Setup { }))
+    var sounds: [6]sound.Sound = [copy_of(Region { from: 0, frames: 1 }, 1); 6]
+    sounds[0].free()
+    var heads: [6]*Head = [try p.head(regions[0]); 6]
+    var voices: [6]mixer.Voice = [mixer.NONE; 6]
+    var others: [6]mixer.Voice = [mixer.NONE; 6]
+    loop i in 0..6 {
+        sounds[i] = copy_of(regions[i], p.frames)
+        if i > 0 { heads[i] = try p.head(regions[i]) }
+        let how = mixer.Play { pitch: 0.7 + i as f32 * 0.3, gain: 0.3, pan: i as f32 * 0.3 - 0.8 }
+        voices[i] = n.play(&sounds[i], how)
+        others[i] = m.play_from(heads[i], how)
+    }
+    var one: [2560]f32 = [0.0; 2560]
+    var two: [2560]f32 = [0.0; 2560]
+    loop i in 0..80 {
+        if i == 20 { loop k in 0..6 { assert(m.seek(others[k], 0.05) == n.seek(voices[k], 0.05)) } }
+        m.render(one[..])
+        n.render(two[..])
+        loop k in 0..2560 { assert(one[k] == two[k]) }
+        loop k in 0..6 { assert(m.state(others[k]) == n.state(voices[k]) && math.abs(m.position(others[k]) - n.position(voices[k])) <= 1.0 / 48000.0) }
+    }
+    assert(p.waited() == 0.0)
+    m.free()
+    n.free()
+    loop i in 0..6 {
+        sounds[i].free()
+        heads[i].free()
+    }
+}
+
+test "what is not there is silent, softly, and only what voices come to is read" {
+    let r = try stream.Readers.new(&mem.heap, stream.Setup { threads: 0, ahead: 0.2 })
+    defer r.free()
+    let c = counted(4000000)
+    let p = try open_from(r, c, Setup { pages: 8 })
+    defer p.free()
+    try p.keep(2000000, 3000)
+    let m = try mixer.Mixer.new(&mem.heap, mixer.Setup { })
+    defer m.free()
+    let h = try p.head(Region { from: 2000000, frames: 100000 })
+    defer h.free()
+    let v = m.play_from(h, mixer.Play { })
+    var out: [8192]f32 = [0.0; 8192]
+    m.render(out[..])
+    // What was kept, then from its last to nothing.
+    loop i in 0..3000 { assert(out[2 * i] == number(2000000 + i)) }
+    loop i in 3001..4096 { assert(math.abs(out[2 * i] - out[2 * i - 2]) <= number(2003000) / 60.0 && (i < 3064 || out[2 * i] == 0.0)) }
+    assert(math.abs(p.waited() * 48000.0 - 1096.0) < 0.001 && m.state(v) == mixer.State.Playing)
+    let before = c.reads
+    loop r.work() { }
+    // 19,200 frames ahead are three pages at most.
+    assert(c.reads - before <= 3 * PAGE && p.hunger() == 0.0)
+    m.render(out[..])
+    assert(out[0] == 0.0 && out[200] == number(2000000 + 4096 + 100))
+    // Elsewhere, while it plays on.
+    assert(m.seek(v, 1.0))
+    m.render(out[..])
+    assert(out[8190] == number(2000000 + 3 * 4096 - 1) && p.hunger() > 0.0)
+    loop r.work() { }
+    m.render(out[..])
+    assert(out[8190] > number(2048000 + 3000) && out[8190] < number(2048000 + 4096))
+    m.forget_source(h)
+    // Another region with the same head; one that is not in the file.
+    try h.move(Region { from: 1000 })
+    h.move(Region { from: 4000000, frames: 1 }) catch |e| {
+        assert(e == block.Err.Refused)
+        return
+    }
+    assert(false)
+}
+
+test "a file that breaks off is silent from there on, and says so" {
+    let r = try stream.Readers.new(&mem.heap, stream.Setup { waits: true })
+    defer r.free()
+    let c = counted(100000)
+    c.breaks = 20000
+    let p = try open_from(r, c, Setup { })
+    defer p.free()
+    let m = try mixer.Mixer.new(&mem.heap, mixer.Setup { })
+    defer m.free()
+    let h = try p.head(Region { })
+    defer h.free()
+    let v = m.play_from(h, mixer.Play { })
+    let out = mem.alloc_array[f32](&mem.heap, 250000)
+    defer mem.free_array[f32](&mem.heap, out, 250000)
+    m.render(out[0..250000])
+    let e = p.broken()
+    assert(out[2 * 19999] == number(19999) && out[2 * 20100] == 0.0 && e != null && m.state(v) == mixer.State.Over)
+}
+
+type Plays = { m: *mixer.Mixer, stop: i32, bad: i64 }
+fn renders(x: *Plays) -> u32 {
+    x.m.drive(true)
+    var out: [960]f32 = [0.0; 960]
+    loop atomic.load(&x.stop, atomic.Order.Acquire) == 0 {
+        x.m.render(out[..])
+        loop i in 0..480 { if out[2 * i] + out[2 * i + 1] != 0.0 { x.bad += 1 } }
+        time.sleep_ms(1)
+    }
+    x.m.drive(false)
+    return 0
+}
+test "threads: many heads in one file, more than there are pages for" {
+    let r = try stream.Readers.new(&mem.heap, stream.Setup { threads: 2, ahead: 0.05 })
+    defer r.free()
+    let p = try open_from(r, counted(3000000), Setup { pages: 6 })
+    defer p.free()
+    let m = try mixer.Mixer.new(&mem.heap, mixer.Setup { })
+    defer m.free()
+    var x = Plays { m, stop: 0, bad: 0 }
+    let t = sync.spawn(renders, &x)
+    var heads: [5]*Head = [try p.head(Region { }); 5]
+    loop i in 1..5 { heads[i] = try p.head(Region { }) }
+    var voices: [5]mixer.Voice = [mixer.NONE; 5]
+    var seed: u64 = 3
+    loop i in 0..100 {
+        seed = seed *% 6364136223846793005 +% 1442695040888963407
+        let k = (seed >> 40) as i64 % 5
+        if m.state(voices[k]) == mixer.State.Over || (seed >> 60) as i64 == 3 {
+            m.forget_source(heads[k])
+            try heads[k].move(Region { from: (seed >> 20) as i64 % 2900000, frames: 50000, repeat: codec.Repeat { from: 1000, to: 40000 } })
+            voices[k] = m.play_from(heads[k], mixer.Play { pitch: 1.5 })
+        } else {
+            let _ = m.seek(voices[k], (seed >> 30 & 0xFF) as f64 / 300.0)
+        }
+        if i % 5 == 0 { time.sleep_ms(1) }
+    }
+    loop i in 0..5 {
+        m.forget_source(heads[i])
+        heads[i].free()
+    }
+    atomic.store(&x.stop, 1, atomic.Order.Release)
+    t.join()
+    assert(x.bad == 0)
+}

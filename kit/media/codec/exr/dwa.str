@@ -56,8 +56,10 @@ type Coded = { dc: ^u16, dcs: i64, ac: ^u16, acs: i64, dcAt: i64 = 0, acAt: i64 
 
 /// One channel, or red, green and blue, which were kept as brightness and two differences.
 fn blocks(s: *Coded, k: *Block, set: [3]i64, n: i64, light: ^u16, out: ^u8) -> bool {
-    let across = (k.width + 7) / 8
-    let down = (k.lines + 7) / 8
+    let wide = k.wide(set[0])
+    let high = k.high(set[0])
+    let across = (wide + 7) / 8
+    let down = (high + 7) / 8
     if s.dcAt + across * down * n > s.dcs { return false }
     var waves: [64]f64 = [0.0; 64]
     // OpenEXR has pi to six digits here, and near a tie the last bit of a half shows it. Angles are
@@ -68,7 +70,8 @@ fn blocks(s: *Coded, k: *Block, set: [3]i64, n: i64, light: ^u16, out: ^u8) -> b
         let v = 0.5 * math.cos((if turn > 8 { 16 - turn } else { turn }) as f64 * 3.14159 / 16.0)
         waves[u * 8 + x] = if u == 0 { 0.5 * math.cos(3.14159 / 4.0) } else if turn > 8 { -v } else { v }
     } }
-    let stride = k.offset(k.count)
+    var from: [3]i64 = [0; 3]
+    loop c in 0..n { from[c] = k.offset(set[c]) }
     var p: [3][64]f64 = [[0.0; 64]; 3]
     loop by in 0..down {
         loop bx in 0..across {
@@ -109,10 +112,9 @@ fn blocks(s: *Coded, k: *Block, set: [3]i64, n: i64, light: ^u16, out: ^u8) -> b
             loop c in 0..n {
                 let channel = set[c]
                 let kind = k.channels[channel].kind
-                let from = k.offset(channel)
-                loop y in 0..math.min(8, k.lines - by * 8) {
-                    let row = ^out[(by * 8 + y) * stride + from]
-                    loop x in 0..math.min(8, k.width - bx * 8) {
+                loop y in 0..math.min(8, high - by * 8) {
+                    let row = ^out[from[c] + (by * 8 + y) * wide * k.bytes(channel)]
+                    loop x in 0..math.min(8, wide - bx * 8) {
                         var v = raster.to_half(p[c][y * 8 + x] as f32)
                         if n == 3 || !k.channels[channel].linear { v = light[v as i64] }
                         if kind == 1 { (row as ^u16)[bx * 8 + x] = v } else { (row as ^f32)[bx * 8 + x] = raster.from_half(v) }
@@ -145,8 +147,8 @@ up fn expand(b: []u8, k: *Block, light: ^u16, out: ^u8) -> bool {
         h[i] = v as i64
     }
     if h[0] > 2 || h[10] > 1 { return false }
-    var schemes: [32]i64 = [OTHER; 32]
-    var places: [32]i64 = [-1; 32]
+    var schemes: [block.MOST]i64 = [OTHER; block.MOST]
+    var places: [block.MOST]i64 = [-1; block.MOST]
     var at: i64 = 88
     if h[0] == 2 {
         if b.len < 90 { return false }
@@ -185,7 +187,7 @@ up fn expand(b: []u8, k: *Block, light: ^u16, out: ^u8) -> bool {
     var plain: i64 = 0
     var runs: i64 = 0
     loop c in 0..k.count {
-        let size = k.width * k.lines * k.bytes(c)
+        let size = k.wide(c) * k.high(c) * k.bytes(c)
         if schemes[c] == OTHER { plain += size } else if schemes[c] == RUNS { runs += size } else if schemes[c] != COSINES || k.channels[c].kind == 0 { return false }
         if places[c] > 2 { return false }
     }
@@ -219,7 +221,7 @@ up fn expand(b: []u8, k: *Block, light: ^u16, out: ^u8) -> bool {
         if !block.unrun(v.ptr[0..h[6]], run, runs) { return false }
     }
     var s = Coded { dc: dc as ^u16, dcs: h[9], ac: ac as ^u16, acs: h[8] }
-    var done: [32]bool = [false; 32]
+    var done: [block.MOST]bool = [false; block.MOST]
     // The colours of a layer go together, before channels that stand alone.
     loop c in 0..k.count {
         if done[c] || schemes[c] != COSINES || places[c] < 0 { continue }
@@ -230,24 +232,25 @@ up fn expand(b: []u8, k: *Block, light: ^u16, out: ^u8) -> bool {
             if l == layer && schemes[j] == COSINES && places[j] >= 0 { set[places[j]] = j }
         }
         if set[0] < 0 || set[1] < 0 || set[2] < 0 { continue }
+        // With other sizes each stands alone.
+        if k.wide(set[0]) != k.wide(set[1]) || k.wide(set[0]) != k.wide(set[2]) || k.high(set[0]) != k.high(set[1]) || k.high(set[0]) != k.high(set[2]) { continue }
         if !blocks(&s, k, set, 3, light, out) { return false }
         loop j in 0..3 { done[set[j]] = true }
     }
-    let stride = k.offset(k.count)
     var from: i64 = 0
     var ran: i64 = 0
-    let area = k.width * k.lines
     loop c in 0..k.count {
         let each = k.bytes(c)
         let to = k.offset(c)
+        let area = k.wide(c) * k.high(c)
         if schemes[c] == COSINES {
             if !done[c] && !blocks(&s, k, [c, -1, -1], 1, light, out) { return false }
         } else if schemes[c] == OTHER {
-            loop y in 0..k.lines { mem.copy_bytes(^out[y * stride + to], ^other.ptr[from + y * k.width * each], k.width * each) }
+            mem.copy_bytes(^out[to], ^other.ptr[from], area * each)
             from += area * each
         } else {
             // The first byte of every sample, then the second.
-            loop y in 0..k.lines { loop x in 0..k.width { loop j in 0..each { out[y * stride + to + x * each + j] = run[ran + j * area + y * k.width + x] } } }
+            loop i in 0..area { loop j in 0..each { out[to + i * each + j] = run[ran + j * area + i] } }
             ran += area * each
         }
     }

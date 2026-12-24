@@ -1,0 +1,355 @@
+//! The range coder that Opus is written with: whole numbers that are not equally likely, in as few bits as that allows. Likely
+//! ones go in from the front, plain bits from the back, and in the middle they meet.
+//!
+//!     var c = range.Coder.reads(bytes)                        // or `writes(room)`, the `put_` calls, and `finish`
+//!     let voiced = c.bit(3)                                   // true once in eight times
+//!
+//! What one end takes out by one call, the other must have put in by the same. A coder that has run out of bytes reads
+//! noughts, and says so by `tell` being more than there are.
+
+use std.bits
+use std.mem
+
+up type Coder = {
+    p: ^u8,
+    /// How many bytes there are.
+    size: i64,
+    // Taken from the front and from the back.
+    front: i64,
+    back: i64,
+    // Bits of the back that wait.
+    window: u64,
+    held: i64,
+    spent: i64,
+    /// Its state, by which two coders can be compared.
+    rng: i64,
+    val: i64,
+    step: i64,
+    rem: i64,
+    // Writing: how many bytes wait for a carry.
+    waiting: i64,
+    /// Reading: a number was larger than it can be. Writing: there was no room for all.
+    broken: bool,
+}
+
+let TOP = 1 << 31
+let LOW = 1 << 23
+
+/// How many bits a number has.
+up fn wide(x: i64) -> i64 { return 64 - bits.clz(x as u64) }
+
+fn Coder.byte(c: *Coder) -> i64 {
+    if c.front >= c.size { return 0 }
+    c.front += 1
+    return c.p[c.front - 1] as i64
+}
+fn Coder.fill(c: *Coder) {
+    loop c.rng <= LOW {
+        c.spent += 8
+        c.rng <<= 8
+        let was = c.rem
+        c.rem = c.byte()
+        c.val = ((c.val << 8) + (255 - ((was << 8 | c.rem) >> 1 & 255))) & (TOP - 1)
+    }
+}
+/// Begins to read. The bytes must stay where they are.
+up fn Coder.reads(b: []u8) -> Coder {
+    var c = Coder { p: b.ptr, size: b.len, front: 0, back: 0, window: 0, held: 0, spent: 9, rng: 128, val: 0, step: 0, rem: 0, waiting: 0, broken: false }
+    c.rem = c.byte()
+    c.val = 127 - (c.rem >> 1)
+    c.fill()
+    return c
+}
+
+/// How many bits are used up, rounded up.
+up fn Coder.tell(c: *Coder) -> i64 { return c.spent - wide(c.rng) }
+let EIGHTHS = [35733, 38967, 42495, 46340, 50535, 55109, 60097, 65535]
+/// The same in eighths of a bit.
+up fn Coder.tell_eighths(c: *Coder) -> i64 {
+    let l = wide(c.rng)
+    let r = c.rng >> (l - 16)
+    var b = (r >> 12) - 8
+    if r > EIGHTHS[b] { b += 1 }
+    return c.spent * 8 - (l * 8 + b)
+}
+
+fn part(a: i64, b: i64) -> i64 { return (a as u32 / b as u32) as i64 }
+
+/// Where in `0..total` the next number lies. `took` must follow, with the part that is its.
+up fn Coder.find(c: *Coder, total: i64) -> i64 {
+    c.step = part(c.rng, total)
+    let s = part(c.val, c.step) + 1
+    return if s < total { total - s } else { 0 }
+}
+/// The same for a total of `1 << n`.
+up fn Coder.find_bits(c: *Coder, n: i64) -> i64 {
+    c.step = c.rng >> n
+    let (s, total) = (part(c.val, c.step) + 1, 1 << n)
+    return if s < total { total - s } else { 0 }
+}
+up fn Coder.took(c: *Coder, from: i64, to: i64, total: i64) {
+    let s = c.step * (total - to)
+    c.val -= s
+    c.rng = if from > 0 { c.step * (to - from) } else { c.rng - s }
+    c.fill()
+}
+/// A bit that is set once in `1 << n` times.
+up fn Coder.bit(c: *Coder, n: i64) -> bool {
+    let s = c.rng >> n
+    let set = c.val < s
+    if set { c.rng = s } else {
+        c.val -= s
+        c.rng -= s
+    }
+    c.fill()
+    return set
+}
+/// One out of a table that says of each, out of `1 << n`, how much lies behind it; the last is 0.
+up fn Coder.pick(c: *Coder, table: ^u8, n: i64) -> i64 {
+    let r = c.rng >> n
+    var (s, t, i) = (c.rng, 0, -1)
+    loop {
+        t = s
+        i += 1
+        s = r * table[i] as i64
+        if c.val >= s { break }
+    }
+    c.val -= s
+    c.rng = t - s
+    c.fill()
+    return i
+}
+/// `n` plain bits, 25 at most.
+up fn Coder.raw(c: *Coder, n: i64) -> i64 {
+    loop c.held < n {
+        if c.back < c.size {
+            c.back += 1
+            c.window |= c.p[c.size - c.back] as u64 << c.held as u64
+        }
+        c.held += 8
+    }
+    let x = c.window & ((1 as u64 << n as u64) - 1)
+    c.window >>= n as u64
+    c.held -= n
+    c.spent += n
+    return x as i64
+}
+/// One of `many` numbers that are equally likely.
+up fn Coder.among(c: *Coder, many: i64) -> i64 {
+    let most = many - 1
+    let more = wide(most) - 8
+    if more > 0 {
+        let total = (most >> more) + 1
+        let s = c.find(total)
+        c.took(s, s + 1, total)
+        let x = s << more | c.raw(more)
+        if x <= most { return x }
+        c.broken = true
+        return most
+    }
+    let s = c.find(many)
+    c.took(s, s + 1, many)
+    return s
+}
+
+// ---------------------------------------------------------------------------
+// Writing
+
+/// Begins to write into `room`, all of which will be used unless `shrink` says less.
+up fn Coder.writes(room: []u8) -> Coder {
+    return Coder { p: room.ptr, size: room.len, front: 0, back: 0, window: 0, held: 0, spent: 33, rng: TOP, val: 0, step: 0, rem: -1, waiting: 0, broken: false }
+}
+fn Coder.put_front(c: *Coder, x: i64) {
+    if c.front + c.back >= c.size {
+        c.broken = true
+        return
+    }
+    c.p[c.front] = x as u8
+    c.front += 1
+}
+fn Coder.put_back(c: *Coder, x: i64) {
+    if c.front + c.back >= c.size {
+        c.broken = true
+        return
+    }
+    c.back += 1
+    c.p[c.size - c.back] = x as u8
+}
+fn Coder.carry(c: *Coder, x: i64) {
+    if x == 255 {
+        c.waiting += 1
+        return
+    }
+    let over = x >> 8
+    if c.rem >= 0 { c.put_front(c.rem + over) }
+    loop c.waiting > 0 {
+        c.put_front(255 + over & 255)
+        c.waiting -= 1
+    }
+    c.rem = x & 255
+}
+fn Coder.flush(c: *Coder) {
+    loop c.rng <= LOW {
+        c.carry(c.val >> 23)
+        c.val = (c.val << 8) & (TOP - 1)
+        c.rng <<= 8
+        c.spent += 8
+    }
+}
+/// The part of `0..total` from `from` to `to`.
+up fn Coder.put(c: *Coder, from: i64, to: i64, total: i64) {
+    let r = part(c.rng, total)
+    if from > 0 {
+        c.val += c.rng - r * (total - from)
+        c.rng = r * (to - from)
+    } else { c.rng -= r * (total - to) }
+    c.flush()
+}
+/// The same for a total of `1 << n`.
+up fn Coder.put_bits(c: *Coder, from: i64, to: i64, n: i64) {
+    let r = c.rng >> n
+    if from > 0 {
+        c.val += c.rng - r * ((1 << n) - from)
+        c.rng = r * (to - from)
+    } else { c.rng -= r * ((1 << n) - to) }
+    c.flush()
+}
+up fn Coder.put_bit(c: *Coder, set: bool, n: i64) {
+    let s = c.rng >> n
+    if set {
+        c.val += c.rng - s
+        c.rng = s
+    } else { c.rng -= s }
+    c.flush()
+}
+up fn Coder.put_pick(c: *Coder, x: i64, table: ^u8, n: i64) {
+    let r = c.rng >> n
+    if x > 0 {
+        c.val += c.rng - r * table[x - 1] as i64
+        c.rng = r * (table[x - 1] as i64 - table[x] as i64)
+    } else { c.rng -= r * table[x] as i64 }
+    c.flush()
+}
+up fn Coder.put_raw(c: *Coder, x: i64, n: i64) {
+    loop c.held >= 8 {
+        c.put_back((c.window & 255) as i64)
+        c.window >>= 8
+        c.held -= 8
+    }
+    c.window |= x as u64 << c.held as u64
+    c.held += n
+    c.spent += n
+}
+up fn Coder.put_among(c: *Coder, x: i64, many: i64) {
+    let most = many - 1
+    let more = wide(most) - 8
+    if more > 0 {
+        c.put(x >> more, (x >> more) + 1, (most >> more) + 1)
+        c.put_raw(x & (1 << more) - 1, more)
+    } else { c.put(x, x + 1, many) }
+}
+/// Says that no more than `size` bytes will be used, which must be as many as are already.
+up fn Coder.shrink(c: *Coder, size: i64) {
+    assert(c.front + c.back <= size && size <= c.size)
+    mem.move_bytes(^c.p[size - c.back], ^c.p[c.size - c.back], c.back)
+    c.size = size
+}
+/// Puts down what is left. What lies between the two ends is nought.
+up fn Coder.finish(c: *Coder) {
+    var l = 32 - wide(c.rng)
+    var low = (TOP - 1) >> l
+    var end = c.val + low & ~low
+    if (end | low) >= c.val + c.rng {
+        l += 1
+        low >>= 1
+        end = c.val + low & ~low
+    }
+    loop l > 0 {
+        c.carry(end >> 23)
+        end = (end << 8) & (TOP - 1)
+        l -= 8
+    }
+    if c.rem >= 0 || c.waiting > 0 { c.carry(0) }
+    loop c.held >= 8 {
+        c.put_back((c.window & 255) as i64)
+        c.window >>= 8
+        c.held -= 8
+    }
+    if c.broken { return }
+    mem.zero_bytes(^c.p[c.front], c.size - c.front - c.back)
+    if c.held > 0 {
+        if c.back >= c.size {
+            c.broken = true
+            return
+        }
+        // Fewer bits are left in the byte where both ends meet than wait.
+        if c.front + c.back >= c.size && -l < c.held {
+            c.window &= (1 as u64 << (-l) as u64) - 1
+            c.broken = true
+        }
+        c.p[c.size - c.back - 1] |= c.window as u8
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test use std.rand
+
+test "what is put in comes out, however likely it is, and both ends count alike" {
+    let table = [200 as u8, 120, 119, 30, 1, 0]
+    var room: [4096]u8 = [0; 4096]
+    loop seed in 1..40 {
+        var r = rand.Rng.new(seed as u64)
+        var c = Coder.writes(room[..])
+        var kinds: [400]i64 = [0; 400]
+        var (xs, told) = (kinds, kinds)
+        loop i in 0..400 {
+            let k = r.next_range(0, 5)
+            kinds[i] = k
+            match k {
+                0 => {
+                    xs[i] = if r.next_range(0, 8) == 0 { 1 } else { 0 }
+                    c.put_bit(xs[i] == 1, 3)
+                }
+                1 => {
+                    xs[i] = r.next_range(0, 6)
+                    c.put_pick(xs[i], ^table[0], 8)
+                }
+                2 => {
+                    xs[i] = r.next_range(0, 1 << 15)
+                    c.put_raw(xs[i], 15)
+                }
+                3 => {
+                    xs[i] = r.next_range(0, 70000)
+                    c.put_among(xs[i], 70000)
+                }
+                _ => {
+                    xs[i] = r.next_range(0, 777)
+                    c.put(xs[i], xs[i] + 1, 777)
+                }
+            }
+            told[i] = c.tell_eighths()
+        }
+        let long = (c.tell() + 7) / 8
+        c.shrink(long)
+        c.finish()
+        assert(!c.broken)
+        var d = Coder.reads(room[0..long])
+        loop i in 0..400 {
+            let x = match kinds[i] {
+                0 => if d.bit(3) { 1 } else { 0 }
+                1 => d.pick(^table[0], 8)
+                2 => d.raw(15)
+                3 => d.among(70000)
+                _ => {
+                    let s = d.find(777)
+                    d.took(s, s + 1, 777)
+                    s
+                }
+            }
+            assert(x == xs[i] && d.tell_eighths() == told[i])
+        }
+        assert(!d.broken && d.rng == c.rng)
+    }
+}

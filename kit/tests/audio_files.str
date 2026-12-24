@@ -1,0 +1,491 @@
+//! The readers of `kit.audio.codec` against files whose sound is known: made by other programs (`fixtures/audio/gen_flac.py`,
+//! `gen_wav.py`, `gen_mp3.py`), and decoded by miniaudio; those of Vorbis and Opus by libsndfile and libopus.
+
+use std.fmt
+use std.fs
+use std.math
+use std.mem
+use std.testing
+use kit.audio.block
+use kit.audio.codec
+use kit.audio.codec.any
+use kit.audio.codec.flac
+use kit.audio.codec.mp3
+use kit.audio.codec.ogg
+use kit.audio.codec.opus
+use kit.audio.codec.vorbis
+use kit.audio.mixer
+use kit.audio.sound
+use kit.audio.stream
+
+fn bytes_of(arena: mem.Allocator, name: str, more: str) -> []u8 {
+    let path = fmt.format(arena, "tests/fixtures/audio/{}{}", name, more)
+    return fs.read_file(path, arena) catch { panic("a test file is missing") }
+}
+
+// All of `r`, `each` frames at a time, against whole numbers of 32 bits that hold it at the top. Ends where `r` does, or at its
+// first error: how many frames there were, and whether it was an error.
+fn against(r: codec.Reader, want: []u8, each: i64) -> (i64, bool) {
+    let c = r.info().layout.channels
+    var room: [8][1024]f32 = [[0.0; 1024]; 8]
+    var rows: [8]^f32 = [room[0][..].ptr; 8]
+    loop i in 0..8 { rows[i] = room[i][..].ptr }
+    var at = 0
+    loop {
+        let n = r.read(rows[0..c], each) catch { return (at, true) }
+        if n == 0 { return (at, false) }
+        loop i in 0..n {
+            loop k in 0..c {
+                let x = codec.signed(want, ((at + i) * c + k) * 4, 4, false) as f64 / 2147483648.0
+                assert(rows[k][i] == x as f32)
+            }
+        }
+        at += n
+    }
+}
+
+let FLACS = [
+    "flac_sf_s16_stereo", "flac_sf_s24_mono", "flac_sf_s8_mono", "flac_my_seek", "flac_my_unknown_length", "flac_my_noseektable",
+    "flac_my_s24_var", "flac_my_s32", "flac_my_6ch_s20", "flac_my_s12_mono", "flac_my_id3",
+]
+
+test "FLAC: every file to the bit, however it is asked for" {
+    loop name in FLACS[..] {
+        var arena = mem.Arena.pages(1048576)
+        defer arena.destroy()
+        let (file, want) = (bytes_of(&arena, name, ".flac"), bytes_of(&arena, name, ".flac.s32.raw"))
+        loop each in [1024, 1, 333][..] {
+            let r = try flac.open(&testing.alloc, codec.memory(&testing.alloc, file))
+            defer r.free()
+            let (n, broken) = against(r, want, each)
+            assert(!broken && n * 4 * r.info().layout.channels == want.len)
+            let said = r.info().frames
+            assert(said == null || said == n)
+        }
+    }
+}
+
+test "FLAC: any frame is found, with a table and without" {
+    loop name in FLACS[..] {
+        var arena = mem.Arena.pages(1048576)
+        defer arena.destroy()
+        let (file, want) = (bytes_of(&arena, name, ".flac"), bytes_of(&arena, name, ".flac.s32.raw"))
+        let r = try flac.open(&testing.alloc, codec.memory(&testing.alloc, file))
+        defer r.free()
+        let c = r.info().layout.channels
+        let all = want.len / 4 / c
+        var seed: u32 = 1
+        loop turn in 0..200 {
+            seed = seed *% 1664525 +% 1013904223
+            let at = if turn == 0 { all - 1 } else if turn == 1 { 0 } else { (seed >> 9) as i64 % all }
+            try r.seek(at)
+            var room: [8][3]f32 = [[0.0; 3]; 8]
+            var rows: [8]^f32 = [room[0][..].ptr; 8]
+            loop i in 0..8 { rows[i] = room[i][..].ptr }
+            let n = try r.read(rows[0..c], 3)
+            assert(n == math.min(3, all - at))
+            loop i in 0..n { loop k in 0..c { assert(rows[k][i] == (codec.signed(want, ((at + i) * c + k) * 4, 4, false) as f64 / 2147483648.0) as f32) } }
+        }
+    }
+}
+
+let MP3S = [
+    "m22", "s44", "s44v", "m8", "m11", "s32", "s48", "s44_noxing", "m22_noxing", "m8long_noxing", "s44_id3", "m22_id3v2",
+    "syn_l2_stereo", "syn_l2_joint", "syn_l2_mono_lowrate", "syn_l2_mpeg2", "syn_l1_stereo", "syn_l1_joint", "syn_l1_mono",
+    "syn_l3_mono1", "syn_l3_stereo1", "syn_l3_ms1", "syn_l3_is1", "syn_l3_isms1", "syn_l3_mono2", "syn_l3_is2", "syn_l3_ms2",
+    "syn_l3_mpeg25", "syn_l3_freefmt", "s44_noxing_corrupt", "m22_junkprefix",
+]
+
+// All of `r`, woven, `each` frames at a time.
+fn all_of(arena: mem.Allocator, r: codec.Reader, each: i64) -> []f32 {
+    let c = r.info().layout.channels
+    let out = mem.alloc_array[f32](arena, 40000)
+    var room: [3][1024]f32 = [[0.0; 1024]; 3]
+    let rows = [room[0][..].ptr, room[1][..].ptr, room[2][..].ptr]
+    var at = 0
+    loop {
+        let n = r.read(rows[0..c], each) catch { panic("a file that is whole cannot be read") }
+        if n == 0 { return out[0..at * c] }
+        loop i in 0..n { loop k in 0..c { out[(at + i) * c + k] = rows[k][i] } }
+        at += n
+    }
+}
+
+test "MP3: every file is what it is elsewhere, but for the rounding there, and any frame of it is found" {
+    loop name in MP3S[..] {
+        var arena = mem.Arena.pages(1048576)
+        defer arena.destroy()
+        // Elsewhere, bytes before the first frame hide what it says of the sound's length.
+        let same = if name == "m22_junkprefix" { "m22" } else { name }
+        let file = bytes_of(&arena, "mp3_", fmt.format(&arena, "{}.mp3", name))
+        let want = bytes_of(&arena, "mp3_", fmt.format(&arena, "{}.s16.raw", same))
+        let r = try mp3.open(&testing.alloc, codec.memory(&testing.alloc, file))
+        defer r.free()
+        let c = r.info().layout.channels
+        let got = all_of(&arena, r, 1000)
+        assert(got.len * 2 == want.len)
+        loop i, x in got {
+            let (a, b) = (math.clamp(x * 32768.0, -32768.0, 32767.0), codec.signed(want, i * 2, 2, false) as f32)
+            // What is above -1.5 is 0 there.
+            assert(math.abs(a - b) <= 0.5 || (b == 0.0 && a < 0.0 && a >= -1.5))
+        }
+        let all = got.len / c
+        let said = r.info().frames
+        assert(said == null || said == all)
+        var seed: u32 = 7
+        loop turn in 0..60 {
+            seed = seed *% 1664525 +% 1013904223
+            let at = if turn == 0 { all - 1 } else if turn == 1 { 0 } else { (seed >> 9) as i64 % all }
+            try r.seek(at)
+            var room: [2][700]f32 = [[0.0; 700]; 2]
+            let rows = [room[0][..].ptr, room[1][..].ptr]
+            let n = try r.read(rows[0..c], 700)
+            assert(n == math.min(700, all - at))
+            loop i in 0..n { loop k in 0..c { assert(rows[k][i] == got[(at + i) * c + k]) } }
+        }
+    }
+}
+
+// A name, how its reference is written (1 to 4 are whole numbers of so many bytes, 5 is `f32`), channels, rate and frames.
+let WAVS = [
+    ("wav_u8_mono.wav", 1, 1, 11025, 400), ("wav_s16_stereo.wav", 2, 2, 44100, 400), ("wav_s24_stereo.wav", 3, 2, 48000, 400),
+    ("wav_s32_mono.wav", 4, 1, 22050, 400), ("wav_f32_stereo.wav", 5, 2, 44100, 400), ("wav_f64_mono.wav", 5, 1, 32000, 400),
+    ("wav_alaw_mono.wav", 5, 1, 8000, 400), ("wav_ulaw_stereo.wav", 5, 2, 8000, 400),
+    ("wav_msadpcm_mono.wav", 5, 1, 8000, 3000), ("wav_msadpcm_stereo.wav", 5, 2, 22050, 2000),
+    ("wav_ima_mono.wav", 5, 1, 8000, 3030), ("wav_ima_stereo.wav", 5, 2, 22050, 2041),
+    ("wav_ext_s24_3ch.wav", 3, 3, 48000, 300), ("wav_rf64_s16.wav", 2, 2, 44100, 400), ("wav_w64_s16.w64", 2, 2, 44100, 400),
+    ("wav_w64_f32.w64", 5, 1, 48000, 400), ("wav_rifx_s16.wav", 2, 2, 44100, 400), ("wav_rifx_s24.wav", 3, 1, 44100, 400),
+    ("wav_aiff_s16.aiff", 2, 2, 44100, 400), ("wav_aiff_s8.aiff", 1, 1, 22050, 400), ("wav_aiff_s24.aiff", 3, 2, 48000, 400),
+    ("wav_aiff_s32.aiff", 4, 1, 44100, 400), ("wav_aifc_f32.aifc", 5, 2, 44100, 400), ("wav_aifc_f64.aifc", 5, 1, 44100, 400),
+    ("wav_aifc_alaw.aifc", 5, 1, 8000, 400), ("wav_aifc_ulaw.aifc", 5, 1, 8000, 400),
+    ("wav_aifc_sowt.aifc", 2, 2, 44100, 400), ("wav_oddchunk.wav", 2, 1, 16000, 400), ("wav_streaming.wav", 2, 1, 16000, 400),
+    ("wav_oversize.wav", 2, 1, 16000, 250), ("wav_midframe.wav", 2, 2, 16000, 100), ("wav_pcm12.wav", 5, 1, 16000, 400),
+]
+
+// Number `i` of a reference.
+fn number(want: []u8, how: i64, i: i64) -> f32 {
+    if how == 1 { return (want[i] as i64 - 128) as f32 / 128.0 }
+    if how == 5 { return (^want[i * 4] as *f32).* }
+    let most = [0.0, 0.0, 32768.0, 8388608.0, 2147483648.0]
+    return (codec.signed(want, i * how, how, false) as f64 / most[how]) as f32
+}
+
+test "WAV, AIFF, W64 and their kin: every file as miniaudio has it, whole and from any frame" {
+    loop x in WAVS[..] {
+        let (name, how, c, rate, frames) = x
+        var arena = mem.Arena.pages(1048576)
+        defer arena.destroy()
+        let (file, want) = (bytes_of(&arena, name, ""), bytes_of(&arena, name, ".raw"))
+        let r = try any.open_bytes(&testing.alloc, file)
+        defer r.free()
+        let said = r.info().frames
+        assert(r.info().layout.channels == c && r.info().rate == rate && said != null && said == frames)
+        let woven = all_of(&arena, r, 61)
+        assert(woven.len == frames * c)
+        loop i in 0..woven.len { assert(math.abs(woven[i] - number(want, how, i)) < 1e-7) }
+        loop at in [frames / 3, frames / 10, frames - 1, 0][..] {
+            try r.seek(at)
+            var room: [3][40]f32 = [[0.0; 40]; 3]
+            let rows = [room[0][..].ptr, room[1][..].ptr, room[2][..].ptr]
+            let n = try r.read(rows[0..c], 40)
+            assert(n == math.min(40, frames - at))
+            loop i in 0..n { loop k in 0..c { assert(rows[k][i] == woven[(at + i) * c + k]) } }
+        }
+    }
+}
+
+test "files that are cut or changed are read as far as they go, or refused" {
+    var room: [8][256]f32 = [[0.0; 256]; 8]
+    var rows: [8]^f32 = [room[0][..].ptr; 8]
+    loop i in 0..8 { rows[i] = room[i][..].ptr }
+    var seed: u32 = 3
+    loop name in ["flac_my_seek.flac", "flac_my_6ch_s20.flac", "flac_my_s32.flac", "flac_my_id3.flac", "mp3_s44v.mp3", "mp3_m22_id3v2.mp3", "mp3_syn_l2_joint.mp3", "mp3_syn_l3_isms1.mp3"][..] {
+        var arena = mem.Arena.pages(1048576)
+        defer arena.destroy()
+        let whole = bytes_of(&arena, name, "")
+        let b = mem.alloc_array[u8](&arena, whole.len)
+        loop turn in 0..120 {
+            mem.copy_bytes(b, whole.ptr, whole.len)
+            seed = seed *% 1664525 +% 1013904223
+            let r1 = (seed >> 8) as i64
+            // Every third is cut; in the others some bytes are others, half of them near the beginning.
+            let long = if turn % 3 == 0 { r1 % whole.len } else { whole.len }
+            if turn % 3 != 0 {
+                loop k in 0..1 + turn % 5 {
+                    seed = seed *% 1664525 +% 1013904223
+                    let at = (seed >> 8) as i64
+                    b[if turn % 2 == 0 { at % math.min(200, whole.len) } else { at % whole.len }] = (seed >> 3) as u8
+                }
+            }
+            let r = any.open_bytes(&testing.alloc, b[0..long]) catch { continue }
+            defer r.free()
+            let c = r.info().layout.channels
+            var total = 0
+            loop total < 1 << 16 {
+                let n = r.read(rows[0..c], 256) catch { break }
+                if n == 0 { break }
+                loop k in 0..c { loop x in room[k][0..n] { assert(x == x) } }
+                total += n
+            }
+            loop at in [0, total / 2, total, total + 1000][..] {
+                r.seek(at) catch { continue }
+                let _ = r.read(rows[0..c], 256) catch { 0 }
+            }
+        }
+    }
+}
+
+test "streamed from the disk every file is what it is from memory, round its repeat and from any place" {
+    let r = try stream.Readers.new(&mem.heap, stream.Setup { waits: true, ahead: 0.05 })
+    defer r.free()
+    var one: [2560]f32 = [0.0; 2560]
+    var two: [2560]f32 = [0.0; 2560]
+    loop kind in 0..2 {
+        loop i in 0..(if kind == 0 { FLACS.len } else { MP3S.len }) {
+            var arena = mem.Arena.pages(65536)
+            defer arena.destroy()
+            let path = if kind == 0 { fmt.format(&arena, "tests/fixtures/audio/{}.flac", FLACS[i]) } else { fmt.format(&arena, "tests/fixtures/audio/mp3_{}.mp3", MP3S[i]) }
+            let loading = r.load(path, sound.Load { hold: sound.Hold.Float })
+            var s = try loading.take()
+            defer s.free()
+            let song = try r.open(path)
+            defer song.free()
+            let (m, n) = (try mixer.Mixer.new(&mem.heap, mixer.Setup { rate: s.rate }), try mixer.Mixer.new(&mem.heap, mixer.Setup { rate: s.rate }))
+            defer m.free()
+            defer n.free()
+            // Some fade to next to nothing, and what cannot be heard is not worked out, one a moment before the other.
+            let how = mixer.Play { repeat: mixer.Again.Always, unheard: mixer.Unheard.Never }
+            let (v, u) = (m.play(&s, how), n.play_from(song, how))
+            loop k in 0..40 {
+                if k % 8 == 5 {
+                    let to = s.seconds() * (k % 7) as f64 / 7.0
+                    assert(m.seek(v, to) && n.seek(u, to))
+                }
+                m.render(one[..])
+                n.render(two[..])
+                loop x in 0..2560 { assert(one[x] == two[x]) }
+            }
+            n.forget_source(song)
+            assert(song.broken() == null && song.waited() == 0.0)
+        }
+    }
+}
+
+let VORBIS = ["vorbis_stereo", "vorbis_mono", "vorbis_6ch"]
+
+test "Vorbis: every file as another reader has it, and any frame is found" {
+    loop name in VORBIS[..] {
+        var arena = mem.Arena.pages(1048576)
+        defer arena.destroy()
+        let (file, raw) = (bytes_of(&arena, name, ".ogg"), bytes_of(&arena, name, ".ogg.f32.raw"))
+        let want = raw.ptr as ^f32
+        let v = try vorbis.open(&testing.alloc, codec.memory(&testing.alloc, file))
+        defer v.free()
+        let (c, said) = (v.info().layout.channels, v.info().frames)
+        let all = raw.len / 4 / c
+        assert(said != null && said == all)
+        let title = v.tags().find("TITLE")
+        assert(title != null && title == "Glühwürmchen")
+        var some: [8][700]f32 = [[0.0; 700]; 8]
+        let whole = mem.alloc_array[f32](&arena, all * c)
+        var (to, few) = ([whole; 8], [^some[0][0]; 8])
+        loop k in 0..c {
+            to[k] = ^whole[k * all]
+            few[k] = ^some[k][0]
+        }
+        assert((try v.read(to[0..c], all + 5)) == all)
+        // It gives them in the order of its file, and we in that of Windows.
+        let order = ogg.order(c)
+        loop k in 0..c { loop i in 0..all { assert(math.abs(to[order[k]][i] - want[i * c + k]) < 2e-6) } }
+        var seed: u32 = 9
+        loop turn in 0..200 {
+            seed = seed *% 1664525 +% 1013904223
+            let at = (seed >> 1) as i64 % (all + 1)
+            try v.seek(at)
+            let n = try v.read(few[0..c], 1 + turn * 3)
+            assert(n == math.min(1 + turn * 3, all - at))
+            loop k in 0..c { loop i in 0..n { assert(some[k][i] == to[k][at + i]) } }
+        }
+    }
+}
+
+// Puts the sums of an Ogg file's pages right, so that it is the packets that are wrong and not the pages. `other` makes it
+// another stream than it was.
+fn summed(b: []u8, other: bool) {
+    var at = 0
+    loop at + 27 < b.len {
+        var long = 27 + b[at + 26] as i64
+        loop i in 0..b[at + 26] as i64 { if at + 27 + i < b.len { long += b[at + 27 + i] as i64 } }
+        if at + long > b.len { return }
+        if other { b[at + 14] ^= 0xFF }
+        loop i in 0..4 { b[at + 22 + i] = 0 }
+        let c = ogg.sum(0, b[at..at + long])
+        loop i in 0..4 { b[at + 22 + i] = ((c >> (8 * i as u32)) & 0xFF) as u8 }
+        at += long
+    }
+}
+// The file with some bits changed, two times in three among the `many` bytes from `from` on.
+fn spoilt(arena: mem.Allocator, file: []u8, turn: i64, from: i64, many: i64, seed: *u32) -> []u8 {
+    let copy = mem.alloc_array[u8](arena, file.len)
+    mem.copy_bytes(copy, file.ptr, file.len)
+    loop k in 0..1 + turn % 4 {
+        seed.* = seed.* *% 1664525 +% 1013904223
+        let at = from + (seed.* >> 6) as i64 % (if turn % 3 == 0 { file.len - from } else { many })
+        copy[at] = copy[at] ^ (1 as u8 << (seed.* >> 3 & 7) as u8)
+    }
+    summed(copy[0..file.len], false)
+    return copy[0..file.len]
+}
+
+test "Vorbis: packets of any bytes are read as far as they go, or refused" {
+    loop name in VORBIS[..] {
+        var arena = mem.Arena.pages(1048576)
+        defer arena.destroy()
+        let file = bytes_of(&arena, name, ".ogg")
+        var seed: u32 = 21
+        loop turn in 0..150 {
+            let v = vorbis.open(&testing.alloc, codec.memory(&testing.alloc, spoilt(&arena, file, turn, 60, 4000, &seed))) catch { continue }
+            defer v.free()
+            var some: [16][512]f32 = [[0.0; 512]; 16]
+            var rows: [16]^f32 = [^some[0][0]; 16]
+            loop k in 0..16 { rows[k] = ^some[k][0] }
+            loop k in 0..50 {
+                let n = v.read(rows[0..v.info().layout.channels], 512) catch { break }
+                if n == 0 { break }
+            }
+            v.seek(3000) catch { }
+            let _ = v.read(rows[0..v.info().layout.channels], 512) catch { 0 }
+        }
+    }
+}
+
+let OPUS = ["opus_stereo", "opus_mono", "opus_6ch"]
+
+test "Opus: every file as another reader has it, any frame is found, and two in a row are one" {
+    loop name in OPUS[..] {
+        var arena = mem.Arena.pages(1048576)
+        defer arena.destroy()
+        let (file, raw) = (bytes_of(&arena, name, ".opus"), bytes_of(&arena, name, ".opus.f32.raw"))
+        let want = raw.ptr as ^f32
+        // Twice, the second as another stream.
+        let twice = mem.alloc_array[u8](&arena, 2 * file.len)
+        loop i in 0..file.len {
+            twice[i] = file[i]
+            twice[file.len + i] = file[i]
+        }
+        summed(twice[file.len..2 * file.len], true)
+        loop times in 1..3 {
+            let v = try any.open_bytes(&testing.alloc, twice[0..times * file.len])
+            defer v.free()
+            let (c, said) = (v.info().layout.channels, v.info().frames)
+            let one = raw.len / 4 / c
+            let all = one * times
+            assert(v.info().format == codec.Format.Opus && v.info().rate == 48000 && said != null && said == all)
+            let title = v.tags().find("TITLE")
+            assert(title != null && title == "Glühwürmchen")
+            var some: [8][700]f32 = [[0.0; 700]; 8]
+            let whole = mem.alloc_array[f32](&arena, all * c)
+            var (to, few) = ([whole; 8], [^some[0][0]; 8])
+            loop k in 0..c {
+                to[k] = ^whole[k * all]
+                few[k] = ^some[k][0]
+            }
+            assert((try v.read(to[0..c], all + 5)) == all)
+            let order = ogg.order(c)
+            loop k in 0..c { loop i in 0..all { assert(math.abs(to[order[k]][i] - want[i % one * c + k]) < 2e-6) } }
+            var seed: u32 = 9
+            loop turn in 0..60 {
+                seed = seed *% 1664525 +% 1013904223
+                let at = (seed >> 1) as i64 % (all + 1)
+                try v.seek(at)
+                let n = try v.read(few[0..c], 1 + turn * 11)
+                assert(n == math.min(1 + turn * 11, all - at))
+                loop k in 0..c { loop i in 0..n { assert(math.abs(some[k][i] - to[k][at + i]) < 1e-4) } }
+            }
+        }
+    }
+}
+
+// The next packet of `opus_packets.bit`, and the state that the coder ends in.
+fn packet_at(b: []u8, at: *i64) -> ([]u8, i64) {
+    let (long, state) = (codec.number(b, at.*, 4, true), codec.number(b, at.* + 4, 4, true))
+    let from = at.* + 8
+    at.* = from + long
+    return (b[from..from + long], state)
+}
+
+test "Opus: packets of every kind as libopus reads them, and what is lost as it makes up for it" {
+    var arena = mem.Arena.pages(1048576)
+    defer arena.destroy()
+    let (b, raw) = (bytes_of(&arena, "opus_packets", ".bit"), bytes_of(&arena, "opus_packets", ".bit.s16.raw"))
+    let (d, e) = (opus.Decoder.new(&testing.alloc, 1), opus.Decoder.new(&testing.alloc, 2))
+    defer d.free()
+    defer e.free()
+    var room: [2][opus.LONGEST]f32 = [[0.0; opus.LONGEST]; 2]
+    let rows = [^room[0][0], ^room[1][0]]
+    var (at, k, done, off) = (0, 0, 0, 0)
+    loop at < b.len {
+        let (p, state) = packet_at(b, &at)
+        let c = opus.cut(p, false)
+        if c == null {
+            assert(false)
+            return
+        }
+        let n = c.each * c.many
+        // With none lost the coder ends each packet as the writer did.
+        assert(e.decode(p, rows[..], n) && e.state == state)
+        if k % 11 == 5 {
+            var next = at
+            let (q, _) = packet_at(b, &next)
+            assert(d.before(q, rows[0..1], n) || d.lost(rows[0..1], n))
+        } else { assert(d.decode(p, rows[0..1], n)) }
+        loop i in 0..n {
+            let want = codec.signed(raw, (done + i) * 2, 2, false)
+            let is = math.clamp(math.round_even(room[0][i] * 32768.0), -32768.0, 32767.0) as i64
+            off = math.max(off, math.abs(is - want))
+        }
+        done += n
+        k += 1
+    }
+    assert(done * 2 == raw.len && off <= 2)
+}
+
+test "Opus: packets of any bytes are read as far as they go, or refused" {
+    var seed: u32 = 77
+    let d = opus.Decoder.new(&testing.alloc, 2)
+    defer d.free()
+    var room: [2][opus.LONGEST]f32 = [[0.0; opus.LONGEST]; 2]
+    let rows = [^room[0][0], ^room[1][0]]
+    var p: [300]u8 = [0; 300]
+    loop turn in 0..1500 {
+        loop i in 0..300 {
+            seed = seed *% 1664525 +% 1013904223
+            p[i] = (seed >> 11) as u8
+        }
+        let b = p[0..1 + turn % 299]
+        let c = opus.cut(b, turn % 5 == 0)
+        if c == null { continue }
+        assert(c.end <= b.len && c.each * c.many <= opus.LONGEST)
+        if turn % 7 == 3 { let _ = d.before(b, rows[..], 960) || d.lost(rows[..], 960) }
+        let _ = d.put(c, rows[..])
+        loop r in 0..2 { loop x in room[r][0..c.each * c.many] { assert(math.abs(x) < math.INF as f32) } }
+    }
+    loop name in OPUS[..] {
+        var arena = mem.Arena.pages(1048576)
+        defer arena.destroy()
+        let file = bytes_of(&arena, name, ".opus")
+        loop turn in 0..100 {
+            let v = opus.open(&testing.alloc, codec.memory(&testing.alloc, spoilt(&arena, file, turn, 28, 400, &seed))) catch { continue }
+            defer v.free()
+            var some: [16][512]f32 = [[0.0; 512]; 16]
+            var to: [16]^f32 = [^some[0][0]; 16]
+            loop k in 0..16 { to[k] = ^some[k][0] }
+            loop k in 0..30 {
+                let n = v.read(to[0..v.info().layout.channels], 512) catch { break }
+                if n == 0 { break }
+            }
+            v.seek(3000) catch { }
+            let _ = v.read(to[0..v.info().layout.channels], 512) catch { 0 }
+        }
+    }
+}

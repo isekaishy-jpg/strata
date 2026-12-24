@@ -1,0 +1,264 @@
+//! One sound speaks through another: a `mixer.Effect`. What is on the bus is what sounds, and its key is what speaks.
+//!
+//!     let v = vocoder.Vocoder.new(alloc, vocoder.Settings { })
+//!     try chords.insert(v, -1)
+//!     try chords.key(v, voice)
+//!
+//! Both are cut into the same bands, and each band of the one gets as loud as it is in the other. Without a key a sound speaks
+//! through itself.
+
+use std.math
+use std.mem
+use kit.audio.block
+use kit.audio.filter
+use kit.audio.fx
+use kit.audio.param
+
+up let BANDS = 32
+
+up type Settings = {
+    /// 8, 16, 24 or 32: few sound like a machine, with many one understands every word.
+    bands: i64 = 16,
+    low_hz: f32 = 110.0,
+    high_hz: f32 = 9000.0,
+    /// How soon a band gets louder, and quieter, in seconds.
+    attack: f32 = 0.004,
+    release: f32 = 0.03,
+    /// The bands of what sounds lie so many times as high as those of what speaks: above 1.0 a child, below a giant.
+    shift: f32 = 1.0,
+    /// How much of the S and T of what speaks is let through as it is.
+    hiss: f32 = 0.3,
+    /// It stays as it is: a vowel that is held.
+    hold: bool = false,
+    gain: f32 = 1.0,
+    mix: f32 = 1.0,
+}
+
+let ROWS = BANDS / 8
+
+// Eight bands of one sound. Each is two filters beside each other, so that it is even within and steep outside.
+type Tune = { g: [2][8]f32 = [[0.0; 8]; 2], k: [8]f32 = [1.0; 8], plays: [8]f32 = [1.0; 8] }
+type State = { a1: [8]f32 = [0.0; 8], a2: [8]f32 = [0.0; 8], b1: [8]f32 = [0.0; 8], b2: [8]f32 = [0.0; 8] }
+type Loud = { top: [8]f32 = [0.0; 8], now: [8]f32 = [0.0; 8] }
+type Row = [8]f32
+
+up type Vocoder = {
+    alloc: mem.Allocator,
+    dial: param.Dial[Settings],
+    dry: fx.Dry,
+    ears: [ROWS]Tune,
+    mouths: [ROWS]Tune,
+    ear: [ROWS]State,
+    loud: [ROWS]Loud,
+    states: [][ROWS]State,
+    high: filter.Filter,
+    voice: block.Block,
+    gain: f32,
+    fresh: bool,
+}
+up fn Vocoder.new(alloc: mem.Allocator, how: Settings) -> *Vocoder {
+    let v = mem.create[Vocoder](alloc)
+    v.* = Vocoder {
+        alloc, dial: param.Dial.at(how), dry: fx.Dry.new(alloc, block.MONO, 48000, 0), ears: [Tune { }; ROWS],
+        mouths: [Tune { }; ROWS], ear: [State { }; ROWS], loud: [Loud { }; ROWS],
+        states: mem.alloc_array[[ROWS]State](alloc, block.CHANNELS)[0..block.CHANNELS], high: filter.Filter { }, voice: block.Block.new(alloc, block.MONO, 48000),
+        gain: how.gain, fresh: true,
+    }
+    loop i in 0..block.CHANNELS { v.states[i] = [State { }; ROWS] }
+    return v
+}
+up fn Vocoder.prepare(v: *Vocoder, rate: i64, layout: block.Layout) -> void ! block.Err {
+    v.dry.free()
+    v.dry = fx.Dry.new(v.alloc, layout, rate, 0)
+    v.voice.rate = rate
+    v.fresh = true
+    return ok()
+}
+
+fn low_of(s: *Settings) -> f64 { return math.clamp(s.low_hz as f64, 20.0, 5000.0) }
+fn Vocoder.tune(v: *Vocoder, s: *Settings, rows: i64, rate: f64) {
+    let many = rows * 8
+    let (low, high) = (low_of(s), math.clamp(s.high_hz as f64, low_of(s) * 2.0, rate * 0.42))
+    // The bands lie as far apart as they are wide. The two filters of one lie by 0.354 of that from its middle, and are 1.414
+    // times as narrow: Butterworth's.
+    let step = math.pow(high / low, 1.0 / (many - 1) as f64)
+    let q = math.sqrt(step) / (step - 1.0)
+    let aside = 1.0 + 0.35355339 / q
+    loop i in 0..many {
+        let hz = low * math.pow(step, i as f64)
+        let to = hz * math.clamp(s.shift as f64, 0.25, 4.0)
+        let (k, j) = (i / 8, i % 8)
+        loop two in 0..2 {
+            let by = if two == 0 { aside } else { 1.0 / aside }
+            v.ears[k].g[two][j] = math.tan(math.PI * math.min(hz * by / rate, 0.47)) as f32
+            v.mouths[k].g[two][j] = math.tan(math.PI * math.min(to * by / rate, 0.47)) as f32
+        }
+        v.ears[k].k[j] = (0.70710678 / q) as f32
+        v.mouths[k].k[j] = v.ears[k].k[j]
+        // Where two bands meet they are half a round apart, so every second is turned over, or there would be a hole.
+        v.mouths[k].plays[j] = if to > rate * 0.45 { 0.0 } else if j % 2 == 0 { 1.0 } else { -1.0 }
+    }
+}
+
+// What one of the filters is made of: see `kit.audio.filter`.
+fn parts(g: Row, k: Row) -> (Row, Row, Row) {
+    let d = g * 2.0 / (g * (g + k) + 1.0)
+    return (d, d * (g + k), d * g)
+}
+up fn Vocoder.run(v: *Vocoder, b: *block.Block, key: ?*block.Block) {
+    let new = v.dial.next(b.frames as f64 / b.rate as f64)
+    let s = &v.dial.now
+    let (n, w) = (b.frames, b.layout.channels)
+    let rows = math.clamp((s.bands + 7) / 8, 1, ROWS)
+    let many = rows * 8
+    v.dry.keep(b, s.mix)
+
+    // What speaks, on one channel.
+    let from: *block.Block = if key != null { key } else { b }
+    v.voice.frames = n
+    let voice = v.voice.row(0)
+    loop i in 0..n { voice[i] = 0.0 }
+    let part = 1.0 / math.sqrt(w as f32)
+    loop c in 0..w {
+        let row = from.look(c)
+        loop i in 0..n { voice[i] += row[i] * part }
+    }
+
+    if new || v.fresh { v.tune(s, rows, b.rate as f64) }
+    v.fresh = false
+    let fall = 1.0 - filter.part_of(s.release as f64, 1.0 / b.rate as f64)
+    let rise = filter.part_of(s.attack as f64, 1.0 / b.rate as f64)
+    var out: [block.CHANNELS][block.FRAMES]f32 = [[0.0; block.FRAMES]; block.CHANNELS]
+    var loud: [block.FRAMES]Row = [[0.0; 8]; block.FRAMES]
+    loop m in 0..rows {
+        // How loud each band is in what speaks.
+        let (ear, now) = (&v.ears[m], &v.loud[m])
+        let (da, ra, ea) = parts(ear.g[0], ear.k)
+        let (db, rb, eb) = parts(ear.g[1], ear.k)
+        var (top, at) = (now.top, now.now)
+        var (a1, a2, b1, b2) = (v.ear[m].a1, v.ear[m].a2, v.ear[m].b1, v.ear[m].b2)
+        let half = ear.k * 0.5
+        loop i in 0..n {
+            let x = voice[i] - a2
+            let (t1, t2) = (a1 + (da * x - ra * a1), a2 + (da * a1 + ea * x))
+            let y = (a1 + t1) * half - b2
+            a1 = t1
+            a2 = t2
+            let (u1, u2) = (b1 + (db * y - rb * b1), b2 + (db * b1 + eb * y))
+            let z = (b1 + u1) * ear.k
+            b1 = u1
+            b2 = u2
+            // Up at once and slowly down, and then both through the attack.
+            top = math.max(math.abs(z), top * fall)
+            if !s.hold { at += (top - at) * rise }
+            loud[i] = at
+        }
+        v.ear[m] = State { a1: filter.rest(a1), a2: filter.rest(a2), b1: filter.rest(b1), b2: filter.rest(b2) }
+        now.top = filter.rest(top)
+        now.now = filter.rest(at)
+        // And the same bands of what sounds, that loud.
+        let mouth = &v.mouths[m]
+        let (dc, rc, ec) = parts(mouth.g[0], mouth.k)
+        let (dd, rd, ed) = parts(mouth.g[1], mouth.k)
+        let last = mouth.k * mouth.plays
+        loop c in 0..w {
+            let so = &v.states[c][m]
+            var (a1, a2, b1, b2) = (so.a1, so.a2, so.b1, so.b2)
+            let (row, to) = (b.look(c).ptr, ^out[c][0])
+            loop i in 0..n {
+                let x = row[i] - a2
+                let (t1, t2) = (a1 + (dc * x - rc * a1), a2 + (dc * a1 + ec * x))
+                let y = (a1 + t1) * half - b2
+                a1 = t1
+                a2 = t2
+                let (u1, u2) = (b1 + (dd * y - rd * b1), b2 + (dd * b1 + ed * y))
+                to[i] += math.sum((b1 + u1) * last * loud[i])
+                b1 = u1
+                b2 = u2
+            }
+            v.states[c][m] = State { a1: filter.rest(a1), a2: filter.rest(a2), b1: filter.rest(b1), b2: filter.rest(b2) }
+        }
+    }
+    if s.hiss > 0.0 { v.high.run(&v.voice, filter.Band { shape: filter.Shape.HighPass, hz: 5500.0, slope: 24 }) }
+    // Two quiet numbers multiplied are quieter still: a sound with much in it, a quarter as loud as can be, comes out as loud
+    // as what speaks.
+    let up_ = math.sqrt(many as f32) * 5.0
+    loop c in 0..w {
+        let row = b.row(c)
+        loop i in 0..n { row[i] = out[c][i] * up_ }
+        if s.hiss > 0.0 { loop i in 0..n { row[i] += v.voice.rows[0][i] * s.hiss } }
+    }
+    b.scale(v.gain, s.gain)
+    v.gain = s.gain
+    v.dry.mix(b, s.mix)
+}
+up fn Vocoder.latency(v: *Vocoder) -> i64 { return 0 }
+up fn Vocoder.tail(v: *Vocoder) -> f64 { return math.max(v.dial.now.release as f64, 0.0) * 12.0 + 0.2 }
+up fn Vocoder.clear(v: *Vocoder) {
+    v.dial.settle()
+    v.dry.clear()
+    v.ear = [State { }; ROWS]
+    v.loud = [Loud { }; ROWS]
+    loop i in 0..v.states.len { v.states[i] = [State { }; ROWS] }
+    v.high.reset()
+    v.gain = v.dial.now.gain
+}
+up fn Vocoder.free(v: *Vocoder) {
+    v.dry.free()
+    v.voice.free(v.alloc)
+    mem.free_array[[ROWS]State](v.alloc, v.states.ptr, v.states.len)
+    mem.destroy(v.alloc, v)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test use kit.audio.fx.laws
+test use kit.audio.mixer
+use kit.audio.tone
+
+test "it keeps the laws, with a key and without" {
+    laws.hold(fn(a: mem.Allocator) -> mixer.Effect { return Vocoder.new(a, Settings { bands: 8 }) }, laws.Laws { cut: 0.00005 })
+    laws.hold(fn(a: mem.Allocator) -> mixer.Effect { return Vocoder.new(a, Settings { bands: 24, shift: 1.3, mix: 0.8 }) }, laws.Laws { cut: 0.00005, key: true })
+}
+
+test "it has the tones of the one where the other has them, and when" {
+    let v = Vocoder.new(&mem.heap, Settings { hiss: 0.0 })
+    defer v.free()
+    try v.prepare(48000, block.STEREO)
+    var b = block.Block.new(&mem.heap, block.STEREO, 48000)
+    var key = block.Block.new(&mem.heap, block.STEREO, 48000)
+    defer b.free(&mem.heap)
+    defer key.free(&mem.heap)
+    var saw = tone.Wave { shape: tone.Shape.Saw, hz: 110.0 }
+    // What speaks has 1,000 a second only: so the tones of the saw near that are heard, and the others are not.
+    var (near, far, rest) = (0.0, 0.0, 0.0 as f32)
+    var x: [48000]f32 = [0.0; 48000]
+    b.frames = 100
+    key.frames = 100
+    loop turn in 0..960 {
+        saw.fill(b.row(0), 48000)
+        loop i in 0..100 {
+            b.row(1)[i] = b.look(0)[i]
+            let y = if turn < 720 { math.sin((turn * 100 + i) as f64 * 1000.0 * math.TAU / 48000.0) as f32 * 0.5 } else { 0.0 }
+            key.row(0)[i] = y
+            key.row(1)[i] = y
+        }
+        v.run(&b, &key)
+        if turn >= 240 && turn < 720 { loop i in 0..100 { x[(turn - 240) * 100 + i] = b.look(0)[i] } }
+        if turn > 900 { rest = math.max(rest, b.peak()) }
+    }
+    // As parts of what there is of each in the saw.
+    near = tone_in(x[..], 990.0) * 9.0
+    far = math.max(tone_in(x[..], 220.0) * 2.0, tone_in(x[..], 4400.0) * 40.0)
+    assert(near > 1.0 && far < near * 0.05 && rest < 0.001)
+}
+fn tone_in(x: []f32, hz: f64) -> f64 {
+    var (re, im) = (0.0, 0.0)
+    loop i in 0..x.len {
+        let turn = math.fmod(i as f64 * hz, 48000.0) * math.TAU / 48000.0
+        re += x[i] as f64 * math.cos(turn)
+        im += x[i] as f64 * math.sin(turn)
+    }
+    return math.hypot(re, im) * 2.0 / x.len as f64
+}

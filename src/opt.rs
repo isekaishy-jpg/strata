@@ -3010,11 +3010,15 @@ fn unroll_small_loops_fn(f: &mut IrFn) -> bool {
             continue;
         }
 
-        // Collect all vregs used outside `{header, body}` so we write back their final values
-        let live_out = |v: VReg| used_outside(v, header, body);
-
         // Unroll `body` `trips` times with fresh SSA vreg renaming per iteration
         let body_instrs = f.blocks[body].instrs.clone();
+
+        // The values whose last one is written back: those used outside `{header, body}`, and those
+        // a turn reads before it writes them, which this same code goes on from when a loop around
+        // it comes to it again (BUG 552). The counter is set anew each time.
+        let carried = read_first(&body_instrs);
+        let live_out = |v: VReg| used_outside(v, header, body) || (v != iv && carried.contains(&v));
+
         let mut unrolled: Vec<Instr> = Vec::with_capacity((trips as usize) * body_len + 4);
         let mut remap: HashMap<VReg, VReg> = HashMap::default();
 
@@ -3056,6 +3060,20 @@ fn unroll_small_loops_fn(f: &mut IrFn) -> bool {
     }
 
     changed
+}
+
+/// The values that `instrs`, run in order, read as they were before the first of them.
+fn read_first(instrs: &[Instr]) -> HashSet<VReg> {
+    let mut read = HashSet::default();
+    let mut written: HashSet<VReg> = HashSet::default();
+    let mut used = Few::<4>::new();
+    for ins in instrs {
+        used.clear();
+        collect_used_vregs(ins, &mut used);
+        read.extend(used.iter().copied().filter(|u| !written.contains(u)));
+        written.extend(instr_def_any(ins));
+    }
+    read
 }
 
 /// Remove a pure definition of a value that the same block writes again before anything

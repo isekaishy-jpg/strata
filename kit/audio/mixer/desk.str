@@ -1,0 +1,1634 @@
+//! A whole mix as a text that people write: its buses, effects, sends, limits, and what moves them.
+//!
+//!     let d = desk.Desk.new(m, null)
+//!     d.apply(try fs.read_text(alloc, "mix.txt"), 0.0) catch |e| { fmt.println("{}", e.text(alloc)) }
+//!     m.play(&shot, mixer.Play { bus: d.bus("steps"), limit: d.limit("shots") })
+//!     d.weight("paused", 1.0, 0.8)
+//!     d.set("speed", car.speed)
+//!
+//! And `mix.txt`:
+//!
+//!     bus main { limiter { most -1 dB } }
+//!     bus speech { }
+//!     bus music {
+//!         gain -9 dB
+//!         equalizer { bands [ { shape low_shelf hz 120 Hz gain 2 dB } { hz 3 kHz gain -3 dB q 1.2 } ] }
+//!         compressor { above -18 dB ratio 3 release 200 ms } key speech
+//!     }
+//!     bus room { reverb { seconds 1.8 mix 1 } }
+//!     bus steps { send room -12 dB  split 150 Hz 3 kHz { { gain -2 dB } { } { drive { drive 6 dB } } } }
+//!     bus stones in steps { }
+//!
+//!     limit shots { most 6 over quietest gap 30 ms }
+//!     window steps { width 40 }
+//!     snapshot paused { rank 2  bus music { gain -20 dB  compressor { mix 0.8 } }  bus steps { gain 0 } }
+//!     steer speed {
+//!         from 0 to 60 rise 300 ms
+//!         bus steps { gain [[0 0] [20 0.3] [60 1]]  pitch [[0 0.7] [60 2.1]] }
+//!         voices 7 { gain [[0 1] [60 0.5]] }
+//!     }
+//!
+//! `apply` again, with a text that somebody changed meanwhile, moves the mix there while it plays: what is the same in both
+//! texts stays as it is, with whatever the program did to it since. So one saves the file and hears it.
+//!
+//! Effects have their settings by the names of their fields, as `kit.audio.text` reads them; what is not said is as the module
+//! has it. In a snapshot and a steer an effect is that of the bus, and what is not said is as the bus has it; `2 equalizer {
+//! ... }` is its second. `pitch 0.5` is how fast a bus goes, and `pitch { ... }` the effect. `in` and these want what they name
+//! to stand further up.
+//!
+//! A program with this module has all effects in it. One that only ever plays one mix may build that in code.
+
+use std.math
+use std.mem
+use std.reflect
+use std.vec
+use kit.audio.block
+use kit.audio.fx.body
+use kit.audio.fx.chorus
+use kit.audio.fx.compressor
+use kit.audio.fx.convolution
+use kit.audio.fx.drive
+use kit.audio.fx.dynamic
+use kit.audio.fx.echo
+use kit.audio.fx.equalizer
+use kit.audio.fx.gate
+use kit.audio.fx.limiter
+use kit.audio.fx.phaser
+use kit.audio.fx.pitch
+use kit.audio.fx.reverb
+use kit.audio.fx.shift
+use kit.audio.fx.split
+use kit.audio.fx.sweep
+use kit.audio.fx.transient
+use kit.audio.fx.tremolo
+use kit.audio.fx.vocoder
+use kit.audio.fx.width
+use kit.audio.mixer
+use kit.audio.mixer.limit
+use kit.audio.mixer.snapshot
+use kit.audio.mixer.steer
+use kit.audio.mixer.window
+use kit.audio.oversample
+use kit.audio.param
+use kit.audio.sound
+use kit.audio.text
+test use std.testing
+test use kit.audio.codec
+test use kit.audio.units
+
+// ---------------------------------------------------------------------------
+// A mix as data
+
+// None of them.
+fn none[T]() -> []T { return (16 as ^T)[0..0] }
+
+/// What some effects have to know when they are made, and cannot change later.
+up type Ahead = { ahead: f64 = 0.0 }
+up type Recorded = {
+    /// The name by which `Recordings` finds it.
+    of_: str = "",
+}
+up type Finer = { times: i64 = 4, way: oversample.Way = oversample.Way.Straight }
+up type Longest = { longest: f64 = 2.0 }
+up type Widest = { widest: f64 = 40.0 }
+
+/// An effect with its settings.
+up type Fx =
+    | Body(body.Settings)
+    | Chorus(chorus.Settings)
+    | Compressor(compressor.Settings, Ahead)
+    | Convolution(convolution.Settings, convolution.Shape, Recorded)
+    | Drive(drive.Settings, Finer)
+    | Dynamic(dynamic.Settings)
+    | Echo(echo.Settings, Longest)
+    | Equalizer(equalizer.Settings)
+    | Gate(gate.Settings, Ahead)
+    | Limiter(limiter.Settings, Ahead)
+    | Phaser(phaser.Settings)
+    | Pitch(pitch.Settings, pitch.Setup)
+    | Reverb(reverb.Settings, Widest)
+    | Shift(shift.Settings)
+    | Sweep(sweep.Settings)
+    | Transient(transient.Settings)
+    | Tremolo(tremolo.Settings)
+    | Vocoder(vocoder.Settings)
+    | Width(width.Settings)
+    /// Into bands, each with effects of its own: written `split 150 Hz 3 kHz { { ... } { ... } { ... } }`.
+    | Split(split.Settings)
+
+/// An effect of a bus.
+up type Work = {
+    fx: Fx,
+    /// The bus it listens to, or "".
+    key: str = "",
+    /// For `Fx.Split`: what is in each band, the lowest first.
+    bands: [][]Work = none[[]Work](),
+    line: i64 = 0,
+}
+up type Send = { to: str, gain: f32 = 1.0, before: bool = false, line: i64 = 0 }
+up type Bus = {
+    name: str,
+    /// The bus it goes into; "" is `main`.
+    into: str = "",
+    gain: f32 = 1.0,
+    pitch: f32 = 1.0,
+    mute: bool = false,
+    works: []Work = none[Work](),
+    sends: []Send = none[Send](),
+    line: i64 = 0,
+}
+/// What a snapshot does to an effect: to the `nth` of the bus that is of its kind.
+up type Turned = { nth: i64 = 0, to: Fx }
+up type Change = { bus: str, gain: ?f32 = null, pitch: ?f32 = null, sends: []Send = none[Send](), works: []Turned = none[Turned]() }
+up type Snapshot = { name: str, rank: i64 = 0, changes: []Change = none[Change](), line: i64 = 0 }
+
+up type Curve = []([2]f64)
+up type Sent = { to: str, by: Curve }
+up type Between = { nth: i64 = 0, from: Fx, to: Fx }
+/// What a number does to a bus, or to the voices of a tag. Empty curves do nothing.
+up type Bend = { bus: str, gain: Curve = none[[2]f64](), pitch: Curve = none[[2]f64](), sends: []Sent = none[Sent](), works: []Between = none[Between]() }
+up type Voices = { tag: u64, gain: Curve = none[[2]f64](), pitch: Curve = none[[2]f64]() }
+up type Steer = { name: str, range: steer.Range = steer.Range { }, buses: []Bend = none[Bend](), voices: []Voices = none[Voices](), line: i64 = 0 }
+
+up type Limit = { name: str, how: limit.Limit = limit.Limit { }, line: i64 = 0 }
+up type Window = { bus: str, how: window.Window = window.Window { }, line: i64 = 0 }
+
+/// A mix that was read, or made by a program. All of one that was read lies in memory of its own, which `free` gives back.
+up type Mix = {
+    buses: []Bus = none[Bus](),
+    limits: []Limit = none[Limit](),
+    windows: []Window = none[Window](),
+    snapshots: []Snapshot = none[Snapshot](),
+    steers: []Steer = none[Steer](),
+    room: ?*mem.Arena = null,
+}
+up fn Mix.free(x: *Mix) {
+    let room = x.room
+    if room != null {
+        let backing = room.backing
+        room.destroy()
+        if backing != null { mem.destroy(backing, room) }
+    }
+    x.* = Mix { }
+}
+
+// One of each that has a line for itself, as it is when nothing is said.
+fn usual() -> [19]Fx {
+    return [
+        Fx.Body(body.Settings { }), Fx.Chorus(chorus.Settings { }), Fx.Compressor(compressor.Settings { }, Ahead { }),
+        Fx.Convolution(convolution.Settings { }, convolution.Shape { }, Recorded { }), Fx.Drive(drive.Settings { }, Finer { }), Fx.Dynamic(dynamic.Settings { }),
+        Fx.Echo(echo.Settings { }, Longest { }), Fx.Equalizer(equalizer.Settings { }), Fx.Gate(gate.Settings { }, Ahead { }),
+        Fx.Limiter(limiter.Settings { }, Ahead { ahead: limiter.AHEAD }), Fx.Phaser(phaser.Settings { }), Fx.Pitch(pitch.Settings { }, pitch.Setup { }),
+        Fx.Reverb(reverb.Settings { }, Widest { }), Fx.Shift(shift.Settings { }), Fx.Sweep(sweep.Settings { }), Fx.Transient(transient.Settings { }),
+        Fx.Tremolo(tremolo.Settings { }), Fx.Vocoder(vocoder.Settings { }), Fx.Width(width.Settings { }),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Reading
+
+// What may stand where, for what is said of a wrong word.
+type InMix = | Bus | Limit | Window | Snapshot | Steer
+type InBus = | Gain | Pitch | Mute | Send
+type InBand = | Gain
+type InSnapshot = | Rank | Bus
+type InSteer = | From | To | Rise | Fall | Bus | Voices
+
+// A name of a bus that may stand further down: `to` is where the sound goes, and which of both the name is.
+type Ref = { line: i64, word: str, name: str, bus: i64, goes: bool }
+
+type Reader = {
+    w: text.Words,
+    room: *mem.Arena,
+    all: [19]Fx,
+    buses: vec.Vec[Bus],
+    refs: vec.Vec[Ref],
+}
+
+fn Reader.wrong(r: *Reader, word: str, what: text.What) -> text.Wrong { return r.w.wrong(word, what, null) }
+fn Reader.bad_word(r: *Reader, of: *reflect.TypeInfo, also: ?*reflect.TypeInfo) -> text.Wrong {
+    let word = r.w.look()
+    var e = r.w.wrong(word, if word.len > 0 { text.What.NoName } else { text.What.NotHere }, of)
+    e.also = also
+    return e
+}
+fn Reader.want(r: *Reader, word: str) -> void ! text.Wrong {
+    if r.w.pass(word) { return ok() }
+    return err(r.wrong(r.w.look(), text.What.NotHere))
+}
+fn Reader.number(r: *Reader) -> f64 ! text.Wrong {
+    let word = r.w.look()
+    let x = try r.w.number()
+    if !math.is_finite(x) || !math.is_finite(x as f32) { return err(r.wrong(word, text.What.NoFit)) }
+    return ok(x)
+}
+// Past the word for how fast a bus goes: with a brace after it, it is the effect of that name.
+fn Reader.pace(r: *Reader) -> bool {
+    var w = r.w
+    if !w.pass("pitch") || w.look() == "{" { return false }
+    r.w = w
+    return true
+}
+fn Reader.name(r: *Reader) -> str ! text.Wrong { return r.w.name(r.room) }
+
+fn find(buses: []Bus, name: str) -> i64 {
+    loop i in 0..buses.len { if buses[i].name == name { return i } }
+    return -1
+}
+// A bus that stands further up.
+fn Reader.known(r: *Reader) -> i64 ! text.Wrong {
+    let word = r.w.look()
+    let i = find(r.buses.slice(), try r.name())
+    if i < 0 { return err(r.wrong(word, text.What.NoName)) }
+    return ok(i)
+}
+fn Reader.refer(r: *Reader, bus: i64, goes: bool) -> str ! text.Wrong {
+    let word = r.w.look()
+    let (line, name) = (r.w.line, try r.name())
+    r.refs.push(Ref { line, word, name, bus, goes })
+    return ok(name)
+}
+
+// Into the mix' own memory.
+fn kept[T](room: *mem.Arena, v: *vec.Vec[T]) -> []T {
+    let to = mem.alloc_array[T](room, math.max(v.len, 1))
+    loop i in 0..v.len { to[i] = v.slice()[i] }
+    return to[0..v.len]
+}
+
+fn kind_of(fx: *Fx) -> *reflect.Variant {
+    let v = reflect.of(fx).variant()
+    assert(v != null)
+    return v
+}
+
+snode making_of {
+    fn work(r: *Reader, bus: i64, also: *reflect.TypeInfo) -> Work ! text.Wrong {
+        let line = r.w.line
+        var x = Work { fx: Fx.Split(split.Settings { }), line }
+        if r.w.pass("split") {
+            var how = split.Settings { }
+            var n = 0
+            loop r.w.look() != "{" {
+                let word = r.w.look()
+                let cut = try r.number()
+                if n == how.cuts_hz.len || !(cut as f32 > (if n > 0 { how.cuts_hz[n - 1] } else { 0.0 as f32 })) { return err(r.wrong(word, text.What.NoFit)) }
+                how.cuts_hz[n] = cut as f32
+                n += 1
+            }
+            if n == 0 { return err(r.wrong("{", text.What.NotHere)) }
+            try r.want("{")
+            var bands = vec.Vec.new[[]Work](r.room)
+            loop i in 0..n + 1 {
+                try r.want("{")
+                var in_it = vec.Vec.new[Work](r.room)
+                loop !r.w.pass("}") {
+                    if r.w.pass("gain") { how.gains[i] = (try r.number()) as f32 } else { in_it.push(try work(r, bus, type_info(InBand))) }
+                }
+                bands.push(kept(r.room, &in_it))
+            }
+            try r.want("}")
+            x.fx = Fx.Split(how)
+            x.bands = kept(r.room, &bands)
+        } else {
+            x.fx = text.read(&r.w, r.all[..], r.room) catch |e| {
+                var f = e
+                if e.of == type_info(Fx) { f.also = also }
+                return err(f)
+            }
+        }
+        if r.w.pass("key") { x.key = try r.refer(bus, false) }
+        return ok(x)
+    }
+}
+
+fn Reader.send(r: *Reader, bus: i64) -> Send ! text.Wrong {
+    var s = Send { to: "", line: r.w.line }
+    s.to = try r.refer(bus, true)
+    s.gain = (try r.number()) as f32
+    s.before = r.w.pass("before")
+    return ok(s)
+}
+fn Reader.bus(r: *Reader) -> void ! text.Wrong {
+    let (line, word) = (r.w.line, r.w.look())
+    var b = Bus { name: try r.name(), line }
+    let has = find(r.buses.slice(), b.name)
+    // `main` is there anyhow, with nothing said of it.
+    if b.name.len == 0 || (has >= 0 && r.buses.slice()[has].line > 0) || (has > 0) { return err(r.wrong(word, text.What.Twice)) }
+    let at = if has < 0 { r.buses.len } else { has }
+    if has < 0 && r.w.pass("in") { b.into = r.buses.slice()[try r.known()].name }
+    if b.into == "main" { b.into = "" }
+    if has < 0 { r.buses.push(b) }
+    try r.want("{")
+    var (works, sends) = (vec.Vec.new[Work](r.room), vec.Vec.new[Send](r.room))
+    loop !r.w.pass("}") {
+        if r.w.pass("gain") {
+            b.gain = (try r.number()) as f32
+        } else if r.pace() {
+            b.pitch = (try r.number()) as f32
+        } else if r.w.pass("mute") {
+            try text.read_into(&r.w, &b.mute, r.room)
+        } else if r.w.pass("send") {
+            let word = r.w.look()
+            let s = try r.send(at)
+            loop x in sends.slice() { if x.to == s.to && x.before == s.before { return err(r.wrong(word, text.What.Twice)) } }
+            sends.push(s)
+        } else {
+            works.push(try work(r, at, type_info(InBus)))
+        }
+    }
+    b.works = kept(r.room, &works)
+    b.sends = kept(r.room, &sends)
+    r.buses.slice()[at] = b
+    return ok()
+}
+
+// Whether what an effect has to know when it is made is the same for both, so that only its settings differ.
+fn fits(a: *Fx, b: *Fx) -> bool {
+    let (v, u) = (kind_of(a), kind_of(b))
+    if v.tag != u.tag { return false }
+    return match a.* {
+        Compressor(_, x) => match b.* { Compressor(_, y) => x == y _ => false }
+        Convolution(_, x, p) => match b.* { Convolution(_, y, q) => x == y && p == q _ => false }
+        Drive(_, x) => match b.* { Drive(_, y) => x == y _ => false }
+        Echo(_, x) => match b.* { Echo(_, y) => x == y _ => false }
+        Gate(_, x) => match b.* { Gate(_, y) => x == y _ => false }
+        Limiter(_, x) => match b.* { Limiter(_, y) => x == y _ => false }
+        Pitch(_, x) => match b.* { Pitch(_, y) => x == y _ => false }
+        Reverb(_, x) => match b.* { Reverb(_, y) => x == y _ => false }
+        _ => true
+    }
+}
+fn work_of(b: *Bus, nth: i64, kind: *reflect.Variant) -> i64 {
+    var left = nth
+    loop i in 0..b.works.len {
+        if kind_of(&b.works[i].fx).tag != kind.tag { continue }
+        if left == 0 { return i }
+        left -= 1
+    }
+    return -1
+}
+// An effect of a bus, with settings that differ from those it has there.
+fn Reader.turned(r: *Reader, bus: i64, also: *reflect.TypeInfo) -> Turned ! text.Wrong {
+    let c = r.w.look()
+    var nth = 0
+    if c.len > 0 && c[0] >= '0' && c[0] <= '9' {
+        nth = (try r.number()) as i64 - 1
+        if nth < 0 { return err(r.wrong(c, text.What.NoFit)) }
+    }
+    let word = r.w.look()
+    let b = &r.buses.slice()[bus]
+    let of = type_info(Fx)
+    loop k in 0..of.variants.len {
+        if !text.same(of.variants[k].name, word) { continue }
+        let i = work_of(b, nth, &of.variants[k])
+        if i < 0 { return err(r.wrong(word, text.What.NoName)) }
+        let x = try text.read(&r.w, [b.works[i].fx][..], r.room)
+        if !fits(&x, &b.works[i].fx) { return err(r.wrong(word, text.What.Failed)) }
+        return ok(Turned { nth, to: x })
+    }
+    return err(r.bad_word(of, also))
+}
+// What a bus sends to already.
+fn Reader.sent(r: *Reader, bus: i64) -> str ! text.Wrong {
+    let word = r.w.look()
+    let name = try r.name()
+    loop x in r.buses.slice()[bus].sends { if x.to == name { return ok(name) } }
+    return err(r.wrong(word, text.What.NoName))
+}
+
+fn Reader.snapshot(r: *Reader) -> Snapshot ! text.Wrong {
+    var s = Snapshot { name: "", line: r.w.line }
+    s.name = try r.name()
+    try r.want("{")
+    var changes = vec.Vec.new[Change](r.room)
+    loop !r.w.pass("}") {
+        if r.w.pass("rank") {
+            try text.read_into(&r.w, &s.rank, r.room)
+            continue
+        }
+        if !r.w.pass("bus") { return err(r.bad_word(type_info(InSnapshot), null)) }
+        let at = try r.known()
+        var c = Change { bus: r.buses.slice()[at].name }
+        var (sends, works) = (vec.Vec.new[Send](r.room), vec.Vec.new[Turned](r.room))
+        try r.want("{")
+        loop !r.w.pass("}") {
+            if r.w.pass("gain") {
+                c.gain = (try r.number()) as f32
+            } else if r.pace() {
+                c.pitch = (try r.number()) as f32
+            } else if r.w.pass("send") {
+                let to = try r.sent(at)
+                sends.push(Send { to, gain: (try r.number()) as f32 })
+            } else {
+                works.push(try r.turned(at, type_info(InBus)))
+            }
+        }
+        c.sends = kept(r.room, &sends)
+        c.works = kept(r.room, &works)
+        changes.push(c)
+    }
+    s.changes = kept(r.room, &changes)
+    return ok(s)
+}
+
+fn Reader.curve(r: *Reader) -> Curve ! text.Wrong {
+    var out = vec.Vec.new[[2]f64](r.room)
+    try r.want("[")
+    loop !r.w.pass("]") {
+        try r.want("[")
+        let word = r.w.look()
+        let x = try r.number()
+        let y = try r.number()
+        try r.want("]")
+        if y < 0.0 || (out.len > 0 && !(x as f32 > (out.slice()[out.len - 1][0] as f32))) { return err(r.wrong(word, text.What.NoFit)) }
+        out.push([x, y])
+    }
+    if out.len == 0 { return err(r.wrong("]", text.What.NotHere)) }
+    return ok(kept(r.room, &out))
+}
+fn Reader.steer(r: *Reader) -> Steer ! text.Wrong {
+    var s = Steer { name: "", line: r.w.line }
+    let word = r.w.look()
+    s.name = try r.name()
+    try r.want("{")
+    var (buses, voices) = (vec.Vec.new[Bend](r.room), vec.Vec.new[Voices](r.room))
+    loop !r.w.pass("}") {
+        if r.w.pass("from") {
+            s.range.from = try r.number()
+        } else if r.w.pass("to") {
+            s.range.to = try r.number()
+        } else if r.w.pass("rise") {
+            s.range.rise = try r.number()
+        } else if r.w.pass("fall") {
+            s.range.fall = try r.number()
+        } else if r.w.pass("voices") {
+            var v = Voices { tag: 0 }
+            try text.read_into(&r.w, &v.tag, r.room)
+            try r.want("{")
+            loop !r.w.pass("}") { if r.w.pass("gain") { v.gain = try r.curve() } else if r.pace() { v.pitch = try r.curve() } else { return err(r.bad_word(type_info(InBus), null)) } }
+            voices.push(v)
+        } else if r.w.pass("bus") {
+            let at = try r.known()
+            var b = Bend { bus: r.buses.slice()[at].name }
+            var (sends, works) = (vec.Vec.new[Sent](r.room), vec.Vec.new[Between](r.room))
+            try r.want("{")
+            loop !r.w.pass("}") {
+                if r.w.pass("gain") {
+                    b.gain = try r.curve()
+                } else if r.pace() {
+                    b.pitch = try r.curve()
+                } else if r.w.pass("send") {
+                    let to = try r.sent(at)
+                    sends.push(Sent { to, by: try r.curve() })
+                } else {
+                    let x = try r.turned(at, type_info(InBus))
+                    try r.want("to")
+                    let here = r.w.look()
+                    let y = try text.read(&r.w, [x.to][..], r.room)
+                    if !fits(&x.to, &y) { return err(r.wrong(here, text.What.Failed)) }
+                    works.push(Between { nth: x.nth, from: x.to, to: y })
+                }
+            }
+            b.sends = kept(r.room, &sends)
+            b.works = kept(r.room, &works)
+            buses.push(b)
+        } else {
+            return err(r.bad_word(type_info(InSteer), null))
+        }
+    }
+    if !(s.range.to > s.range.from && s.range.rise >= 0.0 && s.range.fall >= 0.0) { return err(text.Wrong { line: s.line, word, what: text.What.NoFit, of: null }) }
+    s.buses = kept(r.room, &buses)
+    s.voices = kept(r.room, &voices)
+    return ok(s)
+}
+
+// Whether what goes into bus `a` comes to `b`, by the buses they go into and those of `refs` that were looked at.
+fn comes(buses: []Bus, refs: []Ref, a: i64, b: i64, been: []bool) -> bool {
+    if a == b { return true }
+    if been[a] { return false }
+    been[a] = true
+    if a > 0 && comes(buses, refs, math.max(find(buses, buses[a].into), 0), b, been) { return true }
+    loop x in refs {
+        let other = find(buses, x.name)
+        let (from, to) = if x.goes { (x.bus, other) } else { (other, x.bus) }
+        if from == a && comes(buses, refs, to, b, been) { return true }
+    }
+    return false
+}
+
+fn Reader.mix(r: *Reader) -> Mix ! text.Wrong {
+    var x = Mix { }
+    var (limits, windows) = (vec.Vec.new[Limit](r.room), vec.Vec.new[Window](r.room))
+    var (snapshots, steers) = (vec.Vec.new[Snapshot](r.room), vec.Vec.new[Steer](r.room))
+    r.buses.push(Bus { name: "main" })
+    loop r.w.look().len > 0 {
+        if r.w.pass("bus") {
+            try r.bus()
+        } else if r.w.pass("limit") {
+            let (line, word) = (r.w.line, r.w.look())
+            var l = Limit { name: try r.name(), line }
+            loop o in limits.slice() { if o.name == l.name { return err(r.wrong(word, text.What.Twice)) } }
+            try text.read_into(&r.w, &l.how, r.room)
+            if l.how.most < 1 || l.how.each < 0 || !(l.how.lower >= 0.0 && l.how.gap >= 0.0) { return err(text.Wrong { line, word, what: text.What.NoFit, of: null }) }
+            limits.push(l)
+        } else if r.w.pass("window") {
+            let (line, word) = (r.w.line, r.w.look())
+            var l = Window { bus: r.buses.slice()[try r.known()].name, line }
+            loop o in windows.slice() { if o.bus == l.bus { return err(r.wrong(word, text.What.Twice)) } }
+            try text.read_into(&r.w, &l.how, r.room)
+            if !l.how.right() { return err(text.Wrong { line, word, what: text.What.NoFit, of: null }) }
+            windows.push(l)
+        } else if r.w.pass("snapshot") {
+            let word = r.w.look()
+            let s = try r.snapshot()
+            loop o in snapshots.slice() { if o.name == s.name { return err(text.Wrong { line: s.line, word, what: text.What.Twice, of: null }) } }
+            snapshots.push(s)
+        } else if r.w.pass("steer") {
+            let word = r.w.look()
+            let s = try r.steer()
+            loop o in steers.slice() { if o.name == s.name { return err(text.Wrong { line: s.line, word, what: text.What.Twice, of: null }) } }
+            steers.push(s)
+        } else {
+            return err(r.bad_word(type_info(InMix), null))
+        }
+    }
+    let (buses, refs) = (kept(r.room, &r.buses), kept(r.room, &r.refs))
+    let been = mem.alloc_array[bool](r.room, buses.len)[0..buses.len]
+    loop i, x in refs {
+        let other = find(buses, x.name)
+        if other < 0 { return err(text.Wrong { line: x.line, word: x.word, what: text.What.NoName, of: null }) }
+        let (from, to) = if x.goes { (x.bus, other) } else { (other, x.bus) }
+        loop k in 0..been.len { been[k] = false }
+        if comes(buses, refs[0..i], to, from, been) { return err(text.Wrong { line: x.line, word: x.word, what: text.What.Circle, of: null }) }
+    }
+    x.buses = buses
+    x.limits = kept(r.room, &limits)
+    x.windows = kept(r.room, &windows)
+    x.snapshots = kept(r.room, &snapshots)
+    x.steers = kept(r.room, &steers)
+    x.room = r.room
+    return ok(x)
+}
+
+/// A mix out of a text. What is wrong is told with a word out of `words`.
+up fn read(words: str, alloc: mem.Allocator) -> Mix ! text.Wrong {
+    let room = mem.create[mem.Arena](alloc)
+    room.* = mem.Arena.new(alloc)
+    let r = mem.create[Reader](alloc)
+    defer mem.destroy(alloc, r)
+    r.* = Reader { w: text.Words { text: words }, room, all: usual(), buses: vec.Vec.new[Bus](room), refs: vec.Vec.new[Ref](room) }
+    return ok(r.mix() catch |e| {
+        room.destroy()
+        mem.destroy(alloc, room)
+        return err(e)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Writing
+
+type Out = vec.Vec[u8]
+
+fn say(out: *Out, s: str) { out.extend(^s[..]) }
+fn say_number[T](out: *Out, before: str, x: T) {
+    var y = x
+    say(out, before)
+    text.write_from(out, &y, &y)
+}
+fn say_name(out: *Out, before: str, name: str) {
+    say(out, before)
+    text.write_name(out, name)
+}
+fn say_work(out: *Out, x: *Work, all: []Fx) {
+    match x.fx {
+        Split(how) => {
+            say(out, "split")
+            loop i in 0..x.bands.len - 1 { say_number(out, " ", how.cuts_hz[i]) }
+            say(out, " {")
+            loop i, band in x.bands {
+                say(out, " {")
+                if how.gains[i] != 1.0 { say_number(out, " gain ", how.gains[i]) }
+                loop k in 0..band.len {
+                    say(out, " ")
+                    say_work(out, &band[k], all)
+                }
+                say(out, " }")
+            }
+            say(out, " }")
+        }
+        _ => { text.write(out, &x.fx, all) }
+    }
+    if x.key.len > 0 { say_name(out, " key ", x.key) }
+}
+fn say_send(out: *Out, s: *Send) {
+    say_name(out, "send ", s.to)
+    say_number(out, " ", s.gain)
+    if s.before { say(out, " before") }
+}
+fn say_bus(out: *Out, b: *Bus, all: []Fx) {
+    say_name(out, "bus ", b.name)
+    if b.into.len > 0 { say_name(out, " in ", b.into) }
+    say(out, " {\n")
+    if b.gain != 1.0 {
+        say_number(out, "    gain ", b.gain)
+        say(out, "\n")
+    }
+    if b.pitch != 1.0 {
+        say_number(out, "    pitch ", b.pitch)
+        say(out, "\n")
+    }
+    if b.mute { say(out, "    mute true\n") }
+    loop i in 0..b.works.len {
+        say(out, "    ")
+        say_work(out, &b.works[i], all)
+        say(out, "\n")
+    }
+    loop i in 0..b.sends.len {
+        say(out, "    ")
+        say_send(out, &b.sends[i])
+        say(out, "\n")
+    }
+    say(out, "}\n")
+}
+// An effect in a snapshot or a steer: what is not as it is in the bus, or all if there is none.
+fn say_turned(out: *Out, nth: i64, to: *Fx, b: ?*Bus) {
+    if nth > 0 {
+        say_number(out, "", nth + 1)
+        say(out, " ")
+    }
+    if b != null {
+        let i = work_of(b, nth, kind_of(to))
+        if i >= 0 {
+            text.write(out, to, [b.works[i].fx][..])
+            return
+        }
+    }
+    text.write(out, to, none[Fx]())
+}
+fn in_mix(x: ?*Mix, bus: str) -> ?*Bus {
+    if x == null { return null }
+    let i = find(x.buses, bus)
+    if i < 0 { return null }
+    return &x.buses[i]
+}
+fn say_snapshot(out: *Out, s: *Snapshot, x: ?*Mix) {
+    say_name(out, "snapshot ", s.name)
+    say(out, " {\n")
+    if s.rank != 0 {
+        say_number(out, "    rank ", s.rank)
+        say(out, "\n")
+    }
+    loop i in 0..s.changes.len {
+        let c = &s.changes[i]
+        say_name(out, "    bus ", c.bus)
+        say(out, " {")
+        let (g, p) = (c.gain, c.pitch)
+        if g != null { say_number(out, " gain ", g) }
+        if p != null { say_number(out, " pitch ", p) }
+        loop k in 0..c.sends.len {
+            say(out, " ")
+            say_send(out, &c.sends[k])
+        }
+        loop k in 0..c.works.len {
+            say(out, " ")
+            say_turned(out, c.works[k].nth, &c.works[k].to, in_mix(x, c.bus))
+        }
+        say(out, " }\n")
+    }
+    say(out, "}\n")
+}
+fn say_curve(out: *Out, before: str, c: Curve) {
+    if c.len == 0 { return }
+    say(out, before)
+    say(out, " [")
+    loop i, p in c {
+        say_number(out, if i == 0 { "[" } else { " [" }, p[0])
+        say_number(out, " ", p[1])
+        say(out, "]")
+    }
+    say(out, "]")
+}
+fn say_steer(out: *Out, s: *Steer, x: ?*Mix) {
+    say_name(out, "steer ", s.name)
+    say_number(out, " {\n    from ", s.range.from)
+    say_number(out, " to ", s.range.to)
+    if s.range.rise != 0.0 { say_number(out, " rise ", s.range.rise) }
+    if s.range.fall != 0.0 { say_number(out, " fall ", s.range.fall) }
+    say(out, "\n")
+    loop i in 0..s.buses.len {
+        let b = &s.buses[i]
+        say_name(out, "    bus ", b.bus)
+        say(out, " {")
+        say_curve(out, " gain", b.gain)
+        say_curve(out, " pitch", b.pitch)
+        loop e in b.sends {
+            say_name(out, " send ", e.to)
+            say_curve(out, "", e.by)
+        }
+        loop k in 0..b.works.len {
+            let w = &b.works[k]
+            say(out, " ")
+            say_turned(out, w.nth, &w.from, in_mix(x, b.bus))
+            say(out, " to ")
+            if x != null { text.write(out, &w.to, [w.from][..]) } else { say_turned(out, 0, &w.to, null) }
+        }
+        say(out, " }\n")
+    }
+    loop v in s.voices {
+        say_number(out, "    voices ", v.tag)
+        say(out, " {")
+        say_curve(out, " gain", v.gain)
+        say_curve(out, " pitch", v.pitch)
+        say(out, " }\n")
+    }
+    say(out, "}\n")
+}
+
+/// The text of a mix, which `read` makes the same of, to the bit. It is the same text every time. It is the caller's.
+up fn write(x: *Mix, alloc: mem.Allocator) -> str {
+    let all = usual()
+    var out = vec.Vec.new[u8](alloc)
+    defer out.free()
+    loop i in 0..x.buses.len {
+        let b = &x.buses[i]
+        if b.name == "main" && b.gain == 1.0 && b.pitch == 1.0 && !b.mute && b.works.len == 0 && b.sends.len == 0 { continue }
+        say_bus(&out, b, all[..])
+    }
+    loop i in 0..x.limits.len {
+        say_name(&out, "limit ", x.limits[i].name)
+        say(&out, " ")
+        text.write_from(&out, &x.limits[i].how, &limit.Limit { })
+        say(&out, "\n")
+    }
+    loop i in 0..x.windows.len {
+        say_name(&out, "window ", x.windows[i].bus)
+        say(&out, " ")
+        text.write_from(&out, &x.windows[i].how, &window.Window { })
+        say(&out, "\n")
+    }
+    loop i in 0..x.snapshots.len { say_snapshot(&out, &x.snapshots[i], x) }
+    loop i in 0..x.steers.len { say_steer(&out, &x.steers[i], x) }
+    let kept = mem.alloc_array[u8](alloc, math.max(out.len, 1))
+    mem.copy_bytes(kept, out.slice().ptr, out.len)
+    return kept[0..out.len] as str
+}
+// Whether both would be the same text.
+fn alike[T](alloc: mem.Allocator, a: *T, b: *T, put: fn(*Out, *T, ?*Mix)) -> bool {
+    var (x, y) = (vec.Vec.new[u8](alloc), vec.Vec.new[u8](alloc))
+    defer x.free()
+    defer y.free()
+    put(&x, a, null)
+    put(&y, b, null)
+    return x.slice() as str == y.slice() as str
+}
+
+// ---------------------------------------------------------------------------
+// Effects
+
+/// Where recordings for `convolution` come from, by their names: a `kit.audio.bank.Bank` is one.
+up type Recordings = interface { fn get(name: str) -> ?*sound.Sound }
+
+// What is to be done with an effect's settings: `a` and `b` are two of them.
+type Do = | Set(f64) | Lay(*snapshot.Snapshot) | Bend(*steer.Steer)
+
+fn turn_one[S](dial: *u8, do_: Do, a: *u8, b: *u8) {
+    let (d, x, y) = (dial as *param.Dial[S], a as *S, b as *S)
+    match do_ {
+        Set(over) => { d.set(x.*, over) }
+        Lay(s) => { s.dial(d, x.*) }
+        Bend(s) => { s.dial(d, x.*, y.*) }
+    }
+}
+// An effect's settings stand first in each kind.
+fn settings_of(x: *Fx) -> *u8 { return reflect.of(x).field(&kind_of(x).fields[0]).ptr }
+fn turn(dial: *u8, do_: Do, from: *Fx, to: *Fx) {
+    let (a, b) = (settings_of(from), settings_of(to))
+    match from.* {
+        Body(_) => { turn_one[body.Settings](dial, do_, a, b) }
+        Chorus(_) => { turn_one[chorus.Settings](dial, do_, a, b) }
+        Compressor(_, _) => { turn_one[compressor.Settings](dial, do_, a, b) }
+        Convolution(_, _, _) => { turn_one[convolution.Settings](dial, do_, a, b) }
+        Drive(_, _) => { turn_one[drive.Settings](dial, do_, a, b) }
+        Dynamic(_) => { turn_one[dynamic.Settings](dial, do_, a, b) }
+        Echo(_, _) => { turn_one[echo.Settings](dial, do_, a, b) }
+        Equalizer(_) => { turn_one[equalizer.Settings](dial, do_, a, b) }
+        Gate(_, _) => { turn_one[gate.Settings](dial, do_, a, b) }
+        Limiter(_, _) => { turn_one[limiter.Settings](dial, do_, a, b) }
+        Phaser(_) => { turn_one[phaser.Settings](dial, do_, a, b) }
+        Pitch(_, _) => { turn_one[pitch.Settings](dial, do_, a, b) }
+        Reverb(_, _) => { turn_one[reverb.Settings](dial, do_, a, b) }
+        Shift(_) => { turn_one[shift.Settings](dial, do_, a, b) }
+        Sweep(_) => { turn_one[sweep.Settings](dial, do_, a, b) }
+        Transient(_) => { turn_one[transient.Settings](dial, do_, a, b) }
+        Tremolo(_) => { turn_one[tremolo.Settings](dial, do_, a, b) }
+        Vocoder(_) => { turn_one[vocoder.Settings](dial, do_, a, b) }
+        Width(_) => { turn_one[width.Settings](dial, do_, a, b) }
+        Split(_) => { turn_one[split.Settings](dial, do_, a, b) }
+    }
+}
+
+// An effect of `x`. `dials` gets where its settings are, and after them those of what is in its bands.
+fn make(alloc: mem.Allocator, x: *Work, from: ?Recordings, dials: *vec.Vec[*u8]) -> mixer.Effect ! block.Err {
+    match x.fx {
+        Body(s) => {
+            let e = body.Body.new(alloc, s)
+            dials.push(&e.dial as *u8)
+            return ok(e)
+        }
+        Chorus(s) => {
+            let e = chorus.Chorus.new(alloc, s)
+            dials.push(&e.dial as *u8)
+            return ok(e)
+        }
+        Compressor(s, how) => {
+            let e = compressor.Compressor.new(alloc, s, how.ahead)
+            dials.push(&e.dial as *u8)
+            return ok(e)
+        }
+        Convolution(s, shape, how) => {
+            let recorded: ?*sound.Sound = if from != null { from.get(how.of_) } else { null }
+            if recorded == null { return err(block.Err.NotFound) }
+            let e = convolution.Convolution.new(alloc, recorded, shape, s)
+            dials.push(&e.dial as *u8)
+            return ok(e)
+        }
+        Drive(s, how) => {
+            if how.times != 2 && how.times != 4 && how.times != 8 { return err(block.Err.Refused) }
+            let e = drive.Drive.new(alloc, s, how.times, how.way)
+            dials.push(&e.dial as *u8)
+            return ok(e)
+        }
+        Dynamic(s) => {
+            let e = dynamic.Dynamic.new(alloc, s)
+            dials.push(&e.dial as *u8)
+            return ok(e)
+        }
+        Echo(s, how) => {
+            let e = echo.Echo.new(alloc, s, how.longest)
+            dials.push(&e.dial as *u8)
+            return ok(e)
+        }
+        Equalizer(s) => {
+            let e = equalizer.Equalizer.new(alloc, s)
+            dials.push(&e.dial as *u8)
+            return ok(e)
+        }
+        Gate(s, how) => {
+            let e = gate.Gate.new(alloc, s, how.ahead)
+            dials.push(&e.dial as *u8)
+            return ok(e)
+        }
+        Limiter(s, how) => {
+            let e = limiter.Limiter.new(alloc, s, how.ahead)
+            dials.push(&e.dial as *u8)
+            return ok(e)
+        }
+        Phaser(s) => {
+            let e = phaser.Phaser.new(alloc, s)
+            dials.push(&e.dial as *u8)
+            return ok(e)
+        }
+        Pitch(s, how) => {
+            let e = pitch.Pitch.new(alloc, s, how)
+            dials.push(&e.dial as *u8)
+            return ok(e)
+        }
+        Reverb(s, how) => {
+            let e = reverb.Reverb.new(alloc, s, how.widest)
+            dials.push(&e.dial as *u8)
+            return ok(e)
+        }
+        Shift(s) => {
+            let e = shift.Shift.new(alloc, s)
+            dials.push(&e.dial as *u8)
+            return ok(e)
+        }
+        Sweep(s) => {
+            let e = sweep.Sweep.new(alloc, s)
+            dials.push(&e.dial as *u8)
+            return ok(e)
+        }
+        Transient(s) => {
+            let e = transient.Transient.new(alloc, s)
+            dials.push(&e.dial as *u8)
+            return ok(e)
+        }
+        Tremolo(s) => {
+            let e = tremolo.Tremolo.new(alloc, s)
+            dials.push(&e.dial as *u8)
+            return ok(e)
+        }
+        Vocoder(s) => {
+            let e = vocoder.Vocoder.new(alloc, s)
+            dials.push(&e.dial as *u8)
+            return ok(e)
+        }
+        Width(s) => {
+            let e = width.Width.new(alloc, s)
+            dials.push(&e.dial as *u8)
+            return ok(e)
+        }
+        Split(s) => {
+            var cuts: [8]f64 = [0.0; 8]
+            loop i in 0..x.bands.len - 1 { cuts[i] = s.cuts_hz[i] as f64 }
+            let e = try split.Split.new(alloc, cuts[0..x.bands.len - 1])
+            e.dial.set(s, 0.0)
+            dials.push(&e.dial as *u8)
+            loop i, band in x.bands {
+                loop k in 0..band.len {
+                    e.add(i, make(alloc, &band[k], from, dials) catch |why| {
+                        e.free()
+                        return err(why)
+                    })
+                }
+            }
+            return ok(e)
+        }
+    }
+}
+fn made_of(alloc: mem.Allocator, x: *Work, from: ?Recordings, dials: *vec.Vec[*u8]) -> ?mixer.Effect { return make(alloc, x, from, dials) catch { return null } }
+// Whether an effect of `a` can become that of `b` by its settings alone.
+fn becomes(a: *Work, b: *Work) -> bool {
+    if !fits(&a.fx, &b.fx) || a.bands.len != b.bands.len { return false }
+    loop i in 0..a.bands.len {
+        if a.bands[i].len != b.bands[i].len { return false }
+        loop k in 0..a.bands[i].len { if !becomes(&a.bands[i][k], &b.bands[i][k]) { return false } }
+    }
+    return true
+}
+// Moves an effect from the settings of `a` to those of `b`; `n` is where its dials begin.
+fn become(dials: []*u8, n: *i64, a: *Work, b: *Work, over: f64) {
+    if a.fx != b.fx { turn(dials[n.*], Do.Set(over), &b.fx, &b.fx) }
+    n.* += 1
+    loop i in 0..a.bands.len { loop k in 0..a.bands[i].len { become(dials, n, &a.bands[i][k], &b.bands[i][k], over) } }
+}
+
+// ---------------------------------------------------------------------------
+// The desk
+
+type Live = {
+    // `null` if it could not be made.
+    e: ?mixer.Effect,
+    dials: vec.Vec[*u8],
+}
+type Held = {
+    bus: *mixer.Bus,
+    // Whether the desk made it, and not the program or the mixer.
+    own: bool,
+    // As many as its `Bus.works`.
+    works: vec.Vec[Live],
+}
+type Shot = { s: *snapshot.Snapshot, weight: f32 }
+type Turn = { s: *steer.Steer, x: ?f64 }
+
+/// A text that a mixer follows. One thread at a time may use it.
+up type Desk = {
+    m: *mixer.Mixer,
+    from: ?Recordings,
+    /// What is there now. To change it, `apply`.
+    mix: Mix,
+    // Each as long as its list in `mix`.
+    buses: vec.Vec[Held],
+    limits: vec.Vec[*limit.Limiter],
+    windows: vec.Vec[*window.Ear],
+    snapshots: vec.Vec[Shot],
+    steers: vec.Vec[Turn],
+}
+
+/// A desk for this mixer, with nothing on it. `from` finds the recordings for `convolution`.
+up fn Desk.new(m: *mixer.Mixer, from: ?Recordings) -> *Desk {
+    let d = mem.create[Desk](m.alloc)
+    d.* = Desk {
+        m, from, mix: Mix { }, buses: vec.Vec.new[Held](m.alloc), limits: vec.Vec.new[*limit.Limiter](m.alloc), windows: vec.Vec.new[*window.Ear](m.alloc),
+        snapshots: vec.Vec.new[Shot](m.alloc), steers: vec.Vec.new[Turn](m.alloc),
+    }
+    return d
+}
+fn Live.free(x: *Live) { x.dials.free() }
+fn Held.free(h: *Held) {
+    loop i in 0..h.works.len { h.works.slice()[i].free() }
+    h.works.free()
+}
+/// Before the mixer. Its buses and effects stay as they are, but its limits are gone, and nothing is steered any more.
+up fn Desk.free(d: *Desk) {
+    loop x in d.steers.slice() { x.s.end() }
+    loop x in d.snapshots.slice() { x.s.end() }
+    loop x in d.windows.slice() { x.end() }
+    loop x in d.limits.slice() { x.free() }
+    loop i in 0..d.buses.len { d.buses.slice()[i].free() }
+    d.buses.free()
+    d.limits.free()
+    d.windows.free()
+    d.snapshots.free()
+    d.steers.free()
+    d.mix.free()
+    mem.destroy(d.m.alloc, d)
+}
+
+/// A bus of this name, or `null`, which `Play.bus` takes for `main`. It is good until a text without it is applied.
+up fn Desk.bus(d: *Desk, name: str) -> ?*mixer.Bus { return d.m.find(name) }
+fn Desk.limiter(d: *Desk, name: str) -> ?*limit.Limiter {
+    loop i in 0..d.limits.len { if d.mix.limits[i].name == name { return d.limits.slice()[i] } }
+    return null
+}
+/// For `Play.limit`: a limit of this name, or `null`, which is none. It is good until a text without it is applied.
+up fn Desk.limit(d: *Desk, name: str) -> ?mixer.Gate {
+    let l = d.limiter(name)
+    if l == null { return null }
+    let gate_: mixer.Gate = l
+    return gate_
+}
+/// How much of a snapshot holds, from 0.0 to 1.0, reached over so many seconds. Whether there is one of this name.
+up fn Desk.weight(d: *Desk, name: str, to: f32, over: f64) -> bool {
+    loop i in 0..d.snapshots.len {
+        if d.mix.snapshots[i].name != name { continue }
+        if math.is_finite(to) { d.snapshots.slice()[i].weight = to }
+        d.snapshots.slice()[i].s.weight(to, over)
+        return true
+    }
+    return false
+}
+/// What the number of a steer should be. Whether there is one of this name.
+up fn Desk.set(d: *Desk, name: str, x: f64) -> bool {
+    loop i in 0..d.steers.len {
+        if d.mix.steers[i].name != name { continue }
+        if math.is_finite(x) { d.steers.slice()[i].x = x }
+        d.steers.slice()[i].s.set(x)
+        return true
+    }
+    return false
+}
+
+/// The number of a steer as it was `set`, or the least of its range if nobody did; `null` if there is none of this name.
+up fn Desk.value(d: *Desk, name: str) -> ?f64 {
+    loop i in 0..d.steers.len {
+        if d.mix.steers[i].name != name { continue }
+        let x = d.steers.slice()[i].x
+        return if x != null { x } else { d.mix.steers[i].range.from }
+    }
+    return null
+}
+
+// What a new bus was before, if it may stay: the place in the old mix, or -1.
+type Stay = {
+    was: i64,
+    // Whether all of its effects stay too, so that what turns them may.
+    whole: bool,
+}
+
+fn same(a: mixer.Effect, b: mixer.Effect) -> bool {
+    var (x, y) = (a, b)
+    return (&x as *[2]u64)[0] == (&y as *[2]u64)[0]
+}
+// Where an effect is among all of its bus, or -1.
+fn place_of(b: *mixer.Bus, e: mixer.Effect) -> i64 {
+    loop i, x in b.chain.slice() { if !x.leaving && same(x.e, e) { return i } }
+    return -1
+}
+// Whom an effect hears.
+fn heard_by(b: *mixer.Bus, e: mixer.Effect) -> ?*mixer.Bus {
+    let i = place_of(b, e)
+    return if i < 0 { null } else { b.chain.slice()[i].asked }
+}
+fn missing(works: []Work, from: ?Recordings) -> ?text.Wrong {
+    loop i in 0..works.len {
+        let w = &works[i]
+        match w.fx {
+            Convolution(_, _, how) => { if from == null || from.get(how.of_) == null { return text.Wrong { line: w.line, word: how.of_, what: text.What.NoName, of: null } } }
+            _ => { }
+        }
+        loop band in w.bands {
+            let e = missing(band, from)
+            if e != null { return e }
+        }
+    }
+    return null
+}
+fn failed(line: i64, word: str) -> text.Wrong { return text.Wrong { line, word, what: text.What.Failed, of: null } }
+
+fn Desk.held(d: *Desk, name: str) -> *Held {
+    let i = find(d.mix.buses, name)
+    assert(i >= 0)
+    return &d.buses.slice()[i]
+}
+fn Held.dial(h: *Held, b: *Bus, x: *Fx, nth: i64) -> ?*u8 {
+    let i = work_of(b, nth, kind_of(x))
+    let l = &h.works.slice()[i]
+    return if l.e != null { l.dials.slice()[0] } else { null }
+}
+
+// Its effects as in `b`, from those as in `was`.
+fn Desk.effects(d: *Desk, h: *Held, was: []Work, b: *Bus, over: f64) -> ?text.Wrong {
+    var why: ?text.Wrong = null
+    let to = b.works
+    let stays = fn(h: *Held, i: i64, a: *Work, b: *Work) -> bool { return h.works.slice()[i].e != null && becomes(a, b) }
+    // Those that stay at the front, and at the end; what is between goes, and what is new comes there.
+    var (front, back) = (0, 0)
+    loop front < was.len && front < to.len && stays(h, front, &was[front], &to[front]) { front += 1 }
+    loop back < was.len - front && back < to.len - front && stays(h, was.len - 1 - back, &was[was.len - 1 - back], &to[to.len - 1 - back]) { back += 1 }
+    loop i in 0..was.len {
+        let at = if i < front { i } else if i >= was.len - back { i - was.len + to.len } else { -1 }
+        if at < 0 { continue }
+        var n = 0
+        become(h.works.slice()[i].dials.slice(), &n, &was[i], &to[at], over)
+    }
+    loop _ in front..was.len - back {
+        let e = h.works.slice()[front].e
+        if e != null { h.bus.remove(e) }
+        h.works.slice()[front].free()
+        let _ = h.works.remove(front)
+    }
+    loop i in front..to.len - back {
+        var l = Live { e: null, dials: vec.Vec.new[*u8](d.m.alloc) }
+        // Behind the one before it, or before the next that stays, so that those the program put there keep their places.
+        var at = -1
+        loop k in 0..i {
+            let e = h.works.slice()[i - 1 - k].e
+            if e != null {
+                at = place_of(h.bus, e) + 1
+                break
+            }
+        }
+        if at < 0 {
+            loop k in i..h.works.len {
+                let e = h.works.slice()[k].e
+                if e != null {
+                    at = place_of(h.bus, e)
+                    break
+                }
+            }
+        }
+        let made = made_of(d.m.alloc, &to[i], d.from, &l.dials)
+        if made != null {
+            l.e = made
+            h.bus.insert(made, at) catch {
+                made.free()
+                l.e = null
+            }
+        }
+        if l.e == null && why == null { why = failed(to[i].line, kind_of(&to[i].fx).name) }
+        h.works.insert(i, l)
+    }
+    return why
+}
+
+/// Takes a mix, which is the desk's from now on. What is different from the one before is moved to over so many seconds, and
+/// what comes or goes fades; what is the same is not touched, whatever the program did to it. A bus that goes into another than
+/// before is a new one, and the voices of the old one end.
+///
+/// If a recording is missing, nothing changes. If an effect cannot be made or a send not be laid, that is left out, all else
+/// is done, and the first such is told; its word is good until the next text.
+up fn Desk.take(d: *Desk, new: Mix, over: f64) -> void ! text.Wrong {
+    let m = d.m
+    var x = new
+    loop i in 0..x.buses.len {
+        let e = missing(x.buses[i].works, d.from)
+        if e == null { continue }
+        // The word goes with the mix it is from.
+        var told = e
+        told.word = ""
+        loop k in 0..x.buses[i].works.len { if x.buses[i].works[k].line == e.line { told.word = "convolution" } }
+        x.free()
+        return err(told)
+    }
+    var why: ?text.Wrong = null
+    let alloc = m.alloc
+    m.begin(0.0)
+    defer m.go()
+
+    // What becomes of each bus.
+    let stay = mem.alloc_array[Stay](alloc, math.max(x.buses.len, 1))[0..x.buses.len]
+    defer mem.free_array[Stay](alloc, stay.ptr, math.max(x.buses.len, 1))
+    loop i in 0..x.buses.len {
+        let b = &x.buses[i]
+        var was = find(d.mix.buses, b.name)
+        if was >= 0 && d.buses.slice()[was].own {
+            let into = math.max(find(x.buses, b.into), 0)
+            let from = math.max(find(d.mix.buses, d.mix.buses[was].into), 0)
+            if stay[into].was != from || d.mix.buses[was].into != b.into { was = -1 }
+        }
+        var whole = was >= 0 && d.mix.buses[was].works.len == b.works.len
+        if whole { loop k in 0..b.works.len { if d.buses.slice()[was].works.slice()[k].e == null || !becomes(&d.mix.buses[was].works[k], &b.works[k]) { whole = false } } }
+        stay[i] = Stay { was, whole }
+    }
+    let whole = fn(x: *Mix, stay: []Stay, bus: str) -> bool {
+        let i = find(x.buses, bus)
+        return i >= 0 && stay[i].whole
+    }
+
+    // What moved the mix before goes first, so that it lets go of effects before they do.
+    var (windows, snapshots, steers) = (vec.Vec.new[*window.Ear](alloc), vec.Vec.new[Shot](alloc), vec.Vec.new[Turn](alloc))
+    let old_windows = d.windows.len
+    let kept_windows = mem.alloc_array[?*window.Ear](alloc, x.windows.len + 1)
+    defer mem.free_array[?*window.Ear](alloc, kept_windows, x.windows.len + 1)
+    loop i in 0..x.windows.len + 1 { kept_windows[i] = null }
+    loop i in 0..old_windows {
+        let (w, ear) = (&d.mix.windows[i], d.windows.slice()[i])
+        var there = false
+        loop k in 0..x.windows.len {
+            let at = find(x.buses, x.windows[k].bus)
+            if x.windows[k].bus == w.bus && x.windows[k].how == w.how && stay[at].was >= 0 {
+                kept_windows[k] = ear
+                there = true
+            }
+        }
+        if !there { ear.end() }
+    }
+    let kept_shots = mem.alloc_array[?*snapshot.Snapshot](alloc, x.snapshots.len + 1)
+    defer mem.free_array[?*snapshot.Snapshot](alloc, kept_shots, x.snapshots.len + 1)
+    let weights = mem.alloc_array[f32](alloc, x.snapshots.len + 1)
+    defer mem.free_array[f32](alloc, weights, x.snapshots.len + 1)
+    loop i in 0..x.snapshots.len + 1 {
+        kept_shots[i] = null
+        weights[i] = 0.0
+    }
+    loop i in 0..d.snapshots.len {
+        let (s, shot) = (&d.mix.snapshots[i], d.snapshots.slice()[i])
+        var there = false
+        loop k in 0..x.snapshots.len {
+            if x.snapshots[k].name != s.name { continue }
+            weights[k] = shot.weight
+            var good = alike(alloc, s, &x.snapshots[k], say_snapshot)
+            loop c in s.changes { if !whole(&x, stay, c.bus) { good = false } }
+            if good {
+                kept_shots[k] = shot.s
+                there = true
+            }
+        }
+        if !there { shot.s.end() }
+    }
+    let kept_turns = mem.alloc_array[?*steer.Steer](alloc, x.steers.len + 1)
+    defer mem.free_array[?*steer.Steer](alloc, kept_turns, x.steers.len + 1)
+    let numbers = mem.alloc_array[?f64](alloc, x.steers.len + 1)
+    defer mem.free_array[?f64](alloc, numbers, x.steers.len + 1)
+    loop i in 0..x.steers.len + 1 {
+        kept_turns[i] = null
+        numbers[i] = null
+    }
+    loop i in 0..d.steers.len {
+        let (s, turned) = (&d.mix.steers[i], d.steers.slice()[i])
+        var there = false
+        loop k in 0..x.steers.len {
+            if x.steers[k].name != s.name { continue }
+            numbers[k] = turned.x
+            var good = alike(alloc, s, &x.steers[k], say_steer)
+            loop c in s.buses { if !whole(&x, stay, c.bus) { good = false } }
+            if good {
+                kept_turns[k] = turned.s
+                there = true
+            }
+        }
+        if !there { turned.s.end() }
+    }
+
+    // Buses that go, those first that go into others.
+    let many = d.buses.len + 1
+    let used = mem.alloc_array[bool](alloc, many)
+    defer mem.free_array[bool](alloc, used, many)
+    loop i in 0..many { used[i] = false }
+    loop s in stay { if s.was >= 0 { used[s.was] = true } }
+    loop k in 0..d.buses.len {
+        let i = d.buses.len - 1 - k
+        if used[i] { continue }
+        let h = &d.buses.slice()[i]
+        if h.own {
+            m.drop(h.bus)
+        } else {
+            let _ = d.effects(h, d.mix.buses[i].works, &Bus { name: "" }, over)
+        }
+        h.free()
+    }
+
+    // Buses that stay and that come.
+    var buses = vec.Vec.new[Held](alloc)
+    loop i in 0..x.buses.len {
+        let b = &x.buses[i]
+        var h = Held { bus: m.main, own: false, works: vec.Vec.new[Live](alloc) }
+        var was = Bus { name: "" }
+        if stay[i].was >= 0 {
+            h = d.buses.slice()[stay[i].was]
+            was = d.mix.buses[stay[i].was]
+        } else if b.name != "main" {
+            let there = m.find(b.name)
+            if there != null {
+                h.bus = there
+            } else {
+                h.bus = m.bus(b.name, buses.slice()[math.max(find(x.buses, b.into), 0)].bus) catch { m.main }
+                h.own = h.bus != m.main
+            }
+        }
+        let soon = if stay[i].was >= 0 || !h.own { over } else { 0.0 }
+        if b.gain != was.gain { h.bus.gain(b.gain, soon) }
+        if b.pitch != was.pitch { h.bus.pitch(b.pitch, soon) }
+        if b.mute != was.mute { h.bus.mute(b.mute) }
+        let e = d.effects(&h, was.works, b, over)
+        if e != null && why == null { why = e }
+        buses.push(h)
+    }
+    // Whom they hear and give to, now that all are there.
+    loop i in 0..x.buses.len {
+        let (b, h) = (&x.buses[i], &buses.slice()[i])
+        let was = stay[i].was
+        loop k in 0..b.works.len {
+            let (w, live) = (&b.works[k], h.works.slice()[k].e)
+            if live == null { continue }
+            let from = if w.key.len > 0 { buses.slice()[find(x.buses, w.key)].bus as ?*mixer.Bus } else { null }
+            let now = heard_by(h.bus, live)
+            if from == null && now == null || from != null && now != null && from == now { continue }
+            h.bus.key(live, from) catch { if why == null { why = failed(w.line, w.key) } }
+        }
+        if was >= 0 {
+            loop s in d.mix.buses[was].sends {
+                var there = false
+                loop o in b.sends { if o.to == s.to && o.before == s.before { there = true } }
+                let to = find(x.buses, s.to)
+                // With the bus it went to, it is gone.
+                if !there && to >= 0 && stay[to].was >= 0 { h.bus.send(buses.slice()[to].bus, 0.0, over, if s.before { mixer.Tap.Before } else { mixer.Tap.After }) catch { } }
+            }
+        }
+        loop s in b.sends {
+            let to = find(x.buses, s.to)
+            if was >= 0 && stay[to].was >= 0 {
+                var there = false
+                loop o in d.mix.buses[was].sends { if o.to == s.to && o.before == s.before && o.gain == s.gain { there = true } }
+                if there { continue }
+            }
+            h.bus.send(buses.slice()[to].bus, s.gain, over, if s.before { mixer.Tap.Before } else { mixer.Tap.After }) catch { if why == null { why = failed(s.line, s.to) } }
+        }
+    }
+
+    var limits = vec.Vec.new[*limit.Limiter](alloc)
+    loop i in 0..x.limits.len {
+        let l = &x.limits[i]
+        let has = d.limiter(l.name)
+        if has != null {
+            has.how = l.how
+            limits.push(has)
+        } else {
+            let one = limit.new(m, l.how) catch { limit.new(m, limit.Limit { }) catch { continue } }
+            limits.push(one)
+        }
+    }
+    loop i in 0..d.limits.len {
+        var there = false
+        loop k in 0..x.limits.len { if x.limits[k].name == d.mix.limits[i].name { there = true } }
+        if !there { d.limits.slice()[i].free() }
+    }
+
+    d.buses.free()
+    d.limits.free()
+    d.windows.free()
+    d.snapshots.free()
+    d.steers.free()
+    d.mix.free()
+    d.mix = x
+    d.buses = buses
+    d.limits = limits
+
+    loop i in 0..x.windows.len {
+        let has = kept_windows[i]
+        if has != null { windows.push(has) } else { windows.push(window.new(m, d.held(x.windows[i].bus).bus, x.windows[i].how) catch { window.new(m, m.main, window.Window { }) catch { continue } }) }
+    }
+    loop i in 0..x.snapshots.len {
+        let (s, has) = (&x.snapshots[i], kept_shots[i])
+        if has != null {
+            snapshots.push(Shot { s: has, weight: weights[i] })
+            continue
+        }
+        let to = snapshot.new(m, s.rank)
+        loop k in 0..s.changes.len {
+            let c = &s.changes[k]
+            let h = d.held(c.bus)
+            let (g, p) = (c.gain, c.pitch)
+            if g != null { to.gain(h.bus, g) }
+            if p != null { to.pitch(h.bus, p) }
+            loop e in c.sends { to.send(h.bus, d.held(e.to).bus, e.gain) }
+            loop w in 0..c.works.len {
+                let dial = h.dial(&x.buses[find(x.buses, c.bus)], &c.works[w].to, c.works[w].nth)
+                if dial != null { turn(dial, Do.Lay(to), &c.works[w].to, &c.works[w].to) }
+            }
+        }
+        if weights[i] != 0.0 { to.weight(weights[i], 0.0) }
+        snapshots.push(Shot { s: to, weight: weights[i] })
+    }
+    loop i in 0..x.steers.len {
+        let (s, has) = (&x.steers[i], kept_turns[i])
+        if has != null {
+            steers.push(Turn { s: has, x: numbers[i] })
+            continue
+        }
+        let to = steer.new(m, s.range) catch { steer.new(m, steer.Range { }) catch { continue } }
+        loop k in 0..s.buses.len {
+            let c = &s.buses[k]
+            let h = d.held(c.bus)
+            // They were looked at when they were read; what a program made wrongly is left out.
+            if c.gain.len > 0 { to.gain(h.bus, c.gain) catch { } }
+            if c.pitch.len > 0 { to.pitch(h.bus, c.pitch) catch { } }
+            loop e in c.sends { to.send(h.bus, d.held(e.to).bus, e.by) catch { } }
+            loop w in 0..c.works.len {
+                let dial = h.dial(&x.buses[find(x.buses, c.bus)], &c.works[w].from, c.works[w].nth)
+                if dial != null { turn(dial, Do.Bend(to), &c.works[w].from, &c.works[w].to) }
+            }
+        }
+        loop v in s.voices {
+            if v.gain.len > 0 { to.voices_gain(v.tag, v.gain) catch { } }
+            if v.pitch.len > 0 { to.voices_pitch(v.tag, v.pitch) catch { } }
+        }
+        let at = numbers[i]
+        if at != null { to.set(at) }
+        steers.push(Turn { s: to, x: at })
+    }
+    d.windows = windows
+    d.snapshots = snapshots
+    d.steers = steers
+    if why != null { return err(why) }
+    return ok()
+}
+
+/// Reads a text and takes it. If something is wrong with it, all stays as it was.
+up fn Desk.apply(d: *Desk, words: str, over: f64) -> void ! text.Wrong {
+    let x = try read(words, d.m.alloc)
+    return d.take(x, over)
+}
+/// The text of what is there now, which is the caller's.
+up fn Desk.text(d: *Desk, alloc: mem.Allocator) -> str { return write(&d.mix, alloc) }
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test fn even(alloc: mem.Allocator, x: f32) -> sound.Sound {
+    var row: [4800]f32 = [x; 4800]
+    var s = sound.of(alloc, [row[..]][..], 48000, sound.Hold.Float)
+    s.repeat = codec.Repeat { from: 0, to: 4800 }
+    return s
+}
+// So many seconds of `m`: where its left ends, and its steepest step.
+test fn on(m: *mixer.Mixer, seconds: f64) -> (f32, f32) {
+    var out: [512]f32 = [0.0; 512]
+    var (last, step) = (-1.0 as f32, 0.0 as f32)
+    loop _ in 0..(seconds * 48000.0 / 256.0 + 0.5) as i64 {
+        m.render(out[..])
+        loop i in 0..256 {
+            if last >= 0.0 { step = math.max(step, math.abs(out[i * 2] - last)) }
+            last = out[i * 2]
+        }
+    }
+    return (last, step)
+}
+test fn near(a: f32, b: f64) -> bool { return math.abs(a as f64 - b) < 2e-3 }
+test let WHOLE = r#"
+bus main { limiter { most -1 dB } }
+bus speech { }
+bus music {
+    gain -9 dB
+    equalizer { bands [ { shape low_shelf hz 120 Hz gain 2 dB } { hz 3 kHz gain -3 dB q 1.2 } ] }
+    compressor { above -18 dB ratio 3 release 200 ms } key speech
+}
+bus room { reverb { seconds 1.8 mix 1 } }
+bus steps { send room -12 dB  split 150 Hz 3 kHz { { gain -2 dB } { } { drive { drive 6 dB } } } }
+bus stones in steps { }
+
+limit shots { most 6 over quietest gap 30 ms }
+window steps { width 40 }
+snapshot paused { rank 2  bus music { gain -20 dB  compressor { mix 0.8 } }  bus steps { gain 0 } }
+steer speed {
+    from 0 to 60 rise 300 ms
+    bus steps { gain [[0 0] [20 0.3] [60 1]]  pitch [[0 0.7] [60 2.1]]  split { gains [1 1 1] } to split { gains [1 0 1] } }
+    voices 7 { gain [[0 1] [60 0.5]] }
+}
+"#
+
+test "a mix is read, written, and read again as the same" {
+    var x = try read(WHOLE, &testing.alloc)
+    defer x.free()
+    assert(x.buses.len == 6 && x.buses[2].works.len == 2 && x.buses[2].works[1].key == "speech" && x.buses[5].into == "steps" && x.buses[4].works[0].bands[2].len == 1)
+    match x.snapshots[0].changes[0].works[0].to {
+        // What it does not say it has from the bus.
+        Compressor(s, _) => { assert(s.mix == 0.8 && s.ratio == 3.0 && s.release == 0.2) }
+        _ => { assert(false) }
+    }
+    let one = write(&x, &testing.alloc)
+    defer mem.free_array[u8](&testing.alloc, one.ptr, one.len)
+    var y = try read(one, &testing.alloc)
+    defer y.free()
+    let two = write(&y, &testing.alloc)
+    defer mem.free_array[u8](&testing.alloc, two.ptr, two.len)
+    assert(one == two)
+    loop i in 0..x.buses.len {
+        assert(x.buses[i].name == y.buses[i].name && x.buses[i].gain == y.buses[i].gain)
+        loop k in 0..x.buses[i].works.len { assert(x.buses[i].works[k].fx == y.buses[i].works[k].fx) }
+    }
+    // Every effect.
+    var all = vec.Vec.new[u8](&testing.alloc)
+    defer all.free()
+    let each = usual()
+    say(&all, "bus a {")
+    loop i in 0..each.len {
+        text.write(&all, &each[i], each[..])
+        say(&all, " ")
+    }
+    say(&all, "}")
+    var z = try read(all.slice() as str, &testing.alloc)
+    defer z.free()
+    loop i in 0..each.len { assert(z.buses[1].works[i].fx == each[i]) }
+}
+
+test "what is wrong with a mix is told by its line" {
+    loop pair in [
+        ["bus a {\n reverv { } }", "line 2: there is no \"reverv\"; it can be: gain, pitch, mute, send, body,"],
+        ["bus a { }\nbus a { }", "line 2: there already is a \"a\""],
+        ["bus a in b { } bus b { }", "line 1: there is no \"b\""],
+        ["bus a { send b 1 }\nbus b { \n send a 0.5 }", "line 3: this would go round in a circle: \"a\""],
+        ["bus a { send c 1 }\nbus b in a { }", "line 1: there is no \"c\""],
+        ["bus a { compressor { } key b }\nbus b in a { }", ""],
+        ["bus a { }\nbus b in a { compressor { } key a }", "line 2: this would go round in a circle: \"a\""],
+        ["bus a { gain }", "line 1: not expected here: \"}\""],
+        ["bus a { split 3 kHz 1 kHz { } }", "line 1: out of range: \"1\""],
+        ["\nbos a { }", "line 2: there is no \"bos\"; it can be: bus, limit, window, snapshot, steer"],
+        ["bus a { } snapshot x { bus a { reverb { } } }", "line 1: there is no \"reverb\""],
+        ["bus a { limiter { } } snapshot x { bus a { limiter { ahead 0.02 } } }", "line 1: this could not be done: \"limiter\""],
+        ["limit a { most 0 }", "line 1: out of range: \"a\""],
+        ["steer a { bus main { gain [[1 1] [0 1]] } }", "line 1: out of range: \"0\""],
+        ["steer a { from 1 to 1 }", "line 1: out of range: \"a\""],
+        ["bus a { ", "line 1: something is missing at the end"],
+    ][..] {
+        var x = read(pair[0], &testing.alloc) catch |e| {
+            let said = e.text(&testing.alloc)
+            assert(pair[1].len > 0 && said.len >= pair[1].len && said[0..pair[1].len] == pair[1])
+            mem.free_array[u8](&testing.alloc, said.ptr, said.len)
+            continue
+        }
+        assert(pair[1].len == 0)
+        x.free()
+    }
+}
+
+test "a mixer follows its text while it plays, and keeps what the program did" {
+    let m = try mixer.Mixer.new(&testing.alloc, mixer.Setup { })
+    defer m.free()
+    var one = even(&testing.alloc, 0.5)
+    defer one.free()
+    let d = Desk.new(m, null)
+    defer d.free()
+    try d.apply("bus music { gain 0.5 } bus steps { width { } } snapshot low { bus music { gain 0.1 } } steer x { bus music { gain [[0 1] [1 0.5]] } }", 0.0)
+    let _ = m.play(&one, mixer.Play { bus: d.bus("music"), unheard: mixer.Unheard.Never })
+    assert(near(on(m, 0.1).0, 0.25))
+    // Another gain, slowly; and a bus more, with an effect in it.
+    try d.apply("bus music { gain 1 tremolo { depth 0 } } bus steps { width { } } bus room { } snapshot low { bus music { gain 0.1 } } steer x { bus music { gain [[0 1] [1 0.5]] } }", 0.5)
+    let (half, soft) = on(m, 0.25)
+    assert(half > 0.3 && half < 0.45 && soft < 0.002)
+    assert(near(on(m, 0.4).0, 0.5) && d.bus("room") != null)
+    // By hand, and then a text that says nothing new of it.
+    let music = d.bus("music")
+    assert(music != null)
+    music.gain(0.8, 0.0)
+    assert(d.weight("low", 0.5, 0.0) && !d.weight("high", 1.0, 0.0) && d.set("x", 1.0))
+    // Half way from 0.8 to 0.1, and that by half.
+    let _ = on(m, 0.2)
+    assert(near(on(m, 0.1).0, 0.5 * 0.25))
+    try d.apply("bus music { gain 1 tremolo { depth 0 } } snapshot low { bus music { gain 0.1 } } steer x { bus music { gain [[0 1] [1 0.5]] } }", 0.0)
+    let (same_, still) = on(m, 0.2)
+    assert(near(same_, 0.5 * 0.25) && still < 1e-4 && d.bus("steps") == null && music.gain.now == 0.8)
+    // Another effect there, so that what turns the bus is made anew: it holds as much, and nothing jumps.
+    try d.apply("bus music { gain 1 width { } tremolo { depth 0 } } snapshot low { bus music { gain 0.1 tremolo { depth 0 } } } steer x { bus music { gain [[0 1] [1 0.5]] } }", 0.0)
+    let (after, jump) = on(m, 0.3)
+    assert(near(after, 0.5 * 0.25) && jump < 0.004 && music.chain.len == 2)
+    // What is wrong changes nothing.
+    d.apply("bus music { gain 0 } bus music { }", 0.0) catch |e| {
+        assert(e.what == text.What.Twice)
+        assert(near(on(m, 0.1).0, 0.5 * 0.25))
+        let words = d.text(&testing.alloc)
+        assert(words == "bus music {\n    width { }\n    tremolo { depth 0 }\n}\nsnapshot low {\n    bus music { gain 0.1 tremolo { } }\n}\nsteer x {\n    from 0 to 1\n    bus music { gain [[0 1] [1 0.5]] }\n}\n")
+        mem.free_array[u8](&testing.alloc, words.ptr, words.len)
+        d.apply("bus music { convolution { of hall } }", 0.0) catch |f| {
+            assert(f.what == text.What.NoName && near(on(m, 0.1).0, 0.5 * 0.25))
+            return
+        }
+    }
+    assert(false)
+}
+
+test "keys, sends, bands and limits of a text do what they say" {
+    let m = try mixer.Mixer.new(&testing.alloc, mixer.Setup { })
+    defer m.free()
+    var one = even(&testing.alloc, 0.5)
+    defer one.free()
+    let d = Desk.new(m, null)
+    defer d.free()
+    try d.apply("bus speech { gain 0 } bus voice in speech { } bus music { gate { open 0.1 close 0.05 most 60 } key voice send room 0.5 } bus room { gain 0.5 split 1 kHz { { gain 0.5 } { } } } limit few { most 1 over new }", 0.0)
+    let gate_ = d.limit("few")
+    assert(gate_ != null)
+    let _ = m.play(&one, mixer.Play { bus: d.bus("music"), limit: gate_, unheard: mixer.Unheard.Never })
+    assert(m.play(&one, mixer.Play { limit: gate_ }) == mixer.NONE)
+    assert(on(m, 0.3).0 < 0.001)
+    // Somebody speaks, and the gate opens: 0.5, and 0.5 * 0.5 in the room, of which low tones are halved twice.
+    let v = m.play(&one, mixer.Play { bus: d.bus("voice"), unheard: mixer.Unheard.Never })
+    assert(near(on(m, 0.5).0, 0.5 + 0.0625))
+    let _ = m.stop(v, 0.0)
+    // Without the key it hears itself; without the send there is no room; and two are allowed.
+    try d.apply("bus speech { } bus music { gate { open 0.1 close 0.05 most 60 } } bus room { gain 0.5 split 1 kHz { { gain 0.5 } { } } } limit few { most 2 over new }", 0.0)
+    assert(near(on(m, 0.5).0, 0.5) && m.play(&one, mixer.Play { gain: 0.0, limit: gate_ }) != mixer.NONE)
+    try d.apply("", 0.0)
+    assert(on(m, 0.2).0 == 0.0 && d.limit("few") == null)
+}

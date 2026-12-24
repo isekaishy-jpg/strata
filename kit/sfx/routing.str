@@ -1,31 +1,66 @@
 //! Parallel cue inserts feed one event send. Compensate only fixed
 //! processor latency, leaving authored offsets and effect tails intact.
 use std.mem
-use kit.dsp.alignment as delay
-use kit.dsp.chain as fx
-use kit.synth.core as d
+use kit.audio.block
+use kit.audio.delay
+use kit.synth.insert as fx
 
 up type Routing = {
-    cue: [24]delay.Alignment = [delay.Alignment{};24],
-    control: [24]delay.Alignment = [delay.Alignment{};24],
-    direct: delay.Alignment = delay.Alignment{},
+    alloc: mem.Allocator,
+    cue: [24]delay.Later,
+    control: [24]delay.Later,
+    direct: delay.Later,
     longest: i64 = 0,
     latency: i64 = 0,
+    /// What goes through the event's inserts, and what goes past them.
+    sum: block.Block,
+    dry: block.Block,
+    /// For each frame how much goes through them: whoever calls `mix` fills it in.
+    send: block.Block,
 }
 
-up fn Routing.prepare(self:*Routing,a:mem.Allocator,master:?*fx.Chain) {
-    let lag = if master != null {master.latency} else {0}
-    self.direct.resize(a,lag)
+fn again(l: *delay.Later, frames: i64) {
+    if l.frames != frames {
+        let a = l.alloc
+        l.free()
+        l.* = delay.Later.new(a, block.STEREO, frames)
+    } else { l.clear() }
+}
+
+up fn Routing.new(a: mem.Allocator, sr: i64) -> Routing {
+    let none = delay.Later.new(a, block.STEREO, 0)
+    var r = Routing { alloc: a, cue: [none; 24], control: [none; 24], direct: none, sum: block.Block.new(a, block.STEREO, sr), dry: block.Block.new(a, block.STEREO, sr), send: block.Block.new(a, block.STEREO, sr) }
+    loop i in 0..24 {
+        r.cue[i] = delay.Later.new(a, block.STEREO, 0)
+        r.control[i] = delay.Later.new(a, block.STEREO, 0)
+    }
+    return r
+}
+
+up fn Routing.free(self: *Routing) {
+    self.direct.free()
+    loop i in 0..24 {
+        self.cue[i].free()
+        self.control[i].free()
+    }
+    self.sum.free(self.alloc)
+    self.dry.free(self.alloc)
+    self.send.free(self.alloc)
+}
+
+up fn Routing.prepare(self: *Routing, master: ?*fx.Chain) {
+    let lag = if master != null { master.latency } else { 0 }
+    again(&self.direct, lag)
     self.latency = self.longest + lag
 }
 
-up fn Routing.branch(self:*Routing,a:mem.Allocator,i:i64,insert:?*fx.Chain,animated:bool) {
-    let lag = if insert != null {insert.latency} else {0}
-    self.cue[i].resize(a,self.longest-lag)
-    self.control[i].resize(a,if animated {self.longest} else {0})
+up fn Routing.branch(self: *Routing, i: i64, insert: ?*fx.Chain, animated: bool) {
+    let lag = if insert != null { insert.latency } else { 0 }
+    again(&self.cue[i], self.longest - lag)
+    again(&self.control[i], if animated { self.longest } else { 0 })
 }
 
-up fn Routing.clear(self:*Routing,count:i64) {
+up fn Routing.clear(self: *Routing, count: i64) {
     self.direct.clear()
     loop i in 0..count {
         self.cue[i].clear()
@@ -33,26 +68,28 @@ up fn Routing.clear(self:*Routing,count:i64) {
     }
 }
 
-up fn Routing.free(self:*Routing,a:mem.Allocator,count:i64) {
-    self.direct.resize(a,0)
-    loop i in 0..count {
-        self.cue[i].resize(a,0)
-        self.control[i].resize(a,0)
+/// Before the cues of a block.
+up fn Routing.begin(self: *Routing, frames: i64) {
+    loop b in [&self.sum, &self.dry, &self.send][..] {
+        b.frames = frames
+        b.clear()
     }
 }
 
-up fn Routing.mix(self:*Routing,i:i64,insert:?*fx.Chain,input:d.Stereo,send:f64,sum:*d.Stereo,dry:*d.Stereo) {
-    var y = input
-    if insert != null {y = insert.tick(input,-1.0)}
-    var amount = send
+/// Sends a cue's block on, which is changed.
+up fn Routing.mix(self: *Routing, i: i64, insert: ?*fx.Chain, b: *block.Block) {
+    if insert != null { insert.run(b, null) }
     if self.longest > 0 {
-        y = self.cue[i].tick(y)
-        if self.control[i].n > 0 {
-            amount = self.control[i].tick(d.Stereo{l:send}).l
+        self.cue[i].run(b)
+        self.control[i].run(&self.send)
+    }
+    if b.silent { return }
+    let much = self.send.look(0)
+    loop c in 0..2 {
+        let (x, sum, dry) = (b.look(c), self.sum.row(c), self.dry.row(c))
+        loop j in 0..b.frames {
+            sum[j] += x[j] * much[j]
+            dry[j] += x[j] * (1.0 - much[j])
         }
     }
-    sum.l += y.l * amount
-    sum.r += y.r * amount
-    dry.l += y.l * (1.0-amount)
-    dry.r += y.r * (1.0-amount)
 }

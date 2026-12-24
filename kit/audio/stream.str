@@ -1,0 +1,1229 @@
+//! Sounds read from their files while they play: music, ambience, speech, and whatever else is too long to be held in memory.
+//!
+//!     let r = try stream.Readers.new(alloc, stream.Setup { })
+//!     defer r.free()
+//!     let song = try r.open("music/theme.ogg")
+//!     let v = m.play_from(song, mixer.Play { repeat: mixer.Again.Always, unheard: mixer.Unheard.Never })
+//!     ...
+//!     m.forget_source(song)
+//!     song.free()
+//!
+//!     let l = r.load("levels/3/thunder.flac", sound.Load { })     // a whole one, behind the program's back
+//!     if l.over() { thunder = try l.take() }
+//!
+//! `Readers` are the threads that read, one by default, for any number of streams. Each stream has `Setup.ahead` seconds in
+//! store. If a disk is slower than that, there is silence for as long as it lasts and the time goes on; `Stream.late` says how
+//! much it was.
+//!
+//! **A `Stream` is one playing of one file**, by one voice at a time: two voices of the same file are two streams. Once its
+//! voice is over it can be played again (of several files the last one). A repeat is read ahead across its seam, so it is as
+//! exact as in memory. `Mixer.seek` goes on where it is until the other place is read, and then passes over.
+//!
+//! With `threads: 0` nothing is read until `work` is called, from a job of the program's own; and with `waits` whoever renders
+//! reads what is missing, which is for rendering to a file, and gives the same each time.
+
+use std.atomic
+use std.math
+use std.mem
+use std.sync
+use std.time
+use std.vec
+use block
+use codec
+use codec.any
+use mixer
+use sound
+
+up type Setup = {
+    /// From 0 to 8. More than one is for where a single file may take long: a network's drive.
+    threads: i64 = 1,
+    /// How many seconds each stream has in store, from 0.05 to 60.
+    ahead: f64 = 0.5,
+    /// Whoever renders waits, and reads what is not there. There are no threads then.
+    waits: bool = false,
+}
+
+/// What the threads of `Readers` look after: streams, and what else needs to be read in time.
+up type Tended = interface {
+    /// How much it needs to be fed, from 0, which is not at all. It must not wait.
+    fn hunger() -> f32
+    /// Reads a piece. Never by two threads at once.
+    fn feed()
+}
+type Charge = { who: Tended, busy: bool }
+
+let THREADS = 8
+// Frames read at once, and how many must be there before a place is one to go to.
+let PIECE = 4096
+// Longer than any sound: 12 hours at 48 kHz.
+let LONG = 0x7FFFFFFF
+
+/// The threads that read, and what they look after. `alloc` is used by them as well, so it must be one for many threads, as
+/// `mem.heap` is.
+up type Readers = {
+    alloc: mem.Allocator,
+    ahead: f64,
+    waits: bool,
+    threads: [THREADS]sync.Thread,
+    many: i64,
+    // Whoever changes what follows holds it. The thread that renders never does.
+    lock: sync.Mutex,
+    // Something is to be done; something was done.
+    call: sync.Cond,
+    done: sync.Cond,
+    charges: vec.Vec[Charge],
+    loads: vec.Vec[*Loading],
+    quit: bool,
+}
+
+/// A sound that is being loaded. It is gone once it is taken, or freed.
+up type Loading = {
+    readers: *Readers,
+    path: str,
+    from: ?codec.Reader,
+    // Kept as a function so that a program that reads only one kind of file does not hold all kinds.
+    opens: ?fn(mem.Allocator, str) -> codec.Reader ! block.Err,
+    how: sound.Load,
+    made: ?sound.Sound,
+    failed: ?block.Err,
+    started: bool,
+    finished: bool,
+    unwanted: i32,
+}
+
+// ---------------------------------------------------------------------------
+// Who is fed next
+
+// The one that needs it most, which is the caller's then. The lock is held.
+fn Readers.next(r: *Readers) -> i64 {
+    var (best, most) = (-1, 0.0 as f32)
+    loop i, c in r.charges.slice() {
+        if c.busy { continue }
+        let h = c.who.hunger()
+        if h > most {
+            most = h
+            best = i
+        }
+    }
+    if best >= 0 { r.charges.slice()[best].busy = true }
+    return best
+}
+fn same(a: Tended, b: Tended) -> bool {
+    var (x, y) = (a, b)
+    return (&x as *[2]u64)[0] == (&y as *[2]u64)[0]
+}
+fn Readers.place_of(r: *Readers, who: Tended) -> i64 {
+    loop i, c in r.charges.slice() { if same(c.who, who) { return i } }
+    return -1
+}
+// Feeds one, if one needs it.
+fn Readers.tend(r: *Readers) -> bool {
+    r.lock.lock()
+    let i = r.next()
+    if i < 0 {
+        r.lock.unlock()
+        return false
+    }
+    let who = r.charges.slice()[i].who
+    r.lock.unlock()
+    who.feed()
+    r.lock.lock()
+    // Others may have come and gone.
+    let k = r.place_of(who)
+    if k >= 0 { r.charges.slice()[k].busy = false }
+    r.done.broadcast()
+    r.lock.unlock()
+    return true
+}
+
+/// Has it looked after from now on.
+up fn Readers.join(r: *Readers, who: Tended) {
+    r.lock.lock()
+    r.charges.push(Charge { who, busy: false })
+    r.call.signal()
+    r.lock.unlock()
+}
+/// No longer: once it returns nobody feeds it.
+up fn Readers.part(r: *Readers, who: Tended) {
+    r.lock.lock()
+    loop {
+        let i = r.place_of(who)
+        if i < 0 { break }
+        if !r.charges.slice()[i].busy {
+            let _ = r.charges.swap_remove(i)
+            break
+        }
+        r.done.wait(&r.lock)
+    }
+    r.lock.unlock()
+}
+/// Says that something is hungry. It never waits, so the thread that renders may call it.
+up fn Readers.wake(r: *Readers) { r.call.signal() }
+
+// A reader for a sound that is loaded whole: between its pieces the streams are fed.
+type Polite = { r: *Readers, of: codec.Reader, l: *Loading }
+fn Polite.info(p: *Polite) -> codec.Info { return p.of.info() }
+fn Polite.read(p: *Polite, rows: []^f32, frames: i64) -> i64 ! block.Err {
+    loop p.r.tend() { }
+    if atomic.load(&p.l.unwanted, atomic.Order.Relaxed) != 0 { return err(block.Err.Failed) }
+    return p.of.read(rows, frames)
+}
+fn Polite.seek(p: *Polite, frame: i64) -> void ! block.Err { return p.of.seek(frame) }
+fn Polite.tags(p: *Polite) -> *codec.Tags { return p.of.tags() }
+fn Polite.free(p: *Polite) { }
+
+fn Loading.run(l: *Loading) {
+    let r = l.readers
+    var from = l.from
+    let opens = l.opens
+    if from == null && opens != null {
+        from = opens(r.alloc, l.path) catch |e| {
+            l.failed = e
+            return
+        }
+        l.from = from
+    }
+    let inner = from
+    if inner == null { return }
+    var p = Polite { r, of: inner, l }
+    l.made = sound.build(r.alloc, &p, l.how) catch |e| {
+        l.failed = e
+        return
+    }
+}
+// By the thread that said it had started.
+fn Loading.finish(l: *Loading) {
+    let r = l.readers
+    if atomic.load(&l.unwanted, atomic.Order.Relaxed) == 0 { l.run() }
+    r.lock.lock()
+    l.finished = true
+    r.done.broadcast()
+    r.lock.unlock()
+}
+// Does one of those that wait, if one does.
+fn Readers.load_one(r: *Readers) -> bool {
+    r.lock.lock()
+    var l: ?*Loading = null
+    loop x in r.loads.slice() {
+        if !x.started {
+            l = x
+            break
+        }
+    }
+    if l == null {
+        r.lock.unlock()
+        return false
+    }
+    l.started = true
+    r.lock.unlock()
+    l.finish()
+    return true
+}
+
+/// Reads one piece, on the caller's thread, or loads one sound: `false` if there was nothing to do. Any thread may, whether
+/// there are others or not.
+up fn Readers.work(r: *Readers) -> bool { return r.tend() || r.load_one() }
+
+fn reads(r: *Readers) -> u32 {
+    loop {
+        if r.work() { continue }
+        r.lock.lock()
+        // Looked at again with the lock, so that nobody's call is missed. The thread that renders calls without it: what is
+        // missed of that is found a moment later.
+        var idle = !r.quit
+        loop x in r.loads.slice() { if !x.started { idle = false } }
+        if idle && r.charges.len == 0 {
+            r.call.wait(&r.lock)
+        } else if idle {
+            let _ = r.call.wait_ms(&r.lock, math.clamp(r.ahead * 200.0, 5.0, 100.0) as u32)
+        }
+        let quit = r.quit
+        r.lock.unlock()
+        if quit { return 0 }
+    }
+    return 0
+}
+
+up fn Readers.new(alloc: mem.Allocator, how: Setup) -> *Readers ! block.Err {
+    if how.threads < 0 || how.threads > THREADS || !(how.ahead >= 0.05 && how.ahead <= 60.0) { return err(block.Err.Refused) }
+    let r = mem.create[Readers](alloc)
+    r.* = Readers {
+        alloc, ahead: how.ahead, waits: how.waits, threads: [sync.Thread { handle: null }; THREADS], many: 0, lock: sync.Mutex { }, call: sync.Cond { },
+        done: sync.Cond { }, charges: vec.Vec.new[Charge](alloc), loads: vec.Vec.new[*Loading](alloc), quit: false,
+    }
+    if !how.waits {
+        loop i in 0..how.threads {
+            r.threads[i] = sync.spawn(reads, r)
+            if r.threads[i].handle != null { r.many += 1 }
+        }
+    }
+    return ok(r)
+}
+/// All its streams have to be freed before, and all its loadings taken or freed.
+up fn Readers.free(r: *Readers) {
+    assert(r.charges.len == 0 && r.loads.len == 0)
+    r.lock.lock()
+    r.quit = true
+    r.call.broadcast()
+    r.lock.unlock()
+    loop i in 0..THREADS { if r.threads[i].handle != null { r.threads[i].join() } }
+    r.charges.free()
+    r.loads.free()
+    mem.destroy(r.alloc, r)
+}
+
+// ---------------------------------------------------------------------------
+// Loading whole ones
+
+fn Readers.begin_load(r: *Readers, l: Loading) -> *Loading {
+    let p = mem.create[Loading](r.alloc)
+    p.* = l
+    r.lock.lock()
+    r.loads.push(p)
+    r.call.signal()
+    r.lock.unlock()
+    return p
+}
+/// Loads a file without the caller waiting for it. That it cannot be had is said by `take`.
+up fn Readers.load(r: *Readers, path: str, how: sound.Load) -> *Loading {
+    let name = mem.alloc_array[u8](r.alloc, math.max(path.len, 1))
+    mem.copy_bytes(name, ^path[..].ptr[0], path.len)
+    return r.begin_load(Loading {
+        readers: r, path: name[0..path.len] as str, from: null, opens: any.open, how, made: null, failed: null, started: false, finished: false, unwanted: 0,
+    })
+}
+/// The same of anything that reads, which is freed with the loading.
+up fn Readers.load_from(r: *Readers, from: codec.Reader, how: sound.Load) -> *Loading {
+    return r.begin_load(Loading { readers: r, path: "", from, opens: null, how, made: null, failed: null, started: false, finished: false, unwanted: 0 })
+}
+/// Whether it is done, well or not.
+up fn Loading.over(l: *Loading) -> bool {
+    l.readers.lock.lock()
+    let x = l.finished
+    l.readers.lock.unlock()
+    return x
+}
+fn Loading.wait(l: *Loading) {
+    let r = l.readers
+    r.lock.lock()
+    // Not in its turn, if nobody has begun yet, but here and now.
+    let mine = !l.started
+    l.started = true
+    loop !mine && !l.finished { r.done.wait(&r.lock) }
+    r.lock.unlock()
+    if mine { l.finish() }
+    r.lock.lock()
+    loop i in 0..r.loads.len {
+        if r.loads.slice()[i] == l {
+            let _ = r.loads.remove(i)
+            break
+        }
+    }
+    r.lock.unlock()
+}
+fn Loading.gone(l: *Loading) {
+    let from = l.from
+    if from != null { from.free() }
+    let a = l.readers.alloc
+    if l.opens != null { mem.free_array[u8](a, l.path.ptr, math.max(l.path.len, 1)) }
+    mem.destroy(a, l)
+}
+/// The sound, once it is there: it waits for that. The loading is gone after it.
+up fn Loading.take(l: *Loading) -> sound.Sound ! block.Err {
+    l.wait()
+    let (made, failed) = (l.made, l.failed)
+    l.gone()
+    if made != null { return ok(made) }
+    return err(if failed != null { failed } else { block.Err.Failed })
+}
+/// It is not wanted any more.
+up fn Loading.free(l: *Loading) {
+    atomic.store(&l.unwanted, 1, atomic.Order.Relaxed)
+    l.wait()
+    let s = l.made
+    if s != null {
+        var all = s
+        all.free()
+    }
+    l.gone()
+}
+
+// ---------------------------------------------------------------------------
+// One that plays
+
+let SEAMS = 64
+// What a voice may still ask of what went by.
+let BEHIND = 4096
+// Repeats shorter than this are not noted pass by pass.
+let SHORT = 512
+
+// From frame `i` of a lane on it is frame `at` of a part, and so on forwards or backwards; round and round in `long` frames, if
+// that is not 0.
+type Seam = { i: i64, at: i64, step: i64, long: i64, part: i64 }
+
+// What was read and has yet to be played, from one place on. `w` frames were written since, by whoever reads, and `r` of them
+// are played, by the thread that renders, which goes on without them if it must; `end` is how many there will be.
+type Lane = {
+    rows: [block.CHANNELS]^f32,
+    loud: ^i32,
+    room: i64,
+    w: i64,
+    r: i64,
+    end: i64,
+    // Whoever reads: which part, where in its pass, and which pass.
+    part: i64,
+    at: i64,
+    turns: sound.Turns,
+    // Where it is not simply the next frame. `made` were written, and from `used` on they are needed.
+    seams: [SEAMS]Seam,
+    made: i64,
+    used: i64,
+}
+
+let PARTS = 8
+// A file, and those that come after it. `frames` is `LONG` as long as it is not known.
+type Part = { from: ?codec.Reader, info: codec.Info, frames: i64, spot: i64, again: mixer.Again }
+
+/// One playing of a file: a `mixer.Source` with a `Tape`.
+up type Stream = {
+    readers: *Readers,
+    /// What the file says of itself.
+    info: codec.Info,
+    // Held while a piece is read, and by those who change what is to come. Never by the thread that renders.
+    hands: sync.Mutex,
+    parts: [PARTS]Part,
+    many: i64,
+    lanes: [2]Lane,
+    // The lane that plays. The other one belongs to whoever reads, until it is ready.
+    now: i32,
+    // A place that was asked for has a number. `ready_for` is the number of the one that the other lane is ready for, and
+    // `taken` that of the one that is played by now.
+    ticket: i64,
+    aim: i64,
+    ready_for: i64,
+    taken: i64,
+    // The number and the place that the other lane was begun with.
+    begun: i64,
+    leave: i32,
+    // The thread's that renders: it is to go elsewhere, has nothing yet, and time went by since. And it ran dry.
+    away: bool,
+    gone: i64,
+    dry: bool,
+    late: i64,
+    heard: i64,
+    failed: ?block.Err,
+}
+
+fn Lane.seam(l: *Lane, i: i64) -> *Seam { return &l.seams[i & SEAMS - 1] }
+fn Lane.note(l: *Lane, s: Seam) {
+    l.seam(l.made).* = s
+    atomic.store(&l.made, l.made + 1, atomic.Order.Release)
+}
+fn Lane.over(l: *Lane) -> bool { return atomic.load(&l.w, atomic.Order.Acquire) >= atomic.load(&l.end, atomic.Order.Acquire) }
+// How many are in store, and whether there is a place for the next seam.
+fn Lane.store(l: *Lane) -> i64 { return atomic.load(&l.w, atomic.Order.Acquire) - atomic.load(&l.r, atomic.Order.Acquire) }
+fn Lane.crowded(l: *Lane) -> bool { return atomic.load(&l.made, atomic.Order.Acquire) - atomic.load(&l.used, atomic.Order.Acquire) >= SEAMS - 2 }
+
+fn Stream.part_at(s: *Stream, i: i64) -> *Part { return &s.parts[i % PARTS] }
+fn Stream.channels(s: *Stream) -> i64 { return s.info.layout.channels }
+
+// On in a part, from a frame of it.
+fn Lane.lead(l: *Lane, p: *Part, frame: i64, part: i64) {
+    l.part = part
+    l.at = frame << 32
+    l.turns = sound.Turns.of(p.again.of(p.info.repeat, p.frames), frame, p.frames)
+    l.note(Seam { i: l.w, at: frame, step: 1, long: 0, part })
+}
+// `n` frames went by, and with them the end of a pass, maybe.
+fn Lane.go(l: *Lane, p: *Part, n: i64) {
+    l.at += n << 32
+    let was = l.turns.done
+    l.turns.pass(&l.at)
+    let t = &l.turns
+    if t.done == was { return }
+    let long = t.to - t.from
+    // Of the short ones only the first is noted, and the last.
+    if long < SHORT && was > 0 && t.done < t.passes - 1 { return }
+    let (at, _, back) = t.spot(l.at >> 32, p.frames)
+    l.note(Seam { i: l.w + n, at, step: if back { -1 } else { 1 }, long: if long < SHORT && t.done < t.passes - 1 { long } else { 0 }, part: l.part })
+}
+
+// Lets a lane begin at a frame of a part. Nothing of it is played yet.
+fn Stream.lay(s: *Stream, l: *Lane, part: i64, frame: i64) {
+    let c = s.channels()
+    if l.room == 0 {
+        let a = s.readers.alloc
+        let room = math.max((s.readers.ahead * s.info.rate as f64) as i64 + PIECE - 1, PIECE * 2) / PIECE * PIECE
+        let data = mem.alloc_array[f32](a, room * c)
+        loop k in 0..c { l.rows[k] = ^data[k * room] }
+        l.loud = mem.alloc_array[i32](a, room / sound.PART)
+        l.room = room
+    }
+    mem.zero_bytes(l.loud as ^u8, l.room / sound.PART * 4)
+    let p = s.part_at(part)
+    l.w = 0
+    l.r = 0
+    l.end = codec.FOREVER
+    l.part = part
+    l.made = 0
+    l.used = 0
+    l.lead(p, math.min(frame, p.frames), part)
+}
+// Up to `n` frames of a part from `at` on, or backwards from it: how many there were.
+fn Stream.read_part(s: *Stream, p: *Part, at: i64, n: i64, back: bool, rows: []^f32) -> i64 {
+    let from = p.from
+    if from == null { return 0 }
+    let first = if back { at - n + 1 } else { at }
+    if p.spot != first {
+        from.seek(first) catch |e| {
+            s.failed = e
+            return 0
+        }
+        p.spot = first
+    }
+    var got = 0
+    var to: [block.CHANNELS]^f32 = [rows[0]; block.CHANNELS]
+    loop got < n {
+        loop c in 0..rows.len { to[c] = ^rows[c][got] }
+        // What came before the break is played.
+        let k = from.read(to[0..rows.len], n - got) catch |e| {
+            s.failed = e
+            0
+        }
+        if k == 0 { break }
+        got += k
+        p.spot += k
+    }
+    if back && got == n {
+        loop c in 0..rows.len {
+            let row = rows[c]
+            loop i in 0..n / 2 {
+                let x = row[i]
+                row[i] = row[n - 1 - i]
+                row[n - 1 - i] = x
+            }
+        }
+    }
+    return got
+}
+
+// Notes how loud the next `n` frames are, that are in `rows`.
+fn Stream.weigh(s: *Stream, l: *Lane, rows: []^f32, n: i64) {
+    var i = 0
+    loop i < n {
+        let at = l.w + i
+        let k = math.min(n - i, sound.PART - at % sound.PART)
+        var most: f32 = 0.0
+        loop c in 0..rows.len { most = math.max(most, block.peak(rows[c][i..i + k])) }
+        let spot = &l.loud[at % l.room / sound.PART]
+        if at % sound.PART != 0 { most = math.max(most, (spot as *f32).*) }
+        atomic.store(spot, (&most as *i32).*, atomic.Order.Relaxed)
+        i += k
+    }
+}
+
+// Reads a piece into a lane, if there is room.
+fn Stream.more(s: *Stream, l: *Lane) {
+    loop !l.over() && !l.crowded() {
+        let p = s.part_at(l.part)
+        let (at, many, back) = l.turns.spot(l.at >> 32, p.frames)
+        if at < 0 {
+            if l.part + 1 < s.many {
+                l.lead(s.part_at(l.part + 1), 0, l.part + 1)
+                continue
+            }
+            atomic.store(&l.end, l.w, atomic.Order.Release)
+            return
+        }
+        let r = atomic.load(&l.r, atomic.Order.Acquire)
+        // What has long gone by is not read.
+        if r - l.w > s.info.rate {
+            let n = math.min(r - l.w, many)
+            l.go(p, n)
+            atomic.store(&l.loud[(l.w + n) % l.room / sound.PART], 0, atomic.Order.Relaxed)
+            atomic.store(&l.w, l.w + n, atomic.Order.Release)
+            continue
+        }
+        let n = math.min(math.min(PIECE, many), math.min(r + l.room - l.w, l.room - l.w % l.room))
+        if n <= 0 { return }
+        let c = s.channels()
+        var rows: [block.CHANNELS]^f32 = l.rows
+        loop k in 0..c { rows[k] = ^l.rows[k][l.w % l.room] }
+        let got = s.read_part(p, at, n, back, rows[0..c])
+        if got < n {
+            // It is shorter than it said, or did not say. Read backwards, there is nothing for it but to end.
+            if back { l.turns.passes = 0 }
+            p.frames = if back { l.at >> 32 } else { at + got }
+            if l.turns.to >= p.frames { l.turns.to = p.frames }
+            if l.turns.to <= l.turns.from || s.failed != null { l.turns.passes = 0 }
+        }
+        if got == 0 {
+            // At the end of a pass, of which only now it is known that it is one.
+            l.go(p, 0)
+            continue
+        }
+        s.weigh(l, rows[0..c], got)
+        l.go(p, got)
+        atomic.store(&l.w, l.w + got, atomic.Order.Release)
+        return
+    }
+}
+fn Stream.playing(s: *Stream) -> *Lane { return &s.lanes[atomic.load(&s.now, atomic.Order.Acquire)] }
+fn Stream.other(s: *Stream) -> *Lane { return &s.lanes[1 - atomic.load(&s.now, atomic.Order.Acquire)] }
+
+up fn Stream.hunger(s: *Stream) -> f32 {
+    let t = atomic.load(&s.ticket, atomic.Order.Acquire)
+    let l = s.playing()
+    let waits = if l.over() || l.crowded() { 0.0 } else { 1.0 - l.store() as f64 / l.room as f64 }
+    // About to run dry, somewhere to go, half empty, not yet full: in this order.
+    if waits > 0.9 { return 3.0 + waits as f32 }
+    if atomic.load(&s.ready_for, atomic.Order.Acquire) != t { return 3.0 }
+    if atomic.load(&s.taken, atomic.Order.Acquire) != t {
+        let o = s.other()
+        if !o.over() && !o.crowded() && o.store() <= o.room - PIECE { return 1.0 + (1.0 - o.store() as f64 / o.room as f64) as f32 }
+    }
+    return if waits > 0.25 { waits as f32 } else { 0.0 }
+}
+// Does what was asked of it meanwhile, and lets go of what is not needed any more.
+fn Stream.tidy(s: *Stream) {
+    if atomic.exchange(&s.leave, 0, atomic.Order.AcqRel) != 0 {
+        let t = &s.playing().turns
+        if t.passes > 0 { t.passes = math.min(t.passes, t.done + (if t.both_ways && (t.done & 1) == 1 { 2 } else { 1 })) }
+    }
+    // Those that were heard, and are not any more, but for the last one: someone may be looking at what it says of itself.
+    loop i in math.max(s.many - PARTS, 0)..math.max(atomic.load(&s.heard, atomic.Order.Acquire) - 1, 0) {
+        let p = s.part_at(i)
+        let from = p.from
+        if from != null {
+            from.free()
+            p.from = null
+        }
+    }
+}
+
+// A piece of the way to the place with number `t`. Until it is ready for the last one that was asked for, the other lane is not
+// touched by the thread that renders.
+fn Stream.wind(s: *Stream, t: i64) {
+    let o = s.other()
+    if s.begun != t {
+        s.lay(o, atomic.load(&s.heard, atomic.Order.Acquire), atomic.load(&s.aim, atomic.Order.Acquire))
+        s.begun = t
+    }
+    s.more(o)
+    if o.w >= PIECE || o.over() { atomic.store(&s.ready_for, t, atomic.Order.Release) }
+}
+up fn Stream.feed(s: *Stream) {
+    s.hands.lock()
+    defer s.hands.unlock()
+    s.tidy()
+    let t = atomic.load(&s.ticket, atomic.Order.Acquire)
+    let l = s.playing()
+    if !l.over() && !l.crowded() && l.store() * 10 < l.room {
+        s.more(l)
+        return
+    }
+    if atomic.load(&s.ready_for, atomic.Order.Acquire) != t {
+        s.wind(t)
+        return
+    }
+    if atomic.load(&s.taken, atomic.Order.Acquire) != t {
+        let o = s.other()
+        if !o.over() && o.store() <= o.room - PIECE {
+            s.more(o)
+            return
+        }
+    }
+    s.more(l)
+}
+
+// ---------------------------------------------------------------------------
+// What a mixer asks
+
+up fn Stream.rate(s: *Stream) -> i64 { return s.info.rate }
+up fn Stream.layout(s: *Stream) -> block.Layout { return s.info.layout }
+
+up fn Stream.ready(s: *Stream, frame: i64) -> bool {
+    if s.aim != frame || s.taken == s.ticket {
+        atomic.store(&s.aim, frame, atomic.Order.Release)
+        atomic.store(&s.ticket, s.ticket + 1, atomic.Order.Release)
+        s.readers.wake()
+    }
+    if s.readers.waits { loop atomic.load(&s.ready_for, atomic.Order.Acquire) != s.ticket { s.feed() } }
+    return atomic.load(&s.ready_for, atomic.Order.Acquire) == s.ticket
+}
+// To the other lane, which is ready.
+fn Stream.cross(s: *Stream) {
+    s.away = false
+    atomic.store(&s.now, 1 - s.now, atomic.Order.Release)
+    atomic.store(&s.taken, s.ticket, atomic.Order.Release)
+    s.readers.wake()
+}
+up fn Stream.seek(s: *Stream, frame: i64) {
+    if s.ready(frame) {
+        s.cross()
+    } else {
+        s.away = true
+        s.gone = 0
+    }
+}
+
+// Lets go of the seams that are not needed any more, and sees which part is heard.
+fn Stream.passed(s: *Stream, l: *Lane) {
+    let made = atomic.load(&l.made, atomic.Order.Acquire)
+    var u = l.used
+    loop u + 1 < made && l.seam(u + 1).i <= l.r - BEHIND { u += 1 }
+    if u != l.used { atomic.store(&l.used, u, atomic.Order.Release) }
+    loop u + 1 < made && l.seam(u + 1).i <= l.r { u += 1 }
+    let part = l.seam(u).part
+    if part != s.heard { atomic.store(&s.heard, part, atomic.Order.Release) }
+}
+// On to what comes after a time in which it had nothing.
+fn Stream.arrived(s: *Stream) -> bool {
+    if !s.away { return true }
+    if atomic.load(&s.ready_for, atomic.Order.Acquire) != s.ticket { return false }
+    s.cross()
+    let l = s.playing()
+    atomic.store(&l.r, s.gone, atomic.Order.Release)
+    return true
+}
+
+// For who may wait.
+fn Stream.feed_only(s: *Stream, l: *Lane) {
+    s.hands.lock()
+    s.tidy()
+    s.more(l)
+    s.hands.unlock()
+}
+// Over this many frames it comes and goes when it runs dry.
+let EASE = 64
+
+up fn Stream.fill(s: *Stream, rows: []^f32, frames: i64) -> i64 {
+    if !s.arrived() {
+        loop c in 0..rows.len { mem.zero_bytes(rows[c] as ^u8, frames * 4) }
+        s.gone += frames
+        atomic.store(&s.late, s.late + frames, atomic.Order.Relaxed)
+        s.dry = true
+        return frames
+    }
+    let l = s.playing()
+    if s.readers.waits { loop !l.over() && l.w - l.r <= frames { s.feed_only(l) } }
+    let w = atomic.load(&l.w, atomic.Order.Acquire)
+    let want = math.clamp(atomic.load(&l.end, atomic.Order.Acquire) - l.r, 0, frames)
+    let have = math.clamp(w - l.r, 0, want)
+    // Whether this is the last there is for now.
+    let last = have == w - l.r && l.r + have < atomic.load(&l.end, atomic.Order.Acquire)
+    let at = l.r % math.max(l.room, 1)
+    let first = math.min(have, l.room - at)
+    loop c in 0..rows.len {
+        if have > 0 {
+            mem.copy_bytes(rows[c] as ^u8, ^l.rows[c][at] as ^u8, first * 4)
+            if have > first { mem.copy_bytes(^rows[c][first] as ^u8, l.rows[c] as ^u8, (have - first) * 4) }
+            if s.dry { loop i in 0..math.min(EASE, have) { rows[c][i] *= i as f32 / EASE as f32 } }
+        }
+        if last {
+            let n = math.min(EASE, have)
+            loop i in 0..n { rows[c][have - 1 - i] *= i as f32 / n as f32 }
+        }
+        if have < want {
+            mem.zero_bytes(^rows[c][have] as ^u8, (want - have) * 4)
+        }
+    }
+    if have > 0 || last { s.dry = last }
+    if have < want {
+        atomic.store(&s.late, s.late + want - have, atomic.Order.Relaxed)
+        s.readers.wake()
+    }
+    atomic.store(&l.r, l.r + want, atomic.Order.Release)
+    s.passed(l)
+    return want
+}
+up fn Stream.skip(s: *Stream, frames: i64) -> i64 {
+    if !s.arrived() {
+        s.gone += frames
+        return frames
+    }
+    let l = s.playing()
+    let n = math.clamp(atomic.load(&l.end, atomic.Order.Acquire) - l.r, 0, frames)
+    atomic.store(&l.r, l.r + n, atomic.Order.Release)
+    s.passed(l)
+    return n
+}
+up fn Stream.loud(s: *Stream) -> f32 {
+    if s.away { return 1.0 }
+    let l = s.playing()
+    if l.room == 0 || l.store() <= 0 { return if l.over() { 0.0 } else { 1.0 } }
+    let k = l.r % l.room / sound.PART
+    var a = atomic.load(&l.loud[k], atomic.Order.Relaxed)
+    var b = if l.store() > sound.PART { atomic.load(&l.loud[(k + 1) % (l.room / sound.PART)], atomic.Order.Relaxed) } else { 0 }
+    return math.max((&a as *f32).*, (&b as *f32).*)
+}
+up fn Stream.finish(s: *Stream) {
+    atomic.store(&s.leave, 1, atomic.Order.Release)
+    s.readers.wake()
+}
+up fn Stream.place(s: *Stream, ago: i64) -> i64 {
+    if s.away { return s.aim + s.gone - ago }
+    let l = s.playing()
+    let i = l.r - ago
+    let made = atomic.load(&l.made, atomic.Order.Acquire)
+    if made == 0 { return 0 }
+    var u = made - 1
+    loop u > l.used && l.seam(u).i > i { u -= 1 }
+    let x = l.seam(u)
+    let n = i - x.i
+    return x.at + (if x.long > 0 && n >= 0 { n % x.long } else { n * x.step })
+}
+up fn Stream.repeat(s: *Stream, how: mixer.Again) {
+    s.hands.lock()
+    defer s.hands.unlock()
+    let p = s.part_at(s.heard)
+    let (a, b) = (p.again.of(p.info.repeat, p.frames), how.of(p.info.repeat, p.frames))
+    p.again = how
+    var same_ = a == null && b == null
+    if a != null && b != null { same_ = a.from == b.from && a.to == b.to && a.times == b.times && a.both_ways == b.both_ways }
+    if same_ || s.taken == s.ticket { return }
+    // Where nothing was read yet that is another one now, it only goes on differently.
+    let o = s.other()
+    let at = o.at >> 32
+    if s.begun == s.ticket && o.part == s.heard && o.turns.done == 0 && (a == null || at < a.to) && (b == null || at < b.to) {
+        o.turns = sound.Turns.of(b, s.aim, p.frames)
+        return
+    }
+    s.begun = -1
+    s.ready_for = -1
+    loop s.ready_for != s.ticket { s.wind(s.ticket) }
+}
+/// What the file that is heard says of itself: it stays until the one after the next is heard.
+up fn Stream.tags(s: *Stream) -> ?*codec.Tags {
+    let from = s.part_at(atomic.load(&s.heard, atomic.Order.Acquire)).from
+    if from == null { return null }
+    return from.tags()
+}
+up fn Stream.tape(s: *Stream) -> ?mixer.Tape { return s }
+
+// ---------------------------------------------------------------------------
+// For whoever plays it
+
+/// How long it is, in seconds, if the file says so.
+up fn Stream.seconds(s: *Stream) -> ?f64 {
+    let n = s.info.frames
+    if n == null { return null }
+    return n as f64 / s.info.rate as f64
+}
+/// For how many seconds it was silent because nothing had been read yet.
+up fn Stream.waited(s: *Stream) -> f64 { return atomic.load(&s.late, atomic.Order.Relaxed) as f64 / s.info.rate as f64 }
+/// What was wrong with a file that broke off. What came before was played.
+up fn Stream.broken(s: *Stream) -> ?block.Err {
+    s.hands.lock()
+    defer s.hands.unlock()
+    return s.failed
+}
+/// Which of its files is heard: 0 is the first, 1 what was put after it, and so on.
+up fn Stream.part(s: *Stream) -> i64 { return atomic.load(&s.heard, atomic.Order.Acquire) }
+
+fn part_of(from: codec.Reader, info: codec.Info, again: mixer.Again) -> Part {
+    let n = info.frames
+    return Part { from, info, frames: if n != null { math.min(n, LONG) } else { LONG }, spot: 0, again }
+}
+
+/// Plays another file after this one, with no gap and nothing between: the next song of a record, a loop after its beginning.
+/// It must have the same rate and channels, else it is `Unsupported`; up to six may wait, and one more is `NoRoom`. `Refused`
+/// is that it comes too late, the end being nearly there. `from` belongs to the stream from here on, unless this is an error.
+up fn Stream.after_from(s: *Stream, from: codec.Reader, how: mixer.Again) -> void ! block.Err {
+    let info = from.info()
+    if info.rate != s.info.rate || info.layout != s.info.layout { return err(block.Err.Unsupported) }
+    s.hands.lock()
+    defer s.hands.unlock()
+    let p = s.part_at(s.many)
+    if s.many - atomic.load(&s.heard, atomic.Order.Acquire) >= PARTS - 1 { return err(block.Err.NoRoom) }
+    let l = s.playing()
+    if l.room > 0 && l.over() {
+        // It was read to its end already. There is still time if enough of it is to come.
+        if l.store() < BEHIND { return err(block.Err.Refused) }
+    }
+    let old = p.from
+    if old != null { old.free() }
+    p.* = part_of(from, info, how)
+    s.many += 1
+    loop k in 0..2 { if s.lanes[k].room > 0 && s.lanes[k].end != codec.FOREVER { atomic.store(&s.lanes[k].end, codec.FOREVER, atomic.Order.Release) } }
+    s.readers.wake()
+    return ok()
+}
+up fn Stream.after(s: *Stream, path: str, how: mixer.Again) -> void ! block.Err {
+    let from = try any.open(s.readers.alloc, path)
+    s.after_from(from, how) catch |e| {
+        from.free()
+        return err(e)
+    }
+    return ok()
+}
+/// Of anything that reads, which is the stream's from here on, whether this goes well or not. Its beginning is read here and
+/// now, so that it can be played at once.
+up fn Readers.open_from(r: *Readers, from: codec.Reader) -> *Stream ! block.Err {
+    let info = from.info()
+    if info.layout.channels < 1 || info.layout.channels > block.CHANNELS || info.rate < 1 {
+        from.free()
+        return err(block.Err.Unsupported)
+    }
+    let s = mem.create[Stream](r.alloc)
+    // It has no rows yet, and nobody looks at them before it has.
+    let nowhere = s as *u8
+    let none = Lane {
+        rows: [nowhere as ^f32; block.CHANNELS], loud: nowhere as ^i32, room: 0, w: 0, r: 0, end: 0, part: 0, at: 0, turns: sound.Turns { },
+        seams: [Seam { i: 0, at: 0, step: 1, long: 0, part: 0 }; SEAMS], made: 0, used: 0,
+    }
+    let first = part_of(from, info, mixer.Again.AsMade)
+    s.* = Stream {
+        readers: r, info, hands: sync.Mutex { }, parts: [Part { from: null, info, frames: 0, spot: 0, again: mixer.Again.AsMade }; PARTS], many: 1,
+        lanes: [none; 2], now: 0, ticket: 1, aim: 0, ready_for: 0, taken: 0, begun: 0, leave: 0, away: false, gone: 0, dry: false, late: 0, heard: 0,
+        failed: null,
+    }
+    s.parts[0] = first
+    s.feed()
+    r.join(s)
+    return ok(s)
+}
+/// Any file that is known, by its first bytes. Its beginning is read here and now, so that it can be played at once.
+up fn Readers.open(r: *Readers, path: str) -> *Stream ! block.Err { return r.open_from(try any.open(r.alloc, path)) }
+
+/// Its voice has to be over: `Mixer.forget_source` sees to that.
+up fn Stream.free(s: *Stream) {
+    let r = s.readers
+    r.part(s)
+    loop i in 0..PARTS {
+        let from = s.parts[i].from
+        if from != null { from.free() }
+    }
+    loop i in 0..2 {
+        let l = &s.lanes[i]
+        if l.room == 0 { continue }
+        mem.free_array[f32](r.alloc, l.rows[0], l.room * s.channels())
+        mem.free_array[i32](r.alloc, l.loud, l.room / sound.PART)
+    }
+    mem.destroy(r.alloc, s)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+// A file that counts its frames, so that each says which one it is; the second channel the other way round.
+type Counted = {
+    alloc: mem.Allocator, frames: i64, said: bool, repeat: ?codec.Repeat, at: i64, breaks: i64, tags: codec.Tags, freed: ?*i64, slow: u32, reads: i64,
+}
+fn counted(frames: i64) -> *Counted {
+    let c = mem.create[Counted](&mem.heap)
+    c.* = Counted { alloc: &mem.heap, frames, said: true, repeat: null, at: 0, breaks: LONG, tags: codec.Tags.new(&mem.heap), freed: null, slow: 0, reads: 0 }
+    return c
+}
+fn Counted.info(c: *Counted) -> codec.Info {
+    return codec.Info { format: codec.Format.Wav, rate: 48000, layout: block.STEREO, frames: if c.said { c.frames } else { null }, bits: 32, floats: true, repeat: c.repeat }
+}
+fn number(i: i64) -> f32 { return (i & 0xFFFFF) as f32 / 1048576.0 }
+fn Counted.read(c: *Counted, rows: []^f32, frames: i64) -> i64 ! block.Err {
+    if c.slow > 0 { time.sleep_ms(c.slow) }
+    c.reads += 1
+    // As a decoder would, in blocks of its own.
+    let n = math.clamp(math.min(c.frames, c.breaks) - c.at, 0, math.min(frames, 1152 - c.at % 1152))
+    if n == 0 && c.at >= c.breaks { return err(block.Err.Broken(c.at)) }
+    loop i in 0..n {
+        rows[0][i] = number(c.at + i)
+        rows[1][i] = -number(c.at + i)
+    }
+    c.at += n
+    return ok(n)
+}
+fn Counted.seek(c: *Counted, frame: i64) -> void ! block.Err {
+    c.at = math.min(frame, c.frames)
+    return ok()
+}
+fn Counted.tags(c: *Counted) -> *codec.Tags { return &c.tags }
+fn Counted.free(c: *Counted) {
+    let f = c.freed
+    if f != null { f.* += 1 }
+    c.tags.free()
+    mem.destroy(&mem.heap, c)
+}
+fn again_of(from: i64, to: i64, times: i64, both_ways: bool) -> codec.Repeat { return codec.Repeat { from, to, times, both_ways } }
+
+test "it is what the same sound is from memory, to the bit: its repeats, any pitch, any place" {
+    let r = try Readers.new(&mem.heap, Setup { waits: true })
+    defer r.free()
+    let ways = [again_of(0, 0, 0, false), again_of(3000, 9000, 3, false), again_of(0, 20000, codec.FOREVER, false), again_of(5000, 5100, 40, false), again_of(2000, 12000, 2, true)]
+    var one: [2560]f32 = [0.0; 2560]
+    var two: [2560]f32 = [0.0; 2560]
+    loop w in 0..5 {
+        loop pitch in [1.0 as f32, 0.75, 2.5][..] {
+            loop said in 0..2 {
+                let (a, b) = (counted(20000), counted(20000))
+                if w > 0 {
+                    a.repeat = ways[w]
+                    b.repeat = ways[w]
+                }
+                b.said = said == 0
+                var s = try sound.build(&mem.heap, a, sound.Load { hold: sound.Hold.Float })
+                a.free()
+                defer s.free()
+                let (m, n) = (try mixer.Mixer.new(&mem.heap, mixer.Setup { }), try mixer.Mixer.new(&mem.heap, mixer.Setup { }))
+                defer m.free()
+                defer n.free()
+                let song = try r.open_from(b)
+                defer song.free()
+                let from = if w == 1 { 0.05 } else { 0.0 }
+                let v = m.play(&s, mixer.Play { pitch, from })
+                let u = n.play_from(song, mixer.Play { pitch, from })
+                loop i in 0..60 {
+                    if i == 5 { assert(m.seek(v, 0.1) && n.seek(u, 0.1)) }
+                    m.render(one[..])
+                    n.render(two[..])
+                    loop k in 0..2560 { assert(one[k] == two[k]) }
+                    assert(m.state(v) == n.state(u))
+                    // Of the short ones it is told in which pass it is, no more.
+                    if m.state(v) != mixer.State.Over { assert(math.abs(m.position(v) - n.position(u)) < (if w == 3 { 0.0022 } else { 1e-4 })) }
+                }
+                assert(song.waited() == 0.0 && song.broken() == null)
+                n.forget_source(song)
+            }
+        }
+    }
+}
+
+test "a mixer's word on repeats goes before the file's, and a pass can be the last" {
+    let r = try Readers.new(&mem.heap, Setup { waits: true, ahead: 0.1 })
+    defer r.free()
+    let m = try mixer.Mixer.new(&mem.heap, mixer.Setup { })
+    defer m.free()
+    // 38 blocks.
+    var out: [9728]f32 = [0.0; 9728]
+    let c = counted(3000)
+    c.repeat = again_of(1000, 2000, codec.FOREVER, false)
+    let song = try r.open_from(c)
+    defer song.free()
+    // From the file's beginning a piece is in store already, with its repeat gone through: it is read anew.
+    let v = m.play_from(song, mixer.Play { repeat: mixer.Again.Never })
+    m.render(out[..])
+    assert(out[2 * 2500] == number(2500) && m.state(v) == mixer.State.Over)
+    let u = m.play_from(song, mixer.Play { repeat: mixer.Again.Times(2) })
+    m.render(out[..])
+    assert(out[2 * 2500] == number(1500) && out[2 * 3999] == number(2999) && out[2 * 4100] == 0.0 && m.state(u) == mixer.State.Over)
+    let w = m.play_from(song, mixer.Play { repeat: mixer.Again.AsMade })
+    loop i in 0..10 { m.render(out[..]) }
+    assert(m.state(w) == mixer.State.Playing && m.position(w) < 2000.0 / 48000.0)
+    assert(m.finish(w))
+    // What is in store goes round as it did.
+    loop i in 0..4 { m.render(out[..]) }
+    assert(m.state(w) == mixer.State.Over && song.waited() == 0.0)
+}
+
+test "what is not read in time is silent, the time goes on, and nobody waits" {
+    let r = try Readers.new(&mem.heap, Setup { threads: 0, ahead: 0.2 })
+    defer r.free()
+    let m = try mixer.Mixer.new(&mem.heap, mixer.Setup { })
+    defer m.free()
+    let song = try r.open_from(counted(200000))
+    defer song.free()
+    let v = m.play_from(song, mixer.Play { })
+    var out: [9728]f32 = [0.0; 9728]
+    // 4,096 were read when it was opened.
+    m.render(out[..])
+    assert(out[2 * 4000] == number(4000) && out[2 * 4095] == 0.0 && out[2 * 4096] == 0.0 && out[2 * 4863] == 0.0)
+    assert(math.abs(song.waited() - 768.0 / 48000.0) < 1e-9)
+    loop r.work() { }
+    m.render(out[..])
+    // It is where it would be, coming up over 64 frames.
+    assert(out[0] == 0.0 && out[2 * 100] == number(4964) && m.position(v) == 9728.0 / 48000.0 && song.hunger() > 0.0)
+    loop r.work() { }
+    assert(song.hunger() == 0.0)
+    // Elsewhere: it plays on until that is read.
+    assert(m.seek(v, 2.0))
+    m.render(out[0..1024])
+    assert(out[2 * 400] == number(10128) && song.hunger() > 1.0)
+    assert(r.work())
+    m.render(out[..])
+    assert(out[2 * 100] < number(10400) && out[2 * 1000] > number(96000 + 500) && out[2 * 1000] < number(96000 + 1000))
+    assert(out[2 * 1001] - out[2 * 1000] == number(1))
+    // And away from there again before it was read: only the last one counts.
+    assert(m.seek(v, 1.0))
+    m.render(out[0..256])
+    assert(m.seek(v, 3.0))
+    m.render(out[0..256])
+    loop r.work() { }
+    m.render(out[..])
+    assert(out[2 * 2000] > number(144000) && out[2 * 2000] < number(146000))
+    m.forget_source(song)
+    assert(m.state(v) == mixer.State.Over)
+}
+
+test "one that must begin at its time does, and goes on where it would be" {
+    let r = try Readers.new(&mem.heap, Setup { threads: 0 })
+    defer r.free()
+    let m = try mixer.Mixer.new(&mem.heap, mixer.Setup { })
+    defer m.free()
+    let song = try r.open_from(counted(200000))
+    defer song.free()
+    var out: [9728]f32 = [0.0; 9728]
+    // Neither time nor place: as soon as it is there.
+    let v = m.play_from(song, mixer.Play { from: 1.0 })
+    m.render(out[..])
+    assert(out[9000] == 0.0 && m.state(v) == mixer.State.Playing && song.waited() == 0.0)
+    loop r.work() { }
+    m.render(out[..])
+    assert(out[2 * 1000] == number(49000) && m.position(v) == 1.0 + 4864.0 / 48000.0)
+    m.forget_source(song)
+    let u = m.play_from(song, mixer.Play { from: 2.0, at: m.now() + 0.05 })
+    m.render(out[..])
+    assert(out[9000] == 0.0 && math.abs(song.waited() - (4864.0 / 48000.0 - 0.05)) < 0.0014)
+    loop r.work() { }
+    m.render(out[..])
+    assert(out[2 * 1000] == number(96000 + 2464 + 1000) && math.abs(m.position(u) - 1.95 - 9728.0 / 48000.0) < 1e-9)
+    m.forget_source(song)
+}
+
+test "one after another without a gap, and what was heard is let go" {
+    let r = try Readers.new(&mem.heap, Setup { waits: true, ahead: 0.1 })
+    defer r.free()
+    let m = try mixer.Mixer.new(&mem.heap, mixer.Setup { })
+    defer m.free()
+    var freed: [6]i64 = [0; 6]
+    var parts: [6]*Counted = [counted(5000); 6]
+    loop i in 0..6 {
+        if i > 0 { parts[i] = counted(5000 + i * 1000) }
+        parts[i].freed = &freed[i]
+        parts[i].tags.mark(100, 0, ^"here"[..])
+    }
+    let song = try r.open_from(parts[0])
+    try song.after_from(parts[1], mixer.Again.Times(2))
+    let v = m.play_from(song, mixer.Play { tag: 1 })
+    // 9,984 frames.
+    var out: [19968]f32 = [0.0; 19968]
+    m.render(out[..])
+    loop i in 0..9984 { assert(out[2 * i] == number(if i < 5000 { i } else { i - 5000 })) }
+    assert(song.part() == 1 && math.abs(m.position(v) - 4984.0 / 48000.0) < 1e-6)
+    loop i in 2..6 { try song.after_from(parts[i], mixer.Again.Never) }
+    m.render(out[..])
+    // The second one is on its second pass, then the third comes.
+    assert(out[2 * 1015] == number(5999) && out[2 * 1016] == 0.0 && out[2 * 7017] == number(1))
+    assert(song.part() == 2)
+    // Within the one that is heard.
+    assert(m.seek(v, 0.01))
+    m.render(out[0..4096])
+    assert(song.part() == 2 && m.position(v) < 0.06 && freed[0] == 1 && freed[1] == 0)
+    loop i in 0..4 { m.render(out[..]) }
+    assert(m.state(v) == mixer.State.Over && song.part() == 5)
+    var (marks, overs) = (0, 0)
+    loop {
+        let e = m.event()
+        if e == null { break }
+        match e {
+            Marker(_, _, _) => { marks += 1 }
+            Over(_, _, _) => { overs += 1 }
+            _ => {}
+        }
+    }
+    // One for each time that one was passed, and no seek went past one again.
+    assert(marks == 7 && overs == 1)
+    let late = counted(100)
+    let no = song.after_from(late, mixer.Again.Never) catch |e| {
+        assert(e == block.Err.Refused)
+        late.free()
+        song.free()
+        loop f in freed[..] { assert(f == 1) }
+        return
+    }
+    assert(false)
+}
+
+test "a file that breaks off is played as far as it goes, and says so" {
+    let r = try Readers.new(&mem.heap, Setup { waits: true })
+    defer r.free()
+    let m = try mixer.Mixer.new(&mem.heap, mixer.Setup { })
+    defer m.free()
+    let c = counted(20000)
+    c.breaks = 6000
+    let song = try r.open_from(c)
+    defer song.free()
+    let v = m.play_from(song, mixer.Play { repeat: mixer.Again.Always })
+    var out: [20000]f32 = [0.0; 20000]
+    m.render(out[..])
+    let e = song.broken()
+    assert(out[2 * 5999] == number(5999) && out[2 * 6000] == 0.0 && m.state(v) == mixer.State.Over && e != null)
+    assert(e == block.Err.Broken(6000))
+}
+
+test "loading goes on behind, streams are fed between its pieces, and one that is not wanted ends" {
+    loop threads in 0..3 {
+        let r = try Readers.new(&mem.heap, Setup { threads, ahead: 0.1 })
+        let song = try r.open_from(counted(400000))
+        let m = try mixer.Mixer.new(&mem.heap, mixer.Setup { })
+        let v = m.play_from(song, mixer.Play { })
+        var freed = 0
+        let (big, not) = (counted(1000000), counted(1000000))
+        big.freed = &freed
+        not.freed = &freed
+        big.slow = 0
+        not.slow = 1
+        let a = r.load_from(big, sound.Load { hold: sound.Hold.Float })
+        let b = r.load_from(not, sound.Load { })
+        let c = r.load("no/such/file.wav", sound.Load { })
+        b.free()
+        var s = try a.take()
+        assert(s.frames == 1000000 && s.floats(0)[777777] == number(777777) && freed == 2)
+        s.free()
+        let none = c.take() catch |e| {
+            assert(e == block.Err.NotFound)
+            m.forget_source(song)
+            m.free()
+            song.free()
+            r.free()
+            continue
+        }
+        assert(false)
+    }
+}
+
+type Mixes = { m: *mixer.Mixer, stop: i32, bad: i64, last: f32 }
+fn renders(x: *Mixes) -> u32 {
+    x.m.drive(true)
+    var out: [960]f32 = [0.0; 960]
+    loop atomic.load(&x.stop, atomic.Order.Acquire) == 0 {
+        x.m.render(out[..])
+        // Whatever is asked of it, all that is heard goes up by one from frame to frame, but where it fades.
+        loop i in 1..480 { if out[2 * i] != 0.0 && out[2 * i] + out[2 * i + 1] != 0.0 { x.bad += 1 } }
+        time.sleep_ms(1)
+    }
+    x.m.drive(false)
+    return 0
+}
+test "threads: one that reads, one that renders, and one that asks" {
+    let r = try Readers.new(&mem.heap, Setup { threads: 2, ahead: 0.1 })
+    defer r.free()
+    let m = try mixer.Mixer.new(&mem.heap, mixer.Setup { })
+    defer m.free()
+    var x = Mixes { m, stop: 0, bad: 0, last: 0.0 }
+    let t = sync.spawn(renders, &x)
+    var songs: [4]*Stream = [try r.open_from(counted(100000)); 4]
+    loop i in 1..4 { songs[i] = try r.open_from(counted(30000 * i)) }
+    var voices: [4]mixer.Voice = [mixer.NONE; 4]
+    var seed: u64 = 1
+    loop i in 0..150 {
+        seed = seed *% 6364136223846793005 +% 1442695040888963407
+        let k = (seed >> 60 & 3) as i64
+        let place = (seed >> 40 & 0xFFFF) as f64 / 48000.0
+        if m.state(voices[k]) == mixer.State.Over {
+            m.forget_source(songs[k])
+            voices[k] = m.play_from(songs[k], mixer.Play { from: place * 0.3, repeat: if (seed >> 59 & 1) == 1 { mixer.Again.Always } else { mixer.Again.AsMade } })
+            assert(voices[k] != mixer.NONE)
+        } else if (seed >> 57 & 3) == 0 {
+            let _ = m.stop(voices[k], 0.0)
+        } else {
+            let _ = m.seek(voices[k], place)
+        }
+        if i % 5 == 0 { time.sleep_ms(1) }
+    }
+    loop i in 0..4 {
+        m.forget_source(songs[i])
+        songs[i].free()
+    }
+    atomic.store(&x.stop, 1, atomic.Order.Release)
+    t.join()
+    assert(x.bad == 0)
+}

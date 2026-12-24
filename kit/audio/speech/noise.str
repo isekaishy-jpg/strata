@@ -1,0 +1,171 @@
+//! Takes the room out from behind a voice: a fan, hiss, the hum of a street. A `mixer.Effect`.
+//!
+//!     let n = noise.Noise.new(alloc, noise.Settings { })
+//!     try microphone_bus.insert(n, -1)
+//!
+//! It learns what the room is by itself, while somebody speaks or not, and lowers each tone by how much of it is room. What is
+//! left of the noise is still the same noise, only lower: `keep` says how much, and that something is left is what keeps it
+//! from sounding like water. Sudden noises, keys and dogs, are not the room, and stay. For a recording that is
+//! finished `sound.repair.noise` does better, for it can be shown what is noise.
+
+use std.math
+use std.mem
+use kit.audio.block
+use kit.audio.fx
+use kit.audio.param
+use kit.audio.speech.floor
+use kit.audio.speech.pieces
+
+up type Settings = {
+    /// What is left of the noise, as a gain: 1.0 all of it, and 0.0 as little as may be.
+    keep: f32 = 0.1,
+}
+
+/// The same for one who has the tones already, and knows of something else that is to go: `speech.echo` does.
+up type Lower = {
+    alloc: mem.Allocator,
+    half: i64,
+    floor: floor.Floor,
+    // Three rows: the power, what was held to be the voice's before, and what the room is learnt from.
+    rows: ^f32,
+}
+up fn Lower.new(alloc: mem.Allocator, half: i64) -> Lower {
+    var l = Lower { alloc, half, floor: floor.Floor.new(alloc, half), rows: mem.alloc_array[f32](alloc, 3 * half) }
+    loop i in 0..3 * half { l.rows[i] = 0.0 }
+    return l
+}
+up fn Lower.free(l: *Lower) {
+    mem.free_array[f32](l.alloc, l.rows, 3 * l.half)
+    l.floor.free()
+}
+up fn Lower.clear(l: *Lower) {
+    l.floor.clear()
+    loop i in 0..3 * l.half { l.rows[i] = 0.0 }
+}
+/// The next 10 ms: `keep` of the noise is left, and `rest` of what is in `other`, its power in each tone. All channels get the
+/// same gains, so that nobody moves. What comes back is the gain over all.
+up fn Lower.run(l: *Lower, p: *pieces.Pieces, keep: f32, other: ?[]f32, rest: f32) -> f32 {
+    let half = p.half
+    let (power, was, seen) = (l.rows[0..half], l.rows[half..2 * half], l.rows[2 * half..3 * half])
+    loop i in 0..half { power[i] = 0.0 }
+    loop c in 0..p.channels {
+        let (re, im) = (p.re(c), p.im(c))
+        loop i in 0..half { power[i] += re[i] * re[i] + im[i] * im[i] }
+    }
+    let (room, there) = (l.floor.noise(), l.floor.there())
+    if other != null {
+        // From a moment in which the other is heard nothing is learnt about the room.
+        loop i in 0..half { seen[i] = if other[i] > 0.3 * power[i] { room[i] } else { power[i] } }
+        l.floor.take(seen)
+    } else { l.floor.take(power) }
+    let (keeps, rests) = (keep * keep, rest * rest)
+    var (all, left) = (1e-20 as f32, 1e-20 as f32)
+    loop i in 0..half {
+        let extra = if other != null { other[i] } else { 0.0 as f32 }
+        let under = room[i] + extra + 1e-14
+        // How much more than noise there is, mostly by what it was a moment ago, so that no single tone of the noise pops up
+        // (Ephraim and Malah's way).
+        let more = 0.9 * was[i] / under + 0.1 * math.max(power[i] / under - 1.0, 0.0)
+        let gain = more / (1.0 + more)
+        was[i] = gain * gain * power[i]
+        // What is to be left: of the noise so much, and of the other so much.
+        let least = math.sqrt((keeps * (room[i] + 1e-14) + rests * extra) / under)
+        // Where there is surely nothing, it goes all the way down; what is far above the room is let through at once.
+        let by = math.max(gain * math.min(0.3 + there[i] + 0.05 * power[i] / under, 1.0), least)
+        all += power[i]
+        left += power[i] * by * by
+        power[i] = by
+    }
+    loop c in 0..p.channels {
+        let (re, im) = (p.re(c), p.im(c))
+        loop i in 0..half {
+            re[i] *= power[i]
+            im[i] *= power[i]
+        }
+    }
+    return math.sqrt(left / all)
+}
+
+up type Noise = {
+    alloc: mem.Allocator,
+    dial: param.Dial[Settings],
+    /// The gain of the last hundredth of a second, over all tones by their power, for whoever draws it.
+    held: fx.Shown,
+    pieces: pieces.Pieces,
+    lower: Lower,
+}
+
+up fn Noise.new(alloc: mem.Allocator, how: Settings) -> *Noise {
+    let n = mem.create[Noise](alloc)
+    n.* = Noise { alloc, dial: param.Dial.at(how), held: fx.Shown { }, pieces: pieces.Pieces.new(alloc, 48000, 1), lower: Lower.new(alloc, 1) }
+    return n
+}
+up fn Noise.prepare(n: *Noise, rate: i64, layout: block.Layout) -> void ! block.Err {
+    n.lower.free()
+    n.pieces.free()
+    n.pieces = pieces.Pieces.new(n.alloc, rate, layout.channels)
+    n.lower = Lower.new(n.alloc, n.pieces.half)
+    return ok()
+}
+up fn Noise.run(n: *Noise, b: *block.Block, key: ?*block.Block) {
+    let _ = n.dial.next(b.frames as f64 / b.rate as f64)
+    n.pieces.run(b, n, fn(n: *Noise, p: *pieces.Pieces) { n.held.put(n.lower.run(p, math.clamp(n.dial.now.keep, 0.0, 1.0), null, 1.0)) })
+}
+up fn Noise.latency(n: *Noise) -> i64 { return n.pieces.late() }
+up fn Noise.tail(n: *Noise) -> f64 { return 0.0 }
+up fn Noise.clear(n: *Noise) {
+    n.dial.settle()
+    n.pieces.clear()
+    n.lower.clear()
+}
+up fn Noise.free(n: *Noise) {
+    n.lower.free()
+    n.pieces.free()
+    mem.destroy(n.alloc, n)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test use kit.audio.fx.laws
+test use kit.audio.mixer
+
+test "it keeps the laws" { laws.hold(fn(a: mem.Allocator) -> mixer.Effect { return Noise.new(a, Settings { }) }, laws.Laws { cut: 0.00001 }) }
+
+test "the room goes, the voice stays, and what is left is as much as was said" {
+    let n = Noise.new(&mem.heap, Settings { keep: 0.1 })
+    defer n.free()
+    try n.prepare(48000, block.STEREO)
+    var b = block.Block.new(&mem.heap, block.STEREO, 48000)
+    defer b.free(&mem.heap)
+    b.frames = 128
+    let voice = fn(i: i64) -> f64 {
+        // Words of 300 ms, with 100 ms between them, from the second second on.
+        if i < 96000 || i % 19200 > 14400 { return 0.0 }
+        return 0.1 * (math.sin(i as f64 * 0.0393) + 0.5 * math.sin(i as f64 * 0.0917) + 0.3 * math.sin(i as f64 * 0.262))
+    }
+    var seed: u32 = 3
+    var (was, room, wrong, all) = (0.0, 0.0, 0.0, 0.0)
+    loop at in 0..2000 {
+        loop i in 0..128 {
+            seed = seed *% 1664525 +% 1013904223
+            let x = ((seed >> 8) as f64 / 8388608.0 - 1.0) * 0.02
+            b.row(0)[i] = (voice(at * 128 + i) + x) as f32
+            b.row(1)[i] = (voice(at * 128 + i) * 0.5 + x) as f32
+        }
+        n.run(&b, null)
+        loop i in 0..128 {
+            let when = at * 128 + i - n.latency()
+            let x = b.look(0)[i] as f64
+            if when > 48000 && when < 90000 { room += x * x / 42000.0 }
+            if when > 144000 {
+                all += voice(when) * voice(when)
+                wrong += (x - voice(when)) * (x - voice(when))
+                was += 0.02 * 0.02 / 3.0
+            }
+        }
+    }
+    // The noise alone comes down by 20 decibels, and behind the voice by more than 8, all errors counted.
+    let down = math.sqrt(room / (0.02 * 0.02 / 3.0))
+    assert(down > 0.09 && down < 0.13 && wrong < was * 0.15 && wrong < all * 0.01)
+}

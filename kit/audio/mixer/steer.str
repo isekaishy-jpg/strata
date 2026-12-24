@@ -1,0 +1,368 @@
+//! One number of the program's that moves many things of the mix: speed, health, how far the sun has set.
+//!
+//!     let speed = try steer.new(m, steer.Range { to: 60.0, rise: 0.3, fall: 1.0 })
+//!     try speed.gain(wind, [[0.0, 0.0], [20.0, 0.3], [60.0, 1.0]][..])
+//!     try speed.pitch(engine, [[0.0, 0.7], [60.0, 2.1]][..])
+//!     speed.dial(&sweep.dial, slow, fast)                     // an effect, from one record to another
+//!
+//!     speed.set(car.speed)                                    // each frame, and that is all
+//!
+//! What it does is written once, beside the mix, and not spread over the program. Gains and pitches are multiplied with those
+//! that were asked for, and with those of other numbers. Between two points of a curve lies a straight line, and beyond its
+//! ends their value. It begins where the first `set` puts it.
+//!
+//! `voices_gain` and `voices_pitch` move the voices of a `Play.tag`: ten cars have ten such numbers. `blend` goes from sound to
+//! sound, as from an engine recorded at 1,000 turns a minute to the same at 2,000.
+
+use std.atomic
+use std.math
+use std.mem
+use kit.audio.block
+use kit.audio.mixer
+use kit.audio.param
+test use std.testing
+test use kit.audio.codec
+test use kit.audio.fx.sweep
+test use kit.audio.sound
+
+up type Range = {
+    /// What lies outside is taken as the end that is nearer.
+    from: f64 = 0.0,
+    to: f64 = 1.0,
+    /// How slowly it follows, up and down, in seconds: after so long it has gone two thirds of the way.
+    rise: f64 = 0.0,
+    fall: f64 = 0.0,
+}
+
+type Curve = []([2]f32)
+type Do =
+    | Gain(*mixer.Bus, Curve)
+    | Pitch(*mixer.Bus, Curve)
+    | Send(*mixer.Bus, *mixer.Bus, Curve)
+    | Dial(param.Layer)
+    | VoicesGain(u64, Curve)
+    | VoicesPitch(u64, Curve)
+    | Blend([]mixer.Voice, []f32, bool)
+type Part = { next: ?*Part, do_: Do }
+
+up type Steer = {
+    m: *mixer.Mixer,
+    how: Range,
+    // Only ever grows, at its front, so that the thread that renders may go through it at any time.
+    parts: ?*Part,
+    // What was `set`, and what `value` gives: the bits of an `f64`.
+    asked: i64,
+    shown: i64,
+    // The thread's that renders. No number until the first `set`.
+    now: f64,
+}
+
+fn at(c: Curve, x: f32) -> f32 {
+    if x <= c[0][0] { return c[0][1] }
+    loop i in 1..c.len {
+        if x < c[i][0] { return c[i - 1][1] + (c[i][1] - c[i - 1][1]) * ((x - c[i - 1][0]) / (c[i][0] - c[i - 1][0])) }
+    }
+    return c[c.len - 1][1]
+}
+// How loud each of them is, and how fast, at `x`: of two neighbours as much as makes them equally strong together.
+fn part_of(places: []f32, i: i64, x: f32) -> f32 {
+    let quarter = 1.57079633 as f32
+    if x == places[i] { return 1.0 }
+    if x < places[i] {
+        if i == 0 { return 1.0 }
+        return if x <= places[i - 1] { 0.0 } else { math.sin((x - places[i - 1]) / (places[i] - places[i - 1]) * quarter) }
+    }
+    if i == places.len - 1 { return 1.0 }
+    return if x >= places[i + 1] { 0.0 } else { math.cos((x - places[i]) / (places[i + 1] - places[i]) * quarter) }
+}
+
+/// The mixer calls these.
+up fn Steer.told(s: *Steer, value: f32, frames: i64) { }
+up fn Steer.turn(s: *Steer, m: *mixer.Mixer, frames: i64) {
+    var bits = atomic.load(&s.asked, atomic.Order.Relaxed)
+    let to = (&bits as *f64).*
+    if !math.is_finite(to) { return }
+    if !math.is_finite(s.now) {
+        s.now = to
+    } else if s.now != to {
+        let slow = if to > s.now { s.how.rise } else { s.how.fall }
+        s.now = if slow > 0.0 { to + (s.now - to) * math.exp(-(frames as f64) / (m.rate as f64 * slow)) } else { to }
+        if math.abs(s.now - to) < (s.how.to - s.how.from) * 1e-6 { s.now = to }
+    }
+    var now = s.now
+    atomic.store(&s.shown, (&now as *i64).*, atomic.Order.Relaxed)
+    let x = now as f32
+    var p = atomic.load(&s.parts, atomic.Order.Acquire)
+    loop p != null {
+        let part: *Part = p
+        p = part.next
+        match part.do_ {
+            Gain(b, c) => { b.times(at(c, x), 1.0) }
+            Pitch(b, c) => { b.times(1.0, at(c, x)) }
+            Send(b, into, c) => { b.times_send(into, at(c, x)) }
+            Dial(l) => { m.lay_dial(l, ((now - s.how.from) / (s.how.to - s.how.from)) as f32, 1.0) }
+            VoicesGain(tag, c) => {
+                let g = at(c, x)
+                var i = 0
+                loop {
+                    let v = m.next_lent(&i)
+                    if v == null { break }
+                    if v.tag() == tag { v.times(g, 1.0) }
+                }
+            }
+            VoicesPitch(tag, c) => {
+                let g = at(c, x)
+                var i = 0
+                loop {
+                    let v = m.next_lent(&i)
+                    if v == null { break }
+                    if v.tag() == tag { v.times(1.0, g) }
+                }
+            }
+            Blend(voices, places, follow) => {
+                var i = 0
+                loop {
+                    let v = m.next_lent(&i)
+                    if v == null { break }
+                    loop k in 0..voices.len { if voices[k] as u64 == v.voice() as u64 { v.times(part_of(places, k, x), if follow { x / places[k] } else { 1.0 }) } }
+                }
+            }
+        }
+    }
+}
+up fn Steer.free(s: *Steer) {
+    let alloc = s.m.alloc
+    let drop = fn(alloc: mem.Allocator, c: Curve) { mem.free_array[[2]f32](alloc, c.ptr, c.len) }
+    var p = s.parts
+    loop p != null {
+        let part: *Part = p
+        match part.do_ {
+            Gain(b, c) => {
+                b.unkeep()
+                drop(alloc, c)
+            }
+            Pitch(b, c) => {
+                b.unkeep()
+                drop(alloc, c)
+            }
+            Send(b, into, c) => {
+                b.unkeep()
+                into.unkeep()
+                drop(alloc, c)
+            }
+            Dial(l) => { l.free() }
+            VoicesGain(_, c) => { drop(alloc, c) }
+            VoicesPitch(_, c) => { drop(alloc, c) }
+            Blend(voices, places, _) => {
+                mem.free_array[mixer.Voice](alloc, voices.ptr, voices.len)
+                mem.free_array[f32](alloc, places.ptr, places.len)
+            }
+        }
+        p = part.next
+        mem.destroy(alloc, part)
+    }
+    mem.destroy(alloc, s)
+}
+
+/// Such a number for this mixer, which frees it with itself. `Err.Refused` if its range has no extent.
+up fn new(m: *mixer.Mixer, how: Range) -> *Steer ! block.Err {
+    if !(math.is_finite(how.from) && math.is_finite(how.to) && how.to > how.from && how.rise >= 0.0 && how.fall >= 0.0) { return err(block.Err.Refused) }
+    let s = mem.create[Steer](m.alloc)
+    var none = math.NAN
+    s.* = Steer { m, how, parts: null, asked: (&none as *i64).*, shown: (&none as *i64).*, now: none }
+    // Before all snapshots: what they name is so whatever the number.
+    m.hand(s, -1000000)
+    return ok(s)
+}
+/// What the number is now. From any thread; what is no number is left out.
+up fn Steer.set(s: *Steer, x: f64) {
+    if !math.is_finite(x) { return }
+    var y = math.clamp(x, s.how.from, s.how.to)
+    atomic.store(&s.asked, (&y as *i64).*, atomic.Order.Relaxed)
+}
+/// How far it has followed; what it was `set` to, or the least, if nothing was rendered since.
+up fn Steer.value(s: *Steer) -> f64 {
+    var (x, y) = (atomic.load(&s.shown, atomic.Order.Relaxed), atomic.load(&s.asked, atomic.Order.Relaxed))
+    let (a, b) = ((&x as *f64).*, (&y as *f64).*)
+    return if math.is_finite(a) { a } else if math.is_finite(b) { b } else { s.how.from }
+}
+
+fn Steer.add(s: *Steer, do_: Do) {
+    let p = mem.create[Part](s.m.alloc)
+    p.* = Part { next: s.parts, do_ }
+    atomic.store(&s.parts, p, atomic.Order.Release)
+}
+// A curve of its own. Its numbers have to rise, and what they give must not be below 0.
+fn Steer.curve(s: *Steer, points: []([2]f64)) -> Curve ! block.Err {
+    if points.len == 0 { return err(block.Err.Refused) }
+    loop i, p in points {
+        if !(math.is_finite(p[0]) && math.is_finite(p[1]) && p[1] >= 0.0) || (i > 0 && !((p[0] as f32) > (points[i - 1][0] as f32))) { return err(block.Err.Refused) }
+    }
+    let c = mem.alloc_array[[2]f32](s.m.alloc, points.len)[0..points.len]
+    loop i, p in points { c[i] = [p[0] as f32, p[1] as f32] }
+    return ok(c)
+}
+
+/// How many times as loud a bus is at which number: `[number, factor]`, one behind the other.
+up fn Steer.gain(s: *Steer, b: *mixer.Bus, points: []([2]f64)) -> void ! block.Err {
+    let c = try s.curve(points)
+    b.keep()
+    s.add(Do.Gain(b, c))
+    return ok()
+}
+/// How many times as fast it is, and so as high.
+up fn Steer.pitch(s: *Steer, b: *mixer.Bus, points: []([2]f64)) -> void ! block.Err {
+    let c = try s.curve(points)
+    b.keep()
+    s.add(Do.Pitch(b, c))
+    return ok()
+}
+/// What of a `Bus.send` gets through.
+up fn Steer.send(s: *Steer, from: *mixer.Bus, to: *mixer.Bus, points: []([2]f64)) -> void ! block.Err {
+    let c = try s.curve(points)
+    from.keep()
+    to.keep()
+    s.add(Do.Send(from, to, c))
+    return ok()
+}
+/// An effect's settings, instead of those that were set: `from` at the least number, `to` at the greatest, and evenly between.
+/// The effect has to stay in its bus as long as this.
+up fn Steer.dial[S](s: *Steer, d: *param.Dial[S], from: S, to: S) { s.add(Do.Dial(d.layer(s.m.alloc, from, to))) }
+/// The same as `gain` and `pitch` for all voices of a tag, those to come as well.
+up fn Steer.voices_gain(s: *Steer, tag: u64, points: []([2]f64)) -> void ! block.Err {
+    let c = try s.curve(points)
+    s.add(Do.VoicesGain(tag, c))
+    return ok()
+}
+up fn Steer.voices_pitch(s: *Steer, tag: u64, points: []([2]f64)) -> void ! block.Err {
+    let c = try s.curve(points)
+    s.add(Do.VoicesPitch(tag, c))
+    return ok()
+}
+/// From sound to sound: each voice alone where the number is its own of `at`, and between two of them both, equally strong
+/// together. With `follow` each is as many times as fast as the number is greater than its own, so that an engine at 1,500
+/// turns is that of 1,000 half as fast again, and that of 2,000 slower by a quarter. `Err.Refused` unless `at` rises, from
+/// above 0 if they follow.
+up fn Steer.blend(s: *Steer, voices: []mixer.Voice, at: []f64, follow: bool) -> void ! block.Err {
+    if voices.len == 0 || voices.len != at.len || (follow && !(at[0] > 0.0)) { return err(block.Err.Refused) }
+    loop i, x in at { if !math.is_finite(x) || (i > 0 && !((x as f32) > (at[i - 1] as f32))) { return err(block.Err.Refused) } }
+    let (alloc, n) = (s.m.alloc, at.len)
+    let (v, p) = (mem.alloc_array[mixer.Voice](alloc, n)[0..n], mem.alloc_array[f32](alloc, n)[0..n])
+    loop i in 0..n {
+        v[i] = voices[i]
+        p[i] = at[i] as f32
+    }
+    s.add(Do.Blend(v, p, follow))
+    return ok()
+}
+/// Lets go of the mix within 5 ms, and is gone. Nobody may use it any more.
+up fn Steer.end(s: *Steer) { s.m.let_go(s) }
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test fn tone(alloc: mem.Allocator, x: f32) -> sound.Sound {
+    var row: [4800]f32 = [x; 4800]
+    var s = sound.of(alloc, [row[..]][..], 48000, sound.Hold.Float)
+    s.repeat = codec.Repeat { from: 0, to: 4800 }
+    return s
+}
+// So many seconds of `m`: where its left ends, and its steepest step.
+test fn on(m: *mixer.Mixer, seconds: f64) -> (f32, f32) {
+    var out: [512]f32 = [0.0; 512]
+    var (last, step) = (-1.0 as f32, 0.0 as f32)
+    loop _ in 0..(seconds * 48000.0 / 256.0 + 0.5) as i64 {
+        m.render(out[..])
+        loop i in 0..256 {
+            if last >= 0.0 { step = math.max(step, math.abs(out[i * 2] - last)) }
+            last = out[i * 2]
+        }
+    }
+    return (last, step)
+}
+test fn near(a: f32, b: f32) -> bool { return math.abs(a - b) < 1e-4 }
+
+test "a number moves buses, sends, voices and an effect, as slowly as it is told, and many multiply" {
+    let m = try mixer.Mixer.new(&testing.alloc, mixer.Setup { })
+    defer m.free()
+    var s = tone(&testing.alloc, 0.5)
+    defer s.free()
+    let (b, room) = (try m.bus("wind", null), try m.bus("room", null))
+    try b.send(room, 1.0, 0.0, mixer.Tap.Before)
+    room.gain(0.0, 0.0)
+    let e = sweep.Sweep.new(&testing.alloc, sweep.Settings { by: sweep.By.Hand })
+    try b.insert(e, -1)
+    let speed = try new(m, Range { to: 60.0, rise: 0.05, fall: 0.2 })
+    try speed.gain(b, [[0.0, 0.2], [20.0, 0.4], [60.0, 1.0]][..])
+    try speed.voices_gain(7, [[0.0, 1.0], [60.0, 0.5]][..])
+    speed.dial(&e.dial, sweep.Settings { by: sweep.By.Hand, hand: 0.0 }, sweep.Settings { by: sweep.By.Hand, hand: 1.0 })
+    let _ = m.play(&s, mixer.Play { bus: b, tag: 7 })
+    // Nothing until it is said.
+    assert(near(on(m, 0.1).0, 0.5) && speed.value() == 0.0)
+    speed.set(0.0)
+    let (low, _) = on(m, 0.1)
+    assert(near(low, 0.1))
+    speed.set(40.0)
+    let _ = on(m, 0.05)
+    // Two thirds of the way.
+    assert(math.abs(speed.value() - 40.0 * (1.0 - math.exp(-1.0))) < 1.0)
+    let (high, step) = on(m, 1.5)
+    assert(near(high, 0.5 * 0.7 * (2.0 / 3.0)) && speed.value() == 40.0 && step < 0.0003 && near(e.dial.now.hand, 2.0 / 3.0))
+    // Another number, and by hand.
+    let health = try new(m, Range { })
+    try health.gain(b, [[0.0, 0.5], [1.0, 1.0]][..])
+    health.set(0.0)
+    b.gain(0.5, 0.0)
+    assert(near(on(m, 0.2).0, 0.125 * 0.7 * (2.0 / 3.0)))
+    health.end()
+    speed.set(9999.0)
+    b.gain(1.0, 0.0)
+    assert(near(on(m, 2.0).0, 0.25))
+    let bad = fn(s: *Steer, b: *mixer.Bus, p: []([2]f64)) -> bool {
+        s.gain(b, p) catch { return true }
+        return false
+    }
+    assert(bad(speed, b, [[1.0, 1.0], [1.0, 2.0]][..]) && bad(speed, b, [[0.0, -1.0]][..]) && bad(speed, b, [[math.NAN, 1.0]][..]))
+}
+
+test "an engine goes from recording to recording, equally strong, and as fast as it turns" {
+    let m = try mixer.Mixer.new(&testing.alloc, mixer.Setup { })
+    defer m.free()
+    // Two sounds that have nothing in common, so that their powers add up.
+    var rows: [2][4800]f32 = [[0.0; 4800]; 2]
+    loop i in 0..4800 {
+        rows[0][i] = math.sin(6.2831853 * i as f32 * 100.0 / 4800.0) * 0.5
+        rows[1][i] = math.sin(6.2831853 * i as f32 * 200.0 / 4800.0) * 0.5
+    }
+    var (low, high) = (sound.of(&testing.alloc, [rows[0][..]][..], 48000, sound.Hold.Float), sound.of(&testing.alloc, [rows[1][..]][..], 48000, sound.Hold.Float))
+    defer low.free()
+    defer high.free()
+    low.repeat = codec.Repeat { from: 0, to: 4800 }
+    high.repeat = codec.Repeat { from: 0, to: 4800 }
+    loop follow in [true, false][..] {
+        let voices = [m.play(&low, mixer.Play { }), m.play(&high, mixer.Play { })]
+        let turns = try new(m, Range { from: 0.0, to: 8000.0 })
+        try turns.blend(voices[..], [1000.0, 2000.0][..], follow)
+        loop x in [500.0, 1000.0, 1250.0, 1500.0, 1900.0, 2000.0, 4000.0][..] {
+            turns.set(x)
+            let _ = on(m, 0.1)
+            var out: [9600]f32 = [0.0; 9600]
+            m.render(out[..])
+            var (sum, crossings) = (0.0, 0)
+            loop i in 0..4800 {
+                sum += (out[i * 2] * out[i * 2]) as f64
+                if i > 0 && out[i * 2 - 2] < 0.0 && out[i * 2] >= 0.0 { crossings += 1 }
+            }
+            if follow {
+                // Both are the same tone by then: 1,000 turns are 1,000 hertz.
+                assert(math.abs(crossings as f64 - x / 10.0) <= 1.0)
+            } else {
+                assert(math.abs(sum / 4800.0 - 0.125) < 0.003)
+            }
+        }
+        assert(m.state(voices[0]) == mixer.State.Unheard)
+        loop v in voices[..] { let _ = m.stop(v, 0.0) }
+        turns.end()
+        let _ = on(m, 0.1)
+    }
+}

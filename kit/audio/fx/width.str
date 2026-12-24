@@ -1,0 +1,168 @@
+//! How far apart left and right are: a `mixer.Effect`. It works on the first two channels and leaves others as they are.
+//!
+//!     try m.main.insert(width.Width.new(alloc, width.Settings { width: 1.3, mono_hz: 120.0 }), -1)
+
+use std.math
+use std.mem
+use kit.audio.block
+use kit.audio.delay
+use kit.audio.filter
+use kit.audio.param
+
+/// The longest `lag`, in seconds.
+up let LAG = 0.04
+
+up type Settings = {
+    /// 0.0 is the same on both sides, 1.0 as it is, 2.0 twice as far apart. Above that little of a voice in the middle is left.
+    width: f32 = 1.0,
+    /// Below this tone both sides are the same, as records and large loudspeakers want it. 0.0 is nowhere.
+    mono_hz: f32 = 0.0,
+    /// How much later the right side comes, in seconds; below 0.0 the left. A sound that is the same on both sides then seems
+    /// to come from the earlier one, and wide. Where one speaker plays both, tones go missing: it is not for a whole mix.
+    lag: f32 = 0.0,
+}
+
+up type Width = {
+    alloc: mem.Allocator,
+    dial: param.Dial[Settings],
+    now: f32,
+    lag: f32,
+    one: block.Block,
+    low: filter.Filter,
+    lines: [2]delay.Line,
+    // For how many frames there was silence.
+    quiet: i64,
+    pairs: bool,
+}
+up fn Width.new(alloc: mem.Allocator, how: Settings) -> *Width {
+    let x = mem.create[Width](alloc)
+    x.* = Width {
+        alloc, dial: param.Dial.at(how), now: how.width, lag: how.lag, one: block.Block.new(alloc, block.MONO, 48000), low: filter.Filter { },
+        lines: [delay.Line.new(alloc, 1), delay.Line.new(alloc, 1)], quiet: 0, pairs: false,
+    }
+    return x
+}
+up fn Width.prepare(x: *Width, rate: i64, layout: block.Layout) -> void ! block.Err {
+    x.pairs = layout.channels >= 2
+    x.one.rate = rate
+    loop i in 0..2 {
+        x.lines[i].free()
+        x.lines[i] = delay.Line.new(x.alloc, (LAG * rate as f64) as i64 + 8)
+    }
+    return ok()
+}
+up fn Width.run(x: *Width, b: *block.Block, key: ?*block.Block) {
+    let _ = x.dial.next(b.frames as f64 / b.rate as f64)
+    let s = &x.dial.now
+    let n = b.frames
+    if !x.pairs { return }
+    let (l, r) = (b.look(0), b.look(1))
+    let (first, last) = (math.clamp(x.now, 0.0, 4.0), math.clamp(s.width, 0.0, 4.0))
+    x.now = s.width
+    if first != 1.0 || last != 1.0 || s.mono_hz > 0.0 {
+        // The half difference, more or less of it, and without its lows.
+        x.one.frames = n
+        x.one.silent = b.silent
+        let d = x.one.rows[0]
+        let step = (last - first) / n as f32
+        loop i in 0..n { d[i] = (l[i] - r[i]) * 0.5 * (first + step * i as f32) }
+        if s.mono_hz > 0.0 { x.low.run(&x.one, filter.Band { shape: filter.Shape.HighPass, hz: s.mono_hz, slope: 24 }) } else { x.low.reset() }
+        loop i in 0..n {
+            let m = (l[i] + r[i]) * 0.5
+            l[i] = m + d[i]
+            r[i] = m - d[i]
+        }
+        b.silent = b.silent && x.one.silent
+    } else {
+        x.low.reset()
+    }
+    x.quiet = if b.silent { x.quiet + n } else { 0 }
+    x.lines[0].write(l)
+    x.lines[1].write(r)
+    let most = LAG as f32
+    let (from, to) = (math.clamp(x.lag, -most, most) as f64 * b.rate as f64, math.clamp(s.lag, -most, most) as f64 * b.rate as f64)
+    x.lag = s.lag
+    if from != 0.0 || to != 0.0 {
+        loop i in 0..2 {
+            // Below two frames there is no room between them.
+            let sign = if i == 0 { -1.0 } else { 1.0 }
+            let (a, z) = (math.max(from * sign, 0.0), math.max(to * sign, 0.0))
+            if a == 0.0 && z == 0.0 { continue }
+            x.lines[i].read(b.look(i), a, z, delay.Between.Four)
+        }
+        b.silent = x.quiet as f64 > LAG * b.rate as f64 + n as f64
+    }
+}
+up fn Width.latency(x: *Width) -> i64 { return 0 }
+up fn Width.tail(x: *Width) -> f64 {
+    let s = &x.dial.now
+    let low = if s.mono_hz > 0.0 { filter.Band { shape: filter.Shape.HighPass, hz: s.mono_hz, slope: 24 }.tail() } else { 0.0 }
+    return low + (if s.lag != 0.0 || x.lag != 0.0 { LAG } else { 0.0 })
+}
+up fn Width.clear(x: *Width) {
+    x.dial.settle()
+    x.low.reset()
+    x.lines[0].clear()
+    x.lines[1].clear()
+    x.now = x.dial.now.width
+    x.lag = x.dial.now.lag
+    x.quiet = 0
+}
+up fn Width.free(x: *Width) {
+    x.one.free(x.alloc)
+    x.lines[0].free()
+    x.lines[1].free()
+    mem.destroy(x.alloc, x)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test use kit.audio.fx.laws
+test use kit.audio.mixer
+
+test "it keeps the laws, and at rest the bits" {
+    laws.hold(fn(a: mem.Allocator) -> mixer.Effect { return Width.new(a, Settings { width: 1.5, mono_hz: 150.0, lag: 0.0123 }) }, laws.Laws { cut: 0.00001 })
+    laws.hold(fn(a: mem.Allocator) -> mixer.Effect { return Width.new(a, Settings { }) }, laws.Laws { plain: true, cut: 0.0 })
+}
+
+test "narrow, wide, and the lows in the middle" {
+    let x = Width.new(&mem.heap, Settings { width: 0.0 })
+    defer x.free()
+    try x.prepare(48000, block.STEREO)
+    var b = block.Block.new(&mem.heap, block.STEREO, 48000)
+    defer b.free(&mem.heap)
+    b.row(0)[5] = 1.0
+    x.run(&b, null)
+    assert(b.look(0)[5] == 0.5 && b.look(1)[5] == 0.5)
+    x.dial.set(Settings { width: 2.0 }, 0.0)
+    b.clear()
+    x.run(&b, null)
+    b.row(0)[5] = 1.0
+    x.run(&b, null)
+    assert(math.abs(b.look(0)[5] - 1.5) < 1e-6 && math.abs(b.look(1)[5] + 0.5) < 1e-6)
+    x.dial.set(Settings { mono_hz: 400.0 }, 0.0)
+    loop turn in 0..100 {
+        loop i in 0..128 {
+            b.row(0)[i] = math.sin((turn * 128 + i) as f64 * 0.01) as f32
+            b.row(1)[i] = 0.0
+        }
+        x.run(&b, null)
+    }
+    loop i in 0..128 { assert(math.abs(b.look(0)[i] - b.look(1)[i]) < 0.01) }
+    x.dial.set(Settings { lag: 0.01 }, 0.0)
+    loop turn in 0..5 {
+        b.clear()
+        x.run(&b, null)
+    }
+    b.clear()
+    b.row(0)[0] = 1.0
+    b.row(1)[0] = 1.0
+    x.run(&b, null)
+    assert(math.abs(b.look(0)[0] - 1.0) < 0.001 && math.abs(b.look(1)[0]) < 0.001)
+    loop turn in 0..3 {
+        b.clear()
+        x.run(&b, null)
+    }
+    assert(math.abs(b.look(1)[480 - 384] - 1.0) < 0.001)
+}

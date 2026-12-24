@@ -1,0 +1,119 @@
+//! Deep EXR pictures, in which a pixel has any number of samples, each at a depth of its own.
+//! Here they become a flat picture, as seen from the front.
+use std.math
+use std.mem
+use std.sort
+use kit.media.codec.exr.block
+use kit.media.codec.exr.block.Block
+use kit.media.raster
+
+type Sample = { depth: f64, back: f64, i: i64 }
+
+fn nearer(a: Sample, b: Sample) -> i64 {
+    if a.depth != b.depth { return if a.depth < b.depth { -1 } else { 1 } }
+    if a.back != b.back { return if a.back < b.back { -1 } else { 1 } }
+    return a.i - b.i
+}
+
+/// The number in a sample.
+up fn value(p: ^u8, kind: i64) -> f32 {
+    return if kind == 0 { ((p as *u32).*) as f32 } else if kind == 1 { raster.from_half((p as *u16).*) } else { (p as *f32).* }
+}
+
+/// Bytes of all channels of one sample.
+up fn each(k: *Block) -> i64 {
+    var size: i64 = 0
+    loop c in 0..k.count { size += k.bytes(c) }
+    return size
+}
+
+/// How many samples a block has, or -1 if its table is damaged. The table counts up along each row.
+up fn total(k: *Block, table: ^u32) -> i64 {
+    var sum: i64 = 0
+    loop y in 0..k.lines {
+        var last: i64 = 0
+        loop x in 0..k.width {
+            let now = table[y * k.width + x] as i64
+            if now < last || now > 0x7fffffff { return -1 }
+            last = now
+        }
+        sum += last
+    }
+    return sum
+}
+
+/// Lay the samples of each pixel over each other, the nearest first, and put four numbers for it at
+/// `out`, with `stride` pixels to a row. `targets` says for each channel which of the four it is, 4
+/// for the first three. `z` and `zback` are the channels with the depths, or -1: then the first
+/// sample is in front. Samples with a thickness that reach into each other are not cut.
+up fn flatten(k: *Block, table: ^u32, data: ^u8, targets: ^i64, z: i64, zback: i64, out: ^f32, stride: i64, alloc: mem.Allocator) {
+    var alpha: i64 = -1
+    loop c in 0..k.count { if targets[c] == 3 { alpha = c } }
+    var most: i64 = 1
+    loop i in 0..k.width * k.lines {
+        let before = if i % k.width == 0 { 0 } else { table[i - 1] as i64 }
+        most = math.max(most, table[i] as i64 - before)
+    }
+    let order = mem.alloc_array[Sample](alloc, most)
+    var row: i64 = 0
+    var starts: [block.MOST]i64 = [0; block.MOST]
+    loop y in 0..k.lines {
+        let many = table[y * k.width + k.width - 1] as i64
+        loop c in 0..k.count {
+            starts[c] = row
+            row += many * k.bytes(c)
+        }
+        var first: i64 = 0
+        loop x in 0..k.width {
+            let end = table[y * k.width + x] as i64
+            let n = end - first
+            loop i in 0..n {
+                var at = Sample { depth: 0.0, back: 0.0, i: first + i }
+                if z >= 0 { at.depth = value(^data[starts[z] + at.i * k.bytes(z)], k.channels[z].kind) as f64 }
+                at.back = if zback >= 0 { value(^data[starts[zback] + at.i * k.bytes(zback)], k.channels[zback].kind) as f64 } else { at.depth }
+                // What is not a number has no place in an order.
+                if at.depth != at.depth { at.depth = 0.0 }
+                if at.back != at.back { at.back = at.depth }
+                order[i] = at
+            }
+            if n > 1 && z >= 0 { sort.quicksort[Sample](order[0..n], nearer) }
+            let to = ^out[(y * stride + x) * 4]
+            var sum: [4]f64 = [0.0; 4]
+            var left = 1.0
+            loop i in 0..n {
+                loop c in 0..k.count {
+                    let target = targets[c]
+                    if target < 0 { continue }
+                    let v = value(^data[starts[c] + order[i].i * k.bytes(c)], k.channels[c].kind) as f64 * left
+                    if target < 4 { sum[target] += v } else { loop j in 0..3 { sum[j] += v } }
+                }
+                if alpha < 0 { break }
+                left *= 1.0 - value(^data[starts[alpha] + order[i].i * k.bytes(alpha)], k.channels[alpha].kind) as f64
+                if left <= 0.0 { break }
+            }
+            if alpha < 0 { sum[3] = 1.0 }
+            loop j in 0..4 { to[j] = sum[j] as f32 }
+            first = end
+        }
+    }
+}
+
+test "samples are laid over each other by their depth" {
+    var a = mem.Arena.new(&mem.heap)
+    defer a.destroy()
+    var k = Block { width: 2, lines: 1, count: 3, channels: [block.Channel { kind: 2 }; block.MOST] }
+    // Nothing in the first pixel. In the second a clear red at 5, stored before a half clear one at 2.
+    var table: [2]u32 = [0, 2]
+    var data: [6]f32 = [0.5, 1.0, 0.75, 0.25, 5.0, 2.0]
+    let targets: [3]i64 = [3, 0, -1]
+    var out: [8]f32 = [9.0; 8]
+    assert(each(&k) == 12 && total(&k, ^table[0]) == 2)
+    flatten(&k, ^table[0], ^data[0] as ^u8, ^targets[0], 2, -1, ^out[0], 2, &a)
+    // The nearer one hides all of the other.
+    assert(out[0] == 0.0 && out[3] == 0.0 && out[4] == 0.25 && out[7] == 1.0)
+    data[5] = 8.0
+    flatten(&k, ^table[0], ^data[0] as ^u8, ^targets[0], 2, -1, ^out[0], 2, &a)
+    assert(out[4] == 0.875 && out[7] == 1.0)
+    table[0] = 3
+    assert(total(&k, ^table[0]) == -1)
+}

@@ -1,0 +1,239 @@
+//! How loud a sound gets, by its numbers: the furthest from 0, which is what does not fit; what lies between the numbers, which
+//! a device makes of them; and its power. How loud it is to ears is `measure/loudness`.
+//!
+//!     let m = level.Meter.new(alloc)
+//!     try music.insert(m, -1)                                 // it changes nothing
+//!     ...
+//!     let r = m.read()                                        // for each picture
+//!     draw(units.to_db(r.between[0] as f64), units.to_db(math.sqrt(r.power[0] as f64)))
+
+use std.atomic
+use std.math
+use std.mem
+use kit.audio.block
+
+/// By how many frames `Peaks` is behind.
+up let LATE = 8
+let TAPS = 16
+
+// How much of each of 16 frames there is in what lies a quarter and a half after the eighth; three quarters is a quarter from
+// the other end.
+fn between(part: f64) -> [TAPS]f32 {
+    var out: [TAPS]f32 = [0.0; TAPS]
+    var sum = 0.0
+    loop j in 0..TAPS {
+        let x = (j - 7) as f64 - part
+        let w = math.cos(math.PI * x / 17.0)
+        out[j] = (math.sin(math.PI * x) / (math.PI * x) * w * w) as f32
+        sum += out[j] as f64
+    }
+    loop j in 0..TAPS { out[j] = (out[j] as f64 / sum) as f32 }
+    return out
+}
+let QUARTER = between(0.25)
+let HALF = between(0.5)
+
+/// Finds how far a sound gets from 0 at four times its rate, as BS.1770 asks for: at a frame and at three places between it and
+/// the next. A tone of 10,000 can still get 0.2 dB further than that finds, and one of 20,000 half of one.
+up type Peaks = { before: [block.CHANNELS][TAPS]f32 = [[0.0; TAPS]; block.CHANNELS] }
+
+/// Of one channel: `out` keeps what is further already.
+up fn Peaks.one(p: *Peaks, channel: i64, row: []f32, out: []f32) {
+    let n = row.len
+    assert(n <= block.FRAMES && out.len >= n)
+    var room: [TAPS + block.FRAMES + 8]f32 = [0.0; TAPS + block.FRAMES + 8]
+    let x = ^room[0]
+    let keep = ^p.before[channel][0]
+    mem.copy_bytes(x as ^u8, keep as ^u8, TAPS * 4)
+    mem.copy_bytes(^x[TAPS] as ^u8, row.ptr as ^u8, n * 4)
+    mem.copy_bytes(keep as ^u8, ^x[n] as ^u8, TAPS * 4)
+    var i = 0
+    loop i < n {
+        let from = ^x[i + 1]
+        var (a, h, z) = ([0.0 as f32; 8], [0.0 as f32; 8], [0.0 as f32; 8])
+        loop j in 0..TAPS {
+            let y = (^from[j] as *[8]f32).*
+            a = a + y * QUARTER[j]
+            h = h + y * HALF[j]
+            z = z + y * QUARTER[TAPS - 1 - j]
+        }
+        let most = math.max(math.max(math.abs((^from[7] as *[8]f32).*), math.abs(h)), math.max(math.abs(a), math.abs(z)))
+        if i + 8 <= n {
+            let to = ^out.ptr[i] as *[8]f32
+            to.* = math.max(to.*, most)
+        } else {
+            loop k in i..n { out[k] = math.max(out[k], most[k - i]) }
+        }
+        i += 8
+    }
+}
+/// For each frame the furthest that any channel gets, `LATE` frames later, into `out`.
+up fn Peaks.run(p: *Peaks, b: *block.Block, out: []f32) {
+    loop i in 0..b.frames { out[i] = 0.0 }
+    loop c in 0..b.layout.channels { p.one(c, b.look(c), out) }
+}
+
+/// The furthest from 0 that a whole sound gets, between its frames too. All rows are as long as the first.
+up fn true_peak(rows: [][]f32) -> f32 {
+    var most: f32 = 0.0
+    loop row in rows {
+        var p = Peaks { }
+        var at = 0
+        loop at < row.len + LATE {
+            var (piece, out) = ([0.0 as f32; block.FRAMES], [0.0 as f32; block.FRAMES])
+            loop i in 0..block.FRAMES { if at + i < row.len { piece[i] = row[at + i] } }
+            p.one(0, piece[..], out[..])
+            most = math.max(most, block.peak(out[..]))
+            at += block.FRAMES
+        }
+    }
+    return most
+}
+/// The mean of the squares: 0.5 for a full tone. Its root is the "RMS".
+up fn power(row: []f32) -> f64 {
+    var sum = 0.0
+    loop x in row { sum += x as f64 * x as f64 }
+    return sum / math.max(row.len, 1) as f64
+}
+
+// ---------------------------------------------------------------------------
+// While it plays
+
+/// What a `Meter` has seen.
+up type Reading = {
+    channels: i64 = 0,
+    /// The furthest from 0 since the last reading, at the frames and between them too.
+    peak: [block.CHANNELS]f32 = [0.0; block.CHANNELS],
+    between: [block.CHANNELS]f32 = [0.0; block.CHANNELS],
+    /// The mean of the squares over about 0.3 seconds.
+    power: [block.CHANNELS]f32 = [0.0; block.CHANNELS],
+    /// How much the first two channels are alike over that time: 1.0 is the same, 0.0 nothing in common, -1.0 each the other
+    /// upside down, which is gone where one speaker plays both.
+    alike: f32 = 1.0,
+}
+
+/// A `mixer.Effect` that changes nothing and can be asked how loud it is there, by one thread.
+up type Meter = {
+    alloc: mem.Allocator,
+    channels: i64,
+    peaks: Peaks,
+    // All as bits of 32: written by the audio thread, and the first two set to 0 by who reads.
+    peak: [block.CHANNELS]i32,
+    between: [block.CHANNELS]i32,
+    power: [block.CHANNELS]i32,
+    alike: i32,
+    // The audio thread's.
+    now: [block.CHANNELS]f64,
+    both: f64,
+    quiet: i64,
+}
+
+up fn Meter.new(alloc: mem.Allocator) -> *Meter {
+    let m = mem.create[Meter](alloc)
+    m.* = Meter {
+        alloc, channels: 0, peaks: Peaks { }, peak: [0; block.CHANNELS], between: [0; block.CHANNELS], power: [0; block.CHANNELS],
+        alike: 0x3F800000, now: [0.0; block.CHANNELS], both: 0.0, quiet: 1 << 40,
+    }
+    return m
+}
+up fn Meter.prepare(m: *Meter, rate: i64, layout: block.Layout) -> void ! block.Err {
+    m.channels = layout.channels
+    return ok()
+}
+fn bits(x: f32) -> i32 {
+    var y = x
+    return (&y as *i32).*
+}
+fn number(x: i32) -> f32 {
+    var y = x
+    return (&y as *f32).*
+}
+fn more(p: *i32, x: f32) { if x > number(atomic.load(p, atomic.Order.Relaxed)) { atomic.store(p, bits(x), atomic.Order.Relaxed) } }
+up fn Meter.run(m: *Meter, b: *block.Block, key: ?*block.Block) {
+    let n = b.frames
+    m.quiet = if b.silent { m.quiet + n } else { 0 }
+    // Two seconds after the last sound nothing of it is left in any number.
+    if m.quiet > b.rate * 2 {
+        loop c in 0..b.layout.channels { atomic.store(&m.power[c], 0, atomic.Order.Relaxed) }
+        return
+    }
+    let part = 1.0 - math.exp(-n as f64 / (0.3 * b.rate as f64))
+    loop c in 0..b.layout.channels {
+        let row = b.look(c)
+        var out: [block.FRAMES]f32 = [0.0; block.FRAMES]
+        m.peaks.one(c, row, out[..])
+        more(&m.peak[c], block.peak(row))
+        more(&m.between[c], block.peak(out[0..n]))
+        m.now[c] += (power(row) - m.now[c]) * part
+        atomic.store(&m.power[c], bits(m.now[c] as f32), atomic.Order.Relaxed)
+    }
+    if b.layout.channels >= 2 {
+        let (l, r) = (b.look(0), b.look(1))
+        var sum = 0.0
+        loop i in 0..n { sum += l[i] as f64 * r[i] as f64 }
+        m.both += (sum / n as f64 - m.both) * part
+        let most = math.sqrt(m.now[0] * m.now[1])
+        atomic.store(&m.alike, bits(if most > 1e-12 { math.clamp(m.both / most, -1.0, 1.0) as f32 } else { 1.0 }), atomic.Order.Relaxed)
+    }
+}
+up fn Meter.latency(m: *Meter) -> i64 { return 0 }
+up fn Meter.tail(m: *Meter) -> f64 { return 0.0 }
+up fn Meter.clear(m: *Meter) {
+    m.peaks = Peaks { }
+    m.now = [0.0; block.CHANNELS]
+    m.both = 0.0
+}
+up fn Meter.free(m: *Meter) { mem.destroy(m.alloc, m) }
+
+/// How loud it was. The peaks begin anew with it.
+up fn Meter.read(m: *Meter) -> Reading {
+    var r = Reading { channels: m.channels, alike: number(atomic.load(&m.alike, atomic.Order.Relaxed)) }
+    loop c in 0..m.channels {
+        r.peak[c] = number(atomic.exchange(&m.peak[c], 0, atomic.Order.Relaxed))
+        r.between[c] = math.max(number(atomic.exchange(&m.between[c], 0, atomic.Order.Relaxed)), r.peak[c])
+        r.power[c] = number(atomic.load(&m.power[c], atomic.Order.Relaxed))
+    }
+    return r
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test use kit.audio.fx.laws
+test use kit.audio.mixer
+
+test "what lies between the frames is found" {
+    var row: [4800]f32 = [0.0; 4800]
+    // A quarter of the rate, met at 0.7071 each time.
+    let soft = fn(i: i64) -> f64 { return math.min(1.0, math.min(i, 4799 - i) as f64 / 500.0) }
+    loop i in 0..4800 { row[i] = (math.sin((i as f64 * 0.5 + 0.25) * math.PI) * soft(i)) as f32 }
+    assert(math.abs(block.peak(row[..]) - 0.70710678) < 1e-6 && math.abs(true_peak([row[..]][..]) - 1.0) < 0.003)
+    assert(math.abs(power(row[1000..3000]) - 0.5) < 1e-6)
+    loop hz in [100.0, 1000.0, 5000.0, 10000.0, 15000.0, 20000.0][..] {
+        loop i in 0..4800 { row[i] = (math.sin(i as f64 * hz * math.TAU / 48000.0) * soft(i)) as f32 }
+        let most = true_peak([row[..]][..])
+        assert(most > 0.94 && most < 1.01 && (hz > 10000.0 || most > 0.985))
+    }
+}
+
+test "a meter keeps the laws, and tells" {
+    laws.hold(fn(a: mem.Allocator) -> mixer.Effect { return Meter.new(a) }, laws.Laws { plain: true, cut: 0.0 })
+    let m = Meter.new(&mem.heap)
+    defer m.free()
+    try m.prepare(48000, block.STEREO)
+    var b = block.Block.new(&mem.heap, block.STEREO, 48000)
+    defer b.free(&mem.heap)
+    loop turn in 0..1000 {
+        loop i in 0..128 {
+            let x = math.sin((turn * 128 + i) as f64 * 0.1) as f32
+            b.row(0)[i] = x * 0.5
+            b.row(1)[i] = -x
+        }
+        m.run(&b, null)
+    }
+    var r = m.read()
+    assert(r.channels == 2 && math.abs(r.peak[0] - 0.5) < 0.001 && math.abs(r.between[1] - 1.0) < 0.002)
+    assert(math.abs(r.power[1] - 0.5) < 0.01 && math.abs(r.alike + 1.0) < 0.001)
+    r = m.read()
+    assert(r.peak[0] == 0.0 && r.power[1] > 0.4)
+}

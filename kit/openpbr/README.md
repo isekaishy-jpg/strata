@@ -1,6 +1,6 @@
 # `kit.openpbr`: ASWF OpenPBR Surface v1.1.2
 
-Reference for Strata `v1.10.2`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/openpbr/bsdf.str`).
+Reference for Strata `v1.10.3`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/openpbr/bsdf.str`).
 
 A CPU implementation of the ASWF OpenPBR Surface v1.1.2 (pinned commit `51b14a8afa42441881254d22a5fe807a95f35591`), with no Vulkan, window, GPU or other runtime dependency.
 

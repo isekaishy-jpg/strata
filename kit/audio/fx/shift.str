@@ -1,0 +1,176 @@
+//! Moves all tones by as many hertz, up or down: a `mixer.Effect`. Unlike another pitch, that puts them out of tune with each
+//! other: bells, robots, and by a few hertz a slow turning.
+//!
+//!     try voices.insert(shift.Shift.new(alloc, shift.Settings { spread: 3.0 }), -1)
+//!     let robot = shift.Settings { hz: 60.0, both: true }         // "ring modulation"
+
+use std.math
+use std.mem
+use kit.audio.block
+use kit.audio.fx
+use kit.audio.param
+
+up type Settings = {
+    /// By how much, up; below 0.0 down.
+    hz: f32 = 0.0,
+    /// Up and down at once: each tone becomes two. That is the sound multiplied with a tone.
+    both: bool = false,
+    /// By so many hertz less on the first channel, and more on every second: below a few it seems to turn in the room.
+    spread: f32 = 0.0,
+    /// By what part of a round every second channel is later: with `both`, that makes it wide.
+    apart: f32 = 0.0,
+    /// How much of it goes in again, up to 0.95: each time it is moved again, so that one tone becomes a ladder of them.
+    again: f32 = 0.0,
+    mix: f32 = 1.0,
+}
+
+// Two chains of filters that let everything through and only turn it, one a quarter of a round behind the other from 12 Hz to
+// 20,000 at 48,000 frames a second: what is left on the wrong side is 80 dB down. The even ones are of the one chain and the
+// odd of the other; seven of each would leave 55 dB.
+let TURNS = 10
+let POLES: [TURNS][4]f64 = [
+    [0.999610072588, 0.998734418914, 0.999610072588, 0.998734418914],
+    [0.997547047610, 0.995755279581, 0.997547047610, 0.995755279581],
+    [0.992918920935, 0.988345575849, 0.992918920935, 0.988345575849],
+    [0.980931781921, 0.968927148594, 0.980931781921, 0.968927148594],
+    [0.949595299062, 0.918765892941, 0.949595299062, 0.918765892941],
+    [0.870354001942, 0.796134480722, 0.870354001942, 0.796134480722],
+    [0.686444428962, 0.532811248409, 0.686444428962, 0.532811248409],
+    [0.332904187851, 0.095586069416, 0.332904187851, 0.095586069416],
+    [-0.159275789017, -0.409680717819, -0.159275789017, -0.409680717819],
+    [-0.644809113714, -0.875279950601, -0.644809113714, -0.875279950601],
+]
+let PAIRS = (block.CHANNELS + 1) / 2
+
+// Two channels: for each, both chains side by side.
+type Pair = { turns: [TURNS][4]f64 = [[0.0; 4]; TURNS], last: [2]f64 = [0.0; 2] }
+
+up type Shift = { alloc: mem.Allocator, dial: param.Dial[Settings], dry: fx.Dry, pairs: [PAIRS]Pair, at: [2]f64, hz: [2]f32, fresh: bool }
+up fn Shift.new(alloc: mem.Allocator, how: Settings) -> *Shift {
+    let s = mem.create[Shift](alloc)
+    s.* = Shift { alloc, dial: param.Dial.at(how), dry: fx.Dry.new(alloc, block.MONO, 48000, 0), pairs: [Pair { }; PAIRS], at: [0.0; 2], hz: [0.0; 2], fresh: true }
+    return s
+}
+up fn Shift.prepare(s: *Shift, rate: i64, layout: block.Layout) -> void ! block.Err {
+    s.dry.free()
+    s.dry = fx.Dry.new(s.alloc, layout, rate, 0)
+    return ok()
+}
+
+up fn Shift.run(s: *Shift, b: *block.Block, key: ?*block.Block) {
+    let _ = s.dial.next(b.frames as f64 / b.rate as f64)
+    let how = &s.dial.now
+    let (n, w, most) = (b.frames, b.layout.channels, b.rate as f32 * 0.5)
+    let to = [how.hz - how.spread, how.hz + how.spread]
+    if s.fresh {
+        s.hz = to
+        s.fresh = false
+    }
+    let first = math.clamp(s.hz, -most, most) as [2]f64 / b.rate as f64
+    let last = math.clamp(to, -most, most) as [2]f64 / b.rate as f64
+    s.hz = to
+    s.dry.keep(b, how.mix)
+    let again = math.clamp(how.again, -0.95, 0.95) as f64
+    // The tone it is multiplied with goes round by a small turn each frame, which itself turns while the setting moves.
+    let bend = (last - first) / n as f64
+    let from = [s.at[0], s.at[1] - how.apart as f64] * math.TAU
+    loop k in 0..(w + 1) / 2 {
+        let p = &s.pairs[k]
+        let two = 2 * k + 1 < w
+        let (l, r) = (b.row(2 * k), b.row(if two { 2 * k + 1 } else { 2 * k }))
+        var (c, q) = ([math.cos(from[0]), math.cos(from[1])], [math.sin(from[0]), math.sin(from[1])])
+        var (dc, dq) = ([math.cos(first[0] * math.TAU), math.cos(first[1] * math.TAU)], [math.sin(first[0] * math.TAU), math.sin(first[1] * math.TAU)])
+        let (bc, bq) = ([math.cos(bend[0] * math.TAU), math.cos(bend[1] * math.TAU)], [math.sin(bend[0] * math.TAU), math.sin(bend[1] * math.TAU)])
+        var (st, back) = (p.turns, p.last)
+        loop i in 0..n {
+            let (x, y) = (l[i] as f64 + back[0] * again, r[i] as f64 + back[1] * again)
+            var v: [4]f64 = [x, x, y, y]
+            if !how.both {
+                loop j in 0..TURNS {
+                    let u = st[j] - POLES[j] * v
+                    st[j] = v + POLES[j] * u
+                    v = u
+                }
+                back = [v[1], v[3]] * c - [v[0], v[2]] * q
+            } else {
+                back = [x, y] * c
+            }
+            l[i] = back[0] as f32
+            r[i] = back[if two { 1 } else { 0 }] as f32
+            let (c1, d1) = (c * dc - q * dq, dc * bc - dq * bq)
+            q = c * dq + q * dc
+            dq = dc * bq + dq * bc
+            c = c1
+            dc = d1
+        }
+        // What is next to nothing is nothing, or it would take long to work out.
+        loop j in 0..TURNS { loop m in 0..4 { if math.abs(st[j][m]) < 1e-30 { st[j][m] = 0.0 } } }
+        loop m in 0..2 { if math.abs(back[m]) < 1e-30 { back[m] = 0.0 } }
+        p.turns = st
+        p.last = back
+    }
+    s.at += first * n as f64 + bend * (n * (n - 1)) as f64 * 0.5
+    s.at -= math.floor(s.at)
+    s.dry.mix(b, how.mix)
+}
+up fn Shift.latency(s: *Shift) -> i64 { return 0 }
+up fn Shift.tail(s: *Shift) -> f64 { return 0.1 * (1.0 + fx.rounds(math.min(math.abs(s.dial.now.again) as f64, 0.95)) * 0.2) }
+up fn Shift.clear(s: *Shift) {
+    s.dial.settle()
+    s.dry.clear()
+    s.pairs = [Pair { }; PAIRS]
+    s.at = [0.0; 2]
+    s.fresh = true
+}
+up fn Shift.free(s: *Shift) {
+    s.dry.free()
+    mem.destroy(s.alloc, s)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test use kit.audio.fx.laws
+test use kit.audio.mixer
+test use kit.audio.units
+
+test "it keeps the laws" {
+    laws.hold(fn(a: mem.Allocator) -> mixer.Effect { return Shift.new(a, Settings { hz: 35.0, spread: 3.0, again: 0.5 }) }, laws.Laws { cut: 0.00001 })
+    laws.hold(fn(a: mem.Allocator) -> mixer.Effect { return Shift.new(a, Settings { hz: 440.0, both: true, apart: 0.25, mix: 0.5 }) }, laws.Laws { cut: 0.00001 })
+}
+
+// How much there is of a tone in a row of a second.
+fn tone_in(x: []f32, hz: f64) -> f64 {
+    var (re, im) = (0.0, 0.0)
+    loop i in 0..x.len {
+        let turn = math.fmod(i as f64 * hz, 48000.0) * math.TAU / 48000.0
+        re += x[i] as f64 * math.cos(turn)
+        im += x[i] as f64 * math.sin(turn)
+    }
+    return math.hypot(re, im) * 2.0 / x.len as f64
+}
+
+test "a tone goes up on one side and down on the other, and leaves nothing behind" {
+    let s = Shift.new(&mem.heap, Settings { hz: 30.0, spread: 100.0 })
+    defer s.free()
+    try s.prepare(48000, block.STEREO)
+    var b = block.Block.new(&mem.heap, block.STEREO, 48000)
+    defer b.free(&mem.heap)
+    var x: [2][48000]f32 = [[0.0; 48000]; 2]
+    loop hz in [200.0, 1000.0, 9000.0][..] {
+        loop at in 0..720 {
+            b.frames = 100
+            loop i in 0..100 {
+                b.row(0)[i] = math.sin(((at * 100 + i) as f64 * hz) * math.TAU / 48000.0) as f32
+                b.row(1)[i] = b.look(0)[i]
+            }
+            s.run(&b, null)
+            if at >= 240 { loop c in 0..2 { loop i in 0..100 { x[c][(at - 240) * 100 + i] = b.look(c)[i] } } }
+        }
+        loop c in 0..2 {
+            let way = if c == 0 { -70.0 } else { 130.0 }
+            assert(math.abs(tone_in(x[c][..], hz + way) - 1.0) < 0.001)
+            assert(units.to_db(tone_in(x[c][..], hz - way)) < -75.0 && units.to_db(tone_in(x[c][..], hz)) < -80.0)
+        }
+    }
+}

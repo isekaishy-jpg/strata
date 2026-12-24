@@ -1,0 +1,112 @@
+//! How much of what a microphone hears is only the room: worked out by itself, tone by tone, while somebody speaks or not.
+//!
+//! What a tone was at the least within the last second or so is the room's, for a voice always leaves gaps. Where there is
+//! little more than that, it is noise, and the mean of those moments is what noise is there (Cohen's way). A noise that gets
+//! louder at once is learnt within a second and a half; until then it passes for something said.
+
+use std.math
+use std.mem
+
+// For how many pieces of 10 ms the least is looked for, twice.
+let LONG = 75
+let FIRST = 10
+
+up type Floor = {
+    alloc: mem.Allocator,
+    half: i64,
+    room: ^f32,
+    count: i64,
+}
+
+fn Floor.part(f: *Floor, i: i64) -> []f32 { return f.room[i * f.half..(i + 1) * f.half] }
+/// The noise's mean power in each tone.
+up fn Floor.noise(f: *Floor) -> []f32 { return f.part(0) }
+/// How likely it is that there is more than noise, from 0.0 to 1.0.
+up fn Floor.there(f: *Floor) -> []f32 { return f.part(1) }
+
+up fn Floor.clear(f: *Floor) {
+    f.count = 0
+    loop i in 0..f.half * 5 { f.room[i] = 0.0 }
+}
+up fn Floor.new(alloc: mem.Allocator, half: i64) -> Floor {
+    var f = Floor { alloc, half, room: mem.alloc_array[f32](alloc, half * 5), count: 0 }
+    f.clear()
+    return f
+}
+up fn Floor.free(f: *Floor) { mem.free_array[f32](f.alloc, f.room, f.half * 5) }
+
+/// The next 10 ms: the power of each tone.
+up fn Floor.take(f: *Floor, power: []f32) {
+    let (noise, there, smooth, least, next) = (f.noise(), f.there(), f.part(2), f.part(3), f.part(4))
+    let n = f.half
+    assert(power.len == n)
+    // Nothing at all is a microphone that is switched off, and no room.
+    var most: f32 = 0.0
+    loop i in 0..n { most = math.max(most, power[i]) }
+    if most == 0.0 { return }
+    if f.count == 0 {
+        loop i in 0..n {
+            noise[i] = power[i]
+            smooth[i] = power[i]
+        }
+    }
+    f.count += 1
+    // At first quickly, so that a second is not needed for the beginning.
+    let slow = math.min(1.0 - 1.0 / f.count as f64, 0.95) as f32
+    loop i in 0..n {
+        let near = 0.25 * power[math.max(i - 1, 0)] + 0.5 * power[i] + 0.25 * power[math.min(i + 1, n - 1)]
+        // It falls at once to near what there is: after a loud word a mean alone would not come down to the room before the
+        // next.
+        smooth[i] = math.min(0.8 * smooth[i] + 0.2 * near, 8.0 * near)
+        // Whoever turns a microphone on seldom speaks in the same moment: the first tenth of a second is taken for the room.
+        if f.count <= FIRST {
+            least[i] = smooth[i]
+            next[i] = smooth[i]
+            noise[i] = slow * noise[i] + (1.0 - slow) * power[i]
+            continue
+        }
+        least[i] = math.min(least[i], smooth[i])
+        next[i] = math.min(next[i], smooth[i])
+        // The mean of some while rises at once and falls slowly; when something ends, the moment shows it.
+        let more: f32 = if smooth[i] > 4.0 * least[i] + 1e-13 && near > 2.5 * least[i] { 1.0 } else { 0.0 }
+        there[i] = 0.7 * there[i] + 0.3 * more
+        let keep = slow + (1.0 - slow) * math.max(there[i], more)
+        noise[i] = keep * noise[i] + (1.0 - keep) * power[i]
+    }
+    if f.count % LONG != 0 { return }
+    loop i in 0..n {
+        least[i] = next[i]
+        next[i] = smooth[i]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test "even noise is learnt beside a voice, and anew when it changes" {
+    var f = Floor.new(&mem.heap, 64)
+    defer f.free()
+    var power: [64]f32 = [0.0; 64]
+    var seed: u32 = 1
+    loop k in 0..900 {
+        // From the sixth second on there is ten times as much.
+        let level: f32 = if k < 500 { 0.001 } else { 0.01 }
+        loop i in 0..64 {
+            seed = seed *% 1664525 +% 1013904223
+            // Power of noise is spread as this is.
+            power[i] = -math.ln(((seed >> 8) as f64 + 1.0) / 16777217.0) as f32 * level
+            // Half the tones speak for 300 ms of each 500.
+            if i < 32 && k % 50 < 30 { power[i] += 0.3 }
+        }
+        f.take(power[..])
+        if k == 495 || k == 895 {
+            var (a, b) = (0.0 as f32, 0.0 as f32)
+            loop i in 0..32 {
+                a += f.noise()[i] / 32.0
+                b += f.noise()[32 + i] / 32.0
+            }
+            assert(a / level > 0.5 && a / level < 2.0 && b / level > 0.7 && b / level < 1.4)
+        }
+        if k == 479 { assert(f.there()[5] > 0.9 && f.there()[50] < 0.4) }
+    }
+}

@@ -14,13 +14,13 @@ use std.fs
 use std.fmt
 use std.vec
 use std.str as s
-use kit.audio.core as audio
+use kit.audio.block
 use kit.synth.core as d
 use kit.synth.values as v
 use kit.synth.sfx as synth
 use kit.synth.sampler as sm
 use kit.synth.archive
-use kit.dsp.chain as fx
+use kit.synth.insert as fx
 
 up fn name(i: i64) -> str {
     let names = ["metal", "pipe", "wood", "stone", "glass", "gravel", "steam", "motor", "wind", "rain", "water", "fire", "electric", "tone", "rise", "sample", "scrape", "roll", "rattle", "bounce", "footstep", "drive", "valve", "drop", "bubble", "weather", "instrument"]
@@ -387,8 +387,14 @@ up type Player = {
     release_ms: f64 = 0.0,
     manual: bool = false,
     effect: ?*fx.Chain = null,
-    paths: routing.Routing = routing.Routing{},
+    paths: routing.Routing,
     ahead: i64 = 0,
+    // One cue's block, and how many frames since the trigger: blocks end where this is a multiple of theirs, whoever asks for
+    // how many.
+    part: block.Block,
+    turned: i64 = 0,
+    /// What `next` rendered.
+    out: block.Block,
     states: [24]State = [State {}; 24],
     owners: ?*i64 = null,
     selected: bool = false,
@@ -403,7 +409,9 @@ up type Player = {
 
 up fn Player.free(self: *Player) {
     let a = self.alloc
-    self.paths.free(a,self.event.count)
+    self.paths.free()
+    self.part.free(a)
+    self.out.free(a)
     let chain = self.effect
     if chain != null {
         chain.free()
@@ -472,9 +480,9 @@ fn Player.compile(self: *Player) -> bool {
             self.paths.longest = insert.latency
         }
     }
-    self.paths.prepare(self.alloc,self.effect)
+    self.paths.prepare(self.effect)
     loop i in 0..self.event.count {
-        self.paths.branch(self.alloc,i,self.effects[i],self.event.cues[i].n > 0)
+        self.paths.branch(i,self.effects[i],self.event.cues[i].n > 0)
     }
     return true
 }
@@ -490,7 +498,7 @@ up fn prepare(a: mem.Allocator, e: Event, sr: i64, folder: str) -> ?*Player {
         }
     }
     let p = mem.create[Player](a)
-    p.* = Player { alloc: a, event: e, sr: sr, live: e.params, effect: fx.prepare(a, e.inserts, sr) }
+    p.* = Player { paths: routing.Routing.new(a, sr), part: block.Block.new(a, block.STEREO, sr), out: block.Block.new(a, block.STEREO, sr), alloc: a, event: e, sr: sr, live: e.params, effect: fx.prepare(a, e.inserts, sr) }
     if e.inserts.n > 0 && p.effect == null {
         p.free()
         return null
@@ -557,7 +565,7 @@ up fn Player.instance(self: *Player) -> ?*Player {
         refs.* += 1
     }
     let p = mem.create[Player](a)
-    p.* = Player { alloc: a, event: self.event, sr: self.sr, live: self.event.params, effect: effect, manual: self.manual, samples: self.samples, owners: refs, programs: self.programs, assets: self.assets }
+    p.* = Player { paths: routing.Routing.new(a, self.sr), part: block.Block.new(a, block.STEREO, self.sr), out: block.Block.new(a, block.STEREO, self.sr), alloc: a, event: self.event, sr: self.sr, live: self.event.params, effect: effect, manual: self.manual, samples: self.samples, owners: refs, programs: self.programs, assets: self.assets }
     if !p.compile() {
         p.free()
         return null
@@ -568,6 +576,7 @@ up fn Player.instance(self: *Player) -> ?*Player {
 up fn Player.trigger(self: *Player, seed: i64) {
     self.paths.clear(self.event.count)
     self.ahead = 0
+    self.turned = 0
     self.time = 0.0
     self.released = false
     self.release_ms = 0.0
@@ -869,109 +878,160 @@ fn Player.begin(self: *Player, i: i64) {
     st.start(c, self.sr as f64, self.event.seed as u64 + 8191 * stream as u64)
 }
 
-fn Player.step(self: *Player) -> d.Stereo {
-    if !self.selected {
-        self.choose()
-    }
+// What goes for all cues, at each frame of a block.
+type Course = {
+    ctl: [block.FRAMES]Controls = [Controls { }; block.FRAMES],
+    time: [block.FRAMES]f64 = [0.0; block.FRAMES],
+    release_ms: [block.FRAMES]f64 = [0.0; block.FRAMES],
+    // From this frame on it is released.
+    released: i64 = 0,
+}
+fn Player.course(self: *Player, w: *Course, n: i64) {
     let sr = self.sr as f64
     let dt = 1000.0 / sr
     let p = self.event.params
-    let ctl = &self.live
-    ctl.speed += (p.speed - ctl.speed) * 70.0 / sr
-    ctl.force += (p.force - ctl.force) * 70.0 / sr
-    ctl.wear += (p.wear - ctl.wear) * 70.0 / sr
-    ctl.direction += (p.direction - ctl.direction) * 70.0 / sr
-    if !self.manual && self.time >= self.event.duration - dt*ctl.speed*1.0e-6 {
-        self.released = true
+    w.released = n
+    loop j in 0..n {
+        let ctl = &self.live
+        ctl.speed += (p.speed - ctl.speed) * 70.0 / sr
+        ctl.force += (p.force - ctl.force) * 70.0 / sr
+        ctl.wear += (p.wear - ctl.wear) * 70.0 / sr
+        ctl.direction += (p.direction - ctl.direction) * 70.0 / sr
+        if !self.manual && self.time >= self.event.duration - dt*ctl.speed*1.0e-6 { self.released = true }
+        if self.released && w.released == n { w.released = j }
+        w.ctl[j] = ctl.*
+        w.time[j] = self.time
+        w.release_ms[j] = self.release_ms
+        self.time += dt * ctl.speed
+        if self.released {
+            self.release_ms += dt
+        } else if !self.manual && self.time >= self.event.duration - dt*ctl.speed*1.0e-6 {
+            // Enter the tail at the same rounded sample used by total_frames,
+            // including a zero-length tail ending exactly on a block edge.
+            self.released = true
+        }
     }
-    var sum = d.Stereo {}
-    var direct = d.Stereo {}
-    loop i in 0..self.event.count {
-        let st = &self.states[i]
-        if st.rejected || self.solo >= 0 && self.solo != i {
-            continue
-        }
-        var c = &self.event.cues[i]
-        let layer = self.parts[i]
-        let effect = self.effects[i]
-        if !st.started {
-            if c.stop {
-                if !self.released || self.release_ms < c.at {
-                    continue
-                }
-            } else if st.age == 0 && (self.released || self.time < c.at) {
-                // An age means that its start was skipped: it is sounding, or releasing.
-                continue
-            }
-            self.begin(i)
-            if layer != null {
-                let key = d.clamp(c.hz, 0.0, 127.0) as i64
-                layer.plan.key(perf.Bank { library: &layer.lib }, 0, 1, key, d.clamp(ctl.force, 0.001, 1.0), true)
-            }
-        }
-        let age = st.age as f64 * dt
-        let left = if c.ms > 0.0 { c.ms - age } else { 1.0e12 }
-        let release = if !c.stop && self.released && c.policy != 2 { if c.policy == 1 { 0.0 } else { 1.0 - self.release_ms / c.release } } else { 1.0 }
-        if !st.active || left <= 0.0 || release <= 0.0 {
-            st.active = false
-            // A cue envelope closes the insert input. The return lives
-            // until the enclosing event reaches its declared tail.
-            if effect != null || self.paths.longest > 0 {
-                self.paths.mix(i,effect,d.Stereo{},c.send,&sum,&direct)
-            }
-            continue
-        }
-        var animated = Cue {}
-        if c.n > 0 {
-            animated = c.*
-            automate(&animated, age, d.clamp(self.time / m.max(self.event.duration, 1.0), 0.0, 1.0), ctl.*)
-            c = &animated
-        }
-        let fade = if c.attack >= 0.0 { if c.attack == 0.0 { 1.0 } else { d.smoothstep(age / c.attack) } } else if c.kind < 7 || c.kind >= 16 && c.kind <= 20 { 1.0 } else { d.smoothstep(age / (if c.kind == 8 { 300.0 } else { 7.0 })) }
-        let g = ctl.force * c.gain * fade * release * d.smoothstep(left / 26.0)
-        var y = d.Stereo {}
-        if layer != null {
-            let bank = perf.Bank { library: &layer.lib }
-            if st.age % 16 == 0 {
-                layer.plan.track_expression(0, 1, (c.hz - d.clamp(self.event.cues[i].hz, 0.0, 127.0) as i64 as f64) * 100.0, ctl.force, ctl.wear)
-            }
-            if (self.released && !c.stop && c.policy != 2 || left <= m.min(c.ms * 0.4, c.release)) && layer.plan.used > 0 {
-                layer.plan.key(bank, 0, 1, d.clamp(self.event.cues[i].hz, 0.0, 127.0) as i64, 0.0, false)
-            }
-            y = layer.plan.tick(bank, null, true)
-            st.age += 1
-        } else {
-            y = st.next(c, ctl.*, sr, self.samples[i])
-        }
-        let pan = c.pan * ctl.direction
-        let l = y.l * g * (1.0 - m.max(0.0, pan))
-        let r = y.r * g * (1.0 + m.min(0.0, pan))
-        self.paths.mix(i,effect,d.Stereo{l:l,r:r},c.send,&sum,&direct)
-    }
-    self.time += dt * ctl.speed
-    if self.released {
-        self.release_ms += dt
-    } else if !self.manual && self.time >= self.event.duration - dt*ctl.speed*1.0e-6 {
-        // Enter the tail at the same rounded sample used by total_frames,
-        // including a zero-length tail ending exactly on a block edge.
-        self.released = true
-    }
-    let chain = self.effect
-    if chain != null {
-        sum = chain.tick(sum, -1.0)
-    }
-    direct = self.paths.direct.tick(direct)
-    return d.Stereo { l: direct.l + sum.l, r: direct.r + sum.r }
 }
 
+// How loud a cue is at a frame, by everything; less than 0.0 if it is over. `c` is as it was written, and comes back as it is now.
+fn Player.now(self: *Player, i: i64, w: *Course, j: i64, c: *Cue) -> f64 {
+    let (st, ctl) = (&self.states[i], &w.ctl[j])
+    let age = st.age as f64 * 1000.0 / self.sr as f64
+    let left = if c.ms > 0.0 { c.ms - age } else { 1.0e12 }
+    let release = if !c.stop && j >= w.released && c.policy != 2 { if c.policy == 1 { 0.0 } else { 1.0 - w.release_ms[j] / c.release } } else { 1.0 }
+    if !st.active || left <= 0.0 || release <= 0.0 { return -1.0 }
+    if c.n > 0 { automate(c, age, d.clamp(w.time[j] / m.max(self.event.duration, 1.0), 0.0, 1.0), ctl.*) }
+    let fade = if c.attack >= 0.0 { if c.attack == 0.0 { 1.0 } else { d.smoothstep(age / c.attack) } } else if c.kind < 7 || c.kind >= 16 && c.kind <= 20 { 1.0 } else { d.smoothstep(age / (if c.kind == 8 { 300.0 } else { 7.0 })) }
+    return ctl.force * c.gain * fade * release * d.smoothstep(left / 26.0)
+}
+
+// The frame of the block where a cue starts, or its end if it does not.
+fn Player.first(self: *Player, i: i64, w: *Course, n: i64) -> i64 {
+    let (st, c) = (&self.states[i], &self.event.cues[i])
+    if st.started { return 0 }
+    if c.stop {
+        loop j in w.released..n { if w.release_ms[j] >= c.at { return j } }
+        return n
+    }
+    // An age means that its start was skipped: it is sounding, or releasing.
+    if st.age != 0 { return 0 }
+    loop j in 0..w.released { if w.time[j] >= c.at { return j } }
+    return n
+}
+
+fn Player.cue(self: *Player, i: i64, w: *Course, n: i64) {
+    let st = &self.states[i]
+    let written = &self.event.cues[i]
+    let first = self.first(i, w, n)
+    if first == n { return }
+    let sr = self.sr as f64
+    let layer = self.parts[i]
+    let key = d.clamp(written.hz, 0.0, 127.0) as i64
+    if !st.started {
+        self.begin(i)
+        if layer != null { layer.plan.key(perf.Bank { library: &layer.lib }, 0, 1, key, d.clamp(w.ctl[first].force, 0.001, 1.0), true) }
+    }
+    let b = &self.part
+    b.frames = n
+    b.clear()
+    let much = self.paths.send.row(0)
+    loop j in 0..n { much[j] = written.send as f32 }
+    if st.active {
+        let (l, r) = (b.row(0), b.row(1))
+        // An instrument plays a block at a time, and one more where its key goes up.
+        var (ready, from) = (first, first)
+        loop j in first..n {
+            var c = written.*
+            let g = self.now(i, w, j, &c)
+            if g < 0.0 {
+                st.active = false
+                break
+            }
+            much[j] = c.send as f32
+            var y = d.Stereo { }
+            if layer != null {
+                let bank = perf.Bank { library: &layer.lib }
+                if j == ready {
+                    let dt = 1000.0 / sr
+                    let end = if c.ms > 0.0 { c.ms - m.min(c.ms * 0.4, c.release) } else { 1.0e12 }
+                    var lift = if end < 1.0e12 { j + m.max(m.ceil((end - st.age as f64 * dt) / dt - 1.0e-9), 0.0) as i64 } else { n }
+                    if !c.stop && c.policy != 2 { lift = m.min(lift, m.max(w.released, j)) }
+                    layer.plan.track_expression(0, 1, (c.hz - key as f64) * 100.0, w.ctl[j].force, w.ctl[j].wear)
+                    if lift <= j && layer.plan.used > 0 { layer.plan.key(bank, 0, 1, key, 0.0, false) }
+                    ready = if lift <= j { n } else { m.min(lift, n) }
+                    from = j
+                    layer.plan.run(bank, ready - j, true)
+                }
+                y = d.Stereo { l: layer.plan.sum.rows[0][j - from] as f64, r: layer.plan.sum.rows[1][j - from] as f64 }
+                st.age += 1
+            } else { y = st.next(&c, w.ctl[j], sr, self.samples[i]) }
+            let pan = c.pan * w.ctl[j].direction
+            l[j] = (y.l * g * (1.0 - m.max(0.0, pan))) as f32
+            r[j] = (y.r * g * (1.0 + m.min(0.0, pan))) as f32
+        }
+    }
+    // A cue envelope closes the insert input. The return lives
+    // until the enclosing event reaches its declared tail.
+    self.paths.mix(i, self.effects[i], b)
+}
+
+fn Player.piece(self: *Player, most: i64) -> i64 {
+    if !self.selected { self.choose() }
+    let n = m.min(most, block.FRAMES - self.turned % block.FRAMES)
+    var w = Course { }
+    self.course(&w, n)
+    self.paths.begin(n)
+    loop i in 0..self.event.count {
+        if self.states[i].rejected || self.solo >= 0 && self.solo != i { continue }
+        self.cue(i, &w, n)
+    }
+    let out = &self.out
+    out.frames = n
+    out.clear()
+    out.add(&self.paths.sum, 1.0, 1.0)
+    let chain = self.effect
+    if chain != null { chain.run(out, null) }
+    self.paths.direct.run(&self.paths.dry)
+    out.add(&self.paths.dry, 1.0, 1.0)
+    self.turned += n
+    return n
+}
+
+/// Renders on, at most so many frames: how many there are is returned, and they are in `out`.
 // Advance the renderer once per trigger so sample zero remains sample zero.
 // The hosting source counts only audible frames, including the final drain.
-up fn Player.tick(self:*Player)->d.Stereo {
-    loop self.ahead < self.paths.latency {
-        let _ = self.step()
-        self.ahead += 1
+up fn Player.next(self: *Player, most: i64) -> i64 {
+    if self.ahead < self.paths.latency {
+        loop self.ahead < self.paths.latency { self.ahead += self.piece(self.paths.latency - self.ahead) }
+        self.turned = 0
     }
-    return self.step()
+    return self.piece(most)
+}
+
+/// One frame, for whoever goes frame by frame: many times dearer than blocks.
+up fn Player.tick(self: *Player) -> d.Stereo {
+    let _ = self.next(1)
+    return d.Stereo { l: self.out.rows[0][0] as f64, r: self.out.rows[1][0] as f64 }
 }
 
 up fn Player.finished(self:*Player)->bool {
@@ -1063,7 +1123,7 @@ up fn Player.skip(self: *Player, count: i64) {
     // a continuous filter history. Longer gaps invalidate the lines once.
     if self.ahead > 0 {
         if frames < self.ahead {
-            loop i in 0..frames {let _ = self.step()}
+            loop frames > 0 { frames -= self.piece(frames) }
             return
         }
         frames -= self.ahead
@@ -1107,9 +1167,9 @@ up fn Player.total_frames(self: *Player) -> i64 {
     return self.source_frame + m.ceil(left - 1.0e-6) as i64 + m.ceil(m.max(0.0,tail) - 1.0e-6) as i64
 }
 
-up fn Player.reset_to(self: *Player, frame: i64) -> void ! audio.AudioErr {
+up fn Player.reset_to(self: *Player, frame: i64) -> void ! block.Err {
     if frame != 0 {
-        return err(audio.AudioErr.InvalidArgs)
+        return err(block.Err.Refused)
     }
     self.source_frame = 0
     self.previous = [-1; 25]
@@ -1119,12 +1179,17 @@ up fn Player.reset_to(self: *Player, frame: i64) -> void ! audio.AudioErr {
 
 up fn Player.render_frames(self: *Player, out: ?^f32, n: i64, start: i64) {
     self.source_frame = start + n
-    loop i in 0..n {
-        let y = self.tick()
+    var at = 0
+    loop at < n {
+        let k = self.next(n - at)
         if out != null {
-            out[2 * i] = y.l as f32
-            out[2 * i + 1] = y.r as f32
+            let (l, r) = (self.out.look(0), self.out.look(1))
+            loop i in 0..k {
+                out[2 * (at + i)] = l[i]
+                out[2 * (at + i) + 1] = r[i]
+            }
         }
+        at += k
     }
 }
 
@@ -1176,13 +1241,21 @@ up fn Movement.begin(self: *Movement, p: *Player, record: bool) {
     p.trigger(p.event.seed)
 }
 
-up fn Movement.tick(self: *Movement, p: *Player) -> d.Stereo {
+/// Renders on as `Player.next` does, at most so many frames, and turns what was recorded.
+up fn Movement.next(self: *Movement, p: *Player, most: i64) -> i64 {
     loop self.playing && self.index < self.n && self.points[self.index].frame <= self.frame {
         let _ = p.set(self.points[self.index].value)
         self.index += 1
     }
-    self.frame += 1
-    return p.tick()
+    let n = p.next(if self.playing && self.index < self.n { m.min(most, self.points[self.index].frame - self.frame) } else { most })
+    self.frame += n
+    return n
+}
+
+/// One frame.
+up fn Movement.tick(self: *Movement, p: *Player) -> d.Stereo {
+    let _ = self.next(p, 1)
+    return d.Stereo { l: p.out.rows[0][0] as f64, r: p.out.rows[1][0] as f64 }
 }
 
 up fn Movement.seek(self: *Movement, p: *Player, frame: i64) -> bool {
@@ -1190,9 +1263,8 @@ up fn Movement.seek(self: *Movement, p: *Player, frame: i64) -> bool {
         return false
     }
     self.begin(p, false)
-    loop i in 0..frame {
-        let _ = self.tick(p)
-    }
+    var left = frame
+    loop left > 0 { left -= self.next(p, left) }
     return true
 }
 

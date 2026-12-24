@@ -1,0 +1,601 @@
+//! A voice that comes over a network, in packets that are late, twice, in the wrong order, or never there: made into one that
+//! goes on evenly. A `mixer.Source`.
+//!
+//!     let a = arrive.Arrive.new(alloc, decoder, arrive.Setup { })
+//!     let v = m.play_from(a, mixer.Play { bus: voices, unheard: mixer.Unheard.Never })
+//!     a.arrived(number, bytes, false, false)                  // from any thread, as they come
+//!
+//! It watches how unevenly packets come, and plays as little later as will do for all but three in a hundred. Has it more in
+//! store than that, it leaves out a period of the voice now and then, and has it less, it repeats one: nobody hears that. What
+//! is lost is made up for by the decoder, if it can, or by going on with the last period, ever more softly.
+//!
+//! Packets are numbered by time: each stands for `Setup.seconds`, and those that were not sent, as nobody spoke, count too.
+
+use std.atomic
+use std.math
+use std.mem
+use std.sync
+use std.time
+use kit.audio.block
+use kit.audio.mixer
+
+/// What makes sound out of packets. All of it is called by the thread that renders.
+up type Decoder = interface {
+    fn rate() -> i64
+    fn layout() -> block.Layout
+    /// Puts the sound of a packet into `rows`, which have room for as many frames as `Setup.seconds` is: false if it is broken.
+    fn decode(packet: []u8, rows: []^f32, frames: i64) -> bool
+    /// What was probably in the packet before `next`, which is lost: by what `next` tells about it. False if it does not.
+    fn before(next: []u8, rows: []^f32, frames: i64) -> bool
+    /// What probably came now, with nothing to go by. False if it leaves that to others.
+    fn lost(rows: []^f32, frames: i64) -> bool
+}
+
+up type Setup = {
+    /// For how long a packet lasts.
+    seconds: f64 = 0.02,
+    /// How late it may play at the most, whatever the network does, and at the least.
+    most: f64 = 0.5,
+    least: f64 = 0.0,
+}
+
+/// How it goes, over the last seconds.
+up type Quality = {
+    /// Which part of the packets never came, or too late.
+    lost: f32 = 0.0,
+    /// How many seconds lie between a packet's coming and its being heard, about.
+    delay: f64 = 0.0,
+    /// Which part of what was heard is made up.
+    made: f32 = 0.0,
+}
+
+// How many packets are kept, and how large one may be.
+let KEPT = 64
+let LARGE = 1500
+// Steps of 5 ms in which it is counted how late they come.
+let STEPS = 200
+
+type Slot = { number: i64, last: bool, long: i64, ns: i64, bytes: [LARGE]u8 }
+
+up type Arrive = {
+    alloc: mem.Allocator,
+    decoder: Decoder,
+    how: Setup,
+    rate: i64,
+    layout: block.Layout,
+    // Frames a packet.
+    each: i64,
+    slots: ^Slot,
+
+    // Those who bring packets, one at a time.
+    bringing: sync.Mutex,
+    came: i64,
+    earliest: [2]f64,
+    counted: i64,
+    steps: [STEPS]f32,
+    stale: i64,
+    // Between them and the one who plays.
+    next: i64,
+    newest: i64,
+    anew: i64,
+    goal: i64,
+
+    // The one who plays. What is decoded lies in `rows`, from `at` to `have`; what was heard last lies before `at`.
+    rows: [block.CHANNELS]^f32,
+    room: i64,
+    past: i64,
+    at: i64,
+    have: i64,
+    idle: bool,
+    // For how many frames it has been making up, and with which period.
+    making: i64,
+    period: i64,
+    // How much there is in store, about; and for how many frames the first packet waits, or how many packets ago it was bent.
+    store: f64,
+    since: i64,
+    peak: f32,
+    lost: f32,
+    made: f32,
+    shown: [3]i32,
+    speaks: i32,
+}
+
+/// As if nothing had come yet. No one may bring or play meanwhile.
+up fn Arrive.clear(a: *Arrive) {
+    loop i in 0..KEPT { (^a.slots[i] as *Slot).number = -1 }
+    a.came = 0
+    a.earliest = [1e300; 2]
+    a.counted = 0
+    a.steps = [0.0; STEPS]
+    a.stale = 0
+    a.next = -1
+    a.newest = -1
+    a.anew = -1
+    a.goal = 2 * a.each
+    loop c in 0..a.layout.channels { mem.zero_bytes(a.rows[c] as ^u8, a.room * 4) }
+    a.at = a.past
+    a.have = a.past
+    a.idle = true
+    a.making = 0
+    a.period = 0
+    a.store = 0.0
+    a.since = -1
+    a.peak = 0.0
+    a.lost = 0.0
+    a.made = 0.0
+    a.shown = [0; 3]
+    a.speaks = 0
+}
+up fn Arrive.new(alloc: mem.Allocator, decoder: Decoder, how: Setup) -> *Arrive {
+    let a = mem.create[Arrive](alloc)
+    mem.zero_bytes(a as ^u8, sizeof(Arrive))
+    a.alloc = alloc
+    a.decoder = decoder
+    a.how = how
+    a.rate = decoder.rate()
+    a.layout = decoder.layout()
+    a.each = math.max(math.round(how.seconds * a.rate as f64) as i64, 16)
+    a.slots = mem.alloc_array[Slot](alloc, KEPT)
+    a.bringing.init()
+    a.past = a.rate / 25
+    a.room = a.past + 2 * a.each + a.rate / 40
+    loop c in 0..a.layout.channels { a.rows[c] = mem.alloc_array[f32](alloc, a.room) }
+    a.clear()
+    return a
+}
+/// After its voice is over, and nobody brings packets any more. The decoder is the caller's.
+up fn Arrive.free(a: *Arrive) {
+    loop c in 0..a.layout.channels { mem.free_array[f32](a.alloc, a.rows[c], a.room) }
+    mem.free_array[Slot](a.alloc, a.slots, KEPT)
+    mem.destroy(a.alloc, a)
+}
+
+// ---------------------------------------------------------------------------
+// What comes
+
+/// `arrived`, for one who knows when it came.
+up fn Arrive.arrived_at(a: *Arrive, number: i64, packet: []u8, last: bool, held: bool, ns: i64) {
+    if number < 0 || packet.len == 0 || packet.len > LARGE { return }
+    a.bringing.lock()
+    defer a.bringing.unlock()
+    let next = atomic.load(&a.next, atomic.Order.Acquire)
+    if next >= 0 && (number < next || number >= next + KEPT) {
+        // Too late; or the other one began again somewhere else, and then all that comes is off.
+        a.stale += 1
+        if a.stale < 10 && number < next + KEPT { return }
+        a.stale = 0
+        a.earliest = [1e300; 2]
+        loop i in 0..KEPT { atomic.store(&(^a.slots[i] as *Slot).number, -1, atomic.Order.Release) }
+        a.newest = number - 1
+        atomic.store(&a.anew, number, atomic.Order.Release)
+    } else if number < next + KEPT / 2 { a.stale = 0 }
+    let s = ^a.slots[number % KEPT] as *Slot
+    if atomic.load(&s.number, atomic.Order.Acquire) == number { return }
+    atomic.store(&s.number, -1, atomic.Order.Release)
+    mem.copy_bytes(^s.bytes[0], packet.ptr, packet.len)
+    s.long = packet.len
+    s.last = last
+    s.ns = ns
+    atomic.store(&s.number, number, atomic.Order.Release)
+    if number > a.newest { atomic.store(&a.newest, number, atomic.Order.Release) }
+
+    if held { return }
+    // How late it is against the earliest of the last ten seconds, which goes with the drift of the two clocks.
+    let when = ns as f64 - number as f64 * a.how.seconds * 1e9
+    a.earliest[0] = math.min(a.earliest[0], when)
+    a.earliest[1] = math.min(a.earliest[1], when)
+    a.came += 1
+    if a.came % 250 == 0 {
+        a.earliest[0] = a.earliest[1]
+        a.earliest[1] = when
+    }
+    let step = math.clamp((when - a.earliest[0]) / 5e6, 0.0, (STEPS - 1) as f64) as i64
+    a.counted += 1
+    let new = math.max(1.0 / a.counted as f64, 0.004) as f32
+    loop i in 0..STEPS { a.steps[i] *= 1.0 - new }
+    a.steps[step] += new
+    var (sum, i) = (0.0 as f32, 0)
+    loop i < STEPS - 1 {
+        sum += a.steps[i]
+        if sum >= 0.97 { break }
+        i += 1
+    }
+    let goal = math.clamp((i + 1) as f64 * 0.005 + a.how.seconds, math.max(a.how.least, a.how.seconds), math.max(a.how.most, a.how.seconds))
+    atomic.store(&a.goal, (goal * a.rate as f64) as i64, atomic.Order.Relaxed)
+}
+/// A packet has come: its number, whether it is the last before the other falls silent, and whether it was sent later than its
+/// time, which then says nothing about the network: `talk` holds some back until it knows that somebody speaks. One that is
+/// there already or comes too late is left out. Any thread may say so.
+up fn Arrive.arrived(a: *Arrive, number: i64, packet: []u8, last: bool, held: bool) { a.arrived_at(number, packet, last, held, time.now_ns()) }
+/// Whether something is heard of the other just now: for a face that lights up. Any thread may ask.
+up fn Arrive.speaks(a: *Arrive) -> bool { return atomic.load(&a.speaks, atomic.Order.Relaxed) != 0 }
+/// How it goes. Any thread may ask.
+up fn Arrive.quality(a: *Arrive) -> Quality {
+    let part = fn(x: *i32) -> f32 { return atomic.load(x, atomic.Order.Relaxed) as f32 * 1e-6 }
+    return Quality { lost: part(&a.shown[0]), delay: part(&a.shown[1]) as f64, made: part(&a.shown[2]) }
+}
+
+// ---------------------------------------------------------------------------
+// What is heard
+
+fn Arrive.slot(a: *Arrive, number: i64) -> ?*Slot {
+    let s = ^a.slots[number % KEPT] as *Slot
+    return if atomic.load(&s.number, atomic.Order.Acquire) == number { s } else { null }
+}
+
+// By how many frames the last sound before `end` repeats itself, and how well, from 0 to 1.
+fn Arrive.repeats(a: *Arrive, end: i64, least: i64, most: i64, long: i64) -> (i64, f32) {
+    let (row, hop) = (a.rows[0], math.max(a.rate / 8000, 1))
+    var (best, at) = (-1.0 as f32, least)
+    let try_ = fn(row: ^f32, end: i64, long: i64, lag: i64, hop: i64) -> f32 {
+        var (xy, xx, yy) = (0.0 as f32, 1e-9 as f32, 1e-9 as f32)
+        var i = end - long
+        loop i < end {
+            let (x, y) = (row[i], row[i - lag])
+            xy += x * y
+            xx += x * x
+            yy += y * y
+            i += hop
+        }
+        return xy / math.sqrt(xx * yy)
+    }
+    var lag = least
+    loop lag <= most {
+        let x = try_(row, end, long, lag, hop)
+        if x > best + 0.002 {
+            best = x
+            at = lag
+        }
+        lag += hop
+    }
+    // To the frame.
+    let around = at
+    loop k in math.max(around - hop + 1, least)..math.min(around + hop, most + 1) {
+        let x = try_(row, end, long, k, 1)
+        if x > best {
+            best = x
+            at = k
+        }
+    }
+    return (at, math.clamp(best, 0.0, 1.0))
+}
+
+// `n` frames that go on with the last period, softer and softer.
+fn Arrive.go_on(a: *Arrive, n: i64) {
+    let fade = a.rate as f64 * 0.09
+    if a.making == 0 {
+        let (period, sure) = a.repeats(a.have, a.rate / 400, a.rate / 66, a.rate / 100)
+        // Without a pitch a longer stretch is repeated, or it would get one.
+        a.period = if sure > 0.5 { period } else { a.rate / 66 }
+    }
+    loop c in 0..a.layout.channels {
+        let row = a.rows[c]
+        loop i in 0..n {
+            let (was, now) = (1.0 - math.max((a.making + i - 1) as f64 / fade - 0.1, 0.0), 1.0 - math.max((a.making + i) as f64 / fade - 0.1, 0.0))
+            row[a.have + i] = if now <= 0.0 { 0.0 } else { row[a.have + i - a.period] * (now / was) as f32 }
+        }
+    }
+    a.have += n
+    a.making += n
+}
+// What comes after something that was made up begins at `from`: from the one over to the other.
+fn Arrive.join(a: *Arrive, from: i64) {
+    if a.making == 0 { return }
+    let n = a.rate / 200
+    let gone = 1.0 - math.max(a.making as f64 / (a.rate as f64 * 0.09) - 0.1, 0.0)
+    a.making = 0
+    if gone <= 0.0 {
+        loop c in 0..a.layout.channels { loop i in 0..n { a.rows[c][from + i] *= (i as f32 + 0.5) / n as f32 } }
+        return
+    }
+    loop c in 0..a.layout.channels {
+        let row = a.rows[c]
+        // The period that would have come, from before `from`, where nothing has been changed yet.
+        loop i in 0..n {
+            let t = (i as f32 + 0.5) / n as f32
+            row[from + i] = row[from + i] * t + row[from + i % a.period - a.period] * (1.0 - t)
+        }
+    }
+}
+
+// Leaves out a period of what is still to be heard, or puts one in, if that will not be heard: whether it did.
+fn Arrive.bend(a: *Arrive, shorter: bool) -> bool {
+    let (from, n) = (a.at, a.have - a.at)
+    let (least, most) = (a.rate / 400, math.min(a.rate / 80, n / 2 - a.rate / 400))
+    if most <= least { return false }
+    // How alike the first frames are to those a period later.
+    let long = math.min(a.rate / 200, n - most)
+    let (lag, sure) = a.repeats(from + most + long, least, most, long)
+    let quiet = block.peak(a.rows[0][from..a.have]) < 0.003
+    if sure < 0.85 && !quiet { return false }
+    let over = math.min(lag, n - lag)
+    loop c in 0..a.layout.channels {
+        let row = a.rows[c]
+        if shorter {
+            loop i in 0..over {
+                let t = (i as f32 + 0.5) / over as f32
+                row[from + i] = row[from + i] * (1.0 - t) + row[from + lag + i] * t
+            }
+            mem.move_bytes(^row[from + over] as ^u8, ^row[from + over + lag] as ^u8, (n - over - lag) * 4)
+        } else {
+            mem.move_bytes(^row[from + lag] as ^u8, ^row[from] as ^u8, n * 4)
+            // After the first period what follows is again its beginning: from what comes after it over to that.
+            loop i in 0..over {
+                let t = (i as f32 + 0.5) / over as f32
+                row[from + lag + i] = row[from + 2 * lag + i] * (1.0 - t) + row[from + lag + i] * t
+            }
+        }
+    }
+    a.have += if shorter { -lag } else { lag }
+    return true
+}
+
+// Sees to it that there is more to be heard: false if there is nothing to say.
+fn Arrive.more(a: *Arrive) -> bool {
+    // What was heard last stays before what comes.
+    let keep = a.past
+    let from = a.at - keep
+    if from > 0 {
+        loop c in 0..a.layout.channels { mem.move_bytes(a.rows[c] as ^u8, ^a.rows[c][from] as ^u8, (a.have - from) * 4) }
+        a.at -= from
+        a.have -= from
+    }
+    let anew = atomic.exchange(&a.anew, -1, atomic.Order.AcqRel)
+    if anew >= 0 {
+        atomic.store(&a.next, anew, atomic.Order.Release)
+        a.idle = true
+        a.since = -1
+    }
+    let newest = atomic.load(&a.newest, atomic.Order.Acquire)
+    let goal = atomic.load(&a.goal, atomic.Order.Relaxed)
+    var next = a.next
+    if a.idle {
+        if newest < math.max(next, 0) { return false }
+        // Somebody begins to speak: that waits for as long as others may be late.
+        if next < 0 || newest - next >= KEPT { next = math.max(newest - KEPT + 1, 0) }
+        loop next < newest && a.slot(next) == null { next += 1 }
+        if a.slot(next) == null { return false }
+        // From now on it is counted how long that waits.
+        a.since = math.max(a.since, 0)
+        if a.since < goal - a.each && (newest - next + 1) * a.each < goal { return false }
+        a.idle = false
+        a.since = 0
+        a.store = goal as f64
+    }
+    var rows = a.rows
+    loop c in 0..a.layout.channels { rows[c] = ^a.rows[c][a.have] }
+    let to = rows[0..a.layout.channels]
+    let s = a.slot(next)
+    let start = a.have
+    var gone: f32 = 0.0
+    if s != null {
+        if a.decoder.decode(s.bytes[0..s.long], to, a.each) {
+            a.have += a.each
+            a.join(start)
+        } else { a.go_on(a.each) }
+        if s.last { a.idle = true }
+    } else if newest > next {
+        // The next ones are there, and it is not: it is lost.
+        gone = 1.0
+        let after = a.slot(next + 1)
+        if after != null && a.decoder.before(after.bytes[0..after.long], to, a.each) {
+            a.have += a.each
+            a.join(start)
+        } else if a.decoder.lost(to, a.each) { a.have += a.each } else { a.go_on(a.each) }
+        a.made += 0.02 * (1.0 - a.made)
+    } else {
+        // It is not there yet. Nothing comes any more, perhaps.
+        if a.making as f64 > a.rate as f64 * 0.1 {
+            a.idle = true
+            a.since = -1
+            return false
+        }
+        a.go_on(a.each / 2)
+        a.made += 0.02 * (1.0 - a.made)
+        return true
+    }
+    a.lost += 0.01 * (gone - a.lost)
+    if a.making == 0 { a.made *= 0.98 }
+    atomic.store(&a.next, next + 1, atomic.Order.Release)
+
+    // How much there is in store: too much of it is played off, and too little made more.
+    let store = (newest - next) * a.each + a.have - a.at
+    a.store += (store as f64 - a.store) * 0.1
+    a.since += 1
+    if a.idle { a.since = -1 }
+    if a.making == 0 && a.since >= 2 {
+        let far = a.store - goal as f64
+        let much = a.each as f64
+        if (far > much * 0.4 && store > goal) || far > 4.0 * much {
+            let was = a.have
+            if a.bend(true) {
+                a.store -= (was - a.have) as f64
+                a.since = if far > 4.0 * much { 1 } else { 0 }
+            }
+        } else if far < -much * 0.75 {
+            let was = a.have
+            if a.bend(false) {
+                a.store += (a.have - was) as f64
+                a.since = 0
+            }
+        }
+    }
+    atomic.store(&a.shown[0], (a.lost * 1e6) as i32, atomic.Order.Relaxed)
+    atomic.store(&a.shown[1], (a.store / a.rate as f64 * 1e6) as i32, atomic.Order.Relaxed)
+    atomic.store(&a.shown[2], (a.made * 1e6) as i32, atomic.Order.Relaxed)
+    return true
+}
+
+fn Arrive.next_ones(a: *Arrive) -> bool {
+    let some = a.more()
+    atomic.store(&a.speaks, if some { 1 } else { 0 }, atomic.Order.Relaxed)
+    return some
+}
+
+up fn Arrive.rate(a: *Arrive) -> i64 { return a.decoder.rate() }
+up fn Arrive.layout(a: *Arrive) -> block.Layout { return a.layout }
+/// It never ends: while nobody speaks it is silent.
+up fn Arrive.fill(a: *Arrive, rows: []^f32, frames: i64) -> i64 {
+    var i = 0
+    loop i < frames {
+        if a.at == a.have && !a.next_ones() {
+            loop c in 0..rows.len { mem.zero_bytes(^rows[c][i] as ^u8, (frames - i) * 4) }
+            if a.since >= 0 { a.since += frames - i }
+            a.peak = 0.0
+            return frames
+        }
+        let n = math.min(frames - i, a.have - a.at)
+        loop c in 0..rows.len { mem.copy_bytes(^rows[c][i] as ^u8, ^a.rows[c][a.at] as ^u8, n * 4) }
+        a.peak = block.peak(a.rows[0][a.at..a.at + n])
+        a.at += n
+        i += n
+    }
+    return frames
+}
+/// Unheard it goes on all the same: decoders go by what came before.
+up fn Arrive.skip(a: *Arrive, frames: i64) -> i64 {
+    var left = frames
+    loop left > 0 {
+        if a.at == a.have && !a.next_ones() {
+            if a.since >= 0 { a.since += left }
+            return frames
+        }
+        let n = math.min(left, a.have - a.at)
+        a.at += n
+        left -= n
+    }
+    return frames
+}
+up fn Arrive.loud(a: *Arrive) -> f32 { return a.peak }
+/// It cannot go elsewhere.
+up fn Arrive.tape(a: *Arrive) -> ?mixer.Tape { return null }
+
+// ---------------------------------------------------------------------------
+// Tests
+
+// Samples of 16 bits, as they are.
+test type Plain = { broken: i64 }
+test fn Plain.rate(p: *Plain) -> i64 { return 16000 }
+test fn Plain.layout(p: *Plain) -> block.Layout { return block.MONO }
+test fn Plain.decode(p: *Plain, packet: []u8, rows: []^f32, frames: i64) -> bool {
+    if packet.len != frames * 2 { return false }
+    loop i in 0..frames { rows[0][i] = (packet[2 * i] as i32 | (packet[2 * i + 1] as i8 as i32 << 8)) as f32 / 32768.0 }
+    return true
+}
+test fn Plain.before(p: *Plain, next: []u8, rows: []^f32, frames: i64) -> bool { return false }
+test fn Plain.lost(p: *Plain, rows: []^f32, frames: i64) -> bool { return false }
+
+// A vowel at 140 Hz that wavers a little.
+test fn said(i: i64) -> f64 {
+    let t = i as f64 / 16000.0
+    let at = math.TAU * (140.0 * t + 1.5 * math.sin(t * 5.0))
+    return 0.2 * (math.sin(at) + 0.6 * math.sin(2.0 * at + 1.0) + 0.5 * math.sin(3.0 * at) + 0.3 * math.sin(5.0 * at))
+}
+test fn send(a: *Arrive, number: i64, last: bool, ns: i64) {
+    var bytes: [640]u8 = [0; 640]
+    loop i in 0..320 {
+        let x = math.round(said(number * 320 + i) * 32767.0) as i32
+        bytes[2 * i] = (x & 255) as u8
+        bytes[2 * i + 1] = (x >> 8 & 255) as u8
+    }
+    a.arrived_at(number, bytes[..], last, false, ns)
+}
+// Runs a network: when packet `n` comes, or -1 for never; and gives all that is heard.
+test fn play(a: *Arrive, packets: i64, blocks: i64, last: fn(i64) -> bool, comes: fn(i64) -> i64) -> []f32 {
+    let out = mem.alloc_array[f32](&mem.heap, blocks * 128)[0..blocks * 128]
+    let sent = mem.alloc_array[bool](&mem.heap, packets)
+    defer mem.free_array[bool](&mem.heap, sent, packets)
+    loop i in 0..packets { sent[i] = false }
+    loop at in 0..blocks {
+        let now = at * 8000000
+        loop n in math.max(now / 20000000 - 60, 0)..math.min(now / 20000000 + 1, packets) {
+            let when = comes(n)
+            if when < 0 || when > now || sent[n] { continue }
+            sent[n] = true
+            send(a, n, last(n), when)
+            // Some come twice.
+            if n % 41 == 0 { send(a, n, last(n), when) }
+        }
+        let rows = [^out[at * 128]]
+        assert(a.fill(rows[..], 128) == 128)
+    }
+    return out
+}
+test fn chance(n: i64) -> i64 {
+    var x = (n + 77) as u64 *% 0x9E3779B97F4A7C15
+    x = (x ^ x >> 29) *% 0xBF58476D1CE4E5B9
+    return (x >> 34) as i64
+}
+test fn steepest(x: []f32) -> f32 {
+    var most: f32 = 0.0
+    loop i in 1..x.len { most = math.max(most, math.abs(x[i] - x[i - 1])) }
+    return most
+}
+
+test "even packets come out as they went in" {
+    var p = Plain { broken: 0 }
+    let a = Arrive.new(&mem.heap, &p, Setup { })
+    defer a.free()
+    let out = play(a, 200, 400, fn(n: i64) -> bool { return n == 99 }, fn(n: i64) -> i64 { return n * 20000000 + 40000000 })
+    defer mem.free_array[f32](&mem.heap, out.ptr, out.len)
+    // Where the first packet begins.
+    var at = 0
+    loop out[at] == 0.0 { at += 1 }
+    let late = (at as f64 / 16000.0) - 0.04
+    assert(late >= 0.0 && late < 0.045)
+    loop i in 0..100 * 320 { assert(math.abs(out[at + i] as f64 - said(i)) < 0.0001) }
+    let q = a.quality()
+    assert(q.lost == 0.0 && q.made < 0.001 && q.delay < 0.05)
+}
+
+test "late, twice, out of order and lost: it goes on evenly, and no later than need be" {
+    var p = Plain { broken: 0 }
+    let a = Arrive.new(&mem.heap, &p, Setup { })
+    defer a.free()
+    // For ten seconds each comes from 0 to 45 ms late, and one in forty never; then for ten all come in time.
+    let out = play(a, 1000, 2500, fn(n: i64) -> bool { return false }, fn(n: i64) -> i64 {
+        if n < 500 && chance(n) % 40 == 0 { return -1 }
+        return n * 20000000 + 40000000 + (if n < 500 { chance(n * 3) % 45000000 } else { 0 })
+    })
+    defer mem.free_array[f32](&mem.heap, out.ptr, out.len)
+    var whole: [16000]f32 = [0.0; 16000]
+    loop i in 0..16000 { whole[i] = said(i) as f32 }
+    // No click anywhere, and no hole: in 20 ms there is always about as much as there should be.
+    let most = steepest(whole[..])
+    assert(steepest(out[4000..out.len]) < most * 1.5)
+    var least = 1e9
+    loop k in 25..out.len / 160 - 2 {
+        var sum = 0.0
+        loop i in 0..320 { sum += out[k * 160 + i] as f64 * out[k * 160 + i] as f64 / 320.0 }
+        least = math.min(least, math.sqrt(sum))
+    }
+    assert(least > 0.1)
+    let q = a.quality()
+    assert(q.delay < 0.06 && q.lost < 0.01)
+}
+
+test "a network that stands still is waited for, and caught up with; and one that begins anew is followed" {
+    var p = Plain { broken: 0 }
+    let a = Arrive.new(&mem.heap, &p, Setup { })
+    defer a.free()
+    // In the fourth second nothing comes for 300 ms, and then all at once.
+    let out = play(a, 600, 1500, fn(n: i64) -> bool { return false }, fn(n: i64) -> i64 {
+        let when = n * 20000000 + 40000000
+        return if when > 4000000000 && when < 4300000000 { 4300000000 } else { when }
+    })
+    defer mem.free_array[f32](&mem.heap, out.ptr, out.len)
+    // Then it was silent for a while, and seven seconds later it is nearly as soon as before.
+    assert(block.peak(out[4200 * 16..4280 * 16]) < 0.01 && block.peak(out[4400 * 16..4500 * 16]) > 0.2 && a.quality().delay < 0.08)
+    // Its other end was started again, and counts from another number.
+    var out_: [128]f32 = [0.0; 128]
+    let rows = [^out_[0]]
+    var heard = 0
+    loop n in 0..100 {
+        send(a, 5000 + n, false, 20000000000 + n * 20000000)
+        loop k in 0..(n + 1) * 5 / 2 - n * 5 / 2 {
+            let _ = a.fill(rows[..], 128)
+            if n > 60 && block.peak(out_[..]) > 0.1 { heard += 1 }
+        }
+    }
+    assert(heard > 80)
+}

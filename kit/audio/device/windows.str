@@ -1,0 +1,917 @@
+//! Windows' sound devices, by WASAPI, as a `device.Machine`: what `speakers` and `microphone` use unless told otherwise.
+//!
+//!     let w = try windows.new(alloc)
+//!     let has = try w.open(&device.Open { place: device.Place.Speakers("") })
+//!     try w.start()
+//!     loop w.wait(100) != device.Woke.Called { ... w.room() ... w.give(n) ... w.given(n, false) ... }
+//!
+//! Whoever wants the device and no mixer uses this. It needs Windows 10. One thread opens, runs and closes; Windows' own
+//! objects want that.
+//!
+//! **COM without ado.** The process is told to keep COM's room for many threads for as long as a `Windows` lives, so no thread
+//! that calls this has to have set COM up, and one that has set it up its own way may call it as well.
+
+use std.atomic
+use std.math
+use std.mem
+use std.sync
+use std.time
+use std.utf8
+use kit.audio.block
+use kit.audio.device
+
+extern "combase.dll" fn CoIncrementMTAUsage(cookie: *?*u8) -> i32
+extern "combase.dll" fn CoDecrementMTAUsage(cookie: ?*u8) -> i32
+extern "ole32.dll" fn CoCreateInstance(what: *Guid, outer: ?*u8, where_: u32, as_what: *Guid, out: *?*u8) -> i32
+extern "ole32.dll" fn CoTaskMemFree(p: ?^u8)
+extern "ole32.dll" fn PropVariantClear(p: *Property) -> i32
+extern "mmdevapi.dll" fn ActivateAudioInterfaceAsync(path: ^u16, as_what: *Guid, how: ?*Property, done: *u8, out: *?*u8) -> i32
+extern "kernel32.dll" fn CreateEventA(attrs: ?*u8, manual: i32, initial: i32, name: ?^u8) -> ?*u8
+extern "kernel32.dll" fn SetEvent(h: ?*u8) -> i32
+extern "kernel32.dll" fn ResetEvent(h: ?*u8) -> i32
+extern "kernel32.dll" fn WaitForMultipleObjects(n: u32, handles: ^?*u8, all: i32, ms: u32) -> u32
+extern "kernel32.dll" fn CloseHandle(h: ?*u8) -> i32
+extern "avrt.dll" fn AvSetMmThreadCharacteristicsA(task: ^u8, index: *u32) -> ?*u8
+extern "avrt.dll" fn AvRevertMmThreadCharacteristics(h: ?*u8) -> i32
+
+// ---------------------------------------------------------------------------
+// Windows' interfaces: each object begins with where its table of functions is
+
+/// What Windows calls a kind of object by. This, `Any`, `release`, `need`, `Wave` and the last few methods of `Windows` are for
+/// `device.spatial`, which goes to the same devices by another door.
+up type Guid = { a: u32, b: u16, c: u16, d: [8]u8 }
+type Key = { of: Guid, id: u32 }
+
+let FINDER_CLASS = Guid { a: 0xBCDE0395, b: 0xE52F, c: 0x467C, d: [0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E] }
+let FINDER = Guid { a: 0xA95664D2, b: 0x9614, c: 0x4F35, d: [0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6] }
+let CLIENT = Guid { a: 0x1CB9AD4C, b: 0xDBFA, c: 0x4C32, d: [0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2] }
+let CLIENT3 = Guid { a: 0x7ED4EE07, b: 0x8E67, c: 0x4CD4, d: [0x8C, 0x1A, 0x2B, 0x7A, 0x59, 0x87, 0xAD, 0x42] }
+let RENDER = Guid { a: 0xF294ACFC, b: 0x3146, c: 0x4483, d: [0xA7, 0xBF, 0xAD, 0xDC, 0xA7, 0xC2, 0x60, 0xE2] }
+let CAPTURE = Guid { a: 0xC8ADBD64, b: 0xE71E, c: 0x48A0, d: [0xA4, 0xDE, 0x18, 0x5C, 0x39, 0x5C, 0xD3, 0x17] }
+up let CLOCK = Guid { a: 0xCD63314F, b: 0x3FBA, c: 0x4A1B, d: [0x81, 0x2C, 0xEF, 0x96, 0x35, 0x87, 0x28, 0xE7] }
+/// The door for speakers overhead, see `device.spatial`.
+up let SPATIAL = Guid { a: 0xBBF8E066, b: 0xAAAA, c: 0x49BE, d: [0x9A, 0x4D, 0xFD, 0x2A, 0x85, 0x8E, 0xA2, 0x7F] }
+let UNKNOWN = Guid { a: 0, b: 0, c: 0, d: [0xC0, 0, 0, 0, 0, 0, 0, 0x46] }
+let AGILE = Guid { a: 0x94EA2B94, b: 0xE9CC, c: 0x49E0, d: [0xC0, 0xFF, 0xEE, 0x64, 0xCA, 0x8F, 0x5B, 0x90] }
+let WATCHER = Guid { a: 0x7991EEC9, b: 0x7E89, c: 0x4D85, d: [0x83, 0x90, 0x6C, 0x70, 0x3C, 0xEC, 0x60, 0xC0] }
+let DONE = Guid { a: 0x41D949AB, b: 0x9862, c: 0x444A, d: [0x80, 0xF6, 0xC2, 0x61, 0x33, 0x4D, 0xA5, 0xEB] }
+let WHOLE = Guid { a: 1, b: 0, c: 0x10, d: [0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71] }
+let FLOAT = Guid { a: 3, b: 0, c: 0x10, d: [0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71] }
+
+let NAME = Key { of: Guid { a: 0xA45C254E, b: 0xDF1C, c: 0x4EFD, d: [0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0] }, id: 14 }
+let SHAPE = Key { of: Guid { a: 0x1DA5D803, b: 0xD492, c: 0x4EDD, d: [0x8C, 0x23, 0xE0, 0xC0, 0xFF, 0xEE, 0x7F, 0x0E] }, id: 0 }
+let FORMAT = Key { of: Guid { a: 0xF19F064D, b: 0x082C, c: 0x4E27, d: [0xBC, 0x73, 0x68, 0x82, 0xA1, 0xBB, 0x8E, 0x4C] }, id: 0 }
+
+// A value of a device, as Windows gives it: what kind, and then the value, or how long it is and where.
+type Property = { kind: u16, none: [3]u16, a: u64, b: ?^u8 }
+let TEXT: u16 = 31
+let NUMBER: u16 = 19
+let BYTES: u16 = 65
+
+up type AnyDoes = {
+    ask: extern com fn(*u8, *Guid, *?*u8) -> i32,
+    keep: extern com fn(*u8) -> u32,
+    release: extern com fn(*u8) -> u32,
+}
+up type Any = { does: *AnyDoes }
+
+type FinderDoes = {
+    any: AnyDoes,
+    all: extern com fn(*u8, i32, u32, *?*Several) -> i32,
+    usual: extern com fn(*u8, i32, i32, *?*Endpoint) -> i32,
+    get: extern com fn(*u8, ^u16, *?*Endpoint) -> i32,
+    watch: extern com fn(*u8, *u8) -> i32,
+    unwatch: extern com fn(*u8, *u8) -> i32,
+}
+type Finder = { does: *FinderDoes }
+type SeveralDoes = {
+    any: AnyDoes,
+    count: extern com fn(*u8, *u32) -> i32,
+    item: extern com fn(*u8, u32, *?*Endpoint) -> i32,
+}
+type Several = { does: *SeveralDoes }
+type EndpointDoes = {
+    any: AnyDoes,
+    activate: extern com fn(*u8, *Guid, u32, ?*u8, *?*u8) -> i32,
+    properties: extern com fn(*u8, u32, *?*Store) -> i32,
+    id: extern com fn(*u8, *?^u16) -> i32,
+    state: extern com fn(*u8, *u32) -> i32,
+}
+type Endpoint = { does: *EndpointDoes }
+type StoreDoes = {
+    any: AnyDoes,
+    count: extern com fn(*u8, *u32) -> i32,
+    at: extern com fn(*u8, u32, *Key) -> i32,
+    get: extern com fn(*u8, *Key, *Property) -> i32,
+}
+type Store = { does: *StoreDoes }
+// `IAudioClient` up to `clock`, `IAudioClient2` up to `limits`, and `IAudioClient3`.
+type ClientDoes = {
+    any: AnyDoes,
+    initialize: extern com fn(*u8, i32, u32, i64, i64, *Wave, ?*u8) -> i32,
+    room: extern com fn(*u8, *u32) -> i32,
+    latency: extern com fn(*u8, *i64) -> i32,
+    queued: extern com fn(*u8, *u32) -> i32,
+    fits: extern com fn(*u8, i32, *Wave, ?*?*u8) -> i32,
+    mixes: extern com fn(*u8, *?^u8) -> i32,
+    period: extern com fn(*u8, *i64, *i64) -> i32,
+    start: extern com fn(*u8) -> i32,
+    stop: extern com fn(*u8) -> i32,
+    reset: extern com fn(*u8) -> i32,
+    event: extern com fn(*u8, ?*u8) -> i32,
+    service: extern com fn(*u8, *Guid, *?*u8) -> i32,
+    offload: extern com fn(*u8, i32, *i32) -> i32,
+    tell: extern com fn(*u8, *Say) -> i32,
+    limits: extern com fn(*u8, *Wave, i32, *i64, *i64) -> i32,
+    turns: extern com fn(*u8, *Wave, *u32, *u32, *u32, *u32) -> i32,
+    turn_now: extern com fn(*u8, *?^u8, *u32) -> i32,
+    share: extern com fn(*u8, u32, u32, *Wave, ?*u8) -> i32,
+}
+type Client = { does: *ClientDoes }
+type Say = { bytes: u32, offload: i32, what: i32, options: u32 }
+type RenderDoes = {
+    any: AnyDoes,
+    give: extern com fn(*u8, u32, *?^u8) -> i32,
+    given: extern com fn(*u8, u32, u32) -> i32,
+}
+type Render = { does: *RenderDoes }
+type CaptureDoes = {
+    any: AnyDoes,
+    take: extern com fn(*u8, *?^u8, *u32, *u32, ?*u64, *u64) -> i32,
+    taken: extern com fn(*u8, u32) -> i32,
+}
+type Capture = { does: *CaptureDoes }
+type ClockDoes = {
+    any: AnyDoes,
+    rate: extern com fn(*u8, *u64) -> i32,
+    at: extern com fn(*u8, *u64, *u64) -> i32,
+}
+type Clock = { does: *ClockDoes }
+// What comes of asking for a program's sound.
+type AskedDoes = { any: AnyDoes, result: extern com fn(*u8, *i32, *?*u8) -> i32 }
+type Asked = { does: *AskedDoes }
+
+up fn release(p: ?*u8) {
+    if p == null { return }
+    let _ = (p as *Any).does.release(p)
+}
+fn same(a: *Guid, b: *Guid) -> bool { return a.* == b.* }
+
+// How sound lies in memory, as Windows says it.
+up type Wave = packed {
+    tag: u16,
+    channels: u16,
+    rate: u32,
+    a_second: u32,
+    a_frame: u16,
+    bits: u16,
+    more: u16,
+    valid: u16,
+    mask: u32,
+    sub: Guid,
+}
+let EXTENSIBLE: u16 = 0xFFFE
+
+up fn Wave.of(rate: i64, layout: block.Layout, numbers: device.Numbers, bits: i64) -> Wave {
+    let wide = numbers.bytes()
+    let frame = wide * layout.channels
+    return Wave {
+        tag: EXTENSIBLE, channels: layout.channels as u16, rate: rate as u32, a_second: (rate * frame) as u32, a_frame: frame as u16,
+        bits: (wide * 8) as u16, more: 22, valid: bits as u16, mask: layout.mask, sub: if numbers == device.Numbers.Float { FLOAT } else { WHOLE },
+    }
+}
+// One that Windows gave, which may be of the older and shorter kind.
+fn Wave.read(p: ^u8, bytes: i64) -> Wave {
+    var w = Wave.of(0, block.MONO, device.Numbers.Float, 32)
+    let short = (p as *Wave).tag != EXTENSIBLE
+    mem.copy_bytes((&w) as ^u8, p, math.min(if short { 16 } else { 40 }, bytes))
+    if short {
+        w.sub = if w.tag == 3 { FLOAT } else { WHOLE }
+        w.valid = w.bits
+        w.mask = block.Layout.of(w.channels as i64).mask
+    }
+    return w
+}
+// Without speakers, those that are usual for so many; more channels than speakers are of no speaker.
+fn Wave.layout(w: *Wave) -> block.Layout {
+    let n = w.channels as i64
+    if w.mask == 0 { return block.Layout.of(n) }
+    return block.Layout { channels: n, mask: w.mask }
+}
+fn Wave.numbers(w: *Wave) -> ?device.Numbers {
+    let sub = w.sub
+    if sub == FLOAT { return if w.bits == 32 { device.Numbers.Float } else { null } }
+    if sub != WHOLE { return null }
+    return match w.bits { 16 => device.Numbers.Short, 24 => device.Numbers.Three, 32 => device.Numbers.Whole, _ => null }
+}
+
+// Windows' codes for what went wrong.
+fn code(hr: i32) -> u32 { return hr as u32 }
+let NOT_FOUND: u32 = 0x80070490
+let GONE: u32 = 0x88890004
+let NOT_ALIGNED: u32 = 0x88890019
+let PENDING: u32 = 0x8889000B
+let TOO_LARGE: u32 = 0x88890006
+
+fn why(hr: i32) -> block.Err {
+    return match code(hr) {
+        NOT_FOUND => block.Err.NoDevice
+        0x80070002 => block.Err.NotFound
+        0x80070005 => block.Err.Denied
+        0x8007000E => block.Err.NoRoom
+        0x80070057 => block.Err.Refused
+        GONE => block.Err.DeviceLost
+        0x88890026 => block.Err.DeviceLost
+        0x88890100 => block.Err.DeviceLost
+        0x88890102 => block.Err.DeviceLost
+        0x88890107 => block.Err.Unsupported
+        0x88890010 => block.Err.NoDevice
+        0x8889000A => block.Err.Busy
+        0x88890008 => block.Err.Unsupported
+        0x8889000E => block.Err.Unsupported
+        0x80004001 => block.Err.Unsupported
+        _ => block.Err.Failed
+    }
+}
+// What a call gave by a pointer: there, if it went well.
+fn got[T](p: ?*T) -> *T ! block.Err { return if p != null { ok(p) } else { err(block.Err.Failed) } }
+up fn need(hr: i32) -> void ! block.Err { return if hr < 0 { err(why(hr)) } else { ok() } }
+
+// ---------------------------------------------------------------------------
+// The object
+
+// What Windows calls when devices change, from threads of its own.
+type WatchDoes = {
+    any: AnyDoes,
+    state: extern com fn(*u8, ^u16, u32) -> i32,
+    added: extern com fn(*u8, ^u16) -> i32,
+    removed: extern com fn(*u8, ^u16) -> i32,
+    usual: extern com fn(*u8, i32, i32, ?^u16) -> i32,
+    property: extern com fn(*u8, ^u16, Key) -> i32,
+}
+
+// An id is some sixty letters.
+let ID = 256
+let LOST: i32 = 1
+let USUAL: i32 = 2
+let ANY: i32 = 4
+
+up type Windows = {
+    // Windows knows this object by its first field.
+    does: *WatchDoes,
+    table: WatchDoes,
+    alloc: mem.Allocator,
+    cookie: ?*u8,
+    finder: ?*Finder,
+    // Which device is open, by its id, for the threads that tell of changes.
+    lock: sync.Mutex,
+    id: [ID]u16,
+    way: i32,
+    role: i32,
+    said: i32,
+    // Set when somebody calls, and when frames are due.
+    called: ?*u8,
+    due: ?*u8,
+    client: ?*Client,
+    render: ?*Render,
+    capture: ?*Capture,
+    clock: ?*Clock,
+    clock_rate: u64,
+    rank: ?*u8,
+    has: device.Opened,
+    // How many frames are to lie ready at most.
+    ahead: i64,
+    alone: bool,
+    // Alone, the whole of its room is given at each turn: whether it is time.
+    turn: bool,
+    // Only what others play makes frames come, so there is not always an event to wait for.
+    listens: bool,
+    running: bool,
+}
+
+fn Windows.tell(w: *Windows, bits: i32) {
+    let _ = atomic.fetch_or(&w.said, bits, atomic.Order.AcqRel)
+    let _ = SetEvent(w.called)
+}
+fn wide_same(a: ^u16, b: ^u16) -> bool {
+    loop i in 0..ID {
+        if a[i] != b[i] { return false }
+        if a[i] == 0 { return true }
+    }
+    return true
+}
+fn Windows.ours(w: *Windows, id: ^u16) -> bool {
+    w.lock.lock()
+    defer w.lock.unlock()
+    return w.id[0] != 0 && wide_same(id, ^w.id[0])
+}
+
+fn watch_ask(p: *u8, what: *Guid, out: *?*u8) -> i32 {
+    if same(what, &UNKNOWN) || same(what, &WATCHER) || same(what, &AGILE) {
+        out.* = p
+        return 0
+    }
+    out.* = null
+    return 0x80004002 as i32
+}
+// It lives as long as its `Windows`, whoever holds it.
+fn stays(p: *u8) -> u32 { return 1 }
+fn watch_state(p: *u8, id: ^u16, state: u32) -> i32 {
+    let w = p as *Windows
+    w.tell(if state != 1 && w.ours(id) { LOST | ANY } else { ANY })
+    return 0
+}
+fn watch_added(p: *u8, id: ^u16) -> i32 {
+    (p as *Windows).tell(ANY)
+    return 0
+}
+fn watch_removed(p: *u8, id: ^u16) -> i32 {
+    let w = p as *Windows
+    w.tell(if w.ours(id) { LOST | ANY } else { ANY })
+    return 0
+}
+// It is told once for each role there is; the one that is asked for counts.
+fn watch_usual(p: *u8, way: i32, role: i32, id: ?^u16) -> i32 {
+    let w = p as *Windows
+    if way != atomic.load(&w.way, atomic.Order.Relaxed) || role != atomic.load(&w.role, atomic.Order.Relaxed) { return 0 }
+    // `null` is that there is none any more: that the last one went is told apart.
+    let same_one = id != null && w.ours(id)
+    w.tell(if same_one { ANY } else { USUAL | ANY })
+    return 0
+}
+fn watch_property(p: *u8, id: ^u16, key: Key) -> i32 {
+    if key == NAME { (p as *Windows).tell(ANY) }
+    return 0
+}
+
+// ---------------------------------------------------------------------------
+// Opening
+
+fn Windows.endpoint(w: *Windows, way: i32, role: i32, id: str) -> *Endpoint ! block.Err {
+    let f = w.finder
+    if f == null { return err(block.Err.NoDevice) }
+    var one: ?*Endpoint = null
+    if id.len == 0 {
+        try need(f.does.usual(f as *u8, way, role, &one))
+    } else {
+        let name = utf8.wide_temp(id)
+        if name == null { return err(block.Err.NotFound) }
+        defer mem.free_temp(name as ^u8)
+        // An id that is none is said to be wrong, one that is no more not to be there; to the asker it is one thing.
+        if f.does.get(f as *u8, name, &one) < 0 { return err(block.Err.NotFound) }
+    }
+    let e = try got(one)
+    var state: u32 = 0
+    if e.does.state(e as *u8, &state) < 0 || state != 1 {
+        release(e as *u8)
+        return err(if id.len == 0 { block.Err.NoDevice } else { block.Err.NotFound })
+    }
+    return ok(e)
+}
+fn Windows.remember(w: *Windows, e: ?*Endpoint) {
+    var text: ?^u16 = null
+    if e != null { let _ = e.does.id(e as *u8, &text) }
+    let id = text
+    w.lock.lock()
+    w.id[0] = 0
+    if id != null {
+        loop i in 0..ID - 1 {
+            w.id[i] = id[i]
+            w.id[i + 1] = 0
+            if id[i] == 0 { break }
+        }
+    }
+    w.lock.unlock()
+    CoTaskMemFree(id as ?^u8)
+}
+
+fn activate(e: *Endpoint) -> *Client ! block.Err {
+    var c: ?*Client = null
+    try need(e.does.activate(e as *u8, &CLIENT3, 23, null, (&c) as *?*u8))
+    return got(c)
+}
+
+// A program's sound is had from no device, but by asking for it, and Windows answers from a thread of its own.
+type WaitsDoes = { any: AnyDoes, done: extern com fn(*u8, ?*u8) -> i32 }
+type Waits = { does: *WaitsDoes, event: ?*u8 }
+type Which = { kind: i32, program: u32, but: i32 }
+fn waits_ask(p: *u8, what: *Guid, out: *?*u8) -> i32 {
+    if same(what, &UNKNOWN) || same(what, &DONE) || same(what, &AGILE) {
+        out.* = p
+        return 0
+    }
+    out.* = null
+    return 0x80004002 as i32
+}
+fn waits_done(p: *u8, asked: ?*u8) -> i32 {
+    let _ = SetEvent((p as *Waits).event)
+    return 0
+}
+fn of_program(program: u32, but: bool) -> *Client ! block.Err {
+    let event = CreateEventA(null, 1, 0, null)
+    defer {
+        let _ = CloseHandle(event)
+    }
+    var table = WaitsDoes { any: AnyDoes { ask: waits_ask, keep: stays, release: stays }, done: waits_done }
+    var waits = Waits { does: &table, event }
+    var which = Which { kind: 1, program, but: if but { 1 } else { 0 } }
+    var how = Property { kind: BYTES, none: [0; 3], a: sizeof(Which) as u64, b: (&which) as ^u8 }
+    let path = utf8.wide_temp("VAD\\Process_Loopback")
+    if path == null { return err(block.Err.Failed) }
+    defer mem.free_temp(path as ^u8)
+    var given: ?*Asked = null
+    // Windows that are too old for it say so here, or by the answer.
+    try need(ActivateAudioInterfaceAsync(path, &CLIENT, &how, (&waits) as *u8, (&given) as *?*u8))
+    let asked = try got(given)
+    defer release(asked as *u8)
+    // `waits` lies on this thread's stack, so there is no going on before the answer.
+    var handles: [1]?*u8 = [event]
+    let _ = WaitForMultipleObjects(1, ^handles[0], 0, 0xFFFFFFFF)
+    var hr: i32 = 0
+    var c: ?*Client = null
+    try need(asked.does.result(asked as *u8, &hr, (&c) as *?*u8))
+    try need(hr)
+    return got(c)
+}
+
+// What a device works at, as the settings have it.
+fn own_format(e: *Endpoint) -> Wave ! block.Err {
+    var one: ?*Store = null
+    try need(e.does.properties(e as *u8, 0, &one))
+    let store = try got(one)
+    defer release(store as *u8)
+    var p = Property { kind: 0, none: [0; 3], a: 0, b: null }
+    try need(store.does.get(store as *u8, &FORMAT, &p))
+    defer {
+        let _ = PropVariantClear(&p)
+    }
+    let b = p.b
+    if p.kind != BYTES || b == null || (p.a & 0xFFFFFFFF) < 16 { return err(block.Err.Unsupported) }
+    return ok(Wave.read(b, (p.a & 0xFFFFFFFF) as i64))
+}
+
+// Alone, the device itself must know the numbers: the best that it does, whole ones first, as converters are made for them.
+fn Windows.settle_alone(w: *Windows, e: *Endpoint, c: *Client, how: *device.Open, out: *Wave) -> *Client ! block.Err {
+    var form = try own_format(e)
+    let rate = if how.rate > 0 { how.rate } else { form.rate as i64 }
+    let layout = form.layout()
+    let kinds = [(device.Numbers.Whole, 32), (device.Numbers.Whole, 24), (device.Numbers.Three, 24), (device.Numbers.Float, 32), (device.Numbers.Short, 16)]
+    var found = false
+    loop k in kinds[..] {
+        out.* = Wave.of(rate, layout, k.0, k.1)
+        if c.does.fits(c as *u8, 1, out, null) == 0 {
+            found = true
+            break
+        }
+    }
+    if !found { return err(block.Err.Unsupported) }
+    var (usual, least) = (0, 0)
+    try need(c.does.period(c as *u8, &usual, &least))
+    let period = if how.delay == device.Delay.Least { least } else if how.delay == device.Delay.Safe { usual * 3 } else { usual }
+    let flags: u32 = 0x00040000
+    let hr = c.does.initialize(c as *u8, 1, flags, period, period, out, null)
+    if code(hr) != NOT_ALIGNED {
+        if hr < 0 { return err(why(hr)) }
+        return ok(c)
+    }
+    // Some devices want their room to be of a certain size, and say which, and want to be asked anew.
+    var room: u32 = 0
+    try need(c.does.room(c as *u8, &room))
+    let again = try activate(e)
+    let fit = math.round(room as f64 * 1e7 / rate as f64) as i64
+    need(again.does.initialize(again as *u8, 1, flags, fit, fit, out, null)) catch |x| {
+        release(again as *u8)
+        return err(x)
+    }
+    return ok(again)
+}
+/// See `device.Machine`; here as there.
+up fn Windows.close(w: *Windows) {
+    w.remember(null)
+    release(w.clock as ?*u8)
+    release(w.render as ?*u8)
+    release(w.capture as ?*u8)
+    release(w.client as ?*u8)
+    w.clock = null
+    w.render = null
+    w.capture = null
+    w.client = null
+    w.running = false
+}
+
+// Together with others: the device's own turns, or its shortest, or, at a rate that is not its own, by Windows' converter.
+fn Windows.share(w: *Windows, c: *Client, how: *device.Open, form: *Wave, listens: bool) -> void ! block.Err {
+    let own = form.rate as i64
+    let other = how.rate > 0 && how.rate != own
+    var (usual, step, least, most) = (0 as u32, 0 as u32, 0 as u32, 0 as u32)
+    if c.does.turns(c as *u8, form, &usual, &step, &least, &most) < 0 || usual == 0 { usual = (own / 100) as u32 }
+    if other {
+        form.rate = how.rate as u32
+        form.a_second = form.rate * form.a_frame as u32
+        usual = (how.rate / 100) as u32
+        least = usual
+    }
+    let turn = if how.delay == device.Delay.Least && least > 0 { least as i64 } else { usual as i64 }
+    w.has.turn = turn
+    w.ahead = turn * (if how.delay == device.Delay.Safe { 6 } else { 2 })
+    var flags: u32 = 0x00040000
+    if listens { flags |= 0x00020000 }
+    if how.delay == device.Delay.Least && !other && !listens && turn < usual as i64 {
+        if c.does.share(c as *u8, flags, turn as u32, form, null) >= 0 { return ok() }
+    }
+    if other { flags |= 0x80000000 | 0x08000000 }
+    // Room for a few turns more than are kept ready; a microphone's is what it may be left alone for.
+    let long = math.max(w.ahead * 2, if w.way == 1 || listens { form.rate as i64 / 5 } else { 0 }) * 10000000 / form.rate as i64
+    return need(c.does.initialize(c as *u8, 0, flags, long, 0, form, null))
+}
+
+fn kind_of(shape: u64) -> device.Kind {
+    return match shape {
+        0 => device.Kind.Network
+        1 => device.Kind.Speakers
+        2 => device.Kind.Line
+        3 => device.Kind.Headphones
+        4 => device.Kind.Microphone
+        5 => device.Kind.Headset
+        6 => device.Kind.Headset
+        7 => device.Kind.Digital
+        8 => device.Kind.Digital
+        9 => device.Kind.Screen
+        _ => device.Kind.Other
+    }
+}
+/// `ISpatialAudioClient`.
+up type SpatialDoes = {
+    any: AnyDoes,
+    place: extern com fn(*u8, i32, *f32, *f32, *f32) -> i32,
+    native: extern com fn(*u8, *u32) -> i32,
+    most: extern com fn(*u8, *u32) -> i32,
+    forms: extern com fn(*u8, *?*u8) -> i32,
+    frames: extern com fn(*u8, *Wave, *u32) -> i32,
+    fits: extern com fn(*u8, *Wave) -> i32,
+    there: extern com fn(*u8, *Guid, ?*u8) -> i32,
+    make: extern com fn(*u8, *u8, *Guid, *?*u8) -> i32,
+}
+up type Spatial = { does: *SpatialDoes }
+// Whether it is on somebody's head, and Windows Sonic or the like are not switched on, which make ears themselves.
+fn bare_ears(e: *Endpoint) -> bool {
+    var one: ?*Store = null
+    let _ = e.does.properties(e as *u8, 0, &one)
+    let store = one
+    if store == null { return false }
+    defer release(store as *u8)
+    var shape = Property { kind: 0, none: [0; 3], a: 0, b: null }
+    if store.does.get(store as *u8, &SHAPE, &shape) < 0 || shape.kind != NUMBER { return false }
+    let kind = kind_of(shape.a & 0xFFFFFFFF)
+    if kind != device.Kind.Headphones && kind != device.Kind.Headset { return false }
+    var out: ?*u8 = null
+    // Windows before 10 1703 has none of that.
+    if e.does.activate(e as *u8, &SPATIAL, 23, null, &out) < 0 { return true }
+    let c = out as ?*Spatial
+    if c == null { return true }
+    defer release(c as *u8)
+    var most: u32 = 0
+    return c.does.most(c as *u8, &most) < 0 || most == 0
+}
+
+fn Windows.begin(w: *Windows, how: *device.Open) -> void ! block.Err {
+    var (way, listens, id) = (0 as i32, false, "")
+    var c: ?*Client = null
+    match how.place {
+        Speakers(x) => { id = x }
+        Microphone(x) => {
+            way = 1
+            id = x
+        }
+        Heard(x) => {
+            listens = true
+            id = x
+        }
+        Program(n) => { c = try of_program(n, false) }
+        AllBut(n) => { c = try of_program(n, true) }
+    }
+    let role: i32 = if how.use_ == device.Use.Talk { 2 } else { 0 }
+    atomic.store(&w.way, way, atomic.Order.Relaxed)
+    atomic.store(&w.role, role, atomic.Order.Relaxed)
+    // What was said until now was of another.
+    let _ = atomic.fetch_and(&w.said, ANY, atomic.Order.AcqRel)
+    let _ = ResetEvent(w.due)
+    w.alone = false
+    w.listens = listens || c != null
+    w.has = device.Opened { }
+    var form = Wave.of(if how.rate > 0 { how.rate } else { 48000 }, block.STEREO, device.Numbers.Float, 32)
+    let program = c
+    if program != null {
+        w.client = program
+        // It has no format of its own, and brings any that is asked for.
+        try need(program.does.initialize(program as *u8, 0, 0x80000000 | 0x08000000 | 0x00040000 | 0x00020000, 2000000, 0, &form, null))
+    } else {
+        let e = try w.endpoint(way, role, id)
+        defer release(e as *u8)
+        w.remember(e)
+        var client = try activate(e)
+        w.client = client
+        // What comes in is of no game or music, for Windows.
+        let out = way == 0 && !listens
+        var say = Say { bytes: 16, offload: 0, what: match how.use_ { Game => if out { 6 } else { 0 }, Music => if out { 11 } else { 0 }, Speech => 9, Talk => 3 }, options: if how.raw { 1 } else { 0 } }
+        // One that cannot be raw is as it is.
+        if client.does.tell(client as *u8, &say) < 0 && how.raw {
+            say.options = 0
+            let _ = client.does.tell(client as *u8, &say)
+        }
+        if how.alone && !listens {
+            let settled = try w.settle_alone(e, client, how, &form)
+            if settled != client { release(client as *u8) }
+            client = settled
+            w.client = client
+            w.alone = true
+        } else {
+            var given: ?^u8 = null
+            try need(client.does.mixes(client as *u8, &given))
+            let format = given
+            if format == null { return err(block.Err.Failed) }
+            form = Wave.read(format, 40)
+            CoTaskMemFree(format)
+            try w.share(client, how, &form, listens)
+        }
+        w.has.head = out && form.layout() == block.STEREO && bare_ears(e)
+    }
+    let client = w.client
+    let numbers = form.numbers()
+    if client == null || numbers == null { return err(block.Err.Unsupported) }
+    var room: u32 = 0
+    try need(client.does.room(client as *u8, &room))
+    w.has.rate = form.rate as i64
+    w.has.layout = form.layout()
+    w.has.numbers = numbers
+    w.has.bits = form.valid as i64
+    // Asked about a program's, it gives any number.
+    w.has.room = if program != null { w.has.rate / 5 } else { room as i64 }
+    if w.has.layout.channels < 1 || w.has.layout.channels > block.CHANNELS { return err(block.Err.Unsupported) }
+    if w.alone {
+        w.has.turn = w.has.room
+        w.ahead = w.has.room
+    }
+    w.ahead = math.min(w.ahead, w.has.room)
+    try need(client.does.event(client as *u8, w.due))
+    w.turn = true
+    if way == 0 && !w.listens {
+        try need(client.does.service(client as *u8, &RENDER, (&w.render) as *?*u8))
+    } else {
+        try need(client.does.service(client as *u8, &CAPTURE, (&w.capture) as *?*u8))
+    }
+    // One without a clock plays all the same.
+    if !w.listens && client.does.service(client as *u8, &CLOCK, (&w.clock) as *?*u8) >= 0 {
+        let k = w.clock
+        if k != null { let _ = k.does.rate(k as *u8, &w.clock_rate) }
+    }
+    return ok()
+}
+
+up fn Windows.open(w: *Windows, how: *device.Open) -> device.Opened ! block.Err {
+    w.close()
+    w.begin(how) catch |x| {
+        w.close()
+        return err(x)
+    }
+    return ok(w.has)
+}
+
+// ---------------------------------------------------------------------------
+// Running
+
+up fn Windows.start(w: *Windows) -> void ! block.Err {
+    let c = w.client
+    if c == null { return err(block.Err.NoDevice) }
+    if w.running { return ok() }
+    try need(c.does.start(c as *u8))
+    w.running = true
+    var index: u32 = 0
+    if w.rank == null { w.rank = AvSetMmThreadCharacteristicsA("Pro Audio\0".ptr, &index) }
+    return ok()
+}
+up fn Windows.stop(w: *Windows) {
+    if w.rank != null { let _ = AvRevertMmThreadCharacteristics(w.rank) }
+    w.rank = null
+    let c = w.client
+    if c == null || !w.running { return }
+    w.running = false
+    let _ = c.does.stop(c as *u8)
+    // Forgets what still lay ready, which cannot be done while the device is at it.
+    loop again in 0..5 {
+        if code(c.does.reset(c as *u8)) != PENDING { break }
+        time.sleep_ms(10)
+    }
+    w.turn = true
+}
+/// Finds the device that is asked for, closes what was open, and has another kind of object made for it.
+up fn Windows.reach(w: *Windows, how: *device.Open, what: *Guid) -> *u8 ! block.Err {
+    w.close()
+    var id = ""
+    match how.place { Speakers(x) => { id = x } _ => { return err(block.Err.Unsupported) } }
+    let role: i32 = if how.use_ == device.Use.Talk { 2 } else { 0 }
+    atomic.store(&w.way, 0, atomic.Order.Relaxed)
+    atomic.store(&w.role, role, atomic.Order.Relaxed)
+    let _ = atomic.fetch_and(&w.said, ANY, atomic.Order.AcqRel)
+    let _ = ResetEvent(w.due)
+    w.alone = false
+    w.listens = false
+    let e = try w.endpoint(0, role, id)
+    defer release(e as *u8)
+    w.remember(e)
+    var out: ?*u8 = null
+    try need(e.does.activate(e as *u8, what, 23, null, &out))
+    return got(out)
+}
+/// What it is to set when frames are due.
+up fn Windows.event(w: *Windows) -> ?*u8 { return w.due }
+/// Whose time it tells from now on: an `IAudioClock`, which is its own then, of something at that rate.
+up fn Windows.follow(w: *Windows, clock: ?*u8, rate: i64) {
+    release(w.clock as ?*u8)
+    w.clock = clock as ?*Clock
+    w.has.rate = rate
+    let k = w.clock
+    if k != null { let _ = k.does.rate(k as *u8, &w.clock_rate) }
+}
+/// That what sets its `event` runs, or no longer: `wait` waits for it, and the thread has a high rank for as long.
+up fn Windows.lend(w: *Windows, on: bool) {
+    w.running = on
+    var index: u32 = 0
+    if on && w.rank == null { w.rank = AvSetMmThreadCharacteristicsA("Pro Audio\0".ptr, &index) }
+    if !on && w.rank != null {
+        let _ = AvRevertMmThreadCharacteristics(w.rank)
+        w.rank = null
+    }
+}
+up fn Windows.wait(w: *Windows, ms: i64) -> device.Woke {
+    var both: [2]?*u8 = [w.called, w.due]
+    // One that listens hears of nothing while nobody plays.
+    let long = if w.listens { math.min(ms, 10) } else { ms }
+    let which = WaitForMultipleObjects(if w.running { 2 } else { 1 }, ^both[0], 0, math.max(long, 0) as u32)
+    if which == 0 { return device.Woke.Called }
+    if which != 1 { return if w.listens && w.running { device.Woke.Due } else { device.Woke.Nothing } }
+    w.turn = true
+    return device.Woke.Due
+}
+up fn Windows.wake(w: *Windows) { let _ = SetEvent(w.called) }
+up fn Windows.news(w: *Windows) -> device.News {
+    let said = atomic.exchange(&w.said, 0, atomic.Order.AcqRel)
+    return device.News { lost: (said & LOST) != 0, usual: (said & USUAL) != 0, any: said != 0 }
+}
+
+up fn Windows.room(w: *Windows) -> i64 ! block.Err {
+    let c = w.client
+    if c == null { return err(block.Err.NoDevice) }
+    if w.alone { return ok(if w.turn { w.has.room } else { 0 }) }
+    var queued: u32 = 0
+    try need(c.does.queued(c as *u8, &queued))
+    return ok(math.max(w.ahead - queued as i64, 0))
+}
+up fn Windows.give(w: *Windows, frames: i64) -> ^u8 ! block.Err {
+    let r = w.render
+    if r == null { return err(block.Err.NoDevice) }
+    var at: ?^u8 = null
+    try need(r.does.give(r as *u8, frames as u32, &at))
+    let room = at
+    return if room != null { ok(room) } else { err(block.Err.Failed) }
+}
+up fn Windows.given(w: *Windows, frames: i64, silent: bool) -> void ! block.Err {
+    let r = w.render
+    if r == null { return err(block.Err.NoDevice) }
+    w.turn = false
+    return need(r.does.given(r as *u8, frames as u32, if silent { 2 } else { 0 }))
+}
+up fn Windows.played(w: *Windows) -> ?device.Played {
+    let k = w.clock
+    if k == null || w.clock_rate == 0 { return null }
+    var (at, when) = (0 as u64, 0 as u64)
+    if k.does.at(k as *u8, &at, &when) < 0 { return null }
+    let rate = w.has.rate as u64
+    return device.Played { frames: (at / w.clock_rate * rate + at % w.clock_rate * rate / w.clock_rate) as i64, ns: when as i64 * 100 }
+}
+
+up fn Windows.take(w: *Windows) -> device.Packet ! block.Err {
+    let c = w.capture
+    if c == null { return err(block.Err.NoDevice) }
+    var at: ?^u8 = null
+    var (frames, flags) = (0 as u32, 0 as u32)
+    var when: u64 = 0
+    let hr = c.does.take(c as *u8, &at, &frames, &flags, null, &when)
+    if hr < 0 { return err(why(hr)) }
+    // Anything but 0 that is no error: there is nothing.
+    if hr != 0 || frames == 0 { return ok(device.Packet { }) }
+    return ok(device.Packet { at, frames: frames as i64, silent: (flags & 2) != 0, broken: (flags & 1) != 0, ns: if (flags & 4) != 0 { 0 } else { when as i64 * 100 } })
+}
+up fn Windows.taken(w: *Windows, frames: i64) -> void ! block.Err {
+    let c = w.capture
+    if c == null { return err(block.Err.NoDevice) }
+    return need(c.does.taken(c as *u8, frames as u32))
+}
+
+// ---------------------------------------------------------------------------
+// Which there are
+
+fn about(e: *Endpoint, usual: ?^u16, l: *device.List) {
+    var text: ?^u16 = null
+    if e.does.id(e as *u8, &text) < 0 { return }
+    let id = text
+    if id == null { return }
+    defer CoTaskMemFree(id as ^u8)
+    var d = device.Info { id: "", name: "", kind: device.Kind.Other, usual: usual != null && wide_same(id, usual), rate: 0, layout: block.STEREO }
+    var form = own_format(e) catch { Wave.of(0, block.STEREO, device.Numbers.Float, 32) }
+    d.rate = form.rate as i64
+    d.layout = form.layout()
+    var one: ?*Store = null
+    var name = Property { kind: 0, none: [0; 3], a: 0, b: null }
+    let _ = e.does.properties(e as *u8, 0, &one)
+    let store = one
+    if store != null {
+        var shape = name
+        if store.does.get(store as *u8, &SHAPE, &shape) >= 0 && shape.kind == NUMBER { d.kind = kind_of(shape.a & 0xFFFFFFFF) }
+        let _ = store.does.get(store as *u8, &NAME, &name)
+        release(store as *u8)
+    }
+    defer {
+        let _ = PropVariantClear(&name)
+    }
+    // Texts for people, and an id: neither is longer than this, or it is cut.
+    var room: [2][1024]u8 = [[0; 1024]; 2]
+    let n = utf8.from_wide_into(id, -1, room[0][..])
+    if n == null { return }
+    d.id = room[0][0..n] as str
+    if name.kind == TEXT && name.a != 0 {
+        let k = utf8.from_wide_into(name.a as ^u16, -1, room[1][..])
+        if k != null { d.name = room[1][0..k] as str }
+    }
+    l.add(d)
+}
+up fn Windows.list(w: *Windows, alloc: mem.Allocator, way: device.Way) -> device.List ! block.Err {
+    let f = w.finder
+    if f == null { return err(block.Err.NoDevice) }
+    let flow: i32 = if way == device.Way.In { 1 } else { 0 }
+    var one: ?*Endpoint = null
+    var id: ?^u16 = null
+    let _ = f.does.usual(f as *u8, flow, 0, &one)
+    let usual = one
+    if usual != null {
+        let _ = usual.does.id(usual as *u8, &id)
+        release(usual as *u8)
+    }
+    defer CoTaskMemFree(id as ?^u8)
+    var them: ?*Several = null
+    try need(f.does.all(f as *u8, flow, 1, &them))
+    let several = try got(them)
+    defer release(several as *u8)
+    var n: u32 = 0
+    try need(several.does.count(several as *u8, &n))
+    var l = device.List.new(alloc)
+    loop i in 0..n as i64 {
+        var next: ?*Endpoint = null
+        let _ = several.does.item(several as *u8, i as u32, &next)
+        let e = next
+        if e == null { continue }
+        about(e, id, &l)
+        release(e as *u8)
+    }
+    return ok(l)
+}
+
+up fn Windows.free(w: *Windows) {
+    w.stop()
+    w.close()
+    let f = w.finder
+    if f != null {
+        // Waits for calls that are on their way.
+        let _ = f.does.unwatch(f as *u8, w as *u8)
+        release(f as *u8)
+    }
+    let _ = CloseHandle(w.called)
+    let _ = CloseHandle(w.due)
+    if w.cookie != null { let _ = CoDecrementMTAUsage(w.cookie) }
+    mem.destroy(w.alloc, w)
+}
+
+/// Whether there is Windows' sound service at all: `Err.NoDevice` if not. That there is a device is only known by `open`.
+up fn new(alloc: mem.Allocator) -> *Windows ! block.Err {
+    let w = mem.create[Windows](alloc)
+    w.* = Windows {
+        does: &w.table, table: WatchDoes {
+            any: AnyDoes { ask: watch_ask, keep: stays, release: stays }, state: watch_state, added: watch_added, removed: watch_removed,
+            usual: watch_usual, property: watch_property,
+        },
+        alloc, cookie: null, finder: null, lock: sync.Mutex { }, id: [0; ID], way: 0, role: 0, said: 0,
+        called: CreateEventA(null, 0, 0, null), due: CreateEventA(null, 0, 0, null), client: null, render: null, capture: null,
+        clock: null, clock_rate: 1, rank: null, has: device.Opened { }, ahead: 0, alone: false, turn: false, listens: false,
+        running: false,
+    }
+    var ready = CoIncrementMTAUsage(&w.cookie) >= 0
+    if ready { ready = CoCreateInstance(&FINDER_CLASS, null, 23, &FINDER, (&w.finder) as *?*u8) >= 0 }
+    let f = w.finder
+    if !ready || f == null {
+        w.free()
+        return err(block.Err.NoDevice)
+    }
+    // Without being told of changes it still works, but for following the usual device.
+    let _ = f.does.watch(f as *u8, w as *u8)
+    return ok(w)
+}

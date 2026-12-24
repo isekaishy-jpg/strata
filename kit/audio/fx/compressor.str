@@ -1,0 +1,252 @@
+//! Makes loud and quiet more alike: a `mixer.Effect`.
+//!
+//!     let c = compressor.Compressor.new(alloc, compressor.Settings { above: units.db(-20.0), ratio: 3.0, gain: units.db(4.0) }, 0.0)
+//!     try voices.insert(c, -1)
+//!     try music.insert(duck, -1)                              // and music that makes room for them:
+//!     try music.key(duck, voices)                             // `duck` listens to another bus
+//!     ...
+//!     draw(units.to_db(c.held.get() as f64))                  // how much it holds back just now
+//!
+//! It is worked out in decibels, as ears hear: so much louder than `above` comes out as a `ratio`th of so much. How much that
+//! is goes smoothly, first down by `release` and then through `attack`, so that neither changes the other.
+
+use std.math
+use std.mem
+use kit.audio.block
+use kit.audio.delay
+use kit.audio.filter
+use kit.audio.fx
+use kit.audio.param
+use kit.audio.units
+
+/// Which sounds are changed.
+up type Way: u8 =
+    /// Those louder than `above` get quieter.
+    | Down
+    /// Those quieter than `above` get louder, by `most` at most: what is soft comes forward, and what is loud stays as it is.
+    | Up
+
+up type Settings = {
+    way: Way = Way.Down,
+    /// From how loud on, as a gain.
+    above: f32 = 0.125,
+    /// So many decibels more become one. From 1.0, which changes nothing; a million is a wall.
+    ratio: f32 = 4.0,
+    /// Over how many decibels around `above` it begins.
+    knee: f32 = 6.0,
+    /// How soon it is 63% of the way, in seconds: when it gets louder, and when quieter.
+    attack: f32 = 0.01,
+    release: f32 = 0.15,
+    /// How long it stays before it lets go.
+    hold: f32 = 0.0,
+    /// Over how many seconds the power is meant; 0.0 goes by the peaks.
+    mean: f32 = 0.0,
+    /// The most that it changes, in decibels.
+    most: f32 = 60.0,
+    /// What all is multiplied with afterwards.
+    gain: f32 = 1.0,
+    /// What it hears of the sound it goes by: less of the lows, say, for a `HighPass`. As it stands, all.
+    ear: filter.Band = filter.Band { },
+    /// Each channel by itself. Otherwise the loudest counts for all, and what is on the left stays there.
+    apart: bool = false,
+    /// How much of the changed sound there is; the rest is as it was.
+    mix: f32 = 1.0,
+}
+
+// One listener's state: the power, the reduction before the attack and after it, both in decibels, and how long it stays yet.
+type Mind = { power: f32 = 0.0, down: f32 = 0.0, now: f32 = 0.0, wait: i64 = 0 }
+
+up type Compressor = {
+    alloc: mem.Allocator,
+    dial: param.Dial[Settings],
+    /// The gain of the last block where it was least (or greatest, `Up`), for whoever draws it.
+    held: fx.Shown,
+    ahead: f64,
+    frames: i64,
+    later: delay.Later,
+    dry: fx.Dry,
+    side: block.Block,
+    ear: filter.Filter,
+    minds: [block.CHANNELS]Mind,
+    gain: f32,
+}
+
+/// `ahead` is how many seconds it hears a sound before that comes out, 0.0 to 0.02, so that it is there in time: by so much all
+/// is later, for good.
+up fn Compressor.new(alloc: mem.Allocator, how: Settings, ahead: f64) -> *Compressor {
+    let c = mem.create[Compressor](alloc)
+    c.* = Compressor {
+        alloc, dial: param.Dial.at(how), held: fx.Shown { }, ahead: math.clamp(ahead, 0.0, 0.02), frames: 0, later: delay.Later.new(alloc, block.MONO, 0), dry: fx.Dry.new(alloc, block.MONO, 48000, 0),
+        side: block.Block.new(alloc, block.MONO, 48000), ear: filter.Filter { }, minds: [Mind { }; block.CHANNELS], gain: how.gain,
+    }
+    return c
+}
+up fn Compressor.prepare(c: *Compressor, rate: i64, layout: block.Layout) -> void ! block.Err {
+    c.frames = math.round(c.ahead * rate as f64) as i64
+    c.later.free()
+    c.later = delay.Later.new(c.alloc, layout, c.frames)
+    c.dry.free()
+    c.dry = fx.Dry.new(c.alloc, layout, rate, c.frames)
+    c.side.free(c.alloc)
+    c.side = block.Block.new(c.alloc, layout, rate)
+    return ok()
+}
+
+// From how loud each frame is to the gain it gets. `row` holds the one and then the other.
+fn work(m: *Mind, row: []f32, s: *Settings, rate: i64) {
+    let (n, p) = (row.len, row.ptr)
+    let step = 1.0 / rate as f64
+    if s.mean > 0.0 {
+        let part = filter.part_of(s.mean as f64, step)
+        var x = m.power
+        loop i in 0..n {
+            x += (p[i] * p[i] - x) * part
+            p[i] = math.sqrt(x)
+        }
+        m.power = if x < 1e-20 { 0.0 } else { x }
+    }
+    units.row_to_db(row)
+    // How far it is past the mark, on the side where something is done, and what is done there.
+    let up_ = s.way == Way.Up
+    let mark = units.to_db(s.above as f64) as f32
+    let sign: f32 = if up_ { -1.0 } else { 1.0 }
+    let part = 1.0 - 1.0 / math.max(s.ratio, 1.0)
+    let knee = math.max(s.knee, 0.001)
+    let most = math.clamp(s.most, 0.0, 200.0)
+    var i = 0
+    loop i < n {
+        let past = p[i] * sign - mark * sign
+        let x = if past <= -knee * 0.5 { 0.0 as f32 } else if past < knee * 0.5 { (past + knee * 0.5) * (past + knee * 0.5) / (2.0 * knee) } else { past }
+        p[i] = math.min(x * part, most)
+        i += 1
+    }
+    let (attack, release) = (filter.part_of(s.attack as f64, step), filter.part_of(s.release as f64, step))
+    let hold = (math.max(s.hold, 0.0) as f64 * rate as f64) as i64
+    var (down, now, wait) = (m.down, m.now, m.wait)
+    loop k in 0..n {
+        let x = p[k]
+        // For `Up` a louder sound is one that is to be raised less, and that is what must not be late.
+        let rises = if up_ { x <= down } else { x >= down }
+        if rises {
+            down = x
+            wait = hold
+        } else if wait > 0 {
+            wait -= 1
+        } else {
+            down += (x - down) * release
+        }
+        now += (down - now) * attack
+        p[k] = now
+    }
+    // What is left of it is let go in the end, so that at rest the bits stay.
+    m.down = if down < 1e-5 { 0.0 } else { down }
+    m.now = if now < 1e-5 { 0.0 } else { now }
+    m.wait = wait
+    if m.now == 0.0 && m.down == 0.0 {
+        var any = false
+        loop k in 0..n { any = any || p[k] > 1e-5 }
+        if !any {
+            loop k in 0..n { p[k] = 1.0 }
+            return
+        }
+    }
+    loop k in 0..n { p[k] = -p[k] * sign }
+    units.row_from_db(row)
+}
+
+up fn Compressor.run(c: *Compressor, b: *block.Block, key: ?*block.Block) {
+    let _ = c.dial.next(b.frames as f64 / b.rate as f64)
+    let s = &c.dial.now
+    let (n, w) = (b.frames, b.layout.channels)
+    let from: *block.Block = if key != null { key } else { b }
+    c.side.frames = n
+    c.side.silent = from.silent
+    // A key has the mixer's layout, as the block does.
+    loop k in 0..w { mem.copy_bytes(c.side.rows[k] as ^u8, from.rows[k] as ^u8, n * 4) }
+    c.ear.run(&c.side, s.ear)
+    let many = if s.apart { w } else { 1 }
+    loop k in 0..w {
+        let row = c.side.look(k)
+        let to = c.side.look(if s.apart { k } else { 0 })
+        if s.apart || k == 0 { loop i in 0..n { to[i] = math.abs(row[i]) } } else { loop i in 0..n { to[i] = math.max(to[i], math.abs(row[i])) } }
+    }
+    var extreme: f32 = 1.0
+    loop k in 0..many {
+        let row = c.side.look(k)
+        work(&c.minds[k], row, s, b.rate)
+        loop i in 0..n { extreme = if s.way == Way.Up { math.max(extreme, row[i]) } else { math.min(extreme, row[i]) } }
+    }
+    c.held.put(extreme)
+    c.dry.keep(b, s.mix)
+    c.later.run(b)
+    if !b.silent {
+        loop k in 0..w {
+            let (row, gain) = (b.row(k), c.side.look(if s.apart { k } else { 0 }))
+            loop i in 0..n { row[i] *= gain[i] }
+        }
+        b.scale(c.gain, s.gain)
+    }
+    c.gain = s.gain
+    c.dry.mix(b, s.mix)
+}
+up fn Compressor.latency(c: *Compressor) -> i64 { return c.frames }
+up fn Compressor.tail(c: *Compressor) -> f64 { return 0.0 }
+up fn Compressor.clear(c: *Compressor) {
+    c.dial.settle()
+    c.later.clear()
+    c.dry.clear()
+    c.ear.reset()
+    c.minds = [Mind { }; block.CHANNELS]
+    c.gain = c.dial.now.gain
+}
+up fn Compressor.free(c: *Compressor) {
+    c.later.free()
+    c.dry.free()
+    c.side.free(c.alloc)
+    mem.destroy(c.alloc, c)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test use kit.audio.fx.laws
+test use kit.audio.mixer
+
+test "it keeps the laws, down and up, with a key and ahead, and at rest the bits" {
+    laws.hold(fn(a: mem.Allocator) -> mixer.Effect { return Compressor.new(a, Settings { }, 0.0) }, laws.Laws { })
+    laws.hold(fn(a: mem.Allocator) -> mixer.Effect {
+        return Compressor.new(a, Settings { way: Way.Up, above: 0.3, most: 12.0, apart: true, mean: 0.02, mix: 0.6 }, 0.004)
+    }, laws.Laws { key: true })
+    laws.hold(fn(a: mem.Allocator) -> mixer.Effect { return Compressor.new(a, Settings { above: 1.5, knee: 0.0 }, 0.005) }, laws.Laws { plain: true, cut: 0.0 })
+}
+
+// How loud a tone of `x` comes out after a second.
+fn after(c: *Compressor, x: f32) -> f64 {
+    var b = block.Block.new(&mem.heap, block.STEREO, 48000)
+    defer b.free(&mem.heap)
+    var most: f32 = 0.0
+    loop turn in 0..400 {
+        loop k in 0..2 { loop i in 0..128 { b.row(k)[i] = math.sin((turn * 128 + i) as f64 * 0.7) as f32 * x } }
+        c.run(&b, null)
+        if turn > 370 { most = math.max(most, b.peak()) }
+    }
+    return most as f64
+}
+
+test "a tone comes out as loud as the ratio says" {
+    var s = Settings { above: units.db(-20.0), ratio: 4.0, knee: 0.0, attack: 0.001, release: 0.1 }
+    let c = Compressor.new(&mem.heap, s, 0.0)
+    defer c.free()
+    try c.prepare(48000, block.STEREO)
+    // 20 above becomes 5 above; what is below stays.
+    assert(math.abs(units.to_db(after(c, 1.0)) + 15.0) < 0.3 && math.abs(units.to_db(c.held.get() as f64) + 15.0) < 0.3)
+    assert(math.abs(units.to_db(after(c, 0.01)) + 40.0) < 0.05)
+    s.ratio = 1e9
+    s.gain = 2.0
+    c.dial.set(s, 0.0)
+    assert(math.abs(units.to_db(after(c, 0.7)) + 14.0) < 0.3)
+    c.dial.set(Settings { way: Way.Up, above: units.db(-20.0), ratio: 2.0, knee: 0.0, most: 8.0, attack: 0.001, release: 0.01 }, 0.0)
+    let up_ = units.to_db(after(c, units.db(-30.0)))
+    assert(up_ > -26.0 && up_ < -24.0 && math.abs(units.to_db(after(c, 1.0))) < 0.01)
+    assert(math.abs(units.to_db(after(c, units.db(-60.0))) + 52.0) < 0.3)
+}

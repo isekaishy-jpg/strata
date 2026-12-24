@@ -1,0 +1,722 @@
+//! Effects in a row, as instruments, projects and sound events write them: a line each, with a word, two numbers and how much
+//! of it there is.
+//!
+//!     compress,-18,3,0.8
+//!     room,0.72,0.33,0.2
+//!
+//!     var r = insert.Recipe { }
+//!     let _ = r.add(insert.Spec { kind: 7, a: -18.0, b: 3.0, wet: 0.8 })
+//!     let c = insert.prepare(alloc, r, 48000)                 // on a control thread; null if a number makes no sense
+//!     c.run(&b, null)                                         // each block, in place
+//!     let _ = c.set(0, spec)                                  // turned while it runs
+//!
+//! The effects themselves are those of `kit.audio.fx`. What is here is the words, their ranges, and what lies around an effect:
+//! its mix, whether it works on the middle or the sides only, and several of them beside one sound that is left as it is.
+
+use std.fmt
+use std.fs
+use std.math
+use std.mem
+use std.str as s
+use std.vec
+use kit.audio.block
+use kit.audio.delay
+use kit.audio.filter
+use kit.audio.fx.chorus
+use kit.audio.fx.compressor
+use kit.audio.fx.drive
+use kit.audio.fx.dynamic
+use kit.audio.fx.echo
+use kit.audio.fx.equalizer
+use kit.audio.fx.gate
+use kit.audio.fx.limiter
+use kit.audio.fx.phaser
+use kit.audio.fx.pitch
+use kit.audio.fx.reverb
+use kit.audio.fx.shift
+use kit.audio.fx.transient
+use kit.audio.fx.width
+use kit.audio.mixer
+use kit.audio.oversample
+use kit.audio.sound.stretch
+use kit.audio.units
+use kit.synth.control as knob
+use kit.synth.values as v
+
+// ---------------------------------------------------------------------------
+// The words
+
+/// How many kinds there are.
+up let count: i64 = 29
+
+/// A kind: its word, what its two numbers are called, where they begin and between what they lie.
+up type Effect = {
+    name: str = "",
+    first: str = "",
+    second: str = "",
+    a: f64 = 0.0,
+    b: f64 = 0.0,
+    /// The least and the most of the first, and of the second.
+    limits: [4]f64 = [0.0; 4],
+}
+let KINDS: [29]Effect = [
+    Effect { name: "gain", first: "Gain (dB)", limits: [-96.0, 24.0, 0.0, 0.0] },
+    Effect { name: "highpass", first: "Cutoff (Hz)", second: "Resonance", a: 100.0, b: 0.71, limits: [10.0, 24000.0, 0.1, 16.0] },
+    Effect { name: "lowpass", first: "Cutoff (Hz)", second: "Resonance", a: 2400.0, b: 0.77, limits: [10.0, 24000.0, 0.1, 16.0] },
+    Effect { name: "bell", first: "Center (Hz)", second: "Gain (dB)", a: 800.0, b: 2.5, limits: [10.0, 24000.0, -24.0, 24.0] },
+    Effect { name: "tape", first: "Drive", second: "Output", a: 1.1, b: 0.8, limits: [0.0, 24.0, 0.0, 4.0] },
+    Effect { name: "fold", first: "Drive", second: "Output", a: 1.4, b: 0.8, limits: [0.0, 24.0, 0.0, 4.0] },
+    Effect { name: "diode", first: "Drive", second: "Output", a: 1.2, b: 0.8, limits: [0.0, 24.0, 0.0, 4.0] },
+    Effect { name: "compress", first: "Threshold (dB)", second: "Ratio", a: -18.0, b: 3.0, limits: [-96.0, 0.0, 1.0, 64.0] },
+    Effect { name: "gate", first: "Threshold (dB)", second: "Release (s)", a: -54.0, b: 0.18, limits: [-96.0, 0.0, 0.001, 5.0] },
+    Effect { name: "width", first: "Width", second: "Balance", a: 1.0, limits: [0.0, 2.0, -1.0, 1.0] },
+    Effect { name: "echo", first: "Delay (s)", second: "Feedback", a: 0.25, b: 0.32, limits: [0.003, 1.5, 0.0, 0.96] },
+    Effect { name: "chorus", first: "Rate (Hz)", second: "Depth (ms)", a: 0.7, b: 4.0, limits: [0.01, 12.0, 0.0, 10.0] },
+    Effect { name: "room", first: "Decay", second: "Damping", a: 0.72, b: 0.33, limits: [0.1, 0.94, 0.05, 0.85] },
+    Effect { name: "notch", first: "Frequency", second: "Q", a: 60.0, b: 9.0, limits: [10.0, 24000.0, 0.1, 16.0] },
+    Effect { name: "deess", first: "Frequency", second: "Threshold (dB)", a: 6200.0, b: -29.0, limits: [1000.0, 18000.0, -72.0, 0.0] },
+    Effect { name: "limit", first: "Ceiling (dB)", second: "Release (s)", a: -1.5, b: 0.08, limits: [-48.0, 0.0, 0.001, 2.0] },
+    Effect { name: "transient", first: "Attack", second: "Sustain", a: 0.3, b: -0.1, limits: [-1.0, 3.0, -1.0, 3.0] },
+    Effect { name: "ring", first: "Rate (Hz)", second: "Phase", a: 120.0, b: 0.2, limits: [0.0, 12000.0, 0.0, 1.0] },
+    Effect { name: "pitch", first: "Pitch (st)", second: "Window (s)", a: 5.0, b: 0.06, limits: [-24.0, 24.0, 0.01, 0.1] },
+    Effect { name: "resonate", first: "Frequency", second: "Q", a: 640.0, b: 2.5, limits: [10.0, 24000.0, 0.1, 16.0] },
+    Effect { name: "low_shelf", first: "Corner (Hz)", second: "Gain (dB)", a: 120.0, b: 2.0, limits: [10.0, 24000.0, -24.0, 24.0] },
+    Effect { name: "high_shelf", first: "Corner (Hz)", second: "Gain (dB)", a: 7200.0, b: 2.0, limits: [10.0, 24000.0, -24.0, 24.0] },
+    Effect { name: "flange", first: "Rate (Hz)", second: "Depth (ms)", a: 0.27, b: 2.7, limits: [0.01, 10.0, 0.01, 12.0] },
+    Effect { name: "phase", first: "Rate (Hz)", second: "Feedback", a: 0.38, b: 0.39, limits: [0.01, 10.0, -0.9, 0.9] },
+    Effect { name: "ensemble", first: "Rate (Hz)", second: "Depth (ms)", a: 0.83, b: 5.8, limits: [0.01, 10.0, 0.01, 12.0] },
+    Effect { name: "multitap", first: "Beats", second: "Feedback", a: 0.75, b: 0.42, limits: [0.03125, 4.0, 0.0, 0.94] },
+    Effect { name: "dynamic", first: "Center (Hz)", second: "Range (dB)", a: 1200.0, b: -6.0, limits: [10.0, 24000.0, -24.0, 24.0] },
+    Effect { name: "space", first: "Decay", second: "Damping", a: 0.75, b: 0.4, limits: [0.1, 0.94, 0.05, 0.85] },
+    Effect { name: "shift", first: "Offset (Hz)", second: "Spread (Hz)", b: 3.5, limits: [-1200.0, 1200.0, 0.0, 240.0] },
+]
+up fn describe(k: i64) -> Effect { return if k >= 0 && k < count { KINDS[k] } else { Effect { } } }
+up fn name(k: i64) -> str { return describe(k).name }
+up fn limits(k: i64) -> [4]f64 { return describe(k).limits }
+
+/// One of a row. The first four count for all kinds; what the others mean is said with them.
+up type Spec = {
+    /// Which of `count`, and its two numbers.
+    kind: i64 = 0,
+    a: f64 = 0.0,
+    b: f64 = 0.0,
+    /// How much of it there is, 0.0 to 1.0.
+    wet: f64 = 1.0,
+    bypass: bool = false,
+    /// This one and the next are one: what `wet` of the last leaves is the sound before the first of them.
+    link: bool = false,
+    /// By which it is found again while others move; 0 for the next that is free.
+    id: i64 = 0,
+    /// Written by files; there are two, and they mean the same.
+    revision: i64 = 2,
+    /// 0 both sides, 1 what both have, 2 what they differ in.
+    placement: i64 = 0,
+    /// `highpass`, `lowpass`, `notch`: once, or twice in a row.
+    slope: i64 = 1,
+    /// `bell`, the shelves, `dynamic`. For `space` how wide it is.
+    q: f64 = 0.8,
+    /// `tape`, `fold`, `diode`: 1 is never late, 2 and 4 are cleaner, and some 35 frames late.
+    quality: i64 = 1,
+    /// `compress`, `dynamic`, in seconds. For `space`, `attack` is how long nothing comes.
+    attack: f64 = 0.008,
+    release: f64 = 0.12,
+    /// `compress`, in decibels. For `dynamic`, how far below full it begins.
+    knee: f64 = 0.0,
+    /// `compress`: the most that it takes, and what is added afterwards, in decibels. For `space`, `makeup` is how loud the
+    /// first walls are.
+    range_db: f64 = 96.0,
+    makeup: f64 = 0.0,
+    /// `compress`: by the power, and only by what is above this tone.
+    rms: bool = false,
+    key_hz: f64 = 0.0,
+    /// `limit`: how many frames it hears ahead, 0 to 31; 0 is as many as are good.
+    lookahead: i64 = 0,
+}
+
+/// What an editor needs of a number of a kind: `field` is 0 and 1 for its own, 2 for `wet`, and 3 for `q`.
+up fn parameter(k: i64, field: i64) -> knob.Parameter {
+    if k < 0 || k >= count || field < 0 || field > 3 { return knob.Parameter { } }
+    let names = ["a", "b", "wet", "q"]
+    let spec = &KINDS[k]
+    var q = knob.Parameter { id: 1000 + 4 * k + field, key: names[field], scope: "insert", smooth_ms: 5.0 }
+    if field == 2 {
+        q.name = "Parallel mix"
+        q.initial = 1.0
+        q.unit = "ratio"
+        return q
+    }
+    if field == 3 {
+        q.name = if k == 27 { "Width" } else { "Q" }
+        q.initial = 0.8
+        q.low = 0.1
+        q.high = 16.0
+        return q
+    }
+    q.low = spec.limits[field * 2]
+    q.high = spec.limits[field * 2 + 1]
+    q.initial = if field == 0 { spec.a } else { spec.b }
+    q.name = if field == 0 { spec.first } else { spec.second }
+    if s.contains(q.name, "Hz") || q.name == "Frequency" {
+        q.unit = "Hz"
+        if q.low > 0.0 { q.mapping = "log" }
+    }
+    if s.contains(q.name, "dB") { q.unit = "dB" }
+    if s.contains(q.name, "(ms)") { q.unit = "ms" }
+    if s.contains(q.name, "(s)") { q.unit = "s" }
+    if k >= 4 && k <= 6 { q.unit = "gain" }
+    return q
+}
+
+up fn valid(x: Spec) -> bool {
+    let within = fn(y: f64, low: f64, high: f64) -> bool { return y >= low && y <= high }
+    if !(x.placement >= 0 && x.placement <= 2 && x.slope >= 1 && x.slope <= 2 && within(x.attack, 0.00005, 2.0) && within(x.release, 0.001, 10.0) && within(x.knee, 0.0, 48.0)) { return false }
+    if !(within(x.range_db, 0.0, 120.0) && within(x.makeup, -48.0, 48.0) && within(x.key_hz, 0.0, 18000.0) && x.lookahead >= 0 && x.lookahead <= 31 && (x.lookahead == 0 || x.kind == 15)) { return false }
+    if !(x.revision >= 1 && x.revision <= 2 && x.id >= 0 && x.id < 1000000000 && within(x.q, 0.1, 16.0) && (x.quality == 1 || x.quality == 2 || x.quality == 4)) { return false }
+    return parameter(x.kind, 0).accepts(x.a) && parameter(x.kind, 1).accepts(x.b) && within(x.wet, 0.0, 1.0)
+}
+
+up type Recipe = {
+    slots: [12]Spec = [Spec { }; 12],
+    n: i64 = 0,
+}
+
+/// Puts one at the end. `false` if a number makes no sense, or there are twelve.
+up fn Recipe.add(self: *Recipe, x: Spec) -> bool {
+    if !valid(x) || self.n >= 12 { return false }
+    var id = x.id
+    var next = 1
+    loop i in 0..self.n {
+        if self.slots[i].id == id { id = 0 }
+        next = math.max(next, self.slots[i].id + 1)
+    }
+    if id == 0 { id = next }
+    if id >= 1000000000 { return false }
+    self.slots[self.n] = x
+    self.slots[self.n].id = id
+    self.n += 1
+    return true
+}
+
+/// One from the words of its line: 4 to 6 of them, 10 or 20, as `describe_row` writes them.
+up fn Recipe.parse(self: *Recipe, t: ^str, n: i64) -> bool {
+    if n < 4 || n > 6 && n != 10 && n != 20 { return false }
+    var k = 0
+    loop k < count && KINDS[k].name != t[0] { k += 1 }
+    if k == count { return false }
+    let whole = fn(x: f64) -> bool { return math.floor(x) == x }
+    var y: [20]f64 = [0.0; 20]
+    loop i in 1..n {
+        let x = v.number(t[i])
+        if x == null || !(x >= -96000.0 && x <= 1e9) { return false }
+        y[i] = x
+    }
+    if n >= 5 && !v.one_of(t[4], "0 1") || n >= 6 && !v.one_of(t[5], "0 1") { return false }
+    var spec = Spec { revision: 1, kind: k, a: y[1], b: y[2], wet: y[3], bypass: y[4] == 1.0, link: y[5] == 1.0 }
+    if n >= 10 {
+        if !v.one_of(t[6], "1 2") || !v.one_of(t[8], "1 2 4") || y[9] < 0.0 || y[9] >= 1e9 || !whole(y[9]) { return false }
+        spec.revision = y[6] as i64
+        spec.q = y[7]
+        spec.quality = y[8] as i64
+        spec.id = y[9] as i64
+        loop h in 0..self.n { if spec.id > 0 && self.slots[h].id == spec.id { return false } }
+    }
+    if n == 20 {
+        if !whole(y[10]) || !whole(y[11]) || !v.one_of(t[17], "0 1") || !whole(y[19]) { return false }
+        spec.placement = y[10] as i64
+        spec.slope = y[11] as i64
+        spec.attack = y[12]
+        spec.release = y[13]
+        spec.knee = y[14]
+        spec.range_db = y[15]
+        spec.makeup = y[16]
+        spec.rms = y[17] > 0.0
+        spec.key_hz = y[18]
+        spec.lookahead = y[19] as i64
+    }
+    return self.add(spec)
+}
+
+/// Takes the one at `i` to `j`; those between make room.
+up fn Recipe.move(self: *Recipe, i: i64, j: i64) -> bool {
+    if i < 0 || j < 0 || i >= self.n || j >= self.n { return false }
+    let x = self.slots[i]
+    var k = i
+    loop k != j {
+        let next = if k < j { k + 1 } else { k - 1 }
+        self.slots[k] = self.slots[next]
+        k = next
+    }
+    self.slots[j] = x
+    return true
+}
+
+/// Its line.
+up fn describe_row(a: mem.Allocator, x: Spec) -> str {
+    return fmt.format(a, "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n", name(x.kind), x.a, x.b, x.wet, if x.bypass { 1 } else { 0 }, if x.link { 1 } else { 0 }, x.revision, x.q, x.quality, x.id, x.placement, x.slope, x.attack, x.release, x.knee, x.range_db, x.makeup, if x.rms { 1 } else { 0 }, x.key_hz, x.lookahead)
+}
+
+let HEADER = "SCHAIN 1"
+/// A file of a recipe alone; null if it is none.
+up fn read(a: mem.Allocator, path: str) -> ?Recipe {
+    var temp = mem.Arena.new(a)
+    defer temp.destroy()
+    let raw = fs.read_text(path, &temp) catch { return null }
+    var out = Recipe { }
+    var i = 0
+    loop i < raw.len {
+        let begin = i
+        loop i < raw.len && raw[i] != 10 { i += 1 }
+        let row = s.trim(raw[begin..i])
+        i += 1
+        if begin == 0 {
+            if row != HEADER { return null }
+            continue
+        }
+        var t = [""; 22]
+        let n = v.split(row, 44, ^t[0], 22)
+        if !out.parse(^t[0], n) { return null }
+    }
+    if out.n == 0 { return null }
+    return out
+}
+
+/// Writes one, beside the old file first and then in its place.
+up fn Recipe.save(self: *Recipe, a: mem.Allocator, path: str) -> bool {
+    if self.n < 1 || self.n > 12 { return false }
+    var temp = mem.Arena.new(a)
+    defer temp.destroy()
+    var out = vec.Vec.new[u8](&temp)
+    out.extend(^HEADER[..])
+    out.push('\n')
+    loop i in 0..self.n {
+        if !valid(self.slots[i]) { return false }
+        let row = describe_row(&temp, self.slots[i])
+        out.extend(^row[..])
+    }
+    let pending = fmt.format(&temp, "{}.writing", path)
+    let n = fs.write_file(pending, out.slice()) catch { return false }
+    if n != out.len { return false }
+    fs.rename_file(pending, path) catch { return false }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// What they stand for
+
+fn db(x: f64) -> f32 { return units.db(x) as f32 }
+
+// The band of a kind that is a filter.
+fn band_of(x: *Spec) -> filter.Band {
+    let hz = x.a as f32
+    // A filter twice in a row is one of 24 dB an octave.
+    let slope = if x.slope == 2 { 24 } else { 12 }
+    return match x.kind {
+        1 => filter.Band { shape: filter.Shape.HighPass, hz, q: x.b as f32, slope }
+        2 => filter.Band { shape: filter.Shape.LowPass, hz, q: x.b as f32, slope }
+        13 => filter.Band { shape: filter.Shape.Notch, hz, q: x.b as f32 }
+        19 => filter.Band { shape: filter.Shape.BandPass, hz, q: x.b as f32 }
+        20 => filter.Band { shape: filter.Shape.LowShelf, hz, q: x.q as f32, gain: db(x.b) }
+        21 => filter.Band { shape: filter.Shape.HighShelf, hz, q: x.q as f32, gain: db(x.b) }
+        _ => filter.Band { shape: filter.Shape.Bell, hz, q: x.q as f32, gain: db(x.b) }
+    }
+}
+fn bands(x: *Spec) -> equalizer.Settings {
+    var how = equalizer.Settings { }
+    how.bands[0] = band_of(x)
+    if x.slope == 2 && x.kind == 13 { how.bands[1] = how.bands[0] }
+    return how
+}
+/// What to give `drive.Shape.Soft` as `gain`, for a quiet sound to come out just as many times louder as it is driven: `Drive`
+/// by itself keeps the loudest as loud as it was.
+up fn driven(push: f64, bias: f64) -> f64 {
+    let at = fn(x: f64) -> f64 { return x / math.sqrt(1.0 + x * x) }
+    return 0.5 * (at(bias + push) - at(bias - push)) * math.pow(1.0 + bias * bias, 1.5)
+}
+fn drives(x: *Spec) -> drive.Settings {
+    let push = 1.0 + x.a
+    if x.kind == 5 { return drive.Settings { shape: drive.Shape.Fold, drive: push as f32, gain: (x.b * 0.8) as f32 } }
+    let bias = if x.kind == 6 { 0.35 } else { 0.0 }
+    return drive.Settings { shape: drive.Shape.Soft, drive: push as f32, bias: bias as f32, gain: (x.b * driven(push, bias)) as f32 }
+}
+fn compresses(x: *Spec) -> compressor.Settings {
+    // The files' threshold is of a level that rises over the attack and falls over the release, which lies below the peaks: some
+    // 2.3 decibels above the mean power, for noise and for tones.
+    var how = compressor.Settings {
+        above: db(x.a - if x.rms { 1.2 } else { 2.3 }), ratio: x.b as f32, knee: x.knee as f32, attack: x.attack as f32, release: x.release as f32, most: x.range_db as f32, gain: db(x.makeup), mean: if x.rms { 0.01 } else { 0.004 },
+    }
+    if x.key_hz > 0.0 { how.ear = filter.Band { shape: filter.Shape.HighPass, hz: x.key_hz as f32 } }
+    return how
+}
+fn gates(x: *Spec) -> gate.Settings { return gate.Settings { open: db(x.a), close: db(x.a - 3.0), attack: 0.002, release: x.b as f32, hold: 0.0 } }
+fn moves(x: *Spec) -> dynamic.Settings {
+    var how = dynamic.Settings { }
+    how.bands[0] = if x.kind == 14 {
+        dynamic.Band { shape: filter.Shape.HighShelf, hz: x.a as f32, above: db(x.b), ratio: 4.0, most: 24.0, attack: 0.001, release: 0.04 }
+    } else {
+        dynamic.Band { hz: x.a as f32, q: x.q as f32, way: if x.b < 0.0 { dynamic.Way.Down } else { dynamic.Way.Up }, above: db(-12.0 - x.knee), ratio: 4.0, most: math.abs(x.b) as f32, attack: x.attack as f32, release: x.release as f32 }
+    }
+    return how
+}
+fn echoes(x: *Spec, bpm: f64) -> echo.Settings {
+    if x.kind == 10 {
+        // There and back: the other side comes a quarter later.
+        var how = echo.Settings { seconds: (x.a * 1.25) as f32, again: x.b as f32, cross: 1.0, high_hz: 5000.0, low_hz: 40.0, mix: 1.0 }
+        how.taps[0] = echo.Tap { at: 0.8, gain: 1.0, side: -1.0 }
+        how.taps[1] = echo.Tap { at: 1.0, gain: 1.0, side: 1.0 }
+        return how
+    }
+    let seconds = math.clamp(x.a * 60.0 / math.max(bpm, 1.0), 0.004, 4.0)
+    var how = echo.Settings { seconds: seconds as f32, again: x.b as f32, cross: 1.0, high_hz: 5000.0, low_hz: 40.0, duck: 0.15, mix: 1.0 }
+    how.taps[0] = echo.Tap { at: 1.0, gain: 1.0 }
+    how.taps[1] = echo.Tap { at: 0.75, gain: 0.45, side: -0.6 }
+    how.taps[2] = echo.Tap { at: 0.5, gain: 0.2, side: 0.6 }
+    return how
+}
+fn choruses(x: *Spec) -> chorus.Settings {
+    let (hz, depth) = (x.a as f32, (x.b * 0.001) as f32)
+    return match x.kind {
+        22 => chorus.Settings { voices: 1, seconds: 0.0005, depth, hz, again: 0.35, apart: 0.25, mix: 1.0 }
+        24 => chorus.Settings { voices: 6, seconds: 0.012, depth, hz, apart: 0.25, mix: 1.0 }
+        // It went that far to both sides of twelve.
+        _ => chorus.Settings { voices: 1, seconds: (0.012 - x.b * 0.001) as f32, depth: 2.0 * depth, hz, again: 0.15, apart: 0.25, mix: 1.0 }
+    }
+}
+/// What a place is whose lines of some 44 ms leave `decay` of a sound each time, and of that `damping` less of the high tones.
+up fn place(decay: f64, damping: f64) -> reverb.Settings {
+    let turn = math.TAU * 5000.0 / 48000.0
+    let left = decay * (1.0 - damping) / math.sqrt(1.0 - 2.0 * damping * math.cos(turn) + damping * damping)
+    let seconds = -0.1332 / math.log10(decay)
+    return reverb.Settings {
+        seconds: seconds as f32, high: (math.log10(decay) / math.log10(left)) as f32, high_hz: 5000.0, low: 1.0, size: 15.0, before: 0.0, early: 0.0, late: 0.52, width: 0.85, mix: 1.0,
+    }
+}
+fn places(x: *Spec) -> reverb.Settings {
+    var how = place(x.a, x.b)
+    if x.kind == 27 {
+        how.before = math.clamp(x.attack, 0.0, 0.25) as f32
+        how.early = db(x.makeup) * 0.3
+        how.width = math.min(x.q, 2.0) as f32
+    }
+    return how
+}
+
+type Made =
+    | Level
+    | Bands(*equalizer.Equalizer)
+    | Drive(*drive.Drive)
+    | Compress(*compressor.Compressor)
+    | Gate(*gate.Gate)
+    | Limit(*limiter.Limiter)
+    | Moves(*dynamic.Dynamic)
+    | Width(*width.Width)
+    | Echo(*echo.Echo)
+    | Chorus(*chorus.Chorus)
+    | Phase(*phaser.Phaser)
+    | Place(*reverb.Reverb)
+    | Transient(*transient.Transient)
+    | Pitch(*pitch.Pitch)
+    | Shift(*shift.Shift)
+
+fn ceiling(x: *Spec) -> limiter.Settings { return limiter.Settings { most: db(x.a), release: x.b as f32 } }
+fn phases(x: *Spec) -> phaser.Settings { return phaser.Settings { stages: 6, from_hz: 160.0, octaves: 3.32, hz: x.a as f32, again: x.b as f32, apart: 0.0, mix: 1.0 } }
+fn widens(x: *Spec) -> width.Settings { return width.Settings { width: x.a as f32 } }
+/// `Transient` for numbers that say how much there is to be added at the most: 0.3 is 1.3 times as loud.
+up fn strikes(attack: f64, sustain: f64) -> transient.Settings {
+    let most = units.to_db(1.0 + math.max(math.abs(attack), math.abs(sustain)))
+    return transient.Settings { attack: math.clamp(attack, -1.0, 1.0) as f32, body: math.clamp(sustain, -1.0, 1.0) as f32, most: most as f32 }
+}
+fn shifts(x: *Spec) -> shift.Settings {
+    if x.kind == 17 { return shift.Settings { hz: x.a as f32, both: true, apart: x.b as f32 } }
+    return shift.Settings { hz: x.a as f32, spread: x.b as f32 }
+}
+fn pitches(x: *Spec) -> pitch.Settings { return pitch.Settings { ratio: math.exp2(x.a / 12.0) as f32 } }
+// The lower it may go, the later it is.
+fn lowest(x: *Spec) -> f32 { return if x.a >= 0.0 { 1.0 } else if x.a >= -12.0 { 0.5 } else { 0.25 } }
+
+fn make(alloc: mem.Allocator, x: *Spec, rate: i64, bpm: f64) -> Made {
+    return match x.kind {
+        0 => Made.Level
+        4 | 5 | 6 => Made.Drive(drive.Drive.new(alloc, drives(x), if x.quality == 4 { 4 } else { 2 }, if x.quality == 1 { oversample.Way.Now } else { oversample.Way.Straight }))
+        7 => Made.Compress(compressor.Compressor.new(alloc, compresses(x), 0.0))
+        8 => Made.Gate(gate.Gate.new(alloc, gates(x), 0.0))
+        9 => Made.Width(width.Width.new(alloc, widens(x)))
+        10 | 25 => Made.Echo(echo.Echo.new(alloc, echoes(x, bpm), 4.0))
+        11 | 22 | 24 => Made.Chorus(chorus.Chorus.new(alloc, choruses(x)))
+        12 | 27 => Made.Place(reverb.Reverb.new(alloc, places(x), 15.0))
+        14 | 26 => Made.Moves(dynamic.Dynamic.new(alloc, moves(x)))
+        15 => Made.Limit(limiter.Limiter.new(alloc, ceiling(x), if x.lookahead > 0 { x.lookahead as f64 / rate as f64 } else { limiter.AHEAD }))
+        16 => Made.Transient(transient.Transient.new(alloc, strikes(x.a, x.b)))
+        17 | 28 => Made.Shift(shift.Shift.new(alloc, shifts(x)))
+        18 => Made.Pitch(pitch.Pitch.new(alloc, pitches(x), pitch.Setup { kind: stretch.Kind.Speech, lowest: lowest(x) }))
+        23 => Made.Phase(phaser.Phaser.new(alloc, phases(x)))
+        _ => Made.Bands(equalizer.Equalizer.new(alloc, bands(x)))
+    }
+}
+fn Made.effect(e: Made) -> ?mixer.Effect {
+    return match e {
+        Level => null
+        Bands(p) => p
+        Drive(p) => p
+        Compress(p) => p
+        Gate(p) => p
+        Limit(p) => p
+        Moves(p) => p
+        Width(p) => p
+        Echo(p) => p
+        Chorus(p) => p
+        Phase(p) => p
+        Place(p) => p
+        Transient(p) => p
+        Pitch(p) => p
+        Shift(p) => p
+    }
+}
+fn Made.turn(e: Made, x: *Spec, bpm: f64, over: f64) {
+    match e {
+        Level => { }
+        Bands(p) => p.dial.set(bands(x), over)
+        Drive(p) => p.dial.set(drives(x), over)
+        Compress(p) => p.dial.set(compresses(x), over)
+        Gate(p) => p.dial.set(gates(x), over)
+        Limit(p) => p.dial.set(ceiling(x), over)
+        Moves(p) => p.dial.set(moves(x), over)
+        Width(p) => p.dial.set(widens(x), over)
+        Echo(p) => p.dial.set(echoes(x, bpm), over)
+        Chorus(p) => p.dial.set(choruses(x), over)
+        Phase(p) => p.dial.set(phases(x), over)
+        Place(p) => p.dial.set(places(x), over)
+        Transient(p) => p.dial.set(strikes(x.a, x.b), over)
+        Pitch(p) => p.dial.set(pitches(x), over)
+        Shift(p) => p.dial.set(shifts(x), over)
+    }
+}
+
+/// How loud one of the filters, 1 to 3, 13 and 19 to 21, leaves a tone, as a factor. Others are said to leave all as it is.
+up fn magnitude(p: Spec, hz: f64, sr: f64) -> f64 {
+    if p.bypass || !(p.kind >= 1 && p.kind <= 3 || p.kind == 13 || p.kind >= 19 && p.kind <= 21) { return 1.0 }
+    var x = p
+    let all = bands(&x)
+    var (gain, turn) = all.bands[0].at(hz, sr)
+    if p.slope == 2 && p.kind == 13 {
+        gain *= gain
+        turn *= 2.0
+    }
+    return math.hypot(1.0 - p.wet + p.wet * gain * math.cos(turn), p.wet * gain * math.sin(turn))
+}
+
+// ---------------------------------------------------------------------------
+// The row
+
+type Unit = {
+    made: Made,
+    effect: ?mixer.Effect,
+    late: i64,
+    // The sound before it, as late as the effect is, and the one before the first of those that are linked.
+    was: block.Block,
+    later: delay.Later,
+    aside: delay.Later,
+    // What the ones after it go by has to wait as well.
+    key: delay.Later,
+    // How much of it there is, and what each side is multiplied with.
+    wet: f32,
+    sides: [2]f32,
+}
+
+/// `run`, `clear` and `set` are called by the same thread, or one after the other.
+up type Chain = {
+    /// By how many frames what comes out is later than what goes in; the same for as long as it lives.
+    latency: i64 = 0,
+    /// What `multitap` counts its beats by.
+    bpm: f64 = 120.0,
+    recipe: Recipe,
+    /// How often a sound came that was no number. All of it is cleared then, and silent.
+    faults: i64 = 0,
+    alloc: mem.Allocator,
+    sr: i64,
+    units: []Unit,
+    held: block.Block,
+    key: block.Block,
+    beat: f64 = 120.0,
+}
+
+fn sides(x: *Spec) -> [2]f32 {
+    if x.kind == 0 { return [db(x.a), db(x.a)] }
+    if x.kind == 9 { return [(1.0 - math.max(0.0, x.b)) as f32, (1.0 + math.min(0.0, x.b)) as f32] }
+    // What rings is as much louder as it rings longer, and six voices together are louder than one.
+    if x.kind == 19 { return [x.b as f32, x.b as f32] }
+    if x.kind == 24 { return [0.65, 0.65] }
+    return [1.0, 1.0]
+}
+fn Spec.much(x: *Spec) -> f32 { return if x.bypass { 0.0 } else { x.wet as f32 } }
+
+up fn Chain.free(self: *Chain) {
+    let a = self.alloc
+    loop i in 0..self.units.len {
+        let u = &self.units[i]
+        let e = u.effect
+        if e != null { e.free() }
+        u.was.free(a)
+        u.later.free()
+        u.aside.free()
+        u.key.free()
+    }
+    self.held.free(a)
+    self.key.free(a)
+    mem.free_array[Unit](a, self.units.ptr, self.units.len)
+    mem.destroy(a, self)
+}
+
+/// All that `r` needs, for two channels at `sr` frames a second. null if there is nothing in it, or a number makes no sense.
+up fn prepare(a: mem.Allocator, r: Recipe, sr: i64) -> ?*Chain {
+    if sr < 8000 || sr > 384000 || r.n < 1 || r.n > 12 { return null }
+    loop i in 0..r.n { if !valid(r.slots[i]) { return null } }
+    let two = block.STEREO
+    let p = mem.create[Chain](a)
+    p.* = Chain { alloc: a, sr, recipe: r, units: mem.alloc_array[Unit](a, r.n)[0..r.n], held: block.Block.new(a, two, sr), key: block.Block.new(a, two, sr) }
+    loop i in 0..r.n {
+        let x = &p.recipe.slots[i]
+        let made = make(a, x, sr, p.bpm)
+        let effect = made.effect()
+        var late = 0
+        // None of them refuses two channels.
+        if effect != null {
+            effect.prepare(sr, two) catch { panic("kit.synth.insert: an effect refused two channels") }
+            late = effect.latency()
+        }
+        p.units[i] = Unit {
+            made, effect, late, was: block.Block.new(a, two, sr), later: delay.Later.new(a, two, late), aside: delay.Later.new(a, two, late), key: delay.Later.new(a, two, late),
+            wet: x.much(), sides: sides(x),
+        }
+        p.latency += late
+    }
+    return p
+}
+
+/// As if nothing had gone through it yet.
+up fn Chain.clear(self: *Chain) {
+    loop i in 0..self.units.len {
+        let u = &self.units[i]
+        let e = u.effect
+        if e != null { e.clear() }
+        u.later.clear()
+        u.aside.clear()
+        u.key.clear()
+        u.wet = self.recipe.slots[i].much()
+        u.sides = sides(&self.recipe.slots[i])
+    }
+}
+
+/// Turns the one at `i`, while the sound goes on. `false` if a number makes no sense, or if it would be a different effect or
+/// as late as another: that takes a new row.
+up fn Chain.set(self: *Chain, i: i64, x: Spec) -> bool {
+    if i < 0 || i >= self.recipe.n || !valid(x) { return false }
+    let now = &self.recipe.slots[i]
+    var y = x
+    if now.kind != x.kind || now.quality != x.quality || now.lookahead != x.lookahead || x.kind == 18 && lowest(now) != lowest(&y) { return false }
+    y.id = now.id
+    self.recipe.slots[i] = y
+    self.units[i].made.turn(&self.recipe.slots[i], self.bpm, 0.01)
+    return true
+}
+
+/// Whether one of them goes by the sound it is given as a key.
+up fn Chain.uses_key(self: *Chain) -> bool {
+    loop i in 0..self.recipe.n {
+        let kind = self.recipe.slots[i].kind
+        if kind == 7 || kind == 8 || kind == 26 { return true }
+    }
+    return false
+}
+
+/// How many decibels `compress`, `gate`, `limit` or `dynamic` at `i` holds back just now.
+up fn Chain.reduction(self: *Chain, i: i64) -> f64 {
+    if i < 0 || i >= self.recipe.n { return 0.0 }
+    let gain = match self.units[i].made {
+        Compress(p) => p.held.get()
+        Gate(p) => p.held.get()
+        Limit(p) => p.held.get()
+        Moves(p) => p.held[0].get()
+        _ => 1.0 as f32
+    }
+    return -units.to_db(gain as f64)
+}
+
+fn copy(to: *block.Block, from: *block.Block) {
+    to.frames = from.frames
+    to.silent = from.silent
+    loop c in 0..2 { mem.copy_bytes(to.rows[c] as ^u8, from.rows[c] as ^u8, from.frames * 4) }
+}
+
+/// Changes a block of two channels in its place. `key`, if there is one, is what those that go by loudness hear instead of it.
+up fn Chain.run(self: *Chain, b: *block.Block, key: ?*block.Block) {
+    if !b.finite() || !(key == null || key.finite()) {
+        self.faults += 1
+        self.clear()
+        b.silent = false
+        b.clear()
+        return
+    }
+    let n = b.frames
+    // Three quarters of the way in 7 ms.
+    let part = (1.0 - math.exp(-200.0 * n as f64 / self.sr as f64)) as f32
+    if self.beat != self.bpm {
+        self.beat = self.bpm
+        loop i in 0..self.recipe.n { if self.recipe.slots[i].kind == 25 { self.units[i].made.turn(&self.recipe.slots[i], self.bpm, 0.05) } }
+    }
+    var hears = key
+    if key != null && self.latency > 0 {
+        copy(&self.key, key)
+        hears = &self.key
+    }
+    var linked = false
+    loop i in 0..self.units.len {
+        let u = &self.units[i]
+        let x = &self.recipe.slots[i]
+        let on = x.link && i + 1 < self.units.len
+        if on && !linked { copy(&self.held, b) }
+        let beside = on || linked
+        let first = u.wet
+        u.wet += (x.much() - u.wet) * part
+        if math.abs(u.wet - x.much()) < 1e-5 { u.wet = x.much() }
+        let whole = first == 1.0 && u.wet == 1.0
+        if !whole || u.late > 0 || x.placement != 0 {
+            copy(&u.was, b)
+            u.later.run(&u.was)
+        }
+        if beside { u.aside.run(&self.held) }
+        let e = u.effect
+        if x.placement != 0 && !b.silent {
+            let sign = if x.placement == 1 { 1.0 as f32 } else { -1.0 }
+            let (l, r) = (b.row(0), b.row(1))
+            loop k in 0..n {
+                l[k] = (l[k] + sign * r[k]) * 0.5
+                r[k] = l[k]
+            }
+        }
+        if e != null { e.run(b, hears) }
+        let to = sides(x)
+        if u.sides[0] != 1.0 || u.sides[1] != 1.0 || to[0] != 1.0 || to[1] != 1.0 {
+            let from = u.sides
+            u.sides += (to - from) * part
+            loop c in 0..2 { if math.abs(u.sides[c] - to[c]) < 1e-6 { u.sides[c] = to[c] } }
+            if !b.silent { loop c in 0..2 { block.scale(b.row(c), from[c], u.sides[c]) } }
+        }
+        if x.placement != 0 && !(b.silent && u.was.silent) {
+            // The other of the two is as it was.
+            let sign = if x.placement == 1 { 1.0 as f32 } else { -1.0 }
+            let (l, r, p, q) = (b.row(0), b.row(1), u.was.look(0), u.was.look(1))
+            loop k in 0..n {
+                let (new, old) = ((l[k] + r[k]) * 0.5, (p[k] - sign * q[k]) * 0.5)
+                l[k] = new + old
+                r[k] = sign * (new - old)
+            }
+        }
+        if !whole {
+            b.scale(first, u.wet)
+            // The last of those that are linked is mixed with what was before the first.
+            b.add(if linked && !on { &self.held } else { &u.was }, 1.0 - first, 1.0 - u.wet)
+        }
+        if hears != null && u.late > 0 { u.key.run(hears) }
+        linked = on
+    }
+}

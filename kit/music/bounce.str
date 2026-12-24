@@ -10,7 +10,10 @@ use kit.synth.catalog
 use kit.synth.archive
 use kit.synth.assets
 use kit.synth.values as v
-use kit.dsp.recording as rec
+use std.math as m
+use kit.audio.block
+use kit.audio.codec.wav
+use kit.synth.take
 use project
 use score
 use performance
@@ -82,7 +85,7 @@ up type Progress = {
     total: i64 = 0,
     stop: i64 = 0,
     done: i64 = 0,
-    target: rec.Target = rec.Target {},
+    target: take.Target = take.Target {},
     report: bool = false,
 }
 
@@ -107,7 +110,7 @@ up fn Progress.finished(self: *Progress) -> bool {
     return atom.load(&self.done, atom.Order.Acquire) != 0
 }
 
-up fn deliver(doc: *project.Document, bank: performance.Bank, path: str, bits: i64, stems: bool, issue: *v.Problem, job: *Progress) -> ?rec.Stats {
+up fn deliver(doc: *project.Document, bank: performance.Bank, path: str, bits: i64, stems: bool, issue: *v.Problem, job: *Progress) -> ?take.Stats {
     defer atom.store(&job.done, 1, atom.Order.Release)
     let a = doc.alloc
     // Async jobs already own all bindings. A synchronous print only needs
@@ -155,13 +158,11 @@ up fn deliver(doc: *project.Document, bank: performance.Bank, path: str, bits: i
         }
     }
     // The stems being written, closed before their files are deleted or put in place.
-    var stem: [26]?fs.File = [null; 26]
+    var stem: [26]?*wav.Out = [null; 26]
     defer {
         loop k in 0..26 {
-            match stem[k] {
-                null => {}
-                file => file.close()
-            }
+            let file = stem[k]
+            if file != null { file.free() }
         }
     }
     let id = time.now_ns()
@@ -170,8 +171,7 @@ up fn deliver(doc: *project.Document, bank: performance.Bank, path: str, bits: i
         let index = if k < 4 { k } else if k < 8 { k - 4 } else { k - 8 }
         files[k] = fmt.format(&tmp, "{}.{}-{}.wav", path, kind, index + 1)
         work[k] = fmt.format(&tmp, "{}.{}.writing", files[k], id)
-        stem[k] = rec.start_float(work[k], n, 48000)
-        if stem[k] == null {
+        stem[k] = wav.create(a, work[k], wav.Save { rate: 48000, layout: block.STEREO, as_: wav.As.Float }) catch {
             let _ = issue.fail(k + 1, "Cannot create stem")
             return null
         }
@@ -189,44 +189,44 @@ up fn deliver(doc: *project.Document, bank: performance.Bank, path: str, bits: i
             pos += length
         }
     } else {
-        // Each stereo float chunk occupies 64 KiB per stem.
-        let chunk = 8192
-        let data = mem.alloc_array[f32](a, outputs * chunk * 2)
-        defer mem.free_array[f32](a, data, outputs * chunk * 2)
         var base = 0
         loop base < n {
             if !job.update(base) {
                 let _ = issue.fail(0, "Cancelled")
                 return null
             }
-            let count = if n - base > chunk { chunk } else { n - base }
-            loop j in 0..count {
-                let i = base + j
-                let y = p.tick()
-                audio[2 * i] = y.l as f32
-                audio[2 * i + 1] = y.r as f32
+            let end = m.min(base + 8192, n)
+            loop base < end {
+                let count = p.next(end - base)
+                let (l, r) = (p.out.look(0), p.out.look(1))
+                loop i in 0..count {
+                    audio[2 * (base + i)] = l[i]
+                    audio[2 * (base + i) + 1] = r[i]
+                }
                 loop k in 0..outputs {
-                    let sample = if k < 4 { p.console.group_tap[k] } else if k < 8 { p.console.return_print[k - 4] } else { p.console.strip_tap[k - 8] }
-                    let pos = (k * chunk + j) * 2
-                    data[pos] = sample.l as f32
-                    data[pos + 1] = sample.r as f32
+                    let tap = if k < 4 { &p.console.group_tap[k] } else if k < 8 { &p.console.return_print[k - 4] } else { &p.console.strip_tap[k - 8] }
+                    let file = stem[k]
+                    var fine = file != null && tap.finite()
+                    if file != null && fine { file.write(tap.rows[0..2], count) catch { fine = false } }
+                    if !fine {
+                        let _ = issue.fail(k + 1, "Cannot append stem")
+                        return null
+                    }
                 }
+                base += count
             }
-            loop k in 0..outputs {
-                let file = stem[k]
-                if file == null || !rec.push_float(file, ^data[k * chunk * 2], count) {
-                    let _ = issue.fail(k + 1, "Cannot append stem")
-                    return null
-                }
-            }
-            base += count
         }
         loop k in 0..outputs {
-            match stem[k] {
-                null => {}
-                file => file.close()
-            }
+            let file = stem[k]
+            if file == null { continue }
+            var fine = true
+            file.finish() catch { fine = false }
+            file.free()
             stem[k] = null
+            if !fine {
+                let _ = issue.fail(k + 1, "Cannot append stem")
+                return null
+            }
         }
     }
     if p.plan.faults + p.faults > 0 {
@@ -237,11 +237,11 @@ up fn deliver(doc: *project.Document, bank: performance.Bank, path: str, bits: i
         let _ = issue.fail(0, "Cancelled")
         return null
     }
-    let stats = rec.master(a, audio, n, job.target)
+    let stats = take.master(a, audio, n, job.target)
     files[opened] = path
     work[opened] = fmt.format(&tmp, "{}.{}.master", path, id)
     opened += 1
-    if stats.invalid != 0 || !rec.write(a, work[opened - 1], audio, n, 48000, bits) {
+    if stats.invalid != 0 || !take.write(a, work[opened - 1], audio, n, 48000, bits) {
         let _ = issue.fail(0, "Cannot export master")
         return null
     }
@@ -274,7 +274,7 @@ up fn deliver(doc: *project.Document, bank: performance.Bank, path: str, bits: i
                     let _ = fs.delete_file(files[k])
                 }
                 if backup[k].len > 0 {
-                    rec.publish(backup[k], files[k]) catch {
+                    take.publish(backup[k], files[k]) catch {
                     }
                 }
             }
@@ -287,13 +287,13 @@ up fn deliver(doc: *project.Document, bank: performance.Bank, path: str, bits: i
         }
         if fs.exists(files[k]) {
             let old = fmt.format(&tmp, "{}.{}.previous", files[k], id)
-            rec.publish(files[k], old) catch {
+            take.publish(files[k], old) catch {
                 let _ = issue.fail(k + 1, "Cannot replace output")
                 return null
             }
             backup[k] = old
         }
-        rec.publish(work[k], files[k]) catch {
+        take.publish(work[k], files[k]) catch {
             let _ = issue.fail(k + 1, "Cannot publish output")
             return null
         }
@@ -304,7 +304,7 @@ up fn deliver(doc: *project.Document, bank: performance.Bank, path: str, bits: i
     return stats
 }
 
-up fn render(doc: *project.Document, bank: performance.Bank, path: str, bits: i64, stems: bool, issue: *v.Problem) -> ?rec.Stats {
+up fn render(doc: *project.Document, bank: performance.Bank, path: str, bits: i64, stems: bool, issue: *v.Problem) -> ?take.Stats {
     var progress = Progress {}
     return deliver(doc, bank, path, bits, stems, issue, &progress)
 }
@@ -318,7 +318,7 @@ up type Job = {
     stems: bool,
     issue: v.Problem = v.Problem {},
     progress: Progress = Progress {},
-    stats: ?rec.Stats = null,
+    stats: ?take.Stats = null,
     worker: sync.Thread = sync.Thread { handle: null },
 }
 
@@ -346,7 +346,7 @@ fn run(ptr: *u8) -> u32 {
     return 0
 }
 
-up fn start_bank(doc: *project.Document, bank: performance.Bank, path: str, bits: i64, stems: bool, target: rec.Target, issue: *v.Problem) -> ?*Job {
+up fn start_bank(doc: *project.Document, bank: performance.Bank, path: str, bits: i64, stems: bool, target: take.Target, issue: *v.Problem) -> ?*Job {
     if bank.samples != null || bank.slots != null {
         let _ = issue.fail(0, "Background export requires portable instrument bindings")
         return null
@@ -376,6 +376,6 @@ up fn start_bank(doc: *project.Document, bank: performance.Bank, path: str, bits
     return job
 }
 
-up fn start(doc: *project.Document, lib: *catalog.Library, path: str, bits: i64, stems: bool, target: rec.Target, issue: *v.Problem) -> ?*Job {
+up fn start(doc: *project.Document, lib: *catalog.Library, path: str, bits: i64, stems: bool, target: take.Target, issue: *v.Problem) -> ?*Job {
     return start_bank(doc, performance.Bank { library: lib }, path, bits, stems, target, issue)
 }

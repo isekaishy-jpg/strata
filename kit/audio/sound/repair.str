@@ -1,0 +1,537 @@
+//! What is wrong with a recording taken out of it: noise, hum, clicks, tops that were cut off. For tools, offline.
+//!
+//!     var r = take.raw(alloc)
+//!     repair.clicks(&r, repair.Clicks { })
+//!     repair.hum(&r, repair.Hum { hz: 60.0 })
+//!     try repair.noise(&r, repair.Noise { from: 0.2, to: 0.9 })        // where nothing else is heard
+//!
+//! As steps of a list they are in `sound.edit`.
+
+use std.math
+use std.mem
+use kit.audio.block
+use kit.audio.filter
+use kit.audio.sound
+use kit.math.fourier
+
+/// Takes the mean away, by which some devices shift all they record: it takes room, and clicks at each cut.
+up fn mean(r: *sound.Raw) {
+    loop c in 0..r.layout.channels {
+        let row = r.row(c)
+        var sum = 0.0
+        loop x in row { sum += x as f64 }
+        let off = (sum / math.max(row.len, 1) as f64) as f32
+        loop i in 0..row.len { row[i] -= off }
+    }
+}
+
+/// The hum of the mains and what rings with it.
+up type Hum = {
+    /// 50 in most of the world, 60 in America and parts of Japan.
+    hz: f32 = 50.0,
+    /// How many multiples of it go, the first being itself.
+    many: i64 = 6,
+    /// How narrow the cut at `hz` is: all are as many hertz wide as it. A wider one follows mains that wander, and takes more
+    /// of the sound.
+    q: f32 = 30.0,
+}
+up fn hum(r: *sound.Raw, how: Hum) {
+    var b = block.Block.new(r.alloc, r.layout, r.rate)
+    defer b.free(r.alloc)
+    loop k in 1..how.many + 1 {
+        let hz = how.hz * k as f32
+        if !(hz > 0.0) || hz as f64 > r.rate as f64 * 0.45 { break }
+        let band = filter.Band { shape: filter.Shape.Notch, hz, q: math.min(how.q * k as f32, 100.0) }
+        // Forward and then backward, so that no tone is moved in time.
+        loop back in [false, true][..] {
+            var f = filter.Filter { }
+            var at = 0
+            loop at < r.frames {
+                let n = math.min(r.frames - at, block.FRAMES)
+                b.frames = n
+                loop c in 0..r.layout.channels {
+                    let (row, to) = (r.row(c), b.row(c))
+                    loop i in 0..n { to[i] = row[if back { r.frames - 1 - at - i } else { at + i }] }
+                }
+                f.run(&b, band)
+                loop c in 0..r.layout.channels {
+                    let (row, from) = (r.row(c), b.look(c))
+                    loop i in 0..n { row[if back { r.frames - 1 - at - i } else { at + i }] = from[i] }
+                }
+                at += n
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Holes, and what goes best into them
+
+// How many frames foretell one, and how long the pieces are that are looked at.
+let ORDER = 32
+let PIECE = 2048
+// What goes wrong for longer than this is no click.
+let LONGEST = 48
+
+type Mender = { even: f32, w: [PIECE]f32, v: [PIECE]f64, a: [ORDER + 1]f64, bad: [PIECE]bool, where_: [PIECE]i64, m: [PIECE * (ORDER + 1)]f64, y: [PIECE]f64 }
+
+// The sum of what `a` and `b` give times each other.
+fn products(a: ^f64, b: ^f64, n: i64) -> f64 {
+    var (sum, i) = ([0.0; 4], 0)
+    loop i + 4 <= n {
+        sum += (^a[i] as *[4]f64).* * (^b[i] as *[4]f64).*
+        i += 4
+    }
+    var out = math.sum(sum)
+    loop i < n {
+        out += a[i] * b[i]
+        i += 1
+    }
+    return out
+}
+
+// How each frame follows from those beside it: `a[0]` is 1, and the sum of `a[k] * x[i - k]` is what is new at `i`. What is
+// marked does not count. The piece fades in and out for it, or its two ends would be learnt as well.
+fn Mender.learn(d: *Mender, x: []f32) {
+    let v = d.v[0..x.len]
+    loop i in 0..x.len { v[i] = if d.bad[i] { 0.0 } else { (x[i] * d.w[i]) as f64 } }
+    var sum: [ORDER + 1]f64 = [0.0; ORDER + 1]
+    loop k in 0..ORDER + 1 { sum[k] = products(v.ptr, ^v[k], x.len - k) }
+    d.a = [0.0; ORDER + 1]
+    d.a[0] = 1.0
+    if sum[0] <= 1e-12 { return }
+    // A little noise under it keeps it from resting on nothing.
+    var left = sum[0] * (1.0 + 1e-7)
+    loop m in 1..ORDER + 1 {
+        var s = sum[m]
+        loop k in 1..m { s += d.a[k] * sum[m - k] }
+        let turn = -s / left
+        // With frames left out the sums may not go together.
+        if !(math.abs(turn) < 0.99999) { return }
+        let old = d.a
+        loop k in 1..m { d.a[k] = old[k] + turn * old[m - k] }
+        d.a[m] = turn
+        left *= 1.0 - turn * turn
+    }
+}
+
+// Puts into the marked frames what makes the sum of the squares of all that is new the least (Janssen's way). Those within
+// `ORDER` of the ends stay as they are.
+fn Mender.fill(d: *Mender, x: []f32) {
+    var n = 0
+    loop i in 0..x.len {
+        if !d.bad[i] { continue }
+        if i < ORDER || i >= x.len - ORDER {
+            d.bad[i] = false
+            continue
+        }
+        d.where_[n] = i
+        n += 1
+    }
+    var with: [ORDER + 1]f64 = [0.0; ORDER + 1]
+    loop k in 0..ORDER + 1 { loop j in 0..ORDER + 1 - k { with[k] += d.a[j] * d.a[j + k] } }
+    // An equation for each hole. It has to do with those before it that are within `ORDER` of it, so with no more than that
+    // many: `m[i * W + b]` is what hole `i` has to do with hole `i - b`.
+    let W = ORDER + 1
+    let (m, y) = (d.m[..], d.y[..])
+    loop i in 0..n {
+        loop b in 0..math.min(i, ORDER) + 1 {
+            let far = d.where_[i] - d.where_[i - b]
+            m[i * W + b] = if far <= ORDER { with[far] } else { 0.0 }
+        }
+        m[i * W] += 1e-9 * with[0]
+        y[i] = 0.0
+        loop k in 1..ORDER + 1 {
+            let (l, r) = (d.where_[i] - k, d.where_[i] + k)
+            if !d.bad[l] { y[i] -= with[k] * x[l] as f64 }
+            if !d.bad[r] { y[i] -= with[k] * x[r] as f64 }
+        }
+    }
+    // Cholesky's way, and then its two halves one after the other.
+    loop i in 0..n {
+        let first = math.max(i - ORDER, 0)
+        loop j in first..i + 1 {
+            var s = m[i * W + i - j]
+            loop k in first..j { if j - k <= ORDER { s -= m[i * W + i - k] * m[j * W + j - k] } }
+            m[i * W + i - j] = if i == j { math.sqrt(math.max(s, 1e-30)) } else { s / m[j * W] }
+        }
+        loop k in first..i { y[i] -= m[i * W + i - k] * y[k] }
+        y[i] /= m[i * W]
+    }
+    loop q in 0..n {
+        let i = n - 1 - q
+        loop k in i + 1..math.min(i + W, n) { y[i] -= m[k * W + k - i] * y[k] }
+        y[i] /= m[i * W]
+        x[d.where_[i]] = y[i] as f32
+    }
+}
+
+// How far off half of what is foretold is at most: a click among them does not change it. Rounded up to one of
+// 64 steps of 3 decibels.
+fn usual(off: []f32) -> f32 {
+    var many: [64]i64 = [0; 64]
+    loop x in off { many[math.clamp((math.log2(math.max(x, 1e-9)) * 2.0 + 60.0) as i64, 0, 63)] += 1 }
+    var (seen, step) = (0, 0)
+    loop step < 63 && seen * 2 < off.len {
+        seen += many[step]
+        step += 1
+    }
+    return math.exp2((step as f32 - 60.0) * 0.5)
+}
+
+// Marks clicks. Before a click's first frame all is clean, so what is foretold of that one is far off, and so is, backward,
+// what is foretold of its last. Where a sound begins it is the other way round: first it goes wrong backward, then forward.
+// What was marked is left out of what is learnt, and then marked anew. Says whether there is any.
+fn Mender.find(d: *Mender, x: []f32, much: f32) -> bool {
+    d.learn(x)
+    d.bad = [false; PIECE]
+    var (fore, back, both) = ([0.0 as f32; PIECE], [0.0 as f32; PIECE], [0.0 as f32; PIECE])
+    // Four frames at once; the last few are done twice.
+    let four = fn(p: ^f32) -> [4]f64 { return (p as *[4]f32).* as [4]f64 }
+    var at = ORDER
+    loop {
+        at = math.min(at, x.len - ORDER - 4)
+        var (f, b) = ([0.0; 4], [0.0; 4])
+        loop k in 0..ORDER + 1 {
+            f += four(^x[at - k]) * d.a[k]
+            b += four(^x[at + k]) * d.a[k]
+        }
+        let (u, v) = (math.abs(f) as [4]f32, math.abs(b) as [4]f32)
+        (^fore[at] as *[4]f32).* = u
+        (^back[at] as *[4]f32).* = v
+        (^both[at] as *[4]f32).* = math.min(u, v)
+        at += 4
+        if at >= x.len - ORDER { break }
+    }
+    d.even = math.max(usual(both[ORDER..x.len - ORDER]), 1e-5)
+    let limit = d.even * much
+    var (any, i, end) = (false, ORDER, 0)
+    loop i < x.len - ORDER {
+        if fore[i] <= limit {
+            i += 1
+            continue
+        }
+        let first = i
+        end = 0
+        // As long as another begins where one ends they are one.
+        loop {
+            var last = 0
+            loop k in i..math.min(i + LONGEST, x.len - ORDER) { if back[k] > limit { last = k } }
+            if last == 0 { break }
+            end = last + 1
+            i = end
+            loop i < math.min(end + 4, x.len - ORDER) && fore[i] <= limit { i += 1 }
+            if i >= math.min(end + 4, x.len - ORDER) { break }
+        }
+        i = math.max(end, first + 1)
+        // What goes on for longer is meant, a drum, a consonant; and so is what does not stand out from what comes after it as
+        // it does from what was before.
+        if end > 0 && end - first <= LONGEST {
+            let (before, after) = (both[math.max(first - 2 * LONGEST, ORDER)..first], both[end..math.min(end + 2 * LONGEST, x.len - ORDER)])
+            let most = math.max(block.peak(fore[first..end]), block.peak(back[first..end]))
+            if most < math.max(usual(before), usual(after)) * much { continue }
+            // A sound that begins here.
+            if block.peak(x[end..math.min(end + 2 * LONGEST, x.len)]) > block.peak(x[math.max(first - 2 * LONGEST, 0)..first]) * 4.0 + limit { continue }
+            loop k in first..end { d.bad[k] = true }
+            any = true
+        }
+    }
+    return any
+}
+
+// Whether it is as even as anywhere once a hole is filled. Where a string was struck or a voice's cords closed it is not: what
+// comes after goes with no other beginning, so that was no click.
+fn Mender.settled(d: *Mender, x: []f32, first: i64, end: i64) -> bool {
+    let (from, to) = (math.max(first, ORDER), math.min(end + ORDER, x.len))
+    var sum = 0.0
+    loop i in from..to {
+        var f = 0.0
+        loop k in 0..ORDER + 1 { f += d.a[k] * x[i - k] as f64 }
+        sum += f * f
+    }
+    // Noise is off by some three times the usual, which is the lesser of two and the middle of many.
+    return math.sqrt(sum / (to - from) as f64) < d.even as f64 * 4.0
+}
+
+// Whether what was in a hole comes again: the same some way before or after it, by more than it is like what was put in. So do
+// a string's and a voice's steep edges, once a period; a click does not.
+fn again(was: []f32, x: []f32, first: i64, end: i64) -> bool {
+    let (from, to) = (math.max(first - 16, 0), math.min(end + 16, x.len))
+    var changed = 0.0
+    loop i in first..end { changed += math.pow((was[i] - x[i]) as f64, 2.0) }
+    loop far in ORDER..x.len / 2 {
+        loop by in [-far, far][..] {
+            if from + by < 0 || to + by > x.len { continue }
+            var (off, i) = (0.0, from)
+            loop i < to && off < changed * 0.25 {
+                let d = (was[i] - was[i + by]) as f64
+                off += d * d
+                i += 1
+            }
+            if off < changed * 0.25 { return true }
+        }
+    }
+    return false
+}
+
+// Mends piece by piece, each half over the one before, and each only what begins in its middle: near its ends a hole may be cut
+// in two, and the piece beside sees all of it. Clicks if `much` is not 0, else what is cut at `top`.
+fn mend(r: *sound.Raw, much: f32, top: f32) {
+    let long = math.min(PIECE, r.frames)
+    if long < ORDER * 4 { return }
+    let d = mem.create[Mender](r.alloc)
+    defer mem.destroy(r.alloc, d)
+    loop i in 0..long { d.w[i] = (0.5 - 0.5 * math.cos(math.TAU * (i as f64 + 0.5) / long as f64)) as f32 }
+    loop c in 0..r.layout.channels {
+        let row = r.row(c)
+        var (at, done) = (0, 0)
+        loop {
+            at = math.min(at, r.frames - long)
+            let last = at + long >= r.frames
+            let to = if last { r.frames } else { at + PIECE / 4 * 3 }
+            let x = row[at..at + long]
+            d.bad = [false; PIECE]
+            var was: [PIECE]f32 = [0.0; PIECE]
+            mem.copy_bytes(was[..].ptr as ^u8, x.ptr as ^u8, long * 4)
+            var any = false
+            if much > 0.0 {
+                // Clicks hide as long as they are in what is learnt. To leave too much out of it does no harm, so whatever
+                // might be one goes first; what is one is said at the end.
+                loop _ in 0..3 { let _ = d.find(x, much * 0.3) }
+                any = d.find(x, much)
+            } else {
+                loop i in 1..long - 1 {
+                    // One frame alone up there is a top, and not a cut one.
+                    let cut = math.abs(x[i]) >= top && (math.abs(x[i - 1]) >= top || math.abs(x[i + 1]) >= top)
+                    d.bad[i] = cut
+                    any = any || cut
+                }
+            }
+            if any {
+                // First by what is known, then a few times by that and what was put in: the fourth hardly differs from the
+                // third.
+                let bad = d.bad
+                loop _ in 0..4 {
+                    d.learn(x)
+                    d.bad = bad
+                    d.fill(x)
+                    d.bad = [false; PIECE]
+                }
+                // What was cut was higher than the cut, and on the same side.
+                if much == 0.0 { loop i in 0..long { if bad[i] && (math.abs(x[i]) < math.abs(was[i]) || x[i] * was[i] < 0.0) { x[i] = was[i] } } }
+                var ours = false
+                loop i in 0..long {
+                    if bad[i] && (i == 0 || !bad[i - 1]) {
+                        ours = at + i >= done && at + i < to
+                        if ours && much > 0.0 {
+                            var end = i
+                            loop end < long && bad[end] { end += 1 }
+                            ours = d.settled(x, i, end) && !again(was[0..long], x, i, end)
+                        }
+                    }
+                    if bad[i] && !ours { x[i] = was[i] }
+                }
+            }
+            done = to
+            if last { break }
+            at += PIECE / 2
+        }
+    }
+}
+
+up type Clicks = {
+    /// How far something must stand out from what is to be expected there, in times of what usually does. More leaves faint
+    /// clicks, less begins to take what belongs to the sound: at 12 plucked strings suffer.
+    much: f32 = 20.0,
+}
+/// Clicks and crackle, up to 48 frames each. Every frame is foretold from those before and from those after it; where the one
+/// goes wrong and then the other, what goes best with all around is put in. Drums, voices and music stay as they are.
+up fn clicks(r: *sound.Raw, how: Clicks) { mend(r, math.max(how.much, 1.0), 0.0) }
+
+up type Tops = {
+    /// From where on it is cut off. 0 is 0.99 of the furthest there is.
+    at: f32 = 0.0,
+}
+/// Tops that were cut off because it was too loud, put on again as they must have been by what is around. They go
+/// beyond where they were cut: bring it down afterwards.
+up fn tops(r: *sound.Raw, how: Tops) {
+    var most = how.at
+    if !(most > 0.0) { loop c in 0..r.layout.channels { most = math.max(most, block.peak(r.row(c)) * 0.99) } }
+    if most > 0.0 { mend(r, 0.0, most) }
+}
+
+// ---------------------------------------------------------------------------
+// Noise
+
+up type Noise = {
+    /// Where nothing but the noise is heard, in seconds: a 23rd of one at least, and better half a one.
+    from: f64 = 0.0,
+    to: f64 = 0.5,
+    /// What is left of it, as a factor. The less, the more what is left sounds like water.
+    keep: f32 = 0.15,
+    /// Only between these.
+    low_hz: f32 = 0.0,
+    high_hz: f32 = 100000.0,
+}
+/// Takes even noise out: hiss, wind of a fan, the room. `Err.Refused` if the stretch that shows it is too short.
+up fn noise(r: *sound.Raw, how: Noise) -> void ! block.Err {
+    // Some 40 ms at a time, a quarter of that apart.
+    var n = 256
+    loop n * 25 < r.rate { n *= 2 }
+    let (hop, half) = (n / 4, n / 2 + 1)
+    let first = math.clamp(math.round(how.from * r.rate as f64), 0.0, r.frames as f64) as i64
+    let last = math.clamp(math.round(how.to * r.rate as f64), 0.0, r.frames as f64) as i64
+    if last - first < n { return err(block.Err.Refused) }
+
+    var plan = fourier.Real.new[f32](r.alloc, n)
+    defer plan.free()
+    let room = mem.alloc_array[f32](r.alloc, n * 2 + half * 4 + r.frames + n)
+    defer mem.free_array[f32](r.alloc, room, n * 2 + half * 4 + r.frames + n)
+    let (w, x, rest) = (room[0..n], room[n..2 * n], room[2 * n..2 * n + half * 4 + r.frames + n])
+    let (re, im, print, clean) = (rest[0..half], rest[half..2 * half], rest[2 * half..3 * half], rest[3 * half..4 * half])
+    let out = rest[4 * half..4 * half + r.frames + n]
+    loop i in 0..n { w[i] = math.sin(math.PI * (i as f64 + 0.5) / n as f64) as f32 }
+    loop c in 0..r.layout.channels {
+        let row = r.row(c)
+        loop i in 0..half {
+            print[i] = 0.0
+            clean[i] = 0.0
+        }
+        let looks = (last - first - n) / hop + 1
+        loop k in 0..looks {
+            loop i in 0..n { x[i] = row[first + k * hop + i] * w[i] }
+            plan.forward(x, re, im)
+            loop i in 0..half { print[i] += (re[i] * re[i] + im[i] * im[i]) / looks as f32 }
+        }
+        loop i in 0..out.len { out[i] = 0.0 }
+        // From before the beginning to after the end, so that each frame is in four.
+        var at = hop - n
+        loop at < r.frames {
+            loop i in 0..n { x[i] = if at + i >= 0 && at + i < r.frames { row[at + i] * w[i] } else { 0.0 } }
+            plan.forward(x, re, im)
+            loop i in 0..half {
+                let hz = i as f32 * r.rate as f32 / n as f32
+                let (power, under) = (re[i] * re[i] + im[i] * im[i], print[i] + 1e-12)
+                // How much more than noise there is: mostly by what it was a moment ago, so that no single tone of the noise
+                // pops up (Ephraim and Malah's way).
+                let more = 0.98 * clean[i] / under + 0.02 * math.max(power / under - 1.0, 0.0)
+                let gain = more / (1.0 + more)
+                clean[i] = gain * gain * power
+                let by = if hz >= how.low_hz && hz <= how.high_hz { math.max(gain, how.keep) } else { 1.0 }
+                re[i] *= by
+                im[i] *= by
+            }
+            plan.back(re, im, x)
+            // The window twice, four times over each other, comes to 2.
+            loop i in 0..n { if at + i >= 0 { out[at + i] += x[i] * w[i] * 0.5 } }
+            at += hop
+        }
+        loop i in 0..r.frames { row[i] = out[i] }
+    }
+    return ok()
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+// Some tones of a voice, the same each time.
+test fn voice(r: *sound.Raw) {
+    loop c in 0..r.layout.channels {
+        let row = r.row(c)
+        loop i in 0..row.len {
+            let t = i as f64 / r.rate as f64
+            row[i] = (0.3 * math.sin(t * 1391.0) + 0.15 * math.sin(t * 4127.0 + c as f64) + 0.08 * math.sin(t * 9733.0)) as f32
+        }
+    }
+}
+test fn apart(a: *sound.Raw, b: *sound.Raw, from: i64, to: i64) -> f64 {
+    var sum = 0.0
+    loop i in from..to { sum += math.pow((a.row(0)[i] - b.row(0)[i]) as f64, 2.0) }
+    return math.sqrt(sum / (to - from) as f64)
+}
+
+test "clicks go, and what is around them stays to the bit" {
+    var (a, b) = (sound.Raw.new(&mem.heap, 48000, block.STEREO, 48000), sound.Raw.new(&mem.heap, 48000, block.STEREO, 48000))
+    defer {
+        a.free()
+        b.free()
+    }
+    voice(&a)
+    voice(&b)
+    var seed: u32 = 7
+    loop i in 0..48000 {
+        seed = seed *% 1664525 +% 1013904223
+        let x = ((seed >> 16) as f32 / 65536.0 - 0.5) * 0.002
+        a.row(0)[i] += x
+        b.row(0)[i] += x
+    }
+    // From one frame to thirty.
+    loop k in 0..30 { loop i in 0..k + 1 { b.row(0)[1000 + k * 1500 + i] += if ((i / 5) & 1) == 0 { 0.4 } else { -0.3 } } }
+    let before = apart(&a, &b, 0, 48000)
+    clicks(&b, Clicks { })
+    assert(apart(&a, &b, 0, 48000) < before * 0.05)
+    var changed = 0
+    loop i in 0..48000 { if a.row(0)[i] != b.row(0)[i] { changed += 1 } }
+    assert(changed < 465 + 30 * 8)
+    // One without any stays as it was.
+    voice(&b)
+    voice(&a)
+    clicks(&b, Clicks { })
+    assert(apart(&a, &b, 0, 48000) == 0.0)
+}
+
+test "tops come back" {
+    var (a, b) = (sound.Raw.new(&mem.heap, 44100, block.MONO, 30000), sound.Raw.new(&mem.heap, 44100, block.MONO, 30000))
+    defer {
+        a.free()
+        b.free()
+    }
+    voice(&a)
+    voice(&b)
+    loop i in 0..30000 { b.row(0)[i] = math.clamp(b.row(0)[i], -0.35, 0.35) }
+    let before = apart(&a, &b, 0, 30000)
+    tops(&b, Tops { })
+    assert(apart(&a, &b, 0, 30000) < before * 0.1 && block.peak(b.row(0)) > 0.5)
+}
+
+test "noise goes, tones stay, and so does silence" {
+    var (a, b) = (sound.Raw.new(&mem.heap, 48000, block.MONO, 96000), sound.Raw.new(&mem.heap, 48000, block.MONO, 96000))
+    defer {
+        a.free()
+        b.free()
+    }
+    voice(&a)
+    loop i in 0..24000 { a.row(0)[i] = 0.0 }
+    var seed: u32 = 7
+    loop i in 0..96000 {
+        seed = seed *% 1664525 +% 1013904223
+        b.row(0)[i] = a.row(0)[i] + ((seed >> 16) as f32 / 65536.0 - 0.5) * 0.04
+    }
+    let (quiet, loud) = (apart(&a, &b, 4000, 20000), apart(&a, &b, 40000, 90000))
+    try noise(&b, Noise { from: 0.0, to: 0.45 })
+    // By 16 decibels where nothing else is, and where there is something still by much.
+    assert(apart(&a, &b, 4000, 20000) < quiet * 0.17 && apart(&a, &b, 40000, 90000) < loud * 0.35)
+    // Too short to tell what the noise is.
+    noise(&b, Noise { from: 0.0, to: 0.01 }) catch |e| {
+        assert(e == block.Err.Refused)
+        return
+    }
+    assert(false)
+}
+
+test "hum and the mean go" {
+    var (a, b) = (sound.Raw.new(&mem.heap, 48000, block.STEREO, 96000), sound.Raw.new(&mem.heap, 48000, block.STEREO, 96000))
+    defer {
+        a.free()
+        b.free()
+    }
+    voice(&a)
+    voice(&b)
+    loop i in 0..96000 {
+        let t = i as f64 / 48000.0 * math.TAU * 50.0
+        b.row(0)[i] += (0.1 * math.sin(t) + 0.05 * math.sin(3.0 * t) + 0.02) as f32
+    }
+    mean(&b)
+    hum(&b, Hum { })
+    assert(apart(&a, &b, 24000, 72000) < 0.003)
+}

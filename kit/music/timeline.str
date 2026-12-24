@@ -1,6 +1,8 @@
 //! Compile the score once. The same event order, voice pool, controls,
 //! sampler rotations and layer buses drive live, dry and mixed outputs.
-use kit.dsp.chain as dsp
+use kit.audio.block
+use kit.audio.delay
+use kit.synth.insert as dsp
 use std.time
 use std.mem
 use std.math as m
@@ -11,7 +13,7 @@ use kit.synth.studio as st
 use kit.synth.parameters as par
 use kit.synth.instrument as inst
 use kit.synth.motion as mo
-use kit.dsp.material
+use kit.synth.material
 use kit.synth.graph
 use score
 use performance as perf
@@ -74,6 +76,9 @@ type State = {
     inserts: [9]?*dsp.Chain = [null; 9],
     pools: [8]?^graph.Plan = [null; 8],
     rack: st.Rack,
+    desk: ?*st.Desk = null,
+    // What goes through a layer's own effects.
+    parts: [8]?*block.Block = [null; 8],
     controls: ?^par.Controls = null,
     rr: [128]i64 = [0; 128],
     macro: [8]f64 = [0.0; 8],
@@ -90,8 +95,11 @@ type State = {
     slew: f64 = 0.0,
     lanes: vec.Vec[Lane],
     lag: i64 = 0,
-    direct: st.Delay = st.Delay {},
-    layers: [10]dsp.Alignment = [dsp.Alignment {}; 10],
+    // Each layer, the rest of the sound and what goes past the rack wait for the slowest; and that for the rack.
+    layers: [10]delay.Later,
+    direct: delay.Later,
+    // Whether `rack` is to be told to `desk`, or the macros to the effects.
+    turned: bool = false,
     rack_lag: i64 = 0,
     piano: f64 = 0.0,
     soundboard: material.Shell = material.Shell {},
@@ -107,7 +115,10 @@ type Track = {
     sostenuto: bool = false,
     tail: i64 = 0,
     state: ?*State = null,
-    align: dsp.Alignment = dsp.Alignment {},
+    align: delay.Later,
+    // What it plays, and what goes past its rack.
+    main: block.Block,
+    direct: block.Block,
 }
 
 up type Plan = {
@@ -123,12 +134,13 @@ up type Plan = {
     // key can independently re-enable the track without replaying its score.
     frozen_mask: i64 = 0,
     tap_track: i64 = -1,
-    tap: d.Stereo = d.Stereo {},
+    tap: block.Block,
     events: vec.Vec[Event],
     tempos: vec.Vec[Tempo],
     tracks: ^Track,
     count: i64,
     bus: ^d.Stereo,
+    sum: block.Block,
     synth: e.PolySynth,
     frame: i64 = 0,
     next: i64 = 0,
@@ -153,11 +165,21 @@ up type Plan = {
 
 up fn Plan.free(self: *Plan) {
     loop i in 0..self.count {
-        self.tracks[i].align.resize(self.alloc, 0)
+        self.tracks[i].align.free()
+        self.tracks[i].main.free(self.alloc)
+        self.tracks[i].direct.free(self.alloc)
         let state = self.tracks[i].state
         if state != null {
-            loop j in 0..10 {
-                state.layers[j].resize(self.alloc, 0)
+            loop j in 0..10 { state.layers[j].free() }
+            state.direct.free()
+            let desk = state.desk
+            if desk != null { desk.free() }
+            loop j in 0..8 {
+                let part = state.parts[j]
+                if part != null {
+                    part.free(self.alloc)
+                    mem.destroy[block.Block](self.alloc, part)
+                }
             }
             loop j in 0..state.lanes.len {
                 state.lanes.ptr[j].points.free()
@@ -188,6 +210,8 @@ up fn Plan.free(self: *Plan) {
     self.events.free()
     self.tempos.free()
     self.synth.free()
+    self.sum.free(self.alloc)
+    self.tap.free(self.alloc)
     mem.free_array[Event](self.alloc, self.keys, 256)
     mem.free_array[Track](self.alloc, self.tracks, self.count + 1)
     mem.free_array[d.Stereo](self.alloc, self.bus, 10 * self.count + 1)
@@ -279,9 +303,9 @@ up fn prepare(a: mem.Allocator, piece: *score.Score, sr: i64, mask: i64, bank: p
     let n = piece.tracks.len
     let tracks = mem.alloc_array[Track](a, n + 1)
     loop i in 0..n {
-        tracks[i] = Track {}
+        tracks[i] = Track { align: delay.Later.new(a, block.STEREO, 0), main: block.Block.new(a, block.STEREO, sr), direct: block.Block.new(a, block.STEREO, sr) }
     }
-    var plan = Plan { keys: mem.alloc_array[Event](a, 256), alloc: a, synth: e.PolySynth.init(a, sr, 64), events: vec.Vec.new[Event](a), tempos: vec.Vec.new[Tempo](a), bus: mem.alloc_array[d.Stereo](a, 10 * n + 1), tracks: tracks, count: n }
+    var plan = Plan { keys: mem.alloc_array[Event](a, 256), alloc: a, synth: e.PolySynth.init(a, sr, 64), events: vec.Vec.new[Event](a), tempos: vec.Vec.new[Tempo](a), sum: block.Block.new(a, block.STEREO, sr), tap: block.Block.new(a, block.STEREO, sr), bus: mem.alloc_array[d.Stereo](a, 10 * n + 1), tracks: tracks, count: n }
     var complete = false
     defer {
         if !complete {
@@ -289,6 +313,7 @@ up fn prepare(a: mem.Allocator, piece: *score.Score, sr: i64, mask: i64, bank: p
         }
     }
     plan.synth.fx_enabled = false
+    loop i in 0..10 * n + 1 { plan.bus[i] = d.Stereo { } }
     loop i in 0..piece.tempos.len {
         let t = piece.tempos.ptr[i]
         if t.bpm <= 0.0 || !d.is_finite(t.bpm) || i > 0 && t.tick < piece.tempos.ptr[i - 1].tick {
@@ -323,7 +348,9 @@ up fn prepare(a: mem.Allocator, piece: *score.Score, sr: i64, mask: i64, bank: p
             ct[j] = par.Controls { spec: &p.layers[j].mod }
         }
         let state = mem.create[State](a)
-        state.* = State { p: p, rack: p.rack, controls: ct, lanes: vec.Vec.new[Lane](a), macro: p.defaults, defaults: p.defaults, live_value: p.defaults, slew: 1.0 - m.exp(-1.0 / (0.006 * sr as f64)) }
+        // Ten of them: `[x; 10]` would be one, ten times.
+        let none = fn(a: mem.Allocator) -> delay.Later { return delay.Later.new(a, block.STEREO, 0) }
+        state.* = State { p: p, rack: p.rack, layers: [none(a), none(a), none(a), none(a), none(a), none(a), none(a), none(a), none(a), none(a)], direct: delay.Later.new(a, block.STEREO, 0), controls: ct, lanes: vec.Vec.new[Lane](a), macro: p.defaults, defaults: p.defaults, live_value: p.defaults, slew: 1.0 - m.exp(-1.0 / (0.006 * sr as f64)) }
         tracks[i].state = state
         if (!bank.dry || bank.monitor_track >= 0 && bank.monitor_track != i) && tracks[i].enabled {
             state.inserts[8] = dsp.prepare(a, p.inserts, sr)
@@ -349,7 +376,11 @@ up fn prepare(a: mem.Allocator, piece: *score.Score, sr: i64, mask: i64, bank: p
             }
         }
         if tracks[i].enabled && p.processed && (!bank.dry || bank.monitor_track >= 0 && bank.monitor_track != i) {
-            state.rack_lag = st.latency(p.rack.factor)
+            let desk = st.Desk.new(a, p.rack, sr)
+            state.desk = desk
+            state.rack_lag = desk.latency
+            state.direct.free()
+            state.direct = delay.Later.new(a, block.STEREO, desk.latency)
         }
         var longest = 0
         loop j in 0..p.count {
@@ -362,11 +393,17 @@ up fn prepare(a: mem.Allocator, piece: *score.Score, sr: i64, mask: i64, bank: p
             let chain = state.inserts[j]
             let layer = &p.layers[j]
             if chain != null || layer.send >= 0.0 {
-                state.layers[j].resize(a, longest - (if chain == null { 0 } else { chain.latency }) + (layer.delay_ms * sr as f64 * 0.001) as i64)
+                state.layers[j].free()
+                state.layers[j] = delay.Later.new(a, block.STEREO, longest - (if chain == null { 0 } else { chain.latency }) + (layer.delay_ms * sr as f64 * 0.001) as i64)
+                let part = mem.create[block.Block](a)
+                part.* = block.Block.new(a, block.STEREO, sr)
+                state.parts[j] = part
             }
         }
-        state.layers[8].resize(a, longest)
-        state.layers[9].resize(a, longest)
+        loop j in 8..10 {
+            state.layers[j].free()
+            state.layers[j] = delay.Later.new(a, block.STEREO, longest)
+        }
         let master = state.inserts[8]
         state.lag = longest + state.rack_lag + (if master != null { master.latency } else { 0 })
         if state.lag > plan.latency {
@@ -375,7 +412,8 @@ up fn prepare(a: mem.Allocator, piece: *score.Score, sr: i64, mask: i64, bank: p
     }
     loop i in 0..n {
         let state = tracks[i].state
-        tracks[i].align.resize(a, plan.latency - (if state != null { state.lag } else { 0 }))
+        tracks[i].align.free()
+        tracks[i].align = delay.Later.new(a, block.STEREO, plan.latency - (if state != null { state.lag } else { 0 }))
     }
     loop i in 0..piece.controls.len {
         var c = piece.controls.ptr[i]
@@ -628,6 +666,7 @@ fn State.update(self: *State, beat: f64, bpm: f64, frame: i64) {
                 par.adjust(&self.rack, &self.p.rack, i, fx[i])
             }
         }
+        self.turned = true
     }
     loop i in 0..self.p.count {
         ct[i].macro = self.macro
@@ -647,19 +686,28 @@ fn State.update(self: *State, beat: f64, bpm: f64, frame: i64) {
             }
         }
     }
+    if self.p.bound > 0 { self.turned = true }
+}
+
+// Tells the effects what the macros turned, once a block.
+fn State.turn(self: *State) {
+    if !self.turned { return }
+    self.turned = false
+    let desk = self.desk
+    if desk != null { desk.set(&self.rack) }
     loop i in 0..self.p.bound {
         let r = &self.p.bindings[i]
         let chain = self.inserts[r.bus]
-        if chain != null {
-            let slot = &chain.recipe.slots[r.slot]
-            let x = r.range.eval(self.macro[r.macro]) + (if r.range.absolute { 0.0 } else { r.base })
-            match r.field {
-                0 => slot.a = x
-                1 => slot.b = x
-                2 => slot.wet = x
-                _ => slot.q = x
-            }
+        if chain == null { continue }
+        var slot = chain.recipe.slots[r.slot]
+        let x = r.range.eval(self.macro[r.macro]) + (if r.range.absolute { 0.0 } else { r.base })
+        match r.field {
+            0 => slot.a = x
+            1 => slot.b = x
+            2 => slot.wet = x
+            _ => slot.q = x
         }
+        let _ = chain.set(r.slot, slot)
     }
 }
 
@@ -1157,11 +1205,16 @@ up fn Plan.rewind(self: *Plan, hard: bool) {
         let state = tr.state
         if state != null {
             if hard {
-                state.rack.clear()
+                state.rack = state.p.rack
+                let desk = state.desk
+                if desk != null {
+                    desk.set(&state.rack)
+                    desk.clear()
+                }
                 state.soundboard = material.Shell {}
                 state.cached = false
                 state.edits = state.saved
-                state.direct = st.Delay {}
+                state.direct.clear()
                 loop j in 0..10 {
                     state.layers[j].clear()
                 }
@@ -1247,10 +1300,10 @@ up fn Plan.locate(self: *Plan, bank: perf.Bank, target: i64, policy: i64) {
     }
 }
 
-fn Plan.step(self: *Plan, bank: perf.Bank, outputs: ?^d.Stereo, playing: bool) -> d.Stereo {
+fn Plan.listens(self: *Plan, i: i64) -> bool { return self.tracks[i].enabled && (i >= 63 || (self.listen_mask & 1 << i) != 0) }
+// Everything about one frame but its sound: automation, events, and where it is.
+fn Plan.control(self: *Plan, bank: perf.Bank, playing: bool) {
     let clock = self.frame + self.monitor_frames
-    let sampled = self.profile && clock % 64 == 0
-    var mark = if sampled { time.now_ns() } else { 0 }
     loop self.tempo + 1 < self.tempos.len && self.tempos.ptr[self.tempo + 1].frame <= self.frame {
         self.tempo += 1
     }
@@ -1258,25 +1311,14 @@ fn Plan.step(self: *Plan, bank: perf.Bank, outputs: ?^d.Stereo, playing: bool) -
     let sr = self.synth.sr as f64
     let beat = t.beat + (self.frame - t.frame) as f64 * t.bpm / (60.0 * sr)
     loop i in 0..self.count {
-        if i < 63 && (self.listen_mask & 1 << i) == 0 {
-            continue
-        }
-        self.bus[2 * i] = d.Stereo {}
-        self.bus[2 * i + 1] = d.Stereo {}
         let state = self.tracks[i].state
-        if state != null && self.tracks[i].enabled {
-            loop k in 0..state.p.count {
-                if state.inserts[k] != null || state.p.layers[k].send >= 0.0 {
-                    self.bus[self.count * 2 + i * 8 + k] = d.Stereo {}
-                }
-            }
-            state.update(beat, t.bpm, self.frame)
-            let ct = state.controls
-            if self.monitor_frames > 0 && !playing && ct != null {
-                loop j in 0..state.p.count {
-                    ct[j].frame = clock
-                    ct[j].beat = beat + self.monitor_frames as f64 * t.bpm / (60.0 * sr)
-                }
+        if state == null || !self.tracks[i].enabled || !self.listens(i) { continue }
+        state.update(beat, t.bpm, self.frame)
+        let ct = state.controls
+        if self.monitor_frames > 0 && !playing && ct != null {
+            loop j in 0..state.p.count {
+                ct[j].frame = clock
+                ct[j].beat = beat + self.monitor_frames as f64 * t.bpm / (60.0 * sr)
             }
         }
     }
@@ -1292,138 +1334,208 @@ fn Plan.step(self: *Plan, bank: perf.Bank, outputs: ?^d.Stereo, playing: bool) -
         }
     }
     self.frame += 1
-    if sampled {
-        let now = time.now_ns()
-        self.control_ns += now - mark
-        mark = now
-    }
-    self.tap = d.Stereo {}
-    self.synth.render_buses(self.bus, self.count * 10)
-    if sampled {
-        let now = time.now_ns()
-        self.voices_ns += now - mark
-        mark = now
-    }
-    var sum = d.Stereo {}
-    loop i in 0..self.count {
-        let tr = &self.tracks[i]
-        if !tr.enabled || i < 63 && (self.listen_mask & 1 << i) == 0 {
-            if outputs != null {
-                outputs[i] = d.Stereo {}
-            }
-            continue
-        }
-        let state = tr.state
-        var x = self.bus[i * 2]
-        if i == self.tap_track {
-            self.tap.l = x.l + self.bus[i * 2 + 1].l
-            self.tap.r = x.r + self.bus[i * 2 + 1].r
-        }
-        var lag = 0
-        if state != null {
-            x = state.layers[8].tick(x)
-            self.bus[i * 2 + 1] = state.layers[9].tick(self.bus[i * 2 + 1])
-            loop k in 0..state.p.count {
-                let effect = state.inserts[k]
-                let layer = &state.p.layers[k]
-                if effect != null || layer.send >= 0.0 {
-                    let raw = self.bus[self.count * 2 + i * 8 + k]
-                    if i == self.tap_track {
-                        self.tap.l += raw.l
-                        self.tap.r += raw.r
-                    }
-                    let y = state.layers[k].tick(if effect != null { effect.tick(raw, -1.0) } else { raw })
-                    if layer.send >= 0.0 {
-                        x.l += y.l * layer.send
-                        x.r += y.r * layer.send
-                        self.bus[i * 2 + 1].l += y.l * layer.bypass_send
-                        self.bus[i * 2 + 1].r += y.r * layer.bypass_send
-                    } else if state.p.layers[k].direct {
-                        self.bus[i * 2 + 1].l += y.l
-                        self.bus[i * 2 + 1].r += y.r
-                    } else {
-                        x.l += y.l
-                        x.r += y.r
-                    }
-                }
-            }
-            lag = state.lag
-            if state.p.processed && (!bank.dry || bank.monitor_track >= 0 && bank.monitor_track != i) {
-                if x.l != 0.0 || x.r != 0.0 {
-                    tr.tail = self.synth.sr * 2
-                }
-                if tr.tail > 0 {
-                    x = state.rack.process(x, sr)
-                    tr.tail -= 1
-                    if tr.tail == 0 {
-                        state.rack.clear()
-                    }
-                }
-            }
-            let direct = state.direct.tick(self.bus[i * 2 + 1], state.rack_lag)
-            x.l += direct.l
-            x.r += direct.r
-            if state.piano > 0.0 {
-                let model = material.Resonance { ratio: 1.0, decay: 1.8, spread: 0.004 }
-                let y = state.soundboard.tick(&model, 110.0, sr, 0.01 * (x.l + x.r) * tr.sustain, 0.0)
-                x.l += state.piano * y
-                x.r += state.piano * y
-            }
-            let master = state.inserts[8]
-            if master != null {
-                x = master.tick(x, -1.0)
-            }
-        }
-        if lag < self.latency {
-            x = tr.align.tick(x)
-        }
-        if i < 16 {
-            x.l *= self.trim[i]
-            x.r *= self.trim[i]
-        }
-        if !d.is_finite(x.l) || !d.is_finite(x.r) {
-            self.faults += 1
-            x = d.Stereo {}
-            if state != null {
-                state.rack.clear()
-            }
-        }
-        x.l *= tr.gain
-        x.r *= tr.gain
-        if outputs != null {
-            outputs[i] = x
-        }
-        sum.l += x.l
-        sum.r += x.r
-    }
-    if sampled {
-        self.layers_ns += time.now_ns() - mark
-        self.profiled += 1
-    }
-    if self.synth.fx_enabled {
-        return self.synth.rack.process(sum, -1.0)
-    }
-    return sum
 }
 
-up fn Plan.tick(self: *Plan, bank: perf.Bank, outputs: ?^d.Stereo, playing: bool) -> d.Stereo {
+// Frame `f` of a bus into a block, and the bus is empty again. The block is no longer silent once there is something.
+fn take(bus: ^d.Stereo, to: *block.Block, f: i64) {
+    let x = bus[0]
+    to.rows[0][f] = x.l as f32
+    to.rows[1][f] = x.r as f32
+    if x.l != 0.0 || x.r != 0.0 {
+        to.silent = false
+        bus[0] = d.Stereo { }
+    }
+}
+
+// What the voices of a track made, through its effects, into `main`.
+fn Plan.finish(self: *Plan, bank: perf.Bank, i: i64) {
+    let (tr, n) = (&self.tracks[i], self.sum.frames)
+    let state = tr.state
+    let x = &tr.main
+    if i == self.tap_track {
+        self.tap.add(x, 1.0, 1.0)
+        self.tap.add(&tr.direct, 1.0, 1.0)
+    }
+    if state != null {
+        state.turn()
+        let past = &tr.direct
+        state.layers[8].run(x)
+        state.layers[9].run(past)
+        loop k in 0..state.p.count {
+            let part = state.parts[k]
+            if part == null { continue }
+            let layer = &state.p.layers[k]
+            if i == self.tap_track { self.tap.add(part, 1.0, 1.0) }
+            let effect = state.inserts[k]
+            if effect != null { effect.run(part, null) }
+            state.layers[k].run(part)
+            if layer.send >= 0.0 {
+                x.add(part, layer.send as f32, layer.send as f32)
+                past.add(part, layer.bypass_send as f32, layer.bypass_send as f32)
+            } else {
+                (if layer.direct { past } else { x }).add(part, 1.0, 1.0)
+            }
+        }
+        let desk = state.desk
+        if desk != null {
+            if !x.silent { tr.tail = self.synth.sr * 2 }
+            if tr.tail > 0 {
+                desk.run(x)
+                tr.tail -= n
+                if tr.tail <= 0 {
+                    tr.tail = 0
+                    desk.clear()
+                }
+            }
+        }
+        state.direct.run(past)
+        x.add(past, 1.0, 1.0)
+        if state.piano > 0.0 {
+            let model = material.Resonance { ratio: 1.0, decay: 1.8, spread: 0.004 }
+            let (l, r) = (x.row(0), x.row(1))
+            loop f in 0..n {
+                let y = state.piano * state.soundboard.tick(&model, 110.0, self.synth.sr as f64, 0.01 * (l[f] + r[f]) as f64 * tr.sustain, 0.0)
+                l[f] += y as f32
+                r[f] += y as f32
+            }
+        }
+        let master = state.inserts[8]
+        if master != null { master.run(x, null) }
+    }
+    tr.align.run(x)
+    if !x.finite() {
+        self.faults += 1
+        x.clear()
+        if state != null {
+            let desk = state.desk
+            if desk != null { desk.clear() }
+        }
+    }
+    let gain = (tr.gain * (if i < 16 { self.trim[i] } else { 1.0 })) as f32
+    x.scale(gain, gain)
+}
+
+// Up to a block of all tracks, each in its `main`, and together in `sum`.
+fn Plan.piece(self: *Plan, bank: perf.Bank, n: i64, playing: bool) {
+    let sampled = self.profile
+    self.sum.frames = n
+    self.sum.clear()
+    self.tap.frames = n
+    self.tap.clear()
+    loop i in 0..self.count {
+        let tr = &self.tracks[i]
+        tr.main.frames = n
+        tr.direct.frames = n
+        tr.main.clear()
+        tr.direct.clear()
+        let state = tr.state
+        if state == null || !self.listens(i) { continue }
+        loop k in 0..state.p.count {
+            let part = state.parts[k]
+            if part != null {
+                part.frames = n
+                part.clear()
+            }
+        }
+    }
+    loop f in 0..n {
+        // One frame of a block tells how long they take.
+        let timed = sampled && f == 0
+        var mark = if timed { time.now_ns() } else { 0 }
+        self.control(bank, playing)
+        if timed {
+            let now = time.now_ns()
+            self.control_ns += now - mark
+            mark = now
+        }
+        self.synth.render_buses(self.bus, self.count * 10)
+        if timed { self.voices_ns += time.now_ns() - mark }
+        loop i in 0..self.count {
+            let tr = &self.tracks[i]
+            take(^self.bus[2 * i], &tr.main, f)
+            take(^self.bus[2 * i + 1], &tr.direct, f)
+            let state = tr.state
+            if state == null { continue }
+            loop k in 0..state.p.count {
+                let part = state.parts[k]
+                if part != null { take(^self.bus[self.count * 2 + i * 8 + k], part, f) }
+            }
+        }
+    }
+    let mark = if sampled { time.now_ns() } else { 0 }
+    loop i in 0..self.count {
+        if !self.listens(i) {
+            self.tracks[i].main.clear()
+            continue
+        }
+        self.finish(bank, i)
+        self.sum.add(&self.tracks[i].main, 1.0, 1.0)
+    }
+    if sampled {
+        self.layers_ns += (time.now_ns() - mark) / n
+        self.profiled += 1
+    }
+    if self.synth.fx_enabled { self.synth.rack.run(&self.sum, null) }
+}
+
+/// The next `frames`, at most `block.FRAMES`: all of it is in `sum` then, and each track in `out`.
+up fn Plan.run(self: *Plan, bank: perf.Bank, frames: i64, playing: bool) {
     self.synth.sample_bank = bank.samples
     // A stationary monitor must not consume the arrangement's preroll.
     if !self.primed && playing {
-        loop i in 0..self.latency {
-            let _ = self.step(bank, null, playing)
+        var left = self.latency
+        loop left > 0 {
+            let n = m.min(left, block.FRAMES)
+            self.piece(bank, n, playing)
+            left -= n
         }
         self.primed = true
     }
-    return self.step(bank, outputs, playing)
+    self.piece(bank, frames, playing)
+}
+/// What a track played in the last block. It may be changed.
+up fn Plan.out(self: *Plan, track: i64) -> *block.Block { return &self.tracks[track].main }
+/// The same, and the first 16 tracks each into a block of its own, for `mix.Mixer.run`.
+up fn Plan.feed(self: *Plan, bank: perf.Bank, to: *[16]block.Block, frames: i64, playing: bool) {
+    self.run(bank, frames, playing)
+    loop i in 0..16 {
+        let b = &to[i]
+        b.frames = frames
+        b.clear()
+        if i < self.count { b.add(&self.tracks[i].main, 1.0, 1.0) }
+    }
+}
+/// The next `frames`, as many as you like: all of it, two channels woven into `out`.
+up fn Plan.render(self: *Plan, bank: perf.Bank, out: ^f32, frames: i64) {
+    var at = 0
+    loop at < frames {
+        let n = m.min(frames - at, block.FRAMES)
+        self.run(bank, n, true)
+        let (l, r) = (self.sum.look(0), self.sum.look(1))
+        loop i in 0..n {
+            out[2 * (at + i)] = l[i]
+            out[2 * (at + i) + 1] = r[i]
+        }
+        at += n
+    }
+}
+/// One frame, for whoever goes frame by frame: many times dearer than blocks. `outputs` is one for each track.
+up fn Plan.tick(self: *Plan, bank: perf.Bank, outputs: ?^d.Stereo, playing: bool) -> d.Stereo {
+    self.run(bank, 1, playing)
+    if outputs != null {
+        loop i in 0..self.count {
+            let x = self.out(i)
+            outputs[i] = d.Stereo { l: x.rows[0][0] as f64, r: x.rows[1][0] as f64 }
+        }
+    }
+    return d.Stereo { l: self.sum.rows[0][0] as f64, r: self.sum.rows[1][0] as f64 }
 }
 
 /// Live keys have their own clock. Keep the arrangement and its preroll
 /// parked even if the monitor is the only renderer running.
-up fn Plan.monitor(self:*Plan,bank:perf.Bank,outputs:?^d.Stereo)->d.Stereo {
+up fn Plan.monitor(self: *Plan, bank: perf.Bank, frames: i64) {
     let cursor = self.frame
-    let y = self.tick(bank,outputs,false)
-    self.monitor_frames += self.frame-cursor
+    self.run(bank, frames, false)
+    self.monitor_frames += self.frame - cursor
     self.frame = cursor
-    return y
 }

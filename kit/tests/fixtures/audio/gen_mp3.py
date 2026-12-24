@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Generate the MP3 fixtures for tests/audio_codecs.str (`mp3:` tests).
+"""Generate the MP3 fixtures for tests/audio_files.str.
 
 usage: python gen_mp3.py --refdec <refdec_scalar.exe> [--refdec-simd <refdec.exe>]
 
