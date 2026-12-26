@@ -23,8 +23,8 @@ def remove_soon(path):
             time.sleep(0.25)
 
 
-def build_and_run(strata, src, debug, timeout=20):
-    """Build `src` with `strata` (from memory) and run it.
+def build_and_run(strata, src, debug, timeout=20, build_timeout=180):
+    """Build `src` with `strata` (from memory) and run it, neither for longer than its limit in seconds.
 
     Returns `(error, stdout, returncode, stderr)`: `error` is a message when the build failed,
     else None.
@@ -32,7 +32,10 @@ def build_and_run(strata, src, debug, timeout=20):
     with tempfile.TemporaryDirectory(prefix='strata_check_') as work:
         exe = os.path.join(work, 'p.exe')
         args = [strata, 'build', '-', '-o', exe] + (['--debug'] if debug else [])
-        b = subprocess.run(args, input=src, capture_output=True, encoding='utf-8', errors='replace', cwd=work)
+        try:
+            b = subprocess.run(args, input=src, capture_output=True, encoding='utf-8', errors='replace', timeout=build_timeout, cwd=work)
+        except subprocess.TimeoutExpired:
+            return f'was not built{" --debug" if debug else ""} within {build_timeout} s', '', -1, ''
         if b.returncode != 0:
             return f'build failed{" --debug" if debug else ""}: {(b.stdout + b.stderr).strip()[:400]}', '', b.returncode, ''
         try:
@@ -66,7 +69,7 @@ def fuzz(name, strata, out, count, seed, program, compare, debug_every=3):
             failures += 1
             os.makedirs(out, exist_ok=True)
             path = os.path.join(out, f'{name}{it}.str')
-            with open(path, 'w', newline='\n') as f:
+            with open(path, 'w', newline='\n', encoding='utf-8') as f:
                 f.write(src)
             print(f'{name}{it}: {bad} (source: {path})', flush=True)
     print(f'done {count}, failures {failures}', flush=True)

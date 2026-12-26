@@ -98,10 +98,10 @@ def gen_type(rng, k):
             return OPS[op](c, r) if left else OPS[op](r, c)
         return text, holds
 
-    def body(names):
+    def body(names, most=4):
         """Statements on `a`, `b` and `t`, and what they make of `t`, given the functions of those names."""
         lines, steps = [], []
-        for _ in range(rng.randint(1, 4)):
+        for _ in range(rng.randint(1, most) if most == 4 else rng.randint(2, most)):
             at = rng.randrange(len(names))
             text, holds = ask(names[at])
             form = rng.randrange(5)
@@ -138,6 +138,20 @@ def gen_type(rng, k):
             for s in steps:
                 r = s(r, a, b, fs)
             expect.append(r)
+
+    # One answer asked two or three times in a short function, so that one test settles the next.
+    for m in range(6):
+        text, gives = tree(rng, t, rng.choice([1, 2, 2]), rng.choice([[-1, 0, 1], [0, 1], [-1, 1]]))
+        out.append(f'fn way{k}_{m}(a: {t}, b: {t}) -> i64 {{\n    return {text}\n}}')
+        lines, steps = body([f'way{k}_{m}'], 3)
+        out.append(f'fn again{k}_{m}(a: {t}, b: {t}) -> i64 {{\n    var t: i64 = 0\n    ' + '\n    '.join(lines) + '\n    return t\n}')
+        mains.append(f'    loop i in 0..{n} {{ loop j in 0..{n} {{ io.println_i64(again{k}_{m}(V{k}[i], V{k}[j])) }} }}')
+        for _, a in vals:
+            for _, b in vals:
+                r = 0
+                for s in steps:
+                    r = s(r, a, b, [gives])
+                expect.append(r)
 
     # Handed to a function that asks in a loop, named and from a variable.
     takes = rng.randint(1, 2)

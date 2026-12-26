@@ -1,0 +1,602 @@
+//! Snappy: as fast as LZ4 and as small, and what many databases, table files and network protocols have inside. Between two
+//! programs of one's own `lz4` is read faster.
+//!
+//!     let small = snappy.compress_block(row, snappy.Usual, alloc)          // bare: what databases mean by Snappy
+//!     var back = try snappy.decompress_block(small.slice(), 1 << 20, alloc)  // at most 1 MB
+//!     let file = snappy.compress(data, snappy.Usual, alloc)                // with frames and checksums, as a .sz file has it
+//!     var r = try snappy.Reader.new(&file, snappy.Reading { }, alloc)      // those a part at a time, an io.Reader itself
+//!     var w = snappy.Writer.new(&file, snappy.Usual, alloc)                // an io.Writer itself
+//!
+//! A bare block says how long it is unpacked, and holds up to 4 GB. A frame holds as much as one likes, and has no end: where
+//! the data stops between two of its parts, nothing is missing as far as it can tell.
+
+use std.io
+use std.mem
+use std.vec
+use kit.compress.base.copy
+use kit.compress.base.find
+use kit.compress.base.stream
+use kit.compress.crc
+use kit.compress.format
+
+/// How hard to look: `Fast`, `Usual` or `Small`, or a copy of one with other numbers.
+up type Effort = { find: find.How }
+/// For while someone waits.
+up let Fast: Effort = Effort { find: find.How { look: find.Quick.look, bits: 12 } }
+/// When nothing else is said.
+up let Usual: Effort = Effort { find: find.Quick }
+/// For what is written once and read often. Reading it is no slower.
+up let Small: Effort = Effort { find: find.Chained }
+
+// It could refer to all of 4 GB, but some readers go no further than this.
+let RULES = find.Rules { window: 65535 }
+
+// ---------------------------------------------------------------------------
+// The block
+
+fn put_run(to: ^u8, n: i64) -> ^u8 {
+    let x = n - 1
+    if x < 60 {
+        to[0] = (x << 2) as u8
+        return ^to[1]
+    }
+    let more = if x < 1 << 8 { 1 } else if x < 1 << 16 { 2 } else if x < 1 << 24 { 3 } else { 4 }
+    to[0] = ((59 + more) << 2) as u8
+    loop k in 0..more { to[1 + k] = (x >> (8 * k)) as u8 }
+    return ^to[1 + more]
+}
+
+// A repeat of 4 to 64.
+fn put_repeat(to: ^u8, far: i64, n: i64) -> ^u8 {
+    if n < 12 && far < 2048 {
+        to[0] = (1 | (n - 4) << 2 | far >> 8 << 5) as u8
+        to[1] = far as u8
+        return ^to[2]
+    }
+    to[0] = (2 | (n - 1) << 2) as u8
+    to[1] = far as u8
+    to[2] = (far >> 8) as u8
+    return ^to[3]
+}
+
+// The most a block of `n` bytes can become here: a repeat never takes more than it saves with the run before it, and a run one
+// byte in sixty more than it is.
+fn most_of(n: i64) -> i64 { return n + n / 50 + 16 }
+
+fn write(data: []u8, steps: []find.Step, to: ^u8) -> i64 {
+    var p = to
+    var size = data.len
+    loop size >= 128 {
+        p[0] = (size | 128) as u8
+        p = ^p[1]
+        size >>= 7
+    }
+    p[0] = size as u8
+    p = ^p[1]
+    var i = 0
+    loop s in steps {
+        let n = s.plain as i64
+        if n > 0 {
+            p = put_run(p, n)
+            if n <= 32 && i + 32 <= data.len { copy.bytes(p, ^data.ptr[i], 32) } else { mem.copy_bytes(p, ^data.ptr[i], n) }
+            p = ^p[n]
+        }
+        var len = s.len as i64
+        i += n + len
+        // No less than 4 may be left for the last.
+        loop len >= 68 {
+            p = put_repeat(p, s.far as i64, 64)
+            len -= 64
+        }
+        if len > 64 {
+            p = put_repeat(p, s.far as i64, 60)
+            len -= 60
+        }
+        if len > 0 { p = put_repeat(p, s.far as i64, len) }
+    }
+    return p as i64 - to as i64
+}
+
+// Appends `data` as a block.
+fn put(f: *find.Find, steps: *vec.Vec[find.Step], data: []u8, out: *vec.Vec[u8]) {
+    steps.clear()
+    f.clear()
+    f.steps(data, 0, 0, data.len, steps)
+    out.reserve(most_of(data.len) + 32)
+    out.len += write(data, steps.slice(), ^out.ptr[out.len])
+}
+
+/// `data` as a bare block; at most 4 GB.
+up fn compress_block(data: []u8, effort: Effort, alloc: mem.Allocator) -> vec.Vec[u8] {
+    assert(data.len < 1 << 32)
+    var out = vec.Vec.new[u8](alloc)
+    var f = find.Find.new(effort.find, RULES, data.len, alloc)
+    defer f.free()
+    var steps = vec.Vec.new[find.Step](alloc)
+    defer steps.free()
+    put(&f, &steps, data, &out)
+    return out
+}
+
+// So much more room than a block takes lets it be unpacked quickly to its end.
+let SPARE = 80
+
+type Told = { size: i64, at: i64 }
+fn read_size(b: []u8) -> Told ! format.Err {
+    var x = 0
+    loop i in 0..5 {
+        if i == b.len { return err(format.Err.Truncated) }
+        x |= (b[i] & 127) as i64 << (7 * i)
+        if b[i] < 128 { return if x < 1 << 32 { ok(Told { size: x, at: i + 1 }) } else { err(format.Err.Corrupt) } }
+    }
+    return err(format.Err.Corrupt)
+}
+
+/// How long the bare block `data` is unpacked; `null` if it cannot be one.
+up fn block_size(data: []u8) -> ?i64 {
+    let told = read_size(data) catch { return null }
+    return told.size
+}
+
+// Unpacks what follows the size, `size` bytes, to `out`, where `there` may be written.
+fn read(data: []u8, out: ^u8, size: i64, there: i64) -> void ! format.Err {
+    let p = data.ptr
+    let end = data.len
+    // Up to here a step needs few questions: a byte and 64, or a byte and four.
+    let safe_in = end - 70
+    let safe_out = (if there < size + SPARE { there } else { size + SPARE }) - 70 - copy.PAST
+    var i = 0
+    var o = 0
+    loop i < end {
+        let t = p[i] as i64
+        i += 1
+        var n = (t >> 2) + 1
+        if (t & 3) == 0 {
+            if n <= 16 && i <= safe_in && o <= safe_out {
+                copy.sixteen(^out[o], ^p[i])
+            } else {
+                if n > 60 {
+                    let more = n - 60
+                    if more > end - i { return err(format.Err.Truncated) }
+                    n = 0
+                    loop k in 0..more { n |= p[i + k] as i64 << (8 * k) }
+                    n += 1
+                    i += more
+                }
+                if n > end - i { return err(format.Err.Truncated) }
+                if n > size - o { return err(format.Err.Corrupt) }
+                if n + copy.PAST <= there - o && n + copy.PAST <= end - i { copy.bytes(^out[o], ^p[i], n) } else { mem.copy_bytes(^out[o], ^p[i], n) }
+            }
+            i += n
+            o += n
+            continue
+        }
+        var far = 0
+        if (t & 3) == 1 {
+            if i == end { return err(format.Err.Truncated) }
+            far = (t >> 5) << 8 | p[i] as i64
+            n = ((t >> 2) & 7) + 4
+            i += 1
+        } else if (t & 3) == 2 {
+            if end - i < 2 { return err(format.Err.Truncated) }
+            far = (^p[i] as ^u16)[0] as i64
+            i += 2
+        } else {
+            if end - i < 4 { return err(format.Err.Truncated) }
+            far = (^p[i] as ^u32)[0] as i64
+            i += 4
+        }
+        if far == 0 || far > o { return err(format.Err.Corrupt) }
+        if o <= safe_out {
+            if far >= 16 && n <= 16 { copy.sixteen(^out[o], ^out[o - far]) } else { copy.repeat(^out[o], far, n) }
+        } else {
+            if n > size - o { return err(format.Err.Corrupt) }
+            if n + copy.PAST <= there - o { copy.repeat(^out[o], far, n) } else { copy.repeat_exact(^out[o], far, n) }
+        }
+        o += n
+    }
+    return if o == size { ok() } else { err(if o < size { format.Err.Truncated } else { format.Err.Corrupt }) }
+}
+
+/// A bare block unpacked, at most `most` bytes.
+up fn decompress_block(data: []u8, most: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    let told = try read_size(data)
+    if told.size > most { return err(format.Err.TooLarge) }
+    // Three bytes become 64 at most.
+    if told.size / 22 > data.len { return err(format.Err.Truncated) }
+    var out = vec.Vec.new[u8](alloc)
+    errdefer out.free()
+    out.try_reserve(told.size + SPARE) catch { return err(format.Err.NoMemory) }
+    try read(data[told.at..], out.ptr, told.size, out.cap)
+    out.len = told.size
+    return ok(out)
+}
+
+/// A bare block unpacked to the front of `room`: how long it was, or `TooLarge` if it does not fit. Takes no memory.
+up fn decompress_block_into(data: []u8, room: []u8) -> i64 ! format.Err {
+    let told = try read_size(data)
+    if told.size > room.len { return err(format.Err.TooLarge) }
+    try read(data[told.at..], room.ptr, told.size, room.len)
+    return ok(told.size)
+}
+
+// ---------------------------------------------------------------------------
+// The frame
+
+// The first part of every file, and what each begins with: its kind in one byte and its length in three.
+let MARK: [10]u8 = [0xff, 6, 0, 0, 0x73, 0x4e, 0x61, 0x50, 0x70, 0x59]
+let PACKED = 0
+let PLAIN = 1
+// Those from here on may be passed over; those between are not known.
+let PASSED = 0x80
+// So many bytes are in one part at most, and so many it takes at the very worst, by whatever program.
+let PART = 65536
+let LARGEST = 76494
+
+let CRC = crc.CRC32C
+fn sum_of(b: []u8) -> u32 {
+    let x = CRC.checksum(b) as u32
+    return (x >> 15 | x << 17) +% 0xa282ead8
+}
+fn get32(p: ^u8) -> u32 { return (p as ^u32)[0] }
+
+fn put_part(f: *find.Find, steps: *vec.Vec[find.Step], data: []u8, out: *vec.Vec[u8]) {
+    let head = out.len
+    let sum = sum_of(data)
+    out.extend("\0\0\0\0")
+    loop k in 0..4 { out.push((sum >> (8 * k) as u32) as u8) }
+    let from = out.len
+    put(f, steps, data, out)
+    // What saves less than an eighth is not worth the reader's time.
+    if out.len - from > data.len - data.len / 8 {
+        out.len = from
+        out.extend(data)
+        out.ptr[head] = PLAIN as u8
+    }
+    let n = out.len - from + 4
+    loop k in 0..3 { out.ptr[head + 1 + k] = (n >> (8 * k)) as u8 }
+}
+
+/// `data` in frames, as a `.sz` file.
+up fn compress(data: []u8, effort: Effort, alloc: mem.Allocator) -> vec.Vec[u8] {
+    var out = vec.Vec.new[u8](alloc)
+    out.extend(MARK[..])
+    var f = find.Find.new(effort.find, RULES, if data.len < PART { data.len } else { PART }, alloc)
+    defer f.free()
+    var steps = vec.Vec.new[find.Step](alloc)
+    defer steps.free()
+    var at = 0
+    loop at < data.len {
+        let to = if data.len - at < PART { data.len } else { at + PART }
+        put_part(&f, &steps, data[at..to], &out)
+        at = to
+    }
+    return out
+}
+
+// What the head of a part says: whether there is something in it, and how many bytes follow.
+type Part = { kind: i64, len: i64 }
+fn read_part(p: ^u8) -> Part ! format.Err {
+    let x = get32(p) as i64
+    let part = Part { kind: x & 0xff, len: x >> 8 }
+    if part.kind == PACKED || part.kind == PLAIN {
+        if part.len < 4 || part.len > LARGEST { return err(format.Err.Corrupt) }
+    } else if part.kind < PASSED {
+        return err(format.Err.Unsupported)
+    }
+    return ok(part)
+}
+
+// Unpacks what follows the head to `out`, at most `room` bytes, and says how many there were.
+fn unpack(part: Part, b: []u8, out: ^u8, room: i64, there: i64) -> i64 ! format.Err {
+    if part.kind >= PASSED { return if part.kind == 0xff && (b as str) != (MARK[4..] as str) { err(format.Err.Corrupt) } else { ok(0) } }
+    var n = b.len - 4
+    if part.kind == PLAIN {
+        if n > PART { return err(format.Err.Corrupt) }
+        if n > room { return err(format.Err.TooLarge) }
+        mem.copy_bytes(out, ^b.ptr[4], n)
+    } else {
+        let told = try read_size(b[4..])
+        n = told.size
+        if n > PART { return err(format.Err.Corrupt) }
+        if n > room { return err(format.Err.TooLarge) }
+        // The part is all there, so nothing can be missing.
+        read(b[4 + told.at..], out, n, there) catch { return err(format.Err.Corrupt) }
+    }
+    return if sum_of(out[0..n]) == get32(b.ptr) { ok(n) } else { err(format.Err.Mismatch) }
+}
+
+fn is_marked(data: []u8) -> bool { return data.len >= MARK.len && (data[0..MARK.len] as str) == (MARK[..] as str) }
+
+/// Frames unpacked, at most `most` bytes in all. `NotThis` if it does not begin like one; a bare block has nothing to know it
+/// by.
+up fn decompress(data: []u8, most: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    if !is_marked(data) { return err(format.Err.NotThis) }
+    var out = vec.Vec.new[u8](alloc)
+    errdefer out.free()
+    var i = MARK.len
+    loop i < data.len {
+        if data.len - i < 4 { return err(format.Err.Truncated) }
+        let part = try read_part(^data.ptr[i])
+        i += 4
+        if part.len > data.len - i { return err(format.Err.Truncated) }
+        let room = if most - out.len < PART { most - out.len } else { PART }
+        out.try_reserve((if room < part.len * 22 { room } else { part.len * 22 }) + SPARE) catch { return err(format.Err.NoMemory) }
+        let there = out.cap - out.len
+        out.len += try unpack(part, data[i..i + part.len], ^out.ptr[out.len], if there - SPARE < room { there - SPARE } else { room }, there)
+        i += part.len
+    }
+    return ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// A part at a time
+
+/// What a `Reader` is to do.
+up type Reading = {
+    /// How many bytes may come out in all.
+    most: i64 = 1 << 40,
+}
+
+/// Unpacks frames as they are read: an `io.Reader` over another. Takes 270 KB of memory.
+up type Reader = {
+    from: stream.In,
+    w: stream.Window,
+    left: i64,
+    done: bool,
+    failed: ?format.Err,
+}
+
+/// Reads the first bytes of `from`: `NotThis` if they are not those of Snappy's frames.
+up fn Reader.new(from: io.Reader, how: Reading, alloc: mem.Allocator) -> Reader ! format.Err {
+    var r = Reader {
+        from: stream.In.new(from, 1 << 17, alloc),
+        w: try stream.Window.new(16, PART + SPARE, alloc),
+        left: how.most,
+        done: false,
+        failed: null,
+    }
+    errdefer {
+        r.from.free()
+        r.w.free()
+    }
+    let head = r.from.have(MARK.len) catch |e| { return err(if e == format.Err.Truncated { format.Err.NotThis } else { e }) }
+    if !is_marked(head) { return err(format.Err.NotThis) }
+    r.from.skip(MARK.len)
+    return ok(r)
+}
+up fn Reader.free(r: *Reader) {
+    r.from.free()
+    r.w.free()
+}
+
+fn Reader.part(r: *Reader) -> void ! format.Err {
+    if r.from.rest().len == 0 && !r.from.ended { try r.from.more() }
+    if r.from.rest().len == 0 && r.from.ended {
+        r.done = true
+        return ok()
+    }
+    let part = try read_part((try r.from.have(4)).ptr)
+    r.from.skip(4)
+    if part.kind >= PASSED && part.kind != 0xff {
+        // However long: it is not kept.
+        var n = part.len
+        loop n > 0 {
+            let there = r.from.rest().len
+            if there == 0 {
+                if r.from.ended { return err(format.Err.Truncated) }
+                try r.from.more()
+            }
+            let k = if there < n { there } else { n }
+            r.from.skip(k)
+            n -= k
+        }
+        return ok()
+    }
+    if part.kind == 0xff && part.len != 6 { return err(format.Err.Corrupt) }
+    let b = try r.from.have(part.len)
+    r.w.make_room()
+    let room = if r.left < PART { r.left } else { PART }
+    let n = try unpack(part, b, ^r.w.buf.ptr[r.w.at], room, r.w.buf.len - r.w.at)
+    r.from.skip(part.len)
+    r.w.at += n
+    r.left -= n
+    return ok()
+}
+
+/// The next bytes, as many as there are at once and `buf` has room for; 0 at the end. After a failure `why` has it.
+up fn Reader.read_some(r: *Reader, buf: []u8) -> i64 ! io.IoErr {
+    if buf.len == 0 { return ok(0) }
+    if r.failed != null { return err(io.IoErr.Failed) }
+    loop r.w.at == r.w.given && !r.done {
+        r.part() catch |e| {
+            r.failed = e
+            return err(io.IoErr.Failed)
+        }
+    }
+    return ok(r.w.give(buf))
+}
+/// Why reading failed, `null` if it did not.
+up fn Reader.why(r: *Reader) -> ?format.Err { return r.failed }
+
+/// Packs what is written to it into frames: an `io.Writer` to another. Takes 270 KB of memory with `Usual`.
+up type Writer = {
+    to: stream.Out,
+    f: find.Find,
+    steps: vec.Vec[find.Step],
+    hold: vec.Vec[u8],
+    out: vec.Vec[u8],
+    done: bool,
+}
+
+/// Packs to `to`. `finish` has to be called at the end; `free` in any case.
+up fn Writer.new(to: io.Writer, effort: Effort, alloc: mem.Allocator) -> Writer {
+    var w = Writer {
+        to: stream.Out { to },
+        f: find.Find.new(effort.find, RULES, PART, alloc),
+        steps: vec.Vec.new[find.Step](alloc),
+        hold: vec.Vec.new[u8](alloc),
+        out: vec.Vec.new[u8](alloc),
+        done: false,
+    }
+    w.out.extend(MARK[..])
+    return w
+}
+/// Sends on all there is so far, so that the other end can read it. A part that is not full packs less well.
+up fn Writer.flush(w: *Writer) {
+    if w.hold.len > 0 { put_part(&w.f, &w.steps, w.hold.slice(), &w.out) }
+    w.hold.clear()
+    w.to.send(w.out.slice())
+    w.out.clear()
+}
+/// Takes all of `b`, and says how many bytes that was: 0 once writing to the other failed.
+up fn Writer.write_some(w: *Writer, b: []u8) -> i64 {
+    if w.to.failed || w.done { return 0 }
+    var at = 0
+    loop at < b.len {
+        let n = if b.len - at < PART - w.hold.len { b.len - at } else { PART - w.hold.len }
+        w.hold.extend(b[at..at + n])
+        at += n
+        if w.hold.len == PART { w.flush() }
+    }
+    return if w.to.failed { 0 } else { b.len }
+}
+/// Writes the rest. `Failed` if anything did not arrive.
+up fn Writer.finish(w: *Writer) -> void ! format.Err {
+    if !w.done { w.flush() }
+    w.done = true
+    return if w.to.failed { err(format.Err.Failed) } else { ok() }
+}
+/// Gives its memory back. Without `finish` before it, up to 64 KB of what was written are missing, and no reader can tell.
+up fn Writer.free(w: *Writer) {
+    w.f.free()
+    w.steps.free()
+    w.hold.free()
+    w.out.free()
+}
+
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use kit.compress.base.prove
+
+// As `prove` wants it.
+test type Block = { e: Effort }
+test fn Block.compress(w: *Block, data: []u8, alloc: mem.Allocator) -> vec.Vec[u8] { return compress_block(data, w.e, alloc) }
+test fn Block.decompress(w: *Block, data: []u8, most: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    return decompress_block(data, most, alloc)
+}
+test type Whole = { e: Effort }
+test fn Whole.compress(w: *Whole, data: []u8, alloc: mem.Allocator) -> vec.Vec[u8] { return compress(data, w.e, alloc) }
+test fn Whole.decompress(w: *Whole, data: []u8, most: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    return decompress(data, most, alloc)
+}
+test fn Whole.pack(w: *Whole, data: []u8, to: io.Writer, piece: i64, alloc: mem.Allocator) -> void ! format.Err {
+    var x = Writer.new(to, w.e, alloc)
+    defer x.free()
+    var at = 0
+    loop at < data.len {
+        let n = if data.len - at < piece { data.len - at } else { piece }
+        if x.write_some(data[at..at + n]) != n { return err(format.Err.Failed) }
+        at += n
+    }
+    return x.finish()
+}
+test fn Whole.unpack(w: *Whole, from: io.Reader, to: io.Writer, piece: i64, alloc: mem.Allocator) -> void ! format.Err {
+    var r = try Reader.new(from, Reading { }, alloc)
+    defer r.free()
+    return prove.pump(&r, to, piece, alloc)
+}
+
+test "blocks and frames are right, whole and in parts" {
+    loop e in [Fast, Usual, Small][..] {
+        var b = Block { e }
+        let bare = prove.right(&b, prove.Promise { checked: false }, &testing.alloc)
+        assert(bare == null)
+        var w = Whole { e }
+        let wrong = prove.right(&w, prove.Promise { memory: 1 << 20, ends: false }, &testing.alloc)
+        assert(wrong == null)
+        let cut = prove.streams(&w, &w, &testing.alloc)
+        assert(cut == null)
+    }
+}
+
+test "after a flush the other end has all there is, and asks for nothing" {
+    var to = prove.Sink { out: vec.Vec.new[u8](&testing.alloc) }
+    defer to.out.free()
+    var w = Writer.new(&to, Usual, &testing.alloc)
+    defer w.free()
+    var all = vec.Vec.new[u8](&testing.alloc)
+    defer all.free()
+    loop part in ["a", "hello, are you there?", "", "yes, I am there, are you there? hello", "x"][..] {
+        all.extend(^part[..])
+        let _ = w.write_some(^part[..])
+        w.flush()
+        var wire = prove.Wire { data: to.out.slice() }
+        var r = try Reader.new(&wire, Reading { }, &testing.alloc)
+        defer r.free()
+        assert(prove.arrives(&r, all.slice()))
+    }
+}
+
+// The examples in the format's description, and one of each kind of step.
+test "bytes by the letter of the description" {
+    // The size 12; "abc"; then nine from three back, in each of the three ways.
+    let short: [7]u8 = [12, 2 << 2, 97, 98, 99, 1 | 5 << 2, 3]
+    let two: [8]u8 = [12, 2 << 2, 97, 98, 99, 2 | 8 << 2, 3, 0]
+    let four: [10]u8 = [12, 2 << 2, 97, 98, 99, 3 | 8 << 2, 3, 0, 0, 0]
+    // The length of a run in a byte of its own.
+    let long: [9]u8 = [3, 60 << 2, 2, 97, 98, 99, 0, 0, 0]
+    loop b in [short[..], two[..], four[..]][..] {
+        var x = try decompress_block(b, 12, &testing.alloc)
+        defer x.free()
+        assert((x.slice() as str) == "abcabcabcabc")
+    }
+    var x = try decompress_block(long[0..6], 12, &testing.alloc)
+    defer x.free()
+    assert((x.slice() as str) == "abc")
+    var y = compress_block("abcabcabcabc", Usual, &testing.alloc)
+    defer y.free()
+    assert((y.slice() as str) == (short[..] as str))
+    // A size in several bytes: 64 is 0x40, 2097150 is 0xFE 0xFF 0x7F.
+    let size: [3]u8 = [0xfe, 0xff, 0x7f]
+    let told = block_size(size[..])
+    assert(told != null && told == 2097150)
+}
+
+test "parts that may be passed over are, and others are refused" {
+    var small = compress("whatever it is", Usual, &testing.alloc)
+    defer small.free()
+    loop k in [0x80, 0xfe, 0xfd, 0x02, 0x7f][..] {
+        var b = vec.Vec.new[u8](&testing.alloc)
+        defer b.free()
+        b.extend(MARK[..])
+        b.push(k as u8)
+        b.extend("\x03\0\0xyz")
+        b.extend(small.slice())
+        var why = format.Err.Failed
+        var x = decompress(b.slice(), 100, &testing.alloc) catch |e| {
+            why = e
+            vec.Vec.new[u8](&testing.alloc)
+        }
+        defer x.free()
+        assert(if k < 0x80 { why == format.Err.Unsupported } else { (x.slice() as str) == "whatever it is" })
+    }
+}
+
+test "there is room for what gains nothing" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    loop far in [200, 3000, 20000, 48000][..] {
+        loop plain in [1, 3, 4, 15, 19, 33, 61, 300][..] {
+            let d = prove.thankless(60000, plain, 4, far, &arena)
+            loop e in [Fast, Usual, Small][..] {
+                var small = compress_block(d, e, &testing.alloc)
+                defer small.free()
+                var back = try decompress_block(small.slice(), d.len, &testing.alloc)
+                defer back.free()
+                assert((back.slice() as str) == (d as str) && small.len <= most_of(d.len))
+            }
+        }
+    }
+}

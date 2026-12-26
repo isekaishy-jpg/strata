@@ -1,0 +1,298 @@
+//! CPIO, the archive inside of Linux' packages (`rpm` gives it) and of the files that Linux starts from.
+//!
+//!     var a = try cpio.open(bytes, files.Reading { }, alloc)
+//!     defer a.free()
+//!     loop e in a.entries() { fmt.println("{}: {} bytes", e.name, a.view(e).len) }
+//!     let done = try a.extract("root", files.How { }, alloc)
+//!
+//!     var w = cpio.Writer.new(&file)
+//!     w.add("init", bytes, cpio.File { mode: 493 })
+//!     try w.finish()
+//!
+//! It reads the new kind, with and without sums, the older one in digits, and the oldest from either sort of machine; it writes
+//! the new one. What follows the end of the archive is passed over: a Linux start file may have another there, packed.
+
+use std.date
+use std.io
+use std.map
+use std.mem
+use std.vec
+use kit.compress.base.files
+use kit.compress.base.stream
+use kit.compress.format
+
+let LAST: str = "TRAILER!!!"
+
+// The number in digits to a base of 8 or 16.
+fn digits(b: []u8, base: i64) -> i64 ! format.Err {
+    var v = 0
+    loop c in b {
+        let low = c | 0x20
+        let d = if c >= '0' && c <= '9' { c - '0' } else if low >= 'a' && low <= 'f' { low - 'a' + 10 } else { 99 }
+        if d as i64 >= base { return err(format.Err.Corrupt) }
+        v = v * base + d as i64
+    }
+    return ok(v)
+}
+
+// What stands before a name, of each kind, and to what the name and the bytes are filled up.
+type Head = { ino: i64, dev: i64, mode: i64, links: i64, time: i64, size: i64, name: i64, long: i64, fill: i64, sum: i64 = -1 }
+
+fn head_of(b: []u8) -> Head ! format.Err {
+    if b.len < 26 { return err(format.Err.Truncated) }
+    let word = b[0..6] as str
+    if word == "070701" || word == "070702" {
+        if b.len < 110 { return err(format.Err.Truncated) }
+        var v: [13]i64 = [0; 13]
+        loop i in 0..13 { v[i] = try digits(b[6 + 8 * i..14 + 8 * i], 16) }
+        return ok(Head {
+            ino: v[0], mode: v[1], links: v[4], time: v[5], size: v[6], dev: v[7] << 32 | v[8], name: v[11], long: 110, fill: 4,
+            sum: if b[5] == '2' { v[12] } else { -1 },
+        })
+    }
+    if word == "070707" {
+        if b.len < 76 { return err(format.Err.Truncated) }
+        return ok(Head {
+            dev: try digits(b[6..12], 8), ino: try digits(b[12..18], 8), mode: try digits(b[18..24], 8), links: try digits(b[36..42], 8),
+            time: try digits(b[48..59], 8), name: try digits(b[59..65], 8), size: try digits(b[65..76], 8), long: 76, fill: 1,
+        })
+    }
+    // Numbers of two bytes; of a large one the upper half stands first, whichever end comes first in each.
+    let little = b[0] == 0xc7 && b[1] == 0x71
+    if !little && !(b[0] == 0x71 && b[1] == 0xc7) { return err(format.Err.NotThis) }
+    var v: [13]i64 = [0; 13]
+    loop i in 0..13 { v[i] = if little { b[2 * i] as i64 | b[2 * i + 1] as i64 << 8 } else { b[2 * i + 1] as i64 | b[2 * i] as i64 << 8 } }
+    return ok(Head {
+        dev: v[1], ino: v[2], mode: v[3], links: v[6], time: v[8] << 16 | v[9], name: v[10], size: v[11] << 16 | v[12], long: 26, fill: 2,
+    })
+}
+fn filled(n: i64, to: i64) -> i64 { return (n + to - 1) / to * to }
+
+/// The archive in `data`, which has to stay where it is. `TooLarge` if it says that it has more than what `how` allows;
+/// `Truncated` if it has no end. Of two entries with one name the later one counts, as when it is unpacked; the earlier one is
+/// there as `Kind.Other`.
+up fn open(data: []u8, how: files.Reading, alloc: mem.Allocator) -> files.Plain ! format.Err {
+    var a = files.Plain.new(data, alloc)
+    errdefer a.free()
+    // Files with several names, by their numbers: the new kind has the bytes with one of the names only, mostly the last.
+    var owners = map.HashMap.new[i64, i64](alloc)
+    defer owners.free()
+    var wanting = vec.Vec.new[(i64, i64)](alloc)
+    defer wanting.free()
+    var (i, bytes) = (0, 0)
+    loop {
+        let h = head_of(data[i..]) catch |e| { return err(if e == format.Err.NotThis && i > 0 { format.Err.Corrupt } else { e }) }
+        if h.name < 1 { return err(format.Err.Corrupt) }
+        if h.name > data.len - i - h.long { return err(format.Err.Truncated) }
+        let raw = data[i + h.long..i + h.long + h.name - 1]
+        if data[i + h.long + h.name - 1] != 0 { return err(format.Err.Corrupt) }
+        if (raw as str) == LAST { break }
+        let from = i + filled(h.long + h.name, h.fill)
+        if from > data.len || h.size > data.len - from { return err(format.Err.Truncated) }
+        i = from + filled(h.size, h.fill)
+        if i > data.len { return err(format.Err.Truncated) }
+        let b = data[from..from + h.size]
+        if h.sum >= 0 {
+            var sum: u32 = 0
+            loop c in b { sum +%= c as u32 }
+            if sum as i64 != h.sum { return err(format.Err.Mismatch) }
+        }
+        let what = h.mode >> 12
+        let kind = match what {
+            8 => files.Kind.File
+            4 => files.Kind.Folder
+            10 => files.Kind.Link
+            _ => files.Kind.Other
+        }
+        let size = if kind == files.Kind.File { h.size } else { 0 }
+        if !how.allow(a.all.len, bytes, size) { return err(format.Err.TooLarge) }
+        bytes += size
+        let name = files.name_of(raw, false, &a.texts)
+        if name == null { return err(format.Err.Corrupt) }
+        // `.`, the folder that all goes into.
+        if name == "" || name == "." { continue }
+        let to = if kind == files.Kind.Link { files.name_of(b, false, &a.texts) } else { "" }
+        if to == null { return err(format.Err.Corrupt) }
+        let time: ?date.DateTime = if h.time == 0 { null } else { date.from_unix_secs(h.time) }
+        let leads = if b.len > 0 && b[0] == '/' { b as str } else { to }
+        let had = a.put(files.Entry { name, kind, size, packed: size, modified: time, to: leads }, from)
+        if had != null { a.all.ptr[had].kind = files.Kind.Other }
+        if h.links > 1 && kind == files.Kind.File && h.fill == 4 {
+            let key = h.dev *% 0x9E3779B1 ^ h.ino
+            if size > 0 { let _ = owners.insert(key, a.all.len - 1) } else { wanting.push((key, a.all.len - 1)) }
+        }
+    }
+    loop w in wanting.slice() {
+        let (key, k) = w
+        let owner = owners.get(key)
+        if owner == null || a.all.ptr[k].kind != files.Kind.File { continue }
+        a.all.ptr[k].kind = files.Kind.Same
+        a.all.ptr[k].to = a.all.ptr[owner].name
+    }
+    return ok(a)
+}
+
+// ---------------------------------------------------------------------------
+// Writing
+
+/// What there is to say of a file beside its name and its bytes.
+up type File = {
+    /// In UTC. Without it there is none in the archive, so the same files give the same bytes on any day.
+    modified: ?date.DateTime = null,
+    /// What Unix lets whom do with it, as in `chmod`: 420 is 0644 there, and 493 is 0755, for programs.
+    mode: i64 = 420,
+}
+
+/// Makes an archive as it goes, to any `io.Writer`. `finish` has to be called at the end; there is nothing to free.
+up type Writer = { to: stream.Out, n: i64 = 0, failed: ?format.Err = null }
+up fn Writer.new(to: io.Writer) -> Writer { return Writer { to: stream.Out { to } } }
+
+fn Writer.put(w: *Writer, name: str, mode: i64, data: []u8, time: ?date.DateTime) {
+    let secs = if time == null { 0 } else { time.to_unix_secs() }
+    if name.len == 0 || data.len > 0xffffffff || secs < 0 || secs > 0xffffffff { w.failed = format.Err.Unsupported }
+    var b: [110]u8 = ['0'; 110]
+    mem.copy_bytes(^b[0], ^"070701"[..].ptr[0], 6)
+    w.n += 1
+    let last = name == LAST
+    let v = [if last { 0 } else { w.n }, mode, 0, 0, if mode >> 12 == 4 { 2 } else { 1 }, secs, data.len, 0, 0, 0, 0, name.len + 1, 0]
+    loop i, x in v[..] {
+        loop k in 0..8 {
+            let d = (x >> (28 - 4 * k)) & 15
+            b[6 + 8 * i + k] = if d < 10 { '0' + d as u8 } else { 'A' + (d - 10) as u8 }
+        }
+    }
+    let noughts: [4]u8 = [0; 4]
+    w.to.send(b[..])
+    w.to.send(^name[..])
+    w.to.send(noughts[0..filled(110 + name.len + 1, 4) - 110 - name.len])
+    w.to.send(data)
+    w.to.send(noughts[0..filled(data.len, 4) - data.len])
+}
+/// A file. `name` has `/` between folders, which should each come before what is in them.
+up fn Writer.add(w: *Writer, name: str, data: []u8, f: File) { w.put(name, 8 << 12 | f.mode, data, f.modified) }
+/// A folder, without a `/` at the end.
+up fn Writer.folder(w: *Writer, name: str) { w.put(name, 4 << 12 | 493, "", null) }
+/// A link: `to` is a path from the folder that it is in.
+up fn Writer.link(w: *Writer, name: str, to: str) { w.put(name, 10 << 12 | 511, ^to[..], null) }
+/// Writes the end, and says whether all arrived; `Unsupported` if a name was empty, or a file had 4 GB or more.
+up fn Writer.finish(w: *Writer) -> void ! format.Err {
+    w.put(LAST, 0, "", null)
+    let why = w.failed
+    if why != null { return err(why) }
+    return if w.to.failed { err(format.Err.Failed) } else { ok() }
+}
+
+// ---------------------------------------------------------------------------
+
+test use std.buf
+test use std.testing
+
+test fn made() -> buf.ByteBuf {
+    var to = buf.ByteBuf.new(&testing.alloc, 1024)
+    var w = Writer.new(&to)
+    w.folder("sub")
+    w.add("sub/a.txt", "hello", File { modified: date.from_unix_secs(1700000000) })
+    w.add("empty", "", File { mode: 493 })
+    w.link("link", "sub/a.txt")
+    w.finish() catch |e| { panic(e.text()) }
+    return to
+}
+test fn is(a: *files.Plain, name: str, text: str) -> bool {
+    let e = a.find(name)
+    return e != null && (a.view(e) as str) == text
+}
+
+test "what is written is read back, and goes to a folder" {
+    var z = made()
+    defer z.free()
+    var a = try open(z.peek(), files.Reading { }, &testing.alloc)
+    defer a.free()
+    assert(a.entries().len == 4 && is(&a, "sub/a.txt", "hello") && is(&a, "empty", "") && z.len() % 4 == 0)
+    let (link, day) = (a.find("link"), a.entries()[1].modified)
+    assert(link != null && link.kind == files.Kind.Link && link.to == "sub/a.txt" && day != null && day.year == 2023)
+    assert((try a.extract(testing.temp_dir(), files.How { }, &testing.alloc)).files == 3)
+    // Changed or cut short, it is refused, or gives other bytes, and nothing beyond its end.
+    let b = z.peek()
+    loop i in 0..b.len {
+        var c = open(b[0..i], files.Reading { }, &testing.alloc) catch { continue }
+        c.free()
+        // Of the end, all but what fills it up is needed.
+        assert(i > b.len - 4)
+    }
+    loop i in 0..b.len {
+        let old = b[i]
+        defer b[i] = old
+        loop to in ['0', 'F', 0, 255][..] {
+            b[i] = to
+            var c = open(b, files.Reading { }, &testing.alloc) catch { continue }
+            defer c.free()
+            loop e in c.entries() { if e.kind == files.Kind.File { let _ = c.view(e) } }
+        }
+    }
+}
+
+// The older kinds: a file `x` with `abc` in it, then the end.
+test fn older(word: str, alloc: mem.Allocator) -> vec.Vec[u8] {
+    var b = vec.Vec.new[u8](alloc)
+    loop t in [("x", 0x81a4, "abc"), (LAST, 0, "")][..] {
+        let (name, mode, text) = t
+        let v = [0x71c7, 1, 2, mode, 0, 0, 1, 0, 0x6553, 0xf100, name.len + 1, 0, text.len]
+        if word == "070707" {
+            b.extend(^"070707000001000002"[..])
+            b.extend(if mode == 0 { "000000" } else { "100644" })
+            b.extend(^"00000000000000000100000014524770400"[..])
+            b.extend(if mode == 0 { "000013" } else { "000002" })
+            b.extend(if mode == 0 { "00000000000" } else { "00000000003" })
+        } else {
+            loop x in v[..] { if word == "little" { b.extend([x as u8, (x >> 8) as u8][..]) } else { b.extend([(x >> 8) as u8, x as u8][..]) } }
+        }
+        b.extend(^name[..])
+        b.push(0)
+        if word != "070707" && b.len % 2 != 0 { b.push(0) }
+        b.extend(^text[..])
+        if word != "070707" && b.len % 2 != 0 { b.push(0) }
+    }
+    return b
+}
+
+test "the older kinds, sums, and files with two names" {
+    loop word in ["070707", "little", "big"][..] {
+        var b = older(word, &testing.alloc)
+        defer b.free()
+        var a = try open(b.slice(), files.Reading { }, &testing.alloc)
+        defer a.free()
+        let e = a.find("x")
+        assert(e != null && is(&a, "x", "abc"))
+        let day = e.modified
+        assert(day != null && day.year == 2023)
+    }
+    var z = buf.ByteBuf.new(&testing.alloc, 1024)
+    defer z.free()
+    var w = Writer.new(&z)
+    w.add("one", "", File { })
+    w.add("two", "both", File { })
+    try w.finish()
+    let b = z.peek()
+    // Both with the number 7, and two names.
+    loop at in [0, 116][..] {
+        b[at + 13] = '7'
+        b[at + 45] = '2'
+    }
+    var a = try open(b, files.Reading { }, &testing.alloc)
+    defer a.free()
+    let one = a.find("one")
+    assert(one != null && one.kind == files.Kind.Same && one.to == "two")
+    // The sum of `both` is 429.
+    loop at, c in ^"000001AD"[..] { b[116 + 102 + at] = c }
+    b[116 + 5] = '2'
+    var c = try open(b, files.Reading { }, &testing.alloc)
+    c.free()
+    b[116 + 109] = 'E'
+    var bad = false
+    var d = open(b, files.Reading { }, &testing.alloc) catch |e| {
+        bad = e == format.Err.Mismatch
+        files.Plain.new("", &testing.alloc)
+    }
+    d.free()
+    assert(bad)
+}

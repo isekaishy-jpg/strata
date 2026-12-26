@@ -16,9 +16,10 @@ let PIPE_READMODE_BYTE: u32 = 0
 let PIPE_WAIT: u32 = 0
 let PIPE_UNLIMITED_INSTANCES: u32 = 255
 let ERROR_PIPE_CONNECTED: u32 = 535
+let ERROR_NO_DATA: u32 = 232
 
 // Names are UTF-8, as all Strata text is, and go to the `W` calls as UTF-16: the `A` calls
-// would read them in the system's code page, and `\\.\pipe\cafÃ©` would be another pipe.
+// would read them in the system's code page, and `\\.\pipe\café` would be another pipe.
 extern "kernel32.dll" fn CreateFileW(
     file_name: ?^u16,
     desired_access: u32,
@@ -84,12 +85,14 @@ up fn create_server(name: str, buf_size: u32) -> Pipe ! PipeErr {
     return ok(Pipe { handle: h })
 }
 
-/// Wait for a client to connect to the named pipe server.
+/// Wait for a client to connect to the named pipe server. `disconnect` the last one first: until
+/// then it is still this one's client, even once it has closed.
 up fn Pipe.accept(p: Pipe) -> void ! PipeErr {
-    let r = ConnectNamedPipe(p.handle, null)
-    if r == 0 && GetLastError() != ERROR_PIPE_CONNECTED {
-        return err(PipeErr.ConnectFailed)
-    }
+    if ConnectNamedPipe(p.handle, null) != 0 { return ok() }
+    // One that connected before this was called is no failure, nor is one that has closed again
+    // since: what it wrote is there to be read (BUG 741).
+    let why = GetLastError()
+    if why != ERROR_PIPE_CONNECTED && why != ERROR_NO_DATA { return err(PipeErr.ConnectFailed) }
     return ok()
 }
 
@@ -115,14 +118,23 @@ up fn connect(name: str) -> Pipe ! PipeErr {
     return ok(Pipe { handle: h })
 }
 
+// The most one call moves: Windows counts it in 32 bits, and 4 GB would be no bytes (BUG 606).
+let MOST: i64 = 0x40000000
+
 /// Write raw bytes to the pipe. Returns number of bytes written.
 up fn Pipe.write_bytes(p: Pipe, data: []u8) -> i64 ! PipeErr {
-    var written: u32 = 0
-    let ok_flag = win32.WriteFile(p.handle, data.ptr, data.len as u32, &written, null)
-    if ok_flag == 0 {
-        return err(PipeErr.WriteFailed)
+    var done: i64 = 0
+    loop {
+        let left = data.len - done
+        var written: u32 = 0
+        let ok_flag = win32.WriteFile(p.handle, ^data.ptr[done], (if left > MOST { MOST } else { left }) as u32, &written, null)
+        if ok_flag == 0 {
+            return err(PipeErr.WriteFailed)
+        }
+        done += written as i64
+        if done == data.len || written == 0 { break }
     }
-    return ok(written as i64)
+    return ok(done)
 }
 
 /// Read from the pipe into `buf`, as much as is there and fits. Returns bytes read: 0 at the end of the
@@ -130,7 +142,7 @@ up fn Pipe.write_bytes(p: Pipe, data: []u8) -> i64 ! PipeErr {
 /// reader in `std` gives.
 up fn Pipe.read_bytes(p: Pipe, buf: []u8) -> i64 ! PipeErr {
     var got: u32 = 0
-    let ok_flag = win32.ReadFile(p.handle, buf.ptr, buf.len as u32, &got, null)
+    let ok_flag = win32.ReadFile(p.handle, buf.ptr, (if buf.len > MOST { MOST } else { buf.len }) as u32, &got, null)
     if ok_flag == 0 {
         // ERROR_BROKEN_PIPE: the other end is closed, which is the end and no failure.
         if GetLastError() == 109 {
@@ -247,6 +259,15 @@ test fn closing_client(arg: *ClientArg) -> u32 {
     return 0
 }
 
+// Windows takes no client between `disconnect` and the next `accept`: ask until it does.
+test fn waiting_client(arg: *ClientArg) -> u32 {
+    loop _ in 0..500 {
+        if closing_client(arg) == 0 { return 0 }
+        win32.Sleep(10)
+    }
+    return 1
+}
+
 test "bug318 a pipe whose writer has closed reads as its end" {
     var arena = mem.Arena.pages(8192)
     defer arena.destroy()
@@ -272,12 +293,40 @@ test "bug318 a pipe whose writer has closed reads as its end" {
     assert(again == 0)
 }
 
+test "bug741 a client that came and went before accept is accepted" {
+    var arena = mem.Arena.pages(8192)
+    defer arena.destroy()
+    var sb = fmt.StringBuilder.new(&testing.alloc)
+    defer sb.free()
+    sb.push_str(r"\\.\pipe\strata_ipc_quick_")
+    sb.push_i64(env.pid() as i64)
+    let pname = sb.as_str()
+    let srv = try create_server(pname, 4096)
+    defer srv.close()
+    var carg = ClientArg { pipe_name: pname, ok_flag: 0 }
+    assert(closing_client(&carg) == 0)
+    try srv.accept()
+    let got = try srv.read_str(128, &arena)
+    assert(got == "hello")
+    var buf: [8]u8 = [0; 8]
+    let end = try srv.read_bytes(buf[..])
+    assert(end == 0)
+    // And the next client, once this one is let go.
+    srv.disconnect()
+    carg.ok_flag = 0
+    let t = sync.spawn(waiting_client, &carg)
+    try srv.accept()
+    let next = try srv.read_str(128, &arena)
+    assert(next == "hello")
+    t.join()
+}
+
 test "bug317 a pipe's name is the text it was given, in any language" {
     var arena = mem.Arena.pages(8192)
     defer arena.destroy()
     var sb = fmt.StringBuilder.new(&testing.alloc)
     defer sb.free()
-    sb.push_str(r"\\.\pipe\strata_cafÃ©_æ—¥æœ¬_")
+    sb.push_str(r"\\.\pipe\strata_café_日本_")
     sb.push_i64(env.pid() as i64)
     let pname = sb.as_str()
     let srv = try create_server(pname, 4096)

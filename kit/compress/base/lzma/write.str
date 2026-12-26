@@ -1,0 +1,741 @@
+//! Packing as LZMA, without the head and end that a file has around it: `lzma`, `lzip`, `xz`, `zip` and `seven` are made of
+//! this.
+//!
+//!     var k = write.Packing.new(write.Usual, read.Shape { }, data.len, vec.Vec.new[u8](alloc), alloc)
+//!     defer k.free()
+//!     k.one(data, true)                                 // LZMA, with a mark at the end; or k.two(data) for LZMA2
+//!     send(k.out.slice())
+//!
+//! `Fast` takes the steps that `base/find` chooses. The others weigh, 4 KB at a time, all the ways to go on against each other
+//! by what each bit costs with the odds as they are.
+
+use std.bits as word
+use std.mem
+use std.vec
+use kit.compress.base.find
+use kit.compress.base.range
+use kit.compress.base.lzma.read
+
+/// How hard to try: four to begin with, and a copy of one with other numbers is as good.
+up type Effort = {
+    find: find.How,
+    /// Packs some of `data` from `from` on, `to` at most, and says how far it came. The kit's own; an effort is made from one
+    /// that has it.
+    choose: fn(*Packing, []u8, i64, i64) -> i64,
+    /// How far back at most. The reader has to hold as much.
+    window: i64,
+    /// The shortest repeat that `find` is to look for, 3 to 5.
+    least: i64 = 4,
+}
+
+// The cheapest way to a place: what it costs, and how it ends. With a step of `len` from `back`: one of the last four
+// distances, 0 to 3, a new one with 3 added, or none for a byte as it is. If `more` is not 0, a byte as it is and `more` from
+// the last distance come after that, and a `len` of 0 is for only those.
+type Node = { price: u32, len: u32, back: u32, more: u32, state: u32, last: [4]u32 }
+let NONE: u32 = 0xffffffff
+let NODES: i64 = 4096
+let MANY: i64 = 1 << 30
+
+type Step = { len: u32, back: u32 }
+
+// What a repeat costs by its length, for each place, in sixteenths of a bit.
+type Lengths = [16][272]u16
+
+/// What packs, onto `out`.
+up type Packing = {
+    effort: Effort,
+    shape: read.Shape,
+    f: find.Find,
+    odds: []u16,
+    state: i64 = 0,
+    last: [4]i64 = [1; 4],
+    w: range.Writer,
+    // What is to be added to a place in the data to count from where the reader does.
+    turn: i64 = 0,
+    // For those that weigh.
+    steps: vec.Vec[find.Step],
+    found: vec.Vec[find.Repeat],
+    nodes: []Node,
+    way: []Step,
+    new_lens: *Lengths,
+    old_lens: *Lengths,
+    // What a distance costs, for lengths of 2, 3, 4 and more: the near ones whole, the others without their lowest four bits.
+    near: [4][128]u16 = [[0; 128]; 4],
+    slots: [4][64]u16 = [[0; 64]; 4],
+    align: [16]u16 = [0; 16],
+    // How many steps until these are worked out anew.
+    stale: i64 = 0,
+    /// What was written so far. It may be taken out and emptied between two calls.
+    out: vec.Vec[u8],
+    alloc: mem.Allocator,
+}
+
+/// `size` is how much there will be, if that is known, so that little of it has small tables; `out` is what it is put after.
+up fn Packing.new(effort: Effort, shape: read.Shape, size: i64, out: vec.Vec[u8], alloc: mem.Allocator) -> Packing {
+    var s = shape
+    s.window = effort.window
+    let n = read.BYTES + (0x300 << (s.lc + s.lp))
+    let weighs = effort.find.links == 2
+    let nodes = if weighs { NODES + 300 } else { 0 }
+    var k = Packing {
+        effort,
+        shape: s,
+        f: find.Find.new(effort.find, find.Rules { least: effort.least, most: read.LONGEST, window: effort.window }, size, alloc),
+        odds: mem.alloc_array[u16](alloc, n)[0..n],
+        w: range.Writer.new("".ptr),
+        steps: vec.Vec.new[find.Step](alloc),
+        found: vec.Vec.new[find.Repeat](alloc),
+        nodes: mem.alloc_array[Node](alloc, nodes)[0..nodes],
+        way: mem.alloc_array[Step](alloc, nodes)[0..nodes],
+        new_lens: mem.create[Lengths](alloc),
+        old_lens: mem.create[Lengths](alloc),
+        out,
+        alloc,
+    }
+    k.f.last = [1, 1, 1]
+    loop i in 0..n { k.odds[i] = range.EVEN }
+    return k
+}
+/// Gives all back but `out`.
+up fn Packing.free(k: *Packing) {
+    k.f.free()
+    mem.free_array[u16](k.alloc, k.odds.ptr, k.odds.len)
+    k.steps.free()
+    k.found.free()
+    mem.free_array[Node](k.alloc, k.nodes.ptr, k.nodes.len)
+    mem.free_array[Step](k.alloc, k.way.ptr, k.way.len)
+    mem.destroy(k.alloc, k.new_lens)
+    mem.destroy(k.alloc, k.old_lens)
+}
+// The odds, the state and the last distances as they are at the beginning.
+fn Packing.reset(k: *Packing) {
+    loop i in 0..k.odds.len { k.odds[i] = range.EVEN }
+    k.state = 0
+    k.last = [1; 4]
+    k.f.last = [1, 1, 1]
+    k.stale = 0
+}
+
+// ---------------------------------------------------------------------------
+// Writing a step
+
+fn after_byte(state: i64) -> i64 { return if state < 4 { 0 } else if state < 10 { state - 3 } else { state - 6 } }
+fn literal_odds(k: *Packing, data: []u8, at: i64) -> ^u16 {
+    let before = if at > 0 { data.ptr[at - 1] as i64 } else { 0 }
+    let place = (at + k.turn) & ((1 << k.shape.lp) - 1)
+    return ^k.odds.ptr[read.BYTES + 0x300 * ((place << k.shape.lc) + (before >> (8 - k.shape.lc)))]
+}
+
+fn put_literal(w: *range.Writer, p: ^u16, byte: i64) {
+    var y = w.*
+    var m = byte | 0x100
+    var c = 1
+    loop c < 0x100 {
+        m <<= 1
+        let b = (m >> 8) & 1
+        y.bit[-3](^p[c], b)
+        c = c << 1 | b
+    }
+    w.* = y
+}
+fn put_unlike(w: *range.Writer, p: ^u16, byte: i64, after: i64) {
+    var y = w.*
+    var (like, same, m) = (after, 0x100, byte | 0x100)
+    loop m < 0x10000 {
+        like <<= 1
+        y.bit[-4](^p[same + (like & same) + (m >> 8)], (m >> 7) & 1)
+        m <<= 1
+        same &= ~(like ^ m)
+    }
+    w.* = y
+}
+
+fn Packing.byte(k: *Packing, data: []u8, at: i64) {
+    let place = (at + k.turn) & ((1 << k.shape.pb) - 1)
+    k.w.bit[-5](^k.odds.ptr[read.MATCH + k.state * 16 + place], 0)
+    let p = literal_odds(k, data, at)
+    if k.state < 7 { put_literal(&k.w, p, data.ptr[at] as i64) } else { put_unlike(&k.w, p, data.ptr[at] as i64, data.ptr[at - k.last[0]] as i64) }
+    k.state = after_byte(k.state)
+}
+fn Packing.length(k: *Packing, odds: ^u16, len: i64, place: i64) {
+    let n = len - 2
+    k.w.bit[-6](odds, (n >= 8) as i64)
+    if n < 8 {
+        k.w.tree(^odds[read.SHORT + place * 8], n, 3)
+        return
+    }
+    k.w.bit[-7](^odds[1], (n >= 16) as i64)
+    if n < 16 { k.w.tree(^odds[read.MIDDLE + place * 8], n - 8, 3) } else { k.w.tree(^odds[read.LARGE], n - 16, 8) }
+}
+// The slot of a distance with 1 taken away: its highest two bits and how long it is.
+fn slot_of(d: i64) -> i64 {
+    if d < 4 { return d }
+    let n = 63 - word.clz(d as u64) as i64
+    return n * 2 + ((d >> (n - 1)) & 1)
+}
+// `back` as in `Node`.
+fn Packing.repeat(k: *Packing, at: i64, len: i64, back: i64) {
+    let place = (at + k.turn) & ((1 << k.shape.pb) - 1)
+    let odds = k.odds.ptr
+    let s = k.state
+    k.w.bit[-8](^odds[read.MATCH + s * 16 + place], 1)
+    k.w.bit[-9](^odds[read.AGAIN + s], (back < 4) as i64)
+    k.stale -= 1
+    if back < 4 {
+        k.w.bit[-10](^odds[read.NOT_FIRST + s], (back > 0) as i64)
+        if back == 0 {
+            k.w.bit[-11](^odds[read.LONG + s * 16 + place], (len > 1) as i64)
+            if len == 1 {
+                k.state = if s < 7 { 9 } else { 11 }
+                return
+            }
+        } else {
+            k.w.bit[-12](^odds[read.NOT_SECOND + s], (back > 1) as i64)
+            if back > 1 { k.w.bit[-13](^odds[read.NOT_THIRD + s], (back > 2) as i64) }
+            let far = k.last[back]
+            var i = back
+            loop i > 0 {
+                k.last[i] = k.last[i - 1]
+                i -= 1
+            }
+            k.last[0] = far
+        }
+        k.length(^odds[read.AGAIN_LEN], len, place)
+        k.state = if s < 7 { 8 } else { 11 }
+        return
+    }
+    k.length(^odds[read.LEN], len, place)
+    let d = back - 4
+    let slot = slot_of(d)
+    k.w.tree(^odds[read.SLOT + (if len < 6 { len - 2 } else { 3 }) * 64], slot, 6)
+    if slot >= 4 {
+        let more = (slot >> 1) - 1
+        let from = (2 | (slot & 1)) << more
+        if slot < 14 {
+            k.w.tree_low(^odds[read.FAR + from - slot], d - from, more)
+        } else {
+            k.w.straight((d - from) >> 4, more - 4)
+            k.w.tree_low(^odds[read.ALIGN], d & 15, 4)
+        }
+    }
+    k.last = [d + 1, k.last[0], k.last[1], k.last[2]]
+    k.state = if s < 7 { 7 } else { 10 }
+}
+
+// ---------------------------------------------------------------------------
+// Taking what the finder chooses
+
+// So much at once, which is also how often a repeat may be cut in two.
+let PIECE: i64 = 16384
+fn as_found(k: *Packing, data: []u8, from: i64, to: i64) -> i64 {
+    let end = if to - from > PIECE { from + PIECE } else { to }
+    k.steps.clear()
+    let low = if from > k.effort.window { from - k.effort.window } else { 0 }
+    k.f.last = [k.last[0], k.last[1], k.last[2]]
+    k.f.steps(data, low, from, end, &k.steps)
+    var at = from
+    loop s in k.steps.slice() {
+        loop _ in 0..s.plain as i64 {
+            k.byte(data, at)
+            at += 1
+        }
+        if s.len == 0 { continue }
+        var back = s.far as i64 + 3
+        loop i in 0..4 { if back > 3 && k.last[i] == s.far as i64 { back = i } }
+        k.repeat(at, s.len as i64, back)
+        at += s.len as i64
+    }
+    return end
+}
+
+// ---------------------------------------------------------------------------
+// Weighing all ways
+
+fn fill_lengths(to: *Lengths, odds: ^u16, places: i64) {
+    let (short, long) = (range.price(odds[0], 0), range.price(odds[0], 1))
+    let (middle, large) = (long + range.price(odds[1], 0), long + range.price(odds[1], 1))
+    loop i in 0..256 { to[0][16 + i] = (large + range.price_of_tree(^odds[read.LARGE], i, 8)) as u16 }
+    loop p in 0..places {
+        loop i in 0..8 {
+            to[p][i] = (short + range.price_of_tree(^odds[read.SHORT + p * 8], i, 3)) as u16
+            to[p][8 + i] = (middle + range.price_of_tree(^odds[read.MIDDLE + p * 8], i, 3)) as u16
+        }
+        if p > 0 { mem.copy_bytes(^to[p][16] as ^u8, ^to[0][16] as ^u8, 512) }
+    }
+}
+fn Packing.weigh(k: *Packing) {
+    let odds = k.odds.ptr
+    fill_lengths(k.new_lens, ^odds[read.LEN], 1 << k.shape.pb)
+    fill_lengths(k.old_lens, ^odds[read.AGAIN_LEN], 1 << k.shape.pb)
+    loop i in 0..16 { k.align[i] = range.price_of_tree_low(^odds[read.ALIGN], i, 4) as u16 }
+    loop l in 0..4 {
+        loop s in 0..64 {
+            let more = if s >= 14 { ((s >> 1) - 5) * 16 } else { 0 }
+            k.slots[l][s] = (range.price_of_tree(^odds[read.SLOT + l * 64], s, 6) + more) as u16
+        }
+    }
+    loop d in 0..128 {
+        let slot = slot_of(d)
+        var low = 0
+        if slot >= 4 {
+            let more = (slot >> 1) - 1
+            let from = (2 | (slot & 1)) << more
+            low = range.price_of_tree_low(^odds[read.FAR + from - slot], d - from, more)
+        }
+        loop l in 0..4 { k.near[l][d] = (k.slots[l][slot] as i64 + low) as u16 }
+    }
+    k.stale = 128
+}
+// Of a distance with 1 taken away, for a repeat of `len`.
+fn Packing.price_of_far(k: *Packing, d: i64, len: i64) -> i64 {
+    let l = if len < 6 { len - 2 } else { 3 }
+    if d < 128 { return k.near[l][d] as i64 }
+    return k.slots[l][slot_of(d)] as i64 + k.align[d & 15] as i64
+}
+fn price_of_byte(p: ^u16, byte: i64) -> i64 {
+    var (sum, m) = (0, byte | 0x100)
+    loop m > 1 {
+        let b = m & 1
+        m >>= 1
+        sum += range.price(p[m], b)
+    }
+    return sum
+}
+fn price_of_unlike(p: ^u16, byte: i64, after: i64) -> i64 {
+    var (sum, like, same, m) = (0, after, 0x100, byte | 0x100)
+    loop m < 0x10000 {
+        like <<= 1
+        sum += range.price(p[same + (like & same) + (m >> 8)], (m >> 7) & 1)
+        m <<= 1
+        same &= ~(like ^ m)
+    }
+    return sum
+}
+// Of saying which of the last distances it is, for a repeat of 2 bytes or more.
+fn price_of_again(odds: ^u16, s: i64, back: i64, place: i64) -> i64 {
+    let first = range.price(odds[read.NOT_FIRST + s], (back > 0) as i64)
+    if back == 0 { return first + range.price(odds[read.LONG + s * 16 + place], 1) }
+    let second = first + range.price(odds[read.NOT_SECOND + s], (back > 1) as i64)
+    return if back == 1 { second } else { second + range.price(odds[read.NOT_THIRD + s], (back > 2) as i64) }
+}
+
+// Takes a step from `n`: what the state and the last distances are after it.
+fn Node.take(n: *Node, len: u32, back: u32) {
+    let s = n.state
+    if back == NONE {
+        n.state = after_byte(s as i64) as u32
+    } else if back < 4 {
+        n.state = if len == 1 { if s < 7 { 9 } else { 11 } } else { if s < 7 { 8 } else { 11 } }
+        let l = n.last
+        if back == 1 { n.last = [l[1], l[0], l[2], l[3]] }
+        if back == 2 { n.last = [l[2], l[0], l[1], l[3]] }
+        if back == 3 { n.last = [l[3], l[0], l[1], l[2]] }
+    } else {
+        n.state = if s < 7 { 7 } else { 10 }
+        n.last = [back - 3, n.last[0], n.last[1], n.last[2]]
+    }
+}
+
+// The ways that were found so far go up to here.
+type Ways = { nodes: ^Node, reach: i64 }
+fn Ways.offer(w: *Ways, i: i64, price: i64, len: i64, back: u32, more: i64) {
+    loop w.reach < i {
+        w.reach += 1
+        w.nodes[w.reach].price = MANY as u32
+    }
+    let n: ^Node = ^w.nodes[i]
+    if price as u32 < n[0].price {
+        n[0].price = price as u32
+        n[0].len = len as u32
+        n[0].back = back
+        n[0].more = more as u32
+    }
+}
+
+// After a repeat of `len` that cost `price` and left `state`: a byte as it is, and on from the same distance.
+fn on_with(k: *Packing, w: *Ways, data: []u8, i: i64, at: i64, len: i64, left: i64, far: i64, price: i64, back: u32, state: i64) {
+    if len + 3 > left { return }
+    let p = data.ptr
+    let next = at + len + 1
+    let m = find.same(p, next, next - far, at + left)
+    if m < 2 { return }
+    let mask = (1 << k.shape.pb) - 1
+    let odds = k.odds.ptr
+    let (place, place1) = ((next - 1 + k.turn) & mask, (next + k.turn) & mask)
+    let s = after_byte(state)
+    let unlike = price_of_unlike(literal_odds(k, data, next - 1), p[next - 1] as i64, p[next - 1 - far] as i64)
+    let byte = range.price(odds[read.MATCH + state * 16 + place], 0) + unlike
+    let on = range.price(odds[read.MATCH + s * 16 + place1], 1) + range.price(odds[read.AGAIN + s], 1) + price_of_again(odds, s, 0, place1)
+    w.offer(i + len + 1 + m, price + byte + on + k.old_lens[place1][m - 2] as i64, len, back, m)
+}
+
+fn weighed(k: *Packing, data: []u8, from: i64, to: i64) -> i64 {
+    if k.stale <= 0 { k.weigh() }
+    let odds = k.odds.ptr
+    let p = data.ptr
+    let mask = (1 << k.shape.pb) - 1
+    let enough = k.effort.find.enough
+    let window = k.effort.window
+    var w = Ways { nodes: k.nodes.ptr, reach: 0 }
+    let last = [k.last[0] as u32, k.last[1] as u32, k.last[2] as u32, k.last[3] as u32]
+    w.nodes[0] = Node { price: 0, len: 0, back: NONE, more: 0, state: k.state as u32, last }
+    k.f.catch_up(data, if from > window { from - window } else { 0 }, from)
+    // A repeat that is long enough ends the search, wherever it begins.
+    var end = Step { len: 0, back: 0 }
+    var i = 0
+    loop {
+        let n: ^Node = ^w.nodes[i]
+        if i > 0 {
+            // What it is like here follows from where it came from.
+            let len = n[0].len
+            let more = n[0].more
+            let came = i - len as i64 - if more > 0 { more as i64 + 1 } else { 0 }
+            n[0].state = w.nodes[came].state
+            n[0].last = w.nodes[came].last
+            if len > 0 { (n as *Node).take(len, n[0].back) }
+            if more > 0 {
+                (n as *Node).take(1, NONE)
+                (n as *Node).take(more, 0)
+            }
+            if i == w.reach || i >= NODES { break }
+        }
+        let at = from + i
+        let low = if at > window { at - window } else { 0 }
+        let left = if to - at < read.LONGEST { to - at } else { read.LONGEST }
+        let place = (at + k.turn) & mask
+        let s = n[0].state as i64
+        let price = n[0].price as i64
+        let odd = odds[read.MATCH + s * 16 + place]
+        let byte = p[at] as i64
+        let first = n[0].last[0] as i64
+        let like = if at >= first { p[at - first] as i64 } else { 0 }
+        let q = literal_odds(k, data, at)
+        let plain = price + range.price(odd, 0) + if s < 7 { price_of_byte(q, byte) } else { price_of_unlike(q, byte, like) }
+        w.offer(i + 1, plain, 1, NONE, 0)
+        let repeat = price + range.price(odd, 1)
+        let again = repeat + range.price(odds[read.AGAIN + s], 1)
+        if byte == like && at - first >= low {
+            w.offer(i + 1, again + range.price(odds[read.NOT_FIRST + s], 0) + range.price(odds[read.LONG + s * 16 + place], 0), 1, 0, 0)
+        }
+        // What it costs to go on with the last distance, after a byte as it is that comes after a step of `len`.
+        let place1 = (at + 1 + k.turn) & mask
+        if byte != like && left > 2 && at - first >= low {
+            let m = find.same(p, at + 1, at + 1 - first, at + left)
+            if m >= 2 {
+                let s1 = after_byte(s)
+                let on = plain + range.price(odds[read.MATCH + s1 * 16 + place1], 1) + range.price(odds[read.AGAIN + s1], 1)
+                w.offer(i + 1 + m, on + price_of_again(odds, s1, 0, place1) + k.old_lens[place1][m - 2] as i64, 0, NONE, m)
+            }
+        }
+        k.found.clear()
+        let there = k.f.all(data, low, at, at + left, &k.found)
+        var known = 0
+        loop back in 0..4 {
+            let far = n[0].last[back] as i64
+            if at - far < low { continue }
+            let len = find.same(p, at, at - far, at + left)
+            if len < 2 { continue }
+            if len >= enough {
+                end = Step { len: len as u32, back: back as u32 }
+                break
+            }
+            if len > known { known = len }
+            let base = again + price_of_again(odds, s, back, place)
+            let lens = ^k.old_lens[place]
+            loop l in 2..len + 1 { w.offer(i + l, base + lens[0][l - 2] as i64, l, back as u32, 0) }
+            on_with(k, &w, data, i, at, len, left, far, base + lens[0][len - 2] as i64, back as u32, if s < 7 { 8 } else { 11 })
+        }
+        if end.len > 0 { break }
+        if there >= enough {
+            let m = k.found.ptr[k.found.len - 1]
+            let far = m.far as i64
+            end = Step { len: find.same(p, at, at - far, at + left) as u32, back: m.far + 3 }
+            break
+        }
+        // Those no longer than a repeat from one of the last distances are not worth it.
+        var l = if known >= 2 { known + 1 } else { 2 }
+        let new = repeat + range.price(odds[read.AGAIN + s], 0)
+        let lens = ^k.new_lens[place]
+        loop m in k.found.slice() {
+            let d = m.far as i64 - 1
+            let len = m.len as i64
+            if l > len { continue }
+            loop l <= len {
+                w.offer(i + l, new + lens[0][l - 2] as i64 + k.price_of_far(d, l), l, m.far + 3, 0)
+                l += 1
+            }
+            let all = new + lens[0][len - 2] as i64 + k.price_of_far(d, len)
+            on_with(k, &w, data, i, at, len, left, d + 1, all, m.far + 3, if s < 7 { 7 } else { 10 })
+        }
+        i += 1
+    }
+    // Back along the cheapest way, and then along it.
+    var many = 0
+    var c = i
+    loop c > 0 {
+        let n = w.nodes[c]
+        if n.more > 0 {
+            k.way[many] = Step { len: n.more, back: 0 }
+            k.way[many + 1] = Step { len: 1, back: NONE }
+            many += 2
+            c -= n.more as i64 + 1
+        }
+        if n.len > 0 {
+            k.way[many] = Step { len: n.len, back: n.back }
+            many += 1
+            c -= n.len as i64
+        }
+    }
+    var at = from
+    loop many > 0 {
+        many -= 1
+        let s = k.way[many]
+        if s.back == NONE { k.byte(data, at) } else { k.repeat(at, s.len as i64, s.back as i64) }
+        at += s.len as i64
+    }
+    if end.len > 0 {
+        k.repeat(at, end.len as i64, end.back as i64)
+        at += end.len as i64
+    }
+    return at
+}
+
+// ---------------------------------------------------------------------------
+
+/// Chooses fast: nothing is weighed.
+up let Fast: Effort = Effort { find: find.How { look: find.RowedAgain.look, bits: 18, tags: true, tries: 15, enough: 64, wait: 1 }, choose: as_found, window: 1 << 22 }
+up let Usual: Effort = Effort { find: find.How { look: find.Sorted.look, bits: 20, links: 2, tries: 48, enough: 64 }, choose: weighed, window: 1 << 23, least: 3 }
+up let Small: Effort = Effort { find: find.How { look: find.Sorted.look, bits: 22, links: 2, tries: 48, enough: 64 }, choose: weighed, window: 1 << 26, least: 3 }
+up let Smallest: Effort = Effort { find: find.How { look: find.Sorted.look, bits: 22, links: 2, tries: 512, enough: 273 }, choose: weighed, window: 1 << 26, least: 3 }
+
+// The most that one call of `choose` writes: 4,400 bytes, or a `PIECE`, each at its dearest, and what is still held.
+fn Packing.make_room(k: *Packing) {
+    k.out.reserve(8 * PIECE + k.w.many)
+    k.w.at = ^k.out.ptr[k.out.len]
+}
+
+// LZMA from `from` on, with all before it to refer to.
+fn Packing.go_on(k: *Packing, data: []u8, from: i64) {
+    let choose = k.effort.choose
+    var at = from
+    loop at < data.len {
+        k.make_room()
+        at = choose(k, data, at, data.len)
+        k.out.len = k.w.at as i64 - k.out.ptr as i64
+    }
+}
+// The end of LZMA, `at` in the data, with a mark or without.
+fn Packing.end(k: *Packing, at: i64, mark: bool) {
+    k.make_room()
+    if mark { k.repeat(at, 2, (1 << 32) + 3) }
+    k.w.finish()
+    k.out.len = k.w.at as i64 - k.out.ptr as i64
+}
+/// All of `data` as LZMA, and a mark at the end if whoever reads it cannot know how much there is.
+up fn Packing.one(k: *Packing, data: []u8, mark: bool) {
+    k.go_on(data, 0)
+    k.end(data.len, mark)
+}
+
+/// Where a run of LZMA2 stands.
+up type Two = {
+    k: Packing,
+    // What the next chunk has to begin anew: all, nothing but the dictionary, or odds and state; and whether the reader knows
+    // the shape.
+    first: bool = true,
+    anew: bool = true,
+    shaped: bool = false,
+}
+
+// The bytes of a chunk are told with 16 bits, those that they stand for with 21.
+let CHUNK: i64 = 1 << 16
+let CHUNK_OF: i64 = 1 << 21
+let HEAD: i64 = 6
+
+/// `data[from..to]` as LZMA2, with all before it to refer to. There is no end written, which is a byte of 0.
+up fn Two.add(t: *Two, data: []u8, from: i64, to: i64) {
+    let k = &t.k
+    let choose = k.effort.choose
+    // What one call may add to a chunk: seldom more than its bytes are. If it was, they are stored.
+    let slack = if k.effort.find.links == 2 { NODES + 1000 } else { PIECE + 1000 }
+    var at = from
+    loop at < to {
+        if t.anew { k.reset() }
+        let head = k.out.len
+        k.out.reserve(HEAD)
+        k.out.len += HEAD
+        k.w = range.Writer.new(k.out.ptr)
+        let begun = at
+        loop at < to && at - begun <= CHUNK_OF - 2 * PIECE && k.out.len + k.w.many - head < CHUNK - slack {
+            k.make_room()
+            at = choose(k, data, at, to)
+            k.out.len = k.w.at as i64 - k.out.ptr as i64
+        }
+        k.make_room()
+        k.w.finish()
+        k.out.len = k.w.at as i64 - k.out.ptr as i64
+        let packed = k.out.len - head - HEAD
+        let size = at - begun
+        if packed > CHUNK || packed >= size {
+            // As they are, after which the odds have learned something that the reader does not know.
+            k.out.truncate(head)
+            var i = begun
+            loop i < at {
+                let n = if at - i < CHUNK { at - i } else { CHUNK }
+                k.out.extend([(if t.first { 1 } else { 2 }) as u8, ((n - 1) >> 8) as u8, (n - 1) as u8][..])
+                k.out.extend(data[i..i + n])
+                t.first = false
+                i += n
+            }
+            t.anew = true
+            continue
+        }
+        let kind = if t.first { 0xe0 } else if !t.shaped { 0xc0 } else if t.anew { 0xa0 } else { 0x80 }
+        let h: ^u8 = ^k.out.ptr[head]
+        h[0] = (kind | (size - 1) >> 16) as u8
+        h[1] = ((size - 1) >> 8) as u8
+        h[2] = (size - 1) as u8
+        h[3] = ((packed - 1) >> 8) as u8
+        h[4] = (packed - 1) as u8
+        h[5] = k.shape.byte()
+        if t.shaped {
+            // There is no place for the shape in the others.
+            mem.move_bytes(^h[5], ^h[6], packed)
+            k.out.len -= 1
+        }
+        t.first = false
+        t.anew = false
+        t.shaped = true
+    }
+}
+
+// ---------------------------------------------------------------------------
+
+// So much is packed at once.
+let BLOCK: i64 = 1 << 20
+
+/// Packs as it comes. What is written stands in `t.k.out` after each call, and is for whoever has this to send on and empty.
+up type Flow = {
+    t: Two,
+    two: bool,
+    // `from` bytes that were packed and may be referred to, and then the new ones.
+    hold: vec.Vec[u8],
+    from: i64 = 0,
+}
+up fn Flow.new(two: bool, effort: Effort, shape: read.Shape, alloc: mem.Allocator) -> Flow {
+    return Flow { t: Two { k: Packing.new(effort, shape, 1 << 40, vec.Vec.new[u8](alloc), alloc) }, two, hold: vec.Vec.new[u8](alloc) }
+}
+/// Begins anew: what comes next may not refer to what was before.
+up fn Flow.again(f: *Flow) {
+    let k = &f.t.k
+    k.f.clear()
+    k.reset()
+    k.turn = 0
+    f.t.first = true
+    f.t.anew = true
+    f.t.shaped = false
+    f.hold.clear()
+    f.from = 0
+}
+up fn Flow.free(f: *Flow) {
+    f.t.k.free()
+    f.t.k.out.free()
+    f.hold.free()
+}
+/// Packs all that is held. Only LZMA2 can be read that far then.
+up fn Flow.pack(f: *Flow) {
+    let k = &f.t.k
+    if f.two { f.t.add(f.hold.slice(), f.from, f.hold.len) } else { k.go_on(f.hold.slice(), f.from) }
+    f.from = f.hold.len
+    // Once in a window what is too far back is let go.
+    let window = k.effort.window
+    if f.hold.len >= 2 * window {
+        let n = f.hold.len - window
+        mem.move_bytes(f.hold.ptr, ^f.hold.ptr[n], window)
+        f.hold.truncate(window)
+        k.f.moved(n)
+        k.turn += n
+        f.from = window
+    }
+}
+/// Takes some of `b`, and says how much.
+up fn Flow.add(f: *Flow, b: []u8) -> i64 {
+    let room = BLOCK - (f.hold.len - f.from)
+    let n = if b.len < room { b.len } else { room }
+    f.hold.extend(b[0..n])
+    if n == room { f.pack() }
+    return n
+}
+/// Writes the end: a mark, or a byte of 0.
+up fn Flow.finish(f: *Flow) {
+    f.pack()
+    if f.two { f.t.k.out.push(0) } else { f.t.k.end(f.hold.len, true) }
+}
+
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use kit.compress.base.prove
+test use kit.compress.base.stream
+
+// What is packed in the one way, or the other, read whole and as it comes.
+test fn back(data: []u8, two: bool, effort: Effort, how: read.Shape, piece: i64) -> bool {
+    var k = Packing.new(effort, how, data.len, vec.Vec.new[u8](&testing.alloc), &testing.alloc)
+    if two {
+        var t = Two { k }
+        t.add(data, 0, data.len)
+        t.k.out.push(0)
+        k = t.k
+    } else {
+        k.one(data, piece % 2 == 0)
+    }
+    defer k.out.free()
+    let shape = k.shape
+    k.free()
+    let packed = k.out.slice()
+    var out = vec.Vec.new[u8](&testing.alloc)
+    defer out.free()
+    let size = if piece % 2 == 0 { -1 } else { data.len }
+    let got = if two { read.two_onto(&out, packed, effort.window, data.len) } else { read.one_onto(&out, packed, shape, size, data.len) }
+    let n = got catch { return false }
+    if n != packed.len || (out.slice() as str) != (data as str) { return false }
+    out.clear()
+    var from = prove.Pieces { data: packed, piece }
+    var input = stream.In.new(&from, read.ROOM, &testing.alloc)
+    defer input.free()
+    var f = (if two { read.Flow.two(effort.window, &testing.alloc) } else { read.Flow.one(shape, size, &testing.alloc) }) catch { return false }
+    defer f.free()
+    var buf = [0 as u8; 5000]
+    loop !f.done {
+        f.fill(&input) catch { return false }
+        loop {
+            let m = f.w.give(buf[..])
+            if m == 0 { break }
+            out.extend(buf[0..m])
+        }
+    }
+    return (out.slice() as str) == (data as str)
+}
+
+test fn small(window: i64, e: Effort) -> Effort {
+    var x = e
+    x.window = window
+    return x
+}
+
+test "what is packed is read back, whole and as it comes, in every way" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    loop size in [0, 1, 2, 300, 90000][..] {
+        let all = prove.samples(size, &arena)
+        loop sample in all[..] {
+            loop i, e in [Fast, Usual, Smallest][..] {
+                loop two in [false, true][..] {
+                    assert(back(sample.data, two, e, read.Shape { }, 1000 + i))
+                    assert(back(sample.data, two, small(4096, e), read.Shape { lc: 1, lp: 2, pb: 0 }, 77777))
+                }
+            }
+            assert(back(sample.data, false, Usual, read.Shape { lc: 8, lp: 4, pb: 4 }, 65536))
+        }
+    }
+}

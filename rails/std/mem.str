@@ -156,14 +156,20 @@ up fn try_alloc_bytes(a: Allocator, n: i64) -> ?^u8 {
     return a.alloc(n as u64, 8)
 }
 
-/// Room for `n` items of `T` from `a`, not initialised: for collections. Stops the program if
-/// the memory cannot be had (A1).
-up fn alloc_array[T](a: Allocator, n: i64) -> ^T {
+// The bytes of `n` items of `T`: a count whose bytes cannot be written is stopped here, since it
+// would come out as a small number (BUG 605).
+fn array_bytes[T](n: i64) -> u64 {
     let size = sizeof(T)
     if size > 0 {
         assert(n >= 0 && n <= 0x7FFFFFFFFFFFFFFF / size)
     }
-    let p = a.alloc((n * size) as u64, alignof(T) as u64)
+    return (n * size) as u64
+}
+
+/// Room for `n` items of `T` from `a`, not initialised: for collections. Stops the program if
+/// the memory cannot be had (A1).
+up fn alloc_array[T](a: Allocator, n: i64) -> ^T {
+    let p = a.alloc(array_bytes[T](n), alignof(T) as u64)
     if p == null {
         return out_of_memory("out of memory: a collection could not grow") as ^T
     }
@@ -206,7 +212,7 @@ up fn free_array[T](a: Allocator, p: ^T, n: i64) {
 /// and the old block given back. With `old_n` 0, `p` is not read: a new block is made. Stops
 /// the program if the memory cannot be had (A1).
 up fn realloc_array[T](a: Allocator, p: ^T, old_n: i64, new_n: i64) -> ^T {
-    if old_n > 0 && a.resize(p as ^u8, (old_n * sizeof(T)) as u64, (new_n * sizeof(T)) as u64, alignof(T) as u64) {
+    if old_n > 0 && a.resize(p as ^u8, (old_n * sizeof(T)) as u64, array_bytes[T](new_n), alignof(T) as u64) {
         return p
     }
     let q = alloc_array[T](a, new_n)
@@ -369,8 +375,8 @@ let NO_SIZE: u64 = 0xFFFF_FFFF_FFFF_FFFF
 
 let SH_SPAN: u64 = 1 << 40
 let SH_CHUNK: u64 = 1 << 20
-// Before each block, out of bounds to the program: its size and its state.
-let SH_RED: u64 = 16
+// Before each block, out of bounds to the program: its alignment, its size and its state.
+let SH_RED: u64 = 32
 // What every block starts on.
 let SH_ALIGN: u64 = 16
 let SH_LIVE: u8 = 1
@@ -409,21 +415,21 @@ var shadowed: Shadowed = Shadowed {}
 // `rails_race` its starting value, true. Each thread started through `std.sync` has an id (the
 // first thread 0, at most 64) and a vector clock, its own count and what it has learnt of every
 // other's; a lock, an event or an atomic's address has a clock threads release into and acquire
-// from. Each 8 bytes of the heap and of the program's writable data keep the last write and
-// two reads, each as the thread and its count then. An access another thread's earlier one is
-// not ordered before, by anything the two have released and acquired, is a race, and stops the
-// program at it.
+// from. Each 8 bytes of the heap, of the program's writable data and of these threads' stacks keep up to four accesses,
+// each as the thread, its count then, which of the bytes, whether it wrote and whether it was atomic. An
+// access another thread's earlier one is not ordered before, by anything the two have released and
+// acquired, is a race unless both were atomic, and stops the program at it.
 var rails_race: bool = false
 
 extern "kernel32.dll" fn GetModuleHandleW(name: ?^u16) -> ?*u8
 extern "kernel32.dll" fn GetThreadId(thread: ?*u8) -> u32
+extern "kernel32.dll" fn GetCurrentThreadStackLimits(low: *u64, high: *u64)
 
 let RC_THREADS: u64 = 64
 // Sync objects' clocks, 512 bytes each, in a region reserved for this many and committed as they
 // come; found by an index that doubles when half full (BUG 267).
 let RC_SYNCS: u64 = 1 << 22
 let RC_CLOCK: u64 = 512
-let RC_COUNT: u64 = 0x00FF_FFFF_FFFF_FFFF
 
 type Race = {
     // Thread t's clock is the 64 words from t * 64.
@@ -444,6 +450,12 @@ type Race = {
     image_lo: u64 = 0,
     image_hi: u64 = 0,
     image_shadow: u64 = 0,
+    // Each thread's stack, `stack_hi` 0 for none, and its shadow, committed from the top down to
+    // `stack_from` as the stack grows.
+    stack_lo: [64]u64 = [0; 64],
+    stack_hi: [64]u64 = [0; 64],
+    stack_from: [64]u64 = [0; 64],
+    stack_shadow: [64]u64 = [0; 64],
     // The handle of each thread started, to know who a join waits for.
     handles: [64]u64 = [0; 64],
     // The ids of the threads joined, given out again before new ones.
@@ -542,6 +554,7 @@ fn rails_sh_alloc(size: u64, align: u64) -> ?^u8 {
         }
         shadowed.next = end - shadowed.base
     }
+    ((user - 24) as *u64).* = a
     ((user - 16) as *u64).* = size
     ((user - 8) as *u64).* = LIVE
     rails_sh_set(user, size, SH_LIVE)
@@ -596,30 +609,102 @@ fn rails_sh_size(ptr: ^u8) -> u64 {
     return ((p - 16) as *u64).*
 }
 
-fn rails_sh_free(ptr: ^u8, size: u64) {
-    let p = ptr as u64
-    rails_sh_lock()
+// What a block may not be given back or resized as: `n` bytes aligned to `a`, given as `size` bytes
+// (or `NO_SIZE`) aligned to `align`. Above 16 bytes `std`'s heap finds a block by another address, so
+// only which side of that an alignment is on counts.
+fn rails_other(engine: str, code: i64, does: str, n: u64, size: u64, a: u64, align: u64) {
+    rails_first()
+    say(engine, -1)
+    say(does, -1)
+    if size != NO_SIZE && size != n {
+        say(" a heap block of ", n as i64)
+        say(" bytes as one of ", size as i64)
+        say(" bytes\n", -1)
+    } else {
+        say(" a heap block aligned to ", a as i64)
+        say(" bytes as one aligned to ", align as i64)
+        say("\n", -1)
+    }
+    trace.stop(code)
+}
+
+// The size of the live block at `p`, which must be one of `size` bytes aligned to `align`; the heap's
+// lock is held.
+fn rails_sh_check(p: u64, size: u64, align: u64, does: str) -> u64 {
     if !rails_sh_starts(p) {
         rails_sh_unlock()
         rails_first()
-        say("rails compiled: the program frees an address no heap block starts at\n", -1)
+        say("rails compiled: the program ", -1)
+        say(does, -1)
+        say(" an address no heap block starts at\n", -1)
         trace.stop(1)
     }
     let n = ((p - 16) as *u64).*
     if ((p - 8) as *u64).* == FREED {
         rails_sh_unlock()
         rails_first()
-        say("rails compiled: the program frees a heap block of ", n as i64)
-        say(" bytes a second time\n", -1)
+        say("rails compiled: the program ", -1)
+        say(does, -1)
+        say(" a heap block of ", n as i64)
+        say(if does == "frees" { " bytes a second time\n" } else { " bytes after it was freed\n" }, -1)
         trace.stop(1)
     }
-    if size != NO_SIZE && size != n {
+    let a = ((p - 24) as *u64).*
+    if (size != NO_SIZE && size != n) || (a > HEAP_ALIGN) != (align > HEAP_ALIGN) {
         rails_sh_unlock()
-        rails_first()
-        say("rails compiled: the program frees a heap block of ", n as i64)
-        say(" bytes as one of ", size as i64)
-        say(" bytes\n", -1)
-        trace.stop(1)
+        rails_other("rails compiled: the program ", 1, does, n, size, a, align)
+    }
+    return n
+}
+
+// This thread's id: 0 for the first thread, and for one `std.sync` did not start.
+threadlocal var rails_me: u64 = 0
+
+fn rails_rc_report(does: str, other: u64, they_wrote: bool) {
+    rails_first()
+    say("rails compiled: the program ", -1)
+    say(does, -1)
+    say(" memory that ", -1)
+    if other == 0 {
+        say("the first thread", -1)
+    } else {
+        say("thread ", other as i64)
+    }
+    say(if they_wrote { " wrote" } else { " read" }, -1)
+    say(", with nothing ordering the two: a race\n", -1)
+    trace.stop(1)
+}
+
+// An access is kept as one word: its thread in 6 bits, whether it wrote in 1, which of the 8 bytes it
+// was to in 8, whether it was atomic in 1, and the thread's count then in the rest.
+let RC_TIME: u64 = (1 << 48) - 1
+
+// The access by another thread to the block of `n` bytes at `p` that nothing orders before this thread's
+// giving it back, or 0: freeing is to a race what writing all of it is.
+fn rails_race_of_free(p: u64, n: u64) -> u64 {
+    if !rails_race || race.heap_shadow == 0 { return 0 }
+    if atomic.load(&race.next, atomic.Order.Relaxed) == atomic.load(&race.free_count, atomic.Order.Relaxed) + 1 { return 0 }
+    let off = p - shadowed.base
+    let end = if off + n < race.heap_committed { off + n } else { race.heap_committed }
+    let row = rails_me * RC_THREADS
+    var at = race.heap_shadow + off * 4
+    let stop = race.heap_shadow + end * 4
+    loop at < stop {
+        let e = atomic.load(at as *u64, atomic.Order.Relaxed)
+        if e != 0 && (e >> 58) != rails_me && (e & RC_TIME) > race.clocks[row + (e >> 58)] { return e }
+        at += 8
+    }
+    return 0
+}
+
+fn rails_sh_free(ptr: ^u8, size: u64, align: u64) {
+    let p = ptr as u64
+    rails_sh_lock()
+    let n = rails_sh_check(p, size, align, "frees")
+    let other = rails_race_of_free(p, n)
+    if other != 0 {
+        rails_sh_unlock()
+        rails_rc_report("frees", other >> 58, ((other >> 57) & 1) != 0)
     }
     ((p - 8) as *u64).* = FREED
     rails_sh_set(p, n, SH_FREED)
@@ -659,13 +744,13 @@ fn rails_sh_block_near(a: u64) -> u64 {
     return 0
 }
 
-// Stop the program for its access of `n` bytes at `a`, the first wrong at byte `i`, whose shadow
+// Stop the program for what it `does` to the bytes at `a`, the first wrong at byte `i`, whose shadow
 // is `v`.
-fn rails_sh_report(a: u64, n: u64, i: u64, v: u8, writes: bool) {
+fn rails_sh_report(a: u64, i: u64, v: u8, does: str) {
     let at = a + i
     rails_first()
     say("rails compiled: the program ", -1)
-    say(if writes { "writes" } else { "reads" }, -1)
+    say(does, -1)
     let block = rails_sh_block_near(at)
     if block == 0 {
         say(" memory of the heap that is no block's\n", -1)
@@ -691,13 +776,12 @@ fn rails_sh_report(a: u64, n: u64, i: u64, v: u8, writes: bool) {
     trace.stop(1)
 }
 
-// Whether `a` (for `n` bytes) may be in the shadowed heap at all.
+// Whether the `n` bytes at `a` may begin in the shadowed heap at all. After each block there comes a byte
+// of none, so one past its end is met before the heap's.
 fn rails_sh_inside(a: u64, n: u64) -> bool {
     // Written so that no address, a handle of -1 among them, can overflow it.
     let c = atomic.load(&shadowed.committed, atomic.Order.Acquire)
-    if c == 0 || a < shadowed.base { return false }
-    let off = a - shadowed.base
-    return off < c && n <= c - off
+    return c != 0 && a >= shadowed.base && a - shadowed.base < c && n as i64 > 0
 }
 
 // Before a load of `n` bytes at `a`: every byte live and written.
@@ -709,7 +793,7 @@ fn rails_check_read(a: u64, n: u64) {
     var i: u64 = 0
     loop i < n {
         let v = rails_sh_at(a + i).*
-        if v != SH_WRITTEN { rails_sh_report(a, n, i, v, false) }
+        if v != SH_WRITTEN { rails_sh_report(a, i, v, "reads") }
         i += 1
     }
 }
@@ -722,7 +806,7 @@ fn rails_check_write(a: u64, n: u64) {
     var i: u64 = 0
     loop i < n {
         let v = rails_sh_at(a + i).*
-        if v != SH_LIVE && v != SH_WRITTEN { rails_sh_report(a, n, i, v, true) }
+        if v != SH_LIVE && v != SH_WRITTEN { rails_sh_report(a, i, v, "writes") }
         rails_sh_at(a + i).* = SH_WRITTEN
         i += 1
     }
@@ -735,16 +819,32 @@ fn rails_check_copy(dst: u64, src: u64, n: u64) {
     let to = rails_sh_inside(dst, n)
     if !from && !to { return }
     var i: u64 = 0
+    // Onto its own bytes further on, as `move_bytes` may: from the last back, or a byte's state would be
+    // taken from one already copied over (BUG 730).
+    if from && to && dst > src && dst - src < n {
+        loop i < n {
+            let v = rails_sh_at(src + i).*
+            if v != SH_LIVE && v != SH_WRITTEN { rails_sh_report(src, i, v, "reads") }
+            let w = rails_sh_at(dst + i).*
+            if w != SH_LIVE && w != SH_WRITTEN { rails_sh_report(dst, i, w, "writes") }
+            i += 1
+        }
+        loop i > 0 {
+            i -= 1
+            rails_sh_at(dst + i).* = rails_sh_at(src + i).*
+        }
+        return
+    }
     loop i < n {
         var written = true
         if from {
             let v = rails_sh_at(src + i).*
-            if v != SH_LIVE && v != SH_WRITTEN { rails_sh_report(src, n, i, v, false) }
+            if v != SH_LIVE && v != SH_WRITTEN { rails_sh_report(src, i, v, "reads") }
             written = v == SH_WRITTEN
         }
         if to {
             let v = rails_sh_at(dst + i).*
-            if v != SH_LIVE && v != SH_WRITTEN { rails_sh_report(dst, n, i, v, true) }
+            if v != SH_LIVE && v != SH_WRITTEN { rails_sh_report(dst, i, v, "writes") }
             rails_sh_at(dst + i).* = if written { SH_WRITTEN } else { SH_LIVE }
         }
         i += 1
@@ -754,6 +854,13 @@ fn rails_check_copy(dst: u64, src: u64, n: u64) {
 // Before zeroing `n` bytes at `a`: every byte live, then written.
 fn rails_check_zero(a: u64, n: u64) {
     rails_check_write(a, n)
+}
+
+// Before a foreign call handed `a`: what is there may not have been freed.
+fn rails_check_handed(a: u64) {
+    if !rails_sh_inside(a, 1) { return }
+    let v = rails_sh_at(a).*
+    if v == SH_FREED { rails_sh_report(a, 0, v, "hands foreign code") }
 }
 
 // After a foreign call handed `a`: if it is inside a live block, foreign code may have written any
@@ -769,9 +876,27 @@ fn rails_check_foreign(a: u64) {
     rails_sh_set(block, ((block - 16) as *u64).*, SH_WRITTEN)
 }
 
+// Where the program's own code is: from here to there. Known from the first call through a pointer on.
+var rails_code_lo: u64 = 0xFFFF_FFFF_FFFF_FFFF
+var rails_code_hi: u64 = 0
 
-// This thread's id: 0 for the first thread, and for one `std.sync` did not start.
-threadlocal var rails_me: u64 = 0
+// After a call through the pointer `f`, handed `a`: as after a foreign one, where it was to foreign code. The
+// address of a function a DLL gives may be that of a jump to it in the program.
+fn rails_check_called(f: u64, a: u64) {
+    // The usual case, the program's own.
+    if f < rails_code_hi && f >= rails_code_lo && (f as *u8).* != 0xFF { return }
+    if !rails_sh_inside(a, 1) { return }
+    if atomic.load(&rails_code_hi, atomic.Order.Acquire) == 0 {
+        let m = GetModuleHandleW(null) as u64
+        let pe = m + (((m + 0x3C) as *u32).* as u64)
+        rails_code_lo = m
+        atomic.store(&rails_code_hi, m + (((pe + 80) as *u32).* as u64), atomic.Order.Release)
+    }
+    let own = f >= rails_code_lo && f < rails_code_hi
+    if own && ((f as *u8).* != 0xFF || ((f + 1) as *u8).* != 0x25) { return }
+    rails_check_foreign(a)
+}
+
 
 fn rails_rc_lock() {
     loop atomic.exchange(&race.lock, 1 as u32, atomic.Order.Acquire) != 0 {
@@ -808,6 +933,48 @@ fn rails_rc_image() {
     race.image_lo = lo
     race.image_hi = hi
     race.image_shadow = sh as u64
+}
+
+// The running thread's stack as thread `t`'s, with a shadow of its own (under the lock). A thread
+// that ended may have had its stack here: what is kept of that one is forgotten.
+fn rails_rc_stack(t: u64) {
+    var lo: u64 = 0
+    var hi: u64 = 0
+    GetCurrentThreadStackLimits(&lo, &hi)
+    loop u_i in 0..(RC_THREADS as i64) {
+        let u = u_i as u64
+        if u != t && (race.stack_hi[u] <= lo || race.stack_lo[u] >= hi) { continue }
+        atomic.store(&race.stack_hi[u], 0, atomic.Order.Release)
+        if race.stack_shadow[u] != 0 {
+            let _ = win32.VirtualFree(race.stack_shadow[u] as ^u8, 0, win32.MEM_RELEASE)
+            race.stack_shadow[u] = 0
+        }
+    }
+    let sh = win32.VirtualAlloc(null, (hi - lo) * 4, win32.MEM_RESERVE, win32.PAGE_READWRITE)
+    if sh == null { return }
+    race.stack_shadow[t] = sh as u64
+    race.stack_lo[t] = lo
+    race.stack_from[t] = hi
+    atomic.store(&race.stack_hi[t], hi, atomic.Order.Release)
+}
+
+// The race shadow of the 8 bytes holding `a`, where that is in thread `t`'s stack, or 0.
+fn rails_rc_stack_cell(t: u64, a: u64) -> u64 {
+    if a >= atomic.load(&race.stack_hi[t], atomic.Order.Acquire) || a < race.stack_lo[t] { return 0 }
+    if a < atomic.load(&race.stack_from[t], atomic.Order.Acquire) {
+        rails_rc_lock()
+        let from = race.stack_from[t]
+        if a < from {
+            // 64 KiB of the stack at a time.
+            let down = a & ~(0xFFFF as u64)
+            let want = if down > race.stack_lo[t] { down } else { race.stack_lo[t] }
+            let h = win32.VirtualAlloc((race.stack_shadow[t] + (want - race.stack_lo[t]) * 4) as *u8, (from - want) * 4, win32.MEM_COMMIT, win32.PAGE_READWRITE)
+            if h != null { atomic.store(&race.stack_from[t], want, atomic.Order.Release) }
+        }
+        rails_rc_unlock()
+        if a < race.stack_from[t] { return 0 }
+    }
+    return race.stack_shadow[t] + ((a - race.stack_lo[t]) >> 3) * 32
 }
 
 // The heap's race shadow committed as far as the heap is.
@@ -864,6 +1031,7 @@ fn rails_rc_init() {
         if sh != null { race.heap_shadow = sh as u64 }
         rails_rc_commit_heap()
         rails_rc_image()
+        rails_rc_stack(0)
         race.clocks[0] = 1
         race.ready = true
     }
@@ -933,6 +1101,15 @@ up fn rails_race_acquire(addr: u64) {
         }
     }
     rails_rc_unlock()
+}
+
+/// After a wait for the `n` objects whose handles are at `first`: for any of them, or for all.
+up fn rails_race_acquire_each(n: u64, first: u64) {
+    if !rails_race { return }
+    // Windows waits for 64 at most.
+    let count = (n & 0xFFFF_FFFF) as i64
+    if count > 64 { return }
+    loop i in 0..count { rails_race_acquire(((first + i as u64 * 8) as *u64).*) }
 }
 
 /// Before a relaxed atomic write: the location at `addr` learns what this thread knew at its last
@@ -1028,7 +1205,11 @@ up fn rails_race_spawn() -> u64 {
 
 /// In a thread started, first: who it is.
 up fn rails_race_started(t: u64) {
-    if t < RC_THREADS { rails_me = t }
+    if t >= RC_THREADS { return }
+    rails_me = t
+    rails_rc_lock()
+    rails_rc_stack(t)
+    rails_rc_unlock()
 }
 
 /// The handle of thread `t`, for its join.
@@ -1101,8 +1282,8 @@ up fn rails_leaks() {
     }
 }
 
-// The race shadow of the 8 bytes holding `a`: 32 bytes, its last write then two reads, or 0
-// where `a` is in neither the heap nor the program's data.
+// The race shadow of the 8 bytes holding `a`: 32 bytes, four accesses, or 0
+// where `a` is in neither the heap, the program's data nor a stack known.
 fn rails_rc_cell(a: u64) -> u64 {
     if race.heap_shadow != 0 && a >= shadowed.base && shadowed.base != 0 {
         let off = a - shadowed.base
@@ -1119,59 +1300,121 @@ fn rails_rc_cell(a: u64) -> u64 {
     if a >= race.image_lo && a < race.image_hi {
         return race.image_shadow + ((a - race.image_lo) >> 3) * 32
     }
+    let own = rails_rc_stack_cell(rails_me, a)
+    if own != 0 { return own }
+    loop u in 0..(race.next as i64) {
+        let cell = rails_rc_stack_cell(u as u64, a)
+        if cell != 0 { return cell }
+    }
     return 0
 }
 
-fn rails_rc_report(writes: bool, other: u64, they_wrote: bool) {
-    rails_first()
-    say("rails compiled: the program ", -1)
-    say(if writes { "writes" } else { "reads" }, -1)
-    say(" memory that ", -1)
-    if other == 0 {
-        say("the first thread", -1)
-    } else {
-        say("thread ", other as i64)
-    }
-    say(if they_wrote { " wrote" } else { " read" }, -1)
-    say(", with nothing ordering the two: a race\n", -1)
-    trace.stop(1)
-}
-
-// Before an access of `n` bytes at `a`, writing if `writes` is 1: a race with another thread's
-// earlier access stops the program.
-fn rails_check_race(a: u64, n: u64, writes: u64) {
-    if !rails_race { return }
-    if !race.ready { rails_rc_init() }
-    let cell = rails_rc_cell(a)
-    if cell == 0 { return }
+// Whether the access is kept in its cell, or need not be; if not, another thread changed the cell in
+// the meantime. A race with an access kept there stops the program.
+fn rails_race_kept(cell: u64, bytes: u64, how: u64) -> bool {
+    let writes = how & 1
+    let atomics = how >> 1
     let me = rails_me
     let row = me * RC_THREADS
-    let w = (cell as *u64).*
-    if w != 0 {
-        let wt = w >> 56
-        if wt != me && (w & RC_COUNT) > race.clocks[row + wt] {
-            rails_rc_report(writes != 0, wt, true)
-        }
-    }
-    let now = (me << 56) | race.clocks[row + me]
-    if writes != 0 {
-        loop k in 1..3 {
-            let r = ((cell + k as u64 * 8) as *u64).*
-            let rt = r >> 56
-            if r != 0 && rt != me && (r & RC_COUNT) > race.clocks[row + rt] {
-                rails_rc_report(true, rt, false)
+    let count = race.clocks[row + me]
+    // Where this access is kept, and what was there: in the place of one it stands for, or an empty one,
+    // or else of one it comes after.
+    var place: u64 = 0
+    var held: u64 = 0
+    var after: u64 = 0
+    var after_held: u64 = 0
+    loop k in 0..4 {
+        let at = cell + k as u64 * 8
+        let e = atomic.load(at as *u64, atomic.Order.Relaxed)
+        if e == 0 {
+            if place == 0 {
+                place = at
+                held = 0
             }
+            continue
         }
-        (cell as *u64).* = now
-        return
+        let who = e >> 58
+        let wrote = (e >> 57) & 1
+        let theirs = (e >> 49) & 0xFF
+        let was_atomic = (e >> 48) & 1
+        if who != me && (e & RC_TIME) > race.clocks[row + who] {
+            if (theirs & bytes) != 0 && (writes | wrote) != 0 && (atomics & was_atomic) == 0 {
+                rails_rc_report(if writes != 0 { "writes" } else { "reads" }, who, wrote != 0)
+            }
+            continue
+        }
+        // This thread's own, of now, may stand for this one already.
+        if who == me && (e & RC_TIME) == count && (theirs | bytes) == theirs && wrote >= writes && was_atomic <= atomics { return true }
+        // What would race with that one would with this: a write stands for either, a read for a read,
+        // and an atomic one for no other.
+        // (`x += 1` reads before it writes, and must not lose what another thread read.)
+        if (theirs | bytes) == bytes && writes >= wrote && atomics <= was_atomic {
+            if place == 0 {
+                place = at
+                held = e
+            } else if atomic.compare_exchange(at as *u64, e, 0, atomic.Order.SeqCst) != e {
+                return false
+            }
+        } else {
+            after = at
+            after_held = e
+        }
     }
-    // In place of this thread's own read, or of one this comes after, whose thread would race with a
-    // write this one is ordered before as well. Two are kept: `x += 1` reads before it writes, and must
-    // not lose what another thread read.
-    let r = ((cell + 8) as *u64).*
-    let rt = r >> 56
-    let first = r == 0 || rt == me || (r & RC_COUNT) <= race.clocks[row + rt]
-    ((cell + (if first { 8 as u64 } else { 16 as u64 })) as *u64).* = now
+    if place == 0 {
+        place = if after != 0 { after } else { cell + (count & 3) * 8 }
+        held = if after != 0 { after_held } else { atomic.load(place as *u64, atomic.Order.Relaxed) }
+    }
+    let mine = (me << 58) | (writes << 57) | (bytes << 49) | (atomics << 48) | count
+    if atomic.compare_exchange(place as *u64, held, mine, atomic.Order.SeqCst) != held { return false }
+    // One kept in another place of the cell since it was read: of two threads that come at once, the later
+    // to keep its own sees the other's (BUG 756).
+    loop k in 0..4 {
+        let e = atomic.load((cell + k as u64 * 8) as *u64, atomic.Order.Relaxed)
+        let who = e >> 58
+        let wrote = (e >> 57) & 1
+        if who != me && (e & RC_TIME) > race.clocks[row + who] && (((e >> 49) & 0xFF) & bytes) != 0 && (writes | wrote) != 0 && (atomics & (e >> 48)) == 0 {
+            rails_rc_report(if writes != 0 { "writes" } else { "reads" }, who, wrote != 0)
+        }
+    }
+    return true
+}
+
+// Before an access of `n` bytes at `a`, which lie in one 8: `rails_check_race`.
+fn rails_race_at(a: u64, n: u64, how: u64) {
+    let cell = rails_rc_cell(a)
+    if cell == 0 { return }
+    let bytes: u64 = (((1 as u64) << n) - 1) << (a & 7)
+    // Another thread may come to the same place at the same moment: what is kept there is changed only
+    // where it is still what was read, and else read again.
+    loop !rails_race_kept(cell, bytes, how) {}
+}
+
+// Before an access of `n` bytes at `a`, writing if `how` is odd and atomic if it is 2 or 3: a race with
+// another thread's earlier access stops the program.
+fn rails_check_race(a: u64, n: u64, how: u64) {
+    if !rails_race { return }
+    // With every thread started joined again, what the one left does comes before all that those it
+    // starts later do.
+    if atomic.load(&race.next, atomic.Order.Relaxed) == atomic.load(&race.free_count, atomic.Order.Relaxed) + 1 { return }
+    if !race.ready { rails_rc_init() }
+    let end = a + n
+    var at = a
+    loop at < end {
+        let next = (at | 7) + 1
+        let stop = if next < end { next } else { end }
+        rails_race_at(at, stop - at, how)
+        at = stop
+    }
+}
+
+// Before a foreign call that reads (`how` is even) or fills (odd) as many things of `how >> 1` bytes at
+// `a` as `count` says (BUGS 778, 779): each is this thread's to have read or written. A count of -1, as an
+// `i32` or a `u32`, is a text's own, up to its 0.
+fn rails_check_buffer(a: u64, count: u64, how: u64) {
+    if count > 0x7FFF_FFFF { return }
+    let n = count * (how >> 1)
+    if (how & 1) != 0 { rails_check_write(a, n) } else { rails_check_read(a, n) }
+    rails_check_race(a, n, how & 1)
 }
 
 // ------------------------------------------------------------------ rails native: the page heap
@@ -1190,8 +1433,8 @@ let R_FREED: u64 = 2
 let SLOTS: u64 = 1048576
 let KEPT: i64 = 8192
 
-// Each region is five words in `table`: where its pages start, how many bytes they span, where
-// the block handed out starts, its size, and its state.
+// Each region is six words in `table`: where its pages start, how many bytes they span, where
+// the block handed out starts, its size, its state, and its alignment.
 type Guarded = {
     table: u64 = 0,
     used: u64 = 0,
@@ -1215,7 +1458,7 @@ fn g_unlock() {
 
 // Word `w` of slot `i`.
 fn g_word(i: u64, w: u64) -> *u64 {
-    return (guarded.table + i * 40 + w * 8) as *u64
+    return (guarded.table + i * 48 + w * 8) as *u64
 }
 
 // The slot a region starting at `base` is looked for from.
@@ -1247,20 +1490,21 @@ fn g_remove(at: u64) {
         let k = g_home(b)
         let stays = if i <= j { i < k && k <= j } else { i < k || k <= j }
         if !stays {
-            loop w in 0..5 {
+            loop w in 0..6 {
                 g_word(i, w as u64).* = g_word(j, w as u64).*
             }
             i = j
         }
     }
-    loop w in 0..5 {
+    loop w in 0..6 {
         g_word(i, w as u64).* = 0
     }
     guarded.used -= 1
 }
 
 // The slot of the region holding `addr`, or -1: regions start on 64 KiB, so the nearest start
-// at or below it is the only one that can.
+// at or below it is the only one that can. Far from any start, as past the end of a block of more
+// than 256 MiB, every region is looked at.
 fn g_region(addr: u64) -> i64 {
     let unit = addr >> 16
     var k: u64 = 0
@@ -1272,6 +1516,11 @@ fn g_region(addr: u64) -> i64 {
             return -1
         }
         k += 1
+    }
+    if guarded.table == 0 || k > unit { return -1 }
+    loop i in 0..(SLOTS as i64) {
+        let base = g_word(i as u64, 0).*
+        if base != 0 && addr >= base && addr - base < g_word(i as u64, 1).* { return i }
     }
     return -1
 }
@@ -1305,6 +1554,8 @@ extern fn rails_on_fault(info: *u8) -> i32 {
 
 // `size` bytes (zeroed) aligned to `align` on pages of their own, ending against a guard page.
 fn guard_alloc(size: u64, align: u64) -> ?^u8 {
+    // Never had, and it would wrap round below (BUG 732).
+    if size > MAX_SIZE { return null }
     if rails_compiled {
         return rails_sh_alloc(size, align)
     }
@@ -1315,7 +1566,7 @@ fn guard_alloc(size: u64, align: u64) -> ?^u8 {
     let total = data + PAGE
     g_lock()
     if guarded.table == 0 {
-        let t = win32.VirtualAlloc(null, SLOTS * 40, win32.MEM_COMMIT | win32.MEM_RESERVE, win32.PAGE_READWRITE)
+        let t = win32.VirtualAlloc(null, SLOTS * 48, win32.MEM_COMMIT | win32.MEM_RESERVE, win32.PAGE_READWRITE)
         if t == null {
             g_unlock()
             return null
@@ -1348,6 +1599,7 @@ fn guard_alloc(size: u64, align: u64) -> ?^u8 {
     g_word(i, 2).* = user
     g_word(i, 3).* = n
     g_word(i, 4).* = R_LIVE
+    g_word(i, 5).* = a
     guarded.used += 1
     g_unlock()
     return user as ^u8
@@ -1368,20 +1620,16 @@ fn guard_size(ptr: ^u8) -> u64 {
     return n
 }
 
-// Free the block at `ptr`, of `size` bytes unless `NO_SIZE`: its pages given back but kept
-// reserved, among the last `KEPT` freed; the oldest of those goes back to Windows.
-fn guard_free(ptr: ^u8, size: u64) {
-    if rails_compiled {
-        rails_sh_free(ptr, size)
-        return
-    }
-    let p = ptr as u64
-    g_lock()
+// The slot of the live block at `p`, which must be one of `size` bytes (unless `NO_SIZE`) aligned to
+// `align`; the table's lock is held.
+fn guard_check(p: u64, size: u64, align: u64, does: str) -> u64 {
     let i = g_region(p)
     if i < 0 {
         g_unlock()
         rails_first()
-        say("rails native: the program frees an address no heap block starts at\n", -1)
+        say("rails native: the program ", -1)
+        say(does, -1)
+        say(" an address no heap block starts at\n", -1)
         trace.stop(3)
     }
     let at = i as u64
@@ -1390,26 +1638,40 @@ fn guard_free(ptr: ^u8, size: u64) {
     if g_word(at, 4).* == R_FREED {
         g_unlock()
         rails_first()
-        say("rails native: the program frees a heap block of ", n as i64)
-        say(" bytes a second time\n", -1)
+        say("rails native: the program ", -1)
+        say(does, -1)
+        say(" a heap block of ", n as i64)
+        say(if does == "frees" { " bytes a second time\n" } else { " bytes after it was freed\n" }, -1)
         trace.stop(3)
     }
     if p != user {
         g_unlock()
         rails_first()
-        say("rails native: the program frees an address ", (p as i64) - (user as i64))
+        say("rails native: the program ", -1)
+        say(does, -1)
+        say(" an address ", (p as i64) - (user as i64))
         say(" bytes into a heap block of ", n as i64)
         say(" bytes, not its start\n", -1)
         trace.stop(3)
     }
-    if size != NO_SIZE && size != n && !(n == 1 && size == 0) {
+    let a = g_word(at, 5).*
+    let given = if n == 1 && size == 0 { n } else { size }
+    if (given != NO_SIZE && given != n) || (a > HEAP_ALIGN) != (align > HEAP_ALIGN) {
         g_unlock()
-        rails_first()
-        say("rails native: the program frees a heap block of ", n as i64)
-        say(" bytes as one of ", size as i64)
-        say(" bytes\n", -1)
-        trace.stop(3)
+        rails_other("rails native: the program ", 3, does, n, given, a, align)
     }
+    return at
+}
+
+// Free the block at `ptr`, of `size` bytes unless `NO_SIZE`: its pages given back but kept
+// reserved, among the last `KEPT` freed; the oldest of those goes back to Windows.
+fn guard_free(ptr: ^u8, size: u64, align: u64) {
+    if rails_compiled {
+        rails_sh_free(ptr, size, align)
+        return
+    }
+    g_lock()
+    let at = guard_check(ptr as u64, size, align, "frees")
     let base = g_word(at, 0).*
     let _ = win32.VirtualFree(base as ^u8, g_word(at, 1).*, DECOMMIT)
     g_word(at, 4).* = R_FREED
@@ -1456,7 +1718,7 @@ up fn heap_realloc(ptr: ?^u8, bytes: u64) -> ^u8 {
         let old = guard_size(ptr)
         let keep = if old < bytes { old } else { bytes }
         if keep > 0 { copy_bytes(p, ptr, keep as i64) }
-        guard_free(ptr, NO_SIZE)
+        guard_free(ptr, NO_SIZE, HEAP_ALIGN)
     }
     return p
 }
@@ -1464,7 +1726,7 @@ up fn heap_realloc(ptr: ?^u8, bytes: u64) -> ^u8 {
 /// Free a process heap allocation (nothing for null).
 up fn heap_free(ptr: ?^u8) {
     if ptr != null && is_allocation(ptr) {
-        guard_free(ptr, NO_SIZE)
+        guard_free(ptr, NO_SIZE, HEAP_ALIGN)
     }
 }
 
@@ -1473,12 +1735,21 @@ fn checked_alloc(size: u64, align: u64) -> ?^u8 {
 }
 
 // Never in place: the block moves, so its end meets its guard page again.
-fn checked_resize(ptr: ^u8, old_size: u64, new_size: u64) -> bool {
+fn checked_resize(ptr: ^u8, old_size: u64, new_size: u64, align: u64) -> bool {
+    if rails_compiled {
+        rails_sh_lock()
+        let _ = rails_sh_check(ptr as u64, old_size, align, "resizes")
+        rails_sh_unlock()
+    } else {
+        g_lock()
+        let _ = guard_check(ptr as u64, old_size, align, "resizes")
+        g_unlock()
+    }
     return new_size == old_size
 }
 
-fn checked_free(ptr: ^u8, size: u64) {
-    guard_free(ptr, size)
+fn checked_free(ptr: ^u8, size: u64, align: u64) {
+    guard_free(ptr, size, align)
 }
 
 up fn HeapAllocator.alloc(self: *HeapAllocator, size: u64, align: u64) -> ?^u8 {
@@ -1488,11 +1759,11 @@ up fn HeapAllocator.alloc(self: *HeapAllocator, size: u64, align: u64) -> ?^u8 {
 }
 
 up fn HeapAllocator.resize(self: *HeapAllocator, ptr: ^u8, old_size: u64, new_size: u64, align: u64) -> bool {
-    return checked_resize(ptr, old_size, new_size)
+    return checked_resize(ptr, old_size, new_size, align)
 }
 
 up fn HeapAllocator.free(self: *HeapAllocator, ptr: ^u8, size: u64, align: u64) {
-    checked_free(ptr, size)
+    checked_free(ptr, size, align)
 }
 
 /// The process heap, to name where a collection allocates: `Vec.new[i64](&mem.heap)`. It
@@ -1517,24 +1788,41 @@ up fn PageAllocator.alloc(self: *PageAllocator, size: u64, align: u64) -> ?^u8 {
 
 /// In place within the pages the block already has.
 up fn PageAllocator.resize(self: *PageAllocator, ptr: ^u8, old_size: u64, new_size: u64, align: u64) -> bool {
-    return align_up(new_size, 4096) <= align_up(old_size, 4096)
+    return new_size <= align_up(old_size, 4096)
 }
 
 up fn PageAllocator.free(self: *PageAllocator, ptr: ^u8, size: u64, align: u64) {
     win32.VirtualFree(ptr, 0, win32.MEM_RELEASE)
 }
 
-// The page allocator `Arena.pages` arenas grow from.
-var PAGES: PageAllocator = PageAllocator {}
+// What `Arena.pages` arenas grow from. Rails native: guarded blocks, so that writing past the end
+// of one allocation is seen; a page from Windows would have room to its end.
+type GuardedPages = {
+    _tag: u8 = 0,
+}
+
+fn GuardedPages.alloc(self: *GuardedPages, size: u64, align: u64) -> ?^u8 {
+    return guard_alloc(size, align)
+}
+
+fn GuardedPages.resize(self: *GuardedPages, ptr: ^u8, old_size: u64, new_size: u64, align: u64) -> bool {
+    return new_size <= old_size
+}
+
+fn GuardedPages.free(self: *GuardedPages, ptr: ^u8, size: u64, align: u64) {
+    guard_free(ptr, size, align)
+}
+
+var PAGES: GuardedPages = GuardedPages {}
 
 // Each block of an arena starts with the address and size of the block before it.
 let BLOCK_HEADER: i64 = 16
 
 /// Memory with one shared lifetime: parsing, building strings, one request or frame. It hands
 /// out the next bytes of its current block and grows by chaining blocks, each at least twice
-/// the last, from the allocator it was made with, so it is full only when that allocator is
-/// (A5). Freeing one allocation gives it back only if it was the last; `reset` keeps the
-/// newest, largest block for reuse; `destroy` gives every block back. Not for use from two
+/// the last or, where that cannot be had, as large as is asked for, from the allocator it was
+/// made with, so it is full only when that allocator is (A5). Freeing one allocation gives it back only if it was the last; `reset` keeps the
+/// newest block for reuse; `destroy` gives every block back. Not for use from two
 /// threads at once.
 up type Arena = {
     // The block being filled (null before the first allocation), how much of it is used and
@@ -1554,16 +1842,49 @@ up fn Arena.pages(cap: i64) -> Arena {
     return Arena { base: null, offset: 0, cap: 0, backing: pages, first: cap }
 }
 
-// Make room for `size` bytes aligned to `align`: a new block, at least twice the last.
+// Rails native: a block for each allocation, its end against a guard page, given back with it. What the
+// arena was made over is asked for it, as ever: the block goes when that one's do, and there is no more
+// than it has. Where rails knows none of its blocks, as over a `FixedArena`, that would show nothing and
+// only use the memory up in another way: `first`, turned below zero, says so.
+fn arena_by_one(a: *Arena) -> bool {
+    return a.first >= 0
+}
+
+// Make room for `size` bytes aligned to `align`: a new block, at least twice the last where it can be.
 fn arena_grow(a: *Arena, size: u64, align: u64) -> bool {
-    // Rails native: a block for each allocation, its end against a guard page.
-    let want = if align <= HEAP_ALIGN { BLOCK_HEADER as u64 + align_up(size, HEAP_ALIGN) } else { size + align + BLOCK_HEADER as u64 }
-    let block = guard_alloc(want, HEAP_ALIGN)
-    if block == null { return false }
+    let backing = a.backing
+    let from: Allocator = if backing != null { backing } else { &heap }
+    let need = (size + align) as i64 + BLOCK_HEADER
+    var want: i64 = 0
+    var block: ?^u8 = null
+    if arena_by_one(a) {
+        // The shadowed heap knows a block's end to the byte.
+        let room = if rails_compiled { size } else { align_up(size, HEAP_ALIGN) }
+        want = if align > HEAP_ALIGN { need } else { room as i64 + BLOCK_HEADER }
+        block = from.alloc(want as u64, HEAP_ALIGN)
+        if block == null { return false }
+        if guard_size(block) != want as u64 {
+            from.free(block, want as u64, HEAP_ALIGN)
+            block = null
+            a.first = -1 - a.first
+        }
+    }
+    if block == null {
+        let first = -1 - a.first
+        want = if a.cap > 0 { a.cap * 2 } else { first }
+        if want < 4096 { want = 4096 }
+        if need > want { want = need }
+        block = from.alloc(want as u64, HEAP_ALIGN)
+        if block == null && need < want {
+            want = need
+            block = from.alloc(want as u64, HEAP_ALIGN)
+        }
+        if block == null { return false }
+    }
     (block as *u64).* = a.base as u64
     ((block as u64 + 8) as *i64).* = a.cap
     a.base = block
-    a.cap = want as i64
+    a.cap = want
     a.offset = BLOCK_HEADER
     return true
 }
@@ -1617,16 +1938,28 @@ fn arena_free_chain(a: *Arena, block: ?^u8, cap: i64) {
     loop b != null {
         let prev = (b as *u64).* as ?^u8
         let prev_size = ((b as u64 + 8) as *i64).*
-        guard_free(b, size as u64)
+        let backing = a.backing
+        if backing != null {
+            backing.free(b, size as u64, HEAP_ALIGN)
+        } else {
+            guard_free(b, size as u64, HEAP_ALIGN)
+        }
         b = prev
         size = prev_size
     }
 }
 
-/// Forget every allocation, keeping the newest (largest) block for the next ones.
+/// Forget every allocation, keeping the newest block for the next ones.
 up fn Arena.reset(a: *Arena) {
     let base = a.base
     if base == null { return }
+    if arena_by_one(a) {
+        arena_free_chain(a, base, a.cap)
+        a.base = null
+        a.offset = 0
+        a.cap = 0
+        return
+    }
     let prev = (base as *u64).* as ?^u8
     let prev_size = ((base as u64 + 8) as *i64).*
     arena_free_chain(a, prev, prev_size)
@@ -1669,11 +2002,24 @@ up fn Arena.resize(self: *Arena, ptr: ^u8, old_size: u64, new_size: u64, align: 
     return true
 }
 
+// Give back `base`, the block of the allocation just freed: the one before it is the last again.
+fn arena_drop(a: *Arena, base: ^u8) {
+    let prev = (base as *u64).* as ?^u8
+    let prev_size = ((base as u64 + 8) as *i64).*
+    (base as *u64).* = 0
+    arena_free_chain(a, base, a.cap)
+    a.base = prev
+    a.cap = prev_size
+    a.offset = prev_size
+}
+
 /// The last allocation is given back; any other waits for `reset` or `destroy`.
 up fn Arena.free(self: *Arena, ptr: ^u8, size: u64, align: u64) {
     let base = self.base
     if base != null && arena_is_last(self, ptr, size) {
         self.offset = (ptr as u64 - base as u64) as i64
+        // The first of its block: any other stands behind one that may be in use.
+        if arena_by_one(self) && self.offset == BLOCK_HEADER { arena_drop(self, base) }
     }
 }
 
@@ -1802,21 +2148,26 @@ up fn CoTaskAllocator.free(self: *CoTaskAllocator, ptr: ^u8, size: u64, align: u
 }
 
 
-// Whether `strata test` is running this program's tests and reading marks from what it
-// prints: 0 not asked yet, 1 no, 2 yes.
+// Whether `strata test` is running this program's tests and reading marks from what it prints: 0 no,
+// 1 yes, 2 yes, and also what a test asks of a file without reading it. Set before the first test, so
+// a program one of them starts is told nothing, and writes no marks into what it prints (BUG 745).
 var test_run: i64 = 0
 
+/// For `std.testrun` alone: `strata test` runs this program's tests, and reads marks of the kinds `how`
+/// stands for.
+up fn test_is_run(how: i64) {
+    test_run = how
+}
+
 /// Tell `strata test`, when it is running this program's tests, that the test now running
-/// depends on `what`: a file it reads (`kind` `'F'`, its path) or an environment variable
-/// (`'V'`, its name). The test's pass is then kept only while that is as it was. `std.fs` and
+/// depends on `what`: a file it reads (`kind` `'F'`, its path), whether something is there and how
+/// large it is (`'L'`, its path), a folder's entries (`'D'`, its path) or an environment variable
+/// (`'V'`, its name). The test's pass is then kept only while that is as it was. `'C'` is the folder
+/// the program has gone to, which later paths are taken from. `std.fs` and
 /// `std.env` call this as they read; in a program that is not being tested it does nothing.
 up fn note_test_input(kind: u8, what: str) {
-    if test_run == 0 {
-        var flag: [8]u8 = [0; 8]
-        let name = "STRATA_TEST_RUNNER"
-        test_run = if win32.GetEnvironmentVariableA(name.ptr, ^flag[0], 8) == 0 { 1 } else { 2 }
-    }
-    if test_run != 2 || what.len == 0 || what.len > 4000 {
+    let run = test_run
+    if run == 0 || what.len == 0 || what.len > 4000 || (run == 1 && kind != 'F' && kind != 'V') {
         return
     }
     loop i in 0..what.len {
@@ -1831,6 +2182,25 @@ up fn note_test_input(kind: u8, what: str) {
     var written: u32 = 0
     let _ = win32.WriteFile(win32.GetStdHandle(win32.STD_OUTPUT_HANDLE), line, (what.len + 3) as u32, &written, null)
     free_temp(line)
+}
+
+/// `note_test_input` for a program or a DLL that Windows is to find by `name`: `ending`, `.exe` or
+/// `.dll`, is added where the name has none, as Windows adds it.
+up fn note_test_module(name: str, ending: str) {
+    if test_run == 0 { return }
+    var i = name.len
+    loop i > 0 && name[i - 1] != '\\' && name[i - 1] != '/' {
+        i -= 1
+        if name[i] == '.' {
+            note_test_input('F', name)
+            return
+        }
+    }
+    let whole = alloc_temp(name.len + ending.len)
+    copy_bytes(whole, name.ptr, name.len)
+    copy_bytes(^whole[name.len], ending.ptr, ending.len)
+    note_test_input('F', whole[0..name.len + ending.len] as str)
+    free_temp(whole)
 }
 
 // =================================================================================

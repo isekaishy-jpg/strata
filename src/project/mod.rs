@@ -21,8 +21,10 @@ pub(crate) mod fresh;
 mod manifest;
 mod scaffold;
 mod store;
+mod turn;
 mod workspace;
 
+use crate::quick::HashSet;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -31,12 +33,13 @@ use crate::diag::{Diagnostic, Errors};
 use crate::driver::{self, BuildRequest, Product};
 use crate::lexer::Lexer;
 use crate::linker::shown::{Icon, Shown};
-use crate::locate::{self, Libraries};
+use crate::locate::{self, Entry, Libraries, Way};
 use crate::parser::Parser;
 
 pub use manifest::{Manifest, Package, TargetKind, check_kit_name, check_name};
 pub use scaffold::{scaffold_kit, scaffold_megakit, scaffold_project};
 pub use store::{Step, Store};
+pub use turn::Turn;
 pub use workspace::{Member, Workspace};
 
 /// The name of a project's manifest file.
@@ -240,6 +243,43 @@ impl Project {
         Ok(Some((build, projects)))
     }
 
+    /// A file in `build`, the folder these projects build in, that is not a build's to remove: one of
+    /// theirs, one that a program there was made from, or a source that no build put there.
+    pub fn kept_in(build: &Path, projects: &[Self]) -> Option<PathBuf> {
+        let named = projects.iter().flat_map(|p| {
+            let files = p.package.files.iter().chain(&p.package.objects).map(|f| p.root.join(f));
+            p.entry().into_iter().chain([p.src_dir(), p.root.join(MANIFEST_NAME)]).chain(files).collect::<Vec<_>>()
+        });
+        let theirs = |path: &PathBuf| path.exists() && locate::holds(build, path);
+        if let Some(path) = named.into_iter().find(theirs) {
+            return Some(path);
+        }
+        // Packs are copies, whole kits among them.
+        let packs: Vec<PathBuf> = projects.iter().map(|p| p.build_dir.join("pack")).collect();
+        let (mut folders, mut sources) = (vec![build.to_path_buf()], Vec::new());
+        let mut placed: HashSet<PathBuf> = HashSet::default();
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(&folder).into_iter().flatten().flatten() {
+                let path = entry.path();
+                // A link is removed, and not what it leads to.
+                let Ok(kind) = entry.file_type() else { continue };
+                if kind.is_dir() {
+                    if !packs.contains(&path) {
+                        folders.push(path);
+                    }
+                } else if let Some(output) = fresh::output_of(&path) {
+                    if let Some(path) = fresh::files_read(&output).into_iter().find(theirs) {
+                        return Some(path);
+                    }
+                    placed.extend(fresh::placed(&output).iter().map(|file| folder.join(file)));
+                } else if kind.is_file() && (path.extension().is_some_and(|e| e.eq_ignore_ascii_case("str")) || entry.file_name() == MANIFEST_NAME) {
+                    sources.push(path);
+                }
+            }
+        }
+        sources.into_iter().find(|path| !placed.contains(path))
+    }
+
     /// The projects named by a manifest: the members if it is a workspace's, else its package.
     pub fn load_all(manifest_path: &Path) -> Result<Found, String> {
         let manifest = Manifest::load(manifest_path)?;
@@ -439,6 +479,12 @@ impl Project {
         })
     }
 
+    /// The turn to build the project in `mode` and put its files beside it, held until it is dropped;
+    /// `waiting` is called where another process is at it. A kit makes nothing, and needs none.
+    pub fn turn(&self, mode: Mode, waiting: &mut dyn FnMut()) -> Option<Turn> {
+        Turn::at(&self.output(mode)?, waiting)
+    }
+
     /// Put the files that go with the program just built in `mode` beside it, and take away those an
     /// earlier build put there and that are no longer listed (`files`).
     pub fn place_files(&self, mode: Mode, base: Option<Libraries>) -> Result<files::Placed, String> {
@@ -467,6 +513,7 @@ impl Project {
             let named = crate::module::content_hash(format!("{}\n{}", home.display(), mode.name()).as_bytes());
             let marker = std::env::temp_dir().join("strata-check-cache").join(format!("{}-{named:016x}.checked", self.package.name));
             if fresh::is_fresh(&marker, key) {
+                fresh::mark_used(&marker);
                 return Ok(Built::Checked(Checked { modules, warnings: Vec::new(), up_to_date: true }));
             }
             on_compile();
@@ -475,6 +522,7 @@ impl Project {
             let folder = marker.parent().expect("the marker is inside the cache folder");
             // Where the record cannot be written the kit is checked every time, and is no error.
             if fs::create_dir_all(folder).is_ok() && fs::write(&marker, record).is_ok() {
+                fresh::prune(folder, fresh::KEPT_FOR, fresh::DAY);
                 let _ = fresh::write(&marker, key, record, &inputs);
             }
             return Ok(Built::Checked(checked));
@@ -518,21 +566,21 @@ impl Project {
 
     /// Every source file under `src`, sorted. None when there is no `src` folder.
     pub fn modules(&self) -> Result<Vec<PathBuf>, String> {
-        fn collect(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+        fn collect(dir: &Path, way: &Way, out: &mut Vec<PathBuf>) -> Result<(), String> {
             let entries = fs::read_dir(dir).map_err(|e| format!("failed to read {}: {e}", locate::display(dir)))?;
             for entry in entries.flatten() {
                 let path = entry.path();
-                if path.is_dir() {
-                    collect(&path, out)?;
-                } else if path.extension().is_some_and(|e| e == "str") {
-                    out.push(path);
+                match way.on(&entry) {
+                    Entry::Folder(way) => collect(&path, &way, out)?,
+                    Entry::File if path.extension().is_some_and(|e| e == "str") => out.push(path),
+                    _ => {}
                 }
             }
             Ok(())
         }
         let mut modules = Vec::new();
         if self.src_dir().is_dir() {
-            collect(&self.src_dir(), &mut modules)?;
+            collect(&self.src_dir(), &Way::from(&self.src_dir()), &mut modules)?;
         }
         modules.sort();
         Ok(modules)
@@ -718,9 +766,11 @@ impl Project {
                             siblings.insert(other.package.name.clone());
                         }
                     }
+                    // One that a kit of these brings is that kit's to name (BUG 702).
                     for (name, _, src) in &outside {
-                        if inside(file, src) {
-                            kits_used.insert(name.split('.').next().unwrap_or(name).to_string());
+                        let base = store::base_of(name);
+                        if inside(file, src) && self.dependencies.iter().any(|(k, _)| store::base_of(k) == base) {
+                            kits_used.insert(base.to_string());
                         }
                     }
                 }
@@ -747,7 +797,7 @@ impl Project {
             let member = Project::load(&member_root.join(MANIFEST_NAME))?;
             let alone = Project {
                 workspace_kits: member.workspace_kits.iter().filter(|(n, _)| closure.iter().any(|c| *n == format!("{mega}.{c}"))).cloned().collect(),
-                dependencies: self.dependencies.iter().filter(|(k, _)| needed.contains(k.split('.').next().unwrap_or(k))).cloned().collect(),
+                dependencies: self.dependencies.iter().filter(|(k, _)| needed.contains(store::base_of(k))).cloned().collect(),
                 ..member
             };
             if let Err(e) = alone.check_with(alone.libraries(base.clone())?) {

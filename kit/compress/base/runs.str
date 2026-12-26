@@ -1,0 +1,229 @@
+//! Runs: the same thing many times, written as how many and what. Three ways that files have it.
+//!
+//! - `pack` and `unpack`: PackBits, as in TIFF, Photoshop and old Macintosh files.
+//! - `pack_items` and `unpack_items`: that of TGA, where a run is of whole pixels of 1 to 4 bytes.
+//! - `pack_fours` and `unpack_fours`: that of bzip2, where four in a row are followed by how many more there are.
+//!
+//! For a picture that is mostly flat this is all it takes, and nothing unpacks with less code. For all else see
+//! `kit.compress.lz4`.
+
+use std.mem
+use std.vec
+use kit.compress.format
+
+// How often the item at `at` comes in a row, at most `most` times.
+fn run_at(data: []u8, at: i64, width: i64, most: i64) -> i64 {
+    var n = 1
+    loop n < most && at + (n + 1) * width <= data.len {
+        loop k in 0..width { if data[at + n * width + k] != data[at + k] { return n } }
+        n += 1
+    }
+    return n
+}
+
+// Items as they are, `most` at a time, each time with how many there are less one, and `mark` in the byte.
+fn flush_plain(out: *vec.Vec[u8], some: []u8, most: i64, width: i64, mark: i64) {
+    var i = 0
+    loop i < some.len {
+        let left = (some.len - i) / width
+        let n = if left < most { left } else { most }
+        out.push((n - 1 | mark) as u8)
+        out.extend(some[i..i + n * width])
+        i += n * width
+    }
+}
+
+/// `data` as PackBits: a byte of 0 to 127 with one to 128 bytes that follow as they are, or one of 129 to 255 with one byte
+/// that comes 128 to 2 times. At most one byte in 128 longer than it was. A picture is packed row by row.
+up fn pack(data: []u8, alloc: mem.Allocator) -> vec.Vec[u8] {
+    var out = vec.Vec.new[u8](alloc)
+    var i = 0
+    // Where the bytes begin that are waiting to be written as they are.
+    var plain = 0
+    loop i < data.len {
+        if i + 1 < data.len && data[i] != data[i + 1] {
+            i += 1
+            continue
+        }
+        let n = run_at(data, i, 1, 128)
+        // Two alike between others cost as much by themselves.
+        if n >= 3 || (n == 2 && plain == i) {
+            flush_plain(&out, data[plain..i], 128, 1, 0)
+            out.push((257 - n) as u8)
+            out.push(data[i])
+            i += n
+            plain = i
+        } else {
+            i += n
+        }
+    }
+    flush_plain(&out, data[plain..], 128, 1, 0)
+    return out
+}
+
+/// Unpacks PackBits into `out` until it is full, and says how many bytes of `data` that took.
+up fn unpack(data: []u8, out: []u8) -> i64 ! format.Err {
+    var at = 0
+    var o = 0
+    loop o < out.len {
+        if at >= data.len { return err(format.Err.Truncated) }
+        let c = data[at] as i64
+        at += 1
+        // One that means nothing.
+        if c == 128 { continue }
+        let n = if c < 128 { c + 1 } else { 257 - c }
+        if n > out.len - o { return err(format.Err.TooLarge) }
+        if c < 128 {
+            if n > data.len - at { return err(format.Err.Truncated) }
+            mem.copy_bytes(^out.ptr[o], ^data.ptr[at], n)
+            at += n
+        } else {
+            if at >= data.len { return err(format.Err.Truncated) }
+            let b = data[at]
+            loop i in o..o + n { out[i] = b }
+            at += 1
+        }
+        o += n
+    }
+    return ok(at)
+}
+
+/// `data` as TGA has it, in items of `width` bytes: a byte of 0 to 127 with one to 128 items as they are, or one of 128 to 255
+/// with one item that comes 1 to 128 times. The length must be a multiple of `width`.
+up fn pack_items(data: []u8, width: i64, alloc: mem.Allocator) -> vec.Vec[u8] {
+    assert(width > 0 && data.len % width == 0)
+    var out = vec.Vec.new[u8](alloc)
+    var i = 0
+    var plain = 0
+    loop i < data.len {
+        let n = run_at(data, i, width, 128)
+        if n >= 3 || (n == 2 && (width > 1 || plain == i)) {
+            flush_plain(&out, data[plain..i], 128, width, 0)
+            out.push((n - 1 | 128) as u8)
+            out.extend(data[i..i + width])
+            i += n * width
+            plain = i
+        } else {
+            i += n * width
+        }
+    }
+    flush_plain(&out, data[plain..], 128, width, 0)
+    return out
+}
+
+/// Unpacks what `pack_items` gives into `out` until it is full, and says how many bytes of `data` that took.
+up fn unpack_items(data: []u8, width: i64, out: []u8) -> i64 ! format.Err {
+    var at = 0
+    var o = 0
+    loop o < out.len {
+        if at >= data.len { return err(format.Err.Truncated) }
+        let c = data[at] as i64
+        at += 1
+        let n = ((c & 127) + 1) * width
+        if n > out.len - o { return err(format.Err.TooLarge) }
+        let there = if c < 128 { n } else { width }
+        if there > data.len - at { return err(format.Err.Truncated) }
+        loop i in 0..n { out[o + i] = data[at + (if c < 128 { i } else { i % width })] }
+        at += there
+        o += n
+    }
+    return ok(at)
+}
+
+/// `data` as bzip2 begins with it: after four of the same byte comes how many more of it follow, 0 to 251.
+up fn pack_fours(data: []u8, alloc: mem.Allocator) -> vec.Vec[u8] {
+    var out = vec.Vec.new[u8](alloc)
+    var i = 0
+    loop i < data.len {
+        let n = run_at(data, i, 1, 255)
+        loop _ in 0..if n < 4 { n } else { 4 } { out.push(data[i]) }
+        if n >= 4 { out.push((n - 4) as u8) }
+        i += n
+    }
+    return out
+}
+
+/// Undoes `pack_fours`, at most `most` bytes.
+up fn unpack_fours(data: []u8, most: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    var out = vec.Vec.new[u8](alloc)
+    errdefer out.free()
+    var same = 0
+    var last: u8 = 0
+    loop b in data {
+        if same == 4 {
+            if b as i64 > most - out.len { return err(format.Err.TooLarge) }
+            loop _ in 0..b as i64 { out.push(last) }
+            same = 0
+            continue
+        }
+        if out.len == most { return err(format.Err.TooLarge) }
+        out.push(b)
+        same = if b == last && same > 0 { same + 1 } else { 1 }
+        last = b
+    }
+    if same == 4 { return err(format.Err.Truncated) }
+    return ok(out)
+}
+
+// ---------------------------------------------------------------------------
+
+test use std.testing
+
+test fn all_come_back(s: *testing.Source) -> bool {
+    var a: [1200]u8 = [0; 1200]
+    var n = 0
+    loop n < 700 && s.more() {
+        let b = s.choice(2) as u8
+        let k = s.int(1, 400)
+        loop i in 0..k { a[n + i] = b }
+        n += k
+    }
+    let data = a[0..n]
+    var back: [1200]u8 = [0; 1200]
+    var p = pack(data, &testing.alloc)
+    defer p.free()
+    let used = unpack(p.slice(), back[0..n]) catch -1
+    if used != p.len || (back[0..n] as str) != (data as str) { return false }
+    loop width in 1..5 {
+        let whole = data[0..n / width * width]
+        var q = pack_items(whole, width, &testing.alloc)
+        defer q.free()
+        let took = unpack_items(q.slice(), width, back[0..whole.len]) catch -1
+        if took != q.len || (back[0..whole.len] as str) != (whole as str) { return false }
+    }
+    var f = pack_fours(data, &testing.alloc)
+    defer f.free()
+    var g = unpack_fours(f.slice(), n, &testing.alloc) catch { return false }
+    defer g.free()
+    return (g.slice() as str) == (data as str)
+}
+
+test "runs of all three kinds come back" { testing.check(all_come_back, 300) }
+
+test "PackBits as Apple's example has it" {
+    let packed: [15]u8 = [0xFE, 0xAA, 0x02, 0x80, 0x00, 0x2A, 0xFD, 0xAA, 0x03, 0x80, 0x00, 0x2A, 0x22, 0xF7, 0xAA]
+    let plain: [24]u8 = [
+        0xAA, 0xAA, 0xAA, 0x80, 0x00, 0x2A, 0xAA, 0xAA, 0xAA, 0xAA, 0x80, 0x00, 0x2A, 0x22,
+        0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA,
+    ]
+    var out: [24]u8 = [0; 24]
+    assert((unpack(packed[..], out[..]) catch 0) == 15 && (out[..] as str) == (plain[..] as str))
+    var p = pack(plain[..], &testing.alloc)
+    defer p.free()
+    assert((p.slice() as str) == (packed[..] as str))
+}
+
+test fn is(x: i64 ! format.Err, why: format.Err) -> bool {
+    let _ = x catch |e| { return e == why }
+    return false
+}
+
+test "what is cut or too long is refused" {
+    var out: [8]u8 = [0; 8]
+    assert(is(unpack([5 as u8, 1, 2][..], out[..]), format.Err.Truncated))
+    assert(is(unpack([252 as u8][..], out[..]), format.Err.Truncated))
+    assert(is(unpack([200 as u8, 1][..], out[..]), format.Err.TooLarge))
+    assert(is(unpack_items([129 as u8, 1, 2][..], 3, out[0..6]), format.Err.Truncated))
+    assert(is(unpack_items([255 as u8, 1, 2][..], 2, out[..]), format.Err.TooLarge))
+    assert((unpack([128 as u8, 0, 9][..], out[0..1]) catch 0) == 3 && out[0] == 9)
+}

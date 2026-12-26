@@ -4,9 +4,9 @@
 //! **Races.** Each thread has a vector clock, saying how much of every thread's work it has seen;
 //! a lock, an event, a semaphore, a thread's end and an atomic location carry the clock of whoever
 //! last released them, and taking one joins that clock into the taker's (happens-before, as
-//! ThreadSanitizer and Go's race detector). Each byte remembers its last write and each thread's
-//! last read since; an access that the earlier one by another thread is not ordered before is a
-//! race, unless both were atomic. Nothing is tracked until a second thread starts: before that,
+//! ThreadSanitizer and Go's race detector). Each byte remembers the accesses made to it, but for
+//! those a later one stands for; an access that an earlier one by another thread is not ordered
+//! before is a race, if either writes and unless both are atomic. Nothing is tracked until a second thread starts: before that,
 //! everything the first did is ordered before anything the second does.
 //!
 //! **Lock order.** Taking a lock while holding others adds an edge from each held to the taken; an
@@ -49,20 +49,23 @@ impl Clock {
 /// Where an access was made: the code (function) number, the file number and the line.
 pub type At = (usize, u32, u32);
 
-/// One access to a byte: by which thread, at which point of its clock, whether atomic, and where.
+/// One access to a byte: by which thread, at which point of its clock, whether it wrote and was
+/// atomic, and where.
 #[derive(Clone, Copy, Debug)]
 pub struct Access {
     pub thread: usize,
     pub clock: u32,
+    pub write: bool,
     pub atomic: bool,
     pub at: At,
 }
 
-/// A byte's last write, and each thread's last read of it since.
-#[derive(Default)]
-struct Cell {
-    write: Option<Access>,
-    reads: Vec<Access>,
+impl Access {
+    /// Whatever races with `other` races with this one too, if it comes after it: a write stands for a
+    /// read, and a plain access for an atomic one, but neither the other way round (BUG 718).
+    fn stands_for(&self, other: &Access) -> bool {
+        self.write >= other.write && self.atomic <= other.atomic
+    }
 }
 
 /// What a clock other than a thread's belongs to.
@@ -88,7 +91,17 @@ pub struct Race {
     pub write: bool,
     /// The earlier one, by another thread.
     pub other: Access,
-    pub other_wrote: bool,
+}
+
+/// A lock held or taken: its address, and whether only to read.
+pub type Hold = (u64, bool);
+
+/// One lock taken while another is held, with the thread and place that first did so.
+struct Edge {
+    /// Whether the other is held only to read.
+    reads: bool,
+    taken: Hold,
+    by: (usize, At),
 }
 
 /// A lock taken while another is held, closing a cycle in the order locks are taken.
@@ -257,10 +270,9 @@ pub struct Threads {
     pub clocks: Vec<Clock>,
     syncs: HashMap<Sync, Clock>,
     /// Each block's bytes' last accesses, by block number and offset: gone with the block.
-    cells: HashMap<u32, HashMap<u32, Cell>>,
-    /// Lock order: from a lock held to each taken while holding it, with the thread and place
-    /// that first did so.
-    edges: HashMap<u64, Vec<(u64, usize, At)>>,
+    cells: HashMap<u32, HashMap<u32, Vec<Access>>>,
+    /// Lock order: from a lock held to each taken while holding it.
+    edges: HashMap<u64, Vec<Edge>>,
     /// Fences (as C++ has them): what each thread had seen at its last release fence, which its
     /// atomic writes after it pass on; and what its atomic reads have read, which an acquire fence
     /// after them takes in.
@@ -321,9 +333,9 @@ impl Threads {
         }
     }
 
-    /// An atomic access by thread `t` to the location at `a`, in `acquire` and `release` order as
-    /// it asks, writing or not: the synchronisation it makes, fences before it included.
-    pub fn atomic(&mut self, t: usize, a: u64, write: bool, acquire: bool, release: bool) {
+    /// What an atomic access by thread `t` to the location at `a` takes in, before the access itself, for
+    /// what is there was given with it.
+    pub fn atomic_takes(&mut self, t: usize, a: u64, acquire: bool) {
         let s = Sync::Atomic(a);
         if let Some(c) = self.syncs.get(&s) {
             let c = c.clone();
@@ -335,6 +347,12 @@ impl Threads {
                 self.clocks[t].join(&c);
             }
         }
+    }
+
+    /// What it passes on, fences before it included, if it writes: after the access itself, which whoever
+    /// takes this in comes after too (BUG 550).
+    pub fn atomic_gives(&mut self, t: usize, a: u64, write: bool, release: bool) {
+        let s = Sync::Atomic(a);
         if write {
             if let Some(Some(f)) = self.fenced.get(t) {
                 let f = f.clone();
@@ -368,31 +386,37 @@ impl Threads {
         if !self.tracking {
             return None;
         }
-        let me = Access { thread: t, clock: self.clocks[t].get(t), atomic, at };
         let clock = &self.clocks[t];
-        let ordered = |a: &Access| a.thread == t || (a.atomic && atomic) || a.clock <= clock.get(a.thread);
+        let me = Access { thread: t, clock: clock.get(t), write, atomic, at };
+        let before = |a: &Access| a.thread == t || a.clock <= clock.get(a.thread);
         let mut found = None;
         let block = self.cells.entry((addr >> 32) as u32).or_default();
         for i in 0..len as u64 {
             let cell = block.entry((addr as u32).wrapping_add(i as u32)).or_default();
             if found.is_none() {
-                if let Some(w) = cell.write.filter(|w| !ordered(w)) {
-                    found = Some(Race { addr: addr + i, write, other: w, other_wrote: true });
-                } else if write && let Some(r) = cell.reads.iter().find(|r| !ordered(r)) {
-                    found = Some(Race { addr: addr + i, write, other: *r, other_wrote: false });
-                }
+                // A write is told of before a read.
+                let races = |a: &&Access| (a.write || write) && !(a.atomic && atomic) && !before(a);
+                found = cell.iter().filter(races).max_by_key(|a| a.write).map(|&other| Race { addr: addr + i, write, other });
             }
-            if write {
-                cell.write = Some(me);
-                cell.reads.clear();
-            } else {
-                match cell.reads.iter_mut().find(|r| r.thread == t) {
-                    Some(r) => *r = me,
-                    None => cell.reads.push(me),
-                }
+            cell.retain(|a| !(before(a) && me.stands_for(a)));
+            if !cell.iter().any(|a| a.thread == t && a.clock == me.clock && a.stands_for(&me)) {
+                cell.push(me);
             }
         }
         found
+    }
+
+    /// Thread `t` frees the block at `addr`, which is to a race what writing all of it is: the first of its
+    /// bytes another thread has accessed with nothing ordering the two, if any.
+    pub fn frees(&self, t: usize, addr: u64) -> Option<Race> {
+        if !self.tracking {
+            return None;
+        }
+        let clock = &self.clocks[t];
+        let of_others = self.cells.get(&((addr >> 32) as u32))?.iter().flat_map(|(&at, cell)| {
+            cell.iter().filter(|a| a.thread != t && a.clock > clock.get(a.thread)).map(move |&other| Race { addr: addr & !0xFFFF_FFFF | at as u64, write: true, other })
+        });
+        of_others.min_by_key(|r| (r.addr, !r.other.write, r.other.thread, r.other.at))
     }
 
     /// The block at `addr` is gone (freed, or its call returned): its bytes' accesses with it. A
@@ -403,39 +427,43 @@ impl Threads {
 
     /// Thread `t` takes the lock `taken` while holding `held`, at `at`: a cycle this closes in the
     /// order locks are taken, if any.
-    pub fn lock_taken(&mut self, t: usize, taken: u64, held: &[u64], at: At) -> Option<Cycle> {
+    pub fn lock_taken(&mut self, t: usize, taken: Hold, held: &[Hold], at: At) -> Option<Cycle> {
         let mut found = None;
-        for &h in held {
-            if h == taken {
+        for &(h, reads) in held {
+            if h == taken.0 {
                 continue;
             }
             if found.is_none()
-                && let Some((other, through)) = self.path(taken, h)
+                && let Some((other, through)) = self.path(taken, (h, reads))
             {
-                found = Some(Cycle { taken, held: h, other, through });
+                found = Some(Cycle { taken: taken.0, held: h, other, through });
             }
             let out = self.edges.entry(h).or_default();
-            if !out.iter().any(|e| e.0 == taken) {
-                out.push((taken, t, at));
+            if !out.iter().any(|e| (e.reads, e.taken) == (reads, taken)) {
+                out.push(Edge { reads, taken, by: (t, at) });
             }
         }
         found
     }
 
     /// Whether `to` is reached from `from` in the lock order: the first edge's thread and place,
-    /// and how many locks lie between.
-    fn path(&self, from: u64, to: u64) -> Option<((usize, At), usize)> {
-        let mut seen: HashSet<u64> = HashSet::new();
+    /// and how many locks lie between. Each lock on the way is one that whoever takes it waits for: two
+    /// that only read do not keep each other out (BUG 733).
+    fn path(&self, from: Hold, to: Hold) -> Option<((usize, At), usize)> {
+        let mut seen: HashSet<Hold> = HashSet::new();
         // A lock to look from, the first edge taken to reach it, and how many locks came before.
-        type Step = (u64, Option<(usize, At)>, usize);
+        type Step = (Hold, Option<(usize, At)>, usize);
         let mut todo: Vec<Step> = vec![(from, None, 0)];
         while let Some((l, first, depth)) = todo.pop() {
             if !seen.insert(l) {
                 continue;
             }
-            for &(next, th, at) in self.edges.get(&l).map(Vec::as_slice).unwrap_or(&[]) {
-                let first = first.or(Some((th, at)));
-                if next == to {
+            for edge in self.edges.get(&l.0).map(Vec::as_slice).unwrap_or(&[]) {
+                if l.1 && edge.reads {
+                    continue;
+                }
+                let (next, first) = (edge.taken, first.or(Some(edge.by)));
+                if next.0 == to.0 && !(next.1 && to.1) {
                     return first.map(|f| (f, depth));
                 }
                 todo.push((next, first, depth + 1));
@@ -451,6 +479,27 @@ mod tests {
 
     const AT: At = (0, 0, 1);
 
+    /// BUG 718: an atomic access after a plain one by the same thread took its place.
+    #[test]
+    fn a_plain_access_is_not_forgotten_for_an_atomic_one_after_it() {
+        // What thread 0 does to one byte, plain and then atomic, and what thread 1 does atomically.
+        for (first, second, other, races) in [(true, true, false, true), (false, false, true, true), (false, true, true, true), (true, false, false, true), (false, false, false, false), (false, true, false, false)] {
+            let mut th = Threads::new(Scheduler::new(Order::Turns, 1));
+            th.started(0, 1);
+            assert!(th.access(0, 100, 1, first, false, AT).is_none());
+            assert!(th.access(0, 100, 1, second, true, AT).is_none());
+            assert_eq!(th.access(1, 100, 1, other, true, AT).is_some(), races, "{first} {second} {other}");
+        }
+        // Where the plain one is ordered before it by what the atomic one gives, neither races.
+        let mut th = Threads::new(Scheduler::new(Order::Turns, 1));
+        th.started(0, 1);
+        th.access(0, 100, 1, true, false, AT);
+        th.access(0, 100, 1, true, true, AT);
+        th.atomic_gives(0, 100, true, true);
+        th.atomic_takes(1, 100, true);
+        assert!(th.access(1, 100, 1, false, true, AT).is_none() && th.access(1, 100, 1, true, false, AT).is_none());
+    }
+
     #[test]
     fn accesses_ordered_by_a_lock_do_not_race_and_unordered_ones_do() {
         let mut th = Threads::new(Scheduler::new(Order::Turns, 1));
@@ -463,7 +512,7 @@ mod tests {
         assert!(th.access(0, 100, 8, false, false, AT).is_none());
         // Thread 1 writes again with no lock: thread 0's read before it is not ordered.
         let r = th.access(1, 104, 1, true, false, AT).expect("a race");
-        assert_eq!((r.addr, r.write, r.other.thread, r.other_wrote), (104, true, 0, false));
+        assert_eq!((r.addr, r.write, r.other.thread, r.other.write), (104, true, 0, false));
         // Two atomic accesses never race.
         assert!(th.access(0, 200, 8, true, true, AT).is_none());
         assert!(th.access(1, 200, 8, true, true, AT).is_none());
@@ -492,31 +541,47 @@ mod tests {
         // Thread 1 writes the data, a release fence, then a relaxed store of the flag.
         assert!(th.access(1, 10, 8, true, false, AT).is_none());
         th.fence(1, false, true);
-        th.atomic(1, 20, true, false, false);
+        th.atomic_gives(1, 20, true, false);
         // Thread 0 reads the flag relaxed: not yet ordered; after an acquire fence, it is.
-        th.atomic(0, 20, false, false, false);
+        th.atomic_takes(0, 20, false);
         th.fence(0, true, false);
         assert!(th.access(0, 10, 8, false, false, AT).is_none());
         // Without the fences, a relaxed flag orders nothing.
         let mut th = Threads::new(Scheduler::new(Order::Turns, 1));
         th.started(0, 1);
         th.access(1, 10, 8, true, false, AT);
-        th.atomic(1, 20, true, false, false);
-        th.atomic(0, 20, false, false, false);
+        th.atomic_gives(1, 20, true, false);
+        th.atomic_takes(0, 20, false);
         assert!(th.access(0, 10, 8, false, false, AT).is_some());
     }
 
     #[test]
     fn locks_taken_in_both_orders_close_a_cycle() {
         let mut th = Threads::new(Scheduler::new(Order::Turns, 1));
-        assert!(th.lock_taken(0, 2, &[1], (0, 0, 10)).is_none());
-        let c = th.lock_taken(1, 1, &[2], (0, 0, 20)).expect("a cycle");
+        assert!(th.lock_taken(0, (2, false), &[(1, false)], (0, 0, 10)).is_none());
+        let c = th.lock_taken(1, (1, false), &[(2, false)], (0, 0, 20)).expect("a cycle");
         assert_eq!((c.taken, c.held, c.other.0, c.other.1.2, c.through), (1, 2, 0, 10, 0));
         // Through a third lock: 1 then 2, 2 then 3, and now 1 while holding 3.
         let mut th = Threads::new(Scheduler::new(Order::Turns, 1));
-        th.lock_taken(0, 2, &[1], AT);
-        th.lock_taken(0, 3, &[2], AT);
-        assert_eq!(th.lock_taken(1, 1, &[3], AT).map(|c| c.through), Some(1));
+        th.lock_taken(0, (2, false), &[(1, false)], AT);
+        th.lock_taken(0, (3, false), &[(2, false)], AT);
+        assert_eq!(th.lock_taken(1, (1, false), &[(3, false)], AT).map(|c| c.through), Some(1));
+    }
+
+    /// BUG 733: a lock taken or held to read keeps out one who writes, and no other reader.
+    #[test]
+    fn a_lock_to_read_is_in_the_order_too() {
+        // Thread 0 takes 2 while holding 1, thread 1 takes 1 while holding 2: whether each has 2 to read.
+        for (first, second) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut th = Threads::new(Scheduler::new(Order::Turns, 1));
+            assert!(th.lock_taken(0, (2, first), &[(1, false)], AT).is_none());
+            assert_eq!(th.lock_taken(1, (1, false), &[(2, second)], AT).is_none(), first && second, "{first} {second}");
+        }
+        // The one between, 2, is only read by both.
+        let mut th = Threads::new(Scheduler::new(Order::Turns, 1));
+        th.lock_taken(0, (2, true), &[(1, false)], AT);
+        th.lock_taken(0, (3, false), &[(2, true)], AT);
+        assert!(th.lock_taken(1, (1, false), &[(3, false)], AT).is_none());
     }
 
     #[test]

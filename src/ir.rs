@@ -4,6 +4,7 @@ use std::fmt;
 use crate::ast::{AssignOp, BinaryOp, CallConv, UnaryOp};
 use crate::builtins::{Instead, OnRows};
 use crate::comptime::fixed::Init;
+use crate::diag::Place;
 use crate::typed_ast::*;
 use crate::types::*;
 
@@ -15,7 +16,7 @@ pub type SlotId = usize;
 pub type BlockId = usize;
 pub type StringId = usize;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IrTy {
     I64,
     F32,
@@ -273,6 +274,13 @@ pub enum Instr {
     /// `called_from`: for code inlined into another function, the file and line of the call
     /// in that function it was inlined at (the outermost, when inlined more than once).
     Pos { file: u32, line: u32, col: u32, called_from: Option<(u32, u32)> },
+    /// The scope the local in `slot` was declared in ends here, or a loop's turn does. Only what is
+    /// lowered for an interpreter that keeps account of memory has it ([`IrLowerer::lower_by_elements`]):
+    /// no pass and no code generation sees one.
+    Ended { slot: SlotId },
+    /// What was never written of `slot` counts as zeros from here: a `let` is about to be compared,
+    /// padding and all, with the copy kept of it. Where `Ended` is, and nowhere else.
+    Filled { slot: SlotId },
 }
 
 /// Callee of a `Terminator::TailCall`.
@@ -303,7 +311,7 @@ impl Instr {
     /// about code (how much there is, what is next to what, whether a block is empty) is made
     /// without the marks, so that keeping them changes no code.
     pub fn is_mark(&self) -> bool {
-        matches!(self, Instr::Pos { .. } | Instr::Lanes { .. } | Instr::Below { .. })
+        matches!(self, Instr::Pos { .. } | Instr::Lanes { .. } | Instr::Below { .. } | Instr::Ended { .. } | Instr::Filled { .. })
     }
 }
 
@@ -331,9 +339,9 @@ fn places_by_tag(tags: &[i64]) -> Option<(i64, Vec<u16>)> {
 }
 
 /// For each block of `f`, by its place in `f.blocks`, the statement its first instructions
-/// belong to: the one a predecessor ended in (BUG 355). A block that goes on with a statement
-/// after a run-time check's branch holds no `Pos` before that code, and what was last written in
-/// the order the blocks happen to stand in is another statement's. Of several predecessors the
+/// belong to: the one a predecessor ended in (BUG 355). Code as it is lowered says so itself, at the
+/// start of each block (`FnBuilder::emit`); a block an optimizer pass makes may not, and what was last
+/// written in the order the blocks happen to stand in is another statement's. Of several predecessors the
 /// first in that order whose position is known is taken. `None` for the first block, and for
 /// every block of a function that keeps no positions.
 pub fn positions_at_block_starts(f: &IrFn) -> Vec<Option<PosAt>> {
@@ -475,6 +483,8 @@ pub enum MathOp {
     Whole,
     /// A row's whole numbers with every bit turned over.
     Flip,
+    /// A row of numbers of four or eight bytes the other way round, the last first.
+    Turned,
     /// Shifted by one amount, a number, or each by its own, those of a row: 0 to 63, past the width as
     /// the numbers' own shift has it.
     Up,
@@ -671,6 +681,8 @@ pub struct IrProgram {
     pub dll_exports: Vec<(String, FnId)>,
     /// The source files `Instr::Pos` names, by number.
     pub files: Vec<String>,
+    /// The file of each module, by the number in a function's or a global's name (`m3_count`).
+    pub module_files: Vec<String>,
     /// The types of the locals slots record (`StackSlot::local`).
     pub debug_types: Vec<crate::debuginfo::DebugType>,
     /// `std.trace`'s `stop`, through which a `--debug` program's checks stop it.
@@ -693,6 +705,19 @@ pub struct IrProgram {
     /// An object file the program is joined with uses something of theirs, which the code here does not
     /// show.
     pub load_for_objects: bool,
+    /// Every caller is to be in the stack of a program that stops: a call made last is a jump only where
+    /// the calls would otherwise go on without end (`opt::form_tail_calls`).
+    pub whole_stacks: bool,
+}
+
+/// Whether `name`, a function's or a global's, is that of `of` in `std.<module>`, by the file each module
+/// is (`IrProgram::module_files`). A program may have a `my_of`, or an `of` of its own (BUG 765).
+pub fn is_stds(module_files: &[String], name: &str, module: &str, of: &str) -> bool {
+    let numbered = name.strip_prefix('m').and_then(|n| n.split_once('_')).filter(|n| n.1 == of);
+    let Some(file) = numbered.and_then(|n| module_files.get(n.0.parse::<usize>().ok()?)) else { return false };
+    let mut parts = file.rsplit(['/', '\\']);
+    let named = parts.next().and_then(|n| n.strip_suffix(".str"));
+    named.is_some_and(|n| n.eq_ignore_ascii_case(module)) && parts.next().is_some_and(|d| d.eq_ignore_ascii_case("std"))
 }
 
 impl IrProgram {
@@ -752,8 +777,8 @@ pub struct ProgramView<'a> {
     pub files: &'a [String],
     /// `std.reflect`'s types, when `type_info` is used.
     pub reflect: Option<crate::typed_ast::ReflectTypes>,
-    /// The value of `debug_build()` for the compile-time interpreter, which runs with every
-    /// check on whatever the build; lowering a program uses its own checks setting.
+    /// The value of `debug_build()`, in constants and when the program runs. Which checks are put
+    /// in is lowering's own setting: a constant is worked out with every check, whatever the build.
     pub debug_build: bool,
 }
 
@@ -891,9 +916,12 @@ struct FnBuilder<'b, 'a> {
     viewed: HashSet<String>,
     /// Active loop targets: (label, continue_bb, break_bb, defer_scope_depth_at_loop)
     loop_stack: Vec<(Option<String>, BlockId, BlockId, usize)>,
-    /// Where the statement being lowered is, when positions are kept: marked again at a stop,
-    /// whose code may be laid out after the function's other statements.
-    last_pos: Option<(u32, u32, u32)>,
+    /// Where the statement being lowered is, when positions are kept, and what is being lowered of it.
+    /// What is lowered inside it (`aside`) gives both back.
+    statement: Option<Place>,
+    last_pos: Option<Place>,
+    /// The block last added to, and the place its code is marked with there (`emit`).
+    marked: Option<(BlockId, Place)>,
 }
 
 impl<'a> IrLowerer<'a> {
@@ -949,6 +977,7 @@ impl<'a> IrLowerer<'a> {
             dlls: full.dlls.clone(),
             load: full.load,
             load_for_objects: false,
+            whole_stacks: lowerer.trace_stop.is_some(),
             strings: lowerer.strings,
             embedded: HashSet::default(),
             externs: lowerer.externs,
@@ -957,6 +986,7 @@ impl<'a> IrLowerer<'a> {
             entry_fn: full.entry_fn,
             dll_exports: full.dll_exports.clone(),
             files: full.files.clone(),
+            module_files: full.module_files.clone(),
             debug_types: lowerer.debug_types.list,
             trace_stop_from: lowerer.trace_stop.as_ref().and(full.trace_stop_from),
             trace_stop: lowerer.trace_stop.map(|(stop, _)| stop),
@@ -1379,7 +1409,9 @@ impl<'a> IrLowerer<'a> {
             defer_scopes: vec![Vec::new()],
             viewed: viewed(&f.body),
             loop_stack: Vec::new(),
+            statement: None,
             last_pos: None,
+            marked: None,
         };
 
         if has_sret {
@@ -1403,7 +1435,7 @@ impl<'a> IrLowerer<'a> {
                     b.emit(Instr::SlotAddr { dst: addr, slot });
                     b.emit(Instr::Store { addr, val: whole, size: row.row_size() });
                     b.var_scopes[0].insert(pname.clone(), (Home::Slot(slot), pty.clone()));
-                    b.hold(pname, pty, slot, true);
+                    b.hold(pname, pty, slot, Kept::Parameter);
                     continue;
                 }
                 let lo = b.new_vreg(IrTy::I64);
@@ -1419,7 +1451,7 @@ impl<'a> IrLowerer<'a> {
                 b.emit(Instr::AddImm { dst: haddr, src: saddr, imm: 8 });
                 b.emit(Instr::Store { addr: haddr, val: hi, size: MemSize::B8 });
                 b.var_scopes[0].insert(pname.clone(), (Home::Slot(slot), pty.clone()));
-                b.hold(pname, pty, slot, true);
+                b.hold(pname, pty, slot, Kept::Parameter);
                 continue;
             }
             let pr = b.new_vreg(if pty.is_aggregate() {
@@ -1449,7 +1481,7 @@ impl<'a> IrLowerer<'a> {
                 b.store_as(saddr, pr, pty);
             }
             b.var_scopes[0].insert(pname.clone(), (Home::Slot(slot), pty.clone()));
-            b.hold(pname, pty, slot, true);
+            b.hold(pname, pty, slot, Kept::Parameter);
         }
 
         b.lower_block(&f.body);
@@ -1517,7 +1549,9 @@ impl<'a> IrLowerer<'a> {
             defer_scopes: vec![Vec::new()],
             viewed: viewed(&f.body),
             loop_stack: Vec::new(),
+            statement: None,
             last_pos: None,
+            marked: None,
         };
         let hidden = |b: &mut FnBuilder| {
             let h = b.new_vreg(IrTy::I64);
@@ -1556,7 +1590,7 @@ impl<'a> IrLowerer<'a> {
                 }
             }
             b.var_scopes[0].insert(pname.clone(), (Home::Slot(slot), pty.clone()));
-            b.hold(pname, pty, slot, true);
+            b.hold(pname, pty, slot, Kept::Parameter);
             if index == 0 && rp == (RetPass::Hidden { after_this: true }) {
                 hidden(&mut b);
             }
@@ -2101,17 +2135,32 @@ fn assign_root(target: &TypedExpr) -> AssignRoot<'_> {
 #[derive(Clone)]
 enum AtEnd {
     /// A deferred statement, and how many scopes there were where it stands: it is lowered at each
-    /// way out, and names there what it named here, whatever has the same name since.
-    Run(Box<TypedStmt>, usize),
+    /// way out, and names there what it named here, whatever has the same name since. It is where it
+    /// stands, whichever way out runs it.
+    Run(Box<TypedStmt>, usize, Option<Place>),
     /// A `let` or a parameter compared with the copy kept of it.
     Held(Held),
+    /// A local gone, where that is said ([`Instr::Ended`]).
+    Ended(SlotId),
+}
+
+/// What is not to change once it has its value.
+#[derive(Clone, Copy)]
+enum Kept {
+    Let,
+    Parameter,
+    /// A loop's copy of an item.
+    Item,
+    /// What a loop's iterator gave.
+    Given,
 }
 
 #[derive(Clone)]
 struct Held {
     /// It, as a message names it.
     what: String,
-    parameter: bool,
+    /// What to write where it is to change.
+    instead: String,
     slot: SlotId,
     copy: SlotId,
     size: usize,
@@ -2164,7 +2213,7 @@ fn reads_storage(e: &TypedExpr, root: &AssignRoot) -> bool {
     use TypedExprKind as K;
     match &e.kind {
         K::BitField { .. } => unreachable!("the checker rewrites bit fields before lowering"),
-        K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::TypeInfo(_) | K::Char(_) | K::Null | K::FnRef(_) | K::ExternRef(_) => {
+        K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::TypeInfo(_) | K::Char(_) | K::Null | K::Left | K::FnRef(_) | K::ExternRef(_) => {
             false
         }
         K::Local(name) => match root {
@@ -2282,9 +2331,15 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
         self.ir_fn.slots[slot].name = Some(name);
     }
 
-    /// Record that `slot` holds local or parameter `name` of type `ty`, for a debugger.
+    /// Whether each name the program gives a value has all of it in memory, for a debugger to show.
+    fn shows_locals(&self) -> bool {
+        self.lowerer.positions && self.lowerer.debug_checks && !self.lowerer.comptime
+    }
+
+    /// Record that `slot` holds local or parameter `name` of type `ty`, for a debugger: any name a value is
+    /// bound to, but for `_` and those the compiler makes up, which no program can write.
     fn declare_local(&mut self, slot: SlotId, name: &str, ty: &Ty) {
-        if self.lowerer.positions && self.lowerer.debug_checks && !self.lowerer.comptime {
+        if self.shows_locals() && name != "_" && !name.contains('#') {
             let types = self.lowerer.prog.types;
             let t = self.lowerer.debug_types.describe(types, ty);
             self.ir_fn.slots[slot].local = Some((name.to_string(), t));
@@ -2301,8 +2356,45 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
         id
     }
 
+    /// Add `instr` to the block being made, and before it the mark of where it is written, if it is the
+    /// first of its block or what is before it is written elsewhere. Every block of code says where it is:
+    /// nothing the optimizer does to the ways between blocks can then change it (BUG 667).
     fn emit(&mut self, instr: Instr) {
+        if let Some(at) = self.last_pos
+            && !instr.is_mark()
+            && self.marked != Some((self.cur_bb, at))
+        {
+            self.mark(at);
+        }
         self.ir_fn.blocks[self.cur_bb].instrs.push(instr);
+    }
+
+    fn mark(&mut self, at: Place) {
+        let (file, line, col) = at;
+        self.marked = Some((self.cur_bb, at));
+        self.ir_fn.blocks[self.cur_bb].instrs.push(Instr::Pos { file, line, col, called_from: None });
+    }
+
+    /// Lower something with a place of its own, and then go on where this was.
+    fn aside<T>(&mut self, lower: impl FnOnce(&mut Self) -> T) -> T {
+        let was = (self.statement, self.last_pos);
+        let out = lower(self);
+        (self.statement, self.last_pos) = was;
+        out
+    }
+
+    /// Lower `e` where it is written, when that is on another line of the statement. What stands before the
+    /// statement is no part of it: a field's default, which is written where its type is.
+    fn on_its_line<T>(&mut self, e: &TypedExpr, lower: impl FnOnce(&mut Self) -> T) -> T {
+        let (Some(from), Some(was)) = (self.statement, self.last_pos) else { return lower(self) };
+        let at = e.at.place();
+        if at.0 != from.0 || at.1 < from.1 || at.1 == was.1 {
+            return lower(self);
+        }
+        self.last_pos = Some(at);
+        let out = lower(self);
+        self.last_pos = Some(was);
+        out
     }
 
     fn set_term(&mut self, term: Terminator) {
@@ -2359,12 +2451,16 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
 
     fn lower_at_end(&mut self, what: &AtEnd) {
         match what {
-            AtEnd::Run(st, scopes) => {
+            AtEnd::Run(st, scopes, at) => {
                 let since = self.var_scopes.split_off(*scopes);
-                self.lower_in_scope(|b| b.lower_stmt(st));
+                self.aside(|b| {
+                    (b.statement, b.last_pos) = (*at, *at);
+                    b.lower_in_scope(|b| b.lower_stmt(st));
+                });
                 self.var_scopes.extend(since);
             }
             AtEnd::Held(held) => self.check_held(held),
+            AtEnd::Ended(slot) => self.emit(Instr::Ended { slot: *slot }),
         }
     }
 
@@ -2382,14 +2478,14 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
     /// Keep `st` for the ways out of the innermost scope.
     fn defer(&mut self, st: &TypedStmt, error_only: bool) {
         let scopes = self.var_scopes.len();
-        self.defer_scopes.last_mut().unwrap().push((AtEnd::Run(Box::new(st.clone()), scopes), error_only));
+        self.defer_scopes.last_mut().unwrap().push((AtEnd::Run(Box::new(st.clone()), scopes, self.statement), error_only));
         self.var_scopes.push(HashMap::default());
     }
 
-    /// In a build with checks, for a `let` or a parameter just given its value: keep a copy of it
+    /// In a build with checks, for a `let`, a parameter or a loop's item just given its value: keep a copy of it
     /// if anything in the function takes its address, a slice or a row of it, to be compared when
     /// its scope ends.
-    fn hold(&mut self, name: &str, ty: &Ty, slot: SlotId, parameter: bool) {
+    fn hold(&mut self, name: &str, ty: &Ty, slot: SlotId, kept: Kept) {
         if !self.lowerer.debug_checks || !self.viewed.contains(name) {
             return;
         }
@@ -2401,8 +2497,26 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
         self.name_slot(copy, format!("the copy of `{name}` it is compared with"));
         let (from, to) = (self.slot_addr(slot), self.slot_addr(copy));
         self.copy_value(to, from, ty);
-        let what = if parameter { format!("the parameter `{name}`") } else { format!("`let {name}` ({})", self.here()) };
-        self.defer_scopes.last_mut().unwrap().push((AtEnd::Held(Held { what, parameter, slot, copy, size }), false));
+        let copied = "copy it into a `var`".to_string();
+        let (what, instead) = match kept {
+            Kept::Let => (format!("`let {name}` ({})", self.here()), "declare it with `var`".to_string()),
+            Kept::Parameter => (format!("the parameter `{name}`"), copied),
+            Kept::Item => (format!("`{name}`, a loop's copy of an item ({}),", self.here()), format!("loop over `&{name}`")),
+            Kept::Given => (format!("`{name}`, which a loop was given ({}),", self.here()), copied),
+        };
+        self.defer_scopes.last_mut().unwrap().push((AtEnd::Held(Held { what, instead, slot, copy, size }), false));
+    }
+
+    /// Say where the local in `slot` ends, being declared in the innermost scope just now.
+    fn mark_end(&mut self, slot: SlotId) {
+        if self.marks_ends() {
+            self.defer_scopes.last_mut().unwrap().push((AtEnd::Ended(slot), false));
+        }
+    }
+
+    /// Whether it is said where locals end ([`Instr::Ended`]).
+    fn marks_ends(&self) -> bool {
+        !self.lowerer.rows && !self.lowerer.comptime
     }
 
     fn slot_addr(&mut self, slot: SlotId) -> VReg {
@@ -2411,12 +2525,11 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
         dst
     }
 
-    /// Stop if what `held` names is no longer what it was when it was made.
-    fn check_held(&mut self, held: &Held) {
+    /// Nonzero if the `size` bytes at `now` are not those at `was`.
+    fn bytes_differ(&mut self, now: VReg, was: VReg, size: usize) -> VReg {
         // The most words compared one after another, in place of a loop.
         const IN_LINE: usize = 8;
-        let (now, was) = (self.slot_addr(held.slot), self.slot_addr(held.copy));
-        let words = held.size / 8;
+        let words = size / 8;
         let differ = self.new_vreg(IrTy::I64);
         self.emit(Instr::ConstInt { dst: differ, val: 0 });
         if words > IN_LINE {
@@ -2440,20 +2553,26 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
             }
         }
         let mut done = words * 8;
-        for (bytes, size) in [(4, MemSize::B4), (2, MemSize::B2), (1, MemSize::B1)] {
-            if held.size - done >= bytes {
-                self.add_difference(differ, now, was, done, size);
+        for (bytes, width) in [(4, MemSize::B4), (2, MemSize::B2), (1, MemSize::B1)] {
+            if size - done >= bytes {
+                self.add_difference(differ, now, was, done, width);
                 done += bytes;
             }
         }
-        let zero = self.new_vreg(IrTy::I64);
-        self.emit(Instr::ConstInt { dst: zero, val: 0 });
-        let changed = self.new_vreg(IrTy::I64);
-        self.emit(Instr::BinOp { dst: changed, op: BinaryOp::Ne, lhs: differ, rhs: zero, ty: IrTy::I64, signed: false });
-        let instead = if held.parameter { "copy it into a `var`" } else { "declare it with `var`" };
+        self.number(BinaryOp::Ne, differ, 0, false)
+    }
+
+    /// Stop if what `held` names is no longer what it was when it was made.
+    fn check_held(&mut self, held: &Held) {
+        if self.marks_ends() {
+            self.emit(Instr::Filled { slot: held.slot });
+            self.emit(Instr::Filled { slot: held.copy });
+        }
+        let (now, was) = (self.slot_addr(held.slot), self.slot_addr(held.copy));
+        let changed = self.bytes_differ(now, was, held.size);
         let msg = format!(
-            "{} changed before its scope ended, in {}: something wrote to it through its address, a row or a slice of it; {instead} if it is to change\n",
-            held.what, self.ir_fn.name
+            "{} changed before its scope ended, in {}: something wrote to it through its address, a row or a slice of it; {} if it is to change\n",
+            held.what, self.named(), held.instead
         );
         self.trap_if(changed, &msg);
     }
@@ -2530,20 +2649,23 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
         if self.lowerer.positions
             && let Some(sp) = block.positions.get(i)
         {
-            self.emit(Instr::Pos { file: sp.file_id() as u32, line: sp.line() as u32, col: sp.col() as u32, called_from: None });
-            self.last_pos = Some((sp.file_id() as u32, sp.line() as u32, sp.col() as u32));
+            self.mark(sp.place());
+            self.statement = Some(sp.place());
+            self.last_pos = self.statement;
         }
     }
 
     fn lower_block(&mut self, block: &TypedBlock) {
-        self.lower_in_scope(|b| {
-            for (i, st) in block.stmts.iter().enumerate() {
-                if b.is_terminated() {
-                    break;
+        self.aside(|b| {
+            b.lower_in_scope(|b| {
+                for (i, st) in block.stmts.iter().enumerate() {
+                    if b.is_terminated() {
+                        break;
+                    }
+                    b.mark_statement(block, i);
+                    b.lower_stmt(st);
                 }
-                b.mark_statement(block, i);
-                b.lower_stmt(st);
-            }
+            });
         });
     }
 
@@ -2556,13 +2678,15 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
         self.var_scopes.push(HashMap::default());
         self.defer_scopes.push(Vec::new());
         let depth = self.defer_scopes.len() - 1;
-        for (i, st) in body.stmts.iter().enumerate() {
-            if self.is_terminated() {
-                self.cur_bb = self.new_block();
+        self.aside(|b| {
+            for (i, st) in body.stmts.iter().enumerate() {
+                if b.is_terminated() {
+                    b.cur_bb = b.new_block();
+                }
+                b.mark_statement(body, i);
+                b.lower_stmt(st);
             }
-            self.mark_statement(body, i);
-            self.lower_stmt(st);
-        }
+        });
         if self.is_terminated() {
             self.cur_bb = self.new_block();
         }
@@ -2596,8 +2720,12 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
                     .last_mut()
                     .unwrap()
                     .insert(name.clone(), (Home::Slot(slot), ty.clone()));
+                self.mark_end(slot);
                 if *fixed {
-                    self.hold(name, ty, slot, false);
+                    // What a loop over an iterator is given, as `check_iterator_loop` writes it out.
+                    let from = if let TypedExprKind::OptValue(held) = &init.kind { held } else { init };
+                    let given = matches!(&from.kind, TypedExprKind::Local(from) if from.starts_with("next#"));
+                    self.hold(name, ty, slot, if given { Kept::Given } else { Kept::Let });
                 }
             }
             TypedStmt::LetPattern { pattern, init, fixed } => self.lower_let_pattern(pattern, init, *fixed),
@@ -2695,6 +2823,12 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
                 then_block,
                 else_block,
             } => {
+                if let TypedExprKind::Intrinsic { op: crate::builtins::Intrinsic::Checked, .. } = cond.kind {
+                    if self.lowerer.debug_checks {
+                        self.lower_block(then_block);
+                    }
+                    return;
+                }
                 let c = self.lower_scalar(cond);
                 let then_bb = self.new_block();
                 let else_bb = self.new_block();
@@ -2945,10 +3079,25 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
                 }
                 self.cur_bb = exit_bb;
             }
-            TypedLoopKind::Range { var, start, end } => {
+            TypedLoopKind::Range { var, start, end, through } => {
                 let s_val = self.lower_scalar(start);
-                let e_val = self.lower_scalar(end);
+                let mut e_val = self.lower_scalar(end);
+                // Through `b` is up to `b + 1`: the one shape of a counted loop that the optimizer knows.
+                if *through {
+                    if self.lowerer.debug_checks || self.lowerer.comptime {
+                        let (most, is_most) = (self.new_vreg(IrTy::I64), self.new_vreg(IrTy::I64));
+                        self.emit(Instr::ConstInt { dst: most, val: i64::MAX });
+                        self.emit(Instr::BinOp { dst: is_most, op: BinaryOp::Eq, lhs: e_val, rhs: most, ty: IrTy::I64, signed: true });
+                        let msg = format!("a loop cannot count through the largest i64, in {} ({})\n", self.named(), self.here());
+                        self.trap_if(is_most, &msg);
+                    }
+                    let past = self.new_vreg(IrTy::I64);
+                    self.emit(Instr::AddImm { dst: past, src: e_val, imm: 1 });
+                    e_val = past;
+                }
                 let i_slot = self.new_slot(8, 8);
+                self.name_slot(i_slot, format!("`{var}`"));
+                self.declare_local(i_slot, var, &Ty::I64);
                 let end_slot = self.new_slot(8, 8);
                 let i_addr = self.new_vreg(IrTy::I64);
                 let e_addr = self.new_vreg(IrTy::I64);
@@ -3007,10 +3156,14 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
                 self.set_term(Terminator::Jump(cond_bb));
 
                 self.cur_bb = exit_bb;
+                if self.marks_ends() {
+                    self.emit(Instr::Ended { slot: i_slot });
+                }
             }
             TypedLoopKind::Each {
                 index_var,
                 var,
+                view,
                 elem_ty,
                 iterable,
             } => {
@@ -3018,6 +3171,10 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
                 let ptr_slot = self.new_slot(8, 8);
                 let len_slot = self.new_slot(8, 8);
                 let idx_slot = self.new_slot(8, 8);
+                if let Some(at) = index_var {
+                    self.name_slot(idx_slot, format!("`{at}`"));
+                    self.declare_local(idx_slot, at, &Ty::I64);
+                }
 
                 match &iterable.ty {
                     Ty::Slice(_) => {
@@ -3077,7 +3234,9 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
                 self.cur_bb = body_bb;
                 let elem_sz = self.lowerer.prog.types.size_of(elem_ty);
                 let elem_align = self.lowerer.prog.types.align_of(elem_ty);
-                let var_slot = self.new_slot(elem_sz, elem_align);
+                let var_slot = if *view { self.new_slot(8, 8) } else { self.new_slot(elem_sz, elem_align) };
+                let var_ty = if *view { Ty::Ptr(Box::new(elem_ty.clone())) } else { elem_ty.clone() };
+                self.declare_local(var_slot, var, &var_ty);
 
                 let pa = self.new_vreg(IrTy::I64);
                 self.emit(Instr::SlotAddr { dst: pa, slot: ptr_slot });
@@ -3109,11 +3268,13 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
                 });
                 let dst_addr = self.new_vreg(IrTy::I64);
                 self.emit(Instr::SlotAddr { dst: dst_addr, slot: var_slot });
-                if elem_ty.is_aggregate() {
+                if *view {
+                    self.emit(Instr::Store { addr: dst_addr, val: elem_addr, size: MemSize::B8 });
+                } else if elem_ty.is_aggregate() {
                     // The loop's variable is a copy of the element, but only the parts of it
                     // the body reads need copying: one field read of a 128-byte record is 8
                     // bytes a turn, not 128 (BUG 334).
-                    match self.parts_read(body, var, elem_sz) {
+                    match if self.shows_locals() { None } else { self.parts_read(body, var, elem_sz) } {
                         Some(parts) => {
                             for (off, len) in parts {
                                 let (to, from) = (self.new_vreg(IrTy::I64), self.new_vreg(IrTy::I64));
@@ -3142,10 +3303,16 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
                     self.var_scopes
                         .last_mut()
                         .unwrap()
-                        .insert(var.clone(), (Home::Slot(var_slot), elem_ty.clone()));
+                        .insert(var.clone(), (Home::Slot(var_slot), var_ty));
                 }
                 self.loop_stack.push((lbl_owned, step_bb, exit_bb, defer_depth));
-                self.lower_block(body);
+                self.lower_in_scope(|b| {
+                    b.mark_end(var_slot);
+                    if var != "_" && !*view {
+                        b.hold(var, elem_ty, var_slot, Kept::Item);
+                    }
+                    b.lower_block(body);
+                });
                 self.loop_stack.pop();
                 self.var_scopes.pop();
                 if !self.is_terminated() {
@@ -3163,6 +3330,9 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
                 self.set_term(Terminator::Jump(cond_bb));
 
                 self.cur_bb = exit_bb;
+                if self.marks_ends() {
+                    self.emit(Instr::Ended { slot: idx_slot });
+                }
             }
         }
     }
@@ -3187,6 +3357,11 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
         self.emit(Instr::ConstInt { dst: len, val: msg.len() as i64 });
         self.emit(Instr::Intrinsic { op: crate::builtins::Intrinsic::Fault, dst: None, args: vec![ptr, len] });
         self.set_term(Terminator::Ret(None));
+    }
+
+    /// The function being lowered as its source names it, for what a check says when it stops a program.
+    fn named(&self) -> String {
+        crate::diag::readable(&self.ir_fn.name)
     }
 
     fn emit_debug_trap(&mut self, msg: &str) {
@@ -3294,10 +3469,6 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
         self.emit(Instr::ConstInt { dst: none, val: 0 });
         let (message, len) = msg.unwrap_or((none, none));
         let args = [ptr, message, len, none].map(|v| (v, IrTy::I64)).to_vec();
-        // Making the message may have ended in another function's line.
-        if let Some((file, line, col)) = self.last_pos {
-            self.emit(Instr::Pos { file, line, col, called_from: None });
-        }
         self.emit(Instr::Call { dst: None, fn_id: panicked, args, ret_ty: None });
     }
 
@@ -3320,9 +3491,6 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
         match &self.lowerer.trace_stop {
             Some((stop, file)) if *file != self.source_path => {
                 let stop = *stop;
-                if let Some((file, line, col)) = self.last_pos {
-                    self.emit(Instr::Pos { file, line, col, called_from: None });
-                }
                 self.emit(Instr::Call { dst: None, fn_id: stop, args: vec![(code, IrTy::I64)], ret_ty: None });
             }
             _ => {
@@ -3440,7 +3608,7 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
         };
         let msg = format!(
             "integer overflow in {} ({at}: `{written}` on {}); {advice}\n",
-            self.ir_fn.name,
+            self.named(),
             self.lowerer.prog.types.display_ty(ty),
         );
         self.trap_if(overflowed, &msg);
@@ -3506,7 +3674,7 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
         let at = if file.is_empty() { format!("line {line}") } else { format!("{file}:{line}") };
         let msg = format!(
             "division by zero in {} ({at}: `{written}` on {})\n",
-            self.ir_fn.name,
+            self.named(),
             self.lowerer.prog.types.display_ty(ty),
         );
         self.trap_if(is_zero, &msg);
@@ -3559,7 +3727,7 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
                     let negative = bin(self, BinaryOp::Lt, nv, zero, true);
                     let msg = format!(
                         "negative shift amount in {} (`bits.{}`, which takes an amount from 0 up)\n",
-                        self.ir_fn.name,
+                        self.named(),
                         if op == BitsOp::Shl { "shl" } else { "shr" },
                     );
                     self.trap_if(negative, &msg);
@@ -3625,7 +3793,7 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
         self.emit(Instr::BinOp { dst: bad, op: BinaryOp::Ne, lhs: low, rhs: zero, ty: IrTy::I64, signed: false });
         let msg = format!(
             "misaligned pointer in {} ({}: an integer made a `*{}` with `as` must be a multiple of {align}, its alignment)\n",
-            self.ir_fn.name,
+            self.named(),
             self.here(),
             self.lowerer.prog.types.display_ty(pointee),
         );
@@ -3647,7 +3815,7 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
         let at = if file.is_empty() { format!("line {line}") } else { format!("{file}:{line}") };
         let msg = format!(
             "shift amount out of range in {} ({at}: `{written}` on {} takes 0 to {}); `bits.shl` and `bits.shr` from std.bits shift every bit out\n",
-            self.ir_fn.name,
+            self.named(),
             self.lowerer.prog.types.display_ty(ty),
             width - 1,
         );
@@ -3683,7 +3851,7 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
         };
         let msg = format!(
             "integer overflow in {} ({at}: unary `-` on {}); write `0 -% x` if it is meant to wrap\n",
-            self.ir_fn.name,
+            self.named(),
             self.lowerer.prog.types.display_ty(ty),
         );
         self.trap_if(overflowed, &msg);
@@ -3727,7 +3895,7 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
         });
         let msg = format!(
             "null pointer dereference in {} ({})\n",
-            self.ir_fn.name, what
+            self.named(), what
         );
         let ok_bb = self.new_block();
         let fail_bb = self.new_block();
@@ -3743,6 +3911,10 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
     }
 
     fn lower_lvalue(&mut self, expr: &TypedExpr) -> VReg {
+        self.on_its_line(expr, |b| b.lower_lvalue_here(expr))
+    }
+
+    fn lower_lvalue_here(&mut self, expr: &TypedExpr) -> VReg {
         match &expr.kind {
             TypedExprKind::Local(name) => {
                 match self.lookup_local(name).0 {
@@ -3873,8 +4045,8 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
                         signed: false,
                     });
                     let msg = format!(
-                        "bounds check failed in {} (index out of {} bounds)\n",
-                        self.ir_fn.name, kind_lbl
+                        "bounds check failed in {} ({}: index out of {} bounds)\n",
+                        self.named(), self.here(), kind_lbl
                     );
                     let ok_bb = self.new_block();
                     let fail_bb = self.new_block();
@@ -3950,6 +4122,10 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
     }
 
     fn lower_void_expr(&mut self, expr: &TypedExpr) {
+        self.on_its_line(expr, |b| b.lower_void_expr_here(expr))
+    }
+
+    fn lower_void_expr_here(&mut self, expr: &TypedExpr) {
         match &expr.kind {
             TypedExprKind::Call { fn_id, args } if self.lowerer.prog.functions[*fn_id].conv.is_foreign() => {
                 let conv = self.lowerer.prog.functions[*fn_id].conv;
@@ -4233,6 +4409,10 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
     }
 
     fn lower_expr_into(&mut self, expr: &TypedExpr, dst_addr: VReg) {
+        self.on_its_line(expr, |b| b.lower_expr_into_here(expr, dst_addr))
+    }
+
+    fn lower_expr_into_here(&mut self, expr: &TypedExpr, dst_addr: VReg) {
         let sz = self.lowerer.prog.types.size_of(&expr.ty);
         match &expr.kind {
             // A `?T` that is not a pointer: the value, then its flag.
@@ -4479,16 +4659,16 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
                 };
                 if self.lowerer.debug_checks {
                     // Read unsigned, `start <= end` also refuses a negative start, and
-                    // `end <= len` a negative end.
+                    // `end <= len` a negative end. A row goes on before its start too.
                     let in_order = self.new_vreg(IrTy::I64);
-                    self.emit(Instr::BinOp { dst: in_order, op: BinaryOp::Le, lhs: s_idx, rhs: e_idx, ty: IrTy::I64, signed: false });
-                    let msg = format!("bounds check failed in {} (slice starts after it ends)\n", self.ir_fn.name);
+                    self.emit(Instr::BinOp { dst: in_order, op: BinaryOp::Le, lhs: s_idx, rhs: e_idx, ty: IrTy::I64, signed: base_len.is_none() });
+                    let msg = format!("bounds check failed in {} ({}: slice starts after it ends)\n", self.named(), self.here());
                     self.emit_debug_check(in_order, &msg);
                     if let Some(len) = base_len {
                         let within = self.new_vreg(IrTy::I64);
                         self.emit(Instr::BinOp { dst: within, op: BinaryOp::Le, lhs: e_idx, rhs: len, ty: IrTy::I64, signed: false });
                         let what = if matches!(base.ty, Ty::Array { .. }) { "array" } else { "slice" };
-                        let msg = format!("bounds check failed in {} (slice ends past the {what})\n", self.ir_fn.name);
+                        let msg = format!("bounds check failed in {} ({}: slice ends past the {what})\n", self.named(), self.here());
                         self.emit_debug_check(within, &msg);
                     }
                 }
@@ -4686,6 +4866,7 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
             TypedExprKind::Block { body, value } => {
                 self.lower_expr_block(body, |s| s.lower_expr_into(value, dst_addr));
             }
+            TypedExprKind::Left => {}
             _ => unreachable!("unexpected aggregate expr: {:?}", expr.kind),
         }
     }
@@ -4722,6 +4903,10 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
     }
 
     fn lower_scalar(&mut self, expr: &TypedExpr) -> VReg {
+        self.on_its_line(expr, |b| b.lower_scalar_here(expr))
+    }
+
+    fn lower_scalar_here(&mut self, expr: &TypedExpr) -> VReg {
         let ir_ty = IrLowerer::ir_ty_of(&expr.ty);
         match &expr.kind {
             TypedExprKind::TypeInfo(ty) => {
@@ -5134,6 +5319,11 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
                 out
             }
             TypedExprKind::Block { body, value } => self.lower_expr_block(body, |s| s.lower_scalar(value)),
+            TypedExprKind::Left => {
+                let none = self.new_vreg(ir_ty);
+                self.emit(if ir_ty.is_float() { Instr::ConstFloat { dst: none, val: 0.0 } } else { Instr::ConstInt { dst: none, val: 0 } });
+                none
+            }
             TypedExprKind::Bits { op, x, n } => self.lower_bits(*op, x, n),
             TypedExprKind::Intrinsic { op, args } => {
                 self.lower_intrinsic(*op, args).expect("an intrinsic used as a value gives one")
@@ -6101,9 +6291,31 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
     fn build_error_union(&mut self, addr: VReg, ty: &Ty, is_err: bool, payload: Option<&TypedExpr>) {
         self.store_tag(addr, ty, is_err as i64);
         if let Some(p) = payload {
+            self.clear_shared(addr, ty, &p.ty);
             let paddr = self.error_payload_addr(addr, ty);
             self.store_expr(p, paddr);
         }
+    }
+
+    /// Where the value and the error of a `T ! E` that comes back in registers are of two sizes, and
+    /// `of` is the smaller: clear their place, which the larger may have been in. What is written there
+    /// next is then the whole of it (`given.rs`, `one_size`).
+    fn clear_shared(&mut self, addr: VReg, ty: &Ty, of: &Ty) {
+        let types = self.lowerer.prog.types;
+        let Some(gives) = crate::given::gives(types, ty) else { return };
+        let Some(&Part { off, size, .. }) = gives.parts().iter().find(|p| p.shared) else { return };
+        if types.size_of(of) as i64 >= crate::opt::mem_size_bytes(size) {
+            return;
+        }
+        let at = self.new_vreg(IrTy::I64);
+        self.emit(Instr::AddImm { dst: at, src: addr, imm: off as i64 });
+        let kind = crate::given::type_of(size);
+        let val = self.new_vreg(kind);
+        self.emit(match kind {
+            IrTy::I64 => Instr::ConstInt { dst: val, val: 0 },
+            _ => Instr::ConstFloat { dst: val, val: 0.0 },
+        });
+        self.emit(Instr::Store { addr: at, val, size });
     }
 
     /// Work out error union `eu` into a slot of its own and branch on its tag: an error goes
@@ -6135,6 +6347,7 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
         if let Ty::ErrorUnion { err, .. } = &eu.ty {
             let src = self.error_payload_addr(eu_addr, &eu.ty);
             let dst = self.error_payload_addr(sret, &fn_ty);
+            self.clear_shared(sret, &fn_ty, err);
             self.copy_value(dst, src, err);
         }
         self.emit_defers_from(0, true);
@@ -6185,37 +6398,53 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
         if let Some(out) = out {
             let src = self.error_payload_addr(eu_addr, &eu.ty);
             let dst = self.dest_addr(out);
-            self.copy_value(dst, src, ty);
+            match (ty, &eu.ty) {
+                // The value of a `T ! E` where a `?T` is wanted.
+                (Ty::Optional(inner), Ty::ErrorUnion { ok, .. }) if ty != &**ok && !ty.is_optional_pointer() => {
+                    self.copy_value(dst, src, inner);
+                    self.store_opt_flag(dst, ty, 1);
+                }
+                _ => self.copy_value(dst, src, ty),
+            }
         }
         self.set_term(Terminator::Jump(merge_bb));
 
         self.cur_bb = err_bb;
         let scopes = self.var_scopes.len();
         self.var_scopes.push(HashMap::default());
+        let mut bound = None;
         if let Some((name, bty)) = err_binding {
             let bsize = self.lowerer.prog.types.size_of(bty);
             let bslot = self.new_slot(bsize, 8);
+            self.name_slot(bslot, format!("`{name}`"));
+            self.declare_local(bslot, name, bty);
+            bound = Some(bslot);
             let src = self.error_payload_addr(eu_addr, &eu.ty);
             let dst = self.dest_addr(Dest::Slot(bslot));
             self.copy_value(dst, src, bty);
             self.var_scopes.last_mut().unwrap().insert(name.clone(), (Home::Slot(bslot), bty.clone()));
         }
         let depth = self.open_handler_scope();
-        for (idx, st) in handler.stmts.iter().enumerate() {
-            if self.is_terminated() {
-                break;
-            }
-            self.mark_statement(handler, idx);
-            if idx + 1 == handler.stmts.len()
-                && let (TypedStmt::Expr(e), Some(out)) = (st, out)
-            {
-                let dst = self.dest_addr(out);
-                self.store_expr(e, dst);
-                continue;
-            }
-            self.lower_stmt(st);
+        if let Some(slot) = bound {
+            self.mark_end(slot);
         }
-        self.close_handler_scope(depth);
+        self.aside(|b| {
+            for (idx, st) in handler.stmts.iter().enumerate() {
+                if b.is_terminated() {
+                    break;
+                }
+                b.mark_statement(handler, idx);
+                if idx + 1 == handler.stmts.len()
+                    && let (TypedStmt::Expr(e), Some(out)) = (st, out)
+                {
+                    let dst = b.dest_addr(out);
+                    b.store_expr(e, dst);
+                    continue;
+                }
+                b.lower_stmt(st);
+            }
+            b.close_handler_scope(depth);
+        });
         self.var_scopes.truncate(scopes);
         if !self.is_terminated() {
             self.set_term(Terminator::Jump(merge_bb));
@@ -6228,9 +6457,8 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
     fn lower_intrinsic(&mut self, op: crate::builtins::Intrinsic, args: &[TypedExpr]) -> Option<VReg> {
         // A constant of the build, with the same value in a constant as when the program runs.
         if op == crate::builtins::Intrinsic::DebugBuild {
-            let on = if self.lowerer.comptime { self.lowerer.prog.debug_build } else { self.lowerer.debug_checks };
             let d = self.new_vreg(IrTy::I64);
-            self.emit(Instr::ConstInt { dst: d, val: on as i64 });
+            self.emit(Instr::ConstInt { dst: d, val: self.lowerer.prog.debug_build as i64 });
             return Some(d);
         }
         let args: Vec<VReg> = args.iter().map(|a| self.lower_scalar(a)).collect();
@@ -6243,7 +6471,10 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
     }
 
     fn lower_union_tag(&mut self, expr: &TypedExpr) -> VReg {
-        if let TypedExprKind::UnionLit { tag, .. } = &expr.kind {
+        // One that carries nothing. What another carries is worked out, though only the tag is asked for.
+        if let TypedExprKind::UnionLit { tag, payloads, .. } = &expr.kind
+            && payloads.is_empty()
+        {
             let d = self.new_vreg(IrTy::I64);
             self.emit(Instr::ConstInt {
                 dst: d,

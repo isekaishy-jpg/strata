@@ -14,6 +14,7 @@ extern "kernel32.dll" fn GlobalAlloc(flags: u32, size: u64) -> ?*u8
 extern "kernel32.dll" fn GlobalLock(handle: ?*u8) -> ?^u8
 extern "kernel32.dll" fn GlobalUnlock(handle: ?*u8) -> i32
 extern "kernel32.dll" fn GlobalFree(handle: ?*u8) -> ?*u8
+extern "kernel32.dll" fn GlobalSize(handle: ?*u8) -> u64
 
 extern "user32.dll" fn OpenClipboard(owner: ?*u8) -> i32
 extern "user32.dll" fn CloseClipboard() -> i32
@@ -101,29 +102,51 @@ up fn get_text(arena: mem.Allocator) -> str ! ClipErr {
     if h == null {
         return err(ClipErr.NoText)
     }
-    let src = GlobalLock(h)
+    // Up to its NUL, or to the end of what is there: another program may have put none.
+    let most = (GlobalSize(h) / 2) as i64
+    let src = GlobalLock(h) as ?^u16
     if src == null {
         return err(ClipErr.LockFailed)
     }
     defer GlobalUnlock(h)
-    return ok(utf8.from_wide(src as ^u16, -1, arena))
+    var units: i64 = 0
+    loop units < most && src[units] != 0 {
+        units += 1
+    }
+    return ok(utf8.from_wide(src, units, arena))
 }
 
 // =================================================================================
 // Tests
 // =================================================================================
 
+// The tests have a clipboard of their own, that of another window station: what the user has copied,
+// which may be a picture or files, stays where it is.
+test extern "user32.dll" fn CreateWindowStationW(name: ?^u16, flags: u32, access: u32, attrs: ?*u8) -> ?*u8
+test extern "user32.dll" fn GetProcessWindowStation() -> ?*u8
+test extern "user32.dll" fn SetProcessWindowStation(station: ?*u8) -> i32
+test extern "user32.dll" fn CloseWindowStation(station: ?*u8) -> i32
+
+test type Own = { before: ?*u8, station: ?*u8 }
+
+test fn own_clipboard() -> Own {
+    // WINSTA_ALL_ACCESS, and no name, which Windows gives it.
+    let own = Own { before: GetProcessWindowStation(), station: CreateWindowStationW(null, 0, 0x37F, null) }
+    assert(own.station != null && SetProcessWindowStation(own.station) != 0)
+    return own
+}
+
+test fn Own.give_back(own: *Own) {
+    _ = clear()
+    SetProcessWindowStation(own.before)
+    CloseWindowStation(own.station)
+}
+
 test "clip" {
     var arena = mem.Arena.pages(65536)
     defer arena.destroy()
-
-    // Save prior clipboard text if present so we don't disturb the user
-    var had_prev = false
-    var prev_text: str = ""
-    if has_text() {
-        prev_text = get_text(&arena) catch { "" }
-        had_prev = true
-    }
+    var own = own_clipboard()
+    defer own.give_back()
 
     // With letters beyond ASCII: the clipboard holds UTF-16, and gives back what it was given.
     let payload = "Hello from Strata std.clip! caf\xC3\xA9 \xE6\x97\xA5\xE6\x9C\xAC"
@@ -134,13 +157,31 @@ test "clip" {
     let got = try get_text(&arena)
     assert(got == payload)
 
-    // Restore prior clipboard contents (or clear if it was empty)
-    if had_prev {
-        let _ = set_text(prev_text) catch { 0 }
-    } else {
-        let _ = clear() catch { 0 }
-    }
+    try clear()
+    assert(!has_text())
+    let none = get_text(&arena) catch { "none" }
+    assert(none == "none")
+}
 
-    testing.outln("clip_ok")
-    assert(testing.printed() == "clip_ok\n")
+test "bug696 a text another program put there with no end is read to its own" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    var own = own_clipboard()
+    defer own.give_back()
+    // Windows ends a text itself, but not one of an odd number of bytes; one byte it cannot take.
+    loop size in 2..60 {
+        let h = GlobalAlloc(GMEM_MOVEABLE, size as u64)
+        let p = GlobalLock(h)
+        assert(p != null)
+        loop i in 0..size { p[i] = 'x' }
+        GlobalUnlock(h)
+        assert(OpenClipboard(null) != 0)
+        EmptyClipboard()
+        let put = SetClipboardData(CF_UNICODETEXT, h)
+        CloseClipboard()
+        assert(put != null)
+        let t = try get_text(&arena)
+        // Each two bytes are one letter, three bytes long as UTF-8.
+        assert(t.len <= size / 2 * 3)
+    }
 }

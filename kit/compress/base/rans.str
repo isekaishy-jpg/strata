@@ -1,0 +1,360 @@
+//! rANS (Duda): numbers as small as their odds allow, for a coder of one's own. The odds are the caller's, and may be others
+//! for every number: out of a table, out of what came before, as they were learned.
+//!
+//!     // Writing: `from..from + n` out of 2^bits is the share of what is said.
+//!     var w = rans.Writer.new(alloc)
+//!     w.put(from, n, bits)
+//!     w.finish(&out)
+//!     // Reading, the same shares in the same order.
+//!     var z = rans.Reader.new(data)
+//!     let x = z.share(bits)                                   // somewhere in the share: find out in whose
+//!     z.take(from, n, bits)
+//!     assert(z.is_done())                                     // all was read, and nothing was changed on the way
+//!
+//! `range` does the same a little slower and learns bit by bit; it writes as it goes, where this holds all until the end.
+//! For many bytes with the same odds `pack` and `unpack` go four at a time: as small as `fse`, and `fse.odds` finds the shares.
+
+use std.bits as word
+use std.mem
+use std.vec
+use kit.compress.format
+
+/// The widest that shares can be: they are parts of 2^15 at most.
+up let MOST_BITS: i64 = 15
+
+// A state is a number from here to 2^32. When it falls below, two more bytes come in.
+let LOW: u32 = 65536
+
+// ---------------------------------------------------------------------------
+
+type Said = { from: u16, n: u16, bits: u16 }
+/// Holds all that is said until the end, as it is written from the last to the first: 6 bytes for each.
+up type Writer = { said: vec.Vec[Said] }
+
+up fn Writer.new(alloc: mem.Allocator) -> Writer { return Writer { said: vec.Vec.new[Said](alloc) } }
+up fn Writer.free(w: *Writer) { w.said.free() }
+
+/// One thing whose share is `from..from + n` out of 2^`bits`. A share of nothing cannot be written.
+up fn Writer.put(w: *Writer, from: i64, n: i64, bits: i64) {
+    assert(bits <= MOST_BITS && n > 0 && from >= 0 && from + n <= 1 << bits)
+    w.said.push(Said { from: from as u16, n: n as u16, bits: bits as u16 })
+}
+
+// Two bytes a time to the front of what is there.
+type Back = { buf: vec.Vec[u8], at: i64 }
+fn Back.new(most: i64, alloc: mem.Allocator) -> Back {
+    var buf = vec.Vec.new[u8](alloc)
+    buf.reserve(most)
+    buf.len = most
+    return Back { buf, at: most }
+}
+
+/// Puts all of it at the end of `out`, and is empty then.
+up fn Writer.finish(w: *Writer, out: *vec.Vec[u8]) {
+    var b = Back.new(w.said.len * 2 + 4, w.said.alloc)
+    defer b.buf.free()
+    var x = LOW
+    var i = w.said.len
+    loop i > 0 {
+        i -= 1
+        let s = w.said.ptr[i]
+        let n = s.n as u32
+        // As large as it may be, so that it stays below 2^32 with what comes in now.
+        if x as u64 >= (n as u64) << (32 - s.bits) as u64 {
+            b.at -= 2
+            (^b.buf.ptr[b.at] as ^u16)[0] = x as u16
+            x = x >> 16
+        }
+        x = ((x / n) << s.bits as u32) + x % n + s.from as u32
+    }
+    b.at -= 4
+    (^b.buf.ptr[b.at] as ^u32)[0] = x
+    out.extend(b.buf.slice()[b.at..])
+    w.said.clear()
+}
+
+/// Reads what a `Writer` wrote. Past the end it reads noughts, and `is_done` is false.
+up type Reader = { data: []u8, at: i64, x: u32, over: bool = false }
+
+up fn Reader.new(data: []u8) -> Reader {
+    if data.len < 4 { return Reader { data, at: 0, x: LOW, over: true } }
+    return Reader { data, at: 4, x: (^data.ptr[0] as ^u32)[0] }
+}
+/// A number below 2^`bits` that lies in the share of what comes next.
+up fn Reader.share(z: *Reader, bits: i64) -> i64 { return z.x as i64 & ((1 << bits) - 1) }
+/// Goes on, after it was found whose share it is.
+up fn Reader.take(z: *Reader, from: i64, n: i64, bits: i64) {
+    z.x = n as u32 *% (z.x >> bits as u32) +% (z.x & ((1 as u32 << bits as u32) - 1)) -% from as u32
+    if z.x >= LOW { return }
+    if z.at + 2 > z.data.len {
+        z.over = true
+        z.x = z.x << 16
+        return
+    }
+    z.x = z.x << 16 | (^z.data.ptr[z.at] as ^u16)[0] as u32
+    z.at += 2
+}
+/// Whether all was read, to where the writer began.
+up fn Reader.is_done(z: *Reader) -> bool { return !z.over && z.at == z.data.len && z.x == LOW }
+
+// ---------------------------------------------------------------------------
+// Bytes with the same odds, four in turn
+
+// The states here are from 2^31 to 2^63, and four bytes come in at once: two shares of 12 bits fit between, so it is asked once
+// for every two. Whole rounds are eight bytes; the last few are asked for one by one.
+let WIDE: u64 = 1 << 31
+
+// `q = v / n` without dividing: multiplied by `back`, the upper half moved down by `shift`, right for all below 2^63. What
+// comes next is `v + from + q * rest`. For a share of one `q` is one too small, and `from` makes up for it.
+type Share = { back: u64, from: u64, rest: u32, n: u16, shift: u16 }
+
+fn share_of(from: i64, n: i64, bits: i64) -> Share {
+    let all = 1 << bits
+    if n == 1 { return Share { back: ~(0 as u64), from: (from + all - 1) as u64, rest: (all - 1) as u32, n: 1, shift: 0 } }
+    var k = 0
+    loop 1 << k < n { k += 1 }
+    // 2^(k + 63) / n, rounded up, in two steps.
+    let (top, d) = (1 as u64 << (k + 31) as u64, n as u64)
+    let back = (top / d << 32) + ((top % d << 32) + d - 1) / d
+    return Share { back, from: from as u64, rest: (all - n) as u32, n: n as u16, shift: (k - 1) as u16 }
+}
+fn say(v: u64, s: *Share) -> u64 { return v + s.from + (word.mul_high(v, s.back) >> s.shift as u64) * s.rest as u64 }
+
+/// Puts `data` at the end of `out`, each byte taking what its share is worth, and 32 bytes. `shares` has 256 or fewer that are
+/// 2^`bits` in all, as `fse.odds` makes them (-1 counts as one); `bits` is 12 at the most, and no share may be all of it. Every
+/// byte that comes has to have one.
+up fn pack(data: []u8, shares: []i16, bits: i64, out: *vec.Vec[u8], alloc: mem.Allocator) {
+    assert(bits <= 12)
+    var t: [256]Share = [Share { back: 0, from: 0, rest: 0, n: 0, shift: 0 }; 256]
+    var from = 0
+    loop s, c in shares {
+        if c == 0 { continue }
+        let n = if c < 0 { 1 } else { c as i64 }
+        t[s] = share_of(from, n, bits)
+        from += n
+    }
+    assert(from == 1 << bits)
+    // Two bytes for each at most, as no share is below 2^-12.
+    var b = Back.new(data.len * 2 + 64, alloc)
+    defer b.buf.free()
+    let to = b.buf.ptr
+    var at = b.at
+    var x: [4]u64 = [WIDE; 4]
+    var i = data.len
+    loop (i & 7) != 0 {
+        i -= 1
+        let s = &t[data.ptr[i] as i64]
+        assert(s.n > 0)
+        var v = x[i & 3]
+        if v >= (s.n as u64) << (63 - bits) as u64 {
+            at -= 4
+            (^to[at] as ^u32)[0] = v as u32
+            v = v >> 32
+        }
+        x[i & 3] = say(v, s)
+    }
+    let room = (63 - 2 * bits) as u64
+    loop i > 0 {
+        i -= 4
+        loop k in 1..5 {
+            let (s, r) = (&t[data.ptr[i + 4 - k] as i64], &t[data.ptr[i - k] as i64])
+            let v = x[4 - k]
+            let both = s.n as u64 * r.n as u64
+            assert(both > 0)
+            // Always written, and kept if it was due.
+            let due = (v >= both << room) as u64
+            (^to[at - 4] as ^u32)[0] = v as u32
+            at -= 4 * due as i64
+            x[4 - k] = say(say(v >> (32 * due), s), r)
+        }
+        i -= 4
+    }
+    loop k in 0..4 {
+        at -= 8
+        (^to[at] as ^u64)[0] = x[3 - k]
+    }
+    out.extend(b.buf.slice()[at..])
+}
+
+// The state after a byte whose entry is `e`.
+fn after(e: u32, v: u64, bits: u64) -> u64 { return (e >> 8 & 4095) as u64 * (v >> bits) + (e >> 20) as u64 }
+
+// The whole rounds, up to `stop` or until fewer than 16 bytes are left, which is what one takes at most. Gives how far it came
+// in both. Every value here has a register: one more, and what says where to read is on the stack, for half as much time again.
+type Reached = { p: ^u8, to: ^u8 }
+fn rounds(begin: ^u8, last: ^u8, t: ^u32, bits: u64, x: ^u64, out: ^u8, stop: ^u8) -> Reached {
+    let mask = (1 as u64 << bits) - 1
+    var (a, b, c, d) = (x[0], x[1], x[2], x[3])
+    var (p, to) = (begin, out)
+    loop to as i64 < stop as i64 && p as i64 <= last as i64 {
+        let a0 = t[(a & mask) as i64]
+        to[0] = a0 as u8
+        a = after(a0, a, bits)
+        let b0 = t[(b & mask) as i64]
+        to[1] = b0 as u8
+        b = after(b0, b, bits)
+        let c0 = t[(c & mask) as i64]
+        to[2] = c0 as u8
+        c = after(c0, c, bits)
+        let d0 = t[(d & mask) as i64]
+        to[3] = d0 as u8
+        d = after(d0, d, bits)
+        let a1 = t[(a & mask) as i64]
+        to[4] = a1 as u8
+        a = after(a1, a, bits)
+        let b1 = t[(b & mask) as i64]
+        to[5] = b1 as u8
+        b = after(b1, b, bits)
+        let c1 = t[(c & mask) as i64]
+        to[6] = c1 as u8
+        c = after(c1, c, bits)
+        let d1 = t[(d & mask) as i64]
+        to[7] = d1 as u8
+        d = after(d1, d, bits)
+        let j = 0 -% (a < WIDE) as u64
+        a = a << (j & 32) | ((p as ^u32)[0] as u64 & j)
+        p = ^p[(j & 4) as i64]
+        let k = 0 -% (b < WIDE) as u64
+        b = b << (k & 32) | ((p as ^u32)[0] as u64 & k)
+        p = ^p[(k & 4) as i64]
+        let l = 0 -% (c < WIDE) as u64
+        c = c << (l & 32) | ((p as ^u32)[0] as u64 & l)
+        p = ^p[(l & 4) as i64]
+        let m = 0 -% (d < WIDE) as u64
+        d = d << (m & 32) | ((p as ^u32)[0] as u64 & m)
+        p = ^p[(m & 4) as i64]
+        to = ^to[8]
+    }
+    x[0] = a
+    x[1] = b
+    x[2] = c
+    x[3] = d
+    return Reached { p, to }
+}
+
+/// Fills `out` from what `pack` made with the same shares. `Corrupt` if it cannot have been these.
+up fn unpack(data: []u8, shares: []i16, bits: i64, out: []u8) -> void ! format.Err {
+    if data.len < 32 { return err(format.Err.Truncated) }
+    if bits > 12 || shares.len > 256 { return err(format.Err.Corrupt) }
+    // For each place: the byte, how large its share is, and how far into that this is.
+    var t: [4096]u32 = [0; 4096]
+    var at = 0
+    loop s, c in shares {
+        let n = if c < 0 { 1 } else { c as i64 }
+        if n > 4095 || at + n > 1 << bits { return err(format.Err.Corrupt) }
+        loop k in 0..n { t[at + k] = s as u32 | (n as u32) << 8 | (k as u32) << 20 }
+        at += n
+    }
+    if at != 1 << bits { return err(format.Err.Corrupt) }
+    var x: [4]u64 = [0; 4]
+    loop k in 0..4 {
+        x[k] = (^data.ptr[8 * k] as ^u64)[0]
+        // Only what is damaged begins outside, and then it could grow past 2^64.
+        if x[k] < WIDE || x[k] >> 63 != 0 { return err(format.Err.Corrupt) }
+    }
+    let n = out.len
+    let whole = n & ~7
+    let r = rounds(^data.ptr[32], ^data.ptr[data.len - 16], ^t[0], bits as u64, ^x[0], out.ptr, ^out.ptr[whole])
+    var from = r.p as i64 - data.ptr as i64
+    var i = r.to as i64 - out.ptr as i64
+    let mask = (1 as u64 << bits as u64) - 1
+    loop i < n {
+        // Near the end, asking for every byte that comes in. In a round it is due after the second of each.
+        let e = t[(x[i & 3] & mask) as i64]
+        out.ptr[i] = e as u8
+        var v = after(e, x[i & 3], bits as u64)
+        if v < WIDE && (i >= whole || (i & 4) != 0) {
+            if from + 4 > data.len { return err(format.Err.Truncated) }
+            v = v << 32 | (^data.ptr[from] as ^u32)[0] as u64
+            from += 4
+        }
+        x[i & 3] = v
+        i += 1
+    }
+    // Back where the writer began, or it was something else.
+    if from != data.len || x[0] != WIDE || x[1] != WIDE || x[2] != WIDE || x[3] != WIDE { return err(format.Err.Corrupt) }
+    return ok()
+}
+
+// ---------------------------------------------------------------------------
+
+test use std.math
+test use std.testing
+test use kit.compress.base.fse
+test use kit.compress.base.prove
+
+test "bytes with the same odds come back, near what the odds allow" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    let a = &testing.alloc
+    var out: [100000]u8 = [0; 100000]
+    loop k, some in prove.samples(100000, &arena)[..] {
+        loop n in [100000, 5, 1023][..] {
+            let data = some.data[0..n]
+            var often: [256]u32 = [0; 256]
+            loop b in data { often[b as i64] += 1 }
+            var shares: [256]i16 = [0; 256]
+            loop bits in [12, 11, 8][..] {
+                // One kind of byte has nothing to say.
+                if !fse.odds(often[..], bits, shares[..]) { continue }
+                var small = vec.Vec.new[u8](a)
+                defer small.free()
+                pack(data, shares[..], bits, &small, a)
+                var worth = 0.0
+                loop s, c in often[..] {
+                    if c > 0 { worth += c as f64 * (bits as f64 - math.log2(math.max(shares[s] as f64, 1.0))) }
+                }
+                assert(small.len as f64 < worth / 8.0 * 1.001 + 34.0)
+                try unpack(small.slice(), shares[..], bits, out[0..n])
+                assert((out[0..n] as str) == (data as str))
+                // Cut short it is refused, not wrong.
+                var refused = false
+                unpack(small.slice()[0..small.len - 4], shares[..], bits, out[0..n]) catch { refused = true }
+                assert(refused)
+            }
+        }
+    }
+}
+
+test "odds that are others for each number" {
+    let a = &testing.alloc
+    var w = Writer.new(a)
+    defer w.free()
+    // What was said learns: each of ten kinds has as many as it came, and one.
+    var said: [3000]i64 = [0; 3000]
+    var x: u32 = 5
+    loop i in 0..3000 {
+        x = x *% 1103515245 +% 12345
+        said[i] = math.min((x >> 16) as i64 % 10, (x >> 20) as i64 % 10)
+    }
+    var out = vec.Vec.new[u8](a)
+    defer out.free()
+    loop writing in [true, false][..] {
+        var c = [1; 10]
+        var all = 10
+        var z = Reader.new(out.slice())
+        loop i in 0..3000 {
+            // Shares of 2^15 out of the counts, never nothing.
+            let part = 32768 / all
+            var from = 0
+            if writing {
+                loop k in 0..said[i] { from += c[k] * part }
+                w.put(from, c[said[i]] * part, 15)
+            } else {
+                let at = z.share(15)
+                var k = 0
+                loop at >= from + c[k] * part {
+                    from += c[k] * part
+                    k += 1
+                }
+                assert(k == said[i])
+                z.take(from, c[k] * part, 15)
+            }
+            c[said[i]] += 1
+            all += 1
+        }
+        if writing { w.finish(&out) } else { assert(z.is_done()) }
+    }
+    // The odds allow 3.04 bits each. Learning them and cutting the shares to whole ones costs the rest.
+    assert(out.len * 10 < 3000 * 4)
+}

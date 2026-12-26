@@ -9,6 +9,8 @@
 //! parameters its result may point into, worked out for the whole program until nothing
 //! changes. A value that points into a local, or into memory a local owns, may not be
 //! returned, stored in a global or stored where a caller can see it through a parameter.
+//! Nor may the address of a local be kept in one of a block further out, which goes on when
+//! the inner block, or a loop's turn, has ended.
 //!
 //! What it does not follow: stores a callee makes through its parameters, memory reached
 //! through a fresh allocation, and calls through function values, which are taken to return
@@ -36,6 +38,14 @@ enum Origin {
 
 type Set = BTreeSet<Origin>;
 
+/// What a value may point into, by its bytes, `(offset, length, origins)`: a record's fields kept apart, and
+/// `(0, WHOLE)` for the whole of it.
+type Parts = Vec<(usize, usize, Set)>;
+
+fn together(parts: &Parts) -> Set {
+    parts.iter().flat_map(|x| x.2.iter().copied()).collect()
+}
+
 /// The byte range of a whole local.
 const WHOLE: usize = usize::MAX;
 
@@ -44,12 +54,14 @@ const WHOLE: usize = usize::MAX;
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Summary {
     /// Of a function that may give an error, what it gives when all is well.
-    result: Set,
+    result: Parts,
     /// And the error.
     error: Set,
     /// The parameters through which it may store a fresh allocation: a local whose address
     /// is passed there comes to own memory, as one that was given it in its `let` does.
     fills: BTreeSet<usize>,
+    /// (from, to): what it is given as parameter `from` it may leave in what `to` reaches.
+    keeps: BTreeSet<(usize, usize)>,
 }
 
 /// Check the whole program.
@@ -89,6 +101,7 @@ pub fn check(program: &TypedProgram) -> Result<(), Diagnostic> {
             }
         });
     }
+    let givers = givers(program);
     let mut summaries = vec![Summary::default(); program.functions.len()];
     // Summaries only grow, and each is a set of a function's parameters: this ends. Origins
     // only grow too, so an escape found on the way is one in the end: it is reported at once.
@@ -96,16 +109,17 @@ pub fn check(program: &TypedProgram) -> Result<(), Diagnostic> {
     let mut queued = vec![true; program.functions.len()];
     while let Some(i) = queue.pop_front() {
         queued[i] = false;
-        let mut fa = FnAnalysis::new(program, &program.functions[i], &summaries, &by_id, &impls);
+        let mut fa = FnAnalysis::new(program, &program.functions[i], &summaries, &by_id, &impls, &givers);
         fa.run();
         if let Some(d) = fa.error {
             return Err(d);
         }
-        let outside = |s: &Set| s.iter().copied().filter(|o| !matches!(o, Origin::Local(_) | Origin::Owned(_))).collect();
+        let outside = |s: &Set| -> Set { s.iter().copied().filter(|o| !matches!(o, Origin::Local(_) | Origin::Owned(_))).collect() };
         let s = Summary {
-            result: outside(&fa.result),
+            result: fa.result.iter().map(|(off, len, s)| (*off, *len, outside(s))).filter(|x| !x.2.is_empty()).collect(),
             error: outside(&fa.result_error),
             fills: fa.fills.clone(),
+            keeps: fa.keeps.clone(),
         };
         if s != summaries[i] {
             summaries[i] = s;
@@ -118,6 +132,23 @@ pub fn check(program: &TypedProgram) -> Result<(), Diagnostic> {
         }
     }
     Ok(())
+}
+
+/// The records that give out memory, an arena: what is left in one's memory is reached through what was given
+/// out, and not through the record.
+fn givers(program: &TypedProgram) -> BTreeSet<usize> {
+    let mut all = BTreeSet::new();
+    for f in &program.functions {
+        for e in ["__alloc", "__resize", "__free"] {
+            if f.name.ends_with(e)
+                && let Some((_, Ty::Ptr(to))) = f.params.first()
+                && let Ty::Struct(id) = to.base()
+            {
+                all.insert((*id, e));
+            }
+        }
+    }
+    all.iter().filter(|(id, _)| ["__alloc", "__resize", "__free"].iter().all(|e| all.contains(&(*id, *e)))).map(|x| x.0).collect()
 }
 
 /// What a walk of a block meets.
@@ -261,9 +292,23 @@ pub(crate) fn visit_expr(e: &TypedExpr, f: &mut dyn FnMut(Seen)) {
             visit_block(body, f);
             visit_expr(value, f);
         }
-        K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::TypeInfo(_) | K::Char(_) | K::Null | K::Local(_) | K::Global(_) | K::FnRef(_)
+        K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::TypeInfo(_) | K::Char(_) | K::Null | K::Left | K::Local(_) | K::Global(_) | K::FnRef(_)
         | K::ExternRef(_) | K::Ok(None) => {}
     }
+}
+
+/// Bytes `off..off + len` may point into `s` too: whether that is new.
+fn put(parts: &mut Parts, off: usize, len: usize, s: &Set) -> bool {
+    let i = match parts.iter().position(|(o, l, _)| *o == off && *l == len) {
+        Some(i) => i,
+        None => {
+            parts.push((off, len, Set::new()));
+            parts.len() - 1
+        }
+    };
+    let had = parts[i].2.len();
+    parts[i].2.extend(s);
+    parts[i].2.len() > had
 }
 
 /// What a value taken apart by a pattern may point into.
@@ -295,6 +340,7 @@ struct FnAnalysis<'a> {
     summaries: &'a [Summary],
     by_id: &'a HashMap<FnId, usize>,
     impls: &'a HashMap<(InterfaceId, usize), BTreeSet<FnId>>,
+    givers: &'a BTreeSet<usize>,
     /// The names in scope, a list for each open block, innermost last: two locals of one name
     /// in different blocks are two locals.
     scopes: Vec<Vec<(String, usize)>>,
@@ -311,10 +357,19 @@ struct FnAnalysis<'a> {
     origins: Vec<Vec<(usize, usize, Set)>>,
     changed: bool,
     /// What the function's result may point into, and its error.
-    result: Set,
+    result: Parts,
     result_error: Set,
     /// The parameters through which it may store a fresh allocation.
     fills: BTreeSet<usize>,
+    /// What it leaves of one parameter in what another reaches, as `Summary::keeps`.
+    keeps: BTreeSet<(usize, usize)>,
+    /// How many blocks were open where each local was declared.
+    depth: Vec<usize>,
+    /// The locals that are a loop's copy of an item, and those that give out memory.
+    copies: BTreeSet<usize>,
+    giving: BTreeSet<usize>,
+    /// The whole numbers that were given anything but an address: the rest hold one.
+    numbers: BTreeSet<usize>,
     /// The locals a `defer` names, which may free what they own when the function returns.
     deferred: BTreeSet<usize>,
     error: Option<Diagnostic>,
@@ -329,6 +384,7 @@ impl<'a> FnAnalysis<'a> {
         summaries: &'a [Summary],
         by_id: &'a HashMap<FnId, usize>,
         impls: &'a HashMap<(InterfaceId, usize), BTreeSet<FnId>>,
+        givers: &'a BTreeSet<usize>,
     ) -> Self {
         let mut fa = FnAnalysis {
             program,
@@ -336,6 +392,7 @@ impl<'a> FnAnalysis<'a> {
             summaries,
             by_id,
             impls,
+            givers,
             scopes: vec![Vec::new()],
             decls: Vec::new(),
             next_decl: 0,
@@ -343,9 +400,14 @@ impl<'a> FnAnalysis<'a> {
             local_names: Vec::new(),
             origins: Vec::new(),
             changed: false,
-            result: Set::new(),
+            result: Parts::new(),
+            numbers: BTreeSet::new(),
             result_error: Set::new(),
             fills: BTreeSet::new(),
+            keeps: BTreeSet::new(),
+            depth: Vec::new(),
+            copies: BTreeSet::new(),
+            giving: BTreeSet::new(),
             deferred: BTreeSet::new(),
             error: None,
             at: None,
@@ -354,6 +416,8 @@ impl<'a> FnAnalysis<'a> {
             let n = fa.new_local(name);
             fa.scopes[0].push((name.clone(), n));
             fa.add(n, &Set::from([Origin::Param(i)]));
+            // Of a number that is given it is not known.
+            fa.numbers.insert(n);
         }
         fa
     }
@@ -363,11 +427,19 @@ impl<'a> FnAnalysis<'a> {
         self.names.insert(name.to_string(), n);
         self.local_names.push(name.to_string());
         self.origins.push(Vec::new());
+        self.depth.push(self.scopes.len());
         n
     }
 
-    /// The local a declaration of `name` makes, in the innermost open block.
+    /// The local a declaration of `name` makes, in the innermost open block. A whole number counts as no
+    /// address, but where a `let` gives it one.
     fn declare(&mut self, name: &str) -> usize {
+        let n = self.declare_only(name);
+        self.numbers.insert(n);
+        n
+    }
+
+    fn declare_only(&mut self, name: &str) -> usize {
         let k = self.next_decl;
         self.next_decl += 1;
         let n = match self.decls.get(k) {
@@ -422,19 +494,7 @@ impl<'a> FnAnalysis<'a> {
         if s.is_empty() {
             return;
         }
-        let parts = &mut self.origins[n];
-        let i = match parts.iter().position(|(o, l, _)| *o == off && *l == len) {
-            Some(i) => i,
-            None => {
-                parts.push((off, len, Set::new()));
-                parts.len() - 1
-            }
-        };
-        for o in s {
-            if parts[i].2.insert(o) {
-                self.changed = true;
-            }
-        }
+        self.changed |= put(&mut self.origins[n], off, len, &s);
     }
 
     /// What any part of local `n` may point into.
@@ -484,19 +544,23 @@ impl<'a> FnAnalysis<'a> {
 
     fn visit_stmt(&mut self, s: &TypedStmt) {
         match s {
-            TypedStmt::Let { name, init, .. } => {
-                // A record written out keeps its fields apart.
+            TypedStmt::Let { name, ty, init, .. } => {
                 // The value is read before the name is in scope: `let p = p` reads an outer `p`.
-                if let TypedExprKind::StructLit { fields, .. } = &init.kind {
-                    let parts = self.fields(fields);
-                    let n = self.declare(name);
-                    for (off, len, v) in parts {
-                        self.add_range(n, off, len, &v);
+                let parts = self.eval_parts(init);
+                let address = self.is_address(init);
+                let n = self.declare_only(name);
+                if !address {
+                    self.changed |= self.numbers.insert(n);
+                }
+                if matches!(ty.base(), Ty::Struct(id) if self.givers.contains(id)) {
+                    self.giving.insert(n);
+                }
+                let holds = holds_pointer(ty, &self.program.types);
+                for (off, len, v) in parts {
+                    if holds {
+                        self.outlived(&v, n);
                     }
-                } else {
-                    let v = self.eval(init);
-                    let n = self.declare(name);
-                    self.add(n, &v);
+                    self.add_range(n, off, len, &v);
                 }
             }
             TypedStmt::LetPattern { pattern, init, .. } => {
@@ -504,6 +568,12 @@ impl<'a> FnAnalysis<'a> {
                 self.bind_taken(pattern, &v);
             }
             TypedStmt::Assign { target, value, .. } => {
+                if let TypedExprKind::Local(name) = &target.kind
+                    && !self.is_address(value)
+                {
+                    let n = self.local(name);
+                    self.changed |= self.numbers.insert(n);
+                }
                 let v = self.eval(value);
                 self.store(target, &v);
             }
@@ -524,19 +594,22 @@ impl<'a> FnAnalysis<'a> {
                     TypedLoopKind::While(c) => {
                         self.eval(c);
                     }
-                    TypedLoopKind::Range { var, start, end } => {
+                    TypedLoopKind::Range { var, start, end, .. } => {
                         self.eval(start);
                         self.eval(end);
                         self.declare(var);
                     }
-                    TypedLoopKind::Each { index_var, var, iterable, elem_ty } => {
-                        // Each element is read from the slice's memory.
+                    TypedLoopKind::Each { index_var, var, view, iterable, elem_ty } => {
+                        // Each element is read from the slice's memory, or pointed to in it.
                         let it = self.eval(iterable);
-                        let elems = self.deep(&it, elem_ty);
+                        let elems = if *view { it } else { self.deep(&it, elem_ty) };
                         if let Some(index) = index_var {
                             self.declare(index);
                         }
                         let n = self.declare(var);
+                        if !*view {
+                            self.copies.insert(n);
+                        }
                         self.add(n, &elems);
                     }
                     TypedLoopKind::Infinite => {}
@@ -570,9 +643,11 @@ impl<'a> FnAnalysis<'a> {
             TypedStmt::Block(b) => self.visit_block(b),
             TypedStmt::Return(Some(e)) => {
                 let (value, error) = self.eval_result(e);
-                self.result.extend(value.iter().copied());
+                for (off, len, s) in &value {
+                    put(&mut self.result, *off, *len, s);
+                }
                 self.result_error.extend(error.iter().copied());
-                let v = value.union(&error).copied().collect();
+                let v = together(&value).union(&error).copied().collect();
                 if holds_pointer(&self.f.ret, &self.program.types) {
                     self.check_leaving(&v, Leaving::Return);
                 }
@@ -585,7 +660,7 @@ impl<'a> FnAnalysis<'a> {
     }
 
     /// What each field written out may point into, by its bytes.
-    fn fields(&mut self, fields: &[(usize, TypedExpr)]) -> Vec<(usize, usize, Set)> {
+    fn fields(&mut self, fields: &[(usize, TypedExpr)]) -> Parts {
         let mut parts = Vec::new();
         for (off, x) in fields {
             let v = self.eval(x);
@@ -632,7 +707,7 @@ impl<'a> FnAnalysis<'a> {
         if patterns.clone().any(|p| matches!(p, TypedPattern::Through(_)))
             && let Ty::Ptr(to) = &e.ty
         {
-            v = self.eval(&TypedExpr { ty: (**to).clone(), kind: TypedExprKind::Deref(Box::new(e.clone())) });
+            v = self.eval(&TypedExpr { ty: (**to).clone(), kind: TypedExprKind::Deref(Box::new(e.clone())), at: NOWHERE });
             if patterns.clone().any(|p| p.bindings().iter().any(|b| b.view)) {
                 v.extend(self.eval(e));
             }
@@ -686,6 +761,15 @@ impl<'a> FnAnalysis<'a> {
         }
         let Some(o) = v.iter().find(|o| matches!(o, Origin::Local(_) | Origin::Owned(_))) else { return };
         let msg = match (*o, how) {
+            // It has no name to tell.
+            (Origin::Local(n) | Origin::Owned(n), how) if self.local_names[n].starts_with(crate::sema::LOOP_ITER) => {
+                let what = match how {
+                    Leaving::Return => "return a pointer or view",
+                    Leaving::Global => "store a pointer or view in a global",
+                    Leaving::Caller => "store a pointer or view where the caller can reach it",
+                };
+                format!("cannot {what} into the value made in the loop's line, which ends with the loop; take a copy of the item")
+            }
             (Origin::Local(n), Leaving::Return) => format!(
                 "cannot return pointer or slice referencing local variable '{}' (would dangle after function returns)",
                 self.local_names[n]
@@ -712,6 +796,10 @@ impl<'a> FnAnalysis<'a> {
             ),
             _ => return,
         };
+        self.refuse(msg);
+    }
+
+    fn refuse(&mut self, msg: String) {
         let span = self.at.unwrap_or_default();
         let file = self.program.files.get(span.file_id()).cloned().unwrap_or_else(|| self.f.file.clone());
         self.error = Some(Diagnostic::new(span, file, msg));
@@ -720,13 +808,24 @@ impl<'a> FnAnalysis<'a> {
     /// `v`, a value of type `ty` read out of local `n`: a pointer, slice or number read out of
     /// it points into what `n` owns (a view); a whole record, array or choice copied out of it,
     /// or an optional one, carries what it owns along.
-    fn owned_by(v: &Set, n: usize, ty: &Ty) -> Set {
+    fn owned_by(&self, n: usize, ty: &Ty) -> Set {
+        let v = self.read_all(n);
         let mut held = ty;
-        while let Ty::Optional(inner) = held {
-            held = inner;
+        loop {
+            held = match held {
+                Ty::Optional(inner) => inner,
+                // Of what comes from a function that may fail only what is freed on the way out is told: whether
+                // the rest is this local's, or an allocator's that it holds, is not known.
+                Ty::ErrorUnion { ok, .. } if self.deferred.contains(&n) => ok,
+                _ => break,
+            };
         }
         if matches!(held, Ty::Struct(_) | Ty::Array { .. } | Ty::Union(_) | Ty::ErrorUnion { .. }) {
-            return v.clone();
+            return v;
+        }
+        // What gives a loop its items has no name, so nothing frees what it holds: that goes on.
+        if self.local_names[n].starts_with(crate::sema::LOOP_ITER) {
+            return v;
         }
         v.iter().map(|o| if *o == Origin::Fresh { Origin::Owned(n) } else { *o }).collect()
     }
@@ -736,7 +835,7 @@ impl<'a> FnAnalysis<'a> {
         let mut out = Set::new();
         for o in v {
             match *o {
-                Origin::Local(n) | Origin::Owned(n) => out.extend(Self::owned_by(&self.read_all(n), n, ty)),
+                Origin::Local(n) | Origin::Owned(n) => out.extend(self.owned_by(n, ty)),
                 Origin::Param(i) | Origin::ParamDeep(i) => {
                     out.insert(Origin::ParamDeep(i));
                 }
@@ -769,14 +868,78 @@ impl<'a> FnAnalysis<'a> {
         }
     }
 
+    /// `v` is put in local `n`, or in what is reached through it: an error if it points into a local of a block
+    /// that ends before `n` does, or into memory such a block frees as it ends.
+    fn outlived(&mut self, v: &Set, n: usize) {
+        if self.error.is_some() || self.giving.contains(&n) {
+            return;
+        }
+        let ends = |m: usize| self.depth[m] > self.depth[n];
+        let msg = v.iter().find_map(|o| {
+            let into = &self.local_names[n];
+            match *o {
+                Origin::Local(m) if ends(m) && self.local_names[m].starts_with(crate::sema::LOOP_ITER) => {
+                    Some(format!("cannot keep in `{into}` a pointer into the value made in the loop's line, which ends with the loop, and `{into}` goes on; take a copy of the item"))
+                }
+                Origin::Local(m) if ends(m) && self.copies.contains(&m) => {
+                    let m = &self.local_names[m];
+                    Some(format!("cannot keep the address of `{m}` in `{into}`: `{m}` is a loop's copy of an item, and ends with the turn; `&{m}` in the loop's line is the item itself"))
+                }
+                Origin::Local(m) if ends(m) => {
+                    let m = &self.local_names[m];
+                    Some(format!("cannot keep the address of `{m}` in `{into}`: `{m}` ends with its block, and `{into}` goes on"))
+                }
+                Origin::Owned(m) if ends(m) && self.deferred.contains(&m) => {
+                    let m = &self.local_names[m];
+                    Some(format!("cannot keep a view into the memory of `{m}` in `{into}`: a `defer` frees it as the block of `{m}` ends, and `{into}` goes on"))
+                }
+                _ => None,
+            }
+        });
+        if let Some(msg) = msg {
+            self.refuse(msg);
+        }
+    }
+
+    /// What a function called leaves of its arguments in what others of them reach.
+    fn keep(&mut self, id: FnId, args: &[Set]) {
+        let Some(&i) = self.by_id.get(&id) else { return };
+        let summaries = self.summaries;
+        for &(from, to) in &summaries[i].keeps {
+            let (Some(v), Some(at)) = (args.get(from), args.get(to)) else { continue };
+            for o in at {
+                match *o {
+                    Origin::Local(n) | Origin::Owned(n) => self.outlived(v, n),
+                    Origin::Param(k) | Origin::ParamDeep(k) => self.kept(v, k),
+                    Origin::Fresh => {}
+                }
+            }
+        }
+    }
+
+    /// `v` is put in what parameter `k` reaches: which other parameters are kept there.
+    fn kept(&mut self, v: &Set, k: usize) {
+        for o in v {
+            if let Origin::Param(j) = *o
+                && j != k
+            {
+                self.changed |= self.keeps.insert((j, k));
+            }
+        }
+    }
+
     /// A store of a value with origins `v` into lvalue `target`.
     fn store(&mut self, target: &TypedExpr, v: &Set) {
+        let holds = holds_pointer(&target.ty, &self.program.types);
         if let Some((n, off, len)) = self.path(target) {
+            if holds {
+                self.outlived(v, n);
+            }
             self.add_range(n, off, len, v);
             return;
         }
         if self.is_global_lvalue(target) {
-            if holds_pointer(&target.ty, &self.program.types) {
+            if holds {
                 self.check_leaving(v, Leaving::Global);
             }
             return;
@@ -784,9 +947,15 @@ impl<'a> FnAnalysis<'a> {
         let addr = self.address(target);
         for o in &addr {
             match *o {
-                Origin::Local(n) | Origin::Owned(n) => self.add(n, v),
+                Origin::Local(n) | Origin::Owned(n) => {
+                    if holds {
+                        self.outlived(v, n);
+                    }
+                    self.add(n, v)
+                }
                 Origin::Param(k) | Origin::ParamDeep(k) => {
-                    if holds_pointer(&target.ty, &self.program.types) {
+                    if holds {
+                        self.kept(v, k);
                         self.check_leaving(v, Leaving::Caller);
                         if v.contains(&Origin::Fresh) {
                             self.fills.insert(k);
@@ -827,10 +996,11 @@ impl<'a> FnAnalysis<'a> {
 
     /// A call to `id` with arguments of origins `args`: its summary in terms of them, of the value it gives
     /// and of its error.
-    fn apply(&self, id: FnId, args: &[Set], ty: &Ty) -> (Set, Set) {
-        let Some(&i) = self.by_id.get(&id) else { return (Set::from([Origin::Fresh]), Set::new()) };
+    fn apply(&self, id: FnId, args: &[Set], ty: &Ty) -> (Parts, Set) {
+        let Some(&i) = self.by_id.get(&id) else { return (vec![(0, WHOLE, Set::from([Origin::Fresh]))], Set::new()) };
         let Summary { result, error, .. } = &self.summaries[i];
-        (self.in_terms_of(result, args, ty), self.in_terms_of(error, args, ty))
+        let of_error = if let Ty::ErrorUnion { err, .. } = ty.base() { err } else { ty };
+        (result.iter().map(|(off, len, s)| (*off, *len, self.in_terms_of(s, args, ty))).collect(), self.in_terms_of(error, args, of_error))
     }
 
     fn in_terms_of(&self, result: &Set, args: &[Set], ty: &Ty) -> Set {
@@ -856,6 +1026,58 @@ impl<'a> FnAnalysis<'a> {
         out
     }
 
+    /// Whether a whole number is surely an address: one made from a pointer, or that far from one. What is not a
+    /// whole number counts as one, for it is never asked.
+    fn is_address(&mut self, e: &TypedExpr) -> bool {
+        use crate::ast::BinaryOp as B;
+        use TypedExprKind as K;
+        if !e.ty.is_int() {
+            return true;
+        }
+        match &e.kind {
+            K::Cast { expr, .. } if expr.ty.is_int() => self.is_address(expr),
+            K::Cast { expr, .. } => holds_pointer(&expr.ty, &self.program.types),
+            K::Binary { op: B::Add, left, right, .. } => self.is_address(left) != self.is_address(right),
+            K::Binary { op: B::Sub, left, right, .. } => self.is_address(left) && !self.is_address(right),
+            K::Local(name) => {
+                let n = self.local(name);
+                !self.numbers.contains(&n)
+            }
+            _ => false,
+        }
+    }
+
+    /// What `e` may point into, a record's fields kept apart where that is known.
+    fn eval_parts(&mut self, e: &TypedExpr) -> Parts {
+        use TypedExprKind as K;
+        match &e.kind {
+            _ if !holds_pointer(&e.ty, &self.program.types) => {}
+            K::StructLit { fields, .. } => return self.fields(fields),
+            K::Local(name) => {
+                let n = self.local(name);
+                return self.origins[n].clone();
+            }
+            K::Call { .. } | K::InterfaceCall { .. } if !matches!(e.ty.base(), Ty::ErrorUnion { .. }) => return self.call(e).0,
+            K::Try(x) => return self.eval_try(x),
+            // A field of what a call gave.
+            K::Field { base, offset, is_ptr_auto_deref: false } if self.path(e).is_none() => {
+                let end = offset.saturating_add(self.program.types.size_of(&e.ty));
+                let parts = self.eval_parts(base).into_iter().filter(|(off, len, _)| *off < end && *offset < off.saturating_add(*len));
+                return parts.map(|(off, len, s)| if off < *offset { (0, WHOLE, s) } else { (off - offset, len, s) }).collect();
+            }
+            _ => {}
+        }
+        vec![(0, WHOLE, self.eval(e))]
+    }
+
+    /// The error goes to the caller.
+    fn eval_try(&mut self, x: &TypedExpr) -> Parts {
+        let (value, error) = self.eval_result(x);
+        self.result_error.extend(error.iter().copied());
+        self.check_leaving(&error, Leaving::Return);
+        value
+    }
+
     fn eval(&mut self, e: &TypedExpr) -> Set {
         let v = self.eval_kind(e);
         // An address is a pointer, or an integer made from one by a cast (pointer
@@ -870,39 +1092,43 @@ impl<'a> FnAnalysis<'a> {
 
     /// What the value `e` holds when all is well may point into, and what its error may. Of one that is no
     /// result there is no error.
-    fn eval_result(&mut self, e: &TypedExpr) -> (Set, Set) {
+    fn eval_result(&mut self, e: &TypedExpr) -> (Parts, Set) {
         use TypedExprKind as K;
-        let Ty::ErrorUnion { ok, err } = e.ty.base() else { return (self.eval(e), Set::new()) };
+        let Ty::ErrorUnion { ok, err } = e.ty.base() else { return (self.eval_parts(e), Set::new()) };
         let (value, error) = match &e.kind {
-            K::Ok(Some(x)) => (self.eval(x), Set::new()),
-            K::Err(x) => (Set::new(), self.eval(x)),
+            K::Ok(Some(x)) => (self.eval_parts(x), Set::new()),
+            K::Err(x) => (Parts::new(), self.eval(x)),
             K::Call { .. } | K::InterfaceCall { .. } => self.call(e),
             _ => {
                 let v = self.eval(e);
-                (v.clone(), v)
+                (vec![(0, WHOLE, v.clone())], v)
             }
         };
-        let keep = |v: Set, ty: &Ty| if holds_pointer(ty, &self.program.types) { v } else { Set::new() };
-        (keep(value, ok), keep(error, err))
+        let holds = |ty: &Ty| holds_pointer(ty, &self.program.types);
+        (if holds(ok) { value } else { Parts::new() }, if holds(err) { error } else { Set::new() })
     }
 
     /// A call: what it gives, and its error.
-    fn call(&mut self, e: &TypedExpr) -> (Set, Set) {
+    fn call(&mut self, e: &TypedExpr) -> (Parts, Set) {
         match &e.kind {
             TypedExprKind::Call { fn_id, args } => {
                 let a: Vec<Set> = args.iter().map(|x| self.eval(x)).collect();
                 self.fill(*fn_id, &a);
+                self.keep(*fn_id, &a);
                 self.apply(*fn_id, &a, &e.ty)
             }
             TypedExprKind::InterfaceCall { receiver, iface_id, method_idx, args, .. } => {
                 let mut a = vec![self.eval(receiver)];
                 a.extend(args.iter().map(|x| self.eval(x)));
-                let mut out = (Set::new(), Set::new());
+                let mut out = (Parts::new(), Set::new());
                 if let Some(ids) = self.impls.get(&(*iface_id, *method_idx)) {
                     for id in ids {
                         self.fill(*id, &a);
+                        self.keep(*id, &a);
                         let (value, error) = self.apply(*id, &a, &e.ty);
-                        out.0.extend(value);
+                        for (off, len, s) in value {
+                            put(&mut out.0, off, len, &s);
+                        }
                         out.1.extend(error);
                     }
                 }
@@ -916,7 +1142,7 @@ impl<'a> FnAnalysis<'a> {
         use TypedExprKind as K;
         match &e.kind {
             K::BitField { .. } => unreachable!("the checker rewrites bit fields before this check"),
-            K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::TypeInfo(_) | K::Char(_) | K::Null | K::Global(_) | K::FnRef(_)
+            K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::TypeInfo(_) | K::Char(_) | K::Null | K::Left | K::Global(_) | K::FnRef(_)
             | K::ExternRef(_) | K::Ok(None) => Set::new(),
             K::Local(name) => {
                 let n = self.local(name);
@@ -930,13 +1156,7 @@ impl<'a> FnAnalysis<'a> {
                 v.insert(Origin::Fresh);
                 v
             }
-            // The error goes to the caller.
-            K::Try(x) => {
-                let (value, error) = self.eval_result(x);
-                self.result_error.extend(error.iter().copied());
-                self.check_leaving(&error, Leaving::Return);
-                value
-            }
+            K::Try(x) => together(&self.eval_try(x)),
             K::OptWrap(x) | K::OptValue(x) | K::SlicePtr(x) | K::Cast { expr: x, .. } | K::Err(x)
             | K::Ok(Some(x)) | K::MakeInterface { data_ptr: x, .. } => self.eval(x),
             K::Unary { expr, .. } => self.eval(expr),
@@ -948,16 +1168,17 @@ impl<'a> FnAnalysis<'a> {
                 let l = self.eval(left);
                 let r = self.eval(right);
                 use crate::ast::BinaryOp as B;
-                if matches!(op, B::Eq | B::Ne | B::Lt | B::Le | B::Gt | B::Ge | B::And | B::Or) {
+                // (How far an address is from another is a number.)
+                let apart = *op == B::Sub && e.ty.is_int() && self.is_address(left) && self.is_address(right);
+                if apart || matches!(op, B::Eq | B::Ne | B::Lt | B::Le | B::Gt | B::Ge | B::And | B::Or) {
                     Set::new()
                 } else {
                     l.union(&r).copied().collect()
                 }
             }
             K::Call { .. } | K::InterfaceCall { .. } => {
-                let (mut value, error) = self.call(e);
-                value.extend(error);
-                value
+                let (value, error) = self.call(e);
+                together(&value).union(&error).copied().collect()
             }
             K::CallExtern { args, .. } => {
                 args.iter().for_each(|x| {
@@ -983,6 +1204,7 @@ impl<'a> FnAnalysis<'a> {
             // record's address, as its methods do.
             K::Field { base, .. } => match self.path(e) {
                 Some((n, off, len)) => self.read_range(n, off, len),
+                None if holds_pointer(&e.ty, &self.program.types) => together(&self.eval_parts(e)),
                 None => self.eval(base),
             },
             K::Index { base, index } => {
@@ -1003,7 +1225,14 @@ impl<'a> FnAnalysis<'a> {
                 let v = self.eval(p);
                 self.deep(&v, &e.ty)
             }
-            K::AddrOf(lv) => self.address(lv),
+            K::AddrOf(lv) => {
+                // What is written through it is not known.
+                if let K::Local(name) = &lv.kind {
+                    let n = self.local(name);
+                    self.changed |= self.numbers.insert(n);
+                }
+                self.address(lv)
+            }
             // Only a part that can hold an address carries one into the whole: an integer field
             // copied from a parameter does not make the record point at it.
             K::StructLit { fields, .. } | K::UnionLit { payloads: fields, .. } => {
@@ -1025,7 +1254,8 @@ impl<'a> FnAnalysis<'a> {
             }
             K::ArrayRepeat { val, .. } => self.eval(val),
             K::Catch { expr, err_binding, handler } => {
-                let (mut out, error) = self.eval_result(expr);
+                let (value, error) = self.eval_result(expr);
+                let mut out = together(&value);
                 self.scopes.push(Vec::new());
                 if let Some((name, _)) = err_binding.as_deref() {
                     let n = self.declare(name);

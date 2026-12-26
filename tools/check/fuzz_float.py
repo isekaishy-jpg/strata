@@ -37,6 +37,9 @@ COMPARE = {'<': lambda p, q: p < q, '<=': lambda p, q: p <= q, '>': lambda p, q:
            '>=': lambda p, q: p >= q, '==': lambda p, q: p == q, '!=': lambda p, q: p != q}
 
 
+ARITHMETIC = {'+': lambda p, q: worked(lambda x, y: x + y, p, q), '-': lambda p, q: worked(lambda x, y: x - y, p, q), '*': lambda p, q: worked(lambda x, y: x * y, p, q)}
+
+
 def whole(x, how):
     """`x` to a whole number: an infinity, a NaN and a zero are themselves, and a sign stays."""
     if x != x or math.isinf(x) or x == 0.0:
@@ -44,6 +47,11 @@ def whole(x, how):
     y = {'floor': math.floor, 'ceil': math.ceil, 'trunc': math.trunc, 'round_even': round,
          'round': lambda v: math.copysign(math.floor(Fraction(abs(v)) + Fraction(1, 2)), v)}[how](x)
     return math.copysign(float(abs(y)), x) if y == 0 or how == 'round' else float(y)
+
+
+def worked(f, *xs):
+    """`f` of numbers, or the first of them that is a NaN, as SPEC.md has it: Python's own arithmetic may give another."""
+    return next((x for x in xs if x != x), None) or f(*xs)
 
 
 def fused(a, b, c):
@@ -102,7 +110,7 @@ class Gen:
             # One element of arithmetic on arrays, a number perhaps standing for one of them.
             n = r.choice([2, 3, 4, 8])
             at, how = r.randrange(n), r.choice('+-*')
-            f = {'+': lambda x, y: x + y, '-': lambda x, y: x - y, '*': lambda x, y: x * y}[how]
+            f = ARITHMETIC[how]
             (a, fa), (b, fb), (c, fc) = self.expr(t, d - 1), self.expr(t, d - 1), self.expr(t, 0)
             one = r.random() < 0.3
             first = '[' + ', '.join(a if i == at else c for i in range(n)) + ']'
@@ -111,7 +119,7 @@ class Gen:
             return f'({first} {how} {second}){pick}', lambda env: rnd(f(fa(env), fb(env)), t)
         if op == 'fused':
             (a, fa), (b, fb), (c, fc) = (self.expr('f64', d - 1) for _ in range(3))
-            return f'(math.fma({a}, {b}, {c}) as {t})', lambda env: rnd(fused(fa(env), fb(env), fc(env)), t)
+            return f'(math.fma({a}, {b}, {c}) as {t})', lambda env: rnd(worked(fused, fa(env), fb(env), fc(env)), t)
         if op == 'pick':
             # Of two numbers, each compared and each perhaps the answer: the lesser and the greater
             # among them.
@@ -138,9 +146,9 @@ class Gen:
             def div(env, fa=fa, fb=fb):
                 y = fb(env)
                 den = rnd(rnd(y * y, t) + 1.0, t)
-                return rnd(fa(env) / den, t)
+                return rnd(worked(lambda x, y: x / y, fa(env), den), t)
             return f'({a} / ({b} * {b} + (1.0 as {t})))', div
-        f = {'+': lambda x, y: x + y, '-': lambda x, y: x - y, '*': lambda x, y: x * y}[op]
+        f = ARITHMETIC[op]
         def bin(env, fa=fa, fb=fb, f=f):
             x, y = fa(env), fb(env)
             try:
@@ -174,7 +182,7 @@ def statements(g, t, rng):
             if how == 'n':
                 n += 3 if holds else -1
             elif holds:
-                env['s'] = fz(env) if how == '=' else rnd(env['s'] + fz(env) if how == '+' else env['s'] - fz(env), t)
+                env['s'] = fz(env) if how == '=' else rnd(ARITHMETIC[how](env['s'], fz(env)), t)
         return rnd(env['s'] + rnd(float(n), t), t)
     return '\n'.join(lines + [f'    return s + (n as {t})']), run
 
@@ -269,6 +277,8 @@ def compare(stdout, rc, stderr, expected):
             is_nan = ((g >> 23) & 0xFF == 0xFF and g & 0x7FFFFF) if t == 'f32' else ((g >> 52) & 0x7FF == 0x7FF and g & ((1 << 52) - 1))
             if not is_nan:
                 return f'line {line}: got {g} want NaN'
+            if (g >> (31 if t == 'f32' else 63)) & 1 != (math.copysign(1.0, v) < 0):
+                return f'line {line} ({t}): a NaN of the other sign: {g}'
         elif g != bits(v, t):
             return f'line {line} ({t}): got {g} want {bits(v, t)} ({v!r})'
     return None

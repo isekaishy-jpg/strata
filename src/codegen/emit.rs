@@ -360,7 +360,11 @@ fn find_remat(f: &IrFn) -> Vec<Option<Remat>> {
                         changed = true;
                     }
                     Instr::AddImm { dst, src, imm } if defs[dst] == 1 && out[dst].is_none() => {
-                        if let Some(Remat::Frame(slot, off)) = out[src] {
+                        // (Farther from its slot than any slot is long, it is a sum like any other: from the
+                        // frame's base it might not have 32 bits, BUG 711.)
+                        if let Some(Remat::Frame(slot, off)) = out[src]
+                            && (off + imm).unsigned_abs() <= crate::driver::MAX_STORAGE as u64 / 2
+                        {
                             out[dst] = Some(Remat::Frame(slot, off + imm));
                             changed = true;
                         }
@@ -983,7 +987,7 @@ pub(crate) fn instr_def(ins: &Instr) -> Option<VReg> {
         | Instr::MemCopy { .. }
         | Instr::MemZero { .. }
         | Instr::Pos { .. }
-        | Instr::Lanes { .. } | Instr::Below { .. }
+        | Instr::Lanes { .. } | Instr::Below { .. } | Instr::Ended { .. } | Instr::Filled { .. }
         | Instr::WideStore { .. }
         | Instr::Give { .. } => None,
     }
@@ -993,7 +997,7 @@ pub(crate) fn instr_def(ins: &Instr) -> Option<VReg> {
 pub fn for_each_use(ins: &Instr, mut f: impl FnMut(VReg)) {
     match ins {
         // A note of which values belong together is not a use of them.
-        Instr::Lanes { .. } | Instr::Below { .. } => {}
+        Instr::Lanes { .. } | Instr::Below { .. } | Instr::Ended { .. } | Instr::Filled { .. } => {}
         Instr::WideLoad { addr, .. } => f(*addr),
         Instr::WideStore { addr, val, .. } => {
             f(*addr);
@@ -2188,6 +2192,18 @@ fn pad_before(lo: usize, hi: usize, own: &[(usize, usize)], round: &[(usize, usi
     (0..LINE).min_by_key(cost).expect("there is a 0")
 }
 
+/// Say that the code from here is `place`'s. Of several places with no code between them the last wins,
+/// and one the code before is of already is not said again.
+fn mark_place(asm: &mut Asm, place: PosAt) {
+    let (at, (file, line, col, called_from)) = (asm.pos(), place);
+    if asm.line_marks.last().is_some_and(|m| m.0 == at) {
+        asm.line_marks.pop();
+    }
+    if asm.line_marks.last().is_none_or(|m| (m.1, m.2, m.3, m.4) != place) {
+        asm.line_marks.push((at, file, line, col, called_from));
+    }
+}
+
 /// Tidy, in place, the jumps of the function emitted from `start`, moving the code after
 /// each change back and fixing up every position recorded in it: jump targets, jump-table
 /// entries, relocations and calls to other functions. The code holds no other references to
@@ -2566,7 +2582,9 @@ fn fold_addresses(f: &IrFn, uses: &[usize], locs: &[Loc], made: &[Made], framed:
                 }
                 _ => None,
             };
-            let mem = mem.and_then(|(m, shifted)| Some((Mem { disp: m.disp.checked_add(more)?, ..m }, shifted)));
+            // All of what is there is reached by it, a row's second half among it.
+            let reaches = |disp: &i32| disp.checked_add(crate::ir::WIDEST as i32).is_some();
+            let mem = mem.and_then(|(m, shifted)| Some((Mem { disp: m.disp.checked_add(more).filter(reaches)?, ..m }, shifted)));
             // What is read by the instruction it is for is read after that has begun, which may by then
             // have written what the address is made of: only the address itself is kept from it. So may
             // a store that has to make its value first (BUG 487).
@@ -2705,14 +2723,10 @@ fn emit_body(
 
         // The block's code belongs to the statement it starts in, when that is not the one the
         // marks already say (see `starts_in`).
-        if let Some((file, line, col, called_from)) = starts_in[idx]
+        if let Some(place) = starts_in[idx]
             && written_at != starts_in[idx]
         {
-            let at = asm.pos();
-            if asm.line_marks.last().is_some_and(|m| m.0 == at) {
-                asm.line_marks.pop();
-            }
-            asm.line_marks.push((at, file, line, col, called_from));
+            mark_place(asm, place);
             written_at = starts_in[idx];
         }
 
@@ -2726,13 +2740,8 @@ fn emit_body(
             if folded.skip.contains(&(idx, k)) || written == Some(k) {
                 continue;
             }
-            // A statement starts here. Of several with no code between them, the last wins.
             if let Instr::Pos { file, line, col, called_from } = *ins {
-                let at = asm.pos();
-                if asm.line_marks.last().is_some_and(|m| m.0 == at) {
-                    asm.line_marks.pop();
-                }
-                asm.line_marks.push((at, file, line, col, called_from));
+                mark_place(asm, (file, line, col, called_from));
                 written_at = Some((file, line, col, called_from));
                 continue;
             }
@@ -2758,14 +2767,15 @@ fn emit_body(
             // Its register is read by nothing between: what it held was last wanted by these two, which
             // read before either is written. (Of a high half that nothing reads it may be the register
             // too: then the two are worked out apart.)
-            asm.low_half = match crate::joined::low_half(&bb.instrs, k).map(|v| locs[v]) {
+            let low_half = crate::joined::low_half(&bb.instrs, k);
+            asm.low_half = match low_half.map(|(_, v)| locs[v]) {
                 Some(Loc::Reg(r)) if !instr_def(ins).is_some_and(|d| matches!(locs[d], Loc::Reg(h) if h == r)) => Some(r),
                 _ => None,
             };
             asm.answered = crate::flags::answered(&bb.instrs, k);
             let low = asm.low_half.map_or(0, regalloc::general);
             if low != 0 {
-                written = Some(k + 1);
+                written = low_half.map(|(at, _)| at);
             }
             emit_instr(
                 asm,
@@ -2920,7 +2930,7 @@ fn emit_body(
                             kind: RelocKind::CallExtern(*extern_id),
                         });
                     }
-                    TailTarget::Indirect(_) => asm.jmp_r(to),
+                    TailTarget::Indirect(_) => asm.jmp_away_r(to),
                 }
             }
         }
@@ -3132,7 +3142,7 @@ fn emit_math(asm: &mut Asm, op: MathOp, [a, b, c]: [Loc; 3], dst: Loc, ty: IrTy)
             finish(asm, dst, Reg::Rax);
         }
         MathOp::AddOver | MathOp::SubOver | MathOp::MulOver | MathOp::MulOverUnsigned => unreachable!("a question is answered by the flags"),
-        MathOp::Holds(_) | MathOp::Extend | MathOp::Flip | MathOp::Up | MathOp::Down | MathOp::UpBy(_) | MathOp::DownBy(_)
+        MathOp::Holds(_) | MathOp::Extend | MathOp::Flip | MathOp::Turned | MathOp::Up | MathOp::Down | MathOp::UpBy(_) | MathOp::DownBy(_)
         | MathOp::Whole | MathOp::Pick(_) | MathOp::Sides(_) | MathOp::Word | MathOp::Join | MathOp::Spread(..) | MathOp::Widen | MathOp::Negate | MathOp::Item(_) | MathOp::Put(_) | MathOp::Half(_) => unreachable!("a row's, worked by `WideMath`"),
         MathOp::AndNot => {
             let t = result_reg(dst);
@@ -3515,6 +3525,23 @@ fn emit_wide(asm: &mut Asm, folded_mem: Option<Mem>, ins: &Instr, vreg_locs: &[L
                 (false, false) => &vex::VMOVDDUP,
             };
             asm.vex(v, ymm, t as u8, 0, x, None);
+            write_lanes(asm, vreg_locs[dst], t, ymm);
+        }
+        Instr::WideMath { dst, op: MathOp::Turned, args: [src, ..], ty: ty @ IrTy::Wide { of, n } } => {
+            let ymm = ty.ymm();
+            let t = result_xmm(vreg_locs[dst]);
+            let x = lanes_operand(vreg_locs[src]);
+            match (of.bytes(), n) {
+                (4, 2) => asm.vex(&vex::VPERMILPS, false, t as u8, 0, x, Some(0b0000_0001)),
+                (4, _) => {
+                    asm.vex(&vex::VPERMILPS, ymm, t as u8, 0, x, Some(0b0001_1011));
+                    if ymm {
+                        asm.vex(&vex::VPERMPD, true, t as u8, 0, t.into(), Some(0b0100_1110));
+                    }
+                }
+                (_, 2) => asm.vex(&vex::VPERMILPD, false, t as u8, 0, x, Some(0b01)),
+                _ => asm.vex(&vex::VPERMPD, true, t as u8, 0, x, Some(0b0001_1011)),
+            }
             write_lanes(asm, vreg_locs[dst], t, ymm);
         }
         Instr::WideMath { dst, op, args, ty } if ty.single().is_some() => emit_wide_math(asm, dst, op, args, ty, vreg_locs),
@@ -4168,7 +4195,7 @@ fn emit_instr(
         // Recorded by the caller as a line mark; it has no code.
         Instr::Pos { .. } => {}
         // Taken out by `crate::wide`; it has no code.
-        Instr::Lanes { .. } | Instr::Below { .. } => {}
+        Instr::Lanes { .. } | Instr::Below { .. } | Instr::Ended { .. } | Instr::Filled { .. } => {}
         Instr::WideLoad { .. } | Instr::WideStore { .. } | Instr::WideOp { .. } | Instr::WideMath { .. } | Instr::Splat { .. } | Instr::Shuffle { .. } | Instr::WideSelect { .. } | Instr::WideMask { .. } => {
             emit_wide(asm, folded_mem, ins, vreg_locs, vreg_types)
         }
@@ -5247,7 +5274,7 @@ fn emit_instr(
             emit_instr(asm, None, &Instr::Copy { dst: *dst, src: args[0] }, slot_disps, vreg_locs, made, vreg_types, externs, thread_locals, relocs, internal_calls);
         }
         Instr::Intrinsic { op: Intrinsic::Fault, .. } => unreachable!("a fault is made only for the compile-time interpreter"),
-        Instr::Intrinsic { op: Intrinsic::DebugBuild, .. } => unreachable!("`debug_build()` is lowered to a constant"),
+        Instr::Intrinsic { op: Intrinsic::DebugBuild | Intrinsic::Checked, .. } => unreachable!("answered when lowered"),
     }
 }
 

@@ -1,0 +1,514 @@
+//! VCDIFF (RFC 3284), the patches that `xdelta3` makes and reads, and browsers, updaters and games with it.
+//!
+//!     let patch = vcdiff.make(old, new, vcdiff.Settings { }, alloc)
+//!     let back = try vcdiff.apply(old, patch.slice(), 1 << 30, alloc)         // new, at most 1 GB
+//!
+//! A patch only says what to take from where and is not packed any further; put it through `zstd` or `gzip`, or into a `zip`.
+//! What `xdelta3` packs with LZMA, as it does unless told not to, is read. Its two older ways (`-S djw` and `-S fgk`) and codes
+//! of one's own are `Unsupported`; nobody uses them.
+//!
+//! It is here to speak with others. For your own updates `zstd.after` is smaller, and for programs `patch.bsdiff`.
+
+use std.math
+use std.mem
+use std.vec
+use kit.compress.base.find
+use kit.compress.base.stream
+use kit.compress.format
+use kit.compress.xz
+use kit.compress.zlib
+
+let MARK = "\xD6\xC3\xC4\x00"
+// So much of the new version is one window. `xdelta3` takes no more than twice that.
+let WINDOW = 8 << 20
+
+// What the bits of the first byte of the file, of a window and of its parts mean.
+let PACKED: u8 = 1
+let CODES: u8 = 2
+let NOTE: u8 = 4
+let FROM_OLD: u8 = 1
+let FROM_NEW: u8 = 2
+let SUM: u8 = 4
+
+// ---------------------------------------------------------------------------
+// The code: two things to do in one byte
+
+type Do: u8 = | Nothing | Add | Run | Copy
+// `size` 0 if it follows by itself. `mode` is how the address of a copy is written.
+type Half = { what: Do = Do.Nothing, size: u8 = 0, mode: u8 = 0 }
+type Code = { first: Half = Half { }, then: Half = Half { } }
+
+fn codes_of() -> [256]Code {
+    var t = [Code { }; 256]
+    t[0].first.what = Do.Run
+    var i = 1
+    loop size in 0..18 {
+        t[i].first = Half { what: Do.Add, size: size as u8 }
+        i += 1
+    }
+    loop mode in 0..9 {
+        loop k in 0..16 {
+            t[i].first = Half { what: Do.Copy, size: (if k == 0 { 0 } else { k + 3 }) as u8, mode: mode as u8 }
+            i += 1
+        }
+    }
+    loop mode in 0..9 {
+        loop add in 1..5 {
+            loop size in 4..(if mode < 6 { 7 } else { 5 }) {
+                t[i] = Code { first: Half { what: Do.Add, size: add as u8 }, then: Half { what: Do.Copy, size: size as u8, mode: mode as u8 } }
+                i += 1
+            }
+        }
+    }
+    loop mode in 0..9 {
+        t[i] = Code { first: Half { what: Do.Copy, size: 4, mode: mode as u8 }, then: Half { what: Do.Add, size: 1 } }
+        i += 1
+    }
+    assert(i == 256)
+    return t
+}
+let TABLE = codes_of()
+
+// The last four addresses, and the last with each of 768 remainders.
+type Near = { four: [4]i64, next: i64, same: [768]i64 }
+fn Near.clear(n: *Near) { n.* = Near { four: [0; 4], next: 0, same: [0; 768] } }
+fn Near.keep(n: *Near, at: i64) {
+    n.four[n.next] = at
+    n.next = (n.next + 1) & 3
+    n.same[at % 768] = at
+}
+
+// ---------------------------------------------------------------------------
+// Making
+
+up type Settings = {
+    /// How to look for what is the same.
+    find: find.How = find.Chained,
+    /// Four bytes for each 8 MB by which `apply` and `xdelta3` see that the old version was the right one. A reader that keeps
+    /// to the letter of RFC 3284, which has none, may refuse them.
+    checksum: bool = true,
+}
+
+// Seven bits at a time, the highest first.
+fn put(out: *vec.Vec[u8], x: i64) {
+    var shift = 63
+    loop shift > 0 && x >> shift == 0 { shift -= 7 }
+    loop shift > 0 {
+        out.push((x >> shift) as u8 | 128)
+        shift -= 7
+    }
+    out.push(x as u8 & 127)
+}
+fn long(x: i64) -> i64 {
+    var n = 1
+    loop n < 9 && x >> (7 * n) != 0 { n += 1 }
+    return n
+}
+
+type Parts = { data: vec.Vec[u8], what: vec.Vec[u8], where: vec.Vec[u8], near: Near }
+
+// The way that takes the fewest bytes for the address `at`, seen from `here`. Written by whoever has it.
+fn Parts.address(p: *Parts, at: i64, here: i64) -> i64 {
+    var (mode, value) = (0, at)
+    if here - at < value {
+        mode = 1
+        value = here - at
+    }
+    loop i in 0..4 {
+        let more = at - p.near.four[i]
+        if more < 0 || more >= value { continue }
+        mode = 2 + i
+        value = more
+    }
+    let slot = at % 768
+    if p.near.same[slot] == at && long(value) > 1 {
+        mode = 6 + slot / 256
+        p.where.push(slot as u8)
+    } else {
+        put(&p.where, value)
+    }
+    p.near.keep(at)
+    return mode
+}
+
+fn Parts.step(p: *Parts, plain: []u8, len: i64, at: i64, here: i64) {
+    p.data.extend(plain)
+    let n = plain.len
+    if len == 0 {
+        if n > 17 || n == 0 { p.what.push(1) } else { p.what.push((1 + n) as u8) }
+        if n > 17 || n == 0 { put(&p.what, n) }
+        return
+    }
+    let mode = p.address(at, here + n)
+    // Both in one byte.
+    if n > 0 && n < 5 && len >= 4 && len < (if mode < 6 { 7 } else { 5 }) {
+        p.what.push((if mode < 6 { 163 + mode * 12 + (n - 1) * 3 + len - 4 } else { 235 + (mode - 6) * 4 + n - 1 }) as u8)
+        return
+    }
+    if n > 0 {
+        p.what.push((if n < 18 { 1 + n } else { 1 }) as u8)
+        if n > 17 { put(&p.what, n) }
+    }
+    let alone = len >= 4 && len < 19
+    p.what.push((19 + mode * 16 + (if alone { len - 3 } else { 0 })) as u8)
+    if !alone { put(&p.what, len) }
+}
+
+/// What makes `new` out of `old`, each 4 GB at the most. It takes nine times the size of `old` in memory.
+up fn make(old: []u8, new: []u8, s: Settings, alloc: mem.Allocator) -> vec.Vec[u8] {
+    assert(old.len < 1 << 32 && new.len < 1 << 32)
+    var out = vec.Vec.new[u8](alloc)
+    out.extend(^MARK[..])
+    out.push(0)
+    // The old version, and behind it one window of the new after the other.
+    let room = math.min(WINDOW, new.len)
+    var both = vec.Vec.with_capacity[u8](alloc, old.len + room)
+    defer both.free()
+    both.extend(old)
+    var seen = find.Find.new(s.find, find.Rules { least: 4, window: 1 << 40 }, old.len + room, alloc)
+    defer seen.free()
+    seen.see(old)
+    var steps = vec.Vec.new[find.Step](alloc)
+    defer steps.free()
+    let near = Near { four: [0; 4], next: 0, same: [0; 768] }
+    var p = Parts { data: vec.Vec.new[u8](alloc), what: vec.Vec.new[u8](alloc), where: vec.Vec.new[u8](alloc), near }
+    defer p.data.free()
+    defer p.what.free()
+    defer p.where.free()
+    var from = 0
+    loop from < new.len {
+        let part = new[from..math.min(from + WINDOW, new.len)]
+        from += part.len
+        both.truncate(old.len)
+        both.extend(part)
+        steps.clear()
+        // The last window may have what was seen; the others go on from a copy.
+        if from == new.len {
+            seen.steps(both.slice(), 0, old.len, both.len, &steps)
+        } else {
+            var f = seen.copy(alloc)
+            f.steps(both.slice(), 0, old.len, both.len, &steps)
+            f.free()
+        }
+        p.data.clear()
+        p.what.clear()
+        p.where.clear()
+        p.near.clear()
+        var at = old.len
+        loop t in steps.slice() {
+            let (plain, len) = (t.plain as i64, t.len as i64)
+            if plain + len > 0 { p.step(both.slice()[at..at + plain], len, at + plain - t.far as i64, at) }
+            at += plain + len
+        }
+        out.push((if old.len > 0 { FROM_OLD } else { 0 }) | (if s.checksum { SUM } else { 0 }))
+        if old.len > 0 {
+            put(&out, old.len)
+            put(&out, 0)
+        }
+        let (a, b, c) = (p.data.len, p.what.len, p.where.len)
+        put(&out, long(part.len) + 1 + long(a) + long(b) + long(c) + (if s.checksum { 4 } else { 0 }) + a + b + c)
+        put(&out, part.len)
+        out.push(0)
+        put(&out, a)
+        put(&out, b)
+        put(&out, c)
+        if s.checksum {
+            let sum = zlib.adler32(part)
+            loop i in 0..4 { out.push((sum >> (24 - 8 * i) as u32) as u8) }
+        }
+        out.extend(p.data.slice())
+        out.extend(p.what.slice())
+        out.extend(p.where.slice())
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Applying
+
+type In = { data: []u8, at: i64 = 0 }
+fn In.byte(z: *In) -> u8 ! format.Err {
+    if z.at == z.data.len { return err(format.Err.Truncated) }
+    z.at += 1
+    return ok(z.data[z.at - 1])
+}
+fn In.number(z: *In) -> i64 ! format.Err {
+    var x = 0
+    // Nothing here is as large as 2^49, so sums of a few are numbers still.
+    loop _ in 0..7 {
+        let b = try z.byte()
+        x = x << 7 | (b & 127) as i64
+        if b < 128 { return ok(x) }
+    }
+    return err(format.Err.Corrupt)
+}
+fn In.bytes(z: *In, n: i64) -> []u8 ! format.Err {
+    if n > z.data.len - z.at { return err(format.Err.Truncated) }
+    z.at += n
+    return ok(z.data[z.at - n..z.at])
+}
+
+// One window's head, and its three parts as they are in the patch.
+type Window = { from: u8, seg: i64, pos: i64, len: i64, packed: u8, sum: ?u32, part: [3][]u8 }
+
+fn In.window(z: *In) -> Window ! format.Err {
+    let how = try z.byte()
+    if how > 7 || (how & 3) == 3 { return err(format.Err.Corrupt) }
+    let seg = if (how & 3) != 0 { try z.number() } else { 0 }
+    let pos = if (how & 3) != 0 { try z.number() } else { 0 }
+    let all = try z.number()
+    let begin = z.at
+    let len = try z.number()
+    let packed = try z.byte()
+    if packed > 7 { return err(format.Err.Corrupt) }
+    let (a, b, c) = (try z.number(), try z.number(), try z.number())
+    var sum: ?u32 = null
+    if (how & SUM) != 0 {
+        let s = try z.bytes(4)
+        sum = s[0] as u32 << 24 | s[1] as u32 << 16 | s[2] as u32 << 8 | s[3] as u32
+    }
+    let parts: [3][]u8 = [try z.bytes(a), try z.bytes(b), try z.bytes(c)]
+    if z.at - begin != all { return err(format.Err.Corrupt) }
+    return ok(Window { from: how & 3, seg, pos, len, packed, sum, part: parts })
+}
+
+// Everything before the first window. Gives how its parts are packed: 0 or 2, LZMA.
+fn In.head(z: *In) -> u8 ! format.Err {
+    let known = math.min(z.data.len, 3)
+    if (z.data[0..known] as str) != MARK[0..known] { return err(format.Err.NotThis) }
+    let _ = try z.bytes(3)
+    // Google's own kind has an S here.
+    if try z.byte() != 0 { return err(format.Err.Unsupported) }
+    let how = try z.byte()
+    if how > 7 { return err(format.Err.Corrupt) }
+    let packer = if (how & PACKED) != 0 { try z.byte() } else { 0 }
+    if (how & CODES) != 0 || (packer != 0 && packer != 2) { return err(format.Err.Unsupported) }
+    if (how & NOTE) != 0 {
+        let n = try z.number()
+        let _ = try z.bytes(n)
+    }
+    return ok(packer)
+}
+
+// The parts of one kind of all windows are one `.xz` that has no end: each window has as much of it as its part needs.
+type Joined = { packed: vec.Vec[u8], open: vec.Vec[u8], size: i64 = 0, at: i64 = 0 }
+
+fn Joined.unpack(j: *Joined, most: i64, alloc: mem.Allocator) -> void ! format.Err {
+    if j.size == 0 { return ok() }
+    if j.size > most { return err(format.Err.Corrupt) }
+    var from = stream.Bytes { data: j.packed.slice() }
+    var r = try xz.Reader.new(&from, xz.Reading { window: 1 << 30 }, alloc)
+    defer r.free()
+    loop j.open.len < j.size {
+        j.open.try_reserve(math.min(j.size - j.open.len, 1 << 16)) catch { return err(format.Err.NoMemory) }
+        let n = r.read_some(j.open.ptr[j.open.len..math.min(j.open.cap, j.size)]) catch {
+            let why = r.why()
+            return err(if why == null { format.Err.Corrupt } else { why })
+        }
+        if n == 0 { return err(format.Err.Corrupt) }
+        j.open.len += n
+    }
+    return ok()
+}
+
+fn Window.fill(w: *Window, seg: []u8, out: ^u8) -> void ! format.Err {
+    var data = In { data: w.part[0] }
+    var what = In { data: w.part[1] }
+    var where = In { data: w.part[2] }
+    var near = Near { four: [0; 4], next: 0, same: [0; 768] }
+    var at = 0
+    loop what.at < what.data.len {
+        let code = &TABLE[try what.byte() as i64]
+        let halves = [code.first, code.then]
+        loop half in halves[..] {
+            if half.what == Do.Nothing { continue }
+            let n = if half.size == 0 { try what.number() } else { half.size as i64 }
+            if n > w.len - at { return err(format.Err.Corrupt) }
+            if half.what == Do.Add {
+                let some = try data.bytes(n)
+                mem.copy_bytes(^out[at], some.ptr, n)
+                at += n
+                continue
+            }
+            if half.what == Do.Run {
+                let b = try data.byte()
+                loop i in 0..n { out[at + i] = b }
+                at += n
+                continue
+            }
+            let here = seg.len + at
+            let mode = half.mode as i64
+            let from = if mode == 0 { try where.number() }
+                else if mode == 1 { here - try where.number() }
+                else if mode < 6 { near.four[mode - 2] + try where.number() }
+                else { near.same[(mode - 6) * 256 + try where.byte() as i64] }
+            if from < 0 || from >= here { return err(format.Err.Corrupt) }
+            near.keep(from)
+            // From the old version, and from there on into what is new, if it is so long.
+            let first = math.clamp(seg.len - from, 0, n)
+            if first > 0 { mem.copy_bytes(^out[at], ^seg.ptr[from], first) }
+            let back = here - from
+            loop i in first..n { out[at + i] = out[at + i - back] }
+            at += n
+        }
+    }
+    if at != w.len || data.at != data.data.len || where.at != where.data.len { return err(format.Err.Corrupt) }
+    return ok()
+}
+
+/// How long the new version will be. It goes over the whole patch, but unpacks nothing.
+up fn size(patch: []u8) -> ?i64 {
+    var z = In { data: patch }
+    let _ = z.head() catch { return null }
+    var n = 0
+    loop z.at < patch.len {
+        let w = z.window() catch { return null }
+        if w.len > (1 << 60) - n { return null }
+        n += w.len
+    }
+    return n
+}
+
+/// The new version, at most `most` bytes, out of the old one. With another old one it is `Mismatch`, if the patch has
+/// checksums.
+up fn apply(old: []u8, patch: []u8, most: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    var z = In { data: patch }
+    let packer = try z.head()
+    let first = z.at
+    var joined: [3]Joined = [Joined { packed: vec.Vec.new[u8](alloc), open: vec.Vec.new[u8](alloc) }; 3]
+    defer loop i in 0..3 {
+        joined[i].packed.free()
+        joined[i].open.free()
+    }
+    // Once over all of it for its length and for what is packed.
+    var len = 0
+    loop z.at < patch.len {
+        let w = try z.window()
+        if w.len > most - len { return err(format.Err.TooLarge) }
+        len += w.len
+        loop i in 0..3 {
+            if (w.packed >> i as u8 & 1) == 0 { continue }
+            if packer == 0 { return err(format.Err.Corrupt) }
+            var p = In { data: w.part[i] }
+            joined[i].size += math.min(try p.number(), 1 << 40)
+            joined[i].packed.extend(p.data[p.at..])
+        }
+    }
+    // Nothing that is worth writing needs more than this to say it.
+    loop i in 0..3 { try joined[i].unpack(8 * len + 1024, alloc) }
+    var out = vec.Vec.new[u8](alloc)
+    errdefer out.free()
+    out.try_reserve(len) catch { return err(format.Err.NoMemory) }
+    z.at = first
+    loop z.at < patch.len {
+        var w = try z.window()
+        loop i in 0..3 {
+            if (w.packed >> i as u8 & 1) == 0 { continue }
+            var p = In { data: w.part[i] }
+            let n = try p.number()
+            let j = &joined[i]
+            if n > j.open.len - j.at { return err(format.Err.Corrupt) }
+            w.part[i] = j.open.slice()[j.at..j.at + n]
+            j.at += n
+        }
+        let from = if w.from == FROM_NEW { out.slice() } else { old }
+        // More than there is: the old version is another.
+        if w.seg > from.len || w.pos > from.len - w.seg {
+            return err(if w.from == FROM_NEW { format.Err.Corrupt } else { format.Err.Mismatch })
+        }
+        try w.fill(from[w.pos..w.pos + w.seg], ^out.ptr[out.len])
+        let sum = w.sum
+        if sum != null && zlib.adler32(out.ptr[out.len..out.len + w.len]) != sum { return err(format.Err.Mismatch) }
+        out.len += w.len
+    }
+    return ok(out)
+}
+
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use kit.compress.base.prove
+
+test fn refuses(old: []u8, patch: []u8, most: i64, why: format.Err) -> bool {
+    var x = apply(old, patch, most, &testing.alloc) catch |e| { return e == why }
+    x.free()
+    return false
+}
+test fn comes_back(old: []u8, new: []u8, s: Settings, most: i64) -> void ! format.Err {
+    let a = &testing.alloc
+    var patch = make(old, new, s, a)
+    defer patch.free()
+    assert(patch.len <= most)
+    let says = size(patch.slice())
+    assert(says != null && says == new.len)
+    var back = try apply(old, patch.slice(), new.len, a)
+    defer back.free()
+    assert((back.slice() as str) == (new as str))
+    return ok()
+}
+
+test "a version changed here and there comes back, and is a small patch" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    loop k, some in prove.samples(60000, &arena)[..] {
+        let old = some.data
+        var new = vec.Vec.new[u8](&arena)
+        new.extend(old[40000..50000])
+        new.extend(old[0..20000])
+        new.extend("something new")
+        new.extend(old[20100..60000])
+        loop i in 0..30 { new.ptr[10000 + i * 1000] = new.ptr[10000 + i * 1000] +% 4 }
+        try comes_back(old, new.slice(), Settings { }, 600)
+        try comes_back(old, new.slice(), Settings { find: find.Quick, checksum: false }, 9000)
+        // Without anything to begin with, all the same.
+        try comes_back("", new.slice(), Settings { }, 71000)
+    }
+}
+
+test "from nothing, to nothing, and to the same; and more than one window" {
+    let one = ^"some text that is there"[..]
+    loop s in [Settings { }, Settings { checksum: false }][..] {
+        try comes_back("", "", s, 5)
+        try comes_back("", one, s, 60)
+        try comes_back(one, "", s, 5)
+        try comes_back(one, one, s, 30)
+        try comes_back("a", "b", s, 30)
+    }
+    let a = &testing.alloc
+    var big = vec.Vec.new[u8](a)
+    defer big.free()
+    loop i in 0..WINDOW / 4 + 5000 { loop k in 0..4 { big.push((i *% 2654435 >> (8 * k)) as u8) } }
+    try comes_back(big.slice()[0..50000], big.slice(), Settings { find: find.Quick }, big.len)
+}
+
+test "the example of RFC 3284, with its run and its copy that goes on into what it writes" {
+    // From "abcdefghijklmnop": copy 4 from 0, add "wxyz", copy 4 from 4, copy 12 from 24, run of 4 "z".
+    let patch = "\xD6\xC3\xC4\x00\x00\x01\x10\x00\x13\x1C\x00\x05\x06\x03wxyzz\x14\x05\x14\x1C\x00\x04\x00\x04\x18"
+    var out = try apply("abcdefghijklmnop", ^patch[..], 28, &testing.alloc)
+    defer out.free()
+    assert((out.slice() as str) == "abcdwxyzefghefghefghefghzzzz")
+}
+
+test "what cannot be read says why" {
+    let a = &testing.alloc
+    let old = ^"one text, and then another"[..]
+    let new = ^"one text, or then another one"[..]
+    var patch = make(old, new, Settings { }, a)
+    defer patch.free()
+    let p = patch.slice()
+    assert(refuses(old, p, 28, format.Err.TooLarge))
+    assert(refuses(old, "PK more of what is not known", 28, format.Err.NotThis))
+    assert(refuses(old, "\xD6\xC3\xC4S\x00", 28, format.Err.Unsupported))
+    assert(refuses(old, "\xD6\xC3\xC4\x00\x01\x01", 28, format.Err.Unsupported))
+    assert(refuses("two text, and then another", p, 100, format.Err.Mismatch))
+    assert(refuses("short", p, 100, format.Err.Mismatch))
+    loop n in 0..p.len { if n != 5 { assert(refuses(old, p[0..n], 100, format.Err.Truncated)) } }
+    loop i in 0..p.len {
+        loop change in [1 as u8, 0x55, 128][..] {
+            p[i] ^= change
+            defer p[i] ^= change
+            var x = apply(old, p, 1000, a) catch { continue }
+            x.free()
+        }
+    }
+}

@@ -14,23 +14,19 @@
 use super::interp;
 use super::value::Value;
 use crate::module::{ModuleId, ProgramModules, content_hash};
+use crate::project::fresh::{self, DAY, KEPT_FOR};
 use crate::types::{Ty, TypeTable};
 use crate::quick::BTreeMap;
 use std::fmt::Write;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, SystemTime};
 
 /// The steps after which a kept result is looked for: a sixth of a millisecond's work, about twice
 /// what looking costs.
 pub const LOOK_AFTER: u64 = 50_000;
 /// The steps a value takes for its result to be kept: writing one is most of a millisecond, once.
 pub const KEEP_AFTER: u64 = 500_000;
-
-/// How long a result nothing asks for is kept, and how often the folder is looked through.
-const KEPT_FOR: Duration = Duration::from_secs(14 * 24 * 60 * 60);
-const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
 const HEADER: &[u8] = b"strata-kept 1\n";
 
@@ -148,7 +144,7 @@ impl Kept {
         // Used now, as far as the cleaning of the folder is concerned; once a day is enough.
         let aged = std::fs::metadata(&path).and_then(|m| m.modified()).is_ok_and(|at| at.elapsed().is_ok_and(|t| t > DAY));
         if aged {
-            let _ = std::fs::File::options().append(true).open(&path).and_then(|f| f.set_modified(SystemTime::now()));
+            fresh::mark_used(&path);
         }
         Some(value)
     }
@@ -162,7 +158,7 @@ impl Kept {
         if std::fs::create_dir_all(&self.folder).is_err() {
             return;
         }
-        crate::project::fresh::prune(&self.folder, KEPT_FOR, DAY);
+        fresh::prune(&self.folder, KEPT_FOR, DAY);
         // Written beside it and moved into place, so another build never sees half of one.
         let part = self.folder.join(format!("{key:016x}.{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
         if std::fs::write(&part, bytes).is_err() || std::fs::rename(&part, self.file(key)).is_err() {

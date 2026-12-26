@@ -809,9 +809,21 @@ Slowdowns found against Strata 1.8.0, from 2026-12-18: in the compiler and its t
 
   A search over in a turn or two costs 0.2 to 0.6 ns more, which is what asking first takes: `starts_with` of 12 bytes 4.6 and 5.1. A loop that goes on from where another came to is left, since it has little to do: opened as well, `==` of 12 bytes took 3.3 for 2.7. The examples together are 0.55% larger by the first two and 0.59% by the third.
 
-- [ ] **167.** **A loop over a slice of records or choices copies each item to the frame and waits to read it back** where the item holds arrays: `loop s in shapes[..] { t += match s { Ball(c, r) => math.norm(P - c) - r, .. } }`, 36 bytes an item, takes 10.2 ns where `match shapes[i]` with the same arms takes 1.8; a record of 36 bytes, `math.dot(s.at - P, s.half) - s.r`, 9.3 by item and 1.5 by index, and 11.9 taken apart by a pattern first. The copy is written 16, 16 and 4 bytes at a time and an array in it is read 16 bytes from 4 on, across two of those writes, which cannot be handed on from them, so the read waits until they have landed. With two `f32` for what the arrays hold there is nothing to see (1.0 and 1.1). The same in 1.10.0. Entry 45 read an item where it lies for other bodies.
+- [x] **167.** **A loop over a slice of records or choices copies each item to the frame and waits to read it back** where the item holds arrays: `loop s in shapes[..] { t += match s { Ball(c, r) => math.norm(P - c) - r, .. } }`, 36 bytes an item, takes 10.2 ns where `match shapes[i]` with the same arms takes 1.8; a record of 36 bytes, `math.dot(s.at - P, s.half) - s.r`, 9.3 by item and 1.5 by index, and 11.9 taken apart by a pattern first. The copy is written 16, 16 and 4 bytes at a time and an array in it is read 16 bytes from 4 on, across two of those writes, which cannot be handed on from them, so the read waits until they have landed. With two `f32` for what the arrays hold there is nothing to see (1.0 and 1.1). The same in 1.10.0. Entry 45 read an item where it lies for other bodies.
   - *Note:* found 2026-12-23, looking for what the newer parts of the language cost together (i5-9600K, 4,096 items).
   - *Note:* 2026-12-23. It is not the loop: `let s = xs[i]`, the record given by value and a record given back cost the same 9.1 to 10.6 ns, where by index or by address is 1.56. The pass that splits a record into registers (`src/opt.rs`) wants each load and store at a multiple of its own length, so a `[4]f32` at byte 20 leaves the whole record in the frame; with both arrays first in the record every spelling takes 1.6. Tried on a copy of the source, a row asked only to lie at a multiple of its number's length: every spelling 1.5 to 1.6, the choice by item 10.2 to 1.8, 108 examples the same size, six test files passing in both builds. Not cured by it: a record over 64 bytes, which the pass does not take (84 bytes: 9.6 by item, 2.1 by index), and `let Rec { at, r, half } = s`, 12.1. Not in the compiler yet.
+  - *Done:* 2026-12-24, M449: what is copied and only read is read where it lies (`src/lie.rs`), and a row need only lie at a multiple of its number's length to be split off. ns an item, before and after (i5-9600K, 1,000 items):
+
+  | | before | after | by number |
+  |---|---|---|---|
+  | 36 bytes, `loop x in xs` or `let x = xs[i]` | 9.5 | 1.4 | 1.4 |
+  | 96 bytes, by item | 2.6 | 1.9 | 1.9 |
+  | 96 bytes, by `let` | 10.1 | 1.9 | 1.9 |
+  | 96 bytes, given by value to a function that is inlined | 11.7 | 1.9 | 1.9 |
+  | a choice of 36 bytes, `match` on the item | 9.5 | 1.6 | 1.6 |
+  | 256 bytes, by item | 5.4 | 1.5 | 1.0 to 1.4 |
+
+  112 examples together 29,199,872 bytes before and 28,898,816 after, 1.0% less. A record given by value to a function that is not inlined is still copied.
 
 - [x] **168.** **`kit.audio` takes ten times as long as it needs to make a mono sound stereo**: `apply_mono_in_f32` (`kit/audio/channels.str`) looks up each output channel's place in the map again for every frame, 6.1 ns a frame, where a plain loop that writes both sides and applies the volume as well takes 0.60. It is most of what a mono voice that is neither pitched nor placed costs: 373 µs for a second of sound at 48 kHz, and 66 for a stereo one, which has twice the data.
   - *Note:* found 2026-12-23, surveying the kit (i5-9600K, 256 voices of 480 frames a block, release). What the map says is the same for every frame, so it can be asked once before the loop, with a loop of its own for two channels. To be done with the kit's rework.
@@ -827,4 +839,74 @@ Slowdowns found against Strata 1.8.0, from 2026-12-18: in the compiler and its t
   - *Note:* found 2026-12-23, building `row_to_db` in `kit.audio.units` (i5-9600K, release): a logarithm of a row took 2.8 ns an item with it, and takes 0.57 arranged so that only what lies in memory is read so. No instruction is needed at all: the register is the same, seen as another kind. Either the load after the store is seen for what it is, or `math` says it for rows too.
 
 - [ ] **172.** **One call that takes a local's address keeps the local in memory for all of its life**, also in a loop before it. A record of two `[8]f32` that a filter's loop goes on with takes 4.8 ns a frame, as two names do; with `s.tidy()` called on it once after the loop it takes 7.1, since each frame then loads and stores both rows and waits for them. The same goes for a row that one loop reaches by a variable index (`x[c] = rows[c][i]`) and the next uses whole: the phaser of `kit.audio` took 37 ns a frame so and 26 with a second row for the gathering.
-  - *Note:* found 2026-12-23, building `kit/audio/fx` (i5-9600K, release, `strata disasm`). Copying to another name before the call (`st.* = s`, then `st.tidy()`) avoids it, which nobody would guess. The local could live in registers up to where its address is first taken, if that is not inside a loop that comes back to it.
+  - *Note:* found 2026-12-23, building `kit/audio/fx` (i5-9600K, release, `strata disasm`). Copying to another name before the call (`st.* = s`, then `st.tidy()`) avoids it, which nobody would guess. The local could live in registers up to where its address is first taken, if that is not inside a loop that comes back to it. Met again 2026-12-24 in `unpack` of `kit.compress.base.huffman`, whose loop reads bits with a record: 296 MB/s with one call of `z.fill_checked()` after the loop, 435 with the loop on a copy of `z`. Every reader of bits has such a call for its last bytes.
+
+- [x] **173.** **`std.hash.crc32` takes ten times as long as it needs**: 347 MB/s over 10 MB of text, a byte at a time. Sixteen bytes at a time out of sixteen tables, in plain Strata, 3,430 MB/s with the same sum. `kit.compress.crc`, which does any CRC, is as slow (509 MB/s). `zip`, `gzip` and PNG work one out for all that they read and write.
+  - *Potential solution:* sixteen tables of 256 `u32`, 16 KB in place of 1 KB in a program that uses it; eight tables may be the better bargain, to be timed. With the processor's carry-less multiplication (`pclmulqdq`), which the compiler has no way to reach, 20 GB/s and more are usual.
+  - *Note:* measured 2026-12-24, with 1.10.3.
+  - *Done:* 2026-12-24: eight tables, eight bytes at a time, in `std.hash` (2,115 to 2,443 MB/s) and in `kit.compress.crc` for every width and either order of bits (1,900 to 2,250). Sixteen gave a third more for twice the tables, which are 8 KB as it is.
+
+- [x] **174.** **`kit.compress` unpacks at a fraction of the speed Strata is good for**, over 10 MB of text: deflate 212 MB/s, where a prototype with its bounds checked does 825 (zlib 1.3.1 in C 350); LZ4 251 MB/s, where one does 1,507; Zstandard 271 MB/s, where the reference in C does 871. Writing deflate is a fifth to a third slower than zlib at the same size.
+  - *Potential solution:* bits filled eight bytes at a time, tables of 11 bits whose entries hold the value and all the bits to drop, and copies of 32 bytes that may write past the end.
+  - *Done:* 2026-12-24, all three: over the same text, memory taken anew each time, `gzip` 583 MB/s, LZ4 1,147, Zstandard 653 (`examples/compress_lab.str`). Deflate is written smaller than by zlib at each effort (33.7, 28.4 and 26.9% against 35.2, 29.0 and 28.8), faster at the fastest and the usual one (157 against 86 MB/s, 33 against 26), and slower at the smallest (3 against 12), which goes on where zlib stops. The kit's README has the table.
+  - *Note:* measured 2026-12-24, with 1.10.3.
+
+- [ ] **175.** **There is no way to say that a function belongs written in at a call.** A function goes in up to a cost of 24, or 60 where only one place calls it, and never with a loop in it. The one that reads a bit of a range coder is called by the two loops that read a byte of LZMA, and so stays a call in both: noise takes 177 cycles a byte, a picture 161. With a generic number that nothing uses (`y.any_bit[-3](p)`, and `[-4]` in the other), each has the only copy of its own, which goes in: 133 and 135. A program and JSON gain a tenth, text nothing.
+  - *Potential solution:* a mark on the function that lifts the limit, or a higher limit where the call lies in a loop and the caller stays within what it may grow by. It should stay the writer's choice by the place: with every bit of LZMA written into its one large loop there are too few registers, and it is slower than with calls.
+  - *Note:* found 2026-12-24, building `kit/compress/base/range.str` (i5-9600K, release, `strata disasm`; timings differ by up to a tenth from run to run).
+
+- [ ] **176.** **Where registers run out, what lives for one step is kept in the frame, and what is only looked at once a turn keeps its register.** AES by tables, one loop over the rounds of a block inside one over the blocks, takes 59 cycles a byte: from the second column on, each `shr`, `and`, `shl` and `add` that makes an index is a load from the frame, the step and a store, `mov rax, [rbp - 112]; and eax, 255; mov [rbp - 112], rax`, about 40 a column, each waiting for the one before. `regalloc.rs` gives registers out by how often a value is read and written, by the depth of the loop, and does not look at how long it stays: a step's result is used twice and takes a register for two instructions, one of the four columns that wait for the end of the round is used twice as well and takes it for all of them, and where both count the same the earlier one gets it. With the block in a function of its own, which leaves two values fewer to hold, nothing is in the frame: 17.4 cycles.
+  - *Potential solution:* weigh the uses by the length of the life (or by how many others it conflicts with, as Chaitin does), so that what is kept in the frame is the value that frees a register for the most instructions. A temporary of one step should never be the one that goes.
+  - *Note:* found 2026-12-24, building `Aes` in `kit/crypto/aes.str` (i5-9600K, release, `strata disasm`; other programs were running, the times are the thread's own). Seen again the same day in a reader of Huffman codes, four streams of five symbols a turn: `mov [rbp - 216], rax; mov rax, [rbp - 216]` between two steps of one chain. With the table's five entries kept to the end of the turn it reads 705 MB/s, with each added to a sum at once 1,077.
+
+- [x] **177.** What M452 changed: loops that go down through what they read or write done several turns at a time, as those going up are, with `iter.down` or as `xs[n - 1 - i]`. ns a turn, M450 and after (i5-9600K, 2,000 items).
+
+  | | before | after |
+  |---|---|---|
+  | a sum by `iter.down`, `i64` | 0.35 | 0.15 |
+  | `a[i] = a[i] * 0.5 + 1.0` by `iter.down`, `f32` | 0.45 | 0.15 |
+  | items moved up by one by `iter.down`, `i32` | 0.35 | 0.10 |
+  | a list turned round, `i32` and `i64` | 0.30 | 0.05, 0.10 |
+  | an audio window, read and written from both ends | 0.70 | 0.15 to 0.20 |
+  | the same sum with `i -= 1` by hand | 0.30 | 0.30 |
+
+  Items of four and eight bytes; smaller ones are gone through one at a time, as before. A loop where a turn needs the last one's result (Horner's rule, 1.8) is as it was.
+
+- [x] **178.** What M456 cost, a line's or a writer's failure being given instead of kept: nothing. ns, before and after, to and from memory (i5-9600K, release, the best of 60 runs, six times over).
+
+  | | before | after |
+  |---|---|---|
+  | `io.Buffered`, a piece of 9 bytes through 4,096 | 3.94 to 4.07 | 3.72 to 3.91 |
+  | `io.Lines`, a line of about 40 bytes through 4,096 | 22.9 to 24.4 | 23.6 to 23.8 |
+
+  Asking at every piece whether the writer had failed cost 0.45 ns. A writer that has failed counts as full instead, so only what does not fit asks. The program is the same size.
+
+- [ ] **179.** **A loop that stores what it makes of its own count is not worked in rows** (left by Wave 83): `loop i in 0..n { p[i] = i as i32 * 3 }`. ns an item (i5-9600K, 1.10.5), beside the same by hand, a row of eight that has 24 added to it a turn, and beside storing one value:
+
+  | items | today | by hand | one value |
+  |---|---|---|---|
+  | 16 | 0.36 | 0.23 | 0.13 |
+  | 100 | 0.40 | 0.08 | 0.07 |
+  | 4,096 | 0.35 | 0.05 | 0.05 |
+
+  - *Potential solution:* in `src/rows.rs`, give a whole number that goes up by a fixed amount a turn a row of its own, begun before the loop.
+
+- [ ] **180.** **`kit.compress.zstd` reads at half the speed of `libzstd`, and small things slower still.** Seven kinds of data in items by themselves, usual effort against level 1, GB/s read (i5-9600K, release, `libzstd` 1.5.7 with its memory kept from item to item): 64 KB 0.57 against 1.14, 4 KB 0.32 against 0.76, 512 bytes 0.09 against 0.35. Packing: 112 against 420 MB/s, 97 against 273, 31 against 105.
+  - *Potential solution:* for small things, room and tables that are kept from call to call, as `lz4` and `libzstd`'s contexts have, in place of being taken anew by each `decompress_into` and `compress`; for large ones, the loop that reads codes with fewer values alive at a time (see 176: five entries kept to the end of a turn cost a third) and the one that copies walking by pointers.
+  - *Note:* found 2026-12-24 while trying out a format of our own.
+
+- [ ] **181.** **Lanes made narrower go an item at a time.** `row as [16]u8` from a `[16]u16`, and `row as [8]u8` from a `[8]u32`, read each item into a general register and write each byte by itself; the way up (`[16]u8 as [16]u16`) is one step. A row read, made narrower and written: 5.27 ns for sixteen and 1.76 ns for eight, beside 0.78 ns for a mask, a shift and an `or` on a row of the same size (i5-9600K, release, 1.10.5). It is what taking records apart into columns of bytes needs.
+  - *Potential solution:* for 16 to 8 bits, a mask to the low byte, `vpackuswb` with itself and `vpermq`; for 32 to 8, `vpshufb` within each half and the halves joined. `VPSHUFB` and `VPERMQ` are in `src/codegen/vex.rs` already.
+  - *Note:* `kit.compress`'s trial format goes round it with swaps on whole `[8]u32` lanes, 32 records at a time (1.3 to between 7 and 9 GB/s for records of 12 bytes and more).
+
+- [ ] **182.** **Two `[8]f32` returned as a pair come back through general registers.** `fn f(..) -> (F8, F8)` writes both to memory, and the caller takes them up eight bytes at a time, keeps those apart and writes them out again before the first use as a row. 6.64 ns a call with the arithmetic in it, 3.12 with the two written through pointers instead (i5-9600K, release, 1.10.5). Close to 128, which was about records.
+  - *Potential solution:* take a tuple apart field by field where a field is a row, as `TypeTable::worked_by_32` already says for a copy of a record.
+
+- [ ] **183.** **A row whose address is taken after a loop is kept in memory all through the loop.** Two `[8]u32` turned and added to in a loop, and read afterwards through `^a[0] as ^u64`: every turn loads and stores both, and a turn waits for the store of the one before. A sum over 32 KB: 27.7 GB/s, and 67.0 with `var a2 = a` after the loop and `^a2[0]` in place of `^a[0]` (i5-9600K, release, 1.10.5).
+  - *Potential solution:* where every address of a local is taken after a loop that does not have one, and none before it, work the loop on a value of its own and store it once where the loop ends.
+- [ ] **184.** **There is no way to write past the caches.** A store to memory that is not in a cache reads the line first, to overwrite all of it. A program that fills much memory, such as a loader, pays for that read. 64 KB pieces copied to 452 MB with 1 / 2 / 4 / 6 threads: `mem.copy_bytes` 5.4 / 7.1 / 8.0 / 7.9 GB/s, the same with `movnti` (tried in a scratch copy of the compiler) 7.1 / 9.2 / 12.7 / 13.2. Unpacked data written that way after a room that stays in the caches: 5.8 / 9.6 / 13.5 / 14.6 against 4.7 / 7.3 / 8.9 / 9.7. `memcpy` of `ntdll` does not do it (8.6 with six), that of `vcruntime140` in part (11.0). (i5-9600K, two channels of DDR4-2133, release, 1.10.5, the processor busy with other work.)
+  - *Potential solution:* beside `cpu.prefetch`, one more function of `std.cpu` that copies whole 64-byte lines with `vmovntdq` and ends with `sfence`, and says in its comment what it is for: at least some tens of kilobytes that are not read again soon. Anything smaller or read at once is slower that way. A `mem.copy_bytes` that chose by itself would guess wrong for data that is used next.
+- [ ] **185.** **The offset of a wide copy is worked out by itself, and put aside on the stack.** `(^a[32] as ^[8]f32)[0] = (^b[32] as ^[8]f32)[0]`, or `a[1] = b[1]` with two `^[8]f32`, becomes `lea rax, [r12 + 32]`, `mov [rbp - 152], rax`, `mov r11, [rbp - 152]`, `vmovups ymm5, [r11]` where registers are few; `movzx` of one byte has its offset inside the instruction. The store costs far more than itself: in a loop that copies 64 KB, one store to the stack each turn between the stores of the copy takes 3,200 ns for 1,500 (every time, i5-9600K, release, 1.10.5). With the loop in a function of its own, which has the registers, it is 1,500 again.
+  - *Potential solution:* fold a constant offset into the address of a `vmovups` load or store, as is done for bytes and words. And count a store to the stack inside a loop that writes memory as dearer than a load from it: rather put aside what is only read there.
+- [ ] **186.** **A row that is only read and written again is kept as four numbers of 8 bytes.** `let x = (a as ^[8]f32)[0]`, one or two statements that write elsewhere, then `(b as ^[8]f32)[0] = x`: four `mov` from memory, three of them put aside on the stack, and four `mov` to `b`, where `(b as ^[8]f32)[0] = (a as ^[8]f32)[0]` in one statement is one `vmovups` each way. In a loop short of registers each turn takes about 2 ns more (3.45 for 1.41, i5-9600K, release, 1.10.5). Worked with in any way it stays in one register: as `[8]u32` with `& 0xffffffff`, which changes nothing, it is one `vpand` and one `vmovups`, and the 2 ns are gone.
+  - *Potential solution:* a local row of 32 bytes that is never taken apart goes in a wide register whether or not it is worked with, as those that are worked with do (128).

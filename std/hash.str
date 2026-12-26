@@ -1,10 +1,10 @@
 //! A value of any type hashed: `of(&a)`, quick, for a table, and `keyed(k0, k1, &a)`, which nobody
 //! without the key can foresee; the compiler writes both for the type, as it writes `==`.
 //!
-//! And the hashes of bytes other things name: FNV-1a 64-bit, CRC32, xxHash64, MurmurHash3_x64_128,
+//! And the hashes of bytes other things name: FNV-1a 64-bit, CRC32, xxHash64 and 32, MurmurHash3_x64_128,
 //! and SipHash-2-4 and 1-3 under a key, one function each on `[]u8`. Cryptographic hashes are in `kit/crypto`.
 //!
-//! FNV-1a, CRC32 and xxHash64 can also be fed in pieces (`Fnv1a64`, `Crc32`, `XxHash64`): `new`,
+//! FNV-1a, CRC32 and xxHash can also be fed in pieces (`Fnv1a64`, `Crc32`, `XxHash64`, `XxHash32`): `new`,
 //! `update` with each piece, `finish`. The pieces give the hash of them all together, however the
 //! input was cut, so a checksum can skip a field or cover data from several buffers without a copy.
 
@@ -55,10 +55,22 @@ up fn Fnv1a64.finish(f: *Fnv1a64) -> u64 {
     return f.h
 }
 
-// The CRC of each byte value (polynomial 0xEDB88320, reflected), so a byte takes one lookup
-// instead of eight shifts. Worked out when compiling.
-fn crc32_table() -> [256]u32 {
-    var t: [256]u32 = [0; 256]
+// A word at any address is one load (BUG 308): the processor reads it wherever it lies, least
+// significant byte first, which is the order these hashes are defined in.
+fn read_u32_le(p: *u8) -> u64 {
+    return (p as *u32).* as u64
+}
+
+fn read_u64_le(p: *u8) -> u64 {
+    return (p as *u64).*
+}
+
+// What each byte value does to the CRC (polynomial 0xEDB88320, reflected): `t[0]` as the last
+// byte, `t[k]` with `k` more after it. So eight bytes are eight lookups that do not wait for each
+// other, 2.2 GB/s where one after another gives 0.55. Sixteen tables gave 2.9, for 8 KB more in
+// every program with a CRC. Worked out when compiling.
+fn crc32_tables() -> [8][256]u32 {
+    var t: [8][256]u32 = [[0; 256]; 8]
     loop i in 0..256 {
         var c = i as u32
         loop k in 0..8 {
@@ -68,20 +80,42 @@ fn crc32_table() -> [256]u32 {
                 c = c >> 1
             }
         }
-        t[i] = c
+        t[0][i] = c
     }
-    assert(t[1] == 0x77073096 && t[128] == 0xEDB88320 && t[255] == 0x2D02EF8D)
+    loop k in 1..8 {
+        loop i in 0..256 {
+            let c = t[k - 1][i]
+            t[k][i] = t[0][(c & 0xff) as i64] ^ (c >> 8)
+        }
+    }
+    assert(t[0][1] == 0x77073096 && t[0][128] == 0xEDB88320 && t[0][255] == 0x2D02EF8D)
     return t
 }
 
-let CRC32_TABLE: [256]u32 = crc32_table()
+let CRC32_TABLES: [8][256]u32 = crc32_tables()
+
+// The register `from` after `data`.
+fn crc32_on(from: u32, data: []u8) -> u32 {
+    var crc = from
+    var i = 0
+    loop i + 8 <= data.len {
+        let w = read_u64_le(&data[i]) ^ (crc as u64)
+        let low = CRC32_TABLES[7][(w & 0xff) as i64] ^ CRC32_TABLES[6][((w >> 8) & 0xff) as i64] ^
+            CRC32_TABLES[5][((w >> 16) & 0xff) as i64] ^ CRC32_TABLES[4][((w >> 24) & 0xff) as i64]
+        let high = CRC32_TABLES[3][((w >> 32) & 0xff) as i64] ^ CRC32_TABLES[2][((w >> 40) & 0xff) as i64] ^
+            CRC32_TABLES[1][((w >> 48) & 0xff) as i64] ^ CRC32_TABLES[0][(w >> 56) as i64]
+        crc = low ^ high
+        i += 8
+    }
+    loop i < data.len {
+        crc = CRC32_TABLES[0][((crc ^ (data[i] as u32)) & 0xff) as i64] ^ (crc >> 8)
+        i += 1
+    }
+    return crc
+}
 
 up fn crc32(data: []u8) -> u32 {
-    var crc: u32 = 0xffffffff
-    loop b in data {
-        crc = CRC32_TABLE[((crc ^ (b as u32)) & 0xff) as i64] ^ (crc >> 8)
-    }
-    return crc ^ 0xffffffff
+    return crc32_on(0xffffffff, data) ^ 0xffffffff
 }
 
 /// CRC32 fed in pieces: `finish` gives `crc32` of them all together.
@@ -94,11 +128,7 @@ up fn Crc32.new() -> Crc32 {
 }
 
 up fn Crc32.update(c: *Crc32, data: []u8) {
-    var crc = c.crc
-    loop i in 0..data.len {
-        crc = CRC32_TABLE[((crc ^ (data[i] as u32)) & 0xff) as i64] ^ (crc >> 8)
-    }
-    c.crc = crc
+    c.crc = crc32_on(c.crc, data)
 }
 
 /// The CRC of everything given so far; more may be given after.
@@ -118,16 +148,6 @@ let XXH64_P5: u64 = 0x27d4eb2f165667c5
 
 fn rotl64(x: u64, n: u64) -> u64 {
     return bits.rotl(x, n)
-}
-
-// A word at any address is one load (BUG 308): the processor reads it wherever it lies, least
-// significant byte first, which is the order these hashes are defined in.
-fn read_u32_le(p: *u8) -> u64 {
-    return (p as *u32).* as u64
-}
-
-fn read_u64_le(p: *u8) -> u64 {
-    return (p as *u64).*
 }
 
 fn xxh64_round(acc: u64, input: u64) -> u64 {
@@ -273,6 +293,118 @@ up fn XxHash64.finish(x: *XxHash64) -> u64 {
     var h64 = if x.total >= 32 { xxh64_converge(x.v1, x.v2, x.v3, x.v4) } else { x.seed +% XXH64_P5 }
     h64 +%= x.total
     return xxh64_finish(h64, ^x.buf[0], 0, x.buffered)
+}
+
+// ---------------------------------------------------------------------------
+// xxHash32 (XXH32: the one that names bytes in LZ4's files)
+// ---------------------------------------------------------------------------
+
+let XXH32_P1: u32 = 0x9e3779b1
+let XXH32_P2: u32 = 0x85ebca77
+let XXH32_P3: u32 = 0xc2b2ae3d
+let XXH32_P4: u32 = 0x27d4eb2f
+let XXH32_P5: u32 = 0x165667b1
+
+fn xxh32_round(acc: u32, input: u64) -> u32 {
+    return bits.rotl(acc +% (input as u32) *% XXH32_P2, 13) *% XXH32_P1
+}
+
+/// XXH32 fed in pieces: `finish` gives `xxhash32` of them all together with the same seed.
+up type XxHash32 = {
+    v: [4]u32,
+    seed: u32,
+    total: u64,
+    buf: [16]u8,
+    buffered: i64,
+}
+
+up fn XxHash32.new(seed: u32) -> XxHash32 {
+    return XxHash32 {
+        v: [seed +% XXH32_P1 +% XXH32_P2, seed +% XXH32_P2, seed, seed -% XXH32_P1],
+        seed: seed,
+        total: 0,
+        buf: [0; 16],
+        buffered: 0,
+    }
+}
+
+// The whole stripes of 16 bytes at `p`, `n` bytes of them, through the four lanes, which are
+// names here so that they stay in registers.
+fn XxHash32.stripes(x: *XxHash32, p: ^u8, n: i64) {
+    var v1 = x.v[0]
+    var v2 = x.v[1]
+    var v3 = x.v[2]
+    var v4 = x.v[3]
+    var pos = 0
+    loop pos < n {
+        let a = read_u64_le(&p[pos])
+        let b = read_u64_le(&p[pos + 8])
+        v1 = xxh32_round(v1, a & 0xffffffff)
+        v2 = xxh32_round(v2, a >> 32)
+        v3 = xxh32_round(v3, b & 0xffffffff)
+        v4 = xxh32_round(v4, b >> 32)
+        pos += 16
+    }
+    x.v = [v1, v2, v3, v4]
+}
+
+up fn XxHash32.update(x: *XxHash32, data: []u8) {
+    x.total +%= data.len as u64
+    var pos: i64 = 0
+    if x.buffered > 0 {
+        let room = 16 - x.buffered
+        let take = if data.len < room { data.len } else { room }
+        loop i in 0..take {
+            x.buf[x.buffered + i] = data[i]
+        }
+        x.buffered += take
+        pos = take
+        if x.buffered < 16 { return }
+        x.stripes(^x.buf[0], 16)
+        x.buffered = 0
+    }
+    let whole = (data.len - pos) & ~15
+    if whole > 0 {
+        x.stripes(^data[pos], whole)
+        pos += whole
+    }
+    loop pos < data.len {
+        x.buf[x.buffered] = data[pos]
+        x.buffered += 1
+        pos += 1
+    }
+}
+
+/// The hash of everything given so far; more may be given after.
+up fn XxHash32.finish(x: *XxHash32) -> u32 {
+    var h = x.seed +% XXH32_P5
+    if x.total >= 16 {
+        h = bits.rotl(x.v[0], 1) +% bits.rotl(x.v[1], 7) +% bits.rotl(x.v[2], 12) +% bits.rotl(x.v[3], 18)
+    }
+    h +%= (x.total & 0xffffffff) as u32
+    var pos: i64 = 0
+    loop pos + 4 <= x.buffered {
+        h = bits.rotl(h +% (read_u32_le(&x.buf[pos]) as u32) *% XXH32_P3, 17) *% XXH32_P4
+        pos += 4
+    }
+    loop pos < x.buffered {
+        h = bits.rotl(h +% (x.buf[pos] as u32) *% XXH32_P5, 11) *% XXH32_P1
+        pos += 1
+    }
+    h ^= h >> 15
+    h *%= XXH32_P2
+    h ^= h >> 13
+    h *%= XXH32_P3
+    h ^= h >> 16
+    return h
+}
+
+/// The official XXH32 of `data` with `seed`. `xxhash64` is quicker for anything that need not be
+/// this one.
+up fn xxhash32(data: []u8, seed: u32) -> u32 {
+    var x = XxHash32.new(seed)
+    x.update(data)
+    return x.finish()
 }
 
 // ---------------------------------------------------------------------------
@@ -558,6 +690,25 @@ test "hash xxhash64" {
     assert(testing.printed() == "xxh64_ok\n")
 }
 
+test "xxhash32 gives the answers of its reference, whole and however it is cut" {
+    assert(xxhash32("", 0) == 0x02cc5d05)
+    assert(xxhash32("a", 0) == 0x550d7456)
+    assert(xxhash32("abc", 0) == 0x32d153ff)
+    assert(xxhash32("Nobody inspects the spammish repetition", 0) == 0xe2293b2f)
+    assert(xxhash32("abc", 1) != xxhash32("abc", 0))
+    var data: [100]u8 = [0; 100]
+    loop i in 0..100 { data[i] = ((i * 131 + 7) % 251) as u8 }
+    loop n in 0..101 {
+        let whole = xxhash32(data[0..n], 7)
+        loop cut in 0..n + 1 {
+            var x = XxHash32.new(7)
+            x.update(data[0..cut])
+            x.update(data[cut..n])
+            assert(x.finish() == whole)
+        }
+    }
+}
+
 test "hash murmur3 128" {
     let z = murmur3_128("", 0)
     assert(z.is_zero())
@@ -577,6 +728,18 @@ test "hash murmur3 128" {
 
     testing.outln("murmur3_ok")
     assert(testing.printed() == "murmur3_ok\n")
+}
+
+test "crc32 of every short length and start is what a byte at a time gives" {
+    var bytes: [80]u8 = [0; 80]
+    loop i in 0..80 { bytes[i] = (i * 37 + 11) as u8 }
+    loop from in 0..9 {
+        loop n in 0..70 {
+            var c: u32 = 0xffffffff
+            loop b in bytes[from..from + n] { c = CRC32_TABLES[0][((c ^ (b as u32)) & 0xff) as i64] ^ (c >> 8) }
+            assert(crc32(bytes[from..from + n]) == ~c)
+        }
+    }
 }
 
 test "crc32 table matches reference" {

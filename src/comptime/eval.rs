@@ -88,7 +88,7 @@ impl Evaluator<'_> {
             K::Cast { expr, target_ty } => self.cast(expr, target_ty),
             K::Field { base, offset, is_ptr_auto_deref: false } => self.with_value(base, |v| match v {
                 Value::Bytes(bytes) => Value::read_from(&e.ty, self.types, bytes.get(*offset..).unwrap_or(&[]))
-                    .ok_or_else(|| EvalError::NotConstant("a field that holds an address".into())),
+                    .ok_or_else(|| EvalError::NotConstant("a field that holds an address, or a signalling NaN".into())),
                 _ => not_constant("a value with no fields"),
             }),
             K::Index { base, index } => self.index(base, index, &e.ty),
@@ -163,7 +163,7 @@ impl Evaluator<'_> {
                 Err(EvalError::Fault("no match arm covers the value".into()))
             }
             K::Block { body, value } if body.stmts.is_empty() => self.eval_inner(value),
-            K::Block { .. } => not_constant("statements"),
+            K::Block { .. } | K::Left => not_constant("statements"),
             K::Call { .. } | K::CallExtern { .. } | K::CallIndirect { .. } | K::InterfaceCall { .. } => {
                 not_constant("a function call, which compile time does not run yet")
             }
@@ -320,7 +320,7 @@ impl Evaluator<'_> {
             {
                 let mut out = Vec::new();
                 for n in b.chunks(self.types.size_of(from)) {
-                    let n = Value::read_from(from, self.types, n).ok_or_else(|| EvalError::NotConstant("an element that holds an address".into()))?;
+                    let n = Value::read_from(from, self.types, n).ok_or_else(|| EvalError::NotConstant("an element that holds an address, or a signalling NaN".into()))?;
                     let mut one = vec![0u8; self.types.size_of(to)];
                     if !self.cast_number(n, from, to).write_to(to, self.types, &mut one) {
                         return not_constant("an element that is no number");
@@ -360,7 +360,7 @@ impl Evaluator<'_> {
                 }
                 let size = self.types.size_of(elem_ty);
                 Value::read_from(elem_ty, self.types, &b[i as usize * size..])
-                    .ok_or_else(|| EvalError::NotConstant("an element that holds an address".into()))
+                    .ok_or_else(|| EvalError::NotConstant("an element that holds an address, or a signalling NaN".into()))
             }
             (_, Value::Str(s)) => match usize::try_from(i).ok().and_then(|i| s.chars().nth(i)) {
                 Some(c) => Ok(Value::Int(c as u8 as i64)),

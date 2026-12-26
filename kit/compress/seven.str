@@ -1,0 +1,1914 @@
+//! 7z, the smallest that most people can open: many files packed as one, so that each may refer to those before it.
+//!
+//!     var view = try mmap.open("tools.7z")
+//!     var a = try seven.open(view.bytes(), files.Reading { }, alloc)
+//!     defer a.free()
+//!     loop e in a.entries() { fmt.println("{} {}", e.name, e.size) }
+//!     let done = try a.extract("tools", files.How { }, alloc)
+//!
+//!     var file = try fs.open("tools.7z", fs.Open.Write)
+//!     var place = seven.ToFile { f: &file }                      // or seven.ToMemory
+//!     var w = seven.Writer.new(&place, seven.How { }, alloc)
+//!     defer w.free()
+//!     w.add("readme.txt", bytes, seven.File { })
+//!     w.next(seven.How { filters: [filter.X86][..] })            // what comes now is packed apart, as programs are packed best
+//!     w.add("tool.exe", exe, seven.File { })
+//!     try w.finish()
+//!
+//! **To get at one file, all that was packed before it has to be unpacked.** So take them in the order in which they are in
+//! `entries`, as `extract` does; and where they are wanted one by one, take `zip`, or a small `solid`.
+//!
+//! With a password, `lock` in `files.Reading` and `Writer.lock`: a `format.Lock` whose `with` is `kit.crypto.locks.Tools`. The
+//! format has no way to say that a password is wrong, only that what came out makes no sense; which is `Locked` here until it
+//! was right once.
+//!
+//! The format is as `7zFormat.txt` in Igor Pavlov's SDK describes it, which is in the public domain.
+
+use std.date
+use std.fs
+use std.hash
+use std.io
+use std.mem
+use std.rand
+use std.utf8
+use std.vec
+use kit.compress.base.bcj2
+use kit.compress.base.files
+use kit.compress.base.filter
+use kit.compress.base.lock
+use kit.compress.base.range
+use kit.compress.base.stream
+use kit.compress.base.lzma.read
+use kit.compress.base.lzma.write
+use kit.compress.base.ppmd.model
+use kit.compress.base.ppmd.read as guess
+use kit.compress.base.ppmd.write as guessing
+use kit.compress.bzip2
+use kit.compress.deflate
+use kit.compress.format
+use kit.compress.lz4
+use kit.compress.lzma
+use kit.compress.zstd
+
+let MAGIC: [6]u8 = ['7', 'z', 0xbc, 0xaf, 0x27, 0x1c]
+let HEAD: i64 = 32
+// The most steps that one pack may have been made in, and streams that go into them.
+let MOST: i64 = 32
+
+// What each part of the list begins with.
+let END: i64 = 0
+let HEADER: i64 = 1
+let PROPERTIES: i64 = 2
+let MAIN: i64 = 4
+let FILES: i64 = 5
+let PACKED: i64 = 6
+let UNPACKED: i64 = 7
+let INSIDE: i64 = 8
+let SIZE: i64 = 9
+let CRC: i64 = 10
+let FOLDER: i64 = 11
+let SIZES: i64 = 12
+let COUNT: i64 = 13
+let EMPTY: i64 = 14
+let EMPTY_FILE: i64 = 15
+let ANTI: i64 = 16
+let NAMES: i64 = 17
+let TIME: i64 = 20
+let ATTRIBUTES: i64 = 21
+let PACKED_HEADER: i64 = 23
+
+let AES: i64 = 0x06f10701
+let LZMA2: i64 = 0x21
+
+fn get32(p: ^u8) -> i64 { return (p as ^u32)[0] as i64 }
+fn get64(p: ^u8) -> i64 { return (p as ^i64)[0] }
+// Windows' time: tenths of a microsecond since 1601.
+let SINCE: i64 = 11644473600000
+
+// ---------------------------------------------------------------------------
+// The steps that a pack was made in
+
+// The key that a password and a salt give: worked out once for all that have the same, for it takes a while.
+type Keys = { lock: ?format.Lock = null, key: [32]u8 = [0; 32], salt: [16]u8 = [0; 16], salts: i64 = -1, power: i64 = 0 }
+fn Keys.get(k: *Keys, power: i64, salt: []u8, alloc: mem.Allocator) -> format.Crypto ! format.Err {
+    let given = k.lock
+    if given == null { return err(format.Err.Locked) }
+    let with = given.with
+    if with == null || (power > 24 && power != 63) { return err(format.Err.Unsupported) }
+    if k.salts == salt.len && k.power == power && lock.same(k.salt[0..salt.len], salt) { return ok(with) }
+    let wide = utf8.to_utf16(given.password, alloc) catch { return err(format.Err.Locked) }
+    defer mem.free_array[u16](alloc, wide.ptr, wide.len)
+    k.key = [0; 32]
+    let long = salt.len + 2 * wide.len
+    // So many at once, that the sum is told of larger pieces.
+    let many = if power < 6 { 1 << power } else { 64 }
+    var b = vec.Vec.new[u8](alloc)
+    defer b.free()
+    loop _ in 0..many {
+        b.extend(salt)
+        b.extend((wide.ptr as ^u8)[0..2 * wide.len])
+        b.extend([0 as u8; 8][..])
+    }
+    if power == 63 {
+        mem.copy_bytes(^k.key[0], b.ptr, if long < 32 { long } else { 32 })
+    } else {
+        with.begin(false)
+        var n = 0
+        loop n < 1 << power {
+            loop i in 0..many { (^b.ptr[i * (long + 8) + long] as ^i64)[0] = n + i }
+            with.update(b.slice())
+            n += many
+        }
+        with.finish(k.key[..])
+    }
+    k.power = power
+    k.salts = salt.len
+    mem.copy_bytes(^k.salt[0], salt.ptr, salt.len)
+    return ok(with)
+}
+
+/// One step back: what it reads from, what the archive says of it, and how much comes out of it.
+up type Step = {
+    from: []io.Reader,
+    said: []u8,
+    size: i64,
+    /// How much memory it may take.
+    memory: i64,
+    keys: *Keys,
+    alloc: mem.Allocator,
+}
+/// How one kind of step is taken back. A list of them says what an archive can be packed with; more of them is more code in the
+/// program.
+up type Method = { id: i64, open: fn(*Step) -> format.Reader ! format.Err }
+
+// The bytes of the archive.
+type Raw = { bytes: *stream.Bytes, alloc: mem.Allocator }
+fn Raw.read_some(r: *Raw, buf: []u8) -> i64 ! io.IoErr { return r.bytes.read_some(buf) }
+fn Raw.why(r: *Raw) -> ?format.Err { return null }
+fn Raw.free(r: *Raw) { mem.destroy(r.alloc, r.bytes) }
+
+// Bytes as they are, `left` of them.
+type AsIs = { from: io.Reader, left: i64 }
+fn AsIs.read_some(r: *AsIs, buf: []u8) -> i64 ! io.IoErr {
+    let n = try r.from.read_some(if r.left < buf.len { buf[0..r.left] } else { buf })
+    r.left -= n
+    return ok(n)
+}
+fn AsIs.why(r: *AsIs) -> ?format.Err { return null }
+fn AsIs.free(r: *AsIs) { }
+type Guessed = { from: stream.In, f: guess.Flow[model.H, range.Reader], left: i64, failed: ?format.Err = null }
+fn Guessed.read_some(g: *Guessed, buf: []u8) -> i64 ! io.IoErr {
+    if g.failed != null { return err(io.IoErr.Failed) }
+    let n = g.f.fill(&g.from, if g.left < buf.len { buf[0..g.left] } else { buf }) catch |e| {
+        g.failed = e
+        return err(io.IoErr.Failed)
+    }
+    g.left -= n
+    return ok(n)
+}
+fn Guessed.why(g: *Guessed) -> ?format.Err { return g.failed }
+fn Guessed.free(g: *Guessed) {
+    g.from.free()
+    g.f.free()
+}
+// The way back through one filter.
+type Turned = { from: io.Reader, f: filter.Filter, b: []u8, at: i64 = 0, done: i64 = 0, end: i64 = 0, ended: bool = false, alloc: mem.Allocator }
+fn Turned.read_some(t: *Turned, buf: []u8) -> i64 ! io.IoErr {
+    loop {
+        if t.at < t.done {
+            let n = if t.done - t.at < buf.len { t.done - t.at } else { buf.len }
+            mem.copy_bytes(buf.ptr, ^t.b.ptr[t.at], n)
+            t.at += n
+            return ok(n)
+        }
+        if t.ended { return ok(0) }
+        // What it could not do yet stays in front.
+        mem.move_bytes(t.b.ptr, ^t.b.ptr[t.done], t.end - t.done)
+        t.end -= t.done
+        t.at = 0
+        t.done = 0
+        let n = try t.from.read_some(t.b[t.end..])
+        t.end += n
+        if n == 0 {
+            t.ended = true
+            t.done = t.end
+        } else {
+            t.done = t.f.pass(t.b[0..t.end])
+        }
+    }
+}
+fn Turned.why(t: *Turned) -> ?format.Err { return null }
+fn Turned.free(t: *Turned) { t.alloc.free(t.b.ptr, t.b.len as u64, 1) }
+type Opened = {
+    from: io.Reader, with: format.Crypto, key: [32]u8, last: [16]u8, b: []u8, at: i64 = 0, done: i64 = 0, end: i64 = 0, left: i64,
+    failed: ?format.Err = null, alloc: mem.Allocator,
+}
+fn Opened.read_some(o: *Opened, buf: []u8) -> i64 ! io.IoErr {
+    if o.left == 0 { return ok(0) }
+    loop o.at == o.done {
+        mem.move_bytes(o.b.ptr, ^o.b.ptr[o.done], o.end - o.done)
+        o.end -= o.done
+        o.at = 0
+        o.done = 0
+        let n = try o.from.read_some(o.b[o.end..])
+        if n == 0 {
+            o.failed = format.Err.Truncated
+            return err(io.IoErr.Failed)
+        }
+        o.end += n
+        o.done = o.end & ~15
+        // Somebody else may have used it with another key meanwhile.
+        o.with.key(o.key[..])
+        lock.open_chain(o.with, &o.last, o.b[0..o.done])
+    }
+    var n = if o.done - o.at < buf.len { o.done - o.at } else { buf.len }
+    if o.left < n { n = o.left }
+    mem.copy_bytes(buf.ptr, ^o.b.ptr[o.at], n)
+    o.at += n
+    o.left -= n
+    return ok(n)
+}
+fn Opened.why(o: *Opened) -> ?format.Err { return o.failed }
+fn Opened.free(o: *Opened) { o.alloc.free(o.b.ptr, o.b.len as u64, 1) }
+// A reader, and the memory that it is in.
+type Held[R] = { r: R, alloc: mem.Allocator }
+fn Held.read_some[R](h: *Held[R], buf: []u8) -> i64 ! io.IoErr { return h.r.read_some(buf) }
+fn Held.why[R](h: *Held[R]) -> ?format.Err { return h.r.why() }
+fn Held.free[R](h: *Held[R]) {
+    h.r.free()
+    mem.destroy(h.alloc, h)
+}
+fn hold[R](r: R, alloc: mem.Allocator) -> *Held[R] {
+    let h = mem.create[Held[R]](alloc)
+    h.* = Held[R] { r, alloc }
+    return h
+}
+
+fn as_is(s: *Step) -> format.Reader ! format.Err { return ok(hold(AsIs { from: s.from[0], left: s.size }, s.alloc)) }
+
+fn one(s: *Step) -> format.Reader ! format.Err {
+    if s.said.len < 5 { return err(format.Err.Corrupt) }
+    let shape = read.Shape.of(s.said[0], get32(^s.said.ptr[1]))
+    if shape == null { return err(format.Err.Corrupt) }
+    return ok(hold(try lzma.Reader.bare(s.from[0], shape, s.size, lzma.Reading { most: s.size, window: s.memory / 2 }, s.alloc), s.alloc))
+}
+fn two(s: *Step) -> format.Reader ! format.Err {
+    if s.said.len != 1 || s.said[0] > 40 { return err(format.Err.Corrupt) }
+    let x = s.said[0] as i64
+    var window = if x == 40 { (1 << 32) - 1 } else { (2 | (x & 1)) << ((x >> 1) + 11) }
+    // It cannot refer back further than there is.
+    if window > s.size { window = if s.size < 4096 { 4096 } else { s.size } }
+    if window > s.memory / 2 { return err(format.Err.TooLarge) }
+    let f = try read.Flow.two(window, s.alloc)
+    return ok(hold(lzma.Reader { from: stream.In.new(s.from[0], read.ROOM, s.alloc), f, left: s.size }, s.alloc))
+}
+
+fn guessed(s: *Step) -> format.Reader ! format.Err {
+    if s.said.len < 5 { return err(format.Err.Corrupt) }
+    let (order, room) = (s.said[0] as i64, get32(^s.said.ptr[1]))
+    if order < 2 || order > 64 || room < 2048 || room > 0xffffffff - 12 * 3 { return err(format.Err.Corrupt) }
+    if room > s.memory { return err(format.Err.TooLarge) }
+    let f = try guess.Flow.new[model.H, range.Reader](room, order, false, s.alloc)
+    return ok(hold(Guessed { from: stream.In.new(s.from[0], guess.ROOM, s.alloc), f, left: s.size }, s.alloc))
+}
+
+fn bzip2ed(s: *Step) -> format.Reader ! format.Err {
+    return ok(hold(try bzip2.Reader.new(s.from[0], bzip2.Reading { most: s.size }, s.alloc), s.alloc))
+}
+fn deflated[LONG: bool](s: *Step) -> format.Reader ! format.Err {
+    let how = deflate.Reading { most: s.size, form: if LONG { deflate.Long } else { deflate.Plain } }
+    return ok(hold(try deflate.Reader.new(s.from[0], how, s.alloc), s.alloc))
+}
+fn zstded(s: *Step) -> format.Reader ! format.Err {
+    let window = if s.memory / 2 < 1 << 31 { s.memory / 2 } else { 1 << 31 }
+    return ok(hold(try zstd.Reader.new(s.from[0], zstd.Reading { most: s.size, window }, s.alloc), s.alloc))
+}
+fn lz4ed(s: *Step) -> format.Reader ! format.Err {
+    return ok(hold(try lz4.Reader.new(s.from[0], lz4.Reading { most: s.size }, s.alloc), s.alloc))
+}
+
+fn turning(s: *Step, kind: filter.Kind) -> format.Reader ! format.Err {
+    var f = filter.Filter.new(kind, true)
+    if kind.by == 0 && s.said.len == 4 { f.at = get32(s.said.ptr) as u32 }
+    if f.at as i64 % kind.align != 0 { return err(format.Err.Unsupported) }
+    return ok(hold(Turned { from: s.from[0], f, b: mem.alloc_bytes(s.alloc, 65536)[0..65536], alloc: s.alloc }, s.alloc))
+}
+fn jumps(s: *Step) -> format.Reader ! format.Err { return turning(s, filter.X86) }
+fn power_pc(s: *Step) -> format.Reader ! format.Err { return turning(s, filter.PowerPc) }
+fn itanium(s: *Step) -> format.Reader ! format.Err { return turning(s, filter.Itanium) }
+fn arm(s: *Step) -> format.Reader ! format.Err { return turning(s, filter.Arm) }
+fn thumb(s: *Step) -> format.Reader ! format.Err { return turning(s, filter.Thumb) }
+fn sparc(s: *Step) -> format.Reader ! format.Err { return turning(s, filter.Sparc) }
+fn arm64(s: *Step) -> format.Reader ! format.Err { return turning(s, filter.Arm64) }
+fn risc_v(s: *Step) -> format.Reader ! format.Err { return turning(s, filter.RiscV) }
+fn delta(s: *Step) -> format.Reader ! format.Err {
+    if s.said.len != 1 { return err(format.Err.Corrupt) }
+    return turning(s, filter.delta(s.said[0] as i64 + 1))
+}
+// Every two or four bytes the other way round.
+fn swapped2(f: *filter.Filter, b: []u8, _at: u32) -> i64 {
+    loop i in 0..b.len / 2 {
+        let x = b.ptr[2 * i]
+        b.ptr[2 * i] = b.ptr[2 * i + 1]
+        b.ptr[2 * i + 1] = x
+    }
+    return b.len & ~1
+}
+fn swapped4(f: *filter.Filter, b: []u8, _at: u32) -> i64 {
+    loop i in 0..b.len / 4 {
+        let p = ^b.ptr[4 * i] as ^u32
+        p[0] = p[0] >> 24 | (p[0] >> 8 & 0xff00) | (p[0] << 8 & 0xff0000) | p[0] << 24
+    }
+    return b.len & ~3
+}
+fn swap2(s: *Step) -> format.Reader ! format.Err { return turning(s, filter.Kind { number: 0, turn: swapped2 }) }
+fn swap4(s: *Step) -> format.Reader ! format.Err { return turning(s, filter.Kind { number: 0, turn: swapped4 }) }
+fn four_streams(s: *Step) -> format.Reader ! format.Err {
+    if s.from.len != 4 { return err(format.Err.Corrupt) }
+    let r = bcj2.Reader.new([s.from[0], s.from[1], s.from[2], s.from[3]], s.size, s.alloc)
+    return ok(hold(r, s.alloc))
+}
+
+fn opened(s: *Step) -> format.Reader ! format.Err {
+    let p = s.said
+    if p.len < 1 { return err(format.Err.Corrupt) }
+    let first = p[0] as i64
+    let second = if p.len > 1 { p[1] as i64 } else { 0 }
+    let salt = if (first & 0xc0) == 0 { 0 } else { (first >> 7) + (second >> 4) }
+    let begin = if (first & 0xc0) == 0 { 0 } else { ((first >> 6) & 1) + (second & 15) }
+    if p.len < 2 + salt + begin && (first & 0xc0) != 0 { return err(format.Err.Corrupt) }
+    let with = try s.keys.get(first & 63, if salt > 0 { p[2..2 + salt] } else { "" }, s.alloc)
+    var last: [16]u8 = [0; 16]
+    loop i in 0..begin { last[i] = p[2 + salt + i] }
+    let b = mem.alloc_bytes(s.alloc, 65536)[0..65536]
+    return ok(hold(Opened { from: s.from[0], with, key: s.keys.key, last, b, left: s.size, alloc: s.alloc }, s.alloc))
+}
+
+/// What 7-Zip makes if it is told nothing else, and all that this module writes with `Lzma2` and `STORED`.
+up let Usual: [7]Method = [
+    Method { id: 0, open: as_is }, Method { id: LZMA2, open: two }, Method { id: 0x030101, open: one }, Method { id: 0x03030103, open: jumps },
+    Method { id: 4, open: jumps }, Method { id: 0x0303011b, open: four_streams }, Method { id: AES, open: opened },
+]
+/// All that the kit can unpack: `a.of = seven.Every[..]` after `open`. Zstandard and LZ4 are of a 7-Zip that others have added
+/// to.
+up let Every: [28]Method = [
+    Usual[0], Usual[1], Usual[2], Usual[3], Usual[4], Usual[5], Usual[6], Method { id: 0x030401, open: guessed },
+    Method { id: 0x040202, open: bzip2ed }, Method { id: 0x040108, open: deflated[false] }, Method { id: 0x040109, open: deflated[true] },
+    Method { id: 0x04f71101, open: zstded }, Method { id: 0x04f71104, open: lz4ed }, Method { id: 3, open: delta },
+    Method { id: 5, open: power_pc }, Method { id: 0x03030205, open: power_pc }, Method { id: 6, open: itanium }, Method { id: 0x03030401, open: itanium },
+    Method { id: 7, open: arm }, Method { id: 0x03030501, open: arm }, Method { id: 8, open: thumb }, Method { id: 0x03030701, open: thumb },
+    Method { id: 9, open: sparc }, Method { id: 0x03030805, open: sparc }, Method { id: 10, open: arm64 }, Method { id: 11, open: risc_v },
+    Method { id: 0x020302, open: swap2 }, Method { id: 0x020304, open: swap4 },
+]
+
+// ---------------------------------------------------------------------------
+// The list
+
+// Where the reading of the list is. All that is wrong in it is `Corrupt`, for its checksum was right.
+type Cur = { b: []u8, at: i64 = 0 }
+fn Cur.take(c: *Cur, n: i64) -> []u8 ! format.Err {
+    if n < 0 || n > c.b.len - c.at { return err(format.Err.Corrupt) }
+    c.at += n
+    return ok(c.b[c.at - n..c.at])
+}
+fn Cur.byte(c: *Cur) -> i64 ! format.Err { return ok((try c.take(1))[0] as i64) }
+// As many ones as the first byte has at its top, so many bytes follow, the lowest first; the rest of it is the highest part.
+fn Cur.number(c: *Cur) -> i64 ! format.Err {
+    let first = try c.byte()
+    var (x, mask, i) = (0, 128, 0)
+    loop i < 8 && (first & mask) != 0 {
+        x |= (try c.byte()) << (8 * i)
+        mask >>= 1
+        i += 1
+    }
+    if i < 8 { x |= (first & (mask - 1)) << (8 * i) }
+    return if x < 0 || x > 1 << 62 { err(format.Err.Corrupt) } else { ok(x) }
+}
+// How many of something, of which each takes a bit of the list at least.
+fn Cur.many(c: *Cur) -> i64 ! format.Err {
+    let n = try c.number()
+    return if n > 8 * c.b.len { err(format.Err.Corrupt) } else { ok(n) }
+}
+fn Cur.is(c: *Cur, what: i64) -> void ! format.Err { return if (try c.number()) == what { ok() } else { err(format.Err.Corrupt) } }
+fn Cur.bits(c: *Cur, n: i64, t: mem.Allocator) -> []bool ! format.Err {
+    let b = try c.take((n + 7) / 8)
+    let out = mem.alloc_array[bool](t, n)[0..n]
+    loop i in 0..n { out[i] = (b[i >> 3] & (0x80 as u8 >> (i & 7) as u32)) != 0 }
+    return ok(out)
+}
+// The same with a byte before them that is not 0 if it is so for all.
+fn Cur.known(c: *Cur, n: i64, t: mem.Allocator) -> []bool ! format.Err {
+    if (try c.byte()) == 0 { return c.bits(n, t) }
+    let out = mem.alloc_array[bool](t, n)[0..n]
+    loop i in 0..n { out[i] = true }
+    return ok(out)
+}
+// Checksums, -1 where there is none.
+fn Cur.sums(c: *Cur, n: i64, t: mem.Allocator) -> []i64 ! format.Err {
+    let known = try c.known(n, t)
+    let out = mem.alloc_array[i64](t, n)[0..n]
+    loop i in 0..n { out[i] = if known[i] { get32((try c.take(4)).ptr) } else { -1 } }
+    return ok(out)
+}
+
+type Coder = { id: i64 = 0, said: []u8 = "", ins: i64 = 1, first: i64 = 0, size: i64 = 0 }
+// What goes into `into` is what comes out of the coder `from`.
+type Bind = { into: i64 = 0, from: i64 = 0 }
+// What was packed as one, with the way back: `many` coders, one bind fewer, and the ins that are read from the archive, each of
+// which has its first one in a row for all packs.
+type Pack = {
+    coders: i64 = 0,
+    many: i64 = 0,
+    binds: i64 = 0,
+    streams: i64 = 0,
+    first: i64 = 0,
+    // The coder that gives what comes out in the end.
+    last: i64 = 0,
+    size: i64 = 0,
+    crc: i64 = -1,
+    files: i64 = 1,
+    locked: bool = false,
+}
+type Span = { from: i64, len: i64 }
+// The files in all packs, one after the other: how large, and their checksums.
+type Inside = { sizes: vec.Vec[i64], sums: vec.Vec[i64] }
+// What is needed to unpack any pack, of the list itself or of the files.
+type Base = {
+    data: []u8, of: ?[]Method = null, keys: Keys, memory: i64, spans: vec.Vec[Span], packs: vec.Vec[Pack],
+    coders: vec.Vec[Coder], binds: vec.Vec[Bind], loose: vec.Vec[i64],
+}
+fn Base.new(data: []u8, keys: Keys, memory: i64, alloc: mem.Allocator) -> Base {
+    return Base {
+        data, keys, memory, spans: vec.Vec.new[Span](alloc), packs: vec.Vec.new[Pack](alloc), coders: vec.Vec.new[Coder](alloc),
+        binds: vec.Vec.new[Bind](alloc), loose: vec.Vec.new[i64](alloc),
+    }
+}
+fn Base.clear(b: *Base) {
+    b.spans.clear()
+    b.packs.clear()
+    b.coders.clear()
+    b.binds.clear()
+    b.loose.clear()
+}
+fn Base.free(b: *Base) {
+    b.spans.free()
+    b.packs.free()
+    b.coders.free()
+    b.binds.free()
+    b.loose.free()
+}
+
+
+fn Base.pack(b: *Base, c: *Cur) -> void ! format.Err {
+    var p = Pack { coders: b.coders.len, binds: b.binds.len, first: b.loose.len }
+    p.many = try c.number()
+    if p.many < 1 { return err(format.Err.Corrupt) }
+    if p.many > MOST { return err(format.Err.Unsupported) }
+    var ins = 0
+    loop i in 0..p.many {
+        let flags = try c.byte()
+        if (flags & 0xc0) != 0 { return err(format.Err.Unsupported) }
+        var k = Coder { }
+        loop x in try c.take(flags & 15) { k.id = k.id << 8 | x as i64 }
+        if (flags & 15) > 7 { return err(format.Err.Unsupported) }
+        if (flags & 16) != 0 {
+            k.ins = try c.number()
+            if (try c.number()) != 1 { return err(format.Err.Unsupported) }
+        }
+        if (flags & 32) != 0 { k.said = try c.take(try c.number()) }
+        k.first = ins
+        if k.ins < 1 || k.ins > MOST - ins { return err(format.Err.Unsupported) }
+        ins += k.ins
+        if k.id == AES { p.locked = true }
+        b.coders.push(k)
+    }
+    // Each coder but the last goes into another.
+    var (into, from) = ([false; 32], [false; 32])
+    loop _ in 0..p.many - 1 {
+        let x = Bind { into: try c.number(), from: try c.number() }
+        if x.into >= ins || x.from >= p.many || into[x.into] || from[x.from] { return err(format.Err.Corrupt) }
+        into[x.into] = true
+        from[x.from] = true
+        b.binds.push(x)
+    }
+    loop i in 0..p.many { if !from[i] { p.last = i } }
+    p.streams = ins - (p.many - 1)
+    if p.streams < 1 { return err(format.Err.Corrupt) }
+    if p.streams == 1 {
+        loop i in 0..ins { if !into[i] { b.loose.push(i) } }
+        b.packs.push(p)
+        return ok()
+    }
+    loop _ in 0..p.streams {
+        let x = try c.number()
+        if x >= ins || into[x] { return err(format.Err.Corrupt) }
+        into[x] = true
+        b.loose.push(x)
+    }
+    b.packs.push(p)
+    return ok()
+}
+
+fn sum_of(a: i64, b: i64) -> i64 ! format.Err { return if b > (1 << 62) - a { err(format.Err.Corrupt) } else { ok(a + b) } }
+
+// Where the packs are and what they were made with, which `b` has from now on, and what is in them. `size` is where the streams
+// end.
+fn Base.lists(b: *Base, c: *Cur, size: i64, t: mem.Allocator) -> Inside ! format.Err {
+    let (spans, packs) = (&b.spans, &b.packs)
+    b.clear()
+    var (sizes, sums) = (vec.Vec.new[i64](t), vec.Vec.new[i64](t))
+    var id = try c.number()
+    if id == PACKED {
+        var at = try c.number()
+        let n = try c.many()
+        id = try c.number()
+        if id == SIZE {
+            loop _ in 0..n {
+                let len = try c.number()
+                if at > size || len > size - at { return err(format.Err.Truncated) }
+                spans.push(Span { from: HEAD + at, len })
+                at += len
+            }
+            id = try c.number()
+        }
+        if id == CRC {
+            let _ = try c.sums(n, t)
+            id = try c.number()
+        }
+        if id != END || spans.len != n { return err(format.Err.Corrupt) }
+        id = try c.number()
+    }
+    if id == UNPACKED {
+        try c.is(FOLDER)
+        let n = try c.many()
+        // Elsewhere: nothing writes that.
+        if (try c.byte()) != 0 { return err(format.Err.Unsupported) }
+        loop _ in 0..n { try b.pack(c) }
+        if b.loose.len != spans.len { return err(format.Err.Corrupt) }
+        try c.is(SIZES)
+        loop i in 0..n {
+            let p = ^packs.ptr[i]
+            loop k in 0..p[0].many { b.coders.ptr[p[0].coders + k].size = try c.number() }
+            p[0].size = b.coders.ptr[p[0].coders + p[0].last].size
+        }
+        id = try c.number()
+        if id == CRC {
+            let all = try c.sums(n, t)
+            loop i in 0..n { packs.ptr[i].crc = all[i] }
+            id = try c.number()
+        }
+        if id != END { return err(format.Err.Corrupt) }
+        id = try c.number()
+    }
+    var counted = false
+    if id == INSIDE {
+        id = try c.number()
+        counted = true
+        if id == COUNT {
+            loop i in 0..packs.len { packs.ptr[i].files = try c.many() }
+            id = try c.number()
+        }
+    }
+    var unknown = 0
+    loop i in 0..packs.len {
+        let p = ^packs.ptr[i]
+        let n = p[0].files
+        if n == 0 { continue }
+        if n > 1 && (id != SIZE || sizes.len + n > 8 * c.b.len) { return err(format.Err.Corrupt) }
+        var left = p[0].size
+        loop _ in 1..n {
+            let some = try c.number()
+            if some > left { return err(format.Err.Corrupt) }
+            sizes.push(some)
+            left -= some
+        }
+        sizes.push(left)
+        if n != 1 || p[0].crc < 0 { unknown += n }
+    }
+    if counted {
+        if id == SIZE { id = try c.number() }
+        var all = mem.alloc_array[i64](t, 0)[0..0]
+        if id == CRC {
+            all = try c.sums(unknown, t)
+            id = try c.number()
+        }
+        var k = 0
+        loop i in 0..packs.len {
+            let p = ^packs.ptr[i]
+            let own = p[0].files == 1 && p[0].crc >= 0
+            loop _ in 0..p[0].files {
+                sums.push(if own { p[0].crc } else if k < all.len { all[k] } else { -1 })
+                if !own { k += 1 }
+            }
+        }
+        if id != END { return err(format.Err.Corrupt) }
+        id = try c.number()
+    } else {
+        loop i in 0..packs.len { sums.push(packs.ptr[i].crc) }
+    }
+    if id != END { return err(format.Err.Corrupt) }
+    return ok(Inside { sizes, sums })
+}
+
+// ---------------------------------------------------------------------------
+// Unpacking
+
+// One reader as the other kind, for the next to read from.
+type Link = { r: format.Reader }
+fn Link.read_some(k: *Link, buf: []u8) -> i64 ! io.IoErr { return k.r.read_some(buf) }
+
+// A pack that is being read: the readers, the first ones first, and what is still to come of it.
+type Flow = { all: vec.Vec[*Link], pack: i64, at: i64 = 0, size: i64, b: []u8, alloc: mem.Allocator }
+fn Flow.free(f: *Flow) {
+    let alloc = f.alloc
+    loop i in 0..f.all.len {
+        let k = f.all.ptr[f.all.len - 1 - i]
+        k.r.free()
+        mem.destroy(alloc, k)
+    }
+    f.all.free()
+    alloc.free(f.b.ptr, f.b.len as u64, 1)
+    mem.destroy(alloc, f)
+}
+fn Flow.some(f: *Flow, room: []u8) -> i64 ! format.Err {
+    let n = f.all.ptr[f.all.len - 1].r.read_some(room) catch {
+        // The first that failed knows why; the others only that it did.
+        loop k in f.all.slice() {
+            let why = k.r.why()
+            if why != null { return err(why) }
+        }
+        return err(format.Err.Failed)
+    }
+    return ok(n)
+}
+fn Flow.next(f: *Flow, room: []u8) -> i64 ! format.Err {
+    let left = f.size - f.at
+    let n = try f.some(if left < room.len { room[0..left] } else { room })
+    if n == 0 && left > 0 { return err(format.Err.Truncated) }
+    f.at += n
+    // Then it has to be the end for the steps as well, some of which have a checksum there.
+    if left > 0 && n == left {
+        var more: [1]u8 = [0]
+        if (try f.some(more[..])) != 0 { return err(format.Err.Corrupt) }
+    }
+    return ok(n)
+}
+
+// Puts the reader for what comes out of coder `i`, and all that it needs before it, to the end of `f.all`.
+fn Base.build(b: *Base, p: *Pack, i: i64, f: *Flow, used: *[32]bool) -> void ! format.Err {
+    if used[i] { return err(format.Err.Corrupt) }
+    used[i] = true
+    let k = &b.coders.ptr[p.coders + i]
+    // The steps take what they want out of it, and not the row itself.
+    let from = mem.alloc_array[io.Reader](f.alloc, k.ins)[0..k.ins]
+    defer mem.free_array[io.Reader](f.alloc, from.ptr, from.len)
+    loop j in 0..k.ins {
+        let into = k.first + j
+        var found = false
+        loop x in b.binds.slice()[p.binds..p.binds + p.many - 1] {
+            if x.into == into {
+                try b.build(p, x.from, f, used)
+                found = true
+            }
+        }
+        if !found {
+            loop s in 0..p.streams {
+                if b.loose.ptr[p.first + s] != into { continue }
+                let span = b.spans.ptr[p.first + s]
+                let bytes = mem.create[stream.Bytes](f.alloc)
+                bytes.* = stream.Bytes { data: b.data[span.from..span.from + span.len] }
+                let r = hold(Raw { bytes, alloc: f.alloc }, f.alloc)
+                let link = mem.create[Link](f.alloc)
+                link.* = Link { r }
+                f.all.push(link)
+            }
+        }
+        from[j] = f.all.ptr[f.all.len - 1]
+    }
+    let of = b.of
+    loop m in if of != null { of } else { Usual[..] } {
+        if m.id != k.id { continue }
+        let open = m.open
+        var step = Step { from, said: k.said, size: k.size, memory: b.memory, keys: &b.keys, alloc: f.alloc }
+        let r = try open(&step)
+        let link = mem.create[Link](f.alloc)
+        link.* = Link { r }
+        f.all.push(link)
+        return ok()
+    }
+    return err(format.Err.Unsupported)
+}
+fn Base.start(b: *Base, i: i64, alloc: mem.Allocator) -> *Flow ! format.Err {
+    let p = &b.packs.ptr[i]
+    let f = mem.create[Flow](alloc)
+    f.* = Flow { all: vec.Vec.new[*Link](alloc), pack: i, size: p.size, b: mem.alloc_bytes(alloc, 65536)[0..65536], alloc }
+    errdefer f.free()
+    var used = [false; 32]
+    try b.build(p, p.last, f, &used)
+    return ok(f)
+}
+
+// ---------------------------------------------------------------------------
+// The archive
+
+// Where an entry's bytes are: the pack, how many there are before it in there, and its checksum, -1 if none. No pack if it is
+// empty.
+type Own = { pack: i64 = -1, at: i64 = 0, crc: i64 = -1 }
+
+up type Archive = {
+    all: vec.Vec[files.Entry],
+    /// What it can unpack: `Usual`, unless it is set to `Every[..]` or to a list of one's own.
+    of: ?[]Method = null,
+    own: vec.Vec[Own],
+    index: files.Index,
+    // Names, and all that the list says.
+    texts: mem.Arena,
+    base: Base,
+    // The pack that was read from last, and how far.
+    now: ?*Flow = null,
+    // The password was right once.
+    proved: bool = false,
+    alloc: mem.Allocator,
+}
+fn Archive.let_go(a: *Archive) {
+    let f = a.now
+    if f != null { f.free() }
+    a.now = null
+}
+up fn Archive.free(a: *Archive) {
+    a.let_go()
+    a.all.free()
+    a.own.free()
+    a.index.free()
+    a.base.free()
+    a.texts.destroy()
+}
+/// All that is in it, in the order in which it is quickest to unpack.
+up fn Archive.entries(a: *Archive) -> []files.Entry { return a.all.slice() }
+/// The entry of that name.
+up fn Archive.find(a: *Archive, name: str) -> ?files.Entry {
+    let i = a.index.find(a.all.slice(), name)
+    if i == null { return null }
+    return a.all.ptr[i]
+}
+
+// What a failure means where the password was never right before.
+fn told(e: format.Err, guess: bool) -> format.Err {
+    if !guess { return e }
+    return match e {
+        Truncated | Corrupt | Mismatch | TooLarge => format.Err.Locked
+        _ => e
+    }
+}
+
+// Files, folders and links of the list, whose streams come from `z`.
+fn Archive.entries_of(a: *Archive, c: *Cur, z: *Inside, how: *files.Reading, t: mem.Allocator) -> void ! format.Err {
+    let (packs, spans) = (&a.base.packs, &a.base.spans)
+    let n = try c.many()
+    if n > how.entries { return err(format.Err.TooLarge) }
+    let no = mem.alloc_array[bool](t, n)[0..n]
+    loop i in 0..n { no[i] = false }
+    // Which have no bytes, and which of those are files.
+    var (empty, plain) = (no, no)
+    var (names, times, kinds) = (c.b[0..0], mem.alloc_array[i64](t, n)[0..n], mem.alloc_array[i64](t, n)[0..n])
+    loop i in 0..n {
+        times[i] = 0
+        kinds[i] = 0
+    }
+    loop {
+        let id = try c.number()
+        if id == END { break }
+        var p = Cur { b: try c.take(try c.number()) }
+        if id == EMPTY {
+            empty = try p.bits(n, t)
+        } else if id == EMPTY_FILE {
+            var many = 0
+            loop e in empty { many += e as i64 }
+            let some = try p.bits(many, t)
+            plain = mem.alloc_array[bool](t, n)[0..n]
+            var k = 0
+            loop i in 0..n {
+                plain[i] = empty[i] && some[k]
+                k += empty[i] as i64
+            }
+        } else if id == NAMES {
+            if (try p.byte()) != 0 { return err(format.Err.Unsupported) }
+            names = p.b[1..]
+        } else if id == TIME || id == ATTRIBUTES {
+            let known = try p.known(n, t)
+            if (try p.byte()) != 0 { return err(format.Err.Unsupported) }
+            loop i in 0..n {
+                if !known[i] { continue }
+                if id == TIME { times[i] = get64((try p.take(8)).ptr) } else { kinds[i] = get32((try p.take(4)).ptr) }
+            }
+        } else if id == ANTI {
+            // Says what is to be deleted: a difference between two archives, and none by itself.
+            return err(format.Err.Unsupported)
+        }
+    }
+    var (at, bytes, pack, inside, before, all) = (0, 0, 0, 0, 0, 0)
+    loop i in 0..n {
+        let from = at
+        loop at + 1 < names.len && (names[at] != 0 || names[at + 1] != 0) { at += 2 }
+        if at + 1 >= names.len { return err(format.Err.Corrupt) }
+        // It may begin at any address.
+        let wide = mem.alloc_array[u16](t, (at - from) / 2)[0..(at - from) / 2]
+        mem.copy_bytes(wide.ptr as ^u8, ^names.ptr[from], at - from)
+        at += 2
+        let text = utf8.from_utf16(wide, &a.texts) catch { return err(format.Err.Corrupt) }
+        let name = files.name_of(^text[..], true, &a.texts)
+        if name == null { return err(format.Err.Corrupt) }
+        var own = Own { }
+        var (size, packed, locked) = (0, 0, false)
+        if !empty[i] {
+            loop pack < packs.len && inside == packs.ptr[pack].files {
+                pack += 1
+                inside = 0
+                before = 0
+            }
+            if pack == packs.len { return err(format.Err.Corrupt) }
+            let p = ^packs.ptr[pack]
+            size = z.sizes.ptr[bytes]
+            own = Own { pack, at: before, crc: z.sums.ptr[bytes] }
+            bytes += 1
+            inside += 1
+            before += size
+            packed = size
+            locked = p[0].locked
+            if p[0].files == 1 {
+                packed = 0
+                loop s in 0..p[0].streams { packed += spans.ptr[p[0].first + s].len }
+            }
+        }
+        if name.len == 0 { continue }
+        // What Unix says of it stands in the upper half, if there is a mark for that.
+        let unix = if (kinds[i] & 0x8000) != 0 { kinds[i] >> 28 } else { 0 }
+        let kind = if (empty[i] && !plain[i]) || unix == 4 {
+            files.Kind.Folder
+        } else if unix == 10 {
+            files.Kind.Link
+        } else if (kinds[i] & 0x400) != 0 || (unix != 0 && unix != 8) {
+            files.Kind.Other
+        } else {
+            files.Kind.File
+        }
+        if !how.allow(a.all.len, all, size) { return err(format.Err.TooLarge) }
+        all += size
+        a.own.push(own)
+        a.all.push(files.Entry {
+            name,
+            kind,
+            size,
+            packed,
+            modified: if times[i] == 0 { null } else { date.from_unix_millis(times[i] / 10000 - SINCE) },
+            locked,
+            at: a.all.len,
+        })
+        if a.index.add(a.all.slice()) != null { return err(format.Err.Corrupt) }
+    }
+    return ok()
+}
+
+/// The archive in `data`, which has to stay where it is. Its list is unpacked and read whole; none of the files is. `NotThis`
+/// if it does not begin as one, `TooLarge` if it says that it has more than `how` allows, `Locked` if the list itself needs a
+/// password.
+up fn open(data: []u8, how: files.Reading, alloc: mem.Allocator) -> Archive ! format.Err {
+    loop i in 0..MAGIC.len {
+        if i == data.len && i > 0 { return err(format.Err.Truncated) }
+        if i == data.len || data[i] != MAGIC[i] { return err(format.Err.NotThis) }
+    }
+    if data.len < HEAD { return err(format.Err.Truncated) }
+    if data[6] != 0 { return err(format.Err.Unsupported) }
+    if hash.crc32(data[12..HEAD]) as i64 != get32(^data.ptr[8]) { return err(format.Err.Corrupt) }
+    let (from, size) = (get64(^data.ptr[12]), get64(^data.ptr[20]))
+    if from < 0 || size < 0 || from > data.len - HEAD || size > data.len - HEAD - from { return err(format.Err.Truncated) }
+    var reading = how
+    var a = Archive {
+        all: vec.Vec.new[files.Entry](alloc),
+        own: vec.Vec.new[Own](alloc),
+        index: files.Index.new(alloc),
+        texts: mem.Arena.new(alloc),
+        base: Base.new(data, Keys { lock: how.lock }, how.memory, alloc),
+        alloc,
+    }
+    errdefer a.free()
+    if size == 0 { return ok(a) }
+    var list = data[HEAD + from..HEAD + from + size]
+    if hash.crc32(list) as i64 != get32(^data.ptr[28]) { return err(format.Err.Corrupt) }
+    var t = mem.Arena.new(alloc)
+    defer t.destroy()
+    var guess = false
+    loop round in 0..5 {
+        var c = Cur { b: list }
+        let id = c.number() catch |e| { return err(told(e, guess)) }
+        if id == HEADER {
+            // It made sense, so the password was right, if there was one.
+            a.proved = guess
+            var next = try c.number()
+            if next == PROPERTIES {
+                loop {
+                    if (try c.number()) == END { break }
+                    let _ = try c.take(try c.number())
+                }
+                next = try c.number()
+            }
+            var z = Inside { sizes: vec.Vec.new[i64](&t), sums: vec.Vec.new[i64](&t) }
+            a.base.packs.clear()
+            if next == MAIN {
+                z = try a.base.lists(&c, from, &t)
+                next = try c.number()
+            }
+            if next == FILES {
+                try a.entries_of(&c, &z, &reading, &t)
+                next = try c.number()
+            }
+            return if next == END { ok(a) } else { err(format.Err.Corrupt) }
+        }
+        if id != PACKED_HEADER || round == 4 { return err(told(format.Err.Corrupt, guess)) }
+        // The list is packed itself: by all that there are with LZMA, so it does not need `of`.
+        let _ = a.base.lists(&c, from, &t) catch |e| { return err(told(e, guess)) }
+        if a.base.packs.len != 1 { return err(told(format.Err.Corrupt, guess)) }
+        let p = a.base.packs.ptr[0]
+        if p.size > 1 << 30 || p.size / 1024 > how.entries { return err(format.Err.TooLarge) }
+        guess = guess || p.locked
+        let f = a.base.start(0, alloc) catch |e| { return err(told(e, guess)) }
+        defer f.free()
+        // What is said of names and steps points into it.
+        var room = vec.Vec.new[u8](&a.texts)
+        loop f.at < f.size {
+            let n = f.next(f.b) catch |e| { return err(told(e, guess)) }
+            room.extend(f.b[0..n])
+        }
+        list = room.ptr[0..room.len]
+        if p.crc >= 0 && hash.crc32(list) as i64 != p.crc { return err(told(format.Err.Mismatch, guess)) }
+        // It is right for sure.
+        if p.crc >= 0 { guess = false }
+    }
+    return err(format.Err.Corrupt)
+}
+
+// Goes to the entry in its pack: on from where the last one ended if that can be.
+fn Archive.reach(a: *Archive, o: *Own, f: *Flow) -> void ! format.Err {
+    loop f.at < o.at {
+        let left = o.at - f.at
+        let _ = try f.next(if left < f.b.len { f.b[0..left] } else { f.b })
+    }
+    return ok()
+}
+fn Archive.flow(a: *Archive, o: *Own) -> *Flow ! format.Err {
+    let had = a.now
+    if had != null && had.pack == o.pack && had.at <= o.at { return ok(had) }
+    a.let_go()
+    a.base.of = a.of
+    let f = try a.base.start(o.pack, a.alloc)
+    a.now = f
+    return ok(f)
+}
+fn Archive.send(a: *Archive, o: *Own, size: i64, to: *stream.Out) -> void ! format.Err {
+    let f = try a.flow(o)
+    try a.reach(o, f)
+    var sum = hash.Crc32.new()
+    var left = size
+    loop left > 0 {
+        let n = try f.next(if left < f.b.len { f.b[0..left] } else { f.b })
+        sum.update(f.b[0..n])
+        to.send(f.b[0..n])
+        if to.failed { return err(format.Err.Failed) }
+        left -= n
+    }
+    if o.crc >= 0 {
+        if sum.finish() as i64 != o.crc { return err(format.Err.Mismatch) }
+        if a.base.packs.ptr[o.pack].locked { a.proved = true }
+    }
+    return ok()
+}
+/// Writes an entry's bytes to a writer. The one after it, asked for next, goes on from there.
+up fn Archive.write_to(a: *Archive, e: files.Entry, to: io.Writer) -> void ! format.Err {
+    let o = &a.own.ptr[e.at]
+    if o.pack < 0 { return ok() }
+    var out = stream.Out { to }
+    a.send(o, e.size, &out) catch |why| {
+        a.let_go()
+        return err(told(why, a.base.packs.ptr[o.pack].locked && !a.proved))
+    }
+    return ok()
+}
+type Onto = { out: *vec.Vec[u8], full: bool = false }
+fn Onto.write_some(o: *Onto, b: []u8) -> i64 {
+    o.out.try_reserve(b.len) catch {
+        o.full = true
+        return 0
+    }
+    o.out.extend(b)
+    return b.len
+}
+/// An entry's bytes.
+up fn Archive.read(a: *Archive, e: files.Entry, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    var out = vec.Vec.new[u8](alloc)
+    errdefer out.free()
+    // What it says is believed up to 64 MB.
+    out.try_reserve(if e.size < 1 << 26 { e.size } else { 1 << 26 }) catch { return err(format.Err.NoMemory) }
+    var onto = Onto { out: &out }
+    a.write_to(e, &onto) catch |why| { return err(if onto.full { format.Err.NoMemory } else { why }) }
+    return ok(out)
+}
+
+/// An entry's bytes as they are asked for, whatever else is read meanwhile: it unpacks for itself, from the beginning of the
+/// pack.
+up type Reader = { f: ?*Flow, sum: hash.Crc32, crc: i64, left: i64, guess: bool, failed: ?format.Err = null }
+up fn Archive.reader(a: *Archive, e: files.Entry, alloc: mem.Allocator) -> Reader ! format.Err {
+    let o = &a.own.ptr[e.at]
+    let sum = hash.Crc32.new()
+    if o.pack < 0 { return ok(Reader { f: null, sum, crc: -1, left: 0, guess: false }) }
+    let guess = a.base.packs.ptr[o.pack].locked && !a.proved
+    a.base.of = a.of
+    let f = a.base.start(o.pack, alloc) catch |why| { return err(told(why, guess)) }
+    a.reach(o, f) catch |why| {
+        f.free()
+        return err(told(why, guess))
+    }
+    return ok(Reader { f, sum, crc: o.crc, left: e.size, guess })
+}
+up fn Reader.free(r: *Reader) {
+    let f = r.f
+    if f != null { f.free() }
+}
+/// The next bytes; 0 at the end, once the checksum was right. After a failure `why` has it.
+up fn Reader.read_some(r: *Reader, buf: []u8) -> i64 ! io.IoErr {
+    if r.failed != null { return err(io.IoErr.Failed) }
+    let f = r.f
+    if f == null || r.left == 0 || buf.len == 0 { return ok(0) }
+    let n = f.next(if r.left < buf.len { buf[0..r.left] } else { buf }) catch |why| {
+        r.failed = told(why, r.guess)
+        return err(io.IoErr.Failed)
+    }
+    r.sum.update(buf[0..n])
+    r.left -= n
+    // With the last bytes, for nobody has to ask again.
+    if r.left == 0 && r.crc >= 0 && r.sum.finish() as i64 != r.crc {
+        r.failed = told(format.Err.Mismatch, r.guess)
+        return err(io.IoErr.Failed)
+    }
+    return ok(n)
+}
+up fn Reader.why(r: *Reader) -> ?format.Err { return r.failed }
+
+/// Reads where links lead, which stands where a file has its bytes: before `extract`, which does it itself, they have no `to`.
+up fn Archive.follow(a: *Archive) -> void ! format.Err {
+    loop i in 0..a.all.len {
+        let e = &a.all.ptr[i]
+        if e.kind != files.Kind.Link || e.to.len > 0 { continue }
+        if e.size > 4096 { return err(format.Err.Unsafe) }
+        var b = try a.read(e.*, &a.texts)
+        e.to = b.ptr[0..b.len] as str
+    }
+    return ok()
+}
+/// Writes all of it below `folder`, by the rules of `files.extract`.
+up fn Archive.extract(a: *Archive, folder: str, how: files.How, alloc: mem.Allocator) -> files.Done ! format.Err {
+    try a.follow()
+    // It goes through what is packed as one from its beginning, and holds one place in it.
+    var h = how
+    h.many = null
+    return files.extract(a, folder, h, alloc)
+}
+
+// ---------------------------------------------------------------------------
+// Writing
+
+/// Where an archive goes: written from its beginning to its end, and then once more at its front, for that says where the list
+/// is.
+up type Place = interface {
+    fn write_some(self, b: []u8) -> i64
+    /// Writes `b` over what stands `back` bytes before the end, and goes on at the end. False if it cannot.
+    fn front(self, back: i64, b: []u8) -> bool
+}
+/// A file, from where it stands.
+up type ToFile = { f: *fs.File }
+up fn ToFile.write_some(t: *ToFile, b: []u8) -> i64 { return t.f.write_some(b) }
+up fn ToFile.front(t: *ToFile, back: i64, b: []u8) -> bool {
+    let f = t.f.*
+    let _ = f.seek(-back, fs.Seek.Current) catch { return false }
+    f.write(b) catch { return false }
+    let _ = f.seek(back - b.len, fs.Seek.Current) catch { return false }
+    return true
+}
+/// Memory.
+up type ToMemory = { out: vec.Vec[u8] }
+up fn ToMemory.write_some(t: *ToMemory, b: []u8) -> i64 {
+    t.out.extend(b)
+    return b.len
+}
+up fn ToMemory.front(t: *ToMemory, back: i64, b: []u8) -> bool {
+    mem.copy_bytes(^t.out.ptr[t.out.len - back], b.ptr, b.len)
+    return true
+}
+
+/// How a pack is made. One's own can be written and read with a `Method` beside it.
+up type Packs = interface {
+    fn id(self) -> i64
+    /// Puts what whoever reads it has to know after what is in `out`.
+    fn says(self, out: *vec.Vec[u8])
+    /// `size` is how much there will be, which is known where it is not much, so that little has small tables; `free` of what
+    /// it gives frees all of it.
+    fn writer(self, to: io.Writer, size: i64, alloc: mem.Allocator) -> format.Writer
+}
+
+type Two = { to: stream.Out, f: write.Flow }
+fn Two.send(w: *Two) {
+    w.to.send(w.f.t.k.out.slice())
+    w.f.t.k.out.clear()
+}
+fn Two.write_some(w: *Two, b: []u8) -> i64 {
+    var at = 0
+    loop at < b.len {
+        at += w.f.add(b[at..])
+        w.send()
+    }
+    return if w.to.failed { 0 } else { b.len }
+}
+fn Two.finish(w: *Two) -> void ! format.Err {
+    w.f.finish()
+    w.send()
+    return if w.to.failed { err(format.Err.Failed) } else { ok() }
+}
+fn Two.free(w: *Two) { w.f.free() }
+type Guessing = { to: stream.Out, p: guessing.Packing[model.H, range.Writer] }
+fn Guessing.write_some(g: *Guessing, b: []u8) -> i64 {
+    var at = 0
+    loop at < b.len {
+        let n = if b.len - at < 65536 { b.len - at } else { 65536 }
+        g.p.add(b[at..at + n])
+        g.to.send(g.p.out.slice())
+        g.p.out.clear()
+        at += n
+    }
+    return if g.to.failed { 0 } else { b.len }
+}
+fn Guessing.finish(g: *Guessing) -> void ! format.Err {
+    g.p.finish(false)
+    g.to.send(g.p.out.slice())
+    g.p.out.clear()
+    return if g.to.failed { err(format.Err.Failed) } else { ok() }
+}
+fn Guessing.free(g: *Guessing) {
+    g.p.free()
+    g.p.out.free()
+}
+type Storing = { to: stream.Out }
+fn Storing.write_some(w: *Storing, b: []u8) -> i64 {
+    w.to.send(b)
+    return if w.to.failed { 0 } else { b.len }
+}
+fn Storing.finish(w: *Storing) -> void ! format.Err { return if w.to.failed { err(format.Err.Failed) } else { ok() } }
+fn Storing.free(w: *Storing) { }
+
+// A writer, and the memory that it is in.
+type HeldWriter[W] = { w: W, alloc: mem.Allocator }
+fn HeldWriter.write_some[W](h: *HeldWriter[W], b: []u8) -> i64 { return h.w.write_some(b) }
+fn HeldWriter.finish[W](h: *HeldWriter[W]) -> void ! format.Err { return h.w.finish() }
+fn HeldWriter.free[W](h: *HeldWriter[W]) {
+    h.w.free()
+    mem.destroy(h.alloc, h)
+}
+fn hold_writer[W](w: W, alloc: mem.Allocator) -> *HeldWriter[W] {
+    let h = mem.create[HeldWriter[W]](alloc)
+    h.* = HeldWriter[W] { w, alloc }
+    return h
+}
+
+/// What 7-Zip takes too, and every program that opens 7z can read.
+up type Lzma2 = { effort: write.Effort = write.Usual, shape: read.Shape = read.Shape { } }
+up fn Lzma2.id(d: *Lzma2) -> i64 { return LZMA2 }
+up fn Lzma2.says(d: *Lzma2, out: *vec.Vec[u8]) {
+    // The smallest that is no less: 2 or 3, moved up.
+    var x = 0
+    loop x < 39 && ((2 | (x & 1)) << ((x >> 1) + 11)) < d.effort.window { x += 1 }
+    out.push(x as u8)
+}
+up fn Lzma2.writer(d: *Lzma2, to: io.Writer, size: i64, alloc: mem.Allocator) -> format.Writer {
+    let k = write.Packing.new(d.effort, d.shape, size, vec.Vec.new[u8](alloc), alloc)
+    return hold_writer(Two { to: stream.Out { to }, f: write.Flow { t: write.Two { k }, two: true, hold: vec.Vec.new[u8](alloc) } }, alloc)
+}
+
+/// The smallest for texts, and as slow to read as to write. `order` is 2 to 64, `memory` MB, which reading takes as well.
+up type Ppmd = { order: i64 = 6, memory: i64 = 16 }
+up fn Ppmd.id(d: *Ppmd) -> i64 { return 0x030401 }
+up fn Ppmd.says(d: *Ppmd, out: *vec.Vec[u8]) {
+    out.push(d.order as u8)
+    loop k in 0..4 { out.push(((d.memory << 20) >> (8 * k)) as u8) }
+}
+up fn Ppmd.writer(d: *Ppmd, to: io.Writer, size: i64, alloc: mem.Allocator) -> format.Writer {
+    let p = guessing.Packing.new[model.H, range.Writer](d.memory << 20, d.order, false, vec.Vec.new[u8](alloc), alloc)
+    return hold_writer(Guessing { to: stream.Out { to }, p }, alloc)
+}
+
+/// Fast to read, and read by all.
+up type Deflate = { effort: deflate.Effort = deflate.Usual }
+up fn Deflate.id(d: *Deflate) -> i64 { return 0x040108 }
+up fn Deflate.says(d: *Deflate, out: *vec.Vec[u8]) { }
+up fn Deflate.writer(d: *Deflate, to: io.Writer, size: i64, alloc: mem.Allocator) -> format.Writer {
+    return hold_writer(deflate.Writer.new(to, deflate.Settings { effort: d.effort }, alloc), alloc)
+}
+up type Bzip2 = { block: i64 = 9 }
+up fn Bzip2.id(d: *Bzip2) -> i64 { return 0x040202 }
+up fn Bzip2.says(d: *Bzip2, out: *vec.Vec[u8]) { }
+up fn Bzip2.writer(d: *Bzip2, to: io.Writer, size: i64, alloc: mem.Allocator) -> format.Writer {
+    return hold_writer(bzip2.Writer.new(to, bzip2.Settings { block: d.block }, alloc), alloc)
+}
+/// The fastest to read for what it saves. 7-Zip's own maker does not have it in 7z, only those who added to his program.
+up type Zstd = { effort: zstd.Effort = zstd.Usual }
+up fn Zstd.id(d: *Zstd) -> i64 { return 0x04f71101 }
+up fn Zstd.says(d: *Zstd, out: *vec.Vec[u8]) { out.extend([1 as u8, 5, 3, 0, 0][..]) }
+up fn Zstd.writer(d: *Zstd, to: io.Writer, size: i64, alloc: mem.Allocator) -> format.Writer {
+    return hold_writer(zstd.Writer.new(to, zstd.Settings { effort: d.effort, checksum: false }, alloc), alloc)
+}
+/// Not packed: for what is packed already.
+up type Stored = { nothing: u8 = 0 }
+up fn Stored.id(d: *Stored) -> i64 { return 0 }
+up fn Stored.says(d: *Stored, out: *vec.Vec[u8]) { }
+up fn Stored.writer(d: *Stored, to: io.Writer, size: i64, alloc: mem.Allocator) -> format.Writer { return hold_writer(Storing { to: stream.Out { to } }, alloc) }
+up let STORED: Stored = Stored { }
+let LZMA2S: Lzma2 = Lzma2 { }
+
+let NONE: [1]filter.Kind = [filter.X86]
+/// How what is added is packed.
+up type How = {
+    with: Packs = &LZMA2S,
+    /// What is done to the bytes before, three at most, those of `base/filter`: `X86` for programs, `delta(4)` for pixels.
+    filters: []filter.Kind = NONE[0..0],
+    /// A new pack begins once there are so many bytes in one: to get at a file, no more than that has to be unpacked before it.
+    /// 0 puts each file by itself.
+    solid: i64 = 64 << 20,
+}
+/// What is said of a file.
+up type File = {
+    /// In UTC. Without it there is none in the archive, so the same files give the same bytes on any day.
+    modified: ?date.DateTime = null,
+}
+
+// Where the packed bytes go, and what locks them on the way: at a place of its own, for a writer points at it.
+type Sink = {
+    to: Place,
+    failed: bool = false,
+    // Bytes that came and that went, of this pack, and what went in all.
+    came: i64 = 0,
+    went: i64 = 0,
+    all: i64 = 0,
+    with: ?format.Crypto = null,
+    last: [16]u8 = [0; 16],
+    room: vec.Vec[u8],
+}
+fn Sink.put(k: *Sink, b: []u8) {
+    if k.failed || b.len == 0 { return }
+    if k.to.write_some(b) != b.len { k.failed = true }
+    k.went += b.len
+    k.all += b.len
+}
+fn Sink.lock_some(k: *Sink, with: format.Crypto) {
+    let n = k.room.len & ~15
+    lock.close_chain(with, &k.last, k.room.slice()[0..n])
+    k.put(k.room.slice()[0..n])
+    mem.move_bytes(k.room.ptr, ^k.room.ptr[n], k.room.len - n)
+    k.room.truncate(k.room.len - n)
+}
+fn Sink.write_some(k: *Sink, b: []u8) -> i64 {
+    k.came += b.len
+    let with = k.with
+    if with == null {
+        k.put(b)
+    } else {
+        k.room.extend(b)
+        k.lock_some(with)
+    }
+    return if k.failed { 0 } else { b.len }
+}
+fn Sink.end(k: *Sink) {
+    let with = k.with
+    if with == null { return }
+    loop (k.room.len & 15) != 0 { k.room.push(0) }
+    k.lock_some(with)
+}
+
+// A pack that is done: the steps to it as the list has them, and how much of it there was, was before it was locked, and is.
+type Done = { steps: []u8, many: i64, size: i64, inner: i64, packed: i64, files: i64, locked: bool }
+type One = { name: str, size: i64, crc: u32, modified: ?date.DateTime, kind: files.Kind }
+
+/// Makes an archive as it goes; holds only the list. `finish` has to be called at the end.
+up type Writer = {
+    sink: *Sink,
+    how: How,
+    /// Locks what is packed from then on, with AES of 256 bits; it has to have a `with`. If it is set when `finish` is called,
+    /// the list is locked too, unless `names` is true: then what is in there can be seen by all, only not read.
+    lock: ?format.Lock = null,
+    names: bool = false,
+    /// To try one password takes two to the power of this sums: 19 is what all programs have, and 24 the most. More is slower
+    /// for all.
+    power: i64 = 19,
+    keys: Keys = Keys { },
+    // The pack that is open, and its first bytes, which wait until it is known whether they are all.
+    open: bool = false,
+    now: ?format.Writer = null,
+    first: vec.Vec[u8],
+    chain: filter.Chain,
+    hold: vec.Vec[u8],
+    size: i64 = 0,
+    many: i64 = 0,
+    packs: vec.Vec[Done],
+    all: vec.Vec[One],
+    texts: mem.Arena,
+    done: bool = false,
+    failed: ?format.Err = null,
+    alloc: mem.Allocator,
+}
+/// `to` is a `ToFile`, a `ToMemory` or one's own.
+up fn Writer.new(to: Place, how: How, alloc: mem.Allocator) -> Writer {
+    let sink = mem.create[Sink](alloc)
+    sink.* = Sink { to, room: vec.Vec.new[u8](alloc) }
+    // Its front, which is known at the end.
+    sink.put([0 as u8; 32][..])
+    sink.all = 0
+    return Writer {
+        sink, how, chain: filter.Chain.new(NONE[0..0], false), hold: vec.Vec.new[u8](alloc), first: vec.Vec.new[u8](alloc), packs: vec.Vec.new[Done](alloc),
+        all: vec.Vec.new[One](alloc), texts: mem.Arena.new(alloc), alloc,
+    }
+}
+/// Gives its memory back. Without `finish` before it, what was written is no archive.
+up fn Writer.free(w: *Writer) {
+    let now = w.now
+    if now != null { now.free() }
+    w.now = null
+    w.sink.room.free()
+    mem.destroy(w.alloc, w.sink)
+    w.hold.free()
+    w.first.free()
+    w.packs.free()
+    w.all.free()
+    w.texts.destroy()
+}
+
+// A number as `Cur.number` reads it.
+fn put_number(out: *vec.Vec[u8], x: i64) {
+    var (n, first) = (0, 0)
+    loop n < 8 && x >> (7 * (n + 1)) != 0 {
+        first |= 0x80 >> n
+        n += 1
+    }
+    out.push((first | (if n < 8 { x >> (8 * n) } else { 0 })) as u8)
+    loop k in 0..n { out.push((x >> (8 * k)) as u8) }
+}
+fn put32(out: *vec.Vec[u8], x: u32) { loop k in 0..4 { out.push((x >> (8 * k) as u32) as u8) } }
+fn put64(out: *vec.Vec[u8], x: i64) { loop k in 0..8 { out.push((x >> (8 * k)) as u8) } }
+
+// A step: what it is called, the lowest byte last, and what it says.
+fn put_step(out: *vec.Vec[u8], id: i64, said: []u8) {
+    var n = 1
+    loop n < 8 && id >> (8 * n) != 0 { n += 1 }
+    out.push((n | (if said.len > 0 { 32 } else { 0 })) as u8)
+    loop k in 0..n { out.push((id >> (8 * (n - 1 - k))) as u8) }
+    if said.len > 0 {
+        put_number(out, said.len)
+        out.extend(said)
+    }
+}
+// What 7z calls them; the first six have had longer names since before there were short ones, which old programs know.
+fn id_of(kind: *filter.Kind) -> i64 {
+    return match kind.number {
+        4 => 0x03030103
+        5 => 0x03030205
+        6 => 0x03030401
+        7 => 0x03030501
+        8 => 0x03030701
+        9 => 0x03030805
+        _ => kind.number
+    }
+}
+
+// So much waits.
+let EARLY: i64 = 1 << 20
+fn Writer.begin(w: *Writer) {
+    let k = w.sink
+    k.came = 0
+    k.went = 0
+    k.with = null
+    w.size = 0
+    w.many = 0
+    w.hold.clear()
+    w.chain = filter.Chain.new(w.how.filters, false)
+    // From the last step back to the first.
+    var steps = vec.Vec.new[u8](&w.texts)
+    var said = vec.Vec.new[u8](&w.texts)
+    loop f in w.how.filters { put_step(&steps, id_of(&f), if f.by > 0 { [(f.by - 1) as u8][..] } else { "" }) }
+    w.how.with.says(&said)
+    put_step(&steps, w.how.with.id(), said.slice())
+    let given = w.lock
+    if given != null {
+        w.keys.lock = given
+        if w.keys.salts < 0 {
+            rand.fill_secure(w.keys.salt[..])
+            let salt = w.keys.salt
+            let _ = w.keys.get(w.power, salt[..], w.alloc) catch { panic("seven: a lock to write with needs its `with`, and `power` is 24 at most") }
+        }
+        let with = given.with
+        if with != null {
+            with.key(w.keys.key[..])
+            k.with = with
+        }
+        rand.fill_secure(k.last[..])
+        said.clear()
+        said.push((w.power | 0xc0) as u8)
+        said.push(0xff)
+        said.extend(w.keys.salt[..])
+        said.extend(k.last[..])
+        put_step(&steps, AES, said.slice())
+    }
+    w.open = true
+    w.packs.push(Done { steps: steps.ptr[0..steps.len], many: w.how.filters.len + 1 + (given != null) as i64, size: 0, inner: 0, packed: 0, files: 0, locked: given != null })
+}
+// What the filters are done with.
+fn Writer.pack(w: *Writer, b: []u8) {
+    var now = w.now
+    if now == null {
+        if w.first.len + b.len <= EARLY {
+            w.first.extend(b)
+            return
+        }
+        let new = w.how.with.writer(w.sink, 1 << 40, w.alloc)
+        let _ = new.write_some(w.first.slice())
+        w.first.clear()
+        w.now = new
+        now = new
+    }
+    if now != null { let _ = now.write_some(b) }
+}
+fn Writer.end_pack(w: *Writer) {
+    if !w.open { return }
+    w.open = false
+    if w.hold.len > 0 {
+        let _ = w.chain.pass(w.hold.slice(), true)
+        w.pack(w.hold.slice())
+        w.hold.clear()
+    }
+    let had = w.now
+    let now = if had != null { had } else { w.how.with.writer(w.sink, w.first.len, w.alloc) }
+    if w.first.len > 0 { let _ = now.write_some(w.first.slice()) }
+    w.first.clear()
+    now.finish() catch { w.sink.failed = true }
+    now.free()
+    w.now = null
+    w.sink.end()
+    let d = ^w.packs.ptr[w.packs.len - 1]
+    d[0].size = w.size
+    d[0].inner = w.sink.came
+    d[0].packed = w.sink.went
+    d[0].files = w.many
+}
+fn Writer.feed(w: *Writer, b: []u8) {
+    if !w.open { w.begin() }
+    w.size += b.len
+    if w.how.filters.len == 0 {
+        w.pack(b)
+        return
+    }
+    // They change it, which is done in a copy.
+    var at = 0
+    loop at < b.len {
+        let n = if b.len - at < 65536 { b.len - at } else { 65536 }
+        w.hold.extend(b[at..at + n])
+        at += n
+        let done = w.chain.pass(w.hold.slice(), false)
+        w.pack(w.hold.slice()[0..done])
+        mem.move_bytes(w.hold.ptr, ^w.hold.ptr[done], w.hold.len - done)
+        w.hold.truncate(w.hold.len - done)
+    }
+}
+fn Writer.end_file(w: *Writer) {
+    if !w.open { return }
+    w.many += 1
+    if w.size >= w.how.solid { w.end_pack() }
+}
+fn Writer.note(w: *Writer, name: str, size: i64, crc: u32, f: *File, kind: files.Kind) {
+    let own = mem.alloc_bytes(&w.texts, name.len)
+    mem.copy_bytes(own, name.ptr, name.len)
+    if !utf8.is_valid(^name[..]) || name.len == 0 { w.failed = format.Err.Unsupported }
+    w.all.push(One { name: own[0..name.len] as str, size, crc, modified: f.modified, kind })
+}
+
+/// What is added from here on is packed so, and apart from what was before.
+up fn Writer.next(w: *Writer, how: How) {
+    w.end_pack()
+    w.how = how
+}
+/// A file. `name` has `/` between folders; two of the same name make an archive that `open` refuses. Those that are like one
+/// another are best added one after another: sorted by what comes behind the dot.
+up fn Writer.add(w: *Writer, name: str, data: []u8, f: File) {
+    var said = f
+    w.note(name, data.len, hash.crc32(data), &said, files.Kind.File)
+    if data.len == 0 { return }
+    w.feed(data)
+    w.end_file()
+}
+/// A folder, for those that would be empty; the others are there by the names of what is in them.
+up fn Writer.folder(w: *Writer, name: str) {
+    var none = File { }
+    let end = if name.len > 0 && name[name.len - 1] == '/' { name.len - 1 } else { name.len }
+    w.note(name[0..end], 0, 0, &none, files.Kind.Folder)
+}
+/// A link, as Unix has them: `to` is a path from the folder that it is in.
+up fn Writer.link(w: *Writer, name: str, to: str) {
+    var none = File { }
+    w.note(name, to.len, hash.crc32(^to[..]), &none, files.Kind.Link)
+    if to.len == 0 { return }
+    w.feed(^to[..])
+    w.end_file()
+}
+/// A file that is read as it is written, however large.
+up fn Writer.add_from(w: *Writer, name: str, from: io.Reader, f: File) -> void ! io.IoErr {
+    let b = mem.alloc_bytes(w.alloc, 65536)[0..65536]
+    defer w.alloc.free(b.ptr, 65536, 1)
+    var (size, sum, said) = (0, hash.Crc32.new(), f)
+    loop {
+        let n = from.read_some(b) catch |e| {
+            // Half a file is none.
+            w.failed = format.Err.Failed
+            return err(e)
+        }
+        if n == 0 { break }
+        sum.update(b[0..n])
+        w.feed(b[0..n])
+        size += n
+    }
+    w.note(name, size, sum.finish(), &said, files.Kind.File)
+    if size > 0 { w.end_file() }
+    return ok()
+}
+
+// The packs from the one at `from` on: where they are, what they were made with. `crc` is what a list has that is packed
+// itself.
+fn Writer.put_packs(w: *Writer, out: *vec.Vec[u8], from: i64, at: i64, crc: ?u32) {
+    let all = w.packs.slice()[from..]
+    put_number(out, PACKED)
+    put_number(out, at)
+    put_number(out, all.len)
+    put_number(out, SIZE)
+    loop d in all { put_number(out, d.packed) }
+    put_number(out, END)
+    put_number(out, UNPACKED)
+    put_number(out, FOLDER)
+    put_number(out, all.len)
+    out.push(0)
+    loop d in all {
+        put_number(out, d.many)
+        out.extend(d.steps)
+        // Each is made from what the next one gives; the last reads the archive.
+        loop i in 0..d.many - 1 {
+            put_number(out, i)
+            put_number(out, i + 1)
+        }
+    }
+    put_number(out, SIZES)
+    loop d in all { loop i in 0..d.many { put_number(out, if d.locked && i == d.many - 1 { d.inner } else { d.size }) } }
+    if crc != null {
+        put_number(out, CRC)
+        out.push(1)
+        put32(out, crc)
+    }
+    put_number(out, END)
+}
+fn put_bits(out: *vec.Vec[u8], id: i64, bits: []bool) {
+    put_number(out, id)
+    put_number(out, (bits.len + 7) / 8)
+    var x: u8 = 0
+    loop i, b in bits {
+        if b { x |= 0x80 as u8 >> (i & 7) as u32 }
+        if (i & 7) == 7 || i + 1 == bits.len {
+            out.push(x)
+            x = 0
+        }
+    }
+}
+// A value of `each` bytes for some of the files.
+fn put_some(out: *vec.Vec[u8], id: i64, known: []bool, each: i64, values: []u8) {
+    if values.len == 0 { return }
+    let all = values.len == each * known.len
+    put_number(out, id)
+    put_number(out, values.len + 2 + (if all { 0 } else { (known.len + 7) / 8 }))
+    out.push(all as u8)
+    if !all {
+        // Bits as above, without what stands before them.
+        var b = vec.Vec.new[u8](out.alloc)
+        put_bits(&b, 0, known)
+        out.extend(b.slice()[b.len - (known.len + 7) / 8..])
+        b.free()
+    }
+    out.push(0)
+    out.extend(values)
+}
+fn Writer.list(w: *Writer, t: mem.Allocator) -> vec.Vec[u8] {
+    var out = vec.Vec.new[u8](t)
+    let all = w.all.slice()
+    put_number(&out, HEADER)
+    if w.packs.len > 0 {
+        put_number(&out, MAIN)
+        w.put_packs(&out, 0, 0, null)
+        put_number(&out, INSIDE)
+        put_number(&out, COUNT)
+        loop d in w.packs.slice() { put_number(&out, d.files) }
+        put_number(&out, SIZE)
+        var i = 0
+        loop d in w.packs.slice() {
+            // The last is what is left.
+            var k = 0
+            loop k < d.files {
+                let size = all[i].size
+                i += 1
+                if size == 0 { continue }
+                k += 1
+                if k < d.files { put_number(&out, size) }
+            }
+        }
+        put_number(&out, CRC)
+        out.push(1)
+        loop o in all { if o.size > 0 { put32(&out, o.crc) } }
+        put_number(&out, END)
+        put_number(&out, END)
+    }
+    put_number(&out, FILES)
+    put_number(&out, all.len)
+    var (empty, plain, dated, linked) = (vec.Vec.new[bool](t), vec.Vec.new[bool](t), vec.Vec.new[bool](t), vec.Vec.new[bool](t))
+    var (names, times, kinds) = (vec.Vec.new[u8](t), vec.Vec.new[u8](t), vec.Vec.new[u8](t))
+    names.push(0)
+    loop o in all {
+        empty.push(o.size == 0)
+        if o.size == 0 { plain.push(o.kind != files.Kind.Folder) }
+        let m = o.modified
+        dated.push(m != null)
+        if m != null { put64(&times, (m.to_unix_millis() + SINCE) * 10000) }
+        linked.push(o.kind == files.Kind.Link)
+        if o.kind == files.Kind.Link { put32(&kinds, 0xa1ff8000) }
+        let wide = utf8.to_utf16(o.name, t) catch { mem.alloc_array[u16](t, 0)[0..0] }
+        names.extend((wide.ptr as ^u8)[0..2 * wide.len])
+        names.push(0)
+        names.push(0)
+    }
+    if plain.len > 0 {
+        put_bits(&out, EMPTY, empty.slice())
+        put_bits(&out, EMPTY_FILE, plain.slice())
+    }
+    put_number(&out, NAMES)
+    put_number(&out, names.len)
+    out.extend(names.slice())
+    put_some(&out, TIME, dated.slice(), 8, times.slice())
+    put_some(&out, ATTRIBUTES, linked.slice(), 4, kinds.slice())
+    put_number(&out, END)
+    put_number(&out, END)
+    return out
+}
+
+/// Writes the list, and at the front where it is. `Failed` if anything did not arrive, or a file could not be read;
+/// `Unsupported` if a name is not proper UTF-8, or none.
+up fn Writer.finish(w: *Writer) -> void ! format.Err {
+    if !w.done {
+        w.done = true
+        w.end_pack()
+        let k = w.sink
+        var t = mem.Arena.new(w.alloc)
+        defer t.destroy()
+        var list = w.list(&t)
+        if w.names { w.lock = null }
+        // Packed as well, if it gets smaller by that or has to be hidden.
+        if w.all.len > 0 && (list.len > 128 || w.lock != null) {
+            let (crc, at) = (hash.crc32(list.slice()), k.all)
+            w.how = How { }
+            w.feed(list.slice())
+            w.many = 1
+            w.end_pack()
+            var outer = vec.Vec.new[u8](&t)
+            put_number(&outer, PACKED_HEADER)
+            w.put_packs(&outer, w.packs.len - 1, at, crc)
+            put_number(&outer, END)
+            list = outer
+        }
+        var head = vec.Vec.new[u8](&t)
+        head.extend(MAGIC[..])
+        head.push(0)
+        head.push(4)
+        put32(&head, 0)
+        let from = k.all
+        if w.all.len > 0 {
+            k.put(list.slice())
+            put64(&head, from)
+            put64(&head, list.len)
+            put32(&head, hash.crc32(list.slice()))
+        } else {
+            head.extend([0 as u8; 20][..])
+        }
+        let crc = hash.crc32(head.slice()[12..HEAD])
+        loop i in 0..4 { head.ptr[8 + i] = (crc >> (8 * i) as u32) as u8 }
+        if !k.failed && !k.to.front(HEAD + k.all, head.slice()) { k.failed = true }
+    }
+    let e = w.failed
+    if e != null { return err(e) }
+    return if w.sink.failed { err(format.Err.Failed) } else { ok() }
+}
+
+// ---------------------------------------------------------------------------
+// Held against 7-Zip and bsdtar, both ways, in `tests/measure/archive_files.py`; with a password in
+// `kit/tests/kit_compress_locks.str`.
+
+test use std.path
+test use std.testing
+test use kit.compress.base.prove
+
+// `a.txt`, `empty` and `sub/code.bin`, which has calls and jumps, by 7-Zip 25.01 with BCJ2: a pack for each kind, and the list
+// packed.
+test let THEIRS: [454]u8 = [
+    55, 122, 188, 175, 39, 28, 0, 4, 87, 88, 49, 34, 131, 1, 0, 0, 0, 0, 0, 0, 35, 0, 0, 0, 0, 0, 0, 0, 56, 166,
+    26, 12, 224, 2, 100, 0, 208, 93, 0, 52, 25, 73, 238, 141, 233, 18, 230, 20, 14, 191, 183, 244, 156, 87, 31, 211, 96, 66, 196, 34,
+    145, 104, 162, 50, 188, 43, 149, 42, 214, 206, 132, 111, 216, 53, 228, 165, 104, 83, 174, 9, 230, 136, 246, 231, 251, 172, 2, 124, 182, 146,
+    31, 77, 33, 58, 159, 20, 95, 52, 184, 152, 33, 252, 71, 138, 57, 99, 29, 32, 242, 176, 34, 72, 64, 13, 144, 228, 115, 37, 79, 80,
+    83, 104, 4, 87, 251, 204, 163, 180, 35, 232, 247, 187, 230, 227, 237, 166, 210, 23, 204, 99, 189, 250, 103, 226, 35, 2, 166, 34, 14, 67,
+    67, 86, 154, 194, 81, 240, 186, 181, 47, 91, 104, 230, 182, 200, 177, 4, 4, 171, 177, 26, 106, 30, 8, 152, 236, 22, 38, 69, 202, 45,
+    64, 54, 173, 63, 36, 210, 248, 89, 4, 183, 17, 32, 241, 130, 182, 81, 22, 121, 86, 222, 228, 91, 210, 99, 150, 175, 58, 107, 10, 49,
+    34, 104, 76, 34, 219, 165, 227, 172, 51, 116, 17, 225, 161, 141, 236, 132, 98, 61, 195, 44, 227, 58, 65, 167, 165, 52, 221, 206, 149, 87,
+    197, 81, 120, 252, 231, 50, 177, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    129, 51, 7, 174, 109, 197, 116, 190, 228, 67, 86, 173, 27, 128, 26, 94, 9, 254, 247, 167, 125, 59, 19, 137, 235, 69, 53, 194, 1, 4,
+    9, 177, 140, 97, 39, 151, 109, 255, 190, 46, 56, 112, 50, 222, 169, 250, 200, 143, 9, 31, 157, 59, 168, 229, 165, 58, 191, 81, 243, 145,
+    2, 215, 137, 174, 161, 72, 60, 63, 17, 165, 154, 19, 177, 63, 158, 99, 118, 73, 90, 78, 27, 63, 56, 114, 210, 157, 212, 191, 251, 3,
+    234, 180, 80, 63, 204, 183, 50, 127, 28, 171, 114, 253, 28, 131, 15, 193, 121, 98, 169, 188, 27, 115, 54, 131, 244, 203, 22, 156, 83, 11,
+    111, 126, 63, 100, 222, 153, 149, 212, 10, 54, 154, 244, 168, 248, 24, 216, 208, 85, 133, 10, 149, 15, 24, 40, 17, 197, 122, 231, 160, 23,
+    6, 128, 236, 1, 9, 128, 151, 0, 7, 11, 1, 0, 1, 35, 3, 1, 1, 5, 93, 0, 16, 0, 0, 12, 128, 214, 10, 1, 204, 121,
+    130, 141, 0, 0
+]
+
+test let HELLO: str = "hello, hello, hello, hello, hello, hello, hello, hello"
+
+test fn say(w: *Writer) -> void ! format.Err {
+    w.add("a.txt", ^HELLO[..], File { modified: date.from_unix_secs(1700000000) })
+    w.add("none.txt", "", File { })
+    w.folder("sub/")
+    w.add("sub/häuser.txt", "again", File { })
+    return w.finish()
+}
+test fn made(how: How) -> vec.Vec[u8] {
+    var to = ToMemory { out: vec.Vec.new[u8](&testing.alloc) }
+    var w = Writer.new(&to, how, &testing.alloc)
+    defer w.free()
+    say(&w) catch { panic("made") }
+    return to.out
+}
+test fn text_is(a: *Archive, name: str, text: str) -> bool {
+    let e = a.find(name)
+    if e == null { return false }
+    var b = a.read(e, &testing.alloc) catch { return false }
+    defer b.free()
+    var r = a.reader(e, &testing.alloc) catch { return false }
+    defer r.free()
+    var to = prove.Sink { out: vec.Vec.new[u8](&testing.alloc) }
+    defer to.out.free()
+    prove.pump(&r, &to, 7, &testing.alloc) catch { return false }
+    return (b.slice() as str) == text && (to.out.slice() as str) == text
+}
+
+test "what is written is read back, every way" {
+    let (d, b, p, z) = (Deflate { }, Bzip2 { }, Ppmd { memory: 1 }, Zstd { })
+    let filters = [filter.X86, filter.delta(4), filter.Arm64]
+    loop with in [&LZMA2S as Packs, &d, &b, &p, &z, &STORED][..] {
+        loop solid in [0, 1, 1000][..] {
+            loop many in [0, 1, 3][..] {
+                var x = made(How { with, solid, filters: filters[0..many] })
+                defer x.free()
+                var a = try open(x.slice(), files.Reading { }, &testing.alloc)
+                defer a.free()
+                a.of = Every[..]
+                assert(a.entries().len == 4 && a.entries()[2].kind == files.Kind.Folder && a.entries()[2].name == "sub")
+                let when = a.entries()[0].modified
+                assert(when != null && when.to_unix_secs() == 1700000000 && a.entries()[1].modified == null)
+                // Backwards as well, which begins the pack again.
+                loop _ in 0..2 { assert(text_is(&a, "sub/häuser.txt", "again") && text_is(&a, "a.txt", HELLO) && text_is(&a, "none.txt", "")) }
+            }
+        }
+    }
+}
+
+test "one with nothing in it, one with only folders, and one that is larger than what waits" {
+    var to = ToMemory { out: vec.Vec.new[u8](&testing.alloc) }
+    defer to.out.free()
+    var w = Writer.new(&to, How { }, &testing.alloc)
+    defer w.free()
+    try w.finish()
+    var a = try open(to.out.slice(), files.Reading { }, &testing.alloc)
+    defer a.free()
+    assert(to.out.len == 32 && a.entries().len == 0)
+
+    to.out.clear()
+    var v = Writer.new(&to, How { with: &STORED, solid: 3 << 19, filters: [filter.X86][..] }, &testing.alloc)
+    defer v.free()
+    v.folder("one")
+    let big = mem.alloc_bytes(&testing.alloc, 1 << 20)[0..1 << 20]
+    defer testing.alloc.free(big.ptr, 1 << 20, 1)
+    loop i in 0..big.len { big[i] = (i * i >> 5) as u8 }
+    loop n in ["two/a", "two/b", "two/c"][..] {
+        var from = stream.Bytes { data: big }
+        v.add_from(n, &from, File { }) catch { assert(false) }
+    }
+    v.next(How { })
+    v.add("last", "x", File { })
+    v.link("two/link", "a")
+    try v.finish()
+    var b = try open(to.out.slice(), files.Reading { }, &testing.alloc)
+    defer b.free()
+    let last = b.find("last")
+    assert(b.base.packs.len == 3 && b.entries()[0].kind == files.Kind.Folder && last != null && last.size == 1)
+    loop n in ["two/a", "two/b", "two/c"][..] { assert(text_is(&b, n, big as str)) }
+    try b.follow()
+    assert(b.entries()[5].kind == files.Kind.Link && b.entries()[5].to == "a")
+}
+
+test "one of 7-Zip's goes to a folder" {
+    var a = try open(THEIRS[..], files.Reading { }, &testing.alloc)
+    defer a.free()
+    let e = a.find("sub/code.bin")
+    assert(e != null && e.size == 600 && text_is(&a, "a.txt", "hello from 7z"))
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    let out = path.join(testing.temp_dir(), "seven", &arena)
+    let done = try a.extract(out, files.How { }, &testing.alloc)
+    assert(done.files == 3 && done.bytes == 613)
+}
+
+// All that can be got out of it, whatever it is; true if that was as it should be.
+test fn whole(b: []u8) -> bool {
+    var a = open(b, files.Reading { memory: 32 << 20 }, &testing.alloc) catch { return false }
+    defer a.free()
+    a.of = Every[..]
+    var right = a.entries().len == 4
+    loop e in a.entries() {
+        var got = a.read(e, &testing.alloc) catch {
+            right = false
+            continue
+        }
+        defer got.free()
+        let text = got.slice() as str
+        assert(text == HELLO || text == "again" || text == "" || a.own.ptr[e.at].crc < 0 || text.len < 60)
+    }
+    return right
+}
+test "every changed byte is seen, and a list that is wrong does no harm" {
+    var x = made(How { with: &STORED, filters: [filter.X86][..] })
+    defer x.free()
+    let b = x.slice()
+    assert(whole(b))
+    loop i in 0..b.len {
+        // The number of the version, whose second part nobody asks for.
+        if i == 7 { continue }
+        b[i] ^= 1
+        assert(!whole(b))
+        b[i] ^= 1
+        if i > 0 { assert(!whole(b[0..i])) }
+    }
+    // The list with checksums that are right: 7-Zip would have written it so.
+    let from = HEAD + get64(^b.ptr[12])
+    loop i in from..b.len {
+        let old = b[i]
+        loop to in [old ^ 1, old +% 1, old ^ 0x80, 0, 255, 64][..] {
+            b[i] = to
+            loop k in 0..4 { b[28 + k] = (hash.crc32(b[from..]) >> (8 * k) as u32) as u8 }
+            loop k in 0..4 { b[8 + k] = (hash.crc32(b[12..HEAD]) >> (8 * k) as u32) as u8 }
+            let _ = whole(b)
+        }
+        b[i] = old
+    }
+}
+
+test "what it may take is asked for before it is taken" {
+    var x = made(How { })
+    defer x.free()
+    var why = open(x.slice(), files.Reading { entries: 3 }, &testing.alloc)
+    let few = why catch |e| {
+        assert(e == format.Err.TooLarge)
+        return
+    }
+    var f = few
+    f.free()
+    assert(false)
+}
+
+test type Short = { most: i64 }
+test fn Short.write_some(s: *Short, b: []u8) -> i64 {
+    if b.len > s.most { return 0 }
+    s.most -= b.len
+    return b.len
+}
+test fn Short.front(s: *Short, back: i64, b: []u8) -> bool { return true }
+
+test "a place that takes no more is told of" {
+    loop most in [0, 20, 60, 100][..] {
+        var to = Short { most }
+        var w = Writer.new(&to, How { }, &testing.alloc)
+        defer w.free()
+        var failed = false
+        say(&w) catch |e| { failed = e == format.Err.Failed }
+        assert(failed)
+    }
+}

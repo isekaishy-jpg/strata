@@ -1,0 +1,424 @@
+//! Bits out of bytes and into them, from either end, as fast as a loop that does it by hand.
+//!
+//! Three readers, by where the first bit is: `Low`, the lowest of the first byte (deflate, LZMA's neighbours, Brotli); `High`,
+//! the highest of the first byte (bzip2, JPEG, cabinets); `Back`, the highest of the last byte, going to the front (Zstandard).
+//! They have the same methods:
+//!
+//!     var z = bits.Low.new(data)
+//!     loop {
+//!         if z.is_near_end() { z.fill_checked() } else { z.fill() }  // now there are 56 bits
+//!         let kind = z.take(3)
+//!         let e = table[z.look(11)]                                  // looked at, not yet taken
+//!         z.drop(e & 63)
+//!     }
+//!     if z.is_over() { return err(format.Err.Truncated) }
+//!
+//! `fill` asks nothing, so it is only for where `is_near_end` said no. `fill_checked` is for any place: past the end it gives
+//! noughts, and `is_over` says when some of those were taken. No reader ever reads a byte that is not its own.
+//!
+//! Two writers, `LowOut` and `HighOut`: up to 56 bits by `put`, then `flush`, which may write 8 bytes from where it is.
+
+use std.bits as word
+
+fn load(p: ^u8) -> u64 { return (p as ^u64)[0] }
+fn store(p: ^u8, v: u64) { (p as ^u64)[0] = v }
+fn between(a: ^u8, b: ^u8) -> i64 { return b as i64 - a as i64 }
+
+/// Reads from the lowest bit of the first byte on.
+up type Low = {
+    // The next byte to be loaded, and the end of all.
+    at: ^u8,
+    end: ^u8,
+    // The bits that are there, the next one lowest. Above the `n` that count there may be more of the right ones.
+    v: u64,
+    n: u64,
+    // How many of them are noughts from beyond the end.
+    beyond: u64,
+}
+
+/// The bytes must stay where they are while it is used.
+up fn Low.new(data: []u8) -> Low { return Low { at: data.ptr, end: ^data.ptr[data.len], v: 0, n: 0, beyond: 0 } }
+/// Whether `fill` must not be used any more.
+up fn Low.is_near_end(z: *Low) -> bool { return between(z.at, z.end) < 8 }
+/// Makes sure of 56 bits. Only where `is_near_end` is false.
+up fn Low.fill(z: *Low) {
+    z.v |= load(z.at) << z.n
+    z.at = ^z.at[((63 - z.n) >> 3) as i64]
+    z.n |= 56
+}
+/// Makes sure of 56 bits anywhere, with noughts after the last.
+up fn Low.fill_checked(z: *Low) {
+    if between(z.at, z.end) >= 8 {
+        z.fill()
+        return
+    }
+    loop z.n < 56 {
+        if z.at != z.end {
+            z.v |= (z.at[0] as u64) << z.n
+            z.at = ^z.at[1]
+        } else {
+            z.beyond += 8
+        }
+        z.n += 8
+    }
+}
+/// The next `k` bits, at most 56, which are still there afterwards. The first one is the lowest.
+up fn Low.look(z: *Low, k: u64) -> u64 { return z.v & (((1 as u64) << k) - 1) }
+/// Takes `k` bits away. They have to be there.
+up fn Low.drop(z: *Low, k: u64) {
+    z.v = z.v >> k
+    z.n -= k
+}
+/// The next `k` bits, taken away.
+up fn Low.take(z: *Low, k: u64) -> u64 {
+    let x = z.look(k)
+    z.drop(k)
+    return x
+}
+/// Whether more was taken than there is.
+up fn Low.is_over(z: *Low) -> bool { return z.n < z.beyond }
+/// Takes away what is left of a byte that was begun.
+up fn Low.align(z: *Low) { z.drop(z.n & 7) }
+/// The bytes from the next whole one on.
+up fn Low.rest(z: *Low) -> []u8 {
+    if z.is_over() { return z.end[0..0] }
+    let from: ^u8 = ^z.at[-(((z.n - z.beyond) >> 3) as i64)]
+    return from[0..between(from, z.end)]
+}
+/// Puts back the whole bytes that were loaded and not taken, so that `at` is the next one and fewer than 8 bits are held: for
+/// whoever moves the bytes that are still to come. Not after more was taken than there is.
+up fn Low.put_back(z: *Low) {
+    z.n -= z.beyond
+    z.beyond = 0
+    z.at = ^z.at[-((z.n >> 3) as i64)]
+    z.n &= 7
+    z.v = z.look(z.n)
+}
+
+/// Reads from the highest bit of the first byte on.
+up type High = {
+    at: ^u8,
+    end: ^u8,
+    // The next bit is the highest.
+    v: u64,
+    n: u64,
+    beyond: u64,
+}
+
+/// The bytes must stay where they are while it is used.
+up fn High.new(data: []u8) -> High { return High { at: data.ptr, end: ^data.ptr[data.len], v: 0, n: 0, beyond: 0 } }
+/// Whether `fill` must not be used any more.
+up fn High.is_near_end(z: *High) -> bool { return between(z.at, z.end) < 8 }
+/// Makes sure of 56 bits. Only where `is_near_end` is false.
+up fn High.fill(z: *High) {
+    z.v |= word.swap_bytes(load(z.at)) >> z.n
+    z.at = ^z.at[((63 - z.n) >> 3) as i64]
+    z.n |= 56
+}
+/// Makes sure of 56 bits anywhere, with noughts after the last.
+up fn High.fill_checked(z: *High) {
+    if between(z.at, z.end) >= 8 {
+        z.fill()
+        return
+    }
+    loop z.n < 56 {
+        if z.at != z.end {
+            z.v |= (z.at[0] as u64) << (56 - z.n)
+            z.at = ^z.at[1]
+        } else {
+            z.beyond += 8
+        }
+        z.n += 8
+    }
+}
+/// The next `k` bits, at most 56, which are still there afterwards. The first one is the highest.
+up fn High.look(z: *High, k: u64) -> u64 { return (z.v >> 1) >> (63 - k) }
+/// Takes `k` bits away. They have to be there.
+up fn High.drop(z: *High, k: u64) {
+    z.v = z.v << k
+    z.n -= k
+}
+/// The next `k` bits, taken away.
+up fn High.take(z: *High, k: u64) -> u64 {
+    let x = z.look(k)
+    z.drop(k)
+    return x
+}
+/// Whether more was taken than there is.
+up fn High.is_over(z: *High) -> bool { return z.n < z.beyond }
+/// Takes away what is left of a byte that was begun.
+up fn High.align(z: *High) { z.drop(z.n & 7) }
+/// The bytes from the next whole one on.
+up fn High.rest(z: *High) -> []u8 {
+    if z.is_over() { return z.end[0..0] }
+    let from: ^u8 = ^z.at[-(((z.n - z.beyond) >> 3) as i64)]
+    return from[0..between(from, z.end)]
+}
+
+/// Reads from the highest bit of the last byte to the front: what `LowOut` wrote, last first.
+up type Back = {
+    // The first byte of all, and the one after the next to be loaded.
+    start: ^u8,
+    at: ^u8,
+    v: u64,
+    n: u64,
+    beyond: u64,
+}
+
+/// The bytes must stay where they are while it is used.
+up fn Back.new(data: []u8) -> Back { return Back { start: data.ptr, at: ^data.ptr[data.len], v: 0, n: 0, beyond: 0 } }
+/// Whether `fill` must not be used any more.
+up fn Back.is_near_end(z: *Back) -> bool { return between(z.start, z.at) < 8 }
+/// Makes sure of 56 bits. Only where `is_near_end` is false.
+up fn Back.fill(z: *Back) {
+    z.v |= load(^z.at[-8]) >> z.n
+    z.at = ^z.at[-(((63 - z.n) >> 3) as i64)]
+    z.n |= 56
+}
+/// Makes sure of 56 bits anywhere, with noughts before the first.
+up fn Back.fill_checked(z: *Back) {
+    if between(z.start, z.at) >= 8 {
+        z.fill()
+        return
+    }
+    loop z.n < 56 {
+        if z.at != z.start {
+            z.at = ^z.at[-1]
+            z.v |= (z.at[0] as u64) << (56 - z.n)
+        } else {
+            z.beyond += 8
+        }
+        z.n += 8
+    }
+}
+/// The next `k` bits, at most 56, which are still there afterwards. The first one is the highest.
+up fn Back.look(z: *Back, k: u64) -> u64 { return (z.v >> 1) >> (63 - k) }
+/// Takes `k` bits away. They have to be there.
+up fn Back.drop(z: *Back, k: u64) {
+    z.v = z.v << k
+    z.n -= k
+}
+/// The next `k` bits, taken away.
+up fn Back.take(z: *Back, k: u64) -> u64 {
+    let x = z.look(k)
+    z.drop(k)
+    return x
+}
+/// Whether more was taken than there is.
+up fn Back.is_over(z: *Back) -> bool { return z.n < z.beyond }
+/// How many bits are left, less than none if more were taken.
+up fn Back.left(z: *Back) -> i64 { return between(z.start, z.at) * 8 + z.n as i64 - z.beyond as i64 }
+
+/// Reads words of 16 bits, the lower byte first, from the highest bit of each: Windows' formats. After the last there are
+/// noughts.
+up type Words = {
+    data: []u8,
+    // The next word to be loaded, which may be beyond the end.
+    i: i64 = 0,
+    v: u64 = 0,
+    n: u64 = 0,
+}
+
+// The next four, and noughts for what is not there.
+fn last_words(data: []u8, i: i64) -> u64 {
+    var x: u64 = 0
+    loop k in 0..4 {
+        let at = i + 2 * k
+        x = x << 16 | if at + 2 <= data.len { (^data.ptr[at] as ^u16)[0] as u64 } else { 0 }
+    }
+    return x
+}
+/// Makes sure of 48 bits. May always be used.
+up fn Words.fill(z: *Words) {
+    var x: u64 = 0
+    if z.i + 8 <= z.data.len {
+        x = load(^z.data.ptr[z.i])
+        x = x << 32 | x >> 32
+        x = (x & 0x0000ffff0000ffff) << 16 | ((x >> 16) & 0x0000ffff0000ffff)
+    } else {
+        x = last_words(z.data, z.i)
+    }
+    z.v |= x >> z.n
+    let more = (63 - z.n) >> 4
+    z.i += 2 * more as i64
+    z.n += 16 * more
+}
+/// The next `k` bits, at most 48, which are still there afterwards. The first one is the highest.
+up fn Words.look(z: *Words, k: u64) -> u64 { return (z.v >> 1) >> (63 - k) }
+/// Takes `k` bits away. They have to be there.
+up fn Words.drop(z: *Words, k: u64) {
+    z.v = z.v << k
+    z.n -= k
+}
+/// The next `k` bits, taken away.
+up fn Words.take(z: *Words, k: u64) -> u64 {
+    let x = z.look(k)
+    z.drop(k)
+    return x
+}
+/// Where the first byte is that one has not read who holds at least `held` words (none or one) and loads no more than that:
+/// whole bytes lie between the words there. It may be beyond the end, where more was taken than there is.
+up fn Words.place(z: *Words, held: i64) -> i64 { return z.i - 2 * ((z.n >> 4) as i64 - held) }
+/// Goes on at `i` after such bytes, with nothing held but what `place(1)` left.
+up fn Words.go_on(z: *Words, i: i64) {
+    let held = 16 + (z.n & 15)
+    z.v = (z.v >> (64 - held)) << (64 - held)
+    z.n = held
+    z.i = i
+}
+
+/// Writes from the lowest bit of the first byte on.
+up type LowOut = { at: ^u8, v: u64 = 0, n: u64 = 0 }
+
+/// Adds the lowest `k` bits of `x`, whose others must be noughts. At most 56 bits between two calls of `flush`.
+up fn LowOut.put(w: *LowOut, x: u64, k: u64) {
+    w.v |= x << w.n
+    w.n += k
+}
+/// Writes the whole bytes. There must be room for 8 bytes at `at`, whatever there is to write.
+up fn LowOut.flush(w: *LowOut) {
+    store(w.at, w.v)
+    w.at = ^w.at[(w.n >> 3) as i64]
+    w.v = w.v >> (w.n & 56)
+    w.n &= 7
+}
+/// Writes all, the last byte filled up with noughts, and says how many bytes there are from `from` on, which
+/// is where it began. There must be room as for `flush`.
+up fn LowOut.finish(w: *LowOut, from: ^u8) -> i64 {
+    w.flush()
+    if w.n > 0 {
+        w.at[0] = w.v as u8
+        w.at = ^w.at[1]
+        w.v = 0
+        w.n = 0
+    }
+    return between(from, w.at)
+}
+
+/// Writes from the highest bit of the first byte on.
+up type HighOut = { at: ^u8, v: u64 = 0, n: u64 = 0 }
+
+/// Adds the lowest `k` bits of `x`, the highest of them first; the others must be noughts. At most 56 bits between two calls
+/// of `flush`.
+up fn HighOut.put(w: *HighOut, x: u64, k: u64) {
+    w.n += k
+    w.v |= (x << 1) << (63 - w.n)
+}
+/// Writes the whole bytes. There must be room for 8 bytes at `at`, whatever there is to write.
+up fn HighOut.flush(w: *HighOut) {
+    store(w.at, word.swap_bytes(w.v))
+    w.at = ^w.at[(w.n >> 3) as i64]
+    w.v = w.v << (w.n & 56)
+    w.n &= 7
+}
+/// Writes all, the last byte filled up with noughts, and says how many bytes there are from `from` on, which
+/// is where it began. There must be room as for `flush`.
+up fn HighOut.finish(w: *HighOut, from: ^u8) -> i64 {
+    w.flush()
+    if w.n > 0 {
+        w.at[0] = (w.v >> 56) as u8
+        w.at = ^w.at[1]
+        w.v = 0
+        w.n = 0
+    }
+    return between(from, w.at)
+}
+
+// ---------------------------------------------------------------------------
+
+test use std.testing
+
+// Numbers of 0 to 56 bits, written one after another.
+test type Piece = { x: u64, k: u64 }
+test fn pieces(s: *testing.Source, out: []Piece) -> []Piece {
+    var n = 0
+    loop n < out.len && s.more() {
+        let k = s.choice(56)
+        out[n] = Piece { x: s.choice(((1 as u64) << k) - 1), k }
+        n += 1
+    }
+    return out[0..n]
+}
+
+test fn low_comes_back(s: *testing.Source) -> bool {
+    var all: [40]Piece = [Piece { x: 0, k: 0 }; 40]
+    let some = pieces(s, all[..])
+    var room: [320]u8 = [0xAA; 320]
+    var w = LowOut { at: ^room[0] }
+    var sum: u64 = 0
+    loop p in some { w.put(p.x, p.k) w.flush() sum += p.k }
+    let n = w.finish(^room[0])
+    if n != ((sum + 7) >> 3) as i64 { return false }
+    // At its true length, so that a byte beyond would be seen.
+    var z = Low.new(room[0..n])
+    loop p in some { z.fill_checked() if z.take(p.k) != p.x { return false } }
+    if z.is_over() { return false }
+    z.align()
+    if z.rest().len != 0 { return false }
+    // Backwards the last one is first, after the noughts that filled its byte.
+    var b = Back.new(room[0..n])
+    b.fill_checked()
+    b.drop((n as u64) * 8 - sum)
+    var i = some.len
+    loop i > 0 { i -= 1 b.fill_checked() if b.take(some[i].k) != some[i].x { return false } }
+    return b.left() == 0 && !b.is_over()
+}
+
+test fn high_comes_back(s: *testing.Source) -> bool {
+    var all: [40]Piece = [Piece { x: 0, k: 0 }; 40]
+    let some = pieces(s, all[..])
+    var room: [320]u8 = [0xAA; 320]
+    var w = HighOut { at: ^room[0] }
+    var sum: u64 = 0
+    loop p in some { w.put(p.x, p.k) w.flush() sum += p.k }
+    let n = w.finish(^room[0])
+    if n != ((sum + 7) >> 3) as i64 { return false }
+    var z = High.new(room[0..n])
+    loop p in some { z.fill_checked() if z.take(p.k) != p.x { return false } }
+    z.align()
+    return !z.is_over() && z.rest().len == 0
+}
+
+test "numbers of any width come back from either end" {
+    testing.check(low_comes_back, 300)
+    testing.check(high_comes_back, 300)
+}
+
+test "the first bit is where the formats have it" {
+    var b: [2]u8 = [0b1000_0001, 0b0000_1111]
+    var l = Low.new(b[..])
+    l.fill_checked()
+    assert(l.take(4) == 0b0001 && l.take(8) == 0b1111_1000 && l.take(4) == 0)
+    var h = High.new(b[..])
+    h.fill_checked()
+    assert(h.take(4) == 0b1000 && h.take(8) == 0b0001_0000 && h.take(4) == 0b1111)
+    var k = Back.new(b[..])
+    k.fill_checked()
+    assert(k.take(4) == 0 && k.take(8) == 0b1111_1000 && k.take(4) == 0b0001)
+}
+
+test "the two ways to fill give the same, and taking too much is seen" {
+    var b: [40]u8 = [0; 40]
+    loop i in 0..40 { b[i] = (i * 73 + 5) as u8 }
+    var a = Low.new(b[..])
+    var c = Low.new(b[..])
+    var d = High.new(b[..])
+    var e = High.new(b[..])
+    loop k in 0..5 {
+        a.fill() c.fill_checked() d.fill() e.fill_checked()
+        let n = (k * 9 + 3) as u64
+        assert(a.take(n) == c.take(n) && d.take(n) == e.take(n))
+    }
+    var z = Low.new(b[0..2])
+    z.fill_checked()
+    assert(z.take(5) == (b[0] & 31) as u64)
+    z.align()
+    assert(z.rest().len == 1 && z.rest()[0] == b[1] && !z.is_over())
+    z.drop(8)
+    assert(z.rest().len == 0 && !z.is_over())
+    z.drop(1)
+    assert(z.is_over() && z.rest().len == 0)
+    var none = Back.new(b[0..0])
+    none.fill_checked()
+    assert(none.left() == 0 && none.take(3) == 0 && none.is_over() && none.left() == -3)
+}

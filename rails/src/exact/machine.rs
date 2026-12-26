@@ -6,17 +6,18 @@
 //! `std.trace.stop`, which rails answers itself), at the first finding, or at a foreign call rails
 //! cannot make.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::rc::Rc;
 
 use strata::ast::{BinaryOp, UnaryOp};
 use strata::builtins::{AtomicRmw, Intrinsic, MemOrder};
 use strata::codegen::processor::set;
-use strata::ir::{Instr, IrProgram, IrTy, MemSize, TailTarget, VReg};
+use strata::ir::{Instr, IrGlobal, IrProgram, IrTy, MemSize, TailTarget, VReg};
 use strata::types::FnId;
 
-use super::code::{Code, Op, decode, readable};
+use super::code::{Code, Op, decode};
+use strata::diag::readable;
 use super::host::Host;
 use super::memory::{EXTERN_TAG, FN_TAG, Fault, Kind, Memory, Place, TAG_MASK};
 use super::race::{self, Race, Sync};
@@ -114,6 +115,7 @@ pub(super) struct Frame {
 
 /// Where a register's unwritten bytes were read: the first of them, in which block, made where,
 /// and the statement that read them.
+#[derive(Clone)]
 pub(super) struct Origin {
     what: String,
     byte: usize,
@@ -176,7 +178,7 @@ pub struct Machine<'a> {
     pub(super) went_native: bool,
     /// Where the unwritten bytes of a value stored at each address were first read from, so
     /// that moving them through a local keeps their story.
-    stored_origins: HashMap<u64, Box<Origin>>,
+    stored_origins: BTreeMap<u64, Box<Origin>>,
     /// `threads` (R2): clocks, the bytes' last accesses, the lock order and the scheduler.
     pub(super) race: Option<Box<race::Threads>>,
     /// The running thread was made to give way at a choice point, rather than giving way itself.
@@ -266,7 +268,7 @@ impl<'a> Machine<'a> {
             natives: Default::default(),
             unchecked: Vec::new(),
             went_native: false,
-            stored_origins: HashMap::new(),
+            stored_origins: BTreeMap::new(),
             race: None,
             preempted: false,
             pending: None,
@@ -298,12 +300,7 @@ impl<'a> Machine<'a> {
             m.globals.push(addr);
         }
         for (g, &addr) in ir.globals.iter().zip(&m.globals.clone()) {
-            if let Some(s) = g.init_str {
-                let _ = m.mem.store(addr, 8, m.strings[s], 0xFF);
-            }
-            for &(at, s) in &g.init_strs {
-                let _ = m.mem.store(addr + at as u64, 8, m.strings[s], 0xFF);
-            }
+            m.place_strings(g, addr);
             for &(at, f) in &g.init_fns {
                 let _ = m.mem.store(addr + at as u64, 8, FN_TAG | f as u64, 0xFF);
             }
@@ -313,6 +310,13 @@ impl<'a> Machine<'a> {
             m.mem.set_writable(addr, !g.read_only);
         }
         m
+    }
+
+    /// Write into `g`'s bytes at `addr` where the strings it starts with are.
+    fn place_strings(&mut self, g: &IrGlobal, addr: u64) {
+        for (at, s) in g.init_str.map(|s| (0, s)).into_iter().chain(g.init_strs.iter().copied()) {
+            let _ = self.mem.store(addr + at as u64, 8, self.strings[s], 0xFF);
+        }
     }
 
     // ------------------------------------------------------------------ places
@@ -327,6 +331,13 @@ impl<'a> Machine<'a> {
             here.from = self.frames.iter().rev().find(|g| !self.is_std(g)).map(|g| Rc::new(self.place_of(g)));
         }
         here
+    }
+
+    /// What `std`'s function `name` was given, where it is the one running.
+    pub(super) fn given_to(&self, name: &str) -> Option<Vec<u64>> {
+        let f = self.frames.last()?;
+        let c = &self.codes[f.code];
+        (*c.name == *name && self.is_std(f)).then(|| c.params.iter().map(|p| f.regs[*p]).collect())
     }
 
     fn is_std(&self, f: &Frame) -> bool {
@@ -379,10 +390,53 @@ impl<'a> Machine<'a> {
     /// Register `dst` takes `src`'s record of where its unwritten bytes came from, if any.
     fn carry_origin(&mut self, src: VReg, dst: VReg) {
         let f = self.frames.last_mut().unwrap();
-        if let Some(o) = f.origins.get(&src) {
-            let o = Box::new(Origin { what: o.what.clone(), byte: o.byte, made: o.made.clone(), read: o.read.clone() });
+        if let Some(o) = f.origins.get(&src).cloned() {
             f.origins.insert(dst, o);
         }
+    }
+
+    /// The call just made takes along where its arguments' unwritten bytes came from; `given` are the
+    /// caller's registers.
+    fn carry_origins_in(&mut self, given: &[(VReg, IrTy)]) {
+        let [.., from, to] = &mut self.frames[..] else { return };
+        if from.origins.is_empty() {
+            return;
+        }
+        for (p, (r, _)) in self.codes[to.code].params.iter().zip(given) {
+            if to.init[*p] != 0xFF && let Some(o) = from.origins.get(r) {
+                to.origins.insert(*p, o.clone());
+            }
+        }
+    }
+
+    /// What foreign function `id` is given must have been written: it is used there, where rails
+    /// does not look. A record given by value may have padding.
+    fn given_out(&self, id: usize, args: &[(VReg, IrTy)]) -> Run<()> {
+        if self.ir.externs[id].dll == LIBRARY {
+            return Ok(());
+        }
+        let records = self.sites.records.get(id);
+        for (i, (r, _)) in args.iter().enumerate() {
+            if !records.and_then(|of| of.get(i)).copied().unwrap_or(false) {
+                self.used(*r)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The `len` bytes at `dst` were copied from `src`, or set where there is none: what is known of
+    /// where unwritten ones came from goes with them.
+    pub(super) fn move_origins(&mut self, dst: u64, src: Option<u64>, len: usize) {
+        if self.stored_origins.is_empty() || len == 0 {
+            return;
+        }
+        let of = |a: u64| a..a + len as u64;
+        let moved: Vec<_> = src.map_or(Vec::new(), |s| self.stored_origins.range(of(s)).map(|(a, o)| (a - s + dst, o.clone())).collect());
+        let gone: Vec<u64> = self.stored_origins.range(of(dst)).map(|(a, _)| *a).collect();
+        for a in gone {
+            self.stored_origins.remove(&a);
+        }
+        self.stored_origins.extend(moved);
     }
 
     fn put(&mut self, r: VReg, v: u64) {
@@ -466,7 +520,7 @@ impl<'a> Machine<'a> {
                 // What its fiber-local slots hold is handed to what each slot was made with, each a
                 // call of its own, before the thread is over.
                 while let Some((slot, value)) = self.threads[self.cur].fls.pop() {
-                    let call = self.fls.get(slot).copied().unwrap_or(0);
+                    let call = self.fls.get(slot).copied().filter(|c| *c != super::threads::FREED).unwrap_or(0);
                     if call != 0 && value != 0 {
                         let Some(code) = self.code_of(call) else {
                             return Err(Stop::Finding(format!("ends a thread whose FlsAlloc callback, at {call:#x}, is no function of the program")));
@@ -516,6 +570,8 @@ impl<'a> Machine<'a> {
                 Ok(())
             }
             _ if callee == 0 => Err(Stop::Finding("calls through a null function pointer".to_string())),
+            // One a library gave, by its address: `GetProcAddress`, a COM object's.
+            _ if self.went_native && self.mem.block(callee).is_none() => Err(Stop::End(Box::new(End::Foreign { call: "a function at an address foreign code gave it".to_string(), stack: self.stack() }))),
             _ if !super::memory::tagged(callee) => Err(Stop::Finding(format!("calls address {callee:#x}, which is in a block of memory, not a function"))),
             _ => Err(Stop::Finding(format!("calls address {callee:#x}, which is no function"))),
         }
@@ -535,6 +591,11 @@ impl<'a> Machine<'a> {
         let own = e.own.map(|n| ir.dlls[n].path.as_path());
         match if own.is_some() { None } else { self.shim(&lower, name, args, dst)? } {
             Some(result) => Ok(result),
+            // One rails does not know, given what is gone. (What wakes the waiters at an address may be: it
+            // does not look there.)
+            None if let Some(gone) = args.iter().find_map(|a| self.mem.freed_at(a.0)).filter(|_| !name.starts_with("WakeByAddress")) => {
+                Err(Stop::Finding(format!("hands `{name}` {gone}")))
+            }
             None if self.native_calls => match self.native_call(dll, own, name, args, floats) {
                 Ok(Some(r)) => Ok(Some(r)),
                 Ok(None) => Err(Stop::End(Box::new(End::Foreign { call: format!("`{name}` from {dll}"), stack: self.stack() }))),
@@ -663,8 +724,17 @@ impl<'a> Machine<'a> {
                     self.frames.last_mut().unwrap().pc = to;
                 }
                 Op::Ret(v) => {
+                    // What the outermost call gives is the exit code: used.
+                    if let (Some(r), 1) = (v, self.frames.len()) {
+                        self.used(*r)?;
+                    }
                     let value = v.map(|r| self.get(r));
+                    let f = self.frames.last_mut().unwrap();
+                    let (to, origin) = (f.ret_to, v.and_then(|r| f.origins.remove(&r)));
                     self.finish(value)?;
+                    if let (Some(to), Some(origin), Some(f)) = (to, origin, self.frames.last_mut()) {
+                        f.origins.insert(to, origin);
+                    }
                 }
                 Op::Tail { target, args } => {
                     let args: Vec<(u64, u8)> = args.iter().map(|(r, _)| self.get(*r)).collect();
@@ -722,9 +792,12 @@ impl<'a> Machine<'a> {
                     match self.threads[self.cur].locals.get(global_id) {
                         Some(&a) => a,
                         None => {
-                            let g = &self.ir.globals[*global_id];
+                            // Strings are the only addresses one starts with (`sema.rs`).
+                            let ir = self.ir;
+                            let g = &ir.globals[*global_id];
                             let made = self.place();
                             let a = self.mem.alloc_with(g.init_bytes.clone(), Kind::Global(readable(&g.name)), made);
+                            self.place_strings(g, a);
                             self.threads[self.cur].locals.insert(*global_id, a);
                             a
                         }
@@ -761,7 +834,7 @@ impl<'a> Machine<'a> {
                     let block = self.mem.block(a).map(|b| (b.kind.describe(), b.made.clone()));
                     if let Some(o) = self.stored_origins.get(&a) {
                         // Stored there from elsewhere: where the bytes were first read.
-                        let o = Box::new(Origin { what: o.what.clone(), byte: o.byte, made: o.made.clone(), read: o.read.clone() });
+                        let o = o.clone();
                         self.frames.last_mut().unwrap().origins.insert(*dst, o);
                     } else if let Some((what, made)) = block {
                         let o = Box::new(Origin { what, byte: (a & 0xFFFF_FFFF) as usize + first, made, read: self.place() });
@@ -778,8 +851,7 @@ impl<'a> Machine<'a> {
                 let full = ((1u16 << len) - 1) as u8;
                 if m & full != full {
                     let f = self.frames.last().unwrap();
-                    if let Some(o) = f.origins.get(val) {
-                        let o = Box::new(Origin { what: o.what.clone(), byte: o.byte, made: o.made.clone(), read: o.read.clone() });
+                    if let Some(o) = f.origins.get(val).cloned() {
                         self.stored_origins.insert(a, o);
                     }
                 } else if !self.stored_origins.is_empty() {
@@ -789,12 +861,14 @@ impl<'a> Machine<'a> {
             Instr::MemCopy { dst, src, size, .. } => {
                 let (d, s) = (self.used(*dst)?, self.used(*src)?);
                 self.mem.copy(d, s, *size)?;
+                self.move_origins(d, Some(s), *size);
                 self.access(s, *size, false, false)?;
                 self.access(d, *size, true, false)?;
             }
             Instr::MemZero { dst, size } => {
                 let d = self.used(*dst)?;
                 self.mem.zero(d, *size)?;
+                self.move_origins(d, None, *size);
                 self.access(d, *size, true, false)?;
             }
             Instr::AddImm { dst, src, imm } => {
@@ -898,11 +972,12 @@ impl<'a> Machine<'a> {
                 }
             }
             Instr::Call { dst, fn_id, args, .. } => {
-                let args = args.iter().map(|(r, _)| self.get(*r)).collect();
-                self.call(*fn_id, args, *dst)?;
+                self.call(*fn_id, args.iter().map(|(r, _)| self.get(*r)).collect(), *dst)?;
+                self.carry_origins_in(args);
             }
             Instr::CallExtern { dst, extern_id, args, ret_ty } => {
                 let floats = args.iter().any(|(_, t)| t.is_float()) || ret_ty.is_some_and(|t| t.is_float());
+                self.given_out(*extern_id, args)?;
                 let args: Vec<(u64, u8)> = args.iter().map(|(r, _)| self.get(*r)).collect();
                 let r = self.call_extern(*extern_id, &args, *dst, floats)?;
                 if let (Some(d), Some(v)) = (dst, r) {
@@ -912,11 +987,32 @@ impl<'a> Machine<'a> {
             Instr::CallIndirect { dst, callee, args, ret_ty, .. } => {
                 let floats = args.iter().any(|(_, t)| t.is_float()) || ret_ty.is_some_and(|t| t.is_float());
                 let f = self.used(*callee)?;
-                let args = args.iter().map(|(r, _)| self.get(*r)).collect();
-                self.call_address(f, args, *dst, floats)?;
+                if f & TAG_MASK == EXTERN_TAG {
+                    self.given_out((f & !TAG_MASK) as usize, args)?;
+                }
+                self.call_address(f, args.iter().map(|(r, _)| self.get(*r)).collect(), *dst, floats)?;
+                if f & TAG_MASK == FN_TAG {
+                    self.carry_origins_in(args);
+                }
             }
             Instr::Intrinsic { op, dst, args } => self.intrinsic(*op, *dst, args)?,
             Instr::Pos { file, line, .. } => self.frames.last_mut().unwrap().at = (*file, *line),
+            Instr::Filled { slot } => {
+                let addr = self.frames.last().unwrap().slots[*slot];
+                if addr != 0 {
+                    self.mem.fill(addr);
+                }
+            }
+            // The next turn's local of the same name is another one.
+            Instr::Ended { slot } => {
+                let addr = std::mem::take(&mut self.frames.last_mut().unwrap().slots[*slot]);
+                if addr != 0 {
+                    self.mem.end(addr);
+                    if let Some(r) = &mut self.race {
+                        r.forget(addr);
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -964,14 +1060,14 @@ impl<'a> Machine<'a> {
     }
 
     /// The running thread's access to the `len` bytes at `a`: a race with another's, if any.
-    fn access(&mut self, a: u64, len: usize, write: bool, atomic: bool) -> Run<()> {
+    pub(super) fn access(&mut self, a: u64, len: usize, write: bool, atomic: bool) -> Run<()> {
         if !self.race.as_ref().is_some_and(|r| r.tracking) {
             return Ok(());
         }
         let at = self.at_now();
         let (cur, r) = (self.cur, self.race.as_mut().unwrap());
         match r.access(cur, a, len, write, atomic, at) {
-            Some(found) => Err(Stop::Finding(self.race_message(found))),
+            Some(found) => Err(Stop::Finding(self.race_message(found, if found.write { "writes" } else { "reads" }))),
             None => Ok(()),
         }
     }
@@ -983,8 +1079,9 @@ impl<'a> Machine<'a> {
             return Ok(());
         }
         let cur = self.cur;
-        self.race.as_mut().unwrap().atomic(cur, a, write, order.acquires(), order.releases());
+        self.race.as_mut().unwrap().atomic_takes(cur, a, order.acquires());
         self.access(a, bytes as usize, write, true)?;
+        self.race.as_mut().unwrap().atomic_gives(cur, a, write, order.releases());
         self.choice_point();
         Ok(())
     }
@@ -1007,14 +1104,14 @@ impl<'a> Machine<'a> {
         }
     }
 
-    fn race_message(&self, r: Race) -> String {
+    pub(super) fn race_message(&self, r: Race, does: &str) -> String {
         format!(
             "races with thread {}: it {} {}, which thread {} {} in {}, with nothing ordering the two (no lock, wait or atomic between them)",
             self.threads[r.other.thread].id,
-            if r.write { "writes" } else { "reads" },
+            does,
             self.describe_addr(r.addr),
             self.threads[r.other.thread].id,
-            if r.other_wrote { "wrote" } else { "read" },
+            if r.other.write { "wrote" } else { "read" },
             self.place_at(r.other.at)
         )
     }
@@ -1120,7 +1217,7 @@ impl<'a> Machine<'a> {
             // The x87 registers, always there, and those the set needs.
             Intrinsic::Xcr0 => Some(1 | set::XCR0 as u64),
             Intrinsic::Cycles => Some(self.steps),
-            Intrinsic::DebugBuild => Some(0),
+            Intrinsic::DebugBuild | Intrinsic::Checked => unreachable!("answered when lowered"),
             Intrinsic::Fault => return Err(Stop::Finding("ran a compile-time fault: a fault in the compiler's code".to_string())),
         };
         if let (Some(d), Some(v)) = (dst, result) {

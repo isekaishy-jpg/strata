@@ -1,0 +1,353 @@
+//! Something big in parts, any of which can be had without unpacking the rest: a table of rows, a world, a log. Each part is a
+//! frame, and at the end stands where each begins, as Zstandard's *seekable format* has it: a program that knows nothing of
+//! that reads the whole as ever.
+//!
+//!     let small = parts.compress(data, 1 << 20, zstd.Settings { }, null, alloc)   // 1 MB each
+//!     var p = try parts.Parts.open(small.slice(), alloc)                    // or a file from std.mmap
+//!     defer p.free()
+//!     let n = try p.read(5_000_000, out)                                    // from there on, as much as `out` holds
+//!     let one = try p.part(3, alloc)                                        // one of the p.count() by itself
+//!
+//! The smaller the parts, the less is unpacked for nothing, and the larger is the whole: by 2% or so with 1 MB, 5% with 256 KB,
+//! 12% with 64 KB.
+
+use std.hash
+use std.io
+use std.mem
+use std.vec
+use kit.compress.base.side
+use kit.compress.base.stream
+use kit.compress.format
+use kit.compress.zstd
+
+// The table is a frame to be passed over: its size, then for each part how long it is packed and unpacked, and its checksum if
+// there is one; how many, how the table is, and a mark at the very end.
+let MARK: u32 = 0x8F92EAB1
+let SKIP: u32 = 0x184D2A5E
+let FOOT = 9
+
+fn word(p: ^u8) -> u32 { return (p as ^u32)[0] }
+fn put_word(out: *vec.Vec[u8], v: u32) { out.extend([v as u8, (v >> 8) as u8, (v >> 16) as u8, (v >> 24) as u8][..]) }
+
+// Of a part: how long it is packed, and unpacked, and its checksum.
+type Entry = { packed: u32, size: u32, sum: u32 }
+
+fn put_table(out: *vec.Vec[u8], entries: []Entry) {
+    put_word(out, SKIP)
+    put_word(out, (entries.len * 12 + FOOT) as u32)
+    loop e in entries {
+        put_word(out, e.packed)
+        put_word(out, e.size)
+        put_word(out, e.sum)
+    }
+    put_word(out, entries.len as u32)
+    // There are checksums.
+    out.push(128)
+    put_word(out, MARK)
+}
+
+type Work = { data: []u8, size: i64, s: zstd.Settings, entries: []Entry }
+fn work(i: i64, out: *vec.Vec[u8], ctx: *u8) {
+    let w = ctx as *Work
+    let from = i * w.size
+    let part = w.data[from..if w.data.len - from < w.size { w.data.len } else { from + w.size }]
+    let before = out.len
+    out.* = zstd.compress_onto(out.*, part, w.s, out.alloc)
+    w.entries[i] = Entry { packed: (out.len - before) as u32, size: part.len as u32, sum: hash.xxhash64(part, 0) as u32 }
+}
+
+/// `data` packed in parts of `size` bytes each, the last maybe shorter. `size` is 1 GB at most. `many`, if there are any, pack
+/// parts side by side, to the same bytes.
+up fn compress(data: []u8, size: i64, s: zstd.Settings, many: ?format.Many, alloc: mem.Allocator) -> vec.Vec[u8] {
+    assert(size > 0 && size <= 1 << 30)
+    var out = vec.Vec.new[u8](alloc)
+    let n = (data.len + size - 1) / size
+    let entries = mem.alloc_array[Entry](alloc, n)[0..n]
+    defer mem.free_array[Entry](alloc, entries.ptr, n)
+    var w = Work { data, size, s, entries }
+    side.join(many, n, work, &w as *u8, &out)
+    put_table(&out, entries)
+    return out
+}
+
+/// Something in parts that lies in memory, or is a mapped file.
+up type Parts = {
+    data: []u8,
+    // The table's entries, and how long each is.
+    table: ^u8,
+    each: i64,
+    n: i64,
+    // Where each part begins, packed and unpacked, and the end of all.
+    from: []i64,
+    at: []i64,
+    dictionary: ?*zstd.Dictionary,
+    // The part that was unpacked last, for whoever reads on.
+    kept: vec.Vec[u8],
+    which: i64 = -1,
+    alloc: mem.Allocator,
+}
+
+/// `NotThis` if there is no table at the end. `data` must stay where it is.
+up fn Parts.open(data: []u8, alloc: mem.Allocator) -> Parts ! format.Err {
+    if data.len < 8 + FOOT || word(^data.ptr[data.len - 4]) != MARK { return err(format.Err.NotThis) }
+    let foot = ^data.ptr[data.len - FOOT]
+    let n = word(foot) as i64
+    let how = foot[4]
+    if (how & 0x7c) != 0 { return err(format.Err.Unsupported) }
+    let each = if how >= 128 { 12 } else { 8 }
+    let size = n * each + FOOT
+    if size + 8 > data.len { return err(format.Err.Corrupt) }
+    let head = ^data.ptr[data.len - size - 8]
+    if word(head) != SKIP || word(^head[4]) as i64 != size { return err(format.Err.Corrupt) }
+    let both = mem.try_alloc_bytes(alloc, 16 * (n + 1))
+    if both == null { return err(format.Err.NoMemory) }
+    let places: ^i64 = both as ^i64
+    let p = Parts {
+        data: data[0..data.len - size - 8],
+        table: ^head[8],
+        each,
+        n,
+        from: places[0..n + 1],
+        at: places[n + 1..2 * n + 2],
+        dictionary: null,
+        kept: vec.Vec.new[u8](alloc),
+        alloc,
+    }
+    var (from, at) = (0, 0)
+    loop i in 0..n + 1 {
+        p.from[i] = from
+        p.at[i] = at
+        if i == n { break }
+        from += word(^p.table[i * each]) as i64
+        at += word(^p.table[i * each + 4]) as i64
+    }
+    if from > p.data.len {
+        alloc.free(both, (16 * (n + 1)) as u64, 1)
+        return err(format.Err.Corrupt)
+    }
+    return ok(p)
+}
+up fn Parts.free(p: *Parts) {
+    p.kept.free()
+    p.alloc.free(p.from.ptr as ^u8, (16 * (p.n + 1)) as u64, 1)
+}
+
+/// For what was packed with one.
+up fn Parts.use_dictionary(p: *Parts, d: *zstd.Dictionary) { p.dictionary = d }
+/// How many parts there are.
+up fn Parts.count(p: *Parts) -> i64 { return p.n }
+/// How long all is, unpacked.
+up fn Parts.size(p: *Parts) -> i64 { return p.at[p.n] }
+/// Where part `i` begins, unpacked; the end of all for `count`.
+up fn Parts.start(p: *Parts, i: i64) -> i64 { return p.at[i] }
+/// The part that has byte `at` in it.
+up fn Parts.which(p: *Parts, at: i64) -> i64 {
+    var a = 0
+    var b = p.n
+    loop b - a > 1 {
+        let m = (a + b) / 2
+        if p.at[m] <= at { a = m } else { b = m }
+    }
+    return a
+}
+
+/// Part `i`, unpacked. `p` is not changed by it, so many threads may each unpack another.
+up fn Parts.part(p: *Parts, i: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    let packed = p.data[p.from[i]..p.from[i + 1]]
+    let size = p.at[i + 1] - p.at[i]
+    let d = p.dictionary
+    var out = if d == null { try zstd.decompress(packed, size, alloc) } else { try zstd.decompress_with(packed, d, size, alloc) }
+    if out.len != size {
+        out.free()
+        return err(format.Err.Corrupt)
+    }
+    if p.each == 12 && hash.xxhash64(out.slice(), 0) as u32 != word(^p.table[i * 12 + 8]) {
+        out.free()
+        return err(format.Err.Mismatch)
+    }
+    return ok(out)
+}
+
+type Open = { p: *Parts, out: ^u8, alloc: mem.Allocator, failed: side.Failed = side.Failed { } }
+fn open_one(i: i64, ctx: *u8) {
+    let o = ctx as *Open
+    let p = o.p
+    if o.failed.before(i) { return }
+    var one = p.part(i, o.alloc) catch |e| { return o.failed.note(i, e) }
+    mem.copy_bytes(^o.out[p.at[i]], one.ptr, one.len)
+    one.free()
+}
+/// All of it, at most `most` bytes. `many`, if there are any, unpack parts side by side. Room for all is taken first, as the
+/// table says how much that is.
+up fn Parts.all(p: *Parts, many: ?format.Many, most: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    if p.size() > most { return err(format.Err.TooLarge) }
+    var out = vec.Vec.new[u8](alloc)
+    errdefer out.free()
+    out.try_reserve(p.size()) catch { return err(format.Err.NoMemory) }
+    var safe = side.Shared { of: alloc }
+    var o = Open { p, out: out.ptr, alloc: &safe }
+    side.each(many, p.n, open_one, &o as *u8)
+    try o.failed.or_ok()
+    out.len = p.size()
+    return ok(out)
+}
+
+/// Fills `out` with what stands from byte `at` on, over as many parts as it takes, and says how many bytes that was: fewer only
+/// at the end. The last part is kept, so small readings one after another unpack each once.
+up fn Parts.read(p: *Parts, at: i64, out: []u8) -> i64 ! format.Err {
+    var done = 0
+    loop done < out.len && at + done < p.size() {
+        let i = p.which(at + done)
+        if i != p.which {
+            let new = try p.part(i, p.alloc)
+            p.kept.free()
+            p.kept = new
+            p.which = i
+        }
+        let rest = p.kept.slice()[at + done - p.at[i]..]
+        let n = if rest.len < out.len - done { rest.len } else { out.len - done }
+        mem.copy_bytes(^out.ptr[done], rest.ptr, n)
+        done += n
+    }
+    return ok(done)
+}
+
+/// Packs what is written to it in parts: an `io.Writer` to another. Holds one part.
+up type Writer = {
+    to: stream.Out,
+    s: zstd.Settings,
+    size: i64,
+    hold: vec.Vec[u8],
+    entries: vec.Vec[Entry],
+    done: bool = false,
+    alloc: mem.Allocator,
+}
+
+/// Packs to `to`. `finish` has to be called at the end; `free` in any case.
+up fn Writer.new(to: io.Writer, size: i64, s: zstd.Settings, alloc: mem.Allocator) -> Writer {
+    return Writer { to: stream.Out { to }, s, size, hold: vec.Vec.new[u8](alloc), entries: vec.Vec.new[Entry](alloc), alloc }
+}
+/// Ends the part here, for whoever knows where one should: between two rows, or two days.
+up fn Writer.end_part(w: *Writer) {
+    if w.hold.len == 0 { return }
+    var out = zstd.compress(w.hold.slice(), w.s, w.alloc)
+    defer out.free()
+    w.entries.push(Entry { packed: out.len as u32, size: w.hold.len as u32, sum: hash.xxhash64(w.hold.slice(), 0) as u32 })
+    w.to.send(out.slice())
+    w.hold.clear()
+}
+/// Takes all of `b`, and says how many bytes that was: 0 once writing to the other failed.
+up fn Writer.write_some(w: *Writer, b: []u8) -> i64 {
+    if w.to.failed || w.done { return 0 }
+    var at = 0
+    loop at < b.len {
+        let room = w.size - w.hold.len
+        let n = if b.len - at < room { b.len - at } else { room }
+        w.hold.extend(b[at..at + n])
+        at += n
+        if n == room { w.end_part() }
+    }
+    return if w.to.failed { 0 } else { b.len }
+}
+/// Writes the last part and the table. `Failed` if anything did not arrive.
+up fn Writer.finish(w: *Writer) -> void ! format.Err {
+    if !w.done {
+        w.end_part()
+        put_table(&w.hold, w.entries.slice())
+        w.to.send(w.hold.slice())
+        w.done = true
+    }
+    return if w.to.failed { err(format.Err.Failed) } else { ok() }
+}
+up fn Writer.free(w: *Writer) {
+    w.hold.free()
+    w.entries.free()
+}
+
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use kit.compress.base.prove
+
+test "any place can be read, and all as one" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    let data = prove.samples(50000, &arena)[2].data
+    loop size in [1000, 7777, 50000, 60000][..] {
+        var small = compress(data, size, zstd.Settings { }, null, &testing.alloc)
+        defer small.free()
+        var all = try zstd.decompress(small.slice(), data.len, &testing.alloc)
+        defer all.free()
+        assert((all.slice() as str) == (data as str))
+        var p = try Parts.open(small.slice(), &testing.alloc)
+        defer p.free()
+        assert(p.size() == data.len && p.count() == (data.len + size - 1) / size)
+        var out: [3000]u8 = [0; 3000]
+        loop at in [0, 1, 999, 1000, 7776, 20000, 47000, 48500, 49999, 50000, 70000][..] {
+            let n = try p.read(at, out[..])
+            assert(n == (if at >= 50000 { 0 } else if at > 47000 { 50000 - at } else { 3000 }))
+            assert((out[0..n] as str) == (data[if n == 0 { 0 } else { at }..][0..n] as str))
+        }
+    }
+}
+
+test "a writer of parts, one ended early, and damage" {
+    var to = prove.Sink { out: vec.Vec.new[u8](&testing.alloc) }
+    defer to.out.free()
+    var w = Writer.new(&to, 100, zstd.Settings { checksum: false }, &testing.alloc)
+    defer w.free()
+    var b: [250]u8 = [7; 250]
+    loop i in 0..250 { b[i] = (i * i) as u8 }
+    assert(w.write_some(b[..]) == 250)
+    w.end_part()
+    assert(w.write_some(b[0..30]) == 30)
+    try w.finish()
+    var p = try Parts.open(to.out.slice(), &testing.alloc)
+    defer p.free()
+    assert(p.count() == 4 && p.size() == 280 && p.start(3) == 250)
+    var last = try p.part(3, &testing.alloc)
+    defer last.free()
+    assert((last.slice() as str) == (b[0..30] as str))
+    // Every changed bit is seen, or changes nothing.
+    var out: [280]u8 = [0; 280]
+    loop i in 0..to.out.len {
+        to.out.ptr[i] ^= 16
+        defer to.out.ptr[i] ^= 16
+        var q = Parts.open(to.out.slice(), &testing.alloc) catch { continue }
+        defer q.free()
+        let n = q.read(0, out[..]) catch { continue }
+        assert(n == 280 && (out[0..250] as str) == (b[..] as str))
+    }
+}
+
+test fn says(x: vec.Vec[u8] ! format.Err, why: format.Err) -> bool {
+    var out = x catch |e| { return e == why }
+    out.free()
+    return false
+}
+test "many make the same bytes, and unpack them" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    let a = &testing.alloc
+    loop k, some in prove.samples(200000, &arena)[..] {
+        var b = prove.Backwards { }
+        var alone = compress(some.data, 30000, zstd.Settings { }, null, a)
+        defer alone.free()
+        var side_by_side = compress(some.data, 30000, zstd.Settings { }, &b, a)
+        defer side_by_side.free()
+        assert((alone.slice() as str) == (side_by_side.slice() as str))
+        var p = try Parts.open(alone.slice(), a)
+        defer p.free()
+        loop many in [&b as format.Many, &b][..] {
+            var back = try p.all(many, some.data.len, a)
+            defer back.free()
+            assert((back.slice() as str) == (some.data as str))
+        }
+        assert(b.calls == 3)
+        assert(says(p.all(null, some.data.len - 1, a), format.Err.TooLarge))
+        alone.ptr[alone.len / 2] ^= 0x41
+        var wrong = p.all(&b, some.data.len, a) catch { continue }
+        wrong.free()
+        assert(false)
+    }
+}

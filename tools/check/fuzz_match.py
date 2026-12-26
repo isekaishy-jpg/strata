@@ -1,4 +1,7 @@
-"""Differential fuzzer for `match` lowering: random matches, results checked against a Python oracle."""
+"""Differential fuzzer for `match` lowering: random matches, results checked against a Python oracle.
+
+The arms return, assign, or give a value; and where they give one, some leave instead, by `return`,
+`break` or `continue`."""
 import argparse
 import os
 import sys
@@ -84,9 +87,11 @@ def gen_fn(rng, k):
     def text(sub):
         _, a, b = sub
         return lit(a, t) if sub[0] == 'int' else f"{lit(a, t)}..={lit(b, t)}"
-    form = rng.choice(['ret', 'assign', 'expr'])
-    if form == 'expr':
+    form = rng.choice(['ret', 'assign', 'expr', 'leave'])
+    if form in ('expr', 'leave'):
         has_default = True
+    if form == 'leave':
+        return leaving(rng, k, t, arms, default, after, text, bounds_of(arms, lo, hi, val, rng, t))
     lines = [f"fn f{k}(x: {t}, g: i64) -> i64 {{"]
     if form == 'assign':
         lines.append(f"    var r: i64 = {after}")
@@ -111,7 +116,11 @@ def gen_fn(rng, k):
                 return res
         return default if has_default else after
 
-    # Values: every bound and its neighbours, the type's ends, and some at random.
+    vals, gs = bounds_of(arms, lo, hi, val, rng, t)
+    return t, "\n".join(lines), vals, gs, oracle
+
+def bounds_of(arms, lo, hi, val, rng, t):
+    """Values to try: every bound and its neighbours, the type's ends, and some at random; and the guards' values."""
     vals = {lo, hi, lo + 1, hi - 1, 0, 1, -1}
     for subs, _, _ in arms:
         for _, a, b in subs:
@@ -120,8 +129,52 @@ def gen_fn(rng, k):
     vals = sorted({wrap(v, t) for v in vals})
     if len(vals) > 120:
         vals = rng.sample(vals, 120)
-    gs = [rng.randint(-3, 7) for _ in vals]
-    return t, "\n".join(lines), vals, gs, oracle
+    return vals, [rng.randint(-3, 7) for _ in vals]
+
+def leaving(rng, k, t, arms, default, after, text, tried):
+    """A match whose arms give a number or a row of them, or leave, in a loop of three turns."""
+    row = rng.random() < 0.5
+    ways = [rng.choice(['value', 'value', 'return', 'break', 'continue', 'block', 'if', 'all']) for _ in arms] + ['value']
+    def body(way, res):
+        gives = f"[{res}; 3]" if row else str(res)
+        return {'value': gives, 'return': f"return {res} + s", 'break': "break", 'continue': "continue",
+                'block': f"{{\n                s += 7\n                {rng.choice(['break', 'continue', f'return {res}'])}\n            }}",
+                'if': f"if g > 2 {{ {gives} }} else {{ return {res} - s }}",
+                'all': f"if g > 2 {{ continue }} else {{ return {res} - s }}"}[way]
+    bodies = [body(w, res) for w, (_, _, res) in zip(ways, arms + [(None, None, default)])]
+    lines = [f"fn f{k}(x: {t}, g: i64) -> i64 {{", "    var s: i64 = 0", "    loop turn in 0..3 {", "        defer s += 100", "        let v = match x {"]
+    for (subs, guard, _), b in zip(arms, bodies):
+        g = f" if g > {guard}" if guard is not None else ""
+        lines.append(f"            {' | '.join(text(s) for s in subs)}{g} => {b}")
+    lines += [f"            _ => {bodies[-1]}", "        }", f"        s += {'v[1] + v[2]' if row else 'v'} + turn", "    }", f"    return s + {after}", "}"]
+
+    def oracle(x, g):
+        at = next((i for i, (subs, guard, _) in enumerate(arms) if any(a <= x <= b for _, a, b in subs) and (guard is None or g > guard)), len(arms))
+        way, text_, res = ways[at], bodies[at], arms[at][2] if at < len(arms) else default
+        s = 0
+        for turn in range(3):
+            if way == 'if':
+                way_now = 'value' if g > 2 else 'less'
+            elif way == 'all':
+                way_now = 'continue' if g > 2 else 'less'
+            elif way == 'block':
+                s += 7
+                way_now = 'break' if 'break' in text_ else 'continue' if 'continue' in text_ else 'plain'
+            else:
+                way_now = way
+            if way_now == 'less':
+                return res - s
+            if way_now == 'plain':
+                return res
+            if way_now == 'return':
+                return res + s
+            if way_now == 'value':
+                s += (2 * res if row else res) + turn
+            s += 100
+            if way_now == 'break':
+                break
+        return s + after
+    return t, "\n".join(lines), tried[0], tried[1], oracle
 
 def gen(rng):
     fns, mains, expect, globals_ = [], [], [], []

@@ -1,0 +1,267 @@
+//! LZF: a small old format that some programs have inside; Redis keeps its long texts in it. Between two programs of one's own
+//! `lz4` is faster and smaller.
+//!
+//!     let small = lzf.compress_block(text, lzf.Usual, alloc)               // bare, as Redis has it
+//!     let n = try lzf.decompress_block_into(small.slice(), room)           // whoever has a block also has its size
+//!     let file = lzf.compress(data, lzf.Usual, alloc)                      // with the size in front of each part, as `lzf` writes files
+//!     var back = try lzf.decompress(file.slice(), 64 << 20, alloc)         // at most 64 MB
+//!
+//! Neither has a checksum, nor says where it ends.
+
+use std.mem
+use std.vec
+use kit.compress.base.copy
+use kit.compress.base.find
+use kit.compress.format
+
+/// How hard to look: `Fast`, `Usual` or `Small`, or a copy of one with other numbers.
+up type Effort = { find: find.How }
+/// For while someone waits.
+up let Fast: Effort = Effort { find: find.How { look: find.Quick.look, bits: 12 } }
+/// When nothing else is said.
+up let Usual: Effort = Effort { find: find.How { look: find.Chained.look, bits: 14, links: 1, tries: 8, enough: 64 } }
+/// For what is written once and read often. Reading it is no slower.
+up let Small: Effort = Effort { find: find.Chained }
+
+let RULES = find.Rules { least: 3, most: 264, window: 8192 }
+
+// ---------------------------------------------------------------------------
+// The block
+
+// The most a block of `n` bytes can become.
+fn most_of(n: i64) -> i64 { return n + n / 32 + 16 }
+
+fn write(data: []u8, steps: []find.Step, to: ^u8) -> i64 {
+    var p = to
+    var i = 0
+    loop s in steps {
+        var n = s.plain as i64
+        loop n > 0 {
+            let k = if n < 32 { n } else { 32 }
+            p[0] = (k - 1) as u8
+            if i + 32 <= data.len { copy.bytes(^p[1], ^data.ptr[i], 32) } else { mem.copy_bytes(^p[1], ^data.ptr[i], k) }
+            p = ^p[1 + k]
+            i += k
+            n -= k
+        }
+        if s.len == 0 { continue }
+        let far = s.far as i64 - 1
+        let len = s.len as i64 - 2
+        if len < 7 {
+            p[0] = (len << 5 | far >> 8) as u8
+        } else {
+            p[0] = (7 << 5 | far >> 8) as u8
+            p[1] = (len - 7) as u8
+            p = ^p[1]
+        }
+        p[1] = far as u8
+        p = ^p[2]
+        i += s.len as i64
+    }
+    return p as i64 - to as i64
+}
+
+/// `data` as a bare block. How long it was has to be kept beside it, or something no smaller.
+up fn compress_block(data: []u8, effort: Effort, alloc: mem.Allocator) -> vec.Vec[u8] {
+    var out = vec.Vec.new[u8](alloc)
+    var f = find.Find.new(effort.find, RULES, data.len, alloc)
+    defer f.free()
+    var steps = vec.Vec.new[find.Step](alloc)
+    defer steps.free()
+    f.steps(data, 0, 0, data.len, &steps)
+    out.reserve(most_of(data.len) + 32)
+    out.len = write(data, steps.slice(), out.ptr)
+    return out
+}
+
+let SPARE = 64
+
+// Unpacks a block to `out`, at most `room` bytes; `there` is how far may be written.
+fn read(data: []u8, out: ^u8, room: i64, there: i64) -> i64 ! format.Err {
+    let p = data.ptr
+    let end = data.len
+    var i = 0
+    var o = 0
+    loop i < end {
+        let t = p[i] as i64
+        i += 1
+        if t < 32 {
+            let n = t + 1
+            if n > end - i { return err(format.Err.Truncated) }
+            if n > room - o { return err(format.Err.TooLarge) }
+            if end - i >= 32 && there - o >= 32 { copy.bytes(^out[o], ^p[i], 32) } else { mem.copy_bytes(^out[o], ^p[i], n) }
+            i += n
+            o += n
+            continue
+        }
+        var len = (t >> 5) + 2
+        if end - i < (if len == 9 { 2 } else { 1 }) { return err(format.Err.Truncated) }
+        if len == 9 {
+            len += p[i] as i64
+            i += 1
+        }
+        let far = ((t & 31) << 8 | p[i] as i64) + 1
+        i += 1
+        if far > o { return err(format.Err.Corrupt) }
+        if len > room - o { return err(format.Err.TooLarge) }
+        if len + copy.PAST <= there - o { copy.repeat(^out[o], far, len) } else { copy.repeat_exact(^out[o], far, len) }
+        o += len
+    }
+    return ok(o)
+}
+
+/// A bare block unpacked. `most` is how long it is, or more: it does not say so itself.
+up fn decompress_block(data: []u8, most: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    // Three bytes become 264 at most.
+    let size = if data.len < most / 88 { data.len * 88 } else { most }
+    var out = vec.Vec.new[u8](alloc)
+    errdefer out.free()
+    out.try_reserve(size + SPARE) catch { return err(format.Err.NoMemory) }
+    out.len = try read(data, out.ptr, size, out.cap)
+    return ok(out)
+}
+
+/// A bare block unpacked to the front of `room`: how long it was, or `TooLarge` if it does not fit. Takes no memory.
+up fn decompress_block_into(data: []u8, room: []u8) -> i64 ! format.Err { return read(data, room.ptr, room.len, room.len) }
+
+// ---------------------------------------------------------------------------
+// The file: parts, each with "ZV", whether it is packed, and its size or both of its sizes, the high byte first.
+
+let PART = 65535
+
+/// `data` in parts, as a `.lzf` file.
+up fn compress(data: []u8, effort: Effort, alloc: mem.Allocator) -> vec.Vec[u8] {
+    var out = vec.Vec.new[u8](alloc)
+    var f = find.Find.new(effort.find, RULES, if data.len < PART { data.len } else { PART }, alloc)
+    defer f.free()
+    var steps = vec.Vec.new[find.Step](alloc)
+    defer steps.free()
+    var at = 0
+    loop at < data.len {
+        let b = data[at..if data.len - at < PART { data.len } else { at + PART }]
+        at += b.len
+        steps.clear()
+        f.clear()
+        f.steps(b, 0, 0, b.len, &steps)
+        out.reserve(most_of(b.len) + 48)
+        let p = ^out.ptr[out.len]
+        var n = write(b, steps.slice(), ^p[7])
+        let packed = n < b.len
+        p[0] = 'Z' as u8
+        p[1] = 'V' as u8
+        p[2] = if packed { 1 } else { 0 }
+        if packed {
+            p[3] = (n >> 8) as u8
+            p[4] = n as u8
+            p[5] = (b.len >> 8) as u8
+            p[6] = b.len as u8
+            out.len += 7 + n
+        } else {
+            p[3] = (b.len >> 8) as u8
+            p[4] = b.len as u8
+            mem.copy_bytes(^p[5], b.ptr, b.len)
+            out.len += 5 + b.len
+        }
+    }
+    return out
+}
+
+/// What `compress` or the program `lzf` made, at most `most` bytes. `NotThis` if it does not begin like one.
+up fn decompress(data: []u8, most: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    var out = vec.Vec.new[u8](alloc)
+    errdefer out.free()
+    var i = 0
+    loop i < data.len {
+        let b = data[i..]
+        if b[0] != 'Z' as u8 || (b.len > 1 && b[1] != 'V' as u8) || (b.len > 2 && b[2] > 1) { return err(if i == 0 { format.Err.NotThis } else { format.Err.Corrupt }) }
+        let packed = b.len > 2 && b[2] == 1
+        let head = if packed { 7 } else { 5 }
+        if b.len < head { return err(format.Err.Truncated) }
+        let n = b[3] as i64 << 8 | b[4] as i64
+        let size = if packed { b[5] as i64 << 8 | b[6] as i64 } else { n }
+        if n > b.len - head { return err(format.Err.Truncated) }
+        if size > most - out.len { return err(format.Err.TooLarge) }
+        out.try_reserve(size + SPARE) catch { return err(format.Err.NoMemory) }
+        let to = ^out.ptr[out.len]
+        if packed {
+            let got = read(b[head..head + n], to, size, out.cap - out.len) catch { return err(format.Err.Corrupt) }
+            if got != size { return err(format.Err.Corrupt) }
+        } else {
+            mem.copy_bytes(to, ^b.ptr[head], n)
+        }
+        out.len += size
+        i += head + n
+    }
+    return ok(out)
+}
+
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use kit.compress.base.prove
+
+// As `prove` wants it.
+test type Whole = { e: Effort, bare: bool }
+test fn Whole.compress(w: *Whole, data: []u8, alloc: mem.Allocator) -> vec.Vec[u8] {
+    return if w.bare { compress_block(data, w.e, alloc) } else { compress(data, w.e, alloc) }
+}
+test fn Whole.decompress(w: *Whole, data: []u8, most: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    return if w.bare { decompress_block(data, most, alloc) } else { decompress(data, most, alloc) }
+}
+
+test "blocks and files are right" {
+    loop e in [Fast, Usual, Small][..] {
+        loop bare in [false, true][..] {
+            var w = Whole { e, bare }
+            let wrong = prove.right(&w, prove.Promise { checked: false }, &testing.alloc)
+            assert(wrong == null)
+        }
+    }
+}
+
+test "a block goes to where there is just room for it" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    loop s in prove.samples(20000, &arena)[..] {
+        loop n in [0, 1, 3, 31, 32, 33, 1000, 20000][..] {
+            let small = compress_block(s.data[0..n], Usual, &arena)
+            let room = mem.alloc_bytes(&testing.alloc, n)
+            defer testing.alloc.free(room, n as u64, 1)
+            assert((decompress_block_into(small.slice(), room[0..n]) catch -1) == n)
+            assert((room[0..n] as str) == (s.data[0..n] as str))
+        }
+    }
+}
+
+// By hand, from the description of the format in its own source.
+test "bytes by the letter of the description" {
+    // "abc", then nine from three back: 7 more than the 2 every repeat has, so that a byte with 0 follows.
+    let nine: [7]u8 = [2, 97, 98, 99, 7 << 5, 0, 2]
+    // And three from three back: 1 more than two.
+    let three: [6]u8 = [2, 97, 98, 99, 1 << 5, 2]
+    var x = try decompress_block(nine[..], 100, &testing.alloc)
+    defer x.free()
+    var y = try decompress_block(three[..], 100, &testing.alloc)
+    defer y.free()
+    assert((x.slice() as str) == "abcabcabcabc" && (y.slice() as str) == "abcabc")
+    var z = compress_block("abcabcabcabc", Small, &testing.alloc)
+    defer z.free()
+    assert((z.slice() as str) == (nine[..] as str))
+}
+
+test "there is room for what gains nothing" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    loop far in [200, 3000, 8000][..] {
+        loop plain in [1, 3, 4, 15, 19, 33, 61, 300][..] {
+            let d = prove.thankless(60000, plain, 4, far, &arena)
+            loop e in [Fast, Usual, Small][..] {
+                var small = compress_block(d, e, &testing.alloc)
+                defer small.free()
+                var back = try decompress_block(small.slice(), d.len, &testing.alloc)
+                defer back.free()
+                assert((back.slice() as str) == (d as str) && small.len <= most_of(d.len))
+            }
+        }
+    }
+}

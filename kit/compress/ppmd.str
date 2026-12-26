@@ -1,0 +1,358 @@
+//! PPMd: guesses each byte from those before it, as Dmitry Shkarin's programs do. The smallest here for text, and for data
+//! written as text, JSON or logs; slow, and as slow to read as to write. Its files are `.pmd`, which 7-Zip opens; they have no
+//! checksum, so damage may go unseen, and `zip` with `zip.Ppmd` is the better place for it.
+//!
+//!     let small = ppmd.compress(data, ppmd.Settings { }, alloc)
+//!     var back = try ppmd.decompress(small, 64 << 20, alloc)       // at most 64 MB
+//!     var r = try ppmd.Reader.new(&file, ppmd.Reading { }, alloc)  // a part at a time, an io.Reader itself
+//!     var w = ppmd.Writer.new(&file, ppmd.Settings { }, alloc)     // an io.Writer itself
+//!
+//! What is packed alone, without a head, is in `base.ppmd`: other formats have it inside. Of the two variants that are in use
+//! this writes I, which is a little smaller, and reads both.
+
+use std.io
+use std.mem
+use std.vec
+use kit.compress.base.range
+use kit.compress.base.stream
+use kit.compress.format
+use kit.compress.base.ppmd.model
+use kit.compress.base.ppmd.read
+use kit.compress.base.ppmd.write
+
+up type Settings = {
+    /// How many bytes it looks back, 2 to 16. More is smaller for long texts that repeat themselves, and takes more time and
+    /// memory.
+    order: i64 = 6,
+    /// How much memory it learns in, in MB, 1 to 256: whoever reads needs as much. Once it is full, it begins anew.
+    memory: i64 = 16,
+    /// Forgets only what is old when the memory is full, which is smaller by a few in a hundred then, and takes half as long
+    /// again.
+    cuts: bool = false,
+}
+/// What a `Reader` is to do.
+up type Reading = {
+    /// How many bytes may come out in all.
+    most: i64 = 1 << 40,
+    /// How much memory it may take for what it learns, in MB. More is `TooLarge`.
+    memory: i64 = 256,
+}
+
+let HEAD: i64 = 16
+type Head = { variant: i64, order: i64, memory: i64, cuts: bool, name: i64 }
+fn head(b: []u8) -> Head ! format.Err {
+    let magic: [4]u8 = [0x8f, 0xaf, 0xac, 0x84]
+    loop i in 0..4 {
+        if i == b.len { return err(if i == 0 { format.Err.NotThis } else { format.Err.Truncated }) }
+        if b[i] != magic[i] { return err(format.Err.NotThis) }
+    }
+    if b.len < HEAD { return err(format.Err.Truncated) }
+    let info = (^b.ptr[8] as ^u16)[0] as i64
+    let name = (^b.ptr[10] as ^u16)[0] as i64
+    let h = Head { variant: info >> 12, order: (info & 15) + 1, memory: ((info >> 4) & 255) + 1, cuts: (name >> 14) == 1, name: name & 0x3fff }
+    // A third way when memory is full, to learn nothing more, was never in use.
+    if (h.variant != model.H && h.variant != model.I) || (h.variant == model.I && name >> 14 > 1) { return err(format.Err.Unsupported) }
+    return if h.order < 2 || h.name > 512 { err(format.Err.Corrupt) } else { ok(h) }
+}
+
+type FlowH = read.Flow[model.H, range.PlainReader]
+type FlowI = read.Flow[model.I, range.PlainReader]
+/// Unpacks as it is read: an `io.Reader` over another. Takes 90 KB, and the memory that it was packed with.
+up type Reader = {
+    from: stream.In,
+    // One of them.
+    h: ?*FlowH = null,
+    i: ?*FlowI = null,
+    left: i64,
+    // How many bytes are still to come, -1 if a mark says where the end is.
+    size: i64 = -1,
+    failed: ?format.Err = null,
+    alloc: mem.Allocator,
+}
+
+/// Reads the first bytes of `from`: `NotThis` if they are not those of `.pmd`.
+up fn Reader.new(from: io.Reader, how: Reading, alloc: mem.Allocator) -> Reader ! format.Err {
+    var input = stream.In.new(from, read.ROOM, alloc)
+    errdefer input.free()
+    loop input.rest().len < HEAD && !input.ended { try input.more() }
+    let h = try head(input.rest())
+    if h.memory > how.memory { return err(format.Err.TooLarge) }
+    let _ = try input.have(HEAD + h.name)
+    input.skip(HEAD + h.name)
+    var r = Reader { from: input, left: how.most, alloc }
+    if h.variant == model.H {
+        let f = try read.Flow.new[model.H, range.PlainReader](h.memory << 20, h.order, false, alloc)
+        let p = mem.create[FlowH](alloc)
+        p.* = f
+        r.h = p
+    } else {
+        let f = try read.Flow.new[model.I, range.PlainReader](h.memory << 20, h.order, h.cuts, alloc)
+        let p = mem.create[FlowI](alloc)
+        p.* = f
+        r.i = p
+    }
+    return ok(r)
+}
+/// For variant I without a head, as `zip` has it: `s` is what it was packed with, `size` how long it is, -1 if a mark says
+/// where it ends.
+up fn Reader.bare(from: io.Reader, s: Settings, size: i64, how: Reading, alloc: mem.Allocator) -> Reader ! format.Err {
+    if s.memory > how.memory { return err(format.Err.TooLarge) }
+    let f = try read.Flow.new[model.I, range.PlainReader](s.memory << 20, s.order, s.cuts, alloc)
+    let p = mem.create[FlowI](alloc)
+    p.* = f
+    return ok(Reader { from: stream.In.new(from, read.ROOM, alloc), i: p, left: how.most, size, alloc })
+}
+up fn Reader.free(r: *Reader) {
+    r.from.free()
+    let (h, i) = (r.h, r.i)
+    if h != null {
+        h.free()
+        mem.destroy(r.alloc, h)
+    }
+    if i != null {
+        i.free()
+        mem.destroy(r.alloc, i)
+    }
+}
+fn Reader.next(r: *Reader, room: []u8) -> i64 ! format.Err {
+    let buf = if r.size >= 0 && r.size < room.len { room[0..r.size] } else { room }
+    let (h, i) = (r.h, r.i)
+    var n = 0
+    if h != null { n = try h.fill(&r.from, buf) }
+    if i != null { n = try i.fill(&r.from, buf) }
+    r.left -= n
+    if r.size >= 0 {
+        if n < buf.len { return err(format.Err.Corrupt) }
+        r.size -= n
+    }
+    return if r.left < 0 { err(format.Err.TooLarge) } else { ok(n) }
+}
+/// The next bytes, as many as `buf` has room for; 0 at the end. After a failure `why` has it.
+up fn Reader.read_some(r: *Reader, buf: []u8) -> i64 ! io.IoErr {
+    if r.failed != null { return err(io.IoErr.Failed) }
+    if buf.len == 0 { return ok(0) }
+    // Not all at once, or whoever gives a large place would wait for long.
+    let n = r.next(if buf.len > 65536 { buf[0..65536] } else { buf }) catch |e| {
+        r.failed = e
+        return err(io.IoErr.Failed)
+    }
+    return ok(n)
+}
+/// Why reading failed, `null` if it did not.
+up fn Reader.why(r: *Reader) -> ?format.Err { return r.failed }
+
+/// All that `r` still gives.
+up fn Reader.rest(r: *Reader, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    var out = vec.Vec.new[u8](alloc)
+    errdefer out.free()
+    loop {
+        out.try_reserve(32768) catch { return err(format.Err.NoMemory) }
+        let n = try r.next(out.ptr[out.len..out.cap])
+        if n == 0 { return ok(out) }
+        out.len += n
+    }
+}
+
+/// `data` unpacked, with a limit for the memory that it may take as well. What follows its end is passed over.
+up fn decompress_with(data: []u8, how: Reading, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    var from = stream.Bytes { data }
+    var r = try Reader.new(&from, how, alloc)
+    defer r.free()
+    return r.rest(alloc)
+}
+/// `data` unpacked, at most `most` bytes. Takes the memory that it was packed with, up to
+/// 256 MB, of which only as much is used as there is to learn.
+up fn decompress(data: []u8, most: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err { return decompress_with(data, Reading { most }, alloc) }
+
+// ---------------------------------------------------------------------------
+// Writing
+
+type Packing = write.Packing[model.I, range.PlainWriter]
+fn bare(s: Settings, out: vec.Vec[u8], alloc: mem.Allocator) -> Packing {
+    assert(s.order >= 2 && s.order <= 16 && s.memory >= 1 && s.memory <= 256)
+    return write.Packing.new[model.I, range.PlainWriter](s.memory << 20, s.order, s.cuts, out, alloc)
+}
+fn begin(s: Settings, alloc: mem.Allocator) -> Packing {
+    var out = vec.Vec.new[u8](alloc)
+    let info = (s.order - 1) | (s.memory - 1) << 4 | model.I << 12
+    // Any file there is, with no name nor date.
+    let h: [16]u8 = [0x8f, 0xaf, 0xac, 0x84, 0x20, 0, 0, 0, info as u8, (info >> 8) as u8, 0, if s.cuts { 0x40 } else { 0 }, 0, 0, 0x21, 0]
+    out.extend(h[..])
+    return bare(s, out, alloc)
+}
+
+fn all_of(data: []u8, packing: Packing) -> vec.Vec[u8] {
+    var p = packing
+    p.add(data)
+    p.finish(true)
+    p.free()
+    return p.out
+}
+/// `data` packed.
+up fn compress(data: []u8, s: Settings, alloc: mem.Allocator) -> vec.Vec[u8] { return all_of(data, begin(s, alloc)) }
+/// The same without a head, after what is in `out`, but with the mark at the end.
+up fn append_bare(data: []u8, s: Settings, out: vec.Vec[u8], alloc: mem.Allocator) -> vec.Vec[u8] { return all_of(data, bare(s, out, alloc)) }
+
+/// Packs what is written to it: an `io.Writer` to another. Takes the memory that `Settings` says.
+up type Writer = { to: stream.Out, p: Packing, done: bool = false }
+
+/// Packs to `to`. `finish` has to be called at the end; `free` in any case.
+up fn Writer.new(to: io.Writer, s: Settings, alloc: mem.Allocator) -> Writer { return Writer { to: stream.Out { to }, p: begin(s, alloc) } }
+/// Without a head, after what is in `out`.
+up fn Writer.bare(to: io.Writer, s: Settings, out: vec.Vec[u8], alloc: mem.Allocator) -> Writer {
+    return Writer { to: stream.Out { to }, p: bare(s, out, alloc) }
+}
+fn Writer.send(w: *Writer) {
+    w.to.send(w.p.out.slice())
+    w.p.out.clear()
+}
+/// Takes all of `b`, and says how many bytes that was: 0 once writing to the other failed.
+up fn Writer.write_some(w: *Writer, b: []u8) -> i64 {
+    if w.done { return 0 }
+    var at = 0
+    loop at < b.len && !w.to.failed {
+        let n = if b.len - at < 262144 { b.len - at } else { 262144 }
+        w.p.add(b[at..at + n])
+        at += n
+        if w.p.out.len >= 32768 { w.send() }
+    }
+    return if w.to.failed { 0 } else { b.len }
+}
+/// Writes the end. `Failed` if anything did not arrive.
+up fn Writer.finish(w: *Writer) -> void ! format.Err {
+    if !w.done {
+        w.done = true
+        w.p.finish(true)
+        w.send()
+    }
+    return if w.to.failed { err(format.Err.Failed) } else { ok() }
+}
+/// Gives its memory back. Without `finish` before it, what was written is refused as `Truncated`.
+up fn Writer.free(w: *Writer) {
+    w.p.free()
+    w.p.out.free()
+}
+
+// ---------------------------------------------------------------------------
+// Held against 7-Zip in `tests/measure/compress_files.py`, both variants.
+
+test use std.testing
+test use kit.compress.base.prove
+
+// As `prove` wants it.
+test type Whole = { s: Settings }
+test fn Whole.compress(w: *Whole, data: []u8, alloc: mem.Allocator) -> vec.Vec[u8] { return compress(data, w.s, alloc) }
+test fn Whole.decompress(w: *Whole, data: []u8, most: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    return decompress_with(data, Reading { most, memory: 1 }, alloc)
+}
+test fn Whole.pack(w: *Whole, data: []u8, to: io.Writer, piece: i64, alloc: mem.Allocator) -> void ! format.Err {
+    var x = Writer.new(to, w.s, alloc)
+    defer x.free()
+    var at = 0
+    loop at < data.len {
+        let n = if data.len - at < piece { data.len - at } else { piece }
+        if x.write_some(data[at..at + n]) != n { return err(format.Err.Failed) }
+        at += n
+    }
+    return x.finish()
+}
+test fn Whole.unpack(w: *Whole, from: io.Reader, to: io.Writer, piece: i64, alloc: mem.Allocator) -> void ! format.Err {
+    var r = try Reader.new(from, Reading { memory: 1 }, alloc)
+    defer r.free()
+    return prove.pump(&r, to, piece, alloc)
+}
+
+test "a file is right whole and in parts" {
+    var w = Whole { s: Settings { memory: 1 } }
+    let cut = prove.streams(&w, &w, &testing.alloc)
+    if cut != null { testing.outln(cut.what) testing.outln(cut.sample) }
+    assert(cut == null)
+    // Each byte of the head may be anything.
+    var small = compress("what is it", Settings { memory: 1 }, &testing.alloc)
+    defer small.free()
+    loop i in 0..small.len {
+        loop x in [1 as u8, 16, 64, 255][..] {
+            small.ptr[i] ^= x
+            var out = decompress_with(small.slice(), Reading { most: 1000, memory: 1 }, &testing.alloc) catch { vec.Vec.new[u8](&testing.alloc) }
+            assert(out.len <= 1000)
+            out.free()
+            small.ptr[i] ^= x
+        }
+        var why: ?format.Err = null
+        var none = decompress_with(small.slice()[0..i], Reading { most: 1000, memory: 1 }, &testing.alloc) catch |e| {
+            why = e
+            vec.Vec.new[u8](&testing.alloc)
+        }
+        none.free()
+        assert(why != null && why == (if i == 0 { format.Err.NotThis } else { format.Err.Truncated }))
+    }
+}
+
+// Without a head, and in so little memory that it is full again and again.
+test type Bare[V: i64] = { order: i64, cuts: bool }
+test fn Bare.compress[V: i64](w: *Bare[V], data: []u8, alloc: mem.Allocator) -> vec.Vec[u8] {
+    var p = write.Packing.new[V, range.PlainWriter](60000, w.order, w.cuts, vec.Vec.new[u8](alloc), alloc)
+    p.add(data)
+    p.finish(true)
+    p.free()
+    return p.out
+}
+test fn Bare.decompress[V: i64](w: *Bare[V], data: []u8, most: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    var from = stream.Bytes { data }
+    var input = stream.In.new(&from, 4096, alloc)
+    defer input.free()
+    var f = try read.Flow.new[V, range.PlainReader](60000, w.order, w.cuts, alloc)
+    defer f.free()
+    var out = vec.Vec.new[u8](alloc)
+    errdefer out.free()
+    loop {
+        out.reserve(4096)
+        let n = try f.fill(&input, out.ptr[out.len..out.cap])
+        if n == 0 { return ok(out) }
+        out.len += n
+        if out.len > most { return err(format.Err.TooLarge) }
+    }
+}
+test fn is_right[V: i64](order: i64, cuts: bool) {
+    var w = Bare[V] { order, cuts }
+    let wrong = prove.right(&w, prove.Promise { checked: false }, &testing.alloc)
+    if wrong != null { testing.outln(wrong.what) testing.outln(wrong.sample) }
+    assert(wrong == null)
+}
+test "whatever the bytes are, H stays within its memory" { is_right[model.H](4, false) }
+test "whatever the bytes are, I stays within its memory" { is_right[model.I](16, true) }
+
+// Both variants with 7z's coder, where one is carried into what is written already, and the smallest memory, which is full all
+// the time.
+test fn both[V: i64](size: i64, order: i64, cuts: bool) {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    var data = vec.Vec.new[u8](&arena)
+    var seed: u32 = 7
+    loop i in 0..60000 {
+        seed = seed *% 1103515245 +% 12345
+        data.push(if i % 2000 < 200 { (seed >> 16) as u8 } else { "a rose is a rose, and is not one"[((seed >> 27) as i64 + i) & 31] })
+    }
+    var p = write.Packing.new[V, range.Writer](size, order, cuts, vec.Vec.new[u8](&arena), &arena)
+    p.add(data.slice())
+    p.finish(false)
+    p.free()
+    var from = stream.Bytes { data: p.out.slice() }
+    var input = stream.In.new(&from, read.ROOM, &arena)
+    var f = read.Flow.new[V, range.Reader](size, order, cuts, &arena) catch { panic("no memory") }
+    defer f.free()
+    let room = mem.alloc_bytes(&arena, data.len)
+    let n = f.fill(&input, room[0..data.len]) catch { panic("refused") }
+    assert(n == data.len && (room[0..n] as str) == (data.slice() as str))
+}
+test "every variant, order and size of memory" {
+    loop order in [2, 5, 16, 64][..] {
+        loop size in [2048, 5003, 70001, 1 << 20][..] {
+            both[model.H](size, order, false)
+            if order <= 16 && size > 4096 {
+                both[model.I](size, order, false)
+                both[model.I](size, order, true)
+            }
+        }
+    }
+}

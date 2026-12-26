@@ -178,6 +178,7 @@ fn rank(e: &Expr) -> u8 {
         | ExprKind::IfExpr { .. }
         | ExprKind::MatchExpr { .. }
         | ExprKind::Block { .. }
+        | ExprKind::Left
         | ExprKind::FnLit { .. } => 0,
         ExprKind::Binary { op, .. } => match op {
             BinaryOp::Or => 1,
@@ -210,7 +211,9 @@ fn exposes_struct_lit(e: &Expr) -> bool {
         ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } => exposes_struct_lit(expr),
         // A fallback written without braces is as bare as what `catch` applies to.
         ExprKind::Catch { expr, handler, .. } => {
-            exposes_struct_lit(expr) || catch_fallback(handler).is_some_and(exposes_struct_lit)
+            exposes_struct_lit(expr)
+                || catch_fallback(handler).is_some_and(exposes_struct_lit)
+                || matches!(catch_leaving(handler), Some(Stmt { kind: StmtKind::Return(Some(e)), .. }) if exposes_struct_lit(e))
         }
         ExprKind::AddrOf(inner) | ExprKind::RowAt(inner) | ExprKind::Deref(inner) | ExprKind::Try(inner) => exposes_struct_lit(inner),
         ExprKind::Field { base, .. } | ExprKind::Index { base, .. } | ExprKind::SliceExpr { base, .. } => {
@@ -231,6 +234,25 @@ fn is_named_call(e: &Expr) -> bool {
         }
     }
     matches!(&e.kind, ExprKind::Call { callee, .. } if is_path(callee))
+}
+
+/// The statement of a branch that only leaves, and so may stand without braces.
+fn only_leaves(e: &Expr) -> Option<&Stmt> {
+    match &e.kind {
+        ExprKind::Block { stmts, value } if matches!(value.kind, ExprKind::Left) => match stmts.as_slice() {
+            [only] => Some(only),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The handler of a `catch` that leaves, if it was written without braces.
+fn catch_leaving(handler: &Block) -> Option<&Stmt> {
+    match handler.stmts.as_slice() {
+        [only] if only.span.start() == handler.span.start() && !matches!(only.kind, StmtKind::Expr(_)) => Some(only),
+        _ => None,
+    }
 }
 
 /// The handler of a `catch` when it is one expression, which is written without braces.
@@ -1018,10 +1040,23 @@ impl Formatter {
         }
     }
 
+    /// The statement of a branch that only leaves, if no comment stands beside it in its braces.
+    fn lone_leaving<'e>(&self, e: &'e Expr) -> Option<&'e Stmt> {
+        let only = only_leaves(e)?;
+        let pending = self.comments.get(self.next_comment..).unwrap_or_default();
+        let mut inside = pending.iter().skip_while(|c| c.start < e.span.start()).take_while(|c| c.start < e.span.end());
+        (!inside.any(|c| c.start < only.span.start() || c.start >= only.span.end())).then_some(only)
+    }
+
     /// Print a branch of an `if` expression: a block as written, a lone value between braces,
     /// on lines of its own when the other branch is a block (`blocks`), else on one line.
     fn fmt_branch(&mut self, e: &Expr, blocks: bool) {
-        if matches!(e.kind, ExprKind::Block { .. }) {
+        let leaves = self.lone_leaving(e);
+        if let Some(leaves) = leaves.filter(|_| !blocks) {
+            self.out.push_str("{ ");
+            self.fmt_stmt(leaves);
+            self.out.push_str(" }");
+        } else if matches!(e.kind, ExprKind::Block { .. }) {
             self.fmt_expr(e);
         } else if blocks {
             self.out.push_str("{\n");
@@ -1158,22 +1193,30 @@ impl Formatter {
                         self.fmt_cond(c);
                         self.out.push(' ');
                     }
-                    LoopKind::Range { var, start, end } => {
+                    LoopKind::Range { var, start, end, through } => {
                         self.out.push_str(var);
                         self.out.push_str(" in ");
                         self.fmt_cond(start);
-                        self.out.push_str("..");
+                        self.out.push_str(if *through { "..=" } else { ".." });
                         self.fmt_cond(end);
                         self.out.push(' ');
                     }
                     LoopKind::Each {
                         index_var,
                         var,
+                        view,
+                        tried,
                         iterable,
                     } => {
+                        if *tried {
+                            self.out.push_str("try ");
+                        }
                         if let Some(iv) = index_var {
                             self.out.push_str(iv);
                             self.out.push_str(", ");
+                        }
+                        if *view {
+                            self.out.push('&');
                         }
                         self.out.push_str(var);
                         self.out.push_str(" in ");
@@ -1454,9 +1497,9 @@ impl Formatter {
             ExprKind::UInt(v) => self.out.push_str(&v.to_string()),
             // A literal too large for an `f64` is infinity, which has no spelling of its
             // own: it is written as such a literal again.
-            ExprKind::Float(v) if *v == f64::INFINITY => self.out.push_str("1e999"),
+            ExprKind::Float(v) if v.wide == f64::INFINITY => self.out.push_str("1e999"),
             ExprKind::Float(v) => {
-                let s = v.to_string();
+                let s = v.wide.to_string();
                 self.out.push_str(&s);
                 if !s.contains('.') && !s.contains('e') && !s.contains('E') {
                     self.out.push_str(".0");
@@ -1464,6 +1507,7 @@ impl Formatter {
             }
             ExprKind::Bool(b) => self.out.push_str(if *b { "true" } else { "false" }),
             ExprKind::Null => self.out.push_str("null"),
+            ExprKind::Left => {}
             ExprKind::Ident(n) => self.out.push_str(n),
             ExprKind::Char(c) => push_char_literal(&mut self.out, *c),
             ExprKind::Str(s) => match self.string_as_written(e) {
@@ -1723,7 +1767,7 @@ impl Formatter {
                 // may stand there bare only if its handler is a block: a fallback written
                 // without braces runs on and would take the second `catch` for itself.
                 let chained = matches!(&expr.kind,
-                    ExprKind::Catch { handler: inner, .. } if catch_fallback(inner).is_none());
+                    ExprKind::Catch { handler: inner, .. } if catch_fallback(inner).is_none() && catch_leaving(inner).is_none());
                 if chained {
                     self.fmt_expr(expr);
                 } else {
@@ -1735,9 +1779,10 @@ impl Formatter {
                     self.out.push_str(eb);
                     self.out.push_str("| ");
                 }
-                match catch_fallback(handler) {
-                    Some(fallback) => self.fmt_expr(fallback),
-                    None => self.fmt_block(handler),
+                match (catch_fallback(handler), catch_leaving(handler)) {
+                    (Some(fallback), _) => self.fmt_expr(fallback),
+                    (_, Some(leaves)) => self.fmt_stmt(leaves),
+                    _ => self.fmt_block(handler),
                 }
             }
             ExprKind::IfExpr {
@@ -1747,7 +1792,7 @@ impl Formatter {
             } => {
                 // Once one branch is a block, both are written as blocks. `else if` reads
                 // back as the `if` expression it is.
-                let blocks = [then_expr, else_expr].iter().any(|b| matches!(b.kind, ExprKind::Block { .. }));
+                let blocks = [then_expr, else_expr].iter().any(|b| matches!(b.kind, ExprKind::Block { .. }) && self.lone_leaving(b).is_none());
                 self.out.push_str("if ");
                 self.fmt_cond(cond);
                 self.out.push(' ');
@@ -1773,7 +1818,10 @@ impl Formatter {
                         self.fmt_cond(g);
                     }
                     self.out.push_str(" => ");
-                    self.fmt_expr(&arm.value);
+                    match self.lone_leaving(&arm.value) {
+                        Some(leaves) => self.fmt_stmt(leaves),
+                        None => self.fmt_expr(&arm.value),
+                    }
                     self.comment_after(arm.span.end());
                     self.out.push('\n');
                 }
@@ -1796,11 +1844,13 @@ impl Formatter {
                 }
                 // The value is the last line. An `if` or `match` there reads back as the
                 // expression it is, since the block's last line is its value.
-                self.stmt_gap(prev_end, value.span.start());
-                self.push_indent();
-                self.fmt_expr(value);
-                self.comment_after(value.span.end());
-                self.out.push('\n');
+                if !matches!(value.kind, ExprKind::Left) {
+                    self.stmt_gap(prev_end, value.span.start());
+                    self.push_indent();
+                    self.fmt_expr(value);
+                    self.comment_after(value.span.end());
+                    self.out.push('\n');
+                }
                 self.comments_before(e.span.end().saturating_sub(1));
                 self.indent -= 1;
                 self.push_indent();

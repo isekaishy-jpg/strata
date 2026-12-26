@@ -1,0 +1,320 @@
+//! Packs and unpacks files, for `compress_files.py`, which holds what comes out against other programs.
+//!
+//!     strata run tests/measure/compress_files.str -- jobs.txt
+//!
+//! Each line of the file named is a job: `unpack` or `stream` (a part at a time), a format, the file, where to, and a dictionary or nothing; or `pack` or `after`, a format,
+//! an effort, the file, where to, and a dictionary, an old version or nothing. Between them are tabs. A line comes back for each, `ok` or why not.
+
+use kit.compress.base.filter
+use kit.compress.base.prove
+use kit.compress.brotli
+use kit.compress.bzip2
+use kit.compress.deflate
+use kit.compress.format
+use kit.compress.gdeflate
+use kit.compress.gzip
+use kit.compress.lz4
+use kit.compress.lzip
+use kit.compress.ppmd
+use kit.compress.lzfse
+use kit.compress.lzma
+use kit.compress.lzo
+use kit.compress.lzw
+use kit.compress.base.lzma.write
+use kit.compress.xpress
+use kit.compress.xz
+use kit.compress.zlib
+use kit.compress.zstd
+use kit.compress.zstd.after
+use kit.compress.zstd.parts
+use kit.crypto.sha2
+use kit.jobs.pool as jobs
+use std.env
+use std.fmt
+use std.fs
+use std.io
+use std.mem
+use std.str
+use std.vec
+
+let MOST = 1 << 30
+
+// SHA-256 for `.xz`, as anyone who needs it would join the two kits.
+type Sha = { h: sha2.Sha256 }
+fn Sha.update(s: *Sha, b: []u8) { s.h.update(b) }
+fn Sha.finish(s: *Sha, out: []u8) {
+    let d = s.h.finish()
+    mem.copy_bytes(out.ptr, ^d.bytes[0], 32)
+    s.h = sha2.Sha256.new()
+}
+
+// The words as they are.
+fn bytes_of(words: ?*zstd.Dictionary) -> []u8 { return if words == null { "" } else { words.content } }
+
+// Windows' three say nothing of how long it was, so that goes in front here.
+fn unpack_xpress(kind: str, b: []u8, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    let size = (b.ptr as ^u32)[0] as i64
+    let x = b[4..]
+    return match kind { "xpress" => xpress.decompress(x, size, alloc) "xpress-plain" => xpress.decompress_plain(x, size, alloc) _ => xpress.decompress_lznt1(x, size, alloc) }
+}
+fn pack_xpress(kind: str, effort: str, b: []u8, alloc: mem.Allocator) -> vec.Vec[u8] {
+    let e = match effort { "Fast" => xpress.Fast "Small" => xpress.Small "Smallest" => xpress.Smallest _ => xpress.Usual }
+    let x = match kind { "xpress" => xpress.compress(b, e, alloc) "xpress-plain" => xpress.compress_plain(b, e, alloc) _ => xpress.compress_lznt1(b, e, alloc) }
+    var out = vec.Vec.new[u8](alloc)
+    loop k in 0..4 { out.push((b.len >> (8 * k)) as u8) }
+    out.extend(x.slice())
+    return out
+}
+fn unpack(kind: str, b: []u8, words: ?*zstd.Dictionary, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    var sha = Sha { h: sha2.Sha256.new() }
+    return match kind {
+        "xz" => xz.decompress_with(b, &sha, MOST, alloc)
+        "lzma" => lzma.decompress(b, MOST, alloc)
+        "bzip2" => bzip2.decompress(b, MOST, alloc)
+        "brotli" => brotli.decompress_with(b, bytes_of(words), MOST, alloc)
+        "ppmd" => ppmd.decompress(b, MOST, alloc)
+        "lzip" => lzip.decompress(b, MOST, alloc)
+        "deflate" => deflate.decompress(b, MOST, alloc)
+        "deflate64" => deflate.decompress64(b, MOST, alloc)
+        "gdeflate" => gdeflate.decompress(b, MOST, alloc)
+        "zlib" => zlib.decompress(b, MOST, alloc)
+        "gzip" => gzip.decompress(b, MOST, alloc)
+        "lz4" => lz4.decompress(b, MOST, alloc)
+        "lzo" => lzo.decompress(b, MOST, alloc)
+        "xpress" | "xpress-plain" | "lznt1" => unpack_xpress(kind, b, alloc)
+        "Z" => lzw.decompress(b, lzw.Z, MOST, alloc)
+        "zstd" => if words == null { zstd.decompress(b, MOST, alloc) } else { zstd.decompress_with(b, words, MOST, alloc) }
+        _ => err(format.Err.Unsupported)
+    }
+}
+
+// A reader of this kit, with what it says when it fails.
+type Telling = interface {
+    fn read_some(self, buf: []u8) -> i64 ! io.IoErr
+    fn why(self) -> ?format.Err
+}
+fn all(r: Telling, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    var out = vec.Vec.new[u8](alloc)
+    var b: [5000]u8 = [0; 5000]
+    loop {
+        let n = r.read_some(b[..]) catch {
+            let why = r.why()
+            return err(if why != null { why } else { format.Err.Failed })
+        }
+        if n == 0 { return ok(out) }
+        out.extend(b[0..n])
+    }
+}
+
+fn stream(kind: str, path: str, words: ?*zstd.Dictionary, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    var f = fs.open(path, fs.Open.Read) catch { return err(format.Err.Failed) }
+    defer f.close()
+    if kind == "deflate" || kind == "deflate64" {
+        var r = try deflate.Reader.new(&f, deflate.Reading { form: if kind == "deflate" { deflate.Plain } else { deflate.Long } }, alloc)
+        return all(&r, alloc)
+    }
+    if kind == "xz" {
+        var sha = Sha { h: sha2.Sha256.new() }
+        var r = try xz.Reader.new(&f, xz.Reading { sha256: &sha }, alloc)
+        return all(&r, alloc)
+    }
+    if kind == "lzma" {
+        var r = try lzma.Reader.new(&f, lzma.Reading { }, alloc)
+        return all(&r, alloc)
+    }
+    if kind == "ppmd" {
+        var r = try ppmd.Reader.new(&f, ppmd.Reading { }, alloc)
+        return all(&r, alloc)
+    }
+    if kind == "brotli" {
+        var r = try brotli.Reader.new(&f, brotli.Reading { dictionary: bytes_of(words) }, alloc)
+        return all(&r, alloc)
+    }
+    if kind == "bzip2" {
+        var r = try bzip2.Reader.new(&f, bzip2.Reading { }, alloc)
+        return all(&r, alloc)
+    }
+    if kind == "lzo" {
+        var r = try lzo.Reader.new(&f, lzo.Reading { }, alloc)
+        return all(&r, alloc)
+    }
+    if kind == "lzip" {
+        var r = try lzip.Reader.new(&f, lzip.Reading { }, alloc)
+        return all(&r, alloc)
+    }
+    if kind == "zlib" {
+        var r = try zlib.Reader.new(&f, zlib.Reading { }, alloc)
+        return all(&r, alloc)
+    }
+    if kind == "gzip" {
+        var r = try gzip.Reader.new(&f, gzip.Reading { }, alloc)
+        return all(&r, alloc)
+    }
+    if kind == "lz4" {
+        var r = try lz4.Reader.new(&f, lz4.Reading { }, alloc)
+        return all(&r, alloc)
+    }
+    if kind == "zstd" {
+        var r = try zstd.Reader.new(&f, zstd.Reading { window: 1 << 27, dictionary: words }, alloc)
+        return all(&r, alloc)
+    }
+    return err(format.Err.Unsupported)
+}
+
+fn effort_of(name: str) -> deflate.Effort {
+    return match name {
+        "Stored" => deflate.Stored
+        "Fast" => deflate.Fast
+        "Small" => deflate.Small
+        "Smallest" => deflate.Smallest
+        _ => deflate.Usual
+    }
+}
+fn lzma_effort(name: str) -> write.Effort {
+    return match name {
+        "Usual" => write.Usual
+        "Small" => write.Small
+        "Smallest" => write.Smallest
+        _ => write.Fast
+    }
+}
+// `.xz` a part at a time; an effort with a filter's name is `Fast` with that, in blocks, with SHA-256.
+fn pack_xz(effort: str, b: []u8, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    var sha = Sha { h: sha2.Sha256.new() }
+    var s = xz.Settings { effort: lzma_effort(effort) }
+    let kind: ?filter.Kind = match effort {
+        "X86" => filter.X86
+        "PowerPc" => filter.PowerPc
+        "Itanium" => filter.Itanium
+        "Arm" => filter.Arm
+        "Thumb" => filter.Thumb
+        "Sparc" => filter.Sparc
+        "Arm64" => filter.Arm64
+        "RiscV" => filter.RiscV
+        _ => null
+    }
+    if kind == null { return ok(xz.compress(b, s, alloc)) }
+    let two = [filter.delta(4), kind]
+    s.filters = two[..]
+    s.check = xz.Check.Sha256
+    s.sha256 = &sha
+    s.block = 160000
+    var to = prove.Sink { out: vec.Vec.new[u8](alloc) }
+    var w = xz.Writer.new(&to, s, alloc)
+    let _ = w.write_some(b)
+    try w.finish()
+    return ok(to.out)
+}
+fn pack_brotli(effort: str, b: []u8, words: []u8, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    let e = match effort { "Fast" => brotli.Fast "Small" => brotli.Small "Smallest" => brotli.Smallest _ => brotli.Usual }
+    var s = brotli.Settings { effort: e, dictionary: words }
+    if effort != "Stream" { return ok(brotli.compress(b, s, alloc)) }
+    // In pieces, with a small window and parts, sent on now and then.
+    s.effort.window = 16
+    s.effort.part = 50000
+    var to = prove.Sink { out: vec.Vec.new[u8](alloc) }
+    var w = brotli.Writer.new(&to, s, alloc)
+    var at = 0
+    loop at < b.len {
+        let n = if b.len - at < 7001 { b.len - at } else { 7001 }
+        let _ = w.write_some(b[at..at + n])
+        at += n
+        if at % 5 == 0 { w.flush() }
+    }
+    try w.finish()
+    return ok(to.out)
+}
+fn lzfse_effort(name: str) -> lzfse.Effort {
+    return match name { "Fast" => lzfse.Fast "Small" => lzfse.Small "Smallest" => lzfse.Smallest _ => lzfse.Usual }
+}
+fn pack_lzfse(effort: str, b: []u8, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    if effort != "Stream" { return ok(lzfse.compress(b, lzfse_effort(effort), alloc)) }
+    var to = prove.Sink { out: vec.Vec.new[u8](alloc) }
+    var w = lzfse.Writer.new(&to, lzfse.Usual, alloc)
+    var at = 0
+    loop at < b.len {
+        let n = if b.len - at < 7001 { b.len - at } else { 7001 }
+        let _ = w.write_some(b[at..at + n])
+        at += n
+        if at % 5 == 0 { w.flush() }
+    }
+    try w.finish()
+    return ok(to.out)
+}
+// By six at once, in small blocks. `alloc` is an arena, which is for one thread only: the kit has to see to that itself.
+fn pack_threads(kind: str, b: []u8, alloc: mem.Allocator) -> vec.Vec[u8] {
+    let many = jobs.Pool.new(&mem.heap, 5)
+    defer many.destroy()
+    return match kind {
+        "gzip" => gzip.compress(b, gzip.Settings { block: 40000, many }, alloc)
+        "bzip2" => bzip2.compress(b, bzip2.Settings { block: 1, many }, alloc)
+        "xz" => xz.compress(b, xz.Settings { effort: xz.Fast, block: 50000, many }, alloc)
+        "lz4" => lz4.compress(b, lz4.Settings { block: 65536, many }, alloc)
+        _ => parts.compress(b, 50000, zstd.Settings { }, many, alloc)
+    }
+}
+fn pack(kind: str, effort: str, b: []u8, words: ?*zstd.Dictionary, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    if effort == "Threads" { return ok(pack_threads(kind, b, alloc)) }
+    return match kind {
+        "xz" => pack_xz(effort, b, alloc)
+        "ppmd" => ok(ppmd.compress(b, match effort {
+            "Little memory" => ppmd.Settings { order: 8, memory: 1 }
+            "Cuts" => ppmd.Settings { order: 12, memory: 1, cuts: true }
+            _ => ppmd.Settings { }
+        }, alloc))
+        "brotli" => pack_brotli(effort, b, bytes_of(words), alloc)
+        "bzip2" => ok(bzip2.compress(b, bzip2.Settings { block: if effort == "Usual" { 9 } else { 1 } }, alloc))
+        "lzma" => ok(lzma.compress(b, lzma.Settings { effort: lzma_effort(effort) }, alloc))
+        "lzip" => ok(lzip.compress(b, lzip.Settings { effort: lzma_effort(effort) }, alloc))
+        "deflate" => ok(deflate.compress(b, deflate.Settings { effort: effort_of(effort) }, alloc))
+        "gdeflate" => ok(gdeflate.compress(b, gdeflate.Settings { effort: effort_of(effort) }, alloc))
+        "zlib" => ok(zlib.compress(b, zlib.Settings { effort: effort_of(effort) }, alloc))
+        "gzip" => ok(gzip.compress(b, gzip.Settings { effort: effort_of(effort) }, alloc))
+        "lz4" => ok(lz4.compress(b, lz4.Settings { effort: match effort { "Fast" => lz4.Fast "Small" => lz4.Small "Smallest" => lz4.Smallest _ => lz4.Usual } }, alloc))
+        "xpress" | "xpress-plain" | "lznt1" => ok(pack_xpress(kind, effort, b, alloc))
+        "Z" => ok(lzw.compress(b, lzw.Z, alloc))
+        "lzfse" => pack_lzfse(effort, b, alloc)
+        "lzvn" => ok(lzfse.compress_lzvn(b, lzfse_effort(effort), alloc))
+        "lzo" => ok(lzo.compress(b, match effort { "Fast" => lzo.Fast "Small" => lzo.Small "Smallest" => lzo.Smallest _ => lzo.Usual }, alloc))
+        "zstd" => ok(if effort == "Parts" { parts.compress(b, 100000, zstd.Settings { }, null, alloc) } else {
+            zstd.compress(b, zstd.Settings { effort: match effort { "Fast" => zstd.Fast "Small" => zstd.Small "Smallest" => zstd.Smallest _ => zstd.Usual }, dictionary: words }, alloc)
+        })
+        _ => err(format.Err.Unsupported)
+    }
+}
+
+up fn main() {
+    var args = env.args(&mem.heap)
+    if args.len < 2 { panic("the file with the jobs") }
+    let list = fs.read_text(args.slice()[1], &mem.heap) catch { panic("the jobs cannot be read") }
+    loop line in str.split(list, "\n") {
+        if line == "" { continue }
+        var a = mem.Arena.new(&mem.heap)
+        defer a.destroy()
+        var w: [6]str = [""; 6]
+        var n = 0
+        loop x in str.split(line, "\t") {
+            w[n] = x
+            n += 1
+        }
+        let packs = w[0] == "pack" || w[0] == "after"
+        let from = if packs { w[3] } else { w[2] }
+        let more = if packs { w[5] } else { w[4] }
+        let b = fs.read_file(from, &a) catch { panic("a file that cannot be read") }
+        let before: []u8 = if more == "" { "" } else { fs.read_file(more, &a) catch { panic("a file that cannot be read") } }
+        var dictionary = zstd.Dictionary.new(before) catch { panic("no dictionary") }
+        let words: ?*zstd.Dictionary = if more == "" { null } else { &dictionary }
+        let made = match w[0] {
+            "pack" => pack(w[1], w[2], b, words, &a)
+            "after" => ok(after.compress(b, before, zstd.Settings { }, &a))
+            "stream" => stream(w[1], from, words, &a)
+            _ => unpack(w[1], b, words, &a)
+        }
+        let out = made catch |e| {
+            fmt.println("{}", e.text())
+            continue
+        }
+        fs.write_file(if packs { w[4] } else { w[3] }, out.slice()) catch { panic("a file that cannot be written") }
+        fmt.println("ok")
+    }
+}

@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use super::{MANIFEST_NAME, Manifest, fresh, nearest_manifest};
 use crate::driver::BuildRequest;
-use crate::locate::{self, Libraries};
+use crate::locate::{self, Entry, Libraries, Way};
 
 /// The environment variable that tells a program started by `strata run` or `strata test` where
 /// its files are: the program's own path, the folder of its package, and `kit/<name>=<folder>` for
@@ -93,18 +93,16 @@ fn kits(read: &[PathBuf], libraries: Option<&Libraries>) -> Result<Vec<Pack>, St
 /// whole. One that is not there is an error, and so are two DLLs of one name: an `extern` could mean
 /// either.
 pub fn listed_files(root: &Path, listed: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
-    fn collect(root: &Path, within: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    fn collect(root: &Path, within: &Path, way: &Way, out: &mut Vec<PathBuf>) -> Result<(), String> {
         let dir = root.join(within);
         let entries = fs::read_dir(&dir).map_err(|e| format!("failed to read {}: {e}", locate::display(&dir)))?;
         for entry in entries {
             let entry = entry.map_err(|e| format!("failed to read {}: {e}", locate::display(&dir)))?;
             let within = within.join(entry.file_name());
-            // The folder's own listing says what each is, but for a link: Windows is not asked again.
-            let folder = entry.file_type().map(|t| if t.is_symlink() { entry.path().is_dir() } else { t.is_dir() });
-            if folder.unwrap_or(false) {
-                collect(root, &within, out)?;
-            } else {
-                out.push(within);
+            match way.on(&entry) {
+                Entry::Folder(way) => collect(root, &within, &way, out)?,
+                Entry::File => out.push(within),
+                Entry::Back => {}
             }
         }
         Ok(())
@@ -113,7 +111,7 @@ pub fn listed_files(root: &Path, listed: &[PathBuf]) -> Result<Vec<PathBuf>, Str
     for within in listed {
         let at = root.join(within);
         if at.is_dir() {
-            collect(root, within, &mut out)?;
+            collect(root, within, &Way::from(&at), &mut out)?;
         } else if at.is_file() {
             out.push(within.clone());
         } else {
@@ -186,7 +184,7 @@ pub(super) fn place(output: &Path, root: &Path, own: &[PathBuf], libraries: Opti
     let mut wanted: BTreeMap<String, (PathBuf, PathBuf)> = BTreeMap::new();
     for pack in &packs {
         for listed in &pack.files {
-            if beside.starts_with(pack.root.join(listed)) {
+            if locate::holds(&pack.root.join(listed), beside) {
                 return Err(format!("{}: `files` lists \"{}\", which holds the build folder", locate::display(&pack.root.join(MANIFEST_NAME)), shown(listed)));
             }
         }

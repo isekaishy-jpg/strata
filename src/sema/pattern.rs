@@ -74,7 +74,9 @@ impl Sema<'_> {
         for b in names {
             let ty = if b.view { Ty::Ptr(Box::new(b.ty)) } else { b.ty };
             let mut lv = if track { LocalVar::tracked(ty, mutable, b.span) } else { LocalVar::new(ty, mutable) };
-            lv.in_arm = top;
+            if top {
+                lv.origin = Origin::Arm;
+            }
             self.declare_local(scopes, b.name, lv);
         }
         Ok(typed)
@@ -337,7 +339,7 @@ impl Sema<'_> {
     /// `Btn.Left` or `keys.SPACE`: the constant it names, as an expression, or `None` for a variant
     /// of the type matched.
     fn qualified_constant(&mut self, at: &PatternAt, path: &[String], args: &[Pattern], ty: &Ty, scopes: &[HashMap<String, LocalVar>], span: Span) -> Result<Option<Expr>, Diagnostic> {
-        let (first, last) = (&path[0], path.last().unwrap());
+        let first = &path[0];
         if Self::lookup_var(scopes, first).is_some() {
             let shown = path.join(".");
             return Err(self.err(at.mod_id, span, format!("`{shown}` is read when the program runs: compare with it in a guard, `x if x == {shown} => ...`")));
@@ -359,7 +361,12 @@ impl Sema<'_> {
                 return Err(self.err(at.mod_id, span, format!("`{}` is a variant of `{is}`, and what is matched here is a {wanted}", path.join("."))));
             }
             // A generic choice is named without its types, as when a value of it is made.
-            Some(Symbol::GenericType { .. }) if choice.is_some() && self.has_variant(ty, last) => return Ok(None),
+            Some(Symbol::GenericType { mod_id: of, name }) if let Some(uid) = choice => {
+                if self.is_made_from(&Ty::Union(uid), *of, name) {
+                    return Ok(None);
+                }
+                return Err(self.err(at.mod_id, span, format!("`{}` is of the choice `{}`, and what is matched here is a {}", path.join("."), prefix.join("."), self.types.display_ty(ty))));
+            }
             None if choice.is_some() && !self.mod_envs[at.mod_id].imports.contains_key(first) => {
                 let hint = did_you_mean(first, self.mod_envs[at.mod_id].symbols.keys().map(|k| k.as_str()));
                 return Err(self.err(at.mod_id, span, format!("nothing here is called `{first}`{hint}")));
@@ -379,7 +386,7 @@ impl Sema<'_> {
     // ------------------------------------------------------------ constants and values
 
     /// The pattern of the values equal to constant `e`.
-    fn constant_pattern(&mut self, at: &PatternAt, e: &Expr, ty: &Ty, scopes: &mut Vec<HashMap<String, LocalVar>>) -> Result<TypedPattern, Diagnostic> {
+    pub(super) fn constant_pattern(&mut self, at: &PatternAt, e: &Expr, ty: &Ty, scopes: &mut Vec<HashMap<String, LocalVar>>) -> Result<TypedPattern, Diagnostic> {
         // A `?T` and a pointer are matched by a constant of what they hold.
         match ty.base() {
             Ty::Optional(inner) => return Ok(TypedPattern::Some(Box::new(self.constant_pattern(at, e, inner, scopes)?))),
@@ -796,7 +803,7 @@ impl Sema<'_> {
                     TypedPattern::Held(h) if matches!(h.text, Some((_, TextAt::Whole))) => {
                         let text = &h.text.as_ref().unwrap().0;
                         if texts.contains(text) {
-                            return Err(self.err(mod_id, at, format!("duplicate match arm for \"{}\"", text.escape_default())));
+                            return Err(self.err(mod_id, at, format!("duplicate match arm for \"{}\"", crate::ast::text_said(text).escape_debug())));
                         }
                         true
                     }
@@ -884,14 +891,46 @@ impl Sema<'_> {
                     }
                     Ty::ErrorUnion { .. } => {
                         let (ok, err) = (has(&|p| matches!(p, TypedPattern::Variant { tag: 0, .. })), has(&|p| matches!(p, TypedPattern::Variant { tag: 1, .. })));
-                        let what = if !ok { "`ok`" } else if !err { "`err(e)`" } else { "the rest of its values" };
-                        format!("this match on a result needs an arm for {what}, or `_`")
+                        let left = match (ok, err) {
+                            (false, _) => vec!["ok".to_string()],
+                            (_, false) => vec!["err(e)".to_string()],
+                            _ => self.left_of_result(&refs, ty),
+                        };
+                        format!("this match has no arm for {}", left.join(", "))
                     }
                     _ => format!("this match leaves out values of {}: add an arm for them, or `_`", self.types.display_ty(ty)),
                 }
             }
         };
         Err(self.err(mod_id, span, missing))
+    }
+
+    /// What the arms `rows` of a match on a result `ty` leave out, where they have some for `ok` and some
+    /// for `err`: `err(Busy)` for a variant, else the side alone.
+    fn left_of_result(&self, rows: &[Vec<&TypedPattern>], ty: &Ty) -> Vec<String> {
+        let Ty::ErrorUnion { ok, err } = ty.base() else { return Vec::new() };
+        let part = |index: usize, ty: &Ty, pattern: TypedPattern| TypedPart { index, off: 0, ty: ty.clone(), bits: None, pattern };
+        let mut left = Vec::new();
+        for (tag, side, held) in [(0, "ok", &**ok), (1, "err", &**err)] {
+            let open = |inside: TypedPattern| {
+                let parts = if *held == Ty::Void { Vec::new() } else { vec![part(0, held, inside)] };
+                self.useful(rows, &[&TypedPattern::Variant { tag, parts }], std::slice::from_ref(ty))
+            };
+            if !open(TypedPattern::Wildcard) {
+                continue;
+            }
+            let Ty::Union(uid) = held.base() else {
+                left.push(format!("every {side}"));
+                continue;
+            };
+            for v in &self.types.unions[*uid].variants {
+                let parts = v.payload_tys.iter().enumerate().map(|(i, t)| part(i, t, TypedPattern::Wildcard)).collect();
+                if open(TypedPattern::Variant { tag: v.tag, parts }) {
+                    left.push(format!("{side}({})", v.name));
+                }
+            }
+        }
+        left
     }
 
     /// Whether `pattern` matches every value of type `ty`, as one given to a `let` must.

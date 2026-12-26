@@ -139,8 +139,8 @@ class Patterns:
     """Patterns for one arm: each is `(source, test)`, `test(value, given)` giving what is bound, a list
     of `(name, number)`, or None where it does not match."""
 
-    def __init__(self, r):
-        self.r, self.names, self.compares, self.used = r, 0, False, []
+    def __init__(self, r, crowded=False):
+        self.r, self.names, self.compares, self.used, self.crowded = r, 0, False, [], crowded
 
     def bind(self, t, top=False):
         """A name for a part, and what of it the arm adds to its answer."""
@@ -158,7 +158,8 @@ class Patterns:
         if kind in ('text', 'slice'):
             self.used.append((name, f'{name}.len'))
             return name, lambda v, g: [(name, len(v))]
-        return '_' + name, lambda v, g: []
+        # A failure with a name has to be used; `_` takes one without a word.
+        return '_' if kind == 'result' else '_' + name, lambda v, g: []
 
     def span(self):
         a, b = self.r.choice(SPANS)
@@ -172,12 +173,12 @@ class Patterns:
         `?` or a pointer would be for the whole."""
         r, kind = self.r, t[0]
         roll = 0.89 if plain else r.random()
-        if roll < 0.12 + 0.1 * depth:
+        if roll < (0.06 if self.crowded and depth else 0.12 + 0.1 * depth):
             return '_', lambda v, g: []
         if roll < 0.24 + 0.14 * depth and names and not (top and kind == 'optional'):
             return self.bind(t)
-        if roll > 0.9 and kind not in ('slice',):
-            parts = [self.make(t, depth + 1, False) for _ in range(r.randint(2, 3))]
+        if roll > (0.5 if self.crowded and depth < 4 else 0.9) and not plain and kind not in ('slice',):
+            parts = [self.make(t, depth + 1, False) for _ in range(r.randint(2, 6) if self.crowded and depth else r.randint(2, 3))]
             text = ' | '.join(p[0] for p in parts)
             return (text if depth == 0 else f'({text})'), first_of([p[1] for p in parts])
         inner = lambda x: self.make(x, depth + 1, names)  # noqa: E731
@@ -333,8 +334,10 @@ class Values:
 def arms_for(r, t, values):
     """Arms for a `match` on a `t`, and what is wrong with them: None, 'arm' or 'values'."""
     arms, left, wrong = [], list(values), None
+    # Alternatives inside one another, of which there are soon more than are written out one by one (BUG 785).
+    crowded = r.random() < 0.25
     for k in range(r.randint(1, 7)):
-        p = Patterns(r)
+        p = Patterns(r, crowded)
         text, test = p.make(t, top=True)
         used = [u for u in p.used if u[0] in text]
         guard = None
@@ -427,7 +430,7 @@ def program(r):
 
 
 REASONS = {'arm': ('unreachable match arm', 'duplicate match arm'),
-           'values': ('non-exhaustive', 'needs an arm for', 'leaves out values', 'requires a wildcard')}
+           'values': ('non-exhaustive', 'needs an arm for', 'has no arm for', 'leaves out values', 'requires a wildcard')}
 
 
 def main():
@@ -453,7 +456,7 @@ def main():
             failures += 1
             os.makedirs(a.out, exist_ok=True)
             path = os.path.join(a.out, f'pattern{it}.str')
-            with open(path, 'w', newline='\n') as f:
+            with open(path, 'w', newline='\n', encoding='utf-8') as f:
                 f.write(src)
             print(f'pattern{it}: {bad} (source: {path})', flush=True)
     print(f'done {a.count}, failures {failures}', flush=True)

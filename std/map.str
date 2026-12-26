@@ -9,6 +9,7 @@
 use std.atomic
 use std.bits
 use std.hash
+use std.iter
 use std.mem
 use std.reflect
 use std.sort
@@ -275,10 +276,8 @@ fn buckets_for(n: i64, few: i64) -> i64 {
     return mem.room_pow2(n + (n + 2) / 3, 16)
 }
 
-fn grow_items[K, V](m: *HashMap[K, V], least: i64) -> bool {
-    if debug_build() { check_keys(m) }
-    var cap = if m.cap < 4 { 8 } else { m.cap * 2 }
-    if cap < least { cap = least }
+// Room for `cap` entries, more than there is.
+fn hold_items[K, V](m: *HashMap[K, V], cap: i64) -> bool {
     let size = sizeof(Entry[K, V])
     let align = alignof(Entry[K, V])
     // In place where it can be; not in a `--debug` build, whose hashes follow the entries.
@@ -298,6 +297,12 @@ fn grow_items[K, V](m: *HashMap[K, V], least: i64) -> bool {
     m.cap = cap
     if debug_build() { keep_hashes(m, 0) }
     return true
+}
+
+fn grow_items[K, V](m: *HashMap[K, V], least: i64) -> bool {
+    if debug_build() { check_keys(m) }
+    let cap = if m.cap < 4 { 8 } else { m.cap * 2 }
+    return hold_items(m, if cap < least { least } else { cap })
 }
 
 fn make_room[K, V](m: *HashMap[K, V], more: i64) -> bool {
@@ -326,7 +331,9 @@ up fn HashMap.with_capacity[K, V](alloc: mem.Allocator, n: i64) -> HashMap[K, V]
 /// unchanged. After it that many puts allocate nothing.
 up fn HashMap.try_reserve[K, V](m: *HashMap[K, V], more: i64) -> void ! mem.AllocError {
     if debug_build() { enter(&m.busy) }
-    let made = more >= 0 && more <= 0xC0000000 - m.len && make_room(m, more)
+    // Just what is asked for, where twice what there is cannot be had.
+    let made = more >= 0 && more <= 0xC0000000 - m.len &&
+        (make_room(m, more) || (m.len + more > m.cap && hold_items(m, m.len + more) && make_room(m, more)))
     if debug_build() { leave(&m.busy) }
     if !made { return err(mem.AllocError.OutOfMemory) }
     return ok()
@@ -559,7 +566,7 @@ up fn HashMap.entries[K, V](m: *HashMap[K, V]) -> []Entry[K, V] { return m.items
 /// Put every one of `items` in, as `insert` does: a copy, a join, a map from a list.
 up fn HashMap.extend[K, V](m: *HashMap[K, V], items: []Entry[K, V]) {
     if m.len == 0 { m.reserve(items.len) }
-    loop i in 0..items.len { m.get_or_insert(items[i].key, items[i].value).* = items[i].value }
+    loop e in items { m.get_or_insert(e.key, e.value).* = e.value }
 }
 
 /// The first `n` entries as they now stand are all there are, their buckets made again: for what
@@ -661,13 +668,19 @@ up fn StrMap.new_fast[V](alloc: mem.Allocator) -> StrMap[V] {
     return StrMap[V] { map: HashMap.new_fast[str, V](alloc), block: null, used: 0, size: 0, held: 0, lost: 0 }
 }
 
-// A new block with room for `n` bytes: twice the last up to `LAST_BLOCK`, or as large as `n` asks.
+// A new block with room for `n` bytes: twice the last up to `LAST_BLOCK`, or as large as `n` asks
+// where that is more or no more can be had.
 fn new_block[V](m: *StrMap[V], n: i64) -> bool {
     var size = if m.size == 0 { FIRST_BLOCK } else { m.size * 2 }
     if size > LAST_BLOCK { size = LAST_BLOCK }
     if n > 0x3FFFFFFFFFFFFFFF { return false }
-    if size < n + sizeof(Block) { size = n + sizeof(Block) }
-    let p = m.map.alloc.alloc(size as u64, 8)
+    let least = n + sizeof(Block)
+    if size < least { size = least }
+    var p = m.map.alloc.alloc(size as u64, 8)
+    if p == null && least < size {
+        size = least
+        p = m.map.alloc.alloc(size as u64, 8)
+    }
     if p == null { return false }
     (p as ^Block)[0] = Block { before: m.block, size: size }
     m.block = p
@@ -699,19 +712,23 @@ fn own[V](m: *StrMap[V], key: str) -> str {
 }
 
 // `n` bytes of keys were taken out. When more than half of what the blocks hold is of such keys, the
-// rest go to new blocks and the old ones are given back.
+// rest go to new blocks and the old ones are given back; where no new one can be had they stay.
 fn left_behind[V](m: *StrMap[V], n: i64) {
     m.held -= n
     m.lost += n
     if m.lost <= m.held || m.lost < FIRST_BLOCK { return }
-    let old = m.block
-    let held = m.held
+    let (old, used, size) = (m.block, m.used, m.size)
     m.block = null
     m.used = 0
     m.size = 0
+    if m.held > 0 && !new_block(m, m.held) {
+        m.block = old
+        m.used = used
+        m.size = size
+        return
+    }
     m.held = 0
     m.lost = 0
-    if held > 0 && !new_block(m, held) { no_memory() }
     loop i in 0..m.map.len { m.map.items[i].key = own(m, m.map.items[i].key) }
     free_blocks(m.map.alloc, old)
 }
@@ -745,26 +762,34 @@ up fn StrMap.len[V](m: *StrMap[V]) -> i64 { return m.map.len }
 
 up fn StrMap.is_empty[V](m: *StrMap[V]) -> bool { return m.map.len == 0 }
 
+// Where `key`'s entry is, put there with `value` if there was none. The table is given the copy and never
+// `key` itself, which the compiler would take to be kept.
+fn entry_of[V](m: *StrMap[V], key: str, value: V) -> i64 {
+    if debug_build() { enter(&m.map.busy) }
+    var k = key
+    let mark = mark_if(&m.map, &k)
+    var at = place_of(&m.map, &k, mark)
+    if at < 0 { at = add(&m.map, own(m, key), mark, value) }
+    if debug_build() { leave(&m.map.busy) }
+    return at
+}
+
 /// Put `value` under `key`, of which the map keeps a copy: the value it replaced, or null when the
 /// key was not there.
 up fn StrMap.insert[V](m: *StrMap[V], key: str, value: V) -> ?V {
     let n = m.map.len
-    let p = m.map.get_or_insert(key, value)
-    if m.map.len != n {
-        m.map.items[n].key = own(m, key)
-        return null
-    }
-    let old = p.*
-    p.* = value
+    let at = entry_of(m, key, value)
+    if at == n { return null }
+    let old = m.map.items[at].value
+    m.map.items[at].value = value
     return old
 }
 
 /// The value under `key`, `value` being put there first when there is none. A view.
 up fn StrMap.get_or_insert[V](m: *StrMap[V], key: str, value: V) -> *V {
-    let n = m.map.len
-    let p = m.map.get_or_insert(key, value)
-    if m.map.len != n { m.map.items[n].key = own(m, key) }
-    return p
+    // First, as it may move them all.
+    let at = entry_of(m, key, value)
+    return &m.map.items[at].value
 }
 
 /// The value under `key`, or null.
@@ -808,7 +833,7 @@ up fn StrMap.entries[V](m: *StrMap[V]) -> []Entry[str, V] { return m.map.entries
 /// Put every one of `items` in, as `insert` does.
 up fn StrMap.extend[V](m: *StrMap[V], items: []Entry[str, V]) {
     if m.map.len == 0 { m.map.reserve(items.len) }
-    loop i in 0..items.len { m.get_or_insert(items[i].key, items[i].value).* = items[i].value }
+    loop e in items { m.get_or_insert(e.key, e.value).* = e.value }
 }
 
 /// The first `n` entries as they now stand are all there are: see `HashMap.settle_first`.
@@ -1134,7 +1159,7 @@ up fn LinearEntries.next[K, V](w: *LinearEntries[K, V]) -> ?Entry[K, V] {
 /// Put every one of `items` in, as `insert` does.
 up fn LinearMap.extend[K, V](m: *LinearMap[K, V], items: []Entry[K, V]) {
     if m.len == 0 { m.reserve(items.len) }
-    loop i in 0..items.len { m.get_or_insert(items[i].key, items[i].value).* = items[i].value }
+    loop e in items { m.get_or_insert(e.key, e.value).* = e.value }
 }
 
 /// Keep the entries `keep` says yes to.
@@ -1143,11 +1168,9 @@ up fn LinearMap.retain[K, V](m: *LinearMap[K, V], keep: fn(Entry[K, V]) -> bool)
     // From after an empty slot, so that what a removal moves back was not yet looked at, or was kept.
     var start: i64 = 0
     loop lm_taken(&m.slots[start]) { start += 1 }
-    var i = m.cap - 1
-    loop i > 0 {
+    loop i in iter.down(m.cap, 1) {
         let s = &m.slots[(start + i) & (m.cap - 1)]
         if lm_taken(s) && !keep(Entry[K, V] { key: s.key, value: s.value }) { let _ = m.remove(s.key) }
-        i -= 1
     }
 }
 
@@ -1495,7 +1518,7 @@ up fn SwissEntries.next[K, V](w: *SwissEntries[K, V]) -> ?Entry[K, V] {
 /// Put every one of `items` in, as `insert` does.
 up fn SwissMap.extend[K, V](m: *SwissMap[K, V], items: []Entry[K, V]) {
     if m.len == 0 { m.reserve(items.len) }
-    loop i in 0..items.len { m.get_or_insert(items[i].key, items[i].value).* = items[i].value }
+    loop e in items { m.get_or_insert(e.key, e.value).* = e.value }
 }
 
 /// Keep the entries `keep` says yes to.
@@ -1794,14 +1817,10 @@ fn check_order[K, V](m: *BTreeMap[K, V]) {
     }
 }
 
-// Room for `more` nodes, in a row that may move.
-fn room_for[K, V](m: *BTreeMap[K, V], more: i64) -> bool {
-    if m.used + more <= m.cap { return true }
-    if debug_build() { check_order(m) }
+// Room for `cap` nodes, more than there is.
+fn hold_nodes[K, V](m: *BTreeMap[K, V], cap: i64) -> bool {
     let size = sizeof(TreeNode[K, V])
     let align = alignof(TreeNode[K, V]) as u64
-    var cap = if m.cap == 0 { 1 } else { m.cap * 2 }
-    if cap < m.used + more { cap = m.used + more }
     if cap > 0xFFFFFFFF || cap > 0x7FFFFFFFFFFFFFFF / size { return false }
     if m.cap > 0 && m.alloc.resize(m.nodes as ^u8, (m.cap * size) as u64, (cap * size) as u64, align) {
         m.cap = cap
@@ -1819,6 +1838,14 @@ fn room_for[K, V](m: *BTreeMap[K, V], more: i64) -> bool {
     return true
 }
 
+// Room for `more` nodes, in a row that may move.
+fn room_for[K, V](m: *BTreeMap[K, V], more: i64) -> bool {
+    if m.used + more <= m.cap { return true }
+    if debug_build() { check_order(m) }
+    let cap = if m.cap == 0 { 1 } else { m.cap * 2 }
+    return hold_nodes(m, if cap < m.used + more { m.used + more } else { cap })
+}
+
 // How many nodes `n` keys can take: every node but the root has `LEAST` keys or more.
 fn nodes_for(n: i64) -> i64 { return if n == 0 { 0 } else { (n - 1) / LEAST + 1 } }
 
@@ -1827,7 +1854,12 @@ fn nodes_for(n: i64) -> i64 { return if n == 0 { 0 } else { (n - 1) / LEAST + 1 
 up fn BTreeMap.try_reserve[K, V](m: *BTreeMap[K, V], more: i64) -> void ! mem.AllocError {
     if debug_build() { enter(&m.busy) }
     let limit = 0xFFFFFFFF * LEAST - m.len
-    let made = more >= 0 && more <= limit && (nodes_for(m.len + more) <= m.cap || room_for(m, nodes_for(m.len + more) - m.used))
+    var made = more >= 0 && more <= limit
+    if made {
+        let nodes = nodes_for(m.len + more)
+        // Just what is asked for, where twice what there is cannot be had.
+        made = nodes <= m.cap || room_for(m, nodes - m.used) || hold_nodes(m, nodes)
+    }
     if debug_build() {
         m.changes +%= 1
         leave(&m.busy)
@@ -1872,12 +1904,10 @@ fn give_node[K, V](m: *BTreeMap[K, V], at: i64) {
 
 // Open place `i` of a node with room, and the place after it of the nodes under it.
 fn open_place[K, V](node: *TreeNode[K, V], i: i64) {
-    var j = node.n as i64
-    loop j > i {
+    loop j in iter.down(node.n as i64 + 1, i + 1) {
         if !node.leaf { node.under[j + 1] = node.under[j] }
         node.keys[j] = node.keys[j - 1]
         node.values[j] = node.values[j - 1]
-        j -= 1
     }
     node.n += 1
 }
@@ -2135,7 +2165,7 @@ up fn BTreeMap.discard[K, V](m: *BTreeMap[K, V], key: K) -> bool {
 
 /// Put every one of `items` in, as `insert` does.
 up fn BTreeMap.extend[K, V](m: *BTreeMap[K, V], items: []Entry[K, V]) {
-    loop i in 0..items.len { let _ = m.insert(items[i].key, items[i].value) }
+    loop e in items { let _ = m.insert(e.key, e.value) }
 }
 
 /// Keep the entries `keep` says yes to.

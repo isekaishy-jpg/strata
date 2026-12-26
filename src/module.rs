@@ -82,7 +82,8 @@ pub struct ProgramModules {
     pub modules: Vec<LoadedModule>,
     pub entry_id: ModuleId,
     pub inputs: Inputs,
-    /// Whether the build is a `--debug` one: the value of `debug_build()`, in constants too.
+    /// The value of `debug_build()`, in constants too: whether the build is a `--debug` one, but for
+    /// rails (`BuildRequest::denies_debug`).
     pub debug_build: bool,
     /// Leave a value nothing in the program uses unworked: for a program to be built.
     pub used_only: bool,
@@ -602,7 +603,7 @@ impl<'a> ModuleLoader<'a> {
                 let src = if let Some(buffer) = self.buffers.get(canon_path) {
                     *buffer
                 } else {
-                    disk = fs::read_to_string(canon_path).map_err(|e|
+                    disk = crate::locate::read_text(canon_path).map_err(|e|
                         Diagnostic::new(import_span, &file_name, format!("failed to read file: {e}")))?;
                     &disk
                 };
@@ -762,11 +763,9 @@ impl<'a> ModuleLoader<'a> {
         for (name, &target) in &file.imports {
             match resolved.imports.get(name) {
                 Some(&own) if own != target => {
-                    return Err(Diagnostic::new(
-                        Span::default(),
-                        &file_name,
-                        format!("'{name}' names one module in the file and another in its tests; rename one with 'as'"),
-                    ));
+                    let uses = |i: &&Item| matches!(&i.kind, ItemKind::Use { path, alias } if alias.as_ref().or(path.last()) == Some(name));
+                    let at = ast.items.iter().find(uses).map_or(Span::default(), |i| i.span);
+                    return Err(Diagnostic::new(at, &file_name, two_in_tests(name)));
                 }
                 _ => {
                     resolved.imports.insert(name.clone(), target);
@@ -819,6 +818,10 @@ impl<'a> ModuleLoader<'a> {
                         ),
                         Some(Some((root, _))) if !root.is_dir() => {
                             format!(": the library folder {} does not exist", locate::display(root))
+                        }
+                        Some(Some((root, _))) if path.len() == 2 => {
+                            let files: Vec<String> = fs::read_dir(root).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().trim_end_matches(".str").to_string()).collect();
+                            crate::sema::did_you_mean(&path[1], files.iter().map(String::as_str))
                         }
                         _ => String::new(),
                     };
@@ -888,7 +891,8 @@ impl<'a> ModuleLoader<'a> {
 /// The file `embed(written)` in `source` names, which must be inside the folder `package`.
 pub(crate) fn embed_path(source: &Path, package: &Path, written: &str) -> Result<PathBuf, String> {
     let package = locate::plain(&locate::identity(package).unwrap_or_else(|_| package.to_path_buf()));
-    let written = Path::new(written);
+    let written = crate::ast::text_said(written);
+    let written = Path::new(&written);
     if written.components().any(|c| matches!(c, Component::Prefix(_) | Component::RootDir)) {
         return Err(format!("the path of an embedded file is from the source file's folder, and {} is a full path", written.display()));
     }
@@ -911,6 +915,11 @@ pub(crate) fn embed_path(source: &Path, package: &Path, written: &str) -> Result
         return Err(outside(&there));
     }
     Ok(found)
+}
+
+/// What is said of a name that the tests of a file import, and that is something else in the file.
+pub(crate) fn two_in_tests(name: &str) -> String {
+    format!("'{name}' is one thing in this file and another in its tests; rename one with 'as'")
 }
 
 /// What a module's `use` items make available.

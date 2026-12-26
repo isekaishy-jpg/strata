@@ -1,8 +1,8 @@
 """Differential fuzzer for loops that can be worked as rows (`src/turns.rs`): over arrays of a record, of the
 function's own, and slices and bare rows that may lie over each other, of every type of number; a known number of turns or one
 given; what is stored worked out from items at the count and beside it, from numbers of other types and by `if`s;
-stores that only some turns make; totals of whole numbers, and counts. A few need what the turn before gave, and
-have to be done in order. Checked against Python, NaNs as the one NaN and zeros with their signs."""
+stores that only some turns make; totals of whole numbers, cut to a type in some turns or all, and counts. A few need
+what the turn before gave, and have to be done in order. Checked against Python, NaNs as the one NaN and zeros with their signs."""
 import argparse
 import math
 import os
@@ -180,14 +180,36 @@ class Loop:
             m[name][i + past] = fe(m, i)
         return f'{place} = {e}', do
 
-    def adds(self):
-        name, t, _ = self.r.choice(self.totals)
-        if self.r.random() < 0.3:
+    def adds(self, to=None, cut=0.15, op=None):
+        name, t, first = to or self.r.choice(self.totals)
+        if not op and self.r.random() < 0.3:
             return f'{name} = {name} +% 1', lambda m, i: m.update({name: wrap(m[name] + 1, t)})
         e, fe = self.expr(t, self.r.randint(0, 2))
-        op = self.r.choice(['+%', '+%', '+%', '-%', '^', '|', '&'])
+        op = op or self.r.choice(['+%', '+%', '+%', '-%', '^', '|', '&'])
         f = {'+%': lambda p, q: p + q, '-%': lambda p, q: p - q, '^': lambda p, q: p ^ q, '|': lambda p, q: p | q, '&': lambda p, q: p & q}[op]
+        # (Now and then cut to another type, which the same total may not be somewhere else.)
+        by = self.r.choice([u for u in WHOLE if wrap(first, u) == first] or [t]) if self.r.random() < cut else None
+        if by:
+            return f'{name} = ({name} {op} {e}) as {by} as {t}', lambda m, i: m.update({name: wrap(wrap(f(m[name], fe(m, i)), by), t)})
         return f'{name} = {name} {op} {e}', lambda m, i: m.update({name: wrap(f(m[name], fe(m, i)), t)})
+
+    def cut_by_halves(self, total, t):
+        """A total cut to a type of an item's size in one half of an `if` that asks about such items; the other
+        half may cut it so too, or to another sign, or leave it whole."""
+        r, (name, wide, first) = self.r, total
+        (a, fa), (b, fb), (c, fc) = self.item(t), self.expr(t, 0), self.item(t)
+        same = [u for u in WHOLE if WHOLE[u][0] == WHOLE[t][0]]
+        fits = [u for u in same if wrap(first, u) == first] or same
+        (one, two), limit, op = (r.choice(fits), r.choice(fits + [wide] * 4)), number(r, t), r.choice(['+%', '+%', '^'])
+        if r.random() < 0.5:
+            one, two = two, one
+        put = (lambda p, q: p + q) if op == '+%' else (lambda p, q: p ^ q)
+
+        def do(m, i):
+            (f, by) = (fb, one) if fa(m, i) > limit else (fc, two)
+            m[name] = wrap(wrap(put(m[name], f(m, i)), by), wide)
+        halves = [f'{name} = ({name} {op} {e} as {wide}) as {by} as {wide}' for e, by in ((b, one), (c, two))]
+        return f'if {a} > {text_of(limit, t)} {{ {halves[0]} }} else {{ {halves[1]} }}', do
 
     def body(self):
         r = self.r
@@ -202,9 +224,19 @@ class Loop:
                 continue
             one = lambda: self.adds() if self.totals and r.random() < 0.5 else self.store()
             line, do = one()
-            if how < 0.5:
+            wide = [x for x in self.totals if x[1] in ('i64', 'u64')]
+            narrow = [a[1] for a in self.arrays if a[1] in WHOLE and WHOLE[a[1]][0] < 64]
+            if wide and narrow and r.random() < 0.2:
+                line, do = self.cut_by_halves(r.choice(wide), r.choice(narrow))
+                self.lines.append(line)
+                self.steps.append(do)
+            elif how < 0.5:
                 asks, holds = self.asks(r.randint(0, 2))
                 other = one() if r.random() < 0.4 else None
+                if self.totals and r.random() < 0.25:
+                    to = r.choice(self.totals)
+                    op = r.choice(['+%', '+%', '^', None])
+                    (line, do), other = self.adds(to, 0.7, op), self.adds(to, 0.15, op)
                 self.lines.append(f'if {asks} {{ {line} }}' + (f' else {{ {other[0]} }}' if other else ''))
                 self.steps.append(lambda m, i, holds=holds, do=do, other=other: do(m, i) if holds(m, i) else other[1](m, i) if other else None)
             else:

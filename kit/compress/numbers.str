@@ -1,0 +1,625 @@
+//! Long rows of numbers, kept small and still at hand: any one of them can be read by itself. For what a program keeps in
+//! memory or maps from a file: times, measurements, prices, indices, the columns of a table.
+//!
+//!     let small = numbers.pack(times, alloc)                          // []i64 to a Vec[u8], which can be saved
+//!     let kept = try numbers.open[i64](small.slice())                 // looks it through, copies nothing
+//!     let t = kept.get(70000)                                         // one
+//!     kept.read(70000, buf)                                           // as many as `buf` has room for, much faster each
+//!
+//! They go in groups of 128. Of each group a straight line is taken away, and what is left is written in as few bits as the
+//! largest of it needs. Fractions that were decimal numbers once, such as 21.37, are kept as whole ones with the place of their
+//! point.
+//!
+//! It works for every whole number of 8 to 64 bits, `f32` and `f64`, and gives back every bit. What is all over the place takes
+//! 1.25 bits more than it did, at the most. There is no checksum. To store numbers and read all of them again, `rows` makes
+//! them smaller.
+//!
+//! `pack_bytes` is Stream VByte, for others that read it. Numbers of one to ten bytes, LEB128, are in `std.bin`.
+
+use std.bits
+use std.math
+use std.mem
+use std.reflect
+use std.vec
+use kit.compress.format
+
+let MARK = "num\x01"
+let GROUP = 128
+// The mark, the kind of number, three noughts, how many there are.
+let HEAD = 16
+
+// Whether they are fractions. Stops the compiler at what is no number.
+fn kind_of[T]() -> i64 {
+    return match type_info(T).kind {
+        Int => 1
+        Uint => 2
+        Float => 3
+        _ => { panic("`numbers` keeps whole numbers of 8 to 64 bits, `f32` and `f64`") }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A group: a word that says how, up to two more, the bits, and what did not fit in
+
+// In the first word. The rest of it is where the line begins, if that fits.
+type How = {
+    // How many bits each takes; never 57 to 63, so one load has all of any.
+    width: i64,
+    // The line rises, by so much in 65,536 steps: another word.
+    is_steep: bool,
+    // Where it begins takes a word of its own.
+    is_far: bool,
+    // They are to be divided by ten to the power of this, or -1: then they are no decimal numbers.
+    places: i64,
+    // So many are not what comes out, and are there by themselves after the bits.
+    odd: i64,
+    from: u64,
+}
+let FROM = 22
+
+fn How.word(h: How) -> u64 {
+    let line = (if h.is_steep { 128 } else { 0 }) | (if h.is_far { 256 } else { 0 })
+    let flags = h.width as u64 | line as u64 | ((h.places + 1) as u64) << 9 | (h.odd as u64) << 14
+    return if h.is_far { flags } else { flags | h.from << FROM as u64 }
+}
+fn how_of(word: u64) -> How {
+    return How {
+        width: (word & 127) as i64, is_steep: (word & 128) != 0, is_far: (word & 256) != 0, places: ((word >> 9) & 31) as i64 - 1,
+        odd: ((word >> 14) & 255) as i64, from: ((word as i64) >> FROM) as u64,
+    }
+}
+fn How.words(h: How) -> i64 { return 1 + (if h.is_steep { 1 } else { 0 }) + (if h.is_far { 1 } else { 0 }) }
+fn How.size(h: How, n: i64) -> i64 { return h.words() + (n * h.width + 63) / 64 + (if h.odd > 0 { (h.odd + 7) / 8 + h.odd } else { 0 }) }
+
+let TENS: [23]f64 = [
+    1.0, 10.0, 100.0, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+]
+
+fn bits_for(x: u64) -> i64 {
+    if x == 0 { return 0 }
+    let n = 64 - bits.clz(x) as i64
+    return if n > 56 { 64 } else { n }
+}
+
+// Numbers as they go into bits: what is over the line, from 0 on.
+type Line = { from: u64, rise: i64, width: i64 }
+
+fn on(rise: i64, j: i64) -> u64 { return ((rise *% j) >> 16) as u64 }
+
+fn over(x: []u64, rise: i64) -> Line {
+    let first = x[0]
+    var least = 0
+    var most = 0
+    loop j in 0..x.len {
+        let d = (x[j] -% first -% on(rise, j)) as i64
+        least = if d < least { d } else { least }
+        most = if d > most { d } else { most }
+    }
+    return Line { from: first +% least as u64, rise, width: bits_for((most -% least) as u64) }
+}
+// The line that takes the fewest bits: level, or from the first to the last.
+fn line_of(x: []u64) -> Line {
+    let level = over(x, 0)
+    if x.len < 8 || level.width == 0 { return level }
+    let up_by = (x[x.len - 1] -% x[0]) as i64
+    let steps = x.len - 1
+    let rise = if up_by < 1 << 46 && up_by > 0 - (1 << 46) { (up_by << 16) / steps } else { (up_by / steps) *% 65536 }
+    let steep = over(x, rise)
+    // Its own word has to be worth it.
+    return if steep.width * x.len + 64 < level.width * x.len { steep } else { level }
+}
+
+fn fits_in(from: u64) -> bool { return ((from << FROM as u64) as i64 >> FROM) as u64 == from }
+
+fn put_group(out: *vec.Vec[u8], x: []u64, l: Line, places: i64, odd: []u8, own: []u64) {
+    let h = How { width: l.width, is_steep: l.rise != 0, is_far: !fits_in(l.from), places, odd: odd.len, from: l.from }
+    let size = h.size(x.len) * 8
+    out.reserve(size + 8)
+    let at = ^out.ptr[out.len] as ^u64
+    mem.zero_bytes(at as ^u8, size)
+    at[0] = h.word()
+    var k = 1
+    if h.is_far {
+        at[k] = l.from
+        k += 1
+    }
+    if h.is_steep {
+        at[k] = l.rise as u64
+        k += 1
+    }
+    let to = ^at[k]
+    if l.width > 0 {
+        loop j in 0..x.len {
+            let v = x[j] -% l.from -% on(l.rise, j)
+            let pos = j * l.width
+            let low = (pos & 63) as u64
+            to[pos >> 6] |= v << low
+            if low + l.width as u64 > 64 { to[(pos >> 6) + 1] |= v >> (64 - low) }
+        }
+    }
+    if odd.len > 0 {
+        k += (x.len * l.width + 63) / 64
+        mem.copy_bytes(^at[k] as ^u8, odd.ptr, odd.len)
+        k += (odd.len + 7) / 8
+        loop i, v in own { at[k + i] = v }
+    }
+    out.len += size
+}
+
+// Which numbers these are times ten to the power of `places`, if they are decimal ones. Those that are not are in `odd`, and
+// are given the number before them.
+fn whole(from: []f64, raw: []u64, narrow: bool, places: i64, x: []u64, odd: []u8, own: []u64) -> i64 {
+    let ten = TENS[places]
+    var n = 0
+    var last: u64 = 0
+    loop j in 0..from.len {
+        let v = from[j] * ten
+        let i = if v > -9e15 && v < 9e15 { math.round(v) as i64 } else { 0 }
+        let back = i as f64 / ten
+        let same = if narrow { math.f32_to_bits(back as f32) as u64 == raw[j] } else { math.f64_to_bits(back) == raw[j] }
+        if same {
+            last = i as u64
+            x[j] = last
+            continue
+        }
+        x[j] = last
+        // The first ones get what comes after them.
+        if n == odd.len { return n + 1 }
+        odd[n] = j as u8
+        own[n] = raw[j]
+        n += 1
+    }
+    // Where it began with odd ones they are 0 now, which may be far from the rest.
+    var first = 0
+    loop first < n && odd[first] as i64 == first { first += 1 }
+    if first < x.len { loop j in 0..first { x[j] = x[first] } }
+    return n
+}
+
+// The most that can be odd in a group before it is not worth it.
+let ODD = 24
+
+fn put_fractions(out: *vec.Vec[u8], from: []f64, raw: []u64, narrow: bool, hint: *i64) {
+    let n = from.len
+    let plain = line_of(raw)
+    var best = plain
+    var best_places = -1
+    var size = How { width: plain.width, is_steep: plain.rise != 0, is_far: !fits_in(plain.from), places: -1, odd: 0, from: 0 }.size(n)
+    var x: [GROUP]u64 = [0; GROUP]
+    var odd: [ODD]u8 = [0; ODD]
+    var own: [ODD]u64 = [0; ODD]
+    // What was right for the group before is mostly right for this. Otherwise the first that leaves few odd ones.
+    var tried = 0
+    let most = if narrow { 10 } else { 16 }
+    loop t in 0..most + 2 {
+        let places = if t == 0 { hint.* } else { t - 1 }
+        if t > 0 && places == hint.* { continue }
+        let bad = whole(from, raw, narrow, places, x[0..n], odd[..], own[..])
+        if bad > ODD { continue }
+        let l = line_of(x[0..n])
+        let s = How { width: l.width, is_steep: l.rise != 0, is_far: !fits_in(l.from), places, odd: bad, from: 0 }.size(n)
+        if s < size {
+            size = s
+            best = l
+            best_places = places
+        }
+        tried += 1
+        if bad == 0 || tried == 3 { break }
+    }
+    if best_places < 0 { return put_group(out, raw, plain, -1, odd[0..0], own[0..0]) }
+    hint.* = best_places
+    let bad = whole(from, raw, narrow, best_places, x[0..n], odd[..], own[..])
+    put_group(out, x[0..n], best, best_places, odd[0..bad], own[0..bad])
+}
+
+fn load(p: ^u8) -> u64 { return (p as ^u64)[0] }
+
+/// The numbers packed, to be looked at with `open`, and kept or saved.
+up fn pack[T](items: []T, alloc: mem.Allocator) -> vec.Vec[u8] {
+    let kind = $kind_of[T]()
+    var out = vec.Vec.new[u8](alloc)
+    let groups = (items.len + GROUP - 1) / GROUP
+    out.reserve(HEAD + groups * 8)
+    out.extend(^MARK[..])
+    out.push((kind * 16 + sizeof(T)) as u8)
+    loop _ in 5..HEAD { out.push(0) }
+    (^out.ptr[8] as ^u64)[0] = items.len as u64
+    // Where each group begins, in words from the first.
+    loop _ in 0..(groups + 1) / 2 * 8 { out.push(0) }
+    let base = out.len
+    var hint = 2
+    loop g in 0..groups {
+        let n = math.min(GROUP, items.len - g * GROUP)
+        let some = items[g * GROUP..g * GROUP + n]
+        (^out.ptr[HEAD + g * 4] as ^u32)[0] = ((out.len - base) / 8) as u32
+        var raw: [GROUP]u64 = [0; GROUP]
+        if kind == 3 {
+            var wide: [GROUP]f64 = [0.0; GROUP]
+            loop j in 0..n {
+                wide[j] = some[j] as f64
+                raw[j] = if sizeof(T) == 4 { (^some[j] as ^u32)[0] as u64 } else { (^some[j] as ^u64)[0] }
+            }
+            put_fractions(&out, wide[0..n], raw[0..n], sizeof(T) == 4, &hint)
+        } else {
+            loop j in 0..n { raw[j] = some[j] as u64 }
+            put_group(&out, raw[0..n], line_of(raw[0..n]), -1, "", raw[0..0])
+        }
+    }
+    // One word after the last, as each number is read with eight bytes.
+    loop _ in 0..8 { out.push(0) }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+
+/// Numbers in the bytes they were packed to: a view of those, good while they are.
+up type Packed[T] = {
+    /// How many there are.
+    len: i64,
+    table: ^u32,
+    groups: ^u64,
+}
+
+type Found = { len: i64, table: ^u32, groups: ^u64 }
+
+// Looks through all that `get` and `read` go by, so that they need not.
+fn look(data: []u8, kind: i64) -> Found ! format.Err {
+    let known = math.min(data.len, MARK.len)
+    if (data[0..known] as str) != MARK[0..known] { return err(format.Err.NotThis) }
+    if data.len < HEAD { return err(format.Err.Truncated) }
+    if data[4] as i64 != kind { return err(format.Err.Unsupported) }
+    let len = (^data.ptr[8] as ^i64)[0]
+    if len < 0 { return err(format.Err.Corrupt) }
+    let groups = len / GROUP + (if len % GROUP > 0 { 1 } else { 0 })
+    // A group takes twelve bytes at least.
+    if groups > data.len / 12 { return err(format.Err.Truncated) }
+    let base = HEAD + (groups + 1) / 2 * 8
+    let room = (data.len - base) / 8 - 1
+    if room < groups { return err(format.Err.Truncated) }
+    let found = Found { len, table: ^data.ptr[HEAD] as ^u32, groups: ^data.ptr[base] as ^u64 }
+    loop g in 0..groups {
+        let at = found.table[g] as i64
+        if at >= room { return err(format.Err.Truncated) }
+        let h = how_of(found.groups[at])
+        let n = math.min(GROUP, len - g * GROUP)
+        if at + h.size(n) > room { return err(format.Err.Truncated) }
+        if (h.width > 56 && h.width != 64) || h.places >= TENS.len || h.odd > n || (h.odd > 0 && h.places < 0) { return err(format.Err.Corrupt) }
+        let odd = ^found.groups[at + h.words() + (n * h.width + 63) / 64] as ^u8
+        loop i in 0..h.odd { if odd[i] as i64 >= n { return err(format.Err.Corrupt) } }
+    }
+    return ok(found)
+}
+
+/// Looks at every group once and copies nothing. `Unsupported` if they are numbers of another type.
+up fn open[T](data: []u8) -> Packed[T] ! format.Err {
+    let f = try look(data, $kind_of[T]() * 16 + sizeof(T))
+    return ok(Packed[T] { len: f.len, table: f.table, groups: f.groups })
+}
+
+fn as_it_was[T](x: u64) -> T {
+    if sizeof(T) == 4 {
+        var y = x as u32
+        return (&y as *T).*
+    }
+    var y = x
+    return (&y as *T).*
+}
+
+/// Number `i`.
+up fn Packed.get[T](p: *Packed[T], i: i64) -> T {
+    assert(i >= 0 && i < p.len)
+    let g = i / GROUP
+    let j = i % GROUP
+    let at = ^p.groups[p.table[g] as i64]
+    let h = how_of(at[0])
+    var k = 1
+    var x = h.from
+    if h.is_far {
+        x = at[k]
+        k += 1
+    }
+    if h.is_steep {
+        x = x +% on(at[k] as i64, j)
+        k += 1
+    }
+    if h.width > 0 {
+        let pos = j * h.width
+        let mask = ~(0 as u64) >> (64 - h.width) as u64
+        x = x +% ((load(^(^at[k] as ^u8)[pos >> 3]) >> (pos & 7) as u64) & mask)
+    }
+    if $kind_of[T]() != 3 { return x as T }
+    if h.places < 0 { return as_it_was[T](x) }
+    if h.odd > 0 {
+        let odd = ^at[k + (math.min(GROUP, p.len - g * GROUP) * h.width + 63) / 64]
+        loop o in 0..h.odd { if (odd as ^u8)[o] as i64 == j { return as_it_was[T](odd[(h.odd + 7) / 8 + o]) } }
+    }
+    return (x as i64 as f64 / TENS[h.places]) as T
+}
+
+type Lift = { bits: ^u8, width: i64, rise: i64, mask: u64, from: u64 }
+// The numbers of a group from the one at `j` on, before they are made fractions. By itself, so that nothing else is in the
+// registers.
+fn Lift.out(l: *Lift, j: i64, n: i64, out: ^u64) {
+    let (bits, w, rise, mask) = (l.bits, l.width, l.rise, l.mask)
+    let from = l.from
+    var pos = j * w
+    var i = 0
+    // One load has four of them.
+    if w <= 14 {
+        let (once, twice, thrice) = (w as u64, 2 * w as u64, 3 * w as u64)
+        loop i + 4 <= n {
+            let v = load(^bits[pos >> 3]) >> (pos & 7) as u64
+            out[i] = from +% (v & mask)
+            out[i + 1] = from +% ((v >> once) & mask)
+            out[i + 2] = from +% ((v >> twice) & mask)
+            out[i + 3] = from +% ((v >> thrice) & mask)
+            pos += 4 * w
+            i += 4
+        }
+    }
+    loop i < n {
+        out[i] = from +% ((load(^bits[pos >> 3]) >> (pos & 7) as u64) & mask)
+        pos += w
+        i += 1
+    }
+    if rise == 0 { return }
+    // The line's own fraction goes along below the point.
+    var up_to = rise *% j
+    loop i in 0..n {
+        out[i] = out[i] +% (up_to >> 16) as u64
+        up_to = up_to +% rise
+    }
+}
+
+fn cut[T](x: ^u64, n: i64, to: ^T) { loop i in 0..n { to[i] = x[i] as T } }
+fn point[T](x: ^u64, n: i64, ten: f64, to: ^T) { loop i in 0..n { to[i] = (x[i] as i64 as f64 / ten) as T } }
+
+/// The numbers from the one at `at` on, as many as `out` has room for; they have to be there.
+up fn Packed.read[T](p: *Packed[T], at: i64, out: []T) {
+    assert(at >= 0 && at + out.len <= p.len)
+    var x: [GROUP]u64 = [0; GROUP]
+    var done = 0
+    loop done < out.len {
+        let g = (at + done) / GROUP
+        let j = (at + done) % GROUP
+        let n = math.min(GROUP - j, out.len - done)
+        let to = ^out.ptr[done]
+        let its = ^p.groups[p.table[g] as i64]
+        let h = how_of(its[0])
+        let k = h.words()
+        var l = Lift {
+            bits: ^its[k] as ^u8, width: h.width, rise: if h.is_steep { its[k - 1] as i64 } else { 0 },
+            mask: if h.width == 0 { 0 } else { ~(0 as u64) >> (64 - h.width) as u64 }, from: if h.is_far { its[1] } else { h.from },
+        }
+        l.out(j, n, ^x[0])
+        done += n
+        if $kind_of[T]() != 3 {
+            cut(^x[0], n, to)
+            continue
+        }
+        if h.places < 0 {
+            if sizeof(T) == 4 { cut[u32](^x[0], n, to as ^u32) } else { cut[u64](^x[0], n, to as ^u64) }
+            continue
+        }
+        point(^x[0], n, TENS[h.places], to)
+        if h.odd == 0 { continue }
+        let odd = ^its[k + (math.min(GROUP, p.len - g * GROUP) * h.width + 63) / 64]
+        loop o in 0..h.odd {
+            let i = (odd as ^u8)[o] as i64 - j
+            if i >= 0 && i < n { to[i] = as_it_was[T](odd[(h.odd + 7) / 8 + o]) }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stream VByte
+
+/// Numbers in one to four bytes each, as Stream VByte has them (Lemire, Kurz and Rupp): first two bits for each that say how
+/// many, four to a byte, then all the bytes. How many there are is not in it.
+up fn pack_bytes(items: []u32, alloc: mem.Allocator) -> vec.Vec[u8] {
+    var out = vec.Vec.new[u8](alloc)
+    let heads = (items.len + 3) / 4
+    out.reserve(heads + items.len * 4)
+    mem.zero_bytes(out.ptr, heads)
+    var at = heads
+    loop i, x in items {
+        let more = if x < 256 { 0 } else if x < 65536 { 1 } else if x < 1 << 24 { 2 } else { 3 }
+        out.ptr[i / 4] |= (more << (i % 4 * 2)) as u8
+        // The room is there: those before took four at most.
+        (^out.ptr[at] as ^u32)[0] = x
+        at += more + 1
+    }
+    out.len = at
+    return out
+}
+
+/// Fills `out` from what `pack_bytes` made, and gives how many bytes that was.
+up fn unpack_bytes(data: []u8, out: []u32) -> i64 ! format.Err {
+    let heads = (out.len + 3) / 4
+    if data.len < heads { return err(format.Err.Truncated) }
+    var at = heads
+    var i = 0
+    // Four of them take sixteen bytes at most.
+    loop i + 4 <= out.len && at + 16 <= data.len {
+        let how = data.ptr[i / 4] as i64
+        loop k in 0..4 {
+            let more = (how >> (2 * k)) & 3
+            out.ptr[i + k] = (^data.ptr[at] as ^u32)[0] & (0xFFFFFFFF as u32 >> (24 - 8 * more) as u32)
+            at += more + 1
+        }
+        i += 4
+    }
+    loop i < out.len {
+        let more = (data[i / 4] as i64 >> (i % 4 * 2)) & 3
+        if at + more >= data.len { return err(format.Err.Truncated) }
+        var x: u32 = 0
+        loop k in 0..more + 1 { x |= data[at + k] as u32 << (8 * k) as u32 }
+        out[i] = x
+        at += more + 1
+        i += 1
+    }
+    return ok(at)
+}
+
+// ---------------------------------------------------------------------------
+
+test use std.rand
+test use std.testing
+
+test fn bits_of[T](x: T) -> u64 {
+    var y = x
+    let p = &y as ^u8
+    var out: u64 = 0
+    loop i in 0..sizeof(T) { out |= p[i] as u64 << (8 * i) as u64 }
+    return out
+}
+test fn comes_back[T](items: []T, most_bits: f64) -> void ! format.Err {
+    let a = &testing.alloc
+    var small = pack(items, a)
+    defer small.free()
+    if items.len > 0 { assert(small.len as f64 * 8.0 / items.len as f64 <= most_bits) }
+    let p = try open[T](small.slice())
+    assert(p.len == items.len)
+    let out = mem.alloc_array[T](a, items.len + 1)[0..items.len + 1]
+    defer mem.free_array[T](a, out.ptr, out.len)
+    p.read(0, out[0..items.len])
+    loop i in 0..items.len {
+        assert(bits_of(out[i]) == bits_of(items[i]))
+        assert(bits_of(p.get(i)) == bits_of(items[i]))
+    }
+    // From somewhere to somewhere.
+    if items.len < 300 { return ok() }
+    p.read(100, out[0..190])
+    loop i in 0..190 { assert(bits_of(out[i]) == bits_of(items[100 + i])) }
+    return ok()
+}
+test fn of_type[T](r: *rand.Rng) -> void ! format.Err {
+    var items: [1000]T = [0 as T; 1000]
+    loop n in [0, 1, 2, 7, 8, 9, 127, 128, 129, 1000][..] {
+        loop kind in 0..4 {
+            loop i in 0..n {
+                let x = r.next_u64()
+                items[i] = if kind == 0 { x as T } else if kind == 1 { (i * 3) as T } else if kind == 2 { (x % 20) as T } else { 5 as T }
+            }
+            try comes_back(items[0..n], if n < 1000 { 1e9 } else if kind == 0 { sizeof(T) as f64 * 8.0 + 2.0 } else { 9.0 })
+        }
+    }
+    return ok()
+}
+
+test "whole numbers of every width" {
+    var r = rand.Rng.new(5)
+    try of_type[i8](&r)
+    try of_type[u8](&r)
+    try of_type[i16](&r)
+    try of_type[u16](&r)
+    try of_type[i32](&r)
+    try of_type[u32](&r)
+    try of_type[i64](&r)
+    try of_type[u64](&r)
+}
+
+test "times that go on nearly evenly take a few bits" {
+    var r = rand.Rng.new(6)
+    var times: [5000]i64 = [0; 5000]
+    var t = 1_700_000_000_000
+    loop i in 0..5000 {
+        t += 1000 + r.next_range(0 - 3, 4)
+        times[i] = t
+    }
+    try comes_back(times[..], 9.0)
+    // From one end of what there is to the other.
+    loop i in 0..5000 { times[i] = if i % 2 == 0 { 0x7FFFFFFFFFFFFFFF } else { 0 - 0x7FFFFFFFFFFFFFFF - 1 } }
+    try comes_back(times[..], 65.0)
+}
+
+test "fractions: decimal ones, a few odd ones, and any at all" {
+    var r = rand.Rng.new(7)
+    var x: [2000]f64 = [0.0; 2000]
+    var y: [2000]f32 = [0.0; 2000]
+    loop i in 0..2000 {
+        x[i] = (2000 + r.next_range(0, 300)) as f64 / 100.0
+        y[i] = ((2000 + r.next_range(0, 300)) as f64 / 100.0) as f32
+    }
+    try comes_back(x[..], 11.0)
+    try comes_back(y[..], 11.0)
+    loop i in 0..40 {
+        x[i * 47] = [math.f64_from_bits(0x7FF8000000000123), 0.0 / 1.0, -0.0, 1.0 / 3.0, 1e300, math.f64_from_bits(0xFFF0000000000000)][i % 6]
+        y[i * 47] = [math.f32_from_bits(0x7FC00123), 0.0, -0.0, 0.1234567, 1e30, math.f32_from_bits(0xFF800000)][i % 6]
+    }
+    // The first three of a group are odd.
+    loop i in 0..3 { x[128 + i] = 1e200 }
+    try comes_back(x[..], 14.0)
+    try comes_back(y[..], 14.0)
+    loop i in 0..2000 {
+        x[i] = math.f64_from_bits(r.next_u64())
+        y[i] = math.f32_from_bits(r.next_u64() as u32)
+    }
+    try comes_back(x[..], 66.0)
+    try comes_back(y[..], 34.0)
+    loop i in 0..2000 { x[i] = math.sin(i as f64 / 300.0) }
+    try comes_back(x[..], 62.0)
+}
+
+test "what cannot be opened says why, and what was made to do harm does none" {
+    let a = &testing.alloc
+    var x: [300]f64 = [0.0; 300]
+    loop i in 0..300 { x[i] = if i % 50 == 7 { 1.0 / 3.0 } else { i as f64 / 10.0 } }
+    var small = pack(x[..], a)
+    defer small.free()
+    let data = small.slice()
+    let _ = open[f32](data) catch |e| {
+        assert(e == format.Err.Unsupported)
+        Packed[f32] { len: 0, table: small.ptr as ^u32, groups: small.ptr as ^u64 }
+    }
+    loop n in 0..data.len {
+        // In a place of its own, where one byte more would be seen.
+        let part = mem.alloc_bytes(a, n + 1)
+        defer mem.free_array[u8](a, part, n + 1)
+        mem.copy_bytes(part, data.ptr, n)
+        let _ = open[f64](part[0..n]) catch |e| {
+            assert(e == format.Err.Truncated)
+            continue
+        }
+        assert(false)
+    }
+    var sum = 0.0
+    var opened = 0
+    var out: [300]f64 = [0.0; 300]
+    loop at in 0..data.len {
+        loop change in [1 as u8, 64, 128, 255][..] {
+            let was = data[at]
+            data[at] = was ^ change
+            defer data[at] = was
+            let p = open[f64](data) catch { continue }
+            opened += 1
+            let n = math.min(p.len, 300)
+            p.read(0, out[0..n])
+            loop i in 0..n { sum += p.get(i) }
+        }
+    }
+    assert(opened > data.len)
+}
+
+test "Stream VByte, as its description has it" {
+    let a = &testing.alloc
+    var few = pack_bytes([1 as u32, 0x1234, 0x56789A, 0xFFFFFFFF, 0][..], a)
+    defer few.free()
+    assert((few.slice() as str) == "\xE4\x00\x01\x34\x12\x9A\x78\x56\xFF\xFF\xFF\xFF\x00")
+    var r = rand.Rng.new(8)
+    var x: [1003]u32 = [0; 1003]
+    loop i in 0..1003 { x[i] = (r.next_u64() as u32) >> (r.next_u64() % 32) as u32 }
+    loop n in [0, 1, 3, 4, 5, 64, 1003][..] {
+        var small = pack_bytes(x[0..n], a)
+        defer small.free()
+        var y: [1003]u32 = [0; 1003]
+        assert(try unpack_bytes(small.slice(), y[0..n]) == small.len)
+        loop i in 0..n { assert(y[i] == x[i]) }
+        if n == 0 { continue }
+        let left = unpack_bytes(small.slice()[0..small.len - 1], y[0..n]) catch |e| {
+            assert(e == format.Err.Truncated)
+            continue
+        }
+        assert(left < 0)
+    }
+}

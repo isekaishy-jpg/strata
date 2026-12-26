@@ -114,23 +114,23 @@ pub struct Said {
 fn tests(file: &Path, root: &Path, debug: bool, said: &mut Vec<Said>) -> Result<(), String> {
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut cmd = Command::new(me);
-    cmd.arg(AS_COMPILER).arg("test").arg(file).arg("--json").current_dir(root);
+    // Named whole: `file` is from the folder rails is in, and the tests run in `root`.
+    let whole = std::path::absolute(file).map_err(|e| e.to_string())?;
+    cmd.arg(AS_COMPILER).arg("test").arg(whole).arg("--json").current_dir(root);
     if debug {
         cmd.arg("--debug");
     }
-    let out = cmd.output().map_err(|e| e.to_string())?;
+    let out = strata::job::output(&mut cmd).map_err(|e| e.to_string())?;
     let text = String::from_utf8_lossy(&out.stdout);
     let mode = if debug { "--debug" } else { "release" };
     let shown = strata::locate::display(file);
     let field = |line: &str, key: &str| -> Option<String> {
         let at = line.find(&format!("\"{key}\":\""))? + key.len() + 4;
-        let rest = &line[at..];
-        let mut end = 0;
-        let bytes = rest.as_bytes();
-        while end < bytes.len() && !(bytes[end] == b'"' && (end == 0 || bytes[end - 1] != b'\\')) {
-            end += 1;
+        let (mut value, mut letters) = (String::new(), line[at..].chars());
+        while let Some(c) = letters.next().filter(|c| *c != '"') {
+            value.push(if c == '\\' { letters.next()? } else { c });
         }
-        Some(rest[..end].replace("\\\"", "\"").replace("\\\\", "\\"))
+        Some(value)
     };
     let (mut passed, mut failed, mut skipped) = (0, 0, 0);
     for line in text.lines().filter(|l| l.starts_with('{')) {
@@ -148,6 +148,9 @@ fn tests(file: &Path, root: &Path, debug: bool, said: &mut Vec<Said>) -> Result<
             }
             None => {}
         }
+    }
+    if passed + failed + skipped == 0 && !out.status.success() {
+        return Err(format!("running the tests of {shown} in {mode}: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
     let skipped = if skipped > 0 { format!(", {skipped} skipped") } else { String::new() };
     said.push(Said { finding: false, text: format!("{shown}: the tests in {mode}: {passed} passed, {failed} failed{skipped}") });
@@ -196,7 +199,7 @@ pub fn run_step(step: Step, files: &[PathBuf], project: Option<&Project>, root: 
             }
             let mut unformatted = 0;
             for f in &sources {
-                let text = std::fs::read_to_string(f).map_err(|e| format!("reading {}: {e}", f.display()))?;
+                let text = strata::locate::read_text(f).map_err(|e| format!("reading {}: {e}", f.display()))?;
                 let formatted = strata::fmt::format_source(&text, &f.display().to_string()).map_err(|d| d.to_string())?;
                 if formatted.replace("\r\n", "\n") != text.replace("\r\n", "\n") {
                     unformatted += 1;

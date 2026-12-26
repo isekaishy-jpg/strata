@@ -12,6 +12,7 @@ import sys
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SKIP = {'http_server', 'self_repl', 'mathlib'}
+BUILD_FAIL = 'BUILD-FAIL\n'
 
 
 def run_examples(strata, save, timeout=60):
@@ -19,11 +20,15 @@ def run_examples(strata, save, timeout=60):
     names = sorted(f[:-4] for f in os.listdir(os.path.join(REPO, 'examples')) if f.endswith('.str') and f[:-4] not in SKIP)
     for name in names:
         exe = os.path.join(save, name + '.exe')
-        b = subprocess.run([strata, 'build', os.path.join('examples', name + '.str'), '-o', exe], capture_output=True, encoding='utf-8', errors='replace', cwd=REPO)
+        try:
+            b = subprocess.run([strata, 'build', os.path.join('examples', name + '.str'), '-o', exe], capture_output=True, encoding='utf-8', errors='replace', timeout=600, cwd=REPO)
+            built, said = b.returncode == 0, b.stdout + b.stderr
+        except subprocess.TimeoutExpired:
+            built, said = False, 'not built within 600 s\n'
         with open(os.path.join(save, name + '.build'), 'w', encoding='utf-8') as f:
-            f.write(b.stdout + b.stderr)
-        if b.returncode != 0:
-            text = 'BUILD-FAIL\n'
+            f.write(said)
+        if not built:
+            text = BUILD_FAIL
         else:
             try:
                 r = subprocess.run([exe], capture_output=True, encoding='utf-8', errors='replace', timeout=timeout, cwd=save, stdin=subprocess.DEVNULL)
@@ -36,7 +41,9 @@ def run_examples(strata, save, timeout=60):
 
 
 def numbers_out(text):
-    return re.sub(r'[0-9][0-9.]*', 'N', text)
+    """`text` with each number the same, but for the last line, how it ended: a crash is no timing."""
+    said, end = text.rstrip('\n').rpartition('\n')[::2]
+    return re.sub(r'[0-9][0-9.]*', 'N', said), end
 
 
 def compare(save, against):
@@ -69,14 +76,19 @@ def main():
     a = ap.parse_args()
     names = run_examples(os.path.abspath(a.strata), os.path.abspath(a.save))
     print(f'{len(names)} examples run, kept in {a.save}')
+    # Said whatever the earlier run was: one that failed there too is the same, and still does not build.
+    unbuilt = [n for n in names if open(os.path.join(a.save, n + '.run'), encoding='utf-8', errors='replace').read() == BUILD_FAIL]
+    if unbuilt:
+        print(f'NOT BUILT: {" ".join(unbuilt)}')
     if not a.against:
-        return
+        sys.exit(1 if unbuilt else 0)
     same, numbers, different, new = compare(a.save, a.against)
     print(f'the same: {len(same)}; only numbers differ: {len(numbers)} {" ".join(numbers)}')
     if new:
         print(f'new since the earlier run: {" ".join(new)}')
     if different:
         print(f'DIFFERENT: {" ".join(different)}')
+    if different or unbuilt:
         sys.exit(1)
 
 

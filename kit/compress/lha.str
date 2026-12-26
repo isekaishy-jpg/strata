@@ -1,0 +1,934 @@
+//! LHA (`.lzh`, `.lha`) and ARJ, archives of the nineties, read only. Games of Japan, the Amiga and DOS are kept in them.
+//!
+//!     var a = try lha.open(bytes, files.Reading { }, alloc)
+//!     defer a.free()
+//!     loop e in a.entries() { fmt.println("{} {}", e.name, e.size) }
+//!     let done = try a.extract("game", files.How { }, alloc)
+//!
+//! Both pack with the same codes, so one module has them. Each file is packed by itself and has a checksum, which is looked at.
+//! Read are LHA's `lh0`, `lh1` and `lh4` to `lh7`, with each of its four headers, and ARJ's methods 0 to 4. Not read are LHA's
+//! `lh2` and `lh3`, which were tried for some months in 1990, LArc's and PMarc's own, and an ARJ of several files: what is in
+//! them is listed, and refused when it is asked for. `lh1`, which LHarc had before 1990, was written by its description and
+//! never tried on a file of LHarc's own: if it is wrong somewhere, the checksum says so. Neither format says which language's
+//! letters its names are in; what is not UTF-8 is read as code page 437, so that Japanese ones come out wrong unless the
+//! archive has them in Unicode too.
+
+use std.date
+use std.hash
+use std.io
+use std.mem
+use std.utf8
+use std.vec
+use kit.compress.base.bits
+use kit.compress.base.copy
+use kit.compress.base.files
+use kit.compress.base.huffman
+use kit.compress.base.side
+use kit.compress.base.stream
+use kit.compress.crc
+use kit.compress.format
+
+fn two(p: ^u8) -> i64 { return (p as ^u16)[0] as i64 }
+fn four(p: ^u8) -> i64 { return (p as ^u32)[0] as i64 }
+fn eight(p: ^u8) -> i64 { return (p as ^i64)[0] }
+
+// ---------------------------------------------------------------------------
+// The coder
+
+type Way = | Stored | Codes | Adaptive | Fastest | Locked | Unknown
+
+// How a file is packed: for `Codes`, how many kinds of distances there are, and how many bits say how many of them have a code.
+type Own = { way: Way, fars: i64 = 0, wide: u64 = 0, arj: bool = false, data: []u8, sum: u64 }
+
+// Bytes, and repeats of 3 to 256.
+let MANY = 510
+let WIDE = 11
+let NARROW = 8
+// In an entry of a table: a byte as it is.
+let PLAIN: u32 = 1 << 15
+fn what_of(s: i64) -> u32 { return if s < 256 { (s as u32) << 16 | PLAIN } else { (s as u32 - 253) << 16 } }
+fn what_all() -> [510]u32 {
+    var t: [510]u32 = [0; 510]
+    loop s in 0..MANY { t[s] = what_of(s) }
+    return t
+}
+let WHAT: [510]u32 = what_all()
+
+// How far back a repeat is, for `lh1`: the upper six bits have a code that is always the same, by how many have each length.
+fn far_table() -> [256]u16 {
+    var t: [256]u16 = [0; 256]
+    var (at, s) = (0, 0)
+    loop k, n in [1, 3, 8, 12, 24, 16][..] {
+        loop _ in 0..n {
+            loop _ in 0..32 >> k {
+                t[at] = (s << 8 | k + 3) as u16
+                at += 1
+            }
+            s += 1
+        }
+    }
+    return t
+}
+let FARS: [256]u16 = far_table()
+
+// The code of `lh1`, which changes with every symbol: a tree whose nodes stand by how often they came, two of one parent side
+// by side.
+let LEAVES = 314
+let NODES = 627
+let OFTEN = 0x8000
+type Tree = {
+    count: [628]i32,
+    // The first of a node's two children; or a symbol, with `NODES` added.
+    child: [627]i32,
+    // Of a node, and behind those of the symbols, the parent.
+    parent: [941]i32,
+}
+fn Tree.start(t: *Tree) {
+    loop i in 0..LEAVES {
+        t.count[i] = 1
+        t.child[i] = (i + NODES) as i32
+        t.parent[i + NODES] = i as i32
+    }
+    var i = 0
+    loop j in LEAVES..NODES {
+        t.count[j] = t.count[i] + t.count[i + 1]
+        t.child[j] = i as i32
+        t.parent[i] = j as i32
+        t.parent[i + 1] = j as i32
+        i += 2
+    }
+    // One beyond all that stops every search.
+    t.count[NODES] = 0xffff
+    t.parent[NODES - 1] = 0
+}
+// Halves all counts, and builds the tree anew.
+fn Tree.halve(t: *Tree) {
+    var n = 0
+    loop i in 0..NODES {
+        if t.child[i] >= NODES as i32 {
+            t.count[n] = (t.count[i] + 1) / 2
+            t.child[n] = t.child[i]
+            n += 1
+        }
+    }
+    var i = 0
+    loop j in LEAVES..NODES {
+        let c = t.count[i] + t.count[i + 1]
+        var k = j
+        loop c < t.count[k - 1] {
+            t.count[k] = t.count[k - 1]
+            t.child[k] = t.child[k - 1]
+            k -= 1
+        }
+        t.count[k] = c
+        t.child[k] = i as i32
+        i += 2
+    }
+    loop k in 0..NODES {
+        let c = t.child[k] as i64
+        t.parent[c] = k as i32
+        if c < NODES { t.parent[c + 1] = k as i32 }
+    }
+}
+// A symbol came once more.
+fn Tree.more(t: *Tree, s: i64) {
+    if t.count[NODES - 1] == OFTEN as i32 { t.halve() }
+    var c = t.parent[s + NODES] as i64
+    loop {
+        t.count[c] += 1
+        let n = t.count[c]
+        if n > t.count[c + 1] {
+            // It goes behind the last that came less often.
+            var l = c + 1
+            loop n > t.count[l + 1] { l += 1 }
+            t.count[c] = t.count[l]
+            t.count[l] = n
+            let (x, y) = (t.child[c], t.child[l])
+            t.parent[x as i64] = l as i32
+            if x < NODES as i32 { t.parent[x as i64 + 1] = l as i32 }
+            t.parent[y as i64] = c as i32
+            if y < NODES as i32 { t.parent[y as i64 + 1] = c as i32 }
+            t.child[l] = x
+            t.child[c] = y
+            c = l
+        }
+        c = t.parent[c] as i64
+        if c == 0 { return }
+    }
+}
+
+// What unpacks one file, a piece at a time.
+type Flow = {
+    own: Own,
+    z: bits.High,
+    w: stream.Window,
+    // How many bytes came out, and how many are to come.
+    done: i64 = 0,
+    left: i64,
+    sum: u64 = 0,
+    // A repeat that did not fit any more.
+    len: i64 = 0,
+    far: i64 = 0,
+    // The codes of the block, and how many symbols of it are to come.
+    codes: i64 = 0,
+    main: [6144]u32,
+    fars: [1024]u32,
+    tree: Tree,
+    alloc: mem.Allocator,
+}
+fn Own.crc(o: *Own) -> *crc.Crc { return if o.arj { &crc.CRC32 } else { &crc.CRC16_ARC } }
+fn start(own: Own, size: i64, alloc: mem.Allocator) -> *Flow ! format.Err {
+    if own.way == Way.Locked { return err(format.Err.Locked) }
+    if own.way == Way.Unknown || (own.way == Way.Stored && own.data.len != size) { return err(format.Err.Unsupported) }
+    let p = mem.try_alloc_bytes(alloc, sizeof(Flow)) as ?*Flow
+    if p == null { return err(format.Err.NoMemory) }
+    errdefer mem.destroy[Flow](alloc, p)
+    // Its tables are written before they are read.
+    p.own = own
+    p.z = bits.High.new(own.data)
+    p.w = try stream.Window.new(1 << 16, 1 << 16, alloc)
+    p.done = 0
+    p.left = size
+    p.sum = p.own.crc().start()
+    p.len = 0
+    p.far = 0
+    p.codes = 0
+    p.alloc = alloc
+    if own.way == Way.Adaptive { p.tree.start() }
+    return ok(p)
+}
+fn Flow.free(f: *Flow) {
+    f.w.free()
+    mem.destroy[Flow](f.alloc, f)
+}
+
+fn fill(z: *bits.High) { if z.is_near_end() { z.fill_checked() } else { z.fill() } }
+// The next symbol's entry, taken away. There have to be 16 bits.
+fn look(z: *bits.High, t: ^u32, wide: u64) -> u32 {
+    let e = t[z.look(wide) as i64]
+    z.drop((e & 255) as u64)
+    if (e & huffman.LINK) == 0 { return e }
+    let e2 = t[(e >> 16) as i64 + z.look(((e >> 8) & 31) as u64) as i64]
+    z.drop((e2 & 255) as u64)
+    return e2
+}
+// A code of few symbols: how long each is, in three bits, or a 1 more for each above 6. After the third, some may be left out.
+fn few(z: *bits.High, wide: u64, most: i64, gap: bool, t: []u32) -> void ! format.Err {
+    fill(z)
+    let n = z.take(wide) as i64
+    if n > most { return err(format.Err.Corrupt) }
+    if n == 0 {
+        // Only one comes, and takes no bits.
+        let s = z.take(wide) as u32
+        if s as i64 >= most { return err(format.Err.Corrupt) }
+        loop i in 0..1 << NARROW { t[i] = s << 16 }
+        return ok()
+    }
+    var lens: [24]u8 = [0; 24]
+    var what: [24]u32 = [0; 24]
+    loop k in 0..24 { what[k] = (k as u32) << 16 }
+    var i = 0
+    loop i < n {
+        fill(z)
+        var l = z.take(3)
+        if l == 7 {
+            loop z.take(1) == 1 {
+                l += 1
+                if l > 16 { return err(format.Err.Corrupt) }
+            }
+        }
+        lens[i] = l as u8
+        i += 1
+        if gap && i == 3 { i += z.take(2) as i64 }
+    }
+    let fine = huffman.left(lens[0..most]) == 0 && huffman.table_high(lens[0..most], what[0..most], NARROW, t)
+    return if fine { ok() } else { err(format.Err.Corrupt) }
+}
+// The front of a block.
+fn Flow.block(f: *Flow, z: *bits.High) -> void ! format.Err {
+    fill(z)
+    f.codes = z.take(16) as i64
+    if f.codes == 0 { return err(format.Err.Corrupt) }
+    try few(z, 5, 19, true, f.fars[..])
+    fill(z)
+    let n = z.take(9) as i64
+    if n > MANY { return err(format.Err.Corrupt) }
+    if n == 0 {
+        let s = z.take(9) as i64
+        if s >= MANY { return err(format.Err.Corrupt) }
+        loop i in 0..1 << WIDE { f.main[i] = what_of(s) }
+    } else {
+        var lens: [510]u8 = [0; 510]
+        var i = 0
+        loop i < n {
+            fill(z)
+            let k = (look(z, ^f.fars[0], NARROW as u64) >> 16) as i64
+            if k > 2 {
+                lens[i] = (k - 2) as u8
+                i += 1
+                continue
+            }
+            // So many that do not come.
+            i += if k == 0 { 1 } else if k == 1 { 3 + z.take(4) as i64 } else { 20 + z.take(9) as i64 }
+            if i > n { return err(format.Err.Corrupt) }
+        }
+        if huffman.left(lens[..]) != 0 || !huffman.table_high(lens[..], WHAT[..], WIDE, f.main[..]) { return err(format.Err.Corrupt) }
+    }
+    return few(z, f.own.wide, f.own.fars, false, f.fars[..])
+}
+
+// A repeat that is out of the ordinary: it goes on in the next piece, or begins in front of all, where LHA has blanks. Gives
+// where it ends.
+fn Flow.odd(f: *Flow, out: ^u8, at: i64, from: i64, stop: i64, far: i64, len: i64) -> i64 ! format.Err {
+    if far > at - from && f.own.arj { return err(format.Err.Corrupt) }
+    let end = if len < stop - at { at + len } else { stop }
+    loop o in at..end { out[o] = if far > o - from { ' ' } else { out[o - far] } }
+    f.len = len - (end - at)
+    f.far = far
+    return ok(end)
+}
+// Unpacks from `at` up to `stop`. The file began at `from`, which may be long gone, and as far as `there` may be written.
+fn Flow.by_codes(f: *Flow, out: ^u8, at: i64, from: i64, stop: i64, there: i64) -> void ! format.Err {
+    var z = f.z
+    let (main, fars) = (^f.main[0], ^f.fars[0])
+    let safe = there - 16
+    var o = at
+    var codes = f.codes
+    loop o < stop {
+        if codes == 0 {
+            if z.is_over() { return err(format.Err.Truncated) }
+            try f.block(&z)
+            codes = f.codes
+        }
+        codes -= 1
+        // Two codes and what goes with them take 47 bits at most.
+        if z.n < 47 { if z.is_near_end() { z.fill_checked() } else { z.fill() } }
+        var e = look(&z, main, WIDE as u64)
+        if (e & PLAIN) != 0 {
+            out[o] = (e >> 16) as u8
+            o += 1
+            continue
+        }
+        let len = (e >> 16) as i64
+        e = look(&z, fars, NARROW as u64)
+        var far = (e >> 16) as i64
+        if far > 1 { far = 1 << (far - 1) | z.take(far as u64 - 1) as i64 }
+        far += 1
+        if far > o - from || len > stop - o {
+            o = try f.odd(out, o, from, stop, far, len)
+            continue
+        }
+        if far >= 16 && len <= 16 && o <= safe {
+            copy.sixteen(^out[o], ^out[o - far])
+        } else if len + copy.PAST <= there - o {
+            copy.repeat(^out[o], far, len)
+        } else {
+            copy.repeat_exact(^out[o], far, len)
+        }
+        o += len
+    }
+    f.codes = codes
+    f.z = z
+    return ok()
+}
+fn Flow.by_tree(f: *Flow, out: ^u8, at: i64, from: i64, stop: i64) -> void ! format.Err {
+    let t = &f.tree
+    var z = f.z
+    var o = at
+    loop o < stop {
+        if z.is_over() { return err(format.Err.Truncated) }
+        var c = t.child[NODES - 1] as i64
+        loop c < NODES {
+            if z.n == 0 { fill(&z) }
+            c = t.child[c + z.take(1) as i64] as i64
+        }
+        c -= NODES
+        t.more(c)
+        if c < 256 {
+            out[o] = c as u8
+            o += 1
+            continue
+        }
+        fill(&z)
+        let e = FARS[z.look(8) as i64]
+        z.drop((e & 255) as u64)
+        let far = ((e >> 8) as i64) << 6 | z.take(6) as i64
+        o = try f.odd(out, o, from, stop, far + 1, c - 253)
+    }
+    f.z = z
+    return ok()
+}
+// A number of which ones say how many bits it has.
+fn stepped(z: *bits.High, least: u64, most: u64) -> i64 {
+    var (k, base) = (least, 0)
+    loop k < most && z.take(1) == 1 {
+        base += 1 << k
+        k += 1
+    }
+    return base + z.take(k) as i64
+}
+fn Flow.by_steps(f: *Flow, out: ^u8, at: i64, from: i64, stop: i64) -> void ! format.Err {
+    var z = f.z
+    var o = at
+    loop o < stop {
+        if z.is_over() { return err(format.Err.Truncated) }
+        fill(&z)
+        let len = stepped(&z, 0, 7)
+        if len == 0 {
+            out[o] = z.take(8) as u8
+            o += 1
+            continue
+        }
+        o = try f.odd(out, o, from, stop, stepped(&z, 9, 13) + 1, len + 2)
+    }
+    f.z = z
+    return ok()
+}
+
+// The next bytes, `most` or less. They stay until the next call; none at the end.
+fn Flow.take(f: *Flow, most: i64) -> []u8 ! format.Err {
+    let w = &f.w
+    if w.given == w.at && f.left > 0 {
+        w.make_room()
+        let n = if w.buf.len - w.at < f.left { w.buf.len - w.at } else { f.left }
+        let (out, from, stop) = (w.buf.ptr, w.at - f.done, w.at + n)
+        var at = w.at
+        if f.own.way == Way.Stored {
+            mem.copy_bytes(^out[at], ^f.own.data.ptr[f.done], n)
+        } else {
+            if f.len > 0 { at = try f.odd(out, at, from, stop, f.far, f.len) }
+            if f.own.way == Way.Codes { try f.by_codes(out, at, from, stop, w.buf.len) }
+            if f.own.way == Way.Adaptive { try f.by_tree(out, at, from, stop) }
+            if f.own.way == Way.Fastest { try f.by_steps(out, at, from, stop) }
+            if f.z.is_over() { return err(format.Err.Truncated) }
+        }
+        let c = f.own.crc()
+        f.sum = c.update(f.sum, out[w.at..stop])
+        w.at = stop
+        f.done += n
+        f.left -= n
+        if f.left == 0 && c.finish(f.sum) != f.own.sum { return err(format.Err.Mismatch) }
+    }
+    let r = w.ready()
+    let b = r[0..if r.len < most { r.len } else { most }]
+    w.given += b.len
+    return ok(b)
+}
+
+// ---------------------------------------------------------------------------
+// The archive
+
+up type Archive = {
+    all: vec.Vec[files.Entry],
+    own: vec.Vec[Own],
+    index: files.Index,
+    // Names.
+    texts: mem.Arena,
+    alloc: mem.Allocator,
+}
+up fn Archive.free(a: *Archive) {
+    a.all.free()
+    a.own.free()
+    a.index.free()
+    a.texts.destroy()
+}
+/// All that is in it, as it lies there.
+up fn Archive.entries(a: *Archive) -> []files.Entry { return a.all.slice() }
+/// The last entry of that name.
+up fn Archive.find(a: *Archive, name: str) -> ?files.Entry {
+    let i = a.index.find(a.all.slice(), name)
+    if i == null { return null }
+    return a.all.ptr[i]
+}
+
+/// An entry's bytes as they are asked for.
+up type Reader = { f: ?*Flow, failed: ?format.Err = null }
+up fn Archive.reader(a: *Archive, e: files.Entry, alloc: mem.Allocator) -> Reader ! format.Err {
+    return ok(Reader { f: if e.size == 0 { null } else { try start(a.own.ptr[e.at], e.size, alloc) } })
+}
+up fn Reader.free(r: *Reader) {
+    let f = r.f
+    if f != null { f.free() }
+}
+/// The next bytes; 0 at the end. After a failure `why` has it.
+up fn Reader.read_some(r: *Reader, buf: []u8) -> i64 ! io.IoErr {
+    if r.failed != null { return err(io.IoErr.Failed) }
+    let f = r.f
+    if f == null || buf.len == 0 { return ok(0) }
+    let b = f.take(buf.len) catch |why| {
+        r.failed = why
+        return err(io.IoErr.Failed)
+    }
+    mem.copy_bytes(buf.ptr, b.ptr, b.len)
+    return ok(b.len)
+}
+up fn Reader.why(r: *Reader) -> ?format.Err { return r.failed }
+
+/// Writes an entry's bytes to a writer.
+up fn Archive.write_to(a: *Archive, e: files.Entry, to: io.Writer) -> void ! format.Err {
+    if e.size == 0 { return ok() }
+    let f = try start(a.own.ptr[e.at], e.size, a.alloc)
+    defer f.free()
+    var out = stream.Out { to }
+    loop {
+        let b = try f.take(1 << 20)
+        if b.len == 0 { return ok() }
+        out.send(b)
+        if out.failed { return err(format.Err.Failed) }
+    }
+}
+/// An entry's bytes.
+up fn Archive.read(a: *Archive, e: files.Entry, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    var out = vec.Vec.new[u8](alloc)
+    if e.size == 0 { return ok(out) }
+    let f = try start(a.own.ptr[e.at], e.size, a.alloc)
+    defer f.free()
+    errdefer out.free()
+    out.try_reserve(e.size) catch { return err(format.Err.NoMemory) }
+    loop {
+        let b = try f.take(1 << 20)
+        if b.len == 0 { return ok(out) }
+        out.extend(b)
+    }
+}
+/// Writes all of it below `folder`, by the rules of `files.extract`.
+up fn Archive.extract(a: *Archive, folder: str, how: files.How, alloc: mem.Allocator) -> files.Done ! format.Err {
+    // The files side by side take their memory from the archive's, which may be for one thread only.
+    var safe = side.Shared { of: a.alloc }
+    var b = a.*
+    b.alloc = &safe
+    return files.extract(&b, folder, how, alloc)
+}
+
+fn Archive.put(a: *Archive, e: files.Entry, own: Own) {
+    var new = e
+    new.at = a.all.len
+    new.packed = own.data.len
+    a.all.push(new)
+    a.own.push(own)
+    let _ = a.index.add(a.all.slice())
+}
+
+// ---------------------------------------------------------------------------
+// LHA
+
+// What stands behind a header, one after another: a name, its folder, and what a system has to say of a file.
+type More = {
+    name: []u8 = "",
+    folder: []u8 = "",
+    // In 16 bits a letter, where they are there.
+    wide_name: []u8 = "",
+    wide_folder: []u8 = "",
+    mode: i64 = 0,
+    time: ?date.DateTime = null,
+    packed: i64 = -1,
+    size: i64 = -1,
+    // Where the header's own checksum stands.
+    sum: i64 = -1,
+}
+
+// Reads them from `i` on, the first `n` long and each telling how long the next is. Gives where they end.
+fn more_of(h: []u8, from: i64, first: i64, long: bool, m: *More) -> i64 ! format.Err {
+    var (i, n) = (from, first)
+    let tail = if long { 4 } else { 2 }
+    loop n != 0 {
+        if n < 1 + tail || n > h.len - i { return err(format.Err.Truncated) }
+        let b = h[i + 1..i + n - tail]
+        match h[i] {
+            0 => { if b.len >= 2 { m.sum = i + 1 } }
+            1 => { m.name = b }
+            2 => { m.folder = b }
+            0x41 => { if b.len >= 16 { m.time = date.from_unix_secs(eight(^b[8]) / 10000000 - 11644473600) } }
+            0x42 => {
+                if b.len >= 16 {
+                    m.packed = eight(^b[0])
+                    m.size = eight(^b[8])
+                }
+            }
+            0x45 => { m.wide_name = b }
+            0x46 => { m.wide_folder = b }
+            0x50 => { if b.len >= 2 { m.mode = two(^b[0]) } }
+            0x54 => { if b.len >= 4 { m.time = date.from_unix_secs(four(^b[0])) } }
+            _ => {}
+        }
+        i += n
+        n = if long { four(^h[i - 4]) } else { two(^h[i - 2]) }
+    }
+    return ok(i)
+}
+// Folder and name as one, between folders a `/` where the archive has bytes of 255.
+fn path_of(m: *More, alloc: mem.Allocator) -> []u8 ! format.Err {
+    var t = vec.Vec.new[u8](alloc)
+    if m.wide_name.len > 0 || m.wide_folder.len > 0 {
+        var w = vec.Vec.new[u16](alloc)
+        loop part in [m.wide_folder, m.wide_name][..] {
+            loop i in 0..part.len / 2 {
+                let c = two(^part[2 * i])
+                w.push(if c == 0xffff { '/' as u16 } else { c as u16 })
+            }
+        }
+        let text = utf8.from_utf16(w.slice(), alloc) catch { return err(format.Err.Corrupt) }
+        t.extend(^text[..])
+        return ok(t.ptr[0..t.len])
+    }
+    loop c in m.folder { t.push(if c == 255 { '/' } else { c }) }
+    if t.len > 0 && t.ptr[t.len - 1] != '/' { t.push('/') }
+    t.extend(m.name)
+    return ok(t.ptr[0..t.len])
+}
+
+fn Archive.lha(a: *Archive, data: []u8, how: files.Reading) -> void ! format.Err {
+    var (i, bytes) = (0, 0)
+    // It ends with a 0, or without a word.
+    loop i < data.len && data[i] != 0 {
+        if data.len - i < 24 { return err(format.Err.Truncated) }
+        let h = data[i..]
+        let level = h[20]
+        if h[2] != '-' || h[6] != '-' || level > 3 { return err(format.Err.Corrupt) }
+        var m = More { }
+        var (packed, size) = (four(^h[7]), four(^h[11]))
+        var (at, crc_at, sys) = (0, 21, 0 as u8)
+        if level < 2 {
+            let end = h[0] as i64 + 2
+            let n = h[21] as i64
+            if end > h.len { return err(format.Err.Truncated) }
+            crc_at = 22 + n
+            if crc_at + 2 + (if level == 1 { 3 } else { 0 }) > end { return err(format.Err.Corrupt) }
+            var sum: u8 = 0
+            loop c in h[2..end] { sum +%= c }
+            if sum != h[1] { return err(format.Err.Mismatch) }
+            m.name = h[22..22 + n]
+            m.time = files.dos_time(two(^h[15]), two(^h[17]))
+            if crc_at + 2 < end { sys = h[crc_at + 2] }
+            at = end
+            if level == 1 {
+                // These count as packed bytes.
+                at = try more_of(h, end, two(^h[end - 2]), false, &m)
+                packed -= at - end
+            } else if sys == 'U' && end - crc_at >= 11 {
+                m.time = date.from_unix_secs(four(^h[crc_at + 4]))
+                m.mode = two(^h[crc_at + 8])
+            }
+        } else {
+            let long = level == 3
+            at = if long { four(^h[24]) } else { two(^h[0]) }
+            if at > h.len { return err(format.Err.Truncated) }
+            if at < (if long { 32 } else { 26 }) || (long && two(^h[0]) != 4) { return err(format.Err.Corrupt) }
+            sys = h[23]
+            m.time = date.from_unix_secs(four(^h[15]))
+            let _ = try more_of(h[0..at], if long { 32 } else { 26 }, if long { four(^h[28]) } else { two(^h[24]) }, long, &m)
+            if m.sum >= 0 {
+                // It was made with its own place empty.
+                let c = &crc.CRC16_ARC
+                let zeros: [2]u8 = [0, 0]
+                let r = c.update(c.update(c.update(c.start(), h[0..m.sum]), zeros[..]), h[m.sum + 2..at])
+                if c.finish(r) as i64 != two(^h[m.sum]) { return err(format.Err.Mismatch) }
+            }
+        }
+        if m.packed >= 0 && m.size >= 0 {
+            packed = m.packed
+            size = m.size
+        }
+        if packed < 0 || size < 0 { return err(format.Err.Corrupt) }
+        if packed > h.len - at { return err(format.Err.Truncated) }
+        i += at + packed
+        let word = h[2..7] as str
+        var own = Own { way: Way.Unknown, data: h[at..at + packed], sum: two(^h[crc_at]) as u64 }
+        match word {
+            "-lh0-" | "-lz4-" => { own.way = Way.Stored }
+            "-lh1-" => { own.way = Way.Adaptive }
+            "-lh4-" | "-lh5-" => {
+                own.way = Way.Codes
+                own.fars = 14
+                own.wide = 4
+            }
+            "-lh6-" | "-lh7-" => {
+                own.way = Way.Codes
+                own.fars = if h[5] == '6' { 16 } else { 17 }
+                own.wide = 5
+            }
+            _ => {}
+        }
+        var kind = if word == "-lhd-" { files.Kind.Folder } else { files.Kind.File }
+        var path = try path_of(&m, &a.texts)
+        var to = ""
+        if (m.mode >> 12) == 10 {
+            // A link stands in its own name.
+            kind = files.Kind.Link
+            loop k, c in path {
+                if c == '|' {
+                    let there = files.name_of(path[k + 1..], false, &a.texts)
+                    if there == null { return err(format.Err.Corrupt) }
+                    to = there
+                    path = path[0..k]
+                    break
+                }
+            }
+        }
+        // `\` may be half a letter of Japanese, but is mostly DOS' own.
+        let name = files.name_of(path, m.folder.len == 0 && sys != 'U', &a.texts)
+        if name == null { return err(format.Err.Corrupt) }
+        if name == "" { if kind == files.Kind.Folder { continue } else { return err(format.Err.Corrupt) } }
+        if kind != files.Kind.File { size = 0 }
+        if !how.allow(a.all.len, bytes, size) { return err(format.Err.TooLarge) }
+        bytes += size
+        a.put(files.Entry { name, kind, size, modified: m.time, to }, own)
+    }
+    return ok()
+}
+
+// ---------------------------------------------------------------------------
+// ARJ
+
+// A header without what is around it, and where it ends; empty at the end of the archive.
+fn arj_head(data: []u8, i: *i64) -> []u8 ! format.Err {
+    let at = i.*
+    if data.len - at < 4 { return err(format.Err.Truncated) }
+    let n = two(^data[at + 2])
+    if data[at] != 0x60 || data[at + 1] != 0xea || n > 2600 { return err(format.Err.Corrupt) }
+    if n == 0 {
+        i.* = at + 4
+        return ok(data[0..0])
+    }
+    if data.len - at < n + 10 { return err(format.Err.Truncated) }
+    let h = data[at + 4..at + 4 + n]
+    if hash.crc32(h) as i64 != four(^data[at + 4 + n]) { return err(format.Err.Mismatch) }
+    if n < 32 || h[0] < 30 || h[0] as i64 > n - 2 { return err(format.Err.Corrupt) }
+    // More of them may follow, which nobody has written yet.
+    var k = at + 8 + n
+    loop two(^data[k]) != 0 {
+        k += two(^data[k]) + 6
+        if k > data.len - 2 { return err(format.Err.Truncated) }
+    }
+    i.* = k + 2
+    return ok(h)
+}
+fn Archive.arj(a: *Archive, data: []u8, how: files.Reading) -> void ! format.Err {
+    var (i, bytes) = (0, 0)
+    // The first is of the archive itself.
+    let _ = try arj_head(data, &i)
+    loop {
+        let h = try arj_head(data, &i)
+        if h.len == 0 { return ok() }
+        let (flags, method, type_of) = (h[4], h[5], h[6])
+        let (packed, size) = (four(^h[12]), four(^h[16]))
+        if packed > data.len - i { return err(format.Err.Truncated) }
+        let own_data = data[i..i + packed]
+        i += packed
+        // The name of the disc is no file.
+        if type_of == 4 { continue }
+        var end = h[0] as i64
+        loop end < h.len && h[end] != 0 { end += 1 }
+        let name = files.name_of(h[h[0] as i64..end], true, &a.texts)
+        if name == null { return err(format.Err.Corrupt) }
+        let kind = if type_of == 3 { files.Kind.Folder } else { files.Kind.File }
+        if name == "" { if kind == files.Kind.Folder { continue } else { return err(format.Err.Corrupt) } }
+        // 4 and 8: it goes on in the next of several, or began in the one before.
+        var way = match method { 0 => Way.Stored 1 | 2 | 3 => Way.Codes 4 => Way.Fastest _ => Way.Unknown }
+        if (flags & 12) != 0 { way = Way.Unknown }
+        let locked = (flags & 1) != 0
+        if locked { way = Way.Locked }
+        let its = if kind == files.Kind.File { size } else { 0 }
+        if !how.allow(a.all.len, bytes, its) { return err(format.Err.TooLarge) }
+        bytes += its
+        let time = files.dos_time(two(^h[8]), two(^h[10]))
+        let own = Own { way, fars: 17, wide: 5, arj: true, data: own_data, sum: four(^h[20]) as u64 }
+        a.put(files.Entry { name, kind, size: its, modified: time, locked }, own)
+    }
+}
+
+/// The archive in `data`, which has to stay where it is. `TooLarge` if it says that it has more than what `how` allows.
+up fn open(data: []u8, how: files.Reading, alloc: mem.Allocator) -> Archive ! format.Err {
+    let arj = data.len >= 4 && data[0] == 0x60 && data[1] == 0xea
+    if !arj {
+        let lha = data.len >= 24 && data[2] == '-' && (data[3] == 'l' || data[3] == 'p') && data[6] == '-' && data[20] <= 3
+        if !lha { return err(format.Err.NotThis) }
+    }
+    var a = Archive {
+        all: vec.Vec.new[files.Entry](alloc),
+        own: vec.Vec.new[Own](alloc),
+        index: files.Index.new(alloc),
+        texts: mem.Arena.new(alloc),
+        alloc,
+    }
+    errdefer a.free()
+    if arj { try a.arj(data, how) } else { try a.lha(data, how) }
+    return ok(a)
+}
+
+// ---------------------------------------------------------------------------
+
+test use std.fmt
+test use std.testing
+
+test fn sample(alloc: mem.Allocator) -> []u8 {
+    var out = vec.Vec.new[u8](alloc)
+    out.extend("      ")
+    loop i in 0..24 {
+        let line = fmt.format(alloc, "line {} of a text that repeats itself; ", i * 7919 % 1000)
+        out.extend(^line[..])
+    }
+    return out.ptr[0..out.len]
+}
+
+// The same three things in each: `empty`, a folder, `few` as it is, and `sub/text`. By packers of our own
+// (`tests/measure/old_archives.py`), which 7-Zip reads but for `lh1`.
+test let LH5: [217]u8 = [
+    0x19, 0x5e, 0x2d, 0x6c, 0x68, 0x30, 0x2d, 0x03, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x60, 0xe9, 0x58, 0x20, 0x00, 0x03,
+    0x66, 0x65, 0x77, 0x8b, 0x69, 0x66, 0x65, 0x77, 0x1c, 0xe4, 0x2d, 0x6c, 0x68, 0x64, 0x2d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x60, 0xe9, 0x58, 0x20, 0x00, 0x06, 0x65, 0x6d, 0x70, 0x74, 0x79, 0x5c, 0x00, 0x00, 0x1e, 0xeb, 0x2d, 0x6c, 0x68, 0x35,
+    0x2d, 0x7c, 0x00, 0x00, 0x00, 0xc3, 0x03, 0x00, 0x00, 0x00, 0x60, 0xe9, 0x58, 0x20, 0x00, 0x08, 0x73, 0x75, 0x62, 0x5c, 0x74, 0x65,
+    0x78, 0x74, 0xca, 0x48, 0x00, 0x72, 0x53, 0x8e, 0x8d, 0xb5, 0x25, 0x60, 0xc9, 0xd9, 0x65, 0x96, 0xd9, 0x62, 0x18, 0x46, 0xf0, 0x4c,
+    0x8c, 0x96, 0x40, 0x23, 0x4e, 0x01, 0x9d, 0xb3, 0x03, 0x1c, 0x13, 0xf5, 0x00, 0x80, 0x08, 0x03, 0xd4, 0xe3, 0x7f, 0x4e, 0x54, 0x2f,
+    0x7b, 0x16, 0x8a, 0x1f, 0xf4, 0x14, 0x79, 0xd4, 0x17, 0xd7, 0xf8, 0xfa, 0x8e, 0x4b, 0x78, 0xe5, 0xf8, 0xdb, 0xc7, 0x59, 0x58, 0xda,
+    0x73, 0xe5, 0x33, 0x39, 0xd6, 0xeb, 0x39, 0xf0, 0xb8, 0x9c, 0xf7, 0x6b, 0x8c, 0xe7, 0x69, 0xcf, 0x64, 0x49, 0xce, 0x97, 0xac, 0xe7,
+    0xaa, 0x9c, 0xe7, 0x36, 0x08, 0xf3, 0xa0, 0x47, 0xd4, 0x23, 0x9a, 0xc1, 0x1d, 0x9c, 0x04, 0x72, 0xe4, 0x23, 0x96, 0x81, 0x1d, 0x8a,
+    0x84, 0x75, 0xec, 0x11, 0xd6, 0xc0, 0x47, 0x26, 0x42, 0x3a, 0xad, 0xda, 0x38, 0xc2, 0x3c, 0xd3, 0xfa, 0x3c, 0x00,
+]
+test let LH1: [266]u8 = [
+    0x1c, 0xba, 0x2d, 0x6c, 0x68, 0x30, 0x2d, 0x0a, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x60, 0xe9, 0x58, 0x20, 0x01, 0x03,
+    0x66, 0x65, 0x77, 0x8b, 0x69, 0x4d, 0x07, 0x00, 0x54, 0x40, 0x26, 0x8d, 0x66, 0x00, 0x00, 0x66, 0x65, 0x77, 0x19, 0xba, 0x2d, 0x6c,
+    0x68, 0x64, 0x2d, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x60, 0xe9, 0x58, 0x20, 0x01, 0x00, 0x00, 0x00, 0x4d, 0x09,
+    0x00, 0x02, 0x65, 0x6d, 0x70, 0x74, 0x79, 0xff, 0x07, 0x00, 0x54, 0x40, 0x26, 0x8d, 0x66, 0x00, 0x00, 0x1d, 0xad, 0x2d, 0x6c, 0x68,
+    0x31, 0x2d, 0x97, 0x00, 0x00, 0x00, 0xc3, 0x03, 0x00, 0x00, 0x00, 0x60, 0xe9, 0x58, 0x20, 0x01, 0x04, 0x74, 0x65, 0x78, 0x74, 0xca,
+    0x48, 0x4d, 0x07, 0x00, 0x02, 0x73, 0x75, 0x62, 0xff, 0x07, 0x00, 0x54, 0x40, 0x26, 0x8d, 0x66, 0x00, 0x00, 0x8f, 0x01, 0x7e, 0x3e,
+    0xbf, 0xaf, 0x8e, 0xb3, 0x79, 0x81, 0xfb, 0xf9, 0x5e, 0xf6, 0xde, 0x00, 0xc1, 0x04, 0xb9, 0xb2, 0xd7, 0xd2, 0xea, 0xdd, 0x9f, 0xea,
+    0xff, 0xca, 0xf5, 0xaa, 0xff, 0xd7, 0x87, 0x4d, 0x55, 0x18, 0x97, 0x7c, 0x7c, 0x51, 0x2f, 0x17, 0x7b, 0x51, 0x82, 0x13, 0xf1, 0x37,
+    0xf4, 0xb4, 0xc2, 0x7e, 0x1f, 0x06, 0x7e, 0x30, 0x9f, 0x85, 0x12, 0x1e, 0x80, 0x9e, 0x8a, 0x4b, 0xfe, 0x18, 0x9e, 0x9f, 0x80, 0xf8,
+    0x9d, 0xee, 0x91, 0xdb, 0xe2, 0x79, 0x33, 0x77, 0xd1, 0x89, 0xe5, 0x27, 0xc0, 0x90, 0x4f, 0x16, 0x74, 0xc3, 0x0f, 0x66, 0xfd, 0xbb,
+    0x0f, 0x75, 0x19, 0x87, 0x30, 0xf1, 0x66, 0x1c, 0xed, 0xe3, 0x2c, 0x39, 0x88, 0x6f, 0xb0, 0xe6, 0x1b, 0x40, 0xc3, 0xa1, 0x45, 0x43,
+    0x0e, 0x5e, 0x22, 0x58, 0x72, 0x09, 0x29, 0x87, 0x20, 0x82, 0x98, 0x72, 0x0a, 0x6f, 0xd8, 0x72, 0x8d, 0x61, 0xec, 0xa5, 0xbe, 0x61,
+    0xe0, 0x00,
+]
+test let LH7: [274]u8 = [
+    0x2c, 0x00, 0x2d, 0x6c, 0x68, 0x30, 0x2d, 0x03, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x40, 0x26, 0x8d, 0x66, 0x20, 0x02, 0x8b,
+    0x69, 0x55, 0x05, 0x00, 0x00, 0x8e, 0xf4, 0x06, 0x00, 0x01, 0x66, 0x65, 0x77, 0x07, 0x00, 0x54, 0x40, 0x26, 0x8d, 0x66, 0x00, 0x00,
+    0x66, 0x65, 0x77, 0x32, 0x00, 0x2d, 0x6c, 0x68, 0x64, 0x2d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x26, 0x8d, 0x66,
+    0x20, 0x02, 0x00, 0x00, 0x55, 0x05, 0x00, 0x00, 0xbc, 0x2f, 0x03, 0x00, 0x01, 0x09, 0x00, 0x02, 0x65, 0x6d, 0x70, 0x74, 0x79, 0xff,
+    0x07, 0x00, 0x54, 0x40, 0x26, 0x8d, 0x66, 0x00, 0x00, 0x34, 0x00, 0x2d, 0x6c, 0x68, 0x37, 0x2d, 0x7c, 0x00, 0x00, 0x00, 0xc3, 0x03,
+    0x00, 0x00, 0x40, 0x26, 0x8d, 0x66, 0x20, 0x02, 0xca, 0x48, 0x55, 0x05, 0x00, 0x00, 0x73, 0x90, 0x07, 0x00, 0x01, 0x74, 0x65, 0x78,
+    0x74, 0x07, 0x00, 0x02, 0x73, 0x75, 0x62, 0xff, 0x07, 0x00, 0x54, 0x40, 0x26, 0x8d, 0x66, 0x00, 0x00, 0x00, 0x72, 0x53, 0x8e, 0x8d,
+    0xb5, 0x25, 0x60, 0xc9, 0xd9, 0x65, 0x96, 0xd9, 0x62, 0x18, 0x46, 0xf0, 0x4c, 0x8c, 0x96, 0x40, 0x23, 0x4e, 0x01, 0x9d, 0xb3, 0x03,
+    0x1c, 0x13, 0xf2, 0x80, 0x40, 0x04, 0x01, 0xea, 0x71, 0xbf, 0xa7, 0x2a, 0x17, 0xbd, 0x8b, 0x45, 0x0f, 0xfa, 0x0a, 0x3c, 0xea, 0x0b,
+    0xeb, 0xfc, 0x7d, 0x47, 0x25, 0xbc, 0x72, 0xfc, 0x6d, 0xe3, 0xac, 0xac, 0x6d, 0x39, 0xf2, 0x99, 0x9c, 0xeb, 0x75, 0x9c, 0xf8, 0x5c,
+    0x4e, 0x7b, 0xb5, 0xc6, 0x73, 0xb4, 0xe7, 0xb2, 0x24, 0xe7, 0x4b, 0xd6, 0x73, 0xd5, 0x4e, 0x73, 0x9b, 0x04, 0x79, 0xd0, 0x23, 0xea,
+    0x11, 0xcd, 0x60, 0x8e, 0xce, 0x02, 0x39, 0x72, 0x11, 0xcb, 0x40, 0x8e, 0xc5, 0x42, 0x3a, 0xf6, 0x08, 0xeb, 0x60, 0x23, 0x93, 0x21,
+    0x1d, 0x56, 0xed, 0x1c, 0x61, 0x1e, 0x69, 0xfd, 0x1e, 0x00,
+]
+test let ARJ1: [324]u8 = [
+    0x60, 0xea, 0x28, 0x00, 0x1e, 0x0b, 0x01, 0x00, 0x10, 0x00, 0x02, 0x00, 0x00, 0x60, 0xe9, 0x58, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x74, 0x65, 0x73, 0x74, 0x2e, 0x61, 0x72, 0x6a, 0x00, 0x00,
+    0xc7, 0x82, 0x79, 0x44, 0x00, 0x00, 0x60, 0xea, 0x23, 0x00, 0x1e, 0x0b, 0x01, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x60, 0xe9, 0x58,
+    0x03, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0xfd, 0x15, 0xf0, 0x65, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x66, 0x65, 0x77, 0x00,
+    0x00, 0x66, 0xae, 0x38, 0x05, 0x00, 0x00, 0x66, 0x65, 0x77, 0x60, 0xea, 0x25, 0x00, 0x1e, 0x0b, 0x01, 0x00, 0x10, 0x00, 0x03, 0x00,
+    0x00, 0x60, 0xe9, 0x58, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00,
+    0x65, 0x6d, 0x70, 0x74, 0x79, 0x00, 0x00, 0x6c, 0xf6, 0x70, 0xde, 0x00, 0x00, 0x60, 0xea, 0x28, 0x00, 0x1e, 0x0b, 0x01, 0x00, 0x10,
+    0x01, 0x00, 0x00, 0x00, 0x60, 0xe9, 0x58, 0x7d, 0x00, 0x00, 0x00, 0xc3, 0x03, 0x00, 0x00, 0xaf, 0x87, 0xb0, 0xfb, 0x00, 0x00, 0x20,
+    0x00, 0x00, 0x00, 0x73, 0x75, 0x62, 0x2f, 0x74, 0x65, 0x78, 0x74, 0x00, 0x00, 0x92, 0x6a, 0xe1, 0x58, 0x00, 0x00, 0x00, 0x73, 0x53,
+    0x8e, 0x8d, 0xb5, 0x25, 0x60, 0xc9, 0xd9, 0x65, 0x96, 0xd9, 0x62, 0x18, 0x46, 0xf0, 0x4c, 0x8c, 0x96, 0x40, 0x23, 0x4e, 0x01, 0x9d,
+    0x41, 0x81, 0x8e, 0x09, 0xf9, 0x48, 0x00, 0x02, 0x00, 0x97, 0xdb, 0x8d, 0xfc, 0x39, 0x50, 0xbc, 0xec, 0x5a, 0x28, 0x7f, 0x90, 0x51,
+    0xdf, 0x50, 0x5e, 0xdf, 0xd3, 0xea, 0x39, 0x2d, 0xe3, 0x97, 0xe3, 0x6e, 0xdf, 0xb2, 0xb1, 0xb4, 0xe7, 0xca, 0x66, 0x73, 0xad, 0xd6,
+    0x73, 0xe1, 0x71, 0x39, 0xee, 0xd7, 0x19, 0xce, 0xd3, 0x9e, 0xc8, 0x93, 0x9d, 0x2f, 0x59, 0xcf, 0x55, 0x39, 0xce, 0x6c, 0x11, 0xe7,
+    0x40, 0x8f, 0xa8, 0x47, 0x35, 0x82, 0x3b, 0x38, 0x08, 0xe5, 0xc8, 0x47, 0x2d, 0x02, 0x3b, 0x15, 0x08, 0xeb, 0xd8, 0x23, 0xad, 0x80,
+    0x8e, 0x4c, 0x84, 0x75, 0x5b, 0xa4, 0x71, 0x84, 0x79, 0xa7, 0xf4, 0x78, 0x60, 0xea, 0x00, 0x00,
+]
+test let ARJ4: [365]u8 = [
+    0x60, 0xea, 0x28, 0x00, 0x1e, 0x0b, 0x01, 0x00, 0x10, 0x00, 0x02, 0x00, 0x00, 0x60, 0xe9, 0x58, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x74, 0x65, 0x73, 0x74, 0x2e, 0x61, 0x72, 0x6a, 0x00, 0x00,
+    0xc7, 0x82, 0x79, 0x44, 0x00, 0x00, 0x60, 0xea, 0x23, 0x00, 0x1e, 0x0b, 0x01, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x60, 0xe9, 0x58,
+    0x03, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0xfd, 0x15, 0xf0, 0x65, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x66, 0x65, 0x77, 0x00,
+    0x00, 0x66, 0xae, 0x38, 0x05, 0x00, 0x00, 0x66, 0x65, 0x77, 0x60, 0xea, 0x25, 0x00, 0x1e, 0x0b, 0x01, 0x00, 0x10, 0x00, 0x03, 0x00,
+    0x00, 0x60, 0xe9, 0x58, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00,
+    0x65, 0x6d, 0x70, 0x74, 0x79, 0x00, 0x00, 0x6c, 0xf6, 0x70, 0xde, 0x00, 0x00, 0x60, 0xea, 0x28, 0x00, 0x1e, 0x0b, 0x01, 0x00, 0x10,
+    0x04, 0x00, 0x00, 0x00, 0x60, 0xe9, 0x58, 0xa6, 0x00, 0x00, 0x00, 0xc3, 0x03, 0x00, 0x00, 0xaf, 0x87, 0xb0, 0xfb, 0x00, 0x00, 0x20,
+    0x00, 0x00, 0x00, 0x73, 0x75, 0x62, 0x2f, 0x74, 0x65, 0x78, 0x74, 0x00, 0x00, 0x27, 0xd9, 0x4a, 0xbc, 0x00, 0x00, 0x10, 0x60, 0x00,
+    0x36, 0x1a, 0x4d, 0xc6, 0x51, 0x00, 0xc0, 0x40, 0x6f, 0x33, 0x08, 0x0c, 0x22, 0x03, 0xa1, 0x94, 0xf0, 0x74, 0x10, 0x1d, 0x0d, 0x06,
+    0x13, 0xa0, 0x80, 0xe4, 0x65, 0x38, 0x19, 0x4c, 0x27, 0x43, 0x98, 0x80, 0xd2, 0x74, 0x39, 0x99, 0x4d, 0x86, 0x61, 0xde, 0x42, 0x51,
+    0xc8, 0xc4, 0x73, 0xf1, 0x02, 0x71, 0xc0, 0xcc, 0x71, 0xf1, 0x02, 0x71, 0xb8, 0xd4, 0x6f, 0xf1, 0x02, 0x71, 0xb0, 0xdc, 0x6d, 0xf1,
+    0x02, 0x71, 0xa8, 0xe4, 0x6b, 0xf1, 0x42, 0x71, 0x88, 0xd3, 0xe2, 0x04, 0xe3, 0x41, 0x98, 0xcf, 0xe2, 0x04, 0xe3, 0x31, 0xa8, 0xcb,
+    0xe2, 0x04, 0xe3, 0x21, 0xb8, 0xc7, 0xe2, 0x04, 0xe3, 0x11, 0xcf, 0xc5, 0x63, 0xc6, 0x23, 0x0f, 0x8a, 0xc7, 0x8c, 0xbe, 0x2b, 0x1c,
+    0x39, 0x1a, 0x7c, 0x56, 0x38, 0x70, 0x36, 0xf8, 0xac, 0x70, 0xdc, 0x71, 0xf1, 0x58, 0xe1, 0xb8, 0xc3, 0xe2, 0xb1, 0xc3, 0x61, 0x97,
+    0xc5, 0x63, 0x86, 0xa3, 0x4f, 0x8a, 0xc7, 0x0d, 0x06, 0xdf, 0x15, 0x8e, 0x19, 0x8e, 0x3e, 0x2b, 0x1c, 0x32, 0x1c, 0xfc, 0x66, 0x38,
+    0x63, 0xf1, 0x58, 0xf1, 0x88, 0xcf, 0xe0, 0x31, 0xe0, 0x60, 0xea, 0x00, 0x00,
+]
+
+test "each way of packing" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    let text = sample(&arena)
+    loop all in [LH5[..], LH1[..], LH7[..], ARJ1[..], ARJ4[..]][..] {
+        var a = try open(all, files.Reading { }, &testing.alloc)
+        defer a.free()
+        assert(a.entries().len == 3)
+        let folder = a.find("empty")
+        assert(folder != null && folder.kind == files.Kind.Folder)
+        let few = a.find("few")
+        assert(few != null && few.size == 3 && few.packed == 3)
+        let e = a.find("sub/text")
+        assert(e != null && e.size == text.len && e.packed < 400)
+        // Noon, by the clock there or in UTC.
+        let t = e.modified
+        assert(t != null && t.to_unix_secs() == 1720526400)
+        var b = try a.read(e, &testing.alloc)
+        defer b.free()
+        assert((b.slice() as str) == (text as str))
+        // In pieces, which cut repeats.
+        var r = try a.reader(e, &testing.alloc)
+        defer r.free()
+        var piece: [7]u8 = [0; 7]
+        var at = 0
+        loop {
+            let n = try r.read_some(piece[..])
+            if n == 0 { break }
+            assert((piece[0..n] as str) == (text[at..at + n] as str))
+            at += n
+        }
+        assert(at == text.len && r.why() == null)
+    }
+}
+
+test "what is damaged is refused" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    let text = sample(&arena)
+    loop all in [LH5[..], LH1[..], LH7[..], ARJ1[..], ARJ4[..]][..] {
+        var d = vec.Vec.new[u8](&testing.alloc)
+        defer d.free()
+        d.extend(all)
+        loop i in 0..d.len {
+            let had = d.ptr[i]
+            loop by in [0x01 as u8, 0x10, 0xff][..] {
+                d.ptr[i] = had ^ by
+                var a = open(d.slice(), files.Reading { }, &testing.alloc) catch { continue }
+                defer a.free()
+                loop e in a.entries() {
+                    var b = a.read(e, &testing.alloc) catch { continue }
+                    defer b.free()
+                    // A name, a time or a kind may be another; bytes may not, but for a sum of 16 bits, which these do not
+                    // deceive.
+                    assert(b.len == 0 || (b.slice() as str) == "few" || (b.slice() as str) == (text as str))
+                }
+            }
+            d.ptr[i] = had
+            var a = open(d.slice()[0..i], files.Reading { }, &testing.alloc) catch { continue }
+            a.free()
+        }
+    }
+}
+
+test "repeats that begin in front of all, and go on in the next piece" {
+    let o = Own { way: Way.Unknown, data: "", sum: 0 }
+    let f = mem.create[Flow](&testing.alloc)
+    f.* = Flow { own: o, z: bits.High.new(""), w: try stream.Window.new(16, 64, &testing.alloc), left: 0, main: [0; 6144], fars: [0; 1024], tree: Tree { count: [0; 628], child: [0; 627], parent: [0; 941] }, alloc: &testing.alloc }
+    defer f.free()
+    var b: [16]u8 = ['x'; 16]
+    b[4] = 'a'
+    b[5] = 'b'
+    // The file began at 4, and two bytes of it are there.
+    assert((try f.odd(^b[0], 6, 4, 10, 3, 9)) == 10 && (b[4..11] as str) == "ab ab x" && f.len == 5)
+    assert((try f.odd(^b[0], 10, 4, 16, f.far, f.len)) == 15 && (b[4..] as str) == "ab ab ab abx" && f.len == 0)
+    f.own.arj = true
+    // ARJ has nothing there.
+    let none = f.odd(^b[0], 6, 4, 10, 3, 9) catch { 0 }
+    assert(none == 0)
+}

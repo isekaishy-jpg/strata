@@ -25,7 +25,7 @@ fn generate_markdown_here(
 ) -> Result<String, Diagnostic> {
     let tokens = Lexer::new(src, 0, file_name).tokenize()?;
     let module = Parser::new(tokens, file_name).parse_module()?;
-    let lines: Vec<&str> = src.lines().collect();
+    let lines = lines_of(src);
 
     let mut out = String::new();
     out.push_str(&format!("# Module `{module_name}`\n\n"));
@@ -99,11 +99,8 @@ fn generate_markdown_here(
                     TypeDefBody::Interface(methods) => {
                         out.push_str(&format!("{vis_kw}type {name}{tparams} = interface {{\n"));
                         for m in methods {
-                            let ps: Vec<String> = m
-                                .params
-                                .iter()
-                                .map(|p| format!("{}: {}", p.name, format_type_expr(&p.ty)))
-                                .collect();
+                            let written = m.params.iter().map(|p| format!("{}: {}", p.name, format_type_expr(&p.ty)));
+                            let ps: Vec<String> = m.names_self.then(|| "self".to_string()).into_iter().chain(written).collect();
                             let ret_s = match &m.ret {
                                 Some(rt) => format!(" -> {}", format_type_expr(rt)),
                                 None => String::new(),
@@ -280,6 +277,11 @@ fn generate_markdown_here(
     Ok(out)
 }
 
+/// The lines of `src`, without the mark some editors put before the first.
+fn lines_of(src: &str) -> Vec<&str> {
+    src.strip_prefix('\u{feff}').unwrap_or(src).lines().collect()
+}
+
 fn extract_module_docs(lines: &[&str]) -> String {
     let mut doc_lines = Vec::new();
     for line in lines {
@@ -364,8 +366,8 @@ pub fn module_index(dir: &std::path::Path) -> Result<String, String> {
     files.sort();
     let mut out = String::new();
     for path in files {
-        let src = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let lines: Vec<&str> = src.lines().collect();
+        let src = crate::locate::read_text(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let lines = lines_of(&src);
         let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
         let summary = first_sentence(&extract_module_docs(&lines));
         if summary.is_empty() {
@@ -420,6 +422,14 @@ mod index_tests {
         assert_eq!(first_sentence("Two lines\njoined. Then more"), "Two lines joined.");
         assert_eq!(first_sentence("No stop at all\n\nSecond paragraph."), "No stop at all");
         assert_eq!(first_sentence("Version 1.5 is out."), "Version 1.5 is out.");
+    }
+
+    /// BUG 737: the first line's comment was not known for one after a byte-order mark.
+    #[test]
+    fn a_byte_order_mark_hides_no_comment() {
+        let told = generate_markdown("\u{feff}//! What it is for.\n\nup fn f() {}\n", "m.str", "m", false).unwrap();
+        assert!(told.contains("# Module `m`\n\nWhat it is for.\n"), "{told}");
+        assert!(generate_markdown("\u{feff}/// What it does.\nup fn f() {}\n", "m.str", "m", false).unwrap().contains("What it does."));
     }
 
     #[test]

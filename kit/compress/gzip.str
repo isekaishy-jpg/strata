@@ -1,263 +1,457 @@
-//! RFC 1952 gzip: an encoder and a validated decoder, of DEFLATE stored blocks or of any
-//! blocks (`kit.compress.deflate`), with the IEEE 802.3 CRC-32 (`std.hash.crc32_bytes`).
+//! gzip (RFC 1952): files that end in `.gz`, and what most servers send.
+//!
+//!     let small = gzip.compress(data, gzip.Settings { }, alloc)
+//!     var back = try gzip.decompress(small, 64 << 20, alloc)       // at most 64 MB
+//!     var r = try gzip.Reader.new(&file, gzip.Reading { }, alloc)  // a part at a time, an io.Reader itself
+//!     var w = gzip.Writer.new(&file, gzip.Settings { }, alloc)     // an io.Writer itself
+//!     let was = try gzip.about(small)                              // the name and time it had, if it says
+//!
+//! A file may be several of them one after another, as programs that pack with many threads write it, and logs that are added
+//! to: all are read, and noughts after the last are passed over. Anything else there is `Corrupt`.
 
-use std.bin
 use std.hash
-use std.vec
-use kit.compress.deflate
+use std.io
 use std.mem
-test use std.testing
+use std.vec
+use kit.compress.base.side
+use kit.compress.deflate
+use kit.compress.format
 
-up type GzipErr =
-    | InvalidHeader
-    | UnsupportedMethod
-    | InvalidBlock
-    | CrcMismatch
-    | SizeMismatch
-    | Truncated
-
-fn rd_u16_le(b: []u8, off: i64) -> u16 {
-    return (b[off] as u16) | ((b[off + 1] as u16) << 8)
+/// What stands in front of the data. The texts are the bytes as they are in it: by the standard Latin-1, mostly UTF-8.
+up type About = {
+    /// The file's name, or empty.
+    name: str,
+    comment: str,
+    /// When it was last changed, in seconds since 1970; 0 if it does not say.
+    time: i64,
+    /// Fields of programs that have some, as they stand in it.
+    extra: []u8,
 }
 
-fn rd_u32_le(b: []u8, off: i64) -> u32 {
-    let b0 = b[off] as u32
-    let b1 = (b[off + 1] as u32) << 8
-    let b2 = (b[off + 2] as u32) << 16
-    let b3 = (b[off + 3] as u32) << 24
-    return b0 | b1 | b2 | b3
+type Head = { about: About, len: i64 }
+
+fn low_first(b: []u8) -> u32 { return (b.ptr as ^u32)[0] }
+fn pair(b: []u8) -> i64 { return b[0] as i64 | (b[1] as i64) << 8 }
+
+// Where the nought is that ends a text from `at` on.
+fn text_end(b: []u8, at: i64) -> i64 ! format.Err {
+    loop i in at..b.len { if b[i] == 0 { return ok(i) } }
+    return err(format.Err.Truncated)
 }
 
-/// Encode `data` as a valid RFC 1952 Gzip stream using RFC 1951 DEFLATE stored blocks.
-/// Handles empty inputs and payloads larger than 65,535 bytes cleanly.
-up fn wrap_stored(data: []u8, alloc: mem.Allocator) -> vec.Vec[u8] {
-    var w = bin.Writer.new(alloc, data.len + 32)
-    // RFC 1952 10-byte header: ID1=0x1f, ID2=0x8b, CM=8 (deflate), FLG=0, MTIME=0, XFL=0, OS=0x0b (NTFS)
-    w.write_u8(0x1f)
-    w.write_u8(0x8b)
-    w.write_u8(8)
-    w.write_u8(0)
-    w.write_u32_le(0)
-    w.write_u8(0)
-    w.write_u8(0x0b)
-
-    if data.len == 0 {
-        w.write_u8(0x01) // BFINAL=1, BTYPE=00
-        w.write_u16_le(0)
-        w.write_u16_le(0xffff)
-    } else {
-        var pos: i64 = 0
-        loop pos < data.len {
-            var chunk = data.len - pos
-            if chunk > 65535 {
-                chunk = 65535
-            }
-            let is_final = (pos + chunk) >= data.len
-            w.write_u8(if is_final { 1 } else { 0 })
-            let len16 = chunk as u16
-            let nlen16 = (~len16) & 0xffff
-            w.write_u16_le(len16)
-            w.write_u16_le(nlen16)
-            w.write_bytes(data[pos..(pos + chunk)])
-            pos += chunk
-        }
+fn head(b: []u8) -> Head ! format.Err {
+    loop i in 0..if b.len < 2 { b.len } else { 2 } { if b[i] != (if i == 0 { 0x1f } else { 0x8b }) { return err(format.Err.NotThis) } }
+    if b.len < 10 { return err(format.Err.Truncated) }
+    if b[2] != 8 || (b[3] & 0xE0) != 0 { return err(format.Err.Unsupported) }
+    var h = Head { about: About { name: "", comment: "", time: low_first(b[4..8]) as i64, extra: "" }, len: 10 }
+    if (b[3] & 4) != 0 {
+        if b.len < 12 || b.len < 12 + pair(b[10..12]) { return err(format.Err.Truncated) }
+        h.len = 12 + pair(b[10..12])
+        h.about.extra = b[12..h.len]
     }
-
-    // RFC 1952 8-byte trailer: CRC32 (LE) + ISIZE (LE)
-    let crc = hash.crc32(data)
-    w.write_u32_le(crc)
-    w.write_u32_le((data.len as u32))
-    return w.buf
+    if (b[3] & 8) != 0 {
+        let end = try text_end(b, h.len)
+        h.about.name = b[h.len..end] as str
+        h.len = end + 1
+    }
+    if (b[3] & 16) != 0 {
+        let end = try text_end(b, h.len)
+        h.about.comment = b[h.len..end] as str
+        h.len = end + 1
+    }
+    if (b[3] & 2) != 0 {
+        if b.len < h.len + 2 { return err(format.Err.Truncated) }
+        if pair(b[h.len..h.len + 2]) != (hash.crc32(b[0..h.len]) & 0xffff) as i64 { return err(format.Err.Mismatch) }
+        h.len += 2
+    }
+    return ok(h)
 }
 
-/// Where the DEFLATE data of the gzip member `gz` starts: after its magic, method, flags and
-/// the optional fields they name.
-fn member_start(gz: []u8) -> i64 ! GzipErr {
-    if gz.len < 18 {
-        return err(GzipErr.Truncated)
-    }
-    if gz[0] != 0x1f || gz[1] != 0x8b {
-        return err(GzipErr.InvalidHeader)
-    }
-    if gz[2] != 8 {
-        return err(GzipErr.UnsupportedMethod)
-    }
-    let flg = gz[3]
-    var pos: i64 = 10
+/// What the first of them in `data` says of itself. The texts are slices of `data`.
+up fn about(data: []u8) -> About ! format.Err { return ok((try head(data)).about) }
 
-    // Optional FEXTRA (bit 2)
-    if (flg & 0x04) != 0 {
-        if pos + 2 > gz.len {
-            return err(GzipErr.Truncated)
-        }
-        let xlen = rd_u16_le(gz, pos) as i64
-        pos += 2 + xlen
-    }
-    // Optional FNAME (bit 3, NUL-terminated)
-    if (flg & 0x08) != 0 {
-        loop pos < gz.len && gz[pos] != 0 {
-            pos += 1
-        }
-        if pos >= gz.len {
-            return err(GzipErr.Truncated)
-        }
-        pos += 1
-    }
-    // Optional FCOMMENT (bit 4, NUL-terminated)
-    if (flg & 0x10) != 0 {
-        loop pos < gz.len && gz[pos] != 0 {
-            pos += 1
-        }
-        if pos >= gz.len {
-            return err(GzipErr.Truncated)
-        }
-        pos += 1
-    }
-    // Optional FHCRC (bit 1, 2 bytes)
-    if (flg & 0x02) != 0 {
-        pos += 2
-    }
-
-    if pos + 8 > gz.len {
-        return err(GzipErr.Truncated)
-    }
-    return ok(pos)
+// The checksum and the size after a member, at `at`.
+fn check(data: []u8, at: i64, sum: u32, size: i64) -> void ! format.Err {
+    if data.len - at < 8 { return err(format.Err.Truncated) }
+    if low_first(data[at..at + 4]) != sum || low_first(data[at + 4..at + 8]) != (size & 0xffffffff) as u32 { return err(format.Err.Mismatch) }
+    return ok()
 }
+// Where the next one begins after `at`, or `data.len` if there is none.
+fn next(data: []u8, at: i64) -> i64 ! format.Err {
+    if at == data.len || data[at] != 0 { return ok(at) }
+    loop b in data[at..] { if b != 0 { return err(format.Err.Corrupt) } }
+    return ok(data.len)
+}
+// The same mistake is another further on: there it began right.
+fn later(e: format.Err) -> format.Err { return if e == format.Err.NotThis { format.Err.Corrupt } else { e } }
 
-/// Decode and validate an RFC 1952 Gzip stream (stored DEFLATE blocks), verifying
-/// magic header, optional header fields, NLEN complement, CRC-32, and ISIZE.
-up fn unwrap_stored(gz: []u8, alloc: mem.Allocator) -> vec.Vec[u8] ! GzipErr {
-    var pos = try member_start(gz)
-
+/// `data` unpacked, at most `most` bytes.
+up fn decompress(data: []u8, most: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
     var out = vec.Vec.new[u8](alloc)
     errdefer out.free()
+    var at = 0
     loop {
-        if pos + 5 > gz.len - 8 {
-            return err(GzipErr.Truncated)
-        }
-        let bhdr = gz[pos]
-        pos += 1
-        let bfinal = bhdr & 1
-        let btype = (bhdr >> 1) & 3
-        if btype != 0 {
-            return err(GzipErr.InvalidBlock)
-        }
-        let blen = rd_u16_le(gz, pos)
-        let bnlen = rd_u16_le(gz, pos + 2)
-        pos += 4
-        if ((blen ^ bnlen) & 0xffff) != 0xffff {
-            return err(GzipErr.InvalidBlock)
-        }
-        let clen = blen as i64
-        if pos + clen > gz.len - 8 {
-            return err(GzipErr.Truncated)
-        }
-        loop i in 0..clen {
-            out.push(gz[pos + i])
-        }
-        pos += clen
-        if bfinal != 0 {
-            break
-        }
+        let h = head(data[at..]) catch |e| { return err(if at == 0 { e } else { later(e) }) }
+        at += h.len
+        let from = out.len
+        at += try deflate.append(data[at..], &out, 0, most - from)
+        try check(data, at, hash.crc32(out.slice()[from..]), out.len - from)
+        at = try next(data, at + 8)
+        if at == data.len { return ok(out) }
     }
-
-    if pos + 8 != gz.len {
-        return err(GzipErr.Truncated)
-    }
-    let expected_crc = rd_u32_le(gz, pos)
-    let expected_size = rd_u32_le(gz, pos + 4)
-    let actual_crc = hash.crc32(out.slice())
-    if actual_crc != expected_crc {
-        return err(GzipErr.CrcMismatch)
-    }
-    if (out.len as u32) != expected_size {
-        return err(GzipErr.SizeMismatch)
-    }
-    return ok(out)
 }
 
-/// Encode `data` as an RFC 1952 gzip stream, its DEFLATE data at `level`, 0 (stored) to 9
-/// (smallest) as in zlib (`kit.compress.deflate`).
-up fn compress(data: []u8, level: i64, alloc: mem.Allocator) -> vec.Vec[u8] {
-    var w = bin.Writer.new(alloc, data.len / 2 + 32)
-    // ID1, ID2, CM = deflate, FLG = 0, MTIME = 0, XFL (2 smallest, 4 fastest), OS = NTFS.
-    w.write_u8(0x1f)
-    w.write_u8(0x8b)
-    w.write_u8(8)
-    w.write_u8(0)
-    w.write_u32_le(0)
-    w.write_u8(if level >= 9 { 2 } else if level == 1 { 4 } else { 0 })
-    w.write_u8(0x0b)
-    var body = deflate.deflate(data, level, alloc)
-    w.write_bytes(body.slice())
-    body.free()
-    w.write_u32_le(hash.crc32(data))
-    w.write_u32_le(data.len as u32)
-    return w.buf
+/// Unpacks `data` to the front of `room` and says how many bytes that was; `TooLarge` if it does not fit. Takes no memory.
+up fn decompress_into(data: []u8, room: []u8) -> i64 ! format.Err {
+    var o = 0
+    var at = 0
+    loop {
+        let h = head(data[at..]) catch |e| { return err(if at == 0 { e } else { later(e) }) }
+        at += h.len
+        let went = try deflate.front_into(data[at..], room[o..])
+        at += went.read
+        try check(data, at, hash.crc32(room[o..o + went.written]), went.written)
+        o += went.written
+        at = try next(data, at + 8)
+        if at == data.len { return ok(o) }
+    }
 }
 
-/// Decode an RFC 1952 gzip member of any DEFLATE blocks, checking its CRC-32 and size.
-up fn decompress(gz: []u8, alloc: mem.Allocator) -> vec.Vec[u8] ! GzipErr {
-    let pos = try member_start(gz)
+/// What a `Reader` is to do.
+up type Reading = {
+    /// How many bytes may come out in all.
+    most: i64 = 1 << 40,
+}
+
+/// Unpacks as it is read: an `io.Reader` over another. Takes 210 KB.
+up type Reader = {
+    d: deflate.Reader,
+    sum: hash.Crc32,
+    size: i64,
+    done: bool,
+    failed: ?format.Err,
+}
+
+// Reads the head of one, which has to fit in the buffer of 64 KB.
+fn take_head(d: *deflate.Reader) -> void ! format.Err {
+    loop {
+        let h = head(d.from.rest()) catch |e| {
+            if e != format.Err.Truncated || d.from.ended { return err(e) }
+            let before = d.from.rest().len
+            try d.from.more()
+            if d.from.rest().len == before && !d.from.ended { return err(format.Err.Unsupported) }
+            continue
+        }
+        d.from.skip(h.len)
+        return ok()
+    }
+}
+
+/// Reads the head of what is in `from`: `NotThis` if it is not gzip's.
+up fn Reader.new(from: io.Reader, how: Reading, alloc: mem.Allocator) -> Reader ! format.Err {
+    var d = try deflate.Reader.new(from, deflate.Reading { most: how.most }, alloc)
+    errdefer d.free()
+    try take_head(&d)
+    return ok(Reader { d, sum: hash.Crc32.new(), size: 0, done: false, failed: null })
+}
+up fn Reader.free(r: *Reader) { r.d.free() }
+
+// After one: its checksum, and the head of another, if there is one.
+fn Reader.end(r: *Reader) -> void ! format.Err {
+    try check(try r.d.from.have(8), 0, r.sum.finish(), r.size)
+    r.d.from.skip(8)
+    var noughts = false
+    loop {
+        let rest = r.d.from.rest()
+        if rest.len == 0 {
+            if r.d.from.ended {
+                r.done = true
+                return ok()
+            }
+            try r.d.from.more()
+            continue
+        }
+        if rest[0] != 0 { break }
+        noughts = true
+        r.d.from.skip(1)
+    }
+    if noughts { return err(format.Err.Corrupt) }
+    take_head(&r.d) catch |e| { return err(later(e)) }
+    r.d.again()
+    r.sum = hash.Crc32.new()
+    r.size = 0
+    return ok()
+}
+/// The next bytes, as many as there are at once and `buf` has room for; 0 at the end, once every checksum was right. After a
+/// failure `why` has it.
+up fn Reader.read_some(r: *Reader, buf: []u8) -> i64 ! io.IoErr {
+    if buf.len == 0 { return ok(0) }
+    if r.failed != null { return err(io.IoErr.Failed) }
+    loop !r.done {
+        let n = r.d.read_some(buf) catch |e| {
+            r.failed = r.d.why()
+            return err(e)
+        }
+        r.sum.update(buf[0..n])
+        r.size += n
+        if n > 0 { return ok(n) }
+        r.end() catch |e| {
+            r.failed = e
+            return err(io.IoErr.Failed)
+        }
+    }
+    return ok(0)
+}
+/// Why reading failed, `null` if it did not.
+up fn Reader.why(r: *Reader) -> ?format.Err { return r.failed }
+
+// ---------------------------------------------------------------------------
+// Writing
+
+/// How hard to try, as in `deflate`, whose efforts these are.
+up let Stored: deflate.Effort = deflate.Stored
+up let Fast: deflate.Effort = deflate.Fast
+up let Usual: deflate.Effort = deflate.Usual
+up let Small: deflate.Effort = deflate.Small
+up let Smallest: deflate.Effort = deflate.Smallest
+
+up type Settings = {
+    effort: deflate.Effort = Usual,
+    /// The file's name, a remark and when it was last changed, in seconds since 1970, if they are to be in it. No text has a
+    /// nought in it.
+    name: str = "",
+    comment: str = "",
+    time: i64 = 0,
+    /// Begins its codes anew after so many bytes, 0 for never, so that `many` have something to share out: text gets larger by
+    /// 2 in 1,000 with 1 MB, by 10 with 128 KB. It is one file all the same, and read as fast as ever.
+    block: i64 = 0,
+    /// Packs the blocks side by side, to the same bytes.
+    many: ?format.Many = null,
+}
+
+fn put32(out: *vec.Vec[u8], x: u32) { loop k in 0..4 { out.push((x >> (8 * k) as u32) as u8) } }
+fn put_text(out: *vec.Vec[u8], s: str) {
+    if s.len == 0 { return }
+    loop b in s { assert(b != 0) }
+    out.extend(^s[..])
+    out.push(0)
+}
+fn put_head(out: *vec.Vec[u8], s: *Settings) {
+    out.extend("\x1f\x8b\x08")
+    out.push((if s.name.len > 0 { 8 } else { 0 }) | (if s.comment.len > 0 { 16 } else { 0 }))
+    put32(out, s.time as u32)
+    // 2 for the smallest and 4 for the fastest; 255 for a system that is not told.
+    out.push(if s.effort.told == 3 { 2 } else if s.effort.told == 0 { 4 } else { 0 })
+    out.push(255)
+    put_text(out, s.name)
+    put_text(out, s.comment)
+}
+fn put_end(out: *vec.Vec[u8], sum: u32, count: i64) {
+    put32(out, sum)
+    put32(out, count as u32)
+}
+
+// How far back deflate can refer: that much of the block before is looked through first.
+let WINDOW = 32768
+type Work = { data: []u8, s: *Settings }
+fn work(i: i64, out: *vec.Vec[u8], ctx: *u8) {
+    let w = ctx as *Work
+    let (from, all) = (i * w.s.block, w.data.len)
+    let to = if all - from > w.s.block { from + w.s.block } else { all }
+    let low = if from > WINDOW { from - WINDOW } else { 0 }
+    var k = deflate.Packing.new(w.s.effort, to - low, out.*, out.alloc)
+    k.add(w.data[low..to], 0, from - low, to - low, to == all)
+    // So that the next one begins at a whole byte.
+    if to < all { k.flush() }
+    out.* = k.out
+    k.free()
+}
+
+/// `data` packed.
+up fn compress(data: []u8, s: Settings, alloc: mem.Allocator) -> vec.Vec[u8] {
     var out = vec.Vec.new[u8](alloc)
-    errdefer out.free()
-    let used = deflate.inflate_into(gz[pos..gz.len], &out) catch |e| {
-        return err(if e == deflate.DeflateErr.Truncated { GzipErr.Truncated } else { GzipErr.InvalidBlock })
+    var how = s
+    put_head(&out, &how)
+    if s.block > 0 && data.len > s.block {
+        var w = Work { data, s: &how }
+        side.join(s.many, (data.len - 1) / s.block + 1, work, &w as *u8, &out)
+    } else {
+        out = deflate.compress_onto(out, data, deflate.Settings { effort: s.effort }, alloc)
     }
-    let at = pos + used
-    if at + 8 != gz.len {
-        return err(GzipErr.Truncated)
-    }
-    if hash.crc32(out.slice()) != rd_u32_le(gz, at) {
-        return err(GzipErr.CrcMismatch)
-    }
-    if (out.len as u32) != rd_u32_le(gz, at + 4) {
-        return err(GzipErr.SizeMismatch)
-    }
-    return ok(out)
+    put_end(&out, hash.crc32(data), data.len)
+    return out
 }
 
-// =================================================================================
-// Tests
-// =================================================================================
+/// Packs what is written to it: an `io.Writer` to another. Holds 300 KB, and what the effort looks things up in.
+/// `Settings.block` and `many` are not used.
+up type Writer = { d: deflate.Writer, sum: hash.Crc32, count: i64 = 0, done: bool = false }
 
-test "gzip" {
-    // 1. Standard string round-trip + RFC 1952 magic header check
-    let msg = "Hello, RFC 1952 Gzip from Strata!"
-    var gz = wrap_stored(^msg[..], &testing.alloc)
-    defer gz.free()
-    assert(gz.ptr[0] == 0x1f && gz.ptr[1] == 0x8b && gz.ptr[2] == 8)
-
-    var out = try unwrap_stored(gz.slice(), &testing.alloc)
-    defer out.free()
-    assert(out.ptr[0..out.len] as str == msg)
-
-    // 2. Empty payload round-trip
-    var gz_empty = wrap_stored("", &testing.alloc)
-    defer gz_empty.free()
-    var out_empty = try unwrap_stored(gz_empty.slice(), &testing.alloc)
-    defer out_empty.free()
-    assert(out_empty.len == 0)
-
-    // 3. Multi-block >65,535-byte payload (70,000 bytes)
-    var big = vec.Vec.new[u8](&testing.alloc)
-    defer big.free()
-    loop i in 0..70000 {
-        big.push(((i * 31) & 0xff) as u8)
+/// Packs to `to`. `finish` has to be called at the end; `free` in any case.
+up fn Writer.new(to: io.Writer, s: Settings, alloc: mem.Allocator) -> Writer {
+    var w = Writer { d: deflate.Writer.new(to, deflate.Settings { effort: s.effort }, alloc), sum: hash.Crc32.new() }
+    put_head(&w.d.k.out, &s)
+    return w
+}
+/// Takes all of `b`, and says how many bytes that was: 0 once writing to the other failed.
+up fn Writer.write_some(w: *Writer, b: []u8) -> i64 {
+    w.sum.update(b)
+    w.count += b.len
+    return w.d.write_some(b)
+}
+/// Sends on all there is so far, so that the other end can read it. Each time costs 5 bytes and more.
+up fn Writer.flush(w: *Writer) { w.d.flush() }
+/// Writes the end. `Failed` if anything did not arrive.
+up fn Writer.finish(w: *Writer) -> void ! format.Err {
+    if !w.done {
+        w.done = true
+        try w.d.finish()
+        put_end(&w.d.k.out, w.sum.finish(), w.count)
+        w.d.to.send(w.d.k.out.slice())
     }
-    var gz_big = wrap_stored(big.slice(), &testing.alloc)
-    defer gz_big.free()
-    var out_big = try unwrap_stored(gz_big.slice(), &testing.alloc)
-    defer out_big.free()
-    assert(out_big.len == 70000)
-    assert(out_big.ptr[0] == big.ptr[0] && out_big.ptr[69999] == big.ptr[69999])
+    return if w.d.to.failed { err(format.Err.Failed) } else { ok() }
+}
+/// Gives its memory back. Without `finish` before it, what was written is refused as `Truncated`.
+up fn Writer.free(w: *Writer) { w.d.free() }
 
-    // 4. Corrupted payload must fail with CrcMismatch
-    gz.ptr[16] ^= 0xff
-    var crc_err = false
-    let _ = unwrap_stored(gz.slice(), &testing.alloc) catch |e| {
-        if e == GzipErr.CrcMismatch { crc_err = true }
-        vec.Vec.new[u8](&testing.alloc)
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use kit.compress.base.prove
+
+// Three, and noughts: the first with a name, a comment, a field, a time and a checksum of its head, the second empty. Its
+// deflate is by zlib.
+test let THREE: [104]u8 = [
+    31, 139, 8, 30, 0, 241, 83, 101, 0, 3, 6, 0, 65, 66, 2, 0, 120, 121, 97, 46, 116, 120,
+    116, 0, 111, 102, 32, 116, 119, 111, 0, 117, 102, 75, 203, 44, 42, 46, 81, 0, 0, 252, 122, 241,
+    28, 6, 0, 0, 0, 31, 139, 8, 0, 0, 0, 0, 0, 0, 3, 3, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 31, 139, 8, 0, 0, 0, 0, 0, 0, 3, 75, 204, 75, 81, 40, 78, 77, 206, 207,
+    75, 1, 0, 25, 122, 207, 213, 10, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+test "one after another are read, and what the first says of itself" {
+    var a = try decompress(THREE[..], 16, &testing.alloc)
+    defer a.free()
+    assert((a.slice() as str) == "first and second")
+    var room: [16]u8 = [0; 16]
+    assert((try decompress_into(THREE[..], room[..])) == 16 && (room[..] as str) == "first and second")
+    let was = try about(THREE[..])
+    assert(was.name == "a.txt" && was.comment == "of two" && was.time == 1700000000 && was.extra.len == 6)
+    loop piece in 1..THREE.len {
+        var from = prove.Pieces { data: THREE[..], piece }
+        var r = try Reader.new(&from, Reading { }, &testing.alloc)
+        defer r.free()
+        var to = prove.Sink { out: vec.Vec.new[u8](&testing.alloc) }
+        defer to.out.free()
+        try prove.pump(&r, &to, 5, &testing.alloc)
+        assert((to.out.slice() as str) == "first and second")
     }
-    assert(crc_err)
+}
+
+test "damage anywhere in several is refused, whole and in parts, for the same reason" {
+    var b = THREE
+    loop i in 0..THREE.len {
+        // What the first says of the program and the level, and the second and third of their times and that, no checksum has.
+        b[i] ^= 0x40
+        var why: ?format.Err = null
+        var x = decompress(b[..], 100, &testing.alloc) catch |e| {
+            why = e
+            vec.Vec.new[u8](&testing.alloc)
+        }
+        defer x.free()
+        if why == null { assert((x.slice() as str) == "first and second") }
+        var also: ?format.Err = null
+        var from = prove.Pieces { data: b[..], piece: 7 }
+        var to = prove.Sink { out: vec.Vec.new[u8](&testing.alloc) }
+        defer to.out.free()
+        let r = Reader.new(&from, Reading { }, &testing.alloc) catch |e| {
+            assert(why != null && why == e)
+            b[i] ^= 0x40
+            continue
+        }
+        var reader = r
+        defer reader.free()
+        prove.pump(&reader, &to, 100, &testing.alloc) catch |e| { also = e }
+        assert((why == null) == (also == null))
+        if why != null && also != null { assert(why == also) }
+        b[i] ^= 0x40
+    }
+}
+
+// As `prove` wants it.
+test type Whole = { s: Settings }
+test fn Whole.compress(w: *Whole, data: []u8, alloc: mem.Allocator) -> vec.Vec[u8] { return compress(data, w.s, alloc) }
+test fn Whole.decompress(w: *Whole, data: []u8, most: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    return decompress(data, most, alloc)
+}
+test fn Whole.pack(w: *Whole, data: []u8, to: io.Writer, piece: i64, alloc: mem.Allocator) -> void ! format.Err {
+    var x = Writer.new(to, w.s, alloc)
+    defer x.free()
+    var at = 0
+    loop at < data.len {
+        let n = if data.len - at < piece { data.len - at } else { piece }
+        if x.write_some(data[at..at + n]) != n { return err(format.Err.Failed) }
+        at += n
+    }
+    return x.finish()
+}
+test fn Whole.unpack(w: *Whole, from: io.Reader, to: io.Writer, piece: i64, alloc: mem.Allocator) -> void ! format.Err {
+    var r = try Reader.new(from, Reading { }, alloc)
+    defer r.free()
+    return prove.pump(&r, to, piece, alloc)
+}
+
+test "it is right whole and in parts" {
+    var w = Whole { s: Settings { effort: Fast } }
+    let wrong = prove.right(&w, prove.Promise { }, &testing.alloc)
+    assert(wrong == null)
+    let cut = prove.streams(&w, &w, &testing.alloc)
+    assert(cut == null)
+}
+
+test "a name, a remark and a time go there and back" {
+    var x = compress("some text", Settings { name: "a.txt", comment: "of none", time: 1700000000 }, &testing.alloc)
+    defer x.free()
+    let was = try about(x.slice())
+    assert(was.name == "a.txt" && was.comment == "of none" && was.time == 1700000000)
+    var y = try decompress(x.slice(), 100, &testing.alloc)
+    defer y.free()
+    assert((y.slice() as str) == "some text")
+}
+
+test "after a flush the other end has all there is, and asks for nothing" {
+    var to = prove.Sink { out: vec.Vec.new[u8](&testing.alloc) }
+    defer to.out.free()
+    var w = Writer.new(&to, Settings { }, &testing.alloc)
+    defer w.free()
+    var all = vec.Vec.new[u8](&testing.alloc)
+    defer all.free()
+    loop part in ["a", "hello, are you there?", "", "yes, I am there, are you there? hello", "x"][..] {
+        all.extend(^part[..])
+        let _ = w.write_some(^part[..])
+        w.flush()
+        var wire = prove.Wire { data: to.out.slice() }
+        var r = try Reader.new(&wire, Reading { }, &testing.alloc)
+        defer r.free()
+        assert(prove.arrives(&r, all.slice()))
+    }
+}
+
+test "in blocks it is one file, and the same with many" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    let a = &testing.alloc
+    loop k, some in prove.samples(200000, &arena)[..] {
+        loop block in [1000, 65536, 199999, 200000][..] {
+            var b = prove.Backwards { }
+            var alone = compress(some.data, Settings { block }, a)
+            defer alone.free()
+            var side_by_side = compress(some.data, Settings { block, many: &b }, a)
+            defer side_by_side.free()
+            assert((alone.slice() as str) == (side_by_side.slice() as str))
+            assert(b.calls == (block < 200000) as i64)
+            var back = try decompress(alone.slice(), some.data.len, a)
+            defer back.free()
+            assert((back.slice() as str) == (some.data as str))
+        }
+    }
 }

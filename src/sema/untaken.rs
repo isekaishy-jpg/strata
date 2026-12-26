@@ -182,12 +182,12 @@ impl Names<'_, '_> {
                 match &**kind {
                     LoopKind::Infinite => {}
                     LoopKind::While(cond) => w.expr(cond)?,
-                    LoopKind::Range { var, start, end } => {
+                    LoopKind::Range { var, start, end, .. } => {
                         w.expr(start)?;
                         w.expr(end)?;
                         w.bind(var);
                     }
-                    LoopKind::Each { index_var, var, iterable } => {
+                    LoopKind::Each { index_var, var, iterable, .. } => {
                         w.expr(iterable)?;
                         index_var.iter().for_each(|i| w.bind(i));
                         w.bind(var);
@@ -312,6 +312,7 @@ impl Names<'_, '_> {
             | ExprKind::Str(_)
             | ExprKind::Char(_)
             | ExprKind::Null
+            | ExprKind::Left
             | ExprKind::Ok(None) => Ok(()),
         }
     }

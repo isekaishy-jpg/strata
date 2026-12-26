@@ -1,0 +1,208 @@
+//! AR, what libraries for linkers are kept in, `.a` and `.lib`, and Debian's packages.
+//!
+//!     var a = try ar.open(bytes, files.Reading { }, alloc)
+//!     defer a.free()
+//!     loop e in a.entries() { link(e.name, a.view(e)) }
+//!
+//! It has no folders. Names are read as GNU, BSD and Windows write them; the lists of symbols, which only linkers need, are
+//! passed over. The same name can come more than once, as in most libraries: `find` gives the last, and `extract` refuses.
+//! `Writer` makes no list of symbols: `ranlib` puts one in.
+
+use std.date
+use std.io
+use std.mem
+use std.vec
+use kit.compress.base.files
+use kit.compress.base.stream
+use kit.compress.format
+
+let MAGIC: str = "!<arch>\n"
+let HEAD = 60
+
+// Digits, then blanks.
+fn number(b: []u8) -> i64 ! format.Err {
+    var (v, i) = (0, 0)
+    loop i < b.len && b[i] >= '0' && b[i] <= '9' {
+        v = v * 10 + (b[i] - '0') as i64
+        i += 1
+    }
+    loop c in b[i..] { if c != ' ' { return err(format.Err.Corrupt) } }
+    return ok(v)
+}
+fn trimmed(b: []u8) -> []u8 {
+    var n = b.len
+    loop n > 0 && (b[n - 1] == ' ' || b[n - 1] == 0) { n -= 1 }
+    return b[0..n]
+}
+
+/// The archive in `data`, which has to stay where it is. `TooLarge` if it says that it has more than what `how` allows.
+up fn open(data: []u8, how: files.Reading, alloc: mem.Allocator) -> files.Plain ! format.Err {
+    if data.len < 8 || (data[0..8] as str) != MAGIC {
+        // One that only names files which lie elsewhere.
+        return err(if data.len >= 8 && (data[0..8] as str) == "!<thin>\n" { format.Err.Unsupported } else { format.Err.NotThis })
+    }
+    var a = files.Plain.new(data, alloc)
+    errdefer a.free()
+    var long: []u8 = ""
+    var (i, bytes) = (8, 0)
+    loop i < data.len {
+        if data.len - i < HEAD { return err(format.Err.Truncated) }
+        let h = data[i..i + HEAD]
+        if h[58] != '`' || h[59] != '\n' { return err(format.Err.Corrupt) }
+        var size = try number(h[48..58])
+        var from = i + HEAD
+        if size > data.len - from { return err(format.Err.Truncated) }
+        i = from + size + (size & 1)
+        var name = trimmed(h[0..16])
+        let word = name as str
+        if word == "//" {
+            long = data[from..from + size]
+            continue
+        }
+        if word == "/" || word == "/SYM64/" || word == "/<ECSYMBOLS>/" || word == "/<HYBRIDMAP>/" { continue }
+        if name.len > 1 && name[0] == '/' && name[1] >= '0' && name[1] <= '9' {
+            // Where it stands in the long ones: up to a line's end for GNU, up to a 0 for Windows.
+            let at = try number(name[1..])
+            if at >= long.len { return err(format.Err.Corrupt) }
+            var end = at
+            loop end < long.len && long[end] != '\n' && long[end] != 0 { end += 1 }
+            name = long[at..end]
+        } else if name.len > 3 && (name[0..3] as str) == "#1/" {
+            // BSD has it in front of the bytes.
+            let n = try number(name[3..])
+            if n > size { return err(format.Err.Corrupt) }
+            name = trimmed(data[from..from + n])
+            from += n
+            size -= n
+        }
+        if name.len > 1 && name[name.len - 1] == '/' { name = name[0..name.len - 1] }
+        if name.len >= 9 && (name[0..9] as str) == "__.SYMDEF" { continue }
+        if !how.allow(a.all.len, bytes, size) { return err(format.Err.TooLarge) }
+        bytes += size
+        let proper = files.name_of(name, true, &a.texts)
+        if proper == null || proper == "" { return err(format.Err.Corrupt) }
+        let secs = number(h[16..28]) catch 0
+        let time: ?date.DateTime = if secs == 0 { null } else { date.from_unix_secs(secs) }
+        let _ = a.put(files.Entry { name: proper, size, packed: size, modified: time }, from)
+    }
+    return ok(a)
+}
+
+/// Makes an archive as it goes, to any `io.Writer`; there is nothing to free. Names of more than 15 letters, or with a blank,
+/// are written as BSD does it, which GNU's programs read and Microsoft's do not.
+up type Writer = { to: stream.Out, failed: ?format.Err = null }
+up fn Writer.new(to: io.Writer) -> Writer {
+    var w = Writer { to: stream.Out { to } }
+    w.to.send(^MAGIC[..])
+    return w
+}
+fn put(to: []u8, v: i64) {
+    var (x, n) = (v, 1)
+    loop x >= 10 {
+        x /= 10
+        n += 1
+    }
+    x = v
+    loop k in 0..n {
+        to[n - 1 - k] = '0' + (x % 10) as u8
+        x /= 10
+    }
+}
+/// A file. Without a time there is none in the archive, so the same files give the same bytes on any day.
+up fn Writer.add(w: *Writer, name: str, data: []u8, modified: ?date.DateTime) {
+    var h: [60]u8 = [' '; 60]
+    let secs = if modified == null { 0 } else { modified.to_unix_secs() }
+    var apart = name.len > 15
+    loop c in name { if c == ' ' || c == '/' { apart = true } }
+    let size = data.len + if apart { name.len } else { 0 }
+    if name.len == 0 || size > 9999999999 || secs < 0 || secs > 999999999999 {
+        w.failed = format.Err.Unsupported
+        return
+    }
+    if apart {
+        mem.copy_bytes(^h[0], ^"#1/"[..].ptr[0], 3)
+        put(h[3..16], name.len)
+    } else {
+        mem.copy_bytes(^h[0], name.ptr, name.len)
+        h[name.len] = '/'
+    }
+    put(h[16..28], secs)
+    h[28] = '0'
+    h[34] = '0'
+    mem.copy_bytes(^h[40], ^"100644"[..].ptr[0], 6)
+    put(h[48..58], size)
+    h[58] = '`'
+    h[59] = '\n'
+    w.to.send(h[..])
+    if apart { w.to.send(^name[..]) }
+    w.to.send(data)
+    if (size & 1) != 0 { w.to.send("\n") }
+}
+/// Says whether all arrived; `Unsupported` if a name was empty, or a file too large.
+up fn Writer.finish(w: *Writer) -> void ! format.Err {
+    let why = w.failed
+    if why != null { return err(why) }
+    return if w.to.failed { err(format.Err.Failed) } else { ok() }
+}
+
+// ---------------------------------------------------------------------------
+
+test use std.buf
+test use std.testing
+
+test fn is(a: *files.Plain, name: str, text: str) -> bool {
+    let e = a.find(name)
+    return e != null && (a.view(e) as str) == text
+}
+
+test "what is written is read back" {
+    var z = buf.ByteBuf.new(&testing.alloc, 1024)
+    defer z.free()
+    var w = Writer.new(&z)
+    w.add("a.o", "odd", date.from_unix_secs(1700000000))
+    w.add("with a blank", "even", null)
+    w.add("a_very_long_name_for_an_object.o", "long", null)
+    w.add("exactly15letter", "", null)
+    try w.finish()
+    var a = try open(z.peek(), files.Reading { }, &testing.alloc)
+    defer a.free()
+    assert(a.entries().len == 4 && is(&a, "a.o", "odd") && is(&a, "with a blank", "even") && is(&a, "a_very_long_name_for_an_object.o", "long"))
+    let day = a.entries()[0].modified
+    assert(is(&a, "exactly15letter", "") && day != null && day.year == 2023 && a.entries()[1].modified == null)
+    let b = z.peek()
+    loop i in 0..b.len {
+        let old = b[i]
+        defer b[i] = old
+        loop to in ['0', '9', ' ', 255][..] {
+            b[i] = to
+            var c = open(b, files.Reading { }, &testing.alloc) catch { continue }
+            defer c.free()
+            loop e in c.entries() { let _ = c.view(e) }
+        }
+        var c = open(b[0..i], files.Reading { }, &testing.alloc) catch { continue }
+        c.free()
+    }
+}
+
+test "names as GNU, Windows and BSD have them, and the lists of symbols" {
+    var z = vec.Vec.new[u8](&testing.alloc)
+    defer z.free()
+    let long = "folder/a_long_name_of_gnu.o/\n..\\a_long_name_of_windows.obj\0"
+    z.extend(^MAGIC[..])
+    loop t in [
+        ("/", "\0\0\0\0"), ("//", long), ("/0", "gnu"), ("/29", "windows"), ("short.o/", "short"), ("bsd.o", "bsd"), ("#1/20", "name_with_noughts\0\0\0bytes"),
+        ("__.SYMDEF SORTED", "x"),
+    ][..] {
+        let (name, text) = t
+        z.extend(^name[..])
+        loop _ in name.len..48 { z.push(' ') }
+        z.extend(['0' + (text.len / 10) as u8, '0' + (text.len % 10) as u8][..])
+        z.extend("        `\n")
+        z.extend(^text[..])
+        if text.len % 2 != 0 { z.push('\n') }
+    }
+    var a = try open(z.slice(), files.Reading { }, &testing.alloc)
+    defer a.free()
+    assert(a.entries().len == 5 && is(&a, "folder/a_long_name_of_gnu.o", "gnu") && is(&a, "../a_long_name_of_windows.obj", "windows"))
+    assert(is(&a, "short.o", "short") && is(&a, "bsd.o", "bsd") && is(&a, "name_with_noughts", "bytes"))
+}

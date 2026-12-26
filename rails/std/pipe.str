@@ -12,10 +12,6 @@ use std.io
 use std.mem
 use std.utf8
 use std.win32
-test use std.env
-test use std.fmt
-test use std.sync
-test use std.testing
 
 let PIPE_ACCESS_DUPLEX: u32 = 3
 let PIPE_TYPE_BYTE: u32 = 0
@@ -23,9 +19,10 @@ let PIPE_READMODE_BYTE: u32 = 0
 let PIPE_WAIT: u32 = 0
 let PIPE_UNLIMITED_INSTANCES: u32 = 255
 let ERROR_PIPE_CONNECTED: u32 = 535
+let ERROR_NO_DATA: u32 = 232
 
 // Names are UTF-8, as all Strata text is, and go to the `W` calls as UTF-16: the `A` calls
-// would read them in the system's code page, and `\\.\pipe\cafÃ©` would be another pipe.
+// would read them in the system's code page, and `\\.\pipe\café` would be another pipe.
 extern "kernel32.dll" fn CreateFileW(
     file_name: ?^u16,
     desired_access: u32,
@@ -57,6 +54,12 @@ up type PipeErr =
     | ReadFailed
     | WriteFailed
 
+up type Pipe = {
+    handle: ?*u8,
+    /// Why `write_some` or `read_some` failed, the first time one did.
+    failure: ?PipeErr = null,
+}
+
 // Rails native: a handle `std` opened, counted until it is closed, so the test runner reports
 // the handles a test leaves open and not those Windows opens for the process on first use
 // (BUG 265).
@@ -81,12 +84,6 @@ fn rails_close(h: ?*u8) -> i32 {
         trace.stop(3)
     }
     return r
-}
-
-up type Pipe = {
-    handle: ?*u8,
-    /// Why `write_some` or `read_some` failed, the first time one did.
-    failure: ?PipeErr = null,
 }
 
 fn is_invalid_handle(h: ?*u8) -> bool {
@@ -117,12 +114,14 @@ up fn create_server(name: str, buf_size: u32) -> Pipe ! PipeErr {
     return ok(Pipe { handle: h })
 }
 
-/// Wait for a client to connect to the named pipe server.
+/// Wait for a client to connect to the named pipe server. `disconnect` the last one first: until
+/// then it is still this one's client, even once it has closed.
 up fn Pipe.accept(p: Pipe) -> void ! PipeErr {
-    let r = ConnectNamedPipe(p.handle, null)
-    if r == 0 && GetLastError() != ERROR_PIPE_CONNECTED {
-        return err(PipeErr.ConnectFailed)
-    }
+    if ConnectNamedPipe(p.handle, null) != 0 { return ok() }
+    // One that connected before this was called is no failure, nor is one that has closed again
+    // since: what it wrote is there to be read (BUG 741).
+    let why = GetLastError()
+    if why != ERROR_PIPE_CONNECTED && why != ERROR_NO_DATA { return err(PipeErr.ConnectFailed) }
     return ok()
 }
 
@@ -148,14 +147,23 @@ up fn connect(name: str) -> Pipe ! PipeErr {
     return ok(Pipe { handle: h })
 }
 
+// The most one call moves: Windows counts it in 32 bits, and 4 GB would be no bytes (BUG 606).
+let MOST: i64 = 0x40000000
+
 /// Write raw bytes to the pipe. Returns number of bytes written.
 up fn Pipe.write_bytes(p: Pipe, data: []u8) -> i64 ! PipeErr {
-    var written: u32 = 0
-    let ok_flag = win32.WriteFile(p.handle, data.ptr, data.len as u32, &written, null)
-    if ok_flag == 0 {
-        return err(PipeErr.WriteFailed)
+    var done: i64 = 0
+    loop {
+        let left = data.len - done
+        var written: u32 = 0
+        let ok_flag = win32.WriteFile(p.handle, ^data.ptr[done], (if left > MOST { MOST } else { left }) as u32, &written, null)
+        if ok_flag == 0 {
+            return err(PipeErr.WriteFailed)
+        }
+        done += written as i64
+        if done == data.len || written == 0 { break }
     }
-    return ok(written as i64)
+    return ok(done)
 }
 
 /// Read from the pipe into `buf`, as much as is there and fits. Returns bytes read: 0 at the end of the
@@ -163,7 +171,7 @@ up fn Pipe.write_bytes(p: Pipe, data: []u8) -> i64 ! PipeErr {
 /// reader in `std` gives.
 up fn Pipe.read_bytes(p: Pipe, buf: []u8) -> i64 ! PipeErr {
     var got: u32 = 0
-    let ok_flag = win32.ReadFile(p.handle, buf.ptr, buf.len as u32, &got, null)
+    let ok_flag = win32.ReadFile(p.handle, buf.ptr, (if buf.len > MOST { MOST } else { buf.len }) as u32, &got, null)
     if ok_flag == 0 {
         // ERROR_BROKEN_PIPE: the other end is closed, which is the end and no failure.
         if GetLastError() == 109 {
@@ -214,129 +222,4 @@ up fn Pipe.disconnect(p: Pipe) {
 /// Close a pipe handle.
 up fn Pipe.close(p: Pipe) {
     rails_close(p.handle)
-}
-
-// =================================================================================
-// Tests
-// =================================================================================
-
-test type ClientArg = {
-    pipe_name: str,
-    ok_flag: i64,
-}
-
-test fn client_worker(arg: *ClientArg) -> u32 {
-    var arena = mem.Arena.pages(4096)
-    defer arena.destroy()
-
-    let c = connect(arg.pipe_name) catch { return 1 }
-    defer c.close()
-
-    let _ = c.write_bytes("ping from client") catch { return 2 }
-    let reply = c.read_str(128, &arena) catch { return 3 }
-    if reply == "pong from server" {
-        arg.ok_flag = 1
-    }
-    return 0
-}
-
-test "pipe" {
-    var arena = mem.Arena.pages(8192)
-    defer arena.destroy()
-
-    // Unique per-process pipe name
-    var sb = fmt.StringBuilder.new(&testing.alloc)
-    defer sb.free()
-    sb.push_str(r"\\.\pipe\strata_ipc_")
-    sb.push_i64(env.pid() as i64)
-    let pname = sb.as_str()
-
-    let srv = create_server(pname, 4096) catch { assert(false)
-    return }
-    defer srv.close()
-
-    var carg = ClientArg { pipe_name: pname, ok_flag: 0 }
-    let t = sync.spawn(client_worker, &carg)
-
-    let _ = srv.accept() catch { assert(false)
-    return }
-    let req = srv.read_str(128, &arena) catch { assert(false)
-    return }
-    assert(req == "ping from client")
-
-    let _ = srv.write_bytes("pong from server") catch { assert(false)
-    return }
-    srv.flush()
-
-    t.join()
-    srv.disconnect()
-
-    assert(carg.ok_flag == 1)
-    testing.outln("pipe_ok")
-    assert(testing.printed() == "pipe_ok\n")
-}
-
-test fn closing_client(arg: *ClientArg) -> u32 {
-    let c = connect(arg.pipe_name) catch { return 1 }
-    let _ = c.write_bytes("hello") catch { return 2 }
-    c.close()
-    arg.ok_flag = 1
-    return 0
-}
-
-test "bug318 a pipe whose writer has closed reads as its end" {
-    var arena = mem.Arena.pages(8192)
-    defer arena.destroy()
-    var sb = fmt.StringBuilder.new(&testing.alloc)
-    defer sb.free()
-    sb.push_str(r"\\.\pipe\strata_ipc_end_")
-    sb.push_i64(env.pid() as i64)
-    let pname = sb.as_str()
-    let srv = create_server(pname, 4096) catch { assert(false)
-    return }
-    defer srv.close()
-    var carg = ClientArg { pipe_name: pname, ok_flag: 0 }
-    let t = sync.spawn(closing_client, &carg)
-    let _ = srv.accept() catch { assert(false)
-    return }
-    t.join()
-    assert(carg.ok_flag == 1)
-    // What was written is still read, and then the end, as often as it is asked for.
-    let got = srv.read_str(128, &arena) catch { assert(false)
-    return }
-    assert(got == "hello")
-    var buf: [8]u8 = [0; 8]
-    let end = srv.read_bytes(buf[..]) catch { -1 }
-    assert(end == 0)
-    let again = srv.read_bytes(buf[..]) catch { -1 }
-    assert(again == 0)
-}
-
-test "bug317 a pipe's name is the text it was given, in any language" {
-    var arena = mem.Arena.pages(8192)
-    defer arena.destroy()
-    var sb = fmt.StringBuilder.new(&testing.alloc)
-    defer sb.free()
-    sb.push_str(r"\\.\pipe\strata_cafÃ©_æ—¥æœ¬_")
-    sb.push_i64(env.pid() as i64)
-    let pname = sb.as_str()
-    let srv = create_server(pname, 4096) catch { assert(false)
-    return }
-    defer srv.close()
-    var carg = ClientArg { pipe_name: pname, ok_flag: 0 }
-    let t = sync.spawn(closing_client, &carg)
-    let _ = srv.accept() catch { assert(false)
-    return }
-    t.join()
-    assert(carg.ok_flag == 1)
-    let got = srv.read_str(128, &arena) catch { assert(false)
-    return }
-    assert(got == "hello")
-    // A name that is not UTF-8 names no pipe.
-    var refused = false
-    let _ = create_server("\\\\.\\pipe\\bad\xFF", 4096) catch |why| {
-        refused = why == PipeErr.CreateFailed
-        Pipe { handle: null }
-    }
-    assert(refused)
 }

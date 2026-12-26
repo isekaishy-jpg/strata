@@ -1,4 +1,4 @@
-"""Differential fuzzer for what a loop keeps: optional numbers and choices that some turns set, clear or hand on and
+"""Differential fuzzer for what a loop keeps: optional numbers, optional rows and choices that some turns set, clear or hand on and
 others leave, read in the loop and after it in every way there is, over every type of number. Such a variable starts
 without a value, so on some ways nothing was ever written where its value would be. Checked against Python."""
 import argparse
@@ -25,7 +25,7 @@ class Keep:
         self.t = r.choice([*TYPES])
         self.real = TYPES[self.t][0] == 'f'
         self.low = 1 if TYPES[self.t][0] == 'u' else -9
-        self.kinds = [r.choice('oooc') for _ in range(r.randint(1, 3))]
+        self.kinds = [r.choice('ooocvv') for _ in range(r.randint(1, 3))]
         self.none = r.randint(20, 40)
         self.body = [self.statement(0) for _ in range(r.randint(1, 5))]
         self.ends = [(j, r.choice('iiivrmc')) for j in range(len(self.kinds)) if r.random() < 0.9]
@@ -51,13 +51,15 @@ class Keep:
         same = [m for m, kind in enumerate(self.kinds) if m != j and kind == self.kinds[j]]
         if same and what < 0.62:
             return ('hand', self.ask(plain), j, r.choice(same))
+        if depth == 0 and r.random() < 0.2:
+            return ('first', self.ask(True), [('set', None, m, r.choice(['x', 'y', 'more']), None) for m in range(len(self.kinds)) if m == j or r.random() < 0.6])
         other = self.statement(2, True) if depth == 0 and r.random() < 0.3 else None
         return ('set', self.ask(plain), j, r.choice(['x', 'x', 'y', 'more']), other)
 
     # As text.
     def cond(self, c):
         if c[0] in ('null', 'held'):
-            empty = 'null' if self.kinds[c[1]] == 'o' else f'S{self.k}.Empty'
+            empty = 'null' if self.kinds[c[1]] != 'c' else f'S{self.k}.Empty'
             return f'k{c[1]} {"==" if c[0] == "null" else "!="} {empty}'
         if c[0] == 'x':
             return f'x {c[1]} {self.number(c[2])}'
@@ -66,7 +68,9 @@ class Keep:
     def number(self, v):
         return f'{v}.0' if self.real else str(v)
 
-    def value(self, how):
+    def value(self, how, kind='o'):
+        if kind == 'v':
+            return {'x': 'z', 'y': 'z[0..1]', 'more': 'z[z.len - 1..]'}[how]
         return how if how != 'more' else 'x + 1.0' if self.real else 'x +% 1'
 
     def lines(self, s, pad):
@@ -77,12 +81,18 @@ class Keep:
             return [f'{pad}if {self.cond(s[1])} {{ {s[2]} }}']
         if kind == 'add':
             j = s[1]
+            if self.kinds[j] == 'v':
+                return [f'{pad}let c{j} = k{j}', f'{pad}if c{j} != null {{ sum = sum *% 5 +% (c{j}[0] as i64) +% c{j}.len }}']
             if self.kinds[j] == 'o':
                 return [f'{pad}if k{j} != null {{ sum = sum *% 5 +% (k{j} as i64) }}']
             return [f'{pad}match k{j} {{', f'{pad}    Empty => {{ sum +%= 1 }}', f'{pad}    One(v) => {{ sum = sum *% 5 +% (v as i64) }}', pad + '}']
+        if kind == 'first':
+            return [f'{pad}if {self.cond(s[1])} {{', *(t for x in s[2] for t in self.lines(x, pad + '    ')), pad + '    continue', pad + '}']
         j = s[2]
-        given = {'clear': lambda: 'null' if self.kinds[j] == 'o' else f'S{self.k}.Empty', 'hand': lambda: f'k{s[3]}',
-                 'set': lambda: self.value(s[3]) if self.kinds[j] == 'o' else f'S{self.k}.One({self.value(s[3])})'}[kind]()
+        given = {'clear': lambda: 'null' if self.kinds[j] != 'c' else f'S{self.k}.Empty', 'hand': lambda: f'k{s[3]}',
+                 'set': lambda: self.value(s[3], self.kinds[j]) if self.kinds[j] != 'c' else f'S{self.k}.One({self.value(s[3])})'}[kind]()
+        if s[1] is None:
+            return [f'{pad}k{j} = {given}']
         out = [f'{pad}if {self.cond(s[1])} {{', f'{pad}    k{j} = {given}']
         if kind == 'set' and s[4]:
             out += [pad + '} else {', *self.lines(s[4], pad + '    ')]
@@ -92,10 +102,14 @@ class Keep:
         t, k, none = self.t, self.k, self.number(self.none)
         out = [f'type S{k} = | Empty | One({t})', f'fn from{k}(v: ?{t}) -> i64 {{ return if v == null {{ -5 }} else {{ v as i64 }} }}', f'var ask{k}: fn(?{t}) -> i64 = from{k}',
                f'fn keep{k}(p: []{t}, q: []{t}) -> i64 {{', '    var sum: i64 = 1']
-        out += [f'    var k{j}: ?{t} = null' if kind == 'o' else f'    var k{j} = S{k}.Empty' for j, kind in enumerate(self.kinds)]
-        out += ['    loop i, x in p {', '        let y = q[i]', *(l for s in self.body for l in self.lines(s, '        ')), '        sum = sum *% 3 +% (y as i64)', '    }']
+        out += [f'    var k{j}: ?[]{t} = null' if kind == 'v' else f'    var k{j}: ?{t} = null' if kind == 'o' else f'    var k{j} = S{k}.Empty' for j, kind in enumerate(self.kinds)]
+        out += [f'    let w = [{", ".join(["p"] * 3)}]'] if 'v' in self.kinds and self.r.random() < 0.5 else []
+        rows = 'w[i % 3]' if out[-1].startswith('    let w') else 'p'
+        out += ['    loop i, x in p {', '        let y = q[i]', *([f'        let z = {rows}[i..]'] if 'v' in self.kinds else []), *(l for s in self.body for l in self.lines(s, '        ')), '        sum = sum *% 3 +% (y as i64)', '    }']
         for n, (j, how) in enumerate(self.ends):
-            if self.kinds[j] == 'c':
+            if self.kinds[j] == 'v':
+                out += [f'    if k{j} != null {{ loop v in k{j} {{ sum = sum *% 7 +% (v as i64) }} }} else {{ sum +%= 11 }}']
+            elif self.kinds[j] == 'c':
                 if how in 'iv':
                     out += [f'    let e{n}: {t} = match k{j} {{ Empty => {none}, One(v) => v }}', f'    sum = sum *% 7 +% (e{n} as i64)']
                 else:
@@ -119,6 +133,12 @@ class Keep:
 
     def do(self, s, i, x, y, kept, sums):
         kind = s[0]
+        if kind == 'first':
+            if not self.holds(s[1], i, x, kept):
+                return None
+            for t in s[2]:
+                self.do(t, i, x, y, kept, sums)
+            return 'continue'
         if kind == 'turns':
             for _ in range(s[1]):
                 for t in s[2]:
@@ -127,17 +147,21 @@ class Keep:
             return s[2] if self.holds(s[1], i, x, kept) else None
         elif kind == 'add':
             v = kept[s[1]]
-            if v is not None:
+            if self.kinds[s[1]] == 'v':
+                sums[0] = sums[0] if v is None else wrap(sums[0] * 5 + v[0] + len(v))
+            elif v is not None:
                 sums[0] = wrap(sums[0] * 5 + v)
             elif self.kinds[s[1]] == 'c':
                 sums[0] = wrap(sums[0] + 1)
-        elif self.holds(s[1], i, x, kept):
-            kept[s[2]] = {'clear': lambda: None, 'hand': lambda: kept[s[3]], 'set': lambda: {'x': x, 'y': y, 'more': x + 1}[s[3]]}[kind]()
+        elif s[1] is None or self.holds(s[1], i, x, kept):
+            z = self.p[i:]
+            kept[s[2]] = {'clear': lambda: None, 'hand': lambda: kept[s[3]], 'set': lambda: {'x': z, 'y': z[:1], 'more': z[-1:]}[s[3]] if self.kinds[s[2]] == 'v' else {'x': x, 'y': y, 'more': x + 1}[s[3]]}[kind]()
         elif kind == 'set' and s[4]:
             self.do(s[4], i, x, y, kept, sums)
         return None
 
     def run(self, p, q):
+        self.p = p
         kept, sums = [None] * len(self.kinds), [1]
         for i, (x, y) in enumerate(zip(p, q)):
             left = None
@@ -152,7 +176,11 @@ class Keep:
         total = sums[0]
         for j, how in self.ends:
             v = kept[j]
-            if self.kinds[j] == 'c':
+            if self.kinds[j] == 'v':
+                total = wrap(total + 11) if v is None else total
+                for x in v or []:
+                    total = wrap(total * 7 + x)
+            elif self.kinds[j] == 'c':
                 total = wrap(total * 7 + (self.none if v is None else v)) if how in 'iv' or v is not None else wrap(total + 11)
             elif how in 'ivm':
                 total = wrap(total * 7 + (self.none if v is None else v))

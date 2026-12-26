@@ -272,7 +272,8 @@ impl All {
 
 /// Whether `v` keeps the value it has at `from` (a block and a place in it) until `to`: nothing
 /// defines it after `from` in its block, before `to` in the group's, or in a block on a way between
-/// them that does not go round through `from`'s block, where the sum is made again.
+/// them that does not go round through `from`'s block, where the sum is made again. The group's own is
+/// on such a way, all of it, where a loop comes back to it.
 fn steady(f: &IrFn, preds: &[Few], v: VReg, from: (BlockId, usize), to: (BlockId, usize)) -> bool {
     let defines = |b: BlockId, range: std::ops::Range<usize>| f.blocks[b].instrs[range].iter().any(|i| crate::codegen::emit::instr_def(i) == Some(v));
     let (a, at) = from;
@@ -301,7 +302,8 @@ fn steady(f: &IrFn, preds: &[Few], v: VReg, from: (BlockId, usize), to: (BlockId
     if !ahead[g] {
         return false;
     }
-    (0..f.blocks.len()).all(|b| b == g || !(ahead[b] && behind[b]) || !defines(b, 0..f.blocks[b].instrs.len()))
+    let comes_back = ways_on(&f.blocks[g].term).iter().any(|&b| b != a && behind[b]);
+    (0..f.blocks.len()).all(|b| (b == g && !comes_back) || !(ahead[b] && behind[b]) || !defines(b, 0..f.blocks[b].instrs.len()))
 }
 
 /// Where `addr` points: the values it is the sum of, and a constant added to them.
@@ -426,8 +428,21 @@ fn widen_group(f: &mut IrFn, bi: usize, group: Group, vals: &[VReg], all: &All, 
             let whole = last < at || other.is_none() && spot == before && !(before..last).any(writes);
             whole && base.iter().all(|&v| ready(v, at))
         });
+        // The lanes are stored where the last of them was. Up to there nothing reads what those before it
+        // put there, as `x = a[1]` between `a[1] = r[1]` and `a[2] = r[2]` does (BUG 755).
+        let own_reads: crate::quick::HashSet<VReg> = own.iter().copied().collect();
+        let stored = (first + (c * size) as i64, first + ((c + lanes.len()) * size) as i64);
+        let reads_it = |k: usize| {
+            let (dst, addr, bytes) = match instrs[k] {
+                Instr::Load { dst, addr, size, .. } => (dst, addr, mem_size_bytes(size)),
+                Instr::WideLoad { dst, addr, bytes, .. } => (dst, addr, bytes as i64),
+                _ => return false,
+            };
+            let (from, at) = base_of(&sums, addr);
+            !own_reads.contains(&dst) && (from != base || (at < stored.1 && at + bytes > stored.0))
+        };
         // From its first store to its last nothing but the group writes.
-        if !together || (before..last).any(writes) {
+        if !together || (before..last).any(writes) || (*ks.iter().min().unwrap()..last).any(reads_it) {
             continue;
         }
         let mut leaves = Vec::new();

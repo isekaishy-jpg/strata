@@ -169,6 +169,13 @@ pub fn round(v: f64, is_f32: bool) -> f64 {
     if is_f32 { v as f32 as f64 } else { v }
 }
 
+/// An `f32` in memory as held, or `None` for a signalling NaN: made an `f64` it is a quiet one, and
+/// the processor hands it on as it is.
+pub fn held_f32(bits: u32) -> Option<f64> {
+    let v = f32::from_bits(bits);
+    (!v.is_nan() || bits & 1 << 22 != 0).then_some(v as f64)
+}
+
 /// A float converted to an integer of `bits` bits as `as` does at run time: toward zero, a
 /// value outside the range becoming its nearest limit, NaN becoming 0.
 pub fn float_to_int(v: f64, bits: u32, signed: bool) -> i64 {
@@ -249,7 +256,7 @@ pub fn math(op: MathOp, args: [u64; 3], ty: IrTy) -> Option<u64> {
         MathOp::Bools => Some((0..8).fold(0, |all, i| all | (args[0] >> i & 1) << (8 * i))),
         MathOp::Mask => Some((0..8).fold(0, |all, i| all | (args[0] >> (8 * i) & 1) << i)),
         MathOp::Join | MathOp::Spread(..) | MathOp::Widen | MathOp::Negate | MathOp::Item(_) | MathOp::Put(_) | MathOp::Half(_) => None,
-        MathOp::Whole | MathOp::Pick(_) | MathOp::Sides(_) | MathOp::Word | MathOp::Holds(_) | MathOp::Extend | MathOp::Flip | MathOp::Up | MathOp::Down | MathOp::UpBy(_) | MathOp::DownBy(_) => None,
+        MathOp::Whole | MathOp::Pick(_) | MathOp::Sides(_) | MathOp::Word | MathOp::Holds(_) | MathOp::Extend | MathOp::Flip | MathOp::Turned | MathOp::Up | MathOp::Down | MathOp::UpBy(_) | MathOp::DownBy(_) => None,
         MathOp::AndNot => Some(!args[0] & args[1]),
         MathOp::AddOver => Some((args[0] as i64).checked_add(args[1] as i64).is_none() as u64),
         MathOp::SubOver => Some((args[0] as i64).checked_sub(args[1] as i64).is_none() as u64),

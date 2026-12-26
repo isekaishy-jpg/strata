@@ -23,6 +23,54 @@ pub fn record_path(output: &Path) -> PathBuf {
     output.with_file_name(name)
 }
 
+/// The output that the file at `path` is the record of, if it is one.
+pub fn output_of(path: &Path) -> Option<PathBuf> {
+    path.extension().is_some_and(|e| e == "built").then(|| path.with_extension(""))
+}
+
+/// How long what nothing asks for stays in a cache, and how often one is looked through for such.
+pub const KEPT_FOR: Duration = Duration::from_secs(14 * 24 * 60 * 60);
+pub const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Say that `path`, a file of a cache, is used now: [`prune`] goes by the newest of those that go together.
+pub fn mark_used(path: &Path) {
+    let _ = fs::File::options().append(true).open(path).and_then(|f| f.set_modified(SystemTime::now()));
+}
+
+/// The file in a cache's folder that says when it was last looked through.
+const STAMP: &str = "pruned";
+
+fn age(path: &Path) -> Option<Duration> {
+    let at = fs::metadata(path).and_then(|m| m.modified()).ok()?;
+    Some(SystemTime::now().duration_since(at).unwrap_or_default())
+}
+
+/// Whether `dir` was not looked through for `every`; it is now.
+fn is_time(dir: &Path, every: Duration) -> bool {
+    let stamp = dir.join(STAMP);
+    age(&stamp).is_none_or(|since| since >= every) && fs::write(&stamp, b"\n").is_ok()
+}
+
+/// Remove from `dir` each file whose second line names a file that is no more, and what names none
+/// after `kept_for` (BUG 571). Looked through once in `every`, as [`prune`] does.
+pub fn prune_what_is_of_no_file(dir: &Path, kept_for: Duration, every: Duration) {
+    if !is_time(dir, every) {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for path in entries.flatten().map(|e| e.path()).filter(|p| !p.ends_with(STAMP) && p.is_file()) {
+        let Ok(text) = fs::read_to_string(&path) else { continue };
+        let of = text.lines().nth(1).map(Path::new).filter(|of| of.is_absolute());
+        let gone = match of {
+            Some(of) => !of.exists(),
+            None => age(&path).is_some_and(|since| since > kept_for),
+        };
+        if gone {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 /// Remove from `dir` the programs, and what is kept beside them, that no run has used for
 /// `kept_for`: a file moved, renamed or deleted left its program there for good, and so did
 /// every `strata test -` (BUG 343). A program's files share the name up to its first dot, and
@@ -30,11 +78,7 @@ pub fn record_path(output: &Path) -> PathBuf {
 /// folder marks it. Looked through once in `every`, which a file in the folder keeps the time of: a
 /// byte is written to it, for Windows leaves the date of an empty file as it was (BUG 410).
 pub fn prune(dir: &Path, kept_for: Duration, every: Duration) {
-    const STAMP: &str = "pruned";
-    let now = SystemTime::now();
-    let age = |path: &Path| fs::metadata(path).and_then(|m| m.modified()).ok().map(|at| now.duration_since(at).unwrap_or_default());
-    let stamp = dir.join(STAMP);
-    if age(&stamp).is_some_and(|since| since < every) || fs::write(&stamp, b"\n").is_err() {
+    if !is_time(dir, every) {
         return;
     }
     let Ok(entries) = fs::read_dir(dir) else { return };

@@ -5,8 +5,13 @@
 //! what memory held when the turn began. An `if` is a choice between two such expressions, whatever its
 //! blocks. The turns may then be done side by side where none needs what another gave, but for a total of
 //! whole numbers, which may be added in any order (SPEC.md), and where no place written is another that is
-//! read or written (`Turn::beside`); of two that may be one, that is asked before the loop. Each lane does what its turn did, to the bit: a total of floats is left
-//! alone, and so is what the processor has no instruction for.
+//! read or written (`Turn::beside`); of two that may be one, that is asked before the loop. Each lane does what
+//! its turn did, to the bit: a total of floats is left alone, and so is what the processor has no
+//! instruction for.
+//!
+//! A turn may go down through its items while another place in it goes up, `xs[i]` and `xs[n - 1 - i]`. A row
+//! that goes down begins at its last turn's item, and is turned round as it is read and as it is written
+//! (`MathOp::Turned`), so that lane `k` is turn `k`'s wherever it came from.
 //!
 //! Whole numbers are 64 bits wide in the IR whatever their type, and in a lane only as wide as the row's. The
 //! low bits of a sum, a difference, a product or what `&`, `|` and `^` give need only the low bits of what
@@ -33,7 +38,7 @@ const MOST_NODES: usize = 240;
 /// The most instructions written one row after another. More are a loop.
 const STRAIGHT: usize = 96;
 /// The most pairs of places asked about before a loop.
-const MOST_PAIRS: usize = 3;
+const MOST_PAIRS: usize = 4;
 /// What putting the lanes of a total together costs, in instructions.
 const TOGETHER: usize = 12;
 
@@ -279,8 +284,8 @@ enum Node {
     Choice { cond: Id, yes: Id, no: Id },
 }
 
-/// Somewhere a turn reads or writes, or both: `at.turn` is the size of an item, or 0 where every turn
-/// reads the same.
+/// Somewhere a turn reads or writes, or both: `at.turn` is the size of an item, less than nothing where the
+/// turns go down through them, or 0 where every turn reads the same.
 struct Place {
     at: Sum,
     size: MemSize,
@@ -288,6 +293,21 @@ struct Place {
     always: bool,
     /// A turn reads it when it has written something already.
     read_late: bool,
+}
+
+impl Place {
+    /// Where the bytes that `turns` turns from `start` on touch begin, past `at.terms`, and how many lie from
+    /// there to their end. An address goes round at 64 bits, and so does where they begin.
+    fn span(&self, start: i64, turns: i64) -> (i64, i128) {
+        let lowest = if self.down() { start.wrapping_add(turns).wrapping_sub(1) } else { start };
+        let long = self.at.turn.unsigned_abs() as i128 * (turns as i128 - 1) + mem_size_bytes(self.size) as i128;
+        (self.at.off.wrapping_add(self.at.turn.wrapping_mul(lowest)), long)
+    }
+
+    /// The turns go down through its items.
+    fn down(&self) -> bool {
+        self.at.turn < 0
+    }
 }
 
 /// What a way through a turn comes to.
@@ -461,7 +481,11 @@ impl<'f> Reader<'f> {
 
     fn place(&mut self, s: &mut State, at: Id, size: MemSize) -> Option<usize> {
         let Node::Sum(at) = &self.nodes[at] else { return None };
-        if matches!(size, MemSize::Row { .. }) || at.turn != 0 && at.turn != mem_size_bytes(size) || at.terms.is_empty() {
+        if matches!(size, MemSize::Row { .. }) || at.turn != 0 && at.turn.abs() != mem_size_bytes(size) || at.terms.is_empty() {
+            return None;
+        }
+        // (Rows of smaller numbers are not turned round.)
+        if at.turn < 0 && at.turn > -4 {
             return None;
         }
         let k = self.places.iter().position(|p| p.at == *at && p.size == size).unwrap_or_else(|| {
@@ -723,8 +747,8 @@ impl Turn {
         // Only sometimes read: the memory may not be there the other times.
         let in_frame = |p: &Place| match (&p.at.terms[..], l.start.zip(l.turns)) {
             (&[(Base::Slot(s), 1)], Some((start, turns))) => {
-                let last = p.at.off + p.at.turn * (start + turns);
-                p.at.off + p.at.turn * start >= 0 && last.max(p.at.off + mem_size_bytes(p.size)) <= f.slots.iter().find(|x| x.id == s).map_or(0, |x| x.size as i64)
+                let (from, long) = p.span(start, turns);
+                from >= 0 && from as i128 + long <= f.slots.iter().find(|x| x.id == s).map_or(0, |x| x.size as i128)
             }
             _ => false,
         };
@@ -797,6 +821,9 @@ impl Turn {
     /// `end`, what `v` is left with, as what it had and a share put to it.
     fn total(&mut self, v: VReg, end: Id) -> Option<Total> {
         let cut = self.cut(end, v);
+        if cut.is_some_and(|c| !self.left_as(end, v, c)) {
+            return None;
+        }
         let bytes = cut.map_or(8, |c| mem_size_bytes(c.0));
         [BinaryOp::Add, BinaryOp::BitOr, BinaryOp::BitXor, BinaryOp::BitAnd].into_iter().find_map(|op| {
             let share = self.share(end, v, op, bytes)?;
@@ -810,6 +837,16 @@ impl Turn {
             Node::Cut { size, signed, .. } => Some((size, signed)),
             Node::Choice { yes, no, .. } => [yes, no].into_iter().filter(|&n| self.reads(n, v)).find_map(|n| self.cut(n, v)),
             _ => None,
+        }
+    }
+
+    /// Whether each way to `n` ends with that cut, or leaves `v` as it was.
+    fn left_as(&self, n: Id, v: VReg, cut: (MemSize, bool)) -> bool {
+        match self.nodes[n] {
+            Node::Cut { size, signed, .. } => (size, signed) == cut,
+            Node::Choice { yes, no, .. } => self.left_as(yes, v, cut) && self.left_as(no, v, cut),
+            Node::Carried(c) => c == v,
+            _ => false,
         }
     }
 
@@ -837,7 +874,7 @@ impl Turn {
     /// How many turns one after another write no place that another of them reads or writes, and which
     /// places to ask about, known by names that say nothing of each other.
     fn beside(&self, private: &HashSet<SlotId>, slot_of: &HashMap<VReg, SlotId>, given: &dyn Fn(VReg) -> bool, l: &Loop) -> (i64, Vec<(usize, usize)>) {
-        let whole = |p: &Place| l.start.zip(l.turns).map(|(start, turns)| (p.at.off + p.at.turn * start, p.at.off + p.at.turn * (start + turns - 1) + mem_size_bytes(p.size)));
+        let whole = |p: &Place| l.start.zip(l.turns).map(|(start, turns)| p.span(start, turns));
         let elsewhere = |a: &Place, b: &Place| {
             let hidden = |p: Option<Base>| matches!(p, Some(Base::Slot(s)) if private.contains(&s));
             let object = |p: &Place| {
@@ -863,14 +900,15 @@ impl Turn {
                     }
                     continue;
                 }
-                let never = whole(w).zip(whole(p)).is_some_and(|((a, b), (c, d))| b <= c || d <= a);
+                let past = |from: i64, to: i64| to.wrapping_sub(from) as u64 as i128;
+                let never = whole(w).zip(whole(p)).is_some_and(|((a, long), (b, other))| past(a, b) >= long && past(b, a) >= other);
                 // What is only read, and by an earlier turn than writes it, is read by an earlier row, or by
                 // the same one, which reads before it writes.
-                let far = if w.at.turn == p.at.turn { p.at.off.saturating_sub(w.at.off) } else { 0 };
+                let far = if w.at.turn == p.at.turn { p.at.off.wrapping_sub(w.at.off).saturating_mul(w.at.turn.signum()) } else { 0 };
                 let ahead = far >= mem_size_bytes(p.size) && !self.writes.iter().any(|w| w.0 == k);
                 if !never && !ahead {
                     // Two turns so far apart that one row never has both are in the order they were.
-                    most = most.min(far.saturating_abs() / w.at.turn);
+                    most = most.min(far.saturating_abs() / w.at.turn.abs());
                 }
             }
         }
@@ -995,7 +1033,7 @@ impl Turn {
         let groups = turns / n as i64;
         let work = self.work();
 
-        let mut rows = Rows { turn: self, f, n, once: Vec::new(), now: Vec::new(), same: Vec::new(), held: Vec::new(), made: Vec::new(), at: At::Turn(start) };
+        let mut rows = Rows { turn: self, f, n, once: Vec::new(), now: Vec::new(), same: Vec::new(), held: Vec::new(), made: Vec::new(), placed: Vec::new(), at: At::Turn(start) };
         // One row's worth, to see that it can be done and what it comes to.
         rows.group(&each)?;
         let one = code_len(&rows.now);
@@ -1017,6 +1055,7 @@ impl Turn {
                 let shares = rows.group(&each)?;
                 now.append(&mut rows.now);
                 rows.made.clear();
+                rows.placed.clear();
                 if g == 0 {
                     totals = shares;
                     continue;
@@ -1085,7 +1124,7 @@ impl Turn {
     fn write_first_by(&mut self, f: &mut IrFn, l: &Loop, n: usize) -> Option<Vec<BasicBlock>> {
         let each: Vec<Share> = (0..self.totals.len()).map(|k| self.shared(k, l.turns, n)).collect();
         let work = self.work();
-        let mut rows = Rows { turn: self, f, n, once: Vec::new(), now: Vec::new(), same: Vec::new(), held: Vec::new(), made: Vec::new(), at: At::Count(l.count) };
+        let mut rows = Rows { turn: self, f, n, once: Vec::new(), now: Vec::new(), same: Vec::new(), held: Vec::new(), made: Vec::new(), placed: Vec::new(), at: At::Count(l.count) };
         let mut nothing = Vec::new();
         let totals = rows.nothing_yet(&each, &mut nothing);
         let turn = rows.rows_turn(&each, &totals, l.count)?;
@@ -1294,6 +1333,8 @@ struct Rows<'t> {
     same: Vec<(Sum, VReg)>,
     held: Vec<((Id, Kind), VReg)>,
     made: Vec<((Id, Kind), VReg)>,
+    /// Where the rows of places are, for these turns.
+    placed: Vec<(usize, VReg)>,
     at: At,
 }
 
@@ -1304,6 +1345,7 @@ impl Rows<'_> {
         self.same.clear();
         self.held.clear();
         self.made.clear();
+        self.placed.clear();
     }
 
     fn ty(&self, of: Kind) -> IrTy {
@@ -1379,10 +1421,15 @@ impl Rows<'_> {
 
     /// Where the row of place `p` is.
     fn address(&mut self, p: usize) -> VReg {
+        if let Some(had) = self.placed.iter().find(|x| x.0 == p) {
+            return had.1;
+        }
         let at = self.turn.places[p].at.clone();
         let base = self.sum(&Sum { terms: at.terms, turn: 0, off: 0 });
+        // Of a row that goes down, the last turn's item is the first there. (An address goes round.)
+        let off = if at.turn < 0 { at.off.wrapping_add(at.turn.wrapping_mul(self.n as i64 - 1)) } else { at.off };
         let (from, off) = match self.at {
-            At::Turn(k) => (base, at.off + at.turn * k),
+            At::Turn(k) => (base, off.wrapping_add(at.turn.wrapping_mul(k))),
             At::Count(count) => {
                 let shift = at.turn.trailing_zeros() as u8;
                 let mut by = count;
@@ -1390,10 +1437,12 @@ impl Rows<'_> {
                     by = new_value(self.f, IrTy::I64);
                     self.now.push(Instr::ShlImm { dst: by, src: count, shift });
                 }
-                (self.whole_number(BinaryOp::Add, base, by), at.off)
+                (self.whole_number(if at.turn < 0 { BinaryOp::Sub } else { BinaryOp::Add }, base, by), off)
             }
         };
-        add_number(self.f, from, off, &mut self.now)
+        let to = add_number(self.f, from, off, &mut self.now);
+        self.placed.push((p, to));
+        to
     }
 
     /// Whether the places that are asked about lie so that `many` turns from `count` on may be done a row at
@@ -1408,7 +1457,7 @@ impl Rows<'_> {
                 (Sum { turn: 0, ..at.clone() }, at.turn, mem_size_bytes(*size))
             });
             let [to, from] = [to, from].map(|s| self.sum(&s));
-            let is = if step == by {
+            let is = if step == by && step > 0 {
                 // How far after the one the other is written: by less than a row, a turn would read, in its
                 // own row, what one before it wrote. Where both are written, or the turn reads what it may
                 // have written itself, nor may it be as little before.
@@ -1430,7 +1479,11 @@ impl Rows<'_> {
                     }
                     let (before, all) = (turns(count), turns(many));
                     let first = self.once_whole(BinaryOp::Add, start, before);
-                    (first, self.once_whole(BinaryOp::Add, first, all))
+                    let past = self.once_whole(BinaryOp::Add, first, all);
+                    if step < 0 {
+                        return (add_number(self.f, past, size, &mut self.once), add_number(self.f, first, size, &mut self.once));
+                    }
+                    (first, past)
                 };
                 let ((a, b), (c, d)) = (ends(to, step, size), ends(from, by, long));
                 let (one, other) = (self.once_asks(BinaryOp::Le, b, c), self.once_asks(BinaryOp::Le, d, a));
@@ -1485,7 +1538,10 @@ impl Rows<'_> {
             });
         }
         // All that is read has been, before anything is written.
-        for (p, val, kind) in puts {
+        for (p, mut val, kind) in puts {
+            if self.turn.places[p].down() {
+                val = self.math(MathOp::Turned, [val; 3], self.ty(kind));
+            }
             let addr = self.address(p);
             self.now.push(Instr::Store { addr, val, size: self.ty(kind).row_size() });
         }
@@ -1638,6 +1694,9 @@ impl Rows<'_> {
         let addr = self.address(p);
         let dst = new_value(self.f, ty);
         self.now.push(Instr::Load { dst, addr, size: ty.row_size(), signed: false });
+        if self.turn.places[p].down() {
+            return self.math(MathOp::Turned, [dst; 3], ty);
+        }
         dst
     }
 

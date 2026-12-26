@@ -1,0 +1,558 @@
+//! Many short texts, each packed by itself and read by itself: names, paths, addresses, the words of a table. A packer of files
+//! needs some thousand bytes before it finds anything; this one learns from all of them what they have in common.
+//!
+//!     let small = texts.pack(names, alloc)                            // []str to a Vec[u8], which can be saved
+//!     let kept = try texts.open(small.slice())                        // copies nothing
+//!     try kept.get(7000, &line)                                       // puts one at the end of a Vec[u8]
+//!
+//! It is FSST (Boncz, Neumann and Leis): a table of up to 255 pieces of one to eight bytes, and a byte for each piece. Texts
+//! that are the same are so when packed, so they can be compared, and looked up, as they are. Addresses and paths become a
+//! third of what they were, lines of a program two thirds. Reading takes some 4 cycles a byte, packing 10 to 25. To store texts
+//! and read all of them again, `zstd` makes them smaller. There is no checksum, and no other program knows this form.
+//!
+//! `Table` is the same without the row, for a program that keeps the packed texts in places of its own:
+//!
+//!     var t = texts.Table.train(some, alloc)                          // from a few hundred
+//!     t.pack(name, &out)
+//!     try t.unpack(packed, &out)
+
+use std.math
+use std.mem
+use std.vec
+use kit.compress.format
+use kit.compress.numbers
+
+// The byte before one that is in no piece.
+let ALONE = 255
+let MARK = "txt\x01"
+
+let SLOTS = 1024
+// What to do for a piece, in one number: its code, its length from bit 8 on, how many bytes that writes from bit 16 on. A byte
+// that is in no piece has the code `ALONE` and writes two, itself being the second.
+let ESCAPE: u32 = 0x201FF
+
+type Slot = { piece: u64, mask: u64, what: u64 }
+
+// To find the longest piece that a text begins with: one look for those of three bytes and more, one for two, one for a single
+// one. Of two pieces that would lie in one place only one can be in a table.
+type Finder = {
+    // With a mask of 0 and a piece that is not 0 it is empty: nothing is like it.
+    long: [SLOTS]Slot,
+    // Its two bytes, and from bit 16 on code and length. Empty is what has bytes that belong elsewhere.
+    two: [SLOTS]u32,
+    one: [256]u32,
+}
+
+fn first(piece: u64, len: i64) -> u64 { return piece & (~(0 as u64) >> (64 - len * 8) as u64) }
+fn place(x: u64) -> i64 { return ((x *% 0x9E3779B97F4A7C15) >> 54) as i64 }
+
+fn Finder.clear(f: *Finder) {
+    loop i in 0..SLOTS {
+        f.long[i] = Slot { piece: 1, mask: 0, what: 0 }
+        f.two[i] = if i == place(0) { 1 } else { 0 }
+    }
+    loop i in 0..256 { f.one[i] = ESCAPE }
+}
+// `false` if there is another where it would lie.
+fn Finder.add(f: *Finder, piece: u64, len: i64, code: i64) -> bool {
+    let what = code as u32 | (len as u32) << 8
+    if len == 1 {
+        let s = &f.one[piece as i64]
+        if s.* != ESCAPE { return false }
+        s.* = what | 0x10000
+        return true
+    }
+    if len == 2 {
+        let s = &f.two[place(piece)]
+        if (s.* >> 16) != 0 { return false }
+        s.* = piece as u32 | what << 16
+        return true
+    }
+    let s = &f.long[place(first(piece, 3))]
+    if s.mask != 0 { return false }
+    s.* = Slot { piece, mask: first(~(0 as u64), len), what: what as u64 | 0x10000 }
+    return true
+}
+// What to do at the front of a text whose next eight bytes are these. Chosen by masks and not by jumps, as there is nothing to
+// guess by.
+fn Finder.at(f: *Finder, text: u64) -> u64 {
+    let a = &f.long[place(text & 0xFFFFFF)]
+    let b = f.two[place(text & 0xFFFF)] as u64
+    let one = f.one[(text & 255) as i64] as u64
+    let is_two = 0 -% (((b ^ text) & 0xFFFF) == 0) as u64
+    let is_long = 0 -% ((text & a.mask) == a.piece) as u64
+    let short = one ^ ((one ^ (b >> 16 | 0x10000)) & is_two)
+    return short ^ ((short ^ a.what) & is_long)
+}
+// The same where the text ends soon, after `left` bytes.
+fn Finder.end(f: *Finder, text: u64, left: i64) -> u32 {
+    let a = &f.long[place(text & 0xFFFFFF)]
+    if (text & a.mask) == a.piece && (a.what >> 8 & 15) as i64 <= left { return a.what as u32 }
+    let b = f.two[place(text & 0xFFFF)]
+    if left >= 2 && (b & 0xFFFF) == (text & 0xFFFF) as u32 { return b >> 16 | 0x10000 }
+    return f.one[(text & 255) as i64]
+}
+
+/// The pieces, and what finds them.
+up type Table = {
+    piece: [256]u64,
+    // 0 for a number that no piece has.
+    len: [256]u8,
+    /// How many there are.
+    count: i64,
+    find: ?*Finder,
+    alloc: mem.Allocator,
+}
+
+up fn Table.free(t: *Table) {
+    let f = t.find
+    if f != null { mem.destroy[Finder](t.alloc, f) }
+    t.find = null
+}
+
+fn eight(p: ^u8, left: i64) -> u64 {
+    if left >= 8 { return (p as ^u64)[0] }
+    var x: u64 = 0
+    loop i in 0..left { x |= p[i] as u64 << (8 * i) as u64 }
+    return x
+}
+
+// ---------------------------------------------------------------------------
+// Learning
+
+// A piece that may be worth it: how many bytes it would stand for.
+type Hope = { piece: u64 = 0, len: i64 = 0, gain: i64 = 0 }
+// So much of the texts is looked at, over and over.
+let SAMPLE = 65536
+let ROUNDS = 5
+
+// The room for them is a power of two, and twice what there can be.
+fn hope(all: []Hope, piece: u64, len: i64, gain: i64) {
+    var i = ((piece *% 0x9E3779B97F4A7C15 +% len as u64 *% 0xC2B2AE3D27D4EB4F) >> 32) as i64 & (all.len - 1)
+    loop all[i].len != 0 && (all[i].piece != piece || all[i].len != len) { i = (i + 1) & (all.len - 1) }
+    all[i].piece = piece
+    all[i].len = len
+    all[i].gain += gain
+}
+
+fn Table.clear(t: *Table) {
+    t.count = 0
+    t.len = [0; 256]
+    let f = t.find
+    if f != null { f.clear() }
+}
+// `false` if there is another where it would lie.
+fn Table.add(t: *Table, piece: u64, len: i64) -> bool {
+    let f = t.find
+    if f == null || !f.add(piece, len, t.count) { return false }
+    t.piece[t.count] = piece
+    t.len[t.count] = len as u8
+    t.count += 1
+    return true
+}
+
+// The pieces that would have been worth most for these texts, given what they were packed with this time. Gives how long they
+// became.
+fn Table.better(t: *Table, some: []str, all: []Hope) -> i64 {
+    let f = t.find
+    if f == null { return 0 }
+    loop i in 0..all.len { all[i] = Hope { } }
+    var size = 0
+    loop s in some {
+        var at = 0
+        var last: u64 = 0
+        var last_len = 0
+        loop at < s.len {
+            let text = eight(^s.ptr[at], s.len - at)
+            let what = f.end(text, s.len - at) as i64
+            let len = what >> 8 & 15
+            let piece = first(text, len)
+            size += what >> 16
+            // One byte by itself is worth more than it is long: without it there are two.
+            hope(all, piece, len, if len == 1 { 8 } else { len })
+            if last_len > 0 && last_len < 8 {
+                let both = math.min(last_len + len, 8)
+                hope(all, first(last | piece << (last_len * 8) as u64, both), both, both)
+            }
+            last = piece
+            last_len = len
+            at += len
+        }
+    }
+    return size
+}
+
+fn before(a: *Hope, b: *Hope) -> bool { return a.gain > b.gain || (a.gain == b.gain && (a.len > b.len || (a.len == b.len && a.piece < b.piece))) }
+fn sink(all: []Hope, from: i64, n: i64) {
+    var i = from
+    loop {
+        var k = 2 * i + 1
+        if k >= n { return }
+        if k + 1 < n && before(&all[k + 1], &all[k]) { k += 1 }
+        if !before(&all[k], &all[i]) { return }
+        let x = all[i]
+        all[i] = all[k]
+        all[k] = x
+        i = k
+    }
+}
+
+fn Table.choose(t: *Table, all: []Hope) {
+    t.clear()
+    // The best first: a heap, of which no more than a few hundred are taken.
+    var n = 0
+    loop i in 0..all.len {
+        // What was seen a few times is chance.
+        if all[i].len == 0 || all[i].gain <= all[i].len * 4 { continue }
+        all[n] = all[i]
+        n += 1
+    }
+    var i = n / 2
+    loop i > 0 {
+        i -= 1
+        sink(all, i, n)
+    }
+    loop n > 0 && t.count < ALONE {
+        let _ = t.add(all[0].piece, all[0].len)
+        n -= 1
+        all[0] = all[n]
+        sink(all, 0, n)
+    }
+}
+
+// Pieces of them from all over, as many bytes as are worth looking at.
+fn sample(some: []str, out: *vec.Vec[str]) {
+    var all = 0
+    loop s in some { all += s.len }
+    if all <= SAMPLE {
+        out.extend(some)
+        return
+    }
+    var taken = 0
+    var gone = 0
+    loop s in some {
+        // As far on in what is taken as in what there is.
+        let due = (gone + s.len) as f64 / all as f64 * SAMPLE as f64
+        gone += s.len
+        // Whole ones, as what many have in common is mostly where they begin; of a long one a part.
+        let n = math.min(s.len, 512)
+        if due as i64 - taken < n { continue }
+        let at = (gone *% 7919) % (s.len - n + 1)
+        out.push(s[at..at + n])
+        taken += n
+    }
+}
+
+fn Table.empty(alloc: mem.Allocator) -> Table { return Table { piece: [0; 256], len: [0; 256], count: 0, find: null, alloc } }
+
+fn Table.finder(t: *Table) {
+    let f = mem.create[Finder](t.alloc)
+    f.clear()
+    t.find = f
+}
+
+/// Learns from some of the texts, or all of them; it looks at 64 KB from all over.
+up fn Table.train(some: []str, alloc: mem.Allocator) -> Table {
+    var t = Table.empty(alloc)
+    t.finder()
+    var from = vec.Vec.new[str](alloc)
+    defer from.free()
+    sample(some, &from)
+    var bytes = 256
+    loop s in from.slice() { bytes += s.len }
+    let room = mem.room_pow2(bytes * 2, 1024)
+    let all = mem.alloc_array[Hope](alloc, room)[0..room]
+    defer mem.free_array[Hope](alloc, all.ptr, room)
+    var least = 1 << 60
+    var best_piece: [256]u64 = [0; 256]
+    var best_len: [256]u8 = [0; 256]
+    var best_count = 0
+    loop round in 0..ROUNDS + 1 {
+        let size = t.better(from.slice(), all)
+        if size < least {
+            least = size
+            best_piece = t.piece
+            best_len = t.len
+            best_count = t.count
+        }
+        if round < ROUNDS { t.choose(all) }
+    }
+    t.clear()
+    loop i in 0..best_count { let _ = t.add(best_piece[i], best_len[i] as i64) }
+    return t
+}
+
+// ---------------------------------------------------------------------------
+
+/// Puts a text at the end of `out`, packed. It takes twice its length at the most.
+up fn Table.pack(t: *Table, text: str, out: *vec.Vec[u8]) {
+    let f = t.find
+    if f == null { return }
+    out.reserve(text.len * 2 + 2)
+    let (p, o) = (text.ptr, out.ptr)
+    var to = out.len
+    var at = 0
+    loop at + 8 <= text.len {
+        let x = (^p[at] as ^u64)[0]
+        let what = f.at(x)
+        o[to] = what as u8
+        o[to + 1] = x as u8
+        to += (what >> 16) as i64
+        at += (what >> 8 & 15) as i64
+    }
+    loop at < text.len {
+        let x = eight(^p[at], text.len - at)
+        let what = f.end(x, text.len - at)
+        o[to] = what as u8
+        o[to + 1] = x as u8
+        to += (what >> 16) as i64
+        at += (what >> 8 & 15) as i64
+    }
+    out.len = to
+}
+
+/// Puts what was packed at the end of `out`.
+up fn Table.unpack(t: *Table, packed: []u8, out: *vec.Vec[u8]) -> void ! format.Err {
+    // Eight bytes for each, and eight are written whatever its length is.
+    out.try_reserve(packed.len * 8 + 8) catch { return err(format.Err.NoMemory) }
+    let from = packed.ptr
+    let o = out.ptr
+    var to = out.len
+    var at = 0
+    loop at < packed.len {
+        let c = from[at] as i64
+        at += 1
+        let len = t.len[c] as i64
+        if len > 0 {
+            (^o[to] as ^u64)[0] = t.piece[c]
+            to += len
+            continue
+        }
+        if c != ALONE || at == packed.len { return err(format.Err.Corrupt) }
+        o[to] = from[at]
+        to += 1
+        at += 1
+    }
+    out.len = to
+    return ok()
+}
+
+/// Puts the table at the end of `out`, to be saved with the texts: 2 KB at the most.
+up fn Table.save(t: *Table, out: *vec.Vec[u8]) {
+    out.push(t.count as u8)
+    loop i in 0..t.count {
+        out.push(t.len[i])
+        var piece = t.piece[i]
+        out.extend((&piece as ^u8)[0..t.len[i] as i64])
+    }
+}
+
+// Reads the pieces, and says how many bytes they took.
+fn Table.fill(t: *Table, data: []u8) -> i64 ! format.Err {
+    if data.len == 0 { return err(format.Err.Truncated) }
+    var at = 1
+    loop i in 0..data[0] as i64 {
+        if at == data.len { return err(format.Err.Truncated) }
+        let len = data[at] as i64
+        if len == 0 || len > 8 || data[0] as i64 > ALONE { return err(format.Err.Corrupt) }
+        if at + 1 + len > data.len { return err(format.Err.Truncated) }
+        t.piece[i] = eight(^data.ptr[at + 1], len)
+        t.len[i] = len as u8
+        at += 1 + len
+    }
+    t.count = data[0] as i64
+    return ok(at)
+}
+
+/// The table that `save` wrote, to read with and to pack more.
+up fn Table.load(data: []u8, alloc: mem.Allocator) -> Table ! format.Err {
+    var t = Table.empty(alloc)
+    let _ = try t.fill(data)
+    let (piece, len, count) = (t.piece, t.len, t.count)
+    t.finder()
+    t.clear()
+    // Two in one place, or the same twice: none that `train` made has that.
+    loop i in 0..count {
+        if t.add(piece[i], len[i] as i64) { continue }
+        t.free()
+        return err(format.Err.Corrupt)
+    }
+    return ok(t)
+}
+
+// ---------------------------------------------------------------------------
+
+/// All of them in one row of bytes: the table, where each begins, and the texts.
+up fn pack(all: []str, alloc: mem.Allocator) -> vec.Vec[u8] {
+    var t = Table.train(all, alloc)
+    defer t.free()
+    var small = vec.Vec.new[u8](alloc)
+    defer small.free()
+    var begins = vec.Vec.with_capacity[u64](alloc, all.len + 1)
+    defer begins.free()
+    loop s in all {
+        begins.push(small.len as u64)
+        t.pack(s, &small)
+    }
+    begins.push(small.len as u64)
+    var places = numbers.pack(begins.slice(), alloc)
+    defer places.free()
+    var out = vec.Vec.new[u8](alloc)
+    out.extend(^MARK[..])
+    loop _ in 0..12 { out.push(0) }
+    t.save(&out)
+    (^out.ptr[4] as ^u32)[0] = out.len as u32
+    (^out.ptr[8] as ^u64)[0] = places.len as u64
+    out.extend(places.slice())
+    out.extend(small.slice())
+    return out
+}
+
+/// Texts in the bytes they were packed to: a view of those, good while they are.
+up type Packed = {
+    /// How many there are.
+    len: i64,
+    table: Table,
+    begins: numbers.Packed[u64],
+    small: []u8,
+}
+
+up fn open(data: []u8) -> Packed ! format.Err {
+    let known = math.min(data.len, MARK.len)
+    if (data[0..known] as str) != MARK[0..known] { return err(format.Err.NotThis) }
+    if data.len < 16 { return err(format.Err.Truncated) }
+    var t = Table.empty(&mem.heap)
+    let used = try t.fill(data[16..])
+    let at = 16 + used
+    if at != (^data.ptr[4] as ^u32)[0] as i64 { return err(format.Err.Corrupt) }
+    let long = (^data.ptr[8] as ^i64)[0]
+    if long < 0 { return err(format.Err.Corrupt) }
+    if long > data.len - at { return err(format.Err.Truncated) }
+    let begins = numbers.open[u64](data[at..at + long]) catch |e| { return err(if e == format.Err.Truncated { format.Err.Corrupt } else { e }) }
+    if begins.len == 0 { return err(format.Err.Corrupt) }
+    let small = data[at + long..]
+    // The last says how long all are.
+    let all = begins.get(begins.len - 1)
+    if all > small.len as u64 { return err(format.Err.Truncated) }
+    return ok(Packed { len: begins.len - 1, table: t, begins, small: small[0..all as i64] })
+}
+
+/// Text `i` as it is packed. Two of one row are the same if these are.
+up fn Packed.raw(p: *Packed, i: i64) -> []u8 ! format.Err {
+    assert(i >= 0 && i < p.len)
+    let (a, b) = (p.begins.get(i), p.begins.get(i + 1))
+    if a > b || b > p.small.len as u64 { return err(format.Err.Corrupt) }
+    return ok(p.small[a as i64..b as i64])
+}
+/// Puts text `i` at the end of `out`.
+up fn Packed.get(p: *Packed, i: i64, out: *vec.Vec[u8]) -> void ! format.Err { return p.table.unpack(try p.raw(i), out) }
+
+// ---------------------------------------------------------------------------
+
+test use std.fmt
+test use std.rand
+test use std.testing
+
+test fn many(n: i64, alloc: mem.Allocator) -> vec.Vec[str] {
+    var all = vec.Vec.new[str](alloc)
+    let kinds: [5]str = ["https://www.example.org/shop/item?id=", "kit/compress/base/", "anna.", "", "C:\\Users\\"]
+    loop i in 0..n { all.push(fmt.format(alloc, "{}{}{}", kinds[i % 5], i * 7919 % 10007, if i % 5 == 2 { "@mail.example.com" } else { "" })) }
+    return all
+}
+
+test "each comes back, and what is the same stays the same" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    let a = &testing.alloc
+    loop n in [0, 1, 2, 50, 3000][..] {
+        var all = many(n, &arena)
+        if n > 10 {
+            all.ptr[3] = ""
+            all.ptr[4] = "\x00\xFF\x00\xFE any bytes \x80"
+            all.ptr[n - 1] = all.ptr[0]
+        }
+        var long = 0
+        loop s in all.slice() { long += s.len }
+        var small = pack(all.slice(), a)
+        defer small.free()
+        if n == 3000 { assert(small.len * 2 < long) }
+        var kept = try open(small.slice())
+        assert(kept.len == n)
+        var line = vec.Vec.new[u8](a)
+        defer line.free()
+        loop i in 0..n {
+            line.clear()
+            try kept.get(i, &line)
+            assert((line.slice() as str) == all.ptr[i])
+        }
+        if n > 10 { assert((try kept.raw(0) as str) == (try kept.raw(n - 1) as str)) }
+    }
+}
+
+test "a table by itself, saved and read again" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    let a = &testing.alloc
+    var all = many(400, &arena)
+    var t = Table.train(all.slice(), a)
+    defer t.free()
+    var kept = vec.Vec.new[u8](a)
+    defer kept.free()
+    t.save(&kept)
+    assert(kept.len <= 1 + 255 * 9)
+    var u = try Table.load(kept.slice(), a)
+    defer u.free()
+    var x = vec.Vec.new[u8](a)
+    defer x.free()
+    var y = vec.Vec.new[u8](a)
+    defer y.free()
+    // Texts it has not seen, too, and those that end inside of a piece.
+    loop s in ["https://www.exam", "h", "", "something else", "\xFF\xFF", "https://www.example.org/shop/item?id=77"][..] {
+        x.clear()
+        y.clear()
+        t.pack(s, &x)
+        u.pack(s, &y)
+        assert((x.slice() as str) == (y.slice() as str) && x.len <= 2 * s.len)
+        y.clear()
+        try u.unpack(x.slice(), &y)
+        assert((y.slice() as str) == s)
+    }
+    loop n in 0..kept.len {
+        var v = Table.load(kept.slice()[0..n], a) catch |e| {
+            assert(e == format.Err.Truncated)
+            continue
+        }
+        v.free()
+        assert(false)
+    }
+}
+
+test "what was made to do harm does none" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    let a = &testing.alloc
+    var all = many(200, &arena)
+    var small = pack(all.slice(), a)
+    defer small.free()
+    let data = small.slice()
+    var line = vec.Vec.new[u8](a)
+    defer line.free()
+    loop n in 0..data.len {
+        let _ = open(data[0..n]) catch |e| {
+            assert(e == format.Err.Truncated || e == format.Err.Corrupt)
+            continue
+        }
+        assert(false)
+    }
+    var r = rand.Rng.new(4)
+    loop at in 0..data.len {
+        let was = data[at]
+        data[at] = r.next_u64() as u8
+        defer data[at] = was
+        var kept = open(data) catch { continue }
+        loop i in 0..math.min(kept.len, 200) {
+            line.clear()
+            kept.get(i, &line) catch { continue }
+        }
+    }
+}

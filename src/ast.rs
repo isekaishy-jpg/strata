@@ -1,5 +1,12 @@
 use crate::diag::Span;
 
+/// A program's text for a message or a path: a string from the source holds one `char` per byte
+/// (`é` is two), and this is what those bytes say.
+pub fn text_said(held: &str) -> String {
+    let bytes: Vec<u8> = held.chars().map(|c| c as u8).collect();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 #[derive(Debug, Clone)]
 pub struct ModuleAst {
     pub items: Vec<Item>,
@@ -183,9 +190,13 @@ pub enum ItemKind {
     },
 }
 
+/// A value parameter's argument that is more than a number or a name.
+pub const NOT_WORKED_OUT_IN_BRACKETS: &str = "a value in these brackets is a number, `true`, `false` or a constant's name: name this one with a `let` first";
+
 #[derive(Debug, Clone)]
 pub struct TypeParam {
     pub name: String,
+    pub span: Span,
     pub bounds: Vec<TypeExpr>,
 }
 
@@ -421,12 +432,30 @@ pub enum LoopKind {
         var: String,
         start: Expr,
         end: Expr,
+        /// `a..=b`: `end` has a turn too.
+        through: bool,
     },
     Each {
         index_var: Option<String>,
         var: String,
+        /// `loop &x in xs`: `x` points to the item where it lies.
+        view: bool,
+        /// `loop try x in it`: a failure to give the next item leaves the function.
+        tried: bool,
         iterable: Expr,
     },
+}
+
+impl LoopKind {
+    /// The names it gives its body.
+    pub fn names(&self) -> impl Iterator<Item = &String> {
+        let (index, item) = match self {
+            LoopKind::Infinite | LoopKind::While(_) => (None, None),
+            LoopKind::Range { var, .. } => (None, Some(var)),
+            LoopKind::Each { index_var, var, .. } => (index_var.as_ref(), Some(var)),
+        };
+        index.into_iter().chain(item)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -521,6 +550,37 @@ pub enum RestKind {
 }
 
 impl Pattern {
+    /// Call `f` on each name it binds. (One with a capital is a variant's or a constant's.)
+    pub fn each_name(&self, f: &mut dyn FnMut(&str)) {
+        match self {
+            Pattern::Named { path, args, .. } if args.is_empty() && path.len() == 1 => {
+                if !path[0].starts_with(|c: char| c.is_ascii_uppercase()) {
+                    f(&path[0]);
+                }
+            }
+            Pattern::Named { args: parts, .. } | Pattern::Tuple(parts, _) | Pattern::Or(parts) => parts.iter().for_each(|p| p.each_name(f)),
+            Pattern::View(name, _) => f(name),
+            Pattern::Ok(Some(p), _) | Pattern::Err(p, _) => p.each_name(f),
+            Pattern::Record { fields, .. } => fields.iter().for_each(|field| field.pattern.each_name(f)),
+            Pattern::List { front, rest, back, .. } => {
+                front.iter().chain(back).for_each(|p| p.each_name(f));
+                if let Some(Rest { kind: RestKind::Slice(name) | RestKind::Row(name), .. }) = rest {
+                    f(name);
+                }
+            }
+            Pattern::TextAnd { rest: Rest { kind: RestKind::Slice(name) | RestKind::Row(name), .. }, .. } => f(name),
+            Pattern::Wildcard
+            | Pattern::Int(..)
+            | Pattern::Range { .. }
+            | Pattern::Bool(_)
+            | Pattern::Null
+            | Pattern::Equal(..)
+            | Pattern::Text(..)
+            | Pattern::TextAnd { .. }
+            | Pattern::Ok(None, _) => {}
+        }
+    }
+
     /// Whether some part of it is bound as `&name`.
     pub fn has_view(&self) -> bool {
         match self {
@@ -571,7 +631,7 @@ pub enum ExprKind {
     Int(i64),
     /// A decimal literal above the signed 64-bit range. Only a `u64` can hold it.
     UInt(u64),
-    Float(f64),
+    Float(crate::lexer::Real),
     Bool(bool),
     Str(String),
     Char(u8),
@@ -663,10 +723,14 @@ pub enum ExprKind {
     },
     /// A branch of an `if` or `match` expression written as a block: statements, then the
     /// value of the last line. A branch of one expression is that expression, not a `Block`.
+    /// One that leaves instead ends in the statement that does, and its value is `Left`.
     Block {
         stmts: Vec<Stmt>,
         value: Box<Expr>,
     },
+    /// Where a branch would give its value, had the statement before not left. Only the value
+    /// of a `Block`.
+    Left,
     FnLit {
         params: Vec<Param>,
         ret: Option<Box<TypeExpr>>,

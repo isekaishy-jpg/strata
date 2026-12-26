@@ -66,7 +66,7 @@ fn timed_runs(input: &Path, exe: &[u8], runs: usize, told: &dyn Fn(&Path) -> Res
     let mut outcome = Ok(());
     for run in 0..=runs {
         let started = Instant::now();
-        let output = Command::new(&exe_path).env(crate::project::files::TOLD, &told).output();
+        let output = crate::job::output(Command::new(&exe_path).env(crate::project::files::TOLD, &told));
         let elapsed = started.elapsed().as_secs_f64() * 1000.0;
         match output {
             Err(e) => outcome = Err(format!("failed to execute benchmark: {e}")),

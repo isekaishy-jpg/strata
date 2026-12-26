@@ -1,0 +1,580 @@
+//! Reading what LZMA has packed, without the head and end that a file has around it: `lzma`, `lzip`, `xz`, `zip` and `seven`
+//! are made of this.
+//!
+//!     let taken = try read.one_onto(&out, data, read.Shape { }, size, most)      // LZMA: `size` if it is known, else -1
+//!     let taken = try read.two_onto(&out, data, window, most)                    // LZMA2: says itself where it ends
+//!
+//! LZMA2 is LZMA in chunks of 64 KB at most, each of which can also be stored, or begin anew.
+
+use std.mem
+use std.vec
+use kit.compress.base.copy
+use kit.compress.base.range
+use kit.compress.base.stream
+use kit.compress.format
+
+/// What has to be known to read it.
+up type Shape = {
+    /// How many bits of the byte before, and of the place, tell which odds a byte has; how many of the place all else has.
+    lc: i64 = 3,
+    lp: i64 = 0,
+    pb: i64 = 2,
+    /// The furthest back that anything refers to.
+    window: i64 = 8 << 20,
+}
+/// The byte that says `lc`, `lp` and `pb`, in every format; `null` if there is no such.
+up fn Shape.of(b: u8, window: i64) -> ?Shape {
+    if b >= 225 { return null }
+    let least = 4096
+    return Shape { lc: b as i64 % 9, lp: b as i64 / 9 % 5, pb: b as i64 / 45, window: if window < least { least } else { window } }
+}
+up fn Shape.byte(s: *Shape) -> u8 { return ((s.pb * 5 + s.lp) * 9 + s.lc) as u8 }
+
+// Where each kind of odds begins. All are in one row; there are 12 states, by what the last few were, and up to 16 places.
+up let MATCH = 0
+up let AGAIN = 192
+up let NOT_FIRST = 204
+up let NOT_SECOND = 216
+up let NOT_THIRD = 228
+up let LONG = 240
+up let SLOT = 432
+up let FAR = 688
+up let ALIGN = 816
+// How long: two choices, then for 16 places 8 short ones each and 8 middle ones, then 256 long ones.
+up let LEN = 832
+up let AGAIN_LEN = 1360
+up let SHORT = 16
+up let MIDDLE = 144
+up let LARGE = 272
+up let BYTES = 1888
+
+/// The most bytes that one step takes.
+up let STEP: i64 = 20
+/// The longest repeat.
+up let LONGEST: i64 = 273
+
+// Why it stopped.
+up type Stop =
+    /// No more input that is sure to be enough for a step.
+    | Input
+    | Room
+    /// The mark for the end.
+    | End
+    /// A step went beyond `end`.
+    | Beyond
+    | Corrupt
+
+/// How far reading is.
+up type Core = {
+    odds: []u16,
+    shape: Shape,
+    state: i64 = 0,
+    // The last four distances.
+    a: i64 = 1,
+    b: i64 = 1,
+    c: i64 = 1,
+    d: i64 = 1,
+    z: range.Reader,
+    /// Where in the output the oldest byte is that may be referred to, and what is to be added to a place to count from it.
+    begin: i64 = 0,
+    turn: i64 = 0,
+    alloc: mem.Allocator,
+}
+up fn Core.new(shape: Shape, alloc: mem.Allocator) -> Core {
+    let n = BYTES + (0x300 << (shape.lc + shape.lp))
+    var k = Core { odds: mem.alloc_array[u16](alloc, n)[0..n], shape, z: range.Reader { range: 0, code: 0, at: "".ptr }, alloc }
+    loop i in 0..n { k.odds[i] = range.EVEN }
+    return k
+}
+up fn Core.free(k: *Core) { mem.free_array[u16](k.alloc, k.odds.ptr, k.odds.len) }
+/// Forgets all but where the output is, and takes another shape.
+up fn Core.reset(k: *Core, shape: Shape) {
+    let n = BYTES + (0x300 << (shape.lc + shape.lp))
+    if n > k.odds.len {
+        k.free()
+        k.odds = mem.alloc_array[u16](k.alloc, n)[0..n]
+    }
+    loop i in 0..n { k.odds[i] = range.EVEN }
+    k.shape = shape
+    k.state = 0
+    k.a = 1
+    k.b = 1
+    k.c = 1
+    k.d = 1
+}
+
+// A byte where the odds are other ones while it is the same as `after`, which the last repeat would go on with.
+fn unlike(z: *range.Reader, p: ^u16, after: u8) -> i64 {
+    var y = z.*
+    var (m, like, same) = (1, after as i64, 0x100)
+    loop _ in 0..8 {
+        like <<= 1
+        let x = y.any_bit[-3](^p[same + (like & same) + m])
+        m = m << 1 | x
+        same &= ~(like ^ (0 - x))
+    }
+    z.* = y
+    return m
+}
+// A byte.
+fn literal(z: *range.Reader, p: ^u16) -> i64 {
+    var y = z.*
+    var m = 1
+    loop _ in 0..8 { m = m << 1 | y.any_bit[-4](^p[m]) }
+    z.* = y
+    return m
+}
+
+/// Reads on from `out[o]`, step by step, until one would begin at `stop` or later, or with less than `STEP` bytes before
+/// `last`. No step may end after `end`; from there to `room` anything can be written. `stop` is `LONGEST + copy.PAST` before
+/// `room`, or is `end`.
+up fn Core.run(k: *Core, last: ^u8, out: ^u8, o: *i64, stop: i64, end: i64, room: i64) -> Stop {
+    let odds = k.odds.ptr
+    let (place_mask, lit_mask, lc) = ((1 << k.shape.pb) - 1, (1 << k.shape.lp) - 1, k.shape.lc)
+    let (begin, turn, window) = (k.begin, k.turn, k.shape.window)
+    var z = range.Reader { range: k.z.range, code: k.z.code, at: k.z.at }
+    var (at, state) = (o.*, k.state)
+    var (a, b, c, d) = (k.a, k.b, k.c, k.d)
+    var why = Stop.Room
+    loop at < stop {
+        if z.at as i64 > last as i64 {
+            why = Stop.Input
+            break
+        }
+        let place = (at + turn) & place_mask
+        if z.bit(^odds[MATCH + state * 16 + place]) == 0 {
+            let before = if at > begin { out[at - 1] as i64 } else { 0 }
+            let p: ^u16 = ^odds[BYTES + 0x300 * ((((at + turn) & lit_mask) << lc) + (before >> (8 - lc)))]
+            var m = 0
+            if state < 7 {
+                m = literal(&z, p)
+                state = if state < 4 { 0 } else { state - 3 }
+            } else {
+                m = unlike(&z, p, out[at - a])
+                state = if state < 10 { state - 3 } else { state - 6 }
+            }
+            out[at] = m as u8
+            at += 1
+            continue
+        }
+        // One of the last distances, or a new one, which comes after how long it is.
+        let new = z.bit(^odds[AGAIN + state]) == 0
+        var q: ^u16 = ^odds[LEN]
+        if !new {
+            if at == begin {
+                why = Stop.Corrupt
+                break
+            }
+            if z.bit(^odds[NOT_FIRST + state]) == 0 {
+                if z.bit(^odds[LONG + state * 16 + place]) == 0 {
+                    state = if state < 7 { 9 } else { 11 }
+                    if a > at - begin {
+                        why = Stop.Corrupt
+                        break
+                    }
+                    out[at] = out[at - a]
+                    at += 1
+                    continue
+                }
+            } else {
+                var far = b
+                if z.bit(^odds[NOT_SECOND + state]) != 0 {
+                    far = c
+                    if z.bit(^odds[NOT_THIRD + state]) != 0 {
+                        far = d
+                        d = c
+                    }
+                    c = b
+                }
+                b = a
+                a = far
+            }
+            q = ^odds[AGAIN_LEN]
+        }
+        var (n, bits) = (2, 3)
+        if z.bit(q) == 0 {
+            q = ^q[SHORT + place * 8]
+        } else if z.bit(^q[1]) == 0 {
+            n = 10
+            q = ^q[MIDDLE + place * 8]
+        } else {
+            n = 18
+            bits = 8
+            q = ^q[LARGE]
+        }
+        n += z.tree(q, bits)
+        if new {
+            state = if state < 7 { 7 } else { 10 }
+            d = c
+            c = b
+            b = a
+            q = ^odds[SLOT + (if n < 6 { n - 2 } else { 3 }) * 64]
+            let slot = z.tree(q, 6)
+            if slot < 4 {
+                a = slot + 1
+            } else {
+                var more = (slot >> 1) - 1
+                a = (2 | (slot & 1)) << more
+                q = ^odds[FAR + a - slot]
+                if slot >= 14 {
+                    a += z.straight(more - 4) << 4
+                    more = 4
+                    q = ^odds[ALIGN]
+                }
+                a += z.tree_low(q, more)
+                a += 1
+                if a == 1 << 32 {
+                    why = Stop.End
+                    break
+                }
+            }
+        } else {
+            state = if state < 7 { 8 } else { 11 }
+        }
+        if a > at - begin || a > window {
+            why = Stop.Corrupt
+            break
+        }
+        if n > end - at {
+            why = Stop.Beyond
+            break
+        }
+        if n + copy.PAST <= room - at { copy.repeat(^out[at], a, n) } else { copy.repeat_exact(^out[at], a, n) }
+        at += n
+    }
+    k.z.range = z.range
+    k.z.code = z.code
+    k.z.at = z.at
+    k.state = state
+    k.a = a
+    k.b = b
+    k.c = c
+    k.d = d
+    o.* = at
+    return why
+}
+
+// Whether the end is as it should be, once all bytes are there: with a mark for it, if there has to be one or is one.
+fn Core.at_end(k: *Core, at: i64) -> void ! format.Err {
+    let z = &k.z
+    z.settle()
+    if z.code == 0 { return ok() }
+    let odds = k.odds.ptr
+    let place = (at + k.turn) & ((1 << k.shape.pb) - 1)
+    if z.bit(^odds[MATCH + k.state * 16 + place]) == 0 || z.bit(^odds[AGAIN + k.state]) != 0 { return err(format.Err.Corrupt) }
+    let q: ^u16 = ^odds[LEN]
+    if z.bit(q) != 0 || z.tree(^q[SHORT + place * 8], 3) != 0 || z.tree(^odds[SLOT], 6) != 63 { return err(format.Err.Corrupt) }
+    if z.straight(26) != (1 << 26) - 1 || z.tree_low(^odds[ALIGN], 4) != 15 { return err(format.Err.Corrupt) }
+    z.settle()
+    return if z.code == 0 { ok() } else { err(format.Err.Corrupt) }
+}
+
+fn between(a: ^u8, b: ^u8) -> i64 { return b as i64 - a as i64 }
+
+/// A `Vec` in memory that is there already, for `one_onto` and `two_onto` with `most` as large as `room`. It is not to be
+/// freed; `alloc` is what they work with.
+up fn over(room: []u8, alloc: mem.Allocator) -> vec.Vec[u8] {
+    var out = vec.Vec.new[u8](alloc)
+    out.ptr = room.ptr
+    out.cap = room.len
+    return out
+}
+
+/// Reads LZMA from the beginning of `data`, up to the end that it has, and puts it after what is in `out`. `size` is how much
+/// it is, or -1 if a mark says where it ends. Gives how many bytes of `data` it was. `TooLarge` if it is more than `most`.
+up fn one_onto(out: *vec.Vec[u8], data: []u8, shape: Shape, size: i64, most: i64) -> i64 ! format.Err {
+    if data.len < 5 { return err(format.Err.Truncated) }
+    if data[0] != 0 { return err(format.Err.Corrupt) }
+    if size > most { return err(format.Err.TooLarge) }
+    var k = Core.new(shape, out.alloc)
+    defer k.free()
+    let from = out.len
+    let end = from + if size >= 0 { size } else { most }
+    k.begin = from
+    k.turn = -from
+    // The last bytes are read from a copy that has room after it, so that a step may read beyond them.
+    var tail: [64]u8 = [0; 64]
+    let far = if data.len > STEP + 5 { data.len - STEP } else { 0 }
+    mem.copy_bytes(^tail[0], ^data.ptr[far], data.len - far)
+    var near = far == 0
+    k.z = range.Reader.new(if near { ^tail[0] } else { data.ptr })
+    var why = Stop.Room
+    loop {
+        // Room for the longest step, and twice as much each time.
+        var cap = out.len + LONGEST + copy.PAST
+        if cap < 2 * out.cap { cap = 2 * out.cap }
+        if cap < from + 65536 { cap = from + 65536 }
+        if cap > end { cap = end }
+        out.try_reserve(cap - out.len) catch { return err(format.Err.NoMemory) }
+        let stop = if out.cap >= end { end } else { out.cap - LONGEST - copy.PAST }
+        why = k.run(if near { ^tail[data.len - far] } else { ^data.ptr[far - 1] }, out.ptr, &out.len, stop, end, out.cap)
+        if !near && k.z.at as i64 >= data.ptr as i64 + far {
+            k.z.at = ^tail[between(^data.ptr[far], k.z.at)]
+            near = true
+            if why == Stop.Input { continue }
+        }
+        if why != Stop.Room || out.len >= end { break }
+    }
+    // Beyond its end there were zeros, which can look like anything.
+    if why == Stop.Input || (near && far + between(^tail[0], k.z.at) > data.len) { return err(format.Err.Truncated) }
+    if why == Stop.Corrupt || (size >= 0 && (why == Stop.Beyond || out.len < end)) { return err(format.Err.Corrupt) }
+    if why == Stop.Beyond { return err(format.Err.TooLarge) }
+    if why == Stop.Room {
+        // Where its size is not known, all that was allowed is there, and only the mark may follow.
+        k.at_end(out.len) catch |e| { return err(if size < 0 { format.Err.TooLarge } else { e }) }
+    } else {
+        k.z.settle()
+        if k.z.code != 0 { return err(format.Err.Corrupt) }
+    }
+    let taken = if near { far + between(^tail[0], k.z.at) } else { between(data.ptr, k.z.at) }
+    return if taken > data.len { err(format.Err.Truncated) } else { ok(taken) }
+}
+
+// What stands before a chunk of LZMA2.
+type Chunk = { head: i64, size: i64 = 0, packed: i64 = 0, stored: bool = false, new: bool = false, reset: bool = false, shape: u8 = 255 }
+// How long a head with this first byte is.
+fn head_len(first: u8) -> i64 { return if first == 0 { 1 } else if first < 3 { 3 } else if first < 0xc0 { 5 } else { 6 } }
+fn Chunk.of(b: []u8) -> Chunk ! format.Err {
+    let c = b[0]
+    if c == 0 { return ok(Chunk { head: 1 }) }
+    if c > 2 && c < 0x80 { return err(format.Err.Corrupt) }
+    let low = (b[1] as i64 << 8 | b[2] as i64) + 1
+    if c < 3 { return ok(Chunk { head: 3, size: low, packed: low, stored: true, new: c == 1 }) }
+    return ok(Chunk {
+        head: head_len(c), size: low + ((c & 31) as i64 << 16), packed: (b[3] as i64 << 8 | b[4] as i64) + 1, new: c >= 0xe0, reset: c >= 0xa0,
+        shape: if c >= 0xc0 { b[5] } else { 255 },
+    })
+}
+
+// What LZMA2 needs from one chunk to the next.
+type Two = { k: Core, begun: bool = false, shaped: bool = false }
+fn Two.new(window: i64, alloc: mem.Allocator) -> Two {
+    var k = Core.new(Shape { window }, alloc)
+    return Two { k }
+}
+// Gets ready for `c`, whose first byte goes to `at`.
+fn Two.begin(t: *Two, c: *Chunk, at: i64) -> void ! format.Err {
+    if c.new {
+        t.k.begin = at
+        t.k.turn = -at
+        t.begun = true
+        t.shaped = false
+    }
+    if !t.begun { return err(format.Err.Corrupt) }
+    if c.stored { return ok() }
+    var shape = t.k.shape
+    if c.shape != 255 {
+        let s = Shape.of(c.shape, shape.window)
+        if s == null || s.lc + s.lp > 4 { return err(format.Err.Corrupt) }
+        shape = s
+        t.shaped = true
+    }
+    if !t.shaped || c.packed < 5 { return err(format.Err.Corrupt) }
+    if c.reset { t.k.reset(shape) }
+    return ok()
+}
+// Whether a chunk that ends at `end` was read to its end, and no further.
+fn Two.at_end(t: *Two, why: Stop, end: ^u8) -> void ! format.Err {
+    if why != Stop.Room { return err(format.Err.Corrupt) }
+    t.k.z.settle()
+    return if t.k.z.code != 0 || t.k.z.at != end { err(format.Err.Corrupt) } else { ok() }
+}
+
+/// Reads LZMA2 from the beginning of `data` up to its end, and puts it after what is in `out`. Gives how many bytes of `data`
+/// it was. `TooLarge` if it is more than `most`.
+up fn two_onto(out: *vec.Vec[u8], data: []u8, window: i64, most: i64) -> i64 ! format.Err {
+    var t = Two.new(window, out.alloc)
+    defer t.k.free()
+    let top = out.len + most
+    // A copy of a chunk that has too little after it for a step to read beyond.
+    var copied = vec.Vec.new[u8](out.alloc)
+    defer copied.free()
+    var i = 0
+    loop {
+        if i >= data.len || data.len - i < head_len(data[i]) { return err(format.Err.Truncated) }
+        var c = try Chunk.of(data[i..])
+        i += c.head
+        if c.size == 0 { return ok(i) }
+        try t.begin(&c, out.len)
+        if c.packed > data.len - i { return err(format.Err.Truncated) }
+        if c.size > top - out.len { return err(format.Err.TooLarge) }
+        out.try_reserve(c.size) catch { return err(format.Err.NoMemory) }
+        var from: ^u8 = ^data.ptr[i]
+        i += c.packed
+        if c.stored {
+            mem.copy_bytes(^out.ptr[out.len], from, c.size)
+            out.len += c.size
+            continue
+        }
+        if from[0] != 0 { return err(format.Err.Corrupt) }
+        if data.len - i < STEP {
+            copied.clear()
+            copied.reserve(c.packed + STEP)
+            copied.extend(from[0..c.packed])
+            loop _ in 0..STEP { copied.push(0) }
+            from = copied.ptr
+        }
+        t.k.z = range.Reader.new(from)
+        let end = out.len + c.size
+        let why = t.k.run(^from[c.packed], out.ptr, &out.len, end, end, out.cap)
+        try t.at_end(why, ^from[c.packed])
+    }
+}
+
+// ---------------------------------------------------------------------------
+
+/// The buffer that a `Flow` reads from has to have so many bytes at least.
+up let ROOM: i64 = 1 << 17
+// So much is unpacked at once at most.
+let PIECE: i64 = 65536
+
+/// The same as it comes: `fill` unpacks some more to `w`, whose `give` gives it out.
+up type Flow = {
+    w: stream.Window,
+    /// All of it was unpacked, and the input stands behind it.
+    done: bool = false,
+    t: Two,
+    // Whether it is LZMA2; what is still to come, of it or of the chunk, -1 if that is not known.
+    two: bool,
+    left: i64,
+    begun: bool = false,
+    // Of the chunk that is being read.
+    end: ^u8,
+    packed: i64 = 0,
+}
+fn flow(two: bool, shape: Shape, left: i64, alloc: mem.Allocator) -> Flow ! format.Err {
+    // What is known to be short needs no more room than it is long.
+    let keep = if left >= 0 && !two && left < shape.window { left } else { shape.window }
+    var w = try stream.Window.new(keep, PIECE + LONGEST + copy.PAST, alloc)
+    return ok(Flow { w, two, t: Two { k: Core.new(shape, alloc) }, left, end: "".ptr })
+}
+/// LZMA of `size` bytes, or -1 if a mark says where it ends.
+up fn Flow.one(shape: Shape, size: i64, alloc: mem.Allocator) -> Flow ! format.Err { return flow(false, shape, size, alloc) }
+up fn Flow.two(window: i64, alloc: mem.Allocator) -> Flow ! format.Err { return flow(true, Shape { window }, 0, alloc) }
+/// Gets ready for more LZMA2 that has nothing to do with what was before, once that is `done` and given out.
+up fn Flow.again(f: *Flow) {
+    f.done = false
+    f.t.begun = false
+}
+up fn Flow.free(f: *Flow) {
+    f.w.free()
+    f.t.k.free()
+}
+
+// `n` bytes, if there are as many, and in any case room to read `STEP` beyond them.
+fn beyond(from: *stream.In, n: i64) -> []u8 ! format.Err {
+    loop from.rest().len < n + STEP && !from.ended { try from.more() }
+    // The last ones go to the front, so there is room behind them.
+    if from.rest().len < n + STEP {
+        try from.more()
+        // Zeros, so that what is cut short is always refused for the same reason.
+        mem.zero_bytes(^from.buf.ptr[from.end], if from.buf.len - from.end < STEP { from.buf.len - from.end } else { STEP })
+    }
+    return ok(from.rest())
+}
+
+fn Flow.fill_one(f: *Flow, from: *stream.In) -> void ! format.Err {
+    let k = &f.t.k
+    let w = &f.w
+    if !f.begun {
+        let b = try from.have(5)
+        if b[0] != 0 { return err(format.Err.Corrupt) }
+        k.z = range.Reader.new(b.ptr)
+        from.skip(5)
+        f.begun = true
+    }
+    let end = if f.left >= 0 { w.at + f.left } else { 1 << 62 }
+    var stop = w.buf.len - LONGEST - copy.PAST
+    if stop > w.at + PIECE { stop = w.at + PIECE }
+    if stop > end { stop = end }
+    let before = w.at
+    var why = Stop.Input
+    loop why == Stop.Input {
+        let b = try beyond(from, STEP)
+        k.z.at = b.ptr
+        let last = if from.ended { b.len } else { b.len - STEP }
+        why = k.run(^b.ptr[last], w.buf.ptr, &w.at, stop, end, w.buf.len)
+        let taken = between(b.ptr, k.z.at)
+        if taken > b.len { return err(format.Err.Truncated) }
+        from.skip(taken)
+    }
+    if f.left >= 0 { f.left -= w.at - before }
+    if why == Stop.Room && f.left != 0 { return ok() }
+    if why == Stop.Corrupt || why == Stop.Beyond || (why == Stop.End && f.left > 0) { return err(format.Err.Corrupt) }
+    let b = try beyond(from, STEP)
+    k.z.at = b.ptr
+    if why == Stop.Room {
+        try k.at_end(w.at)
+    } else {
+        k.z.settle()
+        if k.z.code != 0 { return err(format.Err.Corrupt) }
+    }
+    let taken = between(b.ptr, k.z.at)
+    if taken > b.len { return err(format.Err.Truncated) }
+    from.skip(taken)
+    f.done = true
+    return ok()
+}
+
+fn Flow.fill_two(f: *Flow, from: *stream.In) -> void ! format.Err {
+    let k = &f.t.k
+    let w = &f.w
+    if f.left == 0 {
+        let first = try from.have(1)
+        let h = try from.have(head_len(first[0]))
+        var c = try Chunk.of(h)
+        from.skip(c.head)
+        if c.size == 0 {
+            f.done = true
+            return ok()
+        }
+        try f.t.begin(&c, w.at)
+        f.left = c.size
+        f.packed = if c.stored { 0 } else { c.packed }
+        if !c.stored {
+            let b = try beyond(from, c.packed)
+            if b.len < c.packed { return err(format.Err.Truncated) }
+            if b[0] != 0 { return err(format.Err.Corrupt) }
+            k.z = range.Reader.new(b.ptr)
+            f.end = ^b.ptr[c.packed]
+        }
+    }
+    let room = w.buf.len - LONGEST - copy.PAST - w.at
+    if f.packed == 0 {
+        let _ = try from.have(1)
+        let b = from.rest()
+        var n = if b.len < f.left { b.len } else { f.left }
+        if n > room { n = room }
+        mem.copy_bytes(^w.buf.ptr[w.at], b.ptr, n)
+        w.at += n
+        f.left -= n
+        from.skip(n)
+        return ok()
+    }
+    let end = w.at + f.left
+    let stop = if f.left <= room { end } else { w.at + room }
+    let why = k.run(f.end, w.buf.ptr, &w.at, stop, end, w.buf.len)
+    f.left = end - w.at
+    if f.left > 0 && why == Stop.Room { return ok() }
+    try f.t.at_end(why, f.end)
+    from.skip(f.packed)
+    return ok()
+}
+
+/// Unpacks some more from `from`, a part or nothing if that was the end, which `done` says. All that is ready has to be given
+/// out before.
+up fn Flow.fill(f: *Flow, from: *stream.In) -> void ! format.Err {
+    let before = f.w.at
+    f.w.make_room()
+    let moved = before - f.w.at
+    if moved > 0 {
+        let k = &f.t.k
+        k.turn += moved
+        k.begin = if k.begin > moved { k.begin - moved } else { 0 }
+    }
+    if f.two { try f.fill_two(from) } else { try f.fill_one(from) }
+    return ok()
+}
+
+// ---------------------------------------------------------------------------
+// Tested with what `write` packs, and with other programs' files in `lzma`, `xz` and `lzip`.

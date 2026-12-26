@@ -29,6 +29,7 @@ extern "kernel32.dll" fn CreateProcessW(
     startup_info: ?*u8,
     proc_info: ?*u8,
 ) -> i32
+extern "kernel32.dll" fn GetFullPathNameW(name: ?^u16, length: u32, buffer: ?^u16, file_part: ?*u8) -> u32
 extern "kernel32.dll" fn WaitForSingleObject(handle: ?*u8, ms: u32) -> u32
 extern "kernel32.dll" fn GetExitCodeProcess(handle: ?*u8, exit_code: ?*u32) -> i32
 extern "kernel32.dll" fn CloseHandle(handle: ?*u8) -> i32
@@ -190,18 +191,53 @@ fn put_backslashes(dst: ?^u8, n: i64, count: i64) -> i64 {
     return k
 }
 
-// Whether `name` is a batch file's, which Windows starts through `cmd.exe`: by its ending, in any
-// case, the spaces and dots Windows drops from a name's end left out.
-fn is_batch(name: str) -> bool {
-    var n = name.len
-    loop n > 0 && (name[n - 1] == ' ' || name[n - 1] == '.') {
+// Whether a name, `len` units of `w`, ends as a batch file's does, in any case, what Windows may drop
+// from a name's end left out: spaces and dots, and slashes before those.
+fn ends_as_batch(w: ^u16, len: i64) -> bool {
+    var n = len
+    loop n > 0 && (w[n - 1] == ' ' || w[n - 1] == '.' || w[n - 1] == '\\' || w[n - 1] == '/') {
         n -= 1
     }
     if n < 4 {
         return false
     }
-    let end = name[n - 4..n]
-    return str.compare_ignore_case(end, ".bat") == 0 || str.compare_ignore_case(end, ".cmd") == 0
+    var bat = true
+    var cmd = true
+    loop i in 0..4 {
+        // A letter as a small one; a dot stays what it is.
+        let c = w[n - 4 + i] | 0x20
+        bat = bat && c == ".bat"[i] as u16
+        cmd = cmd && c == ".cmd"[i] as u16
+    }
+    return bat || cmd
+}
+
+// Whether `name` is a batch file's, which Windows starts through `cmd.exe`. It goes by the ending of
+// the file the name comes to, which need not be that of the name: `a.bat/b/..` is `a.bat`, as
+// `a.bat/.` is (BUG 764).
+fn is_batch(name: str) -> bool {
+    let w = utf8.wide_temp(name)
+    if w == null {
+        return false
+    }
+    defer mem.free_temp(w as ?^u8)
+    var len: i64 = 0
+    loop w[len] != 0 {
+        len += 1
+    }
+    if ends_as_batch(w, len) {
+        return true
+    }
+    // Spaces after the name go before the rest is made out.
+    loop len > 0 && w[len - 1] == ' ' {
+        len -= 1
+        w[len] = 0
+    }
+    let need = GetFullPathNameW(w, 0, null, null) as i64
+    let full = mem.alloc_temp((need + 1) * 2) as ^u16
+    defer mem.free_temp(full as ?^u8)
+    let got = GetFullPathNameW(w, need as u32, full, null) as i64
+    return got < need && ends_as_batch(full, got)
 }
 
 // The command line for a batch file, as `quote_into`. `cmd.exe` knows no escapes: a quote opens or
@@ -284,7 +320,7 @@ fn has_nul(t: str) -> bool {
 /// holds a quote (a name has no escapes), or when any argument holds a NUL. A batch file, `.bat` or
 /// `.cmd`, is run by `cmd.exe`, which reads a line by rules of its own: every argument is quoted for
 /// it, and one that holds a quote, a `%` or a line's end, which it cannot be kept from acting on,
-/// gives null.
+/// gives null, as does a `%` in the file's own name: it would run another file.
 up fn command_line(args: []str, alloc: mem.Allocator) -> ?str {
     if args.len == 0 {
         return null
@@ -301,7 +337,7 @@ up fn command_line(args: []str, alloc: mem.Allocator) -> ?str {
     }
     let batch = is_batch(args[0])
     if batch {
-        loop k in 1..args.len {
+        loop k in 0..args.len {
             loop i in 0..args[k].len {
                 match args[k][i] {
                     '"' | '%' | '\n' | '\r' => return null
@@ -581,6 +617,17 @@ fn launch(line: ^u16, dir: ?^u16, env: ?^u16, how: [3]Stdio) -> Child ! ProcErr 
     return ok(child)
 }
 
+// The program's name at the start of the command line `cmd`, a quoted one without its quotes.
+fn program_of(cmd: str) -> str {
+    let quoted = cmd.len > 0 && cmd[0] == '"'
+    let from: i64 = if quoted { 1 } else { 0 }
+    var i = from
+    loop i < cmd.len && (if quoted { cmd[i] != '"' } else { cmd[i] != ' ' && cmd[i] != '\t' }) {
+        i += 1
+    }
+    return cmd[from..i]
+}
+
 /// Start `c`, its streams as it says: a `Pipe` is written with `write_input` and read with
 /// `read_output` and `read_errors`. Wait for it with `wait` or `wait_for`, which give its handles
 /// back.
@@ -591,6 +638,8 @@ up fn Command.spawn(c: *Command) -> Child ! ProcErr {
     if text == null {
         return err(ProcErr.BadCommand)
     }
+    // A test that starts a program depends on it (BUG 744).
+    mem.note_test_module(c.args[0], ".exe")
     let line = wide(text, &scratch)
     if line == null {
         return err(ProcErr.BadCommand)
@@ -624,6 +673,7 @@ up fn spawn(cmd: str) -> Child ! ProcErr {
         return err(ProcErr.SpawnFailed)
     }
     defer mem.free_temp(buf as ?^u8)
+    mem.note_test_module(program_of(cmd), ".exe")
     var how: [3]Stdio = [Stdio.Inherit, Stdio.Inherit, Stdio.Inherit]
     return launch(buf, null, null, how)
 }
@@ -821,9 +871,9 @@ fn feed(f: *Feed) -> u32 {
 }
 
 // A child killed, with what it started, when they run past the limit. The limit is on what
-// `capture` waits for, which is `over`: the child's output and errors read to their ends and
-// its input written. The child ending is not that (BUG 315): a process it started may hold the
-// pipes for as long as it likes.
+// `capture` waits for, which is `over`: the child's output and errors read to their ends, its
+// input written, and the child ended. None is the others: a process it started may hold the
+// pipes for as long as it likes (BUG 315), and a child may close its own and go on (BUG 742).
 type Watch = {
     child: *Child,
     ms: i64,
@@ -868,6 +918,7 @@ up fn Command.capture(c: *Command, input: []u8, limit_ms: i64, arena: mem.Alloca
     te.join()
     tf.join()
     if limit_ms > 0 {
+        let _ = WaitForSingleObject(child.h_process, INFINITE)
         w.over.set()
         tw.join()
     }
@@ -891,6 +942,7 @@ up fn capture(cmd: str, arena: mem.Allocator) -> Output ! ProcErr {
         return err(ProcErr.SpawnFailed)
     }
     defer mem.free_temp(buf as ?^u8)
+    mem.note_test_module(program_of(cmd), ".exe")
     var how: [3]Stdio = [Stdio.Inherit, Stdio.Pipe, Stdio.Inherit]
     var child = try launch(buf, null, null, how)
     let out = read_into(&child.stdout, arena)
@@ -1028,15 +1080,28 @@ test "bug434 a batch file's arguments are text and nothing else" {
     loop bad in ["\"&echo INJECTED", "%USERNAME%", "a\r\necho INJECTED", "a\nb"][..] {
         var args: [2]str = [bat, bad]
         assert(command_line(args[..], &arena) == null)
-        args[0] = "x.CMD. "
-        assert(command_line(args[..], &arena) == null)
+        // The last four come to the same file (BUG 764).
+        loop name in ["x.CMD. ", "x.cmd/.", "x.bat\\.\\. ", "a b\\x.Bat/c/..", "x.bat//."][..] {
+            args[0] = name
+            assert(command_line(args[..], &arena) == null)
+        }
         args[0] = "x.cmd.exe"
         assert(command_line(args[..], &arena) != null)
     }
+    // Its own name is read so too: this one would run another file (BUG 594).
+    let named_so: [1]str = ["a%USERNAME%b.bat"]
+    assert(command_line(named_so[..], &arena) == null)
+    let no_batch: [1]str = ["a%USERNAME%b.exe"]
+    assert(command_line(no_batch[..], &arena) != null)
     var args: [3]str = [bat, "a & echo INJECTED|b>c<d^e(f)!g!", "end\\"]
     var c = Command { args: args[..] }
     let o = capture_of(&c, "", 10_000, &arena)
     assert(o.exit_code == 0 && o.stdout as str == "[\"a & echo INJECTED|b>c<d^e(f)!g!\"] [\"end\\\"]\r\n")
+    // Nothing here asks for quotes but that it is a batch file, which `cmd.exe` does not find so written.
+    args = [str.join([bat, "/."][..], "", &arena), "a&echo,INJECTED", "b"]
+    c = Command { args: args[..] }
+    let turned = capture_of(&c, "", 10_000, &arena)
+    assert(turned.stdout as str == "")
 }
 
 test "bug316 a child is given its streams and no other handle" {

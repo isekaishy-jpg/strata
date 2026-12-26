@@ -29,10 +29,10 @@ fn a_level_runs_over_a_project_that_uses_an_installed_kit() {
         &dir.join(r"shapes\src\area.str"),
         "use kit.twice.double\n\nup fn area(w: i64, h: i64) -> i64 {\n    return w * h\n}\n\nup fn double_area(w: i64, h: i64) -> i64 {\n    return double.twice(area(w, h))\n}\n\ntest \"a rectangle's area\" {\n    assert(area(2, 3) == 6)\n    assert(double_area(1, 1) == 2)\n}\n",
     );
-    let rails = |args: &[&str]| {
+    let rails_in = |folder: &str, args: &[&str]| {
         let out = Command::new(RAILS)
             .args(args)
-            .current_dir(dir.join("shapes"))
+            .current_dir(dir.join(folder))
             .env("STRATA_HOME", home())
             .env("STRATA_KITSTORE", &store)
             .env("STRATA_RAILS_COMPILER_BUILD", strata::BUILD)
@@ -40,6 +40,7 @@ fn a_level_runs_over_a_project_that_uses_an_installed_kit() {
             .unwrap();
         (out.status.code(), String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n"))
     };
+    let rails = |args: &[&str]| rails_in("shapes", args);
     let (code, err) = rails(&["light"]);
     let want = [
         // `memory`, moved to `light` by the manifest, over the tests, finding the installed kit.
@@ -55,6 +56,9 @@ fn a_level_runs_over_a_project_that_uses_an_installed_kit() {
     }
     assert_eq!(code, Some(0), "{err}");
     assert!(!err.contains("rails moderate"), "{err}");
+    // BUG 722: a file named from a folder of the project was looked for in its root, and "does not build".
+    let (code, err) = rails_in(r"shapes\src", &["light", "area.str"]);
+    assert!(code == Some(0) && err.contains("rails light: area.str: the tests in --debug: 1 passed, 0 failed"), "{err}");
     // A setting rails does not know is refused with its line.
     put(&dir.join(r"shapes\strata.toml"), &manifest.replace("memory = \"light\"", "memory = \"often\""));
     let (code, err) = rails(&["light"]);

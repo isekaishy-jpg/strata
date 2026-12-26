@@ -8,7 +8,7 @@ use std::io::Write;
 
 use strata::ir::VReg;
 
-use super::host::{OpenFile, err};
+use super::host::{About, OpenFile, err};
 use super::machine::{End, Machine, Stop};
 use super::memory::{HANDLE_TAG, Kind, Source};
 
@@ -18,7 +18,7 @@ const HEAP_ZERO: u64 = 0x08;
 const IN_PLACE: u64 = 0x10;
 const ZEROINIT: u64 = 0x40;
 const MOVEABLE: u64 = 0x02;
-/// A block larger than this the allocators refuse.
+/// The largest block rails can check: half of what an address has for where in its block it is.
 const LARGEST: u64 = 1 << 31;
 /// `INVALID_HANDLE_VALUE`, `INVALID_FILE_ATTRIBUTES`.
 const INVALID: u64 = u64::MAX;
@@ -35,11 +35,12 @@ const STDERR: u64 = HANDLE_TAG | 0x28;
 pub enum Handle {
     File(OpenFile),
     /// A `FindFirstFile` search: what it found, and how many it has given.
-    Find(Vec<(String, bool, u64)>, usize),
+    Find(Vec<(String, About)>, usize),
     Thread(usize),
     Event,
     Semaphore,
-    Timer,
+    /// Whether it stays gone off once a wait has seen it (`CREATE_WAITABLE_TIMER_MANUAL_RESET`).
+    Timer(bool),
 }
 
 /// Calls to the real Windows, for what only the machine knows: rails' own memory, never the
@@ -47,7 +48,10 @@ pub enum Handle {
 mod win {
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        pub fn GetLocalTime(st: *mut u16);
+        pub fn SystemTimeToTzSpecificLocalTime(zone: *const u8, st: *const u16, local: *mut u16) -> i32;
+        pub fn MultiByteToWideChar(page: u32, flags: u32, text: *const u8, len: i32, wide: *mut u16, room: i32) -> i32;
+        pub fn WideCharToMultiByte(page: u32, flags: u32, wide: *const u16, len: i32, text: *mut u8, room: i32, other: *mut u8, used: *mut u8) -> i32;
+        pub fn GetLastError() -> u32;
         pub fn FileTimeToSystemTime(ft: *const u64, st: *mut u16) -> i32;
         pub fn SystemTimeToFileTime(st: *const u16, ft: *mut u64) -> i32;
         pub fn GlobalMemoryStatusEx(status: *mut u8) -> i32;
@@ -60,33 +64,61 @@ impl Machine<'_> {
     }
 
     /// A failed call: the error for `GetLastError`, and the call's answer.
-    fn fail(&mut self, code: u32, answer: u64) -> Option<u64> {
+    pub(super) fn fail(&mut self, code: u32, answer: u64) -> Option<u64> {
         self.set_error(code);
         Some(answer)
     }
 
-    /// The UTF-16 text at `addr`, up to its NUL.
-    fn wide(&self, addr: u64) -> Result<String, Stop> {
+    /// A call Windows itself was asked for, which failed: nothing written, and 0, as it says.
+    fn fail_as_windows(&mut self) -> Option<u64> {
+        // SAFETY: it takes nothing.
+        let code = unsafe { win::GetLastError() };
+        self.fail(code, 0)
+    }
+
+    /// The UTF-16 units at `addr`, up to their NUL.
+    fn units_at(&mut self, addr: u64) -> Result<Vec<u16>, Stop> {
         let mut units = Vec::new();
         loop {
             let u = self.mem.load_written(addr + 2 * units.len() as u64, 2)? as u16;
             if u == 0 {
-                return Ok(String::from_utf16_lossy(&units));
+                self.access(addr, 2 * units.len() + 2, false, false)?;
+                return Ok(units);
             }
             units.push(u);
         }
     }
 
-    /// The bytes at `addr`, up to their NUL, as text.
-    fn narrow(&self, addr: u64) -> Result<String, Stop> {
+    /// The UTF-16 text at `addr`, up to its NUL.
+    fn wide(&mut self, addr: u64) -> Result<String, Stop> {
+        Ok(String::from_utf16_lossy(&self.units_at(addr)?))
+    }
+
+    /// A file's name at `addr`. Rails keeps names as text, which has no half of a surrogate pair,
+    /// though Windows takes one in a name: made another it would name another file.
+    fn name_at(&mut self, addr: u64) -> Result<String, Stop> {
+        String::from_utf16(&self.units_at(addr)?).map_err(|_| {
+            let call = "Windows with a file's name that holds half a surrogate pair".to_string();
+            Stop::End(Box::new(super::machine::End::Foreign { call, stack: Vec::new() }))
+        })
+    }
+
+    /// The bytes at `addr`, up to their NUL.
+    fn bytes_at(&mut self, addr: u64) -> Result<Vec<u8>, Stop> {
         let mut bytes = Vec::new();
         loop {
             let b = self.mem.load_written(addr + bytes.len() as u64, 1)? as u8;
             if b == 0 {
-                return Ok(String::from_utf8_lossy(&bytes).into_owned());
+                self.access(addr, bytes.len() + 1, false, false)?;
+                return Ok(bytes);
             }
             bytes.push(b);
         }
+    }
+
+    /// The bytes at `addr`, up to their NUL, as text.
+    fn narrow(&mut self, addr: u64) -> Result<String, Stop> {
+        Ok(String::from_utf8_lossy(&self.bytes_at(addr)?).into_owned())
     }
 
     /// `s` into a buffer of `cap` characters at `buf`, as the `Get...W` calls fill one: with its
@@ -99,7 +131,7 @@ impl Machine<'_> {
         }
         units.push(0);
         let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
-        self.mem.write_bytes(buf, &bytes, &vec![1; bytes.len()])?;
+        self.write_all(buf, &bytes)?;
         Ok(len)
     }
 
@@ -110,26 +142,35 @@ impl Machine<'_> {
         }
         let mut bytes = s.as_bytes().to_vec();
         bytes.push(0);
-        self.mem.write_bytes(buf, &bytes, &vec![1; bytes.len()])?;
+        self.write_all(buf, &bytes)?;
         Ok(len)
     }
 
     fn put_u32(&mut self, at: u64, v: u64) -> Result<(), Stop> {
         if at != 0 {
-            self.mem.store(at, 4, v, 0xFF)?;
+            self.write_all(at, &v.to_le_bytes()[..4])?;
         }
         Ok(())
     }
 
     fn put_u64(&mut self, at: u64, v: u64) -> Result<(), Stop> {
         if at != 0 {
-            self.mem.store(at, 8, v, 0xFF)?;
+            self.write_all(at, &v.to_le_bytes())?;
         }
         Ok(())
     }
 
+    /// What Windows writes for the program is the running thread's to have written, and what it reads
+    /// (`read_in`) that thread's to have read (BUG 779).
     fn write_all(&mut self, at: u64, bytes: &[u8]) -> Result<(), Stop> {
-        Ok(self.mem.write_bytes(at, bytes, &vec![1; bytes.len()])?)
+        self.mem.write_bytes(at, bytes, &vec![1; bytes.len()])?;
+        self.access(at, bytes.len(), true, false)
+    }
+
+    fn read_in(&mut self, at: u64, len: usize) -> Result<Vec<u8>, Stop> {
+        let bytes = self.mem.read_written(at, len)?;
+        self.access(at, len, false, false)?;
+        Ok(bytes)
     }
 
     /// Make foreign call `name` from `dll` (lower case): its result, `Some(None)` for one with
@@ -140,6 +181,7 @@ impl Machine<'_> {
             "ole32.dll" => return self.cotask(name, args),
             "shell32.dll" if name == "SHGetKnownFolderPath" => return self.known_folder(args),
             "bcryptprimitives.dll" if name == "ProcessPrng" => {
+                self.mem.may_write(args[0].0, args[1].0 as usize)?;
                 let bytes = self.host.random(args[1].0 as usize);
                 self.write_all(args[0].0, &bytes)?;
                 return Ok(Some(Some(1)));
@@ -159,12 +201,14 @@ impl Machine<'_> {
             }
             "HeapFree" => {
                 self.heap_handle(arg(0), name)?;
+                self.size_given(arg(2), "HeapAllocator.free", "frees")?;
                 self.free(Source::Heap, arg(2))?;
                 Some(1)
             }
             "HeapReAlloc" => {
                 self.heap_handle(arg(0), name)?;
                 let (flags, p, size) = (arg(1), arg(2), arg(3));
+                self.size_given(p, "HeapAllocator.resize", "resizes")?;
                 Some(self.realloc(Source::Heap, p, size, flags & HEAP_ZERO != 0, flags & IN_PLACE == 0)?)
             }
             "HeapSize" => {
@@ -217,6 +261,9 @@ impl Machine<'_> {
             "RtlMoveMemory" => {
                 if arg(2) > 0 {
                     self.mem.copy(arg(0), arg(1), arg(2) as usize)?;
+                    self.move_origins(arg(0), Some(arg(1)), arg(2) as usize);
+                    self.access(arg(1), arg(2) as usize, false, false)?;
+                    self.access(arg(0), arg(2) as usize, true, false)?;
                 }
                 None
             }
@@ -226,25 +273,28 @@ impl Machine<'_> {
                 if cp != UTF8 {
                     return Ok(None);
                 }
-                let bytes = if len < 0 {
-                    let mut b = self.narrow(src)?.into_bytes();
-                    b.push(0);
-                    b
-                } else {
-                    self.mem.read_written(src, len as usize)?
+                let bytes = match len {
+                    0 => return Ok(Some(self.fail(err::INVALID_PARAMETER, 0))),
+                    1.. => self.read_in(src, len as usize)?,
+                    _ => {
+                        let mut b = self.bytes_at(src)?;
+                        b.push(0);
+                        b
+                    }
                 };
-                if arg(1) & 0x8 != 0 && std::str::from_utf8(&bytes).is_err() {
-                    return Ok(Some(self.fail(1113, 0)));
-                }
-                let units: Vec<u16> = String::from_utf8_lossy(&bytes).encode_utf16().collect();
-                if cap == 0 {
-                    Some(units.len() as u64)
-                } else if (cap as usize) < units.len() {
-                    self.fail(err::INSUFFICIENT_BUFFER, 0)
+                // Windows' own answer, into as much room as it is given; no byte gives more than a unit.
+                let mut units = vec![0u16; (cap.max(0) as usize).min(bytes.len())];
+                let room = if cap < 0 { cap } else { units.len() as i32 };
+                // SAFETY: both are as long as is said; with no room, or less, none is written to.
+                let n = unsafe { win::MultiByteToWideChar(UTF8 as u32, arg(1) as u32, bytes.as_ptr(), bytes.len() as i32, units.as_mut_ptr(), room) };
+                if n == 0 {
+                    self.fail_as_windows()
                 } else {
-                    let b: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
-                    self.write_all(dst_at, &b)?;
-                    Some(units.len() as u64)
+                    if cap > 0 {
+                        let b: Vec<u8> = units[..n as usize].iter().flat_map(|u| u.to_le_bytes()).collect();
+                        self.write_all(dst_at, &b)?;
+                    }
+                    Some(n as u64)
                 }
             }
             "WideCharToMultiByte" => {
@@ -252,19 +302,31 @@ impl Machine<'_> {
                 if cp != UTF8 {
                     return Ok(None);
                 }
-                let text = if len < 0 {
-                    self.wide(src)? + "\0"
-                } else {
-                    let raw = self.mem.read_written(src, 2 * len as usize)?;
-                    String::from_utf16_lossy(&raw.chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<u16>>())
+                let units: Vec<u16> = match len {
+                    0 => return Ok(Some(self.fail(err::INVALID_PARAMETER, 0))),
+                    1.. => {
+                        let raw = self.read_in(src, 2 * len as usize)?;
+                        raw.chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect()
+                    }
+                    _ => {
+                        let mut u = self.units_at(src)?;
+                        u.push(0);
+                        u
+                    }
                 };
-                if cap == 0 {
-                    Some(text.len() as u64)
-                } else if (cap as usize) < text.len() {
-                    self.fail(err::INSUFFICIENT_BUFFER, 0)
+                // The same: no unit gives more than three bytes.
+                let mut text = vec![0u8; (cap.max(0) as usize).min(3 * units.len())];
+                let room = if cap < 0 { cap } else { text.len() as i32 };
+                let none = std::ptr::null_mut();
+                // SAFETY: as above.
+                let n = unsafe { win::WideCharToMultiByte(UTF8 as u32, arg(1) as u32, units.as_ptr(), units.len() as i32, text.as_mut_ptr(), room, none, none) };
+                if n == 0 {
+                    self.fail_as_windows()
                 } else {
-                    self.write_all(dst_at, text.as_bytes())?;
-                    Some(text.len() as u64)
+                    if cap > 0 {
+                        self.write_all(dst_at, &text[..n as usize])?;
+                    }
+                    Some(n as u64)
                 }
             }
             // ------------------------------------------------------------ time
@@ -285,13 +347,13 @@ impl Machine<'_> {
             }
             "GetSystemTime" | "GetLocalTime" => {
                 let mut st = [0u16; 8];
+                let ft = self.host.filetime(self.steps);
+                // SAFETY: both point at values of the sizes the call takes.
+                unsafe { win::FileTimeToSystemTime(&ft, st.as_mut_ptr()) };
                 if name == "GetLocalTime" && !self.host.isolate {
-                    // SAFETY: `st` is the eight words a SYSTEMTIME is.
-                    unsafe { win::GetLocalTime(st.as_mut_ptr()) };
-                } else {
-                    let ft = self.host.filetime(self.steps);
-                    // SAFETY: both point at values of the sizes the call takes.
-                    unsafe { win::FileTimeToSystemTime(&ft, st.as_mut_ptr()) };
+                    let utc = st;
+                    // SAFETY: both are the eight words a SYSTEMTIME is; no zone is the machine's own.
+                    unsafe { win::SystemTimeToTzSpecificLocalTime(std::ptr::null(), utc.as_ptr(), st.as_mut_ptr()) };
                 }
                 let bytes: Vec<u8> = st.iter().flat_map(|w| w.to_le_bytes()).collect();
                 self.write_all(arg(0), &bytes)?;
@@ -301,19 +363,23 @@ impl Machine<'_> {
                 let ft = self.mem.load_written(arg(0), 8)?;
                 let mut st = [0u16; 8];
                 // SAFETY: both point at values of the sizes the call takes.
-                let ok = unsafe { win::FileTimeToSystemTime(&ft, st.as_mut_ptr()) };
+                if unsafe { win::FileTimeToSystemTime(&ft, st.as_mut_ptr()) } == 0 {
+                    return Ok(Some(self.fail_as_windows()));
+                }
                 let bytes: Vec<u8> = st.iter().flat_map(|w| w.to_le_bytes()).collect();
                 self.write_all(arg(1), &bytes)?;
-                Some(ok as u64)
+                Some(1)
             }
             "SystemTimeToFileTime" => {
-                let raw = self.mem.read_written(arg(0), 16)?;
+                let raw = self.read_in(arg(0), 16)?;
                 let st: Vec<u16> = raw.chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
                 let mut ft = 0u64;
                 // SAFETY: both point at values of the sizes the call takes.
-                let ok = unsafe { win::SystemTimeToFileTime(st.as_ptr(), &mut ft) };
+                if unsafe { win::SystemTimeToFileTime(st.as_ptr(), &mut ft) } == 0 {
+                    return Ok(Some(self.fail_as_windows()));
+                }
                 self.put_u64(arg(1), ft)?;
-                Some(ok as u64)
+                Some(1)
             }
             // ------------------------------------------------------------ the environment
             "GetCommandLineW" | "GetCommandLineA" => Some(self.command_line(name == "GetCommandLineW")),
@@ -328,15 +394,17 @@ impl Machine<'_> {
             "SetEnvironmentVariableW" => {
                 let key = self.wide(arg(0))?;
                 let value = if arg(1) == 0 { None } else { Some(self.wide(arg(1))?) };
-                self.host.set_var(&key, value.as_deref());
-                Some(1)
+                match self.host.set_var(&key, value.as_deref()) {
+                    Ok(()) => Some(1),
+                    Err(e) => self.fail(e, 0),
+                }
             }
             "GetCurrentDirectoryW" | "GetCurrentDirectoryA" => {
                 let cwd = self.host.cwd.clone();
                 Some(if name.ends_with('W') { self.give_wide(arg(1), arg(0), &cwd)? } else { self.give_narrow(arg(1), arg(0), &cwd)? })
             }
             "SetCurrentDirectoryW" => {
-                let path = self.wide(arg(0))?;
+                let path = self.name_at(arg(0))?;
                 match self.host.set_cwd(&path) {
                     Ok(()) => Some(1),
                     Err(e) => self.fail(e, 0),
@@ -427,7 +495,10 @@ impl Machine<'_> {
                 -10 => STDIN,
                 -11 => STDOUT,
                 -12 => STDERR,
-                _ => INVALID,
+                _ => {
+                    self.set_error(err::INVALID_HANDLE);
+                    INVALID
+                }
             }),
             // The program's output is rails' to pass on: it is not a console.
             "GetConsoleMode" | "SetConsoleMode" | "SetConsoleTextAttribute" | "SetConsoleCursorPosition" | "GetConsoleScreenBufferInfo" => {
@@ -437,7 +508,7 @@ impl Machine<'_> {
             "SetConsoleTitleW" => Some(1),
             "WriteConsoleW" => {
                 let (h, buf, n, wrote) = (arg(0), arg(1), arg(2) as u32 as usize, arg(3));
-                let raw = self.mem.read_written(buf, 2 * n)?;
+                let raw = self.read_in(buf, 2 * n)?;
                 let text = String::from_utf16_lossy(&raw.chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<u16>>());
                 self.emit(h, text.as_bytes())?;
                 self.put_u32(wrote, n as u64)?;
@@ -445,20 +516,30 @@ impl Machine<'_> {
             }
             // ------------------------------------------------------------ files
             "CreateFileW" | "CreateFileA" => {
-                let path = if name.ends_with('W') { self.wide(arg(0))? } else { self.narrow(arg(0))? };
+                let path = if name.ends_with('W') { self.name_at(arg(0))? } else { self.narrow(arg(0))? };
                 let (access, share, disposition, flags) = (arg(1) as u32, arg(2) as u32, arg(4) as u32, arg(5) as u32);
-                match self.host.attributes(&path) {
-                    // A folder opens only with FILE_FLAG_BACKUP_SEMANTICS, for what rails does not make.
-                    Ok((true, _)) if flags & 0x0200_0000 != 0 => return Ok(None),
-                    Ok((true, _)) => self.fail(err::ACCESS_DENIED, INVALID),
-                    _ => match self.host.open(&path, access, share, disposition) {
-                        Ok(f) => Some(self.new_handle(Handle::File(f))),
-                        Err(e) => self.fail(e, INVALID),
-                    },
+                // A folder opens only with FILE_FLAG_BACKUP_SEMANTICS, and one opened for overlapped
+                // reading or like another file is for what rails does not make; nor does an isolated file
+                // keep attributes, or go when it is closed.
+                let there = self.host.about(&path, self.steps);
+                let lost = flags & 0x0400_0007 != 0 && self.host.isolate;
+                if flags & 0x4000_0000 != 0 || arg(6) != 0 || lost || flags & 0x0200_0000 != 0 && there.is_ok_and(|a| a.dir()) {
+                    return Ok(None);
+                }
+                match self.host.open(&path, access, share, disposition, flags) {
+                    Ok((f, said)) => {
+                        self.set_error(said);
+                        Some(self.new_handle(Handle::File(f)))
+                    }
+                    Err(e) => self.fail(e, INVALID),
                 }
             }
             "ReadFile" => {
                 let (h, buf, n, got_at) = (arg(0), arg(1), arg(2) as u32 as usize, arg(3));
+                // Room for all it asks for, however little there is to read.
+                if n > 0 {
+                    self.mem.may_write(buf, n)?;
+                }
                 let bytes = if h == STDIN {
                     Ok(self.host.read_stdin(n))
                 } else {
@@ -473,15 +554,15 @@ impl Machine<'_> {
                         self.put_u32(got_at, b.len() as u64)?;
                         Some(1)
                     }
-                    Err(e) => self.fail(e, 0),
+                    Err(e) => {
+                        self.put_u32(got_at, 0)?;
+                        self.fail(e, 0)
+                    }
                 }
             }
             "WriteFile" => {
                 let (h, buf, n, wrote) = (arg(0), arg(1), arg(2) as u32 as usize, arg(3));
-                let bytes = self
-                    .mem
-                    .read_written(buf, n)
-                    .map_err(|f| Stop::Finding(format!("hands WriteFile bytes that {}", f.message().trim_start_matches("reads "))))?;
+                let bytes = self.read_in(buf, n)?;
                 if h == STDOUT || h == STDERR {
                     self.emit(h, &bytes)?;
                 } else {
@@ -490,6 +571,7 @@ impl Machine<'_> {
                         _ => return Err(Stop::Finding(format!("writes with WriteFile to handle {h:#x}, which is not an open file"))),
                     };
                     if let Err(e) = done {
+                        self.put_u32(wrote, 0)?;
                         return Ok(Some(self.fail(e, 0)));
                     }
                 }
@@ -530,14 +612,29 @@ impl Machine<'_> {
                     Err(e) => self.fail(e, 0),
                 }
             }
-            "FlushFileBuffers" => Some(1),
-            "GetFileTime" => {
-                let t = self.host.filetime(self.steps);
-                for i in 1..4 {
-                    self.put_u64(arg(i), t)?;
+            "FlushFileBuffers" if [STDOUT, STDERR].contains(&arg(0)) => Some(1),
+            "FlushFileBuffers" => {
+                let done = match self.handles.get(&arg(0)) {
+                    Some(Handle::File(f)) => self.host.flush(f),
+                    _ => Err(err::INVALID_HANDLE),
+                };
+                match done {
+                    Ok(()) => Some(1),
+                    Err(e) => self.fail(e, 0),
                 }
-                Some(1)
             }
+            "GetFileTime" => match self.handles.get(&arg(0)) {
+                Some(Handle::File(f)) => match self.host.times(f, self.steps) {
+                    Ok(times) => {
+                        for (i, t) in times.into_iter().enumerate() {
+                            self.put_u64(arg(i + 1), t)?;
+                        }
+                        Some(1)
+                    }
+                    Err(e) => self.fail(e, 0),
+                },
+                _ => self.fail(err::INVALID_HANDLE, 0),
+            },
             "CloseHandle" => {
                 let h = arg(0);
                 if [STDIN, STDOUT, STDERR].contains(&h) {
@@ -552,14 +649,50 @@ impl Machine<'_> {
                 }
             }
             "GetFileAttributesW" | "GetFileAttributesA" => {
-                let path = if name.ends_with('W') { self.wide(arg(0))? } else { self.narrow(arg(0))? };
-                match self.host.attributes(&path) {
-                    Ok((dir, _)) => Some(if dir { 0x10 } else { 0x80 }),
+                let path = if name.ends_with('W') { self.name_at(arg(0))? } else { self.narrow(arg(0))? };
+                match self.host.about(&path, self.steps) {
+                    Ok(a) => Some(a.marks as u64),
                     Err(e) => self.fail(e, NO_ATTRIBUTES),
                 }
             }
+            // Level 0 is the only one Windows has.
+            "GetFileAttributesExW" if arg(1) as u32 == 0 => {
+                let path = self.name_at(arg(0))?;
+                match self.host.about(&path, self.steps) {
+                    Ok(a) => {
+                        self.write_all(arg(2), &about_bytes(&a))?;
+                        Some(1)
+                    }
+                    Err(e) => self.fail(e, 0),
+                }
+            }
+            "SetFileAttributesW" => {
+                let path = self.name_at(arg(0))?;
+                match self.host.mark(&path, arg(1) as u32) {
+                    Some(Ok(())) => Some(1),
+                    Some(Err(e)) => self.fail(e, 0),
+                    None => return Ok(None),
+                }
+            }
+            // Where the name begins in it is not told.
+            "GetFullPathNameW" if arg(3) == 0 => {
+                let path = self.name_at(arg(0))?;
+                if path.trim_end_matches(' ').is_empty() {
+                    self.fail(err::INVALID_NAME, 0)
+                } else {
+                    let full = self.host.full(&path);
+                    Some(self.give_wide(arg(2), arg(1), &full)?)
+                }
+            }
+            "GetComputerNameW" => {
+                let name = self.host.computer();
+                let room = self.mem.load_written(arg(1), 4)?;
+                let given = self.give_wide(arg(0), room, &name)?;
+                self.mem.store(arg(1), 4, given, 0xFF)?;
+                if given < room { Some(1) } else { self.fail(err::BUFFER_OVERFLOW, 0) }
+            }
             "DeleteFileW" | "DeleteFileA" | "CreateDirectoryW" | "CreateDirectoryA" | "RemoveDirectoryW" | "RemoveDirectoryA" => {
-                let path = if name.ends_with('W') { self.wide(arg(0))? } else { self.narrow(arg(0))? };
+                let path = if name.ends_with('W') { self.name_at(arg(0))? } else { self.narrow(arg(0))? };
                 let done = match &name[..name.len() - 1] {
                     "DeleteFile" => self.host.delete(&path),
                     "CreateDirectory" => self.host.make_dir(&path),
@@ -570,34 +703,47 @@ impl Machine<'_> {
                     Err(e) => self.fail(e, 0),
                 }
             }
+            // Moved when Windows next starts (4) is not now.
+            "MoveFileExW" if arg(2) & !0xB != 0 => return Ok(None),
             "MoveFileExW" | "MoveFileW" | "CopyFileW" => {
-                let (from, to) = (self.wide(arg(0))?, self.wide(arg(1))?);
+                let (from, to) = (self.name_at(arg(0))?, self.name_at(arg(1))?);
                 let done = match name {
-                    "MoveFileExW" => self.host.rename(&from, &to, arg(2) & 1 != 0),
-                    "MoveFileW" => self.host.rename(&from, &to, false),
+                    "MoveFileExW" => self.host.rename(&from, &to, arg(2) as u32),
+                    "MoveFileW" => self.host.rename(&from, &to, 2),
                     _ => self.host.copy(&from, &to, arg(2) != 0),
                 };
                 match done {
-                    Ok(()) => Some(1),
+                    Ok(()) => {
+                        if name == "CopyFileW" {
+                            self.set_error(0);
+                        }
+                        Some(1)
+                    }
                     Err(e) => self.fail(e, 0),
                 }
             }
             "FindFirstFileW" | "FindFirstFileA" => {
                 let w = name.ends_with('W');
-                let pattern = if w { self.wide(arg(0))? } else { self.narrow(arg(0))? };
-                let (dir, glob) = pattern.rsplit_once(['\\', '/']).map_or((".", pattern.as_str()), |(d, g)| (d, g));
+                let pattern = if w { self.name_at(arg(0))? } else { self.narrow(arg(0))? };
+                // `C:*` is what is in the folder the program is in on that drive.
+                let on_drive = pattern.split_at_checked(2).filter(|(d, _)| d.ends_with(':') && !pattern.contains(['\\', '/']));
+                let here = on_drive.map_or(".".to_string(), |(d, _)| format!("{d}."));
+                let (dir, glob) = pattern.rsplit_once(['\\', '/']).unwrap_or((&here, on_drive.map_or(pattern.as_str(), |(_, g)| g)));
                 // The folder of `\*` and of `C:\*` is the root, and not the current folder of a drive.
                 let dir = &if dir.is_empty() || dir.ends_with(':') { format!("{dir}\\") } else { dir.to_string() };
-                match self.host.list(dir) {
+                match self.host.list(dir, self.steps) {
                     Ok(list) => {
-                        let mut found: Vec<(String, bool, u64)> = Vec::new();
+                        let mut found: Vec<(String, About)> = Vec::new();
                         // A folder other than a drive's root lists itself and its parent first.
                         if !self.host.is_root(dir) {
-                            found.push((".".into(), true, 0));
-                            found.push(("..".into(), true, 0));
+                            for own in [".", ".."] {
+                                if let Ok(about) = self.host.about(&format!("{dir}\\{own}"), self.steps) {
+                                    found.push((own.into(), about));
+                                }
+                            }
                         }
                         found.extend(list);
-                        found.retain(|(n, _, _)| matches(glob, n));
+                        found.retain(|(n, _)| matches(glob, n));
                         if found.is_empty() {
                             self.fail(err::FILE_NOT_FOUND, INVALID)
                         } else {
@@ -670,6 +816,7 @@ impl Machine<'_> {
     /// A block of `size` bytes from `source`, its bytes zeroed or unwritten; 0 when it is too large.
     fn alloc(&mut self, source: Source, size: u64, zeroed: bool) -> Result<u64, Stop> {
         if size > LARGEST {
+            self.refuse(size)?;
             return Ok(0);
         }
         // Rails keeps each byte and whether it was written: twice what the program asks. A large
@@ -683,11 +830,53 @@ impl Machine<'_> {
         Ok(self.mem.alloc(size as usize, Kind::Heap(source), zeroed, made))
     }
 
+    /// A block of `size` bytes is more than rails can check: Windows' refusal, where the machine has not so
+    /// much to give either, or else the end of the run (BUG 781).
+    fn refuse(&mut self, size: u64) -> Result<(), Stop> {
+        let mut status = [0u8; 64];
+        status[0..4].copy_from_slice(&64u32.to_le_bytes());
+        // SAFETY: `status` is a MEMORYSTATUSEX, its length set.
+        unsafe { win::GlobalMemoryStatusEx(status.as_mut_ptr()) };
+        // What can still be committed; so much there is on the machine a program sees isolated.
+        let left = if self.host.isolate { 24 << 30 } else { u64::from_le_bytes(status[32..40].try_into().expect("eight bytes")) };
+        self.set_error(err::NOT_ENOUGH_MEMORY);
+        if size > left {
+            return Ok(());
+        }
+        let why = format!("the program asks for a block of {:.1} GB, and rails checks none over 2 GB", size as f64 / (1u64 << 30) as f64);
+        Err(Stop::End(Box::new(super::machine::End::Limit { why, stack: self.stack() })))
+    }
+
+    /// Windows is told no size when `std`'s heap gives the block at `p` back, or resizes it in `by`,
+    /// but `by` was: it must be the block's. A wrong address is told by what comes after.
+    fn size_given(&self, p: u64, by: &str, does: &str) -> Result<(), Stop> {
+        let (Some(given), Some(b)) = (self.given_to(by), self.mem.block(p)) else { return Ok(()) };
+        let (user, size) = (given[1], given[2]);
+        // An empty block has one byte. One aligned to more than 16 is handed out that far into what
+        // Windows gave, which has 8 bytes more, and may have been made shorter where it is.
+        let n = b.bytes.len() as u64;
+        let (n, right) = match user.wrapping_sub(p) {
+            0 => (n, n == size.max(1)),
+            before => match n.checked_sub(before.saturating_add(8)) {
+                Some(n) => (n, size <= n),
+                None => return Ok(()),
+            },
+        };
+        if p & 0xFFFF_FFFF != 0 || right {
+            return Ok(());
+        }
+        Err(Stop::Finding(format!("{does} {} of {n} bytes as one of {size} bytes; it was made in {}", b.kind.describe(), b.made)))
+    }
+
     /// The block `source` made at `p` freed; a null `p` frees nothing.
     fn free(&mut self, source: Source, p: u64) -> Result<(), Stop> {
         if p != 0 {
             let at = self.place();
+            let raced = self.race.as_ref().and_then(|r| r.frees(self.cur, p)).map(|r| self.race_message(r, "frees"));
             self.mem.free(p, source, at).map_err(Stop::Finding)?;
+            if let Some(raced) = raced {
+                return Err(Stop::Finding(raced));
+            }
             if let Some(r) = &mut self.race {
                 r.forget(p);
             }
@@ -702,13 +891,18 @@ impl Machine<'_> {
             // Freeing it says why it cannot be reallocated.
             let at = self.place();
             let why = self.mem.free(p, source, at).err().unwrap_or_default();
-            return Err(Stop::Finding(why.replacen("frees", "reallocates", 1)));
+            let why = why.replacen("frees", "reallocates", 1).replacen(" a second time", " after it was freed", 1).replacen(" and first freed in ", " and freed in ", 1);
+            return Err(Stop::Finding(why));
         };
         if size as usize <= old && !may_move {
             self.mem.shrink(p, size as usize);
             return Ok(p);
         }
-        if !may_move || size > LARGEST {
+        if size > LARGEST {
+            self.refuse(size)?;
+            return Ok(0);
+        }
+        if !may_move {
             return Ok(0);
         }
         let (bytes, init) = self.mem.read_bytes(p, old.min(size as usize))?;
@@ -746,12 +940,10 @@ impl Machine<'_> {
     }
 
     /// A found file written as WIN32_FIND_DATAW (or A): its attributes, size and name.
-    fn find_data(&mut self, at: u64, e: &(String, bool, u64), wide: bool) -> Result<(), Stop> {
-        let (name, dir, size) = e;
+    fn find_data(&mut self, at: u64, e: &(String, About), wide: bool) -> Result<(), Stop> {
+        let (name, about) = e;
         let mut data = vec![0u8; if wide { 592 } else { 320 }];
-        data[0..4].copy_from_slice(&(if *dir { 0x10u32 } else { 0x80 }).to_le_bytes());
-        data[28..32].copy_from_slice(&((size >> 32) as u32).to_le_bytes());
-        data[32..36].copy_from_slice(&(*size as u32).to_le_bytes());
+        data[0..36].copy_from_slice(&about_bytes(about));
         if wide {
             for (i, u) in name.encode_utf16().take(259).enumerate() {
                 data[44 + 2 * i..46 + 2 * i].copy_from_slice(&u.to_le_bytes());
@@ -765,20 +957,50 @@ impl Machine<'_> {
     }
 }
 
+/// What is found at a path, as WIN32_FILE_ATTRIBUTE_DATA and WIN32_FIND_DATA begin.
+fn about_bytes(a: &About) -> [u8; 36] {
+    let mut b = [0; 36];
+    b[..4].copy_from_slice(&a.marks.to_le_bytes());
+    for (i, t) in a.times.iter().enumerate() {
+        b[4 + 8 * i..12 + 8 * i].copy_from_slice(&t.to_le_bytes());
+    }
+    b[28..32].copy_from_slice(&((a.size >> 32) as u32).to_le_bytes());
+    b[32..].copy_from_slice(&(a.size as u32).to_le_bytes());
+    b
+}
+
 /// Whether `name` matches a `FindFirstFile` pattern of `*` and `?`, as Windows compares names:
 /// letters in either case.
 fn matches(pattern: &str, name: &str) -> bool {
-    let (p, n): (Vec<char>, Vec<char>) = (pattern.to_lowercase().chars().collect(), name.to_lowercase().chars().collect());
-    fn go(p: &[char], n: &[char]) -> bool {
-        match p.first() {
-            None => n.is_empty(),
-            Some('*') => (0..=n.len()).any(|k| go(&p[1..], &n[k..])),
-            Some('?') => !n.is_empty() && go(&p[1..], &n[1..]),
-            Some(c) => n.first() == Some(c) && go(&p[1..], &n[1..]),
+    // `*.*` matches every name, those without a dot too.
+    if pattern == "*.*" {
+        return true;
+    }
+    const ANY: u16 = b'*' as u16;
+    const ONE: u16 = b'?' as u16;
+    let (p, n) = (super::host::capitals(pattern), super::host::capitals(name));
+    // The last `*` met takes one letter more each time what follows it does not fit; an earlier one
+    // never has to.
+    let (mut i, mut k, mut star) = (0, 0, None);
+    while k < n.len() {
+        match p.get(i) {
+            Some(&ANY) => {
+                star = Some((i, k));
+                i += 1;
+            }
+            Some(&c) if c == ONE || c == n[k] => {
+                i += 1;
+                k += 1;
+            }
+            _ => {
+                let Some((at, from)) = star else { return false };
+                star = Some((at, from + 1));
+                i = at + 1;
+                k = from + 1;
+            }
         }
     }
-    // `*.*` matches every name, those without a dot too.
-    pattern == "*.*" || go(&p, &n)
+    p[i..].iter().all(|&c| c == ANY)
 }
 
 #[cfg(test)]
@@ -789,5 +1011,10 @@ mod tests {
     fn find_patterns_match_as_windows_does() {
         assert!(matches("*", "a.txt") && matches("*.*", "noext") && matches("*.TXT", "a.txt"));
         assert!(matches("a?c", "abc") && !matches("a?c", "ac") && !matches("*.str", "a.txt"));
+        assert!(matches("*a*b", "xaabab") && matches("a**", "a") && !matches("*ab?", "abab") && matches("*", ""));
+        // BUG 630: letters by Windows' own table, and `?` one UTF-16 unit.
+        assert!(matches("é*", "É.txt") && matches("??", "😀") && !matches("?", "😀"));
+        // BUG 619: each star was tried at every place the others were.
+        assert!(!matches(&("*a".repeat(20) + "b"), &"a".repeat(200)));
     }
 }

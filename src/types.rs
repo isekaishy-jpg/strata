@@ -130,8 +130,33 @@ impl Ty {
         matches!(self.base(), Ty::F32 | Ty::F64)
     }
 
+    /// The type of the language called `name`.
+    pub fn named(name: &str) -> Option<Ty> {
+        Some(match name {
+            "void" => Ty::Void,
+            "bool" => Ty::Bool,
+            "i8" => Ty::I8,
+            "i16" => Ty::I16,
+            "i32" => Ty::I32,
+            "i64" => Ty::I64,
+            "u8" => Ty::U8,
+            "u16" => Ty::U16,
+            "u32" => Ty::U32,
+            "u64" => Ty::U64,
+            "f32" => Ty::F32,
+            "f64" => Ty::F64,
+            "str" => Ty::str_ty(),
+            _ => return None,
+        })
+    }
+
     pub fn is_numeric(&self) -> bool {
         self.is_int() || self.is_float()
+    }
+
+    /// A `void ! E`, which says only whether it failed.
+    pub fn gives_nothing(&self) -> bool {
+        matches!(self, Ty::ErrorUnion { ok, .. } if **ok == Ty::Void)
     }
 
     pub fn is_ptr(&self) -> bool {
@@ -195,6 +220,8 @@ pub struct StructDef {
     pub fields: Vec<StructField>,
     pub size: usize,
     pub align: usize,
+    /// The N of its `align(N)`, which no `packed` around it lowers; 1 without one.
+    pub asked_align: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -285,6 +312,19 @@ pub fn align_up(offset: usize, align: usize) -> usize {
 }
 
 impl TypeTable {
+    /// Whether a value of type `ty` is a `T ! E`, or has one inside it: not behind a pointer or in a
+    /// slice, which are views of what is held elsewhere.
+    pub fn holds_failure(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::ErrorUnion { .. } => true,
+            Ty::Optional(t) | Ty::Distinct(_, t) | Ty::Value(_, t) => self.holds_failure(t),
+            Ty::Array { elem, .. } => self.holds_failure(elem),
+            Ty::Struct(id) => self.structs[*id].fields.iter().any(|f| self.holds_failure(&f.ty)),
+            Ty::Union(id) => self.unions[*id].variants.iter().flat_map(|v| &v.payload_tys).any(|t| self.holds_failure(t)),
+            _ => false,
+        }
+    }
+
     pub fn size_of(&self, ty: &Ty) -> usize {
         match ty {
             Ty::Void => 0,
@@ -401,6 +441,24 @@ impl TypeTable {
         }
     }
 
+    /// The alignment that `align(N)` asks for a `ty`, by its own declaration or that of a
+    /// record held in it: what a `packed` record around it keeps. 1 where none does.
+    fn kept_align(&self, ty: &Ty) -> usize {
+        match ty {
+            Ty::ErrorUnion { ok, err } => self.kept_align(ok).max(self.kept_align(err)),
+            Ty::Optional(inner) | Ty::Array { elem: inner, .. } | Ty::Distinct(_, inner) => self.kept_align(inner),
+            Ty::Struct(id) => {
+                let def = &self.structs[*id];
+                def.fields.iter().map(|f| self.kept_align(&f.ty)).fold(def.asked_align, usize::max)
+            }
+            Ty::Union(id) => {
+                let payloads = self.unions[*id].variants.iter().flat_map(|v| &v.payload_tys);
+                payloads.map(|t| self.kept_align(t)).fold(1, usize::max)
+            }
+            _ => 1,
+        }
+    }
+
     pub fn compute_struct_layout(
         &self,
         fields: &[(String, Ty)],
@@ -421,7 +479,8 @@ impl TypeTable {
     /// A record's layout, its bit fields placed as Microsoft's C compiler places them: a bit
     /// field shares the unit the previous one is in while their types have the same size and
     /// its bits fit, filling it from the lowest bit; otherwise it starts a new unit of its
-    /// type, aligned as that type is (at most to `pack`). Any other field ends the unit.
+    /// type, aligned as that type is (at most to `pack`). Any other field ends the unit. In an
+    /// untagged union a bit field does not raise the alignment, as it does not in Microsoft's.
     pub fn compute_record_layout_bits(
         &self,
         fields: &[(String, Ty, Option<u32>)],
@@ -433,9 +492,14 @@ impl TypeTable {
         // The unit being filled: its offset, its size in bytes and the bits used.
         let mut unit: Option<(usize, usize, u32)> = None;
         for (name, ty, bits) in fields {
-            let a = self.align_of(ty).min(layout.pack.unwrap_or(usize::MAX));
+            let a = match layout.pack {
+                Some(n) => self.align_of(ty).min(n).max(self.kept_align(ty)),
+                None => self.align_of(ty),
+            };
             let s = self.size_of(ty);
-            max_align = max_align.max(a);
+            if bits.is_none() || !layout.overlay {
+                max_align = max_align.max(a);
+            }
             let (offset, field_bits) = match *bits {
                 Some(w) if layout.overlay => (0, Some((0u8, w as u8))),
                 Some(w) => match unit {

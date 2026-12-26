@@ -18,7 +18,7 @@ use strata::ir::VReg;
 use super::host::err;
 use super::machine::{End, Finding, Machine, Stop};
 use super::memory::HANDLE_TAG;
-use super::race::{Order, Sync};
+use super::race::{Hold, Order, Sync};
 
 /// Instructions a thread runs before the next thread that can go on runs.
 pub const QUANTUM: u64 = 20_000;
@@ -30,6 +30,8 @@ const WAIT_TIMEOUT: u64 = 0x102;
 const INFINITE: u64 = 0xFFFF_FFFF;
 /// What an `INIT_ONCE` holds once it is done.
 const SET_UP: u64 = 2;
+/// What stands for the callback of a fiber-local slot that was given back: no function's address.
+pub(super) const FREED: u64 = 1;
 
 /// What a waiting thread waits for.
 #[derive(Debug, Clone)]
@@ -46,8 +48,9 @@ pub enum Wait {
     ReadLock(u64),
     /// The one-time setup at `once` to be over, or to be this thread's to do: which, goes to `pending`.
     Setup { once: u64, pending: u64 },
-    /// To be woken on the condition variable at `cv`, then to take the lock at `srw` again.
-    Cond { cv: u64, srw: u64 },
+    /// To be woken on the condition variable at `cv`, then to take the lock at `srw` again, as it had it:
+    /// to `read` or to write.
+    Cond { cv: u64, srw: u64, read: bool },
     /// Its sleep to be over: ready once its deadline has passed.
     Sleep,
 }
@@ -160,7 +163,7 @@ impl Machine<'_> {
                 let (srw, done) = (*srw, b.done);
                 self.locks.insert(srw, t);
                 // Found here, it is reported once the thread runs.
-                if let Err(Stop::Finding(m)) = self.lock_taken(t, srw) {
+                if let Err(Stop::Finding(m)) = self.lock_taken(t, srw, true) {
                     self.pending = Some(m);
                 }
                 Some(done)
@@ -170,7 +173,9 @@ impl Machine<'_> {
                     return None;
                 }
                 let (srw, done) = (*srw, b.done);
-                self.read_lock_taken(t, srw);
+                if let Err(Stop::Finding(m)) = self.read_lock_taken(t, srw, true) {
+                    self.pending = Some(m);
+                }
                 Some(done)
             }
             Wait::Setup { once, pending } => {
@@ -217,27 +222,48 @@ impl Machine<'_> {
         }
     }
 
-    /// Thread `t` holds the lock at `srw` to read: it sees what the last writer did. The order locks are
-    /// taken in does not count it, since readers do not keep each other out.
-    fn read_lock_taken(&mut self, t: usize, srw: u64) {
+    /// Thread `t` holds the lock at `srw` to read: it sees what the last writer did. `waits` as in
+    /// `lock_taken`.
+    fn read_lock_taken(&mut self, t: usize, srw: u64, waits: bool) -> Result<(), Stop> {
         self.readers.entry(srw).or_default().push(t);
-        if let Some(r) = &mut self.race {
-            r.acquire(t, Sync::Lock(srw));
-        }
+        let Some(r) = &mut self.race else { return Ok(()) };
+        r.acquire(t, Sync::Lock(srw));
+        if waits { self.lock_ordered(t, (srw, true)) } else { Ok(()) }
     }
 
-    /// Thread `t` has taken the lock at `srw`: it sees what the last holder did, and the locks it
-    /// holds besides are checked for a cycle in the order locks are taken.
-    fn lock_taken(&mut self, t: usize, srw: u64) -> Result<(), Stop> {
-        if self.race.is_none() {
-            return Ok(());
+    /// The running thread no longer holds the lock at `srw` to read: whether it did.
+    fn read_lock_released(&mut self, srw: u64) -> bool {
+        let Some(held) = self.readers.get_mut(&srw) else { return false };
+        let Some(at) = held.iter().position(|&t| t == self.cur) else { return false };
+        held.remove(at);
+        if held.is_empty() {
+            self.readers.remove(&srw);
         }
-        let held: Vec<u64> = self.locks.iter().filter(|&(l, &h)| h == t && *l != srw).map(|(l, _)| *l).collect();
-        let at = if t == self.cur { self.at_now_pub() } else { self.program_at(&self.threads[t].frames) };
-        let r = self.race.as_mut().unwrap();
+        if let Some(r) = &mut self.race {
+            r.release(self.cur, Sync::Readers(srw));
+        }
+        true
+    }
+
+    /// Thread `t` has taken the lock at `srw`: it sees what the last holder did, and its order is
+    /// checked if it `waits` for the lock where another has it. One that only tries never waits, and so
+    /// closes no cycle (BUG 734).
+    fn lock_taken(&mut self, t: usize, srw: u64, waits: bool) -> Result<(), Stop> {
+        let Some(r) = &mut self.race else { return Ok(()) };
         r.acquire(t, Sync::Lock(srw));
         r.acquire(t, Sync::Readers(srw));
-        let Some(c) = r.lock_taken(t, srw, &held, at) else { return Ok(()) };
+        if waits { self.lock_ordered(t, (srw, false)) } else { Ok(()) }
+    }
+
+    /// The locks thread `t` holds besides `taken`, which it has just taken, are checked for a cycle in
+    /// the order locks are taken.
+    fn lock_ordered(&mut self, t: usize, taken: Hold) -> Result<(), Stop> {
+        let mut held: Vec<Hold> = self.locks.iter().filter(|&(l, &h)| h == t && *l != taken.0).map(|(l, _)| (*l, false)).collect();
+        held.extend(self.readers.iter().filter(|(l, by)| by.contains(&t) && **l != taken.0).map(|(l, _)| (*l, true)));
+        // The same report from the same run, however the tables happen to lie.
+        held.sort_unstable();
+        let at = if t == self.cur { self.at_now_pub() } else { self.program_at(&self.threads[t].frames) };
+        let Some(c) = self.race.as_mut().and_then(|r| r.lock_taken(t, taken, &held, at)) else { return Ok(()) };
         let (other_thread, other_at) = c.other;
         let (taken, held) = (self.describe_addr(c.taken), self.describe_addr(c.held));
         let then = if c.through == 0 {
@@ -261,10 +287,10 @@ impl Machine<'_> {
         let woken: Vec<usize> = if all { std::mem::take(waiting) } else if waiting.is_empty() { Vec::new() } else { vec![waiting.remove(0)] };
         for t in woken {
             if let State::Blocked(b) = &mut self.threads[t].state
-                && let Wait::Cond { srw, .. } = b.wait
+                && let Wait::Cond { srw, read, .. } = b.wait
             {
                 // Woken, it takes the lock again before its wait returns, with 1.
-                b.wait = Wait::Lock(srw);
+                b.wait = if read { Wait::ReadLock(srw) } else { Wait::Lock(srw) };
                 b.done = 1;
                 (b.deadline, b.last_step) = (None, None);
             }
@@ -306,9 +332,9 @@ impl Machine<'_> {
     /// its lock again before it returns 0, true: it waits for that.
     fn time_out(&mut self, t: usize) -> bool {
         let State::Blocked(b) = &mut self.threads[t].state else { unreachable!() };
-        let Wait::Cond { cv, srw } = b.wait else { return false };
+        let Wait::Cond { cv, srw, read } = b.wait else { return false };
         (b.deadline, b.last_step) = (None, None);
-        b.wait = Wait::Lock(srw);
+        b.wait = if read { Wait::ReadLock(srw) } else { Wait::Lock(srw) };
         b.done = b.timed_out;
         self.threads[t].last_error = err::TIMEOUT;
         if let Some(list) = self.conds.get_mut(&cv) {
@@ -423,7 +449,7 @@ impl Machine<'_> {
                     None => "waits for a setup".to_string(),
                 },
                 Wait::Cond { .. } => "waits on a condition variable no thread will wake".to_string(),
-                Wait::Sleep => "sleeps".to_string(),
+                Wait::Sleep => "sleeps for ever".to_string(),
             };
             self.switch_to(t);
             let at = self.place();
@@ -478,21 +504,25 @@ impl Machine<'_> {
                     self.mem.store(arg(1), 4, code, 0xFF)?;
                     Some(1)
                 }
-                _ => Some(0),
+                _ => self.fail(err::INVALID_HANDLE, 0),
             },
             "GetThreadId" => match self.handles.get(&arg(0)) {
                 Some(super::shims::Handle::Thread(t)) => Some(self.threads[*t].id as u64),
-                _ => Some(0),
+                _ => self.fail(err::INVALID_HANDLE, 0),
             },
             "WaitForSingleObject" => {
                 let (h, ms) = (arg(0), arg(1) & 0xFFFF_FFFF);
-                if let Some(super::shims::Handle::Timer) = self.handles.get(&h) {
-                    // A sleep until it goes off, or for the limit where that is sooner.
+                if let Some(&super::shims::Handle::Timer(stays)) = self.handles.get(&h) {
+                    // A sleep until it goes off, or for the limit where that is sooner. This wait has what
+                    // it went off for, unless it stays so.
                     let left = self.timers.get(&h).map(|d| d.saturating_sub(self.host.millis(self.steps)));
                     let (wait, result) = match left {
                         Some(left) if ms == INFINITE || left <= ms => (left, WAIT_OBJECT_0),
                         _ => (ms, WAIT_TIMEOUT),
                     };
+                    if result == WAIT_OBJECT_0 && left.is_some() && !stays {
+                        self.timers.remove(&h);
+                    }
                     if wait != 0 && (wait == INFINITE || self.others_alive()) {
                         return Err(self.block(Wait::Sleep, wait, dst, result, result));
                     }
@@ -519,7 +549,8 @@ impl Machine<'_> {
                 // With other threads, it waits as they run, ready once its time has passed
                 // (BUG 256): it never wakes early, so time a program measures across it is there.
                 let ms = arg(0) & 0xFFFF_FFFF;
-                if self.others_alive() && ms > 0 {
+                // One for ever has no end, whoever else there is.
+                if ms == INFINITE || self.others_alive() && ms > 0 {
                     return Err(self.block(Wait::Sleep, ms, None, 0, 0));
                 }
                 if ms == 0 && self.others_alive() {
@@ -533,21 +564,26 @@ impl Machine<'_> {
                 self.fls.push(arg(0));
                 Some(self.fls.len() as u64 - 1)
             }
-            // The number is not given out again.
+            // What was given to `FlsAlloc` is then called for each value kept there, which rails does not do.
+            "FlsFree" if self.threads.iter().any(|t| t.fls.iter().any(|f| f.0 == arg(0) as u32 as usize && f.1 != 0)) => return Ok(None),
+            // The number is not given out again, and given back once.
             "FlsFree" => match self.fls.get_mut(arg(0) as u32 as usize) {
-                Some(call) => {
-                    *call = 0;
+                Some(call) if *call != FREED => {
+                    *call = FREED;
                     Some(1)
                 }
-                None => Some(0),
+                _ => self.fail(err::INVALID_PARAMETER, 0),
             },
             "FlsGetValue" => {
                 let slot = arg(0) as u32 as usize;
+                // It says so even where it gives what was kept, which may be 0.
+                self.threads[self.cur].last_error = 0;
                 Some(self.threads[self.cur].fls.iter().find(|f| f.0 == slot).map_or(0, |f| f.1))
             }
             "FlsSetValue" => {
                 let (slot, value) = (arg(0) as u32 as usize, arg(1));
                 if slot >= self.fls.len() {
+                    self.threads[self.cur].last_error = err::INVALID_PARAMETER;
                     return Ok(Some(Some(0)));
                 }
                 let mine = &mut self.threads[self.cur].fls;
@@ -555,14 +591,14 @@ impl Machine<'_> {
                 mine.push((slot, value));
                 Some(1)
             }
-            "CreateWaitableTimerExW" => Some(self.new_handle(super::shims::Handle::Timer)),
+            "CreateWaitableTimerExW" => Some(self.new_handle(super::shims::Handle::Timer(arg(2) & 1 != 0))),
             "SetWaitableTimer" => {
                 let (h, due_at, period, call) = (arg(0), arg(1), arg(2) as u32, arg(3));
                 let due = self.mem.load(due_at, 8)?.0 as i64;
                 if period != 0 || call != 0 || due > 0 {
                     return Ok(None);
                 }
-                let Some(super::shims::Handle::Timer) = self.handles.get(&h) else {
+                let Some(super::shims::Handle::Timer(_)) = self.handles.get(&h) else {
                     return Err(Stop::Finding(format!("sets handle {h:#x} with SetWaitableTimer, which is not a timer")));
                 };
                 let at = self.host.millis(self.steps) + due.unsigned_abs().div_ceil(10_000);
@@ -576,6 +612,9 @@ impl Machine<'_> {
             }
             "SwitchToThread" => {
                 if self.others_alive() {
+                    if let Some(d) = dst {
+                        self.put_reg(d, 1);
+                    }
                     self.in_tail = None;
                     return Err(Stop::Yield);
                 }
@@ -584,6 +623,7 @@ impl Machine<'_> {
             "CreateSemaphoreA" | "CreateSemaphoreW" => {
                 let (initial, max) = (arg(1) as u32 as i32 as i64, arg(2) as u32 as i32 as i64);
                 if max <= 0 || initial < 0 || initial > max {
+                    self.threads[self.cur].last_error = err::INVALID_PARAMETER;
                     return Ok(Some(Some(0)));
                 }
                 let h = self.new_handle(super::shims::Handle::Semaphore);
@@ -597,7 +637,7 @@ impl Machine<'_> {
                 };
                 if n <= 0 || *count + n > *max {
                     // More than its most: Windows refuses it, and the count stays.
-                    self.threads[self.cur].last_error = 298;
+                    self.threads[self.cur].last_error = if n <= 0 { err::INVALID_PARAMETER } else { err::TOO_MANY_POSTS };
                     Some(0)
                 } else {
                     let prev = *count;
@@ -623,7 +663,7 @@ impl Machine<'_> {
                     self.choice_point();
                     Some(1)
                 }
-                None => Some(0),
+                None => self.fail(err::INVALID_HANDLE, 0),
             },
             "InitializeSRWLock" => {
                 let srw = arg(0);
@@ -648,7 +688,7 @@ impl Machine<'_> {
                 match self.locks.get(&srw) {
                     None => {
                         self.locks.insert(srw, self.cur);
-                        self.lock_taken(self.cur, srw)?;
+                        self.lock_taken(self.cur, srw, name != "TryAcquireSRWLockExclusive")?;
                         self.choice_point();
                         (name == "TryAcquireSRWLockExclusive").then_some(1)
                     }
@@ -677,7 +717,7 @@ impl Machine<'_> {
                         return Err(Stop::Finding("takes a lock to read that it already holds to read: with a thread waiting to write in between, both wait forever".to_string()));
                     }
                     None => {
-                        self.read_lock_taken(self.cur, srw);
+                        self.read_lock_taken(self.cur, srw, !tries)?;
                         self.choice_point();
                         tries.then_some(1)
                     }
@@ -685,16 +725,8 @@ impl Machine<'_> {
             }
             "ReleaseSRWLockShared" => {
                 let srw = arg(0);
-                let held = self.readers.get_mut(&srw);
-                let Some((held, at)) = held.and_then(|h| h.iter().position(|&t| t == self.cur).map(|at| (h, at))) else {
+                if !self.read_lock_released(srw) {
                     return Err(Stop::Finding("releases a lock it does not hold to read".to_string()));
-                };
-                held.remove(at);
-                if held.is_empty() {
-                    self.readers.remove(&srw);
-                }
-                if let Some(r) = &mut self.race {
-                    r.release(self.cur, Sync::Readers(srw));
                 }
                 self.choice_point();
                 None
@@ -713,6 +745,7 @@ impl Machine<'_> {
                     return Ok(Some(Some(1)));
                 }
                 if flags & 1 != 0 {
+                    self.threads[self.cur].last_error = err::GEN_FAILURE;
                     return Ok(Some(Some(0)));
                 }
                 self.mem.load(pending, 4)?;
@@ -764,16 +797,24 @@ impl Machine<'_> {
             }
             "SleepConditionVariableSRW" => {
                 let (cv, srw, ms) = (arg(0), arg(1), arg(2) & 0xFFFF_FFFF);
-                if self.locks.get(&srw) != Some(&self.cur) {
-                    return Err(Stop::Finding("waits on a condition variable without holding the lock it names".to_string()));
+                // CONDITION_VARIABLE_LOCKMODE_SHARED: the lock is held to read.
+                let read = arg(3) & 1 != 0;
+                let held = if read { self.readers.get(&srw).is_some_and(|r| r.contains(&self.cur)) } else { self.locks.get(&srw) == Some(&self.cur) };
+                if !held {
+                    let how = if read { " to read" } else { "" };
+                    return Err(Stop::Finding(format!("waits on a condition variable without holding the lock it names{how}")));
                 }
                 self.mem.load(cv, 8)?;
-                self.locks.remove(&srw);
-                if let Some(r) = &mut self.race {
-                    r.release(self.cur, Sync::Lock(srw));
+                if read {
+                    self.read_lock_released(srw);
+                } else {
+                    self.locks.remove(&srw);
+                    if let Some(r) = &mut self.race {
+                        r.release(self.cur, Sync::Lock(srw));
+                    }
                 }
                 self.conds.entry(cv).or_default().push(self.cur);
-                return Err(self.block(Wait::Cond { cv, srw }, ms, dst, 1, 0));
+                return Err(self.block(Wait::Cond { cv, srw, read }, ms, dst, 1, 0));
             }
             "WakeConditionVariable" | "WakeAllConditionVariable" => {
                 self.wake(arg(0), name == "WakeAllConditionVariable");

@@ -1,0 +1,476 @@
+//! LZMS, read only: what Windows packs its own images and updates with (`wim`, ESD), and what its compression functions give at
+//! their smallest. As small as `lzma`, and as slow to read.
+//!
+//!     let bytes = try lzms.decompress(packed, size, alloc)          // `size` is in whatever holds it
+//!
+//!     var f = lzms.Flow.new(alloc)                                  // for many of them
+//!     defer f.free()
+//!     try f.unpack(packed, room)
+//!
+//! It is bare, without a checksum. Microsoft has not said in public how it is made. What is known of it comes from those who wrote readers of
+//! their own, wimlib and 7-Zip; the code here is its own, and held against what Windows packs (`cabinet.dll`).
+
+use std.mem
+use std.vec
+use kit.compress.base.copy
+use kit.compress.base.huffman
+use kit.compress.format
+
+// How likely a 0 is: what the last 64 bits after the same ones before were.
+type Chance = { zeros: u32, last: u64 }
+let CHANCES = 16 + 32 + 64 + 2 * 64 + 64 + 2 * 64
+// Where those of each question begin.
+let MATCH = 16
+let AGAIN = 48
+let AGAIN_WHICH = 112
+let DELTA_AGAIN = 240
+let DELTA_WHICH = 304
+
+// The two readers are given to what reads and come back from it, so that they stay in registers.
+
+// The front of the data: single bits, guessed (a range coder). `bit` is the last one.
+type Range = { data: []u8, i: i64, range: u32, code: u32, bit: i64 = 0 }
+fn loaded(from: Range) -> Range {
+    var r = from
+    r.range = r.range << 16
+    r.code = r.code << 16
+    if r.i + 2 <= r.data.len { r.code |= (^r.data.ptr[r.i] as ^u16)[0] as u32 }
+    r.i += 2
+    return r
+}
+// `r.range` has to be 1 << 16 or more. There is no branch in it: which it is can hardly be foretold.
+fn asked(from: Range, c: ^Chance) -> Range {
+    var r = from
+    let (had, last) = (c[0].zeros, c[0].last)
+    // Of 64 parts, 1 to 63 are for a 0.
+    let part = (r.range >> 6) * (had + ((had -% 1) >> 31) - (had >> 6))
+    let bit = (r.code >= part) as u32
+    r.range = if bit != 0 { r.range -% part } else { part }
+    r.code -%= if bit != 0 { part } else { 0 }
+    c[0].zeros = had + (last >> 63) as u32 -% bit
+    c[0].last = last << 1 | bit as u64
+    r.bit = bit as i64
+    return r
+}
+fn guessed(r: Range, c: ^Chance) -> Range { return asked(if r.range < 1 << 16 { loaded(r) } else { r }, c) }
+
+// Its end, read towards the front: words of 16 bits, from the highest bit of each. `got` is what was read last.
+type Back = { data: []u8, i: i64, v: u64 = 0, n: u64 = 0, got: i64 = 0 }
+// Makes sure of 48 bits.
+fn filled(from: Back) -> Back {
+    var z = from
+    var x: u64 = 0
+    if z.i >= 8 {
+        x = (^z.data.ptr[z.i - 8] as ^u64)[0]
+    } else {
+        loop k in 1..5 { x = x << 16 | if z.i >= 2 * k { (^z.data.ptr[z.i - 2 * k] as ^u16)[0] as u64 } else { 0 } }
+    }
+    z.v |= x >> z.n
+    let more = (63 - z.n) >> 4
+    z.i -= 2 * more as i64
+    z.n += 16 * more
+    return z
+}
+fn taken(from: Back, k: u64) -> Back {
+    var z = from
+    z.got = ((z.v >> 1) >> (63 - k)) as i64
+    z.v = z.v << k
+    z.n -= k
+    return z
+}
+
+// Codes that both sides make anew every so often, from how often each symbol came.
+type Code = { often: ^u32, table: ^u32, room: i64, many: i64, wide: u64, every: i64, left: i64 }
+let LONGEST = 15
+fn Code.make(c: *Code) {
+    var lens: [799]u8 = [0; 799]
+    var what: [799]u32 = [0; 799]
+    loop s in 0..c.many { what[s] = (s as u32) << 16 }
+    let _ = huffman.lengths_lzms(c.often[0..c.many], LONGEST, lens[0..c.many])
+    let _ = huffman.table_high(lens[0..c.many], what[0..c.many], c.wide as i64, c.table[0..c.room])
+    c.left = c.every
+}
+fn Code.start(c: *Code, many: i64) {
+    c.many = many
+    loop s in 0..many { c.often[s] = 1 }
+    c.make()
+}
+fn Code.again(c: *Code) {
+    c.make()
+    loop k in 0..c.many { c.often[k] = (c.often[k] >> 1) + 1 }
+}
+// The next symbol. There have to be 15 bits.
+fn Code.take(c: *Code, from: Back) -> Back {
+    var z = from
+    var e = c.table[((z.v >> 1) >> (63 - c.wide)) as i64]
+    if (e & huffman.LINK) != 0 {
+        z.v = z.v << (e & 255) as u64
+        z.n -= (e & 255) as u64
+        e = c.table[(e >> 16) as i64 + (z.v >> (64 - ((e >> 8) & 31) as u64)) as i64]
+    }
+    z.v = z.v << (e & 255) as u64
+    z.n -= (e & 255) as u64
+    z.got = (e >> 16) as i64
+    c.often[z.got] += 1
+    c.left -= 1
+    if c.left == 0 { c.again() }
+    return z
+}
+
+// Where the lengths and the distances of each kind begin, and how many bits say which it is.
+type Kinds[N: i64] = { bits: [N]u8, base: [N]u32 }
+// So many kinds in turn have 0 bits, 1, 2 and so on.
+fn kinds[N: i64](runs: []i64) -> Kinds[N] {
+    var f = Kinds[N] { bits: [0; N], base: [0; N] }
+    var at: u32 = 1
+    var s = 0
+    loop k, n in runs {
+        loop _ in 0..n {
+            f.bits[s] = k as u8
+            f.base[s] = at
+            at += 1 << k as u32
+            s += 1
+        }
+    }
+    return f
+}
+let LENGTHS: Kinds[54] = kinds[54]([26, 4, 6, 4, 5, 2, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1][..])
+let FARS: Kinds[799] = kinds[799]([8, 0, 9, 7, 10, 15, 15, 20, 20, 30, 33, 40, 42, 45, 60, 73, 80, 85, 95, 105, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1][..])
+// How many kinds of distances there are if so much comes out.
+fn kinds_for(size: i64) -> i64 {
+    var n = 1
+    loop n < 799 && FARS.base[n] as i64 <= size - 1 { n += 1 }
+    return n
+}
+
+type State = {
+    chance: [432]Chance,
+    plain: [256]u32,
+    plain_table: [2048]u32,
+    far: [799]u32,
+    far_table: [6144]u32,
+    step: [799]u32,
+    step_table: [6144]u32,
+    len: [54]u32,
+    len_table: [1024]u32,
+    power: [8]u32,
+    power_table: [256]u32,
+    // Where a jump last led to each place, by its lower 16 bits.
+    led: [65536]i32,
+}
+
+/// What unpacks one after another.
+up type Flow = { s: *State, alloc: mem.Allocator }
+/// Takes 350 KB.
+up fn Flow.new(alloc: mem.Allocator) -> Flow { return Flow { s: mem.create[State](alloc), alloc } }
+up fn Flow.free(f: *Flow) { mem.destroy[State](f.alloc, f.s) }
+
+// What a repeat is.
+let NOTHING = 0
+let REPEAT = 1
+let DELTA = 2
+
+fn two(p: ^u8) -> u32 { return (p as ^u16)[0] as u32 }
+// Which of the last three it is, 0 to 2 in `bit`.
+fn pick(from: Range, c: ^Chance, state: *[2]i64) -> Range {
+    var r = from
+    loop i in 0..2 {
+        r = guessed(r, ^c[64 * i + state[i]])
+        state[i] = (state[i] << 1 | r.bit) & 63
+        if r.bit == 0 {
+            r.bit = i
+            return r
+        }
+    }
+    r.bit = 2
+    return r
+}
+fn length(long: *Code, from: Back) -> Back {
+    let z = long.take(if from.n < 48 { filled(from) } else { from })
+    let k = z.got
+    var y = taken(z, LENGTHS.bits[k] as u64)
+    y.got += LENGTHS.base[k] as i64
+    return y
+}
+
+// Turns the targets of jumps and the like back into how far they are. Whether bytes are a program is told by how often two lead
+// to the same place not far from each other, so it is done to all that is packed.
+let CLOSE = 1023
+let SAME = 65535
+// The bytes that one of them may begin with.
+fn openings() -> [256]u8 {
+    var t: [256]u8 = [0; 256]
+    loop c in [0x48, 0x4c, 0xe8, 0xe9, 0xf0, 0xff][..] { t[c] = 1 }
+    return t
+}
+let OPENS: [256]u8 = openings()
+// How many bytes stand before the target; 0 if it is none.
+fn opening(p: ^u8) -> i64 {
+    let more = p[1]
+    let last = p[2]
+    return match p[0] {
+        0xe8 => 1
+        0x48 => if (more == 0x8b && (last & 0xf7) == 5) || (more == 0x8d && (last & 7) == 5) { 3 } else { 0 }
+        0x4c => if more == 0x8d && (last & 7) == 5 { 3 } else { 0 }
+        0xf0 => if more == 0x83 && last == 5 { 3 } else { 0 }
+        0xff => if more == 0x15 { 2 } else { 0 }
+        _ => 0
+    }
+}
+fn jumps(b: []u8, led: ^i32) {
+    if b.len <= 17 { return }
+    loop k in 0..65536 { led[k] = -SAME as i32 - 1 }
+    let (p, opens) = (b.ptr, ^OPENS[0])
+    let end = b.len - 16
+    // Where something was last taken for a program.
+    var at = -CLOSE - 1
+    var i = 1
+    loop {
+        // Four at a time, as far as there are none.
+        loop i < end && (opens[p[i]] | opens[p[i + 1]] | opens[p[i + 2]] | opens[p[i + 3]]) == 0 { i += 4 }
+        loop i < end && opens[p[i]] == 0 { i += 1 }
+        if i >= end { return }
+        let n = opening(^p[i])
+        if n == 0 {
+            // Another kind of jump, which stays as it is.
+            i += if p[i] == 0xe9 { 5 } else { 1 }
+            continue
+        }
+        let t = ^p[i + n] as ^u32
+        if i - at <= (if n == 1 { CLOSE / 2 } else { CLOSE }) { t[0] = t[0] -% i as u32 }
+        let to = (i + t[0] as i64) & 0xffff
+        i += n + 3
+        if i - led[to] as i64 <= SAME { at = i }
+        led[to] = i as i32
+        i += 1
+    }
+}
+
+/// Unpacks `data` to all of `room`, which has to be as long as what was packed.
+up fn Flow.unpack(f: *Flow, data: []u8, room: []u8) -> void ! format.Err {
+    let s = f.s
+    if room.len == 0 { return ok() }
+    if data.len < 4 { return err(format.Err.Truncated) }
+    if (data.len & 1) != 0 || room.len > 0x7fffffff { return err(format.Err.Corrupt) }
+    loop i in 0..CHANCES { s.chance[i] = Chance { zeros: 48, last: 0x55555555 } }
+    let fars = kinds_for(room.len)
+    var plain = Code { often: ^s.plain[0], table: ^s.plain_table[0], room: 2048, many: 0, wide: 10, every: 1024, left: 0 }
+    var far = Code { often: ^s.far[0], table: ^s.far_table[0], room: 6144, many: 0, wide: 10, every: 1024, left: 0 }
+    var step = Code { often: ^s.step[0], table: ^s.step_table[0], room: 6144, many: 0, wide: 10, every: 1024, left: 0 }
+    var long = Code { often: ^s.len[0], table: ^s.len_table[0], room: 1024, many: 0, wide: 9, every: 512, left: 0 }
+    var power = Code { often: ^s.power[0], table: ^s.power_table[0], room: 256, many: 0, wide: 7, every: 512, left: 0 }
+    plain.start(256)
+    far.start(fars)
+    step.start(fars)
+    long.start(54)
+    power.start(8)
+
+    var r = Range { data, i: 4, range: 0xffffffff, code: (two(data.ptr) << 16) | two(^data.ptr[2]) }
+    var z = Back { data, i: data.len }
+    // The bits before, which say what chance the next one has.
+    var (main, kind, again, delta) = (0, 0, 0, 0)
+    var which: [2]i64 = [0; 2]
+    var delta_which: [2]i64 = [0; 2]
+    // The last distances. The newest is not to be had right after a repeat of its kind, for that would have been one.
+    var last: [4]i64 = [1, 2, 3, 4]
+    var steps: [4]i64 = [1, 2, 3, 4]
+    var powers: [4]i64 = [0; 4]
+    var before = NOTHING
+    let c = ^s.chance[0]
+    let (plain_table, plain_often) = (plain.table, plain.often)
+    let out = room.ptr
+    let size = room.len
+    var o = 0
+    loop o < size {
+        if r.range < 1 << 16 { r = loaded(r) }
+        r = asked(r, ^c[main])
+        let m = r.bit
+        main = (main << 1 | m) & 15
+        if m == 0 {
+            if z.n < 16 { z = filled(z) }
+            // `plain.take`, here for its speed.
+            var e = plain_table[((z.v >> 1) >> 53) as i64]
+            if (e & huffman.LINK) != 0 {
+                z.v = z.v << (e & 255) as u64
+                z.n -= (e & 255) as u64
+                e = plain_table[(e >> 16) as i64 + (z.v >> (64 - ((e >> 8) & 31) as u64)) as i64]
+            }
+            z.v = z.v << (e & 255) as u64
+            z.n -= (e & 255) as u64
+            plain_often[(e >> 16) as i64] += 1
+            plain.left -= 1
+            if plain.left == 0 { plain.again() }
+            out[o] = (e >> 16) as u8
+            o += 1
+            before = NOTHING
+            continue
+        }
+        if z.n < 48 { z = filled(z) }
+        r = guessed(r, ^c[MATCH + kind])
+        let d = r.bit
+        kind = (kind << 1 | d) & 31
+        if d == 0 {
+            r = guessed(r, ^c[AGAIN + again])
+            let a = r.bit
+            again = (again << 1 | a) & 63
+            var distance = 0
+            if a == 0 {
+                z = far.take(z)
+                let k = z.got
+                z = taken(z, FARS.bits[k] as u64)
+                distance = FARS.base[k] as i64 + z.got
+                last[3] = last[2]
+                last[2] = last[1]
+                last[1] = last[0]
+            } else {
+                r = pick(r, ^c[AGAIN_WHICH], &which)
+                let i = r.bit
+                let at = i + (before & 1)
+                distance = last[at]
+                last[at] = last[i]
+                loop k in 0..i { last[i - k] = last[i - k - 1] }
+            }
+            last[0] = distance
+            before = REPEAT
+            z = length(&long, z)
+            let len = z.got
+            if distance > o || len > size - o { return err(format.Err.Corrupt) }
+            if len + copy.PAST <= size - o { copy.repeat(^out[o], distance, len) } else { copy.repeat_exact(^out[o], distance, len) }
+            o += len
+            continue
+        }
+        // Each byte is as much more than the one a span before as it was at the distance.
+        r = guessed(r, ^c[DELTA_AGAIN + delta])
+        let a = r.bit
+        delta = (delta << 1 | a) & 63
+        var (p, q) = (0, 0)
+        if a == 0 {
+            z = power.take(z)
+            p = z.got
+            z = step.take(z)
+            let k = z.got
+            if z.n < 32 { z = filled(z) }
+            z = taken(z, FARS.bits[k] as u64)
+            q = FARS.base[k] as i64 + z.got
+            loop k in 0..3 {
+                steps[3 - k] = steps[2 - k]
+                powers[3 - k] = powers[2 - k]
+            }
+        } else {
+            r = pick(r, ^c[DELTA_WHICH], &delta_which)
+            let i = r.bit
+            let at = i + (before >> 1)
+            q = steps[at]
+            p = powers[at]
+            steps[at] = steps[i]
+            powers[at] = powers[i]
+            loop k in 0..i {
+                steps[i - k] = steps[i - k - 1]
+                powers[i - k] = powers[i - k - 1]
+            }
+        }
+        steps[0] = q
+        powers[0] = p
+        before = DELTA
+        z = length(&long, z)
+        let len = z.got
+        let span = 1 << p
+        let distance = q << p
+        if distance + span > o || len > size - o { return err(format.Err.Corrupt) }
+        loop i in o..o + len { out[i] = out[i - distance] +% out[i - span] -% out[i - distance - span] }
+        o += len
+    }
+    // The two ends may meet, and no more.
+    if r.i > z.i + 2 * (z.n >> 4) as i64 { return err(format.Err.Corrupt) }
+    jumps(room, ^s.led[0])
+    return ok()
+}
+/// `data` unpacked, which gives `size` bytes.
+up fn decompress(data: []u8, size: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    var out = vec.Vec.new[u8](alloc)
+    errdefer out.free()
+    if size < 0 { return err(format.Err.Corrupt) }
+    out.try_reserve(size) catch { return err(format.Err.NoMemory) }
+    var f = Flow.new(alloc)
+    defer f.free()
+    try f.unpack(data, out.ptr[0..size])
+    out.len = size
+    return ok(out)
+}
+
+// ---------------------------------------------------------------------------
+
+test use std.fmt
+test use std.testing
+
+// What the test's own has inside: a text, jumps to one place, and numbers that grow.
+test fn sample(alloc: mem.Allocator) -> vec.Vec[u8] {
+    var out = vec.Vec.new[u8](alloc)
+    loop i in 0..24 {
+        let line = fmt.format(alloc, "line {} of a text that repeats itself; ", i * 7919 % 1000)
+        out.extend(^line[..])
+        alloc.free(line.ptr, line.len as u64, 1)
+    }
+    loop i in 0..40 {
+        let to = 5000 - 9 * i
+        out.extend([0xe8 as u8, to as u8, (to >> 8) as u8, 0, 0, 0x90, 0x55, 0x48, 0x8b][..])
+    }
+    loop i in 0..100 {
+        let x = i * i * 3 + 70000
+        out.extend([x as u8, (x >> 8) as u8, (x >> 16) as u8, 0][..])
+    }
+    return out
+}
+// The same, packed by Windows' `cabinet.dll`.
+test let THEIRS: [428]u8 = [
+    0x1b, 0x02, 0x1f, 0x58, 0x90, 0xe9, 0x07, 0x66, 0x01, 0x77, 0xb7, 0x0e, 0x3e, 0x37, 0x74, 0x23, 0x51, 0x71, 0x34, 0xde, 0x9f, 0x3e,
+    0x69, 0xa6, 0x59, 0xf2, 0x26, 0x12, 0xe5, 0xb5, 0x10, 0x44, 0xdb, 0x82, 0x86, 0x4a, 0x68, 0xfb, 0xac, 0x43, 0x9f, 0x9e, 0xfe, 0x7a,
+    0xb6, 0x56, 0x25, 0x5d, 0xf4, 0xd9, 0x12, 0x1a, 0x44, 0x10, 0x30, 0x02, 0xfe, 0x65, 0x0e, 0xb2, 0x29, 0xc2, 0x77, 0x1c, 0xcd, 0xcc,
+    0xc3, 0x15, 0x8a, 0xc0, 0xa2, 0x56, 0x00, 0x00, 0x00, 0x2a, 0xc2, 0xa5, 0x2a, 0xd0, 0xfa, 0x9b, 0xad, 0xfa, 0xac, 0x3d, 0x6b, 0x3e,
+    0x3c, 0x6b, 0x3d, 0x3b, 0x6b, 0x3c, 0x3a, 0x4b, 0xce, 0x9a, 0x0e, 0xce, 0x72, 0xb3, 0xd8, 0x2c, 0x35, 0x0b, 0xcd, 0x32, 0xb3, 0xc8,
+    0x2c, 0x31, 0x6b, 0x32, 0x30, 0x6b, 0x31, 0x2f, 0x6b, 0x30, 0x2e, 0x4b, 0xcb, 0xc2, 0xb2, 0xac, 0xac, 0x2a, 0x6b, 0xca, 0x8a, 0xb2,
+    0x9e, 0xac, 0x49, 0x4e, 0x16, 0x93, 0x35, 0x48, 0xc9, 0xda, 0x93, 0x64, 0xdd, 0x1c, 0x59, 0x46, 0xd6, 0x09, 0x91, 0x25, 0x64, 0x15,
+    0x41, 0xd6, 0xcf, 0x7c, 0xe5, 0x63, 0xad, 0xd7, 0x63, 0xed, 0x58, 0x3a, 0x3b, 0x15, 0x8e, 0x75, 0x63, 0xd9, 0x58, 0x34, 0xd6, 0x8c,
+    0x25, 0x63, 0xc5, 0x58, 0x2f, 0x96, 0x8b, 0xb5, 0x58, 0x8b, 0xc5, 0x62, 0xad, 0x4c, 0x55, 0x2a, 0x56, 0x8a, 0x85, 0x62, 0x9d, 0x6c,
+    0x54, 0x26, 0x56, 0x89, 0x45, 0x62, 0x8d, 0x58, 0x22, 0xd6, 0x9e, 0x10, 0xab, 0x20, 0x88, 0xf5, 0xf2, 0xb1, 0x6c, 0x59, 0x1f, 0x1e,
+    0x33, 0x55, 0x87, 0xb5, 0x88, 0x63, 0xd6, 0xe2, 0xaf, 0x36, 0x96, 0x2a, 0x0d, 0x50, 0x6b, 0xbf, 0xca, 0xe0, 0xb2, 0x86, 0x2b, 0x0c,
+    0x18, 0x6b, 0xb4, 0xba, 0xe0, 0xb0, 0x36, 0x2b, 0x0b, 0x10, 0x6b, 0xb5, 0xaa, 0xe0, 0xb1, 0xa6, 0x2d, 0xb8, 0x8a, 0x62, 0xc2, 0xe2,
+    0xb5, 0xd6, 0xaa, 0x09, 0x10, 0x6b, 0xdb, 0xe2, 0xb4, 0xc6, 0x2c, 0x98, 0x4a, 0x62, 0xc0, 0xe2, 0xb6, 0x76, 0x2d, 0x50, 0x6b, 0xd1,
+    0xe2, 0xb3, 0x82, 0x39, 0x80, 0x80, 0x08, 0x38, 0x14, 0xb9, 0x28, 0xda, 0x30, 0xfe, 0xd0, 0x17, 0x91, 0xaa, 0x20, 0x01, 0x00, 0x26,
+    0x10, 0xd1, 0xc3, 0x37, 0x33, 0xcb, 0xda, 0xc4, 0x89, 0x61, 0xce, 0x91, 0x59, 0xc6, 0x99, 0x59, 0xb6, 0xa1, 0x59, 0xa6, 0xa9, 0x59,
+    0x96, 0xb1, 0x59, 0x86, 0xb9, 0x59, 0xc6, 0xb9, 0x59, 0xb6, 0xc1, 0x59, 0xa6, 0xc9, 0x59, 0x56, 0xe4, 0xf2, 0x5c, 0x39, 0x30, 0xcb,
+    0x30, 0x39, 0x31, 0xca, 0x31, 0x37, 0x32, 0xca, 0x32, 0x35, 0x33, 0xca, 0x33, 0x33, 0x34, 0xca, 0x34, 0x31, 0xcb, 0x35, 0x39, 0x35,
+    0xca, 0x36, 0x37, 0x36, 0xca, 0x37, 0x35, 0x37, 0xca, 0x38, 0x33, 0x38, 0xca, 0x37, 0x39, 0x31, 0x39, 0x58, 0x0d, 0xc8, 0x8e, 0x19,
+    0x5b, 0x59, 0x15, 0xa4, 0x81, 0xcc, 0x55, 0x44, 0x19, 0x5c, 0x99, 0x5c, 0x15, 0x86, 0x56, 0x09, 0x74, 0x78, 0x65, 0x74, 0x20, 0x61,
+    0x20, 0x66, 0x6f, 0x20, 0x30, 0x20, 0x65, 0x6e, 0x69, 0x6c,
+]
+
+test "what Windows has packed" {
+    var want = sample(&testing.alloc)
+    defer want.free()
+    var got = try decompress(THEIRS[..], want.len, &testing.alloc)
+    defer got.free()
+    assert((got.slice() as str) == (want.slice() as str))
+}
+
+test "what is damaged does no harm" {
+    var f = Flow.new(&testing.alloc)
+    defer f.free()
+    var b = THEIRS
+    let room = mem.alloc_bytes(&testing.alloc, 1717)[0..1717]
+    defer testing.alloc.free(room.ptr, 1717, 1)
+    loop i in 0..b.len {
+        f.unpack(b[0..i], room) catch { }
+        f.unpack(b[i..], room) catch { }
+        let had = b[i]
+        loop k in 0..8 {
+            b[i] = had ^ (1 << k as u32) as u8
+            f.unpack(b[..], room) catch { }
+        }
+        b[i] = had
+    }
+    // Lengths that are not its own.
+    loop n in 0..100 { f.unpack(b[..], room[0..n]) catch { } }
+    try f.unpack(b[..], room)
+    assert(room[0] == 'l')
+}

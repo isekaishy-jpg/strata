@@ -1,0 +1,119 @@
+// `kit.compress` with the threads of `kit.jobs`: whatever is shared out gives the bytes that one alone gives. For
+// `strata rails --threads` too.
+
+use std.fs
+use std.mem
+use std.testing
+use std.vec
+use kit.compress.archive
+use kit.compress.base.files
+use kit.compress.base.filter
+use kit.compress.base.own
+use kit.compress.base.prove
+use kit.compress.bzip2
+use kit.compress.format
+use kit.compress.gzip
+use kit.compress.lz4
+use kit.compress.rows
+use kit.compress.tar
+use kit.compress.xz
+use kit.compress.zip
+use kit.compress.zstd
+use kit.compress.zstd.parts
+use kit.jobs.pool as jobs
+
+fn same(a: vec.Vec[u8], b: vec.Vec[u8]) -> bool {
+    var (x, y) = (a, b)
+    let is = x.len > 0 && (x.slice() as str) == (y.slice() as str)
+    x.free()
+    y.free()
+    return is
+}
+
+type Row = { id: i64, at: [3]f32, name: [8]u8, lit: bool }
+
+test "one and six make the same bytes, in every format that shares out, with memory that is for one thread only" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    let h = &arena
+    let pool = jobs.Pool.new(&mem.heap, 5)
+    defer pool.destroy()
+    loop some in prove.samples(150000, &arena)[..] {
+        let d = some.data
+        let l = lz4.Settings { block: 65536 }
+        assert(same(lz4.compress(d, l, h), lz4.compress(d, lz4.Settings { block: 65536, many: pool }, h)))
+        assert(same(gzip.compress(d, gzip.Settings { block: 20000 }, h), gzip.compress(d, gzip.Settings { block: 20000, many: pool }, h)))
+        assert(same(bzip2.compress(d, bzip2.Settings { block: 1 }, h), bzip2.compress(d, bzip2.Settings { block: 1, many: pool }, h)))
+        assert(same(parts.compress(d, 20000, zstd.Settings { }, null, h), parts.compress(d, 20000, zstd.Settings { }, pool, h)))
+        var x = xz.Settings { effort: xz.Fast, block: 20000 }
+        var packed = xz.compress(d, x, h)
+        x.many = pool
+        var again = xz.compress(d, x, h)
+        assert((packed.slice() as str) == (again.slice() as str))
+        again.free()
+        assert(same(try xz.decompress_by(pool, packed.slice(), d.len, h), try xz.decompress(packed.slice(), d.len, h)))
+        packed.free()
+        var q = parts.compress(d, 20000, zstd.Settings { }, null, h)
+        defer q.free()
+        var p = try parts.Parts.open(q.slice(), h)
+        defer p.free()
+        var back = try p.all(pool, d.len, h)
+        assert((back.slice() as str) == (d as str))
+        back.free()
+    }
+    var items = vec.Vec.new[Row](&arena)
+    loop i in 0..5000 {
+        items.push(Row { id: i * 3, at: [i as f32 * 0.5, (i % 100) as f32, 1.0], name: [(i % 26 + 97) as u8; 8], lit: i % 3 == 0 })
+    }
+    assert(same(rows.compress(items.slice(), rows.Settings { }, h), rows.compress(items.slice(), rows.Settings { many: pool }, h)))
+}
+
+type Onto = { out: vec.Vec[u8] }
+fn Onto.write_some(o: *Onto, b: []u8) -> i64 {
+    o.out.extend(b)
+    return b.len
+}
+
+test "many files into an archive, and to a folder, with memory that is for one thread only" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    let h = &arena
+    let pool = jobs.Pool.new(&mem.heap, 5)
+    defer pool.destroy()
+    let some = prove.samples(20000, &arena)
+    var all = vec.Vec.new[zip.New](&arena)
+    loop i in 0..200 {
+        var name = vec.Vec.new[u8](&arena)
+        name.extend("folder")
+        name.push((i % 7 + 48) as u8)
+        name.extend("/file")
+        name.extend([(i / 100 + 48) as u8, (i / 10 % 10 + 48) as u8, (i % 10 + 48) as u8][..])
+        let d = some[i % some.len].data
+        all.push(zip.New { name: name.ptr[0..name.len] as str, data: d[0..d.len * i / 200] })
+    }
+    var one = Onto { out: vec.Vec.new[u8](&arena) }
+    var w = zip.Writer.new(&one, h)
+    defer w.free()
+    loop n in all.slice() { w.add(n.name, n.data, n.how) }
+    try w.finish()
+    var six = Onto { out: vec.Vec.new[u8](&arena) }
+    var v = zip.Writer.new(&six, h)
+    defer v.free()
+    v.add_all(all.slice(), pool)
+    try v.finish()
+    assert((one.out.slice() as str) == (six.out.slice() as str))
+
+    var a = try archive.open(one.out.slice(), files.Reading { }, h)
+    defer a.free()
+    let folder = testing.temp_dir()
+    let done = try a.extract(folder, files.How { many: pool }, h)
+    assert(done.files == 200)
+    loop n in all.slice() {
+        var path = vec.Vec.new[u8](&arena)
+        path.extend(^folder[..])
+        path.push('/')
+        path.extend(^n.name[..])
+        let is = try fs.read_file(path.slice() as str, &arena)
+        assert((is as str) == (n.data as str))
+    }
+}

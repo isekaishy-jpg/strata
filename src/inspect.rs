@@ -78,7 +78,7 @@ fn rva_to_offset(sections: &[PeSectionInfo], rva: u32) -> Option<usize> {
     for s in sections {
         let span = s.virtual_size.max(s.raw_size);
         if rva >= s.virtual_address && rva < s.virtual_address.saturating_add(span) {
-            return Some((s.raw_offset + (rva - s.virtual_address)) as usize);
+            return Some(s.raw_offset as usize + (rva - s.virtual_address) as usize);
         }
     }
     None

@@ -113,7 +113,7 @@ impl AssertPart {
             AssertPart::All(parts) => join(BinaryOp::And, parts),
             AssertPart::Any(parts) => join(BinaryOp::Or, parts),
             AssertPart::Test(t) if t.before.is_empty() => t.test,
-            AssertPart::Test(t) => boolean(TypedExprKind::Block { body: TypedBlock::made(t.before), value: Box::new(t.test) }),
+            AssertPart::Test(t) => boolean(TypedExprKind::Block { body: Box::new(TypedBlock::made(t.before)), value: Box::new(t.test) }),
         }
     }
 
@@ -177,7 +177,7 @@ impl Written<'_> {
 }
 
 fn boolean(kind: TypedExprKind) -> TypedExpr {
-    TypedExpr { ty: Ty::Bool, kind }
+    TypedExpr { ty: Ty::Bool, kind, at: NOWHERE }
 }
 
 fn not(e: TypedExpr) -> TypedExpr {
@@ -185,11 +185,11 @@ fn not(e: TypedExpr) -> TypedExpr {
 }
 
 fn text(s: &str) -> TypedExpr {
-    TypedExpr { ty: Ty::str_ty(), kind: TypedExprKind::Str(byte_text(s)) }
+    TypedExpr { ty: Ty::str_ty(), kind: TypedExprKind::Str(byte_text(s)), at: NOWHERE }
 }
 
 fn call(fn_id: FnId, args: Vec<TypedExpr>) -> TypedStmt {
-    TypedStmt::Expr(TypedExpr { ty: Ty::Void, kind: TypedExprKind::Call { fn_id, args } })
+    TypedStmt::Expr(TypedExpr { ty: Ty::Void, kind: TypedExprKind::Call { fn_id, args }, at: NOWHERE })
 }
 
 /// Whether an operand is written as a literal, which a failure need not repeat: a number, a text, a
@@ -338,7 +338,7 @@ impl Sema<'_> {
         self.assert_temps += 1;
         let ty = value.ty.clone();
         before.push(TypedStmt::Let { name: temp.clone(), ty: ty.clone(), init: value, fixed: false });
-        TypedExpr { ty, kind: TypedExprKind::Local(temp) }
+        TypedExpr { ty, kind: TypedExprKind::Local(temp), at: NOWHERE }
     }
 
     /// Take an assert's condition apart, its written form beside its typed one.
@@ -427,13 +427,13 @@ impl Sema<'_> {
             return AssertPart::test(before, shown, if negated { not(inner) } else { inner });
         }
         let local = |s: &TypedStmt| match s {
-            TypedStmt::Let { name, ty, .. } => Some(TypedExpr { ty: ty.clone(), kind: TypedExprKind::Local(name.clone()) }),
+            TypedStmt::Let { name, ty, .. } => Some(TypedExpr { ty: ty.clone(), kind: TypedExprKind::Local(name.clone()), at: NOWHERE }),
             _ => None,
         };
         let is_run = |ty: &Ty| ty.run_of().is_some() && ty.is_byte_run();
         // What `p`, the address of a side, points at.
         let there = |p: TypedExpr| match p.ty.clone() {
-            Ty::Ptr(to) => TypedExpr { ty: *to, kind: TypedExprKind::Deref(Box::new(p)) },
+            Ty::Ptr(to) => TypedExpr { ty: *to, kind: TypedExprKind::Deref(Box::new(p)), at: NOWHERE },
             _ => p,
         };
         if let TypedExprKind::Call { args, .. } = &mut inner.kind
@@ -472,13 +472,17 @@ impl Sema<'_> {
         } else if let [only] = &before[..]
             && let Some(kept) = local(only).filter(|kept| is_run(&kept.ty))
         {
+            // Two literals are in the assert's own text.
+            if let (ExprKind::Str(_), ExprKind::Str(_)) = (&left.kind, &right.kind) {
+                return AssertPart::test(before, shown, if negated { not(inner) } else { inner });
+            }
             // Beside a literal: the one that is not is kept.
             let (name, literal) = match (&left.kind, &right.kind) {
                 (ExprKind::Str(s), _) => (w.text_of(right, "right"), Some(s)),
                 (_, ExprKind::Str(s)) => (w.text_of(left, "left"), Some(s)),
                 _ => (w.text_of(left, "left"), None),
             };
-            let literal = literal.map(|s| TypedExpr { ty: kept.ty.clone(), kind: TypedExprKind::Str(s.clone()) });
+            let literal = literal.map(|s| TypedExpr { ty: kept.ty.clone(), kind: TypedExprKind::Str(s.clone()), at: NOWHERE });
             shown.push(Shown { name: Some(name), value: kept, paired: literal.is_some() });
             shown.extend(literal.map(|value| Shown { name: None, value, paired: false }));
         }
@@ -516,7 +520,7 @@ impl Sema<'_> {
             let called_on = i == 0 && receiver.is_some() && matches!(taken.kind, TypedExprKind::AddrOf(_)) && !matches!(e.kind, ExprKind::AddrOf(_));
             *arg = self.keep(taken, &mut before);
             let value = match &arg.ty {
-                Ty::Ptr(to) if called_on => TypedExpr { ty: (**to).clone(), kind: TypedExprKind::Deref(Box::new(arg.clone())) },
+                Ty::Ptr(to) if called_on => TypedExpr { ty: (**to).clone(), kind: TypedExprKind::Deref(Box::new(arg.clone())), at: NOWHERE },
                 _ => arg.clone(),
             };
             shown.push(Shown { name: Some(name), value, paired: false });
@@ -667,7 +671,7 @@ impl Sema<'_> {
         }
         // An error that is a pointer has nothing to show; the list still has an item.
         if told.is_empty() {
-            told.push((UNSHOWN, String::new(), TypedExpr { ty: Ty::I64, kind: TypedExprKind::Int(0) }));
+            told.push((UNSHOWN, String::new(), TypedExpr { ty: Ty::I64, kind: TypedExprKind::Int(0), at: NOWHERE }));
         }
         let Some(any) = self.any_record(to) else { return Vec::new() };
         let mut stmts = Vec::new();
@@ -676,8 +680,8 @@ impl Sema<'_> {
         let any_ty = Ty::Struct(any);
         let slice = Ty::Slice(Box::new(any_ty.clone()));
         let ty = Ty::Array { elem: Box::new(any_ty), len: list.len() };
-        let list = self.keep(TypedExpr { ty, kind: TypedExprKind::ArrayLit(list) }, &mut stmts);
-        let values = TypedExpr { ty: slice, kind: TypedExprKind::SliceExpr { base: Box::new(list), start: None, end: None } };
+        let list = self.keep(TypedExpr { ty, kind: TypedExprKind::ArrayLit(list), at: NOWHERE }, &mut stmts);
+        let values = TypedExpr { ty: slice, kind: TypedExprKind::SliceExpr { base: Box::new(list), start: None, end: None }, at: NOWHERE };
         stmts.push(call(to, vec![text(head), text(&what), values]));
         stmts
     }
@@ -702,10 +706,10 @@ impl Sema<'_> {
         let address = match value.kind {
             TypedExprKind::Deref(p) => *p,
             kind => {
-                let value = TypedExpr { ty: ty.clone(), kind };
+                let value = TypedExpr { ty: ty.clone(), kind, at: NOWHERE };
                 let is_kept = matches!(value.kind, TypedExprKind::Local(_));
                 let there = if is_kept && self.types.size_of(&ty) > COPIED { value } else { self.keep(value, stmts) };
-                TypedExpr { ty: to, kind: TypedExprKind::AddrOf(Box::new(there)) }
+                TypedExpr { ty: to, kind: TypedExprKind::AddrOf(Box::new(there)), at: NOWHERE }
             }
         };
         let fields = self.types.structs[any]
@@ -716,10 +720,10 @@ impl Sema<'_> {
                     "ptr" => TypedExprKind::Cast { expr: Box::new(address.clone()), target_ty: f.ty.clone() },
                     _ => TypedExprKind::TypeInfo(ty.clone()),
                 };
-                (f.offset, TypedExpr { ty: f.ty.clone(), kind })
+                (f.offset, TypedExpr { ty: f.ty.clone(), kind, at: NOWHERE })
             })
             .collect();
-        TypedExpr { ty: Ty::Struct(any), kind: TypedExprKind::StructLit { struct_id: any, fields } }
+        TypedExpr { ty: Ty::Struct(any), kind: TypedExprKind::StructLit { struct_id: any, fields }, at: NOWHERE }
     }
 
     /// Whether a value of the type says anything where it is shown: a pointer's address does not,
@@ -741,7 +745,7 @@ impl Sema<'_> {
             .filter_map(|(name, depth)| {
                 // One that a name declared inside hides is not seen.
                 let at = scopes.iter().rposition(|s| s.contains_key(name)).filter(|at| at == depth)?;
-                let value = TypedExpr { ty: scopes[at][name].ty.clone(), kind: TypedExprKind::Local(name.clone()) };
+                let value = TypedExpr { ty: scopes[at][name].ty.clone(), kind: TypedExprKind::Local(name.clone()), at: NOWHERE };
                 Some(Shown { name: Some(name.clone()), value, paired: false })
             })
             .collect()
@@ -763,7 +767,7 @@ impl Sema<'_> {
         let handler = match self.test_report(mod_id, "error") {
             Some(error) => {
                 self.reflect_types(mod_id, span)?;
-                let mut values = vec![Shown { name: Some("the error".to_string()), value: TypedExpr { ty: (*err).clone(), kind: TypedExprKind::Local(name.clone()) }, paired: false }];
+                let mut values = vec![Shown { name: Some("the error".to_string()), value: TypedExpr { ty: (*err).clone(), kind: TypedExprKind::Local(name.clone()), at: NOWHERE }, paired: false }];
                 let loops = self.loops_around(scopes);
                 let count = loops.len();
                 values.extend(loops);
@@ -777,6 +781,7 @@ impl Sema<'_> {
         Ok(TypedExpr {
             ty: *ok,
             kind: TypedExprKind::Catch { expr: Box::new(ti), err_binding: Some(Box::new((name, *err))), handler: Box::new(TypedBlock::made(handler)) },
+            at: NOWHERE,
         })
     }
 
@@ -818,7 +823,7 @@ fn pair(names: [Option<String>; 2], sides: [TypedExpr; 2]) -> Vec<Shown> {
 fn show_value(h: &HashMap<&'static str, FnId>, words: &HashMap<UnionId, FnId>, label: &str, value: TypedExpr) -> Option<TypedStmt> {
     let line = |f: &str, args: Vec<TypedExpr>| call(h[f], args);
     let name = text(label);
-    let cast = |e: TypedExpr, ty: Ty| if e.ty == ty { e } else { TypedExpr { ty: ty.clone(), kind: TypedExprKind::Cast { expr: Box::new(e), target_ty: ty } } };
+    let cast = |e: TypedExpr, ty: Ty| if e.ty == ty { e } else { TypedExpr { ty: ty.clone(), kind: TypedExprKind::Cast { expr: Box::new(e), target_ty: ty }, at: NOWHERE } };
     let ty = value.ty.clone();
     Some(match ty {
         t if t.run_of().is_some() && t.is_byte_run() => line("text", vec![name, value]),
@@ -826,9 +831,9 @@ fn show_value(h: &HashMap<&'static str, FnId>, words: &HashMap<UnionId, FnId>, l
         Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 => line("uint", vec![name, cast(value, Ty::U64)]),
         Ty::Bool => line("boolean", vec![name, value]),
         Ty::F32 | Ty::F64 => line("float", vec![name, cast(value, Ty::F64)]),
-        Ty::Distinct(_, base) => return show_value(h, words, label, TypedExpr { ty: (*base).clone(), kind: value.kind }),
+        Ty::Distinct(_, base) => return show_value(h, words, label, TypedExpr { ty: (*base).clone(), kind: value.kind, at: NOWHERE }),
         Ty::Union(uid) if words.contains_key(&uid) => {
-            let variant = TypedExpr { ty: Ty::str_ty(), kind: TypedExprKind::Call { fn_id: words[&uid], args: vec![choice_tag(value)] } };
+            let variant = TypedExpr { ty: Ty::str_ty(), kind: TypedExprKind::Call { fn_id: words[&uid], args: vec![choice_tag(value)] }, at: NOWHERE };
             line("word", vec![name, variant])
         }
         // A pointer's address says little: only that it is null.
@@ -838,7 +843,7 @@ fn show_value(h: &HashMap<&'static str, FnId>, words: &HashMap<UnionId, FnId>, l
         }
         Ty::Optional(inner) => {
             let has = boolean(TypedExprKind::OptHas(Box::new(value.clone())));
-            let inner_value = TypedExpr { ty: (*inner).clone(), kind: TypedExprKind::OptValue(Box::new(value)) };
+            let inner_value = TypedExpr { ty: (*inner).clone(), kind: TypedExprKind::OptValue(Box::new(value)), at: NOWHERE };
             let shown = show_value(h, words, label, inner_value)?;
             TypedStmt::If { cond: Box::new(has), then_block: TypedBlock::made(vec![shown]), else_block: Some(TypedBlock::made(vec![line("none", vec![name])])) }
         }

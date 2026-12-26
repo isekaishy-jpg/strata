@@ -20,14 +20,13 @@
 //! the number of a [`Site`], which says what is checked. Nothing in the compiler knows of them: if
 //! the language gains a way to read memory, rails has to learn it here.
 //!
-//! `debug_build()` is answered `false`: a `--debug` program's `std` checks its own heap with
-//! headers, fill patterns and a quarantine, which would hide each block's real life from rails,
-//! which checks it exactly. The compiler's own checks (overflow, bounds, null) stay, as the program
+//! `debug_build()` is `false` in the program, in its constants too (`BuildRequest::denies_debug`): a
+//! `--debug` program's `std` checks its own heap with headers, fill patterns and a quarantine, which
+//! would hide each block's real life from rails, which checks it exactly. The compiler's own checks (overflow, bounds, null) stay, as the program
 //! is lowered with them.
 
 use strata::ast::CallConv;
-use strata::builtins::Intrinsic;
-use strata::typed_ast::{ExternFnSig, TypedBlock, TypedExpr, TypedExprKind as K, TypedLoopKind, TypedProgram, TypedStmt};
+use strata::typed_ast::{ExternFnSig, NOWHERE, TypedBlock, TypedExpr, TypedExprKind as K, TypedLoopKind, TypedProgram, TypedStmt};
 use strata::types::{ExternId, Ty, TypeTable};
 
 /// The library the checks are calls into.
@@ -52,6 +51,9 @@ pub struct Sites {
     pub check_bool: ExternId,
     pub check_tag: ExternId,
     pub int_to_ptr: ExternId,
+    /// Of each foreign function's parameters, by its number, which are records given by value: their
+    /// padding may go along unwritten.
+    pub records: Vec<Vec<bool>>,
 }
 
 struct Rewriter<'a> {
@@ -61,8 +63,7 @@ struct Rewriter<'a> {
     temps: usize,
 }
 
-/// Put rails' checks into `program`, and answer `debug_build()` with `false`. `strict` checks each
-/// integer made a pointer too.
+/// Put rails' checks into `program`. `strict` checks each integer made a pointer too.
 pub fn rewrite(program: &mut TypedProgram, strict: bool) -> Sites {
     let mut add = |name: &str, params: Vec<Ty>, ret: Ty| {
         let id = program.externs.len();
@@ -85,7 +86,9 @@ pub fn rewrite(program: &mut TypedProgram, strict: bool) -> Sites {
         check_bool: add("check_bool", vec![Ty::Bool, Ty::I64], Ty::Bool),
         check_tag: add("check_tag", vec![ptr.clone(), Ty::I64], Ty::Void),
         int_to_ptr: add("int_to_ptr", vec![ptr.clone(), Ty::I64], ptr),
+        records: Vec::new(),
     };
+    let sites = Sites { records: program.externs.iter().map(|e| e.params.iter().map(Ty::is_aggregate).collect()).collect(), ..sites };
     let types = program.types.clone();
     let mut r = Rewriter { types: &types, sites, strict, temps: 0 };
     for f in &mut program.functions {
@@ -99,7 +102,7 @@ pub fn rewrite(program: &mut TypedProgram, strict: bool) -> Sites {
 }
 
 fn int(v: i64) -> TypedExpr {
-    TypedExpr { ty: Ty::I64, kind: K::Int(v) }
+    TypedExpr { ty: Ty::I64, kind: K::Int(v), at: NOWHERE }
 }
 
 /// The type a pointer points at, for a `*T` or `?*T`.
@@ -121,7 +124,7 @@ impl Rewriter<'_> {
     }
 
     fn call(&self, extern_id: ExternId, args: Vec<TypedExpr>, ty: Ty) -> TypedExpr {
-        TypedExpr { ty, kind: K::CallExtern { extern_id, args } }
+        TypedExpr { ty, kind: K::CallExtern { extern_id, args }, at: NOWHERE }
     }
 
     fn block(&mut self, b: &mut TypedBlock) {
@@ -217,15 +220,16 @@ impl Rewriter<'_> {
                 self.temps += 1;
                 let ty = e.ty.clone();
                 let read = std::mem::replace(e, int(0));
-                let local = TypedExpr { ty: ty.clone(), kind: K::Local(name.clone()) };
-                let addr = TypedExpr { ty: Ty::Ptr(Box::new(ty.clone())), kind: K::AddrOf(Box::new(local.clone())) };
+                let local = TypedExpr { ty: ty.clone(), kind: K::Local(name.clone()), at: NOWHERE };
+                let addr = TypedExpr { ty: Ty::Ptr(Box::new(ty.clone())), kind: K::AddrOf(Box::new(local.clone())), at: NOWHERE };
                 let check = self.call(self.sites.check_tag, vec![addr, int(site)], Ty::Void);
                 *e = TypedExpr {
                     ty,
                     kind: K::Block {
-                        body: TypedBlock::made(vec![TypedStmt::Let { name, ty: read.ty.clone(), init: read, fixed: false }, TypedStmt::Expr(check)]),
+                        body: Box::new(TypedBlock::made(vec![TypedStmt::Let { name, ty: read.ty.clone(), init: read, fixed: false }, TypedStmt::Expr(check)])),
                         value: Box::new(local),
                     },
+                    at: NOWHERE,
                 };
             }
             _ => {}
@@ -246,9 +250,8 @@ impl Rewriter<'_> {
     /// The parts of `e`, each as its use: a value, a place, or a pointer followed.
     fn inner(&mut self, e: &mut TypedExpr) {
         match &mut e.kind {
-            K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::TypeInfo(_) | K::Char(_) | K::Null | K::Local(_) | K::Global(_)
+            K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::TypeInfo(_) | K::Char(_) | K::Null | K::Left | K::Local(_) | K::Global(_)
             | K::FnRef(_) | K::ExternRef(_) => {}
-            K::Intrinsic { op: Intrinsic::DebugBuild, .. } => e.kind = K::Bool(false),
             K::Intrinsic { args, .. } | K::Call { args, .. } | K::CallExtern { args, .. } | K::ArrayLit(args) => {
                 for a in args {
                     self.value(a);

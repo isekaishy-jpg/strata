@@ -25,7 +25,7 @@ pub(super) enum Bench {
 }
 
 fn made(kind: TypedExprKind, ty: Ty) -> TypedExpr {
-    TypedExpr { ty, kind }
+    TypedExpr { ty, kind, at: NOWHERE }
 }
 
 fn local(name: &str, ty: &Ty) -> TypedExpr {
@@ -218,7 +218,7 @@ impl Sema<'_> {
         let counted = Stmt {
             kind: StmtKind::Loop {
                 label: label.clone(),
-                kind: Box::new(LoopKind::Range { var: var.to_string(), start: ex(ExprKind::Int(0)), end: ex(ExprKind::Ident(TURNS.to_string())) }),
+                kind: Box::new(LoopKind::Range { var: var.to_string(), start: ex(ExprKind::Int(0)), end: ex(ExprKind::Ident(TURNS.to_string())), through: false }),
                 body: written.clone(),
             },
             span: stmt.span,

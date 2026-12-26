@@ -17,7 +17,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use super::Failure;
 use crate::driver::{self, BuildRequest, TestInfo};
 use crate::module::content_hash;
-use crate::project::{files, fresh};
+use crate::project::fresh::{self, DAY, KEPT_FOR};
+use crate::project::files;
 
 /// A test program ready to run.
 pub(super) struct TestProgram {
@@ -30,6 +31,22 @@ pub(super) struct TestProgram {
     pub cached: bool,
     /// Where the files that go with it are, as it is told (`project::files::told`).
     pub files: String,
+    /// The cache's program, held for as long as it runs: its tests are started one after another, and
+    /// another run, of the file as it is by then, would put its own in the place of it.
+    _held: Option<fs::File>,
+}
+
+/// The program at `exe`, open so that nobody can replace or remove it. None where it is not there, or
+/// is being replaced now.
+fn hold(exe: &Path) -> Option<fs::File> {
+    let mut options = fs::File::options();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        const FILE_SHARE_READ: u32 = 1;
+        std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, FILE_SHARE_READ);
+    }
+    options.open(exe).ok()
 }
 
 impl TestProgram {
@@ -66,11 +83,6 @@ fn cache_dir() -> PathBuf {
     std::env::temp_dir().join("strata-test-cache")
 }
 
-/// How long a program nothing asks for stays in the cache, and how often the cache is looked
-/// through for such.
-const KEPT_FOR: std::time::Duration = std::time::Duration::from_secs(14 * 24 * 60 * 60);
-const LOOKED_AT_EVERY: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
-
 /// A fresh path for a program kept nowhere.
 fn temporary_path(input: &Path) -> PathBuf {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -95,14 +107,15 @@ pub(super) fn test_program(input: &Path, request: &BuildRequest, cache: bool) ->
         fs::write(&exe, bytes).map_err(|e| Failure::failed(format!("failed to write {}: {e}", exe.display())))?;
         let program = content_hash(bytes);
         let files = told(&exe, request, &result.inputs)?;
-        return Ok(TestProgram { exe, tests: result.tests, program, cached: false, files });
+        return Ok(TestProgram { exe, tests: result.tests, program, cached: false, files, _held: None });
     }
     // One place for each file and build, so that a new compiler replaces the program the old
     // one made rather than adding another; the record's key says which compiler made it.
     let entry = crate::locate::identity(&request.entry).unwrap_or_else(|_| request.entry.clone());
     let slot = content_hash(format!("{}|{}|{:?}", entry.display(), request.checks, request.product).as_bytes());
     let dir = cache_dir();
-    fresh::prune(&dir, KEPT_FOR, LOOKED_AT_EVERY);
+    fresh::prune(&dir, KEPT_FOR, DAY);
+    fresh::prune_what_is_of_no_file(&dir.join("times"), KEPT_FOR, DAY);
     let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("test");
     let exe = dir.join(format!("{stem}-{slot:016x}.exe"));
     let tests_path = exe.with_extension("tests");
@@ -117,31 +130,34 @@ pub(super) fn test_program(input: &Path, request: &BuildRequest, cache: bool) ->
     if let Some(text) = &request.source {
         key ^= content_hash(text.as_bytes()).rotate_left(17);
     }
-    if fresh::is_fresh(&exe, key)
+    if let Some(held) = hold(&exe)
+        && fresh::is_fresh(&exe, key)
         && pdb_path.as_ref().is_none_or(|pdb| pdb.is_file())
         && let Some(tests) = fs::read_to_string(&tests_path).ok().and_then(|t| read_tests(&t))
         && let Ok(bytes) = fs::read(&exe)
     {
         // Used now: `prune` goes by the newest of a program's files.
-        let _ = fs::File::options().append(true).open(&tests_path).and_then(|file| file.set_modified(std::time::SystemTime::now()));
+        fresh::mark_used(&tests_path);
         let files = files::told(&exe, request, &fresh::files_read(&exe)).map_err(Failure::failed)?;
-        return Ok(TestProgram { exe, tests, program: content_hash(&bytes), cached: true, files });
+        return Ok(TestProgram { exe, tests, program: content_hash(&bytes), cached: true, files, _held: Some(held) });
     }
     let result = driver::build(request).map_err(Failure::failed)?;
     let bytes = result.bytes().expect("a test program was built");
     let program = content_hash(bytes);
     let _ = fs::create_dir_all(&dir);
-    // Written beside it and moved into place, so that another run never sees half a program.
+    // Written beside it and moved into place, so that another run never sees half a program. One that
+    // moved its own there since is found by what is held not being this one.
     let part = temporary_path(input);
-    let kept = fs::write(&part, bytes).is_ok() && fs::rename(&part, &exe).is_ok();
-    if !kept {
+    let moved = fs::write(&part, bytes).is_ok() && fs::rename(&part, &exe).is_ok();
+    let held = if moved { hold(&exe) } else { None };
+    let Some(held) = held.filter(|_| fs::read(&exe).is_ok_and(|there| there == bytes)) else {
         // In use by another run, or the folder cannot be written: run it from where it is.
         if !part.exists() {
             fs::write(&part, bytes).map_err(|e| Failure::failed(format!("failed to write {}: {e}", part.display())))?;
         }
         let files = told(&part, request, &result.inputs)?;
-        return Ok(TestProgram { exe: part, tests: result.tests, program, cached: false, files });
-    }
+        return Ok(TestProgram { exe: part, tests: result.tests, program, cached: false, files, _held: None });
+    };
     let _ = fs::write(&tests_path, write_tests(&result.tests));
     if let (Some(pdb_path), driver::Output::Linked { link, .. }) = (&pdb_path, &result.output)
         && let Some(pdb) = &link.pdb_bytes
@@ -157,7 +173,7 @@ pub(super) fn test_program(input: &Path, request: &BuildRequest, cache: bool) ->
     // Passes recorded for the program this one replaces, and for its mutants, are for that one.
     forget_passes(&exe);
     let files = told(&exe, request, &inputs)?;
-    Ok(TestProgram { exe, tests: result.tests, program, cached: true, files })
+    Ok(TestProgram { exe, tests: result.tests, program, cached: true, files, _held: Some(held) })
 }
 
 /// Text with a tab, a line end or a backslash written as `\t`, `\n` or `\\`, so that it fits
@@ -228,7 +244,7 @@ pub(super) struct Times {
 pub(super) type LastTimes = HashMap<(String, usize), Times>;
 
 /// Where the times of the benches of `input` are kept, or with another `what` other times: in a folder
-/// of the cache's own that is not looked through for what nobody uses, for a time a year old is still
+/// of the cache's own, where they stay as long as the file they are of, for a time a year old is still
 /// one to compare with.
 fn times_path(input: &Path, what: &str) -> PathBuf {
     let entry = crate::locate::identity(input).unwrap_or_else(|_| input.to_path_buf());
@@ -236,13 +252,21 @@ fn times_path(input: &Path, what: &str) -> PathBuf {
     cache_dir().join("times").join(format!("{stem}-{:016x}.{what}", content_hash(entry.display().to_string().as_bytes())))
 }
 
-const TIMES: &str = "strata-times 1";
+/// Keep `lines`, sorted, for `input` at `path`: after what they are and the file they are of.
+fn keep(path: &Path, header: &str, input: &Path, mut lines: Vec<String>) {
+    lines.sort();
+    let of = crate::locate::identity(input).unwrap_or_else(|_| input.to_path_buf());
+    let _ = path.parent().map(fs::create_dir_all);
+    let _ = fs::write(path, format!("{header}\n{}\n{}", of.display(), lines.concat()));
+}
+
+const TIMES: &str = "strata-times 2";
 
 /// The last times of the benches of `input`, none when there are none that can be read.
 pub(super) fn read_times(input: &Path) -> LastTimes {
     let text = fs::read_to_string(times_path(input, "times")).unwrap_or_default();
     let mut lines = text.lines();
-    if lines.next() != Some(TIMES) {
+    if lines.next() != Some(TIMES) || lines.next().is_none() {
         return HashMap::default();
     }
     let one = |line: &str| {
@@ -257,14 +281,11 @@ pub(super) fn read_times(input: &Path) -> LastTimes {
 
 /// Keep `times` as the last of the benches of `input`.
 pub(super) fn write_times(input: &Path, times: &LastTimes) {
-    let mut lines: Vec<String> = times
+    let lines = times
         .iter()
         .map(|((name, nth), t)| format!("{}\t{nth}\t{}\t{}\t{}\t{}\n", escape(name), t.fastest, t.quarter, t.middle, t.three_quarters))
         .collect();
-    lines.sort();
-    let path = times_path(input, "times");
-    let _ = path.parent().map(fs::create_dir_all);
-    let _ = fs::write(path, format!("{TIMES}\n{}", lines.concat()));
+    keep(&times_path(input, "times"), TIMES, input, lines);
 }
 
 /// How long each test of a file took when it last ran, in microseconds, by its name and how many
@@ -272,7 +293,7 @@ pub(super) fn write_times(input: &Path, times: &LastTimes) {
 /// a profile's `under` still knows them after an edit.
 pub(super) type Took = HashMap<(String, usize), u64>;
 
-const TOOK: &str = "strata-took 1";
+const TOOK: &str = "strata-took 2";
 
 fn took_path(input: &Path, debug: bool) -> PathBuf {
     times_path(input, if debug { "debug.took" } else { "took" })
@@ -282,7 +303,7 @@ fn took_path(input: &Path, debug: bool) -> PathBuf {
 pub(super) fn read_took(input: &Path, debug: bool) -> Took {
     let text = fs::read_to_string(took_path(input, debug)).unwrap_or_default();
     let mut lines = text.lines();
-    if lines.next() != Some(TOOK) {
+    if lines.next() != Some(TOOK) || lines.next().is_none() {
         return Took::default();
     }
     let one = |line: &str| {
@@ -295,11 +316,8 @@ pub(super) fn read_took(input: &Path, debug: bool) -> Took {
 
 /// Keep `took` for the tests of `input` in that build.
 pub(super) fn write_took(input: &Path, debug: bool, took: &Took) {
-    let mut lines: Vec<String> = took.iter().map(|((name, nth), us)| format!("{us}\t{nth}\t{}\n", escape(name))).collect();
-    lines.sort();
-    let path = took_path(input, debug);
-    let _ = path.parent().map(fs::create_dir_all);
-    let _ = fs::write(path, format!("{TOOK}\n{}", lines.concat()));
+    let lines = took.iter().map(|((name, nth), us)| format!("{us}\t{nth}\t{}\n", escape(name))).collect();
+    keep(&took_path(input, debug), TOOK, input, lines);
 }
 
 /// The tests of a program that passed, each with the fixtures it read and their contents'
@@ -328,13 +346,28 @@ pub(super) fn same_name_before(tests: &[TestInfo]) -> Vec<usize> {
 /// read: no file's path starts so.
 pub(super) const VARIABLE: &str = "env:";
 
+/// And before the path of what it asked after, whether it is there and how large, and of a folder it listed.
+pub(super) const LOOKED_AT: &str = "there:";
+pub(super) const LISTED: &str = "folder:";
+
 /// The state of something a test read, to tell later whether it is as it was: a file's
-/// contents, or a variable's value, hashed; 0 for a file that is not there (one the test wrote
-/// and took away again) or a variable that is not set.
+/// contents, a file's size, a folder's entries, or a variable's value, hashed; 0 for a file that is not
+/// there (one the test wrote and took away again) or a variable that is not set.
 fn state_of(read: &str, dir: &Path) -> u64 {
-    match read.strip_prefix(VARIABLE) {
-        Some(name) => std::env::var_os(name).map_or(0, |value| content_hash(value.to_string_lossy().as_bytes()) | 1),
-        None => fs::read(dir.join(read)).map_or(0, |bytes| content_hash(&bytes) | 1),
+    let what_is = |found: fs::Metadata| if found.is_dir() { "folder".to_string() } else { found.len().to_string() };
+    let state = |text: String| content_hash(text.as_bytes()) | 1;
+    if let Some(name) = read.strip_prefix(VARIABLE) {
+        std::env::var_os(name).map_or(0, |value| state(value.to_string_lossy().into_owned()))
+    } else if let Some(path) = read.strip_prefix(LOOKED_AT) {
+        fs::metadata(dir.join(path)).map_or(0, |found| state(what_is(found)))
+    } else if let Some(path) = read.strip_prefix(LISTED) {
+        fs::read_dir(dir.join(path)).map_or(0, |entries| {
+            let mut entries: Vec<String> = entries.flatten().map(|e| format!("{} {}\n", e.metadata().map_or(String::new(), what_is), e.file_name().to_string_lossy())).collect();
+            entries.sort();
+            state(entries.concat())
+        })
+    } else {
+        fs::read(dir.join(read)).map_or(0, |bytes| content_hash(&bytes) | 1)
     }
 }
 
@@ -431,13 +464,13 @@ mod tests {
         }
         aged("kept-02.tests", 1);
         aged("new-03.exe", 0);
-        fresh::prune(&dir, KEPT_FOR, LOOKED_AT_EVERY);
+        fresh::prune(&dir, KEPT_FOR, DAY);
         let mut left: Vec<String> = fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         left.sort();
         assert_eq!(left, ["kept-02.exe", "kept-02.exe.built", "kept-02.passed", "kept-02.tests", "new-03.exe", "pruned"]);
         // Looked through a moment ago: not again, whatever has aged since.
         aged("late-04.exe", 60);
-        fresh::prune(&dir, KEPT_FOR, LOOKED_AT_EVERY);
+        fresh::prune(&dir, KEPT_FOR, DAY);
         assert!(dir.join("late-04.exe").exists());
         fresh::prune(&dir, KEPT_FOR, std::time::Duration::ZERO);
         assert!(!dir.join("late-04.exe").exists());
@@ -445,7 +478,7 @@ mod tests {
         // date of an empty file stays as it was when it is emptied.
         fs::write(dir.join("pruned"), b"").unwrap();
         fs::File::options().append(true).open(dir.join("pruned")).unwrap().set_modified(std::time::SystemTime::now() - day * 2).unwrap();
-        fresh::prune(&dir, KEPT_FOR, LOOKED_AT_EVERY);
+        fresh::prune(&dir, KEPT_FOR, DAY);
         let looked = fs::metadata(dir.join("pruned")).unwrap().modified().unwrap();
         assert!(looked.elapsed().unwrap_or_default() < day);
         let _ = fs::remove_dir_all(&dir);
@@ -478,6 +511,31 @@ mod tests {
     }
 
     #[test]
+    fn bug571_times_go_with_the_file_they_are_of() {
+        let dir = std::env::temp_dir().join(format!("strata_times_of_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let day = std::time::Duration::from_secs(24 * 60 * 60);
+        let put = |name: &str, text: String, days: u32| {
+            fs::write(dir.join(name), text).unwrap();
+            fs::File::options().append(true).open(dir.join(name)).unwrap().set_modified(std::time::SystemTime::now() - day * days).unwrap();
+        };
+        let here = dir.join("here.str");
+        put("here.str", "\n".to_string(), 0);
+        put("a.took", format!("{TOOK}\n{}\n5\t0\tx\n", here.display()), 400);
+        put("b.took", format!("{TOOK}\n{}\n5\t0\tx\n", dir.join("gone.str").display()), 0);
+        put("c.took", "strata-took 1\n5\t0\tx\n".to_string(), 20);
+        put("d.took", "strata-took 1\n5\t0\tx\n".to_string(), 2);
+        let left = || ["a.took", "b.took", "c.took", "d.took"].map(|name| dir.join(name).exists());
+        fresh::prune_what_is_of_no_file(&dir, KEPT_FOR, DAY);
+        assert_eq!(left(), [true, false, false, true]);
+        fs::remove_file(&here).unwrap();
+        fresh::prune_what_is_of_no_file(&dir, KEPT_FOR, DAY);
+        assert_eq!(left(), [true, false, false, true]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_test_list_reads_back_as_written() {
         let tests = vec![
             TestInfo { name: "plain".to_string(), isolated: false, bench: true, expects: None },
@@ -486,5 +544,34 @@ mod tests {
         ];
         assert_eq!(read_tests(&write_tests(&tests)), Some(tests));
         assert_eq!(read_tests("strata-tests 3\n"), None);
+    }
+
+    /// BUG 749: a run's program is its own until it is done with it, whatever becomes of the file.
+    #[test]
+    fn a_program_is_not_replaced_while_a_run_has_it() {
+        let input = std::env::temp_dir().join(format!("strata_held_{}.str", std::process::id()));
+        let program = |n: i32| {
+            fs::write(&input, format!("test \"one\" {{ assert({n} == {n}) }}\n")).unwrap();
+            let request = BuildRequest::new(&input, driver::Product::Tests);
+            test_program(&input, &request, true).unwrap_or_else(|_| panic!("it builds"))
+        };
+        let is_there = |p: &TestProgram| content_hash(&fs::read(&p.exe).unwrap()) == p.program;
+        let first = program(1);
+        let second = program(2);
+        assert!(first.cached && !second.cached && first.exe != second.exe);
+        assert!(is_there(&first) && is_there(&second));
+        // Two runs may have one program, and the last of them lets it go.
+        let again = program(1);
+        assert!(again.cached && again.exe == first.exe);
+        second.done();
+        drop((first, again));
+        let third = program(2);
+        assert!(third.cached && is_there(&third));
+        let kept = third.exe.clone();
+        drop(third);
+        for ending in ["exe", "exe.built", "tests"] {
+            let _ = fs::remove_file(kept.with_extension(ending));
+        }
+        let _ = fs::remove_file(&input);
     }
 }

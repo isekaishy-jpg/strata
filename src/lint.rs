@@ -129,6 +129,8 @@ pub(crate) struct GroupUses {
     found: RefCell<Vec<Found>>,
     /// Each expression of the module as it was checked: where it is and its type.
     typed: RefCell<Vec<(Span, crate::types::Ty)>>,
+    /// The module that declares each type.
+    pub(crate) homes: RefCell<HashMap<crate::types::Ty, ModuleId>>,
     /// Where the module's text has the word `match` or `if`: the checker makes some of its own.
     written: HashSet<usize>,
 }
@@ -160,6 +162,8 @@ pub(crate) struct Kind {
     /// The record, choice or interface it is, or points at, without its type arguments:
     /// `Vec`. Its methods are declared `fn Vec.name`.
     pub record: Option<String>,
+    /// The file of the module that declares it, where its methods are too.
+    pub home: Option<PathBuf>,
     /// A record's fields, each with its type.
     pub fields: Vec<(String, String)>,
 }
@@ -170,7 +174,7 @@ impl Facts {
         self.lines.partition_point(|&s| s <= at).saturating_sub(1)
     }
 
-    fn new(src: &str, mut typed: Vec<(Span, crate::types::Ty)>, types: &crate::types::TypeTable, files: Vec<PathBuf>, inputs: crate::module::Inputs) -> Self {
+    fn new(src: &str, mut typed: Vec<(Span, crate::types::Ty)>, types: &crate::types::TypeTable, homes: &HashMap<crate::types::Ty, ModuleId>, files: Vec<PathBuf>, inputs: crate::module::Inputs) -> Self {
         use crate::types::Ty;
         // An expression checked more than once (a generic function's, an argument tried
         // twice) is what its last check made it.
@@ -179,15 +183,17 @@ impl Facts {
         typed.retain(|(span, _)| span.end() > span.start() && span.end() <= src.len() && seen.insert((span.start(), span.end())));
         typed.sort_by_key(|(span, _)| (span.start(), std::cmp::Reverse(span.end())));
         let mut kinds: Vec<Kind> = Vec::new();
-        let mut known: HashMap<String, usize> = HashMap::default();
+        // By what it is called and the module it is from: two modules may each have a type of one name.
+        let mut known: HashMap<(String, Option<ModuleId>), usize> = HashMap::default();
         let mut exprs = Vec::with_capacity(typed.len());
         for (span, ty) in &typed {
             let text = types.display_ty(ty);
-            let index = *known.entry(text.clone()).or_insert_with(|| {
-                let mut inner = ty;
-                while let Ty::Ptr(to) = inner {
-                    inner = to;
-                }
+            let mut inner = ty;
+            while let Ty::Ptr(to) = inner {
+                inner = to;
+            }
+            let home = homes.get(inner).copied();
+            let index = *known.entry((text.clone(), home)).or_insert_with(|| {
                 let one = matches!(ty, Ty::Ptr(to) if std::ptr::eq(inner, &**to));
                 let bare = |name: &str| name.split('[').next().unwrap_or(name).to_string();
                 // An array's length, and the letters that name its elements (`sema`'s `LETTERS`); a
@@ -214,7 +220,7 @@ impl Facts {
                     Ty::Slice(_) => (None, of_items(inner)),
                     _ => (None, Vec::new()),
                 };
-                kinds.push(Kind { text, record, fields });
+                kinds.push(Kind { text, record, home: home.and_then(|m| files.get(m).cloned()), fields });
                 kinds.len() - 1
             });
             exprs.push((span.start(), span.end(), index));
@@ -323,6 +329,7 @@ pub(crate) fn check_buffer(
         needed: vec![Cell::new(false); ast.snodes.len()],
         found: RefCell::new(Vec::new()),
         typed: RefCell::new(Vec::new()),
+        homes: RefCell::default(),
         written: tokens.iter().filter(|t| matches!(t.kind, TokenKind::Match | TokenKind::If)).map(|t| t.span.start()).collect(),
     };
     let files: Vec<PathBuf> = program.modules.iter().map(|m| m.path.clone()).collect();
@@ -384,7 +391,7 @@ pub(crate) fn check_buffer(
         });
     }
     let (warnings, types) = Sema::analyze_lints(program, &uses)?;
-    let facts = Facts::new(src, std::mem::take(&mut *uses.typed.borrow_mut()), &types, files, inputs);
+    let facts = Facts::new(src, std::mem::take(&mut *uses.typed.borrow_mut()), &types, &uses.homes.borrow(), files, inputs);
     let mut hints: Vec<Hint> = hints
         .into_iter()
         .zip(uses.needed)
@@ -393,10 +400,12 @@ pub(crate) fn check_buffer(
     // An expression may be checked more than once (an argument tried against overloads of an
     // inference, say): one hint each.
     let mut seen = HashSet::default();
+    let source = patterns::Source { src, tokens: &tokens };
     for found in uses.found.into_inner() {
         match found {
             Found::Cast { span, operand_end, ty } => {
                 // Only a cast written as one: the checker makes casts of its own.
+                let operand_end = source.closed(operand_end);
                 let written = src.get(operand_end..span.end()).is_some_and(|t| t.trim_start().starts_with("as"));
                 if written && seen.insert((CAST_CODE, span.start())) {
                     hints.push(Hint {
@@ -410,15 +419,17 @@ pub(crate) fn check_buffer(
                 }
             }
             Found::Catch { span, operand } => {
-                let handler = src.get(operand.end()..span.end()).unwrap_or("");
+                let end = source.closed(operand.end());
+                let handler = src.get(end..span.end()).unwrap_or("");
                 if handler.trim_start().starts_with("catch") && seen.insert((TRY_CODE, span.start())) {
                     // A comment in the handler would go with it: the hint stands, with no fix.
                     let edits = if handler.contains("//") || handler.contains("/*") {
                         Vec::new()
                     } else {
+                        let from = source.balanced(operand.start()..end).start;
                         vec![
-                            (operand.start()..operand.start(), "try ".to_string()),
-                            (operand.end()..span.end(), String::new()),
+                            (from..from, "try ".to_string()),
+                            (end..span.end(), String::new()),
                         ]
                     };
                     hints.push(Hint {
@@ -432,7 +443,6 @@ pub(crate) fn check_buffer(
                 }
             }
             found => {
-                let source = patterns::Source { src, tokens: &tokens };
                 hints.extend(patterns::hints(&source, &found).into_iter().filter(|h| seen.insert((h.code, h.span.start()))));
             }
         }

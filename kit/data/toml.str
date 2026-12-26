@@ -2,14 +2,18 @@
 //! strings, integers (decimal, hexadecimal `0x`, with underscores), booleans and arrays, which may
 //! span lines. Keys and strings without escapes are views into the text; the rest comes from the
 //! allocator given to `parse`. What TOML calls invalid in these is refused: a key or a table
-//! defined twice, an underscore not between two digits, a decimal integer with a leading zero.
+//! defined twice or one as the other, an underscore not between two digits, a decimal integer
+//! with a leading zero, a control character. A table is named as its header has it, without the
+//! spaces around its dots: `[a . "b c"]` is the table `a."b c"`.
 
 use std.mem
 use std.vec
 use std.set
 use std.str as sutil
 use std.str
+use std.utf8
 test use std.env
+test use std.fmt
 
 up type TomlErr =
     | SyntaxError
@@ -64,42 +68,69 @@ fn skip_ws(p: *Parser) {
     }
 }
 
-fn skip_ws_and_comments_multiline(p: *Parser) {
+// A control character, which TOML has nowhere in a comment or a string: all but a tab.
+fn is_control(c: u8) -> bool {
+    return (c < 32 && c != '\t') || c == 127
+}
+
+// Whether a line ends here: `\n` or `\r\n`, a `\r` alone being no line's end.
+fn at_line_end(p: *Parser) -> bool {
+    let c = p.src[p.pos]
+    return c == '\n' || (c == '\r' && p.pos + 1 < p.src.len && p.src[p.pos + 1] == '\n')
+}
+
+// Past a comment, to the end of its line.
+fn skip_comment(p: *Parser) -> void ! TomlErr {
+    loop p.pos < p.src.len && !at_line_end(p) {
+        if is_control(p.src[p.pos]) {
+            return err(TomlErr.SyntaxError)
+        }
+        p.pos += 1
+    }
+    return ok()
+}
+
+fn skip_ws_and_comments_multiline(p: *Parser) -> void ! TomlErr {
     loop p.pos < p.src.len {
-        let c = p.src[p.pos]
-        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+        if is_ws(p.src[p.pos]) || at_line_end(p) {
             p.pos += 1
-        } else if c == '#' {
-            loop p.pos < p.src.len && p.src[p.pos] != '\n' {
-                p.pos += 1
-            }
+        } else if p.src[p.pos] == '#' {
+            try skip_comment(p)
         } else {
             break
         }
     }
+    return ok()
 }
 
 fn skip_rest_of_line(p: *Parser) -> void ! TomlErr {
     skip_ws(p)
-    if p.pos >= p.src.len {
-        return ok()
+    if p.pos < p.src.len && p.src[p.pos] == '#' {
+        try skip_comment(p)
     }
-    if p.src[p.pos] == '#' {
-        loop p.pos < p.src.len && p.src[p.pos] != '\n' {
-            p.pos += 1
-        }
-    }
-    if p.pos < p.src.len && p.src[p.pos] == '\r' {
-        p.pos += 1
-    }
-    if p.pos < p.src.len {
-        if p.src[p.pos] == '\n' {
-            p.pos += 1
-            return ok()
-        }
+    if p.pos < p.src.len && !at_line_end(p) {
         return err(TomlErr.SyntaxError)
     }
     return ok()
+}
+
+// The character that the `digits` hexadecimal digits at `at` are the number of, as UTF-8 to `out`: how
+// many bytes that is.
+fn unescape_code(s: str, at: i64, digits: i64, end: i64, out: ^u8) -> i64 ! TomlErr {
+    if at + digits > end {
+        return err(TomlErr.SyntaxError)
+    }
+    var code: u32 = 0
+    loop i in at..at + digits {
+        let c = s[i]
+        let d = if is_digit(c) { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return err(TomlErr.SyntaxError) }
+        if code >= 0x1000_0000 {
+            return err(TomlErr.SyntaxError)
+        }
+        code = code * 16 + d as u32
+    }
+    let n = utf8.encode_cp(code, out) catch return err(TomlErr.SyntaxError)
+    return ok(n)
 }
 
 fn parse_basic_str(p: *Parser) -> str ! TomlErr {
@@ -120,6 +151,9 @@ fn parse_basic_str(p: *Parser) -> str ! TomlErr {
         }
         if c == '\n' || c == '\r' {
             return err(TomlErr.UnterminatedString)
+        }
+        if is_control(c) {
+            return err(TomlErr.SyntaxError)
         }
         scan += 1
     }
@@ -146,6 +180,15 @@ fn parse_basic_str(p: *Parser) -> str ! TomlErr {
                 't' => buf[out_len] = '\t'
                 '\\' => buf[out_len] = '\\'
                 '"' => buf[out_len] = '"'
+                'b' => buf[out_len] = 8
+                'f' => buf[out_len] = 12
+                'u' | 'U' => {
+                    // The escape is never shorter than what it stands for.
+                    let digits: i64 = if esc == 'u' { 4 } else { 8 }
+                    out_len += try unescape_code(p.src, i + 2, digits, scan, ^buf[out_len])
+                    i += 2 + digits
+                    continue
+                }
                 _ => return err(TomlErr.SyntaxError)
             }
             out_len += 1
@@ -168,6 +211,9 @@ fn parse_literal_str(p: *Parser) -> str ! TomlErr {
     loop p.pos < p.src.len && p.src[p.pos] != '\'' {
         if p.src[p.pos] == '\n' || p.src[p.pos] == '\r' {
             return err(TomlErr.UnterminatedString)
+        }
+        if is_control(p.src[p.pos]) {
+            return err(TomlErr.SyntaxError)
         }
         p.pos += 1
     }
@@ -208,12 +254,14 @@ fn is_hex_digit_at(p: *Parser, at: i64) -> bool {
 
 fn parse_int(p: *Parser) -> i64 ! TomlErr {
     var neg = false
+    var signed = false
     if p.pos < p.src.len && (p.src[p.pos] == '-' || p.src[p.pos] == '+') {
         neg = p.src[p.pos] == '-'
+        signed = true
         p.pos += 1
     }
     // Hexadecimal 0x...
-    if !neg && p.pos + 2 <= p.src.len && p.src[p.pos] == '0' && (p.src[p.pos + 1] == 'x' || p.src[p.pos + 1] == 'X') {
+    if !signed && p.pos + 2 <= p.src.len && p.src[p.pos] == '0' && p.src[p.pos + 1] == 'x' {
         p.pos += 2
         var val: i64 = 0
         var digits: i64 = 0
@@ -314,7 +362,7 @@ fn parse_value(p: *Parser) -> TomlVal ! TomlErr {
         var items = vec.Vec.new[TomlVal](p.arena)
         defer items.free()
         loop {
-            skip_ws_and_comments_multiline(p)
+            try skip_ws_and_comments_multiline(p)
             if p.pos >= p.src.len {
                 return err(TomlErr.UnterminatedArray)
             }
@@ -324,7 +372,7 @@ fn parse_value(p: *Parser) -> TomlVal ! TomlErr {
             }
             let elem = try parse_value(p)
             items.push(elem)
-            skip_ws_and_comments_multiline(p)
+            try skip_ws_and_comments_multiline(p)
             if p.pos >= p.src.len {
                 return err(TomlErr.UnterminatedArray)
             }
@@ -374,39 +422,64 @@ up fn parse(src: str, arena: mem.Allocator) -> TomlDoc ! TomlErr {
     defer list.free()
 
     var cur_table: str = ""
-    // A key may be defined once in its table, and a table once: the tables seen, and the keys
-    // of the one being read (a table's keys all follow its header, as it has only one).
+    // What has been defined, each by the keys that lead to it, after a byte that is in no text: the
+    // values, the tables that had a header, and those a header went through (`a` of `[a.b]`), which
+    // may have one of their own still.
+    var values = set.StrSet.new(arena)
+    defer values.free()
     var tables = set.StrSet.new(arena)
     defer tables.free()
-    var keys = set.StrSet.new(arena)
-    defer keys.free()
+    var passed = set.StrSet.new(arena)
+    defer passed.free()
+    var path = vec.Vec.new[u8](arena)
+    defer path.free()
+    var table_path: i64 = 0
 
     loop {
-        skip_ws_and_comments_multiline(&p)
+        try skip_ws_and_comments_multiline(&p)
         if p.pos >= p.src.len {
             break
         }
         if p.src[p.pos] == '[' {
             p.pos += 1
-            let start = p.pos
-            loop p.pos < p.src.len && p.src[p.pos] != ']' && p.src[p.pos] != '\n' {
+            var name = vec.Vec.new[u8](arena)
+            path.clear()
+            loop {
+                skip_ws(&p)
+                let start = p.pos
+                let key = try parse_key(&p)
+                if name.len > 0 {
+                    name.push('.')
+                }
+                name.extend(^src[start..p.pos])
+                path.push(0xFF)
+                path.extend(^key[..])
+                if values.contains(path.slice() as str) {
+                    return err(TomlErr.SyntaxError)
+                }
+                skip_ws(&p)
+                if p.pos >= p.src.len || p.src[p.pos] != '.' {
+                    break
+                }
+                let _ = passed.insert(path.slice() as str)
                 p.pos += 1
             }
-            if p.pos >= p.src.len || p.src[p.pos] != ']' {
+            if p.pos >= p.src.len || p.src[p.pos] != ']' || !tables.insert(path.slice() as str) {
                 return err(TomlErr.SyntaxError)
             }
-            cur_table = sutil.trim(p.src[start..p.pos])
-            if cur_table.len == 0 || !tables.insert(cur_table) {
-                return err(TomlErr.SyntaxError)
-            }
-            keys.clear()
+            cur_table = name.slice() as str
+            table_path = path.len
             p.pos += 1
-            let _ = try skip_rest_of_line(&p)
+            try skip_rest_of_line(&p)
             continue
         }
 
         let key = try parse_key(&p)
-        if !keys.insert(key) {
+        path.truncate(table_path)
+        path.push(0xFF)
+        path.extend(^key[..])
+        let whole = path.slice() as str
+        if tables.contains(whole) || passed.contains(whole) || !values.insert(whole) {
             return err(TomlErr.SyntaxError)
         }
         skip_ws(&p)
@@ -415,7 +488,7 @@ up fn parse(src: str, arena: mem.Allocator) -> TomlDoc ! TomlErr {
         }
         p.pos += 1
         let val = try parse_value(&p)
-        let _ = try skip_rest_of_line(&p)
+        try skip_rest_of_line(&p)
         list.push(TomlEntry {
             table: cur_table,
             key: key,
@@ -782,4 +855,25 @@ test "bug363 toml refuses what TOML calls invalid" {
     let ua = doc.get_i64("u", "a") catch { null }
     assert(a0 != null && a0 == 0 && b0 != null && b0 == 0 && c0 != null && c0 == 1000)
     assert(d0 != null && d0 == 0xdeadbeef && ta != null && ta == 2 && ua != null && ua == 3)
+}
+
+test "bug572 toml takes TOML's names, escapes and characters, and no others" {
+    var arena = mem.Arena.pages(1 << 16)
+    defer arena.destroy()
+    let d = try parse("a = \"\\u00e9\\U0001F600\\b\\f\" # é\t\r\n[ t . \"q r\" ]\r\nb = 1\n['x']\nb=2\n[t]\nb = 0x1F", &arena)
+    let a = try d.get_str("", "a")
+    let b = try d.get_i64("t.\"q r\"", "b")
+    let x = try d.get_i64("'x'", "b")
+    let t = try d.get_i64("t", "b")
+    assert(a != null && a == "é😀\x08\x0c" && b != null && b == 1 && x != null && x == 2 && t != null && t == 31)
+    let wrong = [
+        "[}u]", "[t[u]", "[a.]", "[.a]", "[]", "[a b]", "[[a]", "['a]", "[a]\n[ a ]", "[a]\n[\"a\"]", "[t.\"v\"]\n[t.v]",
+        "k = 1\n[k]", "k = 1\n[k.a]", "[t.v]\n[t]\nv = 1", "[t.v.w]\n[t]\nv = 1", "[t]\nv = 1\n[t.v]", "\"k\" = 1\nk = 2",
+        "\r", "a = 1\r", "a = [1,\r2]", "# \x7f", "# \r c", "a = \"\x01\"", "a = '\x01'", "a = 0X1", "a = +0x1",
+        "a = \"\\u00g1\"", "a = \"\\u12\"", "a = \"\\ud800\"", "a = \"\\U00110000\"", "a = \"\\Uffffffff\"", "a = \"\\U100000041\"", "a = \"\\e\"",
+    ]
+    loop text in wrong[..] {
+        let took = match parse(text, &arena) { ok(_) => true, err(_) => false }
+        assert(!took, "taken: {}", text)
+    }
 }

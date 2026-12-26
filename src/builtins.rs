@@ -175,6 +175,10 @@ pub enum Intrinsic {
     /// `debug_build()`: true in a `--debug` build. Lowered to a constant, so a check under
     /// `if debug_build()` costs nothing in other builds.
     DebugBuild,
+    /// Whether the code around it is lowered with a `--debug` build's checks: that build's, and
+    /// a constant's in every build. Only as an `if`'s condition, which lowering answers. Made by
+    /// the checker, around a check of its own.
+    Checked,
     /// A check a `--debug` build makes failed: stop with the message of `args[1]` bytes at
     /// `args[0]`. Made only when lowering for the compile-time interpreter, which reports it;
     /// never compiled to machine code.
@@ -191,6 +195,7 @@ impl Intrinsic {
                 | Intrinsic::AtomicCas { .. }
                 | Intrinsic::AtomicFetch { .. }
                 | Intrinsic::DebugBuild
+                | Intrinsic::Checked
                 | Intrinsic::Same
                 | Intrinsic::Xcr0
                 | Intrinsic::Cycles
@@ -210,6 +215,7 @@ impl Intrinsic {
             Intrinsic::Fence { .. }
             | Intrinsic::SpinHint
             | Intrinsic::DebugBuild
+            | Intrinsic::Checked
             | Intrinsic::Xcr0
             | Intrinsic::Cycles
             // The address is anyone's from here on, so a frame slot it is of escapes.
@@ -357,7 +363,8 @@ pub struct FormatPlace {
 /// `{}` or `{:[[fill]align][0][width][.precision][type]}`, with `<`, `>` or `^` for the
 /// alignment and `x`, `X`, `b` or `o` for the type; `{{` and `}}` are a brace.
 pub fn format_places(f: &str) -> Result<Vec<FormatPlace>, String> {
-    let chars: Vec<char> = f.chars().collect();
+    let chars: Vec<char> = crate::ast::text_said(f).chars().collect();
+    let digits = |s: &[char], from: usize| s[from..].iter().take_while(|c| c.is_ascii_digit()).count();
     let mut places = Vec::new();
     let mut i = 0;
     while i < chars.len() {
@@ -396,19 +403,20 @@ pub fn format_places(f: &str) -> Result<Vec<FormatPlace>, String> {
                 place.zeros = true;
                 k += 1;
             }
-            while s.get(k).is_some_and(|ch| ch.is_ascii_digit()) {
-                k += 1;
-            }
+            let width = digits(&s, k);
+            k += width;
+            let mut decimals = 0;
             if s.get(k) == Some(&'.') {
-                k += 1;
-                let start = k;
-                while s.get(k).is_some_and(|ch| ch.is_ascii_digit()) {
-                    k += 1;
-                }
-                if k == start {
+                decimals = digits(&s, k + 1);
+                k += 1 + decimals;
+                if decimals == 0 {
                     return Err(format!("`{text}`: a `.` is followed by the number of decimals, such as `{{:.2}}`"));
                 }
                 place.precision = true;
+            }
+            // As `std.fmt` reads them.
+            if width.max(decimals) > 18 {
+                return Err(format!("`{text}`: a width and a number of decimals are of at most 18 digits"));
             }
             if let Some(&t) = s.get(k) {
                 if !matches!(t, 'x' | 'X' | 'b' | 'o') {

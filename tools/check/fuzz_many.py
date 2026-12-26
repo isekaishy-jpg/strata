@@ -1,7 +1,8 @@
 """Differential fuzzer for many values needed at once, more than the processor has registers: each is
 worked out from earlier ones, most are read again much later, and all are in the answer. Between them
 are calls, some through a variable and some giving a small record. Now and then a constant, or the
-address of a local, is written into an array at a place a call gives. Checked against Python."""
+address of a local, is written into an array at a place a call gives. Often several things are made of the
+same two numbers: both halves of a product, whether it fits, a sum and its carry. Checked against Python."""
 import argparse
 import math
 import os
@@ -98,6 +99,51 @@ def function(r, number):
         lines.append(f'    let {v} = {text}')
         steps.append(lambda env: env.__setitem__(v, work(env)))
 
+    def passes(op, t, a, b, c, k=None):
+        """The number `a` (or `k`) and `b` make where it fits, and `c` where it does not."""
+        f = {'add': lambda p, q: p + q, 'sub': lambda p, q: p - q, 'mul': lambda p, q: p * q}[op]
+        first = a if k is None else str(k)
+        v = name('u64')
+        lines.append(f'    let r{v} = math.checked_{op}[{t}]({first} as {t}, {b} as {t})\n    let {v} = if r{v} != null {{ r{v} as u64 }} else {{ {c} }}')
+
+        def work(env):
+            p, q = env[a] if k is None else k, env[b]
+            exact = f(p, q) if t == 'u64' else f(signed(p), signed(q))
+            fits = 0 <= exact <= ALL if t == 'u64' else -(1 << 63) <= exact < 1 << 63
+            env[v] = exact & ALL if fits else env[c]
+        steps.append(work)
+
+    def of_the_same(a, b, c):
+        """Several things made of the same two numbers, which the compiler may work out together."""
+        if r.random() < 0.6:
+            # Numbers whose product is about as long as a register, on either side of fitting.
+            m, n = r.choice([(31, 33), (32, 32), (33, 32), (1, 60), (40, 24)])
+            for_a, for_b = a, b
+            a, b = (name('u64') for _ in range(2))
+            sign = r.choice(['', ' as i64'])
+            for v, of_v, by in ((a, for_a, m), (b, for_b, n)):
+                lines.append(f'    let {v} = ({of_v}{sign} >> {by}){" as u64" if sign else ""}')
+                steps.append(lambda env, v=v, of_v=of_v, by=by, sign=sign: env.__setitem__(v, (signed(env[of_v]) >> by if sign else env[of_v] >> by) & ALL))
+        made = {
+            'high': (f'bits.mul_high({a}, {b})', lambda env: env[a] * env[b] >> 64),
+            'high signed': (f'bits.mul_high_signed({a} as i64, {b} as i64) as u64', lambda env: signed(env[a]) * signed(env[b]) >> 64 & ALL),
+            'low': (f'{a} *% {b}', lambda env: env[a] * env[b] & ALL),
+            'sum': (f'{a} +% {b}', lambda env: env[a] + env[b] & ALL),
+            'less': (f'{a} -% {b}', lambda env: env[a] - env[b] & ALL),
+            'over': (f'{a} / ({b} | 1)', lambda env: env[a] // (env[b] | 1)),
+            'rest': (f'{a} % ({b} | 1)', lambda env: env[a] % (env[b] | 1)),
+            'carry': (f'{c} +% (if {a} < {b} {{ 1 as u64 }} else {{ 0 as u64 }})', lambda env: env[c] + (env[a] < env[b]) & ALL),
+            'borrow': (f'{c} -% (if {b} < {a} {{ 1 as u64 }} else {{ 0 as u64 }})', lambda env: env[c] - (env[b] < env[a]) & ALL),
+            'smaller': (f'if {a} < {b} {{ {a} }} else {{ {b} }}', lambda env: min(env[a], env[b])),
+        }
+        asked = [(op, t) for op in ('add', 'sub', 'mul', 'mul') for t in ('u64', 'i64')]
+        for what in r.sample(list(made) + asked, r.randint(2, 7)):
+            p, q = r.choice([(a, b), (a, b), (b, a)])
+            if isinstance(what, tuple):
+                passes(*what, p, q, c)
+            else:
+                let('u64', *made[what])
+
     floats = r.choice([0.1, 0.5, 0.9])
     for _ in range(r.randint(1, 8) if r.random() < 0.2 else r.randint(12, 60)):
         if r.random() < 0.08:
@@ -172,10 +218,12 @@ def function(r, number):
                 let(t, f'{keep}(math.{how}({as_t(a)}))', lambda env, a=a, t=t, how=how: calm(whole(env[a], how), t))
         else:
             a, b, c = pick('u64'), pick('u64'), pick('u64')
-            how = r.choice(['+%', '-%', '*%', '^', '&', '|', '>>', '<<', 'wide', 'wide', 'wide signed', 'high', 'div', 'rem', 'swap', 'count', 'rotate', 'carry', 'choose', 'passes', 'big', '/'])
+            how = r.choice(['+%', '-%', '*%', '^', '&', '|', '>>', '<<', 'wide', 'wide', 'wide signed', 'high', 'div', 'rem', 'swap', 'count', 'rotate', 'carry', 'choose', 'passes', 'big', '/', 'of the same', 'of the same'])
             ops = {'+%': lambda p, q: p + q, '-%': lambda p, q: p - q, '*%': lambda p, q: p * q, '^': lambda p, q: p ^ q, '&': lambda p, q: p & q, '|': lambda p, q: p | q}
             if how in ops:
                 let('u64', f'{a} {how} {b}', lambda env, a=a, b=b, f=ops[how]: f(env[a], env[b]) & ALL)
+            elif how == 'of the same':
+                of_the_same(a, b, c)
             elif how == 'big':
                 k = r.getrandbits(63) | 1 << 40
                 op = r.choice(list(ops))
@@ -215,19 +263,8 @@ def function(r, number):
                 cmp = r.choice(list(COMPARE))
                 let('u64', f'if {a} {cmp} {b} {{ {b} }} else {{ {c} }}', lambda env, a=a, b=b, c=c, cmp=cmp: env[b] if COMPARE[cmp](env[a], env[b]) else env[c])
             else:
-                op, t = r.choice(['add', 'sub', 'mul']), r.choice(['u64', 'i64'])
-                f = {'add': lambda p, q: p + q, 'sub': lambda p, q: p - q, 'mul': lambda p, q: p * q}[op]
                 k = r.choice([None, r.getrandbits(62) | 1])
-                first = a if k is None else str(k)
-                v = name('u64')
-                lines.append(f'    let r{v} = math.checked_{op}[{t}]({first} as {t}, {b} as {t})\n    let {v} = if r{v} != null {{ r{v} as u64 }} else {{ {c} }}')
-
-                def passes(env, a=a, b=b, c=c, k=k, f=f, t=t, v=v):
-                    p, q = env[a] if k is None else k, env[b]
-                    exact = f(p, q) if t == 'u64' else f(signed(p), signed(q))
-                    fits = 0 <= exact <= ALL if t == 'u64' else -(1 << 63) <= exact < 1 << 63
-                    env[v] = exact & ALL if fits else env[c]
-                steps.append(passes)
+                passes(r.choice(['add', 'sub', 'mul']), r.choice(['u64', 'i64']), a, b, c, k)
     # Every value is in the answer, in an order of its own.
     ends = [(v, t) for t in of for v in of[t]]
     r.shuffle(ends)

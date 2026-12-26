@@ -1,5 +1,5 @@
 use crate::ast::{AssignOp, BinaryOp, UnaryOp};
-use crate::diag::{Diagnostic, Span};
+use crate::diag::{Diagnostic, Place, Span};
 use crate::types::{ExternId, FnId, GlobalId, InterfaceId, StructId, Ty, TypeTable, UnionId};
 
 #[derive(Debug, Clone)]
@@ -15,8 +15,7 @@ pub struct TypedProgram {
     pub handed_out: crate::quick::HashSet<FnId>,
     /// Non-fatal compiler warnings (e.g. unused local bindings)
     pub warnings: Vec<Diagnostic>,
-    /// The file each module was read from, by module number, which is the `file_id` of the
-    /// spans in it.
+    /// The files, by the `file_id` of the spans in them: the order they were read in.
     pub files: Vec<String>,
     /// The file of each module, by module number: the number in a global's name (`m3_count`),
     /// which is not the order `files` has, the order the files were read in.
@@ -39,7 +38,8 @@ pub struct TypedProgram {
     pub test_error: Option<(FnId, FnId)>,
     /// `std.reflect`'s types, when `type_info` is used: what its descriptions are made of.
     pub reflect: Option<ReflectTypes>,
-    /// Whether the build is a `--debug` one: the value of `debug_build()` in what is still to work out.
+    /// The value of `debug_build()`: whether the build is a `--debug` one, but for rails
+    /// (`BuildRequest::denies_debug`).
     pub debug_build: bool,
     /// The fixed values worked out while checking.
     pub worked: crate::quick::HashMap<GlobalId, std::sync::Arc<crate::comptime::Value>>,
@@ -208,10 +208,14 @@ pub enum TypedLoopKind {
         var: String,
         start: TypedExpr,
         end: TypedExpr,
+        /// `end` has a turn too.
+        through: bool,
     },
     Each {
         index_var: Option<String>,
         var: String,
+        /// `var` is a pointer to the item where it lies, and no copy of it.
+        view: bool,
         elem_ty: Ty,
         iterable: TypedExpr,
     },
@@ -321,10 +325,35 @@ pub struct TestDecl {
     pub bench: bool,
 }
 
+/// Where an expression is written, small, since every one says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Written {
+    line: u32,
+    col: u16,
+    file: u16,
+}
+
+/// Where what the compiler makes itself is: no line is 0.
+pub const NOWHERE: Written = Written { line: 0, col: 0, file: 0 };
+
+impl Written {
+    /// `span`'s start, or nowhere if it is in a file numbered past what fits.
+    pub fn of(span: Span) -> Self {
+        let (file, line, col) = span.place();
+        u16::try_from(file).map_or(NOWHERE, |file| Written { line, col: u16::try_from(col).unwrap_or(u16::MAX), file })
+    }
+
+    pub fn place(self) -> Place {
+        (self.file as u32, self.line, self.col as u32)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TypedExpr {
     pub ty: Ty,
     pub kind: TypedExprKind,
+    /// Where it is written: a statement may go over several lines, and a call in it is on one.
+    pub at: Written,
 }
 
 #[derive(Debug, Clone)]
@@ -459,9 +488,12 @@ pub enum TypedExprKind {
     /// Statements in a scope of their own, then `value`; the block's `defer`s run after
     /// `value` is worked out.
     Block {
-        body: TypedBlock,
+        body: Box<TypedBlock>,
         value: Box<TypedExpr>,
     },
+    /// The value of a `Block` whose statements always leave: never reached, and of the type the
+    /// other branches give.
+    Left,
     /// An operation carried by `Instr::Intrinsic` (`crate::builtins::Intrinsic`).
     Intrinsic {
         op: crate::builtins::Intrinsic,
@@ -479,6 +511,33 @@ pub enum TypedExprKind {
 fn erase_ty(ty: &mut Ty) {
     if ty.has_checked_only() {
         *ty = ty.erased();
+    }
+}
+
+impl TypedExpr {
+    /// Whether this is a branch that leaves, on every way through it, and so gives no value.
+    pub fn leaves(&self) -> bool {
+        match &self.kind {
+            TypedExprKind::Left => true,
+            TypedExprKind::Block { value, .. } => value.leaves(),
+            TypedExprKind::IfExpr { then_expr, else_expr, .. } => then_expr.leaves() && else_expr.leaves(),
+            TypedExprKind::MatchExpr { arms, .. } => arms.iter().all(|a| a.body.leaves()),
+            _ => false,
+        }
+    }
+
+    /// Give a branch that leaves the type of the branches beside it.
+    pub fn stand_in_for(&mut self, ty: &Ty) {
+        self.ty = ty.clone();
+        match &mut self.kind {
+            TypedExprKind::Block { value, .. } => value.stand_in_for(ty),
+            TypedExprKind::IfExpr { then_expr, else_expr, .. } => {
+                then_expr.stand_in_for(ty);
+                else_expr.stand_in_for(ty);
+            }
+            TypedExprKind::MatchExpr { arms, .. } => arms.iter_mut().for_each(|a| a.body.stand_in_for(ty)),
+            _ => {}
+        }
     }
 }
 
@@ -697,7 +756,7 @@ impl TypedExpr {
         erase_ty(&mut self.ty);
         use TypedExprKind as K;
         match &mut self.kind {
-            K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::TypeInfo(_) | K::Char(_) | K::Null | K::Local(_) | K::Global(_)
+            K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::TypeInfo(_) | K::Char(_) | K::Null | K::Left | K::Local(_) | K::Global(_)
             | K::FnRef(_) | K::ExternRef(_) => {}
             K::OptWrap(e) | K::OptHas(e) | K::OptValue(e) | K::SlicePtr(e) | K::SliceLen(e) | K::Deref(e)
             | K::AddrOf(e) | K::Err(e) | K::Try(e) => e.erase_distinct(),
@@ -859,7 +918,7 @@ impl TypedExpr {
     pub fn exprs_mut(&mut self, f: &mut dyn FnMut(&mut TypedExpr)) {
         use TypedExprKind as K;
         match &mut self.kind {
-            K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::TypeInfo(_) | K::Char(_) | K::Null | K::Local(_) | K::Global(_)
+            K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::TypeInfo(_) | K::Char(_) | K::Null | K::Left | K::Local(_) | K::Global(_)
             | K::FnRef(_) | K::ExternRef(_) => {}
             K::OptWrap(e) | K::OptHas(e) | K::OptValue(e) | K::SlicePtr(e) | K::SliceLen(e) | K::Deref(e)
             | K::AddrOf(e) | K::Err(e) | K::Try(e) => e.exprs_mut(f),
@@ -968,7 +1027,7 @@ pub fn bit_literal(ty: &Ty, bits: u64) -> TypedExpr {
     } else {
         (bits & ((1u64 << width) - 1)) as i64
     };
-    TypedExpr { ty: ty.clone(), kind: TypedExprKind::Int(v) }
+    TypedExpr { ty: ty.clone(), kind: TypedExprKind::Int(v), at: NOWHERE }
 }
 
 pub fn bit_binary(op: BinaryOp, left: TypedExpr, right: TypedExpr) -> TypedExpr {
@@ -980,6 +1039,7 @@ pub fn bit_binary(op: BinaryOp, left: TypedExpr, right: TypedExpr) -> TypedExpr 
     TypedExpr {
         ty,
         kind: TypedExprKind::Binary { op, wrapping: false, line: 0, left: Box::new(left), right: Box::new(right) },
+        at: NOWHERE,
     }
 }
 
@@ -1015,7 +1075,7 @@ impl TypedExpr {
     pub fn only_reads(&self) -> bool {
         use TypedExprKind as K;
         match &self.kind {
-            K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::TypeInfo(_) | K::Char(_) | K::Null | K::Local(_) | K::Global(_)
+            K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::TypeInfo(_) | K::Char(_) | K::Null | K::Left | K::Local(_) | K::Global(_)
             | K::FnRef(_) | K::ExternRef(_) => true,
             K::OptWrap(e) | K::OptHas(e) | K::OptValue(e) | K::SlicePtr(e) | K::SliceLen(e) | K::Deref(e) | K::AddrOf(e)
             | K::Unary { expr: e, .. } | K::Cast { expr: e, .. } | K::Field { base: e, .. } | K::BitField { base: e, .. }
@@ -1051,6 +1111,7 @@ impl TypedExpr {
                 let unit = TypedExpr {
                     ty: bit_unit_ty(&e.ty),
                     kind: TypedExprKind::Field { base, offset, is_ptr_auto_deref },
+                    at: NOWHERE,
                 };
                 *e = bit_field_value(unit, &e.ty, shift, width);
             }

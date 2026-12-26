@@ -6,7 +6,8 @@
 //!   block's size beside it. A free or resize at another size stops the test at once, naming
 //!   both sizes; blocks not given back by the end of the test fail it, with their count and
 //!   bytes. A freed block is held back from the heap until 64 more have been freed or the test
-//!   ends, so a block freed twice is told as such. Only the tests that use it pay for the checks.
+//!   ends, so a block freed twice is told as such; `--debug` fills it, as the heap does its own, and
+//!   stops the test if it was written to. Only the tests that use it pay for the checks.
 //! - `temp_dir()` gives a folder for the test alone, removed when the test passes and kept, and
 //!   named by `strata test`, when it fails.
 //! - `out(s)` and `printed()` gather what would be printed, to compare with text in the test.
@@ -50,19 +51,27 @@ up type Checked = { blocks: i64 = 0, bytes: i64 = 0 }
 /// The checking allocator, for the tests that ask: `vec.Vec.new[i64](&testing.alloc)`.
 up var alloc: Checked = Checked {}
 
+// Set by rails before it runs a program (REFERENCE.md §12): the blocks are then the heap's own, only
+// counted here, for rails to see each freed when it is and what is read just before it or after it is.
+// It says itself what is freed twice or as another size.
+var rails_heap: bool = false
+
 fn pad_for(align: u64) -> u64 {
     return if align > HEADER { align } else { HEADER }
 }
 
 up fn Checked.alloc(self: *Checked, size: u64, align: u64) -> ?^u8 {
-    let pad = pad_for(align)
+    let pad: u64 = if rails_heap { 0 } else { pad_for(align) }
+    if size +% pad < size { return null }
     let base = mem.heap.alloc(size + pad, align)
     if base == null { return null }
     let at = (base as u64) + pad
-    ((at - 8) as *u64).* = size
-    ((at - 16) as *u64).* = pad
-    ((at - 24) as *u64).* = LIVE
-    ((at - 32) as *u64).* = align
+    if !rails_heap {
+        ((at - 8) as *u64).* = size
+        ((at - 16) as *u64).* = pad
+        ((at - 24) as *u64).* = LIVE
+        ((at - 32) as *u64).* = align
+    }
     let _ = atomic.fetch_add(&self.blocks, 1, atomic.Order.SeqCst)
     let _ = atomic.fetch_add(&self.bytes, size as i64, atomic.Order.SeqCst)
     return at as ^u8
@@ -105,9 +114,23 @@ let HELD: u64 = 64
 var held: [64]u64 = [0; 64]
 var next_held: u64 = 0
 
-// Give a held block back to the heap, by the size, padding and alignment in its header.
+// Give a held block back to the heap, by the size, padding and alignment in its header. In a `--debug`
+// build it is all `0xDD` still, as the heap has its own freed blocks, or something wrote to it.
 fn release(at: u64) {
     let size = ((at - 8) as *u64).*
+    if debug_build() {
+        loop i in 0..size as i64 {
+            if (at as ^u8)[i] != 0xDD {
+                let w = assertion.out()
+                let _ = w.write_str("testing.alloc: a block of ")
+                io.write_u64(w, size)
+                let _ = w.write_str(" bytes was written after it was freed, at byte ")
+                io.write_i64(w, i)
+                let _ = w.write_str("\n")
+                assertion.stop()
+            }
+        }
+    }
     let pad = ((at - 16) as *u64).*
     let align = ((at - 32) as *u64).*
     mem.heap.free((at - pad) as ^u8, size + pad, align)
@@ -122,20 +145,28 @@ fn release_held() {
 }
 
 up fn Checked.resize(self: *Checked, ptr: ^u8, old_size: u64, new_size: u64, align: u64) -> bool {
-    let pad = self.check(ptr, old_size, "resized")
+    let pad: u64 = if rails_heap { 0 } else { self.check(ptr, old_size, "resized") }
     let base = ((ptr as u64) - pad) as ^u8
+    if new_size +% pad < new_size { return false }
     if !mem.heap.resize(base, old_size + pad, new_size + pad, align) { return false }
-    (((ptr as u64) - 8) as *u64).* = new_size
+    if !rails_heap { (((ptr as u64) - 8) as *u64).* = new_size }
     let _ = atomic.fetch_add(&self.bytes, (new_size as i64) - (old_size as i64), atomic.Order.SeqCst)
     return true
 }
 
 up fn Checked.free(self: *Checked, ptr: ^u8, size: u64, align: u64) {
-    let _ = self.check(ptr, size, "freed")
-    (((ptr as u64) - 24) as *u64).* = FREED
-    let slot = atomic.fetch_add(&next_held, 1 as u64, atomic.Order.SeqCst) % HELD
-    let old = atomic.exchange(&held[slot], ptr as u64, atomic.Order.SeqCst)
-    if old != 0 { release(old) }
+    if rails_heap {
+        mem.heap.free(ptr, size, align)
+    } else {
+        let _ = self.check(ptr, size, "freed")
+        (((ptr as u64) - 24) as *u64).* = FREED
+        if debug_build() {
+            loop i in 0..size as i64 { ptr[i] = 0xDD }
+        }
+        let slot = atomic.fetch_add(&next_held, 1 as u64, atomic.Order.SeqCst) % HELD
+        let old = atomic.exchange(&held[slot], ptr as u64, atomic.Order.SeqCst)
+        if old != 0 { release(old) }
+    }
     let _ = atomic.fetch_sub(&self.blocks, 1, atomic.Order.SeqCst)
     let _ = atomic.fetch_sub(&self.bytes, size as i64, atomic.Order.SeqCst)
 }
@@ -352,12 +383,6 @@ up fn temp_dir() -> str {
 /// read fails the test. `strata test` is told the test depends on it. They are there until the
 /// test ends.
 up fn fixture(path: str) -> []u8 {
-    let runner = env.get("STRATA_TEST_RUNNER", kept()) catch { null }
-    if runner != null {
-        io.print("\x02F")
-        io.print(path)
-        io.print("\n")
-    }
     return fs.read_file(path, kept()) catch {
         fail_at("could not read the fixture", path)
         ""
@@ -374,8 +399,14 @@ up fn near[T](a: T, b: T, within: T) -> bool {
 // Made-up inputs
 // ---------------------------------------------------------------------------------
 
-// The most choices a source makes before the run is given up as too big.
+// The most choices a source keeps. Past them each is 0, which ends a collection; and past eleven
+// times as many they vary again, for a property that asks until it is given something else than 0.
 let MAX_CHOICES: i64 = 10000
+
+// How long a failure is made smaller: as many tries, and as many nanoseconds. What is found by then
+// is shown, before the test is out of its time.
+let MAX_TRIES: i64 = 100000
+let SHRINK_NS: i64 = 5000000000
 
 /// Where a property's values come from (`check`). Each is made from a list of choices, a number
 /// from 0 to a bound each: random ones while a failure is looked for, then the same again and
@@ -385,8 +416,8 @@ up type Source = {
     prefix: []u64,
     rng: u64,
     random: bool,
-    // Asked for more than `MAX_CHOICES`: the run does not count.
-    over: bool,
+    // How many choices it was asked for past `MAX_CHOICES`.
+    past: i64,
     // Where the values are written down as they are given, when they are to be shown.
     shown: ?io.Writer,
     /// For what the property makes besides: given back when it returns.
@@ -394,7 +425,7 @@ up type Source = {
 }
 
 fn Source.make(prefix: []u64, rng: u64, random: bool, alloc: mem.Allocator) -> Source {
-    return Source { made: vec.Vec.new[u64](alloc), prefix: prefix, rng: rng, random: random, over: false, shown: null, arena: mem.Arena.new(alloc) }
+    return Source { made: vec.Vec.new[u64](alloc), prefix: prefix, rng: rng, random: random, past: 0, shown: null, arena: mem.Arena.new(alloc) }
 }
 
 fn next_random(state: *u64) -> u64 {
@@ -405,20 +436,25 @@ fn next_random(state: *u64) -> u64 {
     return z ^ (z >> 31)
 }
 
+fn within(r: u64, bound: u64) -> u64 {
+    return if bound == 0xFFFF_FFFF_FFFF_FFFF { r } else { r % (bound + 1) }
+}
+
 // The next choice, from 0 to `bound`, both included.
 fn Source.next(self: *Source, bound: u64) -> u64 {
     let i = self.made.len
     if i >= MAX_CHOICES {
-        self.over = true
-        return 0
+        self.past += 1
+        if self.past <= 10 * MAX_CHOICES { return 0 }
+        var from = self.past as u64
+        return within(next_random(&from), bound)
     }
     var v: u64 = 0
     if i < self.prefix.len {
         v = self.prefix[i]
         if v > bound { v = bound }
     } else if self.random {
-        let r = next_random(&self.rng)
-        v = if bound == 0xFFFF_FFFF_FFFF_FFFF { r } else { r % (bound + 1) }
+        v = within(next_random(&self.rng), bound)
     }
     self.made.push(v)
     return v
@@ -437,6 +473,7 @@ fn show[T](self: *Source, value: *T) {
 }
 
 fn Source.number(self: *Source, lo: i64, hi: i64) -> i64 {
+    if lo > hi { panic("testing.Source: a range of numbers ends before it begins") }
     if lo >= 0 {
         return lo +% (self.next((hi as u64) -% (lo as u64)) as i64)
     }
@@ -523,12 +560,12 @@ fn smaller(a: []u64, b: []u64) -> bool {
 }
 
 // The choices `prop` fails on when replaying `cand` (as many as it used, which may be fewer),
-// or null when it holds or runs over.
+// or null when it holds.
 fn fails(prop: Property, cand: []u64, alloc: mem.Allocator) -> ?vec.Vec[u64] {
     var s = Source.make(cand, 0, false, alloc)
     let held = prop(&s)
     s.arena.destroy()
-    if held || s.over {
+    if held {
         s.made.free()
         return null
     }
@@ -563,20 +600,27 @@ fn edited(best: []u64, at: i64, n: i64, zero: bool, alloc: mem.Allocator) -> vec
     return out
 }
 
+// What is left of the tries and the time.
+type Left = { tries: i64 = MAX_TRIES, until: i64 }
+
+fn Left.any(self: *Left) -> bool {
+    return self.tries > 0 && time.now_ns() < self.until
+}
+
 // Shrink `best` while the property fails; returns how many smaller failures were found.
 fn shrink(prop: Property, best: *vec.Vec[u64], alloc: mem.Allocator) -> i64 {
     var shrinks: i64 = 0
-    var tries: i64 = 0
+    var left = Left { until: time.now_ns() + SHRINK_NS }
     var improved = true
-    loop improved && tries < 100000 {
+    loop improved && left.any() {
         improved = false
         var sizes: [4]i64 = [8, 4, 2, 1]
         // Runs taken out, from the end.
         loop size in sizes[0..4] {
             var at = best.len - size
-            loop at >= 0 {
+            loop at >= 0 && left.any() {
                 var cand = edited(best.slice(), at, size, false, alloc)
-                tries += 1
+                left.tries -= 1
                 if try_shrink(prop, best, cand.slice(), alloc) {
                     shrinks += 1
                     improved = true
@@ -589,14 +633,14 @@ fn shrink(prop: Property, best: *vec.Vec[u64], alloc: mem.Allocator) -> i64 {
         // Runs set to zero.
         loop size in sizes[0..4] {
             var at = best.len - size
-            loop at >= 0 {
+            loop at >= 0 && left.any() {
                 var nonzero = false
                 loop i in at..at + size {
                     if best.slice()[i] != 0 { nonzero = true }
                 }
                 if nonzero {
                     var cand = edited(best.slice(), at, size, true, alloc)
-                    tries += 1
+                    left.tries -= 1
                     if try_shrink(prop, best, cand.slice(), alloc) {
                         shrinks += 1
                         improved = true
@@ -609,7 +653,7 @@ fn shrink(prop: Property, best: *vec.Vec[u64], alloc: mem.Allocator) -> i64 {
         }
         // Part of a choice moved to one up to four after it: as much as will go, by halves.
         var from: i64 = 0
-        loop from < best.len {
+        loop from < best.len && left.any() {
             var to = from + 1
             loop to < best.len && to <= from + 4 {
                 let a = best.slice()[from]
@@ -625,7 +669,7 @@ fn shrink(prop: Property, best: *vec.Vec[u64], alloc: mem.Allocator) -> i64 {
                     }
                     cand.slice()[from] = a - d
                     cand.slice()[to] = b +% d
-                    tries += 1
+                    left.tries -= 1
                     if try_shrink(prop, best, cand.slice(), alloc) {
                         shrinks += 1
                         improved = true
@@ -641,14 +685,14 @@ fn shrink(prop: Property, best: *vec.Vec[u64], alloc: mem.Allocator) -> i64 {
         }
         // Each choice as small as it will go, by halves.
         var i: i64 = 0
-        loop i < best.len {
+        loop i < best.len && left.any() {
             var lo: u64 = 0
             var hi = best.slice()[i]
             loop lo < hi {
                 let mid = lo + (hi - lo) / 2
                 var cand = edited(best.slice(), 0, 0, false, alloc)
                 cand.slice()[i] = mid
-                tries += 1
+                left.tries -= 1
                 if try_shrink(prop, best, cand.slice(), alloc) {
                     shrinks += 1
                     improved = true
@@ -676,7 +720,7 @@ fn search(prop: Property, runs: i64, seed: u64, alloc: mem.Allocator) -> ?Found 
         var s = Source.make(mem.view[u64](null, 0), start, true, alloc)
         let holds = prop(&s)
         s.arena.destroy()
-        if holds || s.over {
+        if holds {
             s.made.free()
             continue
         }
@@ -1016,6 +1060,43 @@ test "check passes what holds" {
 
 test "check fails the test" expects panic("the property is false for\n    [0, 1]\nthe smallest found") {
     check(max_is_largest, 500)
+}
+
+test fn asks_for_many(s: *Source) -> bool {
+    var sum: i64 = 0
+    loop _ in 0..MAX_CHOICES + 1 { sum += s.int(1, 9) }
+    return sum < 0
+}
+
+test "a run of more choices than are kept counts as well" {
+    let f = fails(asks_for_many, mem.view[u64](null, 0), &alloc)
+    assert(f != null)
+    var made = f
+    assert(made.len == MAX_CHOICES)
+    made.free()
+}
+
+test fn asks_until_not_zero(s: *Source) -> bool {
+    var x: i64 = 0
+    loop x == 0 { x = s.int(0, 9) }
+    return x < 5
+}
+
+test "a property that asks until it is given something else than 0 is shrunk" expects panic("false for\n    5\nthe smallest") {
+    check(asks_until_not_zero, 100)
+}
+
+test "a range the wrong way round stops the test" expects panic("ends before it begins") {
+    var s = Source.make(mem.view[u64](null, 0), 1, true, &mem.heap)
+    let _ = s.int(10, 5)
+}
+
+test "testing.alloc has no block of a size its header does not go before" {
+    assert(alloc.alloc(0 -% (16 as u64), 8) == null)
+    let p = alloc.alloc(16, 8)
+    assert(p != null)
+    assert(!alloc.resize(p, 16, 0 -% (16 as u64), 8))
+    alloc.free(p, 16, 8)
 }
 
 test "near takes in the bound, and a NaN is near nothing" {

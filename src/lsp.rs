@@ -18,6 +18,9 @@ use crate::ast::{ItemKind, TypeDefBody};
 use crate::ide::escape_json;
 use crate::lexer::Lexer;
 use crate::parser::Parser;
+use lookup::{At, Lookup, uses};
+
+mod lookup;
 
 /// Run the LSP server on process stdin/stdout.
 pub fn run_stdio_lsp() -> io::Result<()> {
@@ -51,6 +54,8 @@ struct Shared<'w, W> {
     stopped: AtomicBool,
     /// Each open document's lint hints, with the count of edits they were found at.
     hints: Mutex<HashMap<String, (u64, Vec<crate::lint::Hint>)>>,
+    /// Held while a question for a document's fixes lints it.
+    linting: Mutex<()>,
     /// What each document's last check without an error learned of it: its expressions'
     /// types and its program's files. Kept while the document has an error, so that the
     /// line being typed is answered from the program as it last stood.
@@ -65,6 +70,11 @@ impl<W: Write> Shared<'_, W> {
 
     fn current(&self, edit: u64) -> bool {
         !self.stopped.load(Ordering::SeqCst) && self.edits.load(Ordering::SeqCst) == edit
+    }
+
+    /// The hints of the document at `uri`, if they were found at `edit`.
+    fn found_at(&self, edit: u64, uri: &str) -> Option<Vec<crate::lint::Hint>> {
+        self.hints.lock().unwrap_or_else(|e| e.into_inner()).get(uri).filter(|(at, _)| *at == edit).map(|(_, hints)| hints.clone())
     }
 
     fn facts_of(&self, uri: &str) -> Option<Arc<crate::lint::Facts>> {
@@ -88,6 +98,7 @@ pub fn serve_lsp_with_lints<R: BufRead, W: Write + Send>(reader: &mut R, writer:
         edits: AtomicU64::new(0),
         stopped: AtomicBool::new(false),
         hints: Mutex::new(HashMap::default()),
+        linting: Mutex::new(()),
         facts: Mutex::new(HashMap::default()),
     };
     let shared = &shared;
@@ -98,7 +109,7 @@ pub fn serve_lsp_with_lints<R: BufRead, W: Write + Send>(reader: &mut R, writer:
             .name("strata-lsp-check".to_string())
             .stack_size(crate::stack::COMMAND_STACK_BYTES)
             .spawn_scoped(scope, move || check_documents(queue, shared, lints))?;
-        let served = serve_messages(reader, shared, &jobs, lints);
+        let served = serve_messages(reader, scope, shared, &jobs, lints);
         // With the input ended, the checker finishes the last check and stops.
         drop(jobs);
         if let Err(panic) = checker.join() {
@@ -108,7 +119,13 @@ pub fn serve_lsp_with_lints<R: BufRead, W: Write + Send>(reader: &mut R, writer:
     })
 }
 
-fn serve_messages<R: BufRead, W: Write>(reader: &mut R, shared: &Shared<'_, W>, jobs: &mpsc::Sender<Job>, lints: bool) -> io::Result<()> {
+fn serve_messages<'s, R: BufRead, W: Write + Send>(
+    reader: &mut R,
+    scope: &'s std::thread::Scope<'s, '_>,
+    shared: &'s Shared<'_, W>,
+    jobs: &mpsc::Sender<Job>,
+    lints: bool,
+) -> io::Result<()> {
     let mut docs: HashMap<String, String> = HashMap::default();
     let mut shutdown_requested = false;
 
@@ -152,12 +169,24 @@ fn serve_messages<R: BufRead, W: Write>(reader: &mut R, shared: &Shared<'_, W>, 
             }
             "textDocument/codeAction" => {
                 let uri = json_get_string(&body, "uri").unwrap_or_default();
-                let actions = match docs.get(&uri) {
-                    Some(src) if lints => lint_actions(&uri, src, &current_hints(shared, &docs, &uri), &body),
-                    _ => Vec::new(),
-                };
                 let id = id.unwrap_or_else(|| "null".into());
-                shared.send(&format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":[{}]}}", actions.join(",")))?;
+                let edit = shared.edits.load(Ordering::SeqCst);
+                let known = !lints || shared.found_at(edit, &uri).is_some();
+                let answer = move |docs: &HashMap<String, String>| {
+                    let actions = match docs.get(&uri) {
+                        Some(src) if lints => lint_actions(&uri, src, &current_hints(shared, edit, docs, &uri), &body),
+                        _ => Vec::new(),
+                    };
+                    shared.send(&format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":[{}]}}", actions.join(",")))
+                };
+                if known {
+                    answer(&docs)?;
+                } else {
+                    // The program is to be linted first, which can take a second: what is asked meanwhile, as at
+                    // the next letter typed, does not wait for it. An editor gone away reads no answer.
+                    let docs = docs.clone();
+                    std::thread::Builder::new().name("strata-lsp-fixes".to_string()).spawn_scoped(scope, move || drop(answer(&docs)))?;
+                }
             }
             "textDocument/documentSymbol" => {
                 let uri = json_get_string(&body, "uri").unwrap_or_default();
@@ -298,7 +327,7 @@ fn serve_messages<R: BufRead, W: Write>(reader: &mut R, shared: &Shared<'_, W>, 
                 let uri = json_get_string(&body, "uri").unwrap_or_default();
                 let hints_json = docs
                     .get(&uri)
-                    .map(|src| build_inlay_hints(&uri, src, &docs))
+                    .map(|src| build_inlay_hints(&uri, src, &docs, shared.facts_of(&uri).as_deref()))
                     .unwrap_or_else(|| "[]".to_string());
                 let resp = format!(
                     "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}",
@@ -372,7 +401,7 @@ fn schedule<W: Write>(shared: &Shared<'_, W>, jobs: &mpsc::Sender<Job>, docs: &H
         && let Some(src) = docs.get(uri)
         && let Some(error) = parse_error(uri, src)
     {
-        shared.send(&publish(uri, &[diagnostic_entry(src, &error, 1)]))?;
+        shared.send(&publish(uri, &[diagnostic_entry(&Lines::of(src), &error, 1)]))?;
         broken = Some(uri.to_string());
     }
     // A checker that has stopped has no queue; nothing is lost by not checking.
@@ -380,17 +409,21 @@ fn schedule<W: Write>(shared: &Shared<'_, W>, jobs: &mpsc::Sender<Job>, docs: &H
     Ok(())
 }
 
-/// A document's lint hints: the checker's, if found since the last edit; else found now.
-fn current_hints<W: Write>(shared: &Shared<'_, W>, docs: &HashMap<String, String>, uri: &str) -> Vec<crate::lint::Hint> {
-    let edit = shared.edits.load(Ordering::SeqCst);
-    if let Some((at, hints)) = shared.hints.lock().unwrap_or_else(|e| e.into_inner()).get_mut(uri)
-        && *at == edit
-    {
-        return hints.clone();
+/// A document's lint hints as the edits up to `edit` left it: the checker's, if it found them already; else
+/// found now, by one thread at a time, so that a second question for them is answered by the first.
+fn current_hints<W: Write>(shared: &Shared<'_, W>, edit: u64, docs: &HashMap<String, String>, uri: &str) -> Vec<crate::lint::Hint> {
+    let _one = shared.linting.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(hints) = shared.found_at(edit, uri) {
+        return hints;
     }
     let (Some(src), Some(path)) = (docs.get(uri), buffer_path(uri)) else { return Vec::new() };
     let buffers = docs.iter().filter_map(|(u, s)| Some((buffer_path(u)?, s.as_str()))).collect();
-    crate::stack::with_room(|| crate::lint::lint_buffer(&path, src, buffers)).unwrap_or_default()
+    let hints = crate::stack::with_room(|| crate::lint::lint_buffer(&path, src, buffers)).unwrap_or_default();
+    let mut found = shared.hints.lock().unwrap_or_else(|e| e.into_inner());
+    if shared.edits.load(Ordering::SeqCst) == edit {
+        found.insert(uri.to_string(), (edit, hints.clone()));
+    }
+    hints
 }
 
 /// The checker's thread: wait for a pause in the edits, each newer one taking the place of the
@@ -410,8 +443,14 @@ fn check_documents<W: Write>(queue: mpsc::Receiver<Job>, shared: &Shared<'_, W>,
         job => job.ok(),
     };
     while let Some(mut job) = next() {
+        // A document's syntax error was shown in place of what its last check found, so it is checked
+        // again even where an undo makes it what it was (BUG 587); and so if the edit that broke it
+        // is overtaken here by the undo.
+        let mut unsay = |job: &Job| job.broken.as_ref().map(|uri| seen.remove(uri));
+        unsay(&job);
         while let Ok(newer) = queue.recv_timeout(PAUSE) {
             job = newer;
+            unsay(&job);
         }
         check_job(&job, shared, lints, &mut elsewhere, &mut seen);
     }
@@ -460,6 +499,8 @@ fn check_job<W: Write>(
     }
     let buffers: HashMap<_, _> = job.docs.iter().filter_map(|(u, s)| Some((buffer_path(u)?, s.as_str()))).collect();
     let open: HashMap<_, _> = job.docs.keys().filter_map(|u| Some((path_of(u)?, u.as_str()))).collect();
+    // A file opened since its errors were shown for another's sake shows its own: not to be wiped (BUG 588).
+    let shows_its_own = |uri: &str| path_of(uri).is_some_and(|path| open.contains_key(&path));
     let mut order: Vec<&String> = job.docs.keys().filter(|u| Some(*u) != job.first.as_ref()).collect();
     order.sort();
     if let Some(first) = job.first.as_ref().filter(|u| job.docs.contains_key(*u)) {
@@ -469,7 +510,7 @@ fn check_job<W: Write>(
     let closed: Vec<String> = elsewhere.keys().filter(|u| !job.docs.contains_key(*u)).cloned().collect();
     for uri in closed {
         for file in elsewhere.remove(&uri).unwrap_or_default() {
-            if !elsewhere.values().any(|v| v.contains(&file)) && shared.current(job.edit) {
+            if !shows_its_own(&file) && !elsewhere.values().any(|v| v.contains(&file)) && shared.current(job.edit) {
                 let _ = shared.send(&publish(&file, &[]));
             }
         }
@@ -484,7 +525,7 @@ fn check_job<W: Write>(
         let src = &job.docs[uri];
         // A document with no file (an untitled one) has only its syntax checked.
         let Some(path) = buffer_path(uri) else {
-            let entries: Vec<_> = parse_error(uri, src).iter().map(|e| diagnostic_entry(src, e, 1)).collect();
+            let entries: Vec<_> = parse_error(uri, src).iter().map(|e| diagnostic_entry(&Lines::of(src), e, 1)).collect();
             if shared.current(job.edit) {
                 let _ = shared.send(&publish(uri, &entries));
             }
@@ -506,6 +547,7 @@ fn check_job<W: Write>(
         // A failure of the compiler's own has been reported on standard error; the editor goes on.
         let Ok(checked) = checked else { continue };
         let here = identity_or_self(&path);
+        let lines = Lines::of(src);
         let mut entries = Vec::new();
         let mut hints = Vec::new();
         let mut others: std::collections::BTreeMap<std::path::PathBuf, Vec<String>> = Default::default();
@@ -525,11 +567,11 @@ fn check_job<W: Write>(
                 shared.facts.lock().unwrap_or_else(|e| e.into_inner()).insert(uri.clone(), Arc::new(found.facts));
                 for warning in &found.warnings {
                     if identity_or_self(std::path::Path::new(&warning.file_name)) == here {
-                        entries.push(diagnostic_entry(src, warning, 2));
+                        entries.push(diagnostic_entry(&lines, warning, 2));
                     }
                 }
                 if lints {
-                    entries.extend(found.hints.iter().map(|hint| hint_entry(src, hint)));
+                    entries.extend(found.hints.iter().map(|hint| hint_entry(&lines, hint)));
                     hints = found.hints;
                 }
             }
@@ -537,11 +579,11 @@ fn check_job<W: Write>(
                 for error in errors.iter() {
                     let file = identity_or_self(std::path::Path::new(&error.file_name));
                     if file == here || error.file_name.is_empty() {
-                        entries.push(diagnostic_entry(src, error, 1));
+                        entries.push(diagnostic_entry(&lines, error, 1));
                     } else if !open.contains_key(&file) {
                         // An open document shows its own errors; another file's are shown in it.
                         let text = std::fs::read_to_string(&file).unwrap_or_default();
-                        others.entry(file).or_default().push(diagnostic_entry(&text, error, 1));
+                        others.entry(file).or_default().push(diagnostic_entry(&Lines::of(&text), error, 1));
                     }
                 }
             }
@@ -556,7 +598,7 @@ fn check_job<W: Write>(
             messages.extend(others.iter().map(|(file, entries)| publish(&path_uri(file), entries)));
             elsewhere.insert(uri.clone(), others.keys().map(|file| path_uri(file)).collect());
         }
-        for old in before.iter().filter(|old| !elsewhere.values().any(|v| v.contains(old))) {
+        for old in before.iter().filter(|old| !shows_its_own(old) && !elsewhere.values().any(|v| v.contains(old))) {
             messages.push(publish(old, &[]));
         }
         if lints {
@@ -598,22 +640,22 @@ fn parse_error(uri: &str, src: &str) -> Option<crate::diag::Diagnostic> {
 }
 
 /// A diagnostic in `src` as the protocol has one: `severity` 1 an error, 2 a warning.
-fn diagnostic_entry(src: &str, diag: &crate::diag::Diagnostic, severity: u8) -> String {
+fn diagnostic_entry(lines: &Lines, diag: &crate::diag::Diagnostic, severity: u8) -> String {
     let line0 = diag.span.line().saturating_sub(1);
     let byte0 = diag.span.col().saturating_sub(1);
     let byte_end = byte0 + (diag.span.end().saturating_sub(diag.span.start())).max(1);
-    let col0 = utf16_col(src, line0, byte0);
-    let end_col = utf16_col(src, line0, byte_end).max(col0 + 1);
+    let col0 = lines.col(line0, byte0);
+    let end_col = lines.col(line0, byte_end).max(col0 + 1);
     format!(
         "{{\"range\":{{\"start\":{{\"line\":{line0},\"character\":{col0}}},\"end\":{{\"line\":{line0},\"character\":{end_col}}}}},\"severity\":{severity},\"source\":\"strata\",\"message\":\"{}\"}}",
         escape_json(&diag.message)
     )
 }
 
-fn hint_entry(src: &str, hint: &crate::lint::Hint) -> String {
+fn hint_entry(lines: &Lines, hint: &crate::lint::Hint) -> String {
     format!(
         "{{\"range\":{},\"severity\":4,\"source\":\"strata\",\"code\":\"{}\",\"message\":\"{}\"}}",
-        lint_range(src, hint.span.start(), hint.span.end()), hint.code, escape_json(hint.message)
+        lines.range(hint.span.start(), hint.span.end()), hint.code, escape_json(hint.message)
     )
 }
 
@@ -625,22 +667,49 @@ fn publish(uri: &str, entries: &[String]) -> String {
     )
 }
 
-/// The text of line `line`, counting from zero, without its line end.
-fn line_text(src: &str, line: usize) -> &str {
-    let text = src.split('\n').nth(line).unwrap_or("");
-    text.strip_suffix('\r').unwrap_or(text)
+/// A text and where its lines start: a place in it is asked for many times in one answer, and counting the
+/// lines before each would take the square of a long file's length.
+struct Lines<'s> {
+    src: &'s str,
+    starts: Vec<usize>,
 }
 
-/// The editor counts a column in UTF-16 code units; the compiler counts bytes. This is the
-/// editor's column for a byte column on `line`. On a line of plain ASCII the two are equal.
-fn utf16_col(src: &str, line: usize, byte_col: usize) -> usize {
-    let text = line_text(src, line);
-    let mut at = byte_col.min(text.len());
-    while !text.is_char_boundary(at) {
-        at -= 1;
+impl<'s> Lines<'s> {
+    fn of(src: &'s str) -> Self {
+        let starts = std::iter::once(0).chain(src.bytes().enumerate().filter(|&(_, b)| b == b'\n').map(|(at, _)| at + 1)).collect();
+        Lines { src, starts }
     }
-    // A column past the end of the line stays as far past it.
-    text[..at].encode_utf16().count() + byte_col.saturating_sub(text.len())
+
+    /// The text of line `line`, counting from zero, without its line end.
+    fn text(&self, line: usize) -> &'s str {
+        let Some(&start) = self.starts.get(line) else { return "" };
+        let text = &self.src[start..self.starts.get(line + 1).map_or(self.src.len(), |next| next - 1)];
+        text.strip_suffix('\r').unwrap_or(text)
+    }
+
+    /// The editor counts a column in UTF-16 code units; the compiler counts bytes. This is the
+    /// editor's column for a byte column on `line`. On a line of plain ASCII the two are equal.
+    fn col(&self, line: usize, byte_col: usize) -> usize {
+        let text = self.text(line);
+        let mut at = byte_col.min(text.len());
+        while !text.is_char_boundary(at) {
+            at -= 1;
+        }
+        // A column past the end of the line stays as far past it.
+        text[..at].encode_utf16().count() + byte_col.saturating_sub(text.len())
+    }
+
+    /// The editor's line and column, both from zero, for byte offset `at`.
+    fn at(&self, at: usize) -> (usize, usize) {
+        let at = at.min(self.src.len());
+        let line = self.starts.partition_point(|&start| start <= at) - 1;
+        (line, self.col(line, at - self.starts[line]))
+    }
+
+    fn range(&self, start: usize, end: usize) -> String {
+        let ((l1, c1), (l2, c2)) = (self.at(start), self.at(end));
+        format!("{{\"start\":{{\"line\":{l1},\"character\":{c1}}},\"end\":{{\"line\":{l2},\"character\":{c2}}}}}")
+    }
 }
 
 /// The other way: the byte column in `text`, one line, for a column the editor sent. A
@@ -659,8 +728,8 @@ fn byte_col(text: &str, utf16_col: usize) -> usize {
 /// Where the declared name in `span` starts, as the editor counts. The span begins at the
 /// declaration's first word (`fn`, `up`, `type`); the name is the first whole word after
 /// that equal to `name`. Falls back to the span's start.
-fn name_start(src: &str, span: crate::diag::Span, name: &str) -> (usize, usize) {
-    let decl = src.get(span.start()..span.end().min(src.len())).unwrap_or("");
+fn name_start(lines: &Lines, span: crate::diag::Span, name: &str) -> (usize, usize) {
+    let decl = lines.src.get(span.start()..span.end().min(lines.src.len())).unwrap_or("");
     let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     let mut from = 0;
     while let Some(rel) = decl.get(from..).and_then(|rest| rest.find(name)) {
@@ -671,44 +740,17 @@ fn name_start(src: &str, span: crate::diag::Span, name: &str) -> (usize, usize) 
         // In `extern "gfx.dll" fn gfx()` the name is not the DLL's.
         let in_text = decl[..at].bytes().filter(|&b| b == b'"').count() % 2 == 1;
         if before_ok && after_ok && !in_text && !name.is_empty() {
-            return byte_position(src, span.start() + at);
+            return lines.at(span.start() + at);
         }
         from = at + name.len().max(1);
     }
-    span_start(src, span)
-}
-
-/// The editor's line and column for byte offset `at` of `src`.
-fn byte_position(src: &str, at: usize) -> (usize, usize) {
-    let before = &src[..at.min(src.len())];
-    let line = before.bytes().filter(|&b| b == b'\n').count();
-    let line_start = before.rfind('\n').map(|i| i + 1).unwrap_or(0);
-    (line, utf16_col(src, line, at - line_start))
-}
-
-/// Where a span starts, as the editor counts: line and column, both from zero.
-fn span_start(src: &str, span: crate::diag::Span) -> (usize, usize) {
-    let line = span.line().saturating_sub(1);
-    (line, utf16_col(src, line, span.col().saturating_sub(1)))
+    lines.at(span.start())
 }
 
 /// A string literal's text for display. It is held as bytes, one to a `char`.
 fn literal_text(s: &str) -> String {
     let bytes: Vec<u8> = s.chars().map(|c| c as u32 as u8).collect();
     String::from_utf8_lossy(&bytes).into_owned()
-}
-
-fn lint_position(src: &str, byte: usize) -> (usize, usize) {
-    let before = &src[..byte];
-    let line = before.bytes().filter(|&b| b == b'\n').count();
-    let tail = before.rsplit('\n').next().unwrap_or("");
-    (line, tail.encode_utf16().count())
-}
-
-fn lint_range(src: &str, start: usize, end: usize) -> String {
-    let (l1, c1) = lint_position(src, start);
-    let (l2, c2) = lint_position(src, end);
-    format!("{{\"start\":{{\"line\":{l1},\"character\":{c1}}},\"end\":{{\"line\":{l2},\"character\":{c2}}}}}")
 }
 
 // Select a direct object member; code action contexts may contain unrelated nested ranges.
@@ -756,13 +798,14 @@ fn lint_actions(uri: &str, src: &str, hints: &[crate::lint::Hint], request: &str
         Some((position(object_member(range, "start")?)?, position(object_member(range, "end")?)?))
     };
     let Some((start, end)) = selection() else { return Vec::new() };
+    let lines = Lines::of(src);
     hints.iter().filter(|hint| !hint.edits.is_empty()).filter(|hint| {
-        let a = lint_position(src, hint.span.start());
-        let b = lint_position(src, hint.span.end());
+        let a = lines.at(hint.span.start());
+        let b = lines.at(hint.span.end());
         if start == end { a <= start && start <= b } else { start < b && a < end }
     }).map(|hint| {
         let edits: Vec<_> = hint.edits.iter().map(|(range, text)| format!(
-            "{{\"range\":{},\"newText\":\"{}\"}}", lint_range(src, range.start, range.end), escape_json(text)
+            "{{\"range\":{},\"newText\":\"{}\"}}", lines.range(range.start, range.end), escape_json(text)
         )).collect();
         format!("{{\"title\":\"{}\",\"kind\":\"quickfix\",\"edit\":{{\"changes\":{{\"{}\":[{}]}}}}}}",
             escape_json(hint.fix), escape_json(uri), edits.join(","))
@@ -777,6 +820,7 @@ fn build_document_symbols(uri: &str, src: &str) -> String {
         return "[]".to_string();
     };
 
+    let lines = Lines::of(src);
     let mut entries = Vec::new();
     for item in &ast.items {
         // LSP SymbolKind: 12=Function, 23=Struct, 10=Enum, 14=Constant, 13=Variable, 2=Module
@@ -799,13 +843,13 @@ fn build_document_symbols(uri: &str, src: &str) -> String {
             }
         };
         // The range is the whole declaration; the selection range is its name.
-        let (line0, col0) = span_start(src, item.span);
-        let (end_line, end_col) = byte_position(src, item.span.end());
+        let (line0, col0) = lines.at(item.span.start());
+        let (end_line, end_col) = lines.at(item.span.end());
         let range = format!(
             "{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}}",
             line0, col0, end_line, end_col.max(col0 * usize::from(end_line == line0))
         );
-        let (name_line, name_col) = name_start(src, item.span, &name);
+        let (name_line, name_col) = name_start(&lines, item.span, &name);
         let selection = format!(
             "{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}}",
             name_line,
@@ -831,17 +875,12 @@ fn build_document_symbols(uri: &str, src: &str) -> String {
         outline.extend(symbols.by_ref().take(group.members.start - next_item));
         let children: Vec<_> = symbols.by_ref().take(group.members.len()).collect();
         next_item = group.members.end;
-        let text = &src[group.span.start()..group.span.end()];
-        let (start_line, start_col) = span_start(src, group.span);
-        let end_line = start_line + text.bytes().filter(|&b| b == b'\n').count();
-        let end_col = match text.rsplit_once('\n') {
-            Some((_, last)) => last.encode_utf16().count(),
-            None => start_col + text.encode_utf16().count(),
-        };
+        let (start_line, start_col) = lines.at(group.span.start());
+        let (end_line, end_col) = lines.at(group.span.end());
         let position = |line, col| format!("{{\"line\":{line},\"character\":{col}}}");
         let start = position(start_line, start_col);
         let end = position(end_line, end_col);
-        let (name_line, name_col) = span_start(src, group.name_span);
+        let (name_line, name_col) = lines.at(group.name_span.start());
         let name_start = position(name_line, name_col);
         let name_end = position(name_line, name_col + group.name.len());
         outline.push(format!(
@@ -964,7 +1003,8 @@ fn json_get_string(json: &str, key: &str) -> Option<String> {
                         }
                         out.push(char::from_u32(code).unwrap_or('\u{fffd}'));
                     }
-                    other => out.push(other as char),
+                    // No other escape is JSON.
+                    _ => return None,
                 }
             } else {
                 // Advance full UTF-8 char
@@ -1051,13 +1091,17 @@ fn ident_at_position(src: &str, line: usize, character: usize) -> Option<String>
 fn item_signature(item: &crate::ast::Item) -> Option<(String, String)> {
     let vis = if matches!(item.vis, crate::ast::Visibility::Up) { "up " } else { "" };
     let params_of = |params: &[crate::ast::Param]| params.iter().map(|p| format!("{}: {}", p.name, format_type_expr(&p.ty))).collect::<Vec<_>>().join(", ");
+    let type_param = |tp: &crate::ast::TypeParam| match tp.bounds.is_empty() {
+        true => tp.name.clone(),
+        false => format!("{}: {}", tp.name, tp.bounds.iter().map(format_type_expr).collect::<Vec<_>>().join(" + ")),
+    };
     let ret_of = |ret: &Option<crate::ast::TypeExpr>| ret.as_ref().map(|r| format!(" -> {}", format_type_expr(r))).unwrap_or_default();
     match &item.kind {
         ItemKind::FnDef { name, type_params, params, ret, .. } => {
             let tps = if type_params.is_empty() {
                 String::new()
             } else {
-                format!("[{}]", type_params.iter().map(|tp| tp.name.clone()).collect::<Vec<_>>().join(", "))
+                format!("[{}]", type_params.iter().map(type_param).collect::<Vec<_>>().join(", "))
             };
             Some((name.clone(), format!("{vis}fn {name}{tps}({}){}", params_of(params), ret_of(ret))))
         }
@@ -1106,7 +1150,8 @@ impl Decl {
 }
 
 /// The declaration of `name` in the module whose text is `src`: an item of that name, or
-/// for `Type.member` a method declared `fn Type.member` or a field of the record `Type`.
+/// for `Type.member` a method declared `fn Type.member`, a field of the record `Type` or a
+/// variant of the choice `Type`.
 fn decl_in(uri: &str, src: &str, name: &str, require_up: bool) -> Option<Decl> {
     let last = name.rsplit('.').next().unwrap_or(name);
     if last.is_empty() || !src.contains(last) {
@@ -1122,7 +1167,7 @@ fn decl_in(uri: &str, src: &str, name: &str, require_up: bool) -> Option<Decl> {
             && !hidden
         {
             // The name as written, and of `Type.member` its last part.
-            let (line, col) = name_start(src, item.span, name);
+            let (line, col) = name_start(&Lines::of(src), item.span, name);
             let col = col + name.encode_utf16().count() - last.encode_utf16().count();
             return Some(Decl { uri: uri.to_string(), place: (line, col, col + width), sig });
         }
@@ -1130,8 +1175,17 @@ fn decl_in(uri: &str, src: &str, name: &str, require_up: bool) -> Option<Decl> {
             && ty == owner
             && let Some(field) = fields.iter().find(|f| f.name == member)
         {
-            let (line, col) = name_start(src, field.span, member);
+            let (line, col) = name_start(&Lines::of(src), field.span, member);
             return Some(Decl { uri: uri.to_string(), place: (line, col, col + width), sig: format!("{member}: {}", format_type_expr(&field.ty)) });
+        }
+        if let (Some((owner, member)), ItemKind::TypeDef { name: ty, body: TypeDefBody::Union(variants, _), .. }) = (name.rsplit_once('.'), &item.kind)
+            && ty == owner
+            && let Some(variant) = variants.iter().find(|v| v.name == member)
+        {
+            let (line, col) = name_start(&Lines::of(src), variant.span, member);
+            let carried = variant.payload.iter().map(format_type_expr).collect::<Vec<_>>().join(", ");
+            let carried = if carried.is_empty() { carried } else { format!("({carried})") };
+            return Some(Decl { uri: uri.to_string(), place: (line, col, col + width), sig: format!("{owner}.{member}{carried}") });
         }
     }
     None
@@ -1168,12 +1222,17 @@ fn decl_among(name: &str, docs: &HashMap<String, String>, files: &[std::path::Pa
 /// nearest one written the same.
 fn kind_of<'f>(facts: &'f crate::lint::Facts, src: &str, start: usize, end: usize) -> Option<&'f crate::lint::Kind> {
     let text = src.get(start..end).filter(|t| !t.is_empty())?;
-    let found = if facts.src == src {
-        facts.exprs.iter().find(|e| e.0 == start && e.1 == end)
-    } else {
-        let line = src[..start].bytes().filter(|&b| b == b'\n').count();
-        facts.exprs.iter().filter(|e| facts.src.get(e.0..e.1) == Some(text)).min_by_key(|e| facts.line_of(e.0).abs_diff(line))
-    };
+    if facts.src == src {
+        return kind_at(facts, start, end);
+    }
+    let line = src[..start].bytes().filter(|&b| b == b'\n').count();
+    let found = facts.exprs.iter().filter(|e| facts.src.get(e.0..e.1) == Some(text)).min_by_key(|e| facts.line_of(e.0).abs_diff(line));
+    found.map(|e| &facts.kinds[e.2])
+}
+
+/// The same, of the text the facts are of.
+fn kind_at(facts: &crate::lint::Facts, start: usize, end: usize) -> Option<&crate::lint::Kind> {
+    let found = facts.exprs[facts.exprs.partition_point(|e| e.0 < start)..].iter().take_while(|e| e.0 == start).find(|e| e.1 == end);
     found.map(|e| &facts.kinds[e.2])
 }
 
@@ -1220,6 +1279,7 @@ fn chain_at(src: &str, line: usize, character: usize) -> Option<(usize, usize, u
 }
 
 /// What the name at the cursor is: where it is declared, and what an editor shows for it.
+#[derive(Default)]
 struct Answer {
     decl: Option<(String, Place)>,
     hover: Option<String>,
@@ -1230,56 +1290,68 @@ struct Answer {
 /// receiver's type, or its receiver's module; any other name by its declaration in this
 /// document, an open one, or a file of the program.
 fn answer_at(uri: &str, src: &str, line: usize, character: usize, docs: &HashMap<String, String>, facts: Option<&crate::lint::Facts>) -> Option<Answer> {
+    use crate::lexer::TokenKind as K;
     use crate::names::Name;
     let (chain, start, end) = chain_at(src, line, character)?;
     let name = &src[start..end];
     let tokens = Lexer::new(src, 0, uri).tokenize().ok()?;
     let index = tokens.iter().position(|t| crate::names::word(t).is_some_and(|(_, from)| t.span.start() + from == start))?;
     let names = crate::names::resolve(&tokens);
+    let look = Lookup::new(uri, src, docs, facts);
     let typed = |from: usize, to: usize| facts.and_then(|f| kind_of(f, src, from, to));
     let files: &[std::path::PathBuf] = facts.map(|f| f.files.as_slice()).unwrap_or(&[]);
     let of_decl = |d: Decl| Answer { decl: Some((d.uri, d.place)), hover: Some(d.sig) };
+    // In the path of a `use`: the item it ends in, and nothing of a folder or a module, whatever here has
+    // that name.
+    let word = |i: usize| matches!(tokens[i].kind, K::Ident(_));
+    let mut first = index;
+    while first >= 2 && matches!(tokens[first - 1].kind, K::Dot) && word(first - 2) {
+        first -= 2;
+    }
+    if first > 0 && matches!(tokens[first - 1].kind, K::Use) {
+        let parts: Vec<String> = src[chain..end].split('.').map(str::to_string).collect();
+        let last = !matches!(tokens.get(index + 1).map(|t| &t.kind), Some(K::Dot));
+        let importer = buffer_path(uri);
+        let item = last && parts.len() >= 2 && module_document(importer.as_deref(), &parts, docs).is_none();
+        let module = if item { module_document(importer.as_deref(), &parts[..parts.len() - 1], docs) } else { None };
+        return Some(module.and_then(|(module_uri, module_src)| decl_in(&module_uri, &module_src, name, true)).map(of_decl).unwrap_or_default());
+    }
     match names.get(index).copied().flatten() {
         Some(Name::Local(decl)) => {
             // Its type where it is used; at its declaration, the type its uses have.
             let kind = typed(start, end).or_else(|| {
                 (0..tokens.len()).filter(|&j| names[j] == Some(Name::Local(decl)) && j != decl).find_map(|j| typed(tokens[j].span.start(), tokens[j].span.end()))
             });
-            Some(Answer { decl: Some((uri.to_string(), place_of(src, &tokens[decl], name.encode_utf16().count()))), hover: kind.map(|k| format!("{name}: {}", k.text)) })
+            Some(Answer { decl: Some((uri.to_string(), place_of(&Lines::of(src), &tokens[decl], name.encode_utf16().count()))), hover: kind.map(|k| format!("{name}: {}", k.text)) })
         }
         Some(Name::Member) if chain < start => {
-            let receiver = &src[chain..start - 1];
-            // `io.println`: an item of the module the receiver names.
-            let receiver_token = tokens.iter().position(|t| t.span.start() == chain);
-            let is_local = receiver_token.is_some_and(|j| matches!(names[j], Some(Name::Local(_))));
-            if !receiver.contains('.')
-                && !is_local
-                && let Some(parts) = use_of_alias(&tokens, receiver)
-                && let Some((module_uri, module_src)) = module_document(buffer_path(uri).as_deref(), &parts, docs)
-            {
-                return decl_in(&module_uri, &module_src, name, true).map(of_decl);
+            // `v.push`, `p.x`, `io.println`, `Type.make`, `lib.Type.make`, `Color.Red`.
+            let whole = || typed(chain, end).map(|k| format!("{}: {}", &src[chain..end], k.text));
+            if let Ok(found) = look.member(chain, start - 1, name) {
+                let field = match look.path_at(chain, start - 1) {
+                    None => typed(chain, start - 1).and_then(|kind| kind.fields.iter().find(|(f, _)| f == name)).map(|(f, ty)| format!("{f}: {ty}")),
+                    Some(_) => None,
+                };
+                let decl = found.and_then(|(module, item, _)| decl_in(&module.uri, &module.src, &item, false));
+                let hover = field.or_else(|| decl.as_ref().map(|d| d.sig.clone())).or_else(whole);
+                return Some(Answer { decl: decl.map(|d| (d.uri, d.place)), hover });
             }
-            // `v.push`, `p.x`: a method or a field of what the receiver is.
-            let kind = typed(chain, start - 1);
-            let whole = typed(chain, end).map(|k| format!("{}: {}", &src[chain..end], k.text));
-            if let Some(kind) = kind {
-                let field = kind.fields.iter().find(|(f, _)| f == name).map(|(f, ty)| format!("{f}: {ty}"));
-                let decl = kind.record.as_ref().and_then(|record| decl_among(&format!("{record}.{name}"), docs, files, false));
-                if field.is_some() || decl.is_some() {
-                    let hover = field.or_else(|| decl.as_ref().map(|d| d.sig.clone()));
-                    return Some(Answer { decl: decl.map(|d| (d.uri, d.place)), hover });
-                }
-            }
-            // `Type.make`, `lib.Type.make`: a function of the type the receiver names.
-            let owner = receiver.rsplit('.').next().unwrap_or(receiver);
+            // The receiver is of a type not known yet: by its name, in case that is one.
+            let owner = src[chain..start - 1].rsplit('.').next().unwrap_or_default();
             if let Some(found) = decl_among(&format!("{owner}.{name}"), docs, files, false) {
                 return Some(of_decl(found));
             }
-            whole.map(|hover| Answer { decl: None, hover: Some(hover) })
+            whole().map(|hover| Answer { decl: None, hover: Some(hover) })
         }
         _ => {
             if let Some(found) = decl_in(uri, src, name, false) {
                 return Some(of_decl(found));
+            }
+            // An item brought in by itself (`use a.b.item`), perhaps under another name.
+            match look.named_in(&look.here, name, false) {
+                Some(At::Item(module, item)) => return Some(decl_in(&module.uri, &module.src, &item, false).map(of_decl).unwrap_or_default()),
+                Some(At::Module(_)) => return Some(Answer::default()),
+                None => {}
             }
             let others: HashMap<String, String> = docs.iter().filter(|(u, _)| u.as_str() != uri).map(|(u, s)| (u.clone(), s.clone())).collect();
             if let Some(found) = decl_among(name, &others, files, true) {
@@ -1291,8 +1363,8 @@ fn answer_at(uri: &str, src: &str, line: usize, character: usize, docs: &HashMap
 }
 
 fn build_hover(uri: &str, src: &str, line: usize, character: usize, docs: &HashMap<String, String>, facts: Option<&crate::lint::Facts>) -> Option<String> {
-    let text = match answer_at(uri, src, line, character, docs, facts).and_then(|a| a.hover) {
-        Some(text) => text,
+    let text = match answer_at(uri, src, line, character, docs, facts) {
+        Some(answer) => answer.hover?,
         None => {
             // No tokens to go by (the text does not lex): an item of this document by its name.
             let ident = ident_at_position(src, line, character)?;
@@ -1321,7 +1393,7 @@ fn find_item_definition(uri: &str, src: &str, ident: &str, require_up: bool) -> 
             _ => false,
         };
         if matched {
-            let (line0, col0) = name_start(src, item.span, ident);
+            let (line0, col0) = name_start(&Lines::of(src), item.span, ident);
             let end_col = col0 + ident.encode_utf16().count().max(1);
             return Some(format!(
                 "{{\"uri\":\"{}\",\"range\":{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}}}}",
@@ -1344,8 +1416,9 @@ fn build_definition(
     docs: &HashMap<String, String>,
     facts: Option<&crate::lint::Facts>,
 ) -> Option<String> {
-    if let Some((decl_uri, place)) = answer_at(uri, src, line, character, docs, facts).and_then(|a| a.decl) {
-        return Some(Decl { uri: decl_uri, place, sig: String::new() }.location());
+    match answer_at(uri, src, line, character, docs, facts) {
+        Some(answer) => return answer.decl.map(|(uri, place)| Decl { uri, place, sig: String::new() }.location()),
+        None => {}
     }
     let ident = ident_at_position(src, line, character)?;
     if let Some(loc) = find_item_definition(uri, src, &ident, false) {
@@ -1377,6 +1450,7 @@ fn prefix_at_position(src: &str, line: usize, character: usize) -> (String, bool
     (target_line[start..col].to_string(), after_dot)
 }
 
+/// Offer what the module `src` declares, and give whether it could be read.
 fn collect_ast_completions(
     uri: &str,
     src: &str,
@@ -1385,12 +1459,12 @@ fn collect_ast_completions(
     prefix: &str,
     seen: &mut crate::quick::HashSet<String>,
     out: &mut Vec<String>,
-) {
+) -> bool {
     let Ok(tokens) = Lexer::new(src, 0, uri).tokenize() else {
-        return;
+        return false;
     };
     let Ok(ast) = Parser::new(tokens, uri).parse_module() else {
-        return;
+        return false;
     };
     for item in &ast.items {
         if require_up && !matches!(item.vis, crate::ast::Visibility::Up) {
@@ -1452,6 +1526,7 @@ fn collect_ast_completions(
                 ));
             }
     }
+    true
 }
 
 /// What can follow the `.` at the cursor, when what is before it is known (BUG 352): the
@@ -1467,68 +1542,90 @@ fn member_completions(
     facts: Option<&crate::lint::Facts>,
 ) -> Option<Vec<String>> {
     let bytes = src.as_bytes();
-    let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     let dot = offset_at_position(src, line, character).checked_sub(prefix.len() + 1)?;
     if bytes.get(dot) != Some(&b'.') {
         return None;
     }
     let chain = chain_start(bytes, dot);
-    let receiver = src.get(chain..dot).filter(|r| !r.is_empty() && !r.starts_with('.') && !r.as_bytes()[0].is_ascii_digit())?;
+    src.get(chain..dot).filter(|r| !r.is_empty() && !r.starts_with('.') && !r.as_bytes()[0].is_ascii_digit())?;
+    let look = Lookup::new(uri, src, docs, facts);
     let mut seen = crate::quick::HashSet::default();
     let mut items = Vec::new();
-    // A module's alias, unless a local of that name hides it. The text being typed may not
-    // lex whole; what does is enough to find the `use`.
-    if !receiver.contains('.')
-        && let Ok(tokens) = Lexer::new(src, 0, uri).tokenize()
-        && let Some(parts) = use_of_alias(&tokens, receiver)
-        && facts.and_then(|f| kind_of(f, src, chain, dot)).is_none()
-        && let Some((module_uri, module_src)) = module_document(buffer_path(uri).as_deref(), &parts, docs)
-    {
-        collect_ast_completions(&module_uri, &module_src, true, false, prefix, &mut seen, &mut items);
-        // A method is reached through its type, not the module.
-        items.retain(|item| !item.split("\"label\":\"").nth(1).and_then(|rest| rest.split('"').next()).is_some_and(|label| label.contains('.')));
-        return Some(items);
-    }
-    let facts = facts?;
-    let kind = kind_of(facts, src, chain, dot)?;
-    for (field, ty) in &kind.fields {
-        if field.starts_with(prefix) && seen.insert(field.clone()) {
-            items.push(format!("{{\"label\":\"{}\",\"kind\":5,\"detail\":\"{}\"}}", escape_json(field), escape_json(ty)));
+    let mut offer = |label: &str, kind: u8, detail: &str| {
+        if label.starts_with(prefix) && seen.insert(label.to_string()) {
+            items.push(completion(label, kind, detail));
         }
-    }
-    if let Some(record) = &kind.record {
-        // Its methods, wherever in the program they are declared: `fn Record.name`.
-        let lead = format!("fn {record}.");
-        let mut scan = |text: &str| {
-            let mut from = 0;
-            while let Some(rel) = text[from..].find(&lead) {
-                let at = from + rel + lead.len();
-                let len = text[at..].bytes().take_while(|&b| is_id(b)).count();
-                let method = &text[at..at + len];
-                let whole = from + rel == 0 || !is_id(text.as_bytes()[from + rel - 1]);
-                if whole && !method.is_empty() && method.starts_with(prefix) && seen.insert(method.to_string()) {
-                    items.push(format!("{{\"label\":\"{}\",\"kind\":2,\"detail\":\"method of {}\"}}", escape_json(method), escape_json(record)));
-                }
-                from = at;
-            }
-        };
-        let mut open = Vec::new();
-        let mut uris: Vec<&String> = docs.keys().collect();
-        uris.sort();
-        for doc_uri in uris {
-            scan(&docs[doc_uri]);
-            open.extend(buffer_path(doc_uri).map(|p| identity_or_self(&p)));
-        }
-        for file in &facts.files {
-            let file = identity_or_self(file);
-            if !open.contains(&file)
-                && let Ok(text) = std::fs::read_to_string(&file)
+    };
+    // A function of the type `ty` of `module`, by its own name; of a value, one that takes it.
+    let functions = |module: &lookup::Module, ty: &str, value: bool, offer: &mut dyn FnMut(&str, u8, &str)| {
+        for f in &module.functions {
+            let first = || f.params.first().and_then(|p| p.split_once(": ")).map(|(_, of)| of.trim_start_matches(['*', '^']));
+            if let Some((owner, name)) = f.name.split_once('.')
+                && owner == ty
+                && look.sees(module, f.up)
+                && (!value || first().is_some_and(|of| of.split('[').next() == Some(ty)))
             {
-                scan(&text);
+                offer(name, 2, &format!("method of {ty}"));
             }
         }
+    };
+    match look.path_at(chain, dot) {
+        Some(At::Module(module)) => {
+            for u in module.uses.iter().filter(|u| u.up) {
+                offer_use(&look, &module, u, &mut offer);
+            }
+            collect_ast_completions(&module.uri, &module.src, true, false, prefix, &mut seen, &mut items);
+            // A method is reached through its type, not the module.
+            items.retain(|item| !item.split("\"label\":\"").nth(1).and_then(|rest| rest.split('"').next()).is_some_and(|label| label.contains('.')));
+            return Some(items);
+        }
+        Some(At::Item(module, ty)) if look.is_type(&module, &ty) => {
+            // While a line is being typed its text does not parse: as it was when it last did.
+            let text = facts.filter(|_| module.uri == uri).map_or(module.src.as_str(), |f| f.src.as_str());
+            if let Ok(tokens) = Lexer::new(text, 0, uri).tokenize()
+                && let Ok(ast) = Parser::new(tokens, uri).parse_module()
+            {
+                for item in &ast.items {
+                    if let ItemKind::TypeDef { name, body: TypeDefBody::Union(variants, _), .. } = &item.kind
+                        && *name == ty
+                    {
+                        variants.iter().for_each(|v| offer(&v.name, 20, &format!("variant of {ty}")));
+                    }
+                }
+            }
+            functions(&module, &ty, false, &mut offer);
+            return Some(items);
+        }
+        _ => {}
+    }
+    let kind = look.kind(chain, dot)?;
+    kind.fields.iter().for_each(|(field, ty)| offer(field, 5, ty));
+    if let Some((module, record)) = look.type_of(kind) {
+        functions(&module, &record, true, &mut offer);
     }
     (!items.is_empty() || kind.record.is_some()).then_some(items)
+}
+
+fn completion(label: &str, kind: u8, detail: &str) -> String {
+    format!("{{\"label\":\"{}\",\"kind\":{kind},\"detail\":\"{}\"}}", escape_json(label), escape_json(detail))
+}
+
+/// Offer the name `u`, a `use` of `from`, gives: a module's, or an item's.
+fn offer_use(look: &Lookup, from: &std::rc::Rc<lookup::Module>, u: &lookup::Use, offer: &mut dyn FnMut(&str, u8, &str)) {
+    match look.named_in(from, &u.given, false) {
+        Some(At::Item(module, item)) => {
+            let sig = decl_in(&module.uri, &module.src, &item, false).map(|d| d.sig).unwrap_or_default();
+            let sig = sig.trim_start_matches("up ");
+            let kind = match sig.split(' ').next() {
+                Some("type") => 22,
+                Some("let") => 21,
+                Some("var") => 6,
+                _ => 3,
+            };
+            offer(&u.given, kind, sig);
+        }
+        _ => offer(&u.given, 9, &format!("module {}", u.parts.join("."))),
+    }
 }
 
 fn build_completions(
@@ -1545,8 +1642,27 @@ fn build_completions(
     if after_dot && let Some(found) = member_completions(uri, src, line, character, &prefix, docs, facts) {
         return format!("[{}]", found.join(","));
     }
+    if !after_dot {
+        let mut offer = |label: &str, kind: u8, detail: &str| {
+            if label.starts_with(&prefix) && seen.insert(label.to_string()) {
+                items.push(completion(label, kind, detail));
+            }
+        };
+        let look = Lookup::new(uri, src, docs, facts);
+        for name in lookup::locals_at_end(uri, &src[..offset_at_position(src, line, character) - prefix.len()]) {
+            offer(&name, 6, "local");
+        }
+        for u in &look.here.uses {
+            offer_use(&look, &look.here, u, &mut offer);
+        }
+    }
 
-    collect_ast_completions(uri, src, false, after_dot, &prefix, &mut seen, &mut items);
+    // While a line is being typed its text does not parse: this module as it was when it last did.
+    if !collect_ast_completions(uri, src, false, after_dot, &prefix, &mut seen, &mut items)
+        && let Some(facts) = facts
+    {
+        collect_ast_completions(uri, &facts.src, false, after_dot, &prefix, &mut seen, &mut items);
+    }
 
     let mut other_uris: Vec<&String> = docs.keys().filter(|u| u.as_str() != uri).collect();
     other_uris.sort();
@@ -1595,54 +1711,76 @@ struct Found {
     /// Whether the name is declared in the cursor's own document, as an item of its module.
     declared_here: bool,
     places: Vec<(String, Vec<Place>)>,
-    /// Where a pattern binds a name by naming a field alone (`P { x, &y }`): what of the text a
-    /// new name takes the place of, and what goes before it (`x: `, `y: &`).
-    short: Vec<(Place, Place, String)>,
+    /// Where a field is named alone and the name is this one, in a pattern (`P { x, &y }`) or in a record
+    /// made (`P { x }`): the document, the name, what of the text a new name takes the place of, and
+    /// what goes before it (`x: `, `y: &`).
+    short: Vec<(String, Place, Place, String)>,
 }
 
-fn place_of(src: &str, tok: &crate::lexer::Token, len: usize) -> Place {
-    let (line0, col0) = span_start(src, tok.span);
+/// Those of `Found::short` in one document: of the tokens at `short`, the ones `wanted`.
+fn short_places(uri: &str, lines: &Lines, tokens: &[crate::lexer::Token], short: &[usize], name: &str, wanted: impl Fn(usize) -> bool) -> Vec<(String, Place, Place, String)> {
+    let mut out = Vec::new();
+    for &i in short.iter().filter(|&&i| wanted(i)) {
+        let place = place_of(lines, &tokens[i], name.len());
+        let view = i > 0 && matches!(tokens[i - 1].kind, crate::lexer::TokenKind::Amp);
+        let from = if view { place_of(lines, &tokens[i - 1], 1) } else { place };
+        out.push((uri.to_string(), place, (from.0, from.1, place.2), format!("{name}: {}", if view { "&" } else { "" })));
+    }
+    out
+}
+
+fn place_of(lines: &Lines, tok: &crate::lexer::Token, len: usize) -> Place {
+    let (line0, col0) = lines.at(tok.span.start());
     let col0 = col0 + crate::names::word(tok).map_or(0, |(_, from)| from);
     (line0, col0, col0 + len)
 }
 
-/// Where each folder's files take library code from, asked once for one answer.
+/// Where a file's imports are looked for, asked once for each folder in one answer.
 #[derive(Default)]
-struct Kits(std::cell::RefCell<HashMap<std::path::PathBuf, Option<crate::locate::Libraries>>>);
+struct Kits(std::cell::RefCell<HashMap<std::path::PathBuf, (Option<crate::locate::Libraries>, Option<std::path::PathBuf>)>>);
 
 impl Kits {
-    /// The file a build reads for `use parts` in the file at `importer`, where it names library code.
-    fn file_of(&self, importer: Option<&std::path::Path>, parts: &[&str]) -> Option<std::path::PathBuf> {
-        if parts.len() < 2 || !matches!(parts[0], "std" | "kit") {
-            return None;
-        }
-        let folder = importer.and_then(|path| path.parent()).unwrap_or(std::path::Path::new(""));
+    /// The places a build looks for the module `parts`, imported by the file at `importer`, in the
+    /// order it does: a library's module; or beside the importer, then from the project's import
+    /// root. And whether those are all: in no project, the root is the folder of whatever program
+    /// uses the file, which is not known here.
+    fn places(&self, importer: Option<&std::path::Path>, parts: &[&str]) -> (Vec<std::path::PathBuf>, bool) {
+        let folder = importer.and_then(|path| path.parent());
         let mut known = self.0.borrow_mut();
-        let libraries = known.entry(folder.to_path_buf()).or_insert_with(|| {
+        let (libraries, root) = known.entry(folder.unwrap_or(std::path::Path::new("")).to_path_buf()).or_insert_with(|| {
             let own = importer.and_then(|path| crate::project::libraries_for(path).ok().flatten());
-            own.or_else(crate::locate::Libraries::find)
+            (own.or_else(crate::locate::Libraries::find), importer.and_then(crate::project::import_root_for))
         });
-        libraries.as_ref()?.file_of(parts)
+        if parts.len() >= 2 && matches!(parts[0], "std" | "kit") {
+            return (libraries.as_ref().and_then(|l| l.file_of(parts)).into_iter().collect(), libraries.is_some());
+        }
+        let from = |dir: &std::path::Path| {
+            let mut path = parts.iter().fold(dir.to_path_buf(), |at, part| at.join(part));
+            path.set_extension("str");
+            path
+        };
+        (folder.into_iter().chain(root.as_deref()).map(from).collect(), root.is_some())
+    }
+
+    /// The file a build reads for the module `parts`, imported by the file at `importer`.
+    fn file_of(&self, importer: Option<&std::path::Path>, parts: &[&str]) -> Option<std::path::PathBuf> {
+        self.places(importer, parts).0.into_iter().find(|place| place.is_file())
     }
 }
 
 /// Whether `use a.b.c`, written in the file at `importer`, names the module in the file at
-/// `target`: a library's module or the file beside the importer first, as a build looks, and
-/// otherwise (a document with no file, say) by the end of the target's path.
+/// `target`: the file a build would read or, with none there, a document not saved yet in a place it
+/// would look; and where those places are not all known, by the end of the target's path.
 fn use_names(importer: Option<&std::path::Path>, parts: &[&str], target: &std::path::Path, kits: &Kits) -> bool {
     if parts.is_empty() {
         return false;
     }
-    if let Some(file) = kits.file_of(importer, parts).filter(|file| file.is_file()) {
-        return identity_or_self(&file) == target;
+    let (places, all) = kits.places(importer, parts);
+    if let Some(file) = places.iter().find(|place| place.is_file()) {
+        return identity_or_self(file) == target;
     }
-    if let Some(dir) = importer.and_then(|p| p.parent()) {
-        let mut beside = dir.to_path_buf();
-        parts.iter().for_each(|part| beside.push(part));
-        beside.set_extension("str");
-        if beside.is_file() {
-            return identity_or_self(&beside) == target;
-        }
+    if all {
+        return places.iter().any(|place| identity_or_self(place) == target);
     }
     let mut held: Vec<String> = target.with_extension("").components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect();
     held.reverse();
@@ -1651,33 +1789,7 @@ fn use_names(importer: Option<&std::path::Path>, parts: &[&str], target: &std::p
 
 /// The parts of the `use` in `tokens` that gives a module the name `alias`.
 fn use_of_alias(tokens: &[crate::lexer::Token], alias: &str) -> Option<Vec<String>> {
-    use crate::lexer::TokenKind as K;
-    let mut i = 0;
-    while i < tokens.len() {
-        if matches!(tokens[i].kind, K::Use) {
-            let mut parts: Vec<String> = Vec::new();
-            let mut k = i + 1;
-            while let Some(K::Ident(part)) = tokens.get(k).map(|t| &t.kind) {
-                parts.push(part.clone());
-                if !matches!(tokens.get(k + 1).map(|t| &t.kind), Some(K::Dot)) {
-                    k += 1;
-                    break;
-                }
-                k += 2;
-            }
-            let named = match (tokens.get(k).map(|t| &t.kind), tokens.get(k + 1).map(|t| &t.kind)) {
-                (Some(K::As), Some(K::Ident(given))) => Some(given.as_str()),
-                _ => parts.last().map(|p| p.as_str()),
-            };
-            if named == Some(alias) {
-                return Some(parts);
-            }
-            i = k;
-        } else {
-            i += 1;
-        }
-    }
-    None
+    uses(tokens).into_iter().find(|u| u.given == alias).map(|u| u.parts)
 }
 
 /// The document of the module `use parts` names from the file at `importer`: an open one, as
@@ -1694,15 +1806,9 @@ fn module_document(importer: Option<&std::path::Path>, parts: &[String], docs: &
             return Some((doc_uri.clone(), docs[doc_uri].clone()));
         }
     }
-    let beside = importer.and_then(|p| p.parent()).map(|dir| {
-        let mut path = parts.iter().fold(dir.to_path_buf(), |at, part| at.join(part));
-        path.set_extension("str");
-        path
-    });
-    kits.file_of(importer, &parts).into_iter().chain(beside).find_map(|path| {
-        let text = std::fs::read_to_string(&path).ok()?;
-        Some((path_uri(&identity_or_self(&path)), text))
-    })
+    let path = kits.file_of(importer, &parts)?;
+    let text = std::fs::read_to_string(&path).ok()?;
+    Some((path_uri(&identity_or_self(&path)), text))
 }
 
 /// The names a module's tokens give to the module at `target`: for each `use` of it, the name
@@ -1711,41 +1817,19 @@ fn module_document(importer: Option<&std::path::Path>, parts: &[String], docs: &
 /// item keeps its own name there. Then whether an `up use` hands the item on under its name, so
 /// that this module's users reach it here.
 fn uses_of(tokens: &[crate::lexer::Token], importer: Option<&std::path::Path>, target: &std::path::Path, name: &str, kits: &Kits) -> (Vec<String>, Vec<(usize, bool)>, bool) {
-    use crate::lexer::TokenKind as K;
     let names_target = |parts: &[&str]| use_names(importer, parts, target, kits);
     let mut aliases = Vec::new();
     let mut items = Vec::new();
     let mut lifted = false;
-    let mut i = 0;
-    while i < tokens.len() {
-        if !matches!(tokens[i].kind, K::Use) {
-            i += 1;
-            continue;
-        }
-        let up = i > 0 && matches!(tokens[i - 1].kind, K::Up);
-        let mut parts: Vec<(&str, usize)> = Vec::new();
-        let mut k = i + 1;
-        while let Some(K::Ident(part)) = tokens.get(k).map(|t| &t.kind) {
-            parts.push((part.as_str(), k));
-            if !matches!(tokens.get(k + 1).map(|t| &t.kind), Some(K::Dot)) {
-                k += 1;
-                break;
-            }
-            k += 2;
-        }
-        let alias = match (tokens.get(k).map(|t| &t.kind), tokens.get(k + 1).map(|t| &t.kind)) {
-            (Some(K::As), Some(K::Ident(alias))) => Some(alias.as_str()),
-            _ => None,
-        };
-        let path: Vec<&str> = parts.iter().map(|(part, _)| *part).collect();
+    for u in uses(tokens) {
+        let path: Vec<&str> = u.parts.iter().map(|part| part.as_str()).collect();
         if names_target(&path) {
-            aliases.push(alias.or(path.last().copied()).unwrap_or_default().to_string());
-            lifted |= up;
-        } else if path.len() >= 2 && path[path.len() - 1] == name && names_target(&path[..path.len() - 1]) {
-            items.push((parts[parts.len() - 1].1, alias.is_none()));
-            lifted |= up && alias.is_none();
+            aliases.push(u.given);
+            lifted |= u.up;
+        } else if path.len() >= 2 && path[path.len() - 1] == name && names_target(&path[..path.len() - 1]) && kits.file_of(importer, &path).is_none() {
+            items.push((u.last, !u.renamed));
+            lifted |= u.up && !u.renamed;
         }
-        i = k;
     }
     (aliases, items, lifted)
 }
@@ -1767,9 +1851,10 @@ fn project_sources(path: &std::path::Path) -> Vec<std::path::PathBuf> {
     }
     let whole = root.is_some();
     let mut found = Vec::new();
-    let mut folders = vec![root.unwrap_or(beside)];
+    let first = root.unwrap_or(beside);
+    let mut folders = vec![(crate::locate::Way::from(&first), first)];
     let mut read = 0;
-    while let Some(folder) = folders.pop() {
+    while let Some((way, folder)) = folders.pop() {
         let Ok(entries) = std::fs::read_dir(&folder) else { continue };
         for entry in entries.flatten() {
             read += 1;
@@ -1780,8 +1865,10 @@ fn project_sources(path: &std::path::Path) -> Vec<std::path::PathBuf> {
             let name = entry.file_name().to_string_lossy().into_owned();
             if name.ends_with(".str") {
                 found.push(path);
-            } else if whole && !name.starts_with('.') && name != "build" && name != "target" && path.is_dir() {
-                folders.push(path);
+            } else if whole && !name.starts_with('.') && name != "build" && name != "target"
+                && let crate::locate::Entry::Folder(way) = way.on(&entry)
+            {
+                folders.push((way, path));
             }
         }
     }
@@ -1848,7 +1935,7 @@ fn find_name(uri: &str, src: &str, line: usize, character: usize, docs: &HashMap
                 && i > 0
                 && matches!(module_tokens[i - 1].kind, K::Fn | K::Type | K::Let | K::Var)
         })?;
-        let (decl_line, decl_col) = span_start(&module_src, module_tokens[declared].span);
+        let (decl_line, decl_col) = Lines::of(&module_src).at(module_tokens[declared].span.start());
         // The cursor's own document is read as it stands, open or not.
         let mut with_this = docs.clone();
         with_this.entry(uri.to_string()).or_insert_with(|| src.to_string());
@@ -1857,17 +1944,13 @@ fn find_name(uri: &str, src: &str, line: usize, character: usize, docs: &HashMap
         }
         return find_name(&module_uri, &module_src, decl_line, decl_col, &with_this, disk);
     }
+    let lines = Lines::of(src);
     let mut found = Found { name: name.clone(), what, declared_here: false, places: Vec::new(), short: Vec::new() };
     match what {
         Name::Local(_) => {
-            let here = (0..tokens.len()).filter(|&i| names[i] == Some(what)).map(|i| place_of(src, &tokens[i], name.len())).collect();
+            let here = (0..tokens.len()).filter(|&i| names[i] == Some(what)).map(|i| place_of(&lines, &tokens[i], name.len())).collect();
             found.places.push((uri.to_string(), here));
-            for &i in short.iter().filter(|&&i| names[i] == Some(what)) {
-                let place = place_of(src, &tokens[i], name.len());
-                let view = i > 0 && matches!(tokens[i - 1].kind, K::Amp);
-                let from = if view { place_of(src, &tokens[i - 1], 1) } else { place };
-                found.short.push((place, (from.0, from.1, place.2), format!("{name}: {}", if view { "&" } else { "" })));
-            }
+            found.short = short_places(uri, &lines, &tokens, &short, name, |i| names[i] == Some(what));
         }
         Name::Member => {
             let mut uris: Vec<&String> = docs.keys().collect();
@@ -1876,9 +1959,10 @@ fn find_name(uri: &str, src: &str, line: usize, character: usize, docs: &HashMap
                 let doc_src = &docs[doc_uri];
                 let Ok(toks) = Lexer::new(doc_src, 0, doc_uri).tokenize() else { continue };
                 let doc_names = crate::names::resolve(&toks);
+                let doc_lines = Lines::of(doc_src);
                 let here: Vec<Place> = (0..toks.len())
                     .filter(|&i| doc_names[i] == Some(Name::Member) && spelled(&toks, i))
-                    .map(|i| place_of(doc_src, &toks[i], name.len()))
+                    .map(|i| place_of(&doc_lines, &toks[i], name.len()))
                     .collect();
                 if !here.is_empty() {
                     found.places.push((doc_uri.clone(), here));
@@ -1888,8 +1972,9 @@ fn find_name(uri: &str, src: &str, line: usize, character: usize, docs: &HashMap
         Name::Global => {
             let exported = declared_item(&tokens, name);
             found.declared_here = exported.is_some();
-            let here = (0..tokens.len()).filter(|&i| names[i] == Some(Name::Global) && spelled(&tokens, i)).map(|i| place_of(src, &tokens[i], name.len())).collect();
+            let here = (0..tokens.len()).filter(|&i| names[i] == Some(Name::Global) && spelled(&tokens, i)).map(|i| place_of(&lines, &tokens[i], name.len())).collect();
             found.places.push((uri.to_string(), here));
+            found.short = short_places(uri, &lines, &tokens, &short, name, |i| names[i] == Some(Name::Global) && spelled(&tokens, i));
             // Other modules reach it only if it is `up`, and then through their `use` of this one.
             let target = buffer_path(uri).map(|p| identity_or_self(&p));
             if let (Some(true), Some(target)) = (exported, target) {
@@ -1931,7 +2016,7 @@ fn find_name(uri: &str, src: &str, line: usize, character: usize, docs: &HashMap
                         if let Some(path) = path.as_ref().filter(|path| lifted && !reached.contains(path)) {
                             reached.push(path.clone());
                         }
-                        let doc_names = crate::names::resolve(&toks);
+                        let (doc_names, doc_short) = crate::names::resolve_with_short(&toks);
                         let bare = items.iter().any(|(_, keeps)| *keeps);
                         let here = (0..toks.len()).filter(|&i| {
                             spelled(&toks, i)
@@ -1944,7 +2029,11 @@ fn find_name(uri: &str, src: &str, line: usize, character: usize, docs: &HashMap
                                         && matches!(&toks[i - 2].kind, K::Ident(alias) if aliases.contains(alias))
                                         && !(i >= 3 && matches!(toks[i - 3].kind, K::Dot))))
                         });
-                        written.extend(here.map(|i| place_of(doc_src, &toks[i], name.len())));
+                        let doc_lines = Lines::of(doc_src);
+                        written.extend(here.map(|i| place_of(&doc_lines, &toks[i], name.len())));
+                        if bare {
+                            found.short.extend(short_places(doc_uri, &doc_lines, &toks, &doc_short, name, |i| doc_names[i] == Some(Name::Global) && spelled(&toks, i)));
+                        }
                     }
                 }
                 for ((doc_uri, ..), written) in others.into_iter().zip(written) {
@@ -1991,15 +2080,16 @@ fn rename_clash(uri: &str, src: &str, places: &[Place], found: &Found, new_name:
     use crate::names::Name;
     let tokens = Lexer::new(src, 0, uri).tokenize().ok()?;
     let names = crate::names::resolve(&tokens);
-    let renamed: Vec<bool> = tokens.iter().map(|t| crate::names::word(t).is_some_and(|(n, _)| n == found.name) && places.contains(&place_of(src, t, found.name.len()))).collect();
+    let lines = Lines::of(src);
+    let renamed: Vec<bool> = tokens.iter().map(|t| crate::names::word(t).is_some_and(|(n, _)| n == found.name) && places.contains(&place_of(&lines, t, found.name.len()))).collect();
     // The text as it would be, and where in it each token of this one is.
     let mut after: Vec<crate::lexer::Token> = Vec::with_capacity(tokens.len());
     let mut at: Vec<usize> = Vec::with_capacity(tokens.len());
     for (i, token) in tokens.iter().enumerate() {
         let mut token = token.clone();
         if renamed[i] {
-            let place = place_of(src, &tokens[i], found.name.len());
-            if found.short.iter().any(|(short, ..)| *short == place) {
+            let place = place_of(&lines, &tokens[i], found.name.len());
+            if found.short.iter().any(|(of, short, ..)| of == uri && *short == place) {
                 // `P { x }` becomes `P { x: new }`, and `&x` becomes `x: &new`.
                 let view = after.pop_if(|before| matches!(before.kind, K::Amp));
                 let span = token.span;
@@ -2067,6 +2157,10 @@ fn build_rename(
             let declared_in = found.places.first().map_or(uri, |(declared_in, _)| declared_in);
             let ast = Lexer::new(&text_of(declared_in), 0, uri).tokenize().and_then(|tokens| Parser::new(tokens, uri).parse_module());
             let foreign = |item: &crate::ast::Item| matches!(&item.kind, ItemKind::ExternFn { name, .. } | ItemKind::ExternVar { name, .. } if *name == found.name);
+            let start = |item: &crate::ast::Item| found.name == "main" && matches!(&item.kind, ItemKind::FnDef { name, .. } if name == "main");
+            if ast.as_ref().is_ok_and(|ast| ast.items.iter().any(start)) {
+                return Err("'main' is where a program starts, and is found by that name, so it cannot be renamed".to_string());
+            }
             if ast.is_ok_and(|ast| ast.items.iter().any(foreign)) {
                 return Err(format!("'{}' is the name it has in the library it comes from, so it cannot be renamed here", found.name));
             }
@@ -2093,7 +2187,7 @@ fn build_rename(
             .iter()
             .map(|place| {
                 // The field keeps its name where the pattern names it alone.
-                let (&(l, s, e), before) = found.short.iter().find(|(at, ..)| at == place).map_or((place, ""), |(_, whole, before)| (whole, before.as_str()));
+                let (&(l, s, e), before) = found.short.iter().find(|(of, at, ..)| of == doc_uri && at == place).map_or((place, ""), |(_, _, whole, before)| (whole, before.as_str()));
                 format!(
                     "{{\"range\":{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}},\"newText\":\"{}{}\"}}",
                     l,
@@ -2141,6 +2235,7 @@ fn offset_at_position(src: &str, line: usize, character: usize) -> usize {
 /// The call the cursor is in the brackets of.
 struct Call {
     name: String,
+    start: usize,
     /// What comes before the name's `.`, where it has one, and where: `lib` in `lib.f(`, `Set` in
     /// `Set.make(`; nothing for what is not a chain of names, as in `f().g(`.
     receiver: Option<(usize, usize)>,
@@ -2148,11 +2243,58 @@ struct Call {
     at: usize,
 }
 
+/// The text up to `end` with what is no code (strings, characters, comments) made spaces: where each ends is
+/// known only from the front, and the last may be open still.
+fn code_before(src: &str, end: usize) -> Vec<u8> {
+    let mut code = src.as_bytes()[..end].to_vec();
+    let find = |from: usize, what: &str| src.get(from..end).and_then(|rest| rest.find(what)).map_or(end, |at| from + at + what.len());
+    let mut i = 0;
+    while i < end {
+        let rest = &src.as_bytes()[i..end];
+        let to = match rest {
+            [b'/', b'/', ..] => find(i, "\n"),
+            [b'/', b'*', ..] => {
+                let (mut depth, mut at) = (1, i + 2);
+                while depth > 0 && at < end {
+                    let (step, by) = match &src.as_bytes()[at..end] {
+                        [b'/', b'*', ..] => (2, 1),
+                        [b'*', b'/', ..] => (2, -1),
+                        _ => (1, 0),
+                    };
+                    at += step;
+                    depth += by;
+                }
+                at
+            }
+            [b'r', after @ ..] if (i == 0 || !(code[i - 1].is_ascii_alphanumeric() || code[i - 1] == b'_')) && after.iter().find(|&&b| b != b'#') == Some(&b'"') => {
+                let hashes = after.iter().take_while(|&&b| b == b'#').count();
+                find(i + hashes + 2, &format!("\"{}", "#".repeat(hashes)))
+            }
+            // A label, `'outer`, is code.
+            [b'\'', first, third, ..] if (first.is_ascii_alphabetic() || *first == b'_') && *third != b'\'' => i + 1,
+            [quote @ (b'"' | b'\''), ..] => {
+                let mut at = i + 1;
+                while at < end && src.as_bytes()[at] != *quote {
+                    at += if src.as_bytes()[at] == b'\\' { 2 } else { 1 };
+                }
+                (at + 1).min(end)
+            }
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        code[i..to].iter_mut().filter(|b| **b != b'\n').for_each(|b| *b = b' ');
+        i = to;
+    }
+    code
+}
+
 /// The call around `(line, character)`, read backwards from there: the text need not be whole.
 fn find_call_context(src: &str, line: usize, character: usize) -> Option<Call> {
-    let bytes = src.as_bytes();
-    let cursor = offset_at_position(src, line, character).min(bytes.len());
-    let mut i = cursor;
+    let code = code_before(src, offset_at_position(src, line, character));
+    let bytes = code.as_slice();
+    let mut i = bytes.len();
     let mut paren_depth: i32 = 0;
     let mut bracket_depth: i32 = 0;
     let mut brace_depth: i32 = 0;
@@ -2162,24 +2304,13 @@ fn find_call_context(src: &str, line: usize, character: usize) -> Option<Call> {
     while i > 0 {
         i -= 1;
         let b = bytes[i];
-        // Skip string/char literals backwards
-        if b == b'"' || b == b'\'' {
-            let quote = b;
-            while i > 0 {
-                i -= 1;
-                if bytes[i] == quote && (i == 0 || bytes[i - 1] != b'\\') {
-                    break;
-                }
-            }
-            continue;
-        }
         match b {
             b')' => paren_depth += 1,
             b'(' => {
                 if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 {
                     // Brackets round part of an argument, or a tuple's: the call is further out.
-                    let before = src[..i].trim_end().bytes().next_back();
-                    if before.is_none_or(|b| !(b.is_ascii_alphanumeric() || b"_)]}".contains(&b))) {
+                    let before = bytes[..i].trim_ascii_end().last();
+                    if before.is_none_or(|b| !(b.is_ascii_alphanumeric() || b"_)]}".contains(b))) {
                         commas = 0;
                         continue;
                     }
@@ -2241,138 +2372,7 @@ fn find_call_context(src: &str, line: usize, character: usize) -> Option<Call> {
         return None;
     }
     let receiver = (pos > 0 && bytes[pos - 1] == b'.').then(|| (chain_start(bytes, pos - 1), pos - 1));
-    Some(Call { name: callee.to_string(), receiver, at: commas })
-}
-
-/// The signature and the parameters of the first function in `src` whose name is one `wanted`.
-fn find_fn_signature_in_src(
-    uri: &str,
-    src: &str,
-    wanted: &dyn Fn(&str) -> bool,
-    require_up: bool,
-) -> Option<(String, Vec<String>)> {
-    if let Ok(tokens) = Lexer::new(src, 0, uri).tokenize()
-        && let Ok(ast) = Parser::new(tokens, uri).parse_module() {
-            for item in &ast.items {
-                if require_up && !matches!(item.vis, crate::ast::Visibility::Up) {
-                    continue;
-                }
-                let vis = if matches!(item.vis, crate::ast::Visibility::Up) {
-                    "up "
-                } else {
-                    ""
-                };
-                match &item.kind {
-                    ItemKind::FnDef {
-                        name,
-                        type_params,
-                        params,
-                        ret,
-                        ..
-                    } if wanted(name) => {
-                        let tps = if type_params.is_empty() {
-                            String::new()
-                        } else {
-                            let parts: Vec<String> = type_params
-                                .iter()
-                                .map(|tp| {
-                                    if tp.bounds.is_empty() {
-                                        tp.name.clone()
-                                    } else {
-                                        let bs: Vec<String> =
-                                            tp.bounds.iter().map(format_type_expr).collect();
-                                        format!("{}: {}", tp.name, bs.join(" + "))
-                                    }
-                                })
-                                .collect();
-                            format!("[{}]", parts.join(", "))
-                        };
-                        let param_labels: Vec<String> = params
-                            .iter()
-                            .map(|p| format!("{}: {}", p.name, format_type_expr(&p.ty)))
-                            .collect();
-                        let ret_str = match ret {
-                            Some(r) => format!(" -> {}", format_type_expr(r)),
-                            None => String::new(),
-                        };
-                        let label = format!("{vis}fn {name}{tps}({}){ret_str}", param_labels.join(", "));
-                        return Some((label, param_labels));
-                    }
-                    ItemKind::ExternFn {
-                        dll,
-                        name,
-                        params,
-                        variadic,
-                        ret,
-                        ..
-                    } if wanted(name) => {
-                        let mut param_labels: Vec<String> = params
-                            .iter()
-                            .map(|p| format!("{}: {}", p.name, format_type_expr(&p.ty)))
-                            .collect();
-                        if *variadic {
-                            param_labels.push("...".to_string());
-                        }
-                        let ret_str = match ret {
-                            Some(r) => format!(" -> {}", format_type_expr(r)),
-                            None => String::new(),
-                        };
-                        let label = format!(
-                            "{vis}extern {} fn {name}({}){ret_str}",
-                            crate::fmt::string_literal(dll),
-                            param_labels.join(", ")
-                        );
-                        return Some((label, param_labels));
-                    }
-                    _ => {}
-                }
-            }
-            return None;
-        }
-
-    // Fallback when the active buffer has an incomplete call (syntax error mid-typing):
-    // scan top-level `fn <callee>(...)` / `up fn <callee>(...)` header lines directly.
-    for raw_line in src.lines() {
-        let trimmed = raw_line.trim();
-        if require_up && !trimmed.starts_with("up ") {
-            continue;
-        }
-        let Some(fn_pos) = trimmed.find("fn ") else {
-            continue;
-        };
-        let named = &trimmed[fn_pos + "fn ".len()..];
-        let (name, after_name) = named.split_at(named.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.')).unwrap_or(named.len()));
-        if !wanted(name) {
-            continue;
-        }
-        let after_gen = if after_name.starts_with('[') {
-            match after_name.find(']') {
-                Some(close_b) => &after_name[close_b + 1..],
-                None => continue,
-            }
-        } else {
-            after_name
-        };
-        if !after_gen.starts_with('(') {
-            continue;
-        }
-        let Some(close_p) = after_gen.find(')') else {
-            continue;
-        };
-        let params_inner = after_gen[1..close_p].trim();
-        let param_labels: Vec<String> = if params_inner.is_empty() {
-            Vec::new()
-        } else {
-            params_inner
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect()
-        };
-        let header = trimmed.trim_end_matches('{').trim().to_string();
-        return Some((header, param_labels));
-    }
-    None
+    Some(Call { name: callee.to_string(), start: pos, receiver, at: commas })
 }
 
 fn build_signature_help(
@@ -2383,45 +2383,10 @@ fn build_signature_help(
     docs: &HashMap<String, String>,
     facts: Option<&crate::lint::Facts>,
 ) -> Option<String> {
-    let Call { name: callee, receiver, at } = find_call_context(src, line, character)?;
-    // In this document, then the open ones, then the program's files.
-    let find = |wanted: &dyn Fn(&str) -> bool, files: &[std::path::PathBuf]| {
-        find_fn_signature_in_src(uri, src, wanted, false).or_else(|| {
-            let mut other_uris: Vec<&String> = docs.keys().filter(|u| u.as_str() != uri).collect();
-            other_uris.sort();
-            let open = other_uris.into_iter().find_map(|other| find_fn_signature_in_src(other, &docs[other], wanted, true));
-            open.or_else(|| files.iter().find_map(|file| find_fn_signature_in_src(&path_uri(file), &std::fs::read_to_string(file).ok()?, wanted, true)))
-        })
-    };
-    let written = receiver.map(|(from, to)| (&src[from..to], from, to));
-    let module = written.filter(|(text, ..)| !text.contains('.')).and_then(|(text, from, to)| {
-        // A local of a module's name hides it.
-        let hidden = facts.is_some_and(|f| kind_of(f, src, from, to).is_some());
-        let parts = use_of_alias(&Lexer::new(src, 0, uri).tokenize().ok()?, text).filter(|_| !hidden)?;
-        module_document(buffer_path(uri).as_deref(), &parts, docs)
-    });
+    let Call { name, start, receiver, at } = find_call_context(src, line, character)?;
     // `v.push(x)`: `v` is the first parameter's, and `x` the second's.
-    let mut passed = 0;
-    let (label, params) = match (written, module) {
-        (_, Some((module_uri, text))) => find_fn_signature_in_src(&module_uri, &text, &|name| name == callee, true)?,
-        (None, None) => find(&|name| name == callee, &[])?,
-        (Some((text, from, to)), None) => {
-            let files = facts.map(|f| f.files.as_slice()).unwrap_or(&[]);
-            // `Set.make(`, `lib.Set.make(`: a function of the type.
-            let of_type = format!("{}.{callee}", text.rsplit('.').next().unwrap_or(text));
-            match find(&|name| name == of_type, files) {
-                Some(found) => found,
-                None => {
-                    passed = 1;
-                    let record = facts.and_then(|f| kind_of(f, src, from, to)).and_then(|kind| kind.record.clone());
-                    match record.map(|record| format!("{record}.{callee}")) {
-                        Some(method) => find(&|name| name == method, files)?,
-                        None => find(&|name| name.rsplit_once('.').is_some_and(|(_, last)| last == callee), &[])?,
-                    }
-                }
-            }
-        }
-    };
+    let (module, index, passed) = Lookup::new(uri, src, docs, facts).called(&name, start, receiver)?;
+    let lookup::Header { label, params, .. } = &module.functions[index];
     let active_param = at + passed;
     let params_json: Vec<String> = params
         .iter()
@@ -2434,7 +2399,7 @@ fn build_signature_help(
     };
     Some(format!(
         "{{\"signatures\":[{{\"label\":\"{}\",\"parameters\":[{}]}}],\"activeSignature\":0,\"activeParameter\":{}}}",
-        escape_json(&label),
+        escape_json(label),
         params_json.join(","),
         clamped_param
     ))
@@ -2456,6 +2421,7 @@ fn build_workspace_symbols(query: &str, docs: &HashMap<String, String>) -> Strin
         let Ok(ast) = Parser::new(tokens, uri).parse_module() else {
             continue;
         };
+        let lines = Lines::of(src);
         for item in &ast.items {
             let (kind_num, name) = match &item.kind {
                 ItemKind::FnDef { name, .. } => (12, name.clone()),
@@ -2478,7 +2444,7 @@ fn build_workspace_symbols(query: &str, docs: &HashMap<String, String>) -> Strin
             if !q_lower.is_empty() && !name.to_ascii_lowercase().contains(&q_lower) {
                 continue;
             }
-            let (line0, col0) = name_start(src, item.span, &name);
+            let (line0, col0) = name_start(&lines, item.span, &name);
             let end_col = col0 + name.encode_utf16().count().max(1);
             entries.push(format!(
                 "{{\"name\":\"{}\",\"kind\":{},\"location\":{{\"uri\":\"{}\",\"range\":{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}}}}}}",
@@ -2495,83 +2461,35 @@ fn build_workspace_symbols(query: &str, docs: &HashMap<String, String>) -> Strin
     format!("[{}]", entries.join(","))
 }
 
-fn collect_fn_param_names(
-    uri: &str,
-    src: &str,
-    require_up: bool,
-    out: &mut HashMap<String, Vec<String>>,
-) {
-    let Ok(tokens) = Lexer::new(src, 0, uri).tokenize() else {
-        return;
-    };
-    let Ok(ast) = Parser::new(tokens, uri).parse_module() else {
-        return;
-    };
-    for item in &ast.items {
-        if require_up && !matches!(item.vis, crate::ast::Visibility::Up) {
-            continue;
-        }
-        match &item.kind {
-            ItemKind::FnDef { name, params, .. } | ItemKind::ExternFn { name, params, .. } => {
-                let pnames: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
-                out.entry(name.clone()).or_insert_with(|| pnames.clone());
-                if let Some((_, short)) = name.split_once('.') {
-                    out.entry(short.to_string()).or_insert(pnames);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
 fn collect_inlay_hints_expr(
     expr: &crate::ast::Expr,
-    fn_params: &HashMap<String, Vec<String>>,
-    mod_aliases: &crate::quick::HashSet<String>,
-    type_names: &crate::quick::HashSet<String>,
+    look: &Lookup,
     out: &mut Vec<(crate::diag::Span, String)>,
 ) {
     use crate::ast::ExprKind;
     match &expr.kind {
         ExprKind::Call { callee, args, .. } => {
-            collect_inlay_hints_expr(callee, fn_params, mod_aliases, type_names, out);
+            collect_inlay_hints_expr(callee, look, out);
             for a in args {
-                collect_inlay_hints_expr(a, fn_params, mod_aliases, type_names, out);
+                collect_inlay_hints_expr(a, look, out);
             }
-            let target: Option<(&str, usize)> = match &callee.kind {
-                ExprKind::Ident(n) => Some((n.as_str(), 0)),
-                ExprKind::Field { base, name } => match &base.kind {
-                    ExprKind::Ident(b) if mod_aliases.contains(b) || type_names.contains(b) => {
-                        Some((name.as_str(), 0))
-                    }
-                    ExprKind::Field { base: mb, .. }
-                        if matches!(&mb.kind, ExprKind::Ident(m) if mod_aliases.contains(m)) =>
-                    {
-                        Some((name.as_str(), 0))
-                    }
-                    _ => Some((name.as_str(), 1)),
-                },
+            let called = match &callee.kind {
+                ExprKind::Ident(name) => look.called(name, callee.span.start(), None),
+                ExprKind::Field { base, name } => look.called(name, callee.span.start(), Some((base.span.start(), base.span.end()))),
                 _ => None,
             };
-            if let Some((cname, offset)) = target
-                && let Some(pnames) = fn_params.get(cname) {
-                    for (idx, arg) in args.iter().enumerate() {
-                        let Some(pname) = pnames.get(idx + offset) else {
-                            break;
-                        };
-                        if pname == "self" || pname == "_" {
-                            continue;
-                        }
-                        if matches!(&arg.kind, ExprKind::Ident(an) if an == pname) {
-                            continue;
-                        }
-                        out.push((arg.span, pname.clone()));
+            if let Some((module, index, passed)) = called {
+                for (param, arg) in module.functions[index].params[passed..].iter().zip(args) {
+                    let Some((name, _)) = param.split_once(": ") else { break };
+                    if name != "self" && name != "_" && !matches!(&arg.kind, ExprKind::Ident(written) if written == name) {
+                        out.push((arg.span, name.to_string()));
                     }
                 }
+            }
         }
         ExprKind::Binary { left, right, .. } => {
-            collect_inlay_hints_expr(left, fn_params, mod_aliases, type_names, out);
-            collect_inlay_hints_expr(right, fn_params, mod_aliases, type_names, out);
+            collect_inlay_hints_expr(left, look, out);
+            collect_inlay_hints_expr(right, look, out);
         }
         ExprKind::Unary { expr: e, .. }
         | ExprKind::AddrOf(e)
@@ -2582,157 +2500,158 @@ fn collect_inlay_hints_expr(
         | ExprKind::Try(e)
         | ExprKind::Err(e)
         | ExprKind::Field { base: e, .. } => {
-            collect_inlay_hints_expr(e, fn_params, mod_aliases, type_names, out);
+            collect_inlay_hints_expr(e, look, out);
         }
-        ExprKind::Ok(Some(e)) => {
-            collect_inlay_hints_expr(e, fn_params, mod_aliases, type_names, out);
-        }
+        ExprKind::Ok(e) => e.iter().for_each(|e| collect_inlay_hints_expr(e, look, out)),
+        ExprKind::Instantiate { base, .. } => collect_inlay_hints_expr(base, look, out),
         ExprKind::Index { base, index } => {
-            collect_inlay_hints_expr(base, fn_params, mod_aliases, type_names, out);
-            collect_inlay_hints_expr(index, fn_params, mod_aliases, type_names, out);
+            collect_inlay_hints_expr(base, look, out);
+            collect_inlay_hints_expr(index, look, out);
+        }
+        ExprKind::SliceExpr { base, start, end } => {
+            for e in std::iter::once(base).chain(start).chain(end) {
+                collect_inlay_hints_expr(e, look, out);
+            }
+        }
+        ExprKind::ArrayRepeat { val, count } => {
+            collect_inlay_hints_expr(val, look, out);
+            collect_inlay_hints_expr(count, look, out);
         }
         ExprKind::IfExpr { cond, then_expr, else_expr } => {
-            collect_inlay_hints_expr(cond, fn_params, mod_aliases, type_names, out);
-            collect_inlay_hints_expr(then_expr, fn_params, mod_aliases, type_names, out);
-            collect_inlay_hints_expr(else_expr, fn_params, mod_aliases, type_names, out);
+            collect_inlay_hints_expr(cond, look, out);
+            collect_inlay_hints_expr(then_expr, look, out);
+            collect_inlay_hints_expr(else_expr, look, out);
         }
         ExprKind::MatchExpr { scrutinee, arms } => {
-            collect_inlay_hints_expr(scrutinee, fn_params, mod_aliases, type_names, out);
+            collect_inlay_hints_expr(scrutinee, look, out);
             for arm in arms {
                 if let Some(g) = &arm.guard {
-                    collect_inlay_hints_expr(g, fn_params, mod_aliases, type_names, out);
+                    collect_inlay_hints_expr(g, look, out);
                 }
-                collect_inlay_hints_expr(&arm.value, fn_params, mod_aliases, type_names, out);
+                collect_inlay_hints_expr(&arm.value, look, out);
             }
         }
         ExprKind::Block { stmts, value } => {
             let block = crate::ast::Block { stmts: stmts.clone(), span: expr.span };
-            collect_inlay_hints_block(&block, fn_params, mod_aliases, type_names, out);
-            collect_inlay_hints_expr(value, fn_params, mod_aliases, type_names, out);
+            collect_inlay_hints_block(&block, look, out);
+            collect_inlay_hints_expr(value, look, out);
         }
         ExprKind::Catch { expr: e, handler, .. } => {
-            collect_inlay_hints_expr(e, fn_params, mod_aliases, type_names, out);
-            collect_inlay_hints_block(handler, fn_params, mod_aliases, type_names, out);
+            collect_inlay_hints_expr(e, look, out);
+            collect_inlay_hints_block(handler, look, out);
         }
         ExprKind::StructLit { fields, .. } => {
             for (_, fe) in fields {
-                collect_inlay_hints_expr(fe, fn_params, mod_aliases, type_names, out);
+                collect_inlay_hints_expr(fe, look, out);
             }
         }
-        ExprKind::ArrayLit(elems) | ExprKind::TupleLit(elems) => {
+        ExprKind::ArrayLit(elems) | ExprKind::TupleLit(elems) | ExprKind::Builtin { args: elems, .. } => {
             for e in elems {
-                collect_inlay_hints_expr(e, fn_params, mod_aliases, type_names, out);
+                collect_inlay_hints_expr(e, look, out);
             }
         }
         ExprKind::FnLit { body, .. } => {
-            collect_inlay_hints_block(body, fn_params, mod_aliases, type_names, out);
+            collect_inlay_hints_block(body, look, out);
         }
-        _ => {}
+        ExprKind::Int(_) | ExprKind::UInt(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Str(_) | ExprKind::Char(_) | ExprKind::Null | ExprKind::Ident(_) | ExprKind::Left => {}
     }
 }
 
 fn collect_inlay_hints_block(
     block: &crate::ast::Block,
-    fn_params: &HashMap<String, Vec<String>>,
-    mod_aliases: &crate::quick::HashSet<String>,
-    type_names: &crate::quick::HashSet<String>,
+    look: &Lookup,
     out: &mut Vec<(crate::diag::Span, String)>,
 ) {
     use crate::ast::StmtKind;
     for stmt in &block.stmts {
         match &stmt.kind {
             StmtKind::Let { init, .. } | StmtKind::LetPattern { init, .. } => {
-                collect_inlay_hints_expr(init, fn_params, mod_aliases, type_names, out);
+                collect_inlay_hints_expr(init, look, out);
             }
             StmtKind::Assign { target, value, .. } => {
-                collect_inlay_hints_expr(target, fn_params, mod_aliases, type_names, out);
-                collect_inlay_hints_expr(value, fn_params, mod_aliases, type_names, out);
+                collect_inlay_hints_expr(target, look, out);
+                collect_inlay_hints_expr(value, look, out);
             }
             StmtKind::Expr(e) => {
-                collect_inlay_hints_expr(e, fn_params, mod_aliases, type_names, out);
+                collect_inlay_hints_expr(e, look, out);
             }
             StmtKind::Defer(s) | StmtKind::ErrDefer(s) => {
                 let tmp = crate::ast::Block { stmts: vec![(**s).clone()], span: s.span };
-                collect_inlay_hints_block(&tmp, fn_params, mod_aliases, type_names, out);
+                collect_inlay_hints_block(&tmp, look, out);
             }
-            StmtKind::Return(Some(e)) => {
-                collect_inlay_hints_expr(e, fn_params, mod_aliases, type_names, out);
+            StmtKind::Return(Some(e)) | StmtKind::Panic { msg: Some(e) } => {
+                collect_inlay_hints_expr(e, look, out);
             }
             StmtKind::If { cond, then_block, else_branch } => {
-                collect_inlay_hints_expr(cond, fn_params, mod_aliases, type_names, out);
-                collect_inlay_hints_block(then_block, fn_params, mod_aliases, type_names, out);
+                collect_inlay_hints_expr(cond, look, out);
+                collect_inlay_hints_block(then_block, look, out);
                 if let Some(eb) = else_branch {
                     match &**eb {
                         crate::ast::ElseBranch::Block(b) => {
-                            collect_inlay_hints_block(b, fn_params, mod_aliases, type_names, out);
+                            collect_inlay_hints_block(b, look, out);
                         }
                         crate::ast::ElseBranch::ElseIf(s) => {
                             let tmp = crate::ast::Block { stmts: vec![s.clone()], span: s.span };
-                            collect_inlay_hints_block(&tmp, fn_params, mod_aliases, type_names, out);
+                            collect_inlay_hints_block(&tmp, look, out);
                         }
                     }
                 }
             }
-            StmtKind::Loop { body, .. } => {
-                collect_inlay_hints_block(body, fn_params, mod_aliases, type_names, out);
+            StmtKind::Loop { kind, body, .. } => {
+                match &**kind {
+                    crate::ast::LoopKind::Infinite => {}
+                    crate::ast::LoopKind::While(e) | crate::ast::LoopKind::Each { iterable: e, .. } => collect_inlay_hints_expr(e, look, out),
+                    crate::ast::LoopKind::Range { start, end, .. } => {
+                        collect_inlay_hints_expr(start, look, out);
+                        collect_inlay_hints_expr(end, look, out);
+                    }
+                }
+                collect_inlay_hints_block(body, look, out);
             }
-            StmtKind::Match { scrutinee, arms } => {
-                collect_inlay_hints_expr(scrutinee, fn_params, mod_aliases, type_names, out);
-                for arm in arms {
-                    collect_inlay_hints_block(&arm.body, fn_params, mod_aliases, type_names, out);
+            StmtKind::Block(body) => collect_inlay_hints_block(body, look, out),
+            StmtKind::Assert { cond, message, .. } => {
+                for e in std::iter::once(cond).chain(message) {
+                    collect_inlay_hints_expr(e, look, out);
                 }
             }
-            _ => {}
+            StmtKind::Match { scrutinee, arms } => {
+                collect_inlay_hints_expr(scrutinee, look, out);
+                for arm in arms {
+                    if let Some(guard) = &arm.guard {
+                        collect_inlay_hints_expr(guard, look, out);
+                    }
+                    collect_inlay_hints_block(&arm.body, look, out);
+                }
+            }
+            StmtKind::Return(None) | StmtKind::Break(_) | StmtKind::Continue(_) | StmtKind::Panic { msg: None } => {}
         }
     }
 }
 
-fn build_inlay_hints(uri: &str, src: &str, docs: &HashMap<String, String>) -> String {
+fn build_inlay_hints(uri: &str, src: &str, docs: &HashMap<String, String>, facts: Option<&crate::lint::Facts>) -> String {
     let Ok(tokens) = Lexer::new(src, 0, uri).tokenize() else {
         return "[]".to_string();
     };
     let Ok(ast) = Parser::new(tokens, uri).parse_module() else {
         return "[]".to_string();
     };
-    let mut fn_params: HashMap<String, Vec<String>> = HashMap::default();
-    collect_fn_param_names(uri, src, false, &mut fn_params);
-    let mut other_uris: Vec<&String> = docs.keys().filter(|u| u.as_str() != uri).collect();
-    other_uris.sort();
-    for other_uri in other_uris {
-        if let Some(other_src) = docs.get(other_uri) {
-            collect_fn_param_names(other_uri, other_src, true, &mut fn_params);
-        }
-    }
-
-    let mut mod_aliases = crate::quick::HashSet::default();
-    let mut type_names = crate::quick::HashSet::default();
-    for item in &ast.items {
-        match &item.kind {
-            ItemKind::Use { path, alias, .. } => {
-                let a = alias
-                    .as_ref()
-                    .or_else(|| path.last())
-                    .cloned()
-                    .unwrap_or_default();
-                mod_aliases.insert(a);
-            }
-            ItemKind::TypeDef { name, .. } => {
-                type_names.insert(name.clone());
-            }
-            _ => {}
-        }
-    }
-
+    let look = Lookup::new(uri, src, docs, facts);
     let mut found = Vec::new();
     for item in &ast.items {
-        if let ItemKind::FnDef { body, .. } | ItemKind::TestDef { body, .. } = &item.kind {
-            collect_inlay_hints_block(body, &fn_params, &mod_aliases, &type_names, &mut found);
+        match &item.kind {
+            ItemKind::FnDef { body, .. } | ItemKind::TestDef { body, .. } => collect_inlay_hints_block(body, &look, &mut found),
+            ItemKind::Global { init: e, .. } | ItemKind::Assert { cond: e } => collect_inlay_hints_expr(e, &look, &mut found),
+            ItemKind::TypeDef { body: TypeDefBody::Struct { fields, .. }, .. } => {
+                fields.iter().filter_map(|f| f.default.as_ref()).for_each(|e| collect_inlay_hints_expr(e, &look, &mut found));
+            }
+            ItemKind::TypeDef { .. } | ItemKind::Use { .. } | ItemKind::ExternFn { .. } | ItemKind::ExternVar { .. } => {}
         }
     }
+    let lines = Lines::of(src);
     let out: Vec<String> = found
         .iter()
         .map(|(span, pname)| {
-            let (line0, col0) = span_start(src, *span);
+            let (line0, col0) = lines.at(span.start());
             format!(
                 "{{\"position\":{{\"line\":{},\"character\":{}}},\"label\":\"{}:\"{}}}",
                 line0,

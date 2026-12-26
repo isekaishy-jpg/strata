@@ -9,9 +9,10 @@ use super::build::{compile, file_request};
 use super::report::grouped;
 use super::{Failure, Invocation, Outcome};
 use crate::driver::{BuildRequest, BuildResult, Output, Product};
+use crate::locate;
 
 fn read_text(path: &Path) -> Result<String, Failure> {
-    fs::read_to_string(path).map_err(|e| Failure::failed(format!("failed to read {}: {e}", path.display())))
+    locate::read_text(path).map_err(|e| Failure::failed(format!("failed to read {}: {e}", path.display())))
 }
 
 fn read_bytes(path: &Path) -> Result<Vec<u8>, Failure> {
@@ -22,8 +23,30 @@ fn write_file(path: &Path, bytes: &[u8]) -> Outcome {
     fs::write(path, bytes).map_err(|e| Failure::failed(format!("failed to write {}: {e}", path.display())))
 }
 
+/// Refuse to write `made` where one of them is a file that was `read` to make it, by whatever name, or
+/// two of them are one file: what was there would be gone.
+pub(super) fn keep_what_is_read<'a>(made: &[&Path], read: impl Iterator<Item = &'a Path>) -> Outcome {
+    let known: Vec<(&Path, Option<PathBuf>)> = made.iter().map(|path| (*path, locate::identity(path).ok())).collect();
+    for from in read {
+        let Ok(from) = locate::identity(from) else { continue };
+        if let Some((path, _)) = known.iter().find(|(_, is)| is.as_ref() == Some(&from)) {
+            return Err(Failure::failed(format!("{} is read here, and would be written over: give another name with -o", path.display())));
+        }
+    }
+    let lower = |path: &Path| path.to_string_lossy().to_lowercase();
+    for (at, one) in made.iter().enumerate() {
+        if made[..at].iter().any(|other| lower(other) == lower(one)) {
+            return Err(Failure::failed(format!("{} would be written twice, once over the other: give another name with -o", one.display())));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn new(inv: &Invocation) -> Outcome {
     let name = &inv.args[0];
+    if inv.flag("--kit") && inv.flag("--megakit") {
+        return Err(Failure::misuse("--kit and --megakit each ask for a different project; give one"));
+    }
     let dir = PathBuf::from(name);
     let (what, created) = if inv.flag("--kit") {
         ("kit", crate::project::scaffold_kit(&dir, name))
@@ -39,7 +62,8 @@ pub(super) fn new(inv: &Invocation) -> Outcome {
 
 /// What a command that takes a file or a folder was given: the file, or every `.str` file
 /// under the folder (the folder the command was run in, when it was given nothing), sorted,
-/// build output and hidden folders left out. With whether it was a folder.
+/// build output, hidden folders and links left out: what a link leads to is another folder's,
+/// or this one again. With whether it was a folder.
 fn sources(inv: &Invocation) -> Result<(Vec<PathBuf>, bool), Failure> {
     let given = inv.args.first().map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
     if !given.is_dir() {
@@ -52,6 +76,9 @@ fn sources(inv: &Invocation) -> Result<(Vec<PathBuf>, bool), Failure> {
         for entry in entries.flatten() {
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
+            if entry.file_type().is_ok_and(|t| t.is_symlink()) {
+                continue;
+            }
             if path.is_dir() {
                 if !name.starts_with('.') && name != "build" && name != "target" {
                     folders.push(path);
@@ -70,6 +97,9 @@ fn sources(inv: &Invocation) -> Result<(Vec<PathBuf>, bool), Failure> {
 }
 
 pub(super) fn fmt(inv: &Invocation) -> Outcome {
+    if inv.flag("--check") && inv.flag("--write") {
+        return Err(Failure::misuse("--check says what is to be formatted, and --write formats it; give one"));
+    }
     let (inputs, folder) = sources(inv)?;
     if folder && !inv.flag("--check") && !inv.flag("--write") {
         return Err(Failure::misuse("a folder is formatted in place or checked: give --write or --check"));
@@ -127,7 +157,7 @@ pub(super) fn lint(inv: &Invocation) -> Outcome {
     let (inputs, folder) = sources(inv)?;
     let mut broken = 0;
     for input in &inputs {
-        let hints = fs::read_to_string(input)
+        let hints = locate::read_text(input)
             .map_err(|e| Failure::failed(format!("{}: {e}", input.display())))
             .and_then(|src| crate::lint::lint_source(input, &src).map_err(Failure::failed));
         let hints = match hints {
@@ -175,6 +205,7 @@ pub(super) fn doc(inv: &Invocation) -> Outcome {
         .map_err(Failure::failed)?;
     match inv.value("-o") {
         Some(out) => {
+            keep_what_is_read(&[Path::new(out)], [input.as_path()].into_iter())?;
             write_file(Path::new(out), md.as_bytes())?;
             inv.report.status("Wrote", format!("API docs to {out}"));
         }
@@ -206,6 +237,7 @@ fn doc_index(inv: &Invocation, dir: &Path) -> Outcome {
     }
     match inv.value("-o") {
         Some(out) => {
+            keep_what_is_read(&[Path::new(out)], sources(inv)?.0.iter().map(PathBuf::as_path))?;
             write_file(Path::new(out), list.as_bytes())?;
             inv.report.status("Wrote", format!("module list to {out}"));
         }
@@ -221,7 +253,7 @@ pub(super) fn bench_program(inv: &Invocation) -> Outcome {
     }
     let input = inv.file();
     let text = inv.value("--runs").unwrap_or_default();
-    let runs = text.parse::<usize>().map_err(|_| Failure::misuse(format!("--runs needs a whole number, not '{text}'")))?;
+    let runs = text.parse::<usize>().ok().filter(|n| *n > 0).ok_or_else(|| Failure::misuse(format!("--runs needs a whole number above 0, not '{text}'")))?;
     // The file is built as `build` and `run` build it, so it sees the kits of its project.
     let started = Instant::now();
     let request = file_request(inv, &input, Product::Program)?;
@@ -324,6 +356,7 @@ pub(super) fn inspect(inv: &Invocation) -> Outcome {
 
 pub(super) fn link(inv: &Invocation) -> Outcome {
     let out_path = PathBuf::from(inv.value("-o").unwrap_or("a.exe"));
+    keep_what_is_read(&[&out_path], inv.args.iter().map(Path::new))?;
     let mut buffers = Vec::new();
     for path in &inv.args {
         buffers.push(read_bytes(Path::new(path))?);
@@ -353,6 +386,9 @@ pub(super) fn ar(inv: &Invocation) -> Outcome {
                 return Err(Failure::misuse("'strata ar create' needs <out.lib> and at least one <a.obj>"));
             }
             let out_path = PathBuf::from(&inv.args[1]);
+            if keep_what_is_read(&[&out_path], inv.args[2..].iter().map(Path::new)).is_err() {
+                return Err(Failure::failed(format!("{} is read here, and would be written over: give the library another name", out_path.display())));
+            }
             let mut names = Vec::new();
             let mut buffers = Vec::new();
             for arg in &inv.args[2..] {
@@ -395,15 +431,12 @@ pub(super) fn clean(inv: &Invocation) -> Outcome {
         return Err(Failure::failed(format!("there is no {MANIFEST_NAME} here or in a folder above, so there is nothing to clean")));
     };
     // What the build made is there, and never what it is made from.
-    for project in &projects {
-        let sources = project.entry().into_iter().chain([project.src_dir()]).chain(project.package.files.iter().chain(&project.package.objects).map(|f| project.root.join(f)));
-        if let Some(source) = sources.into_iter().find(|path| path.starts_with(&build)) {
-            return Err(Failure::failed(format!(
-                "{} is in {}, which is where builds go: it would be removed with them",
-                crate::locate::display(&source),
-                crate::locate::display(&build)
-            )));
-        }
+    if let Some(source) = Project::kept_in(&build, &projects) {
+        return Err(Failure::failed(format!(
+            "{} is in {}, which is where builds go: it would be removed with them",
+            crate::locate::display(&source),
+            crate::locate::display(&build)
+        )));
     }
     if !build.exists() {
         inv.report.status("Nothing", format!("to clean: there is no {}", crate::locate::display(&build)));

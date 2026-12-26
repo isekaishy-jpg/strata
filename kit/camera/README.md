@@ -1,6 +1,6 @@
 # `kit.camera`: cameras
 
-Reference for Strata `v1.10.3`: what the kit holds and what it expects of its caller. For signatures, settings and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/camera/boom.str`).
+Reference for Strata `v1.10.5`: what the kit holds and what it expects of its caller. For signatures, settings and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/camera/boom.str`).
 
 A camera here is a value with a `step`, and what comes out is a `Pose`: a place, a turn and a lens. The kit reads no keys, draws nothing and knows no physics. It is for games in space and in a plane, editors and viewers, maps, films and headsets.
 

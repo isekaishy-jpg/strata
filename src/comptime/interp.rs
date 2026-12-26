@@ -20,7 +20,7 @@ use super::value::Value;
 use crate::ast::{BinaryOp, CallConv, UnaryOp};
 use crate::builtins::Intrinsic;
 use crate::ir::{BlockId, Instr, IrFn, IrLowerer, IrTy, MemSize, ProgramView, Terminator, VReg};
-use crate::typed_ast::{TypedBlock, TypedExpr, TypedExprKind, TypedFn, TypedStmt};
+use crate::typed_ast::{NOWHERE, TypedBlock, TypedExpr, TypedExprKind, TypedFn, TypedStmt};
 use crate::types::{FnId, GlobalId, Ty};
 use crate::quick::HashMap;
 use std::rc::Rc;
@@ -445,7 +445,10 @@ impl<'a> Machine<'a> {
         w[..len].copy_from_slice(b);
         let raw = u64::from_le_bytes(w);
         Ok(match size {
-            MemSize::F32 => (f32::from_bits(raw as u32) as f64).to_bits(),
+            MemSize::F32 => match arith::held_f32(raw as u32) {
+                Some(v) => v.to_bits(),
+                None => return Err(EvalError::NotConstant("an `f32` that is a signalling NaN".into())),
+            },
             MemSize::F64 | MemSize::B8 => raw,
             _ => arith::hold(raw as i64, len as u32 * 8, signed) as u64,
         })
@@ -556,7 +559,7 @@ impl<'a> Machine<'a> {
             .frames
             .iter()
             .map(|f| {
-                let name = readable(&f.func.name);
+                let name = crate::diag::readable(&f.func.name);
                 if f.line > 0 { format!("{name} (line {})", f.line) } else { name }
             })
             .collect();
@@ -570,17 +573,17 @@ impl<'a> Machine<'a> {
         }
         let tf = &self.view.functions[id];
         if tf.conv.is_foreign() {
-            return Err(EvalError::NotConstant(format!("`{}`, a function for foreign code", readable(&tf.name))));
+            return Err(EvalError::NotConstant(format!("`{}`, a function for foreign code", crate::diag::readable(&tf.name))));
         }
         if !(self.ready)(id) {
             return Err(EvalError::NotConstant(format!(
                 "`{}`, which is still being checked: a function cannot run at compile time from inside itself or its group",
-                readable(&tf.name)
+                crate::diag::readable(&tf.name)
             )));
         }
         let f = Rc::new(match tf.instead {
             Some(crate::builtins::Instead::WhenCompiling(n)) => {
-                let number = TypedExpr { ty: tf.ret.clone(), kind: TypedExprKind::Int(n) };
+                let number = TypedExpr { ty: tf.ret.clone(), kind: TypedExprKind::Int(n), at: NOWHERE };
                 let gives = if tf.ret == Ty::Void { None } else { Some(number) };
                 let body = TypedBlock::made(vec![TypedStmt::Return(gives)]);
                 self.lowerer.lower_fn(&TypedFn { body, ..tf.clone() })
@@ -696,7 +699,7 @@ impl<'a> Machine<'a> {
             };
         }
         match ins {
-            Instr::Lanes { .. } | Instr::Below { .. } => {}
+            Instr::Lanes { .. } | Instr::Below { .. } | Instr::Ended { .. } | Instr::Filled { .. } => {}
             Instr::WideLoad { .. } | Instr::WideStore { .. } | Instr::WideOp { .. } | Instr::WideMath { .. } | Instr::Splat { .. } | Instr::Shuffle { .. } | Instr::WideSelect { .. } | Instr::WideMask { .. } => {
                 unreachable!("lanes are made by the optimizer, after which nothing is interpreted")
             }
@@ -820,8 +823,7 @@ impl<'a> Machine<'a> {
             Instr::CallExtern { extern_id, .. } => return Err(self.stop(self.foreign(*extern_id))),
             Instr::Intrinsic { op: Intrinsic::Fault, args, .. } => {
                 let msg = check!(self.read_bytes(regs[args[0]], regs[args[1]] as usize));
-                let text: String = msg.iter().map(|&b| b as char).collect();
-                return Err(self.stop(EvalError::Fault(text.trim_end().to_string())));
+                return Err(self.stop(EvalError::Fault(String::from_utf8_lossy(&msg).trim_end().to_string())));
             }
             Instr::Intrinsic { op: Intrinsic::Keep, .. } => {}
             Instr::Intrinsic { op: Intrinsic::Same, dst, args } => {
@@ -854,23 +856,6 @@ impl<'a> Machine<'a> {
         let e = &self.lowerer.externs()[extern_id];
         EvalError::NotConstant(format!("foreign code, `{}!{}`", e.dll, e.name))
     }
-}
-
-/// A function's name as written: without the module prefix and instance number the compiler
-/// gives it (`m3_Vec__push_mono26` is `Vec.push`).
-pub(crate) fn readable(name: &str) -> String {
-    let rest = name.strip_prefix('m').unwrap_or(name);
-    let mut n = match rest.split_once('_') {
-        Some((digits, n)) if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) => n,
-        _ => name,
-    };
-    if let Some((base, digits)) = n.rsplit_once("_mono")
-        && !digits.is_empty()
-        && digits.bytes().all(|b| b.is_ascii_digit())
-    {
-        n = base;
-    }
-    n.replace("__", ".")
 }
 
 fn mem_len(size: MemSize) -> usize {
@@ -977,7 +962,7 @@ fn locals_in_expr(e: &TypedExpr, used: &mut crate::quick::HashSet<String>, decla
         K::Local(n) => {
             used.insert(n.clone());
         }
-        K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::TypeInfo(_) | K::Char(_) | K::Null | K::Global(_) | K::FnRef(_) | K::ExternRef(_) => {}
+        K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::TypeInfo(_) | K::Char(_) | K::Null | K::Left | K::Global(_) | K::FnRef(_) | K::ExternRef(_) => {}
         K::Unary { expr, .. } | K::Cast { expr, .. } | K::OptWrap(expr) | K::OptHas(expr) | K::OptValue(expr) => go(expr),
         K::Binary { left, right, .. } => {
             go(left);
@@ -1082,7 +1067,7 @@ fn locals_in_block(b: &TypedBlock, used: &mut crate::quick::HashSet<String>, dec
                 match &**kind {
                     TypedLoopKind::Infinite => {}
                     TypedLoopKind::While(c) => locals_in_expr(c, used, declared),
-                    TypedLoopKind::Range { var, start, end } => {
+                    TypedLoopKind::Range { var, start, end, .. } => {
                         declared.insert(var.clone());
                         locals_in_expr(start, used, declared);
                         locals_in_expr(end, used, declared);
@@ -1108,16 +1093,5 @@ fn locals_in_block(b: &TypedBlock, used: &mut crate::quick::HashSet<String>, dec
             TypedStmt::Defer(inner) | TypedStmt::ErrDefer(inner) => locals_in_block(&TypedBlock::made(vec![(**inner).clone()]), used, declared),
             TypedStmt::Block(inner) => locals_in_block(inner, used, declared),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn names_read_as_written() {
-        assert_eq!(super::readable("m3_Vec__push_mono26"), "Vec.push");
-        assert_eq!(super::readable("m0_step"), "step");
-        assert_eq!(super::readable("m12_heap_alloc"), "heap_alloc");
-        assert_eq!(super::readable("main"), "main");
     }
 }

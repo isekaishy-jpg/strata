@@ -7,7 +7,8 @@ test use std.atomic
 test use std.time
 
 // RAILS' COPY, for its `native` check (REFERENCE.md §12; M327): built in place of `std.sync` when
-// rails runs a program for real. A `Mutex` knows its owner: released by another thread, or taken
+// rails runs a program for real. A `Mutex`, an `RwLock` and a `Once` know their owner, and a thread
+// the locks it holds to read: released by another thread, taken again by the one that has it, or taken
 // while holding locks that some thread took the other way round (a cycle in the order locks are
 // taken, a deadlock waiting to happen), the program stops; so it does on a wait for a thread whose
 // handle was closed, or a second close. Each stop writes `rails native: ...` and the stack.
@@ -69,8 +70,8 @@ up type Mutex = {
 threadlocal var HELD: [32]u64 = [0; 32]
 threadlocal var HELD_COUNT: i64 = 0
 
-// The order locks are taken in: each pair a lock held and one taken while holding it, by their numbers,
-// the last `ORDERS` learnt.
+// The order locks are taken in: each pair a lock held and one taken while holding it, the last `ORDERS`
+// learnt. Each is its lock's number twice, and one more where it is held, or taken, only to read.
 let ORDERS: i64 = 4096
 type Order = { pairs: [8192]u64 = [0; 8192], count: i64 = 0, next: i64 = 0, lock: u32 = 0, locks: u32 = 0 }
 var order: Order = Order {}
@@ -95,7 +96,12 @@ fn atomic_take(p: *u32) -> bool {
     return v != 0
 }
 
-// Whether `to` is reached from `from` in the lock order (under `order.lock`).
+// Whether some thread that takes `a` may wait for one that holds `b`: the same lock, and not both to read.
+fn rails_waits(a: u64, b: u64) -> bool {
+    return (a >> 1) == (b >> 1) && (a & b & 1) == 0
+}
+
+// Whether taking `from` may come to wait for the one that holds `to` (under `order.lock`).
 fn order_reaches(from: u64, to: u64) -> bool {
     var todo: [256]u64 = [0; 256]
     var seen: [256]u64 = [0; 256]
@@ -105,7 +111,7 @@ fn order_reaches(from: u64, to: u64) -> bool {
     loop n > 0 {
         n -= 1
         let at = todo[n]
-        if at == to { return true }
+        if rails_waits(at, to) { return true }
         var known = false
         loop k in 0..s {
             if seen[k] == at { known = true }
@@ -114,7 +120,7 @@ fn order_reaches(from: u64, to: u64) -> bool {
         seen[s] = at
         s += 1
         loop i in 0..order.count {
-            if order.pairs[2 * i] == at && n < 256 {
+            if rails_waits(at, order.pairs[2 * i]) && n < 256 {
                 todo[n] = order.pairs[2 * i + 1]
                 n += 1
             }
@@ -123,41 +129,69 @@ fn order_reaches(from: u64, to: u64) -> bool {
     return false
 }
 
-// The number of lock `m`, given here to one that has none.
-fn rails_number(m: *Mutex) -> u64 {
-    if atomic.load(&m.id, atomic.Order.Acquire) == 0 {
+// The number of the lock that keeps it at `id`, given here to one that has none.
+fn rails_number(id: *u32) -> u64 {
+    if atomic.load(id, atomic.Order.Acquire) == 0 {
         let n = atomic.fetch_add(&order.locks, 1 as u32, atomic.Order.Relaxed) + 1
-        let _ = atomic.compare_exchange(&m.id, 0 as u32, n, atomic.Order.AcqRel)
+        let _ = atomic.compare_exchange(id, 0 as u32, n, atomic.Order.AcqRel)
     }
-    return atomic.load(&m.id, atomic.Order.Acquire) as u64
+    return atomic.load(id, atomic.Order.Acquire) as u64
 }
 
-// Thread takes lock number `m` while holding `HELD`: the order checked, then the lock held.
-fn rails_taken(m: u64) {
-    loop atomic_take(&order.lock) {}
-    loop i in 0..HELD_COUNT {
-        let h = HELD[i]
-        if h == m { continue }
-        if order_reaches(m, h) {
-            atomic.store(&order.lock, 0 as u32, atomic.Order.Release)
-            rails_stop("takes a lock while holding another, but the two were taken the other way round before: threads taking them in both orders at once wait for each other forever")
-        }
-        var known = false
-        loop k in 0..order.count {
-            if order.pairs[2 * k] == h && order.pairs[2 * k + 1] == m { known = true }
-        }
-        if !known {
-            order.pairs[2 * order.next] = h
-            order.pairs[2 * order.next + 1] = m
-            order.next = (order.next + 1) % ORDERS
-            if order.count < ORDERS { order.count += 1 }
-        }
+// The locks this thread holds to read, by number; and whether there was once no room for one.
+threadlocal var READING: [32]u64 = [0; 32]
+threadlocal var READING_COUNT: i64 = 0
+threadlocal var READING_LOST: bool = false
+
+// Where lock number `n` is among those this thread holds to read, or -1.
+fn rails_reading(n: u64) -> i64 {
+    loop i in 0..READING_COUNT {
+        if READING[i] == n { return i }
     }
-    atomic.store(&order.lock, 0 as u32, atomic.Order.Release)
+    return -1
+}
+
+fn rails_reads(n: u64) {
+    if READING_COUNT == 32 {
+        READING_LOST = true
+        return
+    }
+    READING[READING_COUNT] = n
+    READING_COUNT += 1
+}
+
+fn rails_held(m: u64) {
     if HELD_COUNT < 32 {
         HELD[HELD_COUNT] = m
         HELD_COUNT += 1
     }
+}
+
+// Thread takes `m` while holding `h`, each as `order` keeps them (under `order.lock`).
+fn rails_ordered(h: u64, m: u64) {
+    if (h >> 1) == (m >> 1) { return }
+    if order_reaches(m, h) {
+        atomic.store(&order.lock, 0 as u32, atomic.Order.Release)
+        rails_stop("takes a lock while holding another, but the two were taken the other way round before: threads taking them in both orders at once wait for each other forever")
+    }
+    loop k in 0..order.count {
+        if order.pairs[2 * k] == h && order.pairs[2 * k + 1] == m { return }
+    }
+    order.pairs[2 * order.next] = h
+    order.pairs[2 * order.next + 1] = m
+    order.next = (order.next + 1) % ORDERS
+    if order.count < ORDERS { order.count += 1 }
+}
+
+// Thread is about to take lock number `m`, to read or to write, and may wait for it: the order checked
+// against each it holds.
+fn rails_taken(m: u64, reads: bool) {
+    if HELD_COUNT == 0 && READING_COUNT == 0 { return }
+    let taken = m * 2 + (if reads { 1 as u64 } else { 0 })
+    loop atomic_take(&order.lock) {}
+    loop i in 0..HELD_COUNT { rails_ordered(HELD[i] * 2, taken) }
+    loop i in 0..READING_COUNT { rails_ordered(READING[i] * 2 + 1, taken) }
+    atomic.store(&order.lock, 0 as u32, atomic.Order.Release)
 }
 
 // Thread gives up lock number `m`.
@@ -290,7 +324,8 @@ up fn Mutex.lock(m: *Mutex) {
     if m.owner == me {
         rails_stop("takes a lock it already holds, which it would wait for forever")
     }
-    rails_taken(rails_number(m))
+    rails_taken(rails_number(&m.id), false)
+    rails_held(rails_number(&m.id))
     AcquireSRWLockExclusive((&m.srw) as *u8)
     mem.rails_race_acquire(m as u64)
     m.owner = me
@@ -305,7 +340,7 @@ up fn Mutex.unlock(m: *Mutex) {
         rails_stop("releases a lock another thread holds")
     }
     m.owner = 0
-    rails_given(rails_number(m))
+    rails_given(rails_number(&m.id))
     mem.rails_race_release(m as u64)
     ReleaseSRWLockExclusive((&m.srw) as *u8)
 }
@@ -316,10 +351,7 @@ up fn Mutex.try_lock(m: *Mutex) -> bool {
     if TryAcquireSRWLockExclusive((&m.srw) as *u8) == 0 { return false }
     mem.rails_race_acquire(m as u64)
     m.owner = GetCurrentThreadId()
-    if HELD_COUNT < 32 {
-        HELD[HELD_COUNT] = rails_number(m)
-        HELD_COUNT += 1
-    }
+    rails_held(rails_number(&m.id))
     return true
 }
 
@@ -328,6 +360,9 @@ up fn Mutex.try_lock(m: *Mutex) -> bool {
 /// ever.
 up type RwLock = {
     srw: ?*u8 = null,
+    // Rails native: the thread that holds it to write (0: none), and its number, as a `Mutex`'s.
+    owner: u32 = 0,
+    id: u32 = 0,
 }
 
 // What those who held it to read did, which only one who holds it to write sees: another address in it.
@@ -336,27 +371,55 @@ fn rails_readers(l: *RwLock) -> u64 {
 }
 
 up fn RwLock.lock_read(l: *RwLock) {
+    if l.owner == GetCurrentThreadId() {
+        rails_stop("takes a lock to read that it already holds to write, which it would wait for forever")
+    }
+    let n = rails_number(&l.id)
+    if rails_reading(n) >= 0 {
+        rails_stop("takes a lock to read that it already holds to read: with a thread waiting to write in between, both wait forever")
+    }
+    rails_taken(n, true)
     AcquireSRWLockShared((&l.srw) as *u8)
     mem.rails_race_acquire(l as u64)
+    rails_reads(n)
 }
 
 /// Hold it to read if no thread is writing, without waiting: true if it is now held.
 up fn RwLock.try_lock_read(l: *RwLock) -> bool {
     if TryAcquireSRWLockShared((&l.srw) as *u8) == 0 { return false }
     mem.rails_race_acquire(l as u64)
+    rails_reads(rails_number(&l.id))
     return true
 }
 
 up fn RwLock.unlock_read(l: *RwLock) {
+    let at = rails_reading(rails_number(&l.id))
+    if at >= 0 {
+        READING_COUNT -= 1
+        READING[at] = READING[READING_COUNT]
+    } else if !READING_LOST {
+        rails_stop("releases a lock it does not hold to read")
+    }
     mem.rails_race_release(rails_readers(l))
     ReleaseSRWLockShared((&l.srw) as *u8)
 }
 
 /// Hold it to write, waiting until no other thread holds it at all.
 up fn RwLock.lock(l: *RwLock) {
+    let me = GetCurrentThreadId()
+    if l.owner == me {
+        rails_stop("takes a lock it already holds, which it would wait for forever")
+    }
+    let n = rails_number(&l.id)
+    if rails_reading(n) >= 0 {
+        rails_stop("takes a lock to write that it already holds to read, which it would wait for forever")
+    }
+    rails_taken(n, false)
+    rails_held(n)
     AcquireSRWLockExclusive((&l.srw) as *u8)
     mem.rails_race_acquire(l as u64)
     mem.rails_race_acquire(rails_readers(l))
+    l.owner = me
 }
 
 /// Hold it to write if no thread holds it, without waiting: true if it is now held.
@@ -364,10 +427,20 @@ up fn RwLock.try_lock(l: *RwLock) -> bool {
     if TryAcquireSRWLockExclusive((&l.srw) as *u8) == 0 { return false }
     mem.rails_race_acquire(l as u64)
     mem.rails_race_acquire(rails_readers(l))
+    l.owner = GetCurrentThreadId()
+    rails_held(rails_number(&l.id))
     return true
 }
 
 up fn RwLock.unlock(l: *RwLock) {
+    if l.owner == 0 {
+        rails_stop("releases a lock no thread holds")
+    }
+    if l.owner != GetCurrentThreadId() {
+        rails_stop("releases a lock another thread holds")
+    }
+    l.owner = 0
+    rails_given(rails_number(&l.id))
     mem.rails_race_release(l as u64)
     ReleaseSRWLockExclusive((&l.srw) as *u8)
 }
@@ -384,26 +457,42 @@ let ONCE_FAILED: u32 = 4
 ///     // The table is ready here, on every thread.
 up type Once = {
     state: ?*u8 = null,
+    // Rails native: the thread setting it up (0: none).
+    owner: u32 = 0,
 }
 
 /// True for the one thread that is to do the setting up, which then calls `finish` or `fail`. Others wait
 /// for it, and get false once it has finished; if it failed, one of them gets true. That thread must
 /// not call `begin` again before then: it would wait for itself.
 up fn Once.begin(o: *Once) -> bool {
+    let me = GetCurrentThreadId()
+    if o.owner == me {
+        rails_stop("begins a one-time setup it has begun and not finished, which it would wait for forever")
+    }
     var pending: i32 = 0
     let _ = InitOnceBeginInitialize((&o.state) as *u8, 0, &pending, null)
     mem.rails_race_acquire(o as u64)
+    if pending != 0 { o.owner = me }
     return pending != 0
+}
+
+fn rails_set_up(o: *Once) {
+    if o.owner != GetCurrentThreadId() {
+        rails_stop("finishes a one-time setup it did not begin")
+    }
+    o.owner = 0
 }
 
 /// It is set up: whatever this thread has written, the others see.
 up fn Once.finish(o: *Once) {
+    rails_set_up(o)
     mem.rails_race_release(o as u64)
     let _ = InitOnceComplete((&o.state) as *u8, 0, null)
 }
 
 /// It could not be set up: the next `begin`, or one that is waiting, is to try again.
 up fn Once.fail(o: *Once) {
+    rails_set_up(o)
     mem.rails_race_release(o as u64)
     let _ = InitOnceComplete((&o.state) as *u8, ONCE_FAILED, null)
 }
@@ -414,6 +503,14 @@ up fn Once.is_done(o: *Once) -> bool {
     if InitOnceBeginInitialize((&o.state) as *u8, ONCE_CHECK, &pending, null) == 0 || pending != 0 { return false }
     mem.rails_race_acquire(o as u64)
     return true
+}
+
+// Thread is about to wait on a condition with lock number `m`, which it gives up and takes again when it
+// wakes: after every other it still holds, whichever came first (BUG 759).
+fn rails_taken_again(m: u64) {
+    rails_given(m)
+    rails_taken(m, false)
+    rails_held(m)
 }
 
 /// A condition variable: threads wait on it, each with a `Mutex` held, until another wakes them.
@@ -428,6 +525,7 @@ up fn Cond.wait(c: *Cond, m: *Mutex) {
     if m.owner != GetCurrentThreadId() {
         rails_stop("waits on a condition variable without holding the lock it names")
     }
+    rails_taken_again(rails_number(&m.id))
     m.owner = 0
     mem.rails_race_release(m as u64)
     let _ = SleepConditionVariableSRW((&c.cv) as *u8, (&m.srw) as *u8, INFINITE, 0)
@@ -441,6 +539,7 @@ up fn Cond.wait_ms(c: *Cond, m: *Mutex, ms: u32) -> bool {
     if m.owner != GetCurrentThreadId() {
         rails_stop("waits on a condition variable without holding the lock it names")
     }
+    rails_taken_again(rails_number(&m.id))
     m.owner = 0
     mem.rails_race_release(m as u64)
     let woke = SleepConditionVariableSRW((&c.cv) as *u8, (&m.srw) as *u8, ms, 0) != 0

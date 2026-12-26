@@ -76,13 +76,15 @@ pub struct Given {
 /// Build `file` as the compiler does (with `options.tests`, its test program) for the exact engine.
 pub fn prepare(file: &Path, options: &Options) -> Result<Prepared, String> {
     let product = if options.tests { Product::Tests } else { Product::Program };
-    let request = crate::request_for(file, product)?;
+    let request = strata::driver::BuildRequest { denies_debug: true, ..crate::request_for(file, product)? };
     let (mut program, inputs) = strata::driver::check_with_inputs(&request).map_err(|d| d.to_string())?;
     let read: Vec<_> = inputs.files.iter().map(|f| f.0.clone()).collect();
     let files = strata::project::files::told(&exe_of(file), &request, &read)?;
     let tests = program.tests.iter().map(|t| (t.name.clone(), t.expects.clone())).collect();
     let sites = rewrite::rewrite(&mut program, options.strict);
-    let ir = strata::stack::with_room(|| IrLowerer::lower_by_elements(&program, true));
+    let mut ir = strata::stack::with_room(|| IrLowerer::lower_by_elements(&program, true));
+    crate::native::blocks_to_be_seen(&mut ir, true);
+    strata::opt::jump_where_calls_go_round(&mut ir);
     Ok(Prepared { ir, sites, tests, files })
 }
 
@@ -91,10 +93,10 @@ pub fn execute(p: &Prepared, file: &Path, options: &Options, given: &Given, out:
     let exe = exe_of(file).display().to_string();
     let mut host = host::Host::new(options.isolate, &exe, &options.args);
     if !options.isolate {
-        host.set_var(strata::project::files::TOLD, Some(&p.files));
+        let _ = host.set_var(strata::project::files::TOLD, Some(&p.files));
     }
     for (k, v) in &given.env {
-        host.set_var(k, Some(v));
+        let _ = host.set_var(k, Some(v));
     }
     host.stdin = given.stdin.clone();
     host.heard = given.heard.clone();

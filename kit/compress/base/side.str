@@ -1,0 +1,119 @@
+//! Work that is in parts, shared out by a `format.Many`, or done one part after another where there is none.
+//!
+//!     fn part(i: i64, to: *vec.Vec[u8], ctx: *u8) { ... }           // puts what it makes behind what is in `to`
+//!     side.join(s.many, blocks, part, &work as *u8, &out)           // all of them in their order, whoever made which
+
+use std.mem
+use std.sync
+use std.vec
+use kit.compress.format
+
+/// `body(i, ctx)` for every `i` from 0 to `n - 1`.
+up fn each(many: ?format.Many, n: i64, body: fn(i64, *u8), ctx: *u8) {
+    if many != null && n > 1 { return many.each(n, body, ctx) }
+    loop i in 0..n { body(i, ctx) }
+}
+
+/// The memory of another allocator for many threads, one at a time: whoever calls the kit may give it an `Arena`, which is for
+/// one only. `var safe = Shared { of: alloc }`, and the parts take theirs from `&safe`; what it gave is given back before it
+/// ends.
+up type Shared = { of: mem.Allocator, mu: sync.Mutex = sync.Mutex { } }
+up fn Shared.alloc(s: *Shared, size: u64, align: u64) -> ?^u8 {
+    s.mu.lock()
+    defer s.mu.unlock()
+    return s.of.alloc(size, align)
+}
+up fn Shared.resize(s: *Shared, p: ^u8, old_size: u64, new_size: u64, align: u64) -> bool {
+    s.mu.lock()
+    defer s.mu.unlock()
+    return s.of.resize(p, old_size, new_size, align)
+}
+up fn Shared.free(s: *Shared, p: ^u8, size: u64, align: u64) {
+    s.mu.lock()
+    defer s.mu.unlock()
+    s.of.free(p, size, align)
+}
+
+type Join = { work: fn(i64, *vec.Vec[u8], *u8), ctx: *u8, parts: []vec.Vec[u8], alloc: mem.Allocator }
+fn one(i: i64, ctx: *u8) {
+    let j = ctx as *Join
+    let work = j.work
+    j.parts[i] = vec.Vec.new[u8](j.alloc)
+    work(i, &j.parts[i], j.ctx)
+}
+
+/// Puts what `work` makes for every `i` from 0 to `n - 1` at the end of `out`, in that order. Alone it writes there at once;
+/// many each write to a `Vec` of its own. `work` takes its memory from the `alloc` of the `Vec` it is given, and from no other:
+/// that one is for many threads, whatever `out` has.
+up fn join(many: ?format.Many, n: i64, work: fn(i64, *vec.Vec[u8], *u8), ctx: *u8, out: *vec.Vec[u8]) {
+    if many == null || n < 2 {
+        loop i in 0..n { work(i, out, ctx) }
+        return
+    }
+    let alloc = out.alloc
+    let parts = mem.alloc_array[vec.Vec[u8]](alloc, n)[0..n]
+    var safe = Shared { of: alloc }
+    var j = Join { work, ctx, parts, alloc: &safe }
+    many.each(n, one, &j as *u8)
+    var all = 0
+    loop i in 0..n { all += parts[i].len }
+    out.reserve(all)
+    loop i in 0..n {
+        out.extend(parts[i].slice())
+        parts[i].free()
+    }
+    mem.free_array[vec.Vec[u8]](alloc, parts.ptr, n)
+}
+
+/// What went wrong where several work: of all that is noted that of the lowest `i` stays, so that it is the same whoever was
+/// first.
+up type Failed = { at: i64 = 1 << 62, why: format.Err = format.Err.Failed, mu: sync.Mutex = sync.Mutex { } }
+up fn Failed.note(f: *Failed, i: i64, why: format.Err) {
+    f.mu.lock()
+    if i < f.at {
+        f.at = i
+        f.why = why
+    }
+    f.mu.unlock()
+}
+/// Whether something did before `i`, so that it need not be done any more.
+up fn Failed.before(f: *Failed, i: i64) -> bool {
+    f.mu.lock()
+    defer f.mu.unlock()
+    return f.at < i
+}
+/// To be asked when all are back.
+up fn Failed.or_ok(f: *Failed) -> void ! format.Err { return if f.at < 1 << 62 { err(f.why) } else { ok() } }
+
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use kit.compress.base.prove
+
+test fn letters(i: i64, to: *vec.Vec[u8], ctx: *u8) { loop _ in 0..i { to.push('a' as u8 + i as u8) } }
+
+test "the parts stand in their order, whoever makes them and when" {
+    var b = prove.Backwards { }
+    var nothing: u8 = 0
+    let by: ?format.Many = &b
+    loop many in [by, null][..] {
+        var out = vec.Vec.new[u8](&testing.alloc)
+        defer out.free()
+        out.push('-')
+        join(many, 4, letters, &nothing, &out)
+        assert((out.slice() as str) == "-bccddd")
+    }
+    assert(b.calls == 1)
+}
+
+test "of several failures the first by its place is told" {
+    var f = Failed { }
+    try f.or_ok()
+    f.note(7, format.Err.Corrupt)
+    f.note(3, format.Err.Mismatch)
+    f.note(5, format.Err.Truncated)
+    assert(f.before(4) && !f.before(3))
+    var why = format.Err.Failed
+    f.or_ok() catch |e| { why = e }
+    assert(why == format.Err.Mismatch)
+}

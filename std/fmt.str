@@ -124,11 +124,12 @@ up fn StringBuilder.len(sb: *StringBuilder) -> i64 {
 }
 
 up fn StringBuilder.push_repeat(sb: *StringBuilder, ch: u8, count: i64) {
-    var i: i64 = 0
-    loop i < count {
-        sb.push_byte(ch)
-        i += 1
-    }
+    if count <= 0 { return }
+    // Room for all of them first: a count no memory holds is told at once.
+    sb.buf.reserve(count)
+    let to = ^sb.buf.ptr[sb.buf.len]
+    loop i in 0..count { to[i] = ch }
+    sb.buf.len += count
 }
 
 /// Push `n` left-padded with `pad` (e.g. `'0'` or `' '`) to at least `width` characters.
@@ -270,7 +271,9 @@ snode printing {
                 let _ = w.write_str(": ")
             }
             if f.bit_width > 0 {
-                io.write_i64(w, reflect.bit_field(a, f))
+                // Its bits hold a number of its own type: a `bool`, or a `u64` past the largest `i64`.
+                var bits = reflect.bit_field(a, f)
+                write_at(w, reflect.Any { ptr: &bits as *u8, info: f.info }, depth)
             } else {
                 write_at(w, a.field(f), depth)
             }
@@ -436,7 +439,7 @@ up fn write_struct_info_bounded[T, W: io.Writer](dst: *W) {
 // What follows `:` in a place for a value: `{:[[fill]align][0][width][.precision][type]}`.
 // The compiler has checked it against the value; `kind` is 0 for none, or `x`, `X`, `b`, `o`.
 type Spec = {
-    fill: u8,
+    fill: str,
     align: u8,
     zero: bool,
     width: i64,
@@ -448,13 +451,30 @@ fn is_align(c: u8) -> bool {
     return c == '<' || c == '>' || c == '^'
 }
 
+// The number at `f[at.*]`, past which `at` is moved.
+fn parse_count(f: str, at: *i64) -> i64 {
+    var n: i64 = 0
+    loop at.* < f.len && f[at.*] >= '0' && f[at.*] <= '9' {
+        // Eighteen digits always fit.
+        if n > 99999999999999999 {
+            panic("fmt: a number in the format is too large")
+        }
+        n = n * 10 + (f[at.*] - '0') as i64
+        at.* += 1
+    }
+    return n
+}
+
 fn parse_spec(f: str) -> Spec {
-    var s = Spec { fill: ' ', align: 0, zero: false, width: 0, precision: -1, kind: 0 }
+    var s = Spec { fill: " ", align: 0, zero: false, width: 0, precision: -1, kind: 0 }
     var i: i64 = 0
-    if f.len >= 2 && is_align(f[1]) {
-        s.fill = f[0]
-        s.align = f[1]
-        i = 2
+    // A fill is one character, which may be several bytes.
+    var first: i64 = 1
+    loop first < f.len && (f[first] & 0xC0) == 0x80 { first += 1 }
+    if f.len > first && is_align(f[first]) {
+        s.fill = f[0..first]
+        s.align = f[first]
+        i = first + 1
     } else if f.len >= 1 && is_align(f[0]) {
         s.align = f[0]
         i = 1
@@ -463,17 +483,10 @@ fn parse_spec(f: str) -> Spec {
         s.zero = true
         i += 1
     }
-    loop i < f.len && f[i] >= '0' && f[i] <= '9' {
-        s.width = s.width * 10 + (f[i] - '0') as i64
-        i += 1
-    }
+    s.width = parse_count(f, &i)
     if i < f.len && f[i] == '.' {
         i += 1
-        s.precision = 0
-        loop i < f.len && f[i] >= '0' && f[i] <= '9' {
-            s.precision = s.precision * 10 + (f[i] - '0') as i64
-            i += 1
-        }
+        s.precision = parse_count(f, &i)
     }
     if i < f.len {
         s.kind = f[i]
@@ -534,10 +547,9 @@ fn code_points(s: str) -> i64 {
     return n
 }
 
-fn write_fill(w: io.Writer, fill: u8, n: i64) {
-    var one: [1]u8 = [fill]
+fn write_fill(w: io.Writer, fill: str, n: i64) {
     loop i in 0..n {
-        let _ = w.write_str(one[0..1] as str)
+        let _ = w.write_str(fill)
     }
 }
 
@@ -567,14 +579,14 @@ fn write_padded(w: io.Writer, a: reflect.Any, s: Spec, text: str) {
     }
     let k = a.info.kind
     let number = k == reflect.Kind.Int || k == reflect.Kind.Uint || k == reflect.Kind.Float
-    if s.zero && s.align == 0 && number {
-        // Zeros go after the sign: -0042.
+    if s.zero && number {
+        // Zeros go after the sign: -0042. They fill the room, and leave nothing to place.
         var rest = text
         if rest.len > 0 && rest[0] == '-' {
             let _ = w.write_str("-")
             rest = rest[1..rest.len]
         }
-        write_fill(w, '0', pad)
+        write_fill(w, "0", pad)
         let _ = w.write_str(rest)
         return
     }
@@ -701,7 +713,7 @@ up fn format_args(alloc: mem.Allocator, f: str, args: []reflect.Any) -> str {
 /// `{}` or `{:...}`, takes the next value: `{:x}`, `{:X}`, `{:b}` and `{:o}` write an integer
 /// in base 16, 2 or 8, `{:.2}` a float with 2 decimals, and a width pads to it (`{:8}`, with
 /// `<`, `>` or `^` before it to place the value, a fill character before that, and `0` for
-/// zeros after a sign). `{{` and `}}` are `{` and `}`. Text is written as it is; inside a
+/// zeros after a sign, which fill the width whatever is to be placed). `{{` and `}}` are `{` and `}`. Text is written as it is; inside a
 /// record or array, as `write_any` writes it. The compiler provides this call: it checks
 /// the format, which must be written in the call, against the values.
 up fn print(f: str) {
@@ -742,6 +754,16 @@ test "bug193 values are written as strata writes them" {
     defer sb.free()
     fmt.write(&sb, "{} {} {}", g, 2.0, (1, 2))
     assert(sb.as_str() == "Grid { pair: (9, true), one: (4,), maybe: Shape.Circle(2.0), e: Empty {}, x: 1.5e-9, y: -3.0 } 2 (1, 2)")
+}
+
+test type Packed = { on: bool: 1, all: u64: 64, low: i64: 64, few: i32: 3 }
+
+test "bug622 a bit field is written as a value of its own type" {
+    let p = Packed { on: true, all: 0xFFFFFFFFFFFFFFFF, low: -2, few: -4 }
+    var sb = fmt.StringBuilder.new(&testing.alloc)
+    defer sb.free()
+    fmt.write(&sb, "{}", p)
+    assert(sb.as_str() == "Packed { on: true, all: 18446744073709551615, low: -2, few: -4 }")
 }
 
 test var inputs: [9]f64 = [
@@ -997,4 +1019,22 @@ test "bug298 a sound format is written, with its doubled braces" {
     let args: [1]reflect.Any = [reflect.of(&seven)]
     write_args(&sb, "a {} b {{}}", args[0..1])
     assert(sb.as_str() == "a 7 b {}")
+}
+
+test "bug643 zeros asked for beside a place are written" {
+    var a = mem.Arena.new(&mem.heap)
+    defer a.destroy()
+    assert(fmt.format(&a, "{:>04X} {:<04} {:*^06} {:>07.2}", 127, -7, 42, -1.5) == "007F -007 000042 -001.50")
+    assert(fmt.format(&a, "{:0>4} {:0<4} {:>4}|{:04}", 7, 7, 7, 7) == "0007 7000    7|0007")
+}
+
+test "bug695 a byte is repeated after what is there, or not at all" {
+    var sb = StringBuilder.new(&mem.heap)
+    defer sb.free()
+    sb.push_str("a")
+    sb.push_repeat('-', 0)
+    sb.push_repeat('-', -5)
+    sb.push_repeat('-', 3)
+    sb.push_str_padded("b", 40, '.')
+    assert(sb.len() == 44 && sb.as_str()[0..6] as str == "a---b." && sb.as_str()[43] == '.')
 }

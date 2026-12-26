@@ -1,0 +1,1090 @@
+//! Shkarin's PPMd without the coder behind it: what is to be expected after the last bytes, learned from all that came. `ppmd`
+//! is made of this, and the readers of 7z, RAR and ZIP.
+//!
+//! There are two variants of it in use. H, of 2001, is in 7z and RAR; I, of 2002, is in ZIP. They differ in a hundred small
+//! things, for which this has `if V == I`, and both are here to the bit as in 7-Zip, whose author gave his to the public. That
+//! goes for how memory is given out as well: once there is no more, both sides forget what they know, and it has to be at the
+//! same byte.
+//!
+//! Each context, that is what the last few bytes were, has the bytes that came after it, how often each, and the context that
+//! is one byte shorter. All of it is in one piece of memory, and what refers to something else in it is a number that counts
+//! from its beginning, 0 for none. The text itself lies at the front: a byte that came only once has as its next context a
+//! place in the text.
+//!
+//! Whatever bytes a reader is given, it does only what some writer could have made it do, and so stays within its memory.
+
+use std.mem
+
+up let H: i64 = 7
+up let I: i64 = 8
+
+// A byte that came, how often, and the context that it leads to.
+type State = { symbol: u8, freq: u8, low: u16, high: u16 }
+// `num` is how many bytes came after this; for I one less, with flags in its upper half. One with a single byte has that where
+// others have `sum` and `stats`.
+type Context = { num: u16, sum: u16, stats: u32, suffix: u32 }
+let STATE: i64 = 6
+let UNIT: i64 = 12
+let MOST_FREQ: i64 = 124
+let NEVER: u32 = 0xffffffff
+
+fn next_of(s: ^State) -> i64 { return (^(s as ^u8)[2] as ^u32)[0] as i64 }
+fn lead(s: ^State, to: i64) { (^(s as ^u8)[2] as ^u32)[0] = to as u32 }
+fn swap(a: ^State, b: ^State) {
+    let x = a[0]
+    a[0] = b[0]
+    b[0] = x
+}
+
+// Memory is given out in 38 sizes, 1 to 128 units: how many units each has, and the smallest for so many.
+let SIZES: i64 = 38
+fn units_of_size() -> [38]u8 {
+    var t = [0 as u8; 38]
+    var k = 0
+    loop i in 0..SIZES {
+        k += if i >= 12 { 4 } else { (i >> 2) + 1 }
+        t[i] = k as u8
+    }
+    return t
+}
+let UNITS: [38]u8 = units_of_size()
+fn size_of_units() -> [129]u8 {
+    var t = [0 as u8; 129]
+    var i = 0
+    loop n in 1..129 {
+        if n > UNITS[i] as i64 { i += 1 }
+        t[n] = i as u8
+    }
+    return t
+}
+let SIZE: [129]u8 = size_of_units()
+
+// Which row of odds is for so many: the first few have one each, then two share one, then three.
+fn steps(alone: i64) -> [260]u8 {
+    var t = [0 as u8; 260]
+    loop i in 0..alone { t[i] = i as u8 }
+    var (m, k) = (alone, 1)
+    loop i in alone..260 {
+        t[i] = m as u8
+        k -= 1
+        if k == 0 {
+            m += 1
+            k = m - (alone - 1)
+        }
+    }
+    return t
+}
+let STEPS_H: [260]u8 = steps(3)
+let STEPS_I: [260]u8 = steps(5)
+
+// How much is to be expected of a byte that never came, after one that nearly always does.
+let ESCAPE: [16]u8 = [25, 14, 9, 7, 5, 5, 4, 4, 4, 3, 3, 3, 2, 2, 2, 2]
+let FIRST: [8]i64 = [0x3cdd, 0x1f3f, 0x59bf, 0x48f3, 0x64a1, 0x5abc, 0x6632, 0x6051]
+
+/// Odds that learn how often something new comes.
+up type See = { sum: u16, shift: u8, count: u8 }
+let BINS: i64 = 128 * 64
+let SEES: i64 = 25 * 32
+
+up type Model[V: i64] = {
+    b: ^u8,
+    size: i64,
+    // The context that is looked at and the longest one, and the byte that was found.
+    min: i64 = 0,
+    max: i64 = 0,
+    found: i64 = 0,
+    order: i64,
+    fall: i64 = 0,
+    escape: i64 = 0,
+    success: i64 = 0,
+    high: i64 = 0,
+    run: i64 = 0,
+    first_run: i64 = 0,
+    // The text up to `text`, free to `units`; from there what was given out, and between `lo` and `hi` nothing.
+    text: i64 = 0,
+    units: i64 = 0,
+    lo: i64 = 0,
+    hi: i64 = 0,
+    glue: i64 = 0,
+    free: [38]u32 = [0; 38],
+    many: [38]u32 = [0; 38],
+    // For I: whether it forgets only what is old when memory runs out.
+    cuts: bool,
+    bins: ^u16,
+    sees: ^See,
+    dummy: See = See { sum: 0, shift: 7, count: 64 },
+    // Bytes that are out of the question have the number of the turn here.
+    seen: [256]u8 = [0; 256],
+    turn: u8 = 0,
+    some: [256]u32 = [0; 256],
+    way: [66]u32 = [0; 66],
+    alloc: mem.Allocator,
+}
+
+// The text begins here, and is so placed that all else is at multiples of 4.
+fn Model.front[V: i64](k: *Model[V]) -> i64 { return 4 - (k.size & 3) }
+fn Model.context[V: i64](k: *Model[V], c: i64) -> ^Context { return ^k.b[c] as ^Context }
+fn Model.state[V: i64](k: *Model[V], s: i64) -> ^State { return ^k.b[s] as ^State }
+fn Model.word[V: i64](k: *Model[V], at: i64) -> ^u32 { return ^k.b[at] as ^u32 }
+
+/// How many bytes came after `c`.
+up fn Model.num[V: i64](k: *Model[V], c: i64) -> i64 {
+    let n = k.context(c)[0].num as i64
+    return if V == I { (n & 255) + 1 } else { n }
+}
+fn Model.set_num[V: i64](k: *Model[V], c: i64, n: i64) {
+    let x = k.context(c)
+    x[0].num = if V == I { (x[0].num & 0xff00) | (n - 1) as u16 } else { n as u16 }
+}
+fn Model.flags[V: i64](k: *Model[V], c: i64) -> i64 { return k.b[c + 1] as i64 }
+fn Model.set_flags[V: i64](k: *Model[V], c: i64, f: i64) { k.b[c + 1] = f as u8 }
+fn letter(x: u8) -> i64 { return if x >= 0x40 { 8 } else { 0 } }
+fn Model.suffix[V: i64](k: *Model[V], c: i64) -> i64 { return k.context(c)[0].suffix as i64 }
+// Where the states of `c` are.
+fn Model.stats[V: i64](k: *Model[V], c: i64) -> i64 { return k.context(c)[0].stats as i64 }
+
+/// Forgets all, as at the beginning.
+up fn Model.restart[V: i64](k: *Model[V]) {
+    k.free = [0; 38]
+    k.many = [0; 38]
+    k.text = k.front()
+    k.hi = k.text + k.size
+    k.units = k.hi - k.size / 8 / UNIT * 7 * UNIT
+    k.lo = k.units
+    k.glue = 0
+    k.fall = k.order
+    k.first_run = -(if k.order < 12 { k.order } else { 12 }) - 1
+    k.run = k.first_run
+    k.success = 0
+    // The one that knows nothing: each byte came once.
+    k.hi -= UNIT
+    k.min = k.hi
+    k.max = k.hi
+    let c = k.context(k.min)
+    k.found = k.lo
+    k.lo += 128 * UNIT
+    c[0] = Context { num: 0, sum: 257, stats: k.found as u32, suffix: 0 }
+    k.set_num(k.min, 256)
+    loop i in 0..256 { k.state(k.found + i * STATE)[0] = State { symbol: i as u8, freq: 1, low: 0, high: 0 } }
+
+    let rows = if V == I { 25 } else { 128 }
+    var n = 0
+    loop row in 0..rows {
+        if V == I { loop STEPS_I[n] as i64 == row { n += 1 } } else { n = row + 1 }
+        loop i in 0..64 { k.bins[row * 64 + i] = (16384 - FIRST[i & 7] / (n + 1)) as u16 }
+    }
+    n = 0
+    loop row in 0..SEES / 32 {
+        if V == I { loop n < 257 && STEPS_I[n + 3] as i64 == row + 3 { n += 1 } }
+        let mean = if V == I { 2 * n + 5 } else { 5 * row + 10 }
+        let x = See { sum: (mean << 3) as u16, shift: 3, count: if V == I { 7 } else { 4 } }
+        loop i in 0..32 { k.sees[row * 32 + i] = x }
+    }
+}
+
+/// `size` is how much memory it takes, 2 KB at least, and `order` how many bytes it looks back at most, 2 to 64, for I to 16.
+/// `cuts`, only for I, has it forget only what is old once the memory is full; then it takes 4 KB at least.
+up fn Model.new[V: i64](size: i64, order: i64, cuts: bool, alloc: mem.Allocator) -> ?Model[V] {
+    let b = mem.try_alloc_bytes(alloc, size + 4 + UNIT)
+    if b == null { return null }
+    var k = Model[V] {
+        b,
+        size,
+        order,
+        cuts,
+        bins: mem.alloc_array[u16](alloc, BINS),
+        sees: mem.alloc_array[See](alloc, SEES),
+        alloc,
+    }
+    k.restart()
+    return k
+}
+up fn Model.free[V: i64](k: *Model[V]) {
+    k.alloc.free(k.b, (k.size + 4 + UNIT) as u64, 1)
+    mem.free_array[u16](k.alloc, k.bins, BINS)
+    mem.free_array[See](k.alloc, k.sees, SEES)
+}
+
+// ---------------------------------------------------------------------------
+// The memory
+
+// Free pieces of a size are a list by their first number in H. In I that is `NEVER`, to know them by, then the next, and how
+// many units.
+fn Model.insert[V: i64](k: *Model[V], p: i64, size: i64) {
+    let w = k.word(p)
+    if V == I {
+        w[0] = NEVER
+        w[1] = k.free[size]
+        w[2] = UNITS[size] as u32
+        k.many[size] += 1
+    } else {
+        w[0] = k.free[size]
+    }
+    k.free[size] = p as u32
+}
+fn Model.remove[V: i64](k: *Model[V], size: i64) -> i64 {
+    let p = k.free[size] as i64
+    if V == I { k.many[size] -= 1 }
+    k.free[size] = k.word(p)[if V == I { 1 } else { 0 }]
+    return p
+}
+// Gives back `n` units, which may be of no size, but then are of two.
+fn Model.insert_units[V: i64](k: *Model[V], p: i64, n: i64) {
+    var i = SIZE[n] as i64
+    if UNITS[i] as i64 != n {
+        i -= 1
+        let first = UNITS[i] as i64
+        k.insert(p + first * UNIT, n - first - 1)
+    }
+    k.insert(p, i)
+}
+fn Model.split[V: i64](k: *Model[V], p: i64, old: i64, new: i64) {
+    let n = UNITS[new] as i64
+    k.insert_units(p + n * UNIT, UNITS[old] as i64 - n)
+}
+
+fn Model.insert_all[V: i64](k: *Model[V], p: i64, next: i64, units: i64) -> i64 {
+    var (at, n) = (p, units)
+    loop n > 128 {
+        k.insert(at, SIZES - 1)
+        at += 128 * UNIT
+        n -= 128
+    }
+    k.insert_units(at, n)
+    return next
+}
+// Puts free pieces that lie beside each other together.
+fn Model.glue_h[V: i64](k: *Model[V]) {
+    // For now each piece has: 0 to know it by and how many units, as two numbers in one, then the next and the one before it.
+    let head = k.front() + k.size
+    var n = head
+    k.glue = 255
+    loop i in 0..SIZES {
+        var next = k.free[i] as i64
+        k.free[i] = 0
+        loop next != 0 {
+            let w = k.word(next)
+            w[1] = n as u32
+            k.word(n)[2] = next as u32
+            n = next
+            next = w[0] as i64
+            w[0] = (UNITS[i] as u32) << 16
+        }
+    }
+    k.word(head)[0] = 1
+    k.word(head)[1] = n as u32
+    k.word(n)[2] = head as u32
+    if k.lo != k.hi { k.word(k.lo)[0] = 1 }
+    loop n != head {
+        let w = k.word(n)
+        var units = (w[0] >> 16) as i64
+        loop {
+            let y = k.word(n + units * UNIT)
+            units += (y[0] >> 16) as i64
+            if (y[0] & 0xffff) != 0 || units >= 0x10000 { break }
+            k.word(y[2] as i64)[1] = y[1]
+            k.word(y[1] as i64)[2] = y[2]
+            w[0] = (units as u32) << 16
+        }
+        n = w[1] as i64
+    }
+    n = k.word(head)[1] as i64
+    loop n != head { n = k.insert_all(n, k.word(n)[1] as i64, (k.word(n)[0] >> 16) as i64) }
+}
+fn Model.glue_i[V: i64](k: *Model[V]) {
+    k.glue = 1 << 13
+    k.many = [0; 38]
+    if k.lo != k.hi { k.word(k.lo)[0] = 0 }
+    var (first, last) = (0, 0)
+    loop i in 0..SIZES {
+        var next = k.free[i] as i64
+        k.free[i] = 0
+        loop next != 0 {
+            let w = k.word(next)
+            if w[2] != 0 {
+                if last == 0 { first = next } else { k.word(last)[1] = next as u32 }
+                last = next
+                loop {
+                    let y = k.word(next + w[2] as i64 * UNIT)
+                    if y[0] != NEVER { break }
+                    w[2] += y[2]
+                    y[2] = 0
+                }
+            }
+            next = w[1] as i64
+        }
+    }
+    if last != 0 { k.word(last)[1] = 0 }
+    loop first != 0 {
+        let w = k.word(first)
+        first = if w[2] != 0 { k.insert_all(first, w[1] as i64, w[2] as i64) } else { w[1] as i64 }
+    }
+}
+
+// Memory of a size from what is left, 0 if there is none.
+fn Model.rare[V: i64](k: *Model[V], size: i64) -> i64 {
+    if k.glue == 0 {
+        if V == I { k.glue_i() } else { k.glue_h() }
+        if k.free[size] != 0 { return k.remove(size) }
+    }
+    var i = size + 1
+    loop i < SIZES && k.free[i] == 0 { i += 1 }
+    if i == SIZES {
+        // From where the text would grow to.
+        let n = UNITS[size] as i64 * UNIT
+        k.glue -= 1
+        if k.units - k.text <= n { return 0 }
+        k.units -= n
+        return k.units
+    }
+    let p = k.remove(i)
+    k.split(p, i, size)
+    return p
+}
+fn Model.room[V: i64](k: *Model[V], size: i64) -> i64 {
+    if k.free[size] != 0 { return k.remove(size) }
+    let n = UNITS[size] as i64 * UNIT
+    if n <= k.hi - k.lo {
+        k.lo += n
+        return k.lo - n
+    }
+    return k.rare(size)
+}
+fn Model.copy_units[V: i64](k: *Model[V], to: i64, from: i64, n: i64) {
+    // Whole, though the last may be half used: the rest was perhaps never written, which a copy may carry and a number not.
+    mem.copy_bytes(k.word(to) as ^u8, k.word(from) as ^u8, n * UNIT)
+}
+fn Model.shrink[V: i64](k: *Model[V], p: i64, old: i64, new: i64) -> i64 {
+    let (a, b) = (SIZE[old] as i64, SIZE[new] as i64)
+    if a == b { return p }
+    if k.free[b] != 0 {
+        let to = k.remove(b)
+        k.copy_units(to, p, new)
+        k.insert(p, a)
+        return to
+    }
+    k.split(p, a, b)
+    return p
+}
+
+// ---------------------------------------------------------------------------
+// For I: what is done once there is no more memory
+
+fn Model.free_unit[V: i64](k: *Model[V], p: i64) { if p != k.units { k.insert(p, 0) } else { k.units += UNIT } }
+fn Model.used[V: i64](k: *Model[V]) -> i64 {
+    var n = 0
+    loop i in 0..SIZES { n += k.many[i] as i64 * UNITS[i] as i64 }
+    return k.size - (k.hi - k.lo) - (k.units - k.text) - n * UNIT
+}
+// Counts `c` anew, whose states are in `old` units; halves them if `scale` is 1.
+fn Model.refresh[V: i64](k: *Model[V], c: i64, old: i64, scale: i64) {
+    let y = k.context(c)
+    let n = k.num(c)
+    let at = k.shrink(y[0].stats as i64, old, (n + 1) >> 1)
+    y[0].stats = at as u32
+    let p = k.state(at)
+    var flags = k.flags(c) & (16 + 4 * scale)
+    var (esc, sum) = (y[0].sum as i64, 0)
+    loop i in 0..n {
+        let f = p[i].freq as i64
+        esc -= f
+        p[i].freq = ((f + scale) >> scale) as u8
+        sum += p[i].freq as i64
+        flags |= letter(p[i].symbol)
+    }
+    y[0].sum = (sum + ((esc + scale) >> scale)) as u16
+    k.set_flags(c, flags)
+}
+// The only state that is left goes into the context itself.
+fn Model.alone[V: i64](k: *Model[V], c: i64) {
+    var s = k.state(k.stats(c))[0]
+    s.freq = ((s.freq as i64 + 11) >> 3) as u8
+    k.set_flags(c, (k.flags(c) & 16) + letter(s.symbol))
+    k.state(c + 2)[0] = s
+}
+// Drops what is longer than the order allows or leads to the text, which is gone. Says where the context is, 0 if it is no
+// more.
+fn Model.cut[V: i64](k: *Model[V], c: i64, order: i64) -> i64 {
+    let n = k.num(c)
+    if n == 1 {
+        let s = k.state(c + 2)
+        if next_of(s) >= k.units {
+            lead(s, if order < k.order { k.cut(next_of(s), order + 1) } else { 0 })
+            if next_of(s) != 0 || order <= 9 { return c }
+        }
+        k.free_unit(c)
+        return 0
+    }
+    // Nearer to the end, if there is a place.
+    let units = (n + 1) >> 1
+    let size = SIZE[units] as i64
+    let old = k.stats(c)
+    if old <= k.units + 16384 && old <= k.free[size] as i64 {
+        let to = k.remove(size)
+        k.copy_units(to, old, units)
+        if old != k.units { k.insert(old, size) } else { k.units += UNITS[size] as i64 * UNIT }
+        k.context(c)[0].stats = to as u32
+    }
+    let at = k.stats(c)
+    var left = n
+    var i = n
+    loop i > 0 {
+        i -= 1
+        let s = k.state(at + i * STATE)
+        if next_of(s) < k.units {
+            left -= 1
+            lead(s, 0)
+            swap(s, k.state(at + left * STATE))
+        } else {
+            lead(s, if order < k.order { k.cut(next_of(s), order + 1) } else { 0 })
+        }
+    }
+    if left != n && order != 0 {
+        if left == 0 {
+            k.insert(at, size)
+            k.free_unit(c)
+            return 0
+        }
+        k.set_num(c, left)
+        if left == 1 {
+            k.alone(c)
+            k.insert(at, size)
+        } else {
+            k.refresh(c, units, (k.context(c)[0].sum as i64 > 16 * (left - 1)) as i64)
+        }
+    }
+    return c
+}
+// What is free where the text ends becomes room for it.
+fn Model.expand[V: i64](k: *Model[V]) {
+    var count: [38]i64 = [0; 38]
+    if k.lo != k.hi { k.word(k.lo)[0] = 0 }
+    loop k.word(k.units)[0] == NEVER {
+        let w = k.word(k.units)
+        w[0] = 0
+        count[SIZE[w[2] as i64] as i64] += 1
+        k.units += w[2] as i64 * UNIT
+    }
+    loop i in 0..SIZES {
+        var last = 0
+        var p = k.free[i] as i64
+        loop count[i] > 0 {
+            let next = k.word(p)[1]
+            if k.word(p)[0] == 0 {
+                if last == 0 { k.free[i] = next } else { k.word(last)[1] = next }
+                k.many[i] -= 1
+                count[i] -= 1
+            } else {
+                last = p
+            }
+            p = next as i64
+        }
+    }
+}
+// No memory while learning, at `at`: takes back what was learned so far, and then forgets all, or what is old.
+fn Model.restore[V: i64](k: *Model[V], at: i64) {
+    k.text = k.front()
+    var c = k.max
+    loop c != at {
+        let n = k.num(c) - 1
+        k.set_num(c, n)
+        if n == 1 {
+            let p = k.stats(c)
+            k.alone(c)
+            k.free_unit(p)
+        } else {
+            k.refresh(c, (n + 2) >> 1, 0)
+        }
+        c = k.suffix(c)
+    }
+    loop c != k.min {
+        let n = k.num(c)
+        if n == 1 {
+            k.b[c + 3] -= k.b[c + 3] >> 1
+        } else {
+            k.context(c)[0].sum += 4
+            if k.context(c)[0].sum as i64 > 124 + 4 * n { k.refresh(c, (n + 1) >> 1, 1) }
+        }
+        c = k.suffix(c)
+    }
+    if !k.cuts || k.used() < k.size >> 1 { return k.restart() }
+    loop k.suffix(k.max) != 0 { k.max = k.suffix(k.max) }
+    loop {
+        let _ = k.cut(k.max, 0)
+        k.expand()
+        if k.used() <= 3 * (k.size >> 2) { break }
+    }
+    k.glue = 0
+    k.fall = k.order
+    k.min = k.max
+}
+
+// ---------------------------------------------------------------------------
+// Learning
+
+// Where `x` is in `c`, that has more than one and has it.
+fn Model.place[V: i64](k: *Model[V], c: i64, x: u8) -> i64 {
+    var s = k.stats(c)
+    loop k.b[s] != x { s += STATE }
+    return s
+}
+
+// New contexts for the byte that was found, from the shortest to the longest that do not have one yet; 0 if there is no memory.
+// `skip` if the longest has it. In I, `first` may be where the byte is in the next shorter one.
+fn Model.branch[V: i64](k: *Model[V], skip: bool, first: i64, from: i64) -> i64 {
+    let b = k.b
+    let x = b[k.found]
+    let text = next_of(k.state(k.found))
+    var (c, many, known) = (from, 0, first)
+    if !skip {
+        k.way[0] = k.found as u32
+        many = 1
+    }
+    loop k.suffix(c) != 0 {
+        c = k.suffix(c)
+        var s = known
+        known = 0
+        if s == 0 {
+            if k.num(c) != 1 {
+                s = k.place(c, x)
+                if V == I && b[s + 1] as i64 < MOST_FREQ - 9 {
+                    b[s + 1] += 1
+                    k.context(c)[0].sum += 1
+                }
+            } else {
+                s = c + 2
+                if V == I && b[s + 1] < 24 && k.num(k.suffix(c)) == 1 { b[s + 1] += 1 }
+            }
+        }
+        let next = next_of(k.state(s))
+        if next != text {
+            c = next
+            if many == 0 { return c }
+            break
+        }
+        k.way[many] = s as u32
+        many += 1
+    }
+
+    // What comes after the byte, from the text.
+    let y = b[text]
+    var one = State { symbol: y, freq: 0, low: (text + 1) as u16, high: ((text + 1) >> 16) as u16 }
+    let n = k.num(c)
+    if n == 1 {
+        one.freq = b[c + 3]
+    } else {
+        let cf = b[k.place(c, y) + 1] as i64 - 1
+        let s0 = k.context(c)[0].sum as i64 - n - cf + (V == I) as i64
+        let more = if 2 * cf <= s0 { (5 * cf > s0) as i64 } else if V == I { (cf + 2 * s0 - 3) / s0 } else { (2 * cf + 3 * s0 - 1) / (2 * s0) }
+        one.freq = (1 + more) as u8
+    }
+    loop many > 0 {
+        var p = 0
+        if k.hi != k.lo {
+            k.hi -= UNIT
+            p = k.hi
+        } else {
+            p = if k.free[0] != 0 { k.remove(0) } else { k.rare(0) }
+            if p == 0 { return 0 }
+        }
+        k.context(p)[0].num = if V == I { ((2 * letter(x) + letter(y)) << 8) as u16 } else { 1 }
+        k.state(p + 2)[0] = one
+        k.context(p)[0].suffix = c as u32
+        many -= 1
+        lead(k.state(k.way[many] as i64), p)
+        c = p
+    }
+    return c
+}
+
+// For I: the byte led nowhere yet. Has it lead to the text, here and in the shorter ones up to one where it does lead
+// somewhere.
+fn Model.reduce[V: i64](k: *Model[V], first: i64, from: i64) -> i64 {
+    let b = k.b
+    let x = b[k.found]
+    let text = k.text
+    var (c, s, known) = (from, 0, first)
+    lead(k.state(k.found), text)
+    k.fall += 1
+    loop {
+        if known != 0 {
+            c = k.suffix(c)
+            s = known
+            known = 0
+        } else {
+            if k.suffix(c) == 0 { return c }
+            c = k.suffix(c)
+            if k.num(c) != 1 {
+                s = k.place(c, x)
+                if (b[s + 1] as i64) < MOST_FREQ - 9 {
+                    b[s + 1] += 2
+                    k.context(c)[0].sum += 2
+                }
+            } else {
+                s = c + 2
+                if b[s + 1] < 32 { b[s + 1] += 1 }
+            }
+        }
+        if next_of(k.state(s)) != 0 { break }
+        lead(k.state(s), text)
+        k.fall += 1
+    }
+    if next_of(k.state(s)) <= text {
+        let found = k.found
+        k.found = s
+        let to = k.branch(false, 0, c)
+        lead(k.state(s), to)
+        k.found = found
+    }
+    let to = next_of(k.state(s))
+    if k.fall == 1 && from == k.max {
+        lead(k.state(k.found), to)
+        k.text -= 1
+    }
+    return to
+}
+
+// Learns that the byte that was found came after the longest context, and goes on to the next.
+fn Model.update[V: i64](k: *Model[V]) {
+    let b = k.b
+    let f = k.state(k.found)
+    let (x, freq) = (f[0].symbol, f[0].freq as i64)
+    var next = next_of(f)
+    var s = 0
+    if freq < MOST_FREQ / 4 && k.suffix(k.min) != 0 {
+        let c = k.suffix(k.min)
+        if k.num(c) == 1 {
+            s = c + 2
+            if b[s + 1] < 32 { b[s + 1] += 1 }
+        } else {
+            s = k.stats(c)
+            if b[s] != x {
+                loop b[s] != x { s += STATE }
+                if b[s + 1] >= b[s + 1 - STATE] {
+                    swap(k.state(s), k.state(s - STATE))
+                    s -= STATE
+                }
+            }
+            if (b[s + 1] as i64) < MOST_FREQ - 9 {
+                b[s + 1] += 2
+                k.context(c)[0].sum += 2
+            }
+        }
+    }
+    if k.fall == 0 && (V == H || next != 0) {
+        let c = k.branch(true, if V == I { s } else { 0 }, k.min)
+        if c == 0 {
+            if V == H { return k.restart() }
+            lead(f, 0)
+            return k.restore(k.max)
+        }
+        lead(f, c)
+        k.max = c
+        k.min = c
+        return
+    }
+
+    b[k.text] = x
+    k.text += 1
+    var to = k.text
+    if k.text >= k.units { return if V == H { k.restart() } else { k.restore(k.max) } }
+    if V == H && next == 0 {
+        lead(f, to)
+        next = k.min
+    } else {
+        if next == 0 { next = k.reduce(s, k.min) } else if next < k.units { next = k.branch(false, if V == I { s } else { 0 }, k.min) }
+        if next == 0 { return if V == H { k.restart() } else { k.restore(k.max) } }
+        k.fall -= 1
+        if k.fall == 0 {
+            to = next
+            if k.max != k.min { k.text -= 1 }
+        }
+    }
+
+    let ns = k.num(k.min)
+    let s0 = k.context(k.min)[0].sum as i64 - ns - (freq - 1)
+    var c = k.max
+    loop c != k.min {
+        let y = k.context(c)
+        let n = k.num(c)
+        var sum = y[0].sum as i64
+        if n != 1 {
+            if (n & 1) == 0 {
+                // One unit more.
+                let size = SIZE[n >> 1] as i64
+                if size != SIZE[(n >> 1) + 1] as i64 {
+                    let p = k.room(size + 1)
+                    if p == 0 { return if V == H { k.restart() } else { k.restore(c) } }
+                    let old = y[0].stats as i64
+                    k.copy_units(p, old, n >> 1)
+                    k.insert(old, size)
+                    y[0].stats = p as u32
+                }
+            }
+            sum += if V == I { (3 * n - 1 < ns) as i64 } else { (2 * n < ns) as i64 + 2 * (4 * n <= ns && sum <= 8 * n) as i64 }
+        } else {
+            let p = k.room(0)
+            if p == 0 { return if V == H { k.restart() } else { k.restore(c) } }
+            k.state(p)[0] = k.state(c + 2)[0]
+            let old = b[p + 1] as i64
+            b[p + 1] = (if old < MOST_FREQ / 4 - 1 { 2 * old } else { MOST_FREQ - 4 }) as u8
+            y[0].stats = p as u32
+            sum = b[p + 1] as i64 + k.escape + (ns > 3) as i64
+        }
+        var cf = 2 * freq * (sum + 6)
+        let sf = s0 + sum
+        if cf < 6 * sf {
+            cf = 1 + (cf > sf) as i64 + (cf >= 4 * sf) as i64
+            sum += if V == I { 4 } else { 3 }
+        } else {
+            // The same, but for what is just that much.
+            if V == I { cf -= 1 }
+            cf = 4 + (cf >= 9 * sf) as i64 + (cf >= 12 * sf) as i64 + (cf >= 15 * sf) as i64
+            sum += cf
+        }
+        y[0].sum = sum as u16
+        k.state(y[0].stats as i64 + n * STATE)[0] = State { symbol: x, freq: cf as u8, low: to as u16, high: (to >> 16) as u16 }
+        k.set_num(c, n + 1)
+        if V == I { k.set_flags(c, k.flags(c) | letter(x)) }
+        c = k.suffix(c)
+    }
+    k.max = next
+    k.min = next
+}
+
+// Halves how often each byte came, once one came too often, and drops those that came too seldom.
+fn Model.rescale[V: i64](k: *Model[V]) {
+    let c = k.context(k.min)
+    let n = k.num(k.min)
+    let stats = c[0].stats as i64
+    let p = k.state(stats)
+    var i = (k.found - stats) / STATE
+    let first = p[i]
+    loop i > 0 {
+        p[i] = p[i - 1]
+        i -= 1
+    }
+    p[0] = first
+    var esc = c[0].sum as i64 - first.freq as i64
+    let add = (k.fall != 0) as i64
+    p[0].freq = ((first.freq as i64 + 4 + add) >> 1) as u8
+    var sum = p[0].freq as i64
+    loop j in 1..n {
+        var s = p[j]
+        esc -= s.freq as i64
+        s.freq = ((s.freq as i64 + add) >> 1) as u8
+        sum += s.freq as i64
+        i = j
+        loop i > 0 && s.freq > p[i - 1].freq {
+            p[i] = p[i - 1]
+            i -= 1
+        }
+        p[i] = s
+    }
+    if p[n - 1].freq == 0 {
+        var left = n
+        loop p[left - 1].freq == 0 { left -= 1 }
+        esc += n - left
+        k.set_num(k.min, left)
+        if left == 1 {
+            var s = p[0]
+            if V == I {
+                let f = (2 * s.freq as i64 + esc - 1) / esc
+                s.freq = (if f > MOST_FREQ / 3 { MOST_FREQ / 3 } else { f }) as u8
+                k.set_flags(k.min, (k.flags(k.min) & 16) + letter(s.symbol))
+            } else {
+                loop {
+                    s.freq -= s.freq >> 1
+                    esc >>= 1
+                    if esc <= 1 { break }
+                }
+            }
+            k.insert(stats, SIZE[(n + 1) >> 1] as i64)
+            k.found = k.min + 2
+            k.state(k.found)[0] = s
+            return
+        }
+        let (n0, n1) = ((n + 1) >> 1, (left + 1) >> 1)
+        if n0 != n1 { c[0].stats = k.shrink(stats, n0, n1) as u32 }
+        if V == I {
+            var flags = k.flags(k.min) & ~8
+            loop j in 0..left { flags |= letter(k.b[c[0].stats as i64 + j * STATE]) }
+            k.set_flags(k.min, flags)
+        }
+    }
+    c[0].sum = (sum + esc - (esc >> 1)) as u16
+    if V == I { k.set_flags(k.min, k.flags(k.min) | 4) }
+    k.found = c[0].stats as i64
+}
+
+// ---------------------------------------------------------------------------
+// One byte after the other
+
+fn Model.next[V: i64](k: *Model[V]) {
+    let c = next_of(k.state(k.found))
+    if k.fall == 0 && (if V == I { c >= k.units } else { c > k.text }) {
+        k.min = c
+        k.max = c
+    } else {
+        k.update()
+    }
+}
+// The byte was at `s`, the first of its context, or another, or in a shorter one, or the only one.
+fn Model.was_first[V: i64](k: *Model[V], s: i64) {
+    k.found = s
+    let c = k.context(k.min)
+    let (f, sum) = (k.b[s + 1] as i64, c[0].sum as i64)
+    k.success = (if V == I { 2 * f >= sum } else { 2 * f > sum }) as i64
+    k.run += k.success
+    c[0].sum += 4
+    k.b[s + 1] += 4
+    if f + 4 > MOST_FREQ { k.rescale() }
+    k.next()
+}
+fn Model.was_other[V: i64](k: *Model[V], s: i64) {
+    k.found = s
+    k.context(k.min)[0].sum += 4
+    k.b[s + 1] += 4
+    if k.b[s + 1] > k.b[s + 1 - STATE] {
+        swap(k.state(s), k.state(s - STATE))
+        k.found = s - STATE
+        if k.b[k.found + 1] as i64 > MOST_FREQ { k.rescale() }
+    }
+    k.next()
+}
+fn Model.was_shorter[V: i64](k: *Model[V], s: i64) {
+    k.found = s
+    k.context(k.min)[0].sum += 4
+    k.b[s + 1] += 4
+    if k.b[s + 1] as i64 > MOST_FREQ { k.rescale() }
+    k.run = k.first_run
+    k.update()
+}
+fn Model.was_only[V: i64](k: *Model[V], s: i64) {
+    k.found = s
+    if k.b[s + 1] < (if V == I { 196 } else { 128 }) { k.b[s + 1] += 1 }
+    k.success = 1
+    k.run += 1
+    k.next()
+}
+
+// The odds, of 16,384, that the only byte of a context comes again.
+fn Model.bin[V: i64](k: *Model[V]) -> ^u16 {
+    let c = k.min
+    let n = k.num(k.suffix(c)) - 1
+    let more = (if n > 10 { 6 } else if n > 1 { 4 } else { 2 * n }) + k.success + ((k.run >> 26) & 32)
+    let freq = k.b[c + 3] as i64 - 1
+    if V == I { return ^k.bins[STEPS_I[freq] as i64 * 64 + more + k.flags(c)] }
+    k.high = letter(k.b[k.found])
+    return ^k.bins[freq * 64 + more + k.high + 2 * letter(k.b[c + 2])]
+}
+fn learn_same(p: ^u16) { p[0] = (p[0] as i64 + 128 - ((p[0] as i64 + 32) >> 7)) as u16 }
+fn Model.new_turn[V: i64](k: *Model[V]) {
+    if k.turn == 255 {
+        k.seen = [0; 256]
+        k.turn = 0
+    }
+    k.turn += 1
+}
+
+fn Model.learn_new[V: i64](k: *Model[V], p: ^u16) {
+    p[0] = (p[0] as i64 - ((p[0] as i64 + 32) >> 7)) as u16
+    k.escape = ESCAPE[(p[0] >> 10) as i64] as i64
+    k.success = 0
+    k.new_turn()
+    k.seen[k.b[k.min + 2] as i64] = k.turn
+}
+// How often something new comes after the context, when `masked` bytes are out of the question.
+fn Model.see[V: i64](k: *Model[V], masked: i64) -> ^See {
+    let c = k.min
+    let n = k.num(c)
+    if n == 256 {
+        k.dummy.sum = 0
+        return &k.dummy as ^See
+    }
+    let sum = k.context(c)[0].sum as i64
+    let more = k.num(k.suffix(c))
+    if V == I {
+        return ^k.sees[(STEPS_I[n + 1] as i64 - 3) * 32 + (sum > 11 * n) as i64 + 2 * (2 * n < more + masked) as i64 + k.flags(c)]
+    }
+    let left = n - masked
+    let grows = (left as u32) < (more - n) as u32
+    return ^k.sees[STEPS_H[left - 1] as i64 * 32 + grows as i64 + 2 * (sum < 11 * n) as i64 + 4 * (masked > left) as i64 + k.high]
+}
+fn ask(e: ^See) -> i64 {
+    let r = e[0].sum >> e[0].shift as u16
+    e[0].sum -= r
+    return if r == 0 { 1 } else { r as i64 }
+}
+fn learn_see(e: ^See) {
+    if e[0].shift < 7 {
+        e[0].count -= 1
+        if e[0].count == 0 {
+            e[0].sum = (e[0].sum as i64 << 1) as u16
+            e[0].count = ((3 as i64) << e[0].shift as i64) as u8
+            e[0].shift += 1
+        }
+    }
+}
+
+/// What `read` says for the mark that ends a text, and for bytes that no writer made.
+up let END: i64 = -1
+up let BAD: i64 = -2
+
+/// The next byte, or `END` or `BAD`. `z` is one of the readers of `base.range` with shares; it reads 200 bytes at most.
+up fn Model.read[V: i64, Z](k: *Model[V], z: *Z) -> i64 {
+    let b = k.b
+    var c = k.min
+    var n = k.num(c)
+    if n != 1 {
+        let all = k.context(c)[0].sum as i64
+        let at = z.share(all)
+        var s = k.stats(c)
+        var sum = b[s + 1] as i64
+        if at < sum {
+            let x = b[s] as i64
+            z.take(0, sum)
+            k.was_first(s)
+            return x
+        }
+        k.success = 0
+        loop _ in 1..n {
+            s += STATE
+            let f = b[s + 1] as i64
+            sum += f
+            if sum > at {
+                let x = b[s] as i64
+                z.take(sum - f, f)
+                k.was_other(s)
+                return x
+            }
+        }
+        if at >= all { return BAD }
+        z.take(sum, all - sum)
+        k.high = letter(b[k.found])
+        k.new_turn()
+        loop i in 0..n { k.seen[b[s - i * STATE] as i64] = k.turn }
+    } else {
+        let p = k.bin()
+        if !z.is_new(p[0] as i64) {
+            learn_same(p)
+            let x = b[c + 2] as i64
+            k.was_only(c + 2)
+            return x
+        }
+        k.learn_new(p)
+    }
+    loop {
+        let masked = n
+        loop n == masked {
+            k.fall += 1
+            c = k.suffix(c)
+            if c == 0 { return END }
+            k.min = c
+            n = k.num(c)
+        }
+        let turn = k.turn
+        var (s, sum, many) = (k.stats(c), 0, 0)
+        loop _ in 0..n {
+            let is_new = (k.seen[b[s] as i64] != turn) as i64
+            sum += b[s + 1] as i64 & (0 - is_new)
+            k.some[many & 255] = s as u32
+            many += is_new
+            s += STATE
+        }
+        let e = k.see(masked)
+        let all = sum + ask(e)
+        let at = z.share(all)
+        if at < sum {
+            var (i, low) = (0, 0)
+            loop {
+                s = k.some[i] as i64
+                let f = b[s + 1] as i64
+                if low + f > at {
+                    z.take(low, f)
+                    break
+                }
+                low += f
+                i += 1
+            }
+            learn_see(e)
+            let x = b[s] as i64
+            k.was_shorter(s)
+            return x
+        }
+        if at >= all { return BAD }
+        z.take(sum, all - sum)
+        e[0].sum = (e[0].sum as i64 + all) as u16
+        loop i in 0..many { k.seen[b[k.some[i] as i64] as i64] = turn }
+    }
+}
+
+/// Writes the byte `x`, or `END`.
+up fn Model.write[V: i64, Z](k: *Model[V], z: *Z, x: i64) {
+    let b = k.b
+    var c = k.min
+    var n = k.num(c)
+    if n != 1 {
+        let all = k.context(c)[0].sum as i64
+        var s = k.stats(c)
+        if b[s] as i64 == x {
+            z.put(0, b[s + 1] as i64, all)
+            return k.was_first(s)
+        }
+        k.success = 0
+        var sum = b[s + 1] as i64
+        loop _ in 1..n {
+            s += STATE
+            let f = b[s + 1] as i64
+            if b[s] as i64 == x {
+                z.put(sum, f, all)
+                return k.was_other(s)
+            }
+            sum += f
+        }
+        z.put(sum, all - sum, all)
+        k.high = letter(b[k.found])
+        k.new_turn()
+        loop i in 0..n { k.seen[b[s - i * STATE] as i64] = k.turn }
+    } else {
+        let p = k.bin()
+        if b[c + 2] as i64 == x {
+            z.put_same(p[0] as i64)
+            learn_same(p)
+            return k.was_only(c + 2)
+        }
+        z.put_new(p[0] as i64)
+        k.learn_new(p)
+    }
+    loop {
+        let masked = n
+        loop n == masked {
+            k.fall += 1
+            c = k.suffix(c)
+            if c == 0 { return }
+            k.min = c
+            n = k.num(c)
+        }
+        let turn = k.turn
+        let e = k.see(masked)
+        let esc = ask(e)
+        var (s, sum, at, low) = (k.stats(c), 0, 0, 0)
+        loop _ in 0..n {
+            let y = b[s] as i64
+            if y == x {
+                at = s
+                low = sum
+            }
+            sum += b[s + 1] as i64 & (0 - (k.seen[y] != turn) as i64)
+            s += STATE
+        }
+        if at != 0 {
+            z.put(low, b[at + 1] as i64, sum + esc)
+            learn_see(e)
+            return k.was_shorter(at)
+        }
+        z.put(sum, esc, sum + esc)
+        e[0].sum = (e[0].sum as i64 + sum + esc) as u16
+        loop i in 1..n + 1 { k.seen[b[s - i * STATE] as i64] = turn }
+    }
+}

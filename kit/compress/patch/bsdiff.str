@@ -1,0 +1,261 @@
+//! The patches of `bsdiff` (Percival), as Unix systems and many updaters use them. Made for programs: where a line is put in,
+//! all addresses behind it are a little different, and such a stretch takes next to nothing.
+//!
+//!     let patch = bsdiff.make(old, new, alloc)
+//!     let back = try bsdiff.apply(old, patch.slice(), 1 << 30, alloc)         // new, at most 1 GB
+//!
+//! For a program nothing here is smaller: from one build of a compiler to the next, 9.5 MB, 1.2 MB where `zstd.after` needs 2.0
+//! to 2.6. For anything else that is as small, made and applied many times faster, and says when the old version is not the
+//! right one. This format has no checksum: with another `old` the bytes are wrong and nothing tells, so keep one beside it.
+//! Making takes five times the size of `old` in memory, and that is 2 GB at the most.
+
+use std.math
+use std.mem
+use std.vec
+use kit.compress.base.sort
+use kit.compress.bzip2
+use kit.compress.format
+
+let MARK = "BSDIFF40"
+let HEAD = 32
+
+// Numbers of eight bytes, the sign in the highest bit.
+fn put(out: *vec.Vec[u8], x: i64) {
+    var v = if x < 0 { (0 - x) as u64 | 1 << 63 } else { x as u64 }
+    out.extend((&v as ^u8)[0..8])
+}
+fn number(data: []u8, at: i64) -> i64 {
+    let v = (^data[at..at + 8].ptr[0] as ^u64)[0]
+    let x = (v & ~(1 as u64 << 63)) as i64
+    return if v >> 63 == 1 { 0 - x } else { x }
+}
+
+// How far from `from` on, back or forth, it is worth taking `old`: where the most bytes more are the same than are not.
+fn ahead(old: []u8, new: []u8) -> i64 {
+    var (same, best, len) = (0, 0, 0)
+    loop i in 0..math.min(old.len, new.len) {
+        if old[i] == new[i] { same += 1 }
+        if same * 2 - (i + 1) > best {
+            best = same * 2 - (i + 1)
+            len = i + 1
+        }
+    }
+    return len
+}
+fn back(old: []u8, new: []u8) -> i64 {
+    var (same, best, len) = (0, 0, 0)
+    loop i in 1..math.min(old.len, new.len) + 1 {
+        if old[old.len - i] == new[new.len - i] { same += 1 }
+        if same * 2 - i > best {
+            best = same * 2 - i
+            len = i
+        }
+    }
+    return len
+}
+
+/// What makes `new` out of `old`.
+up fn make(old: []u8, new: []u8, alloc: mem.Allocator) -> vec.Vec[u8] {
+    var ends = sort.suffixes(old, alloc)
+    defer ends.free()
+    // Three numbers a step: so many bytes to add to those of `old`, so many as they are, so far to go in `old` then.
+    var steps = vec.Vec.new[u8](alloc)
+    defer steps.free()
+    var added = vec.Vec.new[u8](alloc)
+    defer added.free()
+    var extra = vec.Vec.new[u8](alloc)
+    defer extra.free()
+    // Up to `done` of `new` is written, `old` being at `old_done` then.
+    var (done, old_done) = (0, 0)
+    var (at, len, pos) = (0, 0, 0)
+    loop at < new.len {
+        // How many bytes would be right if it went on as before.
+        var right = 0
+        let shift = old_done - done
+        at += len
+        var seen = at
+        loop at < new.len {
+            let (p, n) = sort.longest(old, ends.slice(), new[at..])
+            pos = p
+            len = n
+            loop seen < at + len {
+                if seen + shift < old.len && old[seen + shift] == new[seen] { right += 1 }
+                seen += 1
+            }
+            // As good as before is as before; eight bytes better is worth a step.
+            if (len == right && len != 0) || len > right + 8 { break }
+            if at + shift < old.len && old[at + shift] == new[at] { right -= 1 }
+            at += 1
+        }
+        if len == right && at < new.len { continue }
+        var fore = ahead(old[old_done..], new[done..at])
+        var aft = if at < new.len { back(old[0..pos], new[done..at]) } else { 0 }
+        let both = done + fore - (at - aft)
+        if both > 0 {
+            // Some would be written twice: the cut is where it is best for the two.
+            var (score, best, cut) = (0, 0, 0)
+            loop i in 0..both {
+                if new[done + fore - both + i] == old[old_done + fore - both + i] { score += 1 }
+                if new[at - aft + i] == old[pos - aft + i] { score -= 1 }
+                if score > best {
+                    best = score
+                    cut = i + 1
+                }
+            }
+            fore += cut - both
+            aft -= cut
+        }
+        loop i in 0..fore { added.push(new[done + i] -% old[old_done + i]) }
+        extra.extend(new[done + fore..at - aft])
+        put(&steps, fore)
+        put(&steps, at - aft - (done + fore))
+        put(&steps, pos - aft - (old_done + fore))
+        done = at - aft
+        old_done = pos - aft
+    }
+    let how = bzip2.Settings { }
+    var a = bzip2.compress(steps.slice(), how, alloc)
+    defer a.free()
+    var b = bzip2.compress(added.slice(), how, alloc)
+    defer b.free()
+    var c = bzip2.compress(extra.slice(), how, alloc)
+    defer c.free()
+    var out = vec.Vec.with_capacity[u8](alloc, HEAD + a.len + b.len + c.len)
+    out.extend(^MARK[..])
+    put(&out, a.len)
+    put(&out, b.len)
+    put(&out, new.len)
+    out.extend(a.slice())
+    out.extend(b.slice())
+    out.extend(c.slice())
+    return out
+}
+
+/// How long the new version will be, if it says so.
+up fn size(patch: []u8) -> ?i64 {
+    if patch.len < HEAD || (patch[0..8] as str) != MARK { return null }
+    let n = number(patch, 24)
+    return if n < 0 { null } else { n }
+}
+
+fn part(data: []u8, most: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    if data.len == 0 { return err(format.Err.Truncated) }
+    // It is a patch, whatever its parts are.
+    let out = bzip2.decompress(data, most, alloc) catch |e| {
+        return err(if e == format.Err.NotThis || e == format.Err.TooLarge { format.Err.Corrupt } else { e })
+    }
+    return ok(out)
+}
+
+/// The new version, at most `most` bytes, out of the old one, which has to be the right one.
+up fn apply(old: []u8, patch: []u8, most: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    let known = math.min(patch.len, MARK.len)
+    if (patch[0..known] as str) != MARK[0..known] { return err(format.Err.NotThis) }
+    if patch.len < HEAD { return err(format.Err.Truncated) }
+    let (a, b, len) = (number(patch, 8), number(patch, 16), number(patch, 24))
+    if a < 0 || b < 0 || len < 0 { return err(format.Err.Corrupt) }
+    if a > patch.len - HEAD || b > patch.len - HEAD - a { return err(format.Err.Truncated) }
+    if len > most { return err(format.Err.TooLarge) }
+    // A step may write nothing, but not all of them do.
+    var steps = try part(patch[HEAD..HEAD + a], 48 * len + 1024, alloc)
+    defer steps.free()
+    var added = try part(patch[HEAD + a..HEAD + a + b], len, alloc)
+    defer added.free()
+    var extra = try part(patch[HEAD + a + b..], len, alloc)
+    defer extra.free()
+    if steps.len % 24 != 0 { return err(format.Err.Corrupt) }
+    var out = vec.Vec.new[u8](alloc)
+    errdefer out.free()
+    out.try_reserve(len) catch { return err(format.Err.NoMemory) }
+    let to = out.ptr
+    var (at, in_added, in_extra) = (0, 0, 0)
+    // It may be outside of `old`: what is not there counts as noughts.
+    var pos = 0
+    loop i in 0..steps.len / 24 {
+        let (add, copy, go) = (number(steps.slice(), 24 * i), number(steps.slice(), 24 * i + 8), number(steps.slice(), 24 * i + 16))
+        if add < 0 || copy < 0 || add > len - at || add > added.len - in_added { return err(format.Err.Corrupt) }
+        if copy > len - at - add || copy > extra.len - in_extra { return err(format.Err.Corrupt) }
+        mem.copy_bytes(^to[at], ^added.ptr[in_added], add)
+        let first = math.clamp(0 - pos, 0, add)
+        let last = math.clamp(old.len - pos, first, add)
+        let (x, y) = (^to[at], old.ptr)
+        loop k in first..last { x[k] = x[k] +% y[pos + k] }
+        at += add
+        in_added += add
+        mem.copy_bytes(^to[at], ^extra.ptr[in_extra], copy)
+        at += copy
+        in_extra += copy
+        if go > 1 << 60 || go < 0 - (1 << 60) || pos + add > 1 << 60 || pos + add < 0 - (1 << 60) { return err(format.Err.Corrupt) }
+        pos += add + go
+    }
+    if at != len { return err(format.Err.Corrupt) }
+    out.len = len
+    return ok(out)
+}
+
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use kit.compress.base.prove
+
+test "a version changed here and there comes back, and is a small patch" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    let a = &testing.alloc
+    loop k, some in prove.samples(60000, &arena)[..] {
+        let old = some.data
+        var new = vec.Vec.new[u8](&arena)
+        // Taken out, put in, moved to the front, and every hundredth byte a little more.
+        new.extend(old[40000..50000])
+        new.extend(old[0..20000])
+        new.extend("something new")
+        new.extend(old[20100..60000])
+        loop i in 0..300 { new.ptr[10000 + i * 100] = new.ptr[10000 + i * 100] +% 4 }
+        var patch = make(old, new.slice(), a)
+        defer patch.free()
+        assert(patch.len < 2500)
+        let says = size(patch.slice())
+        assert(says != null && says == new.len)
+        var back = try apply(old, patch.slice(), new.len, a)
+        defer back.free()
+        assert((back.slice() as str) == (new.slice() as str))
+    }
+}
+
+test "from nothing, to nothing, and to the same" {
+    let a = &testing.alloc
+    let one = "some text that is there"
+    loop pair in [("", ""), ("", one), (one, ""), (one, one), ("a", "b"), (one, "that text is there, some")][..] {
+        let (old, new) = pair
+        var patch = make(^old[..], ^new[..], a)
+        defer patch.free()
+        var back = try apply(^old[..], patch.slice(), 100, a)
+        defer back.free()
+        assert((back.slice() as str) == new)
+    }
+}
+
+test fn refuses(old: []u8, patch: []u8, most: i64, why: format.Err) -> bool {
+    var x = apply(old, patch, most, &testing.alloc) catch |e| { return e == why }
+    x.free()
+    return false
+}
+
+test "what cannot be read says why" {
+    let a = &testing.alloc
+    let (old, new) = ("one text, and then another", "one text, or then another one")
+    var patch = make(^old[..], ^new[..], a)
+    defer patch.free()
+    let p = patch.slice()
+    assert(refuses(^old[..], p, 28, format.Err.TooLarge))
+    assert(refuses(^old[..], "BSDIFF", 28, format.Err.Truncated))
+    assert(refuses(^old[..], "BSDIFF41 and more of what is not known", 28, format.Err.NotThis))
+    loop n in 0..p.len { assert(refuses(^old[..], p[0..n], 100, format.Err.Truncated)) }
+    // Whatever is changed, nothing outside is touched.
+    loop i in 0..p.len {
+        p[i] ^= 0x55
+        defer p[i] ^= 0x55
+        var x = apply(^old[0..9], p, 1000, a) catch { continue }
+        x.free()
+    }
+}

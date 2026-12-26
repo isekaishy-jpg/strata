@@ -139,7 +139,7 @@ impl Run<'_> {
         }
         let single = |v: VReg| f.vreg_types[v] == IrTy::F32;
         match *ins {
-            Instr::Pos { .. } | Instr::Lanes { .. } | Instr::Below { .. } => {}
+            Instr::Pos { .. } | Instr::Lanes { .. } | Instr::Below { .. } | Instr::Ended { .. } | Instr::Filled { .. } => {}
             Instr::Taken { .. } | Instr::Give { .. } => unreachable!("formed after every function is walked"),
             Instr::WideLoad { .. } | Instr::WideStore { .. } | Instr::WideOp { .. } | Instr::WideMath { .. } | Instr::Splat { .. } | Instr::Shuffle { .. } | Instr::WideSelect { .. } | Instr::WideMask { .. } => {
                 unreachable!("made after every other pass")
@@ -167,7 +167,7 @@ impl Run<'_> {
                 word[..n].copy_from_slice(self.bytes(regs[addr], n)?);
                 let word = u64::from_le_bytes(word);
                 regs[dst] = match size {
-                    MemSize::F32 => (f32::from_bits(word as u32) as f64).to_bits(),
+                    MemSize::F32 => arith::held_f32(word as u32)?.to_bits(),
                     MemSize::F64 | MemSize::B8 => word,
                     _ => arith::hold(word as i64, n as u32 * 8, signed) as u64,
                 };

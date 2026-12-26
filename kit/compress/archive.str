@@ -1,0 +1,309 @@
+//! An archive of whatever kind it is: what a program wants that was sent something.
+//!
+//!     let done = try archive.extract("mod.zip", "mods/new", files.How { }, alloc)
+//!     fmt.println("{} files, {} bytes", done.files, done.bytes)
+//!
+//!     var a = try archive.open_file("tools.tar.gz", files.Reading { }, alloc)
+//!     defer a.free()
+//!     loop e in a.entries() { fmt.println("{} {}", e.name, e.size) }
+//!     let e = a.find("readme.txt")
+//!     if e != null { let text = try a.read(e, alloc) }
+//!
+//! It is known by its bytes; what the file is called does not matter. A `tar` or `cpio` may be packed in any format of `any`,
+//! and is then unpacked in memory, all of it: over something large go with `tar.Reader`, which holds none of it. This module
+//! brings every format there is to a program; one that knows which it gets calls that one's, which has the same functions.
+
+use std.io
+use std.mem
+use std.mmap
+use std.vec
+use kit.compress.any
+use kit.compress.ar
+use kit.compress.base.files
+use kit.compress.cab
+use kit.compress.cpio
+use kit.compress.format
+use kit.compress.iso
+use kit.compress.lha
+use kit.compress.rpm
+use kit.compress.seven
+use kit.compress.tar
+use kit.compress.wim
+use kit.compress.zip
+
+/// An archive that is open, of any kind.
+up type Opened = interface {
+    fn entries(self) -> []files.Entry
+    fn write_to(self, e: files.Entry, to: io.Writer) -> void ! format.Err
+    fn extract(self, folder: str, how: files.How, alloc: mem.Allocator) -> files.Done ! format.Err
+    fn free(self)
+}
+/// How one kind is opened; `NotThis` if it is another. What it gives takes itself out of the allocator when it is freed.
+up type Kind = { name: str, open: fn([]u8, files.Reading, mem.Allocator) -> Opened ! format.Err }
+
+// An archive that has to be somewhere while it is an `Opened`.
+type Held[T] = { a: T, alloc: mem.Allocator }
+fn Held.entries[T](h: *Held[T]) -> []files.Entry { return h.a.entries() }
+fn Held.write_to[T](h: *Held[T], e: files.Entry, to: io.Writer) -> void ! format.Err { return h.a.write_to(e, to) }
+fn Held.extract[T](h: *Held[T], folder: str, how: files.How, alloc: mem.Allocator) -> files.Done ! format.Err { return h.a.extract(folder, how, alloc) }
+fn Held.free[T](h: *Held[T]) {
+    let alloc = h.alloc
+    h.a.free()
+    mem.destroy(alloc, h)
+}
+fn hold[T](a: T, alloc: mem.Allocator) -> *Held[T] {
+    let h = mem.create[Held[T]](alloc)
+    h.* = Held[T] { a, alloc }
+    return h
+}
+
+fn open_tar(d: []u8, how: files.Reading, alloc: mem.Allocator) -> Opened ! format.Err { return ok(hold(try tar.open(d, how, alloc), alloc)) }
+fn open_cpio(d: []u8, how: files.Reading, alloc: mem.Allocator) -> Opened ! format.Err { return ok(hold(try cpio.open(d, how, alloc), alloc)) }
+fn open_ar(d: []u8, how: files.Reading, alloc: mem.Allocator) -> Opened ! format.Err { return ok(hold(try ar.open(d, how, alloc), alloc)) }
+fn open_cab(d: []u8, how: files.Reading, alloc: mem.Allocator) -> Opened ! format.Err { return ok(hold(try cab.open(d, how, alloc), alloc)) }
+fn open_iso(d: []u8, how: files.Reading, alloc: mem.Allocator) -> Opened ! format.Err { return ok(hold(try iso.open(d, how, alloc), alloc)) }
+fn open_lha(d: []u8, how: files.Reading, alloc: mem.Allocator) -> Opened ! format.Err { return ok(hold(try lha.open(d, how, alloc), alloc)) }
+fn open_wim(d: []u8, how: files.Reading, alloc: mem.Allocator) -> Opened ! format.Err { return ok(hold(try wim.open(d, how, alloc), alloc)) }
+fn open_zip(d: []u8, how: files.Reading, alloc: mem.Allocator) -> Opened ! format.Err {
+    var a = try zip.open(d, how, alloc)
+    a.of = zip.Every[..]
+    return ok(hold(a, alloc))
+}
+
+fn open_seven(d: []u8, how: files.Reading, alloc: mem.Allocator) -> Opened ! format.Err {
+    var a = try seven.open(d, how, alloc)
+    a.of = seven.Every[..]
+    return ok(hold(a, alloc))
+}
+
+/// All of the kit. `zip` is the last: it is known by its end, and so may be the last file in another. `iso` stands before
+/// `tar`: a disc begins with zeros, and so does a `tar` that has nothing in it.
+up let Every: [9]Kind = [
+    Kind { name: "seven", open: open_seven }, Kind { name: "ar", open: open_ar }, Kind { name: "cab", open: open_cab },
+    Kind { name: "cpio", open: open_cpio }, Kind { name: "iso", open: open_iso }, Kind { name: "tar", open: open_tar },
+    Kind { name: "lha", open: open_lha }, Kind { name: "wim", open: open_wim }, Kind { name: "zip", open: open_zip },
+]
+
+up type Archive = {
+    inner: Opened,
+    /// Which of `Every` it is: the name of its module.
+    kind: str,
+    // What it lies in, if that is this archive's own.
+    room: ?vec.Vec[u8] = null,
+    view: ?mmap.MmapView = null,
+}
+up fn Archive.free(a: *Archive) {
+    a.inner.free()
+    let room = a.room
+    if room != null {
+        var r = room
+        r.free()
+    }
+    let view = a.view
+    if view != null {
+        var v = view
+        v.close()
+    }
+}
+
+fn of_kind(data: []u8, how: files.Reading, alloc: mem.Allocator) -> Archive ! format.Err {
+    loop k in Every[..] {
+        let open = k.open
+        let inner = open(data, how, alloc) catch |e| {
+            if e == format.Err.NotThis { continue }
+            // Too short for one kind may be right for the next, of which only a word is looked at.
+            if e == format.Err.Truncated && data.len < 512 { continue }
+            return err(e)
+        }
+        return ok(Archive { inner, kind: k.name })
+    }
+    return err(format.Err.NotThis)
+}
+
+/// The archive in `data`, which has to stay where it is. `NotThis` if it is none that the kit reads.
+up fn open(data: []u8, how: files.Reading, alloc: mem.Allocator) -> Archive ! format.Err {
+    var packed = data
+    let p = rpm.open(data) catch |e| {
+        if e != format.Err.NotThis && e != format.Err.Truncated { return err(e) }
+        rpm.Package { packed: data }
+    }
+    packed = p.packed
+    // What stands around the files is not in the limits: about a KB for each.
+    let most = if how.all > 1 << 60 { how.all } else { how.all + how.entries * 1024 }
+    var room = any.decompress(packed, most, alloc) catch |e| {
+        if e != format.Err.NotThis { return err(e) }
+        return of_kind(packed, how, alloc)
+    }
+    errdefer room.free()
+    var a = try of_kind(room.slice(), how, alloc)
+    a.room = room
+    return ok(a)
+}
+
+/// The archive in the file `path`, which is mapped, not loaded. `Failed` if the file cannot be read.
+up fn open_file(path: str, how: files.Reading, alloc: mem.Allocator) -> Archive ! format.Err {
+    var view = mmap.open(path) catch |e| { return err(if e == mmap.MmapErr.EmptyFile { format.Err.NotThis } else { format.Err.Failed }) }
+    errdefer view.close()
+    var a = try open(view.bytes(), how, alloc)
+    a.view = view
+    return ok(a)
+}
+
+/// All that is in it, in its order.
+up fn Archive.entries(a: *Archive) -> []files.Entry { return a.inner.entries() }
+/// The last entry of that name. Goes through all of them.
+up fn Archive.find(a: *Archive, name: str) -> ?files.Entry {
+    var got: ?files.Entry = null
+    loop e in a.entries() { if e.name == name { got = e } }
+    return got
+}
+/// Writes an entry's bytes to a writer.
+up fn Archive.write_to(a: *Archive, e: files.Entry, to: io.Writer) -> void ! format.Err { return a.inner.write_to(e, to) }
+
+type Onto = { out: *vec.Vec[u8] }
+fn Onto.write_some(o: *Onto, b: []u8) -> i64 {
+    o.out.extend(b)
+    return b.len
+}
+/// An entry's bytes.
+up fn Archive.read(a: *Archive, e: files.Entry, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    var out = vec.Vec.new[u8](alloc)
+    errdefer out.free()
+    var onto = Onto { out: &out }
+    try a.write_to(e, &onto)
+    return ok(out)
+}
+/// Writes all of it below `folder`, by the rules of `files.extract` and what its kind adds to them.
+up fn Archive.extract(a: *Archive, folder: str, how: files.How, alloc: mem.Allocator) -> files.Done ! format.Err {
+    return a.inner.extract(folder, how, alloc)
+}
+
+/// Writes what is in the archive `path` below `folder`, by the rules of `files.extract`.
+up fn extract(path: str, folder: str, how: files.How, alloc: mem.Allocator) -> files.Done ! format.Err {
+    var a = try open_file(path, files.Reading { all: how.most, each: how.most, lock: how.lock }, alloc)
+    defer a.free()
+    return a.extract(folder, how, alloc)
+}
+
+// ---------------------------------------------------------------------------
+
+test use std.buf
+test use std.fs
+test use std.path
+test use std.testing
+test use kit.compress.gzip
+test use kit.compress.lz4
+test use kit.compress.zstd
+
+test fn made(kind: str) -> buf.ByteBuf {
+    var to = buf.ByteBuf.new(&testing.alloc, 1024)
+    var w = tar.Writer.new(&to, &testing.alloc)
+    defer w.free()
+    var z = zip.Writer.new(&to, &testing.alloc)
+    defer z.free()
+    if kind == "zip" {
+        z.add("a.txt", "hello", zip.File { })
+        z.add("sub/b.txt", "again", zip.File { })
+        z.finish() catch { panic("zip") }
+    } else if kind == "seven" {
+        var place = seven.ToMemory { out: vec.Vec.new[u8](&testing.alloc) }
+        defer place.out.free()
+        var s = seven.Writer.new(&place, seven.How { }, &testing.alloc)
+        defer s.free()
+        s.add("a.txt", "hello", seven.File { })
+        s.add("sub/b.txt", "again", seven.File { })
+        s.finish() catch { panic("seven") }
+        to.write(place.out.slice())
+    } else if kind == "tar" {
+        w.add("a.txt", "hello", tar.File { })
+        w.add("sub/b.txt", "again", tar.File { })
+        w.finish() catch { panic("tar") }
+    } else if kind == "cpio" {
+        var c = cpio.Writer.new(&to)
+        c.add("a.txt", "hello", cpio.File { })
+        c.add("sub/b.txt", "again", cpio.File { })
+        c.finish() catch { panic("cpio") }
+    } else {
+        var c = ar.Writer.new(&to)
+        c.add("a.txt", "hello", null)
+        c.add("b.txt", "again", null)
+        c.finish() catch { panic("ar") }
+    }
+    return to
+}
+test fn right(data: []u8, kind: str) -> bool {
+    var a = open(data, files.Reading { }, &testing.alloc) catch { return false }
+    defer a.free()
+    let (e, none) = (a.find("a.txt"), a.find("none"))
+    if e == null || none != null || a.kind != kind || a.entries().len != 2 { return false }
+    var b = a.read(e, &testing.alloc) catch { return false }
+    defer b.free()
+    return (b.slice() as str) == "hello"
+}
+
+test "each kind is known by its bytes, packed or not" {
+    loop kind in ["zip", "seven", "tar", "cpio", "ar"][..] {
+        var b = made(kind)
+        defer b.free()
+        let known = any.kind(b.peek())
+        assert(right(b.peek(), kind) && known != null && known == kind)
+        var g = gzip.compress(b.peek(), gzip.Settings { }, &testing.alloc)
+        defer g.free()
+        var z = zstd.compress(b.peek(), zstd.Settings { }, &testing.alloc)
+        defer z.free()
+        var l = lz4.compress(b.peek(), lz4.Settings { }, &testing.alloc)
+        defer l.free()
+        assert(right(g.slice(), kind) && right(z.slice(), kind) && right(l.slice(), kind))
+    }
+}
+
+test "a zip at the end of another is not taken for the whole" {
+    var inner = made("zip")
+    defer inner.free()
+    var to = buf.ByteBuf.new(&testing.alloc, 1024)
+    defer to.free()
+    var c = ar.Writer.new(&to)
+    c.add("inner.zip", inner.peek(), null)
+    try c.finish()
+    var a = try open(to.peek(), files.Reading { }, &testing.alloc)
+    defer a.free()
+    assert(a.kind == "ar" && a.entries().len == 1)
+}
+
+test "what is none is refused, and a file goes to a folder" {
+    loop d in ["", "x", "neither one nor the other", "PK", "070701", "!<arch>"][..] {
+        var a = open(^d[..], files.Reading { }, &testing.alloc) catch { continue }
+        a.free()
+        assert(false)
+    }
+    let dir = testing.temp_dir()
+    var b = made("tar")
+    defer b.free()
+    var g = gzip.compress(b.peek(), gzip.Settings { }, &testing.alloc)
+    defer g.free()
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    let (file, out) = (path.join(dir, "it.tgz", &arena), path.join(dir, "out", &arena))
+    let _ = try fs.write_file(file, g.slice())
+    let done = try extract(file, out, files.How { }, &testing.alloc)
+    assert(done.files == 2 && done.bytes == 10)
+    // Nothing holds the file any more.
+    try fs.delete_file(file)
+}
+
+test "a zip goes to a folder by its own rules, which read where links lead" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    var made = Onto { out: &(vec.Vec.new[u8](&arena)) }
+    var w = zip.Writer.new(&made, &testing.alloc)
+    w.add("a.txt", "some text", zip.File { })
+    w.link("b.txt", "a.txt")
+    try w.finish()
+    w.free()
+    var a = try open(made.out.slice(), files.Reading { }, &testing.alloc)
+    defer a.free()
+    let dir = testing.temp_dir()
+    let done = try a.extract(dir, files.How { }, &testing.alloc)
+    assert(done.files == 2)
+    assert((try fs.read_file(path.join(dir, "b.txt", &arena), &arena) as str) == "some text")
+}

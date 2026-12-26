@@ -103,6 +103,9 @@ pub struct Block {
     pub made: Place,
 }
 
+/// How many ended locals are remembered; one longer gone is told as a call's that has returned.
+const ENDED_KEPT: usize = 4096;
+
 /// A heap block that is gone: what it was, where it was made and where it was freed.
 pub struct Gone {
     pub kind: Kind,
@@ -121,6 +124,8 @@ pub enum Fault {
     Freed { what: String, size: usize, made: Box<Place>, freed: Box<Place>, write: bool },
     /// A stack block whose call has returned.
     Returned { write: bool },
+    /// A local whose block ended, or a loop's turn, while its call goes on.
+    Ended { what: String, made: Box<Place>, write: bool },
     Outside { what: String, size: usize, at: i64, len: usize, write: bool, made: Box<Place> },
     ReadOnly { what: String },
     /// A read of bytes never written.
@@ -135,6 +140,9 @@ impl Fault {
             Fault::Nowhere { addr, write } => format!("{} through address {addr:#x}, which is in no block the program has", verb(*write)),
             Fault::Freed { what, size, made, freed, write } => {
                 format!("{} {what} of {size} bytes after it was freed; it was made in {made} and freed in {freed}", verb(*write))
+            }
+            Fault::Ended { what, made, write } => {
+                format!("{} {what} after the block it belongs to ended; it was made in {made}", verb(*write))
             }
             Fault::Returned { write } => format!("{} a stack slot of a call that has returned", verb(*write)),
             Fault::Outside { what, size, at, len, write, made } => format!(
@@ -195,6 +203,8 @@ pub struct Memory {
     /// Recent block numbers and their places, by number modulo `CACHED`; 0 is no block.
     cache: [std::cell::Cell<(u32, usize)>; CACHED],
     gone: Map<Gone>,
+    /// Locals whose blocks have ended, for the message: what each was and where it was made.
+    ended: Map<(Kind, Place)>,
     next: u32,
 }
 
@@ -206,6 +216,7 @@ impl Default for Memory {
             free_places: Vec::new(),
             cache: std::array::from_fn(|_| std::cell::Cell::new((0, 0))),
             gone: Map::default(),
+            ended: Map::default(),
             next: 1,
         }
     }
@@ -289,6 +300,17 @@ impl Memory {
     /// A stack block whose call has returned.
     pub fn release(&mut self, addr: u64) {
         self.take((addr >> 32) as u32);
+    }
+
+    /// A local whose block has ended. What it was is kept for the message, the last few thousand of them.
+    pub fn end(&mut self, addr: u64) {
+        let id = (addr >> 32) as u32;
+        if let Some(b) = self.take(id) {
+            if self.ended.len() >= ENDED_KEPT {
+                self.ended.clear();
+            }
+            self.ended.insert(id, (b.kind, b.made));
+        }
     }
 
     pub fn block(&self, addr: u64) -> Option<&Block> {
@@ -383,18 +405,33 @@ impl Memory {
                 return Err(Fault::Freed { what: g.kind.describe(), size: g.size, made: Box::new(g.made.clone()), freed: Box::new(g.freed.clone()), write });
             }
             if !tagged(addr) && id != 0 && id < self.next {
+                if let Some((kind, made)) = self.ended.get(&id) {
+                    return Err(Fault::Ended { what: kind.describe(), made: Box::new(made.clone()), write });
+                }
                 return Err(Fault::Returned { write });
             }
             return Err(Fault::Nowhere { addr, write });
         };
         let b = self.slab[place].as_ref().expect("a live block's place holds it");
-        if at < 0 || raw + len > b.bytes.len() {
+        // (A length may be any number: one that goes round is outside too.)
+        if at < 0 || raw > b.bytes.len() || len > b.bytes.len() - raw {
             return Err(Fault::Outside { what: b.kind.describe(), size: b.bytes.len(), at, len, write, made: Box::new(b.made.clone()) });
         }
         if write && !b.writable {
             return Err(Fault::ReadOnly { what: b.kind.describe() });
         }
         Ok((place, raw))
+    }
+
+    /// The freed block `addr` is in, as a message says it.
+    pub fn freed_at(&self, addr: u64) -> Option<String> {
+        let g = self.gone.get(&((addr >> 32) as u32)).filter(|_| !tagged(addr))?;
+        Some(format!("{} of {} bytes after it was freed; it was made in {} and freed in {}", g.kind.describe(), g.size, g.made, g.freed))
+    }
+
+    /// Whether the `len` bytes at `addr` are there to be written.
+    pub fn may_write(&self, addr: u64, len: usize) -> Result<(), Fault> {
+        self.find(addr, len, true).map(|_| ())
     }
 
     fn at(&self, place: usize) -> &Block {
@@ -435,6 +472,16 @@ impl Memory {
             *flag = (mask >> i) & 1;
         }
         Ok(())
+    }
+
+    /// The block that starts at `addr` has zeros where it was never written.
+    pub fn fill(&mut self, addr: u64) {
+        if let Ok((place, _)) = self.find(addr, 0, true) {
+            let b = self.at_mut(place);
+            for (byte, written) in b.bytes.iter_mut().zip(b.init.iter_mut()).filter(|(_, w)| **w == 0) {
+                (*byte, *written) = (0, 1);
+            }
+        }
     }
 
     /// `len` bytes at `addr`, with which were written.
@@ -540,6 +587,8 @@ mod tests {
         assert_eq!(m.load_written(a, 4), Ok(0x01020304));
         assert!(matches!(m.load(a + 6, 4), Err(Fault::Outside { at: 6, size: 8, .. })));
         assert!(matches!(m.load(a.wrapping_sub(1), 1), Err(Fault::Outside { at: -1, .. })));
+        // A length that goes round, as a negative one made unsigned does.
+        assert!(matches!(m.read_bytes(a + 4, usize::MAX - 2), Err(Fault::Outside { at: 4, .. })));
         assert_eq!(m.free(a, Source::Heap, at()), Ok(8));
         assert!(matches!(m.load(a, 1), Err(Fault::Freed { size: 8, .. })));
         assert!(m.free(a, Source::Heap, at()).unwrap_err().contains("a second time"));

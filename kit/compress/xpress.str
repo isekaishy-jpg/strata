@@ -1,0 +1,683 @@
+//! Windows' own three, for what holds them: its compressed files, images, updates, shares and dumps. For anything else `lz4` is
+//! faster and `zstd` smaller.
+//!
+//!     let small = xpress.compress(data, xpress.Usual, alloc)                 // with codes: images (`wim`), "compact" files, Hyper-V
+//!     var back = try xpress.decompress(small.slice(), data.len, alloc)       // exactly as long as it was
+//!     let quick = xpress.compress_plain(data, xpress.Usual, alloc)           // without: shares, Active Directory
+//!     let old = xpress.compress_lznt1(data, xpress.Usual, alloc)             // files of NTFS, the registry, crash dumps
+//!
+//! All of them are bare: how long the data was has to be kept beside it, and nothing tells of damage that still makes sense.
+
+use std.bits as word
+use std.mem
+use std.vec
+use kit.compress.base.bits
+use kit.compress.base.copy
+use kit.compress.base.find
+use kit.compress.base.huffman
+use kit.compress.format
+
+/// How hard to look: `Fast`, `Usual`, `Small` or `Smallest`, or a copy of one with other numbers.
+up type Effort = { find: find.How }
+/// For while someone waits.
+up let Fast: Effort = Effort { find: find.How { look: find.Quick.look, bits: 13 } }
+/// When nothing else is said.
+up let Usual: Effort = Effort { find: find.How { look: find.Chained.look, bits: 14, links: 1, tries: 8, enough: 48 } }
+/// For what is written once and read often. Reading it is no slower.
+up let Small: Effort = Effort { find: find.Chained }
+/// As small as it gets.
+up let Smallest: Effort = Effort { find: find.How { look: find.Chained.look, bits: 16, links: 1, tries: 1024, enough: 4096, wait: 2 } }
+
+// So much more room than what is written lets it be written quickly.
+let SPARE = 64
+
+fn get16(p: ^u8) -> i64 { return (p as ^u16)[0] as i64 }
+fn put16(p: ^u8, x: i64) { (p as ^u16)[0] = x as u16 }
+
+// Room for `size` bytes and a little more.
+fn room_for(size: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    var out = vec.Vec.new[u8](alloc)
+    out.try_reserve(size + SPARE) catch { return err(format.Err.NoMemory) }
+    return ok(out)
+}
+
+// `n` bytes at `o`, each as the one `far` before it. `there` is how far may be written.
+fn again(out: ^u8, o: i64, far: i64, n: i64, there: i64) {
+    if n + copy.PAST <= there - o { copy.repeat(^out[o], far, n) } else { copy.repeat_exact(^out[o], far, n) }
+}
+
+// ---------------------------------------------------------------------------
+// With codes. Every 64 KB begin with the lengths of 512 codes, four bits each: 256 for the bytes, and 256 for repeats, by how
+// long and from how far. The bits come in words of 16, the highest first; and where a length does not fit into its code, the
+// rest is whole bytes between the words, at the place where one who holds 16 to 31 bits has to read next.
+
+let BLOCK = 65536
+let WINDOW = 65535
+let LENGTHS = 256
+let SYMBOLS = 512
+// So many bits are looked up at once, and the room for that and for what is longer.
+let WIDE = 11
+let TABLE = 4096
+// In an entry: a byte as it is.
+let PLAIN: u32 = 1 << 15
+
+fn what_all() -> [512]u32 {
+    var t: [512]u32 = [0; 512]
+    loop s in 0..256 {
+        t[s] = (s as u32) << 16 | PLAIN
+        t[256 + s] = (s as u32) << 16
+    }
+    return t
+}
+let WHAT: [512]u32 = what_all()
+
+fn read(data: []u8, out: ^u8, size: i64, there: i64) -> void ! format.Err {
+    var table: [4096]u32 = [0; 4096]
+    let t = ^table[0]
+    let p = data.ptr
+    let end = data.len
+    // A repeat of up to 17 and what is written too much.
+    let safe = there - 17 - copy.PAST
+    var i = 0
+    var o = 0
+    loop o < size {
+        if end - i < LENGTHS + 4 { return err(format.Err.Truncated) }
+        var lens: [512]u8 = [0; 512]
+        loop k in 0..LENGTHS {
+            lens[2 * k] = p[i + k] & 15
+            lens[2 * k + 1] = p[i + k] >> 4
+        }
+        // All codes have to be there.
+        if huffman.left(lens[..]) != 0 || !huffman.table_high(lens[..], WHAT[..], WIDE, table[..]) { return err(format.Err.Corrupt) }
+        i += LENGTHS
+        let stop = if size - o < BLOCK { size } else { o + BLOCK }
+        var z = bits.Words { data, i }
+        loop o < stop {
+            // The longest code and distance are 30 bits together.
+            if z.n < 32 { z.fill() }
+            var e = t[z.look(WIDE as u64) as i64]
+            if (e & huffman.LINK) != 0 {
+                z.drop((e & 255) as u64)
+                e = t[(e >> 16) as i64 + z.look(((e >> 8) & 31) as u64) as i64]
+            }
+            z.drop((e & 255) as u64)
+            if (e & PLAIN) != 0 {
+                out[o] = (e >> 16) as u8
+                o += 1
+                continue
+            }
+            let far_bits = (e >> 20) as u64
+            var len = ((e >> 16) & 15) as i64
+            if len == 15 {
+                i = z.place(1)
+                if i >= end { return err(format.Err.Truncated) }
+                len = p[i] as i64
+                i += 1
+                if len == 255 {
+                    if end - i < 2 { return err(format.Err.Truncated) }
+                    len = get16(^p[i])
+                    i += 2
+                    if len == 0 {
+                        if end - i < 4 { return err(format.Err.Truncated) }
+                        len = (^p[i] as ^u32)[0] as i64
+                        i += 4
+                    }
+                    if len < 15 { return err(format.Err.Corrupt) }
+                } else {
+                    len += 15
+                }
+                z.go_on(i)
+            }
+            len += 3
+            let far = (((1 as u64) << far_bits) + z.take(far_bits)) as i64
+            if far > o || len > size - o { return err(format.Err.Corrupt) }
+            if far >= 16 && len <= 16 && o <= safe { copy.sixteen(^out[o], ^out[o - far]) } else { again(out, o, far, len, there) }
+            o += len
+        }
+        i = z.place(1)
+        if i > end { return err(format.Err.Truncated) }
+    }
+    return ok()
+}
+
+/// What `compress` made, unpacked. `size` is exactly how long the data was; all who use this format keep it beside it.
+up fn decompress(data: []u8, size: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    // Eight bytes of a repeat give any number, so nothing smaller than `size` can be taken for granted.
+    var out = try room_for(size, alloc)
+    errdefer out.free()
+    try read(data, out.ptr, size, out.cap)
+    out.len = size
+    return ok(out)
+}
+/// The same to where there is room for exactly the data.
+up fn decompress_into(data: []u8, room: []u8) -> void ! format.Err { return read(data, room.ptr, room.len, room.len) }
+
+// Words with whole bytes between them. `one` and `two` are where the next two words go, and `at` where all after them does.
+type Out = { p: ^u8, one: i64, two: i64, at: i64, v: u64 = 0, n: u64 = 0 }
+fn Out.put(w: *Out, x: u64, k: u64) {
+    w.v = w.v << k | x
+    w.n += k
+    if w.n <= 16 { return }
+    w.n -= 16
+    put16(^w.p[w.one], (w.v >> w.n) as i64 & 0xffff)
+    w.one = w.two
+    w.two = w.at
+    w.at += 2
+}
+fn Out.byte(w: *Out, x: i64) {
+    w.p[w.at] = x as u8
+    w.at += 1
+}
+fn high(x: i64) -> i64 { return 63 - word.clz(x as u64) as i64 }
+
+fn symbol(s: find.Step) -> i64 {
+    let more = s.len as i64 - 3
+    return 256 + 16 * high(s.far as i64) + if more < 15 { more } else { 15 }
+}
+
+// `data[from..]` as far as `steps` go, to where there is room for the most it can become. Says how long it is.
+fn write(data: []u8, from: i64, steps: []find.Step, last: bool, to: ^u8, cost: *i64) -> i64 {
+    var often: [512]u32 = [0; 512]
+    // The end is a symbol too, and is counted in each block: then no code is ever alone, which no reader takes.
+    often[256] = 1
+    var i = from
+    loop s in steps {
+        loop b in data[i..i + s.plain as i64] { often[b as i64] += 1 }
+        i += s.plain as i64 + s.len as i64
+        if s.len > 0 { often[symbol(s)] += 1 }
+    }
+    var kinds = 0
+    loop n in often[..] { if n > 0 { kinds += 1 } }
+    if kinds == 1 { often[0] = 1 }
+    var lens: [512]u8 = [0; 512]
+    var codes: [512]u32 = [0; 512]
+    let _ = huffman.lengths(often[..], 15, lens[..])
+    let _ = huffman.codes(lens[..], codes[..])
+    loop k in 0..LENGTHS { to[k] = lens[2 * k] | lens[2 * k + 1] << 4 }
+    var w = Out { p: to, one: LENGTHS, two: LENGTHS + 2, at: LENGTHS + 4 }
+    i = from
+    loop s in steps {
+        loop b in data[i..i + s.plain as i64] { w.put(codes[b as i64] as u64, lens[b as i64] as u64) }
+        i += s.plain as i64 + s.len as i64
+        if s.len == 0 { continue }
+        let k = symbol(s)
+        w.put(codes[k] as u64, lens[k] as u64)
+        let more = s.len as i64 - 3
+        if more >= 15 + 255 {
+            w.byte(255)
+            w.byte(more & 255)
+            w.byte(more >> 8)
+        } else if more >= 15 {
+            w.byte(more - 15)
+        }
+        let far = high(s.far as i64) as u64
+        w.put(s.far as u64 - ((1 as u64) << far), far)
+    }
+    if last { w.put(codes[256] as u64, lens[256] as u64) }
+    put16(^to[w.one], (w.v << (16 - w.n)) as i64 & 0xffff)
+    put16(^to[w.two], 0)
+    // What a byte as it is costs here.
+    var many = 0
+    var sum = 0
+    loop b in 0..256 {
+        many += often[b] as i64
+        sum += often[b] as i64 * lens[b] as i64
+    }
+    if many >= 2048 { cost.* = sum * 16 / many }
+    return w.at
+}
+/// `data` packed with codes, in blocks of 64 KB that refer to the ones before. Nothing says how long it was.
+up fn compress(data: []u8, effort: Effort, alloc: mem.Allocator) -> vec.Vec[u8] {
+    var f = find.Find.new(effort.find, find.Rules { window: WINDOW }, data.len, alloc)
+    defer f.free()
+    var steps = vec.Vec.new[find.Step](alloc)
+    defer steps.free()
+    var out = vec.Vec.new[u8](alloc)
+    var at = 0
+    loop at < data.len {
+        let to = if data.len - at < BLOCK { data.len } else { at + BLOCK }
+        steps.clear()
+        f.steps(data, 0, at, to, &steps)
+        // Codes of nine bits for all would do, and a repeat with its distance is no longer than what it stands for.
+        out.reserve(to - at + (to - at) / 8 + LENGTHS + 16)
+        out.len += write(data, at, steps.slice(), to == data.len, ^out.ptr[out.len], &f.plain)
+        at = to
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Without codes: 32 flags, the highest first, then a byte or a word for each. A word has 13 bits of distance and three of
+// length; of what does not fit there four bits share a byte with the next such one, and then come a byte, a word and two words.
+
+let NEAR = 8192
+
+fn read_plain(data: []u8, out: ^u8, room: i64, there: i64) -> i64 ! format.Err {
+    let p = data.ptr
+    let end = data.len
+    // 32 bytes as they are, a repeat of up to 9, and what is written too much.
+    let safe_in = end - 34
+    let safe_out = (if there < room { there } else { room }) - 41 - copy.PAST
+    var i = 0
+    var o = 0
+    var flags: u32 = 0
+    var left = 0
+    // Where the byte is of which half is not taken yet.
+    var half = 0
+    loop {
+        if left == 0 {
+            if end - i < 4 { return err(format.Err.Truncated) }
+            flags = (^p[i] as ^u32)[0]
+            left = 32
+            i += 4
+        }
+        var n = word.clz(flags) as i64
+        if n > left { n = left }
+        if n > 0 {
+            if i <= safe_in && o <= safe_out {
+                copy.bytes(^out[o], ^p[i], 32)
+            } else {
+                if n > end - i { return err(format.Err.Truncated) }
+                if n > room - o { return err(format.Err.TooLarge) }
+                loop k in 0..n { out[o + k] = p[i + k] }
+            }
+            i += n
+            o += n
+            left -= n
+            if left == 0 { continue }
+            flags = flags << n as u32
+        }
+        // After the last byte come only such flags.
+        if i == end { return ok(o) }
+        if end - i < 2 { return err(format.Err.Truncated) }
+        let x = get16(^p[i])
+        i += 2
+        flags = flags << 1
+        left -= 1
+        let far = (x >> 3) + 1
+        var len = (x & 7) + 3
+        if len == 10 {
+            var more = 0
+            if half == 0 {
+                if i == end { return err(format.Err.Truncated) }
+                more = p[i] as i64 & 15
+                half = i
+                i += 1
+            } else {
+                more = p[half] as i64 >> 4
+                half = 0
+            }
+            if more == 15 {
+                if i == end { return err(format.Err.Truncated) }
+                more = p[i] as i64 + 15
+                i += 1
+                if more == 255 + 15 {
+                    if end - i < 2 { return err(format.Err.Truncated) }
+                    more = get16(^p[i])
+                    i += 2
+                    if more == 0 {
+                        if end - i < 4 { return err(format.Err.Truncated) }
+                        more = (^p[i] as ^u32)[0] as i64
+                        i += 4
+                    }
+                    if more < 15 + 7 { return err(format.Err.Corrupt) }
+                    more -= 7
+                }
+            }
+            len += more
+        }
+        if far > o { return err(format.Err.Corrupt) }
+        if len > room - o { return err(format.Err.TooLarge) }
+        if far >= 16 && len <= 16 && o <= safe_out { copy.sixteen(^out[o], ^out[o - far]) } else { again(out, o, far, len, there) }
+        o += len
+    }
+}
+
+/// What `compress_plain` made, unpacked. `most` is how long the data was, or more.
+up fn decompress_plain(data: []u8, most: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    var out = try room_for(most, alloc)
+    errdefer out.free()
+    out.len = try read_plain(data, out.ptr, most, out.cap)
+    return ok(out)
+}
+/// The same to where there is room, and how long it is.
+up fn decompress_plain_into(data: []u8, room: []u8) -> i64 ! format.Err { return read_plain(data, room.ptr, room.len, room.len) }
+
+fn write_plain(data: []u8, steps: []find.Step, to: ^u8) -> i64 {
+    var flags: u32 = 0
+    var many = 0
+    var mark = 0
+    var at = 4
+    var i = 0
+    var half = 0
+    loop s in steps {
+        loop k in 0..s.plain as i64 {
+            to[at] = data.ptr[i + k]
+            at += 1
+            flags = flags << 1
+            many += 1
+            if many == 32 {
+                (^to[mark] as ^u32)[0] = flags
+                many = 0
+                mark = at
+                at += 4
+            }
+        }
+        i += s.plain as i64 + s.len as i64
+        if s.len == 0 { continue }
+        var more = s.len as i64 - 3
+        put16(^to[at], (s.far as i64 - 1) << 3 | if more < 7 { more } else { 7 })
+        at += 2
+        if more >= 7 {
+            more -= 7
+            let four = if more < 15 { more } else { 15 }
+            if half == 0 {
+                half = at
+                to[at] = four as u8
+                at += 1
+            } else {
+                to[half] |= (four << 4) as u8
+                half = 0
+            }
+            if more >= 15 + 255 {
+                to[at] = 255
+                more += 7
+                if more < 1 << 16 {
+                    put16(^to[at + 1], more)
+                    at += 3
+                } else {
+                    put16(^to[at + 1], 0)
+                    (^to[at + 3] as ^u32)[0] = more as u32
+                    at += 7
+                }
+            } else if more >= 15 {
+                to[at] = (more - 15) as u8
+                at += 1
+            }
+        }
+        flags = flags << 1 | 1
+        many += 1
+        if many == 32 {
+            (^to[mark] as ^u32)[0] = flags
+            many = 0
+            mark = at
+            at += 4
+        }
+    }
+    (^to[mark] as ^u32)[0] = if many == 0 { 0xffffffff } else { flags << (32 - many) as u32 | (((1 as u32) << (32 - many) as u32) - 1) }
+    return at
+}
+
+/// `data` packed without codes: quicker to read, and larger.
+up fn compress_plain(data: []u8, effort: Effort, alloc: mem.Allocator) -> vec.Vec[u8] {
+    var f = find.Find.new(effort.find, find.Rules { least: 3, window: NEAR }, data.len, alloc)
+    defer f.free()
+    var steps = vec.Vec.new[find.Step](alloc)
+    defer steps.free()
+    f.steps(data, 0, 0, data.len, &steps)
+    var out = vec.Vec.new[u8](alloc)
+    // Four bytes for each 32; a repeat takes no more than it stands for.
+    out.reserve(data.len + data.len / 8 + 16)
+    out.len = write_plain(data, steps.slice(), out.ptr)
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// LZNT1: pieces of 4 KB by themselves, each with a word that says how long it is. Eight flags, the lowest first, then a byte or
+// a word for each. Of a word as many bits are the distance as are needed where it stands, at least four, and the others the
+// length.
+
+let PIECE = 4096
+let PACKED = 0x8000
+let MARK = 0x3000
+
+// The bits of a length after `u` bytes of the piece.
+fn len_bits(u: i64) -> i64 { return if u <= 16 { 12 } else { 15 - high(u - 1) } }
+
+fn read_lznt1(data: []u8, out: ^u8, room: i64, there: i64) -> i64 ! format.Err {
+    let p = data.ptr
+    var i = 0
+    var o = 0
+    loop data.len - i >= 2 {
+        let head = get16(^p[i])
+        if head == 0 { return ok(o) }
+        if (head & 0x7000) != MARK { return err(format.Err.Corrupt) }
+        // A piece that was too short is filled up with noughts, if another follows.
+        loop (o & (PIECE - 1)) != 0 {
+            if o == room { return err(format.Err.TooLarge) }
+            out[o] = 0
+            o += 1
+        }
+        i += 2
+        let end = i + (head & 0xfff) + 1
+        if end > data.len { return err(format.Err.Truncated) }
+        if (head & PACKED) == 0 {
+            if end - i > room - o { return err(format.Err.TooLarge) }
+            mem.copy_bytes(^out[o], ^p[i], end - i)
+            o += end - i
+            i = end
+            continue
+        }
+        let begun = o
+        let limit = if there < o + PIECE { there } else { o + PIECE }
+        loop i < end {
+            var flags = p[i] as i64
+            i += 1
+            // Eight bytes as they are.
+            if flags == 0 && end - i >= 8 && limit - o >= 8 && room - o >= 8 {
+                (^out[o] as ^u64)[0] = (^p[i] as ^u64)[0]
+                i += 8
+                o += 8
+                continue
+            }
+            loop _ in 0..8 {
+                if i == end { break }
+                if (flags & 1) == 0 {
+                    if o - begun == PIECE { return err(format.Err.Corrupt) }
+                    if o == room { return err(format.Err.TooLarge) }
+                    out[o] = p[i]
+                    i += 1
+                    o += 1
+                } else {
+                    if end - i < 2 { return err(format.Err.Corrupt) }
+                    let x = get16(^p[i])
+                    i += 2
+                    let k = len_bits(o - begun)
+                    let len = (x & ((1 << k) - 1)) + 3
+                    let far = (x >> k) + 1
+                    if far > o - begun || len > PIECE - (o - begun) { return err(format.Err.Corrupt) }
+                    if len > room - o { return err(format.Err.TooLarge) }
+                    if far >= 16 && len <= 16 && there - o >= 16 { copy.sixteen(^out[o], ^out[o - far]) } else { again(out, o, far, len, there) }
+                    o += len
+                }
+                flags = flags >> 1
+            }
+        }
+    }
+    return if i == data.len { ok(o) } else { err(format.Err.Truncated) }
+}
+
+/// What `compress_lznt1` made, unpacked. `most` is how long the data was, or more.
+up fn decompress_lznt1(data: []u8, most: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    // A piece takes at least a word, a flag and a byte.
+    let size = if data.len / 4 + 1 < most / PIECE { (data.len / 4 + 1) * PIECE } else { most }
+    var out = try room_for(size, alloc)
+    errdefer out.free()
+    out.len = try read_lznt1(data, out.ptr, size, out.cap)
+    return ok(out)
+}
+/// The same to where there is room, and how long it is.
+up fn decompress_lznt1_into(data: []u8, room: []u8) -> i64 ! format.Err { return read_lznt1(data, room.ptr, room.len, room.len) }
+
+// Where the next byte or word goes, and the flags of the eight that are under way.
+type Marks = { to: ^u8, at: i64, mark: i64 = 0, many: i64 = 0 }
+fn Marks.next(m: *Marks, flag: i64) {
+    if m.many == 0 {
+        m.mark = m.at
+        m.to[m.at] = 0
+        m.at += 1
+    }
+    m.to[m.mark] |= (flag << m.many) as u8
+    m.many = (m.many + 1) & 7
+}
+fn Marks.bytes(m: *Marks, from: ^u8, n: i64) {
+    loop k in 0..n {
+        m.next(0)
+        m.to[m.at] = from[k]
+        m.at += 1
+    }
+}
+
+fn write_piece(data: []u8, steps: []find.Step, to: ^u8) -> i64 {
+    var m = Marks { to, at: 2 }
+    var i = 0
+    loop s in steps {
+        m.bytes(^data.ptr[i], s.plain as i64)
+        i += s.plain as i64
+        var len = s.len as i64
+        loop len >= 3 {
+            let k = len_bits(i)
+            let most = (1 << k) + 2
+            let n = if len < most { len } else { most }
+            m.next(1)
+            put16(^to[m.at], (s.far as i64 - 1) << k | (n - 3))
+            m.at += 2
+            i += n
+            len -= n
+        }
+        m.bytes(^data.ptr[i], len)
+        i += len
+    }
+    put16(to, PACKED | MARK | (m.at - 3))
+    return m.at
+}
+
+/// `data` packed as LZNT1, with nothing after the last piece.
+up fn compress_lznt1(data: []u8, effort: Effort, alloc: mem.Allocator) -> vec.Vec[u8] {
+    var f = find.Find.new(effort.find, find.Rules { least: 3, window: PIECE }, data.len, alloc)
+    defer f.free()
+    var steps = vec.Vec.new[find.Step](alloc)
+    defer steps.free()
+    var out = vec.Vec.new[u8](alloc)
+    var at = 0
+    loop at < data.len {
+        let n = if data.len - at < PIECE { data.len - at } else { PIECE }
+        steps.clear()
+        f.steps(data, at, at, at + n, &steps)
+        // A flag for each eight.
+        out.reserve(n + n / 8 + 8)
+        let to = ^out.ptr[out.len]
+        let long = write_piece(data[at..at + n], steps.slice(), to)
+        if long < n + 2 {
+            out.len += long
+        } else {
+            put16(to, MARK | (n - 1))
+            mem.copy_bytes(^to[2], ^data.ptr[at], n)
+            out.len += n + 2
+        }
+        at += n
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use kit.compress.base.prove
+
+// As `prove` wants them: with the length in front, as whoever uses them has it.
+test type Kind = | Coded | Plain | Old
+test type Whole = { kind: Kind, e: Effort }
+test fn Whole.compress(w: *Whole, data: []u8, alloc: mem.Allocator) -> vec.Vec[u8] {
+    var x = match w.kind {
+        Coded => compress(data, w.e, alloc)
+        Plain => compress_plain(data, w.e, alloc)
+        Old => compress_lznt1(data, w.e, alloc)
+    }
+    defer x.free()
+    var out = vec.Vec.new[u8](alloc)
+    loop k in 0..4 { out.push((data.len >> (8 * k)) as u8) }
+    out.extend(x.slice())
+    return out
+}
+test fn Whole.decompress(w: *Whole, data: []u8, most: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    if data.len < 4 { return err(format.Err.Truncated) }
+    let size = (data.ptr as ^u32)[0] as i64
+    if size > most { return err(format.Err.TooLarge) }
+    let x = data[4..]
+    return match w.kind {
+        Coded => decompress(x, size, alloc)
+        Plain => decompress_plain(x, size, alloc)
+        Old => decompress_lznt1(x, size, alloc)
+    }
+}
+
+test "all three are right" {
+    loop kind in [Kind.Coded, Kind.Plain, Kind.Old][..] {
+        loop e in [Fast, Usual, Small][..] {
+            var w = Whole { kind, e }
+            let wrong = prove.right(&w, prove.Promise { checked: false }, &testing.alloc)
+            assert(wrong == null)
+        }
+    }
+}
+
+test "there is room for what gains nothing" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    loop x in [(Kind.Coded, 60000), (Kind.Plain, 8000), (Kind.Old, 4000)][..] {
+        let (kind, far) = x
+        loop plain in 1..4 {
+            loop len in 3..6 {
+                let data = prove.thankless(150000, plain, len, far, &arena)
+                var w = Whole { kind, e: Small }
+                var small = w.compress(data, &testing.alloc)
+                defer small.free()
+                var back = try w.decompress(small.slice(), data.len, &testing.alloc)
+                defer back.free()
+                assert((back.slice() as str) == (data as str))
+            }
+        }
+    }
+}
+
+// The examples in Microsoft's description, MS-XCA.
+test "as its description has it" {
+    var abc: [300]u8 = [0; 300]
+    loop i in 0..300 { abc[i] = "abc"[i % 3] }
+    let letters = "abcdefghijklmnopqrstuvwxyz"
+
+    let plain: [13]u8 = [0xff, 0xff, 0xff, 0x1f, 0x61, 0x62, 0x63, 0x17, 0x00, 0x0f, 0xff, 0x26, 0x01]
+    var a = try decompress_plain(plain[..], 300, &testing.alloc)
+    defer a.free()
+    assert((a.slice() as str) == (abc[..] as str))
+    var b = compress_plain(abc[..], Usual, &testing.alloc)
+    defer b.free()
+    assert((b.slice() as str) == (plain[..] as str))
+    var c = compress_plain(^letters[..], Usual, &testing.alloc)
+    defer c.free()
+    assert(c.len == 30 && c.ptr[0] == 0x3f && c.ptr[3] == 0 && (c.slice()[4..] as str) == letters)
+
+    // The lengths of the codes, then what they say.
+    var coded: [263]u8 = [0; 263]
+    coded[0x30] = 0x30
+    coded[0x31] = 0x23
+    coded[0x80] = 0x02
+    coded[0x8f] = 0x20
+    loop i, x in [0xa8, 0xdc, 0, 0, 0xff, 0x26, 0x01][..] { coded[256 + i] = x as u8 }
+    var d = try decompress(coded[..], 300, &testing.alloc)
+    defer d.free()
+    assert((d.slice() as str) == (abc[..] as str))
+    var e = compress(abc[..], Usual, &testing.alloc)
+    defer e.free()
+    assert(e.len == 263)
+
+    let old: [59]u8 = [
+        0x38, 0xb0, 0x88, 0x46, 0x23, 0x20, 0x00, 0x20, 0x47, 0x20, 0x41, 0x00, 0x10, 0xa2, 0x47, 0x01, 0xa0, 0x45, 0x20, 0x44,
+        0x00, 0x08, 0x45, 0x01, 0x50, 0x79, 0x00, 0xc0, 0x45, 0x20, 0x05, 0x24, 0x13, 0x88, 0x05, 0xb4, 0x02, 0x4a, 0x44, 0xef,
+        0x03, 0x58, 0x02, 0x8c, 0x09, 0x16, 0x01, 0x48, 0x45, 0x00, 0xbe, 0x00, 0x9e, 0x00, 0x04, 0x01, 0x18, 0x90, 0x00,
+    ]
+    var f = try decompress_lznt1(old[..], 142, &testing.alloc)
+    defer f.free()
+    assert((f.slice()[0..141] as str) == "F# F# G A A G F# E D D E F# F# E E F# F# G A A G F# E D D E F# E D D E E F# D E F# G F# D E F# G F# E D E A F# F# G A A G F# E D D E F# E D D" && f.ptr[141] == 0)
+}

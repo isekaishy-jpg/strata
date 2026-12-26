@@ -31,6 +31,9 @@ impl Span {
     pub fn col(self) -> usize {
         self.col as usize
     }
+    pub fn place(self) -> Place {
+        (self.file_id, self.line, self.col)
+    }
 
     /// This, reaching at least to `end`.
     pub fn until(self, end: usize) -> Self {
@@ -47,6 +50,9 @@ impl Span {
         }
     }
 }
+
+/// Where code is, as the stack a stopping program prints and a debugger say it: file, line and column.
+pub type Place = (u32, u32, u32);
 
 #[derive(Debug, Clone)]
 pub struct Diagnostic {
@@ -181,3 +187,46 @@ impl fmt::Display for Errors {
 }
 
 impl std::error::Error for Errors {}
+
+/// A function's name as the program writes it, from the one the compiler gives it: `parse` for `m3_parse`,
+/// `Vec.push` for `m3_Vec__push_mono12`, `test "adds"` for `__strata_test_7_test "adds"`. What the compiler
+/// made by itself keeps its name.
+pub fn readable(name: &str) -> String {
+    fn after_number(s: &str) -> Option<&str> {
+        let digits = s.bytes().take_while(u8::is_ascii_digit).count();
+        s[digits..].strip_prefix('_').filter(|_| digits > 0)
+    }
+    if name.starts_with("__") {
+        return name.strip_prefix(TEST_NAME).and_then(after_number).unwrap_or(name).to_string();
+    }
+    let bare = name.strip_prefix('m').and_then(after_number).unwrap_or(name);
+    let bare = match bare.rsplit_once("_mono") {
+        Some((base, digits)) if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) => base,
+        _ => bare,
+    };
+    bare.replace("__", ".")
+}
+
+/// What the compiler's name for a test begins with; its number and `test "its name"` follow.
+pub const TEST_NAME: &str = "__strata_test_";
+
+#[cfg(test)]
+mod tests {
+    use super::readable;
+
+    #[test]
+    fn names_read_as_written() {
+        for (given, written) in [
+            ("m12_parse_line", "parse_line"),
+            ("m3_Vec__push_mono26", "Vec.push"),
+            ("m4_Mutex__lock", "Mutex.lock"),
+            ("main", "main"),
+            ("max", "max"),
+            ("m_x", "m_x"),
+            ("__strata_test_main", "__strata_test_main"),
+            ("__strata_test_12_test \"a__b _mono3\"", "test \"a__b _mono3\""),
+        ] {
+            assert_eq!(readable(given), written);
+        }
+    }
+}

@@ -1,344 +1,1027 @@
-//! POSIX.1-1988 USTAR `.tar` archives: a builder, and a zero-copy parser whose entries'
-//! data are views of the archive.
+//! TAR, what Unix packs folders in: nothing is made smaller, so it mostly comes inside of another format, `.tar.gz` or
+//! `.tar.zst`.
+//!
+//!     var a = try tar.open(bytes, files.Reading { }, alloc)       // what `gzip.decompress` gave, or a mapped file
+//!     defer a.free()
+//!     let done = try a.extract("source", files.How { }, alloc)   // also entries, find, read and view, as `zip` has them
+//!
+//!     var r = tar.Reader.new(&gz, files.Reading { }, alloc)       // one after another from any io.Reader, holding none of them
+//!     defer r.free()
+//!     loop {
+//!         let e = try r.next()
+//!         if e == null { break }
+//!         if e.name == "notes.txt" { let n = try r.read_some(buf[..]) }
+//!     }
+//!
+//!     var gz = gzip.Writer.new(&file, gzip.Settings { }, alloc)
+//!     var w = tar.Writer.new(&gz, alloc)
+//!     w.add("readme.txt", bytes, tar.File { })
+//!     try w.finish()
+//!     try gz.finish()
+//!
+//! It reads the old kind, `ustar`, GNU's and `pax`, files with holes among them. It writes `ustar`, which all read, and `pax`
+//! beside it for what that has no place for: long names, those not in ASCII, more than 8 GB, times before 1970 or to the
+//! millisecond.
 
+use std.date
+use std.io
 use std.mem
+use std.str
 use std.vec
-use std.bin
-test use std.testing
+use kit.compress.base.files
+use kit.compress.base.stream
+use kit.compress.format
 
-up type TarErr =
-    | Truncated
-    | BadChecksum
-    | InvalidHeader
+let BLOCK = 512
+// What stands before an entry to say more of it: no program writes so much.
+let MOST_SAID = 1 << 20
 
-up type TarEntry = {
-    name: str,
-    size: i64,
-    is_dir: bool,
-    data: []u8,
+// ---------------------------------------------------------------------------
+// What is said of an entry
+
+// Where a file with holes has bytes: all else in it is 0.
+type Span = { at: i64, n: i64 }
+
+// Gives the next `n` bytes, which stay as they are until the entry after this one is asked for.
+type Blocks = interface {
+    fn take(self, n: i64) -> []u8 ! format.Err
 }
 
-up type TarArchive = {
-    entries: []TarEntry,
+// What an entry is, once all was read that stands before its bytes.
+type Head = {
+    name: []u8 = "",
+    to: []u8 = "",
+    kind: files.Kind = files.Kind.File,
+    // How much of it is in the archive, and how long it is.
+    packed: i64 = 0,
+    size: i64 = 0,
+    time: ?date.DateTime = null,
+    holes: bool = false,
 }
 
-up type TarBuilder = {
-    w: bin.Writer,
+// What `pax` says of the entry after it, or of all.
+type Said = {
+    path: []u8 = "",
+    link: []u8 = "",
+    size: i64 = -1,
+    time: ?date.DateTime = null,
+    // Of a file with holes, as GNU tar says it, in one of three ways.
+    real: i64 = -1,
+    name: []u8 = "",
+    map: []u8 = "",
+    in_front: bool = false,
+    offset: i64 = -1,
 }
 
-/// An empty archive, built in memory from `alloc`.
-up fn TarBuilder.new(alloc: mem.Allocator) -> TarBuilder {
-    return TarBuilder { w: bin.Writer.new(alloc, 2048) }
+fn field(b: []u8) -> []u8 {
+    loop i, c in b { if c == 0 { return b[0..i] } }
+    return b
 }
+fn filled(n: i64) -> i64 { return (n + BLOCK - 1) / BLOCK * BLOCK }
 
-up fn TarBuilder.free(b: *TarBuilder) {
-    b.w.free()
-}
-
-fn write_octal(hdr: ^u8, offset: i64, width: i64, val: u64) {
-    // Writes `width - 1` octal digits followed by NUL
-    var v = val
-    var i = width - 2
-    loop i >= 0 {
-        hdr[offset + i] = 48 + ((v & 7) as u8)
-        v >>= 3
-        i -= 1
-    }
-    hdr[offset + width - 1] = 0
-}
-
-fn parse_octal(ptr: ^u8, len: i64) -> i64 {
-    var i: i64 = 0
-    loop i < len && (ptr[i] == ' ' || ptr[i] == 0) {
-        i += 1
-    }
-    var acc: i64 = 0
-    loop i < len && ptr[i] >= '0' && ptr[i] <= '7' {
-        acc = (acc << 3) + ((ptr[i] - '0') as i64)
-        i += 1
-    }
-    return acc
-}
-
-fn is_zero_block(ptr: ^u8) -> bool {
-    var i: i64 = 0
-    loop i < 512 {
-        if ptr[i] != 0 {
-            return false
+// Digits to the base of 8, or, where they had no room, the number itself with the first bit set.
+fn number(b: []u8) -> i64 ! format.Err {
+    var v = 0
+    if b[0] >= 0x80 {
+        v = if b[0] == 0xff { -1 } else { (b[0] & 0x7f) as i64 }
+        loop c in b[1..] {
+            if v > 1 << 54 || v < -(1 << 54) { return err(format.Err.Corrupt) }
+            v = v * 256 + c as i64
         }
+        return ok(v)
+    }
+    var i = 0
+    loop i < b.len && b[i] == ' ' { i += 1 }
+    loop i < b.len && b[i] >= '0' && b[i] <= '7' {
+        v = v * 8 + (b[i] - '0') as i64
         i += 1
     }
+    if i < b.len && b[i] != ' ' && b[i] != 0 { return err(format.Err.Corrupt) }
+    return ok(v)
+}
+fn decimal(b: []u8) -> i64 ! format.Err {
+    if b.len == 0 || b.len > 18 { return err(format.Err.Corrupt) }
+    var v = 0
+    loop c in b {
+        if c < '0' || c > '9' { return err(format.Err.Corrupt) }
+        v = v * 10 + (c - '0') as i64
+    }
+    return ok(v)
+}
+fn when(secs: i64, millis: i64) -> ?date.DateTime {
+    if (secs == 0 && millis == 0) || secs > 1 << 40 || secs < -(1 << 40) { return null }
+    return date.from_unix_millis(secs * 1000 + millis)
+}
+// Seconds with a fraction.
+fn time_of(b: []u8) -> ?date.DateTime ! format.Err {
+    let less = b.len > 0 && b[0] == '-'
+    var dot = b.len
+    loop i, c in b { if c == '.' { dot = i } }
+    let secs = try decimal(b[if less { 1 } else { 0 }..dot])
+    var millis = 0
+    loop k in 1..4 {
+        let c = if dot + k < b.len { b[dot + k] } else { '0' }
+        if c < '0' || c > '9' { return err(format.Err.Corrupt) }
+        millis = millis * 10 + (c - '0') as i64
+    }
+    return ok(if less { when(-secs, -millis) } else { when(secs, millis) })
+}
+
+// Lines of a length, a word, `=` and what it is.
+fn Said.read(s: *Said, b: []u8, all: bool, spans: *vec.Vec[Span]) -> void ! format.Err {
+    var from = 0
+    loop from < b.len {
+        var i = from
+        loop i < b.len && b[i] != ' ' { i += 1 }
+        let long = try decimal(b[from..i])
+        if long > b.len - from || from + long < i + 3 || b[from + long - 1] != '\n' { return err(format.Err.Corrupt) }
+        let line = b[i + 1..from + long - 1]
+        from += long
+        var eq = 0
+        loop eq < line.len && line[eq] != '=' { eq += 1 }
+        if eq == line.len { return err(format.Err.Corrupt) }
+        let word = line[0..eq] as str
+        let is = line[eq + 1..]
+        // These can only be of one entry. Programs that differ on what they do for all see different archives.
+        let of_one = word == "path" || word == "linkpath" || word == "size" || str.starts_with(word, "GNU.sparse")
+        if all && of_one { return err(format.Err.Unsupported) }
+        match word {
+            "path" => { s.path = is }
+            "linkpath" => { s.link = is }
+            "size" => { s.size = try decimal(is) }
+            "mtime" => { s.time = try time_of(is) }
+            "GNU.sparse.name" => { s.name = is }
+            "GNU.sparse.size" => { s.real = try decimal(is) }
+            "GNU.sparse.realsize" => { s.real = try decimal(is) }
+            "GNU.sparse.map" => { s.map = is }
+            "GNU.sparse.major" => { s.in_front = (try decimal(is)) == 1 }
+            "GNU.sparse.offset" => { s.offset = try decimal(is) }
+            "GNU.sparse.numbytes" => {
+                spans.push(Span { at: s.offset, n: try decimal(is) })
+            }
+            _ => { }
+        }
+    }
+    return ok()
+}
+
+type Walk = { all: Said = Said { }, spans: vec.Vec[Span] }
+
+// The spans have to come one after another, within the file, and to be all that the archive has.
+fn Walk.spans_right(w: *Walk, h: *Head) -> bool {
+    var (at, sum) = (0, 0)
+    loop s in w.spans.slice() {
+        if s.at < at || s.n < 0 || s.at > h.size || s.n > h.size - s.at { return false }
+        at = s.at + s.n
+        sum += s.n
+    }
+    return sum == h.packed
+}
+
+fn Walk.comma(w: *Walk, b: []u8, i: *i64) -> i64 ! format.Err {
+    let from = i.*
+    if from > b.len { return err(format.Err.Corrupt) }
+    loop i.* < b.len && b[i.*] != ',' { i.* += 1 }
+    let v = try decimal(b[from..i.*])
+    i.* += 1
+    return ok(v)
+}
+fn Walk.old_spans(w: *Walk, b: []u8) -> void ! format.Err {
+    var i = 0
+    loop i + 24 <= b.len && b[i] != 0 {
+        w.spans.push(Span { at: try number(b[i..i + 12]), n: try number(b[i + 12..i + 24]) })
+        i += 24
+    }
+    return ok()
+}
+// The newest way: how many, and each, stand as lines of digits before the bytes, up to a full block.
+fn Walk.spans_in_front(w: *Walk, from: Blocks, packed: i64) -> i64 ! format.Err {
+    var (left, many, first) = (packed, -1, -1)
+    var v = 0
+    loop {
+        if left < BLOCK { return err(format.Err.Corrupt) }
+        left -= BLOCK
+        loop c in try from.take(BLOCK) {
+            if c != '\n' {
+                if c < '0' || c > '9' || v > 1 << 55 { return err(format.Err.Corrupt) }
+                v = v * 10 + (c - '0') as i64
+                continue
+            }
+            if many < 0 {
+                many = v
+            } else if first < 0 {
+                first = v
+            } else {
+                w.spans.push(Span { at: first, n: v })
+                first = -1
+            }
+            v = 0
+            if w.spans.len == many { return ok(left) }
+        }
+    }
+}
+
+// The next entry, `null` at the end.
+fn Walk.next(w: *Walk, from: Blocks, texts: mem.Allocator) -> ?Head ! format.Err {
+    var said = Said { }
+    var long: []u8 = ""
+    var long_link: []u8 = ""
+    var pax = false
+    w.spans.clear()
+    loop {
+        let b = try from.take(BLOCK)
+        var (sum, signed) = (0, 0)
+        loop i, c in b {
+            let v = if i >= 148 && i < 156 { ' ' } else { c }
+            sum += v as i64
+            signed += v as i8 as i64
+        }
+        if sum == 256 && b[0] == 0 {
+            // Two empty blocks are the end. One alone, where nothing follows, is what some leave.
+            let other = from.take(BLOCK) catch { return ok(null) }
+            loop c in other { if c != 0 { return err(format.Err.Corrupt) } }
+            return if pax || long.len > 0 || long_link.len > 0 { err(format.Err.Corrupt) } else { ok(null) }
+        }
+        let told = number(b[148..156]) catch -1
+        // Some added them up as signed numbers once.
+        if told != sum && told != signed { return err(if long.len == 0 && !pax { format.Err.NotThis } else { format.Err.Corrupt }) }
+        let kind = b[156]
+        var size = try number(b[124..136])
+        if size < 0 { return err(format.Err.Corrupt) }
+        if kind == 'x' || kind == 'g' || kind == 'L' || kind == 'K' {
+            if size > MOST_SAID { return err(format.Err.TooLarge) }
+            let more = (try from.take(filled(size)))[0..size]
+            if kind == 'L' {
+                long = field(more)
+            } else if kind == 'K' {
+                long_link = field(more)
+            } else if kind == 'g' {
+                try w.all.read(more, true, &w.spans)
+            } else {
+                pax = true
+                try said.read(more, false, &w.spans)
+            }
+            continue
+        }
+        // What `pax` says counts: for the bytes, and for where the next entry is.
+        if said.size >= 0 { size = said.size }
+        var h = Head { name: field(b[0..100]), to: field(b[157..257]), packed: size, size, time: said.time }
+        let posix = (b[257..263] as str) == "ustar\0"
+        if posix && b[345] != 0 {
+            let front = field(b[345..500])
+            let whole = mem.alloc_bytes(texts, front.len + 1 + h.name.len)
+            mem.copy_bytes(whole, front.ptr, front.len)
+            whole[front.len] = '/'
+            mem.copy_bytes(^whole[front.len + 1], h.name.ptr, h.name.len)
+            h.name = whole[0..front.len + 1 + h.name.len]
+        }
+        if long.len > 0 { h.name = long }
+        if long_link.len > 0 { h.to = long_link }
+        if said.path.len > 0 { h.name = said.path }
+        if said.link.len > 0 { h.to = said.link }
+        if h.time == null { h.time = w.all.time }
+        if h.time == null { h.time = when(number(b[136..148]) catch 0, 0) }
+        if h.name.len == 0 { return err(format.Err.Corrupt) }
+        h.kind = match kind {
+            0 | '0' | '7' | 'S' => if kind == 0 && h.name[h.name.len - 1] == '/' { files.Kind.Folder } else { files.Kind.File }
+            '1' => files.Kind.Same
+            '2' => files.Kind.Link
+            '3' | '4' | '6' => files.Kind.Other
+            '5' => files.Kind.Folder
+            _ => files.Kind.Other
+        }
+        // A size there is what a disk should keep free, or nothing at all. A second name may have the bytes again, but in the
+        // old kinds it had the size only.
+        if (kind >= '2' && kind <= '6') || (kind == '1' && !posix) { h.packed = 0 }
+        if h.kind != files.Kind.File { h.size = 0 }
+        if kind == 'S' {
+            h.holes = true
+            h.size = try number(b[483..495])
+            try w.old_spans(b[386..482])
+            var more = b[482] != 0
+            loop more {
+                let c = try from.take(BLOCK)
+                try w.old_spans(c[0..504])
+                more = c[504] != 0
+            }
+        } else if said.real >= 0 || said.map.len > 0 || said.in_front || said.offset >= 0 {
+            if said.real < 0 { return err(format.Err.Corrupt) }
+            h.holes = true
+            h.size = said.real
+            if said.name.len > 0 { h.name = said.name }
+            if said.in_front {
+                h.packed = try w.spans_in_front(from, h.packed)
+            } else if said.map.len > 0 {
+                var i = 0
+                loop i <= said.map.len {
+                    let at = try w.comma(said.map, &i)
+                    let n = try w.comma(said.map, &i)
+                    w.spans.push(Span { at, n })
+                }
+            }
+        }
+        if h.holes && !w.spans_right(&h) { return err(format.Err.Corrupt) }
+        return ok(h)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// In memory
+
+type Flat = { data: []u8, at: i64 = 0 }
+fn Flat.take(f: *Flat, n: i64) -> []u8 ! format.Err {
+    if n > f.data.len - f.at { return err(format.Err.Truncated) }
+    f.at += n
+    return ok(f.data[f.at - n..f.at])
+}
+
+// Where an entry's bytes are, and which of the spans are its.
+type Own = { from: i64, first: i64, spans: i64 }
+
+/// An archive that lies in memory, or is a mapped file.
+up type Archive = {
+    data: []u8,
+    all: vec.Vec[files.Entry],
+    own: vec.Vec[Own],
+    spans: vec.Vec[Span],
+    index: files.Index,
+    texts: mem.Arena,
+}
+up fn Archive.free(a: *Archive) {
+    a.all.free()
+    a.own.free()
+    a.spans.free()
+    a.index.free()
+    a.texts.destroy()
+}
+
+/// The archive in `data`, which has to stay where it is. `TooLarge` if it says that it has more than what `how` allows,
+/// `Truncated` if it has no end. Of two entries with one name the later one counts, as when it is unpacked; the earlier one is
+/// there as `Kind.Other`.
+up fn open(data: []u8, how: files.Reading, alloc: mem.Allocator) -> Archive ! format.Err {
+    var a = Archive {
+        data,
+        all: vec.Vec.new[files.Entry](alloc),
+        own: vec.Vec.new[Own](alloc),
+        spans: vec.Vec.new[Span](alloc),
+        index: files.Index.new(alloc),
+        texts: mem.Arena.new(alloc),
+    }
+    errdefer a.free()
+    var f = Flat { data }
+    var w = Walk { spans: vec.Vec.new[Span](alloc) }
+    defer w.spans.free()
+    var bytes = 0
+    loop {
+        let h = try w.next(&f, &a.texts)
+        if h == null { return ok(a) }
+        let from = f.at
+        if h.packed > data.len - from { return err(format.Err.Truncated) }
+        f.at = if filled(h.packed) < data.len - from { from + filled(h.packed) } else { data.len }
+        if !how.allow(a.all.len, bytes, h.size) { return err(format.Err.TooLarge) }
+        bytes += h.size
+        let name = files.name_of(h.name, false, &a.texts)
+        let to = files.name_of(h.to, false, &a.texts)
+        if name == null || to == null { return err(format.Err.Corrupt) }
+        // `./`, the folder that all goes into.
+        if name == "" || name == "." { continue }
+        let full = h.to.len > 0 && h.to[0] == '/'
+        a.own.push(Own { from, first: a.spans.len, spans: if h.holes { w.spans.len } else { -1 } })
+        a.spans.extend(w.spans.slice())
+        a.all.push(files.Entry {
+            name, kind: h.kind, size: h.size, packed: h.packed, modified: h.time, to: if full { h.to as str } else { to }, at: a.all.len,
+        })
+        let had = a.index.add(a.all.slice())
+        if had != null { a.all.ptr[had].kind = files.Kind.Other }
+    }
+}
+
+/// All that is in it, in its order.
+up fn Archive.entries(a: *Archive) -> []files.Entry { return a.all.slice() }
+/// The last entry of that name.
+up fn Archive.find(a: *Archive, name: str) -> ?files.Entry {
+    let i = a.index.find(a.all.slice(), name)
+    if i == null { return null }
+    return a.all.ptr[i]
+}
+/// An entry's bytes where they lie; `null` if it is a file with holes.
+up fn Archive.view(a: *Archive, e: files.Entry) -> ?[]u8 {
+    let o = a.own.ptr[e.at]
+    if o.spans >= 0 { return null }
+    return a.data[o.from..o.from + e.size]
+}
+
+let NOUGHTS: [512]u8 = [0; 512]
+fn put_noughts(to: *stream.Out, n: i64) {
+    var left = n
+    loop left > 0 && !to.failed {
+        to.send(NOUGHTS[0..if left < 512 { left } else { 512 }])
+        left -= 512
+    }
+}
+
+/// Writes an entry's bytes to a writer.
+up fn Archive.write_to(a: *Archive, e: files.Entry, to: io.Writer) -> void ! format.Err {
+    var out = stream.Out { to }
+    let o = a.own.ptr[e.at]
+    if o.spans < 0 {
+        out.send(a.data[o.from..o.from + e.size])
+    } else {
+        var (from, at) = (o.from, 0)
+        loop s in a.spans.slice()[o.first..o.first + o.spans] {
+            put_noughts(&out, s.at - at)
+            out.send(a.data[from..from + s.n])
+            from += s.n
+            at = s.at + s.n
+        }
+        put_noughts(&out, e.size - at)
+    }
+    return if out.failed { err(format.Err.Failed) } else { ok() }
+}
+
+type Onto = { out: *vec.Vec[u8] }
+fn Onto.write_some(o: *Onto, b: []u8) -> i64 {
+    o.out.extend(b)
+    return b.len
+}
+/// An entry's bytes.
+up fn Archive.read(a: *Archive, e: files.Entry, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    var out = vec.Vec.new[u8](alloc)
+    errdefer out.free()
+    out.try_reserve(e.size) catch { return err(format.Err.NoMemory) }
+    var onto = Onto { out: &out }
+    try a.write_to(e, &onto)
+    return ok(out)
+}
+/// Writes all of it below `folder`, by the rules of `files.extract`.
+up fn Archive.extract(a: *Archive, folder: str, how: files.How, alloc: mem.Allocator) -> files.Done ! format.Err {
+    return files.extract(a, folder, how, alloc)
+}
+
+// ---------------------------------------------------------------------------
+// As it comes
+
+type Flow = { input: stream.In, texts: mem.Arena }
+fn Flow.take(f: *Flow, n: i64) -> []u8 ! format.Err {
+    let b = mem.alloc_bytes(&f.texts, n)
+    var at = 0
+    loop at < n {
+        let k = if n - at < BLOCK { n - at } else { BLOCK }
+        let some = try f.input.have(k)
+        mem.copy_bytes(^b[at], some.ptr, k)
+        f.input.skip(k)
+        at += k
+    }
+    return ok(b[0..n])
+}
+
+/// One entry after another, from any `io.Reader`: is an `io.Reader` itself, for the bytes of the entry that `next` gave.
+up type Reader = {
+    from: Flow,
+    w: Walk,
+    how: files.Reading,
+    n: i64 = 0,
+    bytes: i64 = 0,
+    // Of the entry: how much of it is still to come in the archive, how far it was given, how long it is, the span that is
+    // next.
+    left: i64 = 0,
+    fill: i64 = 0,
+    at: i64 = 0,
+    size: i64 = 0,
+    span: i64 = -1,
+    failed: ?format.Err = null,
+}
+up fn Reader.new(from: io.Reader, how: files.Reading, alloc: mem.Allocator) -> Reader {
+    return Reader {
+        from: Flow { input: stream.In.new(from, 65536, alloc), texts: mem.Arena.new(alloc) },
+        w: Walk { spans: vec.Vec.new[Span](alloc) }, how,
+    }
+}
+up fn Reader.free(r: *Reader) {
+    r.from.input.free()
+    r.from.texts.destroy()
+    r.w.spans.free()
+}
+/// The next entry, `null` at the end; what was not read of the one before is passed over. Its texts are there until the next
+/// call. Two may have the same name: whoever writes them to a disk has to see to `files.safe` and to that.
+up fn Reader.next(r: *Reader) -> ?files.Entry ! format.Err {
+    var left = r.left + r.fill
+    loop left > 0 {
+        let k = if left < BLOCK { left } else { BLOCK }
+        let some = try r.from.input.have(k)
+        // As much as is there, at once.
+        let there = r.from.input.rest().len
+        let n = if there < left { there } else { left }
+        let _ = some
+        r.from.input.skip(n)
+        left -= n
+    }
+    r.from.texts.reset()
+    let h = try r.w.next(&r.from, &r.from.texts)
+    r.left = 0
+    r.fill = 0
+    r.at = 0
+    r.size = 0
+    if h == null { return ok(null) }
+    if !r.how.allow(r.n, r.bytes, h.size) { return err(format.Err.TooLarge) }
+    r.left = h.packed
+    r.fill = filled(h.packed) - h.packed
+    r.size = h.size
+    r.span = if h.holes { 0 } else { -1 }
+    let name = files.name_of(h.name, false, &r.from.texts)
+    let to = files.name_of(h.to, false, &r.from.texts)
+    if name == null || to == null { return err(format.Err.Corrupt) }
+    r.bytes += h.size
+    r.n += 1
+    return ok(files.Entry {
+        name, kind: h.kind, size: h.size, packed: h.packed, modified: h.time, at: r.n - 1,
+        to: if h.to.len > 0 && h.to[0] == '/' { h.to as str } else { to },
+    })
+}
+/// The next bytes of the entry; 0 at its end. After a failure `why` has it.
+up fn Reader.read_some(r: *Reader, buf: []u8) -> i64 ! io.IoErr {
+    if r.failed != null { return err(io.IoErr.Failed) }
+    if r.at == r.size || buf.len == 0 { return ok(0) }
+    var most = if r.size - r.at < buf.len { r.size - r.at } else { buf.len }
+    if r.span >= 0 {
+        let all = r.w.spans.slice()
+        loop r.span < all.len && r.at >= all[r.span].at + all[r.span].n { r.span += 1 }
+        let next = if r.span < all.len { all[r.span].at } else { r.size }
+        if r.at < next {
+            let n = if next - r.at < most { next - r.at } else { most }
+            mem.zero_bytes(buf.ptr, n)
+            r.at += n
+            return ok(n)
+        }
+        let end = all[r.span].at + all[r.span].n - r.at
+        if end < most { most = end }
+    }
+    if r.from.input.rest().len == 0 {
+        let _ = r.from.input.have(1) catch |e| {
+            r.failed = e
+            return err(io.IoErr.Failed)
+        }
+    }
+    let some = r.from.input.rest()
+    let n = if some.len < most { some.len } else { most }
+    mem.copy_bytes(buf.ptr, some.ptr, n)
+    r.from.input.skip(n)
+    r.at += n
+    r.left -= n
+    return ok(n)
+}
+/// Why reading failed, `null` if it did not.
+up fn Reader.why(r: *Reader) -> ?format.Err { return r.failed }
+
+// ---------------------------------------------------------------------------
+// Writing
+
+/// What there is to say of a file beside its name and its bytes.
+up type File = {
+    /// In UTC. Without it there is none in the archive, so the same files give the same bytes on any day.
+    modified: ?date.DateTime = null,
+    /// What Unix lets whom do with it, as in `chmod`: 420 is 0644 there, and 493 is 0755, for programs.
+    mode: i64 = 420,
+}
+
+/// Makes an archive as it goes, to any `io.Writer`; holds nothing. `finish` has to be called at the end.
+up type Writer = { to: stream.Out, failed: ?format.Err = null, said: vec.Vec[u8] }
+up fn Writer.new(to: io.Writer, alloc: mem.Allocator) -> Writer { return Writer { to: stream.Out { to }, said: vec.Vec.new[u8](alloc) } }
+up fn Writer.free(w: *Writer) { w.said.free() }
+
+// `v` in digits to the base of 8, and a 0. `false` if there is no room.
+fn put_number(to: []u8, v: i64) -> bool {
+    var x = v
+    var i = to.len - 1
+    to[i] = 0
+    loop i > 0 {
+        i -= 1
+        to[i] = '0' + (x & 7) as u8
+        x >>= 3
+    }
+    return x == 0
+}
+fn put_digits(to: *vec.Vec[u8], v: i64) {
+    if v >= 10 { put_digits(to, v / 10) }
+    to.push('0' + (v % 10) as u8)
+}
+fn Writer.say(w: *Writer, word: str, is: []u8) {
+    // How long the line is counts the digits that say so.
+    let rest = word.len + is.len + 3
+    var n = rest + 1
+    loop {
+        var (digits, x) = (0, n)
+        loop x > 0 {
+            digits += 1
+            x /= 10
+        }
+        if rest + digits == n { break }
+        n = rest + digits
+    }
+    put_digits(&w.said, n)
+    w.said.push(' ')
+    w.said.extend(^word[..])
+    w.said.push('=')
+    w.said.extend(is)
+    w.said.push('\n')
+}
+fn ascii(s: str) -> bool {
+    loop c in s { if c >= 128 { return false } }
     return true
 }
 
-fn header_checksum(ptr: ^u8) -> i64 {
-    var sum: i64 = 0
-    var i: i64 = 0
-    loop i < 512 {
-        if i >= 148 && i < 156 {
-            sum += 32 // space
-        } else {
-            sum += ptr[i] as i64
-        }
-        i += 1
-    }
-    return sum
+fn Writer.block(w: *Writer, name: str, front: str, kind: u8, size: i64, to: str, secs: i64, mode: i64) {
+    var b: [512]u8 = [0; 512]
+    mem.copy_bytes(^b[0], name.ptr, name.len)
+    let _ = put_number(b[100..108], mode & 4095)
+    let _ = put_number(b[108..116], 0)
+    let _ = put_number(b[116..124], 0)
+    // What has no room here stands in what is said before.
+    if !put_number(b[124..136], size) { let _ = put_number(b[124..136], 0) }
+    if secs < 0 || !put_number(b[136..148], secs) { let _ = put_number(b[136..148], 0) }
+    b[156] = kind
+    mem.copy_bytes(^b[157], to.ptr, to.len)
+    let magic: []u8 = "ustar\x0000"
+    mem.copy_bytes(^b[257], magic.ptr, 8)
+    let _ = put_number(b[329..337], 0)
+    let _ = put_number(b[337..345], 0)
+    mem.copy_bytes(^b[345], front.ptr, front.len)
+    var sum = 8 * 32
+    loop c in b[..] { sum += c as i64 }
+    let _ = put_number(b[148..155], sum)
+    b[155] = ' '
+    w.to.send(b[..])
+}
+fn Writer.fill(w: *Writer, n: i64) { put_noughts(&w.to, filled(n) - n) }
+
+// The end of a text that has room, for whoever cannot read what stands before; what is not ASCII is `_`.
+fn tail(s: str, n: i64, out: ^u8) -> str {
+    let from = if s.len > n { s.len - n } else { 0 }
+    loop i in from..s.len { out[i - from] = if s[i] < 128 { s[i] } else { '_' } }
+    return out[0..s.len - from] as str
 }
 
-/// One 512-byte header: `name` (at most 100 bytes) in the name field, `prefix` (at most 155)
-/// in the USTAR prefix field, then the size and the entry's type.
-fn write_header(b: *TarBuilder, name: str, prefix: str, size: u64, typeflag: u8) {
-    var block: [512]u8 = [0; 512]
-    let hdr = ^block[0]
-
-    // 0..100: file name, NUL-terminated unless it takes all 100 bytes
-    var i: i64 = 0
-    loop i < name.len {
-        hdr[i] = name[i]
-        i += 1
+fn Writer.begin(w: *Writer, name: str, kind: u8, size: i64, to: str, f: *File) {
+    if name.len == 0 { w.failed = format.Err.Unsupported }
+    var (secs, millis) = (0, 0)
+    let t = f.modified
+    if t != null {
+        let all = t.to_unix_millis()
+        secs = all / 1000
+        millis = all % 1000
+        if millis < 0 {
+            secs -= 1
+            millis += 1000
+        }
     }
-
-    // 100..108: mode (0644), 108..116: uid, 116..124: gid, 124..136: size, 136..148: mtime
-    write_octal(hdr, 100, 8, 420)
-    write_octal(hdr, 108, 8, 0)
-    write_octal(hdr, 116, 8, 0)
-    write_octal(hdr, 124, 12, size)
-    write_octal(hdr, 136, 12, 0)
-
-    // 156: typeflag
-    hdr[156] = typeflag
-
-    // 257..263: USTAR magic "ustar\0", 263..265: version "00"
-    let magic = "ustar"
-    i = 0
-    loop i < 5 {
-        hdr[257 + i] = magic[i]
-        i += 1
+    w.said.clear()
+    var (front, short, there) = ("", name, to)
+    var room: [100]u8 = [0; 100]
+    var other: [100]u8 = [0; 100]
+    if name.len > 100 && ascii(name) {
+        // Its folders may stand by themselves.
+        var i = if name.len - 101 > 0 { name.len - 101 } else { 0 }
+        loop i < name.len - 1 && (name[i] != '/' || i == 0) { i += 1 }
+        if i <= 155 && i < name.len - 1 {
+            front = name[0..i]
+            short = name[i + 1..]
+        }
     }
-    hdr[262] = 0
-    hdr[263] = '0'
-    hdr[264] = '0'
-
-    // 345..500: prefix, joined to the name with a `/` when read
-    i = 0
-    loop i < prefix.len {
-        hdr[345 + i] = prefix[i]
-        i += 1
+    if short.len > 100 || !ascii(name) {
+        w.say("path", ^name[..])
+        short = tail(name, 100, ^room[0])
+        front = ""
     }
-
-    // 148..156: checksum (6 octal digits + NUL + space)
-    let cksum = header_checksum(hdr)
-    write_octal(hdr, 148, 7, cksum as u64)
-    hdr[155] = ' '
-
-    b.w.write_bytes(hdr[0..512])
+    if to.len > 100 || !ascii(to) {
+        w.say("linkpath", ^to[..])
+        there = tail(to, 100, ^other[0])
+    }
+    if size >= 1 << 33 {
+        var digits = vec.Vec.new[u8](w.said.alloc)
+        defer digits.free()
+        put_digits(&digits, size)
+        w.say("size", digits.slice())
+    }
+    if millis != 0 || secs < 0 || secs >= 1 << 33 {
+        var digits = vec.Vec.new[u8](w.said.alloc)
+        defer digits.free()
+        // Below 0 the fraction goes the other way.
+        let less = secs < 0
+        let m = if less && millis > 0 { 1000 - millis } else { millis }
+        if less { digits.push('-') }
+        put_digits(&digits, if less { -secs - (if millis > 0 { 1 } else { 0 }) } else { secs })
+        if m > 0 {
+            digits.push('.')
+            digits.extend(['0' + (m / 100) as u8, '0' + (m / 10 % 10) as u8, '0' + (m % 10) as u8][..])
+        }
+        w.say("mtime", digits.slice())
+    }
+    if w.said.len > 0 {
+        w.block("PaxHeader", "", 'x', w.said.len, "", 0, 420)
+        w.to.send(w.said.slice())
+        w.fill(w.said.len)
+    }
+    w.block(short, front, kind, size, there, secs, f.mode)
 }
 
-/// `bytes` and the zeros that fill out its last 512-byte block.
-fn write_padded(b: *TarBuilder, bytes: []u8) {
-    b.w.write_bytes(bytes)
-    let rem = bytes.len & 511
-    if rem != 0 {
-        b.w.write_zeros(512 - rem)
+/// A file. `name` has `/` between folders.
+up fn Writer.add(w: *Writer, name: str, data: []u8, f: File) {
+    var how = f
+    w.begin(name, '0', data.len, "", &how)
+    w.to.send(data)
+    w.fill(data.len)
+}
+/// A folder. `name` ends in `/`.
+up fn Writer.folder(w: *Writer, name: str) {
+    var how = File { mode: 493 }
+    w.begin(name, '5', 0, "", &how)
+}
+/// A link: `to` is a path from the folder that it is in.
+up fn Writer.link(w: *Writer, name: str, to: str) {
+    var how = File { mode: 511 }
+    w.begin(name, '2', 0, to, &how)
+}
+/// Another name for the file `to`, whose name is given in full, and which came before.
+up fn Writer.same(w: *Writer, name: str, to: str) {
+    var how = File { }
+    w.begin(name, '1', 0, to, &how)
+}
+/// A file of `size` bytes that is read as it is written. If there are fewer, or reading fails, the archive cannot be finished.
+up fn Writer.add_from(w: *Writer, name: str, size: i64, from: io.Reader, f: File) -> void ! io.IoErr {
+    var how = f
+    w.begin(name, '0', size, "", &how)
+    var b: [4096]u8 = [0; 4096]
+    var left = size
+    loop left > 0 {
+        let n = from.read_some(b[0..if left < 4096 { left } else { 4096 }]) catch 0
+        if n == 0 {
+            w.failed = format.Err.Failed
+            return err(io.IoErr.Failed)
+        }
+        w.to.send(b[0..n])
+        left -= n
     }
+    w.fill(size)
+    return ok()
+}
+/// Writes the end, and says whether all arrived; `Unsupported` if a name was empty.
+up fn Writer.finish(w: *Writer) -> void ! format.Err {
+    put_noughts(&w.to, 2 * BLOCK)
+    let why = w.failed
+    if why != null { return err(why) }
+    return if w.to.failed { err(format.Err.Failed) } else { ok() }
 }
 
-/// Where to split `name` into a USTAR prefix and name: the `/` with at most 155 bytes
-/// before it and 1 to 100 after it, as far right as possible; null if there is none.
-fn ustar_split(name: str) -> ?i64 {
-    var i = name.len - 1
-    loop i >= 0 {
-        if name[i] == '/' && i <= 155 && name.len - i - 1 <= 100 && name.len - i - 1 > 0 {
-            return i
-        }
-        i -= 1
-    }
-    return null
+// ---------------------------------------------------------------------------
+
+test use std.buf
+test use std.testing
+test use kit.compress.base.prove
+
+test fn entry(a: *Archive, name: str) -> files.Entry {
+    let e = a.find(name)
+    if e == null { panic("no such entry") }
+    return e
 }
-
-/// Add a file. A name of up to 100 bytes goes in the header's name field. A longer one is
-/// split at a `/` into the USTAR prefix and name, and one that cannot be split is written
-/// first as a GNU long-name entry, which tar readers (GNU tar, Python's tarfile, `parse`
-/// below) take as the next entry's name. No name is cut short.
-up fn TarBuilder.add_file(b: *TarBuilder, name: str, data: []u8) {
-    if name.len <= 100 {
-        write_header(b, name, "", data.len as u64, '0')
-    } else {
-        let split = ustar_split(name)
-        if split != null {
-            write_header(b, name[(split + 1)..name.len], name[0..split], data.len as u64, '0')
-        } else {
-            // The long name, NUL-terminated, is the data of a `././@LongLink` entry of type L.
-            write_header(b, "././@LongLink", "", (name.len + 1) as u64, 'L')
-            b.w.write_bytes(name.ptr[0..name.len])
-            b.w.write_zeros(1)
-            let rem = (name.len + 1) & 511
-            if rem != 0 {
-                b.w.write_zeros(512 - rem)
-            }
-            write_header(b, name[0..100], "", data.len as u64, '0')
-        }
-    }
-    write_padded(b, data)
-}
-
-/// End the archive and give its bytes, a view of the builder's memory.
-up fn TarBuilder.finish(b: *TarBuilder) -> []u8 {
-    // Two 512-byte zero blocks mark end-of-archive
-    b.w.write_zeros(1024)
-    return b.w.bytes()
-}
-
-/// The entries of an archive: their list and any long names joined from a USTAR prefix are
-/// in memory from `arena`, and their data are views of `archive_bytes`.
-up fn parse(archive_bytes: []u8, arena: mem.Allocator) -> TarArchive ! TarErr {
-    // The entries as they are found, scratch from `arena`; they are copied into a block of
-    // their own size at the end.
-    var list = vec.Vec.new[TarEntry](arena)
-    defer list.free()
-
-    var off: i64 = 0
-    let total = archive_bytes.len
-    // The name a GNU long-name entry (type L) gave the entry after it.
-    var long_name: ?str = null
-
-    loop off + 512 <= total {
-        let hdr = ^archive_bytes[off]
-        if is_zero_block(hdr) {
-            break
-        }
-
-        let stored_sum = parse_octal(^hdr[148], 8)
-        let calc_sum = header_checksum(hdr)
-        if stored_sum != calc_sum {
-            return err(TarErr.BadChecksum)
-        }
-
-        // Extract NUL-terminated name in 0..100
-        var name_len: i64 = 0
-        loop name_len < 100 && hdr[name_len] != 0 {
-            name_len += 1
-        }
-        var name: str = hdr[0..name_len] as str
-        let size = parse_octal(^hdr[124], 12)
-        let is_dir = hdr[156] == '5'
-
-        let data_off = off + 512
-        if size < 0 || size > total - data_off {
-            return err(TarErr.Truncated)
-        }
-        let payload = archive_bytes.ptr[data_off..(data_off + size)]
-        let blocks = (size + 511) / 512
-
-        // A GNU long-name entry: its data is the next entry's name, NUL-terminated.
-        if hdr[156] == 'L' {
-            var n = payload.len
-            loop n > 0 && payload[n - 1] == 0 {
-                n -= 1
-            }
-            long_name = payload[0..n] as str
-            off = data_off + blocks * 512
-            continue
-        }
-        let given = long_name
-        if given != null {
-            name = given
-            long_name = null
-        } else {
-            // A USTAR header ("ustar" at 257) may keep the start of a long path in its prefix
-            // field (345..500), to be joined to the name with a `/`.
-            let ustar = hdr[257] == 'u' && hdr[258] == 's' && hdr[259] == 't' && hdr[260] == 'a' && hdr[261] == 'r'
-            if ustar && hdr[345] != 0 {
-                var prefix_len: i64 = 0
-                loop prefix_len < 155 && hdr[345 + prefix_len] != 0 {
-                    prefix_len += 1
-                }
-                let joined_len = prefix_len + 1 + name_len
-                let joined = mem.try_alloc_bytes(arena, joined_len + 1)
-                if joined == null {
-                    return err(TarErr.Truncated)
-                }
-                mem.copy_bytes(joined, ^hdr[345], prefix_len)
-                joined[prefix_len] = '/'
-                mem.copy_bytes(^joined[prefix_len + 1], hdr, name_len)
-                joined[joined_len] = 0
-                name = joined[0..joined_len] as str
-            }
-        }
-        list.push(TarEntry {
-            name: name,
-            size: size,
-            is_dir: is_dir,
-            data: payload,
-        })
-
-        off = data_off + blocks * 512
-    }
-
-    if list.len == 0 {
-        return ok(TarArchive { entries: (alignof(TarEntry) as ^TarEntry)[0..0] })
-    }
-    let raw = mem.alloc_bytes(arena, list.len * sizeof(TarEntry)) as ^TarEntry
-    loop i, e in list.slice() { raw[i] = e }
-    return ok(TarArchive { entries: raw[0..list.len] })
-}
-
-// =================================================================================
-// Tests
-// =================================================================================
-
-test fn run_tar(arena: *mem.Arena) -> i64 ! TarErr {
-    var b = TarBuilder.new(&testing.alloc)
+test fn is(a: *Archive, name: str, text: str) -> bool {
+    var b = a.read(entry(a, name), &testing.alloc) catch { return false }
     defer b.free()
-
-    b.add_file("hello.txt", "Hello USTAR from Strata!")
-    b.add_file("src/main.str", "up fn main() -> i64 { return 0 }\n")
-
-    let raw_tar = b.finish()
-    // 2 files * (512 hdr + 512 data) + 1024 EOF = 3072 bytes
-    assert(raw_tar.len == 3072)
-
-    let arc = try parse(raw_tar, arena)
-    assert(arc.entries.len == 2)
-    assert(arc.entries[0].name == "hello.txt")
-    assert(arc.entries[0].data.ptr[0..arc.entries[0].size] as str == "Hello USTAR from Strata!")
-    assert(arc.entries[1].name == "src/main.str")
-    assert(arc.entries[1].size == 33)
-
-    // Corrupt a header byte and verify BadChecksum detection
-    raw_tar[5] = 'X'
-    let _ = parse(raw_tar, arena) catch {
-        return ok(0)
+    return (b.slice() as str) == text
+}
+// Whether the reader of a stream, given `piece` bytes at a time, says the same as the archive in memory.
+test fn alike(data: []u8, piece: i64) -> bool {
+    var a = open(data, files.Reading { }, &testing.alloc) catch { return false }
+    defer a.free()
+    var from = prove.Pieces { data, piece }
+    var r = Reader.new(&from, files.Reading { }, &testing.alloc)
+    defer r.free()
+    var i = 0
+    loop {
+        let e = r.next() catch { return false }
+        if e == null { return i == a.entries().len }
+        if e.name == "" { continue }
+        let there = a.entries()[i]
+        i += 1
+        if there.name != e.name || there.to != e.to || there.size != e.size { return false }
+        // Every third is passed over.
+        if i % 3 == 0 { continue }
+        var to = prove.Sink { out: vec.Vec.new[u8](&testing.alloc) }
+        defer to.out.free()
+        prove.pump(&r, &to, 700, &testing.alloc) catch { return false }
+        var b = a.read(there, &testing.alloc) catch { return false }
+        defer b.free()
+        if (b.slice() as str) != (to.out.slice() as str) { return false }
     }
-    return ok(1)
 }
 
-test "tar ustar pack and unpack" {
-    var arena = mem.Arena.pages(8192)
-    defer arena.destroy()
-    let result = run_tar(&arena) catch { 1 }
-    assert(result == 0)
+test fn long_name(n: i64, last: str, alloc: mem.Allocator) -> str {
+    var b = vec.Vec.new[u8](alloc)
+    loop i in 0..n - last.len { b.push(if i % 30 == 29 { '/' } else { 'a' + (i % 26) as u8 }) }
+    b.extend(^last[..])
+    let all = mem.alloc_bytes(alloc, n)
+    mem.copy_bytes(all, b.ptr, n)
+    return all[0..n] as str
 }
 
-test "bug131 tar long names both ways" {
-    var arena = mem.Arena.pages(1 << 20)
+test fn made(names: []str) -> buf.ByteBuf {
+    var to = buf.ByteBuf.new(&testing.alloc, 4096)
+    var w = Writer.new(&to, &testing.alloc)
+    defer w.free()
+    let day = date.DateTime { year: 2024, month: 5, day: 6, hour: 7, minute: 8, second: 9, millis: 0 }
+    w.add("hello.txt", "hello", File { modified: day })
+    w.add("empty", "", File { })
+    w.folder("sub/")
+    var early = day
+    early.year = 1950
+    early.millis = 250
+    w.add("sub/grüße €.txt", "UTF-8", File { modified: early })
+    w.link("sub/link", "../hello.txt")
+    w.same("hard", "sub/grüße €.txt")
+    loop n in names { w.add(n, ^n[..], File { }) }
+    var from = stream.Bytes { data: "as it comes" }
+    w.add_from("stream", 11, &from, File { mode: 493 }) catch { panic("add_from") }
+    w.finish() catch |e| { panic(e.text()) }
+    return to
+}
+
+test "what is written is read back, in memory and as it comes" {
+    var arena = mem.Arena.new(&testing.alloc)
     defer arena.destroy()
-    var b = TarBuilder.new(&testing.alloc)
-    defer b.free()
-    // 150 bytes with a `/` to split at; 160 bytes with none, which needs a long-name entry.
-    let split_name = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd/ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff.txt"
-    let long_name = "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn.txt"
-    b.add_file("short.txt", "one".ptr[0..3])
-    b.add_file(split_name, "two".ptr[0..3])
-    b.add_file(long_name, "three".ptr[0..5])
-    let bytes = b.finish()
-    let a = try parse(bytes, &arena)
-    assert(a.entries.len == 3)
-    assert(a.entries[0].name == "short.txt")
-    assert(a.entries[1].name == split_name)
-    assert(a.entries[2].name == long_name)
-    assert(a.entries.len == 3)
-    assert(a.entries[0].name.len == 9 && a.entries[0].size == 3)
-    assert(a.entries[1].name.len == 153 && a.entries[1].size == 3)
-    assert(a.entries[2].name.len == 160 && a.entries[2].size == 5)
+    // Those that fit, that fit in two parts, and that do not.
+    var names: [8]str = [""; 8]
+    loop i, n in [99, 100, 101, 150, 254, 256, 257, 700][..] { names[i] = long_name(n, "/end", &arena) }
+    var z = made(names[..])
+    defer z.free()
+    var a = try open(z.peek(), files.Reading { }, &testing.alloc)
+    defer a.free()
+    assert(a.entries().len == 15 && z.len() % 512 == 0)
+    loop n in names[..] { assert(is(&a, n, n)) }
+    assert(is(&a, "hello.txt", "hello") && is(&a, "empty", "") && is(&a, "stream", "as it comes") && is(&a, "sub/grüße €.txt", "UTF-8"))
+    let (day, early) = (entry(&a, "hello.txt").modified, entry(&a, "sub/grüße €.txt").modified)
+    assert(day != null && day.year == 2024 && day.second == 9 && day.millis == 0)
+    assert(early != null && early.year == 1950 && early.second == 9 && early.millis == 250 && entry(&a, "empty").modified == null)
+    let (link, hard) = (entry(&a, "sub/link"), entry(&a, "hard"))
+    assert(link.kind == files.Kind.Link && link.to == "../hello.txt" && hard.kind == files.Kind.Same && hard.to == "sub/grüße €.txt")
+    assert(entry(&a, "sub").kind == files.Kind.Folder)
+    loop piece in [1, 511, 512, 100000][..] { assert(alike(z.peek(), piece)) }
+    assert((try a.extract(testing.temp_dir(), files.How { }, &testing.alloc)).files == 14)
+}
+
+test "every changed byte is seen, or changes no more than what a file holds" {
+    var z = made(["x"][..])
+    defer z.free()
+    let b = z.peek()
+    var a = try open(b, files.Reading { }, &testing.alloc)
+    let first = entry(&a, "hello.txt")
+    let from = a.own.ptr[first.at].from
+    a.free()
+    loop i in 0..b.len {
+        let old = b[i]
+        defer b[i] = old
+        b[i] = old ^ 1
+        var c = open(b, files.Reading { }, &testing.alloc) catch { continue }
+        defer c.free()
+        // A header that is changed is refused; so what is left is bytes of files, of what `pax` says, and what fills a block.
+        loop e in c.entries() {
+            var got = c.read(e, &testing.alloc) catch { continue }
+            got.free()
+        }
+        // The space behind the checksum is all of the first header that says nothing.
+        assert(i >= from || i == 155)
+    }
+    loop n in 0..b.len {
+        var c = open(b[0..n], files.Reading { }, &testing.alloc) catch { continue }
+        c.free()
+        // One empty block will do as an end.
+        assert(n >= b.len - 512)
+    }
+}
+
+// Puts a header's checksum right again.
+test fn summed(b: []u8) {
+    loop i in 148..156 { b[i] = ' ' }
+    var sum = 0
+    loop c in b[0..512] { sum += c as i64 }
+    let _ = put_number(b[148..155], sum)
+}
+
+test "bug556 the size that pax says is where the next entry is, and no other" {
+    // An entry whose own header says 0 bytes and whose `pax` one says 1,024: in those lies an archive that others would see.
+    var z = buf.ByteBuf.new(&testing.alloc, 4096)
+    defer z.free()
+    var w = Writer.new(&z, &testing.alloc)
+    defer w.free()
+    var hidden: [1024]u8 = [0; 1024]
+    var inner = buf.ByteBuf.new(&testing.alloc, 4096)
+    defer inner.free()
+    var v = Writer.new(&inner, &testing.alloc)
+    defer v.free()
+    v.add("evil", "evil", File { })
+    mem.copy_bytes(^hidden[0], inner.peek().ptr, 1024)
+    w.said.clear()
+    w.say("size", "1024")
+    var none = File { }
+    w.block("PaxHeader", "", 'x', w.said.len, "", 0, 420)
+    w.to.send(w.said.slice())
+    w.fill(w.said.len)
+    w.block("good", "", '0', 0, "", 0, 420)
+    w.to.send(hidden[..])
+    w.add("after", "after", none)
+    try w.finish()
+    var a = try open(z.peek(), files.Reading { }, &testing.alloc)
+    defer a.free()
+    assert(a.entries().len == 2 && a.find("evil") == null && entry(&a, "good").size == 1024 && is(&a, "after", "after"))
+    assert(alike(z.peek(), 1000))
+}
+
+test "GNU's long names, numbers to the base of 256, the older ways, and a file twice" {
+    var z = buf.ByteBuf.new(&testing.alloc, 4096)
+    defer z.free()
+    var w = Writer.new(&z, &testing.alloc)
+    defer w.free()
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    let long = long_name(300, "end", &arena)
+    w.block("././@LongLink", "", 'L', 301, "", 0, 420)
+    w.to.send(^long[..])
+    w.fill(300)
+    w.add("short", "long", File { })
+    let at = z.len()
+    w.add("old", "one", File { })
+    w.add("old", "again", File { })
+    w.add("folder/", "", File { })
+    try w.finish()
+    let b = z.peek()
+    // The old kind says nothing of itself, and a folder only by its name.
+    loop h in [at, at + 2048][..] {
+        loop i in 257..265 { b[h + i] = 0 }
+        b[h + 156] = 0
+        summed(b[h..])
+    }
+    let n = b[at + 124..at + 136]
+    loop i in 0..12 { n[i] = 0 }
+    n[0] = 0x80
+    n[11] = 3
+    summed(b[at..])
+    var a = try open(b, files.Reading { }, &testing.alloc)
+    defer a.free()
+    assert(is(&a, long, "long") && is(&a, "old", "again") && entry(&a, "folder").kind == files.Kind.Folder && a.entries()[1].kind == files.Kind.Other)
+    assert(a.entries()[1].size == 3)
+}
+
+test "files with holes, in every way that they are said" {
+    // 3,000 bytes, of which ten are there.
+    loop way in 0..4 {
+        var z = buf.ByteBuf.new(&testing.alloc, 4096)
+        defer z.free()
+        var w = Writer.new(&z, &testing.alloc)
+        defer w.free()
+        var text = "0123456789"
+        if way > 0 {
+            w.said.clear()
+            if way == 1 {
+                loop p in [["GNU.sparse.size", "3000"], ["GNU.sparse.offset", "600"], ["GNU.sparse.numbytes", "4"], ["GNU.sparse.offset", "2994"], ["GNU.sparse.numbytes", "6"]][..] {
+                    w.say(p[0], ^p[1][..])
+                }
+            } else if way == 2 {
+                loop p in [["GNU.sparse.size", "3000"], ["GNU.sparse.name", "holes"], ["GNU.sparse.map", "600,4,2994,6"]][..] { w.say(p[0], ^p[1][..]) }
+            } else {
+                loop p in [["GNU.sparse.major", "1"], ["GNU.sparse.minor", "0"], ["GNU.sparse.name", "holes"], ["GNU.sparse.realsize", "3000"]][..] { w.say(p[0], ^p[1][..]) }
+            }
+            w.block("PaxHeader", "", 'x', w.said.len, "", 0, 420)
+            w.to.send(w.said.slice())
+            w.fill(w.said.len)
+        }
+        let at = z.len()
+        w.block(if way < 2 { "holes" } else { "other" }, "", if way == 0 { 'S' } else { '0' }, if way == 3 { 522 } else { 10 }, "", 0, 420)
+        if way == 0 {
+            let b = z.peek()[at..]
+            loop i in 257..512 { b[i] = 0 }
+            let _ = put_number(b[386..398], 600)
+            let _ = put_number(b[398..410], 4)
+            let _ = put_number(b[410..422], 2994)
+            let _ = put_number(b[422..434], 6)
+            let _ = put_number(b[483..495], 3000)
+            summed(b)
+        }
+        if way == 3 {
+            w.to.send("2\n600\n4\n2994\n6\n")
+            w.fill(15)
+        }
+        w.to.send(^text[..])
+        w.fill(10)
+        w.add("after", "after", File { })
+        try w.finish()
+        var a = try open(z.peek(), files.Reading { }, &testing.alloc)
+        defer a.free()
+        let e = entry(&a, "holes")
+        var b = try a.read(e, &testing.alloc)
+        defer b.free()
+        assert(e.size == 3000 && b.len == 3000 && a.view(e) == null && is(&a, "after", "after"))
+        loop i, c in b.slice() {
+            let want = if i >= 600 && i < 604 { text[i - 600] } else if i >= 2994 { text[i - 2990] } else { 0 }
+            assert(c == want)
+        }
+        loop piece in [1, 700, 100000][..] { assert(alike(z.peek(), piece)) }
+    }
 }

@@ -1,0 +1,137 @@
+//! What 7-Zip does to programs before it packs them at its highest level: every place that a jump or a call goes to is taken
+//! out and kept apart, calls in one stream and jumps in another, and a fourth says which of what looked like a jump was one.
+//! Only the way back is here.
+//!
+//!     var r = bcj2.Reader.new([main, calls, jumps, which], size, alloc)
+//!
+//! The filter `X86` in `base/filter` is the same thought in one stream, a little less small and much simpler; that one is also
+//! written.
+
+use std.io
+use std.mem
+use kit.compress.base.stream
+use kit.compress.format
+
+/// Puts the four together again, `left` bytes.
+up type Reader = {
+    from: [4]stream.In,
+    left: i64,
+    // How likely it is that it was one: a byte of its own for calls by the byte before, one for jumps, and one for those with a
+    // condition.
+    odds: [258]u16 = [1024; 258],
+    range: u32 = 0xffffffff,
+    code: u32 = 0,
+    begun: bool = false,
+    at: u32 = 0,
+    before: u8 = 0,
+    // Something that looks like one was given out, and it is not known yet whether it is; `wait[0]` is what came before it.
+    maybe: bool = false,
+    // The last bytes of a place that did not fit.
+    wait: [4]u8 = [0; 4],
+    waits: i64 = 0,
+    failed: ?format.Err = null,
+}
+let ROOM: i64 = 32768
+up fn Reader.new(from: [4]io.Reader, size: i64, alloc: mem.Allocator) -> Reader {
+    let f = from
+    return Reader {
+        from: [stream.In.new(f[0], ROOM, alloc), stream.In.new(f[1], ROOM, alloc), stream.In.new(f[2], ROOM, alloc), stream.In.new(f[3], ROOM, alloc)],
+        left: size,
+    }
+}
+up fn Reader.free(r: *Reader) { loop i in 0..4 { r.from[i].free() } }
+
+fn Reader.byte(r: *Reader) -> u32 ! format.Err {
+    let b = try r.from[3].have(1)
+    let x = b[0] as u32
+    r.from[3].skip(1)
+    return ok(x)
+}
+// Gets the next bit ready.
+fn Reader.ready(r: *Reader) -> void ! format.Err {
+    if !r.begun {
+        if (try r.byte()) != 0 { return err(format.Err.Corrupt) }
+        loop _ in 0..4 { r.code = r.code << 8 | (try r.byte()) }
+        r.begun = true
+    }
+    if r.range < 1 << 24 {
+        r.range <<= 8
+        r.code = r.code << 8 | (try r.byte())
+    }
+    return ok()
+}
+
+fn Reader.next(r: *Reader, room: []u8) -> i64 ! format.Err {
+    let out = if r.left < room.len { room[0..r.left] } else { room }
+    var n = 0
+    loop n < out.len {
+        if r.waits > 0 {
+            out.ptr[n] = r.wait[4 - r.waits]
+            r.waits -= 1
+            n += 1
+            continue
+        }
+        if r.maybe {
+            try r.ready()
+            let now = r.before
+            let i = if now == 0xe8 { r.wait[0] as i64 } else if now == 0xe9 { 256 } else { 257 }
+            let p = r.odds[i] as u32
+            let bound = (r.range >> 11) * p
+            r.maybe = false
+            if r.code < bound {
+                r.range = bound
+                r.odds[i] = (p + ((2048 - p) >> 5)) as u16
+            } else {
+                r.range -= bound
+                r.code -= bound
+                r.odds[i] = (p - (p >> 5)) as u16
+                let s = &r.from[if now == 0xe8 { 1 } else { 2 }]
+                let b = try s.have(4)
+                let to = ((b[0] as u32) << 24 | (b[1] as u32) << 16 | (b[2] as u32) << 8 | b[3] as u32) -% (r.at +% 4)
+                s.skip(4)
+                r.at = r.at +% 4
+                loop k in 0..4 { r.wait[k] = (to >> (8 * k) as u32) as u8 }
+                r.waits = 4
+                r.before = r.wait[3]
+            }
+            continue
+        }
+        if r.from[0].rest().len == 0 {
+            try r.from[0].more()
+            if r.from[0].rest().len == 0 { return err(format.Err.Truncated) }
+        }
+        // As far as nothing looks like one.
+        let b = r.from[0].rest()
+        let most = if b.len < out.len - n { b.len } else { out.len - n }
+        var (k, last) = (0, r.before)
+        loop k < most {
+            let x = b.ptr[k]
+            out.ptr[n + k] = x
+            k += 1
+            if (x & 0xfe) == 0xe8 || (last == 0x0f && (x & 0xf0) == 0x80) {
+                r.maybe = true
+                r.wait[0] = last
+                last = x
+                break
+            }
+            last = x
+        }
+        r.before = last
+        r.at = r.at +% k as u32
+        n += k
+        r.from[0].skip(k)
+    }
+    r.left -= n
+    return ok(n)
+}
+
+/// The next bytes; 0 at the end. After a failure `why` has it.
+up fn Reader.read_some(r: *Reader, buf: []u8) -> i64 ! io.IoErr {
+    if r.failed != null { return err(io.IoErr.Failed) }
+    let n = r.next(buf) catch |e| {
+        r.failed = e
+        return err(io.IoErr.Failed)
+    }
+    return ok(n)
+}
+up fn Reader.why(r: *Reader) -> ?format.Err { return r.failed }

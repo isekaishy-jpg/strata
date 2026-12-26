@@ -281,7 +281,7 @@ class Prog:
             head = [f'{pad}var {c}: i64 = {first}', f"{pad}'{c}: loop {c} < {first + turns} {{"]
             lines = head + lines + [f'{pad}    {c} += 1', f'{pad}}}', f'{pad}s = s ^ {c}']
         else:
-            lines = [f"{pad}'{c}: loop {c} in {first}..{first + turns} {{"] + lines + [f'{pad}}}']
+            lines = [f"{pad}'{c}: loop {c} in {first}{f'..={first + turns - 1}' if turns and self.rng.random() < 0.5 else f'..{first + turns}'} {{"] + lines + [f'{pad}}}']
 
         def run(e):
             e[c] = first

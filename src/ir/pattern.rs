@@ -124,6 +124,14 @@ struct Arm<'p> {
     reached: bool,
 }
 
+/// Something read before a guard, to be compared after it.
+enum Seen {
+    /// What a part was chosen by, and where it was read.
+    Tested(Part, VReg, VReg),
+    /// What a name was bound to: where it lies, and a copy of its bytes.
+    Bound(VReg, SlotId, usize),
+}
+
 /// What has been read on the way to a test, by the part it is of.
 type Read = HashMap<Part, Matched>;
 
@@ -461,7 +469,6 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
     ) {
         // Where the `match` is, for the stop a corrupt tag makes.
         let at = self.here();
-        let match_pos = self.last_pos;
         let place = scrutinee.is_place();
         let changes = |b: &mut Self, body: &dyn Body| place && may_change(body, part_of(scrutinee), &b.viewed);
         // A guard may run between two tests, so what it can change is copied first.
@@ -469,7 +476,7 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
         let whole = self.place_matched(scrutinee, arms.iter().any(|a| a.pattern.points_in()), apart);
         let mut chosen = Vec::with_capacity(arms.len());
         for arm in arms {
-            // Read where it lies, if nothing changes that while the name is in use.
+            // Read where it lies, if nothing changes that while the name is in use and no debugger looks for it.
             let bindings = arm.pattern.bindings();
             let stays = bindings.iter().any(|b| b.ty.is_aggregate()) && (apart || !changes(self, &arm.body));
             // What lies behind a pointer is no part of what is matched, nor of a copy of it.
@@ -478,7 +485,7 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
             let mut scope = HashMap::default();
             for b in bindings {
                 let stays = if behind.contains(&b.name.as_str()) { stays_behind } else { stays };
-                let home = if stays && b.ty.is_aggregate() && !b.view && !self.viewed.contains(&b.name) { Home::At(self.new_vreg(IrTy::I64)) } else { self.home_of(b) };
+                let home = if stays && !self.shows_locals() && b.ty.is_aggregate() && !b.view && !self.viewed.contains(&b.name) { Home::At(self.new_vreg(IrTy::I64)) } else { self.home_of(b) };
                 scope.insert(b.name.clone(), (home, b.ty.clone()));
             }
             let block = self.new_block();
@@ -497,26 +504,47 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
             }
             self.cur_bb = to.after;
             self.var_scopes.push(std::mem::take(&mut to.scope));
-            on_body(self, &arm.body);
+            if self.marks_ends() {
+                let depth = self.open_handler_scope();
+                self.mark_ends(&arm.pattern);
+                on_body(self, &arm.body);
+                self.close_handler_scope(depth);
+            } else {
+                on_body(self, &arm.body);
+            }
             self.var_scopes.pop();
             if !self.is_terminated() {
                 self.set_term(Terminator::Jump(merge_bb));
             }
         }
         self.cur_bb = end;
-        // Every match is exhaustive, so a choice that reaches no arm had a tag naming none of
-        // its variants (memory read as a choice it does not hold).
-        if self.lowerer.debug_checks
-            && !self.lowerer.comptime
-            && let Ty::Union(_) = &scrutinee.ty
-        {
-            let msg = format!(
-                "corrupt choice in {} ({}: a `match` on {} met a tag that is none of its variants)\n",
-                self.ir_fn.name,
-                at,
-                self.lowerer.prog.types.display_ty(&scrutinee.ty),
-            );
-            self.last_pos = match_pos;
+        // The arms take every value there is, but for the numbers and `bool`s a statement may leave
+        // out. So what reaches no arm is no value of its type: it is a choice whose tag names none of
+        // its variants, or has one in it, or a `bool` that is neither (memory read as what it does not hold).
+        let mut seen = scrutinee.ty.base();
+        while let Ty::Ptr(to) = seen {
+            seen = to.base();
+        }
+        if self.lowerer.debug_checks && !self.lowerer.comptime && !seen.is_int() && *seen != Ty::Bool {
+            let shown = self.lowerer.prog.types.display_ty(&scrutinee.ty);
+            // Whether an arm asks for more than which variant it is.
+            let mut within = false;
+            for arm in arms {
+                arm.pattern.each(&mut |p| {
+                    if let TypedPattern::Variant { parts, .. } = p {
+                        within |= parts.iter().any(|x| !matches!(x.pattern, TypedPattern::Wildcard | TypedPattern::Bind(_)));
+                    }
+                });
+            }
+            let msg = match seen {
+                Ty::Union(_) if !within => {
+                    format!("corrupt choice in {} ({at}: a `match` on {shown} met a tag that is none of its variants)\n", self.named())
+                }
+                _ => format!(
+                    "corrupt value in {} ({at}: a `match` on {shown} met one that is none of its values: a choice's tag in it names no variant, or a `bool` is neither true nor false)\n",
+                    self.named()
+                ),
+            };
             self.emit_stop(&msg, None);
             let after = self.new_block();
             self.cur_bb = after;
@@ -534,10 +562,11 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
         self.var_scopes.pop();
         self.cur_bb = arms[0].after;
         self.var_scopes.last_mut().unwrap().extend(std::mem::take(&mut arms[0].scope));
+        self.mark_ends(pattern);
         if fixed {
             for b in pattern.bindings() {
                 if let (Home::Slot(slot), _) = self.lookup_local(&b.name) {
-                    self.hold(&b.name, &b.ty, slot, false);
+                    self.hold(&b.name, &b.ty, slot, super::Kept::Let);
                 }
             }
         }
@@ -545,7 +574,19 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
 
     fn home_of(&mut self, b: &Binding) -> Home {
         let types = self.lowerer.prog.types;
-        Home::Slot(self.new_slot(types.size_of(&b.ty), types.align_of(&b.ty)))
+        let slot = self.new_slot(types.size_of(&b.ty), types.align_of(&b.ty));
+        self.name_slot(slot, format!("`{}`", b.name));
+        self.declare_local(slot, &b.name, &b.ty);
+        Home::Slot(slot)
+    }
+
+    /// The names `pattern` just bound end with the innermost scope.
+    fn mark_ends(&mut self, pattern: &TypedPattern) {
+        for b in pattern.bindings() {
+            if let (Home::Slot(slot), _) = self.lookup_local(&b.name) {
+                self.mark_end(slot);
+            }
+        }
     }
 
     /// `e`, which a pattern is matched against, worked out once: a place where it lies, unless
@@ -648,17 +689,20 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
                 settle_not(&mut no, part, test);
             }
             let certain = !self.lowerer.debug_checks && {
-                let not = not.entry(part).or_default();
-                let (tag, of) = match (test, tree.parts.tys[part].base()) {
-                    (TypedPattern::Variant { tag, .. }, Ty::Union(uid)) => (*tag, self.lowerer.prog.types.unions[*uid].variants.len()),
-                    (TypedPattern::Variant { tag, .. }, _) => (*tag, 2),
-                    (TypedPattern::Bool(b), _) => (*b as i64, 2),
-                    (TypedPattern::Null, _) => (0, 2),
-                    (TypedPattern::Some(_), _) => (1, 2),
-                    _ => (0, usize::MAX),
+                let one = match (test, tree.parts.tys[part].base()) {
+                    (TypedPattern::Variant { tag, .. }, Ty::Union(uid)) => Some((*tag, self.lowerer.prog.types.unions[*uid].variants.len())),
+                    (TypedPattern::Variant { tag, .. }, _) => Some((*tag, 2)),
+                    (TypedPattern::Bool(b), _) => Some((*b as i64, 2)),
+                    (TypedPattern::Null, _) => Some((0, 2)),
+                    (TypedPattern::Some(_), _) => Some((1, 2)),
+                    // Of a number, a text or many alternatives at once it says nothing of a variant (BUG 785).
+                    _ => None,
                 };
-                not.insert(tag);
-                not.len() == of
+                one.is_some_and(|(tag, of)| {
+                    let not = not.entry(part).or_default();
+                    not.insert(tag);
+                    not.len() == of
+                })
             };
             if certain {
                 rows = yes;
@@ -826,14 +870,74 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
 
     /// Bind the names of `row`, and go to its arm if its guard holds, or else to `fail`.
     fn lower_guard<'p>(&mut self, tree: &mut Tree<'p>, row: &Row<'p>, read: &Read, fail: BlockId) {
-        self.bind_row(tree, row, &mut read.clone());
+        let mut read = read.clone();
+        self.bind_row(tree, row, &mut read);
+        let checked = self.lowerer.debug_checks && !self.lowerer.comptime && may_change(tree.arms[row.arm].guard.unwrap(), None, &self.viewed);
+        let seen = if checked { self.seen_behind(&tree.parts, row, &read) } else { Vec::new() };
         let arm = &mut tree.arms[row.arm];
         arm.reached = true;
         let (guard, block, scope) = (arm.guard.unwrap(), arm.block, arm.scope.clone());
         self.var_scopes.push(scope);
         let cond = self.lower_scalar(guard);
         self.var_scopes.pop();
+        self.check_seen(&tree.parts, seen);
         self.set_term(Terminator::Branch { cond, then_bb: block, else_bb: fail });
+    }
+
+    /// What has been read of what lies behind a pointer, before a guard that may write there: what is
+    /// matched itself is copied, and that is not (BUG 524).
+    fn seen_behind(&mut self, parts: &Parts, row: &Row, read: &Read) -> Vec<Seen> {
+        let behind = |mut part: Part| {
+            while let Some((from, step)) = parts.from[part] {
+                match step {
+                    Step::Behind => return true,
+                    Step::Item(_) | Step::Last(_) if !matches!(parts.tys[from].base(), Ty::Array { .. }) => return true,
+                    _ => part = from,
+                }
+            }
+            false
+        };
+        let mut tested: Vec<(Part, VReg, VReg)> = read.iter().filter(|(p, _)| behind(**p)).filter_map(|(&p, m)| Some((p, m.addr?, m.disc.or(m.val)?))).collect();
+        tested.sort_unstable();
+        let mut seen: Vec<Seen> = tested.into_iter().map(|(part, addr, was)| Seen::Tested(part, addr, was)).collect();
+        for bound in &row.binds {
+            let &Bound::Part(part, b) = bound else { continue };
+            let size = self.lowerer.prog.types.size_of(&b.ty);
+            if b.view || size == 0 || !behind(part) {
+                continue;
+            }
+            let Some(addr) = read[&part].addr else { continue };
+            let copy = self.new_slot(size, self.lowerer.prog.types.align_of(&b.ty));
+            self.name_slot(copy, format!("the copy of `{}` it is compared with", b.name));
+            let was = self.slot_addr(copy);
+            self.copy_value(was, addr, &b.ty);
+            seen.push(Seen::Bound(addr, copy, size));
+        }
+        seen
+    }
+
+    /// Stop if any of `seen` is no longer what it was before the guard.
+    fn check_seen(&mut self, parts: &Parts, seen: Vec<Seen>) {
+        if self.is_terminated() {
+            return;
+        }
+        let at = self.here();
+        for one in seen {
+            let changed = match one {
+                Seen::Tested(part, addr, was) => {
+                    let now = self.disc_at(Matched::at(addr, None), &parts.tys[part]);
+                    let changed = self.new_vreg(IrTy::I64);
+                    self.emit(Instr::BinOp { dst: changed, op: BinaryOp::Ne, lhs: now, rhs: was, ty: IrTy::I64, signed: false });
+                    changed
+                }
+                Seen::Bound(now, copy, size) => {
+                    let was = self.slot_addr(copy);
+                    self.bytes_differ(now, was, size)
+                }
+            };
+            let msg = format!("a guard changed what is being matched, in {} ({at}): call it before the `match`, or inside the arm\n", self.named());
+            self.trap_if(changed, &msg);
+        }
     }
 
     fn bind_row<'p>(&mut self, tree: &mut Tree<'p>, row: &Row<'p>, read: &mut Read) {

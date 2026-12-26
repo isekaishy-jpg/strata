@@ -20,6 +20,11 @@ def wrap(v, t='i64'):
     return v - (1 << bits) if signed and v >> (bits - 1) else v
 
 
+def upto(r, hi):
+    """The end of a range, now and then with its last number in it."""
+    return f'..=({hi}) - 1' if r.random() < 0.5 else f'..{hi}'
+
+
 class Outside(Exception):
     """An index no array has: the program is not one to run, and another is made."""
 
@@ -281,7 +286,7 @@ class Prog:
             value = '0' if clears else f'{array}[{i}{frm}]'
             parts = [text for text, _ in beside]
             parts.insert(0 if not first else len(parts), f'{array}[{i}{to}] = {value}')
-            return [f'{pad}loop {i} in {lo}..{hi} {{ {"; ".join(parts)} }}'], copy
+            return [f'{pad}loop {i} in {lo}{upto(r, hi)} {{ {"; ".join(parts)} }}'], copy
         self.counts.append(i)
         body, fbody = self.tight(i, ind + 1) if r.random() < 0.4 else self.stmts(depth - 1, r.randint(1, 4), ind + 1)
         # What is done after the step of a loop that counts by hand, which may be all of it.
@@ -299,7 +304,7 @@ class Prog:
             told = r.random() < (0.2 if plain else 0.6)
             lines += [f'{pad}s = s ^ {i}'] if told else []
         else:
-            lines = [f'{pad}loop {i} in {lo}..{hi} {{'] + body + [f'{pad}}}']
+            lines = [f'{pad}loop {i} in {lo}{upto(r, hi)} {{'] + body + [f'{pad}}}']
 
         def run(e):
             e[i] = flo(e)

@@ -41,6 +41,37 @@ impl Source<'_> {
         &self.tokens[from..to]
     }
 
+    /// `range` with the brackets it cuts apart: what is in parentheses is known by where it is inside
+    /// them, so `(a) + (b)` begins at the `a` and ends at the `b`.
+    pub fn balanced(&self, range: Range<usize>) -> Range<usize> {
+        let (mut open, mut unopened) = (0usize, 0usize);
+        for t in self.within(&range) {
+            match t.kind {
+                TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => open += 1,
+                TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace if open > 0 => open -= 1,
+                TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => unopened += 1,
+                _ => {}
+            }
+        }
+        // What stands between such a bracket and the range is brackets too.
+        let before = self.within(&(0..range.start));
+        let after = self.within(&(range.end..self.src.len()));
+        let opens = |t: &&Token| matches!(t.kind, TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace);
+        let closes = |t: &&Token| matches!(t.kind, TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace);
+        let start = unopened.checked_sub(1).and_then(|n| before.iter().rev().filter(opens).nth(n)).map_or(range.start, |t| t.span.start());
+        let end = open.checked_sub(1).and_then(|n| after.iter().filter(closes).nth(n)).map_or(range.end, |t| t.span.end());
+        start..end
+    }
+
+    /// Where the brackets closed right after `at` end: `((a + b)) as T` has its operand end at the `b`.
+    pub fn closed(&self, at: usize) -> usize {
+        self.within(&(at..self.src.len())).iter().take_while(|t| t.kind == TokenKind::RParen).last().map_or(at, |t| t.span.end())
+    }
+
+    fn text(&self, span: Span) -> &str {
+        &self.src[self.balanced(span.start()..span.end())]
+    }
+
     /// How many of the spaces between tokens in `range` hold a comment.
     fn comments(&self, range: &Range<usize>) -> usize {
         let mut at = range.start;
@@ -121,7 +152,7 @@ impl Source<'_> {
             }
         };
         let first = self.within(&(arrow..self.src.len())).iter().find(|t| t.kind != TokenKind::Newline)?;
-        let end = if first.kind == TokenKind::LBrace { self.closing(first.span.start())? } else { span.end() };
+        let end = if first.kind == TokenKind::LBrace { self.closing(first.span.start())? } else { self.balanced(first.span.start()..span.end()).end };
         (end > first.span.start()).then(|| Arm { pattern: span.start()..before, arrow, whole: span.start()..end, body: first.span.start()..end })
     }
 
@@ -191,7 +222,11 @@ impl Source<'_> {
 
     fn word(&self, word: &Word) -> String {
         match word {
-            Word::As(span) => self.src[span.start()..span.end()].to_string(),
+            // A pattern has a number without the parentheses it may be written in.
+            Word::As(span) => {
+                let of = self.balanced(span.start()..span.end());
+                self.within(&of).iter().filter(|t| !matches!(t.kind, TokenKind::LParen | TokenKind::RParen)).map(|t| &self.src[t.span.start()..t.span.end()]).collect()
+            }
             Word::Text(t) => t.clone(),
         }
     }
@@ -214,7 +249,7 @@ impl Source<'_> {
             return None;
         }
         let (a, b) = (self.body(&one.body)?, self.body(&rest.body)?);
-        let on_text = &self.src[on.start()..on.end()];
+        let on_text = self.text(on);
         // `_` of a `match` on `null` has the optional itself, where an `else` has what it holds.
         let value = self.word(value);
         if value == "null" && self.within(&rest.body).iter().any(|t| self.within(&(on.start()..on.end())).iter().any(|o| matches!(o.kind, TokenKind::Ident(_)) && o.kind == t.kind)) {
@@ -291,21 +326,12 @@ impl Source<'_> {
         let indent = self.indent(span.start());
         let nl = self.newline();
         let pad = " ".repeat(indent + 4);
-        let mut out = format!("match {} {{", &self.src[on.start()..on.end()]);
-        let mut seen = Vec::new();
+        let mut out = format!("match {} {{", self.text(on));
         let ones = links.iter().map(|l| l.one).chain(last);
         for (k, (block, one)) in blocks.iter().zip(ones).enumerate() {
             let words = match links.get(k) {
                 Some(link) => {
-                    let words: Vec<String> = link.words.iter().map(|w| self.word(w)).collect();
-                    // The same value twice is an arm that can never match.
-                    for w in &words {
-                        if seen.contains(w) {
-                            return None;
-                        }
-                        seen.push(w.clone());
-                    }
-                    words.join(" | ")
+                    link.words.iter().map(|w| self.word(w)).collect::<Vec<_>>().join(" | ")
                 }
                 None => "_".to_string(),
             };
@@ -321,7 +347,7 @@ impl Source<'_> {
         out.push_str(&format!("{nl}{}}}", " ".repeat(indent)));
         Some(Hint {
             code: CHAIN_CODE,
-            name: self.src[on.start()..on.end()].to_string(),
+            name: self.text(on).to_string(),
             message: super::CHAIN_MESSAGE,
             fix: "Write it as a `match`",
             span: upto(span, open?),
@@ -334,15 +360,18 @@ impl Source<'_> {
         let mut hints = Vec::new();
         let Some(arms) = facts.iter().map(|f| self.arm(f.span)).collect::<Option<Vec<Arm>>>() else { return hints };
         let mut gone = vec![false; arms.len()];
+        // None for an arm that is joined to no other.
+        let bodies: Vec<Option<Vec<&TokenKind>>> =
+            arms.iter().zip(facts).map(|(arm, f)| if f.guarded || f.any { None } else { self.words(&arm.body) }).collect();
         for j in 1..arms.len() {
-            for i in 0..j {
-                let joins = !gone[i]
-                    && [i, j].iter().all(|&k| !facts[k].guarded && !facts[k].any)
-                    && facts[i].binds == facts[j].binds
-                    // Tried where arm `i` is, before those between.
-                    && facts[i + 1..j].iter().all(|f| f.heads.iter().all(|a| facts[j].heads.iter().all(|b| a.apart(b))))
-                    && self.alike(&arms[i].body, &arms[j].body);
-                if !joins {
+            if bodies[j].is_none() {
+                continue;
+            }
+            // Tried where arm `i` is, before those between: up from `j` as far as they are apart from it.
+            let apart = |f: &ArmFacts| f.heads.iter().all(|a| facts[j].heads.iter().all(|b| a.apart(b)));
+            let least = (1..j).rev().find(|&k| !apart(&facts[k])).unwrap_or(0);
+            for i in least..j {
+                if gone[i] || bodies[i] != bodies[j] || facts[i].binds != facts[j].binds {
                     continue;
                 }
                 // The arm and what is said of it, from the end of the one before.
@@ -354,7 +383,13 @@ impl Source<'_> {
                 }
                 let line = self.src[..arms[j].whole.start].rfind('\n').map_or(0, |n| n + 1);
                 let own = self.src[line..arms[j].whole.start].trim().is_empty() && self.src[after..line_end].trim().is_empty();
-                let cut = if own { line..line_end } else { before..after };
+                // One comma stays between the arms on either side: `3, -1 => 0` is not `3 -1 => 0`.
+                let comma = self.within(&(before..arms[j].whole.start)).iter().find(|t| t.kind == TokenKind::Comma).map_or(before, |t| t.span.end());
+                let cut = match own {
+                    true => line..line_end,
+                    false if after > arms[j].whole.end => before..arms[j].whole.end,
+                    false => comma..arms[j].whole.end,
+                };
                 let pattern = &self.src[arms[j].pattern.clone()];
                 gone[j] = true;
                 hints.push(Hint {
@@ -371,10 +406,9 @@ impl Source<'_> {
         hints
     }
 
-    /// Whether two pieces are written with the same tokens.
-    fn alike(&self, a: &Range<usize>, b: &Range<usize>) -> bool {
-        let of = |r: &Range<usize>| -> Vec<&TokenKind> { self.within(r).iter().map(|t| &t.kind).filter(|k| **k != TokenKind::Newline).collect() };
-        self.comments(a) == 0 && self.comments(b) == 0 && of(a) == of(b)
+    /// The tokens `range` is written with, or none where a comment is among them.
+    fn words(&self, range: &Range<usize>) -> Option<Vec<&TokenKind>> {
+        (self.comments(range) == 0).then(|| self.within(range).iter().map(|t| &t.kind).filter(|k| **k != TokenKind::Newline).collect())
     }
 
     /// `V(k) if k == A => ...`, or `V(k) => { if k == A { ... } }`, as `V(A) => ...`.

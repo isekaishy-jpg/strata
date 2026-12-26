@@ -399,6 +399,7 @@ fn the_allocator_passes_its_checks_on_functions_made_up_at_random() {
             entry_fn: None,
             dll_exports: Vec::new(),
             files: Vec::new(),
+            module_files: Vec::new(),
             debug_types: Vec::new(),
             trace_stop: None,
             trace_stop_from: None,
@@ -409,6 +410,7 @@ fn the_allocator_passes_its_checks_on_functions_made_up_at_random() {
             dlls: Vec::new(),
             load: None,
             load_for_objects: false,
+            whole_stacks: false,
         };
         // Either check stops the compiler, naming the function: `made_up(seed)` makes it again.
         let written = super::codegen_dll(&program);

@@ -1,0 +1,784 @@
+//! Huffman codes: how long each symbol's code is to be, the codes, and the tables that read them. Any number of symbols up to
+//! `MOST`, any length up to 32 bits.
+//!
+//! For a format that has its own way of writing the lengths down:
+//!
+//!     let _ = huffman.lengths(counts[..], 15, lens[..])                 // the best there are of at most 15 bits
+//!     let _ = huffman.codes_low(lens[..], codes[..])                    // to be put into a `bits.LowOut`
+//!     let _ = huffman.table_low(lens[..], what[..], 11, table[..])      // to be looked up with a `bits.Low`
+//!
+//! For one without, a `Book` does it all, a symbol at a time. And `pack` and `unpack` are a small format by themselves, "HUF1",
+//! for bytes: quick, and only as small as how often each byte comes allows. `lz4` and `zstd` do better on nearly everything.
+
+use std.bits as word
+use std.mem
+use std.vec
+use bits
+use kit.compress.format
+
+/// The most symbols a code may have.
+up let MOST: i64 = 2048
+
+// ---------------------------------------------------------------------------
+// Lengths
+
+// The leaves in `keys`, the least first, by counting eight bits at a time. A key is a count above 16 bits of symbol.
+fn sort(keys: ^u64, n: i64, top: u64, other: ^u64) {
+    var shift: u64 = 16
+    loop (top >> (shift - 16)) != 0 {
+        var at: [256]i64 = [0; 256]
+        loop i in 0..n { at[((keys[i] >> shift) & 255) as i64] += 1 }
+        var sum = 0
+        loop k in 0..256 {
+            let c = at[k]
+            at[k] = sum
+            sum += c
+        }
+        loop i in 0..n {
+            let k = ((keys[i] >> shift) & 255) as i64
+            other[at[k]] = keys[i]
+            at[k] += 1
+        }
+        loop i in 0..n { keys[i] = other[i] }
+        shift += 8
+    }
+}
+
+// The best lengths whatever they come to, in the place of the counts, which are in order (Moffat and Katajainen).
+fn unlimited(a: ^i64, n: i64) {
+    a[0] += a[1]
+    var root = 0
+    var leaf = 2
+    loop next in 1..n - 1 {
+        if leaf >= n || a[root] < a[leaf] {
+            a[next] = a[root]
+            a[root] = next
+            root += 1
+        } else {
+            a[next] = a[leaf]
+            leaf += 1
+        }
+        if leaf >= n || (root < next && a[root] < a[leaf]) {
+            a[next] += a[root]
+            a[root] = next
+            root += 1
+        } else {
+            a[next] += a[leaf]
+            leaf += 1
+        }
+    }
+    a[n - 2] = 0
+    var i = n - 3
+    loop i >= 0 {
+        a[i] = a[a[i]] + 1
+        i -= 1
+    }
+    var free = 1
+    var used = 0
+    var depth = 0
+    root = n - 2
+    var next = n - 1
+    loop free > 0 {
+        loop root >= 0 && a[root] == depth {
+            used += 1
+            root -= 1
+        }
+        loop free > used {
+            a[next] = depth
+            next -= 1
+            free -= 1
+        }
+        free = 2 * used
+        depth += 1
+        used = 0
+    }
+}
+
+// The best lengths of at most `most` bits, by pairing the cheapest again and again (package-merge): for the few codes that
+// come out too long. `keys` in order; gives the lengths in the same order.
+fn limited(keys: ^u64, n: i64, most: i64, out: ^i64) {
+    var had: [2 * MOST]u64 = [0; 2 * MOST]
+    var now: [2 * MOST]u64 = [0; 2 * MOST]
+    // For each round, which of its list are symbols and not pairs.
+    var single: [32][2 * MOST / 64]u64 = [[0; 2 * MOST / 64]; 32]
+    var count = 0
+    loop round in 0..most {
+        let pairs = count / 2
+        var leaf = 0
+        var pair = 0
+        var k = 0
+        loop leaf < n || pair < pairs {
+            let weight = if pair < pairs { had[2 * pair] + had[2 * pair + 1] } else { 0 }
+            if pair >= pairs || (leaf < n && (keys[leaf] >> 16) <= weight) {
+                now[k] = keys[leaf] >> 16
+                single[round][k >> 6] |= (1 as u64) << (k & 63)
+                leaf += 1
+            } else {
+                now[k] = weight
+                pair += 1
+            }
+            k += 1
+        }
+        count = k
+        loop i in 0..k { had[i] = now[i] }
+    }
+    loop i in 0..n { out[i] = 0 }
+    // The cheapest 2n - 2 of the last list, and what they are made of.
+    var take = 2 * n - 2
+    var round = most - 1
+    loop round >= 0 && take > 0 {
+        var leaves = 0
+        loop i in 0..take { leaves += ((single[round][i >> 6] >> (i & 63)) & 1) as i64 }
+        loop i in 0..leaves { out[i] += 1 }
+        take = 2 * (take - leaves)
+        round -= 1
+    }
+}
+
+// The same by a rule of thumb: each code that would be too long takes the place of the longest that is not, which grows by a
+// bit for it. Close to the best, and what LZMS lays down. `a` has the lengths that are too long, in the same order.
+fn shortened(_keys: ^u64, n: i64, most: i64, a: ^i64) {
+    var count: [34]i64 = [0; 34]
+    loop i in 0..n { if a[i] < most { count[a[i]] += 1 } }
+    // How many pairs there are on each level, and how many below that have to go.
+    var pairs = 1
+    var left = n - 1
+    loop l in 1..most {
+        left -= pairs
+        pairs = 2 * pairs - count[l]
+    }
+    count[most] = 2 * pairs
+    left -= pairs
+    loop _ in 0..left {
+        var l = most - 1
+        loop count[l] == 0 { l -= 1 }
+        count[l] -= 1
+        count[l + 1] += 2
+    }
+    var i = 0
+    var l = most
+    loop l > 0 {
+        loop _ in 0..count[l] {
+            a[i] = l
+            i += 1
+        }
+        l -= 1
+    }
+}
+
+// How codes that are too long are made shorter: `limited` or `shortened`.
+type Shorter = fn(^u64, i64, i64, ^i64)
+
+// `keys` and `a` are zeros, and as many as there are symbols.
+fn make(counts: []u32, most: i64, out: []u8, shorter: Shorter, keys: ^u64, a: ^i64) -> bool {
+    var n = 0
+    var all: u64 = 0
+    loop s, c in counts {
+        out[s] = 0
+        if c != 0 {
+            keys[n] = (c as u64) << 16 | s as u64
+            all |= c as u64
+            n += 1
+        }
+    }
+    if n == 0 { return true }
+    if n > 1 << most { return false }
+    if n == 1 {
+        out[(keys[0] & 0xffff) as i64] = 1
+        return true
+    }
+    sort(keys, n, all, a as ^u64)
+    loop i in 0..n { a[i] = (keys[i] >> 16) as i64 }
+    unlimited(a, n)
+    // The rarest comes first and is the longest.
+    if a[0] > most { shorter(keys, n, most, a) }
+    loop i in 0..n { out[(keys[i] & 0xffff) as i64] = a[i] as u8 }
+    return true
+}
+// Room for the most symbols there can be would push all else out of the nearest cache, so a few get less.
+fn make_few(counts: []u32, most: i64, out: []u8, shorter: Shorter) -> bool {
+    var keys: [288]u64 = [0; 288]
+    var a: [288]i64 = [0; 288]
+    return make(counts, most, out, shorter, ^keys[0], ^a[0])
+}
+fn make_many(counts: []u32, most: i64, out: []u8, shorter: Shorter) -> bool {
+    var keys: [MOST]u64 = [0; MOST]
+    var a: [MOST]i64 = [0; MOST]
+    return make(counts, most, out, shorter, ^keys[0], ^a[0])
+}
+fn made(counts: []u32, most: i64, out: []u8, shorter: Shorter) -> bool {
+    if counts.len > MOST || out.len < counts.len || most < 1 || most > 32 { return false }
+    return if counts.len <= 288 { make_few(counts, most, out, shorter) } else { make_many(counts, most, out, shorter) }
+}
+
+/// How long the code of each symbol is to be, from how often it comes: the fewest bits in all that codes of at most `most` bits
+/// (1 to 32) allow. A symbol that never comes gets 0; one alone gets 1. The same counts give the same lengths, always.
+///
+/// `false` if there are more symbols than such codes, or more than `MOST`.
+up fn lengths(counts: []u32, most: i64, out: []u8) -> bool { return made(counts, most, out, limited) }
+/// The same as LZMS has them, whose readers make the codes themselves: where none came out too long they are the ones of
+/// `lengths`.
+up fn lengths_lzms(counts: []u32, most: i64, out: []u8) -> bool { return made(counts, most, out, shortened) }
+
+// ---------------------------------------------------------------------------
+// Codes
+
+/// What is left when every code of these lengths is given out, in parts of 2^-32 of all there are: 0 if they fit exactly, as
+/// most formats demand, less than 0 if there are more than can be. No length may be above 32.
+up fn left(lens: []u8) -> i64 {
+    var room = 1 << 32
+    loop l in lens { if l != 0 { room -= 1 << (32 - l as i64) } }
+    return room
+}
+
+// Where the codes of each length begin, and how many there are; `count` has to be all zeros.
+fn starts(lens: []u8, next: ^i64, count: ^i64) -> bool {
+    loop l in lens {
+        if l > 32 { return false }
+        count[l as i64] += 1
+    }
+    count[0] = 0
+    var code = 0
+    loop l in 1..33 {
+        code = (code + count[l - 1]) << 1
+        next[l] = code
+        if code + count[l] > 1 << l { return false }
+    }
+    return true
+}
+
+/// The code of each symbol, for a `bits.HighOut`: in the order of their lengths, and among equal ones of the symbols, as nearly
+/// every format has them. `false` if the lengths cannot be.
+up fn codes(lens: []u8, out: []u32) -> bool {
+    var next: [33]i64 = [0; 33]
+    var count: [33]i64 = [0; 33]
+    if out.len < lens.len || !starts(lens, ^next[0], ^count[0]) { return false }
+    loop s, l in lens {
+        out[s] = 0
+        if l != 0 {
+            out[s] = next[l as i64] as u32
+            next[l as i64] += 1
+        }
+    }
+    return true
+}
+
+/// The same with the bits of each in the other order, for a `bits.LowOut`.
+up fn codes_low(lens: []u8, out: []u32) -> bool {
+    if !codes(lens, out) { return false }
+    loop s, l in lens { if l != 0 { out[s] = (word.reverse(out[s] as u64) >> (64 - l as u64)) as u32 } }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Tables
+
+/// In an entry of a table: the code is longer than the table is wide. Drop what the lowest 8 bits say, and look once more, with
+/// as many bits as bits 8 to 12 say, from the place in the table that the upper 16 say.
+up let LINK: u32 = 1 << 13
+/// In an entry of a table: no symbol has this code. A format may give it to symbols of its own too, such as the one that ends a
+/// block, so that one question finds all that is out of the ordinary.
+up let OTHER: u32 = 1 << 14
+
+// The symbols in the order of their codes, and how many there are of each length. `false` if the lengths cannot be.
+fn in_order(lens: []u8, order: ^u16, count: ^i64) -> bool {
+    if lens.len > MOST { return false }
+    var next: [33]i64 = [0; 33]
+    if !starts(lens, ^next[0], count) { return false }
+    var at: [34]i64 = [0; 34]
+    loop l in 1..33 { at[l + 1] = at[l] + count[l] }
+    loop s, l in lens {
+        if l != 0 {
+            order[at[l as i64]] = s as u16
+            at[l as i64] += 1
+        }
+    }
+    return true
+}
+
+// How wide the second table has to be that begins with a code of `l` bits, of which there are `count` still to come.
+fn second(count: ^i64, l: i64, width: i64) -> i64 {
+    var wide = l - width
+    var room = 1 << wide
+    loop wide + width < 32 {
+        room -= count[wide + width]
+        if room <= 0 { break }
+        wide += 1
+        room <<= 1
+        // Nothing longer comes.
+        var more = 0
+        loop k in wide + width..33 { more += count[k] }
+        if more == 0 { return wide - 1 }
+    }
+    return wide
+}
+
+// The code after `code`, of the same length `l`, both with their bits reversed: one is added at the highest bit, and carried
+// down. 0 after the last.
+fn after(code: u64, l: i64) -> u64 {
+    let zeros = ~code & ((1 as u64 << l) - 1)
+    if zeros == 0 { return 0 }
+    let bit = 1 as u64 << (63 - word.clz(zeros))
+    return code & (bit - 1) | bit
+}
+
+/// A table for a `bits.Low`: `out[z.look(width)]` is the entry of the code that comes next. An entry is what `what` has for the
+/// symbol, with the length of its code **added** to the lowest 8 bits, and put into bits 8 to 12. So a format that has extra
+/// bits after a code puts their number into the lowest 8 of `what`, and one `drop(e & 63)` takes away both. Bits 13 and 14 are
+/// `LINK` and `OTHER`; bit 15 and the upper 16 are the format's.
+///
+/// `false` if the lengths cannot be, or the table needs more room than `out` has: 2^`width` entries, and more for codes that
+/// are longer. Codes that belong to nobody are `OTHER`; whether there may be any is asked with `left`.
+up fn table_low(lens: []u8, what: []u32, width: i64, out: []u32) -> bool {
+    var order: [MOST]u16 = [0; MOST]
+    var count: [33]i64 = [0; 33]
+    if out.len < 1 << width || what.len < lens.len || !in_order(lens, ^order[0], ^count[0]) { return false }
+    out[0] = OTHER
+    // The next code, its bits reversed.
+    var code: u64 = 0
+    var at = 0
+    loop l in 1..width + 1 {
+        // One bit more: what is there so far holds for both of its values.
+        let size = 1 << (l - 1)
+        mem.copy_bytes(^out.ptr[size] as ^u8, out.ptr as ^u8, size * 4)
+        loop _ in 0..count[l] {
+            out[code as i64] = (what[order[at] as i64] + l as u32) | (l as u32) << 8
+            at += 1
+            code = after(code, l)
+        }
+        count[l] = 0
+    }
+    var end = 1 << width
+    var from = 0
+    var wide = 0
+    var low = -1
+    loop l in width + 1..33 {
+        loop _ in 0..count[l] {
+            let first = (code & ((1 as u64 << width) - 1)) as i64
+            if first != low {
+                low = first
+                from = end
+                wide = second(^count[0], l, width)
+                end = from + (1 << wide)
+                if end > out.len || from > 0xffff { return false }
+                loop i in from..end { out[i] = OTHER }
+                out[low] = LINK | (from as u32) << 16 | (wide as u32) << 8 | width as u32
+            }
+            let more = l - width
+            let e = (what[order[at] as i64] + more as u32) | (more as u32) << 8
+            var i = from + (code >> width) as i64
+            loop i < end {
+                out[i] = e
+                i += 1 << more
+            }
+            at += 1
+            count[l] -= 1
+            code = after(code, l)
+        }
+    }
+    return true
+}
+
+/// The same for a `bits.High`.
+up fn table_high(lens: []u8, what: []u32, width: i64, out: []u32) -> bool {
+    var order: [MOST]u16 = [0; MOST]
+    var count: [33]i64 = [0; 33]
+    if out.len < 1 << width || what.len < lens.len || !in_order(lens, ^order[0], ^count[0]) { return false }
+    // Codes grow, so the table is filled from the front.
+    var fill = 0
+    var at = 0
+    loop l in 1..width + 1 {
+        loop _ in 0..count[l] {
+            let e = (what[order[at] as i64] + l as u32) | (l as u32) << 8
+            loop i in fill..fill + (1 << (width - l)) { out[i] = e }
+            fill += 1 << (width - l)
+            at += 1
+        }
+        count[l] = 0
+    }
+    loop i in fill..1 << width { out[i] = OTHER }
+    var end = 1 << width
+    var from = 0
+    var wide = 0
+    // Within the second table that is being filled.
+    var inside = 0
+    loop l in width + 1..33 {
+        loop _ in 0..count[l] {
+            if inside == 1 << wide || from == 0 {
+                from = end
+                inside = 0
+                wide = second(^count[0], l, width)
+                end = from + (1 << wide)
+                if end > out.len || from > 0xffff { return false }
+                loop i in from..end { out[i] = OTHER }
+                out[fill] = LINK | (from as u32) << 16 | (wide as u32) << 8 | width as u32
+                fill += 1
+            }
+            let more = l - width
+            let e = (what[order[at] as i64] + more as u32) | (more as u32) << 8
+            loop i in 0..1 << (wide - more) { out[from + inside + i] = e }
+            inside += 1 << (wide - more)
+            at += 1
+            count[l] -= 1
+        }
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// A code by itself
+
+// Codes up to this long are found at one look.
+let QUICK = 10
+
+/// A code for the symbols 0 to `N` - 1, to write and to read them one by one with a `bits.HighOut` and a `bits.High`.
+up type Book[N: i64] = {
+    /// The length of each symbol's code, 0 for those that have none: all that has to be sent for the other side to have it too.
+    lens: [N]u8,
+    codes: [N]u32,
+    // For the next `QUICK` bits, the symbol and the length of its code in the lowest 6 bits; 0 where it is longer.
+    quick: [1 << QUICK]u32,
+    order: [N]u16,
+    // For each length, the first code, how many there are, and where they begin in `order`.
+    first: [33]i64,
+    count: [33]i64,
+    from: [33]i64,
+    /// The longest.
+    most: i64,
+}
+
+/// From the lengths. `Corrupt` if they cannot be, or if no symbol has any.
+up fn Book.of[N: i64](lens: []u8) -> Book[N] ! format.Err {
+    var b = Book[N] {
+        lens: [0; N],
+        codes: [0; N],
+        quick: [0; 1 << QUICK],
+        order: [0; N],
+        first: [0; 33],
+        count: [0; 33],
+        from: [0; 33],
+        most: 0,
+    }
+    if lens.len > N || !codes(lens, b.codes[..]) || !in_order(lens, ^b.order[0], ^b.count[0]) { return err(format.Err.Corrupt) }
+    var count: [33]i64 = [0; 33]
+    let _ = starts(lens, ^b.first[0], ^count[0])
+    loop l in 1..33 {
+        b.from[l] = b.from[l - 1] + b.count[l - 1]
+        if b.count[l] > 0 { b.most = l }
+    }
+    if b.most == 0 { return err(format.Err.Corrupt) }
+    loop s, l in lens {
+        b.lens[s] = l
+        if l == 0 || l as i64 > QUICK { continue }
+        let at = (b.codes[s] as i64) << (QUICK - l as i64)
+        loop i in at..at + (1 << (QUICK - l as i64)) { b.quick[i] = (s as u32) << 6 | l as u32 }
+    }
+    return ok(b)
+}
+
+/// The best for symbols that come so often, with codes of at most `most` bits. `Corrupt` if there are none, or too many for
+/// that.
+up fn Book.from_counts[N: i64](counts: []u32, most: i64) -> Book[N] ! format.Err {
+    var lens: [N]u8 = [0; N]
+    if counts.len > N || !lengths(counts, most, lens[..]) { return err(format.Err.Corrupt) }
+    return Book.of[N](lens[0..counts.len])
+}
+
+/// Writes one symbol, which must have a code. `flush` is the caller's.
+up fn Book.put[N: i64](b: *Book[N], w: *bits.HighOut, s: i64) { w.put(b.codes[s] as u64, b.lens[s] as u64) }
+
+// The entry, as `quick` has them, of a code that is longer than `QUICK` bits, from the next 32; 0 if there is none. Given the
+// bits and not the reader, which can so stay in registers around the call.
+fn Book.longer[N: i64](b: *Book[N], next: u64) -> u32 {
+    loop l in QUICK + 1..b.most + 1 {
+        let at = (next >> (32 - l) as u64) as i64 - b.first[l]
+        if at < b.count[l] { return (b.order[b.from[l] + at] as u32) << 6 | l as u32 }
+    }
+    return 0
+}
+
+/// Reads one symbol, -1 if there is none with the code that comes. `most` bits have to be there; to fill is the caller's.
+up fn Book.take[N: i64](b: *Book[N], z: *bits.High) -> i64 {
+    var e = b.quick[z.look(QUICK as u64) as i64]
+    if e == 0 {
+        e = b.longer(z.look(32))
+        if e == 0 { return -1 }
+    }
+    z.drop((e & 63) as u64)
+    return (e >> 6) as i64
+}
+
+// ---------------------------------------------------------------------------
+// The format "HUF1": those four letters, how many bytes there are (8 bytes), how many different ones (2), each of them with the
+// length of its code, and the codes. The lowest byte of a number comes first, the highest bit of a code.
+
+let HEAD = 14
+
+/// `data` packed as "HUF1".
+up fn pack(data: []u8, alloc: mem.Allocator) -> vec.Vec[u8] {
+    var out = vec.Vec.new[u8](alloc)
+    var large: [256]u64 = [0; 256]
+    loop b in data { large[b as i64] += 1 }
+    var counts: [256]u32 = [0; 256]
+    var kinds = 0
+    // Above 4 GB a count may be too large for 32 bits; there the last ones do not matter.
+    let less: u64 = if data.len >= 1 << 32 { (33 - word.clz(data.len as u64 >> 31)) as u64 + 31 } else { 0 }
+    loop s in 0..256 {
+        if large[s] == 0 { continue }
+        kinds += 1
+        counts[s] = if (large[s] >> less) == 0 { 1 } else { (large[s] >> less) as u32 }
+    }
+    out.extend("HUF1")
+    loop k in 0..8 { out.push((data.len >> (8 * k)) as u8) }
+    out.push(kinds as u8)
+    out.push((kinds >> 8) as u8)
+    if kinds == 0 { return out }
+    let b = Book.from_counts[256](counts[..], 15) catch { panic("256 symbols have codes of 15 bits") }
+    var size: u64 = 0
+    loop s in 0..256 {
+        if b.lens[s] == 0 { continue }
+        out.push(s as u8)
+        out.push(b.lens[s])
+        size += large[s] * b.lens[s] as u64
+    }
+    let head = out.len
+    out.reserve((size / 8) as i64 + 9)
+    var w = bits.HighOut { at: ^out.ptr[head] }
+    var i = 0
+    // Three codes are 45 bits at most.
+    loop i + 3 <= data.len {
+        b.put(&w, data[i] as i64)
+        b.put(&w, data[i + 1] as i64)
+        b.put(&w, data[i + 2] as i64)
+        w.flush()
+        i += 3
+    }
+    loop i < data.len {
+        b.put(&w, data[i] as i64)
+        w.flush()
+        i += 1
+    }
+    out.len = head + w.finish(^out.ptr[head])
+    return out
+}
+
+/// What was packed as "HUF1", at most `most` bytes.
+up fn unpack(data: []u8, most: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    if data.len < 4 { return err(format.Err.Truncated) }
+    if (data[0..4] as str) != "HUF1" { return err(format.Err.NotThis) }
+    if data.len < HEAD { return err(format.Err.Truncated) }
+    var size: u64 = 0
+    loop k in 0..8 { size |= (data[4 + k] as u64) << (8 * k) }
+    let kinds = data[12] as i64 | (data[13] as i64) << 8
+    var out = vec.Vec.new[u8](alloc)
+    if size == 0 { return if kinds == 0 { ok(out) } else { err(format.Err.Corrupt) } }
+    if kinds == 0 || kinds > 256 { return err(format.Err.Corrupt) }
+    if data.len < HEAD + 2 * kinds { return err(format.Err.Truncated) }
+    var lens: [256]u8 = [0; 256]
+    loop k in 0..kinds {
+        let s = data[HEAD + 2 * k] as i64
+        if lens[s] != 0 || data[HEAD + 2 * k + 1] == 0 { return err(format.Err.Corrupt) }
+        lens[s] = data[HEAD + 2 * k + 1]
+    }
+    let b = try Book.of[256](lens[..])
+    let body = data[HEAD + 2 * kinds..]
+    // A code has one bit at least, so room is never made for more than eight times what is there.
+    if size > (body.len as u64) * 8 { return err(format.Err.Truncated) }
+    if size > most as u64 { return err(format.Err.TooLarge) }
+    errdefer out.free()
+    out.try_reserve(size as i64) catch { return err(format.Err.NoMemory) }
+    var z = bits.High.new(body)
+    let n = size as i64
+    var i = 0
+    if b.most <= 18 {
+        // With a reader whose address nothing is called with, so that it stays in registers.
+        var q = z
+        loop i + 3 <= n && !q.is_near_end() {
+            q.fill()
+            loop k in i..i + 3 {
+                var e = b.quick[q.look(QUICK as u64) as i64]
+                if e == 0 {
+                    e = b.longer(q.look(32))
+                    if e == 0 { return err(format.Err.Corrupt) }
+                }
+                q.drop((e & 63) as u64)
+                out.ptr[k] = (e >> 6) as u8
+            }
+            i += 3
+        }
+        z = q
+    }
+    loop i < n {
+        z.fill_checked()
+        let x = b.take(&z)
+        if z.is_over() { return err(format.Err.Truncated) }
+        if x < 0 { return err(format.Err.Corrupt) }
+        out.ptr[i] = x as u8
+        i += 1
+    }
+    out.len = n
+    return ok(out)
+}
+
+// ---------------------------------------------------------------------------
+
+test use std.testing
+
+test fn cost(counts: []u32, lens: []u8) -> i64 {
+    var sum = 0
+    loop s, c in counts { sum += c as i64 * lens[s] as i64 }
+    return sum
+}
+
+// The least that codes of at most `most` bits cost, by trying every set of lengths. `counts` go down.
+test fn least(counts: []u32, at: i64, from: i64, most: i64, room: i64) -> i64 {
+    if at == counts.len { return 0 }
+    var best = 1 << 60
+    loop l in from..most + 1 {
+        let here = 1 << (most - l)
+        if here * (counts.len - at) > room && here > room { continue }
+        if here > room { continue }
+        let rest = least(counts, at + 1, l, most, room - here)
+        if rest < 1 << 60 && rest + counts[at] as i64 * l < best { best = rest + counts[at] as i64 * l }
+    }
+    return best
+}
+
+test "lengths are the cheapest there are, limited or not" {
+    var seed: u64 = 7
+    loop round in 0..300 {
+        var c: [7]u32 = [0; 7]
+        loop i in 0..7 {
+            seed = seed *% 6364136223846793005 +% 1442695040888963407
+            c[i] = 1 + ((seed >> 40) % (if round % 3 == 0 { 4 } else { 5000 })) as u32
+            if round % 3 == 2 { c[i] = 1 << (i * 2) as u32 }
+        }
+        loop i in 1..7 { var k = i loop k > 0 && c[k - 1] < c[k] { let t = c[k] c[k] = c[k - 1] c[k - 1] = t k -= 1 } }
+        loop most in 3..7 {
+            var lens: [7]u8 = [0; 7]
+            assert(lengths(c[..], most, lens[..]))
+            loop l in lens[..] { assert(l > 0 && l as i64 <= most) }
+            assert(left(lens[..]) == 0)
+            assert(cost(c[..], lens[..]) == least(c[..], 0, 1, most, 1 << most))
+        }
+    }
+}
+
+test "none, one, too many, and counts that make the deepest tree" {
+    var lens: [600]u8 = [9; 600]
+    assert(lengths([0 as u32, 0, 0][..], 15, lens[..]) && lens[0] == 0 && lens[2] == 0)
+    assert(lengths([0 as u32, 5, 0][..], 15, lens[..]) && lens[0] == 0 && lens[1] == 1)
+    assert(!lengths([1 as u32, 1, 1, 1, 1][..], 2, lens[..]))
+    var f: [40]u32 = [1; 40]
+    loop i in 2..40 { f[i] = f[i - 1] + f[i - 2] }
+    assert(lengths(f[..], 32, lens[..]) && left(lens[0..40]) == 0)
+    assert(lengths(f[..], 15, lens[..]) && left(lens[0..40]) == 0)
+    loop l in lens[0..40] { assert(l > 0 && l <= 15) }
+    var many: [600]u32 = [0; 600]
+    loop i in 0..600 { many[i] = (i * i) as u32 }
+    assert(lengths(many[..], 11, lens[..]) && lens[0] == 0 && left(lens[..]) == 0)
+}
+
+// Each code, looked up as a reader does it, gives what it was entered with.
+test fn found(counts: []u32, most: i64, width: i64, room: i64) {
+    var lens: [600]u8 = [0; 600]
+    var code: [600]u32 = [0; 600]
+    var what: [600]u32 = [0; 600]
+    var t: [4096]u32 = [0; 4096]
+    let n = counts.len
+    loop s in 0..n { what[s] = (s as u32) << 16 | 1 << 15 | (s % 5) as u32 }
+    assert(lengths(counts, most, lens[..]))
+    loop low in [true, false][..] {
+        if low {
+            assert(codes_low(lens[0..n], code[..]) && table_low(lens[0..n], what[..], width, t[0..room]))
+        } else {
+            assert(codes(lens[0..n], code[..]) && table_high(lens[0..n], what[..], width, t[0..room]))
+        }
+        loop s in 0..n {
+            let l = lens[s] as i64
+            if l == 0 { continue }
+            // Followed by ones, and by noughts.
+            loop after in [0, (1 << 40) - 1][..] {
+                let x = if low { code[s] as i64 | after << l } else { (code[s] as i64) << (40 - l) | after >> l }
+                var e = t[if low { x & ((1 << width) - 1) } else { x >> (40 - width) }]
+                var dropped = 0
+                if (e & LINK) != 0 {
+                    let wide = ((e >> 8) & 31) as i64
+                    dropped = (e & 63) as i64
+                    assert(dropped == width)
+                    let y = if low { (x >> width) & ((1 << wide) - 1) } else { (x >> (40 - width - wide)) & ((1 << wide) - 1) }
+                    e = t[(e >> 16) as i64 + y]
+                }
+                assert((e & OTHER) == 0 && (e >> 15) == (what[s] >> 15))
+                assert(((e >> 8) & 31) as i64 + dropped == l && (e & 63) as i64 + dropped == l + s % 5)
+            }
+        }
+    }
+}
+
+test "a table finds every code, with one look or two" {
+    var c: [286]u32 = [0; 286]
+    loop i in 0..286 { c[i] = if i % 7 == 3 { 0 } else { (1000000 / (i * i + 1)) as u32 + 1 } }
+    found(c[..], 15, 11, 4096)
+    found(c[..], 15, 8, 4096)
+    found(c[..], 9, 9, 512)
+    var f: [30]u32 = [1; 30]
+    loop i in 2..30 { f[i] = f[i - 1] + f[i - 2] }
+    found(f[..], 15, 8, 402)
+    found(f[..], 15, 4, 4096)
+}
+
+test "lengths that cannot be are refused, and codes of nobody are marked" {
+    var t: [600]u32 = [0; 600]
+    var what: [4]u32 = [0; 4]
+    var code: [4]u32 = [0; 4]
+    let much: [4]u8 = [1, 1, 2, 0]
+    assert(left(much[..]) < 0 && !codes(much[..], code[..]))
+    assert(!table_low(much[..], what[..], 8, t[..]) && !table_high(much[..], what[..], 8, t[..]))
+    let little: [4]u8 = [2, 2, 0, 0]
+    assert(left(little[..]) > 0 && table_low(little[..], what[..], 3, t[..]) && t[1] == OTHER && t[0] != OTHER && t[4] != OTHER)
+    assert(table_high(little[..], what[..], 3, t[..]) && t[7] == OTHER && t[4] == OTHER && t[3] != OTHER)
+    // A single long code has to fit as well.
+    let long: [4]u8 = [1, 15, 15, 0]
+    assert(!table_low(long[..], what[..], 8, t[0..300]) && !table_high(long[..], what[..], 8, t[0..300]))
+}
+
+test "HUF1 is there and back, also what an earlier version of the kit wrote" {
+    var a: [5000]u8 = [0; 5000]
+    loop i in 0..5000 { a[i] = ((i * i) >> 7) as u8 & (if i % 3 == 0 { 255 } else { 15 }) }
+    loop n in [0, 1, 2, 3, 4, 100, 5000][..] {
+        var p = pack(a[0..n], &testing.alloc)
+        defer p.free()
+        var u = try unpack(p.slice(), n, &testing.alloc)
+        defer u.free()
+        assert((u.slice() as str) == (a[0..n] as str))
+        if n > 0 {
+            var over = false
+            var none = unpack(p.slice(), n - 1, &testing.alloc) catch |e| { over = e == format.Err.TooLarge vec.Vec.new[u8](&testing.alloc) }
+            none.free()
+            assert(over)
+        }
+        // Every length cut and every byte wrong: refused, or as long as it says.
+        loop cut in 0..if p.len < 300 { p.len } else { 300 } {
+            var x = unpack(p.slice()[0..cut], 100000, &testing.alloc) catch { continue }
+            x.free()
+            assert(false)
+        }
+        loop i in 0..if p.len < 700 { p.len } else { 700 } {
+            p.ptr[i] ^= 0x15
+            var x = unpack(p.slice(), 100000, &testing.alloc) catch { vec.Vec.new[u8](&testing.alloc) }
+            x.free()
+            p.ptr[i] ^= 0x15
+        }
+    }
+    // What version 1.10.3 wrote for this text.
+    let text = "abracadabra, abracadabra; and more"
+    let old: [52]u8 = [
+        0x48, 0x55, 0x46, 0x31, 0x22, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x00, 0x20, 0x03, 0x2C, 0x05, 0x3B, 0x05,
+        0x61, 0x02, 0x62, 0x03, 0x63, 0x04, 0x64, 0x03, 0x65, 0x05, 0x6D, 0x05, 0x6E, 0x05, 0x6F, 0x05, 0x72, 0x03, 0x1D, 0x30,
+        0x83, 0xA6, 0x90, 0xE9, 0x84, 0x1D, 0x36, 0x8F, 0x45, 0xDF, 0xDE, 0x00,
+    ]
+    var x = try unpack(old[..], text.len, &testing.alloc)
+    defer x.free()
+    assert((x.slice() as str) == text)
+}

@@ -4,7 +4,6 @@
 //! is valid TOML. Anything the reader does not know (a section, a key, a kind of value) is an
 //! error naming the line, so a misspelt setting is never silently ignored.
 
-use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use super::profile::Profile;
@@ -108,7 +107,7 @@ enum Value {
 
 impl Manifest {
     pub fn load(path: &Path) -> Result<Self, String> {
-        let text = fs::read_to_string(path).map_err(|e| format!("failed to read {}: {e}", crate::locate::display(path)))?;
+        let text = crate::locate::read_text(path).map_err(|e| format!("failed to read {}: {e}", crate::locate::display(path)))?;
         Self::parse(&text).map_err(|(line, message)| format!("{}:{line}: {message}", crate::locate::display(path)))
     }
 
@@ -134,7 +133,8 @@ impl Manifest {
         let mut i = 0;
         while i < lines.len() {
             let line_no = i + 1;
-            let line = strip_comment(lines[i]).trim().to_string();
+            check_characters(lines[i]).map_err(|message| (line_no, message))?;
+            let line = trim(strip_comment(lines[i])).to_string();
             i += 1;
             if line.is_empty() {
                 continue;
@@ -143,40 +143,48 @@ impl Manifest {
                 let Some(title) = rest.strip_suffix(']') else {
                     return Err((line_no, format!("a section is written [name]: {line}")));
                 };
-                let title = title.trim();
-                let profile = title.strip_prefix("test.").map(unquote_key);
+                let mut title = trim(title).to_string();
+                let profile = match title.strip_prefix("test.") {
+                    Some(name) if name.starts_with(['"', '\'']) => Some(read_key(name).map_err(|message| (line_no, message))?),
+                    // What a bare one may be is asked below.
+                    Some(name) => Some(name.to_string()),
+                    None => None,
+                };
                 if let Some(name) = &profile {
+                    // Quoted or bare, it is the same profile.
+                    title = format!("test.{name}");
                     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
                         return Err((line_no, format!("\"{name}\" is not a profile's name: use letters, digits, _ and -")));
                     }
-                } else if !matches!(title, "package" | "dependencies" | "dev-dependencies" | "workspace" | "rails" | "member-siblings" | "member-kits") {
+                } else if !matches!(title.as_str(), "package" | "dependencies" | "dev-dependencies" | "workspace" | "rails" | "member-siblings" | "member-kits") {
                     return Err((line_no, format!("unknown section [{title}]; there are [package], [dependencies], [dev-dependencies], [workspace], [rails] and [test.<name>]")));
                 }
-                if let Some((_, first)) = sections.iter().find(|(seen, _)| seen == title) {
+                if let Some((_, first)) = sections.iter().find(|(seen, _)| *seen == title) {
                     return Err((line_no, format!("section [{title}] is given twice; it is already on line {first}")));
                 }
-                sections.push((title.to_string(), line_no));
+                sections.push((title.clone(), line_no));
                 if let Some(name) = profile {
                     manifest.profiles.push(Profile { name, ..Profile::default() });
                 }
                 if title == "package" {
                     package_line = Some(line_no);
                 }
-                section = Some(title.to_string());
+                section = Some(title);
                 continue;
             }
             let Some((key, value)) = line.split_once('=') else {
                 return Err((line_no, format!("expected `name = value`: {line}")));
             };
-            let key = unquote_key(key.trim());
+            let key = read_key(trim(key)).map_err(|message| (line_no, message))?;
             // A list may run over several lines; gather it up to its closing bracket.
-            let mut value = value.trim().to_string();
-            while value.starts_with('[') && !list_is_closed(&value) {
+            let mut value = trim(value).to_string();
+            while value.starts_with('[') && !list_is_closed(&value).map_err(|message| (i, format!("`{key}`: {message}")))? {
                 let Some(next) = lines.get(i) else {
                     return Err((line_no, format!("the list for `{key}` is never closed with ]")));
                 };
+                check_characters(next).map_err(|message| (i + 1, message))?;
                 value.push(' ');
-                value.push_str(strip_comment(next).trim());
+                value.push_str(trim(strip_comment(next)));
                 i += 1;
             }
             let value = parse_value(&value).map_err(|message| (line_no, format!("`{key}`: {message}")))?;
@@ -185,7 +193,7 @@ impl Manifest {
             };
             // The same setting twice is a mistake, not a choice of the last one. A kit listed
             // twice in [dependencies] is refused below, in words of its own.
-            if !matches!(section, "dependencies" | "dev-dependencies" | "member-siblings" | "member-kits") {
+            if !matches!(section, "dependencies" | "dev-dependencies") {
                 if let Some((_, _, first)) = settings.iter().find(|(s, k, _)| s == section && *k == key) {
                     return Err((line_no, format!("`{key}` is set twice in [{section}]; it is already set on line {first}")));
                 }
@@ -480,6 +488,11 @@ pub fn check_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// `name`, a part of a path, unless it has a `:`: `C:x` after `./` would be a drive once it stands alone.
+fn no_drive(name: &std::ffi::OsStr) -> Result<&std::ffi::OsStr, String> {
+    if name.to_string_lossy().contains(':') { Err("has a `:` in it, and no file's name can".to_string()) } else { Ok(name) }
+}
+
 /// A path written in a manifest. It must stay inside the manifest's folder: it is relative and
 /// never climbs out with `..`.
 fn inside_path(text: &str) -> Result<PathBuf, String> {
@@ -490,7 +503,7 @@ fn inside_path(text: &str) -> Result<PathBuf, String> {
     let mut inside = PathBuf::new();
     for part in path.components() {
         match part {
-            Component::Normal(name) => inside.push(name),
+            Component::Normal(name) => inside.push(no_drive(name)?),
             Component::CurDir => {}
             Component::ParentDir => return Err("must stay inside the manifest's folder (no `..`)".to_string()),
             Component::Prefix(_) | Component::RootDir => {
@@ -513,7 +526,7 @@ fn relative_path(text: &str) -> Result<PathBuf, String> {
     let mut out = PathBuf::new();
     for part in Path::new(text).components() {
         match part {
-            Component::Normal(name) => out.push(name),
+            Component::Normal(name) => out.push(no_drive(name)?),
             Component::CurDir => {}
             Component::ParentDir => out.push(".."),
             Component::Prefix(_) | Component::RootDir => {
@@ -545,13 +558,38 @@ fn strip_comment(line: &str) -> &str {
     line
 }
 
-fn unquote_key(key: &str) -> String {
-    let bare = key.strip_prefix('"').and_then(|k| k.strip_suffix('"'));
-    bare.unwrap_or(key).to_string()
+/// `text` without the spaces and tabs around it. They are TOML's only blanks: a no-break space is not one.
+fn trim(text: &str) -> &str {
+    text.trim_matches([' ', '\t'])
 }
 
-/// Whether a list's text has reached the `]` that closes it (one not inside quotes).
-fn list_is_closed(text: &str) -> bool {
+/// TOML has no control characters but the tab, in text and comments too.
+fn check_characters(line: &str) -> Result<(), String> {
+    match line.chars().find(|c| c.is_ascii_control() && *c != '\t') {
+        Some(c) => Err(format!("a control character, number {}, cannot be in a manifest", c as u32)),
+        None => Ok(()),
+    }
+}
+
+/// A setting's or a profile's name: letters, digits, `_`, `-` and `.`, or anything in quotes.
+fn read_key(key: &str) -> Result<String, String> {
+    if key.starts_with(['"', '\'']) {
+        let (name, after) = parse_text(key)?;
+        return if after.is_empty() { Ok(name) } else { Err(format!("unexpected text after the name: {after}")) };
+    }
+    if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')) {
+        return Err(format!("`{key}` is not a name: use letters, digits, _ and -"));
+    }
+    // TOML has a name before each `.` and after it.
+    if key.split('.').any(str::is_empty) {
+        return Err(format!("`{key}` is not a name: a `.` stands between two"));
+    }
+    Ok(key.to_string())
+}
+
+/// Whether a list's text has reached the `]` that closes it (one not inside quotes). A text in it ends on
+/// the line it starts on.
+fn list_is_closed(text: &str) -> Result<bool, String> {
     let mut quote = None;
     let mut escaped = false;
     for c in text.chars() {
@@ -561,37 +599,40 @@ fn list_is_closed(text: &str) -> bool {
             Some(q) if c == q => quote = None,
             Some(_) => {}
             None if c == '"' || c == '\'' => quote = Some(c),
-            None if c == ']' => return true,
+            None if c == ']' => return Ok(true),
             None => {}
         }
     }
-    false
+    match quote {
+        Some(q) => Err(format!("text is never closed with {q}")),
+        None => Ok(false),
+    }
 }
 
 fn parse_value(text: &str) -> Result<Value, String> {
     if let Some(rest) = text.strip_prefix('[') {
         let mut items = Vec::new();
-        let mut rest = rest.trim_start();
+        let mut rest = rest.trim_start_matches([' ', '\t']);
         loop {
             if let Some(after) = rest.strip_prefix(']') {
-                if !after.trim().is_empty() {
-                    return Err(format!("unexpected text after the list: {}", after.trim()));
+                if !trim(after).is_empty() {
+                    return Err(format!("unexpected text after the list: {}", trim(after)));
                 }
                 return Ok(Value::List(items));
             }
             let (item, after) = parse_text(rest)?;
             items.push(item);
-            rest = after.trim_start();
+            rest = after.trim_start_matches([' ', '\t']);
             if let Some(after) = rest.strip_prefix(',') {
-                rest = after.trim_start();
+                rest = after.trim_start_matches([' ', '\t']);
             } else if !rest.starts_with(']') {
                 return Err("list items are separated by commas".to_string());
             }
         }
     }
     let (value, after) = parse_text(text)?;
-    if !after.trim().is_empty() {
-        return Err(format!("unexpected text after the value: {}", after.trim()));
+    if !trim(after).is_empty() {
+        return Err(format!("unexpected text after the value: {}", trim(after)));
     }
     Ok(Value::Text(value))
 }
@@ -640,6 +681,15 @@ mod tests {
         assert_eq!(m.package.unwrap().name, "editor");
         // An error after it still names its own line.
         assert_eq!(error_of("\u{feff}[package]\nname = \"editor\"\nnonsense\n").0, 3);
+    }
+
+    #[test]
+    fn a_dot_in_a_name_stands_between_two() {
+        for name in [".a", "a.", "a..b", "."] {
+            let (line, message) = error_of(&format!("[package]\nname = \"editor\"\n[rails]\n{name} = \"1\"\n"));
+            assert!(line == 4 && message.contains("stands between two"), "{name}: {message}");
+        }
+        assert!(Manifest::parse("[package]\nname = \"editor\"\n[dependencies]\ndemo.render = \"1.0\"\n").is_ok());
     }
 
     #[test]
@@ -747,6 +797,28 @@ mod tests {
     }
 
     #[test]
+    fn bug573_what_is_not_toml_is_not_a_manifest() {
+        // Quoted or bare, it is the same profile, and the same member.
+        let (line, message) = error_of("[package]\nname = \"a\"\n[test.quick]\n[test.\"quick\"]\n");
+        assert_eq!((line, message.as_str()), (4, "section [test.quick] is given twice; it is already on line 3"));
+        assert!(error_of("[package]\nname = \"a\"\n[member-kits]\nm = []\n'm' = [\"k\"]\n").1.contains("`m` is set twice in [member-kits]"));
+        assert_eq!(Manifest::parse("[package]\n'name' = \"a\"\n").unwrap().package.unwrap().name, "a");
+        // A name is letters, or in both its quotes.
+        for key in ["\"seeds", "seeds\"", "the seeds", "'seeds\"", "\"seeds\" x", ""] {
+            assert_eq!(error_of(&format!("[package]\nname = \"a\"\n[rails]\n{key} = \"2\"\n")).0, 4, "{key}");
+        }
+        // Text ends on its own line, in a list too, and the line named is the one it starts on.
+        let (line, message) = error_of("[workspace]\nmembers = [\n    \"app\",\n    \"kits/sha\npes\",\n]\n");
+        assert_eq!((line, message.as_str()), (4, "`members`: text is never closed with \""));
+        // Nor are there control characters, even in a comment, or blanks but the space and the tab.
+        assert_eq!(error_of("[package]\nname = \"a\" # \u{5}\n"), (2, "a control character, number 5, cannot be in a manifest".to_string()));
+        assert_eq!(error_of("[package]\nname = \"a\"\ndescription = \"b\rc\"\n").0, 3);
+        assert_eq!(error_of("[workspace]\nmembers = [\n    \"app\", # \u{7f}\n]\n").0, 3);
+        assert_eq!(error_of("[package]\nname = \"a\"\u{a0}\n").0, 2);
+        assert!(Manifest::parse("[package]\r\n\tname\t=\t\"a\"\t# \u{a0}\u{e9}\r\n").is_ok());
+    }
+
+    #[test]
     fn a_name_windows_keeps_for_a_device_is_refused() {
         for name in ["nul", "con", "CON", "Prn", "aux", "com1", "COM9", "lpt1", "LPT5"] {
             let program = format!("[package]\nname = \"{name}\"\n");
@@ -796,6 +868,14 @@ mod tests {
         assert!(error_of("[workspace]\nmembers = [\"../other\"]\n").1.contains("must stay inside"));
         // The old way to send the output anywhere is gone, and says so.
         assert!(error_of("[package]\nname = \"a\"\nout = \"../../x.exe\"\n").1.contains("`out` is no longer a setting"));
+        // What stands alone once `./` is gone is no drive (BUG 641).
+        for path in ["./C:x.txt", "a/D:/x.txt", "x.txt:more"] {
+            let settings = [format!("files = [\"{path}\"]"), format!("entry = \"{path}\""), format!("[dev-dependencies]\nk = \"{path}\"")];
+            for setting in settings {
+                let message = error_of(&format!("[package]\nname = \"a\"\n{setting}\n")).1;
+                assert!(message.contains("has a `:` in it"), "{setting}: {message}");
+            }
+        }
         // `./` is fine.
         let m = Manifest::parse("[package]\nname = \"a\"\nentry = \"./src/main.str\"\n").unwrap();
         assert_eq!(m.package.unwrap().entry, Some(PathBuf::from("src").join("main.str")));

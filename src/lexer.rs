@@ -1,5 +1,13 @@
 use crate::diag::{Diagnostic, Span};
 
+/// A float written out: the `f64` and the `f32` nearest the text, each rounded once. The `f32` nearest
+/// the `f64` may be another, where that stands halfway between two and the text does not.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Real {
+    pub wide: f64,
+    pub single: f32,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum TokenKind {
     // Literals & Identifiers
@@ -7,7 +15,7 @@ pub enum TokenKind {
     Int(i64),
     /// A decimal literal above the signed 64-bit range. Only a `u64` can hold it.
     UInt(u64),
-    Float(f64),
+    Float(Real),
     Str(String),
     Char(u8),
 
@@ -482,6 +490,18 @@ impl<'a> Lexer<'a> {
                     ));
                 }
             },
+            Some(c) if !c.is_ascii() => {
+                while self.src.get(self.pos).is_some_and(|b| b & 0xC0 == 0x80) {
+                    self.advance();
+                }
+                let shown = String::from_utf8_lossy(&self.src[start + 1..self.pos]).into_owned();
+                let number = shown.chars().next().map_or(0, |c| c as u32);
+                return Err(Diagnostic::new(
+                    Span::new(self.file_id, start, self.pos, line, col),
+                    &self.file_name,
+                    format!("a character literal is one byte, and `{shown}` is {}: write it as text, \"{shown}\", or its number, 0x{number:X}", shown.len()),
+                ));
+            }
             Some(c) => c,
             None => {
                 return Err(Diagnostic::new(
@@ -527,7 +547,10 @@ impl<'a> Lexer<'a> {
             let message = if binary && b.is_ascii_digit() {
                 format!("invalid binary digit '{}'", b as char)
             } else {
-                format!("invalid character '{}' in number literal", b as char)
+                // `5u8`, `1.0f`: what other languages write for the type.
+                let suffix = matches!(b, b'u' | b'i' | b'f' | b'l' | b'U' | b'F' | b'L');
+                let note = if suffix { "; its type is that of the place it goes to, or is said with `as`" } else { "" };
+                format!("invalid character '{}' in number literal{note}", b as char)
             };
             return Err(Diagnostic::new(
                 Span::new(self.file_id, self.pos, self.pos + 1, self.line, self.col),
@@ -711,10 +734,10 @@ impl<'a> Lexer<'a> {
         }
         let span = Span::new(self.file_id, start, self.pos, line, col);
         if is_float {
-            let v: f64 = buf.parse().map_err(|_| {
-                Diagnostic::new(span, &self.file_name, format!("invalid float literal '{buf}'"))
-            })?;
-            Ok(Token { kind: TokenKind::Float(v), span })
+            let (Ok(wide), Ok(single)) = (buf.parse(), buf.parse()) else {
+                return Err(Diagnostic::new(span, &self.file_name, format!("invalid float literal '{buf}'")));
+            };
+            Ok(Token { kind: TokenKind::Float(Real { wide, single }), span })
         } else {
             let kind = match buf.parse::<i64>() {
                 Ok(v) => TokenKind::Int(v),
@@ -957,7 +980,7 @@ impl TokenKind {
             K::Ident(name) => return format!("`{name}`"),
             K::Int(v) => return format!("`{v}`"),
             K::UInt(v) => return format!("`{v}`"),
-            K::Float(v) => return format!("`{v}`"),
+            K::Float(v) => return format!("`{}`", v.wide),
             K::Str(_) => return "a string".to_string(),
             K::Char(_) => return "a character".to_string(),
             K::Label(name) => return format!("the label `'{name}`"),

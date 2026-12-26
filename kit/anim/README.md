@@ -1,6 +1,6 @@
 # `kit.anim`: animation
 
-Reference for Strata `v1.10.3`: what the kit holds and what it expects of its caller. For signatures, settings and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/anim/clip.str`). Each opens with what it is for and how it is used.
+Reference for Strata `v1.10.5`: what the kit holds and what it expects of its caller. For signatures, settings and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/anim/clip.str`). Each opens with what it is for and how it is used.
 
 Rigs, clips, playing and blending, graphs, solvers, skinning, one rig's motion on another, setting up a mesh that has no rig; and animation without a skeleton: tweens, curves, flipbooks, cutouts. All on the processor, with no window, no graphics card and no file access.
 

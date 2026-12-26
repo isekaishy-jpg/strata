@@ -1,6 +1,6 @@
 # `kit.jobs`: job runtime, parallel algorithms, thread pool and scratch memory
 
-Reference for Strata `v1.10.3`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/jobs/parallel.str`).
+Reference for Strata `v1.10.5`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/jobs/parallel.str`).
 
 | Module | What it is for |
 |---|---|
@@ -235,6 +235,7 @@ use kit.jobs.pool as jobs
 let pool = jobs.Pool.new(&mem.heap, jobs.default_workers()) // one per core, minus one
 defer pool.destroy()
 jobs.parallel_for(pool, n, body, (&ctx) as *u8)             // body(i, ctx) for every i in 0..n
+pool.each(n, body, (&ctx) as *u8)                           // the same, for kits that take an interface
 ```
 
 - **Pools stay put.** `Pool.new` / `Pool.new_with_queue(alloc, workers, queue_cap)` place the pool on the heap and return a pointer. `destroy` runs queued jobs, joins and frees. A pool with 0 workers runs everything on the calling thread.

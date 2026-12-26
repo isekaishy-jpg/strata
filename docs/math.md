@@ -2,7 +2,7 @@
 
 [Strata](../README.md) · [Language reference](../REFERENCE.md) · [Specification](../SPEC.md) · [Benchmarks](benchmarks.md)
 
-What Strata's numbers, vectors and matrices do, and every function there is for them, as built in Strata `v1.10.3`. The functions are in `std.math`, those for a number's bits in `std.bits`, and those over slices in `std.vmath`. Each function's own comment has its details; `strata doc` shows them.
+What Strata's numbers, vectors and matrices do, and every function there is for them, as built in Strata `v1.10.5`. The functions are in `std.math`, those for a number's bits in `std.bits`, and those over slices in `std.vmath`. Each function's own comment has its details; `strata doc` shows them.
 
 ~~~strata
 use std.fmt
@@ -159,7 +159,7 @@ Arrays that fill whole registers are best: those of four items or more whose byt
 - it is the innermost, counts up by one, is left only at its end and calls nothing that is not written into it;
 - each turn stores at its own count (`out[i] = a[i] * gain + b[i]`), or adds to a total of whole numbers or counts. A total of floats goes a turn at a time, since the order of its additions may not change;
 - its `if`s only choose a value or whether to add one, and no value is made of the count itself (`a[i] = i as f32`);
-- what it writes does not lie over what it reads further on. Two slices or rows given to a function may, so that is asked once before the loop, for up to three pairs; if they do, the loop goes a turn at a time.
+- what it writes does not lie over what it reads further on. Two slices or rows given to a function may, so that is asked once before the loop, for up to four pairs; if they do, the loop goes a turn at a time.
 
 A loop that looks for something (`loop i < n && a[i] != x { i += 1 }`) goes an item at a time, and asks once for four whether there are more.
 

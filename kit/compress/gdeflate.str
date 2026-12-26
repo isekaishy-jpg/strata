@@ -1,0 +1,665 @@
+//! GDeflate: deflate for graphics cards. DirectStorage unpacks it there, straight into the card's own memory.
+//!
+//!     let small = gdeflate.compress(data, gdeflate.Settings { }, alloc)     // for a DirectStorage request, as it is
+//!     var back = try gdeflate.decompress(small.slice(), 64 << 20, alloc)    // here, at most 64 MB
+//!
+//!     let tiles = try gdeflate.Tiles.of(small.slice())                      // each 64 KB of the data by itself
+//!     let n = try tiles.unpack(7, room)
+//!
+//! It packs a little worse than `deflate`, since nothing refers to anything before its own 64 KB, and a processor takes two or
+//! three times as long to read it: its bits are dealt out to 32 streams, so that as many threads of a card can read them side
+//! by side. For what no card reads, take another format.
+//!
+//! There is no checksum. It knows how long it is, so what is cut short is noticed. There is no `Reader` and no `Writer`:
+//! its front says how long every tile is, and with `Tiles` any of them can be had, in any order and on any thread.
+
+use std.mem
+use std.vec
+use kit.compress.base.copy
+use kit.compress.base.find
+use kit.compress.base.huffman
+use kit.compress.deflate
+use kit.compress.format
+
+/// How much of the data each tile has; the last may have less.
+up let TILE: i64 = 65536
+/// What one packing can hold, a tile less than 4 GB.
+up let MOST: i64 = 65535 * TILE
+
+// Before the tiles: what it is, twice, how many there are and how long the last is; then four bytes for each.
+let HEAD = 8
+let ID: u8 = 4
+let LANES = 32
+
+fn get32(p: ^u8) -> i64 { return (p as ^u32)[0] as i64 }
+
+// ---------------------------------------------------------------------------
+// Reading. Each of the 32 lanes holds 32 to 64 bits, and takes the next word there is as soon as it has fewer. One symbol comes
+// from each in turn. The distance of a repeat comes from the lane that its length came from, when it is that lane's turn again.
+
+type In = {
+    v: [32]u64,
+    n: [32]u64,
+    // The next word, and the end of all.
+    at: ^u32,
+    end: ^u32,
+    // How many bits of each lane are noughts from beyond the end.
+    beyond: [32]u64,
+    // Repeats that wait for their distance: where they go, and how long they are.
+    to: [32]i64,
+    long: [32]i64,
+    // How much has come out; and in a block whose turn it is, and which lanes have a repeat waiting, that one lowest.
+    o: i64 = 0,
+    l: i64 = 0,
+    waits: u32 = 0,
+}
+
+fn In.drop(z: *In, l: i64, k: u64) {
+    z.v[l] = z.v[l] >> k
+    z.n[l] -= k
+    if z.n[l] >= 32 { return }
+    if z.at as i64 < z.end as i64 {
+        z.v[l] |= (z.at[0] as u64) << z.n[l]
+        z.at = ^z.at[1]
+    } else {
+        z.beyond[l] += 32
+    }
+    z.n[l] += 32
+}
+fn In.new(data: []u8) -> In {
+    let at = data.ptr as ^u32
+    var z = In { v: [0; 32], n: [0; 32], at, end: ^at[data.len / 4], beyond: [0; 32], to: [0; 32], long: [0; 32] }
+    loop l in 0..LANES { z.drop(l, 0) }
+    return z
+}
+fn In.take(z: *In, l: i64, k: u64) -> i64 {
+    let x = z.v[l] & (((1 as u64) << k) - 1)
+    z.drop(l, k)
+    return x as i64
+}
+fn In.is_over(z: *In) -> bool {
+    loop l in 0..LANES { if z.n[l] < z.beyond[l] { return true } }
+    return false
+}
+
+type Tables = { lit: [deflate.LIT_ROOM]u32 = [0; deflate.LIT_ROOM], dist: [deflate.DIST_ROOM]u32 = [0; deflate.DIST_ROOM] }
+
+fn Tables.fixed(t: *Tables) {
+    let fives: [32]u8 = [5; 32]
+    let _ = deflate.tables[true](deflate.FIXED_LENS[..], fives[..], t.lit[..], t.dist[..])
+}
+
+// The codes of a block, from its head. `false` if they cannot be.
+fn Tables.read(t: *Tables, z: *In) -> bool {
+    let lits = (z.v[0] & 31) as i64 + 257
+    let dists = ((z.v[0] >> 5) & 31) as i64 + 1
+    let order = ((z.v[0] >> 10) & 15) as i64 + 4
+    z.drop(0, 14)
+    if lits > 286 { return false }
+    var short: [19]u8 = [0; 19]
+    loop i in 0..order { short[deflate.CL_ORDER[i]] = z.take(i, 3) as u8 }
+    var what: [19]u32 = [0; 19]
+    loop i in 0..19 { what[i] = (i as u32) << 16 }
+    var by: [128]u32 = [0; 128]
+    if huffman.left(short[..]) != 0 || !huffman.table_low(short[..], what[..], 7, by[..]) { return false }
+    var lens: [320]u8 = [0; 320]
+    var i = 0
+    var l = 0
+    loop i < lits + dists {
+        let e = by[(z.v[l] & 127) as i64]
+        z.drop(l, (e & 63) as u64)
+        let sym = e >> 16
+        if sym < 16 {
+            lens[i] = sym as u8
+            i += 1
+        } else {
+            if sym == 16 && i == 0 { return false }
+            let again = if sym == 16 { lens[i - 1] } else { 0 }
+            let n = if sym == 16 { 3 + z.take(l, 2) } else if sym == 17 { 3 + z.take(l, 3) } else { 11 + z.take(l, 7) }
+            if i + n > lits + dists { return false }
+            loop k in i..i + n { lens[k] = again }
+            i += n
+        }
+        l = (l + 1) & 31
+    }
+    return lens[256] != 0 && deflate.tables[true](lens[0..lits], lens[lits..lits + dists], t.lit[..], t.dist[..])
+}
+
+// `n` bytes at `p`, each as the one `far` before it. What comes after them is there already and has to stay.
+fn repeat(p: ^u8, far: i64, n: i64) {
+    let from = ^p[0 - far]
+    if n >= 8 && far >= 8 {
+        var i = 0
+        loop i < n - 8 {
+            (^p[i] as ^u64)[0] = (^from[i] as ^u64)[0]
+            i += 8
+        }
+        (^p[n - 8] as ^u64)[0] = (^from[n - 8] as ^u64)[0]
+        return
+    }
+    if n < 8 {
+        loop i in 0..n { p[i] = from[i] }
+        return
+    }
+    copy.repeat_exact(p, far, n)
+}
+
+// The distance that lane `l` has next, and the repeat that waited for it.
+fn In.far(z: *In, l: i64, dist: ^u32, out: ^u8) -> bool {
+    var d = dist[(z.v[l] & 255) as i64]
+    if (d & huffman.LINK) != 0 {
+        // Nothing is fetched yet: that comes once for each symbol.
+        z.v[l] = z.v[l] >> deflate.DIST as u64
+        z.n[l] -= deflate.DIST as u64
+        d = dist[(d >> 16) as i64 + (z.v[l] & (((1 as u64) << ((d >> 8) & 31) as u64) - 1)) as i64]
+    }
+    let k = (d & 63) as u64
+    let far = (d >> 16) as i64 + ((z.v[l] & (((1 as u64) << k) - 1)) >> ((d >> 8) & 31) as u64) as i64
+    if (d & huffman.OTHER) != 0 || far > z.to[l] { return false }
+    repeat(^out[z.to[l]], far, z.long[l])
+    z.drop(l, k)
+    return true
+}
+
+type Stop =
+    | End
+    | Wrong
+    | Words
+
+// The symbols of a block, while there are words: each may fetch one, and whether it does is not asked but reckoned, since no
+// processor could guess it. With `LAST` there are none any more, and it goes on with what the lanes hold.
+fn In.symbols[LAST: bool](z: *In, t: *Tables, out: ^u8, room: i64) -> Stop {
+    let lit = ^t.lit[0]
+    let dist = ^t.dist[0]
+    let vs = ^z.v[0]
+    let ns = ^z.n[0]
+    let tos = ^z.to[0]
+    let longs = ^z.long[0]
+    var at = z.at
+    var o = z.o
+    var l = z.l
+    var waits = z.waits
+    var stop = Stop.Words
+    loop LAST || (at as i64) < z.end as i64 {
+        var x = vs[l]
+        var n = ns[l]
+        if (waits & 1) != 0 {
+            var d = dist[(x & 255) as i64]
+            if (d & (huffman.LINK | huffman.OTHER)) != 0 {
+                if (d & huffman.LINK) != 0 {
+                    x = x >> deflate.DIST as u64
+                    n -= deflate.DIST as u64
+                    d = dist[(d >> 16) as i64 + (x & (((1 as u64) << ((d >> 8) & 31) as u64) - 1)) as i64]
+                }
+                if (d & huffman.OTHER) != 0 { stop = Stop.Wrong break }
+            }
+            let k = (d & 63) as u64
+            let far = (d >> 16) as i64 + ((x & (((1 as u64) << k) - 1)) >> ((d >> 8) & 31) as u64) as i64
+            if far > tos[l] { stop = Stop.Wrong break }
+            repeat(^out[tos[l]], far, longs[l])
+            waits -= 1
+            x = x >> k
+            n -= k
+        } else {
+            var e = lit[(x & 2047) as i64]
+            if (e & huffman.LINK) != 0 {
+                x = x >> deflate.LIT as u64
+                n -= deflate.LIT as u64
+                e = lit[(e >> 16) as i64 + (x & (((1 as u64) << ((e >> 8) & 31) as u64) - 1)) as i64]
+            }
+            let k = (e & 63) as u64
+            if (e & deflate.BYTE) != 0 {
+                if o == room { stop = Stop.Wrong break }
+                out[o] = (e >> 16) as u8
+                o += 1
+            } else {
+                if (e & huffman.OTHER) != 0 {
+                    if (e >> 16) != deflate.END { stop = Stop.Wrong break }
+                    stop = Stop.End
+                } else {
+                    let long = (e >> 16) as i64 + ((x & (((1 as u64) << k) - 1)) >> ((e >> 8) & 31) as u64) as i64
+                    if long > room - o { stop = Stop.Wrong break }
+                    tos[l] = o
+                    longs[l] = long
+                    o += long
+                    waits += 1
+                }
+            }
+            x = x >> k
+            n -= k
+        }
+        let less = (n -% 32) >> 63
+        if LAST {
+            z.beyond[l] += less << 5
+        } else {
+            x |= ((at[0] as u64) << n) & (0 -% less)
+            at = ^at[less as i64]
+        }
+        vs[l] = x
+        ns[l] = n + (less << 5)
+        l = (l + 1) & 31
+        waits = waits >> 1 | waits << 31
+        if stop == Stop.End { break }
+    }
+    z.at = at
+    z.o = o
+    z.l = l
+    z.waits = waits
+    return stop
+}
+
+// A whole block.
+fn In.codes(z: *In, t: *Tables, out: ^u8, room: i64) -> bool {
+    z.l = 0
+    z.waits = 0
+    var stop = z.symbols[false](t, out, room)
+    if stop == Stop.Words { stop = z.symbols[true](t, out, room) }
+    if stop == Stop.Wrong { return false }
+    // The lanes after the one that ended it have had no symbol, but what waits still comes, in turn.
+    loop _ in 0..LANES {
+        if (z.waits & 1) != 0 && !z.far(z.l, ^t.dist[0], out) { return false }
+        z.l = (z.l + 1) & 31
+        z.waits = z.waits >> 1 | z.waits << 31
+    }
+    return true
+}
+
+fn In.stored(z: *In, out: ^u8, n: i64) {
+    var i = 0
+    // Four rounds take 32 bits from each lane, so it fetches one word, always in the same of the four: the words come in the
+    // same order every time.
+    var order: [32]i64 = [0; 32]
+    var k = 0
+    loop round in 0..4 {
+        loop l in 0..LANES {
+            if (z.n[l] as i64 - 32) >> 3 == round {
+                order[l] = k
+                k += 1
+            }
+        }
+    }
+    loop n - i >= 4 * LANES && z.end as i64 - z.at as i64 >= 4 * LANES {
+        loop l in 0..LANES {
+            let v = z.v[l]
+            let to = ^out[i + l]
+            to[0] = v as u8
+            to[32] = (v >> 8) as u8
+            to[64] = (v >> 16) as u8
+            to[96] = (v >> 24) as u8
+            z.v[l] = v >> 32 | (z.at[order[l]] as u64) << (z.n[l] - 32)
+        }
+        z.at = ^z.at[32]
+        i += 4 * LANES
+    }
+    loop j in i..n { out[j] = z.take(j & 31, 8) as u8 }
+}
+
+/// One tile by itself, for whoever keeps them in a way of their own: exactly as long as it was.
+up fn unpack_tile(data: []u8, room: []u8) -> void ! format.Err {
+    var z = In.new(data)
+    var t = Tables { }
+    var fixed = false
+    loop {
+        // What is beyond the end would be blocks of nothing for ever.
+        if z.is_over() { return err(format.Err.Truncated) }
+        let head = z.take(0, 3)
+        let kind = head >> 1
+        if kind == 0 {
+            let n = z.take(0, 16)
+            if n > room.len - z.o { return err(format.Err.Corrupt) }
+            z.stored(^room.ptr[z.o], n)
+            z.o += n
+        } else {
+            if kind == 3 { return err(format.Err.Corrupt) }
+            if kind == 2 {
+                fixed = false
+                if !t.read(&z) { return err(if z.is_over() { format.Err.Truncated } else { format.Err.Corrupt }) }
+            } else if !fixed {
+                fixed = true
+                t.fixed()
+            }
+            if !z.codes(&t, room.ptr, room.len) { return err(if z.is_over() { format.Err.Truncated } else { format.Err.Corrupt }) }
+        }
+        if (head & 1) != 0 { break }
+    }
+    if z.is_over() { return err(format.Err.Truncated) }
+    return if z.o == room.len { ok() } else { err(format.Err.Corrupt) }
+}
+
+/// What is in a packing, tile by tile. It only looks at the bytes, so several threads may use one.
+up type Tiles = {
+    data: []u8,
+    /// How many there are.
+    count: i64,
+    /// How long all of it is, unpacked.
+    size: i64,
+}
+
+/// `data` stays where it is, for as long as this is used.
+up fn Tiles.of(data: []u8) -> Tiles ! format.Err {
+    if (data.len > 0 && data[0] != ID) || (data.len > 1 && data[1] != ~ID) { return err(format.Err.NotThis) }
+    if data.len < HEAD { return err(format.Err.Truncated) }
+    let count = data[2] as i64 | data[3] as i64 << 8
+    let more = get32(^data.ptr[4])
+    let last = (more >> 2) & 0x3ffff
+    // Every tile is 64 KB: no other size was ever given a meaning.
+    if (more & 3) != 1 || last > TILE || (count == 0 && last != 0) { return err(format.Err.Corrupt) }
+    if data.len < HEAD + 4 * count { return err(format.Err.Truncated) }
+    return ok(Tiles { data, count, size: count * TILE - (if last == 0 { 0 } else { TILE - last }) })
+}
+
+/// How long tile `i` is, unpacked.
+up fn Tiles.length(t: *Tiles, i: i64) -> i64 { return if i == t.count - 1 { t.size - i * TILE } else { TILE } }
+
+/// Tile `i` as it is packed, for `unpack_tile` or for a shader of one's own.
+up fn Tiles.packed(t: *Tiles, i: i64) -> []u8 ! format.Err {
+    assert(i >= 0 && i < t.count)
+    let table = ^t.data.ptr[HEAD]
+    let all = t.data[HEAD + 4 * t.count..]
+    // The first begins at 0, so its place has how long the last is.
+    let from = if i == 0 { 0 } else { get32(^table[4 * i]) }
+    let to = if i == t.count - 1 { from + get32(table) } else { get32(^table[4 * i + 4]) }
+    if from > to { return err(format.Err.Corrupt) }
+    if to > all.len { return err(format.Err.Truncated) }
+    return ok(all[from..to])
+}
+
+/// Unpacks tile `i` to the front of `room`, and says how long it is.
+up fn Tiles.unpack(t: *Tiles, i: i64, room: []u8) -> i64 ! format.Err {
+    let n = t.length(i)
+    if n > room.len { return err(format.Err.TooLarge) }
+    try unpack_tile(try t.packed(i), room[0..n])
+    return ok(n)
+}
+
+/// How long it is, unpacked, if it says so.
+up fn size(data: []u8) -> ?i64 {
+    let t = Tiles.of(data) catch { return null }
+    return t.size
+}
+
+/// Unpacks `data`, to at most `most` bytes.
+up fn decompress(data: []u8, most: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    var t = try Tiles.of(data)
+    if t.size > most { return err(format.Err.TooLarge) }
+    var out = vec.Vec.new[u8](alloc)
+    errdefer out.free()
+    loop i in 0..t.count {
+        let n = t.length(i)
+        if out.cap - out.len < n {
+            // Never much more than what has come so far.
+            let rest = t.size - out.len
+            let more = if out.len + 16 * TILE < rest { out.len + 16 * TILE } else { rest }
+            out.try_reserve(more) catch { return err(format.Err.NoMemory) }
+        }
+        let _ = try t.unpack(i, out.ptr[out.len..out.len + n])
+        out.len += n
+    }
+    return ok(out)
+}
+
+/// Unpacks `data` to the front of `room`, and says how long it is.
+up fn decompress_into(data: []u8, room: []u8) -> i64 ! format.Err {
+    var t = try Tiles.of(data)
+    if t.size > room.len { return err(format.Err.TooLarge) }
+    loop i in 0..t.count { let _ = try t.unpack(i, room[i * TILE..]) }
+    return ok(t.size)
+}
+
+// ---------------------------------------------------------------------------
+// Writing. A word has its place in the tile from when its reader will fetch it, which is before all that is in it is known.
+
+// Deflate's longest is 258; the code for that has 16 bits after it here, and stands for every length.
+let RULES = find.Rules { least: 3, most: 257, window: TILE }
+
+type Out = {
+    out: *vec.Vec[u8],
+    // Where the tile begins, and how many of its words have a place.
+    begin: i64 = 0,
+    words: i64 = 0,
+    // What each lane has of the word it is at, and where that word and the one after go. That one has a place only once
+    // the word has something in it.
+    v: [32]u64 = [0; 32],
+    n: [32]u64 = [0; 32],
+    here: [32]i64 = [0; 32],
+    next: [32]i64 = [0; 32],
+}
+
+// Room for `n` bytes more, and for the words that are only begun. All that have a place count as there, so that they come along
+// if it has to move.
+fn Out.room(w: *Out, n: i64) {
+    w.out.len = w.begin + 4 * w.words
+    let more = n + 12 * LANES
+    if w.out.cap - w.out.len < more { w.out.reserve(if more > w.out.len { more } else { w.out.len }) }
+}
+fn Out.start(w: *Out) {
+    w.begin = w.out.len
+    w.words = 0
+    w.room(4 * LANES)
+    w.words = LANES
+    w.v = [0; 32]
+    w.n = [0; 32]
+    loop l in 0..LANES { w.here[l] = l }
+}
+// `k` bits, 1 to 32, for lane `l`.
+fn Out.put(w: *Out, l: i64, x: u64, k: u64) {
+    var n = w.n[l]
+    if n == 0 {
+        w.next[l] = w.words
+        w.words += 1
+    }
+    let v = w.v[l] | x << n
+    n += k
+    if n < 32 {
+        w.v[l] = v
+        w.n[l] = n
+        return
+    }
+    (^w.out.ptr[w.begin] as ^u32)[w.here[l]] = v as u32
+    w.here[l] = w.next[l]
+    w.v[l] = v >> 32
+    n -= 32
+    w.n[l] = n
+    if n > 0 {
+        w.next[l] = w.words
+        w.words += 1
+    }
+}
+// The words that are begun, and those a reader fetches though nothing is in them, so that it never reads beyond the tile.
+fn Out.finish(w: *Out) {
+    let to = ^w.out.ptr[w.begin] as ^u32
+    loop l in 0..LANES {
+        to[w.here[l]] = w.v[l] as u32
+        if w.n[l] > 0 { to[w.next[l]] = 0 }
+    }
+    w.out.len = w.begin + 4 * w.words
+}
+
+fn Out.store(w: *Out, raw: []u8, last: bool) {
+    var at = 0
+    loop {
+        let n = if raw.len - at > 65535 { 65535 } else { raw.len - at }
+        let ends = at + n == raw.len
+        w.room(n + 8)
+        w.put(0, if last && ends { 1 } else { 0 }, 3)
+        w.put(0, n as u64, 16)
+        loop i in 0..n { w.put(i & 31, raw[at + i] as u64, 8) }
+        at += n
+        if ends { return }
+    }
+}
+
+// Writes the distances whose turn it is, from lane `from` on, and gives the first lane that has none.
+fn Out.waiting(w: *Out, from: i64, far: ^u64, bits: ^u64) -> i64 {
+    var l = from
+    loop bits[l] != 0 {
+        w.put(l, far[l], bits[l])
+        bits[l] = 0
+        l = (l + 1) & 31
+    }
+    return l
+}
+
+fn Out.block(w: *Out, data: []u8, from: i64, steps: []find.Step, last: bool, q: *deflate.Plan) {
+    let fixed = q.fixed <= q.dynamic
+    w.room((if fixed { q.fixed } else { q.dynamic }) / 8 + 8)
+    var t = deflate.Words { }
+    q.words(&t)
+    w.put(0, (if last { 1 } else { 0 }) | (if fixed { 2 } else { 4 }), 3)
+    if !fixed {
+        w.put(0, q.head(), 14)
+        loop i in 0..q.hclen { w.put(i, q.run_lens[deflate.CL_ORDER[i]] as u64, 3) }
+        var codes: [19]u32 = [0; 19]
+        let _ = huffman.codes_low(q.run_lens[..], codes[..])
+        loop i, r in q.runs[0..q.count] {
+            let s = (r & 255) as i64
+            let k = q.run_lens[s] as u64
+            w.put(i & 31, codes[s] as u64 | (r >> 8) as u64 << k, k + deflate.run_bits(s))
+        }
+    }
+    // The distances that wait for the turn of their lane, and how many bits each has: none if there is none.
+    var far: [32]u64 = [0; 32]
+    var bits: [32]u64 = [0; 32]
+    var l = 0
+    var i = from
+    loop s in steps {
+        let stop = i + s.plain as i64
+        loop i < stop {
+            l = w.waiting(l, ^far[0], ^bits[0])
+            w.put(l, t.lits[data[i]] as u64, t.lit_bits[data[i]] as u64)
+            l = (l + 1) & 31
+            i += 1
+        }
+        if s.len == 0 { continue }
+        l = w.waiting(l, ^far[0], ^bits[0])
+        w.put(l, t.lens[s.len] as u64, t.len_bits[s.len] as u64)
+        let d = deflate.dist_sym(s.far as i64)
+        far[l] = t.dists[d] as u64 | (s.far as i64 - deflate.DIST_BASE[d]) as u64 << t.dist_bits[d] as u64
+        bits[l] = t.dist_bits[d] as u64 + deflate.DIST_EXTRA[d] as u64
+        l = (l + 1) & 31
+        i += s.len as i64
+    }
+    l = w.waiting(l, ^far[0], ^bits[0])
+    w.put(l, t.lits[256] as u64, t.lit_bits[256] as u64)
+    loop _ in 0..LANES {
+        l = (l + 1) & 31
+        if bits[l] != 0 { w.put(l, far[l], bits[l]) }
+    }
+}
+
+up type Settings = {
+    /// One of `deflate`'s. The card is as fast with any of them.
+    effort: deflate.Effort = deflate.Usual,
+}
+
+/// `data` packed, at most `MOST` bytes of it.
+up fn compress(data: []u8, s: Settings, alloc: mem.Allocator) -> vec.Vec[u8] {
+    assert(data.len <= MOST)
+    let count = (data.len + TILE - 1) / TILE
+    var out = vec.Vec.new[u8](alloc)
+    out.reserve(HEAD + 4 * count + data.len / 2)
+    out.extend([ID, ~ID, count as u8, (count >> 8) as u8][..])
+    let last = data.len % TILE
+    loop k in 0..4 { out.push(((1 | (last << 2)) >> (8 * k)) as u8) }
+    loop _ in 0..4 * count { out.push(0) }
+    let begin = out.len
+    var w = Out { out: &out }
+    var k = deflate.Packing.with(s.effort, RULES, &w, data.len, alloc)
+    defer k.free()
+    loop i in 0..count {
+        let from = i * TILE
+        let to = if i == count - 1 { data.len } else { from + TILE }
+        w.start()
+        k.add(data, from, from, to, true)
+        w.finish()
+        let what = if i == count - 1 { 0 } else { i + 1 }
+        (^out.ptr[HEAD + 4 * what] as ^u32)[0] = (if what == 0 { out.len - w.begin } else { out.len - begin }) as u32
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use kit.compress.base.prove
+
+test type Whole = { e: deflate.Effort }
+test fn Whole.compress(w: *Whole, data: []u8, alloc: mem.Allocator) -> vec.Vec[u8] {
+    return compress(data, Settings { effort: w.e }, alloc)
+}
+test fn Whole.decompress(w: *Whole, data: []u8, most: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    return decompress(data, most, alloc)
+}
+
+test "every effort is right" {
+    loop e in [deflate.Stored, deflate.Fast, deflate.Usual, deflate.Small, deflate.Smallest][..] {
+        var w = Whole { e }
+        let wrong = prove.right(&w, prove.Promise { checked: false }, &testing.alloc)
+        if wrong != null { testing.outln(wrong.what) testing.outln(wrong.sample) }
+        assert(wrong == null)
+    }
+}
+
+// Made by `tests/measure/gdeflate.py`, which goes by the description: a block with the fixed codes, repeats of 258 with 16 bits
+// for that, and none of the words that a reader only fetches. After these there are noughts.
+test let OTHERS: [28]u32 = [0x1fb04, 0x2fe9, 0xe8, 0x62b, 0x25, 0x45, 0x89, 0x25, 0x89, 0xa, 0xc5, 0x5264, 0xc, 0xffa3, 0xffa3, 0xffa3, 0xffa3, 0xffa3, 0xffa3, 0xffa3, 0xffa3, 0xffa3, 0xffa3, 0xffa3, 0x1e83, 0xa9, 0x79, 0x29]
+
+test fn refused(data: []u8, most: i64, why: format.Err) -> bool {
+    var x = decompress(data, most, &testing.alloc) catch |e| { return e == why }
+    x.free()
+    return false
+}
+
+test "what another made is read" {
+    var words: [61]u32 = [0; 61]
+    loop i, w in OTHERS[..] { words[i] = w }
+    let packed = (^words[0] as ^u8)[0..4 * words.len]
+    let told = size(packed)
+    assert(told != null && told == 3066)
+    var back = try decompress(packed, 3066, &testing.alloc)
+    defer back.free()
+    var b = back.slice()
+    loop _ in 0..9 {
+        assert((b[0..7] as str) == "strata ")
+        b = b[7..]
+    }
+    loop x in b[0..3000] { assert(x == 0) }
+    assert((b[3000..] as str) == "end")
+    assert(refused(packed, 3065, format.Err.TooLarge))
+}
+
+test "any tile by itself, and what the front must not say" {
+    var data = vec.Vec.new[u8](&testing.alloc)
+    defer data.free()
+    loop i in 0..150000 { data.push((i / 7 + i / 1000 * i) as u8) }
+    var small = compress(data.slice(), Settings { }, &testing.alloc)
+    defer small.free()
+    var t = try Tiles.of(small.slice())
+    assert(t.count == 3 && t.size == 150000 && t.length(1) == TILE && t.length(2) == 150000 - 2 * TILE)
+    var room: [65536]u8 = [0; 65536]
+    loop i in [2, 0, 1][..] {
+        let n = try t.unpack(i, room[..])
+        assert((room[0..n] as str) == (data.slice()[i * TILE..i * TILE + n] as str))
+    }
+    // The second begins where the first ends.
+    let first = try t.packed(0)
+    assert((try t.packed(1)).ptr as i64 == first.ptr as i64 + first.len)
+
+    var b = small.slice()
+    b[1] = 0
+    assert(size(b) == null)
+    b[1] = ~ID
+    // Another size of tile.
+    b[4] = b[4] ^ 3
+    assert(refused(b, 1 << 20, format.Err.Corrupt))
+    b[4] = b[4] ^ 3
+    // The first ends after all there is, and the second before it begins.
+    b[HEAD + 7] = 255
+    assert(refused(b, 1 << 20, format.Err.Truncated))
+    var broken = try Tiles.of(b)
+    let _ = broken.packed(1) catch |e| {
+        assert(e == format.Err.Corrupt)
+        return
+    }
+    assert(false)
+}

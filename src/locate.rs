@@ -126,10 +126,78 @@ fn root_above(program: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
+/// The text of a file someone wrote. Of one that is not UTF-8, or a folder, the error says what it is instead.
+pub fn read_text(path: &Path) -> io::Result<String> {
+    // (Windows says of a folder that access is denied.)
+    utf8(std::fs::read(path).map_err(|e| if path.is_dir() { io::Error::new(e.kind(), "it is a folder") } else { e })?)
+}
+
+/// `bytes` as text, or what is wrong with them and what to do.
+pub fn utf8(bytes: Vec<u8>) -> io::Result<String> {
+    String::from_utf8(bytes).map_err(|e| {
+        let at = e.utf8_error().valid_up_to();
+        let bytes = e.as_bytes();
+        let message = if matches!(bytes, [0xFF, 0xFE, ..] | [0xFE, 0xFF, ..]) {
+            "it is written in UTF-16, as `>` in PowerShell writes: save it as UTF-8".to_string()
+        } else {
+            let line = 1 + bytes[..at].iter().filter(|&&b| b == b'\n').count();
+            format!("line {line} holds the byte 0x{:02X}, which is not UTF-8: save it as UTF-8", bytes[at])
+        };
+        io::Error::new(io::ErrorKind::InvalidData, message)
+    })
+}
+
 /// The form of a path used to tell whether two names mean the same file. Not for showing to
 /// a person: on Windows it carries a `\\?\` prefix.
 pub fn identity(path: &Path) -> io::Result<PathBuf> {
     path.canonicalize()
+}
+
+/// The folders gone into to reach one, the one itself last, each by its `identity`: what tells a link
+/// that leads back into one of them, which would be gone round without end.
+#[derive(Clone)]
+pub struct Way(Vec<PathBuf>);
+
+/// What an entry of a folder is to one who goes through all there is under it.
+pub enum Entry {
+    Folder(Way),
+    File,
+    /// A link to a folder this one is in, or to this one.
+    Back,
+}
+
+impl Way {
+    pub fn from(folder: &Path) -> Way {
+        Way(vec![identity(folder).unwrap_or_else(|_| folder.to_path_buf())])
+    }
+
+    /// The folder's own listing says what each entry is, but for a link: Windows is not asked again.
+    pub fn on(&self, entry: &std::fs::DirEntry) -> Entry {
+        let link = entry.file_type().is_ok_and(|t| t.is_symlink());
+        if !(if link { entry.path().is_dir() } else { entry.file_type().is_ok_and(|t| t.is_dir()) }) {
+            return Entry::File;
+        }
+        let real = if link { identity(&entry.path()).unwrap_or_else(|_| entry.path()) } else { self.0.last().expect("where it began").join(entry.file_name()) };
+        if link && self.0.contains(&real) {
+            return Entry::Back;
+        }
+        let mut way = self.clone();
+        way.0.push(real);
+        Entry::Folder(way)
+    }
+}
+
+/// Whether `path` is `folder` or in it, whichever way the two are written: Windows takes `Build` and
+/// `build` for one.
+pub fn holds(folder: &Path, path: &Path) -> bool {
+    match (identity(folder), identity(path)) {
+        (Ok(folder), Ok(path)) => path.starts_with(folder),
+        // One of them is not there yet.
+        _ => {
+            let folded = |path: &Path| PathBuf::from(plain(path).to_string_lossy().to_lowercase());
+            folded(path).starts_with(folded(folder))
+        }
+    }
 }
 
 /// A path as a person should see it: relative to the current directory when it lies inside,

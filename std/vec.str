@@ -43,16 +43,9 @@ up fn Vec.new[T](alloc: mem.Allocator) -> Vec[T] {
     return Vec[T] { ptr: alignof(T) as ^T, len: 0, cap: 0, alloc: alloc }
 }
 
-// Room for at least `min_cap` items: false, with the Vec unchanged, when the memory cannot be
+// Room for `new_cap` items, more than there is: false, with the Vec unchanged, when the memory cannot be
 // had or the size cannot be written.
-fn vec_grow[T](v: *Vec[T], min_cap: i64) -> bool {
-    var new_cap = v.cap * 2
-    if new_cap < 8 {
-        new_cap = 8
-    }
-    if new_cap < min_cap {
-        new_cap = min_cap
-    }
+fn vec_hold[T](v: *Vec[T], new_cap: i64) -> bool {
     let elem = sizeof(T)
     if elem > 0 && new_cap > 0x7FFFFFFFFFFFFFFF / elem {
         return false
@@ -76,6 +69,18 @@ fn vec_grow[T](v: *Vec[T], min_cap: i64) -> bool {
     v.cap = new_cap
     if debug_build() { changed[T](v) }
     return true
+}
+
+// Room for at least `min_cap` items, and for twice what there was: false as `vec_hold`.
+fn vec_grow[T](v: *Vec[T], min_cap: i64) -> bool {
+    var new_cap = v.cap * 2
+    if new_cap < 8 {
+        new_cap = 8
+    }
+    if new_cap < min_cap {
+        new_cap = min_cap
+    }
+    return vec_hold[T](v, new_cap)
 }
 
 /// Room for at least `more` items past those it holds; `try_reserve` is the form that reports
@@ -105,7 +110,8 @@ up fn Vec.try_reserve[T](v: *Vec[T], more: i64) -> void ! mem.AllocError {
         return ok()
     }
     if debug_build() { enter[T](v) }
-    let grew = vec_grow[T](v, v.len + more)
+    // Just what is asked for, where twice what there is cannot be had.
+    let grew = vec_grow[T](v, v.len + more) || vec_hold[T](v, v.len + more)
     if debug_build() { leave[T](v) }
     if !grew {
         return err(mem.AllocError.OutOfMemory)
@@ -202,14 +208,20 @@ fn finish[T](v: *Vec[T]) {
     }
 }
 
-/// Add copies of `items` at the end, in order. `items` must not be a view of this Vec, which may
-/// move as it grows.
+/// Add copies of `items` at the end, in order. They may be some of the Vec's own: `v.extend(v.slice())`.
 up fn Vec.extend[T](v: *Vec[T], items: []T) {
-    v.reserve(items.len)
+    var from = items.ptr as ^u8
+    if items.len > v.cap - v.len {
+        // Items of its own move with the rest as it grows, and are then read from where they are.
+        let at = (from as u64) -% (v.ptr as u64)
+        let own = at < (v.cap * sizeof(T)) as u64
+        v.reserve(items.len)
+        if own { from = ^(v.ptr as ^u8)[at as i64] }
+    }
     begin[T](v)
     // One block: the items are bytes like any other, and the room just made is not theirs.
     if items.len > 0 {
-        mem.copy_bytes(^v.ptr[v.len] as ^u8, items.ptr as ^u8, items.len * sizeof(T))
+        mem.copy_bytes(^v.ptr[v.len] as ^u8, from, items.len * sizeof(T))
     }
     v.len += items.len
     finish[T](v)
@@ -405,6 +417,26 @@ test "bug295 extend adds items of any size as one block" {
         let want = &two[i % 2]
         assert(w.ptr[i].a == want.a && w.ptr[i].b == want.b && w.ptr[i].c[2] == want.c[2])
     }
+}
+
+test "bug649 a vec is added to itself, whole and in part" {
+    var v = Vec.new[i64](&testing.alloc)
+    defer v.free()
+    // Something always stands after the items, so that they move as the Vec grows.
+    var other = Vec.new[i64](&testing.alloc)
+    defer other.free()
+    v.extend(v.slice())
+    assert(v.len == 0)
+    loop i in 0..10 { v.push(i) }
+    loop _ in 0..6 {
+        other.extend(v.slice())
+        v.extend(v.slice())
+    }
+    assert(v.len == 640)
+    loop i, x in v.slice() { assert(x == i % 10) }
+    v.extend(v.slice()[637..])
+    v.extend(v.slice()[..639])
+    assert(v.len == 1282 && v.ptr[640] == 7 && v.ptr[642] == 9 && v.ptr[643] == 0 && v.ptr[1281] == 8)
 }
 
 test "bug288 a vec is made with room, read by index, and asked whether it is empty" {

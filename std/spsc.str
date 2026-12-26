@@ -65,9 +65,12 @@ up fn Spsc.capacity[T](q: *Spsc[T]) -> i64 {
 
 /// How many items are held, as either side or a third thread sees it at this moment.
 up fn Spsc.len[T](q: *Spsc[T]) -> i64 {
-    let t = atomic.load(&q.tail, atomic.Order.Acquire)
-    let h = atomic.load(&q.head, atomic.Order.Acquire)
-    return t - h
+    loop {
+        let h = atomic.load(&q.head, atomic.Order.Acquire)
+        let t = atomic.load(&q.tail, atomic.Order.Acquire)
+        // Neither cursor goes back: with `head` as it was, both stood so when `tail` was read.
+        if atomic.load(&q.head, atomic.Order.Acquire) == h { return t - h }
+    }
 }
 
 up fn Spsc.is_empty[T](q: *Spsc[T]) -> bool {
@@ -188,4 +191,37 @@ test "spsc" {
 
     testing.outln("spsc_ok")
     assert(testing.printed() == "spsc_ok\n")
+}
+
+test type Taker = {
+    q: *Spsc[Packet],
+    count: i64,
+    done: i64 = 0,
+}
+
+test fn taking_thread(ctx: *Taker) -> u32 {
+    var taken: i64 = 0
+    loop taken < ctx.count {
+        if ctx.q.pop() != null { taken += 1 }
+    }
+    atomic.store(&ctx.done, 1, atomic.Order.Release)
+    return 0
+}
+
+test "bug596 a third thread sees a length the queue has had" {
+    // It was below zero where items were taken between the reading of the one end and of the other.
+    var q = Spsc.new[Packet](&testing.alloc, 8)
+    defer q.free()
+    var from = ProdCtx { q: &q, count: 300000 }
+    var to = Taker { q: &q, count: 300000 }
+    let a = sync.spawn(producer_thread, &from)
+    let b = sync.spawn(taking_thread, &to)
+    var wrong: i64 = 0
+    loop atomic.load(&to.done, atomic.Order.Acquire) == 0 {
+        let n = q.len()
+        if n < 0 || n > 8 { wrong += 1 }
+    }
+    a.join()
+    b.join()
+    assert(wrong == 0 && q.is_empty())
 }

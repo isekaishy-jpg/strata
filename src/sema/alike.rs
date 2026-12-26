@@ -273,7 +273,7 @@ fn variant_plans(types: &TypeTable, ty: &Ty) -> Vec<(i64, Vec<StepDesc>)> {
 // ---------------------------------------------------------------- the code written
 
 fn ex(ty: Ty, kind: TypedExprKind) -> TypedExpr {
-    TypedExpr { ty, kind }
+    TypedExpr { ty, kind, at: NOWHERE }
 }
 
 fn int(n: i64) -> TypedExpr {
@@ -349,13 +349,13 @@ fn each(count: &mut usize, n: TypedExpr, stride: usize, rows: &[TypedExpr], body
     let mut items = Vec::new();
     for (k, first) in rows.iter().enumerate() {
         let name = format!("row#{count}_{k}");
-        out.push(let_(&name, TypedExpr { ty: row.clone(), kind: TypedExprKind::Cast { expr: Box::new(first.clone()), target_ty: row.clone() } }));
+        out.push(let_(&name, TypedExpr { ty: row.clone(), kind: TypedExprKind::Cast { expr: Box::new(first.clone()), target_ty: row.clone() }, at: NOWHERE }));
         let Ty::Ptr(item) = &row else { unreachable!() };
         let at = ex((**item).clone(), TypedExprKind::Index { base: Box::new(local(&name, row.clone())), index: Box::new(local(&i, Ty::I64)) });
         let there = ex(row.clone(), TypedExprKind::AddrOf(Box::new(at)));
         items.push(ex(bytes_ptr(), TypedExprKind::Cast { expr: Box::new(there), target_ty: bytes_ptr() }));
     }
-    out.push(TypedStmt::Loop { label: None, kind: Box::new(TypedLoopKind::Range { var: i, start: int(0), end: n }), body: TypedBlock::made(body(&items)) });
+    out.push(TypedStmt::Loop { label: None, kind: Box::new(TypedLoopKind::Range { var: i, start: int(0), end: n, through: false }), body: TypedBlock::made(body(&items)) });
     out
 }
 

@@ -74,6 +74,9 @@ pub struct BuildRequest {
     pub product: Product,
     /// Run-time checks: a null pointer, an index out of bounds, an integer overflow.
     pub checks: bool,
+    /// Answer `debug_build()` with `false` though `checks` is on: for rails' exact engine, from which
+    /// the checks `std` makes for itself would hide the program's own memory.
+    pub denies_debug: bool,
     /// Keep which source line each piece of code came from without the checks, for the `.pdb` and to
     /// show beside an optimized build's code. The code is the same either way; `checks` keeps them too.
     pub lines: bool,
@@ -107,6 +110,7 @@ impl BuildRequest {
             source: None,
             product,
             checks: false,
+            denies_debug: false,
             lines: false,
             debug_info: None,
             libraries: None,
@@ -145,11 +149,12 @@ impl BuildRequest {
         };
         let also: Vec<String> = self.also.iter().map(|path| identity(path)).collect();
         let text = format!(
-            "{}\n{}\n{:?}\n{} {}\n{:?}\n{std_dir}\n{kit_dir}\n{kits}\n{}\n{:?}\n{:?}\n{}\n{:?}",
+            "{}\n{}\n{:?}\n{} {} {}\n{:?}\n{std_dir}\n{kit_dir}\n{kits}\n{}\n{:?}\n{:?}\n{}\n{:?}",
             compiler_identity(),
             identity(&self.entry),
             self.product,
             self.checks,
+            self.denies_debug,
             self.lines,
             self.debug_info,
             identity(&self.import_root()),
@@ -367,8 +372,8 @@ fn ends_the_program(f: &crate::ir::IrFn, stops: &Stops) -> Vec<bool> {
 /// when linking, where the program has it.
 fn fill_table(obj: &mut CompiledObject, ir: &IrProgram, typed: &TypedProgram, joined: Option<&Pulled>) {
     let Some(crashed) = ir.crashed else { return };
-    let Some(table) = ir.globals.iter().find(|g| g.name.ends_with("_strata_line_table")) else { return };
-    let (id, name_of) = (table.id, |f: usize| &ir.functions[f].name);
+    let name_of = |f: usize| &ir.functions[f].name;
+    let Some(id) = global_beside(ir, crashed, "strata_line_table") else { return };
     let offset_of = |obj: &CompiledObject, f: usize| obj.fn_symbols.iter().find(|s| s.name == *name_of(f)).map(|s| s.offset);
     // The module's own functions are what says it, and no part of what it says.
     let own = module_of(name_of(crashed));
@@ -396,11 +401,9 @@ fn fill_table(obj: &mut CompiledObject, ir: &IrProgram, typed: &TypedProgram, jo
 /// Give each function the program calls in a DLL it brings its place in `std.dlls`' table of them, and
 /// fill in what that module loads; the same for `more`, which the object files it is joined with want.
 fn join_dlls(obj: &mut CompiledObject, ir: &IrProgram, more: &[(usize, String)]) -> OwnCalls {
-    if ir.load.is_none() {
-        return OwnCalls::default();
-    }
-    let global = |name: &str| ir.globals.iter().find(|g| g.name.ends_with(name)).expect("`std.dlls` is in the program").id;
-    let (table, calls) = (global("_strata_dll_table"), global("_strata_dll_calls"));
+    let Some(load) = ir.load else { return OwnCalls::default() };
+    let global = |name: &str| global_beside(ir, load, name).expect("`std.dlls` is in the program");
+    let (table, calls) = (global("strata_dll_table"), global("strata_dll_calls"));
     // Two modules may declare the same function.
     let more_named = more.iter().map(|(dll, name)| (*dll, name.as_str()));
     let used: std::collections::BTreeSet<(usize, &str)> = ir.externs.iter().filter_map(|e| Some((e.own?, e.name.as_str()))).chain(more_named).collect();
@@ -430,6 +433,13 @@ fn module_of(name: &str) -> Option<usize> {
     name.strip_prefix('m')?.split_once('_')?.0.parse().ok()
 }
 
+/// The global `name` of the module function `f` is in: another's may be called so too, or end so
+/// (BUG 765).
+fn global_beside(ir: &IrProgram, f: usize, name: &str) -> Option<usize> {
+    let whole = format!("m{}_{name}", module_of(&ir.functions[f].name)?);
+    ir.globals.iter().find(|g| g.name == whole).map(|g| g.id)
+}
+
 /// The table of a release program: each function's name as `module.function`, ended by a 0, in the
 /// order the linker puts them in the table Windows finds them by. A function of the compiler's or of
 /// module `own` has no name in it.
@@ -445,7 +455,7 @@ fn name_table(obj: &CompiledObject, typed: &TypedProgram, own: Option<usize>) ->
             (None, _) if s.name == "main" => "main.main".to_string(),
             (None, _) => String::new(),
             (own_too, _) if own_too == own => String::new(),
-            (Some(m), _) => format!("{}.{}", typed.module_names[m], crate::comptime::interp::readable(&s.name)),
+            (Some(m), _) => format!("{}.{}", typed.module_names[m], crate::diag::readable(&s.name)),
         };
         // A test's name may hold anything.
         bytes.extend(name.bytes().filter(|&b| b != 0));
@@ -587,7 +597,7 @@ fn front(request: &BuildRequest, used_only: bool) -> Result<Front, Errors> {
     let groups = snode_groups(&modules);
     let (objects, named_dlls) = (std::mem::take(&mut modules.objects), std::mem::take(&mut modules.named_dlls));
 
-    modules.debug_build = request.checks;
+    modules.debug_build = request.checks && !request.denies_debug;
     modules.used_only = used_only && !matches!(request.product, Product::Tests | Product::Check { .. });
     let typed = match &request.product {
         Product::Tests => Sema::analyze_tests(modules)?,
@@ -706,7 +716,7 @@ fn build_here(request: &BuildRequest) -> Result<BuildResult, Errors> {
 /// The machine code reaches a frame's contents with 32-bit offsets from its base and the globals
 /// with 32-bit offsets from the code, so past 2 GiB either would wrap; this leaves room for the
 /// code and the rest of the frame.
-const MAX_STORAGE: usize = 1 << 30;
+pub(crate) const MAX_STORAGE: usize = 1 << 30;
 
 /// Refuse a function whose locals need more than `MAX_STORAGE` bytes of stack, or globals that
 /// together need more than that, which the machine code could not address.
@@ -770,7 +780,7 @@ fn check_frames(
         let Some(tf) = typed.functions.iter().find(|t| t.name == f.name && !t.file.is_empty()) else {
             continue;
         };
-        let shown = shown_name(&tf.name);
+        let shown = crate::diag::readable(&tf.name);
         if bytes > room.bytes {
             let fix = if room.program {
                 "allocate large data yourself and keep a slice or pointer to it, with `mem.alloc_pages(n)` and `defer mem.free_pages(p)` or an `Arena`; or give the program a larger stack with `stack = \"8MiB\"` in strata.toml, or `--stack 8MiB` for one file"
@@ -988,10 +998,10 @@ fn check_depth(
     roots.sort_by_key(|&i| std::cmp::Reverse(depth[i]));
     let mut warnings = Vec::new();
     for &root in roots.iter().take(MAX_REPORTED) {
-        let mut chain = vec![format!("`{}`", shown_name(&ir.functions[root].name))];
+        let mut chain = vec![format!("`{}`", crate::diag::readable(&ir.functions[root].name))];
         let mut at = root;
         while let Some(c) = next[at] {
-            chain.push(format!("`{}`", shown_name(&ir.functions[c].name)));
+            chain.push(format!("`{}`", crate::diag::readable(&ir.functions[c].name)));
             at = c;
         }
         let file = typed
@@ -1017,15 +1027,6 @@ fn check_depth(
         ));
     }
     warnings
-}
-
-/// A function's name as it was written: module functions carry a `m<module>_` prefix inside
-/// the compiler.
-fn shown_name(name: &str) -> &str {
-    match name.split_once('_') {
-        Some((m, rest)) if m.len() > 1 && m.starts_with('m') && m[1..].bytes().all(|b| b.is_ascii_digit()) => rest,
-        _ => name,
-    }
 }
 
 /// `bytes` rounded for reading: `1.2 MiB`, `300 KiB`.

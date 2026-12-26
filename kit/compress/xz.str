@@ -1,0 +1,953 @@
+//! `.xz`: LZMA with checksums, filters and an index. For what is packed once and read often, and may take long to pack.
+//!
+//!     let small = xz.compress(data, xz.Settings { }, alloc)
+//!     var back = try xz.decompress(small, 64 << 20, alloc)         // at most 64 MB
+//!     let n = try xz.decompress_into(small, room, alloc)           // into a place of one's own
+//!     var r = try xz.Reader.new(&file, xz.Reading { }, alloc)      // a part at a time, an io.Reader itself
+//!     var w = xz.Writer.new(&file, xz.Settings { }, alloc)         // an io.Writer itself
+//!     let s = xz.Settings { filters: [filter.X86][..] }            // for a program: a tenth less
+//!
+//! All that the format has is read, with one exception: whoever has files with SHA-256 as their checksum has to bring that
+//! along.
+
+use std.hash
+use std.io
+use std.mem
+use std.vec
+use kit.compress.base.filter
+use kit.compress.base.side
+use kit.compress.base.stream
+use kit.compress.crc
+use kit.compress.format
+use kit.compress.base.lzma.read
+use kit.compress.base.lzma.write
+
+let MAGIC: [6]u8 = [0xfd, '7' as u8, 'z' as u8, 'X' as u8, 'Z' as u8, 0]
+let HEAD: i64 = 12
+fn get32(b: []u8) -> u32 { return (b.ptr as ^u32)[0] }
+
+/// The checksum of what is packed.
+up type Check =
+    | None
+    | Crc32
+    /// What everyone takes.
+    | Crc64
+    | Sha256
+
+// One checksum while it is made. `number` is the format's.
+type Sum = { number: i64, c32: hash.Crc32, c64: u64, other: ?format.Sum }
+fn check_len(number: i64) -> i64 { return if number == 0 { 0 } else { 4 << ((number - 1) / 3) } }
+fn Sum.new(number: i64, other: ?format.Sum) -> Sum ! format.Err {
+    if number != 0 && number != 1 && number != 4 && (number != 10 || other == null) { return err(format.Err.Unsupported) }
+    return ok(Sum { number, c32: hash.Crc32.new(), c64: crc.CRC64_XZ.start(), other })
+}
+fn Sum.update(s: *Sum, b: []u8) {
+    if s.number == 1 { s.c32.update(b) }
+    if s.number == 4 { s.c64 = crc.CRC64_XZ.update(s.c64, b) }
+    let other = s.other
+    if s.number == 10 && other != null { other.update(b) }
+}
+// Puts it into `out` and begins anew.
+fn Sum.finish(s: *Sum, out: *[32]u8) {
+    if s.number == 1 { loop i in 0..4 { out[i] = (s.c32.finish() >> (8 * i) as u32) as u8 } }
+    if s.number == 4 { loop i in 0..8 { out[i] = (crc.CRC64_XZ.finish(s.c64) >> (8 * i) as u64) as u8 } }
+    let other = s.other
+    if s.number == 10 && other != null { other.finish(out[..]) }
+    s.c32 = hash.Crc32.new()
+    s.c64 = crc.CRC64_XZ.start()
+}
+
+// Whether `b`, of which the last four bytes are its CRC-32, is whole.
+fn is_whole(b: []u8) -> bool { return hash.crc32(b[0..b.len - 4]) == get32(b[b.len - 4..]) }
+
+// A number in groups of 7 bits, the lowest first, each but the last with its highest bit set.
+fn number(b: []u8, at: *i64) -> i64 ! format.Err {
+    var (x, i) = (0, 0)
+    loop {
+        if at.* >= b.len { return err(format.Err.Truncated) }
+        let c = b[at.*] as i64
+        at.* += 1
+        // The last of nine is the highest, and a 0 there could have been left out.
+        if c == 0 && i > 0 { return err(format.Err.Corrupt) }
+        x |= (c & 127) << (7 * i)
+        if c < 128 { return ok(x) }
+        i += 1
+        if i == 9 { return err(format.Err.Corrupt) }
+    }
+}
+
+// The check that a stream has, from its first bytes.
+fn head(b: []u8) -> i64 ! format.Err {
+    loop i in 0..6 {
+        if i == b.len && i > 0 { return err(format.Err.Truncated) }
+        if i == b.len || b[i] != MAGIC[i] { return err(format.Err.NotThis) }
+    }
+    if b.len < HEAD { return err(format.Err.Truncated) }
+    if hash.crc32(b[6..8]) != get32(b[8..]) { return err(format.Err.Corrupt) }
+    if b[6] != 0 || b[7] > 15 { return err(format.Err.Unsupported) }
+    return ok(b[7] as i64)
+}
+
+let ALL: [8]filter.Kind = [filter.X86, filter.PowerPc, filter.Itanium, filter.Arm, filter.Thumb, filter.Sparc, filter.Arm64, filter.RiscV]
+
+// What the head of a block says.
+type Block = { window: i64 = 0, packed: i64 = -1, size: i64 = -1, kinds: [3]filter.Kind = [filter.X86; 3], at: [3]u32 = [0; 3], many: i64 = 0 }
+fn head_len(first: u8) -> i64 { return (first as i64 + 1) * 4 }
+fn Block.of(b: []u8) -> Block ! format.Err {
+    if !is_whole(b) { return err(format.Err.Corrupt) }
+    let d = b[0..b.len - 4]
+    if (d[1] & 0x3c) != 0 { return err(format.Err.Unsupported) }
+    var x = Block { }
+    var i = 2
+    if (d[1] & 0x40) != 0 { x.packed = number(d, &i) catch { return err(format.Err.Corrupt) } }
+    if (d[1] & 0x80) != 0 { x.size = number(d, &i) catch { return err(format.Err.Corrupt) } }
+    let filters = (d[1] & 3) as i64 + 1
+    loop k in 0..filters {
+        let id = number(d, &i) catch { return err(format.Err.Corrupt) }
+        let len = number(d, &i) catch { return err(format.Err.Corrupt) }
+        if len > d.len - i { return err(format.Err.Corrupt) }
+        let p = d[i..i + len]
+        i += len
+        if id == 0x21 {
+            if k + 1 < filters || len != 1 || p[0] > 40 { return err(format.Err.Unsupported) }
+            x.window = if p[0] == 40 { (1 << 32) - 1 } else { (2 | (p[0] & 1) as i64) << ((p[0] >> 1) as i64 + 11) }
+            continue
+        }
+        if k + 1 == filters { return err(format.Err.Unsupported) }
+        if id == 3 {
+            if len != 1 { return err(format.Err.Unsupported) }
+            x.kinds[k] = filter.delta(p[0] as i64 + 1)
+        } else {
+            var known = false
+            loop kind in ALL[..] {
+                if kind.number == id {
+                    x.kinds[k] = kind
+                    known = true
+                }
+            }
+            if !known || (len != 0 && len != 4) { return err(format.Err.Unsupported) }
+            if len == 4 { x.at[k] = get32(p) }
+            if x.at[k] as i64 % x.kinds[k].align != 0 { return err(format.Err.Unsupported) }
+        }
+        x.many += 1
+    }
+    loop c in d[i..] { if c != 0 { return err(format.Err.Unsupported) } }
+    return ok(x)
+}
+// The way back through its filters.
+fn Block.chain(x: *Block) -> filter.Chain {
+    var c = filter.Chain.new(x.kinds[0..x.many], true)
+    loop k in 0..x.many { c.all[x.many - 1 - k].at = x.at[k] }
+    return c
+}
+
+// How many blocks there were and how long: made once from the blocks and once from the index, which have to agree.
+type Seen = { many: i64 = 0, sum: u64 = 0 }
+fn Seen.add(s: *Seen, packed: i64, size: i64) {
+    s.many += 1
+    s.sum = ((s.sum ^ packed as u64) *% 0x9e3779b97f4a7c15 ^ (s.sum >> 29) ^ size as u64) *% 0xbf58476d1ce4e5b9
+}
+// The last twelve bytes, after an index of `index` bytes.
+fn check_end(b: []u8, index: i64, check: i64) -> void ! format.Err {
+    let right = b[10] == 'Y' && b[11] == 'Z' && hash.crc32(b[4..10]) == get32(b) && (get32(b[4..]) as i64 + 1) * 4 == index
+    return if right && b[8] == 0 && b[9] as i64 == check { ok() } else { err(format.Err.Corrupt) }
+}
+fn rounded(n: i64) -> i64 { return (n + 3) & ~3 }
+
+// One block that begins at `data[at]`, after what is in `out`; gives where the next thing begins.
+fn block_onto(out: *vec.Vec[u8], data: []u8, at: i64, sum: *Sum, seen: *Seen, top: i64) -> i64 ! format.Err {
+    let long = head_len(data[at])
+    if data.len - at < long { return err(format.Err.Truncated) }
+    var b = try Block.of(data[at..at + long])
+    let (from, begin) = (at + long, out.len)
+    if b.size > top - begin { return err(format.Err.TooLarge) }
+    if b.size > 0 && b.size <= 1 << 20 { out.reserve(b.size) }
+    let n = try read.two_onto(out, data[from..], b.window, top - begin)
+    if (b.packed >= 0 && b.packed != n) || (b.size >= 0 && b.size != out.len - begin) { return err(format.Err.Corrupt) }
+    let new = out.slice()[begin..]
+    if b.many > 0 {
+        var c = b.chain()
+        let _ = c.pass(new, true)
+    }
+    let (end, more) = (from + rounded(n), check_len(sum.number))
+    if data.len < end + more { return err(format.Err.Truncated) }
+    loop i in from + n..end { if data[i] != 0 { return err(format.Err.Corrupt) } }
+    var is: [32]u8 = [0; 32]
+    sum.update(new)
+    sum.finish(&is)
+    if (data[end..end + more] as str) != (is[0..more] as str) { return err(format.Err.Mismatch) }
+    seen.add(long + n + more, new.len)
+    return ok(end + more)
+}
+
+fn all_onto(out: *vec.Vec[u8], data: []u8, sha256: ?format.Sum, most: i64) -> void ! format.Err {
+    var at = 0
+    loop {
+        let check = head(data[at..]) catch |e| { return err(if at > 0 && e == format.Err.NotThis { format.Err.Corrupt } else { e }) }
+        var sum = try Sum.new(check, sha256)
+        at += HEAD
+        var seen = Seen { }
+        loop {
+            if at == data.len { return err(format.Err.Truncated) }
+            if data[at] == 0 { break }
+            at = try block_onto(out, data, at, &sum, &seen, most)
+        }
+        // The index says it all again.
+        let from = at
+        at += 1
+        let many = try number(data, &at)
+        var told = Seen { }
+        loop _ in 0..many {
+            let packed = try number(data, &at)
+            told.add(packed, try number(data, &at))
+        }
+        if told != seen { return err(format.Err.Corrupt) }
+        let end = from + rounded(at - from)
+        if data.len < end + 4 + HEAD { return err(format.Err.Truncated) }
+        loop i in at..end { if data[i] != 0 { return err(format.Err.Corrupt) } }
+        if !is_whole(data[from..end + 4]) { return err(format.Err.Corrupt) }
+        at = end + 4 + HEAD
+        try check_end(data[at - HEAD..at], end + 4 - from, check)
+        // Then nothing, or another, with zeros between, four and four.
+        let there = at
+        loop at < data.len && data[at] == 0 { at += 1 }
+        if (at - there) % 4 != 0 { return err(format.Err.Corrupt) }
+        if at == data.len { return ok() }
+    }
+}
+
+/// The same as `decompress` where the checksum may be SHA-256, which is `Unsupported` without.
+up fn decompress_with(data: []u8, sha256: ?format.Sum, most: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    var out = vec.Vec.new[u8](alloc)
+    errdefer out.free()
+    try all_onto(&out, data, sha256, most)
+    return ok(out)
+}
+/// `data` unpacked, at most `most` bytes; several files one after the other give all that is in them.
+up fn decompress(data: []u8, most: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err { return decompress_with(data, null, most, alloc) }
+/// Unpacks `data` to the front of `room` and says how many bytes that was; `TooLarge` if it does not fit. `alloc` is for 30 KB
+/// that it works with.
+up fn decompress_into(data: []u8, room: []u8, alloc: mem.Allocator) -> i64 ! format.Err {
+    var out = read.over(room, alloc)
+    try all_onto(&out, data, null, room.len)
+    return ok(out.len)
+}
+
+// What stands in the index of the last file: how many blocks there are, and their sizes. `null` if there is no whole one.
+fn index_of(data: []u8) -> ?[]u8 {
+    var end = data.len
+    loop end > 4 && get32(data[end - 4..end]) == 0 { end -= 4 }
+    if end < 2 * HEAD { return null }
+    let long = (get32(data[end - 8..]) as i64 + 1) * 4
+    let from = end - HEAD - long
+    if from < HEAD || data[from] != 0 || !is_whole(data[from..from + long]) { return null }
+    check_end(data[end - HEAD..end], long, data[end - 3] as i64) catch { return null }
+    return data[from + 1..from + long - 4]
+}
+
+/// How long `data` is unpacked, by the index at its end; `null` if that is not there. Of several files, the last.
+up fn size(data: []u8) -> ?i64 {
+    let b = index_of(data)
+    if b == null { return null }
+    var (at, sum) = (0, 0)
+    let many = number(b, &at) catch { return null }
+    loop _ in 0..many {
+        let _ = number(b, &at) catch { return null }
+        let n = number(b, &at) catch { return null }
+        if n > (1 << 62) - sum { return null }
+        sum += n
+    }
+    return sum
+}
+
+// Where a block begins and ends, packed and unpacked.
+type Place = { from: i64, to: i64, at: i64, size: i64 }
+type Open = { data: []u8, check: i64, places: []Place, out: ^u8, alloc: mem.Allocator, failed: side.Failed = side.Failed { } }
+fn open_place(o: *Open, p: *Place) -> void ! format.Err {
+    var sum = try Sum.new(o.check, null)
+    var seen = Seen { }
+    var out = read.over(o.out[p.at..p.at + p.size], o.alloc)
+    let end = try block_onto(&out, o.data[0..p.to], p.from, &sum, &seen, p.size)
+    return if end == p.to && out.len == p.size { ok() } else { err(format.Err.Corrupt) }
+}
+fn open_one(i: i64, ctx: *u8) {
+    let o = ctx as *Open
+    if o.failed.before(i) { return }
+    open_place(o, &o.places[i]) catch |e| { o.failed.note(i, e) }
+}
+// The blocks by the index, if this is one file, all of it hangs together, and there is something to share out.
+fn places_of(data: []u8, alloc: mem.Allocator) -> vec.Vec[Place] ! format.Err {
+    var out = vec.Vec.new[Place](alloc)
+    let b = index_of(data)
+    if b == null { return ok(out) }
+    errdefer out.free()
+    var (at, from, to) = (0, HEAD, 0)
+    let n = try number(b, &at)
+    loop _ in 0..n {
+        let packed = try number(b, &at)
+        let size = try number(b, &at)
+        if packed <= 0 || packed > data.len - from || size > (1 << 60) - to {
+            out.clear()
+            return ok(out)
+        }
+        out.push(Place { from, to: from + rounded(packed), at: to, size })
+        from += rounded(packed)
+        to += size
+    }
+    // Then the index comes at once. Where it does not there are more files, or something is wrong.
+    if from != b.ptr as i64 - data.ptr as i64 - 1 { out.clear() }
+    return ok(out)
+}
+
+/// The same as `decompress`, by many at once if `data` is one file in blocks, as `xz -T0` and `Settings.block` make them. Room
+/// for all is taken first, as the index says how much that is.
+up fn decompress_by(many: format.Many, data: []u8, most: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    let check = try head(data)
+    var places = try places_of(data, alloc)
+    defer places.free()
+    // SHA-256 is refused there.
+    if places.len < 2 || check == 10 { return decompress(data, most, alloc) }
+    let last = places.ptr[places.len - 1]
+    if last.at + last.size > most { return err(format.Err.TooLarge) }
+    var out = vec.Vec.new[u8](alloc)
+    errdefer out.free()
+    out.try_reserve(last.at + last.size) catch { return err(format.Err.NoMemory) }
+    var safe = side.Shared { of: alloc }
+    var o = Open { data, check, places: places.slice(), out: out.ptr, alloc: &safe }
+    many.each(places.len, open_one, &o as *u8)
+    try o.failed.or_ok()
+    out.len = last.at + last.size
+    return ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// A part at a time
+
+/// What a `Reader` is to do.
+up type Reading = {
+    /// How many bytes may come out in all.
+    most: i64 = 1 << 40,
+    /// The largest window it takes, which is how far back the data refers: twice that is the memory it needs. More is
+    /// `TooLarge`.
+    window: i64 = 64 << 20,
+    /// For files that have SHA-256 as their checksum, which are `Unsupported` without.
+    sha256: ?format.Sum = null,
+}
+
+// Where a reader is.
+type State = | Between | In | Index | Done
+
+/// Unpacks as it is read: an `io.Reader` over another. Takes 330 KB, and twice the window that the data has; 64 KB more with
+/// filters.
+up type Reader = {
+    from: stream.In,
+    how: Reading,
+    check: i64,
+    sum: Sum,
+    seen: Seen = Seen { },
+    state: State = State.Between,
+    // The block that is being read.
+    f: read.Flow,
+    b: Block = Block { },
+    long: i64 = 0,
+    begun: i64 = 0,
+    made: i64 = 0,
+    chain: filter.Chain,
+    // What went through the filters: up to `given` given out, up to `done` ready, and what waits for more.
+    hold: vec.Vec[u8],
+    given: i64 = 0,
+    done: i64 = 0,
+    left: i64,
+    failed: ?format.Err = null,
+    alloc: mem.Allocator,
+}
+
+/// Reads the first bytes of `from`: `NotThis` if they are not those of `.xz`.
+up fn Reader.new(from: io.Reader, how: Reading, alloc: mem.Allocator) -> Reader ! format.Err {
+    var input = stream.In.new(from, read.ROOM, alloc)
+    errdefer input.free()
+    loop input.rest().len < HEAD && !input.ended { try input.more() }
+    let check = try head(input.rest())
+    let sum = try Sum.new(check, how.sha256)
+    input.skip(HEAD)
+    let f = try read.Flow.two(4096, alloc)
+    let chain = filter.Chain.new(ALL[0..0], true)
+    return ok(Reader { from: input, how, check, sum, f, chain, hold: vec.Vec.new[u8](alloc), left: how.most, alloc })
+}
+up fn Reader.free(r: *Reader) {
+    r.from.free()
+    r.hold.free()
+    r.f.free()
+}
+
+fn Reader.begin(r: *Reader) -> void ! format.Err {
+    let first = try r.from.have(1)
+    if first[0] == 0 {
+        r.state = State.Index
+        return ok()
+    }
+    r.long = head_len(first[0])
+    r.b = try Block.of(try r.from.have(r.long))
+    r.from.skip(r.long)
+    if r.b.size > r.left { return err(format.Err.TooLarge) }
+    // What is known to be short needs no more.
+    var window = r.b.window
+    if r.b.size >= 0 && r.b.size < window { window = if r.b.size < 4096 { 4096 } else { r.b.size } }
+    if window > r.how.window { return err(format.Err.TooLarge) }
+    if r.f.w.keep >= window {
+        r.f.again()
+    } else {
+        let larger = try read.Flow.two(window, r.alloc)
+        r.f.free()
+        r.f = larger
+    }
+    r.chain = r.b.chain()
+    r.begun = 0
+    r.made = 0
+    r.state = State.In
+    return ok()
+}
+
+// Some more of the block, or its end.
+fn Reader.go_on(r: *Reader) -> void ! format.Err {
+    let f = &r.f
+    if !f.done {
+        let before = r.from.taken
+        try f.fill(&r.from)
+        r.begun += r.from.taken - before
+        if r.b.many == 0 { return ok() }
+        // What the filters left stays in front.
+        let rest = r.hold.len - r.done
+        if rest > 0 { mem.move_bytes(r.hold.ptr, ^r.hold.ptr[r.done], rest) }
+        r.hold.truncate(rest)
+        r.hold.extend(f.w.ready())
+        f.w.given = f.w.at
+        r.given = 0
+        r.done = r.chain.pass(r.hold.slice(), f.done)
+        return ok()
+    }
+    let (n, more) = (rounded(r.begun), check_len(r.check))
+    if (r.b.packed >= 0 && r.b.packed != r.begun) || (r.b.size >= 0 && r.b.size != r.made) { return err(format.Err.Corrupt) }
+    let b = try r.from.have(n - r.begun + more)
+    loop i in 0..n - r.begun { if b[i] != 0 { return err(format.Err.Corrupt) } }
+    var is: [32]u8 = [0; 32]
+    r.sum.finish(&is)
+    if (b[n - r.begun..] as str) != (is[0..more] as str) { return err(format.Err.Mismatch) }
+    r.from.skip(b.len)
+    r.seen.add(r.long + r.begun + more, r.made)
+    r.hold.clear()
+    r.given = 0
+    r.done = 0
+    r.state = State.Between
+    return ok()
+}
+
+// A byte of the index, which may be longer than any buffer.
+type Index = { from: *stream.In, sum: hash.Crc32, long: i64 = 0 }
+fn Index.byte(x: *Index) -> u8 ! format.Err {
+    let b = try x.from.have(1)
+    let c = b[0]
+    x.sum.update(b)
+    x.from.skip(1)
+    x.long += 1
+    return ok(c)
+}
+fn Index.number(i: *Index) -> i64 ! format.Err {
+    var b: [9]u8 = [0; 9]
+    var n = 0
+    loop {
+        b[n] = try i.byte()
+        n += 1
+        if b[n - 1] < 128 || n == 9 { break }
+    }
+    var at = 0
+    let x = number(b[0..n], &at) catch { return err(format.Err.Corrupt) }
+    return ok(x)
+}
+fn Reader.index(r: *Reader) -> void ! format.Err {
+    var x = Index { from: &r.from, sum: hash.Crc32.new() }
+    let _ = try x.byte()
+    let many = try x.number()
+    var told = Seen { }
+    loop _ in 0..many {
+        let packed = try x.number()
+        told.add(packed, try x.number())
+    }
+    if told != r.seen { return err(format.Err.Corrupt) }
+    loop x.long % 4 != 0 { if (try x.byte()) != 0 { return err(format.Err.Corrupt) } }
+    let b = try r.from.have(4 + HEAD)
+    if get32(b) != x.sum.finish() { return err(format.Err.Corrupt) }
+    try check_end(b[4..], x.long + 4, r.check)
+    r.from.skip(4 + HEAD)
+    r.seen = Seen { }
+    // Nothing, or another, with zeros between, four and four.
+    loop {
+        loop r.from.rest().len < 4 && !r.from.ended { try r.from.more() }
+        let four = r.from.rest()
+        if four.len == 0 {
+            r.state = State.Done
+            return ok()
+        }
+        if four.len < 4 { return err(format.Err.Corrupt) }
+        if get32(four) != 0 { break }
+        r.from.skip(4)
+    }
+    loop r.from.rest().len < HEAD && !r.from.ended { try r.from.more() }
+    r.check = head(r.from.rest()) catch |e| { return err(if e == format.Err.NotThis { format.Err.Corrupt } else { e }) }
+    r.sum = try Sum.new(r.check, r.how.sha256)
+    r.from.skip(HEAD)
+    r.state = State.Between
+    return ok()
+}
+
+fn Reader.next(r: *Reader, buf: []u8) -> i64 ! format.Err {
+    loop {
+        match r.state {
+            Done => { return ok(0) }
+            Between => { try r.begin() }
+            Index => { try r.index() }
+            In => {
+                var n = 0
+                if r.b.many > 0 {
+                    n = if r.done - r.given < buf.len { r.done - r.given } else { buf.len }
+                    mem.copy_bytes(buf.ptr, ^r.hold.ptr[r.given], n)
+                    r.given += n
+                } else {
+                    n = r.f.w.give(buf)
+                }
+                if n > 0 {
+                    r.sum.update(buf[0..n])
+                    r.made += n
+                    r.left -= n
+                    return if r.left < 0 { err(format.Err.TooLarge) } else { ok(n) }
+                }
+                try r.go_on()
+            }
+        }
+    }
+}
+/// The next bytes, as many as there are at once and `buf` has room for; 0 at the end, once every checksum was right. After a
+/// failure `why` has it.
+up fn Reader.read_some(r: *Reader, buf: []u8) -> i64 ! io.IoErr {
+    if r.failed != null { return err(io.IoErr.Failed) }
+    if buf.len == 0 { return ok(0) }
+    let n = r.next(buf) catch |e| {
+        r.failed = e
+        return err(io.IoErr.Failed)
+    }
+    return ok(n)
+}
+/// Why reading failed, `null` if it did not.
+up fn Reader.why(r: *Reader) -> ?format.Err { return r.failed }
+
+// ---------------------------------------------------------------------------
+// Writing
+
+/// How hard to try. The window, and with it the memory of whoever reads a part at a time, is 4 MB with `Fast`, 8 MB with
+/// `Usual` and 64 MB with the others.
+up let Fast: write.Effort = write.Fast
+up let Usual: write.Effort = write.Usual
+up let Small: write.Effort = write.Small
+up let Smallest: write.Effort = write.Smallest
+
+up type Settings = {
+    effort: write.Effort = Usual,
+    /// What is done to the bytes before, three filters at most: those of `base/filter`.
+    filters: []filter.Kind = ALL[0..0],
+    check: Check = Check.Crc64,
+    /// For `Check.Sha256`.
+    sha256: ?format.Sum = null,
+    /// Begins anew after so many bytes, 0 for never. It gets a little larger, and may be packed and read by many at once, or
+    /// read from the middle.
+    block: i64 = 0,
+    /// Packs the blocks side by side, to the same bytes, but not with SHA-256. Each
+    /// that is at it takes the memory that the effort does.
+    many: ?format.Many = null,
+    /// Which odds a byte has: `lc: 0, lp: 2` is better for numbers of four bytes. `lc` and `lp` are 4 together at most; its
+    /// window is not looked at.
+    shape: read.Shape = read.Shape { },
+}
+
+fn put32(out: *vec.Vec[u8], x: u32) { loop k in 0..4 { out.push((x >> (8 * k) as u32) as u8) } }
+fn put_number(out: *vec.Vec[u8], x: i64) {
+    var v = x
+    loop v >= 128 {
+        out.push((v | 128) as u8)
+        v >>= 7
+    }
+    out.push(v as u8)
+}
+// Zeros up to a multiple of 4 from `from` on.
+fn fill_up(out: *vec.Vec[u8], from: i64) { loop (out.len - from) % 4 != 0 { out.push(0) } }
+
+// What a writer has for one stream: the sizes of its blocks for the index, and its settings.
+type Made = { s: Settings, check: u8, sum: Sum, sizes: vec.Vec[i64] }
+fn Made.new(s: Settings, alloc: mem.Allocator) -> Made {
+    assert(s.shape.lc + s.shape.lp <= 4)
+    let check = match s.check {
+        None => 0
+        Crc32 => 1
+        Crc64 => 4
+        Sha256 => 10
+    }
+    let sum = Sum.new(check, s.sha256) catch { panic("SHA-256 has to be given in Settings.sha256") }
+    return Made { s, check: check as u8, sum, sizes: vec.Vec.new[i64](alloc) }
+}
+fn Made.put_head(m: *Made, out: *vec.Vec[u8]) {
+    out.extend(MAGIC[..])
+    let two = [0 as u8, m.check]
+    out.extend(two[..])
+    put32(out, hash.crc32(two[..]))
+}
+// The head of a block of `size` bytes, or -1 if that is not known.
+fn Made.put_block(m: *Made, out: *vec.Vec[u8], size: i64) {
+    let from = out.len
+    let kinds = m.s.filters
+    out.push(0)
+    out.push((kinds.len | (if size >= 0 { 0x80 } else { 0 })) as u8)
+    if size >= 0 { put_number(out, size) }
+    loop k in kinds {
+        put_number(out, k.number)
+        out.push((k.by > 0) as u8)
+        if k.by > 0 { out.push((k.by - 1) as u8) }
+    }
+    var window = 0
+    let least = if size >= 0 && size < m.s.effort.window { size } else { m.s.effort.window }
+    loop window < 40 && (2 | (window & 1)) << (window / 2 + 11) < least { window += 1 }
+    out.extend([0x21 as u8, 1, window as u8][..])
+    fill_up(out, from)
+    out.ptr[from] = ((out.len - from) / 4) as u8
+    put32(out, hash.crc32(out.slice()[from..]))
+}
+// The end of one that begins at `from`, or did so `before` bytes earlier.
+fn Made.end_block(m: *Made, out: *vec.Vec[u8], long: i64, size: i64) {
+    m.sizes.push(long + check_len(m.check as i64))
+    m.sizes.push(size)
+    loop _ in 0..rounded(long) - long { out.push(0) }
+    var is: [32]u8 = [0; 32]
+    m.sum.finish(&is)
+    out.extend(is[0..check_len(m.check as i64)])
+}
+fn Made.put_end(m: *Made, out: *vec.Vec[u8]) {
+    let from = out.len
+    out.push(0)
+    put_number(out, m.sizes.len / 2)
+    loop n in m.sizes.slice() { put_number(out, n) }
+    fill_up(out, from)
+    put32(out, hash.crc32(out.slice()[from..]))
+    let long = out.len - from
+    let at = out.len
+    put32(out, (long / 4 - 1) as u32)
+    out.extend([0 as u8, m.check][..])
+    let sum = hash.crc32(out.slice()[at..])
+    out.truncate(at)
+    put32(out, sum)
+    put32(out, (long / 4 - 1) as u32)
+    out.extend([0 as u8, m.check, 'Y' as u8, 'Z' as u8][..])
+}
+
+type Work = { data: []u8, s: Settings, block: i64, sizes: []i64 }
+// A block by itself, but for its sizes, which the index gets.
+fn work(i: i64, out: *vec.Vec[u8], ctx: *u8) {
+    let w = ctx as *Work
+    let alloc = out.alloc
+    var m = Made.new(w.s, alloc)
+    defer m.sizes.free()
+    let at = i * w.block
+    let n = if w.data.len - at > w.block { w.block } else { w.data.len - at }
+    var b = w.data[at..at + n]
+    m.sum.update(b)
+    var changed = vec.Vec.new[u8](alloc)
+    defer changed.free()
+    if w.s.filters.len > 0 {
+        changed.extend(b)
+        var c = filter.Chain.new(w.s.filters, false)
+        let _ = c.pass(changed.slice(), true)
+        b = changed.slice()
+    }
+    let from = out.len
+    m.put_block(out, n)
+    var t = write.Two { k: write.Packing.new(w.s.effort, w.s.shape, n, out.*, alloc) }
+    t.add(b, 0, n)
+    t.k.free()
+    out.* = t.k.out
+    out.push(0)
+    m.end_block(out, out.len - from, n)
+    w.sizes[2 * i] = m.sizes.ptr[0]
+    w.sizes[2 * i + 1] = m.sizes.ptr[1]
+}
+
+/// `data` packed.
+up fn compress(data: []u8, s: Settings, alloc: mem.Allocator) -> vec.Vec[u8] {
+    var m = Made.new(s, alloc)
+    defer m.sizes.free()
+    var out = vec.Vec.new[u8](alloc)
+    m.put_head(&out)
+    let block = if s.block > 0 { s.block } else { data.len }
+    let n = if data.len == 0 { 0 } else { (data.len - 1) / block + 1 }
+    m.sizes.reserve(2 * n)
+    m.sizes.len = 2 * n
+    var w = Work { data, s, block, sizes: m.sizes.slice() }
+    // Whoever has SHA-256 has it once.
+    side.join(if s.check == Check.Sha256 { null } else { s.many }, n, work, &w as *u8, &out)
+    m.put_end(&out)
+    return out
+}
+
+/// Packs what is written to it: an `io.Writer` to another. Holds twice the effort's window, and what it looks things up in: 9
+/// bytes for each of the window, or 1 MB with `Fast`.
+up type Writer = {
+    to: stream.Out,
+    m: Made,
+    f: write.Flow,
+    chain: filter.Chain,
+    // What waits for the filters.
+    hold: vec.Vec[u8],
+    // How many bytes the block has taken and sent, and whether there is one.
+    size: i64 = 0,
+    sent: i64 = 0,
+    begun: bool = false,
+    done: bool = false,
+}
+
+fn Writer.send(w: *Writer) {
+    let out = &w.f.t.k.out
+    w.to.send(out.slice())
+    w.sent += out.len
+    out.clear()
+}
+/// Packs to `to`. `finish` has to be called at the end; `free` in any case.
+up fn Writer.new(to: io.Writer, s: Settings, alloc: mem.Allocator) -> Writer {
+    var w = Writer {
+        to: stream.Out { to },
+        m: Made.new(s, alloc),
+        f: write.Flow.new(true, s.effort, s.shape, alloc),
+        chain: filter.Chain.new(s.filters, false),
+        hold: vec.Vec.new[u8](alloc),
+    }
+    w.m.put_head(&w.f.t.k.out)
+    w.send()
+    w.sent = 0
+    return w
+}
+fn Writer.pack(w: *Writer, b: []u8) {
+    var at = 0
+    loop at < b.len {
+        at += w.f.add(b[at..])
+        w.send()
+    }
+}
+fn Writer.end_block(w: *Writer) {
+    if !w.begun { return }
+    if w.hold.len > 0 {
+        let _ = w.chain.pass(w.hold.slice(), true)
+        w.pack(w.hold.slice())
+        w.hold.clear()
+    }
+    w.f.finish()
+    w.send()
+    w.m.end_block(&w.f.t.k.out, w.sent, w.size)
+    w.send()
+    w.begun = false
+}
+/// Takes all of `b`, and says how many bytes that was: 0 once writing to the other failed.
+up fn Writer.write_some(w: *Writer, b: []u8) -> i64 {
+    if w.done { return 0 }
+    let block = w.m.s.block
+    var at = 0
+    loop at < b.len && !w.to.failed {
+        if !w.begun {
+            w.begun = true
+            w.sent = 0
+            w.size = 0
+            w.f.again()
+            w.chain = filter.Chain.new(w.m.s.filters, false)
+            w.m.put_block(&w.f.t.k.out, -1)
+        }
+        // Pieces of 64 KB if they have to be changed, which is done in a copy.
+        var n = b.len - at
+        if w.m.s.filters.len > 0 && n > 65536 { n = 65536 }
+        if block > 0 && n > block - w.size { n = block - w.size }
+        let some = b[at..at + n]
+        w.m.sum.update(some)
+        if w.m.s.filters.len > 0 {
+            w.hold.extend(some)
+            let done = w.chain.pass(w.hold.slice(), false)
+            w.pack(w.hold.slice()[0..done])
+            mem.move_bytes(w.hold.ptr, ^w.hold.ptr[done], w.hold.len - done)
+            w.hold.truncate(w.hold.len - done)
+        } else {
+            w.pack(some)
+        }
+        at += n
+        w.size += n
+        if w.size == block { w.end_block() }
+    }
+    return if w.to.failed { 0 } else { b.len }
+}
+/// Writes the end. `Failed` if anything did not arrive.
+up fn Writer.finish(w: *Writer) -> void ! format.Err {
+    if !w.done {
+        w.end_block()
+        w.done = true
+        w.m.put_end(&w.f.t.k.out)
+        w.send()
+    }
+    return if w.to.failed { err(format.Err.Failed) } else { ok() }
+}
+/// Gives its memory back. Without `finish` before it, what was written is refused as `Truncated`.
+up fn Writer.free(w: *Writer) {
+    w.f.free()
+    w.hold.free()
+    w.m.sizes.free()
+}
+
+// ---------------------------------------------------------------------------
+// Held against liblzma and 7-Zip in `tests/measure/compress_files.py`, with every filter and every check.
+
+test use std.testing
+test use kit.compress.base.prove
+
+// A sum that the kit does not know: the bytes one over the other, 32 in a row.
+test type Folded = { at: i64 = 0, x: [32]u8 = [0; 32] }
+test fn Folded.update(f: *Folded, b: []u8) {
+    loop c in b {
+        f.x[f.at % 32] ^= c
+        f.at += 1
+    }
+}
+test fn Folded.finish(f: *Folded, out: []u8) {
+    mem.copy_bytes(out.ptr, ^f.x[0], 32)
+    f.* = Folded { }
+}
+
+// As `prove` wants it.
+test type Whole = { s: Settings }
+test fn Whole.compress(w: *Whole, data: []u8, alloc: mem.Allocator) -> vec.Vec[u8] { return compress(data, w.s, alloc) }
+test fn Whole.decompress(w: *Whole, data: []u8, most: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    return decompress_with(data, w.s.sha256, most, alloc)
+}
+test fn Whole.pack(w: *Whole, data: []u8, to: io.Writer, piece: i64, alloc: mem.Allocator) -> void ! format.Err {
+    var x = Writer.new(to, w.s, alloc)
+    defer x.free()
+    var at = 0
+    loop at < data.len {
+        let n = if data.len - at < piece { data.len - at } else { piece }
+        if x.write_some(data[at..at + n]) != n { return err(format.Err.Failed) }
+        at += n
+    }
+    return x.finish()
+}
+test fn Whole.unpack(w: *Whole, from: io.Reader, to: io.Writer, piece: i64, alloc: mem.Allocator) -> void ! format.Err {
+    var r = try Reader.new(from, Reading { sha256: w.s.sha256 }, alloc)
+    defer r.free()
+    return prove.pump(&r, to, piece, alloc)
+}
+
+test fn small() -> write.Effort {
+    var e = Fast
+    e.window = 1 << 16
+    return e
+}
+
+test "it is right whole and in parts" {
+    var w = Whole { s: Settings { effort: small(), filters: [filter.delta(4), filter.X86][..] } }
+    let wrong = prove.right(&w, prove.Promise { }, &testing.alloc)
+    if wrong != null { testing.outln(wrong.what) testing.outln(wrong.sample) }
+    assert(wrong == null)
+    let cut = prove.streams(&w, &w, &testing.alloc)
+    if cut != null { testing.outln(cut.what) testing.outln(cut.sample) }
+    assert(cut == null)
+}
+
+test "with blocks, every check, and several files in one" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    let data = prove.samples(100000, &arena)[2].data
+    var sum = Folded { }
+    var all = vec.Vec.new[u8](&arena)
+    var twice = vec.Vec.new[u8](&arena)
+    loop check in [Check.None, Check.Crc32, Check.Crc64, Check.Sha256][..] {
+        let s = Settings { effort: small(), check, sha256: &sum, block: 30000, filters: [filter.X86][..] }
+        let one = compress(data, s, &arena)
+        let long = size(one.slice())
+        assert(long != null && long == 100000)
+        var room = mem.alloc_bytes(&arena, 100000)[0..100000]
+        let n = decompress_into(one.slice(), room, &arena) catch |e| {
+            assert(check == Check.Sha256 && e == format.Err.Unsupported)
+            continue
+        }
+        assert(check != Check.Sha256 && n == data.len && (room as str) == (data as str))
+        // The same as it comes.
+        var to = prove.Sink { out: vec.Vec.new[u8](&arena) }
+        var w = Whole { s }
+        try w.pack(data, &to, 777, &arena)
+        assert((try decompress(to.out.slice(), data.len, &arena)).len == data.len)
+        all.extend(one.slice())
+        loop _ in 0..8 { all.push(0) }
+        twice.extend(data)
+        let back = try decompress(all.slice(), twice.len, &arena)
+        assert((back.slice() as str) == (twice.slice() as str))
+        var from = prove.Pieces { data: all.slice(), piece: 1000 }
+        var out = prove.Sink { out: vec.Vec.new[u8](&arena) }
+        try w.unpack(&from, &out, 5000, &arena)
+        assert((out.out.slice() as str) == (twice.slice() as str))
+    }
+    // Zeros that are not four and four are damage.
+    all.push(0)
+    var fails = 0
+    let _ = decompress(all.slice(), twice.len, &arena) catch |e| {
+        assert(e == format.Err.Corrupt)
+        fails += 1
+        vec.Vec.new[u8](&arena)
+    }
+    assert(fails == 1)
+}
+
+test fn says(x: vec.Vec[u8] ! format.Err, why: format.Err) -> bool {
+    var out = x catch |e| { return e == why }
+    out.free()
+    return false
+}
+test "many make the same bytes, and read what is in blocks" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    let a = &testing.alloc
+    let filters = [filter.X86]
+    loop k, some in prove.samples(200000, &arena)[..] {
+        var b = prove.Backwards { }
+        let s = Settings { effort: Fast, block: 60000, filters: filters[..] }
+        var alone = compress(some.data, s, a)
+        defer alone.free()
+        var with = s
+        with.many = &b
+        var side_by_side = compress(some.data, with, a)
+        defer side_by_side.free()
+        assert((alone.slice() as str) == (side_by_side.slice() as str))
+        assert(b.calls == 1)
+        var back = try decompress_by(&b, alone.slice(), some.data.len, a)
+        assert(b.calls == 2)
+        assert((back.slice() as str) == (some.data as str))
+        back.free()
+        // Two files, of which nobody sees the blocks of the first from the end.
+        var twice = vec.Vec.new[u8](a)
+        defer twice.free()
+        twice.extend(alone.slice())
+        twice.extend(alone.slice())
+        var both = try decompress_by(&b, twice.slice(), 2 * some.data.len, a)
+        assert(both.len == 2 * some.data.len)
+        both.free()
+        // Damage is found, whichever block it is in, and one byte too few is too few.
+        loop at in 0..40 {
+            let i = at * (alone.len - 1) / 39
+            alone.ptr[i] ^= 0x41
+            var x = decompress_by(&b, alone.slice(), some.data.len, a) catch {
+                alone.ptr[i] ^= 0x41
+                continue
+            }
+            x.free()
+            assert(false)
+        }
+        assert(says(decompress_by(&b, alone.slice(), some.data.len - 1, a), format.Err.TooLarge))
+    }
+}

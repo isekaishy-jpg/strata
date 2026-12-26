@@ -5,6 +5,7 @@
 use std.bits as words
 use std.bytes
 use std.console
+use std.iter
 use std.mem
 use std.num
 use std.win32
@@ -174,11 +175,10 @@ fn Input.held(self: *Input) -> ^u8 {
 ///     var space: [4096]u8 = [0; 4096]
 ///     var lines = io.Lines.new(&file, space[..])
 ///     loop {
-///         let line = lines.read_line(&arena)
+///         let line = try lines.read_line(&arena)
 ///         if line == null { break }
 ///         ...
 ///     }
-///     if lines.failure != null { ... }
 ///
 /// It reads ahead: what stands in `buf` between `start` and `end` was read and is not in a line yet.
 up type Lines = {
@@ -186,8 +186,8 @@ up type Lines = {
     buf: []u8,
     start: i64 = 0,
     end: i64 = 0,
-    /// Set when the reader failed, where `read_line` says null as it does at the end.
-    failure: ?IoErr = null,
+    /// Whether the reader has failed: every line asked for after that fails too.
+    failed: bool = false,
 }
 
 up fn Lines.new(inner: Reader, buf: []u8) -> Lines {
@@ -210,22 +210,22 @@ fn to_front[T](src: *T) -> i64 {
 
 // More of standard input into the buffer, after what is not read yet (moved to its front): false
 // at its end.
-fn Input.fill(self: *Input) -> bool {
+fn Input.fill(self: *Input) -> bool ! IoErr {
     let left = to_front(self)
     let got = self.read_raw(^INPUT[left], INPUT_SIZE - left)
     self.end += got
-    return got > 0
+    return ok(got > 0)
 }
 
-fn Lines.fill(self: *Lines) -> bool {
-    if self.failure != null { return false }
+fn Lines.fill(self: *Lines) -> bool ! IoErr {
+    if self.failed { return err(IoErr.Failed) }
     let left = to_front(self)
     let got = self.inner.read_some(self.buf[left..self.buf.len]) catch |e| {
-        self.failure = e
-        return false
+        self.failed = true
+        return err(e)
     }
     self.end += got
-    return got > 0
+    return ok(got > 0)
 }
 
 // `p`, holding `len` bytes of `cap` from `a`, with room for `more`: grown in place where it can
@@ -255,7 +255,7 @@ up fn read(buf: []u8) -> i64 {
     let input = &stdin
     // A character typed at a console may take more room than there is: it waits in the buffer.
     if input.start == input.end && buf.len < 4 && console.mode_of(win32.GetStdHandle(win32.STD_INPUT_HANDLE)) != null {
-        let _ = input.fill()
+        let _ = input.fill() catch { false }
     }
     if input.start < input.end {
         let n = if input.end - input.start < buf.len { input.end - input.start } else { buf.len }
@@ -311,14 +311,14 @@ up fn read_exact(n: i64, arena: mem.Allocator) -> ?[]u8 {
 
 // The next line of `src` without its `\n` or `\r\n`, from `arena` with a NUL after its end; null at
 // the end. A last line with no line end is a line all the same. `src` holds bytes from `start` to
-// `end` of `held()`, and `fill` gets more of them.
-fn line_of[T](src: *T, arena: mem.Allocator) -> ?str {
-    if src.start == src.end && !src.fill() { return null }
+// `end` of `held()`, and `fill` gets more of them. A line whose end could not be read is no line.
+fn line_of[T](src: *T, arena: mem.Allocator) -> ?str ! IoErr {
+    if src.start == src.end && !(try src.fill()) { return ok(null) }
     var cap: i64 = 1
     var buf = mem.alloc_bytes(arena, 1)
     var len: i64 = 0
     loop {
-        if src.start == src.end && !src.fill() { break }
+        if src.start == src.end && !(try src.fill()) { break }
         let held = src.held()[src.start..src.end]
         let stop = bytes.find_byte(held, '\n')
         let n = if stop == null { held.len } else { stop }
@@ -328,11 +328,10 @@ fn line_of[T](src: *T, arena: mem.Allocator) -> ?str {
         src.start += n
         if stop != null {
             src.start += 1
+            // Without a `\n` after it a `\r` is the text's own.
+            if len > 0 && buf[len - 1] == '\r' { len -= 1 }
             break
         }
-    }
-    if len > 0 && buf[len - 1] == '\r' {
-        len -= 1
     }
     buf[len] = 0
     // The line is known now: the room made ready for it and not used is given back (BUG 299),
@@ -340,33 +339,40 @@ fn line_of[T](src: *T, arena: mem.Allocator) -> ?str {
     if len + 1 < cap {
         let _ = arena.resize(buf, cap as u64, (len + 1) as u64, 8)
     }
-    return buf[0..len] as str
+    return ok(buf[0..len] as str)
 }
 
 /// The next line of standard input without its `\n` or `\r\n`, as text from `arena` with a NUL
 /// after its end; null at the end of input. A last line with no line end is a line all the same.
 up fn read_line(arena: mem.Allocator) -> ?str {
-    return line_of(&stdin, arena)
+    return line_of(&stdin, arena) catch { null }
 }
 
 /// The next line without its `\n` or `\r\n`, as text from `arena` with a NUL after its end; null
-/// at the end, or when the reader fails. A last line with no line end is a line all the same.
-up fn Lines.read_line(self: *Lines, arena: mem.Allocator) -> ?str {
+/// at the end. A last line with no line end is a line all the same; one whose end could not be read,
+/// the reader having failed, is not, and there are no more after it.
+up fn Lines.read_line(self: *Lines, arena: mem.Allocator) -> ?str ! IoErr {
     return line_of(self, arena)
 }
 
 /// A `Writer` over another, holding what is written in `buf` and passing it on when `buf` is full
 /// or when the program calls `flush`: what a program writes is written when it says, not behind
 /// its back. What is as long as the buffer or longer goes straight through, after what is held.
-/// What is held when the program stops is lost, so make one with a `flush` beside it:
+/// What is held when the program stops is lost, so `flush` before saying that it is written:
 ///
 ///     var space: [4096]u8 = [0; 4096]
-///     var out = io.Buffered.new(w, space[0..4096])
-///     defer out.flush()
+///     var out = io.Buffered.new(w, space[..])
+///     ...
+///     try out.flush()
+///
+/// Once something has not got through it takes no more, and every `flush` says so: what comes after a
+/// gap is not what was written. Make a new one to go on.
 up type Buffered = {
     inner: Writer,
     buf: []u8,
     len: i64,
+    /// Whether something it was given has not got through.
+    failed: bool = false,
 }
 
 /// A `Buffered` writing to `inner` through `buf`, which must outlive it.
@@ -374,40 +380,41 @@ up fn Buffered.new(inner: Writer, buf: []u8) -> Buffered {
     return Buffered { inner: inner, buf: buf, len: 0 }
 }
 
-// Pass `b` on to `w`, asking again while it takes some of it: how many bytes it took.
-fn pass_on(w: Writer, b: []u8) -> i64 {
+// Pass `b` on, asking again while the writer takes some of it: how many bytes it took. One that has
+// failed is full from then on, so that `write_some` need not ask where there is room.
+fn Buffered.pass_on(self: *Buffered, b: []u8) -> i64 {
     var done: i64 = 0
     loop done < b.len {
-        let n = w.write_some(b[done..b.len])
-        if n <= 0 { break }
+        let n = self.inner.write_some(b[done..b.len])
+        if n <= 0 {
+            self.failed = true
+            self.len = self.buf.len
+            break
+        }
         done += n
     }
     return done
 }
 
-/// Pass on what is held, if anything, asking again while the writer takes some of it. What it
-/// will not take stays held, at the start of `buf`: `len` is 0 when all of it was passed on.
-up fn Buffered.flush(self: *Buffered) {
-    let done = pass_on(self.inner, self.buf[0..self.len])
-    self.len -= done
-    if self.len > 0 && done > 0 { mem.move_bytes(self.buf.ptr, ^self.buf[done], self.len) }
+/// Pass on what is held, if anything, asking again while the writer takes some of it. It fails when
+/// anything this was ever given has not got through, and the writer keeps why.
+up fn Buffered.flush(self: *Buffered) -> void ! IoErr {
+    if !self.failed { self.pass_on(self.buf[0..self.len]) }
+    if self.failed { return err(IoErr.Failed) }
+    self.len = 0
+    return ok()
 }
 
-/// Hold `b`, passing on what is held where there is no room: how many of its bytes were taken,
-/// fewer only when the writer would not take what was passed on.
+/// Hold `b`, passing on what is held where there is no room: how many of its bytes were taken, all of
+/// them unless something has not got through.
 up fn Buffered.write_some(self: *Buffered, b: []u8) -> i64 {
-    var n = b.len
-    if self.len + n > self.buf.len {
-        self.flush()
-        if self.len == 0 && n >= self.buf.len {
-            return pass_on(self.inner, b)
-        }
-        let room = self.buf.len - self.len
-        if n > room { n = room }
+    if self.len + b.len > self.buf.len {
+        self.flush() catch { return 0 }
+        if b.len >= self.buf.len { return self.pass_on(b) }
     }
-    mem.copy_bytes(^self.buf[self.len], b.ptr, n)
-    self.len += n
-    return n
+    mem.copy_bytes(^self.buf[self.len], b.ptr, b.len)
+    self.len += b.len
+    return b.len
 }
 
 up fn Buffered.write_str(self: *Buffered, s: str) -> i64 {
@@ -538,12 +545,10 @@ fn exact_mul(b: *Exact, m: u64) {
 // Divide by `d`, giving what is left over.
 fn exact_div(b: *Exact, d: u64) -> u64 {
     var rem: u64 = 0
-    var i = b.len - 1
-    loop i >= 0 {
+    loop i in iter.down(b.len, 0) {
         let v = (rem << 32) | b.limbs[i]
         b.limbs[i] = v / d
         rem = v % d
-        i -= 1
     }
     loop b.len > 1 && b.limbs[b.len - 1] == 0 {
         b.len -= 1
@@ -734,8 +739,8 @@ test "buffered output is passed on when full or flushed, and not before" {
     assert(t.writes == 3 && t.len == 19)
     write_i64(&out, -42)
     assert(t.len == 19)
-    out.flush()
-    out.flush()
+    try out.flush()
+    try out.flush()
     assert(t.writes == 4 && t.len == 22)
     let want = "abcdefgh!0123456789-42"
     loop i in 0..want.len { assert(t.text[i] == want[i]) }
@@ -753,28 +758,127 @@ test fn Slow.write_some(self: *Slow, b: []u8) -> i64 {
     return n
 }
 
-test "bug393 buffered output is asked for again until it is taken, and what is not taken stays held" {
+test fn fails(out: *Buffered) -> bool {
+    out.flush() catch { return true }
+    return false
+}
+
+test "bug393 buffered output is asked for again until it is taken, and after a failure takes no more" {
     var slow = Slow { text: [0; 32], room: 32 }
     var space: [8]u8 = [0; 8]
     var out = Buffered.new(&slow, space[..])
     assert(out.write_str("abcdefg") == 7)
-    out.flush()
+    try out.flush()
     assert(out.len == 0 && slow.text[0..slow.len] as str == "abcdefg")
     // Longer than the buffer: straight through, all of it.
     assert(out.write_str("0123456789") == 10 && slow.text[7..slow.len] as str == "0123456789")
 
-    // No more is taken: a flush passes on what it can and keeps the rest, in order.
+    // No more is taken: the flush says so, and nothing goes after the gap, there being room or not.
     slow = Slow { text: [0; 32], room: 5 }
     assert(out.write_str("abcdefg") == 7)
-    out.flush()
-    assert(out.len == 2 && slow.text[0..slow.len] as str == "abcde")
-    // What there is room for is held; the rest is not said to be written.
-    assert(out.write_str("0123456789") == 6 && out.len == 8)
+    assert(fails(&out) && slow.text[0..slow.len] as str == "abcde")
     slow.room = 27
-    out.flush()
-    assert(out.len == 0 && slow.text[0..slow.len] as str == "abcdefg012345")
+    assert(out.write_str("x") == 0 && out.write_str("0123456789") == 0 && fails(&out) && slow.len == 5)
+    // What is longer than the buffer goes past it, and is not forgotten for that.
     slow = Slow { text: [0; 32], room: 4 }
-    assert(out.write_str("0123456789") == 4)
+    var past = Buffered.new(&slow, space[..])
+    assert(past.write_str("0123456789") == 4 && past.write_str("") == 0 && past.write_str("x") == 0 && fails(&past))
+}
+
+// `text` written in pieces of `piece` through a buffer of `size` to a writer with room for `room`:
+// what the flush says is whether all of it got there, and what got there is how it begins.
+test "a buffered writer says of every byte whether it got through" {
+    let text = "0123456789abcdefghijk"
+    var space: [24]u8 = [0; 24]
+    loop size in 0..24 {
+        loop piece in 1..22 {
+            loop room in 0..24 {
+                var slow = Slow { text: [0; 32], room: room }
+                var out = Buffered.new(&slow, space[0..size])
+                var at: i64 = 0
+                loop at < text.len {
+                    let end = if at + piece < text.len { at + piece } else { text.len }
+                    let _ = out.write_str(text[at..end])
+                    at = end
+                }
+                assert(fails(&out) == (room < text.len) && fails(&out) == (room < text.len))
+                let got = if room < text.len { room } else { text.len }
+                assert(slow.len == got && slow.text[0..got] as str == text[0..got])
+            }
+        }
+    }
+}
+
+// Gives `text` a few bytes at a time, and fails when it has given `until` of them.
+test type Torn = { text: str, at: i64 = 0, most: i64, until: i64 }
+
+test fn Torn.read_some(self: *Torn, buf: []u8) -> i64 ! IoErr {
+    if self.at >= self.until { return err(IoErr.Failed) }
+    var n = if buf.len < self.most { buf.len } else { self.most }
+    if n > self.text.len - self.at { n = self.text.len - self.at }
+    if n > self.until - self.at { n = self.until - self.at }
+    mem.copy_bytes(buf.ptr, ^self.text[self.at], n)
+    self.at += n
+    return ok(n)
+}
+
+test "bug566: a carriage return with no line feed after it is the text's own" {
+    var a = mem.Arena.pages(1 << 16)
+    defer a.destroy()
+    let texts = ["a\r", "\r", "a\r\nb\r", "\r\n\r", "a\r\r\n", "a\rb"]
+    let wants = [["a\r", ""], ["\r", ""], ["a", "b\r"], ["", "\r"], ["a\r", ""], ["a\rb", ""]]
+    let counts = [1, 1, 2, 2, 1, 1]
+    var space: [4]u8 = [0; 4]
+    loop k, text in texts[..] {
+        loop most in 1..5 {
+            a.reset()
+            var r = Torn { text: text, most: most, until: 100 }
+            var from = Lines.new(&r, space[..])
+            var n = 0
+            loop {
+                let line = try from.read_line(&a)
+                if line == null { break }
+                assert(line == wants[k][n])
+                n += 1
+            }
+            assert(n == counts[k])
+        }
+    }
+}
+
+test "a line whose end could not be read is not a line" {
+    var a = mem.Arena.pages(1 << 16)
+    defer a.destroy()
+    let text = "4096\n\r\nlast\nend"
+    let lines = ["4096", "", "last", "end"]
+    // Where each line's end is: the last has only the end of the text, which is not reached here.
+    let ends: [4]i64 = [5, 7, 12, 1000]
+    var space: [20]u8 = [0; 20]
+    loop size in 1..20 {
+        loop most in 1..5 {
+            loop until in 0..text.len + 2 {
+                a.reset()
+                var r = Torn { text: text, most: most, until: until }
+                var from = Lines.new(&r, space[0..size])
+                var got: i64 = 0
+                var failed = false
+                loop {
+                    let line = from.read_line(&a) catch { failed = true  null }
+                    if line == null { break }
+                    assert(line == lines[got])
+                    got += 1
+                }
+                var whole: i64 = 0
+                loop end in ends[..] { if end <= until { whole += 1 } }
+                if until > text.len { whole = 4 }
+                assert(failed == (until <= text.len) && got == whole)
+                // It stays so.
+                var again = false
+                let more = from.read_line(&a) catch { again = true  null }
+                assert(more == null && again == failed)
+            }
+        }
+    }
 }
 
 test type Long = { text: [1600]u8, len: i64 }

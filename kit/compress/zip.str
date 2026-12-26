@@ -1,719 +1,1578 @@
-//! ZIP archives, as PKWARE's APPNOTE describes them.
+//! ZIP, what most people send files in, and what a program can keep its own in: one file, mapped, each part of it ready where
+//! it lies.
 //!
-//! - `open(data, alloc)` reads an archive through its central directory: each entry's name,
-//!   method, CRC-32, sizes and where its data is. ZIP64's records are read for archives and
-//!   entries past 4 GiB, and names flagged as UTF-8 are UTF-8 (others are taken as written).
-//! - `Archive.read(entry, alloc)` gives an entry's bytes, stored or deflated (`kit.compress.deflate`),
-//!   each checked to be the size its header says and against its CRC-32 (`std.hash`); an entry
-//!   whose data would run past the archive is refused before anything is read.
-//! - `Archive.extract(folder, alloc)` writes every entry under `folder`, refusing, before it writes
-//!   anything, a name that would leave it: one with `..` as a part, a drive, or a leading `/` or `\`.
-//! - `Writer` makes an archive in memory: `add` a file, stored or deflated (whichever is smaller),
-//!   or `add_dir` a folder, then `finish`. ZIP64 is written where it is needed, or always with
-//!   `zip64 = true`; names not in ASCII are flagged as UTF-8; every entry's time is 1980-01-01, so
-//!   an archive made twice from the same files is the same bytes.
+//!     var view = try mmap.open("mod.zip")
+//!     var a = try zip.open(view.bytes(), files.Reading { }, alloc)
+//!     defer a.free()
+//!     loop e in a.entries() { fmt.println("{} {}", e.name, e.size) }
+//!     let e = a.find("mod.toml")                                 // a ?files.Entry
+//!     if e != null { let text = try a.read(e, alloc) }
+//!     let done = try a.extract("mods/new", files.How { }, alloc)
+//!
+//!     var w = zip.Writer.new(&file, alloc)                       // any io.Writer; a std.buf.ByteBuf for memory
+//!     defer w.free()
+//!     w.add("readme.txt", bytes, zip.File { })
+//!     var small = zip.Zstd { effort: zstd.Small }                // fewer programs can read it
+//!     w.add("level.bin", level, zip.File { with: &small })
+//!     w.add("sky.dds", sky, zip.File { with: &zip.STORED, align: 256 })   // `a.view` gives it without a copy
+//!     try w.finish()
+//!
+//! One with a password has to be told it, and what it takes to use it, which another kit has:
+//!
+//!     var tools = locks.Tools { }                                // kit.crypto.locks
+//!     w.lock = format.Lock { password: "...", with: &tools }     // to read, `lock` in `files.Reading`
+//!
+//! An archive says each name and size twice, beside the data and in the list at its end, and programs that look at one are
+//! fooled by the other. Here one where they differ is `Corrupt`, as is one with two of the same name, or with entries that lie
+//! over one another. PKWARE's APPNOTE describes the format; the parts for more than 4 GB, or 65,535 entries, are read and
+//! written.
 
 use std.bin
-use std.fs
+use std.date
 use std.hash
+use std.io
 use std.mem
+use std.rand
+use std.sort
+use std.utf8
 use std.vec
+use kit.compress.base.files
+use kit.compress.base.filter
+use kit.compress.base.lock
+use kit.compress.base.side
+use kit.compress.base.stream
+use kit.compress.bzip2
 use kit.compress.deflate
-test use std.testing
+use kit.compress.format
+use kit.compress.lzma
+use kit.compress.base.lzma.read
+use kit.compress.base.lzma.write
+use kit.compress.ppmd
+use kit.compress.xz
+use kit.compress.zstd
 
-/// Why an archive or an entry could not be read or written.
-up type ZipErr =
-    | NotZip = "this is not a ZIP archive: it has no end of central directory record"
-    | Truncated = "a record or an entry's data runs past the end of the archive"
-    | BadRecord = "a record does not start with its signature"
-    | Unsupported = "the entry is encrypted, or packed by a method other than stored or deflate"
-    | BadData = "the entry's deflated data does not inflate"
-    | BadSize = "the entry is not the size its header says"
-    | BadCrc = "the entry's CRC-32 is not the one its header says"
-    | UnsafeName = "an entry's name would leave the folder it is extracted into"
-    | WriteFailed = "a file or folder could not be written"
+let LOCAL: u32 = 0x04034b50
+let CENTRAL: u32 = 0x02014b50
+let AFTER: u32 = 0x08074b50
+let END: u32 = 0x06054b50
+let END64: u32 = 0x06064b50
+let WHERE64: u32 = 0x07064b50
+// Stands for a number that has its place in the part for large ones.
+let LARGE: i64 = 0xffffffff
 
-/// An entry of an archive, as its central directory gives it.
-up type Entry = {
-    name: str,
-    method: u16,
-    flags: u16,
-    crc: u32,
-    packed: u64,
-    size: u64,
-    offset: u64,
-    is_dir: bool,
+fn two(p: ^u8) -> i64 { return (p as ^u16)[0] as i64 }
+fn four(p: ^u8) -> i64 { return (p as ^u32)[0] as i64 }
+fn eight(p: ^u8) -> i64 { return (p as ^i64)[0] }
+
+// ---------------------------------------------------------------------------
+// How an entry is unpacked
+
+/// A way to unpack an entry, by the number that ZIP has for it.
+up type Method = {
+    number: i64,
+    /// All of it, `size` bytes at most.
+    whole: fn([]u8, i64, mem.Allocator) -> vec.Vec[u8] ! format.Err,
+    /// A part at a time. `free` of what it gives frees all of it.
+    reader: fn([]u8, i64, mem.Allocator) -> format.Reader ! format.Err,
 }
 
-/// An archive read: its bytes, which must outlive it, and its entries.
+fn stored_whole(data: []u8, size: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    var out = vec.Vec.new[u8](alloc)
+    out.try_reserve(data.len) catch { return err(format.Err.NoMemory) }
+    out.extend(data)
+    return ok(out)
+}
+type AsIs = { from: stream.Bytes, alloc: mem.Allocator }
+fn AsIs.read_some(r: *AsIs, buf: []u8) -> i64 ! io.IoErr { return r.from.read_some(buf) }
+fn AsIs.why(r: *AsIs) -> ?format.Err { return null }
+fn AsIs.free(r: *AsIs) { mem.destroy(r.alloc, r) }
+fn stored_reader(data: []u8, size: i64, alloc: mem.Allocator) -> format.Reader ! format.Err {
+    let r = mem.create[AsIs](alloc)
+    r.* = AsIs { from: stream.Bytes { data }, alloc }
+    return ok(r)
+}
+
+fn inflate[LONG: bool](data: []u8, size: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    var out = vec.Vec.new[u8](alloc)
+    errdefer out.free()
+    // What it says is believed as far as it is possible.
+    let room = if size / 1032 <= data.len { size } else { 0 }
+    out.try_reserve(room + 600) catch { return err(format.Err.NoMemory) }
+    let _ = if LONG { try deflate.append64(data, &out, 0, size) } else { try deflate.append(data, &out, 0, size) }
+    return ok(out)
+}
+// A reader over bytes in memory, and all that has to stay where it is while it reads.
+type Over[R] = { from: stream.Bytes, r: R, alloc: mem.Allocator }
+fn Over.read_some[R](o: *Over[R], buf: []u8) -> i64 ! io.IoErr { return o.r.read_some(buf) }
+fn Over.why[R](o: *Over[R]) -> ?format.Err { return o.r.why() }
+fn Over.free[R](o: *Over[R]) {
+    o.r.free()
+    mem.destroy(o.alloc, o)
+}
+fn over[R](data: []u8, alloc: mem.Allocator) -> *Over[R] {
+    let o = mem.create[Over[R]](alloc)
+    o.alloc = alloc
+    o.from = stream.Bytes { data }
+    return o
+}
+fn inflate_reader[LONG: bool](data: []u8, size: i64, alloc: mem.Allocator) -> format.Reader ! format.Err {
+    let r = over[deflate.Reader](data, alloc)
+    errdefer mem.destroy(alloc, r)
+    r.r = try deflate.Reader.new(&r.from, deflate.Reading { most: size, form: if LONG { deflate.Long } else { deflate.Plain } }, alloc)
+    return ok(r)
+}
+
+fn zstd_whole(data: []u8, size: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err { return zstd.decompress(data, size, alloc) }
+fn zstd_reader(data: []u8, size: i64, alloc: mem.Allocator) -> format.Reader ! format.Err {
+    let r = over[zstd.Reader](data, alloc)
+    errdefer mem.destroy(alloc, r)
+    // A window larger than all there is would be for nothing.
+    r.r = try zstd.Reader.new(&r.from, zstd.Reading { most: size, window: 128 << 20 }, alloc)
+    return ok(r)
+}
+
+// LZMA has the version of its maker's program in front, and what a reader has to know.
+fn lzma_shape(data: []u8) -> read.Shape ! format.Err {
+    if data.len < 9 { return err(format.Err.Truncated) }
+    let s = read.Shape.of(data[4], four(^data.ptr[5]))
+    return if s == null || two(^data.ptr[2]) != 5 { err(format.Err.Unsupported) } else { ok(s) }
+}
+fn lzma_whole(data: []u8, size: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    let shape = try lzma_shape(data)
+    var out = vec.Vec.new[u8](alloc)
+    errdefer out.free()
+    let _ = try read.one_onto(&out, data[9..], shape, size, size)
+    return ok(out)
+}
+fn lzma_reader(data: []u8, size: i64, alloc: mem.Allocator) -> format.Reader ! format.Err {
+    let shape = try lzma_shape(data)
+    let r = over[lzma.Reader](data[9..], alloc)
+    errdefer mem.destroy(alloc, r)
+    r.r = try lzma.Reader.bare(&r.from, shape, size, lzma.Reading { most: size, window: 1 << 30 }, alloc)
+    return ok(r)
+}
+
+fn xz_whole(data: []u8, size: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err { return xz.decompress(data, size, alloc) }
+fn xz_reader(data: []u8, size: i64, alloc: mem.Allocator) -> format.Reader ! format.Err {
+    let r = over[xz.Reader](data, alloc)
+    errdefer mem.destroy(alloc, r)
+    r.r = try xz.Reader.new(&r.from, xz.Reading { most: size, window: 1 << 30 }, alloc)
+    return ok(r)
+}
+
+fn bzip2_whole(data: []u8, size: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err { return bzip2.decompress(data, size, alloc) }
+fn bzip2_reader(data: []u8, size: i64, alloc: mem.Allocator) -> format.Reader ! format.Err {
+    let r = over[bzip2.Reader](data, alloc)
+    errdefer mem.destroy(alloc, r)
+    r.r = try bzip2.Reader.new(&r.from, bzip2.Reading { most: size }, alloc)
+    return ok(r)
+}
+
+// PPMd has its settings in two bytes.
+fn ppmd_over(data: []u8, size: i64, alloc: mem.Allocator) -> *Over[ppmd.Reader] ! format.Err {
+    if data.len < 2 { return err(format.Err.Truncated) }
+    let v = two(data.ptr)
+    if v >> 12 > 1 || (v & 15) == 0 { return err(format.Err.Unsupported) }
+    let s = ppmd.Settings { order: (v & 15) + 1, memory: ((v >> 4) & 255) + 1, cuts: v >> 12 == 1 }
+    let r = over[ppmd.Reader](data[2..], alloc)
+    errdefer mem.destroy(alloc, r)
+    r.r = try ppmd.Reader.bare(&r.from, s, size, ppmd.Reading { most: size }, alloc)
+    return ok(r)
+}
+fn ppmd_whole(data: []u8, size: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    let r = try ppmd_over(data, size, alloc)
+    defer r.free()
+    return r.r.rest(alloc)
+}
+fn ppmd_reader(data: []u8, size: i64, alloc: mem.Allocator) -> format.Reader ! format.Err {
+    let r = try ppmd_over(data, size, alloc)
+    return ok(r)
+}
+
+/// What nearly every archive has: stored, deflated, and Deflate64, which Windows' Explorer writes from 2 GB on.
+up let Usual: [3]Method = [
+    Method { number: 0, whole: stored_whole, reader: stored_reader }, Method { number: 8, whole: inflate[false], reader: inflate_reader[false] },
+    Method { number: 9, whole: inflate[true], reader: inflate_reader[true] },
+]
+/// All that the kit can unpack: `a.of = zip.Every[..]` after `open`.
+up let Every: [8]Method = [
+    Usual[0], Usual[1], Usual[2], Method { number: 12, whole: bzip2_whole, reader: bzip2_reader },
+    Method { number: 14, whole: lzma_whole, reader: lzma_reader }, Method { number: 93, whole: zstd_whole, reader: zstd_reader },
+    Method { number: 95, whole: xz_whole, reader: xz_reader }, Method { number: 98, whole: ppmd_whole, reader: ppmd_reader },
+]
+
+// ---------------------------------------------------------------------------
+// Reading
+
+// How an entry is locked: not at all, as in 1990, or as WinZip does since 2003 with a key of 128, 192 or 256 bits.
+let OPEN: i64 = 0
+let OLD: i64 = 1
+let AES: i64 = 1
+
+// What only a ZIP has of an entry. `lock` is one of those, `AES` with 1 to 3 added; `summed` if its checksum is there.
+type Own = { method: u16, flags: u16, crc: u32, from: i64, line: i64, lock: u8 = 0, summed: bool = true }
+
+/// An archive that lies in memory, or is a mapped file.
 up type Archive = {
     data: []u8,
-    entries: vec.Vec[Entry],
+    /// The ways to unpack that it knows, `Usual` if none are given; an entry packed in another is `Unsupported`.
+    of: ?[]Method = null,
+    /// For entries that are `locked`, from `files.Reading`, and may be set to try another; without it, or with another
+    /// password, they are `Locked`. All of one is held in memory while it is read, and looked at for changes before any of it
+    /// is unpacked, where WinZip's way was taken.
+    lock: ?format.Lock = null,
+    all: vec.Vec[files.Entry],
+    own: vec.Vec[Own],
+    index: files.Index,
+    // Names that had to be changed, and where links lead.
+    texts: mem.Arena,
+    // Where the list of all begins, and what every place in it is short by: the length of what stands before the archive.
+    list: i64 = 0,
+    before: i64 = 0,
+    alloc: mem.Allocator,
 }
 
 up fn Archive.free(a: *Archive) {
-    a.entries.free()
+    a.all.free()
+    a.own.free()
+    a.index.free()
+    a.texts.destroy()
 }
 
-// ------------------------------------------------------------------ reading
-
-let SIG_LOCAL: u64 = 0x04034B50
-
-let SIG_CENTRAL: u64 = 0x02014B50
-
-let SIG_END: u64 = 0x06054B50
-
-let SIG_END64: u64 = 0x06064B50
-
-let SIG_LOCATOR: u64 = 0x07064B50
-
-let SMALL: u64 = 0xFFFFFFFF
-
-fn le16(d: []u8, at: i64) -> u64 {
-    return d[at] as u64 | d[at + 1] as u64 << 8
+/// All that is in it, in the order of its list. A folder has an entry of its own only if whoever made it put one in.
+up fn Archive.entries(a: *Archive) -> []files.Entry { return a.all.slice() }
+/// The entry of that name, with `/` between folders.
+up fn Archive.find(a: *Archive, name: str) -> ?files.Entry {
+    let i = a.index.find(a.all.slice(), name)
+    if i == null { return null }
+    return a.all.ptr[i]
 }
+/// The number of the way it is packed: 0 stored, 8 deflate, 93 Zstandard and so on.
+up fn Archive.method(a: *Archive, e: files.Entry) -> i64 { return a.own.ptr[e.at].method as i64 }
 
-fn le32(d: []u8, at: i64) -> u64 {
-    return le16(d, at) | le16(d, at + 2) << 16
-}
-
-fn le64(d: []u8, at: i64) -> u64 {
-    return le32(d, at) | le32(d, at + 4) << 32
-}
-
-// Whether `n` bytes from `at` are inside `d`.
-fn within(d: []u8, at: u64, n: u64) -> bool {
-    return at <= d.len as u64 && n <= d.len as u64 - at
-}
-
-/// The archive in `data`, its entries from `alloc`; `data` must outlive it.
-up fn open(data: []u8, alloc: mem.Allocator) -> Archive ! ZipErr {
-    if data.len < 22 {
-        return err(ZipErr.NotZip)
-    }
-    // The end record, found from the end: a comment of up to 65535 bytes may follow it.
-    var e: i64 = data.len - 22
-    let lowest = if e > 65535 { e - 65535 } else { 0 }
-    loop e > lowest && le32(data, e) != SIG_END {
-        e -= 1
-    }
-    if le32(data, e) != SIG_END {
-        return err(ZipErr.NotZip)
-    }
-    var count = le16(data, e + 10)
-    var cd_size = le32(data, e + 12)
-    var cd_at = le32(data, e + 16)
-    if count == 0xFFFF || cd_size == SMALL || cd_at == SMALL {
-        // ZIP64: the locator just before the end record says where its own end record is.
-        if e < 20 || le32(data, e - 20) != SIG_LOCATOR {
-            return err(ZipErr.BadRecord)
-        }
-        let z = le64(data, e - 20 + 8)
-        if !within(data, z, 56) {
-            return err(ZipErr.Truncated)
-        }
-        let zi = z as i64
-        if le32(data, zi) != SIG_END64 {
-            return err(ZipErr.BadRecord)
-        }
-        count = le64(data, zi + 32)
-        cd_size = le64(data, zi + 40)
-        cd_at = le64(data, zi + 48)
-    }
-    if !within(data, cd_at, cd_size) {
-        return err(ZipErr.Truncated)
-    }
-    var entries = vec.Vec.new[Entry](alloc)
-    var at = cd_at as i64
-    var k: u64 = 0
-    loop k < count {
-        if !within(data, at as u64, 46) {
-            entries.free()
-            return err(ZipErr.Truncated)
-        }
-        if le32(data, at) != SIG_CENTRAL {
-            entries.free()
-            return err(ZipErr.BadRecord)
-        }
-        let nlen = le16(data, at + 28) as i64
-        let xlen = le16(data, at + 30) as i64
-        let clen = le16(data, at + 32) as i64
-        if !within(data, (at + 46) as u64, (nlen + xlen + clen) as u64) {
-            entries.free()
-            return err(ZipErr.Truncated)
-        }
-        var size = le32(data, at + 24)
-        var packed = le32(data, at + 20)
-        var offset = le32(data, at + 42)
-        // ZIP64's extra field holds, in this order, those of the three that did not fit.
-        var x = at + 46 + nlen
-        let xend = x + xlen
-        loop x + 4 <= xend {
-            let id = le16(data, x)
-            let n = le16(data, x + 2) as i64
-            if id == 1 {
-                var f = x + 4
-                if size == SMALL && f + 8 <= x + 4 + n {
-                    size = le64(data, f)
-                    f += 8
-                }
-                if packed == SMALL && f + 8 <= x + 4 + n {
-                    packed = le64(data, f)
-                    f += 8
-                }
-                if offset == SMALL && f + 8 <= x + 4 + n {
-                    offset = le64(data, f)
-                }
+// The sizes that did not fit stand in a part for them, in this order, and only those.
+type Sizes = { size: i64, packed: i64, from: i64 }
+fn Sizes.large(z: *Sizes, extra: []u8) -> void ! format.Err {
+    var i = 0
+    loop i + 4 <= extra.len {
+        let n = two(^extra.ptr[i + 2])
+        if n > extra.len - i - 4 { return err(format.Err.Corrupt) }
+        if two(^extra.ptr[i]) == 1 {
+            var at = i + 4
+            loop v in [&z.size, &z.packed, &z.from][..] {
+                if v.* != LARGE { continue }
+                if at + 8 > i + 4 + n { return err(format.Err.Corrupt) }
+                v.* = eight(^extra.ptr[at])
+                if v.* < 0 { return err(format.Err.Corrupt) }
+                at += 8
             }
-            x += 4 + n
+            return ok()
         }
-        let name: str = data.ptr[at + 46..at + 46 + nlen] as str
-        entries.push(Entry { name: name, method: le16(data, at + 10) as u16, flags: le16(data, at + 8) as u16, crc: le32(data, at + 16) as u32, packed: packed, size: size, offset: offset, is_dir: nlen > 0 && (name[nlen - 1] == '/' || name[nlen - 1] == '\\') })
-        at += 46 + nlen + xlen + clen
-        k += 1
-    }
-    return ok(Archive { data: data, entries: entries })
-}
-
-// Whether two names are the same, `/` and `\` alike: Windows PowerShell 5.1's `Compress-Archive`
-// writes `\`, where the APPNOTE has `/`.
-fn same_name(a: str, b: str) -> bool {
-    if a.len != b.len {
-        return false
-    }
-    loop i in 0..a.len {
-        let x = if a[i] == '\\' { '/' } else { a[i] }
-        let y = if b[i] == '\\' { '/' } else { b[i] }
-        if x != y {
-            return false
-        }
-    }
-    return true
-}
-
-/// The entry named `name`, if there is one; a name an archive wrote with `\` is found by `/` too.
-up fn Archive.find(a: *Archive, name: str) -> ?Entry {
-    loop i in 0..a.entries.len {
-        if same_name(a.entries.ptr[i].name, name) {
-            return a.entries.ptr[i]
-        }
-    }
-    return null
-}
-
-/// The bytes of entry `e`, from `alloc`.
-up fn Archive.read(a: *Archive, e: Entry, alloc: mem.Allocator) -> vec.Vec[u8] ! ZipErr {
-    if (e.flags & 1) != 0 {
-        return err(ZipErr.Unsupported)
-    }
-    if !within(a.data, e.offset, 30) {
-        return err(ZipErr.Truncated)
-    }
-    let at = e.offset as i64
-    if le32(a.data, at) != SIG_LOCAL {
-        return err(ZipErr.BadRecord)
-    }
-    let start = (at + 30 + le16(a.data, at + 26) as i64 + le16(a.data, at + 28) as i64) as u64
-    if !within(a.data, start, e.packed) {
-        return err(ZipErr.Truncated)
-    }
-    let packed: []u8 = a.data.ptr[start as i64..(start + e.packed) as i64]
-    var out = vec.Vec.new[u8](alloc)
-    if e.method == 0 {
-        out.reserve(packed.len)
-        loop i in 0..packed.len {
-            out.push(packed[i])
-        }
-    } else if e.method == 8 {
-        out = deflate.inflate(packed, alloc) catch |x| {
-            return err(ZipErr.BadData)
-        }
-    } else {
-        return err(ZipErr.Unsupported)
-    }
-    if out.len as u64 != e.size {
-        out.free()
-        return err(ZipErr.BadSize)
-    }
-    if hash.crc32(out.slice()) != e.crc {
-        out.free()
-        return err(ZipErr.BadCrc)
-    }
-    return ok(out)
-}
-
-// ------------------------------------------------------------------ extracting
-
-/// Whether an entry named `name` stays inside the folder it is extracted into: no `..` part, no
-/// drive or stream (`:`), and no leading `/` or `\`.
-up fn safe_name(name: str) -> bool {
-    if name.len == 0 || name[0] == '/' || name[0] == '\\' {
-        return false
-    }
-    var part: i64 = 0
-    loop i in 0..name.len + 1 {
-        let end = i == name.len || name[i] == '/' || name[i] == '\\'
-        if i < name.len && name[i] == ':' {
-            return false
-        }
-        if end {
-            if i - part == 2 && name[part] == '.' && name[part + 1] == '.' {
-                return false
-            }
-            part = i + 1
-        }
-    }
-    return true
-}
-
-// `folder\name`, its separators Windows', in `p`.
-fn place(p: *vec.Vec[u8], folder: str, name: str) {
-    p.clear()
-    loop i in 0..folder.len {
-        p.push(folder[i])
-    }
-    p.push('\\')
-    loop i in 0..name.len {
-        p.push(if name[i] == '/' { '\\' } else { name[i] })
-    }
-}
-
-/// Write every entry under `folder`, made where it is not there. Every name is checked first:
-/// if one would leave `folder`, nothing is written.
-up fn Archive.extract(a: *Archive, folder: str, alloc: mem.Allocator) -> void ! ZipErr {
-    loop i in 0..a.entries.len {
-        if !safe_name(a.entries.ptr[i].name) {
-            return err(ZipErr.UnsafeName)
-        }
-    }
-    var p = vec.Vec.new[u8](alloc)
-    defer p.free()
-    loop i in 0..a.entries.len {
-        let e = a.entries.ptr[i]
-        place(&p, folder, e.name)
-        var path: str = p.ptr[0..p.len] as str
-        if e.is_dir {
-            fs.mkdir_all(path[0..path.len - 1]) catch |x| {
-                return err(ZipErr.WriteFailed)
-            }
-            continue
-        }
-        // The folder it goes in.
-        var cut = path.len - 1
-        loop cut > 0 && path[cut] != '\\' {
-            cut -= 1
-        }
-        fs.mkdir_all(path[0..cut]) catch |x| {
-            return err(ZipErr.WriteFailed)
-        }
-        var bytes = try a.read(e, alloc)
-        defer bytes.free()
-        let _ = fs.write_file(path, bytes.ptr[0..bytes.len]) catch |x| {
-            return err(ZipErr.WriteFailed)
-        }
+        i += 4 + n
     }
     return ok()
 }
 
-// ------------------------------------------------------------------ writing
-
-/// An archive being made in memory: `add` and `add_dir`, then `finish`.
-up type Writer = {
-    body: bin.Writer,
-    central: bin.Writer,
-    count: u64 = 0,
-    alloc: mem.Allocator,
-    /// ZIP64's records for every entry and the end, not only where they are needed.
-    zip64: bool = false,
+// The checksum of a name, without the tables of `std.hash`: 8 KB that whoever only looks what there is would carry for it.
+fn sum_of(b: []u8) -> u32 {
+    var c: u32 = 0xffffffff
+    loop x in b {
+        c ^= x as u32
+        loop _ in 0..8 { c = (c >> 1) ^ (if (c & 1) != 0 { 0xedb88320 } else { 0 }) }
+    }
+    return ~c
 }
-
-up fn Writer.new(alloc: mem.Allocator) -> Writer {
-    return Writer { body: bin.Writer.new(alloc, 4096), central: bin.Writer.new(alloc, 1024), alloc: alloc }
-}
-
-up fn Writer.free(w: *Writer) {
-    w.body.free()
-    w.central.free()
-}
-
-fn is_ascii(s: str) -> bool {
-    loop i in 0..s.len {
-        if s[i] >= 0x80 {
-            return false
+// The time in UTC, where an archive has it, and a name in UTF-8 that a program put beside the old one.
+// And how it is locked: what that says of the method, 0 if nothing.
+type More = { time: ?date.DateTime, name: []u8 = "", method: i64 = 0, lock: i64 = 0, summed: bool = true }
+fn more_of(extra: []u8, name: []u8) -> More {
+    var m = More { time: null }
+    var i = 0
+    loop i + 4 <= extra.len {
+        let kind = two(^extra.ptr[i])
+        let n = two(^extra.ptr[i + 2])
+        let p = ^extra.ptr[i + 4]
+        i += 4 + n
+        if i > extra.len { break }
+        if kind == 0x5455 && n >= 5 && (p[0] & 1) != 0 {
+            m.time = date.from_unix_secs((^p[1] as ^i32)[0] as i64)
+        } else if kind == 10 && n >= 32 && two(^p[4]) == 1 && m.time == null {
+            m.time = date.from_unix_secs(eight(^p[8]) / 10000000 - 11644473600)
+        } else if kind == 0x7075 && n > 5 && p[0] == 1 && four(^p[1]) as u32 == sum_of(name) {
+            m.name = p[5..n]
+        } else if kind == 0x9901 && n >= 7 {
+            m.lock = AES + p[4] as i64
+            m.method = two(^p[5])
+            // In the second version the checksum is left out, for it tells something of what is in there.
+            m.summed = two(p) == 1
         }
     }
-    return true
+    return m
 }
 
-// One entry: its local header and data, and its central record.
-fn add_entry(w: *Writer, name: str, data: []u8, compress: bool, dir: bool) {
-    let crc = hash.crc32(data)
-    var packed = data
-    var method: u16 = 0
-    var deflated = vec.Vec.new[u8](w.alloc)
-    defer deflated.free()
-    if compress && data.len > 0 {
-        deflated.free()
-        deflated = deflate.deflate(data, 6, w.alloc)
-        if deflated.len < data.len {
-            packed = deflated.slice()
-            method = 8
+/// The archive in `data`, which has to stay where it is. What stands before it is passed over, as in a program that unpacks
+/// itself. `TooLarge` if it says that it has more than what `how` allows; nothing is unpacked yet.
+up fn open(data: []u8, how: files.Reading, alloc: mem.Allocator) -> Archive ! format.Err {
+    // The end is looked for from the end: a comment may follow it.
+    var end = data.len - 22
+    let first = if end > 65535 { end - 65535 } else { 0 }
+    loop end >= first && !(four(^data.ptr[end]) as u32 == END && two(^data.ptr[end + 20]) <= data.len - end - 22) { end -= 1 }
+    if end < first { return err(format.Err.NotThis) }
+    let p = ^data.ptr[end]
+    var many = two(^p[10])
+    var size = four(^p[12])
+    var from = four(^p[16])
+    if two(^p[4]) != two(^p[6]) || two(^p[8]) != many { return err(format.Err.Unsupported) }
+    var stop = end
+    if (many == 0xffff || size == LARGE || from == LARGE) && end >= 76 && four(^data.ptr[end - 20]) as u32 == WHERE64 {
+        // The part for large ones stands right before, if nothing is said of what else it may have.
+        stop = eight(^data.ptr[end - 12])
+        if stop < 0 || stop > end - 76 || four(^data.ptr[stop]) as u32 != END64 { stop = end - 76 }
+        let q = ^data.ptr[stop]
+        if four(q) as u32 != END64 { return err(format.Err.Corrupt) }
+        many = eight(^q[32])
+        size = eight(^q[40])
+        from = eight(^q[48])
+    }
+    if size < 0 || from < 0 || size > stop { return err(format.Err.Corrupt) }
+    // It ends where the end begins, so whatever it says less than that stands before the archive.
+    var before = 0
+    if from > stop - size || (size > 0 && four(^data.ptr[from]) as u32 != CENTRAL) || (size == 0 && from != stop) {
+        before = stop - size - from
+        if before < 0 { return err(format.Err.Corrupt) }
+    }
+    if many > how.entries { return err(format.Err.TooLarge) }
+    var a = Archive {
+        data,
+        all: vec.Vec.new[files.Entry](alloc),
+        own: vec.Vec.new[Own](alloc),
+        index: files.Index.new(alloc),
+        texts: mem.Arena.new(alloc),
+        list: from + before,
+        before,
+        lock: how.lock,
+        alloc,
+    }
+    errdefer a.free()
+    var i = from + before
+    let last = i + size
+    var bytes = 0
+    var passed = 0
+    loop i < last {
+        if last - i < 46 || four(^data.ptr[i]) as u32 != CENTRAL { return err(format.Err.Corrupt) }
+        let c = ^data.ptr[i]
+        let (names, extras, notes) = (two(^c[28]), two(^c[30]), two(^c[32]))
+        if names + extras + notes > last - i - 46 { return err(format.Err.Corrupt) }
+        let raw = c[46..46 + names]
+        let extra = c[46 + names..46 + names + extras]
+        let line = i
+        i += 46 + names + extras + notes
+        var z = Sizes { size: four(^c[24]), packed: four(^c[20]), from: four(^c[42]) }
+        try z.large(extra)
+        if !how.allow(a.all.len, bytes, z.size) { return err(format.Err.TooLarge) }
+        bytes += z.size
+        if z.from > a.list - before - 30 || z.packed > a.list - before - 30 - z.from { return err(format.Err.Corrupt) }
+        let more = more_of(extra, raw)
+        let flags = two(^c[8])
+        // Windows' own programs wrote `\` for years, though the format has `/`.
+        let name = files.name_of(if more.name.len > 0 { more.name } else { raw }, true, &a.texts)
+        if name == null || raw.len == 0 || ((flags & 0x800) != 0 && !utf8.is_valid(raw)) { return err(format.Err.Corrupt) }
+        let end_of = raw[raw.len - 1]
+        if name.len == 0 {
+            // `./` is the folder that all goes into.
+            passed += 1
+            continue
         }
+        // Programs of Unix keep there what a file is.
+        let unix = if c[5] == 3 { (four(^c[38]) >> 28) & 15 } else { 0 }
+        let kind = if end_of == '/' || end_of == '\\' {
+            files.Kind.Folder
+        } else if unix == 10 {
+            files.Kind.Link
+        } else if unix == 0 || unix == 8 {
+            files.Kind.File
+        } else if unix == 4 {
+            files.Kind.Folder
+        } else {
+            files.Kind.Other
+        }
+        let time = more.time
+        var own = Own { method: two(^c[10]) as u16, flags: flags as u16, crc: four(^c[16]) as u32, from: z.from + before, line }
+        if own.method == 99 {
+            if more.lock <= AES || more.lock > AES + 3 || (flags & 1) == 0 { return err(format.Err.Corrupt) }
+            own.method = more.method as u16
+            own.lock = more.lock as u8
+            own.summed = more.summed
+        } else if (flags & 1) != 0 {
+            own.lock = OLD as u8
+        }
+        a.own.push(own)
+        a.all.push(files.Entry {
+            name,
+            kind,
+            size: z.size,
+            packed: z.packed,
+            modified: if time != null { time } else { files.dos_time(two(^c[12]), two(^c[14])) },
+            locked: own.lock != 0,
+            at: a.all.len,
+        })
+        if a.index.add(a.all.slice()) != null { return err(format.Err.Corrupt) }
     }
-    let offset = w.body.len() as u64
-    let big = w.zip64 || data.len as u64 >= SMALL || packed.len as u64 >= SMALL || offset >= SMALL
-    let flags: u16 = if is_ascii(name) { 0 } else { 0x800 }
-    let version: u16 = if big { 45 } else { 20 }
-    // DOS date 1980-01-01, time 00:00: the same archive from the same files every time.
-    let time: u16 = 0
-    let date: u16 = 0x21
-    let b = &w.body
-    b.write_u32_le(SIG_LOCAL as u32)
-    b.write_u16_le(version)
-    b.write_u16_le(flags)
-    b.write_u16_le(method)
-    b.write_u16_le(time)
-    b.write_u16_le(date)
-    b.write_u32_le(crc)
-    b.write_u32_le(if big { SMALL as u32 } else { packed.len as u32 })
-    b.write_u32_le(if big { SMALL as u32 } else { data.len as u32 })
-    b.write_u16_le(name.len as u16)
-    b.write_u16_le(if big { 20 as u16 } else { 0 as u16 })
-    b.write_str(name)
-    if big {
-        b.write_u16_le(1)
-        b.write_u16_le(16)
-        b.write_u64_le(data.len as u64)
-        b.write_u64_le(packed.len as u64)
-    }
-    b.write_bytes(packed)
-    let c = &w.central
-    c.write_u32_le(SIG_CENTRAL as u32)
-    c.write_u16_le(version)
-    c.write_u16_le(version)
-    c.write_u16_le(flags)
-    c.write_u16_le(method)
-    c.write_u16_le(time)
-    c.write_u16_le(date)
-    c.write_u32_le(crc)
-    c.write_u32_le(if big { SMALL as u32 } else { packed.len as u32 })
-    c.write_u32_le(if big { SMALL as u32 } else { data.len as u32 })
-    c.write_u16_le(name.len as u16)
-    c.write_u16_le(if big { 28 as u16 } else { 0 as u16 })
-    c.write_u16_le(0)
-    c.write_u16_le(0)
-    c.write_u16_le(0)
-    c.write_u32_le(if dir { 0x10 as u32 } else { 0 as u32 })
-    c.write_u32_le(if big { SMALL as u32 } else { offset as u32 })
-    c.write_str(name)
-    if big {
-        c.write_u16_le(1)
-        c.write_u16_le(24)
-        c.write_u64_le(data.len as u64)
-        c.write_u64_le(packed.len as u64)
-        c.write_u64_le(offset)
-    }
-    w.count += 1
+    if ((a.all.len + passed) & 0xffff) != (many & 0xffff) { return err(format.Err.Corrupt) }
+    return ok(a)
 }
 
-/// Add a file named `name` holding `data`, deflated if `compress` and that is smaller.
-up fn Writer.add(w: *Writer, name: str, data: []u8, compress: bool) {
-    add_entry(w, name, data, compress, false)
+// Where an entry's data is, once what stands beside it was seen to say the same as the list.
+fn Archive.packed(a: *Archive, e: *files.Entry) -> []u8 ! format.Err {
+    let own = &a.own.ptr[e.at]
+    let h = ^a.data.ptr[own.from]
+    if four(h) as u32 != LOCAL { return err(format.Err.Corrupt) }
+    let (names, extras) = (two(^h[26]), two(^h[28]))
+    let from = own.from + 30 + names + extras
+    if from > a.list - e.packed { return err(format.Err.Corrupt) }
+    // PKWARE's own ways to lock.
+    if (own.flags & 0x2040) != 0 { return err(format.Err.Unsupported) }
+    if two(^h[8]) != (if own.lock as i64 > AES { 99 } else { own.method as i64 }) { return err(format.Err.Corrupt) }
+    let c = ^a.data.ptr[own.line]
+    if (h[30..30 + names] as str) != (c[46..46 + two(^c[28])] as str) { return err(format.Err.Corrupt) }
+    let extra = h[30 + names..30 + names + extras]
+    var z = Sizes { size: four(^h[22]), packed: four(^h[18]), from: 0 }
+    try z.large(extra)
+    // Whoever wrote it as it came knew the sizes and the checksum only behind it, and may have left them out here.
+    let later = (own.flags & 8) != 0
+    if (z.size != e.size && !(later && z.size == 0)) || (z.packed != e.packed && !(later && z.packed == 0)) { return err(format.Err.Corrupt) }
+    let crc = four(^h[14]) as u32
+    if crc != own.crc && !(later && crc == 0) { return err(format.Err.Corrupt) }
+    return ok(a.data[from..from + e.packed])
 }
 
-/// Add a folder, `name` ending in `/`.
-up fn Writer.add_dir(w: *Writer, name: str) {
-    add_entry(w, name, ^name[0..0], false, true)
-}
-
-/// The archive's bytes: the central directory and the end records written after the entries.
-/// They are the writer's, given back with `free`.
-up fn Writer.finish(w: *Writer) -> []u8 {
-    let cd_at = w.body.len() as u64
-    let cd_size = w.central.len() as u64
-    w.body.write_bytes(w.central.bytes())
-    let big = w.zip64 || w.count >= 0xFFFF || cd_at >= SMALL || cd_size >= SMALL
-    let b = &w.body
-    if big {
-        let z = b.len() as u64
-        b.write_u32_le(SIG_END64 as u32)
-        b.write_u64_le(44)
-        b.write_u16_le(45)
-        b.write_u16_le(45)
-        b.write_u32_le(0)
-        b.write_u32_le(0)
-        b.write_u64_le(w.count)
-        b.write_u64_le(w.count)
-        b.write_u64_le(cd_size)
-        b.write_u64_le(cd_at)
-        b.write_u32_le(SIG_LOCATOR as u32)
-        b.write_u32_le(0)
-        b.write_u64_le(z)
-        b.write_u32_le(1)
+fn sums() -> [256]u32 {
+    var t = [0 as u32; 256]
+    loop i in 0..256 {
+        var c = i as u32
+        loop _ in 0..8 { c = (c >> 1) ^ (if (c & 1) != 0 { 0xedb88320 } else { 0 }) }
+        t[i] = c
     }
-    b.write_u32_le(SIG_END as u32)
-    b.write_u16_le(0)
-    b.write_u16_le(0)
-    b.write_u16_le(if big { 0xFFFF as u16 } else { w.count as u16 })
-    b.write_u16_le(if big { 0xFFFF as u16 } else { w.count as u16 })
-    b.write_u32_le(if big { SMALL as u32 } else { cd_size as u32 })
-    b.write_u32_le(if big { SMALL as u32 } else { cd_at as u32 })
-    b.write_u16_le(0)
-    return b.bytes()
+    return t
 }
-
-// ------------------------------------------------------------------ Tests
-
-// Entry `name` of `a`, which must be there.
-test fn entry(a: *Archive, name: str) -> Entry {
-    let e = a.find(name)
-    if e == null {
-        panic("no such entry")
-    }
-    return e
+let SUMS: [256]u32 = sums()
+// The old lock: three numbers that change with every byte. Whoever knows a few bytes of what is in it has it open in minutes,
+// so it is read and never written.
+type Three = { a: u32 = 0x12345678, b: u32 = 0x23456789, c: u32 = 0x34567890 }
+fn Three.add(t: *Three, x: u8) {
+    t.a = (t.a >> 8) ^ SUMS[((t.a ^ x as u32) & 255) as i64]
+    t.b = (t.b +% (t.a & 255)) *% 134775813 +% 1
+    t.c = (t.c >> 8) ^ SUMS[((t.c ^ t.b >> 24) & 255) as i64]
 }
-
-// The bytes of entry `name` of `a`, which must be there and read.
-test fn text_of(a: *Archive, name: str) -> vec.Vec[u8] {
-    return a.read(entry(a, name), &testing.alloc) catch |x| {
-        panic(x.text())
+fn Three.run(t: *Three, data: []u8) {
+    loop i in 0..data.len {
+        let k = (t.c | 2) & 0xffff
+        data.ptr[i] ^= ((k *% (k ^ 1)) >> 8) as u8
+        t.add(data.ptr[i])
     }
 }
 
-test fn same(v: *vec.Vec[u8], want: str) -> bool {
-    let got: str = v.ptr[0..v.len] as str
-    return got == want
+// What stands around the bytes of one that WinZip's way locked: 8, 12 or 16 of salt, two to know a wrong password by, and ten
+// behind.
+fn salt_of(kind: i64) -> i64 { return 4 + 4 * (kind - AES) }
+// The three keys: for the bytes, for the sum over them, and the two that tell the password.
+fn keys(l: *format.Lock, kind: i64, salt: []u8, out: *[66]u8) -> format.Crypto ! format.Err {
+    let with = l.with
+    if with == null { return err(format.Err.Unsupported) }
+    lock.key_from(with, true, l.password, salt, 1000, out[0..4 * salt.len + 2])
+    return ok(with)
 }
 
-test fn made(zip64: bool) -> Writer {
-    var w = Writer.new(&testing.alloc)
-    w.zip64 = zip64
-    w.add("hello.txt", "hello, hello, hello, hello, hello, hello, hello, hello", true)
-    w.add("empty.txt", "", true)
-    w.add_dir("sub/")
-    w.add("sub/raw.bin", "\0\x01\x02\xFF", false)
-    w.add("héllo €.txt", "UTF-8", true)
+// The bytes of an entry: where they lie, or in memory of their own if it was locked.
+type Bytes = { there: []u8 = "", room: vec.Vec[u8], from: i64 = 0 }
+fn Bytes.free(x: *Bytes) { x.room.free() }
+fn Bytes.all(x: *Bytes) -> []u8 { return if x.room.len > 0 { x.room.slice()[x.from..x.room.len] } else { x.there } }
+fn Archive.open_one(a: *Archive, e: *files.Entry, alloc: mem.Allocator) -> Bytes ! format.Err {
+    let b = try a.packed(e)
+    var room = vec.Vec.new[u8](alloc)
+    let own = &a.own.ptr[e.at]
+    let kind = own.lock as i64
+    let given = a.lock
+    if kind == OPEN { return ok(Bytes { there: b, room }) }
+    if given == null { return err(format.Err.Locked) }
+    var l = given
+    errdefer room.free()
+    room.try_reserve(b.len) catch { return err(format.Err.NoMemory) }
+    if kind == OLD {
+        if b.len < 12 { return err(format.Err.Corrupt) }
+        room.extend(b)
+        var t = Three { }
+        loop x in ^l.password[..] { t.add(x) }
+        t.run(room.slice())
+        // The twelfth byte is known from elsewhere, one of 256 wrong passwords passes here and is found out by the checksum.
+        let c = ^a.data.ptr[own.line]
+        if room.ptr[11] != (if (own.flags & 8) != 0 { c[13] } else { (own.crc >> 24) as u8 }) { return err(format.Err.Locked) }
+        return ok(Bytes { room, from: 12 })
+    }
+    let n = salt_of(kind)
+    if b.len < n + 12 { return err(format.Err.Corrupt) }
+    var k: [66]u8 = [0; 66]
+    let with = try keys(&l, kind, b[0..n], &k)
+    if !lock.same(k[4 * n..4 * n + 2], b[n..n + 2]) { return err(format.Err.Locked) }
+    let data = b[n + 2..b.len - 10]
+    var mac = lock.Mac.new(with, true, k[2 * n..4 * n])
+    mac.update(data)
+    var sum: [32]u8 = [0; 32]
+    mac.finish(sum[..])
+    if !lock.same(sum[0..10], b[b.len - 10..]) { return err(format.Err.Mismatch) }
+    room.extend(data)
+    with.key(k[0..2 * n])
+    var c = lock.Counted { with }
+    c.run(room.slice())
+    return ok(Bytes { room })
+}
+fn Archive.way(a: *Archive, e: *files.Entry) -> ?Method {
+    // Named here and not in `open`, so whoever only looks what there is does not carry them.
+    let of = a.of
+    loop m in if of != null { of } else { Usual[..] } { if m.number == a.own.ptr[e.at].method as i64 { return m } }
+    return null
+}
+
+/// An entry's bytes.
+up fn Archive.read(a: *Archive, e: files.Entry, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    var one = e
+    let m = a.way(&one)
+    if m == null { return err(format.Err.Unsupported) }
+    var packed = try a.open_one(&one, alloc)
+    defer packed.free()
+    let whole = m.whole
+    // One that has more in it than it says is unpacked no further.
+    var out = whole(packed.all(), e.size, alloc) catch |why| { return err(if why == format.Err.TooLarge { format.Err.Corrupt } else { why }) }
+    let own = &a.own.ptr[e.at]
+    if out.len != e.size || (own.summed && hash.crc32(out.slice()) != own.crc) {
+        let short = out.len != e.size
+        out.free()
+        return err(if short { format.Err.Corrupt } else { format.Err.Mismatch })
+    }
+    return ok(out)
+}
+
+/// An entry's bytes where they lie, if it is stored; else `null`, as if it is locked. Its checksum is not looked at.
+up fn Archive.view(a: *Archive, e: files.Entry) -> ?[]u8 {
+    var one = e
+    let b = a.packed(&one) catch { return null }
+    if a.own.ptr[e.at].method != 0 || e.locked || e.size != e.packed { return null }
+    return b
+}
+
+/// One entry a part at a time: an `io.Reader`.
+up type Reader = { inner: format.Reader, from: Bytes, sum: hash.Crc32, crc: ?u32, left: i64, failed: ?format.Err = null }
+
+up fn Archive.reader(a: *Archive, e: files.Entry, alloc: mem.Allocator) -> Reader ! format.Err {
+    var one = e
+    let m = a.way(&one)
+    if m == null { return err(format.Err.Unsupported) }
+    var from = try a.open_one(&one, alloc)
+    errdefer from.free()
+    let make = m.reader
+    let own = &a.own.ptr[e.at]
+    let crc: ?u32 = if own.summed { own.crc } else { null }
+    return ok(Reader { inner: try make(from.all(), e.size, alloc), from, sum: hash.Crc32.new(), crc, left: e.size })
+}
+up fn Reader.free(r: *Reader) {
+    r.inner.free()
+    r.from.free()
+}
+/// The next bytes; 0 at the end, once the size and the checksum were right. After a failure `why` has it.
+up fn Reader.read_some(r: *Reader, buf: []u8) -> i64 ! io.IoErr {
+    if r.failed != null { return err(io.IoErr.Failed) }
+    if buf.len == 0 { return ok(0) }
+    let n = r.inner.read_some(buf) catch {
+        let why = r.inner.why()
+        r.failed = if why == null { format.Err.Failed } else if why == format.Err.TooLarge { format.Err.Corrupt } else { why }
+        return err(io.IoErr.Failed)
+    }
+    r.sum.update(buf[0..n])
+    r.left -= n
+    if r.left < 0 || (n == 0 && r.left > 0) {
+        r.failed = format.Err.Corrupt
+    } else if n == 0 {
+        let crc = r.crc
+        if crc != null && r.sum.finish() != crc { r.failed = format.Err.Mismatch }
+    }
+    if r.failed != null { return err(io.IoErr.Failed) }
+    return ok(n)
+}
+/// Why reading failed, `null` if it did not.
+up fn Reader.why(r: *Reader) -> ?format.Err { return r.failed }
+
+/// Unpacks an entry to a writer: with all its checks before, if it is small, else with what is written as it comes.
+up fn Archive.write_to(a: *Archive, e: files.Entry, to: io.Writer) -> void ! format.Err {
+    var out = stream.Out { to }
+    if e.size <= 1 << 20 {
+        var all = try a.read(e, a.alloc)
+        defer all.free()
+        out.send(all.slice())
+        return if out.failed { err(format.Err.Failed) } else { ok() }
+    }
+    var r = try a.reader(e, a.alloc)
+    defer r.free()
+    let b = mem.alloc_bytes(a.alloc, 65536)
+    defer a.alloc.free(b, 65536, 1)
+    loop {
+        let n = r.read_some(b[0..65536]) catch {
+            let why = r.why()
+            return err(if why != null { why } else { format.Err.Failed })
+        }
+        if n == 0 { return ok() }
+        out.send(b[0..n])
+        if out.failed { return err(format.Err.Failed) }
+    }
+}
+
+/// Reads where links lead, which stands where a file has its bytes: before `extract`, which does it itself, they have no `to`.
+up fn Archive.follow(a: *Archive) -> void ! format.Err {
+    loop i in 0..a.all.len {
+        let e = &a.all.ptr[i]
+        if e.kind != files.Kind.Link || e.to.len > 0 { continue }
+        if e.size > 4096 { return err(format.Err.Unsafe) }
+        var b = try a.read(e.*, &a.texts)
+        e.to = b.ptr[0..b.len] as str
+    }
+    return ok()
+}
+
+type Piece = { from: i64, to: i64 }
+fn by_place(a: Piece, b: Piece) -> i64 { return a.from - b.from }
+
+/// Writes all of it below `folder`, by the rules of `files.extract`, once every entry was seen to have a place of its own: a
+/// few KB whose entries all lie over one another could unpack to any size. What is locked is unpacked one after another.
+up fn Archive.extract(a: *Archive, folder: str, how: files.How, alloc: mem.Allocator) -> files.Done ! format.Err {
+    var h = how
+    // A wrong password is known before anything is written.
+    loop i in 0..a.all.len {
+        if !a.all.ptr[i].locked { continue }
+        var one = try a.open_one(&a.all.ptr[i], alloc)
+        one.free()
+        h.many = null
+        break
+    }
+    var pieces = vec.Vec.new[Piece](alloc)
+    defer pieces.free()
+    loop i in 0..a.all.len {
+        let b = try a.packed(&a.all.ptr[i])
+        pieces.push(Piece { from: a.own.ptr[i].from, to: b.ptr as i64 - a.data.ptr as i64 + b.len })
+    }
+    sort.quicksort(pieces.slice(), by_place)
+    loop i in 1..pieces.len { if pieces.ptr[i].from < pieces.ptr[i - 1].to { return err(format.Err.Corrupt) } }
+    try a.follow()
+    // The files side by side take their memory from the archive's, which may be for one thread only.
+    var safe = side.Shared { of: a.alloc }
+    var b = a.*
+    b.alloc = &safe
+    return files.extract(&b, folder, h, alloc)
+}
+
+// ---------------------------------------------------------------------------
+// How an entry is packed
+
+/// A way to pack an entry. `Deflate`, `Zstd`, `Lzma`, `Xz`, `Bzip2`, `Ppmd` and `STORED` are some.
+up type Packs = interface {
+    fn number(self) -> i64
+    fn whole(self, data: []u8, alloc: mem.Allocator) -> vec.Vec[u8]
+    /// A part at a time. `free` of what it gives frees all of it.
+    fn writer(self, to: io.Writer, alloc: mem.Allocator) -> format.Writer
+}
+
+// A writer, and the memory that it is in.
+type Held[W] = { w: W, alloc: mem.Allocator }
+fn Held.write_some[W](h: *Held[W], b: []u8) -> i64 { return h.w.write_some(b) }
+fn Held.finish[W](h: *Held[W]) -> void ! format.Err { return h.w.finish() }
+fn Held.free[W](h: *Held[W]) {
+    h.w.free()
+    mem.destroy(h.alloc, h)
+}
+fn hold[W](w: W, alloc: mem.Allocator) -> *Held[W] {
+    let h = mem.create[Held[W]](alloc)
+    h.* = Held[W] { w, alloc }
+    return h
+}
+
+/// What every program can read.
+up type Deflate = { effort: deflate.Effort = deflate.Usual }
+up fn Deflate.number(d: *Deflate) -> i64 { return 8 }
+up fn Deflate.whole(d: *Deflate, data: []u8, alloc: mem.Allocator) -> vec.Vec[u8] {
+    return deflate.compress(data, deflate.Settings { effort: d.effort }, alloc)
+}
+up fn Deflate.writer(d: *Deflate, to: io.Writer, alloc: mem.Allocator) -> format.Writer {
+    return hold(deflate.Writer.new(to, deflate.Settings { effort: d.effort }, alloc), alloc)
+}
+
+/// Faster to read by far, and smaller, but fewer programs know it: 7-Zip from 24.01, Windows' Explorer since late in 2023.
+up type Zstd = { effort: zstd.Effort = zstd.Usual }
+up fn Zstd.number(d: *Zstd) -> i64 { return 93 }
+up fn Zstd.whole(d: *Zstd, data: []u8, alloc: mem.Allocator) -> vec.Vec[u8] {
+    // ZIP has a checksum of its own.
+    return zstd.compress(data, zstd.Settings { effort: d.effort, checksum: false }, alloc)
+}
+up fn Zstd.writer(d: *Zstd, to: io.Writer, alloc: mem.Allocator) -> format.Writer {
+    return hold(zstd.Writer.new(to, zstd.Settings { effort: d.effort, checksum: false }, alloc), alloc)
+}
+
+/// Smaller again, and slow both ways. 7-Zip and most others beside Windows itself read it.
+up type Lzma = { effort: write.Effort = write.Usual }
+up fn Lzma.number(d: *Lzma) -> i64 { return 14 }
+fn lzma_head(d: *Lzma) -> [9]u8 {
+    let n = d.effort.window
+    return [9 as u8, 20, 5, 0, read.Shape { }.byte(), n as u8, (n >> 8) as u8, (n >> 16) as u8, (n >> 24) as u8]
+}
+up fn Lzma.whole(d: *Lzma, data: []u8, alloc: mem.Allocator) -> vec.Vec[u8] {
+    var out = vec.Vec.new[u8](alloc)
+    out.extend(lzma_head(d)[..])
+    var k = write.Packing.new(d.effort, read.Shape { }, data.len, out, alloc)
+    k.one(data, true)
+    k.free()
+    return k.out
+}
+up fn Lzma.writer(d: *Lzma, to: io.Writer, alloc: mem.Allocator) -> format.Writer {
+    let w = hold(lzma.Writer.bare(to, lzma.Settings { effort: d.effort }, alloc), alloc)
+    w.w.f.t.k.out.extend(lzma_head(d)[..])
     return w
 }
 
-test "what is written is read back, entry by entry" {
-    var w = made(false)
+/// The same with filters, for programs.
+up type Xz = { effort: write.Effort = write.Usual, filters: []filter.Kind = [filter.X86][..] }
+up fn Xz.number(d: *Xz) -> i64 { return 95 }
+fn Xz.settings(d: *Xz) -> xz.Settings { return xz.Settings { effort: d.effort, filters: d.filters, check: xz.Check.None } }
+up fn Xz.whole(d: *Xz, data: []u8, alloc: mem.Allocator) -> vec.Vec[u8] { return xz.compress(data, d.settings(), alloc) }
+up fn Xz.writer(d: *Xz, to: io.Writer, alloc: mem.Allocator) -> format.Writer { return hold(xz.Writer.new(to, d.settings(), alloc), alloc) }
+
+/// For texts, where a program has to read it that knows neither Zstandard nor LZMA.
+up type Bzip2 = { block: i64 = 9 }
+up fn Bzip2.number(d: *Bzip2) -> i64 { return 12 }
+up fn Bzip2.whole(d: *Bzip2, data: []u8, alloc: mem.Allocator) -> vec.Vec[u8] {
+    return bzip2.compress(data, bzip2.Settings { block: d.block }, alloc)
+}
+up fn Bzip2.writer(d: *Bzip2, to: io.Writer, alloc: mem.Allocator) -> format.Writer {
+    return hold(bzip2.Writer.new(to, bzip2.Settings { block: d.block }, alloc), alloc)
+}
+
+/// The smallest for texts, and as slow to read as to write.
+up type Ppmd = { s: ppmd.Settings = ppmd.Settings { } }
+up fn Ppmd.number(d: *Ppmd) -> i64 { return 98 }
+fn ppmd_head(d: *Ppmd, alloc: mem.Allocator) -> vec.Vec[u8] {
+    let v = (d.s.order - 1) | (d.s.memory - 1) << 4 | (d.s.cuts as i64) << 12
+    var out = vec.Vec.new[u8](alloc)
+    out.push(v as u8)
+    out.push((v >> 8) as u8)
+    return out
+}
+up fn Ppmd.whole(d: *Ppmd, data: []u8, alloc: mem.Allocator) -> vec.Vec[u8] { return ppmd.append_bare(data, d.s, ppmd_head(d, alloc), alloc) }
+up fn Ppmd.writer(d: *Ppmd, to: io.Writer, alloc: mem.Allocator) -> format.Writer {
+    return hold(ppmd.Writer.bare(to, d.s, ppmd_head(d, alloc), alloc), alloc)
+}
+
+/// Not packed: for what is packed already, and for what is to be read where it lies.
+up type Stored = { nothing: u8 = 0 }
+up fn Stored.number(d: *Stored) -> i64 { return 0 }
+up fn Stored.whole(d: *Stored, data: []u8, alloc: mem.Allocator) -> vec.Vec[u8] { return vec.Vec.new[u8](alloc) }
+type Storing = { out: stream.Out, alloc: mem.Allocator }
+fn Storing.write_some(w: *Storing, b: []u8) -> i64 {
+    w.out.send(b)
+    return if w.out.failed { 0 } else { b.len }
+}
+fn Storing.finish(w: *Storing) -> void ! format.Err { return if w.out.failed { err(format.Err.Failed) } else { ok() } }
+fn Storing.free(w: *Storing) { mem.destroy(w.alloc, w) }
+up fn Stored.writer(d: *Stored, to: io.Writer, alloc: mem.Allocator) -> format.Writer {
+    let w = mem.create[Storing](alloc)
+    w.* = Storing { out: stream.Out { to }, alloc }
+    return w
+}
+up let STORED: Stored = Stored { }
+let DEFLATE: Deflate = Deflate { }
+
+// ---------------------------------------------------------------------------
+// Writing
+
+/// What there is to say of a file beside its name and its bytes.
+up type File = {
+    /// How it is packed. What gets no smaller is stored.
+    with: Packs = &DEFLATE,
+    /// In UTC. Without it there is none in the archive, so the same files give the same bytes on any day.
+    modified: ?date.DateTime = null,
+    /// Its bytes begin at a multiple of this, counted from the archive's first: for what is used where it lies.
+    align: i64 = 1,
+}
+
+/// Makes an archive as it goes, to any `io.Writer`; holds only the list. `finish` has to be called at the end.
+up type Writer = {
+    to: stream.Out,
+    at: i64 = 0,
+    list: bin.Writer,
+    head: bin.Writer,
+    n: i64 = 0,
+    // What finish has to say.
+    failed: ?format.Err = null,
+    /// Writes the parts for large archives always, not only where they are needed.
+    large: bool = false,
+    /// What comes after it is set needs this password, by WinZip's way with AES of 256 bits, which 7-Zip and most others know
+    /// and Windows itself does not. Names, sizes and times stay to be seen. It has to have a `with`.
+    lock: ?format.Lock = null,
+    alloc: mem.Allocator,
+}
+up fn Writer.new(to: io.Writer, alloc: mem.Allocator) -> Writer {
+    return Writer { to: stream.Out { to }, list: bin.Writer.new(alloc, 1024), head: bin.Writer.new(alloc, 256), alloc }
+}
+up fn Writer.free(w: *Writer) {
+    w.list.free()
+    w.head.free()
+}
+fn Writer.put(w: *Writer, b: []u8) {
+    w.to.send(b)
+    w.at += b.len
+}
+
+// One entry as both places have it.
+type Line = {
+    name: str,
+    method: i64,
+    flags: i64,
+    crc: u32,
+    size: i64,
+    packed: i64,
+    from: i64,
+    modified: ?date.DateTime,
+    kind: files.Kind,
+    large: bool,
+    lock: i64 = 0,
+    summed: bool = true,
+}
+
+fn plain(s: str) -> bool {
+    loop c in s { if c >= 128 || c == '\\' { return false } }
+    return true
+}
+
+// LZMA is written with a mark at its end, which has to be said.
+fn marked(method: i64) -> i64 { return if method == 14 { 2 } else { 0 } }
+
+// What the two have in common, from the version to the length of the name.
+fn put_line(b: *bin.Writer, l: *Line, shown: bool) {
+    b.write_u16_le(if l.method == 14 || l.method > 90 { 63 } else if l.lock > AES { 51 } else if l.large || l.method == 12 { 46 } else { 20 })
+    b.write_u16_le((l.flags | (l.lock != 0) as i64) as u16)
+    b.write_u16_le(if l.lock > AES { 99 } else { l.method as u16 })
+    let t = l.modified
+    if t != null && t.year >= 1980 && t.year < 2108 {
+        b.write_u16_le((t.hour << 11 | t.minute << 5 | t.second / 2) as u16)
+        b.write_u16_le(((t.year - 1980) << 9 | t.month << 5 | t.day) as u16)
+    } else {
+        b.write_u16_le(0)
+        b.write_u16_le(0x21)
+    }
+    b.write_u32_le(if shown { l.crc } else { 0 })
+    b.write_u32_le(if l.large { LARGE as u32 } else if shown { l.packed as u32 } else { 0 })
+    b.write_u32_le(if l.large { LARGE as u32 } else if shown { l.size as u32 } else { 0 })
+    b.write_u16_le(l.name.len as u16)
+}
+fn put_lock(b: *bin.Writer, l: *Line) {
+    if l.lock <= AES { return }
+    b.write_u16_le(0x9901)
+    b.write_u16_le(7)
+    b.write_u16_le(if l.summed { 1 } else { 2 })
+    b.write_u16_le(0x4541)
+    b.write_u8((l.lock - AES) as u8)
+    b.write_u16_le(l.method as u16)
+}
+fn put_time(b: *bin.Writer, l: *Line) {
+    let t = l.modified
+    if t == null { return }
+    b.write_u16_le(0x5455)
+    b.write_u16_le(5)
+    b.write_u8(1)
+    b.write_u32_le(t.to_unix_secs() as u32)
+}
+
+// What stands before an entry's bytes, with so much more that they begin at a multiple of `align`.
+fn Writer.begin(w: *Writer, l: *Line, align: i64, shown: bool) {
+    l.from = w.at
+    let h = &w.head
+    h.free()
+    h.* = bin.Writer.new(w.alloc, 256)
+    h.write_u32_le(LOCAL)
+    put_line(h, l, shown)
+    let extra = (if l.large { 20 } else { 0 }) + (if l.modified != null { 9 } else { 0 }) + (if l.lock > AES { 11 } else { 0 })
+    var more = 0
+    if align > 1 {
+        more = (align - (w.at + 30 + l.name.len + extra) % align) % align
+        // The part that fills it takes four bytes itself.
+        loop more > 0 && more < 4 { more += align }
+    }
+    if more > 65000 {
+        w.failed = format.Err.Unsupported
+        more = 0
+    }
+    h.write_u16_le((extra + more) as u16)
+    h.write_str(l.name)
+    if l.large {
+        h.write_u16_le(1)
+        h.write_u16_le(16)
+        h.write_u64_le(if shown { l.size as u64 } else { 0 })
+        h.write_u64_le(if shown { l.packed as u64 } else { 0 })
+    }
+    put_time(h, l)
+    put_lock(h, l)
+    if more > 0 {
+        // As Android's `zipalign` marks it.
+        h.write_u16_le(0xd935)
+        h.write_u16_le((more - 4) as u16)
+        h.write_zeros(more - 4)
+    }
+    w.put(h.bytes())
+}
+// Its line in the list.
+fn Writer.end(w: *Writer, l: *Line) {
+    let c = &w.list
+    let far = l.from >= LARGE
+    let big = l.large || far
+    c.write_u32_le(CENTRAL)
+    // Made by a program of Unix, for links.
+    c.write_u16_le(if l.kind == files.Kind.Link { 3 << 8 | 63 } else { 63 })
+    var line = l.*
+    line.large = big
+    put_line(c, &line, true)
+    c.write_u16_le(((if big { 28 } else { 0 }) + (if l.modified != null { 9 } else { 0 }) + (if l.lock > AES { 11 } else { 0 })) as u16)
+    c.write_u16_le(0)
+    c.write_u16_le(0)
+    c.write_u16_le(0)
+    c.write_u32_le(if l.kind == files.Kind.Folder { 0x10 } else if l.kind == files.Kind.Link { 0xa1ff0000 } else { 0 })
+    c.write_u32_le(if big { LARGE as u32 } else { l.from as u32 })
+    c.write_str(l.name)
+    if big {
+        c.write_u16_le(1)
+        c.write_u16_le(24)
+        c.write_u64_le(l.size as u64)
+        c.write_u64_le(l.packed as u64)
+        c.write_u64_le(l.from as u64)
+    }
+    put_time(c, l)
+    put_lock(c, l)
+    w.n += 1
+}
+fn Writer.line(w: *Writer, name: str, f: *File) -> Line {
+    if name.len == 0 || name.len > 65535 { w.failed = format.Err.Unsupported }
+    return Line {
+        name,
+        method: 0,
+        flags: if plain(name) { 0 } else { 0x800 },
+        crc: 0,
+        size: 0,
+        packed: 0,
+        from: 0,
+        modified: f.modified,
+        kind: files.Kind.File,
+        large: w.large,
+    }
+}
+
+// Whether it is worth packing, by three samples of a large one: pictures and sounds are packed already.
+fn worth(data: []u8, with: Packs, alloc: mem.Allocator) -> bool {
+    if data.len < 1 << 18 { return true }
+    loop from in [0, data.len / 2, data.len - 32768][..] {
+        var some = with.whole(data[from..from + 32768], alloc)
+        defer some.free()
+        if some.len < 32000 { return true }
+    }
+    return false
+}
+
+// Locks what is written, a piece after the other.
+type Locking = { mac: lock.Mac, c: lock.Counted }
+// Begins an entry's bytes with the salt, and says what locks the rest; `null` if there is no password.
+fn Writer.lock_one(w: *Writer, l: *Line) -> ?Locking {
+    let given = w.lock
+    if given == null { return null }
+    var how = given
+    var head: [18]u8 = [0; 18]
+    rand.fill_secure(head[0..16])
+    var k: [66]u8 = [0; 66]
+    let with = keys(&how, AES + 3, head[0..16], &k) catch { panic("zip: a lock to write with needs its `with`") }
+    head[16] = k[64]
+    head[17] = k[65]
+    w.put(head[..])
+    let mac = lock.Mac.new(with, true, k[32..64])
+    with.key(k[0..32])
+    return Locking { mac, c: lock.Counted { with } }
+}
+fn Locking.run(k: *Locking, b: []u8) {
+    k.c.run(b)
+    k.mac.update(b)
+}
+fn Writer.end_lock(w: *Writer, k: *Locking) {
+    var sum: [32]u8 = [0; 32]
+    k.mac.finish(sum[..])
+    w.put(sum[0..10])
+}
+// What that is longer by.
+let AROUND: i64 = 28
+fn Writer.lock_line(w: *Writer, l: *Line) {
+    if w.lock == null { return }
+    l.lock = AES + 3
+    l.summed = false
+    l.crc = 0
+}
+
+// `data` as `with` packs it, or nothing, if that does not help.
+fn packed_with(data: []u8, with: Packs, alloc: mem.Allocator) -> vec.Vec[u8] {
+    if with.number() == 0 || data.len == 0 || !worth(data, with, alloc) { return vec.Vec.new[u8](alloc) }
+    var small = with.whole(data, alloc)
+    if small.len < data.len { return small }
+    small.free()
+    return vec.Vec.new[u8](alloc)
+}
+
+// `before` is what `packed_with` gives, and the CRC, where they were made already.
+type Ready = { small: vec.Vec[u8], crc: u32 }
+fn Writer.add_as(w: *Writer, name: str, data: []u8, f: *File, kind: files.Kind, before: ?Ready) {
+    var l = w.line(name, f)
+    l.kind = kind
+    l.size = data.len
+    l.packed = data.len
+    var r = if before != null { before } else { Ready { small: packed_with(data, f.with, w.alloc), crc: hash.crc32(data) } }
+    let small = &r.small
+    defer small.free()
+    l.crc = r.crc
+    var bytes = data
+    if small.len > 0 {
+        bytes = small.slice()
+        l.method = f.with.number()
+        l.flags |= marked(l.method)
+        l.packed = small.len
+    }
+    // Folders have nothing to lock.
+    let locked = kind != files.Kind.Folder && w.lock != null
+    if locked {
+        w.lock_line(&l)
+        l.packed += AROUND
+    }
+    l.large = l.large || l.size >= LARGE || l.packed >= LARGE
+    w.begin(&l, if l.method == 0 { f.align } else { 1 }, true)
+    if locked {
+        let k = w.lock_one(&l)
+        if k != null {
+            var how = k
+            if l.method == 0 {
+                small.clear()
+                small.extend(bytes)
+            }
+            how.run(small.slice())
+            w.put(small.slice())
+            w.end_lock(&how)
+        }
+    } else {
+        w.put(bytes)
+    }
+    w.end(&l)
+}
+/// A file. `name` has `/` between folders; two of the same name make an archive that `open` refuses.
+up fn Writer.add(w: *Writer, name: str, data: []u8, f: File) {
+    var how = f
+    w.add_as(name, data, &how, files.Kind.File, null)
+}
+
+/// A file for `add_all`.
+up type New = { name: str, data: []u8, how: File = File { } }
+type Work = { all: []New, ready: []Ready, alloc: mem.Allocator }
+fn work(i: i64, ctx: *u8) {
+    let w = ctx as *Work
+    let n = &w.all[i]
+    w.ready[i] = Ready { small: packed_with(n.data, n.how.with, w.alloc), crc: hash.crc32(n.data) }
+}
+/// Many files, packed side by side and written in their order: the same bytes as by `add` one after another. What is in
+/// `with` is used from other threads; all those of this module may be. About 64 MB of files are packed before they are written.
+up fn Writer.add_all(w: *Writer, all: []New, many: format.Many) {
+    var from = 0
+    loop from < all.len {
+        var (to, bytes) = (from, 0)
+        loop to < all.len && to - from < 4096 && (bytes == 0 || bytes + all[to].data.len <= 64 << 20) {
+            bytes += all[to].data.len
+            to += 1
+        }
+        let ready = mem.alloc_array[Ready](w.alloc, to - from)[0..to - from]
+        var safe = side.Shared { of: w.alloc }
+        var k = Work { all: all[from..to], ready, alloc: &safe }
+        many.each(to - from, work, &k as *u8)
+        loop i in from..to { w.add_as(all[i].name, all[i].data, &all[i].how, files.Kind.File, ready[i - from]) }
+        mem.free_array[Ready](w.alloc, ready.ptr, to - from)
+        from = to
+    }
+}
+/// A folder, for those that would be empty; the others are there by the names of what is in them. `name` ends in `/`.
+up fn Writer.folder(w: *Writer, name: str) {
+    var none = File { with: &STORED }
+    if name.len == 0 || name[name.len - 1] != '/' { w.failed = format.Err.Unsupported }
+    w.add_as(name, "", &none, files.Kind.Folder, null)
+}
+/// A link, as Unix has them: `to` is a path from the folder that it is in.
+up fn Writer.link(w: *Writer, name: str, to: str) {
+    var none = File { with: &STORED }
+    w.add_as(name, ^to[..], &none, files.Kind.Link, null)
+}
+
+// Counts what goes through.
+type Through = { w: *Writer, n: i64 = 0, lock: ?*Locking = null, room: vec.Vec[u8] }
+fn Through.write_some(t: *Through, b: []u8) -> i64 {
+    let k = t.lock
+    if k != null {
+        t.room.clear()
+        t.room.extend(b)
+        k.run(t.room.slice())
+        t.w.put(t.room.slice())
+    } else {
+        t.w.put(b)
+    }
+    t.n += b.len
+    return if t.w.to.failed { 0 } else { b.len }
+}
+
+// Reads to the end, packing into `to`, with the first `n` in `b` already. False if the reading failed.
+fn Through.pour(t: *Through, l: *Line, with: Packs, from: io.Reader, b: []u8, first: i64) -> bool {
+    let packs = with.writer(t, t.w.alloc)
+    defer packs.free()
+    var sum = hash.Crc32.new()
+    var whole = true
+    var n = first
+    loop n > 0 {
+        sum.update(b[0..n])
+        l.size += n
+        if packs.write_some(b[0..n]) == 0 { break }
+        n = from.read_some(b) catch {
+            whole = false
+            0
+        }
+    }
+    packs.finish() catch { t.w.to.failed = true }
+    if l.summed { l.crc = sum.finish() }
+    l.packed = t.n
+    return whole
+}
+
+/// A file that is read as it is written, however large. Its size stands behind it, which all but the oldest programs know.
+up fn Writer.add_from(w: *Writer, name: str, from: io.Reader, f: File) -> void ! io.IoErr {
+    let b = mem.alloc_bytes(w.alloc, 65536)
+    defer w.alloc.free(b, 65536, 1)
+    let n = from.read_some(b[0..65536]) catch |e| {
+        w.failed = format.Err.Failed
+        return err(e)
+    }
+    // Nothing is stored, as `add` does: 7-Zip takes the xz of nothing for damaged.
+    if n == 0 {
+        w.add(name, "", f)
+        return ok()
+    }
+    var how = f
+    var l = w.line(name, &how)
+    let with = f.with
+    l.method = with.number()
+    l.flags |= 8 | marked(l.method)
+    // How large it will be is not known.
+    l.large = true
+    w.lock_line(&l)
+    w.begin(&l, f.align, false)
+    var k = w.lock_one(&l)
+    var to = Through { w, room: vec.Vec.new[u8](w.alloc) }
+    defer to.room.free()
+    var whole = true
+    match k {
+        null => { whole = to.pour(&l, with, from, b[0..65536], n) }
+        &locking => {
+            to.lock = locking
+            whole = to.pour(&l, with, from, b[0..65536], n)
+            w.end_lock(locking)
+            l.packed += AROUND
+        }
+    }
+    let h = &w.head
+    h.free()
+    h.* = bin.Writer.new(w.alloc, 256)
+    h.write_u32_le(AFTER)
+    h.write_u32_le(l.crc)
+    h.write_u64_le(l.packed as u64)
+    h.write_u64_le(l.size as u64)
+    w.put(h.bytes())
+    w.end(&l)
+    // Half a file is none.
+    if !whole {
+        w.failed = format.Err.Failed
+        return err(io.IoErr.Failed)
+    }
+    return ok()
+}
+
+/// An entry of another archive as it is, without unpacking it: one that is `locked` stays so, with its own password.
+up fn Writer.copy(w: *Writer, a: *Archive, e: files.Entry) -> void ! format.Err {
+    var one = e
+    let b = try a.packed(&one)
+    let own = &a.own.ptr[e.at]
+    var f = File { modified: e.modified }
+    var l = w.line(e.name, &f)
+    var name = bin.Writer.new(w.alloc, 256)
+    defer name.free()
+    if e.kind == files.Kind.Folder {
+        name.write_str(e.name)
+        name.write_u8('/')
+        l.name = name.bytes() as str
+    }
+    l.kind = e.kind
+    l.method = own.method as i64
+    l.lock = own.lock as i64
+    l.summed = own.summed
+    // There its time is what a password is known by, and the seconds may come out different here.
+    if l.lock == OLD && (own.flags & 8) != 0 { return err(format.Err.Unsupported) }
+    // How hard it was tried, which some want to know.
+    l.flags |= own.flags as i64 & 6
+    l.crc = own.crc
+    l.size = e.size
+    l.packed = e.packed
+    l.large = l.large || l.size >= LARGE || l.packed >= LARGE
+    w.begin(&l, 1, true)
+    w.put(b)
+    w.end(&l)
+    return ok()
+}
+
+/// Writes the list, without which nobody finds anything. Says whether all arrived; `Unsupported` if a name was empty or too
+/// long, or an `align` more than 65,000.
+up fn Writer.finish(w: *Writer) -> void ! format.Err {
+    let from = w.at
+    let size = w.list.len()
+    w.put(w.list.bytes())
+    let h = &w.head
+    h.free()
+    h.* = bin.Writer.new(w.alloc, 256)
+    if w.large || w.n >= 0xffff || from >= LARGE || size >= LARGE {
+        h.write_u32_le(END64)
+        h.write_u64_le(44)
+        h.write_u16_le(45)
+        h.write_u16_le(45)
+        h.write_u32_le(0)
+        h.write_u32_le(0)
+        h.write_u64_le(w.n as u64)
+        h.write_u64_le(w.n as u64)
+        h.write_u64_le(size as u64)
+        h.write_u64_le(from as u64)
+        h.write_u32_le(WHERE64)
+        h.write_u32_le(0)
+        h.write_u64_le(w.at as u64)
+        h.write_u32_le(1)
+        h.write_u32_le(END)
+        h.write_u32_le(0)
+        h.write_u32_le(0xffffffff)
+        h.write_u32_le(0xffffffff)
+        h.write_u32_le(0xffffffff)
+    } else {
+        h.write_u32_le(END)
+        h.write_u32_le(0)
+        h.write_u16_le(w.n as u16)
+        h.write_u16_le(w.n as u16)
+        h.write_u32_le(size as u32)
+        h.write_u32_le(from as u32)
+    }
+    h.write_u16_le(0)
+    w.put(h.bytes())
+    let why = w.failed
+    if why != null { return err(why) }
+    return if w.to.failed { err(format.Err.Failed) } else { ok() }
+}
+
+// ---------------------------------------------------------------------------
+
+test use std.buf
+test use std.fs
+test use std.path
+test use std.testing
+test use kit.compress.base.prove
+
+test let HELLO: str = "hello, hello, hello, hello, hello, hello, hello, hello"
+
+test fn made(large: bool) -> buf.ByteBuf {
+    var to = buf.ByteBuf.new(&testing.alloc, 256)
+    var w = Writer.new(&to, &testing.alloc)
     defer w.free()
-    var a = try open(w.finish(), &testing.alloc)
-    defer a.free()
-    assert(a.entries.len == 5)
-    let hello = entry(&a, "hello.txt")
-    assert(hello.method == 8 && hello.size == 54 && hello.packed < 54)
-    var t = text_of(&a, "hello.txt")
-    defer t.free()
-    assert(same(&t, "hello, hello, hello, hello, hello, hello, hello, hello"))
-    var e = text_of(&a, "empty.txt")
-    defer e.free()
-    assert(e.len == 0)
-    assert(entry(&a, "sub/").is_dir)
-    var r = text_of(&a, "sub/raw.bin")
+    w.large = large
+    var small = Zstd { effort: zstd.Small }
+    let day = date.DateTime { year: 2024, month: 5, day: 6, hour: 7, minute: 8, second: 9, millis: 0 }
+    w.add("hello.txt", ^HELLO[..], File { })
+    w.add("empty.txt", "", File { })
+    w.folder("sub/")
+    w.add("sub/raw.bin", "\0\x01\x02\xFF", File { with: &STORED, align: 64 })
+    w.add("héllo €.txt", ^HELLO[..], File { with: &small, modified: day })
+    w.link("sub/link", "../hello.txt")
+    var from = stream.Bytes { data: ^HELLO[..] }
+    w.add_from("streamed", &from, File { modified: day }) catch { panic("streamed") }
+    from.at = 0
+    w.add_from("streamed too", &from, File { with: &small }) catch { panic("streamed too") }
+    var (one, two) = (Lzma { }, Xz { })
+    w.add("lzma", ^HELLO[..], File { with: &one })
+    from.at = 0
+    w.add_from("lzma streamed", &from, File { with: &one }) catch { panic("lzma") }
+    from.at = 0
+    w.add_from("xz streamed", &from, File { with: &two }) catch { panic("xz") }
+    w.finish() catch |e| { panic(e.text()) }
+    return to
+}
+test fn entry(a: *Archive, name: str) -> files.Entry {
+    let e = a.find(name)
+    if e == null { panic("no such entry") }
+    return e
+}
+// Whether an entry is so, whole, a part at a time, and written.
+test fn is(a: *Archive, name: str, text: str) -> bool {
+    let e = entry(a, name)
+    var b = a.read(e, &testing.alloc) catch { return false }
+    defer b.free()
+    if (b.slice() as str) != text { return false }
+    var r = a.reader(e, &testing.alloc) catch { return false }
     defer r.free()
-    assert(r.len == 4 && r.ptr[3] == 0xFF && entry(&a, "sub/raw.bin").method == 0)
-    let utf8 = entry(&a, "héllo €.txt")
-    assert((utf8.flags & 0x800) != 0 && (hello.flags & 0x800) == 0)
+    var to = prove.Sink { out: vec.Vec.new[u8](&testing.alloc) }
+    defer to.out.free()
+    prove.pump(&r, &to, 7, &testing.alloc) catch { return false }
+    if (to.out.slice() as str) != text { return false }
+    to.out.clear()
+    a.write_to(e, &to) catch { return false }
+    return (to.out.slice() as str) == text
 }
-
-test "ZIP64's records are written and read" {
-    var w = made(true)
-    defer w.free()
-    let bytes = w.finish()
-    var a = try open(bytes, &testing.alloc)
-    defer a.free()
-    assert(a.entries.len == 5)
-    var t = text_of(&a, "hello.txt")
-    defer t.free()
-    assert(same(&t, "hello, hello, hello, hello, hello, hello, hello, hello"))
-    // The end record says its counts and places are ZIP64's.
-    assert(le16(bytes, bytes.len - 22 + 10) == 0xFFFF)
-}
-
-test "an archive made twice is the same bytes" {
-    var w1 = made(false)
-    defer w1.free()
-    var w2 = made(false)
-    defer w2.free()
-    let one = w1.finish()
-    let two = w2.finish()
-    assert(one.len == two.len)
-    loop i in 0..one.len {
-        assert(one[i] == two[i])
-    }
-}
-
-test "a damaged archive or entry is refused with why" {
-    var w = made(false)
-    defer w.free()
-    let good = w.finish()
-    var a = open(good[0..good.len - 30], &testing.alloc) catch |x| {
-        assert(x.text() == ZipErr.NotZip.text())
-        return
-    }
+test fn why(data: []u8, how: files.Reading) -> ?format.Err {
+    var a = open(data, how, &testing.alloc) catch |e| { return e }
     a.free()
-    assert(false)
+    return null
 }
 
-test "an entry's damaged data or size is found" {
-    var w = made(false)
+test fn refused(data: []u8, how: files.Reading, e: format.Err) -> bool {
+    let w = why(data, how)
+    return w != null && w == e
+}
+
+test "bzip2 and PPMd are read back" {
+    var to = buf.ByteBuf.new(&testing.alloc, 256)
+    defer to.free()
+    var w = Writer.new(&to, &testing.alloc)
     defer w.free()
-    let bytes = w.finish()
-    var copy = vec.Vec.new[u8](&testing.alloc)
-    defer copy.free()
-    loop i in 0..bytes.len {
-        copy.push(bytes[i])
-    }
-    var a = try open(copy.slice(), &testing.alloc)
+    var from = stream.Bytes { data: ^HELLO[..] }
+    var (three, four) = (Bzip2 { }, Ppmd { s: ppmd.Settings { memory: 1, cuts: true } })
+    w.add("bzip2", ^HELLO[..], File { with: &three })
+    from.at = 0
+    w.add_from("bzip2 streamed", &from, File { with: &three }) catch { panic("bzip2") }
+    w.add("ppmd", ^HELLO[..], File { with: &four })
+    from.at = 0
+    w.add_from("ppmd streamed", &from, File { with: &four }) catch { panic("ppmd") }
+    try w.finish()
+    var a = try open(to.peek(), files.Reading { }, &testing.alloc)
     defer a.free()
-    let raw = entry(&a, "sub/raw.bin")
-    // A stored entry's byte changed: its CRC-32 no longer agrees.
-    let at = (raw.offset + 30 + 11) as i64
-    copy.ptr[at] = 0x7F
-    var bad = a.read(raw, &testing.alloc) catch |x| {
-        assert(x.text() == ZipErr.BadCrc.text())
-        return
-    }
-    bad.free()
-    assert(false)
+    a.of = Every[..]
+    loop n in ["bzip2", "bzip2 streamed", "ppmd", "ppmd streamed"][..] { assert(is(&a, n, HELLO)) }
+    assert(a.method(entry(&a, "ppmd streamed")) == 98)
 }
 
-test "an entry claiming more than the archive holds is refused before it is read" {
-    var w = made(false)
-    defer w.free()
-    let bytes = w.finish()
-    var a = try open(bytes, &testing.alloc)
-    defer a.free()
-    var e = entry(&a, "hello.txt")
-    e.packed = 1 << 40
-    var r = a.read(e, &testing.alloc) catch |x| {
-        assert(x.text() == ZipErr.Truncated.text())
-        return
+test "what is written is read back, every way" {
+    loop large in [false, true][..] {
+        var z = made(large)
+        defer z.free()
+        var a = try open(z.peek(), files.Reading { }, &testing.alloc)
+        defer a.free()
+        a.of = Every[..]
+        assert(a.entries().len == 11)
+        loop n in ["hello.txt", "héllo €.txt", "streamed", "streamed too", "lzma", "lzma streamed", "xz streamed"][..] { assert(is(&a, n, HELLO)) }
+        assert(is(&a, "empty.txt", "") && is(&a, "sub/raw.bin", "\0\x01\x02\xFF"))
+        assert(a.method(entry(&a, "hello.txt")) == 8 && a.method(entry(&a, "héllo €.txt")) == 93 && entry(&a, "hello.txt").packed < 54)
+        assert(entry(&a, "sub").kind == files.Kind.Folder && entry(&a, "sub/link").kind == files.Kind.Link)
+        let day = entry(&a, "héllo €.txt").modified
+        assert(day != null && day.year == 2024 && day.second == 9 && entry(&a, "hello.txt").modified == null)
+        // Where it lies, at the place that was asked for.
+        let raw = a.view(entry(&a, "sub/raw.bin"))
+        assert(raw != null && raw.len == 4 && raw[3] == 255 && (raw.ptr as i64 - z.peek().ptr as i64) % 64 == 0)
+        assert(a.view(entry(&a, "hello.txt")) == null && a.find("sub/none") == null)
     }
-    r.free()
-    assert(false)
+    var one = made(false)
+    defer one.free()
+    var other = made(false)
+    defer other.free()
+    assert(one.peek_str() == other.peek_str())
 }
 
-test "a name that would leave the folder is refused, and nothing is written" {
-    assert(safe_name("a.txt") && safe_name("sub/b.txt") && safe_name("sub\\b.txt") && safe_name("a..b/c"))
-    assert(!safe_name("../evil.txt") && !safe_name("sub/../../evil.txt") && !safe_name("sub\\..\\x"))
-    assert(safe_name("ab/..cd") && safe_name("..x") && !safe_name(".."))
-    assert(!safe_name("/abs.txt") && !safe_name("\\abs.txt") && !safe_name("C:/x.txt") && !safe_name("a.txt:stream") && !safe_name(""))
-    var w = Writer.new(&testing.alloc)
-    defer w.free()
-    w.add("fine.txt", "fine", false)
-    w.add("../evil.txt", "evil", false)
-    var a = try open(w.finish(), &testing.alloc)
-    defer a.free()
-    let dir = testing.temp_dir()
-    a.extract(dir, &testing.alloc) catch |x| {
-        assert(x.text() == ZipErr.UnsafeName.text())
-    }
-    var p = vec.Vec.new[u8](&testing.alloc)
-    defer p.free()
-    place(&p, dir, "fine.txt")
-    assert(!fs.exists(p.ptr[0..p.len] as str))
-}
-
-test "an archive is extracted into a folder" {
-    var w = made(false)
-    defer w.free()
-    var a = try open(w.finish(), &testing.alloc)
+test "it goes to a folder, and into another archive" {
+    var z = made(false)
+    defer z.free()
+    var a = try open(z.peek(), files.Reading { }, &testing.alloc)
     defer a.free()
     let dir = testing.temp_dir()
-    try a.extract(dir, &testing.alloc)
-    var arena = mem.Arena.new(&mem.heap)
+    // One is packed in a way that it was not told of.
+    assert((a.extract(dir, files.How { }, &testing.alloc) catch |e| {
+        assert(e == format.Err.Unsupported)
+        files.Done { files: -1 }
+    }).files == -1)
+    a.of = Every[..]
+    assert((try a.extract(dir, files.How { }, &testing.alloc)).files == 10)
+    var arena = mem.Arena.new(&testing.alloc)
     defer arena.destroy()
-    var p = vec.Vec.new[u8](&testing.alloc)
-    defer p.free()
-    place(&p, dir, "sub")
-    assert(fs.exists(p.ptr[0..p.len] as str))
-    place(&p, dir, "sub/raw.bin")
-    let raw = try fs.read_file(p.ptr[0..p.len] as str, &arena)
-    assert(raw.len == 4 && raw[0] == 0 && raw[3] == 0xFF)
-    place(&p, dir, "hello.txt")
-    let hello = try fs.read_text(p.ptr[0..p.len] as str, &arena)
-    assert(hello == "hello, hello, hello, hello, hello, hello, hello, hello")
-}
-
-test "an archive made by Windows' own Compress-Archive is read" {
-    let bytes = testing.fixture("tests/fixtures/zip/windows.zip")
-    var a = try open(bytes.ptr[0..bytes.len], &testing.alloc)
-    defer a.free()
-    // Windows PowerShell 5.1 writes the folder's `\`; found by `/` as by `\`.
-    var note = text_of(&a, "sub/note.txt")
-    defer note.free()
-    assert(same(&note, "a file in a folder\n"))
-    assert(a.find("sub\\note.txt") != null)
-    var hello = text_of(&a, "hello.txt")
-    defer hello.free()
-    assert(hello.len == 580 && entry(&a, "hello.txt").method == 8)
-}
-
-test "an archive made by Python's zipfile, with ZIP64 and a UTF-8 name, is read" {
-    let bytes = testing.fixture("tests/fixtures/zip/python_zip64.zip")
-    var a = try open(bytes.ptr[0..bytes.len], &testing.alloc)
-    defer a.free()
-    var d = text_of(&a, "deflated.txt")
-    defer d.free()
-    assert(d.len == 305 && d.ptr[0] == 'z')
-    var u = text_of(&a, "héllo €.txt")
-    defer u.free()
-    assert(same(&u, "stored, its name in UTF-8\n"))
-}
-
-// A copy of `bytes` that can be changed.
-test fn copied(bytes: []u8) -> vec.Vec[u8] {
-    var v = vec.Vec.new[u8](&testing.alloc)
-    loop i in 0..bytes.len {
-        v.push(bytes[i])
-    }
-    return v
-}
-
-test "an archive with a comment after its end record is read" {
-    var w = made(false)
+    loop n in ["hello.txt", "sub/link", "streamed"][..] { assert((try fs.read_text(path.join(dir, n, &arena), &arena)) == HELLO) }
+    var to = buf.ByteBuf.new(&testing.alloc, 256)
+    defer to.free()
+    var w = Writer.new(&to, &testing.alloc)
     defer w.free()
-    var c = copied(w.finish())
-    defer c.free()
-    // The comment's length in the end record, then the comment.
-    c.ptr[c.len - 2] = 5
-    loop b in "hello" {
-        c.push(b)
-    }
-    var a = try open(c.slice(), &testing.alloc)
-    defer a.free()
-    assert(a.entries.len == 5)
+    loop e in a.entries() { try w.copy(&a, e) }
+    try w.finish()
+    var b = try open(to.peek(), files.Reading { }, &testing.alloc)
+    defer b.free()
+    b.of = Every[..]
+    assert(is(&b, "streamed too", HELLO) && is(&b, "sub/link", "../hello.txt") && entry(&b, "sub").kind == files.Kind.Folder)
 }
 
-test "ZIP64's end without its locator is refused" {
-    var w = made(true)
-    defer w.free()
-    var c = copied(w.finish())
-    defer c.free()
-    // The locator's signature, just before the end record, changed.
-    c.ptr[c.len - 22 - 20] = 0
-    var a = open(c.slice(), &testing.alloc) catch |x| {
-        assert(x.text() == ZipErr.BadRecord.text())
-        return
-    }
-    a.free()
-    assert(false)
+test "archives of others are read" {
+    let shell = testing.fixture("tests/fixtures/zip/windows.zip")
+    var a = try open(shell[..], files.Reading { }, &testing.alloc)
+    defer a.free()
+    // Windows PowerShell 5.1 writes `\`.
+    assert(is(&a, "sub/note.txt", "a file in a folder\n") && entry(&a, "hello.txt").size == 580)
+    let python = testing.fixture("tests/fixtures/zip/python_zip64.zip")
+    var b = try open(python[..], files.Reading { }, &testing.alloc)
+    defer b.free()
+    assert(is(&b, "héllo €.txt", "stored, its name in UTF-8\n") && entry(&b, "deflated.txt").size == 305)
 }
 
-test "an encrypted entry is refused" {
-    var w = made(false)
-    defer w.free()
-    var a = try open(w.finish(), &testing.alloc)
-    defer a.free()
-    var e = entry(&a, "hello.txt")
-    e.flags = e.flags | 1
-    var r = a.read(e, &testing.alloc) catch |x| {
-        assert(x.text() == ZipErr.Unsupported.text())
-        return
+test "something before it and a comment behind it do not matter" {
+    loop large in [false, true][..] {
+        var z = made(large)
+        defer z.free()
+        var b = vec.Vec.new[u8](&testing.alloc)
+        defer b.free()
+        b.extend("a program that unpacks itself")
+        b.extend(z.peek())
+        b.ptr[b.len - 2] = 5
+        b.extend("notes")
+        var a = try open(b.slice(), files.Reading { }, &testing.alloc)
+        defer a.free()
+        assert(is(&a, "hello.txt", HELLO))
+        assert(why(b.slice()[0..b.len - 1], files.Reading { }) != null)
+    }
+}
+
+test "every changed byte is seen, or changes no file" {
+    loop large in [false, true][..] {
+        var z = made(large)
+        defer z.free()
+        let b = z.peek()
+        loop i in 0..b.len {
+            let old = b[i]
+            defer b[i] = old
+            loop to in [old ^ 1, old ^ 0x80, 0, 255][..] {
+                b[i] = to
+                if to == old { continue }
+                var a = open(b, files.Reading { }, &testing.alloc) catch { continue }
+                defer a.free()
+                a.of = Every[..]
+                loop e in a.entries() {
+                    var got = a.read(e, &testing.alloc) catch { continue }
+                    defer got.free()
+                    let text = got.slice() as str
+                    // A name may have another letter, if both places agree; what is in a file may not.
+                    assert(text == HELLO || text == "" || text == "\0\x01\x02\xFF" || text == "../hello.txt")
+                }
+            }
+        }
+        loop n in 0..b.len { assert(why(b[0..n], files.Reading { }) != null) }
+    }
+}
+
+test "bug558 an entry that holds more than it says is unpacked no further, and no more than allowed" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    let long = mem.alloc_bytes(&arena, 4 << 20)
+    mem.zero_bytes(long, 4 << 20)
+    var z = buf.ByteBuf.new(&arena, 256)
+    var w = Writer.new(&z, &arena)
+    w.add("long", long[0..4 << 20], File { })
+    try w.finish()
+    let b = z.peek()
+    assert(why(b, files.Reading { all: 4 << 20 }) == null && refused(b, files.Reading { each: (4 << 20) - 1 }, format.Err.TooLarge))
+    assert(refused(b, files.Reading { all: 100 }, format.Err.TooLarge) && refused(b, files.Reading { entries: 0 }, format.Err.TooLarge))
+    // Ten bytes, it says in both places.
+    var a = try open(b, files.Reading { }, &arena)
+    let line = a.list
+    loop at in [22, line + 24][..] { (^b[at] as ^u32)[0] = 10 }
+    var c = try open(b, files.Reading { }, &arena)
+    var counted = prove.Counted { inner: &testing.alloc }
+    var bad = format.Err.Failed
+    var r = c.read(entry(&c, "long"), &counted) catch |e| {
+        bad = e
+        vec.Vec.new[u8](&testing.alloc)
     }
     r.free()
-    assert(false)
+    assert(bad == format.Err.Corrupt && counted.most < 65536)
+}
+
+test "bug559 archives that mean harm are refused, and leave nothing" {
+    let bad = ["../evil.txt", "C:/evil.txt", "/evil.txt", "CON", "nul.txt", "a.txt:b", "FINE.TXT", "fine.txt/a", "a ", "sub/../../evil"]
+    loop k in 0..bad.len {
+        var z = buf.ByteBuf.new(&testing.alloc, 256)
+        defer z.free()
+        var w = Writer.new(&z, &testing.alloc)
+        defer w.free()
+        w.add("fine.txt", "fine", File { })
+        w.add(bad[k], "evil", File { })
+        try w.finish()
+        var a = try open(z.peek(), files.Reading { }, &testing.alloc)
+        defer a.free()
+        let dir = testing.temp_dir()
+        var got = format.Err.Failed
+        let _ = a.extract(dir, files.How { }, &testing.alloc) catch |e| {
+            got = e
+            files.Done { }
+        }
+        var arena = mem.Arena.new(&testing.alloc)
+        defer arena.destroy()
+        assert(got == format.Err.Unsafe && !fs.exists(path.join(dir, "fine.txt", &arena)))
+    }
+    // Two of the same name, and two entries over the same bytes.
+    var z = buf.ByteBuf.new(&testing.alloc, 256)
+    defer z.free()
+    var w = Writer.new(&z, &testing.alloc)
+    defer w.free()
+    w.add("a", "one", File { })
+    w.add("a", "two", File { })
+    try w.finish()
+    assert(refused(z.peek(), files.Reading { }, format.Err.Corrupt))
+    // What is stored in the first is the second, whole, and the list says that it is there.
+    z.clear()
+    var inner = Writer.new(&z, &testing.alloc)
+    defer inner.free()
+    inner.add("b", ^HELLO[..], File { with: &STORED })
+    let long = z.len()
+    var o = buf.ByteBuf.new(&testing.alloc, 256)
+    defer o.free()
+    var outer = Writer.new(&o, &testing.alloc)
+    defer outer.free()
+    outer.add("a", z.peek(), File { with: &STORED })
+    outer.add("b", ^HELLO[..], File { with: &STORED })
+    try outer.finish()
+    let q = o.peek()
+    (^q[q.len - 22 - 47 + 42] as ^u32)[0] = 31
+    assert(long == 31 + HELLO.len)
+    var a = try open(q, files.Reading { }, &testing.alloc)
+    defer a.free()
+    // By itself it can be read.
+    assert(is(&a, "b", HELLO))
+    var got = format.Err.Failed
+    let _ = a.extract(testing.temp_dir(), files.How { }, &testing.alloc) catch |e| {
+        got = e
+        files.Done { }
+    }
+    assert(got == format.Err.Corrupt)
+}
+
+test "a writer below that takes no more, and a reader that fails, are told of" {
+    loop most in [0, 20, 60, 200, 400][..] {
+        var to = prove.Sink { out: vec.Vec.new[u8](&testing.alloc), most }
+        defer to.out.free()
+        var w = Writer.new(&to, &testing.alloc)
+        defer w.free()
+        loop n in ["a", "b", "c", "d", "e", "f"][..] { w.add(n, ^HELLO[..], File { }) }
+        var failed = false
+        w.finish() catch |e| { failed = e == format.Err.Failed }
+        assert(failed)
+    }
 }

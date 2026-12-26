@@ -30,6 +30,8 @@ struct Scope {
     /// A `match` arm with no block of its own: it ends with its line, at this nesting of
     /// brackets.
     arm: Option<i32>,
+    /// A record being made, `P { x: 1, y }`: its fields are at this nesting of brackets.
+    record: Option<i32>,
 }
 
 /// A declaration waiting for the block it belongs to, or for the end of its statement.
@@ -114,6 +116,16 @@ impl Bound<'_> {
     }
 }
 
+/// Whether a value may end with token `k`.
+fn ends_value(tokens: &[Token], k: usize) -> bool {
+    use TokenKind as T;
+    match &tokens[k].kind {
+        T::Ident(_) | T::Quoted(_) => !matches!(k.checked_sub(1).map(|b| &tokens[b].kind), Some(T::DotDot | T::Caret)),
+        T::Int(_) | T::UInt(_) | T::Float(_) | T::Str(_) | T::Char(_) | T::True | T::False | T::Null | T::DotStar | T::RParen | T::RBracket | T::RBrace => true,
+        _ => false,
+    }
+}
+
 /// Where the pattern of the arm whose `=>` is at `arrow` begins.
 fn arm_start(tokens: &[Token], arrow: usize) -> usize {
     use TokenKind as T;
@@ -133,16 +145,11 @@ fn arm_start(tokens: &[Token], arrow: usize) -> usize {
         start -= 1;
     }
     // Two values side by side, outside brackets: the arm before ends with the first, on this line.
-    let ends = |k: usize| match &tokens[k].kind {
-        T::Ident(_) | T::Quoted(_) => !matches!(k.checked_sub(1).map(|b| &tokens[b].kind), Some(T::DotDot | T::Caret)),
-        T::Int(_) | T::UInt(_) | T::Float(_) | T::Str(_) | T::Char(_) | T::True | T::False | T::Null | T::DotStar | T::RParen | T::RBracket | T::RBrace => true,
-        _ => false,
-    };
     let begins = |k: usize| matches!(&tokens[k].kind, T::Ident(_) | T::Quoted(_) | T::Int(_) | T::UInt(_) | T::Float(_) | T::Str(_) | T::Char(_) | T::True | T::False | T::Null);
     let mut inner = 0;
     let mut from = start;
     for (k, token) in tokens.iter().enumerate().take(arrow).skip(start) {
-        if inner == 0 && k > start && begins(k) && ends(k - 1) {
+        if inner == 0 && k > start && begins(k) && ends_value(tokens, k - 1) {
             from = k;
         }
         match &token.kind {
@@ -159,8 +166,20 @@ pub fn resolve(tokens: &[Token]) -> Vec<Option<Name>> {
     resolve_with_short(tokens).0
 }
 
-/// The same, and the tokens in patterns that name a field and bind a name of that spelling.
+/// The same, and the tokens that name a field and are a name of that spelling as well: one a pattern binds,
+/// `let P { x } = p`, or one a record is made with, `P { x }`.
 pub fn resolve_with_short(tokens: &[Token]) -> (Vec<Option<Name>>, Vec<usize>) {
+    let (names, short, _) = walk(tokens);
+    (names, short)
+}
+
+/// The locals that can be read where `tokens` end, the innermost first.
+pub fn in_scope(tokens: &[Token]) -> Vec<String> {
+    walk(tokens).2.into_iter().rev().flat_map(|s| s.names.into_iter().rev().map(|(name, _)| name)).collect()
+}
+
+/// What `resolve_with_short` gives, and the scopes still open at the end.
+fn walk(tokens: &[Token]) -> (Vec<Option<Name>>, Vec<usize>, Vec<Scope>) {
     let mut short: Vec<usize> = Vec::new();
     let mut out: Vec<Option<Name>> = vec![None; tokens.len()];
     let mut scopes: Vec<Scope> = Vec::new();
@@ -175,6 +194,9 @@ pub fn resolve_with_short(tokens: &[Token]) -> (Vec<Option<Name>>, Vec<usize>) {
     // Parameters are being read, inside brackets nested this deep (the innermost last).
     let mut params_at: Vec<i32> = Vec::new();
     let mut awaiting_params = false;
+    // An `if`, a `loop` or a `match` whose block has not come, at these nestings: no record is made there
+    // outside brackets, so the next `{` is the block's.
+    let mut head_at: Vec<i32> = Vec::new();
     let kind = |i: usize| tokens.get(i).map(|t| &t.kind);
     let ident = |i: usize| match kind(i) {
         Some(TokenKind::Ident(name)) => Some(name.as_str()),
@@ -198,6 +220,7 @@ pub fn resolve_with_short(tokens: &[Token]) -> (Vec<Option<Name>>, Vec<usize>) {
                 }
                 // What was waiting for a block inside these brackets had none.
                 body_at.retain(|&at| at < nest);
+                head_at.retain(|&at| at < nest);
                 for_block.retain(|w| w.nest < nest);
                 nest -= 1;
             }
@@ -217,7 +240,9 @@ pub fn resolve_with_short(tokens: &[Token]) -> (Vec<Option<Name>>, Vec<usize>) {
                 });
                 let body = body_at.contains(&nest);
                 body_at.retain(|&at| at < nest);
-                scopes.push(Scope { names, body, arm: None });
+                let head = head_at.pop_if(|at| *at == nest).is_some();
+                let made = matches!(i.checked_sub(1).and_then(kind), Some(TokenKind::Ident(_) | TokenKind::RBracket));
+                scopes.push(Scope { names, body, arm: None, record: (made && !body && !head).then_some(nest) });
             }
             TokenKind::RBrace => {
                 while scopes.last().is_some_and(|s| s.arm.is_some()) {
@@ -261,6 +286,8 @@ pub fn resolve_with_short(tokens: &[Token]) -> (Vec<Option<Name>>, Vec<usize>) {
                     }
                 }
             }
+            // `type Form: u8 =`: the type's name, though a `:` follows it.
+            TokenKind::Type if ident(i + 1).is_some() => out[i + 1] = Some(Name::Global),
             // A module's own `let`: a name of the module, though a `:` follows it.
             TokenKind::Let | TokenKind::Var if !in_body(&scopes) && ident(i + 1).is_some() => out[i + 1] = Some(Name::Global),
             TokenKind::Let | TokenKind::Var => {
@@ -293,12 +320,21 @@ pub fn resolve_with_short(tokens: &[Token]) -> (Vec<Option<Name>>, Vec<usize>) {
                     }
                 }
             }
+            TokenKind::If | TokenKind::Match => head_at.push(nest),
             TokenKind::Loop => {
-                // `loop x in ...` and `loop i, x in ...`.
+                head_at.push(nest);
+                // `loop x in ...` and `loop i, x in ...`, with `try` before the names or `&` before `x`.
                 let depth = scopes.len();
                 let mut k = i + 1;
+                if matches!(kind(k), Some(TokenKind::Try)) {
+                    k += 1;
+                }
                 let mut found = Vec::new();
-                while let Some(name) = ident(k) {
+                loop {
+                    if matches!(kind(k), Some(TokenKind::Amp)) {
+                        k += 1;
+                    }
+                    let Some(name) = ident(k) else { break };
                     found.push((name.to_string(), k));
                     k += 1;
                     if !matches!(kind(k), Some(TokenKind::Comma)) {
@@ -324,6 +360,8 @@ pub fn resolve_with_short(tokens: &[Token]) -> (Vec<Option<Name>>, Vec<usize>) {
                 }
             }
             TokenKind::FatArrow => {
+                // A guard's `if` has no block.
+                head_at.retain(|&at| at < nest);
                 let start = arm_start(tokens, i);
                 let end = (start..i).find(|&k| matches!(tokens[k].kind, TokenKind::If)).unwrap_or(i);
                 let mut read = Bound { tokens, names: Vec::new(), short: &mut short };
@@ -349,7 +387,7 @@ pub fn resolve_with_short(tokens: &[Token]) -> (Vec<Option<Name>>, Vec<usize>) {
                             for_block.push(Waiting { name, token, nest, depth });
                         }
                     } else {
-                        scopes.push(Scope { names: bound, body: false, arm: Some(nest) });
+                        scopes.push(Scope { names: bound, body: false, arm: Some(nest), record: None });
                     }
                 }
             }
@@ -371,6 +409,19 @@ pub fn resolve_with_short(tokens: &[Token]) -> (Vec<Option<Name>>, Vec<usize>) {
                         Some((_, token)) => Name::Local(*token),
                         None => Name::Global,
                     });
+                    // `P { x: 1, y }`: alone where a field begins.
+                    let alone = matches!(kind(i + 1), Some(TokenKind::Comma | TokenKind::RBrace | TokenKind::Newline));
+                    if alone && scopes.last().is_some_and(|s| s.record == Some(nest)) {
+                        let before = (0..i).rev().find(|&k| !matches!(tokens[k].kind, TokenKind::Newline)).unwrap_or(0);
+                        let field = match &tokens[before].kind {
+                            TokenKind::LBrace | TokenKind::Comma => true,
+                            // On a line of its own, after a field that has ended.
+                            _ => before + 1 < i && ends_value(tokens, before),
+                        };
+                        if field {
+                            short.push(i);
+                        }
+                    }
                 }
             }
             // `` `limit` `` in a pattern reads the name.
@@ -382,7 +433,7 @@ pub fn resolve_with_short(tokens: &[Token]) -> (Vec<Option<Name>>, Vec<usize>) {
         }
         i += 1;
     }
-    (out, short)
+    (out, short, scopes)
 }
 
 #[cfg(test)]
@@ -446,6 +497,32 @@ mod tests {
     fn a_struct_literals_fields_are_members_and_its_values_are_read() {
         let src = "fn f(a: i64) -> P {\n    var b = a\n    let (c, d) = pair(b)\n    return P { a: b, c: d }\n}\n\nextern \"k.dll\" fn g(a: i64) -> i64\nlet a: i64 = 1\n";
         assert_eq!(named(src), "f a@1 i64 P b@4 a@1 c@6 d@7 pair b@4 P a. b@4 c. d@7 g a@16 i64 i64 a i64");
+    }
+
+    #[test]
+    fn a_field_named_alone_in_a_record_made_is_told_from_a_block() {
+        // BUG 634: each name that stands for a field as well is written with a `!`.
+        let marked = |src: &str| {
+            let tokens = Lexer::new(src, 0, "t.str").tokenize().unwrap();
+            let mut out = src.to_string();
+            let mut short = resolve_with_short(&tokens).1;
+            short.sort();
+            for &i in short.iter().rev() {
+                out.insert(tokens[i].span.end(), '!');
+            }
+            out
+        };
+        for src in [
+            "fn f(a: i64) -> P {\n    return P { a!, b: a, c! }\n}\n",
+            "fn f(a: i64) -> P {\n    return m.P[i64] {\n        b: a +\n            a\n        a!\n        c: (a, a)\n    }\n}\n",
+            "fn f(a: i64, b: i64) -> i64 {\n    let c = if a { b } else { a }\n    loop a { b }\n    loop x in b { a }\n    return if (P { a! }).a == b { a } else { b }\n}\n",
+            "fn f(o: O, a: i64) -> P {\n    return match o {\n        n if n > a => P { a!, b: if a { n } else { a } }\n        _ => P { b: g(a, a), a! }\n    }\n}\n",
+            "fn f(a: i64) -> i64 {\n    match a { 1 => g(P { a! }), _ => g(a) }\n    let P { x!, y: z } = P { x: a, y: a }\n    return x\n}\n",
+        ] {
+            assert_eq!(marked(&src.replace('!', "")), src);
+        }
+        // A type's name is its own, though a `:` follows it.
+        assert_eq!(named("type Form: u8 =\n    | A\n\nfn Form.at(f: Form) -> Form { return f }\n"), "Form u8 A Form at. f@5 Form Form f@5");
     }
 
     #[test]

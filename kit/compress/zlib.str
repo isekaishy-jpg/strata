@@ -1,277 +1,335 @@
-//! Pure-Strata Adler-32 checksum and RFC 1950 / RFC 1951 Zlib stored-block framing built on `std.bin`.
+//! zlib (RFC 1950): deflate with two bytes in front and a checksum after it, as PNG, PDF, git and much else have it.
+//!
+//!     let small = zlib.compress(data, zlib.Settings { }, alloc)
+//!     var back = try zlib.decompress(small, 64 << 20, alloc)       // at most 64 MB
+//!     let n = try zlib.decompress_into(small, room)                // into a place of one's own
+//!     var r = try zlib.Reader.new(&file, zlib.Reading { }, alloc)  // a part at a time, an io.Reader itself
+//!     var w = zlib.Writer.new(&file, zlib.Settings { }, alloc)     // an io.Writer itself
 
-use std.bin
+use std.io
 use std.mem
 use std.vec
 use kit.compress.deflate
+use kit.compress.format
 
-let MOD_ADLER: u64 = 65521
+let PRIME: u64 = 65521
 
-up type ZlibErr =
-    | Truncated
-    | InvalidHeader
-    | UnsupportedDict
-    | UnsupportedBlockType
-    | CorruptBlock
-    | ChecksumMismatch
-    | Allocation
-
-/// Compute RFC 1950 Adler-32 checksum over raw bytes.
-up fn adler32(data: []u8) -> u32 {
-    var s1: u64 = 1
-    var s2: u64 = 0
-    // The sums are reduced once every 5,552 bytes, as zlib does (BUG 199: twice for every
-    // byte took seven times as long): no sum can pass 2^64 before then.
-    var at: i64 = 0
+/// The checksum that zlib has, of all that `update` is given.
+up type Adler32 = { a: u64 = 1, b: u64 = 0 }
+up fn Adler32.new() -> Adler32 { return Adler32 { } }
+up fn Adler32.update(s: *Adler32, data: []u8) {
+    var a = s.a
+    var b = s.b
+    var at = 0
+    // Neither sum can pass 2^64 in 5,552 bytes.
     loop at < data.len {
         let end = if data.len - at > 5552 { at + 5552 } else { data.len }
-        loop b in data[at..end] {
-            s1 += b as u64
-            s2 += s1
+        loop x in data[at..end] {
+            a += x as u64
+            b += a
         }
-        s1 %= MOD_ADLER
-        s2 %= MOD_ADLER
+        a %= PRIME
+        b %= PRIME
         at = end
     }
-    return ((s2 << 16) | s1) as u32
+    s.a = a
+    s.b = b
+}
+up fn Adler32.finish(s: *Adler32) -> u32 { return (s.b << 16 | s.a) as u32 }
+
+/// The checksum of `data` that zlib has. Weaker than a CRC for a few hundred bytes and less.
+up fn adler32(data: []u8) -> u32 {
+    var s = Adler32 { }
+    s.update(data)
+    return s.finish()
 }
 
-/// Wrap `data` into a valid RFC 1950 Zlib stream using RFC 1951 stored blocks (BTYPE=00).
-/// Automatically chunks payloads larger than 65,535 bytes and appends big-endian Adler-32.
-up fn try_wrap_stored(data: []u8, arena: mem.Allocator) -> []u8 ! ZlibErr {
-    // A header, five bytes for each block of up to 65,535 bytes (one empty block for no
-    // data) and a four-byte trailer, written in place in one block from `arena`.
-    let blocks = if data.len == 0 { 1 as i64 } else { (data.len + 65534) / 65535 }
-    let size = 2 + blocks * 5 + data.len + 4
-    let bytes = mem.try_alloc_bytes(arena, size)
-    if bytes == null { return err(ZlibErr.Allocation) }
-    let out = bytes[0..size]
-    // RFC 1950 header: CMF=0x78 (DEFLATE, 32K window), FLG=0x01 (FCHECK valid, no dict)
-    out[0] = 0x78
-    out[1] = 0x01
-    var at: i64 = 2
-    var pos: i64 = 0
-    loop _ in 0..blocks {
-        let chunk = if data.len - pos > 65535 { 65535 as i64 } else { data.len - pos }
-        // BFINAL on the last block; LEN and its complement NLEN, little-endian.
-        out[at] = if pos + chunk >= data.len { 0x01 as u8 } else { 0x00 as u8 }
-        out[at + 1] = (chunk & 0xFF) as u8
-        out[at + 2] = (chunk >> 8) as u8
-        out[at + 3] = (~chunk & 0xFF) as u8
-        out[at + 4] = ((~chunk >> 8) & 0xFF) as u8
-        at += 5
-        if chunk > 0 { mem.copy_bytes(^out[at], ^data[pos], chunk) }
-        at += chunk
-        pos += chunk
-    }
-    // RFC 1950 Adler-32 trailer (big-endian)
-    let sum = adler32(data)
-    out[at] = (sum >> 24) as u8
-    out[at + 1] = ((sum >> 16) & 0xFF) as u8
-    out[at + 2] = ((sum >> 8) & 0xFF) as u8
-    out[at + 3] = (sum & 0xFF) as u8
+fn high_first(b: []u8) -> u32 { return (b[0] as u32) << 24 | (b[1] as u32) << 16 | (b[2] as u32) << 8 | b[3] as u32 }
+
+// How long the head is that `data` begins with, 2 or 6 bytes. `dictionary` is the one there is.
+fn head(data: []u8, dictionary: []u8) -> i64 ! format.Err {
+    if data.len < 2 { return err(format.Err.Truncated) }
+    if (data[0] & 15) != 8 || (data[0] >> 4) > 7 || ((data[0] as u32) << 8 | data[1] as u32) % 31 != 0 { return err(format.Err.NotThis) }
+    if (data[1] & 0x20) == 0 { return ok(2) }
+    if data.len < 6 { return err(format.Err.Truncated) }
+    if dictionary.len == 0 || high_first(data[2..6]) != adler32(dictionary) { return err(format.Err.Mismatch) }
+    return ok(6)
+}
+fn check(data: []u8, at: i64, sum: u32) -> void ! format.Err {
+    if data.len - at < 4 { return err(format.Err.Truncated) }
+    return if high_first(data[at..at + 4]) == sum { ok() } else { err(format.Err.Mismatch) }
+}
+
+/// `data` unpacked, at most `most` bytes. What follows its end is passed over. `Mismatch` if it needs a dictionary:
+/// `decompress_with`.
+up fn decompress(data: []u8, most: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    let at = try head(data, "")
+    var out = vec.Vec.new[u8](alloc)
+    errdefer out.free()
+    let n = try deflate.append(data[at..], &out, 0, most)
+    try check(data, at + n, adler32(out.slice()))
     return ok(out)
 }
 
-up fn wrap_stored(data: []u8, arena: mem.Allocator) -> []u8 {
-    return try_wrap_stored(data, arena) catch { panic("zlib allocation") }
-}
-
-/// Decode and Adler-32-verify an RFC 1950 Zlib stored-block stream.
-up fn unwrap_stored(stream: []u8, arena: mem.Allocator) -> []u8 ! ZlibErr {
-    var r = bin.Reader.new(stream)
-
-    let cmf = r.read_u8() catch { return err(ZlibErr.Truncated) }
-    let flg = r.read_u8() catch { return err(ZlibErr.Truncated) }
-
-    let cm = cmf & 0x0f
-    let cinfo = (cmf >> 4) & 0x0f
-    let hdr16 = ((cmf as u64) << 8) | (flg as u64)
-    if cm != 8 || cinfo > 7 || (hdr16 % 31) != 0 {
-        return err(ZlibErr.InvalidHeader)
-    }
-    if (flg & 0x20) != 0 {
-        return err(ZlibErr.UnsupportedDict)
-    }
-
-    var acc = vec.Vec.new[u8](&mem.heap)
-    defer acc.free()
-
-    loop {
-        let b_hdr = r.read_u8() catch { return err(ZlibErr.Truncated) }
-        let bfinal = (b_hdr & 0x01) != 0
-        let btype = (b_hdr >> 1) & 0x03
-        if btype != 0 {
-            return err(ZlibErr.UnsupportedBlockType)
-        }
-        let len16 = r.read_u16_le() catch { return err(ZlibErr.Truncated) }
-        let nlen16 = r.read_u16_le() catch { return err(ZlibErr.Truncated) }
-        if (((len16 as u64) ^ (nlen16 as u64)) & 0xffff) != 0xffff {
-            return err(ZlibErr.CorruptBlock)
-        }
-        let n = len16 as i64
-        let block = r.read_bytes(n) catch { return err(ZlibErr.Truncated) }
-        var i: i64 = 0
-        loop i < n {
-            acc.push(block[i])
-            i += 1
-        }
-        if bfinal {
-            break
-        }
-    }
-
-    let expected_adler = r.read_u32_be() catch { return err(ZlibErr.Truncated) }
-    let decoded_slice = acc.slice()
-    let actual_adler = adler32(decoded_slice)
-    if actual_adler != expected_adler {
-        return err(ZlibErr.ChecksumMismatch)
-    }
-
-    let out = mem.alloc_bytes(arena, acc.len + 1)
-    var k: i64 = 0
-    loop k < acc.len {
-        out[k] = acc.ptr[k]
-        k += 1
-    }
-    out[acc.len] = 0
-    return ok(out[0..acc.len])
-}
-
-/// Compress `data` into an RFC 1950 zlib stream at `level`, 0 (stored) to 9 (smallest) as in
-/// zlib (`kit.compress.deflate`).
-up fn compress(data: []u8, level: i64, alloc: mem.Allocator) -> vec.Vec[u8] {
+/// The same for what was packed with a dictionary, `Mismatch` if it was another; and for what was packed without.
+up fn decompress_with(data: []u8, dictionary: []u8, most: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    let at = try head(data, dictionary)
     var out = vec.Vec.new[u8](alloc)
-    // CMF: deflate with a 32 KiB window; FLG: the level's speed, and a check making the pair a
-    // multiple of 31.
-    let cmf: i64 = 0x78
-    let speed: i64 = if level < 2 { 0 } else if level < 6 { 1 } else if level == 6 { 2 } else { 3 }
-    var flg = speed << 6
-    flg += 31 - ((cmf * 256 + flg) % 31)
-    out.push(cmf as u8)
-    out.push(flg as u8)
-    var body = deflate.deflate(data, level, &mem.heap)
-    out.reserve(body.len + 4)
-    loop i in 0..body.len {
-        out.push(body.ptr[i])
-    }
-    body.free()
-    let a = adler32(data)
-    out.push((a >> 24) as u8)
-    out.push((a >> 16) as u8)
-    out.push((a >> 8) as u8)
-    out.push(a as u8)
-    return out
-}
-
-/// Decode an RFC 1950 zlib stream of any DEFLATE blocks and check its Adler-32.
-fn decode(stream: []u8, size: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! ZlibErr {
-    if stream.len < 6 {
-        return err(ZlibErr.Truncated)
-    }
-    let cmf = stream[0] as u64
-    let flg = stream[1] as u64
-    if (cmf & 0x0f) != 8 || (cmf >> 4) > 7 || ((cmf << 8) | flg) % 31 != 0 {
-        return err(ZlibErr.InvalidHeader)
-    }
-    if (flg & 0x20) != 0 {
-        return err(ZlibErr.UnsupportedDict)
-    }
-    var out = vec.Vec.new[u8](alloc)
-    if size > 0 {
-        out.try_reserve(size) catch { return err(ZlibErr.Allocation) }
-    }
-    let limit: i64 = if size < 0 { 0x7fffffffffffffff } else { size }
-    let used = deflate.inflate_bounded(stream[2..stream.len], &out, limit) catch |e| {
-        out.free()
-        if e == deflate.DeflateErr.Allocation { return err(ZlibErr.Allocation) }
-        return err(if e == deflate.DeflateErr.Truncated { ZlibErr.Truncated } else { ZlibErr.CorruptBlock })
-    }
-    if size >= 0 && out.len != size {
-        out.free()
-        return err(ZlibErr.CorruptBlock)
-    }
-    let at = 2 + used
-    if at + 4 > stream.len {
-        out.free()
-        return err(ZlibErr.Truncated)
-    }
-    let expected = ((stream[at] as u32) << 24) | ((stream[at + 1] as u32) << 16) | ((stream[at + 2] as u32) << 8) | (stream[at + 3] as u32)
-    if adler32(out.slice()) != expected {
-        out.free()
-        return err(ZlibErr.ChecksumMismatch)
+    errdefer out.free()
+    if at == 6 { out.extend(dictionary) }
+    let k = out.len
+    let n = try deflate.append(data[at..], &out, k, most)
+    try check(data, at + n, adler32(out.slice()[k..]))
+    if k > 0 {
+        mem.move_bytes(out.ptr, ^out.ptr[k], out.len - k)
+        out.truncate(out.len - k)
     }
     return ok(out)
 }
 
-up fn decompress(stream: []u8, alloc: mem.Allocator) -> vec.Vec[u8] ! ZlibErr {
-    return decode(stream, -1, alloc)
+/// Unpacks `data` to the front of `room` and says how many bytes that was; `TooLarge` if it does not fit. Takes no memory.
+up fn decompress_into(data: []u8, room: []u8) -> i64 ! format.Err {
+    let at = try head(data, "")
+    let went = try deflate.front_into(data[at..], room)
+    try check(data, at + went.read, adler32(room[0..went.written]))
+    return ok(went.written)
 }
 
-/// Decode exactly the declared number of bytes, bounding expansion before every write.
-up fn decompress_exact(stream: []u8, size: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! ZlibErr {
-    if size < 0 { return err(ZlibErr.CorruptBlock) }
-    return decode(stream, size, alloc)
+/// What a `Reader` is to do.
+up type Reading = {
+    /// How many bytes may come out in all.
+    most: i64 = 1 << 40,
+    /// What it was packed with, if it was.
+    dictionary: []u8 = "",
 }
 
+/// Unpacks as it is read: an `io.Reader` over another. Takes 210 KB.
+up type Reader = {
+    d: deflate.Reader,
+    sum: Adler32,
+    done: bool,
+    failed: ?format.Err,
+}
 
-// =================================================================================
-// Tests
-// =================================================================================
+/// Reads the first bytes of `from`: `NotThis` if they are not zlib's.
+up fn Reader.new(from: io.Reader, how: Reading, alloc: mem.Allocator) -> Reader ! format.Err {
+    var d = try deflate.Reader.new(from, deflate.Reading { most: how.most, dictionary: how.dictionary }, alloc)
+    errdefer d.free()
+    let two = try d.from.have(2)
+    let long = if (two[1] & 0x20) != 0 && (two[0] & 15) == 8 { 6 } else { 2 }
+    d.from.skip(try head(try d.from.have(long), how.dictionary))
+    return ok(Reader { d, sum: Adler32 { }, done: false, failed: null })
+}
+up fn Reader.free(r: *Reader) { r.d.free() }
+fn Reader.end(r: *Reader) -> void ! format.Err {
+    try check(try r.d.from.have(4), 0, r.sum.finish())
+    r.d.from.skip(4)
+    r.done = true
+    return ok()
+}
+/// The next bytes, as many as there are at once and `buf` has room for; 0 at the end, once the checksum was right. After a
+/// failure `why` has it.
+up fn Reader.read_some(r: *Reader, buf: []u8) -> i64 ! io.IoErr {
+    if r.done || buf.len == 0 { return ok(0) }
+    if r.failed != null { return err(io.IoErr.Failed) }
+    let n = r.d.read_some(buf) catch |e| {
+        r.failed = r.d.why()
+        return err(e)
+    }
+    r.sum.update(buf[0..n])
+    if n == 0 {
+        r.end() catch |e| {
+            r.failed = e
+            return err(io.IoErr.Failed)
+        }
+    }
+    return ok(n)
+}
+/// Why reading failed, `null` if it did not.
+up fn Reader.why(r: *Reader) -> ?format.Err { return r.failed }
 
-test "zlib" {
-    var arena = mem.Arena.pages(262144)
-    defer arena.destroy()
+// ---------------------------------------------------------------------------
+// Writing
 
-    // 1. Standard RFC 1950 Adler-32 vectors
+/// How hard to try, as in `deflate`, whose efforts these are.
+up let Stored: deflate.Effort = deflate.Stored
+up let Fast: deflate.Effort = deflate.Fast
+up let Usual: deflate.Effort = deflate.Usual
+up let Small: deflate.Effort = deflate.Small
+up let Smallest: deflate.Effort = deflate.Smallest
+
+up type Settings = {
+    effort: deflate.Effort = Usual,
+    /// What the reader has as well, as if it came before: it has to be given the same. Only the last 32 KB count.
+    dictionary: []u8 = "",
+}
+
+fn put32(out: *vec.Vec[u8], x: u32) { loop k in 0..4 { out.push((x >> (24 - 8 * k) as u32) as u8) } }
+fn put_head(out: *vec.Vec[u8], s: *Settings) {
+    let more = if s.dictionary.len > 0 { 0x20 } else { 0 }
+    // Deflate with a window of 32 KB, the effort, and what makes both together a multiple of 31.
+    let two = 0x7800 | (s.effort.told as i64) << 6 | more
+    let whole = two + 31 - two % 31
+    out.push((whole >> 8) as u8)
+    out.push(whole as u8)
+    if more > 0 { put32(out, adler32(s.dictionary)) }
+}
+fn put_end(out: *vec.Vec[u8], sum: u32) { put32(out, sum) }
+
+/// `data` packed behind what is in `out`, which is given back. For formats that have zlib inside.
+up fn compress_onto(out: vec.Vec[u8], data: []u8, s: Settings, alloc: mem.Allocator) -> vec.Vec[u8] {
+    var all = out
+    put_head(&all, &s)
+    all = deflate.compress_onto(all, data, deflate.Settings { effort: s.effort, dictionary: s.dictionary }, alloc)
+    put_end(&all, adler32(data))
+    return all
+}
+/// `data` packed.
+up fn compress(data: []u8, s: Settings, alloc: mem.Allocator) -> vec.Vec[u8] { return compress_onto(vec.Vec.new[u8](alloc), data, s, alloc) }
+
+/// Packs what is written to it: an `io.Writer` to another. Holds 300 KB, and what the effort looks things up in.
+up type Writer = { d: deflate.Writer, sum: Adler32, done: bool = false }
+
+/// Packs to `to`. `finish` has to be called at the end; `free` in any case.
+up fn Writer.new(to: io.Writer, s: Settings, alloc: mem.Allocator) -> Writer {
+    var w = Writer { d: deflate.Writer.new(to, deflate.Settings { effort: s.effort, dictionary: s.dictionary }, alloc), sum: Adler32 { } }
+    put_head(&w.d.k.out, &s)
+    return w
+}
+/// Takes all of `b`, and says how many bytes that was: 0 once writing to the other failed.
+up fn Writer.write_some(w: *Writer, b: []u8) -> i64 {
+    w.sum.update(b)
+    return w.d.write_some(b)
+}
+/// Sends on all there is so far, so that the other end can read it. Each time costs 5 bytes and more.
+up fn Writer.flush(w: *Writer) { w.d.flush() }
+/// Writes the end. `Failed` if anything did not arrive.
+up fn Writer.finish(w: *Writer) -> void ! format.Err {
+    if !w.done {
+        w.done = true
+        try w.d.finish()
+        put_end(&w.d.k.out, w.sum.finish())
+        w.d.to.send(w.d.k.out.slice())
+    }
+    return if w.d.to.failed { err(format.Err.Failed) } else { ok() }
+}
+/// Gives its memory back. Without `finish` before it, what was written is refused as `Truncated`.
+up fn Writer.free(w: *Writer) { w.d.free() }
+
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use kit.compress.base.prove
+
+test "adler32 is the standard's" {
     assert(adler32("") == 1)
     assert(adler32("Wikipedia") == 0x11e60398)
+}
 
-    // 2. Exact RFC 1950 wire format for "Wikipedia"
-    let z = wrap_stored("Wikipedia", &arena)
-    // 2 (hdr) + 5 (block hdr) + 9 (data) + 4 (adler32) = 20 bytes
-    assert(z.len == 20)
-    assert(z[0] == 0x78 && z[1] == 0x01)
-    assert(z[2] == 0x01 && z[3] == 9 && z[4] == 0 && z[5] == 0xf6 && z[6] == 0xff)
-    assert(z[16] == 0x11 && z[17] == 0xe6 && z[18] == 0x03 && z[19] == 0x98)
-
-    let dec = try unwrap_stored(z, &arena)
-    assert(dec as str == "Wikipedia")
-
-    // 3. Empty stream round-trip
-    let z_emp = wrap_stored("", &arena)
-    let dec_emp = try unwrap_stored(z_emp, &arena)
-    assert(dec_emp.len == 0)
-
-    // 4. Multi-block (>65535 bytes) round-trip
-    let big_len: i64 = 70000
-    let big = mem.alloc_bytes(&arena, big_len)
-    var i: i64 = 0
-    loop i < big_len {
-        big[i] = ((i * 13 + 7) & 0xff) as u8
-        i += 1
+test "a dictionary is asked for and checked" {
+    let before = "Content-Type: text/html; charset=utf-8\r\n"
+    let text = "Content-Type: text/plain; charset=utf-8\r\nX: 1\r\n"
+    // By zlib, with that dictionary.
+    let small: [28]u8 = [
+        120, 249, 47, 42, 13, 251, 115, 198, 84, 87, 144, 147, 152, 153, 135, 161, 48, 194, 74, 193,
+        144, 151, 11, 0, 152, 248, 15, 84,
+    ]
+    var a = try decompress_with(small[..], ^before[..], text.len, &testing.alloc)
+    defer a.free()
+    assert((a.slice() as str) == text)
+    var fails = 0
+    loop k in 0..2 {
+        var x = decompress_with(small[..], if k == 0 { "" } else { "another" }, 100, &testing.alloc) catch |e| {
+            if e == format.Err.Mismatch { fails += 1 }
+            continue
+        }
+        x.free()
     }
-    let z_big = wrap_stored(big[0..big_len], &arena)
-    let dec_big = try unwrap_stored(z_big, &arena)
-    assert(dec_big.len == big_len)
-    assert(dec_big[0] == 7 && dec_big[65535] == big[65535] && dec_big[69999] == big[69999])
+    assert(fails == 2)
+    var from = prove.Pieces { data: small[..], piece: 1 }
+    var r = try Reader.new(&from, Reading { dictionary: ^before[..] }, &testing.alloc)
+    defer r.free()
+    var b: [100]u8 = [0; 100]
+    assert(prove.arrives(&r, ^text[..]) && (r.read_some(b[..]) catch -1) == 0)
+    // One without is read as well by whoever has one.
+    var plain = compress(^text[..], Settings { }, &testing.alloc)
+    defer plain.free()
+    var c = try decompress_with(plain.slice(), ^before[..], 100, &testing.alloc)
+    defer c.free()
+    assert((c.slice() as str) == text)
+    // What is packed with one here is as small as zlib's, whole and in parts.
+    var with = compress(^text[..], Settings { dictionary: ^before[..] }, &testing.alloc)
+    defer with.free()
+    var to = prove.Sink { out: vec.Vec.new[u8](&testing.alloc) }
+    defer to.out.free()
+    var w = Writer.new(&to, Settings { dictionary: ^before[..] }, &testing.alloc)
+    defer w.free()
+    let _ = w.write_some(^text[..])
+    try w.finish()
+    assert(with.len <= small.len && (to.out.slice() as str) == (with.slice() as str))
+    var e = try decompress_with(with.slice(), ^before[..], 100, &testing.alloc)
+    defer e.free()
+    assert((e.slice() as str) == text)
+}
 
-    // 5. Corruption detection: ChecksumMismatch, CorruptBlock, InvalidHeader
-    var errs: i64 = 0
-    z[8] = z[8] ^ 0x01
-    let _ = unwrap_stored(z, &arena) catch |e| {
-        if e == ZlibErr.ChecksumMismatch { errs += 1 }
-        z
+// As `prove` wants it.
+test type Whole = { s: Settings }
+test fn Whole.compress(w: *Whole, data: []u8, alloc: mem.Allocator) -> vec.Vec[u8] { return compress(data, w.s, alloc) }
+test fn Whole.decompress(w: *Whole, data: []u8, most: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    let room = mem.alloc_bytes(&testing.alloc, 300000)
+    defer testing.alloc.free(room, 300000, 1)
+    // Into a place it is refused for the same reason, or gives the same.
+    var why: ?format.Err = null
+    let n = decompress_into(data, room[0..if most < 300000 { most } else { 300000 }]) catch |e| {
+        why = e
+        0
     }
-    z[5] = 0x00
-    let _ = unwrap_stored(z, &arena) catch |e| {
-        if e == ZlibErr.CorruptBlock { errs += 1 }
-        z
+    var out = decompress(data, most, alloc) catch |e| {
+        if most < 300000 { assert(why != null && why == e) }
+        return err(e)
     }
-    z[0] = 0x77
-    let _ = unwrap_stored(z, &arena) catch |e| {
-        if e == ZlibErr.InvalidHeader { errs += 1 }
-        z
+    if most <= 300000 { assert(why == null && (out.slice() as str) == (room[0..n] as str)) }
+    return ok(out)
+}
+test fn Whole.pack(w: *Whole, data: []u8, to: io.Writer, piece: i64, alloc: mem.Allocator) -> void ! format.Err {
+    var x = Writer.new(to, w.s, alloc)
+    defer x.free()
+    var at = 0
+    loop at < data.len {
+        let n = if data.len - at < piece { data.len - at } else { piece }
+        if x.write_some(data[at..at + n]) != n { return err(format.Err.Failed) }
+        at += n
     }
-    assert(errs == 3)
+    return x.finish()
+}
+test fn Whole.unpack(w: *Whole, from: io.Reader, to: io.Writer, piece: i64, alloc: mem.Allocator) -> void ! format.Err {
+    var r = try Reader.new(from, Reading { }, alloc)
+    defer r.free()
+    return prove.pump(&r, to, piece, alloc)
+}
+
+test "it is right whole and in parts" {
+    var w = Whole { s: Settings { effort: Fast } }
+    let wrong = prove.right(&w, prove.Promise { }, &testing.alloc)
+    assert(wrong == null)
+    let cut = prove.streams(&w, &w, &testing.alloc)
+    assert(cut == null)
+}
+
+test "after a flush the other end has all there is, and asks for nothing" {
+    var to = prove.Sink { out: vec.Vec.new[u8](&testing.alloc) }
+    defer to.out.free()
+    var w = Writer.new(&to, Settings { }, &testing.alloc)
+    defer w.free()
+    var all = vec.Vec.new[u8](&testing.alloc)
+    defer all.free()
+    loop part in ["a", "hello, are you there?", "", "yes, I am there, are you there? hello", "x"][..] {
+        all.extend(^part[..])
+        let _ = w.write_some(^part[..])
+        w.flush()
+        var wire = prove.Wire { data: to.out.slice() }
+        var r = try Reader.new(&wire, Reading { }, &testing.alloc)
+        defer r.free()
+        assert(prove.arrives(&r, all.slice()))
+    }
 }

@@ -7,7 +7,8 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::fs::MetadataExt;
+use std::os::windows::io::FromRawHandle;
 use std::rc::{Rc, Weak};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -21,11 +22,18 @@ pub mod err {
     pub const SHARING_VIOLATION: u32 = 32;
     pub const FILE_EXISTS: u32 = 80;
     pub const INVALID_PARAMETER: u32 = 87;
+    pub const DISK_FULL: u32 = 112;
+    pub const BUFFER_OVERFLOW: u32 = 111;
     pub const INSUFFICIENT_BUFFER: u32 = 122;
+    pub const INVALID_NAME: u32 = 123;
     pub const NEGATIVE_SEEK: u32 = 131;
+    pub const NOT_ENOUGH_MEMORY: u32 = 8;
+    pub const GEN_FAILURE: u32 = 31;
+    pub const TOO_MANY_POSTS: u32 = 298;
     pub const DIR_NOT_EMPTY: u32 = 145;
     pub const ALREADY_EXISTS: u32 = 183;
     pub const ENVVAR_NOT_FOUND: u32 = 203;
+    pub const NOT_A_FOLDER: u32 = 267;
     pub const TIMEOUT: u32 = 1460;
 }
 
@@ -43,6 +51,30 @@ mod win {
     unsafe extern "system" {
         pub fn CoTaskMemFree(p: *mut u16);
     }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub fn GetFullPathNameW(path: *const u16, room: u32, whole: *mut u16, name: *mut *mut u16) -> u32;
+        pub fn GetFileAttributesExW(path: *const u16, level: i32, about: *mut [u32; 9]) -> i32;
+        pub fn SetFileAttributesW(path: *const u16, marks: u32) -> i32;
+        pub fn CreateFileW(path: *const u16, access: u32, share: u32, safe: *const u8, how: u32, flags: u32, like: isize) -> isize;
+        pub fn DeleteFileW(path: *const u16) -> i32;
+        pub fn CreateDirectoryW(path: *const u16, safe: *const u8) -> i32;
+        pub fn RemoveDirectoryW(path: *const u16) -> i32;
+        pub fn MoveFileExW(from: *const u16, to: *const u16, how: u32) -> i32;
+        pub fn CopyFileW(from: *const u16, to: *const u16, only_new: i32) -> i32;
+        pub fn GetLastError() -> u32;
+        pub fn GetComputerNameW(name: *mut u16, room: *mut u32) -> i32;
+    }
+}
+
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+    safe fn RtlUpcaseUnicodeChar(unit: u16) -> u16;
+}
+
+/// `name` as Windows compares names, by its own table of letters: the UTF-16 units of its capitals.
+pub fn capitals(name: &str) -> Vec<u16> {
+    name.encode_utf16().map(|unit| RtlUpcaseUnicodeChar(unit)).collect()
 }
 
 /// 100-nanosecond ticks from 1601 to 1970, and to 2026-01-01, where an isolated clock starts.
@@ -130,7 +162,7 @@ pub struct Host {
     /// The isolated file system, by lower-case path.
     memory: HashMap<String, Node>,
     start: Instant,
-    /// Milliseconds the isolated clock has been moved by sleeping and waiting.
+    /// Milliseconds the clock has been moved by sleeping and waiting that rails did not do.
     waited_ms: u64,
     /// What the program reads from standard input, when rails gives it (a test's number, as the
     /// test runner sends it), and how much it has read.
@@ -163,10 +195,43 @@ impl Node {
     }
 }
 
+/// How long a file of the isolated file system, which is in rails' memory, may be.
+const ISOLATED_MOST: usize = 1 << 31;
+
 /// Taking a file's name away, or giving it another: what has it open must share that.
 const TAKING_AWAY: Opened = Opened { read: false, write: false, append: false, delete: true, share: SHARE_READ | SHARE_WRITE | SHARE_DELETE };
 /// Putting another file in its place: nothing may have it open.
 const REPLACING: Opened = Opened { share: 0, ..TAKING_AWAY };
+
+/// `s` as Windows' `W` calls take it.
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
+/// What a call to Windows came to, by whether it did it.
+fn did(done: i32) -> Result<(), u32> {
+    if done != 0 { Ok(()) } else { Err(unsafe { win::GetLastError() }) }
+}
+
+/// What is at a path, a link itself, as `GetFileAttributesEx` tells it: its attributes, when it was
+/// made, last read and last written, and its size. Of what is isolated, those times are now.
+#[derive(Clone, Copy)]
+pub struct About {
+    pub marks: u32,
+    pub times: [u64; 3],
+    pub size: u64,
+}
+
+impl About {
+    pub fn dir(&self) -> bool {
+        self.marks & 0x10 != 0
+    }
+}
+
+/// The attributes of a folder, or of a file as it is made: to be archived.
+fn marks_of(dir: bool) -> u32 {
+    if dir { 0x10 } else { 0x20 }
+}
 
 impl Host {
     /// The world for a program: the host's, or with `isolate` an empty one. `program` is the
@@ -177,7 +242,9 @@ impl Host {
         } else {
             let cwd = std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_else(|_| "C:\\".into());
             let exe = std::path::absolute(program).map(|p| p.display().to_string()).unwrap_or_else(|_| program.to_string());
-            (std::env::vars().collect(), cwd, exe)
+            // One that is no text is as near to it as text comes.
+            let vars = std::env::vars_os().map(|(n, v)| (n.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()));
+            (vars.collect(), cwd, exe)
         };
         // A program's own name is read up to the next quote, whatever is in it.
         let mut line = if exe_path.contains([' ', '\t']) { format!("\"{exe_path}\"") } else { exe_path.clone() };
@@ -201,7 +268,7 @@ impl Host {
         };
         if isolate {
             for dir in ["C:", ISOLATED_DIR, &format!("{ISOLATED_DIR}\\temp")] {
-                host.memory.insert(dir.to_ascii_lowercase(), Node { name: dir.rsplit('\\').next().unwrap_or(dir).to_string(), data: None });
+                host.memory.insert(Self::key(dir), Node { name: dir.rsplit('\\').next().unwrap_or(dir).to_string(), data: None });
             }
         }
         host
@@ -210,14 +277,21 @@ impl Host {
     // ------------------------------------------------------------------ environment
 
     pub fn var(&self, name: &str) -> Option<&str> {
-        self.vars.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+        let name = capitals(name);
+        self.vars.iter().find(|(n, _)| capitals(n) == name).map(|(_, v)| v.as_str())
     }
 
-    pub fn set_var(&mut self, name: &str, value: Option<&str>) {
-        self.vars.retain(|(n, _)| !n.eq_ignore_ascii_case(name));
+    pub fn set_var(&mut self, name: &str, value: Option<&str>) -> Result<(), u32> {
+        // A name may begin with `=`, as Windows' own `=C:` does, and has no other.
+        if name.is_empty() || name.chars().skip(1).any(|c| c == '=') {
+            return Err(err::INVALID_PARAMETER);
+        }
+        let as_compared = capitals(name);
+        self.vars.retain(|(n, _)| capitals(n) != as_compared);
         if let Some(v) = value {
             self.vars.push((name.to_string(), v.to_string()));
         }
+        Ok(())
     }
 
     /// Up to `n` bytes of standard input: what rails gives the program, the host's own, or
@@ -309,7 +383,7 @@ impl Host {
             // An instruction is 10 ns of an isolated program's time.
             steps / 10 + self.waited_ms * 10_000
         } else {
-            (self.start.elapsed().as_nanos() / 100) as u64
+            (self.start.elapsed().as_nanos() / 100) as u64 + self.waited_ms * 10_000
         }
     }
 
@@ -318,7 +392,7 @@ impl Host {
         if self.isolate {
             ISOLATED_START + self.ticks(steps)
         } else {
-            FILETIME_1970 + (SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() / 100) as u64)
+            FILETIME_1970 + (SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() / 100) as u64) + self.waited_ms * 10_000
         }
     }
 
@@ -328,12 +402,15 @@ impl Host {
         3_600_000 + self.ticks(steps) / 10_000
     }
 
-    /// The clock moved on by `ms`, as a sleep or a wait that ran out moves an isolated one.
+    /// The clock moved on by `ms`, as a sleep or a wait that ran out moves it: an isolated one at once, and
+    /// the host's by waiting, though no longer than ten seconds.
     pub fn wait(&mut self, ms: u64) {
         if self.isolate {
             self.waited_ms += ms;
         } else {
-            std::thread::sleep(std::time::Duration::from_millis(ms.min(10_000)));
+            let slept = ms.min(10_000);
+            std::thread::sleep(std::time::Duration::from_millis(slept));
+            self.waited_ms += ms - slept;
         }
     }
 
@@ -345,9 +422,75 @@ impl Host {
         if path.is_empty() {
             return String::new();
         }
-        let whole = std::path::absolute(std::path::Path::new(&self.cwd).join(path)).map_or_else(|_| path.to_string(), |p| p.display().to_string());
+        let whole = if path.starts_with("\\\\?\\") { path.to_string() } else { self.full(path) };
         let bare = whole.trim_end_matches('\\');
         if bare.ends_with(':') { format!("{bare}\\") } else { bare.to_string() }
+    }
+
+    /// `path` made whole against the current directory, as `GetFullPathName` gives it.
+    pub fn full(&self, path: &str) -> String {
+        // Windows would take the folder rails is in for the program's, so it is put before what is not whole.
+        let units: Vec<u16> = path.encode_utf16().take(3).collect();
+        let slash = |i: usize| units.get(i).is_some_and(|&u| u == 0x5C || u == 0x2F);
+        let root = if self.cwd.starts_with("\\\\") {
+            // `\\server\share`.
+            self.cwd.match_indices('\\').nth(3).map_or(self.cwd.as_str(), |(i, _)| &self.cwd[..i])
+        } else {
+            self.cwd.get(..2).unwrap_or("")
+        };
+        let joined = if slash(0) && slash(1) || units.get(1) == Some(&0x3A) && (slash(2) || !path.get(..2).is_some_and(|d| d.eq_ignore_ascii_case(root))) {
+            path.to_string()
+        } else if slash(0) {
+            format!("{root}{path}")
+        } else if units.get(1) == Some(&0x3A) {
+            format!("{}\\{}", self.cwd.trim_end_matches('\\'), &path[2..])
+        } else {
+            format!("{}\\{path}", self.cwd.trim_end_matches('\\'))
+        };
+        // `c:` alone is the folder itself.
+        let joined = if path.len() == 2 && path.ends_with(':') && joined.len() > 3 { joined.trim_end_matches('\\').to_string() } else { joined };
+        let from = wide(&joined);
+        let mut whole = vec![0u16; 300];
+        loop {
+            // SAFETY: `from` ends with a NUL, and `whole` has the room said.
+            let n = unsafe { win::GetFullPathNameW(from.as_ptr(), whole.len() as u32, whole.as_mut_ptr(), std::ptr::null_mut()) } as usize;
+            if n == 0 {
+                return path.to_string();
+            }
+            if n < whole.len() {
+                return String::from_utf16_lossy(&whole[..n]);
+            }
+            whole.resize(n + 1, 0);
+        }
+    }
+
+    /// `path` for a call to Windows of its own: whole, and otherwise as the program gives it.
+    fn real(&self, path: &str) -> Vec<u16> {
+        if path.is_empty() || path.starts_with("\\\\?\\") {
+            return wide(path);
+        }
+        // A folder's name that ends with `/` is opened with another error than one that ends with `\`.
+        let mut whole = self.full(path);
+        if path.ends_with('/') && whole.ends_with('\\') {
+            whole.pop();
+            whole.push('/');
+        }
+        wide(&whole)
+    }
+
+    /// The folder the program is in stays: Windows keeps it for the program, which only rails knows is there.
+    fn not_here(&self, path: &str) -> Result<(), u32> {
+        if Self::key(path) == Self::key(&self.cwd) { Err(err::SHARING_VIOLATION) } else { Ok(()) }
+    }
+
+    /// Whether `path` can name what is there, or `new` what is to be made: with none of the letters a
+    /// name may not have, and not ended as a folder's is where it is a file's.
+    fn nameable(&self, path: &str, new: bool) -> Result<(), u32> {
+        let whole = self.resolve(path);
+        let there = self.memory.get(&Self::key(&whole));
+        let ended = path.ends_with(['\\', '/']) && there.map_or(new, |n| n.data.is_some());
+        let odd = |(i, c): (usize, char)| matches!(c, '<' | '>' | '"' | '|' | '?' | '*' | '\0'..='\x1F') || c == ':' && i != 1;
+        if ended || !whole.starts_with("\\\\") && whole.chars().enumerate().any(odd) { Err(err::INVALID_NAME) } else { Ok(()) }
     }
 
     /// Whether `path` is a drive's own folder, which is in no other.
@@ -355,13 +498,15 @@ impl Host {
         self.resolve(path).ends_with(":\\")
     }
 
+    /// What the file at `path`, a whole path, goes by: `\\?\C:\x`, as `std` writes a long path, is `C:\x`.
     fn key(path: &str) -> String {
-        path.trim_end_matches('\\').to_ascii_lowercase()
+        let plain = path.strip_prefix("\\\\?\\").filter(|rest| rest.as_bytes().get(1) == Some(&b':')).unwrap_or(path);
+        String::from_utf16_lossy(&capitals(plain.trim_end_matches('\\')))
     }
 
     /// Why nothing isolated is at `path`: it is not in its folder, or the folder is not there.
     fn missing(&self, path: &str) -> u32 {
-        if self.memory.contains_key(&Self::key(Self::parent(path))) { err::FILE_NOT_FOUND } else { err::PATH_NOT_FOUND }
+        if self.memory.get(&Self::key(Self::parent(path))).is_some_and(|n| n.data.is_none()) { err::FILE_NOT_FOUND } else { err::PATH_NOT_FOUND }
     }
 
     fn parent(path: &str) -> &str {
@@ -370,23 +515,50 @@ impl Host {
 
     // ------------------------------------------------------------------ files
 
-    /// Whether `path` names a folder, and a file's size: or why it cannot be read.
-    pub fn attributes(&self, path: &str) -> Result<(bool, u64), u32> {
-        let path = self.resolve(path);
+    /// What is at `path`, or why it cannot be told.
+    pub fn about(&self, path: &str, steps: u64) -> Result<About, u32> {
         if self.isolate {
-            return match self.memory.get(&Self::key(&path)) {
-                Some(n) => Ok((n.data.is_none(), n.size())),
-                None => Err(self.missing(&path)),
-            };
+            let whole = self.resolve(path);
+            self.nameable(path, false)?;
+            let n = self.memory.get(&Self::key(&whole)).ok_or_else(|| self.missing(&whole))?;
+            return Ok(About { marks: marks_of(n.data.is_none()), times: [self.filetime(steps); 3], size: n.size() });
         }
-        std::fs::metadata(&path).map(|m| (m.is_dir(), m.len())).map_err(|e| io_error(&e))
+        let mut a = [0u32; 9];
+        // SAFETY: the path ends with a NUL, and `a` has the 36 bytes of a WIN32_FILE_ATTRIBUTE_DATA.
+        did(unsafe { win::GetFileAttributesExW(self.real(path).as_ptr(), 0, &mut a) })?;
+        let long = |high: usize, low: usize| (a[high] as u64) << 32 | a[low] as u64;
+        Ok(About { marks: a[0], times: [long(2, 1), long(4, 3), long(6, 5)], size: long(7, 8) })
     }
 
-    /// Open `path` as `CreateFile` does, with its access and share mode: `disposition` 1 to 5
-    /// (create new, create always, open existing, open always, truncate existing).
-    pub fn open(&mut self, path: &str, access: u32, share: u32, disposition: u32) -> Result<OpenFile, u32> {
-        let path = self.resolve(path);
-        if !(1..=5).contains(&disposition) {
+    /// Give what is at `path` these attributes; `None` for those an isolated file does not keep.
+    pub fn mark(&mut self, path: &str, marks: u32) -> Option<Result<(), u32>> {
+        if self.isolate {
+            return match self.about(path, 0) {
+                Ok(_) if marks & !0xB0 != 0 => None,
+                there => Some(there.map(|_| ())),
+            };
+        }
+        // SAFETY: the path ends with a NUL.
+        Some(did(unsafe { win::SetFileAttributesW(self.real(path).as_ptr(), marks) }))
+    }
+
+    /// The computer's name, or an isolated one's.
+    pub fn computer(&self) -> String {
+        let (mut name, mut room) = ([0; 256], 256);
+        // SAFETY: `name` has `room` units.
+        if self.isolate || unsafe { win::GetComputerNameW(name.as_mut_ptr(), &mut room) } == 0 {
+            return "RAILS".to_string();
+        }
+        String::from_utf16_lossy(&name[..room as usize])
+    }
+
+    /// Open `path` as `CreateFile` does, with its access, share mode and flags: `disposition` 1 to 5
+    /// (create new, create always, open existing, open always, truncate existing). With the file, what
+    /// `GetLastError` then says: that it was there, where it need not have been.
+    pub fn open(&mut self, name: &str, access: u32, share: u32, disposition: u32, flags: u32) -> Result<(OpenFile, u32), u32> {
+        let path = self.resolve(name);
+        // One cut off as it is opened is opened with `GENERIC_WRITE`, and by no other word for it.
+        if !(1..=5).contains(&disposition) || disposition == 5 && access & 0x4000_0000 == 0 {
             return Err(err::INVALID_PARAMETER);
         }
         if self.isolate {
@@ -394,7 +566,12 @@ impl Host {
             if self.memory.get(&Self::key(Self::parent(&path))).is_none_or(|n| n.data.is_some()) {
                 return Err(err::PATH_NOT_FOUND);
             }
+            if self.memory.get(&key).is_some_and(|n| n.data.is_none()) {
+                return Err(if name.ends_with('\\') { err::PATH_NOT_FOUND } else { err::ACCESS_DENIED });
+            }
+            self.nameable(name, matches!(disposition, 1 | 2 | 4))?;
             let how = Rc::new(Opened::new(access, share));
+            let was = if matches!(disposition, 2 | 4) && self.memory.contains_key(&key) { err::ALREADY_EXISTS } else { 0 };
             let file = match (disposition, self.memory.get(&key)) {
                 (1, Some(_)) => return Err(err::FILE_EXISTS),
                 (3 | 5, None) => return Err(err::FILE_NOT_FOUND),
@@ -414,20 +591,14 @@ impl Host {
                 }
             };
             file.opened.borrow_mut().push(Rc::downgrade(&how));
-            return Ok(OpenFile::Memory { file, pos: Cell::new(0), how });
+            return Ok((OpenFile::Memory { file, pos: Cell::new(0), how }, was));
         }
-        let mut o = std::fs::OpenOptions::new();
-        // `write` for std, which will not make a file without it; what Windows is asked for is
-        // `access`.
-        o.write(true).access_mode(access).share_mode(share);
-        match disposition {
-            1 => o.create_new(true),
-            2 => o.create(true).truncate(true),
-            4 => o.create(true),
-            5 => o.truncate(true),
-            _ => &mut o,
-        };
-        o.open(&path).map(OpenFile::Real).map_err(|e| io_error(&e))
+        // SAFETY: the path ends with a NUL; the handle is this file's alone.
+        unsafe {
+            let h = win::CreateFileW(self.real(name).as_ptr(), access, share, std::ptr::null(), disposition, flags, 0);
+            let said = win::GetLastError();
+            if h == -1 { Err(said) } else { Ok((OpenFile::Real(std::fs::File::from_raw_handle(h as _)), said)) }
+        }
     }
 
     pub fn read(&mut self, f: &mut OpenFile, n: usize) -> Result<Vec<u8>, u32> {
@@ -460,6 +631,9 @@ impl Host {
                 }
                 let mut data = file.bytes.borrow_mut();
                 let at = if how.append { data.len() } else { pos.get() as usize };
+                if at + bytes.len() > ISOLATED_MOST {
+                    return Err(err::DISK_FULL);
+                }
                 if !bytes.is_empty() && data.len() < at + bytes.len() {
                     data.resize(at + bytes.len(), 0);
                 }
@@ -472,6 +646,15 @@ impl Host {
         }
     }
 
+    /// What was written to `f` put on the disk, as `FlushFileBuffers`: only one opened to write.
+    pub fn flush(&self, f: &OpenFile) -> Result<(), u32> {
+        match f {
+            OpenFile::Real(file) => file.sync_all().map_err(|e| io_error(&e)),
+            OpenFile::Memory { how, .. } if !how.write && !how.append => Err(err::ACCESS_DENIED),
+            OpenFile::Memory { .. } => Ok(()),
+        }
+    }
+
     /// End `f` where it reads and writes, as `SetEndOfFile`: cut off there, or zeros added.
     pub fn end_here(&mut self, f: &mut OpenFile) -> Result<(), u32> {
         match f {
@@ -479,6 +662,9 @@ impl Host {
             OpenFile::Memory { file, pos, how } => {
                 if !how.write {
                     return Err(err::ACCESS_DENIED);
+                }
+                if pos.get() as usize > ISOLATED_MOST {
+                    return Err(err::DISK_FULL);
                 }
                 file.bytes.borrow_mut().resize(pos.get() as usize, 0);
                 Ok(())
@@ -523,24 +709,36 @@ impl Host {
         }
     }
 
-    pub fn delete(&mut self, path: &str) -> Result<(), u32> {
-        let path = self.resolve(path);
+    /// When a file was made, last read and last written, as `GetFileTime` gives them; of an isolated
+    /// one, which keeps none, the time it is.
+    pub fn times(&self, f: &OpenFile, steps: u64) -> Result<[u64; 3], u32> {
+        match f {
+            OpenFile::Real(file) => file.metadata().map(|m| [m.creation_time(), m.last_access_time(), m.last_write_time()]).map_err(|e| io_error(&e)),
+            OpenFile::Memory { .. } => Ok([self.filetime(steps); 3]),
+        }
+    }
+
+    pub fn delete(&mut self, name: &str) -> Result<(), u32> {
+        let path = self.resolve(name);
         if self.isolate {
+            self.nameable(name, false)?;
             let key = Self::key(&path);
             self.memory.get(&key).ok_or_else(|| self.missing(&path))?.data.as_ref().ok_or(err::ACCESS_DENIED)?.may(&TAKING_AWAY)?;
             self.memory.remove(&key);
             return Ok(());
         }
-        std::fs::remove_file(&path).map_err(|e| io_error(&e))
+        // SAFETY: the path ends with a NUL.
+        did(unsafe { win::DeleteFileW(self.real(name).as_ptr()) })
     }
 
-    pub fn make_dir(&mut self, path: &str) -> Result<(), u32> {
-        let path = self.resolve(path);
+    pub fn make_dir(&mut self, name: &str) -> Result<(), u32> {
+        let path = self.resolve(name);
         if self.isolate {
             let key = Self::key(&path);
             if self.memory.contains_key(&key) {
                 return Err(err::ALREADY_EXISTS);
             }
+            self.nameable(name, false)?;
             if self.memory.get(&Self::key(Self::parent(&path))).is_none_or(|n| n.data.is_some()) {
                 return Err(err::PATH_NOT_FOUND);
             }
@@ -548,63 +746,78 @@ impl Host {
             self.memory.insert(key, Node { name, data: None });
             return Ok(());
         }
-        std::fs::create_dir(&path).map_err(|e| match io_error(&e) {
-            err::FILE_EXISTS => err::ALREADY_EXISTS,
-            n => n,
-        })
+        // SAFETY: the path ends with a NUL.
+        did(unsafe { win::CreateDirectoryW(self.real(name).as_ptr(), std::ptr::null()) })
     }
 
-    pub fn remove_dir(&mut self, path: &str) -> Result<(), u32> {
-        let path = self.resolve(path);
+    pub fn remove_dir(&mut self, name: &str) -> Result<(), u32> {
+        let path = self.resolve(name);
         if self.isolate {
             let key = Self::key(&path);
+            if let Err(e) = self.nameable(name, false)
+                && !self.memory.contains_key(&key)
+            {
+                return Err(e);
+            }
             match self.memory.get(&key) {
                 Some(n) if n.data.is_none() => {}
-                Some(_) => return Err(err::ACCESS_DENIED),
+                Some(_) => return Err(err::NOT_A_FOLDER),
                 None => return Err(self.missing(&path)),
             }
             let inside = format!("{key}\\");
+            self.not_here(&path)?;
             if self.memory.keys().any(|k| k.starts_with(&inside)) {
                 return Err(err::DIR_NOT_EMPTY);
             }
             self.memory.remove(&key);
             return Ok(());
         }
-        std::fs::remove_dir(&path).map_err(|e| io_error(&e))
+        self.not_here(&path)?;
+        // SAFETY: the path ends with a NUL.
+        did(unsafe { win::RemoveDirectoryW(self.real(name).as_ptr()) })
     }
 
-    /// What is in folder `dir`: each name, whether it is a folder, and a file's size.
-    pub fn list(&self, dir: &str) -> Result<Vec<(String, bool, u64)>, u32> {
+    /// What is in folder `dir`: each name, and what is there.
+    pub fn list(&self, dir: &str, steps: u64) -> Result<Vec<(String, About)>, u32> {
         let dir = self.resolve(dir);
         if self.isolate {
             if self.memory.get(&Self::key(&dir)).is_none_or(|n| n.data.is_some()) {
                 return Err(err::PATH_NOT_FOUND);
             }
             let inside = format!("{}\\", Self::key(&dir));
-            let mut out: Vec<(String, bool, u64)> = self
+            let mut out: Vec<(String, About)> = self
                 .memory
                 .iter()
                 .filter(|(k, _)| k.starts_with(&inside) && !k[inside.len()..].contains('\\'))
-                .map(|(_, n)| (n.name.clone(), n.data.is_none(), n.size()))
+                .map(|(_, n)| (n.name.clone(), About { marks: marks_of(n.data.is_none()), times: [self.filetime(steps); 3], size: n.size() }))
                 .collect();
-            out.sort();
+            out.sort_by(|a, b| a.0.cmp(&b.0));
             return Ok(out);
         }
         let mut out = Vec::new();
         for e in std::fs::read_dir(&dir).map_err(|e| io_error(&e))?.flatten() {
-            let m = e.metadata().ok();
-            out.push((e.file_name().to_string_lossy().into_owned(), m.as_ref().is_some_and(|m| m.is_dir()), m.map_or(0, |m| m.len())));
+            let Ok(m) = e.metadata() else { continue };
+            let about = About { marks: m.file_attributes(), times: [m.creation_time(), m.last_access_time(), m.last_write_time()], size: m.file_size() };
+            out.push((e.file_name().to_string_lossy().into_owned(), about));
         }
-        out.sort();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(out)
     }
 
-    pub fn rename(&mut self, from: &str, to: &str, replace: bool) -> Result<(), u32> {
-        let (from, to) = (self.resolve(from), self.resolve(to));
+    /// Give `old` the name `new`, as `MoveFileEx` does with `how` (1: in place of a file there).
+    pub fn rename(&mut self, old: &str, new: &str, how: u32) -> Result<(), u32> {
+        let replace = how & 1 != 0;
+        let (from, to) = (self.resolve(old), self.resolve(new));
         if self.isolate {
             let (fk, tk) = (Self::key(&from), Self::key(&to));
             let inside = format!("{fk}\\");
-            match &self.memory.get(&fk).ok_or_else(|| self.missing(&from))?.data {
+            self.nameable(old, false)?;
+            let there = self.memory.get(&fk).ok_or_else(|| self.missing(&from))?;
+            if there.data.is_none() && Self::key(&self.cwd).starts_with(&inside) {
+                return Err(err::ACCESS_DENIED);
+            }
+            self.nameable(new, false).or_else(|e| if self.memory.contains_key(&tk) { Ok(()) } else { Err(e) })?;
+            match &there.data {
                 Some(file) => file.may(&TAKING_AWAY)?,
                 // A folder with a file open in it stays where it is, and none goes into itself.
                 None if tk.starts_with(&inside) => return Err(err::SHARING_VIOLATION),
@@ -615,12 +828,15 @@ impl Host {
                     }
                 }
             }
-            if self.memory.get(&Self::key(Self::parent(&to))).is_none_or(|n| n.data.is_some()) {
-                return Err(err::PATH_NOT_FOUND);
+            match self.memory.get(&Self::key(Self::parent(&to))) {
+                Some(n) if n.data.is_none() => {}
+                Some(_) => return Err(err::INVALID_PARAMETER),
+                None => return Err(err::PATH_NOT_FOUND),
             }
             if fk != tk && let Some(there) = self.memory.get(&tk) {
                 match &there.data {
                     Some(file) if replace => file.may(&REPLACING).map_err(|_| err::ACCESS_DENIED)?,
+                    None if replace => return Err(err::ACCESS_DENIED),
                     _ => return Err(err::ALREADY_EXISTS),
                 }
             }
@@ -635,36 +851,30 @@ impl Host {
             self.memory.insert(tk, node);
             return Ok(());
         }
-        if !replace && std::path::Path::new(&to).exists() {
-            return Err(err::ALREADY_EXISTS);
-        }
-        std::fs::rename(&from, &to).map_err(|e| io_error(&e))
+        self.not_here(&from)?;
+        // SAFETY: both paths end with a NUL.
+        did(unsafe { win::MoveFileExW(self.real(old).as_ptr(), self.real(new).as_ptr(), how) })
     }
 
-    pub fn copy(&mut self, from: &str, to: &str, fail_if_exists: bool) -> Result<(), u32> {
-        let (from, to) = (self.resolve(from), self.resolve(to));
+    pub fn copy(&mut self, old: &str, new: &str, fail_if_exists: bool) -> Result<(), u32> {
         if self.isolate {
-            let mut source = self.open(&from, 0x8000_0000, SHARE_READ | SHARE_WRITE | SHARE_DELETE, 3)?;
+            let (mut source, _) = self.open(old, 0x8000_0000, SHARE_READ | SHARE_WRITE | SHARE_DELETE, 3, 0)?;
             let len = self.size(&source)? as usize;
             let bytes = self.read(&mut source, len)?;
-            let mut made = self.open(&to, 0x4000_0000, 0, if fail_if_exists { 1 } else { 2 })?;
+            let (mut made, _) = self.open(new, 0x4000_0000, 0, if fail_if_exists { 1 } else { 2 }, 0)?;
             return self.write(&mut made, &bytes);
         }
-        if fail_if_exists && std::path::Path::new(&to).exists() {
-            return Err(err::FILE_EXISTS);
-        }
-        std::fs::copy(&from, &to).map(|_| ()).map_err(|e| io_error(&e))
+        // SAFETY: both paths end with a NUL.
+        did(unsafe { win::CopyFileW(self.real(old).as_ptr(), self.real(new).as_ptr(), fail_if_exists as i32) })
     }
 
     /// Set the current directory, which must be a folder.
     pub fn set_cwd(&mut self, path: &str) -> Result<(), u32> {
-        match self.attributes(path)? {
-            (true, _) => {
-                self.cwd = self.resolve(path);
-                Ok(())
-            }
-            (false, _) => Err(err::PATH_NOT_FOUND),
+        if !self.about(path, 0)?.dir() {
+            return Err(err::NOT_A_FOLDER);
         }
+        self.cwd = self.resolve(path);
+        Ok(())
     }
 }
 
@@ -683,46 +893,54 @@ mod tests {
         assert_eq!(h.resolve("d:/"), "d:\\");
         assert_eq!(h.resolve("\\\\host\\share\\x\\..\\y"), "\\\\host\\share\\y");
         assert_eq!(h.resolve("\\\\?\\C:\\x"), "\\\\?\\C:\\x");
-        assert_eq!(h.attributes("\\"), Ok((true, 0)));
-        assert_eq!(h.attributes("y.txt"), Err(err::FILE_NOT_FOUND));
+        assert_eq!(h.about("\\", 0).map(|a| (a.dir(), a.size)), Ok((true, 0)));
+        assert_eq!(h.about("y.txt", 0).map(|a| (a.dir(), a.size)), Err(err::FILE_NOT_FOUND));
         const RW: u32 = 0xC000_0000;
-        let mut f = h.open("y.txt", RW, 7, 2).ok().unwrap();
+        let mut f = h.open("y.txt", RW, 7, 2, 0).ok().unwrap().0;
         h.write(&mut f, b"hello").unwrap();
+        // One file by both its whole names (BUG 638).
+        assert_eq!(h.about("\\\\?\\C:\\rails\\y.txt", 0).map(|a| (a.dir(), a.size)), Ok((false, 5)));
         assert_eq!(h.seek(&mut f, 1, 0), Ok(1));
         assert_eq!(h.read(&mut f, 3), Ok(b"ell".to_vec()));
-        assert_eq!(h.attributes("Y.TXT"), Ok((false, 5)));
+        assert_eq!(h.about("Y.TXT", 0).map(|a| (a.dir(), a.size)), Ok((false, 5)));
         h.make_dir("sub").unwrap();
-        assert_eq!(h.list(".").unwrap().iter().map(|e| e.0.as_str()).collect::<Vec<_>>(), vec!["sub", "temp", "y.txt"]);
-        assert_eq!(h.remove_dir("."), Err(err::DIR_NOT_EMPTY));
-        h.rename("y.txt", "sub\\z.txt", false).unwrap();
+        assert_eq!(h.list(".", 0).unwrap().iter().map(|e| e.0.as_str()).collect::<Vec<_>>(), vec!["sub", "temp", "y.txt"]);
+        // The program is in it.
+        assert_eq!(h.remove_dir("."), Err(err::SHARING_VIOLATION));
+        h.rename("y.txt", "sub\\z.txt", 0).unwrap();
+        assert_eq!(h.remove_dir("sub"), Err(err::DIR_NOT_EMPTY));
         // Open still, whatever its name.
         assert_eq!(h.seek(&mut f, -1, 0), Err(err::NEGATIVE_SEEK));
         assert_eq!(h.read(&mut f, 9), Ok(b"o".to_vec()));
+        // BUG 616: written far past its end, it was made as long as that, and rails ended.
+        h.seek(&mut f, 1 << 62, 0).unwrap();
+        assert_eq!((h.write(&mut f, b"x"), h.end_here(&mut f)), (Err(err::DISK_FULL), Err(err::DISK_FULL)));
         h.seek(&mut f, 4, 0).unwrap();
         h.end_here(&mut f).unwrap();
-        let mut end = h.open("sub\\z.txt", 0x4, 7, 4).ok().unwrap();
+        let mut end = h.open("sub\\z.txt", 0x4, 7, 4, 0).ok().unwrap().0;
         h.write(&mut end, b"!").unwrap();
         assert_eq!(h.read(&mut f, 9), Ok(b"!".to_vec()));
         assert_eq!(h.read(&mut end, 1), Err(err::ACCESS_DENIED));
         // Each handle must let the others do what they do.
-        assert_eq!(h.open("sub\\z.txt", 0x8000_0000, 1, 3).err(), Some(err::SHARING_VIOLATION));
+        assert_eq!(h.open("sub\\z.txt", 0x8000_0000, 1, 3, 0).err(), Some(err::SHARING_VIOLATION));
         drop((f, end));
-        let alone = h.open("sub\\z.txt", 0x8000_0000, 1, 3).ok().unwrap();
-        assert_eq!(h.open("sub\\z.txt", RW, 7, 3).err(), Some(err::SHARING_VIOLATION));
+        let alone = h.open("sub\\z.txt", 0x8000_0000, 1, 3, 0).ok().unwrap().0;
+        assert_eq!(h.open("sub\\z.txt", RW, 7, 3, 0).err(), Some(err::SHARING_VIOLATION));
         assert_eq!(h.delete("sub\\z.txt"), Err(err::SHARING_VIOLATION));
         drop(alone);
-        assert_eq!(h.open("y.txt", 0x8000_0000, 1, 3).err(), Some(err::FILE_NOT_FOUND));
+        assert_eq!(h.open("y.txt", 0x8000_0000, 1, 3, 0).err(), Some(err::FILE_NOT_FOUND));
         // What is in a folder goes with it, unless it is open.
-        assert_eq!(h.rename("sub", "nowhere\\sub", false), Err(err::PATH_NOT_FOUND));
-        assert_eq!(h.rename("sub", "sub\\sub", false), Err(err::SHARING_VIOLATION));
-        let inside = h.open("sub\\z.txt", 0x8000_0000, 7, 3).ok().unwrap();
-        assert_eq!(h.rename("sub", "other", false), Err(err::ACCESS_DENIED));
+        assert_eq!(h.rename("sub", "nowhere\\sub", 0), Err(err::PATH_NOT_FOUND));
+        assert_eq!(h.rename("sub", "sub\\sub", 0), Err(err::SHARING_VIOLATION));
+        let inside = h.open("sub\\z.txt", 0x8000_0000, 7, 3, 0).ok().unwrap().0;
+        assert_eq!(h.rename("sub", "other", 0), Err(err::ACCESS_DENIED));
         drop(inside);
-        h.rename("sub", "other", false).unwrap();
-        assert_eq!(h.attributes("sub\\z.txt"), Err(err::PATH_NOT_FOUND));
+        h.rename("sub", "other", 0).unwrap();
+        assert_eq!(h.about("sub\\z.txt", 0).map(|a| (a.dir(), a.size)), Err(err::PATH_NOT_FOUND));
+        assert_eq!(h.set_cwd("other\\z.txt"), Err(err::NOT_A_FOLDER));
         h.set_cwd("other").unwrap();
-        assert_eq!(h.attributes("z.txt"), Ok((false, 5)));
-        assert_eq!(h.open("missing\\q.txt", RW, 0, 2).err(), Some(err::PATH_NOT_FOUND));
+        assert_eq!(h.about("z.txt", 0).map(|a| (a.dir(), a.size)), Ok((false, 5)));
+        assert_eq!(h.open("missing\\q.txt", RW, 0, 2, 0).err(), Some(err::PATH_NOT_FOUND));
         // The clock moves with the program and its waits only.
         assert_eq!(h.ticks(1000), 100);
         h.wait(5);

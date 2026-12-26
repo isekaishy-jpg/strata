@@ -1,0 +1,196 @@
+//! Extracts and makes archives, for `archive_files.py`, which holds them against other programs.
+//!
+//!     strata run tests/measure/archive_files.str -- jobs.txt
+//!
+//! Each line of the file named is a job: `extract`, a kind (which `archive` has to find by itself), the archive and a folder;
+//! or `pack`, a kind, a way, a folder and the archive. Between them are tabs. A line comes back for each: `ok` and how many
+//! files, or why not.
+
+use kit.compress.ar
+use kit.compress.archive
+use kit.compress.base.files
+use kit.compress.cab
+use kit.compress.cpio
+use kit.compress.base.filter
+use kit.compress.format
+use kit.compress.seven
+use kit.compress.tar
+use kit.compress.zip
+use kit.compress.zstd
+use kit.crypto.locks
+use std.env
+use std.fmt
+use std.fs
+use std.mem
+use std.str
+
+let PASSWORD: str = "pass word"
+
+// `name` with the separators of an archive.
+fn proper(name: str, more: str, alloc: mem.Allocator) -> str {
+    let b = mem.alloc_bytes(alloc, name.len + more.len)
+    loop i, c in name { b[i] = if c == '\\' { '/' } else { c } }
+    mem.copy_bytes(^b[name.len], more.ptr, more.len)
+    return b[0..name.len + more.len] as str
+}
+
+fn pack(kind: str, way: str, from: str, to: str, alloc: mem.Allocator) -> files.Done ! format.Err {
+    let all = fs.walk_dir(from, alloc) catch { return err(format.Err.Failed) }
+    var out = fs.open(to, fs.Open.Write) catch { return err(format.Err.Failed) }
+    defer out.close()
+    var done = files.Done { }
+    if kind == "zip" {
+        var w = zip.Writer.new(&out, alloc)
+        defer w.free()
+        w.large = way == "large"
+        var tools = locks.Tools { }
+        if way == "locked" || way == "locked, mixed" { w.lock = format.Lock { password: PASSWORD, with: &tools } }
+        var (z, l, x) = (zip.Zstd { }, zip.Lzma { }, zip.Xz { })
+        var (b2, p) = (zip.Bzip2 { }, zip.Ppmd { })
+        loop i, e in all.slice() {
+            if e.is_dir {
+                w.folder(proper(e.rel_path, "/", alloc))
+                continue
+            }
+            let name = proper(e.rel_path, "", alloc)
+            done.files += 1
+            if way == "stream" || way == "mixed" || way == "locked, mixed" {
+                var f = fs.open(e.path, fs.Open.Read) catch { return err(format.Err.Failed) }
+                defer f.close()
+                let how = match if way == "stream" { 0 } else { i % 5 } {
+                    1 => zip.File { with: &l }
+                    2 => zip.File { with: &x }
+                    3 => zip.File { with: &b2 }
+                    4 => zip.File { with: &p }
+                    _ => zip.File { }
+                }
+                w.add_from(name, &f, how) catch { return err(format.Err.Failed) }
+                continue
+            }
+            let b = fs.read_file(e.path, alloc) catch { return err(format.Err.Failed) }
+            w.add(name, b, match way {
+                "stored" => zip.File { with: &zip.STORED, align: 4096 }
+                "zstd" => zip.File { with: &z }
+                "lzma" => zip.File { with: &l }
+                "xz" => zip.File { with: &x }
+                "bzip2" => zip.File { with: &b2 }
+                "ppmd" => zip.File { with: &p }
+                _ => zip.File { }
+            })
+        }
+        try w.finish()
+        return ok(done)
+    }
+    if kind == "7z" {
+        var place = seven.ToFile { f: &out }
+        var (z, p, b2, d) = (seven.Zstd { }, seven.Ppmd { }, seven.Bzip2 { }, seven.Deflate { })
+        let how = match way {
+            "ppmd" => seven.How { with: &p }
+            "bzip2" => seven.How { with: &b2, filters: [filter.X86][..] }
+            "deflate" => seven.How { with: &d, filters: [filter.delta(3), filter.Arm64][..] }
+            "stored" => seven.How { with: &seven.STORED }
+            "zstd" => seven.How { with: &z }
+            "each apart" => seven.How { solid: 0 }
+            "small packs" => seven.How { solid: 20000, filters: [filter.X86][..] }
+            _ => seven.How { }
+        }
+        var w = seven.Writer.new(&place, how, alloc)
+        defer w.free()
+        var tools = locks.Tools { }
+        if way == "locked" || way == "names seen" { w.lock = format.Lock { password: PASSWORD, with: &tools } }
+        w.names = way == "names seen"
+        loop e in all.slice() {
+            if e.is_dir {
+                w.folder(proper(e.rel_path, "/", alloc))
+                continue
+            }
+            done.files += 1
+            var f = fs.open(e.path, fs.Open.Read) catch { return err(format.Err.Failed) }
+            defer f.close()
+            w.add_from(proper(e.rel_path, "", alloc), &f, seven.File { }) catch { return err(format.Err.Failed) }
+        }
+        try w.finish()
+        return ok(done)
+    }
+    if kind == "cab" {
+        let how = match way {
+            "stored" => cab.How { stored: true }
+            "small packs" => cab.How { solid: 100000 }
+            _ => cab.How { }
+        }
+        var w = cab.Writer.new(&out, how, alloc)
+        defer w.free()
+        loop e in all.slice() {
+            // There are no folders in it.
+            if e.is_dir { continue }
+            done.files += 1
+            let b = fs.read_file(e.path, alloc) catch { return err(format.Err.Failed) }
+            w.add(proper(e.rel_path, "", alloc), b, cab.File { })
+        }
+        try w.finish()
+        return ok(done)
+    }
+    if kind == "tar" {
+        var w = tar.Writer.new(&out, alloc)
+        defer w.free()
+        loop e in all.slice() {
+            if e.is_dir {
+                w.folder(proper(e.rel_path, "/", alloc))
+                continue
+            }
+            let name = proper(e.rel_path, "", alloc)
+            done.files += 1
+            if way == "stream" {
+                var f = fs.open(e.path, fs.Open.Read) catch { return err(format.Err.Failed) }
+                defer f.close()
+                w.add_from(name, e.size, &f, tar.File { }) catch { return err(format.Err.Failed) }
+                continue
+            }
+            let b = fs.read_file(e.path, alloc) catch { return err(format.Err.Failed) }
+            w.add(name, b, tar.File { })
+        }
+        try w.finish()
+        return ok(done)
+    }
+    if kind == "cpio" || kind == "ar" {
+        var c = cpio.Writer.new(&out)
+        var a = if kind == "ar" { ar.Writer.new(&out) } else { ar.Writer { to: c.to } }
+        loop e in all.slice() {
+            let name = proper(e.rel_path, "", alloc)
+            if e.is_dir {
+                c.folder(name)
+                continue
+            }
+            done.files += 1
+            let b = fs.read_file(e.path, alloc) catch { return err(format.Err.Failed) }
+            if kind == "ar" { a.add(name, b, null) } else { c.add(name, b, cpio.File { }) }
+        }
+        if kind == "ar" { try a.finish() } else { try c.finish() }
+        return ok(done)
+    }
+    return err(format.Err.Unsupported)
+}
+
+up fn main() {
+    var args = env.args(&mem.heap)
+    let jobs = fs.read_text(args.slice()[1], &mem.heap) catch { panic("the list of jobs cannot be read") }
+    loop line in str.split(jobs, "\n") {
+        if line == "" { continue }
+        var a = mem.Arena.new(&mem.heap)
+        defer a.destroy()
+        var w: [5]str = [""; 5]
+        var n = 0
+        loop x in str.split(line, "\t") {
+            w[n] = x
+            n += 1
+        }
+        var tools = locks.Tools { }
+        let how = files.How { lock: format.Lock { password: PASSWORD, with: &tools } }
+        let done = if w[0] == "pack" { pack(w[1], w[2], w[3], w[4], &a) } else { archive.extract(w[2], w[3], how, &a) }
+        let d = done catch |e| {
+            fmt.println("{}", e.text())
+            continue
+        }
+        fmt.println("ok {}", d.files)
+    }
+}

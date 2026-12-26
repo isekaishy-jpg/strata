@@ -38,13 +38,13 @@ impl Value {
     }
 
     /// The value of type `ty` stored at the start of `src`. `None` for one a constant cannot
-    /// read back, such as a slice.
+    /// read back, such as a slice, or an `f32` that is a signalling NaN.
     pub fn read_from(ty: &Ty, types: &TypeTable, src: &[u8]) -> Option<Value> {
         let size = types.size_of(ty);
         let src = src.get(..size)?;
         if ty.is_float() {
             return Some(Value::Float(if *ty == Ty::F32 {
-                f32::from_le_bytes(src.try_into().ok()?) as f64
+                arith::held_f32(u32::from_le_bytes(src.try_into().ok()?))?
             } else {
                 f64::from_le_bytes(src.try_into().ok()?)
             }));

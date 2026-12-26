@@ -1,0 +1,96 @@
+//! What is new since something the reader has already: the next version of a file as a patch to the old one. It is a Zstandard
+//! frame, the same that `zstd --patch-from` makes and reads.
+//!
+//!     let patch = after.compress(new, old, zstd.Settings { }, alloc)
+//!     let back = try after.decompress(patch.slice(), old, 1 << 30, alloc)     // new
+//!
+//! Beside the effort's own finder one goes over all of the old version and looks for long repeats, however far off. Without the
+//! right `old` it is `Mismatch` or `Corrupt`, never other bytes, as long as the checksum is there. Both versions together may
+//! be 4 GB, and both are held twice while it works.
+
+use std.mem
+use std.vec
+use kit.compress.base.find
+use kit.compress.format
+use kit.compress.zstd
+
+/// An effort that finds long repeats as far back as `window`, a power of two, also in a stream: for backups and pictures of
+/// discs. The reader has to hold as much, and be told that it may: `Reading.window`.
+up fn far(effort: zstd.Effort, window: i64) -> zstd.Effort {
+    var e = effort
+    e.choose = zstd.between_long
+    e.between = effort.choose
+    e.window = window
+    return e
+}
+
+/// `new` as what differs from `old`. A `dictionary` in the settings is not used.
+up fn compress(new: []u8, old: []u8, s: zstd.Settings, alloc: mem.Allocator) -> vec.Vec[u8] {
+    var window = 1 << 10
+    loop window < new.len + old.len { window *= 2 }
+    var how = s
+    how.effort = far(s.effort, window)
+    var d = zstd.Dictionary { content: old }
+    how.dictionary = &d
+    return zstd.compress(new, how, alloc)
+}
+
+/// The new version, at most `most` bytes, from the patch and the old one.
+up fn decompress(patch: []u8, old: []u8, most: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    var d = zstd.Dictionary { content: old }
+    return zstd.decompress_with(patch, &d, most, alloc)
+}
+
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use kit.compress.base.prove
+
+test "a version changed here and there is a small patch to the old one, at each effort" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    loop k, some in prove.samples(300000, &arena)[..] {
+        // Bytes put in, taken out and changed.
+        let old = some.data
+        var new = vec.Vec.new[u8](&arena)
+        loop i in 0..30 {
+            new.extend(old[i * 10000 + i..i * 10000 + 10000])
+            new.extend("new")
+            new.ptr[new.len - 5000] ^= 3
+        }
+        loop effort in [zstd.Fast, zstd.Small][..] {
+            var patch = compress(new.slice(), old, zstd.Settings { effort }, &testing.alloc)
+            defer patch.free()
+            assert(patch.len < 1500)
+            var back = try decompress(patch.slice(), old, 1 << 20, &testing.alloc)
+            defer back.free()
+            assert((back.slice() as str) == (new.slice() as str))
+        }
+    }
+}
+
+test "in a stream, long repeats are found further back than the effort looks" {
+    var data = vec.Vec.new[u8](&testing.alloc)
+    defer data.free()
+    var x: u64 = 7
+    loop _ in 0..700000 {
+        x = x *% 6364136223846793005 +% 1442695040888963407
+        data.push((x >> 56) as u8)
+    }
+    data.extend(data.slice()[0..500000])
+    var to = prove.Sink { out: vec.Vec.new[u8](&testing.alloc) }
+    defer to.out.free()
+    var w = zstd.Writer.new(&to, zstd.Settings { effort: far(zstd.Fast, 1 << 20) }, &testing.alloc)
+    defer w.free()
+    var at = 0
+    loop at < data.len {
+        let n = if data.len - at < 99999 { data.len - at } else { 99999 }
+        assert(w.write_some(data.slice()[at..at + n]) == n)
+        at += n
+    }
+    try w.finish()
+    assert(to.out.len < 701000)
+    var back = try zstd.decompress(to.out.slice(), data.len, &testing.alloc)
+    defer back.free()
+    assert((back.slice() as str) == (data.slice() as str))
+}

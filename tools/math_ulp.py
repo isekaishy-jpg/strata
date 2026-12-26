@@ -417,6 +417,8 @@ def main():
     global FUNCTIONS
     if a.only:
         keep = a.only.split(",")
+        if unknown := set(keep) - {f[0] for f in FUNCTIONS}:
+            ap.error(f"no function {', '.join(sorted(unknown))}: {', '.join(f[0] for f in FUNCTIONS)}")
         FUNCTIONS = [f for f in FUNCTIONS if f[0] in keep]
     ins = inputs(a.count)
     out = run(strata, program(a.use, ins, a.crt), a.dir)

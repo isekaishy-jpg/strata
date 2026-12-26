@@ -1,0 +1,447 @@
+//! LZW, in whatever layout the other side has: GIF pictures, TIFF, PDF, and the `.Z` of old Unix. Both sides write down every
+//! run they see and give it a number, and what is packed is those numbers. Between two programs of one's own `lz4` is faster
+//! and `zstd` smaller.
+//!
+//!     let small = lzw.compress(rows, lzw.Tiff, alloc)
+//!     let n = try lzw.decompress_into(strip, lzw.Tiff, room, alloc)      // a picture knows how long it is
+//!     var back = try lzw.decompress(bytes, lzw.Z, 64 << 20, alloc)       // at most 64 MB
+//!
+//! `Gif`, `Tiff`, `TiffOld`, `Pdf` and `Z` are layouts, and anyone can write one more. For a GIF the pieces of a picture's
+//! data, of 255 bytes at most, are put together first, and `bits` is what stands in front of them.
+
+use std.mem
+use std.vec
+use kit.compress.base.bits
+use kit.compress.base.copy
+use kit.compress.format
+
+/// Which end of a byte the numbers fill first.
+up type Order = | Low | High
+
+up type Layout = {
+    order: Order = Order.High,
+    /// How many bits a symbol has, 2 to 8. Every byte of the data is below that.
+    bits: u64 = 8,
+    /// The most bits a number may take, up to 16: there are no more runs then.
+    most: u64 = 12,
+    /// Numbers grow by a bit one run sooner than they have to.
+    early: bool = false,
+    /// The first number after the symbols says that all runs are forgotten.
+    clears: bool = true,
+    /// The next one says that this is the end. Such data also begins by forgetting.
+    ends: bool = true,
+    /// Once there are no more numbers, it goes on with the runs it has, for as long as they are good. Otherwise it forgets them
+    /// two short of that.
+    stays: bool = true,
+    /// Numbers of the same size come in eights, and where there are fewer, the rest is left empty.
+    eights: bool = false,
+    /// In front stand 0x1F, 0x9D and a byte that says `most` and `clears`.
+    head: bool = false,
+}
+
+/// A GIF's, for up to 256 colours; with fewer `bits` is smaller, but never below 2.
+up let Gif: Layout = Layout { order: Order.Low }
+/// A TIFF's (compression 5).
+up let Tiff: Layout = Layout { early: true, stays: false }
+/// Of TIFFs from before 1992, which begin with a 0 and a byte that is odd.
+up let TiffOld: Layout = Layout { order: Order.Low, stays: false }
+/// A PDF's; with `/EarlyChange 0` it has no `early`.
+up let Pdf: Layout = Tiff
+/// A file that ends in `.Z`, as `compress` writes it.
+up let Z: Layout = Layout { order: Order.Low, most: 16, ends: false, eights: true, head: true }
+
+let NONE: i64 = -1
+
+// The number that forgets, and the one that ends; `NONE` where there is none.
+fn Layout.clear(l: *Layout) -> i64 { return if l.clears { 1 << l.bits as i64 } else { NONE } }
+fn Layout.end(l: *Layout) -> i64 { return if l.ends { (1 << l.bits as i64) + 1 } else { NONE } }
+// The number of the first run.
+fn Layout.first(l: *Layout) -> i64 { return (1 << l.bits as i64) + (if l.clears { 1 } else { 0 }) + (if l.ends { 1 } else { 0 }) }
+
+// How wide the next number is. Both sides count the runs that a reader knows of, so that they always agree.
+type Width = {
+    bits: u64,
+    // The number that the reader's next run gets, and the one before which the width grows.
+    next: i64,
+    grows: i64,
+    // Whether the next number makes no run: it is the first.
+    begins: bool,
+    // How many numbers there were of this width.
+    many: i64,
+}
+fn Width.new(l: *Layout) -> Width {
+    let early = if l.early { 1 } else { 0 }
+    return Width { bits: l.bits + 1, next: l.first(), grows: (2 << l.bits as i64) - early, begins: true, many: 0 }
+}
+// What is missing to eight of them.
+fn Width.empty(w: *Width, l: *Layout) -> u64 { return if l.eights { ((8 - (w.many & 7)) & 7) as u64 * w.bits } else { 0 } }
+// After a number that is a run or a symbol. How many bits are left empty then.
+fn Width.after(w: *Width, l: *Layout) -> u64 {
+    w.many += 1
+    if w.begins {
+        w.begins = false
+        return 0
+    }
+    if w.next < 1 << l.most as i64 { w.next += 1 }
+    if w.next < w.grows || w.bits == l.most { return 0 }
+    let empty = w.empty(l)
+    w.bits += 1
+    w.grows += 1 << (w.bits as i64 - 1)
+    w.many = 0
+    return empty
+}
+
+// ---------------------------------------------------------------------------
+// Reading
+
+let SPARE = 32
+
+// `z` is a reader of bits from either end. Writes at most `room` bytes and touches nothing beyond `there`. `TooLarge` leaves
+// the room full.
+fn read[B](from: B, l: *Layout, out: ^u8, room: i64, there: i64, runs: ^u64) -> i64 ! format.Err {
+    var z = from
+    let clear = l.clear()
+    let end = l.end()
+    let first = l.first()
+    var w = Width.new(l)
+    // Where the last run lies in `out`, and how long it is. A run is kept as that as well, in 40 and 24 bits.
+    var last = 0
+    var long = 0
+    var o = 0
+    loop {
+        if z.is_near_end() { z.fill_checked() } else { z.fill() }
+        let code = z.take(w.bits) as i64
+        if z.is_over() {
+            // One that says where it ends has to, unless there is no more room anyway.
+            if l.ends && o < room { return err(format.Err.Truncated) }
+            return ok(o)
+        }
+        var empty: u64 = 0
+        if code == end { return ok(o) }
+        if code == clear {
+            w.many += 1
+            empty = w.empty(l)
+            w = Width.new(l)
+        } else {
+            if o == room { return err(format.Err.TooLarge) }
+            let at = o
+            if code < first {
+                out[o] = code as u8
+                o += 1
+            } else {
+                // The run that is being made is the last one, and its own first byte.
+                if code > w.next || w.begins || (code == w.next && w.next == 1 << l.most as i64) { return err(format.Err.Corrupt) }
+                let run = if code == w.next { (last as u64) << 24 | (long + 1) as u64 } else { runs[code] }
+                let far = o - (run >> 24) as i64
+                let n = (run & 0xffffff) as i64
+                if n <= 16 && far >= 16 && o + 16 <= there {
+                    copy.sixteen(^out[o], ^out[o - far])
+                } else if n + SPARE <= there - o {
+                    copy.repeat(^out[o], far, n)
+                } else if n <= there - o {
+                    copy.repeat_exact(^out[o], far, n)
+                } else {
+                    copy.repeat_exact(^out[o], far, there - o)
+                }
+                if n > room - o { return err(format.Err.TooLarge) }
+                o += n
+            }
+            if !w.begins && w.next < 1 << l.most as i64 { runs[w.next] = (last as u64) << 24 | (long + 1) as u64 }
+            last = at
+            long = o - at
+            empty = w.after(l)
+        }
+        loop empty > 0 {
+            z.fill_checked()
+            let k = if empty < 56 { empty } else { 56 }
+            z.drop(k)
+            empty -= k
+        }
+    }
+}
+
+// Looks at the head, if there is one, and corrects `l` by it: the bytes after it.
+fn open(data: []u8, l: *Layout) -> []u8 ! format.Err {
+    if !l.head { return ok(data) }
+    if data.len < 2 || data[0] != 0x1f || data[1] != 0x9d { return err(format.Err.NotThis) }
+    if data.len < 3 { return err(format.Err.Truncated) }
+    l.most = (data[2] & 31) as u64
+    l.clears = (data[2] & 128) != 0
+    // 9 bits were written in two ways that cannot be told apart.
+    if l.most < 10 || l.most > 16 || (data[2] & 0x60) != 0 { return err(format.Err.Unsupported) }
+    return ok(data[3..])
+}
+
+fn work(data: []u8, l: *Layout, out: ^u8, room: i64, there: i64, alloc: mem.Allocator) -> i64 ! format.Err {
+    assert(l.bits >= 2 && l.bits <= 8 && l.most > l.bits && l.most <= 16)
+    let n = 1 << l.most as i64
+    let got = alloc.alloc(n as u64 * 8, 8)
+    if got == null { return err(format.Err.NoMemory) }
+    let runs = got as ^u64
+    defer alloc.free(got, n as u64 * 8, 8)
+    return match l.order {
+        Low => read[bits.Low](bits.Low.new(data), l, out, room, there, runs)
+        High => read[bits.High](bits.High.new(data), l, out, room, there, runs)
+    }
+}
+
+/// `data` unpacked, at most `most` bytes.
+up fn decompress(data: []u8, layout: Layout, most: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    var l = layout
+    let d = try open(data, &l)
+    var out = vec.Vec.new[u8](alloc)
+    errdefer out.free()
+    // It does not say how long it is, and a few bytes can become very many: so it is tried with room for eight times as much,
+    // and with eight times that if it was not enough.
+    var room = d.len * 8 + 256
+    loop {
+        if room > most { room = most }
+        out.try_reserve(room + SPARE) catch { return err(format.Err.NoMemory) }
+        out.len = work(d, &l, out.ptr, room, out.cap, alloc) catch |e| {
+            if e != format.Err.TooLarge || room == most { return err(e) }
+            room *= 8
+            continue
+        }
+        return ok(out)
+    }
+}
+
+/// Unpacks `data` to the front of `room` and says how many bytes that was. `TooLarge` if there are more, and then `room` is
+/// full of the first ones, which is enough for a picture. Data that fills `room` need not say that it ends. Needs 32 KB of
+/// `alloc` for a while, or 512 KB for numbers of 16 bits.
+up fn decompress_into(data: []u8, layout: Layout, room: []u8, alloc: mem.Allocator) -> i64 ! format.Err {
+    var l = layout
+    let d = try open(data, &l)
+    return work(d, &l, room.ptr, room.len, room.len, alloc)
+}
+
+// ---------------------------------------------------------------------------
+// Writing
+
+// Bits on their way out, from either end of a byte.
+type Out = { order: Order, v: u64 = 0, n: u64 = 0, p: ^u8 }
+fn Out.put(w: *Out, x: u64, k: u64) {
+    if w.order == Order.Low {
+        w.v |= x << w.n
+        w.n += k
+        (w.p as ^u64)[0] = w.v
+        let whole = w.n >> 3
+        w.p = ^w.p[whole as i64]
+        w.v >>= whole * 8
+        w.n &= 7
+        return
+    }
+    w.n += k
+    w.v = w.v << k | x
+    loop w.n >= 8 {
+        w.n -= 8
+        w.p[0] = (w.v >> w.n) as u8
+        w.p = ^w.p[1]
+    }
+    w.v &= ((1 as u64) << w.n) - 1
+}
+fn Out.skip(w: *Out, k: u64) {
+    var left = k
+    loop left > 0 {
+        let n = if left < 48 { left } else { 48 }
+        w.put(0, n)
+        left -= n
+    }
+}
+fn Out.end(w: *Out) {
+    if w.n == 0 { return }
+    w.p[0] = if w.order == Order.Low { w.v as u8 } else { (w.v << (8 - w.n)) as u8 }
+    w.p = ^w.p[1]
+}
+
+// After how many bytes it looks whether the runs are still good.
+let LOOK = 512
+
+/// `data` packed in `layout`. Each of its bytes has to fit in `bits`.
+up fn compress(data: []u8, layout: Layout, alloc: mem.Allocator) -> vec.Vec[u8] {
+    var l = layout
+    assert(l.bits >= 2 && l.bits <= 8 && l.most > l.bits && l.most <= 16)
+    let clear = l.clear()
+    let first = l.first()
+    let full = (1 << l.most as i64) - (if l.stays { 0 } else { 2 })
+    var out = vec.Vec.new[u8](alloc)
+    // No byte takes more than one number, and in eights at most seven are empty each time the width changes.
+    out.reserve(data.len * l.most as i64 / 8 + data.len / 64 + 600)
+    var w = Out { order: l.order, p: out.ptr }
+    if l.head {
+        w.put(0x1f, 8)
+        w.put(0x9d, 8)
+        w.put(l.most | (if l.clears { 128 } else { 0 }), 8)
+    }
+    // Where a run and the byte after it are found: 24 bits of them, 16 of its number, and 24 of how often all was forgotten, so
+    // that forgetting takes no time.
+    let slots = 4 << l.most as i64
+    let table = mem.alloc_array[u64](alloc, slots)
+    defer mem.free_array[u64](alloc, table, slots)
+    loop i in 0..slots { table[i] = 0 }
+    let shift = (62 - l.most) as u64
+    var time: u64 = 1
+    var width = Width.new(&l)
+    if l.ends { w.put(clear as u64, width.bits) }
+    var next = first
+    var run = NONE
+    // From where on this part is counted and its bits, and what the bytes took while the runs were gathered: new ones would
+    // cost that.
+    var since = 0
+    var spent = 0
+    var fresh = 0
+    loop i in 0..data.len {
+        let b = data.ptr[i] as i64
+        assert(b >> l.bits as i64 == 0)
+        if run == NONE {
+            run = b
+            continue
+        }
+        let key = (run << 8 | b) as u64
+        var at = ((key *% 0x9e3779b97f4a7c15) >> shift) as i64
+        let mark = time << 40 | key << 16
+        var found = NONE
+        loop {
+            let x = table[at]
+            if x >> 40 != time { break }
+            if ((x ^ mark) >> 16) == 0 {
+                found = (x & 0xffff) as i64
+                break
+            }
+            at = (at + 1) & (slots - 1)
+        }
+        if found != NONE {
+            run = found
+            continue
+        }
+        w.put(run as u64, width.bits)
+        spent += width.bits as i64
+        let empty = width.after(&l)
+        if empty > 0 { w.skip(empty) }
+        run = b
+        if next < full {
+            table[at] = mark | next as u64
+            next += 1
+            if next < full { continue }
+            if l.stays {
+                fresh = spent * LOOK / (i - since)
+                since = i
+                spent = 0
+                continue
+            }
+        } else {
+            if !l.clears || i - since < LOOK { continue }
+            let cost = spent * LOOK / (i - since)
+            since = i
+            spent = 0
+            if cost <= fresh { continue }
+        }
+        w.put(clear as u64, width.bits)
+        width.many += 1
+        let rest = width.empty(&l)
+        if rest > 0 { w.skip(rest) }
+        width = Width.new(&l)
+        next = first
+        since = i
+        spent = 0
+        time += 1
+        if time == 1 << 24 {
+            loop k in 0..slots { table[k] = 0 }
+            time = 1
+        }
+    }
+    if run != NONE {
+        w.put(run as u64, width.bits)
+        let empty = width.after(&l)
+        if empty > 0 && l.ends { w.skip(empty) }
+    }
+    if l.ends { w.put(l.end() as u64, width.bits) }
+    w.end()
+    out.len = w.p as i64 - out.ptr as i64
+    return out
+}
+
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use kit.compress.base.prove
+
+// As `prove` wants it. With fewer bits to a symbol than 8 only those are taken of each byte.
+test type Whole = { l: Layout }
+test fn Whole.compress(w: *Whole, data: []u8, alloc: mem.Allocator) -> vec.Vec[u8] { return compress(data, w.l, alloc) }
+test fn Whole.decompress(w: *Whole, data: []u8, most: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    return decompress(data, w.l, most, alloc)
+}
+
+test let ALL: [5]Layout = [Gif, Tiff, TiffOld, Z, Layout { order: Order.High, most: 14, ends: false, clears: false }]
+
+test "every layout gives the data back, and what is damaged does no harm" {
+    loop l in ALL[..] {
+        var w = Whole { l }
+        let wrong = prove.right(&w, prove.Promise { checked: false }, &testing.alloc)
+        assert(wrong == null)
+    }
+}
+
+test "pictures of few colours" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    loop s in prove.samples(50000, &arena)[..] {
+        loop k in 2..8 {
+            var a = vec.Vec.new[u8](&arena)
+            loop b in s.data { a.push(b >> (8 - k) as u8) }
+            loop order in [Order.Low, Order.High][..] {
+                let l = Layout { order, bits: k as u64 }
+                let small = compress(a.slice(), l, &arena)
+                let room = mem.alloc_bytes(&arena, a.len)[0..a.len]
+                assert((try decompress_into(small.slice(), l, room, &arena)) == a.len)
+                assert((room as str) == (a.slice() as str))
+            }
+        }
+    }
+}
+
+test "a room that is too small is full of what comes first, and the end may be missing" {
+    let text = "to be or not to be, that is to be the question or not to be the question"
+    var small = compress(^text[..], Tiff, &testing.alloc)
+    defer small.free()
+    loop n in 0..text.len {
+        var room: [80]u8 = [7; 80]
+        var why = format.Err.Failed
+        let _ = decompress_into(small.slice(), Tiff, room[0..n], &testing.alloc) catch |e| {
+            why = e
+            0
+        }
+        assert(why == format.Err.TooLarge && (room[0..n] as str) == text[0..n] && room[n] == 7)
+    }
+    var room: [80]u8 = [7; 80]
+    let short = small.slice()[0..small.len - 1]
+    assert((try decompress_into(short, Tiff, room[0..text.len], &testing.alloc)) == text.len)
+    assert((decompress_into(short, Tiff, room[..], &testing.alloc) catch -1) == -1)
+}
+
+// The example in the description of TIFF 6.0, section 13, and the one of GIF 89a that everyone shows: ten by ten in four
+// colours.
+test "bytes by the letter of the descriptions" {
+    let tiff: [9]u8 = [7, 7, 7, 8, 8, 7, 7, 6, 6]
+    let codes: [9]u64 = [256, 7, 258, 8, 8, 258, 6, 6, 257]
+    var by_hand: [16]u8 = [0; 16]
+    var w = Out { order: Order.High, p: ^by_hand[0] }
+    loop c in codes[..] { w.put(c, 9) }
+    w.end()
+    var a = compress(tiff[..], Tiff, &testing.alloc)
+    defer a.free()
+    assert((a.slice() as str) == (by_hand[0..11] as str))
+    let gif: [22]u8 = [
+        0x8C, 0x2D, 0x99, 0x87, 0x2A, 0x1C, 0xDC, 0x33, 0xA0, 0x02, 0x75, 0xEC, 0x95, 0xFA, 0xA8, 0xDE, 0x60, 0x8C, 0x04, 0x91, 0x4C, 0x01,
+    ]
+    let first: [20]u8 = [1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2]
+    var room: [100]u8 = [9; 100]
+    var l = Gif
+    l.bits = 2
+    assert((try decompress_into(gif[..], l, room[..], &testing.alloc)) == 100)
+    assert((room[0..20] as str) == (first[..] as str) && room[99] == 1)
+    var b = compress(room[..], l, &testing.alloc)
+    defer b.free()
+    assert((b.slice() as str) == (gif[..] as str))
+}

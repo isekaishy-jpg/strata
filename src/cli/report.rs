@@ -2,7 +2,8 @@
 //!
 //! Status lines say what is being done and what was made. They go to the error stream, so the
 //! output of a command (formatted source, a report, what a program prints) stays clean when it
-//! is piped or captured, and `--quiet` hides them. Errors and warnings are always shown.
+//! is piped or captured, and `--quiet` hides them. Errors are always shown, and warnings by `check` and
+//! `build`: `run` and `test` of a file print only what the program prints.
 
 use std::fmt::Display;
 use std::path::Path;

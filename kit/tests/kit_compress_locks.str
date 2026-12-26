@@ -1,0 +1,221 @@
+// Passwords of `kit.compress`, by `kit.crypto.locks`: they meet here, for neither kit needs the other.
+
+use std.buf
+use std.io
+use std.testing
+use std.vec
+use kit.compress.base.files
+use kit.compress.base.lock
+use kit.compress.format
+use kit.compress.seven
+use kit.compress.zip
+use kit.crypto.locks
+
+fn is(got: []u8, hex: str) -> bool {
+    loop i, x in got {
+        let (a, b) = (hex[2 * i], hex[2 * i + 1])
+        if x as i64 != (if a > '9' { a - 87 } else { a - 48 }) as i64 * 16 + (if b > '9' { b - 87 } else { b - 48 }) as i64 { return false }
+    }
+    return true
+}
+
+test "HMAC of RFC 2202 and 4231, PBKDF2 of RFC 6070 and 7914" {
+    var t = locks.Tools { }
+    var out: [64]u8 = [0; 64]
+    var m = lock.Mac.new(&t, true, "Jefe")
+    loop _ in 0..2 {
+        m.begin()
+        m.update("what do ya want ")
+        m.update("for nothing?")
+        m.finish(out[..])
+        assert(is(out[0..20], "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79"))
+    }
+    m = lock.Mac.new(&t, false, "Jefe")
+    m.update("what do ya want for nothing?")
+    m.finish(out[..])
+    assert(is(out[0..32], "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"))
+    let long: [80]u8 = [0xaa; 80]
+    m = lock.Mac.new(&t, true, long[..])
+    m.update("Test Using Larger Than Block-Size Key - Hash Key First")
+    m.finish(out[..])
+    assert(is(out[0..20], "aa4ae5e15272d00e95705637ce8a3b55ed402112"))
+    lock.key_from(&t, true, "password", "salt", 2, out[0..20])
+    assert(is(out[0..20], "ea6c014dc72d6f8ccd1ed92ace1d41f0d8de8957"))
+    lock.key_from(&t, true, "passwordPASSWORDpassword", "saltSALTsaltSALTsaltSALTsaltSALTsalt", 4096, out[0..25])
+    assert(is(out[0..25], "3d2eec4fe41c849b80c8d83662c0e44a8b291a964cf2f07038"))
+    lock.key_from(&t, false, "passwd", "salt", 1, out[..])
+    assert(is(out[..], "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc49ca9cccf179b645991664b39d77ef317c71b845b1e30bd509112041d3a19783"))
+}
+
+test "AES in a chain and by counting, in pieces of any size" {
+    var t = locks.Tools { }
+    // NIST SP 800-38A, F.2.1.
+    let key: [16]u8 = [0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c]
+    t.key(key[..])
+    var iv: [16]u8 = [0; 16]
+    loop i in 0..16 { iv[i] = i as u8 }
+    let start = iv
+    var b: [3200]u8 = [0; 3200]
+    let first: [16]u8 = [0x6b, 0xc1, 0xbe, 0xe2, 0x2e, 0x40, 0x9f, 0x96, 0xe9, 0x3d, 0x7e, 0x11, 0x73, 0x93, 0x17, 0x2a]
+    loop i in 0..b.len { b[i] = if i < 16 { first[i] } else { (i * i) as u8 } }
+    let before = b
+    lock.close_chain(&t, &iv, b[0..16])
+    assert(is(b[0..16], "7649abac8119b246cee98e9b12e9197d"))
+    lock.close_chain(&t, &iv, b[16..])
+    iv = start
+    lock.open_chain(&t, &iv, b[0..1600])
+    lock.open_chain(&t, &iv, b[1600..])
+    assert((b[..] as str) == (before[..] as str))
+
+    var (one, two) = (lock.Counted { with: &t }, lock.Counted { with: &t })
+    one.run(b[..])
+    assert((b[..] as str) != (before[..] as str))
+    var i = 0
+    loop i < b.len {
+        let n = if b.len - i < 7 + i { b.len - i } else { 7 + i }
+        two.run(b[i..i + n])
+        i += n
+    }
+    assert((b[..] as str) == (before[..] as str))
+}
+
+// Gives a few bytes at a time.
+type One = { left: []u8 }
+fn One.read_some(o: *One, to: []u8) -> i64 ! io.IoErr {
+    let n = if o.left.len < 5 { o.left.len } else { 5 }
+    loop i in 0..n { to[i] = o.left[i] }
+    o.left = o.left[n..]
+    return ok(n)
+}
+
+fn why(data: []u8, l: ?format.Lock) -> ?format.Err {
+    var a = zip.open(data, files.Reading { lock: l }, &testing.alloc) catch |e| { return e }
+    defer a.free()
+    loop e in a.entries() {
+        var b = a.read(e, &testing.alloc) catch |x| { return x }
+        b.free()
+    }
+    return null
+}
+fn failed(data: []u8, l: ?format.Lock, e: format.Err) -> bool {
+    let w = why(data, l)
+    return w != null && w == e
+}
+
+test "a zip with a password: there and back, a wrong one, a changed byte" {
+    var t = locks.Tools { }
+    let right = format.Lock { password: "open sesame", with: &t }
+    var to = buf.ByteBuf.new(&testing.alloc, 1024)
+    defer to.free()
+    var w = zip.Writer.new(&to, &testing.alloc)
+    defer w.free()
+    w.add("open.txt", "for all to see", zip.File { })
+    w.lock = right
+    let text = "again and again and again and again and again and again"
+    w.add("packed.txt", ^text[..], zip.File { })
+    w.add("stored.txt", "abc", zip.File { with: &zip.STORED })
+    // Which gets no smaller.
+    w.add("short.txt", "abcdefg", zip.File { })
+    w.add("nothing", "", zip.File { })
+    w.folder("sub/")
+    var from = One { left: ^text[..] }
+    try w.add_from("sub/as it comes.txt", &from, zip.File { })
+    try w.finish()
+    var size = 0
+    {
+        var a = try zip.open(to.peek(), files.Reading { lock: right }, &testing.alloc)
+        defer a.free()
+        assert(!a.entries()[0].locked && a.entries()[1].locked && !a.entries()[5].locked)
+        let short = a.find("short.txt")
+        assert(short != null)
+        var s = try a.read(short, &testing.alloc)
+        defer s.free()
+        assert((s.slice() as str) == "abcdefg")
+        size = a.entries()[1].packed
+        loop name in ["packed.txt", "sub/as it comes.txt"][..] {
+            let e = a.find(name)
+            assert(e != null)
+            var b = try a.read(e, &testing.alloc)
+            defer b.free()
+            assert((b.slice() as str) == text)
+            assert(a.view(e) == null)
+        }
+        // Into another without knowing it.
+        var out = buf.ByteBuf.new(&testing.alloc, 1024)
+        defer out.free()
+        var c = zip.Writer.new(&out, &testing.alloc)
+        defer c.free()
+        a.lock = null
+        loop e in a.entries() { try c.copy(&a, e) }
+        try c.finish()
+        assert(why(out.peek(), right) == null && failed(out.peek(), null, format.Err.Locked))
+    }
+    assert(why(to.peek(), right) == null)
+    assert(failed(to.peek(), null, format.Err.Locked))
+    assert(failed(to.peek(), format.Lock { password: "open sesam", with: &t }, format.Err.Locked))
+    assert(failed(to.peek(), format.Lock { password: "open sesame" }, format.Err.Unsupported))
+    let d = to.peek()
+    // Every byte of the first locked one: behind the open one, and its own head with a part of eleven.
+    let at = 30 + 8 + 14 + 30 + 10 + 11
+    loop i in at..at + size {
+        d.ptr[i] ^= 1
+        assert(why(d, right) != null)
+        d.ptr[i] ^= 1
+    }
+    assert(why(d, right) == null)
+}
+
+fn why7(data: []u8, l: ?format.Lock) -> ?format.Err {
+    var a = seven.open(data, files.Reading { lock: l }, &testing.alloc) catch |e| { return e }
+    defer a.free()
+    loop e in a.entries() {
+        var b = a.read(e, &testing.alloc) catch |x| { return x }
+        b.free()
+    }
+    return null
+}
+fn failed7(data: []u8, l: ?format.Lock, e: format.Err) -> bool {
+    let w = why7(data, l)
+    return w != null && w == e
+}
+
+test "a 7z with a password: its names to be seen or not, a wrong one, a changed byte" {
+    var t = locks.Tools { }
+    let right = format.Lock { password: "öpen", with: &t }
+    let text = "again and again and again and again and again and again"
+    loop names in [false, true][..] {
+        var to = seven.ToMemory { out: vec.Vec.new[u8](&testing.alloc) }
+        defer to.out.free()
+        // Few turns, for the test has to try many.
+        var w = seven.Writer.new(&to, seven.How { }, &testing.alloc)
+        defer w.free()
+        w.power = 5
+        w.names = names
+        if names { w.add("open.txt", "for all to see", seven.File { }) }
+        w.next(seven.How { })
+        w.lock = right
+        w.add("one.txt", ^text[..], seven.File { })
+        w.add("two.txt", "abc", seven.File { })
+        try w.finish()
+        let d = to.out.slice()
+        assert(why7(d, right) == null)
+        assert(failed7(d, null, format.Err.Locked) && failed7(d, format.Lock { password: "öpem", with: &t }, format.Err.Locked))
+        assert(failed7(d, format.Lock { password: "öpen" }, format.Err.Unsupported))
+        // Who has no password sees them, or not.
+        var seen = true
+        var a = seven.open(d, files.Reading { }, &testing.alloc) catch |e| {
+            assert(e == format.Err.Locked)
+            seen = false
+            try seven.open(d, files.Reading { lock: right }, &testing.alloc)
+        }
+        defer a.free()
+        assert(seen == names && a.entries().len == 2 + names as i64 && a.entries()[a.entries().len - 1].locked)
+        if names { assert(!a.entries()[0].locked) }
+        loop i in 0..d.len {
+            if i == 7 { continue }
+            d[i] ^= 1
+            assert(why7(d, right) != null)
+            d[i] ^= 1
+        }
+    }
+}

@@ -1,0 +1,287 @@
+//! lzip's `.lz`: LZMA with one set of settings, a CRC-32 and its length after it. GNU's programs come as `.tar.lz`.
+//!
+//!     let small = lzip.compress(data, lzip.Settings { }, alloc)
+//!     var back = try lzip.decompress(small, 64 << 20, alloc)       // at most 64 MB
+//!     let n = try lzip.decompress_into(small, room, alloc)         // into a place of one's own
+//!     var r = try lzip.Reader.new(&file, lzip.Reading { }, alloc)  // a part at a time, an io.Reader itself
+//!     var w = lzip.Writer.new(&file, lzip.Settings { }, alloc)     // an io.Writer itself
+
+use std.hash
+use std.io
+use std.mem
+use std.vec
+use kit.compress.base.stream
+use kit.compress.format
+use kit.compress.base.lzma.read
+use kit.compress.base.lzma.write
+
+// "LZIP", a version, the window; and after it the CRC-32, how long it is unpacked, and how long packed with both ends.
+let HEAD: i64 = 6
+let END: i64 = 20
+
+// The window that a file has, from its first bytes.
+fn head(b: []u8) -> i64 ! format.Err {
+    let magic: [4]u8 = ['L' as u8, 'Z' as u8, 'I' as u8, 'P' as u8]
+    loop i in 0..4 {
+        if i == b.len && i > 0 { return err(format.Err.Truncated) }
+        if i == b.len || b[i] != magic[i] { return err(format.Err.NotThis) }
+    }
+    if b.len < HEAD { return err(format.Err.Truncated) }
+    if b[4] != 1 { return err(format.Err.Unsupported) }
+    // A power of two, less up to seven sixteenths of it.
+    let whole = 1 << (b[5] & 31) as i64
+    let window = whole - whole / 16 * (b[5] >> 5) as i64
+    return if window < 4096 || window > 512 << 20 { err(format.Err.Corrupt) } else { ok(window) }
+}
+fn shape(window: i64) -> read.Shape { return read.Shape { window } }
+fn check(b: []u8, sum: u32, size: i64, packed: i64) -> void ! format.Err {
+    if (b.ptr as ^u32)[0] != sum || (^b.ptr[4] as ^i64)[0] != size { return err(format.Err.Mismatch) }
+    return if (^b.ptr[12] as ^i64)[0] == packed { ok() } else { err(format.Err.Corrupt) }
+}
+
+fn all_onto(out: *vec.Vec[u8], data: []u8, most: i64) -> void ! format.Err {
+    var at = 0
+    loop {
+        let window = head(data[at..]) catch |e| {
+            // What follows the last is passed over.
+            if at > 0 && e == format.Err.NotThis { return ok() }
+            return err(e)
+        }
+        let begin = out.len
+        let n = HEAD + try read.one_onto(out, data[at + HEAD..], shape(window), -1, most - begin)
+        if data.len - at < n + END { return err(format.Err.Truncated) }
+        let new = out.slice()[begin..]
+        try check(data[at + n..at + n + END], hash.crc32(new), new.len, n + END)
+        at += n + END
+    }
+}
+
+/// `data` unpacked, at most `most` bytes; several files one after the other give all that is in them, and what follows is
+/// passed over.
+up fn decompress(data: []u8, most: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    var out = vec.Vec.new[u8](alloc)
+    errdefer out.free()
+    try all_onto(&out, data, most)
+    return ok(out)
+}
+/// Unpacks `data` to the front of `room` and says how many bytes that was; `TooLarge` if it does not fit. `alloc` is for 16 KB
+/// that it works with.
+up fn decompress_into(data: []u8, room: []u8, alloc: mem.Allocator) -> i64 ! format.Err {
+    var out = read.over(room, alloc)
+    try all_onto(&out, data, room.len)
+    return ok(out.len)
+}
+
+/// What a `Reader` is to do.
+up type Reading = {
+    /// How many bytes may come out in all.
+    most: i64 = 1 << 40,
+    /// The largest window it takes, which is how far back the data refers: twice that is the memory it needs. More is
+    /// `TooLarge`.
+    window: i64 = 64 << 20,
+}
+/// Unpacks as it is read: an `io.Reader` over another. Takes 330 KB, and twice the window that the data has.
+up type Reader = {
+    from: stream.In,
+    how: Reading,
+    f: read.Flow,
+    sum: hash.Crc32,
+    size: i64 = 0,
+    begun: i64 = 0,
+    left: i64,
+    done: bool = false,
+    failed: ?format.Err = null,
+    alloc: mem.Allocator,
+}
+
+fn begin(from: *stream.In, how: *Reading, alloc: mem.Allocator) -> read.Flow ! format.Err {
+    loop from.rest().len < HEAD && !from.ended { try from.more() }
+    let window = try head(from.rest())
+    if window > how.window { return err(format.Err.TooLarge) }
+    from.skip(HEAD)
+    return read.Flow.one(shape(window), -1, alloc)
+}
+/// Reads the first bytes of `from`: `NotThis` if they are not lzip's.
+up fn Reader.new(from: io.Reader, how: Reading, alloc: mem.Allocator) -> Reader ! format.Err {
+    var input = stream.In.new(from, read.ROOM, alloc)
+    errdefer input.free()
+    var h = how
+    let f = try begin(&input, &h, alloc)
+    return ok(Reader { from: input, how, f, sum: hash.Crc32.new(), left: how.most, alloc })
+}
+up fn Reader.free(r: *Reader) {
+    r.from.free()
+    r.f.free()
+}
+// The end of one, and the beginning of the next if there is one.
+fn Reader.turn(r: *Reader) -> void ! format.Err {
+    let packed = r.from.taken - r.begun + END
+    try check(try r.from.have(END), r.sum.finish(), r.size, packed)
+    r.from.skip(END)
+    r.begun = r.from.taken
+    let f = begin(&r.from, &r.how, r.alloc) catch |e| {
+        if e != format.Err.NotThis { return err(e) }
+        r.done = true
+        return ok()
+    }
+    r.f.free()
+    r.f = f
+    r.sum = hash.Crc32.new()
+    r.size = 0
+    return ok()
+}
+/// The next bytes, as many as there are at once and `buf` has room for; 0 at the end, once the checksum was right. After a
+/// failure `why` has it.
+up fn Reader.read_some(r: *Reader, buf: []u8) -> i64 ! io.IoErr {
+    if r.failed != null { return err(io.IoErr.Failed) }
+    if buf.len == 0 { return ok(0) }
+    loop !r.done && r.f.w.ready().len == 0 {
+        (if r.f.done { r.turn() } else { r.f.fill(&r.from) }) catch |e| {
+            r.failed = e
+            return err(io.IoErr.Failed)
+        }
+    }
+    let n = r.f.w.give(buf)
+    r.sum.update(buf[0..n])
+    r.size += n
+    r.left -= n
+    if r.left < 0 {
+        r.failed = format.Err.TooLarge
+        return err(io.IoErr.Failed)
+    }
+    return ok(n)
+}
+/// Why reading failed, `null` if it did not.
+up fn Reader.why(r: *Reader) -> ?format.Err { return r.failed }
+
+// ---------------------------------------------------------------------------
+// Writing
+
+/// How hard to try. The window, and with it the memory of whoever reads a part at a time, is 4 MB with `Fast`, 8 MB with
+/// `Usual` and 64 MB with the others.
+up let Fast: write.Effort = write.Fast
+up let Usual: write.Effort = write.Usual
+up let Small: write.Effort = write.Small
+up let Smallest: write.Effort = write.Smallest
+
+up type Settings = { effort: write.Effort = Usual }
+
+// `size` is -1 if it is not known.
+fn put_head(out: *vec.Vec[u8], window: i64, size: i64) {
+    var n = 12
+    loop 1 << n < window && (size < 0 || 1 << n < size) { n += 1 }
+    out.extend(['L' as u8, 'Z' as u8, 'I' as u8, 'P' as u8, 1, n as u8][..])
+}
+fn put_end(out: *vec.Vec[u8], sum: u32, size: i64, packed: i64) {
+    loop k in 0..4 { out.push((sum >> (8 * k) as u32) as u8) }
+    loop k in 0..8 { out.push((size >> (8 * k)) as u8) }
+    loop k in 0..8 { out.push((packed >> (8 * k)) as u8) }
+}
+
+/// `data` packed.
+up fn compress(data: []u8, s: Settings, alloc: mem.Allocator) -> vec.Vec[u8] {
+    var out = vec.Vec.new[u8](alloc)
+    put_head(&out, s.effort.window, data.len)
+    var k = write.Packing.new(s.effort, read.Shape { }, data.len, out, alloc)
+    k.one(data, true)
+    k.free()
+    put_end(&k.out, hash.crc32(data), data.len, k.out.len + END)
+    return k.out
+}
+
+/// Packs what is written to it: an `io.Writer` to another. Holds twice the effort's window, and what it looks things up in: 9
+/// bytes for each of the window, or 1 MB with `Fast`.
+up type Writer = { to: stream.Out, f: write.Flow, sum: hash.Crc32, size: i64 = 0, sent: i64 = 0, done: bool = false }
+
+/// Packs to `to`. `finish` has to be called at the end; `free` in any case.
+up fn Writer.new(to: io.Writer, s: Settings, alloc: mem.Allocator) -> Writer {
+    var w = Writer { to: stream.Out { to }, f: write.Flow.new(false, s.effort, read.Shape { }, alloc), sum: hash.Crc32.new() }
+    put_head(&w.f.t.k.out, s.effort.window, -1)
+    return w
+}
+fn Writer.send(w: *Writer) {
+    w.sent += w.f.t.k.out.len
+    w.to.send(w.f.t.k.out.slice())
+    w.f.t.k.out.clear()
+}
+/// Takes all of `b`, and says how many bytes that was: 0 once writing to the other failed.
+up fn Writer.write_some(w: *Writer, b: []u8) -> i64 {
+    if w.done { return 0 }
+    w.sum.update(b)
+    w.size += b.len
+    var at = 0
+    loop at < b.len && !w.to.failed {
+        at += w.f.add(b[at..])
+        w.send()
+    }
+    return if w.to.failed { 0 } else { b.len }
+}
+/// Writes the end. `Failed` if anything did not arrive.
+up fn Writer.finish(w: *Writer) -> void ! format.Err {
+    if !w.done {
+        w.done = true
+        w.f.finish()
+        w.send()
+        put_end(&w.f.t.k.out, w.sum.finish(), w.size, w.sent + END)
+        w.send()
+    }
+    return if w.to.failed { err(format.Err.Failed) } else { ok() }
+}
+/// Gives its memory back. Without `finish` before it, what was written is refused as `Truncated`.
+up fn Writer.free(w: *Writer) { w.f.free() }
+
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use kit.compress.base.prove
+
+// As `prove` wants it.
+test type Whole = { s: Settings }
+test fn Whole.compress(w: *Whole, data: []u8, alloc: mem.Allocator) -> vec.Vec[u8] { return compress(data, w.s, alloc) }
+test fn Whole.decompress(w: *Whole, data: []u8, most: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err { return decompress(data, most, alloc) }
+test fn Whole.pack(w: *Whole, data: []u8, to: io.Writer, piece: i64, alloc: mem.Allocator) -> void ! format.Err {
+    var x = Writer.new(to, w.s, alloc)
+    defer x.free()
+    var at = 0
+    loop at < data.len {
+        let n = if data.len - at < piece { data.len - at } else { piece }
+        if x.write_some(data[at..at + n]) != n { return err(format.Err.Failed) }
+        at += n
+    }
+    return x.finish()
+}
+test fn Whole.unpack(w: *Whole, from: io.Reader, to: io.Writer, piece: i64, alloc: mem.Allocator) -> void ! format.Err {
+    var r = try Reader.new(from, Reading { }, alloc)
+    defer r.free()
+    return prove.pump(&r, to, piece, alloc)
+}
+
+test "it is right whole and in parts" {
+    var e = Fast
+    e.window = 1 << 16
+    var w = Whole { s: Settings { effort: e } }
+    let wrong = prove.right(&w, prove.Promise { }, &testing.alloc)
+    if wrong != null { testing.outln(wrong.what) testing.outln(wrong.sample) }
+    assert(wrong == null)
+    let cut = prove.streams(&w, &w, &testing.alloc)
+    if cut != null { testing.outln(cut.what) testing.outln(cut.sample) }
+    assert(cut == null)
+}
+
+test "several in one give all, and what follows is passed over" {
+    let text = "one after the other, one after the other"
+    var a = compress(^text[..], Settings { }, &testing.alloc)
+    defer a.free()
+    let n = a.len
+    loop i in 0..n { a.push(a.ptr[i]) }
+    a.extend("\x0000more")
+    var room = [0 as u8; 100]
+    assert((try decompress_into(a.slice(), room[..], &testing.alloc)) == 2 * text.len)
+    assert((room[text.len..2 * text.len] as str) == text)
+    var from = prove.Pieces { data: a.slice(), piece: 7 }
+    var to = prove.Sink { out: vec.Vec.new[u8](&testing.alloc) }
+    defer to.out.free()
+    var w = Whole { s: Settings { } }
+    try w.unpack(&from, &to, 50, &testing.alloc)
+    assert((to.out.slice() as str) == (room[0..2 * text.len] as str))
+}

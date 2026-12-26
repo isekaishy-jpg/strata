@@ -4,6 +4,8 @@
 
 use std.bits
 use std.math
+test use std.mem
+test use std.testing
 
 // Thirty-two bytes at a time where there are as many: a bit for each from `b[i]` on that is `c`.
 fn same(b: ^u8, i: i64, c: u8) -> u64 {
@@ -95,7 +97,94 @@ up fn ends_with(b: []u8, suffix: []u8) -> bool {
     return true
 }
 
-/// Where `needle` first starts in `b`, or null; an empty one is found at 0.
+// The searches below try each place where the first and the last byte are right, which is quick for all
+// but texts made of the same bytes over and over: there each place is alike for long and then is not.
+// Where too much was read for that, `search` takes over, slower at its best and as fast at its worst.
+
+// Byte `i` of `b`, counted from its end where `back`.
+fn from(b: []u8, i: i64, back: bool) -> u8 { return b[if back { b.len - 1 - i } else { i }] }
+
+// Of all the ends of `x`, the one last in order (`turned`: by the opposite order of bytes): the place before
+// it, and after how many bytes it repeats.
+fn last_end(x: []u8, back: bool, turned: bool) -> (i64, i64) {
+    var (before, at, k, period) = (-1, 0, 1, 1)
+    loop at + k < x.len {
+        let a = from(x, at + k, back)
+        let c = from(x, before + k, back)
+        if a == c {
+            if k == period {
+                at += period
+                k = 1
+            } else {
+                k += 1
+            }
+        } else if (a < c) != turned {
+            at += k
+            k = 1
+            period = at - before
+        } else {
+            before = at
+            at += 1
+            k = 1
+            period = 1
+        }
+    }
+    return (before, period)
+}
+
+// Where `x` first starts in `b`, or null, each read from its end where `back`: the two-way search of
+// Crochemore and Perrin, which reads no byte of `b` more than twice. `x` is cut in two where no shorter
+// repeat than its own goes across the cut; the right part is compared first, and where that differs the
+// next place is past the byte that did.
+fn search(b: []u8, x: []u8, back: bool) -> ?i64 {
+    let m = x.len
+    let (one, period_one) = last_end(x, back, false)
+    let (two, period_two) = last_end(x, back, true)
+    let cut = if one > two { one } else { two }
+    var period = if one > two { period_one } else { period_two }
+    // Whether `x` is that repeat all through: what is known of the next place is then kept.
+    var whole = true
+    loop i in 0..cut + 1 { if from(x, i, back) != from(x, i + period, back) { whole = false } }
+    if !whole { period = (if cut + 1 > m - cut - 1 { cut + 1 } else { m - cut - 1 }) + 1 }
+    var at: i64 = 0
+    var known: i64 = -1
+    loop at <= b.len - m {
+        var i = if cut > known { cut + 1 } else { known + 1 }
+        loop i < m && from(x, i, back) == from(b, at + i, back) { i += 1 }
+        if i < m {
+            at += i - cut
+            known = -1
+            continue
+        }
+        i = cut
+        loop i > known && from(x, i, back) == from(b, at + i, back) { i -= 1 }
+        if i <= known { return at }
+        at += period
+        known = if whole { m - period - 1 } else { -1 }
+    }
+    return null
+}
+
+// Whether too much was read in vain for the places passed, `needle` not being at `p`, the last tried. Out
+// of the loops that ask, for them to stay as quick as they are without it.
+fn in_vain(b: []u8, needle: []u8, p: i64, back: bool, spent: *i64) -> bool {
+    let m = needle.len
+    // Nearly always they differ at once; only where thirty-two bytes are alike were many read.
+    if m <= 32 || word(b.ptr, p) != word(needle.ptr, 0) { return false }
+    if bits.mask(math.ne((^b.ptr[p] as *[32]u8).*, (^needle.ptr[0] as *[32]u8).*)) != 0 { return false }
+    spent.* += m
+    return spent.* > (if back { b.len - m - p } else { p }) * 16 + m * 4
+}
+
+// The search gone on with past `p`, or before it where `back`.
+fn go_on(b: []u8, needle: []u8, p: i64, back: bool) -> ?i64 {
+    let more = search(if back { b[..p + needle.len - 1] } else { b[p + 1..] }, needle, back)
+    if more == null { return null }
+    return if back { p - 1 - more } else { p + 1 + more }
+}
+
+/// Where `needle` first starts in `b`, or null; an empty one is found at 0. It takes no longer than
+/// the lengths of both together, whatever they hold.
 up fn index_of(b: []u8, needle: []u8) -> ?i64 {
     let m = needle.len
     if m == 0 { return 0 }
@@ -103,11 +192,13 @@ up fn index_of(b: []u8, needle: []u8) -> ?i64 {
     // Some places a step: those where its first byte stands, and its last where it would end.
     let places = b.len - m + 1
     var i: i64 = 0
+    var spent: i64 = 0
     loop i + 32 <= places {
         var at = same(b.ptr, i, needle[0]) & same(b.ptr, i + m - 1, needle[m - 1])
         loop at != 0 {
             let p = i + bits.ctz(at)
             if b[p..p + m] as str == needle as str { return p }
+            if in_vain(b, needle, p, false, &spent) { return go_on(b, needle, p, false) }
             at &= at - 1
         }
         i += 32
@@ -135,18 +226,21 @@ up fn contains(b: []u8, needle: []u8) -> bool {
     return index_of(b, needle) != null
 }
 
-/// Where `needle` last starts in `b`, or null; an empty one is found at the end.
+/// Where `needle` last starts in `b`, or null; an empty one is found at the end. It takes no longer
+/// than `index_of`.
 up fn last_index_of(b: []u8, needle: []u8) -> ?i64 {
     let m = needle.len
     if m == 0 { return b.len }
     // The places not looked at yet are those before `end`.
     var end = b.len - m + 1
+    var spent: i64 = 0
     loop end >= 32 {
         var at = same(b.ptr, end - 32, needle[0]) & same(b.ptr, end - 32 + m - 1, needle[m - 1])
         loop at != 0 {
             let k = 63 - bits.clz(at)
             let p = end - 32 + k
             if b[p..p + m] as str == needle as str { return p }
+            if in_vain(b, needle, p, true, &spent) { return go_on(b, needle, p, true) }
             at ^= (1 as u64) << (k as u64)
         }
         end -= 32
@@ -261,6 +355,58 @@ test "every length and every place, beside a byte at a time" {
             let want = math.compare(b[c], other[c])
             assert(compare(b, other[0..n]) == want && compare(other[0..n], b) == -want)
             assert(compare(b[0..c], b) == -1 && compare(b, b[0..c]) == 1 && compare(b, b) == 0)
+        }
+    }
+}
+
+test "bug658 no text makes a search slow" {
+    let n: i64 = 1 << 13
+    let hay = mem.alloc_bytes(&testing.alloc, n)
+    defer mem.free_array[u8](&testing.alloc, hay, n)
+    let pin = mem.alloc_bytes(&testing.alloc, n)
+    defer mem.free_array[u8](&testing.alloc, pin, n)
+    loop i in 0..n {
+        hay[i] = 'a'
+        pin[i] = 'a'
+    }
+    // Each place is alike to nearly the end of what is looked for. Read whole at each, a megabyte took 13
+    // seconds; a few are, and then the other search goes on.
+    let m = n / 2
+    pin[m - 2] = 'b'
+    var (tried, spent) = (0, 0)
+    loop !in_vain(hay[0..n], pin[0..m], tried, false, &spent) { tried += 1 }
+    assert(tried < 8)
+    assert(index_of(hay[0..n], pin[0..m]) == null)
+    hay[n - 2] = 'b'
+    assert(at_or(index_of(hay[0..n], pin[0..m])) == n - m)
+    hay[n - 2] = 'a'
+
+    tried = 0
+    spent = 0
+    loop !in_vain(hay[0..n], pin[0..m], n - m - tried, true, &spent) { tried += 1 }
+    assert(tried < 8)
+    assert(last_index_of(hay[0..n], pin[0..m]) == null)
+    hay[m - 2] = 'b'
+    assert(at_or(last_index_of(hay[0..n], pin[0..m])) == 0)
+}
+
+test "the slower search by itself, for every short text of two letters" {
+    var b: [11]u8 = [0; 11]
+    var x: [7]u8 = [0; 7]
+    loop m in 1..8 {
+        loop k in 0..1 << m {
+            loop i in 0..m { x[i] = ((k >> i) & 1) as u8 }
+            loop t in 0..1 << 11 {
+                loop i in 0..11 { b[i] = ((t >> i) & 1) as u8 }
+                // Bit `p` is whether it stands at `p`.
+                var places: i64 = 0
+                loop p in 0..12 - m { if ((t >> p) & ((1 << m) - 1)) == k { places |= 1 << p } }
+                let first = at_or(search(b[..], x[0..m], false))
+                let last = at_or(search(b[..], x[0..m], true))
+                if places == 0 { assert(first == -1 && last == -1) } else {
+                    assert(first == bits.ctz(places as u64) && 11 - m - last == 63 - bits.clz(places as u64))
+                }
+            }
         }
     }
 }

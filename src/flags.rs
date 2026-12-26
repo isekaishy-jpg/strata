@@ -117,13 +117,21 @@ fn overflows(b: &mut BasicBlock, defs: &[usize], uses: &[usize]) {
     }
 }
 
+/// Whether the product at `at` is worked out with its unsigned high half, right before it.
+fn low_of_mulx(instrs: &[Instr], at: usize) -> bool {
+    let high = instrs[..at].iter().rposition(|i| !i.is_mark());
+    high.is_some_and(|h| matches!(instrs[h], Instr::Math { op: MathOp::MulHigh, .. }) && crate::joined::low_half(instrs, h).is_some_and(|(low, _)| low == at))
+}
+
 /// Whether the instruction before the question at `k` has left its answer in the flags.
 pub(crate) fn answered(instrs: &[Instr], k: usize) -> bool {
     let Instr::Math { op, args: [x, y, _], .. } = instrs[k] else { return false };
-    let Some(before) = instrs[..k].iter().rev().find(|i| !i.is_mark()) else { return false };
+    let Some(at) = instrs[..k].iter().rposition(|i| !i.is_mark()) else { return false };
+    let before = &instrs[at];
     let same = |a: VReg, b: VReg| (a, b) == (x, y) || (a, b) == (y, x);
     match (op, before) {
-        (MathOp::MulOver, &Instr::BinOp { op: BinaryOp::Mul, lhs, rhs, ty: IrTy::I64, .. }) => same(lhs, rhs),
+        // The low half of an unsigned product comes from `mulx`, which leaves the flags as they were.
+        (MathOp::MulOver, &Instr::BinOp { op: BinaryOp::Mul, lhs, rhs, ty: IrTy::I64, .. }) => same(lhs, rhs) && !low_of_mulx(instrs, at),
         (MathOp::AddOver, &Instr::Math { op: MathOp::Sum, args, .. }) | (MathOp::MulOverUnsigned, &Instr::Math { op: MathOp::Low, args, .. }) => same(args[0], args[1]),
         _ => false,
     }

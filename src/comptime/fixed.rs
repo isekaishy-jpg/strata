@@ -114,7 +114,7 @@ pub fn report(err: &EvalError, globals: &[TypedGlobal], what: &str, span: Span, 
         match err {
             EvalError::NotConstant(why) => format!("compile time cannot use {why}"),
             EvalError::NotConstantGlobal(gid) => match global_name(*gid) {
-                (n, true) => format!("it reads `{n}`, a `var`, which may change"),
+                (n, true) => format!("it uses `{n}`, a `var`, which may change"),
                 (n, false) => format!("`{n}` is not known when compiling"),
             },
             EvalError::Fault(m) => m.clone(),
@@ -124,7 +124,7 @@ pub fn report(err: &EvalError, globals: &[TypedGlobal], what: &str, span: Span, 
     let msg = match err {
         EvalError::NotConstant(why) => format!("{what} must be known when compiling, but it uses {why}"),
         EvalError::NotConstantGlobal(gid) => match global_name(*gid) {
-            (short, true) => format!("{what} must be known when compiling, but it reads `{short}`, a `var`, which may change"),
+            (short, true) => format!("{what} must be known when compiling, but it uses `{short}`, a `var`, which may change"),
             (short, false) => format!("{what} must be known when compiling, but `{short}` is not"),
         },
         EvalError::Fault(m) => format!("working out {what} when compiling: {m}"),

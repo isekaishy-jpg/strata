@@ -1,0 +1,130 @@
+//! What the passwords of ZIP, 7z and RAR have in common, over a bare sum and a bare cipher that whoever calls has:
+//! `format.Crypto`.
+//!
+//!     lock.key_from(tools, true, password, salt, 1000, key[..])       // PBKDF2
+//!     var mac = lock.Mac.new(tools, true, key[0..32])                 // HMAC
+//!     tools.key(key[32..64])
+//!     var c = lock.Counted { with: tools }                            // AES that counts
+//!     c.run(data)
+//!     lock.open_chain(tools, &iv, data)                               // AES in a chain, CBC
+
+use std.mem
+use kit.compress.format
+
+/// HMAC: a sum that only whoever has the key can make. No other sum can be made with the same `Crypto` before `finish`.
+up type Mac = { with: format.Crypto, short: bool, pad: [64]u8 }
+/// Begins another with the same key.
+up fn Mac.begin(m: *Mac) {
+    var p = m.pad
+    loop i in 0..64 { p[i] ^= 0x36 }
+    m.with.begin(m.short)
+    m.with.update(p[..])
+}
+up fn Mac.new(with: format.Crypto, short: bool, key: []u8) -> Mac {
+    var m = Mac { with, short, pad: [0; 64] }
+    with.begin(short)
+    if key.len > 64 {
+        with.update(key)
+        with.finish(m.pad[..])
+    } else {
+        mem.copy_bytes(^m.pad[0], key.ptr, key.len)
+    }
+    m.begin()
+    return m
+}
+up fn Mac.update(m: *Mac, b: []u8) { m.with.update(b) }
+/// Puts 20 or 32 bytes to the front of `out`.
+up fn Mac.finish(m: *Mac, out: []u8) {
+    let n = if m.short { 20 } else { 32 }
+    m.with.finish(out)
+    var p = m.pad
+    loop i in 0..64 { p[i] ^= 0x5c }
+    m.with.update(p[..])
+    m.with.update(out[0..n])
+    m.with.finish(out)
+}
+
+/// A key from a password, by PBKDF2 (RFC 8018), as long as `out`: `times` is how much work it is to try one.
+up fn key_from(with: format.Crypto, short: bool, password: str, salt: []u8, times: i64, out: []u8) {
+    let n = if short { 20 } else { 32 }
+    var m = Mac.new(with, short, ^password[..])
+    var (at, part) = (0, 1)
+    loop at < out.len {
+        var x: [32]u8 = [0; 32]
+        m.begin()
+        m.update(salt)
+        m.update([(part >> 24) as u8, (part >> 16) as u8, (part >> 8) as u8, part as u8][..])
+        m.finish(x[..])
+        var sum = x
+        loop _ in 1..times {
+            m.begin()
+            m.update(x[0..n])
+            m.finish(x[..])
+            loop i in 0..n { sum[i] ^= x[i] }
+        }
+        let some = if out.len - at < n { out.len - at } else { n }
+        mem.copy_bytes(^out[at], ^sum[0], some)
+        at += some
+        part += 1
+    }
+}
+
+/// AES that counts, as WinZip has it: the number of the block, from 1 and the lowest byte first, is encrypted and laid over the
+/// bytes. The same both ways, and in pieces of any size. The key has to be in `with`.
+up type Counted = { with: format.Crypto, n: u64 = 0, pad: [1024]u8 = [0; 1024], at: i64 = 1024 }
+up fn Counted.run(c: *Counted, b: []u8) {
+    var i = 0
+    loop i < b.len {
+        if c.at == c.pad.len {
+            loop k in 0..c.pad.len / 16 {
+                c.n += 1
+                let p = ^c.pad[16 * k] as ^u64
+                p[0] = c.n
+                p[1] = 0
+            }
+            c.with.encrypt(c.pad[..])
+            c.at = 0
+        }
+        let n = if b.len - i < c.pad.len - c.at { b.len - i } else { c.pad.len - c.at }
+        let (p, q) = (^b.ptr[i], ^c.pad[c.at])
+        loop k in 0..n { p[k] ^= q[k] }
+        c.at += n
+        i += n
+    }
+}
+
+/// AES in a chain (CBC), whole blocks: `last` is what the first one is laid over, and then the last block, for the next call.
+up fn open_chain(with: format.Crypto, last: *[16]u8, b: []u8) {
+    var had: [1040]u8 = [0; 1040]
+    var i = 0
+    loop i < b.len {
+        let n = if b.len - i < 1024 { b.len - i } else { 1024 }
+        mem.copy_bytes(^had[0], ^last[0], 16)
+        mem.copy_bytes(^had[16], ^b[i], n)
+        mem.copy_bytes(^last[0], ^had[n], 16)
+        with.decrypt(b[i..i + n])
+        let p = ^b.ptr[i]
+        loop k in 0..n { p[k] ^= had[k] }
+        i += n
+    }
+}
+up fn close_chain(with: format.Crypto, last: *[16]u8, b: []u8) {
+    var i = 0
+    loop i + 16 <= b.len {
+        loop k in 0..16 { last[k] ^= b[i + k] }
+        with.encrypt(last[..])
+        mem.copy_bytes(^b[i], ^last[0], 16)
+        i += 16
+    }
+}
+
+/// Whether two are the same, in as much time whatever they are.
+up fn same(a: []u8, b: []u8) -> bool {
+    var x = (a.len != b.len) as u8
+    loop i in 0..if a.len < b.len { a.len } else { b.len } { x |= a[i] ^ b[i] }
+    return x == 0
+}
+
+// ---------------------------------------------------------------------------
+// `kit.crypto` is no part of this kit, so what is here is held against the RFCs in `kit/tests`, and against 7-Zip's archives in
+// `tests/measure/archive_files.py`.

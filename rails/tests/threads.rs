@@ -87,3 +87,24 @@ fn std_sync_is_clean_in_every_order_tried() {
     let err = String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n");
     assert!(err.contains("rails threads: 8 tests: 8 clean, 0 with findings"), "{err}");
 }
+
+#[test]
+fn a_program_that_one_order_stops_is_told_with_that_order() {
+    // BUG 633: only the run in turn was told of a program, "all clean", where another order made it panic.
+    let dir = std::env::temp_dir().join(format!("strata_rails_threads_stops_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let text = "use std.atomic\nuse std.sync\ntype S = { a: i64, saw: i64 }\nfn one(s: *S) -> u32 {\n    atomic.store(&s.a, 5, atomic.Order.SeqCst)\n    return 0\n}\nfn two(s: *S) -> u32 {\n    s.saw = atomic.load(&s.a, atomic.Order.SeqCst)\n    return 0\n}\nfn main() {\n    var s = S { a: 0, saw: 9 }\n    let h = sync.spawn(one, &s)\n    let i = sync.spawn(two, &s)\n    h.join()\n    i.join()\n    if s.saw == 0 { panic(\"two came first\") }\n}\n";
+    fs::write(dir.join("p.str"), text).unwrap();
+    let run = |flags: &[&str]| {
+        let out = Command::new(RAILS).args(["--threads", "--exact"]).args(flags).arg("p.str").current_dir(&dir).env("STRATA_HOME", home()).env("STRATA_RAILS_COMPILER_BUILD", strata::BUILD).output().unwrap();
+        String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n")
+    };
+    let in_turn = run(&["--seed", "0"]);
+    assert!(in_turn.contains("the program ended with exit code 0"), "{in_turn}");
+    for (flags, order) in [(&["--exhaustive"][..], "thread orders: every order: found in order "), (&["--seeds", "40"][..], " clean")] {
+        let err = run(flags);
+        assert!(err.contains("two came first") && err.contains("the program stopped itself, with exit code 1") && err.contains(order) && !err.contains("all clean"), "{err}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

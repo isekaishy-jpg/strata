@@ -309,6 +309,10 @@ fn decode_one(
             let (reg, rm_str, next, rip_disp_off) = decode_modrm(code, rex_x, pos, rex_r, rex_b, rex_w, byte, p66);
             pos = next;
             let mut note = rip_disp_off.and_then(|o| reloc_note.get(&o).cloned());
+            // A thread's own variable is so far into the thread's block: `[r10 + offset]`, the last four bytes.
+            if note.is_none() && op == 0x8D {
+                note = next.checked_sub(4).and_then(|o| reloc_note.get(&o).cloned());
+            }
             // A function's address (a callback handed to foreign code, a function value) has
             // no relocation: the displacement is final. Name the function it reaches.
             if note.is_none()

@@ -19,6 +19,7 @@ mod tools;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use crate::sema::did_you_mean;
 use report::Report;
 
 /// An option a command accepts.
@@ -363,7 +364,8 @@ fn read(command: &'static Command, rest: &[String]) -> Result<Invocation, Failur
         }
         if arg.len() > 1 && arg.starts_with('-') {
             let Some(opt) = find_opt(command, arg) else {
-                return Err(Failure::misuse(format!("'strata {}' has no option '{arg}'", command.name)));
+                let near = did_you_mean(arg, command.opts.iter().chain([&QUIET, &MAX_MEMORY]).map(|o| o.name));
+                return Err(Failure::misuse(format!("'strata {}' has no option '{arg}'{near}", command.name)));
             };
             let value = match opt.value {
                 None => None,
@@ -447,7 +449,7 @@ fn rails(args: &[String]) -> ExitCode {
     if let Some(exe) = &exe {
         child.env("STRATA_RAILS_COMPILER", exe);
     }
-    match child.status() {
+    match crate::job::run(&mut child) {
         // Rails' own codes are 0 to 2; any other end (a crash's status) is a run that could not finish.
         Ok(status) => ExitCode::from(match status.code() {
             Some(code) if (0..=255).contains(&code) => code as u8,
@@ -483,7 +485,14 @@ pub fn run(args: Vec<String>) -> ExitCode {
         _ => {}
     }
     let Some(command) = find_command(name) else {
-        eprintln!("strata has no command '{name}'; see 'strata help'");
+        if name.ends_with(".str") {
+            // No file's name has a quote in it on Windows.
+            let file = if name.contains(' ') { format!("\"{name}\"") } else { name.clone() };
+            eprintln!("'{name}' is a file, and strata needs to be told what to do with it: `strata run {file}` runs it");
+        } else {
+            let near = did_you_mean(name, COMMANDS.iter().map(|c| c.name).chain(["rails", "help", "version"]));
+            eprintln!("strata has no command '{name}'{near}; see 'strata help'");
+        }
         return ExitCode::from(2);
     };
     let outcome = read(command, &args[1..]).and_then(|invocation| {

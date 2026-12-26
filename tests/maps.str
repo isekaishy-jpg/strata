@@ -1,9 +1,12 @@
 // The maps of `std.map`, each held to a plain array over thousands of random calls, with keys of
 // several kinds; the order a `HashMap` keeps; what each says it promises; and what stops a program.
 
+use std.fmt
 use std.hash
 use std.map
+use std.math
 use std.mem
+use std.set
 use std.vec
 use std.testing
 
@@ -328,6 +331,135 @@ fn has_room(m: *map.HashMap[i64, i64], n: i64) -> bool {
     var made = true
     m.try_reserve(n) catch |e| { made = false }
     return made
+}
+
+// `testing.alloc`, until it has given `left` blocks.
+type Stingy = { left: i64 }
+
+fn Stingy.alloc(s: *Stingy, size: u64, align: u64) -> ?^u8 {
+    if s.left == 0 { return null }
+    s.left -= 1
+    return testing.alloc.alloc(size, align)
+}
+
+fn Stingy.resize(s: *Stingy, ptr: ^u8, old_size: u64, new_size: u64, align: u64) -> bool { return false }
+
+fn Stingy.free(s: *Stingy, ptr: ^u8, size: u64, align: u64) { testing.alloc.free(ptr, size, align) }
+
+test "bug655 taking keys of text out needs no memory" {
+    var a = Stingy { left: 1000 }
+    var m = map.StrMap.new[i64](&a)
+    defer m.free()
+    var names: [400][8]u8 = [['k'; 8]; 400]
+    loop i in 0..400 {
+        names[i][0] = 'a' + (i % 20) as u8
+        names[i][1] = 'a' + (i / 20) as u8
+        let _ = m.insert(names[i][..] as str, i)
+    }
+    a.left = 0
+    loop i in 0..399 {
+        let (gone, last) = (m.remove(names[i][..] as str), m.get(names[399][..] as str))
+        assert(gone != null && gone == i && last != null && last == 399)
+    }
+    // And when there is some again the keys left are gathered as before.
+    a.left = 1000
+    loop i in 0..200 { let _ = m.insert(names[i][..] as str, i) }
+    loop i in 0..200 { if i % 3 != 0 { let _ = m.remove(names[i][..] as str) } }
+    loop i in 0..200 { assert(m.contains(names[i][..] as str) == (i % 3 == 0)) }
+    a.left = 0
+    m.retain(fn(e: map.Entry[str, i64]) -> bool { return e.value == 3 || e.value == 399 })
+    assert(m.len() == 2 && m.contains(names[3][..] as str) && m.contains(names[399][..] as str))
+}
+
+// A room with something put behind the block a collection has, so that it must take another.
+test "bug656 what is asked for ahead is had where twice as much is not" {
+    var room: [30000]u8 = [0; 30000]
+    var a = mem.FixedArena.new(room[..])
+    var v = vec.Vec.new[i64](&a)
+    v.try_reserve(1500) catch |_| { assert(false) }
+    loop i in 0..1500 { v.push(i) }
+    assert(a.alloc(8, 8) != null)
+    v.try_reserve(600) catch |_| { assert(false) }
+    loop i in 0..600 { v.push(1500 + i) }
+    loop i, x in v.slice() { assert(x == i) }
+
+    var b = mem.FixedArena.new(room[..])
+    var m = map.HashMap.new[i64, i64](&b)
+    // (A `--debug` build keeps each key's hash too.)
+    let n = if debug_build() { 400 } else { 600 }
+    m.try_reserve(n) catch |_| { assert(false) }
+    loop i in 0..n { let _ = m.insert(i, i) }
+    assert(b.alloc(8, 8) != null)
+    m.try_reserve(100) catch |_| { assert(false) }
+    loop i in n..n + 100 { let _ = m.insert(i, i) }
+    loop i in 0..n + 100 { assert(m.contains(i)) }
+
+    var c = mem.FixedArena.new(room[..])
+    var t = map.BTreeMap.new[i64, i64](&c, math.compare)
+    var last: i64 = 0
+    // Ever a few more, until there is no room at all: more than half of it is then in use.
+    loop {
+        t.try_reserve(8) catch |_| { break }
+        loop i in last..last + 8 { let _ = t.insert(i, i) }
+        last += 8
+        let _ = c.alloc(8, 8)
+    }
+    loop i in 0..last { assert(t.contains(i)) }
+    assert(t.len() == last && last > 200)
+
+    var d = mem.FixedArena.new(room[..])
+    var s = map.StrMap.new[i64](&d)
+    s.try_reserve(2, 20) catch |_| { assert(false) }
+    let text: [14000]u8 = ['t'; 14000]
+    let long = text[0..12000] as str
+    s.try_reserve(1, 12000) catch |_| { assert(false) }
+    let _ = s.insert(long, 1)
+    s.try_reserve(1, 14000) catch |_| { assert(false) }
+    let _ = s.insert(text[..] as str, 2)
+    assert(s.len() == 2 && s.contains(long))
+}
+
+test "bug656 an arena is full only when what it grows from is" {
+    var room: [30000]u8 = [0; 30000]
+    var under = mem.FixedArena.new(room[..])
+    var a = mem.Arena.new(&under)
+    var got: i64 = 0
+    loop {
+        let p = a.alloc(1000, 8)
+        if p == null { break }
+        loop i in 0..1000 { p[i] = (got / 1000) as u8 }
+        got += 1000
+    }
+    assert(got == 29000)
+    a.reset()
+    assert(a.alloc(1000, 8) != null)
+    a.destroy()
+}
+
+test "bug647 a key that ends with the turn it was made in" {
+    var m = map.StrMap.new[i64](&testing.alloc)
+    defer m.free()
+    var s = set.StrSet.new(&testing.alloc)
+    defer s.free()
+    loop i in 0..500 {
+        var b = fmt.StringBuilder.new(&testing.alloc)
+        defer b.free()
+        b.push_str("key number ")
+        b.push_i64(i % 400)
+        m.get_or_insert(b.as_str(), 0).* += 1
+        let old = m.insert(b.as_str(), i)
+        assert(old != null && old == if i < 400 { 1 } else { i - 399 })
+        assert(s.insert(b.as_str()) == i < 400)
+    }
+    assert(m.len() == 400 && s.len() == 400 && m.contains("key number 399"))
+    // Taken out by its own text, the keys being copied to new blocks on the way.
+    loop i in 0..400 {
+        let at = i * 7 % m.len()
+        let value = m.entries()[at].value
+        let gone = m.remove(m.entries()[at].key)
+        assert(gone != null && gone == value)
+    }
+    assert(m.is_empty())
 }
 
 test "room asked for is room enough, and refused where there is none" {

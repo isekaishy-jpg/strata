@@ -1,0 +1,408 @@
+//! The range coder: each bit takes as much room as it is unlikely, down to a fiftieth of a bit, and its odds learn from every
+//! bit that was. LZMA is made of it.
+//!
+//!     var odds = [range.EVEN; 256]
+//!     var w = range.Writer.new(room.ptr)                  // room for 2 bytes for every bit put is always enough
+//!     loop b in bits { w.bit(^odds[context], b) }         // context: whatever of what came before says something of this one
+//!     let end = w.finish()
+//!
+//!     var r = range.Reader.new(bytes.ptr)
+//!     let b = r.bit(^odds[context])                       // with the same odds from the start, 0 or 1
+//!
+//! Nothing here asks where the bytes end: a bit takes one byte at most, so whoever reads looks at `r.at` once for every so many
+//! bits, and has as many bytes there. A `tree` is a number of a few bits, each with the odds for those before it; `tree_low`
+//! begins with the lowest bit.
+
+/// The odds of a bit, of 2,048 how many times it is 0. One that says nothing yet.
+up let EVEN: u16 = 1024
+// How fast odds learn: by a 32nd of what they are off.
+let LEARN: u64 = 5
+let TOP: u64 = 1 << 24
+
+/// Reads bits. Five bytes are read at the beginning, of which the first is 0.
+up type Reader = {
+    // Neither is ever more than 32 bits.
+    range: u64 = 0xffffffff,
+    code: u64 = 0,
+    /// The next byte.
+    at: ^u8 = "".ptr,
+}
+/// Five bytes have to be there.
+up fn Reader.new(p: ^u8) -> Reader {
+    return Reader { range: 0xffffffff, code: (p[1] as u64) << 24 | (p[2] as u64) << 16 | (p[3] as u64) << 8 | p[4] as u64, at: ^p[5] }
+}
+/// The same as a method, for whoever has one coder or another: how many bytes the first ones are, and reading them. False if no
+/// writer begins so.
+up fn Reader.begins(z: *Reader) -> i64 { return 5 }
+up fn Reader.begin(z: *Reader, p: ^u8) -> bool {
+    z.* = Reader.new(p)
+    return p[0] == 0
+}
+/// Takes the byte that the last bit made room for. The next bit does so by itself; it matters where the bytes end.
+up fn Reader.settle(z: *Reader) {
+    if z.range < TOP {
+        z.range <<= 8
+        z.code = z.code << 8 | z.at[0] as u64
+        z.at = ^z.at[1]
+    }
+}
+/// The next bit, whose odds learn from it: for one that is mostly the same.
+up fn Reader.bit(z: *Reader, p: ^u16) -> i64 {
+    z.settle()
+    let c = p[0] as u64
+    let bound = (z.range >> 11) *% c
+    if z.code < bound {
+        z.range = bound
+        p[0] = (c +% ((2048 -% c) >> LEARN)) as u16
+        return 0
+    }
+    z.range = z.range -% bound
+    z.code = z.code -% bound
+    p[0] = (c -% (c >> LEARN)) as u16
+    return 1
+}
+/// The same for one that is as likely this as that: takes no jump, which would be taken wrong half of the time.
+///
+/// `HERE` is another number at each place that has to be fast: the compiler writes a function in where it is called if that is
+/// the only place, so all of this stays in registers. The kit has those below 0.
+up fn Reader.any_bit[HERE: i64](z: *Reader, p: ^u16) -> i64 {
+    z.settle()
+    let c = p[0] as i64
+    let bound = (z.range >> 11) *% c as u64
+    let x = (z.code >= bound) as i64
+    // All ones if it is a 1.
+    let one = 0 -% x
+    z.code = z.code -% (bound & one as u64)
+    z.range = bound +% ((z.range -% bound -% bound) & one as u64)
+    p[0] = (c -% ((c -% (2017 & ~one)) >> LEARN as i64)) as u16
+    return x
+}
+/// A bit that is as likely 0 as 1 and has no odds.
+up fn Reader.even_bit(z: *Reader) -> i64 {
+    z.settle()
+    z.range >>= 1
+    let x = (z.code >= z.range) as i64
+    z.code = z.code -% (z.range & (0 -% x) as u64)
+    return x
+}
+/// `n` bits that are as likely 0 as 1 and have no odds, the highest first.
+up fn Reader.straight(z: *Reader, n: i64) -> i64 {
+    var v = 0
+    loop _ in 0..n { v = v << 1 | z.even_bit() }
+    return v
+}
+/// A number of `n` bits, the highest first; there are `1 << n` odds, of which the first is not used.
+up fn Reader.tree(z: *Reader, odds: ^u16, n: i64) -> i64 {
+    var y = z.*
+    var m = 1
+    loop _ in 0..n { m = m << 1 | y.any_bit[-1](^odds[m]) }
+    z.* = y
+    return m - (1 << n)
+}
+/// The same with the lowest bit first.
+up fn Reader.tree_low(z: *Reader, odds: ^u16, n: i64) -> i64 {
+    var y = z.*
+    var (m, v) = (1, 0)
+    loop i in 0..n {
+        let b = y.any_bit[-2](^odds[m])
+        m = m << 1 | b
+        v |= b << i
+    }
+    z.* = y
+    return v
+}
+
+/// Writes bits.
+up type Writer = {
+    low: u64 = 0,
+    range: u64 = 0xffffffff,
+    // The last byte, and how many of 255 after it, that wait for whether one is carried into them.
+    held: u8 = 0,
+    many: i64 = 1,
+    /// Where the next byte goes. Those that wait are not written yet.
+    at: ^u8 = "".ptr,
+}
+up fn Writer.new(to: ^u8) -> Writer { return Writer { at: to } }
+fn Writer.shift(w: *Writer) {
+    let carry = (w.low >> 32) as u8
+    if w.low < 0xff000000 || carry != 0 {
+        w.at[0] = w.held +% carry
+        w.at = ^w.at[1]
+        loop w.many > 1 {
+            w.at[0] = 255 +% carry
+            w.at = ^w.at[1]
+            w.many -= 1
+        }
+        w.many = 0
+        w.held = (w.low >> 24) as u8
+    }
+    w.many += 1
+    w.low = (w.low & 0x00ffffff) << 8
+}
+/// Writes a bit, 0 or 1, whose odds learn from it. `HERE` as with `Reader.any_bit`.
+up fn Writer.bit[HERE: i64](w: *Writer, p: ^u16, b: i64) {
+    let c = p[0] as i64
+    let bound = (w.range >> 11) *% c as u64
+    let one = 0 -% b
+    w.low = w.low +% (bound & one as u64)
+    w.range = bound +% ((w.range -% bound -% bound) & one as u64)
+    p[0] = (c -% ((c -% (2017 & ~one)) >> LEARN as i64)) as u16
+    if w.range < TOP {
+        w.range <<= 8
+        w.shift()
+    }
+}
+/// Writes the lowest `n` bits of `v`, which have no odds, the highest first.
+up fn Writer.straight(w: *Writer, v: i64, n: i64) {
+    var i = n
+    loop i > 0 {
+        i -= 1
+        w.range >>= 1
+        w.low = w.low +% (w.range & (0 -% ((v >> i) & 1)) as u64)
+        if w.range < TOP {
+            w.range <<= 8
+            w.shift()
+        }
+    }
+}
+/// Writes a number of `n` bits as `Reader.tree` reads it.
+up fn Writer.tree(w: *Writer, odds: ^u16, v: i64, n: i64) {
+    var y = w.*
+    var m = 1
+    var i = n
+    loop i > 0 {
+        i -= 1
+        let b = (v >> i) & 1
+        y.bit[-1](^odds[m], b)
+        m = m << 1 | b
+    }
+    w.* = y
+}
+up fn Writer.tree_low(w: *Writer, odds: ^u16, v: i64, n: i64) {
+    var y = w.*
+    var m = 1
+    loop i in 0..n {
+        let b = (v >> i) & 1
+        y.bit[-2](^odds[m], b)
+        m = m << 1 | b
+    }
+    w.* = y
+}
+/// Writes what is still held, after which `at` is the end.
+up fn Writer.finish(w: *Writer) { loop _ in 0..5 { w.shift() } }
+
+// ---------------------------------------------------------------------------
+// Whole letters, each with a share of a total that is less than 32,768: PPMd is made of these. Bits that are the same as before
+// have odds of 16,384 here, which whoever calls keeps.
+
+/// Where in `total` the next letter is; `take` has to follow, unless that is not less than `total`, which no writer writes.
+up fn Reader.share(z: *Reader, total: i64) -> i64 {
+    z.settle()
+    z.settle()
+    let r = z.range as u32 / total as u32
+    z.range = r as u64
+    return (z.code as u32 / r) as i64
+}
+/// The letter was the one that begins at `from` and has `n` of the total.
+up fn Reader.take(z: *Reader, from: i64, n: i64) {
+    z.code = z.code -% z.range *% from as u64
+    z.range = z.range *% n as u64
+}
+/// Whether something new comes, where the odds are `odds` that it does not.
+up fn Reader.is_new(z: *Reader, odds: i64) -> bool {
+    z.settle()
+    z.settle()
+    let bound = (z.range >> 14) *% odds as u64
+    if z.code < bound {
+        z.range = bound
+        return false
+    }
+    z.range = z.range -% bound
+    z.code = z.code -% bound
+    return true
+}
+/// Where `at` would be with those that wait.
+up fn Writer.end(w: *Writer) -> i64 { return w.at as i64 + w.many }
+fn Writer.make_room(w: *Writer) {
+    loop w.range < TOP {
+        w.range <<= 8
+        w.shift()
+    }
+}
+/// Writes the letter that begins at `from` and has `n` of `total`.
+up fn Writer.put(w: *Writer, from: i64, n: i64, total: i64) {
+    let r = (w.range as u32 / total as u32) as u64
+    w.low = w.low +% r *% from as u64
+    w.range = r *% n as u64
+    w.make_room()
+}
+up fn Writer.put_same(w: *Writer, odds: i64) {
+    w.range = (w.range >> 14) *% odds as u64
+    w.make_room()
+}
+up fn Writer.put_new(w: *Writer, odds: i64) {
+    let bound = (w.range >> 14) *% odds as u64
+    w.low = w.low +% bound
+    w.range = w.range -% bound
+    w.make_room()
+}
+
+let BOTTOM: u32 = 1 << 15
+/// The same letters by Subbotin's coder, which never carries but wastes a little: RAR's PPMd and ZIP's.
+up type PlainReader = { low: u32 = 0, range: u32 = 0xffffffff, code: u32 = 0, at: ^u8 = "".ptr }
+/// Four bytes have to be there.
+up fn PlainReader.new(p: ^u8) -> PlainReader {
+    return PlainReader { code: (p[0] as u32) << 24 | (p[1] as u32) << 16 | (p[2] as u32) << 8 | p[3] as u32, at: ^p[4] }
+}
+up fn PlainReader.begins(z: *PlainReader) -> i64 { return 4 }
+up fn PlainReader.begin(z: *PlainReader, p: ^u8) -> bool {
+    z.* = PlainReader.new(p)
+    return true
+}
+up fn PlainReader.share(z: *PlainReader, total: i64) -> i64 {
+    z.range = z.range / total as u32
+    // Only what no writer writes has more than there is room for.
+    if z.range == 0 { z.range = 1 }
+    return ((z.code -% z.low) / z.range) as i64
+}
+up fn PlainReader.take(z: *PlainReader, from: i64, n: i64) {
+    z.low = z.low +% z.range *% from as u32
+    z.range = z.range *% n as u32
+    loop {
+        if (z.low ^ (z.low +% z.range)) >= TOP as u32 {
+            if z.range >= BOTTOM { return }
+            z.range = (0 -% z.low) & (BOTTOM - 1)
+        }
+        z.code = z.code << 8 | z.at[0] as u32
+        z.at = ^z.at[1]
+        z.range <<= 8
+        z.low <<= 8
+    }
+}
+up fn PlainReader.is_new(z: *PlainReader, odds: i64) -> bool {
+    let x = z.share(16384) >= odds
+    if x { z.take(odds, 16384 - odds) } else { z.take(0, odds) }
+    return x
+}
+up type PlainWriter = { low: u32 = 0, range: u32 = 0xffffffff, at: ^u8 = "".ptr }
+up fn PlainWriter.new(to: ^u8) -> PlainWriter { return PlainWriter { at: to } }
+up fn PlainWriter.end(w: *PlainWriter) -> i64 { return w.at as i64 }
+fn PlainWriter.byte(w: *PlainWriter) {
+    w.at[0] = (w.low >> 24) as u8
+    w.at = ^w.at[1]
+    w.low <<= 8
+}
+up fn PlainWriter.put(w: *PlainWriter, from: i64, n: i64, total: i64) {
+    let r = w.range / total as u32
+    w.low = w.low +% r *% from as u32
+    w.range = r *% n as u32
+    loop {
+        if (w.low ^ (w.low +% w.range)) >= TOP as u32 {
+            if w.range >= BOTTOM { return }
+            w.range = (0 -% w.low) & (BOTTOM - 1)
+        }
+        w.byte()
+        w.range <<= 8
+    }
+}
+up fn PlainWriter.put_same(w: *PlainWriter, odds: i64) { w.put(0, odds, 16384) }
+up fn PlainWriter.put_new(w: *PlainWriter, odds: i64) { w.put(odds, 16384 - odds, 16384) }
+/// Writes what is still held, after which `at` is the end.
+up fn PlainWriter.finish(w: *PlainWriter) { loop _ in 0..4 { w.byte() } }
+
+// ---------------------------------------------------------------------------
+// What a bit costs, for whoever chooses between ways to say the same
+
+// By a sixteenth of the odds, in sixteenths of a bit. Worked out by squaring, for there are no logarithms here when compiling.
+fn prices() -> [128]u8 {
+    var t = [0 as u8; 128]
+    loop i in 0..128 {
+        var w = (i * 16 + 8) as u64
+        var bits = 0
+        loop _ in 0..4 {
+            w = w * w
+            bits *= 2
+            loop w >= 65536 {
+                w >>= 1
+                bits += 1
+            }
+        }
+        t[i] = (176 - 15 - bits) as u8
+    }
+    return t
+}
+let PRICES: [128]u8 = prices()
+/// What `b` costs, 0 or 1, where the odds are `odds`, in sixteenths of a bit. Taking it does not change them.
+up fn price(odds: u16, b: i64) -> i64 { return PRICES[(odds as i64 ^ ((0 -% b) & 2047)) >> 4] as i64 }
+/// What a number of `n` bits costs, as `Writer.tree` writes it.
+up fn price_of_tree(odds: ^u16, v: i64, n: i64) -> i64 {
+    var sum = 0
+    var m = v | 1 << n
+    loop m > 1 {
+        let b = m & 1
+        m >>= 1
+        sum += price(odds[m], b)
+    }
+    return sum
+}
+up fn price_of_tree_low(odds: ^u16, v: i64, n: i64) -> i64 {
+    var (sum, m) = (0, 1)
+    loop i in 0..n {
+        let b = (v >> i) & 1
+        sum += price(odds[m], b)
+        m = m << 1 | b
+    }
+    return sum
+}
+
+// ---------------------------------------------------------------------------
+
+test use std.math
+test use std.testing
+
+test "what is written is read back, and takes as much as it should" {
+    var room = [0 as u8; 40000]
+    var odds = [EVEN; 64]
+    var seed: u32 = 1
+    var bits = [0 as u8; 20000]
+    loop i in 0..bits.len {
+        seed = seed *% 1103515245 +% 12345
+        // One in 32, then as often one as the other.
+        bits[i] = if i < 16000 { (((seed >> 16) & 31) == 0) as u8 } else { ((seed >> 16) & 1) as u8 }
+    }
+    var w = Writer.new(^room[0])
+    var cost = 0
+    loop i, b in bits[..] {
+        cost += price(odds[1], b as i64)
+        w.bit[0](^odds[1], b as i64)
+        if i % 100 == 0 {
+            w.tree(^odds[8], i / 100 % 8, 3)
+            w.tree_low(^odds[16], i / 100 % 16, 4)
+            w.straight(i, 20)
+        }
+    }
+    w.finish()
+    let size = w.at as i64 - ^room[0] as i64
+    // 16,000 of 0.2 bits and 4,000 of 1; and 200 times 27 bits at most.
+    assert(size > 900 && size < 1700)
+    assert(cost / 128 < size && cost / 128 > 850)
+    odds = [EVEN; 64]
+    var r = Reader.new(^room[0])
+    loop i, b in bits[..] {
+        assert((if i % 2 == 0 { r.bit(^odds[1]) } else { r.any_bit[0](^odds[1]) }) == b as i64)
+        if i % 100 == 0 {
+            assert(r.tree(^odds[8], 3) == i / 100 % 8 && r.tree_low(^odds[16], 4) == i / 100 % 16 && r.straight(20) == i)
+        }
+    }
+    r.settle()
+    assert(r.code == 0 && r.at as i64 == w.at as i64)
+}
+
+test "a price is what it should be" {
+    loop i in 2..127 { assert(math.abs(PRICES[i] as f64 / 16.0 + math.log2((i as f64 + 0.5) / 128.0)) < 0.13) }
+    var odds = [EVEN; 32]
+    odds[1] = 300
+    odds[3] = 1800
+    assert(price_of_tree(^odds[0], 5, 3) == price(300, 1) + price(1800, 0) + price(1024, 1))
+    assert(price_of_tree_low(^odds[0], 5, 3) == price(300, 1) + price(1800, 0) + price(1024, 1))
+}

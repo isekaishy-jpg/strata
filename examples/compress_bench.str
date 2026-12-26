@@ -1,0 +1,170 @@
+//! How small the packers of `kit.compress` make six kinds of data, and how fast they and the parts below them are, each beside a
+//! mark that it is to reach. Run it built for release, on a quiet machine:
+//!
+//!     strata run examples/compress_bench.str
+//!
+//! The data is made by the program, the same every time. Files that are named after it are packed as well. Speeds are in
+//! millions of bytes a second, of the data as it is unpacked, the best of five.
+use kit.compress.base.apart
+use kit.compress.base.huffman
+use kit.compress.base.prove
+use kit.compress.base.runs
+use kit.compress.crc
+use kit.compress.deflate
+use kit.compress.format
+use kit.compress.lz4
+use kit.compress.zstd
+use kit.compress.lzss
+use std.env
+use std.fmt
+use std.fs
+use std.hash
+use std.math
+use std.mem
+use std.time
+use std.vec
+
+let SIZE = 4 << 20
+
+fn begin() -> i64 { return time.now_ns() }
+fn took(from: i64, bytes: i64, best: *f64) { best.* = math.max(best.*, bytes as f64 * 1000.0 / (time.now_ns() - from) as f64) }
+fn say(name: str, speed: f64, mark: f64) {
+    fmt.println("{:<40} {:>7.0}   mark {:>5.0}{}", name, speed, mark, if speed < mark { "   UNDER" } else { "" })
+}
+
+fn sums(data: []u8) {
+    var (a, b, c, d) = (0.0, 0.0, 0.0, 0.0)
+    var all: u64 = 0
+    loop _ in 0..5 {
+        var t = begin()
+        all ^= hash.crc32(data) as u64
+        took(t, data.len, &a)
+        t = begin()
+        all ^= crc.CRC32C.checksum(data)
+        took(t, data.len, &b)
+        t = begin()
+        all ^= crc.CRC32_BZIP2.checksum(data)
+        took(t, data.len, &c)
+        t = begin()
+        all ^= hash.xxhash32(data, 0) as u64
+        took(t, data.len, &d)
+    }
+    if all == 0 { fmt.println("") }
+    say("CRC-32", a, 2000.0)
+    say("CRC-32C", b, 1900.0)
+    say("the CRC of bzip2, high bit first", c, 1700.0)
+    say("xxHash32", d, 5000.0)
+}
+
+fn parts(data: []u8, alloc: mem.Allocator) {
+    let out = mem.alloc_bytes(alloc, data.len)[0..data.len]
+    let back = mem.alloc_bytes(alloc, data.len)[0..data.len]
+    let (words, steps) = ((data.ptr as ^u32)[0..data.len / 4], (out.ptr as ^u32)[0..data.len / 4])
+    var (a, b, c, d) = (0.0, 0.0, 0.0, 0.0)
+    var (e, f) = (0.0, 0.0)
+    loop _ in 0..5 {
+        var t = begin()
+        apart.bytes(data, 4, out)
+        took(t, data.len, &a)
+        t = begin()
+        apart.together(out, 4, back)
+        took(t, data.len, &b)
+        t = begin()
+        apart.bits(data, 4, out)
+        took(t, data.len, &c)
+        t = begin()
+        apart.bits_together(out, 4, back)
+        took(t, data.len, &d)
+        t = begin()
+        apart.differences[u32](words, steps)
+        took(t, data.len, &e)
+        t = begin()
+        apart.sums[u32](steps, steps)
+        took(t, data.len, &f)
+    }
+    say("bytes of four apart", a, 2500.0)
+    say("and together", b, 2500.0)
+    say("bits of four bytes apart", c, 800.0)
+    say("and together", d, 850.0)
+    say("differences of 32 bits", e, 5000.0)
+    say("and their sums", f, 5000.0)
+}
+
+type Huffman = { }
+fn Huffman.compress(h: *Huffman, data: []u8, alloc: mem.Allocator) -> vec.Vec[u8] { return huffman.pack(data, alloc) }
+fn Huffman.decompress(h: *Huffman, data: []u8, most: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    return huffman.unpack(data, most, alloc)
+}
+type Runs = { }
+fn Runs.compress(r: *Runs, data: []u8, alloc: mem.Allocator) -> vec.Vec[u8] { return runs.pack(data, alloc) }
+fn Runs.decompress(r: *Runs, data: []u8, most: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    var out = vec.Vec.with_capacity[u8](alloc, most)
+    let _ = try runs.unpack(data, out.ptr[0..most])
+    out.len = most
+    return ok(out)
+}
+
+type Deflate = { effort: deflate.Effort }
+fn Deflate.compress(d: *Deflate, data: []u8, alloc: mem.Allocator) -> vec.Vec[u8] { return deflate.compress(data, deflate.Settings { effort: d.effort }, alloc) }
+fn Deflate.decompress(d: *Deflate, data: []u8, most: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    return deflate.decompress(data, most, alloc)
+}
+
+type Lz4 = { effort: lz4.Effort }
+fn Lz4.compress(l: *Lz4, data: []u8, alloc: mem.Allocator) -> vec.Vec[u8] { return lz4.compress(data, lz4.Settings { effort: l.effort, checksum: false }, alloc) }
+fn Lz4.decompress(l: *Lz4, data: []u8, most: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    return lz4.decompress(data, most, alloc)
+}
+
+type Zstd = { effort: zstd.Effort }
+fn Zstd.compress(z: *Zstd, data: []u8, alloc: mem.Allocator) -> vec.Vec[u8] { return zstd.compress(data, zstd.Settings { effort: z.effort, checksum: false }, alloc) }
+fn Zstd.decompress(z: *Zstd, data: []u8, most: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    return zstd.decompress(data, most, alloc)
+}
+
+type Lzss = { effort: lzss.Effort }
+fn Lzss.compress(l: *Lzss, data: []u8, alloc: mem.Allocator) -> vec.Vec[u8] { return lzss.compress(data, lzss.Lz11, l.effort, alloc) }
+fn Lzss.decompress(l: *Lzss, data: []u8, most: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    return lzss.decompress(data, lzss.Lz11, most, alloc)
+}
+
+fn packer(name: str, p: prove.Whole, some: []prove.Sample, alloc: mem.Allocator) {
+    let rows = mem.alloc_array[prove.Took](alloc, some.len)[0..some.len]
+    prove.times(p, some, 5, alloc, rows)
+    fmt.println("\n{}", name)
+    loop r in rows { fmt.println("  {:<20} to {:>6.2} %   packs {:>6.0}   unpacks {:>6.0}", r.sample, r.packed as f64 * 100.0 / r.long as f64, r.packs, r.unpacks) }
+}
+
+up fn main() {
+    let alloc = &mem.heap
+    let made = prove.samples(SIZE, alloc)
+    var some = vec.Vec.new[prove.Sample](alloc)
+    var args = env.args(alloc)
+    loop i, name in args.slice() {
+        if i == 0 { continue }
+        some.push(prove.Sample { name, data: fs.read_file(name, alloc) catch { panic("a file that cannot be read") } })
+    }
+    if some.len == 0 { some.extend(made[..]) }
+    sums(made[0].data)
+    parts(made[3].data, alloc)
+    var h = Huffman { }
+    packer("Huffman codes alone (base.huffman)", &h, some.slice(), alloc)
+    var r = Runs { }
+    packer("runs alone (base.runs, PackBits)", &r, some.slice(), alloc)
+    loop k, name in ["deflate, Fast", "deflate, Usual", "deflate, Small", "deflate, Smallest"][..] {
+        var d = Deflate { effort: [deflate.Fast, deflate.Usual, deflate.Small, deflate.Smallest][k] }
+        packer(name, &d, some.slice(), alloc)
+    }
+    loop k, name in ["LZ4, Fast", "LZ4, Usual", "LZ4, Small", "LZ4, Smallest"][..] {
+        var l = Lz4 { effort: [lz4.Fast, lz4.Usual, lz4.Small, lz4.Smallest][k] }
+        packer(name, &l, some.slice(), alloc)
+    }
+    loop k, name in ["zstd, Fast", "zstd, Usual", "zstd, Small", "zstd, Smallest"][..] {
+        var z = Zstd { effort: [zstd.Fast, zstd.Usual, zstd.Small, zstd.Smallest][k] }
+        packer(name, &z, some.slice(), alloc)
+    }
+    loop k, name in ["LZSS as Lz11, Usual", "LZSS as Lz11, Smallest"][..] {
+        var l = Lzss { effort: [lzss.Usual, lzss.Smallest][k] }
+        packer(name, &l, some.slice(), alloc)
+    }
+}

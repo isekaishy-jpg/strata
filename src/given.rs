@@ -13,11 +13,12 @@
 //! It is Strata's own rule (`CallConv::Strata`), made once the functions are written into their callers
 //! and kept from everything outside: what foreign code calls is a wrapper that calls this way.
 
-use crate::quick::HashMap;
+use crate::quick::{HashMap, HashSet};
 
+use crate::ast::BinaryOp;
 use crate::codegen::x86_64::{Reg, Xmm};
 use crate::ir::{Gives, Instr, IrFn, IrProgram, IrTy, MathOp, MemSize, Part, StackSlot, Terminator, VReg};
-use crate::opt::{count_defs, mem_size_bytes};
+use crate::opt::{count_defs, mem_size_bytes, reachable_preds_and_doms};
 use crate::types::{Ty, TypeTable};
 
 /// The registers the numbers come back in: those that are not floats, and those that are. More of the
@@ -172,8 +173,9 @@ fn one_size(f: &mut IrFn, travels: Vec<(VReg, Gives)>) {
             }
         }
     }
-    for b in 0..f.blocks.len() {
-        for ins in std::mem::take(&mut f.blocks[b].instrs) {
+    let clear = clear_before(f, &defs, &at, &kept);
+    for (b, clear) in clear.iter().enumerate() {
+        for (k, ins) in std::mem::take(&mut f.blocks[b].instrs).into_iter().enumerate() {
             let (addr, size) = match ins {
                 Instr::Load { addr, size, .. } | Instr::Store { addr, size, .. } => (addr, size),
                 _ => {
@@ -198,7 +200,8 @@ fn one_size(f: &mut IrFn, travels: Vec<(VReg, Gives)>) {
                     });
                     f.blocks[b].instrs.extend(out);
                 }
-                // The rest of the place means nothing while this is in it.
+                // The rest of the place stays as it was: this may be some bytes of the larger number,
+                // written through its address. One made anew has cleared it (`ir.rs`, `clear_shared`).
                 (Instr::Store { val, .. }, Some(p)) if p.shared => {
                     let mut v = val;
                     let mut out = Vec::new();
@@ -206,6 +209,25 @@ fn one_size(f: &mut IrFn, travels: Vec<(VReg, Gives)>) {
                         let bits = new(f, IrTy::I64);
                         out.push(Instr::Math { dst: bits, op: MathOp::Bits, args: [v; 3], ty: kind(size) });
                         v = bits;
+                    }
+                    if mem_size_bytes(size) < mem_size_bytes(p.size) {
+                        let low = new(f, IrTy::I64);
+                        out.push(Instr::Trunc { dst: low, src: v, size, signed: false });
+                        v = low;
+                    }
+                    if mem_size_bytes(size) < mem_size_bytes(p.size) && !clear.contains(&k) {
+                        let mut old = new(f, kind(p.size));
+                        out.push(Instr::Load { dst: old, addr, size: p.size, signed: false });
+                        if !whole(p.size) {
+                            let bits = new(f, IrTy::I64);
+                            out.push(Instr::Math { dst: bits, op: MathOp::Bits, args: [old; 3], ty: kind(p.size) });
+                            old = bits;
+                        }
+                        let [mask, rest, both] = [(); 3].map(|_| new(f, IrTy::I64));
+                        out.push(Instr::ConstInt { dst: mask, val: -1 << (8 * mem_size_bytes(size)) });
+                        out.push(Instr::BinOp { dst: rest, op: BinaryOp::BitAnd, lhs: old, rhs: mask, ty: IrTy::I64, signed: false });
+                        out.push(Instr::BinOp { dst: both, op: BinaryOp::BitOr, lhs: rest, rhs: v, ty: IrTy::I64, signed: false });
+                        v = both;
                     }
                     if !whole(p.size) {
                         let made = new(f, kind(p.size));
@@ -219,6 +241,67 @@ fn one_size(f: &mut IrFn, travels: Vec<(VReg, Gives)>) {
             }
         }
     }
+}
+
+/// For each block, the stores in it into a place of `kept` that two numbers share which come to it clear:
+/// all of it was set to 0 on every way there, and nothing has been written to it since.
+fn clear_before(f: &IrFn, defs: &[usize], at: &[Option<(usize, i64)>], kept: &HashMap<(usize, i64), Part>) -> Vec<HashSet<usize>> {
+    let mut found = vec![HashSet::default(); f.blocks.len()];
+    let shared: Vec<((usize, i64), MemSize)> = kept.iter().filter(|(_, p)| p.shared).map(|(&place, p)| (place, p.size)).collect();
+    if shared.is_empty() {
+        return found;
+    }
+    // What others hold the address of, they may write.
+    let slot_at = crate::once::slot_addresses(f, defs);
+    let given = crate::once::escaping_slots(f, defs, &slot_at);
+    let mut zero = HashSet::default();
+    for ins in f.blocks.iter().flat_map(|b| &b.instrs) {
+        match *ins {
+            Instr::ConstInt { dst, val: 0 } if defs[dst] == 1 => _ = zero.insert(dst),
+            Instr::ConstFloat { dst, val } if defs[dst] == 1 && val.to_bits() == 0 => _ = zero.insert(dst),
+            _ => {}
+        }
+    }
+    let (preds, _) = reachable_preds_and_doms(f);
+    for (place, size) in shared.into_iter().filter(|((slot, _), _)| !given.contains(slot)) {
+        // Whether it is clear after `ins`, where it was as `clear` says before.
+        let after = |ins: &Instr, clear: bool| match *ins {
+            Instr::Store { addr, val, size: s } if at.get(addr) == Some(&Some(place)) => s == size && zero.contains(&val),
+            Instr::Store { addr: to, .. } | Instr::WideStore { addr: to, .. } | Instr::MemCopy { dst: to, .. } | Instr::MemZero { dst: to, .. } => {
+                let (from, to) = (place.1, at.get(to).copied().flatten());
+                let len = match *ins {
+                    Instr::Store { size, .. } => mem_size_bytes(size),
+                    _ => i64::MAX / 4,
+                };
+                clear && to.is_none_or(|(slot, off)| slot != place.0 || off + len <= from || off >= from + mem_size_bytes(size))
+            }
+            _ => clear,
+        };
+        let ends = |b: usize, clear: bool| f.blocks[b].instrs.iter().fold(clear, |clear, ins| after(ins, clear));
+        let mut out = vec![true; f.blocks.len()];
+        let comes = |b: usize, out: &[bool]| b != 0 && preds[b].iter().all(|&p| out[p]);
+        loop {
+            let mut changed = false;
+            for b in 0..f.blocks.len() {
+                let now = ends(b, comes(b, &out));
+                changed |= now != out[b];
+                out[b] = now;
+            }
+            if !changed {
+                break;
+            }
+        }
+        for (b, found) in found.iter_mut().enumerate() {
+            let mut clear = comes(b, &out);
+            for (k, ins) in f.blocks[b].instrs.iter().enumerate() {
+                if clear && matches!(*ins, Instr::Store { addr, .. } if at.get(addr) == Some(&Some(place))) {
+                    found.insert(k);
+                }
+                clear = after(ins, clear);
+            }
+        }
+    }
+    found
 }
 
 /// How a record of type `ty` comes back: the numbers it is made of, or nothing for one that is not a

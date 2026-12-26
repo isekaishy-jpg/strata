@@ -17,6 +17,7 @@ mod limit;
 mod lock;
 mod mutate;
 mod native;
+mod started;
 mod stat;
 mod report;
 
@@ -145,9 +146,10 @@ const FULL_SEEDS: u32 = 100;
 /// The most orders `--exhaustive` tries before it says there are more.
 const MOST_ORDERS: usize = 2000;
 
-/// Whether a run is worth reporting over the others: something found, or a test that failed.
+/// Whether a run is worth reporting over the others: something found, a test that failed, or a program
+/// that its own `panic`, `assert` or check stopped (BUG 633).
 fn noteworthy(r: &report::Run) -> bool {
-    r.has_findings() || matches!(r.status, report::Status::Failed(_) | report::Status::NotChecked(_) | report::Status::Limit(_))
+    r.has_findings() || matches!(r.status, report::Status::Failed(_) | report::Status::Stopped(_) | report::Status::NotChecked(_) | report::Status::Limit(_))
 }
 
 /// Run `memory` (R1) or `threads` (R2): the program on the exact engine, or with `--test` each test
@@ -326,12 +328,13 @@ fn mutate(file: &Path, request: &Request) -> Result<(), String> {
         let survived: Vec<String> = o.survived.iter().map(|(p, t)| format!("{},\"tests\":[{}]}}", point(p), names(t))).collect();
         let unreached: Vec<String> = o.unreached.iter().map(|p| format!("{}}}", point(p))).collect();
         println!(
-            "{{\"file\":{},\"checks\":[\"mutate\"],\"mutants\":{},\"noticed\":{},\"survived\":[{}],\"unreached\":[{}],\"failing\":[{}]}}",
+            "{{\"file\":{},\"checks\":[\"mutate\"],\"mutants\":{},\"noticed\":{},\"survived\":[{}],\"unreached\":[{}],\"unused\":[{}],\"failing\":[{}]}}",
             report::json_str(&shown),
             o.mutants,
             o.noticed,
             survived.join(","),
             unreached.join(","),
+            names(&o.unused),
             names(&o.failing)
         );
         return Ok(());
@@ -349,6 +352,9 @@ fn mutate(file: &Path, request: &Request) -> Result<(), String> {
     }
     for p in &o.unreached {
         eprintln!("rails mutate: reached by no test: {}:{}, in {}: {}", p.file, p.line, p.function, p.change);
+    }
+    if !o.unused.is_empty() {
+        eprintln!("rails mutate: used by no test, and not changed: {}", o.unused.join(", "));
     }
     if !o.failing.is_empty() {
         eprintln!("rails mutate: left out, failing as the file is written: {}", o.failing.join(", "));
@@ -614,7 +620,9 @@ fn static_json(file: &str, o: &stat::Outcome) -> String {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    strata::job::end_where_nobody_reads();
+    // `args` panics at one that is no text, as a file's name may be; this names no file.
+    let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     // Rails as the compiler, for the tests a level runs (`levels::AS_COMPILER`).
     if args.first().is_some_and(|a| a == levels::AS_COMPILER) {
         let rest: Vec<String> = args[1..].to_vec();

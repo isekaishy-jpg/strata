@@ -1,0 +1,230 @@
+//! What every reader of a stream holds: `In`, a buffer of bytes from an `io.Reader`, and `Window`, the room it unpacks to,
+//! which keeps as much of what came before as the format may refer to.
+//!
+//!     let head = try f.have(4)                     // four bytes, or Truncated
+//!     f.skip(4)
+//!     loop w.ready().len == 0 {
+//!         w.make_room()
+//!         ... unpack from f.rest() to w.room(), then f.skip(taken), w.add(written)
+//!         if more is needed { try f.more() }
+//!     }
+//!     return w.give(buf)
+
+use std.io
+use std.mem
+use kit.compress.format
+
+/// Bytes in memory as an `io.Reader`.
+up type Bytes = { data: []u8, at: i64 = 0 }
+up fn Bytes.read_some(b: *Bytes, buf: []u8) -> i64 ! io.IoErr {
+    let n = if b.data.len - b.at < buf.len { b.data.len - b.at } else { buf.len }
+    mem.copy_bytes(buf.ptr, ^b.data.ptr[b.at], n)
+    b.at += n
+    return ok(n)
+}
+
+/// Bytes on their way in.
+up type In = {
+    from: io.Reader,
+    buf: []u8,
+    // What is there and not yet taken.
+    at: i64 = 0,
+    end: i64 = 0,
+    /// How many bytes were taken in all.
+    taken: i64 = 0,
+    /// Nothing comes after what is there.
+    ended: bool = false,
+    alloc: mem.Allocator,
+}
+
+/// `size` is how much is read at once.
+up fn In.new(from: io.Reader, size: i64, alloc: mem.Allocator) -> In { return In { from, buf: mem.alloc_bytes(alloc, size)[0..size], alloc } }
+let NOTHING: Bytes = Bytes { data: "" }
+/// What is in memory already, as it lies there: for a function that reads from an `In`. It has nothing to free.
+up fn In.of(data: []u8, alloc: mem.Allocator) -> In { return In { from: &NOTHING, buf: data, end: data.len, ended: true, alloc } }
+up fn In.free(f: *In) { f.alloc.free(f.buf.ptr, f.buf.len as u64, 1) }
+
+/// All that is there.
+up fn In.rest(f: *In) -> []u8 { return f.buf[f.at..f.end] }
+/// Goes on by `n` of the bytes that are there.
+up fn In.skip(f: *In, n: i64) {
+    f.at += n
+    f.taken += n
+}
+
+// A larger buffer in the place of the one there is, with what is there at its front.
+fn In.widen(f: *In, n: i64) -> void ! format.Err {
+    let p = mem.try_alloc_bytes(f.alloc, n)
+    if p == null { return err(format.Err.NoMemory) }
+    let there = f.end - f.at
+    mem.copy_bytes(p, ^f.buf.ptr[f.at], there)
+    f.alloc.free(f.buf.ptr, f.buf.len as u64, 1)
+    f.buf = p[0..n]
+    f.at = 0
+    f.end = there
+    return ok()
+}
+
+/// Reads on, one byte at least, or `ended` is true. What is there moves to the front, so slices of it are no longer good. If it
+/// fills the buffer, and nothing of it could be taken, the buffer becomes twice as large.
+up fn In.more(f: *In) -> void ! format.Err {
+    // Nor is anything moved then: it may be somebody's own bytes, from `of`.
+    if f.ended { return ok() }
+    if f.at > 0 {
+        mem.move_bytes(f.buf.ptr, ^f.buf.ptr[f.at], f.end - f.at)
+        f.end -= f.at
+        f.at = 0
+    }
+    if f.end == f.buf.len { try f.widen(2 * f.buf.len) }
+    let n = f.from.read_some(f.buf[f.end..]) catch { return err(format.Err.Failed) }
+    if n <= 0 { f.ended = true } else { f.end += n }
+    return ok()
+}
+
+/// The next `n` bytes, read on for if need be, and not yet taken. `Truncated` if there are fewer. If the buffer is too small, a
+/// larger one takes its place, so `n` is something that was held against a limit.
+up fn In.have(f: *In, n: i64) -> []u8 ! format.Err {
+    loop f.end - f.at < n {
+        if f.ended { return err(format.Err.Truncated) }
+        if n > f.buf.len { try f.widen(n) }
+        try f.more()
+    }
+    return ok(f.buf[f.at..f.at + n])
+}
+
+/// Bytes on their way out, after those that came before them.
+up type Window = {
+    buf: []u8,
+    /// How many are written, those before included.
+    at: i64 = 0,
+    // How many of them were given out.
+    given: i64 = 0,
+    // How many have to stay for the format to refer to, and how much room has to be after them.
+    keep: i64,
+    least: i64,
+    alloc: mem.Allocator,
+}
+
+/// Keeps the last `keep` bytes, and always has room for `least` more after `make_room`. Takes twice `keep` and `least` of
+/// memory, so that what is kept is moved once for every `keep` bytes at most.
+up fn Window.new(keep: i64, least: i64, alloc: mem.Allocator) -> Window ! format.Err {
+    let n = 2 * keep + least
+    let p = mem.try_alloc_bytes(alloc, n)
+    if p == null { return err(format.Err.NoMemory) }
+    return ok(Window { buf: p[0..n], keep, least, alloc })
+}
+up fn Window.free(w: *Window) { w.alloc.free(w.buf.ptr, w.buf.len as u64, 1) }
+
+/// What is written and not yet given out.
+up fn Window.ready(w: *Window) -> []u8 { return w.buf[w.given..w.at] }
+
+/// Makes room for `least` bytes at `at`, once all is given out.
+up fn Window.make_room(w: *Window) {
+    if w.buf.len - w.at >= w.least || w.given != w.at { return }
+    mem.move_bytes(w.buf.ptr, ^w.buf.ptr[w.at - w.keep], w.keep)
+    w.at = w.keep
+    w.given = w.keep
+}
+
+/// Puts bytes there that count as given out already: a dictionary, of which only the last `keep` matter.
+up fn Window.start_with(w: *Window, before: []u8) {
+    let n = if before.len < w.keep { before.len } else { w.keep }
+    if n > 0 { mem.copy_bytes(w.buf.ptr, ^before.ptr[before.len - n], n) }
+    w.at = n
+    w.given = n
+}
+
+/// Copies to `out` as much as is ready and fits.
+up fn Window.give(w: *Window, out: []u8) -> i64 {
+    let n = if w.at - w.given < out.len { w.at - w.given } else { out.len }
+    mem.copy_bytes(out.ptr, ^w.buf.ptr[w.given], n)
+    w.given += n
+    return n
+}
+
+/// Where a writer writes to, and whether it still takes anything.
+up type Out = { to: io.Writer, failed: bool = false }
+
+/// Writes all of `b`, or sets `failed`, after which nothing more is written.
+up fn Out.send(o: *Out, b: []u8) {
+    var at = 0
+    loop at < b.len && !o.failed {
+        let n = o.to.write_some(b[at..])
+        if n <= 0 { o.failed = true }
+        at += n
+    }
+}
+
+// ---------------------------------------------------------------------------
+
+test use std.testing
+
+// Gives 1, 2, 3 … bytes that count up.
+test type Count = { at: i64 = 0, n: i64 = 0, end: i64 }
+test fn Count.read_some(c: *Count, buf: []u8) -> i64 ! io.IoErr {
+    c.n += 1
+    var n = if c.n < buf.len { c.n } else { buf.len }
+    if n > c.end - c.at { n = c.end - c.at }
+    loop i in 0..n { buf[i] = (c.at + i) as u8 }
+    c.at += n
+    return ok(n)
+}
+
+test "bytes come in in order, however they are asked for, and what is missing is told" {
+    var c = Count { end: 200 }
+    var f = In.new(&c, 16, &testing.alloc)
+    defer f.free()
+    var at = 0
+    loop n in [1, 16, 3, 16, 9, 1, 0, 16, 40, 7][..] {
+        let b = try f.have(n)
+        loop i in 0..n { assert(b[i] as i64 == at + i) }
+        f.skip(n)
+        at += n
+    }
+    loop at < 200 {
+        let b = try f.have(1)
+        assert(b[0] as i64 == at)
+        f.skip(1)
+        at += 1
+    }
+    var why = format.Err.Failed
+    let _ = f.have(1) catch |e| { why = e f.rest() }
+    assert(why == format.Err.Truncated && f.ended)
+}
+
+test "a window keeps what was before, wherever it is" {
+    var w = try Window.new(8, 5, &testing.alloc)
+    defer w.free()
+    w.start_with("0123456789abcdef")
+    assert((w.buf[0..8] as str) == "89abcdef" && w.ready().len == 0)
+    var next: u8 = 100
+    var out: [3]u8 = [0; 3]
+    loop round in 0..40 {
+        w.make_room()
+        assert(w.buf.len - w.at >= 5)
+        loop _ in 0..1 + round % 5 {
+            w.buf[w.at] = next
+            w.at += 1
+            next += 1
+        }
+        loop k in 1..if round < 3 { 2 } else { 9 } { assert(w.buf[w.at - k] == next - k as u8) }
+        loop w.ready().len > 0 {
+            let first = w.ready()[0]
+            let n = w.give(out[..])
+            loop i in 0..n { assert(out[i] == first + i as u8) }
+        }
+    }
+}
+
+test "what is in memory already stays as it is" {
+    var data: [4]u8 = [1, 2, 3, 4]
+    var f = In.of(data[..], &testing.alloc)
+    f.skip(1)
+    try f.more()
+    var why = format.Err.Failed
+    let _ = f.have(9) catch |e| {
+        why = e
+        data[..]
+    }
+    assert(why == format.Err.Truncated && f.rest().len == 3 && data[0] == 1 && data[3] == 4)
+}

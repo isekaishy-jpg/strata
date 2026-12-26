@@ -193,20 +193,38 @@ pub fn read(args: &[String]) -> Result<Line, String> {
                     }
                     request.level = Some(level);
                 } else if word.starts_with('-') {
-                    return Err(format!("strata-rails has no option '{word}'; see 'strata-rails help'"));
+                    return Err(format!("strata-rails has no option '{word}'{}; see 'strata-rails help'", near(word)));
                 } else if word.ends_with(".str") {
                     if request.file.is_some() {
                         return Err(format!("one file at a time: '{word}' is a second"));
                     }
                     request.file = Some(PathBuf::from(word));
                 } else {
-                    return Err(format!("'{word}' is neither a level, a check's flag nor a .str file; see 'strata-rails help'"));
+                    return Err(format!("'{word}' is neither a level, a check's flag nor a .str file{}; see 'strata-rails help'", near(word)));
                 }
             }
         }
     }
     request.checks.sort();
+    // Nothing would be run, and a script would take that for a check that passed (BUG 694).
+    if request.is_empty() && !args.is_empty() {
+        let on = request.file.as_ref().map_or(String::new(), |f| format!(" {}", crate::quoted(&f.display().to_string())));
+        return Err(format!("nothing was asked for: give a level, as in `strata rails light{on}`, or checks, as in `strata rails --memory{on}`; see 'strata-rails help'"));
+    }
     Ok(Line::Run(request))
+}
+
+/// The options that are no check's.
+const OPTIONS: [&str; 15] = [
+    "--test", "--json", "--exact", "--native-calls", "--isolate", "--strict", "--seeds", "--seed", "--max-memory", "--exhaustive", "--against", "--deny-findings",
+    "--help", "--version", "--",
+];
+
+/// The word that was perhaps meant by `word`, as an end to a message.
+fn near(word: &str) -> String {
+    let checks: Vec<String> = Check::ALL.iter().map(|c| format!("--{}", c.name())).collect();
+    let words = Level::ALL.iter().map(|l| l.name()).chain(checks.iter().map(|c| c.as_str())).chain(OPTIONS);
+    strata::sema::did_you_mean(word, words)
 }
 
 /// The levels and checks to choose from, and how a command line is written.
@@ -282,5 +300,14 @@ mod tests {
         assert!(line(&["--max-memory", "lots"]).unwrap_err().contains("a number of gigabytes, 1 or more, not 'lots'"));
         assert!(line(&["medium"]).unwrap_err().contains("'medium' is neither"));
         assert_eq!(line(&["--version"]), Ok(Line::Version));
+        // BUG 694: a file with nothing to do to it is no check that passed.
+        for words in [&["a.str"][..], &["--test", "a.str"], &["--json"]] {
+            assert!(line(words).unwrap_err().contains("nothing was asked for"), "{words:?}");
+        }
+        assert!(line(&["--memry", "a.str"]).unwrap_err().contains("did you mean '--memory'?"));
+        assert!(line(&["ligth"]).unwrap_err().contains("did you mean 'light'?"));
+        for word in OPTIONS {
+            assert!(!matches!(line(&[word]), Err(m) if m.contains("has no option")), "{word}");
+        }
     }
 }

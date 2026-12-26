@@ -45,7 +45,7 @@ fn each_test_runs_on_its_own_and_gets_its_own_result() {
     assert_eq!(out, "", "{out}");
     assert!(err.contains("rails memory: test \"sound\" ... ok\n"), "{err}");
     assert!(
-        err.contains("rails memory: test \"past the end\" ... finding: the program writes 1 byte at offset 4 of a heap block, which has 4; it was made in raw (t.str:7)\n    in __strata_test_"),
+        err.contains("rails memory: test \"past the end\" ... finding: the program writes 1 byte at offset 4 of a heap block, which has 4; it was made in raw (t.str:7)\n    in test \"past the end\" (t.str:18)\n"),
         "{err}"
     );
     assert!(err.contains("    replay: strata rails --memory --exact --test \"past the end\" t.str\n"), "{err}");

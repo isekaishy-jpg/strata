@@ -1,0 +1,916 @@
+//! Finding repeats: what every packer of the family of LZ77 begins with, from LZ4 to Zstandard. A finder goes over a block and
+//! gives `Step`s: so many bytes as they are, then so many that stood so far back before. How those are written is the format's.
+//!
+//!     var f = find.Find.new(find.Chained, rules, data.len, alloc)
+//!     defer f.free()
+//!     f.steps(data, 0, from, to, &steps)                       // of `data[from..to]`, with all before it to refer to
+//!     loop s in steps.slice() { ... s.plain, s.len, s.far ... }
+//!
+//! How it looks is a `How`: a function and its settings. `Quick` has one place for each hash and takes what it finds there.
+//! `Chained` goes through all places with the same hash, newest first, and waits to see if a longer one begins at the next
+//! byte. `Sorted` keeps them in order of what follows, and gives all there are with `Find.all`, for whoever weighs one against
+//! the other.
+//!
+//! Where a format can say *as far back as the last time* for next to nothing (Zstandard, LZMA), `QuickAgain`, `DoubleAgain`,
+//! `ChainedAgain` and `RowedAgain` try the last distances first: `Find.last` has them, and `renewed` says how they change.
+//!
+//! A program holds the one it names. The steps depend on nothing but the data and the settings.
+
+use std.bits as word
+use std.math
+use std.mem
+use std.vec
+
+/// So many bytes as they are, then `len` that are the same as those `far` before them. The last step of a block has a `len` of
+/// 0.
+up type Step = { plain: u32, len: u32, far: u32 }
+
+/// What the format can write.
+up type Rules = {
+    /// The shortest repeat worth a step, 3 to 5: with more, `Chained` is faster and finds the long ones sooner. One from the
+    /// last distances may have 4 all the same. `Quick` and `DoubleAgain` have a way of their own, and never take fewer than 4.
+    least: i64 = 4,
+    /// The longest one step can be.
+    most: i64 = 1 << 30,
+    /// The furthest back.
+    window: i64,
+    /// So many bytes at the end of a block have to be as they are, and no repeat begins in the last `last_start`.
+    last: i64 = 0,
+    last_start: i64 = 0,
+}
+
+/// The last three distances after a repeat from `far`, with or without bytes as they are before it: the way of Zstandard.
+up fn renewed(last: [3]i64, far: i64) -> [3]i64 {
+    if far == last[0] { return last }
+    return [far, last[0], if far == last[1] { last[2] } else { last[1] }]
+}
+
+/// How to look. `Quick` and `Chained` are two to begin with; a copy with other numbers is as good.
+up type How = {
+    look: fn(*Find, []u8, i64, i64, i64, *vec.Vec[Step]),
+    /// The table has two to this many places, of 4 bytes, or fewer for less data.
+    bits: i64,
+    /// To how many others each place is linked, 4 bytes each for every byte of the window: 0; 1 for `Chained`; 2 for `Sorted`.
+    links: i64 = 0,
+    /// Whether each place has a byte of its hash beside it: for `Rowed`.
+    tags: bool = false,
+    /// How many places to try for one byte.
+    tries: i64 = 1,
+    /// A repeat as long is taken without looking further.
+    enough: i64 = 64,
+    /// How many bytes to wait for a longer one: 0, 1 or 2.
+    wait: i64 = 0,
+}
+
+/// Where everything stood so far.
+up type Find = {
+    how: How,
+    rules: Rules,
+    // Places count from the first byte there ever was, and one more, so that 0 is none. `base` is what the first byte of `data`
+    // has.
+    heads: []u32,
+    links: []u32,
+    // For `Rowed`: a byte of each place's hash. The first of each sixteen says instead where the newest is.
+    tags: []u8,
+    // The last place with the same three bytes, if repeats may be so short: only for `Sorted`.
+    threes: []u32,
+    base: i64 = 1,
+    // The first place that is not in the tables yet.
+    next: i64 = 1,
+    /// What a byte as it is costs, in sixteenths of a bit, for `Chained` to pass over repeats that cost more than they save:
+    /// `far` ones that are short, where bytes are cheap. It may change from block to block; at 0 it is not asked.
+    plain: i64 = 0,
+    /// The last three distances, for those that try them, 0 for none. Whoever writes the steps sets them for a block that was
+    /// written another way.
+    last: [3]i64 = [0; 3],
+    alloc: mem.Allocator,
+}
+
+// How far to go on where nothing was found for `n` bytes: the longer, the further. But never so far that what can be packed
+// again is not noticed, as the picture after a noisy beginning.
+fn stride(n: i64, k: i64) -> i64 { return 1 + if n >> k < 63 { n >> k } else { 63 } }
+
+fn eight(p: ^u8) -> u64 { return (p as ^u64)[0] }
+fn four(p: ^u8) -> u32 { return (p as ^u32)[0] }
+
+let THREES: i64 = 1 << 14
+fn places(n: i64, alloc: mem.Allocator) -> []u32 { return mem.alloc_array[u32](alloc, n)[0..n] }
+
+/// `size` is how much data there will be, if that is known, so that little of it has small tables.
+up fn Find.new(how: How, rules: Rules, size: i64, alloc: mem.Allocator) -> Find {
+    var bits = how.bits
+    loop bits > 8 && 1 << (bits - 1) >= size { bits -= 1 }
+    var span = 256
+    loop span < rules.window && span < size { span *= 2 }
+    let heads = places(1 << bits, alloc)
+    mem.zero_bytes(heads.ptr as ^u8, heads.len * 4)
+    let links = places(if how.links == 0 { 0 } else { span * how.links }, alloc)
+    let threes = places(if how.links == 2 && rules.least == 3 { THREES } else { 0 }, alloc)
+    mem.zero_bytes(threes.ptr as ^u8, threes.len * 4)
+    let n = if how.tags { heads.len } else { 0 }
+    let tags = mem.alloc_bytes(alloc, n)[0..n]
+    mem.zero_bytes(tags.ptr, n)
+    return Find { how, rules, heads, links, tags, threes, alloc }
+}
+up fn Find.free(f: *Find) {
+    mem.free_array[u32](f.alloc, f.heads.ptr, f.heads.len)
+    mem.free_array[u32](f.alloc, f.links.ptr, f.links.len)
+    f.alloc.free(f.tags.ptr, f.tags.len as u64, 1)
+    mem.free_array[u32](f.alloc, f.threes.ptr, f.threes.len)
+}
+
+fn copied(xs: []u32, alloc: mem.Allocator) -> []u32 {
+    let to = places(xs.len, alloc)
+    mem.copy_bytes(to.ptr as ^u8, xs.ptr as ^u8, xs.len * 4)
+    return to
+}
+/// Another that goes on from where this one stands, for what comes after the same beginning.
+up fn Find.copy(f: *Find, alloc: mem.Allocator) -> Find {
+    let tags = mem.alloc_bytes(alloc, f.tags.len)[0..f.tags.len]
+    mem.copy_bytes(tags.ptr, f.tags.ptr, tags.len)
+    return Find {
+        how: f.how,
+        rules: f.rules,
+        heads: copied(f.heads, alloc),
+        links: copied(f.links, alloc),
+        tags,
+        threes: copied(f.threes, alloc),
+        base: f.base,
+        next: f.next,
+        plain: f.plain,
+        last: f.last,
+        alloc,
+    }
+}
+
+/// Forgets all. For data that has nothing to do with what was before.
+up fn Find.clear(f: *Find) {
+    mem.zero_bytes(f.heads.ptr as ^u8, f.heads.len * 4)
+    mem.zero_bytes(f.threes.ptr as ^u8, f.threes.len * 4)
+    f.base = 1
+    f.next = 1
+}
+/// The bytes were moved to the front by `n`: what stood at `n` is now at 0.
+up fn Find.moved(f: *Find, n: i64) { f.base += n }
+
+// Places are 32 bits. Once in 4 GB it begins anew.
+fn Find.renew(f: *Find, from: i64, to: i64) {
+    if f.base + to > 0xffff0000 {
+        f.clear()
+        f.base = 1 - from
+    }
+}
+
+/// Appends the steps of `data[from..to]`. They refer to nothing before `low`. Blocks come one after another: `from` is where
+/// the one before ended.
+up fn Find.steps(f: *Find, data: []u8, low: i64, from: i64, to: i64, out: *vec.Vec[Step]) {
+    f.renew(from, to)
+    f.how.look(f, data, low, from, to, out)
+}
+
+/// How many bytes from `a` on are the same as from `b` on, which is before it, up to `end`.
+up fn same(p: ^u8, a: i64, b: i64, end: i64) -> i64 {
+    var i = a
+    loop i + 8 <= end {
+        let x = eight(^p[i]) ^ eight(^p[b + (i - a)])
+        if x != 0 { return i - a + (word.ctz(x) >> 3) as i64 }
+        i += 8
+    }
+    loop i < end && p[i] == p[b + (i - a)] { i += 1 }
+    return i - a
+}
+
+fn push(out: *vec.Vec[Step], plain: i64, len: i64, far: i64) { out.push(Step { plain: plain as u32, len: len as u32, far: far as u32 }) }
+
+fn five(x: u64, shift: u64) -> i64 { return (((x << 24) *% 0x9E3779B185EBCA87) >> shift) as i64 }
+
+// Room for the steps of so many bytes, and where the first goes.
+fn room_for(out: *vec.Vec[Step], n: i64) -> ^Step {
+    out.reserve(n / 4 + 2)
+    return ^out.ptr[out.len]
+}
+fn put(o: ^Step, plain: i64, len: i64, far: i64) -> ^Step {
+    o[0] = Step { plain: plain as u32, len: len as u32, far: far as u32 }
+    return ^o[1]
+}
+fn ends_at(out: *vec.Vec[Step], o: ^Step) { out.len = (o as i64 - out.ptr as i64) / sizeof(Step) }
+
+// One place for each hash of five bytes. With `AGAIN` of 1 the last distance is tried first, and after a repeat the one before
+// it: a pattern with something else put in.
+fn quick[AGAIN: i64](f: *Find, data: []u8, low: i64, from: i64, to: i64, out: *vec.Vec[Step]) {
+    let p = data.ptr
+    let t = f.heads.ptr
+    let shift = 64 - word.ctz(f.heads.len as u64) as u64
+    let base = f.base
+    let window = f.rules.window
+    let most = f.rules.most
+    let end = to - f.rules.last
+    let stop = if f.rules.last_start > 8 { to - f.rules.last_start } else { to - 9 }
+    // What comes before and was not seen: a dictionary.
+    if f.next < low + base { f.next = low + base }
+    loop k in f.next - base..from { if k + 8 <= to { t[five(eight(^p[k]), shift)] = (k + base) as u32 } }
+    f.next = to + base
+    var o = room_for(out, to - from)
+    var l0 = f.last[0]
+    var l1 = f.last[1]
+    var l2 = f.last[2]
+    var plain = from
+    var i = from
+    loop i <= stop {
+        let x = eight(^p[i])
+        let h = five(x, shift)
+        let c = t[h] as i64 - base
+        t[h] = (i + base) as u32
+        var a = i
+        var b = c
+        if AGAIN == 1 && l0 > 0 && i + 1 - l0 >= low && four(^p[i + 1 - l0]) == (x >> 8) as u32 {
+            a = i + 1
+            b = a - l0
+        } else if c < low || i - c > window || four(^p[c]) != x as u32 {
+            i += stride(i - plain, 6)
+            continue
+        }
+        let more = same(p, a + 4, b + 4, end) + a
+        loop a > plain && b > low && p[a - 1] == p[b - 1] {
+            a -= 1
+            b -= 1
+        }
+        var n = more - a + 4
+        if n > most { n = most }
+        o = put(o, a - plain, n, a - b)
+        i = a + n
+        if i <= stop { t[five(eight(^p[i - 2]), shift)] = (i - 2 + base) as u32 }
+        if AGAIN == 1 {
+            if a - b != l0 {
+                if a - b != l1 { l2 = l1 }
+                l1 = l0
+                l0 = a - b
+            }
+            loop i <= stop && l1 > 0 && i - l1 >= low && four(^p[i]) == four(^p[i - l1]) {
+                n = 4 + same(p, i + 4, i + 4 - l1, end)
+                if n > most { n = most }
+                t[five(eight(^p[i]), shift)] = (i + base) as u32
+                o = put(o, 0, n, l1)
+                let far = l1
+                l1 = l0
+                l0 = far
+                i += n
+            }
+        }
+        plain = i
+    }
+    ends_at(out, put(o, to - plain, 0, 0))
+    f.last = [l0, l1, l2]
+}
+
+// Two tables, one after the other: a place for each hash of eight bytes, and one for each of five. The longer is asked first.
+fn double(f: *Find, data: []u8, low: i64, from: i64, to: i64, out: *vec.Vec[Step]) {
+    let p = data.ptr
+    let half = f.heads.len / 2
+    let l = f.heads.ptr
+    let t = ^f.heads.ptr[half]
+    let shift = 64 - word.ctz(half as u64) as u64
+    let base = f.base
+    let window = f.rules.window
+    let most = f.rules.most
+    let end = to - f.rules.last
+    let stop = if f.rules.last_start > 8 { to - f.rules.last_start } else { to - 9 }
+    if f.next < low + base { f.next = low + base }
+    loop k in f.next - base..from {
+        if k + 8 <= to {
+            let x = eight(^p[k])
+            t[five(x, shift)] = (k + base) as u32
+            l[((x *% 0x9E3779B185EBCA87) >> shift) as i64] = (k + base) as u32
+        }
+    }
+    f.next = to + base
+    var o = room_for(out, to - from)
+    var l0 = f.last[0]
+    var l1 = f.last[1]
+    var l2 = f.last[2]
+    var plain = from
+    var i = from
+    loop i <= stop {
+        let x = eight(^p[i])
+        let h = five(x, shift)
+        let g = ((x *% 0x9E3779B185EBCA87) >> shift) as i64
+        let short = t[h] as i64 - base
+        let long = l[g] as i64 - base
+        t[h] = (i + base) as u32
+        l[g] = (i + base) as u32
+        var a = i
+        var b = long
+        if l0 > 0 && i + 1 - l0 >= low && four(^p[i + 1 - l0]) == (x >> 8) as u32 {
+            a = i + 1
+            b = a - l0
+        } else if long < low || i - long > window || eight(^p[long]) != x {
+            if short < low || i - short > window || four(^p[short]) != x as u32 {
+                i += stride(i - plain, 8)
+                continue
+            }
+            // Before a short one is taken, a long one may begin at the next byte.
+            let y = eight(^p[i + 1])
+            let k = ((y *% 0x9E3779B185EBCA87) >> shift) as i64
+            let next = l[k] as i64 - base
+            l[k] = (i + 1 + base) as u32
+            b = short
+            if next >= low && i + 1 - next <= window && eight(^p[next]) == y {
+                a = i + 1
+                b = next
+            }
+        }
+        let start = i
+        let more = same(p, a + 4, b + 4, end) + a
+        loop a > plain && b > low && p[a - 1] == p[b - 1] {
+            a -= 1
+            b -= 1
+        }
+        var n = more - a + 4
+        if n > most { n = most }
+        o = put(o, a - plain, n, a - b)
+        i = a + n
+        if i <= stop {
+            let y = eight(^p[start + 2])
+            let z = eight(^p[i - 2])
+            t[five(y, shift)] = (start + 2 + base) as u32
+            l[((y *% 0x9E3779B185EBCA87) >> shift) as i64] = (start + 2 + base) as u32
+            l[((z *% 0x9E3779B185EBCA87) >> shift) as i64] = (i - 2 + base) as u32
+            t[five(eight(^p[i - 1]), shift)] = (i - 1 + base) as u32
+        }
+        if a - b != l0 {
+            if a - b != l1 { l2 = l1 }
+            l1 = l0
+            l0 = a - b
+        }
+        loop i <= stop && l1 > 0 && i - l1 >= low && four(^p[i]) == four(^p[i - l1]) {
+            n = 4 + same(p, i + 4, i + 4 - l1, end)
+            if n > most { n = most }
+            let y = eight(^p[i])
+            t[five(y, shift)] = (i + base) as u32
+            l[((y *% 0x9E3779B185EBCA87) >> shift) as i64] = (i + base) as u32
+            o = put(o, 0, n, l1)
+            let far = l1
+            l1 = l0
+            l0 = far
+            i += n
+        }
+        plain = i
+    }
+    ends_at(out, put(o, to - plain, 0, 0))
+    f.last = [l0, l1, l2]
+}
+
+// The hash of the first `least` bytes, 3 to 5.
+fn hash(x: u64, cut: u64, shift: u64) -> i64 { return (((x << cut) *% 0x9E3779B185EBCA87) >> shift) as i64 }
+
+// What is better than what: a byte more is worth sixteen times as far.
+fn worth(len: i64, far: i64) -> i64 { return len * 4 - (63 - word.clz(far as u64)) as i64 }
+
+// What a repeat costs beside the bits of its distance.
+let COST: i64 = 9
+
+/// A repeat; a `len` of 0 is none.
+up type Best = { len: i64, far: i64 }
+
+// `p` has 8 bytes from `i` on.
+fn longest(f: *Find, p: ^u8, low: i64, i: i64, end: i64) -> Best {
+    let base = f.base
+    let least = f.rules.least
+    let cut = 64 - 8 * least as u64
+    let shift = 64 - word.ctz(f.heads.len as u64) as u64
+    let heads = f.heads.ptr
+    let links = f.links.ptr
+    let mask = f.links.len - 1
+    // All before `i` are put into the tables first.
+    var k = f.next - base
+    loop k < i {
+        let h = hash(eight(^p[k]), cut, shift)
+        links[(k + base) & mask] = heads[h]
+        heads[h] = (k + base) as u32
+        k += 1
+    }
+    f.next = i + base
+    let x = eight(^p[i])
+    let first = if i - f.rules.window > low { i - f.rules.window } else { low }
+    let most = if end - i < f.rules.most { end - i } else { f.rules.most }
+    var c = heads[hash(x, cut, shift)] as i64 - base
+    var best = Best { len: least - 1, far: 0 }
+    var tries = f.how.tries
+    let starts = (x << cut) >> cut
+    loop c >= first && tries > 0 {
+        // What cannot be longer is seen by the bytes where it would have to be. With none yet, `least` may be 3 and nothing
+        // before it.
+        if best.len < most && (best.len < 3 || four(^p[c + best.len - 3]) == four(^p[i + best.len - 3])) && (eight(^p[c]) << cut) >> cut == starts {
+            let n = same(p, i, c, i + most)
+            if n > best.len && (f.plain == 0 || n * f.plain > 16 * (COST + 63 - word.clz((i - c) as u64) as i64)) {
+                best = Best { len: n, far: i - c }
+                if n >= f.how.enough || n == most { break }
+            }
+        }
+        let before = links[(c + base) & mask] as i64 - base
+        if before >= c { break }
+        c = before
+        tries -= 1
+    }
+    return if best.far == 0 { Best { len: 0, far: 1 } } else { best }
+}
+
+type Sixteen = [16]u8
+
+fn into_rows(p: ^u8, from: i64, to: i64, base: i64, cut: u64, shift: u64, heads: ^u32, tags: ^u8) {
+    loop j in from..to {
+        let h = hash(eight(^p[j]), cut, shift)
+        let r = (h >> 8) << 4
+        var at = (tags[r] as i64 - 1) & 15
+        if at == 0 { at = 15 }
+        tags[r] = at as u8
+        tags[r + at] = h as u8
+        heads[r + at] = (j + base) as u32
+    }
+}
+
+// `longest` with rows of fifteen places for each hash, which lie side by side: one look at sixteen bytes tells which of them
+// are worth going to. A new place takes the oldest's.
+fn longest_in_row(f: *Find, p: ^u8, low: i64, i: i64, end: i64) -> Best {
+    let base = f.base
+    let least = f.rules.least
+    let cut = 64 - 8 * least as u64
+    let shift = 64 - word.ctz(f.heads.len as u64) as u64 - 4
+    let heads = f.heads.ptr
+    let tags = f.tags.ptr
+    var k = f.next - base
+    // Of a long repeat the beginning and the end are enough.
+    if i - k > 400 {
+        into_rows(p, k, k + 96, base, cut, shift, heads, tags)
+        k = i - 32
+    }
+    into_rows(p, k, i, base, cut, shift, heads, tags)
+    f.next = i + base
+    let first = if i - f.rules.window > low { i - f.rules.window } else { low }
+    let most = if end - i < f.rules.most { end - i } else { f.rules.most }
+    let h = hash(eight(^p[i]), cut, shift)
+    let r = (h >> 8) << 4
+    let newest = tags[r] as i64
+    let mine: Sixteen = [h as u8; 16]
+    let same_tag = word.mask(math.eq((^tags[r] as ^Sixteen)[0], mine))
+    // The newest first.
+    var left = ((same_tag | same_tag << 16) >> newest as u64) & 0xffff
+    var best = Best { len: least - 1, far: 0 }
+    var tries = f.how.tries
+    loop left != 0 && tries > 0 {
+        let at = (newest + word.ctz(left) as i64) & 15
+        left &= left - 1
+        if at == 0 { continue }
+        tries -= 1
+        let c = heads[r + at] as i64 - base
+        if c < first { break }
+        if best.len >= most || four(^p[c + best.len - 3]) != four(^p[i + best.len - 3]) { continue }
+        let n = same(p, i, c, i + most)
+        if n > best.len && (f.plain == 0 || n * f.plain > 16 * (COST + 63 - word.clz((i - c) as u64) as i64)) {
+            best = Best { len: n, far: i - c }
+            if n >= f.how.enough || n == most { break }
+        }
+    }
+    return if best.far == 0 { Best { len: 0, far: 1 } } else { best }
+}
+
+/// The longest repeat at `at`, among as many places as `How` says, that refers to nothing before `low` and ends before `end`;
+/// for whoever chooses among them. From one call to the next `at` grows. The `How` has to have links.
+up fn Find.longest(f: *Find, data: []u8, low: i64, at: i64, end: i64) -> Best {
+    return if at + 8 > data.len { Best { len: 0, far: 1 } } else { longest(f, data.ptr, low, at, end) }
+}
+
+// `worth`, where one of the last distances costs next to nothing.
+fn Find.price(f: *Find, m: Best) -> i64 {
+    loop order, far in f.last[..] { if far == m.far && far != 0 { return m.len * 4 - order } }
+    return worth(m.len, m.far)
+}
+
+// The better of `m` and what the last distances give at `at`.
+fn or_again(f: *Find, p: ^u8, low: i64, at: i64, end: i64, m: Best) -> Best {
+    var best = m
+    var price = if m.len == 0 { 0 } else { f.price(m) }
+    loop order, far in f.last[..] {
+        if far == 0 || at - far < low || (four(^p[at]) ^ four(^p[at - far])) << 8 != 0 { continue }
+        var n = same(p, at, at - far, end)
+        if n > f.rules.most { n = f.rules.most }
+        if (n >= 4 || n >= f.rules.least) && n * 4 - order > price {
+            price = n * 4 - order
+            best = Best { len: n, far }
+        }
+    }
+    return best
+}
+
+// With `WAY` of 1 the last distances are tried too, and with 2 it looks in rows besides.
+fn at_place[WAY: i64](f: *Find, p: ^u8, low: i64, i: i64, end: i64) -> Best {
+    let m = if WAY == 2 { longest_in_row(f, p, low, i, end) } else { longest(f, p, low, i, end) }
+    return if WAY == 0 { m } else { or_again(f, p, low, i, end, m) }
+}
+// Every place with the same hash, and waits for a better one.
+fn chained[WAY: i64](f: *Find, data: []u8, low: i64, from: i64, to: i64, out: *vec.Vec[Step]) {
+    let p = data.ptr
+    let end = to - f.rules.last
+    let stop = if f.rules.last_start > 8 { to - f.rules.last_start } else { to - 8 }
+    if f.next < low + f.base { f.next = low + f.base }
+    if WAY == 2 && f.next < from + f.base && from + 8 <= to {
+        // All that was before and not seen, a dictionary for one: in the loop most of a long stretch is passed over.
+        let shift = 64 - word.ctz(f.heads.len as u64) as u64 - 4
+        into_rows(p, f.next - f.base, from, f.base, 64 - 8 * f.rules.least as u64, shift, f.heads.ptr, f.tags.ptr)
+        f.next = from + f.base
+    }
+    var plain = from
+    var i = from
+    loop i <= stop {
+        var m = at_place[WAY](f, p, low, i, end)
+        if m.len == 0 {
+            i += stride(i - plain, 8)
+            continue
+        }
+        var waited = 0
+        var at = i
+        loop waited < f.how.wait && m.len < f.how.enough && at + 1 + waited <= stop {
+            let later = at_place[WAY](f, p, low, at + 1 + waited, end)
+            if later.len > 0 && f.price(later) > f.price(m) + (if waited == 0 { 4 } else { 7 }) {
+                at += 1 + waited
+                m = later
+                waited = 0
+            } else {
+                waited += 1
+            }
+        }
+        // It may have begun before.
+        loop at > plain && at - m.far > low && m.len < f.rules.most && p[at - 1] == p[at - 1 - m.far] {
+            at -= 1
+            m.len += 1
+        }
+        push(out, at - plain, m.len, m.far)
+        if WAY > 0 { f.last = renewed(f.last, m.far) }
+        i = at + m.len
+        plain = i
+    }
+    push(out, to - plain, 0, 0)
+}
+
+/// One of the repeats there are at a place.
+up type Repeat = { len: u32, far: u32 }
+
+// Under each hash there is a tree: to the left of a place all that sort before it by what follows, to the right all after. The
+// new place becomes the root, and on the way down the old tree is parted in two.
+fn sorted(f: *Find, data: []u8, low: i64, i: i64, end: i64, out: ?*vec.Vec[Repeat]) -> i64 {
+    if i + 8 > data.len { return 0 }
+    let p = data.ptr
+    let base = f.base
+    f.next = i + 1 + base
+    let links = f.links.ptr
+    let mask = f.links.len / 2 - 1
+    let first = if i - f.rules.window > low { i - f.rules.window } else { low }
+    var most = if data.len - i < f.rules.most { data.len - i } else { f.rules.most }
+    if f.how.enough < most { most = f.how.enough }
+    let x = eight(^p[i])
+    var best = f.rules.least - 1
+    var told = 0
+    if f.threes.len > 0 {
+        let h = (((x << 40) *% 0x9E3779B185EBCA87) >> (64 - 14)) as i64
+        let c = f.threes[h] as i64 - base
+        f.threes[h] = (i + base) as u32
+        if out != null && c >= first && (four(^p[c]) << 8) == (x as u32 << 8) && end - i >= 3 {
+            out.push(Repeat { len: 3, far: (i - c) as u32 })
+            best = 3
+            told = 3
+        }
+    }
+    let shift = 64 - word.ctz(f.heads.len as u64) as u64
+    let h = (((x << 32) *% 0x9E3779B185EBCA87) >> shift) as i64
+    var c = f.heads[h] as i64 - base
+    f.heads[h] = (i + base) as u32
+    // Where the next place goes that sorts before, and after.
+    var before = ((i + base) & mask) * 2
+    var after = before + 1
+    var before_len = 0
+    var after_len = 0
+    var tries = f.how.tries
+    loop c >= first && tries > 0 {
+        tries -= 1
+        // All that is left here lies between two places, and so begins as both do.
+        let known = if before_len < after_len { before_len } else { after_len }
+        let n = known + same(p, i + known, c + known, i + most)
+        if out != null && n > best {
+            // One that went in with less data behind it may not stand in order, so this is looked at again before it is told.
+            let whole = known == 0 || same(p, i, c, i + known) == known
+            let fits = if n < end - i { n } else { end - i }
+            if whole && fits > best {
+                out.push(Repeat { len: fits as u32, far: (i - c) as u32 })
+                best = fits
+                told = fits
+            }
+        }
+        let kids = ((c + base) & mask) * 2
+        if n >= most {
+            // As good as the same: the new one takes its place.
+            links[before] = links[kids]
+            links[after] = links[kids + 1]
+            return told
+        }
+        if p[c + n] < p[i + n] {
+            links[before] = (c + base) as u32
+            before = kids + 1
+            before_len = n
+            c = links[before] as i64 - base
+        } else {
+            links[after] = (c + base) as u32
+            after = kids
+            after_len = n
+            c = links[after] as i64 - base
+        }
+    }
+    links[before] = 0
+    links[after] = 0
+    return told
+}
+
+/// Appends the repeats at `at`, each longer than the one before and further away, that refer to nothing before `low` and end
+/// before `end`, and says how long the last is, 0 if there is none. Only with `Sorted`, or a copy of it. From one call to the
+/// next `at` grows by one: `skip` is for the places nobody asks about. One of 3 bytes may be missed. No repeat begins in the
+/// last 8 bytes of `data`.
+up fn Find.all(f: *Find, data: []u8, low: i64, at: i64, end: i64, out: *vec.Vec[Repeat]) -> i64 { return sorted(f, data, low, at, end, out) }
+/// Puts a place in order, and looks for nothing.
+up fn Find.skip(f: *Find, data: []u8, low: i64, at: i64) { let _ = sorted(f, data, low, at, data.len, null) }
+/// Puts all places before `at` in order that are not yet, from `low` on: a dictionary, or what was written without looking.
+up fn Find.catch_up(f: *Find, data: []u8, low: i64, at: i64) {
+    let from = if f.next - f.base > low { f.next - f.base } else { low }
+    loop i in from..at { f.skip(data, low, i) }
+}
+
+/// Looks through what other data will come after, so that it need not be done again for each: `copy` gives each a finder
+/// that goes on from where `data` ends.
+up fn Find.see(f: *Find, data: []u8) {
+    let to = data.len - 8
+    if to < 0 { return }
+    if f.how.links == 2 {
+        f.catch_up(data, 0, to)
+    } else {
+        var steps = vec.Vec.new[Step](f.alloc)
+        f.how.look(f, data, 0, to, data.len, &steps)
+        steps.free()
+    }
+    // The last of them wait for the bytes behind them.
+    f.next = to + f.base
+}
+
+fn nothing(f: *Find, data: []u8, low: i64, from: i64, to: i64, out: *vec.Vec[Step]) { push(out, to - from, 0, 0) }
+
+/// Looks for nothing.
+up let Nothing: How = How { look: nothing, bits: 0 }
+/// One place for each hash: the fastest there is.
+up let Quick: How = How { look: quick[0], bits: 14 }
+/// Many places, and a byte's wait.
+up let Chained: How = How { look: chained[0], bits: 15, links: 1, tries: 32, enough: 128, wait: 1 }
+/// `Quick`, and the last distance.
+up let QuickAgain: How = How { look: quick[1], bits: 14 }
+/// Two tables, for eight bytes and for five, and the last distance.
+up let DoubleAgain: How = How { look: double, bits: 18 }
+/// `Chained`, and the last three distances.
+up let ChainedAgain: How = How { look: chained[1], bits: 17, links: 1, tries: 16, enough: 64, wait: 2 }
+/// As `ChainedAgain`, in rows of 15 places with the same hash: several times faster where the window is larger than the
+/// processor's caches. There is no use in more than 15 tries. Not for a `least` of 3.
+up let RowedAgain: How = How { look: chained[2], bits: 18, tags: true, tries: 15, enough: 64, wait: 2 }
+/// All repeats there are, for `Find.all`; `steps` finds none with it. `enough` is the longest it tells apart.
+up let Sorted: How = How { look: nothing, bits: 16, links: 2, tries: 128, enough: 258 }
+
+// ---------------------------------------------------------------------------
+// Very far
+
+fn gears() -> [256]u64 {
+    var g: [256]u64 = [0; 256]
+    var x: u64 = 0x9E3779B97F4A7C15
+    loop i in 0..256 {
+        x = x *% 0xD1342543DE82EF95 +% 1
+        g[i] = x ^ (x >> 29)
+    }
+    return g
+}
+let GEAR: [256]u64 = gears()
+
+/// Looks for long repeats only, of `LONG` bytes and more, over any distance: through a whole older version of a file. One place
+/// in 64 or so goes into its table, chosen by what the bytes before it are, so the same bytes choose the same places wherever
+/// they stand.
+up type Long = {
+    // A place and some of its hash, four for each.
+    places: []u32,
+    checks: []u32,
+    // What the first byte of `data` has, as in `Find`.
+    base: i64 = 1,
+    next: i64 = 1,
+    h: u64 = 0,
+    alloc: mem.Allocator,
+}
+up let LONG: i64 = 64
+
+/// For `size` bytes in all. With 0 it has no tables, and only stands there to be replaced.
+up fn Long.new(size: i64, alloc: mem.Allocator) -> Long {
+    var n = if size == 0 { 0 } else { 1024 }
+    loop n < size / 32 { n *= 2 }
+    let at = places(n, alloc)
+    let checks = places(n, alloc)
+    mem.zero_bytes(at.ptr as ^u8, 4 * n)
+    mem.zero_bytes(checks.ptr as ^u8, 4 * n)
+    return Long { places: at, checks, alloc }
+}
+up fn Long.free(l: *Long) {
+    mem.free_array[u32](l.alloc, l.places.ptr, l.places.len)
+    mem.free_array[u32](l.alloc, l.checks.ptr, l.checks.len)
+}
+
+/// The bytes were moved to the front by `n`: what stood at `n` is now at 0.
+up fn Long.moved(l: *Long, n: i64) { l.base += n }
+
+/// Appends the long repeats that begin in `data[from..to]`, and end there: so many bytes with none, then one. They refer to
+/// nothing before `low`. The last step has a `len` of 0. From one call to the next all goes on where it was. It is for 4 GB in
+/// all.
+up fn Long.steps(l: *Long, data: []u8, low: i64, from: i64, to: i64, out: *vec.Vec[Step]) {
+    let p = data.ptr
+    let mask = l.places.len / 4 - 1
+    var h = l.h
+    var plain = from
+    loop i in l.next - l.base..to {
+        h = (h << 1) +% GEAR[p[i]]
+        // The upper bits have seen the last 64 bytes.
+        if h >> 58 != 0 || i + l.base <= LONG { continue }
+        let row = (((h *% 0x9E3779B185EBCA87) >> 24) as i64 & mask) * 4
+        let check = (h >> 20) as u32
+        if i >= plain && i >= from {
+            var best = Best { len: 0, far: 0 }
+            var start = 0
+            loop k in row..row + 4 {
+                let c = l.places[k] as i64 - l.base
+                if c < low || l.places[k] == 0 || l.checks[k] != check { continue }
+                // Both ways from where they met.
+                let after = same(p, i, c, to)
+                var before = 0
+                loop i - before > plain && c - before > low && p[i - before - 1] == p[c - before - 1] { before += 1 }
+                if before + after > best.len {
+                    best = Best { len: before + after, far: i - c }
+                    start = i - before
+                }
+            }
+            if best.len >= LONG {
+                push(out, start - plain, best.len, best.far)
+                plain = start + best.len
+            }
+        }
+        // The oldest of the four goes.
+        loop k in 1..4 {
+            l.places[row + 4 - k] = l.places[row + 3 - k]
+            l.checks[row + 4 - k] = l.checks[row + 3 - k]
+        }
+        l.places[row] = (i + l.base) as u32
+        l.checks[row] = check
+    }
+    l.h = h
+    l.next = to + l.base
+    push(out, to - plain, 0, 0)
+}
+
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use kit.compress.base.prove
+
+// The steps give the data back, and keep to the rules.
+test fn holds(data: []u8, low: i64, from: i64, rules: Rules, steps: []Step) -> bool {
+    var i = from
+    loop k, s in steps {
+        i += s.plain as i64
+        if k == steps.len - 1 { return s.len == 0 && i == data.len }
+        let (n, far) = (s.len as i64, s.far as i64)
+        if n < rules.least || n > rules.most || far < 1 || far > rules.window || i - far < low { return false }
+        if i + n > data.len - rules.last || (rules.last_start > 0 && i > data.len - rules.last_start) { return false }
+        loop j in i..i + n { if data[j] != data[j - far] { return false } }
+        i += n
+    }
+    return false
+}
+
+test "steps give the data back and keep to the rules, block by block" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    let some = prove.samples(40000, &arena)
+    var steps = vec.Vec.new[Step](&testing.alloc)
+    defer steps.free()
+    loop how in [Quick, Chained, QuickAgain, DoubleAgain, ChainedAgain, RowedAgain][..] {
+        loop rules in [Rules { window: 65535, last: 5, last_start: 12 }, Rules { least: 3, most: 258, window: 32768 }, Rules { least: 3, most: 18, window: 4096 }][..] {
+            loop s in some[..] {
+                loop n in [0, 1, 7, 8, 9, 13, 20, 300, 40000][..] {
+                    var f = Find.new(how, rules, n, &testing.alloc)
+                    defer f.free()
+                    var from = 0
+                    loop from < n || n == 0 {
+                        let to = if from + 7001 < n { from + 7001 } else { n }
+                        steps.clear()
+                        f.steps(s.data[0..n], 0, from, to, &steps)
+                        assert(holds(s.data[0..to], 0, from, rules, steps.slice()))
+                        from = to
+                        if n == 0 { break }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "nothing before `low` is referred to, and what moved is still found" {
+    var data: [4000]u8 = [0; 4000]
+    loop i in 0..4000 { data[i] = ((i % 1000) * 7 + (i % 1000) / 9) as u8 }
+    let rules = Rules { window: 65535 }
+    var steps = vec.Vec.new[Step](&testing.alloc)
+    defer steps.free()
+    loop how in [Quick, Chained, QuickAgain, DoubleAgain, ChainedAgain, RowedAgain][..] {
+        var f = Find.new(how, rules, 4000, &testing.alloc)
+        defer f.free()
+        steps.clear()
+        f.steps(data[0..2000], 0, 0, 2000, &steps)
+        // The second thousand is the first.
+        var longest_one = 0
+        loop s in steps.slice() { if s.len as i64 > longest_one { longest_one = s.len as i64 } }
+        assert(longest_one >= 900)
+        steps.clear()
+        f.steps(data[0..3000], 2000, 2000, 3000, &steps)
+        assert(holds(data[0..3000], 2000, 2000, rules, steps.slice()))
+        // Now the third thousand stands at the front.
+        f.moved(2000)
+        steps.clear()
+        f.steps(data[2000..4000], 0, 1000, 2000, &steps)
+        assert(holds(data[2000..4000], 0, 1000, rules, steps.slice()) && steps.len <= 3)
+    }
+}
+
+test "`all` gives every length there is, each as near as can be" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    let rules = Rules { least: 3, most: 258, window: 700 }
+    var how = Sorted
+    how.tries = 1 << 20
+    var found = vec.Vec.new[Repeat](&testing.alloc)
+    defer found.free()
+    loop k, s in prove.samples(3000, &arena)[..] {
+        var f = Find.new(how, rules, 3000, &testing.alloc)
+        defer f.free()
+        loop i in 0..2992 {
+            // In every other one now and then as if no more were there yet, which leaves some out of order.
+            let there = if k % 2 == 0 || i % 500 < 480 { 3000 } else { i / 500 * 500 + 500 }
+            let to = if i % 7 == 0 && i + 40 < there { i + 40 } else { there }
+            found.clear()
+            let long = f.all(s.data[0..there], 0, i, to, &found)
+            var best = 2
+            loop r in found.slice() {
+                let (n, far) = (r.len as i64, r.far as i64)
+                assert(n > best && far >= 1 && far <= 700 && far <= i && i + n <= to)
+                loop j in i..i + n { assert(s.data[j] == s.data[j - far]) }
+                best = n
+            }
+            assert(long == (if best == 2 { 0 } else { best }))
+            if k % 2 == 1 || i % 3 != 0 { continue }
+            var most = 2
+            loop far in 1..(if i < 700 { i } else { 700 }) + 1 {
+                let n = same(s.data.ptr, i, i - far, if i + 258 < to { i + 258 } else { to })
+                if n > most { most = n }
+            }
+            assert(best == most || most == 3)
+        }
+    }
+}
+
+test "long repeats are found over any distance, and hold" {
+    var data = vec.Vec.new[u8](&testing.alloc)
+    defer data.free()
+    // Bytes with no order, and then the same again with one of them changed here and there.
+    var x: u64 = 7
+    loop _ in 0..200000 {
+        x = x *% 6364136223846793005 +% 1442695040888963407
+        data.push((x >> 56) as u8)
+    }
+    data.extend(data.slice())
+    loop i in 0..40 { data.ptr[200000 + i * 5000 + 77] ^= 1 }
+    var l = Long.new(400000, &testing.alloc)
+    defer l.free()
+    var steps = vec.Vec.new[Step](&testing.alloc)
+    defer steps.free()
+    var plain = 0
+    var from = 0
+    loop from < 400000 {
+        steps.clear()
+        l.steps(data.slice()[0..from + 100000], 0, from, from + 100000, &steps)
+        assert(holds(data.slice()[0..from + 100000], 0, from, Rules { least: LONG, window: 400000 }, steps.slice()))
+        if from >= 200000 { loop s in steps.slice() { plain += s.plain as i64 } }
+        from += 100000
+    }
+    // The 40, and here and there what stands between two that are too near each other.
+    assert(plain < 300)
+    // What moved to the front is still known, and what was let go is not.
+    l.moved(200000)
+    steps.clear()
+    data.extend(data.slice()[200000..])
+    l.steps(data.slice()[200000..], 0, 200000, 400000, &steps)
+    assert(holds(data.slice()[200000..], 0, 200000, Rules { least: LONG, window: 400000 }, steps.slice()) && steps.len < 5)
+}

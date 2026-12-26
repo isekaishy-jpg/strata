@@ -581,7 +581,7 @@ pub fn write_pdb(input: &PdbInput) -> Vec<u8> {
     let mut lines = Buf::default();
     publics.extend(input.joined.iter().map(|(name, at)| (cut(name).to_string(), 1, *at)));
     for f in &obj.fn_symbols {
-        let name = cut(&crate::comptime::interp::readable(&f.name)).to_string();
+        let name = cut(&crate::diag::readable(&f.name)).to_string();
         publics.push((name.clone(), 1, f.offset as u32));
         if f.lines.is_empty() && f.locals.is_empty() {
             continue;

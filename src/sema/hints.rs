@@ -110,7 +110,29 @@ fn takes_any(p: &TypedPattern) -> bool {
     }
 }
 
+/// `p` with each name in `values` a pattern for the value it is tested against.
+fn with_values(p: &TypedPattern, values: &[(String, TypedPattern)]) -> TypedPattern {
+    let one = |p: &TypedPattern| with_values(p, values);
+    let parts = |all: &[TypedPart]| all.iter().map(|part| TypedPart { pattern: one(&part.pattern), ..part.clone() }).collect();
+    match p {
+        TypedPattern::Bind(b) => values.iter().find(|v| v.0 == b.name).map_or_else(|| p.clone(), |v| v.1.clone()),
+        TypedPattern::Some(p) => TypedPattern::Some(Box::new(one(p))),
+        TypedPattern::Through(p) => TypedPattern::Through(Box::new(one(p))),
+        TypedPattern::Or(all) => TypedPattern::Or(all.iter().map(one).collect()),
+        TypedPattern::Variant { tag, parts: all } => TypedPattern::Variant { tag: *tag, parts: parts(all) },
+        TypedPattern::Parts(all) => TypedPattern::Parts(parts(all)),
+        TypedPattern::List(l) => TypedPattern::List(Box::new(TypedList { front: l.front.iter().map(one).collect(), back: l.back.iter().map(one).collect(), ..(**l).clone() })),
+        _ => p.clone(),
+    }
+}
+
 impl<'a> Sema<'a> {
+    /// The pattern of `e`, which `as_pattern` has a word for, against a value of type `ty`.
+    fn constant_of(&mut self, mod_id: ModuleId, e: &Expr, ty: &Ty, scopes: &mut Vec<HashMap<String, LocalVar>>) -> Option<TypedPattern> {
+        let at = pattern::PatternAt { mod_id, span: e.span, ret_ty: &Ty::Void, type_subst: &HashMap::default() };
+        self.constant_pattern(&at, e, ty, scopes).ok()
+    }
+
     /// Whether hints are wanted of the `match` or `if` at `span`, checked now: not in a generic function, where a value's
     /// type is one thing in one use and another in the next.
     fn hinting(&self, mod_id: ModuleId, span: Span, type_subst: &HashMap<String, Ty>) -> Option<&'a crate::lint::GroupUses> {
@@ -158,18 +180,18 @@ impl<'a> Sema<'a> {
     }
 
     /// The hints for one `match`, whose arms have all been checked.
-    pub(super) fn hint_match(&self, mod_id: ModuleId, span: Span, on: &Expr, ty: &Ty, arms: &[MatchArm], typed: Vec<&TypedPattern>, scopes: &[HashMap<String, LocalVar>], type_subst: &HashMap<String, Ty>) {
+    pub(super) fn hint_match(&mut self, mod_id: ModuleId, span: Span, on: &Expr, ty: &Ty, arms: &[MatchArm], typed: Vec<&TypedPattern>, scopes: &mut Vec<HashMap<String, LocalVar>>, type_subst: &HashMap<String, Ty>) {
         let arms: Vec<Arm> = arms.iter().map(|a| Arm { pattern: &a.pattern, guard: a.guard.as_ref(), span: a.span, block: Some(&a.body) }).collect();
         self.hint_arms(mod_id, span, on, ty, &arms, &typed, scopes, type_subst);
     }
 
     /// The same for a `match` that is a value.
-    pub(super) fn hint_match_value(&self, mod_id: ModuleId, span: Span, on: &Expr, ty: &Ty, arms: &[MatchExprArm], typed: Vec<&TypedPattern>, scopes: &[HashMap<String, LocalVar>], type_subst: &HashMap<String, Ty>) {
+    pub(super) fn hint_match_value(&mut self, mod_id: ModuleId, span: Span, on: &Expr, ty: &Ty, arms: &[MatchExprArm], typed: Vec<&TypedPattern>, scopes: &mut Vec<HashMap<String, LocalVar>>, type_subst: &HashMap<String, Ty>) {
         let arms: Vec<Arm> = arms.iter().map(|a| Arm { pattern: &a.pattern, guard: a.guard.as_ref(), span: a.span, block: None }).collect();
         self.hint_arms(mod_id, span, on, ty, &arms, &typed, scopes, type_subst);
     }
 
-    fn hint_arms(&self, mod_id: ModuleId, span: Span, on: &Expr, ty: &Ty, arms: &[Arm], typed: &[&TypedPattern], scopes: &[HashMap<String, LocalVar>], type_subst: &HashMap<String, Ty>) {
+    fn hint_arms(&mut self, mod_id: ModuleId, span: Span, on: &Expr, ty: &Ty, arms: &[Arm], typed: &[&TypedPattern], scopes: &mut Vec<HashMap<String, LocalVar>>, type_subst: &HashMap<String, Ty>) {
         let Some(lint) = self.hinting(mod_id, span, type_subst) else { return };
         if let [one, rest] = arms
             && one.guard.is_none()
@@ -204,6 +226,7 @@ impl<'a> Sema<'a> {
             let mut parts = Vec::new();
             all_of(test, &mut parts);
             let mut tests = Vec::new();
+            let mut values = Vec::new();
             for (k, part) in parts.iter().enumerate() {
                 let named = |e: &Expr| match &e.kind {
                     ExprKind::Ident(n) => bound.iter().find(|b| b.0 == n).copied(),
@@ -217,7 +240,9 @@ impl<'a> Sema<'a> {
                         let sides = named(left).map(|n| (n, left, right)).or_else(|| named(right).map(|n| (n, right, left)));
                         sides.and_then(|(at, name, value)| {
                             let ty = lint.type_at(name.span).filter(Self::matched_by_value)?;
-                            let value = self.as_pattern(mod_id, value, &ty, scopes)?;
+                            let of = value;
+                            let value = self.as_pattern(mod_id, of, &ty, scopes)?;
+                            values.push((at.0.to_string(), self.constant_of(mod_id, of, &ty, scopes)?));
                             Some(Tested { part: k, name: at.0.to_string(), at: at.1, short: at.2, value })
                         })
                     }
@@ -231,7 +256,17 @@ impl<'a> Sema<'a> {
                     None => {}
                 }
             }
-            if !tests.is_empty() {
+            for t in &tests {
+                if let Word::Text(flag) = &t.value && (flag == "true" || flag == "false") {
+                    values.push((t.name.clone(), TypedPattern::Bool(flag == "true")));
+                }
+            }
+            // Written so, the arm may be one that an arm above has already taken the values of, or be that
+            // to an arm below, which is an error.
+            let changed = with_values(typed[i], &values);
+            let guarded = |k: usize| if k == i { tests.len() < parts.len() } else { arms[k].guard.is_some() };
+            let rows: Vec<_> = (0..arms.len()).map(|k| (if k == i { &changed } else { typed[k] }, guarded(k), arms[k].span)).collect();
+            if !tests.is_empty() && self.check_cover(mod_id, ty, &rows, false, span).is_ok() {
                 lint.note(mod_id, Found::Tested { arm: arm.span, test: test.span, parts: parts.len(), tests, inner });
             }
         }
@@ -291,7 +326,7 @@ impl<'a> Sema<'a> {
 
     /// The hint for `if x == A { } else if x == B { } else { }`, a statement, each test of one thing
     /// with `==`.
-    pub(super) fn hint_chain(&self, mod_id: ModuleId, span: Span, cond: &Expr, then: &Block, rest: Option<&ElseBranch>, scopes: &[HashMap<String, LocalVar>], type_subst: &HashMap<String, Ty>) {
+    pub(super) fn hint_chain(&mut self, mod_id: ModuleId, span: Span, cond: &Expr, then: &Block, rest: Option<&ElseBranch>, scopes: &mut Vec<HashMap<String, LocalVar>>, type_subst: &HashMap<String, Ty>) {
         let mut links = vec![(cond, then.stmts.len() == 1)];
         let mut rest = rest;
         while let Some(ElseBranch::ElseIf(Stmt { kind: StmtKind::If { cond, then_block, else_branch }, .. })) = rest {
@@ -306,7 +341,7 @@ impl<'a> Sema<'a> {
     }
 
     /// The same for one that is a value.
-    pub(super) fn hint_chain_value(&self, mod_id: ModuleId, e: &Expr, scopes: &[HashMap<String, LocalVar>], type_subst: &HashMap<String, Ty>) {
+    pub(super) fn hint_chain_value(&mut self, mod_id: ModuleId, e: &Expr, scopes: &mut Vec<HashMap<String, LocalVar>>, type_subst: &HashMap<String, Ty>) {
         let one = |e: &Expr| !matches!(e.kind, ExprKind::Block { .. });
         let (mut links, mut rest) = (Vec::new(), e);
         while let ExprKind::IfExpr { cond, then_expr, else_expr } = &rest.kind {
@@ -318,7 +353,7 @@ impl<'a> Sema<'a> {
 
     /// `links` are the conditions, and whether what each leads to is one statement or value; `last` is
     /// that of the final `else`.
-    fn hint_links(&self, mod_id: ModuleId, span: Span, links: &[(&Expr, bool)], last: Option<bool>, scopes: &[HashMap<String, LocalVar>], type_subst: &HashMap<String, Ty>) {
+    fn hint_links(&mut self, mod_id: ModuleId, span: Span, links: &[(&Expr, bool)], last: Option<bool>, scopes: &mut Vec<HashMap<String, LocalVar>>, type_subst: &HashMap<String, Ty>) {
         let Some(lint) = self.hinting(mod_id, span, type_subst) else { return };
         if links.len() < 3 {
             return;
@@ -332,8 +367,9 @@ impl<'a> Sema<'a> {
             }
             let Some(ty) = lint.type_at(on.span).filter(|t| Self::matched_by_value(t) && *t.base() != Ty::Bool) else { continue };
             let mut out = Vec::new();
+            let mut arms = Vec::new();
             for &(cond, one) in links {
-                let (mut tests, mut words) = (Vec::new(), Vec::new());
+                let (mut tests, mut words, mut values) = (Vec::new(), Vec::new(), Vec::new());
                 any_of(cond, &mut tests);
                 for t in tests {
                     let ExprKind::Binary { op: BinaryOp::Eq, left, right, .. } = &t.kind else { continue 'on };
@@ -345,9 +381,18 @@ impl<'a> Sema<'a> {
                         continue 'on;
                     };
                     let Some(word) = self.as_pattern(mod_id, other, &ty, scopes) else { continue 'on };
+                    let Some(value) = self.constant_of(mod_id, other, &ty, scopes) else { continue 'on };
                     words.push(word);
+                    values.push(value);
                 }
+                arms.push(TypedPattern::Or(values));
                 out.push(Link { words, one });
+            }
+            // One value asked for twice, however it is written, is an arm that can never match: an error.
+            arms.push(TypedPattern::Wildcard);
+            let rows: Vec<_> = arms.iter().map(|p| (p, false, span)).collect();
+            if self.check_cover(mod_id, &ty, &rows, false, span).is_err() {
+                return;
             }
             lint.note(mod_id, Found::Chain { span, on: on.span, links: out, last });
             return;

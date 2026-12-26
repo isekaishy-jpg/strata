@@ -1,0 +1,375 @@
+//! A format of one's own: two functions, and it has what every format of this kit has.
+//!
+//! `pack` puts one block into fewer bytes and `unpack` gets it back. Around them this module writes a frame that says whose it
+//! is, cuts the data in blocks, keeps a block as it is where packing does not help, has a checksum over all, holds to limits,
+//! goes a part at a time, and packs with many threads. What to build the two of is in the modules beside this one; whether they
+//! are right, `kit.compress.base.prove` says.
+//!
+//!     type Runs = { }
+//!     fn Runs.pack(r: *Runs, data: []u8, from: i64, out: *vec.Vec[u8]) {
+//!         var p = runs.pack(data[from..], out.alloc)
+//!         out.extend(p.slice())
+//!         p.free()
+//!     }
+//!     fn Runs.unpack(r: *Runs, packed: []u8, out: []u8, from: i64) -> void ! format.Err {
+//!         return if try runs.unpack(packed, out[from..]) == packed.len { ok() } else { err(format.Err.Corrupt) }
+//!     }
+//!
+//!     var mine = Runs { }
+//!     var small = own.compress(&mine, data, own.Settings { name: "RUNS" }, alloc)
+//!     var back = try own.decompress(&mine, small.slice(), "RUNS", 64 << 20, alloc)
+//!
+//! `unpack` is given whatever a file has in it. It must not read or write outside of its slices, and must refuse what it cannot
+//! have written; a block that comes out wrong without a word is found by the checksum.
+
+use std.bits as word
+use std.hash
+use std.io
+use std.mem
+use std.vec
+use kit.compress.base.side
+use kit.compress.format
+
+/// The two functions. With many threads `pack` runs on several at once, so it changes nothing in what it belongs to, and
+/// takes its memory from `out.alloc`.
+up type Packer = interface {
+    /// Appends to `out` what `data[from..]` is packed. `data[..from]` came before it and will be there for `unpack` too.
+    fn pack(self, data: []u8, from: i64, out: *vec.Vec[u8])
+    /// Fills `out[from..]`, all of it, from what `pack` had appended. `out[..from]` is what came before.
+    fn unpack(self, packed: []u8, out: []u8, from: i64) -> void ! format.Err
+}
+
+up type Settings = {
+    /// Four bytes that every file of the format begins with, by which it is known from others.
+    name: str,
+    /// How long a block is: a power of two from 1 KB to 1 GB. A larger one packs better and is read in more memory.
+    block: i64 = 1 << 20,
+    /// How much of what came before a block it may refer to: 0, or a power of two up to 1 GB.
+    window: i64 = 0,
+    /// Packs the blocks side by side, to the same bytes.
+    many: ?format.Many = null,
+}
+
+// The frame: the name; 1, the version of the frame; the block's and the window's powers of two, 255 for no window; 1 if the
+// size of all follows in 8 bytes, or 0. Then the blocks: how long it is in 4 bytes, how long it is packed in 4 more, the
+// highest bit set if it is not packed, and its bytes. Then 4 bytes of 0, and 8 of xxHash64 over all. The lowest byte of a
+// number is first.
+let HEAD = 8
+let KEPT: u32 = 1 << 31
+
+fn power(x: i64) -> i64 { return 63 - word.clz(x as u64) }
+fn put32(out: *vec.Vec[u8], x: u32) { loop k in 0..4 { out.push((x >> (8 * k) as u32) as u8) } }
+fn put64(out: *vec.Vec[u8], x: u64) { loop k in 0..8 { out.push((x >> (8 * k)) as u8) } }
+fn get32(b: []u8) -> u32 { return (b.ptr as ^u32)[0] }
+fn get64(b: []u8) -> u64 { return (b.ptr as ^u64)[0] }
+
+fn head(out: *vec.Vec[u8], s: *Settings, size: ?i64) {
+    assert(s.name.len == 4)
+    assert(s.block >= 1 << 10 && s.block <= 1 << 30 && word.is_pow2(s.block))
+    assert(s.window == 0 || (s.window <= 1 << 30 && word.is_pow2(s.window)))
+    out.extend(^s.name[..])
+    out.push(1)
+    out.push(power(s.block) as u8)
+    out.push(if s.window == 0 { 255 } else { power(s.window) as u8 })
+    out.push(if size == null { 0 } else { 1 })
+    if size != null { put64(out, size as u64) }
+}
+
+// The block from `from` to `to` with its 8 bytes in front.
+fn one(p: Packer, data: []u8, from: i64, to: i64, window: i64, out: *vec.Vec[u8]) {
+    let at = out.len
+    put32(out, (to - from) as u32)
+    put32(out, 0)
+    let back = if from < window { from } else { window }
+    p.pack(data[from - back..to], back, out)
+    var n = (out.len - at - 8) as u32
+    if n as i64 >= to - from {
+        out.truncate(at + 8)
+        out.extend(data[from..to])
+        n = (to - from) as u32 | KEPT
+    }
+    (^out.ptr[at + 4] as ^u32)[0] = n
+}
+
+type Work = { p: Packer, data: []u8, s: *Settings }
+fn work(i: i64, out: *vec.Vec[u8], ctx: *u8) {
+    let w = ctx as *Work
+    let from = i * w.s.block
+    let to = if from + w.s.block < w.data.len { from + w.s.block } else { w.data.len }
+    one(w.p, w.data, from, to, w.s.window, out)
+}
+
+/// `data` in the frame. The same data and settings give the same bytes, with one thread or many.
+up fn compress(p: Packer, data: []u8, s: Settings, alloc: mem.Allocator) -> vec.Vec[u8] {
+    var out = vec.Vec.new[u8](alloc)
+    var how = s
+    head(&out, &how, data.len)
+    var w = Work { p, data, s: &how }
+    side.join(s.many, (data.len + s.block - 1) / s.block, work, &w as *u8, &out)
+    put32(&out, 0)
+    put64(&out, hash.xxhash64(data, 0))
+    return out
+}
+
+// What the head says.
+type Head = { block: i64, window: i64, size: ?i64, len: i64 }
+fn read_head(b: []u8, name: str) -> Head ! format.Err {
+    if b.len < HEAD { return err(format.Err.Truncated) }
+    if (b[0..4] as str) != name { return err(format.Err.NotThis) }
+    if b[4] != 1 { return err(format.Err.Unsupported) }
+    if b[5] < 10 || b[5] > 30 || (b[6] > 30 && b[6] != 255) || b[7] > 1 { return err(format.Err.Corrupt) }
+    var h = Head { block: 1 << b[5] as i64, window: if b[6] == 255 { 0 } else { 1 << b[6] as i64 }, size: null, len: HEAD }
+    if b[7] == 1 {
+        if b.len < HEAD + 8 { return err(format.Err.Truncated) }
+        let n = get64(b[HEAD..]) as i64
+        if n < 0 { return err(format.Err.Corrupt) }
+        h.size = n
+        h.len = HEAD + 8
+    }
+    return ok(h)
+}
+
+// A block into `out[from..]`, which is as long as it says it is.
+fn open(p: Packer, bytes: []u8, kept: bool, out: []u8, from: i64) -> void ! format.Err {
+    if kept {
+        if bytes.len != out.len - from { return err(format.Err.Corrupt) }
+        mem.copy_bytes(^out.ptr[from], bytes.ptr, bytes.len)
+        return ok()
+    }
+    return p.unpack(bytes, out, from)
+}
+
+/// Unpacks what `compress` or a `Writer` gave under this name, at most `most` bytes. Memory is taken block by block.
+up fn decompress(p: Packer, data: []u8, name: str, most: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    let h = try read_head(data, name)
+    let size = h.size
+    if size != null && size > most { return err(format.Err.TooLarge) }
+    var out = vec.Vec.new[u8](alloc)
+    errdefer out.free()
+    var at = h.len
+    loop {
+        if data.len - at < 4 { return err(format.Err.Truncated) }
+        let long = get32(data[at..]) as i64
+        if long == 0 { break }
+        if data.len - at < 8 { return err(format.Err.Truncated) }
+        let word = get32(data[at + 4..])
+        let n = (word & ~KEPT) as i64
+        at += 8
+        if long > h.block { return err(format.Err.Corrupt) }
+        if n > data.len - at { return err(format.Err.Truncated) }
+        if long > most - out.len { return err(format.Err.TooLarge) }
+        out.try_reserve(long) catch { return err(format.Err.NoMemory) }
+        let back = if out.len < h.window { out.len } else { h.window }
+        try open(p, data[at..at + n], (word & KEPT) != 0, out.ptr[out.len - back..out.len + long], back)
+        out.len += long
+        at += n
+    }
+    if data.len - at < 12 { return err(format.Err.Truncated) }
+    if data.len - at > 12 { return err(format.Err.Corrupt) }
+    if hash.xxhash64(out.slice(), 0) != get64(data[at + 4..]) { return err(format.Err.Mismatch) }
+    if size != null && size != out.len { return err(format.Err.Corrupt) }
+    return ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// A part at a time
+
+/// Packs what is written to it, an `io.Writer` to another. Holds the window and a block.
+up type Writer = {
+    p: Packer,
+    to: io.Writer,
+    s: Settings,
+    // What came before, as much as the window has, and the block that is being filled.
+    hold: vec.Vec[u8],
+    before: i64,
+    out: vec.Vec[u8],
+    sum: hash.XxHash64,
+    failed: bool,
+    done: bool,
+}
+
+/// Packs to `to`. `finish` has to be called at the end; `free` in any case. `Settings.many` is not used.
+up fn Writer.new(p: Packer, to: io.Writer, s: Settings, alloc: mem.Allocator) -> Writer {
+    var w = Writer {
+        p,
+        to,
+        s,
+        hold: vec.Vec.new[u8](alloc),
+        before: 0,
+        out: vec.Vec.new[u8](alloc),
+        sum: hash.XxHash64.new(0),
+        failed: false,
+        done: false,
+    }
+    head(&w.out, &w.s, null)
+    return w
+}
+fn Writer.send(w: *Writer) {
+    var at = 0
+    loop at < w.out.len && !w.failed {
+        let n = w.to.write_some(w.out.slice()[at..])
+        if n <= 0 { w.failed = true }
+        at += n
+    }
+    w.out.clear()
+}
+fn Writer.block(w: *Writer) {
+    if w.hold.len == w.before { return }
+    one(w.p, w.hold.slice(), w.before, w.hold.len, w.s.window, &w.out)
+    let keep = if w.hold.len < w.s.window { w.hold.len } else { w.s.window }
+    mem.move_bytes(w.hold.ptr, ^w.hold.ptr[w.hold.len - keep], keep)
+    w.hold.truncate(keep)
+    w.before = keep
+    w.send()
+}
+/// Takes all of `b`, and says how many bytes that was: 0 once writing to the other failed.
+up fn Writer.write_some(w: *Writer, b: []u8) -> i64 {
+    if w.failed || w.done { return 0 }
+    w.sum.update(b)
+    var at = 0
+    loop at < b.len {
+        let room = w.s.block - (w.hold.len - w.before)
+        let n = if b.len - at < room { b.len - at } else { room }
+        w.hold.extend(b[at..at + n])
+        at += n
+        if n == room { w.block() }
+    }
+    return if w.failed { 0 } else { b.len }
+}
+/// Sends on all there is so far, so that the other end can read it. Blocks that are not full pack less well.
+up fn Writer.flush(w: *Writer) {
+    w.block()
+    w.send()
+}
+/// Writes the end. `Failed` if anything did not arrive.
+up fn Writer.finish(w: *Writer) -> void ! format.Err {
+    if !w.done {
+        w.block()
+        put32(&w.out, 0)
+        put64(&w.out, w.sum.finish())
+        w.send()
+        w.done = true
+    }
+    return if w.failed { err(format.Err.Failed) } else { ok() }
+}
+/// Gives its memory back. Without `finish` before it, what was written is refused as `Truncated`.
+up fn Writer.free(w: *Writer) {
+    w.hold.free()
+    w.out.free()
+}
+
+/// What a `Reader` allows.
+up type Reading = {
+    /// How many bytes may come out in all.
+    most: i64 = 1 << 40,
+    /// How much memory the window and a block may take together.
+    memory: i64 = 64 << 20,
+}
+
+/// Unpacks as it is read, an `io.Reader` over another.
+up type Reader = {
+    p: Packer,
+    from: io.Reader,
+    h: Head,
+    left: i64,
+    // What came before and the block that is being given out, from `at` on.
+    hold: vec.Vec[u8],
+    at: i64,
+    packed: vec.Vec[u8],
+    sum: hash.XxHash64,
+    count: i64,
+    done: bool,
+    failed: ?format.Err,
+}
+
+// Exactly so many bytes.
+fn exactly(from: io.Reader, b: []u8) -> void ! format.Err {
+    var at = 0
+    loop at < b.len {
+        let n = from.read_some(b[at..]) catch { return err(format.Err.Failed) }
+        if n <= 0 { return err(format.Err.Truncated) }
+        at += n
+    }
+    return ok()
+}
+
+/// Reads the head of what is in `from`, which must be of this name. `TooLarge` if it takes more memory than `r` allows.
+up fn Reader.new(p: Packer, from: io.Reader, name: str, r: Reading, alloc: mem.Allocator) -> Reader ! format.Err {
+    var b: [HEAD + 8]u8 = [0; HEAD + 8]
+    try exactly(from, b[0..HEAD])
+    if b[7] == 1 { try exactly(from, b[HEAD..]) }
+    let h = try read_head(b[..], name)
+    if h.block + h.window > r.memory { return err(format.Err.TooLarge) }
+    let size = h.size
+    if size != null && size > r.most { return err(format.Err.TooLarge) }
+    return ok(Reader {
+        p,
+        from,
+        h,
+        left: r.most,
+        hold: vec.Vec.new[u8](alloc),
+        at: 0,
+        packed: vec.Vec.new[u8](alloc),
+        sum: hash.XxHash64.new(0),
+        count: 0,
+        done: false,
+        failed: null,
+    })
+}
+
+fn Reader.block(r: *Reader) -> void ! format.Err {
+    var b: [8]u8 = [0; 8]
+    try exactly(r.from, b[0..4])
+    let long = get32(b[..]) as i64
+    if long == 0 {
+        try exactly(r.from, b[..])
+        if get64(b[..]) != r.sum.finish() { return err(format.Err.Mismatch) }
+        let size = r.h.size
+        if size != null && size != r.count { return err(format.Err.Corrupt) }
+        r.done = true
+        return ok()
+    }
+    try exactly(r.from, b[4..])
+    let word = get32(b[4..])
+    let n = (word & ~KEPT) as i64
+    if long > r.h.block || n > r.h.block { return err(format.Err.Corrupt) }
+    if long > r.left { return err(format.Err.TooLarge) }
+    let keep = if r.hold.len < r.h.window { r.hold.len } else { r.h.window }
+    mem.move_bytes(r.hold.ptr, ^r.hold.ptr[r.hold.len - keep], keep)
+    r.hold.truncate(keep)
+    r.at = keep
+    r.hold.try_reserve(long) catch { return err(format.Err.NoMemory) }
+    r.packed.clear()
+    r.packed.try_reserve(n) catch { return err(format.Err.NoMemory) }
+    try exactly(r.from, r.packed.ptr[0..n])
+    try open(r.p, r.packed.ptr[0..n], (word & KEPT) != 0, r.hold.ptr[0..keep + long], keep)
+    r.hold.len = keep + long
+    r.sum.update(r.hold.ptr[keep..keep + long])
+    r.left -= long
+    r.count += long
+    return ok()
+}
+
+/// The next bytes, at most as many as `buf` has room for; 0 at the end, once the checksum was right. After a failure `why` has
+/// it.
+up fn Reader.read_some(r: *Reader, buf: []u8) -> i64 ! io.IoErr {
+    if buf.len == 0 { return ok(0) }
+    if r.failed != null { return err(io.IoErr.Failed) }
+    loop r.at == r.hold.len && !r.done {
+        r.block() catch |e| {
+            r.failed = e
+            return err(io.IoErr.Failed)
+        }
+    }
+    let n = if r.hold.len - r.at < buf.len { r.hold.len - r.at } else { buf.len }
+    mem.copy_bytes(buf.ptr, ^r.hold.ptr[r.at], n)
+    r.at += n
+    return ok(n)
+}
+/// Why reading failed, `null` if it did not.
+up fn Reader.why(r: *Reader) -> ?format.Err { return r.failed }
+/// Gives its memory back.
+up fn Reader.free(r: *Reader) {
+    r.hold.free()
+    r.packed.free()
+}

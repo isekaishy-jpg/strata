@@ -3,7 +3,6 @@
 //! environment; waiting with a time limit, killing, and capturing its output and errors apart.
 //! The older functions taking one command line (`spawn`, `run`, `capture`) pass it as it is.
 
-
 // RAILS' COPY, for its `native` check (REFERENCE.md §12; M327): built in place of `std.proc` when
 // rails runs a program for real. Every handle it opens is counted by `opened` and every one it
 // closes goes through `shut`, so closing one that is not open (closed before, or never opened)
@@ -18,9 +17,6 @@ use std.str
 use std.sync
 use std.utf8
 use std.vec
-test use std.str as s
-test use std.time
-test use std.testing
 
 // The command line goes to Windows as UTF-16, as paths do in std.fs: Strata text is UTF-8.
 // STARTUPINFOW has the same 104-byte layout as STARTUPINFOA.
@@ -36,6 +32,7 @@ extern "kernel32.dll" fn CreateProcessW(
     startup_info: ?*u8,
     proc_info: ?*u8,
 ) -> i32
+extern "kernel32.dll" fn GetFullPathNameW(name: ?^u16, length: u32, buffer: ?^u16, file_part: ?*u8) -> u32
 extern "kernel32.dll" fn WaitForSingleObject(handle: ?*u8, ms: u32) -> u32
 extern "kernel32.dll" fn GetExitCodeProcess(handle: ?*u8, exit_code: ?*u32) -> i32
 extern "kernel32.dll" fn CloseHandle(handle: ?*u8) -> i32
@@ -107,7 +104,8 @@ up type ProcErr =
     | WaitFailed
     | PipeFailed
     // No program, a program name holding a quote, or text Windows cannot be given: a NUL in an
-    // argument, the directory or an environment entry, or bytes that are not UTF-8.
+    // argument, the directory or an environment entry, or bytes that are not UTF-8. For a batch file
+    // also an argument its interpreter would read as more than text: see `command_line`.
     | BadCommand
     | KillFailed
 
@@ -153,15 +151,14 @@ up type Command = {
     stderr: Stdio = Stdio.Inherit,
 }
 
-// Every handle this module opens is counted by `opened`, and every one it closes is closed by
-// `shut`: rails' copy checks them there (REFERENCE.md §12), and differs from this file only there.
 extern "kernel32.dll" fn GetLastError() -> u32
 
+// Every handle this module opens is counted by `opened`, and every one it closes is closed by
+// `shut`: rails' copy checks them there (REFERENCE.md §12), and differs from this file only there.
 fn opened(n: i64) {
     mem.rails_open(n)
 }
 
-// Rails native: close `h`, stopping the program if it was not open.
 fn shut(h: ?*u8) -> i32 {
     let r = CloseHandle(h)
     if r != 0 {
@@ -208,6 +205,72 @@ fn put_backslashes(dst: ?^u8, n: i64, count: i64) -> i64 {
         k = put(dst, k, '\\')
     }
     return k
+}
+
+// Whether a name, `len` units of `w`, ends as a batch file's does, in any case, what Windows may drop
+// from a name's end left out: spaces and dots, and slashes before those.
+fn ends_as_batch(w: ^u16, len: i64) -> bool {
+    var n = len
+    loop n > 0 && (w[n - 1] == ' ' || w[n - 1] == '.' || w[n - 1] == '\\' || w[n - 1] == '/') {
+        n -= 1
+    }
+    if n < 4 {
+        return false
+    }
+    var bat = true
+    var cmd = true
+    loop i in 0..4 {
+        // A letter as a small one; a dot stays what it is.
+        let c = w[n - 4 + i] | 0x20
+        bat = bat && c == ".bat"[i] as u16
+        cmd = cmd && c == ".cmd"[i] as u16
+    }
+    return bat || cmd
+}
+
+// Whether `name` is a batch file's, which Windows starts through `cmd.exe`. It goes by the ending of
+// the file the name comes to, which need not be that of the name: `a.bat/b/..` is `a.bat`, as
+// `a.bat/.` is (BUG 764).
+fn is_batch(name: str) -> bool {
+    let w = utf8.wide_temp(name)
+    if w == null {
+        return false
+    }
+    defer mem.free_temp(w as ?^u8)
+    var len: i64 = 0
+    loop w[len] != 0 {
+        len += 1
+    }
+    if ends_as_batch(w, len) {
+        return true
+    }
+    // Spaces after the name go before the rest is made out.
+    loop len > 0 && w[len - 1] == ' ' {
+        len -= 1
+        w[len] = 0
+    }
+    let need = GetFullPathNameW(w, 0, null, null) as i64
+    let full = mem.alloc_temp((need + 1) * 2) as ^u16
+    defer mem.free_temp(full as ?^u8)
+    let got = GetFullPathNameW(w, need as u32, full, null) as i64
+    return got < need && ends_as_batch(full, got)
+}
+
+// The command line for a batch file, as `quote_into`. `cmd.exe` knows no escapes: a quote opens or
+// closes, and between two nothing but `%` means anything, so each argument stands between two.
+fn quote_for_batch(args: []str, dst: ?^u8) -> i64 {
+    var n: i64 = 0
+    loop k in 0..args.len {
+        if k > 0 {
+            n = put(dst, n, ' ')
+        }
+        n = put(dst, n, '"')
+        loop i in 0..args[k].len {
+            n = put(dst, n, args[k][i])
+        }
+        n = put(dst, n, '"')
+    }
+    return n
 }
 
 // The command line for `args`, written to `dst` unless that is null; its length. The inverse of
@@ -270,7 +333,10 @@ fn has_nul(t: str) -> bool {
 /// `args` as one Windows command line, from `alloc`, each quoted so that the program's
 /// `env.args` (or a C program's `argv`) reads it back whole, a space, tab, quote or backslash
 /// in it kept, and an empty one kept as empty. Null when there is no program, when its name
-/// holds a quote (a name has no escapes), or when any argument holds a NUL.
+/// holds a quote (a name has no escapes), or when any argument holds a NUL. A batch file, `.bat` or
+/// `.cmd`, is run by `cmd.exe`, which reads a line by rules of its own: every argument is quoted for
+/// it, and one that holds a quote, a `%` or a line's end, which it cannot be kept from acting on,
+/// gives null, as does a `%` in the file's own name: it would run another file.
 up fn command_line(args: []str, alloc: mem.Allocator) -> ?str {
     if args.len == 0 {
         return null
@@ -285,9 +351,20 @@ up fn command_line(args: []str, alloc: mem.Allocator) -> ?str {
             return null
         }
     }
-    let n = quote_into(args, null)
+    let batch = is_batch(args[0])
+    if batch {
+        loop k in 0..args.len {
+            loop i in 0..args[k].len {
+                match args[k][i] {
+                    '"' | '%' | '\n' | '\r' => return null
+                    _ => {}
+                }
+            }
+        }
+    }
+    let n = if batch { quote_for_batch(args, null) } else { quote_into(args, null) }
     let buf = mem.alloc_bytes(alloc, n + 1)
-    let _ = quote_into(args, buf)
+    let _ = if batch { quote_for_batch(args, buf) } else { quote_into(args, buf) }
     buf[n] = 0
     return buf[0..n] as str
 }
@@ -556,6 +633,17 @@ fn launch(line: ^u16, dir: ?^u16, env: ?^u16, how: [3]Stdio) -> Child ! ProcErr 
     return ok(child)
 }
 
+// The program's name at the start of the command line `cmd`, a quoted one without its quotes.
+fn program_of(cmd: str) -> str {
+    let quoted = cmd.len > 0 && cmd[0] == '"'
+    let from: i64 = if quoted { 1 } else { 0 }
+    var i = from
+    loop i < cmd.len && (if quoted { cmd[i] != '"' } else { cmd[i] != ' ' && cmd[i] != '\t' }) {
+        i += 1
+    }
+    return cmd[from..i]
+}
+
 /// Start `c`, its streams as it says: a `Pipe` is written with `write_input` and read with
 /// `read_output` and `read_errors`. Wait for it with `wait` or `wait_for`, which give its handles
 /// back.
@@ -566,6 +654,8 @@ up fn Command.spawn(c: *Command) -> Child ! ProcErr {
     if text == null {
         return err(ProcErr.BadCommand)
     }
+    // A test that starts a program depends on it (BUG 744).
+    mem.note_test_module(c.args[0], ".exe")
     let line = wide(text, &scratch)
     if line == null {
         return err(ProcErr.BadCommand)
@@ -599,6 +689,7 @@ up fn spawn(cmd: str) -> Child ! ProcErr {
         return err(ProcErr.SpawnFailed)
     }
     defer mem.free_temp(buf as ?^u8)
+    mem.note_test_module(program_of(cmd), ".exe")
     var how: [3]Stdio = [Stdio.Inherit, Stdio.Inherit, Stdio.Inherit]
     return launch(buf, null, null, how)
 }
@@ -796,9 +887,9 @@ fn feed(f: *Feed) -> u32 {
 }
 
 // A child killed, with what it started, when they run past the limit. The limit is on what
-// `capture` waits for, which is `over`: the child's output and errors read to their ends and
-// its input written. The child ending is not that (BUG 315): a process it started may hold the
-// pipes for as long as it likes.
+// `capture` waits for, which is `over`: the child's output and errors read to their ends, its
+// input written, and the child ended. None is the others: a process it started may hold the
+// pipes for as long as it likes (BUG 315), and a child may close its own and go on (BUG 742).
 type Watch = {
     child: *Child,
     ms: i64,
@@ -843,6 +934,7 @@ up fn Command.capture(c: *Command, input: []u8, limit_ms: i64, arena: mem.Alloca
     te.join()
     tf.join()
     if limit_ms > 0 {
+        let _ = WaitForSingleObject(child.h_process, INFINITE)
         w.over.set()
         tw.join()
     }
@@ -866,6 +958,7 @@ up fn capture(cmd: str, arena: mem.Allocator) -> Output ! ProcErr {
         return err(ProcErr.SpawnFailed)
     }
     defer mem.free_temp(buf as ?^u8)
+    mem.note_test_module(program_of(cmd), ".exe")
     var how: [3]Stdio = [Stdio.Inherit, Stdio.Pipe, Stdio.Inherit]
     var child = try launch(buf, null, null, how)
     let out = read_into(&child.stdout, arena)
@@ -874,167 +967,4 @@ up fn capture(cmd: str, arena: mem.Allocator) -> Output ! ProcErr {
         exit_code: code,
         stdout: out,
     })
-}
-
-// =================================================================================
-// Tests
-// =================================================================================
-
-test "proc spawn and exit code" {
-    let rc = run("cmd.exe /c exit 7") catch -1
-    testing.outln_i64(rc)
-    assert(testing.printed() == "7\n")
-}
-
-// The error `r` ended with, or null when it succeeded.
-test fn error_of[T](r: void ! T) -> ?T {
-    r catch |e| { return e }
-    return null
-}
-
-test fn run_cap(arena: *mem.Arena) -> void ! ProcErr {
-    let out = try capture("cmd.exe /c echo hello_from_pipe", arena)
-    assert(out.exit_code == 0)
-    let trimmed = s.trim(out.stdout)
-    assert(trimmed == "hello_from_pipe")
-    testing.outln(trimmed)
-    return ok()
-}
-
-test "proc capture stdout pipe" {
-    var arena = mem.Arena.pages(8192)
-    defer arena.destroy()
-    assert(error_of(run_cap(&arena)) == null)
-    assert(testing.printed() == "hello_from_pipe\n")
-}
-
-test "a command line keeps every argument whole" {
-    var arena = mem.Arena.new(&mem.heap)
-    defer arena.destroy()
-    // A backslash stands for itself unless a quote follows it: in a quoted argument the closing
-    // quote does, so a trailing one is doubled there and not where nothing is quoted.
-    var args: [8]str = ["C:\\Program Files\\x.exe", "plain", "a b", "", "say \"hi\"", "end\\", "end \\", "mid\\\"q"]
-    let line = command_line(args[0..8], &arena)
-    assert(line != null)
-    let want = "\"C:\\Program Files\\x.exe\" plain \"a b\" \"\" \"say \\\"hi\\\"\" end\\ \"end \\\\\" \"mid\\\\\\\"q\""
-    assert(line == want)
-    var none: [1]str = ["a\"b"]
-    assert(command_line(args[0..0], &arena) == null && command_line(none[0..1], &arena) == null)
-}
-
-test fn capture_of(c: *Command, input: str, ms: i64, arena: *mem.Arena) -> Output {
-    return c.capture(input, ms, arena) catch { Output { exit_code: -1, stdout: "" } }
-}
-
-test "a command's output, errors and input apart" {
-    var arena = mem.Arena.new(&mem.heap)
-    defer arena.destroy()
-    var a: [3]str = ["cmd.exe", "/c", "echo out& echo err 1>&2& exit 5"]
-    var c = Command { args: a[0..3] }
-    let o = capture_of(&c, "", 0, &arena)
-    assert(o.exit_code == 5 && !o.timed_out)
-    assert(s.trim(o.stdout) == "out" && s.trim(o.stderr) == "err")
-    var f: [2]str = ["findstr.exe", "x"]
-    var fc = Command { args: f[0..2] }
-    let found = capture_of(&fc, "ax\r\nb\r\ncx\r\n", 0, &arena)
-    assert(found.exit_code == 0 && found.stdout as str == "ax\r\ncx\r\n")
-}
-
-test "a command's directory and environment" {
-    var arena = mem.Arena.new(&mem.heap)
-    defer arena.destroy()
-    var a: [3]str = ["cmd.exe", "/c", "cd"]
-    var c = Command { args: a[0..3], dir: "C:\\Windows" }
-    assert(s.trim(capture_of(&c, "", 0, &arena).stdout) == "C:\\Windows")
-    var e: [3]str = ["cmd.exe", "/c", "echo [%STRATA_PROC_TEST%]"]
-    var set: [1]str = ["STRATA_PROC_TEST=hello there"]
-    var ec = Command { args: e[0..3], env: set[0..1] }
-    assert(s.trim(capture_of(&ec, "", 0, &arena).stdout) == "[hello there]")
-    // Set, then taken away: the later change wins, and cmd leaves the name as it is.
-    var gone: [2]str = ["STRATA_PROC_TEST=1", "STRATA_PROC_TEST"]
-    ec.env = gone[0..2]
-    assert(s.trim(capture_of(&ec, "", 0, &arena).stdout) == "[%STRATA_PROC_TEST%]")
-}
-
-test "a child past its limit is killed, with what it started" {
-    var arena = mem.Arena.new(&mem.heap)
-    defer arena.destroy()
-    // cmd starts ping, which would hold the output open for 30 seconds if it were left running.
-    var a: [3]str = ["cmd.exe", "/c", "echo started& ping -n 30 127.0.0.1 >nul"]
-    var c = Command { args: a[0..3] }
-    let o = capture_of(&c, "", 300, &arena)
-    assert(o.timed_out && o.exit_code == 1 && s.trim(o.stdout) == "started")
-    c.stdout = Stdio.Discard
-    var child = c.spawn() catch { return }
-    let early = child.wait_for(50) catch { -2 }
-    assert(early == null)
-    child.kill() catch { assert(false) }
-    let code = child.wait() catch { -1 }
-    assert(code == 1)
-}
-
-test "a command that cannot be given to Windows is refused" {
-    var one: [1]str = ["cmd.exe"]
-    var c = Command { args: one[0..0] }
-    var refused = false
-    let _ = c.run() catch |e| {
-        refused = e == ProcErr.BadCommand
-        0
-    }
-    assert(refused)
-    var a: [2]str = ["cmd.exe", "a\x00b"]
-    c.args = a[0..2]
-    refused = false
-    let _ = c.run() catch |e| {
-        refused = e == ProcErr.BadCommand
-        0
-    }
-    assert(refused)
-}
-
-test "bug316 a child is given its streams and no other handle" {
-    // An inheritable pipe end, as a thread starting a child of its own holds one for a moment.
-    var sa: [3]u64 = [24, 0, 1]
-    var r: ?*u8 = null
-    var w: ?*u8 = null
-    assert(CreatePipe(&r, &w, (&sa[0]) as *u8, 0) != 0)
-    opened(2)
-    let _ = SetHandleInformation(r, HANDLE_FLAG_INHERIT, 0)
-    // A child that lives three seconds, were it left to.
-    var a: [3]str = ["cmd.exe", "/c", "ping -n 4 127.0.0.1 >nul"]
-    var c = Command { args: a[0..3], stdin: Stdio.Discard, stdout: Stdio.Discard, stderr: Stdio.Discard }
-    var child = c.spawn() catch { return }
-    // With this side's end closed the pipe is at its end, unless the child holds the end too.
-    let _ = shut(w)
-    let from = time.now_ns()
-    var byte: [1]u8 = [0]
-    var got: u32 = 0
-    let _ = ReadFile(r, ^byte[0], 1, &got, null)
-    let waited_ms = (time.now_ns() - from) / 1000000
-    let _ = shut(r)
-    child.kill() catch { assert(false) }
-    let _ = child.wait() catch { -1 }
-    assert(got == 0)
-    assert(waited_ms < 1000)
-}
-
-test "bug315 the limit holds for a process the child leaves running" {
-    var arena = mem.Arena.new(&mem.heap)
-    defer arena.destroy()
-    // cmd ends at once; the ping it started holds the output for seven seconds more.
-    var a: [3]str = ["cmd.exe", "/c", "echo started& start /b ping -n 8 127.0.0.1 >nul"]
-    var c = Command { args: a[0..3] }
-    let from = time.now_ns()
-    let o = capture_of(&c, "", 1000, &arena)
-    let ms = (time.now_ns() - from) / 1000000
-    assert(o.timed_out)
-    assert(s.trim(o.stdout) == "started")
-    assert(ms >= 900 && ms < 4000)
-    // One that is over before its limit is not killed, and is not waited on.
-    var quick: [3]str = ["cmd.exe", "/c", "echo hi"]
-    c.args = quick[0..3]
-    let from2 = time.now_ns()
-    let q = capture_of(&c, "", 5000, &arena)
-    assert(!q.timed_out && q.exit_code == 0 && s.trim(q.stdout) == "hi")
-    assert((time.now_ns() - from2) / 1000000 < 3000)
 }

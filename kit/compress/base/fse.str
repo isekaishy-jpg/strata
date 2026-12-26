@@ -1,0 +1,369 @@
+//! Finite state entropy, the coder that Zstandard and LZFSE have for symbols whose odds are known: as small as arithmetic
+//! coding, by one look into a table for each symbol. `huffman` is simpler and gives whole bits to each; where one symbol comes
+//! far more often than all others together, this gives it a fraction of one.
+//!
+//!     // Writing: from the last symbol to the first.
+//!     let bits = fse.width(total, symbols, 9)
+//!     fse.odds(often[..], bits, counts[..])                  // shares of 2^bits, which `write_odds` tells the reader
+//!     var c = fse.Coder[9, 256] { }
+//!     c.make(counts[..], bits)
+//!     var s = c.first(last)
+//!     loop ... { s = c.put(&w, s, symbol)   w.flush() }
+//!     w.put(s - size, bits)
+//!     // Reading, with a bits.Back: from the first to the last.
+//!     fse.table(counts[..], bits, t[..])
+//!     var x = t[z.take(bits)]
+//!     loop ... { fse.symbol(x)   x = t[fse.next(x) + z.take(fse.more(x))] }
+
+use std.bits as word
+use std.mem
+use kit.compress.base.bits as bit
+use kit.compress.format
+
+/// The widest a table can be, and the most symbols.
+up let MOST_BITS: i64 = 12
+up let MOST: i64 = 256
+
+fn high(x: i64) -> i64 { return 63 - word.clz(x as u64) as i64 }
+
+// Which symbol each state has. Those that come less than once in the table (-1) are at its end, the others spread over the
+// rest.
+fn spread(counts: []i16, bits: i64, to: ^u8) -> bool {
+    let size = 1 << bits
+    var top = size
+    var all = 0
+    loop s, n in counts {
+        all += if n < 0 { 1 } else { n as i64 }
+        if n < 0 && top > 0 {
+            top -= 1
+            to[top] = s as u8
+        }
+    }
+    if all != size { return false }
+    let step = (size >> 1) + (size >> 3) + 3
+    var at = 0
+    loop s, n in counts {
+        loop _ in 0..n as i64 {
+            to[at] = s as u8
+            at = (at + step) & (size - 1)
+            loop at >= top && top > 0 { at = (at + step) & (size - 1) }
+        }
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Reading
+
+/// An entry of a table to read with: its symbol, how many bits come next, and what is added to them to get to the next entry.
+up fn symbol(e: u32) -> i64 { return (e >> 16 & 255) as i64 }
+up fn more(e: u32) -> u64 { return (e >> 24) as u64 }
+up fn next(e: u32) -> i64 { return (e & 0xffff) as i64 }
+
+/// The table for symbols that come so often, together 2^`bits` times, where -1 is less than once. `false` if they do not add
+/// up, or `out` is too small.
+up fn table(counts: []i16, bits: i64, out: []u32) -> bool {
+    let size = 1 << bits
+    if bits > MOST_BITS || counts.len > MOST || out.len < size { return false }
+    var symbols: [1 << MOST_BITS]u8 = [0; 1 << MOST_BITS]
+    if !spread(counts, bits, ^symbols[0]) { return false }
+    var seen: [MOST]i64 = [0; MOST]
+    loop s, n in counts { seen[s] = if n < 0 { 1 } else { n as i64 } }
+    loop i in 0..size {
+        let s = symbols[i] as i64
+        let n = seen[s]
+        seen[s] += 1
+        let k = bits - high(n)
+        out[i] = ((n << k) - size) as u32 | (s as u32) << 16 | (k as u32) << 24
+    }
+    return true
+}
+
+/// What `read_odds` found: how many symbols, the width, and how many bytes it took.
+up type Odds = { symbols: i64, bits: i64, used: i64 }
+
+/// Reads what `write_odds` wrote into `counts`, which says how many symbols there can be. `Corrupt` if it is wider than `most`.
+up fn read_odds(data: []u8, most: i64, counts: []i16) -> Odds ! format.Err {
+    if data.len < 1 { return err(format.Err.Corrupt) }
+    let bits = 5 + (data[0] & 15) as i64
+    if bits > most { return err(format.Err.Corrupt) }
+    var z = bit.Low.new(data)
+    z.fill_checked()
+    let _ = z.take(4)
+    var left = 1 << bits
+    var s = 0
+    loop left > 0 {
+        z.fill_checked()
+        if s >= counts.len { return err(format.Err.Corrupt) }
+        // As many bits as the largest there can still be needs; the smaller numbers take one less.
+        let n = high(left + 1) + 1
+        let few = (1 << n) - 2 - left
+        var v = z.look((n - 1) as u64) as i64
+        if v < few {
+            z.drop((n - 1) as u64)
+        } else {
+            v = z.take(n as u64) as i64
+            if v >= 1 << (n - 1) { v -= few }
+        }
+        counts[s] = (v - 1) as i16
+        s += 1
+        left -= if v == 0 { 1 } else { v - 1 }
+        if v == 1 {
+            // How many more there are that never come, three at a time.
+            loop {
+                z.fill_checked()
+                let k = z.take(2) as i64
+                loop _ in 0..k {
+                    if s >= counts.len { return err(format.Err.Corrupt) }
+                    counts[s] = 0
+                    s += 1
+                }
+                if k < 3 { break }
+            }
+        }
+    }
+    if left < 0 || z.is_over() { return err(format.Err.Corrupt) }
+    z.align()
+    return ok(Odds { symbols: s, bits, used: data.len - z.rest().len })
+}
+
+// ---------------------------------------------------------------------------
+// Writing
+
+/// How wide a table should be for `total` symbols of `symbols` kinds, `most` at most: a narrow one costs less to tell the
+/// reader.
+up fn width(total: i64, symbols: i64, most: i64) -> i64 {
+    var n = if total > 1 { high(total - 1) - 2 } else { 5 }
+    let least = if total > 0 && high(total) + 1 < high(symbols) + 2 { high(total) + 1 } else { high(symbols) + 2 }
+    if n < least { n = least }
+    if n > most { n = most }
+    return if n < 5 { 5 } else { n }
+}
+
+/// Brings counts to shares of 2^`bits`: each that comes at all gets one, or -1 if it comes less than once. `false` if there are
+/// more kinds than places, or fewer than two, for which there is nothing to code.
+up fn odds(often: []u32, bits: i64, out: []i16) -> bool {
+    let size = 1 << bits
+    var total = 0
+    var kinds = 0
+    loop n in often {
+        total += n as i64
+        if n > 0 { kinds += 1 }
+    }
+    if kinds < 2 || kinds > size { return false }
+    var left = size
+    loop s, n in often {
+        var share = n as i64 * size / total
+        if n > 0 && share == 0 { share = 1 }
+        out[s] = share as i16
+        left -= share
+    }
+    // What is left goes one by one to where it saves most, and what is too much is taken from where it costs least. One more of
+    // p for a symbol that comes n times saves some n / (p + 1/2).
+    loop left != 0 {
+        var best = -1
+        loop s, n in often {
+            if n == 0 || (left < 0 && out[s] == 1) { continue }
+            if best < 0 {
+                best = s
+                continue
+            }
+            let turn = if left > 0 { 1 } else { -1 }
+            let mine = n as i64 * (2 * out[best] as i64 + turn)
+            let its = often[best] as i64 * (2 * out[s] as i64 + turn)
+            if (left > 0 && mine > its) || (left < 0 && mine < its) { best = s }
+        }
+        out[best] += if left > 0 { 1 } else { -1 }
+        left += if left > 0 { -1 } else { 1 }
+    }
+    loop s, n in often { if n > 0 && n as i64 * size <= total && out[s] == 1 { out[s] = -1 } }
+    return true
+}
+
+/// Writes the shares for `read_odds`, and says how many bytes that is: at most 2 for each symbol, and 8. There has to be room
+/// for 8 more.
+up fn write_odds(counts: []i16, bits: i64, to: ^u8) -> i64 {
+    var w = bit.LowOut { at: to }
+    w.put((bits - 5) as u64, 4)
+    var left = (1 << bits) + 1
+    var s = 0
+    loop left > 1 {
+        let n = high(left) + 1
+        let few = (1 << n) - 1 - left
+        let count = counts[s] as i64
+        s += 1
+        var v = count + 1
+        if v >= 1 << (n - 1) { v += few }
+        w.put(v as u64, (if v < few { n - 1 } else { n }) as u64)
+        w.flush()
+        left -= if count < 0 { 1 } else { count }
+        if count == 0 {
+            var k = 0
+            loop counts[s + k] == 0 { k += 1 }
+            s += k
+            loop k >= 3 {
+                w.put(3, 2)
+                w.flush()
+                k -= 3
+            }
+            w.put(k as u64, 2)
+            w.flush()
+        }
+    }
+    return w.finish(to)
+}
+
+/// Writes symbols, from the last one to the first: up to `SYMBOLS` of them, with a table of up to 2^`BITS`.
+up type Coder[BITS: i64, SYMBOLS: i64] = {
+    // The states of each symbol one after another; what added to the state gives in its upper half how many bits go out, and
+    // where the symbol's states begin.
+    states: [1 << BITS]u16 = [0; 1 << BITS],
+    out: [SYMBOLS]u32 = [0; SYMBOLS],
+    from: [SYMBOLS]i32 = [0; SYMBOLS],
+    /// The width it was made with.
+    bits: i64 = 0,
+}
+
+// What a symbol with this share adds to the state.
+fn out_of(share: i64, bits: i64) -> u32 {
+    let k = if share < 0 { 1 } else { share }
+    // One that never comes costs a bit more than all, for whoever asks what it would.
+    let wide = if k < 2 { bits + 1 - k } else { bits - high(k - 1) }
+    return ((wide << 16) - (if k < 2 { 1 << bits } else { k << wide })) as u32
+}
+// What a symbol costs, in 256ths of a bit, from that.
+fn cost_of(out: u32, bits: i64) -> i64 {
+    // Some of its states write one bit less.
+    let least = (out >> 16) as i64
+    let edge = (least + 1) << 16
+    let size = 1 << bits
+    let over = edge - (out as i64 + size)
+    return (least + 1) * 256 - over * 256 / size
+}
+/// What a symbol with this share costs in a table that is `bits` wide, in 256ths of a bit, for whoever has made no coder yet.
+up fn price(share: i64, bits: i64) -> i64 { return cost_of(out_of(share, bits), bits) }
+
+/// From the shares that `odds` gave. `false` if they do not add up.
+up fn Coder.make[BITS: i64, SYMBOLS: i64](c: *Coder[BITS, SYMBOLS], counts: []i16, bits: i64) -> bool {
+    let size = 1 << bits
+    if bits > BITS || counts.len > SYMBOLS { return false }
+    var symbols: [1 << BITS]u8 = [0; 1 << BITS]
+    if !spread(counts, bits, ^symbols[0]) { return false }
+    c.bits = bits
+    var at: [SYMBOLS]i64 = [0; SYMBOLS]
+    var all = 0
+    loop s, n in counts {
+        at[s] = all
+        let k = if n < 0 { 1 } else { n as i64 }
+        c.out[s] = out_of(k, bits)
+        c.from[s] = (all - k) as i32
+        all += k
+    }
+    loop i in 0..size {
+        let s = symbols[i] as i64
+        c.states[at[s]] = (size + i) as u16
+        at[s] += 1
+    }
+    return true
+}
+/// The state that the last symbol begins with; nothing is written for it.
+up fn Coder.first[BITS: i64, SYMBOLS: i64](c: *Coder[BITS, SYMBOLS], s: i64) -> u64 {
+    let k = (c.out[s] + (1 << 15)) >> 16
+    let state = (k << 16) - c.out[s]
+    return c.states[(state >> k) as i64 + c.from[s] as i64] as u64
+}
+/// Writes the symbol before the one that `state` came from, at most `bits` bits, and gives the next state. `flush` is the
+/// caller's.
+up fn Coder.put[BITS: i64, SYMBOLS: i64](c: *Coder[BITS, SYMBOLS], w: *bit.LowOut, state: u64, s: i64) -> u64 {
+    let k = (state + c.out[s] as u64) >> 16
+    w.put(state & ((1 as u64 << k) - 1), k)
+    return c.states[(state >> k) as i64 + c.from[s] as i64] as u64
+}
+/// What a symbol costs, in 256ths of a bit.
+up fn Coder.price[BITS: i64, SYMBOLS: i64](c: *Coder[BITS, SYMBOLS], s: i64) -> i64 { return cost_of(c.out[s], c.bits) }
+
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use kit.compress.base.prove
+
+test fn bits_back(data: []u8) -> bit.Back ! format.Err {
+    var z = bit.Back.new(data)
+    z.fill_checked()
+    let _ = z.take(word.clz(data[data.len - 1] as u64) as u64 - 56 + 1)
+    return ok(z)
+}
+
+test "shares and symbols come back, for every kind of data and width" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    let n = 6000
+    let room = mem.alloc_bytes(&arena, 4 * n + 1000)
+    loop k, some in prove.samples(n, &arena)[..] {
+        loop bits in 5..13 {
+            loop len in [2, 3, 50, n][..] {
+                let data = some.data[0..len]
+                var often: [256]u32 = [0; 256]
+                loop b in data { often[b] += 1 }
+                var counts: [256]i16 = [0; 256]
+                if !odds(often[..], bits, counts[..]) { continue }
+                var last = 255
+                loop counts[last] == 0 { last -= 1 }
+                let head = write_odds(counts[0..last + 1], bits, room)
+                assert(head <= 2 * last + 10)
+                var back: [256]i16 = [0; 256]
+                let told = try read_odds(room[0..head], 12, back[..])
+                assert(told.symbols == last + 1 && told.bits == bits && told.used == head)
+                loop s in 0..last + 1 { assert(back[s] == counts[s]) }
+                var c = Coder[12, 256] { }
+                assert(c.make(counts[0..last + 1], bits))
+                var w = bit.LowOut { at: ^room[head] }
+                var s = c.first(data[len - 1] as i64)
+                var i = len - 1
+                loop i > 0 {
+                    i -= 1
+                    s = c.put(&w, s, data[i] as i64)
+                    w.flush()
+                }
+                w.put(s - (1 as u64 << bits as u64), bits as u64)
+                // A one that marks the end.
+                w.put(1, 1)
+                let long = w.finish(^room[head])
+                var t: [4096]u32 = [0; 4096]
+                assert(table(back[0..told.symbols], bits, t[..]))
+                var z = try bits_back(room[head..head + long])
+                var x = t[z.take(bits as u64) as i64]
+                loop j in 0..len {
+                    assert(symbol(x) == data[j] as i64)
+                    if j == len - 1 { break }
+                    z.fill_checked()
+                    x = t[next(x) + z.take(more(x)) as i64]
+                }
+                assert(z.left() == 0)
+            }
+        }
+    }
+}
+test "damaged shares are refused or add up" {
+    let good: [9]i16 = [20, -1, 0, 0, 0, 0, 5, 6, 0]
+    var b: [32]u8 = [0; 32]
+    let n = write_odds(good[0..8], 5, ^b[0])
+    loop i in 0..n {
+        loop x in 1..256 {
+            b[i] ^= x as u8
+            var counts: [32]i16 = [0; 32]
+            let told = read_odds(b[0..n], 9, counts[..]) catch {
+                b[i] ^= x as u8
+                continue
+            }
+            var t: [512]u32 = [0; 512]
+            assert(told.used <= n && table(counts[0..told.symbols], told.bits, t[..]))
+            b[i] ^= x as u8
+        }
+    }
+    var counts: [32]i16 = [0; 32]
+    loop k in 0..n - 1 {
+        let _ = read_odds(b[0..k], 9, counts[..]) catch { continue }
+        assert(false)
+    }
+}

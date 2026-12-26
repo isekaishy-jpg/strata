@@ -23,7 +23,7 @@
 use crate::quick::HashMap;
 
 use crate::ast::BinaryOp;
-use crate::ir::{BasicBlock, BlockId, Instr, IrFn, IrGlobal, IrProgram, IrTy, StackSlot, Terminator, VReg};
+use crate::ir::{BasicBlock, BlockId, Instr, IrFn, IrGlobal, IrProgram, IrTy, PosAt, StackSlot, Terminator, VReg};
 use crate::opt::{Calls, code_len, fold_and_optimize, last_code, remap_def_and_slot, remap_uses, use_callers_copy};
 use crate::types::{ExternId, FnId, GlobalId};
 
@@ -514,11 +514,8 @@ fn write_in_calls(f: &mut IrFn, inside: &Inside, most: usize) -> bool {
     // The position of the caller's statement being read, for the code written into it. A block
     // starts in the statement its predecessor ended in, not the one the block before it in the list
     // did (BUG 355).
-    let starts_in: Vec<Option<(u32, u32)>> = crate::ir::positions_at_block_starts(f)
-        .into_iter()
-        .map(|p| p.map(|(file, line, _, called_from)| called_from.unwrap_or((file, line))))
-        .collect();
-    let mut here: Option<(u32, u32)> = None;
+    let starts_in = crate::ir::positions_at_block_starts(f);
+    let mut here: Option<PosAt> = None;
     let mut size = weight(f);
     let mut any = false;
     let mut at = vec![0; f.blocks.len()];
@@ -532,8 +529,8 @@ fn write_in_calls(f: &mut IrFn, inside: &Inside, most: usize) -> bool {
         }
         let mut now: Vec<Instr> = Vec::with_capacity(b.instrs.len());
         for ins in b.instrs {
-            if let Instr::Pos { file, line, called_from, .. } = ins {
-                here = Some(called_from.unwrap_or((file, line)));
+            if let Instr::Pos { file, line, col, called_from } = ins {
+                here = Some((file, line, col, called_from));
             }
             let body = match &ins {
                 Instr::Call { fn_id, args, .. } => {
@@ -551,8 +548,13 @@ fn write_in_calls(f: &mut IrFn, inside: &Inside, most: usize) -> bool {
             size += weight(body);
             let slot_base = f.slots.len();
             for s in &body.slots {
-                // A function's locals stay visible where it is written in.
-                f.slots.push(StackSlot { id: f.slots.len(), ..s.clone() });
+                // A function's locals stay visible where it is written in, as its own: the caller may have
+                // one of the same name.
+                let local = s.local.as_ref().map(|(name, ty)| {
+                    let whole = if name.contains('.') { name.clone() } else { format!("{}.{name}", crate::diag::readable(&body.name)) };
+                    (whole, *ty)
+                });
+                f.slots.push(StackSlot { id: f.slots.len(), local, ..s.clone() });
             }
             let mut map = vec![usize::MAX; body.vreg_types.len()];
             for ((p, _), (a, _)) in body.params.iter().zip(&args) {
@@ -579,7 +581,7 @@ fn write_in_calls(f: &mut IrFn, inside: &Inside, most: usize) -> bool {
                     remap_uses(&mut i, &map);
                     remap_def_and_slot(&mut i, &map, slot_base);
                     if let Instr::Pos { called_from, .. } = &mut i {
-                        *called_from = here;
+                        *called_from = here.map(|(file, line, _, from)| from.unwrap_or((file, line)));
                     }
                     now.push(i);
                 }
@@ -600,6 +602,10 @@ fn write_in_calls(f: &mut IrFn, inside: &Inside, most: usize) -> bool {
                 if whole {
                     out.push(BasicBlock { id: 0, instrs: std::mem::take(&mut now), term });
                 }
+            }
+            // What follows is the caller's again.
+            if let Some((file, line, col, called_from)) = here {
+                now.push(Instr::Pos { file, line, col, called_from });
             }
         }
         let old = |t: BlockId| OLD + t;

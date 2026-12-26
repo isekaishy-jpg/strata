@@ -1,0 +1,248 @@
+//! LZMA in `.lzma` files, which came before `.xz`: small, slow to pack, and with no checksum, so damage may go unseen. For new
+//! ones take `xz`.
+//!
+//!     let small = lzma.compress(data, lzma.Settings { }, alloc)
+//!     var back = try lzma.decompress(small, 64 << 20, alloc)       // at most 64 MB
+//!     let n = try lzma.decompress_into(small, room, alloc)         // into a place of one's own
+//!     var r = try lzma.Reader.new(&file, lzma.Reading { }, alloc)  // a part at a time, an io.Reader itself
+//!     var w = lzma.Writer.new(&file, lzma.Settings { }, alloc)     // an io.Writer itself
+//!
+//! What is packed alone, without a head, is in `base.lzma.read` and `base.lzma.write`: other formats have it inside.
+
+use std.io
+use std.mem
+use std.vec
+use kit.compress.base.stream
+use kit.compress.format
+use kit.compress.base.lzma.read
+use kit.compress.base.lzma.write
+
+let HEAD: i64 = 13
+type Head = { shape: read.Shape, size: i64 }
+
+// There is no mark to know it by, so all is looked at that could be wrong.
+fn head(b: []u8) -> Head ! format.Err {
+    if b.len == 0 || b[0] >= 225 { return err(format.Err.NotThis) }
+    if b.len < HEAD { return err(format.Err.Truncated) }
+    let window = (^b.ptr[1] as ^u32)[0] as i64
+    let size = (^b.ptr[5] as ^i64)[0]
+    // One bit, or two beside each other, or all: what every program writes. The first byte that is packed is always 0.
+    let top = window & (window - 1)
+    let usual = window >= 4096 && (window == 0xffffffff || top == 0 || (top & (top - 1)) == 0 && (window - top) * 2 == top)
+    if !usual || size < -1 || size >= 1 << 38 || (b.len > HEAD && b[HEAD] != 0) { return err(format.Err.NotThis) }
+    let shape = read.Shape.of(b[0], window)
+    if shape == null { return err(format.Err.NotThis) }
+    return ok(Head { shape, size })
+}
+
+/// How long `data` says that it is unpacked, `null` if it does not say.
+up fn size(data: []u8) -> ?i64 {
+    let h = head(data) catch { return null }
+    return if h.size < 0 { null } else { h.size }
+}
+
+/// `data` unpacked, at most `most` bytes. What follows its end is passed over.
+up fn decompress(data: []u8, most: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    let h = try head(data)
+    var out = vec.Vec.new[u8](alloc)
+    errdefer out.free()
+    let _ = try read.one_onto(&out, data[HEAD..], h.shape, h.size, most)
+    return ok(out)
+}
+/// Unpacks `data` to the front of `room` and says how many bytes that was; `TooLarge` if it does not fit. `alloc` is for 30 KB
+/// that it works with, or up to 6 MB if the file has unusual settings.
+up fn decompress_into(data: []u8, room: []u8, alloc: mem.Allocator) -> i64 ! format.Err {
+    let h = try head(data)
+    var out = read.over(room, alloc)
+    let _ = try read.one_onto(&out, data[HEAD..], h.shape, h.size, room.len)
+    return ok(out.len)
+}
+
+/// What a `Reader` is to do.
+up type Reading = {
+    /// How many bytes may come out in all.
+    most: i64 = 1 << 40,
+    /// The largest window it takes, which is how far back the data refers: twice that is the memory it needs. More is
+    /// `TooLarge`.
+    window: i64 = 64 << 20,
+}
+/// Unpacks as it is read: an `io.Reader` over another. Takes 330 KB, and twice the window that the data has.
+up type Reader = { from: stream.In, f: read.Flow, left: i64, failed: ?format.Err = null }
+
+/// Reads the first bytes of `from`: `NotThis` if they cannot be LZMA's.
+up fn Reader.new(from: io.Reader, how: Reading, alloc: mem.Allocator) -> Reader ! format.Err {
+    var input = stream.In.new(from, read.ROOM, alloc)
+    errdefer input.free()
+    if (try input.have(1))[0] >= 225 { return err(format.Err.NotThis) }
+    let h = try head(try input.have(HEAD))
+    input.skip(HEAD)
+    if h.size > how.most { return err(format.Err.TooLarge) }
+    if h.shape.window > how.window && (h.size < 0 || h.size > how.window) { return err(format.Err.TooLarge) }
+    let f = try read.Flow.one(h.shape, h.size, alloc)
+    return ok(Reader { from: input, f, left: how.most })
+}
+/// For LZMA without a head, as other formats have it: they say its shape and its size, -1 if a mark says where it ends.
+up fn Reader.bare(from: io.Reader, shape: read.Shape, size: i64, how: Reading, alloc: mem.Allocator) -> Reader ! format.Err {
+    if shape.window > how.window && (size < 0 || size > how.window) { return err(format.Err.TooLarge) }
+    let f = try read.Flow.one(shape, size, alloc)
+    return ok(Reader { from: stream.In.new(from, read.ROOM, alloc), f, left: how.most })
+}
+up fn Reader.free(r: *Reader) {
+    r.from.free()
+    r.f.free()
+}
+/// The next bytes, as many as there are at once and `buf` has room for; 0 at the end. After a failure `why` has it.
+up fn Reader.read_some(r: *Reader, buf: []u8) -> i64 ! io.IoErr {
+    if r.failed != null { return err(io.IoErr.Failed) }
+    if buf.len == 0 { return ok(0) }
+    loop r.f.w.ready().len == 0 && !r.f.done {
+        r.f.fill(&r.from) catch |e| {
+            r.failed = e
+            return err(io.IoErr.Failed)
+        }
+    }
+    let n = r.f.w.give(buf)
+    r.left -= n
+    if r.left < 0 {
+        r.failed = format.Err.TooLarge
+        return err(io.IoErr.Failed)
+    }
+    return ok(n)
+}
+/// Why reading failed, `null` if it did not.
+up fn Reader.why(r: *Reader) -> ?format.Err { return r.failed }
+
+// ---------------------------------------------------------------------------
+// Writing
+
+/// How hard to try. The window, and with it the memory of whoever reads a part at a time, is 4 MB with `Fast`, 8 MB with
+/// `Usual` and 64 MB with the others.
+up let Fast: write.Effort = write.Fast
+up let Usual: write.Effort = write.Usual
+up let Small: write.Effort = write.Small
+up let Smallest: write.Effort = write.Smallest
+
+up type Settings = {
+    effort: write.Effort = Usual,
+    /// Which odds a byte has: `lc: 0, lp: 2` is better for numbers of four bytes. Its window is not looked at.
+    shape: read.Shape = read.Shape { },
+}
+
+// `size` is -1 if it is not known.
+fn put_head(out: *vec.Vec[u8], s: *Settings, size: i64) {
+    // One bit or two beside each other, and no more than there is.
+    var window = 4096
+    loop window < s.effort.window && (size < 0 || window < size) {
+        window = if (window & (window - 1)) == 0 { window / 2 * 3 } else { window / 3 * 4 }
+    }
+    var b: [13]u8 = [0; 13]
+    b[0] = s.shape.byte()
+    loop i in 0..4 { b[1 + i] = (window >> (8 * i)) as u8 }
+    loop i in 0..8 { b[5 + i] = (size >> (8 * i)) as u8 }
+    out.extend(b[..])
+}
+
+/// `data` packed.
+up fn compress(data: []u8, s: Settings, alloc: mem.Allocator) -> vec.Vec[u8] {
+    var how = s
+    var out = vec.Vec.new[u8](alloc)
+    put_head(&out, &how, data.len)
+    var k = write.Packing.new(s.effort, s.shape, data.len, out, alloc)
+    k.one(data, false)
+    k.free()
+    return k.out
+}
+
+/// Packs what is written to it: an `io.Writer` to another. Holds twice the effort's window, and what it looks things up in: 9
+/// bytes for each of the window, or 1 MB with `Fast`.
+up type Writer = { to: stream.Out, f: write.Flow, done: bool = false }
+
+/// Without a head, for other formats, but with the mark at the end.
+up fn Writer.bare(to: io.Writer, s: Settings, alloc: mem.Allocator) -> Writer {
+    return Writer { to: stream.Out { to }, f: write.Flow.new(false, s.effort, s.shape, alloc) }
+}
+/// Packs to `to`. `finish` has to be called at the end; `free` in any case.
+up fn Writer.new(to: io.Writer, s: Settings, alloc: mem.Allocator) -> Writer {
+    var how = s
+    var w = Writer.bare(to, s, alloc)
+    put_head(&w.f.t.k.out, &how, -1)
+    return w
+}
+fn Writer.send(w: *Writer) {
+    w.to.send(w.f.t.k.out.slice())
+    w.f.t.k.out.clear()
+}
+/// Takes all of `b`, and says how many bytes that was: 0 once writing to the other failed.
+up fn Writer.write_some(w: *Writer, b: []u8) -> i64 {
+    if w.done { return 0 }
+    var at = 0
+    loop at < b.len && !w.to.failed {
+        at += w.f.add(b[at..])
+        w.send()
+    }
+    return if w.to.failed { 0 } else { b.len }
+}
+/// Writes the end. `Failed` if anything did not arrive.
+up fn Writer.finish(w: *Writer) -> void ! format.Err {
+    if !w.done {
+        w.done = true
+        w.f.finish()
+        w.send()
+    }
+    return if w.to.failed { err(format.Err.Failed) } else { ok() }
+}
+/// Gives its memory back. Without `finish` before it, what was written is refused as `Truncated`.
+up fn Writer.free(w: *Writer) { w.f.free() }
+
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use kit.compress.base.prove
+
+// As `prove` wants it.
+test type Whole = { s: Settings }
+test fn Whole.compress(w: *Whole, data: []u8, alloc: mem.Allocator) -> vec.Vec[u8] { return compress(data, w.s, alloc) }
+test fn Whole.decompress(w: *Whole, data: []u8, most: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    let room = mem.alloc_bytes(&testing.alloc, 300000)
+    defer testing.alloc.free(room, 300000, 1)
+    // Into a place it is refused for the same reason, or gives the same.
+    var why: ?format.Err = null
+    let n = decompress_into(data, room[0..if most < 300000 { most } else { 300000 }], alloc) catch |e| {
+        why = e
+        0
+    }
+    var out = decompress(data, most, alloc) catch |e| {
+        if most < 300000 { assert(why != null && why == e) }
+        return err(e)
+    }
+    if most <= 300000 { assert(why == null && (out.slice() as str) == (room[0..n] as str)) }
+    return ok(out)
+}
+test fn Whole.pack(w: *Whole, data: []u8, to: io.Writer, piece: i64, alloc: mem.Allocator) -> void ! format.Err {
+    var x = Writer.new(to, w.s, alloc)
+    defer x.free()
+    var at = 0
+    loop at < data.len {
+        let n = if data.len - at < piece { data.len - at } else { piece }
+        if x.write_some(data[at..at + n]) != n { return err(format.Err.Failed) }
+        at += n
+    }
+    return x.finish()
+}
+test fn Whole.unpack(w: *Whole, from: io.Reader, to: io.Writer, piece: i64, alloc: mem.Allocator) -> void ! format.Err {
+    var r = try Reader.new(from, Reading { }, alloc)
+    defer r.free()
+    return prove.pump(&r, to, piece, alloc)
+}
+
+test "it is right whole and in parts" {
+    var e = Fast
+    e.window = 1 << 16
+    var w = Whole { s: Settings { effort: e } }
+    let wrong = prove.right(&w, prove.Promise { checked: false }, &testing.alloc)
+    if wrong != null { testing.outln(wrong.what) testing.outln(wrong.sample) }
+    assert(wrong == null)
+    let cut = prove.streams(&w, &w, &testing.alloc)
+    if cut != null { testing.outln(cut.what) testing.outln(cut.sample) }
+    assert(cut == null)
+}

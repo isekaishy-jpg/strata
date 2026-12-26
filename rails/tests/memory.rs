@@ -97,6 +97,71 @@ fn heap_misuse_is_found_with_where_the_block_was_made_and_freed() {
 }
 
 #[test]
+fn a_local_ends_with_its_block() {
+    // BUG 567: a local was kept until its call returned, so an address the compiler cannot follow (here,
+    // through a function value) was read after the local's block had ended and nothing was said.
+    let with = |body: &str| format!("type E = | Bad(i64)\nfn put(to: **i64, p: *i64) {{ to.* = p }}\ntype Way = {{ put: fn(**i64, *i64) }}\nfn yes() -> bool {{ return true }}\nfn may(n: i64) -> i64 ! E {{ return if n == 2 {{ err(E.Bad(n)) }} else {{ ok(n) }} }}\nvar sum: i64 = 0\nfn add(n: i64) {{ sum += n }}\nfn work() -> i64 ! E {{\n    let way = Way {{ put: put }}\n    var first: i64 = 1\n    var p: *i64 = &first\n{body}\n    return ok(p.*)\n}}\nup fn main() -> i64 {{\n    let n = work() catch 7\n    add(n)\n    return 0\n}}\n");
+    let wrong = [
+        ("an if", "    if yes() {\n        var x: i64 = 5\n        way.put(&p, &x)\n    }"),
+        ("the turn before", "    loop i in 0..2 {\n        var x: i64 = i\n        if i == 1 { add(p.*) }\n        way.put(&p, &x)\n    }\n    p = &first"),
+        ("a loop left early", "    loop {\n        var x: i64 = 5\n        way.put(&p, &x)\n        if yes() { break }\n    }"),
+        ("an item", "    var xs = [4, 5, 6]\n    loop x in xs[..] {\n        var y = x\n        way.put(&p, &y)\n        if x == 5 { continue }\n    }"),
+        ("a counter", "    loop i in 0..3 { way.put(&p, &i) }"),
+        ("a place", "    let xs = [4, 5, 6]\n    loop at, x in xs[..] {\n        add(x)\n        way.put(&p, &at)\n    }"),
+        ("a failure", "    let got = may(2) catch |e| {\n        match e { E.Bad(n) => way.put(&p, &n) }\n        1\n    }\n    add(got)"),
+        ("an arm's name", "    let some: ?i64 = if yes() { 5 } else { null }\n    match some { null => {}, v => way.put(&p, &v) }"),
+        ("a name in a pattern", "    if yes() {\n        let (a, b) = (first, 2)\n        add(a)\n        way.put(&p, &b)\n    }"),
+        ("a block's value", "    let v = match first { 1 => { var x: i64 = 5  way.put(&p, &x)  x + 1 }, _ => 0 }\n    add(v)"),
+    ];
+    for (name, body) in wrong {
+        let (_, _, err) = rails("ended", &with(body), &[]);
+        assert!(err.contains("reads the stack slot of `") && err.contains("after the block it belongs to ended; it was made in work (p.str:"), "{name}: {err}");
+    }
+    // What is read as its block ends, by a `defer` or as the block's value, is there still.
+    let right = [
+        ("a defer", "    loop i in 0..3 {\n        var x: i64 = i\n        defer add(x)\n        way.put(&p, &x)\n        defer add(p.*)\n        if i == 1 { continue }\n        x += 1\n    }\n    p = &first"),
+        ("a failure passed on", "    loop i in 0..4 {\n        var x: i64 = i\n        defer add(x)\n        x = try may(i)\n    }"),
+        ("a record from a block", "    let v = if yes() { var x = (first, [first; 5])  x.1[2] = 9  x } else { (0, [0; 5]) }\n    add(v.1[2] + v.0)"),
+        ("a slice of what goes on", "    var xs = [1, 2, 3]\n    var s = xs[0..0]\n    loop i in 0..3 {\n        let t = xs[0..i]\n        s = t\n    }\n    add(s[1])"),
+        ("the same name again", "    loop _ in 0..2 {\n        var x: i64 = 3\n        if yes() { var x: i64 = 4  add(x) }\n        way.put(&p, &x)\n        add(p.*)\n    }\n    p = &first"),
+    ];
+    for (name, body) in right {
+        let (code, _, err) = rails("ended", &with(body), &[]);
+        assert!(code == 0 && !err.contains("finding:"), "{name}: {err}");
+    }
+}
+
+#[test]
+fn a_let_with_padding_is_compared_and_nothing_said_of_it() {
+    // BUG 585: at its scope's end a `let` whose address was taken is compared with what it was, all its
+    // bytes; an optional's padding, and the value of a null, were never written.
+    let with = |hold: &str| format!("fn some(n: i64) -> ?i64 {{ return if n > 0 {{ n }} else {{ null }} }}\nfn hold(p: *?i64) {{ {hold} }}\nup fn main() -> i64 {{\n    let v = some(7)\n    hold(&v)\n    let none: ?i64 = null\n    hold(&none)\n    return if v == null || none != null {{ 1 }} else {{ 0 }}\n}}\n");
+    let (code, _, err) = rails("padding", &with(""), &[]);
+    assert!(code == 0 && !err.contains("finding:"), "{err}");
+    let (_, _, err) = rails("padding", &with("p.* = 8"), &[]);
+    assert!(err.contains("changed before its scope ended"), "{err}");
+}
+
+#[test]
+fn a_block_goes_back_at_its_size() {
+    // BUG 577: Windows is told no size, so the one `std`'s heap was given was not looked at.
+    let with = |body: &str| format!("use std.mem\nup fn main() -> i64 {{\n{body}\n    return 0\n}}\n");
+    let wrong = [
+        ("    let p = mem.alloc_array[i64](&mem.heap, 4)\n    mem.free_array(&mem.heap, p, 3)", "frees a heap block of 32 bytes as one of 24 bytes; it was made in HeapAllocator.alloc"),
+        ("    let p = mem.alloc_bytes(&mem.heap, 1)\n    mem.heap.free(p, 2, 1)", "frees a heap block of 1 bytes as one of 2 bytes"),
+        ("    let p = mem.heap.alloc(8, 8)\n    if p != null { let _ = mem.heap.resize(p, 16, 4, 8)  mem.heap.free(p, 4, 8) }", "resizes a heap block of 8 bytes as one of 16 bytes"),
+        ("    let p = mem.heap.alloc(64, 32)\n    if p != null { mem.heap.free(p, 128, 32) }", "frees a heap block of 64 bytes as one of 128 bytes"),
+    ];
+    for (body, says) in wrong {
+        let (_, _, err) = rails("size", &with(body), &[]);
+        assert!(err.contains(says), "{says}: {err}");
+    }
+    let right = "    let p = mem.heap.alloc(0, 1)\n    if p != null { mem.heap.free(p, 0, 1) }\n    let q = mem.heap.alloc(64, 32)\n    if q != null { assert(mem.heap.resize(q, 64, 16, 32))  mem.heap.free(q, 16, 32) }\n    let r = mem.heap.alloc(64, 8)\n    if r != null { let n: u64 = if mem.heap.resize(r, 64, 16, 8) { 16 } else { 64 }  mem.heap.free(r, n, 8) }";
+    let (code, _, err) = rails("size", &with(right), &[]);
+    assert!(code == 0 && !err.contains("finding:"), "{err}");
+}
+
+#[test]
 fn a_block_not_freed_is_a_leak_at_exit() {
     let (code, _, err) = rails("leak", &with_heap("", "    let _ = raw(24)\n    let p = raw(8)\n    let _ = HeapFree(GetProcessHeap(), 0, p)"), &[]);
     assert_eq!(code, 0, "{err}");
@@ -141,6 +206,9 @@ fn a_bool_and_a_choice_are_checked_as_their_types_say() {
 fn a_pointer_to_a_returned_call_and_one_from_nowhere_are_found() {
     let src = "fn leak_slot() -> u64 {\n    var x: i64 = 5\n    return (&x) as u64\n}\n\nup fn main() -> i64 {\n    let p = leak_slot() as *i64\n    return p.*\n}\n";
     let (_, _, err) = rails("returned", src, &[]);
+    assert!(err.contains("rails memory: finding: the program reads the stack slot of `x` after the block it belongs to ended; it was made in leak_slot (p.str:2)\n    in main (p.str:8)"), "{err}");
+    let of_parameter = src.replace("leak_slot() -> u64 {\n    var x: i64 = 5\n", "leak_slot(x: i64) -> u64 {\n\n").replace("leak_slot() as", "leak_slot(5) as");
+    let (_, _, err) = rails("returned_parameter", &of_parameter, &[]);
     assert!(err.contains("rails memory: finding: the program reads a stack slot of a call that has returned\n    in main (p.str:8)"), "{err}");
     let src = "up fn main() -> i64 {\n    let p = 4096 as *i64\n    return p.*\n}\n";
     let (_, _, err) = rails("nowhere", src, &[]);
@@ -182,4 +250,86 @@ fn a_run_that_would_take_more_memory_than_rails_may_ends_not_checked() {
     assert!(err.contains("rails memory: could not check the rest: "), "{err}");
     assert!(err.contains("past rails' limit of 1.0 GB (--max-memory sets it)"), "{err}");
     assert!(err.contains("    in main (p.str:6)"), "{err}");
+}
+
+/// BUG 611: a second thread's copy of a `threadlocal var` had no strings, and reading one was a finding.
+#[test]
+fn a_threads_own_copy_of_a_variable_starts_with_its_strings() {
+    let src = "use std.io\nuse std.sync\n\ntype Conf = { n: i64, name: str }\n\n\
+               threadlocal var word: str = \"hello\"\nthreadlocal var conf: Conf = Conf { n: 4, name: \"abc\" }\nthreadlocal var names: [2]str = [\"one\", \"three\"]\n\n\
+               fn show() {\n    io.println(word)\n    io.println(conf.name)\n    io.println(names[1])\n}\n\n\
+               fn worker(p: *u8) -> u32 {\n    show()\n    word = \"changed\"\n    show()\n    return 0\n}\n\n\
+               up fn main() -> i64 {\n    var unused: u8 = 0\n    let t = sync.spawn(worker, &unused)\n    t.join()\n    show()\n    return 0\n}\n";
+    let (code, out, err) = rails("thread_local_strings", src, &[]);
+    assert_eq!((code, out.as_str()), (0, "hello\nabc\nthree\nchanged\nabc\nthree\nhello\nabc\nthree\n"), "{err}");
+    assert!(!err.contains("finding"), "{err}");
+}
+
+/// BUG 612: `SwitchToThread`, called while another thread is there to run, gave a value never written.
+#[test]
+fn giving_way_to_another_thread_has_a_result() {
+    let src = "use std.io\nuse std.sync\n\nextern \"kernel32.dll\" fn SwitchToThread() -> i32\n\n\
+               fn worker(p: *u8) -> u32 {\n    return 0\n}\n\n\
+               up fn main() -> i64 {\n    var unused: u8 = 0\n    let t = sync.spawn(worker, &unused)\n    let with = SwitchToThread()\n    t.join()\n    let alone = SwitchToThread()\n\
+               \x20   io.println_i64(with as i64 * 10 + alone as i64)\n    return 0\n}\n";
+    let (code, out, err) = rails("gives_way", src, &[]);
+    assert_eq!((code, out.as_str()), (0, "10\n"), "{err}");
+}
+
+/// BUG 781: a block of more than 2 GB was refused as if there were no memory, and rails said nothing of it.
+#[test]
+fn a_block_too_large_to_check_is_said_and_one_no_machine_has_is_refused() {
+    let src = |size: &str| with_heap("", &format!("    let p = HeapAlloc(GetProcessHeap(), 0, {size})\n    if p == null {{ return 3 }}\n    _ = HeapFree(GetProcessHeap(), 0, p)"));
+    let (code, _, err) = rails("large", &src("0xC000_0000"), &["--isolate"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("could not check the rest: the program asks for a block of 3.0 GB, and rails checks none over 2 GB\n    in main (p.str:"), "{err}");
+    let (_, _, err) = rails("large", &src("1 << 50"), &[]);
+    assert!(err.contains("the program ended with exit code 3"), "{err}");
+}
+
+/// BUG 774: a length that goes round made rails itself crash.
+#[test]
+fn a_length_that_goes_round_is_a_finding() {
+    let src = "extern \"kernel32.dll\" fn RtlMoveMemory(to: ^u8, from: ^u8, n: u64)\nextern \"bcryptprimitives.dll\" fn ProcessPrng(to: ^u8, n: u64) -> i32\n\n\
+               up fn main() -> i64 {\n    var a: [16]u8 = [1; 16]\n    var b: [16]u8 = [2; 16]\n    let less: i64 = -4\n    CALL\n    return a[8] as i64 + b[8] as i64\n}\n";
+    for (call, does) in [("RtlMoveMemory(^a[8], ^b[8], less as u64)", "reads"), ("_ = ProcessPrng(^a[8], less as u64)", "writes")] {
+        let (code, _, err) = rails("goes_round", &src.replace("CALL", call), &[]);
+        assert_eq!(code, 0, "{err}");
+        assert!(err.contains(&format!("finding: the program {does} 18446744073709551612 bytes at offset 8 of the stack slot of `")), "{err}");
+    }
+}
+
+/// BUG 775: a value never written, given to a foreign function or given back by `main`, was told of by nothing.
+#[test]
+fn what_leaves_the_program_must_have_been_written() {
+    let head = "extern \"kernel32.dll\" fn SetLastError(code: u32)\ntype Pair = { a: u8, b: u32 }\nextern \"own.dll\" fn takes(p: Pair) -> i32\n";
+    let from = "uses a value read from memory that was never written: byte 0 of a heap block, made in raw (p.str:";
+    for (body, want) in [
+        ("    let p = raw(4) as *u32\n    SetLastError(p.*)", from),
+        ("    let p = raw(4) as *u32\n    let call = SetLastError\n    call(p.*)", from),
+        ("    let p = raw(8) as *i64\n    if p.* as u64 as i64 == 0 { }\n    return p.*", from),
+        ("    let p = raw(8) as *i64\n    let n = p.*\n    _ = HeapFree(GetProcessHeap(), 0, p as ^u8)\n    return n", from),
+        // A record given by value takes its padding along, which nothing writes.
+        ("    var p = Pair { a: 1, b: 2 }\n    _ = takes(p)", "could not check the rest: the program calls `takes` from own.dll, which rails cannot run"),
+    ] {
+        let (code, _, err) = rails("leaves", &with_heap(head, body), &[]);
+        assert_eq!(code, 0, "{err}");
+        assert!(err.contains(want), "{body}: {err}");
+    }
+}
+
+/// BUG 776: of a value never written, given to a function, only the function's parameter was named.
+#[test]
+fn a_value_never_written_is_told_from_where_it_was_read() {
+    let head = "type R = { a: i64, b: i64 }\nfn more(n: i64) -> i64 {\n    return n + 1\n}\nfn same(n: i64) -> i64 {\n    return n\n}\n";
+    for (body, of) in [
+        ("    let p = raw(8) as *i64\n    return more(p.*)", "byte 0 of a heap block, made in raw (p.str:"),
+        ("    let p = raw(8) as *i64\n    let n = same(p.*)\n    return more(n)", "byte 0 of a heap block, made in raw (p.str:"),
+        // A copy of the whole is what it was read from then, whatever lay there before.
+        ("    let p = raw(16) as *R\n    var n = R { a: 1, b: 2 }\n    n.b = (raw(8) as *i64).*\n    n = p.*\n    return more(n.b)", "byte 8 of the stack slot of `n`, made in main (p.str:"),
+    ] {
+        let (code, _, err) = rails("told_from", &with_heap(head, body), &[]);
+        assert_eq!(code, 0, "{err}");
+        assert!(err.contains(&format!("uses a value read from memory that was never written: {of}")), "{body}: {err}");
+    }
 }

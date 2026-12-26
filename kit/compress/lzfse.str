@@ -1,0 +1,1237 @@
+//! LZFSE, Apple's own: about as small as `deflate` and read about as fast, on every one of their machines; with its small
+//! sister LZVN, which kernels, file systems and disk images of theirs have by itself. Between two programs of one's own `zstd`
+//! is the better one.
+//!
+//!     let small = lzfse.compress(data, lzfse.Usual, alloc)
+//!     var back = try lzfse.decompress(small.slice(), 64 << 20, alloc)      // at most 64 MB
+//!     var r = try lzfse.Reader.new(&file, lzfse.Reading { }, alloc)        // a part at a time, an io.Reader itself
+//!     var w = lzfse.Writer.new(&file, lzfse.Usual, alloc)                  // an io.Writer itself
+//!     let bare = lzfse.compress_lzvn(data, lzfse.Usual, alloc)             // LZVN with nothing around it
+//!
+//! It says where it ends, and has no checksum.
+
+use std.bits as word
+use std.io
+use std.math
+use std.mem
+use std.vec
+use kit.compress.base.bits
+use kit.compress.base.copy
+use kit.compress.base.find
+use kit.compress.base.stream
+use kit.compress.format
+
+/// How hard to look: `Fast`, `Usual`, `Small` or `Smallest`, or a copy of one with other numbers.
+up type Effort = { find: find.How }
+/// For while someone waits.
+up let Fast: Effort = Effort { find: find.DoubleAgain }
+/// When nothing else is said.
+up let Usual: Effort = Effort { find: find.How { look: find.ChainedAgain.look, bits: 16, links: 1, tries: 8, enough: 48, wait: 1 } }
+/// For what is written once and read often. Reading it is no slower.
+up let Small: Effort = Effort { find: find.ChainedAgain }
+/// As small as it gets.
+up let Smallest: Effort = Effort { find: find.How { look: find.ChainedAgain.look, bits: 17, links: 1, tries: 256, enough: 2048, wait: 2 } }
+
+// ---------------------------------------------------------------------------
+// LZVN
+
+// So much more room than what is written lets it be written quickly.
+let SPARE = 64
+
+// Where what is unpacked goes: at most to `room`, though as far as `there` may be written.
+type To = { out: ^u8, o: i64, room: i64, there: i64 }
+fn To.plain(t: *To, from: []u8, at: i64, n: i64) -> void ! format.Err {
+    if n > from.len - at { return err(format.Err.Truncated) }
+    if n > t.room - t.o { return err(format.Err.TooLarge) }
+    let to = ^t.out[t.o]
+    if n + copy.PAST <= t.there - t.o && n + copy.PAST <= from.len - at { copy.bytes(to, ^from.ptr[at], n) } else { mem.copy_bytes(to, ^from.ptr[at], n) }
+    t.o += n
+    return ok()
+}
+
+// The most one step gives: a run or a repeat of 271.
+let STEP = 271
+
+// One on its way: the next byte, the last distance, and whether its end was seen.
+type Vn = { data: []u8, i: i64 = 0, far: i64 = 0, ended: bool = false }
+
+// Unpacks up to the end, or until `stop` is reached.
+fn Vn.run(v: *Vn, t: *To, stop: i64) -> void ! format.Err {
+    let p = v.data.ptr
+    let end = v.data.len
+    let out = t.out
+    let (room, there) = (t.room, t.there)
+    // Up to here a step needs few questions: 3 bytes and 3 as they are; and those, a repeat of 34 and what is written too much.
+    let safe_in = end - 8
+    let safe_out = (if there < room { there } else { room }) - 40 - copy.PAST
+    var i = v.i
+    var o = t.o
+    var far = v.far
+    loop o < stop {
+        if i >= end { return err(format.Err.Truncated) }
+        let x = p[i] as i64
+        // A byte or two for a run or a repeat alone, and there the distance is the last one.
+        if x >= 0xe0 {
+            var n = x & 15
+            i += 1
+            if n == 0 {
+                if i == end { return err(format.Err.Truncated) }
+                n = p[i] as i64 + 16
+                i += 1
+            }
+            if x < 0xf0 {
+                if n > end - i { return err(format.Err.Truncated) }
+                if n > room - o { return err(format.Err.TooLarge) }
+                if n + copy.PAST <= there - o && n + copy.PAST <= end - i { copy.bytes(^out[o], ^p[i], n) } else { mem.copy_bytes(^out[o], ^p[i], n) }
+                i += n
+            } else {
+                if far == 0 || far > o { return err(format.Err.Corrupt) }
+                if n > room - o { return err(format.Err.TooLarge) }
+                if n + copy.PAST <= there - o { copy.repeat(^out[o], far, n) } else { copy.repeat_exact(^out[o], far, n) }
+            }
+            o += n
+            continue
+        }
+        let low = x & 7
+        // Up to 3 bytes as they are and a repeat, in two bits and three.
+        var plain = x >> 6
+        var n = ((x >> 3) & 7) + 3
+        if x >> 5 == 5 {
+            if end - i < 3 { return err(format.Err.Truncated) }
+            let y = (^p[i + 1] as ^u16)[0] as i64
+            plain = (x >> 3) & 3
+            n = (low << 2 | y & 3) + 3
+            far = y >> 2
+            i += 3
+        } else if x >> 4 == 7 || x >> 4 == 13 {
+            return err(format.Err.Corrupt)
+        } else if low < 6 {
+            if end - i < 2 { return err(format.Err.Truncated) }
+            far = low << 8 | p[i + 1] as i64
+            i += 2
+        } else if low == 7 {
+            if end - i < 3 { return err(format.Err.Truncated) }
+            far = (^p[i + 1] as ^u16)[0] as i64
+            i += 3
+        } else {
+            i += 1
+            if plain == 0 {
+                if x == 14 || x == 22 { continue }
+                if x != 6 { return err(format.Err.Corrupt) }
+                if end - i < 7 { return err(format.Err.Truncated) }
+                i += 7
+                v.ended = true
+                break
+            }
+        }
+        if far == 0 || far > o + plain { return err(format.Err.Corrupt) }
+        if i <= safe_in && o <= safe_out {
+            (^out[o] as ^u32)[0] = (^p[i] as ^u32)[0]
+            o += plain
+            if far >= 16 && n <= 16 { copy.sixteen(^out[o], ^out[o - far]) } else { copy.repeat(^out[o], far, n) }
+        } else {
+            if plain > end - i { return err(format.Err.Truncated) }
+            if plain + n > room - o { return err(format.Err.TooLarge) }
+            loop k in 0..plain { out[o + k] = p[i + k] }
+            o += plain
+            if n + copy.PAST <= there - o { copy.repeat(^out[o], far, n) } else { copy.repeat_exact(^out[o], far, n) }
+        }
+        o += n
+        i += plain
+    }
+    v.i = i
+    v.far = far
+    t.o = o
+    return ok()
+}
+
+/// Bare LZVN unpacked. `most` is how long it is, or more: it does not say so itself.
+up fn decompress_lzvn(data: []u8, most: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    // Two bytes become 271 at most.
+    let size = if data.len < most / 136 { data.len * 136 } else { most }
+    var out = vec.Vec.new[u8](alloc)
+    errdefer out.free()
+    out.try_reserve(size + SPARE) catch { return err(format.Err.NoMemory) }
+    var t = To { out: out.ptr, o: 0, room: size, there: out.cap }
+    var v = Vn { data }
+    loop !v.ended { try v.run(&t, size + 1) }
+    out.len = t.o
+    return ok(out)
+}
+
+let VN_RULES = find.Rules { window: 65535 }
+
+// The most of a repeat that goes into one step with so many bytes in front of it: the others would be another kind of step.
+let FITS: [4]i64 = [10, 8, 6, 4]
+
+fn write_vn(data: []u8, steps: []find.Step, to: ^u8) -> i64 {
+    var p = to
+    var i = 0
+    var last = 0
+    loop s in steps {
+        var plain = s.plain as i64
+        // All but 3, which the repeat takes along.
+        loop plain > 3 || (plain > 0 && s.len == 0) {
+            let n = if plain < 16 { plain } else if plain <= 18 { 15 } else if plain < STEP { plain } else { STEP }
+            if n < 16 {
+                p[0] = (0xe0 | n) as u8
+                p = ^p[1]
+            } else {
+                p[0] = 0xe0
+                p[1] = (n - 16) as u8
+                p = ^p[2]
+            }
+            mem.copy_bytes(p, ^data.ptr[i], n)
+            p = ^p[n]
+            i += n
+            plain -= n
+        }
+        var len = s.len as i64
+        if len == 0 { continue }
+        let far = s.far as i64
+        if far != last || plain > 0 {
+            var n = if len < FITS[plain] { len } else { FITS[plain] }
+            let head = plain << 6 | (n - 3) << 3
+            if far == last {
+                p[0] = (head | 6) as u8
+                p = ^p[1]
+            } else if far < 6 << 8 {
+                p[0] = (head | far >> 8) as u8
+                p[1] = far as u8
+                p = ^p[2]
+            } else if far < 1 << 14 {
+                n = if len < 34 { len } else { 34 }
+                p[0] = (0xa0 | plain << 3 | (n - 3) >> 2) as u8
+                p[1] = (far << 2 | (n - 3) & 3) as u8
+                p[2] = (far >> 6) as u8
+                p = ^p[3]
+            } else {
+                p[0] = (head | 7) as u8
+                p[1] = far as u8
+                p[2] = (far >> 8) as u8
+                p = ^p[3]
+            }
+            loop k in 0..plain { p[k] = data.ptr[i + k] }
+            p = ^p[plain]
+            len -= n
+        }
+        last = far
+        loop len > 0 {
+            let n = if len < STEP { len } else { STEP }
+            if n < 16 {
+                p[0] = (0xf0 | n) as u8
+                p = ^p[1]
+            } else {
+                p[0] = 0xf0
+                p[1] = (n - 16) as u8
+                p = ^p[2]
+            }
+            len -= n
+        }
+        i += plain + s.len as i64
+    }
+    p[0] = 6
+    loop k in 1..8 { p[k] = 0 }
+    return p as i64 + 8 - to as i64
+}
+
+/// `data` as bare LZVN. How long it was has to be kept beside it, or something no smaller.
+up fn compress_lzvn(data: []u8, effort: Effort, alloc: mem.Allocator) -> vec.Vec[u8] {
+    var f = find.Find.new(effort.find, VN_RULES, data.len, alloc)
+    defer f.free()
+    var steps = vec.Vec.new[find.Step](alloc)
+    defer steps.free()
+    f.steps(data, 0, 0, data.len, &steps)
+    var out = vec.Vec.new[u8](alloc)
+    // A step takes a byte or two more than what it stands for, at the worst: 271 take 273, and 5 with a repeat never more than
+    // those.
+    out.reserve(data.len + data.len / 16 + 32)
+    out.len = write_vn(data, steps.slice(), out.ptr)
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// The codes of LZFSE: for how many bytes come as they are, how long the repeat is, from how far, and for the bytes.
+
+// What stands for what: the first of each, and how many bits say which it is.
+let PLAIN_BASE: [20]u32 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 20, 28, 60]
+let PLAIN_BITS: [20]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 3, 5, 8]
+let LEN_BASE: [20]u32 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 24, 56, 312]
+let LEN_BITS: [20]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 5, 8, 11]
+let MOST_PLAIN = 315
+let MOST_LEN = 2359
+let WINDOW = 262139
+
+// Distances go in fours: four with no bits, four with one, and so on. 0 is the last one again.
+fn far_bits(sym: i64) -> i64 { return sym >> 2 }
+fn far_base(sym: i64) -> i64 { return ((4 + (sym & 3)) << (sym >> 2)) - 4 }
+fn far_symbol(far: i64) -> i64 {
+    let bits = 61 - word.clz((far + 4) as u64) as i64
+    return bits << 2 | ((far + 4) >> bits) & 3
+}
+fn symbol(base: []u32, x: i64) -> i64 {
+    if x < 16 { return x }
+    return if x < base[17] as i64 { 16 } else if x < base[18] as i64 { 17 } else if x < base[19] as i64 { 18 } else { 19 }
+}
+
+// How often each symbol comes, of 64, 64, 256 and 1024 together, in this order, one after another.
+let SYMBOLS: [4]i64 = [20, 20, 64, 256]
+let LOGS: [4]i64 = [6, 6, 8, 10]
+type Often = [360]u16
+
+// The states of one code lie next to each other for each symbol. One that comes `f` times has the numbers from `f` to `2 * f`,
+// and as many bits are read to such a number as make it one of the states again.
+fn read_table(often: []u16, log: i64, out: ^u32) -> bool {
+    var at = 0
+    loop sym, n in often {
+        let f = n as i64
+        if at + f > 1 << log { return false }
+        loop x in f..2 * f {
+            let k = log - (63 - word.clz(x as u64) as i64)
+            // The first state it can come to, the symbol, and the bits.
+            out[at] = ((x << k) - (1 << log)) as u32 << 16 | sym as u32 << 8 | k as u32
+            at += 1
+        }
+    }
+    // Some leave a few unused, which nothing comes to.
+    loop at < 1 << log {
+        out[at] = 0
+        at += 1
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Reading
+
+// So many bytes and steps are in a block at most.
+let LITERALS = 40000
+let STEPS = 10000
+// The first four bytes of each block.
+let END: u32 = 0x24787662
+let RAW: u32 = 0x2d787662
+let OPEN: u32 = 0x31787662
+let PACKED: u32 = 0x32787662
+let SMALL: u32 = 0x6e787662
+// The head of `OPEN`, whose numbers are written out, and what `PACKED` begins with. And the most one of these is in all.
+let OPEN_HEAD = 772
+let PACKED_HEAD = 32
+let LARGEST = 1 << 20
+
+fn get32(p: ^u8) -> i64 { return (p as ^u32)[0] as i64 }
+fn get64(p: ^u8) -> u64 { return (p as ^u64)[0] }
+fn part(x: u64, at: u64, k: u64) -> i64 { return ((x >> at) & (((1 as u64) << k) - 1)) as i64 }
+
+// What one step of the three gives for a state: where the next is, the bits for that, the bits of the number, and where that
+// begins.
+type Entry = { next: u16, bits: u8, more: u8, base: u32 }
+
+type Block = {
+    plain: [64]Entry,
+    len: [64]Entry,
+    far: [256]Entry,
+    bytes: [1024]u32,
+    // Those as they are, with room to copy too many.
+    literals: [40064]u8,
+    // How many of them there are, and were taken.
+    many: i64,
+    taken: i64,
+    // The steps to come, and how many bytes they are to give.
+    steps: i64,
+    size: i64,
+    z: bits.Back,
+    states: [3]i64,
+    last: i64,
+}
+
+// The head as numbers.
+type Told = {
+    head: i64,
+    size: i64,
+    many: i64,
+    steps: i64,
+    // The bytes of the two streams, and how many bits of the last byte of each are empty.
+    first: i64,
+    second: i64,
+    empty: [2]u64,
+    bytes: [4]i64,
+    states: [3]i64,
+    often: Often,
+}
+
+fn read_often(b: []u8, often: *Often) -> void ! format.Err {
+    var z = bits.Low.new(b)
+    var used: u64 = 0
+    loop i in 0..360 {
+        z.fill_checked()
+        let x = z.look(14)
+        // The short ones: 00, 10, 001, 101, and in five bits 4 to 7; then eight for 8 to 23, and fourteen for all others.
+        let (n, k) = if (x & 1) == 0 {
+            (x >> 1 & 1, 2 as u64)
+        } else if (x & 3) == 1 {
+            (2 + (x >> 2 & 1), 3 as u64)
+        } else if (x & 7) == 3 {
+            (4 + (x >> 3 & 3), 5 as u64)
+        } else if (x & 15) == 7 {
+            (8 + (x >> 4 & 15), 8 as u64)
+        } else {
+            (24 + (x >> 4), 14 as u64)
+        }
+        z.drop(k)
+        used += k
+        often[i] = n as u16
+    }
+    // It ends in the last byte.
+    return if (used + 7) / 8 == b.len as u64 { ok() } else { err(format.Err.Corrupt) }
+}
+
+fn read_head(b: []u8, open: bool, h: *Told) -> void ! format.Err {
+    let p = b.ptr
+    h.size = get32(^p[4])
+    if open {
+        h.head = OPEN_HEAD
+        h.many = get32(^p[12])
+        h.steps = get32(^p[16])
+        h.first = get32(^p[20])
+        h.second = get32(^p[24])
+        h.empty = [(0 - (^p[28] as ^i32)[0] as i64) as u64, (0 - (^p[40] as ^i32)[0] as i64) as u64]
+        loop k in 0..4 { h.bytes[k] = (^p[32] as ^u16)[k] as i64 }
+        loop k in 0..3 { h.states[k] = (^p[44] as ^u16)[k] as i64 }
+        loop k in 0..360 { h.often[k] = (^p[50] as ^u16)[k] }
+    } else {
+        let a = get64(^p[8])
+        let c = get64(^p[16])
+        let d = get64(^p[24])
+        h.head = part(d, 0, 32)
+        h.many = part(a, 0, 20)
+        h.first = part(a, 20, 20)
+        h.steps = part(a, 40, 20)
+        h.second = part(c, 40, 20)
+        h.empty = [7 - part(a, 60, 3) as u64, 7 - part(c, 60, 3) as u64]
+        loop k in 0..4 { h.bytes[k] = part(c, 10 * k as u64, 10) }
+        loop k in 0..3 { h.states[k] = part(d, 32 + 10 * k as u64, 10) }
+        try read_often(b[PACKED_HEAD..h.head], &h.often)
+    }
+    if h.many > LITERALS || h.steps > STEPS || h.empty[0] > 7 || h.empty[1] > 7 { return err(format.Err.Corrupt) }
+    loop k in 0..4 { if h.bytes[k] >= 1024 { return err(format.Err.Corrupt) } }
+    return if h.states[0] < 64 && h.states[1] < 64 && h.states[2] < 256 { ok() } else { err(format.Err.Corrupt) }
+}
+
+fn read_steps(often: []u16, log: i64, kind: i64, out: ^Entry) -> bool {
+    var t: [256]u32 = [0; 256]
+    if !read_table(often, log, ^t[0]) { return false }
+    loop i in 0..1 << log {
+        let x = t[i]
+        let sym = (x >> 8 & 0xff) as i64
+        let more = match kind { 0 => PLAIN_BITS[sym] as i64 1 => LEN_BITS[sym] as i64 _ => far_bits(sym) }
+        let base = match kind { 0 => PLAIN_BASE[sym] as i64 1 => LEN_BASE[sym] as i64 _ => far_base(sym) }
+        out[i] = Entry { next: (x >> 16) as u16, bits: x as u8, more: more as u8, base: base as u32 }
+    }
+    return true
+}
+
+// Near the beginning. Not by its address, which would keep it out of the registers all the while.
+fn filled(z: bits.Back) -> bits.Back {
+    var y = z
+    y.fill_checked()
+    return y
+}
+
+// Those as they are, four codes in turn.
+fn read_literals(b: *Block, data: []u8, h: *Told) -> void ! format.Err {
+    let t = ^b.bytes[0]
+    let out = ^b.literals[0]
+    var z = filled(bits.Back.new(data))
+    z.drop(h.empty[0])
+    var (s0, s1, s2, s3) = (h.bytes[0], h.bytes[1], h.bytes[2], h.bytes[3])
+    var i = 0
+    loop i < h.many {
+        if z.is_near_end() { z = filled(z) } else { z.fill() }
+        let (a, c, d, e) = (t[s0], t[s1], t[s2], t[s3])
+        s0 = (a >> 16) as i64 + z.take((a & 0xff) as u64) as i64
+        s1 = (c >> 16) as i64 + z.take((c & 0xff) as u64) as i64
+        s2 = (d >> 16) as i64 + z.take((d & 0xff) as u64) as i64
+        s3 = (e >> 16) as i64 + z.take((e & 0xff) as u64) as i64
+        out[i] = (a >> 8) as u8
+        out[i + 1] = (c >> 8) as u8
+        out[i + 2] = (d >> 8) as u8
+        out[i + 3] = (e >> 8) as u8
+        i += 4
+    }
+    return if z.is_over() { err(format.Err.Corrupt) } else { ok() }
+}
+
+// Reads all of a block but its steps. `data` is all of it, and has to stay there while it is used.
+fn Block.open(b: *Block, data: []u8, h: *Told) -> void ! format.Err {
+    let often = h.often[..]
+    let steps = read_steps(often[0..20], 6, 0, ^b.plain[0]) && read_steps(often[20..40], 6, 1, ^b.len[0]) && read_steps(often[40..104], 8, 2, ^b.far[0])
+    if !steps || !read_table(often[104..], 10, ^b.bytes[0]) {
+        return err(format.Err.Corrupt)
+    }
+    try read_literals(b, data[h.head..h.head + h.first], h)
+    b.many = h.many
+    b.taken = 0
+    b.steps = h.steps
+    b.size = h.size
+    b.states = h.states
+    b.last = 0
+    b.z = bits.Back.new(data[h.head + h.first..h.head + h.first + h.second])
+    b.z.fill_checked()
+    b.z.drop(h.empty[1])
+    return ok()
+}
+
+// The most one step gives.
+let PIECE = 2674
+
+// Unpacks up to the end of the block, or until `stop` is reached. A distance may go back to the beginning of `t.out`.
+fn Block.run(b: *Block, t: *To, stop: i64) -> void ! format.Err {
+    var z = b.z
+    var (s0, s1, s2) = (b.states[0], b.states[1], b.states[2])
+    var last = b.last
+    var steps = b.steps
+    var from = b.taken
+    var o = t.o
+    let begun = o
+    let out = t.out
+    let literals = ^b.literals[0]
+    let (plains, lens, fars) = (^b.plain[0], ^b.len[0], ^b.far[0])
+    loop steps > 0 && o < stop {
+        if z.is_near_end() { z = filled(z) } else { z.fill() }
+        let a = plains[s0]
+        let x = z.take((a.bits + a.more) as u64) as i64
+        s0 = a.next as i64 + (x >> a.more as i64)
+        let plain = a.base as i64 + (x & ((1 << a.more as i64) - 1))
+        let c = lens[s1]
+        let y = z.take((c.bits + c.more) as u64) as i64
+        s1 = c.next as i64 + (y >> c.more as i64)
+        let len = c.base as i64 + (y & ((1 << c.more as i64) - 1))
+        let d = fars[s2]
+        let w = z.take((d.bits + d.more) as u64) as i64
+        s2 = d.next as i64 + (w >> d.more as i64)
+        let far = d.base as i64 + (w & ((1 << d.more as i64) - 1))
+        if far != 0 { last = far }
+        steps -= 1
+        if plain > b.many - from || last == 0 || last > o + plain { return err(format.Err.Corrupt) }
+        if plain + len > t.room - o { return err(format.Err.TooLarge) }
+        if plain + len + copy.PAST <= t.there - o {
+            if plain <= 16 { copy.sixteen(^out[o], ^literals[from]) } else { copy.bytes(^out[o], ^literals[from], plain) }
+            o += plain
+            if last >= 16 && len <= 16 { copy.sixteen(^out[o], ^out[o - last]) } else { copy.repeat(^out[o], last, len) }
+        } else {
+            mem.copy_bytes(^out[o], ^literals[from], plain)
+            o += plain
+            copy.repeat_exact(^out[o], last, len)
+        }
+        o += len
+        from += plain
+    }
+    if z.is_over() { return err(format.Err.Corrupt) }
+    b.z = z
+    b.states = [s0, s1, s2]
+    b.last = last
+    b.steps = steps
+    b.taken = from
+    b.size -= o - begun
+    t.o = o
+    return if steps == 0 && b.size != 0 { err(format.Err.Corrupt) } else { ok() }
+}
+
+// What is under way. `Raw` has so many bytes still to come; and LZVN gives so many more.
+type Bare = { v: Vn, left: i64 }
+type Now = | Between | Raw(i64) | Steps | Vn(Bare) | Done
+
+// Everything a reader has but its input and output.
+type Core = {
+    now: Now = Now.Between,
+    b: *Block,
+    // How many bytes of the input the block takes that is under way.
+    len: i64 = 0,
+    first: bool = true,
+    alloc: mem.Allocator,
+}
+fn Core.new(alloc: mem.Allocator) -> Core { return Core { b: mem.create[Block](alloc), alloc } }
+fn Core.free(c: *Core) { mem.destroy[Block](c.alloc, c.b) }
+
+// The head of the next block. All of it is in memory then, but for a raw one, and its bytes are taken only when it is done.
+fn Core.open(c: *Core, from: *stream.In) -> void ! format.Err {
+    let first = c.first
+    let short = from.have(4) catch |e| {
+        // Even a beginning tells whether it is one of these.
+        let b = from.rest()
+        let n = if b.len < 3 { b.len } else { 3 }
+        return err(if e == format.Err.Truncated && first && (n == 0 || (b[0..n] as str) != "bvx"[0..n]) { format.Err.NotThis } else { e })
+    }
+    let mark = get32(short.ptr) as u32
+    c.first = false
+    if mark == END {
+        from.skip(4)
+        c.now = Now.Done
+        return ok()
+    }
+    if mark == RAW {
+        let b = try from.have(8)
+        let size = get32(^b.ptr[4])
+        from.skip(8)
+        c.now = Now.Raw(size)
+        return ok()
+    }
+    if mark == SMALL {
+        let b = try from.have(12)
+        let (size, len) = (get32(^b.ptr[4]), get32(^b.ptr[8]))
+        // Only what is short is packed like this in files.
+        if len > 1 << 24 { return err(format.Err.Unsupported) }
+        let all = try from.have(12 + len)
+        c.now = Now.Vn(Bare { v: Vn { data: all[12..] }, left: size })
+        c.len = 12 + len
+        return ok()
+    }
+    if mark != PACKED && mark != OPEN { return err(if first { format.Err.NotThis } else { format.Err.Corrupt }) }
+    var head = OPEN_HEAD
+    if mark == PACKED {
+        let b = try from.have(PACKED_HEAD)
+        head = get32(^b.ptr[24])
+        if head < PACKED_HEAD || head > OPEN_HEAD { return err(format.Err.Corrupt) }
+    }
+    var told = Told { head, size: 0, many: 0, steps: 0, first: 0, second: 0, empty: [0; 2], bytes: [0; 4], states: [0; 3], often: [0; 360] }
+    try read_head(try from.have(head), mark == OPEN, &told)
+    if told.first > LARGEST || told.second > LARGEST { return err(format.Err.Corrupt) }
+    c.len = head + told.first + told.second
+    try c.b.open(try from.have(c.len), &told)
+    c.now = Now.Steps
+    return ok()
+}
+
+// Unpacks to `t`, up to `stop` or a little beyond. Comes back earlier where it would have to wait for more, if it has given
+// something.
+fn Core.run(c: *Core, from: *stream.In, t: *To, stop: i64) -> void ! format.Err {
+    let begun = t.o
+    loop t.o < stop {
+        match c.now {
+            Done => { return ok() }
+            Between => {
+                if t.o > begun { return ok() }
+                try c.open(from)
+            }
+            Raw(n) => {
+                if n == 0 {
+                    c.now = Now.Between
+                    continue
+                }
+                if t.o > begun { return ok() }
+                let there = from.rest()
+                if there.len == 0 {
+                    if from.ended { return err(format.Err.Truncated) }
+                    try from.more()
+                    continue
+                }
+                var k = if n < there.len { n } else { there.len }
+                if k > stop - t.o { k = stop - t.o }
+                try t.plain(there, 0, k)
+                from.skip(k)
+                c.now = Now.Raw(n - k)
+            }
+            Steps => {
+                try c.b.run(t, stop)
+                if c.b.steps > 0 { continue }
+                from.skip(c.len)
+                c.now = Now.Between
+            }
+            Vn(small) => {
+                var s = small
+                let o = t.o
+                s.v.run(t, stop) catch |e| { return err(if e == format.Err.Truncated { format.Err.Corrupt } else { e }) }
+                s.left -= t.o - o
+                c.now = Now.Vn(s)
+                if s.left < 0 || (s.v.ended && (s.left != 0 || s.v.i != s.v.data.len)) { return err(format.Err.Corrupt) }
+                if !s.v.ended { continue }
+                from.skip(c.len)
+                c.now = Now.Between
+            }
+        }
+    }
+    return ok()
+}
+
+// How much there will be, by what the heads say; but no more than such blocks can hold. It stops at whatever is wrong, which is
+// not for this to tell.
+fn told(data: []u8) -> i64 {
+    let p = data.ptr
+    var i = 0
+    var sum = 0
+    loop data.len - i >= PACKED_HEAD {
+        let mark = get32(^p[i]) as u32
+        let size = get32(^p[i + 4])
+        let (most, len) = if mark == RAW {
+            (data.len - i, 8 + size)
+        } else if mark == SMALL {
+            let n = get32(^p[i + 8])
+            (n * 136, 12 + n)
+        } else if mark == PACKED {
+            let a = get64(^p[i + 8])
+            (part(a, 40, 20) * PIECE, get32(^p[i + 24]) + part(a, 20, 20) + part(get64(^p[i + 16]), 40, 20))
+        } else if mark == OPEN {
+            (get32(^p[i + 16]) * PIECE, OPEN_HEAD + get32(^p[i + 20]) + get32(^p[i + 24]))
+        } else {
+            break
+        }
+        if len > data.len - i { break }
+        sum += if size < most { size } else { most }
+        i += len
+    }
+    return sum
+}
+
+/// `data` unpacked, at most `most` bytes. `NotThis` if it does not begin like LZFSE; what follows its end is passed over.
+up fn decompress(data: []u8, most: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    var from = stream.In.of(data, alloc)
+    var c = Core.new(alloc)
+    defer c.free()
+    var out = vec.Vec.new[u8](alloc)
+    errdefer out.free()
+    let size = told(data)
+    out.try_reserve((if size < most { size } else { most }) + PIECE + SPARE) catch { return err(format.Err.NoMemory) }
+    loop c.now != Now.Done {
+        // Room for one step more at least, and never for more than is allowed.
+        let least = if most - out.len < PIECE { most - out.len } else { PIECE }
+        if out.cap - out.len <= least + SPARE {
+            let more = if out.len < 1 << 16 { 1 << 16 } else { out.len }
+            out.try_reserve((if more < most - out.len { more } else { most - out.len }) + PIECE + SPARE) catch { return err(format.Err.NoMemory) }
+        }
+        var t = To { out: out.ptr, o: out.len, room: out.cap - SPARE, there: out.cap }
+        // Nothing may come after the last byte, and that has to be seen.
+        var stop = t.room - PIECE
+        if most <= t.room {
+            t.room = most
+            stop = most + 1
+        }
+        try c.run(&from, &t, stop)
+        out.len = t.o
+    }
+    return ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Writing
+
+let RULES = find.Rules { window: WINDOW }
+
+// So many states for each symbol that comes, `1 << log` in all, as fair as it can be.
+fn share(counts: []u32, log: i64, out: []u16) {
+    var total = 0
+    loop c in counts { total += c as i64 }
+    // Where nothing comes the first has them all: there are readers that ask for a full table even then.
+    if total == 0 {
+        out[0] = (1 << log) as u16
+        return
+    }
+    var sum = 0
+    loop i in 0..counts.len {
+        let c = counts[i] as i64
+        if c == 0 { continue }
+        let f = (c << log) / total
+        out[i] = (if f == 0 { 1 } else { f }) as u16
+        sum += out[i] as i64
+    }
+    // One more goes to whom it saves the most bits, and one less is taken where it costs the fewest.
+    loop sum != 1 << log {
+        let more = sum < 1 << log
+        var best = -1
+        var value: f64 = 0.0
+        loop i in 0..counts.len {
+            let f = out[i] as f64
+            if out[i] == 0 || (!more && out[i] == 1) { continue }
+            let v = counts[i] as f64 / (if more { f + 0.5 } else { f - 0.5 })
+            if best < 0 || (if more { v > value } else { v < value }) {
+                best = i
+                value = v
+            }
+        }
+        out[best] = (if more { out[best] + 1 } else { out[best] - 1 }) as u16
+        sum += if more { 1 } else { -1 }
+    }
+}
+
+// How a state changes with a symbol: from `from` on by `bits` bits, below that by one fewer; and what is added then.
+type Move = { from: i32, bits: i32, add: [2]i32 }
+fn moves(often: []u16, log: i64, out: ^Move) {
+    var at = 0
+    loop i in 0..often.len {
+        let f = often[i] as i64
+        if f == 0 { continue }
+        let k = log - (63 - word.clz(f as u64) as i64)
+        let less = if k == 0 { 0 } else { 1 << (log - k + 1) }
+        out[i] = Move { from: ((f << k) - (1 << log)) as i32, bits: k as i32, add: [(at - f + less) as i32, (at - f + (1 << (log - k))) as i32] }
+        at += f
+    }
+}
+fn move(m: Move, state: i64, w: *bits.LowOut) -> i64 {
+    let high = if state >= m.from as i64 { 1 } else { 0 }
+    let k = m.bits as i64 - 1 + high
+    w.put(state as u64 & (((1 as u64) << k as u64) - 1), k as u64)
+    return (state >> k) + m.add[high] as i64
+}
+// How many bits of the last byte are left empty.
+fn empty(w: *bits.LowOut) -> u64 { return (8 - (w.n & 7)) & 7 }
+
+type Trip = { plain: u16, len: u16, far: u32 }
+type Packing = {
+    f: find.Find,
+    steps: vec.Vec[find.Step],
+    // The block that is being gathered: its bytes as they are, its steps, the last distance, and where in the data it began,
+    // how long.
+    literals: vec.Vec[u8],
+    trips: vec.Vec[Trip],
+    last: i64 = 0,
+    begun: i64 = 0,
+    size: i64 = 0,
+    out: vec.Vec[u8],
+}
+fn Packing.new(e: Effort, size: i64, alloc: mem.Allocator) -> Packing {
+    return Packing {
+        f: find.Find.new(e.find, RULES, size, alloc),
+        steps: vec.Vec.new[find.Step](alloc),
+        literals: vec.Vec.new[u8](alloc),
+        trips: vec.Vec.new[Trip](alloc),
+        out: vec.Vec.new[u8](alloc),
+    }
+}
+// All but what was written.
+fn Packing.free(k: *Packing) {
+    k.f.free()
+    k.steps.free()
+    k.literals.free()
+    k.trips.free()
+}
+
+fn put32(out: *vec.Vec[u8], x: i64) { loop k in 0..4 { out.push((x >> (8 * k)) as u8) } }
+fn set64(p: ^u8, x: u64) { (p as ^u64)[0] = x }
+
+fn write_often(often: *Often, to: ^u8) -> i64 {
+    var w = bits.LowOut { at: to }
+    loop n in often[..] {
+        let x = n as u64
+        if x < 2 {
+            w.put(x << 1, 2)
+        } else if x < 4 {
+            w.put(1 | (x - 2) << 2, 3)
+        } else if x < 8 {
+            w.put(3 | (x - 4) << 3, 5)
+        } else if x < 24 {
+            w.put(7 | (x - 8) << 4, 8)
+        } else {
+            w.put(15 | (x - 24) << 4, 14)
+        }
+        w.flush()
+    }
+    return w.finish(to)
+}
+
+// Writes what was gathered as a block; or the bytes of `data` themselves, if that is shorter.
+fn Packing.close(k: *Packing, data: []u8) {
+    if k.size == 0 { return }
+    // Four streams in turn need as many bytes each.
+    loop (k.literals.len & 3) != 0 { k.literals.push(k.literals.ptr[k.literals.len - 1]) }
+    var counts: [360]u32 = [0; 360]
+    loop t in k.trips.slice() {
+        counts[symbol(PLAIN_BASE[..], t.plain as i64)] += 1
+        counts[20 + symbol(LEN_BASE[..], t.len as i64)] += 1
+        counts[40 + far_symbol(t.far as i64)] += 1
+    }
+    loop b in k.literals.slice() { counts[104 + b as i64] += 1 }
+    var often: Often = [0; 360]
+    var table: [360]Move = [Move { from: 0, bits: 0, add: [0; 2] }; 360]
+    var at = 0
+    loop c in 0..4 {
+        let to = at + SYMBOLS[c]
+        share(counts[at..to], LOGS[c], often[at..to])
+        moves(often[at..to], LOGS[c], ^table[at])
+        at = to
+    }
+    // What a byte as it is costs here, so that the next block passes over repeats that cost more.
+    if k.literals.len >= 2048 {
+        var bits = 0.0
+        loop i in 104..360 { if counts[i] > 0 { bits += counts[i] as f64 * (10.0 - math.log2(often[i] as f64)) } }
+        k.f.plain = (bits * 16.0 / k.literals.len as f64) as i64 + 1
+    }
+    let head = k.out.len
+    k.out.reserve(OPEN_HEAD + k.literals.len * 5 / 4 + k.trips.len * 7 + 64)
+    let p = ^k.out.ptr[head]
+    let first = PACKED_HEAD + write_often(&often, ^p[PACKED_HEAD])
+    var w = bits.LowOut { at: ^p[first] }
+    var s: [4]i64 = [0; 4]
+    var i = k.literals.len
+    loop i > 0 {
+        i -= 4
+        loop j in 0..4 { s[3 - j] = move(table[104 + k.literals.ptr[i + 3 - j] as i64], s[3 - j], &w) }
+        w.flush()
+    }
+    let first_empty = empty(&w)
+    let second = first + w.finish(^p[first])
+    // A reader takes eight bytes at once from the end on, and there have to be so many.
+    set64(^p[second], 0)
+    w = bits.LowOut { at: ^p[second + 8] }
+    var v: [3]i64 = [0; 3]
+    i = k.trips.len
+    loop i > 0 {
+        i -= 1
+        let t = k.trips.ptr[i]
+        let far = far_symbol(t.far as i64)
+        w.put((t.far as i64 - far_base(far)) as u64, far_bits(far) as u64)
+        v[2] = move(table[40 + far], v[2], &w)
+        w.flush()
+        let len = symbol(LEN_BASE[..], t.len as i64)
+        w.put((t.len as i64 - LEN_BASE[len] as i64) as u64, LEN_BITS[len] as u64)
+        v[1] = move(table[20 + len], v[1], &w)
+        let plain = symbol(PLAIN_BASE[..], t.plain as i64)
+        w.put((t.plain as i64 - PLAIN_BASE[plain] as i64) as u64, PLAIN_BITS[plain] as u64)
+        v[0] = move(table[plain], v[0], &w)
+        w.flush()
+    }
+    let second_empty = empty(&w)
+    let end = second + 8 + w.finish(^p[second + 8])
+    (p as ^u32)[0] = PACKED
+    (p as ^u32)[1] = k.size as u32
+    set64(^p[8], k.literals.len as u64 | (second - first) as u64 << 20 | k.trips.len as u64 << 40 | (7 - first_empty) << 60)
+    set64(^p[16], (s[0] | s[1] << 10 | s[2] << 20 | s[3] << 30 | (end - second) << 40) as u64 | (7 - second_empty) << 60)
+    set64(^p[24], (first | v[0] << 32 | v[1] << 42 | v[2] << 52) as u64)
+    k.out.len = head + end
+    // Where the data has moved on, it was a long one, and those become much shorter.
+    if end >= k.size + 8 && k.begun >= 0 {
+        k.out.len = head
+        put32(&k.out, RAW as i64)
+        put32(&k.out, k.size)
+        k.out.extend(data[k.begun..k.begun + k.size])
+    }
+    k.begun += k.size
+    k.size = 0
+    k.last = 0
+    k.literals.clear()
+    k.trips.clear()
+}
+
+// One step that fits into the codes. `at` is where its bytes are.
+fn Packing.step(k: *Packing, data: []u8, at: i64, plain: i64, len: i64, back: i64) {
+    if k.trips.len == STEPS || k.literals.len + plain > LITERALS { k.close(data) }
+    // Without a repeat any distance does, and the last one takes the fewest bits.
+    let far = if len > 0 { back } else if k.last > 0 { k.last } else { 1 }
+    k.trips.push(Trip { plain: plain as u16, len: len as u16, far: (if far == k.last { 0 } else { far }) as u32 })
+    k.last = far
+    k.literals.extend(data[at..at + plain])
+    k.size += plain + len
+}
+
+// Packs `data[from..to]`, which follows what was packed before. The last block stays open.
+fn Packing.add(k: *Packing, data: []u8, from: i64, to: i64) {
+    k.steps.clear()
+    k.f.steps(data, 0, from, to, &k.steps)
+    var at = from
+    loop s in k.steps.slice() {
+        var plain = s.plain as i64
+        loop plain > MOST_PLAIN {
+            k.step(data, at, MOST_PLAIN, 0, 0)
+            at += MOST_PLAIN
+            plain -= MOST_PLAIN
+        }
+        var len = s.len as i64
+        loop plain + len > 0 {
+            let n = if len < MOST_LEN { len } else { MOST_LEN }
+            k.step(data, at, plain, n, s.far as i64)
+            at += plain + n
+            len -= n
+            plain = 0
+        }
+    }
+}
+
+// Up to so many bytes LZVN may be shorter, which has no tables.
+let SHORT = 4096
+
+/// `data` packed as a `.lzfse` file.
+up fn compress(data: []u8, effort: Effort, alloc: mem.Allocator) -> vec.Vec[u8] {
+    var k = Packing.new(effort, data.len, alloc)
+    defer k.free()
+    var at = 0
+    loop at < data.len {
+        let to = if data.len - at < 1 << 18 { data.len } else { at + (1 << 18) }
+        k.add(data, at, to)
+        at = to
+    }
+    k.close(data)
+    if data.len > 0 && data.len < SHORT {
+        var small = compress_lzvn(data, effort, alloc)
+        defer small.free()
+        if small.len + 12 < k.out.len {
+            k.out.clear()
+            put32(&k.out, SMALL as i64)
+            put32(&k.out, data.len)
+            put32(&k.out, small.len)
+            k.out.extend(small.slice())
+        }
+    }
+    put32(&k.out, END as i64)
+    return k.out
+}
+
+// ---------------------------------------------------------------------------
+// A part at a time
+
+/// What a `Reader` is to do.
+up type Reading = {
+    /// How many bytes may come out in all.
+    most: i64 = 1 << 40,
+}
+
+/// Unpacks as it is read: an `io.Reader` over another. Takes 700 KB of memory, and more only for a large block of LZVN.
+up type Reader = {
+    from: stream.In,
+    w: stream.Window,
+    c: Core,
+    left: i64,
+    failed: ?format.Err,
+}
+
+/// Reads the first bytes of `from`: `NotThis` if they are not LZFSE's.
+up fn Reader.new(from: io.Reader, how: Reading, alloc: mem.Allocator) -> Reader ! format.Err {
+    var r = Reader {
+        from: stream.In.new(from, 65536, alloc),
+        w: try stream.Window.new(WINDOW, 65536 + PIECE + SPARE, alloc),
+        c: Core.new(alloc),
+        left: how.most,
+        failed: null,
+    }
+    errdefer {
+        r.from.free()
+        r.w.free()
+        r.c.free()
+    }
+    try r.c.open(&r.from)
+    return ok(r)
+}
+up fn Reader.free(r: *Reader) {
+    r.from.free()
+    r.w.free()
+    r.c.free()
+}
+
+/// The next bytes, as many as there are at once and `buf` has room for; 0 at the end. After a failure `why` has it.
+up fn Reader.read_some(r: *Reader, buf: []u8) -> i64 ! io.IoErr {
+    if buf.len == 0 { return ok(0) }
+    if r.failed != null { return err(io.IoErr.Failed) }
+    loop r.w.at == r.w.given && r.c.now != Now.Done {
+        r.w.make_room()
+        let o = r.w.at
+        var t = To { out: r.w.buf.ptr, o, room: o + 65536 + PIECE, there: r.w.buf.len }
+        var stop = o + 65536
+        if r.left < 65536 + PIECE {
+            t.room = o + r.left
+            stop = t.room + 1
+        }
+        r.c.run(&r.from, &t, stop) catch |e| {
+            r.failed = e
+            return err(io.IoErr.Failed)
+        }
+        r.w.at = t.o
+        r.left -= t.o - o
+    }
+    return ok(r.w.give(buf))
+}
+/// Why reading failed, `null` if it did not.
+up fn Reader.why(r: *Reader) -> ?format.Err { return r.failed }
+
+/// Packs what is written to it: an `io.Writer` to another. Takes 3 MB of memory with `Usual`.
+up type Writer = {
+    to: stream.Out,
+    k: Packing,
+    // What was written and may still be referred to, how much of that is packed, and whether anything went out.
+    hold: vec.Vec[u8],
+    at: i64,
+    effort: Effort,
+    sent: bool,
+    done: bool,
+}
+
+/// Packs to `to`. `finish` has to be called at the end; `free` in any case.
+up fn Writer.new(to: io.Writer, effort: Effort, alloc: mem.Allocator) -> Writer {
+    return Writer { to: stream.Out { to }, k: Packing.new(effort, 1 << 40, alloc), hold: vec.Vec.new[u8](alloc), at: 0, effort, sent: false, done: false }
+}
+fn Writer.send(w: *Writer) {
+    if w.k.out.len > 0 { w.sent = true }
+    w.to.send(w.k.out.slice())
+    w.k.out.clear()
+}
+/// Sends on all there is so far, so that the other end can read it. A block that is not full packs less well.
+up fn Writer.flush(w: *Writer) {
+    w.k.add(w.hold.slice(), w.at, w.hold.len)
+    w.at = w.hold.len
+    w.k.close(w.hold.slice())
+    w.send()
+}
+/// Takes all of `b`, and says how many bytes that was: 0 once writing to the other failed.
+up fn Writer.write_some(w: *Writer, b: []u8) -> i64 {
+    if w.to.failed || w.done { return 0 }
+    let part = 1 << 18
+    var at = 0
+    loop at < b.len {
+        let room = part - (w.hold.len - w.at)
+        let n = if b.len - at < room { b.len - at } else { room }
+        w.hold.extend(b[at..at + n])
+        at += n
+        if n < room { break }
+        w.k.add(w.hold.slice(), w.at, w.hold.len)
+        w.at = w.hold.len
+        w.send()
+        if w.hold.len < 4 * part { continue }
+        let gone = w.hold.len - WINDOW
+        mem.move_bytes(w.hold.ptr, ^w.hold.ptr[gone], WINDOW)
+        w.hold.truncate(WINDOW)
+        w.k.f.moved(gone)
+        w.k.begun -= gone
+        w.at = WINDOW
+    }
+    return if w.to.failed { 0 } else { b.len }
+}
+/// Writes the end. `Failed` if anything did not arrive.
+up fn Writer.finish(w: *Writer) -> void ! format.Err {
+    if !w.done {
+        if !w.sent && w.hold.len < SHORT {
+            var all = compress(w.hold.slice(), w.effort, w.hold.alloc)
+            defer all.free()
+            w.to.send(all.slice())
+        } else {
+            w.flush()
+            put32(&w.k.out, END as i64)
+            w.send()
+        }
+        w.done = true
+    }
+    return if w.to.failed { err(format.Err.Failed) } else { ok() }
+}
+/// Gives its memory back. Without `finish` before it, what was written is refused as `Truncated`.
+up fn Writer.free(w: *Writer) {
+    w.k.free()
+    w.k.out.free()
+    w.hold.free()
+}
+
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use kit.compress.base.prove
+
+// As `prove` wants it.
+test type Alone = { e: Effort }
+test fn Alone.compress(w: *Alone, data: []u8, alloc: mem.Allocator) -> vec.Vec[u8] { return compress_lzvn(data, w.e, alloc) }
+test fn Alone.decompress(w: *Alone, data: []u8, most: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    return decompress_lzvn(data, most, alloc)
+}
+test type Whole = { e: Effort }
+test fn Whole.compress(w: *Whole, data: []u8, alloc: mem.Allocator) -> vec.Vec[u8] { return compress(data, w.e, alloc) }
+test fn Whole.decompress(w: *Whole, data: []u8, most: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    return decompress(data, most, alloc)
+}
+test fn Whole.pack(w: *Whole, data: []u8, to: io.Writer, piece: i64, alloc: mem.Allocator) -> void ! format.Err {
+    var x = Writer.new(to, w.e, alloc)
+    defer x.free()
+    var at = 0
+    loop at < data.len {
+        let n = if data.len - at < piece { data.len - at } else { piece }
+        if x.write_some(data[at..at + n]) != n { return err(format.Err.Failed) }
+        at += n
+    }
+    return x.finish()
+}
+test fn Whole.unpack(w: *Whole, from: io.Reader, to: io.Writer, piece: i64, alloc: mem.Allocator) -> void ! format.Err {
+    var r = try Reader.new(from, Reading { }, alloc)
+    defer r.free()
+    return prove.pump(&r, to, piece, alloc)
+}
+
+test "both are right, whole and in parts" {
+    loop e in [Fast, Usual, Smallest][..] {
+        var b = Alone { e }
+        let bare = prove.right(&b, prove.Promise { checked: false }, &testing.alloc)
+        assert(bare == null)
+        var w = Whole { e }
+        let wrong = prove.right(&w, prove.Promise { checked: false }, &testing.alloc)
+        assert(wrong == null)
+        let cut = prove.streams(&w, &w, &testing.alloc)
+        assert(cut == null)
+    }
+}
+
+test "after a flush the other end has all there is, and asks for nothing" {
+    var to = prove.Sink { out: vec.Vec.new[u8](&testing.alloc) }
+    defer to.out.free()
+    var w = Writer.new(&to, Usual, &testing.alloc)
+    defer w.free()
+    var all = vec.Vec.new[u8](&testing.alloc)
+    defer all.free()
+    loop part in ["a", "hello, are you there?", "", "yes, I am there, are you there? hello", "x"][..] {
+        all.extend(^part[..])
+        let _ = w.write_some(^part[..])
+        w.flush()
+        var wire = prove.Wire { data: to.out.slice() }
+        var r = try Reader.new(&wire, Reading { }, &testing.alloc)
+        defer r.free()
+        assert(prove.arrives(&r, all.slice()))
+    }
+}
+
+// By hand, from the names of the steps in the reference: one of every kind.
+test "LZVN by the letter" {
+    let b: [30]u8 = [
+        // "abcd" as it is; a small distance with one byte before 3 more; the last one again with two before 4.
+        0xe4, 97, 98, 99, 100, 1 << 6 | 0, 4, 101, 2 << 6 | 1 << 3 | 6, 102, 103,
+        // Three from the last alone; a middle distance, 11 from 9 back; a large one, 4 from 5 back.
+        0xf3, 0xa0 | 2, 9 << 2 | 0, 0, 0 << 6 | 1 << 3 | 7, 5, 0,
+        // Nothing, twice; 17 of the last.
+        14, 22, 0xf0, 1, 6, 0, 0, 0, 0, 0, 0, 0,
+    ]
+    var x = try decompress_lzvn(b[..], 100, &testing.alloc)
+    defer x.free()
+    var want = vec.Vec.new[u8](&testing.alloc)
+    defer want.free()
+    want.extend("abcde")
+    // How long each repeat is, and from how far.
+    loop i, s in [(3, 4), (4, 4), (3, 4), (11, 9), (4, 5), (17, 5)][..] {
+        let (len, far) = s
+        if i == 1 { want.extend("fg") }
+        loop _ in 0..len { want.push(want.ptr[want.len - far]) }
+    }
+    assert((x.slice() as str) == (want.slice() as str))
+}
+
+test "a raw block, one after another, and what is none of these" {
+    var b = vec.Vec.new[u8](&testing.alloc)
+    defer b.free()
+    b.extend("bvx-")
+    put32(&b, 3)
+    b.extend("abc")
+    b.extend("bvx-")
+    put32(&b, 2)
+    b.extend("debvx$and more")
+    var x = try decompress(b.slice(), 5, &testing.alloc)
+    defer x.free()
+    assert((x.slice() as str) == "abcde")
+    loop bad in ["", "b", "bx", "bvy-", "bvx?", "bvx-ab"][..] {
+        var e = format.Err.Failed
+        var y = decompress(^bad[..], 5, &testing.alloc) catch |w| {
+            e = w
+            vec.Vec.new[u8](&testing.alloc)
+        }
+        y.free()
+        assert(e == (if bad == "b" || bad == "bvx-ab" { format.Err.Truncated } else { format.Err.NotThis }))
+    }
+}
+
+test "distances and lengths have their symbols" {
+    loop far in 0..WINDOW + 1 {
+        let s = far_symbol(far)
+        assert(far >= far_base(s) && far - far_base(s) < 1 << far_bits(s) && s < 64)
+    }
+    loop n in 0..MOST_LEN + 1 {
+        let s = symbol(LEN_BASE[..], n)
+        assert(n - LEN_BASE[s] as i64 < 1 << LEN_BITS[s] as i64)
+    }
+}

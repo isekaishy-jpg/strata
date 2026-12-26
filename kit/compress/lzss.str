@@ -1,0 +1,642 @@
+//! LZSS, the simplest packing of all, in whatever layout the other side has: consoles, small devices, old games. A flag, then a byte as
+//! it is or a distance and a length. The code is small and reading takes no memory but the output. Between two programs of one's own
+//! `lz4` is faster and `zstd` smaller.
+//!
+//!     let small = lzss.compress(data, lzss.Yaz0, lzss.Smallest, alloc)
+//!     var back = try lzss.decompress(small.slice(), lzss.Yaz0, 1 << 20, alloc)     // at most 1 MB
+//!
+//! `Slz1`, `Yaz0`, `Lz10`, `Lz11`, `Heatshrink` and `Okumura` are layouts, and anyone can write one more.
+
+use std.mem
+use std.vec
+use kit.compress.base.bits
+use kit.compress.base.copy
+use kit.compress.base.find
+use kit.compress.format
+
+/// Where it says which of the two follows.
+up type Flags =
+    /// A bit right in front of each, and all of it one stream of bits, the highest of each byte first.
+    | Stream
+    /// Eight bits in a byte in front of the eight they are about, the highest first.
+    | High
+    /// The same, the lowest first.
+    | Low
+    /// A byte: below 128 there follow as many bytes as they are, and one; from 128 on it is a repeat of so many and `least`, and its
+    /// distance follows in two bytes, the low one first.
+    | Tag
+
+/// How a length is said that is too long for `len_bits`.
+up type Long =
+    /// Not at all.
+    | Never
+    /// The length is 1 for a repeat of `least`, and at 0 one more byte has it, counted from the first that did not fit.
+    | Byte
+    /// At 0 it has 8 bits, at 1 it has 16, in front of the distance.
+    | Digits
+
+/// What is in front of it.
+up type Head =
+    | None
+    /// "SLZ1", then the size, 4 bytes, the low one first.
+    | Slz
+    /// "Yaz0", then the size, 4 bytes, the high one first, then 8 noughts.
+    | Yaz
+    /// This byte, then the size in 3 bytes, the low one first; or noughts, and then in 4.
+    | Kind(u8)
+
+up type Layout = {
+    head: Head = Head.None,
+    flags: Flags = Flags.High,
+    /// The flag of a byte as it is; the other is a repeat.
+    plain: u8 = 1,
+    /// A distance and a length: the bits of each, 16 together unless `flags` is `Stream`.
+    far_bits: u64 = 12,
+    len_bits: u64 = 4,
+    /// The shortest repeat: 3 or more.
+    least: i64 = 3,
+    long: Long = Long.Never,
+    /// The low byte of the distance stands first, and its high bits above the length.
+    low_first: bool = false,
+    /// Not how far back it is, but at which place of a ring as long as the window; the first byte goes to this one.
+    ring: ?i64 = null,
+    /// What lies before the beginning, and may be referred to; `null` if nothing does.
+    before: ?u8 = null,
+}
+
+/// The one of this kit, up to version 1.10.3 `kit.compress.lz`: "SLZ1".
+up let Slz1: Layout = Layout { head: Head.Slz, flags: Flags.Tag, len_bits: 7 }
+/// Nintendo's, from the 64 on. Files end in .szs, or begin with "Yaz0".
+up let Yaz0: Layout = Layout { head: Head.Yaz, long: Long.Byte }
+/// The one that the Game Boy Advance and the DS unpack by themselves.
+up let Lz10: Layout = Layout { head: Head.Kind(0x10), plain: 0 }
+/// The same with longer repeats, from the DS on.
+up let Lz11: Layout = Layout { head: Head.Kind(0x11), plain: 0, long: Long.Digits }
+/// Heatshrink's, for devices with hardly any memory, as its program writes it. In a device it is mostly `far_bits: 8`.
+up let Heatshrink: Layout = Layout { flags: Flags.Stream, far_bits: 11, len_bits: 4 }
+/// Haruhiko Okumura's program of 1989, and the many old games that took it over.
+up let Okumura: Layout = Layout { flags: Flags.Low, low_first: true, ring: 4096 - 18, before: 32 }
+
+fn Layout.window(l: *Layout) -> i64 { return if l.flags == Flags.Tag { 4096 } else { 1 << l.far_bits as i64 } }
+// The longest that fits, and that there is.
+fn Layout.short(l: *Layout) -> i64 {
+    return match l.long {
+        Never => l.least + (1 << l.len_bits as i64) - 1
+        Byte => l.least + (1 << l.len_bits as i64) - 2
+        Digits => 1 << l.len_bits as i64
+    }
+}
+fn Layout.most(l: *Layout) -> i64 {
+    return match l.long {
+        Never => l.short()
+        Byte => l.short() + 256
+        Digits => 0x111 + 0xffff
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reading
+
+// How long it is and where the head ends; a size of -1 if it does not say.
+type Told = { size: i64, at: i64 }
+fn read_head(d: []u8, l: *Layout) -> Told ! format.Err {
+    match l.head {
+        None => { return ok(Told { size: -1, at: 0 }) }
+        Kind(kind) => {
+            if d.len > 0 && d[0] != kind { return err(format.Err.NotThis) }
+            if d.len < 4 { return err(format.Err.Truncated) }
+            let n = d[1] as i64 | d[2] as i64 << 8 | d[3] as i64 << 16
+            if n != 0 { return ok(Told { size: n, at: 4 }) }
+            if d.len < 8 { return err(format.Err.Truncated) }
+            return ok(Told { size: (^d.ptr[4] as ^u32)[0] as i64, at: 8 })
+        }
+        _ => {}
+    }
+    let big = l.head == Head.Yaz
+    let name = if big { "Yaz0" } else { "SLZ1" }
+    let there = if d.len < 4 { d.len } else { 4 }
+    if (d[..there] as str) != name[..there] { return err(format.Err.NotThis) }
+    let at = if big { 16 } else { 8 }
+    if d.len < at { return err(format.Err.Truncated) }
+    var n = 0
+    loop k in 0..4 { n = n << 8 | d[if big { 4 + k } else { 7 - k }] as i64 }
+    return ok(Told { size: n, at })
+}
+
+// So much more room than there has to be is used for speed.
+let SPARE: i64 = 32
+
+// Where the repeat goes, and from where it comes.
+type To = { out: ^u8, o: i64, room: i64, there: i64 }
+
+fn To.repeat(t: *To, l: *Layout, place: i64, len: i64) -> void ! format.Err {
+    var far = place + 1
+    let ring = l.ring
+    if ring != null {
+        far = (t.o + ring - place) & (l.window() - 1)
+        if far == 0 { far = l.window() }
+    }
+    if far < 1 { return err(format.Err.Corrupt) }
+    if len > t.room - t.o { return err(format.Err.TooLarge) }
+    var left = len
+    if far > t.o {
+        let fill = l.before
+        if fill == null { return err(format.Err.Corrupt) }
+        loop far > t.o && left > 0 {
+            t.out[t.o] = fill
+            t.o += 1
+            left -= 1
+        }
+        if left == 0 { return ok() }
+    }
+    if left + SPARE <= t.there - t.o { copy.repeat(^t.out[t.o], far, left) } else { copy.repeat_exact(^t.out[t.o], far, left) }
+    t.o += left
+    return ok()
+}
+
+// Whether the end of the input is the end, or it said there is more.
+fn ended(size: i64, o: i64) -> i64 ! format.Err { return if size < 0 { ok(o) } else { err(format.Err.Truncated) } }
+
+fn read_bits(d: []u8, l: *Layout, size: i64, to: To) -> i64 ! format.Err {
+    var t = to
+    var z = bits.High.new(d)
+    let pair = l.far_bits + l.len_bits
+    loop t.o != size {
+        z.fill_checked()
+        let plain = z.take(1) as u8 == l.plain
+        let x = z.take(if plain { 8 } else { pair }) as i64
+        // What is left of the last byte is not enough for one more.
+        if z.is_over() { return ended(size, t.o) }
+        if plain {
+            if t.o == t.room { return err(format.Err.TooLarge) }
+            t.out[t.o] = x as u8
+            t.o += 1
+        } else {
+            try t.repeat(l, x >> l.len_bits as i64, l.least + (x & ((1 << l.len_bits as i64) - 1)))
+        }
+    }
+    return ok(t.o)
+}
+
+fn read_tags(d: []u8, l: *Layout, size: i64, to: To) -> i64 ! format.Err {
+    var t = to
+    var i = 0
+    loop t.o != size {
+        if i == d.len { return ended(size, t.o) }
+        let tag = d[i] as i64
+        i += 1
+        if tag >= 128 {
+            if d.len - i < 2 { return err(format.Err.Truncated) }
+            try t.repeat(l, d[i] as i64 + (d[i + 1] as i64 << 8) - 1, tag - 128 + l.least)
+            i += 2
+            continue
+        }
+        let n = tag + 1
+        if n > d.len - i { return err(format.Err.Truncated) }
+        if n > t.room - t.o { return err(format.Err.TooLarge) }
+        mem.copy_bytes(^t.out[t.o], ^d.ptr[i], n)
+        i += n
+        t.o += n
+    }
+    return ok(t.o)
+}
+
+fn read_bytes(d: []u8, l: *Layout, size: i64, to: To) -> i64 ! format.Err {
+    var t = to
+    let p = d.ptr
+    let short = l.len_bits as i64
+    // The byte with the flags, and how many of them are left.
+    var flags: u32 = 0
+    var left: u32 = 0
+    var i = 0
+    loop t.o != size {
+        if left == 0 && i < d.len {
+            flags = p[i] as u32
+            left = 8
+            i += 1
+        }
+        if i >= d.len { return ended(size, t.o) }
+        left -= 1
+        let flag = (flags >> (if l.flags == Flags.Low { 7 - left } else { left })) & 1
+        if flag as u8 == l.plain {
+            if t.o == t.room { return err(format.Err.TooLarge) }
+            t.out[t.o] = p[i]
+            t.o += 1
+            i += 1
+            continue
+        }
+        if d.len - i < 2 { return err(format.Err.Truncated) }
+        let (a, b) = (p[i] as i64, p[i + 1] as i64)
+        i += 2
+        var x = a << 8 | b
+        var len = x >> l.far_bits as i64
+        if l.low_first {
+            len = b & ((1 << short) - 1)
+            x = a | (b >> short) << 8
+        }
+        match l.long {
+            Never => { len += l.least }
+            Byte => {
+                if len > 0 {
+                    len += l.least - 1
+                } else {
+                    if i == d.len { return err(format.Err.Truncated) }
+                    len = p[i] as i64 + l.short() + 1
+                    i += 1
+                }
+            }
+            Digits => {
+                if len > 1 {
+                    len += 1
+                } else {
+                    // Four bits more of the length, or twelve, and then the distance.
+                    let more = 1 + len
+                    if d.len - i < more { return err(format.Err.Truncated) }
+                    loop _ in 0..more {
+                        x = x << 8 | p[i] as i64
+                        i += 1
+                    }
+                    len = if more == 1 { (x >> 12 & 0xff) + 0x11 } else { (x >> 12 & 0xffff) + 0x111 }
+                }
+            }
+        }
+        try t.repeat(l, x & (l.window() - 1), len)
+    }
+    return ok(t.o)
+}
+
+fn read(d: []u8, l: *Layout, size: i64, to: To) -> i64 ! format.Err {
+    return match l.flags {
+        Stream => read_bits(d, l, size, to)
+        Tag => read_tags(d, l, size, to)
+        _ => read_bytes(d, l, size, to)
+    }
+}
+
+/// `data` unpacked, at most `most` bytes. What follows the end is passed over.
+up fn decompress(data: []u8, layout: Layout, most: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    var l = layout
+    let told = try read_head(data, &l)
+    if told.size > most { return err(format.Err.TooLarge) }
+    // As much as it says, or may be, but no more than so few bytes can become.
+    var room = if told.size < 0 { most } else { told.size }
+    if room / l.most() > data.len { room = data.len * l.most() }
+    var out = vec.Vec.new[u8](alloc)
+    errdefer out.free()
+    out.try_reserve(room + SPARE) catch { return err(format.Err.NoMemory) }
+    out.len = try read(data[told.at..], &l, told.size, To { out: out.ptr, o: 0, room, there: out.cap })
+    return ok(out)
+}
+
+/// Unpacks `data` to the front of `room` and says how many bytes that was; `TooLarge` if it does not fit. Takes no memory.
+up fn decompress_into(data: []u8, layout: Layout, room: []u8) -> i64 ! format.Err {
+    var l = layout
+    let told = try read_head(data, &l)
+    if told.size > room.len { return err(format.Err.TooLarge) }
+    return read(data[told.at..], &l, told.size, To { out: room.ptr, o: 0, room: room.len, there: room.len })
+}
+
+/// How long `data` says that it is unpacked; `null` if it does not, or is something else.
+up fn size(data: []u8, layout: Layout) -> ?i64 {
+    var l = layout
+    let told = read_head(data, &l) catch { return null }
+    return if told.size < 0 { null } else { told.size }
+}
+
+// ---------------------------------------------------------------------------
+// Writing
+
+/// How hard to look: `Usual` or `Smallest`.
+up type Effort = { steps: fn([]u8, *Layout, *vec.Vec[find.Step]) }
+
+// Bits for a repeat, with its flag.
+fn price(l: *Layout, n: i64) -> u32 {
+    if l.flags == Flags.Tag { return 24 }
+    let pair = (1 + l.far_bits + l.len_bits) as u32
+    if n <= l.short() { return pair }
+    return if n <= l.short() + 256 { pair + 8 } else { pair + 16 }
+}
+
+fn rules(l: *Layout) -> find.Rules {
+    // Okumura's program never went further back than the window without the longest repeat, and nor do we.
+    return find.Rules { least: l.least, most: l.most(), window: if l.ring == null { l.window() } else { l.window() - l.most() } }
+}
+
+fn usual(data: []u8, l: *Layout, out: *vec.Vec[find.Step]) {
+    var f = find.Find.new(find.Chained, rules(l), data.len, out.alloc)
+    defer f.free()
+    f.steps(data, 0, 0, data.len, out)
+}
+
+// More than this is taken as it is, and not in parts.
+let WHOLE: i64 = 272
+
+// The best way from each byte to the end, from the last one on.
+fn best(data: []u8, l: *Layout, out: *vec.Vec[find.Step]) {
+    let n = data.len
+    let alloc = out.alloc
+    let how = find.How { look: find.Chained.look, bits: 15, links: 1, tries: 1 << 20, enough: WHOLE + 1 }
+    var f = find.Find.new(how, rules(l), n, alloc)
+    defer f.free()
+    // The longest repeat at each byte. A shorter one can be had at the same distance.
+    let found = mem.alloc_array[find.Best](alloc, n + 1)
+    defer mem.free_array[find.Best](alloc, found, n + 1)
+    var i = 0
+    loop i < n {
+        let m = f.longest(data, 0, i, n)
+        found[i] = m
+        i += 1
+        var k = 1
+        loop m.len - k as i64 > WHOLE {
+            found[i] = find.Best { len: m.len - k as i64, far: m.far }
+            i += 1
+            k += 1
+        }
+    }
+    // Bits from here to the end, when a byte as it is came before, and when not: with `Tag` the first of them costs a byte more.
+    let within = mem.alloc_array[u32](alloc, n + 1)
+    defer mem.free_array[u32](alloc, within, n + 1)
+    let fresh = mem.alloc_array[u32](alloc, n + 1)
+    defer mem.free_array[u32](alloc, fresh, n + 1)
+    within[n] = 0
+    fresh[n] = 0
+    let one: u32 = if l.flags == Flags.Tag { 8 } else { 9 }
+    let first: u32 = if l.flags == Flags.Tag { 8 } else { 0 }
+    i = n
+    loop i > 0 {
+        i -= 1
+        let m = found[i]
+        let plain = one + within[i + 1]
+        var cost: u32 = 0xffffffff
+        var len = 0
+        if m.len > WHOLE {
+            cost = price(l, m.len) + fresh[i + m.len]
+            len = m.len
+        } else {
+            loop k in l.least..m.len + 1 {
+                let c = price(l, k) + fresh[i + k]
+                if c <= cost {
+                    cost = c
+                    len = k
+                }
+            }
+        }
+        within[i] = if plain < cost { plain } else { cost }
+        fresh[i] = if first + plain < cost { first + plain } else { cost }
+        // What is taken here: a repeat is only in question if it is as cheap within a run too.
+        found[i].len = if cost <= plain { len } else { if cost <= first + plain { 0 - len } else { 0 } }
+    }
+    var from = 0
+    i = 0
+    loop i < n {
+        let m = found[i]
+        // Below nought: worth it only where no run is under way.
+        let len = if m.len < 0 && i == from { 0 - m.len } else { m.len }
+        if len <= 0 {
+            i += 1
+            continue
+        }
+        out.push(find.Step { plain: (i - from) as u32, len: len as u32, far: m.far as u32 })
+        i += len
+        from = i
+    }
+    out.push(find.Step { plain: (n - from) as u32, len: 0, far: 0 })
+}
+
+/// When nothing else is said.
+up let Usual: Effort = Effort { steps: usual }
+/// The fewest bits there can be, but for repeats of more than 272 bytes, which are taken as they come. Takes 24 bytes of memory for
+/// each of the data.
+up let Smallest: Effort = Effort { steps: best }
+
+fn write_head(l: *Layout, n: i64, out: *vec.Vec[u8]) {
+    match l.head {
+        None => {}
+        Slz => {
+            out.extend("SLZ1")
+            loop k in 0..4 { out.push((n >> (8 * k)) as u8) }
+        }
+        Yaz => {
+            out.extend("Yaz0")
+            loop k in 0..4 { out.push((n >> (24 - 8 * k)) as u8) }
+            loop _ in 0..8 { out.push(0) }
+        }
+        Kind(kind) => {
+            let large = n == 0 || n >= 1 << 24
+            out.push(kind)
+            loop k in 0..3 { out.push(if large { 0 } else { (n >> (8 * k)) as u8 }) }
+            if large { loop k in 0..4 { out.push((n >> (8 * k)) as u8) } }
+        }
+    }
+}
+
+fn write_bits(data: []u8, l: *Layout, steps: []find.Step, to: ^u8) -> i64 {
+    var w = bits.HighOut { at: to }
+    let plain = l.plain as u64
+    var i = 0
+    loop s in steps {
+        loop _ in 0..s.plain as i64 {
+            w.put(plain << 8 | data[i] as u64, 9)
+            w.flush()
+            i += 1
+        }
+        if s.len == 0 { break }
+        w.put(1 - plain, 1)
+        w.put((s.far - 1) as u64 << l.len_bits | (s.len as i64 - l.least) as u64, l.far_bits + l.len_bits)
+        w.flush()
+        i += s.len as i64
+    }
+    return w.finish(to)
+}
+
+fn write_tags(data: []u8, l: *Layout, steps: []find.Step, to: ^u8) -> i64 {
+    var p = to
+    var i = 0
+    loop s in steps {
+        var left = s.plain as i64
+        loop left > 0 {
+            let n = if left < 128 { left } else { 128 }
+            p[0] = (n - 1) as u8
+            mem.copy_bytes(^p[1], ^data.ptr[i], n)
+            p = ^p[n + 1]
+            i += n
+            left -= n
+        }
+        if s.len == 0 { break }
+        p[0] = (128 + s.len as i64 - l.least) as u8
+        p[1] = s.far as u8
+        p[2] = (s.far >> 8) as u8
+        p = ^p[3]
+        i += s.len as i64
+    }
+    return p as i64 - to as i64
+}
+
+// Bytes with their flags in a byte before every eight.
+type Flagged = { p: ^u8, flags: ^u8, n: i64 = 8, low: bool }
+fn Flagged.flag(w: *Flagged, x: u8) {
+    if w.n == 8 {
+        w.flags = w.p
+        w.flags[0] = 0
+        w.p = ^w.p[1]
+        w.n = 0
+    }
+    w.flags[0] |= x << (if w.low { w.n } else { 7 - w.n }) as u8
+    w.n += 1
+}
+fn Flagged.byte(w: *Flagged, x: i64) {
+    w.p[0] = x as u8
+    w.p = ^w.p[1]
+}
+
+fn write_bytes(data: []u8, l: *Layout, steps: []find.Step, to: ^u8) -> i64 {
+    var w = Flagged { p: to, flags: to, low: l.flags == Flags.Low }
+    var i = 0
+    loop s in steps {
+        loop _ in 0..s.plain as i64 {
+            w.flag(l.plain)
+            w.byte(data[i] as i64)
+            i += 1
+        }
+        if s.len == 0 { break }
+        w.flag(1 - l.plain)
+        let n = s.len as i64
+        let ring = l.ring
+        let place = if ring == null { s.far as i64 - 1 } else { (i + ring - s.far as i64) & (l.window() - 1) }
+        i += n
+        if l.low_first {
+            w.byte(place)
+            w.byte((place >> 8) << l.len_bits as i64 | (n - l.least))
+            continue
+        }
+        let fits = n <= l.short()
+        if l.long == Long.Digits && !fits {
+            let x = if n <= 0x110 { (n - 0x11) << 12 } else { 1 << 28 | (n - 0x111) << 12 }
+            if n > 0x110 { w.byte(x >> 24) }
+            w.byte(x >> 16)
+            w.byte(x >> 8 | place >> 8)
+            w.byte(place)
+            continue
+        }
+        let len = match l.long {
+            Never => n - l.least
+            Byte => if fits { n - l.least + 1 } else { 0 }
+            Digits => n - 1
+        }
+        let x = len << l.far_bits as i64 | place
+        w.byte(x >> 8)
+        w.byte(x)
+        if !fits { w.byte(n - l.short() - 1) }
+    }
+    return w.p as i64 - to as i64
+}
+
+/// `data` packed in `layout`. A layout with a size in front holds 4 GB.
+up fn compress(data: []u8, layout: Layout, effort: Effort, alloc: mem.Allocator) -> vec.Vec[u8] {
+    var l = layout
+    assert(l.least >= 3 && (l.flags == Flags.Stream || l.flags == Flags.Tag || l.far_bits + l.len_bits == 16))
+    var steps = vec.Vec.new[find.Step](alloc)
+    defer steps.free()
+    effort.steps(data, &l, &steps)
+    var out = vec.Vec.new[u8](alloc)
+    write_head(&l, data.len, &out)
+    // Nothing takes more than a byte and its flag for each byte.
+    out.reserve(data.len + data.len / 8 + 64)
+    let to = ^out.ptr[out.len]
+    out.len += match l.flags {
+        Stream => write_bits(data, &l, steps.slice(), to)
+        Tag => write_tags(data, &l, steps.slice(), to)
+        _ => write_bytes(data, &l, steps.slice(), to)
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use kit.compress.base.prove
+
+// As `prove` wants it.
+test type Whole = { l: Layout, e: Effort }
+test fn Whole.compress(w: *Whole, data: []u8, alloc: mem.Allocator) -> vec.Vec[u8] { return compress(data, w.l, w.e, alloc) }
+test fn Whole.decompress(w: *Whole, data: []u8, most: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    return decompress(data, w.l, most, alloc)
+}
+
+test let ALL: [6]Layout = [Slz1, Yaz0, Lz10, Lz11, Heatshrink, Okumura]
+
+test "every layout gives the data back, and what is damaged does no harm" {
+    loop l in ALL[..] {
+        var w = Whole { l, e: Usual }
+        let wrong = prove.right(&w, prove.Promise { checked: false }, &testing.alloc)
+        assert(wrong == null)
+    }
+}
+
+test "`Smallest` is never larger, and all fits in just the room there is" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    loop s in prove.samples(20000, &arena)[..] {
+        loop l in ALL[..] {
+            let a = compress(s.data, l, Usual, &arena)
+            let b = compress(s.data, l, Smallest, &arena)
+            assert(b.len <= a.len)
+            let room = mem.alloc_bytes(&arena, s.data.len)
+            assert((decompress_into(b.slice(), l, room[0..s.data.len]) catch -1) == s.data.len)
+            assert((room[0..s.data.len] as str) == (s.data as str))
+            assert((decompress_into(b.slice(), l, room[0..s.data.len - 1]) catch -1) == -1)
+        }
+    }
+}
+
+test "what version 1.10.3 packed is read" {
+    let text = "Strata native x86_64 compiler! Strata native x86_64 compiler! And something else, something new."
+    let old: [71]u8 = [
+        83, 76, 90, 49, 96, 0, 0, 0, 30, 83, 116, 114, 97, 116, 97, 32, 110, 97, 116, 105,
+        118, 101, 32, 120, 56, 54, 95, 54, 52, 32, 99, 111, 109, 112, 105, 108, 101, 114, 33, 32,
+        156, 31, 0, 18, 65, 110, 100, 32, 115, 111, 109, 101, 116, 104, 105, 110, 103, 32, 101, 108,
+        115, 101, 44, 136, 16, 0, 3, 110, 101, 119, 46,
+    ]
+    var x = try decompress(old[..], Slz1, text.len, &testing.alloc)
+    defer x.free()
+    let told = size(old[..], Slz1)
+    assert((x.slice() as str) == text && told != null && told == text.len)
+}
+
+test "a size that cannot be true takes no memory" {
+    let bad: [10]u8 = [0x53, 0x4c, 0x5a, 0x31, 0xff, 0xff, 0xff, 0x7f, 0, 0x41]
+    var one = prove.Counted { inner: &testing.alloc }
+    var why = format.Err.Failed
+    var x = decompress(bad[..], Slz1, 1 << 40, &one) catch |e| {
+        why = e
+        vec.Vec.new[u8](&testing.alloc)
+    }
+    x.free()
+    assert(why == format.Err.Truncated && one.most < 4096)
+}
+
+// Written by hand from each format's description.
+test "bytes by the letter of the descriptions" {
+    // "abc", then nine more of it.
+    let yaz0: [22]u8 = [0x59, 0x61, 0x7A, 0x30, 0, 0, 0, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0xE0, 97, 98, 99, 0x70, 2]
+    let lz10: [10]u8 = [0x10, 12, 0, 0, 0x10, 97, 98, 99, 0x60, 2]
+    let lz11: [10]u8 = [0x11, 12, 0, 0, 0x10, 97, 98, 99, 0x80, 2]
+    // 0xFEE is the place of the first byte.
+    let okumura: [6]u8 = [0x07, 97, 98, 99, 0xEE, 0xF6]
+    let want = "abcabcabcabc"
+    loop k in 0..4 {
+        let b = [yaz0[..], lz10[..], lz11[..], okumura[..]][k]
+        let l = [Yaz0, Lz10, Lz11, Okumura][k]
+        var x = try decompress(b, l, 100, &testing.alloc)
+        defer x.free()
+        assert((x.slice() as str) == want)
+        var y = compress(^want[..], l, Smallest, &testing.alloc)
+        defer y.free()
+        assert((y.slice() as str) == (b as str))
+    }
+    // Blanks from before the beginning.
+    let blanks: [3]u8 = [0, 0, 0x02]
+    var x = try decompress(blanks[..], Okumura, 100, &testing.alloc)
+    defer x.free()
+    assert((x.slice() as str) == "     ")
+}

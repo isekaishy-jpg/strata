@@ -1,6 +1,6 @@
 # `kit.audio`: sound
 
-Reference for Strata `v1.10.3`: what the kit holds and what it expects of its caller. For signatures, settings and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/audio/mixer.str`). Each opens with what it is for and an example.
+Reference for Strata `v1.10.5`: what the kit holds and what it expects of its caller. For signatures, settings and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/audio/mixer.str`). Each opens with what it is for and an example.
 
 Playing, mixing, streaming, sounds in a world, effects, reading and writing files, recording, measuring. Windows' devices by WASAPI; everything else without a device too, in tests and tools. The whole kit is written in Strata and needs no library. Two parts of it, Opus and the ears for headphones, bring licences that a program which has them passes on: [LICENCES.txt](LICENCES.txt).
 

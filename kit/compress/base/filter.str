@@ -1,0 +1,372 @@
+//! What changes bytes so that a packer finds more in them, and is taken back after unpacking: the jumps of programs, and
+//! differences.
+//!
+//!     var f = filter.Filter.new(filter.X86, false)
+//!     let n = f.pass(program)                             // in place; up to 15 bytes at the end are left, for they may be half a jump
+//!     var b = filter.Filter.new(filter.X86, true)         // the way back, over the same bytes from the first one on
+//!     var c = filter.Chain.new([filter.delta(4), filter.Arm64][..], false)      // one after the other
+//!
+//! Jumps and calls say how far away something is, so two calls of the same function differ. With the place added to each they
+//! are the same: a tenth less for a program is usual. `delta` is for sounds, pictures and numbers in rows.
+//!
+//! `xz` and 7z have these filters, and here they are to the bit as there. What is left at the end goes in front of what comes
+//! next, and stays as it is if nothing does. Data that are no program of the kind come back just the same.
+
+use std.mem
+
+/// One kind of filter. `turn` changes `data`, whose first byte is `at` bytes from the beginning, and says how much of it is
+/// done.
+///
+/// `number` is what `.xz` calls it; `align` is what the place where it begins has to be a multiple of; `by` is only for
+/// `delta`.
+up type Kind = { number: i64, align: i64 = 1, by: i64 = 0, turn: fn(*Filter, []u8, u32) -> i64 }
+
+up type Filter = {
+    kind: Kind,
+    /// Whether it is the way back.
+    back: bool,
+    /// The place of the next byte. A program that is told to begin elsewhere than at 0 has that here from the start.
+    at: u32 = 0,
+    // For x86: where the last thing was that looked like a jump, and what was before it.
+    last: u32 = 0,
+    seen: u32 = 0,
+    // For differences: the last bytes as they were.
+    before: [256]u8 = [0; 256],
+}
+up fn Filter.new(kind: Kind, back: bool) -> Filter { return Filter { kind, back, last: 0 -% 5 } }
+/// Changes `data`, which goes on where the last call left off, and says how much of it is done.
+up fn Filter.pass(j: *Filter, data: []u8) -> i64 {
+    let turn = j.kind.turn
+    let n = turn(j, data, j.at)
+    j.at = j.at +% n as u32
+    return n
+}
+
+// Each byte less the one `by` before it.
+fn differences(j: *Filter, b: []u8, _at: u32) -> i64 {
+    let (by, p) = (j.kind.by, b.ptr)
+    if b.len < by {
+        // Too short to have all of its own that come next.
+        loop i in 0..b.len {
+            let x = p[i]
+            let old = j.before[0]
+            mem.move_bytes(^j.before[0], ^j.before[1], by - 1)
+            p[i] = if j.back { x +% old } else { x -% old }
+            j.before[by - 1] = if j.back { p[i] } else { x }
+        }
+        return b.len
+    }
+    var next: [256]u8 = [0; 256]
+    if j.back {
+        loop i in 0..by { p[i] = p[i] +% j.before[i] }
+        loop i in by..b.len { p[i] = p[i] +% p[i - by] }
+        mem.copy_bytes(^next[0], ^p[b.len - by], by)
+    } else {
+        mem.copy_bytes(^next[0], ^p[b.len - by], by)
+        var i = b.len
+        loop i > by {
+            i -= 1
+            p[i] = p[i] -% p[i - by]
+        }
+        loop k in 0..by { p[k] = p[k] -% j.before[k] }
+    }
+    j.before = next
+    return b.len
+}
+
+// A distance made a place, or the way back.
+fn Filter.moved(j: *Filter, x: u32, by: u32) -> u32 { return if j.back { x -% by } else { x +% by } }
+
+fn low(b: []u8, i: i64) -> u32 { return b[i] as u32 | b[i + 1] as u32 << 8 | b[i + 2] as u32 << 16 | b[i + 3] as u32 << 24 }
+fn high(b: []u8, i: i64) -> u32 { return b[i] as u32 << 24 | b[i + 1] as u32 << 16 | b[i + 2] as u32 << 8 | b[i + 3] as u32 }
+fn put_low(b: []u8, i: i64, v: u32) { loop k in 0..4 { b[i + k] = (v >> (8 * k) as u32) as u8 } }
+fn put_high(b: []u8, i: i64, v: u32) { loop k in 0..4 { b[i + k] = (v >> (24 - 8 * k) as u32) as u8 } }
+
+// Whether a distance with this highest byte is one: programs are smaller than 16 MB.
+fn near(b: u32) -> bool { return b == 0 || b == 0xff }
+fn x86(j: *Filter, b: []u8, at: u32) -> i64 {
+    if b.len < 5 { return 0 }
+    var (seen, last, i) = (j.seen, j.last, 0)
+    if at -% last > 5 { last = at -% 5 }
+    loop i <= b.len - 5 {
+        if (b[i] & 0xfe) != 0xe8 {
+            i += 1
+            continue
+        }
+        let here = at +% i as u32
+        let since = here -% last
+        last = here
+        if since > 5 { seen = 0 } else { loop _ in 0..since as i64 { seen = (seen & 0x77) << 1 } }
+        let top = b[i + 4] as u32
+        if !near(top) || seen >> 1 > 4 || seen >> 1 == 3 {
+            i += 1
+            seen |= if near(top) { 0x11 } else { 1 }
+            continue
+        }
+        var x = low(b, i + 1)
+        var y: u32 = 0
+        loop {
+            y = j.moved(x, here +% 5)
+            if seen == 0 { break }
+            // It lies over one before it that was passed by, and must not come to look like something else.
+            let k: u32 = match seen >> 1 {
+                0 => 0
+                1 => 8
+                4 => 24
+                _ => 16
+            }
+            if !near((y >> (24 - k)) & 255) { break }
+            x = y ^ (((1 as u64) << (32 - k) as u64) - 1) as u32
+        }
+        put_low(b, i + 1, (y & 0x01ffffff) | (0 -% ((y >> 24) & 1)) << 24)
+        i += 5
+        seen = 0
+    }
+    j.seen = seen
+    j.last = last
+    return i
+}
+
+fn power_pc(j: *Filter, b: []u8, at: u32) -> i64 {
+    var i = 0
+    loop i + 4 <= b.len {
+        let x = high(b, i)
+        if (x & 0xfc000003) == 0x48000001 { put_high(b, i, 0x48000001 | (j.moved(x & 0x03fffffc, at +% i as u32) & 0x03fffffc)) }
+        i += 4
+    }
+    return i
+}
+
+fn arm(j: *Filter, b: []u8, at: u32) -> i64 {
+    var i = 0
+    loop i + 4 <= b.len {
+        if b[i + 3] == 0xeb { put_low(b, i, 0xeb000000 | ((j.moved(low(b, i) << 2, at +% i as u32 +% 8) >> 2) & 0xffffff)) }
+        i += 4
+    }
+    return i
+}
+
+fn thumb(j: *Filter, b: []u8, at: u32) -> i64 {
+    var i = 0
+    loop i + 4 <= b.len {
+        if (b[i + 1] & 0xf8) == 0xf0 && (b[i + 3] & 0xf8) == 0xf8 {
+            let x = (b[i + 1] & 7) as u32 << 19 | b[i] as u32 << 11 | (b[i + 3] & 7) as u32 << 8 | b[i + 2] as u32
+            let y = j.moved(x << 1, at +% i as u32 +% 4) >> 1
+            put_low(b, i, 0xf800f000 | ((y >> 19) & 7) << 8 | ((y >> 11) & 255) | ((y >> 8) & 7) << 24 | (y & 255) << 16)
+            i += 2
+        }
+        i += 2
+    }
+    return i
+}
+
+fn sparc(j: *Filter, b: []u8, at: u32) -> i64 {
+    var i = 0
+    loop i + 4 <= b.len {
+        let x = high(b, i)
+        if x >> 22 == 0x100 || x >> 22 == 0x1ff {
+            let y = j.moved(x << 2, at +% i as u32) >> 2
+            put_high(b, i, (((0 -% ((y >> 22) & 1)) << 22) & 0x3fffffff) | (y & 0x3fffff) | 0x40000000)
+        }
+        i += 4
+    }
+    return i
+}
+
+fn arm64(j: *Filter, b: []u8, at: u32) -> i64 {
+    var i = 0
+    loop i + 4 <= b.len {
+        let x = low(b, i)
+        let here = at +% i as u32
+        if x >> 26 == 0x25 {
+            put_low(b, i, 0x94000000 | (j.moved(x, here >> 2) & 0x03ffffff))
+        } else if (x & 0x9f000000) == 0x90000000 {
+            // The page of something, if it is less than 512 MB away.
+            let far = ((x >> 29) & 3) | ((x >> 3) & 0x001ffffc)
+            if ((far +% 0x00020000) & 0x001c0000) == 0 {
+                let y = j.moved(far, here >> 12)
+                put_low(b, i, (x & 0x9000001f) | (y & 3) << 29 | (y & 0x0003fffc) << 3 | ((0 -% (y & 0x00020000)) & 0x00e00000))
+            }
+        }
+        i += 4
+    }
+    return i
+}
+
+// Which of the three parts of sixteen bytes can be a jump, by the first five bits.
+let PARTS: [32]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 6, 6, 0, 0, 7, 7, 4, 4, 0, 0, 4, 4, 0, 0]
+fn itanium(j: *Filter, b: []u8, at: u32) -> i64 {
+    var i = 0
+    loop i + 16 <= b.len {
+        let parts = PARTS[(b[i] & 31) as i64]
+        loop part in 0..3 {
+            if ((parts >> part as u8) & 1) == 0 { continue }
+            let bit = 5 + 41 * part
+            let (from, cut) = (i + bit / 8, (bit % 8) as u64)
+            var x: u64 = 0
+            loop k in 0..6 { x |= b[from + k] as u64 << (8 * k) as u64 }
+            var y = x >> cut
+            if ((y >> 37) & 15) != 5 || ((y >> 9) & 7) != 0 { continue }
+            let far = ((y >> 13) & 0xfffff) as u32 | ((y >> 36) & 1) as u32 << 20
+            let to = (j.moved(far << 4, at +% i as u32) >> 4) as u64
+            y = (y & ~((0x8fffff as u64) << 13)) | (to & 0xfffff) << 13 | (to & 0x100000) << 16
+            x = (x & (((1 as u64) << cut) - 1)) | y << cut
+            loop k in 0..6 { b[from + k] = (x >> (8 * k) as u64) as u8 }
+        }
+        i += 16
+    }
+    return i
+}
+
+// Two that belong together: the first makes the upper part of an address in a register, the second uses that one.
+fn a_pair(first: u32, second: u32) -> bool { return (((first << 8) ^ (second -% 3)) & 0xf8003) == 0 }
+// What the way there makes of two: the register is the second, as no program has it, and what was the register stands at the
+// top.
+fn is_made(first: u32) -> bool { return (first -% 0x3117) << 18 < ((first >> 27) & 0x1d) }
+fn risc_v(j: *Filter, b: []u8, at: u32) -> i64 {
+    var i = 0
+    loop i + 8 <= b.len {
+        let here = at +% i as u32
+        if b[i] == 0xef && (b[i + 1] & 0x0d) == 0 {
+            let (b1, b2, b3) = (b[i + 1] as u32, b[i + 2] as u32, b[i + 3] as u32)
+            if j.back {
+                let y = ((b1 & 0xf0) << 13 | b2 << 9 | b3 << 1) -% here
+                b[i + 1] = ((b1 & 0x0f) | ((y >> 8) & 0xf0)) as u8
+                b[i + 2] = (((y >> 16) & 0x0f) | ((y >> 7) & 0x10) | ((y << 4) & 0xe0)) as u8
+                b[i + 3] = (((y >> 4) & 0x7f) | ((y >> 13) & 0x80)) as u8
+            } else {
+                let x = (b1 & 0xf0) << 8 | (b2 & 0x0f) << 16 | (b2 & 0x10) << 7 | (b2 & 0xe0) >> 4 | (b3 & 0x7f) << 4 | (b3 & 0x80) << 13
+                let y = x +% here
+                b[i + 1] = ((b1 & 0x0f) | ((y >> 13) & 0xf0)) as u8
+                b[i + 2] = (y >> 9) as u8
+                b[i + 3] = (y >> 1) as u8
+            }
+            i += 4
+        } else if (b[i] & 0x7f) == 0x17 {
+            let (x, second) = (low(b, i), low(b, i + 4))
+            if (x & 0xe80) != 0 {
+                if !a_pair(x, second) {
+                    i += 6
+                    continue
+                }
+                put_low(b, i, 0x117 | second << 12)
+                if j.back {
+                    put_low(b, i + 4, (x & 0xfffff000) +% (second >> 20))
+                } else {
+                    put_high(b, i + 4, (x & 0xfffff000) +% (second >> 20) -% ((second >> 19) & 0x1000) +% here)
+                }
+            } else {
+                if !is_made(x) {
+                    i += 4
+                    continue
+                }
+                let to = if j.back { high(b, i + 4) -% here } else { second }
+                put_low(b, i, 0x17 | (x >> 27) << 7 | ((if j.back { to +% 0x800 } else { to }) & 0xfffff000))
+                put_low(b, i + 4, x >> 12 | to << 20)
+            }
+            i += 8
+        } else {
+            i += 2
+        }
+    }
+    return i
+}
+
+/// The difference to the byte `by` before it, 1 to 256: 4 for sound of 16 bits with two sides, 3 or 4 for a picture.
+up fn delta(by: i64) -> Kind {
+    assert(by >= 1 && by <= 256)
+    return Kind { number: 3, by, turn: differences }
+}
+/// Windows', and most other computers'.
+up let X86: Kind = Kind { number: 4, turn: x86 }
+up let PowerPc: Kind = Kind { number: 5, align: 4, turn: power_pc }
+up let Itanium: Kind = Kind { number: 6, align: 16, turn: itanium }
+up let Arm: Kind = Kind { number: 7, align: 4, turn: arm }
+/// ARM with instructions of 16 bits.
+up let Thumb: Kind = Kind { number: 8, align: 2, turn: thumb }
+up let Sparc: Kind = Kind { number: 9, align: 4, turn: sparc }
+up let Arm64: Kind = Kind { number: 10, align: 4, turn: arm64 }
+up let RiscV: Kind = Kind { number: 11, align: 2, turn: risc_v }
+
+/// The most that a chain has.
+up let MOST = 3
+/// Filters one after the other, for bytes that come in parts.
+up type Chain = { all: [3]Filter, many: i64, done: [3]i64 = [0; 3] }
+
+/// `kinds` in the order in which they are applied before packing, also if it is the way back.
+up fn Chain.new(kinds: []Kind, back: bool) -> Chain {
+    assert(kinds.len <= MOST)
+    var c = Chain { all: [Filter.new(X86, back); 3], many: kinds.len }
+    loop i, k in kinds { c.all[if back { kinds.len - 1 - i } else { i }] = Filter.new(k, back) }
+    return c
+}
+/// Changes what it can of `data`, and says how much of it is done from the beginning on: all if it is the `last`. The next call
+/// has to have the rest at its front, as it is now, and new bytes after it.
+up fn Chain.pass(c: *Chain, data: []u8, last: bool) -> i64 {
+    var end = data.len
+    loop i in 0..c.many {
+        let f: *Filter = &c.all[i]
+        c.done[i] += f.pass(data[c.done[i]..end])
+        // What the last one leaves stays, and is for the next filter as good as done.
+        if last { c.done[i] = end }
+        end = c.done[i]
+    }
+    loop i in 0..c.many { c.done[i] -= end }
+    return end
+}
+
+// ---------------------------------------------------------------------------
+// Held against liblzma, both ways, in `tests/measure/compress_files.py`.
+
+test "all come back as they were, however they are cut" {
+    let kinds = [X86, PowerPc, Itanium, Arm, Thumb, Sparc, Arm64, RiscV, delta(1), delta(4), delta(100), delta(256)]
+    // The bytes that the kinds look for, so that there are jumps, halves of jumps and what only looks like it.
+    let likely: [16]u8 = [0xe8, 0xe9, 0, 0xff, 0x48, 0x01, 0xeb, 0xf0, 0xf8, 0x40, 0x7f, 0x94, 0x90, 0xef, 0x17, 0x11]
+    var seed: u32 = 7
+    var plain = [0 as u8; 20000]
+    loop i in 0..plain.len {
+        seed = seed *% 1103515245 +% 12345
+        plain[i] = if ((seed >> 28) & 3) != 0 { likely[((seed >> 16) & 15) as i64] } else { (seed >> 20) as u8 }
+    }
+    loop kind in kinds[..] {
+        var b = plain
+        var there = Filter.new(kind, false)
+        let n = there.pass(b[..])
+        assert(n > b.len - 16 && n <= b.len && (b[..] as str) != (plain[..] as str))
+        // In pieces it is the same.
+        var c = plain
+        var again = Filter.new(kind, false)
+        var (from, to) = (0, 0)
+        loop to < c.len {
+            to = if to + 77 < c.len { to + 77 } else { c.len }
+            from += again.pass(c[from..to])
+        }
+        assert((b[..] as str) == (c[..] as str))
+        var home = Filter.new(kind, true)
+        let _ = home.pass(b[..])
+        assert((b[..] as str) == (plain[..] as str))
+    }
+}
+
+test "several in a row are the same in parts as whole" {
+    var plain = [0 as u8; 5000]
+    loop i in 0..plain.len { plain[i] = if i % 7 < 2 { 0xe8 } else if i % 5 == 0 { 0xff } else { (i * i / 9) as u8 } }
+    let kinds = [delta(3), X86, Thumb]
+    var whole = plain
+    loop k in kinds[..] {
+        var f = Filter.new(k, false)
+        let _ = f.pass(whole[..])
+    }
+    loop piece in [1, 16, 999, 5000][..] {
+        var b = plain
+        loop back in [false, true][..] {
+            var c = Chain.new(kinds[..], back)
+            var (from, to) = (0, 0)
+            loop to < b.len {
+                to = if to + piece < b.len { to + piece } else { b.len }
+                from += c.pass(b[from..to], to == b.len)
+            }
+            assert(from == b.len && (b[..] as str) == (if back { plain[..] as str } else { whole[..] as str }))
+        }
+    }
+}

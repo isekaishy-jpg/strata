@@ -1,19 +1,18 @@
-//! CRC checksums.
-//! Cyclic redundancy checks of any width from 8 to 64 bits, in the parameter model the CRC
-//! catalogues use: a width, a polynomial, an initial value, whether input bytes and the
-//! result are bit-reflected, and a value the result is XORed with. `Crc.new` builds the
-//! 256-entry table a byte at a time needs; the common parameterisations below are constants,
-//! so their tables are worked out when compiling. Results are `u64`, holding `width` bits.
+//! Cyclic redundancy checks of any width from 8 to 64 bits, by the parameters that the catalogues of them use: a width, a
+//! polynomial, a value to begin with, whether the bits of the input and of the result go the other way about, and a value that
+//! the result is XORed with. The usual ones are constants here, and a program carries the tables of those it uses, 16 KB each.
 //!
-//!     let sum = crc.CRC32.checksum(data)          // one call
-//!     var c = crc.CRC32.start()                   // or in pieces
-//!     c = crc.CRC32.update(c, part1)
-//!     c = crc.CRC32.update(c, part2)
-//!     let same = crc.CRC32.finish(c)
+//!     let sum = crc.CRC32C.checksum(data)          // one call
+//!     var c = crc.CRC32C.start()                   // or in pieces
+//!     c = crc.CRC32C.update(c, part1)
+//!     c = crc.CRC32C.update(c, part2)
+//!     let same = crc.CRC32C.finish(c)
+//!
+//! A result is a `u64` that holds `width` bits. They find damage, not malice: whoever wants to can make bytes with any sum. For
+//! the CRC-32 of zip, gzip and PNG alone `std.hash.crc32` is as quick and has half the tables.
 
-up type CrcErr =
-    // The width must be from 8 to 64 bits.
-    | BadWidth
+use std.bits
+use kit.compress.format
 
 up type Crc = {
     width: i64,
@@ -22,126 +21,94 @@ up type Crc = {
     refin: bool,
     refout: bool,
     xorout: u64,
-    // For a byte value, what it does to the register: indexed by the byte the register's
-    // top (or, reflected, bottom) 8 bits combine with.
-    table: [256]u64,
+    // What a byte does to the register, by itself and with up to seven more after it. The register lies at the low end of 64
+    // bits if the bits of the input go the other way about, and at the high end if they do not, so that eight bytes are
+    // taken at once in either case, whatever the width.
+    table: [8][256]u64,
 }
 
 // The low `width` bits set.
-fn crc_mask(width: i64) -> u64 {
-    if width == 64 {
-        return 0xFFFFFFFFFFFFFFFF
-    }
-    return ((1 as u64) << width) - 1
-}
+fn low_bits(width: i64) -> u64 { return ~(0 as u64) >> (64 - width) }
 
-// `v` with its low `width` bits in the opposite order.
-fn crc_reflect(v: u64, width: i64) -> u64 {
-    var out: u64 = 0
-    var x = v
-    loop i in 0..width {
-        out = (out << 1) | (x & 1)
-        x = x >> 1
-    }
-    return out
-}
-
-// A CRC of `width` bits with polynomial `poly` (its top bit left out, as catalogues write
-// it), starting from `init`, reflecting input bytes if `refin` and the result if `refout`,
-// and XORing the result with `xorout`.
-up fn Crc.new(width: i64, poly: u64, init: u64, refin: bool, refout: bool, xorout: u64) -> Crc ! CrcErr {
-    if width < 8 || width > 64 {
-        return err(CrcErr.BadWidth)
-    }
-    let mask = crc_mask(width)
-    var c = Crc {
-        width: width,
-        poly: poly & mask,
-        init: init & mask,
-        refin: refin,
-        refout: refout,
-        xorout: xorout & mask,
-        table: [0; 256],
-    }
-    if refin {
-        // Bits arrive lowest first, so the register shifts right through a reflected
-        // polynomial.
-        let rpoly = crc_reflect(c.poly, width)
-        loop b in 0..256 {
-            var r = b as u64
-            loop k in 0..8 {
-                if (r & 1) != 0 {
-                    r = (r >> 1) ^ rpoly
-                } else {
-                    r = r >> 1
-                }
-            }
-            c.table[b] = r
+/// A CRC of `width` bits, 8 to 64, with the polynomial `poly`, its top bit left out as catalogues have it. `Unsupported` if the
+/// width is another.
+up fn Crc.new(width: i64, poly: u64, init: u64, refin: bool, refout: bool, xorout: u64) -> Crc ! format.Err {
+    if width < 8 || width > 64 { return err(format.Err.Unsupported) }
+    let mask = low_bits(width)
+    var c = Crc { width, poly: poly & mask, init: init & mask, refin, refout, xorout: xorout & mask, table: [[0; 256]; 8] }
+    let high = c.poly << (64 - width)
+    let low = bits.reverse(high)
+    loop b in 0..256 {
+        var r = if refin { b as u64 } else { (b as u64) << 56 }
+        loop _ in 0..8 {
+            if refin { r = if (r & 1) != 0 { (r >> 1) ^ low } else { r >> 1 } } else { r = if (r >> 63) != 0 { (r << 1) ^ high } else { r << 1 } }
         }
-    } else {
-        let top = (1 as u64) << (width - 1)
+        c.table[0][b] = r
+    }
+    loop k in 1..8 {
         loop b in 0..256 {
-            var r = (b as u64) << (width - 8)
-            loop k in 0..8 {
-                if (r & top) != 0 {
-                    r = ((r << 1) ^ c.poly) & mask
-                } else {
-                    r = (r << 1) & mask
-                }
-            }
-            c.table[b] = r
+            let r = c.table[k - 1][b]
+            c.table[k][b] = if refin { c.table[0][(r & 255) as i64] ^ (r >> 8) } else { c.table[0][(r >> 56) as i64] ^ (r << 8) }
         }
     }
     return ok(c)
 }
 
-// The register before any data.
+/// What to give `update` first.
 up fn Crc.start(self: *Crc) -> u64 {
-    if self.refin {
-        return crc_reflect(self.init, self.width)
-    }
-    return self.init
+    let r = self.init << (64 - self.width)
+    return if self.refin { bits.reverse(r) } else { r }
 }
 
-// The register after `data`.
+/// What `reg` becomes by `data`. It means nothing before `finish`.
 up fn Crc.update(self: *Crc, reg: u64, data: []u8) -> u64 {
+    let t = &self.table
+    let p = data.ptr
     var r = reg
+    var i = 0
     if self.refin {
-        loop byte in data {
-            r = self.table[((r ^ (byte as u64)) & 0xFF) as i64] ^ (r >> 8)
+        loop i + 8 <= data.len {
+            let w = (^p[i] as ^u64)[0] ^ r
+            let a = t[7][(w & 255) as i64] ^ t[6][((w >> 8) & 255) as i64] ^ t[5][((w >> 16) & 255) as i64] ^ t[4][((w >> 24) & 255) as i64]
+            let b = t[3][((w >> 32) & 255) as i64] ^ t[2][((w >> 40) & 255) as i64] ^ t[1][((w >> 48) & 255) as i64] ^ t[0][(w >> 56) as i64]
+            r = a ^ b
+            i += 8
+        }
+        loop i < data.len {
+            r = t[0][((r ^ (p[i] as u64)) & 255) as i64] ^ (r >> 8)
+            i += 1
         }
         return r
     }
-    let mask = crc_mask(self.width)
-    let shift = self.width - 8
-    loop byte in data {
-        let i = ((r >> shift) ^ (byte as u64)) & 0xFF
-        r = (self.table[i as i64] ^ (r << 8)) & mask
+    loop i + 8 <= data.len {
+        // The first byte, which is the lowest of the word, meets the top of the register.
+        let w = (^p[i] as ^u64)[0] ^ bits.swap_bytes(r)
+        let a = t[7][(w & 255) as i64] ^ t[6][((w >> 8) & 255) as i64] ^ t[5][((w >> 16) & 255) as i64] ^ t[4][((w >> 24) & 255) as i64]
+        let b = t[3][((w >> 32) & 255) as i64] ^ t[2][((w >> 40) & 255) as i64] ^ t[1][((w >> 48) & 255) as i64] ^ t[0][(w >> 56) as i64]
+        r = a ^ b
+        i += 8
+    }
+    loop i < data.len {
+        r = t[0][((r >> 56) ^ (p[i] as u64)) as i64] ^ (r << 8)
+        i += 1
     }
     return r
 }
 
-// The checksum of everything given to `update`.
+/// The checksum of all that was given to `update`.
 up fn Crc.finish(self: *Crc, reg: u64) -> u64 {
-    var r = reg
-    // The register holds the result reflected exactly when input was.
-    if self.refin != self.refout {
-        r = crc_reflect(r, self.width)
-    }
-    return (r ^ self.xorout) & crc_mask(self.width)
+    // The low bits, either way about.
+    var r = if self.refin { reg } else { reg >> (64 - self.width) }
+    if self.refin != self.refout { r = bits.reverse(r) >> (64 - self.width) }
+    return (r ^ self.xorout) & low_bits(self.width)
 }
 
-// The checksum of `data`.
-up fn Crc.checksum(self: *Crc, data: []u8) -> u64 {
-    return self.finish(self.update(self.start(), data))
-}
+/// The checksum of `data`.
+up fn Crc.checksum(self: *Crc, data: []u8) -> u64 { return self.finish(self.update(self.start(), data)) }
 
 // A constant CRC: its parameters are known to be valid.
 fn crc_known(width: i64, poly: u64, init: u64, refin: bool, refout: bool, xorout: u64) -> Crc {
-    let c = Crc.new(width, poly, init, refin, refout, xorout) catch {
-        return Crc { width: 0, poly: 0, init: 0, refin: false, refout: false, xorout: 0, table: [0; 256] }
-    }
-    return c
+    return Crc.new(width, poly, init, refin, refout, xorout) catch { panic("a width that no CRC has") }
 }
 
 // The common parameterisations, named as the CRC catalogues name them. Each table is worked
@@ -161,9 +128,7 @@ up let CRC64_XZ: Crc = crc_known(64, 0x42F0E1EBA9EA3693, 0xFFFFFFFFFFFFFFFF, tru
 up let CRC64_ECMA182: Crc = crc_known(64, 0x42F0E1EBA9EA3693, 0, false, false, 0)
 up let CRC64_GO_ISO: Crc = crc_known(64, 0x1B, 0xFFFFFFFFFFFFFFFF, true, true, 0xFFFFFFFFFFFFFFFF)
 
-// =================================================================================
-// Tests
-// =================================================================================
+// ---------------------------------------------------------------------------
 
 test fn reflect_bits(v: u64, n: i64) -> u64 {
     var acc: u64 = 0
@@ -249,7 +214,7 @@ test "every preset matches the catalogue and a bitwise reference, whole and in p
 test "a width a crc cannot have is refused" {
     var refused = false
     let _ = Crc.new(4, 0x3, 0, false, false, 0) catch |e| {
-        refused = match e { CrcErr.BadWidth => true }
+        refused = match e { Unsupported => true _ => false }
         CRC8
     }
     assert(refused)

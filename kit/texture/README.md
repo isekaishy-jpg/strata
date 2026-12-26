@@ -1,6 +1,6 @@
 # `kit.texture`: procedural textures
 
-Reference for Strata `v1.10.3`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/texture/bake.str`).
+Reference for Strata `v1.10.5`: what the kit holds and what it expects of its caller. For signatures and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/texture/bake.str`).
 
 `kit.texture` creates tileable surface data without a graphics device. The CPU tools depend on `kit.procgen`, `kit.math`, `kit.jobs` and `kit.openpbr`. Run `strata test kit/tests/texture_bake.str --both --no-cache` from the Strata checkout.
 

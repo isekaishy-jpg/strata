@@ -1,0 +1,130 @@
+//! RPM, the packages of Red Hat's, SUSE's and other Linux systems: reads what one is and where its files are.
+//!
+//!     let p = try rpm.open(bytes)
+//!     fmt.println("{} {}-{} for {}, files in {}", p.name, p.version, p.release, p.arch, p.way)
+//!     var files = try gzip.decompress(p.packed, 1 << 30, alloc)       // by p.way: "gzip", "zstd", "xz", "bzip2" or "lzma"
+//!     var a = try cpio.open(files.slice(), files.Reading { }, alloc)
+//!
+//! Signatures are not looked at.
+
+use kit.compress.format
+
+/// What a package says of itself; the texts lie in it.
+up type Package = {
+    name: str = "",
+    version: str = "",
+    release: str = "",
+    /// Such as `x86_64`; `noarch` for any.
+    arch: str = "",
+    summary: str = "",
+    /// What the files are packed with.
+    way: str = "gzip",
+    /// The files, packed: a `cpio`.
+    packed: []u8 = "",
+}
+
+fn four(b: []u8, i: i64) -> i64 { return b[i] as i64 << 24 | b[i + 1] as i64 << 16 | b[i + 2] as i64 << 8 | b[i + 3] as i64 }
+
+// A header: what is in it by numbers, then the bytes of all of that.
+type Part = { list: []u8, bytes: []u8, end: i64 }
+fn part(d: []u8, at: i64) -> Part ! format.Err {
+    if d.len - at < 16 { return err(format.Err.Truncated) }
+    if four(d, at) != 0x8eade801 { return err(format.Err.Corrupt) }
+    let (n, size) = (four(d, at + 8), four(d, at + 12))
+    let from = at + 16 + 16 * n
+    if from + size > d.len { return err(format.Err.Truncated) }
+    return ok(Part { list: d[at + 16..from], bytes: d[from..from + size], end: from + size })
+}
+// The first text of that number.
+fn Part.text(p: *Part, number: i64) -> ?str ! format.Err {
+    var i = 0
+    loop i < p.list.len {
+        // A text, several of them, or one that is there in several languages.
+        let kind = four(p.list, i + 4)
+        if four(p.list, i) == number && (kind == 6 || kind == 8 || kind == 9) {
+            let from = four(p.list, i + 8)
+            var end = from
+            loop end < p.bytes.len && p.bytes[end] != 0 { end += 1 }
+            if end >= p.bytes.len { return err(format.Err.Corrupt) }
+            return ok(p.bytes[from..end] as str)
+        }
+        i += 16
+    }
+    return ok(null)
+}
+
+/// The package in `data`, which has to stay where it is.
+up fn open(data: []u8) -> Package ! format.Err {
+    if data.len < 96 || four(data, 0) != 0xedabeedb { return err(format.Err.NotThis) }
+    // Only since 1996 a package is what it is now.
+    if data[4] < 3 || data[4] > 4 { return err(format.Err.Unsupported) }
+    let signed = try part(data, 96)
+    var h = try part(data, (signed.end + 7) / 8 * 8)
+    var p = Package { packed: data[h.end..] }
+    loop w in [(1000, &p.name), (1001, &p.version), (1002, &p.release), (1004, &p.summary), (1022, &p.arch), (1125, &p.way)][..] {
+        let (number, to) = w
+        let t = try h.text(number)
+        if t != null { to.* = t }
+    }
+    // Newer ones may name something other than a `cpio`.
+    let what = try h.text(1124)
+    if what != null && what != "cpio" { return err(format.Err.Unsupported) }
+    return ok(p)
+}
+
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use std.vec
+
+test fn put(b: *vec.Vec[u8], v: i64) { b.extend([(v >> 24) as u8, (v >> 16) as u8, (v >> 8) as u8, v as u8][..]) }
+test fn made(kind: str) -> vec.Vec[u8] {
+    var b = vec.Vec.new[u8](&testing.alloc)
+    put(&b, 0xedabeedb)
+    b.push(3)
+    loop _ in 0..91 { b.push(0) }
+    // A signature of three bytes, and what fills it up.
+    loop v in [0x8eade801, 0, 1, 3, 1000, 7, 0, 3][..] { put(&b, v) }
+    b.extend("sig")
+    loop b.len % 8 != 0 { b.push(0) }
+    var texts = vec.Vec.new[u8](&testing.alloc)
+    defer texts.free()
+    var list = vec.Vec.new[u8](&testing.alloc)
+    defer list.free()
+    loop t in [(1000, "hello"), (1001, "2.10"), (1002, "7"), (1004, "Says hello"), (1022, "noarch"), (1124, kind), (1125, "zstd")][..] {
+        let (number, text) = t
+        loop v in [number, if number == 1004 { 9 } else { 6 }, texts.len, 1][..] { put(&list, v) }
+        texts.extend(^text[..])
+        texts.push(0)
+    }
+    loop v in [0x8eade801, 0, 7, texts.len][..] { put(&b, v) }
+    b.extend(list.slice())
+    b.extend(texts.slice())
+    b.extend("the files")
+    return b
+}
+
+test "a package says what it is, and where its files are" {
+    var b = made("cpio")
+    defer b.free()
+    let p = try open(b.slice())
+    assert(p.name == "hello" && p.version == "2.10" && p.release == "7" && p.arch == "noarch" && p.summary == "Says hello" && p.way == "zstd")
+    assert((p.packed as str) == "the files")
+    loop n in 0..b.len - 9 {
+        let _ = open(b.slice()[0..n]) catch { continue }
+        assert(false)
+    }
+    // Nothing that is changed leads out of it.
+    loop i in 0..b.len {
+        let old = b.ptr[i]
+        b.ptr[i] = 255
+        let _ = open(b.slice()) catch { Package { } }
+        b.ptr[i] = old
+    }
+    var other = made("drpm")
+    defer other.free()
+    assert((open(other.slice()) catch |e| {
+        assert(e == format.Err.Unsupported)
+        Package { }
+    }).name == "")
+}

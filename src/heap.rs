@@ -571,9 +571,19 @@ mod tests {
         }
     }
 
-    /// One thread makes and another frees, a hundred times over: the memory is used again.
+    /// One thread makes and another frees, a hundred times over: the memory is used again. In a process of
+    /// its own: the pages no heap has are everyone's, and the tests beside this one would change them for
+    /// others (BUG 729).
     #[test]
     fn what_another_thread_frees_is_used_again() {
+        const ALONE: &str = "STRATA_TEST_HEAP_ALONE";
+        if std::env::var_os(ALONE).is_none() {
+            let test = "heap::tests::what_another_thread_frees_is_used_again";
+            let run = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", test]).env(ALONE, "1").output().unwrap();
+            let said = String::from_utf8_lossy(&run.stdout);
+            assert!(run.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        }
         let mut pages = std::collections::HashSet::new();
         for _ in 0..100 {
             let made: Vec<Box<[u8; 5000]>> = (0..200).map(|_| Box::new([1; 5000])).collect();

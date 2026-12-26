@@ -95,8 +95,8 @@ fn entry_of(input: &Path) -> Result<(PathBuf, Option<String>), Failure> {
     }
     static TEXT: OnceLock<Result<String, String>> = OnceLock::new();
     let text = TEXT.get_or_init(|| {
-        let mut text = String::new();
-        std::io::Read::read_to_string(&mut std::io::stdin(), &mut text).map(|_| text).map_err(|e| e.to_string())
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::stdin(), &mut bytes).and_then(|_| crate::locate::utf8(bytes)).map_err(|e| e.to_string())
     });
     let text = text.clone().map_err(|e| Failure::failed(format!("failed to read the source from standard input: {e}")))?;
     let here = env::current_dir().map_err(|e| Failure::failed(format!("failed to read the current directory: {e}")))?;
@@ -210,6 +210,17 @@ fn build_file(inv: &Invocation, input: &Path) -> Outcome {
         inv.report.warning(warning);
     }
     let bytes = result.bytes().expect("a build makes a file");
+    if target.is_dir() {
+        return Err(Failure::failed(format!("{} is a folder: -o takes the name of the file to write", target.display())));
+    }
+    // Beside the program go its `.pdb` and, where it exports, its import library.
+    let mut made = vec![target.clone()];
+    if let Output::Linked { link, .. } = &result.output {
+        made.extend(request.debug_info.iter().filter(|_| link.pdb_bytes.is_some()).map(|name| target.with_file_name(name)));
+        made.extend((!link.exports.is_empty()).then(|| target.with_extension("lib")));
+    }
+    let made: Vec<&Path> = made.iter().map(PathBuf::as_path).collect();
+    super::tools::keep_what_is_read(&made, result.inputs.files.iter().map(|(path, _)| path.as_path()))?;
     fs::write(&target, bytes).map_err(|e| Failure::failed(format!("failed to write {}: {e}", target.display())))?;
     // The `.pdb` goes beside the program, under the name its debug directory gives, where
     // debuggers look for it.
@@ -236,7 +247,6 @@ fn build_file(inv: &Invocation, input: &Path) -> Outcome {
 /// the project builds to a file.
 fn build_project(inv: &Invocation, project: &Project, announce: bool) -> Result<Option<PathBuf>, Failure> {
     let mode = mode(inv);
-    let started = Instant::now();
     let name = &project.shown_name();
     let mut on_compile = || {
         if announce {
@@ -246,6 +256,12 @@ fn build_project(inv: &Invocation, project: &Project, announce: bool) -> Result<
             }
         }
     };
+    let _turn = project.turn(mode, &mut || {
+        if announce {
+            inv.report.status("Waiting", format!("for another build of {name} ({})", mode.name()));
+        }
+    });
+    let started = Instant::now();
     let built = project.build(mode, None, &mut on_compile).map_err(Failure::failed)?;
     let took = started.elapsed().as_secs_f64();
     let placed = if announce { project.place_files(mode, None).map_err(Failure::failed)? } else { Default::default() };
@@ -333,10 +349,7 @@ pub(super) fn run(inv: &Invocation) -> Outcome {
             let output = build_project(inv, project, false)?.expect("a program has an output");
             let request = project.request(&project.entry().expect("a program has an entry"), Product::Program, mode(inv), None).map_err(Failure::failed)?;
             let told = project::files::told(&output, &request, &project::files::read_for(&output)).map_err(Failure::failed)?;
-            let status = Command::new(&output)
-                .args(&inv.passed)
-                .env(project::files::TOLD, told)
-                .status()
+            let status = crate::job::run(Command::new(&output).args(&inv.passed).env(project::files::TOLD, told))
                 .map_err(|e| Failure::failed(format!("failed to execute {}: {e}", locate::display(&output))))?;
             pass_on(status.code().unwrap_or(1))
         }
@@ -965,7 +978,7 @@ fn run_built(input: &Path, request: &BuildRequest, result: &BuildResult, args: &
     let read: Vec<PathBuf> = result.inputs.files.iter().map(|f| f.0.clone()).collect();
     let told = project::files::told(&exe_path, request, &read).map_err(Failure::failed)?;
     fs::write(&exe_path, bytes).map_err(|e| Failure::failed(format!("failed to write {}: {e}", exe_path.display())))?;
-    let status = Command::new(&exe_path).args(args).env(project::files::TOLD, told).status();
+    let status = crate::job::run(Command::new(&exe_path).args(args).env(project::files::TOLD, told));
     let _ = fs::remove_file(&exe_path);
     match status {
         Ok(status) => Ok(status.code().unwrap_or(1)),

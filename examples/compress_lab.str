@@ -1,0 +1,284 @@
+//! What `kit.compress` makes of your own files. Build it and drop a file on it, or name one:
+//!
+//!     strata build examples/compress_lab.str -o lab.exe
+//!     lab photo.bmp                 what it is, and how small and how fast every format packs it
+//!     lab --all photo.bmp           with the efforts that take minutes for a large file
+//!     lab setup.7z                  an archive: what is in it, too
+//!     lab out setup.7z folder       unpacks one, of any kind, with all processors
+//!     lab in small.zip a.txt b.bmp  makes a zip, with all processors
+//!     lab between old.exe new.exe   what it takes to make the new one out of the old
+//!     lab --check                   all of it on data of its own, looked at by the program itself
+//!
+//! Every way is unpacked again and compared. Speeds are of the data unpacked, in millions of bytes a second, of one processor.
+
+use std.env
+use std.fmt
+use std.fs
+use std.io
+use std.mem
+use std.path
+use std.time
+use std.vec
+use kit.compress.any
+use kit.compress.archive
+use kit.compress.base.files
+use kit.compress.base.prove
+use kit.compress.brotli
+use kit.compress.bzip2
+use kit.compress.deflate
+use kit.compress.format
+use kit.compress.gzip
+use kit.compress.lz4
+use kit.compress.lzfse
+use kit.compress.lzma
+use kit.compress.lzo
+use kit.compress.patch.bsdiff
+use kit.compress.patch.vcdiff
+use kit.compress.ppmd
+use kit.compress.snappy
+use kit.compress.xz
+use kit.compress.zip
+use kit.compress.zstd
+use kit.compress.zstd.after
+use kit.jobs.pool as jobs
+
+type Pack = fn([]u8, mem.Allocator) -> vec.Vec[u8]
+type Open = fn([]u8, i64, mem.Allocator) -> vec.Vec[u8] ! format.Err
+// `slow` ones are left out unless asked for.
+type Way = { name: str, effort: str, pack: Pack, open: Open, slow: bool = false }
+
+fn lz4_fast(d: []u8, a: mem.Allocator) -> vec.Vec[u8] { return lz4.compress(d, lz4.Settings { effort: lz4.Fast }, a) }
+fn lz4_usual(d: []u8, a: mem.Allocator) -> vec.Vec[u8] { return lz4.compress(d, lz4.Settings { }, a) }
+fn lz4_small(d: []u8, a: mem.Allocator) -> vec.Vec[u8] { return lz4.compress(d, lz4.Settings { effort: lz4.Small }, a) }
+fn snappy_usual(d: []u8, a: mem.Allocator) -> vec.Vec[u8] { return snappy.compress(d, snappy.Usual, a) }
+fn lzo_usual(d: []u8, a: mem.Allocator) -> vec.Vec[u8] { return lzo.compress(d, lzo.Usual, a) }
+fn lzfse_usual(d: []u8, a: mem.Allocator) -> vec.Vec[u8] { return lzfse.compress(d, lzfse.Usual, a) }
+fn gzip_fast(d: []u8, a: mem.Allocator) -> vec.Vec[u8] { return gzip.compress(d, gzip.Settings { effort: gzip.Fast }, a) }
+fn gzip_usual(d: []u8, a: mem.Allocator) -> vec.Vec[u8] { return gzip.compress(d, gzip.Settings { }, a) }
+fn gzip_small(d: []u8, a: mem.Allocator) -> vec.Vec[u8] { return gzip.compress(d, gzip.Settings { effort: gzip.Small }, a) }
+fn gzip_smallest(d: []u8, a: mem.Allocator) -> vec.Vec[u8] { return gzip.compress(d, gzip.Settings { effort: gzip.Smallest }, a) }
+fn zstd_fast(d: []u8, a: mem.Allocator) -> vec.Vec[u8] { return zstd.compress(d, zstd.Settings { effort: zstd.Fast }, a) }
+fn zstd_usual(d: []u8, a: mem.Allocator) -> vec.Vec[u8] { return zstd.compress(d, zstd.Settings { }, a) }
+fn zstd_small(d: []u8, a: mem.Allocator) -> vec.Vec[u8] { return zstd.compress(d, zstd.Settings { effort: zstd.Small }, a) }
+fn zstd_smallest(d: []u8, a: mem.Allocator) -> vec.Vec[u8] { return zstd.compress(d, zstd.Settings { effort: zstd.Smallest }, a) }
+fn brotli_usual(d: []u8, a: mem.Allocator) -> vec.Vec[u8] { return brotli.compress(d, brotli.Settings { }, a) }
+fn brotli_smallest(d: []u8, a: mem.Allocator) -> vec.Vec[u8] { return brotli.compress(d, brotli.Settings { effort: brotli.Smallest }, a) }
+fn bzip2_only(d: []u8, a: mem.Allocator) -> vec.Vec[u8] { return bzip2.compress(d, bzip2.Settings { }, a) }
+fn ppmd_only(d: []u8, a: mem.Allocator) -> vec.Vec[u8] { return ppmd.compress(d, ppmd.Settings { }, a) }
+fn lzma_fast(d: []u8, a: mem.Allocator) -> vec.Vec[u8] { return lzma.compress(d, lzma.Settings { effort: lzma.Fast }, a) }
+fn xz_usual(d: []u8, a: mem.Allocator) -> vec.Vec[u8] { return xz.compress(d, xz.Settings { }, a) }
+fn xz_smallest(d: []u8, a: mem.Allocator) -> vec.Vec[u8] { return xz.compress(d, xz.Settings { effort: xz.Smallest }, a) }
+
+let WAYS = [
+    Way { name: "lz4", effort: "Fast", pack: lz4_fast, open: lz4.decompress },
+    Way { name: "lz4", effort: "Usual", pack: lz4_usual, open: lz4.decompress },
+    Way { name: "lz4", effort: "Small", pack: lz4_small, open: lz4.decompress },
+    Way { name: "snappy", effort: "Usual", pack: snappy_usual, open: snappy.decompress },
+    Way { name: "lzo", effort: "Usual", pack: lzo_usual, open: lzo.decompress },
+    Way { name: "lzfse", effort: "Usual", pack: lzfse_usual, open: lzfse.decompress },
+    Way { name: "gzip", effort: "Fast", pack: gzip_fast, open: gzip.decompress },
+    Way { name: "gzip", effort: "Usual", pack: gzip_usual, open: gzip.decompress },
+    Way { name: "gzip", effort: "Small", pack: gzip_small, open: gzip.decompress },
+    Way { name: "gzip", effort: "Smallest", pack: gzip_smallest, open: gzip.decompress, slow: true },
+    Way { name: "zstd", effort: "Fast", pack: zstd_fast, open: zstd.decompress },
+    Way { name: "zstd", effort: "Usual", pack: zstd_usual, open: zstd.decompress },
+    Way { name: "zstd", effort: "Small", pack: zstd_small, open: zstd.decompress },
+    Way { name: "zstd", effort: "Smallest", pack: zstd_smallest, open: zstd.decompress, slow: true },
+    Way { name: "brotli", effort: "Usual", pack: brotli_usual, open: brotli.decompress },
+    Way { name: "brotli", effort: "Smallest", pack: brotli_smallest, open: brotli.decompress, slow: true },
+    Way { name: "bzip2", effort: "", pack: bzip2_only, open: bzip2.decompress },
+    Way { name: "ppmd", effort: "", pack: ppmd_only, open: ppmd.decompress },
+    Way { name: "lzma", effort: "Fast", pack: lzma_fast, open: lzma.decompress },
+    Way { name: "xz", effort: "Usual", pack: xz_usual, open: xz.decompress },
+    Way { name: "xz", effort: "Smallest", pack: xz_smallest, open: xz.decompress, slow: true },
+]
+
+fn speed(bytes: i64, ns: i64) -> f64 { return bytes as f64 * 1000.0 / (if ns > 0 { ns } else { 1 }) as f64 }
+let BAR = "########################################"
+
+// Packs `data` in every way, says how it went, and gives how many ways did not bring it back.
+fn every_way(data: []u8, slow: bool, alloc: mem.Allocator) -> i64 {
+    var wrong = 0
+    fmt.println("\n{:<8} {:<9} {:>12} {:>7} {:>7} {:>7}", "", "", "bytes", "of it", "packs", "reads")
+    loop w in WAYS[..] {
+        if w.slow && !slow { continue }
+        let (pack, open) = (w.pack, w.open)
+        var t = time.now_ns()
+        var small = pack(data, alloc)
+        defer small.free()
+        let packing = time.now_ns() - t
+        // The first time over new memory is Windows' time: the better of two.
+        var reading = 1 << 60
+        var same = true
+        loop _ in 0..2 {
+            t = time.now_ns()
+            var back = open(small.slice(), data.len, alloc) catch |e| {
+                fmt.println("{} {}: {}", w.name, w.effort, e.text())
+                same = false
+                break
+            }
+            defer back.free()
+            if time.now_ns() - t < reading { reading = time.now_ns() - t }
+            same = same && (back.slice() as str) == (data as str)
+        }
+        let share = small.len as f64 / data.len as f64
+        let bar = if share >= 1.0 { BAR.len } else { (share * BAR.len as f64) as i64 }
+        fmt.println("{:<8} {:<9} {:>12} {:>6.1}% {:>7.0} {:>7.0}  {}{}", w.name, w.effort, small.len, share * 100.0,
+            speed(data.len, packing), speed(data.len, reading), BAR[0..bar], if same { "" } else { "  IS NOT WHAT IT WAS" })
+        if !same { wrong += 1 }
+    }
+    return wrong
+}
+
+// The first lines of what is in an archive, if it is one.
+fn look(data: []u8, alloc: mem.Allocator) {
+    var a = archive.open(data, files.Reading { }, alloc) catch |e| {
+        if e != format.Err.NotThis { fmt.println("An archive, but: {}", e.text()) }
+        return
+    }
+    defer a.free()
+    let all = a.entries()
+    var bytes = 0
+    loop i, e in all {
+        bytes += e.size
+        let mark = if e.kind == files.Kind.Folder { "/" } else if e.locked { "  (locked)" } else { "" }
+        if i < 40 { fmt.println("{:>12}  {}{}", e.size, e.name, mark) }
+    }
+    if all.len > 40 { fmt.println("              and {} more", all.len - 40) }
+    fmt.println("{} entries, {} bytes, as `{}` has them", all.len, bytes, a.kind)
+}
+
+fn between(old: []u8, new: []u8, alloc: mem.Allocator) -> i64 {
+    fmt.println("From {} bytes to {}", old.len, new.len)
+    var wrong = 0
+    loop i, name in ["zstd.after", "zstd.after, Small", "patch.bsdiff", "patch.vcdiff"][..] {
+        var t = time.now_ns()
+        var p = match i {
+            0 => after.compress(new, old, zstd.Settings { }, alloc)
+            1 => after.compress(new, old, zstd.Settings { effort: zstd.Small }, alloc)
+            2 => bsdiff.make(old, new, alloc)
+            _ => vcdiff.make(old, new, vcdiff.Settings { }, alloc)
+        }
+        defer p.free()
+        let making = time.now_ns() - t
+        t = time.now_ns()
+        let out: vec.Vec[u8] ! format.Err = match i {
+            0 | 1 => after.decompress(p.slice(), old, new.len, alloc)
+            2 => bsdiff.apply(old, p.slice(), new.len, alloc)
+            _ => vcdiff.apply(old, p.slice(), new.len, alloc)
+        }
+        var back = out catch { vec.Vec.new[u8](alloc) }
+        defer back.free()
+        let same = (back.slice() as str) == (new as str)
+        fmt.println("{:<18} {:>12} bytes  made in {:>6} ms, applied in {:>5}{}", name, p.len, making / 1000000, (time.now_ns() - t) / 1000000,
+            if same { "" } else { "  IS NOT WHAT IT WAS" })
+        if !same { wrong += 1 }
+    }
+    return wrong
+}
+
+type ToFile = { f: fs.File }
+fn ToFile.write_some(t: *ToFile, b: []u8) -> i64 { return t.f.write_some(b) }
+
+fn into(to: str, names: []str, arena: mem.Allocator) -> i64 {
+    let pool = jobs.Pool.new(&mem.heap, jobs.default_workers())
+    defer pool.destroy()
+    var all = vec.Vec.new[zip.New](arena)
+    loop n in names {
+        let d = fs.read_file(n, arena) catch {
+            fmt.println("{} cannot be read", n)
+            return 1
+        }
+        all.push(zip.New { name: path.basename(n), data: d })
+    }
+    var f = ToFile { f: fs.open(to, fs.Open.Write) catch {
+        fmt.println("{} cannot be written", to)
+        return 1
+    } }
+    defer f.f.close()
+    var w = zip.Writer.new(&f, &mem.heap)
+    defer w.free()
+    w.add_all(all.slice(), pool)
+    w.finish() catch |e| {
+        fmt.println("{}: {}", to, e.text())
+        return 1
+    }
+    fmt.println("{} files in {}", all.len, to)
+    return 0
+}
+
+fn out_of(from: str, folder: str) -> i64 {
+    let pool = jobs.Pool.new(&mem.heap, jobs.default_workers())
+    defer pool.destroy()
+    let t = time.now_ns()
+    let done = archive.extract(from, folder, files.How { over: files.Over.Refuse, many: pool }, &mem.heap) catch |e| {
+        fmt.println("{}: {}", from, e.text())
+        return 1
+    }
+    fmt.println("{} files, {} bytes, in {} ms", done.files, done.bytes, (time.now_ns() - t) / 1000000)
+    return 0
+}
+
+// One file or more, as they are dropped on the program.
+fn one(name: str, slow: bool, arena: mem.Allocator) -> i64 {
+    let data = fs.read_file(name, arena) catch {
+        fmt.println("{} cannot be read", name)
+        return 1
+    }
+    let kind = any.kind(data)
+    fmt.println("{}: {} bytes, {}", path.basename(name), data.len, if kind != null { kind } else { "of no kind that is known by its first bytes" })
+    look(data, &mem.heap)
+    if data.len == 0 { return 0 }
+    // Enough to know it by, and every way in some seconds.
+    let part = if data.len > 32 << 20 { data[0..32 << 20] } else { data }
+    if part.len < data.len { fmt.println("The first 32 MB of it:") }
+    return every_way(part, slow, &mem.heap)
+}
+
+fn check(arena: mem.Allocator) -> i64 {
+    var wrong = 0
+    loop k, some in prove.samples(100000, arena)[..] {
+        fmt.println("\n{}", some.name)
+        wrong += every_way(some.data, true, &mem.heap)
+        var new = vec.Vec.new[u8](arena)
+        new.extend(some.data[50000..])
+        new.extend("something else")
+        new.extend(some.data[0..50000])
+        wrong += between(some.data, new.slice(), &mem.heap)
+    }
+    fmt.println("\n{} wrong", wrong)
+    return if wrong == 0 { 0 } else { 1 }
+}
+
+// Dropped on the program, it has a window of its own, which goes when it ends. `GetConsoleProcessList` says so: nobody else is
+// there.
+extern "kernel32.dll" fn GetConsoleProcessList(ids: ^u32, n: u32) -> u32
+fn wait_if_alone(arena: mem.Allocator) {
+    var ids: [2]u32 = [0; 2]
+    if GetConsoleProcessList(^ids[0], 2) != 1 { return }
+    fmt.println("\nEnter closes this.")
+    let _ = io.read_line(arena)
+}
+
+up fn main() -> i64 {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    let args = env.args(&arena).slice()[1..]
+    if args.len == 0 {
+        fmt.println("lab [--all] file… | out archive folder | in new.zip file… | between old new | --check")
+        return 1
+    }
+    if args[0] == "--check" { return check(&arena) }
+    if args[0] == "out" && args.len == 3 { return out_of(args[1], args[2]) }
+    if args[0] == "in" && args.len > 2 { return into(args[1], args[2..], &arena) }
+    if args[0] == "between" && args.len == 3 {
+        let old = fs.read_file(args[1], &arena) catch { return 1 }
+        let new = fs.read_file(args[2], &arena) catch { return 1 }
+        return between(old, new, &mem.heap)
+    }
+    let slow = args[0] == "--all"
+    var wrong = 0
+    loop name in args[slow as i64..] { wrong += one(name, slow, &arena) }
+    wait_if_alone(&arena)
+    return if wrong == 0 { 0 } else { 1 }
+}

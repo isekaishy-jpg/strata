@@ -96,9 +96,33 @@ pub fn optimize_program(prog: &mut IrProgram) {
         crate::flags::use_flags(f);
         // The comparisons an addition's carry has taken in.
         dce_fn(f);
+        far_constants(f);
         crate::layout::go_to_stops(f, stops, panicked);
         crate::layout::lay_out(f, stops);
     });
+}
+
+/// An instruction adds a constant of 32 bits at the most. What adds more, as a place several gigabytes
+/// from a pointer is found by, has the constant in a register and adds the two (BUG 710). Last, since
+/// more than one pass sums the constants of an address.
+fn far_constants(f: &mut IrFn) {
+    let far = |i: &Instr| matches!(i, Instr::AddImm { imm, .. } if i32::try_from(*imm).is_err());
+    for b in &mut f.blocks {
+        if !b.instrs.iter().any(far) {
+            continue;
+        }
+        for mut ins in std::mem::take(&mut b.instrs) {
+            if let Instr::AddImm { dst, src, imm } = ins
+                && far(&ins)
+            {
+                f.vreg_types.push(IrTy::I64);
+                let by = f.vreg_types.len() - 1;
+                b.instrs.push(Instr::ConstInt { dst: by, val: imm });
+                ins = Instr::BinOp { dst, op: BinaryOp::Add, lhs: src, rhs: by, ty: IrTy::I64, signed: true };
+            }
+            b.instrs.push(ins);
+        }
+    }
 }
 
 /// `work` on each function, which looks at no other: shared among the processors.
@@ -889,9 +913,9 @@ fn fold_read_only_global_loads(f: &mut IrFn, read_only: &HashMap<GlobalId, &IrGl
                     dst,
                     val: f64::from_bits(word),
                 },
-                MemSize::F32 => Instr::ConstFloat {
-                    dst,
-                    val: f32::from_bits(word as u32) as f64,
+                MemSize::F32 => match crate::comptime::arith::held_f32(word as u32) {
+                    Some(val) => Instr::ConstFloat { dst, val },
+                    None => continue,
                 },
                 _ => {
                     let bits = (width * 8) as u32;
@@ -930,6 +954,10 @@ fn optimize_fn(f: &mut IrFn, allow_unroll: bool, calls: &dyn Fn(FnId) -> Calls) 
 
     // Pass 0: Mem2Reg — promote non-address-taken scalar stack slots to VRegs
     mem2reg_fn(f);
+    if crate::lie::read_where_it_lies(f, calls) {
+        while sroa_fn(f) {}
+        mem2reg_fn(f);
+    }
     remove_dead_redefinitions(f);
 
     optimize_fn_inner(f, allow_unroll, calls);
@@ -941,6 +969,12 @@ fn number_of_row(row: MemSize, size: MemSize, off: i64) -> Option<u8> {
     let each = mem_size_bytes(size);
     let one = size == of.one().0 && off >= 0 && off < mem_size_bytes(row) && off % each == 0;
     one.then_some((off / each) as u8)
+}
+
+/// Whether what is `off` bytes into a slot lies as a number of `size` does, or a row as its numbers do.
+fn lies_right(off: i64, size: MemSize) -> bool {
+    let bytes = mem_size_bytes(size);
+    off % match size { MemSize::Row { n, .. } => bytes / n as i64, _ => bytes } == 0
 }
 
 /// Scalar replacement of aggregates. A slot of up to 64 bytes whose address is only used to
@@ -1015,7 +1049,7 @@ fn sroa_fn(f: &mut IrFn) -> bool {
                 let allowed = match *ins {
                     Instr::Load { addr, size, .. } if addr == u => {
                         let len = mem_size_bytes(size) as usize;
-                        let good = in_slot(len) && (o as usize).is_multiple_of(len);
+                        let good = in_slot(len) && lies_right(o, size);
                         if good {
                             access[s].push((o as usize, size));
                             loaded[s].insert(o as usize);
@@ -1024,7 +1058,7 @@ fn sroa_fn(f: &mut IrFn) -> bool {
                     }
                     Instr::Store { addr, val, size } if addr == u && val != u => {
                         let len = mem_size_bytes(size) as usize;
-                        let good = in_slot(len) && (o as usize).is_multiple_of(len);
+                        let good = in_slot(len) && lies_right(o, size);
                         if good {
                             access[s].push((o as usize, size));
                         }
@@ -1793,6 +1827,11 @@ fn fold_constants(f: &mut IrFn, def_count: &[usize]) -> bool {
                     }
                 }
                 _ => {}
+            }
+            // A value written elsewhere too is this constant only until then: it is remembered for none.
+            if let Some(d) = instr_def_any(ins).filter(|&d| def_count[d] != 1) {
+                const_ints.remove(&d);
+                const_floats.remove(&d);
             }
         }
         // Fold constant branches
@@ -2829,7 +2868,7 @@ fn unroll_small_loops_fn(f: &mut IrFn) -> bool {
         if f.blocks[header]
             .instrs
             .iter()
-            .any(|ins| pure_dst(ins).is_none())
+            .any(|ins| !ins.is_mark() && pure_dst(ins).is_none())
         {
             continue;
         }
@@ -3007,6 +3046,10 @@ fn unroll_small_loops_fn(f: &mut IrFn) -> bool {
         };
 
         if trips > MAX_TRIPS || (trips as usize) * body_len > most_in_all {
+            continue;
+        }
+        // A counter that goes round (`+%`) is below the bound again, and takes more turns than these (BUG 784).
+        if step.checked_mul(trips).and_then(|by| start_val.checked_add(by)).is_none() {
             continue;
         }
 
@@ -3421,8 +3464,6 @@ fn frame_addresses_first(f: &mut IrFn, b: BlockId) {
     f.blocks[0].instrs.splice(0..0, first);
 }
 
-/// The predecessors of each block reachable from block 0 (by edges from reachable blocks), and
-/// the dominator tree.
 /// Send each way out of a branch past a second test whose answer it settles. `a && b` sets a `bool`
 /// to `a`, goes on to `b` where `a` holds, and tests the `bool` where the ways meet again; the way
 /// on which `a` did not hold has the answer already. The block passed over may only set values that
@@ -3548,6 +3589,8 @@ fn thread_known_edges(f: &mut IrFn) -> bool {
     changed
 }
 
+/// The predecessors of each block reachable from block 0 (by edges from reachable blocks), and
+/// the dominator tree.
 pub(crate) fn reachable_preds_and_doms(f: &IrFn) -> (Vec<Few>, DomTree) {
     let n = f.blocks.len();
     let mut preds: Vec<Few> = vec![Few::new(); n];
@@ -4018,9 +4061,9 @@ fn pure_dst(ins: &Instr) -> Option<VReg> {
     }
 }
 
-fn collect_used_vregs(ins: &Instr, used: &mut Few<4>) {
+pub(crate) fn collect_used_vregs(ins: &Instr, used: &mut Few<4>) {
     match ins {
-        Instr::Lanes { .. } | Instr::Below { .. } => {}
+        Instr::Lanes { .. } | Instr::Below { .. } | Instr::Ended { .. } | Instr::Filled { .. } => {}
         Instr::WideLoad { addr, .. } => {
             used.insert(*addr);
         }
@@ -4264,7 +4307,7 @@ fn prune_unreachable(prog: &mut IrProgram) {
     prog.unworked.clear();
 }
 
-pub(crate) fn instr_def_any(ins: &Instr) -> Option<VReg> {
+pub fn instr_def_any(ins: &Instr) -> Option<VReg> {
     match ins {
         Instr::WideLoad { dst, .. }
         | Instr::WideOp { dst, .. }
@@ -4273,7 +4316,7 @@ pub(crate) fn instr_def_any(ins: &Instr) -> Option<VReg> {
         | Instr::WideMask { dst, .. }
         | Instr::Shuffle { dst, .. }
         | Instr::Splat { dst, .. } => Some(*dst),
-        Instr::Lanes { .. } | Instr::Below { .. } | Instr::WideStore { .. } => None,
+        Instr::Lanes { .. } | Instr::Below { .. } | Instr::Ended { .. } | Instr::Filled { .. } | Instr::WideStore { .. } => None,
         Instr::ConstInt { dst, .. }
         | Instr::ConstFloat { dst, .. }
         | Instr::Copy { dst, .. }
@@ -4380,6 +4423,8 @@ fn jump_to_entry_with_args(f: &mut IrFn, bi: usize, args: &[(VReg, IrTy)], entry
 /// address again. When the receiver is this same function, nothing outside the frame ever
 /// holds that address, so it is not an escape. And if the call becomes a jump to the top
 /// of the function, the frame is reused, so the address is still good when the copy runs.
+/// What the copy holds is another matter: `frame_address_escapes` asks that no address of the
+/// frame is kept in it, since the next turn would write over what that points at (BUG 709).
 fn slots_handed_to_self(f: &IrFn) -> HashMap<(usize, usize), Vec<bool>> {
     let n = f.vreg_types.len();
     let mut defs = vec![0u32; n];
@@ -4489,31 +4534,28 @@ fn frame_address_escapes(f: &IrFn) -> bool {
             for ins in &bb.instrs {
                 let from_derived = match ins {
                     Instr::SlotAddr { dst, .. } => Some((*dst, true)),
-                    Instr::Load { dst, addr, .. } => {
+                    Instr::Load { dst, addr, .. } | Instr::WideLoad { dst, addr, .. } => {
                         Some((*dst, frame_holds_ptr && derived[*addr]))
                     }
-                    Instr::Store { addr, val, .. } => {
+                    Instr::Store { addr, val, .. } | Instr::WideStore { addr, val, .. } => {
                         if derived[*val] && derived[*addr] && !frame_holds_ptr {
                             frame_holds_ptr = true;
                             changed = true;
                         }
                         None
                     }
-                    Instr::Copy { dst, src }
-                    | Instr::AddImm { dst, src, .. }
-                    | Instr::MulImm { dst, src, .. }
-                    | Instr::DivImm { dst, src, .. }
-                    | Instr::ShlImm { dst, src, .. }
-                    | Instr::ShrImm { dst, src, .. }
-                    | Instr::UnOp { dst, src, .. }
-                    | Instr::IntToFloat { dst, src, .. }
-                    | Instr::FloatToInt { dst, src, .. }
-                    | Instr::FloatCast { dst, src, .. }
-                    | Instr::Trunc { dst, src, .. } => Some((*dst, derived[*src])),
-                    Instr::BinOp { dst, lhs, rhs, .. } => {
-                        Some((*dst, derived[*lhs] || derived[*rhs]))
+                    // What an atomic operation reads, as with a load; a frame address it stores escapes below.
+                    Instr::Intrinsic { op, dst: Some(dst), args } => {
+                        Some((*dst, args.iter().enumerate().any(|(i, &a)| derived[a] && (frame_holds_ptr || !op.is_address(i)))))
                     }
-                    _ => None,
+                    // One given to a call has left, which is seen below.
+                    Instr::Call { .. } | Instr::CallExtern { .. } | Instr::CallIndirect { .. } => None,
+                    // Whatever is worked out from one may be one again.
+                    ins => instr_def_any(ins).map(|dst| {
+                        let mut from = false;
+                        crate::codegen::emit::for_each_use(ins, |used| from |= derived[used]);
+                        (dst, from)
+                    }),
                 };
                 if let Some((dst, true)) = from_derived
                     && !derived[dst] {
@@ -4543,7 +4585,7 @@ fn frame_address_escapes(f: &IrFn) -> bool {
     for (bi, bb) in f.blocks.iter().enumerate() {
         for (ci, ins) in bb.instrs.iter().enumerate() {
             let escapes = match ins {
-                Instr::Store { addr, val, .. } => derived[*val] && !derived[*addr],
+                Instr::Store { addr, val, .. } | Instr::WideStore { addr, val, .. } => derived[*val] && !derived[*addr],
                 Instr::MemCopy { dst, src, .. } => {
                     frame_holds_ptr && derived[*src] && !derived[*dst]
                 }
@@ -4551,7 +4593,7 @@ fn frame_address_escapes(f: &IrFn) -> bool {
                     let ok = handed.get(&(bi, ci));
                     args.iter()
                         .enumerate()
-                        .any(|(i, &(v, _))| derived[v] && !ok.is_some_and(|ok| ok[i]))
+                        .any(|(i, &(v, _))| derived[v] && (frame_holds_ptr || !ok.is_some_and(|ok| ok[i])))
                 }
                 Instr::CallExtern { args, .. } => any(args),
                 Instr::CallIndirect { callee, args, .. } => derived[*callee] || any(args),
@@ -4579,6 +4621,13 @@ fn frame_address_escapes(f: &IrFn) -> bool {
     false
 }
 
+/// Make jumps of the calls made last that go round, and of no other, in a program an interpreter runs as
+/// it was lowered: one that goes as deep as it likes in a build does there too (BUG 717).
+pub fn jump_where_calls_go_round(prog: &mut IrProgram) {
+    prog.whole_stacks = true;
+    form_tail_calls(prog);
+}
+
 /// Final pass: turn every eligible call in tail position into a jump.
 ///
 /// A call to the function itself becomes parameter copies plus a jump to the entry block.
@@ -4588,12 +4637,18 @@ fn frame_address_escapes(f: &IrFn) -> bool {
 /// A call is eligible when nothing but copies of its result separates it from the return,
 /// it returns the same kind of value as the caller, no address of the caller's frame can
 /// still be in use, and its stack arguments fit in the caller's own incoming argument area.
+///
+/// The jump takes the caller out of the stack a program shows as it stops. A program that is to show
+/// all of it (`IrProgram::whole_stacks`) has the jump only where such calls lead round to the caller,
+/// since those alone would fill the stack (BUG 715).
 fn form_tail_calls(prog: &mut IrProgram) {
     let sigs: HashMap<FnId, (Option<IrTy>, bool, Option<Gives>)> = prog
         .functions
         .iter()
         .map(|f| (f.id, (f.ret_ty, f.has_sret, f.gives)))
         .collect();
+
+    let rings = prog.whole_stacks.then(|| TailRings::of(prog, &sigs));
 
     for f in &mut prog.functions {
         if f.blocks.is_empty() || frame_address_escapes(f) {
@@ -4607,6 +4662,9 @@ fn form_tail_calls(prog: &mut IrProgram) {
             let Some((ci, target, args)) = tail_call_site(f, bi, &index_of, &sigs) else {
                 continue;
             };
+            if rings.as_ref().is_some_and(|r| !r.comes_back(f.id, &target, &args)) {
+                continue;
+            }
             // What stops the program and writes its stack never returns: nothing would be gained,
             // and this function would not be in the stack it writes.
             if matches!(target, TailTarget::Direct(to) if Some(to) == prog.trace_stop) {
@@ -4623,6 +4681,50 @@ fn form_tail_calls(prog: &mut IrProgram) {
                 f.blocks[bi].term = Terminator::TailCall { target, args };
             }
         }
+    }
+}
+
+/// Which calls made last may lead round to where they are made.
+struct TailRings {
+    /// The ring each function is in by such calls alone, and after the functions' those of the calls
+    /// through an address, one for each list of argument types.
+    ring: Vec<usize>,
+    by_types: HashMap<Vec<IrTy>, usize>,
+}
+
+impl TailRings {
+    fn of(prog: &IrProgram, sigs: &HashMap<FnId, (Option<IrTy>, bool, Option<Gives>)>) -> TailRings {
+        let mut to: Vec<Vec<usize>> = vec![Vec::new(); prog.functions.len()];
+        // What a call through an address may come to: a function whose address is taken, with such arguments.
+        let mut by_types: HashMap<Vec<IrTy>, usize> = HashMap::default();
+        let in_code = prog.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.instrs).filter_map(|i| if let Instr::FnAddr { fn_id, .. } = i { Some(*fn_id) } else { None });
+        let in_data = prog.globals.iter().flat_map(|g| &g.init_fns).map(|&(_, f)| f);
+        for id in in_code.chain(in_data).chain(prog.dll_exports.iter().map(|e| e.1)) {
+            let place = *by_types.entry(prog.functions[id].params.iter().map(|p| p.1).collect()).or_insert(to.len());
+            to.resize(to.len().max(place + 1), Vec::new());
+            to[place].push(id);
+        }
+        let mut rings = TailRings { ring: Vec::new(), by_types };
+        for f in prog.functions.iter().filter(|f| !f.blocks.is_empty() && !frame_address_escapes(f)) {
+            let index_of: HashMap<BlockId, usize> = f.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+            to[f.id].extend((0..f.blocks.len()).filter_map(|b| tail_call_site(f, b, &index_of, sigs)).filter_map(|(_, target, args)| rings.place(&target, &args)));
+        }
+        rings.ring = crate::inline::rings(&to);
+        rings
+    }
+
+    /// Where a call goes, by number. Foreign code leads nowhere: what it calls back has its own frame
+    /// below it.
+    fn place(&self, target: &TailTarget, args: &[(VReg, IrTy)]) -> Option<usize> {
+        match target {
+            TailTarget::Direct(id) => Some(*id),
+            TailTarget::Indirect(_) => self.by_types.get(&args.iter().map(|a| a.1).collect::<Vec<_>>()).copied(),
+            TailTarget::Extern(_) => None,
+        }
+    }
+
+    fn comes_back(&self, from: FnId, target: &TailTarget, args: &[(VReg, IrTy)]) -> bool {
+        self.place(target, args).is_some_and(|to| self.ring[from] == self.ring[to])
     }
 }
 
@@ -5067,7 +5169,7 @@ fn mem2reg_fn(f: &mut IrFn) {
     }
 }
 
-pub(crate) fn remap_uses(ins: &mut Instr, resolve: &impl Fn(VReg) -> VReg) {
+pub fn remap_uses(ins: &mut Instr, resolve: &impl Fn(VReg) -> VReg) {
     match ins {
         // Not a use, but the same values: they are named anew with the rest.
         // A value no longer there (`usize::MAX`, as compacting leaves one nothing uses) stays so; the
@@ -5088,6 +5190,7 @@ pub(crate) fn remap_uses(ins: &mut Instr, resolve: &impl Fn(VReg) -> VReg) {
         Instr::WideMath { args, .. } => args.iter_mut().for_each(|a| *a = resolve(*a)),
         Instr::WideSelect { args, .. } => args.iter_mut().for_each(|a| *a = resolve(*a)),
         Instr::Pos { .. }
+        | Instr::Ended { .. } | Instr::Filled { .. }
         | Instr::ConstInt { .. }
         | Instr::ConstFloat { .. }
         | Instr::StringAddr { .. }
@@ -5178,7 +5281,7 @@ pub(crate) fn remap_def_and_slot(ins: &mut Instr, map_v: &impl Fn(VReg) -> VReg,
         | Instr::WideMask { dst, .. }
         | Instr::Shuffle { dst, .. }
         | Instr::Splat { dst, .. } => *dst = map_v(*dst),
-        Instr::Lanes { .. } | Instr::Below { .. } | Instr::WideStore { .. } => {}
+        Instr::Lanes { .. } | Instr::Below { .. } | Instr::Ended { .. } | Instr::Filled { .. } | Instr::WideStore { .. } => {}
         Instr::SlotAddr { dst, slot } => {
             *dst = map_v(*dst);
             *slot += slot_base;
@@ -5427,7 +5530,7 @@ fn redundant_load_and_dead_store_elim(f: &mut IrFn, def_count: &[usize]) {
     for bb in &f.blocks {
         for ins in &bb.instrs {
             match ins {
-                Instr::Load { .. } | Instr::MemCopy { .. } | Instr::MemZero { .. } | Instr::Pos { .. } | Instr::Lanes { .. } | Instr::Below { .. } => {}
+                Instr::Load { .. } | Instr::MemCopy { .. } | Instr::MemZero { .. } | Instr::Pos { .. } | Instr::Lanes { .. } | Instr::Below { .. } | Instr::Ended { .. } | Instr::Filled { .. } => {}
                 Instr::WideLoad { .. } | Instr::WideStore { .. } | Instr::WideOp { .. } | Instr::WideMath { .. } | Instr::Splat { .. } | Instr::Shuffle { .. } | Instr::WideSelect { .. } | Instr::WideMask { .. } => {
                     let mut used = Few::<4>::new();
                     collect_used_vregs(ins, &mut used);
@@ -6694,7 +6797,8 @@ impl SwitchFacts {
             }
             _ => return None,
         };
-        if !head && defined_here(x) {
+        // A test that writes over what it asks about leaves later tests of it another value.
+        if x == dst || !head && defined_here(x) {
             return None;
         }
         let x = self.copied.get(&x).copied().unwrap_or(x);

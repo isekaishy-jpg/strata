@@ -1,0 +1,177 @@
+//! Data cut where its content says, so that equal parts are found equal wherever they stand (FastCDC, by Xia and others). A
+//! byte put in at the front changes the first piece and no other. For backups, for a store that keeps equal things once, for
+//! sending only what the other end lacks.
+//!
+//!     var c = chunks.Cutter.new(&file, chunks.Settings { }, alloc)
+//!     defer c.free()
+//!     loop {
+//!         let piece = try c.next()                                // a view, good until the next one
+//!         if piece == null { break }
+//!         try store.put(sha256.of(piece), piece)                  // yours: only what it has not got
+//!     }
+//!
+//! The pieces are 2 to 64 KB long and 9 to 9.5 KB on average. **They will always be the same for the same data and settings**,
+//! whatever version of this kit cuts them, since what others have stored hangs on that.
+
+use std.io
+use std.math
+use std.mem
+use kit.compress.base.stream
+use kit.compress.format
+
+up type Settings = {
+    /// No piece is shorter, but for the last.
+    least: i64 = 2048,
+    /// Most are about as long: a power of two, 256 at least, and more than `least`.
+    usual: i64 = 8192,
+    /// None is longer.
+    most: i64 = 65536,
+}
+
+// A number at random for each byte, from SplitMix64 beginning at 0. They are part of what is promised.
+fn gears() -> [256]u64 {
+    var t = [0 as u64; 256]
+    var x: u64 = 0
+    loop i in 0..256 {
+        x = x +% 0x9E3779B97F4A7C15
+        var z = x
+        z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9
+        z = (z ^ (z >> 27)) *% 0x94D049BB133111EB
+        t[i] = z ^ (z >> 31)
+    }
+    return t
+}
+let GEAR = gears()
+
+fn log2(n: i64) -> i64 {
+    var k = 0
+    loop 1 << (k + 1) <= n { k += 1 }
+    return k
+}
+
+/// How long the first piece of `data` is, if nothing comes after `data`. For what is in memory as a whole.
+up fn cut(data: []u8, s: Settings) -> i64 {
+    assert(s.least > 0 && s.least < s.usual && s.usual < s.most && s.usual >= 256)
+    if data.len <= s.least { return data.len }
+    // Up to the usual length two bits more have to be nothing, after it two fewer, which keeps most near it. The highest bits
+    // are asked, as those have seen the last 64 bytes.
+    let bits = log2(s.usual) as u64
+    let (hard, easy) = (~(0 as u64) << (62 - bits), ~(0 as u64) << (66 - bits))
+    let end = math.min(data.len, s.most)
+    let turn = math.min(end, s.usual)
+    let p = data.ptr
+    var h: u64 = 0
+    var i = s.least
+    loop i < turn {
+        h = (h << 1) +% GEAR[p[i] as i64]
+        i += 1
+        if (h & hard) == 0 { return i }
+    }
+    loop i < end {
+        h = (h << 1) +% GEAR[p[i] as i64]
+        i += 1
+        if (h & easy) == 0 { return i }
+    }
+    return end
+}
+
+/// Cuts what an `io.Reader` gives, holding no more than two pieces of it.
+up type Cutter = {
+    from: stream.In,
+    how: Settings,
+    // So much was given out last, and is still there.
+    given: i64 = 0,
+}
+
+up fn Cutter.new(from: io.Reader, s: Settings, alloc: mem.Allocator) -> Cutter {
+    return Cutter { from: stream.In.new(from, s.most * 2, alloc), how: s }
+}
+up fn Cutter.free(c: *Cutter) { c.from.free() }
+
+/// The next piece, `null` at the end: a view, good until the next call. The one error is that of the reader, `Failed`.
+up fn Cutter.next(c: *Cutter) -> ?[]u8 ! format.Err {
+    c.from.skip(c.given)
+    c.given = 0
+    loop c.from.rest().len < c.how.most && !c.from.ended { try c.from.more() }
+    let there = c.from.rest()
+    if there.len == 0 { return ok(null) }
+    c.given = cut(there, c.how)
+    return ok(there[0..c.given])
+}
+
+// ---------------------------------------------------------------------------
+
+test use std.rand
+test use std.testing
+test use std.vec
+test use kit.compress.base.prove
+
+test fn lengths(data: []u8, s: Settings, alloc: mem.Allocator) -> vec.Vec[i64] {
+    var out = vec.Vec.new[i64](alloc)
+    var at = 0
+    loop at < data.len {
+        out.push(cut(data[at..], s))
+        at += out.ptr[out.len - 1]
+    }
+    return out
+}
+
+test "pieces are as long as was said, and the same from a reader that gives a little at a time" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    loop s in [Settings { }, Settings { least: 100, usual: 256, most: 300 }, Settings { least: 1, usual: 1024, most: 1 << 20 }][..] {
+        loop k, some in prove.samples(300000, &arena)[..] {
+            var all = lengths(some.data, s, &arena)
+            var from = stream.Bytes { data: some.data }
+            var c = Cutter.new(&from, s, &testing.alloc)
+            defer c.free()
+            var at = 0
+            loop i, n in all.slice() {
+                assert(n <= s.most && (n >= s.least || i == all.len - 1))
+                let piece = try c.next()
+                assert(piece != null && (piece as str) == (some.data[at..at + n] as str))
+                at += n
+            }
+            assert(try c.next() == null)
+        }
+    }
+}
+
+test "a byte put in changes the pieces around it and no other" {
+    let a = &testing.alloc
+    var r = rand.Rng.new(9)
+    var data = vec.Vec.new[u8](a)
+    defer data.free()
+    loop _ in 0..400000 { data.push(r.next_u64() as u8) }
+    var was = lengths(data.slice(), Settings { }, a)
+    defer was.free()
+    assert(was.len > 35 && was.len < 60)
+    var more = vec.Vec.new[u8](a)
+    defer more.free()
+    more.extend(data.slice()[0..200000])
+    more.push(7)
+    more.extend(data.slice()[200000..])
+    var is = lengths(more.slice(), Settings { }, a)
+    defer is.free()
+    var (front, back) = (0, 0)
+    loop was.ptr[front] == is.ptr[front] { front += 1 }
+    loop was.ptr[was.len - 1 - back] == is.ptr[is.len - 1 - back] { back += 1 }
+    assert(front + back >= was.len - 2)
+}
+
+test "the cuts are where they always were" {
+    let a = &testing.alloc
+    // Bytes that no other part of the kit makes.
+    var data = vec.Vec.new[u8](a)
+    defer data.free()
+    var x: u32 = 1
+    loop _ in 0..200000 {
+        x = x *% 1103515245 +% 12345
+        data.push((x >> 16) as u8)
+    }
+    var all = lengths(data.slice(), Settings { }, a)
+    defer all.free()
+    // As a program in Python, written by the description above, has them.
+    let right = [9175, 10288, 8320, 9413, 8318, 8195, 12962, 12111, 8644, 6214, 10233, 9926]
+    loop i, n in right[..] { assert(all.ptr[i] == n) }
+}

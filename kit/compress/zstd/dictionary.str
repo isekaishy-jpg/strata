@@ -1,0 +1,253 @@
+//! Dictionaries for many small things that are alike: records, messages, small files. Each alone has too little in it to refer
+//! back to; with a dictionary that both sides have, it begins as if it had seen the others already.
+//!
+//!     let words = dictionary.train(samples, 16 << 10, alloc)               // from a few thousand of them
+//!     var d = try zstd.Dictionary.new(words.slice())                       // once, for all uses
+//!     d.ready(zstd.Usual, 4096, alloc)                                     // for whoever packs many: things of 4 KB at most
+//!     defer d.free()
+//!     let small = zstd.compress(record, zstd.Settings { dictionary: &d }, alloc)
+//!     let back = try zstd.decompress_with(small.slice(), &d, 4096, alloc)
+//!
+//! The bytes are what `zstd --train` makes, and either reads the other's. They have to be kept for as long as anything that was
+//! packed with them: without them it cannot be read. Each has a number, which is written with whatever is packed with it.
+
+use std.hash
+use std.mem
+use std.vec
+use kit.compress.base.fse
+use kit.compress.zstd
+
+// The samples are looked at by eight bytes at a time.
+let WORD: i64 = 8
+let TABLE: i64 = 20
+
+fn place(p: ^u8) -> i64 { return (((p as ^u64)[0] *% 0xCF1BBCDCB7A56463) >> (64 - TABLE) as u64) as i64 }
+
+// In how many samples each word is, by its hash.
+fn count(samples: [][]u8, often: ^u32, seen: ^u32) {
+    loop k, s in samples {
+        loop i in 0..s.len - WORD + 1 {
+            let h = place(^s.ptr[i])
+            if seen[h] != k as u32 + 1 {
+                seen[h] = k as u32 + 1
+                often[h] += 1
+            }
+        }
+    }
+}
+
+// Pieces of `piece` bytes that have the words which most samples have, the best last, where they are cheapest to refer to. All
+// samples stand in `all`; it is parted in so many parts, and each in turn gives its best piece.
+fn choose(all: []u8, counts: []u32, piece: i64, size: i64, alloc: mem.Allocator) -> vec.Vec[u8] {
+    var out = vec.Vec.with_capacity[u8](alloc, size)
+    out.len = size
+    let often = mem.alloc_array[u32](alloc, 1 << TABLE)
+    mem.copy_bytes(often as ^u8, counts.ptr as ^u8, 4 << TABLE)
+    let inside = mem.alloc_array[u16](alloc, 1 << TABLE)
+    mem.zero_bytes(inside as ^u8, 2 << TABLE)
+    defer {
+        mem.free_array[u32](alloc, often, 1 << TABLE)
+        mem.free_array[u16](alloc, inside, 1 << TABLE)
+    }
+    var parts = size / piece / 4
+    if parts < 1 { parts = 1 }
+    if parts > all.len / piece / 10 + 1 { parts = all.len / piece / 10 + 1 }
+    let part = all.len / parts
+    var left = size
+    var nothing = 0
+    var at = 0
+    loop left > WORD && nothing < parts {
+        let from = at * part
+        let to = if from + part > all.len { all.len } else { from + part }
+        at = (at + 1) % parts
+        // The piece whose words, each counted once, are in the most samples.
+        var best: i64 = 0
+        var best_at = from
+        var sum: i64 = 0
+        var first = from
+        loop i in from..to - WORD + 1 {
+            let h = place(^all.ptr[i])
+            if inside[h] == 0 { sum += often[h] as i64 }
+            inside[h] += 1
+            if i - first > piece - WORD {
+                let g = place(^all.ptr[first])
+                inside[g] -= 1
+                if inside[g] == 0 { sum -= often[g] as i64 }
+                first += 1
+            }
+            if sum > best {
+                best = sum
+                best_at = first
+            }
+        }
+        loop i in first..to - WORD + 1 { inside[place(^all.ptr[i])] = 0 }
+        if best == 0 {
+            nothing += 1
+            continue
+        }
+        nothing = 0
+        // Words that are in one sample only do nothing at either end.
+        var a = best_at
+        var b = if best_at + piece > to { to } else { best_at + piece }
+        loop b - a > WORD && often[place(^all.ptr[a])] < 2 { a += 1 }
+        loop b - a > WORD && often[place(^all.ptr[b - WORD])] < 2 { b -= 1 }
+        loop i in a..b - WORD + 1 { often[place(^all.ptr[i])] = 0 }
+        let n = if b - a < left { b - a } else { left }
+        left -= n
+        mem.copy_bytes(^out.ptr[left], ^all.ptr[a], n)
+    }
+    let n = size - left
+    mem.move_bytes(out.ptr, ^out.ptr[left], n)
+    out.truncate(n)
+    return out
+}
+
+// One shares' table for the head, in which every symbol that can come has a place.
+fn put_odds(often: []u32, most: i64, to: ^u8) -> i64 {
+    var counts: [53]i16 = [0; 53]
+    var total = 0
+    loop n in often { total += n as i64 }
+    var bits = fse.width(total, often.len - 1, most)
+    if bits < 7 { bits = 7 }
+    let _ = fse.odds(often, bits, counts[0..often.len])
+    return fse.write_odds(counts[0..often.len], bits, to)
+}
+
+// The head of a dictionary, in front of its words: a number, and what the codes are like in the samples.
+fn with_head(words: []u8, samples: [][]u8, effort: zstd.Effort, alloc: mem.Allocator) -> vec.Vec[u8] {
+    // Each at least once, so that everything can be written with them.
+    var bytes: [256]u32 = [1; 256]
+    var symbols: [3][53]u32 = [[1; 53]; 3]
+    // A code that has the same length for all cannot be told.
+    bytes[' '] = 8
+    var d = zstd.Dictionary { content: words }
+    d.ready(effort, 1024, alloc)
+    defer d.free()
+    loop s in samples {
+        var k = zstd.tried(s, &d, effort, vec.Vec.new[u8](alloc), alloc)
+        k.tally(&bytes, &symbols)
+        k.out.free()
+        k.free()
+    }
+    var head: [1024]u8 = [0; 1024]
+    // The numbers below 32,768 are kept for a register of them, and those above 2^31.
+    let id = hash.xxhash64(words, 0) % ((1 << 31) - 32768) + 32768
+    (^head[0] as ^u32)[0] = 0xEC30A437
+    (^head[4] as ^u32)[0] = id as u32
+    var at = 8 + zstd.put_code_of(bytes[..], ^head[8])
+    // A distance goes no further than the words and a block.
+    at += put_odds(symbols[1][0..31], 8, ^head[at])
+    at += put_odds(symbols[2][..], 9, ^head[at])
+    at += put_odds(symbols[0][0..36], 9, ^head[at])
+    loop far in [1, 4, 8][..] {
+        (^head[at] as ^u32)[0] = far as u32
+        at += 4
+    }
+    var out = vec.Vec.with_capacity[u8](alloc, at + words.len)
+    out.extend(head[0..at])
+    out.extend(words)
+    return out
+}
+
+/// A dictionary of `size` bytes at most, 256 at least, from things like those that will be packed: a few thousand, a hundred
+/// times as much as `size` together. The same samples give the same bytes. If they have nothing in common it is short, and of
+/// no use.
+up fn train(samples: [][]u8, size: i64, alloc: mem.Allocator) -> vec.Vec[u8] {
+    var all = vec.Vec.new[u8](alloc)
+    defer all.free()
+    loop s in samples { all.extend(s) }
+    let often = mem.alloc_array[u32](alloc, 1 << TABLE)
+    let seen = mem.alloc_array[u32](alloc, 1 << TABLE)
+    mem.zero_bytes(often as ^u8, 4 << TABLE)
+    mem.zero_bytes(seen as ^u8, 4 << TABLE)
+    count(samples, often, seen)
+    mem.free_array[u32](alloc, seen, 1 << TABLE)
+    defer mem.free_array[u32](alloc, often, 1 << TABLE)
+    // The head takes 150 to 300 bytes.
+    let room = if size < 556 { 256 } else { size - 300 }
+    // How long a piece should be depends on the data, so some are tried, on a part of the samples.
+    let step = samples.len / 500 + 1
+    var best = vec.Vec.new[u8](alloc)
+    var least = 1 << 62
+    loop piece in [32, 64, 128, 256, 1024][..] {
+        if piece > 32 && piece > room / 2 { break }
+        var words = choose(all.slice(), often[0..1 << TABLE], piece, room, alloc)
+        var d = zstd.Dictionary { content: words.slice() }
+        d.ready(zstd.Usual, 1024, alloc)
+        var sum = 0
+        var i = 0
+        loop i < samples.len {
+            var k = zstd.tried(samples[i], &d, zstd.Usual, vec.Vec.new[u8](alloc), alloc)
+            sum += k.out.len
+            k.out.free()
+            k.free()
+            i += step
+        }
+        d.free()
+        if sum < least {
+            least = sum
+            let old = best
+            best = words
+            words = old
+        }
+        words.free()
+    }
+    defer best.free()
+    // The head has distances of up to 8, and all have to be within the words.
+    loop best.len < 8 { best.push(0) }
+    return with_head(best.slice(), samples, zstd.Usual, alloc)
+}
+
+// ---------------------------------------------------------------------------
+
+test use std.fmt
+test use std.testing
+
+test fn records(n: i64, seed: u64, alloc: mem.Allocator) -> vec.Vec[[]u8] {
+    var out = vec.Vec.new[[]u8](alloc)
+    var x = seed
+    loop i in 0..n {
+        x = x *% 6364136223846793005 +% 1442695040888963407
+        let kind = ["stone", "copper", "oak", "glass", "marble"][(x >> 60) as i64 % 5]
+        let s = fmt.format(alloc, "{{\"name\": \"{}_{}\", \"position\": [{}, 0, {}], \"material\": \"{}\", \"visible\": {}, \"tags\": [\"static\", \"lit\"]}}", kind, i, (x >> 40) & 1023, (x >> 30) & 1023, kind, ((x >> 50) & 1) == 1)
+        out.push(^s[..])
+    }
+    return out
+}
+
+test "a trained dictionary makes things like the samples much smaller, and is the same each time" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    let samples = records(1500, 1, &arena)
+    var words = train(samples.slice(), 4096, &testing.alloc)
+    defer words.free()
+    assert(words.len <= 4096)
+    var again = train(samples.slice(), 4096, &testing.alloc)
+    defer again.free()
+    assert((words.slice() as str) == (again.slice() as str))
+    var d = try zstd.Dictionary.new(words.slice())
+    assert(d.id >= 32768)
+    var alone = 0
+    var with_it = 0
+    loop effort in [zstd.Fast, zstd.Usual, zstd.Small, zstd.Smallest][..] {
+        // Others than those it was made from.
+        loop r in records(50, 2, &arena).slice() {
+            alone += zstd.compress(r, zstd.Settings { effort, checksum: false }, &arena).len
+            let small = zstd.compress(r, zstd.Settings { effort, checksum: false, dictionary: &d }, &arena)
+            with_it += small.len
+            let back = try zstd.decompress_with(small.slice(), &d, 1000, &arena)
+            assert((back.slice() as str) == (r as str))
+        }
+    }
+    assert(with_it * 2 < alone)
+}
+
+test "samples with nothing in common, or none, give a dictionary all the same" {
+    var one = train([^"short"[..]][..], 1000, &testing.alloc)
+    defer one.free()
+    let _ = try zstd.Dictionary.new(one.slice())
+    let none: [1][]u8 = [""]
+    var two = train(none[0..0], 1000, &testing.alloc)
+    defer two.free()
+    let _ = try zstd.Dictionary.new(two.slice())
+}

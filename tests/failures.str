@@ -1,12 +1,26 @@
-//! Executable examples for failure-design.md, using Strata 1.10.2.
-//! Run from the repository root with strata test docs/failure-cases.str --both
+// SPEC.md, "Missing values and failures": what is missing, what failed, and what `defer`, `errdefer`, `catch`,
+// `match` and `loop try` make of each. What is refused is in tests/integration.rs, m454 and m455.
 
-use kit.data.toml
-use std.mem
+// A setting that is there, was left out, or was written wrongly.
+type Setting =
+    | Is(i64)
+    | Absent
+    | Text
+
+type DocErr =
+    | TypeMismatch
+
+fn Setting.get(s: *Setting) -> ?i64 ! DocErr {
+    return match s {
+        Is(n) => ok(n)
+        Absent => ok(null)
+        Text => err(DocErr.TypeMismatch)
+    }
+}
 
 // A missing setting uses the default. A bad setting fails.
-fn size(doc: *toml.TomlDoc) -> i64 ! toml.TomlErr {
-    return ok(match try doc.get_i64("map", "size") {
+fn size(doc: *Setting) -> i64 ! DocErr {
+    return ok(match try doc.get() {
         null => 64
         n => n
     })
@@ -14,32 +28,26 @@ fn size(doc: *toml.TomlDoc) -> i64 ! toml.TomlErr {
 
 // Deliberately wrong for this policy. Keep it beside the right version to
 // expose the difference between handling a failure and handling absence.
-fn reversed(doc: *toml.TomlDoc) -> ?i64 {
-    return doc.get_i64("map", "size") catch 64
+fn reversed(doc: *Setting) -> ?i64 {
+    return doc.get() catch 64
 }
 
 test "a present zero survives the default" {
-    var arena = mem.Arena.pages(65536)
-    defer arena.destroy()
-    var doc = try toml.parse("[map]\nsize = 0", &arena)
+    var doc = Setting.Is(0)
     assert(try size(&doc) == 0)
 }
 
 test "only a missing key takes the default" {
-    var arena = mem.Arena.pages(65536)
-    defer arena.destroy()
-    var doc = try toml.parse("[map]\nname = 'forest'", &arena)
+    var doc = Setting.Absent
     assert(try size(&doc) == 64)
     assert(reversed(&doc) == null)
 }
 
 test "catch 64 hides a wrong type" {
-    var arena = mem.Arena.pages(65536)
-    defer arena.destroy()
-    var doc = try toml.parse("[map]\nsize = 'abc'", &arena)
+    var doc = Setting.Text
     match size(&doc) {
         ok(_) => assert(false)
-        err(e) => assert(e == toml.TomlErr.TypeMismatch)
+        err(e) => assert(e == DocErr.TypeMismatch)
     }
     let wrong = reversed(&doc)
     assert(wrong != null && wrong == 64)
@@ -49,18 +57,18 @@ test "catch 64 hides a wrong type" {
 type LevelErr =
     | MissingSize
     | NegativeSize(i64)
-    | Setting(str, toml.TomlErr)
+    | Setting(str, DocErr)
 
 // Translate the library error once for every kind of setting.
-fn setting[T](key: str, result: T ! toml.TomlErr) -> T ! LevelErr {
+fn setting[T](key: str, result: T ! DocErr) -> T ! LevelErr {
     return match result {
         ok(v) => ok(v)
         err(e) => err(LevelErr.Setting(key, e))
     }
 }
 
-fn required(doc: *toml.TomlDoc) -> i64 ! LevelErr {
-    let n = try setting("map.size", doc.get_i64("map", "size"))
+fn required(doc: *Setting) -> i64 ! LevelErr {
+    let n = try setting("map.size", doc.get())
     if n == null {
         return err(LevelErr.MissingSize)
     }
@@ -68,10 +76,8 @@ fn required(doc: *toml.TomlDoc) -> i64 ! LevelErr {
 }
 
 test "a required key distinguishes missing from malformed" {
-    var arena = mem.Arena.pages(65536)
-    defer arena.destroy()
-    var missing = try toml.parse("[map]", &arena)
-    var bad = try toml.parse("[map]\nsize = false", &arena)
+    var missing = Setting.Absent
+    var bad = Setting.Text
     match required(&missing) {
         err(MissingSize) => {
         }
@@ -88,24 +94,22 @@ type Counts = {
     failures: i64 = 0,
 }
 
-fn lookup(doc: *toml.TomlDoc, counts: *Counts) -> ?i64 ! toml.TomlErr {
+fn lookup(doc: *Setting, counts: *Counts) -> ?i64 ! DocErr {
     defer counts.exits += 1
     errdefer counts.failures += 1
-    let n = try doc.get_i64("map", "size")
+    let n = try doc.get()
     return ok(n)
 }
 
 test "absence is a successful exit and only failure rolls back" {
-    var arena = mem.Arena.pages(65536)
-    defer arena.destroy()
-    var missing = try toml.parse("[map]", &arena)
-    var bad = try toml.parse("[map]\nsize = true", &arena)
+    var missing = Setting.Absent
+    var bad = Setting.Text
     var counts = Counts {}
     assert(try lookup(&missing, &counts) == null)
     assert(counts.exits == 1 && counts.failures == 0)
     match lookup(&bad, &counts) {
         ok(_) => assert(false)
-        err(e) => assert(e == toml.TomlErr.TypeMismatch)
+        err(e) => assert(e == DocErr.TypeMismatch)
     }
     assert(counts.exits == 2 && counts.failures == 1)
 }
@@ -138,8 +142,8 @@ fn read(busy: i64, denied: bool, counts: *Counts) -> i64 ! ReadErr {
 }
 
 // Forward one layer and let the caller distinguish present, missing and bad.
-fn scale(doc: *toml.TomlDoc) -> ?i64 ! LevelErr {
-    let value = try setting("map.size", doc.get_i64("map", "size"))
+fn scale(doc: *Setting) -> ?i64 ! LevelErr {
+    let value = try setting("map.size", doc.get())
     if value == null {
         return ok(null)
     }
@@ -150,12 +154,10 @@ fn scale(doc: *toml.TomlDoc) -> ?i64 ! LevelErr {
 }
 
 test "an optional transformation preserves absence and distinguishes both failures" {
-    var arena = mem.Arena.pages(65536)
-    defer arena.destroy()
-    var present = try toml.parse("[map]\nsize = 32", &arena)
-    var absent = try toml.parse("[map]", &arena)
-    var wrong = try toml.parse("[map]\nsize = 'bad'", &arena)
-    var negative = try toml.parse("[map]\nsize = -4", &arena)
+    var present = Setting.Is(32)
+    var absent = Setting.Absent
+    var wrong = Setting.Text
+    var negative = Setting.Is(-4)
     let half = try scale(&present)
     assert(half != null && half == 16)
     assert(try scale(&absent) == null)
@@ -255,16 +257,14 @@ test "nested optionals preserve outer absence, inner absence and zero" {
     assert(outer_state(zero) == 0)
 }
 
-fn nested_fallback(doc: *toml.TomlDoc) -> ??i64 {
-    return doc.get_i64("map", "size") catch null
+fn nested_fallback(doc: *Setting) -> ??i64 {
+    return doc.get() catch null
 }
 
 test "lifting after catch keeps the existing inner null" {
-    var arena = mem.Arena.pages(65536)
-    defer arena.destroy()
-    var bad = try toml.parse("[map]\nsize = false", &arena)
-    var missing = try toml.parse("[map]", &arena)
-    var good = try toml.parse("[map]\nsize = 0", &arena)
+    var bad = Setting.Text
+    var missing = Setting.Absent
+    var good = Setting.Is(0)
     assert(outer_state(nested_fallback(&bad)) == -1)
     assert(outer_state(nested_fallback(&missing)) == -1)
     assert(outer_state(nested_fallback(&good)) == 0)
@@ -326,4 +326,98 @@ test "a mid-scan error cannot return a successful partial total" {
         _ => assert(false)
     }
     assert(interrupted.closed && interrupted.visited == 1)
+}
+
+// A loop over what may fail: it ends where there is no more, and leaves the function where asking failed.
+type Items = {
+    at: i64 = 0,
+    upto: i64,
+    breaks: i64 = -1,
+}
+
+fn Items.next(s: *Items) -> ?i64 ! ReadErr {
+    if s.at == s.breaks {
+        return err(ReadErr.Busy)
+    }
+    if s.at == s.upto {
+        return ok(null)
+    }
+    s.at += 1
+    return ok(s.at)
+}
+
+fn added(upto: i64, breaks: i64, turns: *Counts, whole: *Counts) -> i64 ! ReadErr {
+    defer whole.exits += 1
+    errdefer whole.failures += 1
+    var items = Items { upto, breaks }
+    var sum = 0
+    loop try n in items {
+        defer turns.exits += 1
+        errdefer turns.failures += 1
+        if n == 2 {
+            continue
+        }
+        sum += n
+    }
+    return ok(sum)
+}
+
+test "a loop over what may fail ends, or leaves the function" {
+    var turns = Counts {}
+    var whole = Counts {}
+    assert(try added(4, -1, &turns, &whole) == 8)
+    assert(turns.exits == 4 && turns.failures == 0 && whole.exits == 1 && whole.failures == 0)
+    assert(try added(0, -1, &turns, &whole) == 0)
+    // It is the asking that fails, between two turns, so no turn is undone.
+    match added(4, 3, &turns, &whole) {
+        err(Busy) => assert(turns.exits == 7 && turns.failures == 0 && whole.exits == 3 && whole.failures == 1)
+        _ => assert(false)
+    }
+}
+
+fn pairs(breaks: i64) -> i64 ! ReadErr {
+    var rows = Items { upto: 3 }
+    var seen = 0
+    'rows: loop try r in rows {
+        var cells = Items { upto: 5, breaks: if r == 3 { breaks } else { -1 } }
+        loop try i, c in cells {
+            assert(i + 1 == c)
+            if c > r {
+                continue 'rows
+            }
+            seen = seen * 10 + c
+        }
+    }
+    return ok(seen)
+}
+
+test "one such loop inside another, left by name and by a failure" {
+    assert(try pairs(-1) == 112123)
+    match pairs(2) {
+        err(Busy) => {
+        }
+        _ => assert(false)
+    }
+}
+
+type Large = {
+    name: str,
+    items: [9]i64,
+}
+
+fn large(fails: bool) -> Large ! ReadErr {
+    if fails {
+        return err(ReadErr.Denied)
+    }
+    return ok(Large { name: "nine", items: [9; 9] })
+}
+
+fn large_or_none(fails: bool) -> ?Large {
+    return large(fails) catch null
+}
+
+test "a failure becomes nothing there, and a value arrives whole" {
+    let there = large_or_none(false)
+    assert(there != null && there.name == "nine" && there.items == [9; 9])
+    assert(large_or_none(true) == null)
 }

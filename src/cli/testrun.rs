@@ -5,13 +5,14 @@
 
 use crate::quick::VecDeque;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use super::testcache::Times;
 use crate::driver::TestInfo;
+use crate::job::{Job, LEFT_OPEN};
 
 /// How long one test may run before it has failed, unless `--timeout` says.
 pub(super) const DEFAULT_LIMIT: Duration = Duration::from_secs(120);
@@ -136,7 +137,9 @@ struct ProcessRun {
 /// The marks `std/testrun.str` writes: `\x02T+n\n` as test `n` starts, `\x02T=n\n` as it passes,
 /// `\x02T.\n` at the end, and `\x02R<p>,<p>...\n` with the points of the code the test reached when
 /// the program records them; `\x02F<path>\n`, written for each file a test reads (by `std.fs`,
-/// `std.mmap` and `testing.fixture`); `\x02V<name>\n` for each environment variable it reads;
+/// `std.mmap` and `testing.fixture`); `\x02L<path>\n` where it asks whether something is there or how
+/// large it is, `\x02D<path>\n` where it lists a folder and `\x02C<path>\n` where it goes to another
+/// folder, which later paths are taken from; `\x02V<name>\n` for each environment variable it reads;
 /// `\x02S<why>\n` when the test skips itself; `\x02B<fastest> <quarter> <middle> <three quarters>
 /// <rounds>\n`, what a timed bench's runs took, in nanoseconds for all their rounds; and `\x02T!\n` when an error has reached it.
 enum Mark {
@@ -144,6 +147,9 @@ enum Mark {
     Pass(usize),
     End,
     Fixture(String),
+    LookedAt(String),
+    Listed(String),
+    Moved(String),
     Variable(String),
     Reached(Vec<u64>),
     Skip(String),
@@ -151,15 +157,25 @@ enum Mark {
     Error,
 }
 
+/// Add `what` to `fixtures`, once.
+fn note(fixtures: &mut Vec<String>, what: String) {
+    if !fixtures.contains(&what) {
+        fixtures.push(what);
+    }
+}
+
+/// `path` as the test named it, or from `folder` when the program has gone to one.
+fn from(folder: &Path, path: String) -> String {
+    if folder.as_os_str().is_empty() { path } else { folder.join(path).display().to_string() }
+}
+
 fn mark(line: &[u8]) -> Option<Mark> {
-    if let Some(path) = line.strip_prefix(&[2, b'F']) {
-        return Some(Mark::Fixture(String::from_utf8_lossy(path).into_owned()));
-    }
-    if let Some(name) = line.strip_prefix(&[2, b'V']) {
-        return Some(Mark::Variable(String::from_utf8_lossy(name).into_owned()));
-    }
-    if let Some(why) = line.strip_prefix(&[2, b'S']) {
-        return Some(Mark::Skip(String::from_utf8_lossy(why).into_owned()));
+    let texts: [(u8, fn(String) -> Mark); 6] =
+        [(b'F', Mark::Fixture), (b'L', Mark::LookedAt), (b'D', Mark::Listed), (b'C', Mark::Moved), (b'V', Mark::Variable), (b'S', Mark::Skip)];
+    for (kind, made) in texts {
+        if let Some(text) = line.strip_prefix(&[2, kind]) {
+            return Some(made(String::from_utf8_lossy(text).into_owned()));
+        }
     }
     if let Some(list) = line.strip_prefix(&[2, b'B']) {
         let took = std::str::from_utf8(list).ok()?.split(' ').map(|n| n.parse::<f64>().ok()).collect::<Option<Vec<f64>>>()?;
@@ -187,70 +203,6 @@ fn mark(line: &[u8]) -> Option<Mark> {
     }
 }
 
-#[cfg(windows)]
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn CreateJobObjectW(attributes: *mut std::ffi::c_void, name: *const u16) -> *mut std::ffi::c_void;
-    fn AssignProcessToJobObject(job: *mut std::ffi::c_void, process: *mut std::ffi::c_void) -> i32;
-    fn TerminateJobObject(job: *mut std::ffi::c_void, exit_code: u32) -> i32;
-    fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
-}
-
-/// The test program and every process it starts, held in one Windows job, so that what a test
-/// started ends when the program does or is stopped (BUG 341): a process left running holds the
-/// program's output open, and the run would wait for it.
-struct Job(*mut std::ffi::c_void);
-
-impl Job {
-    /// A job holding `child`, or none where Windows gives none. A process the program starts
-    /// in the moment before it is put in the job is not held.
-    fn holding(child: &std::process::Child) -> Option<Job> {
-        #[cfg(windows)]
-        {
-            use std::os::windows::io::AsRawHandle;
-            // SAFETY: no attributes and no name are asked for; the handle is checked.
-            let job = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
-            if job.is_null() {
-                return None;
-            }
-            let job = Job(job);
-            // SAFETY: both handles are open: the job's just made, the child's owned by `child`.
-            if unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle().cast()) } == 0 {
-                return None;
-            }
-            Some(job)
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = child;
-            None
-        }
-    }
-
-    /// Stop every process in the job.
-    fn end(&self) {
-        #[cfg(windows)]
-        // SAFETY: the job's handle is open until this value is dropped.
-        unsafe {
-            TerminateJobObject(self.0, 1);
-        }
-    }
-}
-
-impl Drop for Job {
-    fn drop(&mut self) {
-        #[cfg(windows)]
-        // SAFETY: the handle was made by `holding` and is closed nowhere else.
-        unsafe {
-            CloseHandle(self.0);
-        }
-    }
-}
-
-/// How long the program's output is read for after the program itself has gone, when a process
-/// no job holds still has it open.
-const LEFT_OPEN: Duration = Duration::from_secs(2);
-
 /// Start the program once with `indices` to run, and follow it until it ends or a test passes
 /// the time limit, giving `deliver` each test's result as it ends.
 fn one_process(exe: &Path, indices: &[usize], watch: &mut Watch, deliver: &mut dyn FnMut(TestResult)) -> Result<ProcessRun, String> {
@@ -258,7 +210,7 @@ fn one_process(exe: &Path, indices: &[usize], watch: &mut Watch, deliver: &mut d
     let (reader, writer) = std::io::pipe().map_err(|e| format!("failed to make a pipe: {e}"))?;
     let errors = writer.try_clone().map_err(|e| format!("failed to make a pipe: {e}"))?;
     let mut command = Command::new(exe);
-    command.env("STRATA_TEST_RUNNER", "1").envs(watch.env.iter().map(|(k, v)| (*k, v.as_str())));
+    command.env("STRATA_TEST_RUNNER", "2").envs(watch.env.iter().map(|(k, v)| (*k, v.as_str())));
     if let Some(dir) = &watch.dir {
         command.current_dir(dir);
     }
@@ -304,6 +256,8 @@ fn one_process(exe: &Path, indices: &[usize], watch: &mut Watch, deliver: &mut d
     let mut current: Option<(usize, Vec<u8>, Instant)> = None;
     // The fixtures the test running now has read, and the points it reached.
     let mut fixtures: Vec<String> = Vec::new();
+    // The folder the program has gone to, from the one it was started in; none until it does.
+    let mut folder = PathBuf::new();
     let mut reached: Option<Vec<u64>> = None;
     let mut times: Option<Times> = None;
     let mut pending: Vec<u8> = Vec::new();
@@ -354,7 +308,15 @@ fn one_process(exe: &Path, indices: &[usize], watch: &mut Watch, deliver: &mut d
                 now = came;
                 pending.extend_from_slice(&chunk);
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
+            Err(why) => {
+                if why == mpsc::RecvTimeoutError::Disconnected {
+                    if gone.is_some() {
+                        break;
+                    }
+                    // The program has closed its output, by ending or to go on without it, and its
+                    // time limit holds for it still.
+                    std::thread::sleep(Duration::from_millis(1));
+                }
                 now = Instant::now();
                 (watch.on_quiet)();
                 if let Some((index, _, started)) = &current
@@ -366,7 +328,6 @@ fn one_process(exe: &Path, indices: &[usize], watch: &mut Watch, deliver: &mut d
                 }
                 continue;
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
         // Everything before a mark is output; a mark is read once its line is whole. The chunk is
         // read with a cursor and what was read dropped once, so a burst of marks costs its length.
@@ -381,9 +342,9 @@ fn one_process(exe: &Path, indices: &[usize], watch: &mut Watch, deliver: &mut d
             output_to(&mut current, &pending[at..start], &mut before);
             at = start;
             let Some(len) = pending[at..].iter().position(|&b| b == b'\n') else {
-                // A fixture's path, a list of points, a bench's times and why a test was skipped may be long, and
+                // A path, a list of points, a bench's times and why a test was skipped may be long, and
                 // arrive in pieces: they are waited for whole. Any other mark is short.
-                let long = matches!(pending.get(at + 1), Some(b'F' | b'R' | b'V' | b'S' | b'B'));
+                let long = matches!(pending.get(at + 1), Some(b'F' | b'L' | b'D' | b'C' | b'R' | b'V' | b'S' | b'B'));
                 if !long && pending.len() - at > 32 {
                     // Too long for a mark: it was the program's own byte.
                     output_to(&mut current, &pending[at..at + 1], &mut before);
@@ -404,17 +365,16 @@ fn one_process(exe: &Path, indices: &[usize], watch: &mut Watch, deliver: &mut d
                 }
                 Some(Mark::Times(took)) => times = Some(took),
                 Some(Mark::Reached(points)) => reached.get_or_insert_with(Vec::new).extend(points),
-                Some(Mark::Fixture(path)) => {
-                    if !fixtures.contains(&path) {
-                        fixtures.push(path);
-                    }
-                }
+                Some(Mark::Fixture(path)) => note(&mut fixtures, from(&folder, path)),
+                Some(Mark::LookedAt(path)) => note(&mut fixtures, format!("{}{}", super::testcache::LOOKED_AT, from(&folder, path))),
+                Some(Mark::Listed(path)) => note(&mut fixtures, format!("{}{}", super::testcache::LISTED, from(&folder, path))),
+                // The program's, so for the tests after this one too.
+                Some(Mark::Moved(path)) => folder = folder.join(path),
                 // Kept with the files, under a name no file has. The runner's own variables,
                 // which it sets anew for each run, are not what a test depends on.
                 Some(Mark::Variable(name)) => {
-                    let kept = format!("{}{name}", super::testcache::VARIABLE);
-                    if !name.starts_with("STRATA_") && !fixtures.contains(&kept) {
-                        fixtures.push(kept);
+                    if !name.starts_with("STRATA_") {
+                        note(&mut fixtures, format!("{}{name}", super::testcache::VARIABLE));
                     }
                 }
                 Some(Mark::Pass(index)) => {

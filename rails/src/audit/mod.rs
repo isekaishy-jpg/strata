@@ -1,8 +1,8 @@
 //! `audit` (REFERENCE.md §12; M332): what a release needs beyond correct code.
 //!
-//! - **Coverage**: each test file's tests run once with a mark at every statement of the project's
+//! - **Coverage**: each test file's tests run once with a mark at every line of code of the project's
 //!   own modules, through the test runner's room for it (as `mutate` marks its points); each
-//!   module's statements no test reached are listed by line.
+//!   module's lines no test reached are listed, an arm of a `match` on a line of its own too.
 //! - **A reproducible build**: the program (a kit's tests, for a kit) built twice, the bytes
 //!   compared.
 //! - **The interface**: a kit's `up` declarations against an installed version of it, `--against`
@@ -20,10 +20,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use strata::driver::{BuildRequest, ExtraPass, Product};
-use strata::ir::{Instr, IrGlobal, IrProgram, MemSize};
+use strata::ir::{Instr, IrGlobal, IrProgram, MemSize, is_stds};
+use strata::locate::{Entry, Way};
 use strata::project::{Manifest, Mode, Project, Store, TargetKind};
 
-use crate::mutate::{norm, run_tests};
+use crate::mutate::{functions, norm, report_before_the_end, run_tests, unused};
 
 /// One line of the audit: a finding a release should not ship with, or what was seen.
 #[derive(Debug, Clone)]
@@ -46,8 +47,7 @@ fn finding(text: String) -> Said {
 /// table `std.testrun` is pointed at, which the runner reports for each test. `points` gets each
 /// mark's file and line.
 fn coverage_pass(ir: &mut IrProgram, ours: &BTreeSet<String>, points: &Mutex<Vec<(String, u32)>>) {
-    let find = |suffix: &str| ir.globals.iter().position(|g| g.name.ends_with(suffix));
-    let Some(count) = find("_reached_count") else { return };
+    let Some(count) = ir.globals.iter().position(|g| is_stds(&ir.module_files, &g.name, "testrun", "reached_count")) else { return };
     let prefix = ir.globals[count].name.trim_end_matches("reached_count").to_string();
     let Some(reached) = ir.globals.iter().position(|g| g.name == format!("{prefix}reached")) else { return };
     let mine: Vec<Option<String>> = ir.files.iter().map(|f| ours.contains(&norm(f)).then(|| f.clone())).collect();
@@ -120,6 +120,7 @@ fn coverage_pass(ir: &mut IrProgram, ours: &BTreeSet<String>, points: &Mutex<Vec
         ];
         f.blocks[0].instrs.splice(0..0, start);
     }
+    report_before_the_end(ir, &prefix);
     *points.lock().unwrap() = found;
 }
 
@@ -134,8 +135,7 @@ type Lines = BTreeMap<String, (BTreeSet<u32>, BTreeSet<u32>)>;
 fn coverage(test_files: &[PathBuf], ours: &BTreeSet<String>, project: Option<&Project>, root: &Path, warnings: &mut Vec<String>) -> Result<(Lines, usize), String> {
     let mut lines: Lines = BTreeMap::new();
     let mut tests = 0;
-    let temp = std::env::temp_dir().join(format!("strata_rails_audit_{}", std::process::id()));
-    std::fs::create_dir_all(&temp).map_err(|e| e.to_string())?;
+    let temp = crate::started::Folder::new("audit")?;
     for tf in test_files {
         let points = Arc::new(Mutex::new(Vec::new()));
         let (p2, o2) = (Arc::clone(&points), ours.clone());
@@ -160,13 +160,11 @@ fn coverage(test_files: &[PathBuf], ours: &BTreeSet<String>, project: Option<&Pr
         if built.tests.is_empty() {
             continue;
         }
-        let exe = temp.join("covered.exe");
-        std::fs::write(&exe, bytes).map_err(|e| e.to_string())?;
+        let exe = temp.write("covered.exe", bytes)?;
         let read: Vec<PathBuf> = built.inputs.files.iter().map(|f| f.0.clone()).collect();
         let files = strata::project::files::told(&exe, &request, &read)?;
         let every: Vec<usize> = (0..built.tests.len()).collect();
-        let isolated: Vec<bool> = built.tests.iter().map(|t| t.isolated || t.expects.is_some()).collect();
-        let results = run_tests(&exe, &files, root, &temp, &every, &isolated, 0, Duration::from_secs(600));
+        let results = run_tests(&exe, &files, root, temp.path(), &every, &built.tests, 0, Duration::from_secs(600), Duration::MAX)?;
         for r in results.values() {
             for p in &r.reached {
                 if let Some((file, line)) = points.get(*p as usize) {
@@ -175,7 +173,6 @@ fn coverage(test_files: &[PathBuf], ours: &BTreeSet<String>, project: Option<&Pr
             }
         }
     }
-    let _ = std::fs::remove_dir_all(&temp);
     Ok((lines, tests))
 }
 
@@ -208,36 +205,106 @@ fn runs(lines: &[u32]) -> String {
 // ------------------------------------------------------------------ the interface
 
 /// A kit's `up` declarations, by module and by name, each as `strata fmt` writes it: a function's
-/// signature, a type whole, a constant's or variable's type, a `use` passed on.
+/// signature, a type whole, a constant's or variable's type, a `use` passed on. What a comment says
+/// is no part of them, and a type that is not written is the one the compiler gives (BUG 608).
 pub fn interface(src: &Path) -> Result<BTreeMap<String, BTreeMap<String, String>>, String> {
     let mut files = Vec::new();
-    collect(src, &mut files).map_err(|e| format!("reading {}: {e}", src.display()))?;
+    collect(src, &Way::from(src), &mut files).map_err(|e| format!("reading {}: {e}", src.display()))?;
     let mut out = BTreeMap::new();
     for file in files {
         let rel = file.strip_prefix(src).unwrap_or(&file).with_extension("").to_string_lossy().replace('\\', ".");
-        let text = std::fs::read_to_string(&file).map_err(|e| format!("reading {}: {e}", file.display()))?;
+        let text = strata::locate::read_text(&file).map_err(|e| format!("reading {}: {e}", file.display()))?;
         let formatted = strata::fmt::format_source(&text, &file.display().to_string()).map_err(|d| d.to_string())?;
-        out.insert(rel, declarations(&formatted));
+        let mut decls = declarations(&formatted);
+        if decls.values().any(|d| untyped(d)) {
+            let types = global_types(&file);
+            for d in decls.values_mut().filter(|d| untyped(d)) {
+                if let Some(ty) = d.rsplit(' ').next().and_then(|name| types.get(name)) {
+                    d.push_str(&format!(": {ty}"));
+                }
+            }
+        }
+        out.insert(rel, decls);
     }
     Ok(out)
 }
 
-fn collect(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
-    let mut entries: Vec<_> = std::fs::read_dir(dir)?.flatten().map(|e| e.path()).collect();
-    entries.sort();
-    for p in entries {
-        if p.is_dir() {
-            collect(&p, out)?;
-        } else if p.extension().is_some_and(|e| e == "str") {
-            out.push(p);
+/// Whether `decl` is of a constant or a variable whose type is not written.
+fn untyped(decl: &str) -> bool {
+    let of_value = |kind: &str| decl.starts_with(&format!("up {kind} ")) || decl.starts_with(&format!("up threadlocal {kind} "));
+    (of_value("let") || of_value("var")) && !decl.contains(": ")
+}
+
+/// The type of each constant and variable of the module in `file`; none when it does not pass the
+/// checker, as an old version may not.
+fn global_types(file: &Path) -> BTreeMap<String, String> {
+    let request = crate::request_for(file, Product::Check { needs_main: false, tests: false });
+    let Some(typed) = request.ok().and_then(|r| strata::driver::check_program(&r).ok()) else { return BTreeMap::new() };
+    let same = |f: &str| strata::locate::identity(file).is_ok_and(|id| norm(&id.display().to_string()) == norm(f));
+    let Some(module) = typed.module_files.iter().position(|f| same(f)) else { return BTreeMap::new() };
+    let mark = format!("m{module}_");
+    typed.globals.iter().filter_map(|g| Some((g.name.strip_prefix(&mark)?.to_string(), typed.types.display_ty(&g.ty)))).collect()
+}
+
+/// `line` without the comment that ends it.
+fn uncommented(line: &str) -> &str {
+    let b = line.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'/' if b.get(i + 1) == Some(&b'/') => return line[..i].trim_end(),
+            // A string, in which a `\` escapes unless it is raw, or a character.
+            quote @ (b'"' | b'\'') => {
+                let raw = i > 0 && b[i - 1] == b'r';
+                i += 1;
+                while i < b.len() && b[i] != quote {
+                    i += if b[i] == b'\\' && !raw { 2 } else { 1 };
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    line
+}
+
+fn collect(dir: &Path, way: &Way, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    let mut entries: Vec<_> = std::fs::read_dir(dir)?.flatten().collect();
+    entries.sort_by_key(|e| e.path());
+    for entry in entries {
+        let p = entry.path();
+        match way.on(&entry) {
+            Entry::Folder(way) => collect(&p, &way, out)?,
+            Entry::File if p.extension().is_some_and(|e| e == "str") => out.push(p),
+            _ => {}
         }
     }
     Ok(())
 }
 
+/// `text` with its raw strings written as others are, each on one line: what stands in one looks like
+/// code, and is none.
+fn without_raw_strings(text: &str) -> String {
+    let tokens = strata::lexer::Lexer::new(text, 0, "").tokenize().unwrap_or_default();
+    let (mut out, mut done) = (String::with_capacity(text.len()), 0);
+    for token in tokens {
+        let at = token.span.start()..token.span.end();
+        if let strata::lexer::TokenKind::Str(says) = &token.kind
+            && text[at.clone()].starts_with('r')
+        {
+            out.push_str(&text[done..at.start]);
+            out.push_str(&strata::fmt::string_literal(says));
+            done = at.end;
+        }
+    }
+    out.push_str(&text[done..]);
+    out
+}
+
 /// The `up` declarations of formatted source, by kind and name.
 fn declarations(text: &str) -> BTreeMap<String, String> {
-    let lines: Vec<&str> = text.lines().collect();
+    let text = without_raw_strings(text);
+    let lines: Vec<&str> = text.lines().map(uncommented).filter(|l| !l.is_empty()).collect();
     let mut out = BTreeMap::new();
     let mut i = 0;
     while i < lines.len() {
@@ -309,7 +376,8 @@ pub fn compare(old: &BTreeMap<String, BTreeMap<String, String>>, new: &BTreeMap<
         for (key, was) in decls {
             match now.get(key) {
                 None => breaking.push(format!("{module}: `{}` was removed", was.lines().next().unwrap_or(was))),
-                Some(is) if is != was => breaking.push(format!("{module}: `{}` became `{}`", flat(was), flat(is))),
+                // Of one the compiler did not give the type of, nothing can be said.
+                Some(is) if is != was && !(untyped(is) || untyped(was)) => breaking.push(format!("{module}: `{}` became `{}`", flat(was), flat(is))),
                 _ => {}
             }
         }
@@ -332,15 +400,11 @@ fn flat(decl: &str) -> String {
 /// Judge `licences` (each `Some(expression)`) against `accepted`, with the toolchain's
 /// `kit.data.spdx`: for `accepted` itself and then each licence, `ok`, `no`, or `bad <why>`.
 fn judge(accepted: Option<&str>, licences: &[String]) -> Result<Vec<String>, String> {
-    let temp = std::env::temp_dir().join(format!("strata_rails_licences_{}", std::process::id()));
-    std::fs::create_dir_all(&temp).map_err(|e| e.to_string())?;
-    let source = temp.join("licences.str");
-    std::fs::write(&source, include_str!("licences.str")).map_err(|e| e.to_string())?;
+    let temp = crate::started::Folder::new("licences")?;
+    let source = temp.write("licences.str", include_bytes!("licences.str"))?;
     let built = strata::driver::build(&BuildRequest::new(&source, Product::Program)).map_err(|d| d.to_string())?;
-    let exe = temp.join("licences.exe");
-    std::fs::write(&exe, built.bytes().ok_or("the licence checker was not made")?).map_err(|e| e.to_string())?;
-    let out = std::process::Command::new(&exe).arg(accepted.unwrap_or("-")).args(licences).output().map_err(|e| e.to_string())?;
-    let _ = std::fs::remove_dir_all(&temp);
+    let exe = temp.write("licences.exe", built.bytes().ok_or("the licence checker was not made")?)?;
+    let out = std::process::Command::new(&exe).arg(accepted.unwrap_or("-")).args(licences).output().map_err(|e| format!("could not start {}: {e}", exe.display()))?;
     let text = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
     let said: Vec<String> = text.lines().map(str::to_string).collect();
     if said.len() != licences.len() + 1 {
@@ -387,17 +451,28 @@ pub fn run(file: &Path, against: Option<&str>) -> Result<Vec<Said>, String> {
         for (file, (all, reached)) in &lines {
             let shown = shown(file, &root);
             let missed: Vec<u32> = all.difference(reached).copied().collect();
+            // A generic function is compiled for the types it is used with, so one no test uses has no lines here.
+            let unused = unused(file, all);
+            if !unused.is_empty() {
+                said.push(finding(format!("coverage: {shown}: no test uses {}", unused.join(", "))));
+            }
             let pct = if all.is_empty() { 100 } else { reached.len() * 100 / all.len() };
-            if missed.is_empty() {
-                said.push(seen(format!("coverage: {shown}: every statement reached ({})", all.len())));
+            if missed.is_empty() && !unused.is_empty() {
+                // Not every line, then.
+            } else if missed.is_empty() {
+                said.push(seen(format!("coverage: {shown}: every line of code reached ({})", all.len())));
             } else {
-                said.push(finding(format!("coverage: {shown}: {} of {} statements reached ({pct}%); not reached: line{} {}", reached.len(), all.len(), if missed.len() == 1 { "" } else { "s" }, runs(&missed))));
+                said.push(finding(format!("coverage: {shown}: {} of {} lines of code reached ({pct}%); not reached: line{} {}", reached.len(), all.len(), if missed.len() == 1 { "" } else { "s" }, runs(&missed))));
             }
         }
         for m in &ours {
             if !lines.keys().any(|f| norm(f) == *m) {
                 let shown = shown(m, &root);
-                said.push(finding(format!("coverage: {shown}: no test reaches it")));
+                said.push(if functions(m).is_some_and(|f| f.is_empty()) {
+                    seen(format!("coverage: {shown}: it has no code to reach"))
+                } else {
+                    finding(format!("coverage: {shown}: no test reaches it"))
+                });
             }
         }
     }
@@ -569,6 +644,17 @@ mod tests {
         assert!(breaking.iter().any(|b| b.contains("`up fn gone()` was removed")), "{breaking:?}");
         // A body or a constant's value is no part of the interface.
         assert!(!breaking.iter().any(|b| b.contains("len") || b.contains("LIMIT")), "{breaking:?}");
+    }
+
+    #[test]
+    fn bug751_a_raw_string_holds_no_declaration() {
+        let of = |text: &str| declarations(&format!("up let HELP: str = r#\"\n{text}\n\"#\n\nup type Said = {{\n    by: str = r\"// {text}\",\n    to: i64,\n}}\n"));
+        let (old, new) = (of("up fn shown() {"), of("up fn seen() {"));
+        assert_eq!(old.keys().collect::<Vec<_>>(), ["let HELP", "type Said"]);
+        assert_eq!(old["let HELP"], "up let HELP: str");
+        assert!(old["type Said"].ends_with("by: str = \"// up fn shown() {\",\n    to: i64,\n}"), "{}", old["type Said"]);
+        assert_eq!(old["let HELP"], new["let HELP"]);
+        assert_eq!(declarations("up let É: str = \"é\"\nup let B: str = r\"é \"\n").len(), 2);
     }
 
     #[test]

@@ -31,11 +31,12 @@ fn findings_and_hints_are_seen_without_running_the_program() {
         "rails static: finding: s.str:13: the program makes `v`, a Vec[i64], and never frees it or hands it on",
         "rails static: finding: s.str:21: the program leaves the function here with `v`, the Vec[i64] made at line 19, not yet freed; `defer` its free where it is made",
         "rails static: finding: s.str:42: the program copies a Guarded by value, and the lock it holds with it: take its address instead",
-        "rails static: finding: s.str:47: the program writes the module-level var `hits` in worker, which a thread runs, and other code reads it, with no atomic or lock between them",
         "rails static: finding: s.str:63: the program stops in checked_div on input the test \"dividing by zero stops\" gives it: an error the caller can handle would serve it better",
         "rails static: hint: s.str:52: `as` from i64 to u8 may cut the value short",
         "rails static: hint: s.str:55: `y` hides a variable of the same name outside this block",
-        "rails static: 5 findings, 3 hints",
+        // It is joined before the read, and so no race (BUG 662).
+        "rails static: hint: s.str:47: `hits`, a module-level var, is written here in worker, which a thread runs, and read by other code: a race unless that waits for the thread to end, or an atomic or a lock puts one after the other",
+        "rails static: 4 findings, 4 hints",
     ];
     for w in want {
         assert!(err.contains(w), "missing {w}:\n{err}");
@@ -68,6 +69,26 @@ fn a_value_made_in_an_arena_owes_no_free_of_its_own() {
             "rails static: 2 findings, 0 hints",
         ],
         "{err}"
+    );
+}
+
+#[test]
+fn an_arena_by_another_name_and_a_guard_are_seen() {
+    // BUG 723: a list made in `let a: mem.Allocator = &arena`, and a value freed by what a guard calls, were
+    // "never frees it"; a foreign call in a guard was not counted.
+    let source = "use std.fmt\nuse std.mem\nuse std.vec\n\nextern \"kernel32.dll\" fn GetTickCount() -> u32\n\ntype Bag = { n: i64 }\n\nfn Bag.new(n: i64) -> Bag { return Bag { n: n } }\nfn Bag.free(b: *Bag) { b.n = 0 }\nfn keep(b: *Bag) -> bool {\n    b.free()\n    return true\n}\n\nfn in_a_guard(x: i64) -> i64 {\n    var b = Bag.new(x)\n    return match x {\n        1 if keep(&b) => 5,\n        _ => 6,\n    }\n}\n\nfn guard_calls(x: i64) -> i64 {\n    match x {\n        1 if GetTickCount() > 0 => { return 1 }\n        _ => { return 2 }\n    }\n}\n\nfn by_name(n: i64) -> i64 {\n    var arena = mem.Arena.pages(4096)\n    defer arena.destroy()\n    let a: mem.Allocator = &arena\n    var v = vec.Vec.new[i64](a)\n    v.push(n)\n    return v.len\n}\n\nfn by_pointer(n: i64) -> i64 {\n    var arena = mem.Arena.pages(4096)\n    defer arena.destroy()\n    let p = &arena\n    var v = vec.Vec.new[i64](p)\n    v.push(n)\n    return v.len\n}\n\nfn never(n: i64) -> i64 {\n    let a: mem.Allocator = &mem.heap\n    var v = vec.Vec.new[i64](a)\n    v.push(n)\n    return v.len\n}\n\nfn main() {\n    fmt.println(\"{} {} {} {} {}\", in_a_guard(1), guard_calls(1), by_name(1), by_pointer(2), never(3))\n}\n";
+    let dir = std::env::temp_dir().join(format!("strata_rails_static_names_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("n.str"), source).unwrap();
+    let out = Command::new(RAILS).args(["--static", "n.str"]).current_dir(&dir).env("STRATA_HOME", home()).env("STRATA_RAILS_COMPILER_BUILD", strata::BUILD).output().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    let err = String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n");
+    assert_eq!(
+        err,
+        "rails static: finding: n.str:51: the program makes `v`, a Vec[i64], and never frees it or hands it on\n\
+         rails static: unchecked in n.str: 0 integer-to-pointer casts (0 of them arithmetic), 1 foreign call\n\
+         rails static: 1 finding, 0 hints\n"
     );
 }
 
@@ -174,12 +195,370 @@ fn what_a_lock_keeps_and_an_errdefer_frees_is_no_finding() {
         String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n")
     };
     let err = run("right", RIGHT);
-    assert!(err.contains("unchecked in a.str: 2 integer-to-pointer casts (0 of them arithmetic)") && err.contains("0 findings"), "{err}");
+    assert!(err.contains("unchecked in a.str: 2 integer-to-pointer casts (0 of them arithmetic)") && err.contains("0 findings") && !err.contains("module-level var"), "{err}");
     // An `errdefer` does nothing for a `return` that is no error.
     let early = RIGHT.replace("    let x = try may(n)\n", "    let x = try may(n)\n    if x == 3 { return ok(x) }\n");
     let err = run("early", &early);
     assert!(err.contains("a.str:28: the program leaves the function here with `v`") && err.contains("1 finding,"), "{err}");
     let bare = RIGHT.replace("    guard.lock()\n", "").replace("    guard.unlock()\n", "");
     let err = run("bare", &bare);
-    assert!(err.contains("the module-level var `total`"), "{err}");
+    assert!(err.contains("hint: a.str:") && err.contains("`total`, a module-level var, is written here"), "{err}");
+}
+
+/// The ways out of a block that BUG 609 was blind to, one a function.
+const WAYS_OUT: &str = r#"use std.mem
+use std.vec
+
+type E =
+    | Bad
+
+fn some(x: i64) -> i64 ! E {
+    if x > 3 { return err(E.Bad) }
+    return ok(x)
+}
+
+fn a1(x: i64) -> i64 {
+    var v = vec.Vec.new[i64](&mem.heap)
+    let n = some(x) catch { return 1 }
+    v.push(n)
+    v.free()
+    return 0
+}
+
+fn a2(x: i64) -> i64 {
+    loop i in 0..x {
+        var v = vec.Vec.new[i64](&mem.heap)
+        if i == 2 { continue }
+        v.free()
+    }
+    return 0
+}
+
+fn a3(x: i64) -> i64 {
+    loop i in 0..x {
+        var v = vec.Vec.new[i64](&mem.heap)
+        if i == 2 { break }
+        v.free()
+    }
+    return 0
+}
+
+fn a4(x: i64) -> i64 {
+    let n = some(x) catch {
+        var w = vec.Vec.new[i64](&mem.heap)
+        w.push(1)
+        2
+    }
+    return n
+}
+
+fn a5(x: i64) -> i64 {
+    var v = vec.Vec.new[i64](&mem.heap)
+    let n = if x > 2 { 5 } else { return 7 }
+    v.free()
+    return n
+}
+
+fn a6(x: i64) -> i64 {
+    var v = vec.Vec.new[i64](&mem.heap)
+    let n = match x { 1 => 2, 2 => { return 4 }, _ => 9 }
+    v.free()
+    return n
+}
+
+fn hides(x: i64) -> i64 {
+    let (a, b) = (x, 2)
+    if x > 1 {
+        let (a, c) = (3, 4)
+        return a + c
+    }
+    return a + b
+}
+
+fn main() {
+    let _ = a1(2) + a2(3) + a3(3) + a4(1) + a5(3) + a6(1) + hides(2)
+}
+"#;
+
+/// The same shapes with nothing wrong.
+const NO_WAY_OUT: &str = r#"use std.mem
+use std.vec
+
+type E =
+    | Bad
+
+fn some(x: i64) -> i64 ! E {
+    if x > 3 { return err(E.Bad) }
+    return ok(x)
+}
+
+fn make(x: i64) -> vec.Vec[i64] ! E {
+    var v = vec.Vec.new[i64](&mem.heap)
+    errdefer v.free()
+    let n = try some(x)
+    v.push(n)
+    return ok(v)
+}
+
+fn given(x: i64) -> vec.Vec[i64] {
+    return make(x) catch {
+        var w = vec.Vec.new[i64](&mem.heap)
+        w.push(1)
+        w
+    }
+}
+
+fn also(x: i64) -> vec.Vec[i64] {
+    let v = if x > 1 {
+        var w = vec.Vec.new[i64](&mem.heap)
+        w.push(1)
+        w
+    } else {
+        vec.Vec.new[i64](&mem.heap)
+    }
+    return v
+}
+
+fn freed(x: i64) -> i64 {
+    var v = vec.Vec.new[i64](&mem.heap)
+    let n = some(x) catch {
+        v.free()
+        return 1
+    }
+    v.free()
+    return n
+}
+
+fn labelled(x: i64) -> i64 {
+    var v = vec.Vec.new[i64](&mem.heap)
+    'outer: loop i in 0..x {
+        loop j in 0..x { if i + j == 2 { break 'outer } }
+    }
+    v.free()
+    return 0
+}
+
+fn main() {
+    var a = given(1)
+    var b = also(2)
+    let _ = (a.len + b.len + freed(1) + labelled(3))
+    a.free()
+    b.free()
+}
+"#;
+
+#[test]
+fn a_value_is_dropped_by_every_way_out_of_its_block() {
+    let dir = std::env::temp_dir().join(format!("strata_rails_static_ways_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let said = |name: &str, source: &str| {
+        fs::write(dir.join(name), source).unwrap();
+        let out = Command::new(RAILS).args(["--static", name]).current_dir(&dir).env("STRATA_HOME", home()).env("STRATA_RAILS_COMPILER_BUILD", strata::BUILD).output().unwrap();
+        String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n")
+    };
+    let (bad, good) = (said("bad.str", WAYS_OUT), said("good.str", NO_WAY_OUT));
+    let _ = fs::remove_dir_all(&dir);
+    let at = |line: usize, what: &str| format!("bad.str:{line}: the program leaves {what} here with `v`, the Vec[i64] made at line {}", line - 1);
+    let wanted = [
+        at(14, "the function"),
+        at(23, "the loop's round"),
+        at(32, "the loop"),
+        "bad.str:40: the program makes `w`, a Vec[i64], and never frees it or hands it on".to_string(),
+        at(49, "the function"),
+        at(56, "the function"),
+        "bad.str:64: `a` hides a variable of the same name outside this block".to_string(),
+        "6 findings, 1 hint".to_string(),
+    ];
+    for w in wanted {
+        assert!(bad.contains(&w), "missing: {w}\n--- got:\n{bad}");
+    }
+    assert!(good.contains("0 findings, 0 hints"), "{good}");
+}
+
+/// What a thread writes, and where a test's input stops the program, inside values and a `defer`.
+const IN_VALUES: &str = r#"use std.sync
+
+type E =
+    | Bad
+
+var one: i64 = 0
+var two: i64 = 0
+var three: i64 = 0
+var four: i64 = 0
+var plain: i64 = 0
+
+fn some(x: i64) -> i64 ! E {
+    if x > 3 { return err(E.Bad) }
+    return ok(x)
+}
+
+fn worker(p: *u8) -> u32 {
+    plain = 1
+    let a = some(9) catch {
+        one = 1
+        0
+    }
+    let b = if a > 0 {
+        two = 1
+        3
+    } else {
+        two = 2
+        4
+    }
+    defer three = b
+    let _ = match b {
+        3 => {
+            four = 1
+            5
+        },
+        _ => {
+            four = 2
+            6
+        },
+    }
+    return 0
+}
+
+fn stops(x: i64) -> i64 {
+    return some(x) catch { panic("no such") }
+}
+
+fn also(x: i64) -> i64 {
+    let y = if x > 3 { panic("too big") } else { 3 }
+    return y
+}
+
+test "a thread" {
+    var unused: u8 = 0
+    let t = sync.spawn(worker, &unused)
+    t.join()
+    assert(one + two + three + four + plain >= 0)
+}
+
+test "one" expects panic("no such") { let _ = stops(9) }
+
+test "two" expects panic("too big") { let _ = also(9) }
+
+fn main() { }
+"#;
+
+#[test]
+fn a_shared_write_or_a_stop_is_found_inside_a_value_too() {
+    let dir = std::env::temp_dir().join(format!("strata_rails_static_values_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("g.str"), IN_VALUES).unwrap();
+    let out = Command::new(RAILS).args(["--static", "--test", "g.str"]).current_dir(&dir).env("STRATA_HOME", home()).env("STRATA_RAILS_COMPILER_BUILD", strata::BUILD).output().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    let err = String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n");
+    for (line, var) in [(18, "plain"), (20, "one"), (24, "two"), (30, "three"), (33, "four")] {
+        assert!(err.contains(&format!("hint: g.str:{line}: `{var}`, a module-level var, is written here in worker")), "{var}:\n{err}");
+    }
+    assert!(err.contains("g.str:45: the program stops in stops on input the test \"one\" gives it"), "{err}");
+    assert!(err.contains("g.str:49: the program stops in also on input the test \"two\" gives it"), "{err}");
+}
+
+/// BUG 725: a test that expects a panic was told to free what it holds, which it never comes to.
+#[test]
+fn a_test_that_expects_a_panic_owes_no_free() {
+    let source = "use std.mem\nuse std.vec\n\ntest \"stops\" expects panic(\"no such\") {\n    var v = vec.Vec.new[i64](&mem.heap)\n    v.push(1)\n    if v.len == 1 {\n        panic(\"no such\")\n    }\n}\n\ntest \"goes on\" {\n    var v = vec.Vec.new[i64](&mem.heap)\n    v.push(1)\n}\n";
+    let dir = std::env::temp_dir().join(format!("strata_rails_static_expects_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("e.str"), source).unwrap();
+    let out = Command::new(RAILS).args(["--static", "--test", "e.str"]).current_dir(&dir).env("STRATA_HOME", home()).env("STRATA_RAILS_COMPILER_BUILD", strata::BUILD).output().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    let err = String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n");
+    assert!(err.contains("e.str:13: the program makes `v`") && !err.contains("e.str:5:") && err.contains("1 finding"), "{err}");
+}
+
+/// BUG 783: right programs that hand on, or free, what a value keeps by the address in it, or that never
+/// come to where they would drop it; and wrong ones beside them.
+const KEPT: &str = r#"use std.mem
+use std.env
+use std.fmt
+use std.vec
+
+type Buf = { at: ^u8, text: []u8, n: i64 }
+type Kept = { p: ^u8, n: i64 }
+type Two = { v: vec.Vec[i64], n: i64 }
+fn make(n: i64) -> Buf {
+    let p = mem.heap_alloc(n as u64)
+    return Buf { at: p, text: p[0..n], n: n }
+}
+fn Buf.free(b: *Buf) { mem.heap_free(b.at) }
+fn two() -> Two { return Two { v: vec.Vec.new[i64](&mem.heap), n: 0 } }
+fn Two.free(t: *Two) { t.v.free() }
+var room: ?^u8 = null
+
+// Right, each of them.
+fn by_field(n: i64) -> ^u8 { let a = make(n) return a.at }
+fn by_name(n: i64) -> Kept {
+    let a = make(n)
+    let p = a.at
+    p[0] = 1
+    return Kept { p: p, n: a.n }
+}
+fn stored() { let a = make(3) room = a.at }
+fn by_hand() -> i64 { let a = make(3) let n = a.n mem.heap_free(a.text.ptr) return n }
+fn a_part_freed() -> i64 { var t = two() t.v.push(4) let n = t.v.len t.v.free() return n }
+fn serve(n: i64) {
+    let a = make(n)
+    'outer: loop {
+        loop { if a.at[0] == 9 { break } if a.at[0] == 8 { continue 'outer } a.at[0] +%= 1 }
+    }
+}
+fn ended() { let a = make(3) fmt.println("{}", a.n) env.exit(4) }
+fn stopped() { let a = make(3) if a.n == 3 { panic("three") } else { env.exit(1) } }
+// Wrong, each of them.
+fn read_only() -> i64 { let w1 = make(3) let t = w1.text fmt.println("{}", t) return w1.n }
+fn one_byte() -> u8 { let w2 = make(3) let p = w2.at return p[0] }
+fn loop_ends() { let w3 = make(3) loop { if w3.at[0] == 0 { break } } }
+fn left_first(n: i64) {
+    let w4 = make(n)
+    if n == 4 { return }
+    loop { w4.at[0] = 1 }
+}
+up fn main() -> i64 {
+    mem.heap_free(by_field(3))
+    mem.heap_free(by_name(3).p)
+    stored()
+    mem.heap_free(room)
+    let n = by_hand() + a_part_freed() + read_only() + one_byte() as i64
+    loop_ends()
+    left_first(4)
+    if n == 77 { serve(3) stopped() }
+    ended()
+    return 0
+}
+"#;
+
+#[test]
+fn what_is_handed_on_by_its_address_or_never_dropped_is_no_finding() {
+    let dir = std::env::temp_dir().join(format!("strata_rails_static_kept_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("k.str"), KEPT).unwrap();
+    let out = Command::new(RAILS).args(["--static", "k.str"]).current_dir(&dir).env("STRATA_HOME", home()).env("STRATA_RAILS_COMPILER_BUILD", strata::BUILD).output().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    let err = String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n");
+    for name in ["w1", "w2", "w3"] {
+        assert!(err.contains(&format!("makes `{name}`, a Buf, and never frees it")), "{name}: {err}");
+    }
+    assert!(err.contains("leaves the function here with `w4`") && err.contains("static: 4 findings"), "{err}");
+}
+
+/// BUG 782: of the `panic`s a test expecting one could come to, each was said to be reached.
+#[test]
+fn only_the_panic_with_the_words_a_test_expects_is_reached() {
+    let source = "fn check(n: i64) -> i64 {\n    if n < 0 { panic(\"below nothing\") }\n    if n > 100 { panic(\"too many\") }\n    return n\n}\nfn also(n: i64) -> i64 {\n    if n == 7 { panic(\"seven\") }\n    return check(n)\n}\ntest \"too many\" expects panic(\"too many\") { _ = also(101) }\nup fn main() -> i64 { return also(1) }\n";
+    let dir = std::env::temp_dir().join(format!("strata_rails_static_words_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("p.str"), source).unwrap();
+    let out = Command::new(RAILS).args(["--static", "--test", "p.str"]).current_dir(&dir).env("STRATA_HOME", home()).env("STRATA_RAILS_COMPILER_BUILD", strata::BUILD).output().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    let err = String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n");
+    assert!(err.contains("p.str:3: the program stops in check") && err.contains("static: 1 finding,"), "{err}");
 }

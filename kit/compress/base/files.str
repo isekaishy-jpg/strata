@@ -1,0 +1,737 @@
+//! What all archives have in common: what an entry is, how much may come out, which names are safe, and writing it all to a
+//! folder.
+//!
+//! Each kind of archive (`zip`, `tar` and others) has the same calls, and those that `Archive` asks for among them, so one of
+//! one's own is extracted by the same rules:
+//!
+//!     let done = try files.extract(&mine, "mods/new", files.How { }, alloc)
+//!
+//! What an archive says is never believed. Before the first file is written, every name is looked at; `Err.Unsafe` is the
+//! answer to one that leaves the folder, that Windows takes for something else, or that is the same file as another.
+
+use std.date
+use std.fs
+use std.hash
+use std.io
+use std.map
+use std.mem
+use std.str
+use std.utf8
+use std.vec
+use std.win32
+use kit.compress.base.side
+use kit.compress.base.stream
+use kit.compress.format
+
+extern "kernel32.dll" fn SetFileTime(h: ?*u8, made: ?*i64, read: ?*i64, written: ?*i64) -> i32
+// How Windows' file systems find two names to be the same.
+extern "ntdll.dll" fn RtlUpcaseUnicodeChar(c: u16) -> u16
+
+/// What an entry is.
+up type Kind =
+    | File
+    | Folder
+    /// Points at `to`, a path from the folder that the entry is in, or a full one of where it was made.
+    | Link
+    /// Another name of the file `to`, which has its name in full.
+    | Same
+    /// A device, a pipe and the like: never extracted.
+    | Other
+
+/// One thing in an archive.
+up type Entry = {
+    /// With `/` between folders and none at the end, in proper UTF-8. Not to be used as a path before `safe` has seen it.
+    name: str,
+    kind: Kind = Kind.File,
+    /// How long it is, unpacked.
+    size: i64 = 0,
+    /// How long it is in the archive; the same as `size` where things are packed together.
+    packed: i64 = 0,
+    /// In UTC, where the archive says that; else the time it was where the archive was made.
+    modified: ?date.DateTime = null,
+    /// For `Link` and `Same`.
+    to: str = "",
+    /// It needs a password.
+    locked: bool = false,
+    /// Which one it is, from 0.
+    at: i64 = 0,
+}
+
+/// How an archive is read: how much it may say it has, which whoever has more to unpack raises, and a password.
+up type Reading = {
+    /// Bytes in all.
+    all: i64 = 4 << 30,
+    /// Bytes in one entry.
+    each: i64 = 4 << 30,
+    entries: i64 = 1000000,
+    /// How much memory unpacking may take, for `seven`, which can ask for up to 8 GB.
+    memory: i64 = 1 << 30,
+    /// For `zip` and `seven`, if some or all of it is locked.
+    lock: ?format.Lock = null,
+}
+/// Whether an entry of that size may come after so many entries, with so many bytes.
+up fn Reading.allow(l: *Reading, entries: i64, bytes: i64, size: i64) -> bool {
+    return entries < l.entries && size >= 0 && size <= l.each && size <= l.all - bytes
+}
+
+/// The time as DOS had it, to two seconds, and as many archives have it: the word with the hours and the one with the day. The
+/// first there is means that none was given.
+up fn dos_time(t: i64, d: i64) -> ?date.DateTime {
+    let (month, day) = ((d >> 5) & 15, d & 31)
+    if month < 1 || month > 12 || day < 1 || (t == 0 && d == 0x21) { return null }
+    return date.DateTime {
+        year: 1980 + (d >> 9), month, day, hour: t >> 11, minute: (t >> 5) & 63, second: (t & 31) * 2, millis: 0,
+    }
+}
+/// The other way: those two words, the day in the upper one. What none can say is the first there is.
+up fn dos_of(time: ?date.DateTime) -> i64 {
+    let t = time
+    if t == null || t.year < 1980 || t.year > 2107 { return 0x21 << 16 }
+    return ((t.year - 1980) << 9 | t.month << 5 | t.day) << 16 | t.hour << 11 | t.minute << 5 | t.second / 2
+}
+
+// ---------------------------------------------------------------------------
+// Names
+
+/// Where each name is, found at once however many there are. It keeps none: `entries` are given each time.
+up type Index = { places: []u32, n: i64 = 0, alloc: mem.Allocator }
+up fn Index.new(alloc: mem.Allocator) -> Index { return Index { places: mem.alloc_array[u32](alloc, 0)[0..0], alloc } }
+up fn Index.free(x: *Index) { mem.free_array[u32](x.alloc, x.places.ptr, x.places.len) }
+
+// Its place, or the free one where it would be.
+fn Index.look(x: *Index, entries: []Entry, name: str) -> i64 {
+    let mask = x.places.len - 1
+    var i = hash.xxhash64(^name[..], 0) as i64 & mask
+    loop x.places[i] != 0 && entries[x.places[i] as i64 - 1].name != name { i = (i + 1) & mask }
+    return i
+}
+/// The last of that name.
+up fn Index.find(x: *Index, entries: []Entry, name: str) -> ?i64 {
+    if x.n == 0 { return null }
+    let k = x.places[x.look(entries, name)] as i64
+    if k == 0 { return null }
+    return k - 1
+}
+/// Puts in the last of `entries`, and says which of the same name was there: it is found no more.
+up fn Index.add(x: *Index, entries: []Entry) -> ?i64 {
+    if (x.n + 1) * 2 > x.places.len {
+        let old = x.places
+        let size = if old.len == 0 { 16 } else { old.len * 2 }
+        x.places = mem.alloc_array[u32](x.alloc, size)[0..size]
+        mem.zero_bytes(x.places.ptr as ^u8, 4 * size)
+        loop k in old { if k != 0 { x.places[x.look(entries, entries[k as i64 - 1].name)] = k } }
+        mem.free_array[u32](x.alloc, old.ptr, old.len)
+    }
+    let i = x.look(entries, entries[entries.len - 1].name)
+    let had = x.places[i] as i64
+    x.places[i] = entries.len as u32
+    if had == 0 {
+        x.n += 1
+        return null
+    }
+    return had - 1
+}
+
+// The upper half of code page 437, which names in old archives have.
+let OLD: str = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\xC2\xA0"
+
+/// A name as archives have them, made an entry's: UTF-8 is taken as it is and all else for code page 437, `\` is turned to `/`
+/// if `turn`, and what ends in `/` loses it, as does a `./` in front. It is in `alloc` where it had to be changed. `null` if
+/// there is a 0 in it.
+up fn name_of(b: []u8, turn: bool, alloc: mem.Allocator) -> ?str {
+    var from = 0
+    var to = b.len
+    loop to - from >= 2 && b[from] == '.' && (b[from + 1] == '/' || (turn && b[from + 1] == '\\')) { from += 2 }
+    loop to > from && (b[to - 1] == '/' || (turn && b[to - 1] == '\\')) { to -= 1 }
+    // The folder that all goes into.
+    if to - from == 1 && b[from] == '.' { from = to }
+    let name = b[from..to]
+    var change = false
+    loop c in name {
+        if c == 0 { return null }
+        if turn && c == '\\' { change = true }
+    }
+    let right = utf8.is_valid(name)
+    if right && !change { return name as str }
+    // One character of the old kind takes three bytes at most.
+    let out = mem.alloc_bytes(alloc, 3 * name.len)
+    var n = 0
+    loop c in name {
+        if right || c < 128 {
+            out[n] = if turn && c == '\\' { '/' } else { c }
+            n += 1
+            continue
+        }
+        var skip = c as i64 - 128
+        var at = 0
+        loop skip > 0 {
+            at += 1
+            if (OLD[at] & 0xc0) != 0x80 { skip -= 1 }
+        }
+        loop {
+            out[n] = OLD[at]
+            n += 1
+            at += 1
+            if at == OLD.len || (OLD[at] & 0xc0) != 0x80 { break }
+        }
+    }
+    return out[0..n] as str
+}
+
+fn upper(c: u8) -> u8 { return if c >= 'a' && c <= 'z' { c - 32 } else { c } }
+fn begins(a: str, word: str) -> bool {
+    if a.len < word.len { return false }
+    loop i, c in word { if upper(a[i]) != c { return false } }
+    return true
+}
+
+// Whether Windows takes the part of a path for a device, with whatever ending.
+fn device(part: str) -> bool {
+    var n = 0
+    loop n < part.len && part[n] != '.' && part[n] != ':' { n += 1 }
+    loop n > 0 && part[n - 1] == ' ' { n -= 1 }
+    let p = part[0..n]
+    if n == 3 { return begins(p, "CON") || begins(p, "PRN") || begins(p, "AUX") || begins(p, "NUL") }
+    if n == 6 && begins(p, "CONIN$") { return true }
+    if n == 7 && begins(p, "CONOUT$") { return true }
+    if n < 4 || !(begins(p, "COM") || begins(p, "LPT")) { return false }
+    // The small ones at the top count as well.
+    let last = p[3..]
+    return (n == 4 && last[0] >= '0' && last[0] <= '9') || last == "¹" || last == "²" || last == "³"
+}
+
+/// Whether a file of that name can only be that file, inside the folder it is put into: no part of it is empty, `.` or `..`,
+/// ends in a dot or a space, is a device to Windows such as `nul.txt`, or has a character that no name may have there: `\ : * ?
+/// " < > |` and control ones.
+up fn safe(name: str) -> bool {
+    var from = 0
+    loop i in 0..name.len + 1 {
+        if i < name.len && name[i] != '/' {
+            if name[i] < 32 || str.contains("\\:*?\"<>|", name[i..i + 1]) { return false }
+            continue
+        }
+        let part = name[from..i]
+        if part.len == 0 || part[part.len - 1] == '.' || part[part.len - 1] == ' ' || device(part) { return false }
+        from = i + 1
+    }
+    return true
+}
+
+// The name in capitals, as Windows' file systems compare them.
+fn fold(name: str, out: *vec.Vec[u8]) {
+    out.clear()
+    var points = utf8.code_points(name)
+    loop {
+        let c = points.next()
+        if c == null { return }
+        if c < 0x10000 {
+            let u = RtlUpcaseUnicodeChar(c as u16)
+            out.push(u as u8)
+            out.push((u >> 8) as u8)
+        } else {
+            out.extend([c as u8, (c >> 8) as u8, (c >> 16) as u8, 1][..])
+        }
+    }
+}
+
+// Where the folder of a name ends, 0 if it is in none.
+fn folder_end(name: str) -> i64 {
+    var i = name.len
+    loop i > 0 && name[i - 1] != '/' { i -= 1 }
+    return if i > 0 { i - 1 } else { 0 }
+}
+
+// Every path that was taken, and whether it is a folder.
+type Taken = { paths: map.StrMap[bool], key: vec.Vec[u8], last: str = "" }
+fn Taken.claim(t: *Taken, path: str, folder: bool) -> bool {
+    fold(path, &t.key)
+    let key = t.key.slice() as str
+    let had = t.paths.get(key)
+    if had != null { return had && folder }
+    let _ = t.paths.insert(key, folder)
+    return true
+}
+// Whether it can be written beside all that came before.
+fn Taken.take(t: *Taken, e: *Entry) -> bool {
+    if !safe(e.name) { return false }
+    let folder = e.name[0..folder_end(e.name)]
+    if folder != t.last {
+        loop i in 0..folder.len { if folder[i] == '/' && !t.claim(folder[0..i], true) { return false } }
+        if folder.len > 0 && !t.claim(folder, true) { return false }
+        t.last = folder
+    }
+    return t.claim(e.name, e.kind == Kind.Folder)
+}
+
+/// The first entry that `extract` would refuse for its name: it is not `safe`, or it is the same file as an earlier one to
+/// Windows, or a file where a folder has to be. For whoever wants to say which.
+up fn unsafe_one(entries: []Entry, alloc: mem.Allocator) -> ?i64 {
+    var arena = mem.Arena.new(alloc)
+    defer arena.destroy()
+    var t = Taken { paths: map.StrMap.new[bool](&arena), key: vec.Vec.new[u8](&arena) }
+    loop i in 0..entries.len {
+        if entries[i].kind != Kind.Other && !t.take(&entries[i]) { return i }
+    }
+    return null
+}
+
+// What a link leads to: a path from its own folder, followed as far as it is in the archive. `null` if it leaves it.
+fn followed(name: str, to: str, alloc: mem.Allocator) -> ?str {
+    if to.len == 0 || to[0] == '/' { return null }
+    let folder = name[0..folder_end(name)]
+    let b = mem.alloc_bytes(alloc, folder.len + to.len + 1)
+    mem.copy_bytes(b, folder.ptr, folder.len)
+    var n = folder.len
+    var from = 0
+    loop i in 0..to.len + 1 {
+        if i < to.len && to[i] != '/' { continue }
+        let part = to[from..i]
+        from = i + 1
+        if part == "" || part == "." { continue }
+        if part == ".." {
+            if n == 0 { return null }
+            n = folder_end(b[0..n] as str)
+            continue
+        }
+        if n > 0 {
+            b[n] = '/'
+            n += 1
+        }
+        mem.copy_bytes(^b[n], part.ptr, part.len)
+        n += part.len
+    }
+    return b[0..n] as str
+}
+
+// ---------------------------------------------------------------------------
+// To a folder
+
+/// What every archive can do.
+up type Archive = interface {
+    /// All that is in it, in the order in which it is quickest to unpack.
+    fn entries(self) -> []Entry
+    /// Unpacks one to a writer. All its checks are made, though some only once the bytes went out.
+    fn write_to(self, e: Entry, to: io.Writer) -> void ! format.Err
+}
+
+/// What becomes of a file that is there already.
+up type Over =
+    | Replace
+    /// It stays, and the archive's is passed over.
+    | Keep
+    /// Nothing is written at all: `Exists`.
+    | Refuse
+
+/// What becomes of links. Windows lets few users make them.
+up type Links =
+    /// A copy of what one leads to. One that leads out of the archive is `Unsafe`.
+    | Copy
+    | Skip
+    /// An archive with links is `Unsafe`.
+    | Refuse
+
+up type How = {
+    over: Over = Over.Replace,
+    links: Links = Links.Copy,
+    /// How many bytes are written at most, copies for links among them.
+    most: i64 = 4 << 30,
+    /// The password, for `archive.extract`, which opens the archive itself.
+    lock: ?format.Lock = null,
+    /// Writes files side by side, where the archive has each by itself: not `seven`, `cab` and `wim`, which pack many as one,
+    /// nor what is locked. What is written is the same; after a failure
+    /// files that come later may be there too, but all whole.
+    many: ?format.Many = null,
+}
+
+/// What `extract` has written.
+up type Done = { files: i64 = 0, bytes: i64 = 0 }
+
+// What a link becomes: a copy of a file, or of all files below a folder.
+type Copy = { link: i64, file: i64, folder: str }
+
+type Work = { folder: str, how: How, path: vec.Vec[u8], last: str = "", done: Done = Done { }, copies: i64 = 0, arena: mem.Arena }
+
+// The path of a file, in a place that the next call uses again.
+fn Work.place(w: *Work, name: str) -> str {
+    w.path.clear()
+    w.path.extend(^w.folder[..])
+    if w.folder.len > 0 { w.path.push('\\') }
+    loop c in name { w.path.push(if c == '/' { '\\' } else { c }) }
+    return w.path.slice() as str
+}
+// Makes the folder that a file of that name goes into.
+fn Work.ready(w: *Work, name: str) -> void ! format.Err {
+    let folder = name[0..folder_end(name)]
+    if folder.len > 0 && folder == w.last { return ok() }
+    fs.mkdir_all(if folder.len == 0 { w.folder } else { w.place(folder) }) catch { return err(format.Err.Failed) }
+    w.last = folder
+    return ok()
+}
+
+// Counts what goes to a file, and stops at the limit.
+type Counting = { to: *fs.File, left: i64, over: bool = false }
+fn Counting.write_some(c: *Counting, b: []u8) -> i64 {
+    if b.len > c.left {
+        c.over = true
+        return 0
+    }
+    var at = 0
+    loop at < b.len {
+        let n = c.to.write_some(b[at..])
+        if n == 0 { return 0 }
+        at += n
+    }
+    c.left -= b.len
+    return b.len
+}
+
+// Windows counts from 1601, in tenths of a microsecond.
+fn stamp(f: *fs.File, when: date.DateTime) {
+    if when.year < 1601 || when.year > 9999 { return }
+    var t = (when.to_unix_millis() + 11644473600000) * 10000
+    if t > 0 { let _ = SetFileTime(f.h, null, null, &t) }
+}
+
+// Writes one file, of at most `most` bytes, to a folder that is there. Gives how many it were, -1 if there was one already.
+fn write_one(a: Archive, e: *Entry, path: str, over: Over, most: i64) -> i64 ! format.Err {
+    if over == Over.Keep && fs.exists(path) { return ok(-1) }
+    var f = fs.open(path, if over == Over.Replace { fs.Open.Write } else { fs.Open.CreateNew }) catch { return err(format.Err.Failed) }
+    var to = Counting { to: &f, left: most }
+    a.write_to(e.*, &to) catch |why| {
+        f.close()
+        // Never half a file.
+        _ = fs.delete_file(path)
+        return err(if to.over { format.Err.TooLarge } else { why })
+    }
+    let when = e.modified
+    if when != null { stamp(&f, when) }
+    f.close()
+    return ok(most - to.left)
+}
+fn Work.count(w: *Work, n: i64) {
+    if n < 0 { return }
+    w.done.files += 1
+    w.done.bytes += n
+}
+
+// All files at once: `a` gives them to several threads. Their folders are there, and `how.most` is enough for what they say
+// they are, which is all they get.
+type Files = { a: Archive, all: []Entry, paths: []str, sizes: []i64, over: Over, failed: side.Failed = side.Failed { } }
+fn one_file(i: i64, ctx: *u8) {
+    let f = ctx as *Files
+    if f.failed.before(i) { return }
+    f.sizes[i] = write_one(f.a, &f.all[i], f.paths[i], f.over, f.all[i].size) catch |e| { return f.failed.note(i, e) }
+}
+fn Work.side_by_side(w: *Work, a: Archive, entries: []Entry, many: format.Many) -> void ! format.Err {
+    let mine = &w.arena
+    var all = vec.Vec.new[Entry](mine)
+    var paths = vec.Vec.new[str](mine)
+    var bytes = 0
+    loop i in 0..entries.len {
+        let e = &entries[i]
+        if e.kind != Kind.File { continue }
+        if e.size > w.how.most - bytes { return err(format.Err.TooLarge) }
+        bytes += e.size
+        try w.ready(e.name)
+        var path = vec.Vec.new[u8](mine)
+        path.extend(^w.place(e.name)[..])
+        all.push(e.*)
+        paths.push(path.ptr[0..path.len] as str)
+    }
+    let sizes = mem.alloc_array[i64](mine, all.len)[0..all.len]
+    var f = Files { a, all: all.slice(), paths: paths.slice(), sizes, over: w.how.over }
+    many.each(all.len, one_file, &f as *u8)
+    try f.failed.or_ok()
+    loop n in sizes { w.count(n) }
+    return ok()
+}
+
+// Whether `name` is below `folder`.
+fn below(name: str, folder: str) -> bool {
+    return folder == "" || (name.len > folder.len && name[folder.len] == '/' && name[0..folder.len] == folder)
+}
+
+let MOST_WORK = 1 << 30
+let MOST_COPIES = 1000000
+
+// Finds what each link becomes. A link to a link is followed, but not for ever.
+fn Work.links(w: *Work, entries: []Entry) -> vec.Vec[Copy] ! format.Err {
+    var out = vec.Vec.new[Copy](&w.arena)
+    var index = Index.new(&w.arena)
+    loop i in 0..entries.len { let _ = index.add(entries[0..i + 1]) }
+    var work = 0
+    loop i in 0..entries.len {
+        var k = i
+        if entries[k].kind != Kind.Link && entries[k].kind != Kind.Same { continue }
+        if w.how.links == Links.Skip { continue }
+        if w.how.links == Links.Refuse { return err(format.Err.Unsafe) }
+        var rounds = 0
+        loop {
+            let e = &entries[k]
+            let to: ?str = if e.kind == Kind.Same { e.to } else { followed(e.name, e.to, &w.arena) }
+            if to == null || rounds == 40 { return err(format.Err.Unsafe) }
+            rounds += 1
+            let next = index.find(entries, to)
+            if next != null && (entries[next].kind == Kind.Link || entries[next].kind == Kind.Same) {
+                k = next
+                continue
+            }
+            if next != null && entries[next].kind == Kind.File {
+                out.push(Copy { link: i, file: next, folder: "" })
+                break
+            }
+            // A folder, which may have no entry of its own. One that the link itself is in would never end. Each takes a look
+            // at all there is, twice, so many of them in a large archive are too much.
+            work += entries.len
+            if work > MOST_WORK { return err(format.Err.TooLarge) }
+            var some = next != null && entries[next].kind == Kind.Folder
+            loop o in 0..entries.len { if below(entries[o].name, to) { some = true } }
+            if !some || below(entries[i].name, to) { return err(format.Err.Unsafe) }
+            out.push(Copy { link: i, file: -1, folder: to })
+            break
+        }
+    }
+    return ok(out)
+}
+
+// One file again, under another name.
+fn Work.again(w: *Work, e: *Entry, from: str, name: str) -> void ! format.Err {
+    try w.ready(name)
+    let there = w.place(from)
+    var old = vec.Vec.new[u8](&w.arena)
+    old.extend(^there[..])
+    let path = w.place(name)
+    if w.how.over == Over.Keep && fs.exists(path) { return ok() }
+    w.copies += 1
+    if e.size > w.how.most - w.done.bytes || w.copies > MOST_COPIES { return err(format.Err.TooLarge) }
+    fs.copy_file(old.slice() as str, path) catch { return err(format.Err.Failed) }
+    w.done.files += 1
+    w.done.bytes += e.size
+    return ok()
+}
+
+/// Writes all of `a` below `folder`, which is made if it is not there. If a name, a link or a file that is there already stands
+/// in the way, nothing at all is written. If the archive turns out to be damaged on the way, what came before stays, and the
+/// file it was in goes. Files get the time that the archive has for them. Devices and pipes are passed over.
+up fn extract(a: Archive, folder: str, how: How, alloc: mem.Allocator) -> Done ! format.Err {
+    let entries = a.entries()
+    if unsafe_one(entries, alloc) != null { return err(format.Err.Unsafe) }
+    var w = Work { folder, how, path: vec.Vec.new[u8](alloc), arena: mem.Arena.new(alloc) }
+    defer w.path.free()
+    defer w.arena.destroy()
+    let copies = try w.links(entries)
+    if how.over == Over.Refuse {
+        loop i in 0..entries.len {
+            let k = entries[i].kind
+            if k != Kind.Folder && k != Kind.Other && fs.exists(w.place(entries[i].name)) { return err(format.Err.Exists) }
+        }
+    }
+    fs.mkdir_all(folder) catch { return err(format.Err.Failed) }
+    let many = how.many
+    if many != null { try w.side_by_side(a, entries, many) }
+    loop i in 0..entries.len {
+        let e = &entries[i]
+        if e.kind == Kind.File && many == null {
+            try w.ready(e.name)
+            w.count(try write_one(a, e, w.place(e.name), how.over, how.most - w.done.bytes))
+        } else if e.kind == Kind.Folder {
+            fs.mkdir_all(w.place(e.name)) catch { return err(format.Err.Failed) }
+        }
+    }
+    loop c in copies.slice() {
+        let name = entries[c.link].name
+        if c.file >= 0 {
+            try w.again(&entries[c.file], entries[c.file].name, name)
+            continue
+        }
+        fs.mkdir_all(w.place(name)) catch { return err(format.Err.Failed) }
+        loop i in 0..entries.len {
+            let e = &entries[i]
+            if e.kind != Kind.File || !below(e.name, c.folder) { continue }
+            var full = vec.Vec.new[u8](&w.arena)
+            full.extend(^name[..])
+            full.push('/')
+            full.extend(^e.name[if c.folder == "" { 0 } else { c.folder.len + 1 }..])
+            try w.again(e, e.name, full.slice() as str)
+        }
+    }
+    return ok(w.done)
+}
+
+// ---------------------------------------------------------------------------
+// Those whose files lie in them as they are
+
+/// An archive in memory, or a mapped file, in which every file's bytes stand as they are: what `cpio.open` and `ar.open` give,
+/// and what a format of one's own fills with `put`.
+up type Plain = {
+    /// Has to stay where it is.
+    data: []u8,
+    all: vec.Vec[Entry],
+    from: vec.Vec[i64],
+    index: Index,
+    /// For names that are not in `data` as they should be.
+    texts: mem.Arena,
+}
+up fn Plain.new(data: []u8, alloc: mem.Allocator) -> Plain {
+    return Plain { data, all: vec.Vec.new[Entry](alloc), from: vec.Vec.new[i64](alloc), index: Index.new(alloc), texts: mem.Arena.new(alloc) }
+}
+up fn Plain.free(a: *Plain) {
+    a.all.free()
+    a.from.free()
+    a.index.free()
+    a.texts.destroy()
+}
+/// Puts in an entry whose bytes begin at `from`; its `at` is seen to here. Says which one had the name before, that `find` no
+/// more gives.
+up fn Plain.put(a: *Plain, e: Entry, from: i64) -> ?i64 {
+    var new = e
+    new.at = a.all.len
+    a.all.push(new)
+    a.from.push(from)
+    return a.index.add(a.all.slice())
+}
+/// All that is in it, in its order.
+up fn Plain.entries(a: *Plain) -> []Entry { return a.all.slice() }
+/// The last entry of that name.
+up fn Plain.find(a: *Plain, name: str) -> ?Entry {
+    let i = a.index.find(a.all.slice(), name)
+    if i == null { return null }
+    return a.all.ptr[i]
+}
+/// An entry's bytes where they lie.
+up fn Plain.view(a: *Plain, e: Entry) -> []u8 {
+    let from = a.from.ptr[e.at]
+    return a.data[from..from + e.size]
+}
+/// An entry's bytes, copied.
+up fn Plain.read(a: *Plain, e: Entry, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    var out = vec.Vec.new[u8](alloc)
+    out.try_reserve(e.size) catch { return err(format.Err.NoMemory) }
+    out.extend(a.view(e))
+    return ok(out)
+}
+up fn Plain.write_to(a: *Plain, e: Entry, to: io.Writer) -> void ! format.Err {
+    var out = stream.Out { to }
+    out.send(a.view(e))
+    return if out.failed { err(format.Err.Failed) } else { ok() }
+}
+/// `extract` with this one.
+up fn Plain.extract(a: *Plain, folder: str, how: How, alloc: mem.Allocator) -> Done ! format.Err { return extract(a, folder, how, alloc) }
+
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use std.path
+
+// An archive that lies in memory: each entry's text.
+test type Made = { all: []Entry, texts: []str }
+test fn Made.entries(m: *Made) -> []Entry { return m.all }
+test fn Made.write_to(m: *Made, e: Entry, to: io.Writer) -> void ! format.Err {
+    let text = m.texts[e.at]
+    if text == "damaged" { return err(format.Err.Mismatch) }
+    return if to.write_some(^text[..]) == text.len { ok() } else { err(format.Err.Failed) }
+}
+test fn holds(dir: str, name: str, text: str) -> bool {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    let got = fs.read_text(path.join(dir, name, &arena), &arena) catch { return false }
+    return got == text
+}
+
+test "names that are safe, and those that are not" {
+    loop n in ["a.txt", "sub/b.txt", "a..b/c", "ab/..cd", "..x", ".git", "console", "com10", "nulls.txt", "é/ü", "com"][..] { assert(safe(n)) }
+    loop n in [
+        "", "/a", "a/", "a//b", ".", "..", "../a", "a/../b", "a/./b", "C:/a", "a.txt:b", "a\\b", "CON", "nul.txt", "a/Aux.tar.gz", "com1", "LPT9.x",
+        "COM¹", "nul .txt", "conin$", "a.", "a ", "a./b", "a\nb", "a?", "a*b", "<", "a|b",
+    ][..] { assert(!safe(n)) }
+}
+
+test "names come out as they should" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    let some = [["./a/b/", "a/b"], ["a\\b", "a/b"], ["\x81b\xE1", "übß"], ["é", "é"], ["././x", "x"], ["\xFF", "\xC2\xA0"], ["\x80", "Ç"]]
+    loop s in some[..] {
+        let name = name_of(^s[0][..], true, &arena)
+        assert(name != null && name == s[1])
+    }
+    assert(name_of("a\0b", true, &arena) == null)
+}
+
+test "two that are one to Windows, and a file where a folder is, are found" {
+    let bad = [["a.txt", "A.TXT"], ["é", "É"], ["a", "a/b"], ["a/b", "A"], ["x", "x"], ["a/b/c", "a/B"]]
+    loop b in bad[..] {
+        let two = [Entry { name: b[0] }, Entry { name: b[1] }]
+        let which = unsafe_one(two[..], &testing.alloc)
+        assert(which != null && which == 1)
+    }
+    let fine = [Entry { name: "a", kind: Kind.Folder }, Entry { name: "a/b" }, Entry { name: "A/c" }, Entry { name: "a", kind: Kind.Folder }]
+    assert(unsafe_one(fine[..], &testing.alloc) == null)
+}
+
+test "a folder of files, with links as copies" {
+    var all = [
+        Entry { name: "one.txt", size: 3, at: 0, modified: date.DateTime { year: 2001, month: 2, day: 3, hour: 4, minute: 5, second: 6, millis: 0 } },
+        Entry { name: "sub/two.txt", size: 3, at: 1 }, Entry { name: "empty", kind: Kind.Folder, at: 2 },
+        Entry { name: "sub/link", kind: Kind.Link, to: "../one.txt", at: 3 }, Entry { name: "also", kind: Kind.Link, to: "sub/link", at: 4 },
+        Entry { name: "hard", kind: Kind.Same, to: "sub/two.txt", at: 5 }, Entry { name: "whole", kind: Kind.Link, to: "./sub", at: 6 },
+        Entry { name: "pipe", kind: Kind.Other, at: 7 },
+    ]
+    let texts = ["one", "two", "", "", "", "", "", ""]
+    var a = Made { all: all[..], texts: texts[..] }
+    let dir = testing.temp_dir()
+    let done = try extract(&a, dir, How { }, &testing.alloc)
+    assert(done.files == 6 && done.bytes == 18)
+    assert(holds(dir, "one.txt", "one") && holds(dir, "sub\\two.txt", "two") && holds(dir, "sub\\link", "one") && holds(dir, "also", "one"))
+    assert(holds(dir, "hard", "two") && holds(dir, "whole\\two.txt", "two") && !holds(dir, "pipe", ""))
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    assert(fs.is_dir(path.join(dir, "empty", &arena)))
+    assert(date.from_unix_secs((try fs.modified(path.join(dir, "one.txt", &arena))) / 1000000000).year == 2001)
+    // What is there already.
+    assert((extract(&a, dir, How { over: Over.Refuse }, &testing.alloc) catch |e| {
+        assert(e == format.Err.Exists)
+        Done { files: -1 }
+    }).files == -1)
+    assert((try extract(&a, dir, How { over: Over.Keep }, &testing.alloc)).files == 0)
+    // No more than told.
+    assert((extract(&a, dir, How { most: 17 }, &testing.alloc) catch |e| {
+        assert(e == format.Err.TooLarge)
+        Done { files: -1 }
+    }).files == -1)
+}
+
+test "what is refused leaves nothing behind" {
+    let bad = [
+        Entry { name: "../out", at: 1 }, Entry { name: "Fine", at: 1 }, Entry { name: "link", kind: Kind.Link, to: "../../out", at: 1 },
+        Entry { name: "link", kind: Kind.Link, to: "/etc/passwd", at: 1 }, Entry { name: "link", kind: Kind.Link, to: "link", at: 1 },
+        Entry { name: "a/link", kind: Kind.Link, to: "..", at: 1 }, Entry { name: "link", kind: Kind.Same, to: "nowhere", at: 1 },
+    ]
+    let texts = ["fine", "bad"]
+    loop b in bad[..] {
+        var all = [Entry { name: "fine", at: 0 }, b]
+        var a = Made { all: all[..], texts: texts[..] }
+        let dir = testing.temp_dir()
+        var refused = false
+        let _ = extract(&a, dir, How { }, &testing.alloc) catch |e| {
+            refused = e == format.Err.Unsafe
+            Done { }
+        }
+        assert(refused && !holds(dir, "fine", "fine"))
+    }
+}
+
+test "a damaged file does not stay" {
+    var all = [Entry { name: "fine", at: 0 }, Entry { name: "bad", at: 1 }]
+    let texts = ["fine", "damaged"]
+    var a = Made { all: all[..], texts: texts[..] }
+    let dir = testing.temp_dir()
+    var why = format.Err.Failed
+    let _ = extract(&a, dir, How { }, &testing.alloc) catch |e| {
+        why = e
+        Done { }
+    }
+    assert(why == format.Err.Mismatch && holds(dir, "fine", "fine"))
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    assert(!fs.exists(path.join(dir, "bad", &arena)))
+}

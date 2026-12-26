@@ -409,8 +409,18 @@ impl Asm {
     }
 
     /// `rex.W jmp r64` (indirect tail jump through register); REX.W as for `jmp_rip_rel32`.
-    pub fn jmp_r(&mut self, r: Reg) {
+    pub fn jmp_away_r(&mut self, r: Reg) {
         self.rex(true, false, false, r.is_ext());
+        self.emit(0xFF);
+        self.modrm(3, 4, r.low3());
+    }
+
+    /// `jmp r64`, to a place in the same function (a jump table's). With REX.W the Windows unwinder
+    /// would take the function for one that is leaving, and lose its callers (BUG 665).
+    pub fn jmp_r(&mut self, r: Reg) {
+        if r.is_ext() {
+            self.rex(false, false, false, true);
+        }
         self.emit(0xFF);
         self.modrm(3, 4, r.low3());
     }

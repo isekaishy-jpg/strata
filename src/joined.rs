@@ -537,10 +537,12 @@ fn is_product(i: &Instr, x: VReg, y: VReg) -> bool {
     matches!(*i, Instr::BinOp { op: BinaryOp::Mul, lhs, rhs, ty: IrTy::I64, .. } if (lhs, rhs) == (x, y) || (lhs, rhs) == (y, x))
 }
 
-/// The low half of the product whose high half is worked out at `k`, where it is what comes next.
-pub(crate) fn low_half(instrs: &[Instr], k: usize) -> Option<VReg> {
+/// The low half of the product whose high half is worked out at `k`, where it is what comes next, and
+/// where that is.
+pub(crate) fn low_half(instrs: &[Instr], k: usize) -> Option<(usize, VReg)> {
     let Instr::Math { op: MathOp::MulHigh | MathOp::MulHighSigned, args: [x, y, _], .. } = instrs[k] else { return None };
-    instrs.get(k + 1).filter(|i| is_product(i, x, y)).and_then(instr_def_any)
+    let at = k + 1 + instrs[k + 1..].iter().position(|i| !i.is_mark())?;
+    Some(at).filter(|&at| is_product(&instrs[at], x, y)).and_then(|at| Some((at, instr_def_any(&instrs[at])?)))
 }
 
 /// Take out what cuts a number to a width it has already, and what cuts one just to be stored in as
@@ -600,8 +602,8 @@ pub(crate) fn drop_cuts(f: &mut IrFn) {
             Instr::UnOp { op: UnaryOp::Not, .. } => 1,
             Instr::Math { op: MathOp::Popcnt | MathOp::Ctz | MathOp::Clz, .. } => 7,
             Instr::Math { op: MathOp::Bits, ty: IrTy::F32, .. } => 32,
-            // A bit for each item.
-            Instr::Math { op: MathOp::Mask, ty: IrTy::Wide { n, .. }, .. } | Instr::WideMask { ty: IrTy::Wide { n, .. }, .. } => n as u32,
+            // A bit for each item, and for what else the register has room for, which is anything.
+            Instr::Math { op: MathOp::Mask, ty: IrTy::Wide { of, n }, .. } | Instr::WideMask { ty: IrTy::Wide { of, n }, .. } => (n as u32).max(16 / of.bytes() as u32),
             Instr::Math { op: MathOp::Mask, .. } => 8,
             Instr::Math { op, .. } if op.asks() => 1,
             Instr::Select { yes, no, .. } => of(yes).max(of(no)),

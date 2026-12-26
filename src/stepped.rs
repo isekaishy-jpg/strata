@@ -13,6 +13,7 @@ use crate::quick::{HashMap, HashSet};
 
 use crate::ast::BinaryOp;
 use crate::codegen::emit::{for_each_term_use, for_each_use};
+use crate::few::Few;
 use crate::ir::{BlockId, Instr, IrFn, IrTy, Terminator, VReg};
 use crate::opt::{DomTree, count_defs, instr_def_any, reachable_preds_and_doms};
 
@@ -52,7 +53,7 @@ pub(crate) fn step_addresses(f: &mut IrFn) -> bool {
                     left.extend(&preds[b]);
                 }
             }
-            (inside.len() > 1).then(|| counted(f, h, &inside, &preds[h], &doms)).flatten().map(|c| (h, c))
+            (inside.len() > 1).then(|| counted(f, h, &inside, &preds, &doms)).flatten().map(|c| (h, c))
         });
         let Some((h, c)) = found else { return any };
         tried.insert(h);
@@ -62,12 +63,12 @@ pub(crate) fn step_addresses(f: &mut IrFn) -> bool {
 }
 
 /// The loop headed by `h` of the blocks `inside`, if its count is for nothing but addresses.
-fn counted(f: &IrFn, h: BlockId, inside: &[BlockId], preds: &[BlockId], doms: &DomTree) -> Option<Counted> {
+fn counted(f: &IrFn, h: BlockId, inside: &[BlockId], preds: &[Few], doms: &DomTree) -> Option<Counted> {
     let Terminator::Branch { cond, then_bb: body, else_bb: after } = f.blocks[h].term else { return None };
     if !inside.contains(&body) || body == h || inside.contains(&after) {
         return None;
     }
-    let &[a, b] = preds else { return None };
+    let &[a, b] = &preds[h][..] else { return None };
     let (before, last) = if inside.contains(&a) { (b, a) } else { (a, b) };
     let goes = |b: BlockId| matches!(f.blocks[b].term, Terminator::Jump(t) if t == h);
     if inside.contains(&before) || !inside.contains(&last) || last == h || !goes(before) || !goes(last) {
@@ -82,6 +83,27 @@ fn counted(f: &IrFn, h: BlockId, inside: &[BlockId], preds: &[BlockId], doms: &D
     let defs = count_defs(f);
     if defs[dst] != 1 || defs[count] != 2 {
         return None;
+    }
+    // Each time the loop is come to, the count has been set since it was last left. One that goes on from
+    // where it was, as a place in a list does that two loops go through together, is read again by the
+    // question itself (BUG 697).
+    let sets = |b: BlockId| f.blocks[b].instrs.iter().any(|i| instr_def_any(i) == Some(count));
+    let mut ways = vec![before];
+    let mut at = 0;
+    while at < ways.len() {
+        let b = ways[at];
+        at += 1;
+        if sets(b) {
+            continue;
+        }
+        for &p in &preds[b] {
+            if inside.contains(&p) {
+                return None;
+            }
+            if !ways.contains(&p) {
+                ways.push(p);
+            }
+        }
     }
     let within = || inside.iter().flat_map(|&b| &f.blocks[b].instrs);
     let made: HashMap<VReg, &Instr> = within().filter_map(|i| instr_def_any(i).map(|d| (d, i))).collect();

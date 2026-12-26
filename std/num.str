@@ -11,6 +11,7 @@
 //! At the bottom of `std` beside `std.reflect`: it imports nothing else, so `std.io` can use it.
 
 use std.bits
+use std.iter
 use std.reflect
 
 /// Why a text is not a number.
@@ -147,14 +148,12 @@ fn big_mul_small(b: *Big, m: u64) {
 
 fn big_div_small(b: *Big, d: u64) {
     var rem: u64 = 0
-    var i = b.len - 1
-    loop i >= 0 {
+    loop i in iter.down(b.len, 0) {
         let v = (rem << 32) | b.limbs[i]
         let q = v / d
         b.limbs[i] = q
         // Wrapping: the remainder is below d, so nothing overflows, and no check is needed.
         rem = v -% q *% d
-        i -= 1
     }
     loop b.len > 1 && b.limbs[b.len - 1] == 0 {
         b.len -= 1
@@ -901,14 +900,8 @@ fn wide_shl(b: *Wide, n: i64) {
         }
     }
     if limbs > 0 {
-        var i = b.len - 1
-        loop i >= 0 {
-            b.limbs[i + limbs] = b.limbs[i]
-            i -= 1
-        }
-        loop i2 in 0..limbs {
-            b.limbs[i2] = 0
-        }
+        loop i in iter.down(b.len, 0) { b.limbs[i + limbs] = b.limbs[i] }
+        loop i in 0..limbs { b.limbs[i] = 0 }
         b.len += limbs
     }
 }
@@ -925,25 +918,25 @@ fn wide_cmp(a: *Wide, b: *Wide) -> i64 {
     if la != lb {
         return if la < lb { -1 } else { 1 }
     }
-    var i = la - 1
-    loop i >= 0 {
+    loop i in iter.down(la, 0) {
         if a.limbs[i] != b.limbs[i] {
             return if a.limbs[i] < b.limbs[i] { -1 } else { 1 }
         }
-        i -= 1
     }
     return 0
 }
 
-// The decimal of the significant digits in `digits` (in order, as written, skipping `.` and `_`
-// and the leading zeros), at most 800 of them, times 10^e, against the halfway point above the
-// float with fields (m, p2): -1 below, 0 at, 1 above. `more` says digits past those were not all
-// zeros.
-fn against_halfway(text: str, from: i64, to: i64, e: i64, more: bool, m: u64, p2: i64, f: Format) -> i64 {
+// The decimal of the significant digits in `text[from..to]` (in order, as written, skipping `.` and
+// `_` and the leading zeros) times 10^of_last against the halfway point above the float with fields
+// (m, p2): -1 below, 0 at, 1 above. No halfway point has over 800 digits, so of those past them it
+// matters only whether one is not 0.
+fn against_halfway(text: str, from: i64, to: i64, of_last: i64, m: u64, p2: i64, f: Format) -> i64 {
     var d = wide_small(0)
     var chunk: u64 = 0
     var in_chunk: i64 = 0
     var taken: i64 = 0
+    var left: i64 = 0
+    var more = false
     loop i in from..to {
         let c = text[i]
         if c < '0' || c > '9' {
@@ -953,7 +946,9 @@ fn against_halfway(text: str, from: i64, to: i64, e: i64, more: bool, m: u64, p2
             continue
         }
         if taken == 800 {
-            break
+            left += 1
+            if c != '0' { more = true }
+            continue
         }
         chunk = chunk * 10 + (c - '0') as u64
         in_chunk += 1
@@ -971,6 +966,8 @@ fn against_halfway(text: str, from: i64, to: i64, e: i64, more: bool, m: u64, p2
     if in_chunk > 0 {
         wide_mul_add(&d, scale, chunk)
     }
+    // The power of ten of the last digit taken.
+    let e = of_last + left
     // The halfway point: (2 * mantissa + 1) * 2^(e2 - 1).
     let full = if p2 == 0 { m } else { m | ((1 as u64) << (f.mbits as u64)) }
     let e2 = (if p2 == 0 { 1 } else { p2 }) - f.bias - f.mbits
@@ -1008,7 +1005,7 @@ type Scanned = {
 }
 
 // A decimal at the start of `s`: sign, digits with `_` between two of them, `.` and digits, `e`
-// or `E` with a sign and digits. Null when it does not start with one.
+// or `E` with a sign and digits, `_` between two of them too. Null when it does not start with one.
 fn scan_float(s: str) -> ?Scanned {
     var i: i64 = 0
     var negative = false
@@ -1078,8 +1075,15 @@ fn scan_float(s: str) -> ?Scanned {
             j += 1
         }
         var edigits: i64 = 0
-        loop j < s.len && s[j] >= '0' && s[j] <= '9' {
-            if e < 100000 {
+        loop j < s.len {
+            if s[j] == '_' && edigits > 0 && j + 1 < s.len && s[j + 1] >= '0' && s[j + 1] <= '9' {
+                j += 1
+            }
+            if s[j] < '0' || s[j] > '9' {
+                break
+            }
+            // Past any text's length, which may hold as many zeros as the exponent takes away.
+            if e < 1_000_000_000_000_000 {
                 e = e * 10 + (s[j] - '0') as i64
             }
             edigits += 1
@@ -1116,7 +1120,7 @@ fn nearest(s: str, sc: *Scanned, f: Format) -> (u64, i64) {
     if p2 >= f.top {
         return (m, p2)
     }
-    let c = against_halfway(s, sc.from, sc.to, sc.digits_e, false, m, p2, f)
+    let c = against_halfway(s, sc.from, sc.to, sc.digits_e, m, p2, f)
     // Above the halfway point, or at it with an odd mantissa: the next float up.
     if c > 0 || (c == 0 && (m & 1) == 1) {
         let word = ((p2 as u64) << (f.mbits as u64)) | m
@@ -1155,7 +1159,7 @@ fn special_float(s: str) -> (f64, i64) {
 
 /// The float written at the start of `s`, exactly (the nearest `f64`, ties to even), and how many
 /// bytes it took: a sign, digits with `_` between two of them, a `.` and digits, an exponent
-/// (`e-7`); or `nan`, `inf`, `-inf`, as `format_f64` writes them. `Empty`, `Invalid`.
+/// (`e-7`), the digits before the `.` or after it left out or not; or `nan`, `inf`, `-inf`, as `format_f64` writes them. `Empty`, `Invalid`.
 up fn parse_f64_prefix(s: str) -> (f64, i64) ! NumErr {
     if s.len == 0 {
         return err(NumErr.Empty)
@@ -1221,6 +1225,9 @@ up fn parse_f32(s: str) -> f32 ! NumErr {
 // =================================================================================
 // Tests
 // =================================================================================
+
+test use std.mem
+test use std.testing
 
 // Whether `s` reads as the `i64` `want`; whether it does not read as one at all.
 test fn is(s: str, want: i64) -> bool {
@@ -1337,6 +1344,28 @@ test "a float's digits found without the table are the same" {
         some = some *% 6364136223846793005 +% 1442695040888963407
         both_ways(some ^ (some >> 29))
     }
+}
+
+test fn long_number(whole: str, zeros: i64, last: str) -> f64 {
+    let alloc = &testing.alloc
+    let text = mem.alloc_array[u8](alloc, whole.len + zeros + last.len)
+    defer mem.free_array[u8](alloc, text, whole.len + zeros + last.len)
+    loop i in 0..whole.len { text[i] = whole[i] }
+    loop i in 0..zeros { text[whole.len + i] = '0' }
+    loop i in 0..last.len { text[whole.len + zeros + i] = last[i] }
+    return parse_f64(text[0..whole.len + zeros + last.len] as str) catch |_| { -1.0 }
+}
+
+test "bug653 a number of thousands of digits is read exactly" {
+    // Halfway between two floats, of which the even one is the lower, and the least bit above it.
+    let many = [0, 700, 782, 783, 784, 785, 1400, 5000, 50000]
+    loop zeros in many[..] {
+        assert(long_number("9007199254740993.", zeros, "") == 9007199254740992.0)
+        assert(long_number("9007199254740993.", zeros, "1") == 9007199254740994.0)
+        assert(long_number("9007199254740992.", zeros, "1") == 9007199254740992.0)
+    }
+    assert(long_number("1", 4000, "e-4000") == 1.0)
+    assert(long_number("0.", 4000, "15e4001") == 1.5)
 }
 
 test "bug297 a zero before a letter that could begin a base is a number" {

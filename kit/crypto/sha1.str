@@ -1,0 +1,129 @@
+//! SHA-1 (FIPS 180-4), for what old formats ask for: ZIP's and RAR's passwords, git's names of things. Two texts of the same
+//! sum can be made since 2017, so never sign with it nor take it for proof of anything; `kit.crypto.sha2` is for that.
+//!
+//!     let d = sha1.sha1(data)              // one call
+//!     var h = sha1.Sha1.new()              // or in pieces
+//!     h.update(header)
+//!     h.update(body)
+//!     let same = h.finish()
+
+use std.bits
+use std.mem
+
+up type Sha1Digest = {
+    bytes: [20]u8,
+}
+
+// Read the other way round: the highest byte is the first.
+fn turned(x: u32) -> u32 { return (bits.swap_bytes(x as u64) >> 32) as u32 }
+fn compress(sp: ^u32, bp: ^u8) {
+    var w: [80]u32 = [0; 80]
+    loop i in 0..16 { w[i] = turned((^bp[4 * i] as ^u32)[0]) }
+    loop i in 16..80 { w[i] = bits.rotl(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1) }
+    var (a, b, c, d, e) = (sp[0], sp[1], sp[2], sp[3], sp[4])
+    loop i in 0..80 {
+        let f = if i < 20 { ((c ^ d) & b ^ d) +% 0x5a827999 } else if i < 40 { (b ^ c ^ d) +% 0x6ed9eba1 } else if i < 60 {
+            ((b & c) | (d & (b | c))) +% 0x8f1bbcdc
+        } else {
+            (b ^ c ^ d) +% 0xca62c1d6
+        }
+        let t = bits.rotl(a, 5) +% f +% e +% w[i]
+        e = d
+        d = c
+        c = bits.rotl(b, 30)
+        b = a
+        a = t
+    }
+    sp[0] +%= a
+    sp[1] +%= b
+    sp[2] +%= c
+    sp[3] +%= d
+    sp[4] +%= e
+}
+
+/// SHA-1 in progress: feed it with `update`, as many times as the data needs, then `finish`.
+up type Sha1 = {
+    state: [5]u32,
+    // A block's worth of input not yet compressed, `filled` bytes of it.
+    block: [64]u8,
+    filled: i64 = 0,
+    total: u64 = 0,
+}
+up fn Sha1.new() -> Sha1 { return Sha1 { state: [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0], block: [0; 64] } }
+
+/// Hash `data` next. Whole blocks are compressed where they lie; only a part block is kept.
+up fn Sha1.update(self: *Sha1, data: []u8) {
+    self.total +%= data.len as u64
+    var at = 0
+    if self.filled > 0 {
+        at = if data.len < 64 - self.filled { data.len } else { 64 - self.filled }
+        mem.copy_bytes(^self.block[self.filled], data.ptr, at)
+        self.filled += at
+        if self.filled < 64 { return }
+        compress(^self.state[0], ^self.block[0])
+        self.filled = 0
+    }
+    loop at + 64 <= data.len {
+        compress(^self.state[0], ^data[at])
+        at += 64
+    }
+    if at < data.len {
+        mem.copy_bytes(^self.block[0], ^data[at], data.len - at)
+        self.filled = data.len - at
+    }
+}
+
+/// The digest of everything given to `update`. The state is used up: start a new one to hash more.
+up fn Sha1.finish(self: *Sha1) -> Sha1Digest {
+    let n = self.total *% 8
+    self.block[self.filled] = 0x80
+    loop i in self.filled + 1..64 { self.block[i] = 0 }
+    if self.filled >= 56 {
+        compress(^self.state[0], ^self.block[0])
+        loop i in 0..56 { self.block[i] = 0 }
+    }
+    loop i in 0..8 { self.block[56 + i] = (n >> ((7 - i) * 8) as u64) as u8 }
+    compress(^self.state[0], ^self.block[0])
+    var out = Sha1Digest { bytes: [0; 20] }
+    loop i in 0..5 { (^out.bytes[4 * i] as ^u32)[0] = turned(self.state[i]) }
+    return out
+}
+
+up fn sha1(data: []u8) -> Sha1Digest {
+    var h = Sha1.new()
+    h.update(data)
+    return h.finish()
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+test use std.testing
+
+test fn is(d: Sha1Digest, hex: str) -> bool {
+    loop i in 0..20 {
+        let two = "0123456789abcdef"
+        if two[(d.bytes[i] >> 4) as i64] != hex[2 * i] || two[(d.bytes[i] & 15) as i64] != hex[2 * i + 1] { return false }
+    }
+    return true
+}
+test "FIPS 180's own examples, and in pieces of every size" {
+    assert(is(sha1("abc"), "a9993e364706816aba3e25717850c26c9cd0d89d"))
+    assert(is(sha1(""), "da39a3ee5e6b4b0d3255bfef95601890afd80709"))
+    assert(is(sha1("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"), "84983e441c3bd26ebaae4aa1f95129e5e54670f1"))
+    let many = ['a' as u8; 1000]
+    loop piece in [1, 7, 63, 64, 65, 1000][..] {
+        var h = Sha1.new()
+        loop _ in 0..1000 {
+            var at = 0
+            loop at < 1000 {
+                let n = if 1000 - at < piece { 1000 - at } else { piece }
+                h.update(many[at..at + n])
+                at += n
+            }
+            if piece == 1 { break }
+        }
+        assert(is(h.finish(), if piece == 1 { "291e9a6c66994949b57ba5e650361e98fc36b1ba" } else { "34aa973cd4c4daa4f61eeb2bdbad27316534016f" }))
+    }
+}

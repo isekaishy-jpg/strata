@@ -1,0 +1,1007 @@
+//! Many records of one type, field by field: a third to four fifths smaller than `zstd` makes the same bytes as they lie in
+//! memory. For the corners of a mesh, a log, the things of a game, a table.
+//!
+//!     let small = rows.compress(corners, rows.Settings { }, alloc)                         // []Corner to a Vec[u8]
+//!     var back = try rows.decompress[Corner](small.slice(), 1 << 20, alloc)                // at most a million of them
+//!     var old = try rows.decompress_like(small.slice(), Corner { }, 1 << 20, alloc)        // with fields it has got since
+//!
+//! It outlives the type. The names and kinds of the fields are at the front, so they may change places, go, become wider
+//! (`u8` to `i32`, `f32` to `f64`), and choices may be put in another order. `unlike` says which field stands against it.
+//!
+//! In a row can be numbers, `bool`, choices with all they carry, and arrays, records, tuples and optionals of those. A type
+//! with a pointer, a slice or a text in it is refused when compiling. What lies between the fields is not written. Numbers come
+//! back bit for bit, a `NaN` too.
+//!
+//! There is a checksum. For values that have to be found one by one, take `numbers` or a `zstd.parts` over what this gives.
+
+use std.hash
+use std.math
+use std.mem
+use std.reflect
+use std.vec
+use kit.compress.base.apart
+use kit.compress.base.side
+use kit.compress.format
+use kit.compress.zstd
+
+up type Settings = {
+    /// One of `zstd`'s.
+    effort: zstd.Effort = zstd.Usual,
+    /// Packs fields side by side, to the same bytes.
+    many: ?format.Many = null,
+}
+
+let MARK = "row\x01"
+// Up to so many of an array each go by themselves, as a place's x, y and z should. Longer ones are one row of numbers.
+let EACH = 16
+
+// ---------------------------------------------------------------------------
+// A type, taken apart to its numbers
+
+// Their numbers are in the files.
+type Kind: u8 =
+    | Truth = 0
+    | Int = 1
+    | Uint = 2
+    | Float = 3
+    | Choice = 4
+
+type Leaf = {
+    name: str,
+    kind: Kind,
+    width: i64,
+    // Where it is in a row, once or, in arrays, many times.
+    spots: []i64,
+    // Of a field of single bits, how many and from which on.
+    bits: i64 = 0,
+    first: i64 = 0,
+    // It is there only where this other leaf has this number: the flag of an optional, the variant of a choice. -1 for always.
+    under: i64 = -1,
+    when: i64 = 0,
+    // Under how many.
+    depth: i64 = 0,
+    variants: []reflect.Variant,
+}
+
+type Shape = { leaves: vec.Vec[Leaf], size: i64, arena: mem.Allocator }
+
+fn many[T](alloc: mem.Allocator, n: i64) -> []T { return mem.alloc_array[T](alloc, n)[0..n] }
+
+fn text_of(parts: []str, alloc: mem.Allocator) -> str {
+    var n = 0
+    loop p in parts { n += p.len }
+    let out = many[u8](alloc, n)
+    n = 0
+    loop p in parts {
+        mem.copy_bytes(^out.ptr[n], p.ptr, p.len)
+        n += p.len
+    }
+    return out as str
+}
+fn number(i: i64, alloc: mem.Allocator) -> str {
+    var out = vec.Vec.new[u8](alloc)
+    if i >= 10 { out.extend(^number(i / 10, alloc)[..]) }
+    out.push((48 + i % 10) as u8)
+    return out.ptr[0..out.len] as str
+}
+fn below(name: str, more: str, alloc: mem.Allocator) -> str { return if name == "" { more } else { text_of([name, ".", more][..], alloc) } }
+
+fn moved(spots: []i64, by: i64, alloc: mem.Allocator) -> []i64 {
+    if by == 0 { return spots }
+    let out = many[i64](alloc, spots.len)
+    loop i, s in spots { out[i] = s + by }
+    return out
+}
+
+// The number in the lowest `bits` bits, with its sign, if it has one, all the way up.
+fn whole(x: u64, bits: i64, signed: bool) -> u64 {
+    if bits == 64 { return x }
+    let rest = (64 - bits) as u64
+    return if signed { (((x << rest) as i64) >> rest as i64) as u64 } else { (x << rest) >> rest }
+}
+
+fn Shape.add(s: *Shape, t: *reflect.TypeInfo, name: str, spots: []i64, under: i64, when: i64) {
+    let depth = if under < 0 { 0 } else { s.leaves.ptr[under].depth + 1 }
+    var leaf = Leaf { name, kind: Kind.Uint, width: t.size, spots, under, when, depth, variants: t.variants }
+    match t.kind {
+        Bool => { leaf.kind = Kind.Truth }
+        Int => { leaf.kind = Kind.Int }
+        Uint => { }
+        Float => { leaf.kind = Kind.Float }
+        Choice => {
+            leaf.kind = Kind.Choice
+            leaf.width = t.tag_size
+            let at = s.leaves.len
+            s.leaves.push(leaf)
+            loop v in t.variants {
+                let inner = below(name, v.name, s.arena)
+                loop i, f in v.fields {
+                    let its = below(inner, if f.name == "" { number(i, s.arena) } else { f.name }, s.arena)
+                    s.add(f.info, its, moved(spots, f.offset, s.arena), at, whole(v.tag as u64, t.tag_size * 8, false) as i64)
+                }
+            }
+            return
+        }
+        Optional => {
+            let of = t.elem
+            if of == null || t.flag_at < 0 { return }
+            let at = s.leaves.len
+            leaf.kind = Kind.Truth
+            leaf.width = 1
+            leaf.name = text_of([name, "?"][..], s.arena)
+            leaf.spots = moved(spots, t.flag_at, s.arena)
+            s.leaves.push(leaf)
+            s.add(of, name, spots, at, 1)
+            return
+        }
+        Record | Tuple => {
+            loop i, f in t.fields {
+                let inner = below(name, if f.name == "" { number(i, s.arena) } else { f.name }, s.arena)
+                let there = moved(spots, f.offset, s.arena)
+                if f.bit_width == 0 {
+                    s.add(f.info, inner, there, under, when)
+                    continue
+                }
+                let kind = if f.info.kind == reflect.Kind.Int { Kind.Int } else if f.info.kind == reflect.Kind.Bool { Kind.Truth } else { Kind.Uint }
+                s.leaves.push(Leaf {
+                    name: inner, kind, width: f.info.size, spots: there, bits: f.bit_width, first: f.bit_offset, under, when, depth,
+                    variants: t.variants,
+                })
+            }
+            return
+        }
+        Array => {
+            let of = t.elem
+            if of == null || t.len == 0 { return }
+            let all = many[i64](s.arena, spots.len * t.len)
+            loop i, x in spots { loop j in 0..t.len { all[i * t.len + j] = x + j * of.size } }
+            return s.add(of, name, all, under, when)
+        }
+        _ => { return }
+    }
+    s.leaves.push(leaf)
+}
+
+fn Shape.of(t: *reflect.TypeInfo, arena: mem.Allocator) -> Shape {
+    var s = Shape { leaves: vec.Vec.new[Leaf](arena), size: t.size, arena }
+    let once = many[i64](arena, 1)
+    once[0] = 0
+    s.add(t, "", once, -1, 0)
+    return s
+}
+
+// Stops the compiler at what cannot be saved, with the name of the field.
+fn allowed(t: *reflect.TypeInfo, name: str) {
+    let of = t.elem
+    let what = match t.kind {
+        Bool | Int | Uint | Float => ""
+        Choice => {
+            loop v in t.variants { loop f in v.fields { allowed(f.info, v.name) } }
+            ""
+        }
+        Record | Tuple => {
+            loop f in t.fields { allowed(f.info, if f.name == "" { name } else { f.name }) }
+            ""
+        }
+        Array => ""
+        Optional => if t.flag_at < 0 { "a pointer" } else { "" }
+        Pointer | Row => "a pointer"
+        Slice => if t.name == "str" { "a text" } else { "a slice" }
+        _ => "no number, choice, array, record or optional"
+    }
+    if what != "" {
+        var room: [512]u8 = [0; 512]
+        var arena = mem.FixedArena.new(room[..])
+        panic(text_of(["`", name, "` cannot be in a row of `rows`: it is ", what, ", and only what lies in the row itself is saved"][..], &arena))
+    }
+    if of != null { allowed(of, name) }
+}
+fn checked[T]() -> i64 {
+    allowed(type_info(T), type_info(T).name)
+    return sizeof(T)
+}
+
+fn get(p: ^u8, width: i64) -> u64 {
+    return match width { 1 => p[0] as u64 2 => (p as ^u16)[0] as u64 4 => (p as ^u32)[0] as u64 _ => (p as ^u64)[0] }
+}
+fn put(p: ^u8, width: i64, x: u64) {
+    match width {
+        1 => { p[0] = x as u8 }
+        2 => { (p as ^u16)[0] = x as u16 }
+        4 => { (p as ^u32)[0] = x as u32 }
+        _ => { (p as ^u64)[0] = x }
+    }
+}
+fn Leaf.read(l: *Leaf, row: ^u8, k: i64) -> u64 {
+    let x = get(^row[l.spots[k]], l.width)
+    return whole(if l.bits == 0 { x } else { x >> l.first as u64 }, if l.bits == 0 { l.width * 8 } else { l.bits }, l.kind == Kind.Int)
+}
+// `false` if it does not fit into its bits.
+fn Leaf.write(l: *Leaf, row: ^u8, k: i64, x: u64) -> bool {
+    let p = ^row[l.spots[k]]
+    if l.bits == 0 {
+        put(p, l.width, x)
+        return true
+    }
+    if whole(x, l.bits, l.kind == Kind.Int) != x { return false }
+    let mask = whole(~(0 as u64), l.bits, false)
+    put(p, l.width, get(p, l.width) & ~(mask << l.first as u64) | (x & mask) << l.first as u64)
+    return true
+}
+// Whether the `k`th of leaf `i` is there in this row.
+fn Shape.has(s: *Shape, i: i64, row: ^u8, k: i64) -> bool {
+    let l = &s.leaves.ptr[i]
+    if l.under < 0 { return true }
+    let on = &s.leaves.ptr[l.under]
+    let j = k / (l.spots.len / on.spots.len)
+    return on.read(row, j) == l.when as u64 && s.has(l.under, row, j)
+}
+
+// ---------------------------------------------------------------------------
+// The numbers of a leaf, and three ways to put them for the packer, all of them good for whole numbers more than for fractions
+
+type Way: u8 =
+    // All are the same one.
+    | Same = 0
+    | Plain = 1
+    // Their bytes apart.
+    | Apart = 2
+    // What each is more than the one before, with those bytes apart.
+    | Rising = 3
+
+fn rise[T](raw: []u8) {
+    let x = (raw.ptr as ^T)[0..raw.len / sizeof(T)]
+    apart.differences(x, x)
+    apart.fold(x)
+}
+fn fall[T](raw: []u8) {
+    let x = (raw.ptr as ^T)[0..raw.len / sizeof(T)]
+    apart.unfold(x)
+    apart.sums(x, x)
+}
+// `raw` may not be the same afterwards.
+fn turn(way: Way, width: i64, raw: []u8, out: []u8) {
+    if way == Way.Rising { match width { 1 => rise[u8](raw) 2 => rise[u16](raw) 4 => rise[u32](raw) _ => rise[u64](raw) } }
+    if way == Way.Plain || width == 1 { mem.copy_bytes(out.ptr, raw.ptr, raw.len) } else { apart.bytes(raw, width, out) }
+}
+fn turn_back(way: Way, width: i64, packed: []u8, out: []u8) {
+    if way == Way.Plain || width == 1 { mem.copy_bytes(out.ptr, packed.ptr, packed.len) } else { apart.together(packed, width, out) }
+    if way == Way.Rising { match width { 1 => fall[u8](out) 2 => fall[u16](out) 4 => fall[u32](out) _ => fall[u64](out) } }
+}
+
+// Fractions that were decimal numbers once, such as 21.37, as whole ones: far fewer different bytes. Every one has to come back
+// bit for bit, or none is changed.
+let TENS: [10]f64 = [1.0, 10.0, 100.0, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9]
+
+fn pointless(x: f64, ten: f64, most: f64) -> i64 {
+    let v = x * ten
+    return if v > 0.0 - most && v < most { math.round(v) as i64 } else { 0 }
+}
+// How many of them, from the first on, are whole when multiplied by `ten`.
+fn decimal(raw: []u8, width: i64, ten: f64) -> i64 {
+    let n = raw.len / width
+    if width == 4 {
+        let (x, word) = (raw.ptr as ^f32, raw.ptr as ^u32)
+        loop i in 0..n { if math.f32_to_bits((pointless(x[i] as f64, ten, 2e9) as f64 / ten) as f32) != word[i] { return i } }
+        return n
+    }
+    let (x, word) = (raw.ptr as ^f64, raw.ptr as ^u64)
+    loop i in 0..n { if math.f64_to_bits(pointless(x[i], ten, 9e15) as f64 / ten) != word[i] { return i } }
+    return n
+}
+// Makes them whole, and says how many places they had, or -1 if they were no decimal ones.
+fn without_point(raw: []u8, width: i64) -> i64 {
+    loop places, ten in TENS[0..if width == 4 { 7 } else { 10 }] {
+        if decimal(raw, width, ten) * width != raw.len { continue }
+        if width == 4 {
+            let (x, out) = (raw.ptr as ^f32, raw.ptr as ^i32)
+            loop i in 0..raw.len / 4 { out[i] = pointless(x[i] as f64, ten, 2e9) as i32 }
+        } else {
+            let (x, out) = (raw.ptr as ^f64, raw.ptr as ^i64)
+            loop i in 0..raw.len / 8 { out[i] = pointless(x[i], ten, 9e15) }
+        }
+        return places
+    }
+    return -1
+}
+fn with_point(raw: []u8, width: i64, ten: f64) {
+    if width == 4 {
+        let (x, out) = (raw.ptr as ^i32, raw.ptr as ^f32)
+        loop i in 0..raw.len / 4 { out[i] = (x[i] as f64 / ten) as f32 }
+        return
+    }
+    let (x, out) = (raw.ptr as ^i64, raw.ptr as ^f64)
+    loop i in 0..raw.len / 8 { out[i] = x[i] as f64 / ten }
+}
+
+fn gather[T](from: ^u8, size: i64, count: i64, out: ^u8) {
+    let to = out as ^T
+    loop i in 0..count { to[i] = (^from[i * size] as ^T)[0] }
+}
+fn scatter[T](from: ^u8, size: i64, count: i64, out: ^u8) {
+    let x = from as ^T
+    loop i in 0..count { (^out[i * size] as ^T)[0] = x[i] }
+}
+
+type Making = {
+    s: *Shape,
+    out: vec.Vec[u8],
+    raw: vec.Vec[u8],
+    turned: vec.Vec[u8],
+    sample: vec.Vec[u8],
+    tried: vec.Vec[u8],
+    how: Settings,
+    alloc: mem.Allocator,
+}
+
+fn put_number(out: *vec.Vec[u8], x: u64) {
+    var v = x
+    loop v >= 128 {
+        out.push(v as u8 | 128)
+        v = v >> 7
+    }
+    out.push(v as u8)
+}
+fn put_text(out: *vec.Vec[u8], s: str) {
+    put_number(out, s.len as u64)
+    out.extend(^s[..])
+}
+
+// So much of the numbers is tried in every way, in pieces from all over, and the best way taken for all of them.
+let SAMPLE = 65536
+let PIECES = 4
+
+fn Making.best(m: *Making, width: i64) -> Way {
+    let n = m.raw.len
+    var best = Way.Plain
+    var least = 1 << 60
+    loop way in [Way.Plain, Way.Apart, Way.Rising][..] {
+        if width == 1 && way == Way.Apart { continue }
+        m.sample.clear()
+        if n <= SAMPLE {
+            m.sample.extend(m.raw.slice())
+        } else {
+            let piece = SAMPLE / PIECES
+            loop i in 0..PIECES {
+                let at = (n - piece) / (PIECES - 1) * i / width * width
+                m.sample.extend(m.raw.slice()[at..at + piece])
+            }
+        }
+        m.turned.clear()
+        m.turned.reserve(m.sample.len)
+        let to = m.turned.ptr[0..m.sample.len]
+        turn(way, width, m.sample.slice(), to)
+        m.tried.clear()
+        m.tried = zstd.compress_onto(m.tried, to, zstd.Settings { effort: zstd.Fast, checksum: false }, m.alloc)
+        if m.tried.len < least {
+            least = m.tried.len
+            best = way
+        }
+    }
+    return best
+}
+
+// One leaf, or the one in place `k` of an array each time.
+fn Making.numbers(m: *Making, i: i64, count: i64, rows: ^u8, from: i64, to: i64) {
+    let l = &m.s.leaves.ptr[i]
+    let w = l.width
+    m.raw.clear()
+    m.raw.reserve(count * (to - from) * w + 8)
+    if l.under < 0 && l.bits == 0 && to - from == 1 {
+        let at = ^rows[l.spots[from]]
+        match w {
+            1 => gather[u8](at, m.s.size, count, m.raw.ptr)
+            2 => gather[u16](at, m.s.size, count, m.raw.ptr)
+            4 => gather[u32](at, m.s.size, count, m.raw.ptr)
+            _ => gather[u64](at, m.s.size, count, m.raw.ptr)
+        }
+        m.raw.len = count * w
+    } else {
+        loop r in 0..count {
+            let row = ^rows[r * m.s.size]
+            loop k in from..to {
+                if !m.s.has(i, row, k) { continue }
+                put(^m.raw.ptr[m.raw.len], w, l.read(row, k))
+                m.raw.len += w
+            }
+        }
+    }
+    let n = m.raw.len
+    if l.under >= 0 { put_number(&m.out, (n / w) as u64) }
+    if n == 0 { return }
+    var same = w
+    loop same < n && m.raw.ptr[same] == m.raw.ptr[same - w] { same += 1 }
+    if same == n {
+        m.out.push(Way.Same as u8)
+        m.out.extend(m.raw.slice()[0..w])
+        return
+    }
+    let places = if l.kind == Kind.Float { without_point(m.raw.slice(), w) } else { -1 }
+    let way = m.best(w)
+    m.out.push(way as u8 | ((places + 1) as u8) << 4)
+    m.turned.clear()
+    m.turned.reserve(n)
+    turn(way, w, m.raw.slice(), m.turned.ptr[0..n])
+    m.tried.clear()
+    m.tried = zstd.compress_onto(m.tried, m.turned.ptr[0..n], zstd.Settings { effort: m.how.effort, checksum: false }, m.alloc)
+    put_number(&m.out, m.tried.len as u64)
+    m.out.extend(m.tried.slice())
+}
+
+fn sum_of(data: []u8) -> u32 { return hash.xxhash64(data, 0) as u32 }
+
+fn Making.new(s: *Shape, how: Settings, out: vec.Vec[u8], alloc: mem.Allocator) -> Making {
+    return Making {
+        s, out, raw: vec.Vec.new[u8](alloc), turned: vec.Vec.new[u8](alloc), sample: vec.Vec.new[u8](alloc),
+        tried: vec.Vec.new[u8](alloc), how, alloc,
+    }
+}
+fn Making.free(m: *Making) {
+    m.raw.free()
+    m.turned.free()
+    m.sample.free()
+    m.tried.free()
+}
+
+// One row of numbers, by whoever has a hand free.
+type Row = { leaf: i64, from: i64, to: i64 }
+type Work = { s: *Shape, rows: ^u8, count: i64, how: Settings, all: []Row }
+fn work(i: i64, out: *vec.Vec[u8], ctx: *u8) {
+    let w = ctx as *Work
+    let r = w.all[i]
+    var m = Making.new(w.s, w.how, out.*, out.alloc)
+    m.numbers(r.leaf, w.count, w.rows, r.from, r.to)
+    out.* = m.out
+    m.free()
+}
+
+fn pack(s: *Shape, rows: ^u8, count: i64, how: Settings, alloc: mem.Allocator) -> vec.Vec[u8] {
+    var m = Making.new(s, how, vec.Vec.new[u8](alloc), alloc)
+    defer m.free()
+    m.out.extend(^MARK[..])
+    // Where the sum will be.
+    loop _ in 0..4 { m.out.push(0) }
+    put_number(&m.out, count as u64)
+    put_number(&m.out, s.leaves.len as u64)
+    loop l in s.leaves.slice() {
+        put_text(&m.out, l.name)
+        m.out.push(l.kind as u8 | (l.width as u8) << 4)
+        put_number(&m.out, l.spots.len as u64)
+        put_number(&m.out, l.depth as u64)
+        if l.kind != Kind.Choice { continue }
+        put_number(&m.out, l.variants.len as u64)
+        loop v in l.variants {
+            put_number(&m.out, whole(v.tag as u64, l.width * 8, false))
+            put_text(&m.out, v.name)
+        }
+    }
+    if count > 0 {
+        var all = vec.Vec.new[Row](alloc)
+        defer all.free()
+        loop i in 0..s.leaves.len {
+            let n = s.leaves.ptr[i].spots.len
+            if n > EACH { all.push(Row { leaf: i, from: 0, to: n }) } else { loop k in 0..n { all.push(Row { leaf: i, from: k, to: k + 1 }) } }
+        }
+        if how.many == null {
+            loop r in all.slice() { m.numbers(r.leaf, count, rows, r.from, r.to) }
+        } else {
+            var w = Work { s, rows, count, how, all: all.slice() }
+            side.join(how.many, all.len, work, &w as *u8, &m.out)
+        }
+    }
+    (^m.out.ptr[4] as ^u32)[0] = sum_of(m.out.slice()[8..])
+    return m.out
+}
+
+/// `items` packed.
+up fn compress[T](items: []T, s: Settings, alloc: mem.Allocator) -> vec.Vec[u8] {
+    let _ = $checked[T]()
+    var arena = mem.Arena.new(alloc)
+    defer arena.destroy()
+    var shape = Shape.of(type_info(T), &arena)
+    return pack(&shape, items.ptr as ^u8, items.len, s, alloc)
+}
+
+// ---------------------------------------------------------------------------
+// Reading
+
+type In = { data: []u8, at: i64 = 0, short: bool = false }
+fn In.byte(z: *In) -> u8 {
+    if z.at == z.data.len {
+        z.short = true
+        return 0
+    }
+    z.at += 1
+    return z.data[z.at - 1]
+}
+// Up to 63 bits; more is not to be believed.
+fn In.number(z: *In) -> i64 {
+    var x: u64 = 0
+    loop k in 0..9 {
+        let b = z.byte()
+        x |= ((b & 127) as u64) << (7 * k) as u64
+        if b < 128 { return x as i64 }
+    }
+    z.short = true
+    return 0
+}
+fn In.wide(z: *In) -> u64 {
+    var x: u64 = 0
+    loop k in 0..10 {
+        let b = z.byte()
+        x |= ((b & 127) as u64) << (7 * k) as u64
+        if b < 128 { return x }
+    }
+    z.short = true
+    return 0
+}
+fn In.bytes(z: *In, n: i64) -> []u8 {
+    if n > z.data.len - z.at {
+        z.short = true
+        return ""
+    }
+    z.at += n
+    return z.data[z.at - n..z.at]
+}
+
+// A variant as it is in the packing, and what it is in the type: `known` if there is one of that name.
+type Named = { name: str, tag: u64, to: u64 = 0, known: bool = false }
+// A leaf as it is in the packing. `own` is the one of the type that is called so, or -1.
+type Theirs = { name: str, kind: u8, width: i64, times: i64, depth: i64, named: []Named, own: i64 = -1 }
+
+type Opened = { count: i64, leaves: []Theirs, z: In }
+
+fn open(data: []u8, arena: mem.Allocator) -> Opened ! format.Err {
+    let known = if data.len < MARK.len { data.len } else { MARK.len }
+    if (data[0..known] as str) != MARK[0..known] { return err(format.Err.NotThis) }
+    if data.len < 8 { return err(format.Err.Truncated) }
+    // Everything is under the sum, so whatever is wrong from here on was written so.
+    if sum_of(data[8..]) != (^data.ptr[4] as ^u32)[0] { return err(format.Err.Mismatch) }
+    var z = In { data, at: 8 }
+    let count = z.number()
+    let leaves = z.number()
+    // None takes fewer than four bytes.
+    if z.short || leaves > data.len { return err(format.Err.Corrupt) }
+    let all = many[Theirs](arena, leaves)
+    loop i in 0..leaves {
+        let long = z.number()
+        let name = z.bytes(long) as str
+        let kind = z.byte()
+        let times = z.number()
+        let depth = z.number()
+        let width = (kind >> 4) as i64
+        if width != 1 && width != 2 && width != 4 && width != 8 { return err(format.Err.Corrupt) }
+        if times == 0 || times > (1 << 59) / math.max(count, 1) { return err(format.Err.Corrupt) }
+        var named = many[Named](arena, 0)
+        if (kind & 15) == Kind.Choice as u8 {
+            let n = z.number()
+            if n > data.len { return err(format.Err.Corrupt) }
+            let more = many[Named](arena, n)
+            loop j in 0..n {
+                let tag = z.wide()
+                let its = z.number()
+                more[j] = Named { name: z.bytes(its) as str, tag }
+            }
+            named = more
+        }
+        if z.short { return err(format.Err.Corrupt) }
+        all[i] = Theirs { name, kind: kind & 15, width, times, depth, named }
+    }
+    return ok(Opened { count, leaves: all, z })
+}
+
+// Whether numbers of theirs can be put into ours, all there can be.
+fn fits(ours: *Leaf, theirs: *Theirs) -> bool {
+    if ours.spots.len != theirs.times || ours.depth != theirs.depth { return false }
+    let is_same = ours.kind as u8 == theirs.kind
+    // These go by what they mean, however wide they are.
+    if ours.kind == Kind.Truth || ours.kind == Kind.Choice { return is_same }
+    if ours.width == theirs.width { return is_same }
+    if ours.width < theirs.width { return false }
+    if ours.kind == Kind.Float { return is_same && theirs.width == 4 }
+    return is_same || (ours.kind == Kind.Int && theirs.kind == Kind.Uint as u8)
+}
+
+// Finds the leaves of the type in the packing, and gives the first that stands against reading it. What is not in the packing
+// is as in `like`, if there is one and if it has that.
+fn Shape.meet(s: *Shape, o: *Opened, like: ?^u8, alloc: mem.Allocator) -> ?str {
+    // Which of theirs each of ours is.
+    let of = many[i64](alloc, s.leaves.len)
+    var hint = 0
+    loop i in 0..s.leaves.len {
+        let l = &s.leaves.ptr[i]
+        of[i] = -1
+        loop k in 0..o.leaves.len {
+            let j = (hint + k) % o.leaves.len
+            if o.leaves[j].own >= 0 || o.leaves[j].name != l.name { continue }
+            of[i] = j
+            hint = j + 1
+            break
+        }
+        let there = of[i]
+        let above = if l.under < 0 { there } else { of[l.under] }
+        if there >= 0 {
+            var t = &o.leaves[there]
+            if above < 0 || !fits(l, t) { return l.name }
+            t.own = i
+            loop j in 0..t.named.len {
+                loop v in l.variants {
+                    if v.name != t.named[j].name { continue }
+                    t.named[j].known = true
+                    t.named[j].to = whole(v.tag as u64, l.width * 8, false)
+                }
+            }
+            continue
+        }
+        if l.under >= 0 && above < 0 { continue }
+        if l.under >= 0 {
+            // A variant that the type has got since is in no row.
+            var is_new = s.leaves.ptr[l.under].kind == Kind.Choice
+            loop n in o.leaves[above].named { if n.known && n.to == l.when as u64 { is_new = false } }
+            if is_new { continue }
+        }
+        if like == null { return l.name }
+        loop k in 0..l.spots.len { if !s.has(i, like, k) { return l.name } }
+    }
+    return null
+}
+
+type Taking = { s: *Shape, z: In, raw: vec.Vec[u8], turned: vec.Vec[u8], done: []bool, alloc: mem.Allocator }
+
+// The next numbers, `n` of them, to `raw`; or past them, if nobody wants them.
+fn Taking.numbers(m: *Taking, n: i64, w: i64, wanted: bool) -> void ! format.Err {
+    m.raw.clear()
+    if n == 0 { return ok() }
+    let first = m.z.byte()
+    let how = Way.from(first & 15)
+    // How many places they had before they were made whole, and one more.
+    let places = (first >> 4) as i64
+    if how == null || places > TENS.len || (places > 0 && (w < 4 || how == Way.Same)) { return err(format.Err.Corrupt) }
+    if how == Way.Same {
+        let one = m.z.bytes(w)
+        if m.z.short { return err(format.Err.Corrupt) }
+        if !wanted { return ok() }
+        m.raw.try_reserve(n * w) catch { return err(format.Err.NoMemory) }
+        loop _ in 0..n { m.raw.extend(one) }
+        return ok()
+    }
+    let long = m.z.number()
+    let packed = m.z.bytes(long)
+    if m.z.short { return err(format.Err.Corrupt) }
+    if !wanted { return ok() }
+    m.raw.try_reserve(n * w) catch { return err(format.Err.NoMemory) }
+    m.turned.clear()
+    m.turned.try_reserve(n * w) catch { return err(format.Err.NoMemory) }
+    let got = zstd.decompress_into(packed, m.turned.ptr[0..n * w], m.alloc) catch |e| {
+        return err(if e == format.Err.NoMemory { e } else { format.Err.Corrupt })
+    }
+    if got != n * w { return err(format.Err.Corrupt) }
+    turn_back(how, w, m.turned.ptr[0..got], m.raw.ptr[0..got])
+    if places > 0 { with_point(m.raw.ptr[0..got], w, TENS[places - 1]) }
+    m.raw.len = got
+    return ok()
+}
+
+// The number of theirs as one of ours.
+fn turned_into(l: *Leaf, t: *Theirs, x: u64) -> u64 ! format.Err {
+    if l.kind == Kind.Choice {
+        loop v in t.named {
+            if v.tag != x { continue }
+            return if v.known { ok(v.to) } else { err(format.Err.Unsupported) }
+        }
+        return err(format.Err.Corrupt)
+    }
+    if l.kind == Kind.Truth { return if x > 1 { err(format.Err.Corrupt) } else { ok(x) } }
+    if l.kind == Kind.Float && l.width != t.width { return ok(math.f64_to_bits(math.f32_from_bits(x as u32) as f64)) }
+    return ok(whole(x, t.width * 8, t.kind == Kind.Int as u8))
+}
+
+fn Taking.leaf(m: *Taking, t: *Theirs, count: i64, rows: ^u8, from: i64, to: i64) -> void ! format.Err {
+    let all = count * (to - from)
+    let n = if t.depth == 0 { all } else { m.z.number() }
+    if n > all { return err(format.Err.Corrupt) }
+    try m.numbers(n, t.width, t.own >= 0)
+    if t.own < 0 { return ok() }
+    let l = &m.s.leaves.ptr[t.own]
+    let w = t.width
+    let size = m.s.size
+    if l.under < 0 && l.bits == 0 && to - from == 1 && l.width == w && (l.kind == Kind.Int || l.kind == Kind.Uint || l.kind == Kind.Float) {
+        let at = ^rows[l.spots[from]]
+        match w {
+            1 => scatter[u8](m.raw.ptr, size, count, at)
+            2 => scatter[u16](m.raw.ptr, size, count, at)
+            4 => scatter[u32](m.raw.ptr, size, count, at)
+            _ => scatter[u64](m.raw.ptr, size, count, at)
+        }
+        return ok()
+    }
+    var at = 0
+    loop r in 0..count {
+        let row = ^rows[r * size]
+        loop k in from..to {
+            if !m.s.has(t.own, row, k) { continue }
+            if at == m.raw.len { return err(format.Err.Corrupt) }
+            // Only a field of single bits can be too narrow here.
+            if !l.write(row, k, try turned_into(l, t, get(^m.raw.ptr[at], w))) { return err(format.Err.Unsupported) }
+            at += w
+        }
+    }
+    return if at == m.raw.len { ok() } else { err(format.Err.Corrupt) }
+}
+
+// Fills the rows, which are all noughts, or all as `like`.
+fn unpack(s: *Shape, o: *Opened, rows: ^u8, arena: mem.Allocator, alloc: mem.Allocator) -> void ! format.Err {
+    var m = Taking { s, z: o.z, raw: vec.Vec.new[u8](alloc), turned: vec.Vec.new[u8](alloc), done: many[bool](arena, s.leaves.len), alloc }
+    defer m.raw.free()
+    defer m.turned.free()
+    loop i in 0..s.leaves.len { m.done[i] = false }
+    if o.count == 0 { return ok() }
+    loop i in 0..o.leaves.len {
+        let t = &o.leaves[i]
+        if t.own >= 0 {
+            // What says whether it is there comes before it.
+            let under = s.leaves.ptr[t.own].under
+            if under >= 0 && !m.done[under] { return err(format.Err.Corrupt) }
+            m.done[t.own] = true
+        }
+        if t.times > EACH { try m.leaf(t, o.count, rows, 0, t.times) } else { loop k in 0..t.times { try m.leaf(t, o.count, rows, k, k + 1) } }
+    }
+    return if m.z.at == m.z.data.len { ok() } else { err(format.Err.Corrupt) }
+}
+
+fn read[T](data: []u8, like: ?*T, most: i64, alloc: mem.Allocator) -> vec.Vec[T] ! format.Err {
+    let _ = $checked[T]()
+    var arena = mem.Arena.new(alloc)
+    defer arena.destroy()
+    var o = try open(data, &arena)
+    if o.count > most { return err(format.Err.TooLarge) }
+    var shape = Shape.of(type_info(T), &arena)
+    let base: ?^u8 = if like == null { null } else { like as ^u8 }
+    if shape.meet(&o, base, &arena) != null { return err(format.Err.Unsupported) }
+    var out = vec.Vec.new[T](alloc)
+    errdefer out.free()
+    out.try_reserve(o.count) catch { return err(format.Err.NoMemory) }
+    if like == null { mem.zero_bytes(out.ptr as ^u8, o.count * sizeof(T)) } else { loop i in 0..o.count { out.ptr[i] = like.* } }
+    try unpack(&shape, &o, out.ptr as ^u8, &arena, alloc)
+    out.len = o.count
+    return ok(out)
+}
+
+/// What `compress` made of items of this type, or of what the type was then, as long as every field is in it. At most `most`
+/// items.
+up fn decompress[T](data: []u8, most: i64, alloc: mem.Allocator) -> vec.Vec[T] ! format.Err { return read[T](data, null, most, alloc) }
+
+/// For a type that has got fields since: they are as in `like`. A field in an optional or in a variant can be taken from it
+/// only if it has that one.
+up fn decompress_like[T](data: []u8, like: T, most: i64, alloc: mem.Allocator) -> vec.Vec[T] ! format.Err {
+    var one = like
+    return read[T](data, &one, most, alloc)
+}
+
+/// The field that is why `decompress` said `Unsupported`, as `gear.weight`: it is not there, or was something that does not
+/// fit. `null` if there is none; then a row has a variant that the type has no more, or a number too big for its field of
+/// single bits. The name is in `alloc`.
+up fn unlike[T](data: []u8, alloc: mem.Allocator) -> ?str {
+    var arena = mem.Arena.new(alloc)
+    defer arena.destroy()
+    var o = open(data, &arena) catch { return null }
+    var shape = Shape.of(type_info(T), &arena)
+    let name = shape.meet(&o, null, &arena)
+    return if name == null { null } else { text_of([name][..], alloc) }
+}
+
+/// How many items there are, if it says so.
+up fn size(data: []u8) -> ?i64 {
+    if data.len < 9 || (data[0..4] as str) != MARK { return null }
+    var z = In { data, at: 8 }
+    let n = z.number()
+    return if z.short { null } else { n }
+}
+
+// ---------------------------------------------------------------------------
+
+fn plain_shape(width: i64, arena: mem.Allocator) -> Shape {
+    var s = Shape { leaves: vec.Vec.new[Leaf](arena), size: width, arena }
+    let is_number = width == 1 || width == 2 || width == 4 || width == 8
+    let spots = many[i64](arena, if is_number { 1 } else { width })
+    loop i in 0..spots.len { spots[i] = i }
+    s.leaves.push(Leaf { name: "", kind: Kind.Uint, width: if is_number { width } else { 1 }, spots, variants: many[reflect.Variant](arena, 0) })
+    return s
+}
+
+/// The same for numbers whose type is known only when running: samples, a column, a picture. Each is `width` bytes long, and
+/// `data.len` is a multiple of that. With a width that no number has, such as the 3 bytes of a point, each byte is one by
+/// itself.
+up fn compress_bytes(data: []u8, width: i64, s: Settings, alloc: mem.Allocator) -> vec.Vec[u8] {
+    assert(width > 0 && data.len % width == 0)
+    var arena = mem.Arena.new(alloc)
+    defer arena.destroy()
+    var shape = plain_shape(width, &arena)
+    return pack(&shape, data.ptr, data.len / width, s, alloc)
+}
+
+/// What `compress_bytes` made, at most `most` bytes.
+up fn decompress_bytes(data: []u8, most: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    var arena = mem.Arena.new(alloc)
+    defer arena.destroy()
+    var o = try open(data, &arena)
+    if o.leaves.len != 1 || o.leaves[0].name != "" { return err(format.Err.Unsupported) }
+    let width = o.leaves[0].width * o.leaves[0].times
+    if o.count > most / width { return err(format.Err.TooLarge) }
+    var shape = plain_shape(width, &arena)
+    if shape.meet(&o, null, &arena) != null { return err(format.Err.Unsupported) }
+    var out = vec.Vec.new[u8](alloc)
+    errdefer out.free()
+    out.try_reserve(o.count * width) catch { return err(format.Err.NoMemory) }
+    try unpack(&shape, &o, out.ptr, &arena, alloc)
+    out.len = o.count * width
+    return ok(out)
+}
+
+// ---------------------------------------------------------------------------
+
+test use std.testing
+
+test type Metal: u8 = | Iron | Gold | Lead = 9
+test type Plate = { of: Metal, thick: ?f64 }
+test type Look = | Bare | Painted(u32, f32) | Made(Plate)
+test type Flags = { lit: u32: 1, team: u32: 5, step: i32: 6 }
+test type Thing = { id: u64, at: [3]f32, look: Look, on: bool, small: i8, name: [20]u8, held: ?[2]i16, two: (u16, i64), flags: Flags, deep: ??u8 }
+
+test fn thing(i: i64) -> Thing {
+    var t = Thing {
+        id: 1000 + i as u64 * 3, at: [i as f32, 0.0 - i as f32 / 3.0, 7.5],
+        look: match i % 4 {
+            0 => Look.Bare
+            1 => Look.Painted(i as u32, 0.5)
+            2 => Look.Made(Plate { of: Metal.Lead, thick: null })
+            _ => Look.Made(Plate { of: Metal.Gold, thick: i as f64 })
+        },
+        on: i % 3 == 0, small: (i % 256 - 128) as i8, name: [0; 20], held: if i % 5 < 2 { null } else { [i as i16, 0 - i as i16] },
+        two: ((i % 60000) as u16, 0 - i), flags: Flags { lit: (i & 1) as u32, team: (i % 32) as u32, step: (i % 64 - 32) as i32 },
+        deep: null,
+    }
+    let none: ?u8 = null
+    if i % 3 == 1 { t.deep = none } else if i % 3 == 2 { t.deep = 5 as u8 }
+    loop k in 0..20 { t.name[k] = if k < i % 20 { (97 + k) as u8 } else { 0 } }
+    return t
+}
+
+test fn refuses[T](data: []u8, most: i64, why: format.Err) -> bool {
+    var x = decompress[T](data, most, &testing.alloc) catch |e| { return e == why }
+    x.free()
+    return false
+}
+
+test "every kind of field comes back" {
+    let a = &testing.alloc
+    loop n in [0, 1, 2, 3, 100, 5000][..] {
+        var items = vec.Vec.new[Thing](a)
+        defer items.free()
+        loop i in 0..n { items.push(thing(i)) }
+        var small = compress(items.slice(), Settings { }, a)
+        defer small.free()
+        let says = size(small.slice())
+        assert(says != null && says == n)
+        var back = try decompress[Thing](small.slice(), n, a)
+        defer back.free()
+        assert(back.len == n)
+        loop i in 0..n { assert(back.ptr[i] == items.ptr[i]) }
+    }
+}
+
+test "a field at a time is what makes them small" {
+    let a = &testing.alloc
+    var items = vec.Vec.new[Thing](a)
+    defer items.free()
+    loop i in 0..5000 { items.push(thing(i)) }
+    let raw = (items.ptr as ^u8)[0..items.len * sizeof(Thing)]
+    var whole_ = zstd.compress(raw, zstd.Settings { }, a)
+    defer whole_.free()
+    var small = compress(items.slice(), Settings { }, a)
+    defer small.free()
+    assert(small.len * 2 < whole_.len)
+}
+
+// The same thing, years later: fields have moved, gone, come and grown.
+test type NewMetal: i32 = | Tin | Lead | Gold | Iron
+test type NewPlate = { thick: ?f64, of: NewMetal }
+test type NewLook = | Made(NewPlate) | Bare | Glowing(f32) | Painted(u64, f64)
+test type NewThing = { look: NewLook, small: i32, at: [3]f64, weight: f32, id: u64, held: ?[2]i64 }
+
+test "a type that has changed since" {
+    let a = &testing.alloc
+    var items = vec.Vec.new[Thing](a)
+    defer items.free()
+    loop i in 0..300 { items.push(thing(i)) }
+    var small = compress(items.slice(), Settings { }, a)
+    defer small.free()
+    assert(refuses[NewThing](small.slice(), 300, format.Err.Unsupported))
+    let why = unlike[NewThing](small.slice(), a)
+    if why == null { panic("something is new") }
+    assert(why == "weight")
+    mem.free_array[u8](a, why.ptr, why.len)
+    let like = NewThing { look: NewLook.Bare, small: 0, at: [0.0; 3], weight: 2.5, id: 0, held: null }
+    var back = try decompress_like(small.slice(), like, 300, a)
+    defer back.free()
+    loop i in 0..300 {
+        let (old, new) = (items.ptr[i], back.ptr[i])
+        assert(new.weight == 2.5 && new.id == old.id && new.small == old.small as i32)
+        loop k in 0..3 { assert(new.at[k] == old.at[k] as f64) }
+        let look = match i % 4 {
+            0 => NewLook.Bare
+            1 => NewLook.Painted(i as u64, 0.5)
+            2 => NewLook.Made(NewPlate { of: NewMetal.Lead, thick: null })
+            _ => NewLook.Made(NewPlate { of: NewMetal.Gold, thick: i as f64 })
+        }
+        assert(new.look == look)
+        let held = new.held
+        if i % 5 < 2 { assert(held == null) } else { assert(held != null && held[0] == i && held[1] == 0 - i) }
+    }
+}
+
+test "numbers of a width that is known when running" {
+    let a = &testing.alloc
+    var raw: [4800]u8 = [0; 4800]
+    loop i in 0..1200 { (^raw[i * 4] as ^u32)[0] = (i * i) as u32 }
+    loop width in [1, 2, 3, 4, 8, 12, 20][..] {
+        var small = compress_bytes(raw[..], width, Settings { }, a)
+        defer small.free()
+        assert(small.len < 4800)
+        var back = try decompress_bytes(small.slice(), 4800, a)
+        defer back.free()
+        assert((back.slice() as str) == (raw[..] as str))
+        var none = decompress_bytes(small.slice(), 4799, a) catch |e| {
+            assert(e == format.Err.TooLarge)
+            continue
+        }
+        none.free()
+        assert(false)
+    }
+}
+
+test "what cannot be read says why" {
+    let a = &testing.alloc
+    var items: [50]Thing = [thing(3); 50]
+    loop i in 0..50 { items[i] = thing(i) }
+    // No number, of a kind of its own.
+    items[7].at[1] = math.f32_from_bits(0x7FC12345)
+    var small = compress(items[..], Settings { }, a)
+    defer small.free()
+    var back = try decompress[Thing](small.slice(), 50, a)
+    assert((&back.ptr[7].at[1] as *u32).* == 0x7FC12345)
+    back.free()
+    assert(refuses[Thing](small.slice(), 49, format.Err.TooLarge))
+    assert(refuses[Thing](small.slice()[0..7], 50, format.Err.Truncated))
+    assert(refuses[Thing]("PK\x03\x04 and more", 50, format.Err.NotThis))
+    assert(refuses[Metal](small.slice(), 50, format.Err.Unsupported))
+    small.ptr[small.len / 2] = small.ptr[small.len / 2] ^ 1
+    assert(refuses[Thing](small.slice(), 50, format.Err.Mismatch))
+}
+
+test "one that was made to do harm does none" {
+    let a = &testing.alloc
+    var items: [9]Thing = [thing(3); 9]
+    loop i in 0..9 { items[i] = thing(i) }
+    var small = compress(items[..], Settings { }, a)
+    defer small.free()
+    let data = small.slice()
+    var passed = 0
+    loop at in 8..data.len {
+        loop change in [1 as u8, 128, 255, 16][..] {
+            let was = data[at]
+            data[at] = was ^ change
+            (^data.ptr[4] as ^u32)[0] = sum_of(data[8..])
+            let like = thing(2)
+            var back = decompress_like(data, like, 1000, a) catch {
+                data[at] = was
+                continue
+            }
+            // Whatever they are, they are things.
+            loop b in back.slice() { passed += if b.look == Look.Bare || b.on { 1 } else { 0 } }
+            back.free()
+            data[at] = was
+        }
+    }
+    assert(passed > 0)
+}

@@ -1,0 +1,548 @@
+//! Whether a packer is right, and what it takes: for one of one's own as for those of this kit, whose tests are made with it.
+//!
+//!     test "mine is right" {
+//!         let wrong = prove.right(&mine, prove.Promise { }, &testing.alloc)
+//!         if wrong != null { testing.outln(wrong.what) }
+//!         assert(wrong == null)
+//!     }
+//!
+//! `right` goes there and back with six kinds of data at many lengths, then gives the packer damaged data: cut short anywhere,
+//! with any byte wrong, with too little allowed. `streams` does the same a part at a time, cut in every way. `times` says for
+//! each kind of data how small it gets, and how fast. A test that reads outside of its memory is found by `strata rails
+//! --memory`.
+//!
+//! The data is made here and always the same, so what comes out can be compared from day to day.
+
+use std.io
+use std.mem
+use std.time
+use std.vec
+use kit.compress.format
+
+/// A packer with its settings: `own.compress` or one of the formats, called with whatever they are to be tried with.
+up type Whole = interface {
+    fn compress(self, data: []u8, alloc: mem.Allocator) -> vec.Vec[u8]
+    fn decompress(self, data: []u8, most: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err
+}
+
+/// The same packer a part at a time: all that `from` has, unpacked to `to` through a buffer of `piece` bytes; and `data` packed
+/// to `to`, written `piece` bytes at a time.
+up type Stream = interface {
+    fn unpack(self, from: io.Reader, to: io.Writer, piece: i64, alloc: mem.Allocator) -> void ! format.Err
+    fn pack(self, data: []u8, to: io.Writer, piece: i64, alloc: mem.Allocator) -> void ! format.Err
+}
+
+/// What a packer says of itself.
+up type Promise = {
+    /// It has a checksum, so damage never goes by without a word.
+    checked: bool = true,
+    /// It says where it ends. If not, it may be cut where one of its parts ends, or one be taken for something to pass over,
+    /// and gives what came before.
+    ends: bool = true,
+    /// What it may take at once while unpacking, beside what is allowed to come out.
+    memory: i64 = 1 << 20,
+}
+
+/// What was not right, with which data, and where: the length or the byte.
+up type Wrong = { what: str, sample: str, at: i64 = 0 }
+
+/// A `format.Many` that is one alone and begins with the last, as nobody may count on any order. `calls` says how often it was
+/// asked.
+up type Backwards = { calls: i64 = 0 }
+up fn Backwards.each(b: *Backwards, n: i64, body: fn(i64, *u8), ctx: *u8) {
+    b.calls += 1
+    loop i in 0..n { body(n - 1 - i, ctx) }
+}
+
+// ---------------------------------------------------------------------------
+// Data
+
+up type Sample = { name: str, data: []u8 }
+
+/// What the six of `samples` are called.
+up let NAMES: [6]str = ["words", "json", "code", "picture", "noise", "zeros"]
+
+type Dice = { x: u64 }
+fn Dice.next(d: *Dice, below: i64) -> i64 {
+    d.x = d.x *% 6364136223846793005 +% 1442695040888963407
+    return ((d.x >> 33) % below as u64) as i64
+}
+
+let WORDS = [
+    "the", "of", "and", "to", "a", "in", "that", "it", "is", "was",
+    "for", "on", "with", "as", "be", "at", "by", "this", "had", "not",
+    "are", "but", "from", "or", "have", "they", "which", "one", "were", "all",
+    "there", "would", "their", "what", "when", "water", "number", "between", "mountain", "window",
+    "quiet", "question", "thousand", "yellow", "machine", "remember", "another", "beginning", "language", "together",
+]
+
+fn write(b: *vec.Vec[u8], s: str) { b.extend(^s[..]) }
+fn number(b: *vec.Vec[u8], x: i64) {
+    if x < 0 { b.push(45) number(b, -x) return }
+    var d: [20]u8 = [0; 20]
+    var n = 0
+    var v = x
+    loop { d[n] = (48 + v % 10) as u8 n += 1 v /= 10 if v == 0 { break } }
+    loop n > 0 { n -= 1 b.push(d[n]) }
+}
+
+/// Six kinds of data of `size` bytes each: words, JSON, a program's code, a picture's rows, noise and zeros. They stay in
+/// `alloc`, which is best an arena of their own.
+up fn samples(size: i64, alloc: mem.Allocator) -> [6]Sample {
+    var all: [6]vec.Vec[u8] = [vec.Vec.new[u8](alloc); 6]
+    loop k in 0..6 { all[k].reserve(size + 200) }
+    var d = Dice { x: 1 }
+    loop all[0].len < size {
+        // The first words come far more often than the last.
+        let k = d.next(WORDS.len) * d.next(WORDS.len) / WORDS.len
+        write(&all[0], WORDS[k])
+        let end = d.next(14)
+        write(&all[0], if end == 0 { ".\n" } else if end == 1 { ", " } else { " " })
+    }
+    var id = 1000
+    loop all[1].len < size {
+        id += 1 + d.next(3)
+        write(&all[1], "{\"id\": ") number(&all[1], id)
+        write(&all[1], ", \"name\": \"") write(&all[1], WORDS[d.next(WORDS.len)]) number(&all[1], d.next(100))
+        write(&all[1], "\", \"at\": [") number(&all[1], d.next(2000) - 1000) write(&all[1], ".") number(&all[1], d.next(10))
+        write(&all[1], ", ") number(&all[1], d.next(50)) write(&all[1], "], \"visible\": ") write(&all[1], if d.next(5) == 0 { "false" } else { "true" })
+        write(&all[1], "},\n")
+    }
+    // Moves between registers and the stack, calls of a few functions by their distance, jumps.
+    let starts: [8]u8 = [0x48, 0x89, 0x8B, 0x0F, 0x4C, 0x83, 0x85, 0xC5]
+    loop all[2].len < size {
+        let kind = d.next(10)
+        if kind == 0 {
+            let far = (d.next(40) * 4096 - all[2].len) as u32
+            all[2].push(0xE8)
+            loop k in 0..4 { all[2].push((far >> (8 * k) as u32) as u8) }
+        } else if kind < 3 {
+            all[2].push((0x74 + d.next(2)) as u8)
+            all[2].push(d.next(90) as u8)
+        } else {
+            all[2].push(starts[d.next(8)])
+            all[2].push((0x40 + d.next(8) * 8 + d.next(6)) as u8)
+            if kind < 7 { all[2].push((d.next(24) * 8) as u8) }
+        }
+    }
+    // Rows of 256 points of 4 bytes: slopes, with a little noise, and a flat part.
+    var at = 0
+    loop all[3].len < size {
+        let x = at % 256
+        let y = at / 256
+        let flat = x > 180
+        all[3].push(if flat { 30 } else { ((x + y) / 3 + d.next(3)) as u8 })
+        all[3].push(if flat { 60 } else { (y / 2 + d.next(3)) as u8 })
+        all[3].push(if flat { 90 } else { (200 - x / 2 + d.next(2)) as u8 })
+        all[3].push(255)
+        at += 1
+    }
+    loop all[4].len < size { all[4].push(d.next(256) as u8) }
+    loop all[5].len < size { all[5].push(0) }
+    return [
+        Sample { name: NAMES[0], data: all[0].ptr[0..size] },
+        Sample { name: NAMES[1], data: all[1].ptr[0..size] },
+        Sample { name: NAMES[2], data: all[2].ptr[0..size] },
+        Sample { name: NAMES[3], data: all[3].ptr[0..size] },
+        Sample { name: NAMES[4], data: all[4].ptr[0..size] },
+        Sample { name: NAMES[5], data: all[5].ptr[0..size] },
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Whether it is right
+
+/// What costs a packer of repeats the most: over and over `plain` bytes of noise, at least one, then `len` that stood `far`
+/// back and are hardly worth it. To see that the room it writes to is large enough; it stays in `alloc`.
+up fn thankless(size: i64, plain: i64, len: i64, far: i64, alloc: mem.Allocator) -> []u8 {
+    let room = size + plain + len
+    let out = mem.alloc_bytes(alloc, room)
+    var n = 0
+    var x: u32 = 1
+    loop n < size {
+        loop _ in 0..plain {
+            x = x *% 1664525 +% 1013904223
+            out[n] = (x >> 24) as u8
+            n += 1
+        }
+        if n < far { continue }
+        loop _ in 0..len {
+            out[n] = out[n - far]
+            n += 1
+        }
+    }
+    return out[0..n]
+}
+
+/// An allocator that hands on to another, and remembers the most that was taken at once.
+up type Counted = { inner: mem.Allocator, now: i64 = 0, most: i64 = 0 }
+fn Counted.add(c: *Counted, n: i64) {
+    c.now += n
+    if c.now > c.most { c.most = c.now }
+}
+up fn Counted.alloc(c: *Counted, size: u64, align: u64) -> ?^u8 {
+    let p = c.inner.alloc(size, align)
+    if p != null { c.add(size as i64) }
+    return p
+}
+up fn Counted.resize(c: *Counted, ptr: ^u8, old_size: u64, new_size: u64, align: u64) -> bool {
+    if !c.inner.resize(ptr, old_size, new_size, align) { return false }
+    c.add(new_size as i64 - old_size as i64)
+    return true
+}
+up fn Counted.free(c: *Counted, ptr: ^u8, size: u64, align: u64) {
+    c.inner.free(ptr, size, align)
+    c.now -= size as i64
+}
+
+fn same(a: []u8, b: []u8) -> bool { return a.len == b.len && (a as str) == (b as str) }
+
+// Unpacks something damaged: whether it was refused, or came out as `was`, or as the front of it.
+type Came = | Refused(format.Err) | Right | Front | Other | Greedy
+fn try_it(p: Whole, packed: []u8, was: []u8, most: i64, memory: i64, alloc: mem.Allocator) -> Came {
+    var c = Counted { inner: alloc }
+    // At its own length and at an end of its own, so that a byte read beyond it is one that is not there.
+    let copy = mem.alloc_bytes(alloc, packed.len)
+    defer alloc.free(copy, packed.len as u64, 1)
+    mem.copy_bytes(copy, packed.ptr, packed.len)
+    var out = p.decompress(copy[0..packed.len], most, &c) catch |e| { return if c.most > 2 * most + memory { Came.Greedy } else { Came.Refused(e) } }
+    defer out.free()
+    if c.most > 2 * most + memory || out.len > most { return Came.Greedy }
+    if same(out.slice(), was) { return Came.Right }
+    return if out.len < was.len && same(out.slice(), was[0..out.len]) { Came.Front } else { Came.Other }
+}
+
+/// Goes there and back, then gives it damaged data. `null` if all is well. Takes a moment: some ten thousand pieces are
+/// unpacked.
+///
+/// With `most` allowed, unpacking may take twice that at once, as a `Vec` that grows does, and `Promise.memory`.
+up fn right(p: Whole, says: Promise, alloc: mem.Allocator) -> ?Wrong {
+    var arena = mem.Arena.new(alloc)
+    defer arena.destroy()
+    let large = samples(300000, &arena)
+    loop k, s in large[..] {
+        loop n in [0, 1, 2, 3, 4, 5, 7, 8, 15, 16, 17, 31, 33, 63, 64, 65, 127, 129, 255, 256, 257, 1000, 4097, 65535, 65536, 65537, 131072, 300000][..] {
+            let data = s.data[0..n]
+            var small = p.compress(data, alloc)
+            defer small.free()
+            match try_it(p, small.slice(), data, n, says.memory, alloc) {
+                Right => {}
+                Refused(_) => { return Wrong { what: "what it packed itself is refused", sample: NAMES[k], at: n } }
+                Other | Front => { return Wrong { what: "it does not come back the same", sample: NAMES[k], at: n } }
+                Greedy => { return Wrong { what: "it takes more memory than it may", sample: NAMES[k], at: n } }
+            }
+            var again = p.compress(data, alloc)
+            defer again.free()
+            if !same(small.slice(), again.slice()) { return Wrong { what: "the same data is packed another way the second time", sample: NAMES[k], at: n } }
+            if n > 0 {
+                match try_it(p, small.slice(), data, n - 1, says.memory, alloc) {
+                    Refused(e) => { if e != format.Err.TooLarge { return Wrong { what: "one byte too many is not called TooLarge", sample: NAMES[k], at: n } } }
+                    _ => { return Wrong { what: "it gives more than is allowed", sample: NAMES[k], at: n } }
+                }
+            }
+        }
+    }
+    loop k, s in large[..] {
+        loop n in [40, 3000][..] {
+            let data = s.data[0..n]
+            var small = p.compress(data, alloc)
+            defer small.free()
+            // All of a short one, and of a long one the front, the end and places between.
+            let step = small.len / 500 + 1
+            var at = 0
+            loop at < small.len {
+                match try_it(p, small.slice()[0..at], data, 2 * n, says.memory, alloc) {
+                    Refused(_) => {}
+                    Greedy => { return Wrong { what: "cut short, it takes more memory than it may", sample: NAMES[k], at } }
+                    Right => { if says.checked { return Wrong { what: "cut short, it is not refused", sample: NAMES[k], at } } }
+                    Front => { if says.checked && says.ends { return Wrong { what: "cut short, it is not refused", sample: NAMES[k], at } } }
+                    Other => { if says.checked { return Wrong { what: "cut short, it is not refused", sample: NAMES[k], at } } }
+                }
+                loop with in [1, 0x80, 0xFF, 0x55][..] {
+                    small.ptr[at] ^= with as u8
+                    let came = try_it(p, small.slice(), data, 2 * n, says.memory, alloc)
+                    small.ptr[at] ^= with as u8
+                    match came {
+                        Greedy => { return Wrong { what: "with a wrong byte, it takes more memory than it may", sample: NAMES[k], at } }
+                        Front => { if says.checked && says.ends { return Wrong { what: "a wrong byte goes by without a word", sample: NAMES[k], at } } }
+                        Other => { if says.checked { return Wrong { what: "a wrong byte goes by without a word", sample: NAMES[k], at } } }
+                        _ => {}
+                    }
+                }
+                at += if at < 60 || small.len - at < 60 { 1 } else { step }
+            }
+        }
+    }
+    return null
+}
+
+// ---------------------------------------------------------------------------
+// A part at a time
+
+/// Bytes in memory as an `io.Reader` that never gives more than `piece` at once.
+up type Pieces = { data: []u8, piece: i64, at: i64 = 0 }
+up fn Pieces.read_some(p: *Pieces, buf: []u8) -> i64 ! io.IoErr {
+    var n = p.data.len - p.at
+    if n > p.piece { n = p.piece }
+    if n > buf.len { n = buf.len }
+    mem.copy_bytes(buf.ptr, ^p.data.ptr[p.at], n)
+    p.at += n
+    return ok(n)
+}
+/// An `io.Writer` into memory, that takes at most `piece` at once, and nothing beyond `most` in all.
+up type Sink = { out: vec.Vec[u8], piece: i64 = 1 << 40, most: i64 = 1 << 40 }
+up fn Sink.write_some(s: *Sink, b: []u8) -> i64 {
+    var n = b.len
+    if n > s.piece { n = s.piece }
+    if n > s.most - s.out.len { n = s.most - s.out.len }
+    s.out.extend(b[0..n])
+    return n
+}
+
+/// A reader of this kit: an `io.Reader` that can say why it failed.
+up type Telling = interface {
+    fn read_some(self, buf: []u8) -> i64 ! io.IoErr
+    fn why(self) -> ?format.Err
+}
+
+/// All that `from` has to `to`, `piece` bytes at a time: what `Stream.unpack` mostly is.
+up fn pump(from: Telling, to: io.Writer, piece: i64, alloc: mem.Allocator) -> void ! format.Err {
+    let b = mem.alloc_bytes(alloc, piece)
+    defer alloc.free(b, piece as u64, 1)
+    loop {
+        let n = from.read_some(b[0..piece]) catch {
+            let why = from.why()
+            return err(if why != null { why } else { format.Err.Failed })
+        }
+        if n == 0 { return ok() }
+        if to.write_some(b[0..n]) != n { return err(format.Err.Failed) }
+    }
+}
+
+/// The other end of a wire that is waiting for an answer: once `data` is read, nothing comes, which here is a failure.
+up type Wire = { data: []u8, at: i64 = 0 }
+up fn Wire.read_some(w: *Wire, buf: []u8) -> i64 ! io.IoErr {
+    if w.at == w.data.len { return err(io.IoErr.Failed) }
+    let n = if w.data.len - w.at < buf.len { w.data.len - w.at } else { buf.len }
+    mem.copy_bytes(buf.ptr, ^w.data.ptr[w.at], n)
+    w.at += n
+    return ok(n)
+}
+/// Whether all of `data` comes out of `from` before it asks for more than there is: for one that reads from a `Wire` what a
+/// writer sent up to its `flush`.
+up fn arrives(from: Telling, data: []u8) -> bool {
+    var b: [777]u8 = [0; 777]
+    var at = 0
+    loop at < data.len {
+        let n = from.read_some(b[..]) catch { return false }
+        if n <= 0 || n > data.len - at || !same(b[0..n], data[at..at + n]) { return false }
+        at += n
+    }
+    return true
+}
+
+/// The same as `right` for a packer's streams: what it writes, in pieces of any size, is read by `p` whole, and what `p` packs
+/// is read in pieces of any size; cut short it is refused; and a writer below that fails is told of.
+up fn streams(q: Stream, p: Whole, alloc: mem.Allocator) -> ?Wrong {
+    var arena = mem.Arena.new(alloc)
+    defer arena.destroy()
+    let large = samples(200000, &arena)
+    loop k, s in large[..] {
+        loop n in [0, 1, 100, 5000, 200000][..] {
+            let data = s.data[0..n]
+            var small = p.compress(data, alloc)
+            defer small.free()
+            loop piece in [1, 7, 1000, 1 << 20][..] {
+                if piece < 7 && n > 5000 { continue }
+                var to = Sink { out: vec.Vec.new[u8](alloc), piece: piece * 3 + 1 }
+                defer to.out.free()
+                q.pack(data, &to, piece, alloc) catch { return Wrong { what: "a stream cannot be written", sample: NAMES[k], at: n } }
+                var back = p.decompress(to.out.slice(), n, alloc) catch { return Wrong { what: "what a stream wrote is refused", sample: NAMES[k], at: n } }
+                defer back.free()
+                if !same(back.slice(), data) { return Wrong { what: "what a stream wrote does not come back the same", sample: NAMES[k], at: n } }
+                var from = Pieces { data: small.slice(), piece }
+                var got = Sink { out: vec.Vec.new[u8](alloc) }
+                defer got.out.free()
+                q.unpack(&from, &got, piece * 2 + 1, alloc) catch { return Wrong { what: "a stream refuses what was packed whole", sample: NAMES[k], at: n } }
+                if !same(got.out.slice(), data) { return Wrong { what: "a stream does not read what was packed whole", sample: NAMES[k], at: n } }
+            }
+            if n != 100 { continue }
+            loop cut in 0..small.len {
+                var from = Pieces { data: small.slice()[0..cut], piece: 9 }
+                var got = Sink { out: vec.Vec.new[u8](alloc) }
+                defer got.out.free()
+                var refused = false
+                q.unpack(&from, &got, 64, alloc) catch { refused = true }
+                if refused { continue }
+                // Some formats cannot tell; then the whole of it cannot either, which `right` looks at.
+                let early = Wrong { what: "a stream that ends too early is not refused", sample: NAMES[k], at: cut }
+                var front = p.decompress(small.slice()[0..cut], n, alloc) catch { return early }
+                defer front.free()
+                if !same(front.slice(), got.out.slice()) { return early }
+            }
+            // What a stream writes may be shorter or longer than what is packed whole.
+            var whole = Sink { out: vec.Vec.new[u8](alloc) }
+            defer whole.out.free()
+            q.pack(data, &whole, 9, alloc) catch { return Wrong { what: "a stream cannot be written", sample: NAMES[k], at: n } }
+            loop most in 0..whole.out.len {
+                var full = Sink { out: vec.Vec.new[u8](alloc), most }
+                defer full.out.free()
+                var told = false
+                q.pack(data, &full, 9, alloc) catch { told = true }
+                if !told { return Wrong { what: "nobody is told that writing failed", sample: NAMES[k], at: most } }
+            }
+        }
+    }
+    return null
+}
+
+// ---------------------------------------------------------------------------
+// What it takes
+
+/// For one kind of data: how long it is, how long packed, and how many millions of its bytes are packed and unpacked in a
+/// second.
+up type Took = { sample: str, long: i64, packed: i64, packs: f64, unpacks: f64 }
+
+/// Packs and unpacks each of `some`, `rounds` times each, and gives the best times into `out`, which is as long. To be built
+/// for release.
+up fn times(p: Whole, some: []Sample, rounds: i64, alloc: mem.Allocator, out: []Took) {
+    loop i, s in some {
+        var pack = 1 << 60
+        var unpack = 1 << 60
+        var long = 0
+        loop _ in 0..rounds {
+            let a = time.now_ns()
+            var small = p.compress(s.data, alloc)
+            let b = time.now_ns()
+            var back = p.decompress(small.slice(), s.data.len, alloc) catch { panic("what it packed itself is refused") }
+            let c = time.now_ns()
+            if b - a < pack { pack = b - a }
+            if c - b < unpack { unpack = c - b }
+            long = small.len
+            back.free()
+            small.free()
+        }
+        out[i] = Took {
+            sample: s.name,
+            long: s.data.len,
+            packed: long,
+            packs: s.data.len as f64 * 1000.0 / pack as f64,
+            unpacks: s.data.len as f64 * 1000.0 / unpack as f64,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+
+test use std.testing
+test use kit.compress.base.huffman
+test use kit.compress.base.own
+test use kit.compress.base.runs
+
+// `huffman` by itself, which has no checksum.
+test type Huffman = { }
+test fn Huffman.compress(h: *Huffman, data: []u8, alloc: mem.Allocator) -> vec.Vec[u8] { return huffman.pack(data, alloc) }
+test fn Huffman.decompress(h: *Huffman, data: []u8, most: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    return huffman.unpack(data, most, alloc)
+}
+
+test "huffman is right" {
+    var h = Huffman { }
+    let wrong = right(&h, Promise { checked: false }, &testing.alloc)
+    assert(wrong == null)
+}
+
+// Runs, and copies of what came one row of 1,024 before, so that the window is used.
+test type Rows = { fault: i64 = 0 }
+test fn Rows.pack(r: *Rows, data: []u8, from: i64, out: *vec.Vec[u8]) {
+    var x = vec.Vec.new[u8](out.alloc)
+    defer x.free()
+    loop i in from..data.len { x.push(if i >= 1024 { data[i] ^ data[i - 1024] } else { data[i] }) }
+    var p = runs.pack(x.slice(), out.alloc)
+    defer p.free()
+    out.extend(p.slice())
+}
+test fn Rows.unpack(r: *Rows, packed: []u8, out: []u8, from: i64) -> void ! format.Err {
+    let n = try runs.unpack(packed, out[from..])
+    if n != packed.len { return err(format.Err.Corrupt) }
+    loop i in from..out.len { if i >= 1024 { out[i] ^= out[i - 1024] } }
+    if r.fault == 1 && out.len > 5000 { out[5000] ^= 1 }
+    return ok()
+}
+// The packer above in the frame, with a fault if one is asked for.
+test type Mine = { p: Rows, s: own.Settings, fault: i64 = 0 }
+test fn Mine.compress(m: *Mine, data: []u8, alloc: mem.Allocator) -> vec.Vec[u8] { return own.compress(&m.p, data, m.s, alloc) }
+test fn Mine.decompress(m: *Mine, data: []u8, most: i64, alloc: mem.Allocator) -> vec.Vec[u8] ! format.Err {
+    if m.fault == 2 {
+        // Takes a head at its word.
+        let p = mem.alloc_bytes(alloc, 8 << 20)
+        alloc.free(p, 8 << 20, 1)
+    }
+    if m.fault == 3 { return own.decompress(&m.p, data, m.s.name, 1 << 40, alloc) }
+    return own.decompress(&m.p, data, m.s.name, most, alloc)
+}
+test fn Mine.pack(m: *Mine, data: []u8, to: io.Writer, piece: i64, alloc: mem.Allocator) -> void ! format.Err {
+    var w = own.Writer.new(&m.p, to, m.s, alloc)
+    defer w.free()
+    var at = 0
+    loop at < data.len {
+        let n = if data.len - at < piece { data.len - at } else { piece }
+        if w.write_some(data[at..at + n]) != n { return err(format.Err.Failed) }
+        at += n
+    }
+    return w.finish()
+}
+test fn Mine.unpack(m: *Mine, from: io.Reader, to: io.Writer, piece: i64, alloc: mem.Allocator) -> void ! format.Err {
+    var r = try own.Reader.new(&m.p, from, m.s.name, own.Reading { }, alloc)
+    defer r.free()
+    return pump(&r, to, piece, alloc)
+}
+
+test "a packer of one's own is right, whole and in parts, with a window and without" {
+    loop window in [0, 1024, 1 << 16][..] {
+        var m = Mine { p: Rows { }, s: own.Settings { name: "ROWS", block: 1 << 12, window } }
+        // Without a window nothing before the block may be used.
+        if window == 0 { m.s.block = 1 << 20 }
+        let wrong = right(&m, Promise { }, &testing.alloc)
+        assert(wrong == null)
+        let cut = streams(&m, &m, &testing.alloc)
+        assert(cut == null)
+    }
+}
+
+test "each fault is found" {
+    var m = Mine { p: Rows { fault: 1 }, s: own.Settings { name: "ROWS", window: 1024 } }
+    let one = right(&m, Promise { }, &testing.alloc)
+    assert(one != null && one.what == "what it packed itself is refused" && one.at == 65535)
+    m = Mine { p: Rows { }, s: own.Settings { name: "ROWS", window: 1024 }, fault: 2 }
+    let two = right(&m, Promise { }, &testing.alloc)
+    assert(two != null && two.what == "it takes more memory than it may")
+    m.fault = 3
+    let three = right(&m, Promise { }, &testing.alloc)
+    assert(three != null && three.what == "it gives more than is allowed" && three.at == 1)
+}
+
+// All at once, one after another: what a thread pool does to the result is nothing.
+test type Turns = { count: i64 = 0 }
+test fn Turns.each(t: *Turns, n: i64, f: fn(i64, *u8), ctx: *u8) {
+    var i = n
+    loop i > 0 { i -= 1 f(i, ctx) t.count += 1 }
+}
+
+test "many threads give the same bytes" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    let some = samples(50000, &arena)
+    var p = Rows { }
+    var t = Turns { }
+    loop s in some[..] {
+        var set = own.Settings { name: "ROWS", block: 4096, window: 4096 }
+        var a = own.compress(&p, s.data, set, &testing.alloc)
+        defer a.free()
+        set.many = &t
+        var b = own.compress(&p, s.data, set, &testing.alloc)
+        defer b.free()
+        assert(same(a.slice(), b.slice()))
+    }
+    assert(t.count == 6 * 13)
+}

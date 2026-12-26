@@ -4,6 +4,7 @@ use std.bin
 use std.hash
 use std.mem
 use std.vec
+use kit.compress.deflate
 use kit.compress.zlib
 use kit.media.raster
 test use std.testing
@@ -81,12 +82,14 @@ fn encode_raw(
         scan[dst_off] = 0
         mem.copy_bytes(^scan[dst_off + 1], ^pixels[y * row_bytes], row_bytes)
     }
-    let zdata = zlib.try_wrap_stored(scan[0..scan_len], arena) catch {
+    var zdata = vec.Vec.new[u8](arena)
+    zdata.try_reserve(scan_len + scan_len / 65535 * 5 + 64) catch {
         arena.free(scan, scan_len as u64, 8)
         return err(PngErr.Allocation)
     }
+    zdata = zlib.compress_onto(zdata, scan[0..scan_len], zlib.Settings { effort: zlib.Stored }, &mem.heap)
     arena.free(scan, scan_len as u64, 8)
-    defer arena.free(zdata.ptr, zdata.len as u64, 8)
+    defer zdata.free()
 
     // The file in one block from `arena`, written in place: the signature, IHDR, the IDAT
     // chunks and IEND.
@@ -108,7 +111,7 @@ fn encode_raw(
     var pos: i64 = 0
     loop pos < zdata.len {
         let len = if zdata.len - pos > idat_max { idat_max } else { zdata.len - pos }
-        mem.copy_bytes(^out[at + 8], ^zdata[pos], len)
+        mem.copy_bytes(^out[at + 8], ^zdata.ptr[pos], len)
         at = finish_chunk(out, at, "IDAT", len)
         pos += len
     }
@@ -324,11 +327,12 @@ fn read_rows(data: []u8, alloc: mem.Allocator) -> Rows ! PngErr {
         }
         idat = joined.slice()
     }
-    var raw = zlib.decompress_exact(idat, (1 + stride) * h, alloc) catch |why| {
-        if why == zlib.ZlibErr.Allocation { return err(PngErr.Allocation) }
-        return err(PngErr.CorruptStream)
-    }
+    let size = (1 + stride) * h
+    var raw = vec.Vec.new[u8](alloc)
     errdefer raw.free()
+    raw.try_reserve(size) catch { return err(PngErr.Allocation) }
+    raw.len = zlib.decompress_into(idat, raw.ptr[0..size]) catch { return err(PngErr.CorruptStream) }
+    if raw.len != size { return err(PngErr.CorruptStream) }
 
     // Keep the filter byte between rows so reconstruction can use the
     // inflated buffer directly, including rows with no prediction.
@@ -518,8 +522,8 @@ up fn decode(data: []u8, alloc: mem.Allocator) -> raster.Raster ! PngErr {
 }
 
 /// Encode U8 or U16 pixels of 1 to 4 channels (two are grey and alpha), each row through the
-/// predictor that leaves the least, at a zlib `level` from 1 to 9.
-up fn encode(r: *raster.Raster, level: i64, alloc: mem.Allocator) -> []u8 ! PngErr {
+/// predictor that leaves the least. `effort` is one of `zlib`.
+up fn encode(r: *raster.Raster, effort: deflate.Effort, alloc: mem.Allocator) -> []u8 ! PngErr {
     if !r.valid() { return err(PngErr.InvalidPixelBuffer) }
     if r.depth != raster.Depth.U8 && r.depth != raster.Depth.U16 { return err(PngErr.UnsupportedFormat) }
     let stride = r.stride()
@@ -573,7 +577,7 @@ up fn encode(r: *raster.Raster, level: i64, alloc: mem.Allocator) -> []u8 ! PngE
         above = line
         line = t
     }
-    var body = zlib.compress(filtered[0..total], level, &mem.heap)
+    var body = zlib.compress(filtered[0..total], zlib.Settings { effort }, &mem.heap)
     defer body.free()
     let chunks = (body.len + IDAT_MAX - 1) / IDAT_MAX
     let size = 8 + 25 + body.len + chunks * 12 + 12
@@ -651,7 +655,7 @@ test "all scanline predictors, palette alpha and out-of-range indices" {
     defer arena.destroy()
     let rows: [15]u8 = [0,1,2, 1,3,2, 2,1,2, 3,2,2, 4,1,2]
     let expected: [10]u8 = [1,2, 3,5, 4,7, 4,7, 5,9]
-    let compressed = zlib.wrap_stored(rows[..], &arena)
+    let compressed = zlib.compress(rows[..], zlib.Settings { effort: zlib.Stored }, &arena)
     let empty: [40]u8 = [0; 40]
     let data = try encode_rgba(2, 5, empty[..], &arena)
     data[25] = 0
@@ -738,7 +742,7 @@ test "filtered pictures of either depth come back through the decoder" {
         loop depth in 1..3 {
             let bytes = w * h * n * depth
             var r = raster.Raster { width: w, height: h, channels: n, depth: if depth == 1 { raster.Depth.U8 } else { raster.Depth.U16 }, data: wide[0..bytes] }
-            let file = try encode(&r, 4, &arena)
+            let file = try encode(&r, zlib.Usual, &arena)
             let (info, back) = try decode_rgba(file, &arena)
             assert(info.bit_depth as i64 == depth * 8)
             // The decoder gives eight bits, the high ones of sixteen.
@@ -761,7 +765,7 @@ test "decoding keeps all sixteen bits and the channels of the file" {
         loop depth in 1..3 {
             let bytes = 37 * 23 * n * depth
             var r = raster.Raster { width: 37, height: 23, channels: n, depth: if depth == 1 { raster.Depth.U8 } else { raster.Depth.U16 }, data: wide[0..bytes] }
-            let file = try encode(&r, 6, &arena)
+            let file = try encode(&r, zlib.Usual, &arena)
             let back = try decode(file, &arena)
             assert(back.width == 37 && back.height == 23 && back.channels == n && back.depth == r.depth)
             assert(back.data as str == r.data as str)
@@ -777,7 +781,7 @@ test "the one clear colour of a file becomes alpha, at either depth" {
         if n == 2 { continue }
         loop size in 1..3 {
             var r = raster.Raster { width: 2, height: 1, channels: n, depth: if size == 1 { raster.Depth.U8 } else { raster.Depth.U16 }, data: rgb[0..2 * n * size] }
-            let file = encode(&r, 6, &arena) catch { panic("refused") }
+            let file = encode(&r, zlib.Usual, &arena) catch { panic("refused") }
             // The colour of the first pixel, right after the header.
             let made = mem.alloc_bytes(&arena, file.len + 12 + n * 2)
             mem.copy_bytes(made, file.ptr, 33)

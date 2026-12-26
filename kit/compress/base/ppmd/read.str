@@ -1,0 +1,75 @@
+//! Unpacks PPMd that has no head, a part at a time: `ppmd`, `zip` and `seven` say what they know of it, the variant, the order
+//! and how much memory, which has to be the same as when it was packed.
+//!
+//!     var f = try read.Flow.new[model.H, range.Reader](16 << 20, 6, false, alloc)
+//!     defer f.free()
+//!     loop !f.done { let n = try f.fill(&input, buf) ... }
+
+use std.mem
+use kit.compress.base.range
+use kit.compress.base.stream
+use kit.compress.base.ppmd.model
+use kit.compress.format
+
+// No byte is told by more than so many.
+let STEP: i64 = 256
+/// How large the buffer of the `stream.In` is at least.
+up let ROOM: i64 = 65536
+
+/// `Z` is the coder: `range.Reader` as 7z has it, `range.PlainReader` as all others.
+up type Flow[V: i64, Z] = {
+    k: model.Model[V],
+    z: Z,
+    begun: bool = false,
+    /// The mark at the end was read, and the input stands behind it.
+    done: bool = false,
+}
+up fn Flow.new[V: i64, Z](size: i64, order: i64, cuts: bool, alloc: mem.Allocator) -> Flow[V, Z] ! format.Err {
+    let k = model.Model.new[V](size, order, cuts, alloc)
+    if k == null { return err(format.Err.NoMemory) }
+    return ok(Flow[V, Z] { k, z: Z { } })
+}
+up fn Flow.free[V: i64, Z](f: *Flow[V, Z]) { f.k.free() }
+
+// Room to read `STEP` beyond what is there, or as many bytes.
+fn beyond(from: *stream.In) -> []u8 ! format.Err {
+    loop from.rest().len < STEP && !from.ended { try from.more() }
+    if from.rest().len < STEP {
+        try from.more()
+        mem.zero_bytes(^from.buf.ptr[from.end], if from.buf.len - from.end < STEP { from.buf.len - from.end } else { STEP })
+    }
+    return ok(from.rest())
+}
+
+/// Unpacks to `to` from the front, until it is full or the mark at the end comes, and says how many bytes that was. Whoever
+/// knows how long it is asks for no more than that.
+up fn Flow.fill[V: i64, Z](f: *Flow[V, Z], from: *stream.In, to: []u8) -> i64 ! format.Err {
+    if !f.begun {
+        let n = f.z.begins()
+        let b = try from.have(n)
+        if !f.z.begin(b.ptr) { return err(format.Err.Corrupt) }
+        from.skip(n)
+        f.begun = true
+    }
+    var n = 0
+    loop n < to.len && !f.done {
+        let b = try beyond(from)
+        f.z.at = b.ptr
+        let last = b.ptr as i64 + (if from.ended { b.len } else { b.len - STEP })
+        loop n < to.len {
+            let x = f.k.read(&f.z)
+            if x < 0 {
+                if x == model.BAD { return err(format.Err.Corrupt) }
+                f.done = true
+                break
+            }
+            to.ptr[n] = x as u8
+            n += 1
+            if f.z.at as i64 > last { break }
+        }
+        let taken = f.z.at as i64 - b.ptr as i64
+        if taken > b.len { return err(format.Err.Truncated) }
+        from.skip(taken)
+    }
+    return ok(n)
+}

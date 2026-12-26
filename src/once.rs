@@ -148,7 +148,7 @@ pub(crate) fn once(f: &mut IrFn, defs: &[usize], pure_call: &dyn Fn(FnId) -> boo
 }
 
 /// Each value that is an address at a known place in a slot.
-fn slot_addresses(f: &IrFn, defs: &[usize]) -> HashMap<VReg, (SlotId, i64)> {
+pub(crate) fn slot_addresses(f: &IrFn, defs: &[usize]) -> HashMap<VReg, (SlotId, i64)> {
     let mut at: HashMap<VReg, (SlotId, i64)> = HashMap::default();
     loop {
         let before = at.len();
@@ -179,7 +179,7 @@ fn slot_addresses(f: &IrFn, defs: &[usize]) -> HashMap<VReg, (SlotId, i64)> {
 /// The slots whose address goes anywhere but into a load, a store through it or a block copy: what is
 /// in them may be read or written by anything that touches memory. So may a named local's of a
 /// `--debug` build, which a debugger looks at.
-fn escaping_slots(f: &IrFn, defs: &[usize], at: &HashMap<VReg, (SlotId, i64)>) -> HashSet<SlotId> {
+pub(crate) fn escaping_slots(f: &IrFn, defs: &[usize], at: &HashMap<VReg, (SlotId, i64)>) -> HashSet<SlotId> {
     let mut out: HashSet<SlotId> = f.slots.iter().filter(|s| s.local.is_some()).map(|s| s.id).collect();
     for b in &f.blocks {
         for ins in &b.instrs {

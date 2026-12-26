@@ -22,7 +22,7 @@ BUILTIN = {
 for width in (8, 16, 32, 64):
     BUILTIN[f"uint{width}_t"] = f"u{width}"
     BUILTIN[f"int{width}_t"] = f"i{width}"
-KEYWORDS = set("up use extern fn type let var if else loop in match defer errdefer return break continue try catch ok err as sizeof true false null test union packed distinct align interface".split())
+KEYWORDS = set("up use extern fn type let var if else loop in match defer errdefer threadlocal return break continue try catch ok err as sizeof true false null test union packed distinct align interface".split())
 
 
 def ident(s):

@@ -1,0 +1,471 @@
+//! LZX, read only: what is in Windows' cabinets (`cab`), images (`wim`), help files and compressed programs. As small as `zstd`
+//! at its hardest, and slower to read.
+//!
+//!     var f = try lzx.Flow.new(21, alloc)                    // a window of 2 MB; whatever holds it says how large that is
+//!     defer f.free()
+//!     let bytes = try f.next(piece, 32768)                   // the next 32 KB, there until the next call
+//!     try f.image(piece, room)                               // instead: a piece of a `wim`, which stands by itself
+//!
+//! It is bare: how long each piece is, packed and not, is in the file around it.
+
+use std.mem
+use kit.compress.base.bits
+use kit.compress.base.copy
+use kit.compress.base.huffman
+use kit.compress.base.stream
+use kit.compress.format
+
+/// So much comes out of one piece, but for the last.
+up let FRAME: i64 = 32768
+
+// The codes: for bytes and repeats together, for the length of long repeats, and for the lowest three bits of a distance. The
+// most symbols there are with the largest window, and how many bits are looked up at once. A code has 16 bits at most. A table
+// for the last `n` of them takes `n + 1` symbols or more, and there are only so many: that is the room below, at the worst.
+let MOST = 656
+let LENGTHS = 249
+let WIDE = 11
+let LONG = 10
+let LOW = 7
+
+// In an entry: a byte as it is.
+let PLAIN: u32 = 1 << 15
+fn what_all() -> [656]u32 {
+    var t: [656]u32 = [0; 656]
+    loop s in 0..MOST { t[s] = if s < 256 { (s as u32) << 16 | PLAIN } else { (s as u32 - 256) << 16 } }
+    return t
+}
+let WHAT: [656]u32 = what_all()
+
+// Where the distances of each kind begin, and how many bits say which it is. The first three are the last ones again.
+type Fars = { bits: [50]u8, base: [50]u32 }
+fn fars() -> Fars {
+    var f = Fars { bits: [0; 50], base: [0; 50] }
+    var at: u32 = 0
+    loop s in 0..50 {
+        let k = if s < 4 { 0 } else if s < 36 { s / 2 - 1 } else { 17 }
+        f.bits[s] = k as u8
+        f.base[s] = at
+        at += 1 << k as u32
+    }
+    return f
+}
+let FARS: Fars = fars()
+
+type Kind = | Verbatim | Aligned | Raw
+
+// All that goes on from piece to piece.
+type State = {
+    main: [6144]u32,
+    long: [3328]u32,
+    low: [128]u32,
+    // The lengths of the codes, of which each block says only how they changed.
+    lens: [656]u8,
+    more: [256]u8,
+    last: [3]i64,
+    // The block that is under way, and how much of it is to come.
+    kind: Kind,
+    left: i64,
+    odd: bool,
+    // Whether the front was read, and what it said of how long all is to those who changed jumps; 0 if they are as they were.
+    begun: bool,
+    size: i64,
+    // How many symbols there are, and whether the length of a block takes 24 bits or 16.
+    many: i64,
+    image: bool,
+    large: bool,
+}
+fn State.reset(s: *State) {
+    mem.zero_bytes(^s.lens[0], MOST)
+    mem.zero_bytes(^s.more[0], 256)
+    s.last = [1, 1, 1]
+    s.left = 0
+    s.odd = false
+    s.begun = false
+    s.size = 0
+}
+
+// The next symbol's entry, taken away. There have to be 16 bits.
+fn look(z: *bits.Words, t: ^u32, wide: i64) -> u32 {
+    let e = t[z.look(wide as u64) as i64]
+    z.drop((e & 255) as u64)
+    if (e & huffman.LINK) == 0 { return e }
+    let e2 = t[(e >> 16) as i64 + z.look(((e >> 8) & 31) as u64) as i64]
+    z.drop((e2 & 255) as u64)
+    return e2
+}
+
+// The lengths from `from` to `to`, packed as what they are more or less than before, with a code of its own for that.
+fn lengths(z: *bits.Words, lens: ^u8, from: i64, to: i64) -> void ! format.Err {
+    var t: [640]u32 = [0; 640]
+    var own: [20]u8 = [0; 20]
+    var what: [20]u32 = [0; 20]
+    loop k in 0..20 {
+        z.fill()
+        own[k] = z.take(4) as u8
+        what[k] = (k as u32) << 16
+    }
+    if !huffman.table_high(own[..], what[..], 8, t[..]) { return err(format.Err.Corrupt) }
+    var i = from
+    loop i < to {
+        z.fill()
+        var e = look(z, ^t[0], 8)
+        if (e & huffman.OTHER) != 0 { return err(format.Err.Corrupt) }
+        var k = (e >> 16) as i64
+        var n = 1
+        var x: u8 = 0
+        if k == 17 {
+            n = 4 + z.take(4) as i64
+        } else if k == 18 {
+            n = 20 + z.take(5) as i64
+        } else {
+            if k == 19 {
+                n = 4 + z.take(1) as i64
+                e = look(z, ^t[0], 8)
+                k = (e >> 16) as i64
+                if (e & huffman.OTHER) != 0 || k > 16 { return err(format.Err.Corrupt) }
+            }
+            x = ((lens[i] as i64 + 17 - k) % 17) as u8
+        }
+        if n > to - i { return err(format.Err.Corrupt) }
+        loop j in i..i + n { lens[j] = x }
+        i += n
+        // Zeros without an end come after the end of the data.
+        if z.place(0) > z.data.len + 8 { return err(format.Err.Truncated) }
+    }
+    return ok()
+}
+// The front of a block. Gives back where the reader stands.
+fn State.block(s: *State, from: bits.Words) -> bits.Words ! format.Err {
+    var z = from
+    z.fill()
+    if !s.begun && !s.image {
+        // Two words, the higher first, if jumps were changed.
+        if z.take(1) == 1 { s.size = z.take(32) as i64 }
+        z.fill()
+    }
+    s.begun = true
+    let kind = z.take(3)
+    if s.image {
+        s.left = FRAME
+        if z.take(1) == 0 { s.left = if s.large { z.take(24) } else { z.take(16) } as i64 }
+    } else {
+        s.left = z.take(24) as i64
+    }
+    if kind < 1 || kind > 3 || s.left == 0 { return err(format.Err.Corrupt) }
+    if kind == 3 {
+        s.kind = Kind.Raw
+        s.odd = (s.left & 1) != 0
+        // At least one bit is passed over, up to the next word; then come the three distances and the bytes.
+        if (z.n & 15) == 0 { z.drop(16) }
+        let i = z.place(0)
+        if i + 12 > z.data.len { return err(format.Err.Truncated) }
+        loop k in 0..3 {
+            s.last[k] = (^z.data.ptr[i + 4 * k] as ^u32)[0] as i64
+            if s.last[k] == 0 { return err(format.Err.Corrupt) }
+        }
+        return ok(bits.Words { data: z.data, i: i + 12 })
+    }
+    s.kind = if kind == 1 { Kind.Verbatim } else { Kind.Aligned }
+    if kind == 2 {
+        var own: [8]u8 = [0; 8]
+        z.fill()
+        loop k in 0..8 { own[k] = z.take(3) as u8 }
+        var what: [8]u32 = [0; 8]
+        loop k in 0..8 { what[k] = (k as u32) << 16 }
+        if !huffman.table_high(own[..], what[..], LOW, s.low[..]) { return err(format.Err.Corrupt) }
+    }
+    try lengths(&z, ^s.lens[0], 0, 256)
+    try lengths(&z, ^s.lens[0], 256, s.many)
+    try lengths(&z, ^s.more[0], 0, LENGTHS)
+    var what: [249]u32 = [0; 249]
+    loop k in 0..LENGTHS { what[k] = (k as u32) << 16 }
+    let fine = huffman.table_high(s.lens[0..s.many], WHAT[0..s.many], WIDE, s.main[..]) && huffman.table_high(s.more[0..LENGTHS], what[..], LONG, s.long[..])
+    return if fine { ok(z) } else { err(format.Err.Corrupt) }
+}
+
+// Unpacks up to `stop`, within one block. What stands before `at` may be referred to, and as far as `there` may be written.
+fn State.run(s: *State, from: bits.Words, out: ^u8, at: i64, stop: i64, there: i64) -> bits.Words ! format.Err {
+    var z = from
+    let (main, long, low) = (^s.main[0], ^s.long[0], ^s.low[0])
+    let (fars, bases) = (^FARS.bits[0], ^FARS.base[0])
+    let aligned = s.kind == Kind.Aligned
+    let safe = there - 16
+    var (r0, r1, r2) = (s.last[0], s.last[1], s.last[2])
+    var o = at
+    loop o < stop {
+        // A symbol takes 16 bits at most.
+        if z.n < 32 { z.fill() }
+        var e = look(&z, main, WIDE)
+        if (e & PLAIN) != 0 {
+            out[o] = (e >> 16) as u8
+            o += 1
+            continue
+        }
+        if (e & huffman.OTHER) != 0 { return err(format.Err.Corrupt) }
+        var len = ((e >> 16) & 7) as i64
+        let kind = (e >> 19) as i64
+        if len == 7 {
+            e = look(&z, long, LONG)
+            if (e & huffman.OTHER) != 0 { return err(format.Err.Corrupt) }
+            len += (e >> 16) as i64
+        }
+        len += 2
+        var far = r0
+        if kind > 2 {
+            let k = fars[kind] as u64
+            far = bases[kind] as i64 - 2
+            if z.n < 32 { z.fill() }
+            if aligned && k >= 3 {
+                far += (z.take(k - 3) << 3) as i64
+                e = look(&z, low, LOW)
+                if (e & huffman.OTHER) != 0 { return err(format.Err.Corrupt) }
+                far += (e >> 16) as i64
+            } else {
+                far += z.take(k) as i64
+            }
+            r2 = r1
+            r1 = r0
+            r0 = far
+        } else if kind == 1 {
+            far = r1
+            r1 = r0
+            r0 = far
+        } else if kind == 2 {
+            far = r2
+            r2 = r0
+            r0 = far
+        }
+        if far > o || len > stop - o { return err(format.Err.Corrupt) }
+        if far >= 16 && len <= 16 && o <= safe {
+            copy.sixteen(^out[o], ^out[o - far])
+        } else if len + copy.PAST <= there - o {
+            copy.repeat(^out[o], far, len)
+        } else {
+            copy.repeat_exact(^out[o], far, len)
+        }
+        o += len
+    }
+    s.last = [r0, r1, r2]
+    return ok(z)
+}
+
+// A piece: `n` bytes to `out` from `at` on.
+fn State.piece(s: *State, data: []u8, out: ^u8, at: i64, n: i64, there: i64) -> void ! format.Err {
+    var z = bits.Words { data }
+    var o = at
+    let end = at + n
+    loop o < end {
+        if s.left == 0 { z = try s.block(z) }
+        let k = if s.left < end - o { s.left } else { end - o }
+        if s.kind == Kind.Raw {
+            if k > data.len - z.i { return err(format.Err.Truncated) }
+            mem.copy_bytes(^out[o], ^data.ptr[z.i], k)
+            z = bits.Words { data, i: z.i + k }
+        } else {
+            z = try s.run(z, out, o, o + k, there)
+            if z.place(0) > data.len { return err(format.Err.Truncated) }
+        }
+        o += k
+        s.left -= k
+        // Such bytes fill whole words.
+        if s.left == 0 && s.kind == Kind.Raw && s.odd { z.i += 1 }
+    }
+    return ok()
+}
+
+// Turns the targets of jumps back into how far they are, where `size` is what all was taken for and `at` where `b` stands.
+fn jumps(b: []u8, at: i64, size: i64) {
+    var i = 0
+    let end = b.len - 10
+    loop i < end {
+        if b[i] != 0xe8 {
+            i += 1
+            continue
+        }
+        let p = ^b.ptr[i + 1] as ^i32
+        let to = p[0] as i64
+        let here = at + i
+        if to >= -here && to < size { p[0] = (if to >= 0 { to - here } else { to + size }) as i32 }
+        i += 5
+    }
+}
+
+/// One pack on its way, 32 KB at a time.
+up type Flow = {
+    s: *State,
+    w: stream.Window,
+    // The last piece, where jumps had to be changed: later ones refer to them as they were.
+    b: []u8,
+    at: i64,
+    alloc: mem.Allocator,
+}
+
+/// For a window of `1 << bits` bytes, 15 to 21. Takes twice that and 90 KB. `Unsupported` for another.
+up fn Flow.new(bits: i64, alloc: mem.Allocator) -> Flow ! format.Err {
+    if bits < 15 || bits > 21 { return err(format.Err.Unsupported) }
+    var w = try stream.Window.new(1 << bits, FRAME + copy.PAST, alloc)
+    let p = mem.try_alloc_bytes(alloc, FRAME)
+    if p == null {
+        w.free()
+        return err(format.Err.NoMemory)
+    }
+    let s = mem.create[State](alloc)
+    s.kind = Kind.Verbatim
+    // Two for each time the window doubles, and beyond 256 KB one for each such.
+    let kinds = if bits <= 19 { 2 * bits } else if bits == 20 { 42 } else { 50 }
+    s.many = 256 + 8 * kinds
+    s.image = false
+    s.large = bits > 15
+    s.reset()
+    return ok(Flow { s, w, b: p[0..FRAME], at: 0, alloc })
+}
+up fn Flow.free(f: *Flow) {
+    f.w.free()
+    f.alloc.free(f.b.ptr, f.b.len as u64, 1)
+    mem.destroy[State](f.alloc, f.s)
+}
+/// Begins anew, as with another pack; help files do so every so often.
+up fn Flow.reset(f: *Flow) {
+    f.s.reset()
+    f.w.at = 0
+    f.w.given = 0
+    f.at = 0
+}
+
+/// Unpacks the next piece, whose bytes are `data` and nothing else, to `size` bytes: `FRAME`, or less for the last, but
+/// for help files, where that is whole too. They stay until the next call.
+up fn Flow.next(f: *Flow, data: []u8, size: i64) -> []u8 ! format.Err {
+    if size < 0 || size > FRAME { return err(format.Err.Corrupt) }
+    f.w.make_room()
+    f.s.image = false
+    let at = f.w.at
+    try f.s.piece(data, f.w.buf.ptr, at, size, f.w.buf.len)
+    f.w.at += size
+    f.w.given = f.w.at
+    let here = f.at
+    f.at += size
+    let made = f.w.buf[at..at + size]
+    // Nobody changed them beyond the first gigabyte.
+    if f.s.size == 0 || here >= 1 << 30 { return ok(made) }
+    mem.copy_bytes(f.b.ptr, made.ptr, size)
+    jumps(f.b[0..size], here, f.s.size)
+    return ok(f.b[0..size])
+}
+
+/// Unpacks a piece of a Windows image to all of `room`, at most as much as the window has. Each stands by itself.
+up fn Flow.image(f: *Flow, data: []u8, room: []u8) -> void ! format.Err {
+    f.s.reset()
+    f.s.image = true
+    try f.s.piece(data, room.ptr, 0, room.len, room.len)
+    // There it is always the same, whatever was packed.
+    jumps(room, 0, 12000000)
+    return ok()
+}
+
+// ---------------------------------------------------------------------------
+
+test use std.fmt
+test use std.testing
+test use std.vec
+
+// What the test's own has inside: a text, jumps to one place, and numbers that grow.
+test fn sample(alloc: mem.Allocator) -> vec.Vec[u8] {
+    var out = vec.Vec.new[u8](alloc)
+    loop i in 0..24 {
+        let line = fmt.format(alloc, "line {} of a text that repeats itself; ", i * 7919 % 1000)
+        out.extend(^line[..])
+        alloc.free(line.ptr, line.len as u64, 1)
+    }
+    loop i in 0..40 {
+        let to = 5000 - 9 * i
+        out.extend([0xe8 as u8, to as u8, (to >> 8) as u8, 0, 0, 0x90, 0x55, 0x48, 0x8b][..])
+    }
+    loop i in 0..100 {
+        let x = i * i * 3 + 70000
+        out.extend([x as u8, (x >> 8) as u8, (x >> 16) as u8, 0][..])
+    }
+    return out
+}
+// The same as a piece of an image, in blocks of all three kinds: by the packer of `tests/measure/windows_images.py`, which
+// 7-Zip reads.
+test let PIECE: [428]u8 = [
+    0x6b, 0x40, 0x88, 0x54, 0x02, 0x00, 0x00, 0x00, 0x05, 0x00, 0x66, 0x14, 0x00, 0x00, 0x4c, 0x40, 0xed, 0xf5, 0x68, 0x3f, 0xcf, 0xfb,
+    0xd3, 0x75, 0xba, 0xfe, 0xbf, 0xeb, 0xe6, 0x77, 0x75, 0x71, 0x12, 0xd1, 0x84, 0x44, 0x3e, 0x98, 0x8c, 0xcb, 0x99, 0x8c, 0x94, 0xf4,
+    0x8d, 0x24, 0x82, 0x26, 0x65, 0x9a, 0x69, 0x4a, 0xda, 0xb4, 0x93, 0x66, 0xa6, 0x4d, 0x34, 0xd3, 0x0a, 0x9a, 0xb4, 0x69, 0x8c, 0xca,
+    0x00, 0x00, 0x00, 0x00, 0xd1, 0x90, 0x00, 0x00, 0x3b, 0x90, 0xe4, 0x91, 0x78, 0xc8, 0xc4, 0xc4, 0x71, 0x45, 0x3b, 0x31, 0x21, 0x09,
+    0x3d, 0x31, 0xa7, 0x4e, 0xa9, 0x53, 0x9f, 0x8c, 0xc9, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x22, 0x10, 0x04, 0x19, 0x0e, 0x44,
+    0xf8, 0xf6, 0xfb, 0x0d, 0xf2, 0xf7, 0x33, 0xb1, 0x5a, 0xb4, 0x06, 0x32, 0x86, 0xd2, 0x46, 0x68, 0xad, 0x6d, 0xcc, 0x56, 0x6c, 0xde,
+    0xcd, 0x26, 0xd4, 0xa6, 0xa1, 0x56, 0x18, 0x37, 0xcd, 0xd9, 0x6a, 0xc6, 0x38, 0x24, 0xf9, 0x26, 0xa2, 0xcc, 0xd5, 0xcf, 0x9b, 0x30,
+    0x2e, 0x05, 0xe5, 0xaa, 0xba, 0x2c, 0x2a, 0xc5, 0xa4, 0xca, 0x42, 0x45, 0x4d, 0x94, 0x93, 0x32, 0x22, 0x55, 0x5d, 0x92, 0x91, 0x12,
+    0xf0, 0x67, 0x50, 0x44, 0x5f, 0x22, 0xd9, 0x82, 0x8c, 0x50, 0x45, 0x2c, 0x22, 0xd8, 0x11, 0xe8, 0x88, 0x64, 0x84, 0xaa, 0x62, 0x51,
+    0xc1, 0x26, 0x64, 0x12, 0x1f, 0xb5, 0x29, 0x32, 0x77, 0x96, 0x4a, 0x5b, 0x81, 0xc0, 0x85, 0xbd, 0xbb, 0x73, 0xf9, 0xef, 0x5f, 0x74,
+    0xea, 0xef, 0x6f, 0x04, 0xb8, 0x56, 0x8f, 0xee, 0xf3, 0x10, 0x60, 0x0f, 0xff, 0xfe, 0x80, 0xc0, 0x8f, 0xe5, 0xf5, 0x08, 0xa4, 0x89,
+    0x40, 0x83, 0xc6, 0x79, 0xfe, 0x4b, 0x47, 0x11, 0x6b, 0xa8, 0xc3, 0xa4, 0x4d, 0x90, 0x1c, 0x28, 0x35, 0x03, 0x1c, 0x2a, 0x84, 0x62,
+    0x74, 0xb0, 0x3c, 0x0e, 0x78, 0xb8, 0x14, 0x8f, 0x5e, 0xc0, 0x87, 0x4c, 0xf2, 0x90, 0x1c, 0xcd, 0x82, 0x4d, 0x91, 0x73, 0x9d, 0xde,
+    0xae, 0x33, 0x0d, 0x06, 0xe9, 0x69, 0xf8, 0x04, 0x50, 0x5a, 0x50, 0x1c, 0x05, 0x85, 0xe5, 0x11, 0x4c, 0x18, 0x3a, 0xd2, 0x42, 0x29,
+    0x99, 0xa2, 0x4e, 0xd9, 0x35, 0x18, 0x15, 0x07, 0xbf, 0x21, 0xf2, 0x54, 0x87, 0x55, 0x63, 0x7d, 0x21, 0x82, 0x93, 0x8c, 0x98, 0xd8,
+    0xa8, 0x76, 0xb0, 0x70, 0xae, 0x6d, 0x30, 0xfa, 0x6b, 0x10, 0x10, 0x5d, 0xf9, 0x43, 0xfe, 0x5e, 0x07, 0x58, 0x89, 0x85, 0x97, 0xc5,
+    0x67, 0xb5, 0x6b, 0x1d, 0xb7, 0xf0, 0xb8, 0x70, 0xba, 0x72, 0x5d, 0x90, 0xaf, 0xc8, 0x2f, 0x4e, 0xaf, 0x8e, 0x30, 0xcf, 0xb0, 0x0f,
+    0x18, 0x5d, 0xac, 0x4e, 0x66, 0x37, 0xbb, 0x23, 0xe3, 0x14, 0xe2, 0x1d, 0x79, 0xc8, 0x5e, 0x32, 0xa7, 0x6c, 0xc7, 0x0c, 0x1b, 0xaa,
+    0x9a, 0xd9, 0x67, 0xf7, 0x44, 0x9c, 0xb4, 0x7c, 0x48, 0x5f, 0xb6, 0xaf, 0xa1, 0x9b, 0xeb, 0xb7, 0xfc, 0x51, 0x7f, 0xd5, 0x8e, 0xb5,
+    0x3e, 0x36, 0xb3, 0xc5, 0xb5, 0x1d, 0x6d, 0xf6, 0x00, 0xc0,
+]
+
+
+test "a piece of an image" {
+    var want = sample(&testing.alloc)
+    defer want.free()
+    var f = try Flow.new(15, &testing.alloc)
+    defer f.free()
+    let room = mem.alloc_bytes(&testing.alloc, want.len)[0..want.len]
+    defer testing.alloc.free(room.ptr, room.len as u64, 1)
+    loop _ in 0..2 {
+        try f.image(PIECE[..], room)
+        assert((room as str) == (want.slice() as str))
+    }
+    var b = PIECE
+    loop i in 0..b.len {
+        f.image(b[0..i], room) catch { }
+        let had = b[i]
+        loop k in 0..8 {
+            b[i] = had ^ (1 << k as u32) as u8
+            f.image(b[..], room) catch { }
+        }
+        b[i] = had
+    }
+}
+
+// The front of a pack, whose first block has `n` bytes as they are: a bit, three for its kind and 24 for its length, and four
+// to fill the word; and the three last distances.
+test fn front(n: i64, out: *vec.Vec[u8]) {
+    let x = 3 << 28 | n << 4
+    out.extend([(x >> 16) as u8, (x >> 24) as u8, x as u8, (x >> 8) as u8][..])
+    out.extend([1 as u8, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0][..])
+}
+test "bytes as they are, over several pieces" {
+    var f = try Flow.new(15, &testing.alloc)
+    defer f.free()
+    var b = vec.Vec.new[u8](&testing.alloc)
+    defer b.free()
+    loop _ in 0..2 {
+        loop k in 0..5 {
+            b.clear()
+            if k == 0 { front(4 * FRAME + 5, &b) }
+            let n = if k < 4 { FRAME } else { 5 }
+            loop i in 0..n { b.push((i * i + k) as u8) }
+            let got = try f.next(b.slice(), n)
+            assert(got.len == n)
+            loop i in 0..n { assert(got[i] == (i * i + k) as u8) }
+        }
+        f.reset()
+    }
+    // One byte less than it says.
+    b.clear()
+    front(FRAME, &b)
+    loop _ in 1..FRAME { b.push(0) }
+    let made = f.next(b.slice(), FRAME) catch |e| {
+        assert(e == format.Err.Truncated)
+        return
+    }
+    assert(made.len < 0)
+}

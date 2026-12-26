@@ -4,16 +4,17 @@
 //! Findings: a value of a must-free type made in a function and dropped on some path without its
 //! release (a type is must-free when it has a `free`, `destroy` or `uninit` method taking only
 //! itself, or a `close` and none of those: what `std` and the kits name their releases); a record
-//! holding a `sync.Mutex` copied out of a place by value; a module-level `var` written in code a
-//! thread entry reaches and read elsewhere, with no atomic or lock; a `panic` or `unreachable` a
+//! holding a `sync.Mutex` copied out of a place by value; a `panic` or `unreachable` a
 //! test declared `expects panic` shows the program's code reaches on the input it gives (an error
-//! the caller could handle would serve better). Hints: an `as` that may cut an integer short, a
+//! the caller could handle would serve better). Hints: a module-level `var` written in code a thread
+//! entry reaches and read elsewhere, which is right where the thread is joined first; an `as` that may cut an integer short, a
 //! local that hides another, pointer arithmetic through integers. And per file, the surface no
 //! check reaches: integer-to-pointer casts, how many of them arithmetic, and foreign calls.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+use strata::diag::readable;
 use strata::driver::Product;
 use strata::typed_ast::{TypedBlock, TypedExpr, TypedExprKind, TypedFn, TypedLoopKind, TypedPattern, TypedProgram, TypedStmt};
 use strata::types::{FnId, StructId, Ty};
@@ -38,24 +39,6 @@ pub struct Outcome {
     pub findings: Vec<Said>,
     pub hints: Vec<Said>,
     pub surface: Vec<(String, Surface)>,
-}
-
-/// A function's name as the program writes it.
-fn readable(name: &str) -> String {
-    let mut bare = name;
-    if let Some(rest) = name.strip_prefix('m') {
-        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-        if digits > 0 && rest[digits..].starts_with('_') {
-            bare = &rest[digits + 1..];
-        }
-    }
-    if let Some(at) = bare.rfind("_mono")
-        && at + 5 < bare.len()
-        && bare[at + 5..].bytes().all(|c| c.is_ascii_digit())
-    {
-        bare = &bare[..at];
-    }
-    if bare.starts_with("__") { bare.to_string() } else { bare.replace("__", ".") }
 }
 
 fn short(path: &str) -> String {
@@ -134,7 +117,7 @@ pub fn check(file: &Path, tests: bool) -> Result<Outcome, String> {
     let own = |path: &str| {
         let p = norm(path);
         let p = p.strip_prefix("\\\\?\\").unwrap_or(&p).to_string();
-        !path.is_empty() && !lib_dirs.iter().any(|d| p.starts_with(d.as_str()))
+        !path.is_empty() && !lib_dirs.iter().any(|d| p.strip_prefix(d.as_str()).is_some_and(|rest| rest.starts_with('\\')))
     };
     let mut ctx = Ctx {
         p: &program,
@@ -244,7 +227,7 @@ fn children(e: &TypedExpr) -> Vec<&TypedExpr> {
         ArrayLit(v) => v.iter().collect(),
         ArrayRepeat { val, .. } => vec![val],
         IfExpr { cond, then_expr, else_expr } => vec![cond, then_expr, else_expr],
-        MatchExpr { scrutinee, arms } => std::iter::once(scrutinee.as_ref()).chain(arms.iter().flat_map(|a| pattern_exprs(&a.pattern).into_iter().chain([&a.body]))).collect(),
+        MatchExpr { scrutinee, arms } => std::iter::once(scrutinee.as_ref()).chain(arms.iter().flat_map(|a| pattern_exprs(&a.pattern).into_iter().chain(&a.guard).chain([&a.body]))).collect(),
         Bits { x, n, .. } => vec![x, n],
         Catch { expr, .. } => vec![expr],
         Block { value, .. } => vec![value],
@@ -286,7 +269,7 @@ fn stmt_parts(s: &TypedStmt) -> (Vec<&TypedExpr>, Vec<&TypedBlock>) {
             (e, vec![body])
         }
         TypedStmt::Match { scrutinee, arms } => {
-            (std::iter::once(scrutinee).chain(arms.iter().flat_map(|a| pattern_exprs(&a.pattern))).collect(), arms.iter().map(|a| &a.body).collect())
+            (std::iter::once(scrutinee).chain(arms.iter().flat_map(|a| pattern_exprs(&a.pattern).into_iter().chain(&a.guard))).collect(), arms.iter().map(|a| &a.body).collect())
         }
         TypedStmt::Defer(s) | TypedStmt::ErrDefer(s) => stmt_parts(s),
         TypedStmt::Return(Some(e)) => (vec![e], vec![]),
@@ -330,14 +313,55 @@ fn is_local(e: &TypedExpr, name: &str) -> bool {
     matches!(&e.kind, TypedExprKind::Local(n) if n == name)
 }
 
-/// What a statement does with the must-free local `name` of type `sid`.
+/// A must-free local: its name, its type, and the locals that hold an address kept in it.
+struct Made<'a> {
+    name: &'a str,
+    sid: StructId,
+    kept: HashSet<&'a str>,
+}
+
+/// Whether a value of type `ty` holds an address of something else. An interface does not count: what
+/// `v.alloc` gives is what `v` was made with.
+fn points(p: &TypedProgram, ty: &Ty) -> bool {
+    match ty {
+        Ty::Ptr(_) | Ty::Row(_) | Ty::Slice(_) => true,
+        Ty::Optional(t) | Ty::Array { elem: t, .. } => points(p, t),
+        Ty::Struct(sid) => p.types.structs[*sid].fields.iter().any(|f| points(p, &f.ty)),
+        _ => false,
+    }
+}
+
+impl Made<'_> {
+    /// Whether `e` is this local or something in it.
+    fn part(&self, e: &TypedExpr) -> bool {
+        is_local(e, self.name) || matches!(&e.kind, TypedExprKind::Field { base, .. } if self.part(base))
+    }
+
+    /// Whether the value of `e` is, or holds, an address kept in this local.
+    fn gives(&self, p: &TypedProgram, e: &TypedExpr) -> bool {
+        use TypedExprKind::*;
+        match &e.kind {
+            Local(n) => self.kept.contains(n.as_str()),
+            Field { base, .. } => points(p, &e.ty) && (self.part(base) || self.gives(p, base)),
+            OptWrap(x) | OptValue(x) | SlicePtr(x) | Ok(Some(x)) | Cast { expr: x, .. } | SliceExpr { base: x, .. } | Block { value: x, .. } => self.gives(p, x),
+            Binary { left, right, .. } | IfExpr { then_expr: left, else_expr: right, .. } => e.ty != Ty::Bool && (self.gives(p, left) || self.gives(p, right)),
+            MatchExpr { arms, .. } => arms.iter().any(|a| self.gives(p, &a.body)),
+            StructLit { fields, .. } | UnionLit { payloads: fields, .. } => fields.iter().any(|(_, x)| self.gives(p, x)),
+            ArrayLit(v) => v.iter().any(|x| self.gives(p, x)),
+            _ => false,
+        }
+    }
+}
+
+/// What a statement does with a must-free local.
 #[derive(Default)]
 struct Uses {
     freed: bool,
     escaped: bool,
 }
 
-fn uses_in_expr(ctx: &Ctx, e: &TypedExpr, name: &str, sid: StructId, u: &mut Uses) {
+fn uses_in_expr(ctx: &Ctx, e: &TypedExpr, m: &Made, u: &mut Uses) {
+    let (name, sid) = (m.name, m.sid);
     match &e.kind {
         TypedExprKind::Call { fn_id, args } => {
             for (i, a) in args.iter().enumerate() {
@@ -356,9 +380,21 @@ fn uses_in_expr(ctx: &Ctx, e: &TypedExpr, name: &str, sid: StructId, u: &mut Use
                     }
                     continue;
                 }
-                uses_in_expr(ctx, a, name, sid, u);
+                // Something in it is freed by itself.
+                if i == 0
+                    && let TypedExprKind::AddrOf(inner) = &a.kind
+                    && m.part(inner)
+                    && ctx.release.values().any(|r| r.contains(fn_id))
+                {
+                    u.escaped = true;
+                }
+                u.escaped |= given(ctx, a, m);
+                uses_in_expr(ctx, a, m, u);
             }
             return;
+        }
+        TypedExprKind::CallExtern { args, .. } | TypedExprKind::CallIndirect { args, .. } | TypedExprKind::InterfaceCall { args, .. } => {
+            u.escaped |= args.iter().any(|a| given(ctx, a, m));
         }
         TypedExprKind::Field { base, .. } if is_local(base, name) => return,
         TypedExprKind::AddrOf(inner) if is_local(inner, name) => {
@@ -373,78 +409,233 @@ fn uses_in_expr(ctx: &Ctx, e: &TypedExpr, name: &str, sid: StructId, u: &mut Use
         _ => {}
     }
     for c in children(e) {
-        uses_in_expr(ctx, c, name, sid, u);
+        uses_in_expr(ctx, c, m, u);
     }
     for b in expr_blocks(e) {
         for s in &b.stmts {
-            uses_in_stmt(ctx, s, name, sid, u);
+            uses_in_stmt(ctx, s, m, u);
         }
     }
 }
 
-fn uses_in_stmt(ctx: &Ctx, s: &TypedStmt, name: &str, sid: StructId, u: &mut Uses) {
+/// Whether a call given `a` may free what the local `m` keeps: it has its address. A slice is only read.
+fn given(ctx: &Ctx, a: &TypedExpr, m: &Made) -> bool {
+    !matches!(a.ty, Ty::Slice(_)) && m.gives(ctx.p, a)
+}
+
+fn uses_in_stmt(ctx: &Ctx, s: &TypedStmt, m: &Made, u: &mut Uses) {
+    // Given back or kept elsewhere by the address in it (BUG 783).
+    if let TypedStmt::Return(Some(v)) | TypedStmt::Assign { value: v, .. } = s {
+        u.escaped |= m.gives(ctx.p, v);
+    }
     let (es, bs) = stmt_parts(s);
     for e in es {
-        uses_in_expr(ctx, e, name, sid, u);
+        uses_in_expr(ctx, e, m, u);
     }
     for b in bs {
         for s in &b.stmts {
-            uses_in_stmt(ctx, s, name, sid, u);
+            uses_in_stmt(ctx, s, m, u);
         }
     }
 }
 
-/// Whether statement `s` can leave the function: a `return`, or an error passed on by `try`. With
-/// `errors_free` an `errdefer` does what is owed where an error leaves, and those do not count.
-fn leaves(s: &TypedStmt, errors_free: bool) -> bool {
-    if let TypedStmt::Return(value) = s {
-        return !(errors_free && value.as_ref().is_some_and(|v| matches!(v.kind, TypedExprKind::Err(_))));
+/// Whether nothing comes after `s`: a loop that nothing ends, a stop, or the end of the program.
+fn ends(ctx: &Ctx, s: &TypedStmt) -> bool {
+    let all = |b: &TypedBlock| b.stmts.iter().any(|s| ends(ctx, s));
+    match s {
+        TypedStmt::Panic { .. } => true,
+        TypedStmt::Loop { kind, body, .. } if matches!(**kind, TypedLoopKind::Infinite) => !broken(body, &mut Vec::new()),
+        TypedStmt::Expr(e) => exits(ctx, e),
+        TypedStmt::Block(b) => all(b),
+        TypedStmt::If { then_block, else_block: Some(other), .. } => all(then_block) && all(other),
+        TypedStmt::Match { arms, .. } => !arms.is_empty() && arms.iter().all(|a| all(&a.body)),
+        _ => false,
     }
-    if errors_free {
-        return stmt_parts(s).1.into_iter().any(|b| b.stmts.iter().any(|s| leaves(s, true)));
+}
+
+/// Whether `e` ends the program: `ExitProcess`, or a function that does nothing else, as `env.exit`.
+fn exits(ctx: &Ctx, e: &TypedExpr) -> bool {
+    match &e.kind {
+        TypedExprKind::CallExtern { extern_id, .. } => ctx.p.externs.get(*extern_id).is_some_and(|x| x.name == "ExitProcess"),
+        TypedExprKind::Call { fn_id, .. } => ctx.p.functions.iter().find(|f| f.id == *fn_id).is_some_and(|f| match &f.body.stmts[..] {
+            [TypedStmt::Expr(only)] => matches!(only.kind, TypedExprKind::CallExtern { .. }) && exits(ctx, only),
+            _ => false,
+        }),
+        _ => false,
     }
-    let mut found = false;
-    any_stmt(s, &mut |e| {
-        if matches!(e.kind, TypedExprKind::Try(_)) {
-            found = true;
+}
+
+/// Whether a `break` in `b`, the body of a loop, ends that loop or one round it. `inner` are the loops
+/// come through, by their labels.
+fn broken<'a>(b: &'a TypedBlock, inner: &mut Vec<Option<&'a str>>) -> bool {
+    b.stmts.iter().any(|s| {
+        if let TypedStmt::Break(to) = s {
+            return to.as_ref().map_or(inner.is_empty(), |l| !inner.contains(&Some(l)));
+        }
+        let (es, bs) = stmt_parts(s);
+        let mut within = Vec::new();
+        es.into_iter().for_each(|e| blocks_of(e, &mut within));
+        if within.into_iter().any(|(b, _)| broken(b, inner)) {
+            return true;
+        }
+        let label = if let TypedStmt::Loop { label, .. } = s { Some(label.as_deref()) } else { None };
+        inner.extend(label);
+        let found = bs.into_iter().any(|b| broken(b, inner));
+        if label.is_some() {
+            inner.pop();
         }
         found
-    });
-    if found {
-        return true;
+    })
+}
+
+/// Whether statement `s` can leave the block it is in, and with it what the block owns: a `return`,
+/// an error passed on by `try`, or a `break` or `continue` of a loop round the block; says what is
+/// left. With `errors_free` an `errdefer` does what is owed where an error leaves, and those do not
+/// count. `inner` are the loops of `s` come through, by their labels.
+fn leaves<'a>(s: &'a TypedStmt, errors_free: bool, inner: &mut Vec<Option<&'a str>>) -> Option<&'static str> {
+    match s {
+        TypedStmt::Return(Some(v)) if errors_free && matches!(v.kind, TypedExprKind::Err(_)) => return None,
+        TypedStmt::Return(_) => return Some("the function"),
+        TypedStmt::Break(to) | TypedStmt::Continue(to) => {
+            let stays = to.as_ref().map_or(!inner.is_empty(), |l| inner.contains(&Some(l)));
+            let what = if matches!(s, TypedStmt::Break(_)) { "the loop" } else { "the loop's round" };
+            return (!stays).then_some(what);
+        }
+        TypedStmt::Defer(_) | TypedStmt::ErrDefer(_) => return None,
+        _ => {}
     }
-    let (_, bs) = stmt_parts(s);
-    bs.into_iter().any(|b| b.stmts.iter().any(|s| leaves(s, false)))
+    let (es, bs) = stmt_parts(s);
+    for e in es {
+        if let Some(what) = expr_leaves(e, errors_free, inner) {
+            return Some(what);
+        }
+    }
+    if let TypedStmt::Loop { label, .. } = s {
+        inner.push(label.as_deref());
+    }
+    let found = bs.into_iter().flat_map(|b| &b.stmts).find_map(|s| leaves(s, errors_free, inner));
+    if matches!(s, TypedStmt::Loop { .. }) {
+        inner.pop();
+    }
+    found
+}
+
+/// [`leaves`], of an expression: a `try`, and the blocks in it, such as a `catch`'s.
+fn expr_leaves<'a>(e: &'a TypedExpr, errors_free: bool, inner: &mut Vec<Option<&'a str>>) -> Option<&'static str> {
+    if matches!(e.kind, TypedExprKind::Try(_)) && !errors_free {
+        return Some("the function");
+    }
+    let within = children(e).into_iter().find_map(|c| expr_leaves(c, errors_free, inner));
+    within.or_else(|| expr_blocks(e).into_iter().flat_map(|b| &b.stmts).find_map(|s| leaves(s, errors_free, inner)))
+}
+
+/// Every block in `e`, with the value it gives where that is written apart from its statements;
+/// not those in such a block's own statements.
+fn blocks_of<'a>(e: &'a TypedExpr, out: &mut Vec<(&'a TypedBlock, Option<&'a TypedExpr>)>) {
+    match &e.kind {
+        TypedExprKind::Block { body, value, .. } => out.push((body, Some(value))),
+        _ => out.extend(expr_blocks(e).into_iter().map(|b| (b, None))),
+    }
+    for c in children(e) {
+        blocks_of(c, out);
+    }
+}
+
+/// `body` and every block inside it, those of expressions too, each with the value it gives.
+fn every_block(body: &TypedBlock) -> Vec<(&TypedBlock, Option<&TypedExpr>)> {
+    let mut all = vec![(body, None)];
+    let mut at = 0;
+    while let Some(&(b, _)) = all.get(at) {
+        for s in &b.stmts {
+            let (es, bs) = stmt_parts(s);
+            all.extend(bs.into_iter().map(|b| (b, None)));
+            for e in es {
+                blocks_of(e, &mut all);
+            }
+        }
+        at += 1;
+    }
+    all
+}
+
+/// What a `defer` or an `errdefer` puts off; any other statement is itself.
+fn undeferred(mut s: &TypedStmt) -> &TypedStmt {
+    while let TypedStmt::Defer(put_off) | TypedStmt::ErrDefer(put_off) = s {
+        s = put_off;
+    }
+    s
 }
 
 /// Whether the call that makes a value is given an arena to make it in: `env.args(&arena)`,
 /// `fs.list_dir(dir, &a)`. What is made there is given back when the arena is, by whoever
 /// holds the arena, and owes no free of its own (BUG 359); an arena that is itself never
-/// destroyed is found as any other value is.
-fn made_in_an_arena(ctx: &Ctx, init: &TypedExpr) -> bool {
+/// destroyed is found as any other value is. `arenas` are the names an arena goes by ([`arena_names`]).
+fn made_in_an_arena(ctx: &Ctx, init: &TypedExpr, arenas: &HashSet<&str>) -> bool {
     let call = match &init.kind {
         TypedExprKind::Try(inner) | TypedExprKind::Catch { expr: inner, .. } => inner.as_ref(),
         _ => init,
     };
     let TypedExprKind::Call { args, .. } = &call.kind else { return false };
-    args.iter().any(|arg| {
-        let mut at = arg;
-        while let TypedExprKind::MakeInterface { data_ptr: inner, .. } | TypedExprKind::Cast { expr: inner, .. } | TypedExprKind::OptWrap(inner) = &at.kind {
-            at = inner.as_ref();
+    args.iter().any(|arg| is_an_arena(ctx, arg, arenas))
+}
+
+/// Whether `e` is the address of an arena, or an arena taken for an allocator.
+fn is_an_arena(ctx: &Ctx, e: &TypedExpr, arenas: &HashSet<&str>) -> bool {
+    let mut at = e;
+    while let TypedExprKind::MakeInterface { data_ptr: inner, .. } | TypedExprKind::Cast { expr: inner, .. } | TypedExprKind::OptWrap(inner) = &at.kind {
+        at = inner.as_ref();
+    }
+    matches!(&at.kind, TypedExprKind::Local(name) if arenas.contains(name.as_str()))
+        || matches!(&at.ty, Ty::Ptr(inner) if matches!(inner.as_ref(), Ty::Struct(sid) if matches!(ctx.p.types.structs[*sid].name.as_str(), "Arena" | "FixedArena")))
+}
+
+/// The locals of a function that hold an address kept in its local `name`: `let p = v.at`.
+fn kept_names<'a>(ctx: &Ctx, name: &'a str, sid: StructId, blocks: &[(&'a TypedBlock, Option<&TypedExpr>)]) -> Made<'a> {
+    let mut made = Made { name, sid, kept: HashSet::new() };
+    loop {
+        let before = made.kept.len();
+        for s in blocks.iter().flat_map(|(b, _)| &b.stmts) {
+            if let TypedStmt::Let { name, init, .. } = s
+                && made.gives(ctx.p, init)
+            {
+                made.kept.insert(name.as_str());
+            }
         }
-        matches!(&at.ty, Ty::Ptr(inner) if matches!(inner.as_ref(), Ty::Struct(sid) if matches!(ctx.p.types.structs[*sid].name.as_str(), "Arena" | "FixedArena")))
-    })
+        if made.kept.len() == before {
+            return made;
+        }
+    }
+}
+
+/// The locals of a function that are an arena under another name: `let a: mem.Allocator = &arena`.
+fn arena_names<'a>(ctx: &Ctx, blocks: &[(&'a TypedBlock, Option<&TypedExpr>)]) -> HashSet<&'a str> {
+    let mut names = HashSet::new();
+    loop {
+        let before = names.len();
+        for s in blocks.iter().flat_map(|(b, _)| &b.stmts) {
+            if let TypedStmt::Let { name, init, .. } = s
+                && is_an_arena(ctx, init, &names)
+            {
+                names.insert(name.as_str());
+            }
+        }
+        if names.len() == before {
+            return names;
+        }
+    }
 }
 
 /// Locals of must-free types made in `f` and dropped: never freed, or left by a `return` before
 /// a free that is not deferred.
 fn dropped_values(ctx: &mut Ctx, f: &TypedFn, file: &str) {
-    let mut blocks: Vec<&TypedBlock> = vec![&f.body];
-    while let Some(b) = blocks.pop() {
+    // A test that expects the program to stop frees nothing after that.
+    if ctx.p.tests.iter().any(|t| t.fn_id == f.id && t.expects.is_some()) {
+        return;
+    }
+    let blocks = every_block(&f.body);
+    let arenas = arena_names(ctx, &blocks);
+    for &(b, value) in &blocks {
         for (i, s) in b.stmts.iter().enumerate() {
-            for nb in stmt_parts(s).1 {
-                blocks.push(nb);
-            }
             let TypedStmt::Let { name, ty: Ty::Struct(sid), init, .. } = s else { continue };
             // `_` and `_name` are let go on purpose.
             if name.starts_with('_') {
@@ -459,15 +650,16 @@ fn dropped_values(ctx: &mut Ctx, f: &TypedFn, file: &str) {
             {
                 continue;
             }
-            if made_in_an_arena(ctx, init) {
+            if made_in_an_arena(ctx, init, &arenas) {
                 continue;
             }
+            let made = kept_names(ctx, name, *sid, &blocks);
             let (mut deferred, mut freed, mut escaped) = (false, false, false);
-            let mut left_at: Option<usize> = None;
+            let mut left_at: Option<(usize, &str)> = None;
             let mut errors_free = false;
             for (j, later) in b.stmts.iter().enumerate().skip(i + 1) {
                 let mut u = Uses::default();
-                uses_in_stmt(ctx, later, name, *sid, &mut u);
+                uses_in_stmt(ctx, later, &made, &mut u);
                 if u.escaped {
                     escaped = true;
                     break;
@@ -482,9 +674,19 @@ fn dropped_values(ctx: &mut Ctx, f: &TypedFn, file: &str) {
                         break;
                     }
                 }
-                if left_at.is_none() && leaves(later, errors_free) {
-                    left_at = Some(line_of(b, j));
+                if left_at.is_none() && let Some(what) = leaves(later, errors_free, &mut Vec::new()) {
+                    left_at = Some((line_of(b, j), what));
                 }
+                // Where nothing comes after, nothing is dropped (BUG 783).
+                if ends(ctx, later) {
+                    freed = true;
+                    break;
+                }
+            }
+            if let Some(value) = value {
+                let mut u = Uses::default();
+                uses_in_expr(ctx, value, &made, &mut u);
+                escaped |= u.escaped || made.gives(ctx.p, value);
             }
             if escaped || deferred {
                 continue;
@@ -493,8 +695,8 @@ fn dropped_values(ctx: &mut Ctx, f: &TypedFn, file: &str) {
             let line = line_of(b, i);
             if !freed {
                 ctx.findings.push(Said { file: file.to_string(), line, text: format!("makes `{name}`, a {ty}, and never frees it or hands it on") });
-            } else if let Some(at) = left_at {
-                ctx.findings.push(Said { file: file.to_string(), line: at, text: format!("leaves the function here with `{name}`, the {ty} made at line {line}, not yet freed; `defer` its free where it is made") });
+            } else if let Some((at, what)) = left_at {
+                ctx.findings.push(Said { file: file.to_string(), line: at, text: format!("leaves {what} here with `{name}`, the {ty} made at line {line}, not yet freed; `defer` its free where it is made") });
             }
         }
     }
@@ -566,19 +768,33 @@ fn of_a_round(init: &TypedExpr) -> bool {
     }
 }
 
+/// Hint at `name`, declared here, where a scope round this one has one of the same name.
+fn note_hidden(ctx: &mut Ctx, name: &str, file: &str, line: usize, scopes: &mut [HashSet<String>]) {
+    let (here, round) = scopes.split_last_mut().expect("a declaration is in a scope");
+    if !name.starts_with('_') && round.iter().any(|sc| sc.contains(name)) {
+        ctx.hints.push(Said { file: file.to_string(), line, text: format!("`{name}` hides a variable of the same name outside this block") });
+    }
+    here.insert(name.to_string());
+}
+
 fn walk_block(ctx: &mut Ctx, b: &TypedBlock, file: &str, outer_line: usize, scopes: &mut Vec<HashSet<String>>, sf: &mut Surface) {
     scopes.push(HashSet::new());
     for (i, s) in b.stmts.iter().enumerate() {
         let line = b.positions.get(i).map_or(outer_line, |p| p.line());
         match s {
             TypedStmt::Let { name, ty, init, .. } => {
-                if !name.starts_with('_') && !name.starts_with("__") && !of_a_round(init) && scopes[..scopes.len() - 1].iter().any(|sc| sc.contains(name)) {
-                    ctx.hints.push(Said { file: file.to_string(), line, text: format!("`{name}` hides a variable of the same name outside this block") });
+                if !of_a_round(init) {
+                    note_hidden(ctx, name, file, line, scopes);
                 }
                 if ctx.holds_lock(ty) && is_place(init) {
                     ctx.findings.push(Said { file: file.to_string(), line, text: format!("copies a {} by value, and the lock it holds with it: take its address instead", ctx.p.types.display_ty(ty)) });
                 }
                 scopes.last_mut().unwrap().insert(name.clone());
+            }
+            TypedStmt::LetPattern { pattern, .. } => {
+                for bound in pattern.bindings() {
+                    note_hidden(ctx, &bound.name, file, line, scopes);
+                }
             }
             TypedStmt::Assign { value, .. } if ctx.holds_lock(&value.ty) && is_place(value) => {
                 ctx.findings.push(Said { file: file.to_string(), line, text: format!("copies a {} by value, and the lock it holds with it: take its address instead", ctx.p.types.display_ty(&value.ty)) });
@@ -715,10 +931,9 @@ fn shared_globals(ctx: &mut Ctx, own: &dyn Fn(&str) -> bool) {
         if called.iter().any(|c| lock_fns.contains(c)) {
             continue;
         }
-        let mut blocks = vec![&f.body];
-        while let Some(b) = blocks.pop() {
+        for (b, _) in every_block(&f.body) {
             for (i, s) in b.stmts.iter().enumerate() {
-                if let TypedStmt::Assign { target, .. } = s {
+                if let TypedStmt::Assign { target, .. } = undeferred(s) {
                     let mut t = target;
                     while let TypedExprKind::Field { base, .. } | TypedExprKind::Index { base, .. } = &t.kind {
                         t = base;
@@ -727,7 +942,6 @@ fn shared_globals(ctx: &mut Ctx, own: &dyn Fn(&str) -> bool) {
                         written.entry(g).or_insert((short(&f.file), line_of(b, i), readable(&f.name)));
                     }
                 }
-                blocks.extend(stmt_parts(s).1);
             }
         }
     }
@@ -740,10 +954,11 @@ fn shared_globals(ctx: &mut Ctx, own: &dyn Fn(&str) -> bool) {
             !threaded.contains(&f.id) && any_stmt_in(&f.body, &mut |e| matches!(e.kind, TypedExprKind::Global(x) if x == g))
         });
         if read_elsewhere {
-            ctx.findings.push(Said {
+            // No finding: whether the thread has ended by then is not seen here.
+            ctx.hints.push(Said {
                 file,
                 line,
-                text: format!("writes the module-level var `{}` in {by}, which a thread runs, and other code reads it, with no atomic or lock between them", readable(&glob.name)),
+                text: format!("`{}`, a module-level var, is written here in {by}, which a thread runs, and read by other code: a race unless that waits for the thread to end, or an atomic or a lock puts one after the other", readable(&glob.name)),
             });
         }
     }
@@ -753,9 +968,16 @@ fn shared_globals(ctx: &mut Ctx, own: &dyn Fn(&str) -> bool) {
 
 fn expected_panics(ctx: &mut Ctx, own: &dyn Fn(&str) -> bool) {
     let p = ctx.p;
-    let tests: Vec<(String, FnId)> = p.tests.iter().filter(|t| t.expects.is_some()).map(|t| (t.name.clone(), t.fn_id)).collect();
+    let tests: Vec<(&String, &String, FnId)> = p.tests.iter().filter_map(|t| Some((&t.name, t.expects.as_ref()?, t.fn_id))).collect();
     let test_fns: HashSet<FnId> = p.tests.iter().map(|t| t.fn_id).collect();
-    for (name, fid) in tests {
+    for (name, expects, fid) in tests {
+        // It stops with the text the test expects, where what it says is written there: any other of the
+        // `panic`s it could come to is not the one it reaches (BUG 782).
+        let says = |s: &TypedStmt| match s {
+            TypedStmt::Panic { msg: None, text } => text.contains(expects.as_str()),
+            TypedStmt::Panic { msg: Some(TypedExpr { kind: TypedExprKind::Str(msg), .. }), text } => format!("{text}{msg}").contains(expects.as_str()),
+            _ => false,
+        };
         for g in reach(p, &[fid]) {
             if test_fns.contains(&g) {
                 continue;
@@ -764,17 +986,15 @@ fn expected_panics(ctx: &mut Ctx, own: &dyn Fn(&str) -> bool) {
             if !own(&f.file) {
                 continue;
             }
-            let mut blocks = vec![&f.body];
-            while let Some(b) = blocks.pop() {
+            for (b, _) in every_block(&f.body) {
                 for (i, s) in b.stmts.iter().enumerate() {
-                    if matches!(s, TypedStmt::Panic { .. }) {
+                    if says(undeferred(s)) {
                         ctx.findings.push(Said {
                             file: short(&f.file),
                             line: line_of(b, i),
                             text: format!("stops in {} on input the test \"{name}\" gives it: an error the caller can handle would serve it better", readable(&f.name)),
                         });
                     }
-                    blocks.extend(stmt_parts(s).1);
                 }
             }
         }

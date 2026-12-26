@@ -149,5 +149,30 @@ fn a_test_that_ends_no_line_is_told_what_it_reached() {
     let (_, _, err) = rails("no_line", src, &["--mutate", "m.str"]);
     assert!(err.contains("2 mutants: 2 noticed by the tests, 0 not noticed, 0 reached by no test"), "{err}");
     let (_, _, err) = rails("no_line_audit", src, &["--audit", "m.str"]);
-    assert!(err.contains("coverage: m.str: every statement reached"), "{err}");
+    assert!(err.contains("coverage: m.str: every line of code reached"), "{err}");
+}
+
+/// BUG 726: a generic function no test uses is not compiled, so nothing in it was changed, and nothing said so.
+#[test]
+fn a_generic_function_no_test_uses_is_named() {
+    let source = "fn most[T](a: T, b: T) -> T {\n    if a > b { return a }\n    return b\n}\n\nfn less(n: i64) -> i64 {\n    return n - 1\n}\n\ntest \"less\" {\n    assert(less(3) == 2)\n}\n";
+    let (_, _, err) = rails("unused", source, &["--mutate", "m.str"]);
+    assert!(err.contains("rails mutate: used by no test, and not changed: most (line 1)\n") && err.contains("2 mutants: 2 noticed"), "{err}");
+    let (_, out, _) = rails("unused_json", source, &["--mutate", "--json", "m.str"]);
+    assert!(out.contains("\"unused\":[\"most (line 1)\"]"), "{out}");
+}
+
+/// BUG 724: what a test reached was told only once it had run to its end, so `--audit` called the lines
+/// of one that expects a panic, crashes or skips itself reached by no test; and `--mutate` left out
+/// every test that expects the program to stop.
+#[test]
+fn a_test_that_stops_the_program_reaches_what_it_ran() {
+    let source = "use std.testing\n\nfn twice(n: i64) -> i64 {\n    let m = n * 2\n    assert(m < 8)\n    return m\n}\n\nfn down(n: i64) -> i64 {\n    if n == 0 {\n        return 0\n    }\n    return down(n - 1) + n\n}\n\nfn five(n: i64) -> i64 {\n    return n + 5\n}\n\nfn nothing() -> i64 {\n    return 0\n}\n\nfn main() {}\n\ntest \"stops\" expects panic(\"m < 8\") {\n    let _ = twice(4)\n}\n\ntest \"too deep\" expects panic(\"ran out of stack\") {\n    let _ = down(100000000)\n}\n\ntest \"skips\" {\n    let _ = five(1)\n    testing.skip(\"no\")\n}\n\ntest \"fine\" {\n    assert(twice(3) == 6)\n}\n";
+    let (_, _, err) = rails("stops_audit", source, &["--audit", "m.str"]);
+    assert!(err.contains("coverage: m.str: 6 of 8 lines of code reached (75%); not reached: lines 11, 21"), "{err}");
+    let (_, _, err) = rails("stops", source, &["--mutate", "m.str"]);
+    // `twice(3)` is 5 with a `+`, and `twice(4)` 6, which stops nothing.
+    assert!(!err.contains("m.str:4"), "{err}");
+    assert!(err.contains("rails mutate: not noticed: m.str:13, in down: `1` became `2`; the test reaching it passed: too deep"), "{err}");
+    assert!(err.contains("rails mutate: reached by no test: m.str:21, in nothing: `0` became `1`"), "{err}");
 }

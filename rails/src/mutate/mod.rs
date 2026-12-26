@@ -8,16 +8,15 @@
 //! it, with a time limit a few times theirs. A mutant they all pass is one no test noticed: its file,
 //! line and change are reported.
 
-use std::collections::{HashMap, HashSet};
-use std::io::{Read, Write};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use strata::ast::BinaryOp;
-use strata::driver::{BuildRequest, ExtraPass, Product};
-use strata::ir::{Instr, IrGlobal, IrProgram, IrTy, MemSize, Terminator, VReg};
+use strata::driver::{BuildRequest, ExtraPass, Product, TestInfo};
+use strata::ir::{Instr, IrGlobal, IrProgram, IrTy, MemSize, Terminator, VReg, is_stds};
 
 /// One place in the tested code changed one way.
 #[derive(Debug, Clone, PartialEq)]
@@ -87,6 +86,32 @@ pub(crate) fn norm(p: &str) -> String {
     p.strip_prefix("\\\\?\\").map(str::to_string).unwrap_or(p)
 }
 
+/// The functions of the module in `file` that do something, with the lines each may have code on: from its
+/// own to the next declaration's. None when it cannot be read.
+pub(crate) fn functions(file: &str) -> Option<Vec<(String, std::ops::RangeInclusive<u32>)>> {
+    let text = strata::locate::read_text(Path::new(file)).ok()?;
+    let tokens = strata::lexer::Lexer::new(&text, 0, file).tokenize().ok()?;
+    let items = strata::parser::Parser::new(tokens, file).parse_module().ok()?.items;
+    let mut starts: Vec<u32> = items.iter().map(|i| i.span.line() as u32).collect();
+    starts.sort_unstable();
+    let of = |i: &strata::ast::Item| match &i.kind {
+        strata::ast::ItemKind::FnDef { name, body, .. } if !body.stmts.is_empty() => {
+            let line = i.span.line() as u32;
+            let next = starts.iter().find(|l| **l > line).map_or(u32::MAX, |l| l - 1);
+            Some((name.clone(), line..=next))
+        }
+        _ => None,
+    };
+    Some(items.iter().filter_map(of).collect())
+}
+
+/// The functions of the module in `file` with no code on any of `lines`, those the test program has code
+/// of: a generic one that no test uses is not compiled.
+pub(crate) fn unused(file: &str, lines: &BTreeSet<u32>) -> Vec<String> {
+    let all = functions(file).unwrap_or_default();
+    all.iter().filter(|(_, at)| lines.range(at.clone()).next().is_none()).map(|(name, at)| format!("{name} (line {})", at.start())).collect()
+}
+
 /// The module number in a function's name (`m3_parse` is 3), if it has one.
 fn module_of(name: &str) -> Option<u32> {
     let rest = name.strip_prefix('m')?;
@@ -153,7 +178,12 @@ struct Globals {
 /// set one of those values (the multiplication check chooses its answer so).
 fn check_code(f: &strata::ir::IrFn, stops: &HashSet<usize>) -> (HashSet<VReg>, HashSet<usize>) {
     let index: HashMap<usize, usize> = f.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
-    let starts_statement = |id: usize| index.get(&id).is_some_and(|&i| matches!(f.blocks[i].instrs.first(), Some(Instr::Pos { .. })));
+    let place = |ins: &Instr| if let Instr::Pos { file, line, col, .. } = ins { Some((*file, *line, *col)) } else { None };
+    // Every block says where its code is written; one written elsewhere than the branch is another statement's.
+    let starts_statement = |id: usize, branch: &strata::ir::BasicBlock| {
+        let first = index.get(&id).and_then(|&i| f.blocks[i].instrs.first()).and_then(place);
+        first.is_some() && first != branch.instrs.iter().rev().find_map(place)
+    };
     let mut values: HashSet<VReg> = HashSet::new();
     let mut branches: HashSet<usize> = HashSet::new();
     for b in &f.blocks {
@@ -189,7 +219,7 @@ fn check_code(f: &strata::ir::IrFn, stops: &HashSet<usize>) -> (HashSet<VReg>, H
             let mut todo = vec![then_bb, else_bb];
             let mut sets = false;
             while let Some(id) = todo.pop() {
-                if !seen.insert(id) || seen.len() > 16 || starts_statement(id) {
+                if !seen.insert(id) || seen.len() > 16 || starts_statement(id, b) {
                     continue;
                 }
                 let Some(&i) = index.get(&id) else { continue };
@@ -341,8 +371,7 @@ fn compiler_arith(f: &strata::ir::IrFn) -> HashSet<VReg> {
 }
 
 /// Where each block of `f` starts, as the last statement said before it: by the blocks every way to
-/// it goes through, and not by the order they are kept in. A condition of several tests is several
-/// blocks, and only the first says its line.
+/// it goes through, and not by the order they are kept in.
 fn starts(f: &strata::ir::IrFn) -> Vec<(u32, u32)> {
     let above = strata::opt::immediate_dominators(f);
     let last = |b: usize| f.blocks[b].instrs.iter().rev().find_map(|i| if let Instr::Pos { file, line, .. } = i { Some((*file, *line)) } else { None });
@@ -362,7 +391,10 @@ fn joins(f: &strata::ir::IrFn, b: usize) -> Option<(&'static str, &'static str)>
         Instr::SlotAddr { dst, slot } if *dst == kept => Some(*slot),
         _ => None,
     })?;
-    let read_at = |id: usize| matches!(f.blocks[id].instrs.get(..2), Some([Instr::SlotAddr { dst, slot: s }, Instr::Load { addr, .. }]) if *s == slot && addr == dst);
+    let read_at = |id: usize| {
+        let mut code = f.blocks[id].instrs.iter().filter(|i| !i.is_mark());
+        matches!((code.next(), code.next()), (Some(Instr::SlotAddr { dst, slot: s }), Some(Instr::Load { addr, .. })) if *s == slot && addr == dst)
+    };
     if read_at(then_bb) {
         Some(("||", "&&"))
     } else if read_at(else_bb) {
@@ -373,16 +405,17 @@ fn joins(f: &strata::ir::IrFn, b: usize) -> Option<(&'static str, &'static str)>
 }
 
 /// Put the mutation points into `ir`: every mutable operation and condition of `tested`'s own code
-/// (not its tests', `std`'s or the kits'), recorded in `points`. The program sets up the table
-/// each point marks when it starts.
-pub fn pass(ir: &mut IrProgram, tested: &str, points: &Mutex<Vec<Point>>) {
-    let find = |suffix: &str| ir.globals.iter().position(|g| g.name.ends_with(suffix));
-    let Some(count) = find("_reached_count") else { return };
+/// (not its tests', `std`'s or the kits'), recorded in `points`, and in `lines` where it has code. The
+/// program sets up the table each point marks when it starts.
+pub fn pass(ir: &mut IrProgram, tested: &str, points: &Mutex<Vec<Point>>, lines: &Mutex<BTreeSet<u32>>) {
+    let Some(count) = ir.globals.iter().position(|g| is_stds(&ir.module_files, &g.name, "testrun", "reached_count")) else { return };
     let prefix = ir.globals[count].name.trim_end_matches("reached_count").to_string();
     let (Some(mutant), Some(reached)) = (ir.globals.iter().position(|g| g.name == format!("{prefix}mutant")), ir.globals.iter().position(|g| g.name == format!("{prefix}reached"))) else {
         return;
     };
     let Some(file_id) = ir.files.iter().position(|f| norm(f) == norm(tested)) else { return };
+    let line_of = |i: &Instr| if let Instr::Pos { file, line, .. } = i { (*file as usize == file_id).then_some(*line) } else { None };
+    *lines.lock().unwrap() = ir.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.instrs).filter_map(line_of).collect();
     // An operation is changed only where its line shows it: the address arithmetic, slice lengths
     // and loop steps the compiler makes for `a[i]`, `a[lo..hi]` or `loop i in 0..n` are its own,
     // and a change to them is not one a person could see in the source.
@@ -424,7 +457,7 @@ pub fn pass(ir: &mut IrProgram, tested: &str, points: &Mutex<Vec<Point>>) {
         let programs = read_by_the_program(f, &checking);
         // The mutant of each arithmetic operation changed, by its result.
         let mut mutant_of: HashMap<VReg, i64> = HashMap::new();
-        let name = strata_name(&f.name);
+        let name = strata::diag::readable(&f.name);
         let mut nth: HashMap<(u32, String), u32> = HashMap::new();
         let starts = starts(f);
         let joined: Vec<_> = (0..f.blocks.len()).map(|b| joins(f, b)).collect();
@@ -545,21 +578,34 @@ pub fn pass(ir: &mut IrProgram, tested: &str, points: &Mutex<Vec<Point>>) {
         let b0 = &mut f.blocks[0].instrs;
         b0.splice(0..0, start);
     }
+    report_before_the_end(ir, &prefix);
     *points.lock().unwrap() = found;
 }
 
-/// A function's name as the program writes it: no module number, a method's type and name
-/// joined by a dot, and a generic function's instance named as the function (`SlotMap.insert`).
-fn strata_name(name: &str) -> String {
-    let bare = match module_of(name) {
-        Some(m) => &name[format!("m{m}_").len()..],
-        None => name,
-    };
-    let bare = match bare.rfind("_mono") {
-        Some(at) if at + 5 < bare.len() && bare[at + 5..].bytes().all(|c| c.is_ascii_digit()) => &bare[..at],
-        _ => bare,
-    };
-    bare.replace("__", ".")
+/// Have the program tell the runner what a test reached before it ends in the middle of one, as a test
+/// that skips itself or expects the program to stop does: `std.testrun`, whose globals start with
+/// `prefix`, tells it after a test that runs to its end. It ends in `ExitProcess`, or with a fault that
+/// Windows ends it for once `std.trace`'s `crashed` has said so.
+pub(crate) fn report_before_the_end(ir: &mut IrProgram, prefix: &str) {
+    let named = |name: &str| ir.externs.iter().find(|e| e.name == name).map(|e| e.id);
+    let report = ir.functions.iter().find(|f| f.name.strip_prefix(prefix) == Some("report_reached")).map(|f| f.id);
+    let (Some(report), Some(handle)) = (report, named("GetStdHandle")) else { return };
+    let ends: HashSet<usize> = ir.externs.iter().filter(|e| e.name == "ExitProcess").map(|e| e.id).collect();
+    for f in &mut ir.functions {
+        let crashed = Some(f.id) == ir.crashed;
+        for b in &mut f.blocks {
+            let ends_here = b.instrs.iter().position(|i| matches!(i, Instr::CallExtern { extern_id, .. } if ends.contains(extern_id)));
+            let Some(at) = ends_here.or_else(|| (crashed && matches!(b.term, Terminator::Ret(_))).then_some(b.instrs.len())) else { continue };
+            let mut e = Emit { vregs: &mut f.vreg_types, out: Vec::new() };
+            // STD_OUTPUT_HANDLE.
+            let which = e.int(-11);
+            let out = e.reg();
+            e.out.push(Instr::CallExtern { dst: Some(out), extern_id: handle, args: vec![(which, IrTy::I64)], ret_ty: Some(IrTy::I64) });
+            e.out.push(Instr::Call { dst: None, fn_id: report, args: vec![(out, IrTy::I64)], ret_ty: None });
+            let told = e.out;
+            b.instrs.splice(at..at, told);
+        }
+    }
 }
 
 /// The mutant number of `p`, its point added if it is new. The instances of one generic function
@@ -587,17 +633,17 @@ pub(crate) struct Result1 {
     pub(crate) reached: Vec<u64>,
 }
 
-/// Run `tests` of the program at `exe` through the runner's protocol, as mutant `mutant`, each
-/// process given at most `limit`: each test's result, those that were not run when time ran out
-/// counted as not passed.
-pub(crate) fn run_tests(exe: &Path, files: &str, root: &Path, temp: &Path, tests: &[usize], isolated: &[bool], mutant: u64, limit: Duration) -> HashMap<usize, Result1> {
+/// Run `tests`, numbers of `all`, of the program at `exe` through the runner's protocol, as mutant `mutant`, all
+/// of them given at most `limit`, and each process as much work as `work`: each test's result, those that were not run when time ran out
+/// counted as not passed. An error where the program cannot be started.
+pub(crate) fn run_tests(exe: &Path, files: &str, root: &Path, temp: &Path, tests: &[usize], all: &[TestInfo], mutant: u64, limit: Duration, work: Duration) -> Result<HashMap<usize, Result1>, String> {
     let mut results: HashMap<usize, Result1> = HashMap::new();
     let mut queue: Vec<usize> = tests.to_vec();
     let started = Instant::now();
     while !queue.is_empty() {
         // An isolated test in a process of its own; the others together.
-        let batch: Vec<usize> = if isolated[queue[0]] { vec![queue.remove(0)] } else {
-            let (b, rest): (Vec<usize>, Vec<usize>) = queue.iter().partition(|t| !isolated[**t]);
+        let batch: Vec<usize> = if all[queue[0]].isolated { vec![queue.remove(0)] } else {
+            let (b, rest): (Vec<usize>, Vec<usize>) = queue.iter().partition(|t| !all[**t].isolated);
             queue = rest;
             b
         };
@@ -615,44 +661,18 @@ pub(crate) fn run_tests(exe: &Path, files: &str, root: &Path, temp: &Path, tests
             .env(strata::project::files::TOLD, files)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         if mutant != 0 {
             cmd.env("STRATA_TEST_MUTANT", mutant.to_string());
         }
-        let Ok(mut child) = cmd.spawn() else {
-            for t in &batch {
-                results.entry(*t).or_default();
-            }
-            continue;
-        };
+        let child = crate::started::start(&mut cmd)?;
         let input: String = batch.iter().map(|t| format!("{t}\n")).collect();
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(input.as_bytes());
-        }
-        let mut stdout = child.stdout.take().unwrap();
-        let reader = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = stdout.read_to_end(&mut buf);
-            buf
-        });
-        let t0 = Instant::now();
-        loop {
-            if let Ok(Some(_)) = child.try_wait() {
-                break;
-            }
-            if t0.elapsed() > left {
-                let _ = child.kill();
-                let _ = child.wait();
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        let out = reader.join().unwrap_or_default();
-        let total = t0.elapsed();
+        let ended = crate::started::follow(child, Some(input), true, (left, work), std::io::sink(), std::io::sink());
         // The marks: `T+i` a start, `Ri,j` the points it reached, `T=i` a pass, `S` and why a skip.
         let mut current: Option<usize> = None;
         let mut ran: Vec<usize> = Vec::new();
-        for line in out.split(|b| *b == b'\n') {
+        let mut errored = false;
+        for line in ended.out.split(|b| *b == b'\n') {
             // After whatever the test wrote and did not end the line of.
             let Some(at) = line.iter().rposition(|b| *b == 2) else { continue };
             let text = String::from_utf8_lossy(&line[at + 1..]);
@@ -661,7 +681,10 @@ pub(crate) fn run_tests(exe: &Path, files: &str, root: &Path, temp: &Path, tests
                 ran.push(n);
                 results.entry(n).or_default();
             } else if let Some(n) = text.strip_prefix("T=").and_then(|n| n.trim().parse::<usize>().ok()) {
-                results.entry(n).or_default().passed = true;
+                // One that expects the program to stop does not pass by running to its end.
+                results.entry(n).or_default().passed = all[n].expects.is_none();
+            } else if text.trim() == "T!" {
+                errored = true;
             } else if text.starts_with('S')
                 && let Some(t) = current
             {
@@ -673,16 +696,25 @@ pub(crate) fn run_tests(exe: &Path, files: &str, root: &Path, temp: &Path, tests
                 r.reached.extend(list.split(',').filter_map(|p| p.trim().parse::<u64>().ok()));
             }
         }
+        // A test that expects the program to stop runs alone, and passes when that is how it ended.
+        if let [t] = batch[..]
+            && let Some(says) = &all[t].expects
+            && let Some(r) = results.get_mut(&t)
+        {
+            let said = |by: &[u8]| String::from_utf8_lossy(by).contains(says.as_str());
+            let to_its_end = ended.out.split(|b| *b == b'\n').any(|l| l.ends_with(b"\x02T."));
+            r.passed = ended.code.is_some() && !to_its_end && !errored && !r.skipped && (said(&ended.err) || said(&ended.out));
+        }
         // Each test's share of the process's time.
         for t in &ran {
             if let Some(r) = results.get_mut(t) {
-                r.time = total / ran.len().max(1) as u32;
+                r.time = ended.time / ran.len().max(1) as u32;
             }
         }
         // A test the process never reached (it stopped, or ran out of time) goes again, alone.
         for t in &batch {
             if !ran.contains(t) {
-                if t0.elapsed() > left {
+                if ended.code.is_none() {
                     results.entry(*t).or_default();
                 } else {
                     queue.push(*t);
@@ -697,7 +729,7 @@ pub(crate) fn run_tests(exe: &Path, files: &str, root: &Path, temp: &Path, tests
             queue.retain(|t| !batch.contains(t));
         }
     }
-    results
+    Ok(results)
 }
 
 /// The outcome of mutation testing a file.
@@ -708,6 +740,8 @@ pub struct Outcome {
     pub noticed: usize,
     /// Mutants every test that reaches them passes: the change went unnoticed.
     pub survived: Vec<(Point, Vec<String>)>,
+    /// The tested file's functions that no test uses, each with its line: nothing of them was compiled, or changed.
+    pub unused: Vec<String>,
     /// Tests that fail as the file is written, left out.
     pub failing: Vec<String>,
 }
@@ -717,19 +751,17 @@ pub struct Outcome {
 pub fn run(file: &Path, only: Option<&str>) -> Result<Outcome, String> {
     let tested = strata::locate::identity(file).map_err(|e| format!("{}: {e}", file.display()))?.display().to_string();
     let points = Arc::new(Mutex::new(Vec::new()));
-    let (p2, t2) = (Arc::clone(&points), tested.clone());
+    let lines = Arc::new(Mutex::new(BTreeSet::new()));
+    let (p2, t2, l2) = (Arc::clone(&points), tested.clone(), Arc::clone(&lines));
     // A `--debug` build: its IR keeps where each statement is, which the pass needs to find the
     // tested file's code and name each change's line.
     let request = BuildRequest {
-        extra_pass: Some(ExtraPass { name: "rails mutate".to_string(), run: Arc::new(move |ir: &mut IrProgram| pass(ir, &t2, &p2)) }),
+        extra_pass: Some(ExtraPass { name: "rails mutate".to_string(), run: Arc::new(move |ir: &mut IrProgram| pass(ir, &t2, &p2, &l2)) }),
         ..crate::request_for(file, Product::Tests)?
     };
     let built = strata::driver::build(&request).map_err(|d| d.to_string())?;
-    let bytes = built.bytes().ok_or("the test program was not made")?.to_vec();
-    let temp: PathBuf = std::env::temp_dir().join(format!("strata_rails_mutate_{}", std::process::id()));
-    std::fs::create_dir_all(&temp).map_err(|e| e.to_string())?;
-    let exe = temp.join("mutants.exe");
-    std::fs::write(&exe, &bytes).map_err(|e| e.to_string())?;
+    let temp = crate::started::Folder::new("mutate")?;
+    let exe = temp.write("mutants.exe", built.bytes().ok_or("the test program was not made")?)?;
     let read: Vec<PathBuf> = built.inputs.files.iter().map(|f| f.0.clone()).collect();
     let files = strata::project::files::told(&exe, &request, &read)?;
     let here = std::env::current_dir().unwrap_or_default();
@@ -737,10 +769,9 @@ pub fn run(file: &Path, only: Option<&str>) -> Result<Outcome, String> {
     let root = strata::project::Project::find(&folder).ok().flatten().map(|p| p.root).unwrap_or(here);
     let points = points.lock().unwrap().clone();
     let tests = &built.tests;
-    // The tests that do not expect the program to stop, and match the name asked for.
-    let chosen: Vec<usize> = (0..tests.len()).filter(|i| tests[*i].expects.is_none() && only.is_none_or(|w| tests[*i].name.contains(w))).collect();
-    let isolated: Vec<bool> = tests.iter().map(|t| t.isolated).collect();
-    let first = run_tests(&exe, &files, &root, &temp, &chosen, &isolated, 0, Duration::from_secs(600));
+    // The tests that match the name asked for.
+    let chosen: Vec<usize> = (0..tests.len()).filter(|i| only.is_none_or(|w| tests[*i].name.contains(w))).collect();
+    let first = run_tests(&exe, &files, &root, temp.path(), &chosen, tests, 0, Duration::from_secs(600), Duration::MAX)?;
     // A test that skips itself here says nothing of any mutant.
     let chosen: Vec<usize> = chosen.into_iter().filter(|t| !first.get(t).is_some_and(|r| r.skipped)).collect();
     let failing: Vec<usize> = chosen.iter().copied().filter(|t| !first.get(t).is_some_and(|r| r.passed)).collect();
@@ -750,6 +781,7 @@ pub fn run(file: &Path, only: Option<&str>) -> Result<Outcome, String> {
         unreached: Vec::new(),
         noticed: 0,
         survived: Vec::new(),
+        unused: unused(&tested, &lines.lock().unwrap()),
         failing: failing.iter().map(|t| tests[*t].name.clone()).collect(),
     };
     for (p, point) in points.iter().enumerate() {
@@ -758,17 +790,17 @@ pub fn run(file: &Path, only: Option<&str>) -> Result<Outcome, String> {
             outcome.unreached.push(point.clone());
             continue;
         }
-        // A few times their own time, and never less than a second.
+        // A few times their own time, and never less than a second, of work: a computer busy with something
+        // else has a change take longer that no test notices. One that only waits is given more by the clock.
         let normal: Duration = reaching.iter().map(|t| first[t].time).sum();
         let limit = (normal * 5).max(Duration::from_secs(1));
-        let res = run_tests(&exe, &files, &root, &temp, &reaching, &isolated, p as u64 + 1, limit);
+        let res = run_tests(&exe, &files, &root, temp.path(), &reaching, tests, p as u64 + 1, limit * 10, limit)?;
         if reaching.iter().all(|t| res.get(t).is_some_and(|r| r.passed)) {
             outcome.survived.push((point.clone(), reaching.iter().map(|t| tests[*t].name.clone()).collect()));
         } else {
             outcome.noticed += 1;
         }
     }
-    let _ = std::fs::remove_dir_all(&temp);
     Ok(outcome)
 }
 
@@ -776,11 +808,11 @@ pub fn run(file: &Path, only: Option<&str>) -> Result<Outcome, String> {
 mod tests {
     #[test]
     fn a_function_is_named_as_the_program_writes_it() {
-        assert_eq!(super::strata_name("m3_SlotMap__insert_mono257"), "SlotMap.insert");
-        assert_eq!(super::strata_name("m3_live_mono269"), "live");
-        assert_eq!(super::strata_name("m12_Handle__eq"), "Handle.eq");
-        assert_eq!(super::strata_name("m2_mono_count"), "mono_count");
-        assert_eq!(super::strata_name("main"), "main");
+        assert_eq!(strata::diag::readable("m3_SlotMap__insert_mono257"), "SlotMap.insert");
+        assert_eq!(strata::diag::readable("m3_live_mono269"), "live");
+        assert_eq!(strata::diag::readable("m12_Handle__eq"), "Handle.eq");
+        assert_eq!(strata::diag::readable("m2_mono_count"), "mono_count");
+        assert_eq!(strata::diag::readable("main"), "main");
     }
 
     #[test]
@@ -796,6 +828,17 @@ mod tests {
 
     use super::*;
 
+    /// BUG 750: it was a test not passed, and so a change that the tests notice.
+    #[test]
+    fn a_program_that_does_not_start_is_no_result() {
+        let gone = std::env::temp_dir().join(format!("strata_rails_gone_{}", std::process::id())).join("mutants.exe");
+        let one = [TestInfo { name: "one".to_string(), isolated: false, expects: None, bench: false }];
+        let here = Path::new(".");
+        let second = Duration::from_secs(1);
+        let err = run_tests(&gone, "", here, here, &[0], &one, 1, second, second).expect_err("there is no such program");
+        assert!(err.contains("could not start ") && err.contains("mutants.exe"), "{err}");
+    }
+
     #[test]
     fn each_operation_has_its_one_change() {
         assert_eq!(changed(BinaryOp::Lt), Some(BinaryOp::Le));
@@ -803,6 +846,6 @@ mod tests {
         assert_eq!(changed(BinaryOp::Div), None);
         assert_eq!(module_of("m12_parse"), Some(12));
         assert_eq!(module_of("main"), None);
-        assert_eq!(strata_name("m3_Vec__push"), "Vec.push");
+        assert_eq!(strata::diag::readable("m3_Vec__push"), "Vec.push");
     }
 }

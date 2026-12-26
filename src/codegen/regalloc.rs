@@ -183,7 +183,7 @@ pub(super) fn works_in(ins: &Instr, made: &[Made], framed: bool) -> Works {
         Instr::WideMath { op: MathOp::Up | MathOp::Down, args, .. } => works(unless_kept(args[1], RAX) | X | float(SECOND)),
         Instr::WideMath { .. } | Instr::WideSelect { .. } => works(X | float(SECOND)),
         Instr::Splat { src, .. } => works(unless_kept(src, RAX) | X | float(SECOND)),
-        Instr::Lanes { .. } | Instr::Below { .. }
+        Instr::Lanes { .. } | Instr::Below { .. } | Instr::Ended { .. } | Instr::Filled { .. }
         | Instr::Pos { .. }
         | Instr::ConstInt { .. }
         | Instr::ConstFloat { .. }
@@ -318,7 +318,7 @@ pub(super) fn works_in(ins: &Instr, made: &[Made], framed: bool) -> Works {
             Intrinsic::Xcr0 => ends_in(RCX | RDX | RAX, RAX),
             Intrinsic::Cycles => ends_in(RDX | RAX, RAX),
             Intrinsic::Prefetch => works(unless_kept(args[0], RAX)),
-            Intrinsic::Fence { .. } | Intrinsic::SpinHint | Intrinsic::Keep | Intrinsic::Same | Intrinsic::Fault | Intrinsic::DebugBuild => works(0),
+            Intrinsic::Fence { .. } | Intrinsic::SpinHint | Intrinsic::Keep | Intrinsic::Same | Intrinsic::Fault | Intrinsic::DebugBuild | Intrinsic::Checked => works(0),
         },
     }
 }
@@ -750,7 +750,8 @@ pub(super) fn assign_registers(f: &IrFn, made: &[Made], lost: &Lost) -> Assignme
         saved_xmms: Vec::new(),
         held_back: 0,
     };
-    if nb == 0 || n == 0 {
+    // One of no values at all still puts back what the calls in it lose.
+    if nb == 0 {
         return out;
     }
     let succs = successors(f);
@@ -2040,6 +2041,16 @@ pure_fn: false,
         let a = assign(&f);
         assert!(a.regs[10].is_some(), "the loop value was left without a register");
         assert_eq!(check(&f, &table(&a)), Ok(()));
+    }
+
+    #[test]
+    fn bug661_a_function_of_no_values_puts_back_what_its_calls_lose() {
+        let calls = Instr::Call { dst: None, fn_id: 0, args: Vec::new(), ret_ty: None };
+        let mut f = function(0, vec![block(0, vec![calls], Terminator::Ret(None))]);
+        f.outside = true;
+        assert_eq!(assign(&f).saved_xmms, LENT_XMMS);
+        f.outside = false;
+        assert_eq!(assign(&f).saved_xmms, []);
     }
 
     #[test]

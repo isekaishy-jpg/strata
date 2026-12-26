@@ -128,6 +128,11 @@ up fn header_get(headers: []Header, name: str) -> ?str {
     return null
 }
 
+// Whether `s` is a version as a first line has it: `HTTP/`, a digit, a dot and a digit.
+fn is_version(s: str) -> bool {
+    return s.len == 8 && s[0..5] == "HTTP/" && sutil.is_digit(s[5]) && s[6] == '.' && sutil.is_digit(s[7])
+}
+
 up fn parse_request(raw: str, arena: mem.Allocator) -> Request ! HttpErr {
     let hdr_end = sutil.index_of(raw, "\r\n\r\n")
     let head = if hdr_end != null { raw[0..hdr_end] } else { raw }
@@ -149,6 +154,7 @@ up fn parse_request(raw: str, arena: mem.Allocator) -> Request ! HttpErr {
     let method = req_line[0..sp1]
     let target = req_line[(sp1 + 1)..sp2]
     let version = req_line[(sp2 + 1)..req_line.len]
+    if !is_version(version) { return err(HttpErr.MalformedRequest) }
 
     let q_idx = find_byte(target, 0, '?')
     let path = if q_idx != null { target[0..q_idx] } else { target }
@@ -176,7 +182,7 @@ up fn parse_response(raw: str, arena: mem.Allocator) -> Response ! HttpErr {
     let hdr_block = if first_eol != null { head[(first_eol + 2)..head.len] } else { "" }
 
     let sp1 = find_byte(status_line, 0, ' ')
-    if (sp1 == null || sp1 <= 0) {
+    if sp1 == null || !is_version(status_line[0..sp1]) {
         return err(HttpErr.MalformedResponse)
     }
     let sp2 = find_byte(status_line, sp1 + 1, ' ')
@@ -190,6 +196,8 @@ up fn parse_response(raw: str, arena: mem.Allocator) -> Response ! HttpErr {
     } else {
         ""
     }
+    // Three digits, with no sign.
+    if code_str.len != 3 || !sutil.is_digit(code_str[0]) { return err(HttpErr.MalformedResponse) }
     let status = sutil.parse_i64(code_str) catch { return err(HttpErr.MalformedResponse) }
     let headers = parse_headers_block(hdr_block, arena)
 
@@ -366,4 +374,21 @@ test "http request response roundtrip" {
     defer arena.destroy()
     assert(error_of(run_http_9(&arena)) == null)
     assert(printed() == "POST /api/items -> 200 {\"ok\":true}\n")
+}
+
+test fn error_of_any[V](r: V ! HttpErr) -> bool {
+    let _ = r catch { return true }
+    return false
+}
+
+test "bug575 what is not HTTP is no message" {
+    loop s in ["hello 5 world", "GET / HTTP/1.1 x", "GET / ", "GET / HTTP/11", "GET / http/1.1", "GET /"][..] {
+        assert(error_of_any(parse_request(s, &testing.alloc)))
+    }
+    loop s in ["x 200 OK", "HTTP/1.1 -50 OK", "HTTP/1.1 +20 OK", "HTTP/1.1 2 OK", "HTTP/1.1 99999 OK", "HTTP/1.1 2x0 OK", "HTTP/1.1", " 200"][..] {
+        assert(error_of_any(parse_response(s, &testing.alloc)))
+    }
+    let r = try parse_response("HTTP/1.0 404", &testing.alloc)
+    assert(r.status == 404 && r.reason == "")
+    assert((try parse_request("GET / HTTP/1.0", &testing.alloc)).version == "HTTP/1.0")
 }
